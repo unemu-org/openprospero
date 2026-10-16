@@ -9,6 +9,7 @@ Stdlib only, so it runs the same on macOS and Linux.
 Exit code 0 = shell reached and panic backtrace seen.
 """
 import argparse
+import datetime
 import os
 import re
 import select
@@ -28,6 +29,18 @@ class Console:
         self.pos = 0
         self.log = log
         self.t0 = time.monotonic()
+        # Complete lines with the host's UTC time of receipt, HH:MM:SS.mmm, the
+        # way ps4-abi record stamps the console's klog (hardware-schema.md).
+        self.lines = []
+        self._partial = b""
+
+    def _stamp(self, data):
+        self._partial += data
+        *done, self._partial = self._partial.split(b"\n")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        stamp = now.strftime("%H:%M:%S.") + f"{now.microsecond // 1000:03d}"
+        for line in done:
+            self.lines.append((stamp, line.rstrip(b"\r")))
 
     def elapsed(self):
         return time.monotonic() - self.t0
@@ -49,6 +62,7 @@ class Console:
                 if not data:
                     raise EOFError(pattern)
                 self.buf += data
+                self._stamp(data)
                 self.log.write(data)
                 self.log.flush()
 

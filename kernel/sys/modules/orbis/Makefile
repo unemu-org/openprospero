@@ -1,13 +1,18 @@
-# Orbis personality, built out of tree as a LOCAL_MODULES entry of
-# buildkernel (tools/build/build.sh sets LOCAL_MODULES_DIR to this tree).
+# Orbis personality and the shared Sony pieces it needs (sys/compat/sce),
+# built out of tree as a LOCAL_MODULES entry of buildkernel
+# (tools/build/build.sh sets LOCAL_MODULES_DIR to this tree).
+#
+# sys/compat/sce is compiled into this module for now; it becomes its own
+# module when a second personality (Prospero) needs it.
 
-.PATH:	${.CURDIR}/../../compat/orbis
+.PATH:	${.CURDIR}/../../compat/orbis ${.CURDIR}/../../compat/sce
 
 KMOD=	orbis
-SRCS=	orbis_sysvec.c orbis_sysent.c orbis_syscalls.c
+SRCS=	orbis_sysvec.c orbis_misc.c orbis_sysent.c orbis_syscalls.c
+SRCS+=	imgact_sce.c sce_mdbg.c
 SRCS+=	opt_kdtrace.h vnode_if.h
 
-# <compat/orbis/...> resolves to this repository, not the FreeBSD tree.
+# <compat/orbis/...> and <compat/sce/...> resolve to this repository.
 CFLAGS+=	-I${.CURDIR}/../..
 
 .include <bsd.kmod.mk>

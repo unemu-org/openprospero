@@ -28,12 +28,41 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
-	/* orbis_test */
-	case 700: {
-		struct orbis_test_args *p = params;
-		iarg[a++] = p->a; /* int */
-		uarg[a++] = (intptr_t)p->s; /* const char * */
-		uarg[a++] = p->c; /* uint64_t */
+	/* munmap */
+	case 73: {
+		struct munmap_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* void * */
+		uarg[a++] = p->len; /* size_t */
+		*n_args = 2;
+		break;
+	}
+	/* mprotect */
+	case 74: {
+		struct mprotect_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* void * */
+		uarg[a++] = p->len; /* size_t */
+		iarg[a++] = p->prot; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* orbis_mmap */
+	case 477: {
+		struct orbis_mmap_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* void * */
+		uarg[a++] = p->len; /* size_t */
+		iarg[a++] = p->prot; /* int */
+		iarg[a++] = p->flags; /* int */
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->pos; /* off_t */
+		*n_args = 6;
+		break;
+	}
+	/* orbis_mdbg_service */
+	case 601: {
+		struct orbis_mdbg_service_args *p = params;
+		iarg[a++] = p->op; /* int */
+		uarg[a++] = (intptr_t)p->arg1; /* const void * */
+		uarg[a++] = (intptr_t)p->arg2; /* const void * */
 		*n_args = 3;
 		break;
 	}
@@ -73,17 +102,71 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* orbis_test */
-	case 700:
+	/* munmap */
+	case 73:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* mprotect */
+	case 74:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_mmap */
+	case 477:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "int";
+			break;
+		case 4:
+			p = "int";
+			break;
+		case 5:
+			p = "off_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_mdbg_service */
+	case 601:
 		switch (ndx) {
 		case 0:
 			p = "int";
 			break;
 		case 1:
-			p = "userland const char *";
+			p = "userland const void *";
 			break;
 		case 2:
-			p = "uint64_t";
+			p = "userland const void *";
 			break;
 		default:
 			break;
@@ -110,8 +193,23 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "ssize_t";
 		break;
-	/* orbis_test */
-	case 700:
+	/* munmap */
+	case 73:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* mprotect */
+	case 74:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_mmap */
+	case 477:
+		if (ndx == 0 || ndx == 1)
+			p = "void *";
+		break;
+	/* orbis_mdbg_service */
+	case 601:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

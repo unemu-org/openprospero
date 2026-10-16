@@ -1,0 +1,39 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Shared by the Sony personalities (Orbis now, Prospero later): image
+ * format constants, the image activator and the mdbg_service (601) logger.
+ * docs/architecture/03-personality.md, 04-loader-dynlib.md, 06-procesy-watki.md.
+ */
+#ifndef _COMPAT_SCE_SCE_H_
+#define	_COMPAT_SCE_SCE_H_
+
+/* e_type of Sony executables (chapter 03). */
+#define	ET_SCE_EXEC		0xfe00
+#define	ET_SCE_EXEC_ASLR	0xfe10
+#define	ET_SCE_DYNAMIC		0xfe18
+
+/* Sony program header types (chapter 04). */
+#define	PT_SCE_DYNLIBDATA	0x61000000
+#define	PT_SCE_PROCPARAM	0x61000001
+#define	PT_SCE_MODULEPARAM	0x61000002
+#define	PT_SCE_RELRO		0x61000010
+
+/* mdbg_service (601) operation that prints text (ps4-abi-console-run ps4abi.c). */
+#define	SCE_MDBG_OUT_TEXT	7
+/* Longest line copied in from user space, terminating NUL included. */
+#define	SCE_MDBG_LINE_MAX	1024
+
+#ifdef _KERNEL
+struct sysentvec;
+struct thread;
+
+/* The sysentvec a Sony executable runs with; set by the personality. */
+extern struct sysentvec *sce_exec_sysvec;
+
+/* One rate-limited "this is not implemented" kernel log line (chapter 10). */
+void	sce_unsupported(struct thread *td, const char *what, const char *fmt, ...)
+	    __printflike(3, 4);
+#endif
+
+#endif /* !_COMPAT_SCE_SCE_H_ */

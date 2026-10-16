@@ -19,8 +19,16 @@ a nie z własnego podsystemu.
   urządzeń Sony, użycie fake SBL, nieznany numer syscalla, nieznany ioctl.
 - **„Nieobsłużone” jest zawsze włączone.** Nieznany syscall, ioctl albo urządzenie daje jedną linię w
   logu kernela z PID-em, nazwą procesu, numerem i adresem wywołania, z limitem częstotliwości.
-- **Klog Sony (syscall 601)** trafia do `msgbuf` z prefiksem procesu, tak jak na konsoli, gdzie
-  harness czyta go po TCP.
+- **Klog Sony (syscall 601, op 7)** trafia do `msgbuf` i na konsolę jako `[pid comm] <tekst>`, gdzie
+  tekst jest bajt w bajt tekstem procesu; dodatkowo sonda `sce:::mdbg-out-text`. Linie z konsoli
+  PS4 nie mają prefiksu, więc porównanie bierze każdą linię od pierwszego `<118>`
+  (`tests/orbis/klog.py`, to samo cięcie co `ingest-klog`). Inne opy 601 dają `ENOSYS` i wpis w logu
+  (F3).
+- **Nazwy sond nowych wywołań.** Generator `syscalls.master` dodaje prefiks do handlerów wywołań,
+  które nie są implementacją FreeBSD, więc ich sondy to np. `syscall:orbis:orbis_mmap:entry`
+  i `syscall:orbis:orbis_mdbg_service:entry`. Wywołania korzystające z implementacji FreeBSD mają
+  nazwy FreeBSD (`syscall:orbis:write:entry`). Ładniejsze nazwy wymagałyby haka w generatorze
+  (kandydat do ADR-011, niski priorytet).
 - **Eksport do OrbAtlas jest skryptem offline.** Skrypt DTrace zapisuje ślad, a konwerter zamienia
   go na format, który OrbAtlas przyjmie po decyzji o nowym rodzaju dowodu (rozdział 11). Ślad mówi,
   czego biblioteki Sony **wymagają** od kernela, a nie jak zachowuje się kernel Sony.

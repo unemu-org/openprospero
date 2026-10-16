@@ -1,0 +1,5 @@
+<118>run.begin hello601
+<118>stamp    commit {commit}   package none   title none
+<118>sce.hello mdbg_service op 7 reached the log
+<118>sce.hello nid sceKernelDebugOutText 9JYNqN6jAKI
+<118>run.end hello601

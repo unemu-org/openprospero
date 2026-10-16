@@ -2,7 +2,8 @@
 /*
  * Trace every Orbis personality system call with arguments, result and
  * errno, plus unknown-syscall hits. Needs: kldload orbis systrace_orbis sdt
- * (sdt is loaded by dtraceall; orbis:::nosys is an SDT probe).
+ * (sdt is loaded by dtraceall; orbis:::nosys and sce:::mdbg-out-text are SDT
+ * probes).
  * Optional: -p PID or a predicate on execname.
  */
 #pragma D option quiet
@@ -23,4 +24,9 @@ orbis:::nosys
 {
 	printf("%d %s unknown syscall %d rip 0x%x\n", pid, execname,
 	    (int)arg0, arg1);
+}
+
+sce:::mdbg-out-text
+{
+	printf("%d %s klog %s\n", pid, execname, stringof(arg1));
 }

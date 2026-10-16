@@ -18,6 +18,8 @@ Rebase na kolejne wydania 15.x ma być rutyną, a nie projektem.
 - **Personality jako moduły kernela budowane razem z kernelem** przez `LOCAL_MODULES` z
   `kernel/sys/modules` tego repozytorium (cross-build wymaga `-DWITH_LOCAL_MODULES`). Jeden build,
   jedna wersja; poza tym nic w drzewie FreeBSD się nie zmienia (S17).
+- **Jeden moduł do czasu Prospero.** `sys/compat/sce` (aktywator, 601, wspólne mechanizmy) jest
+  kompilowany do `orbis.ko`; osobny moduł `sce` powstaje dopiero, gdy potrzebuje go Prospero (F3).
 - **Haki poza `sys/compat` tylko przez ADR-011.** Każdy hak ma nazwę, uzasadnienie, łatkę w
   `tools/build/patches/` i test. Przyjęty: `SYSTRACE_ABI_HEADER` w `sys/cddl/dev/systrace/systrace.c`
   (20 linii, bez nazw OpenProspero, kandydat do upstreamu; S17). Kandydatki: strona 16 KiB (S07),

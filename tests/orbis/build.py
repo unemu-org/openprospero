@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Build the files tests/orbis/run.py puts into the VM image (IMAGE_EXTRA).
+
+Stdlib only. Produces, under <out>/extra/root/orbis/:
+  syscalls, crash                 Sony-typed test executables (e_type 0xFE10 + PT_SCE_PROCPARAM)
+  exp-loader-<payload>            exp-loader with that payload embedded byte for byte
+and under <out>/payloads/ the payload ELFs with their sha256 (payloads.json).
+
+Payloads are built exactly as ps4-abi-console-run's `ps4-abi run` builds them (abi-core/src/run.rs:
+the same CFLAGS, its runtime, its payload.ld, the same lld arguments and the no-relocation /
+no-writable checks), so the same file can be sent to the console. The toolchain is ps4-abi's pinned
+LLVM (pins.toml, ~/.cache/ps4-abi-llvm/<version>/<host>) when present; LLVM_BIN overrides it.
+"""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import struct
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+IMAGES = os.path.join(HERE, "images")
+EXPERIMENTS = os.path.join(REPO, "tests", "experiments")
+
+ET_SCE_EXEC_ASLR = 0xFE10
+PT_LOAD = 1
+PT_SCE_PROCPARAM = 0x61000001
+SHF_WRITE = 0x1
+SHF_ALLOC = 0x2
+SHT_NOBITS = 8
+SHT_RELA = 4
+SHT_REL = 9
+
+# abi-core/src/run.rs CFLAGS, verbatim.
+PAYLOAD_CFLAGS = [
+    "-target", "x86_64-unknown-freebsd", "-ffreestanding", "-fno-builtin",
+    "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fno-exceptions", "-fPIC",
+    "-fvisibility=hidden", "-Os", "-g0", "-std=c11", "-Wall", "-Wextra", "-Werror",
+]
+IMAGE_CFLAGS = [
+    "-target", "x86_64-unknown-freebsd", "-ffreestanding", "-fno-builtin",
+    "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fno-pic", "-fno-pie",
+    "-mno-red-zone", "-O2", "-g0", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", IMAGES,
+]
+
+
+def run(cmd, **kw):
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode != 0:
+        sys.exit(f"build.py: {' '.join(cmd)}\n{r.stdout}{r.stderr}")
+    return r.stdout
+
+
+def llvm_bin():
+    if os.environ.get("LLVM_BIN"):
+        return os.environ["LLVM_BIN"]
+    host = {"Darwin": "macos", "Linux": "linux"}[platform.system()]
+    arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64"}[platform.machine()]
+    pinned = os.path.expanduser(f"~/.cache/ps4-abi-llvm/22.1.8/{host}-{arch}/bin")
+    if os.path.exists(os.path.join(pinned, "clang")):
+        return pinned
+    sys.exit(f"build.py: no LLVM at {pinned}; run ps4-abi-console-run scripts/fetch-llvm.sh "
+             "or set LLVM_BIN")
+
+
+def sha256(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def elf_sections(data):
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    strtab_off, = struct.unpack_from("<Q", data, shoff + shstrndx * shentsize + 0x18)
+    out = []
+    for i in range(shnum):
+        h = shoff + i * shentsize
+        name_off, typ, flags = struct.unpack_from("<IIQ", data, h)
+        size, = struct.unpack_from("<Q", data, h + 0x20)
+        name = data[strtab_off + name_off:].split(b"\0", 1)[0].decode()
+        out.append((name, typ, flags, size))
+    return out
+
+
+def check_payload(path):
+    """ps4-abi's checks: no relocation, no writable byte, entry at offset 0."""
+    data = open(path, "rb").read()
+    entry, = struct.unpack_from("<Q", data, 0x18)
+    if entry != 0:
+        sys.exit(f"build.py: {path}: entry {entry:#x}, not 0")
+    for name, typ, flags, size in elf_sections(data):
+        if typ in (SHT_RELA, SHT_REL) and size:
+            sys.exit(f"build.py: {path}: relocation section {name}")
+        if flags & SHF_ALLOC and flags & SHF_WRITE and size:
+            sys.exit(f"build.py: {path}: writable section {name}")
+
+
+def build_payload(cc, lld, name, source, runtime, commit, out):
+    os.makedirs(out, exist_ok=True)
+    units = [("ps4abi", os.path.join(runtime, "ps4abi.c")),
+             ("ps4abi_nid", os.path.join(runtime, "ps4abi_nid.c")),
+             ("ps4abi_text", os.path.join(runtime, "ps4abi_text.c")),
+             (name, source)]
+    objs = []
+    for stem, src in units:
+        obj = os.path.join(out, f"{name}.{stem}.o")
+        run([cc, *PAYLOAD_CFLAGS, "-I", runtime, f'-DPS4ABI_EXPERIMENT="{name}"',
+             f'-DPS4ABI_COMMIT="{commit}"', "-c", src, "-o", obj])
+        objs.append(obj)
+    elf = os.path.join(out, f"{name}.elf")
+    run([lld, "-o", elf, "-T", os.path.join(runtime, "payload.ld"), "--no-dynamic-linker",
+         "--build-id=none", "--gc-sections", *objs])
+    check_payload(elf)
+    return elf
+
+
+def make_sce(path):
+    """Set e_type to ET_SCE_EXEC_ASLR and require PT_SCE_PROCPARAM and page-aligned PT_LOADs."""
+    data = bytearray(open(path, "rb").read())
+    if data[:4] != b"\x7fELF" or struct.unpack_from("<H", data, 16)[0] != 2:
+        sys.exit(f"build.py: {path}: not a linked ET_EXEC")
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    entry, = struct.unpack_from("<Q", data, 0x18)
+    types, entry_in_load = [], False
+    for i in range(phnum):
+        p_type, _, p_off, p_vaddr = struct.unpack_from("<IIQQ", data, phoff + i * phentsize)
+        p_memsz, = struct.unpack_from("<Q", data, phoff + i * phentsize + 0x28)
+        types.append(p_type)
+        if p_type == PT_LOAD and (p_off | p_vaddr) & 0xFFF:
+            sys.exit(f"build.py: {path}: PT_LOAD {i} not page aligned")
+        if p_type == PT_LOAD and p_vaddr <= entry < p_vaddr + p_memsz:
+            entry_in_load = True
+    if not entry_in_load:
+        sys.exit(f"build.py: {path}: entry {entry:#x} is in no PT_LOAD")
+    if PT_SCE_PROCPARAM not in types:
+        sys.exit(f"build.py: {path}: no PT_SCE_PROCPARAM")
+    struct.pack_into("<H", data, 16, ET_SCE_EXEC_ASLR)
+    open(path, "wb").write(data)
+    os.chmod(path, 0o755)
+
+
+def build_image(cc, lld, name, sources, out, defines=()):
+    objs = []
+    for src in sources:
+        obj = os.path.join(out, f"{name}.{os.path.basename(src)}.o")
+        run([cc, *IMAGE_CFLAGS, *defines, "-c", src, "-o", obj])
+        objs.append(obj)
+    exe = os.path.join(out, name)
+    run([lld, "-static", "-nostdlib", "--no-dynamic-linker", "--build-id=none",
+         "-z", "max-page-size=0x4000", "-z", "noexecstack", "-T", os.path.join(IMAGES, "sce.ld"),
+         *objs, "-o", exe])
+    make_sce(exe)
+    return exe
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=os.path.join(
+        os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj")),
+        "tests-orbis"))
+    ap.add_argument("--ps4abi", default=os.environ.get(
+        "PS4ABI_CONSOLE_RUN", os.path.expanduser("~/src/orbis-ports/ps4-abi-console-run")),
+        help="ps4-abi-console-run checkout (payload runtime and experiments)")
+    a = ap.parse_args()
+
+    binp = llvm_bin()
+    cc, lld = os.path.join(binp, "clang"), os.path.join(binp, "ld.lld")
+    runtime = os.path.join(a.ps4abi, "abi-core", "runtime")
+    head = run(["git", "-C", a.ps4abi, "rev-parse", "--short", "HEAD"]).strip()
+
+    def commit_for(source):
+        """abi-core/src/run.rs commit(): HEAD, -dirty when the runtime or the experiment differ."""
+        r = subprocess.run(["git", "-C", a.ps4abi, "status", "--porcelain", "--",
+                            "abi-core/runtime", source], capture_output=True, text=True)
+        return f"{head}-dirty" if r.returncode == 0 and r.stdout.strip() else head
+    objdir = os.path.join(a.out, "obj")
+    dest = os.path.join(a.out, "extra", "root", "orbis")
+    paydir = os.path.join(a.out, "payloads")
+    for d in (objdir, dest, paydir):
+        os.makedirs(d, exist_ok=True)
+
+    payloads = {
+        # Ours: deterministic, needs only 601.
+        "hello601": os.path.join(EXPERIMENTS, "hello601.c"),
+        # ps4-abi-console-run's own first experiment, the one with a console record
+        # (hardware/2026-09-25-hello-9): runs here, but its dlsym lines need M2/M3.
+        "hello": os.path.join(a.ps4abi, "hardware", "experiments", "hello.c"),
+    }
+    manifest = {"toolchain": binp, "ps4abi_head": head, "payloads": {}}
+    for name, src in payloads.items():
+        commit = commit_for(src)
+        elf = build_payload(cc, lld, name, src, runtime, commit, paydir)
+        manifest["payloads"][name] = {"source": src, "elf": elf, "sha256": sha256(elf),
+                                      "commit": commit}
+        exe = build_image(cc, lld, f"exp-loader-{name}",
+                          [os.path.join(IMAGES, "sce_crt.S"),
+                           os.path.join(IMAGES, "exp_loader.c"),
+                           os.path.join(IMAGES, "exp_payload.S")],
+                          objdir, [f'-DPAYLOAD_PATH="{elf}"'])
+        os.replace(exe, os.path.join(dest, os.path.basename(exe)))
+
+    for name in ("syscalls", "crash"):
+        exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
+                                          os.path.join(IMAGES, f"{name}.c")], objdir)
+        os.replace(exe, os.path.join(dest, name))
+
+    with open(os.path.join(a.out, "payloads.json"), "w") as f:
+        json.dump(manifest, f, indent=2, sort_keys=True)
+    print(json.dumps(manifest, indent=2, sort_keys=True))
+    print(f"extra: {os.path.join(a.out, 'extra')}")
+
+
+if __name__ == "__main__":
+    main()

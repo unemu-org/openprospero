@@ -25,11 +25,14 @@ mierzy i przechowuje OrbAtlas; OpenProspero ich nie kopiuje, tylko się do nich 
   [[syscall]]
   nr = 591
   name = "dynlib_dlsym"            # konwencja, nie fakt
-  fact = "orbdata@<commit>:measured/libkernel.json#sceKernelDlsym"
+  fact = "orbdata@<commit>:measured/libkernel.json#functions.<NID>"
   class = "sony"                   # freebsd | adapter | sony
   status = "implemented"           # missing | partial | implemented
   test = "tests/abi/dynlib_dlsym"
   ```
+
+  Fakt wskazuje eksport po NID, a nie po nazwie, bo NID jest kluczem w orbdata. Pierwsze rekordy są
+  w `contracts/orbis/syscalls.toml`, a commit orbdata w `contracts/orbdata.lock` (F3).
 
   `observed` i `verified` nie są polami: wynikają z rodzaju dowodu w orbdata (measured, hardware,
   names). `status` jest jedynym polem, które utrzymuje OpenProspero.

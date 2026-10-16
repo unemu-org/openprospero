@@ -1,0 +1,61 @@
+# Orbis (PS4 11.00) system calls implemented by sys/compat/orbis (chapter 11).
+#
+# `fact` points into orbdata at the commit in contracts/orbdata.lock. The
+# measured fact for a number is an export of libkernel that issues exactly
+# that syscall and nothing else ("syscalls" of the function, ABI-5), with the
+# corroboration orbdata records ("corroborated_by": an export named after
+# FreeBSD's syscall of that number). `name` is a convention, not a fact.
+# `class`: freebsd = FreeBSD's number, arguments and implementation (NOPROTO
+# in syscalls.master); adapter = FreeBSD's number, personality code checks or
+# converts before kern_*; sony = Sony's own call. `status` is the only field
+# OpenProspero maintains: missing | partial | implemented.
+#
+# Every number not listed returns ENOSYS with a log line and orbis:::nosys.
+
+[[syscall]]
+nr = 1
+name = "exit"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.6Z83sYWFlA8"   # _exit @0x28b0: nr 1, kernel_arity 1, freebsd_name sys_exit
+class = "freebsd"
+status = "implemented"
+test = "tests/orbis/images/syscalls.c"
+
+[[syscall]]
+nr = 4
+name = "write"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.FxVZqBAA7ks"   # _write @0x2910: nr 4, kernel_arity 3, corroborated by write (FN4gaPmuFV8)
+class = "freebsd"
+status = "implemented"
+test = "tests/orbis/images/syscalls.c"
+
+[[syscall]]
+nr = 73
+name = "munmap"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.UqDGjXA5yUM"   # munmap @0x9f0: nr 73, kernel_arity 2
+class = "freebsd"
+status = "implemented"
+test = "tests/orbis/images/syscalls.c"
+
+[[syscall]]
+nr = 74
+name = "mprotect"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.YQOfxL4QfeU"   # mprotect @0xa10: nr 74, kernel_arity 3
+class = "freebsd"
+status = "implemented"
+test = "tests/orbis/images/syscalls.c"
+
+[[syscall]]
+nr = 477
+name = "mmap"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.BPE9s9vQQXo"   # mmap @0x125a0: nr 477, kernel_arity 6; sceKernelMmap (PGhQHd-dzv8) also reaches 477
+class = "adapter"   # FreeBSD prot/flag bits go to kern_mmap; Sony's own bits are logged and fail EINVAL (not measured)
+status = "partial"
+test = "tests/orbis/images/syscalls.c"
+
+[[syscall]]
+nr = 601
+name = "mdbg_service"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.LYbbZxXNAns"   # mdbg_service @0x1dd0: one syscall, nr 601; sceKernelDebugOutText (9JYNqN6jAKI) calls it with rdi = 7
+class = "sony"
+status = "partial"  # op 7 (text in rsi, console-settled 2026-09-26) only; every other op is logged and fails ENOSYS
+test = "tests/orbis/images/syscalls.c"

@@ -1,10 +1,10 @@
 ; Orbis (PS4 11.00) system call table.
 ;
-; S17 prototype: only the entries needed to show the systrace provider.
-; Numbers 1 and 4 are assumed FreeBSD-identical for the spike only; the
-; real table comes from measured numbers (chapter 03, S06).
-; Every number not listed returns ENOSYS through orbis_nosys(), which
-; logs one rate-limited line (chapter 10).
+; Every implemented number has a record in contracts/orbis/syscalls.toml
+; with its class (freebsd | adapter | sony), the fact in orbdata and its
+; status. Every number below 1024 that is not listed is UNIMPL: it returns
+; ENOSYS through orbis_nosys(), which logs one rate-limited line and fires
+; orbis:::nosys (chapter 10). Numbers from 1024 up take the same path.
 ;
 ; Regenerate the orbis_*.c/h files with tools/build/sysent.sh.
 
@@ -27,12 +27,37 @@
 		    size_t nbyte
 		);
 	}
-5-699	AUE_NULL	UNIMPL	nosys
-; Spike-only test call: returns a + c, EINVAL when a < 0, EFAULT on a bad s.
-700	AUE_NULL	STD {
-		int orbis_test(
-		    int a,
-		    _In_z_ const char *s,
-		    uint64_t c
+5-72	AUE_NULL	UNIMPL	nosys
+73	AUE_MUNMAP	NOPROTO {
+		int munmap(
+		    _In_ void *addr,
+		    size_t len
 		);
 	}
+74	AUE_MPROTECT	NOPROTO {
+		int mprotect(
+		    _In_ void *addr,
+		    size_t len,
+		    int prot
+		);
+	}
+75-476	AUE_NULL	UNIMPL	nosys
+477	AUE_MMAP	STD {
+		void *orbis_mmap(
+		    _In_ void *addr,
+		    size_t len,
+		    int prot,
+		    int flags,
+		    int fd,
+		    off_t pos
+		);
+	}
+478-600	AUE_NULL	UNIMPL	nosys
+601	AUE_NULL	STD {
+		int orbis_mdbg_service(
+		    int op,
+		    _In_opt_ const void *arg1,
+		    _In_opt_ const void *arg2
+		);
+	}
+602-1023	AUE_NULL	UNIMPL	nosys

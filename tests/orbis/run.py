@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""F3 kernel-lab test: build the test files, put them in the image, boot it, check the Orbis
+personality, the hello experiment and DTrace. Exit status 0 only when every check passes.
+Stdlib only, like tools/qemu/smoke.py; this is what CI runs (op-bmr.2).
+
+  tests/orbis/run.py                  build.py + mkimage.sh (needs build.sh kernel/world first) + boot
+  tests/orbis/run.py --no-image       boot the existing image
+  ACCEL=kvm tests/orbis/run.py        on Legion
+
+Writes <out>/console.log, <out>/checks.txt and, per experiment, <out>/runs/<date>-<name>/run.klog
+in the console's klog format (tests/orbis/klog.py).
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, os.path.join(REPO, "tools", "qemu"))
+sys.path.insert(0, HERE)
+from smoke import Console  # noqa: E402
+import klog  # noqa: E402
+
+DTRACE = (
+    "dtrace -q -o /tmp/dt.out "
+    "-n 'BEGIN { printf(\"DTRACE-READY\\n\"); }' "
+    "-n 'syscall:orbis::entry /execname == \"syscalls\"/ "
+    "{ printf(\"DT entry %s %x %x %x\\n\", probefunc, arg0, arg1, arg2); }' "
+    "-n 'syscall:orbis::return /execname == \"syscalls\"/ "
+    "{ printf(\"DT return %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' "
+    "-n 'orbis:::nosys { printf(\"DT nosys %d %s\\n\", (int)arg0, execname); }' "
+    "-n 'sce:::mdbg-out-text { printf(\"DT mdbg %s %s\\n\", execname, stringof(arg1)); }' &"
+    " i=0; until grep -q DTRACE-READY /tmp/dt.out 2>/dev/null || [ $i -ge 120 ];"
+    " do sleep 1; i=$((i+1)); done; echo dtrace-waited=$i"
+)
+
+
+class Run:
+    def __init__(self, console):
+        self.c = console
+        self.n = 0
+        self.results = []
+
+    def sh(self, cmd, timeout=600):
+        tag = f"F3-STEP-{self.n}-DONE"
+        self.n += 1
+        start = len(self.c.buf)
+        self.c.send(cmd + f"; echo {tag}\r")
+        self.c.expect(rf"\n{tag}", timeout)
+        return self.c.buf[start:].decode("utf-8", "replace").replace("\r", "")
+
+    def check(self, name, ok, detail=""):
+        self.results.append((name, bool(ok), detail))
+        print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail and not ok else ""))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=os.path.join(
+        os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj")),
+        "tests-orbis"))
+    ap.add_argument("--no-build", action="store_true", help="reuse <out>/extra")
+    ap.add_argument("--no-image", action="store_true", help="boot the existing image")
+    ap.add_argument("--ps4abi", default=os.environ.get(
+        "PS4ABI_CONSOLE_RUN", os.path.expanduser("~/src/orbis-ports/ps4-abi-console-run")))
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+
+    if not a.no_build:
+        subprocess.run([sys.executable, os.path.join(HERE, "build.py"), "--out", a.out,
+                        "--ps4abi", a.ps4abi], check=True, stdout=subprocess.DEVNULL)
+    if not a.no_image:
+        env = dict(os.environ, IMAGE_EXTRA=os.path.join(a.out, "extra"))
+        with open(os.path.join(a.out, "mkimage.log"), "w") as f:
+            subprocess.run([os.path.join(REPO, "tools", "build", "mkimage.sh")], env=env,
+                           check=True, stdout=f, stderr=subprocess.STDOUT)
+    manifest = json.load(open(os.path.join(a.out, "payloads.json")))
+
+    log = open(os.path.join(a.out, "console.log"), "wb")
+    c = Console([os.path.join(REPO, "tools", "qemu", "run.sh")], log)
+    r = Run(c)
+    try:
+        c.expect(r"login: ", 900)
+        c.send("root\r")
+        c.expect(r"root@[^ ]+:~ # ", 120)
+
+        o = r.sh("cd /root/orbis; ./syscalls; echo rc=$?")
+        r.check("without orbis.ko a Sony image does not run", "Exec format error" in o)
+
+        o = r.sh("kldload orbis systrace_orbis sdt && kldstat | grep -E 'orbis|systrace|sdt'")
+        r.check("orbis, systrace_orbis and sdt load", "orbis.ko" in o and "systrace_orbis.ko" in o
+                and "sdt.ko" in o, o)
+
+        o = r.sh(DTRACE, 300)
+        m = re.search(r"dtrace-waited=(\d+)", o)
+        r.check("dtrace starts", m and int(m.group(1)) < 120, o)
+
+        o = r.sh("./syscalls; echo rc=$?")
+        r.check("syscalls image: every check passes", "rc=0" in o and "FAIL" not in o, o)
+
+        o = r.sh("./exp-loader-hello601; echo rc=$?")
+        r.check("exp-loader runs hello601", "rc=0" in o and "<118>run.end hello601" in o, o)
+
+        o = r.sh("./exp-loader-hello; echo rc=$?")
+        r.check("exp-loader runs ps4-abi's hello", "rc=0" in o and "<118>run.end hello" in o, o)
+
+        o = r.sh("cd /tmp && /root/orbis/crash; echo rc=$?; readelf -h crash.core | "
+                 "grep -E 'Type:|Machine:'; cd /root/orbis")
+        r.check("a crashing Sony process dumps an ELF core", "CORE" in o and "X86-64" in o, o)
+
+        o = r.sh("sleep 2; kill %1; wait; cat /tmp/dt.out")
+        for want, what in [
+            (r"DT entry orbis_mdbg_service 7 ", "systrace: mdbg_service entry with op 7"),
+            (r"DT return orbis_mdbg_service = -1 errno 78", "systrace: mdbg_service(3) ENOSYS"),
+            (r"DT entry orbis_mmap 0 4000 3", "systrace: mmap arguments"),
+            (r"DT return orbis_mmap = -1 errno 22", "systrace: mmap unknown prot EINVAL"),
+            (r"DT return munmap = -1 errno 22", "systrace: munmap errno"),
+            (r"DT return write = 16 errno 0", "systrace: write result"),
+            (r"DT nosys 650 syscalls", "orbis:::nosys inside the table"),
+            (r"DT nosys 5000 syscalls", "orbis:::nosys beyond the table"),
+            (r"DT mdbg exp-loader-hello60\S* <118>run.begin hello601", "sce:::mdbg-out-text"),
+        ]:
+            r.check(what, re.search(want, o), "")
+
+        o = r.sh("dmesg | grep -E 'unknown syscall|sce: pid' | sort | uniq -c")
+        r.check("unknown syscall logged", "unknown syscall 650" in o and "unknown syscall 5000" in o, o)
+        r.check("unsupported mmap bit logged", "unsupported mmap: prot 0x11" in o, o)
+        r.check("unsupported mdbg op logged", "unsupported mdbg_service: op 3" in o, o)
+
+        c.send("poweroff\r")
+        c.expect(r"Uptime|Powering off|halted", 300)
+    except (TimeoutError, EOFError) as e:
+        r.check("console session", False, f"waiting for {e!r} after {c.elapsed():.1f}s")
+    finally:
+        c.quit()
+        log.close()
+
+    # The experiments' klogs, cut the way the console's are.
+    date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    for name in ("hello601", "hello"):
+        lines = klog.cut(c.lines, name)
+        d = os.path.join(a.out, "runs", f"{date}-{name}")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "run.klog"), "w") as f:
+            f.write("".join(l + "\n" for l in lines))
+        if name == "hello601":
+            commit = manifest["payloads"][name]["commit"]
+            want = open(os.path.join(REPO, "tests", "experiments", "hello601.expected")).read()
+            want = want.replace("{commit}", commit).splitlines()
+            got = klog.text_of(lines)
+            r.check("hello601 klog equals tests/experiments/hello601.expected", got == want,
+                    f"got {got}")
+        else:
+            ref = os.path.join(a.ps4abi, "hardware", "2026-09-25-hello-9", "run.klog")
+            if os.path.exists(ref):
+                cons = klog.text_of(open(ref).read().splitlines())
+                got = klog.text_of(lines)
+                only_console = [l for l in cons if l not in got]
+                only_vm = [l for l in got if l not in cons]
+                with open(os.path.join(d, "diff-vs-console.txt"), "w") as f:
+                    f.write("only on the console:\n" + "".join(f"  {l}\n" for l in only_console))
+                    f.write("only in the VM:\n" + "".join(f"  {l}\n" for l in only_vm))
+                # Informational: dlsym (591) is M2/M3, so the calls and the firmware stamp differ.
+                print(f"INFO  hello vs console record: {len(only_console)} line(s) only on the "
+                      f"console, {len(only_vm)} only in the VM ({d}/diff-vs-console.txt)")
+
+    with open(os.path.join(a.out, "checks.txt"), "w") as f:
+        for name, ok, detail in r.results:
+            f.write(f"{'PASS' if ok else 'FAIL'}  {name}\n")
+    failed = [n for n, ok, _ in r.results if not ok]
+    print(f"{len(r.results) - len(failed)}/{len(r.results)} checks passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
