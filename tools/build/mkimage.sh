@@ -1,0 +1,97 @@
+#!/bin/sh
+#
+# Build a bootable amd64 disk image (GPT, BIOS boot, UFS root) from an
+# existing buildworld + buildkernel, without root privileges:
+# installworld/installkernel/distribution with -DNO_ROOT write a METALOG,
+# makefs(8) turns the staging tree + METALOG into a UFS image, and mkimg(1)
+# wraps it into a GPT disk. Same approach as release/tools/vmimage.subr.
+#
+# Usage: tools/build/mkimage.sh [output-dir]   (default: $MAKEOBJDIRPREFIX/image)
+# Produces openprospero.raw and openprospero.qcow2 in output-dir.
+#
+# Environment: FREEBSD_SRC, MAKEOBJDIRPREFIX, JOBS, LLVM_VERSION, LLVM_BINDIR
+# as in build.sh; IMAGE_SIZE (UFS size, default 6g).
+#
+set -eu
+
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+FREEBSD_SRC=${FREEBSD_SRC:-$HOME/src/orbkit-dev/freebsd-src}
+MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$HOME/src/orbkit-dev/obj}
+LLVM_VERSION=${LLVM_VERSION:-21}
+IMAGE_SIZE=${IMAGE_SIZE:-6g}
+OUT=${1:-$MAKEOBJDIRPREFIX/image}
+export MAKEOBJDIRPREFIX
+
+case "$(uname -s)" in
+Darwin)
+	JOBS=${JOBS:-$(sysctl -n hw.ncpu)}
+	TOOLCHAIN="--cross-toolchain=llvm@${LLVM_VERSION}" ;;
+Linux)
+	JOBS=${JOBS:-$(nproc)}
+	TOOLCHAIN="--cross-bindir=${LLVM_BINDIR:-/usr/lib/llvm-${LLVM_VERSION}/bin}" ;;
+*)
+	echo "unsupported host: $(uname -s)" >&2; exit 1 ;;
+esac
+
+STAGE=$OUT/stage
+OBJTOP=$MAKEOBJDIRPREFIX$FREEBSD_SRC/amd64.amd64
+# Host tools bootstrapped by buildworld (makefs, mkimg, pwd_mkdb, ...).
+LEGACY=$OBJTOP/tmp/legacy
+PATH=$LEGACY/bin:$LEGACY/usr/bin:$LEGACY/usr/sbin:$PATH
+export PATH
+
+mk() {
+	python3 "$FREEBSD_SRC/tools/build/make.py" $TOOLCHAIN --no-clean \
+	    -j"$JOBS" -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP TARGET=amd64 TARGET_ARCH=amd64 \
+	    KERNCONF=OPENPROSPERO KERNCONFDIR="$REPO/kernel/conf" \
+	    -DNO_ROOT DESTDIR="$STAGE" METALOG="$STAGE/METALOG" "$@"
+}
+
+t0=$(date +%s)
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+mk installworld
+mk installkernel
+mk distribution
+
+# Image-specific configuration. Every file added here must be in METALOG.
+add() {	# add <path> <mode> ; content on stdin
+	cat > "$STAGE/$1"
+	echo "./$1 type=file uname=root gname=wheel mode=$2" >> "$STAGE/METALOG"
+}
+add etc/fstab 0644 <<'EOT'
+# Device		Mountpoint	FStype	Options		Dump	Pass#
+/dev/gpt/rootfs		/		ufs	rw,noatime	1	1
+EOT
+add etc/rc.conf 0644 <<'EOT'
+hostname="openprospero"
+dumpdev="NO"
+sendmail_enable="NONE"
+cron_enable="NO"
+EOT
+add boot/loader.conf 0644 <<'EOT'
+console="comconsole"
+autoboot_delay="1"
+beastie_disable="YES"
+EOT
+
+# makefs creates directories with mode 000 if their contents come first.
+env -i LC_COLLATE=C sort -u "$STAGE/METALOG" > "$STAGE/METALOG.sorted"
+mv "$STAGE/METALOG.sorted" "$STAGE/METALOG"
+
+( cd "$STAGE" && makefs -t ffs -B little -s "$IMAGE_SIZE" -D -N "$STAGE/etc" \
+    -o label=rootfs -o version=2 -o softupdates=1 \
+    "$OUT/rootfs.ufs" METALOG )
+
+mkimg -s gpt -f raw \
+    -b "$STAGE/boot/pmbr" \
+    -p freebsd-boot/bootfs:="$STAGE/boot/gptboot" \
+    -p freebsd-ufs/rootfs:="$OUT/rootfs.ufs" \
+    -o "$OUT/openprospero.raw"
+rm -f "$OUT/rootfs.ufs"
+
+if command -v qemu-img >/dev/null 2>&1; then
+	qemu-img convert -f raw -O qcow2 "$OUT/openprospero.raw" "$OUT/openprospero.qcow2"
+fi
+echo "==> image done in $(( $(date +%s) - t0 )) s: $OUT"
+ls -l "$OUT"

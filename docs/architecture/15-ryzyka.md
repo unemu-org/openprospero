@@ -48,7 +48,9 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 | Loader PS5 jako gałąź `imgact_sce` (14) | S12 | Format PS5 wymaga osobnego loadera | Osobny `imgact_prospero` | średni |
 | DTrace jako jedyny tracing (10) | S17 | Provider dla nowej personality nie działa | Sondy SDT ręcznie w adapterach | mały |
 | Mac jako host M5 (13) | S09 | vhost-user nie działa na macOS | Główna pętla M5 na Legionie bez okna | mały |
-| Build z Linuksa (13) | S08 | Cross-build nie działa | VM-ka buildowa FreeBSD na Legionie | mały |
+| Build przez `make.py` na hoście (13) | S08 | **Potwierdzone na macOS** (jedna łatka hosta); Linux: S08b | VM-ka buildowa FreeBSD na Legionie | mały |
+| Ten sam CPUID w TCG i KVM (13) | S08b | Przypięty ciąg `-cpu` nie wyrówna CPUID | Rozszerzona lista wyłączonych cech | mały |
+| Testy ABI w TCG są wiarygodne (12, 13) | S19 | TCG wykonuje instrukcje kodu Sony inaczej niż sprzęt | Te testy tylko na KVM | mały |
 | Klasy numerów syscalli (03) | S06, S13 | Więcej numerów ma semantykę Sony | Więcej adapterów; granica się nie zmienia | mały |
 | Lista inicjalizacji (03, 04) | S05 | Dłuższa lista | Więcej pracy w M3; architektura bez zmian | mały |
 | Polityki z authinfo (08) | S16 | authinfo niedostępne | Polityki z jawnych założeń | mały |
@@ -91,7 +93,9 @@ S15 wymaga harnessu PS5 tylko w części dynamicznej; część statyczna (z F2) 
 | S05 | `op-5ry.9` |
 | S06 | `op-5ry.10` |
 | S07 | `op-5ry.11` |
-| S08 | `op-5ry.12` |
+| S08 | `op-5ry.12` (zamknięty) |
+| S08b | `op-5ry.23` |
+| S19 | `op-5ry.24` |
 | S09 | `op-5ry.13` |
 | S10 | `op-5ry.14` |
 | S11 | `op-5ry.15` |

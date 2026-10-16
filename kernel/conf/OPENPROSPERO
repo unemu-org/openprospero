@@ -1,0 +1,23 @@
+#
+# OPENPROSPERO -- kernel configuration for OpenProspero (amd64).
+#
+# Based on GENERIC from FreeBSD stable/15. The options below are listed
+# explicitly even where GENERIC already sets them, so that a change in
+# upstream GENERIC cannot silently drop them (docs/architecture/02-kernel.md).
+#
+# Built with KERNCONFDIR pointing at this directory; `include GENERIC`
+# resolves through the -I ${KRNLCONFDIR} that Makefile.inc1 passes to config(8).
+#
+
+include 	GENERIC
+ident		OPENPROSPERO
+
+# Already in stable/15 GENERIC (kept explicit on purpose).
+options 	COMPAT_FREEBSD11	# freebsd11_* syscalls (S06)
+options 	KDTRACE_HOOKS		# DTrace hooks; systrace providers
+options 	KDB			# Kernel debugger framework
+options 	KDB_TRACE		# Print a stack trace on panic
+
+# Not in stable/15 GENERIC (only in sys/conf/std.debug on main).
+options 	DDB			# In-kernel debugger, backtraces on the console
+options 	GDB			# Remote GDB backend over the serial console

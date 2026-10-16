@@ -10,8 +10,11 @@ Rebase na kolejne wydania 15.x ma być rutyną, a nie projektem.
 
 - **Baza:** `stable/15`, wspierana do 31 grudnia 2029 (ADR-001). FreeBSD 11.4 zostaje tylko jako
   maszyna referencyjna do testów różnicowych.
-- **Jedna konfiguracja:** `OPENPROSPERO`, oparta na `GENERIC`, z jawnie wpisanymi opcjami:
-  `COMPAT_FREEBSD11`, `KDTRACE_HOOKS`, `DDB`, `GDB`, `KDB`. Bez `GENERIC` jako zależności niejawnej.
+- **Jedna konfiguracja:** `kernel/conf/OPENPROSPERO` w tym repozytorium: `include GENERIC` plus
+  jawnie wpisane `COMPAT_FREEBSD11`, `KDTRACE_HOOKS`, `KDB`, `KDB_TRACE`, `DDB` i `GDB`. Build
+  wskazuje ją przez `KERNCONFDIR`, więc nic nie jest kopiowane do drzewa FreeBSD. `DDB` i `GDB` nie
+  są w `GENERIC` gałęzi `stable/15` (tylko w `sys/conf/std.debug`), więc ich jawne wpisanie jest
+  konieczne, a nie tylko porządkiem (S08).
 - **Personality jako moduły kernela w drzewie**, budowane razem z kernelem, nie jako osobne `.ko`
   wersjonowane osobno. Jeden build, jedna wersja.
 - **Haki poza `sys/compat` tylko przez ADR.** Każdy hak ma nazwę, uzasadnienie i test. Znane
@@ -45,7 +48,7 @@ Rebase na kolejne wydania 15.x ma być rutyną, a nie projektem.
 
 ## Niewiadome
 
-- Build `stable/15` z Linuksa i boot w TCG z `-cpu EPYC-Rome`: S08 (`op-5ry.12`).
+- Build `stable/15` i boot w TCG: S08 (`op-5ry.12`), zamknięty; build z Linuksa i KVM: S08b (`op-5ry.23`).
 - Strona 16 KiB bez rozgałęziania `vm`: S07 (`op-5ry.11`).
 
 ## Źródła

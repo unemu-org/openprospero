@@ -1,0 +1,11 @@
+Patches applied by tools/build/build.sh to the FreeBSD stable/15 checkout
+before building. Each one is a host workaround, not an OpenProspero change,
+and should go upstream so this directory can disappear.
+
+macos-libsysdecode-mktables.patch
+    lib/libsysdecode/mktables uses the GNU word-boundary escape \> in sed -E.
+    The sed bootstrapped on macOS links the macOS libc regex, which only
+    accepts \< \> with REG_ENHANCED, so the substitution silently fails and
+    tables.h contains raw #define lines (buildworld stops in libsysdecode).
+    The patch uses [[:alnum:]_] classes instead; output is byte-identical to
+    the original script run with GNU sed. Linux/FreeBSD hosts do not need it.
