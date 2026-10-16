@@ -8,10 +8,13 @@ a nie z własnego podsystemu.
 
 ## Decyzje
 
-- **DTrace jako jedyny mechanizm tracingu.** Personality dostarcza provider `systrace_orbis` (i
-  `systrace_prospero`) dokładnie tak, jak `sys/compat/linux` dostarcza `linux_systrace_args`. Daje to
-  argumenty, wynik i errno każdego syscalla bez nowego kodu w ścieżce syscalla
-  (S17 (`op-5ry.21`)).
+- **DTrace jako jedyny mechanizm tracingu.** Moduł `systrace_orbis` (i później `systrace_prospero`)
+  rejestruje sondy `syscall:orbis:<syscall>:entry|return`: provider `syscall`, moduł `orbis`, tak
+  jak `syscall:linux:…`. Argumenty mają typy z `syscalls.master`, a sonda `return` daje wynik i errno.
+  Kod generuje `orbis_systrace_args.c`; w ścieżce syscalla nie ma kodu personality. Wymaga haka
+  `SYSTRACE_ABI_HEADER` (ADR-011) i zależności od natywnego modułu `systrace`, bez której pierwszy
+  syscall po włączeniu sond kończy się panic (ten sam błąd jest w stockowym `systrace_linux`; S17
+  (`op-5ry.21`)).
 - **Własne sondy SDT** w miejscach, których syscall nie pokazuje: ładowanie modułu (dynlib), ioctl
   urządzeń Sony, użycie fake SBL, nieznany numer syscalla, nieznany ioctl.
 - **„Nieobsłużone” jest zawsze włączone.** Nieznany syscall, ioctl albo urządzenie daje jedną linię w
@@ -27,10 +30,17 @@ a nie z własnego podsystemu.
 
 | Element | Miejsce |
 |---|---|
-| Provider `systrace_orbis` | `sys/compat/orbis` (generowany z `syscalls.master`) |
+| Moduł `systrace_orbis` | `kernel/sys/modules/systrace_orbis`, argumenty generowane z `syscalls.master` |
+| Sonda `orbis:::nosys` i log nieznanych numerów (limit 10/s) | `sys/compat/orbis` |
 | Sondy SDT `sce` | `sys/compat/sce` |
 | Skrypty D | `tools/diagnostics/*.d` |
 | Konwerter śladu | `tools/diagnostics/trace2atlas` |
+
+## Ograniczenia
+
+- Narzędzia oparte na libproc (`dtrace -c`/`-p`, `truss`) nie obsługują procesów Sony; sondy działają,
+  gdy dtrace filtruje po `execname` albo `pid`. Wpływ na provider `pid` i `ustack()` jest nieznany
+  (spike `op-5ry.25`).
 
 ## Czego nie robimy
 

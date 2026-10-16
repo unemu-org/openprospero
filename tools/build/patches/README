@@ -1,6 +1,7 @@
 Patches applied by tools/build/build.sh to the FreeBSD stable/15 checkout
-before building. Each one is a host workaround, not an OpenProspero change,
-and should go upstream so this directory can disappear.
+before building. macos-* files are host workarounds applied only on macOS;
+the others are kernel hooks applied on every host. Each one should go
+upstream so this directory can disappear.
 
 macos-libsysdecode-mktables.patch
     lib/libsysdecode/mktables uses the GNU word-boundary escape \> in sed -E.
@@ -9,3 +10,17 @@ macos-libsysdecode-mktables.patch
     tables.h contains raw #define lines (buildworld stops in libsysdecode).
     The patch uses [[:alnum:]_] classes instead; output is byte-identical to
     the original script run with GNU sed. Linux/FreeBSD hosts do not need it.
+
+systrace-abi-header.patch  (all hosts; kernel hook, S17)
+    sys/cddl/dev/systrace/systrace.c only knows the ABIs it names in #ifdef
+    blocks (native, linux, linux32, freebsd32). The patch adds one generic
+    branch: when SYSTRACE_ABI_HEADER is defined, the file includes that
+    header for MODNAME/MAXSYSCALL/SYSCALLNAMES/SYSENT and the generated
+    *_systrace_args.c, and declares the module SYSTRACE_ABI_MODULE that
+    depends on SYSTRACE_ABI_DEPEND. kernel/sys/modules/systrace_orbis builds
+    the unchanged upstream systrace.c with it. The generated module also
+    depends on the native "systrace" module: only that module installs
+    systrace_probe_func, which syscallenter() calls for every ABI. Upstream
+    systrace_linux and systrace_freebsd32 lack this dependency and panic
+    (NULL call) when loaded without dtraceall (S17). Upstreamable; no
+    OpenProspero names in the FreeBSD tree.

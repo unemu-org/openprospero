@@ -37,20 +37,28 @@ Linux)
 	echo "unsupported host: $(uname -s)" >&2; exit 1 ;;
 esac
 
-# Host-specific fixes to the FreeBSD tree (see tools/build/patches/README).
-if [ "$(uname -s)" = Darwin ]; then
-	for p in "$REPO"/tools/build/patches/macos-*.patch; do
-		if git -C "$FREEBSD_SRC" apply --check "$p" 2>/dev/null; then
-			echo "==> applying $(basename "$p")"
-			git -C "$FREEBSD_SRC" apply "$p"
-		elif ! git -C "$FREEBSD_SRC" apply --check -R "$p" 2>/dev/null; then
-			echo "patch $p neither applies nor is applied" >&2; exit 1
-		fi
-	done
-fi
+# Changes to the FreeBSD tree (see tools/build/patches/README). macos-*
+# patches are host workarounds applied only on macOS; the others are kernel
+# hooks applied everywhere. Idempotent: an applied patch is skipped.
+for p in "$REPO"/tools/build/patches/*.patch; do
+	case "$(basename "$p")" in
+	macos-*) [ "$(uname -s)" = Darwin ] || continue ;;
+	esac
+	if git -C "$FREEBSD_SRC" apply --check "$p" 2>/dev/null; then
+		echo "==> applying $(basename "$p")"
+		git -C "$FREEBSD_SRC" apply "$p"
+	elif ! git -C "$FREEBSD_SRC" apply --check -R "$p" 2>/dev/null; then
+		echo "patch $p neither applies nor is applied" >&2; exit 1
+	fi
+done
 
 CLEANARG="--no-clean"
 [ "${CLEAN:-0}" = 1 ] && CLEANARG="--clean"
+
+# Out-of-tree kernel modules from kernel/sys/modules, built and installed
+# with the kernel (kern.post.mk LOCAL_MODULES; cross builds need
+# WITH_LOCAL_MODULES).
+LOCAL_MODULES=${LOCAL_MODULES:-orbis systrace_orbis}
 
 # WITH_DISK_IMAGE_TOOLS_BOOTSTRAP: build host makefs/mkimg/etdump in the
 # bootstrap stage; tools/build/mkimage.sh needs them on non-FreeBSD hosts.
@@ -60,6 +68,8 @@ mk() {
 	    -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP \
 	    TARGET=amd64 TARGET_ARCH=amd64 \
 	    KERNCONF=OPENPROSPERO KERNCONFDIR="$REPO/kernel/conf" \
+	    -DWITH_LOCAL_MODULES LOCAL_MODULES_DIR="$REPO/kernel/sys/modules" \
+	    LOCAL_MODULES="$LOCAL_MODULES" \
 	    "$@"
 }
 

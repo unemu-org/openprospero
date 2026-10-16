@@ -1,0 +1,38 @@
+; Orbis (PS4 11.00) system call table.
+;
+; S17 prototype: only the entries needed to show the systrace provider.
+; Numbers 1 and 4 are assumed FreeBSD-identical for the spike only; the
+; real table comes from measured numbers (chapter 03, S06).
+; Every number not listed returns ENOSYS through orbis_nosys(), which
+; logs one rate-limited line (chapter 10).
+;
+; Regenerate the orbis_*.c/h files with tools/build/sysent.sh.
+
+#include <sys/param.h>
+#include <sys/sysent.h>
+#include <sys/sysproto.h>
+#include <compat/orbis/orbis_proto.h>
+
+0	AUE_NULL	UNIMPL	nosys
+1	AUE_EXIT	NOPROTO|NORETURN {
+		void _exit(
+		    int rval
+		);
+	}
+2-3	AUE_NULL	UNIMPL	nosys
+4	AUE_WRITE	NOPROTO {
+		ssize_t write(
+		    int fd,
+		    _In_reads_bytes_(nbyte) const void *buf,
+		    size_t nbyte
+		);
+	}
+5-699	AUE_NULL	UNIMPL	nosys
+; Spike-only test call: returns a + c, EINVAL when a < 0, EFAULT on a bad s.
+700	AUE_NULL	STD {
+		int orbis_test(
+		    int a,
+		    _In_z_ const char *s,
+		    uint64_t c
+		);
+	}

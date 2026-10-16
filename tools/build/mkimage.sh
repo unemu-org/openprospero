@@ -10,7 +10,8 @@
 # Produces openprospero.raw and openprospero.qcow2 in output-dir.
 #
 # Environment: FREEBSD_SRC, MAKEOBJDIRPREFIX, JOBS, LLVM_VERSION, LLVM_BINDIR
-# as in build.sh; IMAGE_SIZE (UFS size, default 6g).
+# as in build.sh; IMAGE_SIZE (UFS size, default 6g); IMAGE_EXTRA (directory
+# copied to / of the image).
 #
 set -eu
 
@@ -44,6 +45,8 @@ mk() {
 	python3 "$FREEBSD_SRC/tools/build/make.py" $TOOLCHAIN --no-clean \
 	    -j"$JOBS" -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP TARGET=amd64 TARGET_ARCH=amd64 \
 	    KERNCONF=OPENPROSPERO KERNCONFDIR="$REPO/kernel/conf" \
+	    -DWITH_LOCAL_MODULES LOCAL_MODULES_DIR="$REPO/kernel/sys/modules" \
+	    LOCAL_MODULES="${LOCAL_MODULES:-orbis systrace_orbis}" \
 	    -DNO_ROOT DESTDIR="$STAGE" METALOG="$STAGE/METALOG" "$@"
 }
 
@@ -74,6 +77,20 @@ console="comconsole"
 autoboot_delay="1"
 beastie_disable="YES"
 EOT
+
+# Extra files: IMAGE_EXTRA=<dir> is copied to / of the image (tests, scripts).
+if [ -n "${IMAGE_EXTRA:-}" ]; then
+	( cd "$IMAGE_EXTRA" && find . -type d ) | while read -r d; do
+		[ -d "$STAGE/$d" ] && continue	# keep the base system's entry
+		mkdir -p "$STAGE/$d"
+		echo "$d type=dir uname=root gname=wheel mode=0755" >> "$STAGE/METALOG"
+	done
+	( cd "$IMAGE_EXTRA" && find . -type f ) | while read -r f; do
+		cp "$IMAGE_EXTRA/$f" "$STAGE/$f"
+		if [ -x "$IMAGE_EXTRA/$f" ]; then m=0755; else m=0644; fi
+		echo "$f type=file uname=root gname=wheel mode=$m" >> "$STAGE/METALOG"
+	done
+fi
 
 # makefs creates directories with mode 000 if their contents come first.
 env -i LC_COLLATE=C sort -u "$STAGE/METALOG" > "$STAGE/METALOG.sorted"

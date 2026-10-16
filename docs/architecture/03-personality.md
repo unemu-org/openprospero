@@ -19,7 +19,11 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   (`stat`, `dirent`, `kevent` 32 B) są identyczne w 9 i 11, więc `COMPAT_FREEBSD11` je pokrywa.
 - **Rozpoznanie ABI przy `exec`:** `e_type` Sony (`ET_SCE_EXEC` 0xFE00, `ET_SCE_EXEC_ASLR` 0xFE10,
   `ET_SCE_DYNAMIC` 0xFE18) plus obecność `PT_SCE_PROCPARAM`. Platformę (Orbis czy Prospero)
-  rozróżnia format modułu (rozdział 14), nie flaga w konfiguracji.
+  rozróżnia format modułu (rozdział 14), nie flaga w konfiguracji. Rozpoznaje je własny aktywator
+  `imgact_sce` zarejestrowany przez `EXEC_SET`, bo `imgact_elf.c` odrzuca `e_type` Sony (S17).
+- **Własny aktywator niesie wszystko, co `imgact_elf` daje za darmo:** `sv_coredump` (bo
+  `elf64_coredump` zakłada brandinfo ELF) i sloty UNIMPL tablicy jako `SY_THR_STATIC`, żeby
+  nieznany numer trafiał do handlera personality, a nie do natywnego `nosys` (S17).
 - **Typy jako kod generowany.** Każda struktura przekazywana przez ABI ma w nagłówku personality
   `_Static_assert` rozmiaru, wyrównania i offsetów pól. Pierwszy zestaw pochodzi z asercji orbsdk,
   zmierzonych na konsoli.

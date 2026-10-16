@@ -1,0 +1,38 @@
+diff --git a/sys/cddl/dev/systrace/systrace.c b/sys/cddl/dev/systrace/systrace.c
+index d8fe1a643..9d9ecafdc 100644
+--- a/sys/cddl/dev/systrace/systrace.c
++++ b/sys/cddl/dev/systrace/systrace.c
+@@ -102,6 +102,14 @@ extern const char *freebsd32_syscallnames[];
+ #define	MAXSYSCALL	FREEBSD32_SYS_MAXSYSCALL
+ #define	SYSCALLNAMES	freebsd32_syscallnames
+ #define	SYSENT		freebsd32_sysent
++#elif defined(SYSTRACE_ABI_HEADER)
++/*
++ * An ABI that lives outside this file, e.g. a compat module built out of
++ * tree.  The header includes the ABI's generated *_systrace_args.c and
++ * defines MODNAME, MAXSYSCALL, SYSCALLNAMES, SYSENT, SYSTRACE_ABI_MODULE
++ * (the module name) and SYSTRACE_ABI_DEPEND (the module providing SYSENT).
++ */
++#include SYSTRACE_ABI_HEADER
+ #else
+ /*
+  * The syscall arguments are processed into a DTrace argument array
+@@ -405,6 +413,18 @@ DEV_MODULE(systrace_freebsd32, systrace_modevent, NULL);
+ MODULE_VERSION(systrace_freebsd32, 1);
+ MODULE_DEPEND(systrace_freebsd32, dtrace, 1, 1, 1);
+ MODULE_DEPEND(systrace_freebsd32, opensolaris, 1, 1, 1);
++#elif defined(SYSTRACE_ABI_HEADER)
++/* Two levels so that the module names are macro-expanded before use. */
++#define	SYSTRACE_ABI_DECLARE(mod, dep)					\
++	DEV_MODULE(mod, systrace_modevent, NULL);			\
++	MODULE_VERSION(mod, 1);						\
++	MODULE_DEPEND(mod, dep, 1, 1, 1);				\
++	/* The native module installs systrace_probe_func for all ABIs. */ \
++	MODULE_DEPEND(mod, systrace, 1, 1, 1);				\
++	MODULE_DEPEND(mod, dtrace, 1, 1, 1);				\
++	MODULE_DEPEND(mod, opensolaris, 1, 1, 1)
++#define	SYSTRACE_ABI_DECLARE_X(mod, dep)	SYSTRACE_ABI_DECLARE(mod, dep)
++SYSTRACE_ABI_DECLARE_X(SYSTRACE_ABI_MODULE, SYSTRACE_ABI_DEPEND);
+ #else
+ DEV_MODULE(systrace, systrace_modevent, NULL);
+ MODULE_VERSION(systrace, 1);

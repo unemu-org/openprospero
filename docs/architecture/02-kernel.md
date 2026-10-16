@@ -15,10 +15,13 @@ Rebase na kolejne wydania 15.x ma być rutyną, a nie projektem.
   wskazuje ją przez `KERNCONFDIR`, więc nic nie jest kopiowane do drzewa FreeBSD. `DDB` i `GDB` nie
   są w `GENERIC` gałęzi `stable/15` (tylko w `sys/conf/std.debug`), więc ich jawne wpisanie jest
   konieczne, a nie tylko porządkiem (S08).
-- **Personality jako moduły kernela w drzewie**, budowane razem z kernelem, nie jako osobne `.ko`
-  wersjonowane osobno. Jeden build, jedna wersja.
-- **Haki poza `sys/compat` tylko przez ADR.** Każdy hak ma nazwę, uzasadnienie i test. Znane
-  kandydatki: rozmiar strony 16 KiB dla procesów personality (S07), nowe typy pamięci w `vm` (S02).
+- **Personality jako moduły kernela budowane razem z kernelem** przez `LOCAL_MODULES` z
+  `kernel/sys/modules` tego repozytorium (cross-build wymaga `-DWITH_LOCAL_MODULES`). Jeden build,
+  jedna wersja; poza tym nic w drzewie FreeBSD się nie zmienia (S17).
+- **Haki poza `sys/compat` tylko przez ADR-011.** Każdy hak ma nazwę, uzasadnienie, łatkę w
+  `tools/build/patches/` i test. Przyjęty: `SYSTRACE_ABI_HEADER` w `sys/cddl/dev/systrace/systrace.c`
+  (20 linii, bez nazw OpenProspero, kandydat do upstreamu; S17). Kandydatki: strona 16 KiB (S07),
+  typy pamięci w `vm` (S02).
 - **Wzorzec:** `sys/compat/linux` i `sys/compat/freebsd32`. To dwie istniejące personality FreeBSD;
   wszystko, co one robią (własny `sysentvec`, `imgact`, tablice generowane z `syscalls.master`,
   dostawca DTrace `systrace_*`), robimy tak samo.
@@ -29,9 +32,9 @@ Rebase na kolejne wydania 15.x ma być rutyną, a nie projektem.
 |---|---|---|
 | `syscalls.master` personality | `sys/compat/linux/syscalls.master` | Generowane tabele przez `makesyscalls` |
 | `sysentvec` | `linux_sysvec.c` | Osobny dla Orbis i Prospero |
-| `imgact` / brand ELF | `imgact_elf.c`, `elf_brand_list` | Rozpoznanie po `e_type` Sony (rozdział 03) |
+| `imgact` | własny aktywator `EXEC_SET` (`imgact_sce`), wzór `imgact_elf.c` | `imgact_elf.c` odrzuca `e_type` inne niż `ET_EXEC`/`ET_DYN` przed sprawdzeniem brandów, więc `elf_brand_list` nie wystarcza (S17) |
 | Urządzenia Sony | `make_dev` w `sys/compat/*` | Rozdział 07 |
-| Provider DTrace | `linux_systrace_args` | Rozdział 10 |
+| Provider DTrace | `linux_systrace_args`, `sys/cddl/dev/systrace` | Rozdział 10; generowany przez `tools/build/sysent.sh` (Lua 5.4) |
 
 ## Interfejsy
 
