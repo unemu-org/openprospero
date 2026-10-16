@@ -1,0 +1,125 @@
+# Project Instructions for AI Agents
+
+This file provides instructions and context for AI coding agents working on this project.
+
+<!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:1105d646 -->
+## Beads Issue Tracker
+
+This project uses **bd (beads)** for issue tracking. Run `bd prime` to see full workflow context and commands.
+
+### Quick Reference
+
+```bash
+bd ready              # Find available work
+bd show <id>          # View issue details
+bd update <id> --claim  # Claim work
+bd close <id>         # Complete work
+```
+
+### Rules
+
+- Use `bd` for ALL task tracking — do NOT use TodoWrite, TaskCreate, or markdown TODO lists
+- Run `bd prime` for detailed command reference and session close protocol
+- Use `bd remember` for persistent knowledge — do NOT use MEMORY.md files
+
+**Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/core-concepts/sync-concepts.md for details and anti-patterns.
+
+## Agent Context Profiles
+
+The managed Beads block is task-tracking guidance, not permission to override repository, user, or orchestrator instructions.
+
+- **Conservative (default)**: Use `bd` for task tracking. Do not run git commits, git pushes, or Dolt remote sync unless explicitly asked. At handoff, report changed files, validation, and suggested next commands.
+- **Minimal**: Keep tool instruction files as pointers to `bd prime`; use the same conservative git policy unless active instructions say otherwise.
+- **Team-maintainer**: Only when the repository explicitly opts in, agents may close beads, run quality gates, commit, and push as part of session close. A current "do not commit" or "do not push" instruction still wins.
+
+## Session Completion
+
+This protocol applies when ending a Beads implementation workflow. It is subordinate to explicit user, repository, and orchestrator instructions.
+
+1. **File issues for remaining work** - Create beads for anything that needs follow-up
+2. **Run quality gates** (if code changed) - Tests, linters, builds
+3. **Update issue status** - Close finished work, update in-progress items
+4. **Handle git/sync by active profile**:
+   ```bash
+   # Conservative/minimal/default: report status and proposed commands; wait for approval.
+   git status
+
+   # Team-maintainer opt-in only, unless current instructions forbid it:
+   git pull --rebase
+   git push
+   git status
+   ```
+5. **Hand off** - Summarize changes, validation, issue status, and any blocked sync/commit/push step
+
+**Critical rules:**
+- Explicit user or orchestrator instructions override this Beads block.
+- Do not commit or push without clear authority from the active profile or the current user request.
+- If a required sync or push is blocked, stop and report the exact command and error.
+<!-- END BEADS INTEGRATION -->
+
+
+## Build & Test
+
+Nothing builds yet. The kernel build and VM image come with F3 (`op-5ry.3`).
+
+## Architecture Overview
+
+OpenProspero is a FreeBSD stable/15 kernel fork with Orbis (PS4 11.00) and Prospero (PS5 7.00)
+syscall personalities that run original, unmodified Sony userspace. Read
+`docs/architecture/README.md` first. The technical plan (milestones, ADR-000 to ADR-010) is the
+Claude Docs document "OpenProspero — plan techniczny v3":
+https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6
+
+Guiding rule (ADR-010): as few moving parts as possible. Use a mechanism FreeBSD already has before
+writing a new one. Any new process, protocol, format or build needs a justification in a chapter or
+an ADR.
+
+## Conventions & Patterns
+
+### What lives where
+
+- **Work** (spikes, foundations, milestone tasks, open questions) lives in beads.
+- **Knowledge** (how the system is built, decisions, risk map) lives in `docs/architecture/` and in
+  ADRs. Never copy chapter or ADR content into a bead; link to it instead.
+- Facts about Sony's ABI come from orbdata (OrbAtlas) and are referenced, never retyped
+  (chapter 11).
+
+### Beads memories
+
+`bd remember` is only for facts that concern every contributor and are not already in
+`docs/architecture/`, an ADR or this file: tooling gotchas, repository conventions, traps found
+during work. Personal setup (local paths, machines, consoles, credentials) and personal preferences
+never go there. Before adding one, check `bd memories <keyword>` and update instead of duplicating.
+
+### Beads layout
+
+- Epic `op-5ry`: architecture spikes. `F1`–`F4` are foundations (type `task`, label `fundament`).
+  `S01`–`S18` are spikes (type `spike`, label `spike`). Titles start with the spike key, e.g.
+  `S04: …`.
+- Epics `op-bmr` (M0), `op-5xv` (M1), `op-s98` (M2) and `op-gf6` (M3) hold milestone tasks. Each
+  milestone epic is blocked by the previous one, so its tasks become ready only after the gate.
+- A spike's or foundation's description holds the full content: question, foundations, what is
+  known, hypothesis, method, time box, result, done-when, what happens if the hypothesis fails,
+  what it feeds.
+
+### Spike workflow
+
+1. Pick work with `bd ready`; claim it with `bd update <id> --claim`.
+2. Record findings as notes: `bd update <id> --append-notes "…"`.
+3. **Closing a spike requires a document change first.** Update the architecture chapter or the
+   ADR the spike feeds, then close with a reason that names the change:
+   `bd close <id> --reason "Hypothesis held; updated docs/architecture/04-loader-dynlib.md"`.
+4. **Hypothesis failed:** create the plan B work as a new bead with
+   `--deps discovered-from:<spike id>`, update the risk map in
+   `docs/architecture/15-ryzyka.md`, then close the spike with a reason that says the hypothesis
+   failed and names the plan B bead.
+5. A new unknown found during work becomes a new spike under `op-5ry` with
+   `--deps discovered-from:<id>` and a row in the risk map.
+6. When a spike runs past its time box, write down what is known and ask the owner whether to
+   extend it, take plan B, or accept the risk in an ADR.
+
+### Git
+
+- Do not commit or push unless the owner asks. Report changed files and proposed commands instead.
+- Documentation and beads text is written in Polish; code, identifiers and commit messages in
+  English.

@@ -1,0 +1,69 @@
+# Architektura OpenProspero
+
+Ten katalog opisuje docelowy kształt systemu, rozdział po rozdziale. Plan techniczny (milestone'y,
+ADR-y, backlog) żyje w dokumencie „OpenProspero — plan techniczny v3”; tutaj jest to, **do czego
+dążymy** i **dlaczego tak**. Każda niewiadoma, która może zmienić kształt rozdziału, ma własny spike
+w beads (epic `op-5ry`), a mapa ryzyka w [15-ryzyka.md](15-ryzyka.md).
+
+## Zasada nadrzędna: jak najmniej ruchomych części (ADR-010)
+
+Ruchoma część to wszystko, co może się zepsuć niezależnie od reszty: osobny proces, osobny protokół,
+osobny format danych, osobny build, osobna kopia tej samej wiedzy. Każda z nich wymaga testów,
+wersjonowania i diagnostyki. Dlatego:
+
+1. **Najpierw mechanizm, który FreeBSD już ma.** Jail, nullfs, devfs, `procctl(PROC_REAP_ACQUIRE)`,
+   DTrace, `sysentvec`, `imgact`, ATF/Kyua, `make buildkernel`. Własny kod piszemy dopiero, gdy
+   mechanizm FreeBSD nie pokrywa kontraktu Sony.
+2. **Kontrakt odtwarzamy tam, gdzie Sony go umieściło.** Jeśli libkernel oczekuje syscalla, robi to
+   kernel. Nie dokładamy procesu pośredniczącego, który musi być zsynchronizowany z kernelem.
+3. **Jeden protokół na jedną granicę.** Grafika ma jeden protokół między kernelem a runtime GPU,
+   niezależny od transportu (virtio w QEMU, kanał lokalny na bare metal).
+4. **Jedno źródło każdego faktu.** Fakty o ABI są w orbdata (OrbAtlas), stan implementacji jest
+   w `contracts/` tego repozytorium. Nic nie jest przepisywane ręcznie w dwóch miejscach.
+5. **Jeden backend na jedną warstwę.** Jeden renderer (Vulkan), jeden runtime GPU, jedna
+   konfiguracja kernela, jeden obraz VM.
+6. **Brak to błąd, nie sukces.** Każde nieobsłużone wywołanie, urządzenie albo usługa daje wpis
+   diagnostyczny i błąd, który zwróciłby oryginalny system. Nie ma cichych stubów.
+
+## Inwentarz ruchomych części (docelowy)
+
+| Część | Rodzaj | Dlaczego musi istnieć |
+|---|---|---|
+| Kernel OPENPROSPERO (fork FreeBSD stable/15) | binarium | Fundament; personality żyje w `sys/compat/*` |
+| `sys/compat/orbis`, `sys/compat/prospero` | kod kernela | Kontrakty ABI Sony |
+| Nadzorca (`opsupervisor`) | proces | Uruchamia init Sony w jailu i trzyma drzewo procesów |
+| Runtime GPU (`opgpu`) | proces | Tłumaczenie PM4/GCN na Vulkan; poza kernelem z powodu złożoności |
+| Protokół urządzenia GPU | specyfikacja | Jedyna granica kernel ↔ runtime GPU |
+| `contracts/` | dane w repo | Status `implemented` kontraktów (ADR-009) |
+| Obraz VM (QCOW2) | artefakt | Jedno środowisko dla Maca, Legiona i CI |
+
+Wszystko poza tą tabelą wymaga uzasadnienia w rozdziale albo w ADR. Usługi otwarte (M6) dochodzą jako
+procesy zastępujące oryginalne, nie jako nowa warstwa.
+
+## Rozdziały
+
+| # | Rozdział | Milestone |
+|---|---|---|
+| 01 | [System i warstwy](01-system.md) | całość |
+| 02 | [Kernel bazowy](02-kernel.md) | M0 |
+| 03 | [Personality ABI](03-personality.md) | M1, M4 |
+| 04 | [Loader i dynlib](04-loader-dynlib.md) | M2 |
+| 05 | [Pamięć](05-pamiec.md) | M3, M5 |
+| 06 | [Procesy, wątki, sygnały, zdarzenia](06-procesy-watki.md) | M3 |
+| 07 | [Pliki i urządzenia](07-pliki-urzadzenia.md) | M3 |
+| 08 | [Init, usługi i IPC](08-uslugi-ipc.md) | M4, M6 |
+| 09 | [Grafika](09-grafika.md) | M5, M7, M8 |
+| 10 | [Diagnostyka i tracing](10-diagnostyka.md) | M3+ |
+| 11 | [Kontrakty i źródła danych](11-kontrakty.md) | M1+ |
+| 12 | [Testy](12-testy.md) | całość |
+| 13 | [Środowiska, build i repozytorium](13-srodowiska-build.md) | M0, M8 |
+| 14 | [Prospero](14-prospero.md) | M4, M7 |
+| 15 | [Ryzyka i spiki](15-ryzyka.md) | całość |
+
+## Konwencje
+
+- Każdy rozdział ma sekcje: **Cel**, **Decyzje**, **Elementy**, **Interfejsy**, **Czego nie robimy**,
+  **Niewiadome** (z identyfikatorami spików w beads), **Źródła**.
+- „Fakt” w tych dokumentach ma źródło (repozytorium, plik, pomiar). Bez źródła to hipoteza i jest tak
+  nazwana.
+- Firmware referencyjny: PS4 11.00, PS5 7.00 (ADR-000).

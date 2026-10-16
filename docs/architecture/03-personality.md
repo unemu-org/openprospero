@@ -1,0 +1,62 @@
+# 03 — Personality ABI
+
+## Cel
+
+Proces Sony dostaje przy `exec` własny `sysentvec`: własną tablicę syscalli, własne typy, własne
+kody błędów i własny układ startu procesu. Natywne ABI FreeBSD zostaje nietknięte. Personality jest
+cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
+
+## Decyzje
+
+- **Tablica syscalli z numerów zmierzonych, nie z założeń.** ATL-88 zna 349 numerów syscalli
+  wołanych przez biblioteki PS4 11.00 (374 dla PS5 7.00). Tablica personality zawiera dokładnie te
+  numery, które są potrzebne; reszta zwraca `ENOSYS` z wpisem diagnostycznym.
+- **Numer nie oznacza semantyki FreeBSD.** Sony przenumerowało część wywołań: surowy `_umtx_op` 454
+  zwraca `ENOSYS`, a działa tylko eksport libkernel (orbsdk `abi/orbis_abi.h`). Każdy numer ma w
+  `contracts/` stan: *FreeBSD-identyczny* (potwierdzony pomiarem), *adapter* albo *własny Sony*.
+  ABI-146 z ps4-abi pokazało, że 127 cienkich wrapperów używa numerów wspólnych dla FreeBSD 9 i 11.
+- **Rodowód FreeBSD 9.** Orbis wywodzi się z linii FreeBSD 9 z backportami. Struktury sprzed ino64
+  (`stat`, `dirent`, `kevent` 32 B) są identyczne w 9 i 11, więc `COMPAT_FREEBSD11` je pokrywa.
+- **Rozpoznanie ABI przy `exec`:** `e_type` Sony (`ET_SCE_EXEC` 0xFE00, `ET_SCE_EXEC_ASLR` 0xFE10,
+  `ET_SCE_DYNAMIC` 0xFE18) plus obecność `PT_SCE_PROCPARAM`. Platformę (Orbis czy Prospero)
+  rozróżnia format modułu (rozdział 14), nie flaga w konfiguracji.
+- **Typy jako kod generowany.** Każda struktura przekazywana przez ABI ma w nagłówku personality
+  `_Static_assert` rozmiaru, wyrównania i offsetów pól. Pierwszy zestaw pochodzi z asercji orbsdk,
+  zmierzonych na konsoli.
+- **Kody błędów:** errno FreeBSD w kernelu; mapowanie na kody `SCE_KERNEL_ERROR_*` robi libkernel w
+  userspace (orbatlas decision-17). Kernel nie zna kodów Sony.
+
+## Elementy
+
+| Element | Plik | Zawartość |
+|---|---|---|
+| `orbis_syscalls.master` | `sys/compat/orbis` | Numery, sygnatury, odnośnik do faktu w orbdata |
+| `orbis_sysvec.c` | `sys/compat/orbis` | `sysentvec`, brand, układ stosu startowego, `sv_fixup` |
+| `orbis_misc.c` itd. | `sys/compat/orbis` | Adaptery syscalli własnych Sony |
+| `orbis_types.h` | generowany | Typy ABI z asercjami układu |
+
+## Interfejsy
+
+- Wejście: numer syscalla i argumenty w rejestrach zgodnie z konwencją amd64 FreeBSD (`syscall`,
+  numer w `rax`, argumenty w `rdi, rsi, rdx, r10, r8, r9`). Konwencja jest ta sama co FreeBSD;
+  ps4-abi-console-run potwierdził, że `syscall` niszczy `r8`, `r9` i `r10`.
+- Start procesu: `sv_fixup` buduje stos i auxv tak, jak oczekuje crt Sony. orbsdk zmierzył, że
+  punkt wejścia pliku wykonywalnego dostaje `rdi = ap`, `rsi = cleanup` (jak `_start` rtld FreeBSD).
+- Wyjście: errno FreeBSD w `rax` z flagą carry, jak w natywnym ABI.
+
+## Czego nie robimy
+
+- Nie kopiujemy tablicy syscalli FreeBSD 9 w całości „na zapas”.
+- Nie udajemy sukcesu dla nieznanego numeru.
+- Nie mapujemy kodów błędów Sony w kernelu.
+
+## Niewiadome
+
+- Które numery mają semantykę FreeBSD, a które własną: S06 (`op-5ry.10`).
+- Układ stosu startowego i auxv oczekiwany przez libkernel: S05 (`op-5ry.9`).
+
+## Źródła
+
+- orbatlas ATL-88, `.research/kernel-interfaces-survey.md`.
+- orbsdk `abi/orbis_abi.h`, `runtime/crt/start.S`.
+- ps4-abi ABI-146, orbatlas decision-4, decision-17, decision-20.

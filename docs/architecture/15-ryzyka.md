@@ -1,0 +1,104 @@
+# 15 — Ryzyka i spiki
+
+Celem spików jest to, żeby architektura nie zmieniła się w trakcie budowy w sposób, który wymusza
+przerabianie połowy systemu. Każda decyzja z tego katalogu, która
+może się okazać błędna, ma spike, który ją sprawdza **zanim** zależy od niej kod.
+
+## Jak spiki chronią architekturę
+
+1. **Każda ryzykowna decyzja ma spike, który może ją obalić.** Tabela niżej mapuje decyzję na spike,
+   skutek porażki i plan B. Decyzja bez spika to decyzja, której ryzyko oceniliśmy jako niskie.
+2. **Najpierw spiki o największym zasięgu.** Spike, którego porażka zmienia granicę między dużymi
+   częściami systemu (kernel ↔ userspace, protokół GPU), idzie przed spikiem, którego porażka zmienia
+   jeden plik.
+3. **Zmiany zamykamy za stabilnymi granicami.** Trzy granice traktujemy jako kontrakty od pierwszego
+   dnia: tablica syscalli personality, protokół urządzenia GPU i format `contracts/`. Jeśli spike
+   obali decyzję po jednej stronie granicy, druga strona się nie zmienia.
+4. **Spike kończy się zmianą dokumentu.** Wynik trafia do rozdziału architektury albo do ADR. Dopiero
+   wtedy kod może zależeć od decyzji.
+
+## Fundamenty
+
+Spiki dzielą cztery narzędzia (fundamenty, też w beads). Budujemy je raz, przed spikami, i zostają w projekcie jako
+infrastruktura testów.
+
+| # | Fundament | Używają | Zostaje jako |
+|---|---|---|---|
+| F1 | Eksperymenty różnicowe (`op-5ry.1`) | S01–S07, S13, S15 | Testy referencyjne |
+| F2 | Mapa interfejsów kernela (ATL-88) (`op-5ry.2`) | S01–S03, S05, S06, S13, S15, S18 | Źródło `contracts/` |
+| F3 | Laboratorium kernela (`op-5ry.3`) (zawiera S08 i S17) | S04, S05, S07, S18 | Zalążek M1 |
+| F4 | Odtwarzacz zrzutów PM4 (`op-5ry.4`) | S01, S10, S11 | Testy regresji `opgpu` |
+
+## Mapa ryzyka
+
+Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje ruchomą część;
+**średni** — zmienia jeden rozdział; **mały** — zmienia dane albo środowisko.
+
+| Decyzja (rozdział) | Spike | Jeśli hipoteza upadnie | Plan B | Zasięg |
+|---|---|---|---|---|
+| Kernel nie interpretuje PM4; jeden protokół GPU (09) | S01 | Kernel Sony przetwarza strumień komend albo dokleja do niego dużo własnych pakietów | Sterownik `gc` emuluje tę część; protokół przenosi gotowe pakiety | duży |
+| Dynlib w kernelu (04) | S04 | Relokacje i symbole w kernelu są zbyt złożone | Helper w userspace za tym samym kontraktem syscalli | duży |
+| Init Sony bez PID 1, pod nadzorcą (08) | S15 | Init wymaga PID 1 albo cech, których jail nie daje | Init jako PID 1 w osobnej instancji (VM albo jail z `init` Sony) | duży |
+| Runtime GPU z unemups4 (09) | S11 | Crate'y są splecione z emulatorem | Nowa warstwa wejścia; dekoder i rekompilator z unemups4 zostają | średni |
+| Direct memory na obiektach `vm` (05) | S02 | Semantyka wymaga zmian w `vm` | Nazwany hak w `vm` z ADR | średni |
+| Strona 16 KiB w `sys/compat` (05) | S07 | Wymaga zmian w `vm` | Nazwany hak w `vm` z ADR | średni |
+| Equeue = kqueue (06) | S03 | Equeue to osobny mechanizm | Własny obiekt zdarzeń w `sys/compat/sce` | średni |
+| Drzewo plików = jail + nullfs (07) | S18 | Kod Sony zależy od zachowań, których nullfs nie daje | Warstwa ścieżek w personality (wzór `kern_alternate_path`) | średni |
+| Spójność pamięci w runtime (09) | S10 | Koszt hashowania i kopii jest za duży | Ochrona zapisu stron eksportowana przez kernel | średni |
+| Loader PS5 jako gałąź `imgact_sce` (14) | S12 | Format PS5 wymaga osobnego loadera | Osobny `imgact_prospero` | średni |
+| DTrace jako jedyny tracing (10) | S17 | Provider dla nowej personality nie działa | Sondy SDT ręcznie w adapterach | mały |
+| Mac jako host M5 (13) | S09 | vhost-user nie działa na macOS | Główna pętla M5 na Legionie bez okna | mały |
+| Build z Linuksa (13) | S08 | Cross-build nie działa | VM-ka buildowa FreeBSD na Legionie | mały |
+| Klasy numerów syscalli (03) | S06, S13 | Więcej numerów ma semantykę Sony | Więcej adapterów; granica się nie zmienia | mały |
+| Lista inicjalizacji (03, 04) | S05 | Dłuższa lista | Więcej pracy w M3; architektura bez zmian | mały |
+| Polityki z authinfo (08) | S16 | authinfo niedostępne | Polityki z jawnych założeń | mały |
+| Harness PS5 (12) | S14 | Brak loadera payloadów na 7.00 | Testy referencyjne PS5 tylko statycznie | mały |
+
+## Fale
+
+| Fala | Co | Warunek wejścia |
+|---|---|---|
+| 0 | F2 (w orbatlas), F1 część konsolowa, F3 (S08 + S17) | — |
+| 1 | **S01, S04, S15** (zasięg duży) | F1, F2, F3 |
+| 2 | S11, S02, S07, S03, S18, S12 (zasięg średni); F4 powstaje w S11 | Fala 1 dla obszaru |
+| 3 | S10, S06, S05, S13, S16, S14, S09 | F4 dla S10; S14 dla S13 |
+
+S15 wymaga harnessu PS5 tylko w części dynamicznej; część statyczna (z F2) idzie w fali 1.
+
+## Zasady
+
+- Stan, zależności i notatki spików są w beads (epic `op-5ry`); `bd ready` pokazuje, które spiki można zacząć. Fale niżej to widok poglądowy.
+- Zamknięcie spika: zmiana w rozdziale architektury albo ADR, potem `bd close <id> --reason "<co zmieniono>"`.
+- Hipoteza upadła: plan B jako nowy bead z `--deps discovered-from:<id>` i aktualizacja tabeli w tym rozdziale.
+
+- Eksperymenty z F1 i narzędzia F2–F4 zostają w repozytorium jako testy i infrastruktura.
+- Do wyrzucenia jest tylko kod prototypu, który przegrał (np. wariant odrzucony w S04).
+- Spike ma limit czasu. Po jego przekroczeniu zapisujemy, co wiemy, i decydujemy: przedłużyć, przyjąć
+  plan B albo przyjąć ryzyko jawnie w ADR.
+
+## Identyfikatory w beads
+
+| Spike | Bead |
+|---|---|
+| F1 | `op-5ry.1` |
+| F2 | `op-5ry.2` |
+| F3 | `op-5ry.3` |
+| F4 | `op-5ry.4` |
+| S01 | `op-5ry.5` |
+| S02 | `op-5ry.6` |
+| S03 | `op-5ry.7` |
+| S04 | `op-5ry.8` |
+| S05 | `op-5ry.9` |
+| S06 | `op-5ry.10` |
+| S07 | `op-5ry.11` |
+| S08 | `op-5ry.12` |
+| S09 | `op-5ry.13` |
+| S10 | `op-5ry.14` |
+| S11 | `op-5ry.15` |
+| S12 | `op-5ry.16` |
+| S13 | `op-5ry.17` |
+| S14 | `op-5ry.18` |
+| S15 | `op-5ry.19` |
+| S16 | `op-5ry.20` |
+| S17 | `op-5ry.21` |
+| S18 | `op-5ry.22` |

@@ -1,0 +1,8 @@
+{
+  "enabledPlugins": {
+    "beads@beads-marketplace": true
+  },
+  "attribution": {
+    "sessionUrl": false
+  }
+}

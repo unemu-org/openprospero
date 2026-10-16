@@ -1,0 +1,103 @@
+# 09 — Grafika
+
+## Cel
+
+Oryginalny libSceGnmDriver (później AGC) działa bez zmian. Kernel przekazuje jego submity jednym
+protokołem do jednego procesu, runtime GPU (`opgpu`), który tłumaczy PM4 i shadery GCN na Vulkan.
+W QEMU protokół idzie przez virtio i vhost-user, na bare metal przez kanał lokalny. Runtime jest ten
+sam w obu trybach; zmienia się tylko transport i GPU pod spodem.
+
+```
+Proces Orbis: libSceGnmDriver składa PM4 (DCB) i shadery GCN w direct memory
+   │ ioctl submitu / flipu
+   ▼
+sys/compat/orbis/gc: walidacja, kolejki, eksport mapowań VA → strona, przerwania fence
+   │ protokół urządzenia GPU (jedna specyfikacja)
+   ├── QEMU (M5): virtqueue + vhost-user, wspólna pamięć gościa i hosta
+   └── bare metal (M8): kanał lokalny w systemie
+   ▼
+opgpu: dekoder PM4, rejestry cieni, GCN → SPIR-V, detiling, model zasobów, fence, flip
+   ▼
+Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na bare metal
+```
+
+## Decyzje
+
+- **GNM przed AGC.** M5 to GNM dla procesów Orbis (wymaga tylko M3). AGC i GUI PS5 to M7.
+- **Kernel nie interpretuje PM4.** Sterownik `gc` waliduje bufory (czy adresy należą do procesu i są
+  GPU-visible), kolejkuje i przekazuje listę: adres, długość, kolejka. Dekodowanie jest w `opgpu`.
+- **Jeden protokół, niezależny od transportu.** Komunikaty: utwórz/zniszcz kontekst, aktualizacja
+  mapowań, submit (lista IB), fence zakończony, flip, zdarzenie VideoOut. Wersjonowanie od pierwszej
+  wersji. Ta sama definicja dla virtio i kanału lokalnego.
+- **Runtime GPU z unemups4.** Dekoder PM4 i rejestry cieni (`crates/gnm`), tiling (`core/tiling.rs`),
+  interpreter i rekompilator GCN → SPIR-V (`crates/gcn`), backend Vulkan (`crates/gpu`, `ash`).
+  Crate'y przechodzą na BSD (ADR-007, ADR-008). Punkt wejścia zmienia się z HLE `sceGnmSubmit*` na
+  komunikaty protokołu (S11 (`op-5ry.15`)).
+- **Jeden renderer: Vulkan.** Na Macu przez MoltenVK. Natywny Metal tylko wtedy, gdy pomiary pokażą,
+  że MoltenVK jest wąskim gardłem.
+- **Mac jest hostem M5.** GNM potrzebuje tylko procesu Orbis, więc TCG wystarcza do testów
+  funkcjonalnych, a obraz trafia do okna. Legion uruchamia te same testy na KVM bez ekranu, z renderem
+  do pliku i porównaniem obrazów.
+- **Natywnie nie znaczy bez tłumaczenia.** Na bare metal CPU działa natywnie, ale PS4 to gfx7
+  (Liverpool), a współczesne karty AMD to RDNA. Passthrough przy zgodnej generacji GPU (karta gfx7
+  dla GNM, RDNA2 dla AGC) jest opcją po M8, poza planem.
+
+## Ścieżka submitu
+
+1. libSceGnmDriver pisze PM4 i shadery GCN do direct memory. CPU i GPU widzą te same adresy.
+2. Submit idzie przez ioctl. mesa-ps4 woła `sceGnmSubmitCommandBuffers` bez CCB; łańcuchy
+   `IT_INDIRECT_BUFFER` spłaszcza, bo gfx7 nie ma IB3.
+3. Kernel eksportuje mapowania stron GPU-visible z atrybutami (garlic/onion, WB/WC).
+4. `opgpu` przechodzi po PM4, utrzymuje rejestry Liverpoola, przy draw buduje pipeline Vulkana,
+   tłumaczy shadery z cache po hashu, zamienia deskryptory T#/V# na zasoby, wykonuje detiling.
+5. `EVENT_WRITE_EOP` staje się fence Vulkana. Po sygnale `opgpu` zapisuje etykietę w pamięci procesu
+   i wysyła „fence zakończony”; kernel wyzwala zdarzenie kqueue procesu (rozdział 06).
+6. VideoOut rejestruje bufory i wysyła flip. `opgpu` prezentuje obraz spod tego adresu: okno, plik
+   albo KMS.
+
+## Spójność pamięci
+
+PS4 ma wspólną pamięć CPU i GPU: gra pisze dane CPU i czyta wyniki GPU bez kopiowania. `opgpu` musi
+wykrywać zapisy CPU (hash albo ochrona zapisu stron) i oddawać wyniki GPU do pamięci procesu przy
+fence. Kopie można ominąć przez `VK_EXT_external_memory_host` (RADV go ma, MoltenVK do sprawdzenia).
+Strategia: S10 (`op-5ry.14`).
+
+## Elementy
+
+| Element | Miejsce |
+|---|---|
+| Sterownik `gc` i VideoOut | `sys/compat/orbis/dev/gc`, `.../videoout` |
+| Sterownik virtio (gość) | `sys/dev/virtio/opgpu` |
+| Specyfikacja protokołu | `graphics/protocol/SPEC.md` |
+| `opgpu` | `graphics/` (crate'y z unemups4) |
+| Transport vhost-user (host) | `graphics/transport/vhost` |
+| Transport lokalny (bare metal) | `graphics/transport/local` |
+| AGC (M7) | `graphics/agc/` |
+
+## Testy
+
+- Korpus GNM: mesa-ps4 (RADV na libSceGnmDriver) i port VK-GL-CTS (6590 testów) generują znane dobre
+  strumienie PM4 przez oryginalny sterownik.
+- Wyrocznie: zrzuty PM4 z konsoli (`ps4-gnm-scrape`) i interpreter GCN z unemups4.
+- Integracja: homebrew z orbsdk, potem gry.
+
+## Czego nie robimy
+
+- Nie forkujemy QEMU.
+- Nie piszemy drugiego renderera (Metal) ani drugiego runtime.
+- Nie wkładamy dekodera PM4 ani kompilatora shaderów do kernela.
+
+## Niewiadome
+
+- Ioctl GPU, submit i flip: S01 (`op-5ry.5`).
+- Direct memory i eksport mapowań: S02 (`op-5ry.6`).
+- Zdarzenia EOP i flip w equeue: S03 (`op-5ry.7`).
+- vhost-user na macOS: S09 (`op-5ry.13`).
+- Spójność pamięci: S10 (`op-5ry.14`).
+- Wydzielenie runtime z unemups4: S11 (`op-5ry.15`).
+
+## Źródła
+
+- mesa-ps4 `src/amd/common/ac_orbis_drm.c`, `src/vulkan/wsi/wsi_orbis.c`; ps4-mesa-docs `docs/PLAN.md`,
+  `docs/research/01-submission.md`, `cts.md`.
+- unemups4 `crates/gnm`, `crates/gcn`, `crates/gpu`, `core/src/tiling.rs`, `tools/ps4-gnm-scrape`.
