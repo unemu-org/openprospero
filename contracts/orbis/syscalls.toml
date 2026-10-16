@@ -59,3 +59,96 @@ fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.LYbbZxXNAns"   # 
 class = "sony"
 status = "partial"  # op 7 (text in rsi, console-settled 2026-09-26) only; every other op is logged and fails ENOSYS
 test = "tests/orbis/images/syscalls.c"
+
+# --- Dynamic linking (S04, sys/compat/sce/sce_dynlib*.c). Arguments and structures as libkernel
+# 11.00 uses them, READ from its disassembly (docs/research/s04-dynlib.md). A `fact` of the form
+# "read:libkernel.sprx@11.00#<addr>" is a reading of the image, not an orbdata record: orbdata
+# has no export that reaches the number alone (chapter 11 gap, reported in S04).
+
+[[syscall]]
+nr = 591
+name = "dynlib_dlsym"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.LwG8g3niqwA"   # sceKernelDlsym @0x2c6f0: nr 591, arguments unmoved
+class = "sony"
+status = "partial"   # plain names and 11-character NID text; NID text acceptance assumed (console E1)
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 592
+name = "dynlib_get_list"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.u+mlUkWpU3Y"   # sceKernelGetModuleListInternal @0x2c880; READ: stub 0x1cd0 (handles, max, size_t *count)
+class = "sony"
+status = "partial"   # load order; the console lists system modules too (33 entries), the prototype only what it loaded
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 594
+name = "dynlib_load_prx"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.nZHk+lpqwVQ"   # __sys_dynlib_load_prx @0x1d10: nr 594; READ: (path, flags, int *handle, 0)
+class = "sony"
+status = "partial"   # flags ignored; maps by copying, no sandbox paths
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 595
+name = "dynlib_unload_prx"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.GQli4UAXTfQ"   # __sys_dynlib_unload_prx @0x1d30: nr 595; READ: (handle, flags, 0)
+class = "sony"
+status = "partial"   # reference count only; the last unload does not unmap
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 596
+name = "dynlib_do_copy_relocations"
+fact = "read:libkernel.sprx@11.00#0x1d50"   # stub; called once by the rtld at 0x29ea1, no arguments
+class = "sony"
+status = "partial"   # returns 0; R_X86_64_COPY is refused by the relocation loop
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 598
+name = "dynlib_get_proc_param"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.959qrazPIrg"   # sceKernelGetProcParam @0x1a790: nr 598; READ: (void **param, size_t *size)
+class = "sony"
+status = "implemented"
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 599
+name = "dynlib_process_needed_and_relocate"
+fact = "read:libkernel.sprx@11.00#0x1d90"   # stub; the first call of libkernel's entry (0x286d2)
+class = "sony"
+status = "partial"   # loads DT_SCE_NEEDED_MODULE from the executable's directory, sce_module/, /system/common/lib (search order assumed)
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 608
+name = "dynlib_get_info_ex"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.HZO7xOos4xc"   # sceKernelGetModuleInfoInternal @0x2c9f0; READ: stub 0x1eb0 (handle, flags, info 0x1a8)
+class = "sony"
+status = "partial"   # flags 1/2 not distinguished; eh_frame and reserved fields not filled
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 649
+name = "dynlib_get_obj_member"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.6eh9QGpaRWw"   # dynlib_get_obj_member @0x2310: nr 649; READ: indexes 1 init, 2 fini, 8 module param
+class = "sony"
+status = "partial"   # other indexes EINVAL with a log line
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 659
+name = "dynlib_get_list2"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.P0jjY6bxakI"   # __sys_dynlib_get_list2 @0x2410: nr 659; console: 1 entry where 592 listed 33
+class = "sony"
+status = "partial"   # same list as 592 (the console's narrower selection is not established)
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 165
+name = "sysarch"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.b7uXQmnfB2s"   # sysarch @0xf70: nr 165, kernel_arity 2; amd64_set_fsbase (3SVaehJvYFk) also reaches 165
+class = "freebsd"
+status = "implemented"
+test = "tests/orbis/dynlib/main.c"

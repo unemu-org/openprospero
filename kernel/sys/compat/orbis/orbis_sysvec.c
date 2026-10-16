@@ -21,6 +21,7 @@
 #include <machine/md_var.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 #include <compat/orbis/orbis_syscall.h>
 
@@ -84,6 +85,21 @@ orbis_fetch_syscall_args(struct thread *td)
 	return (error);
 }
 
+/* The dynamic linker's table lives in p_emuldata (sys/compat/sce). */
+static void
+orbis_onexit(struct proc *p)
+{
+	sce_proc_free(p);
+	exit_onexit(p);
+}
+
+static void
+orbis_onexec_old(struct thread *td)
+{
+	sce_proc_free(td->td_proc);
+	exec_onexec_old(td);
+}
+
 static void
 orbis_sysvec_init(void *arg __unused)
 {
@@ -102,6 +118,8 @@ orbis_sysvec_init(void *arg __unused)
 	orbis_sysvec.sv_fetch_syscall_args = orbis_fetch_syscall_args;
 	orbis_sysvec.sv_name = "Orbis ELF64";
 	orbis_sysvec.sv_flags &= ~SV_SIGSYS;
+	orbis_sysvec.sv_onexit = orbis_onexit;
+	orbis_sysvec.sv_onexec_old = orbis_onexec_old;
 
 	/*
 	 * Generated UNIMPL slots point at nosys() and are SY_THR_ABSENT, which

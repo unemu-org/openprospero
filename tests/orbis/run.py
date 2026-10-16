@@ -34,7 +34,9 @@ DTRACE = (
     "-n 'syscall:orbis::return /execname == \"syscalls\"/ "
     "{ printf(\"DT return %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' "
     "-n 'orbis:::nosys { printf(\"DT nosys %d %s\\n\", (int)arg0, execname); }' "
-    "-n 'sce:::mdbg-out-text { printf(\"DT mdbg %s %s\\n\", execname, stringof(arg1)); }' &"
+    "-n 'sce:::mdbg-out-text { printf(\"DT mdbg %s %s\\n\", execname, stringof(arg1)); }' "
+    "-n 'syscall:orbis:dynlib_*:return /execname == \"dynlib_test\"/ "
+    "{ printf(\"DT dynlib %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' &"
     " i=0; until grep -q DTRACE-READY /tmp/dt.out 2>/dev/null || [ $i -ge 120 ];"
     " do sleep 1; i=$((i+1)); done; echo dtrace-waited=$i"
 )
@@ -109,6 +111,10 @@ def main():
         o = r.sh("./exp-loader-hello; echo rc=$?")
         r.check("exp-loader runs ps4-abi's hello", "rc=0" in o and "<118>run.end hello" in o, o)
 
+        o = r.sh("cd /root/orbis/dynlib && ./dynlib_test; echo rc=$?; cd /root/orbis")
+        r.check("S04 dynlib_test: every check passes", "rc=0" in o and "FAIL" not in o, o)
+        dyn_out = o
+
         o = r.sh("cd /tmp && /root/orbis/crash; echo rc=$?; readelf -h crash.core | "
                  "grep -E 'Type:|Machine:'; cd /root/orbis")
         r.check("a crashing Sony process dumps an ELF core", "CORE" in o and "X86-64" in o, o)
@@ -124,6 +130,9 @@ def main():
             (r"DT nosys 650 syscalls", "orbis:::nosys inside the table"),
             (r"DT nosys 5000 syscalls", "orbis:::nosys beyond the table"),
             (r"DT mdbg exp-loader-hello60\S* <118>run.begin hello601", "sce:::mdbg-out-text"),
+            (r"DT dynlib dynlib_process_needed_and_relocate = 0 errno 0", "systrace: 599"),
+            (r"DT dynlib dynlib_get_info_ex = 0 errno 0", "systrace: 608"),
+            (r"DT dynlib dynlib_dlsym = -1 errno 3", "systrace: 591 ESRCH"),
         ]:
             r.check(what, re.search(want, o), "")
 
@@ -168,6 +177,18 @@ def main():
                 # Informational: dlsym (591) is M2/M3, so the calls and the firmware stamp differ.
                 print(f"INFO  hello vs console record: {len(only_console)} line(s) only on the "
                       f"console, {len(only_vm)} only in the VM ({d}/diff-vs-console.txt)")
+
+    # S04 differential: the kernel's binding, TLS offsets and init against the host oracle that
+    # reads the same images (tests/orbis/dynlib_oracle.py).
+    try:
+        import dynlib_oracle
+        want = dynlib_oracle.expected(os.path.join(a.out, "extra", "root", "orbis", "dynlib"))
+        got = [l[l.find("<118>"):].strip() for l in klog.text_of(
+            [x.decode("utf-8", "replace") for _, x in c.lines]) if "<118>sce.dynlib" in l]
+        for w in want:
+            r.check(f"S04 oracle: {w[len('<118>sce.dynlib '):][:70]}", w in got, f"got {got}")
+    except Exception as e:  # noqa: BLE001
+        r.check("S04 oracle", False, repr(e))
 
     with open(os.path.join(a.out, "checks.txt"), "w") as f:
         for name, ok, detail in r.results:

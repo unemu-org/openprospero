@@ -1,0 +1,293 @@
+/* S04 test executable (ET_SCE_EXEC_ASLR after orbis-elf). It imports testmod_add and
+ * testmod_name_ok from testmod by NID, keeps two thread-locals in static TLS, and checks the dynlib
+ * syscalls.
+ *
+ * Freestanding: s04_rtld() below is the smallest stand-in for what libkernel's user-space rtld does
+ * on the console at process start (READ from libkernel 11.00, docs/research/s04-dynlib.md):
+ *   599 (kernel loads needed modules and relocates everything), 596 (copy relocations),
+ *   static TLS for handle 0 from 608's tls_* fields with the TCB and DTV set up in user space,
+ *   then for every listed handle except 0: init(0, 0, dlsym(h, "module_start")), in list order.
+ * So the kernel prototype is exercised through the same split as the console's.
+ *
+ * Every line goes through mdbg_service (601); "dynlib: " lines are for people, "<118>sce.dynlib "
+ * lines are the evidence tests/orbis/run.py and the differential check read.
+ */
+#include <stdint.h>
+
+typedef unsigned long u64;
+
+struct process_param {
+	uint64_t size;
+	uint32_t magic;
+	uint32_t entry_count;
+	uint64_t sdk_version;
+	const void *unknown_18[4];
+	const void *libc_param;
+	const void *mem_param;
+	const void *fs_param;
+};
+/* PT_SCE_PROCPARAM after orbis-elf; layout as orbsdk's crt1 (doc-22). */
+__attribute__((section(".data.sce_process_param"), aligned(16), used))
+static struct process_param process_param = {
+	.size = sizeof process_param, .magic = 0x4942524f, .entry_count = 3, .sdk_version = 0x01000051,
+};
+
+/* dynlib_get_info_ex (608), as in kernel/sys/compat/sce/sce_dynlib.h. */
+struct info_ex {
+	uint64_t size;
+	char name[256];
+	uint32_t handle;
+	uint32_t tls_index;
+	uint64_t tls_init_addr;
+	uint32_t tls_init_size, tls_size, tls_offset, tls_align;
+	uint64_t init_proc, fini_proc;
+	uint64_t reserved[2];
+	uint64_t eh_frame_hdr_addr, eh_frame_addr;
+	uint32_t eh_frame_hdr_size, eh_frame_size;
+	struct { uint64_t addr; uint32_t size, prot; } segments[4];
+	uint32_t segment_count, ref_count;
+};
+_Static_assert(sizeof(struct info_ex) == 0x1a8, "info_ex");
+
+extern int testmod_add(int, int);
+extern int testmod_name_ok(void);
+
+__thread int tls_value = 0x1234;
+__thread int tls_zero;
+
+/* The compiler may turn loops into calls to these. */
+__attribute__((visibility("hidden"))) void *memset(void *d, int c, unsigned long n)
+{
+	volatile unsigned char *p = d;
+	while (n--)
+		*p++ = (unsigned char)c;
+	return d;
+}
+__attribute__((visibility("hidden"))) void *memcpy(void *d, const void *s, unsigned long n)
+{
+	volatile unsigned char *p = d;
+	const unsigned char *q = s;
+	while (n--)
+		*p++ = *q++;
+	return d;
+}
+
+static long sc(long nr, long a, long b, long c, long d, long e, long f, int *failed)
+{
+	register long r10 __asm__("r10") = d;
+	register long r8 __asm__("r8") = e;
+	register long r9 __asm__("r9") = f;
+	unsigned char carry;
+	__asm__ volatile("syscall\n\tsetc %1"
+			 : "+a"(nr), "=r"(carry), "+r"(r10), "+r"(r8), "+r"(r9)
+			 : "D"(a), "S"(b), "d"(c)
+			 : "rcx", "r11", "memory", "cc");
+	*failed = carry != 0;
+	return nr;
+}
+
+/* --- output --------------------------------------------------------------------------------- */
+
+static void klog(const char *s)
+{
+	int f;
+	sc(601, 7, (long)s, 0, 0, 0, 0, &f);
+}
+
+struct line { char b[256]; unsigned n; };
+static void put(struct line *l, const char *s)
+{
+	while (*s && l->n < sizeof l->b - 2)
+		l->b[l->n++] = *s++;
+}
+static void hex(struct line *l, u64 v)
+{
+	int shift, started = 0;
+	put(l, "0x");
+	for (shift = 60; shift >= 0; shift -= 4) {
+		unsigned d = (v >> shift) & 0xf;
+		if (d || started || shift == 0) {
+			char c[2] = { (char)(d < 10 ? '0' + d : 'a' + d - 10), 0 };
+			put(l, c);
+			started = 1;
+		}
+	}
+}
+static void end(struct line *l)
+{
+	l->b[l->n++] = '\n';
+	l->b[l->n] = 0;
+	klog(l->b);
+	l->n = 0;
+}
+
+static int fails;
+static void check(int bit, int ok, const char *what)
+{
+	struct line l = { .n = 0 };
+	put(&l, ok ? "dynlib: ok   " : "dynlib: FAIL ");
+	put(&l, what);
+	end(&l);
+	if (!ok)
+		fails |= 1 << bit;
+}
+
+/* --- the libkernel stand-in --------------------------------------------------------------- */
+
+#define AMD64_SET_FSBASE 129
+static int handles[16];
+static u64 nhandles;
+static int testmod_handle = -1;
+static u64 testmod_base;
+static int init_calls;
+
+static int info(int h, struct info_ex *ie)
+{
+	int f;
+	ie->size = sizeof *ie;
+	sc(608, h, 1, (long)ie, 0, 0, 0, &f);
+	return f ? -1 : 0;
+}
+
+static void tls_setup(void)
+{
+	struct info_ex ie;
+	u64 off, area, tp, *tcb, *dtv;
+	int f;
+
+	if (info(0, &ie) != 0 || ie.tls_size == 0)
+		return;
+	/* libkernel: offset = round_up(tls_size, tls_align); block at tp - offset. */
+	off = (ie.tls_size + ie.tls_align - 1) & ~(u64)(ie.tls_align - 1);
+	check(20, off == ie.tls_offset, "608 tls_offset == round_up(tls_size, tls_align)\n");
+	area = (u64)sc(477, 0, 0x4000, 3, 0x1002, -1, 0, &f);	/* mmap anon RW */
+	if (f)
+		return;
+	tp = area + ((off + 0x1f) & ~(u64)0x1f);
+	memcpy((void *)(tp - off), (const void *)ie.tls_init_addr, ie.tls_init_size);
+	tcb = (u64 *)tp;
+	dtv = (u64 *)(area + 0x2000);
+	dtv[0] = 1;			/* generation */
+	dtv[1] = ie.tls_index;		/* highest index */
+	dtv[ie.tls_index + 1] = tp - off;
+	tcb[0] = tp;			/* %fs:0 self */
+	tcb[1] = (u64)dtv;		/* %fs:8 DTV */
+	sc(165, AMD64_SET_FSBASE, (long)&tp, 0, 0, 0, 0, &f);
+	check(21, !f, "sysarch(AMD64_SET_FSBASE)\n");
+}
+
+void s04_rtld(void)
+{
+	struct info_ex ie;
+	struct line l = { .n = 0 };
+	void (*init)(u64, u64, void *);
+	void *ms;
+	int f;
+	u64 i;
+	long r;
+
+	r = sc(599, 0, 0, 0, 0, 0, 0, &f);
+	check(16, !f && r == 0, "599 process_needed_and_relocate\n");
+	r = sc(596, 0, 0, 0, 0, 0, 0, &f);
+	check(17, !f && r == 0, "596 do_copy_relocations\n");
+	tls_setup();
+
+	r = sc(592, (long)handles, 16, (long)&nhandles, 0, 0, 0, &f);
+	check(18, !f && nhandles == 2 && handles[0] == 0, "592 get_list: the executable and testmod\n");
+	for (i = 0; i < nhandles; i++) {
+		if (info(handles[i], &ie) != 0)
+			continue;
+		put(&l, "<118>sce.dynlib object handle ");
+		hex(&l, (u64)handles[i]);
+		put(&l, " name ");
+		put(&l, ie.name);
+		put(&l, " tls_index ");
+		hex(&l, ie.tls_index);
+		put(&l, " tls_offset ");
+		hex(&l, ie.tls_offset);
+		put(&l, " init ");
+		hex(&l, ie.init_proc ? ie.init_proc - ie.segments[0].addr : 0);
+		put(&l, " segments ");
+		hex(&l, ie.segment_count);
+		end(&l);
+		if (handles[i] == 0)
+			continue;	/* libkernel skips the executable */
+		if (ie.name[0] == 't') {
+			testmod_handle = handles[i];
+			testmod_base = ie.segments[0].addr;
+		}
+		ms = 0;
+		if (sc(591, handles[i], (long)"module_start", (long)&ms, 0, 0, 0, &f) != 0 || f)
+			ms = 0;
+		init = (void (*)(u64, u64, void *))ie.init_proc;
+		if (init) {
+			init(0, 0, ms);
+			init_calls++;
+		}
+	}
+	check(19, init_calls == 1, "DT_INIT of testmod called once, by user space\n");
+}
+
+/* --- the program ------------------------------------------------------------------------------ */
+
+int main(void)
+{
+	struct line l = { .n = 0 };
+	void *sym = 0;
+	int f;
+	long r;
+
+	check(0, testmod_add(2, 3) == 1005, "testmod_add(2, 3) == 1005 (import by NID; DT_INIT ran once before)\n");
+	check(1, testmod_name_ok(), "module relocations: RELATIVE pointer and a JUMP_SLOT to its own export\n");
+	check(2, tls_value == 0x1234, "static TLS initialised from .tdata\n");
+	check(3, tls_zero == 0, "static TLS .tbss is zero\n");
+	tls_value++;
+	check(4, tls_value == 0x1235, "static TLS writable\n");
+
+	r = sc(591, testmod_handle, (long)"testmod_add", (long)&sym, 0, 0, 0, &f);
+	check(5, !f && r == 0 && sym == (void *)testmod_add, "591 dlsym(testmod, \"testmod_add\") == the bound import\n");
+	r = sc(591, testmod_handle, (long)"ZZeejhEpSsc", (long)&sym, 0, 0, 0, &f);
+	check(6, !f && r == 0 && sym == (void *)testmod_add, "591 dlsym by NID text\n");
+	r = sc(591, testmod_handle, (long)"no_such_symbol", (long)&sym, 0, 0, 0, &f);
+	check(7, f && r == 3, "591 dlsym of an unknown name fails ESRCH\n");
+	r = sc(591, 0, (long)"testmod_add", (long)&sym, 0, 0, 0, &f);
+	check(8, f && r == 3, "591 dlsym on handle 0 for a module's name fails ESRCH (console: ESRCH)\n");
+
+	{
+		struct info_ex ie;
+		const struct process_param *pp = 0;
+		u64 ppsize = 0, n2 = 0;
+		void *v = 0;
+		int h = -1, list2[16];
+
+		r = sc(594, (long)"/root/orbis/dynlib/testmod.prx", 0, (long)&h, 0, 0, 0, &f);
+		check(9, !f && h == testmod_handle, "594 load_prx of a loaded module returns its handle\n");
+		check(10, info(testmod_handle, &ie) == 0 && ie.ref_count == 2, "608 ref_count 2 after a second 594\n");
+		r = sc(595, testmod_handle, 0, 0, 0, 0, 0, &f);
+		check(11, !f && info(testmod_handle, &ie) == 0 && ie.ref_count == 1, "595 unload_prx drops ref_count to 1\n");
+		r = sc(598, (long)&pp, (long)&ppsize, 0, 0, 0, 0, &f);
+		check(12, !f && pp == &process_param && ppsize == 0x50 && pp->magic == 0x4942524f,
+		      "598 get_proc_param: the executable's PT_SCE_PROCPARAM\n");
+		r = sc(649, testmod_handle, 1, (long)&v, 0, 0, 0, &f);
+		check(13, !f && info(testmod_handle, &ie) == 0 && (u64)v == ie.init_proc, "649 index 1 == 608 init_proc\n");
+		r = sc(659, (long)list2, 16, (long)&n2, 0, 0, 0, &f);
+		check(14, !f && n2 == nhandles, "659 get_list2 lists the same objects\n");
+	}
+
+	/* Differential evidence: addresses relative to each object's base. */
+	put(&l, "<118>sce.dynlib bind testmod_add testmod+");
+	hex(&l, (u64)testmod_add - testmod_base);
+	put(&l, " testmod_name_ok testmod+");
+	hex(&l, (u64)testmod_name_ok - testmod_base);
+	end(&l);
+	put(&l, "<118>sce.dynlib tls tls_value tp-");
+	{
+		u64 tp, a = (u64)&tls_value, z = (u64)&tls_zero;
+		__asm__("mov %%fs:0, %0" : "=r"(tp));
+		hex(&l, tp - a);
+		put(&l, " tls_zero tp-");
+		hex(&l, tp - z);
+	}
+	end(&l);
+	return fails;
+}

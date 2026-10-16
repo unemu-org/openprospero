@@ -1,0 +1,799 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * In-kernel dynamic linking for Sony images (chapter 04, ADR-004).
+ *
+ * S04 PROTOTYPE. Loads an executable (ET_SCE_EXEC/ET_SCE_EXEC_ASLR) or a
+ * module (ET_SCE_DYNAMIC) into the current process, keeps a table of loaded
+ * objects in p_emuldata, resolves symbols by NID ("NID#lib#module", ids in
+ * the NID base64 alphabet) and applies relocations. Written from the image
+ * format as orbsdk's orbis-elf produces it (doc-18, doc-22) and the facts in
+ * docs/architecture/04-loader-dynlib.md; no Sony code.
+ *
+ * Not done (sized in docs/research/s04-*.md): unload and reference counts,
+ * DT_SCE_HASH lookups (linear scan here), dynamic TLS for later modules,
+ * mapping file pages copy-on-write instead of copying, RELRO re-protection
+ * after late binding, every relocation type a real module carries.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/kernel.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/mman.h>
+#include <sys/mutex.h>
+#include <sys/proc.h>
+#include <sys/ptrace.h>
+#include <sys/resourcevar.h>
+#include <sys/sx.h>
+#include <sys/ucred.h>
+#include <sys/vnode.h>
+#include <sys/elf64.h>
+
+#include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/pmap.h>
+#include <vm/vm_map.h>
+#include <vm/vm_extern.h>
+
+#include <crypto/sha1.h>
+
+#include <compat/sce/sce.h>
+#include <compat/sce/sce_dynlib.h>
+
+MALLOC_DEFINE(M_SCE_DYNLIB, "sce_dynlib", "Sony dynamic linker");
+
+/* Load address of a position-independent executable (assumed: the
+ * console's ASLR-off base for eboots is not measured here). */
+#define	SCE_EXEC_BASE		0x400000UL
+/* Where modules are placed (a hint; the map picks free space). */
+#define	SCE_MODULE_HINT		0x800000000UL
+#define	SCE_MAX_PHDRS		64
+
+/* --- per-process table -------------------------------------------------- */
+
+struct sce_proc *
+sce_proc_get(struct proc *p)
+{
+	struct sce_proc *sp, *old;
+
+	sp = p->p_emuldata;
+	if (sp != NULL)
+		return (sp);
+	sp = malloc(sizeof(*sp), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+	sx_init(&sp->lock, "sce_dynlib");
+	TAILQ_INIT(&sp->objs);
+	sp->next_handle = 1;
+	sp->next_tls_index = 1;
+	sp->static_tls_align = 16;
+	PROC_LOCK(p);
+	old = p->p_emuldata;
+	if (old == NULL)
+		p->p_emuldata = sp;
+	PROC_UNLOCK(p);
+	if (old != NULL) {
+		sx_destroy(&sp->lock);
+		free(sp, M_SCE_DYNLIB);
+		return (old);
+	}
+	return (sp);
+}
+
+void
+sce_proc_free(struct proc *p)
+{
+	struct sce_proc *sp;
+	struct sce_obj *obj;
+
+	PROC_LOCK(p);
+	sp = p->p_emuldata;
+	p->p_emuldata = NULL;
+	PROC_UNLOCK(p);
+	if (sp == NULL)
+		return;
+	/* The address space goes away with the process or the exec. */
+	while ((obj = TAILQ_FIRST(&sp->objs)) != NULL) {
+		TAILQ_REMOVE(&sp->objs, obj, link);
+		free(obj->dynlib, M_SCE_DYNLIB);
+		free(obj, M_SCE_DYNLIB);
+	}
+	sx_destroy(&sp->lock);
+	free(sp, M_SCE_DYNLIB);
+}
+
+struct sce_obj *
+sce_dynlib_find_handle(struct sce_proc *sp, int handle)
+{
+	struct sce_obj *obj;
+
+	TAILQ_FOREACH(obj, &sp->objs, link)
+		if (obj->handle == handle)
+			return (obj);
+	return (NULL);
+}
+
+/* --- NID ---------------------------------------------------------------- */
+
+static const char sce_nid_alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+static const uint8_t sce_nid_suffix[16] = {
+	0x51, 0x8d, 0x64, 0xa6, 0x35, 0xde, 0xd8, 0xc1,
+	0xe6, 0xb0, 0x39, 0xb1, 0xc3, 0xe5, 0x52, 0x30,
+};
+
+/* First 8 bytes of SHA-1(name || suffix), little-endian, 11 characters
+ * (chapter 04; orbsdk tools/nids/nid.py). */
+void
+sce_nid(const char *name, char out[12])
+{
+	SHA1_CTX ctx;
+	uint8_t digest[SHA1_RESULTLEN];
+	uint64_t v;
+	int i;
+
+	SHA1Init(&ctx);
+	SHA1Update(&ctx, name, strlen(name));
+	SHA1Update(&ctx, sce_nid_suffix, sizeof(sce_nid_suffix));
+	SHA1Final(digest, &ctx);
+	v = 0;
+	for (i = 7; i >= 0; i--)
+		v = (v << 8) | digest[i];
+	for (i = 0; i < 10; i++)
+		out[i] = sce_nid_alphabet[(v >> (58 - 6 * i)) & 0x3f];
+	out[10] = sce_nid_alphabet[(v & 0xf) << 2];
+	out[11] = '\0';
+}
+
+/* Decode a library or module id written in the NID alphabet. */
+static int
+sce_decode_id(const char *s, size_t len, int *idp)
+{
+	const char *c;
+	size_t i;
+	int v;
+
+	if (len == 0 || len > 3)
+		return (EINVAL);
+	v = 0;
+	for (i = 0; i < len; i++) {
+		c = strchr(sce_nid_alphabet, s[i]);
+		if (c == NULL || s[i] == '\0')
+			return (EINVAL);
+		v = v * 64 + (int)(c - sce_nid_alphabet);
+	}
+	*idp = v;
+	return (0);
+}
+
+/* "NID#lib#module" -> nid (11 chars), lib id, module id. */
+static int
+sce_parse_symname(const char *name, char nid[12], int *libid, int *modid)
+{
+	const char *h1, *h2;
+
+	h1 = strchr(name, '#');
+	if (h1 == NULL || h1 - name != 11)
+		return (EINVAL);
+	h2 = strchr(h1 + 1, '#');
+	if (h2 == NULL)
+		return (EINVAL);
+	memcpy(nid, name, 11);
+	nid[11] = '\0';
+	if (sce_decode_id(h1 + 1, h2 - h1 - 1, libid) != 0 ||
+	    sce_decode_id(h2 + 1, strlen(h2 + 1), modid) != 0)
+		return (EINVAL);
+	return (0);
+}
+
+/* --- reading the image ---------------------------------------------------- */
+
+static int
+sce_read(struct thread *td, struct vnode *vp, off_t off, void *buf, size_t len,
+    enum uio_seg seg)
+{
+	ssize_t resid;
+	int error;
+
+	error = vn_rdwr(UIO_READ, vp, buf, len, off, seg, IO_NODELOCKED,
+	    td->td_ucred, NOCRED, &resid, td);
+	if (error == 0 && resid != 0)
+		error = ENOEXEC;
+	return (error);
+}
+
+static const char *
+sce_str(struct sce_obj *obj, uint64_t off)
+{
+	if (obj->strtab == NULL || off >= obj->strsz)
+		return (NULL);
+	if (memchr(obj->strtab + off, '\0', obj->strsz - off) == NULL)
+		return (NULL);
+	return (obj->strtab + off);
+}
+
+/* A pointer to [off, off+len) of the dynlib copy, or NULL. */
+static const void *
+sce_dyn_at(struct sce_obj *obj, uint64_t off, uint64_t len)
+{
+	if (off > obj->dynlib_size || len > obj->dynlib_size - off)
+		return (NULL);
+	return (obj->dynlib + off);
+}
+
+static void
+sce_libref(struct sce_obj *obj, uint64_t val, bool is_module,
+    struct sce_libref *ref)
+{
+	ref->name = sce_str(obj, val & 0xffffffff);
+	ref->id = (val >> 48) & 0xffff;
+	ref->version = is_module ? (val >> 32) & 0xffff : (val >> 32) & 0xffff;
+}
+
+static int
+sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
+{
+	uint64_t strtab = 0, strsz = 0, symtab = 0, symsz = 0, rela = 0;
+	uint64_t relasz = 0, jmprel = 0, jmprelsz = 0;
+	bool have_init = false, have_fini = false;
+	uint64_t init = 0, fini = 0;
+	size_t i;
+
+	/* Tables first: names need the strtab. */
+	for (i = 0; i < ndyn && dyn[i].d_tag != DT_NULL; i++) {
+		switch (dyn[i].d_tag) {
+		case DT_SCE_STRTAB: strtab = dyn[i].d_un.d_val; break;
+		case DT_SCE_STRSZ: strsz = dyn[i].d_un.d_val; break;
+		case DT_SCE_SYMTAB: symtab = dyn[i].d_un.d_val; break;
+		case DT_SCE_SYMTABSZ: symsz = dyn[i].d_un.d_val; break;
+		case DT_SCE_RELA: rela = dyn[i].d_un.d_val; break;
+		case DT_SCE_RELASZ: relasz = dyn[i].d_un.d_val; break;
+		case DT_SCE_JMPREL: jmprel = dyn[i].d_un.d_val; break;
+		case DT_SCE_PLTRELSZ: jmprelsz = dyn[i].d_un.d_val; break;
+		case DT_INIT: have_init = true; init = dyn[i].d_un.d_ptr; break;
+		case DT_FINI: have_fini = true; fini = dyn[i].d_un.d_ptr; break;
+		case DT_SCE_SYMENT:
+			if (dyn[i].d_un.d_val != sizeof(Elf64_Sym))
+				return (ENOEXEC);
+			break;
+		case DT_SCE_RELAENT:
+			if (dyn[i].d_un.d_val != sizeof(Elf64_Rela))
+				return (ENOEXEC);
+			break;
+		}
+	}
+	obj->strtab = sce_dyn_at(obj, strtab, strsz);
+	obj->strsz = strsz;
+	obj->symtab = sce_dyn_at(obj, symtab, symsz);
+	obj->nsyms = symsz / sizeof(Elf64_Sym);
+	obj->rela = sce_dyn_at(obj, rela, relasz);
+	obj->nrela = relasz / sizeof(Elf64_Rela);
+	obj->jmprel = sce_dyn_at(obj, jmprel, jmprelsz);
+	obj->njmprel = jmprelsz / sizeof(Elf64_Rela);
+	if (obj->strtab == NULL || (symsz != 0 && obj->symtab == NULL) ||
+	    (relasz != 0 && obj->rela == NULL) ||
+	    (jmprelsz != 0 && obj->jmprel == NULL))
+		return (ENOEXEC);
+	obj->init = have_init ? obj->base + init : 0;
+	obj->fini = have_fini ? obj->base + fini : 0;
+
+	for (i = 0; i < ndyn && dyn[i].d_tag != DT_NULL; i++) {
+		struct sce_libref *ref = NULL;
+		bool is_module = false;
+
+		switch (dyn[i].d_tag) {
+		case DT_SCE_MODULE_INFO:
+			ref = &obj->module;
+			is_module = true;
+			break;
+		case DT_SCE_NEEDED_MODULE:
+			if (obj->nneeded < SCE_DYNLIB_MAX_LIBS)
+				ref = &obj->needed[obj->nneeded++];
+			is_module = true;
+			break;
+		case DT_SCE_EXPORT_LIB:
+			if (obj->nexports < SCE_DYNLIB_MAX_LIBS)
+				ref = &obj->exports[obj->nexports++];
+			break;
+		case DT_SCE_IMPORT_LIB:
+			if (obj->nimports < SCE_DYNLIB_MAX_LIBS)
+				ref = &obj->imports[obj->nimports++];
+			break;
+		}
+		if (ref == NULL)
+			continue;
+		sce_libref(obj, dyn[i].d_un.d_val, is_module, ref);
+		if (ref->name == NULL)
+			return (ENOEXEC);
+	}
+	if (obj->module.name == NULL)
+		return (ENOEXEC);
+	return (0);
+}
+
+static vm_prot_t
+sce_prot(uint32_t flags)
+{
+	vm_prot_t prot = 0;
+
+	if (flags & PF_R)
+		prot |= VM_PROT_READ;
+	if (flags & PF_W)
+		prot |= VM_PROT_WRITE;
+	if (flags & PF_X)
+		prot |= VM_PROT_EXECUTE;
+	return (prot);
+}
+
+static bool
+sce_is_mapped(const Elf64_Phdr *ph)
+{
+	return (ph->p_type == PT_LOAD || ph->p_type == PT_SCE_RELRO);
+}
+
+/*
+ * Load one image into the current process. vp is locked by the caller.
+ * Pages are anonymous and filled from the file (the prototype does not
+ * share file pages); final protections are set before return, and
+ * relocation writes go through proc_writemem() so they work on read-only
+ * pages, including late binding of an already running image.
+ */
+int
+sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
+    const char *path, bool is_exec, struct sce_obj **objp)
+{
+	struct proc *p = td->td_proc;
+	vm_map_t map = &p->p_vmspace->vm_map;
+	Elf64_Ehdr ehdr;
+	Elf64_Phdr *phdr = NULL;
+	Elf64_Dyn *dyn = NULL;
+	struct sce_obj *obj = NULL;
+	struct vattr va;
+	vm_offset_t lo, hi, addr, s, e;
+	size_t ndyn = 0;
+	int error, i, rv, nobjs;
+	bool exec_type;
+
+	error = VOP_GETATTR(vp, &va, td->td_ucred);
+	if (error != 0)
+		return (error);
+	error = sce_read(td, vp, 0, &ehdr, sizeof(ehdr), UIO_SYSSPACE);
+	if (error != 0)
+		return (error);
+	if (!IS_ELF(ehdr) || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+	    ehdr.e_machine != EM_X86_64 ||
+	    ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+	    ehdr.e_phnum == 0 || ehdr.e_phnum > SCE_MAX_PHDRS)
+		return (ENOEXEC);
+	exec_type = ehdr.e_type == ET_SCE_EXEC ||
+	    ehdr.e_type == ET_SCE_EXEC_ASLR;
+	if (is_exec ? !exec_type : ehdr.e_type != ET_SCE_DYNAMIC)
+		return (ENOEXEC);
+
+	nobjs = 0;
+	TAILQ_FOREACH(obj, &sp->objs, link)
+		nobjs++;
+	obj = NULL;
+	if (nobjs >= SCE_DYNLIB_MAX_OBJS)
+		return (ENOMEM);
+
+	phdr = malloc(ehdr.e_phnum * sizeof(*phdr), M_SCE_DYNLIB, M_WAITOK);
+	error = sce_read(td, vp, ehdr.e_phoff, phdr,
+	    ehdr.e_phnum * sizeof(*phdr), UIO_SYSSPACE);
+	if (error != 0)
+		goto out;
+
+	/* The span every mapped segment fits in. */
+	lo = ~(vm_offset_t)0;
+	hi = 0;
+	for (i = 0; i < ehdr.e_phnum; i++) {
+		if (!sce_is_mapped(&phdr[i]) || phdr[i].p_memsz == 0)
+			continue;
+		if (phdr[i].p_filesz > phdr[i].p_memsz ||
+		    phdr[i].p_offset + phdr[i].p_filesz > (uint64_t)va.va_size ||
+		    phdr[i].p_vaddr + phdr[i].p_memsz < phdr[i].p_vaddr) {
+			error = ENOEXEC;
+			goto out;
+		}
+		lo = MIN(lo, trunc_page(phdr[i].p_vaddr));
+		hi = MAX(hi, round_page(phdr[i].p_vaddr + phdr[i].p_memsz));
+	}
+	if (hi <= lo || hi - lo > 1024 * 1024 * 1024) {
+		error = ENOEXEC;
+		goto out;
+	}
+
+	obj = malloc(sizeof(*obj), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+	strlcpy(obj->path, path, sizeof(obj->path));
+	obj->is_exec = is_exec;
+	obj->refs = 1;
+
+	/* Reserve the span: the executable at a fixed base, modules anywhere. */
+	if (is_exec) {
+		obj->base = lo == 0 ? SCE_EXEC_BASE : 0;
+		addr = obj->base + lo;
+		rv = vm_map_fixed(map, NULL, 0, addr, hi - lo,
+		    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, MAP_CHECK_EXCL);
+	} else {
+		if (lo != 0) {
+			error = ENOEXEC;
+			goto out;
+		}
+		addr = SCE_MODULE_HINT;
+		rv = vm_map_find(map, NULL, 0, &addr, hi - lo, 0,
+		    VMFS_OPTIMAL_SPACE, VM_PROT_READ | VM_PROT_WRITE,
+		    VM_PROT_ALL, 0);
+		obj->base = addr;
+	}
+	if (rv != KERN_SUCCESS) {
+		error = vm_mmap_to_errno(rv);
+		goto out_free;
+	}
+	obj->size = hi - lo;
+
+	/* Fill the segments from the file. */
+	for (i = 0; i < ehdr.e_phnum; i++) {
+		if (!sce_is_mapped(&phdr[i]) || phdr[i].p_filesz == 0)
+			continue;
+		error = sce_read(td, vp, phdr[i].p_offset,
+		    (void *)(obj->base + phdr[i].p_vaddr), phdr[i].p_filesz,
+		    UIO_USERSPACE);
+		if (error != 0)
+			goto out_unmap;
+	}
+
+	/* PT_DYNAMIC and PT_SCE_DYNLIBDATA are read from the file: neither is
+	 * in a mapped segment in Sony's layout. */
+	for (i = 0; i < ehdr.e_phnum; i++) {
+		switch (phdr[i].p_type) {
+		case PT_DYNAMIC:
+			if (dyn != NULL || phdr[i].p_filesz > 64 * 1024) {
+				error = ENOEXEC;
+				goto out_unmap;
+			}
+			ndyn = phdr[i].p_filesz / sizeof(Elf64_Dyn);
+			dyn = malloc(phdr[i].p_filesz, M_SCE_DYNLIB, M_WAITOK);
+			error = sce_read(td, vp, phdr[i].p_offset, dyn,
+			    phdr[i].p_filesz, UIO_SYSSPACE);
+			break;
+		case PT_SCE_DYNLIBDATA:
+			if (obj->dynlib != NULL ||
+			    phdr[i].p_filesz > SCE_DYNLIB_MAX_DYNDATA) {
+				error = ENOEXEC;
+				goto out_unmap;
+			}
+			obj->dynlib_size = phdr[i].p_filesz;
+			obj->dynlib = malloc(obj->dynlib_size, M_SCE_DYNLIB,
+			    M_WAITOK);
+			error = sce_read(td, vp, phdr[i].p_offset, obj->dynlib,
+			    obj->dynlib_size, UIO_SYSSPACE);
+			break;
+		case PT_TLS:
+			obj->tls_index = sp->next_tls_index++;
+			obj->tls_init = obj->base + phdr[i].p_vaddr;
+			obj->tls_init_size = phdr[i].p_filesz;
+			obj->tls_size = phdr[i].p_memsz;
+			obj->tls_align = MAX(phdr[i].p_align, 1);
+			/*
+			 * Only the executable has static TLS; libkernel computes
+			 * the same offset, round_up(tls_size, tls_align), for
+			 * handle 0 and places the block at tp - offset (READ,
+			 * libkernel 11.00 0x29b4d). Modules' TLS is dynamic
+			 * (__tls_get_addr in libkernel).
+			 */
+			if (is_exec)
+				obj->tls_offset = roundup2(obj->tls_size,
+				    obj->tls_align);
+			break;
+		case PT_SCE_PROCPARAM:
+		case PT_SCE_MODULEPARAM:
+			obj->procparam = obj->base + phdr[i].p_vaddr;
+			obj->procparam_size = phdr[i].p_filesz;
+			break;
+		case PT_GNU_EH_FRAME:
+			obj->eh_frame_hdr = obj->base + phdr[i].p_vaddr;
+			obj->eh_frame_hdr_size = phdr[i].p_memsz;
+			break;
+		case PT_LOAD:
+			if (obj->nsegs < 4 && phdr[i].p_memsz != 0) {
+				obj->segs[obj->nsegs].addr =
+				    obj->base + phdr[i].p_vaddr;
+				obj->segs[obj->nsegs].size = phdr[i].p_memsz;
+				obj->segs[obj->nsegs].prot =
+				    sce_prot(phdr[i].p_flags);
+				obj->nsegs++;
+			}
+			if ((phdr[i].p_flags & PF_X) && obj->text_end == 0) {
+				obj->text_start = obj->base + phdr[i].p_vaddr;
+				obj->text_end = obj->text_start + phdr[i].p_memsz;
+			} else if ((phdr[i].p_flags & PF_W) &&
+			    obj->data_end == 0) {
+				obj->data_start = obj->base + phdr[i].p_vaddr;
+				obj->data_end = obj->data_start + phdr[i].p_memsz;
+			}
+			break;
+		}
+		if (error != 0)
+			goto out_unmap;
+	}
+	if (dyn == NULL && obj->dynlib == NULL && is_exec) {
+		/* A static executable (no dynamic linking at all). */
+		obj->module.name = "";
+		obj->relocated = true;
+	} else if (dyn == NULL || obj->dynlib == NULL) {
+		error = ENOEXEC;
+		goto out_unmap;
+	} else {
+		error = sce_parse_dynamic(obj, dyn, ndyn);
+		if (error != 0)
+			goto out_unmap;
+	}
+	obj->entry = obj->base + ehdr.e_entry;
+
+	/* Final protections; relocations write through proc_writemem(). */
+	for (i = 0; i < ehdr.e_phnum; i++) {
+		if (!sce_is_mapped(&phdr[i]) || phdr[i].p_memsz == 0)
+			continue;
+		s = obj->base + trunc_page(phdr[i].p_vaddr);
+		e = obj->base + round_page(phdr[i].p_vaddr + phdr[i].p_memsz);
+		rv = vm_map_protect(map, s, e,
+		    phdr[i].p_type == PT_SCE_RELRO ? VM_PROT_READ :
+		    sce_prot(phdr[i].p_flags), 0, VM_MAP_PROTECT_SET_PROT);
+		if (rv != KERN_SUCCESS) {
+			error = vm_mmap_to_errno(rv);
+			goto out_unmap;
+		}
+	}
+
+	obj->handle = is_exec ? SCE_DYNLIB_HANDLE_EXEC : sp->next_handle++;
+	TAILQ_INSERT_TAIL(&sp->objs, obj, link);
+	*objp = obj;
+	obj = NULL;
+	error = 0;
+	goto out;
+
+out_unmap:
+	(void)vm_map_remove(map, obj->base + lo, obj->base + hi);
+out_free:
+	free(obj->dynlib, M_SCE_DYNLIB);
+	free(obj, M_SCE_DYNLIB);
+out:
+	free(dyn, M_SCE_DYNLIB);
+	free(phdr, M_SCE_DYNLIB);
+	return (error);
+}
+
+/* --- symbols ------------------------------------------------------------ */
+
+static const char *
+sce_sym_name(struct sce_obj *obj, const Elf64_Sym *sym)
+{
+	return (sce_str(obj, sym->st_name));
+}
+
+/* The export library of `obj` with this id. */
+static const char *
+sce_export_lib(struct sce_obj *obj, int id)
+{
+	int i;
+
+	for (i = 0; i < obj->nexports; i++)
+		if (obj->exports[i].id == id)
+			return (obj->exports[i].name);
+	return (NULL);
+}
+
+/* A defined, exported symbol of `obj` with this NID in library `lib`
+ * (NULL: any library). */
+static const Elf64_Sym *
+sce_find_export(struct sce_obj *obj, const char *nid, const char *lib)
+{
+	const Elf64_Sym *sym;
+	const char *name, *elib;
+	char snid[12];
+	int libid, modid;
+	size_t i;
+
+	for (i = 0; i < obj->nsyms; i++) {
+		sym = &obj->symtab[i];
+		if (sym->st_shndx == SHN_UNDEF ||
+		    (ELF64_ST_BIND(sym->st_info) != STB_GLOBAL &&
+		    ELF64_ST_BIND(sym->st_info) != STB_WEAK))
+			continue;
+		name = sce_sym_name(obj, sym);
+		if (name == NULL ||
+		    sce_parse_symname(name, snid, &libid, &modid) != 0)
+			continue;
+		if (strcmp(snid, nid) != 0)
+			continue;
+		elib = sce_export_lib(obj, libid);
+		if (lib == NULL || (elib != NULL && strcmp(elib, lib) == 0))
+			return (sym);
+	}
+	return (NULL);
+}
+
+/*
+ * Resolve symbol `symidx` of `obj` to the object defining it and the
+ * symbol there. A defined symbol resolves to itself (a module's own
+ * exports bind locally, as -Bsymbolic links them); an undefined one is
+ * looked up by NID in the import library its name names, in the loaded
+ * object whose module the name's module id names.
+ */
+static int
+sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
+    struct sce_obj **defobj, const Elf64_Sym **defsym)
+{
+	const Elf64_Sym *sym;
+	const char *name, *lib, *mod;
+	struct sce_obj *o;
+	char nid[12];
+	int libid, modid, i;
+
+	if (symidx >= obj->nsyms)
+		return (ENOEXEC);
+	sym = &obj->symtab[symidx];
+	/* A defined symbol, or a local one (orbis-elf emits RELATIVE with a
+	 * nameless STT_SECTION symbol whose st_shndx is 0), is the object's. */
+	if (sym->st_shndx != SHN_UNDEF ||
+	    ELF64_ST_BIND(sym->st_info) == STB_LOCAL) {
+		*defobj = obj;
+		*defsym = sym;
+		return (0);
+	}
+	name = sce_sym_name(obj, sym);
+	if (name == NULL || sce_parse_symname(name, nid, &libid, &modid) != 0)
+		return (ENOEXEC);
+	/* Module id 0 is the object itself (its DT_SCE_MODULE_INFO id): an
+	 * undefined reference to one of its own exports. */
+	if (modid == obj->module.id) {
+		*defsym = sce_find_export(obj, nid, sce_export_lib(obj, libid));
+		if (*defsym == NULL)
+			return (ENOENT);
+		*defobj = obj;
+		return (0);
+	}
+	lib = mod = NULL;
+	for (i = 0; i < obj->nimports; i++)
+		if (obj->imports[i].id == libid)
+			lib = obj->imports[i].name;
+	for (i = 0; i < obj->nneeded; i++)
+		if (obj->needed[i].id == modid)
+			mod = obj->needed[i].name;
+	if (lib == NULL || mod == NULL)
+		return (ENOEXEC);
+	TAILQ_FOREACH(o, &sp->objs, link) {
+		if (o == obj || strcmp(o->module.name, mod) != 0)
+			continue;
+		*defsym = sce_find_export(o, nid, lib);
+		if (*defsym != NULL) {
+			*defobj = o;
+			return (0);
+		}
+	}
+	return (ENOENT);
+}
+
+int
+sce_dynlib_dlsym(struct sce_obj *obj, const char *name, vm_offset_t *addrp)
+{
+	const Elf64_Sym *sym;
+	char nid[12];
+
+	sce_nid(name, nid);
+	sym = sce_find_export(obj, nid, NULL);
+	/* libkernel also asks for NID text, e.g. "BaOKcng8g88" for
+	 * module_start (READ 0x2c04d); accept an 11-character NID as itself
+	 * (assumed; console experiment E1). */
+	if (sym == NULL && strlen(name) == 11 &&
+	    strspn(name, sce_nid_alphabet) == 11)
+		sym = sce_find_export(obj, name, NULL);
+	if (sym == NULL)
+		return (ESRCH);
+	*addrp = obj->base + sym->st_value;
+	return (0);
+}
+
+/* --- relocation --------------------------------------------------------- */
+
+static int
+sce_write64(struct thread *td, vm_offset_t va, uint64_t val)
+{
+	if (proc_writemem(td, td->td_proc, va, &val, sizeof(val)) !=
+	    sizeof(val))
+		return (EFAULT);
+	return (0);
+}
+
+static int
+sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
+    const Elf64_Rela *r)
+{
+	struct sce_obj *dobj = obj;
+	const Elf64_Sym *dsym = NULL;
+	uint32_t type = ELF64_R_TYPE(r->r_info);
+	uint32_t symidx = ELF64_R_SYM(r->r_info);
+	vm_offset_t where = obj->base + r->r_offset;
+	uint64_t val;
+	int error;
+
+	if (r->r_offset >= obj->size || obj->size - r->r_offset < 8)
+		return (ENOEXEC);
+	if (symidx != 0 && type != R_X86_64_RELATIVE) {
+		error = sce_resolve(sp, obj, symidx, &dobj, &dsym);
+		if (error != 0) {
+			const char *n = symidx < obj->nsyms ?
+			    sce_sym_name(obj, &obj->symtab[symidx]) : NULL;
+			sce_unsupported(td, "dynlib", "%s: cannot bind %s (error %d)",
+			    obj->module.name, n != NULL ? n : "?", error);
+			return (error);
+		}
+	}
+	switch (type) {
+	case R_X86_64_NONE:
+		return (0);
+	case R_X86_64_RELATIVE:
+		val = obj->base + r->r_addend;
+		break;
+	case R_X86_64_64:
+		val = (dsym != NULL ? dobj->base + dsym->st_value : 0) +
+		    r->r_addend;
+		break;
+	case R_X86_64_GLOB_DAT:
+	case R_X86_64_JMP_SLOT:
+		if (dsym == NULL)
+			return (ENOEXEC);
+		val = dobj->base + dsym->st_value;
+		break;
+	case R_X86_64_DTPMOD64:
+		val = dobj->tls_index;
+		break;
+	case R_X86_64_DTPOFF64:
+		val = (dsym != NULL ? dsym->st_value : 0) + r->r_addend;
+		break;
+	case R_X86_64_TPOFF64:
+		if (dobj->tls_offset == 0)
+			return (ENOEXEC);	/* not in static TLS */
+		val = (dsym != NULL ? dsym->st_value : 0) + r->r_addend -
+		    dobj->tls_offset;
+		break;
+	default:
+		sce_unsupported(td, "relocation", "type %u in %s", type,
+		    obj->module.name);
+		return (ENOEXEC);
+	}
+	return (sce_write64(td, where, val));
+}
+
+/* All relocations of `obj`; ENOENT when an import's module is not loaded. */
+int
+sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
+{
+	size_t i;
+	int error;
+
+	if (obj->relocated)
+		return (0);
+	for (i = 0; i < obj->nrela; i++)
+		if ((error = sce_apply(td, sp, obj, &obj->rela[i])) != 0)
+			return (error);
+	for (i = 0; i < obj->njmprel; i++)
+		if ((error = sce_apply(td, sp, obj, &obj->jmprel[i])) != 0)
+			return (error);
+	obj->relocated = true;
+	return (0);
+}
+
+int
+sce_dynlib_relocate_pending(struct thread *td, struct sce_proc *sp)
+{
+	struct sce_obj *obj;
+	int error;
+
+	TAILQ_FOREACH(obj, &sp->objs, link) {
+		error = sce_dynlib_relocate(td, sp, obj);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}

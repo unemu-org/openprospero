@@ -20,7 +20,8 @@ rozszerzenia pthreads, których oczekuje libkernel.
   (S03 (`op-5ry.7`)).
 - **Sygnały:** numeracja i układ `ucontext` jak FreeBSD amd64, dopóki pomiar nie pokaże różnicy.
   `sigprocmask` (340) jest w pierwszej dziesiątce wywołań.
-- **TLS i `fsbase`:** `amd64_set_fsbase` przez `sysarch` (165), jak w FreeBSD.
+- **TLS i `fsbase`:** `amd64_set_fsbase` przez `sysarch` (165), jak w FreeBSD. Potrzebny od
+  pierwszego procesu Sony z TLS, bo TLS ustawia libkernel (rozdział 04, S04).
 - **Logowanie z userspace:** syscall 601 (`mdbg_service`, `rdi = 7`) to kanał, którym procesy
   piszą do klogu; trafia do tracingu (rozdział 10).
 

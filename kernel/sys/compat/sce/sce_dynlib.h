@@ -1,0 +1,187 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * In-kernel dynamic linking for Sony executables and modules (chapter 04,
+ * ADR-004). S04 PROTOTYPE: the structure of the real thing (a table of
+ * loaded objects per process, symbol lookup by NID, a relocation loop),
+ * with only what the S04 test needs implemented.
+ */
+#ifndef _COMPAT_SCE_SCE_DYNLIB_H_
+#define	_COMPAT_SCE_SCE_DYNLIB_H_
+
+/* Sony dynamic tags (chapter 04; orbsdk doc-18/doc-22, orbatlas sce.rs). */
+#define	DT_SCE_FINGERPRINT	0x61000007
+#define	DT_SCE_ORIGINAL_FILENAME 0x61000009
+#define	DT_SCE_MODULE_INFO	0x6100000d
+#define	DT_SCE_NEEDED_MODULE	0x6100000f
+#define	DT_SCE_MODULE_ATTR	0x61000011
+#define	DT_SCE_EXPORT_LIB	0x61000013
+#define	DT_SCE_IMPORT_LIB	0x61000015
+#define	DT_SCE_EXPORT_LIB_ATTR	0x61000017
+#define	DT_SCE_IMPORT_LIB_ATTR	0x61000019
+#define	DT_SCE_HASH		0x61000025
+#define	DT_SCE_PLTGOT		0x61000027
+#define	DT_SCE_JMPREL		0x61000029
+#define	DT_SCE_PLTREL		0x6100002b	/* holds DT_PLTREL's value */
+#define	DT_SCE_PLTRELSZ		0x6100002d	/* holds DT_PLTRELSZ's value */
+#define	DT_SCE_RELA		0x6100002f
+#define	DT_SCE_RELASZ		0x61000031
+#define	DT_SCE_RELAENT		0x61000033
+#define	DT_SCE_STRTAB		0x61000035
+#define	DT_SCE_STRSZ		0x61000037
+#define	DT_SCE_SYMTAB		0x61000039
+#define	DT_SCE_SYMENT		0x6100003b
+#define	DT_SCE_HASHSZ		0x6100003d
+#define	DT_SCE_SYMTABSZ		0x6100003f
+
+/* Limits that keep a hostile image from making the kernel allocate much. */
+#define	SCE_DYNLIB_MAX_OBJS	256
+#define	SCE_DYNLIB_MAX_LIBS	64
+#define	SCE_DYNLIB_MAX_DYNDATA	(16 * 1024 * 1024)
+#define	SCE_DYNLIB_NAME_MAX	256
+
+/* Handle of the executable (console: dlsym handle 0 is the executable). */
+#define	SCE_DYNLIB_HANDLE_EXEC	0
+
+/*
+ * dynlib_get_info_ex (608) result, as libkernel 11.00 reads it (READ from
+ * its converter and sceKernelGetModuleInfoForUnwind; docs/research/s04-*.md).
+ * The caller presets `size`. Fields marked (?) are not consumed by libkernel.
+ */
+struct sce_module_segment {
+	uint64_t	addr;
+	uint32_t	size;
+	uint32_t	prot;
+};
+
+struct sce_module_info_ex {
+	uint64_t	size;			/* 0x000: 0x1a8 */
+	char		name[256];		/* 0x008 */
+	uint32_t	handle;			/* 0x108 */
+	uint32_t	tls_index;		/* 0x10c: u16 index; bits 16,17 flags */
+	uint64_t	tls_init_addr;		/* 0x110 */
+	uint32_t	tls_init_size;		/* 0x118 */
+	uint32_t	tls_size;		/* 0x11c */
+	uint32_t	tls_offset;		/* 0x120 */
+	uint32_t	tls_align;		/* 0x124 */
+	uint64_t	init_proc;		/* 0x128 */
+	uint64_t	fini_proc;		/* 0x130 */
+	uint64_t	reserved_138[2];	/* 0x138 (?) */
+	uint64_t	eh_frame_hdr_addr;	/* 0x148 */
+	uint64_t	eh_frame_addr;		/* 0x150 */
+	uint32_t	eh_frame_hdr_size;	/* 0x158 (?) */
+	uint32_t	eh_frame_size;		/* 0x15c */
+	struct sce_module_segment segments[4];	/* 0x160 */
+	uint32_t	segment_count;		/* 0x1a0 */
+	uint32_t	ref_count;		/* 0x1a4 */
+};
+_Static_assert(sizeof(struct sce_module_info_ex) == 0x1a8, "info_ex size");
+_Static_assert(__offsetof(struct sce_module_info_ex, handle) == 0x108, "handle");
+_Static_assert(__offsetof(struct sce_module_info_ex, init_proc) == 0x128, "init");
+_Static_assert(__offsetof(struct sce_module_info_ex, eh_frame_hdr_addr) == 0x148, "eh");
+_Static_assert(__offsetof(struct sce_module_info_ex, segments) == 0x160, "segs");
+_Static_assert(__offsetof(struct sce_module_info_ex, ref_count) == 0x1a4, "refs");
+
+/* dynlib_get_obj_member (649) indexes libkernel uses. */
+#define	SCE_OBJ_MEMBER_INIT	1
+#define	SCE_OBJ_MEMBER_FINI	2
+#define	SCE_OBJ_MEMBER_MODPARAM	8
+
+#ifdef _KERNEL
+#include <sys/queue.h>
+#include <sys/_sx.h>
+#include <sys/elf64.h>
+
+struct image_params;
+struct proc;
+struct thread;
+struct vnode;
+
+/* A library or module name from DT_SCE_{EXPORT,IMPORT}_LIB / *_MODULE. */
+struct sce_libref {
+	uint16_t	id;
+	uint16_t	version;
+	const char	*name;		/* into the object's strtab copy */
+};
+
+/* One loaded executable or module. */
+struct sce_obj {
+	TAILQ_ENTRY(sce_obj) link;
+	int		handle;
+	int		refs;
+	bool		relocated;
+	bool		is_exec;
+	char		path[MAXPATHLEN];
+
+	/* Where it lives in the process. */
+	vm_offset_t	base;		/* load bias: vaddr 0 of the image */
+	vm_size_t	size;		/* reserved span */
+	vm_offset_t	entry;		/* base + e_entry */
+	vm_offset_t	init;		/* base + DT_INIT, 0 if none */
+	vm_offset_t	fini;		/* base + DT_FINI, 0 if none */
+	vm_offset_t	procparam;	/* PT_SCE_PROCPARAM / MODULEPARAM */
+	size_t		procparam_size;
+	vm_offset_t	eh_frame_hdr;	/* PT_GNU_EH_FRAME */
+	size_t		eh_frame_hdr_size;
+	struct sce_module_segment segs[4];
+	int		nsegs;
+	vm_offset_t	text_start, text_end;	/* first executable PT_LOAD */
+	vm_offset_t	data_start, data_end;	/* first writable PT_LOAD */
+
+	/* TLS (PT_TLS). */
+	int		tls_index;	/* module id for DTPMOD64; 0 = none */
+	vm_offset_t	tls_init;	/* base + p_vaddr of the init image */
+	size_t		tls_init_size;
+	size_t		tls_size;
+	size_t		tls_align;
+	ssize_t		tls_offset;	/* static TLS: tp - tls_offset; 0 = dynamic */
+
+	/* Kernel copy of PT_SCE_DYNLIBDATA and the tables in it. */
+	char		*dynlib;
+	size_t		dynlib_size;
+	const char	*strtab;
+	size_t		strsz;
+	const Elf64_Sym	*symtab;
+	size_t		nsyms;
+	const Elf64_Rela *rela;
+	size_t		nrela;
+	const Elf64_Rela *jmprel;
+	size_t		njmprel;
+
+	/* Names. */
+	struct sce_libref module;	/* DT_SCE_MODULE_INFO */
+	struct sce_libref needed[SCE_DYNLIB_MAX_LIBS];
+	int		nneeded;
+	struct sce_libref exports[SCE_DYNLIB_MAX_LIBS];
+	int		nexports;
+	struct sce_libref imports[SCE_DYNLIB_MAX_LIBS];
+	int		nimports;
+};
+
+/* Per-process state, in p_emuldata. */
+struct sce_proc {
+	struct sx	lock;
+	TAILQ_HEAD(, sce_obj) objs;
+	int		next_handle;
+	int		next_tls_index;
+	size_t		static_tls_size;	/* bytes below tp, all static blocks */
+	size_t		static_tls_align;
+};
+
+struct sce_proc	*sce_proc_get(struct proc *p);
+void	sce_proc_free(struct proc *p);
+
+int	sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
+	    const char *path, bool is_exec, struct sce_obj **objp);
+int	sce_dynlib_relocate(struct thread *td, struct sce_proc *sp,
+	    struct sce_obj *obj);
+int	sce_dynlib_relocate_pending(struct thread *td, struct sce_proc *sp);
+struct sce_obj *sce_dynlib_find_handle(struct sce_proc *sp, int handle);
+int	sce_dynlib_dlsym(struct sce_obj *obj, const char *name, vm_offset_t *addrp);
+void	sce_nid(const char *name, char out[12]);
+
+int	sce_dynlib_load_path(struct thread *td, struct sce_proc *sp,
+	    const char *path, bool is_exec, struct sce_obj **objp);
+#endif /* _KERNEL */
+
+#endif /* !_COMPAT_SCE_SCE_DYNLIB_H_ */

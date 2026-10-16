@@ -8,28 +8,45 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
 
 ## Decyzje
 
-- **Dynlib w kernelu (ADR-004, przyjęte; potwierdza S04).** Wariant z helperem w userspace dodaje proces,
-  protokół, granicę zaufania i zapis do cudzej przestrzeni adresowej. To trzy ruchome części więcej
-  dla tego samego kontraktu. Prototyp z ADR-004 zostaje, ale jako test złożoności relokacji w kernelu
-  (S04 (`op-5ry.8`)), a nie jako porównanie dwóch architektur.
+- **Dynlib w kernelu (ADR-004, potwierdzone w S04 (`op-5ry.8`)).** libkernel 11.00 nie ma kodu
+  relokacji, wyszukiwania symboli ani leniwego wiązania, choć sam niesie relokacje (195 RELATIVE,
+  10 R_64, 58 JUMP_SLOT). Jego pierwszym syscallem jest 599 (`dynlib_process_needed_and_relocate`).
+  Relokuje więc kernel, także samego libkernel. Helper w userspace odtwarzałby tylko to, co robi
+  kernel Sony. Prototyp tej roli działa w VM i ma około 1 220 linii C; pełny kontrakt szacujemy na
+  2,8–3,2 tys. linii.
 - **Kontrakt zmierzony na 11.00:**
 
   | Syscall | Numer | Uwagi |
   |---|---|---|
-  | `dynlib_dlsym` | 591 | Przyjmuje **nazwę** symbolu, nie NID; uchwyt 0 to plik wykonywalny |
-  | `dynlib_load_prx` | 594 | |
+  | `dynlib_dlsym` | 591 | Przyjmuje **nazwę** bez zmian; libkernel podaje też tekst NID (`BaOKcng8g88`) i `module_start`; uchwyt 0 to plik wykonywalny |
+  | `dynlib_get_list` | 592 | Kolejność modułów; z niej libkernel buduje własną listę i kolejność init |
+  | `dynlib_load_prx` | 594 | Zwraca moduł już zrelokowany |
+  | `dynlib_unload_prx` | 595 | |
+  | `dynlib_do_copy_relocations` | 596 | Raz, po 599 |
+  | `dynlib_process_needed_and_relocate` | 599 | Pierwszy syscall libkernel; ładuje zależności i relokuje |
+  | `dynlib_get_info_ex` | 608 | Struktura 0x1a8 B: nazwa, uchwyt, pola TLS, `init_proc` (0x128), `fini_proc` (0x130), segmenty, `ref_count` (0x1a4) |
   | `dynlib_get_proc_param` | 598 | Wywołuje go `sceKernelGetProcParam` |
-  | `dynlib_get_obj_member` | 649 | |
-  | `dynlib_get_info_for_libdbg` | 656 | |
+  | `dynlib_get_obj_member` | 649 | Indeksy: 1 = init, 2 = fini, 8 = parametry modułu |
+  | `dynlib_get_info_for_libdbg` | 656 | W libkernel brak konsumenta |
   | `dynlib_get_list2` | 659 | |
-  | `dynlib_get_info2` | 660 | |
-  | `dynlib_get_list_for_libdbg` | 672 | |
+  | `dynlib_get_info2` | 660 | W libkernel brak konsumenta |
+  | `dynlib_get_list_for_libdbg` | 672 | W libkernel brak konsumenta |
 
-  Numery i ich nazwy w kolumnie „Syscall” pochodzą z pomiarów eksportów libkernel (ps4-abi
-  `measured/libkernel.json`); nazwy syscalli to konwencja, nie fakt.
-- **Inicjalizacja:** loader woła `DT_INIT`/`DT_FINI` pliku wykonywalnego i nie woła `module_start`
-  (orbsdk doc-15, doc-19). `module_start` modułów woła najpewniej libkernel w
-  `sceKernelLoadStartModule`. Kernel robi tylko to, co robi kernel Sony; podział potwierdza S04.
+  Numery pochodzą z pomiarów eksportów libkernel (ps4-abi `measured/libkernel.json`) albo, dla 596
+  i 599, z odczytu libkernel 11.00 (S04); nazwy syscalli to konwencja, nie fakt. Odczyt potwierdzają
+  eksperymenty na konsoli (`op-5ry.29`).
+- **Podział pracy kernel / libkernel (S04):**
+  - kernel mapuje, wiąże symbole po NID i relokuje (599, 594, 596), a adresy `init`/`fini` podaje
+    w 608 i 649;
+  - libkernel woła `init(args, argp, module_start)` dla każdego modułu oprócz pliku wykonywalnego,
+    w kolejności z 592, a `fini` przy wyładowaniu i, w odwrotnej kolejności, przy wyjściu;
+  - `module_start` woła `_init` samego modułu przez trzeci argument; dlatego orbsdk (którego crt ten
+    argument ignoruje) widział, że „`module_start` nigdy nie jest wołany”;
+  - `DT_INIT` pliku wykonywalnego nie woła loader: plik wykonywalny inicjalizuje się własnym crt.
+- **Format modułów (S04):** `PT_DYNAMIC` i `PT_SCE_DYNLIBDATA` nie leżą w żadnym mapowanym segmencie,
+  więc kernel czyta je z pliku; `PT_SCE_RELRO` jest mapowany, choć nie jest `PT_LOAD`; brak tagu
+  `DT_INIT` oznacza brak init (wartość 0 jest poprawna); moduł odwołuje się do własnego eksportu jako
+  do niezdefiniowanego symbolu z id modułu 0.
 - **NID:** pierwsze 8 bajtów `SHA-1(nazwa + 518D64A635DED8C1E6B039B1C3E55230)`, little-endian,
   11 znaków base64 w alfabecie `A-Za-z0-9+-` (orbsdk `tools/nids/nid.py`, orbatlas `atlas-shared`).
 - **Format modułu Orbis:** `PT_SCE_DYNLIBDATA` (0x61000000) zawiera tablice dynamiczne,
@@ -50,13 +67,20 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
 
 ## Interfejsy
 
-- `exec` pliku `0xFE10` z `PT_SCE_PROCPARAM` → kernel mapuje plik i libkernel, wykonuje relokacje
-  libkernel, ustawia TLS, skacze do punktu wejścia.
+- `exec` pliku `0xFE10` z `PT_SCE_PROCPARAM` → kernel mapuje plik wykonywalny i libkernel, a proces
+  startuje w punkcie wejścia **libkernel**, z `AT_ENTRY` = wejście pliku wykonywalnego w auxv. Resztę
+  (zależności, relokacje) libkernel zleca przez 599 i 596.
 - `dynlib_load_prx(path, …)` → uchwyt modułu; zależności ładowane od liści, z obsługą cykli (np.
   libc ↔ libSceFios2, znane z unemups4).
 - Relokacje: pełny zestaw x86-64, w tym `R_X86_64_DTPMOD64`, `DTPOFF64`, `TPOFF64`.
-- TLS: wariant II jak FreeBSD amd64; statyczny TLS pliku wykonywalnego pod `tp − round(memsz, 32)`,
-  DTV pod `%fs:8` (orbsdk, pomiar na 11.00).
+- TLS należy do libkernel: TCB ze wskaźnikiem na siebie pod `%fs:0`, DTV pod `%fs:8`,
+  `__tls_get_addr` bez syscalla, statyczny TLS pliku wykonywalnego pod
+  `tp − round_up(tls_size, tls_align)` (zgodne z pomiarem orbsdk na 11.00). Kernel podaje tylko
+  `tls_index`, `tls_init_*` i `tls_offset` (dla pliku wykonywalnego) w 608, a `fsbase` ustawia
+  libkernel przez `sysarch` (165).
+- Ryzyka implementacji: zapis kernela do mapowań użytkownika (TEXTREL tylko na prywatnych kopiach),
+  relokacje przekraczające granicę strony, późne wiązanie w RELRO przy działających wątkach,
+  kolejność blokad (sx, vnode, map) przy unload i fork, wrogie obrazy (parser do fuzzowania).
 
 ## Czego nie robimy
 

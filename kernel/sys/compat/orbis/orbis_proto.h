@@ -41,15 +41,81 @@ struct orbis_mmap_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
 	char pos_l_[PADL_(off_t)]; off_t pos; char pos_r_[PADR_(off_t)];
 };
+struct dynlib_dlsym_args {
+	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
+	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
+	char addr_l_[PADL_(void **)]; void ** addr; char addr_r_[PADR_(void **)];
+};
+struct dynlib_get_list_args {
+	char handles_l_[PADL_(int *)]; int * handles; char handles_r_[PADR_(int *)];
+	char max_l_[PADL_(size_t)]; size_t max; char max_r_[PADR_(size_t)];
+	char count_l_[PADL_(size_t *)]; size_t * count; char count_r_[PADR_(size_t *)];
+};
+struct dynlib_load_prx_args {
+	char path_l_[PADL_(const char *)]; const char * path; char path_r_[PADR_(const char *)];
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
+	char handle_l_[PADL_(int *)]; int * handle; char handle_r_[PADR_(int *)];
+	char unused_l_[PADL_(int)]; int unused; char unused_r_[PADR_(int)];
+};
+struct dynlib_unload_prx_args {
+	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
+	char unused_l_[PADL_(int)]; int unused; char unused_r_[PADR_(int)];
+};
+struct dynlib_do_copy_relocations_args {
+	syscallarg_t dummy;
+};
+struct dynlib_get_proc_param_args {
+	char param_l_[PADL_(void **)]; void ** param; char param_r_[PADR_(void **)];
+	char size_l_[PADL_(size_t *)]; size_t * size; char size_r_[PADR_(size_t *)];
+};
+struct dynlib_process_needed_and_relocate_args {
+	syscallarg_t dummy;
+};
 struct orbis_mdbg_service_args {
 	char op_l_[PADL_(int)]; int op; char op_r_[PADR_(int)];
 	char arg1_l_[PADL_(const void *)]; const void * arg1; char arg1_r_[PADR_(const void *)];
 	char arg2_l_[PADL_(const void *)]; const void * arg2; char arg2_r_[PADR_(const void *)];
 };
+struct dynlib_get_info_ex_args {
+	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
+	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
+};
+struct dynlib_get_obj_member_args {
+	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
+	char index_l_[PADL_(int)]; int index; char index_r_[PADR_(int)];
+	char out_l_[PADL_(void **)]; void ** out; char out_r_[PADR_(void **)];
+};
+struct dynlib_get_list2_args {
+	char handles_l_[PADL_(int *)]; int * handles; char handles_r_[PADR_(int *)];
+	char max_l_[PADL_(size_t)]; size_t max; char max_r_[PADR_(size_t)];
+	char count_l_[PADL_(size_t *)]; size_t * count; char count_r_[PADR_(size_t *)];
+};
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
+int	sys_dynlib_dlsym(struct thread *, struct dynlib_dlsym_args *);
+int	sys_dynlib_get_list(struct thread *, struct dynlib_get_list_args *);
+int	sys_dynlib_load_prx(struct thread *, struct dynlib_load_prx_args *);
+int	sys_dynlib_unload_prx(struct thread *, struct dynlib_unload_prx_args *);
+int	sys_dynlib_do_copy_relocations(struct thread *, struct dynlib_do_copy_relocations_args *);
+int	sys_dynlib_get_proc_param(struct thread *, struct dynlib_get_proc_param_args *);
+int	sys_dynlib_process_needed_and_relocate(struct thread *, struct dynlib_process_needed_and_relocate_args *);
 int	sys_orbis_mdbg_service(struct thread *, struct orbis_mdbg_service_args *);
+int	sys_dynlib_get_info_ex(struct thread *, struct dynlib_get_info_ex_args *);
+int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args *);
+int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
+#define	ORBIS_SYS_AUE_dynlib_dlsym	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_get_list	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_load_prx	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_unload_prx	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_do_copy_relocations	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_get_proc_param	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_process_needed_and_relocate	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_mdbg_service	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_get_info_ex	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_get_obj_member	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_get_list2	AUE_NULL
 
 #undef PAD_
 #undef PADL_

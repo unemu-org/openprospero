@@ -31,7 +31,13 @@ mierzy i przechowuje OrbAtlas; OpenProspero ich nie kopiuje, tylko się do nich 
   test = "tests/abi/dynlib_dlsym"
   ```
 
-  Fakt wskazuje eksport po NID, a nie po nazwie, bo NID jest kluczem w orbdata. Pierwsze rekordy są
+  Fakt wskazuje eksport po NID, a nie po nazwie, bo NID jest kluczem w orbdata. Gdy żaden eksport
+  nie osiąga wywołania (np. 596, 599 wołane z kodu startowego libkernel), fakt ma postać
+  `read:<obraz>@<firmware>#<adres>`. To odpowiednik rodzaju źródła `reading` w orbatlas; docelowo
+  takie fakty trafiają do orbdata przez ATL-88 (F2), a do tego czasu wymagają opisu w
+  `docs/research/` i potwierdzenia eksperymentem na konsoli. Do repozytorium trafiają tylko opisy
+  zachowania i układy struktur własnymi słowami z adresem jako odnośnikiem, nigdy bajty ani kod Sony
+  (ADR-005). Pierwsze rekordy są
   w `contracts/orbis/syscalls.toml`, a commit orbdata w `contracts/orbdata.lock` (F3).
 
   `observed` i `verified` nie są polami: wynikają z rodzaju dowodu w orbdata (measured, hardware,

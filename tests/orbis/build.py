@@ -157,6 +157,54 @@ def build_image(cc, lld, name, sources, out, defines=()):
     return exe
 
 
+def build_dynlib(orbsdk, out, dest, objdir):
+    """S04: an own module (testmod.prx) and an own executable importing from it by NID, both
+    through orbsdk's toolchain and post-link step (tools/orbis-elf.py), freestanding (no libc, no
+    libkernel). Installed as <dest>/dynlib/{dynlib_test,testmod.prx} (the .oelf files: the kernel
+    takes decrypted ELF, never SELF)."""
+    sdk = os.path.join(orbsdk, "build")
+    cc = os.path.join(sdk, "bin", "llvm", "bin", "clang")
+    llvm_bin = os.path.join(sdk, "bin", "llvm", "bin")
+    elf_py = os.path.join(orbsdk, "tools", "orbis-elf.py")
+    nids_py = os.path.join(orbsdk, "tools", "orbis-nids.py")
+    src = os.path.join(HERE, "dynlib")
+    work = os.path.join(objdir, "dynlib")
+    db = os.path.join(work, "db")
+    stubs = os.path.join(work, "stubs")
+    for d in (work, os.path.join(dest, "dynlib")):
+        os.makedirs(d, exist_ok=True)
+    for d in (db, stubs):
+        if os.path.isdir(d):
+            for f in os.listdir(d):
+                os.remove(os.path.join(d, f))
+    link = ["-fuse-ld=lld", "-nostdlib", "-Wl,-m,elf_x86_64",
+            "-Wl,--script=" + os.path.join(sdk, "sysroot", "usr", "lib", "ldscripts", "orbis.ld"),
+            "-Wl,-z,max-page-size=0x4000", "-Wl,--eh-frame-hdr", "-Wl,--no-rosegment"]
+    common = ["--target=x86_64-unknown-freebsd11", "-O2", "-ffreestanding",
+              "-fno-stack-protector", "-Wall", "-Werror"]
+    mod_elf = os.path.join(work, "testmod.elf")
+    run([cc, *common, "-fPIC", "-fsemantic-interposition", "-shared", "-Wl,--no-undefined",
+         *link, os.path.join(src, "testmod.c"), "-o", mod_elf])
+    run([sys.executable, elf_py, "build", mod_elf, "--oelf", os.path.join(work, "testmod.oelf"),
+         "--prx", os.path.join(work, "testmod.sprx.self"), "--module-name", "testmod",
+         "--export", "testmod_add", "--export", "testmod_name_ok", "--emit-import-db", db],
+        stdin=subprocess.DEVNULL)
+    run([sys.executable, nids_py, "stubs", "--db", db, "--out", stubs, "--llvm-bin", llvm_bin],
+        stdin=subprocess.DEVNULL)
+    exe_elf = os.path.join(work, "main.elf")
+    run([cc, *common, "-fPIE", "-pie", "-Wl,--dynamic-linker=/libexec/ld-elf.so.1", *link,
+         os.path.join(src, "start.S"), os.path.join(src, "main.c"),
+         os.path.join(stubs, "testmod.so"), "-o", exe_elf])
+    run([sys.executable, elf_py, "build", exe_elf, "--oelf", os.path.join(work, "main.oelf"),
+         "--eboot", os.path.join(work, "eboot.bin"), "--nids", db], stdin=subprocess.DEVNULL)
+    for name, target in (("testmod.oelf", "testmod.prx"), ("main.oelf", "dynlib_test")):
+        data = open(os.path.join(work, name), "rb").read()
+        path = os.path.join(dest, "dynlib", target)
+        open(path, "wb").write(data)
+        os.chmod(path, 0o755)
+    return {n: sha256(os.path.join(dest, "dynlib", n)) for n in ("testmod.prx", "dynlib_test")}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(
@@ -165,6 +213,9 @@ def main():
     ap.add_argument("--ps4abi", default=os.environ.get(
         "PS4ABI_CONSOLE_RUN", os.path.expanduser("~/src/orbis-ports/ps4-abi-console-run")),
         help="ps4-abi-console-run checkout (payload runtime and experiments)")
+    ap.add_argument("--orbsdk", default=os.environ.get(
+        "ORBSDK", os.path.expanduser("~/src/orbis-ports/orbsdk")),
+        help="orbsdk checkout with build/ (toolchain, orbis-elf.py) for the S04 dynlib test")
     a = ap.parse_args()
 
     binp = llvm_bin()
@@ -207,6 +258,8 @@ def main():
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
+
+    manifest["dynlib"] = build_dynlib(a.orbsdk, a.out, dest, objdir)
 
     with open(os.path.join(a.out, "payloads.json"), "w") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)

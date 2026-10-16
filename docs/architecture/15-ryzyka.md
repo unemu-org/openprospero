@@ -37,7 +37,7 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 | Decyzja (rozdział) | Spike | Jeśli hipoteza upadnie | Plan B | Zasięg |
 |---|---|---|---|---|
 | Kernel nie interpretuje PM4; jeden protokół GPU (09) | S01 | Kernel Sony przetwarza strumień komend albo dokleja do niego dużo własnych pakietów | Sterownik `gc` emuluje tę część; protokół przenosi gotowe pakiety | duży |
-| Dynlib w kernelu (04) | S04 | Relokacje i symbole w kernelu są zbyt złożone | Helper w userspace za tym samym kontraktem syscalli | duży |
+| Dynlib w kernelu (04) | S04 | **Potwierdzone:** libkernel nie ma kodu relokacji, kernel Sony robi to w 599; prototyp ~1,2 tys. linii | Helper w userspace za tym samym kontraktem syscalli | duży |
 | Init Sony bez PID 1, pod nadzorcą (08) | S15 | Init wymaga PID 1 albo cech, których jail nie daje | Init jako PID 1 w osobnej instancji (VM albo jail z `init` Sony) | duży |
 | Runtime GPU z unemups4 (09) | S11 | Crate'y są splecione z emulatorem | Nowa warstwa wejścia; dekoder i rekompilator z unemups4 zostają | średni |
 | Direct memory na obiektach `vm` (05) | S02 | Semantyka wymaga zmian w `vm` | Nazwany hak w `vm` z ADR | średni |

@@ -41,7 +41,14 @@
 		    int prot
 		);
 	}
-75-476	AUE_NULL	UNIMPL	nosys
+75-164	AUE_NULL	UNIMPL	nosys
+165	AUE_SYSARCH	NOPROTO {
+		int sysarch(
+		    int op,
+		    _In_z_ char *parms
+		);
+	}
+166-476	AUE_NULL	UNIMPL	nosys
 477	AUE_MMAP	STD {
 		void *orbis_mmap(
 		    _In_ void *addr,
@@ -52,7 +59,52 @@
 		    off_t pos
 		);
 	}
-478-600	AUE_NULL	UNIMPL	nosys
+478-590	AUE_NULL	UNIMPL	nosys
+; Dynamic linking (sys/compat/sce/sce_dynlib_sys.c, chapter 04, S04).
+591	AUE_NULL	STD {
+		int dynlib_dlsym(
+		    int handle,
+		    _In_z_ const char *name,
+		    _Out_ void **addr
+		);
+	}
+592	AUE_NULL	STD {
+		int dynlib_get_list(
+		    _Out_writes_(max) int *handles,
+		    size_t max,
+		    _Out_ size_t *count
+		);
+	}
+593	AUE_NULL	UNIMPL	nosys
+594	AUE_NULL	STD {
+		int dynlib_load_prx(
+		    _In_z_ const char *path,
+		    int flags,
+		    _Out_ int *handle,
+		    int unused
+		);
+	}
+595	AUE_NULL	STD {
+		int dynlib_unload_prx(
+		    int handle,
+		    int flags,
+		    int unused
+		);
+	}
+596	AUE_NULL	STD {
+		int dynlib_do_copy_relocations(void);
+	}
+597	AUE_NULL	UNIMPL	nosys
+598	AUE_NULL	STD {
+		int dynlib_get_proc_param(
+		    _Out_ void **param,
+		    _Out_ size_t *size
+		);
+	}
+599	AUE_NULL	STD {
+		int dynlib_process_needed_and_relocate(void);
+	}
+600	AUE_NULL	UNIMPL	nosys
 601	AUE_NULL	STD {
 		int orbis_mdbg_service(
 		    int op,
@@ -60,4 +112,28 @@
 		    _In_opt_ const void *arg2
 		);
 	}
-602-1023	AUE_NULL	UNIMPL	nosys
+602-607	AUE_NULL	UNIMPL	nosys
+608	AUE_NULL	STD {
+		int dynlib_get_info_ex(
+		    int handle,
+		    int flags,
+		    _Out_ void *info
+		);
+	}
+609-648	AUE_NULL	UNIMPL	nosys
+649	AUE_NULL	STD {
+		int dynlib_get_obj_member(
+		    int handle,
+		    int index,
+		    _Out_ void **out
+		);
+	}
+650-658	AUE_NULL	UNIMPL	nosys
+659	AUE_NULL	STD {
+		int dynlib_get_list2(
+		    _Out_writes_(max) int *handles,
+		    size_t max,
+		    _Out_ size_t *count
+		);
+	}
+660-1023	AUE_NULL	UNIMPL	nosys
