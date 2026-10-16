@@ -4,6 +4,7 @@
 	.globl	_start
 	.type	_start,@function
 _start:
+	mov	%rsp, %rdi		/* main(long *ap): argc, argv, envp, auxv */
 	and	$-16, %rsp
 	call	main
 	mov	%eax, %edi

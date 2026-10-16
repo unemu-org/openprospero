@@ -28,17 +28,17 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
-	/* munmap */
+	/* orbis_munmap */
 	case 73: {
-		struct munmap_args *p = params;
+		struct orbis_munmap_args *p = params;
 		uarg[a++] = (intptr_t)p->addr; /* void * */
 		uarg[a++] = p->len; /* size_t */
 		*n_args = 2;
 		break;
 	}
-	/* mprotect */
+	/* orbis_mprotect */
 	case 74: {
-		struct mprotect_args *p = params;
+		struct orbis_mprotect_args *p = params;
 		uarg[a++] = (intptr_t)p->addr; /* void * */
 		uarg[a++] = p->len; /* size_t */
 		iarg[a++] = p->prot; /* int */
@@ -51,6 +51,18 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		iarg[a++] = p->op; /* int */
 		uarg[a++] = (intptr_t)p->parms; /* char * */
 		*n_args = 2;
+		break;
+	}
+	/* orbis_sysctl */
+	case 202: {
+		struct orbis_sysctl_args *p = params;
+		uarg[a++] = (intptr_t)p->name; /* const int * */
+		uarg[a++] = p->namelen; /* u_int */
+		uarg[a++] = (intptr_t)p->old; /* void * */
+		uarg[a++] = (intptr_t)p->oldlenp; /* size_t * */
+		uarg[a++] = (intptr_t)p->new; /* const void * */
+		uarg[a++] = p->newlen; /* size_t */
+		*n_args = 6;
 		break;
 	}
 	/* orbis_mmap */
@@ -192,7 +204,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* munmap */
+	/* orbis_munmap */
 	case 73:
 		switch (ndx) {
 		case 0:
@@ -205,7 +217,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* mprotect */
+	/* orbis_mprotect */
 	case 74:
 		switch (ndx) {
 		case 0:
@@ -229,6 +241,31 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 1:
 			p = "userland char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_sysctl */
+	case 202:
+		switch (ndx) {
+		case 0:
+			p = "userland const int *";
+			break;
+		case 1:
+			p = "u_int";
+			break;
+		case 2:
+			p = "userland void *";
+			break;
+		case 3:
+			p = "userland size_t *";
+			break;
+		case 4:
+			p = "userland const void *";
+			break;
+		case 5:
+			p = "size_t";
 			break;
 		default:
 			break;
@@ -430,18 +467,23 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "ssize_t";
 		break;
-	/* munmap */
+	/* orbis_munmap */
 	case 73:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
-	/* mprotect */
+	/* orbis_mprotect */
 	case 74:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
 	/* sysarch */
 	case 165:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_sysctl */
+	case 202:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

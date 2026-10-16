@@ -111,6 +111,19 @@ def main():
         o = r.sh("./exp-loader-hello; echo rc=$?")
         r.check("exp-loader runs ps4-abi's hello", "rc=0" in o and "<118>run.end hello" in o, o)
 
+        o = r.sh("./pages; echo rc=$?")
+        r.check("S07 pages: 16 KiB page semantics", "rc=0" in o and "FAIL" not in o, o)
+        o = r.sh("./exp-loader-pages16k; echo rc=$?")
+        r.check("S07 pages16k payload runs in the VM", "rc=0" in o and "<118>run.end pages16k" in o, o)
+
+        o = r.sh("./exp-loader-pages16k_unmap; echo rc=$?")
+        r.check("S07 munmap of 4 KiB removes the whole 16 KiB page (read faults)",
+                "reading byte 0 next" in o and "only 4 KiB" not in o and "rc=0" not in o, o)
+
+        o = r.sh("./pages_mprotect; echo rc=$?")
+        r.check("S07 mprotect inside a 16 KiB page covers the whole page", "rc=138" in o
+                and "went through" not in o, o)
+
         o = r.sh("cd /root/orbis/dynlib && ./dynlib_test; echo rc=$?; cd /root/orbis")
         r.check("S04 dynlib_test: every check passes", "rc=0" in o and "FAIL" not in o, o)
         dyn_out = o
@@ -125,7 +138,7 @@ def main():
             (r"DT return orbis_mdbg_service = -1 errno 78", "systrace: mdbg_service(3) ENOSYS"),
             (r"DT entry orbis_mmap 0 4000 3", "systrace: mmap arguments"),
             (r"DT return orbis_mmap = -1 errno 22", "systrace: mmap unknown prot EINVAL"),
-            (r"DT return munmap = -1 errno 22", "systrace: munmap errno"),
+            (r"DT return orbis_munmap = -1 errno 22", "systrace: munmap errno"),
             (r"DT return write = 16 errno 0", "systrace: write result"),
             (r"DT nosys 650 syscalls", "orbis:::nosys inside the table"),
             (r"DT nosys 5000 syscalls", "orbis:::nosys beyond the table"),
@@ -151,7 +164,7 @@ def main():
 
     # The experiments' klogs, cut the way the console's are.
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    for name in ("hello601", "hello"):
+    for name in ("hello601", "hello", "pages16k"):
         lines = klog.cut(c.lines, name)
         d = os.path.join(a.out, "runs", f"{date}-{name}")
         os.makedirs(d, exist_ok=True)

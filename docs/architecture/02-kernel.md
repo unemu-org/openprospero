@@ -22,8 +22,8 @@ Rebase na kolejne wydania 15.x ma być rutyną, a nie projektem.
   kompilowany do `orbis.ko`; osobny moduł `sce` powstaje dopiero, gdy potrzebuje go Prospero (F3).
 - **Haki poza `sys/compat` tylko przez ADR-011.** Każdy hak ma nazwę, uzasadnienie, łatkę w
   `tools/build/patches/` i test. Przyjęty: `SYSTRACE_ABI_HEADER` w `sys/cddl/dev/systrace/systrace.c`
-  (20 linii, bez nazw OpenProspero, kandydat do upstreamu; S17). Kandydatki: strona 16 KiB (S07),
-  typy pamięci w `vm` (S02).
+  (20 linii, bez nazw OpenProspero, kandydat do upstreamu; S17). Kandydatka: typy pamięci w `vm`
+  (S02). Strona 16 KiB nie potrzebuje haka (S07).
 - **Wzorzec:** `sys/compat/linux` i `sys/compat/freebsd32`. To dwie istniejące personality FreeBSD;
   wszystko, co one robią (własny `sysentvec`, `imgact`, tablice generowane z `syscalls.master`,
   dostawca DTrace `systrace_*`), robimy tak samo.
@@ -54,7 +54,7 @@ Rebase na kolejne wydania 15.x ma być rutyną, a nie projektem.
 ## Niewiadome
 
 - Build `stable/15` i boot w TCG: S08 (`op-5ry.12`), zamknięty; build z Linuksa i KVM: S08b (`op-5ry.23`).
-- Strona 16 KiB bez rozgałęziania `vm`: S07 (`op-5ry.11`).
+- Strona 16 KiB: S07 (`op-5ry.11`), zamknięty; wystarczyły adaptery w `sys/compat`.
 
 ## Źródła
 

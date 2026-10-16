@@ -41,7 +41,7 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 | Init Sony bez PID 1, pod nadzorcą (08) | S15 | Init wymaga PID 1 albo cech, których jail nie daje | Init jako PID 1 w osobnej instancji (VM albo jail z `init` Sony) | duży |
 | Runtime GPU z unemups4 (09) | S11 | Crate'y są splecione z emulatorem | Nowa warstwa wejścia; dekoder i rekompilator z unemups4 zostają | średni |
 | Direct memory na obiektach `vm` (05) | S02 | Semantyka wymaga zmian w `vm` | Nazwany hak w `vm` z ADR | średni |
-| Strona 16 KiB w `sys/compat` (05) | S07 | Wymaga zmian w `vm` | Nazwany hak w `vm` z ADR | średni |
+| Strona 16 KiB w `sys/compat` (05) | S07 | **Potwierdzone:** adaptery 477, 73, 74, 202 i auxv, bez zmian w `vm` | Nazwany hak w `vm` z ADR | średni |
 | Equeue = kqueue (06) | S03 | Equeue to osobny mechanizm | Własny obiekt zdarzeń w `sys/compat/sce` | średni |
 | Drzewo plików = jail + nullfs (07) | S18 | Kod Sony zależy od zachowań, których nullfs nie daje | Warstwa ścieżek w personality (wzór `kern_alternate_path`) | średni |
 | Spójność pamięci w runtime (09) | S10 | Koszt hashowania i kopii jest za duży | Ochrona zapisu stron eksportowana przez kernel | średni |

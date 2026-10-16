@@ -9,7 +9,7 @@
 
 KMOD=	orbis
 SRCS=	orbis_sysvec.c orbis_misc.c orbis_sysent.c orbis_syscalls.c
-SRCS+=	imgact_sce.c sce_mdbg.c sce_dynlib.c sce_dynlib_sys.c
+SRCS+=	imgact_sce.c sce_mdbg.c sce_dynlib.c sce_dynlib_sys.c sce_vm.c
 SRCS+=	opt_kdtrace.h vnode_if.h
 
 # <compat/orbis/...> and <compat/sce/...> resolve to this repository.

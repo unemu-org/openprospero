@@ -240,6 +240,9 @@ def main():
         # ps4-abi-console-run's own first experiment, the one with a console record
         # (hardware/2026-09-25-hello-9): runs here, but its dlsym lines need M2/M3.
         "hello": os.path.join(a.ps4abi, "hardware", "experiments", "hello.c"),
+        # S07: the page-granularity probes, the same payload the console runs.
+        "pages16k": os.path.join(EXPERIMENTS, "pages16k.c"),
+        "pages16k_unmap": os.path.join(EXPERIMENTS, "pages16k_unmap.c"),
     }
     manifest = {"toolchain": binp, "ps4abi_head": head, "payloads": {}}
     for name, src in payloads.items():
@@ -254,7 +257,7 @@ def main():
                           objdir, [f'-DPAYLOAD_PATH="{elf}"'])
         os.replace(exe, os.path.join(dest, os.path.basename(exe)))
 
-    for name in ("syscalls", "crash"):
+    for name in ("syscalls", "crash", "pages", "pages_mprotect"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))

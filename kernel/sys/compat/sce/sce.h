@@ -19,6 +19,11 @@
 #define	PT_SCE_MODULEPARAM	0x61000002
 #define	PT_SCE_RELRO		0x61000010
 
+/* The page size Sony processes see (S07); the kernel's PAGE_SIZE stays 4 KiB. */
+#define	SCE_PAGE_SHIFT		14
+#define	SCE_PAGE_SIZE		(1 << SCE_PAGE_SHIFT)
+#define	SCE_PAGE_MASK		(SCE_PAGE_SIZE - 1)
+
 /* mdbg_service (601) operation that prints text (ps4-abi-console-run ps4abi.c). */
 #define	SCE_MDBG_OUT_TEXT	7
 /* Longest line copied in from user space, terminating NUL included. */

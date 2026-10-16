@@ -395,8 +395,11 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			error = ENOEXEC;
 			goto out;
 		}
-		lo = MIN(lo, trunc_page(phdr[i].p_vaddr));
-		hi = MAX(hi, round_page(phdr[i].p_vaddr + phdr[i].p_memsz));
+		/* Whole Sony pages (16 KiB, S07): a later munmap or
+		 * mprotect of the image works on the same granule. */
+		lo = MIN(lo, rounddown2(phdr[i].p_vaddr, SCE_PAGE_SIZE));
+		hi = MAX(hi, roundup2(phdr[i].p_vaddr + phdr[i].p_memsz,
+		    SCE_PAGE_SIZE));
 	}
 	if (hi <= lo || hi - lo > 1024 * 1024 * 1024) {
 		error = ENOEXEC;
@@ -421,7 +424,8 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		}
 		addr = SCE_MODULE_HINT;
 		rv = vm_map_find(map, NULL, 0, &addr, hi - lo, 0,
-		    VMFS_OPTIMAL_SPACE, VM_PROT_READ | VM_PROT_WRITE,
+		    VMFS_ALIGNED_SPACE(SCE_PAGE_SHIFT),
+		    VM_PROT_READ | VM_PROT_WRITE,
 		    VM_PROT_ALL, 0);
 		obj->base = addr;
 	}
@@ -534,8 +538,9 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	for (i = 0; i < ehdr.e_phnum; i++) {
 		if (!sce_is_mapped(&phdr[i]) || phdr[i].p_memsz == 0)
 			continue;
-		s = obj->base + trunc_page(phdr[i].p_vaddr);
-		e = obj->base + round_page(phdr[i].p_vaddr + phdr[i].p_memsz);
+		s = obj->base + rounddown2(phdr[i].p_vaddr, SCE_PAGE_SIZE);
+		e = obj->base + roundup2(phdr[i].p_vaddr + phdr[i].p_memsz,
+		    SCE_PAGE_SIZE);
 		rv = vm_map_protect(map, s, e,
 		    phdr[i].p_type == PT_SCE_RELRO ? VM_PROT_READ :
 		    sce_prot(phdr[i].p_flags), 0, VM_MAP_PROTECT_SET_PROT);

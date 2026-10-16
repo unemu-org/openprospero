@@ -8,6 +8,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/imgact.h>
 #include <sys/kernel.h>
 #include <sys/module.h>
 #include <sys/proc.h>
@@ -100,6 +101,26 @@ orbis_onexec_old(struct thread *td)
 	exec_onexec_old(td);
 }
 
+/*
+ * The native ELF auxv writer, then the page sizes array AT_PAGESIZES points
+ * to rewritten for a Sony process: 16 KiB first (S07). AT_PAGESZ itself
+ * comes from imgact_sce's Elf_Auxargs.
+ */
+static int (*orbis_native_copyout_auxargs)(struct image_params *, uintptr_t);
+
+static int
+orbis_copyout_auxargs(struct image_params *imgp, uintptr_t base)
+{
+	u_long sizes[MAXPAGESIZES] = { SCE_PAGE_SIZE, NBPDR };
+	int error;
+
+	error = orbis_native_copyout_auxargs(imgp, base);
+	if (error == 0 && imgp->pagesizes != NULL)
+		error = copyout(sizes, imgp->pagesizes,
+		    MIN(sizeof(sizes), (size_t)imgp->pagesizeslen));
+	return (error);
+}
+
 static void
 orbis_sysvec_init(void *arg __unused)
 {
@@ -118,6 +139,8 @@ orbis_sysvec_init(void *arg __unused)
 	orbis_sysvec.sv_fetch_syscall_args = orbis_fetch_syscall_args;
 	orbis_sysvec.sv_name = "Orbis ELF64";
 	orbis_sysvec.sv_flags &= ~SV_SIGSYS;
+	orbis_native_copyout_auxargs = orbis_sysvec.sv_copyout_auxargs;
+	orbis_sysvec.sv_copyout_auxargs = orbis_copyout_auxargs;
 	orbis_sysvec.sv_onexit = orbis_onexit;
 	orbis_sysvec.sv_onexec_old = orbis_onexec_old;
 

@@ -21,6 +21,7 @@
 #include <sys/imgact_elf.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
+#include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
@@ -60,6 +61,7 @@ imgact_sce(struct image_params *imgp)
 	struct sce_proc *sp;
 	struct sce_obj *obj;
 	struct thread *td = curthread;
+	Elf64_Auxargs *aa;
 	bool procparam;
 	int error, i;
 
@@ -112,6 +114,19 @@ imgact_sce(struct image_params *imgp)
 	error = exec_map_stack(imgp);
 	if (error != 0)
 		return (error);
+
+	/*
+	 * ELF auxiliary vector (written by the personality's
+	 * sv_copyout_auxargs): AT_PAGESZ is the Sony page, 16 KiB (S07).
+	 * AT_BASE stays 0 until libkernel is loaded at exec (M2, op-s98.1).
+	 */
+	aa = malloc(sizeof(*aa), M_TEMP, M_WAITOK | M_ZERO);
+	aa->execfd = -1;
+	aa->phent = hdr->e_phentsize;
+	aa->phnum = hdr->e_phnum;
+	aa->pagesz = SCE_PAGE_SIZE;
+	aa->entry = obj->entry;
+	imgp->auxargs = aa;
 
 	sce_brandinfo.sysvec = sv;
 	imgp->interpreted = 0;

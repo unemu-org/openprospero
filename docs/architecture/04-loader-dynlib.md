@@ -43,6 +43,10 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
   - `module_start` woła `_init` samego modułu przez trzeci argument; dlatego orbsdk (którego crt ten
     argument ignoruje) widział, że „`module_start` nigdy nie jest wołany”;
   - `DT_INIT` pliku wykonywalnego nie woła loader: plik wykonywalny inicjalizuje się własnym crt.
+- **Wyrównanie obrazów (S07):** wszystkie 413 modułów z `/system/common/lib` (11.00) mają
+  `p_align` 0x4000 i segmenty wyrównane do 16 KiB, które nigdy nie dzielą strony 16 KiB. Loader
+  mapuje obrazy w stronach 16 KiB, a obraz z niewyrównanym segmentem ma się nie uruchomić, tak jak
+  na konsoli (orbsdk doc-9, błąd 0x80aa001a; do zrobienia w M2).
 - **Format modułów (S04):** `PT_DYNAMIC` i `PT_SCE_DYNLIBDATA` nie leżą w żadnym mapowanym segmencie,
   więc kernel czyta je z pliku; `PT_SCE_RELRO` jest mapowany, choć nie jest `PT_LOAD`; brak tagu
   `DT_INIT` oznacza brak init (wartość 0 jest poprawna); moduł odwołuje się do własnego eksportu jako
