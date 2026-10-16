@@ -1,0 +1,19 @@
+[package]
+name = "opgpu-replay"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+description = "F4: replay an OpenProspero GPU dump (protocol messages + memory pages) through the GPU runtime to PNG"
+publish = false
+
+# Our own workspace: unemups4's GPU crates are path dependencies through the symlink
+# graphics/third_party/unemups4 (GPL-3.0-only until relicensed; see third_party/README.md).
+[workspace]
+
+[dependencies]
+ps4-core = { path = "../../third_party/unemups4/crates/core" }
+ps4-gnm = { path = "../../third_party/unemups4/crates/gnm" }
+ps4-gcn = { path = "../../third_party/unemups4/crates/gcn" }
+ps4-gpu = { path = "../../third_party/unemups4/crates/gpu" }
+libc = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

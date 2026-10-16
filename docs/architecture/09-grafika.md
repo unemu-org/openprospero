@@ -26,13 +26,29 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
 - **GNM przed AGC.** M5 to GNM dla procesów Orbis (wymaga tylko M3). AGC i GUI PS5 to M7.
 - **Kernel nie interpretuje PM4.** Sterownik `gc` waliduje bufory (czy adresy należą do procesu i są
   GPU-visible), kolejkuje i przekazuje listę: adres, długość, kolejka. Dekodowanie jest w `opgpu`.
-- **Jeden protokół, niezależny od transportu.** Komunikaty: utwórz/zniszcz kontekst, aktualizacja
-  mapowań, submit (lista IB), fence zakończony, flip, zdarzenie VideoOut. Wersjonowanie od pierwszej
-  wersji. Ta sama definicja dla virtio i kanału lokalnego.
+- **Jeden protokół, niezależny od transportu.** Szkic 0 jest w `graphics/protocol/SPEC.md` (S11):
+  kernel → runtime `HELLO`, `CONTEXT_CREATE`/`DESTROY`, `MAP`/`UNMAP`/`ATTR`/`DIRTY`, `SUBMIT`,
+  `FLIP`, `VIDEOOUT_REGISTER`; runtime → kernel `LABEL`, `SUBMIT_DONE`, `FLIP_DONE`, `ERROR`.
+  Wersjonowanie od pierwszej wersji. Ta sama definicja dla virtio, kanału lokalnego i formatu zrzutu
+  F4 (zrzut = te same komunikaty plus obrazy stron, oczekiwane odpowiedzi i obrazy referencyjne).
+  W szkicu 0 submit niesie jeden DCB i jeden CCB; łańcuchy IB dla kolejki graficznej runtime musi
+  dopiero obsłużyć.
+- **Runtime czyta pamięć procesu tylko przez tablicę `MAP`** (VA procesu → offset we wspólnym
+  regionie). Nigdy nie zakłada, że VA procesu jest jego własnym VA: na macOS arm64 cały zakres
+  poniżej 4 GiB jest zarezerwowany, a pliki wykonywalne Sony ładują się pod 0x400000; biblioteki
+  hosta trafiają pod losowe adresy kolidujące z zakresami gościa (S11, pomiar).
+- **Fence są wiernie zapisywane.** Runtime zapisuje etykietę EOP/EOS w pamięci procesu w chwili
+  zakończenia pracy GPU i wysyła `LABEL`. Żadnych polityk per gra ani wstrzymywania etykiet.
 - **Runtime GPU z unemups4.** Dekoder PM4 i rejestry cieni (`crates/gnm`), tiling (`core/tiling.rs`),
   interpreter i rekompilator GCN → SPIR-V (`crates/gcn`), backend Vulkan (`crates/gpu`, `ash`).
   Crate'y przechodzą na BSD (ADR-007, ADR-008). Punkt wejścia zmienia się z HLE `sceGnmSubmit*` na
-  komunikaty protokołu (S11 (`op-5ry.15`)).
+  komunikaty protokołu. S11 (`op-5ry.15`) pokazał, że crate'y GPU zależą od emulatora tylko przez
+  około 8 globalnych punktów styku w `ps4-core`, a granica `Vec<BackendCmd>` między dekoderem a
+  Vulkanem już istnieje. Wejdzie około 70 tys. linii kodu runtime (plus ~50 tys. testów); warunkiem
+  jest refaktor w unemups4 rzędu 2–3 tys. linii: tłumaczenie adresów zamiast tożsamości, wąski trait
+  pamięci, wierne etykiety (usunięcie `fence_policy` i ścieżek ratunkowych gier), render bez okna,
+  podział `ps4-core`, poprawka buildu na macOS. Boczny kanał osadzonych shaderów HLE nie ma miejsca
+  w protokole.
 - **Jeden renderer: Vulkan.** Na Macu przez MoltenVK. Natywny Metal tylko wtedy, gdy pomiary pokażą,
   że MoltenVK jest wąskim gardłem.
 - **Mac jest hostem M5.** GNM potrzebuje tylko procesu Orbis, więc TCG wystarcza do testów
@@ -59,7 +75,8 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
 
 PS4 ma wspólną pamięć CPU i GPU: gra pisze dane CPU i czyta wyniki GPU bez kopiowania. `opgpu` musi
 wykrywać zapisy CPU (hash albo ochrona zapisu stron) i oddawać wyniki GPU do pamięci procesu przy
-fence. Kopie można ominąć przez `VK_EXT_external_memory_host` (RADV go ma, MoltenVK do sprawdzenia).
+fence. Kopie można ominąć przez `VK_EXT_external_memory_host`: RADV go ma, a MoltenVK na Macu M5 Pro
+też, z `minImportedHostPointerAlignment` 16384, czyli dokładnie stroną Sony (S11, pomiar).
 Strategia: S10 (`op-5ry.14`).
 
 ## Elementy

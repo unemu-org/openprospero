@@ -39,7 +39,7 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 | Kernel nie interpretuje PM4; jeden protokół GPU (09) | S01 | Kernel Sony przetwarza strumień komend albo dokleja do niego dużo własnych pakietów | Sterownik `gc` emuluje tę część; protokół przenosi gotowe pakiety | duży |
 | Dynlib w kernelu (04) | S04 | **Potwierdzone:** libkernel nie ma kodu relokacji, kernel Sony robi to w 599; prototyp ~1,2 tys. linii | Helper w userspace za tym samym kontraktem syscalli | duży |
 | Init Sony bez PID 1, pod nadzorcą (08) | S15 | Init wymaga PID 1 albo cech, których jail nie daje | Init jako PID 1 w osobnej instancji (VM albo jail z `init` Sony) | duży |
-| Runtime GPU z unemups4 (09) | S11 | Crate'y są splecione z emulatorem | Nowa warstwa wejścia; dekoder i rekompilator z unemups4 zostają | średni |
+| Runtime GPU z unemups4 (09) | S11 | **Potwierdzone z refaktorem** (2–3 tys. linii w unemups4); trójkąt renderuje się poza emulatorem na MoltenVK | Nowa warstwa wejścia; dekoder i rekompilator z unemups4 zostają | średni |
 | Direct memory na obiektach `vm` (05) | S02 | Semantyka wymaga zmian w `vm` | Nazwany hak w `vm` z ADR | średni |
 | Strona 16 KiB w `sys/compat` (05) | S07 | **Potwierdzone:** adaptery 477, 73, 74, 202 i auxv, bez zmian w `vm` | Nazwany hak w `vm` z ADR | średni |
 | Equeue = kqueue (06) | S03 | Equeue to osobny mechanizm | Własny obiekt zdarzeń w `sys/compat/sce` | średni |
