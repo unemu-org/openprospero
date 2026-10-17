@@ -1,0 +1,11 @@
+[package]
+name = "opgpu-pm4"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+description = "GFX7 (Liverpool) PM4 command-buffer decoder and shadow register file"
+publish = false
+
+[dependencies]
+
+[workspace]

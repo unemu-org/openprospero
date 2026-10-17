@@ -37,6 +37,9 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   regionie). Nigdy nie zakłada, że VA procesu jest jego własnym VA: na macOS arm64 cały zakres
   poniżej 4 GiB jest zarezerwowany, a pliki wykonywalne Sony ładują się pod 0x400000; biblioteki
   hosta trafiają pod losowe adresy kolidujące z zakresami gościa (S11, pomiar).
+- **GNM różni się od Mesa na kolejce graficznej:** używa `ACQUIRE_MEM` tam, gdzie ścieżka GFX7 w Mesa
+  używa `SURFACE_SYNC`, a Celeste kopiuje przez `DMA_DATA` do `CP_DMA_READ_TAGS` bez zwiększania
+  adresu (prawdopodobnie prefetch; do wyjaśnienia przy porcie wykonawcy).
 - **Fence są wiernie zapisywane.** Runtime zapisuje etykietę EOP/EOS w pamięci procesu w chwili
   zakończenia pracy GPU i wysyła `LABEL`. Żadnych polityk per gra ani wstrzymywania etykiet.
 - **Runtime GPU z unemups4.** Dekoder PM4 i rejestry cieni (`crates/gnm`), tiling (`core/tiling.rs`),
@@ -120,6 +123,7 @@ Strategia: S10 (`op-5ry.14`).
 | Specyfikacja protokołu | `graphics/protocol/SPEC.md` |
 | `opgpu` | `graphics/` (crate'y z unemups4) |
 | Tiling GFX7 | `graphics/tiling` (`opgpu-tiling`): sterowane tablicą `GB_TILE_MODE`/`GB_MACROTILE_MODE` Liverpoola, adresy jak AddrLib (182 powierzchnie sprawdzone bitowo względem AddrLib z Mesa); pitch bierzemy z deskryptora; swizzle potoku/banku, PRT i mipy otwarte (port 1) |
+| Dekoder PM4 i rejestry cieni | `graphics/pm4` (`opgpu-pm4`): bajty + VA, pamięć przez trait, skoki IB zwracane wywołującemu; 0 nieznanych pakietów w 2,6 mln pakietów z konsoli (Celeste, Little Nightmares); po `CLEAR_STATE` rejestry kontekstu są „niezapisane”, dopóki nie mamy obrazu stanu z PS4 (port 2) |
 | Transport vhost-user (host) | `graphics/transport/vhost` (`opgpu-vhost`, Rust, tylko libc); po stronie QEMU urządzenie `vhost-user-test-device-pci` z naszym ID, pamięć gościa `memory-backend-shm,share=on` (S09) |
 | Transport lokalny (bare metal) | `graphics/transport/local` |
 | AGC (M7) | `graphics/agc/` |
