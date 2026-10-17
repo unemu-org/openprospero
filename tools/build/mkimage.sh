@@ -46,7 +46,7 @@ mk() {
 	    -j"$JOBS" -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP TARGET=amd64 TARGET_ARCH=amd64 \
 	    KERNCONF=OPENPROSPERO KERNCONFDIR="$REPO/kernel/conf" \
 	    -DWITH_LOCAL_MODULES LOCAL_MODULES_DIR="$REPO/kernel/sys/modules" \
-	    LOCAL_MODULES="${LOCAL_MODULES:-orbis systrace_orbis}" \
+	    LOCAL_MODULES="${LOCAL_MODULES:-orbis systrace_orbis opgpu}" \
 	    -DNO_ROOT DESTDIR="$STAGE" METALOG="$STAGE/METALOG" "$@"
 }
 

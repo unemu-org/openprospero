@@ -2,7 +2,7 @@
 //! stock vtblk(4) drives it through QEMU's generic vhost-user-test-device-pci (virtio-id=2).
 
 use crate::mem::GuestRam;
-use crate::virtq::{Buf, Queue};
+use crate::virtq::Buf;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
@@ -86,21 +86,3 @@ impl Blk {
     }
 }
 
-/// Drain the queue once; returns the number of requests completed.
-pub fn drain(blk: &Blk, ram: &GuestRam, q: &mut Queue) -> usize {
-    let mut n = 0;
-    while let Some(next) = q.pop(ram) {
-        match next {
-            Ok((head, bufs)) => {
-                let w = blk.handle(ram, &bufs);
-                q.push(head, w);
-                n += 1;
-            }
-            Err(e) => {
-                eprintln!("opgpu-vhost: bad chain: {e}");
-                break;
-            }
-        }
-    }
-    n
-}

@@ -1,0 +1,79 @@
+#!/bin/sh
+#
+# Build the pinned QEMU with vhost-user for macOS (op-bmr.8, S09, chapter 09, ADR-011).
+#
+# Homebrew's QEMU has no vhost-user devices (meson turns vhost-user off on non-Linux hosts), and
+# stock QEMU fails to start a vhost-user device on macOS because the injected kick is written to the
+# read end of a pipe. This script builds the pinned release with --enable-vhost-user and one patch
+# from tools/qemu/patches/.
+#
+# Usage: tools/qemu/build-qemu-macos.sh
+# Environment:
+#   QEMU_SRC     source checkout (default: ~/src/orbkit-dev/qemu-src; cloned if missing)
+#   QEMU_PREFIX  install prefix (default: ~/src/orbkit-dev/qemu-vhost)
+#   QEMU_PATCH   kick-pipe (default, the ADR-011 patch) or upstream (the fix proposed upstream)
+#   JOBS         parallel jobs (default: hw.ncpu)
+# Needs (Homebrew): git ninja meson pkg-config glib pixman libslirp.
+#
+# The checkout is never reset: a tree with changes other than our patch makes the script stop.
+set -eu
+
+QEMU_TAG=v11.1.2
+QEMU_COMMIT=4fc49f46dc95d4a27de2509e7fceb2931e91faeb
+QEMU_URL=https://gitlab.com/qemu-project/qemu.git
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+QEMU_SRC=${QEMU_SRC:-$HOME/src/orbkit-dev/qemu-src}
+QEMU_PREFIX=${QEMU_PREFIX:-$HOME/src/orbkit-dev/qemu-vhost}
+QEMU_PATCH=${QEMU_PATCH:-kick-pipe}
+JOBS=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+
+case "$QEMU_PATCH" in
+kick-pipe) PATCH=$HERE/patches/vhost-user-kick-pipe.patch;  OTHER=$HERE/patches/upstream/0001-vhost-user-inject-kick-through-the-notifier.patch ;;
+upstream)  PATCH=$HERE/patches/upstream/0001-vhost-user-inject-kick-through-the-notifier.patch; OTHER=$HERE/patches/vhost-user-kick-pipe.patch ;;
+*) echo "build-qemu-macos: QEMU_PATCH must be kick-pipe or upstream" >&2; exit 2 ;;
+esac
+
+for t in git ninja meson pkg-config; do
+	command -v "$t" >/dev/null || { echo "build-qemu-macos: missing $t (brew install $t)" >&2; exit 1; }
+done
+
+if [ ! -d "$QEMU_SRC/.git" ]; then
+	git clone --depth 1 --branch "$QEMU_TAG" "$QEMU_URL" "$QEMU_SRC"
+fi
+head=$(git -C "$QEMU_SRC" rev-parse HEAD)
+if [ "$head" != "$QEMU_COMMIT" ]; then
+	echo "build-qemu-macos: $QEMU_SRC is at $head, want $QEMU_TAG ($QEMU_COMMIT)" >&2
+	exit 1
+fi
+
+# Exactly one of the two patches may be applied; switch if the other one is in the tree.
+if git -C "$QEMU_SRC" apply --reverse --check "$OTHER" 2>/dev/null; then
+	echo "build-qemu-macos: reverting $(basename "$OTHER")"
+	git -C "$QEMU_SRC" apply --reverse "$OTHER"
+fi
+if git -C "$QEMU_SRC" apply --reverse --check "$PATCH" 2>/dev/null; then
+	echo "build-qemu-macos: $(basename "$PATCH") already applied"
+else
+	if ! git -C "$QEMU_SRC" diff --quiet; then
+		echo "build-qemu-macos: $QEMU_SRC has other local changes; refusing to touch it" >&2
+		git -C "$QEMU_SRC" diff --stat >&2
+		exit 1
+	fi
+	git -C "$QEMU_SRC" apply "$PATCH"
+	echo "build-qemu-macos: applied $(basename "$PATCH")"
+fi
+
+BUILD=$QEMU_SRC/build-vhost
+mkdir -p "$BUILD"
+cd "$BUILD"
+if [ ! -f build.ninja ]; then
+	../configure --prefix="$QEMU_PREFIX" --target-list=x86_64-softmmu \
+	    --enable-vhost-user --disable-vhost-net --enable-slirp --disable-docs --disable-werror
+fi
+make -j"$JOBS"
+make install
+"$QEMU_PREFIX/bin/qemu-system-x86_64" --version | head -1
+"$QEMU_PREFIX/bin/qemu-system-x86_64" -device help 2>/dev/null | grep -q vhost-user-test-device-pci ||
+	{ echo "build-qemu-macos: vhost-user-test-device-pci missing from the build" >&2; exit 1; }
+echo "build-qemu-macos: ok ($QEMU_PATCH) -> $QEMU_PREFIX"

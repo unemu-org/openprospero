@@ -12,6 +12,8 @@
 #   MEM     guest memory (default: 4G)
 #   SMP     guest CPUs (default: 4)
 #   QEMU    QEMU binary (default: qemu-system-x86_64 from PATH; S09 needs a vhost-user build)
+#   QEMU_VHOST=1  use the vhost-user build from tools/qemu/build-qemu-macos.sh
+#           ($QEMU_PREFIX/bin, default ~/src/orbkit-dev/qemu-vhost) unless QEMU is set
 #   PERSIST=1  write to the image (default: -snapshot, image stays unchanged)
 #
 set -eu
@@ -29,6 +31,11 @@ case "$IMAGE" in
 *.qcow2) FMT=qcow2 ;;
 *)       FMT=raw ;;
 esac
+
+if [ -z "${QEMU:-}" ] && [ "${QEMU_VHOST:-0}" = 1 ]; then
+	QEMU=${QEMU_PREFIX:-$HOME/src/orbkit-dev/qemu-vhost}/bin/qemu-system-x86_64
+	[ -x "$QEMU" ] || { echo "run.sh: $QEMU missing; run tools/qemu/build-qemu-macos.sh" >&2; exit 1; }
+fi
 
 SNAP=-snapshot
 [ "${PERSIST:-0}" = 1 ] && SNAP=

@@ -37,6 +37,7 @@ struct Header {          // 16 bytes
 | type | name | body | notes |
 |---|---|---|---|
 | 0x01 | `HELLO` | `u16 min_version, u16 max_version, u32 features` | first message; runtime answers `HELLO_ACK` |
+| 0x03 | `PING` | `u64 payload` | transport check and latency probe (op-5ry.33); the runtime answers `PONG` with the same `seq` and `payload`. On virtio: one readable descriptor with the request, one writable descriptor of at least 24 bytes for the reply |
 | 0x10 | `CONTEXT_CREATE` | `u32 ctx, u32 pid, u32 platform (0 = Orbis/GNM, 1 = Prospero/AGC)` | one per process that opens the GPU device |
 | 0x11 | `CONTEXT_DESTROY` | `u32 ctx` | after this the runtime drops every mapping and resource of `ctx` |
 | 0x20 | `MAP` | `u32 ctx, u64 va, u64 size, u32 attr, u32 backing, u64 backing_offset` | `attr`: bit 0 CPU-R, 1 CPU-W, 2 CPU-X, 4 GPU-R, 5 GPU-W (Sony prot 0x10/0x20), 8–11 memory type (WB_ONION, WC_GARLIC, …). `backing` names the shared region (transport-specific; in a dump: the page-image section) |
@@ -52,6 +53,7 @@ struct Header {          // 16 bytes
 | type | name | body | notes |
 |---|---|---|---|
 | 0x02 | `HELLO_ACK` | `u16 version, u32 features` | chosen version |
+| 0x04 | `PONG` | `u64 payload` | reply to `PING`: same `seq`, same `payload` |
 | 0x50 | `LABEL` | `u32 ctx, u64 va, u64 value, u32 width` | a PM4 label/fence write (EOP 8 bytes, EOS 4 bytes) — already written to memory by the runtime |
 | 0x51 | `SUBMIT_DONE` | `u32 ctx, u64 submit_id` | the submit's work is complete (`sceGnmSubmitDone` boundary, equeue GPU event) |
 | 0x52 | `FLIP_DONE` | `u32 ctx, u32 videoout, u32 buffer_index, u64 flip_arg` | VideoOut flip event (equeue) |

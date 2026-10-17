@@ -5,15 +5,21 @@
 //! device with the GPU protocol and keeps everything below.
 //!
 //!   opgpu-vhost --socket PATH --disk FILE [--bench] [--scan TEXT]
+//!   opgpu-vhost --socket PATH --opgpu [--poll]
 //!
 //! --bench  after the first memory table: time a full read of guest RAM (GB/s)
 //! --scan   every 2 s: find TEXT in guest RAM and print its guest-physical address
+//! --opgpu  serve the opgpu device instead of virtio-blk: one queue, PING → PONG (op-5ry.33);
+//!          offers VIRTIO_RING_F_EVENT_IDX, the driver decides
+//! --poll   busy-poll the avail ring instead of waiting for kicks, and tell the driver not to
+//!          kick (VRING_USED_F_NO_NOTIFY, or avail_event far ahead with EVENT_IDX)
 //!
 //! OpenProspero's own code, BSD-2-Clause; no QEMU or libvhost-user code (protocol from the
 //! vhost-user specification, docs/interop/vhost-user.rst).
 
 mod blk;
 mod mem;
+mod ping;
 mod virtq;
 
 use mem::GuestRam;
@@ -46,6 +52,7 @@ const GET_CONFIG: u32 = 24;
 const SET_CONFIG: u32 = 25;
 
 const F_VERSION_1: u64 = 1 << 32;
+const F_EVENT_IDX: u64 = 1 << 29;
 const F_PROTOCOL_FEATURES: u64 = 1 << 30;
 const PF_CONFIG: u64 = 1 << 9;
 const FLAG_VERSION: u32 = 1;
@@ -72,6 +79,36 @@ impl Default for Vring {
 
 struct Stats {
     requests: AtomicU64,
+    kicks: AtomicU64,
+    /// Kicks that found nothing to do, e.g. the one QEMU injects after SET_VRING_KICK.
+    idle_kicks: AtomicU64,
+    calls: AtomicU64,
+}
+
+/// What the queue serves.
+#[derive(Clone)]
+enum Device {
+    Blk(Arc<blk::Blk>),
+    Opgpu,
+}
+
+impl Device {
+    fn handle(&self, ram: &GuestRam, bufs: &[virtq::Buf]) -> u32 {
+        match self {
+            Device::Blk(b) => b.handle(ram, bufs),
+            Device::Opgpu => ping::handle(ram, bufs),
+        }
+    }
+}
+
+/// Worker settings shared with the protocol loop.
+#[derive(Clone)]
+struct Ctx {
+    dev: Device,
+    ram: Arc<RwLock<GuestRam>>,
+    stats: Arc<Stats>,
+    acked: Arc<AtomicU64>,
+    poll: bool,
 }
 
 /// Receive one message: header (+ fds via SCM_RIGHTS) and payload.
@@ -160,31 +197,86 @@ fn stop_worker(v: &mut Vring) -> Option<u16> {
     v.worker.take().map(|h| h.join().unwrap_or(0))
 }
 
-fn start_worker(
-    i: usize, v: &mut Vring, kick: RawFd, ram: Arc<RwLock<GuestRam>>, blk: Arc<blk::Blk>, stats: Arc<Stats>,
-) -> Result<(), String> {
-    let mut q = Queue::new(&ram.read().unwrap(), v.num, v.addr, v.base)?;
+fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), String> {
+    let mut q = Queue::new(&cx.ram.read().unwrap(), v.num, v.addr, v.base)?;
     let call = v.call.clone();
     let stop = Arc::new(AtomicBool::new(false));
     v.stop = stop.clone();
     v.worker = Some(std::thread::spawn(move || {
         let mut buf = [0u8; 64];
+        let event_idx = cx.acked.load(Ordering::Acquire) & F_EVENT_IDX != 0;
+        {
+            // A kick pending when the ring starts: QEMU's ioeventfd start and the kick injected by
+            // vhost_user_set_vring_kick both leave one (diagnostics only).
+            let mut pfd = libc::pollfd { fd: kick, events: libc::POLLIN, revents: 0 };
+            let pending = unsafe { libc::poll(&mut pfd, 1, 50) } > 0;
+            println!("opgpu-vhost: vring {i}: kick pending at start: {pending}");
+        }
+        if cx.poll {
+            // We watch the ring ourselves: no kicks needed.
+            if event_idx { q.set_avail_event(q.last_avail.wrapping_add(0x8000)) } else { q.set_used_flags(1) }
+        }
+        let mut idle = 0u32;
         loop {
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let mut pfd = libc::pollfd { fd: kick, events: libc::POLLIN, revents: 0 };
-            let r = unsafe { libc::poll(&mut pfd, 1, 200) };
-            if r > 0 {
-                unsafe { libc::read(kick, buf.as_mut_ptr() as *mut _, buf.len()) };
+            if cx.poll {
+                if !q.has_avail() {
+                    idle += 1;
+                    if idle & 0xfff == 0 {
+                        // Drain stray kicks so the pipe never fills.
+                        let mut pfd = libc::pollfd { fd: kick, events: libc::POLLIN, revents: 0 };
+                        if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 {
+                            unsafe { libc::read(kick, buf.as_mut_ptr() as *mut _, buf.len()) };
+                        }
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+                idle = 0;
+            } else {
+                if event_idx {
+                    q.set_avail_event(q.last_avail);
+                }
+                if !q.has_avail() {
+                    let mut pfd = libc::pollfd { fd: kick, events: libc::POLLIN, revents: 0 };
+                    let r = unsafe { libc::poll(&mut pfd, 1, 200) };
+                    if r > 0 {
+                        unsafe { libc::read(kick, buf.as_mut_ptr() as *mut _, buf.len()) };
+                        cx.stats.kicks.fetch_add(1, Ordering::Relaxed);
+                        if !q.has_avail() {
+                            cx.stats.idle_kicks.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
             }
-            let n = blk::drain(&blk, &ram.read().unwrap(), &mut q);
+            let old = q.used_idx;
+            let ram = cx.ram.read().unwrap();
+            let mut n = 0u64;
+            while let Some(next) = q.pop(&ram) {
+                match next {
+                    Ok((head, bufs)) => {
+                        let w = cx.dev.handle(&ram, &bufs);
+                        q.push(head, w);
+                        n += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("opgpu-vhost: bad chain: {e}");
+                        break;
+                    }
+                }
+            }
+            drop(ram);
             if n > 0 {
-                stats.requests.fetch_add(n as u64, Ordering::Relaxed);
-                let c = call.load(Ordering::Acquire);
-                if c >= 0 {
-                    let one = 1u64.to_ne_bytes();
-                    unsafe { libc::write(c, one.as_ptr() as *const _, 8) };
+                cx.stats.requests.fetch_add(n, Ordering::Relaxed);
+                if q.needs_interrupt(event_idx, old) {
+                    let c = call.load(Ordering::Acquire);
+                    if c >= 0 {
+                        let one = 1u64.to_ne_bytes();
+                        unsafe { libc::write(c, one.as_ptr() as *const _, 8) };
+                        cx.stats.calls.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -194,9 +286,10 @@ fn start_worker(
     Ok(())
 }
 
-fn serve(sock: UnixStream, blk: Arc<blk::Blk>, opts: &Opts) -> std::io::Result<()> {
+fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
     let ram = Arc::new(RwLock::new(GuestRam::default()));
-    let stats = Arc::new(Stats { requests: AtomicU64::new(0) });
+    let stats = Arc::new(Stats { requests: AtomicU64::new(0), kicks: AtomicU64::new(0), idle_kicks: AtomicU64::new(0), calls: AtomicU64::new(0) });
+    let cx = Ctx { dev: dev.clone(), ram: ram.clone(), stats: stats.clone(), acked: Arc::new(AtomicU64::new(0)), poll: opts.poll };
     let vrings: Mutex<Vec<Vring>> = Mutex::new((0..8).map(|_| Vring::default()).collect());
     let mut benched = false;
     if let Some(text) = opts.scan.clone() {
@@ -224,7 +317,8 @@ fn serve(sock: UnixStream, blk: Arc<blk::Blk>, opts: &Opts) -> std::io::Result<(
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let n = stats.requests.load(Ordering::Relaxed);
                 if n != last {
-                    println!("opgpu-vhost: {n} requests served");
+                    println!("opgpu-vhost: {n} requests served, {} kicks, {} interrupts",
+                             stats.kicks.load(Ordering::Relaxed), stats.calls.load(Ordering::Relaxed));
                     last = n;
                 }
             }
@@ -232,8 +326,19 @@ fn serve(sock: UnixStream, blk: Arc<blk::Blk>, opts: &Opts) -> std::io::Result<(
     }
     while let Some((req, _flags, p, fds)) = recv(&sock)? {
         match req {
-            GET_FEATURES => reply(&sock, req, &(F_VERSION_1 | F_PROTOCOL_FEATURES | blk::F_FLUSH).to_le_bytes())?,
-            SET_FEATURES | SET_OWNER | RESET_OWNER | SET_PROTOCOL_FEATURES | SET_CONFIG => {}
+            GET_FEATURES => {
+                let f = match dev {
+                    Device::Blk(_) => F_VERSION_1 | F_PROTOCOL_FEATURES | blk::F_FLUSH,
+                    Device::Opgpu => F_VERSION_1 | F_PROTOCOL_FEATURES | F_EVENT_IDX,
+                };
+                reply(&sock, req, &f.to_le_bytes())?
+            }
+            SET_FEATURES => {
+                let f = u64_at(&p, 0);
+                cx.acked.store(f, Ordering::Release);
+                println!("opgpu-vhost: features acked {f:#x} (event_idx {})", f & F_EVENT_IDX != 0);
+            }
+            SET_OWNER | RESET_OWNER | SET_PROTOCOL_FEATURES | SET_CONFIG => {}
             GET_PROTOCOL_FEATURES => reply(&sock, req, &PF_CONFIG.to_le_bytes())?,
             GET_QUEUE_NUM => reply(&sock, req, &1u64.to_le_bytes())?,
             SET_MEM_TABLE => {
@@ -263,7 +368,7 @@ fn serve(sock: UnixStream, blk: Arc<blk::Blk>, opts: &Opts) -> std::io::Result<(
                 let mut v = vrings.lock().unwrap();
                 for i in running {
                     if let Some(kick) = v[i].kick {
-                        if let Err(e) = start_worker(i, &mut v[i], kick, ram.clone(), blk.clone(), stats.clone()) {
+                        if let Err(e) = start_worker(i, &mut v[i], kick, cx.clone()) {
                             eprintln!("opgpu-vhost: vring {i} restart: {e}");
                         }
                     }
@@ -297,7 +402,7 @@ fn serve(sock: UnixStream, blk: Arc<blk::Blk>, opts: &Opts) -> std::io::Result<(
                         v[i].base = last;
                     }
                     v[i].kick = Some(kick);
-                    if let Err(e) = start_worker(i, &mut v[i], kick, ram.clone(), blk.clone(), stats.clone()) {
+                    if let Err(e) = start_worker(i, &mut v[i], kick, cx.clone()) {
                         eprintln!("opgpu-vhost: vring {i}: {e}");
                     } else {
                         println!("opgpu-vhost: vring {i} started (num {}, base {})", v[i].num, v[i].base);
@@ -315,7 +420,7 @@ fn serve(sock: UnixStream, blk: Arc<blk::Blk>, opts: &Opts) -> std::io::Result<(
             }
             GET_CONFIG => {
                 let (off, size) = (u32_at(&p, 0) as usize, u32_at(&p, 4) as usize);
-                let cfg = blk.config();
+                let cfg = match &dev { Device::Blk(b) => b.config().to_vec(), Device::Opgpu => vec![0u8; 8] };
                 let mut b = p[..12].to_vec();
                 let mut data = vec![0u8; size];
                 for (k, d) in data.iter_mut().enumerate() {
@@ -327,36 +432,52 @@ fn serve(sock: UnixStream, blk: Arc<blk::Blk>, opts: &Opts) -> std::io::Result<(
             other => eprintln!("opgpu-vhost: unhandled request {other} ({} bytes)", p.len()),
         }
     }
-    println!("opgpu-vhost: front end disconnected; {} requests served", stats.requests.load(Ordering::Relaxed));
+    println!("opgpu-vhost: front end disconnected; {} requests served, {} kicks ({} idle), {} interrupts",
+             stats.requests.load(Ordering::Relaxed), stats.kicks.load(Ordering::Relaxed),
+             stats.idle_kicks.load(Ordering::Relaxed), stats.calls.load(Ordering::Relaxed));
     Ok(())
 }
 
 struct Opts {
     socket: String,
-    disk: String,
+    disk: Option<String>,
     bench: bool,
     scan: Option<String>,
+    opgpu: bool,
+    poll: bool,
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let get = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
+    let has = |k: &str| a.iter().any(|x| x == k);
     let opts = Opts {
         socket: get("--socket").unwrap_or_else(|| "/tmp/opgpu-vhost.sock".into()),
-        disk: get("--disk").expect("--disk FILE"),
-        bench: a.iter().any(|x| x == "--bench"),
+        disk: get("--disk"),
+        bench: has("--bench"),
         scan: get("--scan"),
+        opgpu: has("--opgpu"),
+        poll: has("--poll"),
     };
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(&opts.disk).expect("open --disk");
-    let sectors = file.metadata().unwrap().len() / 512;
-    let blk = Arc::new(blk::Blk { file, sectors });
+    let dev = if opts.opgpu {
+        Device::Opgpu
+    } else {
+        let disk = opts.disk.clone().expect("--disk FILE (or --opgpu)");
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&disk).expect("open --disk");
+        let sectors = file.metadata().unwrap().len() / 512;
+        Device::Blk(Arc::new(blk::Blk { file, sectors }))
+    };
     let _ = std::fs::remove_file(&opts.socket);
     let l = UnixListener::bind(&opts.socket).expect("bind socket");
-    println!("opgpu-vhost: listening on {} (disk {}, {} sectors)", opts.socket, opts.disk, sectors);
+    match &dev {
+        Device::Blk(b) => println!("opgpu-vhost: listening on {} (disk, {} sectors)", opts.socket, b.sectors),
+        Device::Opgpu => println!("opgpu-vhost: listening on {} (opgpu ping, {})", opts.socket,
+                                  if opts.poll { "polling" } else { "kick-driven" }),
+    }
     for s in l.incoming() {
         match s {
             Ok(s) => {
-                if let Err(e) = serve(s, blk.clone(), &opts) {
+                if let Err(e) = serve(s, dev.clone(), &opts) {
                     eprintln!("opgpu-vhost: {e}");
                 }
                 break;

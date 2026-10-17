@@ -58,7 +58,7 @@ CLEANARG="--no-clean"
 # Out-of-tree kernel modules from kernel/sys/modules, built and installed
 # with the kernel (kern.post.mk LOCAL_MODULES; cross builds need
 # WITH_LOCAL_MODULES).
-LOCAL_MODULES=${LOCAL_MODULES:-orbis systrace_orbis}
+LOCAL_MODULES=${LOCAL_MODULES:-orbis systrace_orbis opgpu}
 
 # WITH_DISK_IMAGE_TOOLS_BOOTSTRAP: build host makefs/mkimg/etdump in the
 # bootstrap stage; tools/build/mkimage.sh needs them on non-FreeBSD hosts.

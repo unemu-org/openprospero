@@ -1,0 +1,56 @@
+From: Mikołaj Mikołajczyk <SET-BEFORE-SENDING>
+Subject: [PATCH] vhost-user: inject the start kick through the host notifier
+
+vhost_user_set_vring_kick() injects one kick after VHOST_USER_SET_VRING_KICK
+so that back-ends which only start processing a ring on a kick see one. It
+writes the kick to file->fd, the fd it has just passed to the back-end.
+
+That is only the right fd when the notifier is an eventfd, where both ends
+are the same descriptor. Without eventfd (macOS and the BSDs) EventNotifier
+is a pipe and file->fd is its read end, so the write fails with EBADF and
+vhost_user_set_vring_kick() returns -EBADF. Every vhost-user device then
+fails to start on those hosts ("Error starting vhost-user-base: 9").
+
+Set the virtqueue's host notifier instead: event_notifier_set() writes to
+the write end, retries on EINTR and treats EAGAIN as success, which is what
+the open-coded loop did. On Linux this is the same write to the same
+eventfd, so behaviour there does not change.
+
+Tested on macOS (arm64 host, x86_64 TCG guest) with
+vhost-user-test-device-pci and an external back-end: the device starts and
+the back-end sees the injected kick.
+
+Signed-off-by: Mikołaj Mikołajczyk <SET-BEFORE-SENDING>
+---
+diff --git a/hw/virtio/vhost-user.c b/hw/virtio/vhost-user.c
+index 2881cec..8dc23e5 100644
+--- a/hw/virtio/vhost-user.c
++++ b/hw/virtio/vhost-user.c
+@@ -1498,17 +1498,19 @@ static int vhost_user_set_vring_kick(struct vhost_dev *dev,
+     /*
+      * Inject a kick in case the back-end only starts vring processing upon
+      * receiving a kick. The spec suggests this to improve compatibility.
++     *
++     * Go through the host notifier rather than writing to file->fd: without
++     * eventfd (macOS, the BSDs) the notifier is a pipe, file->fd is its read
++     * end and a write to it fails with EBADF, which made every vhost-user
++     * device fail to start there. event_notifier_set() writes to the write
++     * end and treats EAGAIN (a kick already pending) as success.
+      */
+     if (file->fd != -1) {
+-        uint64_t val = 1;
+-        ssize_t nwritten;
+-
+-        do {
+-            nwritten = write(file->fd, &val, sizeof(val));
+-        } while (nwritten < 0 && errno == EINTR);
++        VirtQueue *vq = virtio_get_queue(dev->vdev, file->index);
+ 
+-        if (nwritten < 0 && errno != EAGAIN /* back-end can already read */) {
+-            return -errno;
++        ret = event_notifier_set(virtio_queue_get_host_notifier(vq));
++        if (ret < 0) {
++            return ret;
+         }
+     }
+ 

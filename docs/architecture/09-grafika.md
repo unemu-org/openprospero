@@ -80,6 +80,12 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   `GET_VRING_BASE` (zatrzymać kolejki, przemapować, wznowić) i podmianę deskryptora `call` działającej
   kolejki (maskowanie, MSI-X).
 - Urządzenie testowe ma BAR 4 z pamięcią współdzieloną; to kandydat na kanał sterty GPU (niesprawdzone).
+- Pusty komunikat przez kolejkę opgpu (PING/PONG z `SPEC.md`) w TCG na Macu: mediana 45 µs, p99 81 µs
+  z przerwaniem; 3–4 µs, gdy gość czeka aktywnie na kolejce used. Około 40 µs to dostarczenie
+  przerwania; `EVENT_IDX` sam nie pomaga przy jednym żądaniu w locie. Backend odpytujący kolejkę
+  (jeden rdzeń hosta na kolejkę) często odpowiada, zanim gość zaśnie (opgpu-ping).
+- Sterownik używający `EVENT_IDX` musi ponownie uzbroić przerwania (`virtqueue_enable_intr`) przed
+  każdym uśpieniem, inaczej backend przestaje je wysyłać.
 
 ## Spójność pamięci
 
@@ -94,7 +100,7 @@ Strategia: S10 (`op-5ry.14`).
 | Element | Miejsce |
 |---|---|
 | Sterownik `gc` i VideoOut | `sys/compat/orbis/dev/gc`, `.../videoout` |
-| Sterownik virtio (gość) | `sys/dev/virtio/opgpu`; własny ID urządzenia virtio ≤ 63 (nowoczesne virtio PCI przyjmuje tylko 0x1040–0x107F), bo sterowniki dzieci dopasowują się po typie urządzenia (S09) |
+| Sterownik virtio (gość) | `kernel/sys/dev/virtio/opgpu` (moduł `opgpu.ko`, LOCAL_MODULES). Typ urządzenia virtio 6 („ioMemory”): stockowe QEMU przyjmuje tylko typy znane z nazwy (1–13, 16–41, 45; wolne ID kończą się asercją), a 6 nie ma specyfikacji, sterownika FreeBSD ani urządzenia w QEMU. Typ to tunable `hw.opgpu.virtio_id`; zapasowo 10 (opgpu-ping) |
 | Specyfikacja protokołu | `graphics/protocol/SPEC.md` |
 | `opgpu` | `graphics/` (crate'y z unemups4) |
 | Transport vhost-user (host) | `graphics/transport/vhost` (`opgpu-vhost`, Rust, tylko libc); po stronie QEMU urządzenie `vhost-user-test-device-pci` z naszym ID, pamięć gościa `memory-backend-shm,share=on` (S09) |

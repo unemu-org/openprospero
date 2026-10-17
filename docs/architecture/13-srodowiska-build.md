@@ -29,8 +29,9 @@ Bare metal (M8) używa tego samego kernela z innym zestawem sterowników, bez os
   przez `xsaveopt`, więc ich brak w TCG nie ma wpływu (S19).
 - **QEMU:** na Linuksie stockowe; na macOS własny build (`--target-list=x86_64-softmmu
   --enable-vhost-user --disable-vhost-net --enable-slirp`) z łatką `tools/qemu/patches/`, potrzebny
-  dopiero dla transportu GPU (M5). Boot i testy ABI działają na QEMU z Homebrew. Przepis buildu ma
-  trafić do repozytorium (S09).
+  dopiero dla transportu GPU (M5). Boot i testy ABI działają na QEMU z Homebrew. Przepis buildu:
+  `tools/qemu/build-qemu-macos.sh` (przypięta wersja, łatka z `tools/qemu/patches/`), a `run.sh` wybiera
+  ten build przy `QEMU_VHOST=1`. Poprawka do upstreamu czeka gotowa w `tools/qemu/patches/upstream/`.
 - **Role maszyn:**
 
   | Maszyna | Rola |
