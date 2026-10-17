@@ -50,7 +50,7 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 | Mac jako host M5 (13) | S09 | **Potwierdzone z zastrzeżeniem:** własny build QEMU z vhost-user i 3-liniową łatką (ADR-011) | Główna pętla M5 na Legionie bez okna | mały |
 | Build przez `make.py` na hoście (13) | S08 | **Potwierdzone na macOS** (jedna łatka hosta); Linux: S08b | VM-ka buildowa FreeBSD na Legionie | mały |
 | Ten sam CPUID w TCG i KVM (13) | S08b | Przypięty ciąg `-cpu` nie wyrówna CPUID | Rozszerzona lista wyłączonych cech | mały |
-| Testy ABI w TCG są wiarygodne (12, 13) | S19 | TCG wykonuje instrukcje kodu Sony inaczej niż sprzęt | Te testy tylko na KVM | mały |
+| Testy ABI w TCG są wiarygodne (12, 13) | S19 | **Potwierdzone** poza trybem MXCSR.MM (tylko KVM) | Te testy tylko na KVM | mały |
 | Klasy numerów syscalli (03) | S06, S13 | Więcej numerów ma semantykę Sony | Więcej adapterów; granica się nie zmienia | mały |
 | Lista inicjalizacji (03, 04) | S05 | Dłuższa lista | Więcej pracy w M3; architektura bez zmian | mały |
 | Polityki z authinfo (08) | S16 | authinfo niedostępne | Polityki z jawnych założeń | mały |

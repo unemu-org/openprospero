@@ -23,7 +23,10 @@ Bare metal (M8) używa tego samego kernela z innym zestawem sterowników, bez os
   zależnie od wersji QEMU i typu maszyny, a TCG po cichu usuwa 11 cech (`fxsr-opt`, `misalignsse`,
   `osvw`, `topoext`, `perfctr-core`, `clzero`, `ibpb`, `amd-stibp`, `nrip-save`, `xsavec`,
   `xsaves`; S08, QEMU 11.1.2). Lista wyłączonych cech to metryka „luki instrukcji CPU”. Dokładny
-  ciąg ustalamy po uruchomieniu na KVM (S08b (`op-5ry.23`)).
+  ciąg ustalamy po uruchomieniu na KVM (S08b (`op-5ry.23`)). Wyłączenie `misalignsse` w CPUID nie
+  wyłącza trybu MM na KVM, bo procesor hosta nadal go honoruje; TCG nigdy go nie honoruje. `xsavec`,
+  `xsaves` i `clzero` nie występują w modułach PS4 11.00 ani PS5 7.00, a kernel zapisuje kontekst
+  przez `xsaveopt`, więc ich brak w TCG nie ma wpływu (S19).
 - **QEMU:** na Linuksie stockowe; na macOS własny build (`--target-list=x86_64-softmmu
   --enable-vhost-user --disable-vhost-net --enable-slirp`) z łatką `tools/qemu/patches/`, potrzebny
   dopiero dla transportu GPU (M5). Boot i testy ABI działają na QEMU z Homebrew. Przepis buildu ma

@@ -32,6 +32,14 @@ ma test referencyjny na konsoli. Testy sprawdzają zgodność zachowania, nie po
 | Integracja | Procesy, IPC, usługi, GPU | KVM na Legionie; GPU także Mac |
 | Referencja | Zgodność z konsolą | PS4 11.00 (harness istnieje), PS5 7.00 (S14) |
 
+## Wiarygodność TCG
+
+Testy ABI w TCG są miarodajne dla SSE4a (`extrq`, `insertq`, `movntss`, `movntsd`) w przypadkach
+zdefiniowanych przez AMD; kod Sony 11.00 i 7.00 używa tylko takich (S19). Testy, które zależą od
+trybu misaligned SSE (MXCSR.MM, bit 17), od niezdefiniowanych wyników SSE4a albo od #GP przy zapisie
+zarezerwowanych bitów MXCSR, idą tylko na KVM: TCG przyjmuje MM bez błędu i go ignoruje. Kod Sony sam
+nie włącza MM; początkowa wartość MXCSR na konsoli czeka na pomiar.
+
 ## Czego nie robimy
 
 - Nie mierzymy postępu liczbą syscalli. Metryki: pokrycie kontraktów testami, etap startu procesu,
