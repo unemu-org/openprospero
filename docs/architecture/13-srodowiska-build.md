@@ -24,6 +24,10 @@ Bare metal (M8) używa tego samego kernela z innym zestawem sterowników, bez os
   `osvw`, `topoext`, `perfctr-core`, `clzero`, `ibpb`, `amd-stibp`, `nrip-save`, `xsavec`,
   `xsaves`; S08, QEMU 11.1.2). Lista wyłączonych cech to metryka „luki instrukcji CPU”. Dokładny
   ciąg ustalamy po uruchomieniu na KVM (S08b (`op-5ry.23`)).
+- **QEMU:** na Linuksie stockowe; na macOS własny build (`--target-list=x86_64-softmmu
+  --enable-vhost-user --disable-vhost-net --enable-slirp`) z łatką `tools/qemu/patches/`, potrzebny
+  dopiero dla transportu GPU (M5). Boot i testy ABI działają na QEMU z Homebrew. Przepis buildu ma
+  trafić do repozytorium (S09).
 - **Role maszyn:**
 
   | Maszyna | Rola |
@@ -62,7 +66,8 @@ openprospero/
 ## Niewiadome
 
 - Build z Linuksa i boot w KVM, przypięcie modelu CPU: S08b (`op-5ry.23`). Build z macOS i boot w TCG: S08 (`op-5ry.12`), zamknięty.
-- vhost-user na macOS: S09 (`op-5ry.13`).
+- vhost-user na macOS: S09 (`op-5ry.13`), zamknięty; działa z własnym buildem QEMU i jedną łatką
+  (rozdział 09, ADR-011).
 
 ## Źródła
 

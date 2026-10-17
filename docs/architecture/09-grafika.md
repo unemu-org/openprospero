@@ -71,6 +71,16 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
 6. VideoOut rejestruje bufory i wysyła flip. `opgpu` prezentuje obraz spod tego adresu: okno, plik
    albo KMS.
 
+## Transport: fakty z S09
+
+- vhost-user na macOS działa: backend mapuje regiony z `SET_MEM_TABLE` przez `mmap(MAP_SHARED)`,
+  czyta całą pamięć gościa z prędkością 11,8–13,6 GB/s, a żądanie 512 B przez kolejkę trwa w TCG
+  najwyżej 72 µs (z syscallem gościa i GEOM; pusty komunikat nie był mierzony).
+- Backend musi znosić dwie rzeczy, które QEMU robi w trakcie pracy: ponowne `SET_MEM_TABLE` bez
+  `GET_VRING_BASE` (zatrzymać kolejki, przemapować, wznowić) i podmianę deskryptora `call` działającej
+  kolejki (maskowanie, MSI-X).
+- Urządzenie testowe ma BAR 4 z pamięcią współdzieloną; to kandydat na kanał sterty GPU (niesprawdzone).
+
 ## Spójność pamięci
 
 PS4 ma wspólną pamięć CPU i GPU: gra pisze dane CPU i czyta wyniki GPU bez kopiowania. `opgpu` musi
@@ -84,10 +94,10 @@ Strategia: S10 (`op-5ry.14`).
 | Element | Miejsce |
 |---|---|
 | Sterownik `gc` i VideoOut | `sys/compat/orbis/dev/gc`, `.../videoout` |
-| Sterownik virtio (gość) | `sys/dev/virtio/opgpu` |
+| Sterownik virtio (gość) | `sys/dev/virtio/opgpu`; własny ID urządzenia virtio ≤ 63 (nowoczesne virtio PCI przyjmuje tylko 0x1040–0x107F), bo sterowniki dzieci dopasowują się po typie urządzenia (S09) |
 | Specyfikacja protokołu | `graphics/protocol/SPEC.md` |
 | `opgpu` | `graphics/` (crate'y z unemups4) |
-| Transport vhost-user (host) | `graphics/transport/vhost` |
+| Transport vhost-user (host) | `graphics/transport/vhost` (`opgpu-vhost`, Rust, tylko libc); po stronie QEMU urządzenie `vhost-user-test-device-pci` z naszym ID, pamięć gościa `memory-backend-shm,share=on` (S09) |
 | Transport lokalny (bare metal) | `graphics/transport/local` |
 | AGC (M7) | `graphics/agc/` |
 
@@ -100,7 +110,10 @@ Strategia: S10 (`op-5ry.14`).
 
 ## Czego nie robimy
 
-- Nie forkujemy QEMU.
+- Nie forkujemy QEMU. Na Linuksie używamy stockowego QEMU. Na macOS potrzebny jest własny build
+  (`--enable-vhost-user`, bo Homebrew wyłącza vhost-user poza Linuksem) z jedną łatką z rejestru
+  ADR-011 (`tools/qemu/patches/vhost-user-kick-pipe.patch`, 3 linie), dopóki nie przyjmie jej
+  upstream (S09).
 - Nie piszemy drugiego renderera (Metal) ani drugiego runtime.
 - Nie wkładamy dekodera PM4 ani kompilatora shaderów do kernela.
 

@@ -1,0 +1,12 @@
+[package]
+name = "opgpu-vhost"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+description = "S09: minimal vhost-user backend (protocol, guest RAM mapping, split virtqueues) for the OpenProspero GPU transport; virtio-blk device as the end-to-end proof"
+publish = false
+
+[workspace]
+
+[dependencies]
+libc = "0.2"

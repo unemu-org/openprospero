@@ -47,7 +47,7 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 | Spójność pamięci w runtime (09) | S10 | Koszt hashowania i kopii jest za duży | Ochrona zapisu stron eksportowana przez kernel | średni |
 | Loader PS5 jako gałąź `imgact_sce` (14) | S12 | Format PS5 wymaga osobnego loadera | Osobny `imgact_prospero` | średni |
 | DTrace jako jedyny tracing (10) | S17 | **Potwierdzone** z hakiem `SYSTRACE_ABI_HEADER` (ADR-011) | Sondy SDT ręcznie w adapterach | mały |
-| Mac jako host M5 (13) | S09 | vhost-user nie działa na macOS | Główna pętla M5 na Legionie bez okna | mały |
+| Mac jako host M5 (13) | S09 | **Potwierdzone z zastrzeżeniem:** własny build QEMU z vhost-user i 3-liniową łatką (ADR-011) | Główna pętla M5 na Legionie bez okna | mały |
 | Build przez `make.py` na hoście (13) | S08 | **Potwierdzone na macOS** (jedna łatka hosta); Linux: S08b | VM-ka buildowa FreeBSD na Legionie | mały |
 | Ten sam CPUID w TCG i KVM (13) | S08b | Przypięty ciąg `-cpu` nie wyrówna CPUID | Rozszerzona lista wyłączonych cech | mały |
 | Testy ABI w TCG są wiarygodne (12, 13) | S19 | TCG wykonuje instrukcje kodu Sony inaczej niż sprzęt | Te testy tylko na KVM | mały |

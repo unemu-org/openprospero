@@ -11,6 +11,7 @@
 #   CPU     CPU model (default: EPYC-Rome)
 #   MEM     guest memory (default: 4G)
 #   SMP     guest CPUs (default: 4)
+#   QEMU    QEMU binary (default: qemu-system-x86_64 from PATH; S09 needs a vhost-user build)
 #   PERSIST=1  write to the image (default: -snapshot, image stays unchanged)
 #
 set -eu
@@ -32,9 +33,10 @@ esac
 SNAP=-snapshot
 [ "${PERSIST:-0}" = 1 ] && SNAP=
 
-exec qemu-system-x86_64 \
+exec "${QEMU:-qemu-system-x86_64}" \
     -accel "$ACCEL" -cpu "$CPU" -m "$MEM" -smp "$SMP" \
     -machine q35 -nographic -no-reboot \
-    -drive file="$IMAGE",format="$FMT",if=virtio $SNAP \
+    -drive file="$IMAGE",format="$FMT",if=none,id=root $SNAP \
+    -device virtio-blk-pci,drive=root,bootindex=0 \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
     "$@"
