@@ -118,8 +118,18 @@ never go there. Before adding one, check `bd memories <keyword>` and update inst
 6. When a spike runs past its time box, write down what is known and ask the owner whether to
    extend it, take plan B, or accept the risk in an ADR.
 
+### Code ported from unemups4
+
+unemups4 was written with an older model and is not treated as reviewed code (ADR-008). Port it
+into `graphics/` piece by piece under BSD. Every ported piece gets a code review before it merges:
+correctness, the S11 refactor rules in chapter 09 (MAP-table address translation, faithful fence
+labels, no per-game policies, headless rendering) and tests that come with it. Never depend on the
+unemups4 checkout from a merged build; `graphics/third_party/` links are for spikes only.
+
 ### Git
 
-- Do not commit or push unless the owner asks. Report changed files and proposed commands instead.
+- Work happens on task branches (`spike/<key>`, `port/<piece>`) in their own worktrees; commit
+  there freely. Only the supervisor moves `main`, by fast-forward merge after review, and only the
+  owner pushes. Never push or merge from a task branch yourself.
 - Documentation and beads text is written in Polish; code, identifiers and commit messages in
   English.

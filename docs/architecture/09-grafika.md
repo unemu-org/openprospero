@@ -41,7 +41,9 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   zakończenia pracy GPU i wysyła `LABEL`. Żadnych polityk per gra ani wstrzymywania etykiet.
 - **Runtime GPU z unemups4.** Dekoder PM4 i rejestry cieni (`crates/gnm`), tiling (`core/tiling.rs`),
   interpreter i rekompilator GCN → SPIR-V (`crates/gcn`), backend Vulkan (`crates/gpu`, `ash`).
-  Crate'y przechodzą na BSD (ADR-007, ADR-008). Punkt wejścia zmienia się z HLE `sceGnmSubmit*` na
+  Kod jest **przenoszony** do `graphics/` na licencji BSD, fragment po fragmencie, i każdy fragment
+  przechodzi review przed merge, bo unemups4 powstał ze starszym modelem (ADR-007, ADR-008, przyjęte
+  2026-10-17). Refaktor z S11 odbywa się w trakcie przenoszenia, nie w repo unemups4. Punkt wejścia zmienia się z HLE `sceGnmSubmit*` na
   komunikaty protokołu. S11 (`op-5ry.15`) pokazał, że crate'y GPU zależą od emulatora tylko przez
   około 8 globalnych punktów styku w `ps4-core`, a granica `Vec<BackendCmd>` między dekoderem a
   Vulkanem już istnieje. Wejdzie około 70 tys. linii kodu runtime (plus ~50 tys. testów); warunkiem
