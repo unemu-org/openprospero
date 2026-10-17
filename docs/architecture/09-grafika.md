@@ -86,6 +86,20 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   (jeden rdzeń hosta na kolejkę) często odpowiada, zanim gość zaśnie (opgpu-ping).
 - Sterownik używający `EVENT_IDX` musi ponownie uzbroić przerwania (`virtqueue_enable_intr`) przed
   każdym uśpieniem, inaczej backend przestaje je wysyłać.
+- **Kanał komunikatów = kolejka virtio + bezpośredni odczyt pamięci gościa przez tablicę `MAP`.**
+  BAR 4 urządzenia testowego działa na macOS (strony gościa zapisywane z ~2 GB/s, jak do zwykłej
+  pamięci), ale wymaga dwóch obejść błędów QEMU i pliku na hoście, a wąskim gardłem w TCG są zapisy
+  gościa, nie odczyt backendu (13–19 GB/s na zimno, ~70 GB/s na ciepło). BAR zostaje opcją na później
+  (opgpu-vhost-robust).
+- **Dostarczanie co najmniej raz.** Bez `INFLIGHT_SHMFD` (vhost-user-base go nie używa) QEMU po
+  błędzie zatrzymania kolejki cofa `last_avail` do `used`, więc żądania mogą wrócić. Komunikaty opgpu
+  mają `seq`, a runtime odrzuca duplikaty.
+- **Brak restartu backendu na macOS.** QEMU nie zauważa śmierci backendu vhost-user, a reset urządzenia
+  w gościu po jego śmierci kończy QEMU asercją. `opgpu(4)` ma limit czasu na żądanie i 8 slotów; gdy
+  wszystkie wiszą, zgłasza „transport martwy” (`ENOSPC`) i **nie resetuje urządzenia**. Kernel podaje
+  procesom GPU błąd przez equeue. Odzyskanie w środowisku deweloperskim = restart VM. Nie dodajemy
+  procesu pośredniczącego przed runtime GPU (ADR-010); wracamy do tego, jeśli Linux/KVM zachowa się
+  tak samo, a restart runtime będzie potrzebny. Na bare metal transport jest lokalny i problem znika.
 
 ## Spójność pamięci
 

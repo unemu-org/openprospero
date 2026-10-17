@@ -12,6 +12,8 @@
 #   QEMU_SRC     source checkout (default: ~/src/orbkit-dev/qemu-src; cloned if missing)
 #   QEMU_PREFIX  install prefix (default: ~/src/orbkit-dev/qemu-vhost)
 #   QEMU_PATCH   kick-pipe (default, the ADR-011 patch) or upstream (the fix proposed upstream)
+#   QEMU_EXTRA   further patches from tools/qemu/patches/ by name, space-separated (default: none),
+#                e.g. QEMU_EXTRA=vhost-user-base-reconnect (op-5ry.34; not in ADR-011)
 #   JOBS         parallel jobs (default: hw.ncpu)
 # Needs (Homebrew): git ninja meson pkg-config glib pixman libslirp.
 #
@@ -27,6 +29,7 @@ QEMU_SRC=${QEMU_SRC:-$HOME/src/orbkit-dev/qemu-src}
 QEMU_PREFIX=${QEMU_PREFIX:-$HOME/src/orbkit-dev/qemu-vhost}
 QEMU_PATCH=${QEMU_PATCH:-kick-pipe}
 JOBS=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+QEMU_EXTRA=${QEMU_EXTRA:-}
 
 case "$QEMU_PATCH" in
 kick-pipe) PATCH=$HERE/patches/vhost-user-kick-pipe.patch;  OTHER=$HERE/patches/upstream/0001-vhost-user-inject-kick-through-the-notifier.patch ;;
@@ -47,6 +50,23 @@ if [ "$head" != "$QEMU_COMMIT" ]; then
 	exit 1
 fi
 
+# Extra patches not asked for this time come out first, so the tree holds only what is wanted.
+for x in "$HERE"/patches/*.patch; do
+	name=$(basename "$x" .patch)
+	[ "$name" = vhost-user-kick-pipe ] && continue
+	case " $QEMU_EXTRA " in *" $name "*) continue ;; esac
+	if git -C "$QEMU_SRC" apply --reverse --check "$x" 2>/dev/null; then
+		echo "build-qemu-macos: reverting $name"
+		git -C "$QEMU_SRC" apply --reverse "$x"
+	fi
+done
+for name in $QEMU_EXTRA; do
+	x=$HERE/patches/$name.patch
+	if git -C "$QEMU_SRC" apply --reverse --check "$x" 2>/dev/null; then
+		git -C "$QEMU_SRC" apply --reverse "$x"	# re-applied after the base patch below
+	fi
+done
+
 # Exactly one of the two patches may be applied; switch if the other one is in the tree.
 if git -C "$QEMU_SRC" apply --reverse --check "$OTHER" 2>/dev/null; then
 	echo "build-qemu-macos: reverting $(basename "$OTHER")"
@@ -64,7 +84,13 @@ else
 	echo "build-qemu-macos: applied $(basename "$PATCH")"
 fi
 
-BUILD=$QEMU_SRC/build-vhost
+for name in $QEMU_EXTRA; do
+	git -C "$QEMU_SRC" apply "$HERE/patches/$name.patch"
+	echo "build-qemu-macos: applied $name"
+done
+
+# One build directory per prefix, so builds with different patch sets can live side by side.
+BUILD=$QEMU_SRC/build-$(basename "$QEMU_PREFIX")
 mkdir -p "$BUILD"
 cd "$BUILD"
 if [ ! -f build.ninja ]; then
@@ -76,4 +102,4 @@ make install
 "$QEMU_PREFIX/bin/qemu-system-x86_64" --version | head -1
 "$QEMU_PREFIX/bin/qemu-system-x86_64" -device help 2>/dev/null | grep -q vhost-user-test-device-pci ||
 	{ echo "build-qemu-macos: vhost-user-test-device-pci missing from the build" >&2; exit 1; }
-echo "build-qemu-macos: ok ($QEMU_PATCH) -> $QEMU_PREFIX"
+echo "build-qemu-macos: ok ($QEMU_PATCH${QEMU_EXTRA:+ + $QEMU_EXTRA}) -> $QEMU_PREFIX"

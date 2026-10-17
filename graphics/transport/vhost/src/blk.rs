@@ -14,6 +14,13 @@ pub const S_OK: u8 = 0;
 pub const S_IOERR: u8 = 1;
 pub const S_UNSUPP: u8 = 2;
 pub const F_FLUSH: u64 = 1 << 9;
+pub const F_SIZE_MAX: u64 = 1 << 1;
+pub const F_SEG_MAX: u64 = 1 << 2;
+/// Segments per request: a chain is header + segments + status and must fit the 64-entry ring
+/// (no indirect descriptors), so 62 at most; 60 leaves room.
+pub const SEG_MAX: u32 = 60;
+/// Largest single segment.
+pub const SIZE_MAX: u32 = 1 << 20;
 
 pub struct Blk {
     pub file: File,
@@ -21,10 +28,12 @@ pub struct Blk {
 }
 
 impl Blk {
-    /// virtio_blk_config: capacity in 512-byte sectors, the rest zero (60 bytes).
+    /// virtio_blk_config (60 bytes): capacity in 512-byte sectors, size_max, seg_max.
     pub fn config(&self) -> [u8; 60] {
         let mut c = [0u8; 60];
         c[0..8].copy_from_slice(&self.sectors.to_le_bytes());
+        c[8..12].copy_from_slice(&SIZE_MAX.to_le_bytes());
+        c[12..16].copy_from_slice(&SEG_MAX.to_le_bytes());
         c
     }
 

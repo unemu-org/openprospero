@@ -11,6 +11,7 @@
 //! --scan   every 2 s: find TEXT in guest RAM and print its guest-physical address
 //! --opgpu  serve the opgpu device instead of virtio-blk: one queue, PING → PONG (op-5ry.33);
 //!          offers VIRTIO_RING_F_EVENT_IDX, the driver decides
+//! --connect  connect to PATH (QEMU listens: -chardev socket,server=on) instead of listening
 //! --poll   busy-poll the avail ring instead of waiting for kicks, and tell the driver not to
 //!          kick (VRING_USED_F_NO_NOTIFY, or avail_event far ahead with EVENT_IDX)
 //!
@@ -48,13 +49,21 @@ const GET_PROTOCOL_FEATURES: u32 = 15;
 const SET_PROTOCOL_FEATURES: u32 = 16;
 const GET_QUEUE_NUM: u32 = 17;
 const SET_VRING_ENABLE: u32 = 18;
+const SET_BACKEND_REQ_FD: u32 = 21;
 const GET_CONFIG: u32 = 24;
 const SET_CONFIG: u32 = 25;
+const GET_SHMEM_CONFIG: u32 = 44;
+// Back-end requests (back end → front end, on the SET_BACKEND_REQ_FD socket).
+const BACKEND_SHMEM_MAP: u32 = 9;
 
 const F_VERSION_1: u64 = 1 << 32;
 const F_EVENT_IDX: u64 = 1 << 29;
 const F_PROTOCOL_FEATURES: u64 = 1 << 30;
+const PF_BACKEND_REQ: u64 = 1 << 5;
 const PF_CONFIG: u64 = 1 << 9;
+const PF_SHMEM: u64 = 1 << 22;
+/// VIRTIO_MAX_SHMEM_REGIONS in QEMU: GET_SHMEM_CONFIG's reply has this many sizes.
+const MAX_SHMEM_REGIONS: usize = 256;
 const FLAG_VERSION: u32 = 1;
 const FLAG_REPLY: u32 = 1 << 2;
 
@@ -65,6 +74,9 @@ struct Vring {
     enabled: bool,
     /// Shared with the worker: QEMU swaps the call fd while the ring runs (masking, MSI-X setup).
     call: Arc<AtomicI32>,
+    /// Call fds QEMU replaced. The worker closes them at the top of its next loop, after any write
+    /// to the old fd it may have loaded has finished; with no worker they are closed at once.
+    retired: Arc<Mutex<Vec<RawFd>>>,
     kick: Option<RawFd>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<u16>>,
@@ -72,7 +84,7 @@ struct Vring {
 
 impl Default for Vring {
     fn default() -> Self {
-        Vring { num: 0, addr: VringAddr::default(), base: 0, enabled: false, call: Arc::new(AtomicI32::new(-1)), kick: None,
+        Vring { num: 0, addr: VringAddr::default(), base: 0, enabled: false, call: Arc::new(AtomicI32::new(-1)), retired: Arc::new(Mutex::new(Vec::new())), kick: None,
                 stop: Arc::new(AtomicBool::new(false)), worker: None }
     }
 }
@@ -89,14 +101,14 @@ struct Stats {
 #[derive(Clone)]
 enum Device {
     Blk(Arc<blk::Blk>),
-    Opgpu,
+    Opgpu(Option<Arc<ping::Shm>>),
 }
 
 impl Device {
     fn handle(&self, ram: &GuestRam, bufs: &[virtq::Buf]) -> u32 {
         match self {
             Device::Blk(b) => b.handle(ram, bufs),
-            Device::Opgpu => ping::handle(ram, bufs),
+            Device::Opgpu(shm) => ping::handle(ram, shm.as_deref(), bufs),
         }
     }
 }
@@ -194,12 +206,21 @@ fn scan(ram: &GuestRam, text: &[u8]) -> Option<(u64, f64)> {
 /// Stop a ring's worker (if any) and return the ring position it reached.
 fn stop_worker(v: &mut Vring) -> Option<u16> {
     v.stop.store(true, Ordering::Release);
-    v.worker.take().map(|h| h.join().unwrap_or(0))
+    let last = v.worker.take().map(|h| h.join().unwrap_or(0));
+    close_all(&v.retired);
+    last
+}
+
+fn close_all(fds: &Mutex<Vec<RawFd>>) {
+    for fd in fds.lock().unwrap().drain(..) {
+        unsafe { libc::close(fd) };
+    }
 }
 
 fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), String> {
     let mut q = Queue::new(&cx.ram.read().unwrap(), v.num, v.addr, v.base)?;
     let call = v.call.clone();
+    let retired = v.retired.clone();
     let stop = Arc::new(AtomicBool::new(false));
     v.stop = stop.clone();
     v.worker = Some(std::thread::spawn(move || {
@@ -220,6 +241,11 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
         loop {
             if stop.load(Ordering::Acquire) {
                 break;
+            }
+            if let Ok(mut r) = retired.try_lock() {
+                for fd in r.drain(..) {
+                    unsafe { libc::close(fd) };
+                }
             }
             if cx.poll {
                 if !q.has_avail() {
@@ -286,12 +312,79 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
     Ok(())
 }
 
+/// The BAR 4 region: an unlinked regular file of `len` bytes, mapped here.
+///
+/// Not a POSIX shm object: QEMU makes every fd it receives on the back-end socket blocking with
+/// fcntl(F_SETFL) (io/channel-socket.c, qio_channel_handle_fds), which macOS refuses for shm_open
+/// fds ("Inappropriate ioctl for device"), and then drops the SHMEM_MAP request.
+fn shm_create(len: usize) -> std::io::Result<(RawFd, *mut u8)> {
+    let dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    let tmpl = std::ffi::CString::new(format!("{}/opgpu-shm-XXXXXX", dir.trim_end_matches('/'))).unwrap();
+    let mut path = tmpl.into_bytes_with_nul();
+    let fd = unsafe { libc::mkstemp(path.as_mut_ptr() as *mut libc::c_char) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe { libc::unlink(path.as_ptr() as *const libc::c_char) };
+    if unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
+    if p == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((fd, p as *mut u8))
+}
+
+/// VHOST_USER_BACKEND_SHMEM_MAP on the back-end request socket: map `len` bytes of `shm_fd` at
+/// offset 0 of shared-memory region 0, read-write (VhostUserMMap, 40 bytes; the fd via SCM_RIGHTS).
+fn shm_map(sock: RawFd, shm_fd: RawFd, len: usize) -> std::io::Result<()> {
+    let mut b = Vec::with_capacity(12 + 40);
+    b.extend_from_slice(&BACKEND_SHMEM_MAP.to_le_bytes());
+    b.extend_from_slice(&FLAG_VERSION.to_le_bytes());
+    b.extend_from_slice(&40u32.to_le_bytes());
+    b.extend_from_slice(&[0u8; 8]); // shmid 0 + padding
+    b.extend_from_slice(&0u64.to_le_bytes()); // fd_offset
+    b.extend_from_slice(&0u64.to_le_bytes()); // shm_offset
+    b.extend_from_slice(&(len as u64).to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes()); // VHOST_USER_FLAG_MAP_RW
+    send_with_fd(sock, &b, shm_fd)
+}
+
+fn send_with_fd(sock: RawFd, data: &[u8], fd: RawFd) -> std::io::Result<()> {
+    let mut cbuf = [0u8; 64];
+    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut _;
+    msg.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as _;
+    unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut RawFd, fd);
+    }
+    let n = unsafe { libc::sendmsg(sock, &msg, 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if n as usize != data.len() {
+        return Err(std::io::Error::other("short sendmsg"));
+    }
+    Ok(())
+}
+
 fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
     let ram = Arc::new(RwLock::new(GuestRam::default()));
     let stats = Arc::new(Stats { requests: AtomicU64::new(0), kicks: AtomicU64::new(0), idle_kicks: AtomicU64::new(0), calls: AtomicU64::new(0) });
     let cx = Ctx { dev: dev.clone(), ram: ram.clone(), stats: stats.clone(), acked: Arc::new(AtomicU64::new(0)), poll: opts.poll };
     let vrings: Mutex<Vec<Vring>> = Mutex::new((0..8).map(|_| Vring::default()).collect());
     let mut benched = false;
+    // The back-end request socket (SET_BACKEND_REQ_FD); kept open for the connection's life.
+    let mut backend_fd: Option<RawFd> = None;
+    let mut shm_mapped = false;
     if let Some(text) = opts.scan.clone() {
         let ram = ram.clone();
         std::thread::spawn(move || {
@@ -317,8 +410,10 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let n = stats.requests.load(Ordering::Relaxed);
                 if n != last {
-                    println!("opgpu-vhost: {n} requests served, {} kicks, {} interrupts",
-                             stats.kicks.load(Ordering::Relaxed), stats.calls.load(Ordering::Relaxed));
+                    let (sb, sn) = (ping::SUM_BYTES.load(Ordering::Relaxed), ping::SUM_NS.load(Ordering::Relaxed));
+                    println!("opgpu-vhost: {n} requests served, {} kicks, {} interrupts; summed {} MB at {:.2} GB/s",
+                             stats.kicks.load(Ordering::Relaxed), stats.calls.load(Ordering::Relaxed),
+                             sb >> 20, if sn > 0 { sb as f64 / sn as f64 } else { 0.0 });
                     last = n;
                 }
             }
@@ -328,8 +423,9 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
         match req {
             GET_FEATURES => {
                 let f = match dev {
-                    Device::Blk(_) => F_VERSION_1 | F_PROTOCOL_FEATURES | blk::F_FLUSH,
-                    Device::Opgpu => F_VERSION_1 | F_PROTOCOL_FEATURES | F_EVENT_IDX,
+                    Device::Blk(_) => F_VERSION_1 | F_PROTOCOL_FEATURES | blk::F_FLUSH | blk::F_SEG_MAX
+                        | blk::F_SIZE_MAX,
+                    Device::Opgpu(_) => F_VERSION_1 | F_PROTOCOL_FEATURES | F_EVENT_IDX,
                 };
                 reply(&sock, req, &f.to_le_bytes())?
             }
@@ -339,7 +435,30 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
                 println!("opgpu-vhost: features acked {f:#x} (event_idx {})", f & F_EVENT_IDX != 0);
             }
             SET_OWNER | RESET_OWNER | SET_PROTOCOL_FEATURES | SET_CONFIG => {}
-            GET_PROTOCOL_FEATURES => reply(&sock, req, &PF_CONFIG.to_le_bytes())?,
+            GET_PROTOCOL_FEATURES => {
+                let pf = match &dev {
+                    Device::Opgpu(Some(_)) => PF_CONFIG | PF_BACKEND_REQ | PF_SHMEM,
+                    _ => PF_CONFIG,
+                };
+                reply(&sock, req, &pf.to_le_bytes())?
+            }
+            GET_SHMEM_CONFIG => {
+                // VhostUserShMemConfig: u32 nregions, u32 padding, u64 memory_sizes[256].
+                let mut b = vec![0u8; 8 + 8 * MAX_SHMEM_REGIONS];
+                if let Device::Opgpu(Some(shm)) = &dev {
+                    b[0..4].copy_from_slice(&1u32.to_le_bytes());
+                    b[8..16].copy_from_slice(&(shm.len as u64).to_le_bytes());
+                }
+                reply(&sock, req, &b)?
+            }
+            SET_BACKEND_REQ_FD => {
+                if let (Some(&bfd), Device::Opgpu(Some(_))) = (fds.first(), &dev) {
+                    // SHMEM_MAP waits for the first ring start (SET_VRING_KICK): QEMU 11.1.2
+                    // dereferences dev->vdev in vhost_user_backend_handle_shmem_map(), and that is
+                    // NULL until vhost_dev_start(); an earlier request crashes QEMU (SIGSEGV).
+                    backend_fd = Some(bfd);
+                }
+            }
             GET_QUEUE_NUM => reply(&sock, req, &1u64.to_le_bytes())?,
             SET_MEM_TABLE => {
                 let n = u32_at(&p, 0) as usize;
@@ -388,10 +507,16 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
             SET_VRING_ENABLE => vrings.lock().unwrap()[u32_at(&p, 0) as usize % 8].enabled = u32_at(&p, 4) != 0,
             SET_VRING_CALL => {
                 let i = (u64_at(&p, 0) & 0xff) as usize % 8;
-                // The old fd is leaked on purpose: closing it could race a worker's write and hit
-                // a reused descriptor. QEMU swaps call fds only a few times per device start.
                 let fd = fds.first().copied().unwrap_or(-1);
-                vrings.lock().unwrap()[i].call.store(fd, Ordering::Release);
+                let v = &mut vrings.lock().unwrap()[i];
+                let old = v.call.swap(fd, Ordering::AcqRel);
+                if old >= 0 {
+                    // A running worker may be about to write to `old`: let it close the fd.
+                    v.retired.lock().unwrap().push(old);
+                    if v.worker.is_none() {
+                        close_all(&v.retired);
+                    }
+                }
             }
             SET_VRING_ERR => fds.iter().for_each(|f| unsafe { drop(std::fs::File::from_raw_fd(*f)) }),
             SET_VRING_KICK => {
@@ -401,11 +526,23 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
                     if let Some(last) = stop_worker(&mut v[i]) {
                         v[i].base = last;
                     }
-                    v[i].kick = Some(kick);
+                    if let Some(old) = v[i].kick.replace(kick) {
+                        if old != kick {
+                            unsafe { libc::close(old) };
+                        }
+                    }
+                    if let (Some(bfd), false) = (backend_fd, shm_mapped) {
+                        shm_mapped = true;
+                        match shm_map(bfd, opts.shm_fd, opts.shmem_mb << 20) {
+                            Ok(()) => println!("opgpu-vhost: SHMEM_MAP sent: region 0, {} MB", opts.shmem_mb),
+                            Err(e) => eprintln!("opgpu-vhost: SHMEM_MAP: {e}"),
+                        }
+                    }
                     if let Err(e) = start_worker(i, &mut v[i], kick, cx.clone()) {
                         eprintln!("opgpu-vhost: vring {i}: {e}");
                     } else {
-                        println!("opgpu-vhost: vring {i} started (num {}, base {})", v[i].num, v[i].base);
+                        let nfds = std::fs::read_dir("/dev/fd").map(|d| d.count()).unwrap_or(0);
+                        println!("opgpu-vhost: vring {i} started (num {}, base {}); {nfds} fds open", v[i].num, v[i].base);
                     }
                 }
             }
@@ -420,7 +557,7 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
             }
             GET_CONFIG => {
                 let (off, size) = (u32_at(&p, 0) as usize, u32_at(&p, 4) as usize);
-                let cfg = match &dev { Device::Blk(b) => b.config().to_vec(), Device::Opgpu => vec![0u8; 8] };
+                let cfg = match &dev { Device::Blk(b) => b.config().to_vec(), Device::Opgpu(_) => vec![0u8; 8] };
                 let mut b = p[..12].to_vec();
                 let mut data = vec![0u8; size];
                 for (k, d) in data.iter_mut().enumerate() {
@@ -431,6 +568,9 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
             }
             other => eprintln!("opgpu-vhost: unhandled request {other} ({} bytes)", p.len()),
         }
+    }
+    if let Some(fd) = backend_fd {
+        unsafe { libc::close(fd) };
     }
     println!("opgpu-vhost: front end disconnected; {} requests served, {} kicks ({} idle), {} interrupts",
              stats.requests.load(Ordering::Relaxed), stats.kicks.load(Ordering::Relaxed),
@@ -445,6 +585,9 @@ struct Opts {
     scan: Option<String>,
     opgpu: bool,
     poll: bool,
+    connect: bool,
+    shmem_mb: usize,
+    shm_fd: RawFd,
 }
 
 fn main() {
@@ -458,22 +601,49 @@ fn main() {
         scan: get("--scan"),
         opgpu: has("--opgpu"),
         poll: has("--poll"),
+        connect: has("--connect"),
+        shmem_mb: get("--shmem").map(|v| v.parse().expect("--shmem MB")).unwrap_or(0),
+        shm_fd: -1,
     };
+    let mut opts = opts;
     let dev = if opts.opgpu {
-        Device::Opgpu
+        if opts.shmem_mb > 0 {
+            let (fd, ptr) = shm_create(opts.shmem_mb << 20).expect("shared memory object");
+            opts.shm_fd = fd;
+            Device::Opgpu(Some(Arc::new(ping::Shm { ptr, len: opts.shmem_mb << 20 })))
+        } else {
+            Device::Opgpu(None)
+        }
     } else {
         let disk = opts.disk.clone().expect("--disk FILE (or --opgpu)");
         let file = std::fs::OpenOptions::new().read(true).write(true).open(&disk).expect("open --disk");
         let sectors = file.metadata().unwrap().len() / 512;
         Device::Blk(Arc::new(blk::Blk { file, sectors }))
     };
+    let mode = match &dev {
+        Device::Blk(b) => format!("disk, {} sectors", b.sectors),
+        Device::Opgpu(shm) => format!("opgpu ping, {}{}", if opts.poll { "polling" } else { "kick-driven" },
+                                      if shm.is_some() { format!(", shmem {} MB", opts.shmem_mb) } else { String::new() }),
+    };
+    if opts.connect {
+        // QEMU is the server (-chardev socket,server=on): connect, retrying until it listens.
+        let mut tries = 0;
+        let s = loop {
+            match UnixStream::connect(&opts.socket) {
+                Ok(s) => break s,
+                Err(e) if tries < 300 => { tries += 1; let _ = e; std::thread::sleep(std::time::Duration::from_millis(100)); }
+                Err(e) => panic!("connect {}: {e}", opts.socket),
+            }
+        };
+        println!("opgpu-vhost: connected to {} ({mode})", opts.socket);
+        if let Err(e) = serve(s, dev.clone(), &opts) {
+            eprintln!("opgpu-vhost: {e}");
+        }
+        return;
+    }
     let _ = std::fs::remove_file(&opts.socket);
     let l = UnixListener::bind(&opts.socket).expect("bind socket");
-    match &dev {
-        Device::Blk(b) => println!("opgpu-vhost: listening on {} (disk, {} sectors)", opts.socket, b.sectors),
-        Device::Opgpu => println!("opgpu-vhost: listening on {} (opgpu ping, {})", opts.socket,
-                                  if opts.poll { "polling" } else { "kick-driven" }),
-    }
+    println!("opgpu-vhost: listening on {} ({mode})", opts.socket);
     for s in l.incoming() {
         match s {
             Ok(s) => {

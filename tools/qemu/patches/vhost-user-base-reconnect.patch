@@ -1,0 +1,81 @@
+diff --git a/hw/virtio/vhost-user-base.c b/hw/virtio/vhost-user-base.c
+index 478ec68..e225a95 100644
+--- a/hw/virtio/vhost-user-base.c
++++ b/hw/virtio/vhost-user-base.c
+@@ -205,15 +205,31 @@ static void do_vhost_user_cleanup(VirtIODevice *vdev, VHostUserBase *vub)
+     virtio_cleanup(vdev);
+ }
+ 
+-static int vub_connect(DeviceState *dev)
++static int vub_connect(DeviceState *dev, Error **errp)
+ {
+     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+     VHostUserBase *vub = VHOST_USER_BASE(vdev);
+     struct vhost_dev *vhost_dev = &vub->vhost_dev;
++    int ret;
+ 
+     if (vub->connected) {
+         return 0;
+     }
++
++    /*
++     * (Re)initialise the vhost device on every connection: after a
++     * disconnect vub_disconnect() has cleaned it up, and a restarted
++     * back-end needs the full feature and protocol negotiation again.
++     */
++    vhost_dev->nvqs = vub->num_vqs;
++    vhost_dev->vqs = g_new0(struct vhost_virtqueue, vhost_dev->nvqs);
++    ret = vhost_dev_init(vhost_dev, &vub->vhost_user,
++                         VHOST_BACKEND_TYPE_USER, 0, errp);
++    if (ret < 0) {
++        g_free(vhost_dev->vqs);
++        vhost_dev->vqs = NULL;
++        return ret;
++    }
+     vub->connected = true;
+ 
+     /*
+@@ -261,10 +277,12 @@ static void vub_event(void *opaque, QEMUChrEvent event)
+     DeviceState *dev = opaque;
+     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+     VHostUserBase *vub = VHOST_USER_BASE(vdev);
++    Error *local_err = NULL;
+ 
+     switch (event) {
+     case CHR_EVENT_OPENED:
+-        if (vub_connect(dev) < 0) {
++        if (vub_connect(dev, &local_err) < 0) {
++            error_report_err(local_err);
+             qemu_chr_fe_disconnect(&vub->chardev);
+             return;
+         }
+@@ -337,17 +355,21 @@ static void vub_device_realize(DeviceState *dev, Error **errp)
+                                          vub_handle_output));
+     }
+ 
+-    vub->vhost_dev.nvqs = vub->num_vqs;
+-    vub->vhost_dev.vqs = g_new0(struct vhost_virtqueue, vub->vhost_dev.nvqs);
+-    vhost_vqs = vub->vhost_dev.vqs;
+-
+-    /* connect to backend */
+-    ret = vhost_dev_init(&vub->vhost_dev, &vub->vhost_user,
+-                         VHOST_BACKEND_TYPE_USER, 0, errp);
+-
++    /*
++     * Connect to the back-end. With a reconnecting chardev
++     * (reconnect-ms=) the socket may not be up yet, so wait for it.
++     */
++    vub->connected = false;
++    ret = qemu_chr_fe_wait_connected(&vub->chardev, errp);
+     if (ret < 0) {
+         goto err;
+     }
++    ret = vub_connect(dev, errp);
++    if (ret < 0) {
++        qemu_chr_fe_disconnect(&vub->chardev);
++        goto err;
++    }
++    vhost_vqs = vub->vhost_dev.vqs;
+ 
+     ret = vub->vhost_dev.vhost_ops->vhost_get_shmem_config(&vub->vhost_dev,
+                                                            &nregions,

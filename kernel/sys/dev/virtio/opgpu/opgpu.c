@@ -3,17 +3,27 @@
  *
  * Copyright (c) 2026 Mikołaj Mikołajczyk
  *
- * opgpu(4): guest side of the OpenProspero GPU transport (chapter 09, op-5ry.33).
+ * opgpu(4): guest side of the OpenProspero GPU transport (chapter 09, op-5ry.33, op-5ry.34).
  *
  * Attaches to the virtio device with type OPGPU_VIRTIO_ID, which QEMU exposes through
  * vhost-user-test-device-pci,virtio-id=6 and the opgpu-vhost back end serves
- * (graphics/transport/vhost, --opgpu). One virtqueue. For now the only request is PING
- * (graphics/protocol/SPEC.md): a readable 24-byte request, a writable 24-byte PONG.
+ * (graphics/transport/vhost, --opgpu). One virtqueue; requests and replies are 32-byte messages
+ * with the graphics/protocol/SPEC.md header: PING/PONG, and the transport checks SUM_SHM and
+ * SUM_RAM (the back end sums a range of the shared-memory BAR or of guest RAM).
  *
- * Userland triggers N pings with sysctl and reads the latency distribution back:
  *   sysctl dev.opgpu.0.wait=0|1          0: sleep until the interrupt, 1: spin on the used ring
+ *   sysctl dev.opgpu.0.timeout_ms=1000   per-request timeout (both waits)
  *   sysctl dev.opgpu.0.ping=10000        runs 10000 pings, returns when done
- *   sysctl dev.opgpu.0.result            "n=… err=… min=… median=… p99=… max=… mean=… ns"
+ *   sysctl dev.opgpu.0.result            "n=… err=… timeouts=… min=… median=… p99=… max=… mean=… ns"
+ *   sysctl dev.opgpu.0.reset=1           re-initialise the device (virtio reset, fresh rings)
+ *   sysctl dev.opgpu.0.shm_bench=MB      write MB into the BAR 4 region, have the back end sum it
+ *   sysctl dev.opgpu.0.ram_bench=MB      the same with a contiguous guest-RAM buffer (by address)
+ *   sysctl dev.opgpu.0.bench_result
+ *
+ * A request that times out stays in the ring. The back end may still answer it (after a restart
+ * QEMU hands the ring back with last_avail = used, so the request is served again): before each
+ * request the driver drains such stale replies, matching them by cookie, and counts them.
+ *
  * Latency is TSC cycles converted with tsc_freq (the timecounter has 1 us steps in TCG).
  * EVENT_IDX is negotiated when the back end offers it and hw.opgpu.event_idx=1 (default), read
  * at attach: kenv hw.opgpu.event_idx=0; kldunload opgpu; kldload opgpu.
@@ -21,22 +31,28 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/bus.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/mutex.h>
+#include <sys/rman.h>
 #include <sys/sglist.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 
+#include <vm/vm.h>
+#include <vm/pmap.h>
+
 #include <machine/bus.h>
 #include <machine/clock.h>
+#include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <machine/resource.h>
-#include <sys/bus.h>
 
+#include <dev/pci/pcireg.h>
 #include <dev/virtio/virtio.h>
 #include <dev/virtio/virtqueue.h>
 
@@ -53,7 +69,12 @@
 #define	OPGPU_MAGIC		0x5047504fu	/* 'OPGP' */
 #define	OPGPU_MSG_PING		0x03
 #define	OPGPU_MSG_PONG		0x04
+#define	OPGPU_MSG_SUM_SHM	0x05		/* payload = offset in the shmem region, arg = len */
+#define	OPGPU_MSG_SUM_SHM_ACK	0x06		/* payload = sum of the u64 words */
+#define	OPGPU_MSG_SUM_RAM	0x07		/* payload = guest-physical address, arg = len */
+#define	OPGPU_MSG_SUM_RAM_ACK	0x08
 #define	OPGPU_MAX_PINGS		1000000
+#define	OPGPU_SHM_BAR		4		/* VIRTIO_DEVICE_PCI_SHMEM_BAR in QEMU */
 
 struct opgpu_msg {
 	uint32_t	magic;
@@ -62,23 +83,44 @@ struct opgpu_msg {
 	uint32_t	length;		/* bytes after the header */
 	uint32_t	seq;
 	uint64_t	payload;
+	uint64_t	arg;
 } __packed;
-CTASSERT(sizeof(struct opgpu_msg) == 24);
+CTASSERT(sizeof(struct opgpu_msg) == 32);
+
+/* One in-flight slot: the cookie the ring hands back. */
+struct opgpu_req {
+	struct opgpu_msg	req;
+	uint64_t		gap;	/* sglist_append() merges adjacent ranges into one segment */
+	struct opgpu_msg	rsp;
+	struct sglist		*sg;
+	int			 busy;	/* still in the ring (e.g. after a timeout) */
+};
+
+#define	OPGPU_NREQ	8
 
 struct opgpu_softc {
 	device_t		 dev;
 	struct mtx		 mtx;		/* virtqueue and wakeups */
-	struct sx		 run;		/* one ping run at a time */
+	struct sx		 run;		/* one run at a time */
 	struct virtqueue	*vq;
 	uint64_t		 features;
-	struct opgpu_msg	*req;
-	struct opgpu_msg	*rsp;
-	struct sglist		*sg;
+	struct opgpu_req	*reqs;		/* OPGPU_NREQ slots */
 	int			 wait_poll;
+	int			 timeout_ms;
 	int			 event_idx;
 	uint32_t		 seq;
 	uint64_t		 intrs;
-	char			 result[160];
+	uint64_t		 stale;		/* late replies drained */
+	uint64_t		 resets;
+	struct opgpu_msg	 bad;		/* last reply that did not match (diagnostics) */
+	char			 result[200];
+	char			 bench_result[200];
+	/* BAR 4: the device's shared-memory region (QEMU VIRTIO shared memory, SHMEM_MAP). */
+	struct resource		*shm;
+	int			 shm_rid;
+	struct resource_map	 shm_map;
+	bool			 shm_mapped;
+	uint64_t		 shm_size;
 };
 
 static int opgpu_virtio_id = OPGPU_VIRTIO_ID;
@@ -123,58 +165,111 @@ cmp_u64(const void *a, const void *b)
 	return (x < y ? -1 : x > y);
 }
 
-/* One request/response round trip; returns 0 and the latency in ns, or an errno. */
-static int
-opgpu_ping_one(struct opgpu_softc *sc, uint64_t *ns)
+static uint64_t
+tsc_ns(uint64_t cycles)
 {
-	uint64_t t0, t1;
+	return (cycles * 1000000000ULL / tsc_freq);
+}
+
+/* Take every reply that is already in the used ring; mark its slot free. */
+static struct opgpu_req *
+opgpu_reap(struct opgpu_softc *sc, struct opgpu_req *want)
+{
+	struct opgpu_req *r, *got;
 	uint32_t len;
-	void *cookie;
-	int error;
+
+	got = NULL;
+	while ((r = virtqueue_dequeue(sc->vq, &len)) != NULL) {
+		r->busy = 0;
+		if (r == want)
+			got = r;
+		else
+			sc->stale++;
+	}
+	return (got);
+}
+
+/*
+ * One request/response round trip on a free slot. Returns 0 with the latency in ns and the reply
+ * in *rspp, ETIMEDOUT (the slot stays busy in the ring), ENOSPC (every slot busy) or EIO.
+ */
+static int
+opgpu_call(struct opgpu_softc *sc, uint16_t type, uint64_t payload, uint64_t arg, uint64_t *ns,
+    struct opgpu_msg *rspp)
+{
+	struct opgpu_req *r;
+	uint64_t t0, deadline;
+	int error, i;
 
 	mtx_assert(&sc->mtx, MA_OWNED);
+	(void)opgpu_reap(sc, NULL);
+	r = NULL;
+	for (i = 0; i < OPGPU_NREQ; i++)
+		if (!sc->reqs[i].busy) {
+			r = &sc->reqs[i];
+			break;
+		}
+	if (r == NULL)
+		return (ENOSPC);
+
 	sc->seq++;
-	*sc->req = (struct opgpu_msg){ .magic = OPGPU_MAGIC, .version = 0, .type = OPGPU_MSG_PING,
-	    .length = 8, .seq = sc->seq, .payload = 0x0123456789abcdefULL ^ sc->seq };
-	memset(sc->rsp, 0, sizeof(*sc->rsp));
+	r->req = (struct opgpu_msg){ .magic = OPGPU_MAGIC, .version = 0, .type = type,
+	    .length = 16, .seq = sc->seq, .payload = payload, .arg = arg };
+	memset(&r->rsp, 0, sizeof(r->rsp));
 
 	t0 = rdtsc();
-	error = virtqueue_enqueue(sc->vq, sc, sc->sg, 1, 1);
+	deadline = t0 + tsc_freq / 1000 * (uint64_t)sc->timeout_ms;
+	error = virtqueue_enqueue(sc->vq, r, r->sg, 1, 1);
 	if (error != 0)
 		return (error);
+	r->busy = 1;
 	virtqueue_notify(sc->vq);
-	if (sc->wait_poll) {
-		cookie = virtqueue_poll(sc->vq, &len);
-	} else {
-		while ((cookie = virtqueue_dequeue(sc->vq, &len)) == NULL) {
-			/*
-			 * Re-arm before sleeping: with EVENT_IDX this moves used_event to what we
-			 * have consumed, otherwise the device sees an old used_event and never
-			 * interrupts. Nonzero means the reply is already there.
-			 */
-			if (virtqueue_enable_intr(sc->vq) != 0)
-				continue;
-			if (msleep(sc, &sc->mtx, 0, "opgping", hz) == EWOULDBLOCK &&
-			    (cookie = virtqueue_dequeue(sc->vq, &len)) == NULL)
-				return (ETIMEDOUT);
+	for (;;) {
+		if (opgpu_reap(sc, r) == r)
+			break;
+		if (rdtsc() > deadline)
+			return (ETIMEDOUT);
+		if (sc->wait_poll) {
+			cpu_spinwait();
+			continue;
 		}
+		/*
+		 * Re-arm before sleeping: with EVENT_IDX this moves used_event to what we have
+		 * consumed, otherwise the device sees an old used_event and never interrupts.
+		 * Nonzero means a reply is already there.
+		 */
+		if (virtqueue_enable_intr(sc->vq) != 0)
+			continue;
+		(void)msleep(sc, &sc->mtx, 0, "opgping", MAX(1, hz / 100));
 	}
-	t1 = rdtsc();
-	*ns = (t1 - t0) * 1000000000ULL / tsc_freq;
+	*ns = tsc_ns(rdtsc() - t0);
 
-	if (cookie != sc || len < sizeof(*sc->rsp) || sc->rsp->magic != OPGPU_MAGIC ||
-	    sc->rsp->type != OPGPU_MSG_PONG || sc->rsp->seq != sc->seq ||
-	    sc->rsp->payload != sc->req->payload)
+	if (r->rsp.magic != OPGPU_MAGIC || r->rsp.seq != r->req.seq ||
+	    r->rsp.type != type + 1 ||
+	    (type == OPGPU_MSG_PING && r->rsp.payload != r->req.payload)) {
+		sc->bad = r->rsp;
 		return (EIO);
+	}
+	if (rspp != NULL)
+		*rspp = r->rsp;
 	return (0);
+}
+
+static void
+opgpu_wait_mode(struct opgpu_softc *sc)
+{
+	if (sc->wait_poll)
+		virtqueue_disable_intr(sc->vq);
+	else
+		virtqueue_enable_intr(sc->vq);
 }
 
 static int
 opgpu_sysctl_ping(SYSCTL_HANDLER_ARGS)
 {
 	struct opgpu_softc *sc = arg1;
-	uint64_t *lat, sum;
-	int n, i, ok, err, error;
+	uint64_t *lat, sum, ns;
+	int n, i, ok, err, timeouts, error;
 
 	n = 0;
 	error = sysctl_handle_int(oidp, &n, 0, req);
@@ -186,23 +281,22 @@ opgpu_sysctl_ping(SYSCTL_HANDLER_ARGS)
 	lat = malloc(sizeof(*lat) * n, M_OPGPU, M_WAITOK);
 	sx_xlock(&sc->run);
 	mtx_lock(&sc->mtx);
-	if (sc->wait_poll)
-		virtqueue_disable_intr(sc->vq);
-	else
-		virtqueue_enable_intr(sc->vq);
-	ok = err = 0;
+	opgpu_wait_mode(sc);
+	ok = err = timeouts = 0;
 	sum = 0;
 	for (i = 0; i < n; i++) {
-		error = opgpu_ping_one(sc, &lat[ok]);
-		if (error == ETIMEDOUT || error == ENOSPC) {
-			err++;
-			break;
-		}
-		if (error != 0) {
-			err++;
+		error = opgpu_call(sc, OPGPU_MSG_PING, 0x0123456789abcdefULL ^ (sc->seq + 1), 0, &ns,
+		    NULL);
+		if (error == 0) {
+			lat[ok++] = ns;
+			sum += ns;
 			continue;
 		}
-		sum += lat[ok++];
+		err++;
+		if (error == ETIMEDOUT)
+			timeouts++;
+		if (error == ENOSPC)	/* every slot stuck: the back end is gone */
+			break;
 	}
 	virtqueue_enable_intr(sc->vq);
 	mtx_unlock(&sc->mtx);
@@ -210,17 +304,203 @@ opgpu_sysctl_ping(SYSCTL_HANDLER_ARGS)
 	if (ok > 0) {
 		qsort(lat, ok, sizeof(*lat), cmp_u64);
 		snprintf(sc->result, sizeof(sc->result),
-		    "n=%d err=%d min=%ju median=%ju p99=%ju max=%ju mean=%ju ns wait=%s event_idx=%d",
-		    ok, err, (uintmax_t)lat[0], (uintmax_t)lat[ok / 2],
+		    "n=%d err=%d timeouts=%d stale=%ju min=%ju median=%ju p99=%ju max=%ju mean=%ju ns "
+		    "wait=%s event_idx=%d", ok, err, timeouts, (uintmax_t)sc->stale,
+		    (uintmax_t)lat[0], (uintmax_t)lat[ok / 2],
 		    (uintmax_t)lat[(ok * 99) / 100 < ok ? (ok * 99) / 100 : ok - 1],
 		    (uintmax_t)lat[ok - 1], (uintmax_t)(sum / ok),
 		    sc->wait_poll ? "poll" : "intr", sc->event_idx);
 	} else {
-		snprintf(sc->result, sizeof(sc->result), "n=0 err=%d (last error %d)", err, error);
+		snprintf(sc->result, sizeof(sc->result),
+		    "n=0 err=%d timeouts=%d stale=%ju (last error %d; last bad reply magic %#x type %u "
+		    "seq %u want %u)", err, timeouts, (uintmax_t)sc->stale, error, sc->bad.magic,
+		    sc->bad.type, sc->bad.seq, sc->seq);
 	}
 	sx_xunlock(&sc->run);
 	free(lat, M_OPGPU);
 	return (err != 0 && ok == 0 ? EIO : 0);
+}
+
+/* Virtio reset and fresh rings: the way out when replies stopped (back end gone for good). */
+static int
+opgpu_reinit(struct opgpu_softc *sc)
+{
+	int error, last, i;
+
+	mtx_lock(&sc->mtx);
+	virtio_stop(sc->dev);
+	last = 0;
+	while (virtqueue_drain(sc->vq, &last) != NULL)
+		;
+	for (i = 0; i < OPGPU_NREQ; i++)
+		sc->reqs[i].busy = 0;
+	error = virtio_reinit(sc->dev, sc->features);
+	if (error == 0) {
+		virtio_reinit_complete(sc->dev);
+		virtqueue_enable_intr(sc->vq);
+		sc->resets++;
+	}
+	mtx_unlock(&sc->mtx);
+	return (error);
+}
+
+static int
+opgpu_sysctl_reset(SYSCTL_HANDLER_ARGS)
+{
+	struct opgpu_softc *sc = arg1;
+	int v, error;
+
+	v = 0;
+	error = sysctl_handle_int(oidp, &v, 0, req);
+	if (error != 0 || req->newptr == NULL || v == 0)
+		return (error);
+	sx_xlock(&sc->run);
+	error = opgpu_reinit(sc);
+	sx_xunlock(&sc->run);
+	return (error);
+}
+
+static uint64_t
+sum_words(const volatile uint64_t *p, size_t n)
+{
+	uint64_t s = 0;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		s += p[i];
+	return (s);
+}
+
+/*
+ * Write `len` bytes into `dst` (8-byte stores, a pattern from seq), then have the back end sum
+ * the same range. Reports the guest write rate and the round trip of the check.
+ */
+static int
+opgpu_bench(struct opgpu_softc *sc, const char *what, volatile uint64_t *dst, uint16_t type,
+    uint64_t where, size_t len)
+{
+	struct opgpu_msg rsp;
+	uint64_t t0, wns, rns, want;
+	size_t i, n;
+	int error;
+
+	n = len / 8;
+	t0 = rdtsc();
+	for (i = 0; i < n; i++)
+		dst[i] = (uint64_t)i * 0x9e3779b97f4a7c15ULL + sc->seq;
+	wns = tsc_ns(rdtsc() - t0);
+	want = sum_words(dst, n);
+
+	sx_xlock(&sc->run);
+	mtx_lock(&sc->mtx);
+	opgpu_wait_mode(sc);
+	rns = 0;
+	memset(&rsp, 0, sizeof(rsp));
+	error = opgpu_call(sc, type, where, len, &rns, &rsp);
+	mtx_unlock(&sc->mtx);
+	sx_xunlock(&sc->run);
+
+	snprintf(sc->bench_result, sizeof(sc->bench_result),
+	    "%s len=%zu guest_write=%ju ns (%ju MB/s) backend_sum_round_trip=%ju ns (%ju MB/s) "
+	    "sum_ok=%d error=%d", what, len, (uintmax_t)wns,
+	    (uintmax_t)(wns ? (uint64_t)len * 1000 / wns : 0), (uintmax_t)rns,
+	    (uintmax_t)(error == 0 && rns ? (uint64_t)len * 1000 / rns : 0),
+	    error == 0 && rsp.payload == want, error);
+	return (error);
+}
+
+static int
+opgpu_sysctl_shm_bench(SYSCTL_HANDLER_ARGS)
+{
+	struct opgpu_softc *sc = arg1;
+	int mb, error;
+
+	mb = 0;
+	error = sysctl_handle_int(oidp, &mb, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (!sc->shm_mapped)
+		return (ENXIO);
+	if (mb <= 0 || (uint64_t)mb << 20 > sc->shm_size)
+		return (EINVAL);
+	(void)opgpu_bench(sc, "shm", (volatile uint64_t *)sc->shm_map.r_vaddr,
+	    OPGPU_MSG_SUM_SHM, 0, (size_t)mb << 20);
+	return (0);
+}
+
+static int
+opgpu_sysctl_ram_bench(SYSCTL_HANDLER_ARGS)
+{
+	struct opgpu_softc *sc = arg1;
+	void *buf;
+	int mb, error;
+
+	mb = 0;
+	error = sysctl_handle_int(oidp, &mb, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (mb <= 0 || mb > 256)
+		return (EINVAL);
+	/* Physically contiguous, so one guest-physical range is the whole buffer. */
+	buf = contigmalloc((size_t)mb << 20, M_OPGPU, M_WAITOK, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+	if (buf == NULL)
+		return (ENOMEM);
+	(void)opgpu_bench(sc, "ram", buf, OPGPU_MSG_SUM_RAM, vtophys(buf), (size_t)mb << 20);
+	free(buf, M_OPGPU);
+	return (0);
+}
+
+/* Map BAR 4 of the virtio_pci parent write-combining, if the device has one. */
+static void
+opgpu_map_shm(struct opgpu_softc *sc)
+{
+	struct resource_map_request mr;
+	device_t pdev = device_get_parent(sc->dev);
+	int error;
+
+	sc->shm_rid = PCIR_BAR(OPGPU_SHM_BAR);
+	sc->shm = bus_alloc_resource_any(pdev, SYS_RES_MEMORY, &sc->shm_rid,
+	    RF_ACTIVE | RF_UNMAPPED);
+	if (sc->shm == NULL)
+		return;
+	sc->shm_size = rman_get_size(sc->shm);
+	resource_init_map_request(&mr);
+	mr.memattr = VM_MEMATTR_WRITE_COMBINING;
+	error = bus_map_resource(pdev, sc->shm, &mr, &sc->shm_map);
+	if (error != 0) {
+		device_printf(sc->dev, "cannot map BAR %d: %d\n", OPGPU_SHM_BAR, error);
+		return;
+	}
+	sc->shm_mapped = true;
+	device_printf(sc->dev, "shared memory: BAR %d, %ju MB at %#jx\n", OPGPU_SHM_BAR,
+	    (uintmax_t)(sc->shm_size >> 20), (uintmax_t)rman_get_start(sc->shm));
+}
+
+static void
+opgpu_unmap_shm(struct opgpu_softc *sc)
+{
+	device_t pdev = device_get_parent(sc->dev);
+
+	if (sc->shm_mapped)
+		bus_unmap_resource(pdev, sc->shm, &sc->shm_map);
+	if (sc->shm != NULL)
+		bus_release_resource(pdev, SYS_RES_MEMORY, sc->shm_rid, sc->shm);
+	sc->shm_mapped = false;
+	sc->shm = NULL;
+}
+
+static void
+opgpu_free(struct opgpu_softc *sc)
+{
+	int i;
+
+	if (sc->reqs != NULL) {
+		for (i = 0; i < OPGPU_NREQ; i++)
+			if (sc->reqs[i].sg != NULL)
+				sglist_free(sc->reqs[i].sg);
+		free(sc->reqs, M_OPGPU);
+		sc->reqs = NULL;
+	}
 }
 
 static int
@@ -231,9 +511,10 @@ opgpu_attach(device_t dev)
 	struct sysctl_oid *tree;
 	struct vq_alloc_info vqi;
 	uint64_t want;
-	int error;
+	int error, i;
 
 	sc->dev = dev;
+	sc->timeout_ms = 1000;
 	mtx_init(&sc->mtx, device_get_nameunit(dev), NULL, MTX_DEF);
 	sx_init(&sc->run, "opgpu run");
 	virtio_set_feature_desc(dev, opgpu_feature_desc);
@@ -247,11 +528,18 @@ opgpu_attach(device_t dev)
 	}
 	sc->event_idx = virtio_with_feature(dev, VIRTIO_RING_F_EVENT_IDX);
 
-	sc->req = malloc(sizeof(*sc->req), M_OPGPU, M_WAITOK | M_ZERO);
-	sc->rsp = malloc(sizeof(*sc->rsp), M_OPGPU, M_WAITOK | M_ZERO);
-	sc->sg = sglist_alloc(2, M_WAITOK);
-	sglist_append(sc->sg, sc->req, sizeof(*sc->req));
-	sglist_append(sc->sg, sc->rsp, sizeof(*sc->rsp));
+	sc->reqs = malloc(sizeof(*sc->reqs) * OPGPU_NREQ, M_OPGPU, M_WAITOK | M_ZERO);
+	for (i = 0; i < OPGPU_NREQ; i++) {
+		sc->reqs[i].sg = sglist_alloc(2, M_WAITOK);
+		if (sglist_append(sc->reqs[i].sg, &sc->reqs[i].req, sizeof(sc->reqs[i].req)) != 0 ||
+		    sglist_append(sc->reqs[i].sg, &sc->reqs[i].rsp, sizeof(sc->reqs[i].rsp)) != 0 ||
+		    sc->reqs[i].sg->sg_nseg != 2) {
+			/* A message crossing a page would need a third segment. */
+			device_printf(dev, "request slot %d does not fit two segments\n", i);
+			error = ENOMEM;
+			goto fail;
+		}
+	}
 
 	VQ_ALLOC_INFO_INIT(&vqi, 0, opgpu_vq_intr, sc, &sc->vq, "%s ping",
 	    device_get_nameunit(dev));
@@ -265,30 +553,48 @@ opgpu_attach(device_t dev)
 		device_printf(dev, "cannot set up interrupts: %d\n", error);
 		goto fail;
 	}
+	opgpu_map_shm(sc);
 
 	ctx = device_get_sysctl_ctx(dev);
 	tree = device_get_sysctl_tree(dev);
 	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "ping",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, opgpu_sysctl_ping, "I",
 	    "write N: run N pings and store the latency distribution in result");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "reset",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, opgpu_sysctl_reset, "I",
+	    "write 1: virtio reset and fresh rings");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "shm_bench",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, opgpu_sysctl_shm_bench, "I",
+	    "write MB: fill the BAR 4 region and have the back end sum it");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "ram_bench",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, opgpu_sysctl_ram_bench, "I",
+	    "write MB: fill a guest-RAM buffer and have the back end sum it by address");
 	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "wait", CTLFLAG_RW, &sc->wait_poll, 0,
 	    "0: sleep until the interrupt, 1: spin on the used ring");
+	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "timeout_ms", CTLFLAG_RW,
+	    &sc->timeout_ms, 0, "per-request timeout");
 	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "event_idx", CTLFLAG_RD,
 	    &sc->event_idx, 0, "VIRTIO_RING_F_EVENT_IDX negotiated");
 	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "intrs", CTLFLAG_RD, &sc->intrs, 0,
 	    "virtqueue interrupts");
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "stale", CTLFLAG_RD, &sc->stale, 0,
+	    "late replies to timed-out requests");
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "resets", CTLFLAG_RD, &sc->resets, 0,
+	    "device re-initialisations");
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "shm_size", CTLFLAG_RD, &sc->shm_size,
+	    0, "BAR 4 shared-memory size (0: none)");
 	SYSCTL_ADD_STRING(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "result", CTLFLAG_RD, sc->result,
 	    0, "last ping run");
+	SYSCTL_ADD_STRING(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "bench_result", CTLFLAG_RD,
+	    sc->bench_result, 0, "last shm_bench or ram_bench");
 	strlcpy(sc->result, "no run yet", sizeof(sc->result));
+	strlcpy(sc->bench_result, "no run yet", sizeof(sc->bench_result));
 	device_printf(dev, "virtio id %d, queue size %d, event_idx %d\n", opgpu_virtio_id,
 	    virtqueue_size(sc->vq), sc->event_idx);
 	return (0);
 
 fail:
-	if (sc->sg != NULL)
-		sglist_free(sc->sg);
-	free(sc->req, M_OPGPU);
-	free(sc->rsp, M_OPGPU);
+	opgpu_free(sc);
 	sx_destroy(&sc->run);
 	mtx_destroy(&sc->mtx);
 	return (error);
@@ -308,9 +614,8 @@ opgpu_detach(device_t dev)
 		;
 	mtx_unlock(&sc->mtx);
 	sx_xunlock(&sc->run);
-	sglist_free(sc->sg);
-	free(sc->req, M_OPGPU);
-	free(sc->rsp, M_OPGPU);
+	opgpu_unmap_shm(sc);
+	opgpu_free(sc);
 	sx_destroy(&sc->run);
 	mtx_destroy(&sc->mtx);
 	return (0);
