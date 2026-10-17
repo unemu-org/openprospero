@@ -21,9 +21,19 @@ Usługi komunikują się swoimi transportami, które kernel obsługuje natywnie.
 - **Secure processor:** usługi zależne od SAMU (klucze, savedata, licencje) dostają warstwę stubów
   „fake SBL” z jawną semantyką każdej operacji. Stub nie udaje sukcesu tam, gdzie oryginał zwróciłby
   błąd, a każde użycie trafia do tracingu.
-- **Uprawnienia:** polityki Prospero zamiast „wszyscy mają root”. Identyfikatory procesu (authid,
-  capabilities) mają pochodzić z authinfo, którego obecne dumpy nie zawierają
-  (S16 (`op-5ry.20`)). Do tego czasu polityki to jawnie zapisane założenia.
+- **Uprawnienia:** polityki Sony zamiast „wszyscy mają root”. Tożsamość procesu to authinfo:
+  0x88 bajtów, authid pod +0, `caps[0..3]` pod +0x08, `attrs[0..3]` pod +0x28 (S16 (`op-5ry.20`)).
+  - **Źródło w repozytorium:** deklaratywny plik `runtime/policies/authinfo.toml` z wpisem na binarium
+    (authid, caps, attrs, źródło `store:…` albo `assumed:…`). Kernel ustawia authinfo procesu przy
+    `exec` wyłącznie z tego pliku; test porównuje plik ze store.
+  - **Skąd wartości:** nagłówek SELF na dysku konsoli daje tylko authid i typ programu (jawny tekst,
+    bez odszyfrowywania); pełne authinfo daje dopiero kernel konsoli przez syscall 607
+    (`get_self_auth_info`, przy dumpie) albo 587 (`get_authinfo`, dla działającej usługi). Obecny store
+    nie ma żadnego z nich, więc do zmiany narzędzia do dumpów wpisy są jawnymi założeniami.
+  - **Co kernel musi odpowiadać:** 587, 607, 610 (`sceKernelGetProcessType`), sysctl
+    `kern.proc.appinfo` (MIB {1,14,35,pid}, 0x48 B) i `machdep.idps`. Biblioteki sprawdzają głównie
+    bity 62, 61 i 60 w `caps[0]` oraz zakres authid; np. libkernel przy bicie 62 daje wątkom domyślny
+    stos 2 MiB.
 
 ## Elementy
 
