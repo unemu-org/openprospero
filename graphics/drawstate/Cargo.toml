@@ -1,0 +1,12 @@
+[package]
+name = "opgpu-drawstate"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+description = "GFX7 (Liverpool) draw state derived from PM4 shadow registers"
+publish = false
+
+[dependencies]
+opgpu-pm4 = { path = "../pm4" }
+
+[workspace]
