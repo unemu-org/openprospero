@@ -1,0 +1,11 @@
+[package]
+name = "opgpu-gcn"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+description = "GFX7 (Liverpool) GCN instruction decoder and disassembler"
+publish = false
+
+[dependencies]
+
+[workspace]
