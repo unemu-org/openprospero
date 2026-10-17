@@ -1,0 +1,11 @@
+[package]
+name = "opgpu-tiling"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+description = "GFX7 (Liverpool) surface tiling: tile-mode tables, element addresses, tile/detile"
+publish = false
+
+[dependencies]
+
+[workspace]

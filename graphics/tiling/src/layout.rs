@@ -1,0 +1,461 @@
+// Copyright (c) 2026 Mikołaj Mikołajczyk
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! Byte address of an element of a GFX7 surface, and tiling/detiling of whole surfaces.
+//!
+//! The address functions are AMD AddrLib's (Mesa `src/amd/addrlib`, MIT), restated for the
+//! cases Liverpool's table can name, single-sample surfaces and a zero pipe/bank swizzle:
+//!
+//! * linear: `EgBasedLib::ComputeSurfaceAddrFromCoordLinear`;
+//! * 1D thin: `EgBasedLib::ComputeSurfaceAddrFromCoordMicroTiled`;
+//! * 2D thin: `EgBasedLib::ComputeSurfaceAddrFromCoordMacroTiled`, with `SiLib::ComputePipeFromCoord`,
+//!   `EgBasedLib::ComputeBankFromCoord` and the tile split, the macro row chosen as
+//!   `CiLib::HwlComputeMacroModeIndex` chooses it.
+//!
+//! Every result is checked against AddrLib itself by `tests/addrlib.rs`.
+
+use crate::micro::{element_index, MICRO_TILE_DIM, MICRO_TILE_ELEMENTS};
+use crate::table::{ArrayMode, MacroTileMode, MicroTileMode, PipeConfig, Tables, TileMode};
+
+/// Pipe interleave in bytes: `GB_ADDR_CONFIG.PIPE_INTERLEAVE_SIZE` = 256 B on GCN (AddrLib
+/// `m_pipeInterleaveBytes`; Mesa `ac_gpu_info.h` `AMD_MEMCHANNEL_INTERLEAVE_BYTES`).
+pub const PIPE_INTERLEAVE_BYTES: u32 = 256;
+
+/// A surface as a descriptor names it: the tile-mode slot, the element size and the padded
+/// extent the hardware walks. `pitch` and `height` are in elements (4x4 blocks for a
+/// block-compressed format) and must be the padded values the surface was allocated with — the
+/// T#/CB/DB pitch, and the padded height — not the visible width and height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Surface {
+    /// `GB_TILE_MODE` slot (`TILING_INDEX` / `TILE_MODE_INDEX`).
+    pub tile_index: u8,
+    /// Bytes per element: 1, 2, 4, 8 or 16.
+    pub element_bytes: u32,
+    /// Row pitch in elements.
+    pub pitch: u32,
+    /// Rows per slice, padded.
+    pub height: u32,
+}
+
+/// Why a surface cannot be addressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The slot is past 31.
+    NoSuchSlot(u8),
+    /// The 8-pipe table leaves the slot zero (15, 18-26, 31): no surface should name it.
+    UnprogrammedSlot(u8),
+    /// The macro row `CiLib::HwlComputeMacroModeIndex` selects is not in the table.
+    NoMacroRow(usize),
+    /// The slot's array mode is not modelled (PRT, thick, 3D, or an unprogrammed slot read as
+    /// something other than linear).
+    UnsupportedArrayMode(u8, ArrayMode),
+    /// The slot's pipe configuration is not modelled.
+    UnsupportedPipeConfig(u8, PipeConfig),
+    /// No micro tile order exists for this order and element size.
+    UnsupportedElement(MicroTileMode, u32),
+    /// The pitch is not a whole number of the layout's tiles.
+    PitchNotAligned { pitch: u32, align: u32 },
+    /// The height is not a whole number of the layout's tiles.
+    HeightNotAligned { height: u32, align: u32 },
+    /// A buffer is shorter than the surface, or a region larger than it.
+    OutOfBounds,
+}
+
+/// The 2D macro-tile geometry a surface resolved to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MacroGeometry {
+    /// `GB_MACROTILE_MODE` row (`CiLib::HwlComputeMacroModeIndex`).
+    pub macro_mode_index: usize,
+    /// Pipes (8 on Liverpool).
+    pub pipes: u32,
+    /// Pipe configuration of the slot.
+    pub pipe_config: PipeConfig,
+    /// Bank fields of the row.
+    pub banks: MacroTileMode,
+    /// Split size in bytes (`tileSplitBytes` after `Min(rowSize, …)`).
+    pub tile_split_bytes: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Linear,
+    Micro,
+    Macro(MacroGeometry),
+}
+
+/// A resolved surface: everything needed to address any element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    surface: Surface,
+    tile_mode: TileMode,
+    order: MicroTileMode,
+    kind: Kind,
+}
+
+fn log2(v: u32) -> u32 {
+    v.trailing_zeros()
+}
+
+impl Layout {
+    /// Resolve `surface` against `tables`.
+    pub fn new(tables: &Tables, surface: Surface) -> Result<Layout, Error> {
+        let idx = surface.tile_index;
+        let word = tables.tile_mode_word(idx).ok_or(Error::NoSuchSlot(idx))?;
+        if word == 0 {
+            // A zero word would decode as linear-general on two pipes; the driver simply never
+            // programs these slots, so a surface naming one is a decode error upstream.
+            return Err(Error::UnprogrammedSlot(idx));
+        }
+        let tm = TileMode::decode(word);
+        let bytes = surface.element_bytes;
+        if !matches!(bytes, 1 | 2 | 4 | 8 | 16) {
+            return Err(Error::UnsupportedElement(tm.micro_tile_mode, bytes));
+        }
+        // The slot's order is used as is, also for a 128-bit element in display order. AddrLib's
+        // surface allocator would not pick a display slot for 128 bpp ("128 bpp tiling must be
+        // non-displayable", ciaddrlib.cpp), but its address function, given the slot, uses the
+        // display order's 128-bit row; the known answers in tests/addrlib.rs are that.
+        let order = tm.micro_tile_mode;
+        let kind = match tm.array_mode {
+            ArrayMode::LinearGeneral | ArrayMode::LinearAligned => Kind::Linear,
+            ArrayMode::Tiled1dThin1 => {
+                element_index(order, bytes, 0, 0).ok_or(Error::UnsupportedElement(order, bytes))?;
+                Kind::Micro
+            }
+            ArrayMode::Tiled2dThin1 => {
+                element_index(order, bytes, 0, 0).ok_or(Error::UnsupportedElement(order, bytes))?;
+                let pipes = tm
+                    .pipe_config
+                    .num_pipes()
+                    .ok_or(Error::UnsupportedPipeConfig(idx, tm.pipe_config))?;
+                Kind::Macro(macro_geometry(tables, tm, bytes, pipes)?)
+            }
+            other => return Err(Error::UnsupportedArrayMode(idx, other)),
+        };
+        let layout = Layout {
+            surface,
+            tile_mode: tm,
+            order,
+            kind,
+        };
+        let (pa, ha) = (layout.pitch_align(), layout.height_align());
+        if !surface.pitch.is_multiple_of(pa) || surface.pitch == 0 {
+            return Err(Error::PitchNotAligned {
+                pitch: surface.pitch,
+                align: pa,
+            });
+        }
+        if !surface.height.is_multiple_of(ha) || surface.height == 0 {
+            return Err(Error::HeightNotAligned {
+                height: surface.height,
+                align: ha,
+            });
+        }
+        Ok(layout)
+    }
+
+    /// The surface this layout was resolved from.
+    pub fn surface(&self) -> Surface {
+        self.surface
+    }
+
+    /// The decoded slot.
+    pub fn tile_mode(&self) -> TileMode {
+        self.tile_mode
+    }
+
+    /// The element order inside a micro tile actually used.
+    pub fn micro_order(&self) -> MicroTileMode {
+        self.order
+    }
+
+    /// The macro geometry, for a 2D-tiled surface.
+    pub fn macro_geometry(&self) -> Option<MacroGeometry> {
+        match self.kind {
+            Kind::Macro(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// The pitch alignment, in elements, the address function needs (AddrLib's `pitchAlign` for
+    /// the tiled modes; 1 for linear, whose alignment is an allocation choice only).
+    pub fn pitch_align(&self) -> u32 {
+        match self.kind {
+            Kind::Linear => 1,
+            Kind::Micro => MICRO_TILE_DIM,
+            Kind::Macro(g) => MICRO_TILE_DIM * g.banks.bank_width * g.pipes * g.banks.macro_aspect,
+        }
+    }
+
+    /// The height alignment, in rows (AddrLib's `heightAlign`; 1 for linear).
+    pub fn height_align(&self) -> u32 {
+        match self.kind {
+            Kind::Linear => 1,
+            Kind::Micro => MICRO_TILE_DIM,
+            Kind::Macro(g) => {
+                MICRO_TILE_DIM * g.banks.bank_height * g.banks.banks / g.banks.macro_aspect
+            }
+        }
+    }
+
+    /// Base address alignment in bytes for a zero pipe/bank swizzle (AddrLib's `baseAlign`).
+    pub fn base_align(&self) -> u32 {
+        match self.kind {
+            Kind::Linear => match self.tile_mode.array_mode {
+                ArrayMode::LinearAligned => PIPE_INTERLEAVE_BYTES,
+                _ => self.surface.element_bytes,
+            },
+            Kind::Micro => PIPE_INTERLEAVE_BYTES,
+            Kind::Macro(g) => {
+                let tile = g
+                    .tile_split_bytes
+                    .min(MICRO_TILE_ELEMENTS * self.surface.element_bytes);
+                g.pipes * g.banks.bank_width * g.banks.banks * g.banks.bank_height * tile
+            }
+        }
+    }
+
+    /// Bytes one slice occupies, i.e. the stride between slices.
+    pub fn slice_bytes(&self) -> u64 {
+        u64::from(self.surface.pitch)
+            * u64::from(self.surface.height)
+            * u64::from(self.surface.element_bytes)
+    }
+
+    /// Bytes `slices` slices occupy.
+    pub fn size_bytes(&self, slices: u32) -> u64 {
+        self.slice_bytes() * u64::from(slices)
+    }
+
+    /// Byte offset, from the surface base, of element `(x, y)` of slice `slice`.
+    pub fn offset(&self, x: u32, y: u32, slice: u32) -> u64 {
+        let s = self.surface;
+        let bytes = u64::from(s.element_bytes);
+        match self.kind {
+            Kind::Linear => {
+                (u64::from(slice) * u64::from(s.height) * u64::from(s.pitch)
+                    + u64::from(y) * u64::from(s.pitch)
+                    + u64::from(x))
+                    * bytes
+            }
+            Kind::Micro => {
+                let micro_tile_bytes = u64::from(MICRO_TILE_ELEMENTS) * bytes;
+                let tile = u64::from(y / MICRO_TILE_DIM) * u64::from(s.pitch / MICRO_TILE_DIM)
+                    + u64::from(x / MICRO_TILE_DIM);
+                let pixel = u64::from(self.element(x, y));
+                u64::from(slice) * self.slice_bytes() + tile * micro_tile_bytes + pixel * bytes
+            }
+            Kind::Macro(g) => self.macro_offset(g, x, y, slice),
+        }
+    }
+
+    fn element(&self, x: u32, y: u32) -> u32 {
+        // Resolution checked that the order exists for this element size.
+        element_index(self.order, self.surface.element_bytes, x, y).unwrap_or(0)
+    }
+
+    fn macro_offset(&self, g: MacroGeometry, x: u32, y: u32, slice: u32) -> u64 {
+        let s = self.surface;
+        let bytes = s.element_bytes;
+        let b = g.banks;
+        let mut micro_tile_bytes = MICRO_TILE_ELEMENTS * bytes;
+        let mut element_offset = self.element(x, y) * bytes;
+
+        // Tile split: a micro tile larger than the split is stored as several slices.
+        let (slices_per_tile, split_slice) = if micro_tile_bytes > g.tile_split_bytes {
+            let per_tile = micro_tile_bytes / g.tile_split_bytes;
+            let split_slice = element_offset / g.tile_split_bytes;
+            element_offset %= g.tile_split_bytes;
+            micro_tile_bytes = g.tile_split_bytes;
+            (per_tile, split_slice)
+        } else {
+            (1, 0)
+        };
+
+        let macro_pitch = MICRO_TILE_DIM * b.bank_width * g.pipes * b.macro_aspect;
+        let macro_height = MICRO_TILE_DIM * b.bank_height * b.banks / b.macro_aspect;
+        let macro_bytes = u64::from(micro_tile_bytes)
+            * u64::from(macro_pitch / MICRO_TILE_DIM)
+            * u64::from(macro_height / MICRO_TILE_DIM)
+            / u64::from(g.pipes * b.banks);
+        let per_row = u64::from(s.pitch / macro_pitch);
+        let macro_offset =
+            (u64::from(y / macro_height) * per_row + u64::from(x / macro_pitch)) * macro_bytes;
+        let slice_bytes = per_row * u64::from(s.height / macro_height) * macro_bytes;
+        let slice_offset =
+            slice_bytes * (u64::from(split_slice) + u64::from(slices_per_tile) * u64::from(slice));
+        let tile_row = (y / MICRO_TILE_DIM) % b.bank_height;
+        let tile_col = ((x / MICRO_TILE_DIM) / g.pipes) % b.bank_width;
+        let tile_offset = u64::from((tile_row * b.bank_width + tile_col) * micro_tile_bytes);
+
+        let total = slice_offset + macro_offset + u64::from(element_offset) + tile_offset;
+
+        let pipe = u64::from(pipe_from_coord(g.pipe_config, x, y));
+        let bank = u64::from(bank_from_coord(g, x, y, slice, split_slice));
+
+        let interleave_bits = log2(PIPE_INTERLEAVE_BYTES);
+        let pipe_bits = log2(g.pipes);
+        let bank_bits = log2(b.banks);
+        // AddrLib's m_bankInterleave is 1 on GCN, so there are no bank-interleave bits.
+        (total & (u64::from(PIPE_INTERLEAVE_BYTES) - 1))
+            | (pipe << interleave_bits)
+            | (bank << (interleave_bits + pipe_bits))
+            | ((total >> interleave_bits) << (interleave_bits + pipe_bits + bank_bits))
+    }
+
+    /// Copy `width` x `height` elements of `slices` slices from the tiled `src` into the
+    /// tightly packed row-major `dst` (`width * element_bytes` bytes per row).
+    pub fn detile(
+        &self,
+        src: &[u8],
+        width: u32,
+        height: u32,
+        slices: u32,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        self.copy(width, height, slices, src.len(), dst.len(), |t, l, n| {
+            dst[l..l + n].copy_from_slice(&src[t..t + n])
+        })
+    }
+
+    /// The inverse of [`detile`](Self::detile): write the row-major `src` into the tiled `dst`.
+    /// Bytes of `dst` that belong to padding are left as they are.
+    pub fn tile(
+        &self,
+        src: &[u8],
+        width: u32,
+        height: u32,
+        slices: u32,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        self.copy(width, height, slices, dst.len(), src.len(), |t, l, n| {
+            dst[t..t + n].copy_from_slice(&src[l..l + n])
+        })
+    }
+
+    fn copy(
+        &self,
+        width: u32,
+        height: u32,
+        slices: u32,
+        tiled_len: usize,
+        linear_len: usize,
+        mut f: impl FnMut(usize, usize, usize),
+    ) -> Result<(), Error> {
+        let s = self.surface;
+        let n = s.element_bytes as usize;
+        if width > s.pitch || height > s.height {
+            return Err(Error::OutOfBounds);
+        }
+        let need_linear = width as usize * height as usize * slices as usize * n;
+        if (tiled_len as u64) < self.size_bytes(slices) || linear_len < need_linear {
+            return Err(Error::OutOfBounds);
+        }
+        let mut l = 0;
+        for z in 0..slices {
+            for y in 0..height {
+                for x in 0..width {
+                    f(self.offset(x, y, z) as usize, l, n);
+                    l += n;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `CiLib::HwlComputeMacroModeIndex` for one sample, no fmask, non-PRT.
+fn macro_geometry(
+    tables: &Tables,
+    tm: TileMode,
+    bytes: u32,
+    pipes: u32,
+) -> Result<MacroGeometry, Error> {
+    let tile_bytes_1x = MICRO_TILE_ELEMENTS * bytes;
+    let split = if tm.micro_tile_mode == MicroTileMode::Depth {
+        tm.tile_split
+    } else {
+        // A colour slot's field is a sample-split factor.
+        256u32.max(tm.tile_split * tile_bytes_1x)
+    };
+    let split = split.min(tables.row_size().bytes());
+    let tile_bytes = split.min(tile_bytes_1x).max(64);
+    let index = log2(tile_bytes / 64) as usize;
+    let banks = tables
+        .macro_tile_mode(index)
+        .ok_or(Error::NoMacroRow(index))?;
+    Ok(MacroGeometry {
+        macro_mode_index: index,
+        pipes,
+        pipe_config: tm.pipe_config,
+        banks,
+        tile_split_bytes: split,
+    })
+}
+
+/// `SiLib::ComputePipeFromCoord` for the 8-pipe configurations, no swizzle, thin modes.
+fn pipe_from_coord(cfg: PipeConfig, x: u32, y: u32) -> u32 {
+    let tx = x / MICRO_TILE_DIM;
+    let ty = y / MICRO_TILE_DIM;
+    let bit = |v: u32, n: u32| (v >> n) & 1;
+    let (x3, x4, x5) = (bit(tx, 0), bit(tx, 1), bit(tx, 2));
+    let (y3, y4, y5) = (bit(ty, 0), bit(ty, 1), bit(ty, 2));
+    match cfg {
+        PipeConfig::P8_32x32_16x16 => (x3 ^ y3 ^ x4) | ((x4 ^ y4) << 1) | ((x5 ^ y5) << 2),
+        PipeConfig::P8_32x32_8x16 => (x4 ^ y3 ^ x5) | ((x3 ^ y4) << 1) | ((x5 ^ y5) << 2),
+        // Layout::new refuses a slot whose pipe configuration has no pipe count, so a
+        // MacroGeometry never carries one.
+        PipeConfig::Other(_) => unreachable!("pipe configuration refused in Layout::new"),
+    }
+}
+
+/// `EgBasedLib::ComputeBankFromCoord` for `ADDR_TM_2D_TILED_THIN1`, no swizzle. The P8
+/// configurations get no `HwlPreAdjustBank` (SiLib applies it to P4_32x32 and P8_32x64_32x32).
+fn bank_from_coord(g: MacroGeometry, x: u32, y: u32, slice: u32, split_slice: u32) -> u32 {
+    let b = g.banks;
+    let tx = x / MICRO_TILE_DIM / (b.bank_width * g.pipes);
+    let ty = y / MICRO_TILE_DIM / b.bank_height;
+    let bit = |v: u32, n: u32| (v >> n) & 1;
+    let (x3, x4, x5, x6) = (bit(tx, 0), bit(tx, 1), bit(tx, 2), bit(tx, 3));
+    let (y3, y4, y5, y6) = (bit(ty, 0), bit(ty, 1), bit(ty, 2), bit(ty, 3));
+    let bank = match b.banks {
+        16 => (x3 ^ y6) | ((x4 ^ y5 ^ y6) << 1) | ((x5 ^ y4) << 2) | ((x6 ^ y3) << 3),
+        8 => (x3 ^ y5) | ((x4 ^ y4 ^ y5) << 1) | ((x5 ^ y3) << 2),
+        4 => (x3 ^ y4) | ((x4 ^ y3) << 1),
+        _ => x3 ^ y3,
+    };
+    let slice_rotation = (b.banks / 2 - 1) * slice;
+    let split_rotation = (b.banks / 2 + 1) * split_slice;
+    ((bank ^ slice_rotation) ^ split_rotation) & (b.banks - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::{RowSize, LIVERPOOL_MACROTILE_MODE};
+
+    /// A macro row the table lacks is refused by name (second review, S-1). Liverpool's table has
+    /// every row the formula can select (0..=4), so the path is reached with a cut-down table.
+    #[test]
+    fn a_missing_macro_row_is_an_error() {
+        static ROWS_0_1: [u32; 2] = [LIVERPOOL_MACROTILE_MODE[0], LIVERPOOL_MACROTILE_MODE[1]];
+        let t = Tables::with_macro_rows(RowSize::Kib2, &ROWS_0_1);
+        let s = |bytes| Surface {
+            tile_index: 14,
+            element_bytes: bytes,
+            pitch: 1024,
+            height: 1024,
+        };
+        // 2-byte elements select row 1, which is there.
+        assert_eq!(
+            Layout::new(&t, s(2))
+                .unwrap()
+                .macro_geometry()
+                .unwrap()
+                .macro_mode_index,
+            1
+        );
+        // 4-byte elements select row 2, which is not.
+        assert_eq!(Layout::new(&t, s(4)), Err(Error::NoMacroRow(2)));
+    }
+}

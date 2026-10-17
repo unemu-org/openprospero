@@ -119,6 +119,7 @@ Strategia: S10 (`op-5ry.14`).
 | Sterownik virtio (gość) | `kernel/sys/dev/virtio/opgpu` (moduł `opgpu.ko`, LOCAL_MODULES). Typ urządzenia virtio 6 („ioMemory”): stockowe QEMU przyjmuje tylko typy znane z nazwy (1–13, 16–41, 45; wolne ID kończą się asercją), a 6 nie ma specyfikacji, sterownika FreeBSD ani urządzenia w QEMU. Typ to tunable `hw.opgpu.virtio_id`; zapasowo 10 (opgpu-ping) |
 | Specyfikacja protokołu | `graphics/protocol/SPEC.md` |
 | `opgpu` | `graphics/` (crate'y z unemups4) |
+| Tiling GFX7 | `graphics/tiling` (`opgpu-tiling`): sterowane tablicą `GB_TILE_MODE`/`GB_MACROTILE_MODE` Liverpoola, adresy jak AddrLib (182 powierzchnie sprawdzone bitowo względem AddrLib z Mesa); pitch bierzemy z deskryptora; swizzle potoku/banku, PRT i mipy otwarte (port 1) |
 | Transport vhost-user (host) | `graphics/transport/vhost` (`opgpu-vhost`, Rust, tylko libc); po stronie QEMU urządzenie `vhost-user-test-device-pci` z naszym ID, pamięć gościa `memory-backend-shm,share=on` (S09) |
 | Transport lokalny (bare metal) | `graphics/transport/local` |
 | AGC (M7) | `graphics/agc/` |
