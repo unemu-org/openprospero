@@ -40,6 +40,26 @@ wersjonowania i diagnostyki. Dlatego:
 Wszystko poza tą tabelą wymaga uzasadnienia w rozdziale albo w ADR. Usługi otwarte (M6) dochodzą jako
 procesy zastępujące oryginalne, nie jako nowa warstwa.
 
+## Jakość kodu w repozytorium
+
+Kod powstaje dwiema drogami: jako prototyp w spiku (żeby odpowiedzieć na pytanie) albo jako kod
+docelowy (port z review albo implementacja milestone'u). Prototyp, który zostaje, jest **utwardzany w
+miejscu**, a nie pisany od nowa: przechodzi review linia po linii z logiem znalezisk w `docs/research/`,
+tak samo jak kod przenoszony z unemups4. **Kod prototypowy nie zalicza Definition of Done żadnego
+milestone'u**, dopóki nie przejdzie review.
+
+| Katalog | Stan | Utwardzanie |
+|---|---|---|
+| `graphics/{tiling,pm4,drawstate,surface,gcn}` | docelowy (port ADR-008, dwa review, wyrocznie AddrLib/Mesa/LLVM) | — |
+| `kernel/sys/compat/{orbis,sce}`: sysvec, syscalle, `imgact_sce`, 601, `sce_vm` | prototyp (S17, F3, S07) | review przed DoD M1 |
+| `kernel/sys/compat/sce/sce_dynlib*` | prototyp (S04) | przebudowa i review w M2 (`op-s98.1`) |
+| `kernel/sys/compat/sce/sce_dbg.c` | prototyp (S20) | review razem z M1 |
+| `kernel/sys/dev/virtio/opgpu`, `graphics/transport/vhost` | prototyp (S09, opgpu-ping, robustness) | review przed transportem M5 |
+| `graphics/protocol/SPEC.md` | szkic 0 | wersja 1 przed M5 |
+| `graphics/tools/replay`, `graphics/third_party`, `graphics/tools/link-unemups4.sh` | do usunięcia (S11; zależy od checkoutu unemups4) | usunąć po porcie wykonawcy i backendu |
+| `kernel/conf`, `tools/`, `tests/` (runnery, eksperymenty, diagnostyka) | infrastruktura | review przy pierwszej zmianie, która ich dotyka |
+| `contracts/` | dane docelowe | generator `tools/contracts` (M1) |
+
 ## Rozdziały
 
 | # | Rozdział | Milestone |

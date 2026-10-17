@@ -32,6 +32,16 @@ ma test referencyjny na konsoli. Testy sprawdzają zgodność zachowania, nie po
 | Integracja | Procesy, IPC, usługi, GPU | KVM na Legionie; GPU także Mac |
 | Referencja | Zgodność z konsolą | PS4 11.00 (harness istnieje), PS5 7.00 (S14) |
 
+## Prawda o semantyce shaderów
+
+Źródłem prawdy o semantyce instrukcji GCN jest PS4, nie żaden emulator ani interpreter. Harness
+konsolowy (F1) uruchamia na PS4 małe compute shadery GCN przez GNM: przypadek testowy to kod programu,
+początkowe rejestry i pamięć oraz wynik zapisany z konsoli. Ten sam plik przypadku odtwarza interpreter
+GCN (`graphics/gcn`) i rekompilator GCN → SPIR-V na hoście; oba muszą dać wynik z konsoli. Do czasu
+pomiaru na konsoli oczekiwane wyniki pochodzą z przewodnika ISA Sea Islands i są oznaczone jako
+niepotwierdzone; niejasności przewodnika trafiają na listę pytań do konsoli. Interpreter unemups4 służy
+tylko jako materiał do review.
+
 ## Wiarygodność TCG
 
 Testy ABI w TCG są miarodajne dla SSE4a (`extrq`, `insertq`, `movntss`, `movntsd`) w przypadkach

@@ -118,6 +118,15 @@ never go there. Before adding one, check `bd memories <keyword>` and update inst
 6. When a spike runs past its time box, write down what is known and ask the owner whether to
    extend it, take plan B, or accept the risk in an ADR.
 
+### Code quality states
+
+Every directory is either target code, a spike prototype, or slated for removal; the table is in
+`docs/architecture/README.md` ("Jakość kodu w repozytorium"). Spike prototypes that stay are hardened
+in place, not rewritten: a line-by-line review with a findings log in `docs/research/`, the same
+procedure as for code ported from unemups4. Prototype code never counts towards a milestone's
+Definition of Done until it has passed that review. When you change a directory's state, update the
+table in the same commit.
+
 ### Code ported from unemups4
 
 unemups4 was written with an older model and is not treated as reviewed code (ADR-008). Port it
