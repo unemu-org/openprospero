@@ -2,7 +2,7 @@
 """Build the files tests/orbis/run.py puts into the VM image (IMAGE_EXTRA).
 
 Stdlib only. Produces, under <out>/extra/root/orbis/:
-  syscalls, crash                 Sony-typed test executables (e_type 0xFE10 + PT_SCE_PROCPARAM)
+  syscalls, crash, spin, …        Sony-typed test executables (e_type 0xFE10 + PT_SCE_PROCPARAM)
   exp-loader-<payload>            exp-loader with that payload embedded byte for byte
 and under <out>/payloads/ the payload ELFs with their sha256 (payloads.json).
 
@@ -17,6 +17,7 @@ import json
 import os
 import platform
 import struct
+import shutil
 import subprocess
 import sys
 
@@ -45,6 +46,8 @@ IMAGE_CFLAGS = [
     "-target", "x86_64-unknown-freebsd", "-ffreestanding", "-fno-builtin",
     "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fno-pic", "-fno-pie",
     "-mno-red-zone", "-O2", "-g0", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", IMAGES,
+    # Frame pointers, as Sony's code has them: ustack() walks rbp (S20).
+    "-fno-omit-frame-pointer",
 ]
 
 
@@ -257,12 +260,15 @@ def main():
                           objdir, [f'-DPAYLOAD_PATH="{elf}"'])
         os.replace(exe, os.path.join(dest, os.path.basename(exe)))
 
-    for name in ("syscalls", "crash", "pages", "pages_mprotect"):
+    for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
 
     manifest["dynlib"] = build_dynlib(a.orbsdk, a.out, dest, objdir)
+
+    # The ustack() symboliser (S20) goes along, next to the images it is for.
+    shutil.copy2(os.path.join(REPO, "tools", "diagnostics", "sce-ustack"), os.path.join(dest, "sce-ustack"))
 
     with open(os.path.join(a.out, "payloads.json"), "w") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)

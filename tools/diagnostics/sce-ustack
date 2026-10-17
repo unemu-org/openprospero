@@ -1,0 +1,66 @@
+#!/bin/sh
+#
+# Symbolise ustack() frames of Sony processes (S20, op-5ry.25, chapter 10). Runs in the guest;
+# needs only sh, awk and nm from the base system.
+#
+# libproc cannot see a Sony process's objects (no FreeBSD rtld, modules in anonymous memory), so
+# dtrace prints bare addresses. This filter maps them with the kernel's module table:
+#
+#   dtrace -n 'sce:::dynlib-map { printf("SCEMAP %d %d %s 0x%x 0x%x 0x%x\n", arg0, arg1,
+#       stringof(arg2), arg3, arg4, arg5); }' \
+#     -n 'syscall:orbis::entry /execname == "dynlib_test"/ { ustack(); }' | sce-ustack
+#   ... | sce-ustack -p PID        (a running process: the map comes from kern.sce.dynlib_maps)
+#
+# Frames become module`symbol+0xoff when the object has a symbol table (our test images, orbsdk
+# builds), module`+0xoff otherwise (Sony modules: exports are NIDs only).
+set -eu
+PID=
+[ "${1:-}" = -p ] && PID=$2
+
+{
+	if [ -n "$PID" ]; then
+		sysctl -n kern.sce.dynlib_maps | awk -v pid="$PID" \
+		    '$1 == pid { printf("SCEMAP %s %s %s %s %s %s\n", $1, $2, $7, $3, $4, $5) }'
+	fi
+	cat
+} | awk '
+function hex(s,   i, c, v) {
+	v = 0; s = tolower(s); sub(/^0x/, "", s)
+	for (i = 1; i <= length(s); i++) {
+		c = index("0123456789abcdef", substr(s, i, 1)) - 1
+		if (c < 0) break
+		v = v * 16 + c
+	}
+	return v
+}
+function base(p) { n = split(p, parts, "/"); return parts[n] }
+function loadsyms(path,   cmd, line, f, k) {
+	if (path in loaded) return
+	loaded[path] = 1; nsym[path] = 0
+	cmd = "nm -n --defined-only \"" path "\" 2>/dev/null"
+	while ((cmd | getline line) > 0) {
+		split(line, f, " ")
+		if (f[2] !~ /^[TtWw]$/) continue
+		k = ++nsym[path]; symv[path, k] = hex(f[1]); symn[path, k] = f[3]
+	}
+	close(cmd)
+}
+/^SCEMAP / {
+	n = ++nobj; opath[n] = $4; obase[n] = hex($5); ots[n] = hex($6); ote[n] = hex($7)
+	next
+}
+/^[ \t]*0x[0-9a-fA-F]+[ \t]*$/ {
+	pc = hex($1); hit = 0
+	for (i = nobj; i >= 1; i--)
+		if (pc >= ots[i] && pc < ote[i]) { hit = i; break }
+	if (!hit) { print; next }
+	off = pc - obase[hit]; loadsyms(opath[hit]); best = 0
+	for (k = 1; k <= nsym[opath[hit]]; k++)
+		if (symv[opath[hit], k] <= off) best = k; else break
+	match($0, /^[ \t]*/); ind = substr($0, 1, RLENGTH)
+	if (best) printf("%s%s`%s+0x%x\n", ind, base(opath[hit]), symn[opath[hit], best], off - symv[opath[hit], best])
+	else printf("%s%s`+0x%x\n", ind, base(opath[hit]), off)
+	next
+}
+{ print }
+'

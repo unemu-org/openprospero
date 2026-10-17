@@ -180,6 +180,9 @@ struct sce_obj *sce_dynlib_find_handle(struct sce_proc *sp, int handle);
 int	sce_dynlib_dlsym(struct sce_obj *obj, const char *name, vm_offset_t *addrp);
 void	sce_nid(const char *name, char out[12]);
 
+/* sce_dbg.c: module map for debugging tools (S20). */
+void	sce_dbg_mapped(struct proc *p, struct sce_obj *obj);
+
 int	sce_dynlib_load_path(struct thread *td, struct sce_proc *sp,
 	    const char *path, bool is_exec, struct sce_obj **objp);
 #endif /* _KERNEL */

@@ -552,6 +552,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 
 	obj->handle = is_exec ? SCE_DYNLIB_HANDLE_EXEC : sp->next_handle++;
 	TAILQ_INSERT_TAIL(&sp->objs, obj, link);
+	sce_dbg_mapped(td->td_proc, obj);
 	*objp = obj;
 	obj = NULL;
 	error = 0;

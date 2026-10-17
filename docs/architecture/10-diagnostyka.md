@@ -15,7 +15,8 @@ a nie z własnego podsystemu.
   `SYSTRACE_ABI_HEADER` (ADR-011) i zależności od natywnego modułu `systrace`, bez której pierwszy
   syscall po włączeniu sond kończy się panic (ten sam błąd jest w stockowym `systrace_linux`; S17
   (`op-5ry.21`)).
-- **Własne sondy SDT** w miejscach, których syscall nie pokazuje: ładowanie modułu (dynlib), ioctl
+- **Własne sondy SDT** w miejscach, których syscall nie pokazuje: ładowanie modułu (dynlib,
+  `sce:::dynlib-map`; brakuje jeszcze `dynlib-unmap` na 595), ioctl
   urządzeń Sony, użycie fake SBL, nieznany numer syscalla, nieznany ioctl.
 - **„Nieobsłużone” jest zawsze włączone.** Nieznany syscall, ioctl albo urządzenie daje jedną linię w
   logu kernela z PID-em, nazwą procesu, numerem i adresem wywołania, z limitem częstotliwości.
@@ -41,14 +42,24 @@ a nie z własnego podsystemu.
 | Moduł `systrace_orbis` | `kernel/sys/modules/systrace_orbis`, argumenty generowane z `syscalls.master` |
 | Sonda `orbis:::nosys` i log nieznanych numerów (limit 10/s) | `sys/compat/orbis` |
 | Sondy SDT `sce` | `sys/compat/sce` |
+| Mapa modułów do symbolizacji (`kern.sce.dynlib_maps`) i filtr `sce-ustack` | `sys/compat/sce/sce_dbg.c`, `tools/diagnostics/sce-ustack` |
 | Skrypty D | `tools/diagnostics/*.d` |
 | Konwerter śladu | `tools/diagnostics/trace2atlas` |
 
 ## Ograniczenia
 
-- Narzędzia oparte na libproc (`dtrace -c`/`-p`, `truss`) nie obsługują procesów Sony; sondy działają,
-  gdy dtrace filtruje po `execname` albo `pid`. Wpływ na provider `pid` i `ustack()` jest nieznany
-  (spike `op-5ry.25`).
+- `ustack()`, `profile` i `dtrace -p` działają dla procesów Sony; kernel przechodzi ramki po `rbp`,
+  a kod Sony ma wskaźniki ramek. Symbole dodaje filtr `tools/diagnostics/sce-ustack` na podstawie
+  sondy `sce:::dynlib-map` albo sysctl `kern.sce.dynlib_maps` (moduł, baza, zakres tekstu, ścieżka):
+  wynik `moduł`symbol+offset`, a dla modułów Sony bez `.symtab` `moduł`+offset` (S20 (`op-5ry.25`)).
+- `dtrace -c` wymaga `-x evaltime=exec`: domyślny tryb czeka na zdarzenie rtld FreeBSD, które w
+  procesie Sony nie występuje.
+- Provider `pid` i `truss` nie działają. librtld_db wymaga `AT_BASE` i symboli rtld FreeBSD, a truss
+  ma stałą listę ABI. Naprawa wymagałaby zmiany w `lib/` drzewa FreeBSD (wpis do ADR-011) i mapowania
+  tekstu modułów z pliku; nie robimy tego, dopóki M3+ nie potrzebuje sond `pid` w modułach.
+- Interaktywne debugowanie userspace: gdb przez gdbstub QEMU, z bazami modułów z
+  `kern.sce.dynlib_maps` (`add-symbol-file`). gdb zatrzymuje całą VM i widzi proces tylko wtedy, gdy
+  wykonuje go któryś vCPU; do śledzenia zostaje DTrace.
 
 ## Czego nie robimy
 
