@@ -27,7 +27,13 @@
 		    size_t nbyte
 		);
 	}
-5-72	AUE_NULL	UNIMPL	nosys
+5	AUE_NULL	UNIMPL	nosys
+6	AUE_CLOSE	NOPROTO {
+		int close(
+		    int fd
+		);
+	}
+7-72	AUE_NULL	UNIMPL	nosys
 73	AUE_MUNMAP	STD {
 		int orbis_munmap(
 		    _In_ void *addr,
@@ -59,7 +65,22 @@
 		    size_t newlen
 		);
 	}
-203-476	AUE_NULL	UNIMPL	nosys
+203-361	AUE_NULL	UNIMPL	nosys
+; Event queues (sys/compat/sce/sce_event.c, chapter 06, S03).
+362	AUE_KQUEUE	NOPROTO {
+		int kqueue(void);
+	}
+363	AUE_KEVENT	STD {
+		int orbis_kevent(
+		    int fd,
+		    _In_ const void *changelist,
+		    int nchanges,
+		    _Out_ void *eventlist,
+		    int nevents,
+		    _In_opt_ const struct timespec *timeout
+		);
+	}
+364-476	AUE_NULL	UNIMPL	nosys
 477	AUE_MMAP	STD {
 		void *orbis_mmap(
 		    _In_ void *addr,

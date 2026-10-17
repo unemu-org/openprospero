@@ -260,7 +260,7 @@ def main():
                           objdir, [f'-DPAYLOAD_PATH="{elf}"'])
         os.replace(exe, os.path.join(dest, os.path.basename(exe)))
 
-    for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin"):
+    for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))

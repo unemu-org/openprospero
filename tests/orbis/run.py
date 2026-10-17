@@ -36,7 +36,9 @@ DTRACE = (
     "-n 'orbis:::nosys { printf(\"DT nosys %d %s\\n\", (int)arg0, execname); }' "
     "-n 'sce:::mdbg-out-text { printf(\"DT mdbg %s %s\\n\", execname, stringof(arg1)); }' "
     "-n 'syscall:orbis:dynlib_*:return /execname == \"dynlib_test\"/ "
-    "{ printf(\"DT dynlib %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' &"
+    "{ printf(\"DT dynlib %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' "
+    "-n 'syscall:orbis:orbis_kevent:return /execname == \"events\"/ "
+    "{ printf(\"DT return %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' &"
     " i=0; until grep -q DTRACE-READY /tmp/dt.out 2>/dev/null || [ $i -ge 120 ];"
     " do sleep 1; i=$((i+1)); done; echo dtrace-waited=$i"
 )
@@ -124,6 +126,10 @@ def main():
         r.check("S07 mprotect inside a 16 KiB page covers the whole page", "rc=138" in o
                 and "went through" not in o, o)
 
+        o = r.sh("./events; echo rc=$?")
+        r.check("S03 events: equeue on kqueue, Sony filters translated", "rc=0" in o
+                and "FAIL" not in o, o)
+
         o = r.sh("cd /root/orbis/dynlib && ./dynlib_test; echo rc=$?; cd /root/orbis")
         r.check("S04 dynlib_test: every check passes", "rc=0" in o and "FAIL" not in o, o)
         dyn_out = o
@@ -146,6 +152,7 @@ def main():
             (r"DT dynlib dynlib_process_needed_and_relocate = 0 errno 0", "systrace: 599"),
             (r"DT dynlib dynlib_get_info_ex = 0 errno 0", "systrace: 608"),
             (r"DT dynlib dynlib_dlsym = -1 errno 3", "systrace: 591 ESRCH"),
+            (r"DT return orbis_kevent = 1 errno 0", "systrace: 363 kevent"),
         ]:
             r.check(what, re.search(want, o), "")
 

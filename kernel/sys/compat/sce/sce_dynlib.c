@@ -18,6 +18,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/event.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -67,12 +68,14 @@ sce_proc_get(struct proc *p)
 	sp->next_handle = 1;
 	sp->next_tls_index = 1;
 	sp->static_tls_align = 16;
+	knlist_init_mtx(&sp->events, NULL);
 	PROC_LOCK(p);
 	old = p->p_emuldata;
 	if (old == NULL)
 		p->p_emuldata = sp;
 	PROC_UNLOCK(p);
 	if (old != NULL) {
+		knlist_destroy(&sp->events);
 		sx_destroy(&sp->lock);
 		free(sp, M_SCE_DYNLIB);
 		return (old);
@@ -92,6 +95,9 @@ sce_proc_free(struct proc *p)
 	PROC_UNLOCK(p);
 	if (sp == NULL)
 		return;
+	/* Knotes still on a kqueue are detached and go away with it. */
+	knlist_clear(&sp->events, 0);
+	knlist_destroy(&sp->events);
 	/* The address space goes away with the process or the exec. */
 	while ((obj = TAILQ_FIRST(&sp->objs)) != NULL) {
 		TAILQ_REMOVE(&sp->objs, obj, link);

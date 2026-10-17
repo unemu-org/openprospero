@@ -42,7 +42,7 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 | Runtime GPU z unemups4 (09) | S11 | **Potwierdzone z refaktorem** (2–3 tys. linii w unemups4); trójkąt renderuje się poza emulatorem na MoltenVK | Nowa warstwa wejścia; dekoder i rekompilator z unemups4 zostają | średni |
 | Direct memory na obiektach `vm` (05) | S02 | Semantyka wymaga zmian w `vm` | Nazwany hak w `vm` z ADR | średni |
 | Strona 16 KiB w `sys/compat` (05) | S07 | **Potwierdzone:** adaptery 477, 73, 74, 202 i auxv, bez zmian w `vm` | Nazwany hak w `vm` z ADR | średni |
-| Equeue = kqueue (06) | S03 | Equeue to osobny mechanizm | Własny obiekt zdarzeń w `sys/compat/sce` | średni |
+| Equeue = kqueue (06) | S03 | **Potwierdzone:** kqueue + namedobj; filtry Sony w wolnym slocie −12 bez zmian w drzewie (do potwierdzenia w M3) | Własny obiekt zdarzeń w `sys/compat/sce` albo hak w `kern_event.c` (ADR-011) | średni |
 | Drzewo plików = jail + nullfs (07) | S18 | Kod Sony zależy od zachowań, których nullfs nie daje | Warstwa ścieżek w personality (wzór `kern_alternate_path`) | średni |
 | Spójność pamięci w runtime (09) | S10 | Koszt hashowania i kopii jest za duży | Ochrona zapisu stron eksportowana przez kernel | średni |
 | Loader PS5 jako gałąź `imgact_sce` (14) | S12 | Format PS5 wymaga osobnego loadera | Osobny `imgact_prospero` | średni |

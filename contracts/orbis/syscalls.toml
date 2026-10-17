@@ -29,6 +29,14 @@ status = "implemented"
 test = "tests/orbis/images/syscalls.c"
 
 [[syscall]]
+nr = 6
+name = "close"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.bY-PO6JhzhQ"   # close @0xd950: nr 6; sceKernelDeleteEqueue (0x1ac90) calls it after namedobj_delete (READ, S03)
+class = "freebsd"
+status = "implemented"
+test = "tests/orbis/images/events.c"
+
+[[syscall]]
 nr = 73
 name = "munmap"
 fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.UqDGjXA5yUM"   # munmap @0x9f0: nr 73, kernel_arity 2
@@ -43,6 +51,22 @@ fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.YQOfxL4QfeU"   # 
 class = "adapter"   # FreeBSD rules at 16 KiB pages (S07); round-out MEASURED by orbsdk doc-8 (mprotect +4K..+8K faulted at +8K)
 status = "implemented"
 test = "tests/orbis/images/syscalls.c"
+
+[[syscall]]
+nr = 362
+name = "kqueue"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.nh2IFMgKTv8"   # kqueue @0x1390: nr 362, kernel_arity 0; sceKernelCreateEqueue (D0OdFMjp46I) reaches 362 then 557
+class = "freebsd"
+status = "implemented"
+test = "tests/orbis/images/events.c"
+
+[[syscall]]
+nr = 363
+name = "kevent"
+fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.RW-GEfpnsqg"   # kevent @0x13b0: nr 363, kernel_arity 6; every sceKernel*Event export reaches it (S03)
+class = "adapter"   # 32-byte FreeBSD 11 kevent; Sony filters -13 -14 -20 -23 to our filter in the EVFILT_SENDFILE slot, -15 to EVFILT_TIMER in ns; errno also in fflags (ASSUMED); docs/research/s03-equeue.md
+status = "partial"  # gc/dce do not raise events yet (debug.sce_event_post stands in); -20/-23 never raised
+test = "tests/orbis/images/events.c"
 
 [[syscall]]
 nr = 477

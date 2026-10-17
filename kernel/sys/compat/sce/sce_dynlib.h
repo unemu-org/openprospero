@@ -90,6 +90,7 @@ _Static_assert(__offsetof(struct sce_module_info_ex, ref_count) == 0x1a4, "refs"
 #ifdef _KERNEL
 #include <sys/queue.h>
 #include <sys/_sx.h>
+#include <sys/event.h>
 #include <sys/elf64.h>
 
 struct image_params;
@@ -166,6 +167,7 @@ struct sce_proc {
 	int		next_tls_index;
 	size_t		static_tls_size;	/* bytes below tp, all static blocks */
 	size_t		static_tls_align;
+	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
 };
 
 struct sce_proc	*sce_proc_get(struct proc *p);

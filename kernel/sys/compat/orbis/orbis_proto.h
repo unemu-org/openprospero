@@ -50,6 +50,14 @@ struct orbis_sysctl_args {
 	char new_l_[PADL_(const void *)]; const void * new; char new_r_[PADR_(const void *)];
 	char newlen_l_[PADL_(size_t)]; size_t newlen; char newlen_r_[PADR_(size_t)];
 };
+struct orbis_kevent_args {
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+	char changelist_l_[PADL_(const void *)]; const void * changelist; char changelist_r_[PADR_(const void *)];
+	char nchanges_l_[PADL_(int)]; int nchanges; char nchanges_r_[PADR_(int)];
+	char eventlist_l_[PADL_(void *)]; void * eventlist; char eventlist_r_[PADR_(void *)];
+	char nevents_l_[PADL_(int)]; int nevents; char nevents_r_[PADR_(int)];
+	char timeout_l_[PADL_(const struct timespec *)]; const struct timespec * timeout; char timeout_r_[PADR_(const struct timespec *)];
+};
 struct orbis_mmap_args {
 	char addr_l_[PADL_(void *)]; void * addr; char addr_r_[PADR_(void *)];
 	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
@@ -112,6 +120,7 @@ struct dynlib_get_list2_args {
 int	sys_orbis_munmap(struct thread *, struct orbis_munmap_args *);
 int	sys_orbis_mprotect(struct thread *, struct orbis_mprotect_args *);
 int	sys_orbis_sysctl(struct thread *, struct orbis_sysctl_args *);
+int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
 int	sys_dynlib_dlsym(struct thread *, struct dynlib_dlsym_args *);
 int	sys_dynlib_get_list(struct thread *, struct dynlib_get_list_args *);
@@ -127,6 +136,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_munmap	AUE_MUNMAP
 #define	ORBIS_SYS_AUE_orbis_mprotect	AUE_MPROTECT
 #define	ORBIS_SYS_AUE_orbis_sysctl	AUE_SYSCTL
+#define	ORBIS_SYS_AUE_orbis_kevent	AUE_KEVENT
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
 #define	ORBIS_SYS_AUE_dynlib_dlsym	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_list	AUE_NULL

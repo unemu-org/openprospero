@@ -13,11 +13,24 @@ rozszerzenia pthreads, których oczekuje libkernel.
 - **umtx:** surowy syscall 454 zwraca na konsoli `ENOSYS`, a libkernel używa innej ścieżki
   (orbsdk). Personality udostępnia to, czego używa libkernel, i nic więcej
   (S06 (`op-5ry.10`)).
-- **Kolejki zdarzeń (equeue) to kqueue.** Hipoteza robocza: `sceKernelCreateEqueue` i
-  `sceKernelWaitEqueue` stoją na `kqueue`/`kevent` z dodatkowymi filtrami Sony (zdarzenia GPU, flip,
-  zdarzenia użytkownika). `kevent` (363) jest jednym z najczęściej wołanych syscalli w pomiarach
-  ATL-88. Filtry Sony implementujemy jako `EVFILT_*` personality na mechanizmie `knote` FreeBSD
-  (S03 (`op-5ry.7`)).
+- **Kolejki zdarzeń (equeue) to kqueue** (S03 (`op-5ry.7`), potwierdzone odczytem libkernel 11.00).
+  `sceKernelCreateEqueue` = `kqueue` (362) + `namedobj_create` (557); uchwyt equeue to u64: fd kqueue
+  w dolnych 32 bitach, id obiektu nazwanego w górnych. `DeleteEqueue` = 558 + `close`. Każde Add/Delete/
+  Trigger to jedna zmiana przez `kevent` (363) z 32-bajtowym `kevent` FreeBSD 11 i wartościami `EV_*`
+  FreeBSD; `WaitEqueue` liczy limit w mikrosekundach. **Bez 557/558 equeue nie działa**: libkernel
+  zamyka kqueue, gdy `namedobj_create` zawiedzie.
+- **Filtry Sony:** −11 user (FreeBSD), −7 timer (FreeBSD), −13 display (VideoOut; typ w bitach 63:48
+  identu: 6 flip, 7 vblank), −14 graphics (`sceGnmAddEqEvent`; ident = id zdarzenia), −15 timer
+  wysokiej rozdzielczości, −20 wyjątek GPU, −23 cpumode. Rejestracja idzie wyłącznie przez `kevent`
+  z (filtr, ident), bez ioctl i bez fd urządzenia; sterowniki `gc` i `dce` zgłaszają zdarzenia przez
+  `sce_event_post()`. −13, −14 i −15 kolidują z `EVFILT_EMPTY`, `EVFILT_JAIL` i `EVFILT_JAILDESC`
+  FreeBSD 15, a −20 i −23 leżą poza tabelą filtrów.
+- **Implementacja (prototyp, bez zmian w drzewie FreeBSD):** adapter 363 tłumaczy filtry Sony na jeden
+  wolny slot (−12, `EVFILT_SENDFILE`, nieużywany) i składa filtr w górny bajt identu; filtr i ident
+  wracają z `ext[]` przy odczycie. Decyzja ADR-011 odłożona do utwardzania w M3: zostajemy przy tym
+  slocie, jeśli review i konsola potwierdzą brak kolizji identów (identy z niezerowym górnym bajtem
+  muszą być odrzucane albo udowodnione jako nieużywane), inaczej hak w `kern_event.c` (tabela filtrów
+  per ABI) jako wpis do ADR-011.
 - **Sygnały:** numeracja i układ `ucontext` jak FreeBSD amd64, dopóki pomiar nie pokaże różnicy.
   `sigprocmask` (340) jest w pierwszej dziesiątce wywołań.
 - **TLS i `fsbase`:** `amd64_set_fsbase` przez `sysarch` (165), jak w FreeBSD. Potrzebny od

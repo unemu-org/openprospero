@@ -6,10 +6,13 @@
 
 #define	ORBIS_SYS__exit	1
 #define	ORBIS_SYS_write	4
+#define	ORBIS_SYS_close	6
 #define	ORBIS_SYS_orbis_munmap	73
 #define	ORBIS_SYS_orbis_mprotect	74
 #define	ORBIS_SYS_sysarch	165
 #define	ORBIS_SYS_orbis_sysctl	202
+#define	ORBIS_SYS_kqueue	362
+#define	ORBIS_SYS_orbis_kevent	363
 #define	ORBIS_SYS_orbis_mmap	477
 #define	ORBIS_SYS_dynlib_dlsym	591
 #define	ORBIS_SYS_dynlib_get_list	592

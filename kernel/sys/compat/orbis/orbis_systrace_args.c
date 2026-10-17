@@ -28,6 +28,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* close */
+	case 6: {
+		struct close_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		*n_args = 1;
+		break;
+	}
 	/* orbis_munmap */
 	case 73: {
 		struct orbis_munmap_args *p = params;
@@ -62,6 +69,23 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = (intptr_t)p->oldlenp; /* size_t * */
 		uarg[a++] = (intptr_t)p->new; /* const void * */
 		uarg[a++] = p->newlen; /* size_t */
+		*n_args = 6;
+		break;
+	}
+	/* kqueue */
+	case 362: {
+		*n_args = 0;
+		break;
+	}
+	/* orbis_kevent */
+	case 363: {
+		struct orbis_kevent_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->changelist; /* const void * */
+		iarg[a++] = p->nchanges; /* int */
+		uarg[a++] = (intptr_t)p->eventlist; /* void * */
+		iarg[a++] = p->nevents; /* int */
+		uarg[a++] = (intptr_t)p->timeout; /* const struct timespec * */
 		*n_args = 6;
 		break;
 	}
@@ -204,6 +228,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* close */
+	case 6:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_munmap */
 	case 73:
 		switch (ndx) {
@@ -266,6 +300,34 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 5:
 			p = "size_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* kqueue */
+	case 362:
+		break;
+	/* orbis_kevent */
+	case 363:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const void *";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "userland void *";
+			break;
+		case 4:
+			p = "int";
+			break;
+		case 5:
+			p = "userland const struct timespec *";
 			break;
 		default:
 			break;
@@ -467,6 +529,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "ssize_t";
 		break;
+	/* close */
+	case 6:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_munmap */
 	case 73:
 		if (ndx == 0 || ndx == 1)
@@ -484,6 +551,13 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_sysctl */
 	case 202:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* kqueue */
+	case 362:
+	/* orbis_kevent */
+	case 363:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
