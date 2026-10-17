@@ -15,6 +15,19 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   zwraca `ENOSYS`, a działa tylko eksport libkernel (orbsdk `abi/orbis_abi.h`). Każdy numer ma w
   `contracts/` stan: *FreeBSD-identyczny* (potwierdzony pomiarem), *adapter* albo *własny Sony*.
   ABI-146 z ps4-abi pokazało, że 127 cienkich wrapperów używa numerów wspólnych dla FreeBSD 9 i 11.
+- **Klasyfikacja 369 numerów PS4 11.00 (S06 (`op-5ry.10`), tabela w
+  `docs/research/s06-syscalls-orbis.md`):** 215 `freebsd`, 10 `adapter`, 139 `sony`, 5 nierozstrzygniętych
+  (454 `_umtx_op` oraz 417, 421–423, gdzie nie wiadomo, który układ `mcontext_t` wypełnia Sony).
+  Dwie grupy numerów, które Sony użyło inaczej niż FreeBSD i które **nigdy** nie mogą trafić do
+  natywnych `sys_*`: stare sloty COMPAT 4.3BSD (99, 101, 102, 113, 114, 125 — sieć Sony; 141
+  `kqueueex`) i cały zakres od 532 w górę (FreeBSD 10/11 dał 532–550 innym wywołaniom, a `stable/15`
+  używa dużej części od 551, np. 591 `setcred`, 601 `pdwait`).
+- **Identyfikatory zegarów:** 232, 234, 235 to adaptery, bo Sony używa id ≥ 15 (np. `WaitEqueue`
+  mierzy czas zegarem 15), a w `stable/15` id 15 to `CLOCK_PROCESS_CPUTIME_ID`. Znaczenie id Sony
+  rozstrzyga eksperyment `s06_edge`.
+- **Polityka wywołań uprzywilejowanych:** procesy Sony nie dostają `kld*`, `mount`, `reboot`,
+  `swapon`, `chroot` ani `ktrace` (założenie do potwierdzenia); `fork`, `vfork` i `rfork` muszą
+  obsłużyć dane personality procesu (`p_emuldata`).
 - **Rodowód FreeBSD 9.** Orbis wywodzi się z linii FreeBSD 9 z backportami. Struktury sprzed ino64
   (`stat`, `dirent`, `kevent` 32 B) są identyczne w 9 i 11, więc `COMPAT_FREEBSD11` je pokrywa.
 - **Rozpoznanie ABI przy `exec`:** `e_type` Sony (`ET_SCE_EXEC` 0xFE00, `ET_SCE_EXEC_ASLR` 0xFE10,

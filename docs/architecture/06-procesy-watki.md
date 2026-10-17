@@ -32,6 +32,9 @@ rozszerzenia pthreads, których oczekuje libkernel.
   muszą być odrzucane albo udowodnione jako nieużywane), inaczej hak w `kern_event.c` (tabela filtrów
   per ABI) jako wpis do ADR-011.
 - **Sygnały:** numeracja i układ `ucontext` jak FreeBSD amd64, dopóki pomiar nie pokaże różnicy.
+  `mcontext_t` ma 800 B w 9, 11 i 15, ale wolne pola zmieniły znaczenie (11: `mc_flags`,
+  `mc_xfpustate`; 15: `mc_tlsbase`); który układ wypełnia Sony, rozstrzyga eksperyment `s06_umtx_ctx`
+  (S06).
   `sigprocmask` (340) jest w pierwszej dziesiątce wywołań.
 - **TLS i `fsbase`:** `amd64_set_fsbase` przez `sysarch` (165), jak w FreeBSD. Potrzebny od
   pierwszego procesu Sony z TLS, bo TLS ustawia libkernel (rozdział 04, S04).
