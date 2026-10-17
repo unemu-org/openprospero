@@ -10,6 +10,9 @@
 //!   operand code, a literal where none fits or a missing dword is an error.
 //! * [`opcodes`] (generated from AMD's Sea Islands ISA guide) names every GFX7 opcode.
 //! * [`disasm()`] prints an instruction in LLVM's AMDGPU syntax, for debugging.
+//! * [`cfg`](mod@cfg) finds a program's extent, basic blocks and branches, recovers the structured
+//!   region tree (if/else, loops) a structured backend needs, and states which scalar
+//!   branches test a lane mask. Shapes outside the model are named errors.
 //!
 //! Checked against LLVM 21 (every GFX7 encoding `llvm-mc -mcpu=gfx701` produces for a corpus
 //! covering every opcode and operand form; LLVM cannot disassemble GFX7, so the corpus is
@@ -24,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod cfg;
 pub mod decode;
 pub mod disasm;
 pub mod opcodes;

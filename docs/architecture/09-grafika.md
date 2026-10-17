@@ -106,6 +106,16 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   procesu pośredniczącego przed runtime GPU (ADR-010); wracamy do tego, jeśli Linux/KVM zachowa się
   tak samo, a restart runtime będzie potrzebny. Na bare metal transport jest lokalny i problem znika.
 
+## Shadery: interpreter i rekompilator
+
+- **Interpreter nie korzysta z odtwarzania struktury.** Wykonuje `cfg::Program` z licznikiem programu i
+  warunkami całofalowymi, tak jak sprzęt. Drzewo regionów (`structurize`) i obniżanie EXEC per
+  wywołanie należą tylko do rekompilatora GCN → SPIR-V. Dzięki temu test różnicowy interpreter /
+  rekompilator łapie też błędy strukturyzacji (port 6: interpreter unemups4 chodził po drzewie regionów
+  i liczył VCCZ jako VCC & EXEC, co jest niezgodne z przewodnikiem ISA).
+- **Wywołania zostają terminatorem `Call`:** interpreter wykonuje osobny program wywoływany, a
+  rekompilator go wkleja albo emituje funkcję SPIR-V.
+
 ## Spójność pamięci
 
 PS4 ma wspólną pamięć CPU i GPU: gra pisze dane CPU i czyta wyniki GPU bez kopiowania. `opgpu` musi
@@ -127,6 +137,7 @@ Strategia: S10 (`op-5ry.14`).
 | Stan rysowania | `graphics/drawstate` (`opgpu-drawstate`): typowany `DrawState` z rejestrów cieni i pakietu rysowania, niezależny od backendu; katalog 1 330 rejestrów generowany z Mesa `gfx7.json` (nota AMD/MIT); brakujący rejestr trafia na jawną listę `missing`, nigdy nie dostaje cichej wartości domyślnej; mapowanie na formaty i topologie hosta należy do backendu (port 3) |
 | Powierzchnie | `graphics/surface` (`opgpu-surface`): CB/DB/T# → zakres VA, format sprzętowy (bez mapowania na host), `Layout` z `opgpu-tiling` na każdy poziom mip; mipy i przejście 2D→1D jak AddrLib; niezerowy swizzle bazy, MSAA i nieobsługiwane tryby są odrzucane z nazwanym powodem (port 4) |
 | Dekoder GCN (GFX7) | `graphics/gcn` (`opgpu-gcn`): wszystkie 17 kodowań, 1 189 opcode'ów z przewodnika ISA Sea Islands z erratami potwierdzonymi przez LLVM i ACO; nazwany błąd zamiast „nieznanej instrukcji”; wyrocznia: 20 724 kodowań z `llvm-mc -mcpu=gfx701` (LLVM nie deasembluje GFX7, więc korpus powstaje przez asemblację); interpreter i GCN → SPIR-V to kolejne fragmenty (port 5) |
+| Przepływ sterowania GCN | `graphics/gcn::cfg`: zasięg programu z przejścia od offsetu 0 (GNM podaje adres, nie długość), warunki `s_cbranch_*` całofalowe jak w przewodniku ISA (VCCZ = VCC == 0), wywołanie fetch shadera jako terminator `Call` bez sklejania strumieni, drzewo regionów dla SPIR-V; każdy nieobsługiwany kształt to nazwany błąd (port 6) |
 | Transport vhost-user (host) | `graphics/transport/vhost` (`opgpu-vhost`, Rust, tylko libc); po stronie QEMU urządzenie `vhost-user-test-device-pci` z naszym ID, pamięć gościa `memory-backend-shm,share=on` (S09) |
 | Transport lokalny (bare metal) | `graphics/transport/local` |
 | AGC (M7) | `graphics/agc/` |
