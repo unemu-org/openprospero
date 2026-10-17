@@ -13,6 +13,9 @@
 //! * [`cfg`](mod@cfg) finds a program's extent, basic blocks and branches, recovers the structured
 //!   region tree (if/else, loops) a structured backend needs, and states which scalar
 //!   branches test a lane mask. Shapes outside the model are named errors.
+//! * [`interp`] runs a program on one 64-lane wave, walking the CFG with whole-wave branch
+//!   conditions; memory through a trait, images through a texture-unit trait; every
+//!   opcode or form it does not implement is a named error.
 //!
 //! Checked against LLVM 21 (every GFX7 encoding `llvm-mc -mcpu=gfx701` produces for a corpus
 //! covering every opcode and operand form; LLVM cannot disassemble GFX7, so the corpus is
@@ -30,6 +33,7 @@
 pub mod cfg;
 pub mod decode;
 pub mod disasm;
+pub mod interp;
 pub mod opcodes;
 pub mod operand;
 

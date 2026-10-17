@@ -1,0 +1,915 @@
+// Copyright (c) 2026 Mikołaj Mikołajczyk
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! Memory: SMRD (guide chapter 7, 12-44 to 12-48), MUBUF and MTBUF (8.1, 12-149 to 12-153),
+//! DS (10.3, 3.6.1, 12-142 to 12-148), MIMG (8.2, through [`super::Images`]) and FLAT (not
+//! modelled: the flat apertures are not part of the wave state).
+
+use super::fp;
+use super::{unimplemented, unsupported, Exec, ImageRequest, InterpError, MemFault, LANES};
+use crate::decode::{Body, Instruction, SmrdOffset};
+use crate::disasm::mimg_addr_dwords;
+use crate::operand::Operand;
+
+/// A buffer resource (V#), guide table 8.5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VSharp {
+    pub base: u64,
+    pub stride: u32,
+    pub swizzle: bool,
+    pub num_records: u32,
+    pub dst_sel: [u8; 4],
+    pub nfmt: u8,
+    pub dfmt: u8,
+    pub element_size: u32,
+    pub index_stride: u32,
+    pub add_tid: bool,
+    pub kind: u8,
+}
+
+impl VSharp {
+    pub fn of(w: [u32; 4]) -> VSharp {
+        VSharp {
+            base: u64::from(w[0]) | u64::from(w[1] & 0xffff) << 32,
+            stride: w[1] >> 16 & 0x3fff,
+            swizzle: w[1] >> 31 == 1,
+            num_records: w[2],
+            dst_sel: [
+                (w[3] & 7) as u8,
+                (w[3] >> 3 & 7) as u8,
+                (w[3] >> 6 & 7) as u8,
+                (w[3] >> 9 & 7) as u8,
+            ],
+            nfmt: (w[3] >> 12 & 7) as u8,
+            dfmt: (w[3] >> 15 & 0xf) as u8,
+            // "2, 4, 8, or 16 bytes" and "8, 16, 32, or 64" from 2-bit fields: 2 << n and
+            // 8 << n (ASSUMED encodings; the table gives only the values).
+            element_size: 2 << (w[3] >> 19 & 3),
+            index_stride: 8 << (w[3] >> 21 & 3),
+            add_tid: w[3] >> 23 & 1 == 1,
+            kind: (w[3] >> 30) as u8,
+        }
+    }
+}
+
+/// Components of a buffer data format (table 12.11): bit widths, or None for the packed
+/// formats whose component order the guide does not give.
+fn dfmt_bits(dfmt: u8) -> Option<&'static [u32]> {
+    Some(match dfmt {
+        1 => &[8],
+        2 => &[16],
+        3 => &[8, 8],
+        4 => &[32],
+        5 => &[16, 16],
+        10 => &[8, 8, 8, 8],
+        11 => &[32, 32],
+        12 => &[16, 16, 16, 16],
+        13 => &[32, 32, 32],
+        14 => &[32, 32, 32, 32],
+        _ => return None,
+    })
+}
+
+/// A raw component (zero-extended) to its 32-bit register value (8.1.3: floats and normalised
+/// values as floats, integers as integers, 32-bit data unconverted).
+fn to_reg(raw: u32, bits: u32, nfmt: u8) -> Option<u32> {
+    if bits == 32 {
+        return Some(raw);
+    }
+    let max = ((1u64 << bits) - 1) as f32;
+    let sext = ((raw << (32 - bits)) as i32) >> (32 - bits);
+    let smax = ((1u64 << (bits - 1)) - 1) as f32;
+    Some(match nfmt {
+        0 => (raw as f32 / max).to_bits(),
+        // snorm: x / (2^(n-1) - 1), the most negative code clamps to -1 (ASSUMED, DX rule)
+        1 => (sext as f32 / smax).max(-1.0).to_bits(),
+        2 => (raw as f32).to_bits(),
+        3 => (sext as f32).to_bits(),
+        4 => raw,
+        5 => sext as u32,
+        6 => ((2.0 * sext as f32 + 1.0) / max).to_bits(),
+        7 if bits == 16 => fp::f16_to_f32(raw as u16),
+        _ => return None,
+    })
+}
+
+/// A register value to a raw component of `bits` (writable formats: unorm, snorm, uint,
+/// sint, float). Rounding: nearest even, saturating (ASSUMED).
+fn from_reg(v: u32, bits: u32, nfmt: u8) -> Option<u32> {
+    if bits == 32 {
+        return Some(v);
+    }
+    let mask = ((1u64 << bits) - 1) as u32;
+    let f = f32::from_bits(v);
+    let max = mask as f32;
+    let smax = ((1u64 << (bits - 1)) - 1) as f32;
+    Some(match nfmt {
+        0 => {
+            if f.is_nan() {
+                0
+            } else {
+                (f.clamp(0.0, 1.0) * max).round_ties_even() as u32
+            }
+        }
+        1 => {
+            if f.is_nan() {
+                0
+            } else {
+                ((f.clamp(-1.0, 1.0) * smax).round_ties_even() as i32 as u32) & mask
+            }
+        }
+        4 | 5 => v & mask,
+        7 if bits == 16 => u32::from(fp::f32_to_f16(v, false)),
+        _ => return None,
+    })
+}
+
+impl Exec<'_, '_, '_> {
+    fn mread(&mut self, o: usize, va: u64, len: usize) -> Result<Vec<u8>, InterpError> {
+        let mut b = vec![0; len];
+        self.env
+            .memory
+            .read(va, &mut b)
+            .map_err(|MemFault| InterpError::Memory { offset: o, va, len })?;
+        Ok(b)
+    }
+
+    fn mwrite(&mut self, o: usize, va: u64, data: &[u8]) -> Result<(), InterpError> {
+        self.env
+            .memory
+            .write(va, data)
+            .map_err(|MemFault| InterpError::Memory {
+                offset: o,
+                va,
+                len: data.len(),
+            })
+    }
+
+    pub(super) fn smrd(&mut self, o: usize, i: &Instruction) -> Result<(), InterpError> {
+        let Body::Smrd {
+            sdst,
+            sbase,
+            offset,
+        } = i.body
+        else {
+            unreachable!()
+        };
+        let name = i.name();
+        if name == "s_memtime" {
+            let t = self.env.memtime;
+            return self.swrite64(o, i, sdst, t);
+        }
+        let n = crate::disasm::widths::mem_data(name) as usize;
+        // IMM: an unsigned dword offset; SGPR: a byte offset; CI literal: dword offset.
+        let off = match offset {
+            SmrdOffset::Imm(k) => u64::from(k) * 4,
+            SmrdOffset::Sgpr(s) => u64::from(self.sread(o, i, s)?),
+            SmrdOffset::Literal(k) => u64::from(k) * 4,
+        };
+        let sb = sbase as usize;
+        let (addr, limit) = if name.starts_with("s_buffer_load") {
+            let v = VSharp::of([
+                self.w.sgpr[sb],
+                self.w.sgpr[sb + 1],
+                self.w.sgpr[sb + 2],
+                self.w.sgpr[sb + 3],
+            ]);
+            // 12-44 gives m_size = (stride == 0) ? 1 : num_records, which cannot be a byte
+            // size; here the buffer is num_records bytes (stride 0) or num_records * stride
+            // bytes, and dwords past it are not loaded (7.4: "the operation is not
+            // performed for any Dwords that are out-of-range"). Open question.
+            let size = if v.stride == 0 {
+                u64::from(v.num_records)
+            } else {
+                u64::from(v.num_records) * u64::from(v.stride)
+            };
+            ((v.base + off) & !3, Some((v.base, size)))
+        } else {
+            let base = u64::from(self.w.sgpr[sb]) | u64::from(self.w.sgpr[sb + 1]) << 32;
+            ((base + off) & !3, None)
+        };
+        let Operand::Sgpr(d) = sdst else {
+            if n == 1 {
+                let b = self.mread(o, addr, 4)?;
+                let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                return self.swrite(o, i, sdst, v);
+            }
+            if n == 2 {
+                let b = self.mread(o, addr, 8)?;
+                let v = u64::from_le_bytes(b.try_into().expect("8 bytes"));
+                return self.swrite64(o, i, sdst, v);
+            }
+            return Err(unsupported(o, i, "SMRD wide load to a special register"));
+        };
+        for k in 0..n {
+            let a = addr + 4 * k as u64;
+            if let Some((base, size)) = limit {
+                if a + 4 > base + size {
+                    continue;
+                }
+            }
+            let b = self.mread(o, a, 4)?;
+            // "If SDST is out-of-range, the instruction is not executed" (7.4).
+            if let Some(r) = self.w.sgpr.get_mut(d as usize + k) {
+                *r = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn buffer(&mut self, o: usize, i: &Instruction) -> Result<(), InterpError> {
+        let Body::Buffer {
+            offset,
+            offen,
+            idxen,
+            glc,
+            addr64,
+            lds,
+            dfmt,
+            nfmt,
+            vaddr,
+            vdata,
+            srsrc,
+            tfe,
+            soffset,
+            ..
+        } = i.body
+        else {
+            unreachable!()
+        };
+        let name = i.name();
+        if addr64 {
+            return Err(unsupported(o, i, "ADDR64 buffer addressing"));
+        }
+        if lds {
+            return Err(unsupported(o, i, "buffer load to LDS"));
+        }
+        if tfe {
+            return Err(unsupported(o, i, "TFE"));
+        }
+        let r = srsrc as usize;
+        let v = VSharp::of([
+            self.w.sgpr[r],
+            self.w.sgpr[r + 1],
+            self.w.sgpr[r + 2],
+            self.w.sgpr[r + 3],
+        ]);
+        if v.kind != 0 {
+            return Err(unsupported(o, i, "resource TYPE is not a buffer"));
+        }
+        let soff = u64::from(self.sread(o, i, soffset)?);
+        // "A resource set to all zeros acts as an unbound texture or buffer (return
+        // 0,0,0,0)"; a resource data format of INVALID also means unbound (8.1.4).
+        let words = [
+            self.w.sgpr[r],
+            self.w.sgpr[r + 1],
+            self.w.sgpr[r + 2],
+            self.w.sgpr[r + 3],
+        ];
+        if words == [0; 4] || v.dfmt == 0 {
+            if !name.contains("store") && !name.starts_with("buffer_wbinvl1") {
+                let n = if name.starts_with("buffer_atomic") {
+                    usize::from(glc)
+                } else {
+                    let tail = name.rsplit('_').next().unwrap_or("");
+                    match tail {
+                        "x" | "dword" | "ubyte" | "sbyte" | "ushort" | "sshort" => 1,
+                        "xy" | "dwordx2" => 2,
+                        "xyz" | "dwordx3" => 3,
+                        "xyzw" | "dwordx4" => 4,
+                        _ => 0,
+                    }
+                };
+                for l in 0..LANES {
+                    if self.w.exec >> l & 1 == 1 {
+                        for k in 0..n {
+                            if let Some(x) = self.w.vgpr.get_mut(usize::from(vdata) + k) {
+                                x[l] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // What the instruction moves: components of (bits, nfmt), whether a store, whether
+        // the format comes with the resource's dst_sel.
+        let typed = name.starts_with("tbuffer");
+        let (comps, store, sel): (Vec<(u32, u8)>, bool, bool) =
+            if typed || name.contains("_format_") {
+                let (df, nf) = if typed {
+                    (dfmt, nfmt)
+                } else {
+                    (v.dfmt, v.nfmt)
+                };
+                let Some(bits) = dfmt_bits(df) else {
+                    return Err(unsupported(o, i, "packed or invalid data format"));
+                };
+                let n = name.rsplit('_').next().map_or(0, str::len);
+                let mut c: Vec<(u32, u8)> = bits.iter().map(|&b| (b, nf)).collect();
+                c.truncate(n.max(1));
+                (c, name.contains("store"), !typed)
+            } else {
+                let (b, n): (u32, usize) = match name
+                    .trim_start_matches("buffer_")
+                    .split_once('_')
+                    .map_or("", |x| x.1)
+                {
+                    "ubyte" | "byte" => (8, 1),
+                    "sbyte" => (8, 1),
+                    "ushort" | "short" => (16, 1),
+                    "sshort" => (16, 1),
+                    "dword" => (32, 1),
+                    "dwordx2" => (32, 2),
+                    "dwordx3" => (32, 3),
+                    "dwordx4" => (32, 4),
+                    _ if name.starts_with("buffer_atomic_") => return self.atomic(o, i, &v, soff),
+                    _ => return Err(unimplemented(o, i, "MUBUF opcode")),
+                };
+                let nf = if name.contains("sbyte") || name.contains("sshort") {
+                    5
+                } else {
+                    4
+                };
+                (vec![(b, nf); n], name.contains("store"), false)
+            };
+        let elem: u32 = comps.iter().map(|c| c.0 / 8).sum();
+        let format = typed || name.contains("_format_");
+        for l in 0..LANES {
+            if self.w.exec >> l & 1 == 0 {
+                continue;
+            }
+            let vg = |k: u8| {
+                self.w
+                    .vgpr
+                    .get(usize::from(vaddr) + usize::from(k))
+                    .map_or(0, |r| r[l])
+            };
+            let index =
+                (if idxen { vg(0) } else { 0 }).wrapping_add(if v.add_tid { l as u32 } else { 0 });
+            let voff = if offen { vg(u8::from(idxen)) } else { 0 };
+            let off = voff.wrapping_add(u32::from(offset));
+            // Format accesses are range-checked as a whole, dword ones per component.
+            let mut regs = [0u32; 4];
+            let mut byte = 0u32;
+            for (k, &(bits, nf)) in comps.iter().enumerate() {
+                let coff = if format { off } else { off + byte };
+                let in_range = self.in_range(
+                    &v,
+                    index,
+                    coff,
+                    soff,
+                    idxen,
+                    if format { elem } else { bits / 8 },
+                );
+                let bo = self.buffer_offset(&v, index, off + byte);
+                let va = v.base + soff + u64::from(bo);
+                let va = if bits >= 32 { va & !3 } else { va };
+                let nbytes = (bits / 8) as usize;
+                if store {
+                    let src = self.w.vgpr.get(usize::from(vdata) + k).map_or(0, |r| r[l]);
+                    let Some(raw) = from_reg(src, bits, nf) else {
+                        return Err(unsupported(o, i, "number format not writable"));
+                    };
+                    if in_range {
+                        self.mwrite(o, va, &raw.to_le_bytes()[..nbytes])?;
+                    }
+                } else {
+                    let raw = if in_range {
+                        let b = self.mread(o, va, nbytes)?;
+                        let mut w = [0u8; 4];
+                        w[..nbytes].copy_from_slice(&b);
+                        u32::from_le_bytes(w)
+                    } else {
+                        0
+                    };
+                    regs[k] = if in_range || !format {
+                        to_reg(raw, bits, nf)
+                            .ok_or_else(|| unsupported(o, i, "number format not readable"))?
+                    } else {
+                        0
+                    };
+                }
+                byte += bits / 8;
+            }
+            if !store {
+                let n = if format {
+                    name.rsplit('_').next().map_or(1, str::len)
+                } else {
+                    comps.len()
+                };
+                let full = if sel {
+                    // dst_sel: 0 = 0, 1 = 1, 4-7 = R, G, B, A (table 8.5); "1" is 1.0 for
+                    // float and normalised formats, else 1 (ASSUMED).
+                    let one = if matches!(v.nfmt, 4 | 5) {
+                        1
+                    } else {
+                        0x3f80_0000
+                    };
+                    v.dst_sel.map(|s| match s {
+                        0 => 0,
+                        1 => one,
+                        4..=7 => regs[usize::from(s - 4)],
+                        _ => 0,
+                    })
+                } else {
+                    regs
+                };
+                for (k, x) in full.iter().enumerate().take(n) {
+                    if let Some(r) = self.w.vgpr.get_mut(usize::from(vdata) + k) {
+                        r[l] = *x;
+                    }
+                }
+            }
+        }
+        let _ = glc;
+        Ok(())
+    }
+
+    /// Guide 8.1.5.1/8.1.5.2.
+    fn buffer_offset(&self, v: &VSharp, index: u32, offset: u32) -> u32 {
+        if v.swizzle {
+            let (is, es) = (v.index_stride, v.element_size);
+            let (imsb, ilsb) = (index / is, index % is);
+            let (omsb, olsb) = (offset / es, offset % es);
+            (imsb * v.stride + omsb * es) * is + ilsb * es + olsb
+        } else {
+            index.wrapping_mul(v.stride).wrapping_add(offset)
+        }
+    }
+
+    /// Guide 8.1.5.3, for an access of `len` bytes at `offset`. With stride 0 the guide
+    /// tests `buffer_offset >= num_records - sgpr_offset`; the whole access must fit
+    /// (ASSUMED).
+    #[allow(clippy::too_many_arguments)]
+    fn in_range(
+        &self,
+        v: &VSharp,
+        index: u32,
+        offset: u32,
+        soff: u64,
+        idxen: bool,
+        len: u32,
+    ) -> bool {
+        if v.stride == 0 {
+            let bo = u64::from(offset);
+            bo + u64::from(len) <= u64::from(v.num_records).saturating_sub(soff)
+        } else {
+            !(index >= v.num_records || ((idxen || v.add_tid) && offset >= v.stride))
+        }
+    }
+
+    /// 32-bit buffer atomics (12-150): the old value is returned to VDATA when GLC is set.
+    fn atomic(
+        &mut self,
+        o: usize,
+        i: &Instruction,
+        v: &VSharp,
+        soff: u64,
+    ) -> Result<(), InterpError> {
+        let Body::Buffer {
+            offset,
+            offen,
+            idxen,
+            glc,
+            vaddr,
+            vdata,
+            ..
+        } = i.body
+        else {
+            unreachable!()
+        };
+        let op = &i.name()["buffer_atomic_".len()..];
+        if op.ends_with("_x2") || op.starts_with('f') {
+            return Err(unimplemented(o, i, "64-bit or float buffer atomic"));
+        }
+        for l in 0..LANES {
+            if self.w.exec >> l & 1 == 0 {
+                continue;
+            }
+            let vg = |k: u8| {
+                self.w
+                    .vgpr
+                    .get(usize::from(vaddr) + usize::from(k))
+                    .map_or(0, |r| r[l])
+            };
+            let index =
+                (if idxen { vg(0) } else { 0 }).wrapping_add(if v.add_tid { l as u32 } else { 0 });
+            let off = (if offen { vg(u8::from(idxen)) } else { 0 }).wrapping_add(u32::from(offset));
+            let src = self.w.vgpr[usize::from(vdata)][l];
+            let cmp = self.w.vgpr.get(usize::from(vdata) + 1).map_or(0, |r| r[l]);
+            if !self.in_range(v, index, off, soff, idxen, 4) {
+                if glc {
+                    self.w.vgpr[usize::from(vdata)][l] = 0;
+                }
+                continue;
+            }
+            let va = (v.base + soff + u64::from(self.buffer_offset(v, index, off))) & !3;
+            let b = self.mread(o, va, 4)?;
+            let old = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let new = match op {
+                "swap" => src,
+                "cmpswap" => {
+                    if old == cmp {
+                        src
+                    } else {
+                        old
+                    }
+                }
+                "add" => old.wrapping_add(src),
+                "sub" => old.wrapping_sub(src),
+                "smin" => (old as i32).min(src as i32) as u32,
+                "umin" => old.min(src),
+                "smax" => (old as i32).max(src as i32) as u32,
+                "umax" => old.max(src),
+                "and" => old & src,
+                "or" => old | src,
+                "xor" => old ^ src,
+                "inc" => {
+                    if old >= src {
+                        0
+                    } else {
+                        old + 1
+                    }
+                }
+                "dec" => {
+                    if old == 0 || old > src {
+                        src
+                    } else {
+                        old - 1
+                    }
+                }
+                _ => return Err(unimplemented(o, i, "buffer atomic")),
+            };
+            self.mwrite(o, va, &new.to_le_bytes())?;
+            if glc {
+                self.w.vgpr[usize::from(vdata)][l] = old;
+            }
+        }
+        Ok(())
+    }
+
+    /// The LDS limit for DS addresses: `min(lds_size, M0)` (guide 3.6.1).
+    fn lds_limit(&self) -> usize {
+        self.w.lds.len().min(self.w.m0 as usize)
+    }
+
+    fn lds_get(&self, a: u32, n: usize) -> u64 {
+        let a = a as usize;
+        if a.checked_add(n).is_none_or(|e| e > self.lds_limit()) {
+            return 0; // "Reads return the value zero."
+        }
+        let mut w = [0u8; 8];
+        w[..n].copy_from_slice(&self.w.lds[a..a + n]);
+        u64::from_le_bytes(w)
+    }
+
+    fn lds_put(&mut self, a: u32, n: usize, v: u64) {
+        let a = a as usize;
+        if a.checked_add(n).is_none_or(|e| e > self.lds_limit()) {
+            return; // "Writes out-of-range are discarded."
+        }
+        self.w.lds[a..a + n].copy_from_slice(&v.to_le_bytes()[..n]);
+    }
+
+    pub(super) fn ds(&mut self, o: usize, i: &Instruction) -> Result<(), InterpError> {
+        let Body::Ds {
+            offset0,
+            offset1,
+            gds,
+            addr,
+            data0,
+            data1,
+            vdst,
+        } = i.body
+        else {
+            unreachable!()
+        };
+        let name = &i.name()[3..];
+        if name.starts_with("gws_") || matches!(name, "append" | "consume" | "ordered_count") {
+            return Err(unimplemented(o, i, "GDS, GWS and append counters"));
+        }
+        if gds {
+            return Err(unsupported(o, i, "GDS"));
+        }
+        let off16 = u32::from(offset0) | u32::from(offset1) << 8;
+        if name == "swizzle_b32" {
+            return self.swizzle(o, i, off16, data0, vdst);
+        }
+        if name == "nop" {
+            return Ok(());
+        }
+        let rtn = name.contains("_rtn_");
+        let base_op = name.replace("_rtn", "");
+        for l in 0..LANES {
+            if self.w.exec >> l & 1 == 0 {
+                continue;
+            }
+            let g = |r: u8, k: usize| {
+                self.w
+                    .vgpr
+                    .get(usize::from(r) + k)
+                    .map_or(self.w.vgpr[0][l], |x| x[l])
+            };
+            let a = g(addr, 0);
+            let dd0 = [g(data0, 0), g(data0, 1), g(data0, 2), g(data0, 3)];
+            let dd1 = [g(data1, 0), g(data1, 1)];
+            let (d0, d1) = (dd0[0], dd1[0]);
+            let at = a.wrapping_add(off16);
+            let put = |s: &mut Self, k: usize, x: u32| {
+                if let Some(r) = s.w.vgpr.get_mut(usize::from(vdst) + k) {
+                    r[l] = x;
+                }
+            };
+            match base_op.as_str() {
+                "write_b32" => self.lds_put(at, 4, u64::from(d0)),
+                "write_b8" => self.lds_put(at, 1, u64::from(d0)),
+                "write_b16" => self.lds_put(at, 2, u64::from(d0)),
+                "write_b64" => self.lds_put(at, 8, u64::from(d0) | u64::from(dd0[1]) << 32),
+                "write_b96" | "write_b128" => {
+                    let n = if base_op == "write_b96" { 3 } else { 4 };
+                    for (k, d) in dd0.iter().enumerate().take(n) {
+                        self.lds_put(at + 4 * k as u32, 4, u64::from(*d));
+                    }
+                }
+                "write2_b32" | "write2st64_b32" | "write2_b64" | "write2st64_b64" => {
+                    let wide = base_op.ends_with("b64");
+                    let unit =
+                        if wide { 8 } else { 4 } * if base_op.contains("st64") { 64 } else { 1 };
+                    let n = if wide { 8 } else { 4 };
+                    let (v0, v1) = if wide {
+                        (
+                            u64::from(d0) | u64::from(dd0[1]) << 32,
+                            u64::from(d1) | u64::from(dd1[1]) << 32,
+                        )
+                    } else {
+                        (u64::from(d0), u64::from(d1))
+                    };
+                    self.lds_put(a.wrapping_add(u32::from(offset0) * unit), n, v0);
+                    self.lds_put(a.wrapping_add(u32::from(offset1) * unit), n, v1);
+                }
+                "read_b32" => {
+                    let x = self.lds_get(at, 4) as u32;
+                    put(self, 0, x)
+                }
+                "read_u8" => {
+                    let x = self.lds_get(at, 1) as u32;
+                    put(self, 0, x)
+                }
+                "read_i8" => {
+                    let x = self.lds_get(at, 1) as u8 as i8 as i32 as u32;
+                    put(self, 0, x)
+                }
+                "read_u16" => {
+                    let x = self.lds_get(at, 2) as u32;
+                    put(self, 0, x)
+                }
+                "read_i16" => {
+                    let x = self.lds_get(at, 2) as u16 as i16 as i32 as u32;
+                    put(self, 0, x)
+                }
+                "read_b64" => {
+                    let x = self.lds_get(at, 8);
+                    put(self, 0, x as u32);
+                    put(self, 1, (x >> 32) as u32);
+                }
+                "read_b96" | "read_b128" => {
+                    let n = if base_op == "read_b96" { 3 } else { 4 };
+                    for k in 0..n {
+                        let x = self.lds_get(at + 4 * k as u32, 4) as u32;
+                        put(self, k, x);
+                    }
+                }
+                "read2_b32" | "read2st64_b32" | "read2_b64" | "read2st64_b64" => {
+                    let wide = base_op.ends_with("b64");
+                    let unit =
+                        if wide { 8 } else { 4 } * if base_op.contains("st64") { 64 } else { 1 };
+                    let n = if wide { 8 } else { 4 };
+                    let x = self.lds_get(a.wrapping_add(u32::from(offset0) * unit), n);
+                    let y = self.lds_get(a.wrapping_add(u32::from(offset1) * unit), n);
+                    if wide {
+                        put(self, 0, x as u32);
+                        put(self, 1, (x >> 32) as u32);
+                        put(self, 2, y as u32);
+                        put(self, 3, (y >> 32) as u32);
+                    } else {
+                        put(self, 0, x as u32);
+                        put(self, 1, y as u32);
+                    }
+                }
+                "wrxchg2_b32" | "wrxchg2st64_b32" => {
+                    let unit = 4 * if base_op.contains("st64") { 64 } else { 1 };
+                    let (a0, a1) = (
+                        a.wrapping_add(u32::from(offset0) * unit),
+                        a.wrapping_add(u32::from(offset1) * unit),
+                    );
+                    let (x, y) = (self.lds_get(a0, 4) as u32, self.lds_get(a1, 4) as u32);
+                    self.lds_put(a0, 4, u64::from(d0));
+                    self.lds_put(a1, 4, u64::from(d1));
+                    put(self, 0, x);
+                    put(self, 1, y);
+                }
+                op => {
+                    // 32-bit read-modify-write (12-142/12-143).
+                    let old = self.lds_get(at, 4) as u32;
+                    let new = match op {
+                        "add_u32" => old.wrapping_add(d0),
+                        "sub_u32" => old.wrapping_sub(d0),
+                        "rsub_u32" => d0.wrapping_sub(old),
+                        "inc_u32" => {
+                            if old >= d0 {
+                                0
+                            } else {
+                                old + 1
+                            }
+                        }
+                        "dec_u32" => {
+                            if old == 0 || old > d0 {
+                                d0
+                            } else {
+                                old - 1
+                            }
+                        }
+                        "min_i32" => (old as i32).min(d0 as i32) as u32,
+                        "max_i32" => (old as i32).max(d0 as i32) as u32,
+                        "min_u32" => old.min(d0),
+                        "max_u32" => old.max(d0),
+                        "and_b32" => old & d0,
+                        "or_b32" => old | d0,
+                        "xor_b32" => old ^ d0,
+                        "wrxchg_b32" => d0,
+                        "cmpst_b32" => {
+                            if old == d0 {
+                                d1
+                            } else {
+                                old
+                            }
+                        }
+                        "wrap_b32" => {
+                            if old >= d0 {
+                                old - d0
+                            } else {
+                                old.wrapping_add(d1)
+                            }
+                        }
+                        _ => {
+                            return Err(unimplemented(
+                                o,
+                                i,
+                                "DS opcode (64-bit atomics, float ops, mskor, src2, GWS and \
+                                 append/consume are not implemented)",
+                            ))
+                        }
+                    };
+                    self.lds_put(at, 4, u64::from(new));
+                    if rtn {
+                        put(self, 0, old);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `DS_SWIZZLE_B32` (12-144): within each group of 32 lanes; a lane outside EXEC
+    /// contributes 0.
+    fn swizzle(
+        &mut self,
+        _o: usize,
+        _i: &Instruction,
+        off: u32,
+        data0: u8,
+        vdst: u8,
+    ) -> Result<(), InterpError> {
+        let exec = self.w.exec;
+        let input = self.w.vgpr[usize::from(data0)];
+        let mut out = self.w.vgpr[usize::from(vdst)];
+        for half in [0usize, 32] {
+            for i in 0..32 {
+                let j = if off & 0x8000 != 0 {
+                    let q = i & !3;
+                    let sel = (off >> (2 * (i & 3))) & 3;
+                    q + sel as usize
+                } else {
+                    let and = (off & 0x1f) as usize;
+                    let or = (off >> 5 & 0x1f) as usize;
+                    let xor = (off >> 10 & 0x1f) as usize;
+                    ((i & and) | or) ^ xor
+                };
+                let l = half + i;
+                if exec >> l & 1 == 1 {
+                    let src = half + j;
+                    out[l] = if exec >> src & 1 == 1 { input[src] } else { 0 };
+                }
+            }
+        }
+        self.w.vgpr[usize::from(vdst)] = out;
+        Ok(())
+    }
+
+    pub(super) fn flat(&mut self, o: usize, i: &Instruction) -> Result<(), InterpError> {
+        Err(unimplemented(
+            o,
+            i,
+            "FLAT (the flat apertures are not modelled)",
+        ))
+    }
+
+    pub(super) fn mimg(&mut self, o: usize, i: &Instruction) -> Result<(), InterpError> {
+        let Body::Mimg {
+            dmask,
+            unorm,
+            glc,
+            da,
+            r128,
+            tfe,
+            lwe,
+            slc,
+            vaddr,
+            vdata,
+            srsrc,
+            ssamp,
+        } = i.body
+        else {
+            unreachable!()
+        };
+        let name = i.name();
+        if tfe || lwe {
+            return Err(unsupported(o, i, "TFE/LWE"));
+        }
+        let sampling = name.starts_with("image_sample")
+            || name.starts_with("image_gather")
+            || name == "image_get_lod";
+        let store = name.starts_with("image_store");
+        if name.starts_with("image_atomic") {
+            return Err(unimplemented(o, i, "image atomics"));
+        }
+        let r = srsrc as usize;
+        let mut res = [0u32; 8];
+        let n = if r128 { 4 } else { 8 };
+        res[..n].copy_from_slice(&self.w.sgpr[r..r + n]);
+        let sampler = sampling.then(|| {
+            let s = ssamp as usize;
+            [
+                self.w.sgpr[s],
+                self.w.sgpr[s + 1],
+                self.w.sgpr[s + 2],
+                self.w.sgpr[s + 3],
+            ]
+        });
+        let naddr = usize::from(mimg_addr_dwords(name, da));
+        let gather = name.starts_with("image_gather");
+        let comps: Vec<usize> = if gather {
+            (0..4).collect()
+        } else {
+            (0..4).filter(|c| dmask >> c & 1 == 1).collect()
+        };
+        let Some(images) = self.env.images.as_deref_mut() else {
+            return Err(InterpError::Image {
+                offset: o,
+                why: "no texture unit",
+            });
+        };
+        for l in 0..LANES {
+            if self.w.exec >> l & 1 == 0 {
+                continue;
+            }
+            let addr = (0..naddr)
+                .map(|k| self.w.vgpr.get(usize::from(vaddr) + k).map_or(0, |x| x[l]))
+                .collect();
+            let mut data = [0u32; 4];
+            if store {
+                for (k, _) in comps.iter().enumerate() {
+                    data[k] = self.w.vgpr.get(usize::from(vdata) + k).map_or(0, |x| x[l]);
+                }
+            }
+            let req = ImageRequest {
+                offset: o,
+                name,
+                lane: l,
+                addr,
+                data,
+                resource: res,
+                sampler,
+                dmask,
+                unorm,
+                da,
+                glc,
+                slc,
+                tfe,
+                lwe,
+            };
+            let got = images
+                .image(&req)
+                .map_err(|why| InterpError::Image { offset: o, why })?;
+            if !store {
+                for (k, &c) in comps.iter().enumerate() {
+                    if let Some(x) = self.w.vgpr.get_mut(usize::from(vdata) + k) {
+                        x[l] = got[c];
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
