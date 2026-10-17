@@ -74,8 +74,13 @@ S15 wymaga harnessu PS5 tylko w części dynamicznej; część statyczna (z F2) 
 - Zamknięcie spika: zmiana w rozdziale architektury albo ADR, potem `bd close <id> --reason "<co zmieniono>"`.
 - Hipoteza upadła: plan B jako nowy bead z `--deps discovered-from:<id>` i aktualizacja tabeli w tym rozdziale.
 
-- Eksperymenty z F1 i narzędzia F2–F4 zostają w repozytorium jako testy i infrastruktura.
-- Do wyrzucenia jest tylko kod prototypu, który przegrał (np. wariant odrzucony w S04).
+- **Kod spika nie trafia do `main` (decyzja właściciela 2026-10-17, od S02).** Do `main` trafiają
+  tylko: notatka w `docs/research/`, zmiana w rozdziale architektury albo ADR i eksperymenty na
+  konsolę w `tests/experiments/`. Prototyp zostaje na gałęzi `spike/<klucz>` jako materiał do wglądu,
+  a implementację pisze osobne zadanie milestone'u, od początku jako kod docelowy z review.
+- Prototypy zmergowane przed tą decyzją (S08, S17, F3, S04, S07, S03, S09, opgpu, S20) zostają i
+  przechodzą utwardzenie (tabela „Jakość kodu” w README).
+- Fundamenty F1–F4 i infrastruktura testów zostają w repozytorium.
 - Spike ma limit czasu. Po jego przekroczeniu zapisujemy, co wiemy, i decydujemy: przedłużyć, przyjąć
   plan B albo przyjąć ryzyko jawnie w ADR.
 

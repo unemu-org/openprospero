@@ -76,8 +76,9 @@ Mapowanie z `/dev/dce` (READ, sub_580 i 0xae37):
 Podsumowanie ATL-88 przypisuje libSceGnmDriver tylko jeden ioctl (0xc030811e), a libSceVideoOut
 żadnego (MEASURED w podsumowaniu). Obie biblioteki wołają `ioctl` przez PLT, poza zasięgiem
 etapu 1. Poniższe tabele są więc z deasemblacji (READ): stała w `%esi` przed `call ioctl` i
-wrapper, który ją wysyła. Kierunek wynika z kodowania FreeBSD: 0xc0 = IN/OUT, 0x40 = IN,
-0x80 = OUT. Rozmiar to bity 16–28.
+wrapper, który ją wysyła. Kierunek wynika z kodowania FreeBSD (`sys/ioccom.h`): 0xc0 = IN/OUT, 0x40 = OUT
+(`IOC_OUT`, kernel → userspace), 0x80 = IN (`IOC_IN`, userspace → kernel). Korekta z S02; pierwsza wersja
+tej notatki miała kierunki odwrócone. Rozmiar to bity 16–28.
 
 ### 2.1 libSceGnmDriver → `/dev/gc` (grupa 0x81)
 

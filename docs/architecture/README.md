@@ -48,6 +48,10 @@ miejscu**, a nie pisany od nowa: przechodzi review linia po linii z logiem znale
 tak samo jak kod przenoszony z unemups4. **Kod prototypowy nie zalicza Definition of Done żadnego
 milestone'u**, dopóki nie przejdzie review.
 
+Od S02 (decyzja właściciela 2026-10-17) kod spików **nie jest mergowany** do `main`: zostaje na gałęzi
+`spike/<klucz>`, a do `main` idą tylko notatka badawcza, zmiana architektury i eksperymenty na konsolę.
+Tabela niżej opisuje kod zmergowany wcześniej.
+
 | Katalog | Stan | Utwardzanie |
 |---|---|---|
 | `graphics/{tiling,pm4,drawstate,surface,gcn}` | docelowy (port ADR-008, dwa review, wyrocznie AddrLib/Mesa/LLVM) | — |

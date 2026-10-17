@@ -9,12 +9,20 @@ księgowość nałożona na jego obiekty, a nie drugi podsystem pamięci.
 
 ## Decyzje
 
-- **Direct memory to obiekt `vm` z fizycznie ciągłymi stronami** (`OBJT_PHYS` albo podobny), z
-  własną księgowością przydziałów. Rozmiar puli zgodny z konsolą:
-  `sceKernelGetDirectMemorySize` zwraca 0x120000000 (orbsdk doc-8). Granulacja 16 KiB; wyrównanie
-  2 MiB to tylko konwencja SDK (orbsdk `abi/orbis_abi.h`).
-- **Flexible memory to zwykła pamięć anonimowa z limitem.** Limit jest semantyką obserwowalną
-  (około 417 MiB zmierzone przez orbsdk; unemups4 używa 448 MiB, więc wartość wymaga potwierdzenia).
+- **Direct memory to urządzenia `/dev/dmem0..2`, nie rodzina syscalli** (S02 (`op-5ry.6`), odczyt
+  libkernel 11.00, prototyp na gałęzi `spike/s02`). libkernel przy pierwszym użyciu woła 586 (wybór
+  kontenera), otwiera trzy urządzenia i czyta rozmiar puli ioctlem 0x4008800a; jeśli coś zawiedzie,
+  proces kończy się. Przydział, zwolnienie, typ, dostępny rozmiar i zapytanie to ioctl na `/dev/dmem`
+  (tabela w `docs/research/s02-direct-memory.md`); mapowanie to `mmap` (477) na deskryptorze
+  urządzenia z offsetem w puli jako „adresem fizycznym” i `MAP_SHARED | MAP_ALIGNED`. Walidację
+  (wyrównanie 16 KiB, dozwolone bity, kod 0x80020016) robi już userspace.
+- **Pula nie wymaga fizycznie ciągłych stron:** jeden obiekt `OBJT_PHYS` na typ pamięci (typ wyznacza
+  tryb cache), księgowość przydziałów co 16 KiB, adres „fizyczny” to offset w puli. Rozmiar puli jak na
+  konsoli: 0x120000000 (orbsdk doc-8); wyrównanie 2 MiB to tylko konwencja SDK. Bez haka w `vm` (S02).
+- **Flexible memory to zwykła pamięć anonimowa z limitem.** `MapFlexibleMemory` to anonimowy `mmap`
+  bez `MAP_SHARED` i `MAP_PRIVATE`, a zwolnienie to `madvise(MADV_FREE)`, nie `munmap`. Budżet Sony
+  czyta z sysctl `vm.budgets.mlock_total`/`mlock_avail`. Wartość: 448 MiB (założenie z unemups4,
+  zgodne z pomiarem orbsdk: 439 MiB wolnego na starcie); pomiar na konsoli: eksperyment `s02_budget`.
 - **Strona 16 KiB jest kontraktem personality, nie zmianą `PAGE_SIZE` (S07 (`op-5ry.11`)).**
   Kernel zostaje przy 4 KiB, a `vm` ma wszystko, czego trzeba (`MAP_ALIGNED`, `kern_mmap`,
   `kern_munmap`, `kern_mprotect`). Adaptery 477, 73 i 74 stosują reguły FreeBSD przy stronie
@@ -24,11 +32,11 @@ księgowość nałożona na jego obiekty, a nie drugi podsystem pamięci.
   16 KiB i nie zwraca błędu. `hw.pagesize` = 16384 przez adapter `__sysctl` (202), bo `getpagesize`
   to kod libkernel czytający ten sysctl; `AT_PAGESZ` = 16384 i `AT_PAGESIZES` zaczynające się od
   16384 w auxv. Kod: `sys/compat/sce/sce_vm.c`, około 125 linii.
-- **Bity `mmap` Sony** (flagi 0x80, 0x100, 0x2000, 0x200000, 0x400000; ochrona 0x10 i 0x20;
-  mapowanie anonimowe bez `MAP_SHARED` i `MAP_PRIVATE`) należą do kontraktu pamięci flexible i
-  direct (S02). Adapter je **tłumaczy**, a nie przepuszcza: 0x2000 to u Sony `MAP_SYSTEM`, a we
-  FreeBSD `MAP_GUARD`. Do czasu S02 nieznane bity dają wpis w logu i `EINVAL`; mapowanie anonimowe
-  bez obu flag jest traktowane jak `MAP_PRIVATE`.
+- **Bity `mmap` Sony adapter 477 tłumaczy** (S02): ochrona 0x10/0x20 (GPU) jest zapisywana dla
+  eksportu `MAP`; 0x80 z `MAP_FIXED` to `MAP_EXCL`; 0x100 to rezerwacja zakresu, czyli `MAP_GUARD`;
+  0x2000 (`MAP_SYSTEM`) nie liczy się do budżetu gry; 0x200000 i 0x400000 nie zmieniają mapowania;
+  mapowanie anonimowe bez obu flag to `MAP_PRIVATE`. Uwaga: 0x2000 u Sony to `MAP_SYSTEM`, a we FreeBSD
+  ta wartość to `MAP_GUARD`, więc bitów nie wolno przepuszczać bez tłumaczenia.
 - **Typy pamięci (garlic/onion, WB/WC) i flaga GPU-visible** są atrybutami mapowania. Pomiar mesa-ps4
   używa ochrony `0x33` (CPU_RW | GPU_RW) i typu WB_ONION. W kernelu to atrybuty `pmap` (cache mode)
   plus bit „GPU-visible” w danych personality, eksportowany do runtime GPU (rozdział 09).

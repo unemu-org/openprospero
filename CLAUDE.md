@@ -102,6 +102,14 @@ never go there. Before adding one, check `bd memories <keyword>` and update inst
   known, hypothesis, method, time box, result, done-when, what happens if the hypothesis fails,
   what it feeds.
 
+### Spike code stays on its branch
+
+Since S02, spike code is not merged into `main`. A spike merges only its research note
+(`docs/research/`), the architecture/ADR change and its console experiments (`tests/experiments/`).
+The prototype stays on `spike/<key>` as reference material; the implementation is a separate
+milestone task written as target code with review. Prototypes merged before S02 stay and are hardened
+(see the code-quality table in `docs/architecture/README.md`).
+
 ### Spike workflow
 
 1. Pick work with `bd ready`; claim it with `bd update <id> --claim`.
