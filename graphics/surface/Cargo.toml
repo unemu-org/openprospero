@@ -1,0 +1,14 @@
+[package]
+name = "opgpu-surface"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+description = "GFX7 (Liverpool) surfaces: CB/DB/T# to VA ranges, formats and per-level tiling layouts"
+publish = false
+
+[dependencies]
+opgpu-tiling = { path = "../tiling" }
+opgpu-drawstate = { path = "../drawstate" }
+opgpu-pm4 = { path = "../pm4" }
+
+[workspace]
