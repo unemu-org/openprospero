@@ -24,8 +24,12 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
 ## Decyzje
 
 - **GNM przed AGC.** M5 to GNM dla procesów Orbis (wymaga tylko M3). AGC i GUI PS5 to M7.
-- **Kernel nie interpretuje PM4.** Sterownik `gc` waliduje bufory (czy adresy należą do procesu i są
-  GPU-visible), kolejkuje i przekazuje listę: adres, długość, kolejka. Dekodowanie jest w `opgpu`.
+- **Kernel nie interpretuje treści PM4** (S01, `op-5ry.5`). Submit to ioctl na `/dev/gc` z listą
+  16-bajtowych pakietów `INDIRECT_BUFFER` (0x3F, DCB) i `INDIRECT_BUFFER_CONST` (0x33, CCB), które buduje
+  libSceGnmDriver. Sterownik `gc` dekoduje tylko te pakiety: nagłówek, 40-bitowy adres wyrównany do
+  4 B, rozmiar 1..2^20−1 słów; **maskuje** niezdefiniowane bity (libSceGnmDriver zostawia w nich śmieci
+  ze stosu) i sprawdza, czy zakres leży w mapowaniach procesu czytelnych dla GPU. Treści DCB nigdy nie
+  czyta: EOP, etykietę flipu i pakiety flipu pisze userspace. Dekodowanie jest w `opgpu`.
 - **Jeden protokół, niezależny od transportu.** Szkic 0 jest w `graphics/protocol/SPEC.md` (S11):
   kernel → runtime `HELLO`, `CONTEXT_CREATE`/`DESTROY`, `MAP`/`UNMAP`/`ATTR`/`DIRTY`, `SUBMIT`,
   `FLIP`, `VIDEOOUT_REGISTER`; runtime → kernel `LABEL`, `SUBMIT_DONE`, `FLIP_DONE`, `ERROR`.
@@ -65,7 +69,8 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
 
 ## Ścieżka submitu
 
-1. libSceGnmDriver pisze PM4 i shadery GCN do direct memory. CPU i GPU widzą te same adresy.
+1. libSceGnm (biblioteka gry) pisze PM4 i shadery GCN do direct memory; CPU i GPU widzą te same
+   adresy. libSceGnmDriver buduje z buforów pakiety IB i łata miejsce na flip.
 2. Submit idzie przez ioctl. mesa-ps4 woła `sceGnmSubmitCommandBuffers` bez CCB; łańcuchy
    `IT_INDIRECT_BUFFER` spłaszcza, bo gfx7 nie ma IB3.
 3. Kernel eksportuje mapowania stron GPU-visible z atrybutami (garlic/onion, WB/WC).
@@ -73,8 +78,16 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
    tłumaczy shadery z cache po hashu, zamienia deskryptory T#/V# na zasoby, wykonuje detiling.
 5. `EVENT_WRITE_EOP` staje się fence Vulkana. Po sygnale `opgpu` zapisuje etykietę w pamięci procesu
    i wysyła „fence zakończony”; kernel wyzwala zdarzenie kqueue procesu (rozdział 06).
-6. VideoOut rejestruje bufory i wysyła flip. `opgpu` prezentuje obraz spod tego adresu: okno, plik
-   albo KMS.
+6. Flip połączony z submitem (S01): libSceGnmDriver znajduje w DCB rezerwację `prepareFlip` (NOP
+   0xC03E1000 z magią 0x68750777–81, 64 słowa przed końcem; jest w 600/600 zrzutów Celeste),
+   `sceVideoOutSubmitEopFlip` zgłasza flip na `/dev/dce` i zwraca token, pierwsze 5 słów rezerwacji
+   staje się `WRITE_DATA` 1 do etykiety flipu w obszarze współdzielonym `/dev/dce`, a submit idzie
+   z tokenem. Etykieta flipu żyje w pamięci `/dev/dce`, więc ten obszar musi być w tablicy `MAP`.
+   `opgpu` prezentuje obraz: okno, plik albo KMS.
+7. **Compute omija kernel:** `sceGnmMapComputeQueue` rejestruje kolejkę ioctlem, a `sceGnmDingDong`
+   zapisuje wskaźnik zapisu wprost do 16-KiB strony doorbell zmapowanej z `/dev/gc`, bez syscalla.
+   Strona doorbell musi być współdzielona z runtime; jak runtime zauważa zapis (odpytywanie albo
+   ochrona zapisu strony), rozstrzyga eksperyment z kolejką compute.
 
 ## Transport: fakty z S09
 
@@ -128,7 +141,7 @@ Strategia: S10 (`op-5ry.14`).
 
 | Element | Miejsce |
 |---|---|
-| Sterownik `gc` i VideoOut | `sys/compat/orbis/dev/gc`, `.../videoout` |
+| Sterowniki `gc` i `dce` | `sys/compat/orbis/dev/gc` (submit, kolejki compute, strona doorbell), `sys/compat/orbis/dev/dce` (VideoOut: port, bufory, flip, obszar etykiet współdzielony z procesem); flip z EOP łączy token `dce` z submitem `gc` (S01) |
 | Sterownik virtio (gość) | `kernel/sys/dev/virtio/opgpu` (moduł `opgpu.ko`, LOCAL_MODULES). Typ urządzenia virtio 6 („ioMemory”): stockowe QEMU przyjmuje tylko typy znane z nazwy (1–13, 16–41, 45; wolne ID kończą się asercją), a 6 nie ma specyfikacji, sterownika FreeBSD ani urządzenia w QEMU. Typ to tunable `hw.opgpu.virtio_id`; zapasowo 10 (opgpu-ping) |
 | Specyfikacja protokołu | `graphics/protocol/SPEC.md` |
 | `opgpu` | `graphics/` (crate'y z unemups4) |

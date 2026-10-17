@@ -36,7 +36,7 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 
 | Decyzja (rozdział) | Spike | Jeśli hipoteza upadnie | Plan B | Zasięg |
 |---|---|---|---|---|
-| Kernel nie interpretuje PM4; jeden protokół GPU (09) | S01 | Kernel Sony przetwarza strumień komend albo dokleja do niego dużo własnych pakietów | Sterownik `gc` emuluje tę część; protokół przenosi gotowe pakiety | duży |
+| Kernel nie interpretuje PM4; jeden protokół GPU (09) | S01 | **Potwierdzone z doprecyzowaniem:** kernel dekoduje tylko pakiety IB z ioctla i maskuje ich śmieciowe bity; dochodzi sterownik `dce` i strona doorbell dla compute | Sterownik `gc` emuluje tę część; protokół przenosi gotowe pakiety | duży |
 | Dynlib w kernelu (04) | S04 | **Potwierdzone:** libkernel nie ma kodu relokacji, kernel Sony robi to w 599; prototyp ~1,2 tys. linii | Helper w userspace za tym samym kontraktem syscalli | duży |
 | Init Sony bez PID 1, pod nadzorcą (08) | S15 | Init wymaga PID 1 albo cech, których jail nie daje | Init jako PID 1 w osobnej instancji (VM albo jail z `init` Sony) | duży |
 | Runtime GPU z unemups4 (09) | S11 | **Potwierdzone z refaktorem** (2–3 tys. linii w unemups4); trójkąt renderuje się poza emulatorem na MoltenVK | Nowa warstwa wejścia; dekoder i rekompilator z unemups4 zostają | średni |

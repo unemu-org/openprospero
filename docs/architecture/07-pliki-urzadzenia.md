@@ -20,7 +20,10 @@ tłumaczenia ścieżek w kernelu: drzewo buduje się z mechanizmów FreeBSD.
 - **Urządzenia Sony to `cdev` w `sys/compat/*`.** Każde urządzenie ma osobny plik, zmierzony zestaw
   ioctl i semantykę błędów. Pomiary ATL-88: 31 komend ioctl na PS4 11.00 i 34 na PS5 7.00, w grupach
   `'E'`, `'f'`, `'t'`, 0x80, 0x81, 0x8e, 0xa5 (wspólne) oraz `'H'`, 0xac, 0xae, 0xaf (tylko PS5).
-  Mapowanie grup na urządzenia ustalają spiki S01 i S02.
+  Mapowanie grup na urządzenia ustalają spiki S01 i S02. Znane z S01: `/dev/gc` (GPU, grupa 0x81,
+  strona doorbell), `/dev/dce` (VideoOut, grupa 0x82), `/dev/dmem%d` (direct memory, ioctl 0xc0288001),
+  `/dev/dipsw` (konfiguracja). Etap 1 ATL-88 nie przypisuje ioctl wołanych przez PLT, więc część
+  komend znamy z odczytu bibliotek (READ).
 - **Nieznane urządzenie lub ioctl** daje `ENODEV`/`ENOTTY` oraz wpis diagnostyczny z nazwą ścieżki,
   komendą i rozmiarem argumentu (rozdział 10). Nie ma generycznego stuba zwracającego 0.
 
