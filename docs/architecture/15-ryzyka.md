@@ -53,7 +53,7 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 | Semantyka instrukcji GCN w interpreterze i rekompilatorze (09, 12) | F1 compute na PS4 | Interpreter i rekompilator zgodne ze sobą, ale nie ze sprzętem | Przypadki z konsoli jako jedyne źródło prawdy; do tego czasu wyniki z przewodnika ISA oznaczone jako niepotwierdzone | średni |
 | Testy ABI w TCG są wiarygodne (12, 13) | S19 | **Potwierdzone** poza trybem MXCSR.MM (tylko KVM) | Te testy tylko na KVM | mały |
 | Klasy numerów syscalli (03) | S06, S13 | Więcej numerów ma semantykę Sony | Więcej adapterów; granica się nie zmienia | mały |
-| Lista inicjalizacji (03, 04) | S05 | Dłuższa lista | Więcej pracy w M3; architektura bez zmian | mały |
+| Lista inicjalizacji (03, 04) | S05 | **Potwierdzone w VM:** prawdziwy libkernel 11.00 dochodzi do `main` (30 kroków, 43 numery); otwarta polityka importu bez eksportu | Więcej pracy w M3; architektura bez zmian | mały |
 | Polityki z authinfo (08) | S16 | **Częściowo:** na dysku tylko authid; pełne authinfo wymaga zmiany narzędzia do dumpów (syscall 607) | Polityki z jawnych założeń w `runtime/policies/authinfo.toml` | mały |
 | Harness PS5 (12) | S14 | Brak loadera payloadów na 7.00 | Testy referencyjne PS5 tylko statycznie | mały |
 

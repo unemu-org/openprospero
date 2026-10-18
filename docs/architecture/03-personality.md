@@ -37,6 +37,13 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
 - **Własny aktywator niesie wszystko, co `imgact_elf` daje za darmo:** `sv_coredump` (bo
   `elf64_coredump` zakłada brandinfo ELF) i sloty UNIMPL tablicy jako `SY_THR_STATIC`, żeby
   nieznany numer trafiał do handlera personality, a nie do natywnego `nosys` (S17).
+- **Stos startowy i auxv (S05 (`op-5ry.9`)):** libkernel dostaje w `rdi` adres `argc`, zbiera
+  auxv typów 0–23, ale używa tylko `AT_ENTRY` (0 albo brak to pułapka). Procparam czyta przez 598,
+  nie z auxv. Do wejścia programu skacze z `rdi` = wskaźnik stosu i `rsi` = funkcja sprzątająca.
+- **Sysctl Sony w adapterze 202 (S05):** `{CTL_KERN, KERN_PROC, 35, pid}` to w Sony informacje o
+  aplikacji (0x48 B), a we FreeBSD `KERN_PROC_ENV`; `{CTL_KERN, KERN_PROC, 41}` (4 B) też ma
+  znaczenie Sony. Start woła też po nazwie `kern.proc.ptc`, `vm.ps4dev.trcmem_total` i
+  `machdep.tsc_freq`. Adapter 202 tłumaczy te nazwy i numery, zanim sysctl trafi do FreeBSD.
 - **Typy jako kod generowany.** Każda struktura przekazywana przez ABI ma w nagłówku personality
   `_Static_assert` rozmiaru, wyrównania i offsetów pól. Pierwszy zestaw pochodzi z asercji orbsdk,
   zmierzonych na konsoli.
@@ -70,7 +77,6 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
 ## Niewiadome
 
 - Które numery mają semantykę FreeBSD, a które własną: S06 (`op-5ry.10`).
-- Układ stosu startowego i auxv oczekiwany przez libkernel: S05 (`op-5ry.9`).
 
 ## Źródła
 

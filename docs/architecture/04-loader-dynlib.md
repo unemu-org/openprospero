@@ -57,6 +57,19 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
   `PT_SCE_RELRO` (0x61000010) to RELRO, `PT_SCE_PROCPARAM` (0x61000001) i `PT_SCE_MODULEPARAM`
   (0x61000002) to parametry. Tagi `DT_SCE_*` od 0x61000007 do 0x6100003F; `DT_SCE_PLTREL` i
   `DT_SCE_PLTRELSZ` są zamienione względem kolejności numeracji (orbatlas `atlas-shared/src/sce.rs`).
+- **Start procesu (S05 (`op-5ry.9`), `docs/research/s05-init-libkernel.md`):** prawdziwy libkernel
+  11.00 przechodzi w VM całą inicjalizację (30 kroków, 43 numery syscalli) i woła `main` pustego
+  programu orbsdk. Wymagania wobec loadera, każde było w VM błędem krytycznym:
+  - `exec` ładuje libkernel sam i startuje w jego wejściu, a nie w wejściu pliku wykonywalnego;
+  - 599 przetwarza `DT_NEEDED` wszystkich obiektów załadowanych przy `exec`, także libkernel
+    (libkernel zależy od `libSceLibcInternal`);
+  - import bez eksportu nie przerywa ładowania: `libSceLibcInternal` importuje `fork` i 9 innych
+    symboli, których libkernel nie eksportuje. Prototyp wiąże je z 0; co robi konsola, nie wiadomo
+    (polityka do ustalenia przed M2, osobny bead);
+  - po 599 i `call_preloaded_init` libkernel woła 596, a `libSceSysmodule` dociąga 27 modułów z
+    `/system/common/lib` przez 594;
+  - init libc (`libSceLibcInternal`) to 3 kroki przed `module_start`: preinit (mutex Atexit,
+    `_sceLibcParam` z procparam), 4 konstruktory, potem `module_start`.
 - **Kod:** C w kernelu, licencja BSD. Loader unemups4 (Rust) służy jako specyfikacja wykonywalna i
   wyrocznia różnicowa, nie jako kod do przeniesienia 1:1.
 
@@ -95,7 +108,7 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
 ## Niewiadome
 
 - Podział pracy kernel/libkernel i koszt relokacji w kernelu: S04 (`op-5ry.8`).
-- Co libkernel robi przy starcie i czego oczekuje od kernela: S05 (`op-5ry.9`).
+- Co konsola robi z importem bez eksportu (S05 wiąże z 0): bead z S05.
 - Format modułów PS5: S12 (`op-5ry.16`).
 
 ## Źródła
