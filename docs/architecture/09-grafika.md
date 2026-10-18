@@ -149,16 +149,26 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   - nigdy nie polegamy na `requiredSubgroupSize = 64`.
   Kawałki portu 8a–8f, każdy osobno do review, z wyrocznią `spirv-val` i testem różnicowym z
   interpreterem przez mały runner compute w `ash` bez okna.
-- **Arytmetyka zmiennoprzecinkowa hosta różni się od GCN (port 8a, MEASURED na M5 Pro / MoltenVK
-  1.4.2).** Host spłaszcza denormale f32 (`shaderDenormPreserveFloat32 = false`, bez niezależnych
-  ustawień per typ) i kanonizuje NaN do 0x7fc00000 nawet bez fast math. `NoContraction` jest
-  respektowane. GCN wybiera denormale w rejestrze MODE i zachowuje bity NaN, więc VALU (8b) musi
-  odtwarzać te tryby w shaderze albo odmawiać nazwanym błędem; nigdy nie przyjmuje po cichu zachowania
-  hosta. Szczegóły i koszt rozstrzyga S21 (`op-5ry.53`).
-- **Kompilator Metal przy dużej presji rejestrów (port 8a, MEASURED).** Przy wielu jednocześnie żywych
-  wartościach tworzenie pipeline'u kończy się „Internal compiler error” (zależy od liczby żywych
-  wartości, nie od opcode'u). Rekompilator ogranicza żywotność rejestrów; czy prawdziwe shadery z
-  wieloma VGPR przechodzą, rozstrzyga S21.
+- **Arytmetyka zmiennoprzecinkowa hosta różni się od GCN (port 8a, S21 (`op-5ry.53`),
+  `docs/research/s21-metal-float.md`; MEASURED na M5 Pro / MoltenVK 1.4.2).** Host f32 zawsze spłaszcza
+  denormale na wejściu i wyjściu, kanonizuje NaN, liczy w RTE i daje `0 * −1 = +0`, choć deklaruje
+  zachowanie znaku zera. Ustawienia float-controls i fast math niczego nie zmieniają. f16 zachowuje
+  denormale. **f64 nie ma** (`shaderFloat64 = false`). Polityka VALU (8b):
+  - MODE gier z korpusów (FLOAT_MODE 0xC0, DX10_CLAMP = 1, IEEE = 0, czyli każdy zapis w zrzutach poza
+    64 zapisami CS w LN) liczy natywnie, z poprawką znaku zera (koszt ×1,07);
+  - tryby, w których GCN zachowuje denormale f32, idą przez strażnika i soft float na liczbach
+    całkowitych (bitowo zgodny z CPU; ×1,86 na zwykłych danych, ×10,6 na danych pełnych denormali);
+  - RTZ, IEEE = 1 i operacje f64 to nazwany błąd; soft f64 na `Int64` jest możliwy później;
+  - bity NaN: decyzja właściciela (poprawka ×1,27 albo nazwane odstępstwo).
+  Nigdy nie przyjmujemy po cichu zachowania hosta.
+- **Drabina kompilacji shadera (S21).** Kompilator Metal (backend AGX Apple, nie MoltenVK) wywraca się
+  przy ponad ~135 jednocześnie żywych wartościach 32-bitowych w 5,7–9,4% modułów, deterministycznie, ale
+  nie monotonicznie. Prawdziwe shadery potrzebują do 216 (LN: 128 VGPR + 88 SGPR). Błąd jest widoczny
+  jako `VK_ERROR_INITIALIZATION_FAILED`. Wykonawca buduje shader natywnie; gdy pipeline się nie tworzy,
+  buduje go raz jeszcze z rejestrami w tablicy o indeksie dynamicznym (ratuje 128/128 przypadków, koszt
+  ×3,3–6,0); gdy i to zawiedzie, nazwany błąd. Interpreter (~3 500× wolniejszy) służy tylko diagnostyce.
+  Obejście opiera się na zachowaniu kompilatora, nie na specyfikacji, więc test regresji sprawdza je przy
+  każdej wersji MoltenVK i macOS.
 - **Bufory przez adres, jak na sprzęcie (decyzja właściciela 2026-10-18, O-1 z projektu portu 8).**
   Shader czyta pola V# w czasie wykonania i sam liczy adres, krok, swizzle i kontrolę zakresu, tak jak
   interpreter i sprzęt. Warstwa hosta tłumaczy VA gościa na pamięć przez tablicę `MAP` i
