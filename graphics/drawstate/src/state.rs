@@ -134,7 +134,8 @@ pub struct Shader {
     pub rsrc1: u32,
     /// `PGM_RSRC2`.
     pub rsrc2: u32,
-    /// The `USER_SGPR` user-data words the stage starts with (`RSRC2.USER_SGPR` of them).
+    /// The `USER_SGPR` user-data words the stage starts with (`RSRC2.USER_SGPR` of them, at
+    /// most 16; a larger count is [`Missing::UserData`]).
     pub user_data: Vec<u32>,
 }
 
@@ -718,6 +719,9 @@ pub struct ShaderIo {
     pub col_format: u32,
     /// `SPI_PS_INPUT_CNTL_0..31`; only the first `NUM_INTERP` are required.
     pub ps_input_cntl: [u32; PS_INPUT_SLOTS],
+    /// `VGT_PRIMITIVEID_EN`; required only when the VS launch loads `v2`
+    /// (`SPI_SHADER_PGM_RSRC1_VS.VGPR_COMP_CNT` >= 2), which it selects ([`crate::launch`]).
+    pub primitive_id_en: u32,
 }
 
 impl ShaderIo {
@@ -765,6 +769,14 @@ pub enum Missing {
     Reg(u32),
     /// A packet-set value (`INDEX_TYPE`, `INDEX_BASE`, `NUM_INSTANCES`, `SET_BASE`).
     Packet(&'static str),
+    /// User-data words a stage's `PGM_RSRC2.USER_SGPR` asks for beyond the 16
+    /// `SPI_SHADER_USER_DATA_*` registers: no register holds them.
+    UserData {
+        /// Dword index of the stage's `PGM_RSRC2`.
+        rsrc2: u32,
+        /// `USER_SGPR`.
+        count: u32,
+    },
 }
 
 impl Missing {
@@ -775,6 +787,10 @@ impl Missing {
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("reg {i:#x}")),
             Missing::Packet(p) => format!("{p} (packet)"),
+            Missing::UserData { rsrc2, count } => format!(
+                "{}.USER_SGPR = {count}: user data beyond {USER_DATA_SLOTS} registers",
+                catalog::name(rsrc2).unwrap_or("PGM_RSRC2")
+            ),
         }
     }
 }
@@ -1020,7 +1036,14 @@ pub fn derive(regs: &ShadowRegs, packets: &PacketState, draw: DrawPacket) -> Dra
         let pgm_hi = r.req(sr.pgm_hi);
         let rsrc1 = r.req(sr.rsrc1);
         let rsrc2 = r.req(sr.rsrc2);
-        let n = (f::spi_shader_pgm_rsrc2_vs::USER_SGPR.get(rsrc2) as usize).min(USER_DATA_SLOTS);
+        let count = f::spi_shader_pgm_rsrc2_vs::USER_SGPR.get(rsrc2);
+        if count as usize > USER_DATA_SLOTS {
+            r.missing.push(Missing::UserData {
+                rsrc2: sr.rsrc2,
+                count,
+            });
+        }
+        let n = (count as usize).min(USER_DATA_SLOTS);
         let user_data = (0..n).map(|i| r.req(sr.user_data_0 + i as u32)).collect();
         shaders.push(Shader {
             stage,
@@ -1244,6 +1267,9 @@ pub fn derive(regs: &ShadowRegs, packets: &PacketState, draw: DrawPacket) -> Dra
     for (s, slot) in ps_input_cntl.iter_mut().enumerate() {
         *slot = r.when(ps && s < num_interp, spi_ps_input_cntl(s));
     }
+    let vs_loads_v2 = shaders.iter().any(|s| {
+        s.stage == Stage::Vs && f::spi_shader_pgm_rsrc1_vs::VGPR_COMP_CNT.get(s.rsrc1) >= 2
+    });
     let io = ShaderIo {
         vs_out_config: r.req(reg::SPI_VS_OUT_CONFIG),
         pos_format: r.req(reg::SPI_SHADER_POS_FORMAT),
@@ -1254,6 +1280,7 @@ pub fn derive(regs: &ShadowRegs, packets: &PacketState, draw: DrawPacket) -> Dra
         z_format: r.when(ps, reg::SPI_SHADER_Z_FORMAT),
         col_format: r.when(ps, reg::SPI_SHADER_COL_FORMAT),
         ps_input_cntl,
+        primitive_id_en: r.when(vs_loads_v2, reg::VGT_PRIMITIVEID_EN),
     };
 
     let mut missing = r.missing;

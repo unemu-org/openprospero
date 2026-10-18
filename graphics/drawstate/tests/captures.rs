@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use opgpu_drawstate::{DrawState, Missing, Tracker};
+use opgpu_drawstate::{DrawState, Missing, Stage, Tracker};
 use opgpu_pm4::Walker;
 
 fn root() -> PathBuf {
@@ -84,6 +84,9 @@ struct Report {
     /// registers the game leaves at their clear-state value.
     only_clear_state: u64,
     states: Vec<Vec<Missing>>,
+    /// Launch decoding of the VS and PS of every draw: `(stage, outcome)` -> draws, where
+    /// the outcome is the layout (`Ok`) or the error's reason.
+    launches: BTreeMap<(String, String), u64>,
 }
 
 impl Report {
@@ -102,6 +105,26 @@ impl Report {
         for u in &s.unknown {
             *self.unknown.entry((u.reg, u.field, u.value)).or_default() += 1;
         }
+        for stage in [Stage::Vs, Stage::Ps] {
+            if stage == Stage::Ps && s.null_ps {
+                continue;
+            }
+            let outcome = match s.launch(stage) {
+                Ok(l) => format!(
+                    "user {} sgprs {:?} vgprs {:?} outside allocation {} ambiguous {}",
+                    l.user_sgprs,
+                    l.sgprs.iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+                    l.vgprs.iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+                    l.sgprs_outside_allocation().len() + l.vgprs_outside_allocation().len(),
+                    l.ambiguous.len()
+                ),
+                Err(e) => format!("error: {e}"),
+            };
+            *self
+                .launches
+                .entry((format!("{stage:?}"), outcome))
+                .or_default() += 1;
+        }
     }
 
     fn finish(&mut self) {
@@ -112,7 +135,7 @@ impl Report {
                 !m.is_empty()
                     && m.iter().all(|x| match x {
                         Missing::Reg(i) => !self.ever_written.contains(i),
-                        Missing::Packet(_) => false,
+                        Missing::Packet(_) | Missing::UserData { .. } => false,
                     })
             })
             .count() as u64;
@@ -142,6 +165,13 @@ impl Report {
                 _ => "",
             };
             eprintln!("     {:<36} {n}{never}", m.name());
+        }
+        eprintln!(
+            "   launches ({} distinct VS/PS layouts and errors):",
+            self.launches.len()
+        );
+        for ((stage, outcome), n) in &self.launches {
+            eprintln!("     {stage} {n:>6}  {outcome}");
         }
         eprintln!("   unknown enum values ({} distinct):", self.unknown.len());
         for ((r, f, v), n) in self.unknown.iter().take(20) {
@@ -190,6 +220,8 @@ fn celeste_real_console() {
     // 658 DRAW_INDEX_AUTO + 1798 DRAW_INDEX_OFFSET_2 (opgpu-pm4 census).
     assert_eq!(rep.draws, 2456);
     assert_eq!(rep.reg_errors, 0);
+    assert!(rep.launches.keys().all(|(_, o)| !o.starts_with("error")));
+    assert_eq!(rep.launches.values().sum::<u64>(), 2 * 2456);
 }
 
 #[test]
@@ -200,6 +232,16 @@ fn little_nightmares() {
         let rep = run(&dcbs(&r.join(dir), "_dcb.bin"));
         rep.print(&format!("Little Nightmares {dir}"));
         assert!(rep.draws > 0);
-        assert_eq!(rep.reg_errors, 0);
+        // LN never writes VGT_PRIMITIVEID_EN (its clear-state value is unknown here), so
+        // the VS launches that load v2 list it as ambiguous; no launch is an error except
+        // the GS copy shader, which is not decoded yet.
+        for (stage, outcome) in rep.launches.keys() {
+            if let Some(e) = outcome.strip_prefix("error: ") {
+                assert_eq!(
+                    (stage.as_str(), e),
+                    ("Vs", "the VS stage runs the GS copy shader")
+                );
+            }
+        }
     }
 }

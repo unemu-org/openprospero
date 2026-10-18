@@ -70,6 +70,12 @@ pub mod reg {
     pub const SPI_SHADER_PGM_RSRC1_LS: u32 = 0x2d4a;
     pub const SPI_SHADER_PGM_RSRC2_LS: u32 = 0x2d4b;
     pub const SPI_SHADER_USER_DATA_LS_0: u32 = 0x2d4c;
+    pub const COMPUTE_PGM_RSRC1: u32 = 0x2e12;
+    pub const COMPUTE_PGM_RSRC2: u32 = 0x2e13;
+    pub const COMPUTE_NUM_THREAD_X: u32 = 0x2e07;
+    pub const COMPUTE_NUM_THREAD_Y: u32 = 0x2e08;
+    pub const COMPUTE_NUM_THREAD_Z: u32 = 0x2e09;
+    pub const VGT_PRIMITIVEID_EN: u32 = 0xa2a1;
     pub const VGT_SHADER_STAGES_EN: u32 = 0xa2d5;
     pub const VGT_GS_MODE: u32 = 0xa290;
     pub const VGT_PRIMITIVE_TYPE: u32 = 0xc242;
@@ -2956,6 +2962,68 @@ pub mod fields {
             Field::new("EXCP_EN", 16, 24, Some(crate::regs::enums::excp_en::ALL));
         pub const ALL: &[Field] = &[SCRATCH_EN, USER_SGPR, TRAP_PRESENT, LDS_SIZE, EXCP_EN];
     }
+    pub mod compute_pgm_rsrc1 {
+        use super::Field;
+        pub const VGPRS: Field = Field::new("VGPRS", 0, 5, None);
+        pub const SGPRS: Field = Field::new("SGPRS", 6, 9, None);
+        pub const PRIORITY: Field = Field::new("PRIORITY", 10, 11, None);
+        pub const FLOAT_MODE: Field = Field::new(
+            "FLOAT_MODE",
+            12,
+            19,
+            Some(crate::regs::enums::float_mode::ALL),
+        );
+        pub const PRIV: Field = Field::new("PRIV", 20, 20, None);
+        pub const DX10_CLAMP: Field = Field::new("DX10_CLAMP", 21, 21, None);
+        pub const DEBUG_MODE: Field = Field::new("DEBUG_MODE", 22, 22, None);
+        pub const IEEE_MODE: Field = Field::new("IEEE_MODE", 23, 23, None);
+        pub const BULKY: Field = Field::new("BULKY", 24, 24, None);
+        pub const CDBG_USER: Field = Field::new("CDBG_USER", 25, 25, None);
+        pub const ALL: &[Field] = &[
+            VGPRS, SGPRS, PRIORITY, FLOAT_MODE, PRIV, DX10_CLAMP, DEBUG_MODE, IEEE_MODE, BULKY,
+            CDBG_USER,
+        ];
+    }
+    pub mod compute_pgm_rsrc2 {
+        use super::Field;
+        pub const SCRATCH_EN: Field = Field::new("SCRATCH_EN", 0, 0, None);
+        pub const USER_SGPR: Field = Field::new("USER_SGPR", 1, 5, None);
+        pub const TRAP_PRESENT: Field = Field::new("TRAP_PRESENT", 6, 6, None);
+        pub const TGID_X_EN: Field = Field::new("TGID_X_EN", 7, 7, None);
+        pub const TGID_Y_EN: Field = Field::new("TGID_Y_EN", 8, 8, None);
+        pub const TGID_Z_EN: Field = Field::new("TGID_Z_EN", 9, 9, None);
+        pub const TG_SIZE_EN: Field = Field::new("TG_SIZE_EN", 10, 10, None);
+        pub const TIDIG_COMP_CNT: Field = Field::new("TIDIG_COMP_CNT", 11, 12, None);
+        pub const EXCP_EN_MSB: Field = Field::new("EXCP_EN_MSB", 13, 14, None);
+        pub const LDS_SIZE: Field = Field::new("LDS_SIZE", 15, 23, None);
+        pub const EXCP_EN: Field =
+            Field::new("EXCP_EN", 24, 30, Some(crate::regs::enums::excp_en::ALL));
+        pub const ALL: &[Field] = &[
+            SCRATCH_EN,
+            USER_SGPR,
+            TRAP_PRESENT,
+            TGID_X_EN,
+            TGID_Y_EN,
+            TGID_Z_EN,
+            TG_SIZE_EN,
+            TIDIG_COMP_CNT,
+            EXCP_EN_MSB,
+            LDS_SIZE,
+            EXCP_EN,
+        ];
+    }
+    pub mod compute_num_thread_x {
+        use super::Field;
+        pub const NUM_THREAD_FULL: Field = Field::new("NUM_THREAD_FULL", 0, 15, None);
+        pub const NUM_THREAD_PARTIAL: Field = Field::new("NUM_THREAD_PARTIAL", 16, 31, None);
+        pub const ALL: &[Field] = &[NUM_THREAD_FULL, NUM_THREAD_PARTIAL];
+    }
+    pub mod vgt_primitiveid_en {
+        use super::Field;
+        pub const PRIMITIVEID_EN: Field = Field::new("PRIMITIVEID_EN", 0, 0, None);
+        pub const DISABLE_RESET_ON_EOI: Field = Field::new("DISABLE_RESET_ON_EOI", 1, 1, None);
+        pub const ALL: &[Field] = &[PRIMITIVEID_EN, DISABLE_RESET_ON_EOI];
+    }
     pub mod vgt_shader_stages_en {
         use super::Field;
         pub const LS_EN: Field = Field::new(
@@ -4508,6 +4576,8 @@ pub mod fields {
         );
         pub const ALL: &[Field] = &[BORDER_COLOR_PTR, UPGRADED_DEPTH, BORDER_COLOR_TYPE];
     }
+    pub use compute_num_thread_x as compute_num_thread_y;
+    pub use compute_num_thread_x as compute_num_thread_z;
     pub use pa_sc_cliprect_0_br as pa_sc_window_scissor_br;
     pub use pa_sc_cliprect_0_br as pa_sc_generic_scissor_br;
     pub use pa_sc_cliprect_0_br as pa_sc_vport_scissor_0_br;
@@ -4565,6 +4635,11 @@ pub const FIELDS_BY_INDEX: &[(u32, &[Field])] = &[
     (0x2d49, fields::spi_shader_tba_hi_ps::ALL),
     (0x2d4a, fields::spi_shader_pgm_rsrc1_ls::ALL),
     (0x2d4b, fields::spi_shader_pgm_rsrc2_ls_vs::ALL),
+    (0x2e07, fields::compute_num_thread_x::ALL),
+    (0x2e08, fields::compute_num_thread_x::ALL),
+    (0x2e09, fields::compute_num_thread_x::ALL),
+    (0x2e12, fields::compute_pgm_rsrc1::ALL),
+    (0x2e13, fields::compute_pgm_rsrc2::ALL),
     (0xa000, fields::db_render_control::ALL),
     (0xa002, fields::db_depth_view::ALL),
     (0xa00a, fields::db_stencil_clear::ALL),
@@ -4670,6 +4745,7 @@ pub const FIELDS_BY_INDEX: &[(u32, &[Field])] = &[
     (0xa293, fields::pa_sc_mode_cntl_1::ALL),
     (0xa29b, fields::vgt_gs_out_prim_type::ALL),
     (0xa29f, fields::vgt_dma_index_type::ALL),
+    (0xa2a1, fields::vgt_primitiveid_en::ALL),
     (0xa2a5, fields::vgt_multi_prim_ib_reset_en::ALL),
     (0xa2ab, fields::vgt_esgs_ring_itemsize::ALL),
     (0xa2ac, fields::vgt_esgs_ring_itemsize::ALL),
@@ -4845,6 +4921,42 @@ pub const DECODED_TYPES: &[(&str, &str, u32, &[Field])] = &[
         "SPI_SHADER_PGM_RSRC2_LS_VS",
         0xb52c,
         fields::spi_shader_pgm_rsrc2_ls_vs::ALL,
+    ),
+    (
+        "COMPUTE_PGM_RSRC1",
+        "COMPUTE_PGM_RSRC1",
+        0xb848,
+        fields::compute_pgm_rsrc1::ALL,
+    ),
+    (
+        "COMPUTE_PGM_RSRC2",
+        "COMPUTE_PGM_RSRC2",
+        0xb84c,
+        fields::compute_pgm_rsrc2::ALL,
+    ),
+    (
+        "COMPUTE_NUM_THREAD_X",
+        "COMPUTE_NUM_THREAD_X",
+        0xb81c,
+        fields::compute_num_thread_x::ALL,
+    ),
+    (
+        "COMPUTE_NUM_THREAD_Y",
+        "COMPUTE_NUM_THREAD_X",
+        0xb820,
+        fields::compute_num_thread_x::ALL,
+    ),
+    (
+        "COMPUTE_NUM_THREAD_Z",
+        "COMPUTE_NUM_THREAD_X",
+        0xb824,
+        fields::compute_num_thread_x::ALL,
+    ),
+    (
+        "VGT_PRIMITIVEID_EN",
+        "VGT_PRIMITIVEID_EN",
+        0x28a84,
+        fields::vgt_primitiveid_en::ALL,
     ),
     (
         "VGT_SHADER_STAGES_EN",

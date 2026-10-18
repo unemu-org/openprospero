@@ -11,6 +11,8 @@
 //! * [`Tracker`] feeds PM4 walker items in order and yields a [`DrawState`] per draw.
 //! * [`descriptor`] decodes V#, T# and S# words; memory is read only through
 //!   [`opgpu_pm4::Memory`].
+//! * [`launch`] decodes which registers a wave starts with (user data, workgroup and
+//!   thread ids, pixel inputs) from `PGM_RSRC1/2` and the registers that select them.
 //!
 //! Ported from unemups4 (`crates/gnm/src/pm4/opcodes.rs` register catalog,
 //! `derive.rs`, `state.rs` stage derivation, `vbuf.rs` descriptor decoders) and checked
@@ -27,10 +29,12 @@
 pub mod catalog;
 pub mod descriptor;
 pub mod field;
+pub mod launch;
 pub mod regs;
 pub mod state;
 pub mod track;
 
 pub use field::Field;
+pub use launch::{Launch, LaunchError};
 pub use state::{derive, DrawPacket, DrawState, Missing, PacketState, Stage};
 pub use track::Tracker;

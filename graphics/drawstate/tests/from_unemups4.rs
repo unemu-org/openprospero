@@ -451,3 +451,79 @@ fn reg_name_resolves_scalar_and_indexed_registers() {
         "no guess for an unnamed index"
     );
 }
+
+/// `DrawState::launch` (port 8-0): the launch of the fixture's VS and PS, and the named
+/// errors for a register the launch needs and the stage does not have.
+#[test]
+fn draw_state_launch() {
+    use opgpu_drawstate::launch::{LaunchError, PsInput, SgprInput, VgprInput};
+    let s = draw(&complete());
+    let vs = s.launch(Stage::Vs).unwrap();
+    assert_eq!(vs.vgprs, vec![(0, VgprInput::VertexId)]);
+    let ps = s.launch(Stage::Ps).unwrap();
+    assert_eq!(ps.sgprs, vec![(0, SgprInput::PrimMask)]);
+    assert_eq!(
+        ps.vgpr(VgprInput::Ps {
+            input: PsInput::PerspCenter,
+            component: 1
+        }),
+        Some(1)
+    );
+    assert_eq!(s.launch(Stage::Gs), Err(LaunchError::Inactive(Stage::Gs)));
+
+    // VGPR_COMP_CNT 2 makes v2 depend on VGT_PRIMITIVEID_EN, which the fixture lacks: v2
+    // is ambiguous, the launch still decodes.
+    let mut r = complete();
+    r.write(reg::SPI_SHADER_PGM_RSRC1_VS, [2 << 24]).unwrap();
+    let vs = draw(&r).launch(Stage::Vs).unwrap();
+    assert_eq!(vs.vgpr(VgprInput::PrimitiveIdOrInstanceStep1), Some(2));
+    assert_eq!(vs.ambiguous.len(), 1);
+    assert_eq!(vs.ambiguous[0].missing, reg::VGT_PRIMITIVEID_EN);
+    r.write(reg::VGT_PRIMITIVEID_EN, [1]).unwrap();
+    assert_eq!(
+        draw(&r)
+            .launch(Stage::Vs)
+            .unwrap()
+            .vgpr(VgprInput::PrimitiveId),
+        Some(2)
+    );
+
+    // VS_EN = VS_STAGE_DS: the VS stage runs a domain shader.
+    let mut r = complete();
+    r.write(reg::VGT_SHADER_STAGES_EN, [1 << 6]).unwrap();
+    assert_eq!(draw(&r).launch(Stage::Vs), Err(LaunchError::DomainShader));
+
+    // VS_EN = VS_STAGE_COPY_SHADER (with the GS on): the GS copy shader.
+    let mut r = complete();
+    r.write(reg::VGT_SHADER_STAGES_EN, [2 << 6]).unwrap();
+    assert_eq!(draw(&r).launch(Stage::Vs), Err(LaunchError::CopyShader));
+}
+
+/// `USER_SGPR` above 16 names user data no register holds: listed as `Missing::UserData`,
+/// with the 16 words that exist (port 8-0 review; was a silent clamp).
+#[test]
+fn user_sgpr_beyond_the_user_data_registers() {
+    use opgpu_drawstate::Missing;
+    let mut r = complete();
+    for i in 0..16 {
+        r.write(reg::SPI_SHADER_USER_DATA_VS_0 + i, [i]).unwrap();
+    }
+    r.write(reg::SPI_SHADER_PGM_RSRC2_VS, [20 << 1]).unwrap();
+    let s = draw(&r);
+    assert_eq!(
+        s.missing,
+        vec![Missing::UserData {
+            rsrc2: reg::SPI_SHADER_PGM_RSRC2_VS,
+            count: 20
+        }]
+    );
+    assert!(!s.is_complete());
+    let vs = s.shader(Stage::Vs).unwrap();
+    assert_eq!(vs.user_data, (0..16).collect::<Vec<u32>>());
+    assert_eq!(
+        s.missing[0].name(),
+        "SPI_SHADER_PGM_RSRC2_VS.USER_SGPR = 20: user data beyond 16 registers"
+    );
+    r.write(reg::SPI_SHADER_PGM_RSRC2_VS, [16 << 1]).unwrap();
+    assert!(draw(&r).is_complete());
+}

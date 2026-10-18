@@ -135,5 +135,32 @@ int main(void)
                 S_008F38_XY_MIN_FILTER(V_008F38_SQ_TEX_XY_FILTER_BILINEAR) |
                 S_008F38_MIP_FILTER(V_008F38_SQ_TEX_MIP_FILTER_LINEAR),
              buf);
+   /* si_compute.c / radv_shader.c: a compute program, 12 user SGPRs, workgroup id x and z,
+    * TG_SIZE, scratch, thread ids x/y, 2 KiB of LDS (GFX7 encodes LDS in 512-byte units). */
+   case_line("cs_rsrc1", "COMPUTE_PGM_RSRC1",
+             S_00B848_VGPRS((32 - 1) / 4) | S_00B848_SGPRS((24 - 1) / 8) | S_00B848_DX10_CLAMP(1) |
+                S_00B848_IEEE_MODE(1) | S_00B848_FLOAT_MODE(0xc0),
+             "VGPRS=7 SGPRS=2 DX10_CLAMP=1 IEEE_MODE=1 FLOAT_MODE=c0");
+   case_line("cs_rsrc2", "COMPUTE_PGM_RSRC2",
+             S_00B84C_USER_SGPR(12) | S_00B84C_SCRATCH_EN(1) | S_00B84C_TGID_X_EN(1) |
+                S_00B84C_TGID_Y_EN(0) | S_00B84C_TGID_Z_EN(1) | S_00B84C_TG_SIZE_EN(1) |
+                S_00B84C_TIDIG_COMP_CNT(1) | S_00B84C_LDS_SIZE(2048 / 512),
+             "USER_SGPR=c SCRATCH_EN=1 TGID_X_EN=1 TGID_Y_EN=0 TGID_Z_EN=1 TG_SIZE_EN=1 "
+             "TIDIG_COMP_CNT=1 LDS_SIZE=4");
+   case_line("cs_num_thread_x", "COMPUTE_NUM_THREAD_X", S_00B81C_NUM_THREAD_FULL_GFX6(8),
+             "NUM_THREAD_FULL=8 NUM_THREAD_PARTIAL=0");
+   /* radv_shader.c: a VS that reads the primitive id (VGPR_COMP_CNT 2) and streams out
+    * buffers 0 and 2. */
+   case_line("vs_rsrc1_prim_id", "SPI_SHADER_PGM_RSRC1_VS",
+             S_00B128_VGPRS((8 - 1) / 4) | S_00B128_VGPR_COMP_CNT(2), "VGPRS=1 VGPR_COMP_CNT=2");
+   case_line("vs_rsrc2_so", "SPI_SHADER_PGM_RSRC2_VS",
+             S_00B12C_USER_SGPR(6) | S_00B12C_SO_EN(1) | S_00B12C_SO_BASE0_EN(1) |
+                S_00B12C_SO_BASE2_EN(1) | S_00B12C_SCRATCH_EN(1),
+             "USER_SGPR=6 SO_EN=1 SO_BASE0_EN=1 SO_BASE1_EN=0 SO_BASE2_EN=1 SCRATCH_EN=1");
+   case_line("primitiveid_en", "VGT_PRIMITIVEID_EN", S_028A84_PRIMITIVEID_EN(1), "PRIMITIVEID_EN=1");
+   /* A PS reading linear_center, pos.y and the ancillary word (LLVM sets this ADDR for it). */
+   case_line("ps_input_addr", "SPI_PS_INPUT_ADDR",
+             S_0286D0_LINEAR_CENTER_ENA(1) | S_0286D0_POS_Y_FLOAT_ENA(1) | S_0286D0_ANCILLARY_ENA(1),
+             "LINEAR_CENTER_ENA=1 POS_Y_FLOAT_ENA=1 ANCILLARY_ENA=1 PERSP_CENTER_ENA=0");
    return 0;
 }

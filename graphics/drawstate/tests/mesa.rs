@@ -106,12 +106,12 @@ fn addresses_masks_and_enums_match_amdgfxregs() {
             "SQ_IMG_RSRC_WORD4.PITCH",
         ]
     );
-    assert_eq!(regs, 136);
+    assert_eq!(regs, 142);
     assert!(
         fields > 500 && enums > 600,
         "{fields} fields, {enums} enum values"
     );
-    assert_eq!(cases, 28);
+    assert_eq!(cases, 35);
 }
 
 #[test]
