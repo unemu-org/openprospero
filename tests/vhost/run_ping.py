@@ -94,7 +94,7 @@ def boot(a, ko, poll, out):
             for wait in (0, 1):
                 sh(f"sysctl dev.opgpu.0.wait={wait} >/dev/null; sysctl dev.opgpu.0.ping={a.warmup} >/dev/null")
                 o = sh(f"sysctl dev.opgpu.0.ping={a.n} >/dev/null; sysctl -n dev.opgpu.0.result dev.opgpu.0.intrs")
-                m = re.search(r"n=(\d+) err=(\d+) min=(\d+) median=(\d+) p99=(\d+) max=(\d+) mean=(\d+) ns "
+                m = re.search(r"n=(\d+) err=(\d+) (?:timeouts=\d+ stale=\d+ )?min=(\d+) median=(\d+) p99=(\d+) max=(\d+) mean=(\d+) ns "
                               r"wait=(\w+) event_idx=(\d)", o)
                 row = {"backend": tag, "event_idx": ev, "wait": "poll" if wait else "intr", "raw": o.strip()}
                 if m:

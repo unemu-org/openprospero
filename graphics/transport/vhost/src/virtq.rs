@@ -6,6 +6,10 @@ use std::sync::atomic::{fence, Ordering};
 
 pub const DESC_F_NEXT: u16 = 1;
 pub const DESC_F_WRITE: u16 = 2;
+/// Indirect descriptors (VIRTIO_RING_F_INDIRECT_DESC) are not offered; a chain using one is refused.
+pub const DESC_F_INDIRECT: u16 = 4;
+/// The largest split-ring size (virtio 1.x §2.7: Queue Size is a power of 2, at most 32768).
+pub const MAX_QUEUE: u16 = 32768;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct VringAddr {
@@ -34,11 +38,25 @@ unsafe impl Send for Queue {}
 
 impl Queue {
     pub fn new(ram: &GuestRam, num: u16, addr: VringAddr, base: u16) -> Result<Queue, String> {
+        // The size comes from the guest (through SET_VRING_NUM): 0 would divide by zero in pop()
+        // and push(), a size that is not a power of 2 breaks the wrapping arithmetic of the indices.
+        if num == 0 || num > MAX_QUEUE || !num.is_power_of_two() {
+            return Err(format!("queue size {num} is not a power of 2 in 1..={MAX_QUEUE}"));
+        }
+        // virtio 1.x §2.7: the descriptor table is 16-byte aligned, the available ring 2-byte, the
+        // used ring 4-byte. Every u16/u32/u64 access below relies on it (an unaligned one is UB).
+        if !addr.desc.is_multiple_of(16) || !addr.avail.is_multiple_of(2) || !addr.used.is_multiple_of(4) {
+            return Err(format!("ring addresses {:#x}/{:#x}/{:#x} are not aligned 16/2/4", addr.desc, addr.avail, addr.used));
+        }
         let n = num as u64;
         let desc = ram.uva(addr.desc, 16 * n).ok_or("desc ring not in guest RAM")?;
         // The lengths include used_event / avail_event after the rings (VIRTIO_RING_F_EVENT_IDX).
         let avail = ram.uva(addr.avail, 6 + 2 * n).ok_or("avail ring not in guest RAM")?;
         let used = ram.uva(addr.used, 6 + 8 * n).ok_or("used ring not in guest RAM")?;
+        // The host mapping keeps the alignment only when regions start on aligned addresses.
+        if !(desc as usize).is_multiple_of(16) || !(avail as usize).is_multiple_of(2) || !(used as usize).is_multiple_of(4) {
+            return Err("ring mapping is not aligned in the back end".into());
+        }
         Ok(Queue { num, last_avail: base, used_idx: base, desc, avail, used })
     }
 
@@ -86,7 +104,7 @@ impl Queue {
     }
 
     /// The next available chain: (head index, buffers), or None when the ring is empty.
-    pub fn pop(&mut self, ram: &GuestRam) -> Option<Result<(u16, Vec<Buf>), String>> {
+    pub fn pop(&mut self) -> Option<Result<(u16, Vec<Buf>), String>> {
         if self.last_avail == self.avail_idx() {
             return None;
         }
@@ -106,7 +124,9 @@ impl Queue {
                  u16::from_le(std::ptr::read_volatile(d.add(12) as *const u16)),
                  u16::from_le(std::ptr::read_volatile(d.add(14) as *const u16)))
             };
-            let _ = ram;
+            if flags & DESC_F_INDIRECT != 0 {
+                return Some(Err(format!("descriptor {i} is indirect (not offered)")));
+            }
             bufs.push(Buf { gpa: addr, len, write: flags & DESC_F_WRITE != 0 });
             if flags & DESC_F_NEXT == 0 {
                 return Some(Ok((head, bufs)));
@@ -127,5 +147,80 @@ impl Queue {
         fence(Ordering::Release);
         unsafe { std::ptr::write_volatile(self.used.add(2) as *mut u16, self.used_idx.to_le()) };
         fence(Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ring memory in one buffer: desc at 0, avail at 0x1000, used at 0x2000.
+    #[repr(align(16))]
+    struct Mem([u8; 0x4000]);
+
+    fn ring() -> (Box<Mem>, GuestRam, VringAddr) {
+        let mut buf = Box::new(Mem([0u8; 0x4000]));
+        let mut ram = GuestRam::default();
+        ram.add_raw(0, 0x10_0000, buf.0.as_mut_ptr(), 0x4000);
+        (buf, ram, VringAddr { desc: 0x10_0000, avail: 0x10_1000, used: 0x10_2000 })
+    }
+
+    fn put_desc(buf: &mut [u8], i: usize, addr: u64, len: u32, flags: u16, next: u16) {
+        let o = 16 * i;
+        buf[o..o + 8].copy_from_slice(&addr.to_le_bytes());
+        buf[o + 8..o + 12].copy_from_slice(&len.to_le_bytes());
+        buf[o + 12..o + 14].copy_from_slice(&flags.to_le_bytes());
+        buf[o + 14..o + 16].copy_from_slice(&next.to_le_bytes());
+    }
+
+    fn publish(buf: &mut [u8], slot: usize, head: u16, idx: u16) {
+        buf[0x1000 + 4 + 2 * slot..0x1000 + 6 + 2 * slot].copy_from_slice(&head.to_le_bytes());
+        buf[0x1002..0x1004].copy_from_slice(&idx.to_le_bytes());
+    }
+
+    #[test]
+    fn sizes_the_guest_can_send_are_validated() {
+        let (_b, ram, addr) = ring();
+        for bad in [0u16, 3, 6, 1000] {
+            assert!(Queue::new(&ram, bad, addr, 0).is_err(), "size {bad}");
+        }
+        assert!(Queue::new(&ram, 8, addr, 0).is_ok());
+    }
+
+    #[test]
+    fn unaligned_rings_are_refused() {
+        let (_b, ram, addr) = ring();
+        for bad in [VringAddr { desc: addr.desc + 8, ..addr }, VringAddr { avail: addr.avail + 1, ..addr },
+                    VringAddr { used: addr.used + 2, ..addr }] {
+            assert!(Queue::new(&ram, 8, bad, 0).is_err(), "{bad:?}");
+        }
+        assert!(Queue::new(&ram, 8, VringAddr { avail: addr.avail + 2, used: addr.used + 4, ..addr }, 0).is_ok());
+    }
+
+    #[test]
+    fn bad_chains_are_errors_not_panics() {
+        let (mut b, ram, addr) = ring();
+        let mut q = Queue::new(&ram, 8, addr, 0).unwrap();
+        // Head index out of range.
+        publish(&mut b.0, 0, 9, 1);
+        assert!(matches!(q.pop(), Some(Err(_))));
+        // A loop: 0 -> 1 -> 0.
+        put_desc(&mut b.0, 0, 0x3000, 16, DESC_F_NEXT, 1);
+        put_desc(&mut b.0, 1, 0x3010, 16, DESC_F_NEXT, 0);
+        publish(&mut b.0, 1, 0, 2);
+        assert!(matches!(q.pop(), Some(Err(e)) if e.contains("loops")));
+        // Indirect.
+        put_desc(&mut b.0, 2, 0x3000, 16, DESC_F_INDIRECT, 0);
+        publish(&mut b.0, 2, 2, 3);
+        assert!(matches!(q.pop(), Some(Err(e)) if e.contains("indirect")));
+        // A good two-buffer chain.
+        put_desc(&mut b.0, 3, 0x3000, 32, DESC_F_NEXT, 4);
+        put_desc(&mut b.0, 4, 0x3020, 32, DESC_F_WRITE, 0);
+        publish(&mut b.0, 3, 3, 4);
+        let (head, bufs) = q.pop().unwrap().unwrap();
+        assert_eq!(head, 3);
+        assert_eq!(bufs.len(), 2);
+        assert!(bufs[1].write && !bufs[0].write);
+        assert!(q.pop().is_none());
     }
 }

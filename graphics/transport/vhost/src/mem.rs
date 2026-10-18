@@ -21,7 +21,11 @@ unsafe impl Sync for Region {}
 
 impl Drop for Region {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.map_base, self.map_len) };
+        if self.map_len != 0 {
+            // SAFETY: map_base/map_len are the mapping GuestRam::add created and nothing else
+            // unmaps it.
+            unsafe { libc::munmap(self.map_base, self.map_len) };
+        }
     }
 }
 
@@ -32,6 +36,15 @@ pub struct GuestRam {
 
 impl GuestRam {
     pub fn add(&mut self, fd: RawFd, gpa: u64, size: u64, uaddr: u64, mmap_offset: u64) -> Result<(), String> {
+        let bad = size == 0
+            || gpa.checked_add(size).is_none()
+            || uaddr.checked_add(size).is_none()
+            || size.checked_add(mmap_offset).is_none_or(|l| usize::try_from(l).is_err());
+        if bad {
+            // SAFETY: the fd is ours (SCM_RIGHTS) and not used again.
+            unsafe { libc::close(fd) };
+            return Err(format!("region gpa {gpa:#x} size {size:#x} offset {mmap_offset:#x} overflows"));
+        }
         let len = (size + mmap_offset) as usize;
         // SAFETY: mapping a region the front end handed us; checked below.
         let p = unsafe {
@@ -52,19 +65,62 @@ impl GuestRam {
         Ok(())
     }
 
-    /// Host pointer for `[gpa, gpa+len)` if it lies in one region.
+    /// Host pointer for `[gpa, gpa+len)` if it lies in one region. `gpa` and `len` come from the
+    /// guest (descriptors, message fields): the end is computed with checked arithmetic, so a
+    /// range that wraps around 2^64 is refused instead of passing the bound check.
     pub fn gpa(&self, gpa: u64, len: u64) -> Option<*mut u8> {
-        self.regions.iter().find(|r| gpa >= r.gpa && gpa + len <= r.gpa + r.size)
+        let end = gpa.checked_add(len)?;
+        self.regions.iter().find(|r| gpa >= r.gpa && end <= r.gpa + r.size)
+            // SAFETY: [gpa, end) lies inside the region's mapping (checked above; add() refused
+            // regions whose end overflows).
             .map(|r| unsafe { r.host.add((gpa - r.gpa) as usize) })
     }
 
-    /// Host pointer for a front-end virtual address (ring addresses).
+    /// Host pointer for a front-end virtual address (ring addresses), checked like gpa().
     pub fn uva(&self, uva: u64, len: u64) -> Option<*mut u8> {
-        self.regions.iter().find(|r| uva >= r.uaddr && uva + len <= r.uaddr + r.size)
+        let end = uva.checked_add(len)?;
+        self.regions.iter().find(|r| uva >= r.uaddr && end <= r.uaddr + r.size)
+            // SAFETY: as in gpa().
             .map(|r| unsafe { r.host.add((uva - r.uaddr) as usize) })
+    }
+
+    /// A region over memory the caller owns (tests): no fd, nothing unmapped on drop.
+    #[cfg(test)]
+    pub fn add_raw(&mut self, gpa: u64, uaddr: u64, host: *mut u8, size: u64) {
+        self.regions.push(Region { gpa, size, uaddr, host, map_len: 0, map_base: std::ptr::null_mut() });
     }
 
     pub fn total(&self) -> u64 {
         self.regions.iter().map(|r| r.size).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_that_wrap_are_refused() {
+        let mut buf = vec![0u8; 4096];
+        let mut ram = GuestRam::default();
+        ram.add_raw(0x1000, 0x7000_0000, buf.as_mut_ptr(), 4096);
+        assert!(ram.gpa(0x1000, 4096).is_some());
+        assert!(ram.gpa(0x1800, 0x800).is_some());
+        assert!(ram.gpa(0x1800, 0x801).is_none());
+        // 0x1800 + (2^64 - 0x1000) wraps to 0x800: must not pass as "inside".
+        assert!(ram.gpa(0x1800, u64::MAX - 0xfff).is_none());
+        assert!(ram.gpa(u64::MAX, 2).is_none());
+        assert!(ram.uva(0x7000_0000, 4096).is_some());
+        assert!(ram.uva(0x7000_0010, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn regions_whose_end_overflows_are_refused() {
+        let mut ram = GuestRam::default();
+        // fd -1: add() closes it on refusal; closing -1 is harmless.
+        assert!(ram.add(-1, u64::MAX - 10, 4096, 0, 0).is_err());
+        assert!(ram.add(-1, 0, 4096, u64::MAX - 10, 0).is_err());
+        assert!(ram.add(-1, 0, 0, 0, 0).is_err());
+        assert!(ram.regions.is_empty());
     }
 }

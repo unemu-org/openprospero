@@ -58,8 +58,8 @@ Tabela niżej opisuje kod zmergowany wcześniej.
 | `kernel/sys/compat/{orbis,sce}`: sysvec, syscalle, `imgact_sce`, 601, `sce_vm`, `sce_event` | docelowy (utwardzony `op-5xv.6`, log `docs/research/harden-personality.md`) | — |
 | `kernel/sys/compat/sce/sce_dynlib*` | prototyp (S04) | przebudowa i review w M2 (`op-s98.1`) |
 | `kernel/sys/compat/sce/sce_dbg.c` | docelowy (utwardzony `op-5xv.6`) | — |
-| `kernel/sys/dev/virtio/opgpu`, `graphics/transport/vhost` | prototyp (S09, opgpu-ping, robustness) | review przed transportem M5 |
-| `graphics/protocol/SPEC.md` | szkic 0 | wersja 1 przed M5 |
+| `kernel/sys/dev/virtio/opgpu`, `graphics/transport/vhost` | docelowy (utwardzony `op-bmr.25`, dwa review, log `docs/research/harden-opgpu.md`) | — |
+| `graphics/protocol/SPEC.md` | wersja 1 (`op-bmr.25`) | `HELLO` i wyjątek GPU w M5 |
 | `graphics/tools/replay`, `graphics/third_party`, `graphics/tools/link-unemups4.sh` | do usunięcia (S11; zależy od checkoutu unemups4) | usunąć po porcie wykonawcy i backendu |
 | `kernel/conf`, `tools/`, `tests/` (runnery, eksperymenty, diagnostyka) | infrastruktura | review przy pierwszej zmianie, która ich dotyka |
 | `contracts/` | dane docelowe | generator `tools/contracts` (M1) |

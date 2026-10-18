@@ -74,6 +74,8 @@
 #define	OPGPU_MSG_SUM_RAM	0x07		/* payload = guest-physical address, arg = len */
 #define	OPGPU_MSG_SUM_RAM_ACK	0x08
 #define	OPGPU_MAX_PINGS		1000000
+#define	OPGPU_VERSION		1		/* graphics/protocol/SPEC.md v1 */
+#define	OPGPU_TIMEOUT_MAX_MS	60000
 #define	OPGPU_SHM_BAR		4		/* VIRTIO_DEVICE_PCI_SHMEM_BAR in QEMU */
 
 struct opgpu_msg {
@@ -112,6 +114,10 @@ struct opgpu_softc {
 	uint64_t		 intrs;
 	uint64_t		 stale;		/* late replies drained */
 	uint64_t		 resets;
+	int			 dead;		/* SPEC v1 dead transport: requests fail ENXIO */
+	int			 detaching;	/* detach waits: runs stop at the next request */
+	uint64_t		 bench_leaked;	/* ram_bench buffers left to a back end still in them */
+	struct sysctl_ctx_list	 sysctl;	/* freed first in detach */
 	struct opgpu_msg	 bad;		/* last reply that did not match (diagnostics) */
 	char			 result[200];
 	char			 bench_result[200];
@@ -165,10 +171,28 @@ cmp_u64(const void *a, const void *b)
 	return (x < y ? -1 : x > y);
 }
 
+/* Cycles to ns without overflowing cycles * 10^9 (that wraps after a few seconds). */
 static uint64_t
 tsc_ns(uint64_t cycles)
 {
-	return (cycles * 1000000000ULL / tsc_freq);
+	return (cycles / tsc_freq * 1000000000ULL +
+	    cycles % tsc_freq * 1000000000ULL / tsc_freq);
+}
+
+/*
+ * SPEC v1 "dead transport": no slot is free (every request timed out and is still in the ring)
+ * or the device could not be reinitialised. Until a reset succeeds every request fails ENXIO at
+ * once, and that is logged once.
+ */
+static void
+opgpu_set_dead(struct opgpu_softc *sc, const char *why)
+{
+	mtx_assert(&sc->mtx, MA_OWNED);
+	if (!sc->dead)
+		device_printf(sc->dev, "transport dead (%s); requests fail ENXIO until "
+		    "dev.%s.%d.reset=1\n", why, device_get_name(sc->dev),
+		    device_get_unit(sc->dev));
+	sc->dead = 1;
 }
 
 /* Take every reply that is already in the used ring; mark its slot free. */
@@ -181,7 +205,8 @@ opgpu_reap(struct opgpu_softc *sc, struct opgpu_req *want)
 	got = NULL;
 	while ((r = virtqueue_dequeue(sc->vq, &len)) != NULL) {
 		r->busy = 0;
-		if (r == want)
+		/* A reply shorter than a message cannot be checked: treat it as none. */
+		if (r == want && len >= sizeof(r->rsp))
 			got = r;
 		else
 			sc->stale++;
@@ -191,7 +216,8 @@ opgpu_reap(struct opgpu_softc *sc, struct opgpu_req *want)
 
 /*
  * One request/response round trip on a free slot. Returns 0 with the latency in ns and the reply
- * in *rspp, ETIMEDOUT (the slot stays busy in the ring), ENOSPC (every slot busy) or EIO.
+ * in *rspp, ETIMEDOUT (the slot stays busy in the ring), ECANCELED (the same, abandoned for
+ * detach), ENXIO (dead transport or detaching) or EIO.
  */
 static int
 opgpu_call(struct opgpu_softc *sc, uint16_t type, uint64_t payload, uint64_t arg, uint64_t *ns,
@@ -202,6 +228,8 @@ opgpu_call(struct opgpu_softc *sc, uint16_t type, uint64_t payload, uint64_t arg
 	int error, i;
 
 	mtx_assert(&sc->mtx, MA_OWNED);
+	if (sc->dead || sc->detaching)
+		return (ENXIO);
 	(void)opgpu_reap(sc, NULL);
 	r = NULL;
 	for (i = 0; i < OPGPU_NREQ; i++)
@@ -209,11 +237,13 @@ opgpu_call(struct opgpu_softc *sc, uint16_t type, uint64_t payload, uint64_t arg
 			r = &sc->reqs[i];
 			break;
 		}
-	if (r == NULL)
-		return (ENOSPC);
+	if (r == NULL) {
+		opgpu_set_dead(sc, "no free request slot");
+		return (ENXIO);
+	}
 
 	sc->seq++;
-	r->req = (struct opgpu_msg){ .magic = OPGPU_MAGIC, .version = 0, .type = type,
+	r->req = (struct opgpu_msg){ .magic = OPGPU_MAGIC, .version = OPGPU_VERSION, .type = type,
 	    .length = 16, .seq = sc->seq, .payload = payload, .arg = arg };
 	memset(&r->rsp, 0, sizeof(r->rsp));
 
@@ -229,6 +259,9 @@ opgpu_call(struct opgpu_softc *sc, uint16_t type, uint64_t payload, uint64_t arg
 			break;
 		if (rdtsc() > deadline)
 			return (ETIMEDOUT);
+		/* Detach is waiting for us; the request stays in the ring like a timed-out one. */
+		if (sc->detaching)
+			return (ECANCELED);
 		if (sc->wait_poll) {
 			cpu_spinwait();
 			continue;
@@ -295,7 +328,8 @@ opgpu_sysctl_ping(SYSCTL_HANDLER_ARGS)
 		err++;
 		if (error == ETIMEDOUT)
 			timeouts++;
-		if (error == ENOSPC)	/* every slot stuck: the back end is gone */
+		/* The transport is dead (SPEC v1), or the device is detaching. */
+		if (error == ENXIO || error == ECANCELED)
 			break;
 	}
 	virtqueue_enable_intr(sc->vq);
@@ -339,9 +373,31 @@ opgpu_reinit(struct opgpu_softc *sc)
 		virtio_reinit_complete(sc->dev);
 		virtqueue_enable_intr(sc->vq);
 		sc->resets++;
-	}
+		sc->dead = 0;
+		sc->seq = 0;		/* SPEC v1: a fresh ring numbers from 1 */
+	} else
+		opgpu_set_dead(sc, "reinit failed");
 	mtx_unlock(&sc->mtx);
 	return (error);
+}
+
+static int
+opgpu_sysctl_timeout(SYSCTL_HANDLER_ARGS)
+{
+	struct opgpu_softc *sc = arg1;
+	int v, error;
+
+	v = sc->timeout_ms;
+	error = sysctl_handle_int(oidp, &v, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	/* The deadline is tsc_freq / 1000 * v: negative or huge values wrap. */
+	if (v < 1 || v > OPGPU_TIMEOUT_MAX_MS)
+		return (EINVAL);
+	sx_xlock(&sc->run);
+	sc->timeout_ms = v;
+	sx_xunlock(&sc->run);
+	return (0);
 }
 
 static int
@@ -439,14 +495,26 @@ opgpu_sysctl_ram_bench(SYSCTL_HANDLER_ARGS)
 	error = sysctl_handle_int(oidp, &mb, 0, req);
 	if (error != 0 || req->newptr == NULL)
 		return (error);
-	if (mb <= 0 || mb > 256)
+	/* The back end sums at most 64 MiB per SUM_RAM (SPEC v1). */
+	if (mb <= 0 || mb > 64)
 		return (EINVAL);
 	/* Physically contiguous, so one guest-physical range is the whole buffer. */
 	buf = contigmalloc((size_t)mb << 20, M_OPGPU, M_WAITOK, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
 	if (buf == NULL)
 		return (ENOMEM);
-	(void)opgpu_bench(sc, "ram", buf, OPGPU_MSG_SUM_RAM, vtophys(buf), (size_t)mb << 20);
-	free(buf, M_OPGPU);
+	error = opgpu_bench(sc, "ram", buf, OPGPU_MSG_SUM_RAM, vtophys(buf), (size_t)mb << 20);
+	/*
+	 * A request that timed out or was abandoned stays in the ring: the back end may still be
+	 * reading the buffer by its guest-physical address, so it is never freed (counted instead).
+	 */
+	if (error == ETIMEDOUT || error == ECANCELED) {
+		mtx_lock(&sc->mtx);
+		sc->bench_leaked++;
+		mtx_unlock(&sc->mtx);
+		device_printf(sc->dev, "ram_bench: %d MB left to the back end (request %s)\n", mb,
+		    error == ETIMEDOUT ? "timed out" : "abandoned");
+	} else
+		free(buf, M_OPGPU);
 	return (0);
 }
 
@@ -555,7 +623,13 @@ opgpu_attach(device_t dev)
 	}
 	opgpu_map_shm(sc);
 
-	ctx = device_get_sysctl_ctx(dev);
+	/*
+	 * Our own context under the device's node, freed first in detach: sysctl_ctx_free() waits
+	 * for handlers still running and keeps new ones out before the locks they take are
+	 * destroyed (the device's own context is only freed after detach returns).
+	 */
+	ctx = &sc->sysctl;
+	sysctl_ctx_init(ctx);
 	tree = device_get_sysctl_tree(dev);
 	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "ping",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, opgpu_sysctl_ping, "I",
@@ -571,8 +645,13 @@ opgpu_attach(device_t dev)
 	    "write MB: fill a guest-RAM buffer and have the back end sum it by address");
 	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "wait", CTLFLAG_RW, &sc->wait_poll, 0,
 	    "0: sleep until the interrupt, 1: spin on the used ring");
-	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "timeout_ms", CTLFLAG_RW,
-	    &sc->timeout_ms, 0, "per-request timeout");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "timeout_ms",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, opgpu_sysctl_timeout, "I",
+	    "per-request timeout, 1-60000 ms");
+	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "dead", CTLFLAG_RD, &sc->dead, 0,
+	    "transport dead (SPEC v1): requests fail ENXIO until reset");
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "bench_leaked", CTLFLAG_RD,
+	    &sc->bench_leaked, 0, "ram_bench buffers never freed: the back end may still read them");
 	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "event_idx", CTLFLAG_RD,
 	    &sc->event_idx, 0, "VIRTIO_RING_F_EVENT_IDX negotiated");
 	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "intrs", CTLFLAG_RD, &sc->intrs, 0,
@@ -604,8 +683,26 @@ static int
 opgpu_detach(device_t dev)
 {
 	struct opgpu_softc *sc = device_get_softc(dev);
-	int last;
+	int error, last;
 
+	/*
+	 * No handler may be running or start once the locks below are gone. sysctl_ctx_free()
+	 * waits for running handlers, so first tell a ping or bench run to stop at its next
+	 * request instead of finishing (minutes for a long run). It is all or nothing: EBUSY comes
+	 * only from its dry run, after which every oid is registered again (kern_sysctl.c), so the
+	 * device stays usable when we refuse.
+	 */
+	mtx_lock(&sc->mtx);
+	sc->detaching = 1;
+	wakeup(sc);
+	mtx_unlock(&sc->mtx);
+	error = sysctl_ctx_free(&sc->sysctl);
+	if (error != 0) {
+		mtx_lock(&sc->mtx);
+		sc->detaching = 0;
+		mtx_unlock(&sc->mtx);
+		return (error);
+	}
 	sx_xlock(&sc->run);
 	mtx_lock(&sc->mtx);
 	virtio_stop(dev);

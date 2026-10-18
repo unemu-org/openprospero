@@ -21,6 +21,7 @@
 mod blk;
 mod mem;
 mod ping;
+mod proto;
 mod virtq;
 
 use mem::GuestRam;
@@ -66,6 +67,14 @@ const PF_SHMEM: u64 = 1 << 22;
 const MAX_SHMEM_REGIONS: usize = 256;
 const FLAG_VERSION: u32 = 1;
 const FLAG_REPLY: u32 = 1 << 2;
+/// Rings the back end keeps state for; a request naming another one is refused (it used to be
+/// taken modulo 8, i.e. silently applied to the wrong ring).
+const NRINGS: usize = 8;
+/// Largest message payload accepted from the front end: the biggest real one is a memory table
+/// (8 + 32 bytes per region) or a config read (12 + 256); anything near this is not vhost-user.
+const MAX_PAYLOAD: usize = 64 * 1024;
+/// Largest GET_CONFIG read (QEMU's VHOST_USER_MAX_CONFIG_SIZE).
+const MAX_CONFIG: usize = 256;
 
 struct Vring {
     num: u16,
@@ -105,10 +114,10 @@ enum Device {
 }
 
 impl Device {
-    fn handle(&self, ram: &GuestRam, bufs: &[virtq::Buf]) -> u32 {
+    fn handle(&self, ram: &GuestRam, dedup: &Mutex<proto::Dedup>, bufs: &[virtq::Buf]) -> u32 {
         match self {
             Device::Blk(b) => b.handle(ram, bufs),
-            Device::Opgpu(shm) => ping::handle(ram, shm.as_deref(), bufs),
+            Device::Opgpu(shm) => ping::handle(ram, shm.as_deref(), dedup, bufs),
         }
     }
 }
@@ -121,10 +130,15 @@ struct Ctx {
     stats: Arc<Stats>,
     acked: Arc<AtomicU64>,
     poll: bool,
+    /// SPEC v1 deduplication window: one per front-end connection.
+    dedup: Arc<Mutex<proto::Dedup>>,
 }
 
+/// One front-end message: request, flags, payload, fds.
+type Received = (u32, u32, Vec<u8>, Vec<RawFd>);
+
 /// Receive one message: header (+ fds via SCM_RIGHTS) and payload.
-fn recv(sock: &UnixStream) -> std::io::Result<Option<(u32, u32, Vec<u8>, Vec<RawFd>)>> {
+fn recv(sock: &UnixStream) -> std::io::Result<Option<Received>> {
     let mut hdr = [0u8; 12];
     let mut cbuf = [0u8; 256];
     let mut iov = libc::iovec { iov_base: hdr.as_mut_ptr() as *mut _, iov_len: 12 };
@@ -140,9 +154,6 @@ fn recv(sock: &UnixStream) -> std::io::Result<Option<(u32, u32, Vec<u8>, Vec<Raw
     if n < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if n != 12 {
-        return Err(std::io::Error::other("short vhost-user header"));
-    }
     let mut fds = Vec::new();
     unsafe {
         let mut c = libc::CMSG_FIRSTHDR(&msg);
@@ -157,11 +168,23 @@ fn recv(sock: &UnixStream) -> std::io::Result<Option<(u32, u32, Vec<u8>, Vec<Raw
             c = libc::CMSG_NXTHDR(&msg, c);
         }
     }
+    // From here on the fds are ours: every error path closes them.
+    if n != 12 {
+        close_fds(&fds);
+        return Err(std::io::Error::other("short vhost-user header"));
+    }
     let req = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
     let flags = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
     let size = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+    if size > MAX_PAYLOAD {
+        close_fds(&fds);
+        return Err(std::io::Error::other(format!("vhost-user payload of {size} bytes")));
+    }
     let mut payload = vec![0u8; size];
-    (&*sock).read_exact(&mut payload)?;
+    if let Err(e) = (&*sock).read_exact(&mut payload) {
+        close_fds(&fds);
+        return Err(e);
+    }
     Ok(Some((req, flags, payload, fds)))
 }
 
@@ -174,8 +197,24 @@ fn reply(sock: &UnixStream, req: u32, payload: &[u8]) -> std::io::Result<()> {
     (&*sock).write_all(&b)
 }
 
-fn u32_at(p: &[u8], o: usize) -> u32 { u32::from_le_bytes(p[o..o + 4].try_into().unwrap()) }
-fn u64_at(p: &[u8], o: usize) -> u64 { u64::from_le_bytes(p[o..o + 8].try_into().unwrap()) }
+/// Payload fields, bounds-checked: a short message is an error, not a panic.
+fn u32_at(p: &[u8], o: usize) -> Option<u32> {
+    p.get(o..o.checked_add(4)?).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+fn u64_at(p: &[u8], o: usize) -> Option<u64> {
+    p.get(o..o.checked_add(8)?).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+/// The ring a request names (vring state's index, or the low byte of a u64 for KICK/CALL/ERR).
+fn ring_of(v: Option<u64>) -> Option<usize> {
+    v.map(|v| v as usize).filter(|&i| i < NRINGS)
+}
+
+fn close_fds(fds: &[RawFd]) {
+    for &fd in fds {
+        // SAFETY: fds received with the message and not stored anywhere.
+        unsafe { libc::close(fd) };
+    }
+}
 
 fn bench(ram: &GuestRam) {
     let t = Instant::now();
@@ -206,7 +245,15 @@ fn scan(ram: &GuestRam, text: &[u8]) -> Option<(u64, f64)> {
 /// Stop a ring's worker (if any) and return the ring position it reached.
 fn stop_worker(v: &mut Vring) -> Option<u16> {
     v.stop.store(true, Ordering::Release);
-    let last = v.worker.take().map(|h| h.join().unwrap_or(0));
+    let last = v.worker.take().map(|h| match h.join() {
+        Ok(last) => last,
+        Err(_) => {
+            // A worker cannot panic on guest input (every index and range is checked); if one
+            // does anyway, say so instead of silently rewinding the ring to 0.
+            eprintln!("opgpu-vhost: ring worker panicked; ring position reset to {}", v.base);
+            v.base
+        }
+    });
     close_all(&v.retired);
     last
 }
@@ -280,10 +327,10 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
             let old = q.used_idx;
             let ram = cx.ram.read().unwrap();
             let mut n = 0u64;
-            while let Some(next) = q.pop(&ram) {
+            while let Some(next) = q.pop() {
                 match next {
                     Ok((head, bufs)) => {
-                        let w = cx.dev.handle(&ram, &bufs);
+                        let w = cx.dev.handle(&ram, &cx.dedup, &bufs);
                         q.push(head, w);
                         n += 1;
                     }
@@ -379,7 +426,8 @@ fn send_with_fd(sock: RawFd, data: &[u8], fd: RawFd) -> std::io::Result<()> {
 fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
     let ram = Arc::new(RwLock::new(GuestRam::default()));
     let stats = Arc::new(Stats { requests: AtomicU64::new(0), kicks: AtomicU64::new(0), idle_kicks: AtomicU64::new(0), calls: AtomicU64::new(0) });
-    let cx = Ctx { dev: dev.clone(), ram: ram.clone(), stats: stats.clone(), acked: Arc::new(AtomicU64::new(0)), poll: opts.poll };
+    let cx = Ctx { dev: dev.clone(), ram: ram.clone(), stats: stats.clone(), acked: Arc::new(AtomicU64::new(0)), poll: opts.poll,
+                  dedup: Arc::new(Mutex::new(proto::Dedup::default())) };
     let vrings: Mutex<Vec<Vring>> = Mutex::new((0..8).map(|_| Vring::default()).collect());
     let mut benched = false;
     // The back-end request socket (SET_BACKEND_REQ_FD); kept open for the connection's life.
@@ -420,53 +468,99 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
         });
     }
     while let Some((req, _flags, p, fds)) = recv(&sock)? {
+        // Every request below that takes fds keeps exactly the ones it uses; the rest are closed.
+        if !matches!(req, SET_MEM_TABLE | SET_VRING_CALL | SET_VRING_KICK | SET_VRING_ERR | SET_BACKEND_REQ_FD) {
+            close_fds(&fds);
+        }
+        if let Err(e) = handle_request(req, &p, &fds, &sock, &dev, &cx, &vrings, &ram, opts,
+                                       &mut backend_fd, &mut shm_mapped, &mut benched) {
+            eprintln!("opgpu-vhost: request {req}: {e}");
+            if e.kind() != std::io::ErrorKind::InvalidData {
+                return Err(e);
+            }
+        }
+    }
+    if let Some(fd) = backend_fd {
+        unsafe { libc::close(fd) };
+    }
+    println!("opgpu-vhost: front end disconnected; {} requests served, {} kicks ({} idle), {} interrupts",
+             stats.requests.load(Ordering::Relaxed), stats.kicks.load(Ordering::Relaxed),
+             stats.idle_kicks.load(Ordering::Relaxed), stats.calls.load(Ordering::Relaxed));
+    Ok(())
+}
+
+fn bad(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string())
+}
+
+/// One front-end request. A malformed one (short payload, ring out of range) is an InvalidData
+/// error: logged, and the connection stays up.
+#[allow(clippy::too_many_arguments)]
+fn handle_request(req: u32, p: &[u8], fds: &[RawFd], sock: &UnixStream, dev: &Device, cx: &Ctx,
+                  vrings: &Mutex<Vec<Vring>>, ram: &Arc<RwLock<GuestRam>>, opts: &Opts,
+                  backend_fd: &mut Option<RawFd>, shm_mapped: &mut bool, benched: &mut bool)
+                  -> std::io::Result<()> {
+    let short = || bad("short payload");
+    let no_ring = || bad("ring index out of range");
+    {
         match req {
             GET_FEATURES => {
-                let f = match dev {
+                let f = match *dev {
                     Device::Blk(_) => F_VERSION_1 | F_PROTOCOL_FEATURES | blk::F_FLUSH | blk::F_SEG_MAX
                         | blk::F_SIZE_MAX,
                     Device::Opgpu(_) => F_VERSION_1 | F_PROTOCOL_FEATURES | F_EVENT_IDX,
                 };
-                reply(&sock, req, &f.to_le_bytes())?
+                reply(sock, req, &f.to_le_bytes())?
             }
             SET_FEATURES => {
-                let f = u64_at(&p, 0);
+                let f = u64_at(p, 0).ok_or_else(short)?;
                 cx.acked.store(f, Ordering::Release);
                 println!("opgpu-vhost: features acked {f:#x} (event_idx {})", f & F_EVENT_IDX != 0);
             }
             SET_OWNER | RESET_OWNER | SET_PROTOCOL_FEATURES | SET_CONFIG => {}
             GET_PROTOCOL_FEATURES => {
-                let pf = match &dev {
+                let pf = match dev {
                     Device::Opgpu(Some(_)) => PF_CONFIG | PF_BACKEND_REQ | PF_SHMEM,
                     _ => PF_CONFIG,
                 };
-                reply(&sock, req, &pf.to_le_bytes())?
+                reply(sock, req, &pf.to_le_bytes())?
             }
             GET_SHMEM_CONFIG => {
                 // VhostUserShMemConfig: u32 nregions, u32 padding, u64 memory_sizes[256].
                 let mut b = vec![0u8; 8 + 8 * MAX_SHMEM_REGIONS];
-                if let Device::Opgpu(Some(shm)) = &dev {
+                if let Device::Opgpu(Some(shm)) = dev {
                     b[0..4].copy_from_slice(&1u32.to_le_bytes());
                     b[8..16].copy_from_slice(&(shm.len as u64).to_le_bytes());
                 }
-                reply(&sock, req, &b)?
+                reply(sock, req, &b)?
             }
             SET_BACKEND_REQ_FD => {
-                if let (Some(&bfd), Device::Opgpu(Some(_))) = (fds.first(), &dev) {
+                close_fds(fds.get(1..).unwrap_or(&[]));
+                if let (Some(&bfd), Device::Opgpu(Some(_))) = (fds.first(), dev) {
                     // SHMEM_MAP waits for the first ring start (SET_VRING_KICK): QEMU 11.1.2
                     // dereferences dev->vdev in vhost_user_backend_handle_shmem_map(), and that is
                     // NULL until vhost_dev_start(); an earlier request crashes QEMU (SIGSEGV).
-                    backend_fd = Some(bfd);
+                    if let Some(old) = backend_fd.replace(bfd) {
+                        // SAFETY: the previous back-end socket, ours.
+                        unsafe { libc::close(old) };
+                    }
+                } else {
+                    close_fds(fds.get(..1).unwrap_or(&[]));
                 }
             }
-            GET_QUEUE_NUM => reply(&sock, req, &1u64.to_le_bytes())?,
+            GET_QUEUE_NUM => reply(sock, req, &1u64.to_le_bytes())?,
             SET_MEM_TABLE => {
-                let n = u32_at(&p, 0) as usize;
+                let n = (u32_at(p, 0).ok_or_else(short)? as usize).min(fds.len());
+                close_fds(&fds[n..]);
                 let mut r = GuestRam::default();
-                for i in 0..n.min(fds.len()) {
+                for (i, &fd) in fds[..n].iter().enumerate() {
                     let o = 8 + i * 32;
-                    let (gpa, size, uaddr, off) = (u64_at(&p, o), u64_at(&p, o + 8), u64_at(&p, o + 16), u64_at(&p, o + 24));
-                    match r.add(fds[i], gpa, size, uaddr, off) {
+                    let (Some(gpa), Some(size), Some(uaddr), Some(off)) =
+                        (u64_at(p, o), u64_at(p, o + 8), u64_at(p, o + 16), u64_at(p, o + 24)) else {
+                        close_fds(&fds[i..n]);
+                        return Err(short());
+                    };
+                    match r.add(fd, gpa, size, uaddr, off) {
                         Ok(()) => println!("opgpu-vhost: region gpa {gpa:#x} size {size:#x} (front-end va {uaddr:#x})"),
                         Err(e) => eprintln!("opgpu-vhost: {e}"),
                     }
@@ -487,26 +581,47 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
                 let mut v = vrings.lock().unwrap();
                 for i in running {
                     if let Some(kick) = v[i].kick {
-                        if let Err(e) = start_worker(i, &mut v[i], kick, cx.clone()) {
+                        // A ring that starts at 0 is a fresh one (the driver reset the device, SPEC
+                    // v1: its seq starts at 1 again); a resumed ring keeps the window.
+                    if v[i].base == 0 {
+                        cx.dedup.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    }
+                    if let Err(e) = start_worker(i, &mut v[i], kick, cx.clone()) {
                             eprintln!("opgpu-vhost: vring {i} restart: {e}");
                         }
                     }
                 }
                 drop(v);
-                if opts.bench && !benched {
-                    benched = true;
+                if opts.bench && !*benched {
+                    *benched = true;
                     bench(&ram.read().unwrap());
                 }
             }
-            SET_VRING_NUM => vrings.lock().unwrap()[u32_at(&p, 0) as usize % 8].num = u32_at(&p, 4) as u16,
-            SET_VRING_BASE => vrings.lock().unwrap()[u32_at(&p, 0) as usize % 8].base = u32_at(&p, 4) as u16,
-            SET_VRING_ADDR => {
-                vrings.lock().unwrap()[u32_at(&p, 0) as usize % 8].addr =
-                    VringAddr { desc: u64_at(&p, 8), used: u64_at(&p, 16), avail: u64_at(&p, 24) };
+            SET_VRING_NUM | SET_VRING_BASE | SET_VRING_ENABLE => {
+                let i = ring_of(u32_at(p, 0).map(u64::from)).ok_or_else(no_ring)?;
+                let v = u32_at(p, 4).ok_or_else(short)?;
+                let r = &mut vrings.lock().unwrap()[i];
+                match req {
+                    // Range-checked when the ring starts (Queue::new): 0 or a non-power of 2 is
+                    // refused there.
+                    SET_VRING_NUM => r.num = u16::try_from(v).map_err(|_| bad("queue size"))?,
+                    SET_VRING_BASE => r.base = v as u16,
+                    _ => r.enabled = v != 0,
+                }
             }
-            SET_VRING_ENABLE => vrings.lock().unwrap()[u32_at(&p, 0) as usize % 8].enabled = u32_at(&p, 4) != 0,
+            SET_VRING_ADDR => {
+                let i = ring_of(u32_at(p, 0).map(u64::from)).ok_or_else(no_ring)?;
+                let (Some(desc), Some(used), Some(avail)) = (u64_at(p, 8), u64_at(p, 16), u64_at(p, 24)) else {
+                    return Err(short());
+                };
+                vrings.lock().unwrap()[i].addr = VringAddr { desc, used, avail };
+            }
             SET_VRING_CALL => {
-                let i = (u64_at(&p, 0) & 0xff) as usize % 8;
+                close_fds(fds.get(1..).unwrap_or(&[]));
+                let Some(i) = ring_of(u64_at(p, 0).map(|v| v & 0xff)) else {
+                    close_fds(fds.get(..1).unwrap_or(&[]));
+                    return Err(no_ring());
+                };
                 let fd = fds.first().copied().unwrap_or(-1);
                 let v = &mut vrings.lock().unwrap()[i];
                 let old = v.call.swap(fd, Ordering::AcqRel);
@@ -518,9 +633,14 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
                     }
                 }
             }
+            // SAFETY: fds we own, closed by File's drop.
             SET_VRING_ERR => fds.iter().for_each(|f| unsafe { drop(std::fs::File::from_raw_fd(*f)) }),
             SET_VRING_KICK => {
-                let i = (u64_at(&p, 0) & 0xff) as usize % 8;
+                close_fds(fds.get(1..).unwrap_or(&[]));
+                let Some(i) = ring_of(u64_at(p, 0).map(|v| v & 0xff)) else {
+                    close_fds(fds.get(..1).unwrap_or(&[]));
+                    return Err(no_ring());
+                };
                 if let Some(&kick) = fds.first() {
                     let mut v = vrings.lock().unwrap();
                     if let Some(last) = stop_worker(&mut v[i]) {
@@ -531,12 +651,17 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
                             unsafe { libc::close(old) };
                         }
                     }
-                    if let (Some(bfd), false) = (backend_fd, shm_mapped) {
-                        shm_mapped = true;
+                    if let (Some(bfd), false) = (*backend_fd, *shm_mapped) {
+                        *shm_mapped = true;
                         match shm_map(bfd, opts.shm_fd, opts.shmem_mb << 20) {
                             Ok(()) => println!("opgpu-vhost: SHMEM_MAP sent: region 0, {} MB", opts.shmem_mb),
                             Err(e) => eprintln!("opgpu-vhost: SHMEM_MAP: {e}"),
                         }
+                    }
+                    // A ring that starts at 0 is a fresh one (the driver reset the device, SPEC
+                    // v1: its seq starts at 1 again); a resumed ring keeps the window.
+                    if v[i].base == 0 {
+                        cx.dedup.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     }
                     if let Err(e) = start_worker(i, &mut v[i], kick, cx.clone()) {
                         eprintln!("opgpu-vhost: vring {i}: {e}");
@@ -547,34 +672,34 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
                 }
             }
             GET_VRING_BASE => {
-                let i = u32_at(&p, 0) as usize % 8;
+                let i = ring_of(u32_at(p, 0).map(u64::from)).ok_or_else(no_ring)?;
                 let mut v = vrings.lock().unwrap();
                 let last = stop_worker(&mut v[i]).unwrap_or(v[i].base);
                 let mut b = Vec::new();
                 b.extend_from_slice(&(i as u32).to_le_bytes());
                 b.extend_from_slice(&(last as u32).to_le_bytes());
-                reply(&sock, req, &b)?;
+                reply(sock, req, &b)?;
             }
             GET_CONFIG => {
-                let (off, size) = (u32_at(&p, 0) as usize, u32_at(&p, 4) as usize);
-                let cfg = match &dev { Device::Blk(b) => b.config().to_vec(), Device::Opgpu(_) => vec![0u8; 8] };
-                let mut b = p[..12].to_vec();
+                let (Some(off), Some(size), Some(head)) = (u32_at(p, 0), u32_at(p, 4), p.get(..12)) else {
+                    return Err(short());
+                };
+                let (off, size) = (off as usize, size as usize);
+                if size > MAX_CONFIG {
+                    return Err(bad("config read too large"));
+                }
+                let cfg = match dev { Device::Blk(b) => b.config().to_vec(), Device::Opgpu(_) => vec![0u8; 8] };
+                let mut b = head.to_vec();
                 let mut data = vec![0u8; size];
                 for (k, d) in data.iter_mut().enumerate() {
-                    *d = *cfg.get(off + k).unwrap_or(&0);
+                    *d = *cfg.get(off.saturating_add(k)).unwrap_or(&0);
                 }
                 b.extend_from_slice(&data);
-                reply(&sock, req, &b)?;
+                reply(sock, req, &b)?;
             }
             other => eprintln!("opgpu-vhost: unhandled request {other} ({} bytes)", p.len()),
         }
     }
-    if let Some(fd) = backend_fd {
-        unsafe { libc::close(fd) };
-    }
-    println!("opgpu-vhost: front end disconnected; {} requests served, {} kicks ({} idle), {} interrupts",
-             stats.requests.load(Ordering::Relaxed), stats.kicks.load(Ordering::Relaxed),
-             stats.idle_kicks.load(Ordering::Relaxed), stats.calls.load(Ordering::Relaxed));
     Ok(())
 }
 
@@ -653,6 +778,71 @@ fn main() {
                 break;
             }
             Err(e) => eprintln!("opgpu-vhost: accept: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_payloads_and_bad_rings_are_none() {
+        let p = [1u8, 0, 0, 0, 2, 0, 0];
+        assert_eq!(u32_at(&p, 0), Some(1));
+        assert_eq!(u32_at(&p, 4), None);
+        assert_eq!(u64_at(&p, 0), None);
+        assert_eq!(u32_at(&p, usize::MAX - 1), None);
+        assert_eq!(ring_of(Some(7)), Some(7));
+        assert_eq!(ring_of(Some(8)), None);
+        assert_eq!(ring_of(Some(9)), None, "9 used to alias ring 1");
+        assert_eq!(ring_of(None), None);
+    }
+
+    /// Send `bytes` with the read end of a pipe attached, then hang up; the write end is
+    /// returned. Once the receiver closes the fd it got, no read end is left and a write fails
+    /// with EPIPE (Rust ignores SIGPIPE), which tells without counting the process's fds.
+    fn send_with_fd(bytes: &[u8]) -> (UnixStream, RawFd) {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut p = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        let mut cbuf = [0u8; 64];
+        let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut _, iov_len: bytes.len() };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr() as *mut _;
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(4) } as _;
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(4) as _;
+            *(libc::CMSG_DATA(c) as *mut RawFd) = p[0];
+            assert_eq!(libc::sendmsg(a.as_raw_fd(), &msg, 0), bytes.len() as isize);
+            libc::close(p[0]);
+        }
+        drop(a);
+        (b, p[1])
+    }
+
+    fn read_end_closed(w: RawFd) -> bool {
+        let r = unsafe { libc::write(w, b"x".as_ptr() as *const _, 1) };
+        let e = std::io::Error::last_os_error().raw_os_error();
+        unsafe { libc::close(w) };
+        r == -1 && e == Some(libc::EPIPE)
+    }
+
+    #[test]
+    fn fds_of_a_broken_message_are_closed() {
+        // A header shorter than 12 bytes, and a header whose payload never arrives.
+        let mut whole = 1u32.to_le_bytes().to_vec();
+        whole.extend_from_slice(&0u32.to_le_bytes());
+        whole.extend_from_slice(&100u32.to_le_bytes());
+        for bytes in [&whole[..5], &whole[..]] {
+            let (b, w) = send_with_fd(bytes);
+            assert!(recv(&b).is_err());
+            assert!(read_end_closed(w), "the received fd was closed");
         }
     }
 }

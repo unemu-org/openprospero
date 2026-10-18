@@ -30,13 +30,15 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   4 B, rozmiar 1..2^20−1 słów; **maskuje** niezdefiniowane bity (libSceGnmDriver zostawia w nich śmieci
   ze stosu) i sprawdza, czy zakres leży w mapowaniach procesu czytelnych dla GPU. Treści DCB nigdy nie
   czyta: EOP, etykietę flipu i pakiety flipu pisze userspace. Dekodowanie jest w `opgpu`.
-- **Jeden protokół, niezależny od transportu.** Szkic 0 jest w `graphics/protocol/SPEC.md` (S11):
-  kernel → runtime `HELLO`, `CONTEXT_CREATE`/`DESTROY`, `MAP`/`UNMAP`/`ATTR`/`DIRTY`, `SUBMIT`,
-  `FLIP`, `VIDEOOUT_REGISTER`; runtime → kernel `LABEL`, `SUBMIT_DONE`, `FLIP_DONE`, `ERROR`.
-  Wersjonowanie od pierwszej wersji. Ta sama definicja dla virtio, kanału lokalnego i formatu zrzutu
-  F4 (zrzut = te same komunikaty plus obrazy stron, oczekiwane odpowiedzi i obrazy referencyjne).
-  W szkicu 0 submit niesie jeden DCB i jeden CCB; łańcuchy IB dla kolejki graficznej runtime musi
-  dopiero obsłużyć.
+- **Jeden protokół, niezależny od transportu.** Wersja 1 jest w `graphics/protocol/SPEC.md` i to ona
+  jest źródłem układu komunikatów (S11, S01, utwardzenie `op-bmr.25`). Kernel → runtime: `MAP`/`UNMAP`/
+  `ATTR`/`DIRTY` (atrybut MAP oznacza też obszar etykiet `/dev/dce` i stronę doorbell), `SUBMIT` z
+  uporządkowaną listą pakietów CCB/DCB i u64 `flip_token`, `FLIP` z `flip_mode` i indeksem −1 (blank),
+  `QUEUE_MAP` 0x32 i `QUEUE_UNMAP` 0x34 (0x33 zarezerwowane na doorbell). Runtime → kernel: `LABEL` z
+  `int_sel`, `SUBMIT_COMPLETE` 0x51, `ERROR` z kodami 1–6. Nagłówek niesie wersję 1. `HELLO` i
+  zdarzenie wyjątku GPU przy martwym transporcie dochodzą w M5. Ta sama definicja służy dla virtio,
+  kanału lokalnego i formatu zrzutu F4 (zrzut = te same komunikaty plus obrazy stron, oczekiwane
+  odpowiedzi i obrazy referencyjne).
 - **Runtime czyta pamięć procesu tylko przez tablicę `MAP`** (VA procesu → offset we wspólnym
   regionie). Nigdy nie zakłada, że VA procesu jest jego własnym VA: na macOS arm64 cały zakres
   poniżej 4 GiB jest zarezerwowany, a pliki wykonywalne Sony ładują się pod 0x400000; biblioteki
@@ -109,12 +111,16 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   pamięci), ale wymaga dwóch obejść błędów QEMU i pliku na hoście, a wąskim gardłem w TCG są zapisy
   gościa, nie odczyt backendu (13–19 GB/s na zimno, ~70 GB/s na ciepło). BAR zostaje opcją na później
   (opgpu-vhost-robust).
-- **Dostarczanie co najmniej raz.** Bez `INFLIGHT_SHMFD` (vhost-user-base go nie używa) QEMU po
-  błędzie zatrzymania kolejki cofa `last_avail` do `used`, więc żądania mogą wrócić. Komunikaty opgpu
-  mają `seq`, a runtime odrzuca duplikaty.
+- **Dostarczanie co najmniej raz, deduplikacja w kontrakcie protokołu.** Bez `INFLIGHT_SHMFD`
+  (vhost-user-base go nie używa) QEMU po błędzie zatrzymania kolejki cofa `last_avail` do `used`, więc
+  żądania mogą wrócić. Każde żądanie ma `seq`, a runtime pamięta odpowiedzi na ostatnie 64: starszy
+  `seq` dostaje odpowiedź `STALE`, `seq` więcej niż 64 do przodu to `BAD_MESSAGE` bez zmiany stanu.
+  Kernel zaczyna `seq` od 1 przy każdej inicjalizacji urządzenia, a runtime czyści okno, gdy pierścień
+  startuje od indeksu 0. Runtime traktuje gościa jako wrogiego: każdy adres, długość i deskryptor jest
+  sprawdzany (`docs/research/harden-opgpu.md`).
 - **Brak restartu backendu na macOS.** QEMU nie zauważa śmierci backendu vhost-user, a reset urządzenia
   w gościu po jego śmierci kończy QEMU asercją. `opgpu(4)` ma limit czasu na żądanie i 8 slotów; gdy
-  wszystkie wiszą, zgłasza „transport martwy” (`ENOSPC`) i **nie resetuje urządzenia**. Kernel podaje
+  wszystkie wiszą, zgłasza „transport martwy” (`ENXIO`) i **nie resetuje urządzenia**. Kernel podaje
   procesom GPU błąd przez equeue. Odzyskanie w środowisku deweloperskim = restart VM. Nie dodajemy
   procesu pośredniczącego przed runtime GPU (ADR-010); wracamy do tego, jeśli Linux/KVM zachowa się
   tak samo, a restart runtime będzie potrzebny. Na bare metal transport jest lokalny i problem znika.
