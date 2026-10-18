@@ -3,7 +3,7 @@
 Ósmy fragment portu runtime GPU (`op-bmr.7`, ADR-008; obniżanie drzewa regionów: `op-bmr.23`). To
 notatka projektowa, kodu portu tu nie ma. Zawiera mapę `recompile.rs`, podział na moduły i
 podfragmenty oraz jeden pomiar: co MoltenVK na tym Macu daje dla fali 64 pasów. Data: 2026-10-18.
-Gałąź `port/gcn-spirv-design` od `e634978`.
+Gałąź `port/gcn-spirv-design` od `cedeef8`.
 
 Oznaczenia:
 

@@ -2,7 +2,7 @@
 
 Spike `op-5ry.24`. Data: 2026-10-17. Mac (M5 Pro, macOS 27), QEMU 11.1.2 z Homebrew (TCG),
 `-cpu EPYC-Rome` z `tools/qemu/run.sh`. FreeBSD stable/15 `03d26200a`. Gałąź `spike/s19` od
-`811cde5`.
+`ce309a0`.
 
 Oznaczenia:
 

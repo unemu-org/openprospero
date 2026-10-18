@@ -1,6 +1,6 @@
 # S06: numery syscalli Orbis a semantyka FreeBSD
 
-Spike `op-5ry.10`. Data: 2026-10-17. Mac, bez konsoli. Gałąź `spike/s06` od `c138618`.
+Spike `op-5ry.10`. Data: 2026-10-17. Mac, bez konsoli. Gałąź `spike/s06` od `4ba72af`.
 
 Oznaczenia:
 

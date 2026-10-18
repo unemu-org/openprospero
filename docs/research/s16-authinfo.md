@@ -1,6 +1,6 @@
 # S16: authinfo w dumpach
 
-Spike `op-5ry.20`. Data: 2026-10-17. Mac (M5 Pro). Gałąź `spike/s16` od `7d3b319`.
+Spike `op-5ry.20`. Data: 2026-10-17. Mac (M5 Pro). Gałąź `spike/s16` od `cc1d5ec`.
 Store: `~/ps4-abi-store` (PS4 11.00, PS5 7.00, katalogi `callers`).
 
 Oznaczenia:

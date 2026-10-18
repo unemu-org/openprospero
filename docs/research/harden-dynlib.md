@@ -1,6 +1,6 @@
 # Utwardzenie: sce_dynlib (prototyp S04, op-s98.7)
 
-Review linia po linii kodu z `main` @ `a78cf34`. Data: 2026-10-18. Gałąź `harden/dynlib`. Bead
+Review linia po linii kodu z `main` @ `7c24715`. Data: 2026-10-18. Gałąź `harden/dynlib`. Bead
 `op-s98.7` (odkryty z `op-s98.1`). To tylko część utwardzająca: funkcje M2 są wypisane w punkcie 3
 jako luki, nie poprawki.
 
@@ -26,7 +26,7 @@ Obraz Sony traktuję jako wrogie wejście: każdy offset i rozmiar z nagłówkó
 
 ## 1. Znaleziska
 
-Numery linii z `main` @ `a78cf34`. Pliki względem `kernel/sys/compat/sce/`.
+Numery linii z `main` @ `7c24715`. Pliki względem `kernel/sys/compat/sce/`.
 
 | # | Plik:linia | Ciężar | Znalezisko | Poprawka |
 |---|---|---|---|---|

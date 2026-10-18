@@ -1,7 +1,7 @@
 # S20: libproc, provider pid i ustack() dla procesów Sony
 
 Spike `op-5ry.25`. Data: 2026-10-17. Mac (M5 Pro), QEMU 11.1.2 TCG, FreeBSD stable/15
-`03d26200a`. Gałąź `spike/s20` od `e57ab6e`.
+`03d26200a`. Gałąź `spike/s20` od `ec937df`.
 
 Oznaczenia:
 

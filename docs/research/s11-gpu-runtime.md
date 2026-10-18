@@ -1,7 +1,7 @@
 # S11: runtime GPU z unemups4 (i F4: odtwarzacz zrzutów)
 
 Spike `op-5ry.15` i fundament `op-5ry.4`. Data: 2026-10-17. Mac (M5 Pro, macOS 27, MoltenVK
-z Homebrew, Vulkan 1.4.363), unemups4 @ `6774735`. Gałąź `spike/s11` od `201a265`.
+z Homebrew, Vulkan 1.4.363), unemups4 @ `6774735`. Gałąź `spike/s11` od `f58ebdc`.
 
 Oznaczenia:
 

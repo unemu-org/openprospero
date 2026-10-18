@@ -1,6 +1,6 @@
 # Utwardzenie: szkielet personality (op-5xv.6)
 
-Review linia po linii kodu z `main` @ `5647f99`. Data: 2026-10-18. Gałąź `harden/personality`.
+Review linia po linii kodu z `main` @ `3bbc86f`. Data: 2026-10-18. Gałąź `harden/personality`.
 
 Zakres:
 
@@ -29,7 +29,7 @@ i `sce_proc_free`, które zostaje tylko odłączeniem. Reszty `sce_dynlib*` nie 
 
 ## 1. Znaleziska
 
-Numery linii z `main` @ `5647f99`.
+Numery linii z `main` @ `3bbc86f`.
 
 | # | Plik:linia | Ciężar | Znalezisko | Poprawka |
 |---|---|---|---|---|

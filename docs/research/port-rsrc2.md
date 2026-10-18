@@ -1,7 +1,7 @@
 # Port z unemups4: wejścia startowe shadera z `PGM_RSRC1/2` (`graphics/drawstate`, moduł `launch`)
 
 Fragment 8-0 portu runtime GPU (`op-bmr.32`; projekt: `docs/research/port-gcn-spirv-design.md`,
-decyzja O-7 w rozdziale 09). Data: 2026-10-18. Gałąź `port/rsrc2` od `bdaef78`. Moduł `launch` w
+decyzja O-7 w rozdziale 09). Data: 2026-10-18. Gałąź `port/rsrc2` od `3853c5d`. Moduł `launch` w
 crate `opgpu-drawstate` (Rust, BSD-2-Clause, bez nowych zależności, bez `unsafe`).
 
 Oznaczenia:

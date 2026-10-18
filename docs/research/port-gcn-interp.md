@@ -4,7 +4,7 @@ Siódmy fragment portu runtime GPU (`op-bmr.7`, bead `op-bmr.22`). Przebudowany 
 rozdziału 09 („Shadery: interpreter i rekompilator”): interpreter wykonuje `cfg::Program` z
 licznikiem programu i warunkami całej fali, nigdy `structurize`.
 
-Data: 2026-10-17. Gałąź `port/gcn-interp` od `5360cdc`. Moduł `interp` w crate `opgpu-gcn` (Rust,
+Data: 2026-10-17. Gałąź `port/gcn-interp` od `08a57eb`. Moduł `interp` w crate `opgpu-gcn` (Rust,
 BSD-2-Clause, bez zależności, bez `unsafe`).
 
 Oznaczenia:

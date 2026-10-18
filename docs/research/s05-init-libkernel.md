@@ -1,7 +1,7 @@
 # S05: inicjalizacja libkernel i libc na PS4 11.00
 
 Spike `op-5ry.9`. Data: 2026-10-18. Mac (M5 Pro), QEMU TCG, FreeBSD `stable/15` @ `03d26200a599`,
-gałąź `spike/s05` od `75b615c`.
+gałąź `spike/s05` od `27d2eb0`.
 
 Oznaczenia:
 
@@ -189,7 +189,7 @@ Zmiany prototypu:
   - zaślepki Sony (`sce_s05.c`, wartości ASSUMED): 585 → 0, 605 → 0, 557 → kolejne id,
     558 → 0, 588 → 0;
   - sysctl 35/41 zwracają zera.
-- Wzięte z `spike/s02` (cherry-pick `d99c9bb`): `/dev/dmem0..2`, 5, 54, 75, 572, 586, 643
+- Wzięte z `spike/s02` (cherry-pick `ca4d8c1`): `/dev/dmem0..2`, 5, 54, 75, 572, 586, 643
   i tłumaczenie bitów 477.
 - `tests/orbis/run_s05.py`:
   - obraz VM z lokalnymi bibliotekami 11.00 (`IMAGE_EXTRA`, poza repozytorium);

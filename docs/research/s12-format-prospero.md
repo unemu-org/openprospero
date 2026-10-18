@@ -2,7 +2,7 @@ S12: PS5 7.00 format — 537 modules; differences vs PS4: 12; separate loader ne
 
 # S12: format modułów PS5 7.00
 
-Spike `op-5ry.16`. Data: 2026-10-18. Mac, bez konsoli. Gałąź `spike/s12` od `eca145e`.
+Spike `op-5ry.16`. Data: 2026-10-18. Mac, bez konsoli. Gałąź `spike/s12` od `4bbcec4`.
 
 Oznaczenia:
 

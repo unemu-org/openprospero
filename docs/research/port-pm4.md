@@ -1,7 +1,7 @@
 # Port z unemups4: dekoder PM4 i rejestry cieniowe (`graphics/pm4`)
 
 Drugi fragment portu runtime GPU (`op-bmr.7`, ADR-008). Data: 2026-10-17. Gałąź `port/pm4` od
-`5dfa963`. Crate `opgpu-pm4` w `graphics/pm4` (Rust, BSD-2-Clause, bez zależności, bez `unsafe`).
+`5bdac30`. Crate `opgpu-pm4` w `graphics/pm4` (Rust, BSD-2-Clause, bez zależności, bez `unsafe`).
 Zakres: dekodowanie i stan rejestrów. Wykonawcy (executor) tu nie ma.
 
 Oznaczenia:

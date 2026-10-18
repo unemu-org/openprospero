@@ -3,7 +3,7 @@
 Zadania `op-5ry.33` (ID virtio, sterownik gościa, pomiar) i `op-bmr.8` (przepis buildu QEMU na
 macOS, łatka do upstreamu). Data: 2026-10-17. Mac (M5 Pro, macOS 27), QEMU 11.1.2 budowany przez
 `tools/qemu/build-qemu-macos.sh`, TCG, `-cpu EPYC-Rome`, 4 vCPU. Gałąź `spike/opgpu-ping` od
-`ac0d21c`.
+`5d0bc39`.
 
 Oznaczenia:
 

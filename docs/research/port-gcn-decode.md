@@ -1,7 +1,7 @@
 # Port z unemups4: dekoder instrukcji GCN GFX7 (`graphics/gcn`)
 
 Piąty fragment portu runtime GPU (`op-bmr.7`, ADR-008) i pierwszy fragment stosu shaderów. Data:
-2026-10-17. Gałąź `port/gcn-decode` od `3c541b4`. Crate `opgpu-gcn` w `graphics/gcn` (Rust,
+2026-10-17. Gałąź `port/gcn-decode` od `9cafef5`. Crate `opgpu-gcn` w `graphics/gcn` (Rust,
 BSD-2-Clause, bez zależności, bez `unsafe`). Zakres: dekodowanie i disasembler. Interpreter i
 GCN→SPIR-V przyjdą później.
 

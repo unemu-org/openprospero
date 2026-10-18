@@ -1,7 +1,7 @@
 # S02: direct memory i flexible memory na PS4 11.00
 
 Spike `op-5ry.6`. Data: 2026-10-17. Mac (M5 Pro), QEMU TCG, FreeBSD `stable/15` @ `03d26200a599`,
-gałąź `spike/s02` od `ef1ab3f`.
+gałąź `spike/s02` od `b2c1425`.
 
 Oznaczenia:
 

@@ -1,7 +1,7 @@
 # Port z unemups4: rekompilator GCN → SPIR-V, fragment 8a (`graphics/gcn-spirv`)
 
 Pierwszy kawałek portu 8 (`op-bmr.33`; projekt: `docs/research/port-gcn-spirv-design.md`;
-decyzje: rozdział 09, „Shadery”). Data: 2026-10-18. Gałąź `port/gcn-spirv-8a` od `01a3f64`.
+decyzje: rozdział 09, „Shadery”). Data: 2026-10-18. Gałąź `port/gcn-spirv-8a` od `04b1293`.
 Crate `opgpu-gcn-spirv` (Rust, BSD-2-Clause, bez `unsafe` w bibliotece). Zależności: `opgpu-gcn`,
 `rspirv` 0.13.0 (decyzja O-4); tylko w testach `ash` 0.38.0. Obie wersje są przypięte, bo
 `Cargo.lock` nie jest trzymany (jak w pozostałych crate'ach `graphics/`).

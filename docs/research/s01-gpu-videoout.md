@@ -1,6 +1,6 @@
 # S01: urządzenie GPU i VideoOut na PS4 11.00
 
-Spike `op-5ry.5`. Data: 2026-10-17. Mac (M5 Pro), bez konsoli. Gałąź `spike/s01` od `b734ac0`.
+Spike `op-5ry.5`. Data: 2026-10-17. Mac (M5 Pro), bez konsoli. Gałąź `spike/s01` od `020b36a`.
 
 Oznaczenia:
 

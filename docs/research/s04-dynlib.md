@@ -1,7 +1,7 @@
 # S04: kontrakt dynlib, podział kernel/libkernel i prototyp loadera w kernelu
 
 Spike `op-5ry.8`. Data: 2026-10-17. Mac (M5 Pro), QEMU TCG, FreeBSD `stable/15` @ `03d26200a599`,
-gałąź `spike/s04` od `142be2d`.
+gałąź `spike/s04` od `eb6502a`.
 
 Oznaczenia:
 

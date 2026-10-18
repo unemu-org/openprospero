@@ -1,7 +1,7 @@
 # Port z unemups4: stan rysowania z rejestrów (`graphics/drawstate`)
 
 Trzeci fragment portu runtime GPU (`op-bmr.7`, ADR-008). Data: 2026-10-17. Gałąź `port/drawstate`
-od `afc5fb5`. Crate `opgpu-drawstate` w `graphics/drawstate` (Rust, BSD-2-Clause, bez `unsafe`).
+od `4756668`. Crate `opgpu-drawstate` w `graphics/drawstate` (Rust, BSD-2-Clause, bez `unsafe`).
 Jedyna zależność to `opgpu-pm4`.
 
 Oznaczenia:

@@ -1,7 +1,7 @@
 # F3: laboratorium kernela (pierwsza wersja, Mac)
 
 Fundament `op-5ry.3`. Data: 2026-10-17. Mac (M5 Pro), QEMU 11.1.2 TCG, FreeBSD `stable/15` @
-`03d26200a599`, gałąź `spike/f3` od `595a02e`. Wszystko w sekcji „Wynik” jest zmierzone na Macu.
+`03d26200a599`, gałąź `spike/f3` od `558a6b9`. Wszystko w sekcji „Wynik” jest zmierzone na Macu.
 Części na Legionie (KVM, CI) nie były uruchamiane.
 
 ## Wynik w skrócie

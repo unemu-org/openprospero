@@ -1,7 +1,7 @@
 # Port z unemups4: analiza przepływu sterowania GCN (`graphics/gcn`, moduł `cfg`)
 
 Szósty fragment portu runtime GPU (`op-bmr.7`, ADR-008). Leży między dekoderem (fragment 5) a
-interpreterem i rekompilatorem GCN→SPIR-V. Data: 2026-10-17. Gałąź `port/gcn-cfg` od `005ae5c`.
+interpreterem i rekompilatorem GCN→SPIR-V. Data: 2026-10-17. Gałąź `port/gcn-cfg` od `7fdd8c6`.
 Moduł `cfg` w crate `opgpu-gcn` (Rust, BSD-2-Clause, bez zależności, bez `unsafe`).
 
 Oznaczenia:

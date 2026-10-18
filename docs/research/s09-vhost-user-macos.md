@@ -1,7 +1,7 @@
 # S09: vhost-user w QEMU na macOS
 
 Spike `op-5ry.13`. Data: 2026-10-17. Mac (M5 Pro, macOS 27). QEMU v11.1.2 (`4fc49f4`), budowany
-lokalnie. Gałąź `spike/s09` od `b362c85`.
+lokalnie. Gałąź `spike/s09` od `9f2e980`.
 
 Oznaczenia:
 

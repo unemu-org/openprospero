@@ -1,7 +1,7 @@
 # Port z unemups4: powierzchnie (`graphics/surface`)
 
 Czwarty fragment portu runtime GPU (`op-bmr.7`, ADR-008). Data: 2026-10-17. Gałąź `port/surface`
-od `ae91852`. Crate `opgpu-surface` w `graphics/surface` (Rust, BSD-2-Clause, bez `unsafe`). Zależy
+od `d3459f1`. Crate `opgpu-surface` w `graphics/surface` (Rust, BSD-2-Clause, bez `unsafe`). Zależy
 od `opgpu-tiling`, `opgpu-drawstate` i `opgpu-pm4`.
 
 Oznaczenia:

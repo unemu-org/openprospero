@@ -1,6 +1,6 @@
 # Utwardzenie: transport opgpu i SPEC v1 (op-bmr.25)
 
-Review linia po linii kodu z `main` @ `5647f99`. Data: 2026-10-18. Gałąź `harden/opgpu`.
+Review linia po linii kodu z `main` @ `3bbc86f`. Data: 2026-10-18. Gałąź `harden/opgpu`.
 
 Zakres:
 
@@ -32,7 +32,7 @@ Reguły: ADR-010 (usuwać nieużywane) i reguły S11 z rozdziału 09.
 
 ## 1. Znaleziska
 
-Numery linii z `main` @ `5647f99`. `K` to kernel, `R` to back end Rust, `T` to testy, `Q` to
+Numery linii z `main` @ `3bbc86f`. `K` to kernel, `R` to back end Rust, `T` to testy, `Q` to
 `tools/qemu`.
 
 | # | Plik:linia | Ciężar | Znalezisko | Poprawka |

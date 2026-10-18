@@ -1,7 +1,7 @@
 # S07: strona 16 KiB na FreeBSD amd64
 
 Spike `op-5ry.11`. Data: 2026-10-17. Mac (M5 Pro), QEMU TCG, FreeBSD `stable/15` @
-`03d26200a599`, gałąź `spike/s07` od `c3b4f3b`.
+`03d26200a599`, gałąź `spike/s07` od `2f5036d`.
 
 Oznaczenia:
 

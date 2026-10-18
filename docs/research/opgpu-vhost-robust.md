@@ -1,7 +1,7 @@
 # opgpu-vhost: odporność back endu i BAR 4 jako pamięć współdzielona
 
 Zadanie `op-5ry.34`. Data: 2026-10-17. Mac (M5 Pro), QEMU 11.1.2 (`tools/qemu/build-qemu-macos.sh`,
-łatka kick-pipe), TCG, `-cpu EPYC-Rome`, 4 vCPU. Gałąź `spike/vhost-robust` od `499c479`.
+łatka kick-pipe), TCG, `-cpu EPYC-Rome`, 4 vCPU. Gałąź `spike/vhost-robust` od `417210a`.
 
 Oznaczenia:
 
