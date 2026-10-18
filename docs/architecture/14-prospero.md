@@ -10,13 +10,20 @@ tracing. Różni się tablicą syscalli, formatem modułów i urządzeniami. Wsp
 
 - **Firmware referencyjny 7.00.** To jedyny dump i ten sam, z którego mierzy orbdata
   (`ps5/firmware/7.00`: 521 `.sprx`, 12 `.self`, 3 `.elf`; dump nie zawiera kernela).
-- **Format modułów jest inny niż na PS4:**
-  - brak `PT_SCE_DYNLIBDATA`;
-  - tagi DT 0x61000041 (`ORIGINAL_FILENAME`), 0x61000043 (`MODULE_INFO`), 0x61000045
-    (`NEEDED_MODULE`), 0x61000047 (`EXPORT_LIB`), 0x61000049 (`IMPORT_LIB`);
-  - `e_shoff` wskazuje za koniec pliku, a `PT_LOAD` są ciasno upakowane w środku strony
-    (unemups4 TASK-233).
-  Loader Prospero to osobna ścieżka w `imgact_sce`, nie flaga w loaderze Orbis.
+- **Format modułów: ta sama rodzina co PS4, inny parser (S12 (`op-5ry.16`),
+  `docs/research/s12-format-prospero.md`).** 537 obrazów 7.00, 12 różnic względem PS4, każda do
+  obsłużenia w gałęzi formatu w `imgact_sce` i `sce_dynlib.c`. Osobny `imgact_prospero` nie jest
+  potrzebny. Najważniejsze różnice:
+  - brak `PT_SCE_DYNLIBDATA`: tablice dynamiczne są w zwykłym `PT_DYNAMIC` ze standardowymi
+    `DT_STRTAB`, `DT_SYMTAB`, `DT_RELA`, `DT_JMPREL`, `DT_HASH`, a leżą w `PT_LOAD` bez uprawnień,
+    który zaczyna się w ostatniej stronie 16 KiB `.bss`. Loader czyta go z pliku i go nie mapuje;
+  - tagi modułów i bibliotek 0x61000041/43/45/47/49 zamiast numerów PS4, z tym samym układem wartości;
+  - 5 `PT_LOAD` (X, R, RW, RW, bez uprawnień), `PT_GNU_RELRO` zamiast `PT_SCE_RELRO`, `p_align` TLS 0;
+  - procparam 0x60 B, wersja SDK w górnej połowie u64 na +0x10;
+  - bez zmian: `e_type`, typy relokacji, hash NID (algorytm PS4 nazywa 84,1% importów), moduleparam,
+    rtld w libkernel z 599/596, więc podział kernel/libkernel z rozdziału 04 obowiązuje.
+  Format wybiera się **per obraz**, nie per proces: zrzut PS5 zawiera moduł w formacie PS4
+  (`store.prx`). `e_shoff` za końcem pliku występuje tylko w 2 plikach; loader i tak nie czyta sekcji.
 - **Tablica syscalli bez nazw.** ATL-88 zna 374 numery; tylko na PS5 są 140, 701–723 i 725–728.
   orbatlas decision-20 zakazuje nadawania nazw i arności numerom PS5 bez dowodu. Semantykę ustalamy
   tracingiem na konsoli (S13 (`op-5ry.17`), S14 (`op-5ry.18`)).
@@ -40,7 +47,8 @@ tracing. Różni się tablicą syscalli, formatem modułów i urządzeniami. Wsp
 
 ## Niewiadome
 
-- Format modułów i loader: S12 (`op-5ry.16`).
+- Znaczenie dodatkowych pól procparam PS5 (+0x10 dolna połowa, +0x58): bead z S12.
+- Na czym M4.0 testuje exec: brak odszyfrowanego pliku wykonywalnego gry PS5 (bead z S12).
 - Semantyka syscalli PS5: S13 (`op-5ry.17`).
 - Harness PS5: S14 (`op-5ry.18`).
 - authinfo: S16 (`op-5ry.20`).

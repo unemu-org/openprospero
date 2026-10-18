@@ -70,6 +70,9 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
     `/system/common/lib` przez 594;
   - init libc (`libSceLibcInternal`) to 3 kroki przed `module_start`: preinit (mutex Atexit,
     `_sceLibcParam` z procparam), 4 konstruktory, potem `module_start`.
+- **Format PS5 (S12):** ten sam loader z drugą tablicą: inna funkcja „adres → offset w pliku”, numery
+  tagów PS5, pominięty `PT_LOAD` bez uprawnień, `PT_GNU_RELRO`. Format wybiera się per obraz
+  (`PT_SCE_DYNLIBDATA` obecny → PS4). Szczegóły w rozdziale 14.
 - **Kod:** C w kernelu, licencja BSD. Loader unemups4 (Rust) służy jako specyfikacja wykonywalna i
   wyrocznia różnicowa, nie jako kod do przeniesienia 1:1.
 
@@ -109,7 +112,6 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
 
 - Podział pracy kernel/libkernel i koszt relokacji w kernelu: S04 (`op-5ry.8`).
 - Co konsola robi z importem bez eksportu (S05 wiąże z 0): bead z S05.
-- Format modułów PS5: S12 (`op-5ry.16`).
 
 ## Źródła
 

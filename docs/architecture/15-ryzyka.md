@@ -45,7 +45,7 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 | Equeue = kqueue (06) | S03 | **Potwierdzone:** kqueue + namedobj; filtry Sony w wolnym slocie −12 bez zmian w drzewie (do potwierdzenia w M3) | Własny obiekt zdarzeń w `sys/compat/sce` albo hak w `kern_event.c` (ADR-011) | średni |
 | Drzewo plików = jail + nullfs (07) | S18 | Kod Sony zależy od zachowań, których nullfs nie daje | Warstwa ścieżek w personality (wzór `kern_alternate_path`) | średni |
 | Spójność pamięci w runtime (09) | S10 | Koszt hashowania i kopii jest za duży | Ochrona zapisu stron eksportowana przez kernel | średni |
-| Loader PS5 jako gałąź `imgact_sce` (14) | S12 | Format PS5 wymaga osobnego loadera | Osobny `imgact_prospero` | średni |
+| Loader PS5 jako gałąź `imgact_sce` (14) | S12 | **Potwierdzone:** 12 różnic, wszystkie w parserze jednego obrazu; format per obraz | Osobny `imgact_prospero` | średni |
 | DTrace jako jedyny tracing (10) | S17 | **Potwierdzone** z hakiem `SYSTRACE_ABI_HEADER` (ADR-011) | Sondy SDT ręcznie w adapterach | mały |
 | Mac jako host M5 (13) | S09 | **Potwierdzone z zastrzeżeniem:** własny build QEMU z vhost-user i 3-liniową łatką (ADR-011) | Główna pętla M5 na Legionie bez okna | mały |
 | Build przez `make.py` na hoście (13) | S08 | **Potwierdzone na macOS** (jedna łatka hosta); Linux: S08b | VM-ka buildowa FreeBSD na Legionie | mały |
