@@ -159,7 +159,10 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   - tryby, w których GCN zachowuje denormale f32, idą przez strażnika i soft float na liczbach
     całkowitych (bitowo zgodny z CPU; ×1,86 na zwykłych danych, ×10,6 na danych pełnych denormali);
   - RTZ, IEEE = 1 i operacje f64 to nazwany błąd; soft f64 na `Int64` jest możliwy później;
-  - bity NaN: decyzja właściciela (poprawka ×1,27 albo nazwane odstępstwo).
+  - bity NaN (decyzja właściciela 2026-10-18): domyślnie zachowane jak na GCN, przez poprawkę w
+    shaderze (×1,27); jeden globalny przełącznik runtime wybiera nazwane odstępstwo (NaN z bitami
+    hosta) do pomiarów wydajności. Przełącznik nie jest ustawieniem per gra (zasada S11) i każdy
+    raport testu podaje, w którym trybie działał.
   Nigdy nie przyjmujemy po cichu zachowania hosta.
 - **Drabina kompilacji shadera (S21).** Kompilator Metal (backend AGX Apple, nie MoltenVK) wywraca się
   przy ponad ~135 jednocześnie żywych wartościach 32-bitowych w 5,7–9,4% modułów, deterministycznie, ale
