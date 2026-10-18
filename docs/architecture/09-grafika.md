@@ -178,6 +178,23 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   `bufferDeviceAddress`. Nie ma śledzenia pochodzenia V# ani pól V# w push constants. Pochodzenie
   statyczne zostaje tylko dla T# i S#, bo próbkowanie wymaga prawdziwego `VkImage` i samplera.
   Interfejs ABI hosta jest jeden i wąski, a należy do wykonawcy (port 9).
+- **Sterowanie per linia: model „tylko zawężanie” (port 8c, decyzja właściciela 2026-10-18,
+  `docs/research/port-gcn-spirv-8c.md`, „Model per-lane v2”).** Wywołanie omija ramię testu EXEC
+  własnym bitem EXEC. To jest zgodne ze sprzętem tylko wtedy, gdy EXEC nie oddaje mu linii w trakcie
+  omijania i gdy wywołanie nie wykonuje kodu, którego sprzęt nie wykonał. Pierwszy model (v1, śledzenie
+  skutków) łamał się w każdej rundzie review (w tym 6 złych wyników na GPU i programy wieszające GPU),
+  więc reguły wymuszają to konstrukcją:
+  - w obszarze per linia zapis EXEC musi dać podzbiór linii, które wykonują bieżącą wizytę obszaru
+    (`in_visit`); zawężenia (`s_and`/`s_andn2` z EXEC, `s_and_saveexec`, `v_cmpx`) zawsze, przywrócenie
+    tylko maską zapisaną w tej samej wizycie najgłębszego obszaru; reszta to nazwany błąd;
+  - ramię dla linii spoza EXEC jest puste (wyjątek: test wyjścia pętli z samym `break`); ramię aktywne
+    kończy się na scaleniu; `s_endpgm` i powrót z podprogramu w obszarze per linia to nazwany błąd;
+  - wartość skalarna zapisana w obszarze jest po nim nieczytelna dla VALU, skoków i komunikatów;
+  - if/else z LLVM to dwa kolejne obszary i przechodzi bez kosztu.
+  Pokrycie po zmianie (MEASURED): LLVM 60/159, unemups4 131/201, każdy przetłumaczony program zgodny
+  z interpreterem; reszta to nazwane błędy (najczęściej SCC maski per linia przy `kill`, op-3yj.3).
+  Program, który na sprzęcie się nie kończy, nie kończy się też w tłumaczeniu; ograniczenie czasu
+  dyspozycji należy do wykonawcy (op-3yj.4).
 - **Pozostałe ustalenia portu 8:** skok `s_cbranch_vcc*` po rozbieżnym `v_cmp` dostaje lekką analizę
   jednolitości, a co nieudowodnione, to nazwany błąd; emiter SPIR-V to `rspirv` (Apache-2.0); wejścia
   startowe shadera z `RSRC2` dekoduje `opgpu-drawstate`; test różnicowy działa na MoltenVK, lavapipe
@@ -206,7 +223,7 @@ Strategia: S10 (`op-5ry.14`).
 | Dekoder GCN (GFX7) | `graphics/gcn` (`opgpu-gcn`): wszystkie 17 kodowań, 1 189 opcode'ów z przewodnika ISA Sea Islands z erratami potwierdzonymi przez LLVM i ACO; nazwany błąd zamiast „nieznanej instrukcji”; wyrocznia: 20 724 kodowań z `llvm-mc -mcpu=gfx701` (LLVM nie deasembluje GFX7, więc korpus powstaje przez asemblację); interpreter i GCN → SPIR-V to kolejne fragmenty (port 5) |
 | Przepływ sterowania GCN | `graphics/gcn::cfg`: zasięg programu z przejścia od offsetu 0 (GNM podaje adres, nie długość), warunki `s_cbranch_*` całofalowe jak w przewodniku ISA (VCCZ = VCC == 0), wywołanie fetch shadera jako terminator `Call` bez sklejania strumieni, drzewo regionów dla SPIR-V; każdy nieobsługiwany kształt to nazwany błąd (port 6) |
 | Interpreter GCN | `graphics/gcn::interp`: fala 64 linii po `cfg::Program`, warunki całofalowe, MODE (denormale, IEEE, DX10_CLAMP), pamięć przez trait, obrazy przez trait `Images` (adresowanie tekseli i filtrowanie to jednostka tekstur, poza przewodnikiem); 591 opcode'ów z cytatem strony przewodnika; przypadki testowe w `tests/data/interp_cases.txt` do odtworzenia na PS4; 35 otwartych pytań semantycznych (port 7) |
-| Rekompilator GCN → SPIR-V | `graphics/gcn-spirv` (`opgpu-gcn-spirv`, `rspirv`): jedno wywołanie na linię, rejestry bez wartości domyślnych, wąski `HostAbi` należący do wykonawcy; 8a: SALU, `exp`, `v_interp`; 8b: VALU z maskami per linia (`Spread`: Wave/Lane/Any; maska linii czytana jako wartość to nazwany błąd), polityka float z S21, statyczna kontrola indeksów rejestrów względem przydziału, wspólna z interpreterem tablica typów operandów; reszta to nazwany `CompileError`; testy na MoltenVK (`spirv-val`, test różnicowy z interpreterem) |
+| Rekompilator GCN → SPIR-V | `graphics/gcn-spirv` (`opgpu-gcn-spirv`, `rspirv`): jedno wywołanie na linię, rejestry bez wartości domyślnych, wąski `HostAbi` należący do wykonawcy; 8a: SALU, `exp`, `v_interp`; 8b: VALU z maskami per linia (`Spread`: Wave/Lane/Any; maska linii czytana jako wartość to nazwany błąd), polityka float z S21, statyczna kontrola indeksów rejestrów względem przydziału, wspólna z interpreterem tablica typów operandów; 8c: przepływ sterowania z drzewa regionów, skoki całofalowe, analiza jednolitości VCC, model per linia „tylko zawężanie”, wklejone wywołanie fetch shadera; reszta to nazwany `CompileError`; testy na MoltenVK (`spirv-val`, test różnicowy z interpreterem) |
 | Transport vhost-user (host) | `graphics/transport/vhost` (`opgpu-vhost`, Rust, tylko libc); po stronie QEMU urządzenie `vhost-user-test-device-pci` z naszym ID, pamięć gościa `memory-backend-shm,share=on` (S09) |
 | Transport lokalny (bare metal) | `graphics/transport/local` |
 | AGC (M7) | `graphics/agc/` |

@@ -10,7 +10,7 @@ use rspirv::spirv::{Op, Word};
 use super::fp::{self, add, mul, slow_case, Env, DEFAULT_NAN};
 use super::{Lane, Out};
 use crate::abi::Fault;
-use crate::regs::{abi, unimplemented, CResult, Ctx, Wide};
+use crate::regs::{unimplemented, CResult, Ctx, Wide};
 use crate::spv::{glsl, Spv};
 
 type R<T> = Result<T, rspirv::dr::Error>;
@@ -355,9 +355,7 @@ pub(super) fn lane(c: &mut Ctx, l: &mut Lane) -> CResult<Out> {
             let ok = div_scale_ok(&mut c.s, den, num)?;
             let bad = bnot(&mut c.s, ok)?;
             let when = band(&mut c.s, bad, l.live)?;
-            c.abi
-                .fault(&mut c.s, Fault::DivScale, o, when)
-                .map_err(abi(Some(o)))?;
+            c.fault_stop(Fault::DivScale, o, when)?;
             let a = l.inputs(c, 1)?;
             let r = fp::out(&mut c.s, e, s0, &a)?;
             let f = c.s.boolc(false);
@@ -376,9 +374,7 @@ pub(super) fn lane(c: &mut Ctx, l: &mut Lane) -> CResult<Out> {
                 crate::abi::StateReg::Vcc(crate::abi::Half::Hi),
             )?;
             let when = band(&mut c.s, vcc, l.live)?;
-            c.abi
-                .fault(&mut c.s, Fault::DivFmas, o, when)
-                .map_err(abi(Some(o)))?;
+            c.fault_stop(Fault::DivFmas, o, when)?;
             let r = fp::fma_flushed(&mut c.s, x, y, z)?;
             Out::D(fp::out(&mut c.s, e, r, &a)?)
         }

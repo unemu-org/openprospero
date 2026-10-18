@@ -13,7 +13,8 @@
 //!   from a checkout named by `UNEMUPS4`; `#[ignore]`d like `graphics/gcn`'s corpus tests.
 //!
 //! MODE is the games' (0xC0, S21) and the interpreter's default (0); waves start with
-//! random SGPRs and VGPRs and a random EXEC.
+//! random SGPRs and VGPRs and a random EXEC. `CORPORA_ONLY=<name>` runs one program,
+//! `CORPORA_TRACE=1` names each program and refusal.
 
 mod support;
 
@@ -40,16 +41,23 @@ impl Rng {
 
 fn wave(rng: &mut Rng, mode: u32) -> Wave {
     let mut w = Wave::default();
+    // SGPRs: random bits, or small integers (loop bounds in user data).
     for r in w.sgpr.iter_mut() {
-        *r = rng.next() as u32;
+        *r = if !rng.next().is_multiple_of(4) {
+            (rng.next() % 12) as u32
+        } else {
+            rng.next() as u32
+        };
     }
+    // VGPRs: per register, floats of moderate size (as shader inputs are), small
+    // integers (loop bounds, indices) or random bits.
     for v in w.vgpr.iter_mut().take(64) {
+        let kind = rng.next() % 6;
         for x in v.iter_mut() {
-            // Mostly floats of moderate size, as shader inputs are.
-            *x = if rng.next().is_multiple_of(4) {
-                rng.next() as u32
-            } else {
-                ((rng.next() % 2000) as f32 / 16.0 - 60.0).to_bits()
+            *x = match kind {
+                0 => rng.next() as u32,
+                1..=3 => (rng.next() % 12) as u32,
+                _ => ((rng.next() % 2000) as f32 / 16.0 - 60.0).to_bits(),
             };
         }
     }
@@ -76,17 +84,46 @@ struct Tally {
     agree: usize,
     /// Runs where the interpreter stopped with an error and the module faulted.
     faults: usize,
+    /// Runs not made: the interpreter's step limit, in MODE 0xC0 and in MODE 0.
+    step_limit: [usize; 2],
+    /// The same runs by program name and MODE (review round 3: asserted by name).
+    step_names: Vec<(String, u32)>,
+    /// Programs translated but never run (every run hit the step limit).
+    not_run: usize,
     refused: BTreeMap<&'static str, usize>,
+    /// Programs translated for one wave and refused for a later one (review S5).
+    refused_later: Vec<String>,
     bad: Vec<String>,
 }
 
-fn run(vk: &Vk, t: &mut Tally, name: &str, code: &[u32], rng: &mut Rng) {
+/// The waves of program `name` come from a generator seeded by the corpus seed and the
+/// name (FNV-1a), so that they do not depend on the programs before it (review round 3).
+fn run(vk: &Vk, t: &mut Tally, name: &str, code: &[u32], seed: u64) {
+    if std::env::var("CORPORA_ONLY").is_ok_and(|o| o != name) {
+        return;
+    }
+    let h = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    let rng = &mut Rng((seed ^ h) | 1);
+    if std::env::var_os("CORPORA_TRACE").is_some() {
+        eprintln!("program {name}");
+    }
     let Ok(p) = Program::build(code, Kind::Shader) else {
         return;
     };
     t.programs += 1;
     let mut first = true;
-    for mode in [0xc0, 0x00] {
+    let mut compared = false;
+    // Two compared runs (MODE 0xC0 and 0), trying up to eight waves: a wave that does not
+    // end within the interpreter's step limit is not run.
+    let mut runs = 0;
+    for k in 0..8 {
+        if runs == 2 {
+            break;
+        }
+        let mode = if runs == 0 { 0xc0 } else { 0x00 };
+        let _ = k;
         let w = wave(rng, mode);
         let mut abi = StateAbi::for_wave(&w);
         let words = match compile_with(&p, &mut abi, &support::options()) {
@@ -94,6 +131,11 @@ fn run(vk: &Vk, t: &mut Tally, name: &str, code: &[u32], rng: &mut Rng) {
             Err(e) => {
                 if first {
                     *t.refused.entry(e.reason()).or_default() += 1;
+                    if std::env::var_os("CORPORA_TRACE").is_some() {
+                        eprintln!("  {name}: {e}");
+                    }
+                } else {
+                    t.refused_later.push(format!("{name}: {e}"));
                 }
                 return;
             }
@@ -106,7 +148,18 @@ fn run(vk: &Vk, t: &mut Tally, name: &str, code: &[u32], rng: &mut Rng) {
             t.validated += 1;
         }
         first = false;
-        let (wf, r) = support::run_interp(w.clone(), Regions::default(), &p);
+        let (wf, r) =
+            support::run_interp_limit(w.clone(), Regions::default(), &p, &BTreeMap::new(), steps());
+        // A wave that does not end within the interpreter's step limit (a loop bound
+        // from random input) is not run on the GPU, where nothing stops it.
+        if r == Err(opgpu_gcn::interp::InterpError::StepLimit) {
+            t.step_limit[runs] += 1;
+            t.step_names.push((name.to_string(), mode));
+            if std::env::var_os("CORPORA_TRACE").is_some() {
+                eprintln!("  {name}: step limit (MODE {mode:#x})");
+            }
+            continue;
+        }
         let (inp, lds) = support::inputs(&w);
         let out = match vk.run(&words, &[&inp, &lds], OUT_REC as usize * LANES) {
             Ok(o) => o,
@@ -115,6 +168,8 @@ fn run(vk: &Vk, t: &mut Tally, name: &str, code: &[u32], rng: &mut Rng) {
                 return;
             }
         };
+        compared = true;
+        runs += 1;
         match &r {
             Ok(o) => {
                 if let Err(e) = support::compare(&out, &abi.spread, &wf, o, support::nan_mode()) {
@@ -133,17 +188,43 @@ fn run(vk: &Vk, t: &mut Tally, name: &str, code: &[u32], rng: &mut Rng) {
             }
         }
     }
-    t.agree += 1;
+    if compared {
+        t.agree += 1;
+    } else {
+        t.not_run += 1;
+    }
+}
+
+/// The interpreter's step limit: `support::STEP_LIMIT`, or CORPORA_STEPS (review T5: a
+/// higher limit runs no further program, see the 8c research note).
+fn steps() -> u64 {
+    std::env::var("CORPORA_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(support::STEP_LIMIT)
 }
 
 fn report(t: &Tally, what: &str, vk: &Vk) {
     eprintln!(
         "{what}: {} programs, {} translated and pass spirv-val, {} agree with the \
-         interpreter in MODE 0xC0 and 0 on {} ({} runs: interpreter error = module fault)",
-        t.programs, t.validated, t.agree, vk.name, t.faults
+         interpreter in MODE 0xC0 and 0 on {} ({} runs: interpreter error = module fault; \
+         runs not made at the step limit of {}: {} in MODE 0xC0, {} in MODE 0; {} programs \
+         never run)",
+        t.programs,
+        t.validated,
+        t.agree,
+        vk.name,
+        t.faults,
+        steps(),
+        t.step_limit[0],
+        t.step_limit[1],
+        t.not_run
     );
     for (why, n) in &t.refused {
         eprintln!("  refused ({n}): {why}");
+    }
+    for r in &t.refused_later {
+        eprintln!("  REFUSED FOR A LATER WAVE {r}");
     }
     for b in &t.bad {
         eprintln!("  MISMATCH {b}");
@@ -163,7 +244,7 @@ fn llvm_programs_agree() {
         .collect();
     let text = std::fs::read_to_string(data.join("cfg_corpus.txt")).unwrap();
     let mut t = Tally::default();
-    let mut rng = Rng(0x11b4_c0a5_2026_1018);
+    let seed = 0x11b4_c0a5_2026_1018;
     for l in text.lines().filter(|l| !l.starts_with('#')) {
         let mut f = l.split('\t');
         let name = f.next().unwrap();
@@ -176,13 +257,25 @@ fn llvm_programs_agree() {
             .split(' ')
             .map(|h| u32::from_str_radix(h, 16).unwrap())
             .collect();
-        run(&vk, &mut t, name, &code, &mut rng);
+        run(&vk, &mut t, name, &code, seed);
     }
     report(&t, "LLVM", &vk);
     assert!(t.bad.is_empty(), "{} mismatches", t.bad.len());
+    assert!(t.refused_later.is_empty(), "{:?}", t.refused_later);
     assert_eq!(t.programs, 159);
-    assert_eq!(t.validated, t.agree);
-    assert_eq!(t.agree, 39);
+    assert_eq!(t.validated, 60);
+    assert_eq!(t.validated, t.agree + t.not_run);
+    // Reviews T5 and round 3: the runs not made at the step limit, by name (a loop bound
+    // from random input; the waves of a program depend on its name only).
+    if steps() == support::STEP_LIMIT {
+        assert_eq!(t.step_names, llvm_step_limit());
+    }
+}
+
+/// MEASURED: the LLVM runs not made at the step limit, by program and MODE.
+fn llvm_step_limit() -> Vec<(String, u32)> {
+    let l = [("random_106", 0xc0)];
+    l.iter().map(|(n, m)| (n.to_string(), *m)).collect()
 }
 
 fn unemups4() -> PathBuf {
@@ -213,7 +306,7 @@ fn unemups4_programs_agree() {
         .collect();
     files.sort();
     let mut t = Tally::default();
-    let mut rng = Rng(0x0e9c_5a45_2026_1018);
+    let seed = 0x0e9c_5a45_2026_1018;
     for f in &files {
         let b = std::fs::read(f).unwrap();
         let code = if f.to_string_lossy().ends_with(".sb") {
@@ -226,9 +319,12 @@ fn unemups4_programs_agree() {
             words(&b)
         };
         let name = f.file_name().unwrap().to_string_lossy().to_string();
-        run(&vk, &mut t, &name, &code, &mut rng);
+        run(&vk, &mut t, &name, &code, seed);
     }
     report(&t, "unemups4", &vk);
     assert!(t.bad.is_empty(), "{} mismatches", t.bad.len());
-    assert_eq!(t.validated, t.agree);
+    assert!(t.refused_later.is_empty(), "{:?}", t.refused_later);
+    assert_eq!(t.validated, t.agree + t.not_run);
+    assert_eq!((t.programs, t.validated), (201, 131));
+    assert!(t.step_names.is_empty());
 }

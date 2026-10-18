@@ -10,10 +10,10 @@
 //! parameters are interpolated, what a runtime fault does) goes through the narrow
 //! [`HostAbi`]; this crate never names a binding, a push constant or a builtin.
 //!
-//! Port pieces 8a and 8b (`docs/research/port-gcn-spirv-8a.md`, `port-gcn-spirv-8b.md`;
-//! design: `port-gcn-spirv-design.md`): straight-line programs of scalar and vector ALU
-//! instructions, `exp` and `v_interp_*`. Every other opcode family, control flow and
-//! subroutines are named [`CompileError`]s until their piece lands. Semantics follow
+//! Port pieces 8a to 8c (`docs/research/port-gcn-spirv-8a.md`, `-8b.md`, `-8c.md`;
+//! design: `port-gcn-spirv-design.md`): scalar and vector ALU instructions, `exp`,
+//! `v_interp_*`, structured control flow and the fetch-shader call (`flow.rs`). Memory,
+//! images and LDS are named [`CompileError`]s until their piece lands. Semantics follow
 //! `opgpu_gcn::interp` instruction by instruction; the differential test
 //! (`tests/differential.rs`) runs both on the interpreter's known-answer cases.
 //!
@@ -27,6 +27,7 @@
 pub mod abi;
 mod error;
 pub mod float;
+mod flow;
 mod io;
 mod mask;
 mod regs;
@@ -39,13 +40,15 @@ pub use error::CompileError;
 pub use rspirv;
 pub use spv::Spv;
 
-use opgpu_gcn::cfg::{Kind, Program, Terminator};
+use std::collections::BTreeMap;
+
+use opgpu_gcn::cfg::{Kind, Program};
 use opgpu_gcn::decode::{Format, Instruction};
 use opgpu_gcn::interp::NO_EFFECT;
 use rspirv::binary::Assemble;
 use rspirv::spirv::FunctionControl;
 
-use regs::{abi, unimplemented, CResult, Ctx, Launch, View};
+use regs::{abi, unimplemented, unsupported, CResult, Ctx, Launch, View};
 
 /// What a NaN result holds (chapter 09; owner's decision 2026-10-18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -73,19 +76,36 @@ pub fn compile(p: &Program, host: &mut dyn HostAbi) -> Result<Vec<u32>, CompileE
     compile_with(p, host, &Options::default())
 }
 
-/// Translate `p` into a SPIR-V module (words) run through `host`.
+/// Translate `p` into a SPIR-V module (words) run through `host`, with no subroutines.
 pub fn compile_with(
     p: &Program,
     host: &mut dyn HostAbi,
     opts: &Options,
 ) -> Result<Vec<u32>, CompileError> {
+    compile_full(p, &BTreeMap::new(), host, opts)
+}
+
+/// How many times a program is translated at most while loop-header assumptions are
+/// widened (`flow.rs`).
+const ATTEMPTS: usize = 8;
+
+/// Translate `p` with the subroutines it may call (`s_swappc_b64`), by entry VA (the GNM
+/// fetch shaders; `gcn::interp::Env::subroutines`).
+pub fn compile_full(
+    p: &Program,
+    subs: &BTreeMap<u64, Program>,
+    host: &mut dyn HostAbi,
+    opts: &Options,
+) -> Result<Vec<u32>, CompileError> {
     if p.kind != Kind::Shader {
         return Err(CompileError::Shape(
-            "a subroutine is translated at its call site (port 8c)",
+            "a subroutine is translated at its call site",
         ));
     }
-    if p.blocks.len() != 1 || p.blocks[0].term != Terminator::End {
-        return Err(CompileError::Shape("control flow (port 8c)"));
+    if subs.values().any(|s| s.kind != Kind::Subroutine) {
+        return Err(CompileError::Shape(
+            "a registered subroutine that is a shader",
+        ));
     }
     let launch = Launch {
         sgprs: host.sgpr_allocation().map_err(abi(None))?.min(104),
@@ -93,39 +113,91 @@ pub fn compile_with(
         mode: host.initial_mode().map_err(abi(None))?,
         nan: opts.nan,
     };
+    let vskip = launch.mode >> 28 & 1 == 1
+        || std::iter::once(p)
+            .chain(subs.values())
+            .any(|q| q.insts.iter().any(|(_, i)| writes_mode(i)));
+    let mut hints = flow::Hints::new();
+    for _ in 0..ATTEMPTS {
+        if let Some(words) = attempt(p, subs, host, launch, vskip, &mut hints)? {
+            return Ok(words);
+        }
+    }
+    Err(CompileError::Shape(
+        "loop-header facts do not settle (translation attempts exhausted)",
+    ))
+}
+
+/// Whether `i` may write MODE (and so VSKIP).
+fn writes_mode(i: &Instruction) -> bool {
+    matches!(
+        i.name(),
+        "s_setreg_b32" | "s_setreg_imm32_b32" | "s_setvskip"
+    )
+}
+
+/// One translation; `None` when a loop header's assumption had to be widened.
+fn attempt(
+    p: &Program,
+    subs: &BTreeMap<u64, Program>,
+    host: &mut dyn HostAbi,
+    launch: Launch,
+    vskip: bool,
+    hints: &mut flow::Hints,
+) -> Result<Option<Vec<u32>>, CompileError> {
     let mut s = Spv::new();
     host.begin(&mut s).map_err(abi(None))?;
     let void = s.t.void;
     let fn_ty = s.b.type_function(void, []);
-    let main =
+    // The program is a function of its own: s_endpgm anywhere is OpReturn. Its block 0
+    // holds what the translation hoists (the lane index, the code VA); the program starts
+    // in block 1.
+    let prog =
         s.b.begin_function(void, None, FunctionControl::NONE, fn_ty)?;
-    // Block 0 receives the registers' values at wave start once the program is
-    // translated: only then is it known which registers are read before they are
-    // written. The program itself is block 1.
     s.b.begin_block(None)?;
     s.b.select_block(None)?;
     let body = s.b.begin_block(None)?;
-
     let mut c = Ctx::new(s, host, launch);
-    let Some(((_, last), insts)) = p.instructions(0).split_last() else {
-        return Err(CompileError::Shape("empty program"));
-    };
-    if last.name() != "s_endpgm" {
+    c.vskip_possible = vskip;
+    let mut e = flow::Emitter::new(p, None, subs, hints);
+    if e.program(&mut c)? {
         return Err(CompileError::Shape(
             "the program does not end with s_endpgm",
         ));
     }
-    for (o, i) in insts {
-        step(&mut c, *o, i)?;
+    let retry = e.retry;
+    let end = e
+        .ends
+        .iter()
+        .skip(1)
+        .fold(e.ends.first().cloned(), |a, b| a.map(|a| a.join(b)));
+    c.s.b.select_block(Some(0))?;
+    c.s.b.branch(body)?;
+    c.s.b.end_function()?;
+    if retry {
+        return Ok(None);
     }
+    let Some(end) = end else {
+        return Err(CompileError::Shape("the program never ends"));
+    };
+
+    // main: the registers' values at wave start (block 0, filled last: only then is it
+    // known which may be read before written), the program, the ABI's end.
+    let main =
+        c.s.b
+            .begin_function(void, None, FunctionControl::NONE, fn_ty)?;
+    c.s.b.begin_block(None)?;
+    c.s.b.select_block(None)?;
+    let run = c.s.b.begin_block(None)?;
+    c.s.b.function_call(void, None, prog, [])?;
+    c.restore(end);
     let mut view = View {
         s: &mut c.s,
         regs: &mut c.regs,
-        spread: &c.spread,
+        flow: &c.flow,
     };
     c.abi.end(&mut view).map_err(abi(None))?;
     c.s.b.ret()?;
-
     c.s.b.select_block(Some(0))?;
     for r in c.regs.read_first.clone() {
         // MODE starts with the value the float lowering was chosen for.
@@ -136,14 +208,15 @@ pub fn compile_with(
         };
         c.init(r, v)?;
     }
-    c.s.b.branch(body)?;
+    c.s.b.branch(run)?;
     c.s.b.end_function()?;
 
     c.abi.entry(&mut c.s, main).map_err(abi(None))?;
-    Ok(c.s.b.module().assemble())
+    Ok(Some(c.s.b.module().assemble()))
 }
 
-fn step(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
+/// Translate one instruction that is not a block's branch.
+pub(crate) fn step(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     c.at(o, i);
     let name = i.name();
     if NO_EFFECT.contains(&name) {
@@ -156,11 +229,13 @@ fn step(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         i.format,
         Format::Sop2 | Format::Sopk | Format::Sop1 | Format::Sopc | Format::Sopp | Format::Smrd
     );
+    // Decided before the instruction, from the facts it reads.
+    let exec_ok = c.divergent() == 0 || salu::exec_write_ok(c, i);
     // MODE.VSKIP (bit 28) skips "valu, vmem, export, lds, gds" (guide table 3.3, page
     // 3-5; S_SETVSKIP, page 12-37); VINTRP counts as vector (ASSUMED, as `gcn::interp`).
-    // Vector instructions are emitted under a test of it, unless VSKIP cannot be set
-    // (MODE is not written before and starts with it clear).
-    if !scalar && (c.regs.written(StateReg::Mode) || c.launch.mode >> 28 & 1 == 1) {
+    // Vector instructions are emitted under a test of it when VSKIP can be set somewhere
+    // in the program.
+    if !scalar && c.vskip_possible {
         let mode = c.get(StateReg::Mode)?;
         let u32 = c.s.t.u32;
         let k = c.s.u32c(1 << 28);
@@ -173,11 +248,30 @@ fn step(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         c.s.b.branch_conditional(run, then, merge, [])?;
         c.s.b.begin_block(Some(then))?;
         instruction(c, o, i)?;
+        exec_rule(c, o, i, exec_ok)?;
         c.s.b.branch(merge)?;
         c.s.b.begin_block(Some(merge))?;
+        c.done();
         return Ok(());
     }
-    instruction(c, o, i)
+    instruction(c, o, i)?;
+    exec_rule(c, o, i, exec_ok)?;
+    c.done();
+    Ok(())
+}
+
+/// Model v2, rules R-a and R-b: an EXEC write in a per-lane instance that is not
+/// [`salu::exec_write_ok`] is a named error.
+fn exec_rule(c: &Ctx, o: usize, i: &Instruction, ok: bool) -> CResult<()> {
+    if !ok && c.touched.iter().any(|r| matches!(r, StateReg::Exec(_))) {
+        return Err(unsupported(
+            o,
+            i,
+            "an EXEC write under per-lane control flow that may add lanes outside the \
+             region's current visit (model v2, rules R-a and R-b)",
+        ));
+    }
+    Ok(())
 }
 
 fn instruction(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {

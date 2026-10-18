@@ -8,7 +8,9 @@
 //! * Binding 1 (`LDS`, read-only): the wave's LDS, as words.
 //! * Binding 2 (`OUT`): per lane, [`OUT_REC`] words: the final state in the same layout,
 //!   the fault mask at [`FAULTS`], then the exports ([`EXPORTS`], 8 words each) and the
-//!   messages ([`MESSAGES`], 4 words each).
+//!   messages ([`MESSAGES`], 4 words each), in the order the invocation ran them. Only
+//!   exports in which the lane is in EXEC are recorded: what a lane outside EXEC exports
+//!   has no effect, and under per-lane control flow (port 8c) a lane may skip it.
 //!
 //! `v_interp_*` reads its parameters from the LDS image exactly as `gcn::interp` does
 //! (guide 10.3.2; layout ASSUMED there, `Q-interp-layout`): the production ABI (port 9)
@@ -45,6 +47,8 @@ pub const OUT_REC: u32 = MESSAGES + 4 * MAX_MESSAGES as u32;
 /// Fault bit: a `v_interp_*` parameter outside the LDS allocation (`gcn::interp`'s
 /// "parameter outside the LDS allocation").
 pub const FAULT_INTERP_LDS: u32 = 1 << 8;
+/// Fault bit: more exports or messages than the record holds.
+pub const FAULT_RECORDS: u32 = 1 << 9;
 /// The code VA every program runs at (as `gcn`'s interp_cases test).
 pub const CODE_VA: u64 = 0x1000_0000;
 
@@ -104,6 +108,8 @@ pub struct StateAbi {
     output: Word,
     ptr_u32: Word,
     index_var: Word,
+    exports: Word,
+    messages: Word,
 }
 
 impl Default for StateAbi {
@@ -118,6 +124,8 @@ impl Default for StateAbi {
             output: 0,
             ptr_u32: 0,
             index_var: 0,
+            exports: 0,
+            messages: 0,
         }
     }
 }
@@ -170,6 +178,58 @@ impl StateAbi {
         let base = spv.op2(Op::IMul, u32, lane, r)?;
         let w = spv.u32c(word);
         Ok(spv.add(u32, base, w)?)
+    }
+
+    /// Store `v` at word `base + k` of this lane's output record, `k` a u32 word.
+    fn put_at(&mut self, spv: &mut Spv, base: u32, k: Word, v: Word) -> R<()> {
+        let u32 = spv.t.u32;
+        let idx = self.at(spv, OUT_REC, base)?;
+        let idx = spv.add(u32, idx, k)?;
+        let p = self.element(spv, self.output, idx)?;
+        Ok(spv.store(p, v)?)
+    }
+
+    /// The next record of a runtime counter `var` of at most `max`, or a fault.
+    fn record(
+        &mut self,
+        spv: &mut Spv,
+        var: Word,
+        max: usize,
+        f: impl FnOnce(&mut Self, &mut Spv, Word) -> R<()>,
+    ) -> R<()> {
+        let u32 = spv.t.u32;
+        let n = spv.load(u32, var)?;
+        let m = spv.u32c(max as u32);
+        let room = spv.cmp(Op::ULessThan, n, m)?;
+        let bt = spv.t.bool;
+        let full = spv.op1(Op::LogicalNot, bt, room)?;
+        self.fault_bit(spv, FAULT_RECORDS, full)?;
+        let one = spv.u32c(1);
+        let n1 = spv.add(u32, n, one)?;
+        let n1 = spv.select(u32, room, n1, n)?;
+        spv.store(var, n1)?;
+        let (then, merge) = (spv.b.id(), spv.b.id());
+        spv.b.selection_merge(
+            merge,
+            opgpu_gcn_spirv::rspirv::spirv::SelectionControl::NONE,
+        )?;
+        spv.b.branch_conditional(room, then, merge, [])?;
+        spv.b.begin_block(Some(then))?;
+        f(self, spv, n)?;
+        spv.b.branch(merge)?;
+        spv.b.begin_block(Some(merge))?;
+        Ok(())
+    }
+
+    fn fault_bit(&mut self, spv: &mut Spv, bit: u32, when: Word) -> R<()> {
+        let u32 = spv.t.u32;
+        let idx = self.at(spv, OUT_REC, FAULTS)?;
+        let p = self.element(spv, self.output, idx)?;
+        let cur = spv.load(u32, p)?;
+        let (b, z) = (spv.u32c(bit), spv.u32c(0));
+        let add = spv.select(u32, when, b, z)?;
+        let nv = spv.or(u32, cur, add)?;
+        Ok(spv.store(p, nv)?)
     }
 
     fn put(&mut self, spv: &mut Spv, word: u32, v: Word) -> R<()> {
@@ -235,6 +295,9 @@ impl HostAbi for StateAbi {
         self.output = Self::buffer(spv, st, 2, false);
         self.ptr_u32 = spv.b.type_pointer(None, StorageClass::StorageBuffer, u32);
         self.index_var = spv.global(u32, StorageClass::Input);
+        let zero = spv.u32c(0);
+        self.exports = spv.global_init(u32, StorageClass::Private, zero);
+        self.messages = spv.global_init(u32, StorageClass::Private, zero);
         spv.b.decorate(
             self.index_var,
             Decoration::BuiltIn,
@@ -269,25 +332,35 @@ impl HostAbi for StateAbi {
     }
 
     fn export(&mut self, spv: &mut Spv, e: &ExportSite, data: [Word; 4], live: Word) -> R<()> {
-        if e.index >= MAX_EXPORTS {
-            return Err(AbiError::Unsupported(
-                "more exports than the test ABI records",
-            ));
-        }
-        let base = EXPORTS + 8 * e.index as u32;
         let flags = u32::from(e.compr) | u32::from(e.done) << 1 | u32::from(e.vm) << 2;
-        let words = [target_code(e.target), u32::from(e.en), flags];
-        for (k, w) in words.iter().enumerate() {
-            let c = spv.u32c(*w);
-            self.put(spv, base + k as u32, c)?;
-        }
-        let l = spv.bit(live)?;
-        self.put(spv, base + 3, l)?;
-        let (u32, z) = (spv.t.u32, spv.u32c(0));
-        for (k, d) in data.iter().enumerate() {
-            let v = spv.select(u32, live, *d, z)?;
-            self.put(spv, base + 4 + k as u32, v)?;
-        }
+        let words = [target_code(e.target), u32::from(e.en), flags, 1];
+        let var = self.exports;
+        let (then, merge) = (spv.b.id(), spv.b.id());
+        spv.b.selection_merge(
+            merge,
+            opgpu_gcn_spirv::rspirv::spirv::SelectionControl::NONE,
+        )?;
+        spv.b.branch_conditional(live, then, merge, [])?;
+        spv.b.begin_block(Some(then))?;
+        self.record(spv, var, MAX_EXPORTS, |abi, spv, n| {
+            let u32 = spv.t.u32;
+            let k8 = spv.u32c(8);
+            let base = spv.op2(Op::IMul, u32, n, k8)?;
+            for (k, w) in words.iter().enumerate() {
+                let c = spv.u32c(*w);
+                let kk = spv.u32c(k as u32);
+                let at = spv.add(u32, base, kk)?;
+                abi.put_at(spv, EXPORTS, at, c)?;
+            }
+            for (k, d) in data.iter().enumerate() {
+                let kk = spv.u32c(4 + k as u32);
+                let at = spv.add(u32, base, kk)?;
+                abi.put_at(spv, EXPORTS, at, *d)?;
+            }
+            Ok(())
+        })?;
+        spv.b.branch(merge)?;
+        spv.b.begin_block(Some(merge))?;
         Ok(())
     }
 
@@ -360,17 +433,20 @@ impl HostAbi for StateAbi {
     }
 
     fn message(&mut self, spv: &mut Spv, m: &Message, m0: Word, exec: [Word; 2]) -> R<()> {
-        if m.index >= MAX_MESSAGES {
-            return Err(AbiError::Unsupported(
-                "more messages than the test ABI records",
-            ));
-        }
-        let base = MESSAGES + 4 * m.index as u32;
-        let s = spv.u32c(u32::from(m.simm16) | 0x8000_0000);
-        self.put(spv, base, s)?;
-        self.put(spv, base + 1, m0)?;
-        self.put(spv, base + 2, exec[0])?;
-        self.put(spv, base + 3, exec[1])
+        let var = self.messages;
+        let simm = u32::from(m.simm16) | 0x8000_0000;
+        self.record(spv, var, MAX_MESSAGES, |abi, spv, n| {
+            let u32 = spv.t.u32;
+            let k4 = spv.u32c(4);
+            let base = spv.op2(Op::IMul, u32, n, k4)?;
+            let s = spv.u32c(simm);
+            for (k, v) in [s, m0, exec[0], exec[1]].into_iter().enumerate() {
+                let kk = spv.u32c(k as u32);
+                let at = spv.add(u32, base, kk)?;
+                abi.put_at(spv, MESSAGES, at, v)?;
+            }
+            Ok(())
+        })
     }
 
     fn barrier(&mut self, _spv: &mut Spv, _offset: usize) -> R<()> {

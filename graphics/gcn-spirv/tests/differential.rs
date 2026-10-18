@@ -23,9 +23,9 @@ use std::collections::BTreeMap;
 use opgpu_gcn_spirv::compile_with;
 use support::state_abi::{StateAbi, OUT_REC};
 
-/// Cases pieces 8a and 8b translate and run: straight-line scalar and vector ALU, `exp`,
-/// `v_interp_*`.
-const COVERED: usize = 221;
+/// Cases pieces 8a to 8c translate and run: scalar and vector ALU, `exp`, `v_interp_*`,
+/// control flow.
+const COVERED: usize = 225;
 /// Cases both the interpreter and the recompiler refuse.
 const BOTH_REFUSE: usize = 7;
 /// Cases only the recompiler refuses, by reason: later pieces, and the named errors of
@@ -38,7 +38,6 @@ const REFUSED: &[(&str, usize)] = &[
         "a cross-lane operation (needs the whole wave; design note W1)",
         4,
     ),
-    ("control flow (port 8c)", 4),
     ("scalar memory and buffers (port 8d)", 24),
 ];
 

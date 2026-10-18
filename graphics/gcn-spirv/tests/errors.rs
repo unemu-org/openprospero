@@ -81,13 +81,10 @@ fn program(code: &[u32]) -> Program {
 }
 
 #[test]
-fn shapes_outside_8b_are_named() {
-    // s_cbranch_scc0 +1; s_nop; s_endpgm
+fn shapes_outside_8c_are_named() {
+    // s_cbranch_scc0 +1; s_nop; s_endpgm: control flow translates now.
     let p = program(&[0xbf84_0001, 0xbf80_0000, 0xbf81_0000]);
-    assert_eq!(
-        compile(&p, &mut StateAbi::default()),
-        Err(CompileError::Shape("control flow (port 8c)"))
-    );
+    assert!(compile(&p, &mut StateAbi::default()).is_ok());
     // A subroutine: s_setpc_b64 s[0:1].
     let p = Program::build(&[0xbe80_2000], Kind::Subroutine).unwrap();
     assert!(matches!(
@@ -276,12 +273,11 @@ fn per_lane_scc_consumers_are_named() {
         c.extend_from_slice(code);
         assert_eq!(refusal(&c, d), w3, "{what}");
     }
-    // A branch on it is control flow (port 8c, which must refuse a per-lane SCC too).
+    // A branch on it is refused too (8c): s_cbranch_scc0/scc1 +1; s_nop.
     for br in [0xbf84_0001u32, 0xbf85_0001] {
-        let p = program(&[V_CMP_LT_F32, 0xbe82_086a, br, 0xbf80_0000, END]);
         assert_eq!(
-            compile(&p, d),
-            Err(CompileError::Shape("control flow (port 8c)"))
+            refusal(&[V_CMP_LT_F32, 0xbe82_086a, br, 0xbf80_0000], d),
+            w3
         );
     }
     // s_cmp writes a wave-wide SCC again: s_cselect then reads it.
@@ -290,4 +286,52 @@ fn per_lane_scc_consumers_are_named() {
         d
     )
     .is_ok());
+}
+
+/// Port 8c's named errors of hypothesis H-pas: a scalar value written under per-lane
+/// control flow (an arm a lane may skip by its own EXEC bit) is the value of each lane's
+/// own path; a vector instruction that reads it after the region is refused.
+#[test]
+fn diverged_scalars_read_after_the_region_are_named() {
+    let d = &mut StateAbi::default();
+    // v_cmp_lt_f32 vcc, v0, v1; s_and_saveexec_b64 s[16:17], vcc; s_cbranch_execz +1;
+    // s_mov_b32 s5, 1; s_or_b64 exec, exec, s[16:17]; then the read.
+    let pre = [
+        V_CMP_LT_F32,
+        0xbe90_246a,
+        0xbf88_0001,
+        0xbe85_0381,
+        0x88fe_107e,
+    ];
+    let mut c = pre.to_vec();
+    c.push(0x7e02_0205); // v_mov_b32 v1, s5
+    assert_eq!(
+        refusal(&c, d),
+        "a scalar value written under per-lane control flow is read by a vector \
+         instruction outside that region (H-pas, not proven)"
+    );
+    // A scalar instruction may read it (the value goes on being diverged), and the
+    // arm's vector code is fine.
+    let mut c = pre.to_vec();
+    c.extend([0x8106_8105, END]); // s_add_i32 s6, s5, 1
+    assert!(compile(&program(&c), d).is_ok());
+}
+
+/// Review R3: `s_sendmsg` inside a per-lane region is refused by name (a wave sends a
+/// message once). `v_cmp_lt_f32 vcc, v0, v1; s_and_saveexec_b64 s[16:17], vcc;
+/// s_cbranch_execz +1; s_sendmsg sendmsg(MSG_GS_DONE, GS_OP_NOP); s_or_b64 exec, exec,
+/// s[16:17]`.
+#[test]
+fn s_sendmsg_under_per_lane_control_flow_is_named() {
+    let d = &mut StateAbi::default();
+    let code = [
+        V_CMP_LT_F32,
+        0xbe90_246a,
+        0xbf88_0001,
+        0xbf90_0003,
+        0x88fe_107e,
+    ];
+    assert_eq!(refusal(&code, d), "s_sendmsg under per-lane control flow");
+    // The same message outside the region is translated.
+    assert!(compile(&program(&[0xbf90_0003, END]), d).is_ok());
 }

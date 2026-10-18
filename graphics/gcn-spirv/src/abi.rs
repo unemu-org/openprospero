@@ -64,6 +64,10 @@ pub enum Spread {
     /// A per-lane SCC: each invocation holds 0 or 1 and the value is their OR (SCC of a
     /// bitwise operation on a per-lane mask: "result != 0").
     Any,
+    /// Written under per-lane control flow (port 8c, hypothesis H-pas): each invocation
+    /// holds the value of the path its lane took, which is not a wave value. Not
+    /// comparable with the wave's state.
+    Diverged,
 }
 
 /// One `exp` instruction.
@@ -71,7 +75,8 @@ pub enum Spread {
 pub struct ExportSite {
     /// Offset of the instruction (dwords).
     pub offset: usize,
-    /// How many `exp` instructions the program executed before this one.
+    /// How many `exp` instructions the translation emitted before this one (a site
+    /// number: in a loop or a duplicated tail one site runs several times or exists twice).
     pub index: usize,
     /// TGT.
     pub target: ExportTarget,
@@ -141,6 +146,12 @@ pub enum Fault {
     DivScale,
     /// `v_div_fmas_f32` in a lane with VCC set (the scale is not in the guide).
     DivFmas,
+    /// `s_swappc_b64` to an address no registered subroutine has (the interpreter's
+    /// `NoSubroutine`).
+    NoSubroutine,
+    /// A subroutine's `s_setpc_b64` to another address than the one after the call (the
+    /// interpreter's `BadReturn`).
+    BadReturn,
 }
 
 impl Fault {
@@ -149,6 +160,8 @@ impl Fault {
         match self {
             Fault::DivScale => 1,
             Fault::DivFmas => 2,
+            Fault::NoSubroutine => 4,
+            Fault::BadReturn => 8,
         }
     }
 }
@@ -260,6 +273,18 @@ pub trait HostAbi {
         when: Word,
     ) -> Result<(), AbiError>;
     /// After the program's last instruction (`s_endpgm`).
+    ///
+    /// The final register state is not an output of a shader: `s_endpgm` terminates the
+    /// wave (Sea Islands guide, 4.1), so no instruction reads its registers afterwards;
+    /// only exports, memory writes and messages leave the program. A register whose spread is [`Spread::Diverged`] holds, in each
+    /// invocation, the value of its own lane's path; an implementation that reads the
+    /// state here (the test ABI does) must not take it as the wave's value (review R4).
+    ///
+    /// An invocation stopped by a runtime fault ([`HostAbi::fault`]) returns from the
+    /// program early, and `end` still runs for it, with the facts of the program's normal
+    /// ends: its state is then not meaningful (review S2). The interpreter stops the wave
+    /// at the fault and runs no end; the test ABI compares only the fault words for such
+    /// a run (`tests/support`, `check_faults`).
     fn end(&mut self, state: &mut dyn State) -> Result<(), AbiError>;
     /// After the module's functions: declare the entry point for `main` and its modes.
     fn entry(&mut self, spv: &mut Spv, main: Word) -> Result<(), AbiError>;

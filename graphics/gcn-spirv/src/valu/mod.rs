@@ -26,7 +26,7 @@ use opgpu_gcn::interp::{modifier_error, vop_types};
 use opgpu_gcn::Operand;
 use rspirv::spirv::{Op, Word};
 
-use crate::abi::{Half, StateReg};
+use crate::abi::{Half, Spread, StateReg};
 use crate::mask;
 use crate::regs::{unimplemented, unsupported, CResult, Ctx, Wide};
 pub(crate) use fp::Env;
@@ -229,7 +229,7 @@ fn env(c: &Ctx, o: usize, i: &Instruction, name: &str) -> CResult<Env> {
 /// The float environment from the static MODE: refused when it is unknown, with IEEE
 /// set, or with a round mode other than nearest even (chapter 09).
 pub(crate) fn base_env(c: &Ctx, o: usize, i: &Instruction) -> CResult<Env> {
-    let Some(mode) = c.mode else {
+    let Some(mode) = c.flow.mode else {
         return Err(unsupported(
             o,
             i,
@@ -330,7 +330,15 @@ impl Lane<'_> {
                 let hi = n.checked_add(1).ok_or_else(|| {
                     unsupported(self.o, self.i, "VGPR outside the wave's allocation")
                 })?;
-                c.get64(StateReg::Vgpr(n), StateReg::Vgpr(hi))
+                let a = match uniform_word(c, n) {
+                    Some(w) => w,
+                    None => c.get(StateReg::Vgpr(n))?,
+                };
+                let b = match uniform_word(c, hi) {
+                    Some(w) => w,
+                    None => c.get(StateReg::Vgpr(hi))?,
+                };
+                Ok(c.s.pack(a, b)?)
             }
             op => c.src64(self.o, self.i, op, lit),
         }
@@ -369,10 +377,14 @@ impl Lane<'_> {
     }
 }
 
-/// A 32-bit source of this lane: a VGPR, or a scalar operand.
+/// A 32-bit source of this lane: a VGPR (its uniform value when it has one), or a scalar
+/// operand.
 fn read(c: &mut Ctx, o: usize, i: &Instruction, op: Operand) -> CResult<Word> {
     match op {
-        Operand::Vgpr(n) => c.get(StateReg::Vgpr(n)),
+        Operand::Vgpr(n) => match uniform_word(c, n) {
+            Some(w) => Ok(w),
+            None => c.get(StateReg::Vgpr(n)),
+        },
         _ => c.src(o, i, op),
     }
 }
@@ -439,6 +451,9 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     } else {
         None
     };
+    // Decision O-3: whether every source is the same in every lane in EXEC, before the
+    // destination may overwrite one.
+    let uniform = uniform_sources(c, &v);
     let live = c.live(o)?;
     let mut l = Lane {
         v: &v,
@@ -457,17 +472,35 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             // of their comparison ... to both an SGPR (or VCC) and the EXEC mask" (6.2.2,
             // page 6-3); V_CMPSX: "Signal on any NaN. Also write EXEC." (table 12.1,
             // page 12-111).
-            let bit = c.s.op2(Op::LogicalAnd, bt, live, b)?;
             let (lo, hi) = pair(o, i, v.dst)?;
-            mask::write_lane(c, o, lo, hi, bit)?;
-            if name.starts_with("v_cmpx") || name.starts_with("v_cmpsx") {
-                mask::write_lane(
-                    c,
-                    o,
-                    StateReg::Exec(Half::Lo),
-                    StateReg::Exec(Half::Hi),
-                    bit,
-                )?;
+            let cmpx = name.starts_with("v_cmpx") || name.starts_with("v_cmpsx");
+            // v_cmpx makes EXEC a subset of what it was: its bound stays.
+            let bound = c.flow.within.get(&StateReg::Exec(Half::Lo)).copied();
+            let (el, eh) = (StateReg::Exec(Half::Lo), StateReg::Exec(Half::Hi));
+            let exec_wave = c.spread(el) == Spread::Wave
+                && c.spread(eh) == Spread::Wave
+                && !c.diverged(el)
+                && !c.diverged(eh);
+            if uniform && exec_wave {
+                // The test is the same in every lane: the mask is EXEC or 0, a wave-wide
+                // value every invocation computes alike.
+                let e = c.exec()?;
+                let u64 = c.s.u64();
+                let z = c.s.u64c(0);
+                let m = c.s.select(u64, b, e, z)?;
+                c.set64(lo, hi, m)?;
+                if cmpx {
+                    c.set64(el, eh, m)?;
+                }
+            } else {
+                let bit = c.s.op2(Op::LogicalAnd, bt, live, b)?;
+                mask::write_lane(c, o, lo, hi, bit)?;
+                if cmpx {
+                    mask::write_lane(c, o, el, eh, bit)?;
+                }
+            }
+            if let (true, Some(b)) = (cmpx, bound) {
+                c.flow.within.insert(el, b);
             }
         }
         Out::D(x) | Out::DC(x, _) => {
@@ -480,6 +513,7 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             if let Out::DC(_, cy) = r {
                 carry(c, o, i, &v, live, cy)?;
             }
+            mark_uniform(c, &v, uniform, &[x]);
         }
         Out::D64(x) | Out::D64C(x, _) => {
             let (lo, hi) = c.s.split(x)?;
@@ -488,9 +522,89 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             if let Out::D64C(_, cy) = r {
                 carry(c, o, i, &v, live, cy)?;
             }
+            mark_uniform(c, &v, uniform, &[lo, hi]);
         }
     }
     Ok(())
+}
+
+/// Opcodes whose result depends on the lane beyond its sources' values.
+const LANE_DEPENDENT: &[&str] = &[
+    "v_mbcnt_lo_u32_b32",
+    "v_mbcnt_hi_u32_b32",
+    "v_cndmask_b32",
+    "v_addc_u32",
+    "v_subb_u32",
+    "v_subbrev_u32",
+    "v_div_fmas_f32",
+];
+
+/// Whether every source of `v` holds the same value in every lane in EXEC, outside
+/// per-lane control flow (the light uniformity analysis, decision O-3): constants, SGPRs
+/// (and VCC, EXEC, M0 as values) that are wave-wide and not diverged, and VGPRs written by
+/// such an instruction since EXEC last changed.
+fn uniform_sources(c: &Ctx, v: &V) -> bool {
+    if c.divergent() > 0 || LANE_DEPENDENT.contains(&v.name) {
+        return false;
+    }
+    let wide = |k: usize| -> bool {
+        match v.name {
+            "v_lshl_b64" | "v_lshr_b64" | "v_ashr_i64" => k == 0,
+            "v_mad_u64_u32" | "v_mad_i64_i32" => k == 2,
+            n => n.starts_with("v_cmp") && (n.ends_with("_i64") || n.ends_with("_u64")),
+        }
+    };
+    let n = match v.name {
+        "v_mad_u64_u32" | "v_mad_i64_i32" => 3,
+        _ => v.nsrc,
+    };
+    (0..n).all(|k| operand_uniform(c, v.src[k], wide(k)))
+}
+
+fn operand_uniform(c: &Ctx, op: Operand, wide: bool) -> bool {
+    let scalar = |r: StateReg| c.spread(r) == Spread::Wave && !c.diverged(r);
+    match op {
+        Operand::Int(_) | Operand::Float(_) | Operand::Literal(_) => true,
+        Operand::Vgpr(n) => {
+            let ok = |n: u8| uniform_word(c, n).is_some();
+            ok(n) && (!wide || n.checked_add(1).is_some_and(ok))
+        }
+        Operand::Sgpr(n) => scalar(StateReg::Sgpr(n)) && (!wide || scalar(StateReg::Sgpr(n + 1))),
+        Operand::VccLo | Operand::VccHi | Operand::Vccz => {
+            scalar(StateReg::Vcc(Half::Lo)) && scalar(StateReg::Vcc(Half::Hi))
+        }
+        Operand::ExecLo | Operand::ExecHi | Operand::Execz => {
+            scalar(StateReg::Exec(Half::Lo)) && scalar(StateReg::Exec(Half::Hi))
+        }
+        Operand::M0 => scalar(StateReg::M0),
+        Operand::Scc => scalar(StateReg::Scc),
+        _ => false,
+    }
+}
+
+/// The uniform value of VGPR `n` in this EXEC epoch, if it has one.
+pub(crate) fn uniform_word(c: &Ctx, n: u8) -> Option<Word> {
+    match c.flow.uniform.get(&n) {
+        Some(&(e, w)) if e == c.flow.epoch => Some(w),
+        _ => None,
+    }
+}
+
+/// Record the destination VGPRs of `v` (values `xs`) as uniform in this EXEC epoch, or
+/// not. Under a VSKIP test the value is computed in a conditional block, which does not
+/// dominate what follows: no record then.
+fn mark_uniform(c: &mut Ctx, v: &V, uniform: bool, xs: &[Word]) {
+    let Operand::Vgpr(d) = v.dst else { return };
+    for (k, &x) in xs.iter().enumerate() {
+        let Some(r) = d.checked_add(k as u8) else {
+            return;
+        };
+        if uniform && !c.vskip_possible {
+            c.flow.uniform.insert(r, (c.flow.epoch, x));
+        } else {
+            c.flow.uniform.remove(&r);
+        }
+    }
 }
 
 /// Write dword `k` of a VGPR result in this lane if it is in EXEC.

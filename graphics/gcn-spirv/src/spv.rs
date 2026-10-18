@@ -190,6 +190,35 @@ impl Spv {
         id
     }
 
+    /// A module-scope variable of type `ty` in `sc` with an initial value.
+    pub fn global_init(&mut self, ty: Word, sc: StorageClass, init: Word) -> Word {
+        let ptr = self.b.type_pointer(None, sc, ty);
+        let id = self.b.id();
+        self.b
+            .module_mut()
+            .types_global_values
+            .push(Instruction::new(
+                Op::Variable,
+                Some(ptr),
+                Some(id),
+                vec![Operand::StorageClass(sc), Operand::IdRef(init)],
+            ));
+        id
+    }
+
+    /// Run `f` in a block that runs only when `cond` holds (a structured selection).
+    pub fn when(&mut self, cond: Word, f: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
+        let (then, merge) = (self.b.id(), self.b.id());
+        self.b
+            .selection_merge(merge, spirv::SelectionControl::NONE)?;
+        self.b.branch_conditional(cond, then, merge, [])?;
+        self.b.begin_block(Some(then))?;
+        f(self)?;
+        self.b.branch(merge)?;
+        self.b.begin_block(Some(merge))?;
+        Ok(())
+    }
+
     fn emit(&mut self, op: Op, ty: Option<Word>, ops: Vec<Operand>) -> R<Word> {
         let id = self.b.id();
         let inst = Instruction::new(op, ty, ty.map(|_| id), ops);

@@ -87,7 +87,7 @@ pub(crate) fn vintrp(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     } else {
         crate::valu::base_env(c, o, i)?
     };
-    let float = crate::float::FloatEnv::of(env, c.mode.unwrap_or(0));
+    let float = crate::float::FloatEnv::of(env, c.flow.mode.unwrap_or(0));
     let m0 = c.get(StateReg::M0)?;
     let s: Word = match op {
         InterpOp::Mov(_) => c.s.u32c(0),

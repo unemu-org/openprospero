@@ -119,7 +119,18 @@ fn trial(vk: &Vk, name: &str, code: &[u32], w: Wave) -> Trial {
     match (compile_with(&p, &mut abi, &support::options()), &r) {
         (Err(_), Err(_)) => Trial::RefusedByBoth,
         (Err(e), Ok(_)) => Trial::Bad(format!("{name}: refused ({e}), interpreter ran")),
-        (Ok(_), Err(e)) => Trial::Bad(format!("{name}: compiled, interpreter {e:?}")),
+        (Ok(words), Err(e)) => {
+            // A runtime error of the interpreter (s_swappc_b64 to no subroutine) must be a
+            // fault of the module.
+            let (inp, lds) = support::inputs(&w0);
+            match vk.run(&words, &[&inp, &lds], OUT_REC as usize * 64) {
+                Err(x) => Trial::Bad(format!("{name}: run: {x}")),
+                Ok(out) => match support::check_faults(&out, &p, &w0, &Regions::default()) {
+                    Ok(_) => Trial::Agree,
+                    Err(f) => Trial::Bad(format!("{name}: interpreter {e:?}: {f}")),
+                },
+            }
+        }
         (Ok(words), Ok(o)) => {
             if let Err(e) = support::spirv_val(&format!("prop_{name}"), &words) {
                 return Trial::Bad(format!("{name}: spirv-val: {e}"));
@@ -158,11 +169,12 @@ fn random_wave(rng: &mut Rng) -> Wave {
     w
 }
 
-/// Opcodes this test does not run, by name: control flow is port 8c's.
+/// Opcodes this test does not run, by name: the program shapes the CFG refuses (an
+/// indirect jump, the fork/join stack, traps). `s_swappc_b64` runs as a call to no
+/// subroutine, a runtime fault on both sides.
 const EXCLUDED: &[&str] = &[
     "s_cbranch_g_fork",
     "s_setpc_b64",
-    "s_swappc_b64",
     "s_rfe_b64",
     "s_cbranch_join",
     "s_cbranch_i_fork",
@@ -206,7 +218,9 @@ fn every_scalar_opcode_agrees() {
     }
     assert!(bad.is_empty(), "{} mismatches", bad.len());
     let excluded: BTreeSet<String> = EXCLUDED.iter().map(|n| n.to_string()).collect();
-    assert_eq!(skipped, excluded, "opcodes not run");
+    // (s_swappc_b64 does not build when the random pair is not a valid SGPR pair.)
+    let never: BTreeSet<String> = skipped.difference(&agreed).cloned().collect();
+    assert_eq!(never, excluded, "opcodes not run");
     let all: BTreeSet<String> = [Format::Sop2, Format::Sop1, Format::Sopc, Format::Sopk]
         .iter()
         .flat_map(|f| f.table().iter().map(|(_, n)| n.to_string()))

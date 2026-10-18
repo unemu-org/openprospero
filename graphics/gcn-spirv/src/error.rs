@@ -29,8 +29,11 @@ pub enum CompileError {
         /// What is not modelled.
         why: &'static str,
     },
-    /// A program shape outside this piece: control flow, subroutines.
+    /// A program shape outside the model.
     Shape(&'static str),
+    /// The control-flow graph or its region tree refused the program
+    /// (`opgpu_gcn::cfg::structurize`).
+    Cfg(opgpu_gcn::cfg::CfgError),
     /// The host ABI refused something the program needs.
     Abi {
         /// Offset of the instruction that needed it, if one did.
@@ -49,6 +52,7 @@ impl CompileError {
             CompileError::Unimplemented { what, .. } => what,
             CompileError::Unsupported { why, .. } => why,
             CompileError::Shape(s) => s,
+            CompileError::Cfg(_) => "control flow the region tree refuses",
             CompileError::Abi { error, .. } => error.reason(),
             CompileError::Spirv(_) => "spirv builder",
         }
@@ -65,6 +69,7 @@ impl std::fmt::Display for CompileError {
                 write!(f, "dword {offset}: {name}: {why}")
             }
             CompileError::Shape(s) => write!(f, "program shape: {s}"),
+            CompileError::Cfg(e) => write!(f, "control flow: {e:?}"),
             CompileError::Abi {
                 offset: Some(o),
                 error,

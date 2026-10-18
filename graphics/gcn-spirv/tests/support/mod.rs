@@ -176,18 +176,37 @@ pub fn interpret(c: &Case, p: &Program) -> (Wave, Result<Outcome, InterpError>) 
 }
 
 /// Run the interpreter from wave `w` and memory `mem`.
-pub fn run_interp(
+pub fn run_interp(w: Wave, mem: Regions, p: &Program) -> (Wave, Result<Outcome, InterpError>) {
+    run_interp_subs(w, mem, p, &BTreeMap::new())
+}
+
+/// Run the interpreter with subroutines by VA.
+pub fn run_interp_subs(
+    w: Wave,
+    mem: Regions,
+    p: &Program,
+    subs: &BTreeMap<u64, Program>,
+) -> (Wave, Result<Outcome, InterpError>) {
+    run_interp_limit(w, mem, p, subs, STEP_LIMIT)
+}
+
+/// The interpreter's step limit in these tests (instructions per wave).
+pub const STEP_LIMIT: u64 = 100_000;
+
+/// Run the interpreter with subroutines and a step limit of `steps` instructions.
+pub fn run_interp_limit(
     mut w: Wave,
     mut mem: Regions,
     p: &Program,
+    subs: &BTreeMap<u64, Program>,
+    steps: u64,
 ) -> (Wave, Result<Outcome, InterpError>) {
-    let subs = BTreeMap::new();
     let mut env = Env {
         code_va: CODE_VA,
-        subroutines: &subs,
+        subroutines: subs,
         memory: &mut mem,
         images: None,
-        max_instructions: 100_000,
+        max_instructions: steps,
         memtime: 0,
     };
     let r = interp::run(&mut w, p, &mut env);
@@ -278,6 +297,8 @@ pub fn fault_bit(e: &InterpError) -> Option<u32> {
             "parameter outside the LDS allocation" => Some(state_abi::FAULT_INTERP_LDS),
             _ => None,
         },
+        InterpError::NoSubroutine { .. } => Some(Fault::NoSubroutine.bit()),
+        InterpError::BadReturn { .. } => Some(Fault::BadReturn.bit()),
         _ => None,
     }
 }
@@ -287,6 +308,40 @@ pub fn fault_bit(e: &InterpError) -> Option<u32> {
 /// on the interpreter, and its error gives the one bit its fault word must hold, exactly.
 /// Returns the number of faulting lanes.
 pub fn check_faults(out: &[u32], p: &Program, w0: &Wave, mem: &Regions) -> Result<usize, String> {
+    check_faults_with(out, p, w0, mem, &BTreeMap::new())
+}
+
+/// [`check_faults`] with subroutines.
+pub fn check_faults_subs(
+    out: &[u32],
+    p: &Program,
+    w0: &Wave,
+    subs: &BTreeMap<u64, Program>,
+) -> Result<usize, String> {
+    check_faults_with(out, p, w0, &Regions::default(), subs)
+}
+
+fn check_faults_with(
+    out: &[u32],
+    p: &Program,
+    w0: &Wave,
+    mem: &Regions,
+    subs: &BTreeMap<u64, Program>,
+) -> Result<usize, String> {
+    // A call to no subroutine or a bad return stops the whole wave: every invocation
+    // reports it.
+    if let Err(e @ (InterpError::NoSubroutine { .. } | InterpError::BadReturn { .. })) =
+        run_interp_subs(w0.clone(), mem.clone(), p, subs).1
+    {
+        let want = fault_bit(&e).expect("a runtime fault");
+        for l in 0..LANES {
+            let got = out[l * OUT_REC as usize + FAULTS as usize];
+            if got != want {
+                return Err(format!("lane {l}: fault word {got:#x}, interpreter {e:?}"));
+            }
+        }
+        return Ok(LANES);
+    }
     let mut n = 0;
     for l in 0..LANES {
         let got = out[l * OUT_REC as usize + FAULTS as usize];
@@ -295,7 +350,7 @@ pub fn check_faults(out: &[u32], p: &Program, w0: &Wave, mem: &Regions) -> Resul
         } else {
             let mut w = w0.clone();
             w.exec = 1 << l;
-            match run_interp(w, mem.clone(), p).1 {
+            match run_interp_subs(w, mem.clone(), p, subs).1 {
                 Ok(_) => 0,
                 Err(e) => fault_bit(&e)
                     .ok_or_else(|| format!("lane {l}: interpreter {e:?} is not a runtime fault"))?,
@@ -319,7 +374,7 @@ pub fn check_faults(out: &[u32], p: &Program, w0: &Wave, mem: &Regions) -> Resul
 pub fn gather(out: &[u32], r: StateReg, sp: Spread) -> u32 {
     let word = |l: usize| out[l * OUT_REC as usize + slot(r) as usize];
     match sp {
-        Spread::Wave => word(0),
+        Spread::Wave | Spread::Diverged => word(0),
         Spread::Any => (0..LANES).fold(0, |a, l| a | word(l)),
         Spread::Lane => {
             let hi = matches!(r, StateReg::Exec(Half::Hi) | StateReg::Vcc(Half::Hi))
@@ -341,6 +396,11 @@ pub fn compare(
     nan: NanMode,
 ) -> Result<(), String> {
     for &(r, sp) in spread {
+        // A register written under per-lane control flow holds each lane's own path:
+        // not a wave value (H-pas), not compared.
+        if sp == Spread::Diverged {
+            continue;
+        }
         let (want, got) = (reg_value(w, r, 0), gather(out, r, sp));
         if want != got {
             return Err(format!("{r:?} ({sp:?}) = {got:#x}, interpreter {want:#x}"));
@@ -361,21 +421,25 @@ pub fn compare(
                 return Err(format!("lane {l}: {r:?} = {got:#x}, interpreter {want:#x}"));
             }
         }
-        if o.exports.len() > MAX_EXPORTS || o.messages.len() > MAX_MESSAGES {
-            return Err("more exports or messages than the test ABI records".into());
+        if o.messages.len() > MAX_MESSAGES {
+            return Err("more messages than the test ABI records".into());
+        }
+        // The exports this lane is in EXEC for, in order.
+        let mine: Vec<_> = o.exports.iter().filter(|e| e.exec >> l & 1 == 1).collect();
+        if mine.len() > MAX_EXPORTS {
+            return Err("more exports than the test ABI records".into());
         }
         for k in 0..MAX_EXPORTS {
             let at = EXPORTS as usize + 8 * k;
-            let want: [u32; 8] = match o.exports.get(k) {
+            let want: [u32; 8] = match mine.get(k) {
                 None => [0; 8],
                 Some(e) => {
-                    let live = e.exec >> l & 1 == 1;
                     let d = e.data[l];
                     [
                         target_code(e.target),
                         u32::from(e.en),
                         u32::from(e.compr) | u32::from(e.done) << 1 | u32::from(e.vm) << 2,
-                        u32::from(live),
+                        1,
                         d[0],
                         d[1],
                         d[2],

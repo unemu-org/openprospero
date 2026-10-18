@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use opgpu_gcn::decode::Instruction;
+use opgpu_gcn::decode::{Format, Instruction};
 use opgpu_gcn::Operand;
 use rspirv::spirv::{Op, StorageClass, Word};
 
@@ -70,8 +70,11 @@ pub(crate) fn abi(o: Option<usize>) -> impl Fn(AbiError) -> CompileError {
 #[derive(Default)]
 pub(crate) struct RegFile {
     vars: BTreeMap<StateReg, Word>,
+    /// Registers written anywhere in the program.
     written: BTreeSet<StateReg>,
-    /// Registers read before they are written, in order of first read.
+    /// Registers written on every path to the point being translated ([`Flow`]).
+    pub definite: BTreeSet<StateReg>,
+    /// Registers that may be read before they are written, in order of first read.
     pub read_first: Vec<StateReg>,
 }
 
@@ -89,7 +92,7 @@ impl RegFile {
 
     /// Load `r` (u32).
     pub fn get(&mut self, s: &mut Spv, r: StateReg) -> CResult<Word> {
-        if !self.written.contains(&r) && !self.read_first.contains(&r) {
+        if !self.definite.contains(&r) && !self.read_first.contains(&r) {
             self.read_first.push(r);
         }
         let (v, u32) = (self.var(s, r), s.t.u32);
@@ -104,8 +107,172 @@ impl RegFile {
     /// Store `v` (u32) to `r`.
     pub fn set(&mut self, s: &mut Spv, r: StateReg, v: Word) -> CResult<()> {
         self.written.insert(r);
+        self.definite.insert(r);
         let p = self.var(s, r);
         Ok(s.store(p, v)?)
+    }
+}
+
+/// What is known statically about the wave state at a point of the program: joined where
+/// control flow meets (`flow.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Flow {
+    /// Registers that are not the same in every invocation (absent: [`Spread::Wave`]).
+    pub spread: BTreeMap<StateReg, Spread>,
+    /// Scalar registers written under per-lane control flow, or computed from such a
+    /// register: each invocation holds the value of its own path (hypothesis H-pas of the
+    /// design note), not the wave's. The value is the per-lane region instance that wrote
+    /// it ([`Ctx::frames`]), or [`FOREIGN`] when no region it could be read in is known.
+    pub diverged: BTreeMap<StateReg, u32>,
+    /// VGPRs that hold the same value in every lane in EXEC (the light uniformity
+    /// analysis, decision O-3): the EXEC epoch they were written in and the value, a word
+    /// every invocation computes alike from wave-wide sources (so it also stands for the
+    /// lanes outside EXEC).
+    pub uniform: BTreeMap<u8, (u32, Word)>,
+    /// Bumped at every write of EXEC: a uniform VGPR is uniform over the lanes of its
+    /// epoch only.
+    pub epoch: u32,
+    /// The float fields of MODE (bits 9:0) as far as they are known statically.
+    pub mode: Option<u32>,
+    /// Registers written on every path here.
+    pub definite: BTreeSet<StateReg>,
+    /// 64-bit registers (by their low half) that hold EXEC AND a wave-wide value, or EXEC
+    /// AND NOT one (`s_and_b64 vcc, exec, s[..]`, LLVM's uniform branch inside divergent
+    /// code): in a lane in EXEC their bit is the wave-wide value's.
+    pub exec_and: BTreeSet<StateReg>,
+    /// 64-bit registers (by their low half) whose value is 0 or all ones (`s_mov_b64 x,
+    /// -1`, `s_cselect_b64 x, -1, 0`).
+    pub full: BTreeSet<StateReg>,
+    /// SGPRs holding a constant known when the module is built (`s_mov_b32`, `s_movk_i32`
+    /// of a constant): the target of a call.
+    pub consts: BTreeMap<StateReg, u32>,
+    /// Masks (by low half) known to be a subset of another, unchanged since, in every
+    /// lane: `within[a] = b` means `a ⊆ b` (`s_and_saveexec_b64 b, x` makes EXEC ⊆ b;
+    /// `s_and_b64 exec, exec, x` keeps it). The EXEC restore `s_or_b64 exec, exec, b`
+    /// with EXEC ⊆ b is then exactly `exec = b` (`salu.rs`).
+    pub within: BTreeMap<StateReg, StateReg>,
+    /// The arm instance of an EXEC test, taken by the lanes in EXEC, whose entry EXEC is
+    /// still EXEC (no write of EXEC since): every invocation here is a lane in EXEC, so
+    /// EXEC is not 0 in hardware (review C4; [`Ctx::exec_nonzero`]).
+    pub exec_kept: Option<u32>,
+    /// Masks (by low half) that hold only lanes of the current visit of a per-lane
+    /// instance (model v2, rules R-a and R-b): the instance's tag. An EXEC write in an
+    /// instance that may add lanes is allowed only from such a mask of the innermost one
+    /// ([`Ctx::in_visit`]).
+    pub in_visit: BTreeMap<StateReg, u32>,
+}
+
+/// The region tag of a diverged register that no per-lane region may read.
+pub(crate) const FOREIGN: u32 = 0;
+
+/// The low half of the 64-bit register `r` belongs to, for facts kept on pairs.
+pub(crate) fn pair_lo(r: StateReg) -> Option<StateReg> {
+    match r {
+        StateReg::Sgpr(n) => Some(StateReg::Sgpr(n & !1)),
+        StateReg::Vcc(_) => Some(StateReg::Vcc(Half::Lo)),
+        StateReg::Exec(_) => Some(StateReg::Exec(Half::Lo)),
+        _ => None,
+    }
+}
+
+/// The high half of the pair whose low half is `lo`.
+pub(crate) fn pair_hi(lo: StateReg) -> Option<StateReg> {
+    match lo {
+        StateReg::Sgpr(n) if n % 2 == 0 => Some(StateReg::Sgpr(n + 1)),
+        StateReg::Vcc(Half::Lo) => Some(StateReg::Vcc(Half::Hi)),
+        StateReg::Exec(Half::Lo) => Some(StateReg::Exec(Half::Hi)),
+        _ => None,
+    }
+}
+
+fn rank(s: Spread) -> u8 {
+    match s {
+        Spread::Wave => 0,
+        Spread::Lane => 1,
+        Spread::Diverged | Spread::Any => 2,
+    }
+}
+
+impl Flow {
+    /// The state where two paths meet: the less precise of each fact.
+    pub fn join(&self, o: &Flow) -> Flow {
+        let mut spread = self.spread.clone();
+        for (r, s) in &o.spread {
+            let e = spread.entry(*r).or_insert(Spread::Wave);
+            if rank(*s) > rank(*e) {
+                *e = *s;
+            }
+        }
+        let same_epoch = self.epoch == o.epoch;
+        Flow {
+            spread,
+            diverged: {
+                let mut d = self.diverged.clone();
+                for (r, t) in &o.diverged {
+                    let e = d.entry(*r).or_insert(*t);
+                    if e != t {
+                        *e = FOREIGN;
+                    }
+                }
+                d
+            },
+            uniform: if same_epoch {
+                self.uniform
+                    .iter()
+                    .filter(|(v, e)| o.uniform.get(v) == Some(e))
+                    .map(|(v, e)| (*v, *e))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
+            epoch: if same_epoch {
+                self.epoch
+            } else {
+                self.epoch.max(o.epoch) + 1
+            },
+            mode: if self.mode == o.mode { self.mode } else { None },
+            definite: self.definite.intersection(&o.definite).copied().collect(),
+            exec_and: self.exec_and.intersection(&o.exec_and).copied().collect(),
+            full: self.full.intersection(&o.full).copied().collect(),
+            consts: self
+                .consts
+                .iter()
+                .filter(|(r, v)| o.consts.get(r) == Some(v))
+                .map(|(r, v)| (*r, *v))
+                .collect(),
+            within: self
+                .within
+                .iter()
+                .filter(|(r, v)| o.within.get(r) == Some(v))
+                .map(|(r, v)| (*r, *v))
+                .collect(),
+            exec_kept: if self.exec_kept == o.exec_kept {
+                self.exec_kept
+            } else {
+                None
+            },
+            in_visit: self
+                .in_visit
+                .iter()
+                .filter(|(r, v)| o.in_visit.get(r) == Some(v))
+                .map(|(r, v)| (*r, *v))
+                .collect(),
+        }
+    }
+
+    /// Whether `self` (a loop header's assumption) covers `o` (a back edge): joining
+    /// changes no fact that is read, so translating the loop body again gives the same.
+    pub fn covers(&self, o: &Flow) -> bool {
+        let j = self.join(o);
+        j.spread == self.spread
+            && j.diverged == self.diverged
+            && j.mode == self.mode
+            && j.exec_and == self.exec_and
+            && j.full == self.full
+            && j.within == self.within
+            && j.consts == self.consts
+            && j.exec_kept == self.exec_kept
+            && j.in_visit == self.in_visit
     }
 }
 
@@ -135,12 +302,38 @@ pub(crate) struct Ctx<'a> {
     pub messages: usize,
     /// The launch facts.
     pub launch: Launch,
-    /// The float fields of MODE (bits 9:0) as far as they are known statically: the
-    /// launch value, changed by `s_setreg_imm32_b32`; `None` after an `s_setreg_b32`
-    /// that writes them from a register.
-    pub mode: Option<u32>,
-    /// Registers that are not the same in every invocation (absent: [`Spread::Wave`]).
-    pub spread: BTreeMap<StateReg, Spread>,
+    /// The static facts at the point being translated (spreads, divergence, uniform
+    /// VGPRs, MODE: the launch value, changed by `s_setreg_imm32_b32`, unknown after an
+    /// `s_setreg_b32` from a register).
+    pub flow: Flow,
+    /// The per-lane regions being translated, innermost last (H-pas): each instance has a
+    /// fresh tag; scalar writes here are diverged with the innermost tag.
+    pub frames: Vec<u32>,
+    next_frame: u32,
+    /// Whether the instruction being translated read a diverged register of a region
+    /// that is not being translated (its value is not this region's).
+    pub read_foreign: bool,
+    /// Whether the EXEC read being made is the EXEC test of a vector write (`live`): the
+    /// one vector read of a diverged mask allowed (H-pas, ASSUMED: this lane's bit of
+    /// EXEC is the bit of its own path).
+    exec_live: bool,
+    /// Whether the instruction being translated is a scalar ALU instruction that only
+    /// writes scalar registers (it may read diverged values and carries their divergence
+    /// on). Derived from the instruction in [`Ctx::at`] (review C1); every other read is
+    /// strict: a branch, a call or return target, a message, a vector instruction. SOPP
+    /// and SMRD are strict too: an intended over-refusal (no SOPP instruction but a
+    /// branch or `s_sendmsg` reads a register, and scalar memory is piece 8d).
+    pub scalar_consumer: bool,
+    /// Whether it read a diverged register.
+    pub read_diverged: bool,
+    /// The VA of the subroutine being inlined, if one is (`s_getpc_b64` in it).
+    pub prog_va: Option<u64>,
+    /// Whether MODE.VSKIP can be set somewhere in the program (vector instructions are
+    /// then emitted under a test of it).
+    pub vskip_possible: bool,
+    /// For a register in [`Flow::exec_and`], a variable holding the wave-wide answer of
+    /// a branch on it (u32 0 or 1).
+    shadows: BTreeMap<StateReg, Word>,
     /// The instruction being translated, for errors raised by register access.
     cur: (usize, &'static str),
     /// Whether the instruction being translated may read per-lane masks (it is bitwise).
@@ -161,9 +354,20 @@ impl<'a> Ctx<'a> {
             code_va: None,
             exports: 0,
             messages: 0,
-            mode: Some(launch.mode & 0x3ff),
+            flow: Flow {
+                mode: Some(launch.mode & 0x3ff),
+                ..Flow::default()
+            },
             launch,
-            spread: BTreeMap::new(),
+            frames: Vec::new(),
+            next_frame: 1,
+            read_foreign: false,
+            exec_live: false,
+            scalar_consumer: false,
+            read_diverged: false,
+            prog_va: None,
+            vskip_possible: launch.mode >> 28 & 1 == 1,
+            shadows: BTreeMap::new(),
             cur: (0, "?"),
             lane_ok: false,
             lane_read: false,
@@ -174,9 +378,178 @@ impl<'a> Ctx<'a> {
     /// Start translating instruction `i` at `o`.
     pub fn at(&mut self, o: usize, i: &Instruction) {
         self.cur = (o, i.name());
+        self.scalar_consumer = matches!(
+            i.format,
+            Format::Sop2 | Format::Sopk | Format::Sop1 | Format::Sopc
+        ) && !matches!(i.name(), "s_setpc_b64" | "s_swappc_b64");
         self.lane_ok = false;
         self.lane_read = false;
+        self.read_diverged = false;
+        self.read_foreign = false;
         self.touched.clear();
+    }
+
+    /// Nesting depth of per-lane control flow.
+    pub fn divergent(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Enter a per-lane region instance. Its tag is fresh, so no mask has a fact of it
+    /// yet; masks of an earlier visit of the same selection in a loop died at the loop
+    /// header (the join with the entry state, `flow::Emitter::lp`).
+    pub fn enter(&mut self) {
+        let t = self.fresh();
+        self.frames.push(t);
+    }
+
+    /// Rule R-f2 at the exit of instance `tag` (in the state `f` leaving it): EXEC written
+    /// there has an exact bit in every lane (the lanes waiting at the exit are outside
+    /// EXEC in the hardware as in their own copy), but not one 64-bit value.
+    pub fn exec_out(f: &mut Flow, tag: u32) {
+        for r in [StateReg::Exec(Half::Lo), StateReg::Exec(Half::Hi)] {
+            if f.diverged.get(&r) == Some(&tag) {
+                f.diverged.remove(&r);
+                if f.spread.get(&r).is_none_or(|s| *s == Spread::Wave) {
+                    f.spread.insert(r, Spread::Lane);
+                }
+            }
+        }
+    }
+
+    /// Whether operand mask `lo` holds only lanes of the current visit of the innermost
+    /// instance (rules R-a, R-b): EXEC itself, or a mask with that [`Flow::in_visit`] tag,
+    /// readable here.
+    pub fn in_visit(&self, lo: StateReg) -> bool {
+        if lo == StateReg::Exec(Half::Lo) {
+            return true;
+        }
+        let Some(hi) = pair_hi(lo) else { return false };
+        self.frames
+            .last()
+            .is_some_and(|t| self.flow.in_visit.get(&lo) == Some(t))
+            && self.vector_readable(lo)
+            && self.vector_readable(hi)
+    }
+
+    /// A fresh region tag (numbered in translation order, so each attempt of a program
+    /// numbers alike).
+    pub fn fresh(&mut self) -> u32 {
+        let t = self.next_frame;
+        self.next_frame += 1;
+        t
+    }
+
+    /// Enter a per-lane region instance with tag `t` from [`Ctx::fresh`].
+    pub fn enter_with(&mut self, t: u32) {
+        self.frames.push(t);
+    }
+
+    /// Leave the innermost per-lane region instance.
+    pub fn leave(&mut self) {
+        self.frames.pop();
+    }
+
+    /// Whether diverged tag `t` belongs to a region instance being translated: every lane
+    /// that reaches this point in it ran the write (a write in a nested per-lane arm has
+    /// that arm's tag; a value from an earlier loop iteration was made [`FOREIGN`] at the
+    /// loop header).
+    pub fn active(&self, t: u32) -> bool {
+        t != FOREIGN && self.frames.contains(&t)
+    }
+
+    /// At a loop header: diverged values of regions inside the loop come from another
+    /// iteration and no region may read them.
+    pub fn foreignize(f: &mut Flow, frames: &[u32]) {
+        for t in f.diverged.values_mut() {
+            if !frames.contains(t) {
+                *t = FOREIGN;
+            }
+        }
+    }
+
+    /// After an instruction: what it wrote is diverged, with the innermost region's tag,
+    /// if it ran under per-lane control flow; [`FOREIGN`] if it read a value of a region
+    /// not being translated (VGPRs are per lane anyway).
+    pub fn done(&mut self) {
+        let tag = if self.read_foreign {
+            Some(FOREIGN)
+        } else if let Some(&t) = self.frames.last() {
+            Some(t)
+        } else if self.read_diverged {
+            Some(FOREIGN)
+        } else {
+            None
+        };
+        for r in std::mem::take(&mut self.touched) {
+            if matches!(r, StateReg::Vgpr(_)) {
+                continue;
+            }
+            match tag {
+                Some(t) => {
+                    self.flow.diverged.insert(r, t);
+                }
+                None => {
+                    self.flow.diverged.remove(&r);
+                }
+            }
+        }
+    }
+
+    /// The facts at this point, with the definitely-written set.
+    pub fn snapshot(&self) -> Flow {
+        Flow {
+            definite: self.regs.definite.clone(),
+            ..self.flow.clone()
+        }
+    }
+
+    /// Continue from the facts `f`.
+    pub fn restore(&mut self, f: Flow) {
+        self.regs.definite = f.definite.clone();
+        self.flow = f;
+    }
+
+    /// The variable of `r`'s EXEC-AND answer ([`Ctx::shadows`]).
+    pub fn shadow(&mut self, r: StateReg) -> Word {
+        if let Some(&v) = self.shadows.get(&r) {
+            return v;
+        }
+        let u32 = self.s.t.u32;
+        let v = self.s.global(u32, StorageClass::Private);
+        self.shadows.insert(r, v);
+        v
+    }
+
+    /// Whether mask `a` is known to be a subset of mask `b` (low halves), through a
+    /// chain of [`Flow::within`].
+    pub fn within(&self, a: StateReg, b: StateReg) -> bool {
+        let mut x = a;
+        for _ in 0..16 {
+            match self.flow.within.get(&x) {
+                Some(&y) if y == b => return true,
+                Some(&y) => x = y,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether EXEC is known not to be 0 in hardware here: EXEC is unchanged since the
+    /// entry of an arm instance being translated that only lanes in EXEC take
+    /// ([`Flow::exec_kept`]).
+    pub fn exec_nonzero(&self) -> bool {
+        self.flow.exec_kept.is_some_and(|t| self.active(t))
+    }
+
+    /// Whether `r` is diverged.
+    pub fn diverged(&self, r: StateReg) -> bool {
+        self.flow.diverged.contains_key(&r)
+    }
+
+    /// Whether `r` may be read by a vector instruction, a branch or a message here: not
+    /// diverged, or diverged in a region instance being translated.
+    pub fn vector_readable(&self, r: StateReg) -> bool {
+        self.flow.diverged.get(&r).is_none_or(|&t| self.active(t))
     }
 
     fn err(&self, why: &'static str) -> CompileError {
@@ -202,16 +575,47 @@ impl<'a> Ctx<'a> {
 
     /// How `r` is spread over the wave's invocations.
     pub fn spread(&self, r: StateReg) -> Spread {
-        self.spread.get(&r).copied().unwrap_or(Spread::Wave)
+        self.flow.spread.get(&r).copied().unwrap_or(Spread::Wave)
     }
 
     /// Record how `r` (just written) is spread.
     pub fn mark(&mut self, r: StateReg, sp: Spread) {
         if sp == Spread::Wave {
-            self.spread.remove(&r);
+            self.flow.spread.remove(&r);
         } else {
-            self.spread.insert(r, sp);
+            self.flow.spread.insert(r, sp);
         }
+    }
+
+    fn note_diverged(&mut self, r: StateReg) -> CResult<()> {
+        if let Some(&t) = self.flow.diverged.get(&r) {
+            self.read_diverged = true;
+            if self.exec_live && matches!(r, StateReg::Exec(_)) {
+                // The documented exception: this lane's EXEC bit, for the EXEC test of a
+                // vector write, is trusted (H-pas, ASSUMED), but only inside the region
+                // instance that wrote EXEC (review C6). Outside it, a lane that skipped a
+                // write of EXEC in that region (`s_mov_b64 exec, -1`) holds another bit
+                // than the hardware's.
+                if !self.active(t) {
+                    self.read_foreign = true;
+                    return Err(self.err(
+                        "a vector instruction under an EXEC written under per-lane control \
+                         flow, outside that region (H-pas, not proven)",
+                    ));
+                }
+                return Ok(());
+            }
+            if !self.active(t) {
+                self.read_foreign = true;
+                if !self.scalar_consumer {
+                    return Err(self.err(
+                        "a scalar value written under per-lane control flow is read by a \
+                         vector instruction outside that region (H-pas, not proven)",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Load `r` (u32) as a value: refused for a per-lane mask unless the instruction is
@@ -225,12 +629,13 @@ impl<'a> Ctx<'a> {
                 return Err(self
                     .err("a per-lane mask read as a value (needs the whole wave; design note W2)"))
             }
-            Spread::Any => {
+            Spread::Any | Spread::Diverged => {
                 return Err(
                     self.err("SCC of a per-lane mask (a whole-wave reduction; design note W3)")
                 )
             }
         }
+        self.note_diverged(r)?;
         self.regs.get(&mut self.s, r)
     }
 
@@ -240,13 +645,35 @@ impl<'a> Ctx<'a> {
         if self.spread(r) == Spread::Any {
             return Err(self.err("SCC of a per-lane mask (a whole-wave reduction; design note W3)"));
         }
+        // A vector read of a mask's bit follows the same rule as any read: inside the
+        // region instance that wrote it, or the EXEC test of a write (`live`).
+        self.note_diverged(r)?;
         self.regs.get(&mut self.s, r)
     }
 
     /// Store `v` (u32) to `r`; `r` is then the same in every invocation unless marked.
     pub fn set(&mut self, r: StateReg, v: Word) -> CResult<()> {
         self.check(r)?;
-        self.spread.remove(&r);
+        self.flow.spread.remove(&r);
+        // Facts on a 64-bit pair end with a write to either half.
+        if let Some(lo) = pair_lo(r) {
+            self.flow.exec_and.remove(&lo);
+            self.flow.full.remove(&lo);
+            self.flow.within.remove(&lo);
+            self.flow.within.retain(|_, b| *b != lo);
+            self.flow.in_visit.remove(&lo);
+            if lo == StateReg::Exec(Half::Lo) {
+                self.flow.exec_kept = None;
+            }
+        }
+        self.flow.consts.remove(&r);
+        match r {
+            StateReg::Exec(_) => self.flow.epoch += 1,
+            StateReg::Vgpr(n) => {
+                self.flow.uniform.remove(&n);
+            }
+            _ => {}
+        }
         self.touched.push(r);
         self.regs.set(&mut self.s, r, v)
     }
@@ -256,6 +683,18 @@ impl<'a> Ctx<'a> {
     pub fn init(&mut self, r: StateReg, v: Word) -> CResult<()> {
         let p = self.regs.var(&mut self.s, r);
         Ok(self.s.store(p, v)?)
+    }
+
+    /// A call target or return address (review C1): refused when either half is diverged,
+    /// in any region (each invocation would go to its own path's address).
+    pub fn control64(&mut self, lo: StateReg, hi: StateReg) -> CResult<Word> {
+        if self.diverged(lo) || self.diverged(hi) {
+            return Err(self.err(
+                "a call target or return address written under per-lane control flow \
+                 (H-pas, not proven)",
+            ));
+        }
+        self.get64(lo, hi)
     }
 
     /// A 64-bit register pair as `u64`.
@@ -317,6 +756,25 @@ impl<'a> Ctx<'a> {
         self.set(StateReg::Scc, v)
     }
 
+    /// Report `fault` in this invocation when `when` (bool) holds, and stop it there: the
+    /// interpreter stops the wave at the same error, and a program that went on could
+    /// loop for ever where the interpreter ended (the program function returns; the
+    /// ABI's end still runs, and is not meaningful then: [`HostAbi::end`]).
+    pub fn fault_stop(&mut self, fault: crate::abi::Fault, o: usize, when: Word) -> CResult<()> {
+        self.abi
+            .fault(&mut self.s, fault, o, when)
+            .map_err(abi(Some(o)))?;
+        let (stop, go) = (self.s.b.id(), self.s.b.id());
+        self.s
+            .b
+            .selection_merge(go, rspirv::spirv::SelectionControl::NONE)?;
+        self.s.b.branch_conditional(when, stop, go, [])?;
+        self.s.b.begin_block(Some(stop))?;
+        self.s.b.ret()?;
+        self.s.b.begin_block(Some(go))?;
+        Ok(())
+    }
+
     /// Run `f` with the function's entry block selected, so that what it emits dominates
     /// the whole program (values cached across instructions, which may sit in
     /// conditional blocks).
@@ -340,6 +798,9 @@ impl<'a> Ctx<'a> {
 
     /// The program's code VA (u64), asked from the ABI once.
     pub fn code_va(&mut self, o: usize) -> CResult<Word> {
+        if let Some(va) = self.prog_va {
+            return Ok(self.s.u64c(va));
+        }
         if let Some(v) = self.code_va {
             return Ok(v);
         }
@@ -351,7 +812,10 @@ impl<'a> Ctx<'a> {
     /// Whether this lane is in EXEC (bool). The lane is masked to 0-63, so a value
     /// outside the [`HostAbi::lane`] contract cannot make the shift undefined.
     pub fn live(&mut self, o: usize) -> CResult<Word> {
-        self.lane_bit(o, StateReg::Exec(Half::Lo), StateReg::Exec(Half::Hi))
+        self.exec_live = true;
+        let b = self.lane_bit(o, StateReg::Exec(Half::Lo), StateReg::Exec(Half::Hi));
+        self.exec_live = false;
+        b
     }
 
     /// The register a scalar operand names, if it is one this piece models.
@@ -502,7 +966,7 @@ impl<'a> Ctx<'a> {
 pub(crate) struct View<'b> {
     pub s: &'b mut Spv,
     pub regs: &'b mut RegFile,
-    pub spread: &'b BTreeMap<StateReg, Spread>,
+    pub flow: &'b Flow,
 }
 
 impl State for View<'_> {
@@ -521,6 +985,9 @@ impl State for View<'_> {
     }
 
     fn spread(&self, r: StateReg) -> Spread {
-        self.spread.get(&r).copied().unwrap_or(Spread::Wave)
+        if self.flow.diverged.contains_key(&r) {
+            return Spread::Diverged;
+        }
+        self.flow.spread.get(&r).copied().unwrap_or(Spread::Wave)
     }
 }

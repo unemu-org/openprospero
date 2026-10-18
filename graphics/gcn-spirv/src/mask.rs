@@ -52,7 +52,7 @@ pub(crate) fn salu_begin(c: &mut Ctx, name: &str) {
 /// (SCC: a per-lane SCC, see [`scc_of`]).
 pub(crate) fn salu_end(c: &mut Ctx) {
     if c.lane_read {
-        for r in std::mem::take(&mut c.touched) {
+        for r in c.touched.clone() {
             let sp = if r == StateReg::Scc {
                 Spread::Any
             } else {
@@ -62,6 +62,43 @@ pub(crate) fn salu_end(c: &mut Ctx) {
         }
     }
     c.lane_ok = false;
+}
+
+/// After a scalar instruction: whether its 64-bit destination is 0 or all ones (for the
+/// VCC-branch provenance in `flow.rs`): constants 0 and -1, and bitwise operations,
+/// moves and selects of such values.
+pub(crate) fn track_full(c: &mut Ctx, i: &opgpu_gcn::decode::Instruction) {
+    use opgpu_gcn::decode::Body;
+    use opgpu_gcn::Operand;
+    let lo = |op: Operand| match op {
+        Operand::Sgpr(n) => Some(StateReg::Sgpr(n)),
+        Operand::VccLo => Some(StateReg::Vcc(crate::abi::Half::Lo)),
+        Operand::ExecLo => Some(StateReg::Exec(crate::abi::Half::Lo)),
+        _ => None,
+    };
+    let full = |c: &Ctx, op: Operand| match op {
+        Operand::Int(0 | -1) => true,
+        o => lo(o).is_some_and(|r| c.flow.full.contains(&r)),
+    };
+    let name = i.name();
+    let (d, yes) = match i.body {
+        Body::Sop1 { sdst, ssrc0 } => match name {
+            "s_mov_b64" | "s_not_b64" => (sdst, full(c, ssrc0)),
+            "s_cmov_b64" => (sdst, full(c, ssrc0) && full(c, sdst)),
+            _ => return,
+        },
+        Body::Sop2 { sdst, ssrc0, ssrc1 } => match name {
+            "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64"
+            | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64" | "s_cselect_b64" => {
+                (sdst, full(c, ssrc0) && full(c, ssrc1))
+            }
+            _ => return,
+        },
+        _ => return,
+    };
+    if let (Some(r), true) = (lo(d), yes) {
+        c.flow.full.insert(r);
+    }
 }
 
 /// SCC = `r != 0` for the 64-bit result `r` of a bitwise operation: the comparison when

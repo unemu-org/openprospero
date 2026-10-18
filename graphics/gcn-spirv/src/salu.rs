@@ -33,9 +33,195 @@ enum Scc {
 
 pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     mask::salu_begin(c, i.name());
+    let before = c.flow.within.get(&StateReg::Exec(Half::Lo)).copied();
+    // From the operands before the instruction overwrites any of them.
+    let visit = in_visit_of(c, i);
     let r = scalar(c, o, i);
+    if r.is_ok() {
+        mask::track_full(c, i);
+        track_const(c, i);
+        track_within(c, i, before);
+        if let Some((d, t)) = visit {
+            c.flow.in_visit.insert(d, t);
+        }
+    }
     mask::salu_end(c);
     r
+}
+
+/// A 64-bit operand whose value is the hardware's in every invocation running this point:
+/// a constant, EXEC, or a pair neither half of which is foreign here.
+fn readable64(c: &Ctx, op: Operand) -> bool {
+    match op {
+        Operand::Int(_) | Operand::Literal(_) | Operand::Float(_) | Operand::ExecLo => true,
+        o => pair_of(o).is_some_and(|lo| {
+            crate::regs::pair_hi(lo)
+                .is_some_and(|hi| c.vector_readable(lo) && c.vector_readable(hi))
+        }),
+    }
+}
+
+/// Whether `op` holds only lanes of the current visit of the innermost instance
+/// (`Ctx::in_visit`).
+fn in_visit_op(c: &Ctx, op: Operand) -> bool {
+    pair_of(op).is_some_and(|lo| c.in_visit(lo))
+}
+
+/// Model v2, rules R-a and R-b: whether `i`, if it writes EXEC, may do so inside a
+/// per-lane instance. Allowed: a write that keeps EXEC a subset of itself (`s_and_b64` or
+/// `s_andn2_b64 exec, exec, x`, `s_and_saveexec_b64`, `v_cmpx`), or one whose result holds
+/// only lanes of the current visit of the innermost instance (`s_or_b64`/`s_xor_b64
+/// exec, exec, s`, `s_mov_b64 exec, s`, `s_or/xor/andn2_saveexec_b64 d, s` with `s` such
+/// a mask). Its mask operand must not be foreign. Anything else that writes EXEC there is
+/// a named error (`lib.rs`).
+pub(crate) fn exec_write_ok(c: &Ctx, i: &Instruction) -> bool {
+    let name = i.name();
+    if name.starts_with("v_cmpx") || name.starts_with("v_cmpsx") {
+        return true;
+    }
+    let ex = |op: Operand| op == Operand::ExecLo;
+    match i.body {
+        Body::Sop1 { sdst, ssrc0 } => match name {
+            "s_and_saveexec_b64" => readable64(c, ssrc0),
+            "s_or_saveexec_b64" | "s_xor_saveexec_b64" | "s_andn2_saveexec_b64" => {
+                in_visit_op(c, ssrc0)
+            }
+            "s_mov_b64" if ex(sdst) => in_visit_op(c, ssrc0),
+            _ => false,
+        },
+        Body::Sop2 { sdst, ssrc0, ssrc1 } if ex(sdst) => match name {
+            "s_and_b64" if ex(ssrc0) => readable64(c, ssrc1),
+            "s_and_b64" if ex(ssrc1) => readable64(c, ssrc0),
+            "s_andn2_b64" if ex(ssrc0) => readable64(c, ssrc1),
+            "s_or_b64" | "s_xor_b64" if ex(ssrc0) => in_visit_op(c, ssrc1),
+            "s_or_b64" | "s_xor_b64" if ex(ssrc1) => in_visit_op(c, ssrc0),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// For a scalar instruction in a per-lane instance: which mask it makes hold only lanes of the
+/// current visit of an instance (`Flow::in_visit`). The old EXEC a `*_saveexec_b64` or
+/// `s_mov_b64 d, exec` saves does (EXEC ⊆ X of every instance being translated); so do
+/// AND of such a mask with anything, AND NOT of such a mask, and OR and XOR of two.
+/// Computed before the instruction (its operands' facts), applied after it.
+fn in_visit_of(c: &Ctx, i: &Instruction) -> Option<(StateReg, u32)> {
+    let cur = *c.frames.last()?;
+    // `Some(None)`: EXEC (fits any instance being translated); `Some(Some(t))`: a mask of
+    // instance `t`; `None`: unknown.
+    let tag = |c: &Ctx, op: Operand| -> Option<Option<u32>> {
+        if op == Operand::ExecLo {
+            return Some(None);
+        }
+        let lo = pair_of(op)?;
+        let t = *c.flow.in_visit.get(&lo)?;
+        (c.active(t) && readable64(c, op)).then_some(Some(t))
+    };
+    let both = |a: Option<Option<u32>>, b: Option<Option<u32>>| match (a?, b?) {
+        (None, None) => Some(None),
+        (Some(t), None) | (None, Some(t)) => Some(Some(t)),
+        (Some(t), Some(u)) => (t == u).then_some(Some(t)),
+    };
+    let name = i.name();
+    let (d, t) = match i.body {
+        Body::Sop1 { sdst, ssrc0 } => {
+            if name.ends_with("_saveexec_b64") {
+                (sdst, Some(None))
+            } else if name == "s_mov_b64" {
+                (sdst, tag(c, ssrc0))
+            } else {
+                return None;
+            }
+        }
+        Body::Sop2 { sdst, ssrc0, ssrc1 } => match name {
+            "s_and_b64" => (sdst, tag(c, ssrc0).or_else(|| tag(c, ssrc1))),
+            "s_andn2_b64" => (sdst, tag(c, ssrc0)),
+            "s_or_b64" | "s_xor_b64" => (sdst, both(tag(c, ssrc0), tag(c, ssrc1))),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let d = pair_of(d)?;
+    (d != StateReg::Exec(Half::Lo)).then_some((d, t?.unwrap_or(cur)))
+}
+
+/// The low half of a 64-bit scalar operand.
+fn pair_of(op: Operand) -> Option<StateReg> {
+    match op {
+        Operand::Sgpr(n) if n % 2 == 0 => Some(StateReg::Sgpr(n)),
+        Operand::VccLo => Some(StateReg::Vcc(Half::Lo)),
+        Operand::ExecLo => Some(StateReg::Exec(Half::Lo)),
+        _ => None,
+    }
+}
+
+/// After a scalar instruction: subset facts between masks (`Flow::within`).
+fn track_within(c: &mut Ctx, i: &Instruction, before: Option<StateReg>) {
+    let exec_lo = StateReg::Exec(Half::Lo);
+    let name = i.name();
+    match i.body {
+        Body::Sop1 { sdst, .. } => match name {
+            // EXEC = S & EXEC, a subset of the old EXEC, which D now holds.
+            "s_and_saveexec_b64" => {
+                if let Some(dl) = pair_of(sdst) {
+                    if dl != exec_lo {
+                        c.flow.within.insert(exec_lo, dl);
+                        if let Some(b) = before {
+                            c.flow.within.insert(dl, b);
+                        }
+                    }
+                }
+            }
+            "s_mov_b64" => {
+                if let (Some(dl), Body::Sop1 { ssrc0, .. }) = (pair_of(sdst), i.body) {
+                    if let Some(sl) = pair_of(ssrc0) {
+                        if dl != sl {
+                            c.flow.within.insert(dl, sl);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        Body::Sop2 { sdst, ssrc0, ssrc1 } => {
+            // EXEC & X and EXEC & !X are subsets of the old EXEC: its bound stays.
+            let keep = matches!(sdst, Operand::ExecLo)
+                && match name {
+                    "s_and_b64" => ssrc0 == Operand::ExecLo || ssrc1 == Operand::ExecLo,
+                    "s_andn2_b64" => ssrc0 == Operand::ExecLo,
+                    _ => false,
+                };
+            if keep {
+                if let Some(b) = before {
+                    c.flow.within.insert(exec_lo, b);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// After `s_mov_b32`/`s_movk_i32` of a constant: the SGPR's value is known (a call target,
+/// `flow.rs`).
+fn track_const(c: &mut Ctx, i: &Instruction) {
+    let (d, v) = match (i.name(), i.body) {
+        ("s_mov_b32", Body::Sop1 { sdst, ssrc0 }) => (
+            sdst,
+            match ssrc0 {
+                Operand::Int(v) => v as i32 as u32,
+                Operand::Literal(v) => v,
+                _ => return,
+            },
+        ),
+        ("s_movk_i32", Body::Sopk { sdst, simm16, .. }) => (sdst, simm16 as i16 as i32 as u32),
+        _ => return,
+    };
+    if let Operand::Sgpr(n) = d {
+        if c.divergent() == 0 {
+            c.flow.consts.insert(StateReg::Sgpr(n), v);
+        }
+    }
 }
 
 fn scalar(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
@@ -235,6 +421,28 @@ fn sop2(
         } else {
             Wide::Zero
         };
+        // The EXEC restore after a selection or loop: `s_or_b64 exec, exec, b` with EXEC
+        // known to be a subset of `b` in every lane is `exec = b`, read from `b` alone (so
+        // EXEC's per-lane path does not reach the result).
+        let exec_lo = StateReg::Exec(Half::Lo);
+        let restore = match (name, d, s0, s1) {
+            ("s_or_b64", Operand::ExecLo, Operand::ExecLo, Operand::Sgpr(n))
+            | ("s_or_b64", Operand::ExecLo, Operand::Sgpr(n), Operand::ExecLo)
+                if n % 2 == 0 && c.within(exec_lo, StateReg::Sgpr(n)) =>
+            {
+                Some(Operand::Sgpr(n))
+            }
+            _ => None,
+        };
+        if let Some(b) = restore {
+            let v = c.src64(o, i, b, Wide::Zero)?;
+            let bound = pair_of(b).and_then(|r| c.flow.within.get(&r).copied());
+            c.dst64(o, i, d, v)?;
+            if let Some(x) = bound {
+                c.flow.within.insert(exec_lo, x);
+            }
+            return write_scc(c, o, v, Scc::NonZero, true);
+        }
         let a = c.src64(o, i, s0, lit)?;
         let b32 = matches!(
             name,
@@ -312,6 +520,55 @@ fn sop2(
             _ => return Err(unimplemented(o, i, "SOP2 64-bit opcode")),
         };
         c.dst64(o, i, d, r)?;
+        // Provenance for s_cbranch_vcc* (flow.rs): EXEC AND a wave-wide value.
+        // The wave-wide value must be 0 or all ones: then in every lane in EXEC the bit
+        // is the same, and this lane's bit is the wave's answer.
+        let wave = |c: &Ctx, op: Operand| -> bool {
+            match op {
+                Operand::Int(0 | -1) => true,
+                Operand::Sgpr(n) => {
+                    c.flow.full.contains(&StateReg::Sgpr(n))
+                        && [StateReg::Sgpr(n), StateReg::Sgpr(n + 1)]
+                            .iter()
+                            .all(|&r| c.spread(r) == crate::abi::Spread::Wave && !c.diverged(r))
+                }
+                _ => false,
+            }
+        };
+        let ex = |op: Operand| op == Operand::ExecLo;
+        // Only where EXEC is known not to be 0 (reviews R1 and C4): in the arm of an EXEC
+        // test that the lanes in EXEC take, with EXEC unchanged since its entry. Every
+        // invocation there is a lane in EXEC, so "EXEC AND U != 0" is "U != 0" exactly.
+        let and_exec = c.exec_nonzero()
+            && match name {
+                "s_and_b64" => ex(s0) && wave(c, s1) || ex(s1) && wave(c, s0),
+                "s_andn2_b64" => ex(s0) && wave(c, s1),
+                _ => false,
+            };
+        if and_exec {
+            let lo = match d {
+                Operand::VccLo => Some(StateReg::Vcc(Half::Lo)),
+                Operand::Sgpr(n) => Some(StateReg::Sgpr(n)),
+                _ => None,
+            };
+            if let Some(lo) = lo {
+                // The wave-wide answer "some lane in EXEC has the bit", assuming some lane
+                // is in EXEC: whether the 0-or-all-ones value is all ones.
+                let u = if ex(s0) { s1 } else { s0 };
+                let uv = c.src64(o, i, u, Wide::Zero)?;
+                let ones = c.s.nz64(uv)?;
+                let set = if name == "s_andn2_b64" {
+                    let bt = c.s.t.bool;
+                    c.s.op1(Op::LogicalNot, bt, ones)?
+                } else {
+                    ones
+                };
+                let bit = c.s.bit(set)?;
+                let var = c.shadow(lo);
+                c.s.store(var, bit)?;
+                c.flow.exec_and.insert(lo);
+            }
+        }
         return write_scc(c, o, r, scc, true);
     }
     let a = c.src(o, i, s0)?;
@@ -577,7 +834,7 @@ fn sopk(
                 // The float fields (9:0) the VALU lowering depends on: known after a
                 // constant write, unknown after a write from a register.
                 if field & 0x3ff != 0 {
-                    c.mode = match (c.mode, imm32) {
+                    c.flow.mode = match (c.flow.mode, imm32) {
                         (Some(m), Some(v)) => Some((m & !field | v << off & field) & 0x3ff),
                         _ => None,
                     };
@@ -929,6 +1186,11 @@ fn sopc(c: &mut Ctx, o: usize, i: &Instruction, s0: Operand, s1: Operand) -> CRe
 fn sopp(c: &mut Ctx, o: usize, i: &Instruction, simm16: u16) -> CResult<()> {
     match i.name() {
         "s_sendmsg" => {
+            // A message is sent once by the wave; under per-lane control flow each
+            // invocation would send its own (review R3).
+            if c.divergent() > 0 {
+                return Err(unsupported(o, i, "s_sendmsg under per-lane control flow"));
+            }
             let m0 = c.get(StateReg::M0)?;
             let lo = c.get(StateReg::Exec(Half::Lo))?;
             let hi = c.get(StateReg::Exec(Half::Hi))?;
