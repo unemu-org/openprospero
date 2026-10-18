@@ -51,6 +51,7 @@ Zasięg: **duży** — zmienia granicę między częściami systemu albo dodaje 
 | Build przez `make.py` na hoście (13) | S08 | **Potwierdzone na macOS** (jedna łatka hosta); Linux: S08b | VM-ka buildowa FreeBSD na Legionie | mały |
 | Ten sam CPUID w TCG i KVM (13) | S08b | Przypięty ciąg `-cpu` nie wyrówna CPUID | Rozszerzona lista wyłączonych cech | mały |
 | Semantyka instrukcji GCN w interpreterze i rekompilatorze (09, 12) | F1 compute na PS4 | Interpreter i rekompilator zgodne ze sobą, ale nie ze sprzętem | Przypadki z konsoli jako jedyne źródło prawdy; do tego czasu wyniki z przewodnika ISA oznaczone jako niepotwierdzone | średni |
+| Fale 64 na GPU hosta (09) | port 8 (pomiar MoltenVK) | **Potwierdzone ograniczenie:** M5 ma podgrupy 32, 64 nie da się wymusić; korpusy prawie nie używają operacji całofalowych | Emulacja w compute (dwie podgrupy + pamięć grupy, ×2,6), poza compute nazwany błąd albo interpreter | średni |
 | Testy ABI w TCG są wiarygodne (12, 13) | S19 | **Potwierdzone** poza trybem MXCSR.MM (tylko KVM) | Te testy tylko na KVM | mały |
 | Klasy numerów syscalli (03) | S06, S13 | Więcej numerów ma semantykę Sony | Więcej adapterów; granica się nie zmienia | mały |
 | Lista inicjalizacji (03, 04) | S05 | **Potwierdzone w VM:** prawdziwy libkernel 11.00 dochodzi do `main` (30 kroków, 43 numery); otwarta polityka importu bez eksportu | Więcej pracy w M3; architektura bez zmian | mały |

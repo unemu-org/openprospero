@@ -134,6 +134,31 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   i liczył VCCZ jako VCC & EXEC, co jest niezgodne z przewodnikiem ISA).
 - **Wywołania zostają terminatorem `Call`:** interpreter wykonuje osobny program wywoływany, a
   rekompilator go wkleja albo emituje funkcję SPIR-V.
+- **Rekompilator: jedno wywołanie SPIR-V na linię fali, operacje całofalowe jako nazwany błąd
+  (port 8, `docs/research/port-gcn-spirv-design.md`).** GCN liczy falami po 64 linie, a GPU hosta M5
+  (Apple M5 Pro, MoltenVK 1.4.2) ma podgrupy po 32 i **nie da się wymusić 64** (MEASURED):
+  `requiredSubgroupSize = 64` jest przyjmowane i po cichu ignorowane, a etap wierzchołków nie ma
+  podgrup wcale. Dlatego:
+  - EXEC i VCC są predykatami linii; rozgałęzienia całofalowe obniża drzewo regionów;
+  - operacje czytające maskę fali jako wartość albo przenoszące dane między liniami (`v_readlane`,
+    ballot do pary SGPR, permutacje) to nazwany błąd. W korpusach prawie ich nie ma: unemups4 tylko
+    `s_wqm_b64` w 3 pixel shaderach (obniżane dokładnie przez helper invocations), LLVM 0;
+  - operacje quad mapujemy na operacje quad SPIR-V (działają we wszystkich etapach);
+  - emulację 64 linii (dwie podgrupy po 32 + pamięć grupy roboczej, ×2,6 kosztu w pomiarze) dodajemy
+    tylko w compute i dopiero, gdy wymaga jej shader gry;
+  - nigdy nie polegamy na `requiredSubgroupSize = 64`.
+  Kawałki portu 8a–8f, każdy osobno do review, z wyrocznią `spirv-val` i testem różnicowym z
+  interpreterem przez mały runner compute w `ash` bez okna.
+- **Bufory przez adres, jak na sprzęcie (decyzja właściciela 2026-10-18, O-1 z projektu portu 8).**
+  Shader czyta pola V# w czasie wykonania i sam liczy adres, krok, swizzle i kontrolę zakresu, tak jak
+  interpreter i sprzęt. Warstwa hosta tłumaczy VA gościa na pamięć przez tablicę `MAP` i
+  `bufferDeviceAddress`. Nie ma śledzenia pochodzenia V# ani pól V# w push constants. Pochodzenie
+  statyczne zostaje tylko dla T# i S#, bo próbkowanie wymaga prawdziwego `VkImage` i samplera.
+  Interfejs ABI hosta jest jeden i wąski, a należy do wykonawcy (port 9).
+- **Pozostałe ustalenia portu 8:** skok `s_cbranch_vcc*` po rozbieżnym `v_cmp` dostaje lekką analizę
+  jednolitości, a co nieudowodnione, to nazwany błąd; emiter SPIR-V to `rspirv` (Apache-2.0); wejścia
+  startowe shadera z `RSRC2` dekoduje `opgpu-drawstate`; test różnicowy działa na MoltenVK, lavapipe
+  dochodzi w CI na Legionie.
 
 ## Spójność pamięci
 
