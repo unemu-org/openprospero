@@ -98,6 +98,8 @@ never go there. Before adding one, check `bd memories <keyword>` and update inst
   `S04: …`.
 - Epics `op-bmr` (M0), `op-5xv` (M1), `op-s98` (M2) and `op-gf6` (M3) hold milestone tasks. Each
   milestone epic is blocked by the previous one, so its tasks become ready only after the gate.
+- Epic `op-3yj` holds the GPU runtime port from unemups4 (preparation for M5). It runs on the host,
+  does not depend on an Orbis process, and is not part of any milestone gate.
 - A spike's or foundation's description holds the full content: question, foundations, what is
   known, hypothesis, method, time box, result, done-when, what happens if the hypothesis fails,
   what it feeds.
@@ -146,7 +148,8 @@ unemups4 checkout from a merged build; `graphics/third_party/` links are for spi
 ### Git
 
 - Work happens on task branches (`spike/<key>`, `port/<piece>`) in their own worktrees; commit
-  there freely. Only the supervisor moves `main`, by fast-forward merge after review, and only the
+  there freely. Only the supervisor moves `main`, by a squash merge after review (`git merge
+  --squash`, one commit per task with a message that describes the whole change), and only the
   owner pushes. Never push or merge from a task branch yourself.
 - Documentation and beads text is written in Polish; code, identifiers and commit messages in
   English.
