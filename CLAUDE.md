@@ -66,8 +66,9 @@ Nothing builds yet. The kernel build and VM image come with F3 (`op-5ry.3`).
 
 OpenProspero is a FreeBSD stable/15 kernel fork with Orbis (PS4 11.00) and Prospero (PS5 7.00)
 syscall personalities that run original, unmodified Sony userspace. Read
-`docs/architecture/README.md` first. The technical plan (milestones, ADR-000 to ADR-010) is the
-Claude Docs document "OpenProspero — plan techniczny v3":
+`docs/architecture/README.md` first. Architecture decisions are ADR-000 to ADR-011 in `docs/adr/`;
+a change needs a new ADR or a dated amendment there. The milestones and roadmap are in the Claude Docs
+document "OpenProspero — plan techniczny v3":
 https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6
 
 Guiding rule (ADR-010): as few moving parts as possible. Use a mechanism FreeBSD already has before
