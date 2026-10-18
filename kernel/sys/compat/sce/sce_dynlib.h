@@ -168,10 +168,14 @@ struct sce_proc {
 	size_t		static_tls_size;	/* bytes below tp, all static blocks */
 	size_t		static_tls_align;
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
+	u_int		refs;		/* the process's own, plus sce_proc_hold() */
 };
 
 struct sce_proc	*sce_proc_get(struct proc *p);
 void	sce_proc_free(struct proc *p);
+/* With the proc lock held: the table with a reference, or NULL. */
+struct sce_proc	*sce_proc_hold(struct proc *p);
+void	sce_proc_release(struct sce_proc *sp);
 
 int	sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	    const char *path, bool is_exec, struct sce_obj **objp);

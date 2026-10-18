@@ -161,6 +161,28 @@ def main():
         r.check("unsupported mmap bit logged", "unsupported mmap: prot 0x11" in o, o)
         r.check("unsupported mdbg op logged", "unsupported mdbg_service: op 3" in o, o)
 
+        # Hardening (op-5xv.6).
+        o = r.sh("cd /root/orbis; ./badentry; echo badentry-rc=$?")
+        r.check("imgact_sce refuses an entry outside the text segment", "outside the text segment" in o, o)
+        o = r.sh("cd /root/orbis; B=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}');"
+                 " for i in 1 2 3 4 5 6 7 8 9 10; do ./badentry > /dev/null 2>&1; done;"
+                 " A=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}'); echo leak-before=$B leak-after=$A")
+        m = re.search(r"leak-before=(\d*) leak-after=(\d*)", o)
+        r.check("a refused Sony exec from a native shell frees its table (no sce_dynlib leak)",
+                m is not None and m.group(1) == m.group(2), o)
+        o = r.sh("(i=0; while [ $i -lt 200 ]; do sysctl -n kern.sce.dynlib_maps > /dev/null || echo SYSCTL-FA\"\"IL;"
+                 " i=$((i+1)); done) & for j in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do"
+                 " ./syscalls > /dev/null; done; wait; echo stress-done")
+        r.check("kern.sce.dynlib_maps while Sony processes come and go", "stress-done" in o
+                and "SYSCTL-FAIL" not in o, o)
+        o = r.sh("kldunload systrace_orbis; (./spin > /dev/null &); sleep 1; kldunload orbis 2>&1;"
+                 " echo unload-busy-rc=$?; pkill spin; sleep 1; kldunload orbis 2>&1; echo unload-rc=$?;"
+                 " kldstat | grep -c orbis; kldload orbis && echo reload-ok")
+        r.check("kldunload orbis refused while a Sony process runs", "unload-busy-rc=1" in o
+                and "Device busy" in o, o)
+        r.check("kldunload orbis succeeds once no Sony process is left, and it loads again",
+                "unload-rc=0" in o and "reload-ok" in o, o)
+
         c.send("poweroff\r")
         c.expect(r"Uptime|Powering off|halted", 300)
     except (TimeoutError, EOFError) as e:

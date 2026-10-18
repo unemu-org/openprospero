@@ -199,6 +199,24 @@ int main(void)
     r = post(F_GRAPHICS, 0x40, 1, &f);
     check(f && r == ENOENT, "post after delete fails ENOENT");
 
+    /* Hardening (op-5xv.6): idents sce_fold() could not keep apart, and a
+     * timer whose nanoseconds do not fit int64_t, fail EINVAL. */
+    set(&k, 0x0100000000000040ULL, F_GRAPHICS, EV_ADD, 0, 0x40, 0);
+    r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 1, 0, &f);
+    check(!f && r == 1 && (e[0].flags & EV_ERROR) && e[0].data == EINVAL &&
+              e[0].filter == F_GRAPHICS && e[0].ident == 0x0100000000000040ULL,
+          "graphics ident with a non-zero top byte: EV_ERROR EINVAL");
+    set(&k, 0x100000000ULL, F_HRTIMER, EV_ADD | EV_ONESHOT, 0, (i64)&bt, 0);
+    r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 1, 0, &f);
+    check(!f && r == 1 && (e[0].flags & EV_ERROR) && e[0].data == EINVAL && e[0].filter == F_HRTIMER,
+          "high-resolution timer ident that is not a 32-bit int: EV_ERROR EINVAL");
+    bt.sec = 0x7fffffffffffffffLL;
+    set(&k, 2, F_HRTIMER, EV_ADD | EV_ONESHOT, 0, (i64)&bt, 0);
+    r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 1, 0, &f);
+    check(!f && r == 1 && (e[0].flags & EV_ERROR) && e[0].data == EINVAL,
+          "high-resolution timer of 2^63-1 seconds: EV_ERROR EINVAL, not a wrapped value");
+    bt.sec = 0;
+
     r = sc6(NR_CLOSE, kq, 0, 0, 0, 0, 0, &f);
     check(!f && r == 0, "6 close (sceKernelDeleteEqueue) with knotes still on it");
 

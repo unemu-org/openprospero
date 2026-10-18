@@ -23,6 +23,7 @@ typedef long i64;
 #define MAP_PRIVATE 0x0002
 #define MAP_ANON 0x1000
 
+#define ENOMEM 12
 #define EINVAL 22
 #define ENOSYS 78
 

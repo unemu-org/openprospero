@@ -171,8 +171,9 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 	if (uap->namelen == 2 && uap->newlen == 0 &&
 	    copyin(uap->name, name, sizeof(name)) == 0 &&
 	    name[0] == CTL_HW && name[1] == HW_PAGESIZE) {
+		/* As userland_sysctl(): no length means a 0-byte buffer. */
 		if (uap->oldlenp == NULL)
-			return (0);
+			return (uap->old != NULL ? ENOMEM : 0);
 		if (uap->old != NULL) {
 			error = copyin(uap->oldlenp, &len, sizeof(len));
 			if (error != 0)

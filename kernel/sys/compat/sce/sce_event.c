@@ -205,6 +205,20 @@ sce_kevent_in(const struct sce_kevent *s, struct kevent *k)
 		return (0);
 	k->ext[0] = SCE_EXT_MAGIC << 16 | (uint16_t)s->filter;
 	k->ext[1] = s->ident;
+	/*
+	 * sce_fold() is one-to-one only for these idents (docs/research/
+	 * harden-personality.md): kernel-raised filters take idents whose top
+	 * byte is 0 (GNM event ids, display type << 48 | port << 40), the
+	 * high-resolution timer a sign-extended 32-bit id (libkernel passes
+	 * an int). Anything else fails EINVAL rather than risk two Sony knotes
+	 * sharing one host knote.
+	 */
+	if ((sce_kernel_raised(s->filter) && (s->ident >> 56) != 0) ||
+	    (s->filter == SCE_EVFILT_HRTIMER &&
+	    (int64_t)s->ident != (int32_t)s->ident)) {
+		k->filter = SHRT_MIN;
+		return (0);
+	}
 	if (s->filter != SCE_EVFILT_HRTIMER && !sce_kernel_raised(s->filter)) {
 		/*
 		 * -12, unknown Sony filters, positive values: kqueue_register
@@ -224,6 +238,11 @@ sce_kevent_in(const struct sce_kevent *s, struct kevent *k)
 			    sizeof(bt));
 			if (error != 0)
 				return (error);
+			/* Nanoseconds must fit int64_t; otherwise EINVAL. */
+			if (bt.sec < 0 || bt.sec >= INT64_MAX / 1000000000LL) {
+				k->filter = SHRT_MIN;
+				return (0);
+			}
 			k->data = bt.sec * 1000000000LL +
 			    (int64_t)(((uint64_t)1000000000 *
 			    (uint32_t)(bt.frac >> 32)) >> 32);
@@ -306,7 +325,7 @@ sys_orbis_kevent(struct thread *td, struct orbis_kevent_args *uap)
 	    tsp));
 }
 
-/* --- stand-in for gc and dce: raise an event on the calling process -------- */
+/* --- stand-in for gc and dce: raise an event on the calling process --- */
 
 struct sce_event_post_req {
 	int32_t		filter;
@@ -338,7 +357,7 @@ SYSCTL_PROC(_debug, OID_AUTO, sce_event_post,
     sysctl_sce_event_post, "S,sce_event_post_req",
     "Raise a Sony kernel event on the calling Sony process (S03 test hook)");
 
-/* --- registration ----------------------------------------------------------- */
+/* --- registration --- */
 
 static void
 sce_event_init(void *arg __unused)
@@ -353,10 +372,15 @@ sce_event_init(void *arg __unused)
 }
 SYSINIT(sce_event, SI_SUB_KLD, SI_ORDER_ANY, sce_event_init, NULL);
 
-static void
-sce_event_uninit(void *arg __unused)
+int
+sce_event_unload(void)
 {
-	if (sce_event_registered)
-		kqueue_del_filteropts(SCE_EVFILT_HOST);
+	int error;
+
+	if (!sce_event_registered)
+		return (0);
+	error = kqueue_del_filteropts(SCE_EVFILT_HOST);
+	if (error == 0)
+		sce_event_registered = false;
+	return (error);
 }
-SYSUNINIT(sce_event, SI_SUB_KLD, SI_ORDER_ANY, sce_event_uninit, NULL);

@@ -3,19 +3,24 @@
  *
  * Copyright (c) 2026 Mikołaj Mikołajczyk
  *
- * Module map of a Sony process for debugging tools (S20, op-5ry.25, chapter 10).
+ * Module map of a Sony process for debugging tools (S20, op-5ry.25,
+ * chapter 10).
  *
- * FreeBSD's libproc learns a process's objects from librtld_db, which needs FreeBSD's rtld
- * (AT_BASE and its r_debug_state symbols), and from kern.proc.vmmap paths; a Sony process has
- * neither (the kernel loads its modules, S04, into anonymous memory). This file publishes the
- * kernel's own module table instead, without touching anything outside sys/compat:
+ * FreeBSD's libproc learns a process's objects from librtld_db, which needs
+ * FreeBSD's rtld (AT_BASE and its r_debug_state symbols), and from
+ * kern.proc.vmmap paths; a Sony process has neither (the kernel loads its
+ * modules, S04, into anonymous memory). This file publishes the kernel's own
+ * module table instead, without touching anything outside sys/compat:
  *
  *   sce:::dynlib-map(pid, handle, path, base, text_start, text_end)
- *	fired when an object is mapped (the executable at exec, modules on 594/599)
+ *	fired when an object is mapped (the executable at exec, modules on
+ *	594/599)
  *   sysctl kern.sce.dynlib_maps
- *	one line per object of every Sony process: "pid handle base text_start text_end size path"
+ *	one line per object of every Sony process:
+ *	"pid handle base text_start text_end size path"
  *
- * tools/diagnostics/sce-ustack turns ustack() addresses into module`symbol+offset with either.
+ * tools/diagnostics/sce-ustack turns ustack() addresses into
+ * module`symbol+offset with either.
  */
 
 #include <sys/param.h>
@@ -39,14 +44,14 @@
 
 SDT_PROVIDER_DECLARE(sce);
 /* sce:::dynlib-map(pid, handle, path, base, text_start, text_end) */
-SDT_PROBE_DEFINE6(sce, , , dynlib__map, "pid_t", "int", "char *", "uintptr_t", "uintptr_t",
-    "uintptr_t");
+SDT_PROBE_DEFINE6(sce, , , dynlib__map, "pid_t", "int", "char *",
+    "uintptr_t", "uintptr_t", "uintptr_t");
 
 void
 sce_dbg_mapped(struct proc *p, struct sce_obj *obj)
 {
-	SDT_PROBE6(sce, , , dynlib__map, p->p_pid, obj->handle, obj->path, obj->base,
-	    obj->text_start, obj->text_end);
+	SDT_PROBE6(sce, , , dynlib__map, p->p_pid, obj->handle, obj->path,
+	    obj->base, obj->text_start, obj->text_end);
 }
 
 static int
@@ -58,7 +63,7 @@ sce_sysctl_dynlib_maps(SYSCTL_HANDLER_ARGS)
 	struct sbuf sb;
 	int error;
 
-	/* The sbuf drains to user space under allproc_lock: wire the buffer first. */
+	/* The sbuf drains to user space under allproc_lock: wire it first. */
 	error = sysctl_wire_old_buffer(req, 0);
 	if (error != 0)
 		return (error);
@@ -67,20 +72,24 @@ sce_sysctl_dynlib_maps(SYSCTL_HANDLER_ARGS)
 	FOREACH_PROC_IN_SYSTEM(p) {
 		PROC_LOCK(p);
 		if (sce_exec_sysvec == NULL || p->p_sysent != sce_exec_sysvec ||
-		    (p->p_flag & P_WEXIT) != 0 || (sp = p->p_emuldata) == NULL ||
-		    p_candebug(curthread, p) != 0) {
+		    (p->p_flag & P_WEXIT) != 0 || p_candebug(curthread, p) != 0 ||
+		    (sp = sce_proc_hold(p)) == NULL) {
 			PROC_UNLOCK(p);
 			continue;
 		}
-		_PHOLD(p);
 		PROC_UNLOCK(p);
+		/*
+		 * The reference keeps the table alive across a concurrent
+		 * exec, which detaches it (sv_onexec_old) while we read.
+		 */
 		sx_slock(&sp->lock);
 		TAILQ_FOREACH(obj, &sp->objs, link)
-			sbuf_printf(&sb, "%d %d %#jx %#jx %#jx %#jx %s\n", p->p_pid, obj->handle,
-			    (uintmax_t)obj->base, (uintmax_t)obj->text_start,
-			    (uintmax_t)obj->text_end, (uintmax_t)obj->size, obj->path);
+			sbuf_printf(&sb, "%d %d %#jx %#jx %#jx %#jx %s\n",
+			    p->p_pid, obj->handle, (uintmax_t)obj->base,
+			    (uintmax_t)obj->text_start, (uintmax_t)obj->text_end,
+			    (uintmax_t)obj->size, obj->path);
 		sx_sunlock(&sp->lock);
-		PRELE(p);
+		sce_proc_release(sp);
 	}
 	sx_sunlock(&allproc_lock);
 	error = sbuf_finish(&sb);
@@ -88,7 +97,10 @@ sce_sysctl_dynlib_maps(SYSCTL_HANDLER_ARGS)
 	return (error);
 }
 
-SYSCTL_NODE(_kern, OID_AUTO, sce, CTLFLAG_RD | CTLFLAG_MPSAFE, 0, "Sony personality");
-SYSCTL_PROC(_kern_sce, OID_AUTO, dynlib_maps, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL,
-    0, sce_sysctl_dynlib_maps, "A",
-    "loaded objects of every Sony process: pid handle base text_start text_end size path");
+SYSCTL_NODE(_kern, OID_AUTO, sce, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "Sony personality");
+SYSCTL_PROC(_kern_sce, OID_AUTO, dynlib_maps,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    sce_sysctl_dynlib_maps, "A",
+    "loaded objects of every Sony process: "
+    "pid handle base text_start text_end size path");

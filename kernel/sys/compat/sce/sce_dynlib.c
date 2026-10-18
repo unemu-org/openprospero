@@ -26,6 +26,7 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/ptrace.h>
+#include <sys/refcount.h>
 #include <sys/resourcevar.h>
 #include <sys/sx.h>
 #include <sys/ucred.h>
@@ -69,6 +70,7 @@ sce_proc_get(struct proc *p)
 	sp->next_tls_index = 1;
 	sp->static_tls_align = 16;
 	knlist_init_mtx(&sp->events, NULL);
+	refcount_init(&sp->refs, 1);
 	PROC_LOCK(p);
 	old = p->p_emuldata;
 	if (old == NULL)
@@ -83,20 +85,30 @@ sce_proc_get(struct proc *p)
 	return (sp);
 }
 
-void
-sce_proc_free(struct proc *p)
+/*
+ * Readers outside the process (kern.sce.dynlib_maps) take a reference under
+ * the proc lock, so that exec or exit, which detach the table, cannot free it
+ * under them.
+ */
+struct sce_proc *
+sce_proc_hold(struct proc *p)
 {
 	struct sce_proc *sp;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	sp = p->p_emuldata;
+	if (sp != NULL)
+		refcount_acquire(&sp->refs);
+	return (sp);
+}
+
+void
+sce_proc_release(struct sce_proc *sp)
+{
 	struct sce_obj *obj;
 
-	PROC_LOCK(p);
-	sp = p->p_emuldata;
-	p->p_emuldata = NULL;
-	PROC_UNLOCK(p);
-	if (sp == NULL)
+	if (!refcount_release(&sp->refs))
 		return;
-	/* Knotes still on a kqueue are detached and go away with it. */
-	knlist_clear(&sp->events, 0);
 	knlist_destroy(&sp->events);
 	/* The address space goes away with the process or the exec. */
 	while ((obj = TAILQ_FIRST(&sp->objs)) != NULL) {
@@ -106,6 +118,23 @@ sce_proc_free(struct proc *p)
 	}
 	sx_destroy(&sp->lock);
 	free(sp, M_SCE_DYNLIB);
+}
+
+/* Detach the table from the process (exec of a new image, exit). */
+void
+sce_proc_free(struct proc *p)
+{
+	struct sce_proc *sp;
+
+	PROC_LOCK(p);
+	sp = p->p_emuldata;
+	p->p_emuldata = NULL;
+	PROC_UNLOCK(p);
+	if (sp == NULL)
+		return;
+	/* Knotes still on a kqueue are detached and go away with it. */
+	knlist_clear(&sp->events, 0);
+	sce_proc_release(sp);
 }
 
 struct sce_obj *

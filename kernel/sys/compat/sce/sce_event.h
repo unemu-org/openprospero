@@ -16,9 +16,9 @@
  */
 #define	SCE_EVFILT_DISPLAY	(-13)	/* libSceVideoOut: flip, vblank, ... */
 #define	SCE_EVFILT_GRAPHICS	(-14)	/* libSceGnmDriver: sceGnmAddEqEvent */
-#define	SCE_EVFILT_HRTIMER	(-15)	/* libkernel: sceKernelAddHRTimerEvent */
-#define	SCE_EVFILT_GPU_EXCEPTION (-20)	/* libkernel: sceKernelAddGpuExceptionEvent */
-#define	SCE_EVFILT_CPUMODE	(-23)	/* libkernel: sceKernelAddCpumodeEvent */
+#define	SCE_EVFILT_HRTIMER	(-15)	/* sceKernelAddHRTimerEvent */
+#define	SCE_EVFILT_GPU_EXCEPTION (-20) /* sceKernelAddGpuExceptionEvent */
+#define	SCE_EVFILT_CPUMODE	(-23)	/* sceKernelAddCpumodeEvent */
 
 #ifdef _KERNEL
 struct proc;
@@ -29,7 +29,15 @@ struct proc;
  * `data`. What gc (EOP) and dce (flip, vblank) call. Returns the number of
  * knotes raised.
  */
-int	sce_event_post(struct proc *p, int filter, uint64_t ident, int64_t data);
+/*
+ * A caller raising events on another process must keep its table alive
+ * across the call (sce_proc_hold()/sce_proc_release(), sce_dynlib.h);
+ * today only the calling process posts on itself.
+ */
+int	sce_event_post(struct proc *p, int filter, uint64_t ident,
+	    int64_t data);
+/* Module unload: give the kqueue slot back; EBUSY while knotes use it. */
+int	sce_event_unload(void);
 #endif
 
 #endif /* !_COMPAT_SCE_SCE_EVENT_H_ */

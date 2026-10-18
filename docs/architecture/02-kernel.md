@@ -24,6 +24,8 @@ Rebase na kolejne wydania 15.x ma być rutyną, a nie projektem.
   `tools/build/patches/` i test. Przyjęty: `SYSTRACE_ABI_HEADER` w `sys/cddl/dev/systrace/systrace.c`
   (20 linii, bez nazw OpenProspero, kandydat do upstreamu; S17). Kandydatka: typy pamięci w `vm`
   (S02). Strona 16 KiB nie potrzebuje haka (S07).
+  Zależność bez łatki, wpisana do rejestru ADR-011: filtry Sony zajmują wolny slot kqueue −12
+  (`EVFILT_SENDFILE`) przez `kqueue_add_filteropts`. Działa, dopóki `stable/15` go nie używa (rozdział 06).
 - **Wzorzec:** `sys/compat/linux` i `sys/compat/freebsd32`. To dwie istniejące personality FreeBSD;
   wszystko, co one robią (własny `sysentvec`, `imgact`, tablice generowane z `syscalls.master`,
   dostawca DTrace `systrace_*`), robimy tak samo.

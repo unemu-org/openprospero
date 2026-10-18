@@ -85,5 +85,8 @@ int main(long *ap)
           "mmap(MAP_ANON, neither SHARED nor PRIVATE) succeeds (libkernel's flexible-memory form)");
     r = mm(0, PAGE16, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | 0x2000, &f);
     check(13, f && r == EINVAL, "flag 0x2000 (Sony MAP_SYSTEM, not MAP_GUARD) fails EINVAL until S02");
+    /* Hardening (op-5xv.6): a buffer without a length is a 0-byte buffer (userland_sysctl). */
+    r = sc6(NR_SYSCTL, (i64)mib, 2, (i64)&val, 0, 0, 0, &f);
+    check(14, f && r == ENOMEM, "sysctl hw.pagesize with a buffer and no length fails ENOMEM");
     return fails;
 }

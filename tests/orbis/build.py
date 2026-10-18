@@ -265,6 +265,13 @@ def main():
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
 
+    # Hardening (op-5xv.6): a Sony image imgact_sce accepts and then refuses after the new
+    # address space exists (e_entry outside the text segment), for the leak check in run.py.
+    data = bytearray(open(os.path.join(dest, "syscalls"), "rb").read())
+    struct.pack_into("<Q", data, 0x18, 0)
+    open(os.path.join(dest, "badentry"), "wb").write(data)
+    os.chmod(os.path.join(dest, "badentry"), 0o755)
+
     manifest["dynlib"] = build_dynlib(a.orbsdk, a.out, dest, objdir)
 
     # The ustack() symboliser (S20) goes along, next to the images it is for.

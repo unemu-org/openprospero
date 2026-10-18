@@ -55,9 +55,9 @@ Tabela niżej opisuje kod zmergowany wcześniej.
 | Katalog | Stan | Utwardzanie |
 |---|---|---|
 | `graphics/{tiling,pm4,drawstate,surface,gcn}` | docelowy (port ADR-008, dwa review, wyrocznie AddrLib/Mesa/LLVM) | — |
-| `kernel/sys/compat/{orbis,sce}`: sysvec, syscalle, `imgact_sce`, 601, `sce_vm` | prototyp (S17, F3, S07) | review przed DoD M1 |
+| `kernel/sys/compat/{orbis,sce}`: sysvec, syscalle, `imgact_sce`, 601, `sce_vm`, `sce_event` | docelowy (utwardzony `op-5xv.6`, log `docs/research/harden-personality.md`) | — |
 | `kernel/sys/compat/sce/sce_dynlib*` | prototyp (S04) | przebudowa i review w M2 (`op-s98.1`) |
-| `kernel/sys/compat/sce/sce_dbg.c` | prototyp (S20) | review razem z M1 |
+| `kernel/sys/compat/sce/sce_dbg.c` | docelowy (utwardzony `op-5xv.6`) | — |
 | `kernel/sys/dev/virtio/opgpu`, `graphics/transport/vhost` | prototyp (S09, opgpu-ping, robustness) | review przed transportem M5 |
 | `graphics/protocol/SPEC.md` | szkic 0 | wersja 1 przed M5 |
 | `graphics/tools/replay`, `graphics/third_party`, `graphics/tools/link-unemups4.sh` | do usunięcia (S11; zależy od checkoutu unemups4) | usunąć po porcie wykonawcy i backendu |

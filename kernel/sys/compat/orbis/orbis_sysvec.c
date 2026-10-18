@@ -169,5 +169,5 @@ orbis_sysvec_uninit(void *arg __unused)
 }
 SYSUNINIT(orbis_sysvec, SI_SUB_EXEC, SI_ORDER_ANY, orbis_sysvec_uninit, NULL);
 
-/* imgact_sce's EXEC_SET declares the module; this names its version. */
+/* DECLARE_MODULE(sce) is in imgact_sce.c; this names the file's version. */
 MODULE_VERSION(orbis, 1);

@@ -37,6 +37,7 @@
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_event.h>
 
 struct sysentvec *sce_exec_sysvec;
 
@@ -108,12 +109,18 @@ imgact_sce(struct image_params *imgp)
 		error = ENOEXEC;
 	}
 	sx_xunlock(&sp->lock);
-	if (error != 0)
+	if (error == 0)
+		error = exec_map_stack(imgp);
+	if (error != 0) {
+		/*
+		 * The new table belongs to this image only. The process still
+		 * runs under its old sysvec, whose sv_onexit may not be ours
+		 * (a native shell exec'ing a broken Sony image), so free it
+		 * here rather than leak it.
+		 */
+		sce_proc_free(imgp->proc);
 		return (error);
-
-	error = exec_map_stack(imgp);
-	if (error != 0)
-		return (error);
+	}
 
 	/*
 	 * ELF auxiliary vector (written by the personality's
@@ -140,4 +147,64 @@ static struct execsw sce_execsw = {
 	.ex_imgact = imgact_sce,
 	.ex_name = "SCE ELF64",
 };
-EXEC_SET(sce, sce_execsw);
+
+/* Whether a process (zombies included) still runs with the Sony sysvec. */
+static bool
+sce_inuse(void)
+{
+	struct proc *p;
+	bool busy = false;
+
+	if (sce_exec_sysvec == NULL)
+		return (false);
+	sx_slock(&allproc_lock);
+	FOREACH_PROC_IN_SYSTEM(p) {
+		if (p->p_sysent == sce_exec_sysvec) {
+			busy = true;
+			break;
+		}
+	}
+	sx_sunlock(&allproc_lock);
+	return (busy);
+}
+
+/*
+ * EXEC_SET's handler, plus what makes unloading safe: no Sony process may
+ * outlive the code its sysvec, syscalls and knotes point into (the static
+ * sysent entries are not reference counted), and the kqueue slot must be
+ * free of knotes (sce_event.c).
+ */
+static int
+sce_modevent(module_t mod __unused, int type, void *data __unused)
+{
+	int error;
+
+	switch (type) {
+	case MOD_LOAD:
+		error = exec_register(&sce_execsw);
+		if (error != 0)
+			printf("sce: exec_register failed (%d)\n", error);
+		return (error);
+	case MOD_QUIESCE:
+		return (sce_inuse() ? EBUSY : 0);
+	case MOD_UNLOAD:
+		if (sce_inuse())
+			return (EBUSY);
+		error = sce_event_unload();
+		if (error != 0)
+			return (error);
+		error = exec_unregister(&sce_execsw);
+		if (error != 0)
+			printf("sce: exec_unregister failed (%d)\n", error);
+		return (error);
+	default:
+		return (EOPNOTSUPP);
+	}
+}
+
+static moduledata_t sce_mod = {
+	"sce",
+	sce_modevent,
+	NULL
+};
+DECLARE_MODULE(sce, sce_mod, SI_SUB_EXEC, SI_ORDER_ANY);
