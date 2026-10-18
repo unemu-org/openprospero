@@ -92,6 +92,10 @@ pub struct Wave {
     pub ttmp: [u32; 12],
     /// The wave's LDS allocation (bytes); its length is the LDS size.
     pub lds: Vec<u8>,
+    /// The wave's SGPR allocation (`PGM_RSRC1.SGPRS`: `(SGPRS + 1) * 8`), launch state.
+    /// Guide 3.6.1: an indexed SGPR (`s_movrel*`) is out of range at `sgpr >= sgpr_size`;
+    /// at most the 104 architectural SGPRs count.
+    pub sgprs: usize,
 }
 
 impl Default for Wave {
@@ -109,6 +113,7 @@ impl Default for Wave {
             tma: 0,
             ttmp: [0; 12],
             lds: Vec::new(),
+            sgprs: 104,
         }
     }
 }
@@ -654,6 +659,14 @@ impl Exec<'_, '_, '_> {
             unreachable!()
         };
         let name = i.name();
+        // Guide 10.3.2 and table 10.1: "Attribute number: 0 to 32"; "VSRC must not be the
+        // same register as VDST" (v_interp_mov's VSRC is a selector, not a register).
+        if attr > 32 {
+            return Err(unsupported(o, i, "v_interp attribute above 32"));
+        }
+        if name != "v_interp_mov_f32" && vsrc == vdst {
+            return Err(unsupported(o, i, "v_interp with VSRC = VDST"));
+        }
         let m0 = self.w.m0;
         let base = (m0 & 0xffff) as usize;
         let new_prim = (m0 >> 16) & 0x7fff; // bit q-1: quad q starts a primitive

@@ -1,0 +1,397 @@
+// Copyright (c) 2026 Mikołaj Mikołajczyk
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! The test host ABI: a compute dispatch of one 64-invocation workgroup is one wave.
+//!
+//! * Binding 0 (`IN`, read-only): per lane, [`REC`] words of initial state ([`slot`]);
+//!   word [`LDS_BYTES`] of each record holds the LDS size.
+//! * Binding 1 (`LDS`, read-only): the wave's LDS, as words.
+//! * Binding 2 (`OUT`): per lane, [`OUT_REC`] words: the final state in the same layout,
+//!   the fault mask at [`FAULTS`], then the exports ([`EXPORTS`], 8 words each) and the
+//!   messages ([`MESSAGES`], 4 words each).
+//!
+//! `v_interp_*` reads its parameters from the LDS image exactly as `gcn::interp` does
+//! (guide 10.3.2; layout ASSUMED there, `Q-interp-layout`): the production ABI (port 9)
+//! takes them from the rasterizer instead.
+
+use opgpu_gcn_spirv::abi::{
+    AbiError, ExportSite, ExportTarget, Fault, Half, Interp, InterpOp, Message, State, StateReg,
+};
+use opgpu_gcn_spirv::rspirv::dr::Operand;
+use opgpu_gcn_spirv::rspirv::spirv::{
+    BuiltIn, Decoration, ExecutionMode, ExecutionModel, Op, StorageClass, Word,
+};
+use opgpu_gcn_spirv::{HostAbi, Spv};
+
+/// Words of per-lane state.
+pub const REC: u32 = 368;
+/// Where the LDS size (bytes) sits in each input record.
+pub const LDS_BYTES: u32 = 111;
+/// Where the fault mask sits in each output record.
+pub const FAULTS: u32 = REC;
+/// First export word of each output record.
+pub const EXPORTS: u32 = REC + 2;
+/// Exports the ABI can record.
+pub const MAX_EXPORTS: usize = 8;
+/// First message word.
+pub const MESSAGES: u32 = EXPORTS + 8 * MAX_EXPORTS as u32;
+/// Messages the ABI can record.
+pub const MAX_MESSAGES: usize = 4;
+/// Words of per-lane output.
+pub const OUT_REC: u32 = MESSAGES + 4 * MAX_MESSAGES as u32;
+/// Fault bit: a `v_interp_*` parameter outside the LDS allocation (`gcn::interp`'s
+/// "parameter outside the LDS allocation").
+pub const FAULT_INTERP_LDS: u32 = 1 << 8;
+/// The code VA every program runs at (as `gcn`'s interp_cases test).
+pub const CODE_VA: u64 = 0x1000_0000;
+
+/// Where `r` sits in a state record.
+pub fn slot(r: StateReg) -> u32 {
+    match r {
+        StateReg::Sgpr(n) => u32::from(n),
+        StateReg::Exec(Half::Lo) => 104,
+        StateReg::Exec(Half::Hi) => 105,
+        StateReg::Vcc(Half::Lo) => 106,
+        StateReg::Vcc(Half::Hi) => 107,
+        StateReg::Scc => 108,
+        StateReg::M0 => 109,
+        StateReg::Mode => 110,
+        StateReg::Vgpr(n) => 112 + u32::from(n),
+    }
+}
+
+/// Every piece of state the ABI dumps.
+pub fn all_regs() -> Vec<StateReg> {
+    let mut v: Vec<StateReg> = (0..104).map(StateReg::Sgpr).collect();
+    v.extend([
+        StateReg::Exec(Half::Lo),
+        StateReg::Exec(Half::Hi),
+        StateReg::Vcc(Half::Lo),
+        StateReg::Vcc(Half::Hi),
+        StateReg::Scc,
+        StateReg::M0,
+        StateReg::Mode,
+    ]);
+    v.extend((0..=255).map(StateReg::Vgpr));
+    v
+}
+
+/// The `EXP` target as the hardware encodes it.
+pub fn target_code(t: ExportTarget) -> u32 {
+    match t {
+        ExportTarget::Mrt(n) => u32::from(n),
+        ExportTarget::MrtZ => 8,
+        ExportTarget::Null => 9,
+        ExportTarget::Pos(n) => 12 + u32::from(n),
+        ExportTarget::Param(n) => 32 + u32::from(n),
+    }
+}
+
+pub struct StateAbi {
+    /// The wave's SGPR allocation ([`HostAbi::sgpr_allocation`]).
+    pub sgprs: u32,
+    input: Word,
+    lds: Word,
+    output: Word,
+    ptr_u32: Word,
+    index_var: Word,
+}
+
+impl Default for StateAbi {
+    fn default() -> Self {
+        StateAbi {
+            sgprs: 104,
+            input: 0,
+            lds: 0,
+            output: 0,
+            ptr_u32: 0,
+            index_var: 0,
+        }
+    }
+}
+
+impl StateAbi {
+    /// The test ABI for a wave with `sgprs` SGPRs allocated.
+    pub fn with_sgprs(sgprs: u32) -> Self {
+        StateAbi {
+            sgprs,
+            ..StateAbi::default()
+        }
+    }
+}
+
+type R<T> = Result<T, AbiError>;
+
+impl StateAbi {
+    fn buffer(spv: &mut Spv, block: Word, binding: u32, readonly: bool) -> Word {
+        let var = spv.global(block, StorageClass::StorageBuffer);
+        spv.b
+            .decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        spv.b
+            .decorate(var, Decoration::Binding, [Operand::LiteralBit32(binding)]);
+        if readonly {
+            spv.b.decorate(var, Decoration::NonWritable, []);
+        }
+        var
+    }
+
+    fn element(&self, spv: &mut Spv, buf: Word, idx: Word) -> R<Word> {
+        let zero = spv.u32c(0);
+        Ok(spv.chain(self.ptr_u32, buf, &[zero, idx])?)
+    }
+
+    /// Index of word `word` of this lane's record of `rec` words.
+    fn at(&mut self, spv: &mut Spv, rec: u32, word: u32) -> R<Word> {
+        let u32 = spv.t.u32;
+        let lane = self.lane(spv)?;
+        let r = spv.u32c(rec);
+        let base = spv.op2(Op::IMul, u32, lane, r)?;
+        let w = spv.u32c(word);
+        Ok(spv.add(u32, base, w)?)
+    }
+
+    fn put(&mut self, spv: &mut Spv, word: u32, v: Word) -> R<()> {
+        let idx = self.at(spv, OUT_REC, word)?;
+        let p = self.element(spv, self.output, idx)?;
+        Ok(spv.store(p, v)?)
+    }
+
+    fn get_in(&mut self, spv: &mut Spv, word: u32) -> R<Word> {
+        let idx = self.at(spv, REC, word)?;
+        let p = self.element(spv, self.input, idx)?;
+        let u32 = spv.t.u32;
+        Ok(spv.load(u32, p)?)
+    }
+
+    /// The f32 at LDS byte address `a` (u32), unaligned allowed; out-of-range words read
+    /// as zero (the caller faults first).
+    fn lds_f32(&mut self, spv: &mut Spv, a: Word, words: Word) -> R<Word> {
+        let u32 = spv.t.u32;
+        let two = spv.u32c(2);
+        let w0i = spv.shr(u32, a, two)?;
+        let one = spv.u32c(1);
+        let w1i = spv.add(u32, w0i, one)?;
+        let mut ws = Vec::new();
+        for i in [w0i, w1i] {
+            let ok = spv.cmp(Op::ULessThan, i, words)?;
+            let z = spv.u32c(0);
+            let safe = spv.select(u32, ok, i, z)?;
+            let p = self.element(spv, self.lds, safe)?;
+            let v = spv.load(u32, p)?;
+            ws.push(spv.select(u32, ok, v, z)?);
+        }
+        let three = spv.u32c(3);
+        let sub = spv.and(u32, a, three)?;
+        let eight = spv.u32c(8);
+        let sh = spv.op2(Op::IMul, u32, sub, eight)?;
+        let lo = spv.shr(u32, ws[0], sh)?;
+        let k32 = spv.u32c(32);
+        let rsh = spv.sub(u32, k32, sh)?;
+        let zero = spv.u32c(0);
+        let aligned = spv.cmp(Op::IEqual, sub, zero)?;
+        let rsh_safe = spv.select(u32, aligned, zero, rsh)?;
+        let hi = spv.shl(u32, ws[1], rsh_safe)?;
+        let hi = spv.select(u32, aligned, zero, hi)?;
+        let v = spv.or(u32, lo, hi)?;
+        let f32 = spv.t.f32;
+        Ok(spv.op1(Op::Bitcast, f32, v)?)
+    }
+
+    fn precise(spv: &mut Spv, op: Op, a: Word, b: Word) -> R<Word> {
+        let f32 = spv.t.f32;
+        let r = spv.op2(op, f32, a, b)?;
+        spv.b.decorate(r, Decoration::NoContraction, []);
+        Ok(r)
+    }
+}
+
+impl HostAbi for StateAbi {
+    fn begin(&mut self, spv: &mut Spv) -> R<()> {
+        let u32 = spv.t.u32;
+        let arr = spv.b.type_runtime_array(u32);
+        spv.b
+            .decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+        let st = spv.b.type_struct([arr]);
+        spv.b.decorate(st, Decoration::Block, []);
+        spv.b
+            .member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        self.input = Self::buffer(spv, st, 0, true);
+        self.lds = Self::buffer(spv, st, 1, true);
+        self.output = Self::buffer(spv, st, 2, false);
+        self.ptr_u32 = spv.b.type_pointer(None, StorageClass::StorageBuffer, u32);
+        self.index_var = spv.global(u32, StorageClass::Input);
+        spv.b.decorate(
+            self.index_var,
+            Decoration::BuiltIn,
+            [Operand::BuiltIn(BuiltIn::LocalInvocationIndex)],
+        );
+        Ok(())
+    }
+
+    fn initial(&mut self, spv: &mut Spv, r: StateReg) -> R<Word> {
+        self.get_in(spv, slot(r))
+    }
+
+    fn lane(&mut self, spv: &mut Spv) -> R<Word> {
+        let u32 = spv.t.u32;
+        Ok(spv.load(u32, self.index_var)?)
+    }
+
+    fn sgpr_allocation(&mut self) -> R<u32> {
+        Ok(self.sgprs)
+    }
+
+    fn code_va(&mut self, spv: &mut Spv) -> R<Word> {
+        Ok(spv.u64c(CODE_VA))
+    }
+
+    fn export(&mut self, spv: &mut Spv, e: &ExportSite, data: [Word; 4], live: Word) -> R<()> {
+        if e.index >= MAX_EXPORTS {
+            return Err(AbiError::Unsupported(
+                "more exports than the test ABI records",
+            ));
+        }
+        let base = EXPORTS + 8 * e.index as u32;
+        let flags = u32::from(e.compr) | u32::from(e.done) << 1 | u32::from(e.vm) << 2;
+        let words = [target_code(e.target), u32::from(e.en), flags];
+        for (k, w) in words.iter().enumerate() {
+            let c = spv.u32c(*w);
+            self.put(spv, base + k as u32, c)?;
+        }
+        let l = spv.bit(live)?;
+        self.put(spv, base + 3, l)?;
+        let (u32, z) = (spv.t.u32, spv.u32c(0));
+        for (k, d) in data.iter().enumerate() {
+            let v = spv.select(u32, live, *d, z)?;
+            self.put(spv, base + 4 + k as u32, v)?;
+        }
+        Ok(())
+    }
+
+    fn interpolate(&mut self, spv: &mut Spv, i: &Interp) -> R<Word> {
+        let u32 = spv.t.u32;
+        let m0 = i.m0;
+        let ffff = spv.u32c(0xffff);
+        let base = spv.and(u32, m0, ffff)?;
+        let k16 = spv.u32c(16);
+        let np = spv.shr(u32, m0, k16)?;
+        let m7fff = spv.u32c(0x7fff);
+        let np = spv.and(u32, np, m7fff)?;
+        let one = spv.u32c(1);
+        let cnt = spv.op1(Op::BitCount, u32, np)?;
+        let prims = spv.add(u32, cnt, one)?;
+        let lane = self.lane(spv)?;
+        let two = spv.u32c(2);
+        let quad = spv.shr(u32, lane, two)?;
+        let qbit = spv.shl(u32, one, quad)?;
+        let qm = spv.sub(u32, qbit, one)?;
+        let before = spv.and(u32, np, qm)?;
+        let prim = spv.op1(Op::BitCount, u32, before)?;
+        let attr = spv.u32c(u32::from(i.attr));
+        let ap = spv.op2(Op::IMul, u32, attr, prims)?;
+        let idx = spv.add(u32, ap, prim)?;
+        let k48 = spv.u32c(48);
+        let off = spv.op2(Op::IMul, u32, idx, k48)?;
+        let rec = spv.add(u32, base, off)?;
+        let ch = spv.u32c(4 * u32::from(i.chan));
+        let rec = spv.add(u32, rec, ch)?;
+        // All three parameters must lie in the allocation (rec + 32 + 4 <= size).
+        let size = self.get_in(spv, LDS_BYTES)?;
+        let k36 = spv.u32c(36);
+        let end = spv.add(u32, rec, k36)?;
+        let inside = spv.cmp(Op::ULessThanEqual, end, size)?;
+        let bt = spv.t.bool;
+        let outside = spv.op1(Op::LogicalNot, bt, inside)?;
+        let bad = spv.op2(Op::LogicalAnd, bt, outside, i.live)?;
+        let faults = self.at(spv, OUT_REC, FAULTS)?;
+        let p = self.element(spv, self.output, faults)?;
+        let cur = spv.load(u32, p)?;
+        let bit = spv.u32c(FAULT_INTERP_LDS);
+        let z = spv.u32c(0);
+        let add = spv.select(u32, bad, bit, z)?;
+        let nv = spv.or(u32, cur, add)?;
+        spv.store(p, nv)?;
+        let three = spv.u32c(3);
+        let words = spv.add(u32, size, three)?;
+        let words = spv.shr(u32, words, two)?;
+        let mut ps = Vec::new();
+        for k in 0..3u32 {
+            let kk = spv.u32c(16 * k);
+            let a = spv.add(u32, rec, kk)?;
+            ps.push(self.lds_f32(spv, a, words)?);
+        }
+        let f32 = spv.t.f32;
+        let (p0, p10, p20) = (ps[0], ps[1], ps[2]);
+        let r = match i.op {
+            InterpOp::P1 => {
+                let s = spv.op1(Op::Bitcast, f32, i.s)?;
+                let m = Self::precise(spv, Op::FMul, p10, s)?;
+                Self::precise(spv, Op::FAdd, m, p0)?
+            }
+            InterpOp::P2 => {
+                let s = spv.op1(Op::Bitcast, f32, i.s)?;
+                let d = spv.op1(Op::Bitcast, f32, i.d)?;
+                let m = Self::precise(spv, Op::FMul, p20, s)?;
+                Self::precise(spv, Op::FAdd, m, d)?
+            }
+            InterpOp::Mov(0) => p10,
+            InterpOp::Mov(1) => p20,
+            InterpOp::Mov(_) => p0,
+        };
+        Ok(spv.op1(Op::Bitcast, u32, r)?)
+    }
+
+    fn message(&mut self, spv: &mut Spv, m: &Message, m0: Word, exec: [Word; 2]) -> R<()> {
+        if m.index >= MAX_MESSAGES {
+            return Err(AbiError::Unsupported(
+                "more messages than the test ABI records",
+            ));
+        }
+        let base = MESSAGES + 4 * m.index as u32;
+        let s = spv.u32c(u32::from(m.simm16) | 0x8000_0000);
+        self.put(spv, base, s)?;
+        self.put(spv, base + 1, m0)?;
+        self.put(spv, base + 2, exec[0])?;
+        self.put(spv, base + 3, exec[1])
+    }
+
+    fn barrier(&mut self, _spv: &mut Spv, _offset: usize) -> R<()> {
+        // The workgroup is one wave: `s_barrier` has no effect (as in `gcn::interp`).
+        Ok(())
+    }
+
+    fn fault(&mut self, spv: &mut Spv, f: Fault, _offset: usize, when: Word) -> R<()> {
+        let u32 = spv.t.u32;
+        let idx = self.at(spv, OUT_REC, FAULTS)?;
+        let p = self.element(spv, self.output, idx)?;
+        let cur = spv.load(u32, p)?;
+        let (bit, z) = (spv.u32c(f.bit()), spv.u32c(0));
+        let add = spv.select(u32, when, bit, z)?;
+        let nv = spv.or(u32, cur, add)?;
+        Ok(spv.store(p, nv)?)
+    }
+
+    fn end(&mut self, state: &mut dyn State) -> R<()> {
+        // A register the program did not write is copied from the input record, not
+        // loaded from its variable: loading every register would make the module read
+        // all 368 at wave start and keep them live through the program, and Apple's Metal
+        // compiler then fails ("internal compiler error") on some programs (MEASURED).
+        for r in all_regs() {
+            let v = if state.written(r) {
+                state.load(r)?
+            } else {
+                self.get_in(state.spv(), slot(r))?
+            };
+            self.put(state.spv(), slot(r), v)?;
+        }
+        Ok(())
+    }
+
+    fn entry(&mut self, spv: &mut Spv, main: Word) -> R<()> {
+        spv.b
+            .entry_point(ExecutionModel::GLCompute, main, "main", [self.index_var]);
+        spv.b
+            .execution_mode(main, ExecutionMode::LocalSize, [64, 1, 1]);
+        Ok(())
+    }
+}

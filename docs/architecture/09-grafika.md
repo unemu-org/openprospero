@@ -149,6 +149,16 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   - nigdy nie polegamy na `requiredSubgroupSize = 64`.
   Kawałki portu 8a–8f, każdy osobno do review, z wyrocznią `spirv-val` i testem różnicowym z
   interpreterem przez mały runner compute w `ash` bez okna.
+- **Arytmetyka zmiennoprzecinkowa hosta różni się od GCN (port 8a, MEASURED na M5 Pro / MoltenVK
+  1.4.2).** Host spłaszcza denormale f32 (`shaderDenormPreserveFloat32 = false`, bez niezależnych
+  ustawień per typ) i kanonizuje NaN do 0x7fc00000 nawet bez fast math. `NoContraction` jest
+  respektowane. GCN wybiera denormale w rejestrze MODE i zachowuje bity NaN, więc VALU (8b) musi
+  odtwarzać te tryby w shaderze albo odmawiać nazwanym błędem; nigdy nie przyjmuje po cichu zachowania
+  hosta. Szczegóły i koszt rozstrzyga S21 (`op-5ry.53`).
+- **Kompilator Metal przy dużej presji rejestrów (port 8a, MEASURED).** Przy wielu jednocześnie żywych
+  wartościach tworzenie pipeline'u kończy się „Internal compiler error” (zależy od liczby żywych
+  wartości, nie od opcode'u). Rekompilator ogranicza żywotność rejestrów; czy prawdziwe shadery z
+  wieloma VGPR przechodzą, rozstrzyga S21.
 - **Bufory przez adres, jak na sprzęcie (decyzja właściciela 2026-10-18, O-1 z projektu portu 8).**
   Shader czyta pola V# w czasie wykonania i sam liczy adres, krok, swizzle i kontrolę zakresu, tak jak
   interpreter i sprzęt. Warstwa hosta tłumaczy VA gościa na pamięć przez tablicę `MAP` i
@@ -183,6 +193,7 @@ Strategia: S10 (`op-5ry.14`).
 | Dekoder GCN (GFX7) | `graphics/gcn` (`opgpu-gcn`): wszystkie 17 kodowań, 1 189 opcode'ów z przewodnika ISA Sea Islands z erratami potwierdzonymi przez LLVM i ACO; nazwany błąd zamiast „nieznanej instrukcji”; wyrocznia: 20 724 kodowań z `llvm-mc -mcpu=gfx701` (LLVM nie deasembluje GFX7, więc korpus powstaje przez asemblację); interpreter i GCN → SPIR-V to kolejne fragmenty (port 5) |
 | Przepływ sterowania GCN | `graphics/gcn::cfg`: zasięg programu z przejścia od offsetu 0 (GNM podaje adres, nie długość), warunki `s_cbranch_*` całofalowe jak w przewodniku ISA (VCCZ = VCC == 0), wywołanie fetch shadera jako terminator `Call` bez sklejania strumieni, drzewo regionów dla SPIR-V; każdy nieobsługiwany kształt to nazwany błąd (port 6) |
 | Interpreter GCN | `graphics/gcn::interp`: fala 64 linii po `cfg::Program`, warunki całofalowe, MODE (denormale, IEEE, DX10_CLAMP), pamięć przez trait, obrazy przez trait `Images` (adresowanie tekseli i filtrowanie to jednostka tekstur, poza przewodnikiem); 591 opcode'ów z cytatem strony przewodnika; przypadki testowe w `tests/data/interp_cases.txt` do odtworzenia na PS4; 35 otwartych pytań semantycznych (port 7) |
+| Rekompilator GCN → SPIR-V | `graphics/gcn-spirv` (`opgpu-gcn-spirv`, `rspirv`): jedno wywołanie na linię, rejestry bez wartości domyślnych, wąski `HostAbi` należący do wykonawcy; 8a: SALU, `exp`, `v_interp`; reszta to nazwany `CompileError`; testy na MoltenVK (`spirv-val`, test różnicowy z interpreterem) |
 | Transport vhost-user (host) | `graphics/transport/vhost` (`opgpu-vhost`, Rust, tylko libc); po stronie QEMU urządzenie `vhost-user-test-device-pci` z naszym ID, pamięć gościa `memory-backend-shm,share=on` (S09) |
 | Transport lokalny (bare metal) | `graphics/transport/local` |
 | AGC (M7) | `graphics/agc/` |

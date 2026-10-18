@@ -471,8 +471,10 @@ impl Exec<'_, '_, '_> {
     }
 
     /// `s_movrels`/`s_movreld` (guide 12-25/12-26). The SGPR index is the register number
-    /// plus M0. Guide 3.6.1: a source out of range reads SGPR0, a destination out of range
-    /// writes nothing.
+    /// plus M0. Guide 3.6.1: out of range is `sgpr >= sgpr_size`, the wave's allocation
+    /// ([`Wave::sgprs`](super::Wave::sgprs), at most 104); a source out of range reads SGPR0,
+    /// a destination out of range writes nothing. A 64-bit move partly out of range is
+    /// handled dword by dword (ASSUMED; the guide is silent, console question).
     fn movrel(
         &mut self,
         o: usize,
@@ -492,10 +494,21 @@ impl Exec<'_, '_, '_> {
             (usize::from(sn), usize::from(dn) + m0)
         };
         let n = if wide { 2 } else { 1 };
-        for k in 0..n {
-            let v = self.w.sgpr.get(src + k).copied().unwrap_or(self.w.sgpr[0]);
-            if let Some(slot) = self.w.sgpr.get_mut(dst + k) {
-                *slot = v;
+        let size = self.w.sgprs.min(self.w.sgpr.len());
+        // Both source dwords are read before either is written, as every other 64-bit
+        // scalar move (an overlapping `s_movrels_b64` must not see its own first dword).
+        let vals: Vec<u32> = (0..n)
+            .map(|k| {
+                if src + k < size {
+                    self.w.sgpr[src + k]
+                } else {
+                    self.w.sgpr[0]
+                }
+            })
+            .collect();
+        for (k, v) in vals.into_iter().enumerate() {
+            if dst + k < size {
+                self.w.sgpr[dst + k] = v;
             }
         }
         Ok(())

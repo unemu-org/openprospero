@@ -1,0 +1,303 @@
+// Copyright (c) 2026 Mikołaj Mikołajczyk
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! A thin layer over `rspirv`'s builder: the types the recompiler uses, cached constants,
+//! module-scope variables, capabilities on demand, and one-line forms of the instructions.
+
+use std::collections::{BTreeSet, HashMap};
+
+use rspirv::dr::{Builder, InsertPoint, Instruction, Operand};
+use rspirv::spirv::{self, Capability, Op, StorageClass, Word};
+
+/// GLSL.std.450 instruction numbers this crate uses.
+pub mod glsl {
+    /// FindILsb.
+    pub const FIND_I_LSB: u32 = 73;
+    /// FindUMsb.
+    pub const FIND_U_MSB: u32 = 75;
+}
+
+/// The types every module has.
+#[derive(Debug, Clone, Copy)]
+pub struct Types {
+    /// `void`.
+    pub void: Word,
+    /// `bool`.
+    pub bool: Word,
+    /// `u32`.
+    pub u32: Word,
+    /// `i32`.
+    pub i32: Word,
+    /// `f32`.
+    pub f32: Word,
+    /// `u64`, 0 until [`Spv::u64`] declares it (with `Int64`).
+    u64: Word,
+    /// `uvec2`.
+    pub uvec2: Word,
+}
+
+/// The module under construction.
+pub struct Spv {
+    /// The builder. Host ABIs use it directly for their own declarations.
+    pub b: Builder,
+    /// The common types.
+    pub t: Types,
+    /// The GLSL.std.450 import.
+    pub glsl: Word,
+    consts: HashMap<(Word, u64), Word>,
+    caps: BTreeSet<u32>,
+}
+
+type R<T> = Result<T, rspirv::dr::Error>;
+
+impl Default for Spv {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Spv {
+    /// A SPIR-V 1.3 (Vulkan 1.1) module, logical addressing, GLSL450 memory model, the
+    /// `Shader` capability.
+    pub fn new() -> Self {
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.capability(Capability::Shader);
+        let glsl = b.ext_inst_import("GLSL.std.450");
+        b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+        let t = Types {
+            void: b.type_void(),
+            bool: b.type_bool(),
+            u32: b.type_int(32, 0),
+            i32: b.type_int(32, 1),
+            f32: b.type_float(32, None),
+            u64: 0,
+            uvec2: 0,
+        };
+        let uvec2 = b.type_vector(t.u32, 2);
+        let mut caps = BTreeSet::new();
+        caps.insert(Capability::Shader as u32);
+        Spv {
+            b,
+            t: Types { uvec2, ..t },
+            glsl,
+            consts: HashMap::new(),
+            caps,
+        }
+    }
+
+    /// Declare `cap` once.
+    pub fn need(&mut self, cap: Capability) {
+        if self.caps.insert(cap as u32) {
+            self.b.capability(cap);
+        }
+    }
+
+    /// `u64`, declaring `Int64` and the type on first use.
+    pub fn u64(&mut self) -> Word {
+        if self.t.u64 == 0 {
+            self.need(Capability::Int64);
+            self.t.u64 = self.b.type_int(64, 0);
+        }
+        self.t.u64
+    }
+
+    fn constant(&mut self, ty: Word, v: u64, wide: bool) -> Word {
+        if let Some(&id) = self.consts.get(&(ty, v)) {
+            return id;
+        }
+        let id = if wide {
+            self.b.constant_bit64(ty, v)
+        } else {
+            self.b.constant_bit32(ty, v as u32)
+        };
+        self.consts.insert((ty, v), id);
+        id
+    }
+
+    /// A `u32` constant.
+    pub fn u32c(&mut self, v: u32) -> Word {
+        let t = self.t.u32;
+        self.constant(t, u64::from(v), false)
+    }
+
+    /// An `i32` constant.
+    pub fn i32c(&mut self, v: i32) -> Word {
+        let t = self.t.i32;
+        self.constant(t, u64::from(v as u32), false)
+    }
+
+    /// A `u64` constant.
+    pub fn u64c(&mut self, v: u64) -> Word {
+        let t = self.u64();
+        self.constant(t, v, true)
+    }
+
+    /// An `f32` constant from its bits.
+    pub fn f32c(&mut self, bits: u32) -> Word {
+        let t = self.t.f32;
+        self.constant(t, u64::from(bits), false)
+    }
+
+    /// A `bool` constant.
+    pub fn boolc(&mut self, v: bool) -> Word {
+        let key = (self.t.bool, u64::from(v));
+        if let Some(&id) = self.consts.get(&key) {
+            return id;
+        }
+        let id = if v {
+            self.b.constant_true(self.t.bool)
+        } else {
+            self.b.constant_false(self.t.bool)
+        };
+        self.consts.insert(key, id);
+        id
+    }
+
+    /// A module-scope variable of type `ty` in `sc`; returns the variable.
+    pub fn global(&mut self, ty: Word, sc: StorageClass) -> Word {
+        let ptr = self.b.type_pointer(None, sc, ty);
+        let id = self.b.id();
+        self.b
+            .module_mut()
+            .types_global_values
+            .push(Instruction::new(
+                Op::Variable,
+                Some(ptr),
+                Some(id),
+                vec![Operand::StorageClass(sc)],
+            ));
+        id
+    }
+
+    fn emit(&mut self, op: Op, ty: Option<Word>, ops: Vec<Operand>) -> R<Word> {
+        let id = self.b.id();
+        let inst = Instruction::new(op, ty, ty.map(|_| id), ops);
+        self.b.insert_into_block(InsertPoint::End, inst)?;
+        Ok(id)
+    }
+
+    /// A one-operand instruction.
+    pub fn op1(&mut self, op: Op, ty: Word, a: Word) -> R<Word> {
+        self.emit(op, Some(ty), vec![Operand::IdRef(a)])
+    }
+
+    /// A two-operand instruction.
+    pub fn op2(&mut self, op: Op, ty: Word, a: Word, b: Word) -> R<Word> {
+        self.emit(op, Some(ty), vec![Operand::IdRef(a), Operand::IdRef(b)])
+    }
+
+    /// `OpSelect`.
+    pub fn select(&mut self, ty: Word, c: Word, a: Word, b: Word) -> R<Word> {
+        self.emit(
+            Op::Select,
+            Some(ty),
+            vec![Operand::IdRef(c), Operand::IdRef(a), Operand::IdRef(b)],
+        )
+    }
+
+    /// `OpLoad` of a `u32`-typed or other pointer.
+    pub fn load(&mut self, ty: Word, ptr: Word) -> R<Word> {
+        self.emit(Op::Load, Some(ty), vec![Operand::IdRef(ptr)])
+    }
+
+    /// `OpStore`.
+    pub fn store(&mut self, ptr: Word, v: Word) -> R<()> {
+        self.b.store(ptr, v, None, [])
+    }
+
+    /// A GLSL.std.450 instruction.
+    pub fn ext(&mut self, ty: Word, inst: u32, args: &[Word]) -> R<Word> {
+        let g = self.glsl;
+        self.b
+            .ext_inst(ty, None, g, inst, args.iter().map(|a| Operand::IdRef(*a)))
+    }
+
+    /// `OpAccessChain` with constant or computed indices.
+    pub fn chain(&mut self, ptr_ty: Word, base: Word, idx: &[Word]) -> R<Word> {
+        self.b.access_chain(ptr_ty, None, base, idx.iter().copied())
+    }
+
+    // ---- integer helpers -----------------------------------------------------------
+
+    /// `a + b` (wrapping).
+    pub fn add(&mut self, ty: Word, a: Word, b: Word) -> R<Word> {
+        self.op2(Op::IAdd, ty, a, b)
+    }
+    /// `a - b` (wrapping).
+    pub fn sub(&mut self, ty: Word, a: Word, b: Word) -> R<Word> {
+        self.op2(Op::ISub, ty, a, b)
+    }
+    /// `a & b`.
+    pub fn and(&mut self, ty: Word, a: Word, b: Word) -> R<Word> {
+        self.op2(Op::BitwiseAnd, ty, a, b)
+    }
+    /// `a | b`.
+    pub fn or(&mut self, ty: Word, a: Word, b: Word) -> R<Word> {
+        self.op2(Op::BitwiseOr, ty, a, b)
+    }
+    /// `a ^ b`.
+    pub fn xor(&mut self, ty: Word, a: Word, b: Word) -> R<Word> {
+        self.op2(Op::BitwiseXor, ty, a, b)
+    }
+    /// `!a`.
+    pub fn not(&mut self, ty: Word, a: Word) -> R<Word> {
+        self.op1(Op::Not, ty, a)
+    }
+    /// `a << s`; `s` must be below the width.
+    pub fn shl(&mut self, ty: Word, a: Word, s: Word) -> R<Word> {
+        self.op2(Op::ShiftLeftLogical, ty, a, s)
+    }
+    /// `a >> s` (logical); `s` must be below the width.
+    pub fn shr(&mut self, ty: Word, a: Word, s: Word) -> R<Word> {
+        self.op2(Op::ShiftRightLogical, ty, a, s)
+    }
+    /// `a >> s` (arithmetic); `s` must be below the width.
+    pub fn sar(&mut self, ty: Word, a: Word, s: Word) -> R<Word> {
+        self.op2(Op::ShiftRightArithmetic, ty, a, s)
+    }
+    /// A comparison producing `bool`.
+    pub fn cmp(&mut self, op: Op, a: Word, b: Word) -> R<Word> {
+        let t = self.t.bool;
+        self.op2(op, t, a, b)
+    }
+    /// `x != 0` for a `u32`.
+    pub fn nz(&mut self, x: Word) -> R<Word> {
+        let z = self.u32c(0);
+        self.cmp(Op::INotEqual, x, z)
+    }
+    /// `x != 0` for a `u64`.
+    pub fn nz64(&mut self, x: Word) -> R<Word> {
+        let z = self.u64c(0);
+        self.cmp(Op::INotEqual, x, z)
+    }
+    /// A `bool` as `u32` 0 or 1.
+    pub fn bit(&mut self, c: Word) -> R<Word> {
+        let (one, zero, t) = (self.u32c(1), self.u32c(0), self.t.u32);
+        self.select(t, c, one, zero)
+    }
+    /// `lo | hi << 32`.
+    pub fn pack(&mut self, lo: Word, hi: Word) -> R<Word> {
+        let (v2, u64) = (self.t.uvec2, self.u64());
+        let v = self.b.composite_construct(v2, None, [lo, hi])?;
+        self.op1(Op::Bitcast, u64, v)
+    }
+    /// The two halves (lo, hi) of a `u64`.
+    pub fn split(&mut self, x: Word) -> R<(Word, Word)> {
+        let (v2, u32) = (self.t.uvec2, self.t.u32);
+        let v = self.op1(Op::Bitcast, v2, x)?;
+        let lo = self.b.composite_extract(u32, None, v, [0])?;
+        let hi = self.b.composite_extract(u32, None, v, [1])?;
+        Ok((lo, hi))
+    }
+    /// A `u32` reinterpreted as `i32`, and back.
+    pub fn as_i32(&mut self, x: Word) -> R<Word> {
+        let t = self.t.i32;
+        self.op1(Op::Bitcast, t, x)
+    }
+    /// An `i32` reinterpreted as `u32`.
+    pub fn as_u32(&mut self, x: Word) -> R<Word> {
+        let t = self.t.u32;
+        self.op1(Op::Bitcast, t, x)
+    }
+}

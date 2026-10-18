@@ -184,3 +184,97 @@ fn an_endless_loop_hits_the_step_limit() {
         Err(InterpError::StepLimit)
     );
 }
+
+fn run1(code: &[u32], w: &mut Wave) -> Result<interp::Outcome, InterpError> {
+    let p = Program::build(code, Kind::Shader).unwrap();
+    let subs = BTreeMap::new();
+    let mut mem = Zeros;
+    interp::run(w, &p, &mut env(&subs, &mut mem, None))
+}
+
+/// `s_movrel*` against the wave's SGPR allocation (guide 3.6.1: out of range is
+/// `sgpr >= sgpr_size`), not the 104 architectural SGPRs.
+#[test]
+fn movrel_range_is_the_sgpr_allocation() {
+    // s_movrels_b32 s1, s4 with M0 = 10: reads s14.
+    let code = [0xbe81_2e04, 0xbf81_0000];
+    let mut w = Wave {
+        m0: 10,
+        sgprs: 16,
+        ..Wave::default()
+    };
+    w.sgpr[0] = 0x55;
+    w.sgpr[14] = 0x77;
+    run1(&code, &mut w).unwrap();
+    assert_eq!(w.sgpr[1], 0x77);
+    // With 8 SGPRs allocated, s14 is out of range: SGPR0.
+    let mut w = Wave {
+        m0: 10,
+        sgprs: 8,
+        ..Wave::default()
+    };
+    w.sgpr[0] = 0x55;
+    w.sgpr[14] = 0x77;
+    run1(&code, &mut w).unwrap();
+    assert_eq!(w.sgpr[1], 0x55);
+    // s_movreld_b32 s4, s1 with M0 = 10 writes s14: nothing with 8 allocated.
+    let code = [0xbe84_3001, 0xbf81_0000];
+    let mut w = Wave {
+        m0: 10,
+        sgprs: 8,
+        ..Wave::default()
+    };
+    w.sgpr[1] = 0x99;
+    run1(&code, &mut w).unwrap();
+    assert_eq!(w.sgpr[14], 0);
+    // s_movreld_b64 s[4:5], s[2:3] with M0 = 11 on 16 SGPRs: s15 written, s16 not
+    // (dword by dword, ASSUMED).
+    let code = [0xbe84_3102, 0xbf81_0000];
+    let mut w = Wave {
+        m0: 11,
+        sgprs: 16,
+        ..Wave::default()
+    };
+    w.sgpr[2] = 0xa;
+    w.sgpr[3] = 0xb;
+    run1(&code, &mut w).unwrap();
+    assert_eq!((w.sgpr[15], w.sgpr[16]), (0xa, 0));
+    // s_movrels_b64 s[4:5], s[2:3] with M0 = 1 reads s3 and s4 before writing s4: both
+    // source dwords first, as every 64-bit scalar move.
+    let code = [0xbe84_2f02, 0xbf81_0000];
+    let mut w = Wave {
+        m0: 1,
+        ..Wave::default()
+    };
+    w.sgpr[3] = 0x33;
+    w.sgpr[4] = 0x44;
+    run1(&code, &mut w).unwrap();
+    assert_eq!((w.sgpr[4], w.sgpr[5]), (0x33, 0x44));
+}
+
+/// Guide 10.3.2, table 10.1: ATTR is 0 to 32, and VSRC must not be VDST.
+#[test]
+fn v_interp_attribute_and_register_limits() {
+    let vintrp = |vdst: u32, op: u32, attr: u32, vsrc: u32| {
+        0xc800_0000 | vdst << 18 | op << 16 | attr << 10 | vsrc
+    };
+    let mut w = Wave {
+        exec: u64::MAX,
+        lds: vec![0; 65536],
+        ..Wave::default()
+    };
+    assert!(run1(&[vintrp(1, 0, 32, 0), 0xbf81_0000], &mut w).is_ok());
+    for (code, why) in [
+        (vintrp(1, 0, 33, 0), "v_interp attribute above 32"),
+        (vintrp(1, 2, 63, 2), "v_interp attribute above 32"),
+        (vintrp(3, 0, 0, 3), "v_interp with VSRC = VDST"),
+        (vintrp(3, 1, 0, 3), "v_interp with VSRC = VDST"),
+    ] {
+        match run1(&[code, 0xbf81_0000], &mut w.clone()) {
+            Err(InterpError::Unsupported { why: w, .. }) => assert_eq!(w, why),
+            r => panic!("{code:#x}: {r:?}"),
+        }
+    }
+    // v_interp_mov_f32: VSRC is a selector, so VSRC = VDST is allowed.
+    assert!(run1(&[vintrp(2, 2, 0, 2), 0xbf81_0000], &mut w).is_ok());
+}
