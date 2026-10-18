@@ -208,6 +208,84 @@ def build_dynlib(orbsdk, out, dest, objdir):
     return {n: sha256(os.path.join(dest, "dynlib", n)) for n in ("testmod.prx", "dynlib_test")}
 
 
+PT_TLS = 7
+PT_DYNAMIC = 2
+PT_INTERP = 3
+PT_SCE_DYNLIBDATA = 0x61000000
+DT_SCE_RELA = 0x6100002F
+DT_SCE_STRTAB = 0x61000035
+
+
+def phdrs(data):
+    """(index, header offset, (type, flags, offset, vaddr, paddr, filesz, memsz, align))."""
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phnum, = struct.unpack_from("<H", data, 0x38)
+    return [(i, phoff + 56 * i, struct.unpack_from("<IIQQQQQQ", data, phoff + 56 * i))
+            for i in range(phnum)]
+
+
+def set_ph(data, i, field, value):
+    """Patch one program header field (by name) in place."""
+    fields = {"type": (0, "<I"), "offset": (8, "<Q"), "vaddr": (16, "<Q"), "align": (48, "<Q")}
+    at, fmt = fields[field]
+    struct.pack_into(fmt, data, phdrs(data)[i][1] + at, value)
+
+
+def dyn_entry(data, tag):
+    """File offset of the d_val of the first PT_DYNAMIC entry with `tag`."""
+    ph = next(h for _, _, h in phdrs(data) if h[0] == PT_DYNAMIC)
+    for o in range(ph[2], ph[2] + ph[5], 16):
+        if struct.unpack_from("<q", data, o)[0] == tag:
+            return o + 8
+    sys.exit(f"build.py: no dynamic tag {tag:#x}")
+
+
+def build_hostile(dest):
+    """Hardening (op-s98.7): malformed images made from our own built ones by patching headers.
+    Each must be refused (ENOEXEC) without side effects. Exec variants go to <dest>/bad/,
+    module variants (loaded by dynlib_test through 594) to <dest>/dynlib/bad/."""
+    def load(name):
+        return bytearray(open(os.path.join(dest, name), "rb").read())
+
+    def save(data, name):
+        path = os.path.join(dest, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").write(data)
+        os.chmod(path, 0o755)
+
+    loads = lambda d: [i for i, _, h in phdrs(d) if h[0] == PT_LOAD]  # noqa: E731
+    # syscalls: a static executable, text at 0x400000 and .bss at 0x404000.
+    d = load("syscalls")
+    set_ph(d, loads(d)[1], "vaddr", 0x405000)
+    save(d, "bad/misaligned")          # a PT_LOAD at a 4 KiB, not 16 KiB, boundary
+    d = load("syscalls")
+    set_ph(d, loads(d)[1], "vaddr", 0x400000)
+    save(d, "bad/overlap")             # two PT_LOADs on one 16 KiB page
+    d = load("syscalls")
+    set_ph(d, loads(d)[0], "offset", (1 << 64) - 0x4000)
+    save(d, "bad/offwrap")             # p_offset + p_filesz wraps around 2^64
+    # dynlib_test: the PIE with static TLS.
+    d = load("dynlib/dynlib_test")
+    tls = next(i for i, _, h in phdrs(d) if h[0] == PT_TLS)
+    set_ph(d, tls, "align", 0x18)
+    save(d, "bad/tlsalign")            # PT_TLS alignment not a power of 2
+    d = load("dynlib/dynlib_test")
+    set_ph(d, next(i for i, _, h in phdrs(d) if h[0] == PT_INTERP), "type", PT_TLS)
+    save(d, "bad/tls2")                # two PT_TLS
+    # testmod.prx variants.
+    d = load("dynlib/testmod.prx")
+    dynlib = next(h for _, _, h in phdrs(d) if h[0] == PT_SCE_DYNLIBDATA)
+    rela = dynlib[2] + struct.unpack_from("<Q", d, dyn_entry(d, DT_SCE_RELA))[0]
+    struct.pack_into("<Q", d, rela, 0x100)
+    save(d, "dynlib/bad/textreloc.prx")  # first RELA entry writes into text
+    d = load("dynlib/testmod.prx")
+    set_ph(d, loads(d)[1], "vaddr", phdrs(d)[loads(d)[1]][2][3] + 0x1000)
+    save(d, "dynlib/bad/misaligned.prx")
+    d = load("dynlib/testmod.prx")
+    struct.pack_into("<Q", d, dyn_entry(d, DT_SCE_STRTAB), 0xFFFFFFFF)
+    save(d, "dynlib/bad/strtab.prx")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(
@@ -273,6 +351,7 @@ def main():
     os.chmod(os.path.join(dest, "badentry"), 0o755)
 
     manifest["dynlib"] = build_dynlib(a.orbsdk, a.out, dest, objdir)
+    build_hostile(dest)
 
     # The ustack() symboliser (S20) goes along, next to the images it is for.
     shutil.copy2(os.path.join(REPO, "tools", "diagnostics", "sce-ustack"), os.path.join(dest, "sce-ustack"))

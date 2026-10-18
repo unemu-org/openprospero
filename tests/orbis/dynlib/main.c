@@ -140,6 +140,7 @@ static u64 nhandles;
 static int testmod_handle = -1;
 static u64 testmod_base;
 static int init_calls;
+static int h_bad;
 
 static int info(int h, struct info_ex *ie)
 {
@@ -272,6 +273,49 @@ int main(void)
 		check(13, !f && info(testmod_handle, &ie) == 0 && (u64)v == ie.init_proc, "649 index 1 == 608 init_proc\n");
 		r = sc(659, (long)list2, 16, (long)&n2, 0, 0, 0, &f);
 		check(14, !f && n2 == nhandles, "659 get_list2 lists the same objects\n");
+	}
+
+	/* Hardening (op-s98.7): hostile modules, made by tests/orbis/build.py from testmod.prx. */
+	{
+		u64 n = 0;
+		long e;
+
+		e = sc(594, (long)"/root/orbis/dynlib/bad/textreloc.prx", 0, (long)&h_bad, 0, 0, 0, &f);
+		check(22, f && e == 8, "594 of a module relocating its text fails ENOEXEC\n");
+		sc(592, (long)handles, 16, (long)&n, 0, 0, 0, &f);
+		check(23, n == nhandles, "the failed 594 left nothing behind (592 count unchanged)\n");
+		e = sc(594, (long)"/root/orbis/dynlib/bad/misaligned.prx", 0, (long)&h_bad, 0, 0, 0, &f);
+		check(24, f && e == 8, "594 of a module with a PT_LOAD not on a 16 KiB page fails ENOEXEC\n");
+		e = sc(594, (long)"/root/orbis/dynlib/bad/strtab.prx", 0, (long)&h_bad, 0, 0, 0, &f);
+		check(25, f && e == 8, "594 of a module whose strtab is outside DYNLIBDATA fails ENOEXEC\n");
+		e = sc(594, (long)"/tmp/fifo.prx", 0, (long)&h_bad, 0, 0, 0, &f);
+		check(26, f, "594 of a FIFO fails at once\n");
+		e = sc(594, (long)"/dev/zero", 0, (long)&h_bad, 0, 0, 0, &f);
+		check(15, f && e == 13, "594 of a device fails EACCES\n");
+		e = sc(594, (long)"/tmp/nx/testmod.prx", 0, (long)&h_bad, 0, 0, 0, &f);
+		check(27, f && e == 13, "594 from a noexec mount fails EACCES\n");
+		e = sc(594, (long)"/root/orbis/dynlib", 0, (long)&h_bad, 0, 0, 0, &f);
+		check(28, f && e == 13, "594 of a directory fails EACCES\n");
+	}
+	{
+		struct info_ex ie;
+		u64 n = 0;
+		int h = -1, old = testmod_handle;
+		void *sym2 = 0;
+		long e1, e2;
+
+		/* testmod has one reference left (check 11): the last 595 retires the handle. */
+		sc(595, old, 0, 0, 0, 0, 0, &f);
+		ie.size = sizeof ie;
+		e1 = sc(608, old, 1, (long)&ie, 0, 0, 0, &f) == 3 && f;
+		e2 = sc(595, old, 0, 0, 0, 0, 0, &f) == 3 && f;
+		sc(592, (long)handles, 16, (long)&n, 0, 0, 0, &f);
+		check(29, e1 && e2 && n == 1, "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 1)\n");
+		sc(594, (long)"/root/orbis/dynlib/testmod.prx", 0, (long)&h, 0, 0, 0, &f);
+		check(30, !f && h > old && info(h, &ie) == 0 && ie.ref_count == 1 &&
+		      sc(591, h, (long)"testmod_add", (long)&sym2, 0, 0, 0, &f) == 0 && !f &&
+		      sym2 != (void *)testmod_add && testmod_add(2, 3) == 1005,
+		      "594 again loads a fresh copy with a new handle; code bound to the old one still runs\n");
 	}
 
 	/* Differential evidence: addresses relative to each object's base. */

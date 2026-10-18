@@ -29,6 +29,8 @@
 #include <sys/refcount.h>
 #include <sys/resourcevar.h>
 #include <sys/sx.h>
+#include <sys/syscallsubr.h>
+#include <sys/syslog.h>
 #include <sys/ucred.h>
 #include <sys/vnode.h>
 #include <sys/elf64.h>
@@ -45,6 +47,19 @@
 #include <compat/sce/sce_dynlib.h>
 
 MALLOC_DEFINE(M_SCE_DYNLIB, "sce_dynlib", "Sony dynamic linker");
+
+/* Why an image was refused, for the log (rate-limited on its own). */
+void
+sce_dynlib_refused(struct thread *td, const char *path, const char *why)
+{
+	static struct timeval last;
+	static int curpps;
+
+	if (!ppsratecheck(&last, &curpps, 50))
+		return;
+	log(LOG_WARNING, "sce: pid %d (%s): dynlib: refused %s: %s\n",
+	    td->td_proc->p_pid, td->td_proc->p_comm, path, why);
+}
 
 /* Load address of a position-independent executable (assumed: the
  * console's ASLR-off base for eboots is not measured here). */
@@ -143,7 +158,7 @@ sce_dynlib_find_handle(struct sce_proc *sp, int handle)
 	struct sce_obj *obj;
 
 	TAILQ_FOREACH(obj, &sp->objs, link)
-		if (obj->handle == handle)
+		if (obj->handle == handle && !obj->unloaded)
 			return (obj);
 	return (NULL);
 }
@@ -257,15 +272,15 @@ sce_dyn_at(struct sce_obj *obj, uint64_t off, uint64_t len)
 }
 
 static void
-sce_libref(struct sce_obj *obj, uint64_t val, bool is_module,
-    struct sce_libref *ref)
+sce_libref(struct sce_obj *obj, uint64_t val, struct sce_libref *ref)
 {
 	ref->name = sce_str(obj, val & 0xffffffff);
 	ref->id = (val >> 48) & 0xffff;
-	ref->version = is_module ? (val >> 32) & 0xffff : (val >> 32) & 0xffff;
+	ref->version = (val >> 32) & 0xffff;
 }
 
-static int
+/* NULL when the tables are usable, otherwise why they are not. */
+static const char *
 sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 {
 	uint64_t strtab = 0, strsz = 0, symtab = 0, symsz = 0, rela = 0;
@@ -289,11 +304,11 @@ sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 		case DT_FINI: have_fini = true; fini = dyn[i].d_un.d_ptr; break;
 		case DT_SCE_SYMENT:
 			if (dyn[i].d_un.d_val != sizeof(Elf64_Sym))
-				return (ENOEXEC);
+				return ("DT_SCE_SYMENT is not sizeof(Elf64_Sym)");
 			break;
 		case DT_SCE_RELAENT:
 			if (dyn[i].d_un.d_val != sizeof(Elf64_Rela))
-				return (ENOEXEC);
+				return ("DT_SCE_RELAENT is not sizeof(Elf64_Rela)");
 			break;
 		}
 	}
@@ -308,23 +323,28 @@ sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 	if (obj->strtab == NULL || (symsz != 0 && obj->symtab == NULL) ||
 	    (relasz != 0 && obj->rela == NULL) ||
 	    (jmprelsz != 0 && obj->jmprel == NULL))
-		return (ENOEXEC);
+		return ("a table outside PT_SCE_DYNLIBDATA");
+	/*
+	 * Symbol lookup is a linear scan per relocation (DT_SCE_HASH is M2),
+	 * run under the table's exclusive lock: bound both factors by what
+	 * the console's modules carry, with headroom.
+	 */
+	if (obj->nsyms > SCE_DYNLIB_MAX_SYMS || obj->nrela > SCE_DYNLIB_MAX_RELA ||
+	    obj->njmprel > SCE_DYNLIB_MAX_JMPREL)
+		return ("more symbols or relocations than the limits");
 	obj->init = have_init ? obj->base + init : 0;
 	obj->fini = have_fini ? obj->base + fini : 0;
 
 	for (i = 0; i < ndyn && dyn[i].d_tag != DT_NULL; i++) {
 		struct sce_libref *ref = NULL;
-		bool is_module = false;
 
 		switch (dyn[i].d_tag) {
 		case DT_SCE_MODULE_INFO:
 			ref = &obj->module;
-			is_module = true;
 			break;
 		case DT_SCE_NEEDED_MODULE:
 			if (obj->nneeded < SCE_DYNLIB_MAX_LIBS)
 				ref = &obj->needed[obj->nneeded++];
-			is_module = true;
 			break;
 		case DT_SCE_EXPORT_LIB:
 			if (obj->nexports < SCE_DYNLIB_MAX_LIBS)
@@ -337,13 +357,13 @@ sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 		}
 		if (ref == NULL)
 			continue;
-		sce_libref(obj, dyn[i].d_un.d_val, is_module, ref);
+		sce_libref(obj, dyn[i].d_un.d_val, ref);
 		if (ref->name == NULL)
-			return (ENOEXEC);
+			return ("a library or module name outside the string table");
 	}
 	if (obj->module.name == NULL)
-		return (ENOEXEC);
-	return (0);
+		return ("no DT_SCE_MODULE_INFO");
+	return (NULL);
 }
 
 static vm_prot_t
@@ -366,8 +386,17 @@ sce_is_mapped(const Elf64_Phdr *ph)
 	return (ph->p_type == PT_LOAD || ph->p_type == PT_SCE_RELRO);
 }
 
+/* Whether [vaddr, vaddr + len) lies inside [lo, hi), without overflow. */
+static bool
+sce_in_span(vm_offset_t lo, vm_offset_t hi, uint64_t vaddr, uint64_t len)
+{
+	return (vaddr >= lo && vaddr <= hi && len <= hi - vaddr);
+}
+
 /*
  * Load one image into the current process. vp is locked by the caller.
+ * Every offset and size in the image is checked against the file and the
+ * segments before it is used: a Sony image is untrusted input.
  * Pages are anonymous and filled from the file (the prototype does not
  * share file pages); final protections are set before return, and
  * relocation writes go through proc_writemem() so they work on read-only
@@ -386,8 +415,9 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	struct vattr va;
 	vm_offset_t lo, hi, addr, s, e;
 	size_t ndyn = 0;
-	int error, i, rv, nobjs;
-	bool exec_type;
+	const char *why = NULL;
+	int error, i, j, rv, nobjs;
+	bool exec_type, have_tls;
 
 	error = VOP_GETATTR(vp, &va, td->td_ucred);
 	if (error != 0)
@@ -396,14 +426,21 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	if (error != 0)
 		return (error);
 	if (!IS_ELF(ehdr) || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+	    ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
 	    ehdr.e_machine != EM_X86_64 ||
 	    ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
-	    ehdr.e_phnum == 0 || ehdr.e_phnum > SCE_MAX_PHDRS)
-		return (ENOEXEC);
+	    ehdr.e_phnum == 0 || ehdr.e_phnum > SCE_MAX_PHDRS) {
+		why = "not an ELF64 little-endian x86-64 image";
+		error = ENOEXEC;
+		goto out;
+	}
 	exec_type = ehdr.e_type == ET_SCE_EXEC ||
 	    ehdr.e_type == ET_SCE_EXEC_ASLR;
-	if (is_exec ? !exec_type : ehdr.e_type != ET_SCE_DYNAMIC)
-		return (ENOEXEC);
+	if (is_exec ? !exec_type : ehdr.e_type != ET_SCE_DYNAMIC) {
+		why = is_exec ? "not a Sony executable" : "not a Sony module";
+		error = ENOEXEC;
+		goto out;
+	}
 
 	nobjs = 0;
 	TAILQ_FOREACH(obj, &sp->objs, link)
@@ -422,21 +459,61 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	lo = ~(vm_offset_t)0;
 	hi = 0;
 	for (i = 0; i < ehdr.e_phnum; i++) {
-		if (!sce_is_mapped(&phdr[i]) || phdr[i].p_memsz == 0)
-			continue;
-		if (phdr[i].p_filesz > phdr[i].p_memsz ||
-		    phdr[i].p_offset + phdr[i].p_filesz > (uint64_t)va.va_size ||
-		    phdr[i].p_vaddr + phdr[i].p_memsz < phdr[i].p_vaddr) {
+		/* Whatever part of the file a header names is in the file. */
+		if (phdr[i].p_offset > (uint64_t)va.va_size ||
+		    phdr[i].p_filesz > (uint64_t)va.va_size - phdr[i].p_offset) {
+			why = "a program header names bytes outside the file";
 			error = ENOEXEC;
 			goto out;
 		}
-		/* Whole Sony pages (16 KiB, S07): a later munmap or
-		 * mprotect of the image works on the same granule. */
-		lo = MIN(lo, rounddown2(phdr[i].p_vaddr, SCE_PAGE_SIZE));
-		hi = MAX(hi, roundup2(phdr[i].p_vaddr + phdr[i].p_memsz,
-		    SCE_PAGE_SIZE));
+		if (!sce_is_mapped(&phdr[i]))
+			continue;
+		/* Before the empty-segment skip: the fill below reads p_filesz. */
+		if (phdr[i].p_filesz > phdr[i].p_memsz) {
+			why = "a segment with p_filesz above p_memsz";
+			error = ENOEXEC;
+			goto out;
+		}
+		if (phdr[i].p_memsz == 0)
+			continue;
+		/*
+		 * Whole Sony pages (16 KiB, S07): every PT_LOAD and
+		 * PT_SCE_RELRO of the console's modules starts on one in
+		 * memory and in the file, and none shares one with another
+		 * (READ, 413 modules); the console refuses others (ASSUMED
+		 * from its loader's "not page aligned" message). A later
+		 * munmap or mprotect of the image then works on the same
+		 * granule as the console's.
+		 */
+		if ((phdr[i].p_vaddr & SCE_PAGE_MASK) != 0 ||
+		    (phdr[i].p_offset & SCE_PAGE_MASK) != 0) {
+			why = "a segment not on a 16 KiB page";
+			error = ENOEXEC;
+			goto out;
+		}
+		if (phdr[i].p_vaddr > VM_MAXUSER_ADDRESS ||
+		    phdr[i].p_memsz > VM_MAXUSER_ADDRESS - phdr[i].p_vaddr) {
+			why = "a segment beyond the user address space";
+			error = ENOEXEC;
+			goto out;
+		}
+		s = phdr[i].p_vaddr;
+		e = roundup2(phdr[i].p_vaddr + phdr[i].p_memsz, SCE_PAGE_SIZE);
+		for (j = 0; j < i; j++) {
+			if (!sce_is_mapped(&phdr[j]) || phdr[j].p_memsz == 0)
+				continue;
+			if (s < roundup2(phdr[j].p_vaddr + phdr[j].p_memsz,
+			    SCE_PAGE_SIZE) && phdr[j].p_vaddr < e) {
+				why = "overlapping segments";
+				error = ENOEXEC;
+				goto out;
+			}
+		}
+		lo = MIN(lo, s);
+		hi = MAX(hi, e);
 	}
 	if (hi <= lo || hi - lo > 1024 * 1024 * 1024) {
+		why = "no mapped segment, or a span above 1 GiB";
 		error = ENOEXEC;
 		goto out;
 	}
@@ -446,6 +523,15 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	obj->is_exec = is_exec;
 	obj->refs = 1;
 
+	/*
+	 * The reservation is anonymous memory like a private mmap: swap
+	 * reserve is charged by vm_map_insert(), RLIMIT_VMEM (and racct) is
+	 * checked here as kern_mmap does (vm_mmap_object()).
+	 */
+	error = kern_mmap_racct_check(td, map, hi - lo);
+	if (error != 0)
+		goto out_free;
+
 	/* Reserve the span: the executable at a fixed base, modules anywhere. */
 	if (is_exec) {
 		obj->base = lo == 0 ? SCE_EXEC_BASE : 0;
@@ -454,8 +540,9 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, MAP_CHECK_EXCL);
 	} else {
 		if (lo != 0) {
+			why = "a module whose first segment is not at vaddr 0";
 			error = ENOEXEC;
-			goto out;
+			goto out_free;
 		}
 		addr = SCE_MODULE_HINT;
 		rv = vm_map_find(map, NULL, 0, &addr, hi - lo, 0,
@@ -469,11 +556,20 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		goto out_free;
 	}
 	obj->size = hi - lo;
+	obj->map_start = obj->base + lo;
+	obj->map_end = obj->base + hi;
+	have_tls = false;
 
 	/* Fill the segments from the file. */
 	for (i = 0; i < ehdr.e_phnum; i++) {
 		if (!sce_is_mapped(&phdr[i]) || phdr[i].p_filesz == 0)
 			continue;
+		/* Only into the reservation, whatever the checks above missed. */
+		if (!sce_in_span(lo, hi, phdr[i].p_vaddr, phdr[i].p_filesz)) {
+			why = "a segment read outside the image";
+			error = ENOEXEC;
+			goto out_unmap;
+		}
 		error = sce_read(td, vp, phdr[i].p_offset,
 		    (void *)(obj->base + phdr[i].p_vaddr), phdr[i].p_filesz,
 		    UIO_USERSPACE);
@@ -487,6 +583,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		switch (phdr[i].p_type) {
 		case PT_DYNAMIC:
 			if (dyn != NULL || phdr[i].p_filesz > 64 * 1024) {
+				why = "a second PT_DYNAMIC, or one above 64 KiB";
 				error = ENOEXEC;
 				goto out_unmap;
 			}
@@ -498,6 +595,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		case PT_SCE_DYNLIBDATA:
 			if (obj->dynlib != NULL ||
 			    phdr[i].p_filesz > SCE_DYNLIB_MAX_DYNDATA) {
+				why = "a second PT_SCE_DYNLIBDATA, or one above 16 MiB";
 				error = ENOEXEC;
 				goto out_unmap;
 			}
@@ -508,7 +606,23 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			    obj->dynlib_size, UIO_SYSSPACE);
 			break;
 		case PT_TLS:
-			obj->tls_index = sp->next_tls_index++;
+			/*
+			 * One block, its init image inside the mapped span,
+			 * an alignment that is a power of 2 (roundup2 below
+			 * and libkernel's round_up need one) and sizes that
+			 * fit 608's u32 fields.
+			 */
+			if (have_tls || phdr[i].p_filesz > phdr[i].p_memsz ||
+			    phdr[i].p_memsz > SCE_DYNLIB_MAX_TLS ||
+			    phdr[i].p_align > SCE_DYNLIB_MAX_TLS_ALIGN ||
+			    !powerof2(MAX(phdr[i].p_align, 1)) ||
+			    !sce_in_span(lo, hi, phdr[i].p_vaddr,
+			    phdr[i].p_filesz)) {
+				why = "a second or malformed PT_TLS";
+				error = ENOEXEC;
+				goto out_unmap;
+			}
+			have_tls = true;
 			obj->tls_init = obj->base + phdr[i].p_vaddr;
 			obj->tls_init_size = phdr[i].p_filesz;
 			obj->tls_size = phdr[i].p_memsz;
@@ -526,14 +640,49 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			break;
 		case PT_SCE_PROCPARAM:
 		case PT_SCE_MODULEPARAM:
+			/* libkernel reads it (598, 649): inside the image. */
+			if (!sce_in_span(lo, hi, phdr[i].p_vaddr,
+			    phdr[i].p_filesz)) {
+				why = "process or module parameters outside the image";
+				error = ENOEXEC;
+				goto out_unmap;
+			}
 			obj->procparam = obj->base + phdr[i].p_vaddr;
 			obj->procparam_size = phdr[i].p_filesz;
 			break;
 		case PT_GNU_EH_FRAME:
+			if (!sce_in_span(lo, hi, phdr[i].p_vaddr,
+			    phdr[i].p_memsz)) {
+				why = "PT_GNU_EH_FRAME outside the image";
+				error = ENOEXEC;
+				goto out_unmap;
+			}
 			obj->eh_frame_hdr = obj->base + phdr[i].p_vaddr;
 			obj->eh_frame_hdr_size = phdr[i].p_memsz;
 			break;
+		case PT_SCE_RELRO:
 		case PT_LOAD:
+			/*
+			 * What relocations may write: writable segments and
+			 * RELRO (made read-only below, written through
+			 * proc_writemem()).
+			 */
+			if (phdr[i].p_memsz != 0 &&
+			    (phdr[i].p_type == PT_SCE_RELRO ||
+			    (phdr[i].p_flags & PF_W) != 0)) {
+				if (obj->nwsegs == SCE_DYNLIB_MAX_WSEGS) {
+					why = "too many writable segments";
+					error = ENOEXEC;
+					goto out_unmap;
+				}
+				obj->wsegs[obj->nwsegs].start =
+				    obj->base + phdr[i].p_vaddr;
+				obj->wsegs[obj->nwsegs].end =
+				    obj->base + phdr[i].p_vaddr + phdr[i].p_memsz;
+				obj->nwsegs++;
+			}
+			if (phdr[i].p_type != PT_LOAD)
+				break;
 			if (obj->nsegs < 4 && phdr[i].p_memsz != 0) {
 				obj->segs[obj->nsegs].addr =
 				    obj->base + phdr[i].p_vaddr;
@@ -560,12 +709,15 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		obj->module.name = "";
 		obj->relocated = true;
 	} else if (dyn == NULL || obj->dynlib == NULL) {
+		why = "PT_DYNAMIC or PT_SCE_DYNLIBDATA missing";
 		error = ENOEXEC;
 		goto out_unmap;
 	} else {
-		error = sce_parse_dynamic(obj, dyn, ndyn);
-		if (error != 0)
+		why = sce_parse_dynamic(obj, dyn, ndyn);
+		if (why != NULL) {
+			error = ENOEXEC;
 			goto out_unmap;
+		}
 	}
 	obj->entry = obj->base + ehdr.e_entry;
 
@@ -585,7 +737,12 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		}
 	}
 
+	/* Numbers are taken only by an image that loaded. */
+	if (have_tls)
+		obj->tls_index = sp->next_tls_index++;
 	obj->handle = is_exec ? SCE_DYNLIB_HANDLE_EXEC : sp->next_handle++;
+	/* Relocated by the call that loaded it (sce_dynlib_relocate_pending). */
+	obj->pending = !obj->relocated;
 	TAILQ_INSERT_TAIL(&sp->objs, obj, link);
 	sce_dbg_mapped(td->td_proc, obj);
 	*objp = obj;
@@ -594,11 +751,13 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	goto out;
 
 out_unmap:
-	(void)vm_map_remove(map, obj->base + lo, obj->base + hi);
+	(void)vm_map_remove(map, obj->map_start, obj->map_end);
 out_free:
 	free(obj->dynlib, M_SCE_DYNLIB);
 	free(obj, M_SCE_DYNLIB);
 out:
+	if (error == ENOEXEC && why != NULL)
+		sce_dynlib_refused(td, path, why);
 	free(dyn, M_SCE_DYNLIB);
 	free(phdr, M_SCE_DYNLIB);
 	return (error);
@@ -704,7 +863,14 @@ sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
 	if (lib == NULL || mod == NULL)
 		return (ENOEXEC);
 	TAILQ_FOREACH(o, &sp->objs, link) {
-		if (o == obj || strcmp(o->module.name, mod) != 0)
+		/*
+		 * Not a retired object, and not one a failed call left
+		 * unrelocated: binding into it would run code whose own
+		 * imports were never bound. Objects of the running call are
+		 * still pending and relocated by it.
+		 */
+		if (o == obj || o->unloaded || (!o->relocated && !o->pending) ||
+		    strcmp(o->module.name, mod) != 0)
 			continue;
 		*defsym = sce_find_export(o, nid, lib);
 		if (*defsym != NULL) {
@@ -746,6 +912,23 @@ sce_write64(struct thread *td, vm_offset_t va, uint64_t val)
 	return (0);
 }
 
+static bool
+sce_reloc_target_ok(struct sce_obj *obj, uint64_t r_offset)
+{
+	vm_offset_t where;
+	int i;
+
+	if (r_offset > VM_MAXUSER_ADDRESS)
+		return (false);
+	where = obj->base + r_offset;
+	for (i = 0; i < obj->nwsegs; i++)
+		if (where >= obj->wsegs[i].start &&
+		    where <= obj->wsegs[i].end &&
+		    obj->wsegs[i].end - where >= sizeof(uint64_t))
+			return (true);
+	return (false);
+}
+
 static int
 sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
     const Elf64_Rela *r)
@@ -758,8 +941,18 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 	uint64_t val;
 	int error;
 
-	if (r->r_offset >= obj->size || obj->size - r->r_offset < 8)
+	/*
+	 * The 8 bytes written lie in one writable segment or RELRO of this
+	 * object. r_offset is a vaddr of the image, so an executable that is
+	 * not at vaddr 0 is covered too, and proc_writemem() cannot be aimed
+	 * at text or at memory outside the image.
+	 */
+	if (!sce_reloc_target_ok(obj, r->r_offset)) {
+		sce_unsupported(td, "dynlib", "%s: relocation at %#jx outside "
+		    "its writable segments", obj->module.name,
+		    (uintmax_t)r->r_offset);
 		return (ENOEXEC);
+	}
 	if (symidx != 0 && type != R_X86_64_RELATIVE) {
 		error = sce_resolve(sp, obj, symidx, &dobj, &dsym);
 		if (error != 0) {
@@ -815,14 +1008,44 @@ sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 
 	if (obj->relocated)
 		return (0);
-	for (i = 0; i < obj->nrela; i++)
+	for (i = 0; i < obj->nrela; i++) {
 		if ((error = sce_apply(td, sp, obj, &obj->rela[i])) != 0)
 			return (error);
-	for (i = 0; i < obj->njmprel; i++)
+		if ((i & 1023) == 1023)
+			maybe_yield();
+	}
+	for (i = 0; i < obj->njmprel; i++) {
 		if ((error = sce_apply(td, sp, obj, &obj->jmprel[i])) != 0)
 			return (error);
+		if ((i & 1023) == 1023)
+			maybe_yield();
+	}
 	obj->relocated = true;
 	return (0);
+}
+
+/*
+ * Take out every object loaded after `last` (NULL: all of them): a 594 that
+ * failed part-way (a needed module missing, a relocation refused) leaves
+ * nothing behind, so the next 594 neither finds a half-bound object by its
+ * path nor fails again on it in sce_dynlib_relocate_pending(). Only objects
+ * of that one call are after `last`, and nothing else is bound to them yet.
+ */
+void
+sce_dynlib_unload_after(struct thread *td, struct sce_proc *sp,
+    struct sce_obj *last)
+{
+	vm_map_t map = &td->td_proc->p_vmspace->vm_map;
+	struct sce_obj *obj;
+
+	sx_assert(&sp->lock, SA_XLOCKED);
+	while ((obj = TAILQ_LAST(&sp->objs, sce_obj_list)) != NULL &&
+	    obj != last) {
+		TAILQ_REMOVE(&sp->objs, obj, link);
+		(void)vm_map_remove(map, obj->map_start, obj->map_end);
+		free(obj->dynlib, M_SCE_DYNLIB);
+		free(obj, M_SCE_DYNLIB);
+	}
 }
 
 int
@@ -831,10 +1054,28 @@ sce_dynlib_relocate_pending(struct thread *td, struct sce_proc *sp)
 	struct sce_obj *obj;
 	int error;
 
+	/*
+	 * Only the objects the running call loaded: an older object a failed
+	 * 599 left unrelocated is never relocated later, so it can never bind
+	 * into objects a failing call then takes out again, and a retired
+	 * object never fails a later call.
+	 */
 	TAILQ_FOREACH(obj, &sp->objs, link) {
+		if (obj->unloaded || !obj->pending)
+			continue;
 		error = sce_dynlib_relocate(td, sp, obj);
 		if (error != 0)
 			return (error);
 	}
 	return (0);
+}
+
+/* The call is over: what it loaded is relocated, or (failed 599) left as is. */
+void
+sce_dynlib_settle(struct sce_proc *sp)
+{
+	struct sce_obj *obj;
+
+	TAILQ_FOREACH(obj, &sp->objs, link)
+		obj->pending = false;
 }

@@ -47,6 +47,17 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
   `p_align` 0x4000 i segmenty wyrównane do 16 KiB, które nigdy nie dzielą strony 16 KiB. Loader
   mapuje obrazy w stronach 16 KiB, a obraz z niewyrównanym segmentem ma się nie uruchomić, tak jak
   na konsoli (orbsdk doc-9, błąd 0x80aa001a; do zrobienia w M2).
+- **Kontrakt obrazu (utwardzenie `op-s98.7`).** Obraz Sony to wrogie wejście. Loader odrzuca go
+  `ENOEXEC` i loguje powód, gdy:
+  - jakikolwiek nagłówek programu wskazuje bajty spoza pliku;
+  - `PT_LOAD` albo `PT_SCE_RELRO` nie zaczyna się na stronie 16 KiB w pamięci i w pliku, nakłada się na
+    inny segment albo ma `p_filesz > p_memsz`;
+  - TLS, parametry procesu lub modułu albo tablice dynamiczne leżą poza obrazem;
+  - liczba symboli lub relokacji przekracza czterokrotność największego modułu 11.00.
+  Relokacje piszą tylko do segmentów zapisywalnych i do RELRO, nigdy do kodu. 594 ładuje tylko zwykłe
+  pliki z systemów plików bez `noexec` i sprawdza to przed otwarciem pliku. Nazwy `DT_SCE_NEEDED_MODULE`
+  nie mogą zawierać ścieżki. Nieudane 594 wycofuje wszystko, co załadowało. Ostatnie 595 wycofuje
+  uchwyt na zawsze, a mapowanie zostaje do M2.
 - **Format modułów (S04):** `PT_DYNAMIC` i `PT_SCE_DYNLIBDATA` nie leżą w żadnym mapowanym segmencie,
   więc kernel czyta je z pliku; `PT_SCE_RELRO` jest mapowany, choć nie jest `PT_LOAD`; brak tagu
   `DT_INIT` oznacza brak init (wartość 0 jest poprawna); moduł odwołuje się do własnego eksportu jako

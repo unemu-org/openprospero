@@ -93,15 +93,24 @@ imgact_sce(struct image_params *imgp)
 
 	VOP_UNLOCK(imgp->vp);
 	error = exec_new_vmspace(imgp, sv);
-	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
-	if (error != 0)
+	if (error != 0) {
+		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 		return (error);
+	}
 
-	/* The old image's table went with sv_onexec_old; start a new one. */
+	/*
+	 * The old image's table went with sv_onexec_old; start a new one.
+	 * Its lock is taken before the vnode lock, the order 594 and 599 use
+	 * (sce_dynlib_load_path() opens modules under it).
+	 */
 	sp = sce_proc_get(imgp->proc);
 	sx_xlock(&sp->lock);
+	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	error = sce_dynlib_load(td, sp, imgp->vp,
 	    imgp->execpath != NULL ? imgp->execpath : "", true, &obj);
+	if (error != 0)
+		uprintf("imgact_sce: the image cannot be loaded (error %d)\n",
+		    error);
 	if (error == 0 && (obj->entry < obj->text_start ||
 	    obj->entry >= obj->text_end)) {
 		uprintf("imgact_sce: entry 0x%jx is outside the text segment\n",

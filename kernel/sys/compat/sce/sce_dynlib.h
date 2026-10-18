@@ -39,6 +39,20 @@
 #define	SCE_DYNLIB_MAX_LIBS	64
 #define	SCE_DYNLIB_MAX_DYNDATA	(16 * 1024 * 1024)
 #define	SCE_DYNLIB_NAME_MAX	256
+/* Writable mapped segments (PT_LOAD with PF_W, PT_SCE_RELRO) relocations may target. */
+#define	SCE_DYNLIB_MAX_WSEGS	8
+/* PT_TLS: the largest block and alignment accepted (ASSUMED; 608 reports them in u32). */
+#define	SCE_DYNLIB_MAX_TLS	(1024 * 1024 * 1024)
+#define	SCE_DYNLIB_MAX_TLS_ALIGN 16384
+/*
+ * Symbols and relocations per object: the largest of the 413 modules of
+ * /system/common/lib 11.00 (READ) times 4, rounded up to a power of 2.
+ * 28269 symbols (System.Reactive.Linq.dll), 219265 RELA and 1273 JMPREL
+ * entries (libSceNKWebKit).
+ */
+#define	SCE_DYNLIB_MAX_SYMS	(128 * 1024)
+#define	SCE_DYNLIB_MAX_RELA	(1024 * 1024)
+#define	SCE_DYNLIB_MAX_JMPREL	8192
 
 /* Handle of the executable (console: dlsym handle 0 is the executable). */
 #define	SCE_DYNLIB_HANDLE_EXEC	0
@@ -112,11 +126,14 @@ struct sce_obj {
 	int		refs;
 	bool		relocated;
 	bool		is_exec;
+	bool		unloaded;	/* 595 dropped the last reference (see 595) */
+	bool		pending;	/* loaded by the running 594/599, not settled */
 	char		path[MAXPATHLEN];
 
 	/* Where it lives in the process. */
 	vm_offset_t	base;		/* load bias: vaddr 0 of the image */
 	vm_size_t	size;		/* reserved span */
+	vm_offset_t	map_start, map_end;	/* the reservation: base + lo, base + hi */
 	vm_offset_t	entry;		/* base + e_entry */
 	vm_offset_t	init;		/* base + DT_INIT, 0 if none */
 	vm_offset_t	fini;		/* base + DT_FINI, 0 if none */
@@ -128,6 +145,10 @@ struct sce_obj {
 	int		nsegs;
 	vm_offset_t	text_start, text_end;	/* first executable PT_LOAD */
 	vm_offset_t	data_start, data_end;	/* first writable PT_LOAD */
+	struct {
+		vm_offset_t	start, end;
+	}		wsegs[SCE_DYNLIB_MAX_WSEGS];	/* relocation targets */
+	int		nwsegs;
 
 	/* TLS (PT_TLS). */
 	int		tls_index;	/* module id for DTPMOD64; 0 = none */
@@ -162,7 +183,7 @@ struct sce_obj {
 /* Per-process state, in p_emuldata. */
 struct sce_proc {
 	struct sx	lock;
-	TAILQ_HEAD(, sce_obj) objs;
+	TAILQ_HEAD(sce_obj_list, sce_obj) objs;
 	int		next_handle;
 	int		next_tls_index;
 	size_t		static_tls_size;	/* bytes below tp, all static blocks */
@@ -182,6 +203,10 @@ int	sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 int	sce_dynlib_relocate(struct thread *td, struct sce_proc *sp,
 	    struct sce_obj *obj);
 int	sce_dynlib_relocate_pending(struct thread *td, struct sce_proc *sp);
+void	sce_dynlib_unload_after(struct thread *td, struct sce_proc *sp,
+	    struct sce_obj *last);
+void	sce_dynlib_settle(struct sce_proc *sp);
+void	sce_dynlib_refused(struct thread *td, const char *path, const char *why);
 struct sce_obj *sce_dynlib_find_handle(struct sce_proc *sp, int handle);
 int	sce_dynlib_dlsym(struct sce_obj *obj, const char *name, vm_offset_t *addrp);
 void	sce_nid(const char *name, char out[12]);

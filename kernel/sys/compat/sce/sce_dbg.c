@@ -82,7 +82,16 @@ sce_sysctl_dynlib_maps(SYSCTL_HANDLER_ARGS)
 		 * The reference keeps the table alive across a concurrent
 		 * exec, which detaches it (sv_onexec_old) while we read.
 		 */
-		sx_slock(&sp->lock);
+		/*
+		 * Never sleep on the table's lock here: allproc_lock is held,
+		 * and a 594 can keep the table locked for as long as its file
+		 * reads take, which would stall every fork and exit behind
+		 * this reader. A process that is loading is left out.
+		 */
+		if (!sx_try_slock(&sp->lock)) {
+			sce_proc_release(sp);
+			continue;
+		}
 		TAILQ_FOREACH(obj, &sp->objs, link)
 			sbuf_printf(&sb, "%d %d %#jx %#jx %#jx %#jx %s\n",
 			    p->p_pid, obj->handle, (uintmax_t)obj->base,

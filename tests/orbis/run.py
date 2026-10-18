@@ -130,9 +130,25 @@ def main():
         r.check("S03 events: equeue on kqueue, Sony filters translated", "rc=0" in o
                 and "FAIL" not in o, o)
 
-        o = r.sh("cd /root/orbis/dynlib && ./dynlib_test; echo rc=$?; cd /root/orbis")
+        # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
+        r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
+             " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")
+        o = r.sh("cd /root/orbis/dynlib && ./dynlib_test; echo rc=$?; cd /root/orbis", 300)
         r.check("S04 dynlib_test: every check passes", "rc=0" in o and "FAIL" not in o, o)
         dyn_out = o
+        for what in [
+            "594 of a module relocating its text fails ENOEXEC",
+            "the failed 594 left nothing behind (592 count unchanged)",
+            "594 of a module with a PT_LOAD not on a 16 KiB page fails ENOEXEC",
+            "594 of a module whose strtab is outside DYNLIBDATA fails ENOEXEC",
+            "594 of a FIFO fails at once",
+            "594 of a device fails EACCES",
+            "594 from a noexec mount fails EACCES",
+            "594 of a directory fails EACCES",
+            "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 1)",
+            "594 again loads a fresh copy with a new handle; code bound to the old one still runs",
+        ]:
+            r.check(f"dynlib hardening: {what}", f"dynlib: ok   {what}" in dyn_out, "")
 
         o = r.sh("cd /tmp && /root/orbis/crash; echo rc=$?; readelf -h crash.core | "
                  "grep -E 'Type:|Machine:'; cd /root/orbis")
@@ -170,6 +186,24 @@ def main():
         m = re.search(r"leak-before=(\d*) leak-after=(\d*)", o)
         r.check("a refused Sony exec from a native shell frees its table (no sce_dynlib leak)",
                 m is not None and m.group(1) == m.group(2), o)
+        # Hostile executables (op-s98.7): refused by the loader, nothing leaked.
+        # One shell command each: the image dies after exec replaced its address space.
+        before = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
+        for b, what in [("misaligned", "a PT_LOAD not on a 16 KiB page"),
+                        ("overlap", "two PT_LOADs on one 16 KiB page"),
+                        ("offwrap", "a p_offset + p_filesz that wraps around 2^64"),
+                        ("tlsalign", "a PT_TLS alignment that is not a power of 2"),
+                        ("tls2", "two PT_TLS")]:
+            o = r.sh(f"cd /root/orbis; ./bad/{b}")
+            r.check(f"dynlib hardening: an executable with {what} is refused (ENOEXEC)",
+                    "cannot be loaded (error 8)" in o, o)
+        after = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
+        inuse = [re.findall(r"leak=(\d+)", x) for x in (before, after)]
+        r.check("dynlib hardening: refused executables free their table",
+                inuse[0] != [] and inuse[0] == inuse[1], f"{before} {after}")
+        o = r.sh("echo reloc-log=$(dmesg | grep -c 'relocation at 0x100 outside its writable segments')")
+        m = re.search(r"reloc-log=(\d+)", o)
+        r.check("dynlib hardening: the refused text relocation is logged", m is not None and int(m.group(1)) > 0, o)
         o = r.sh("(i=0; while [ $i -lt 200 ]; do sysctl -n kern.sce.dynlib_maps > /dev/null || echo SYSCTL-FA\"\"IL;"
                  " i=$((i+1)); done) & for j in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do"
                  " ./syscalls > /dev/null; done; wait; echo stress-done")

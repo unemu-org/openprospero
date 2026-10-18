@@ -56,7 +56,7 @@ Tabela niżej opisuje kod zmergowany wcześniej.
 |---|---|---|
 | `graphics/{tiling,pm4,drawstate,surface,gcn}` | docelowy (port ADR-008, dwa review, wyrocznie AddrLib/Mesa/LLVM) | — |
 | `kernel/sys/compat/{orbis,sce}`: sysvec, syscalle, `imgact_sce`, 601, `sce_vm`, `sce_event` | docelowy (utwardzony `op-5xv.6`, log `docs/research/harden-personality.md`) | — |
-| `kernel/sys/compat/sce/sce_dynlib*` | prototyp (S04) | przebudowa i review w M2 (`op-s98.1`) |
+| `kernel/sys/compat/sce/sce_dynlib*` | docelowy (utwardzony `op-s98.7`, dwa review, log `docs/research/harden-dynlib.md`) | testy drugiej rundy `op-s98.8` przed DoD M2; funkcje M2 w `op-s98.1`, `op-s98.2`, `op-s98.6` |
 | `kernel/sys/compat/sce/sce_dbg.c` | docelowy (utwardzony `op-5xv.6`) | — |
 | `kernel/sys/dev/virtio/opgpu`, `graphics/transport/vhost` | docelowy (utwardzony `op-bmr.25`, dwa review, log `docs/research/harden-opgpu.md`) | — |
 | `graphics/protocol/SPEC.md` | wersja 1 (`op-bmr.25`) | `HELLO` i wyjątek GPU w M5 |

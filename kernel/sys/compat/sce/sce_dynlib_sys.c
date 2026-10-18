@@ -18,6 +18,7 @@
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mount.h>
 #include <sys/mutex.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
@@ -50,17 +51,35 @@ sce_dynlib_load_path(struct thread *td, struct sce_proc *sp, const char *path,
     bool is_exec, struct sce_obj **objp)
 {
 	struct nameidata nd;
-	int error, flags;
+	struct vnode *vp;
+	int error;
 
-	NDINIT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, path);
-	flags = FREAD;
-	error = vn_open(&nd, &flags, 0, NULL);
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | LOCKSHARED, UIO_SYSSPACE, path);
+	error = namei(&nd);
 	if (error != 0)
 		return (error);
 	NDFREE_PNBUF(&nd);
-	error = sce_dynlib_load(td, sp, nd.ni_vp, path, is_exec, objp);
-	VOP_UNLOCK(nd.ni_vp);
-	vn_close(nd.ni_vp, FREAD, td->td_ucred, td);
+	vp = nd.ni_vp;
+	/*
+	 * The image becomes executable code, so the rules exec applies to a
+	 * file hold here too (exec_check_permissions): a regular file, on a
+	 * file system not mounted noexec. Checked before the open, so no
+	 * device's open routine ever runs for a 594. Read permission is what
+	 * vn_open_vnode() checks; like rtld's dlopen, no execute bit is
+	 * required.
+	 */
+	if (vp->v_type != VREG || (vp->v_mount->mnt_flag & MNT_NOEXEC) != 0) {
+		vput(vp);
+		return (EACCES);
+	}
+	error = vn_open_vnode(vp, FREAD, td->td_ucred, td, NULL);
+	if (error != 0) {
+		vput(vp);
+		return (error);
+	}
+	error = sce_dynlib_load(td, sp, vp, path, is_exec, objp);
+	VOP_UNLOCK(vp);
+	vn_close(vp, FREAD, td->td_ucred, td);
 	return (error);
 }
 
@@ -70,7 +89,7 @@ sce_find_path(struct sce_proc *sp, const char *path)
 	struct sce_obj *obj;
 
 	TAILQ_FOREACH(obj, &sp->objs, link)
-		if (strcmp(obj->path, path) == 0)
+		if (!obj->unloaded && strcmp(obj->path, path) == 0)
 			return (obj);
 	return (NULL);
 }
@@ -81,7 +100,7 @@ sce_find_module(struct sce_proc *sp, const char *name)
 	struct sce_obj *obj;
 
 	TAILQ_FOREACH(obj, &sp->objs, link)
-		if (strcmp(obj->module.name, name) == 0)
+		if (!obj->unloaded && strcmp(obj->module.name, name) == 0)
 			return (obj);
 	return (NULL);
 }
@@ -104,6 +123,17 @@ sce_load_needed(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 	dirlen = slash != NULL ? slash - obj->path + 1 : 0;
 	error = 0;
 	for (i = 0; i < obj->nneeded && error == 0; i++) {
+		/*
+		 * A name is looked up inside the search directories only, as
+		 * the console resolves it: no path in it.
+		 */
+		if (strchr(obj->needed[i].name, '/') != NULL ||
+		    strstr(obj->needed[i].name, "..") != NULL) {
+			sce_dynlib_refused(td, obj->path,
+			    "a DT_SCE_NEEDED_MODULE name with / or ..");
+			error = ENOENT;
+			break;
+		}
 		if (sce_find_module(sp, obj->needed[i].name) != NULL)
 			continue;
 		error = ENOENT;
@@ -142,6 +172,14 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 	error = exec == NULL ? ENOEXEC : sce_load_needed(td, sp, exec, 0);
 	if (error == 0)
 		error = sce_dynlib_relocate_pending(td, sp);
+	/*
+	 * A failed 599 leaves what it loaded in place: the executable may
+	 * already be bound into it, so taking it out would leave dangling GOT
+	 * entries. Libkernel cannot start the process then. What stays
+	 * unrelocated is never relocated or bound into by a later 594, and
+	 * 594 refuses to hand out its handle.
+	 */
+	sce_dynlib_settle(sp);
 	sx_xunlock(&sp->lock);
 	return (error);
 }
@@ -161,7 +199,7 @@ int
 sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 {
 	struct sce_proc *sp = sce_proc_get(td->td_proc);
-	struct sce_obj *obj;
+	struct sce_obj *obj, *last;
 	char *path;
 	int error, handle;
 
@@ -171,14 +209,25 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 		goto out;
 	sx_xlock(&sp->lock);
 	obj = sce_find_path(sp, path);
-	if (obj != NULL) {
+	if (obj != NULL && !obj->relocated) {
+		error = ENOEXEC;	/* left unrelocated by a failed 599 */
+	} else if (obj != NULL) {
 		obj->refs++;
 	} else {
+		last = TAILQ_LAST(&sp->objs, sce_obj_list);
 		error = sce_dynlib_load_path(td, sp, path, false, &obj);
 		if (error == 0)
 			error = sce_load_needed(td, sp, obj, 0);
 		if (error == 0)
 			error = sce_dynlib_relocate_pending(td, sp);
+		/*
+		 * All or nothing: what this call loaded goes again. Only its
+		 * own objects were relocated, and only into each other or
+		 * into settled objects, so no older GOT points into them.
+		 */
+		if (error != 0)
+			sce_dynlib_unload_after(td, sp, last);
+		sce_dynlib_settle(sp);
 	}
 	handle = error == 0 ? obj->handle : -1;
 	sx_xunlock(&sp->lock);
@@ -189,8 +238,13 @@ out:
 	return (error);
 }
 
-/* 595 dynlib_unload_prx(handle, flags, 0): reference count only in the
- * prototype; the mapping stays (unload is sized, not built). */
+/*
+ * 595 dynlib_unload_prx(handle, flags, 0). The last reference retires the
+ * handle: it is never handed out again (handles only grow), 591/592/608/649
+ * and lookups by path or module name no longer see the object, and a later
+ * 594 of the same file loads a fresh copy. The mapping stays (M2: real
+ * unmapping), so code already bound to it keeps working.
+ */
 int
 sys_dynlib_unload_prx(struct thread *td, struct dynlib_unload_prx_args *uap)
 {
@@ -202,10 +256,8 @@ sys_dynlib_unload_prx(struct thread *td, struct dynlib_unload_prx_args *uap)
 	obj = sce_dynlib_find_handle(sp, uap->handle);
 	if (obj == NULL || obj->is_exec)
 		error = ESRCH;
-	else if (obj->refs > 1)
-		obj->refs--;
-	else
-		sce_unsupported(td, "dynlib", "unload of %s", obj->module.name);
+	else if (--obj->refs == 0)
+		obj->unloaded = true;
 	sx_xunlock(&sp->lock);
 	return (error);
 }
@@ -249,6 +301,8 @@ sce_get_list(struct thread *td, int *uhandles, size_t max, size_t *ucount)
 
 	sx_slock(&sp->lock);
 	TAILQ_FOREACH(obj, &sp->objs, link) {
+		if (obj->unloaded)
+			continue;
 		if (n >= max) {
 			error = ENOMEM;
 			break;
