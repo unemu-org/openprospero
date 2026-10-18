@@ -488,6 +488,13 @@ impl Exec<'_, '_, '_> {
         };
         let m0 = self.w.m0 as usize;
         let wide = name.ends_with("_b64");
+        // The register named directly (every dword of it) must be in the allocation.
+        let direct = if name.starts_with("s_movrels") {
+            dn
+        } else {
+            sn
+        };
+        self.sgpr_ok(o, i, usize::from(direct) + usize::from(wide))?;
         let (src, dst) = if name.starts_with("s_movrels") {
             (usize::from(sn) + m0, usize::from(dn))
         } else {

@@ -17,7 +17,7 @@ mod support;
 use opgpu_gcn::cfg::{Kind, Program};
 use opgpu_gcn::interp::Wave;
 use opgpu_gcn::{decode, Format};
-use opgpu_gcn_spirv::compile;
+use opgpu_gcn_spirv::compile_with;
 use std::collections::BTreeSet;
 use support::state_abi::{StateAbi, OUT_REC};
 use support::vk::Vk;
@@ -114,9 +114,9 @@ fn trial(vk: &Vk, name: &str, code: &[u32], w: Wave) -> Trial {
         return Trial::Bad(format!("{name} {code:x?}: does not build"));
     };
     let w0 = w.clone();
-    let mut abi = StateAbi::with_sgprs(w.sgprs as u32);
+    let mut abi = StateAbi::for_wave(&w);
     let (wf, r) = support::run_interp(w, Regions::default(), &p);
-    match (compile(&p, &mut abi), &r) {
+    match (compile_with(&p, &mut abi, &support::options()), &r) {
         (Err(_), Err(_)) => Trial::RefusedByBoth,
         (Err(e), Ok(_)) => Trial::Bad(format!("{name}: refused ({e}), interpreter ran")),
         (Ok(_), Err(e)) => Trial::Bad(format!("{name}: compiled, interpreter {e:?}")),
@@ -127,7 +127,7 @@ fn trial(vk: &Vk, name: &str, code: &[u32], w: Wave) -> Trial {
             let (inp, lds) = support::inputs(&w0);
             match vk.run(&words, &[&inp, &lds], OUT_REC as usize * 64) {
                 Err(e) => Trial::Bad(format!("{name} {code:x?}: run: {e}")),
-                Ok(out) => match support::compare(&out, &wf, o) {
+                Ok(out) => match support::compare(&out, &abi.spread, &wf, o, support::nan_mode()) {
                     Ok(()) => Trial::Agree,
                     Err(e) => Trial::Bad(format!("{name} {code:x?}: {e}")),
                 },

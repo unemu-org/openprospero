@@ -15,6 +15,26 @@ pub mod glsl {
     pub const FIND_I_LSB: u32 = 73;
     /// FindUMsb.
     pub const FIND_U_MSB: u32 = 75;
+    /// RoundEven.
+    pub const ROUND_EVEN: u32 = 2;
+    /// Trunc.
+    pub const TRUNC: u32 = 3;
+    /// Floor.
+    pub const FLOOR: u32 = 8;
+    /// Ceil.
+    pub const CEIL: u32 = 9;
+    /// Sin.
+    pub const SIN: u32 = 13;
+    /// Cos.
+    pub const COS: u32 = 14;
+    /// Exp2.
+    pub const EXP2: u32 = 29;
+    /// Log2.
+    pub const LOG2: u32 = 30;
+    /// Sqrt.
+    pub const SQRT: u32 = 31;
+    /// Fma.
+    pub const FMA: u32 = 50;
 }
 
 /// The types every module has.
@@ -204,6 +224,39 @@ impl Spv {
     /// `OpStore`.
     pub fn store(&mut self, ptr: Word, v: Word) -> R<()> {
         self.b.store(ptr, v, None, [])
+    }
+
+    /// The label of the selected block.
+    pub fn label(&self) -> Word {
+        let f = self.b.selected_function().expect("inside a function");
+        let blk = self.b.selected_block().expect("inside a block");
+        self.b.module_ref().functions[f].blocks[blk]
+            .label
+            .as_ref()
+            .and_then(|l| l.result_id)
+            .expect("labelled block")
+    }
+
+    /// `cond ? slow() : fast` where `slow` is emitted in a block that runs only when
+    /// `cond` holds (a structured selection), so a rare slow path costs little.
+    pub fn guarded(
+        &mut self,
+        ty: Word,
+        cond: Word,
+        fast: Word,
+        slow: impl FnOnce(&mut Self) -> R<Word>,
+    ) -> R<Word> {
+        let head = self.label();
+        let (then, merge) = (self.b.id(), self.b.id());
+        self.b
+            .selection_merge(merge, spirv::SelectionControl::NONE)?;
+        self.b.branch_conditional(cond, then, merge, [])?;
+        self.b.begin_block(Some(then))?;
+        let v = slow(self)?;
+        let tail = self.label();
+        self.b.branch(merge)?;
+        self.b.begin_block(Some(merge))?;
+        self.b.phi(ty, None, [(v, tail), (fast, head)])
     }
 
     /// A GLSL.std.450 instruction.

@@ -31,7 +31,8 @@ pub enum Half {
 ///
 /// Scalar state (SGPRs, EXEC, VCC, SCC, M0, MODE) is the same in every invocation of a
 /// wave: everything the scalar unit computes is computed identically by all of them. VGPRs
-/// are per invocation.
+/// are per invocation. The exception is a mask written by a vector instruction, which each
+/// invocation holds for its own lane only ([`Spread`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StateReg {
     /// SGPR `n` (0-103).
@@ -48,6 +49,21 @@ pub enum StateReg {
     M0,
     /// The MODE hardware register.
     Mode,
+}
+
+/// How a register's value is spread over the invocations of a wave at the end of the
+/// program (port 8b, `mask.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Spread {
+    /// The same in every invocation: the register's value.
+    Wave,
+    /// A per-lane mask: invocation `L` holds the correct bit `L` (of the 64-bit pair this
+    /// half belongs to); its other bits mean nothing. The value is the OR, over the lanes,
+    /// of each lane's own bit.
+    Lane,
+    /// A per-lane SCC: each invocation holds 0 or 1 and the value is their OR (SCC of a
+    /// bitwise operation on a per-lane mask: "result != 0").
+    Any,
 }
 
 /// One `exp` instruction.
@@ -100,6 +116,9 @@ pub struct Interp {
     /// Whether this lane is in EXEC (bool). Lanes outside EXEC keep their value; the
     /// recompiler applies that, the ABI must not fault for them.
     pub live: Word,
+    /// The float environment the program runs in, for an ABI that computes the result
+    /// itself ([`crate::float::mad`]).
+    pub float: crate::float::FloatEnv,
 }
 
 /// An `s_sendmsg`.
@@ -117,15 +136,19 @@ pub struct Message {
 /// ABI reports it (it must not be lost); the module's result is then not valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fault {
-    /// A vector instruction ran while MODE.VSKIP was set. Skipping it is not modelled.
-    VectorSkip,
+    /// `v_div_scale_f32` in a lane whose operands need scaling: the guide gives no
+    /// algorithm (as `gcn::interp`).
+    DivScale,
+    /// `v_div_fmas_f32` in a lane with VCC set (the scale is not in the guide).
+    DivFmas,
 }
 
 impl Fault {
     /// Bit of the fault in a fault mask.
     pub fn bit(self) -> u32 {
         match self {
-            Fault::VectorSkip => 1,
+            Fault::DivScale => 1,
+            Fault::DivFmas => 2,
         }
     }
 }
@@ -177,6 +200,8 @@ pub trait State {
     /// Whether the program wrote `r`. A register it neither wrote nor read still holds its
     /// value at wave start; loading it here makes the module read that value first.
     fn written(&self, r: StateReg) -> bool;
+    /// How the value [`State::load`] gives is spread over the wave's invocations.
+    fn spread(&self, r: StateReg) -> Spread;
 }
 
 /// How the recompiled module meets the host. Every method that emits code does so into
@@ -195,6 +220,14 @@ pub trait HostAbi {
     /// `opgpu_drawstate::launch::Rsrc1::sgprs`). An indexed SGPR (`s_movrel*`) at or past it
     /// is out of range (guide 3.6.1); at most the 104 architectural SGPRs count.
     fn sgpr_allocation(&mut self) -> Result<u32, AbiError>;
+    /// The wave's VGPR allocation (`PGM_RSRC1.VGPRS`: `(VGPRS + 1) * 4`;
+    /// `opgpu_drawstate::launch::Rsrc1::vgprs`); at most 256 count. A VGPR named at or past
+    /// it is a compile error; an indexed one (`v_movrel*`) is out of range (guide 3.6.1).
+    fn vgpr_allocation(&mut self) -> Result<u32, AbiError>;
+    /// MODE at wave start (guide table 3.3): `PGM_RSRC1` gives FLOAT_MODE (bits 7:0),
+    /// DX10_CLAMP (bit 8) and IEEE (bit 9); the other fields start at 0. The recompiler
+    /// lowers float instructions for this value, and the MODE register starts with it.
+    fn initial_mode(&mut self) -> Result<u32, AbiError>;
     /// GPU VA of the program's first instruction (u64), for `s_getpc_b64`.
     fn code_va(&mut self, spv: &mut Spv) -> Result<Word, AbiError>;
     /// An `exp`: the four source VGPRs (u32 bits, whatever EN says) and whether this lane

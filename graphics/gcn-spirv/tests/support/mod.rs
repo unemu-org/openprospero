@@ -16,8 +16,8 @@ use std::process::Command;
 
 use opgpu_gcn::cfg::{Kind, Program};
 use opgpu_gcn::interp::{self, Env, InterpError, MemFault, Memory, Outcome, Wave, LANES};
-use opgpu_gcn_spirv::abi::Half;
-use opgpu_gcn_spirv::StateReg;
+use opgpu_gcn_spirv::abi::{Half, Spread};
+use opgpu_gcn_spirv::{NanMode, Options, StateReg};
 
 use state_abi::{
     all_regs, slot, target_code, CODE_VA, EXPORTS, FAULTS, LDS_BYTES, MAX_EXPORTS, MAX_MESSAGES,
@@ -238,8 +238,114 @@ pub fn inputs(w: &Wave) -> (Vec<u32>, Vec<u32>) {
     (rec, lds)
 }
 
-/// Compare the recompiled run's output with the interpreter's final wave and outcome.
-pub fn compare(out: &[u32], w: &Wave, o: &Outcome) -> Result<(), String> {
+/// The NaN policy the tests run in: `OPGPU_NAN=host` selects the named deviation
+/// ([`NanMode::Host`]); anything else, or nothing, the GCN rule.
+pub fn nan_mode() -> NanMode {
+    match std::env::var("OPGPU_NAN").as_deref() {
+        Ok("host") => NanMode::Host,
+        _ => NanMode::Gcn,
+    }
+}
+
+/// The translation options of the tests, announced once per test binary.
+pub fn options() -> Options {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let nan = nan_mode();
+    SAID.call_once(|| eprintln!("NaN mode: {nan:?} (OPGPU_NAN=host selects the host's NaNs)"));
+    Options { nan }
+}
+
+fn is_nan(x: u32) -> bool {
+    x & 0x7fff_ffff > 0x7f80_0000
+}
+
+/// Whether a dumped word matches the interpreter's: equal, or, with [`NanMode::Host`],
+/// both NaN (the deviation changes NaN bits only).
+pub fn same(want: u32, got: u32, nan: NanMode) -> bool {
+    want == got || nan == NanMode::Host && is_nan(want) && is_nan(got)
+}
+
+/// The fault bit the module raises for an interpreter error, if the error is one the
+/// module meets at run time.
+pub fn fault_bit(e: &InterpError) -> Option<u32> {
+    use opgpu_gcn_spirv::abi::Fault;
+    match e {
+        InterpError::Unsupported { why, .. } => match *why {
+            "v_div_scale_f32 scaling case (semantics not in the guide)" => {
+                Some(Fault::DivScale.bit())
+            }
+            "v_div_fmas_f32 with VCC set (scale not in the guide)" => Some(Fault::DivFmas.bit()),
+            "parameter outside the LDS allocation" => Some(state_abi::FAULT_INTERP_LDS),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// When the interpreter stopped with an error, the module must have faulted in exactly
+/// the lanes that meet an error, with the error's class: each lane in EXEC is run alone
+/// on the interpreter, and its error gives the one bit its fault word must hold, exactly.
+/// Returns the number of faulting lanes.
+pub fn check_faults(out: &[u32], p: &Program, w0: &Wave, mem: &Regions) -> Result<usize, String> {
+    let mut n = 0;
+    for l in 0..LANES {
+        let got = out[l * OUT_REC as usize + FAULTS as usize];
+        let want = if w0.exec >> l & 1 == 0 {
+            0
+        } else {
+            let mut w = w0.clone();
+            w.exec = 1 << l;
+            match run_interp(w, mem.clone(), p).1 {
+                Ok(_) => 0,
+                Err(e) => fault_bit(&e)
+                    .ok_or_else(|| format!("lane {l}: interpreter {e:?} is not a runtime fault"))?,
+            }
+        };
+        if got != want {
+            return Err(format!(
+                "lane {l}: fault word {got:#x}, interpreter class {want:#x}"
+            ));
+        }
+        n += usize::from(want != 0);
+    }
+    if n == 0 {
+        return Err("the interpreter stopped, but no lane meets an error alone".into());
+    }
+    Ok(n)
+}
+
+/// The value of a register whose dumped words are spread over the lanes: a per-lane mask
+/// is the OR of each lane's own bit; a per-lane SCC the OR of the lanes' words.
+pub fn gather(out: &[u32], r: StateReg, sp: Spread) -> u32 {
+    let word = |l: usize| out[l * OUT_REC as usize + slot(r) as usize];
+    match sp {
+        Spread::Wave => word(0),
+        Spread::Any => (0..LANES).fold(0, |a, l| a | word(l)),
+        Spread::Lane => {
+            let hi = matches!(r, StateReg::Exec(Half::Hi) | StateReg::Vcc(Half::Hi))
+                || matches!(r, StateReg::Sgpr(n) if n % 2 == 1);
+            let lanes = if hi { 32..64 } else { 0..32 };
+            lanes.fold(0, |a, l| a | word(l) & 1 << (l % 32))
+        }
+    }
+}
+
+/// Compare the recompiled run's output with the interpreter's final wave and outcome;
+/// `spread` lists the registers whose words are spread over the lanes
+/// (`StateAbi::spread`).
+pub fn compare(
+    out: &[u32],
+    spread: &[(StateReg, Spread)],
+    w: &Wave,
+    o: &Outcome,
+    nan: NanMode,
+) -> Result<(), String> {
+    for &(r, sp) in spread {
+        let (want, got) = (reg_value(w, r, 0), gather(out, r, sp));
+        if want != got {
+            return Err(format!("{r:?} ({sp:?}) = {got:#x}, interpreter {want:#x}"));
+        }
+    }
     for l in 0..LANES {
         let base = l * OUT_REC as usize;
         let rec = &out[base..base + OUT_REC as usize];
@@ -247,8 +353,11 @@ pub fn compare(out: &[u32], w: &Wave, o: &Outcome) -> Result<(), String> {
             return Err(format!("lane {l}: fault mask {:#x}", rec[FAULTS as usize]));
         }
         for r in all_regs() {
+            if spread.iter().any(|(s, _)| *s == r) {
+                continue;
+            }
             let (want, got) = (reg_value(w, r, l), rec[slot(r) as usize]);
-            if want != got {
+            if !same(want, got, nan) {
                 return Err(format!("lane {l}: {r:?} = {got:#x}, interpreter {want:#x}"));
             }
         }
@@ -274,7 +383,11 @@ pub fn compare(out: &[u32], w: &Wave, o: &Outcome) -> Result<(), String> {
                     ]
                 }
             };
-            if rec[at..at + 8] != want {
+            if !rec[at..at + 8]
+                .iter()
+                .zip(want)
+                .all(|(g, w)| same(w, *g, nan))
+            {
                 return Err(format!(
                     "lane {l}: export {k} = {:x?}, interpreter {want:x?}",
                     &rec[at..at + 8]

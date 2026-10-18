@@ -12,21 +12,8 @@
 use opgpu_gcn::decode::{Body, Instruction};
 use rspirv::spirv::Word;
 
-use crate::abi::{ExportSite, Fault, Interp, InterpOp, StateReg};
+use crate::abi::{ExportSite, Interp, InterpOp, StateReg};
 use crate::regs::{abi, unimplemented, unsupported, CResult, Ctx};
-
-/// Every vector instruction: MODE.VSKIP (bit 28) skips it on the hardware; that is not
-/// modelled, so it is a runtime [`Fault::VectorSkip`].
-pub(crate) fn vector(c: &mut Ctx, o: usize) -> CResult<()> {
-    let mode = c.get(StateReg::Mode)?;
-    let u32 = c.s.t.u32;
-    let k = c.s.u32c(1 << 28);
-    let b = c.s.and(u32, mode, k)?;
-    let on = c.s.nz(b)?;
-    c.abi
-        .fault(&mut c.s, Fault::VectorSkip, o, on)
-        .map_err(abi(Some(o)))
-}
 
 /// `exp`.
 pub(crate) fn exp(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
@@ -41,7 +28,6 @@ pub(crate) fn exp(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     else {
         return Err(unsupported(o, i, "not an EXP body"));
     };
-    vector(c, o)?;
     let mut data = [0; 4];
     for (k, v) in vsrc.iter().enumerate() {
         data[k] = c.get(StateReg::Vgpr(*v))?;
@@ -93,7 +79,15 @@ pub(crate) fn vintrp(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         }
         _ => return Err(unimplemented(o, i, "VINTRP opcode")),
     };
-    vector(c, o)?;
+    let env = if matches!(op, InterpOp::Mov(_)) {
+        crate::valu::fp::Env {
+            m: crate::valu::fp::Mode::of(0),
+            nan: c.launch.nan,
+        }
+    } else {
+        crate::valu::base_env(c, o, i)?
+    };
+    let float = crate::float::FloatEnv::of(env, c.mode.unwrap_or(0));
     let m0 = c.get(StateReg::M0)?;
     let s: Word = match op {
         InterpOp::Mov(_) => c.s.u32c(0),
@@ -110,6 +104,7 @@ pub(crate) fn vintrp(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         s,
         d,
         live,
+        float,
     };
     let r = c.abi.interpolate(&mut c.s, &req).map_err(abi(Some(o)))?;
     let u32 = c.s.t.u32;

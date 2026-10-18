@@ -14,6 +14,7 @@ use opgpu_gcn::Operand;
 use rspirv::spirv::{Op, Word};
 
 use crate::abi::{Half, Message, StateReg};
+use crate::mask;
 use crate::regs::{abi, unimplemented, unsupported, CResult, Ctx, Wide};
 use crate::spv::glsl;
 
@@ -31,6 +32,13 @@ enum Scc {
 }
 
 pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
+    mask::salu_begin(c, i.name());
+    let r = scalar(c, o, i);
+    mask::salu_end(c);
+    r
+}
+
+fn scalar(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     match i.body {
         Body::Sop2 { sdst, ssrc0, ssrc1 } => sop2(c, o, i, sdst, ssrc0, ssrc1),
         Body::Sopk {
@@ -304,7 +312,7 @@ fn sop2(
             _ => return Err(unimplemented(o, i, "SOP2 64-bit opcode")),
         };
         c.dst64(o, i, d, r)?;
-        return write_scc(c, r, scc, true);
+        return write_scc(c, o, r, scc, true);
     }
     let a = c.src(o, i, s0)?;
     let b = c.src(o, i, s1)?;
@@ -442,7 +450,7 @@ fn sop2(
         _ => return Err(unimplemented(o, i, "SOP2 opcode")),
     };
     c.dst(o, i, d, r)?;
-    write_scc(c, r, scc, false)
+    write_scc(c, o, r, scc, false)
 }
 
 /// Wrapping absolute value of an `i32` held as `u32`.
@@ -457,12 +465,16 @@ fn abs(c: &mut Ctx, x: Word) -> CResult<Word> {
     Ok(s.select(u32, neg, nx, x)?)
 }
 
-fn write_scc(c: &mut Ctx, r: Word, scc: Scc, wide: bool) -> CResult<()> {
+fn write_scc(c: &mut Ctx, o: usize, r: Word, scc: Scc, wide: bool) -> CResult<()> {
     match scc {
         Scc::Keep => Ok(()),
         Scc::Set(b) => c.set_scc(b),
         Scc::NonZero => {
-            let b = if wide { c.s.nz64(r)? } else { c.s.nz(r)? };
+            let b = if wide {
+                mask::scc_of(c, o, r)?
+            } else {
+                c.s.nz(r)?
+            };
             c.set_scc(b)
         }
     }
@@ -562,6 +574,14 @@ fn sopk(
                     None => c.src(o, i, d)?,
                 };
                 let field = mask << off;
+                // The float fields (9:0) the VALU lowering depends on: known after a
+                // constant write, unknown after a write from a register.
+                if field & 0x3ff != 0 {
+                    c.mode = match (c.mode, imm32) {
+                        (Some(m), Some(v)) => Some((m & !field | v << off & field) & 0x3ff),
+                        _ => None,
+                    };
+                }
                 let (offc, fc, nfc) = (c.s.u32c(off), c.s.u32c(field), c.s.u32c(!field));
                 let keep = c.s.and(u32, mode, nfc)?;
                 let sh = c.s.shl(u32, v, offc)?;
@@ -608,7 +628,7 @@ fn sop1(c: &mut Ctx, o: usize, i: &Instruction, d: Operand, s0: Operand) -> CRes
         };
         c.dst64(o, i, d, e)?;
         c.set64(StateReg::Exec(Half::Lo), StateReg::Exec(Half::Hi), n)?;
-        let nz = c.s.nz64(n)?;
+        let nz = mask::scc_of(c, o, n)?;
         return c.set_scc(nz);
     }
     match name {
@@ -637,9 +657,10 @@ fn sop1(c: &mut Ctx, o: usize, i: &Instruction, d: Operand, s0: Operand) -> CRes
                 (Res::W64(c.s.select(u64, cc, a, old)?), Scc::Keep)
             }
             "s_not_b64" => {
+                // SCC = result != 0 (guide 12-27): through `mask::scc_of`, which keeps the
+                // lane's bit when the source is a per-lane mask.
                 let r = c.s.not(u64, a)?;
-                let nz = c.s.nz64(r)?;
-                (Res::W64(r), Scc::Set(nz))
+                (Res::W64(r), Scc::NonZero)
             }
             "s_wqm_b64" => {
                 let r = wqm(c, u64, a, true)?;
@@ -715,7 +736,7 @@ fn sop1(c: &mut Ctx, o: usize, i: &Instruction, d: Operand, s0: Operand) -> CRes
                 (r, false)
             }
         };
-        return write_scc(c, r, scc, wide);
+        return write_scc(c, o, r, scc, wide);
     }
     let a = c.src(o, i, s0)?;
     let k31 = c.s.u32c(31);
@@ -767,7 +788,7 @@ fn sop1(c: &mut Ctx, o: usize, i: &Instruction, d: Operand, s0: Operand) -> CRes
         _ => return Err(unimplemented(o, i, "SOP1 opcode")),
     };
     c.dst(o, i, d, r)?;
-    write_scc(c, r, scc, false)
+    write_scc(c, o, r, scc, false)
 }
 
 /// `s_movrels`/`s_movreld` (as `interp::salu::movrel`): the SGPR index is the register
@@ -786,8 +807,12 @@ fn movrel(c: &mut Ctx, o: usize, i: &Instruction, d: Operand, s0: Operand) -> CR
     let reads = name.starts_with("s_movrels");
     let u32 = c.s.t.u32;
     // Guide 3.6.1: out of range is `sgpr >= sgpr_size`, the wave's allocation.
-    let alloc = c.abi.sgpr_allocation().map_err(abi(Some(o)))?;
-    let size = (alloc as usize).clamp(1, 104);
+    let size = (c.launch.sgprs as usize).clamp(1, 104);
+    // The register named directly (every dword of it) must be in the allocation.
+    let direct = usize::from(if reads { dn } else { sn }) + usize::from(wide);
+    if direct >= size {
+        return Err(unsupported(o, i, "SGPR outside the wave's allocation"));
+    }
     let all: Vec<Word> = (0..size as u8)
         .map(|n| c.get(StateReg::Sgpr(n)))
         .collect::<CResult<_>>()?;

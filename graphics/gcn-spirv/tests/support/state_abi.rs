@@ -14,9 +14,12 @@
 //! (guide 10.3.2; layout ASSUMED there, `Q-interp-layout`): the production ABI (port 9)
 //! takes them from the rasterizer instead.
 
+use opgpu_gcn::interp::Wave;
 use opgpu_gcn_spirv::abi::{
-    AbiError, ExportSite, ExportTarget, Fault, Half, Interp, InterpOp, Message, State, StateReg,
+    AbiError, ExportSite, ExportTarget, Fault, Half, Interp, InterpOp, Message, Spread, State,
+    StateReg,
 };
+use opgpu_gcn_spirv::float::mad;
 use opgpu_gcn_spirv::rspirv::dr::Operand;
 use opgpu_gcn_spirv::rspirv::spirv::{
     BuiltIn, Decoration, ExecutionMode, ExecutionModel, Op, StorageClass, Word,
@@ -90,6 +93,12 @@ pub fn target_code(t: ExportTarget) -> u32 {
 pub struct StateAbi {
     /// The wave's SGPR allocation ([`HostAbi::sgpr_allocation`]).
     pub sgprs: u32,
+    /// The wave's VGPR allocation ([`HostAbi::vgpr_allocation`]).
+    pub vgprs: u32,
+    /// MODE at wave start ([`HostAbi::initial_mode`]).
+    pub mode: u32,
+    /// The registers whose dumped words are spread over the lanes (filled by `end`).
+    pub spread: Vec<(StateReg, Spread)>,
     input: Word,
     lds: Word,
     output: Word,
@@ -101,6 +110,9 @@ impl Default for StateAbi {
     fn default() -> Self {
         StateAbi {
             sgprs: 104,
+            vgprs: 256,
+            mode: 0,
+            spread: Vec::new(),
             input: 0,
             lds: 0,
             output: 0,
@@ -115,6 +127,16 @@ impl StateAbi {
     pub fn with_sgprs(sgprs: u32) -> Self {
         StateAbi {
             sgprs,
+            ..StateAbi::default()
+        }
+    }
+
+    /// The test ABI for the launch of wave `w`: its allocations and MODE.
+    pub fn for_wave(w: &Wave) -> Self {
+        StateAbi {
+            sgprs: w.sgprs as u32,
+            vgprs: w.vgprs as u32,
+            mode: w.mode,
             ..StateAbi::default()
         }
     }
@@ -196,13 +218,6 @@ impl StateAbi {
         let f32 = spv.t.f32;
         Ok(spv.op1(Op::Bitcast, f32, v)?)
     }
-
-    fn precise(spv: &mut Spv, op: Op, a: Word, b: Word) -> R<Word> {
-        let f32 = spv.t.f32;
-        let r = spv.op2(op, f32, a, b)?;
-        spv.b.decorate(r, Decoration::NoContraction, []);
-        Ok(r)
-    }
 }
 
 impl HostAbi for StateAbi {
@@ -239,6 +254,14 @@ impl HostAbi for StateAbi {
 
     fn sgpr_allocation(&mut self) -> R<u32> {
         Ok(self.sgprs)
+    }
+
+    fn vgpr_allocation(&mut self) -> R<u32> {
+        Ok(self.vgprs)
+    }
+
+    fn initial_mode(&mut self) -> R<u32> {
+        Ok(self.mode)
     }
 
     fn code_va(&mut self, spv: &mut Spv) -> R<Word> {
@@ -320,25 +343,20 @@ impl HostAbi for StateAbi {
             let a = spv.add(u32, rec, kk)?;
             ps.push(self.lds_f32(spv, a, words)?);
         }
-        let f32 = spv.t.f32;
-        let (p0, p10, p20) = (ps[0], ps[1], ps[2]);
-        let r = match i.op {
-            InterpOp::P1 => {
-                let s = spv.op1(Op::Bitcast, f32, i.s)?;
-                let m = Self::precise(spv, Op::FMul, p10, s)?;
-                Self::precise(spv, Op::FAdd, m, p0)?
-            }
-            InterpOp::P2 => {
-                let s = spv.op1(Op::Bitcast, f32, i.s)?;
-                let d = spv.op1(Op::Bitcast, f32, i.d)?;
-                let m = Self::precise(spv, Op::FMul, p20, s)?;
-                Self::precise(spv, Op::FAdd, m, d)?
-            }
-            InterpOp::Mov(0) => p10,
-            InterpOp::Mov(1) => p20,
-            InterpOp::Mov(_) => p0,
-        };
-        Ok(spv.op1(Op::Bitcast, u32, r)?)
+        let mut bits = Vec::new();
+        for p in ps {
+            bits.push(spv.op1(Op::Bitcast, u32, p)?);
+        }
+        let (p0, p10, p20) = (bits[0], bits[1], bits[2]);
+        // As `gcn::interp`: a v_mad_f32 under the program's MODE (the recompiler's own
+        // float lowering, so the host's denormal flushing does not leak in).
+        match i.op {
+            InterpOp::P1 => mad(spv, i.float, p10, i.s, p0),
+            InterpOp::P2 => mad(spv, i.float, p20, i.s, i.d),
+            InterpOp::Mov(0) => Ok(p10),
+            InterpOp::Mov(1) => Ok(p20),
+            InterpOp::Mov(_) => Ok(p0),
+        }
     }
 
     fn message(&mut self, spv: &mut Spv, m: &Message, m0: Word, exec: [Word; 2]) -> R<()> {
@@ -376,7 +394,12 @@ impl HostAbi for StateAbi {
         // loaded from its variable: loading every register would make the module read
         // all 368 at wave start and keep them live through the program, and Apple's Metal
         // compiler then fails ("internal compiler error") on some programs (MEASURED).
+        self.spread.clear();
         for r in all_regs() {
+            let sp = state.spread(r);
+            if sp != Spread::Wave {
+                self.spread.push((r, sp));
+            }
             let v = if state.written(r) {
                 state.load(r)?
             } else {

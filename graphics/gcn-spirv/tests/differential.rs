@@ -20,13 +20,27 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use opgpu_gcn_spirv::compile;
+use opgpu_gcn_spirv::compile_with;
 use support::state_abi::{StateAbi, OUT_REC};
 
-/// Cases piece 8a translates and runs: straight-line scalar ALU, `exp`, `v_interp_*`.
-const COVERED: usize = 69;
+/// Cases pieces 8a and 8b translate and run: straight-line scalar and vector ALU, `exp`,
+/// `v_interp_*`.
+const COVERED: usize = 221;
 /// Cases both the interpreter and the recompiler refuse.
 const BOTH_REFUSE: usize = 7;
+/// Cases only the recompiler refuses, by reason: later pieces, and the named errors of
+/// chapter 09 and of the design note (section 5).
+const REFUSED: &[(&str, usize)] = &[
+    ("LDS (port 8f)", 12),
+    ("LDS direct reads (port 8f)", 1),
+    ("MODE.IEEE = 1 (chapter 09: a named error)", 2),
+    (
+        "a cross-lane operation (needs the whole wave; design note W1)",
+        4,
+    ),
+    ("control flow (port 8c)", 4),
+    ("scalar memory and buffers (port 8d)", 24),
+];
 
 #[test]
 fn interp_cases_agree() {
@@ -45,8 +59,8 @@ fn interp_cases_agree() {
         };
         let (w0, _) = support::setup(c);
         let (wf, r) = support::interpret(c, &p);
-        let mut abi = StateAbi::default();
-        let words = match compile(&p, &mut abi) {
+        let mut abi = StateAbi::for_wave(&w0);
+        let words = match compile_with(&p, &mut abi, &support::options()) {
             Ok(w) => w,
             Err(e) => {
                 if let Err(ie) = &r {
@@ -72,20 +86,15 @@ fn interp_cases_agree() {
             }
         };
         match &r {
-            Ok(o) => match support::compare(&out, &wf, o) {
+            Ok(o) => match support::compare(&out, &abi.spread, &wf, o, support::nan_mode()) {
                 Ok(()) => agree += 1,
                 Err(e) => bad.push(format!("{}: {e}", c.name)),
             },
             Err(e) => {
-                let faulted = (0..64)
-                    .any(|l| out[l * OUT_REC as usize + support::state_abi::FAULTS as usize] != 0);
-                if faulted {
-                    agree_fault += 1;
-                } else {
-                    bad.push(format!(
-                        "{}: interpreter {e:?}, recompiled module ran",
-                        c.name
-                    ));
+                let (_, mem) = support::setup(c);
+                match support::check_faults(&out, &p, &w0, &mem) {
+                    Ok(_) => agree_fault += 1,
+                    Err(f) => bad.push(format!("{}: interpreter {e:?}: {f}", c.name)),
                 }
             }
         }
@@ -106,4 +115,6 @@ fn interp_cases_agree() {
     assert_eq!(agree + agree_fault, validated);
     assert_eq!(validated, COVERED);
     assert_eq!(agree_refused, BOTH_REFUSE);
+    let got: Vec<(&str, usize)> = refused.iter().map(|(k, v)| (*k, v.len())).collect();
+    assert_eq!(got, REFUSED);
 }

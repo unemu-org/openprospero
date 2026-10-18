@@ -37,6 +37,8 @@ mod salu;
 mod valu;
 mod vmem;
 
+pub use valu::{modifier_error, types as vop_types, Types as VopTypes};
+
 use std::collections::BTreeMap;
 
 use crate::cfg::{Cond, Kind, Program, Terminator};
@@ -94,8 +96,14 @@ pub struct Wave {
     pub lds: Vec<u8>,
     /// The wave's SGPR allocation (`PGM_RSRC1.SGPRS`: `(SGPRS + 1) * 8`), launch state.
     /// Guide 3.6.1: an indexed SGPR (`s_movrel*`) is out of range at `sgpr >= sgpr_size`;
-    /// at most the 104 architectural SGPRs count.
+    /// at most the 104 architectural SGPRs count. An SGPR an instruction names directly
+    /// at or past it is an [`InterpError::Unsupported`] (`op-3yj.1`).
     pub sgprs: usize,
+    /// The wave's VGPR allocation (`PGM_RSRC1.VGPRS`: `(VGPRS + 1) * 4`), launch state; at
+    /// most 256 count. As [`Wave::sgprs`] for `v_movrel*` and for VGPRs named directly by
+    /// the scalar and vector ALU, `exp` and VINTRP. Memory instructions are not checked
+    /// yet (ports 8d to 8f).
+    pub vgprs: usize,
 }
 
 impl Default for Wave {
@@ -114,6 +122,7 @@ impl Default for Wave {
             ttmp: [0; 12],
             lds: Vec::new(),
             sgprs: 104,
+            vgprs: 256,
         }
     }
 }
@@ -444,7 +453,10 @@ impl Exec<'_, '_, '_> {
         self.w.sgpr[n as usize + 1] = (v >> 32) as u32;
     }
 
-    /// VSKIP (MODE bit 28): vector instructions are not executed.
+    /// VSKIP (MODE bit 28): vector instructions are not executed. The guide lists "valu,
+    /// vmem, export, lds, gds" (table 3.3, page 3-5) and "Vector ALU, Vector Memory, LDS,
+    /// GDS, and Export" (S_SETVSKIP, page 12-37); VINTRP is not named and is skipped as a
+    /// vector instruction that reads LDS (ASSUMED, F1). Scalar memory is not skipped.
     fn vskip(&self) -> bool {
         self.w.mode >> 28 & 1 == 1
     }
@@ -477,8 +489,27 @@ impl Exec<'_, '_, '_> {
         }
     }
 
+    /// SGPR `n`, named directly by `i`, must be in the wave's allocation.
+    pub(crate) fn sgpr_ok(&self, o: usize, i: &Instruction, n: usize) -> Result<(), InterpError> {
+        if n >= self.w.sgprs.min(self.w.sgpr.len()) {
+            return Err(unsupported(o, i, "SGPR outside the wave's allocation"));
+        }
+        Ok(())
+    }
+
+    /// VGPR `n`, named directly by `i`, must be in the wave's allocation.
+    pub(crate) fn vgpr_ok(&self, o: usize, i: &Instruction, n: usize) -> Result<(), InterpError> {
+        if n >= self.w.vgprs.min(self.w.vgpr.len()) {
+            return Err(unsupported(o, i, "VGPR outside the wave's allocation"));
+        }
+        Ok(())
+    }
+
     /// The value of a scalar source operand (32 bits).
     pub(crate) fn sread(&self, o: usize, i: &Instruction, op: Operand) -> Result<u32, InterpError> {
+        if let Operand::Sgpr(n) = op {
+            self.sgpr_ok(o, i, n as usize)?;
+        }
         let w = &self.w;
         Ok(match op {
             Operand::Sgpr(n) => w.sgpr[n as usize],
@@ -519,6 +550,7 @@ impl Exec<'_, '_, '_> {
                 if n % 2 == 1 || n > 102 {
                     return Err(unsupported(o, i, "64-bit operand at an odd or last SGPR"));
                 }
+                self.sgpr_ok(o, i, n as usize + 1)?;
                 u64::from(w.sgpr[n as usize]) | u64::from(w.sgpr[n as usize + 1]) << 32
             }
             Operand::VccLo => w.vcc,
@@ -548,6 +580,9 @@ impl Exec<'_, '_, '_> {
         op: Operand,
         v: u32,
     ) -> Result<(), InterpError> {
+        if let Operand::Sgpr(n) = op {
+            self.sgpr_ok(o, i, n as usize)?;
+        }
         let w = &mut self.w;
         match op {
             Operand::Sgpr(n) => w.sgpr[n as usize] = v,
@@ -582,6 +617,7 @@ impl Exec<'_, '_, '_> {
     ) -> Result<(), InterpError> {
         match op {
             Operand::Sgpr(n) if n % 2 == 0 && n < 103 => {
+                self.sgpr_ok(o, i, n as usize + 1)?;
                 self.w.sgpr[n as usize] = v as u32;
                 self.w.sgpr[n as usize + 1] = (v >> 32) as u32;
             }
@@ -622,6 +658,9 @@ impl Exec<'_, '_, '_> {
         else {
             unreachable!()
         };
+        for v in vsrc {
+            self.vgpr_ok(o, i, v as usize)?;
+        }
         let exec = self.w.exec;
         let data = (0..LANES)
             .map(|l| {
@@ -648,6 +687,9 @@ impl Exec<'_, '_, '_> {
     /// VINTRP (guide 10.3.2, table 10.1): the parameter layout is ASSUMED from figure
     /// 10.3: per attribute, one 48-byte record per primitive of the wave (`P0`, `P10`,
     /// `P20`, four channels each), records of all primitives of attribute 0 first.
+    /// `v_interp_p1_f32`/`p2` follow MODE as `v_mad_f32` does (ASSUMED: the guide
+    /// does not say; inputs and the product flushed, the NaN rule over `P, S, D`, output
+    /// flushed); `v_interp_mov_f32` copies the parameter's bits.
     fn vintrp(&mut self, o: usize, i: &Instruction) -> Result<(), InterpError> {
         let Body::Vintrp {
             vdst,
@@ -666,6 +708,18 @@ impl Exec<'_, '_, '_> {
         }
         if name != "v_interp_mov_f32" && vsrc == vdst {
             return Err(unsupported(o, i, "v_interp with VSRC = VDST"));
+        }
+        self.vgpr_ok(o, i, vdst as usize)?;
+        if name != "v_interp_mov_f32" {
+            self.vgpr_ok(o, i, vsrc as usize)?;
+        }
+        let m = fp::Mode::of(self.w.mode);
+        if name != "v_interp_mov_f32" && m.round != 0 && self.w.exec != 0 {
+            return Err(InterpError::Mode {
+                offset: o,
+                name,
+                why: "single-precision round mode other than nearest even",
+            });
         }
         let m0 = self.w.m0;
         let base = (m0 & 0xffff) as usize;
@@ -687,22 +741,27 @@ impl Exec<'_, '_, '_> {
                 (Some(a), Some(b), Some(c)) => (a, b, c),
                 _ => return Err(unsupported(o, i, "parameter outside the LDS allocation")),
             };
-            let s = f32::from_bits(self.w.vgpr[vsrc as usize][l]);
-            let d = f32::from_bits(self.w.vgpr[vdst as usize][l]);
+            let s = self.w.vgpr[vsrc as usize][l];
+            let d = self.w.vgpr[vdst as usize][l];
+            // "D = P10 * S + P0": rounding of the product is an open question; it is
+            // rounded here (MAD, not FMA), as v_mad_f32 is.
+            let mad = |p: f32, c: u32| -> u32 {
+                let pb = p.to_bits();
+                let prod = m.input(pb) * m.input(s);
+                m.output(m.input(prod.to_bits()) + m.input(c), &[pb, s, c])
+            };
             let r = match name {
-                // "D = P10 * S + P0": rounding of the product is an open question; it is
-                // rounded here (MAD, not FMA), as v_mad_f32 is.
-                "v_interp_p1_f32" => p10 * s + p0,
-                "v_interp_p2_f32" => p20 * s + d,
+                "v_interp_p1_f32" => mad(p10, p0.to_bits()),
+                "v_interp_p2_f32" => mad(p20, d),
                 "v_interp_mov_f32" => match vsrc {
-                    0 => p10,
-                    1 => p20,
-                    2 => p0,
+                    0 => p10.to_bits(),
+                    1 => p20.to_bits(),
+                    2 => p0.to_bits(),
                     _ => return Err(unsupported(o, i, "v_interp_mov selector 3")),
                 },
                 _ => return Err(unimplemented(o, i, "VINTRP opcode")),
             };
-            self.w.vgpr[vdst as usize][l] = r.to_bits();
+            self.w.vgpr[vdst as usize][l] = r;
         }
         Ok(())
     }

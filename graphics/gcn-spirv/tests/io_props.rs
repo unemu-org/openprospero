@@ -14,8 +14,8 @@ mod support;
 
 use opgpu_gcn::cfg::{Kind, Program};
 use opgpu_gcn::interp::{Wave, LANES};
-use opgpu_gcn_spirv::compile;
-use support::state_abi::{StateAbi, FAULTS, OUT_REC};
+use opgpu_gcn_spirv::compile_with;
+use support::state_abi::{StateAbi, OUT_REC};
 use support::Regions;
 
 const PROGRAMS: usize = 200;
@@ -127,7 +127,7 @@ fn exports_and_interpolation_agree() {
         let w0 = w.clone();
         let (wf, r) = support::run_interp(w, Regions::default(), &p);
         let mut abi = StateAbi::default();
-        let words = match (compile(&p, &mut abi), &r) {
+        let words = match (compile_with(&p, &mut abi, &support::options()), &r) {
             (Ok(w), _) => w,
             (Err(_), Err(_)) => {
                 refused += 1;
@@ -145,20 +145,14 @@ fn exports_and_interpolation_agree() {
             .run(&words, &[&inp, &lds], OUT_REC as usize * 64)
             .unwrap_or_else(|e| panic!("program {n}: {e}"));
         match &r {
-            Ok(o) => match support::compare(&out, &wf, o) {
+            Ok(o) => match support::compare(&out, &abi.spread, &wf, o, support::nan_mode()) {
                 Ok(()) => agree += 1,
                 Err(e) => bad.push(format!("program {n} {code:x?}: {e}")),
             },
-            Err(e) => {
-                let f = (0..LANES).any(|l| out[l * OUT_REC as usize + FAULTS as usize] != 0);
-                if f {
-                    faulted += 1;
-                } else {
-                    bad.push(format!(
-                        "program {n}: interpreter {e:?}, module did not fault"
-                    ));
-                }
-            }
+            Err(e) => match support::check_faults(&out, &p, &w0, &Regions::default()) {
+                Ok(_) => faulted += 1,
+                Err(f) => bad.push(format!("program {n}: interpreter {e:?}: {f}")),
+            },
         }
     }
     eprintln!(
@@ -232,11 +226,12 @@ fn interp_layout_from_figure_10_3() {
             "interpreter p1, lane {l}"
         );
     }
-    let words = compile(&p, &mut StateAbi::default()).unwrap();
+    let mut abi = StateAbi::default();
+    let words = compile_with(&p, &mut abi, &support::options()).unwrap();
     support::spirv_val("interp_layout", &words).unwrap();
     let (inp, lds) = support::inputs(&w0);
     let out = vk
         .run(&words, &[&inp, &lds], OUT_REC as usize * 64)
         .unwrap();
-    support::compare(&out, &wf, &o).unwrap();
+    support::compare(&out, &abi.spread, &wf, &o, support::nan_mode()).unwrap();
 }

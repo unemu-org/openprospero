@@ -124,43 +124,223 @@ fn norm(i: &Instruction) -> V {
     }
 }
 
-/// Which sources of `name` are floats, as a bit mask, and whether the result is a float.
-fn types(name: &str) -> (u8, bool) {
-    if let Some(rest) = name.strip_prefix("v_cvt_") {
-        let mut it = rest.split('_');
-        let d = it.next().unwrap_or("");
-        let s = rest.rsplit('_').next().unwrap_or("");
-        let fs = if s.starts_with('f') { 0b011 } else { 0 };
-        return match rest {
-            "pk_u8_f32" => (0b001, false),
-            "off_f32_i4" | "f32_ubyte0" | "f32_ubyte1" | "f32_ubyte2" | "f32_ubyte3" => (0, true),
-            _ => (
-                if d == "pkrtz" || d == "pknorm" {
-                    0b011
-                } else {
-                    fs & 1
-                },
-                d.starts_with('f'),
-            ),
-        };
-    }
-    if name.starts_with("v_cmp") {
-        if name.contains("class") {
-            return (0b001, false);
-        }
-        return (if name.ends_with("_f32") { 0b011 } else { 0 }, false);
-    }
-    match name {
-        "v_ldexp_f32" => (0b001, true),
-        "v_frexp_exp_i32_f32" => (0b001, false),
-        "v_frexp_mant_f32" => (0b001, true),
-        "v_cndmask_b32" => (0, false),
-        _ if name.ends_with("_f32") => (0b111, true),
-        _ => (0, false),
+/// The operand types of a VALU opcode: which sources are f32 (bit mask), which are f16,
+/// and whether the result is an f32 or an f16. VOP3 ABS/NEG apply to "floating-point
+/// inputs" and OMOD/CLAMP to "a floating-point result" (guide 6.2.1-6.2.2, page 6-3); the
+/// guide places them only for single precision, so on f16 operands they are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Types {
+    /// f32 sources (bit k: source k).
+    pub fsrc: u8,
+    /// f16 sources.
+    pub hsrc: u8,
+    /// An f32 result.
+    pub fdst: bool,
+    /// An f16 result (in the low half of the VGPR).
+    pub hdst: bool,
+}
+
+const fn ty(fsrc: u8, hsrc: u8, fdst: bool, hdst: bool) -> Types {
+    Types {
+        fsrc,
+        hsrc,
+        fdst,
+        hdst,
     }
 }
 
-/// Round modes other than nearest-even are not modelled.
+/// The operand types of `name`, or `None` for a name the table does not list (every VALU
+/// opcode the decoder knows is listed; `tests/vop_types.rs` checks it). Conversions are
+/// listed one by one (their names put the destination type first, but `flr`, `rpi`, `off`
+/// and `pk*` are not types).
+pub fn types(name: &str) -> Option<Types> {
+    const F: Types = ty(0b111, 0, true, false);
+    const I: Types = ty(0, 0, false, false);
+    if let Some(rest) = name.strip_prefix("v_cmp") {
+        return compare_types(rest);
+    }
+    Some(match name {
+        // f32 sources and result (VOP2, VOP3, VOP1; 12.7-12.11)
+        "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
+        | "v_min_f32" | "v_max_f32" | "v_min_legacy_f32" | "v_max_legacy_f32" | "v_mac_f32"
+        | "v_mac_legacy_f32" | "v_mad_f32" | "v_mad_legacy_f32" | "v_madak_f32" | "v_madmk_f32"
+        | "v_fma_f32" | "v_min3_f32" | "v_max3_f32" | "v_med3_f32" | "v_cubeid_f32"
+        | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" | "v_div_fixup_f32"
+        | "v_div_fmas_f32" | "v_div_scale_f32" | "v_ceil_f32" | "v_floor_f32" | "v_fract_f32"
+        | "v_rndne_f32" | "v_trunc_f32" | "v_exp_f32" | "v_exp_legacy_f32" | "v_log_f32"
+        | "v_log_clamp_f32" | "v_log_legacy_f32" | "v_rcp_f32" | "v_rcp_clamp_f32"
+        | "v_rcp_iflag_f32" | "v_rcp_legacy_f32" | "v_rsq_f32" | "v_rsq_clamp_f32"
+        | "v_rsq_legacy_f32" | "v_sqrt_f32" | "v_sin_f32" | "v_cos_f32" | "v_mullit_f32" => F,
+        "v_ldexp_f32" | "v_frexp_mant_f32" => ty(0b001, 0, true, false),
+        "v_frexp_exp_i32_f32" => ty(0b001, 0, false, false),
+        // conversions (12-77 to 12-87)
+        "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_off_f32_i4" | "v_cvt_f32_ubyte0"
+        | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => ty(0, 0, true, false),
+        "v_cvt_i32_f32"
+        | "v_cvt_u32_f32"
+        | "v_cvt_flr_i32_f32"
+        | "v_cvt_rpi_i32_f32"
+        | "v_cvt_pk_u8_f32"
+        | "v_cvt_pkaccum_u8_f32" => ty(0b001, 0, false, false),
+        "v_cvt_f16_f32" => ty(0b001, 0, false, true),
+        "v_cvt_f32_f16" => ty(0, 0b001, true, false),
+        "v_cvt_pkrtz_f16_f32" | "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
+            ty(0b011, 0, false, false)
+        }
+        // double precision: refused before the types matter (no f64 on the host; the
+        // interpreter does not implement them)
+        "v_add_f64"
+        | "v_mul_f64"
+        | "v_min_f64"
+        | "v_max_f64"
+        | "v_fma_f64"
+        | "v_ldexp_f64"
+        | "v_ceil_f64"
+        | "v_floor_f64"
+        | "v_fract_f64"
+        | "v_rndne_f64"
+        | "v_trunc_f64"
+        | "v_rcp_f64"
+        | "v_rcp_clamp_f64"
+        | "v_rsq_f64"
+        | "v_rsq_clamp_f64"
+        | "v_sqrt_f64"
+        | "v_div_fixup_f64"
+        | "v_div_fmas_f64"
+        | "v_div_scale_f64"
+        | "v_frexp_mant_f64"
+        | "v_frexp_exp_i32_f64"
+        | "v_trig_preop_f64"
+        | "v_cvt_f32_f64"
+        | "v_cvt_f64_f32"
+        | "v_cvt_f64_i32"
+        | "v_cvt_f64_u32"
+        | "v_cvt_i32_f64"
+        | "v_cvt_u32_f64" => I,
+        // integer and bit operations, moves, lane operations
+        "v_add_i32"
+        | "v_addc_u32"
+        | "v_sub_i32"
+        | "v_subb_u32"
+        | "v_subbrev_u32"
+        | "v_subrev_i32"
+        | "v_alignbit_b32"
+        | "v_alignbyte_b32"
+        | "v_and_b32"
+        | "v_or_b32"
+        | "v_xor_b32"
+        | "v_not_b32"
+        | "v_ashr_i32"
+        | "v_ashr_i64"
+        | "v_ashrrev_i32"
+        | "v_lshl_b32"
+        | "v_lshl_b64"
+        | "v_lshlrev_b32"
+        | "v_lshr_b32"
+        | "v_lshr_b64"
+        | "v_lshrrev_b32"
+        | "v_bcnt_u32_b32"
+        | "v_bfe_i32"
+        | "v_bfe_u32"
+        | "v_bfi_b32"
+        | "v_bfm_b32"
+        | "v_bfrev_b32"
+        | "v_cndmask_b32"
+        | "v_ffbh_i32"
+        | "v_ffbh_u32"
+        | "v_ffbl_b32"
+        | "v_lerp_u8"
+        | "v_mad_i32_i24"
+        | "v_mad_i64_i32"
+        | "v_mad_u32_u24"
+        | "v_mad_u64_u32"
+        | "v_max3_i32"
+        | "v_max3_u32"
+        | "v_max_i32"
+        | "v_max_u32"
+        | "v_min3_i32"
+        | "v_min3_u32"
+        | "v_min_i32"
+        | "v_min_u32"
+        | "v_med3_i32"
+        | "v_med3_u32"
+        | "v_mbcnt_hi_u32_b32"
+        | "v_mbcnt_lo_u32_b32"
+        | "v_mul_hi_i32"
+        | "v_mul_hi_i32_i24"
+        | "v_mul_hi_u32"
+        | "v_mul_hi_u32_u24"
+        | "v_mul_i32_i24"
+        | "v_mul_lo_i32"
+        | "v_mul_lo_u32"
+        | "v_mul_u32_u24"
+        | "v_sad_hi_u8"
+        | "v_sad_u16"
+        | "v_sad_u32"
+        | "v_sad_u8"
+        | "v_msad_u8"
+        | "v_mqsad_pk_u16_u8"
+        | "v_mqsad_u32_u8"
+        | "v_qsad_pk_u16_u8"
+        | "v_cvt_pk_u16_u32"
+        | "v_cvt_pk_i16_i32"
+        | "v_mov_b32"
+        | "v_movreld_b32"
+        | "v_movrels_b32"
+        | "v_movrelsd_b32"
+        | "v_readfirstlane_b32"
+        | "v_readlane_b32"
+        | "v_writelane_b32"
+        | "v_nop"
+        | "v_clrexcp" => I,
+        _ => return None,
+    })
+}
+
+/// The compares: `v_cmp{,x,s,sx}_{op}_{type}` (tables 12.1-12.3, page 12-111 ff.).
+fn compare_types(rest: &str) -> Option<Types> {
+    let rest = rest
+        .strip_prefix("sx_")
+        .or_else(|| rest.strip_prefix("s_"))
+        .or_else(|| rest.strip_prefix("x_"))
+        .or_else(|| rest.strip_prefix('_'))?;
+    let (op, t) = rest.rsplit_once('_')?;
+    const FOPS: &[&str] = &[
+        "f", "lt", "eq", "le", "gt", "lg", "ge", "o", "u", "nge", "nlg", "ngt", "nle", "neq",
+        "nlt", "tru",
+    ];
+    const IOPS: &[&str] = &["f", "lt", "eq", "le", "gt", "lg", "ge", "tru"];
+    match (op, t) {
+        ("class", "f32") => Some(ty(0b001, 0, false, false)),
+        ("class", "f64") => Some(ty(0, 0, false, false)),
+        (op, "f32") if FOPS.contains(&op) => Some(ty(0b011, 0, false, false)),
+        (op, "f64") if FOPS.contains(&op) => Some(ty(0, 0, false, false)),
+        (op, "i32" | "u32" | "i64" | "u64") if IOPS.contains(&op) => Some(ty(0, 0, false, false)),
+        _ => None,
+    }
+}
+
+/// The VOP3 modifier checks of `types`: the reason a form is refused, if it is.
+pub fn modifier_error(t: Types, abs: u8, neg: u8, clamp: bool, omod: u8) -> Option<&'static str> {
+    let m = abs | neg;
+    if m & t.hsrc != 0 {
+        return Some("VOP3 ABS/NEG on a half-precision source (the guide places them for f32)");
+    }
+    if m & !t.fsrc != 0 {
+        return Some("VOP3 modifier on an integer operand or result");
+    }
+    if (clamp || omod != 0) && t.hdst {
+        return Some("VOP3 OMOD/CLAMP on a half-precision result (the guide places them for f32)");
+    }
+    if (clamp || omod != 0) && !t.fdst {
+        return Some("VOP3 modifier on an integer operand or result");
+    }
+    None
+}
+
+/// Round modes other than nearest-even are not modelled. The guide defines them (MODE
+/// FP_ROUND, table 3.3, page 3-5) but not how each opcode rounds under them; refusing is
+/// the interpreter's choice, not guide behaviour (ASSUMED; F1).
 fn rne(m: &Mode, o: usize, i: &Instruction) -> Result<(), InterpError> {
     if m.round != 0 {
         return Err(InterpError::Mode {
@@ -190,7 +370,10 @@ impl Exec<'_, '_, '_> {
     /// A source of one lane, 32 bits.
     fn src(&self, o: usize, i: &Instruction, op: Operand, l: usize) -> Result<u32, InterpError> {
         match op {
-            Operand::Vgpr(n) => Ok(self.w.vgpr[n as usize][l]),
+            Operand::Vgpr(n) => {
+                self.vgpr_ok(o, i, n as usize)?;
+                Ok(self.w.vgpr[n as usize][l])
+            }
             _ => self.sread(o, i, op),
         }
     }
@@ -206,12 +389,9 @@ impl Exec<'_, '_, '_> {
     ) -> Result<u64, InterpError> {
         match op {
             Operand::Vgpr(n) => {
+                self.vgpr_ok(o, i, n as usize + 1)?;
                 let lo = self.w.vgpr[n as usize][l];
-                let hi = self
-                    .w
-                    .vgpr
-                    .get(n as usize + 1)
-                    .map_or(self.w.vgpr[0][l], |r| r[l]);
+                let hi = self.w.vgpr[n as usize + 1][l];
                 Ok(u64::from(lo) | u64::from(hi) << 32)
             }
             _ => self.sread64(o, i, op, lit),
@@ -230,6 +410,7 @@ impl Exec<'_, '_, '_> {
                 let Operand::Vgpr(n) = v.src[0] else {
                     return Err(unsupported(o, i, "v_readlane from a non-VGPR"));
                 };
+                self.vgpr_ok(o, i, n as usize)?;
                 let x = self.w.vgpr[n as usize][lane];
                 return self.swrite(o, i, v.dst, x);
             }
@@ -248,19 +429,25 @@ impl Exec<'_, '_, '_> {
                 let Operand::Vgpr(n) = v.dst else {
                     return Err(unsupported(o, i, "v_writelane to a non-VGPR"));
                 };
+                self.vgpr_ok(o, i, n as usize)?;
                 self.w.vgpr[n as usize][lane] = x;
                 return Ok(());
             }
             "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" => return self.vmovrel(o, i, &v),
             _ => {}
         }
-        let (fsrc, fdst) = types(name);
-        if v.vop3 && ((v.abs | v.neg) & !fsrc != 0 || !fdst && (v.clamp || v.omod != 0)) {
-            return Err(unsupported(
+        let Some(t) = types(name) else {
+            return Err(unimplemented(
                 o,
                 i,
-                "VOP3 modifier on an integer operand or result",
+                "VALU opcode without an operand-type entry",
             ));
+        };
+        let (fsrc, fdst) = (t.fsrc, t.fdst);
+        if v.vop3 {
+            if let Some(why) = modifier_error(t, v.abs, v.neg, v.clamp, v.omod) {
+                return Err(unsupported(o, i, why));
+            }
         }
         let m = Mode::of(self.w.mode);
         let compare = name.starts_with("v_cmp");
@@ -306,9 +493,8 @@ impl Exec<'_, '_, '_> {
                     }
                     self.vwrite(o, i, v.dst, l, x as u32)?;
                     if let Operand::Vgpr(n) = v.dst {
-                        if let Some(r) = self.w.vgpr.get_mut(n as usize + 1) {
-                            r[l] = (x >> 32) as u32;
-                        }
+                        self.vgpr_ok(o, i, n as usize + 1)?;
+                        self.w.vgpr[n as usize + 1][l] = (x >> 32) as u32;
                     }
                 }
             }
@@ -317,7 +503,9 @@ impl Exec<'_, '_, '_> {
             // VCC[n] = EXEC[n] & test (guide 3.9): the whole mask is written.
             let dst = v.dst;
             self.swrite64(o, i, dst, bits)?;
-            if name.starts_with("v_cmpx") {
+            // v_cmpx_* and the signalling v_cmpsx_* write EXEC too, and still VCC or the SGPR
+            // pair (guide 6.2.2, page 6-3; table 12.1, page 12-111).
+            if name.starts_with("v_cmpx") || name.starts_with("v_cmpsx") {
                 self.w.exec = bits;
             }
         } else if let Some(s) = v.sdst {
@@ -338,6 +526,7 @@ impl Exec<'_, '_, '_> {
     ) -> Result<(), InterpError> {
         match d {
             Operand::Vgpr(n) => {
+                self.vgpr_ok(o, i, n as usize)?;
                 self.w.vgpr[n as usize][l] = x;
                 Ok(())
             }
@@ -352,18 +541,29 @@ impl Exec<'_, '_, '_> {
             return Err(unsupported(o, i, "v_movrel with a non-VGPR operand"));
         };
         let m0 = self.w.m0 as usize;
+        // The register named directly must be in the allocation.
+        match v.name {
+            "v_movrels_b32" => self.vgpr_ok(o, i, d as usize)?,
+            "v_movreld_b32" => self.vgpr_ok(o, i, s as usize)?,
+            _ => {}
+        }
         let (s, d) = match v.name {
             "v_movrels_b32" => (s as usize + m0, d as usize),
             "v_movreld_b32" => (s as usize, d as usize + m0),
             _ => (s as usize + m0, d as usize + m0),
         };
+        let size = self.w.vgprs.min(self.w.vgpr.len());
         for l in 0..LANES {
             if self.w.exec >> l & 1 == 0 {
                 continue;
             }
-            let x = self.w.vgpr.get(s).map_or(self.w.vgpr[0][l], |r| r[l]);
-            if let Some(r) = self.w.vgpr.get_mut(d) {
-                r[l] = x;
+            let x = if s < size {
+                self.w.vgpr[s][l]
+            } else {
+                self.w.vgpr[0][l]
+            };
+            if d < size {
+                self.w.vgpr[d][l] = x;
             }
         }
         Ok(())
@@ -578,11 +778,10 @@ impl Exec<'_, '_, '_> {
                         "v_div_fmas_f32 with VCC set (scale not in the guide)",
                     ));
                 }
-                // RDNA2 guide: "Input denormals are not flushed".
-                Out::D(m.output(
-                    f32::from_bits(x).mul_add(f32::from_bits(y), f32::from_bits(z)),
-                    &a,
-                ))
+                // The Sea Islands guide (12-121) says nothing about denormals here; the
+                // inputs follow MODE as for v_fma_f32 (ASSUMED; the RDNA2 guide's "input
+                // denormals are not flushed" is for another generation).
+                out(f(0).mul_add(f(1), f(2)))
             }
             // ---- float, one source (12.8)
             "v_fract_f32" => out1(f(0) - f(0).floor()),
@@ -626,7 +825,9 @@ impl Exec<'_, '_, '_> {
                 out1(f(0).sqrt())
             }
             // "Input must be normalized from radians by dividing by 2*PI. Valid input domain
-            // [-256, +256] ... Out of range input results in float 0" (cos: 1).
+            // [-256, +256] ... Out of range input results in float 0" (V_SIN_F32, 12-107;
+            // V_COS_F32, 12-77: "results in float 1"). "Float 0" is read as +0 whatever
+            // the operand's sign (ASSUMED: the guide names no sign).
             "v_sin_f32" | "v_cos_f32" => {
                 let t = f(0);
                 if fp::is_nan(t.to_bits()) {
@@ -634,7 +835,13 @@ impl Exec<'_, '_, '_> {
                 } else if t.abs() > 256.0 {
                     Out::D(if name == "v_sin_f32" { 0 } else { 0x3f80_0000 })
                 } else {
-                    let rad = f64::from(t) * std::f64::consts::TAU;
+                    // Inside the domain the input is in revolutions: reduce them exactly
+                    // first (t - round(t) is exact for |t| <= 256), keeping the sign of t at
+                    // a whole number of turns, so that sin(k) for an integer k in the
+                    // domain is a zero of k's sign (ASSUMED: the guide gives no precision).
+                    let u = t - t.round_ties_even();
+                    let u = if u == 0.0 { 0.0f32.copysign(t) } else { u };
+                    let rad = f64::from(u) * std::f64::consts::TAU;
                     out1(if name == "v_sin_f32" {
                         rad.sin()
                     } else {
@@ -866,6 +1073,8 @@ impl Exec<'_, '_, '_> {
             "v_alignbyte_b32" => {
                 Out::D(((u64::from(x) << 32 | u64::from(y)) >> (8 * (z & 3))) as u32)
             }
+            // "D.u = ((S0.u[31:24] + S1.u[31:24] + S2.u[24]) >> 1) << 24 + ...": bit 0 of
+            // each byte of S2 rounds (guide 12-123).
             "v_lerp_u8" => {
                 let mut r = 0u32;
                 for b in 0..4 {
@@ -886,7 +1095,11 @@ impl Exec<'_, '_, '_> {
                 })
             }
             "v_sad_u16" => {
-                Out::D((x & 0xffff).abs_diff(y & 0xffff) + (x >> 16).abs_diff(y >> 16) + z)
+                // The sum wraps (an accumulator near 2^32 is a legal operand).
+                Out::D(
+                    ((x & 0xffff).abs_diff(y & 0xffff) + (x >> 16).abs_diff(y >> 16))
+                        .wrapping_add(z),
+                )
             }
             "v_sad_u32" => Out::D(x.abs_diff(y).wrapping_add(z)),
             _ => return Err(unimplemented(o, i, "VALU opcode")),
