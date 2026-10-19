@@ -1,20 +1,36 @@
-# Orbis (PS4 11.00) system calls implemented by sys/compat/orbis (chapter 11).
+# Orbis (PS4 11.00) system calls (chapter 11): one record for every number S06
+# classifies as freebsd, adapter or sony (docs/research/s06-syscalls-orbis.md,
+# docs/research/m1-syscall-table.md).
 #
 # `fact` points into orbdata at the commit in contracts/orbdata.lock: the
 # libkernel syscall stub (ATL-88, measured/ps4/libkernel/kernel.json) at that
-# address issues this number. tools/contracts checks that it does. The comment
-# after a fact names the export that reaches the stub, if one does. `name` is
-# a convention, not a fact. `class`: freebsd = FreeBSD's number, arguments and
-# implementation (NOPROTO in syscalls.master, prototype from FreeBSD at the pin
-# in tools/pins; `freebsd` names its entry when the name differs); adapter =
-# FreeBSD's number, personality code checks or converts before kern_*; sony =
-# Sony's own call. `proto` (adapter, sony) is the prototype syscalls.master
-# gets, a convention of ours: one line, `<type> <name>(<params>);`, which the
-# generator writes one parameter per line. `status` is the only field OpenProspero
-# maintains: missing | partial | implemented. syscalls.master is generated
-# from this file (tools/contracts/contracts.py gen); do not edit it.
+# address issues this number, or, for a number without a stub, the libkernel
+# export (core.json, by NID) reaches exactly this one number. tools/contracts
+# checks that it does, for every record. The comment after a fact names the
+# export that reaches the stub, if one does. `name` is a convention, not a
+# fact. `class`: freebsd = FreeBSD's number, arguments and implementation
+# (NOPROTO in syscalls.master, prototype from FreeBSD at the pin in
+# tools/pins; `freebsd` names its entry when the name differs; a COMPATn entry
+# becomes COMPATn|NOPROTO; `requires_module` names the FreeBSD module of a
+# NOSTD entry); adapter = FreeBSD's number, personality code checks or
+# converts before kern_*; sony = Sony's own call. `proto` (adapter, sony) is
+# the prototype syscalls.master gets, a convention of ours: one line,
+# `<type> <name>(<params>);`, which the generator writes one parameter per
+# line. `status` is the only field OpenProspero maintains: missing | partial |
+# implemented. Only partial and implemented records are live in the table and
+# need `test` (and `proto` for adapter and sony); a missing record stays
+# UNIMPL like a number without a record. `test` is a file under tests/,
+# optionally with `#<check name>`: the check that must pass for the record in
+# tests/orbis/run.py. The name is the plain string literal in the check-name
+# position (the last argument of check() in an image, the first of r.check() in
+# run.py); a name built by a macro or an f-string cannot be an anchor. syscalls.master is generated from this file
+# (tools/contracts/contracts.py gen); do not edit it.
 #
-# Every number not listed returns ENOSYS with a log line and orbis:::nosys.
+# Every number without a live record returns ENOSYS with a log line and
+# orbis:::nosys.
+
+# Numbers S06 left undecided (E1/E2): no record until a spike decides them.
+undecided = [417, 421, 422, 423, 454]
 
 [[syscall]]
 nr = 1
@@ -26,6 +42,20 @@ status = "implemented"
 test = "tests/orbis/images/syscalls.c"
 
 [[syscall]]
+nr = 2
+name = "fork"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a10]"   # stub @0x2a10 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 3
+name = "read"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x27d0]"   # stub @0x27d0 (export DRuBt2pvICk)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
 nr = 4
 name = "write"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2910]"   # _write @0x2910: nr 4, kernel_arity 3, corroborated by write (FN4gaPmuFV8)
@@ -34,12 +64,334 @@ status = "implemented"
 test = "tests/orbis/images/syscalls.c"
 
 [[syscall]]
+nr = 5
+name = "open"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2750]"   # stub @0x2750 (export 6c3rCVE-fTU)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
 nr = 6
 name = "close"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x26b0]"   # stub 0x26b0 (export NNtFaKJbPt0); the export close (bY-PO6JhzhQ, 0xd950) reaches it; sceKernelDeleteEqueue (0x1ac90) calls it after namedobj_delete (READ, S03)
 class = "freebsd"
 status = "implemented"
 test = "tests/orbis/images/events.c"
+
+[[syscall]]
+nr = 7
+name = "wait4"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x28f0]"   # stub @0x28f0 (export RFlsu7nfopM)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 9
+name = "link"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Pd7KtJ1gybk"   # no stub; export Pd7KtJ1gybk reaches only syscall 9
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 10
+name = "unlink"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x690]"   # stub @0x690 (export VAzswvTOCzI)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 12
+name = "chdir"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x6b0]"   # stub @0x6b0 (export 6mMQ1MSPW-Q)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 13
+name = "fchdir"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.gnyVA6Tj-ak"   # no stub; export gnyVA6Tj-ak reaches only syscall 13
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 15
+name = "chmod"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x6d0]"   # stub @0x6d0 (export z0dtnPxYgtg)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 16
+name = "chown"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.+2HAuc7yVbc"   # no stub; export +2HAuc7yVbc reaches only syscall 16
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 20
+name = "getpid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x6f0]"   # stub @0x6f0 (export HoLVWNanBBc)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 21
+name = "mount"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.dmfMGDoshB4"   # no stub; export dmfMGDoshB4 reaches only syscall 21
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 22
+name = "unmount"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.tpThrBsInto"   # no stub; export tpThrBsInto reaches only syscall 22
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 23
+name = "setuid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x710]"   # stub @0x710 (export JVmUZwK-HJU)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 24
+name = "getuid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x730]"   # stub @0x730 (export kg4x8Prhfxw)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 25
+name = "geteuid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x750]"   # stub @0x750 (export tvpHe5kBO4E)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 26
+name = "ptrace"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.ZtQi1QZANgc"   # no stub; export ZtQi1QZANgc reaches only syscall 26
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 27
+name = "recvmsg"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2830]"   # stub @0x2830 (export PcKApW9kVoQ)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 28
+name = "sendmsg"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2870]"   # stub @0x2870 (export +L22kkFiXok)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 29
+name = "recvfrom"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2810]"   # stub @0x2810 (export gPcQ3OrFBUA)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 30
+name = "accept"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2670]"   # stub @0x2670 (export B+zfF7bMswI)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 31
+name = "getpeername"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x770]"   # stub @0x770 (export TXFFFiNldU8, rTNM7adVYog)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 32
+name = "getsockname"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x790]"   # stub @0x790 (export 6Gwl39KKUEI, RenI1lL1WFk)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 33
+name = "access"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x7b0]"   # stub @0x7b0 (export 8vE6Z6VEYyk)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 34
+name = "chflags"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x7d0]"   # stub @0x7d0 (export ixrw0h2tWuI)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 35
+name = "fchflags"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x7f0]"   # stub @0x7f0 (export UJrQCyYpyic)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 36
+name = "sync"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x810]"   # stub @0x810 (export Y2OqwJQ3lr8)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 37
+name = "kill"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x830]"   # stub @0x830 (export W0xkN0+ZkCE)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 39
+name = "getppid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x870]"   # stub @0x870 (export e6ovBo9ZvJc)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 41
+name = "dup"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x8b0]"   # stub @0x8b0 (export iiQjzvfWDq0)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 42
+name = "pipe"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x5f0]"   # stub @0x5f0 (export -Jp7F+pXxNg)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 43
+name = "getegid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x8d0]"   # stub @0x8d0 (export 72rYuYoDTWk)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 44
+name = "profil"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x8f0]"   # stub @0x8f0 (export CpF21FIEKVQ)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 45
+name = "ktrace"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3IO4pYlBzGU"   # no stub; export 3IO4pYlBzGU reaches only syscall 45
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 47
+name = "getgid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x910]"   # stub @0x910 (export AfuS23bX6kg)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 49
+name = "getlogin"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x28d0]"   # stub @0x28d0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 50
+name = "setlogin"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x640]"   # stub @0x640 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 53
+name = "sigaltstack"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x950]"   # stub @0x950 (export sHziAegVp74)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 54
+name = "ioctl"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x970]"   # stub @0x970 (export PfccT7qURYE, wW+k21cmbwQ)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 55
+name = "reboot"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x620]"   # stub @0x620 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 56
+name = "revoke"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x990]"   # stub @0x990 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 57
+name = "symlink"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.waIF+5fE5HQ"   # no stub; export waIF+5fE5HQ reaches only syscall 57
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 58
+name = "readlink"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.pd02UI9TbOA"   # no stub; export pd02UI9TbOA reaches only syscall 58
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 59
+name = "execve"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x9b0]"   # stub @0x9b0 (export -3nj+K1elI0, kdguLiAheLI)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 60
+name = "umask"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Rb6ziJKvCCQ"   # no stub; export Rb6ziJKvCCQ reaches only syscall 60
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 61
+name = "chroot"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.AKknh8Cx-V8"   # no stub; export AKknh8Cx-V8 reaches only syscall 61
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 65
+name = "msync"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2710]"   # stub @0x2710 (no export)
+class = "adapter"
+status = "missing"
+
+[[syscall]]
+nr = 66
+name = "vfork"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.9jJTRrWCWK0"   # no stub; export 9jJTRrWCWK0 reaches only syscall 66
+class = "freebsd"
+status = "missing"
 
 [[syscall]]
 nr = 73
@@ -64,6 +416,795 @@ status = "implemented"
 test = "tests/orbis/images/syscalls.c"
 
 [[syscall]]
+nr = 75
+name = "madvise"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa30]"   # stub @0xa30 (export Jahsnh4KKkg)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 78
+name = "mincore"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa50]"   # stub @0xa50 (export +hFjyohmOU0)
+class = "adapter"
+status = "missing"
+
+[[syscall]]
+nr = 79
+name = "getgroups"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa70]"   # stub @0xa70 (export 3yjZbSvan2g)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 80
+name = "setgroups"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa90]"   # stub @0xa90 (export M8VZ3iIlmyg)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 82
+name = "setpgid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.8fryvN6BDtY"   # no stub; export 8fryvN6BDtY reaches only syscall 82
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 83
+name = "setitimer"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xab0]"   # stub @0xab0 (export hPWDGx8ioXQ)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 85
+name = "swapon"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Q-AesC937KM"   # no stub; export Q-AesC937KM reaches only syscall 85
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 86
+name = "getitimer"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xad0]"   # stub @0xad0 (export J1H1QRCJf2Q)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 89
+name = "getdtablesize"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xaf0]"   # stub @0xaf0 (export sZuwaDPATKs)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 90
+name = "dup2"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb10]"   # stub @0xb10 (export W8f1adVl+48, wdUufa9g-D8)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 92
+name = "fcntl"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb30]"   # stub @0xb30 (export 8nY19bKoiZk, t0fXUzq61Z4)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 93
+name = "select"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2850]"   # stub @0x2850 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 95
+name = "fsync"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x26f0]"   # stub @0x26f0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 96
+name = "setpriority"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb50]"   # stub @0xb50 (export TUC9xC1YQjs)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 97
+name = "socket"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb70]"   # stub @0xb70 (export TU-d9PfIHPM)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 98
+name = "connect"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x26d0]"   # stub @0x26d0 (export KFDGyLj80MY)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 99
+name = "netcontrol"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb90]"   # stub @0xb90 (export zsTvhCDrOjQ)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 100
+name = "getpriority"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xbb0]"   # stub @0xbb0 (export miQ1wVwSexE)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 101
+name = "netabort"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xbd0]"   # stub @0xbd0 (export UTR6wAkajxk)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 102
+name = "netgetsockinfo"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xbf0]"   # stub @0xbf0 (export Wx2+2t1mX1E)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 104
+name = "bind"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc10]"   # stub @0xc10 (export 4boImm4wxu0, KuOmgKoqCdY)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 105
+name = "setsockopt"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc30]"   # stub @0xc30 (export a4KKvF-ME4M, fFxGkxF2bVo)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 106
+name = "listen"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc50]"   # stub @0xc50 (export 6EYF3tXjXbU, pxnCmagrtao)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 113
+name = "socketex"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc70]"   # stub @0xc70 (export pG70GT5yRo4)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 114
+name = "socketclose"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc90]"   # stub @0xc90 (export t+rTx5NW+qU)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 116
+name = "gettimeofday"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xcb0]"   # stub @0xcb0 (export n88vx3C5nW8)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 117
+name = "getrusage"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xcd0]"   # stub @0xcd0 (export hHlZQUnlxSM)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 118
+name = "getsockopt"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xcf0]"   # stub @0xcf0 (export 6O8EwYOgH9Y, cL2QUlo9Vnk)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 120
+name = "readv"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x27f0]"   # stub @0x27f0 (export +WRlkKjZvag)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 121
+name = "writev"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2930]"   # stub @0x2930 (export YSHRBRLn2pI)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 122
+name = "settimeofday"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd10]"   # stub @0xd10 (export VdXIDAbJ3tQ)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 123
+name = "fchown"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.ruyD9QkP8dI"   # no stub; export ruyD9QkP8dI reaches only syscall 123
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 124
+name = "fchmod"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd30]"   # stub @0xd30 (export n01yNbQO5W4)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 125
+name = "netgetiflist"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd50]"   # stub @0xd50 (export X86Q0qQJ1m0)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 126
+name = "setreuid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd70]"   # stub @0xd70 (export 6w8tPp+Yk6E)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 127
+name = "setregid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd90]"   # stub @0xd90 (export ROILLZdYZPc)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 128
+name = "rename"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xdb0]"   # stub @0xdb0 (export NN01qLRhiqU)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 131
+name = "flock"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xdd0]"   # stub @0xdd0 (export 9eMlfusH4sU)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 133
+name = "sendto"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2890]"   # stub @0x2890 (export lvDhwhUC05E)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 134
+name = "shutdown"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xdf0]"   # stub @0xdf0 (export TUuiYS2kE8s)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 135
+name = "socketpair"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xe10]"   # stub @0xe10 (export MZb0GKT3mo8)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 136
+name = "mkdir"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xe30]"   # stub @0xe30 (export JGMio+21L4c)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 137
+name = "rmdir"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xe50]"   # stub @0xe50 (export c7ZnT7V1B98)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 138
+name = "utimes"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xe70]"   # stub @0xe70 (export GDuV00CHrUg)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 140
+name = "adjtime"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xe90]"   # stub @0xe90 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 141
+name = "kqueueex"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xeb0]"   # stub @0xeb0 (export 2M+dFM8Wmq4)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 147
+name = "setsid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf10]"   # stub @0xf10 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 165
+name = "sysarch"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf70]"   # sysarch @0xf70: nr 165, kernel_arity 2; amd64_set_fsbase (3SVaehJvYFk) also reaches 165
+class = "freebsd"
+status = "implemented"
+test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 182
+name = "setegid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf90]"   # stub @0xf90 (export 4oKwKmeOKjM)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 183
+name = "seteuid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xfb0]"   # stub @0xfb0 (export HTxb6gmexa0)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 188
+name = "stat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x850]"   # stub @0x850 (export E6ao34wPw+U)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 189
+name = "fstat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x9d0]"   # stub @0x9d0 (export A0O5kF5x4LQ, mqQMh1zPPT8)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 190
+name = "lstat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x890]"   # stub @0x890 (export DRGXpDDh8Ng)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 191
+name = "pathconf"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xfd0]"   # stub @0xfd0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 192
+name = "fpathconf"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xff0]"   # stub @0xff0 (export cZq1zIzFN7s)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 194
+name = "getrlimit"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xed0]"   # stub @0xed0 (export Wh7HbV7JFqc)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 195
+name = "setrlimit"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xef0]"   # stub @0xef0 (export 4X0QwvuCfjc)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 196
+name = "getdirentries"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf30]"   # stub @0xf30 (export f09KvIPy-QY, sfKygSjIbI8)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 202
+name = "__sysctl"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1010]"   # stub 0x1010 (not exported, the sysctl wrapper); READ (S07): libkernel getpagesize 0xfbd0 calls the sysctl wrapper 0x111f0 (202) with {CTL_HW, HW_PAGESIZE}; console printed 16384 (orbis-porting-kit klog)
+class = "adapter"   # hw.pagesize reads 16384; everything else is FreeBSD's sysctl
+overrides_freebsd = true
+override_reason = "adapter over FreeBSD's __sysctl: Sony names and hw.pagesize (S05, S07)"
+proto = "int orbis_sysctl(_In_reads_(namelen) const int *name, u_int namelen, _Out_writes_bytes_opt_(*oldlenp) void *old, _Inout_opt_ size_t *oldlenp, _In_reads_bytes_opt_(newlen) const void *new, size_t newlen);"
+status = "partial"  # hw.pagesizes still lists the kernel's 4 KiB
+test = "tests/orbis/images/pages.c"
+
+[[syscall]]
+nr = 203
+name = "mlock"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1030]"   # stub @0x1030 (export mTBZfEal2Bw)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 204
+name = "munlock"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1050]"   # stub @0x1050 (export OG4RsDwLguo)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 206
+name = "futimes"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1070]"   # stub @0x1070 (export +0EDo7YzcoU)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 209
+name = "poll"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2790]"   # stub @0x2790 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 232
+name = "clock_gettime"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1090]"   # stub @0x1090 (export lLMT9vJAck0)
+class = "adapter"
+status = "missing"
+
+[[syscall]]
+nr = 233
+name = "clock_settime"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x10b0]"   # stub @0x10b0 (export d7nUj1LOdDU)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 234
+name = "clock_getres"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x10d0]"   # stub @0x10d0 (export smIj7eqzZE8)
+class = "adapter"
+status = "missing"
+
+[[syscall]]
+nr = 235
+name = "ktimer_create"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x10f0]"   # stub @0x10f0 (export SFjw4+HOVOQ)
+class = "adapter"
+status = "missing"
+
+[[syscall]]
+nr = 236
+name = "ktimer_delete"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1110]"   # stub @0x1110 (export Uyss1eAFtWo)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 237
+name = "ktimer_settime"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1130]"   # stub @0x1130 (export ZWNwgNgglzA)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 238
+name = "ktimer_gettime"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1150]"   # stub @0x1150 (export mZlElqorITk)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 239
+name = "ktimer_getoverrun"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1170]"   # stub @0x1170 (export tj-nUlJCp-8)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 240
+name = "nanosleep"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2730]"   # stub @0x2730 (export NhpspxdjEKU)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 251
+name = "rfork"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.bSDxEpGzmUE"   # no stub; export bSDxEpGzmUE reaches only syscall 251
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 253
+name = "issetugid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1190]"   # stub @0x1190 (export AxUhC3zNrhk)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 254
+name = "lchown"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.WsAtWvLkO7Q"   # no stub; export WsAtWvLkO7Q reaches only syscall 254
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 255
+name = "aio_read"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.kaLFzWxqkFY"   # no stub; export kaLFzWxqkFY reaches only syscall 255
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 256
+name = "aio_write"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.IiofFKEgSew"   # no stub; export IiofFKEgSew reaches only syscall 256
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 272
+name = "getdents"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x11b0]"   # stub @0x11b0 (export 2G6i6hMIUUY)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 274
+name = "lchmod"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.wVo8f0DV38E"   # no stub; export wVo8f0DV38E reaches only syscall 274
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 276
+name = "lutimes"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.PmZfv0lup1c"   # no stub; export PmZfv0lup1c reaches only syscall 276
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 289
+name = "preadv"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x11d0]"   # stub @0x11d0 (export ZaRzaapAZwM)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 290
+name = "pwritev"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x11f0]"   # stub @0x11f0 (export FCcmRZhWtOk)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 304
+name = "kldload"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.wxmwEoR8Uuw"   # no stub; export wxmwEoR8Uuw reaches only syscall 304
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 305
+name = "kldunload"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.WBl4xQV+Nnk"   # no stub; export WBl4xQV+Nnk reaches only syscall 305
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 306
+name = "kldfind"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.VOOKKun85lw"   # no stub; export VOOKKun85lw reaches only syscall 306
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 307
+name = "kldnext"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.POwLLYzZufU"   # no stub; export POwLLYzZufU reaches only syscall 307
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 308
+name = "kldstat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.tvdntvBP5GM"   # no stub; export tvdntvBP5GM reaches only syscall 308
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 309
+name = "kldfirstmod"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.qJzB+g1dUq4"   # no stub; export qJzB+g1dUq4 reaches only syscall 309
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 310
+name = "getsid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1210]"   # stub @0x1210 (export gokWod7GAH4)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 314
+name = "aio_return"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.OZOh7OPG41I"   # no stub; export OZOh7OPG41I reaches only syscall 314
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 315
+name = "aio_suspend"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2690]"   # stub @0x2690 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 316
+name = "aio_cancel"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.phnjLKz4njM"   # no stub; export phnjLKz4njM reaches only syscall 316
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 317
+name = "aio_error"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.YD9sqo0Q620"   # no stub; export YD9sqo0Q620 reaches only syscall 317
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 324
+name = "mlockall"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1230]"   # stub @0x1230 (export x7g7Ebeo8-U)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 325
+name = "munlockall"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1250]"   # stub @0x1250 (export NpLBpgVV7PU)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 326
+name = "__getcwd"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Qsxbb+aty0U"   # no stub; export Qsxbb+aty0U reaches only syscall 326
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 327
+name = "sched_setparam"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1270]"   # stub @0x1270 (export yawdym+zDvw)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 328
+name = "sched_getparam"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1290]"   # stub @0x1290 (export O6gKl8uvGyE)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 329
+name = "sched_setscheduler"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x12b0]"   # stub @0x12b0 (export puT82CSQzDE)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 330
+name = "sched_getscheduler"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x12d0]"   # stub @0x12d0 (export SD7oNCIQWvE)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 331
+name = "sched_yield"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x12f0]"   # stub @0x12f0 (export 6XG4B33N09g)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 332
+name = "sched_get_priority_max"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1310]"   # stub @0x1310 (export CBNtXOoef-E)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 333
+name = "sched_get_priority_min"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1330]"   # stub @0x1330 (export m0iS6jNsXds)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 334
+name = "sched_rr_get_interval"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1350]"   # stub @0x1350 (export PrsRaaSO-X0)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 335
+name = "utrace"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.O-ZI7tPijow"   # no stub; export O-ZI7tPijow reaches only syscall 335
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 337
+name = "kldsym"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.40NtJm4om0A"   # no stub; export 40NtJm4om0A reaches only syscall 337
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 340
+name = "sigprocmask"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a70]"   # stub @0x2a70 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 341
+name = "sigsuspend"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a90]"   # stub @0x2a90 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 343
+name = "sigpending"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x930]"   # stub @0x930 (export hpoDTzy9Yy0)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 345
+name = "sigtimedwait"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2ab0]"   # stub @0x2ab0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 346
+name = "sigwaitinfo"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2ad0]"   # stub @0x2ad0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 359
+name = "aio_waitcomplete"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.kT7ArRAAzRA"   # no stub; export kT7ArRAAzRA reaches only syscall 359
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
 nr = 362
 name = "kqueue"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1390]"   # kqueue @0x1390: nr 362, kernel_arity 0; sceKernelCreateEqueue (D0OdFMjp46I) reaches 362 then 557
@@ -81,6 +1222,323 @@ status = "partial"  # gc/dce do not raise events yet (debug.sce_event_post stand
 test = "tests/orbis/images/events.c"
 
 [[syscall]]
+nr = 378
+name = "nmount"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3YnXspQNyw8"   # no stub; export 3YnXspQNyw8 reaches only syscall 378
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 379
+name = "mtypeprotect"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x13d0]"   # stub @0x13d0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 390
+name = "kenv"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.t5Buq8foIvg"   # no stub; export t5Buq8foIvg reaches only syscall 390
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 391
+name = "lchflags"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.DPd5RrM+-+A"   # no stub; export DPd5RrM+-+A reaches only syscall 391
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 392
+name = "uuidgen"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x13f0]"   # stub @0x13f0 (export PlmVIwQdarI)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 393
+name = "sendfile"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1370]"   # stub @0x1370 (export YA0r4LCkfeY)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 395
+name = "getfsstat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.EARPL-r8jf0"   # no stub; export EARPL-r8jf0 reaches only syscall 395
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 396
+name = "statfs"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.ngZnQWyUvGI"   # no stub; export ngZnQWyUvGI reaches only syscall 396
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 397
+name = "fstatfs"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf50]"   # stub @0xf50 (export 17Mfe1B3X6U)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 400
+name = "ksem_close"
+requires_module = "sem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1410]"   # stub @0x1410 (export pv9M2jHJ6iw)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 401
+name = "ksem_post"
+requires_module = "sem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1430]"   # stub @0x1430 (export s8gWJrY1W-k)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 402
+name = "ksem_wait"
+requires_module = "sem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1450]"   # stub @0x1450 (export rQvMIxmFD6A)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 403
+name = "ksem_trywait"
+requires_module = "sem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1470]"   # stub @0x1470 (export gVaofuRvLdU)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 404
+name = "ksem_init"
+requires_module = "sem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1490]"   # stub @0x1490 (export TEwqtzAmezo)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 405
+name = "ksem_open"
+requires_module = "sem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x14b0]"   # stub @0x14b0 (export k5QQrJEpRYY)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 406
+name = "ksem_unlink"
+requires_module = "sem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x14d0]"   # stub @0x14d0 (export tvkQRDe6hNo)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 407
+name = "ksem_getvalue"
+requires_module = "sem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x14f0]"   # stub @0x14f0 (export rOT0UMvtCCA)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 408
+name = "ksem_destroy"
+requires_module = "sem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1510]"   # stub @0x1510 (export asSKL30+heA)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 416
+name = "sigaction"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a50]"   # stub @0x2a50 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 429
+name = "sigwait"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1530]"   # stub @0x1530 (export mrbHXqK8wkg)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 430
+name = "thr_create"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1550]"   # stub @0x1550 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 431
+name = "thr_exit"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1570]"   # stub @0x1570 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 432
+name = "thr_self"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1590]"   # stub @0x1590 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 433
+name = "thr_kill"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x15b0]"   # stub @0x15b0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 434
+name = "_umtx_lock"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x15d0]"   # stub @0x15d0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 435
+name = "_umtx_unlock"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x15f0]"   # stub @0x15f0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 441
+name = "ksem_timedwait"
+requires_module = "sem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1610]"   # stub @0x1610 (export vE+WlomLSh4)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 442
+name = "thr_suspend"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1630]"   # stub @0x1630 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 443
+name = "thr_wake"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1650]"   # stub @0x1650 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 444
+name = "kldunloadf"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1670]"   # stub @0x1670 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 455
+name = "thr_new"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16b0]"   # stub @0x16b0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 456
+name = "sigqueue"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16d0]"   # stub @0x16d0 (export TJG6tf+yJlY)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 457
+name = "kmq_open"
+requires_module = "mqueuefs"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3VpUbHUfQLM"   # no stub; export 3VpUbHUfQLM reaches only syscall 457
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 458
+name = "kmq_setattr"
+requires_module = "mqueuefs"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.adCOiUc2758"   # no stub; export adCOiUc2758 reaches only syscall 458
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 459
+name = "kmq_timedreceive"
+requires_module = "mqueuefs"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.AUbtwPEbmXo"   # no stub; export AUbtwPEbmXo reaches only syscall 459
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 460
+name = "kmq_timedsend"
+requires_module = "mqueuefs"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.IMb6dZxKqrY"   # no stub; export IMb6dZxKqrY reaches only syscall 460
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 461
+name = "kmq_notify"
+requires_module = "mqueuefs"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.wl-GeZ-8gGQ"   # no stub; export wl-GeZ-8gGQ reaches only syscall 461
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 462
+name = "kmq_unlink"
+requires_module = "mqueuefs"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.NTkdvODRVXA"   # no stub; export NTkdvODRVXA reaches only syscall 462
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 464
+name = "thr_set_name"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16f0]"   # stub @0x16f0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 465
+name = "aio_fsync"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.j64iXjsjnCY"   # no stub; export j64iXjsjnCY reaches only syscall 465
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 466
+name = "rtprio_thread"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1710]"   # stub @0x1710 (export 2I2RV6LyNng)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 475
+name = "pread"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x29b0]"   # stub @0x29b0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 476
+name = "pwrite"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x29d0]"   # stub @0x29d0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
 nr = 477
 name = "mmap"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2990]"   # stub 0x2990 (not exported); the export mmap (BPE9s9vQQXo, 0x125a0) reaches it, kernel_arity 6; sceKernelMmap (PGhQHd-dzv8) also reaches 477
@@ -92,20 +1550,479 @@ status = "partial"
 test = "tests/orbis/images/syscalls.c"
 
 [[syscall]]
-nr = 601
-name = "mdbg_service"
-fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1dd0]"   # mdbg_service @0x1dd0: one syscall, nr 601; sceKernelDebugOutText (9JYNqN6jAKI) calls it with rdi = 7
-class = "sony"
-overrides_freebsd = true
-override_reason = "Sony's mdbg_service; stable/15 gives 601 to pdwait (Sony range from 532, chapter 03)"
-proto = "int orbis_mdbg_service(int op, _In_opt_ const void *arg1, _In_opt_ const void *arg2);"
-status = "partial"  # op 7 (text in rsi, console-settled 2026-09-26) only; every other op is logged and fails ENOSYS
-test = "tests/orbis/images/syscalls.c"
+nr = 478
+name = "lseek"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2970]"   # stub @0x2970 (no export)
+class = "freebsd"
+status = "missing"
 
-# --- Dynamic linking (S04, sys/compat/sce/sce_dynlib*.c). Arguments and structures as libkernel
-# 11.00 uses them, READ from its disassembly (docs/research/s04-dynlib.md). 596 and 599 have no
-# export that reaches them; until the orbdata lock moved to f35563c their facts were readings
-# (read:libkernel.sprx@11.00#<addr>), now they are the stubs ATL-88 measured.
+[[syscall]]
+nr = 479
+name = "truncate"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x29f0]"   # stub @0x29f0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 480
+name = "ftruncate"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2950]"   # stub @0x2950 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 481
+name = "thr_kill2"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1730]"   # stub @0x1730 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 482
+name = "shm_open"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1750]"   # stub @0x1750 (export QuJYZ2KVGGQ)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 483
+name = "shm_unlink"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1770]"   # stub @0x1770 (export tPWsbOUGO8k)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 484
+name = "cpuset"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.itioQwmJGys"   # no stub; export itioQwmJGys reaches only syscall 484
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 485
+name = "cpuset_setid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.BiHHifIvX88"   # no stub; export BiHHifIvX88 reaches only syscall 485
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 486
+name = "cpuset_getid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1790]"   # stub @0x1790 (export DGY7qWLcHGA)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 487
+name = "cpuset_getaffinity"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17b0]"   # stub @0x17b0 (export Pdgml4rbxYk)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 488
+name = "cpuset_setaffinity"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17d0]"   # stub @0x17d0 (export 0Ma-LQjv6So)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 490
+name = "fchmodat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.nsBDTu22CBU"   # no stub; export nsBDTu22CBU reaches only syscall 490
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 491
+name = "fchownat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.ZUcBjUH-Agc"   # no stub; export ZUcBjUH-Agc reaches only syscall 491
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 493
+name = "fstatat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.t6haf4s-eE0"   # no stub; export t6haf4s-eE0 reaches only syscall 493
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 494
+name = "futimesat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Fc-j1ASNCfc"   # no stub; export Fc-j1ASNCfc reaches only syscall 494
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 495
+name = "linkat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.WwV9Mv0aV2A"   # no stub; export WwV9Mv0aV2A reaches only syscall 495
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 496
+name = "mkdirat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.uHkueep1tc8"   # no stub; export uHkueep1tc8 reaches only syscall 496
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 499
+name = "openat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2770]"   # stub @0x2770 (export bGVEgWXy6dg)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 501
+name = "renameat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3P7i3vxeZ18"   # no stub; export 3P7i3vxeZ18 reaches only syscall 501
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 502
+name = "symlinkat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.-f6yjokBu4U"   # no stub; export -f6yjokBu4U reaches only syscall 502
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 503
+name = "unlinkat"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.tCFbw1wGrqk"   # no stub; export tCFbw1wGrqk reaches only syscall 503
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 522
+name = "pselect"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x27b0]"   # stub @0x27b0 (no export)
+class = "freebsd"
+status = "missing"
+
+[[syscall]]
+nr = 532
+name = "regmgr_call"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17f0]"   # stub @0x17f0 (export 7NwggrWJ5cA)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 533
+name = "jitshm_create"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1810]"   # stub @0x1810 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 534
+name = "jitshm_alias"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1830]"   # stub @0x1830 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 535
+name = "dl_get_list"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1850]"   # stub @0x1850 (export XujojypwYYc)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 536
+name = "dl_get_info"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1870]"   # stub @0x1870 (export YbAunrti+54)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 538
+name = "evf_create"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1890]"   # stub @0x1890 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 539
+name = "evf_delete"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18b0]"   # stub @0x18b0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 540
+name = "evf_open"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18d0]"   # stub @0x18d0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 541
+name = "evf_close"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18f0]"   # stub @0x18f0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 542
+name = "evf_wait"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1910]"   # stub @0x1910 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 543
+name = "evf_trywait"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1930]"   # stub @0x1930 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 544
+name = "evf_set"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1950]"   # stub @0x1950 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 545
+name = "evf_clear"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1970]"   # stub @0x1970 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 546
+name = "evf_cancel"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1990]"   # stub @0x1990 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 547
+name = "query_memory_protection"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x19b0]"   # stub @0x19b0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 548
+name = "batch_map"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x19d0]"   # stub @0x19d0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 549
+name = "osem_create"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x19f0]"   # stub @0x19f0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 550
+name = "osem_delete"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a10]"   # stub @0x1a10 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 551
+name = "osem_open"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a30]"   # stub @0x1a30 (export kPGXeSQeoWc)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 552
+name = "osem_close"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a50]"   # stub @0x1a50 (export raO+bB7q2cY)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 553
+name = "osem_wait"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a70]"   # stub @0x1a70 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 554
+name = "osem_trywait"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a90]"   # stub @0x1a90 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 555
+name = "osem_post"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ab0]"   # stub @0x1ab0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 556
+name = "osem_cancel"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ad0]"   # stub @0x1ad0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 557
+name = "namedobj_create"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1af0]"   # stub @0x1af0 (export 3CNY4Z0Luc8)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 558
+name = "namedobj_delete"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1b10]"   # stub @0x1b10 (export E7CmfLfeSuQ)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 559
+name = "set_vm_container"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1b30]"   # stub @0x1b30 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 560
+name = "debug_init"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1b50]"   # stub @0x1b50 (export zdaF5N-Xe2M)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 561
+name = "suspend_process"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.-rXkJO1hOk0"   # no stub; export -rXkJO1hOk0 reaches only syscall 561 (also NvRYDns8Ydc)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 562
+name = "resume_process"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.6wXisPohifE"   # no stub; export 6wXisPohifE reaches only syscall 562 (also iZ5it+3LGQM)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 563
+name = "opmc_enable"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1b70]"   # stub @0x1b70 (export MGrj20+EK+U)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 564
+name = "opmc_disable"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1b90]"   # stub @0x1b90 (export iZFJYJJoZS8)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 565
+name = "opmc_set_ctl"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1bb0]"   # stub @0x1bb0 (export vS-RnoD1BSY)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 566
+name = "opmc_set_ctr"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1bd0]"   # stub @0x1bd0 (export ztNqqNCl1Tw)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 567
+name = "opmc_get_ctr"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1bf0]"   # stub @0x1bf0 (export h+4DJpAXs4I)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 568
+name = "budget_create"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.BVafm-M0GNw"   # no stub; export BVafm-M0GNw reaches only syscall 568
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 569
+name = "budget_delete"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.vs+KPSoE7AM"   # no stub; export vs+KPSoE7AM reaches only syscall 569
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 570
+name = "budget_get"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.85QMKsnns2o"   # no stub; export 85QMKsnns2o reaches only syscall 570 (also TQxbrxPdIxU)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 571
+name = "budget_set"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.nzuKTmqQFXY"   # no stub; export nzuKTmqQFXY reaches only syscall 571
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 572
+name = "virtual_query"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c10]"   # stub @0x1c10 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 573
+name = "mdbg_call"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.7KuwdAt0kQQ"   # no stub; export 7KuwdAt0kQQ reaches only syscall 573 (also P9M5RftRHFE, QipjH+VV2CU)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 585
+name = "is_in_sandbox"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c30]"   # stub @0x1c30 (export WaThXSvAQNc)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 586
+name = "dmem_container"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c50]"   # stub @0x1c50 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 587
+name = "get_authinfo"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c70]"   # stub @0x1c70 (export igMefp4SAv0)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 588
+name = "mname"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c90]"   # stub @0x1c90 (no export)
+class = "sony"
+status = "missing"
+
+# --- Dynamic linking (S04, sys/compat/sce/sce_dynlib*.c): 591, 592, 594, 595, 596, 598, 599,
+# 608, 649 and 659 (and 165, sysarch, which dynlib_test uses for TLS). Arguments and structures
+# as libkernel 11.00 uses them, READ from its disassembly (docs/research/s04-dynlib.md). 596 and
+# 599 have no export that reaches them; until the orbdata lock moved to f35563c their facts were
+# readings (read:libkernel.sprx@11.00#<addr>), now they are the stubs ATL-88 measured.
 
 [[syscall]]
 nr = 591
@@ -128,6 +2045,13 @@ override_reason = "Sony's dynlib_get_list; stable/15 gives 592 to exterrctl (Son
 proto = "int dynlib_get_list(_Out_writes_(max) int *handles, size_t max, _Out_ size_t *count);"
 status = "partial"   # load order; the console lists system modules too (33 entries), the prototype only what it loaded
 test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 593
+name = "dynlib_get_info"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1cf0]"   # stub @0x1cf0 (no export)
+class = "sony"
+status = "missing"
 
 [[syscall]]
 nr = 594
@@ -183,6 +2107,66 @@ status = "partial"   # loads DT_SCE_NEEDED_MODULE from the executable's director
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
+nr = 600
+name = "sandbox_path"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1db0]"   # stub @0x1db0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 601
+name = "mdbg_service"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1dd0]"   # mdbg_service @0x1dd0: one syscall, nr 601; sceKernelDebugOutText (9JYNqN6jAKI) calls it with rdi = 7
+class = "sony"
+overrides_freebsd = true
+override_reason = "Sony's mdbg_service; stable/15 gives 601 to pdwait (Sony range from 532, chapter 03)"
+proto = "int orbis_mdbg_service(int op, _In_opt_ const void *arg1, _In_opt_ const void *arg2);"
+status = "partial"  # op 7 (text in rsi, console-settled 2026-09-26) only; every other op is logged and fails ENOSYS
+test = "tests/orbis/images/syscalls.c"
+
+[[syscall]]
+nr = 602
+name = "randomized_path"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1df0]"   # stub @0x1df0 (export n0ErFZ2hmKs)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 603
+name = "rdup"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e10]"   # stub @0x1e10 (export 9Iem9Wk07xU)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 604
+name = "dl_get_metadata"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e30]"   # stub @0x1e30 (export 7OpNDDNMJyo)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 605
+name = "workaround8849"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e50]"   # stub @0x1e50 (export jTPE1AS7uak)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 606
+name = "is_development_mode"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e70]"   # stub @0x1e70 (export O-hEvSnv2o4)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 607
+name = "get_self_auth_info"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e90]"   # stub @0x1e90 (export p2xgfB-30g8)
+class = "sony"
+status = "missing"
+
+[[syscall]]
 nr = 608
 name = "dynlib_get_info_ex"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1eb0]"   # stub 0x1eb0 (not exported); sceKernelGetModuleInfoInternal (HZO7xOos4xc, 0x2c9f0) calls it; READ: (handle, flags, info 0x1a8)
@@ -190,6 +2174,272 @@ class = "sony"
 proto = "int dynlib_get_info_ex(int handle, int flags, _Out_ void *info);"
 status = "partial"   # flags 1/2 not distinguished; eh_frame and reserved fields not filled
 test = "tests/orbis/dynlib/main.c"
+
+[[syscall]]
+nr = 609
+name = "budget_getid"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.OX9wtyjVAJY"   # no stub; export OX9wtyjVAJY reaches only syscall 609
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 610
+name = "budget_get_ptype"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ed0]"   # stub @0x1ed0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 611
+name = "get_paging_stats_of_all_threads"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ef0]"   # stub @0x1ef0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 612
+name = "get_proc_type_info"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f10]"   # stub @0x1f10 (export nG-FYqFutUo)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 613
+name = "get_resident_count"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f30]"   # stub @0x1f30 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 614
+name = "prepare_to_suspend_process"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.5ifAYsFspMM"   # no stub; export 5ifAYsFspMM reaches only syscall 614
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 615
+name = "get_resident_fmem_count"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f50]"   # stub @0x1f50 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 616
+name = "thr_get_name"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f70]"   # stub @0x1f70 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 617
+name = "set_gpo"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f90]"   # stub @0x1f90 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 618
+name = "get_paging_stats_of_all_objects"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1fb0]"   # stub @0x1fb0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 619
+name = "test_debug_rwmem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1fd0]"   # stub @0x1fd0 (export EeVthQocE3Y)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 620
+name = "free_stack"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ff0]"   # stub @0x1ff0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 621
+name = "suspend_system"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.yeW8YJ4T7K4"   # no stub; export yeW8YJ4T7K4 reaches only syscall 621
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 622
+name = "ipmimgr_call"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2010]"   # stub @0x2010 (export Hk7iHmGxB18)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 623
+name = "get_gpo"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2030]"   # stub @0x2030 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 624
+name = "get_vm_map_timestamp"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2050]"   # stub @0x2050 (export Hx-KCms9n4s)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 625
+name = "opmc_set_hw"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2070]"   # stub @0x2070 (export PIt9WYaoBqU)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 626
+name = "opmc_get_hw"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2090]"   # stub @0x2090 (export IglowNcOePQ)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 627
+name = "get_cpu_usage_all"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x20b0]"   # stub @0x20b0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 628
+name = "mmap_dmem"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x20d0]"   # stub @0x20d0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 629
+name = "physhm_open"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x20f0]"   # stub @0x20f0 (export n371J5cP+uo)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 630
+name = "physhm_unlink"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2110]"   # stub @0x2110 (export AUqJNkobQ1c)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 631
+name = "resume_internal_hdd"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.NTNdYQluihk"   # no stub; export NTNdYQluihk reaches only syscall 631
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 632
+name = "thr_suspend_ucontext"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2130]"   # stub @0x2130 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 633
+name = "thr_resume_ucontext"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2150]"   # stub @0x2150 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 634
+name = "thr_get_ucontext"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2170]"   # stub @0x2170 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 635
+name = "thr_set_ucontext"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2190]"   # stub @0x2190 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 636
+name = "set_timezone_info"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x21b0]"   # stub @0x21b0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 637
+name = "set_phys_fmem_limit"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x21d0]"   # stub @0x21d0 (export mm0znr-xjqI)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 638
+name = "utc_to_localtime"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x21f0]"   # stub @0x21f0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 639
+name = "localtime_to_utc"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2210]"   # stub @0x2210 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 640
+name = "set_uevt"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2230]"   # stub @0x2230 (export ByogDrS-Xw8)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 641
+name = "get_cpu_usage_proc"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2250]"   # stub @0x2250 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 642
+name = "get_map_statistics"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2270]"   # stub @0x2270 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 643
+name = "enable_dmem_aliasing"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2290]"   # stub @0x2290 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 646
+name = "get_kernel_mem_statistics"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x22b0]"   # stub @0x22b0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 647
+name = "get_sdk_compiled_version"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x22d0]"   # stub @0x22d0 (export fi+JX2wq2XU)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 648
+name = "app_state_change"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x22f0]"   # stub @0x22f0 (no export)
+class = "sony"
+status = "missing"
 
 [[syscall]]
 nr = 649
@@ -201,6 +2451,69 @@ status = "partial"   # other indexes EINVAL with a log line
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
+nr = 650
+name = "budget_get_ptype_of_budget"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.4P1e01mbenA"   # no stub; export 4P1e01mbenA reaches only syscall 650
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 651
+name = "prepare_to_resume_process"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.-ajib2lKj-c"   # no stub; export -ajib2lKj-c reaches only syscall 651
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 652
+name = "process_terminate"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2330]"   # stub @0x2330 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 653
+name = "blockpool_open"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2350]"   # stub @0x2350 (export JVgZfJt3ZqQ)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 654
+name = "blockpool_map"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2370]"   # stub @0x2370 (export 99XpfyBTg9c)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 655
+name = "blockpool_unmap"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2390]"   # stub @0x2390 (export KZchfealTT4)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 656
+name = "dynlib_get_info_for_libdbg"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x23b0]"   # stub @0x23b0 (export K7xiuldOPKw)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 657
+name = "blockpool_batch"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x23d0]"   # stub @0x23d0 (export -pOg5A6Yr6g)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 658
+name = "fdatasync"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x23f0]"   # stub @0x23f0 (export KIbJFQ0I1Cg)
+class = "sony"
+status = "missing"
+
+[[syscall]]
 nr = 659
 name = "dynlib_get_list2"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2410]"   # __sys_dynlib_get_list2 @0x2410: nr 659; console: 1 entry where 592 listed 33
@@ -210,20 +2523,141 @@ status = "partial"   # same list as 592 (the console's narrower selection is not
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
-nr = 165
-name = "sysarch"
-fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf70]"   # sysarch @0xf70: nr 165, kernel_arity 2; amd64_set_fsbase (3SVaehJvYFk) also reaches 165
-class = "freebsd"
-status = "implemented"
-test = "tests/orbis/dynlib/main.c"
+nr = 660
+name = "dynlib_get_info2"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2430]"   # stub @0x2430 (export nTc+tFajGqQ)
+class = "sony"
+status = "missing"
 
 [[syscall]]
-nr = 202
-name = "__sysctl"
-fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1010]"   # stub 0x1010 (not exported, the sysctl wrapper); READ (S07): libkernel getpagesize 0xfbd0 calls the sysctl wrapper 0x111f0 (202) with {CTL_HW, HW_PAGESIZE}; console printed 16384 (orbis-porting-kit klog)
-class = "adapter"   # hw.pagesize reads 16384; everything else is FreeBSD's sysctl
-overrides_freebsd = true
-override_reason = "adapter over FreeBSD's __sysctl: Sony names and hw.pagesize (S05, S07)"
-proto = "int orbis_sysctl(_In_reads_(namelen) const int *name, u_int namelen, _Out_writes_bytes_opt_(*oldlenp) void *old, _Inout_opt_ size_t *oldlenp, _In_reads_bytes_opt_(newlen) const void *new, size_t newlen);"
-status = "partial"  # hw.pagesizes still lists the kernel's 4 KiB
-test = "tests/orbis/images/pages.c"
+nr = 661
+name = "aio_submit"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2450]"   # stub @0x2450 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 662
+name = "aio_multi_delete"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2470]"   # stub @0x2470 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 663
+name = "aio_multi_wait"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2490]"   # stub @0x2490 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 664
+name = "aio_multi_poll"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x24b0]"   # stub @0x24b0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 665
+name = "aio_get_data"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x24d0]"   # stub @0x24d0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 666
+name = "aio_multi_cancel"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x24f0]"   # stub @0x24f0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 667
+name = "get_bio_usage_all"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2510]"   # stub @0x2510 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 668
+name = "aio_create"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2530]"   # stub @0x2530 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 669
+name = "aio_submit_cmd"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2550]"   # stub @0x2550 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 670
+name = "aio_init"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2570]"   # stub @0x2570 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 671
+name = "get_page_table_stats"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2590]"   # stub @0x2590 (export WtR7OVvUgSo)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 672
+name = "dynlib_get_list_for_libdbg"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x25b0]"   # stub @0x25b0 (export vpo3SbGFuEk)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 673
+name = "blockpool_move"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x25d0]"   # stub @0x25d0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 674
+name = "virtual_query_all"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x25f0]"   # stub @0x25f0 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 675
+name = "reserve_2mb_page"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2610]"   # stub @0x2610 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 676
+name = "cpumode_yield"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2630]"   # stub @0x2630 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 677
+name = "get_phys_page_size"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2650]"   # stub @0x2650 (no export)
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 678
+name = "unnamed_678"   # S06 has no name for it
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.uepHNAxXJ6s"   # no stub; export uepHNAxXJ6s reaches only syscall 678
+class = "sony"
+status = "missing"
+
+[[syscall]]
+nr = 679
+name = "unnamed_679"   # S06 has no name for it
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.iWe19fLnD0Y"   # no stub; export iWe19fLnD0Y reaches only syscall 679
+class = "sony"
+status = "missing"

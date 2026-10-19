@@ -33,6 +33,7 @@ CLASSES = ("freebsd", "adapter", "sony")
 STATUSES = ("missing", "partial", "implemented")
 
 
+import source  # noqa: E402  (the package's C and Python source reader)
 from facts import (  # noqa: E402,F401  (the package's one other module, re-exported)
     ContractError, DictReader, GitReader, check_struct_fact, check_syscall_fact, parse_fact,
     resolve, select)
@@ -49,12 +50,75 @@ IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 AUDIT = re.compile(r"AUE_[A-Z0-9_]+")
 RECORD_FIELDS = {"nr": int, "name": str, "fact": str, "class": str, "status": str, "test": str,
                  "proto": str, "freebsd": str, "audit": str, "overrides_freebsd": bool,
-                 "override_reason": str}
+                 "override_reason": str, "requires_module": str}
+# Only these statuses give a live entry in the table; a `missing` record stays UNIMPL like a
+# number without a record (docs/research/m1-syscall-table.md, point 2).
+LIVE = ("partial", "implemented")
+# The FreeBSD modules a NOSTD entry can come from, and the file that declares each (READ:
+# DECLARE_MODULE and MODULE_VERSION(<module>, 1) there at the pin; check_nostd verifies it).
+MODULE_SOURCES = {"sem": "sys/kern/uipc_sem.c", "mqueuefs": "sys/kern/uipc_mqueue.c"}
+ANCHOR_CHARS = re.compile(r"[^\"\\\n\r\t\0]+")
+
+
+def is_live(rec):
+    return rec["status"] in LIVE
+
+
+def split_test(test):
+    """`tests/<path>` or `tests/<path>#<check name>`: (path, anchor or None)."""
+    path, sep, anchor = test.partition("#")
+    return path, (anchor if sep else None)
+
+
+def check_names(path, text):
+    """The check names a test file states as one plain string literal in the check-name
+    position: the last argument of `check(...)` in C (an image's `check(bit, ok, "<name>")`),
+    the first argument of `r.check(...)` in Python (run.py). A literal anywhere else (printf,
+    a comment, another string) is not a check name, and neither is a name built by a macro or
+    an f-string: such a check cannot be an anchor. Trailing whitespace is dropped, as the
+    output reader (run.py OK_LINE) drops it."""
+    lang = "py" if path.endswith(".py") else "c" if path.endswith((".c", ".h")) else None
+    if lang is None:
+        raise ContractError("contract", f"test {path}: anchors are read from .c and .py files only")
+    masked = source.mask(text, lang)
+    call = re.compile(r"\br\.check\s*\(" if lang == "py" else r"(?<![\w.>])check\s*\(")
+    names = set()
+    for m in call.finditer(masked):
+        args = source.call_args(text, masked, m.end() - 1)
+        if not args:
+            continue
+        orig, msk = args[0] if lang == "py" else args[-1]
+        value = source.string_literal(orig, msk, "\"'" if lang == "py" else '"')
+        if value is not None:
+            names.add(value.rstrip())
+    return names
+
+
+def check_test(nr, test, repo):
+    """The test file exists under tests/; an anchor, if given, is the name of a check in it
+    (check_names)."""
+    path, anchor = split_test(test)
+    if not path.startswith("tests/") or ".." in path.split("/") or os.path.isabs(path):
+        raise ContractError("contract", f"syscall {nr}: test {test} is not a path under tests/")
+    full = os.path.join(repo, path)
+    if not os.path.isfile(full):
+        raise ContractError("contract", f"syscall {nr}: test {path} does not exist")
+    if anchor is None:
+        return
+    if not ANCHOR_CHARS.fullmatch(anchor) or anchor != anchor.strip():
+        raise ContractError("contract", f"syscall {nr}: test anchor {anchor!r} is not a check "
+                                        "name (one line, no quote or backslash)")
+    with open(full, encoding="utf-8") as f:
+        if anchor not in check_names(path, f.read()):
+            raise ContractError("contract", f"syscall {nr}: test {path} has no check named "
+                                            f"{anchor!r}")
 
 
 def check_records(records, repo=REPO):
-    """The contract against itself: field types, unique numbers, classes and statuses, proto
-    for adapter and sony only, an override with its reason, a test file under tests/."""
+    """The contract against itself: field types, unique numbers, classes and statuses; for a
+    live record a test and, for adapter and sony, a proto; proto never for freebsd; an
+    override with its reason; requires_module for freebsd records only; a test file under
+    tests/ with an optional #anchor that names a check in it."""
     if not isinstance(records, list):
         raise ContractError("contract", "syscalls.toml: [[syscall]] is not a list of tables")
     seen = set()
@@ -73,7 +137,7 @@ def check_records(records, repo=REPO):
         if nr in seen:
             raise ContractError("contract", f"syscall {nr} twice")
         seen.add(nr)
-        for k in ("name", "fact", "class", "status", "test"):
+        for k in ("name", "fact", "class", "status"):
             if k not in r:
                 raise ContractError("contract", f"syscall {nr}: no {k}")
         for k in ("name", "freebsd"):
@@ -86,32 +150,124 @@ def check_records(records, repo=REPO):
             check_proto(r["proto"], nr)
         if r["class"] not in CLASSES or r["status"] not in STATUSES:
             raise ContractError("contract", f"syscall {nr}: class/status {r['class']}/{r['status']}")
-        if (r["class"] == "freebsd") == ("proto" in r):
+        if r["class"] == "freebsd" and "proto" in r:
             raise ContractError("contract", f"syscall {nr}: proto is for adapter and sony only")
+        if r["class"] != "freebsd" and is_live(r) and "proto" not in r:
+            raise ContractError("contract", f"syscall {nr}: a live {r['class']} record needs proto")
         if "freebsd" in r and r["class"] == "sony":
             raise ContractError("contract", f"syscall {nr}: a sony call has no FreeBSD name")
+        if "requires_module" in r and (r["class"] != "freebsd"
+                                       or r["requires_module"] not in MODULE_SOURCES):
+            raise ContractError("contract", f"syscall {nr}: requires_module is for freebsd "
+                                            f"records, one of {sorted(MODULE_SOURCES)}")
         if "overrides_freebsd" in r or "override_reason" in r:
             reason = r.get("override_reason", "")
             if r.get("overrides_freebsd") is not True or not reason.strip() \
                     or any(c in reason for c in "\n\r\0"):
                 raise ContractError("contract", f"syscall {nr}: overrides_freebsd = true and a "
                                                 "one-line override_reason go together")
-        t = r["test"]
-        if not t.startswith("tests/") or ".." in t.split("/") or os.path.isabs(t):
-            raise ContractError("contract", f"syscall {nr}: test {t} is not a path under tests/")
-        if not os.path.isfile(os.path.join(repo, t)):
-            raise ContractError("contract", f"syscall {nr}: test {t} does not exist")
+        if "test" in r:
+            check_test(nr, r["test"], repo)
+        elif is_live(r):
+            raise ContractError("contract", f"syscall {nr}: a live record needs a test")
+
+
+def check_undecided(undecided, records):
+    """`undecided` lists the numbers S06 left undecided: distinct numbers below 1024 without
+    a record (they stay UNIMPL until a spike decides them; the report counts them)."""
+    if not isinstance(undecided, list) or not all(type(n) is int and 0 <= n < NSYSCALLS
+                                                  for n in undecided) \
+            or len(set(undecided)) != len(undecided):
+        raise ContractError("contract", f"undecided = {undecided!r} is not a list of distinct "
+                                        "syscall numbers")
+    both = sorted(set(undecided) & {r["nr"] for r in records})
+    if both:
+        raise ContractError("contract", f"syscall {both[0]}: undecided and with a record")
+
+
+# The tests' ENOSYS probes: a test calls these numbers and expects ENOSYS, the orbis_nosys log
+# line and the orbis:::nosys probe. tests/orbis/images/*.c and *.h define them as
+# ENOSYS_PROBE_<name>; tests/orbis/run.py reads them through probe_defines().
+PROBE_DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(ENOSYS_PROBE_\w*)(.*)$", re.M)
+C_INT = re.compile(r"(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)[uUlL]{0,3}")
+PROBE_SOURCES = "tests/orbis/images"
+
+
+def c_int(text):
+    """A C integer constant (decimal, 0x hexadecimal, 0 octal, u/l suffixes), or None."""
+    m = C_INT.fullmatch(text)
+    if not m:
+        return None
+    v = m.group(1)
+    return int(v, 16) if v[:2] in ("0x", "0X") else int(v, 8) if v.startswith("0") else int(v)
+
+
+def probe_defines(repo):
+    """{ENOSYS_PROBE_<name>: (nr, file)} of every probe define in the test images' .c and .h
+    files (comments ignored). A define whose value is not one C integer constant is an error,
+    and so is no define at all: the check must not silently have nothing to check."""
+    out = {}
+    d = os.path.join(repo, PROBE_SOURCES)
+    for n in sorted(os.listdir(d)):
+        if not n.endswith((".c", ".h")):
+            continue
+        rel = f"{PROBE_SOURCES}/{n}"
+        with open(os.path.join(d, n)) as f:
+            masked = source.join_continuations(source.mask(f.read(), "c"))
+        for m in PROBE_DEFINE.finditer(masked):
+            name, value = m.group(1), m.group(2).strip()
+            nr = c_int(value) if m.group(2)[:1] in (" ", "\t") else None
+            if nr is None:
+                raise ContractError("probe", f"{rel}: #define {name} {value!r} is not one C "
+                                             "integer constant")
+            if name in out and out[name][0] != nr:
+                raise ContractError("probe", f"{rel}: {name} defined twice ({out[name][0]}, {nr})")
+            out[name] = (nr, rel)
+    if not out:
+        raise ContractError("probe", f"no #define ENOSYS_PROBE_* in {PROBE_SOURCES}; the check "
+                                     "that no live record takes a probe has nothing to check")
+    return out
+
+
+def enosys_probes(repo):
+    """{nr: file} of every ENOSYS probe number."""
+    return {nr: f for nr, f in probe_defines(repo).values()}
+
+
+def check_probes(records, probes):
+    """A live record on a number a test uses as its ENOSYS probe would make that test fail
+    (or, worse, pass for the wrong reason); the test must pick another number first."""
+    for r in records:
+        if is_live(r) and r["nr"] in probes:
+            raise ContractError("probe", f"syscall {r['nr']}: live, but {probes[r['nr']]} uses "
+                                         "it as an ENOSYS probe; move the probe first")
 
 
 # --- syscalls.master ----------------------------------------------------------------------------
 
-ENTRY = re.compile(r"^(\d+)(?:-(\d+))?\t(AUE_\w+)\t(\S+)\s*(.*)$")
+# Columns are separated by any whitespace: FreeBSD's own file has `41\tAUE_DUP\t\tSTD`,
+# `554\tAUE_GETDIRENTRIES STD` and `600     AUE_PDRFORK     STD` at the pin.
+ENTRY = re.compile(r"^(\d+)(?:-(\d+))?\s+(AUE_\w+)\s+(\S+)\s*(.*)$")
+# Any line that starts with a digit is an entry line, so a malformed one ("77", "12abc") is
+# named by parse_master instead of skipped.
+ENTRY_LINE = re.compile(r"^(\d+)(?:-(\d+))?")
 FUNC = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+
+def entry_line_numbers(lines):
+    """Every number an entry line (a line that starts with a digit) names, ranges expanded."""
+    out = set()
+    for line in lines:
+        m = ENTRY_LINE.match(line)
+        if m:
+            out.update(range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1))
+    return out
 
 
 def parse_master(text):
     """{nr: (audit, [flags], body lines or [], function name)} of a syscalls.master; ranges
-    are expanded. Comments, preprocessor lines and blank lines are dropped."""
+    are expanded. Comments, preprocessor lines and blank lines are dropped. Every number an
+    entry line names must be parsed: a line the parser cannot read is an error, not a gap."""
     entries, lines, i = {}, text.splitlines(), 0
     while i < len(lines):
         line = lines[i]
@@ -131,6 +287,10 @@ def parse_master(text):
         name = fm.group(1) if fm else rest
         for nr in range(lo, hi + 1):
             entries[nr] = (audit, flags, body, name)
+    lost = entry_line_numbers(lines) - set(entries)
+    if lost:
+        raise ContractError("freebsd", f"syscalls.master: entry lines name {len(lost)} "
+                                       f"number(s) the parser did not read: {sorted(lost)[:10]}")
     return entries
 
 
@@ -208,29 +368,62 @@ def format_proto(proto, nr):
                                for i, p in enumerate(params)] + ["\t\t);"]
 
 
-def gen_entry(rec, freebsd):
-    """The lines of one implemented entry."""
+COMPAT = re.compile(r"COMPAT(\d+)")
+EXTRA_FLAGS = {"CAPENABLED", "NORETURN"}
+
+
+def entry_kind(flags):
+    """What a FreeBSD entry is to the personality: STD, COMPATn or NOSTD (each with
+    CAPENABLED and NORETURN at most), or anything else spelled as its flags (OBSOL, UNIMPL,
+    RESERVED, SYSMUX, plain COMPAT, NODEF, NOTSTATIC, NOLIB, more than one type)."""
+    kinds = [f for f in flags if f not in EXTRA_FLAGS]
+    if len(kinds) == 1 and (kinds[0] in ("STD", "NOSTD") or COMPAT.fullmatch(kinds[0])):
+        return kinds[0]
+    return "|".join(flags)
+
+
+def check_freebsd_record(rec, freebsd):
+    """A freebsd record of any status against FreeBSD's entry at the pin: the entry exists,
+    has the record's name, is STD, COMPATn or NOSTD, and NOSTD goes with requires_module."""
+    nr = rec["nr"]
+    fb = freebsd.get(nr)
+    if fb is None:
+        raise ContractError("freebsd", f"syscall {nr}: FreeBSD has no entry with this number")
+    _, flags, _, name = fb
+    want = rec.get("freebsd", rec["name"])
+    if name != want:
+        raise ContractError("freebsd", f"syscall {nr}: FreeBSD names it {name}, the contract {want}")
+    kind = entry_kind(flags)
+    if kind != "STD" and kind != "NOSTD" and not COMPAT.fullmatch(kind):
+        raise ContractError("freebsd", f"syscall {nr}: FreeBSD entry is {'|'.join(flags)}; only "
+                                       "STD, COMPATn and NOSTD (CAPENABLED, NORETURN) are taken")
+    if (kind == "NOSTD") != ("requires_module" in rec):
+        raise ContractError("freebsd", f"syscall {nr}: FreeBSD entry is {'|'.join(flags)}; "
+                                       "requires_module goes with NOSTD entries and only with them")
+    return kind
+
+
+def gen_entry(rec, freebsd, env):
+    """The lines of one live entry (status partial or implemented)."""
     nr = rec["nr"]
     out = [f"; {rec['class']} {rec['fact']}"]
     fb = freebsd.get(nr)
     if rec["class"] == "freebsd":
-        if fb is None:
-            raise ContractError("freebsd", f"syscall {nr}: FreeBSD has no entry with this number")
+        kind = check_freebsd_record(rec, freebsd)
         audit, flags, body, name = fb
-        # Only a plain native entry: STD with CAPENABLED and NORETURN at most. COMPATn (not
-        # decided yet, op-5xv.2), OBSOL, UNIMPL, RESERVED, NOSTD, NODEF, NOTSTATIC, NOLIB,
-        # SYSMUX and anything else are refused.
-        if "STD" not in flags or not set(flags) <= {"STD", "CAPENABLED", "NORETURN"}:
-            raise ContractError("freebsd", f"syscall {nr}: FreeBSD entry is {'|'.join(flags)}; "
-                                           "only STD (CAPENABLED, NORETURN) is taken; COMPATn "
-                                           "entries are not decided yet (op-5xv.2)")
-        want = rec.get("freebsd", rec["name"])
-        if name != want:
-            raise ContractError("freebsd", f"syscall {nr}: FreeBSD names it {name}, the contract {want}")
-        # NOPROTO: FreeBSD's sys_<name>; CAPENABLED dropped (no capability mode for Sony
-        # processes), every other flag kept.
-        keep = [f for f in flags if f not in ("STD", "CAPENABLED")]
-        out.append(f"{nr}\t{audit}\t{'|'.join(['NOPROTO'] + keep)} {{")
+        # NOPROTO: FreeBSD's sys_<name> (freebsd<n>_<name> for COMPATn) with the argument
+        # structure from sys/sysproto.h; CAPENABLED dropped (no capability mode for Sony
+        # processes), NORETURN kept.
+        keep = [f for f in flags if f == "NORETURN"]
+        if COMPAT.fullmatch(kind):
+            check_compat(nr, kind, env)
+            head = [kind, "NOPROTO"]
+        elif kind == "NOSTD":
+            check_nostd(nr, rec["requires_module"], f"sys_{name}", env)
+            head = ["NOPROTO"]
+        else:
+            head = ["NOPROTO"]
+        out.append(f"{nr}\t{audit}\t{'|'.join(head + keep)} {{")
         out.extend(body)
     else:
         # A personality entry of our own (STD: orbis_* or the Sony name) in a number that
@@ -250,8 +443,39 @@ def gen_entry(rec, freebsd):
     return out
 
 
-def gen_master(records, freebsd):
-    by_nr = {r["nr"]: r for r in records}
+def check_compat(nr, kind, env):
+    """A live COMPATn entry: FreeBSD's generator takes it only with compat_set="native" in
+    syscalls.conf (MEASURED: a Lua error otherwise), and without COMPAT_FREEBSDn in the kernel
+    configuration the entry silently becomes nosys, which bypasses orbis_nosys (no log line,
+    no probe)."""
+    if env.compat_set() != "native":
+        raise ContractError("compat", f"syscall {nr}: a live {kind} entry needs "
+                                      f'compat_set="native" in syscalls.conf')
+    option = f"COMPAT_FREEBSD{COMPAT.fullmatch(kind).group(1)}"
+    if option not in env.options():
+        raise ContractError("compat", f"syscall {nr}: a live {kind} entry needs options "
+                                      f"{option} in the kernel configuration ({KERNCONF} and what "
+                                      "it includes)")
+
+
+def check_nostd(nr, module, func, env):
+    """A live NOSTD entry calls FreeBSD's function in a module, the way linux does with
+    mqueuefs: the personality declares MODULE_DEPEND(orbis, <module>, 1, 1, 1) and the
+    function is not static in the module's source."""
+    if module not in env.module_depends():
+        raise ContractError("nostd", f"syscall {nr}: a live NOSTD entry needs "
+                                     f"MODULE_DEPEND({PERSONALITY}, {module}, 1, 1, 1) in "
+                                     f"kernel/sys/compat/{PERSONALITY}")
+    if env.visibility(module, func) != "extern":
+        raise ContractError("nostd", f"syscall {nr}: {func} is static in "
+                                     f"{MODULE_SOURCES[module]}; a live entry cannot reach it")
+
+
+def gen_master(records, freebsd, env):
+    by_nr = {r["nr"]: r for r in records if is_live(r)}
+    for r in records:
+        if r["class"] == "freebsd":
+            check_freebsd_record(r, freebsd)
     out, gap = [HEADER.rstrip("\n"), ""], None
 
     def flush(end):
@@ -263,11 +487,259 @@ def gen_master(records, freebsd):
         if nr in by_nr:
             flush(nr - 1)
             gap = None
-            out.extend(gen_entry(by_nr[nr], freebsd))
+            out.extend(gen_entry(by_nr[nr], freebsd, env))
         elif gap is None:
             gap = nr
     flush(NSYSCALLS - 1)
     return "\n".join(out) + "\n"
+
+
+# --- What a live COMPATn or NOSTD entry needs from outside the table ---------------------------
+
+KERNCONF = "OPENPROSPERO"
+CONF_LINE = re.compile(r"^\s*(include|options|option|nooptions|nooption)\s+(.*)$")
+CONF_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+CONF_OPTION = re.compile(r'\s*([A-Za-z0-9_]+)(?:\s*=\s*(?:"[^"]*"|[^,\s"]+))?\s*(?:,|$)')
+
+
+def conf_options(rest, where):
+    """The option names of one `options A, B=1, C="x, y"` list."""
+    names, i = [], 0
+    rest = rest.rstrip()
+    while i < len(rest):
+        m = CONF_OPTION.match(rest, i)
+        if not m or m.end() == i:
+            raise ContractError("kernconf", f"{where}: cannot read the option list {rest!r}")
+        names.append(m.group(1))
+        i = m.end()
+    return names
+
+
+def strip_conf_comment(line):
+    """The line without a `#` comment (a `#` inside double quotes is not one)."""
+    quoted = False
+    for i, c in enumerate(line):
+        if c == '"':
+            quoted = not quoted
+        elif c == "#" and not quoted:
+            return line[:i]
+    return line
+
+
+def kernel_options(repo, freebsd, name=KERNCONF):
+    """The options the kernel is built with, read the way config(8) reads them when
+    Makefile.inc1 runs it (`cd sys/amd64/conf; config -I KERNCONFDIR -I KRNLCONFDIR
+    KERNCONFDIR/<name>`, KERNCONFDIR = kernel/conf from tools/build/build.sh):
+
+    - DEFAULTS from the current directory, sys/amd64/conf, if it is there (main.cc), then
+      kernel/conf/<name>;
+    - an include tries the current directory, then ../../conf (sys/conf) for a name that
+      does not start with . or /, then the -I paths in the order config keeps them:
+      SLIST_INSERT_HEAD puts the last -I first, so sys/amd64/conf, then kernel/conf
+      (lang.l include());
+    - option/options add, nooption/nooptions remove (lang.l keywords).
+
+    FreeBSD's files are read at the pin, kernel/conf from the repository."""
+    opts = set()
+
+    def freebsd_file(path):
+        try:
+            return freebsd.read(path).decode()
+        except ContractError:
+            return None
+
+    def repo_file(path):
+        full = os.path.join(repo, path)
+        if not os.path.isfile(full):
+            return None
+        with open(full) as f:
+            return f.read()
+
+    def find(n):
+        tries = [lambda: freebsd_file(f"sys/amd64/conf/{n}")]
+        if not n.startswith((".", "/")):
+            tries.append(lambda: freebsd_file(f"sys/conf/{n}"))
+        tries += [lambda: freebsd_file(f"sys/amd64/conf/{n}"),
+                  lambda: repo_file(f"kernel/conf/{n}")]
+        for t in tries:
+            text = t()
+            if text is not None:
+                return text
+        raise ContractError("kernconf", f"include {n}: config(8) would not find it")
+
+    def parse(text, where, depth):
+        if depth > 8:
+            raise ContractError("kernconf", f"{where}: includes nested too deep")
+        for line in text.splitlines():
+            m = CONF_LINE.match(strip_conf_comment(line))
+            if not m:
+                continue
+            kw, rest = m.groups()
+            if kw == "include":
+                n = rest.strip()
+                if len(n) >= 2 and n[0] == n[-1] == '"':
+                    n = n[1:-1]
+                if not CONF_NAME.fullmatch(n):
+                    raise ContractError("kernconf", f"{where}: include {n!r} is not a config "
+                                                    "file name")
+                parse(find(n), n, depth + 1)
+                continue
+            for o in conf_options(rest, where):
+                (opts.add if kw.startswith("option") else opts.discard)(o)
+
+    defaults = freebsd_file("sys/amd64/conf/DEFAULTS")
+    if defaults is not None:
+        parse(defaults, "DEFAULTS", 0)
+    main = repo_file(f"kernel/conf/{name}")
+    if main is None:
+        raise ContractError("kernconf", f"kernel/conf/{name} does not exist")
+    parse(main, name, 0)
+    return opts
+
+
+MODULE_MAKEFILE = f"kernel/sys/modules/{PERSONALITY}/Makefile"
+
+
+def module_sources(repo):
+    """The .c files of the personality's kld: SRCS (= and +=) of its Makefile, each found
+    through .CURDIR and then .PATH, the way make finds them."""
+    with open(os.path.join(repo, MODULE_MAKEFILE)) as f:
+        text = source.join_continuations(f.read())
+    curdir = os.path.dirname(os.path.join(repo, MODULE_MAKEFILE))
+    dirs, srcs = [curdir], []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0]
+        m = re.match(r"^\.PATH:\s*(.*)$", line)
+        if m:
+            for d in m.group(1).split():
+                if not d.startswith("${.CURDIR}") or "$" in d[len("${.CURDIR}"):]:
+                    raise ContractError("nostd", f"{MODULE_MAKEFILE}: .PATH {d} is not under "
+                                                 "${.CURDIR}")
+                dirs.append(os.path.normpath(curdir + d[len("${.CURDIR}"):]))
+            continue
+        m = re.match(r"^SRCS\s*\+?=\s*(.*)$", line)
+        if m:
+            srcs += [w for w in m.group(1).split() if w.endswith(".c")]
+    if not srcs:
+        raise ContractError("nostd", f"{MODULE_MAKEFILE}: no .c in SRCS")
+    out = []
+    for n in srcs:
+        found = [os.path.join(d, n) for d in dirs if os.path.isfile(os.path.join(d, n))]
+        if not found:
+            raise ContractError("nostd", f"{MODULE_MAKEFILE}: SRCS {n} is in no .PATH directory")
+        out.append(found[0])
+    return out
+
+
+MODULE_DEPEND = re.compile(rf"^MODULE_DEPEND\(\s*{PERSONALITY}\s*,\s*(\w+)\s*,\s*1\s*,"
+                           r"\s*1\s*,\s*1\s*\)")
+
+
+def module_depends_in(text):
+    """The modules one C file's MODULE_DEPEND(orbis, <m>, 1, 1, 1) lines name: in column 0,
+    outside every preprocessor conditional, after comments and string literals are masked."""
+    out = set()
+    for line in source.unconditional_lines(source.mask(text, "c")):
+        m = MODULE_DEPEND.match(line)
+        if m:
+            out.add(m.group(1))
+    return out
+
+
+def module_depends(repo):
+    """The modules the personality's kld depends on, over all of its sources."""
+    out = set()
+    for path in module_sources(repo):
+        with open(path) as f:
+            out |= module_depends_in(f.read())
+    return out
+
+
+def function_visibility(freebsd, module, func):
+    """Whether FreeBSD's <func> is "extern" or "static" in the module's source at the pin (by FreeBSD's
+    style: the definition starts in column 0 with its type on the line above). The
+    file must declare the module at version 1."""
+    path = MODULE_SOURCES[module]
+    text = freebsd.read(path).decode()
+    if not re.search(rf"^DECLARE_MODULE\({module},", text, re.M) \
+            or not re.search(rf"^MODULE_VERSION\({module}, 1\);", text, re.M):
+        raise ContractError("nostd", f"{path} does not declare module {module} at version 1")
+    lines = text.splitlines()
+    defined, static = False, False
+    for i, line in enumerate(lines):
+        m = re.match(rf"^(.*?)\b{re.escape(func)}\s*\(", line)
+        if not m:
+            continue
+        pre = m.group(1)
+        if pre == "":
+            defined = True
+            pre = lines[i - 1] if i else ""
+        if re.search(r"\bstatic\b", pre):
+            static = True
+    if not defined:
+        raise ContractError("nostd", f"{path} has no definition of {func} in column 0")
+    return "static" if static else "extern"
+
+
+CONF_KEY = re.compile(r"^\s*([^=\s]+)\s*=(.*)$")
+
+
+def read_compat_set(text):
+    """compat_set from a syscalls.conf, read as sys/tools/syscalls/config.lua reads it:
+    whole-line # comments dropped; `key=value` with a double-quoted value (only a comment may
+    follow) or a bare one (a trailing comment dropped, no whitespace inside). Absent, it is
+    config.lua's default, "native". Twice, or a line config.lua would abort on, is an error."""
+    found = []
+    for line in text.splitlines():
+        line = re.sub(r"^\s*#.*", "", line)
+        if not line.strip():
+            continue
+        m = CONF_KEY.match(line)
+        if not m:
+            raise ContractError("compat", f"syscalls.conf: malformed line {line!r}")
+        if m.group(1) != "compat_set":
+            continue
+        v = m.group(2).strip()
+        q = re.fullmatch(r'"([^"`]*)"\s*(?:#.*)?', v)
+        if q:
+            found.append(q.group(1))
+        else:
+            v = re.sub(r"#.*$", "", v).strip()
+            if re.search(r"[\s\"`]", v):
+                raise ContractError("compat", f"syscalls.conf: malformed line {line!r}")
+            found.append(v)
+    if len(found) > 1:
+        raise ContractError("compat", "syscalls.conf: compat_set is set more than once")
+    return found[0] if found else "native"
+
+
+class Env:
+    """What live COMPATn and NOSTD entries need, read only when one asks."""
+
+    def __init__(self, repo, freebsd):
+        self.repo, self.freebsd, self._cache = repo, freebsd, {}
+
+    def _get(self, key, fn):
+        if key not in self._cache:
+            self._cache[key] = fn()
+        return self._cache[key]
+
+    def options(self):
+        return self._get("options", lambda: kernel_options(self.repo, self.freebsd))
+
+    def compat_set(self):
+        def read():
+            with open(os.path.join(self.repo, "kernel", "sys", "compat", PERSONALITY,
+                                   "syscalls.conf")) as f:
+                return read_compat_set(f.read())
+        return self._get("compat_set", read)
+
+    def module_depends(self):
+        return self._get("module_depends", lambda: module_depends(self.repo))
+
+    def visibility(self, module, func):
+        return self._get(("vis", module, func),
+                         lambda: function_visibility(self.freebsd, module, func))
 
 
 def normalized(text):
@@ -378,6 +850,7 @@ class Inputs:
         self.repo, self.orbdata, self.freebsd, self.lock = repo, orbdata, freebsd_reader, lock
         cdir = os.path.join(repo, "contracts", PERSONALITY)
         self.records = load_toml(os.path.join(cdir, "syscalls.toml"), "syscall")
+        self.undecided = load_toml(os.path.join(cdir, "syscalls.toml"), "undecided")
         types = os.path.join(cdir, "types.toml")
         self.structs = load_toml(types, "struct") if os.path.exists(types) else []
 
@@ -415,9 +888,11 @@ def open_inputs(repo=REPO):
 def generate(inp):
     """{repo-relative path: text} of every generated file."""
     check_records(inp.records, inp.repo)
+    check_undecided(inp.undecided, inp.records)
+    check_probes(inp.records, enosys_probes(inp.repo))
     check_structs(inp.structs)
     files = {f"kernel/sys/compat/{PERSONALITY}/syscalls.master":
-             gen_master(inp.records, inp.freebsd_master())}
+             gen_master(inp.records, inp.freebsd_master(), Env(inp.repo, inp.freebsd))}
     headers = {}
     for st in inp.structs:
         headers.setdefault(st["header"], []).append(st)
@@ -553,28 +1028,67 @@ def list_libraries(inp):
             if d not in ("callers", "hardware", "images")]
 
 
+def fact_kind(fact):
+    if fact.startswith("read:"):
+        return "read:"
+    return "stub" if "#kernel.stubs.found[" in fact else "export"
+
+
 def report(inp, libraries):
     measured = measured_numbers(inp, libraries)
+    freebsd = inp.freebsd_master()
     by_nr = {r["nr"]: r for r in inp.records}
-    rows = ["| nr | name | libraries | class | status | fact |", "|---|---|---|---|---|---|"]
-    for nr in sorted(set(measured) | set(by_nr)):
+    undecided = set(inp.undecided)
+    rows = ["| nr | name | libraries | class | status | live | fact | FreeBSD entry | test |",
+            "|---|---|---|---|---|---|---|---|---|"]
+    unclassified = []
+    for nr in sorted(set(measured) | set(by_nr) | undecided):
         r = by_nr.get(nr)
         libs = measured.get(nr, set())
-        kind = "" if r is None else ("read:" if r["fact"].startswith("read:") else "orbdata")
-        rows.append(f"| {nr} | {r['name'] if r else ''} | {len(libs)} | "
-                    f"{r['class'] if r else ''} | {r['status'] if r else 'missing'} | {kind} |")
+        fb = entry_kind(freebsd[nr][1]) if nr in freebsd else "none"
+        if r is not None:
+            cells = [r["name"], r["class"], r["status"], "yes" if is_live(r) else "no",
+                     fact_kind(r["fact"]), fb, r.get("test", "")]
+        elif nr in undecided:
+            cells = ["", "undecided (S06)", "", "no", "", fb, ""]
+        else:
+            unclassified.append(nr)
+            cells = ["", "no class", "", "no", "", fb, ""]
+        rows.append(f"| {nr} | {cells[0]} | {len(libs)} | " + " | ".join(cells[1:]) + " |")
     counts = {}
     for r in inp.records:
-        counts[(r["class"], r["status"])] = counts.get((r["class"], r["status"]), 0) + 1
+        key = (r["class"], "live" if is_live(r) else "missing")
+        counts[key] = counts.get(key, 0) + 1
+    pending = {}
+    for r in inp.records:
+        if r["class"] == "freebsd" and not is_live(r) and r["nr"] in freebsd:
+            kind = entry_kind(freebsd[r["nr"]][1])
+            if kind != "STD":
+                kind = "NOSTD" if kind == "NOSTD" else "COMPATn"
+                pending.setdefault(kind, []).append(r["nr"])
+    kinds = {}
+    for r in inp.records:
+        kinds[fact_kind(r["fact"])] = kinds.get(fact_kind(r["fact"]), 0) + 1
     summary = [f"# Coverage of {PERSONALITY} system calls (orbdata {inp.lock[:12]})", "",
                f"- numbers reached in orbdata ({len(libraries)} libraries): {len(measured)}",
-               f"- with a contract: {len(by_nr)}; reached but without one (missing): "
-               f"{len(set(measured) - set(by_nr))}",
-               f"- contracts on numbers orbdata does not reach: {len(set(by_nr) - set(measured))}",
-               f"- read: facts: {sum(1 for r in inp.records if r['fact'].startswith('read:'))}"]
-    for (c, s), n in sorted(counts.items()):
-        summary.append(f"- {c} {s}: {n}")
+               f"- records: {len(by_nr)}; live: {sum(is_live(r) for r in inp.records)}"]
+    for c in CLASSES:
+        summary.append(f"- {c}: live {counts.get((c, 'live'), 0)}, "
+                       f"missing {counts.get((c, 'missing'), 0)}")
+    summary += [f"- undecided (S06), no record: {len(undecided)} ({fmt_nrs(undecided)})",
+                f"- reached, no class (no record, not undecided): {len(unclassified)} "
+                f"({fmt_nrs(unclassified)})",
+                f"- records on numbers orbdata does not reach: {len(set(by_nr) - set(measured))}",
+                f"- facts: " + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items()))]
+    for kind in ("COMPATn", "NOSTD"):
+        got = pending.get(kind, [])
+        summary.append(f"- freebsd records over a {kind} entry, not live yet: {len(got)} "
+                       f"({fmt_nrs(got)})")
     return "\n".join(summary + [""] + rows) + "\n"
+
+
+def fmt_nrs(nrs):
+    return ", ".join(str(n) for n in sorted(nrs)) or "none"
 
 
 def cmd_report(inp):

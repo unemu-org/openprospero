@@ -22,6 +22,17 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   natywnych `sys_*`: stare sloty COMPAT 4.3BSD (99, 101, 102, 113, 114, 125 — sieć Sony; 141
   `kqueueex`) i cały zakres od 532 w górę (FreeBSD 10/11 dał 532–550 innym wywołaniom, a `stable/15`
   używa dużej części od 551, np. 591 `setcred`, 601 `pdwait`).
+- **Kontrakty i tablica (op-5xv.2, `docs/research/m1-syscall-table.md`):** każdy z 364
+  sklasyfikowanych numerów ma rekord w `contracts/orbis/syscalls.toml` z faktem z orbdata; 5
+  nierozstrzygniętych jest na liście `undecided` i nie ma rekordu. Żywy wpis w tablicy dają tylko
+  rekordy `partial` i `implemented`, każdy z testem `ścieżka#nazwa`, którego przejście sprawdza
+  `tests/orbis/run.py`; rekord `missing` zostaje `UNIMPL` (`ENOSYS` z wpisem diagnostycznym), więc
+  dopisanie rekordu nie zmienia zachowania procesu Sony. Numer używany przez test jako sonda `ENOSYS`
+  (`ENOSYS_PROBE_*`) nie może być żywy. Wpisy, które w `stable/15` są `COMPATn` (15 numerów, np. 188
+  `stat`), stają się żywe jako `COMPATn|NOPROTO` dopiero z `compat_set="native"` i opcją
+  `COMPAT_FREEBSDn` w efektywnej konfiguracji kernela (bez niej makro po cichu daje `nosys`).
+  Wpisy `NOSTD` z modułów (`ksem` 400–408, 441; `kmq` 457–462) wymagają `requires_module` i
+  `MODULE_DEPEND(orbis, …)`, jak warstwa linux.
 - **Identyfikatory zegarów:** 232, 234, 235 to adaptery, bo Sony używa id ≥ 15 (np. `WaitEqueue`
   mierzy czas zegarem 15), a w `stable/15` id 15 to `CLOCK_PROCESS_CPUTIME_ID`. Znaczenie id Sony
   rozstrzyga eksperyment `s06_edge`.

@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +26,14 @@ sys.path.insert(0, os.path.join(REPO, "tools", "qemu"))
 sys.path.insert(0, HERE)
 from smoke import Console  # noqa: E402
 import klog  # noqa: E402
+
+# The ENOSYS probes the syscalls image calls, read by the same code that keeps them free of
+# live records (tools/contracts/contracts.py check).
+sys.path.insert(0, os.path.join(REPO, "tools", "contracts"))
+import contracts  # noqa: E402
+PROBES = contracts.probe_defines(REPO)
+INSIDE, BEYOND = PROBES["ENOSYS_PROBE_INSIDE"][0], PROBES["ENOSYS_PROBE_BEYOND"][0]
+OK_LINE = re.compile(r"^(?:[\w-]+: )?ok   (.+?)\s*$", re.M)
 
 DTRACE = (
     "dtrace -q -o /tmp/dt.out "
@@ -49,6 +58,7 @@ class Run:
         self.c = console
         self.n = 0
         self.results = []
+        self.passed = set()  # (test file, check name) for anchors in contracts/orbis/syscalls.toml
 
     def sh(self, cmd, timeout=600):
         tag = f"F3-STEP-{self.n}-DONE"
@@ -58,8 +68,14 @@ class Run:
         self.c.expect(rf"\n{tag}", timeout)
         return self.c.buf[start:].decode("utf-8", "replace").replace("\r", "")
 
+    def image(self, src, out):
+        """Remember the checks a test image printed as passed ("ok   <name>")."""
+        self.passed.update((src, m.group(1)) for m in OK_LINE.finditer(out))
+
     def check(self, name, ok, detail=""):
         self.results.append((name, bool(ok), detail))
+        if ok:
+            self.passed.add(("tests/orbis/run.py", name))
         print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail and not ok else ""))
 
 
@@ -105,6 +121,7 @@ def main():
         r.check("dtrace starts", m and int(m.group(1)) < 120, o)
 
         o = r.sh("./syscalls; echo rc=$?")
+        r.image("tests/orbis/images/syscalls.c", o)
         r.check("syscalls image: every check passes", "rc=0" in o and "FAIL" not in o, o)
 
         o = r.sh("./exp-loader-hello601; echo rc=$?")
@@ -114,6 +131,7 @@ def main():
         r.check("exp-loader runs ps4-abi's hello", "rc=0" in o and "<118>run.end hello" in o, o)
 
         o = r.sh("./pages; echo rc=$?")
+        r.image("tests/orbis/images/pages.c", o)
         r.check("S07 pages: 16 KiB page semantics", "rc=0" in o and "FAIL" not in o, o)
         o = r.sh("./exp-loader-pages16k; echo rc=$?")
         r.check("S07 pages16k payload runs in the VM", "rc=0" in o and "<118>run.end pages16k" in o, o)
@@ -127,6 +145,7 @@ def main():
                 and "went through" not in o, o)
 
         o = r.sh("./events; echo rc=$?")
+        r.image("tests/orbis/images/events.c", o)
         r.check("S03 events: equeue on kqueue, Sony filters translated", "rc=0" in o
                 and "FAIL" not in o, o)
 
@@ -136,6 +155,7 @@ def main():
         o = r.sh("cd /root/orbis/dynlib && ./dynlib_test; echo rc=$?; cd /root/orbis", 300)
         r.check("S04 dynlib_test: every check passes", "rc=0" in o and "FAIL" not in o, o)
         dyn_out = o
+        r.image("tests/orbis/dynlib/main.c", o)
         for what in [
             "594 of a module relocating its text fails ENOEXEC",
             "the failed 594 left nothing behind (592 count unchanged)",
@@ -162,8 +182,8 @@ def main():
             (r"DT return orbis_mmap = -1 errno 22", "systrace: mmap unknown prot EINVAL"),
             (r"DT return orbis_munmap = -1 errno 22", "systrace: munmap errno"),
             (r"DT return write = 16 errno 0", "systrace: write result"),
-            (r"DT nosys 650 syscalls", "orbis:::nosys inside the table"),
-            (r"DT nosys 5000 syscalls", "orbis:::nosys beyond the table"),
+            (rf"DT nosys {INSIDE} syscalls", "orbis:::nosys inside the table"),
+            (rf"DT nosys {BEYOND} syscalls", "orbis:::nosys beyond the table"),
             (r"DT mdbg exp-loader-hello60\S* <118>run.begin hello601", "sce:::mdbg-out-text"),
             (r"DT dynlib dynlib_process_needed_and_relocate = 0 errno 0", "systrace: 599"),
             (r"DT dynlib dynlib_get_info_ex = 0 errno 0", "systrace: 608"),
@@ -173,7 +193,8 @@ def main():
             r.check(what, re.search(want, o), "")
 
         o = r.sh("dmesg | grep -E 'unknown syscall|sce: pid' | sort | uniq -c")
-        r.check("unknown syscall logged", "unknown syscall 650" in o and "unknown syscall 5000" in o, o)
+        r.check("unknown syscall logged", f"unknown syscall {INSIDE}" in o
+                and f"unknown syscall {BEYOND}" in o, o)
         r.check("unsupported mmap bit logged", "unsupported mmap: prot 0x11" in o, o)
         r.check("unsupported mdbg op logged", "unsupported mdbg_service: op 3" in o, o)
 
@@ -265,6 +286,17 @@ def main():
             r.check(f"S04 oracle: {w[len('<118>sce.dynlib '):][:70]}", w in got, f"got {got}")
     except Exception as e:  # noqa: BLE001
         r.check("S04 oracle", False, repr(e))
+
+    # Every live record whose test names a check (`<file>#<check name>`) needs that check passed
+    # in this run (docs/research/m1-syscall-table.md, point 4).
+    with open(os.path.join(REPO, "contracts", "orbis", "syscalls.toml"), "rb") as f:
+        records = tomllib.load(f).get("syscall", [])
+    anchored = [x for x in records if x.get("status") in ("partial", "implemented")
+                and "#" in x.get("test", "")]
+    unmet = [f"{x['nr']} {x['test']}" for x in anchored
+             if tuple(x["test"].split("#", 1)) not in r.passed]
+    r.check(f"contracts: the check each live record names passed ({len(anchored)} named)",
+            not unmet, "; ".join(unmet))
 
     with open(os.path.join(a.out, "checks.txt"), "w") as f:
         for name, ok, detail in r.results:

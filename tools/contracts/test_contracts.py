@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of tools/contracts (op-5xv.1). Unit tests use DictReader (in memory); the git path is
+"""Tests of tools/contracts (op-5xv.1, op-5xv.2). Unit tests use DictReader (in memory); the git path is
 tested against the real orbdata at the lock commit and skipped when $ORBDATA is absent.
 
   python3 tools/contracts/test_contracts.py
@@ -96,7 +96,41 @@ FREEBSD_MASTER = """\
 \t\t    _In_z_ const char *path
 \t\t);
 \t}
+189\tAUE_FSTAT\tCOMPAT11|CAPENABLED|NORETURN {
+\t\tint fstat(
+\t\t    int fd
+\t\t);
+\t}
+400\tAUE_SEMCLOSE\tNOSTD {
+\t\tint ksem_close(
+\t\t    semid_t id
+\t\t);
+\t}
 """
+
+
+class FakeEnv:
+    """Env for unit tests: what live COMPATn and NOSTD entries need, given directly."""
+
+    def __init__(self, compat_set="native", options=("COMPAT_FREEBSD11",), depends=("sem",),
+                 static=()):
+        self._compat, self._options = compat_set, set(options)
+        self._depends, self._static = set(depends), set(static)
+
+    def compat_set(self):
+        return self._compat
+
+    def options(self):
+        return self._options
+
+    def module_depends(self):
+        return self._depends
+
+    def visibility(self, module, func):
+        return "static" if func in self._static else "extern"
+
+
+ENV = FakeEnv()
 
 
 def rec(nr, cls="sony", **kw):
@@ -253,7 +287,7 @@ class Master(unittest.TestCase):
         records = [rec(1, "freebsd", freebsd="_exit"),
                    rec(73, "adapter", proto="int orbis_munmap(_In_ void *addr, size_t len);",
                        overrides_freebsd=True, override_reason="test")]
-        text = C.gen_master(records, self.fb)
+        text = C.gen_master(records, self.fb, ENV)
         body = text[len(C.HEADER):]
         self.assertEqual(body, """\
 0\tAUE_NULL\tUNIMPL\tnosys
@@ -275,7 +309,7 @@ class Master(unittest.TestCase):
 """)
 
     def test_edges(self):
-        text = C.gen_master([rec(0), rec(1022), rec(1023)], self.fb)
+        text = C.gen_master([rec(0), rec(1022), rec(1023)], self.fb, ENV)
         n = C.normalized(text)
         self.assertEqual(n[0][1], ["STD"])
         self.assertEqual(n[1][1], ["UNIMPL"])
@@ -283,30 +317,83 @@ class Master(unittest.TestCase):
         self.assertEqual(n[1023][1], ["STD"])
         self.assertIn("1-1021\tAUE_NULL\tUNIMPL\tnosys", text)
 
-    def test_compat_is_refused(self):
-        with self.assertRaises(C.ContractError) as e:
-            C.gen_master([rec(188, "freebsd", name="stat")], self.fb)
-        self.assertIn("op-5xv.2", str(e.exception))
+    def test_compat_entry(self):
+        text = C.gen_master([rec(188, "freebsd", name="stat"), rec(189, "freebsd", name="fstat")],
+                            self.fb, ENV)
+        self.assertIn("188\tAUE_STAT\tCOMPAT11|NOPROTO {\n\t\tint stat(", text)
+        self.assertIn("189\tAUE_FSTAT\tCOMPAT11|NOPROTO|NORETURN {", text)
+        for env, what in ((FakeEnv(compat_set=""), 'compat_set="native"'),
+                          (FakeEnv(options=("COMPAT_FREEBSD12",)), "options COMPAT_FREEBSD11")):
+            with self.assertRaises(C.ContractError) as e:
+                C.gen_master([rec(188, "freebsd", name="stat")], self.fb, env)
+            self.assertIn(what, str(e.exception))
+        # A missing record over COMPATn asks nothing of the kernel: it stays UNIMPL.
+        C.gen_master([rec(188, "freebsd", name="stat", status="missing")], self.fb,
+                     FakeEnv(compat_set="", options=()))
+
+    def test_nostd_entry(self):
+        r = rec(400, "freebsd", name="ksem_close", requires_module="sem")
+        text = C.gen_master([r], self.fb, ENV)
+        self.assertIn("400\tAUE_SEMCLOSE\tNOPROTO {\n\t\tint ksem_close(", text)
+        for env, what in ((FakeEnv(depends=()), "MODULE_DEPEND(orbis, sem, 1, 1, 1)"),
+                          (FakeEnv(static=("sys_ksem_close",)), "static")):
+            with self.assertRaises(C.ContractError) as e:
+                C.gen_master([r], self.fb, env)
+            self.assertIn(what, str(e.exception))
+        # requires_module goes with NOSTD, whatever the status.
+        for bad in (rec(400, "freebsd", name="ksem_close", status="missing"),
+                    rec(4, "freebsd", name="write", status="missing", requires_module="sem")):
+            with self.assertRaises(C.ContractError) as e:
+                C.gen_master([bad], self.fb, ENV)
+            self.assertIn("requires_module", str(e.exception))
+        C.gen_master([dict(r, status="missing")], self.fb, FakeEnv(depends=()))
+        for bad in (rec(4, requires_module="sem"),
+                    rec(400, "freebsd", name="ksem_close", requires_module="ksem")):
+            with self.assertRaises(C.ContractError):
+                C.check_records([bad])
+
+    def test_missing_is_unimpl(self):
+        """A missing record gives the same table as no record at all."""
+        bare = C.gen_master([], self.fb, ENV)
+        for r in (rec(73, "adapter", status="missing"), rec(4, "freebsd", name="write",
+                                                            status="missing"),
+                  rec(650, status="missing")):
+            self.assertEqual(C.gen_master([r], self.fb, ENV), bare, r)
+        self.assertNotEqual(C.gen_master([rec(650)], self.fb, ENV), bare)
+
+    def test_missing_needs_less(self):
+        """proto and test are needed for live records only; the name check holds for all."""
+        bare = {k: v for k, v in rec(650, status="missing").items() if k not in ("proto", "test")}
+        C.check_records([bare])
+        for status in C.LIVE:
+            for drop in ("proto", "test"):
+                r = dict(bare, status=status, proto="int x(void);", test="tests/orbis/run.py")
+                del r[drop]
+                with self.assertRaises(C.ContractError, msg=(status, drop)):
+                    C.check_records([r])
+        with self.assertRaises(C.ContractError):
+            C.gen_master([rec(1, "freebsd", name="exit", status="missing")], self.fb, ENV)
 
     def test_other_flags_are_refused(self):
         for nr, name in ((0, "syscall"), (8, "old_creat"), (9, "nosys"), (10, "nosys"),
                          (11, "nostd")):
             with self.assertRaises(C.ContractError, msg=nr) as e:
-                C.gen_master([rec(nr, "freebsd", name=name)], self.fb)
-            self.assertIn("only STD", str(e.exception))
+                C.gen_master([rec(nr, "freebsd", name=name)], self.fb, ENV)
+            self.assertIn("only STD, COMPATn and NOSTD", str(e.exception))
 
     def test_override_of_a_live_entry(self):
         with self.assertRaises(C.ContractError) as e:
-            C.gen_master([rec(73, "adapter")], self.fb)
+            C.gen_master([rec(73, "adapter")], self.fb, ENV)
         self.assertIn("overrides_freebsd", str(e.exception))
-        C.gen_master([rec(73, "adapter", overrides_freebsd=True, override_reason="r")], self.fb)
-        C.gen_master([rec(188, "adapter")], self.fb)  # COMPAT11: not a live STD entry
+        C.gen_master([rec(73, "adapter", overrides_freebsd=True, override_reason="r")], self.fb, ENV)
+        C.gen_master([rec(188, "adapter")], self.fb, ENV)  # COMPAT11: not a live STD entry
+        C.gen_master([rec(400, "sony")], self.fb, ENV)  # NOSTD: not a live STD entry either
         with self.assertRaises(C.ContractError):
             C.check_records([rec(73, "adapter", overrides_freebsd=True)])
 
     def test_name_mismatch(self):
         with self.assertRaises(C.ContractError):
-            C.gen_master([rec(1, "freebsd", name="exit")], self.fb)
+            C.gen_master([rec(1, "freebsd", name="exit")], self.fb, ENV)
 
     def test_contract_rules(self):
         no_proto = rec(4)
@@ -321,9 +408,256 @@ class Master(unittest.TestCase):
 
     def test_hand_edit_is_drift(self):
         records = [rec(73, "adapter", overrides_freebsd=True, override_reason="r")]
-        text = C.gen_master(records, self.fb)
+        text = C.gen_master(records, self.fb, ENV)
         edited = text.replace("int call73(void);", "int call73(int x);")
         self.assertNotEqual(C.normalized(text), C.normalized(edited))
+
+
+class ParseMaster(unittest.TestCase):
+    def test_column_whitespace(self):
+        """The three shapes FreeBSD's file has at the pin (41, 554, 600): two tabs, a space,
+        spaces."""
+        text = ("41\tAUE_DUP\t\tSTD|CAPENABLED {\n\t\tint dup(\n\t\t    u_int fd\n\t\t);\n\t}\n"
+                "554\tAUE_GETDIRENTRIES STD|CAPENABLED {\n\t\tssize_t getdirentries(void);\n\t}\n"
+                "600     AUE_PDRFORK     STD|CAPENABLED {\n\t\tint pdrfork(void);\n\t}\n"
+                "601-602\tAUE_NULL  UNIMPL\tnosys\n")
+        got = C.parse_master(text)
+        self.assertEqual(sorted(got), [41, 554, 600, 601, 602])
+        self.assertEqual(got[41][3], "dup")
+        self.assertEqual(got[554][1], ["STD", "CAPENABLED"])
+        self.assertEqual(got[600][3], "pdrfork")
+
+    def test_unread_entry_is_an_error(self):
+        for line in ("42\tAUE NULL\tUNIMPL\tnosys", "43-44\tnoaudit\tSTD", "45 ", "77",
+                     "12abc AUE_NULL STD", "46-"):
+            with self.assertRaises(C.ContractError, msg=line) as e:
+                C.parse_master(FREEBSD_MASTER + line + "\n")
+            self.assertIn("did not read", str(e.exception))
+
+
+class Anchors(unittest.TestCase):
+    def test_anchor_names_a_check(self):
+        C.check_test(4, "tests/orbis/images/syscalls.c#write(1, 16 bytes) = 16", C.REPO)
+        C.check_test(4, "tests/orbis/run.py#dtrace starts", C.REPO)
+        C.check_test(4, "tests/orbis/run.py", C.REPO)
+        for bad, what in (("tests/orbis/images/syscalls.c#no such check", "no check named"),
+                          ("tests/orbis/images/syscalls.c#write(1", "no check named"),
+                          ("tests/orbis/images/syscalls.c#", "not a check name"),
+                          ('tests/orbis/run.py#a"b', "not a check name"),
+                          ("tests/orbis/run.py# dtrace starts", "not a check name"),
+                          ("tests/orbis/nosuch.c#x", "does not exist"),
+                          ("tools/check.sh#x", "not a path under tests/")):
+            with self.assertRaises(C.ContractError, msg=bad) as e:
+                C.check_test(4, bad, C.REPO)
+            self.assertIn(what, str(e.exception))
+        self.assertEqual(C.split_test("tests/a.c#x#y"), ("tests/a.c", "x#y"))
+
+    def test_only_the_check_name_position(self):
+        c = ('#include "x.h"\n'
+             'static void check(int bit, int ok, const char *what) { out(what); }\n'
+             'int main(void) {\n'
+             '    check(1, f(a, ")"), "real one");\n'
+             '    check(2, ok,\n          "with newline\\n");\n'
+             '    printf("in printf");\n'
+             '    /* check(3, ok, "in a comment"); */\n'
+             '    // check(4, ok, "line comment");\n'
+             '    out("check(5, ok, \\"in a string\\")");\n'
+             '    check(6, ok, "first" "concatenated");\n'
+             '    check(7, ok, "syscall " STR(650) " macro-built");\n'
+             '    check("first position", ok, x);\n'
+             '    mycheck(8, ok, "other function");\n'
+             '    s.check(9, ok, "member");\n'
+             '}\n')
+        self.assertEqual(C.check_names("tests/x.c", c), {"real one", "with newline"})
+        py = ('r.check("py real", ok)\n'
+              'r.check(f"dynlib hardening: {what}", ok)\n'
+              'r.check(name, ok, "detail literal")\n'
+              'print("printed")\n'
+              '# r.check("commented", ok)\n'
+              'x = \'r.check("in a string", ok)\'\n'
+              'other.check("other object", ok)\n'
+              'r.check(\'single quoted\', ok)\n')
+        self.assertEqual(C.check_names("tests/x.py", py), {"py real", "single quoted"})
+        with self.assertRaises(C.ContractError):
+            C.check_names("tests/x.sh", "")
+        # The real files: a printf-only or detail literal is not a check name.
+        for bad in ("tests/orbis/images/syscalls.c#FAIL ", "tests/orbis/run.py#rc=0",
+                    "tests/orbis/images/syscalls.c#syscalls: write\\n",
+                    "tests/orbis/images/syscalls.c#syscall 650 (inside the table) fails ENOSYS"):
+            with self.assertRaises(C.ContractError, msg=bad):
+                C.check_test(4, bad, C.REPO)
+        C.check_test(4, "tests/orbis/dynlib/main.c#sysarch(AMD64_SET_FSBASE)", C.REPO)
+
+
+class Probes(unittest.TestCase):
+    def test_probes_come_from_the_tests(self):
+        probes = C.enosys_probes(C.REPO)
+        self.assertEqual(sorted(probes), [650, 5000])
+        self.assertEqual(probes[650], "tests/orbis/images/syscalls.c")
+
+    def test_live_record_on_a_probe(self):
+        C.check_probes([rec(650, status="missing")], {650: "t.c"})
+        for status in C.LIVE:
+            with self.assertRaises(C.ContractError) as e:
+                C.check_probes([rec(650, status=status)], {650: "t.c"})
+            self.assertIn("ENOSYS probe", str(e.exception))
+
+    def probes_in(self, files):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, C.PROBE_SOURCES))
+            for n, text in files.items():
+                with open(os.path.join(d, C.PROBE_SOURCES, n), "w") as f:
+                    f.write(text)
+            return C.probe_defines(d)
+
+    def test_probe_syntax(self):
+        got = self.probes_in({
+            "a.c": "#define ENOSYS_PROBE_DEC 650\n  #  define ENOSYS_PROBE_HEX 0x28a /* c */\n"
+                   "#define ENOSYS_PROBE_OCT 01212u\n",
+            "b.h": "#define ENOSYS_PROBE_H 700UL // c\n", "c.txt": "#define ENOSYS_PROBE_T x\n"})
+        self.assertEqual({k: v[0] for k, v in got.items()},
+                         {"ENOSYS_PROBE_DEC": 650, "ENOSYS_PROBE_HEX": 650,
+                          "ENOSYS_PROBE_OCT": 650, "ENOSYS_PROBE_H": 700})
+        self.assertEqual(got["ENOSYS_PROBE_H"][1], C.PROBE_SOURCES + "/b.h")
+        for bad in ("#define ENOSYS_PROBE_X\n", "#define ENOSYS_PROBE_X 6x5\n",
+                    "#define ENOSYS_PROBE_X (650)\n", "#define ENOSYS_PROBE_X(a) 650\n",
+                    "#define ENOSYS_PROBE_X 0x\n", "#define ENOSYS_PROBE_X 089\n",
+                    "#define ENOSYS_PROBE_X 650 + 1\n",
+                    "#define ENOSYS_PROBE_X 1\n#define ENOSYS_PROBE_X 2\n"):
+            with self.assertRaises(C.ContractError, msg=bad):
+                self.probes_in({"x.c": bad})
+
+    def test_no_probes_is_an_error(self):
+        for text in ("/* #define ENOSYS_PROBE_X 1 in a comment */\n",
+                     "// #define ENOSYS_PROBE_X 1\n", "#define OTHER 650\n"):
+            with self.assertRaises(C.ContractError, msg=text) as e:
+                self.probes_in({"x.c": text})
+            self.assertIn("nothing to check", str(e.exception))
+
+    def test_undecided(self):
+        C.check_undecided([417, 454], [rec(4)])
+        for bad in ([417, 417], [1024], ["417"], 417, [True]):
+            with self.assertRaises(C.ContractError, msg=bad):
+                C.check_undecided(bad, [])
+        with self.assertRaises(C.ContractError):
+            C.check_undecided([4], [rec(4)])
+
+
+class Kernel(unittest.TestCase):
+    """The effective kernel configuration, the personality's MODULE_DEPENDs and a module
+    function's visibility."""
+
+    def conf(self, d, text, name="OPENPROSPERO", sub="kernel/conf"):
+        os.makedirs(os.path.join(d, sub), exist_ok=True)
+        with open(os.path.join(d, sub, name), "w") as f:
+            f.write(text)
+
+    def test_kernel_options(self):
+        fb = C.DictReader({
+            "sys/amd64/conf/DEFAULTS": b"options \tGEOM_PART_BSD\n",
+            "sys/amd64/conf/GENERIC": b"include \"BASE\"\noptions \tCOMPAT_FREEBSD10\t# c\n"
+                                      b"options \tCOMPAT_FREEBSD12, NFS=1, Q=\"a, b # c\"\n"
+                                      b"#options COMPAT_FREEBSD13\noption COMPAT_FREEBSD9\n",
+            "sys/conf/BASE": b"options COMPAT_FREEBSD14\n"}, "x", "FreeBSD")
+        with tempfile.TemporaryDirectory() as d:
+            self.conf(d, "include \tGENERIC\nident X\noptions COMPAT_FREEBSD11\n"
+                         "nooptions COMPAT_FREEBSD12\nnooption COMPAT_FREEBSD9\n")
+            self.assertEqual(C.kernel_options(d, fb),
+                             {"GEOM_PART_BSD", "COMPAT_FREEBSD10", "COMPAT_FREEBSD11",
+                              "COMPAT_FREEBSD14", "NFS", "Q"})
+            for bad in ("include ../../etc/passwd\n", "include .hidden\n", "include NOSUCH\n",
+                        'options A="unterminated\n', "options A B\n"):
+                self.conf(d, bad)
+                with self.assertRaises(C.ContractError, msg=bad):
+                    C.kernel_options(d, fb)
+
+    def test_include_order(self):
+        """config(8) in sys/amd64/conf with -I kernel/conf -I sys/amd64/conf: the current
+        directory, then sys/conf, then sys/amd64/conf, then kernel/conf. A kernel/conf file
+        never shadows FreeBSD's; it is found only when FreeBSD has no file of that name."""
+        files = {"sys/amd64/conf/GENERIC": b"options FROM_AMD64\n",
+                 "sys/conf/GENERIC": b"options FROM_SYS_CONF\n",
+                 "sys/conf/ONLY_SYS": b"options FROM_SYS_CONF\n"}
+        fb = C.DictReader(files, "x", "FreeBSD")
+        with tempfile.TemporaryDirectory() as d:
+            self.conf(d, "options FROM_KERNEL_CONF\n", name="GENERIC")
+            self.conf(d, "options FROM_KERNEL_CONF\n", name="ONLY_SYS")
+            self.conf(d, "options FROM_KERNEL_CONF\n", name="OURS")
+            for inc, want in (("GENERIC", "FROM_AMD64"), ("ONLY_SYS", "FROM_SYS_CONF"),
+                              ("OURS", "FROM_KERNEL_CONF")):
+                self.conf(d, f"include {inc}\n")
+                self.assertEqual(C.kernel_options(d, fb), {want}, inc)
+            # No DEFAULTS in sys/amd64/conf: config reads none (main.cc).
+            self.conf(d, "options X\n", name="DEFAULTS")
+            self.conf(d, "options Y\n")
+            self.assertEqual(C.kernel_options(d, fb), {"Y"})
+
+    def module_tree(self, d, files, makefile=None):
+        mdir = os.path.join(d, "kernel", "sys", "modules", "orbis")
+        os.makedirs(mdir, exist_ok=True)
+        for sub in ("compat/orbis", "compat/sce"):
+            os.makedirs(os.path.join(d, "kernel", "sys", sub), exist_ok=True)
+        with open(os.path.join(mdir, "Makefile"), "w") as f:
+            f.write(makefile or ".PATH:\t${.CURDIR}/../../compat/orbis ${.CURDIR}/../../compat/sce\n"
+                    "KMOD=\torbis\nSRCS=\ta.c \\\n\tb.c\nSRCS+=\topt_x.h\n")
+        for rel, text in files.items():
+            with open(os.path.join(d, "kernel", "sys", rel), "w") as f:
+                f.write(text)
+
+    def test_module_depends(self):
+        ok = "MODULE_DEPEND(orbis, sem, 1, 1, 1);\n"
+        with tempfile.TemporaryDirectory() as d:
+            # A source of the kld outside compat/orbis counts (compat/sce/b.c).
+            self.module_tree(d, {"compat/orbis/a.c": "", "compat/sce/b.c": ok})
+            self.assertEqual(C.module_depends(d), {"sem"})
+            # A file in compat/orbis that is not in SRCS does not.
+            self.module_tree(d, {"compat/orbis/a.c": "", "compat/sce/b.c": "",
+                                 "compat/orbis/c.c": ok})
+            self.assertEqual(C.module_depends(d), set())
+            with self.assertRaises(C.ContractError):
+                self.module_tree(d, {}, ".PATH: /elsewhere\nSRCS= a.c\n")
+                C.module_depends(d)
+        for fool in ("#if 0\n" + ok + "#endif\n",
+                     "#ifdef NEVER\n" + ok + "#else\n#endif\n",
+                     "#if 1\n#else\n" + ok + "#endif\n",
+                     'static const char *s = "MODULE_DEPEND(orbis, sem, 1, 1, 1)";\n',
+                     'const char *a = "/*"; ' + ok + 'const char *b = "*/";\n',
+                     "/* " + ok + " */\n", "// " + ok,
+                     "\t" + ok, "x; " + ok,
+                     "MODULE_DEPEND(orbis, sem, 1, 2, 3);\n", "MODULE_DEPEND(sce, sem, 1, 1, 1);\n",
+                     "#define D \\\n" + ok):
+            self.assertEqual(C.module_depends_in(fool), set(), fool)
+        self.assertEqual(C.module_depends_in("#if 0\n#endif\n" + ok), {"sem"})
+        self.assertEqual(C.module_depends_in(
+            'const char *a = "*/";\nMODULE_DEPEND(orbis, mqueuefs, 1, 1, 1);\n'), {"mqueuefs"})
+
+    def test_compat_set(self):
+        for text, want in (('compat_set=""\n', ""), ('compat_set="native"  # x\n', "native"),
+                           ("compat_set=native # x\n", "native"), ("compat_set = native\n", "native"),
+                           ("# compat_set=x\nsysnames=\"a\"\n", "native"), ("", "native")):
+            self.assertEqual(C.read_compat_set(text), want, text)
+        for bad in ('compat_set=""\ncompat_set="native"\n', "compat_set=a b\n",
+                    'compat_set="a" b\n', "not a config line\n"):
+            with self.assertRaises(C.ContractError, msg=bad):
+                C.read_compat_set(bad)
+
+    def test_visibility(self):
+        src = (b"DECLARE_MODULE(sem, sem_mod, SI_SUB_SYSV_SEM, SI_ORDER_FIRST);\n"
+               b"MODULE_VERSION(sem, 1);\n"
+               b"int\nsys_ksem_close(struct thread *td, struct ksem_close_args *uap)\n{\n"
+               b"\treturn (sys_ksem_post(td, NULL));\n}\n"
+               b"static int\nsys_ksem_post(struct thread *td, void *uap)\n{\n}\n"
+               b"static int sys_ksem_wait(struct thread *, void *);\n"
+               b"int\nsys_ksem_wait(struct thread *td, void *uap)\n{\n}\n")
+        fb = C.DictReader({"sys/kern/uipc_sem.c": src}, "x", "FreeBSD")
+        self.assertEqual(C.function_visibility(fb, "sem", "sys_ksem_close"), "extern")
+        self.assertEqual(C.function_visibility(fb, "sem", "sys_ksem_post"), "static")
+        self.assertEqual(C.function_visibility(fb, "sem", "sys_ksem_wait"), "static")
+        with self.assertRaises(C.ContractError):
+            C.function_visibility(fb, "sem", "sys_ksem_open")
+        fb = C.DictReader({"sys/kern/uipc_sem.c": src.replace(b"(sem, 1)", b"(sem, 2)")}, "x")
+        with self.assertRaises(C.ContractError):
+            C.function_visibility(fb, "sem", "sys_ksem_close")
 
 
 class Round3(unittest.TestCase):
@@ -389,7 +723,8 @@ class Round3(unittest.TestCase):
         # 188 is COMPAT11 and 599 has no entry: an override there is refused.
         for nr in (188, 599):
             self.refused(lambda: C.gen_master([rec(nr, "adapter", overrides_freebsd=True,
-                                                   override_reason="r")], fb), "no live STD")
+                                                   override_reason="r")], fb, ENV),
+                          "no live STD")
 
 
 class Lock(unittest.TestCase):
@@ -466,6 +801,32 @@ class Repo(unittest.TestCase):
         for path, text in files.items():
             with open(os.path.join(C.REPO, path)) as f:
                 self.assertEqual(f.read(), text, path)
+
+    def test_report(self):
+        inp = C.Inputs(C.REPO, orbdata(), None, LOCK)
+        fb_text = subprocess.run(["git", "-C", os.environ.get("FREEBSD_SRC", os.path.expanduser(
+            "~/src/orbkit-dev/freebsd-src")), "show",
+            f"{C.read_freebsd_pin(C.REPO)}:sys/kern/syscalls.master"],
+            capture_output=True).stdout
+        if not fb_text:
+            self.skipTest("no FreeBSD checkout")
+        inp.freebsd = C.DictReader({"sys/kern/syscalls.master": fb_text}, "x", "FreeBSD")
+        text = C.report(inp, ["libkernel"])
+        self.assertIn("| nr | name | libraries | class | status | live | fact | FreeBSD entry "
+                      "| test |", text)
+        self.assertIn("| 1 | exit | 1 | freebsd | implemented | yes | stub | STD | "
+                      "tests/orbis/images/syscalls.c |", text)
+        self.assertIn("| 188 | stat | 0 | freebsd | missing | no | stub | COMPAT11 |  |", text)
+        self.assertIn("| 400 | ksem_close | 0 | freebsd | missing | no | stub | NOSTD |  |", text)
+        self.assertIn("| 417 |  | 0 | undecided (S06) |  | no |  | STD |  |", text)
+        self.assertIn("| 454 |  | 1 | undecided (S06) |  | no |  | STD |  |", text)
+        self.assertIn("- reached, no class (no record, not undecided): 0 (none)", text)
+        self.assertIn("- undecided (S06), no record: 5 (417, 421, 422, 423, 454)", text)
+        self.assertIn("- freebsd records over a NOSTD entry, not live yet: 16", text)
+        inp.undecided = [417, 421, 422, 423]
+        text = C.report(inp, ["libkernel"])
+        self.assertIn("| 454 |  | 1 | no class |  | no |  | STD |  |", text)
+        self.assertIn("- reached, no class (no record, not undecided): 1 (454)", text)
 
 
 ORBDATA = os.environ.get("ORBDATA", os.path.expanduser("~/src/orbkit-dev/orbdata"))

@@ -4,6 +4,14 @@
  */
 #include "sce_test.h"
 
+/* ENOSYS probes: numbers with no live record, called to see ENOSYS, the orbis_nosys log line
+ * and orbis:::nosys. tools/contracts/contracts.py check refuses a live record on any
+ * ENOSYS_PROBE_* number, and tests/orbis/run.py reads these lines for its nosys checks. */
+#define ENOSYS_PROBE_INSIDE 650
+#define ENOSYS_PROBE_BEYOND 5000
+#define STR_(x) #x
+#define STR(x) STR_(x)
+
 static int fails;
 
 static void check(int bit, int ok, const char *what)
@@ -49,11 +57,13 @@ int main(void)
     r = sc6(NR_MUNMAP, 0x10000, 0, 0, 0, 0, 0, &f);
     check(8, f && r == EINVAL, "munmap(len 0) fails EINVAL");
 
-    r = sc6(650, 0, 0, 0, 0, 0, 0, &f);
-    check(9, f && r == ENOSYS, "syscall 650 (inside the table) fails ENOSYS");
+    r = sc6(ENOSYS_PROBE_INSIDE, 0, 0, 0, 0, 0, 0, &f);
+    check(9, f && r == ENOSYS,
+          "syscall " STR(ENOSYS_PROBE_INSIDE) " (inside the table) fails ENOSYS");
 
-    r = sc6(5000, 0, 0, 0, 0, 0, 0, &f);
-    check(10, f && r == ENOSYS, "syscall 5000 (beyond the table) fails ENOSYS");
+    r = sc6(ENOSYS_PROBE_BEYOND, 0, 0, 0, 0, 0, 0, &f);
+    check(10, f && r == ENOSYS,
+          "syscall " STR(ENOSYS_PROBE_BEYOND) " (beyond the table) fails ENOSYS");
 
     return fails;
 }
