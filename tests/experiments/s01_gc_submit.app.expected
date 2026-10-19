@@ -1,0 +1,14 @@
+<118>run.begin s01_gc_submit
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>run.call s01 sceKernelGetDirectMemorySize
+<118>run.call s01 sceKernelAllocateDirectMemory
+<118>run.call s01 sceKernelMapDirectMemory
+<118>sce.submit S1 allocate rc 0x0 phys 0x10000
+<118>sce.submit S1 map rc 0x0 va 0x200370000
+<118>sce.submit open /dev/gc rc 14 failed 0
+<118>sce.submit S2 submit rc 0 failed 0 polls 149 label 1
+<118>sce.submit S3 submit high bits set rc 0 failed 0 polls 118 label 2
+<118>sce.submit S4 submit-and-flip token 0 rc 0 failed 0 polls 0 label 3
+<118>sce.submit S5 submit CCB only rc 0 failed 0 polls -1 label 3
+# console: GPU protection fault (CPF read, unmapped VA 0x240370000), exception 0xa0d0c005 GPU_FAULT_PAGE_FAULT_ASYNC; the title was killed (App Crash reason 0xa0d0c005), gpudump ran, the console stayed up

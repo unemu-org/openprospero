@@ -1,0 +1,14 @@
+<118>run.begin s01_gc_probe
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.gc G1 open /dev/gc rc 14 failed 0
+<118>sce.gc G2 0xc010810b rc 0 failed 0 out 00000200 00000200 00000000 00000000
+<118>sce.gc G3 0xc0088101 {0,0} rc 0 failed 0 after 00000000 00000000
+<118>sce.gc G4 mmap doorbell rc 0x0 failed 0 low14 0x0
+<118>sce.gc G5 submit count 0 rc 0 failed 0
+<118>sce.gc G6 submit one NOP packet rc -2142502896 failed 1
+<118>sce.gc G7 submit queue 7 count 0 rc 0 failed 0
+<118>sce.gc G8 unknown 0xc00881ff rc 22 failed 1
+<118>sce.gc G9 0xc0048116 SubmitDone rc 0 failed 0
+<118>sce.gc close rc 0 failed 0
+<118>run.end s01_gc_probe

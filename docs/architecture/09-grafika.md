@@ -225,6 +225,13 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   startowe shadera z `RSRC2` dekoduje `opgpu-drawstate`; test różnicowy działa na MoltenVK, lavapipe
   dochodzi w CI na Legionie.
 
+- **Submit na PS4 nie sprawdza adresów IB (S01, pomiar PS4 11.00 2026-10-19 przez aplikację-gospodarza,
+  `tests/experiments/s01_gc_submit.app.expected`):** `/dev/gc` otwiera się w procesie gry, zwykłe
+  submity wykonują się na GPU, a IB poza przestrzenią procesu przechodzi przez ioctl bez błędu; GPU
+  zgłasza asynchroniczny błąd strony (`GPU_FAULT_PAGE_FAULT_ASYNC`, 0xa0d0c005), a system zabija
+  tylko ten tytuł. Wykonawca `opgpu` ma więc tak samo polegać na tłumaczeniu adresów (tablica `MAP`)
+  i kończyć błędem tylko proces, który go wywołał, nigdy hosta.
+
 ## Spójność pamięci
 
 PS4 ma wspólną pamięć CPU i GPU: gra pisze dane CPU i czyta wyniki GPU bez kopiowania. `opgpu` musi

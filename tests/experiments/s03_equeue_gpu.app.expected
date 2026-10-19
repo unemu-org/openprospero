@@ -1,0 +1,18 @@
+<118>run.begin s03_equeue_gpu
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.eqgpu G1 kqueue rc 14 failed 0
+<118>sce.eqgpu G2 graphics 0x40 rc 0 failed 0
+<118>sce.eqgpu G3 display flip port 0 rc 1 failed 0
+<118>sce.eqgpu G3 display flip port 0 ev 0 ident 0x6000000000000 filter -13 flags 0x4000 fflags 0x0 data 0x16 udata 0x16
+<118>sce.eqgpu G3 display vblank port 0 rc 1 failed 0
+<118>sce.eqgpu G3 display vblank port 0 ev 0 ident 0x7000000000000 filter -13 flags 0x4000 fflags 0x0 data 0x16 udata 0x17
+<118>sce.eqgpu G4 display unknown type rc 1 failed 0
+<118>sce.eqgpu G4 display unknown type ev 0 ident 0x7fff000000000000 filter -13 flags 0x4000 fflags 0x0 data 0x9 udata 0x1f
+<118>sce.eqgpu G5 gpu exception rc 0 failed 0
+<118>sce.eqgpu G5 cpumode rc 0 failed 0
+<118>sce.eqgpu G6 wait 0 rc 0 failed 0
+<118>sce.eqgpu G6 wait 1 rc 0 failed 0
+<118>sce.eqgpu G6 wait 2 rc 0 failed 0
+<118>sce.eqgpu close rc 0 failed 0
+<118>run.end s03_equeue_gpu
