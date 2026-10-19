@@ -1,0 +1,261 @@
+#!/bin/sh
+#
+# The M0 check in one command (op-bmr.40), then a one-screen summary.
+#
+# Usage: tools/check.sh [all|kernel|--help]
+#   all     (default) pins, build.sh all, mkimage.sh, tools/qemu/smoke.py, tests/orbis/run.py
+#   kernel  pins and build.sh kernel only: no image, no boot. It takes the lock all the same:
+#           build.sh applies the patches to the FreeBSD tree and writes the shared obj
+#
+# Exit status: 0 only when every step passed on pinned sources; 1 when a step failed; 3 when
+# the image is in use; 4 when every step passed but OP_PIN_OVERRIDE=1 (summary "UNPINNED": an
+# overridden run never reports a clean pass); 129/130/143 on HUP/INT/TERM (the running step
+# gets the signal too).
+#
+# Environment: as tools/build/build.sh (FREEBSD_SRC, MAKEOBJDIRPREFIX, JOBS, OP_PIN_OVERRIDE,
+# SOURCE_DATE_EPOCH, REPRODUCIBLE) and tests/orbis/run.py (PS4ABI_CONSOLE_RUN). Logs go to
+# $MAKEOBJDIRPREFIX/check/<date>/.
+#
+# The lock: $MAKEOBJDIRPREFIX/image and the obj tree are shared by every run. The check takes
+# $MAKEOBJDIRPREFIX/image.lock, a symbolic link whose target is the owner's pid and
+# process start time (LC_ALL=C ps -o lstart), so a reused pid is seen as stale. It refuses to start
+# while a live owner holds the lock, or while a QEMU process uses an image under
+# $MAKEOBJDIRPREFIX/image. A stale lock is not taken over: the check names it and stops, and a
+# person removes it. The lock and the QEMU test protect check.sh runs against each other only:
+# tools/qemu/run.sh, smoke.py and tests/orbis/run.py started by hand take no lock, and the
+# QEMU test sees only a VM that is already running.
+#
+# The QEMU pin: the pins step compares the version that qemu-system-x86_64 --version prints
+# with QEMU_TAG. It cannot see which commit or patches the binary was built from.
+#
+# Signals: every step runs in its own process group (job control, set -m: a background job of
+# a shell without it starts with SIGINT ignored, so Ctrl-C would not reach it). On HUP, INT or
+# TERM the check sends TERM to the step's group, KILL after 5 s, and exits 129/130/143; the
+# lock is released on exit only. A signal that lands between the fork of a step and the shell
+# learning its pid is held until the pid is known. Steps read /dev/null: with job control a
+# background step that read the terminal would stop on SIGTTIN.
+#
+# Limit: SIGKILL of check.sh (or a crash) cannot run the cleanup. The step's process group
+# then runs on, and the lock reads as stale (dead pid). The pgid of the last step is in
+# $MAKEOBJDIRPREFIX/image.lock.step; the stale-lock message prints it. A person kills that
+# group and removes both files. The message prints the group's processes (pid, start time,
+# command), because the number can be reused; when the group is gone it says so. SIGKILL of
+# check.sh during the 5 s grace also leaves the KILL timer running: harmless, it only signals a
+# group that is already ending.
+#
+# A step that leaves processes in its group (exit 0, but a child still runs) fails: "left
+# processes in group N"; the group is then ended.
+#
+set -u
+set -m
+
+case "${1:-all}" in
+-h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+all|kernel) what=${1:-all} ;;
+*) echo "usage: $0 [all|kernel|--help]" >&2; exit 2 ;;
+esac
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$HOME/src/orbkit-dev/obj}
+FREEBSD_SRC=${FREEBSD_SRC:-$HOME/src/orbkit-dev/freebsd-src}
+export MAKEOBJDIRPREFIX FREEBSD_SRC
+. "$REPO/tools/pins"
+mkdir -p "$MAKEOBJDIRPREFIX"
+
+LOCK=$MAKEOBJDIRPREFIX/image.lock
+child=""
+# The start time of a process, the same in every locale (the default gives "pon. 19 paź …").
+lstart() {
+	LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//'
+}
+me="$$ $(lstart $$)"
+forking=0
+pending=""
+
+# Release the lock if it is ours. No "taken" flag: a signal between the ln and setting such a
+# flag left the lock behind (MEASURED, research note); the target (pid and start time) says
+# whose it is.
+unlock() {
+	if [ "$(readlink "$LOCK" 2>/dev/null)" = "$me" ]; then
+		[ -e "$LOCK.step" ] && unlink "$LOCK.step"
+		unlink "$LOCK"
+	fi
+	return 0
+}
+# A signal ends the running step's process group, then the check (the EXIT trap releases the
+# lock). The traps are set before the lock is taken, so a signal in between cannot leave it.
+# end_group <pgid>: TERM to the group, KILL after 5 s if any member is left.
+end_group() {
+	kill -TERM -- "-$1" 2>/dev/null || return 0
+	_g=0
+	while kill -0 -- "-$1" 2>/dev/null && [ $_g -lt 50 ]; do
+		sleep 0.1
+		_g=$((_g + 1))
+	done
+	kill -KILL -- "-$1" 2>/dev/null
+	return 0
+}
+stop() {
+	# Further signals are ignored here: a second Ctrl-C during the grace must not leave the step
+	# running and the lock taken (MEASURED, research note).
+	trap '' HUP INT TERM
+	if [ -n "$child" ]; then
+		kill -TERM -- "-$child" 2>/dev/null
+		# KILL after the grace, from a timer in its own group; waiting the step reaps the
+		# leader (a zombie leader keeps kill -0 on the group true).
+		( sleep 5; kill -KILL -- "-$child" ) </dev/null >/dev/null 2>&1 &
+		_timer=$!
+		wait "$child" 2>/dev/null
+		kill -KILL -- "-$child" 2>/dev/null
+		kill -KILL -- "-$_timer" 2>/dev/null
+		wait "$_timer" 2>/dev/null
+	fi
+	echo "check: $1, stopped" >&2
+	exit "$2"
+}
+on_signal() {
+	# Between the fork and child=$!: hold the signal until the step's pid is known.
+	if [ $forking = 1 ] && [ -z "$child" ]; then
+		pending="$1 $2"
+		return
+	fi
+	stop "$1" "$2"
+}
+trap unlock EXIT
+trap 'on_signal HUP 129' HUP
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+
+# owner_alive <lock target>: whether "<pid> <start time>" is a live process with that start.
+owner_alive() {
+	_pid=${1%% *}
+	_start=${1#* }
+	[ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null &&
+	    [ "$(lstart "$_pid")" = "$_start" ]
+}
+
+take_lock() {
+	for _try in 1 2; do
+		ln -s "$me" "$LOCK" 2>/dev/null && return 0
+		# The owner may have released it between ln and readlink: try once more.
+		_owner=$(readlink "$LOCK" 2>/dev/null) || continue
+		if owner_alive "$_owner"; then
+			echo "check: $MAKEOBJDIRPREFIX/image is in use by check pid ${_owner%% *}" \
+			    "(started ${_owner#* }; $LOCK)" >&2
+		else
+			echo "check: stale lock $LOCK ($_owner is gone); remove it by hand if no VM" \
+			    "run uses $MAKEOBJDIRPREFIX/image" >&2
+			if [ -r "$LOCK.step" ]; then
+				_pg=$(cat "$LOCK.step")
+				# The number may be reused: show who is in the group, a person decides.
+				if kill -0 -- "-$_pg" 2>/dev/null; then
+					echo "check: its last step's process group $_pg still exists:" >&2
+					LC_ALL=C ps -o pid,lstart,command \
+					    -p "$(pgrep -g "$_pg" | paste -sd, -)" >&2
+					echo "check: if these are the step's, kill -TERM -- -$_pg; then remove" \
+					    "$LOCK and $LOCK.step" >&2
+				else
+					echo "check: its last step's process group $_pg is gone; remove only" \
+					    "$LOCK and $LOCK.step" >&2
+				fi
+			fi
+		fi
+		return 1
+	done
+	echo "check: could not take $LOCK" >&2
+	return 1
+}
+
+take_lock || exit 3
+if [ "$what" = all ]; then
+	if pgrep -f "qemu-system.*$MAKEOBJDIRPREFIX/image" >/dev/null 2>&1; then
+		echo "check: a QEMU process uses $MAKEOBJDIRPREFIX/image:" >&2
+		pgrep -fl "qemu-system.*$MAKEOBJDIRPREFIX/image" >&2
+		exit 3
+	fi
+fi
+
+LOGS=$MAKEOBJDIRPREFIX/check/$(date '+%Y%m%d-%H%M%S')
+mkdir -p "$LOGS"
+SUMMARY=""
+failed=0
+t_all=$(date +%s)
+
+# run <name> <command...>: one step in the background (so a signal reaches it), its log in
+# $LOGS/<name>.log; later steps are skipped after a failure.
+run() {
+	name=$1; shift
+	if [ $failed = 1 ]; then
+		SUMMARY="$SUMMARY
+SKIP  $name"
+		return
+	fi
+	t0=$(date +%s)
+	printf '==> %-12s ' "$name"
+	forking=1
+	"$@" < /dev/null > "$LOGS/$name.log" 2>&1 &
+	child=$!
+	echo "$child" > "$LOCK.step"
+	forking=0
+	# shellcheck disable=SC2086
+	[ -n "$pending" ] && stop $pending
+	if wait "$child"; then res=PASS; else res=FAIL; failed=1; fi
+	# A step must not leave processes in its group (a QEMU, a server): the step fails and the
+	# group is ended (TERM, KILL after the grace). The leader is reaped by now, so the group
+	# exists only if other members do.
+	if kill -0 -- "-$child" 2>/dev/null; then
+		echo "check: step $name left processes in group $child:" >> "$LOGS/$name.log"
+		LC_ALL=C ps -o pid,lstart,command -p "$(pgrep -g "$child" | paste -sd, -)" \
+		    >> "$LOGS/$name.log" 2>&1
+		res="FAIL (left processes in group $child)"; failed=1
+		end_group "$child"
+	fi
+	unlink "$LOCK.step"
+	child=""
+	dt=$(( $(date +%s) - t0 ))
+	echo "$res ${dt} s"
+	SUMMARY="$SUMMARY
+$res  $name  ${dt} s  $LOGS/$name.log"
+}
+
+# The pins: FreeBSD commit and tree (as build.sh checks them), and the QEMU that boots the
+# image: its version must be the pinned one.
+pins() {
+	pin_check FreeBSD "$FREEBSD_SRC" "$FREEBSD_COMMIT" || return 1
+	freebsd_tree_check "$FREEBSD_SRC" "$REPO/tools/build/patches" || return 1
+	echo "FreeBSD $FREEBSD_BRANCH $FREEBSD_COMMIT + $FREEBSD_PATCHES"
+	[ "$what" = all ] || return 0
+	q=$(command -v "${QEMU:-qemu-system-x86_64}") || { echo "no QEMU in PATH"; return 1; }
+	line=$("$q" --version | head -1)
+	v=$(echo "$line" | sed -n 's/^QEMU emulator version \([0-9][0-9.]*\).*/\1/p')
+	echo "QEMU $q: $line"
+	if [ "$v" != "${QEMU_TAG#v}" ]; then
+		pin_fail "QEMU $q is version '${v:-?}' (\"$line\"), tools/pins wants ${QEMU_TAG#v}" ||
+		    return 1
+	fi
+}
+
+run pins pins
+if [ "$what" = all ]; then
+	run build "$REPO/tools/build/build.sh" all
+	run mkimage "$REPO/tools/build/mkimage.sh"
+	run smoke python3 "$REPO/tools/qemu/smoke.py" --log "$LOGS/smoke-console.log"
+	run orbis python3 "$REPO/tests/orbis/run.py" --out "$LOGS/orbis"
+else
+	run build "$REPO/tools/build/build.sh" kernel
+fi
+
+if [ $failed = 1 ]; then
+	verdict=FAIL; rc=1
+elif [ "${OP_PIN_OVERRIDE:-0}" = 1 ]; then
+	verdict="UNPINNED (every step passed, but OP_PIN_OVERRIDE=1)"; rc=4
+else
+	verdict=PASS; rc=0
+fi
+echo
+echo "check ($what): $verdict in $(( $(date +%s) - t_all )) s"
+echo "$SUMMARY" | sed '/^$/d'
+if [ "$what" = all ] && [ $failed = 0 ]; then
+	echo "orbis checks passed: $(grep -c '^PASS' "$LOGS/orbis.log" 2>/dev/null || echo 0)"
+fi
+exit $rc

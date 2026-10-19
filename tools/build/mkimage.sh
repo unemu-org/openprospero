@@ -17,11 +17,21 @@ set -eu
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 FREEBSD_SRC=${FREEBSD_SRC:-$HOME/src/orbkit-dev/freebsd-src}
+. "$REPO/tools/pins"
+pin_check FreeBSD "$FREEBSD_SRC" "$FREEBSD_COMMIT"
+# The same tree check as build.sh: the image installs from this tree.
+freebsd_tree_check "$FREEBSD_SRC" "$REPO/tools/build/patches"
+# Image timestamps (op-bmr.40): makefs -T and mkimg -t take SOURCE_DATE_EPOCH, so inode times,
+# the superblock time, the random seed of makefs and the GPT UUIDs do not depend on the run.
+source_date_epoch "$FREEBSD_SRC"
 MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$HOME/src/orbkit-dev/obj}
 LLVM_VERSION=${LLVM_VERSION:-21}
 IMAGE_SIZE=${IMAGE_SIZE:-6g}
 OUT=${1:-$MAKEOBJDIRPREFIX/image}
 export MAKEOBJDIRPREFIX
+LOCAL_MODULES=${LOCAL_MODULES:-orbis systrace_orbis opgpu}
+# shellcheck disable=SC2086
+module_check "$REPO" $LOCAL_MODULES || exit 2
 
 case "$(uname -s)" in
 Darwin)
@@ -46,7 +56,7 @@ mk() {
 	    -j"$JOBS" -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP TARGET=amd64 TARGET_ARCH=amd64 \
 	    KERNCONF=OPENPROSPERO KERNCONFDIR="$REPO/kernel/conf" \
 	    -DWITH_LOCAL_MODULES LOCAL_MODULES_DIR="$REPO/kernel/sys/modules" \
-	    LOCAL_MODULES="${LOCAL_MODULES:-orbis systrace_orbis opgpu}" \
+	    LOCAL_MODULES="$LOCAL_MODULES" \
 	    -DNO_ROOT DESTDIR="$STAGE" METALOG="$STAGE/METALOG" "$@"
 }
 
@@ -97,10 +107,11 @@ env -i LC_COLLATE=C sort -u "$STAGE/METALOG" > "$STAGE/METALOG.sorted"
 mv "$STAGE/METALOG.sorted" "$STAGE/METALOG"
 
 ( cd "$STAGE" && makefs -t ffs -B little -s "$IMAGE_SIZE" -D -N "$STAGE/etc" \
+    -T "$SOURCE_DATE_EPOCH" \
     -o label=rootfs -o version=2 -o softupdates=1 \
     "$OUT/rootfs.ufs" METALOG )
 
-mkimg -s gpt -f raw \
+mkimg -s gpt -f raw -t "$SOURCE_DATE_EPOCH" \
     -b "$STAGE/boot/pmbr" \
     -p freebsd-boot/bootfs:="$STAGE/boot/gptboot" \
     -p freebsd-ufs/rootfs:="$OUT/rootfs.ufs" \

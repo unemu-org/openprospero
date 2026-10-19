@@ -15,16 +15,15 @@
 #   QEMU_EXTRA   further patches from tools/qemu/patches/ by name, space-separated (default: none),
 #                e.g. QEMU_EXTRA=vhost-user-base-reconnect (op-5ry.34; not in ADR-011)
 #   JOBS         parallel jobs (default: hw.ncpu)
+#   OP_PIN_OVERRIDE=1  build although QEMU_SRC is not at the commit in tools/pins (warning)
 # Needs (Homebrew): git ninja meson pkg-config glib pixman libslirp.
 #
 # The checkout is never reset: a tree with changes other than our patch makes the script stop.
 set -eu
 
-QEMU_TAG=v11.1.2
-QEMU_COMMIT=4fc49f46dc95d4a27de2509e7fceb2931e91faeb
-QEMU_URL=https://gitlab.com/qemu-project/qemu.git
-
 HERE=$(cd "$(dirname "$0")" && pwd)
+# QEMU_TAG, QEMU_COMMIT, QEMU_URL and the patch names (op-bmr.40).
+. "$HERE/../pins"
 QEMU_SRC=${QEMU_SRC:-$HOME/src/orbkit-dev/qemu-src}
 QEMU_PREFIX=${QEMU_PREFIX:-$HOME/src/orbkit-dev/qemu-vhost}
 QEMU_PATCH=${QEMU_PATCH:-kick-pipe}
@@ -44,16 +43,23 @@ done
 if [ ! -d "$QEMU_SRC/.git" ]; then
 	git clone --depth 1 --branch "$QEMU_TAG" "$QEMU_URL" "$QEMU_SRC"
 fi
-head=$(git -C "$QEMU_SRC" rev-parse HEAD)
-if [ "$head" != "$QEMU_COMMIT" ]; then
-	echo "build-qemu-macos: $QEMU_SRC is at $head, want $QEMU_TAG ($QEMU_COMMIT)" >&2
-	exit 1
-fi
+pin_check "QEMU $QEMU_TAG" "$QEMU_SRC" "$QEMU_COMMIT" || exit 1
+
+# Only patches named in tools/pins (QEMU_PATCHES, QEMU_OPTIONAL_PATCHES); QEMU_EXTRA takes
+# optional ones only (op-bmr.40).
+# shellcheck disable=SC2086
+patch_dir_check "$HERE/patches" $QEMU_PATCHES $QEMU_OPTIONAL_PATCHES || exit 1
+for name in $QEMU_EXTRA; do
+	case " $QEMU_OPTIONAL_PATCHES " in
+	*" $name "*) ;;
+	*) echo "build-qemu-macos: QEMU_EXTRA names $name, not in QEMU_OPTIONAL_PATCHES (tools/pins)" >&2
+	   exit 2 ;;
+	esac
+done
 
 # Extra patches not asked for this time come out first, so the tree holds only what is wanted.
-for x in "$HERE"/patches/*.patch; do
-	name=$(basename "$x" .patch)
-	[ "$name" = vhost-user-kick-pipe ] && continue
+for name in $QEMU_OPTIONAL_PATCHES; do
+	x=$HERE/patches/$name.patch
 	case " $QEMU_EXTRA " in *" $name "*) continue ;; esac
 	if git -C "$QEMU_SRC" apply --reverse --check "$x" 2>/dev/null; then
 		echo "build-qemu-macos: reverting $name"

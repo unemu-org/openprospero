@@ -14,6 +14,22 @@ Bare metal (M8) używa tego samego kernela z innym zestawem sterowników, bez os
   `-DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP` (makefs, mkimg). macOS wymaga jednej łatki hosta
   (`tools/build/patches/macos-libsysdecode-mktables.patch`), trzymanej do czasu przyjęcia w
   upstreamie. Pełny build na Macu M5 Pro: około 20 minut (S08).
+- **Przypięte źródła i odtwarzalność (op-bmr.40, `docs/research/m0-pin-sources.md`).** `tools/pins`
+  przypina commit FreeBSD `stable/15`, wersję i commit QEMU oraz nazwane listy łatek. `build.sh`,
+  `mkimage.sh` i `build-qemu-macos.sh` odmawiają innego commitu, drzewa z innymi zmianami niż łatki
+  (porównanie treści, także plików nieśledzonych i ignorowanych) oraz modułu spoza
+  `kernel/sys/modules/<nazwa>`; `OP_PIN_OVERRIDE=1` daje ostrzeżenie, a `check.sh` raportuje wtedy
+  UNPINNED. Build idzie z `WITH_REPRODUCIBLE_BUILD` i `SOURCE_DATE_EPOCH` z czasu commitu przypięcia;
+  nasze moduły mapują ścieżkę `kernel/sys` tą samą flagą co `kmod.mk`. Wynik (MEASURED): dwa czyste
+  buildy kernela dają 2 592 identyczne pliki, także z innej ścieżki checkoutu i innego
+  `MAKEOBJDIRPREFIX`. Obraz różni się tylko GUID-ami GPT, bo `mkimg` na macOS ignoruje `-t` dla
+  UUID; system plików jest identyczny. Buildworld dwa razy nie był porównany (miejsce na dysku).
+- **Jedna komenda:** `tools/check.sh [all|kernel]` robi kontrolę przypięcia, build, obraz,
+  `smoke.py` i `tests/orbis/run.py`, podsumowanie na jeden ekran i kod wyjścia 0 tylko przy pełnym
+  sukcesie (pełny przebieg około 270 s). Blokada `obj/image.lock` chroni `check.sh` przed drugim
+  `check.sh` (osobno uruchomione `run.sh`, `smoke.py`, `run.py` sprawdza tylko test procesu QEMU);
+  krok, który zostawia procesy, to błąd. Ograniczenie: `SIGKILL` samego `check.sh` zostawia
+  blokadę jako nieaktualną, a komunikat wskazuje grupę procesów do sprawdzenia.
 - **Obraz:** QCOW2 z czystego buildu bez uprawnień roota (`installworld -DNO_ROOT`, makefs,
   mkimg; tak jak `release/tools/vmimage.subr`), tworzony w CI ze smoke testem `tools/qemu/smoke.py`
   po każdym buildzie. Boot do powłoki w TCG na Macu: około 15 s.

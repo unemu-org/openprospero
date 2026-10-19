@@ -1,0 +1,176 @@
+# Pinned build sources (op-bmr.40). Shell-sourceable: `. tools/pins`.
+#
+# tools/build/build.sh, tools/build/mkimage.sh and tools/qemu/build-qemu-macos.sh check the
+# checkouts against these values and refuse a mismatch (named error "pin mismatch"). To build
+# from another commit on purpose, set OP_PIN_OVERRIDE=1: the scripts then print a warning and
+# go on. Changing a pin means changing this file in a commit, after the tests passed on it.
+
+# FreeBSD stable/15, the tree build.sh builds (FREEBSD_SRC). Our changes to it are the
+# patches below, applied by build.sh (tools/build/patches/README, ADR-011); the checkout may
+# hold exactly these and nothing else.
+FREEBSD_URL=https://git.freebsd.org/src.git
+FREEBSD_BRANCH=stable/15
+FREEBSD_COMMIT=03d26200a599dfab5dfe4a1b5f1d2356d6210ef7
+# macos-* patches only on macOS hosts.
+FREEBSD_PATCHES="systrace-abi-header macos-libsysdecode-mktables"
+
+# QEMU for macOS with vhost-user (tools/qemu/build-qemu-macos.sh, ADR-011). The default patch
+# is vhost-user-kick-pipe; vhost-user-base-reconnect is optional (QEMU_EXTRA, op-5ry.34).
+QEMU_URL=https://gitlab.com/qemu-project/qemu.git
+QEMU_TAG=v11.1.2
+QEMU_COMMIT=4fc49f46dc95d4a27de2509e7fceb2931e91faeb
+QEMU_PATCHES="vhost-user-kick-pipe"
+QEMU_OPTIONAL_PATCHES="vhost-user-base-reconnect"
+
+# Patch names in force on this host: FREEBSD_PATCHES without macos-* off macOS.
+freebsd_patches() {
+	for _n in $FREEBSD_PATCHES; do
+		case "$_n" in
+		macos-*) [ "$(uname -s)" = Darwin ] || continue ;;
+		esac
+		echo "$_n"
+	done
+}
+
+# patch_dir_check <dir> <names...>: every *.patch in <dir> is named, every name has a file.
+patch_dir_check() {
+	_dir=$1; shift
+	for _f in "$_dir"/*.patch; do
+		[ -e "$_f" ] || continue
+		_b=$(basename "$_f" .patch)
+		case " $* " in
+		*" $_b "*) ;;
+		*) echo "pin mismatch: $_f is not named in tools/pins" >&2; return 1 ;;
+		esac
+	done
+	for _n in "$@"; do
+		[ -f "$_dir/$_n.patch" ] || {
+			echo "pin mismatch: tools/pins names $_n, $_dir/$_n.patch is missing" >&2
+			return 1
+		}
+	done
+}
+
+# pin_fail <message>: a pin error, or a warning under OP_PIN_OVERRIDE=1.
+pin_fail() {
+	echo "pin mismatch: $1" >&2
+	if [ "${OP_PIN_OVERRIDE:-0}" = 1 ]; then
+		echo "warning: OP_PIN_OVERRIDE=1, building from an unpinned tree" >&2
+		return 0
+	fi
+	echo "(set OP_PIN_OVERRIDE=1 to build anyway)" >&2
+	return 1
+}
+
+# freebsd_tree_check <checkout> <patch dir>: the tree is the pinned commit plus exactly the
+# patches in force, by content. Files the patches do not touch must be unchanged and no
+# untracked file may exist (git status, real index); every file a patch touches must equal
+# its content in a temporary index made from the pinned commit with the patches applied
+# (`git apply --cached`). Comparing only the touched files keeps the check fast on a tree of
+# 100 000 files; the rest is covered by git status.
+freebsd_tree_check() {
+	_src=$1; _pd=$2
+	# shellcheck disable=SC2046
+	patch_dir_check "$_pd" $FREEBSD_PATCHES || return 1
+	_touched=""
+	for _n in $(freebsd_patches); do
+		_t=$(git -C "$_src" apply --numstat "$_pd/$_n.patch") || {
+			echo "patch error: git apply --numstat failed on $_pd/$_n.patch" >&2
+			return 1
+		}
+		_touched="$_touched
+$(echo "$_t" | cut -f3)"
+	done
+	_touched=$(echo "$_touched" | sed '/^$/d' | LC_ALL=C sort -u)
+	# Ignored files too (--ignored=matching): the pinned tree has none (MEASURED, research
+	# note m0-pin-sources), so any one is a change.
+	_changed=$(git -C "$_src" status --porcelain --untracked-files=all --ignored=matching |
+	    cut -c4- | LC_ALL=C sort -u)
+	_extra=$(echo "$_changed" | grep -vxF "$_touched" | sed '/^$/d' || true)
+	if [ -n "$_extra" ]; then
+		_list=$(echo "$_extra" | head -5 | tr '\n' ' ')
+		pin_fail "$_src has changes outside the patches (modified, untracked or ignored): $_list" ||
+		    return 1
+	fi
+	_idx=$(mktemp "${TMPDIR:-/tmp}/op-pin-index.XXXXXX")
+	unlink "$_idx"
+	_rc=0
+	if GIT_INDEX_FILE=$_idx git -C "$_src" read-tree "$FREEBSD_COMMIT" 2>/dev/null; then
+		for _n in $(freebsd_patches); do
+			GIT_INDEX_FILE=$_idx git -C "$_src" apply --cached "$_pd/$_n.patch" || {
+				echo "patch error: $_n does not apply to the pinned commit" >&2
+				_rc=1
+			}
+		done
+		# Word splitting: a touched path with a space breaks into names that do not exist,
+		# so the comparison below fails (closed), it never passes by mistake.
+		for _f in $_touched; do
+			[ $_rc = 0 ] || break
+			# A failing git show gives cmp empty input: a difference, so this fails closed.
+			if ! GIT_INDEX_FILE=$_idx git -C "$_src" show ":$_f" | cmp -s - "$_src/$_f"; then
+				pin_fail "$_src/$_f differs from the pinned commit plus the patches" || _rc=1
+			fi
+		done
+	else
+		pin_fail "the pinned commit $FREEBSD_COMMIT is not in $_src" || _rc=1
+	fi
+	[ -e "$_idx" ] && unlink "$_idx"
+	return $_rc
+}
+
+# module_check <repo> <modules...>: every LOCAL_MODULES entry is a direct child of
+# kernel/sys/modules, a real directory (not a symbolic link) with a Makefile. Only those get
+# kernel/sys/modules/Makefile.inc (bsd.init.mk includes a module's ../Makefile.inc), whose path
+# map assumes that depth (op-bmr.40). Used by build.sh and mkimage.sh.
+module_check() {
+	_r=$1; shift
+	for _m in "$@"; do
+		case "$_m" in
+		*/*|.|..|"")
+			echo "module error: LOCAL_MODULES entry '$_m' is not a direct child of" \
+			    "kernel/sys/modules" >&2
+			return 1 ;;
+		esac
+		_d=$_r/kernel/sys/modules/$_m
+		if [ -L "$_d" ]; then
+			echo "module error: $_d is a symbolic link" >&2
+			return 1
+		fi
+		if [ ! -d "$_d" ] || [ ! -f "$_d/Makefile" ]; then
+			echo "module error: $_d/Makefile is missing" >&2
+			return 1
+		fi
+	done
+}
+
+# SOURCE_DATE_EPOCH for build.sh and mkimage.sh: the commit time of the pinned FreeBSD commit
+# (as Makefile.inc1 does for packages). The version string's date is the base tree's; patches
+# and an overridden tree change the outputs anyway, so the pin's time stays the source. A
+# value from the caller is used, with a warning when it is not the pin's time.
+source_date_epoch() {
+	_pin=$(git -C "$1" show -s --format=%ct "$FREEBSD_COMMIT" 2>/dev/null || true)
+	if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+		_src="caller"
+	elif [ -n "$_pin" ]; then
+		SOURCE_DATE_EPOCH=$_pin; _src="pin $FREEBSD_COMMIT"
+	else
+		SOURCE_DATE_EPOCH=$(git -C "$1" show -s --format=%ct HEAD); _src="override tree HEAD"
+	fi
+	echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH ($_src)"
+	if [ "$SOURCE_DATE_EPOCH" != "$_pin" ]; then
+		echo "warning: SOURCE_DATE_EPOCH is not the pinned commit's time (${_pin:-unknown})" >&2
+	fi
+	export SOURCE_DATE_EPOCH
+}
+
+# pin_check <what> <checkout> <wanted commit>: refuse a checkout at another commit.
+pin_check() {
+	_have=$(git -C "$2" rev-parse HEAD 2>/dev/null) || {
+		pin_fail "$1 checkout $2 is not a git tree (tools/pins wants $3)"
+		return
+	}
+	if [ "$_have" != "$3" ]; then
+		pin_fail "$1 checkout $2 is at $_have, tools/pins wants $3"
+		return
+	fi
+}
