@@ -262,9 +262,8 @@ sys_dynlib_unload_prx(struct thread *td, struct dynlib_unload_prx_args *uap)
 	return (error);
 }
 
-/* 591 dynlib_dlsym(handle, name, void **addr). libkernel passes plain names
- * and, for module_start/module_stop, NID text (READ 0x2c04d); both are
- * accepted here (the NID form is assumed, console experiment E1). */
+/* 591 dynlib_dlsym(handle, name, void **addr). Console 11.00 accepts names
+ * only; sce_dynlib_dlsym hashes the name to find the exported NID. */
 int
 sys_dynlib_dlsym(struct thread *td, struct dynlib_dlsym_args *uap)
 {
@@ -354,7 +353,7 @@ sys_dynlib_get_info_ex(struct thread *td, struct dynlib_get_info_ex_args *uap)
 	if (obj == NULL) {
 		error = ESRCH;
 	} else {
-		info->size = sizeof(*info);
+		/* Console 11.00 copies out size as zero (the buffer is M_ZERO). */
 		strlcpy(info->name, obj->module.name, sizeof(info->name));
 		info->handle = obj->handle;
 		info->tls_index = obj->tls_index;

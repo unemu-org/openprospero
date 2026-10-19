@@ -69,7 +69,7 @@ struct sce_module_segment {
 };
 
 struct sce_module_info_ex {
-	uint64_t	size;			/* 0x000: 0x1a8 */
+	uint64_t	size;			/* 0x000: input 0x1a8, output 0 */
 	char		name[256];		/* 0x008 */
 	uint32_t	handle;			/* 0x108 */
 	uint32_t	tls_index;		/* 0x10c: u16 index; bits 16,17 flags */

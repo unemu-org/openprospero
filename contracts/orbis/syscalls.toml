@@ -2061,8 +2061,8 @@ class = "sony"
 overrides_freebsd = true
 override_reason = "Sony's dynlib_dlsym; stable/15 gives 591 to setcred (Sony range from 532, chapter 03)"
 proto = "int dynlib_dlsym(int handle, _In_z_ const char *name, _Out_ void **addr);"
-status = "partial"   # plain names and 11-character NID text; NID text acceptance assumed (console E1)
-test = "tests/orbis/dynlib/main.c#591 dlsym by NID text"
+status = "partial"   # names hashed to NIDs; no raw NID fallback (console 11.00, 2026-10-19)
+test = "tests/orbis/dynlib/main.c#591 dlsym by name returns the bound import"
 
 [[syscall]]
 nr = 592

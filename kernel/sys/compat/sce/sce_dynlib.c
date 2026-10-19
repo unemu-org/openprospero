@@ -887,14 +887,9 @@ sce_dynlib_dlsym(struct sce_obj *obj, const char *name, vm_offset_t *addrp)
 	const Elf64_Sym *sym;
 	char nid[12];
 
+	/* Console 11.00 hashes names; NID text is not a lookup fallback. */
 	sce_nid(name, nid);
 	sym = sce_find_export(obj, nid, NULL);
-	/* libkernel also asks for NID text, e.g. "BaOKcng8g88" for
-	 * module_start (READ 0x2c04d); accept an 11-character NID as itself
-	 * (assumed; console experiment E1). */
-	if (sym == NULL && strlen(name) == 11 &&
-	    strspn(name, sce_nid_alphabet) == 11)
-		sym = sce_find_export(obj, name, NULL);
 	if (sym == NULL)
 		return (ESRCH);
 	*addrp = obj->base + sym->st_value;

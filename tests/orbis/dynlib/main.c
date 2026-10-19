@@ -246,9 +246,15 @@ int main(void)
 	check(4, tls_value == 0x1235, "static TLS writable\n");
 
 	r = sc(591, testmod_handle, (long)"testmod_add", (long)&sym, 0, 0, 0, &f);
-	check(5, !f && r == 0 && sym == (void *)testmod_add, "591 dlsym(testmod, \"testmod_add\") == the bound import\n");
+	check(5, !f && r == 0 && sym != 0 && sym == (void *)testmod_add &&
+	      ((int (*)(int, int))sym)(2, 3) == 1005, "591 dlsym by name returns the bound import\n");
+	sym = 0;
 	r = sc(591, testmod_handle, (long)"ZZeejhEpSsc", (long)&sym, 0, 0, 0, &f);
-	check(6, !f && r == 0 && sym == (void *)testmod_add, "591 dlsym by NID text\n");
+	check(6, f && r == 3 && sym == 0, "591 dlsym by NID text fails ESRCH\n");
+	r = sc(591, testmod_handle, (long)"ZZeejhEpSsc#A#A", (long)&sym, 0, 0, 0, &f);
+	check(6, f && r == 3 && sym == 0, "591 dlsym by NID with suffix fails ESRCH\n");
+	r = sc(591, testmod_handle, (long)"module_start", (long)&sym, 0, 0, 0, &f);
+	check(7, f && r == 3 && sym == 0, "591 dlsym of module_start fails ESRCH\n");
 	r = sc(591, testmod_handle, (long)"no_such_symbol", (long)&sym, 0, 0, 0, &f);
 	check(7, f && r == 3, "591 dlsym of an unknown name fails ESRCH\n");
 	r = sc(591, 0, (long)"testmod_add", (long)&sym, 0, 0, 0, &f);
@@ -258,8 +264,8 @@ int main(void)
 	 * result and nothing from 0x1a8 on, so the last byte that differs from the pattern is
 	 * 0x1a7. That byte is the top byte of ref_count (u32 at 0x1a4), which is 0x00 for any count
 	 * below 2^24, including a count of 0: copyout writes it whatever its value, and 0x00 is
-	 * not 0xA5. The console experiment tests/experiments/m1_info_ex_size.c asks the same of
-	 * the PS4. */
+	 * not 0xA5. Console 11.00 also overwrites the input size with zero (op-s98.10,
+	 * tests/experiments/m1_info_ex_size.expected). */
 	{
 		u64 raw[0x200 / 8];
 		unsigned char *b = (unsigned char *)raw;
@@ -271,8 +277,24 @@ int main(void)
 		r = sc(608, 0, 1, (long)raw, 0, 0, 0, &f);
 		for (last = (int)sizeof(raw) - 1; last >= 0 && b[last] == 0xa5; last--)
 			;
-		check(30, !f && r == 0 && raw[0] == 0x1a8 && last == 0x1a7,
+		check(30, !f && r == 0 && raw[0] == 0 && last == 0x1a7,
 		      "608 writes its 0x1a8-byte result and nothing from 0x1a8 on\n");
+	}
+	{
+		static const u64 sizes[] = { 0x1b0, 0x1a0, 0x160, 0x130, 0 };
+		u64 raw[0x200 / 8];
+		unsigned char *b = (unsigned char *)raw;
+		int i, j, ok = 1;
+
+		for (i = 0; i < (int)(sizeof(sizes) / sizeof(sizes[0])); i++) {
+			memset(raw, 0xa5, sizeof(raw));
+			raw[0] = sizes[i];
+			r = sc(608, 0, 1, (long)raw, 0, 0, 0, &f);
+			ok &= f && r == 22 && raw[0] == sizes[i];
+			for (j = (int)sizeof(raw[0]); j < (int)sizeof(raw); j++)
+				ok &= b[j] == 0xa5;
+		}
+		check(30, ok, "608 rejects other sizes with EINVAL and leaves the buffer unchanged\n");
 	}
 
 	{
