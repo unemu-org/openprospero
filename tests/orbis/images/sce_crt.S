@@ -1,10 +1,12 @@
 /* Entry of a Sony-typed test executable: imgact_sce starts it at e_entry
- * with the native FreeBSD stack (argc at rsp). Align, call main, exit. */
+ * with the native FreeBSD stack (rdi pointing at argc). Align, call main, exit.
+ * amd64 exec_setregs() sets rdi to the address of argc; rsp is that address
+ * rounded so that rsp + 8 is 16-byte aligned, so it is argc's address or 8
+ * below it (READ sys/amd64/amd64/exec_machdep.c). main gets rdi. */
 	.text
 	.globl	_start
 	.type	_start,@function
 _start:
-	mov	%rsp, %rdi		/* main(long *ap): argc, argv, envp, auxv */
 	and	$-16, %rsp
 	call	main
 	mov	%eax, %edi

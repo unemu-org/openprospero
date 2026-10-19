@@ -33,6 +33,13 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   `COMPAT_FREEBSDn` w efektywnej konfiguracji kernela (bez niej makro po cichu daje `nosys`).
   Wpisy `NOSTD` z modułów (`ksem` 400–408, 441; `kmq` 457–462) wymagają `requires_module` i
   `MODULE_DEPEND(orbis, …)`, jak warstwa linux.
+- **Dwa ABI naraz (op-5xv.4, `docs/research/m1-parallel-abi.md`):** proces Orbis i proces FreeBSD
+  działają w jednym kernelu jednocześnie, każdy zablokowany w syscallu własnej tablicy (`ps -o emul`:
+  „Orbis ELF64” i „FreeBSD ELF64”), a te same numery dają semantykę swojego ABI (591: `setcred`
+  EINVAL kontra dynlib ESRCH; 304: ENOENT kontra ENOSYS bez sygnału). Proces Orbis nie dostaje
+  SIGSYS za nieznany numer (`SV_SIGSYS` wyłączone). Test: `tests/orbis/parallel.sh` w kroku `orbis`
+  `tools/check.sh`. Fork, exec i wait z procesu Orbis oraz kopia tablicy dynlib przy `fork`
+  (`EVENTHANDLER(process_fork)`, `rfork(RFMEM)` jako nazwany błąd) są w `op-s98.9`.
 - **Identyfikatory zegarów:** 232, 234, 235 to adaptery, bo Sony używa id ≥ 15 (np. `WaitEqueue`
   mierzy czas zegarem 15), a w `stable/15` id 15 to `CLOCK_PROCESS_CPUTIME_ID`. Znaczenie id Sony
   rozstrzyga eksperyment `s06_edge`.

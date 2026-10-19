@@ -46,7 +46,12 @@ DTRACE = (
     "-n 'syscall:orbis:dynlib_*:return /execname == \"dynlib_test\"/ "
     "{ printf(\"DT dynlib %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' "
     "-n 'syscall:orbis:orbis_kevent:return /execname == \"events\"/ "
-    "{ printf(\"DT return %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' &"
+    "{ printf(\"DT return %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' "
+    # op-5xv.4: both providers, each for its own half of the parallel test.
+    "-n 'syscall:orbis::entry /execname == \"parallel_orbis\"/ "
+    "{ printf(\"DT par orbis %d %s\\n\", pid, probefunc); }' "
+    "-n 'syscall:freebsd::entry /execname == \"parallel_native\"/ "
+    "{ printf(\"DT par native %d %s\\n\", pid, probefunc); }' &"
     " i=0; until grep -q DTRACE-READY /tmp/dt.out 2>/dev/null || [ $i -ge 120 ];"
     " do sleep 1; i=$((i+1)); done; echo dtrace-waited=$i"
 )
@@ -153,6 +158,27 @@ def main():
         r.check("S03 events: equeue on kqueue, Sony filters translated", "rc=0" in o
                 and "FAIL" not in o, o)
 
+        # op-5xv.4: a FreeBSD and an Orbis process at once (tests/orbis/parallel.sh).
+        o = r.sh("cd /root/orbis; t0=$(date +%s); sh ./parallel.sh; echo rc=$?; "
+                 "echo parallel-seconds=$(( $(date +%s) - t0 ))", 300)
+        r.image("tests/orbis/images/parallel_orbis.c", o, tag="orbis:")
+        r.image("tests/orbis/images/parallel_native.c", o, tag="native:")
+        m = re.search(r"parallel: pids orbis (\d+) native (\d+)", o)
+        par_pids = m.groups() if m else ("none", "none")
+        r.check("parallel: 601 in the Orbis process prints its klog line (mdbg_service)",
+                f"[{par_pids[0]} parallel_orbis] <118>parallel: 601 is mdbg_service in the Orbis "
+                "process" in o, o)
+        r.check("parallel: an Orbis and a FreeBSD process blocked in their own syscalls at once, "
+                "in every round", "rc=0" in o and "parallel: both ABIs blocked at once" in o
+                and "FAIL" not in o, o)
+        r.check("parallel: emul shows Orbis ELF64 and FreeBSD ELF64 side by side",
+                "parallel: emul of orbis/native: Orbis ELF64 FreeBSD ELF64" in o, o)
+        r.check("parallel: an Orbis child of a FreeBSD shell, killed by SIGTERM, reported to its "
+                "parent, and its table freed", re.search(
+                    r"orbis status 143 .* native status 0", o) is not None and re.search(
+                    r"sce_dynlib in use: before (\d+), while running \d+, after \1\b", o)
+                is not None, o)
+
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
         r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
              " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")
@@ -195,8 +221,15 @@ def main():
             (r"DT return orbis_kevent = 1 errno 0", "systrace: 363 kevent"),
         ]:
             r.check(what, re.search(want, o), "")
+        # Both providers fired for the driver's two processes; no claim about order (timing).
+        r.check("parallel: syscall:orbis fired for parallel_orbis (dynlib_dlsym) and "
+                "syscall:freebsd for parallel_native (setcred), by their pids",
+                f"DT par orbis {par_pids[0]} dynlib_dlsym" in o
+                and f"DT par native {par_pids[1]} setcred" in o, f"pids {par_pids}")
 
         o = r.sh("dmesg | grep -E 'unknown syscall|sce: pid' | sort | uniq -c")
+        r.check("parallel: the Orbis process's 304 logged as an unknown syscall",
+                re.search(r"pid \d+ \(parallel_orbis\): unknown syscall 304", o) is not None, o)
         r.check("unknown syscall logged", f"unknown syscall {INSIDE}" in o
                 and f"unknown syscall {BEYOND}" in o, o)
         r.check("unsupported mmap bit logged", "unsupported mmap: prot 0x11" in o, o)

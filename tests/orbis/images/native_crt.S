@@ -1,0 +1,18 @@
+/* Entry of a FreeBSD test executable built in the images' freestanding style
+ * (tests/orbis/build.py build_native): the kernel starts it at e_entry with
+ * rdi pointing at argc. Align, call main, exit.
+ * amd64 exec_setregs() sets rdi to the address of argc; rsp is that address
+ * rounded so that rsp + 8 is 16-byte aligned, so it is argc's address or 8
+ * below it (READ sys/amd64/amd64/exec_machdep.c). main gets rdi. */
+	.text
+	.globl	_start
+	.type	_start,@function
+_start:
+	and	$-16, %rsp
+	call	main
+	mov	%eax, %edi
+	mov	$1, %eax		/* exit */
+	syscall
+	hlt
+	.size	_start,.-_start
+	.section .note.GNU-stack,"",@progbits

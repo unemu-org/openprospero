@@ -160,6 +160,30 @@ def build_image(cc, lld, name, sources, out, defines=()):
     return exe
 
 
+ELFOSABI_FREEBSD = 9
+
+
+def build_native(cc, lld, name, sources, out):
+    """A FreeBSD executable in the images' freestanding style (op-5xv.4): the same clang flags
+    and lld, no libc, lld's default static layout, entry _start (images/native_crt.S). Nothing
+    Sony about it: e_type stays ET_EXEC and imgact_elf brands it by EI_OSABI, which must be
+    FreeBSD (checked here, not assumed from the target triple)."""
+    objs = []
+    for src in sources:
+        obj = os.path.join(out, f"{name}.{os.path.basename(src)}.o")
+        run([cc, *IMAGE_CFLAGS, "-c", src, "-o", obj])
+        objs.append(obj)
+    exe = os.path.join(out, name)
+    run([lld, "-static", "-nostdlib", "--no-dynamic-linker", "--build-id=none",
+         "-z", "noexecstack", "-e", "_start", *objs, "-o", exe])
+    data = open(exe, "rb").read(18)
+    # ELF magic; EI_CLASS 64-bit and EI_DATA little-endian; EI_OSABI FreeBSD; e_type ET_EXEC.
+    if data[:4] != b"\x7fELF" or data[4:6] != b"\x02\x01" or data[7] != ELFOSABI_FREEBSD \
+            or data[16:18] != b"\x02\x00":
+        sys.exit(f"build.py: {exe}: not a 64-bit little-endian ET_EXEC with EI_OSABI FreeBSD")
+    return exe
+
+
 def build_dynlib(orbsdk, out, dest, objdir):
     """S04: an own module (testmod.prx) and an own executable importing from it by NID, both
     through orbsdk's toolchain and post-link step (tools/orbis-elf.py), freestanding (no libc, no
@@ -338,10 +362,18 @@ def main():
                           objdir, [f'-DPAYLOAD_PATH="{elf}"'])
         os.replace(exe, os.path.join(dest, os.path.basename(exe)))
 
-    for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events"):
+    for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
+                 "parallel_orbis"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
+
+    # op-5xv.4: the FreeBSD half of the parallel-ABI test and its driver.
+    exe = build_native(cc, lld, "parallel_native", [os.path.join(IMAGES, "native_crt.S"),
+                                                    os.path.join(IMAGES, "parallel_native.c")],
+                       objdir)
+    os.replace(exe, os.path.join(dest, "parallel_native"))
+    shutil.copy2(os.path.join(HERE, "parallel.sh"), os.path.join(dest, "parallel.sh"))
 
     # Hardening (op-5xv.6): a Sony image imgact_sce accepts and then refuses after the new
     # address space exists (e_entry outside the text segment), for the leak check in run.py.

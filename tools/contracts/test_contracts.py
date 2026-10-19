@@ -854,7 +854,8 @@ class Anchors(unittest.TestCase):
 class Probes(unittest.TestCase):
     def test_probes_come_from_the_tests(self):
         probes = C.enosys_probes(C.REPO)
-        self.assertEqual(sorted(probes), [650, 5000])
+        self.assertEqual(sorted(probes), [304, 650, 5000])
+        self.assertEqual(probes[304], "tests/orbis/images/parallel_orbis.c")
         self.assertEqual(probes[650], "tests/orbis/images/syscalls.c")
 
     def test_live_record_on_a_probe(self):

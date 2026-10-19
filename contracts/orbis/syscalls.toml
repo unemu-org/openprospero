@@ -2033,7 +2033,7 @@ overrides_freebsd = true
 override_reason = "Sony's dynlib_dlsym; stable/15 gives 591 to setcred (Sony range from 532, chapter 03)"
 proto = "int dynlib_dlsym(int handle, _In_z_ const char *name, _Out_ void **addr);"
 status = "partial"   # plain names and 11-character NID text; NID text acceptance assumed (console E1)
-test = "tests/orbis/dynlib/main.c"
+test = "tests/orbis/dynlib/main.c#591 dlsym by NID text"
 
 [[syscall]]
 nr = 592
@@ -2122,7 +2122,7 @@ overrides_freebsd = true
 override_reason = "Sony's mdbg_service; stable/15 gives 601 to pdwait (Sony range from 532, chapter 03)"
 proto = "int orbis_mdbg_service(int op, _In_opt_ const void *arg1, _In_opt_ const void *arg2);"
 status = "partial"  # op 7 (text in rsi, console-settled 2026-09-26) only; every other op is logged and fails ENOSYS
-test = "tests/orbis/images/syscalls.c"
+test = "tests/orbis/run.py#parallel: 601 in the Orbis process prints its klog line (mdbg_service)"
 
 [[syscall]]
 nr = 602
