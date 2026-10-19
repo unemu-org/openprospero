@@ -1,0 +1,60 @@
+/* op-5xv.8: the privileged-call policy for Sony processes (docs/research/m1-privileged.md).
+ * The withheld numbers fail ENOSYS (they are UNIMPL, so nothing reaches FreeBSD's code, which
+ * makes even reboot safe to call here); sysarch passes only the fsbase operations. One line per
+ * check. Sysctl writes through 202 are a known gap (op-s98.11). Records:
+ * contracts/orbis/syscalls.toml (withheld, 165).
+ */
+#include "sce_test.h"
+
+#define NR_SYSARCH 165
+#define EPERM 1
+#define I386_SET_IOPERM 4
+#define AMD64_GET_FSBASE 128
+
+static int fails;
+
+static void check(int ok, const char *what)
+{
+    out(ok ? "ok   " : "FAIL ");
+    out(what);
+    out("\n");
+    if (!ok)
+        fails = 1;
+}
+
+/* Every number in the list fails ENOSYS with harmless arguments. */
+static int all_enosys(const int *nrs, int n)
+{
+    int f, i, ok = 1;
+    i64 r;
+    for (i = 0; i < n; i++) {
+        r = sc6(nrs[i], 0, 0, 0, 0, 0, 0, &f);
+        ok &= f && r == ENOSYS;
+    }
+    return ok;
+}
+
+int main(void)
+{
+    static const int kld[] = { 304, 305, 306, 307, 308, 309, 337, 444 };
+    static const int mnt[] = { 21, 22, 378 };
+    static const int sys[] = { 55, 85, 61, 45 };
+    static const int other[] = { 390, 50, 26 };
+    int f;
+    u64 fsbase = 0;
+    struct { unsigned int start, length; int enable; } io = { 0x80, 1, 1 };
+    i64 r;
+
+    check(all_enosys(kld, 8), "withheld kld* (304-309, 337, 444) fail ENOSYS");
+    check(all_enosys(mnt, 3), "withheld mount, unmount, nmount (21, 22, 378) fail ENOSYS");
+    check(all_enosys(sys, 4), "withheld reboot, swapon, chroot, ktrace (55, 85, 61, 45) fail ENOSYS");
+    check(all_enosys(other, 3), "withheld kenv, setlogin, ptrace (390, 50, 26) fail ENOSYS");
+
+    r = sc6(NR_SYSARCH, I386_SET_IOPERM, (i64)&io, 0, 0, 0, 0, &f);
+    check(f && r == EPERM, "165 sysarch(I386_SET_IOPERM) fails EPERM");
+    r = sc6(NR_SYSARCH, AMD64_GET_FSBASE, (i64)&fsbase, 0, 0, 0, 0, &f);
+    check(!f && r == 0, "165 sysarch(AMD64_GET_FSBASE) works");
+    r = sc6(NR_SYSARCH, 999, (i64)&fsbase, 0, 0, 0, 0, &f);
+    check(f && r == EINVAL, "165 sysarch with an unknown operation fails EINVAL");
+    return fails;
+}

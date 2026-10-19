@@ -179,6 +179,11 @@ def main():
                     r"sce_dynlib in use: before (\d+), while running \d+, after \1\b", o)
                 is not None, o)
 
+        # op-5xv.8: the privileged-call policy (withheld numbers, sysarch).
+        o = r.sh("cd /root/orbis; ./privileged; echo rc=$?")
+        r.image("tests/orbis/images/privileged.c", o)
+        r.check("privileged image: every check passes", "rc=0" in o and "FAIL" not in o, o)
+
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
         r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
              " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")

@@ -9,7 +9,7 @@
 #define	ORBIS_SYS_close	6
 #define	ORBIS_SYS_orbis_munmap	73
 #define	ORBIS_SYS_orbis_mprotect	74
-#define	ORBIS_SYS_sysarch	165
+#define	ORBIS_SYS_orbis_sysarch	165
 #define	ORBIS_SYS_orbis_sysctl	202
 #define	ORBIS_SYS_kqueue	362
 #define	ORBIS_SYS_orbis_kevent	363

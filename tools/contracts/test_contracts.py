@@ -797,6 +797,23 @@ class ParseMaster(unittest.TestCase):
             self.assertIn("did not read", str(e.exception))
 
 
+class Withheld(unittest.TestCase):
+    """op-5xv.8: a withheld record stays missing; the field is a one-line reason, freebsd only."""
+
+    def test_withheld(self):
+        w = rec(304, "freebsd", name="kldload", status="missing", withheld="kernel modules")
+        del w["test"]
+        C.check_records([w])
+        for status in C.LIVE:
+            with self.assertRaises(C.ContractError) as e:
+                C.check_records([dict(w, status=status, test="tests/orbis/run.py")])
+            self.assertIn("withheld from Sony processes", str(e.exception))
+        for bad in (dict(w, withheld=""), dict(w, withheld="a\nb"),
+                    dict(rec(650, status="missing"), withheld="x"), dict(w, withheld=3)):
+            with self.assertRaises(C.ContractError, msg=bad):
+                C.check_records([bad])
+
+
 class Anchors(unittest.TestCase):
     def test_anchor_names_a_check(self):
         C.check_test(4, "tests/orbis/images/syscalls.c#write(1, 16 bytes) = 16", C.REPO)

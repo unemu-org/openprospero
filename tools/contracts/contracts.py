@@ -52,7 +52,7 @@ IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 AUDIT = re.compile(r"AUE_[A-Z0-9_]+")
 RECORD_FIELDS = {"nr": int, "name": str, "fact": str, "class": str, "status": str, "test": str,
                  "proto": str, "freebsd": str, "audit": str, "overrides_freebsd": bool,
-                 "override_reason": str, "requires_module": str}
+                 "override_reason": str, "requires_module": str, "withheld": str}
 # Only these statuses give a live entry in the table; a `missing` record stays UNIMPL like a
 # number without a record (docs/research/m1-syscall-table.md, point 2).
 LIVE = ("partial", "implemented")
@@ -158,6 +158,14 @@ def check_records(records, repo=REPO):
             raise ContractError("contract", f"syscall {nr}: a live {r['class']} record needs proto")
         if "freebsd" in r and r["class"] == "sony":
             raise ContractError("contract", f"syscall {nr}: a sony call has no FreeBSD name")
+        if "withheld" in r:
+            w = r["withheld"]
+            if r["class"] != "freebsd" or not w.strip() or any(c in w for c in "\n\r\0"):
+                raise ContractError("contract", f"syscall {nr}: withheld is a one-line reason, "
+                                                "for freebsd records only")
+            if is_live(r):
+                raise ContractError("withheld", f"syscall {nr}: withheld from Sony processes "
+                                                f"({w}); it cannot be {r['status']}")
         if "requires_module" in r and (r["class"] != "freebsd"
                                        or r["requires_module"] not in MODULE_SOURCES):
             raise ContractError("contract", f"syscall {nr}: requires_module is for freebsd "
@@ -1241,6 +1249,9 @@ def report(inp, libraries):
         got = pending.get(kind, [])
         summary.append(f"- freebsd records over a {kind} entry, not live yet: {len(got)} "
                        f"({fmt_nrs(got)})")
+    withheld = sorted(r["nr"] for r in inp.records if "withheld" in r)
+    summary.append(f"- withheld from Sony processes (policy, op-5xv.8): {len(withheld)} "
+                   f"({fmt_nrs(withheld)})")
     summary += struct_summary(inp.structs)
     return "\n".join(summary + [""] + rows) + "\n"
 

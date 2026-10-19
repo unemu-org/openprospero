@@ -42,6 +42,10 @@ struct orbis_mprotect_args {
 	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
 	char prot_l_[PADL_(int)]; int prot; char prot_r_[PADR_(int)];
 };
+struct orbis_sysarch_args {
+	char op_l_[PADL_(int)]; int op; char op_r_[PADR_(int)];
+	char parms_l_[PADL_(char *)]; char * parms; char parms_r_[PADR_(char *)];
+};
 struct orbis_sysctl_args {
 	char name_l_[PADL_(const int *)]; const int * name; char name_r_[PADR_(const int *)];
 	char namelen_l_[PADL_(u_int)]; u_int namelen; char namelen_r_[PADR_(u_int)];
@@ -119,6 +123,7 @@ struct dynlib_get_list2_args {
 };
 int	sys_orbis_munmap(struct thread *, struct orbis_munmap_args *);
 int	sys_orbis_mprotect(struct thread *, struct orbis_mprotect_args *);
+int	sys_orbis_sysarch(struct thread *, struct orbis_sysarch_args *);
 int	sys_orbis_sysctl(struct thread *, struct orbis_sysctl_args *);
 int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
@@ -135,6 +140,7 @@ int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args
 int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_munmap	AUE_MUNMAP
 #define	ORBIS_SYS_AUE_orbis_mprotect	AUE_MPROTECT
+#define	ORBIS_SYS_AUE_orbis_sysarch	AUE_SYSARCH
 #define	ORBIS_SYS_AUE_orbis_sysctl	AUE_SYSCTL
 #define	ORBIS_SYS_AUE_orbis_kevent	AUE_KEVENT
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP

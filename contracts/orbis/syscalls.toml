@@ -140,6 +140,7 @@ name = "mount"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.dmfMGDoshB4"   # no stub; export dmfMGDoshB4 reaches only syscall 21
 class = "freebsd"
 status = "missing"
+withheld = "mounting file systems (op-5xv.8)"
 
 [[syscall]]
 nr = 22
@@ -147,6 +148,7 @@ name = "unmount"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.tpThrBsInto"   # no stub; export tpThrBsInto reaches only syscall 22
 class = "freebsd"
 status = "missing"
+withheld = "mounting file systems (op-5xv.8)"
 
 [[syscall]]
 nr = 23
@@ -175,6 +177,7 @@ name = "ptrace"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.ZtQi1QZANgc"   # no stub; export ZtQi1QZANgc reaches only syscall 26
 class = "freebsd"
 status = "missing"
+withheld = "debugging other processes (op-5xv.8)"
 
 [[syscall]]
 nr = 27
@@ -294,6 +297,7 @@ name = "ktrace"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3IO4pYlBzGU"   # no stub; export 3IO4pYlBzGU reaches only syscall 45
 class = "freebsd"
 status = "missing"
+withheld = "kernel tracing (op-5xv.8)"
 
 [[syscall]]
 nr = 47
@@ -315,6 +319,7 @@ name = "setlogin"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x640]"   # stub @0x640 (no export)
 class = "freebsd"
 status = "missing"
+withheld = "the session's login name (op-5xv.8)"
 
 [[syscall]]
 nr = 53
@@ -336,6 +341,7 @@ name = "reboot"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x620]"   # stub @0x620 (no export)
 class = "freebsd"
 status = "missing"
+withheld = "system restart (op-5xv.8)"
 
 [[syscall]]
 nr = 56
@@ -378,6 +384,7 @@ name = "chroot"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.AKknh8Cx-V8"   # no stub; export AKknh8Cx-V8 reaches only syscall 61
 class = "freebsd"
 status = "missing"
+withheld = "changing the root directory (op-5xv.8)"
 
 [[syscall]]
 nr = 65
@@ -463,6 +470,7 @@ name = "swapon"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Q-AesC937KM"   # no stub; export Q-AesC937KM reaches only syscall 85
 class = "freebsd"
 status = "missing"
+withheld = "swap devices (op-5xv.8)"
 
 [[syscall]]
 nr = 86
@@ -748,9 +756,12 @@ status = "missing"
 nr = 165
 name = "sysarch"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf70]"   # sysarch @0xf70: nr 165, kernel_arity 2; amd64_set_fsbase (3SVaehJvYFk) also reaches 165
-class = "freebsd"
+class = "adapter"   # S06 classes it freebsd; op-5xv.8 limits the operations: AMD64_GET/SET_FSBASE pass, I386_SET_IOPERM fails EPERM, the rest EINVAL (sce_priv.c)
+overrides_freebsd = true
+override_reason = "adapter over FreeBSD's sysarch: only the fsbase operations Sony userspace reaches (op-5xv.8)"
+proto = "int orbis_sysarch(int op, _In_z_ char *parms);"
 status = "implemented"
-test = "tests/orbis/dynlib/main.c"
+test = "tests/orbis/dynlib/main.c#sysarch(AMD64_SET_FSBASE)"
 
 [[syscall]]
 nr = 182
@@ -1000,6 +1011,7 @@ name = "kldload"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.wxmwEoR8Uuw"   # no stub; export wxmwEoR8Uuw reaches only syscall 304
 class = "freebsd"
 status = "missing"
+withheld = "kernel modules (op-5xv.8)"
 
 [[syscall]]
 nr = 305
@@ -1007,6 +1019,7 @@ name = "kldunload"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.WBl4xQV+Nnk"   # no stub; export WBl4xQV+Nnk reaches only syscall 305
 class = "freebsd"
 status = "missing"
+withheld = "kernel modules (op-5xv.8)"
 
 [[syscall]]
 nr = 306
@@ -1014,6 +1027,7 @@ name = "kldfind"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.VOOKKun85lw"   # no stub; export VOOKKun85lw reaches only syscall 306
 class = "freebsd"
 status = "missing"
+withheld = "kernel modules (op-5xv.8)"
 
 [[syscall]]
 nr = 307
@@ -1021,6 +1035,7 @@ name = "kldnext"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.POwLLYzZufU"   # no stub; export POwLLYzZufU reaches only syscall 307
 class = "freebsd"
 status = "missing"
+withheld = "kernel modules (op-5xv.8)"
 
 [[syscall]]
 nr = 308
@@ -1028,6 +1043,7 @@ name = "kldstat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.tvdntvBP5GM"   # no stub; export tvdntvBP5GM reaches only syscall 308
 class = "freebsd"
 status = "missing"
+withheld = "kernel modules (op-5xv.8)"
 
 [[syscall]]
 nr = 309
@@ -1035,6 +1051,7 @@ name = "kldfirstmod"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.qJzB+g1dUq4"   # no stub; export qJzB+g1dUq4 reaches only syscall 309
 class = "freebsd"
 status = "missing"
+withheld = "kernel modules (op-5xv.8)"
 
 [[syscall]]
 nr = 310
@@ -1161,6 +1178,7 @@ name = "kldsym"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.40NtJm4om0A"   # no stub; export 40NtJm4om0A reaches only syscall 337
 class = "freebsd"
 status = "missing"
+withheld = "kernel modules (op-5xv.8)"
 
 [[syscall]]
 nr = 340
@@ -1227,6 +1245,7 @@ name = "nmount"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3YnXspQNyw8"   # no stub; export 3YnXspQNyw8 reaches only syscall 378
 class = "freebsd"
 status = "missing"
+withheld = "mounting file systems (op-5xv.8)"
 
 [[syscall]]
 nr = 379
@@ -1241,6 +1260,7 @@ name = "kenv"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.t5Buq8foIvg"   # no stub; export t5Buq8foIvg reaches only syscall 390
 class = "freebsd"
 status = "missing"
+withheld = "the kernel environment (op-5xv.8)"
 
 [[syscall]]
 nr = 391
@@ -1440,6 +1460,7 @@ name = "kldunloadf"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1670]"   # stub @0x1670 (no export)
 class = "freebsd"
 status = "missing"
+withheld = "kernel modules (op-5xv.8)"
 
 [[syscall]]
 nr = 455

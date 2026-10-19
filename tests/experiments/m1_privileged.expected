@@ -1,0 +1,19 @@
+<118>run.begin m1_privileged
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.priv kldstat(-1) nr 308 rc 78 failed 1 (FreeBSD: ENOENT; ENOSYS/EPERM: withheld)
+<118>sce.priv kldfind("") nr 306 rc 78 failed 1 (FreeBSD: ENOENT)
+<118>sce.priv kldnext(0) nr 307 rc 78 failed 1 (FreeBSD: the first file id)
+<118>sce.priv mount("","") nr 21 rc 2 failed 1 (FreeBSD: EINVAL (no such type))
+<118>sce.priv nmount(NULL,0) nr 378 rc 22 failed 1 (FreeBSD: EINVAL (iovcnt))
+<118>sce.priv unmount("") nr 22 rc 22 failed 1 (FreeBSD: EPERM unprivileged, else EINVAL/ENOENT)
+<118>sce.priv swapon("") nr 85 rc 1 failed 1 (FreeBSD: EPERM unprivileged, else ENOENT)
+<118>sce.priv chroot("") nr 61 rc 1 failed 1 (FreeBSD: ENOENT (lookup before the privilege check))
+<118>sce.priv ktrace("",SET,0) nr 45 rc 22 failed 1 (FreeBSD: EINVAL (no facility))
+<118>sce.priv kenv(GET,missing) nr 390 rc 2 failed 1 (FreeBSD: ENOENT)
+<118>sce.priv setlogin(long) nr 50 rc 22 failed 1 (FreeBSD: EPERM unprivileged, else EINVAL)
+<118>sce.priv ptrace(READ_D,99999) nr 26 rc 1 failed 1 (FreeBSD: ESRCH)
+<118>sce.priv settimeofday(NULL,NULL) nr 122 rc 0 failed 0 (FreeBSD: 0 privileged, EPERM unprivileged)
+<118>sce.priv clock_settime(MONOTONIC) nr 233 rc 22 failed 1 (FreeBSD: EPERM unprivileged, else EINVAL)
+<118>sce.priv adjtime(NULL,&old) nr 140 rc 0 failed 0 (FreeBSD: 0 (read only))
+<118>run.end m1_privileged

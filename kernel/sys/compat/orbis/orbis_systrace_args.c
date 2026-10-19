@@ -52,9 +52,9 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
-	/* sysarch */
+	/* orbis_sysarch */
 	case 165: {
-		struct sysarch_args *p = params;
+		struct orbis_sysarch_args *p = params;
 		iarg[a++] = p->op; /* int */
 		uarg[a++] = (intptr_t)p->parms; /* char * */
 		*n_args = 2;
@@ -267,7 +267,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* sysarch */
+	/* orbis_sysarch */
 	case 165:
 		switch (ndx) {
 		case 0:
@@ -544,7 +544,7 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
-	/* sysarch */
+	/* orbis_sysarch */
 	case 165:
 		if (ndx == 0 || ndx == 1)
 			p = "int";

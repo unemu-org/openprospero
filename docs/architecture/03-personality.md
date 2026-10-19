@@ -43,9 +43,15 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
 - **Identyfikatory zegarów:** 232, 234, 235 to adaptery, bo Sony używa id ≥ 15 (np. `WaitEqueue`
   mierzy czas zegarem 15), a w `stable/15` id 15 to `CLOCK_PROCESS_CPUTIME_ID`. Znaczenie id Sony
   rozstrzyga eksperyment `s06_edge`.
-- **Polityka wywołań uprzywilejowanych:** procesy Sony nie dostają `kld*`, `mount`, `reboot`,
-  `swapon`, `chroot` ani `ktrace` (założenie do potwierdzenia); `fork`, `vfork` i `rfork` muszą
-  obsłużyć dane personality procesu (`p_emuldata`).
+- **Polityka wywołań uprzywilejowanych (op-5xv.8, `docs/research/m1-privileged.md`):** 18 numerów
+  ma w kontrakcie `withheld` i nie może stać się żywe: `kld*` (304–309, 337, 444), `mount`,
+  `unmount`, `nmount` (21, 22, 378), `reboot` (55), `swapon` (85), `chroot` (61), `ktrace` (45),
+  `kenv` (390), `setlogin` (50), `ptrace` (26). Zostają `UNIMPL` (`ENOSYS`); PS4 11.00 też odpowiada
+  `ENOSYS` na `kld*` (MEASURED). Żadna biblioteka Sony nie importuje ich eksportów. Ustawianie czasu
+  (122, 233, 140) nie jest wstrzymane, bo woła je libSceRtc. Żywe wywołania, które dają uprawnienia,
+  zamykają adaptery: 165 `sysarch` przepuszcza tylko FSBASE (`I386_SET_IOPERM`: `EPERM`). **Znana
+  luka:** zapis sysctl przez 202 idzie do FreeBSD bez filtra (`op-s98.11`, do zamknięcia przed M3);
+  `fork`, `vfork`, `rfork` z danymi personality: `op-s98.9`.
 - **Rodowód FreeBSD 9.** Orbis wywodzi się z linii FreeBSD 9 z backportami. Struktury sprzed ino64
   (`stat`, `dirent`, `kevent` 32 B) są identyczne w 9 i 11, więc `COMPAT_FREEBSD11` je pokrywa.
 - **Rozpoznanie ABI przy `exec`:** `e_type` Sony (`ET_SCE_EXEC` 0xFE00, `ET_SCE_EXEC_ASLR` 0xFE10,
