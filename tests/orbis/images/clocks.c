@@ -101,5 +101,7 @@ int main(void)
     ok &= res_is(1, 0, 1000000) && res_is(2, 0, 1000000) && res_is(13, 1, 0) &&
           res_is(14, 0, 1000) && all_fail(res_bad, 8, EINVAL, 1);
     check(ok, "234 clock_getres: the PS4's resolutions (81 ns, 1 ms, 1 s, 1000 ns) and EINVAL for 15-20");
+    check(res(20, 0) == 0 && res(0, 0) == 0,
+          "234 clock_getres: NULL tp succeeds before checking ids 20 and 0");
     return fails;
 }

@@ -191,20 +191,22 @@ był to `ScePartyDaemon`. Oba mają uprawnienia podniesione przez GoldHEN.
   - `sys_orbis_clock_gettime`: ids 0–2, 4, 5 i 7–14 idą do `kern_clock_gettime`; 15 to czas od
     startu procesu; 16–19 dają `EIO`; reszta `EINVAL`. Każda odmowa daje linię
     `sce: … unsupported clock_gettime: id N: …`.
-  - `sys_orbis_clock_getres`: tabela wartości PS4, reszta `EINVAL`.
+  - `sys_orbis_clock_getres`: NULL `tp` daje 0 przed sprawdzeniem id; dla niepustego `tp`
+    tabela wartości PS4, reszta `EINVAL`.
 - **Rekordy 232 i 234:** `adapter`, `partial`, `overrides_freebsd` z powodem, prototypy
   `orbis_clock_gettime`/`orbis_clock_getres` (te same typy co FreeBSD) i kotwice:
   - „232 clock_gettime: id 15 is the time since the process started (ASSUMED start event:
     fork)”;
   - „234 clock_getres: the PS4's resolutions (81 ns, 1 ms, 1 s, 1000 ns) and EINVAL for 15-20”.
-- **`tests/orbis/images/clocks.c`**, 9 sprawdzeń:
+- **`tests/orbis/images/clocks.c`**, 10 sprawdzeń:
   - zegar ścienny 0, 9 i 10;
   - 13 to pełne sekundy;
   - 4 nie maleje;
   - działają 1, 2, 5, 7, 8, 11, 12 i 14;
   - 15: 0 ≤ 15 ≤ 4, mały w świeżym procesie i w stałej odległości od 4 (±1 ms);
   - 3 i 6 dają `EINVAL`, 16–19 `EIO`, a 20–24 i -2 `EINVAL`;
-  - pełna tabela `getres`.
+  - pełna tabela `getres`;
+  - `getres(20, NULL)` i `getres(0, NULL)` dają 0.
 - **`parallel_native.c`:** sprawdzenie, że proces FreeBSD dostaje dla 16 i 18 odpowiedzi
   FreeBSD, a nie `EIO` Sony (18 to `EINVAL` we FreeBSD).
   - Pierwsza wersja zakładała, że 16 (`CLOCK_TAI`) działa natywnie. MEASURED w VM: nie działa,
@@ -224,10 +226,11 @@ był to `ScePartyDaemon`. Oba mają uprawnienia podniesione przez GoldHEN.
     dodaje nowego stanu poza jednym słowem.
 - **Sprawdzenie id 15 odporne na TCG:** odczyty 4, 15, 15, 4 dają zawsze `a − b ≤ d − c`, a
   różnica jest ograniczona luźno przez 50 ms.
-- **Kolejność w `getres` (ASSUMED):** adapter najpierw sprawdza id (`EINVAL`), a dopiero potem
-  wskaźnik NULL (0). FreeBSD zwraca 0 dla NULL przed sprawdzeniem id. PS4 tego nie zmierzył;
-  przypadek `getres(20, NULL)` i `getres(0, NULL)` jest w `tests/experiments/m1_clocks.c` na
-  następną sesję (`.expected` bez zmian).
+- **Kolejność w `getres` (MEASURED, PS4 11.00, 2026-10-19, drugi przebieg):**
+  `getres(20, NULL)` i `getres(0, NULL)` zwracają 0. PS4 sprawdza NULL `tp` przed id,
+  jak FreeBSD. Adapter teraz zachowuje tę kolejność; dla niepustego `tp` błędne id nadal
+  daje `EINVAL` i jedną linię przez `sce_clock_refused`. Wyniki są zapisane w
+  `tests/experiments/m1_clocks.expected`, a oba przypadki sprawdza `tests/orbis/images/clocks.c`.
 - **`clockid_t`:** adapter czyta tylko dolne 32 bity, jak natywny FreeBSD. Zachowanie PS4 dla
   górnych bitów nie jest zmierzone.
 - **id 14:** ten sam rodzaj zegara (CPU wątku). FreeBSD daje wartości w nanosekundach, a PS4 w

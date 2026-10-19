@@ -26,6 +26,8 @@
 <118>sce.clocks gettime id 23 rc 22 failed 1 sec -1 nsec -1
 <118>sce.clocks gettime id 24 rc 22 failed 1 sec -1 nsec -1
 <118>sce.clocks gettime id -2 rc 22 failed 1 sec -1 nsec -1
+<118>sce.clocks getres id 20 tp NULL rc 0 failed 0
+<118>sce.clocks getres id 0 tp NULL rc 0 failed 0
 <118>sce.clocks ktimer_create id 0 sigevent NULL rc 0 failed 0 timer 3
 <118>sce.clocks ktimer_delete 3 rc 0 failed 0
 <118>sce.clocks ktimer_create id 4 sigevent NULL rc 0 failed 0 timer 3

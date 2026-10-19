@@ -107,6 +107,8 @@ sys_orbis_clock_getres(struct thread *td, struct orbis_clock_getres_args *uap)
 {
 	struct timespec ts = { 0, 0 };
 
+	if (uap->tp == NULL)
+		return (0);
 	switch (uap->clock_id) {
 	case 0: case 4: case 5: case 7: case 8: case 9: case 10: case 11:
 	case 12:
@@ -125,7 +127,5 @@ sys_orbis_clock_getres(struct thread *td, struct orbis_clock_getres_args *uap)
 		sce_clock_refused(td, 1, uap->clock_id, EINVAL);
 		return (EINVAL);
 	}
-	if (uap->tp == NULL)
-		return (0);
 	return (copyout(&ts, uap->tp, sizeof(ts)));
 }
