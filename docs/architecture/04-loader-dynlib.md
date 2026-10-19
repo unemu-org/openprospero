@@ -115,7 +115,10 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
 
 ## Czego nie robimy
 
-- Nie parsujemy kontenera SELF ani go nie odszyfrowujemy. Loader przyjmuje odszyfrowane ELF-y.
+- Nie odszyfrowujemy SELF. Loader przyjmuje odszyfrowane ELF-y oraz wąski, jawny profil fake SELF
+  z OpenOrbis (homebrew), czytany z vnode z walidacją każdego zakresu przed podmianą przestrzeni
+  adresowej; zaszyfrowany SELF z konsoli jest odrzucany z `ENOEXEC` (decyzja właściciela
+  2026-10-19, op-s98.1, `docs/research/m2-self-entry.md`, poprawka ADR-000).
 - Nie mamy rtld w userspace ani helpera.
 - Nie ładujemy modułów z repozytorium; moduły Sony są poza repozytorium (ADR-000).
 
@@ -129,3 +132,14 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
 - ps4-abi `measured/libkernel.json`; ps4-abi-console-run `abi-core/runtime/ps4abi.c`.
 - orbsdk `tools/orbis-elf.py`, `runtime/crt/crt1.c`, `runtime/crt/crtlib.c`, `.backlog/docs/toolchain/doc-22`.
 - unemups4 `crates/loader` (`dynamic.rs`, `linker.rs`, `image.rs`, `nid.rs`), `crates/kernel/src/thread.rs`.
+
+## Start procesu (op-s98.1)
+
+Dynamiczny exec Orbis mapuje plik wykonywalny i aplikacyjny `libkernel` z
+`/system/common/lib/libkernel.sprx` wewnątrz korzenia procesu (oba z referencją „text” przez cały
+odczyt), startuje w wejściu libkernel z `AT_ENTRY` pliku wykonywalnego i `AT_BASE` libkernel,
+rejestruje libkernel z uchwytem 8193 (jak na konsoli; ostatnie 595 daje `EBUSY`). Obraz bez tabel
+dynamicznych zachowuje bezpośrednie wejście. Strukturalne błędy obrazu dają `ENOEXEC` przed
+zniszczeniem starej przestrzeni adresowej (wspólny wybór segmentu kodu dla preflightu i loadera);
+pozostałe kontrole tylko-PHDR do przeniesienia: `op-s98.18`. Ustawienie `p_sysent` poprzedza
+`exec_map_stack`, a stały stos 2 MiB powstaje przed kopiowaniem argumentów i auxv (op-s98.14).

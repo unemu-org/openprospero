@@ -1,0 +1,364 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Plain ELF and the explicit, unencrypted OpenOrbis fake SELF profile.
+ * Container offsets and logical ELF offsets are separate address spaces.
+ * Signatures, digests and PAID confer no authority. No decryption exists.
+ */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/limits.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/vnode.h>
+
+#include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/pmap.h>
+
+#include <compat/sce/sce.h>
+#include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_image.h>
+
+struct sce_self_header {
+	uint32_t magic;
+	uint8_t version, mode, endian, attributes;
+	uint32_t key_type;
+	uint16_t header_size, meta_size;
+	uint64_t file_size;
+	uint16_t nentries, flags;
+	uint32_t reserved;
+};
+
+struct sce_self_entry {
+	uint64_t properties, offset, filesz, memsz;
+};
+
+CTASSERT(sizeof(struct sce_self_header) == 0x20);
+CTASSERT(sizeof(struct sce_self_entry) == 0x20);
+
+static bool
+sce_range(uint64_t size, uint64_t off, uint64_t len)
+{
+	return (off <= size && len <= size - off);
+}
+
+/* vp is locked. A short read is a format error, never zero-filled data. */
+static int
+sce_image_physical(struct thread *td, const struct sce_image *im, uint64_t off,
+    void *buf, size_t len, enum uio_seg seg)
+{
+	ssize_t resid;
+	int error;
+
+	if (!sce_range(im->file_size, off, len) || off > OFF_MAX ||
+	    len > INT_MAX)
+		return (ENOEXEC);
+	error = vn_rdwr(UIO_READ, im->vp, buf, len, (off_t)off, seg,
+	    IO_NODELOCKED, td->td_ucred, NOCRED, &resid, td);
+	return (error == 0 && resid != 0 ? ENOEXEC : error);
+}
+
+int
+sce_image_read(struct thread *td, const struct sce_image *im, uint64_t off,
+    void *buf, size_t len, enum uio_seg seg)
+{
+	int i;
+
+	if (!im->self)
+		return (sce_image_physical(td, im, off, buf, len, seg));
+	for (i = 0; i < im->nranges; i++) {
+		if (off < im->ranges[i].off ||
+		    !sce_range(im->ranges[i].len, off - im->ranges[i].off, len))
+			continue;
+		return (sce_image_physical(td, im, im->ranges[i].physical +
+		    (off - im->ranges[i].off), buf, len, seg));
+	}
+	if (sce_range(im->header_size, off, len))
+		return (sce_image_physical(td, im, im->header_offset + off,
+		    buf, len, seg));
+	return (ENOEXEC);
+}
+
+static bool
+sce_self_data(const Elf64_Phdr *ph)
+{
+	return (ph->p_type == PT_LOAD || ph->p_type == PT_SCE_RELRO ||
+	    ph->p_type == PT_SCE_DYNLIBDATA);
+}
+
+/* The first LOAD X defines text, even when empty; never fall through to another. */
+const Elf64_Phdr *
+sce_image_text(const struct sce_image *im)
+{
+	int i;
+
+	for (i = 0; i < im->ehdr.e_phnum; i++) {
+		if (im->phdr[i].p_type == PT_LOAD &&
+		    (im->phdr[i].p_flags & PF_X) != 0)
+			return (&im->phdr[i]);
+	}
+	return (NULL);
+}
+
+/* Structural mapping checks shared by ELF and SELF, before exec changes VM. */
+static const char *
+sce_image_structure(const struct sce_image *im)
+{
+	const Elf64_Phdr *ph, *other, *text;
+	uint64_t lo = UINT64_MAX, hi = 0, end;
+	int i, j;
+
+	for (i = 0; i < im->ehdr.e_phnum; i++) {
+		ph = &im->phdr[i];
+		if (ph->p_type != PT_LOAD && ph->p_type != PT_SCE_RELRO)
+			continue;
+		if (ph->p_filesz > ph->p_memsz)
+			return ("a segment with p_filesz above p_memsz");
+		if (ph->p_memsz == 0)
+			continue;
+		if ((ph->p_vaddr & SCE_PAGE_MASK) != 0 ||
+		    (ph->p_offset & SCE_PAGE_MASK) != 0)
+			return ("a segment not on a 16 KiB page");
+		if (ph->p_vaddr > VM_MAXUSER_ADDRESS ||
+		    ph->p_memsz > VM_MAXUSER_ADDRESS - ph->p_vaddr)
+			return ("a segment beyond the user address space");
+		end = roundup2(ph->p_vaddr + ph->p_memsz, SCE_PAGE_SIZE);
+		for (j = 0; j < i; j++) {
+			other = &im->phdr[j];
+			if ((other->p_type == PT_LOAD || other->p_type == PT_SCE_RELRO) &&
+			    other->p_memsz != 0 && ph->p_vaddr <
+			    roundup2(other->p_vaddr + other->p_memsz, SCE_PAGE_SIZE) &&
+			    other->p_vaddr < end)
+				return ("overlapping segments");
+		}
+		lo = MIN(lo, ph->p_vaddr);
+		hi = MAX(hi, end);
+	}
+	if (hi <= lo || hi - lo > SCE_IMAGE_MAX_OFFSET)
+		return ("no mapped segment, or a span above 1 GiB");
+	text = sce_image_text(im);
+	if ((im->ehdr.e_type == ET_SCE_EXEC ||
+	    im->ehdr.e_type == ET_SCE_EXEC_ASLR) &&
+	    (text == NULL || im->ehdr.e_entry < text->p_vaddr ||
+	    im->ehdr.e_entry - text->p_vaddr >= text->p_memsz))
+		return ("entry is outside the text segment");
+	return (NULL);
+}
+
+/* Container and structural checks precede exec_new_vmspace(). */
+int
+sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
+{
+	struct sce_self_header sh;
+	struct sce_self_entry *se = NULL;
+	struct vattr va;
+	Elf64_Ehdr *eh = &im->ehdr;
+	Elf64_Phdr *ph;
+	uint64_t elf, end, exinfo, ptype, props, index, len, off;
+	const char *why = "malformed SELF";
+	bool supplied[SCE_MAX_PHDRS] = { false };
+	int error, i, j, n;
+
+	bzero(im, sizeof(*im));
+	im->vp = vp;
+	error = VOP_GETATTR(vp, &va, td->td_ucred);
+	if (error != 0)
+		return (error);
+	if (vp->v_type != VREG || va.va_size < 0)
+		return (ENOEXEC);
+	im->file_size = va.va_size;
+	error = sce_image_physical(td, im, 0, &sh, sizeof(sh), UIO_SYSSPACE);
+	if (error != 0) {
+		if (error == ENOEXEC)
+			sce_dynlib_refused(td, "image", "truncated image header");
+		return (error);
+	}
+	im->self = sh.magic == SCE_SELF_MAGIC;
+	elf = 0;
+	if (im->self) {
+		why = "unsupported SELF profile";
+		if (sh.version != 0 || sh.mode != 1 || sh.endian != 1 ||
+		    sh.attributes != 0x12 || sh.key_type != 0x101 ||
+		    sh.flags != 0x22 || sh.reserved != 0)
+			goto bad;
+		why = "SELF file size mismatch";
+		if (sh.file_size != im->file_size)
+			goto bad;
+		why = "invalid SELF entry count";
+		if (sh.nentries == 0 ||
+		    sh.nentries > SCE_SELF_MAX_ENTRIES || (sh.nentries & 1) != 0)
+			goto bad;
+		elf = sizeof(sh) + sh.nentries * sizeof(*se);
+		why = "truncated SELF entry table";
+		if (!sce_range(im->file_size, sizeof(sh),
+		    sh.nentries * sizeof(*se)))
+			goto bad;
+		se = malloc(sh.nentries * sizeof(*se), M_TEMP, M_WAITOK);
+		error = sce_image_physical(td, im, sizeof(sh), se,
+		    sh.nentries * sizeof(*se), UIO_SYSSPACE);
+		if (error != 0)
+			goto out;
+		why = "invalid SELF header envelope";
+		if (sh.meta_size != sh.nentries * 0x50 + 0x150 ||
+		    !sce_range(im->file_size, sh.header_size, sh.meta_size) ||
+		    !sce_range(sh.header_size, elf, sizeof(*eh)))
+			goto bad;
+	}
+	why = "invalid ELF header";
+	error = sce_image_physical(td, im, elf, eh, sizeof(*eh), UIO_SYSSPACE);
+	if (error != 0)
+		goto out;
+	if (!IS_ELF(*eh) || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+	    eh->e_ident[EI_DATA] != ELFDATA2LSB ||
+	    eh->e_ident[EI_VERSION] != EV_CURRENT || eh->e_version != EV_CURRENT ||
+	    eh->e_machine != EM_X86_64 || eh->e_ehsize != sizeof(*eh) ||
+	    eh->e_phentsize != sizeof(*ph) || eh->e_phnum == 0 ||
+	    eh->e_phnum > SCE_MAX_PHDRS)
+		goto bad;
+	why = "invalid program header table";
+	len = eh->e_phnum * sizeof(*ph);
+	if (!sce_range(im->self ? sh.header_size - elf : im->file_size,
+	    eh->e_phoff, len) || eh->e_phoff < sizeof(*eh))
+		goto bad;
+	end = eh->e_phoff + len;
+	im->header_offset = elf;
+	im->header_size = end;
+	error = sce_image_physical(td, im, elf + eh->e_phoff, im->phdr, len,
+	    UIO_SYSSPACE);
+	if (error != 0)
+		goto out;
+	if (!im->self) {
+		for (i = 0; i < eh->e_phnum; i++)
+			if (!sce_range(im->file_size, im->phdr[i].p_offset,
+			    im->phdr[i].p_filesz))
+				goto bad;
+		goto structure;
+	}
+	/* Bounded end makes this alignment and the following sums safe. */
+	exinfo = roundup2(elf + end, 16);
+	why = "invalid SELF extended header";
+	if (sh.header_size != exinfo + 0x70)
+		goto bad;
+	error = sce_image_physical(td, im, exinfo + 8, &ptype, sizeof(ptype),
+	    UIO_SYSSPACE);
+	if (error != 0)
+		goto out;
+	why = "unsupported SELF profile";
+	if (ptype != 1)
+		goto bad;
+	for (i = 0; i < sh.nentries; i++) {
+		if ((se[i].properties & 2) != 0) {
+			why = "encrypted SELF is unsupported";
+			goto bad;
+		}
+		off = se[i].offset;
+		len = se[i].filesz;
+		why = "misaligned SELF physical offset";
+		if ((off & 15) != 0)
+			goto bad;
+		why = "SELF payload outside file";
+		if (off < sh.header_size + sh.meta_size ||
+		    !sce_range(im->file_size, off, len))
+			goto bad;
+		why = "SELF filesz differs from memsz";
+		if (len != se[i].memsz)
+			goto bad;
+		why = "overlapping SELF physical ranges";
+		for (j = 0; j < i; j++)
+			if (len != 0 && se[j].filesz != 0 &&
+			    off < se[j].offset + se[j].filesz && se[j].offset < off + len)
+				goto bad;
+		props = se[i].properties;
+		index = (props >> 20) & 0xffff;
+		if ((i & 1) == 0) {
+			why = "invalid SELF metadata link";
+			/* Metadata names its paired SELF data entry, not a PHDR. */
+			if (props != (0x10004ULL | ((uint64_t)(i + 1) << 20)))
+				goto bad;
+			continue;
+		}
+		why = "unsupported SELF data properties";
+		if (props != (0x2804ULL | (index << 20)))
+			goto bad;
+		why = "SELF provider index out of range";
+		if (index >= eh->e_phnum)
+			goto bad;
+		why = "duplicate SELF provider";
+		if (supplied[index])
+			goto bad;
+		ph = &im->phdr[index];
+		why = "SELF provider does not match PHDR size/type";
+		if (!sce_self_data(ph) || len != ph->p_filesz)
+			goto bad;
+		why = "SELF logical range outside limit";
+		if (!sce_range(SCE_IMAGE_MAX_OFFSET, ph->p_offset, len))
+			goto bad;
+		why = "invalid SELF metadata size";
+		if (se[i - 1].filesz != howmany(len, 0x4000) * 0x20)
+			goto bad;
+		supplied[index] = true;
+		why = "overlapping SELF logical ranges";
+		/* Logical payload providers must be disjoint. */
+		for (j = 0; j < im->nranges; j++)
+			if (len != 0 && im->ranges[j].len != 0 &&
+			    ph->p_offset < im->ranges[j].off + im->ranges[j].len &&
+			    im->ranges[j].off < ph->p_offset + len)
+				goto bad;
+		n = im->nranges++;
+		im->ranges[n].off = ph->p_offset;
+		im->ranges[n].len = len;
+		im->ranges[n].physical = off;
+	}
+	/* Every nonempty PHDR must have exactly one logical provider. */
+	for (i = 0; i < eh->e_phnum; i++) {
+		ph = &im->phdr[i];
+		why = "SELF logical range outside limit";
+		if (!sce_range(SCE_IMAGE_MAX_OFFSET, ph->p_offset, ph->p_filesz))
+			goto bad;
+		why = "missing SELF provider";
+		if (sce_self_data(ph) && ph->p_filesz != 0 && !supplied[i])
+			goto bad;
+		if (ph->p_filesz == 0)
+			continue;
+		if (ph->p_type == PT_DYNAMIC) {
+			why = "SELF DYNAMIC outside DYNLIBDATA";
+			n = 0;
+			for (j = 0; j < eh->e_phnum; j++)
+				if (im->phdr[j].p_type == PT_SCE_DYNLIBDATA &&
+				    ph->p_offset >= im->phdr[j].p_offset &&
+				    sce_range(im->phdr[j].p_filesz,
+				    ph->p_offset - im->phdr[j].p_offset, ph->p_filesz))
+					n++;
+			if (n != 1)
+				goto bad;
+		}
+		n = 0;
+		for (j = 0; j < im->nranges; j++)
+			if (ph->p_offset >= im->ranges[j].off &&
+			    sce_range(im->ranges[j].len,
+			    ph->p_offset - im->ranges[j].off, ph->p_filesz))
+				n++;
+		/*
+		 * A PHDR header view may use the separate ELF header copy.
+		 * When LOAD includes headers, its payload is the provider.
+		 */
+		if (n == 0 && sce_range(end, ph->p_offset, ph->p_filesz))
+			n = 1;
+		why = "uncovered SELF PHDR";
+		if (n != 1)
+			goto bad;
+	}
+structure:
+	why = sce_image_structure(im);
+	if (why != NULL)
+		goto bad;
+	error = 0;
+	goto out;
+bad:
+	error = ENOEXEC;
+	sce_dynlib_refused(td, im->self ? "SELF" : "ELF", why);
+out:
+	free(se, M_TEMP);
+	return (error);
+}

@@ -40,6 +40,7 @@
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_image.h>
 #include <compat/sce/sce_event.h>
 
 struct sysentvec *sce_exec_sysvec;
@@ -154,31 +155,47 @@ imgact_sce(struct image_params *imgp)
 {
 	const Elf64_Ehdr *hdr;
 	const Elf64_Phdr *phdr;
+	Elf64_Ehdr ehdr;
+	struct sce_image *image;
+	uint32_t magic;
 	struct sysentvec *sv;
 	struct sce_proc *sp;
-	struct sce_obj *obj;
+	struct sce_obj *obj, *libkernel = NULL;
+	vm_offset_t entry;
 	struct thread *td = curthread;
 	Elf64_Auxargs *aa;
 	bool procparam;
 	int error, i;
 
 	hdr = (const Elf64_Ehdr *)imgp->image_header;
-	if (!IS_ELF(*hdr) || hdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+	memcpy(&magic, imgp->image_header, sizeof(magic));
+	/* Do not claim or inspect native ELF images. */
+	if (magic != SCE_SELF_MAGIC && (!IS_ELF(*hdr) ||
+	    hdr->e_ident[EI_CLASS] != ELFCLASS64 ||
 	    hdr->e_ident[EI_DATA] != ELFDATA2LSB ||
 	    hdr->e_machine != EM_X86_64 ||
-	    (hdr->e_type != ET_SCE_EXEC && hdr->e_type != ET_SCE_EXEC_ASLR))
+	    (hdr->e_type != ET_SCE_EXEC && hdr->e_type != ET_SCE_EXEC_ASLR)))
 		return (-1);
-	if (hdr->e_phentsize != sizeof(Elf64_Phdr) || hdr->e_phnum == 0 ||
-	    hdr->e_phoff > PAGE_SIZE ||
-	    hdr->e_phnum * sizeof(Elf64_Phdr) > PAGE_SIZE - hdr->e_phoff)
-		return (-1);
-	phdr = (const Elf64_Phdr *)(imgp->image_header + hdr->e_phoff);
+	/* kern_exec owns this reference, including all error-path releases. */
+	KASSERT(imgp->textset, ("sce exec without a text reference"));
+	image = malloc(sizeof(*image), M_TEMP, M_WAITOK);
+	error = sce_image_open(td, imgp->vp, image);
+	if (error != 0) {
+		free(image, M_TEMP);
+		uprintf("imgact_sce: the image cannot be loaded (error %d)\n", error);
+		return (error);
+	}
+	ehdr = image->ehdr;
+	phdr = image->phdr;
 	procparam = false;
-	for (i = 0; i < hdr->e_phnum; i++)
+	for (i = 0; i < ehdr.e_phnum; i++)
 		if (phdr[i].p_type == PT_SCE_PROCPARAM)
 			procparam = true;
-	if (!procparam)
-		return (-1);
+	free(image, M_TEMP);
+	if (!procparam || (ehdr.e_type != ET_SCE_EXEC &&
+	    ehdr.e_type != ET_SCE_EXEC_ASLR))
+		return (ENOEXEC);
+	hdr = &ehdr;
 
 	/* A Sony image from here on: errors are errno values, not -1. */
 	sv = sce_exec_sysvec;
@@ -203,7 +220,7 @@ imgact_sce(struct image_params *imgp)
 	sx_xlock(&sp->lock);
 	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	error = sce_dynlib_load(td, sp, imgp->vp,
-	    imgp->execpath != NULL ? imgp->execpath : "", true, &obj);
+	    imgp->execpath != NULL ? imgp->execpath : "", SCE_ROLE_EXEC, &obj);
 	if (error != 0)
 		uprintf("imgact_sce: the image cannot be loaded (error %d)\n",
 		    error);
@@ -213,7 +230,24 @@ imgact_sce(struct image_params *imgp)
 		    (uintmax_t)obj->entry);
 		error = ENOEXEC;
 	}
+	/* Never hold the executable vnode across lookup of the second root. */
+	VOP_UNLOCK(imgp->vp);
+	if (error == 0 && !obj->relocated) {
+		error = sce_dynlib_load_path(td, sp, SCE_LIBKERNEL_PATH,
+		    SCE_ROLE_LIBKERNEL, &libkernel);
+		if (error == 0 && (libkernel->entry < libkernel->text_start ||
+		    libkernel->entry >= libkernel->text_end))
+			error = ENOEXEC;
+		if (error != 0)
+			uprintf("imgact_sce: exec libkernel cannot be loaded "
+			    "(error %d)\n", error);
+	}
+	if (error == 0)
+		entry = libkernel != NULL ? libkernel->entry : obj->entry;
+	else
+		sce_dynlib_unload_after(td, sp, NULL);
 	sx_xunlock(&sp->lock);
+	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	/*
 	 * exec_map_stack() places the stack and the shared page by
 	 * p->p_sysent, so it has to be the Sony sysvec by now, as imgact_elf
@@ -237,14 +271,19 @@ imgact_sce(struct image_params *imgp)
 		 * (a native shell exec'ing a broken Sony image), so free it
 		 * here rather than leak it.
 		 */
+		VOP_UNLOCK(imgp->vp);
+		sx_xlock(&sp->lock);
+		sce_dynlib_unload_after(td, sp, NULL);
+		sx_xunlock(&sp->lock);
 		sce_proc_free(imgp->proc);
+		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 		return (error);
 	}
 
 	/*
 	 * ELF auxiliary vector (written by the personality's
 	 * sv_copyout_auxargs): AT_PAGESZ is the Sony page, 16 KiB (S07).
-	 * AT_BASE stays 0 until libkernel is loaded at exec (M2, op-s98.1).
+	 * AT_ENTRY remains the executable entry when RIP starts in libkernel.
 	 */
 	aa = malloc(sizeof(*aa), M_TEMP, M_WAITOK | M_ZERO);
 	aa->execfd = -1;
@@ -252,11 +291,12 @@ imgact_sce(struct image_params *imgp)
 	aa->phnum = hdr->e_phnum;
 	aa->pagesz = SCE_PAGE_SIZE;
 	aa->entry = obj->entry;
+	aa->base = libkernel != NULL ? libkernel->base : 0;
 	imgp->auxargs = aa;
 
 	sce_brandinfo.sysvec = sv;
 	imgp->interpreted = 0;
-	imgp->entry_addr = obj->entry;
+	imgp->entry_addr = entry;
 	imgp->proc->p_sysent = sv;
 	imgp->proc->p_elf_brandinfo = &sce_brandinfo;
 	return (0);

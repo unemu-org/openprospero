@@ -186,9 +186,10 @@ def build_native(cc, lld, name, sources, out):
 
 def build_dynlib(orbsdk, out, dest, objdir):
     """S04: an own module (testmod.prx) and an own executable importing from it by NID, both
-    through orbsdk's toolchain and post-link step (tools/orbis-elf.py), freestanding (no libc, no
-    libkernel). Installed as <dest>/dynlib/{dynlib_test,testmod.prx} (the .oelf files: the kernel
-    takes decrypted ELF, never SELF)."""
+    through orbsdk's toolchain and post-link step (tools/orbis-elf.py), freestanding (no libc).
+    Also build our own exec libkernel double and its private bootdep dependency.
+    The double is installed only in the test image, under
+    /system/common/lib; never use this staging tree for part B."""
     sdk = os.path.join(orbsdk, "build")
     cc = os.path.join(sdk, "bin", "llvm", "bin", "clang")
     llvm_bin = os.path.join(sdk, "bin", "llvm", "bin")
@@ -216,12 +217,37 @@ def build_dynlib(orbsdk, out, dest, objdir):
          "--prx", os.path.join(work, "testmod.sprx.self"), "--module-name", "testmod",
          "--export", "testmod_add", "--export", "testmod_name_ok", "--emit-import-db", db],
         stdin=subprocess.DEVNULL)
+    boot_elf = os.path.join(work, "bootdep.elf")
+    run([cc, *common, "-fPIC", "-fsemantic-interposition", "-shared", "-Wl,--no-undefined",
+         *link, os.path.join(src, "bootdep.c"), "-o", boot_elf])
+    run([sys.executable, elf_py, "build", boot_elf, "--oelf", os.path.join(work, "bootdep.oelf"),
+         "--prx", os.path.join(work, "bootdep.self"), "--module-name", "bootdep",
+         "--export", "bootdep_cookie", "--export", "bootdep_value", "--emit-import-db", db],
+        stdin=subprocess.DEVNULL)
+    run([sys.executable, nids_py, "stubs", "--db", db, "--out", stubs, "--llvm-bin", llvm_bin],
+        stdin=subprocess.DEVNULL)
+    kernel_elf = os.path.join(work, "libkernel.elf")
+    run([cc, *common, "-fPIC", "-shared", "-Wl,--no-undefined", *link,
+         os.path.join(src, "libkernel.S"), os.path.join(stubs, "bootdep.so"), "-o", kernel_elf])
+    run([sys.executable, elf_py, "build", kernel_elf, "--oelf", os.path.join(work, "libkernel.oelf"),
+         "--prx", os.path.join(work, "libkernel.self"), "--module-name", "libkernel",
+         "--export", "testkernel_cookie", "--nids", db, "--emit-import-db", db],
+        stdin=subprocess.DEVNULL)
+    kernel_data = open(os.path.join(work, "libkernel.oelf"), "rb").read()
+    if struct.unpack_from("<Q", kernel_data, 0x18)[0] != 0:
+        sys.exit("build.py: libkernel double must start at vaddr 0 for its AT_BASE check")
+    system_lib = os.path.join(out, "extra", "system", "common", "lib")
+    os.makedirs(system_lib, exist_ok=True)
+    for name in ("libkernel", "bootdep"):
+        shutil.copy2(os.path.join(work, name + ".oelf"), os.path.join(system_lib, name + ".sprx"))
+    # A different spelling of the same identity exercises 594 reuse of the pinned runtime.
+    shutil.copy2(os.path.join(work, "libkernel.oelf"), os.path.join(dest, "dynlib", "libkernel.prx"))
     run([sys.executable, nids_py, "stubs", "--db", db, "--out", stubs, "--llvm-bin", llvm_bin],
         stdin=subprocess.DEVNULL)
     exe_elf = os.path.join(work, "main.elf")
     run([cc, *common, "-fPIE", "-pie", "-Wl,--dynamic-linker=/libexec/ld-elf.so.1", *link,
          os.path.join(src, "start.S"), os.path.join(src, "main.c"),
-         os.path.join(stubs, "testmod.so"), "-o", exe_elf])
+         os.path.join(stubs, "testmod.so"), os.path.join(stubs, "libkernel.so"), "-o", exe_elf])
     run([sys.executable, elf_py, "build", exe_elf, "--oelf", os.path.join(work, "main.oelf"),
          "--eboot", os.path.join(work, "eboot.bin"), "--nids", db], stdin=subprocess.DEVNULL)
     for name, target in (("testmod.oelf", "testmod.prx"), ("main.oelf", "dynlib_test")):
@@ -229,6 +255,38 @@ def build_dynlib(orbsdk, out, dest, objdir):
         path = os.path.join(dest, "dynlib", target)
         open(path, "wb").write(data)
         os.chmod(path, 0o755)
+    # Failure fixtures use only our main and runtime double. Keep both early
+    # structural checks and dynamic-table bounds valid until the named stage.
+    main = bytearray(open(os.path.join(work, "main.oelf"), "rb").read())
+    d = bytearray(main)
+    struct.pack_into("<Q", d, dyn_entry(d, DT_SCE_STRTAB), 0xFFFFFFFF)
+    with open(os.path.join(dest, "dynlib", "fail-after-exec"), "wb") as f:
+        f.write(d)
+    os.chmod(os.path.join(dest, "dynlib", "fail-after-exec"), 0o755)
+    dynlib = next(h for _, _, h in phdrs(main) if h[0] == PT_SCE_DYNLIBDATA)
+    rela = dynlib[2] + struct.unpack_from("<Q", main, dyn_entry(main, DT_SCE_RELA))[0]
+    relasz = struct.unpack_from("<Q", main, dyn_entry(main, 0x61000031))[0]
+    if relasz < 48:
+        sys.exit("build.py: partial-relocation fixture needs two RELA entries")
+    writable = next(h for _, _, h in phdrs(main) if h[0] == PT_LOAD and h[1] & 2 and h[6] >= 16)
+    slot = (writable[3] + writable[6] - 16) & ~7
+    # These writable BSS slots are unused by the PIC failure runtime.
+    struct.pack_into("<QQqQQq", main, rela, slot, 8, 0x1234, slot + 8, 0xFFFF, 0)
+    with open(os.path.join(dest, "dynlib", "fail-partial-reloc"), "wb") as f:
+        f.write(main)
+    os.chmod(os.path.join(dest, "dynlib", "fail-partial-reloc"), 0o755)
+    entry = struct.unpack_from("<Q", main, 0x18)[0]
+    for variant, defines in (("root-probe", ["-DM2_ROOT_PROBE"]),
+                             ("failure-probe", ["-DM2_FAILURE_TEST",
+                                                f"-DM2_EXEC_ENTRY={entry}",
+                                                f"-DM2_RELOC_SLOT={slot}"])):
+        obj = os.path.join(work, variant + ".elf")
+        run([cc, *common, *defines, "-fPIC", "-shared", "-Wl,--no-undefined", *link,
+             os.path.join(src, "libkernel.S"), os.path.join(stubs, "bootdep.so"), "-o", obj])
+        target = os.path.join(dest, "dynlib", variant + ".sprx")
+        run([sys.executable, elf_py, "build", obj, "--oelf", target,
+             "--prx", os.path.join(work, variant + ".self"), "--module-name", "libkernel",
+             "--export", "testkernel_cookie", "--nids", db], stdin=subprocess.DEVNULL)
     return {n: sha256(os.path.join(dest, "dynlib", n)) for n in ("testmod.prx", "dynlib_test")}
 
 
@@ -238,6 +296,158 @@ PT_INTERP = 3
 PT_SCE_DYNLIBDATA = 0x61000000
 DT_SCE_RELA = 0x6100002F
 DT_SCE_STRTAB = 0x61000035
+PT_SCE_RELRO = 0x61000010
+
+
+def fake_self(elf, omit=()):
+    """Wrap only our built ELFs in the explicit OpenOrbis fake profile.
+
+    Copy ELF/PHDR headers separately; payload offsets are unrelated to ELF offsets.
+    Metadata and signatures are inert padding, not authentication or encryption.
+    """
+    providers = [(i, h) for i, _, h in phdrs(elf)
+                 if h[0] in (PT_LOAD, PT_SCE_RELRO, PT_SCE_DYNLIBDATA) and h[5] and i not in omit]
+    nentries = 2 * len(providers)
+    elf_at = 0x20 + nentries * 0x20
+    phoff, = struct.unpack_from("<Q", elf, 0x20)
+    header_end = phoff + 56 * len(phdrs(elf))
+    exinfo = (elf_at + header_end + 15) & ~15
+    header_size = exinfo + 0x70
+    meta_size = nentries * 0x50 + 0x150
+    data = bytearray(header_size + meta_size)
+    data[elf_at:elf_at + header_end] = elf[:header_end]
+    struct.pack_into("<QQQQ32s", data, exinfo, 0x3800000000000011, 1, 0, 0,
+                     hashlib.sha256(elf).digest())
+    struct.pack_into("<H", data, exinfo + 0x40, 3)  # inert NPDRM control block
+    struct.pack_into("<I", data, header_size + nentries * 0x50 + 0x30, 0x10000)
+    for pair, (i, ph) in enumerate(providers):
+        meta_index = pair * 2
+        block_bytes = ((ph[5] + 0x3FFF) // 0x4000) * 0x20
+        meta_off = len(data)
+        data.extend(bytes(block_bytes))
+        data_off = len(data)
+        payload = elf[ph[2]:ph[2] + ph[5]]
+        if len(payload) != ph[5]:
+            sys.exit("build.py: own ELF has a truncated segment")
+        data.extend(payload)
+        data.extend(bytes((-len(data)) % 16))
+        struct.pack_into("<QQQQ", data, 0x20 + meta_index * 0x20,
+                         0x10004 | ((meta_index + 1) << 20), meta_off, block_bytes, block_bytes)
+        struct.pack_into("<QQQQ", data, 0x20 + (meta_index + 1) * 0x20,
+                         0x2804 | (i << 20), data_off, ph[5], ph[5])
+    struct.pack_into("<IBBBBIHHQHHI", data, 0, 0x1D3D154F, 0, 1, 1, 0x12,
+                     0x101, header_size, meta_size, len(data), nentries, 0x22, 0)
+    return data
+
+
+def build_self_fixtures(dest):
+    """Generate valid and hostile SELF files at build time, using only our test ELFs."""
+    def save(name, data):
+        path = os.path.join(dest, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        os.chmod(path, 0o755)
+
+    for plain, wrapped in (("syscalls", "syscalls.self"),
+                           ("dynlib/dynlib_test", "dynlib/dynlib_test.self"),
+                           ("dynlib/testmod.prx", "dynlib/testmod.self.prx")):
+        save(wrapped, fake_self(open(os.path.join(dest, plain), "rb").read()))
+    valid = fake_self(open(os.path.join(dest, "dynlib/dynlib_test"), "rb").read())
+    nentries, = struct.unpack_from("<H", valid, 0x18)
+    elf_at = 0x20 + nentries * 0x20
+    phoff, = struct.unpack_from("<Q", valid, elf_at + 0x20)
+    phnum, = struct.unpack_from("<H", valid, elf_at + 0x38)
+    exinfo = (elf_at + phoff + phnum * 56 + 15) & ~15
+    bad, reasons = {}, {}
+
+    def add(name, data, reason):
+        bad[name], reasons["self-bad/" + name] = data, reason
+
+    def patch(name, at, fmt, value, reason):
+        data = bytearray(valid)
+        struct.pack_into(fmt, data, at, value)
+        add(name, data, reason)
+
+    # Unrecognized magic is the one case with no SCE parser diagnostic.
+    patch("magic", 0, "<I", 0x1D3D154E, None)
+    patch("elf-magic", elf_at, "<I", 0, "invalid ELF header")
+    first_data_off, = struct.unpack_from("<Q", valid, 0x48)
+    patch("overlap", 0x88, "<Q", first_data_off, "overlapping SELF physical ranges")
+    patch("past-eof", 0x48, "<Q", len(valid) + 16, "SELF payload outside file")
+    patch("offset-wrap", 0x48, "<Q", (1 << 64) - 16, "SELF payload outside file")
+    patch("count-overflow", 0x18, "<H", 0xFFFF, "invalid SELF entry count")
+    patch("count-zero", 0x18, "<H", 0, "invalid SELF entry count")
+    props, = struct.unpack_from("<Q", valid, 0x40)
+    patch("encrypted", 0x40, "<Q", props | 2, "encrypted SELF is unsupported")
+    patch("compressed", 0x40, "<Q", props | 8, "unsupported SELF data properties")
+    patch("retail-profile", exinfo + 8, "<Q", 4, "unsupported SELF profile")
+    patch("size", 0x10, "<Q", len(valid) + 1, "SELF file size mismatch")
+    patch("phnum-overflow", elf_at + 0x38, "<H", 65, "invalid ELF header")
+    patch("header-size", 0x0C, "<H", 0x20, "invalid SELF header envelope")
+    patch("metadata-link", 0x20, "<Q", 0x10004 | (3 << 20), "invalid SELF metadata link")
+    # Keep filesz == memsz: this must fail PHDR-size matching, not entry consistency.
+    patch("segment-size", 0x50, "<Q", 1, "SELF provider does not match PHDR size/type")
+    struct.pack_into("<Q", bad["segment-size"], 0x58, 1)
+    patch("reserved", 0x1C, "<I", 1, "unsupported SELF profile")
+    patch("physical-misalignment", 0x48, "<Q", first_data_off + 1,
+          "misaligned SELF physical offset")
+    patch("provider-out-of-range", 0x40, "<Q", 0x2804 | (phnum << 20),
+          "SELF provider index out of range")
+    patch("provider-duplicate", 0x80, "<Q", props, "duplicate SELF provider")
+    own = bytearray(open(os.path.join(dest, "dynlib/dynlib_test"), "rb").read())
+    headers = phdrs(own)
+    providers = [i for i, _, h in headers
+                 if h[0] in (PT_LOAD, PT_SCE_RELRO, PT_SCE_DYNLIBDATA) and h[5]]
+    add("provider-missing", fake_self(own, omit=(providers[0],)), "missing SELF provider")
+
+    def phcase(name, index, field, value, reason):
+        d = bytearray(own)
+        set_ph(d, index, field, value)
+        add(name, fake_self(d), reason)
+
+    # Logical overlap has distinct physical payloads and unchanged provider sizes.
+    # Wrap first, then change only the logical offset (the source ELF must remain readable).
+    d = bytearray(valid)
+    struct.pack_into("<Q", d, elf_at + headers[providers[1]][1] + 8,
+                     headers[providers[0]][2][2])
+    add("logical-overlap", d, "overlapping SELF logical ranges")
+    interp = next(i for i, _, h in headers if h[0] == PT_INTERP)
+    phcase("uncovered-phdr", interp, "offset", 0x3FFFF000, "uncovered SELF PHDR")
+    dynamic = next(i for i, _, h in headers if h[0] == PT_DYNAMIC)
+    phcase("dynamic-outside-dynlibdata", dynamic, "offset", headers[providers[0]][2][2],
+           "SELF DYNAMIC outside DYNLIBDATA")
+    loads = [i for i, _, h in headers if h[0] == PT_LOAD and h[6]]
+    phcase("filesz-above-memsz", loads[0], "memsz", headers[loads[0]][2][5] - 1,
+           "a segment with p_filesz above p_memsz")
+    phcase("virtual-overlap", loads[1], "vaddr", headers[loads[0]][2][3], "overlapping segments")
+    d = bytearray(own)
+    struct.pack_into("<Q", d, 0x18, 1 << 40)
+    add("invalid-entry", fake_self(d), "entry is outside the text segment")
+    # Put an empty LOAD X before the real text without moving any payload.
+    # The first text header must be selected even when it cannot contain entry.
+    d = bytearray(own)
+    phoff, = struct.unpack_from("<Q", d, 0x20)
+    table = bytes(d[phoff:phoff + len(headers) * 56])
+    if phoff + len(table) + 56 > min(h[2] for _, _, h in headers if h[5]):
+        sys.exit("build.py: empty-text fixture needs room for one more PHDR")
+    d[phoff + 56:phoff + 56 + len(table)] = table
+    struct.pack_into("<IIQQQQQQ", d, phoff, PT_LOAD, 5, 0, 0, 0, 0, 0, 0x4000)
+    struct.pack_into("<H", d, 0x38, len(headers) + 1)
+    save("bad/empty-text-first", d)
+    add("empty-text-first", fake_self(d), "entry is outside the text segment")
+    for name, size, reason in (("truncated-header", 0x10, "truncated image header"),
+                               ("truncated-table", elf_at - 1, "truncated SELF entry table"),
+                               ("truncated-payload", len(valid) - 32, "SELF payload outside file")):
+        d = bytearray(valid[:size])
+        if size >= 0x20:
+            # Preserve the actual/declared file-size invariant before the target check.
+            struct.pack_into("<Q", d, 0x10, len(d))
+        add(name, d, reason)
+    for name, data in bad.items():
+        save("self-bad/" + name, data)
+    return {"valid": ["syscalls.self", "dynlib/dynlib_test.self", "dynlib/testmod.self.prx"],
+            "refused": reasons}
 
 
 def phdrs(data):
@@ -250,7 +460,7 @@ def phdrs(data):
 
 def set_ph(data, i, field, value):
     """Patch one program header field (by name) in place."""
-    fields = {"type": (0, "<I"), "offset": (8, "<Q"), "vaddr": (16, "<Q"), "align": (48, "<Q")}
+    fields = {"type": (0, "<I"), "offset": (8, "<Q"), "vaddr": (16, "<Q"), "memsz": (40, "<Q"), "align": (48, "<Q")}
     at, fmt = fields[field]
     struct.pack_into(fmt, data, phdrs(data)[i][1] + at, value)
 
@@ -382,10 +592,13 @@ def main():
                                                   os.path.join(IMAGES, "rlimit_native.c")],
                        objdir)
     os.replace(exe, os.path.join(dest, "rlimit_native"))
+    exe = build_native(cc, lld, "exec_errno_native", [os.path.join(IMAGES, "native_crt.S"),
+                                                     os.path.join(IMAGES, "exec_errno_native.c")],
+                       objdir)
+    os.replace(exe, os.path.join(dest, "exec_errno_native"))
     shutil.copy2(os.path.join(HERE, "parallel.sh"), os.path.join(dest, "parallel.sh"))
 
-    # Hardening (op-5xv.6): a Sony image imgact_sce accepts and then refuses after the new
-    # address space exists (e_entry outside the text segment), for the leak check in run.py.
+    # Hardening: invalid entry is now refused in structural preflight, before changing VM.
     data = bytearray(open(os.path.join(dest, "syscalls"), "rb").read())
     struct.pack_into("<Q", data, 0x18, 0)
     open(os.path.join(dest, "badentry"), "wb").write(data)
@@ -393,6 +606,7 @@ def main():
 
     manifest["dynlib"] = build_dynlib(a.orbsdk, a.out, dest, objdir)
     build_hostile(dest)
+    manifest["self"] = build_self_fixtures(dest)
 
     # The ustack() symboliser (S20) goes along, next to the images it is for.
     shutil.copy2(os.path.join(REPO, "tools", "diagnostics", "sce-ustack"), os.path.join(dest, "sce-ustack"))

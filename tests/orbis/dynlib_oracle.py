@@ -85,6 +85,9 @@ class Image:
 def expected(directory):
     exe = Image(os.path.join(directory, "dynlib_test"))
     mod = Image(os.path.join(directory, "testmod.prx"))
+    system_lib = os.path.abspath(os.path.join(directory, "..", "..", "..", "system", "common", "lib"))
+    libkernel = Image(os.path.join(system_lib, "libkernel.sprx"))
+    bootdep = Image(os.path.join(system_lib, "bootdep.sprx"))
     memsz, align = exe.tls[6], exe.tls[7]
     off = (memsz + align - 1) & ~(align - 1)
 
@@ -95,7 +98,9 @@ def expected(directory):
                 f"{hex(len(im.loads))}")
     return [
         obj(0, exe, 1, off),
+        obj(8193, libkernel, 0, 0),
         obj(1, mod, 0, 0),
+        obj(2, bootdep, 0, 0),
         f"<118>sce.dynlib bind testmod_add testmod+{hex(mod.export('testmod_add'))} "
         f"testmod_name_ok testmod+{hex(mod.export('testmod_name_ok'))}",
         f"<118>sce.dynlib tls tls_value tp-{hex(off - exe.elf_symbol('tls_value'))} "

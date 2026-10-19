@@ -51,6 +51,10 @@ _Static_assert(sizeof(struct info_ex) == 0x1a8, "info_ex");
 
 extern int testmod_add(int, int);
 extern int testmod_name_ok(void);
+extern int testkernel_cookie(void);
+__attribute__((visibility("hidden"))) u64 entry_cookie;
+__attribute__((visibility("hidden"))) long *entry_ap;
+__attribute__((visibility("hidden"))) extern void _start(void);
 
 __thread int tls_value = 0x1234;
 __thread int tls_zero;
@@ -189,12 +193,61 @@ void s04_rtld(void)
 
 	r = sc(599, 0, 0, 0, 0, 0, 0, &f);
 	check(16, !f && r == 0, "599 process_needed_and_relocate\n");
+	check(16, entry_cookie == 0x53454c46 && testkernel_cookie() == 0x53454c46,
+	    "exec entered libkernel, relocated its private dependency and reached AT_ENTRY\n");
+	/* Keep the no-argument invocation used by the S20 diagnostics. */
+	check(16, entry_ap != 0 && (entry_ap[0] == 1 || (entry_ap[0] == 3 &&
+	    ((char *)entry_ap[2])[0] == 'm' && ((char *)entry_ap[3])[0] == 's')) &&
+	    entry_ap[entry_ap[0] + 1] == 0,
+	    "libkernel preserves argc, argv and their terminator\n");
+	{
+		const char **env = (const char **)(entry_ap + entry_ap[0] + 2);
+		const char *want = "M2_ENTRY=ok";
+		const u64 *aux;
+		u64 app = 0, base = 0, pagesz = 0;
+		int env_ok = entry_ap[0] == 1, j;
+
+		for (; *env != 0; env++) {
+			for (j = 0; want[j] != 0 && (*env)[j] == want[j]; j++)
+				;
+			env_ok |= want[j] == 0 && (*env)[j] == 0;
+		}
+		aux = (const u64 *)(env + 1);
+		for (; aux[0] != 0; aux += 2) {
+			if (aux[0] == 9)
+				app = aux[1];
+			if (aux[0] == 7)
+				base = aux[1];
+			if (aux[0] == 6)
+				pagesz = aux[1];
+		}
+		check(16, env_ok && app == (u64)_start && pagesz == 16384 &&
+		    info(8193, &ie) == 0 && base == ie.segments[0].addr,
+		    "libkernel preserves envp, AT_ENTRY, AT_BASE and 16 KiB auxv\n");
+	}
 	r = sc(596, 0, 0, 0, 0, 0, 0, &f);
 	check(17, !f && r == 0, "596 do_copy_relocations\n");
 	tls_setup();
 
 	r = sc(592, (long)handles, 16, (long)&nhandles, 0, 0, 0, &f);
-	check(18, !f && nhandles == 2 && handles[0] == 0, "592 get_list: the executable and testmod\n");
+	check(18, !f && nhandles == 4 && handles[0] == 0 && handles[1] == 8193 &&
+	    handles[2] == 1 && handles[3] == 2,
+	    "592 get_list: exec, libkernel, testmod and libkernel-only bootdep\n");
+	/* A third 599 cannot change list order, references or relocated values. */
+	{
+		int again[16];
+		u64 count = 0;
+		int same = 1;
+		sc(599, 0, 0, 0, 0, 0, 0, &f);
+		same = !f;
+		sc(592, (long)again, 16, (long)&count, 0, 0, 0, &f);
+		same &= !f && count == nhandles;
+		for (i = 0; same && i < count; i++)
+			same &= again[i] == handles[i] && info(again[i], &ie) == 0 &&
+			    ie.ref_count == 1;
+		check(18, same && testkernel_cookie() == 0x53454c46,
+		    "repeated 599 preserves objects, refs and relocated imports\n");
+	}
 	for (i = 0; i < nhandles; i++) {
 		if (info(handles[i], &ie) != 0)
 			continue;
@@ -237,6 +290,24 @@ int main(void)
 	void *sym = 0;
 	int f;
 	long r;
+
+	{
+		struct info_ex ie;
+		void *param = 0;
+		int h = -1;
+		r = sc(595, 8193, 0, 0, 0, 0, 0, &f);
+		check(18, f && r == 16 && info(8193, &ie) == 0 && ie.ref_count == 1,
+		    "595 refuses the last exec libkernel reference with EBUSY\n");
+		r = sc(594, (long)"libkernel.prx", 0, (long)&h, 0, 0, 0, &f);
+		check(18, !f && r == 0 && h == 8193 && info(h, &ie) == 0 && ie.ref_count == 2,
+		    "594 of a libkernel alias reuses handle 8193\n");
+		sc(595, h, 0, 0, 0, 0, 0, &f);
+		check(18, !f && info(8193, &ie) == 0 && ie.ref_count == 1,
+		    "595 drops an extra libkernel reference without retiring the exec role\n");
+		sc(649, 8193, 8, (long)&param, 0, 0, 0, &f);
+		check(18, !f && param != 0 && *(u64 *)param == 24,
+		    "649 of libkernel returns its own module parameters\n");
+	}
 
 	check(0, testmod_add(2, 3) == 1005, "testmod_add(2, 3) == 1005 (import by NID; DT_INIT ran once before)\n");
 	check(1, testmod_name_ok(), "module relocations: RELATIVE pointer and a JUMP_SLOT to its own export\n");
@@ -353,12 +424,30 @@ int main(void)
 		e1 = sc(608, old, 1, (long)&ie, 0, 0, 0, &f) == 3 && f;
 		e2 = sc(595, old, 0, 0, 0, 0, 0, &f) == 3 && f;
 		sc(592, (long)handles, 16, (long)&n, 0, 0, 0, &f);
-		check(29, e1 && e2 && n == 1, "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 1)\n");
+		check(29, e1 && e2 && n == 3, "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 3)\n");
 		sc(594, (long)"/root/orbis/dynlib/testmod.prx", 0, (long)&h, 0, 0, 0, &f);
 		check(30, !f && h > old && info(h, &ie) == 0 && ie.ref_count == 1 &&
 		      sc(591, h, (long)"testmod_add", (long)&sym2, 0, 0, 0, &f) == 0 && !f &&
 		      sym2 != (void *)testmod_add && testmod_add(2, 3) == 1005,
 		      "594 again loads a fresh copy with a new handle; code bound to the old one still runs\n");
+	}
+	{
+		struct info_ex ie;
+		int h = -1;
+		int (*name_ok)(void) = 0;
+
+		r = sc(594, (long)"testmod.self.prx", 0, (long)&h, 0, 0, 0, &f);
+		check(18, !f && r == 0 && info(h, &ie) == 0,
+		    "594 maps a generated fake SELF module through the shared reader\n");
+		if (!f && h >= 0 && info(h, &ie) == 0) {
+			if (ie.init_proc != 0)
+				((void (*)(u64, u64, void *))ie.init_proc)(0, 0, 0);
+			r = sc(591, h, (long)"testmod_name_ok", (long)&name_ok,
+			    0, 0, 0, &f);
+			check(18, !f && r == 0 && name_ok != 0 && name_ok() == 1,
+			    "fake SELF module has working RELATIVE and JUMP_SLOT relocations\n");
+			sc(595, h, 0, 0, 0, 0, 0, &f);
+		}
 	}
 
 	/* Differential evidence: addresses relative to each object's base. */

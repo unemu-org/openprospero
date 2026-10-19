@@ -56,6 +56,14 @@
 
 /* Handle of the executable (console: dlsym handle 0 is the executable). */
 #define	SCE_DYNLIB_HANDLE_EXEC	0
+#define	SCE_DYNLIB_HANDLE_LIBKERNEL 8193
+#define	SCE_LIBKERNEL_PATH	"/system/common/lib/libkernel.sprx"
+
+enum sce_exec_role {
+	SCE_ROLE_MODULE,
+	SCE_ROLE_EXEC,
+	SCE_ROLE_LIBKERNEL
+};
 
 /*
  * dynlib_get_info_ex (608) result, as libkernel 11.00 reads it (READ from
@@ -122,6 +130,8 @@ struct sce_obj {
 	int		refs;
 	bool		relocated;
 	bool		is_exec;
+	bool		is_libkernel;
+	bool		needed_done;
 	bool		unloaded;	/* 595 dropped the last reference (see 595) */
 	bool		pending;	/* loaded by the running 594/599, not settled */
 	char		path[MAXPATHLEN];
@@ -181,6 +191,8 @@ struct sce_proc {
 	struct sx	lock;
 	TAILQ_HEAD(sce_obj_list, sce_obj) objs;
 	int		next_handle;
+	int		startup_error;	/* persistent 599 failure: no retry */
+	bool		startup_done;
 	int		next_tls_index;
 	size_t		static_tls_size;	/* bytes below tp, all static blocks */
 	size_t		static_tls_align;
@@ -196,7 +208,7 @@ struct sce_proc	*sce_proc_hold(struct proc *p);
 void	sce_proc_release(struct sce_proc *sp);
 
 int	sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
-	    const char *path, bool is_exec, struct sce_obj **objp);
+	    const char *path, enum sce_exec_role role, struct sce_obj **objp);
 int	sce_dynlib_relocate(struct thread *td, struct sce_proc *sp,
 	    struct sce_obj *obj);
 int	sce_dynlib_relocate_pending(struct thread *td, struct sce_proc *sp);
@@ -212,7 +224,7 @@ void	sce_nid(const char *name, char out[12]);
 void	sce_dbg_mapped(struct proc *p, struct sce_obj *obj);
 
 int	sce_dynlib_load_path(struct thread *td, struct sce_proc *sp,
-	    const char *path, bool is_exec, struct sce_obj **objp);
+	    const char *path, enum sce_exec_role role, struct sce_obj **objp);
 #endif /* _KERNEL */
 
 #endif /* !_COMPAT_SCE_SCE_DYNLIB_H_ */

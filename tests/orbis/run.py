@@ -45,6 +45,11 @@ DTRACE = (
     "-n 'sce:::mdbg-out-text { printf(\"DT mdbg %s %s\\n\", execname, stringof(arg1)); }' "
     "-n 'syscall:orbis:dynlib_*:return /execname == \"dynlib_test\"/ "
     "{ printf(\"DT dynlib %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' "
+    "-n 'syscall:orbis:dynlib_process_needed_and_relocate:entry /execname == \"dynlib_test\"/ "
+    "{ printf(\"DT dynlib entry 599\\n\"); }' "
+    "-n 'syscall:orbis:dynlib_process_needed_and_relocate:return "
+    "/execname == \"fail-partial-reloc\"/ "
+    "{ printf(\"DT partial 599 = %d errno %d\\n\", (int)arg0, errno); }' "
     "-n 'syscall:orbis:orbis_kevent:return /execname == \"events\"/ "
     "{ printf(\"DT return %s = %d errno %d\\n\", probefunc, (int)arg0, errno); }' "
     # op-5xv.4: both providers, each for its own half of the parallel test.
@@ -56,12 +61,52 @@ DTRACE = (
     " do sleep 1; i=$((i+1)); done; echo dtrace-waited=$i"
 )
 
+# dmesg emits bare lines; syslog's console copies have this timestamp prefix.
+KERNEL_PREFIX = r"^(?:[A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d \S+ kernel: )?"
+
 
 def rc_of(out):
     """The `name=<integer>` lines a step echoed, each on a line of its own. The typed command is
     part of the output too, but there the value is still `$?` or `$w`, so it never matches."""
     return {m.group(1): int(m.group(2))
             for m in re.finditer(r"^([a-z][a-z-]*)=(\d+)$", out, re.M)}
+
+
+def result_of(out):
+    """Text results, with the same whole-line requirement as numeric results."""
+    return dict(re.findall(r"^([a-z][a-z-]*)=([^\n]*)$", out, re.M))
+
+
+def line_in(out, text):
+    return re.search(rf"^{re.escape(text)}$", out, re.M) is not None
+
+
+def klog_in(out, text):
+    return re.search(rf"^\[\d+ [^\]]+\] {re.escape(text)}$", out, re.M) is not None
+
+
+def dynlib_checks(out, comm):
+    return re.findall(rf"^\[\d+ {re.escape(comm)}\] dynlib: ok   ([^\n]+)$", out, re.M)
+
+
+def kernel_in(out, message, comm=r"[^)]+"):
+    return re.search(KERNEL_PREFIX + rf"(?:sce|orbis): pid \d+ \({comm}\): {message}$",
+                     out, re.M) is not None
+
+
+def refusal_pids(out, path, reason):
+    """Accept kernel reason lines only, including their syslog console copies."""
+    return set(re.findall(
+        KERNEL_PREFIX + rf"sce: pid (\d+) \([^)]+\): dynlib: refused "
+        rf"{re.escape(path)}: {re.escape(reason)}$", out, re.M))
+
+
+def fatal_refused(out, path, reason):
+    children = re.findall(r"^self-fatal-child=(\d+)$", out, re.M)
+    return (len(children) == len(set(children)) == 16
+            and set(children) <= refusal_pids(out, path, reason)
+            and result_of(out).get("self-fatal")
+            == "16 SIGABRT, no sce_dynlib leak, native parent alive")
 
 
 class Run:
@@ -127,39 +172,74 @@ def main():
 
         # The loader loads orbis.ko (boot/loader.conf, tools/build/mkimage.sh); the DTrace
         # modules stay manual. kldload -n skips a module that is already loaded.
-        o = r.sh("cd /root/orbis; kldstat -n orbis")
-        r.check("orbis.ko is loaded at boot", "orbis.ko" in o, o)
+        o = r.sh("cd /root/orbis; kldstat -n orbis > /dev/null; echo boot-orbis-rc=$?")
+        r.check("orbis.ko is loaded at boot", rc_of(o).get("boot-orbis-rc") == 0, o)
 
-        o = r.sh("kldload -n orbis systrace_orbis sdt; echo load-rc=$?; kldstat | grep -E 'orbis|systrace|sdt'")
+        o = r.sh("kldload -n orbis systrace_orbis sdt; echo load-rc=$?;"
+                 " kldstat -n orbis > /dev/null; echo orbis-rc=$?;"
+                 " kldstat -n systrace_orbis > /dev/null; echo systrace-rc=$?;"
+                 " kldstat -n sdt > /dev/null; echo sdt-rc=$?")
         r.check("systrace_orbis and sdt load beside orbis", rc_of(o).get("load-rc") == 0
-                and "orbis.ko" in o and "systrace_orbis.ko" in o and "sdt.ko" in o, o)
+                and all(rc_of(o).get(k) == 0 for k in ("orbis-rc", "systrace-rc", "sdt-rc")), o)
 
         o = r.sh(DTRACE, 300)
-        m = re.search(r"dtrace-waited=(\d+)", o)
-        r.check("dtrace starts", m and int(m.group(1)) < 120, o)
+        r.check("dtrace starts", rc_of(o).get("dtrace-waited", 120) < 120, o)
 
         o = r.sh("./syscalls; echo rc=$?")
         r.image("tests/orbis/images/syscalls.c", o)
-        r.check("syscalls image: every check passes", "rc=0" in o and "FAIL" not in o, o)
+        r.check("syscalls image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+
+        # Static SELF must use the same direct entry and produce the same stdout as its ELF.
+        # Kernel logs go to the console, so they cannot confuse the byte-for-byte comparison.
+        o = r.sh("mv -f /system/common/lib/libkernel.sprx /tmp/m2-libkernel.sprx;"
+                 " echo hide-libkernel-rc=$?; ./syscalls > /tmp/self-elf.out; echo self-elf-rc=$?;"
+                 " ./syscalls.self > /tmp/self-wrapped.out; echo self-wrapped-rc=$?;"
+                 " cmp -s /tmp/self-elf.out /tmp/self-wrapped.out; echo self-cmp-rc=$?;"
+                 " mv -f /tmp/m2-libkernel.sprx /system/common/lib/libkernel.sprx;"
+                 " echo restore-libkernel-rc=$?")
+        v = rc_of(o)
+        r.check("M2 static fake SELF runs without libkernel, with exactly the ELF stdout",
+                all(v.get(k) == 0 for k in ("hide-libkernel-rc", "self-elf-rc", "self-wrapped-rc",
+                                          "self-cmp-rc", "restore-libkernel-rc")), o)
+
+        # Leave one second between batches for the kernel's refusal log rate limit.
+        # Every batch performs 32 direct execve calls in ONE surviving native process.
+        for fixture, reason in manifest["self"]["refused"].items():
+            o = r.sh(f"sleep 1; ./exec_errno_native {fixture}; echo refusal-rc=$?;"
+                     " dmesg | tail -n 80")
+            pid = rc_of(o).get("self-refused-pid")
+            refusal = KERNEL_PREFIX + rf"sce: pid {pid} \([^)]+\): dynlib: refused "
+            # Bad magic must fall through all activators; a SCE diagnostic
+            # here would mean that it reached a different branch.
+            logged = (pid and not re.search(refusal, o, re.M)) if reason is None else (
+                pid and str(pid) in (refusal_pids(o, "SELF", reason)
+                                    | refusal_pids(o, "image", reason)))
+            r.check(f"M2 {fixture}: 32 ENOEXEC at the expected branch, own state unchanged",
+                    rc_of(o).get("refusal-rc") == 0 and logged
+                    and result_of(o).get("self-refused")
+                    == "32 ENOEXEC, own vmmap unchanged, no Sony data, in-use unchanged"
+                    and "FAIL" not in o, o)
 
         o = r.sh("./exp-loader-hello601; echo rc=$?")
-        r.check("exp-loader runs hello601", "rc=0" in o and "<118>run.end hello601" in o, o)
+        r.check("exp-loader runs hello601", rc_of(o).get("rc") == 0 and klog_in(o, "<118>run.end hello601"), o)
 
         o = r.sh("./exp-loader-hello; echo rc=$?")
-        r.check("exp-loader runs ps4-abi's hello", "rc=0" in o and "<118>run.end hello" in o, o)
+        r.check("exp-loader runs ps4-abi's hello", rc_of(o).get("rc") == 0 and klog_in(o, "<118>run.end hello"), o)
 
         o = r.sh("./pages; echo rc=$?")
         r.image("tests/orbis/images/pages.c", o)
-        r.check("S07 pages: 16 KiB page semantics", "rc=0" in o and "FAIL" not in o, o)
+        r.check("S07 pages: 16 KiB page semantics", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
         o = r.sh("./exp-loader-pages16k; echo rc=$?")
-        r.check("S07 pages16k payload runs in the VM", "rc=0" in o and "<118>run.end pages16k" in o, o)
+        r.check("S07 pages16k payload runs in the VM", rc_of(o).get("rc") == 0
+                and klog_in(o, "<118>run.end pages16k"), o)
 
         o = r.sh("./exp-loader-pages16k_unmap; echo rc=$?")
         r.check("S07 munmap of 4 KiB removes the whole 16 KiB page (read faults)",
-                "reading byte 0 next" in o and "only 4 KiB" not in o and "rc=0" not in o, o)
+                klog_in(o, "<118>sce.unmap munmap(+0x1000, 0x1000) rc 0 failed 0; reading byte 0 next")
+                and "only 4 KiB" not in o and rc_of(o).get("rc", 0) != 0, o)
 
         o = r.sh("./pages_mprotect; echo rc=$?")
-        r.check("S07 mprotect inside a 16 KiB page covers the whole page", "rc=138" in o
+        r.check("S07 mprotect inside a 16 KiB page covers the whole page", rc_of(o).get("rc") == 138
                 and "went through" not in o, o)
 
         # Two stack limits, below and above 2 MiB: the fixed Sony main stack ignores both.
@@ -230,11 +310,12 @@ def main():
         v = rc_of(o)
         r.check("op-s98.14: RLIMIT_AS too low for the 2 MiB stack fails the Sony exec with ENOMEM;"
                 " a larger one runs it", v.get("vlow-rc", 0) != 0
-                and "the main stack cannot be mapped (error 12)" in o and v.get("vok-rc") == 0, o)
+                and line_in(o, "imgact_sce: the main stack cannot be mapped (error 12)")
+                and v.get("vok-rc") == 0, o)
 
         o = r.sh("./events; echo rc=$?")
         r.image("tests/orbis/images/events.c", o)
-        r.check("S03 events: equeue on kqueue, Sony filters translated", "rc=0" in o
+        r.check("S03 events: equeue on kqueue, Sony filters translated", rc_of(o).get("rc") == 0
                 and "FAIL" not in o, o)
 
         # op-5xv.4: a FreeBSD and an Orbis process at once (tests/orbis/parallel.sh).
@@ -242,37 +323,40 @@ def main():
                  "echo parallel-seconds=$(( $(date +%s) - t0 ))", 300)
         r.image("tests/orbis/images/parallel_orbis.c", o, tag="orbis:")
         r.image("tests/orbis/images/parallel_native.c", o, tag="native:")
-        m = re.search(r"parallel: pids orbis (\d+) native (\d+)", o)
+        m = re.search(r"^parallel: pids orbis (\d+) native (\d+)$", o, re.M)
         par_pids = m.groups() if m else ("none", "none")
         r.check("parallel: 601 in the Orbis process prints its klog line (mdbg_service)",
-                f"[{par_pids[0]} parallel_orbis] <118>parallel: 601 is mdbg_service in the Orbis "
-                "process" in o, o)
+                line_in(o, f"[{par_pids[0]} parallel_orbis] <118>parallel: 601 is mdbg_service in the Orbis "
+                        "process"), o)
         r.check("parallel: an Orbis and a FreeBSD process blocked in their own syscalls at once, "
-                "in every round", "rc=0" in o and "parallel: both ABIs blocked at once" in o
+                "in every round", rc_of(o).get("rc") == 0
+                and line_in(o, "parallel: both ABIs blocked at once in all 4 rounds")
                 and "FAIL" not in o, o)
         r.check("parallel: emul shows Orbis ELF64 and FreeBSD ELF64 side by side",
-                "parallel: emul of orbis/native: Orbis ELF64 FreeBSD ELF64" in o, o)
+                line_in(o, "parallel: emul of orbis/native: Orbis ELF64 FreeBSD ELF64"), o)
         r.check("parallel: an Orbis child of a FreeBSD shell, killed by SIGTERM, reported to its "
                 "parent, and its table freed", re.search(
-                    r"orbis status 143 .* native status 0", o) is not None and re.search(
-                    r"sce_dynlib in use: before (\d+), while running \d+, after \1\b", o)
+                    r"^parallel: orbis status 143 \(143 is SIGTERM\), native status 0$", o, re.M)
+                is not None and re.search(
+                    r"^parallel: sce_dynlib in use: before (\d+), while running \d+, after \1$", o, re.M)
                 is not None, o)
 
         # op-5xv.8: the privileged-call policy (withheld numbers, sysarch).
         o = r.sh("cd /root/orbis; ./privileged; echo rc=$?")
         r.image("tests/orbis/images/privileged.c", o)
-        r.check("privileged image: every check passes", "rc=0" in o and "FAIL" not in o, o)
+        r.check("privileged image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
         # op-5xv.7: Sony clock ids.
         o = r.sh("cd /root/orbis; ./clocks; echo rc=$?")
         r.image("tests/orbis/images/clocks.c", o)
-        r.check("clocks image: every check passes", "rc=0" in o and "FAIL" not in o, o)
+        r.check("clocks image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
         r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
              " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")
-        o = r.sh("cd /root/orbis/dynlib && ./dynlib_test; echo rc=$?; cd /root/orbis", 300)
-        r.check("S04 dynlib_test: every check passes", "rc=0" in o and "FAIL" not in o, o)
+        o = r.sh("cd /root/orbis/dynlib && M2_ENTRY=ok ./dynlib_test m2 self;"
+                 " echo rc=$?; cd /root/orbis", 300)
+        r.check("S04 dynlib_test: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
         dyn_out = o
         r.image("tests/orbis/dynlib/main.c", o, klog="dynlib_test", tag="dynlib:")
         for what in [
@@ -284,18 +368,112 @@ def main():
             "594 of a device fails EACCES",
             "594 from a noexec mount fails EACCES",
             "594 of a directory fails EACCES",
-            "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 1)",
+            "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 3)",
             "594 again loads a fresh copy with a new handle; code bound to the old one still runs",
         ]:
-            r.check(f"dynlib hardening: {what}", f"dynlib: ok   {what}" in dyn_out, "")
+            r.check(f"dynlib hardening: {what}", what in dynlib_checks(dyn_out, "dynlib_test"), "")
 
-        o = r.sh("cd /tmp && /root/orbis/crash; echo rc=$?; readelf -h crash.core | "
-                 "grep -E 'Type:|Machine:'; cd /root/orbis")
-        r.check("a crashing Sony process dumps an ELF core", "CORE" in o and "X86-64" in o, o)
+        for what in [
+            "exec entered libkernel, relocated its private dependency and reached AT_ENTRY",
+            "libkernel preserves argc, argv and their terminator",
+            "libkernel preserves envp, AT_ENTRY, AT_BASE and 16 KiB auxv",
+            "592 get_list: exec, libkernel, testmod and libkernel-only bootdep",
+            "repeated 599 preserves objects, refs and relocated imports",
+            "595 refuses the last exec libkernel reference with EBUSY",
+            "594 of a libkernel alias reuses handle 8193",
+            "595 drops an extra libkernel reference without retiring the exec role",
+            "649 of libkernel returns its own module parameters",
+            "594 maps a generated fake SELF module through the shared reader",
+            "fake SELF module has working RELATIVE and JUMP_SLOT relocations",
+        ]:
+            r.check(f"M2 dynamic exec: {what}", what in dynlib_checks(dyn_out, "dynlib_test"), "")
+        r.check("M2 libkernel double reaches its pre-599 marker",
+                re.search(r"^self-entry: libkernel before 599$", dyn_out, re.M) is not None, dyn_out)
+        o = r.sh("cd /root/orbis/dynlib; M2_ENTRY=ok ./dynlib_test.self m2 self;"
+                 " echo wrapped-dynlib-rc=$?; cd /root/orbis", 300)
+        r.check("M2 dynamic fake SELF runs through libkernel and passes every dynlib check",
+                rc_of(o).get("wrapped-dynlib-rc") == 0 and "FAIL" not in o
+                and dynlib_checks(o, "dynlib_test.self") == dynlib_checks(dyn_out, "dynlib_test")
+                and len(dynlib_checks(o, "dynlib_test.self")) > 0, o)
+
+        # M2 rollback and confinement, using only our generated images. A separate
+        # chroot has no host libraries; a PIC probe exits before 599 with its own marker.
+        o = r.sh("mkdir -p /tmp/m2-root/app /tmp/m2-root/system/common/lib;"
+                 " cp -f dynlib/dynlib_test /tmp/m2-root/app/main;"
+                 " cp -f dynlib/root-probe.sprx /tmp/m2-root/inside.sprx;"
+                 " cp -f dynlib/root-probe.sprx /tmp/m2-outside.sprx;"
+                 " cmp -s dynlib/root-probe.sprx /tmp/m2-outside.sprx; echo outside-probe-rc=$?;"
+                 " ln -sf /../../inside.sprx /tmp/m2-root/system/common/lib/libkernel.sprx;"
+                 " /usr/sbin/chroot /tmp/m2-root /app/main; echo root-probe-rc=$?")
+        r.check("M2 libkernel absolute symlink and dot-dot resolve within the process root",
+                rc_of(o).get("root-probe-rc") == 42 and rc_of(o).get("outside-probe-rc") == 0
+                and re.search(r"^self-entry: confined libkernel root probe$", o, re.M), o)
+        o = r.sh("ln -sf /tmp/m2-outside.sprx /tmp/m2-root/system/common/lib/libkernel.sprx;"
+                 " ./exec_errno_native fatal /app/main /tmp/m2-root; echo root-escape-rc=$?")
+        r.check("M2 libkernel lookup cannot escape chroot via an absolute symlink to a host file",
+                rc_of(o).get("root-escape-rc") == 0
+                and line_in(o, "imgact_sce: exec libkernel cannot be loaded (error 2)")
+                and result_of(o).get("self-fatal")
+                == "16 SIGABRT, no sce_dynlib leak, native parent alive", o)
+        o = r.sh("rm -f /tmp/m2-root/system/common/lib/libkernel.sprx;"
+                 " ./exec_errno_native fatal /app/main /tmp/m2-root; echo missing-libkernel-rc=$?")
+        r.check("M2 missing libkernel in the process root fails after exec mapping, without fallback",
+                rc_of(o).get("missing-libkernel-rc") == 0
+                and line_in(o, "imgact_sce: exec libkernel cannot be loaded (error 2)")
+                and result_of(o).get("self-fatal")
+                == "16 SIGABRT, no sce_dynlib leak, native parent alive", o)
+        for name, source, reason in (
+            ("not-module", "syscalls", "not a Sony module"),
+            ("after-libkernel", "dynlib/testmod.prx", "exec libkernel has the wrong module identity"),
+        ):
+            o = r.sh(f"sleep 1; cp -f {source} /tmp/m2-root/system/common/lib/libkernel.sprx;"
+                     " ./exec_errno_native fatal /app/main /tmp/m2-root; echo invalid-libkernel-rc=$?;"
+                     " dmesg | tail -n 80")
+            r.check(f"M2 libkernel {name}: expected refusal and complete rollback after 16 attempts",
+                    rc_of(o).get("invalid-libkernel-rc") == 0
+                    and fatal_refused(o, "/system/common/lib/libkernel.sprx", reason)
+                    and line_in(o, "imgact_sce: exec libkernel cannot be loaded (error 8)"), o)
+        # Restore the known libkernel identity in the isolated root too; the
+        # malformed executable must fail at its own dynamic table, before runtime lookup.
+        o = r.sh("sleep 1; cp -f dynlib/libkernel.prx /tmp/m2-root/system/common/lib/libkernel.sprx;"
+                 " echo reset-root-libkernel-rc=$?;"
+                 " cp -f dynlib/fail-after-exec /tmp/m2-root/app/fail-after-exec;"
+                 " echo stage-malformed-exec-rc=$?;"
+                 " ./exec_errno_native fatal /app/fail-after-exec /tmp/m2-root; echo mapped-exec-rc=$?;"
+                 " dmesg | tail -n 80")
+        r.check("M2 malformed dynamic table after mapping executable rolls back on every attempt",
+                rc_of(o).get("mapped-exec-rc") == 0
+                and rc_of(o).get("reset-root-libkernel-rc") == 0
+                and rc_of(o).get("stage-malformed-exec-rc") == 0
+                and fatal_refused(o, "/app/fail-after-exec", "a table outside PT_SCE_DYNLIBDATA"), o)
+        # A controlled second RELA fails after the first wrote a writable slot. The
+        # runtime poisons that slot and verifies 32 calls to 599 cannot rewrite it.
+        o = r.sh("mv -f /system/common/lib/libkernel.sprx /tmp/m2-libkernel.sprx;"
+                 " cp -f dynlib/failure-probe.sprx /system/common/lib/libkernel.sprx;"
+                 " B=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}');"
+                 " cd dynlib; ./fail-partial-reloc; echo partial-reloc-rc=$?; cd ..;"
+                 " A=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}');"
+                 " echo partial-before=$B; echo partial-after=$A;"
+                 " mv -f /tmp/m2-libkernel.sprx /system/common/lib/libkernel.sprx;"
+                 " echo restore-failure-probe-rc=$?")
+        r.check("M2 partial relocation failure persists across 32 retries without changing slot/list/refs",
+                rc_of(o).get("partial-reloc-rc") == 0
+                and rc_of(o).get("restore-failure-probe-rc") == 0
+                and rc_of(o).get("partial-before") is not None
+                and rc_of(o).get("partial-before") == rc_of(o).get("partial-after")
+                and re.search(r"^self-entry: partial relocation, 32 persistent ENOEXEC, "
+                              r"slot/list/refs unchanged$", o, re.M), o)
+
+        o = r.sh("cd /tmp && /root/orbis/crash; echo rc=$?;"
+                 " readelf -h crash.core | grep -q 'Type:.*CORE'; echo core-type-rc=$?;"
+                 " readelf -h crash.core | grep -q 'Machine:.*X86-64'; echo core-machine-rc=$?;"
+                 " cd /root/orbis")
+        r.check("a crashing Sony process dumps an ELF core", rc_of(o).get("core-type-rc") == 0
+                and rc_of(o).get("core-machine-rc") == 0, o)
 
         o = r.sh("sleep 2; kill %1; wait; cat /tmp/dt.out")
         for want, what in [
-            (r"DT entry orbis_mdbg_service 7 ", "systrace: mdbg_service entry with op 7"),
+            (r"DT entry orbis_mdbg_service 7 [0-9a-f]+ [0-9a-f]+", "systrace: mdbg_service entry with op 7"),
             (r"DT return orbis_mdbg_service = -1 errno 78", "systrace: mdbg_service(3) ENOSYS"),
             (r"DT entry orbis_mmap 0 4000 3", "systrace: mmap arguments"),
             (r"DT return orbis_mmap = -1 errno 22", "systrace: mmap unknown prot EINVAL"),
@@ -305,34 +483,47 @@ def main():
             (rf"DT nosys {BEYOND} syscalls", "orbis:::nosys beyond the table"),
             (r"DT mdbg exp-loader-hello60\S* <118>run.begin hello601", "sce:::mdbg-out-text"),
             (r"DT dynlib dynlib_process_needed_and_relocate = 0 errno 0", "systrace: 599"),
+            (r"DT dynlib entry 599", "systrace: libkernel enters 599"),
             (r"DT dynlib dynlib_get_info_ex = 0 errno 0", "systrace: 608"),
             (r"DT dynlib dynlib_dlsym = -1 errno 3", "systrace: 591 ESRCH"),
             (r"DT return orbis_kevent = 1 errno 0", "systrace: 363 kevent"),
         ]:
-            r.check(what, re.search(want, o), "")
+            r.check(what, re.search(rf"^{want}$", o, re.M), "")
+        r.check("M2 systrace: initial partial-relocation 599 and all 32 retries return ENOEXEC",
+                len(re.findall(r"^DT partial 599 = -1 errno 8$", o, re.M)) == 33, "")
         # Both providers fired for the driver's two processes; no claim about order (timing).
         r.check("parallel: syscall:orbis fired for parallel_orbis (dynlib_dlsym) and "
                 "syscall:freebsd for parallel_native (setcred), by their pids",
-                f"DT par orbis {par_pids[0]} dynlib_dlsym" in o
-                and f"DT par native {par_pids[1]} setcred" in o, f"pids {par_pids}")
+                line_in(o, f"DT par orbis {par_pids[0]} dynlib_dlsym")
+                and line_in(o, f"DT par native {par_pids[1]} setcred"), f"pids {par_pids}")
 
-        o = r.sh("dmesg | grep -E 'unknown syscall|sce: pid' | sort | uniq -c")
+        o = r.sh("dmesg | grep -E 'unknown syscall|sce: pid'")
         r.check("parallel: the Orbis process's 304 logged as an unknown syscall",
-                re.search(r"pid \d+ \(parallel_orbis\): unknown syscall 304", o) is not None, o)
-        r.check("unknown syscall logged", f"unknown syscall {INSIDE}" in o
-                and f"unknown syscall {BEYOND}" in o, o)
-        r.check("unsupported mmap bit logged", "unsupported mmap: prot 0x11" in o, o)
-        r.check("unsupported mdbg op logged", "unsupported mdbg_service: op 3" in o, o)
+                kernel_in(o, r"unknown syscall 304, rip 0x[0-9a-f]+", "parallel_orbis"), o)
+        r.check("unknown syscall logged", kernel_in(o, rf"unknown syscall {INSIDE}, rip 0x[0-9a-f]+")
+                and kernel_in(o, rf"unknown syscall {BEYOND}, rip 0x[0-9a-f]+"), o)
+        r.check("unsupported mmap bit logged", kernel_in(o, "unsupported mmap: prot 0x11 flags 0x1002"), o)
+        r.check("unsupported mdbg op logged", kernel_in(o, "unsupported mdbg_service: op 3"), o)
 
         # Hardening (op-5xv.6).
-        o = r.sh("cd /root/orbis; ./badentry; echo badentry-rc=$?")
-        r.check("imgact_sce refuses an entry outside the text segment", "outside the text segment" in o, o)
+        for fixture, name in (
+            ("badentry", "imgact_sce refuses an entry outside the text segment"),
+            ("bad/empty-text-first", "M2 empty LOAD X before real text is refused before VM replacement"),
+        ):
+            o = r.sh(f"cd /root/orbis; sleep 1; ./exec_errno_native {fixture}; echo entry-helper-rc=$?;"
+                     f" ./{fixture}; echo badentry-rc=$?; dmesg | tail -n 80")
+            v = rc_of(o)
+            r.check(name, v.get("entry-helper-rc") == 0 and v.get("badentry-rc") == 126
+                    and result_of(o).get("self-refused")
+                    == "32 ENOEXEC, own vmmap unchanged, no Sony data, in-use unchanged"
+                    and str(v.get("self-refused-pid")) in refusal_pids(
+                        o, "ELF", "entry is outside the text segment"), o)
         o = r.sh("cd /root/orbis; B=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}');"
                  " for i in 1 2 3 4 5 6 7 8 9 10; do ./badentry > /dev/null 2>&1; done;"
-                 " A=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}'); echo leak-before=$B leak-after=$A")
-        m = re.search(r"leak-before=(\d*) leak-after=(\d*)", o)
+                 " A=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}'); echo leak-before=$B; echo leak-after=$A")
+        v = rc_of(o)
         r.check("a refused Sony exec from a native shell frees its table (no sce_dynlib leak)",
-                m is not None and m.group(1) == m.group(2), o)
+                v.get("leak-before") is not None and v.get("leak-before") == v.get("leak-after"), o)
         # Hostile executables (op-s98.7): refused by the loader, nothing leaked.
         # One shell command each: the image dies after exec replaced its address space.
         before = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
@@ -343,14 +534,14 @@ def main():
                         ("tls2", "two PT_TLS")]:
             o = r.sh(f"cd /root/orbis; ./bad/{b}")
             r.check(f"dynlib hardening: an executable with {what} is refused (ENOEXEC)",
-                    "cannot be loaded (error 8)" in o, o)
+                    line_in(o, "imgact_sce: the image cannot be loaded (error 8)"), o)
         after = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
-        inuse = [re.findall(r"leak=(\d+)", x) for x in (before, after)]
+        inuse = [rc_of(x).get("leak") for x in (before, after)]
         r.check("dynlib hardening: refused executables free their table",
-                inuse[0] != [] and inuse[0] == inuse[1], f"{before} {after}")
+                inuse[0] is not None and inuse[0] == inuse[1], f"{before} {after}")
         o = r.sh("echo reloc-log=$(dmesg | grep -c 'relocation at 0x100 outside its writable segments')")
-        m = re.search(r"reloc-log=(\d+)", o)
-        r.check("dynlib hardening: the refused text relocation is logged", m is not None and int(m.group(1)) > 0, o)
+        r.check("dynlib hardening: the refused text relocation is logged",
+                rc_of(o).get("reloc-log", 0) > 0, o)
         # Counts, not marker text: the shell's "[1] Done (...)" notice repeats the background
         # command, so any text in it can show up in the output (rc_of).
         o = r.sh("rm -f /tmp/dm.fails; (f=0; i=0; while [ $i -lt 200 ]; do"
@@ -381,13 +572,13 @@ def main():
                 v.get("dtrace-unload-rc") == 0, o)
         r.check("spin is running before the unload (bounded poll)", v.get("spin-up-polls", 100) < 100, o)
         r.check("kldunload orbis refused while a Sony process runs", v.get("unload-busy-rc") == 1
-                and "Device busy" in o, o)
+                and line_in(o, "kldunload: can't unload file: Device busy"), o)
         r.check("spin is gone before the second unload (bounded poll)",
                 v.get("spin-gone-polls", 100) < 100, o)
         r.check("kldunload of the boot-loaded orbis succeeds once no Sony process is left",
                 v.get("unload-rc") == 0 and v.get("orbis-left") == 0, o)
         r.check("without orbis.ko a Sony image does not run", v.get("noorbis-rc", 0) != 0
-                and "Exec format error" in o, o)
+                and line_in(o, "-sh: ./syscalls: Exec format error"), o)
         r.check("orbis loads again and runs the syscalls image",
                 v.get("reload-rc") == 0 and v.get("reload-syscalls-rc") == 0, o)
         r.check("systrace_orbis and sdt are loaded again (module state restored)",

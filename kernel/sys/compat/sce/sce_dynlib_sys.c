@@ -48,7 +48,7 @@ static const char *const sce_module_dirs[] = {
 
 int
 sce_dynlib_load_path(struct thread *td, struct sce_proc *sp, const char *path,
-    bool is_exec, struct sce_obj **objp)
+    enum sce_exec_role role, struct sce_obj **objp)
 {
 	struct nameidata nd;
 	struct vnode *vp;
@@ -77,7 +77,18 @@ sce_dynlib_load_path(struct thread *td, struct sce_proc *sp, const char *path,
 		vput(vp);
 		return (error);
 	}
-	error = sce_dynlib_load(td, sp, vp, path, is_exec, objp);
+	/*
+	 * Match kern_exec's exec_check_permissions(): a vnode lock alone
+	 * does not exclude writes through an existing shared mapping. Hold
+	 * a text reference from before the first header read through the
+	 * last segment/dynamic-table read. Our mappings are anonymous, so
+	 * they need no vnode text reference after the copy completes.
+	 */
+	error = VOP_SET_TEXT(vp);
+	if (error == 0) {
+		error = sce_dynlib_load(td, sp, vp, path, role, objp);
+		VOP_UNSET_TEXT_CHECKED(vp);
+	}
 	VOP_UNLOCK(vp);
 	vn_close(vp, FREAD, td->td_ucred, td);
 	return (error);
@@ -105,10 +116,9 @@ sce_find_module(struct sce_proc *sp, const char *name)
 	return (NULL);
 }
 
-/* Load what `obj` needs that is not loaded yet, depth first. */
+/* Discover one object's direct dependencies; the caller walks the table. */
 static int
-sce_load_needed(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
-    int depth)
+sce_load_needed(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 {
 	struct sce_obj *dep;
 	char *path, *slash;
@@ -116,8 +126,6 @@ sce_load_needed(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 	u_int d;
 	int error, i;
 
-	if (depth > 16)
-		return (ELOOP);
 	path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 	slash = strrchr(obj->path, '/');
 	dirlen = slash != NULL ? slash - obj->path + 1 : 0;
@@ -145,16 +153,33 @@ sce_load_needed(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 				snprintf(path, MAXPATHLEN, "%.*s%s%s.prx",
 				    (int)dirlen, obj->path, sce_module_dirs[d],
 				    obj->needed[i].name);
-			error = sce_dynlib_load_path(td, sp, path, false, &dep);
+			error = sce_dynlib_load_path(td, sp, path, SCE_ROLE_MODULE, &dep);
 		}
-		if (error == 0)
-			error = sce_load_needed(td, sp, dep, depth + 1);
-		else
+		if (error != 0)
 			sce_unsupported(td, "dynlib", "%s needs %s: error %d",
 			    obj->module.name, obj->needed[i].name, error);
 	}
 	free(path, M_TEMP);
+	if (error == 0)
+		obj->needed_done = true;
 	return (error);
+}
+
+/* Newly appended objects are visited too; loaded cycles need no recursion. */
+static int
+sce_load_graph(struct thread *td, struct sce_proc *sp)
+{
+	struct sce_obj *obj;
+	int error;
+
+	TAILQ_FOREACH(obj, &sp->objs, link) {
+		if (obj->unloaded || obj->needed_done || !obj->pending)
+			continue;
+		error = sce_load_needed(td, sp, obj);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
 }
 
 /* 599 dynlib_process_needed_and_relocate(void): the first thing libkernel's
@@ -169,7 +194,11 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 
 	sx_xlock(&sp->lock);
 	exec = sce_dynlib_find_handle(sp, SCE_DYNLIB_HANDLE_EXEC);
-	error = exec == NULL ? ENOEXEC : sce_load_needed(td, sp, exec, 0);
+	if (sp->startup_done) {
+		error = sp->startup_error;
+		goto out;
+	}
+	error = exec == NULL ? ENOEXEC : sce_load_graph(td, sp);
 	if (error == 0)
 		error = sce_dynlib_relocate_pending(td, sp);
 	/*
@@ -180,6 +209,9 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 	 * 594 refuses to hand out its handle.
 	 */
 	sce_dynlib_settle(sp);
+	sp->startup_error = error;
+	sp->startup_done = true;
+out:
 	sx_xunlock(&sp->lock);
 	return (error);
 }
@@ -215,9 +247,9 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 		obj->refs++;
 	} else {
 		last = TAILQ_LAST(&sp->objs, sce_obj_list);
-		error = sce_dynlib_load_path(td, sp, path, false, &obj);
+		error = sce_dynlib_load_path(td, sp, path, SCE_ROLE_MODULE, &obj);
 		if (error == 0)
-			error = sce_load_needed(td, sp, obj, 0);
+			error = sce_load_graph(td, sp);
 		if (error == 0)
 			error = sce_dynlib_relocate_pending(td, sp);
 		/*
@@ -256,6 +288,8 @@ sys_dynlib_unload_prx(struct thread *td, struct dynlib_unload_prx_args *uap)
 	obj = sce_dynlib_find_handle(sp, uap->handle);
 	if (obj == NULL || obj->is_exec)
 		error = ESRCH;
+	else if (obj->is_libkernel && obj->refs == 1)
+		error = EBUSY;
 	else if (--obj->refs == 0)
 		obj->unloaded = true;
 	sx_xunlock(&sp->lock);

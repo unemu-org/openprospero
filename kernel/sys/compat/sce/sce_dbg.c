@@ -108,6 +108,26 @@ sce_sysctl_dynlib_maps(SYSCTL_HANDLER_ARGS)
 
 SYSCTL_NODE(_kern, OID_AUTO, sce, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
     "Sony personality");
+
+/* Inspect only the caller; also detects a leaked table on a native process. */
+static int
+sce_sysctl_proc_state(SYSCTL_HANDLER_ARGS)
+{
+	struct proc *p = curproc;
+	int state;
+
+	PROC_LOCK(p);
+	state = (sce_exec_sysvec != NULL && p->p_sysent == sce_exec_sysvec ? 1 : 0) |
+	    (p->p_emuldata != NULL ? 2 : 0);
+	PROC_UNLOCK(p);
+	return (sysctl_handle_int(oidp, &state, 0, req));
+}
+
+SYSCTL_PROC(_kern_sce, OID_AUTO, proc_state,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    sce_sysctl_proc_state, "I",
+    "caller state: bit 0 Sony sysvec, bit 1 personality data attached");
+
 SYSCTL_PROC(_kern_sce, OID_AUTO, dynlib_maps,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
     sce_sysctl_dynlib_maps, "A",

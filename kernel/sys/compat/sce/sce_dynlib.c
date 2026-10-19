@@ -45,6 +45,7 @@
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_image.h>
 
 MALLOC_DEFINE(M_SCE_DYNLIB, "sce_dynlib", "Sony dynamic linker");
 
@@ -66,7 +67,6 @@ sce_dynlib_refused(struct thread *td, const char *path, const char *why)
 #define	SCE_EXEC_BASE		0x400000UL
 /* Where modules are placed (a hint; the map picks free space). */
 #define	SCE_MODULE_HINT		0x800000000UL
-#define	SCE_MAX_PHDRS		64
 
 /* --- per-process table -------------------------------------------------- */
 
@@ -238,20 +238,6 @@ sce_parse_symname(const char *name, char nid[12], int *libid, int *modid)
 
 /* --- reading the image ---------------------------------------------------- */
 
-static int
-sce_read(struct thread *td, struct vnode *vp, off_t off, void *buf, size_t len,
-    enum uio_seg seg)
-{
-	ssize_t resid;
-	int error;
-
-	error = vn_rdwr(UIO_READ, vp, buf, len, off, seg, IO_NODELOCKED,
-	    td->td_ucred, NOCRED, &resid, td);
-	if (error == 0 && resid != 0)
-		error = ENOEXEC;
-	return (error);
-}
-
 static const char *
 sce_str(struct sce_obj *obj, uint64_t off)
 {
@@ -404,40 +390,40 @@ sce_in_span(vm_offset_t lo, vm_offset_t hi, uint64_t vaddr, uint64_t len)
  */
 int
 sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
-    const char *path, bool is_exec, struct sce_obj **objp)
+    const char *path, enum sce_exec_role role, struct sce_obj **objp)
 {
 	struct proc *p = td->td_proc;
 	vm_map_t map = &p->p_vmspace->vm_map;
 	Elf64_Ehdr ehdr;
-	Elf64_Phdr *phdr = NULL;
+	Elf64_Phdr *phdr;
+	const Elf64_Phdr *text;
+	struct sce_image *image;
 	Elf64_Dyn *dyn = NULL;
-	struct sce_obj *obj = NULL;
-	struct vattr va;
+	struct sce_obj *obj = NULL, *existing;
 	vm_offset_t lo, hi, addr, s, e;
 	size_t ndyn = 0;
 	const char *why = NULL;
 	int error, i, j, rv, nobjs;
 	bool exec_type, have_tls;
+	bool is_exec = role == SCE_ROLE_EXEC;
 
-	error = VOP_GETATTR(vp, &va, td->td_ucred);
+	image = malloc(sizeof(*image), M_TEMP, M_WAITOK);
+	error = sce_image_open(td, vp, image);
 	if (error != 0)
-		return (error);
-	error = sce_read(td, vp, 0, &ehdr, sizeof(ehdr), UIO_SYSSPACE);
-	if (error != 0)
-		return (error);
-	if (!IS_ELF(ehdr) || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
-	    ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
-	    ehdr.e_machine != EM_X86_64 ||
-	    ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
-	    ehdr.e_phnum == 0 || ehdr.e_phnum > SCE_MAX_PHDRS) {
-		why = "not an ELF64 little-endian x86-64 image";
-		error = ENOEXEC;
 		goto out;
-	}
+	ehdr = image->ehdr;
+	phdr = image->phdr;
+	text = sce_image_text(image);
 	exec_type = ehdr.e_type == ET_SCE_EXEC ||
 	    ehdr.e_type == ET_SCE_EXEC_ASLR;
 	if (is_exec ? !exec_type : ehdr.e_type != ET_SCE_DYNAMIC) {
 		why = is_exec ? "not a Sony executable" : "not a Sony module";
+		error = ENOEXEC;
+		goto out;
+	}
+	if (role != SCE_ROLE_MODULE && sce_dynlib_find_handle(sp,
+	    is_exec ? SCE_DYNLIB_HANDLE_EXEC : SCE_DYNLIB_HANDLE_LIBKERNEL) != NULL) {
+		why = "duplicate exec role";
 		error = ENOEXEC;
 		goto out;
 	}
@@ -446,26 +432,16 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	TAILQ_FOREACH(obj, &sp->objs, link)
 		nobjs++;
 	obj = NULL;
-	if (nobjs >= SCE_DYNLIB_MAX_OBJS)
-		return (ENOMEM);
-
-	phdr = malloc(ehdr.e_phnum * sizeof(*phdr), M_SCE_DYNLIB, M_WAITOK);
-	error = sce_read(td, vp, ehdr.e_phoff, phdr,
-	    ehdr.e_phnum * sizeof(*phdr), UIO_SYSSPACE);
-	if (error != 0)
+	if (nobjs >= SCE_DYNLIB_MAX_OBJS ||
+	    (!is_exec && role != SCE_ROLE_LIBKERNEL && sp->next_handle == INT_MAX)) {
+		error = ENOMEM;
 		goto out;
+	}
 
 	/* The span every mapped segment fits in. */
 	lo = ~(vm_offset_t)0;
 	hi = 0;
 	for (i = 0; i < ehdr.e_phnum; i++) {
-		/* Whatever part of the file a header names is in the file. */
-		if (phdr[i].p_offset > (uint64_t)va.va_size ||
-		    phdr[i].p_filesz > (uint64_t)va.va_size - phdr[i].p_offset) {
-			why = "a program header names bytes outside the file";
-			error = ENOEXEC;
-			goto out;
-		}
 		if (!sce_is_mapped(&phdr[i]))
 			continue;
 		/* Before the empty-segment skip: the fill below reads p_filesz. */
@@ -521,6 +497,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	obj = malloc(sizeof(*obj), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 	strlcpy(obj->path, path, sizeof(obj->path));
 	obj->is_exec = is_exec;
+	obj->is_libkernel = role == SCE_ROLE_LIBKERNEL;
 	obj->refs = 1;
 
 	/*
@@ -555,6 +532,12 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		error = vm_mmap_to_errno(rv);
 		goto out_free;
 	}
+	if (hi > VM_MAXUSER_ADDRESS - obj->base) {
+		(void)vm_map_remove(map, addr, addr + hi - lo);
+		why = "image address overflow";
+		error = ENOEXEC;
+		goto out_free;
+	}
 	obj->size = hi - lo;
 	obj->map_start = obj->base + lo;
 	obj->map_end = obj->base + hi;
@@ -570,7 +553,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			error = ENOEXEC;
 			goto out_unmap;
 		}
-		error = sce_read(td, vp, phdr[i].p_offset,
+		error = sce_image_read(td, image, phdr[i].p_offset,
 		    (void *)(obj->base + phdr[i].p_vaddr), phdr[i].p_filesz,
 		    UIO_USERSPACE);
 		if (error != 0)
@@ -589,7 +572,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			}
 			ndyn = phdr[i].p_filesz / sizeof(Elf64_Dyn);
 			dyn = malloc(phdr[i].p_filesz, M_SCE_DYNLIB, M_WAITOK);
-			error = sce_read(td, vp, phdr[i].p_offset, dyn,
+			error = sce_image_read(td, image, phdr[i].p_offset, dyn,
 			    phdr[i].p_filesz, UIO_SYSSPACE);
 			break;
 		case PT_SCE_DYNLIBDATA:
@@ -602,7 +585,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			obj->dynlib_size = phdr[i].p_filesz;
 			obj->dynlib = malloc(obj->dynlib_size, M_SCE_DYNLIB,
 			    M_WAITOK);
-			error = sce_read(td, vp, phdr[i].p_offset, obj->dynlib,
+			error = sce_image_read(td, image, phdr[i].p_offset, obj->dynlib,
 			    obj->dynlib_size, UIO_SYSSPACE);
 			break;
 		case PT_TLS:
@@ -691,7 +674,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 				    sce_prot(phdr[i].p_flags);
 				obj->nsegs++;
 			}
-			if ((phdr[i].p_flags & PF_X) && obj->text_end == 0) {
+			if (&phdr[i] == text) {
 				obj->text_start = obj->base + phdr[i].p_vaddr;
 				obj->text_end = obj->text_start + phdr[i].p_memsz;
 			} else if ((phdr[i].p_flags & PF_W) &&
@@ -719,6 +702,31 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			goto out_unmap;
 		}
 	}
+	if (obj->is_libkernel && strcmp(obj->module.name, "libkernel") != 0) {
+		why = "exec libkernel has the wrong module identity";
+		error = ENOEXEC;
+		goto out_unmap;
+	}
+	/* Only this exact module identity aliases the pinned exec runtime. */
+	if (role == SCE_ROLE_MODULE && strcmp(obj->module.name, "libkernel") == 0) {
+		existing = sce_dynlib_find_handle(sp, SCE_DYNLIB_HANDLE_LIBKERNEL);
+		if (existing != NULL && existing->is_libkernel) {
+			if (!existing->relocated) {
+				error = ENOEXEC;
+				goto out_unmap;
+			}
+			existing->refs++;
+			*objp = existing;
+			error = 0;
+			goto out_unmap;
+		}
+	}
+	if (ehdr.e_entry > VM_MAXUSER_ADDRESS - obj->base ||
+	    hi > VM_MAXUSER_ADDRESS - obj->base) {
+		why = "image address overflow";
+		error = ENOEXEC;
+		goto out_unmap;
+	}
 	obj->entry = obj->base + ehdr.e_entry;
 
 	/* Final protections; relocations write through proc_writemem(). */
@@ -740,7 +748,15 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	/* Numbers are taken only by an image that loaded. */
 	if (have_tls)
 		obj->tls_index = sp->next_tls_index++;
-	obj->handle = is_exec ? SCE_DYNLIB_HANDLE_EXEC : sp->next_handle++;
+	if (role == SCE_ROLE_EXEC)
+		obj->handle = SCE_DYNLIB_HANDLE_EXEC;
+	else if (role == SCE_ROLE_LIBKERNEL)
+		obj->handle = SCE_DYNLIB_HANDLE_LIBKERNEL;
+	else {
+		if (sp->next_handle == SCE_DYNLIB_HANDLE_LIBKERNEL)
+			sp->next_handle++;
+		obj->handle = sp->next_handle++;
+	}
 	/* Relocated by the call that loaded it (sce_dynlib_relocate_pending). */
 	obj->pending = !obj->relocated;
 	TAILQ_INSERT_TAIL(&sp->objs, obj, link);
@@ -759,7 +775,7 @@ out:
 	if (error == ENOEXEC && why != NULL)
 		sce_dynlib_refused(td, path, why);
 	free(dyn, M_SCE_DYNLIB);
-	free(phdr, M_SCE_DYNLIB);
+	free(image, M_TEMP);
 	return (error);
 }
 

@@ -1,10 +1,11 @@
-/* Entry of the S04 test executable. The kernel prototype starts it with FreeBSD's amd64 stack
- * (argc at rsp). s04_rtld (main.c) does what libkernel's rtld does on the console, then
- * main, then exit(main's result). */
+/* Entry after our libkernel double: preserve its cookie and the initial
+ * argument pointer. s04_rtld owns init/TLS; the double owns the first 599. */
 	.text
 	.globl	_start
 	.type	_start, @function
 _start:
+	movq	%rdi, entry_ap(%rip)
+	movq	%rsi, entry_cookie(%rip)
 	xorl	%ebp, %ebp
 	andq	$-16, %rsp
 	call	s04_rtld

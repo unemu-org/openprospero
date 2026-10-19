@@ -25,3 +25,11 @@ Gdy pojawi się potrzeba innego firmware niż zamrożone.
 - [OpenProspero — plan techniczny v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), sekcja „Decyzje architektoniczne”.
 - Rozdziały, które powołują się na ten ADR: [README](../architecture/README.md) (firmware
   referencyjny), [04 Loader i dynlib](../architecture/04-loader-dynlib.md).
+
+## Poprawka 2026-10-19 (decyzja właściciela, op-s98.1)
+
+Loader przyjmuje też wąski profil **fake SELF** z OpenOrbis: niezaszyfrowany kontener homebrew,
+który tylko opakowuje ELF. Kernel czyta jego segmenty z walidacją zakresów; nic nie jest
+odszyfrowywane, a zaszyfrowany (retail) SELF jest odrzucany z `ENOEXEC`. Zasada „odszyfrowywanie
+SELF nie jest częścią projektu” i zakaz binariów Sony w repozytorium pozostają bez zmian; pliki
+testowe fake SELF są generowane przy buildzie z naszych własnych ELF-ów.
