@@ -1,0 +1,92 @@
+<118>run.begin m2_s07_stack
+<118>sce.stack rev2 entry rsp=0x7ed363f38 code=0x396e8; payload thread is not main; scratch=64KiB
+<118>sce.stack getrlimit194 STACK=3 rc=0 failed=0 cur=0x200000 max=0x200000 (run1: both 2MiB)
+<118>sce.stack getpid20 rc 71 failed 0 (OpenProspero: ENOSYS 78; vmmap setup unavailable)
+<118>sce.stack usrstack202 mib=1,33 rc=0 failed=0 len=8 top=0x7eeffc000
+<118>sce.stack vmmap202 rc=0 failed=0 len=11664 cap=65536
+<118>sce.stack FreeBSD9 fields: flags@44 prot@56; type9 PS4-specific; growth bits unverified, raw flags only
+<118>sce.stack #0 4000-3c000 size=38000 p=7 t=1 f=0 CODE
+<118>sce.stack #1 400000-474000 size=74000 p=7 t=9 f=7
+<118>sce.stack #2 474000-478000 size=4000 p=1 t=9 f=1
+<118>sce.stack #3 478000-588000 size=110000 p=3 t=1 f=0
+<118>sce.stack #4 200000000-200004000 size=4000 p=1 t=1 f=0
+<118>sce.stack #5 200004000-200008000 size=4000 p=3 t=1 f=0
+<118>sce.stack #6 200010000-200020000 size=10000 p=3 t=4 f=0
+<118>sce.stack #7 7ed160000-7ed164000 size=4000 p=0 t=0 f=0
+<118>sce.stack #8 7ed164000-7ed364000 size=200000 p=3 t=1 f=0 RSP
+<118>sce.stack #9 7ed364000-7ed368000 size=4000 p=0 t=0 f=0
+<118>sce.stack #10 7ed368000-7ed568000 size=200000 p=3 t=1 f=0
+<118>sce.stack #11 7ed568000-7ed56c000 size=4000 p=0 t=0 f=0
+<118>sce.stack #12 7ed56c000-7ed76c000 size=200000 p=3 t=1 f=0
+<118>sce.stack #13 7ed76c000-7ed770000 size=4000 p=0 t=0 f=0
+<118>sce.stack #14 7ed770000-7ed970000 size=200000 p=3 t=1 f=0
+<118>sce.stack #15 7ed970000-7ed974000 size=4000 p=0 t=0 f=0
+<118>sce.stack #16 7ed974000-7edb74000 size=200000 p=3 t=1 f=0
+<118>sce.stack #17 7edb74000-7edb78000 size=4000 p=0 t=0 f=0
+<118>sce.stack #18 7edb78000-7edd78000 size=200000 p=3 t=1 f=0
+<118>sce.stack #19 7edd78000-7edd7c000 size=4000 p=0 t=0 f=0
+<118>sce.stack #20 7edd7c000-7edf7c000 size=200000 p=3 t=1 f=0
+<118>sce.stack #21 7edf7c000-7edf80000 size=4000 p=0 t=0 f=0
+<118>sce.stack #22 7edf80000-7edfa0000 size=20000 p=3 t=1 f=0
+<118>sce.stack #23 7edfa0000-7edfa4000 size=4000 p=0 t=0 f=0
+<118>sce.stack #24 7edfa4000-7ee1a4000 size=200000 p=3 t=1 f=0
+<118>sce.stack #25 7ee1a4000-7ee1a8000 size=4000 p=0 t=0 f=0
+<118>sce.stack #26 7ee1a8000-7ee3a8000 size=200000 p=3 t=1 f=0
+<118>sce.stack #27 7ee3a8000-7ee3ac000 size=4000 p=0 t=0 f=0
+<118>sce.stack #28 7ee3ac000-7ee5ac000 size=200000 p=3 t=1 f=0
+<118>sce.stack #29 7ee5ac000-7ee5b0000 size=4000 p=0 t=0 f=0
+<118>sce.stack #30 7ee5b0000-7ee7b0000 size=200000 p=3 t=1 f=0
+<118>sce.stack #31 7ee7b0000-7ee7b4000 size=4000 p=0 t=0 f=0
+<118>sce.stack #32 7ee7b4000-7ee9b4000 size=200000 p=3 t=1 f=0
+<118>sce.stack #33 7ee9b4000-7ee9b8000 size=4000 p=0 t=0 f=0
+<118>sce.stack #34 7ee9b8000-7eebb8000 size=200000 p=3 t=1 f=0
+<118>sce.stack #35 7eebb8000-7eebbc000 size=4000 p=0 t=0 f=0
+<118>sce.stack #36 7eebbc000-7eedbc000 size=200000 p=3 t=1 f=0
+<118>sce.stack #37 7eedbc000-7eedc0000 size=4000 p=0 t=0 f=0
+<118>sce.stack #38 7eedc0000-7eedd0000 size=10000 p=3 t=1 f=0
+<118>sce.stack #39 7eedd0000-7eedd4000 size=4000 p=0 t=0 f=0
+<118>sce.stack #40 7eedd4000-7eede4000 size=10000 p=3 t=1 f=0
+<118>sce.stack #41 7eede4000-7eede8000 size=4000 p=0 t=0 f=0
+<118>sce.stack #42 7eede8000-7eedf8000 size=10000 p=3 t=1 f=0
+<118>sce.stack #43 7eedf8000-7eedfc000 size=4000 p=0 t=0 f=0
+<118>sce.stack #44 7eedfc000-7eeffc000 size=200000 p=3 t=1 f=0 MAIN?
+<118>sce.stack #45 7eeffc000-7ef000000 size=4000 p=5 t=5 f=3
+<118>sce.stack #46 800000000-800054000 size=54000 p=5 t=9 f=7
+<118>sce.stack #47 800054000-800058000 size=4000 p=1 t=9 f=1
+<118>sce.stack #48 800058000-800090000 size=38000 p=3 t=1 f=0
+<118>sce.stack #49 800090000-8001c4000 size=134000 p=5 t=9 f=7
+<118>sce.stack #50 8001c4000-8001cc000 size=8000 p=1 t=9 f=1
+<118>sce.stack #51 8001cc000-8001d4000 size=8000 p=3 t=9 f=1
+<118>sce.stack #52 8001d4000-8001e8000 size=14000 p=3 t=1 f=0
+<118>sce.stack #53 8001e8000-8001f4000 size=c000 p=5 t=9 f=7
+<118>sce.stack #54 8001f4000-8001f8000 size=4000 p=1 t=9 f=1
+<118>sce.stack #55 8001f8000-800200000 size=8000 p=3 t=9 f=1
+<118>sce.stack #56 800200000-800204000 size=4000 p=3 t=1 f=0
+<118>sce.stack #57 800204000-80023c000 size=38000 p=5 t=9 f=7
+<118>sce.stack #58 80023c000-800240000 size=4000 p=1 t=9 f=1
+<118>sce.stack #59 800240000-800354000 size=114000 p=3 t=1 f=0
+<118>sce.stack #60 800354000-800360000 size=c000 p=5 t=9 f=7
+<118>sce.stack #61 800360000-800364000 size=4000 p=1 t=9 f=1
+<118>sce.stack #62 800364000-800378000 size=14000 p=3 t=1 f=0
+<118>sce.stack #63 800378000-800380000 size=8000 p=5 t=9 f=7
+<118>sce.stack #64 800380000-800384000 size=4000 p=1 t=9 f=1
+<118>sce.stack #65 800384000-800388000 size=4000 p=3 t=1 f=0
+<118>sce.stack #66 800388000-80038c000 size=4000 p=5 t=9 f=7
+<118>sce.stack #67 80038c000-800390000 size=4000 p=1 t=9 f=1
+<118>sce.stack #68 800390000-800394000 size=4000 p=3 t=9 f=1
+<118>sce.stack #69 800394000-80039c000 size=8000 p=5 t=9 f=7
+<118>sce.stack #70 80039c000-8003a0000 size=4000 p=1 t=9 f=1
+<118>sce.stack #71 8003a0000-8003a4000 size=4000 p=3 t=1 f=0
+<118>sce.stack #72 8003a4000-8003e0000 size=3c000 p=5 t=9 f=7
+<118>sce.stack #73 8003e0000-8003e4000 size=4000 p=1 t=9 f=1
+<118>sce.stack #74 8003e4000-8003e8000 size=4000 p=3 t=9 f=1
+<118>sce.stack #75 8003e8000-8003f0000 size=8000 p=3 t=1 f=0
+<118>sce.stack #76 8003f0000-8003f8000 size=8000 p=5 t=9 f=7
+<118>sce.stack #77 8003f8000-8003fc000 size=4000 p=1 t=9 f=1
+<118>sce.stack #78 8003fc000-800400000 size=4000 p=3 t=1 f=0
+<118>sce.stack #79 880000000-880300000 size=300000 p=3 t=1 f=0
+<118>sce.stack #80 880300000-880304000 size=4000 p=3 t=1 f=0
+<118>sce.stack map entries=81 all printed; size/p/f hex; RSP=found CODE=found
+<118>sce.stack MAIN?=marked candidate; highest RW below usrstack, ownership unproven
+<118>sce.stack guard/growth SKIP: no deliberate fault, no mapping changes, no access to reported addresses
+<118>run.end m2_s07_stack
