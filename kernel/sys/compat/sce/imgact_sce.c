@@ -26,6 +26,9 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/sx.h>
+#include <sys/syscallsubr.h>
+#include <sys/resourcevar.h>
+#include <sys/racct.h>
 #include <sys/sysent.h>
 #include <sys/vnode.h>
 
@@ -52,6 +55,99 @@ static Elf64_Brandinfo sce_brandinfo = {
 	.machine = EM_X86_64,
 	.sysvec = NULL,			/* set at exec time */
 };
+
+/*
+ * The main stack of a Sony process: one fixed, fully reserved mapping of
+ * SCE_MAIN_STACK_SIZE directly below the stack top, with a SCE_PAGE_SIZE guard
+ * below it, and no growth (op-s98.14). Measured on the PS4 11.00
+ * (tests/experiments/m2_s07_stack.expected, docs/research/s07-stack.md): the
+ * main stack is one 2 MiB RW entry with flags 0 right below kern.usrstack,
+ * a 16 KiB inaccessible entry below it, and RLIMIT_STACK 2 MiB.
+ *
+ * exec_map_stack() has mapped FreeBSD's grow-down reservation (maxssiz, the
+ * top sgrowsiz of it as stack, the rest a stack gap with a 4 KiB guard),
+ * placed the shared page and set vm_maxsaddr, vm_stacktop and vm_ssize. The
+ * reservation is replaced here, before exec copies the strings and auxv to
+ * the top of the stack: a growing stack can end on a 4 KiB step (its guard,
+ * a limit that is not a 16 KiB multiple), and then a 16 KiB-widened munmap
+ * or mprotect reaches the guard. A Sony image gets no MAP_ASLR_STACK, so the
+ * stack top is sv_usrstack, which orbis_sysvec.c puts on a 16 KiB boundary.
+ * Native processes never come here.
+ */
+/*
+ * Charges and limits are FreeBSD's for a new mapping: RLIMIT_AS (RLIMIT_VMEM)
+ * and RACCT_VMEM through kern_mmap_racct_check(), as vm_mmap does, and
+ * RACCT_STACK for the whole stack, as vm_map_growstack does for growth. Both
+ * entries go in with vm_map_insert() under the map lock, which refuses an
+ * overlap instead of deleting it (a kern.maxssiz below 2 MiB + 16 KiB must
+ * not let the stack erase an image segment). On failure what was inserted is
+ * removed and the charges are set back; exec then fails with the error.
+ */
+static int
+sce_fixed_stack(struct image_params *imgp)
+{
+	struct thread *td = curthread;
+	struct proc *p = imgp->proc;
+	struct vmspace *vm = p->p_vmspace;
+	vm_map_t map = &vm->vm_map;
+	struct sysentvec *sv = p->p_sysent;
+	vm_offset_t top = vm->vm_stacktop, lo;
+	vm_prot_t prot;
+	int error, rv;
+
+	if (top != sv->sv_usrstack || (top & SCE_PAGE_MASK) != 0 ||
+	    top < SCE_MAIN_STACK_SIZE + SCE_PAGE_SIZE)
+		return (ENOEXEC);
+	lo = top - SCE_MAIN_STACK_SIZE;
+	/* The protection exec_map_stack() gave the stack. */
+	prot = sv->sv_shared_page_obj != NULL && imgp->stack_prot != 0 ?
+	    imgp->stack_prot : sv->sv_stackprot;
+
+	vm_map_lock(map);
+	rv = vm_map_delete(map, (vm_offset_t)vm->vm_maxsaddr, top);
+	if (rv != KERN_SUCCESS) {
+		vm_map_unlock(map);
+		return (vm_mmap_to_errno(rv));
+	}
+	error = kern_mmap_racct_check(td, map, SCE_MAIN_STACK_SIZE);
+#ifdef RACCT
+	if (error == 0 && racct_enable) {
+		PROC_LOCK(p);
+		if (racct_set(p, RACCT_STACK, SCE_MAIN_STACK_SIZE) != 0) {
+			racct_set_force(p, RACCT_VMEM, map->size);
+			error = ENOMEM;
+		}
+		PROC_UNLOCK(p);
+	}
+#endif
+	if (error != 0) {
+		vm_map_unlock(map);
+		return (error);
+	}
+	rv = vm_map_insert(map, NULL, 0, lo - SCE_PAGE_SIZE, lo, VM_PROT_NONE,
+	    VM_PROT_NONE, MAP_CREATE_GUARD);
+	if (rv == KERN_SUCCESS) {
+		rv = vm_map_insert(map, NULL, 0, lo, top, prot, VM_PROT_ALL, 0);
+		if (rv != KERN_SUCCESS)
+			(void)vm_map_delete(map, lo - SCE_PAGE_SIZE, lo);
+	}
+	if (rv != KERN_SUCCESS) {
+#ifdef RACCT
+		if (racct_enable) {
+			PROC_LOCK(p);
+			racct_set_force(p, RACCT_VMEM, map->size);
+			racct_set_force(p, RACCT_STACK, 0);
+			PROC_UNLOCK(p);
+		}
+#endif
+		vm_map_unlock(map);
+		return (vm_mmap_to_errno(rv));
+	}
+	vm->vm_maxsaddr = (caddr_t)lo;
+	vm->vm_ssize = btoc(SCE_MAIN_STACK_SIZE);
+	vm_map_unlock(map);
+	return (0);
+}
 
 static int
 imgact_sce(struct image_params *imgp)
@@ -118,8 +214,22 @@ imgact_sce(struct image_params *imgp)
 		error = ENOEXEC;
 	}
 	sx_xunlock(&sp->lock);
-	if (error == 0)
+	/*
+	 * exec_map_stack() places the stack and the shared page by
+	 * p->p_sysent, so it has to be the Sony sysvec by now, as imgact_elf
+	 * sets it before the same call (op-s98.14). Until then a Sony process
+	 * got them where its parent's ABI puts them.
+	 */
+	if (error == 0) {
+		imgp->proc->p_sysent = sv;
 		error = exec_map_stack(imgp);
+	}
+	if (error == 0) {
+		error = sce_fixed_stack(imgp);
+		if (error != 0)
+			uprintf("imgact_sce: the main stack cannot be mapped "
+			    "(error %d)\n", error);
+	}
 	if (error != 0) {
 		/*
 		 * The new table belongs to this image only. The process still

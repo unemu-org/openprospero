@@ -23,6 +23,8 @@
 #define	SCE_PAGE_SHIFT		14
 #define	SCE_PAGE_SIZE		(1 << SCE_PAGE_SHIFT)
 #define	SCE_PAGE_MASK		(SCE_PAGE_SIZE - 1)
+/* The fixed main stack of a Sony process, as on the PS4 (imgact_sce.c). */
+#define	SCE_MAIN_STACK_SIZE	(2 * 1024 * 1024)
 
 /* mdbg_service (601) operation that prints text (ps4-abi-console-run ps4abi.c). */
 #define	SCE_MDBG_OUT_TEXT	7

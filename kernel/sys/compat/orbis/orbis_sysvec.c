@@ -16,6 +16,9 @@
 #include <sys/kernel.h>
 #include <sys/module.h>
 #include <sys/proc.h>
+#include <sys/elf.h>
+#include <sys/resource.h>
+#include <sys/resourcevar.h>
 #include <sys/sdt.h>
 #include <sys/syscall.h>
 #include <sys/sysent.h>
@@ -112,22 +115,78 @@ orbis_onexec_old(struct thread *td)
  */
 static int (*orbis_native_copyout_auxargs)(struct image_params *, uintptr_t);
 
+static void orbis_fixlimit(struct rlimit *, int);
+
 static int
 orbis_copyout_auxargs(struct image_params *imgp, uintptr_t base)
 {
 	u_long sizes[MAXPAGESIZES] = { SCE_PAGE_SIZE, NBPDR };
-	int error;
+	Elf64_Auxinfo ai;
+	struct rlimit rl;
+	int error, i;
 
 	error = orbis_native_copyout_auxargs(imgp, base);
 	if (error == 0 && imgp->pagesizes != NULL)
 		error = copyout(sizes, imgp->pagesizes,
 		    MIN(sizeof(sizes), (size_t)imgp->pagesizeslen));
+	/*
+	 * AT_USRSTACKLIM: the native writer copies the raw stored limit
+	 * (imgact_elf.c, pl_rlimit[RLIMIT_STACK].rlim_cur); a Sony process gets
+	 * the value it reads through orbis_fixlimit, as getrlimit gives it.
+	 */
+	for (i = 0; error == 0 && i < AT_COUNT * 2; i++) {
+		error = copyin((void *)(base + i * sizeof(ai)), &ai, sizeof(ai));
+		if (error != 0 || ai.a_type == AT_NULL)
+			break;
+		if (ai.a_type == AT_USRSTACKLIM) {
+			rl = imgp->proc->p_limit->pl_rlimit[RLIMIT_STACK];
+			orbis_fixlimit(&rl, RLIMIT_STACK);
+			ai.a_un.a_val = rl.rlim_cur;
+			error = copyout(&ai, (void *)(base + i * sizeof(ai)),
+			    sizeof(ai));
+			break;
+		}
+	}
 	return (error);
+}
+
+/*
+ * RLIMIT_STACK as a Sony process sees it (op-s98.14): each of the current
+ * and maximum value becomes min(value, 2 MiB) rounded down to 16 KiB. 2 MiB
+ * is the fixed main stack imgact_sce maps and what getrlimit gives on the
+ * PS4 (tests/experiments/m2_s07_stack: 2 MiB/2 MiB).
+ *
+ * The function is monotone and never raises a value, so cur <= max holds
+ * and nothing is elevated: kern_proc_setrlimit() checks privilege against
+ * the request before it calls this (kern_resource.c:694, :750) and stores
+ * the result, which is at most the request. Its protection branch compares
+ * the old and new values seen through this function; both are 16 KiB
+ * multiples no larger than 2 MiB, so vm_map_protect() can only act on
+ * 16 KiB-aligned parts of the fixed stack below the stack top, never on
+ * another mapping. Lowering the limit makes the stack below the new limit
+ * inaccessible and raising it makes it RW again, FreeBSD's own semantics.
+ */
+static rlim_t
+orbis_stacklim(rlim_t v)
+{
+	if (v < 0 || v > SCE_MAIN_STACK_SIZE)
+		v = SCE_MAIN_STACK_SIZE;
+	return (rounddown2(v, SCE_PAGE_SIZE));
+}
+
+static void
+orbis_fixlimit(struct rlimit *rl, int which)
+{
+	if (which != RLIMIT_STACK)
+		return;
+	rl->rlim_cur = orbis_stacklim(rl->rlim_cur);
+	rl->rlim_max = orbis_stacklim(rl->rlim_max);
 }
 
 static void
 orbis_sysvec_init(void *arg __unused)
 {
+	vm_offset_t delta;
 	int i;
 
 	/*
@@ -147,6 +206,29 @@ orbis_sysvec_init(void *arg __unused)
 	orbis_sysvec.sv_copyout_auxargs = orbis_copyout_auxargs;
 	orbis_sysvec.sv_onexit = orbis_onexit;
 	orbis_sysvec.sv_onexec_old = orbis_onexec_old;
+	orbis_sysvec.sv_fixlimit = orbis_fixlimit;
+	/* The PS4's main stack is RW (m2_s07_stack, p=3); signal trampolines
+	 * are on the shared page, so nothing needs an executable stack.
+	 * AT_STACKPROT follows (imgact_sce sets no stack_prot). */
+	orbis_sysvec.sv_stackprot = VM_PROT_READ | VM_PROT_WRITE;
+
+	/*
+	 * The shared page, and the stack that ends where it starts, on a
+	 * 16 KiB page of their own (op-s98.14). munmap and mprotect widen a
+	 * range to whole 16 KiB pages (sce_vm.c), which is safe only while no
+	 * two mappings share one. Natively the shared page is the 4 KiB below
+	 * sv_maxuser, so the top of the stack and the shared page shared a
+	 * 16 KiB page, and a widened mprotect of the stack's top changed it.
+	 * Moving the base down to a 16 KiB boundary moves the stack top with
+	 * it (sv_usrstack, sv_psstrings); imgact_sce gives the stack its fixed
+	 * 2 MiB below that top. The rest of the shared page's 16 KiB page stays
+	 * empty. Every other shared-page address is an offset from the base
+	 * the process got (vm_shp_base).
+	 */
+	delta = orbis_sysvec.sv_shared_page_base & SCE_PAGE_MASK;
+	orbis_sysvec.sv_shared_page_base -= delta;
+	orbis_sysvec.sv_usrstack -= delta;
+	orbis_sysvec.sv_psstrings -= delta;
 
 	/*
 	 * Generated UNIMPL slots point at nosys() and are SY_THR_ABSENT, which

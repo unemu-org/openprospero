@@ -162,6 +162,76 @@ def main():
         r.check("S07 mprotect inside a 16 KiB page covers the whole page", "rc=138" in o
                 and "went through" not in o, o)
 
+        # Two stack limits, below and above 2 MiB: the fixed Sony main stack ignores both.
+        o = r.sh("sh -c 'ulimit -s 200 && ulimit -d 4100 && exec ./boundaries $$ 200'; echo boundaries-rc=$?;"
+                 " sh -c 'ulimit -s 8192 && ulimit -d 4100 && exec ./boundaries $$ 8192';"
+                 " echo boundaries-big-rc=$?")
+        r.image("tests/orbis/images/boundaries.c", o)
+        r.check("op-s98.14: no two mappings of a Sony process share a 16 KiB page (MAP_STACK region,"
+                " fixed 2 MiB main stack with a 16 KiB guard under RLIMIT_STACK 200 KiB and 8 MiB);"
+                " widened munmap and mprotect change only the named mapping; wrapping ranges fail EINVAL",
+                rc_of(o).get("boundaries-rc") == 0 and rc_of(o).get("boundaries-big-rc") == 0
+                and "FAIL" not in o, o)
+        # The same layout questions for a FreeBSD process: the Sony-only changes leave it alone.
+        o = r.sh("sh -c 'ulimit -s 200 && exec proccontrol -m aslr -s disable ./boundaries_native $$ grow';"
+                 " echo native-rc=$?")
+        r.image("tests/orbis/images/boundaries_native.c", o)
+        r.check("op-s98.14: a FreeBSD process keeps FreeBSD's MAP_STACK, stack limit and shared page",
+                rc_of(o).get("native-rc") == 0 and "FAIL" not in o, o)
+        # A native process lowers a running Sony process's RLIMIT_STACK through kern.proc.rlimit
+        # (root, 8 MiB inherited, 200 KiB set). The Sony process reads min(limit, 2 MiB) rounded
+        # down to 16 KiB (orbis_fixlimit): 192 KiB. kern_proc_setrlimit then makes the stack below
+        # top - 192 KiB inaccessible, a 16 KiB-aligned part of the fixed stack, and nothing else
+        # changes. Snapshots: procstat must succeed and list the stack and the guard.
+        o = r.sh("(sh -c 'ulimit -s 8192 && exec ./spin' > /dev/null &); w=0; while ! pgrep -x spin"
+                 " > /dev/null; do w=$((w+1)); if [ $w -ge 100 ]; then ps ax; break; fi; sleep 0.1; done;"
+                 " P=$(pgrep -x spin); procstat -v $P > /tmp/m1; echo snap-one=$?; ./rlimit_native $P 200;"
+                 " echo helper-rc=$?; procstat -v $P > /tmp/m2; echo snap-two=$?;"
+                 " awk 'NR>1 {print \"MAPA\", $2, $3, $4, $10}' /tmp/m1;"
+                 " awk 'NR>1 {print \"MAPB\", $2, $3, $4, $10}' /tmp/m2; pkill -x spin")
+        v = rc_of(o)
+        snap = {t: sorted((int(m.group(1), 16), int(m.group(2), 16), m.group(3), m.group(4))
+                          for m in re.finditer(rf"^{t} (0x[0-9a-f]+) (0x[0-9a-f]+) (\S+) (\S+)$", o, re.M))
+                for t in ("MAPA", "MAPB")}
+        sa, sb = snap["MAPA"], snap["MAPB"]
+        top = next((x[0] for x in sa if x[3] == "ph"), 0)
+        stack, guard = (top - 0x200000, top, "rw-", "sw"), (top - 0x204000, top - 0x200000, "---", "gd")
+        want = sorted([x for x in sa if x != stack] + [(top - 0x200000, top - 0x30000, "---", "sw"),
+                                                      (top - 0x30000, top, "rw-", "sw")])
+        r.check("op-s98.14: kern.proc.rlimit lowering a Sony process's RLIMIT_STACK to 200 KiB reads"
+                " 192 KiB and makes only the stack below top - 192 KiB inaccessible (16 KiB-aligned);"
+                " no other mapping changes", v.get("snap-one") == 0 and v.get("snap-two") == 0
+                and v.get("setrl-errno") == 0 and v.get("readback-errno") == 0
+                and v.get("readback-cur") == 0x30000 and v.get("readback-max") == 0x30000
+                and top != 0 and stack in sa and guard in sa and len(sa) >= 5 and sb == want, o)
+
+        # Unprivileged (nobody, inherited hard limit 200 KiB): a request above the hard limit fails
+        # EPERM; lowering to 64 KiB works; raising again to 2 MiB fails EPERM. The stored limit is
+        # at most what was requested, so it can only go down.
+        o = r.sh("cp /root/orbis/spin /root/orbis/rlimit_native /tmp/ && chmod 755 /tmp/spin"
+                 " /tmp/rlimit_native && (su -m nobody -c 'ulimit -s 200 && exec /tmp/spin' > /dev/null"
+                 " 2>&1 &); w=0; while ! pgrep -x -U nobody spin > /dev/null; do w=$((w+1)); if [ $w -ge"
+                 " 100 ]; then ps ax; break; fi; sleep 0.1; done; P=$(pgrep -x -U nobody spin);"
+                 " su -m nobody -c \"/tmp/rlimit_native $P 8192 above\";"
+                 " su -m nobody -c \"/tmp/rlimit_native $P 64 lower\";"
+                 " su -m nobody -c \"/tmp/rlimit_native $P 2048 raise\"; pkill -x -U nobody spin")
+        v = rc_of(o)
+        r.check("op-s98.14: unprivileged, a Sony process's stack limit cannot be raised above the"
+                " inherited hard limit, not even after lowering it (no elevation through orbis_fixlimit)",
+                v.get("above-setrl-errno") == 1 and v.get("above-readback-max") == 0x30000
+                and v.get("lower-setrl-errno") == 0 and v.get("lower-readback-max") == 0x10000
+                and v.get("raise-setrl-errno") == 1 and v.get("raise-readback-cur") == 0x10000
+                and v.get("raise-readback-max") == 0x10000, o)
+        # RLIMIT_AS below what the fixed stack needs: exec fails cleanly (the process dies with
+        # the error printed), no panic; a limit with room for it runs the image.
+        # (imgact_sce's uprintf goes to the terminal, so it is read from the console output.)
+        o = r.sh("sh -c 'ulimit -v 1024 && exec ./syscalls'; echo vlow-rc=$?;"
+                 " sh -c 'ulimit -v 65536 && exec ./syscalls' > /dev/null 2>&1; echo vok-rc=$?")
+        v = rc_of(o)
+        r.check("op-s98.14: RLIMIT_AS too low for the 2 MiB stack fails the Sony exec with ENOMEM;"
+                " a larger one runs it", v.get("vlow-rc", 0) != 0
+                and "the main stack cannot be mapped (error 12)" in o and v.get("vok-rc") == 0, o)
+
         o = r.sh("./events; echo rc=$?")
         r.image("tests/orbis/images/events.c", o)
         r.check("S03 events: equeue on kqueue, Sony filters translated", "rc=0" in o

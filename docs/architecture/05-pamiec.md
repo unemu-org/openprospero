@@ -32,6 +32,22 @@ księgowość nałożona na jego obiekty, a nie drugi podsystem pamięci.
   16 KiB i nie zwraca błędu. `hw.pagesize` = 16384 przez adapter `__sysctl` (202), bo `getpagesize`
   to kod libkernel czytający ten sysctl; `AT_PAGESZ` = 16384 i `AT_PAGESIZES` zaczynające się od
   16384 w auxv. Kod: `sys/compat/sce/sce_vm.c`, około 125 linii.
+- **Żadne dwa mapowania procesu Sony nie dzielą strony 16 KiB** (op-s98.14,
+  `docs/research/s07-16k-boundaries.md`), bo tylko wtedy rozszerzanie `munmap`/`mprotect` jest
+  bezpieczne. Wszystko tylko dla procesów Sony, układ natywny bez zmian:
+  - shared page leży na granicy 16 KiB (`orbis_sysvec.c`), a `imgact_sce` ustawia `p_sysent` przed
+    `exec_map_stack`;
+  - stos główny to stałe 2 MiB RW z 16-KiB guardem, bez przyrostu, jak na PS4 (pomiar
+    `m2_s07_stack`: jeden wpis 2 MiB, guard 16 KiB, `RLIMIT_STACK` 2 MiB); mapowanie sprawdza
+    `RLIMIT_AS` i racct i nie nadpisuje innych wpisów;
+  - `RLIMIT_STACK` procesu Sony czyta się jako min(limit, 2 MiB) w krokach 16 KiB (nigdy nie rośnie,
+    więc bez obejścia uprawnień), także w `AT_USRSTACKLIM`; obniżenie limitu zmienia ochronę tylko w
+    obrębie pierwotnego przedziału stosu, w krokach 16 KiB;
+  - `MAP_STACK` to zwykłe mapowanie anonimowe (strażnika stawia libkernel), a każde umiejscowienie
+    wybrane przez kernel, także `MAP_ALIGNED_SUPER`, ma co najmniej 16 KiB;
+  - zakres poza mapą: `munmap` daje `EINVAL`, `mprotect` przycina, jak FreeBSD i PS4 (pomiar
+    `m2_s07_mprotect_top`).
+  Otwarte: szczyt stosu na PS4 to 0x7eeffc000, u nas 0x7fffffffc000 (układ przestrzeni adresowej).
 - **Bity `mmap` Sony adapter 477 tłumaczy** (S02): ochrona 0x10/0x20 (GPU) jest zapisywana dla
   eksportu `MAP`; 0x80 z `MAP_FIXED` to `MAP_EXCL`; 0x100 to rezerwacja zakresu, czyli `MAP_GUARD`;
   0x2000 (`MAP_SYSTEM`) nie liczy się do budżetu gry; 0x200000 i 0x400000 nie zmieniają mapowania;

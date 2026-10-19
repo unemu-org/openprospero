@@ -363,7 +363,7 @@ def main():
         os.replace(exe, os.path.join(dest, os.path.basename(exe)))
 
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
-                 "parallel_orbis", "privileged", "clocks"):
+                 "parallel_orbis", "privileged", "clocks", "boundaries"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
@@ -373,6 +373,15 @@ def main():
                                                     os.path.join(IMAGES, "parallel_native.c")],
                        objdir)
     os.replace(exe, os.path.join(dest, "parallel_native"))
+    # op-s98.14: the native side of the 16 KiB boundaries check.
+    exe = build_native(cc, lld, "boundaries_native", [os.path.join(IMAGES, "native_crt.S"),
+                                                      os.path.join(IMAGES, "boundaries_native.c")],
+                       objdir)
+    os.replace(exe, os.path.join(dest, "boundaries_native"))
+    exe = build_native(cc, lld, "rlimit_native", [os.path.join(IMAGES, "native_crt.S"),
+                                                  os.path.join(IMAGES, "rlimit_native.c")],
+                       objdir)
+    os.replace(exe, os.path.join(dest, "rlimit_native"))
     shutil.copy2(os.path.join(HERE, "parallel.sh"), os.path.join(dest, "parallel.sh"))
 
     # Hardening (op-5xv.6): a Sony image imgact_sce accepts and then refuses after the new

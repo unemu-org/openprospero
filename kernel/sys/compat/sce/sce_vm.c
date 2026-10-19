@@ -9,10 +9,16 @@
  *    result carries it), lengths round up to 16 KiB, a MAP_FIXED address
  *    whose in-page offset differs from the file offset's fails EINVAL, and
  *    a placement chosen by the kernel is 16 KiB aligned (MAP_ALIGNED(14),
- *    which kern_mmap already supports; no vm change).
+ *    which kern_mmap already supports; no vm change), MAP_ALIGNED_SUPER
+ *    included (below).
  *  - munmap, mprotect: the range is widened to whole 16 KiB pages, as
  *    FreeBSD widens it to whole 4 KiB pages (round the address down, the
- *    end up); no error for a misaligned address.
+ *    end up); no error for a misaligned address. A widened range that
+ *    wraps fails EINVAL (op-s98.14). Widening is safe because no two
+ *    mappings of a Sony process share a 16 KiB page: images and modules
+ *    are laid out in 16 KiB pages (sce_dynlib.c), mmap places on them and
+ *    maps MAP_STACK as one plain mapping (below), and the stack and shared
+ *    page sit on their own (orbis_sysvec.c, imgact_sce.c).
  *  - hw.pagesize reads 16384 (sysctl adapter); AT_PAGESZ and AT_PAGESIZES
  *    come from imgact_sce / the personality's auxv writer.
  *
@@ -75,6 +81,31 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	 * FreeBSD before 11 treated it as private. */
 	if ((flags & (MAP_SHARED | MAP_PRIVATE)) == 0)
 		flags |= MAP_PRIVATE;
+	/*
+	 * MAP_STACK: libkernel maps a thread stack with flags 0x400 alone and
+	 * fd -1, then places its own named "stack guard" with a second,
+	 * MAP_FIXED mmap (orbdata, libkernel 11.00, function 0xd550). FreeBSD
+	 * 15 would make a grow-down region with a 4 KiB kernel guard at its
+	 * bottom and 124 KiB of stack above it in one 16 KiB page, so a widened
+	 * munmap or mprotect of the stack would reach the guard (op-s98.14).
+	 * Map it as one plain anonymous mapping instead, after FreeBSD's own
+	 * checks for MAP_STACK (kern_mmap). Native processes do not come here.
+	 */
+	/*
+	 * FreeBSD's order (kern_mmap): an explicit MAP_ANON needs fd -1 and
+	 * offset 0 before MAP_STACK is looked at, so the offset MAP_STACK
+	 * clears below cannot hide a bad one.
+	 */
+	if ((flags & MAP_ANON) != 0 && (uap->fd != -1 || pos != 0))
+		return (EINVAL);
+	if ((flags & MAP_STACK) != 0) {
+		if (uap->fd != -1 ||
+		    (uap->prot & (PROT_READ | PROT_WRITE)) !=
+		    (PROT_READ | PROT_WRITE))
+			return (EINVAL);
+		flags = (flags & ~MAP_STACK) | MAP_ANON;
+		pos = 0;
+	}
 
 	pageoff = pos & SCE_PAGE_MASK;
 	pos -= pageoff;
@@ -87,12 +118,23 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 		if ((addr & SCE_PAGE_MASK) != 0)
 			return (EINVAL);
 	} else {
-		/* A placement the kernel chooses lands on a 16 KiB page. */
+		/*
+		 * A placement the kernel chooses lands on a 16 KiB page, by an
+		 * explicit alignment: vm_map_find applies it after every
+		 * search, including kern_mmap's and vm_map_find_min's hints
+		 * past RLIMIT_DATA, which are rounded to 4 KiB only.
+		 * MAP_ALIGNED_SUPER carries no alignment of its own
+		 * (pmap_align_superpage does nothing below 2 MiB, and above it
+		 * follows the object's offset and colour), so it becomes 2 MiB
+		 * from 2 MiB up and 16 KiB below (op-s98.14).
+		 */
 		align = flags & MAP_ALIGNMENT_MASK;
-		if (align != MAP_ALIGNED_SUPER &&
-		    (align >> MAP_ALIGNMENT_SHIFT) < SCE_PAGE_SHIFT)
-			flags = (flags & ~MAP_ALIGNMENT_MASK) |
+		if (align == MAP_ALIGNED_SUPER)
+			align = size >= NBPDR ? MAP_ALIGNED(PDRSHIFT) :
 			    MAP_ALIGNED(SCE_PAGE_SHIFT);
+		else if ((align >> MAP_ALIGNMENT_SHIFT) < SCE_PAGE_SHIFT)
+			align = MAP_ALIGNED(SCE_PAGE_SHIFT);
+		flags = (flags & ~MAP_ALIGNMENT_MASK) | align;
 		addr = roundup2(addr, SCE_PAGE_SIZE);
 	}
 
@@ -110,14 +152,20 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	return (error);
 }
 
-/* The whole 16 KiB pages [addr, addr + len) touches. */
+/*
+ * The whole 16 KiB pages [addr, addr + len) touches. A length that wraps
+ * once widened, or an end that wraps, fails EINVAL (op-s98.14). The rest is
+ * FreeBSD's: kern_munmap refuses a range outside the map, and kern_mprotect
+ * clamps it to the map (vm_map_protect), which is safe because no two
+ * mappings of a Sony process share a 16 KiB page.
+ */
 static int
 sce_page_range(uintptr_t addr0, size_t len, uintptr_t *addrp, size_t *sizep)
 {
 	uintptr_t addr = rounddown2(addr0, SCE_PAGE_SIZE);
 	size_t size = roundup2(len + (addr0 - addr), SCE_PAGE_SIZE);
 
-	if (size < len)
+	if (size < len || addr + size < addr)
 		return (EINVAL);
 	*addrp = addr;
 	*sizep = size;
