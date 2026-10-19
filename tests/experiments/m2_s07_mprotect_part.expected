@@ -1,0 +1,15 @@
+<118>run.begin m2_s07_mprotect_part
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.protect mmap 16KiB rc 8589967360 failed 0 low14 0x0 (OpenProspero: aligned low14=0)
+<118>sce.protect markers mmap rc 8589967360 failed 0 +0=5a +3000=a6 (OpenProspero: 5a a6)
+<118>sce.protect before +0 copyout addr 0x200008000 rc 0 failed 0 len 4 (OpenProspero: RW=0; R=EFAULT 14)
+<118>sce.protect before +3000 copyout addr 0x20000b000 rc 0 failed 0 len 4 (OpenProspero: RW=0; R=EFAULT 14)
+<118>sce.protect mprotect(+1000,1000,R) rc 0 failed 0 (OpenProspero: 0; whole 16KiB R)
+<118>sce.protect after +0 copyout addr 0x200008000 rc 14 failed 1 len 4 (OpenProspero: RW=0; R=EFAULT 14)
+<118>sce.protect after +3000 copyout addr 0x20000b000 rc 14 failed 1 len 4 (OpenProspero: RW=0; R=EFAULT 14)
+<118>sce.protect restore RW rc 0 failed 0 (OpenProspero: 0)
+<118>sce.protect restored +0 copyout addr 0x200008000 rc 0 failed 0 len 4 (OpenProspero: RW=0; R=EFAULT 14)
+<118>sce.protect restored +3000 copyout addr 0x20000b000 rc 0 failed 0 len 4 (OpenProspero: RW=0; R=EFAULT 14)
+<118>sce.protect munmap rc 0 failed 0 (OpenProspero: 0)
+<118>run.end m2_s07_mprotect_part

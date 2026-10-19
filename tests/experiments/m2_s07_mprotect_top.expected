@@ -1,0 +1,18 @@
+<118>run.begin m2_s07_mprotect_top
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.protect getpid rc 71 failed 0 (OpenProspero: ENOSYS 78; setup unavailable)
+<118>sce.protect snapshot mmap rc 8590065664 failed 0 (OpenProspero: 0 low14)
+<118>sce.protect vmmap rc 0 failed 0 len 11232 (OpenProspero: native sysctl; requires valid pid)
+<118>sce.protect vmmap validation rc 0 failed 0 highest 0x880304000 stack 1 code 1 buf 1 own 1 (OpenProspero: native entry prefixes)
+<118>sce.protect high mmap hint 0x880304000 rc 36510384128 failed 0 (OpenProspero: hint only; may fail or relocate)
+<118>sce.protect vmmap rc 0 failed 0 len 11376 (OpenProspero: native sysctl; requires valid pid)
+<118>sce.protect vmmap validation rc 0 failed 0 highest 0x880308000 stack 1 code 1 buf 1 own 1 (OpenProspero: native entry prefixes)
+<118>sce.protect top before copyout addr 0x880304000 rc 0 failed 0 len 4 (OpenProspero: RW=0; R=EFAULT 14)
+<118>sce.protect top mprotect addr 0x880305000 len 0x7ff77fcff000 end 0x800000004000 rc 0 failed 0 (OpenProspero: widen then clamp; 0, own page R)
+<118>sce.protect top after copyout addr 0x880304000 rc 14 failed 1 len 4 (OpenProspero: RW=0; R=EFAULT 14)
+<118>sce.protect top restore RW rc 0 failed 0 (OpenProspero: 0)
+<118>sce.protect top restored copyout addr 0x880304000 rc 0 failed 0 len 4 (OpenProspero: RW=0; R=EFAULT 14)
+<118>sce.protect top munmap rc 0 failed 0 (OpenProspero: 0)
+<118>sce.protect snapshot munmap rc 0 failed 0 (OpenProspero: 0)
+<118>run.end m2_s07_mprotect_top

@@ -1,0 +1,26 @@
+<118>run.begin m2_s07_file_offset
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.fileoff open /data/openprospero-m2-s07-file-offset.tmp rc 13 failed 0 (OpenProspero: ENOSYS 78)
+<118>sce.fileoff write block 0 at 0x0 rc 4096 failed 0 (OpenProspero: bytes written with valid fd)
+<118>sce.fileoff write block 1 at 0x0 rc 4096 failed 0 (OpenProspero: bytes written with valid fd)
+<118>sce.fileoff write block 2 at 0x0 rc 4096 failed 0 (OpenProspero: bytes written with valid fd)
+<118>sce.fileoff write block 3 at 0x0 rc 4096 failed 0 (OpenProspero: bytes written with valid fd)
+<118>sce.fileoff write block 4 at 0x0 rc 4096 failed 0 (OpenProspero: bytes written with valid fd)
+<118>sce.fileoff write block 5 at 0x0 rc 4096 failed 0 (OpenProspero: bytes written with valid fd)
+<118>sce.fileoff write block 6 at 0x0 rc 4096 failed 0 (OpenProspero: bytes written with valid fd)
+<118>sce.fileoff write block 7 at 0x0 rc 4096 failed 0 (OpenProspero: bytes written with valid fd)
+<118>sce.fileoff mmap off 0x1000 hint 0x0 fixed 0 rc 8589971456 failed 0 addr 0x200009000 low14 0x1000 (OpenProspero: offset carried; FIXED low14 must match)
+<118>sce.fileoff read off 0x1000 rc 8589971456 failed 0 bytes 11 12 13 14 (OpenProspero: off1000=11 12 13 14; off4000=44 45 46 47)
+<118>sce.fileoff munmap addr 0x200009000 len 0x1000 rc 0 failed 0 (OpenProspero: 0)
+<118>sce.fileoff mmap off 0x4000 hint 0x0 fixed 0 rc 8589967360 failed 0 addr 0x200008000 low14 0x0 (OpenProspero: offset carried; FIXED low14 must match)
+<118>sce.fileoff read off 0x4000 rc 8589967360 failed 0 bytes 44 45 46 47 (OpenProspero: off1000=11 12 13 14; off4000=44 45 46 47)
+<118>sce.fileoff munmap addr 0x200008000 len 0x1000 rc 0 failed 0 (OpenProspero: 0)
+<118>sce.fileoff reserve 32KiB rc 8589967360 failed 0 (OpenProspero: aligned low14=0)
+<118>sce.fileoff mmap off 0x1000 hint 0x200008000 fixed 1 rc 22 failed 1 addr 0x0 low14 0x0 (OpenProspero: offset carried; FIXED low14 must match)
+<118>sce.fileoff mmap off 0x1000 hint 0x200009000 fixed 1 rc 8589971456 failed 0 addr 0x200009000 low14 0x1000 (OpenProspero: offset carried; FIXED low14 must match)
+<118>sce.fileoff read off 0x1000 rc 8589971456 failed 0 bytes 11 12 13 14 (OpenProspero: off1000=11 12 13 14; off4000=44 45 46 47)
+<118>sce.fileoff munmap addr 0x200008000 len 0x8000 rc 0 failed 0 (OpenProspero: 0)
+<118>sce.fileoff close rc 0 failed 0 (OpenProspero: 0 with valid fd)
+<118>sce.fileoff unlink /data/openprospero-m2-s07-file-offset.tmp rc 0 failed 0 (OpenProspero: ENOSYS 78)
+<118>run.end m2_s07_file_offset
