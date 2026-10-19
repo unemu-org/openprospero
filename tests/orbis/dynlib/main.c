@@ -254,6 +254,27 @@ int main(void)
 	r = sc(591, 0, (long)"testmod_add", (long)&sym, 0, 0, 0, &f);
 	check(8, f && r == 3, "591 dlsym on handle 0 for a module's name fails ESRCH (console: ESRCH)\n");
 
+	/* Layout (op-5xv.3): 608 into a 0x200-byte buffer filled with 0xA5 writes the 0x1a8-byte
+	 * result and nothing from 0x1a8 on, so the last byte that differs from the pattern is
+	 * 0x1a7. That byte is the top byte of ref_count (u32 at 0x1a4), which is 0x00 for any count
+	 * below 2^24, including a count of 0: copyout writes it whatever its value, and 0x00 is
+	 * not 0xA5. The console experiment tests/experiments/m1_info_ex_size.c asks the same of
+	 * the PS4. */
+	{
+		u64 raw[0x200 / 8];
+		unsigned char *b = (unsigned char *)raw;
+		int j, last;
+
+		for (j = 0; j < (int)sizeof(raw); j++)
+			b[j] = 0xa5;
+		raw[0] = 0x1a8;
+		r = sc(608, 0, 1, (long)raw, 0, 0, 0, &f);
+		for (last = (int)sizeof(raw) - 1; last >= 0 && b[last] == 0xa5; last--)
+			;
+		check(30, !f && r == 0 && raw[0] == 0x1a8 && last == 0x1a7,
+		      "608 writes its 0x1a8-byte result and nothing from 0x1a8 on\n");
+	}
+
 	{
 		struct info_ex ie;
 		const struct process_param *pp = 0;

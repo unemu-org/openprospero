@@ -6,6 +6,8 @@ import os
 import re
 import subprocess
 
+import source
+
 
 class ContractError(Exception):
     """A named failure: `kind` says which check, the message what is wrong."""
@@ -104,16 +106,24 @@ class DictReader:
 # One line each, no control character (a fact is copied into a generated comment).
 FACT_ORBDATA = re.compile(r"orbdata@([0-9a-f]{7,40}):([^#\s]+)#(\S+)")
 FACT_READ = re.compile(r"read:([^@#\s]+)@([^@#\s]+)#(0x[0-9a-f]+)")
+FACT_ORBSDK = re.compile(r"orbsdk@([0-9a-f]{7,40}):([^#\s]+)#([A-Za-z_][A-Za-z0-9_]*)")
 SEGMENT = re.compile(r"^([^\[\]]+)(?:\[([^=\]]+)=([^\]]+)\])?$")
 
 
 def parse_fact(fact):
-    """('orbdata', short commit, path, selector) or ('read', image, firmware, address)."""
+    """('orbdata', short commit, path, selector), ('orbsdk', short commit, path, constant) or
+    ('read', image, firmware, address). A fact is quoted in generated C strings, so it holds no
+    quote or backslash either."""
     if not isinstance(fact, str) or any(c in fact for c in "\n\r\0"):
         raise ContractError("fact", f"fact {fact!r} holds a newline or NUL")
+    if '"' in fact or "\\" in fact:
+        raise ContractError("fact", f"fact {fact!r} holds a quote or backslash")
     m = FACT_ORBDATA.fullmatch(fact)
     if m:
         return ("orbdata",) + m.groups()
+    m = FACT_ORBSDK.fullmatch(fact)
+    if m:
+        return ("orbsdk",) + m.groups()
     m = FACT_READ.fullmatch(fact)
     if m:
         return ("read",) + m.groups()
@@ -144,6 +154,8 @@ def resolve(fact, reader, lock):
     parsed = parse_fact(fact)
     if parsed[0] == "read":
         return None
+    if parsed[0] != "orbdata":
+        raise ContractError("fact", f"{fact}: not an orbdata fact")
     _, short, path, selector = parsed
     if not lock.startswith(short):
         raise ContractError("fact", f"{fact}: commit {short} is not the lock {lock[:12]}")
@@ -168,6 +180,8 @@ def check_syscall_fact(rec, reader, lock):
     parsed = parse_fact(fact)
     if parsed[0] == "read":
         return
+    if parsed[0] != "orbdata":
+        raise ContractError("fact", f"syscall {rec['nr']}: {fact} is not an orbdata fact")
     _, _, path, selector = parsed
     nr = rec["nr"]
     if STUB_FACT.match(path) and STUB_SEL.match(selector):
@@ -200,6 +214,9 @@ def check_struct_fact(st, fact, reader, lock):
     parsed = parse_fact(fact)
     if parsed[0] == "read":
         return
+    if parsed[0] == "orbsdk":
+        raise ContractError("fact", f"struct {st['name']}: {fact} is checked by "
+                                    "check_orbsdk_fact, not as a structures.json record")
     _, _, path, selector = parsed
     pm, sm = STRUCT_FACT.match(path), STRUCT_SEL.match(selector)
     if not pm or not sm:
@@ -232,3 +249,97 @@ def check_struct_fact(st, fact, reader, lock):
         if lo < 0 or hi > size:
             raise ContractError("fact", f"struct {name}: {fact} access {lo:#x}+{a['width']} "
                                         f"lies outside size {size:#x}")
+    return value
+
+
+KNOWN_NAMES = "external/ps4libdoc/known-names.json"
+
+
+def nid_name(nid, reader, lock):
+    """The name orbdata gives a NID at the lock (external/ps4libdoc/known-names.json), or None."""
+    try:
+        names = json.loads(reader.read(KNOWN_NAMES)).get("names", {})
+    except json.JSONDecodeError as e:
+        raise ContractError("fact", f"{KNOWN_NAMES} at {lock[:12]} is not JSON ({e})")
+    return names.get(nid) if isinstance(names, dict) else None
+
+
+def check_field_fact(st, field, fact, reader, lock):
+    """An orbdata structures.json record as the fact of one field: the record of an accessor,
+    a function that reads or writes that field. The record passes check_struct_fact; its
+    function is named in orbdata at the lock exactly as the field's `accessor` says; it has an
+    access at exactly the field's offset with exactly its width, and that access is not a
+    zero-fill write (a memset says how far a function cleared, never where a field is: such a
+    record is a struct size lower bound only). The access is measured; that it is this field
+    rests on the accessor's name, so the report counts such fields apart, as access-named."""
+    what = f"struct {st['name']}.{field['name']}"
+    value = check_struct_fact(st, fact, reader, lock)
+    if value is None:
+        return
+    nid = STRUCT_SEL.match(parse_fact(fact)[3]).group(2)
+    want = field.get("accessor")
+    if not want:
+        raise ContractError("fact", f"{what}: an orbdata field fact needs `accessor`, the "
+                                    "function the record measures")
+    got = nid_name(nid, reader, lock)
+    if got != want:
+        raise ContractError("fact", f"{what}: {fact} is the record of {got or 'an unnamed NID'}"
+                                    f" ({nid}), not of the accessor {want}")
+    at = [a for a in value["accesses"]
+          if a["offset"] == field["offset"] and a["width"] == field["size"]]
+    if not at:
+        raise ContractError("fact", f"{what}: {fact} has no access at {field['offset']:#x} of "
+                                    f"width {field['size']}")
+    if all(a.get("zero") is True for a in at):
+        raise ContractError("fact", f"{what}: {fact} is a zero-fill write there; it bounds the "
+                                    "struct's size, it is no field's fact")
+
+
+# orbsdk's abi/orbis_abi.h is the only orbsdk file whose constants are facts, and only those of
+# its [KERNEL] sections (measured on the console from what the kernel or libkernel wrote).
+# Refused although [KERNEL]: the dirent section, by title and by constant prefix, because it says
+# of itself that it asserts the sysroot header's shape and the kernel side is unmeasured.
+ORBSDK_PATH = "abi/orbis_abi.h"
+ORBSDK_REFUSED = {"struct dirent": "the section asserts the sysroot header's shape; it says the "
+                                   "kernel side is unmeasured"}
+ORBSDK_REFUSED_PREFIXES = {"ORBIS_ABI_DIRENT_": ORBSDK_REFUSED["struct dirent"]}
+
+
+def orbsdk_constant(fact, reader, lock):
+    """The value of the [KERNEL] constant an orbsdk fact names, read at the lock."""
+    parsed = parse_fact(fact)
+    if parsed[0] != "orbsdk":
+        raise ContractError("fact", f"{fact}: not an orbsdk fact")
+    _, short, path, name = parsed
+    if path != ORBSDK_PATH:
+        raise ContractError("fact", f"{fact}: orbsdk facts come from {ORBSDK_PATH} only")
+    if not lock.startswith(short):
+        raise ContractError("fact", f"{fact}: commit {short} is not the lock {lock[:12]}")
+    for prefix, why in ORBSDK_REFUSED_PREFIXES.items():
+        if name.startswith(prefix):
+            raise ContractError("fact", f"{fact}: {prefix}* is refused: {why}")
+    consts = source.enum_constants(reader.read(path).decode())
+    if name not in consts:
+        raise ContractError("fact", f"{fact}: {path} at {lock[:12]} has no enumerator {name}")
+    value, tag, title = consts[name]
+    if tag != "KERNEL":
+        raise ContractError("fact", f"{fact}: {name} is in a [{tag or 'no tag'}] section "
+                                    f"({title or 'none'}); only [KERNEL] constants are facts")
+    if title in ORBSDK_REFUSED:
+        raise ContractError("fact", f"{fact}: section [{tag}] {title} is refused: "
+                                    f"{ORBSDK_REFUSED[title]}")
+    if value is None:
+        raise ContractError("fact", f"{fact}: {name} is not one C integer constant")
+    return value
+
+
+def check_orbsdk_fact(what, fact, want, reader, lock, name):
+    """An orbsdk fact must be the constant `name` (what the contract says it means: the
+    struct's <prefix>SIZE, a field's <prefix><FIELD> or its orbsdk_name) and state `want`."""
+    parsed = parse_fact(fact)
+    if parsed[0] == "orbsdk" and parsed[3] != name:
+        raise ContractError("fact", f"{what}: {fact} names {parsed[3]}, but this number's "
+                                    f"constant is {name}")
+    got = orbsdk_constant(fact, reader, lock)
+    if got != want:
+        raise ContractError("fact", f"{what}: {fact} says {got:#x}, the contract {want:#x}")

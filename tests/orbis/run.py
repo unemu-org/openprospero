@@ -33,7 +33,6 @@ sys.path.insert(0, os.path.join(REPO, "tools", "contracts"))
 import contracts  # noqa: E402
 PROBES = contracts.probe_defines(REPO)
 INSIDE, BEYOND = PROBES["ENOSYS_PROBE_INSIDE"][0], PROBES["ENOSYS_PROBE_BEYOND"][0]
-OK_LINE = re.compile(r"^(?:[\w-]+: )?ok   (.+?)\s*$", re.M)
 
 DTRACE = (
     "dtrace -q -o /tmp/dt.out "
@@ -68,9 +67,14 @@ class Run:
         self.c.expect(rf"\n{tag}", timeout)
         return self.c.buf[start:].decode("utf-8", "replace").replace("\r", "")
 
-    def image(self, src, out):
-        """Remember the checks a test image printed as passed ("ok   <name>")."""
-        self.passed.update((src, m.group(1)) for m in OK_LINE.finditer(out))
+    def image(self, src, out, klog=None, tag=None):
+        """Remember the checks a test image printed as passed: "ok   <name>" on its own line,
+        or, for an image that logs through 601 (klog = its process name), the console's
+        "[<pid> <klog>] <tag> ok   <name>". Only that process's lines count."""
+        head = (rf"\[\d+ {re.escape(klog)}\] " if klog else "") + \
+            (re.escape(tag) + " " if tag else "")
+        line = re.compile(rf"^{head}ok   (.+?)\s*$", re.M)
+        self.passed.update((src, m.group(1)) for m in line.finditer(out))
 
     def check(self, name, ok, detail=""):
         self.results.append((name, bool(ok), detail))
@@ -155,7 +159,7 @@ def main():
         o = r.sh("cd /root/orbis/dynlib && ./dynlib_test; echo rc=$?; cd /root/orbis", 300)
         r.check("S04 dynlib_test: every check passes", "rc=0" in o and "FAIL" not in o, o)
         dyn_out = o
-        r.image("tests/orbis/dynlib/main.c", o)
+        r.image("tests/orbis/dynlib/main.c", o, klog="dynlib_test", tag="dynlib:")
         for what in [
             "594 of a module relocating its text fails ENOEXEC",
             "the failed 594 left nothing behind (592 count unchanged)",

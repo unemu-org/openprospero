@@ -1,12 +1,26 @@
 # Layouts of structures the Orbis ABI passes (chapter 03, chapter 11).
 #
-# The C definitions are written by hand in `header` (under kernel/sys); tools/contracts
-# generates <header>_layout.h next to it with a _Static_assert for the size, the alignment and
-# each listed field's offset and size. A fact is either a structures.json record of one
-# function argument (orbdata@…:measured/ps4/<lib>/structures.json#structures.<lib>:<NID>:arg<N>)
-# or a reading (read:<image>@<firmware>#<address>, described in docs/research/). For a record
-# the check is: it is the record of that argument, its access extent fits `size` and every
-# access lies inside. That bounds the size from below; it says nothing about field offsets.
+# defined_by = "personality" (the default): the C definition is written by hand in `header`
+# (under kernel/sys); tools/contracts generates <header>_layout.h next to it, which the header
+# includes at its end. defined_by = "freebsd": FreeBSD's own type at the pin, `header` its
+# FreeBSD header (sys/...), `requires_define` the macro that exposes it; the asserts go to
+# kernel/sys/compat/orbis/orbis_freebsd_layout.h, which orbis_sysvec.c includes first. Every
+# assert checks the size, the alignment and each listed field's offset and size, and its
+# message names the facts the number rests on (docs/research/m1-struct-layouts.md).
+#
+# Facts, on a struct (its size) or on a field (its offset; a field without facts rests on its
+# struct's):
+# - orbdata@…:measured/ps4/<lib>/structures.json#structures.<lib>:<NID>:arg<N>, a record of
+#   one function argument. On a struct: the record is that argument's, its access extent fits
+#   `size` and every access lies inside, a lower bound of the size. On a field (an accessor's
+#   record): it also has an access at exactly the field's offset with the field's width; the
+#   access is measured, that it is this field rests on the accessor's name (access-named).
+#   The field names the accessor (`accessor`), and orbdata at the lock must give the record's
+#   NID that name; a zero-fill (memset) record is never a field's fact.
+# - orbsdk@…:abi/orbis_abi.h#<CONSTANT> at contracts/orbsdk.lock: a constant of a [KERNEL]
+#   section (measured on the console); on a struct it is <orbsdk_prefix>SIZE and equals the
+#   size, on a field <orbsdk_prefix><FIELD> (or the field's orbsdk_name) and equals the offset.
+# - read:<image>@<firmware>#<address>: a reading, described in docs/research/.
 
 [[struct]]
 name = "sce_module_info_ex"      # dynlib_get_info_ex (608) result, docs/research/s04-dynlib.md
@@ -48,3 +62,208 @@ size = 0x40
 name = "ref_count"
 offset = 0x1a4
 size = 4
+
+[[struct]]
+name = "sce_module_segment"      # sce_module_info_ex.segments[4], docs/research/s04-dynlib.md
+header = "compat/sce/sce_dynlib.h"
+size = 16
+align = 8
+fact = "read:libkernel.sprx@11.00#0x1eb0"
+
+[[struct.field]]
+name = "addr"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "size"
+offset = 8
+size = 4
+
+[[struct.field]]
+name = "prot"
+offset = 0xc
+size = 4
+
+# kevent (363) as a Sony process passes and receives it: FreeBSD 11's 32-byte layout. orbsdk
+# measured it on the console (a wait for two events wrote the second at 32); libkernel's
+# sceKernelGetEvent* accessors each read one field (Id, Filter, Fflags, Data, UserData; flags has
+# no accessor).
+[[struct]]
+name = "sce_kevent"
+header = "compat/sce/sce_event.h"
+align = 8
+size = 32
+orbsdk_prefix = "ORBIS_ABI_KEVENT_"
+fact = "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_SIZE"
+
+[[struct.field]]
+name = "ident"
+offset = 0x0
+size = 8
+accessor = "sceKernelGetEventId"
+fact = [
+    "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_IDENT",
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:mJ7aghmgvfc:arg0",
+]
+
+[[struct.field]]
+name = "filter"
+offset = 0x8
+size = 2
+accessor = "sceKernelGetEventFilter"
+fact = [
+    "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_FILTER",
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:23CPPI1tyBY:arg0",
+]
+
+[[struct.field]]
+name = "flags"
+offset = 0xa
+size = 2
+fact = "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_FLAGS"
+
+[[struct.field]]
+name = "fflags"
+offset = 0xc
+size = 4
+accessor = "sceKernelGetEventFflags"
+fact = [
+    "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_FFLAGS",
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:Q0qr9AyqJSk:arg0",
+]
+
+[[struct.field]]
+name = "data"
+offset = 0x10
+size = 8
+accessor = "sceKernelGetEventData"
+fact = [
+    "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_DATA",
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:kwGyyjohI50:arg0",
+]
+
+[[struct.field]]
+name = "udata"
+offset = 0x18
+size = 8
+accessor = "sceKernelGetEventUserData"
+fact = [
+    "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_UDATA",
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:vz+pg2zdopI:arg0",
+]
+
+# The same facts held against FreeBSD's own 11.x kevent at the pin: a cross-check that the
+# personality's copy and FreeBSD's agree.
+[[struct]]
+name = "freebsd11_kevent"
+defined_by = "freebsd"
+header = "sys/event.h"
+requires_define = "_WANT_FREEBSD11_KEVENT"
+size = 32
+align = 8
+orbsdk_prefix = "ORBIS_ABI_KEVENT_"
+fact = "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_SIZE"
+
+[[struct.field]]
+name = "ident"
+offset = 0x0
+size = 8
+accessor = "sceKernelGetEventId"
+fact = [
+    "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_IDENT",
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:mJ7aghmgvfc:arg0",
+]
+
+[[struct.field]]
+name = "filter"
+offset = 0x8
+size = 2
+accessor = "sceKernelGetEventFilter"
+fact = [
+    "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_FILTER",
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:23CPPI1tyBY:arg0",
+]
+
+[[struct.field]]
+name = "flags"
+offset = 0xa
+size = 2
+fact = "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_FLAGS"
+
+[[struct.field]]
+name = "fflags"
+offset = 0xc
+size = 4
+accessor = "sceKernelGetEventFflags"
+fact = [
+    "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_FFLAGS",
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:Q0qr9AyqJSk:arg0",
+]
+
+[[struct.field]]
+name = "data"
+offset = 0x10
+size = 8
+accessor = "sceKernelGetEventData"
+fact = [
+    "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_DATA",
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:kwGyyjohI50:arg0",
+]
+
+[[struct.field]]
+name = "udata"
+offset = 0x18
+size = 8
+accessor = "sceKernelGetEventUserData"
+fact = [
+    "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_KEVENT_UDATA",
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:vz+pg2zdopI:arg0",
+]
+
+# The data of a high-resolution timer event (sceKernelAddHRTimerEvent arg2, copied in by 363).
+[[struct]]
+name = "bintime"
+defined_by = "freebsd"
+header = "sys/time.h"
+size = 16
+align = 8
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:R74tt43xP6k:arg2"
+
+[[struct.field]]
+name = "sec"
+offset = 0
+size = 8
+accessor = "sceKernelAddHRTimerEvent"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:R74tt43xP6k:arg2"
+
+[[struct.field]]
+name = "frac"
+offset = 8
+size = 8
+accessor = "sceKernelAddHRTimerEvent"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:R74tt43xP6k:arg2"
+
+# 363's timeout. pthread_cond_timedwait reads its abstime at 0/8 and 8/8.
+[[struct]]
+name = "timespec"
+defined_by = "freebsd"
+header = "sys/_timespec.h"
+size = 16
+align = 8
+orbsdk_prefix = "ORBIS_ABI_TIMESPEC_"
+fact = "orbsdk@aab618d81923:abi/orbis_abi.h#ORBIS_ABI_TIMESPEC_SIZE"
+
+[[struct.field]]
+name = "tv_sec"
+offset = 0
+size = 8
+accessor = "pthread_cond_timedwait"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:27bAgiJmOh0:arg2"
+
+[[struct.field]]
+name = "tv_nsec"
+offset = 8
+size = 8
+accessor = "pthread_cond_timedwait"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:27bAgiJmOh0:arg2"

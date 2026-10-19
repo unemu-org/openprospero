@@ -20,6 +20,21 @@
 #define	SCE_EVFILT_GPU_EXCEPTION (-20) /* sceKernelAddGpuExceptionEvent */
 #define	SCE_EVFILT_CPUMODE	(-23)	/* sceKernelAddCpumodeEvent */
 
+/*
+ * The 32-byte struct kevent of FreeBSD 11 and of the console (363 copies it
+ * in and out). The layout asserts are generated from
+ * contracts/orbis/types.toml (tools/contracts).
+ */
+struct sce_kevent {
+	uint64_t	ident;
+	short		filter;
+	unsigned short	flags;
+	unsigned int	fflags;
+	int64_t		data;
+	void		*udata;
+};
+#include <compat/sce/sce_event_layout.h>
+
 #ifdef _KERNEL
 struct proc;
 

@@ -17,6 +17,7 @@ mierzy i przechowuje OrbAtlas; OpenProspero ich nie kopiuje, tylko się do nich 
   | `orbdata/names/*.yaml` | `orbatlas-names/1` | Nazwy i typy, z odnośnikiem do źródła każdego pola |
   | `orbabi/include/orbis` | C z `_Static_assert` | Nagłówki bibliotek |
   | `orbabi/include/orbis/availability.json` | JSON | Dostępność NID per firmware |
+  | `orbsdk/abi/orbis_abi.h`, tylko sekcje `[KERNEL]` (decyzja właściciela 2026-10-19) | C, stałe `enum` | Układy struktur kernela zmierzone na konsoli wzorem w buforze (kevent, timespec, stat); commit w `contracts/orbsdk.lock` |
   | `orbdata/measured/<platforma>/<biblioteka>/kernel.json` (ATL-88) | `orbatlas/2`, `kind=kernel` | Stuby syscalli (także nieeksportowane), ioctl, ścieżki urządzeń, sysctl per platforma |
 
 - **Rekord kontraktu** (`contracts/orbis/<obszar>.toml`):
@@ -51,6 +52,15 @@ mierzy i przechowuje OrbAtlas; OpenProspero ich nie kopiuje, tylko się do nich 
   `tools/check.sh`) odrzuca każdy dryf: fakt niezgodny z orbdata przy blokadzie, ręczną zmianę
   wygenerowanego pliku, wynik `sysent.sh` inny niż w repozytorium. orbdata jest czytane tylko przez
   git przy commicie z blokady, nigdy z kopii roboczej (`docs/research/m1-contracts.md`).
+- **Fakty układów struktur (op-5xv.3, `docs/research/m1-struct-layouts.md`):** `contracts/orbis/types.toml`
+  generuje asercje rozmiaru, wyrównania i offsetów dla typów personality i dla typów FreeBSD, które
+  personality kopiuje do procesu Sony (`orbis_freebsd_layout.h`); każda asercja nazywa swój fakt.
+  Fakt jest związany ze znaczeniem, nie tylko z wartością: stała orbsdk musi mieć prefiks struktury
+  i nazwę pola, rekord dostępu z orbdata musi należeć do zadeklarowanej funkcji (nazwa z orbdata przy
+  blokadzie) i mieć dostęp dokładnie pod offsetem pola i jego szerokości, a rekord zerujący (memset)
+  dowodzi tylko dolnej granicy rozmiaru. orbsdk jest czytane, jak orbdata, tylko przez git przy
+  commicie z blokady; sekcja dirent orbsdk nie jest pomiarem i jest odrzucana. Zły rozmiar kopii do
+  procesu, którego asercje nie widzą, łapią sprawdzenia w gościu (363, 608).
 - **Fakt o strukturze z `structures.json` jest dolnym ograniczeniem:** dowodzi zasięgu dostępów
   (rozmiar co najmniej tyle), a nie offsetów pól. Zapisy wołającego za końcem bufora nie są polem
   (metoda orbdata: „never a size”).

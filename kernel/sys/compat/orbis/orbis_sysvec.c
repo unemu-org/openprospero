@@ -6,6 +6,10 @@
  * docs/architecture/03-personality.md, 10-diagnostyka.md.
  */
 
+/* First: FreeBSD's types held to the Orbis layout (generated; it sets the
+ * defines that expose them before any system header is read). */
+#include <compat/orbis/orbis_freebsd_layout.h>
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/imgact.h>

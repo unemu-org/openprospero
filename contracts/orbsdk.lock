@@ -1,0 +1,3 @@
+# The orbsdk commit every `orbsdk@` fact in contracts/ refers to (op-5xv.3): abi/orbis_abi.h's
+# [KERNEL] constants, measured on the console. Read through git at this commit only.
+orbsdk = "aab618d819231da9a916c70bcc7f1a5c5400db9f"

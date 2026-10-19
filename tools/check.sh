@@ -14,6 +14,7 @@
 # gets the signal too).
 #
 # Environment: ORBDATA (orbdata checkout for tools/contracts, default ~/src/orbkit-dev/orbdata);
+# ORBSDK (orbsdk checkout for tools/contracts' orbsdk facts, default ~/src/orbis-ports/orbsdk);
 # as tools/build/build.sh (FREEBSD_SRC, MAKEOBJDIRPREFIX, JOBS, OP_PIN_OVERRIDE,
 # SOURCE_DATE_EPOCH, REPRODUCIBLE) and tests/orbis/run.py (PS4ABI_CONSOLE_RUN). Logs go to
 # $MAKEOBJDIRPREFIX/check/<date>/.
@@ -238,8 +239,9 @@ pins() {
 }
 
 run pins pins
-# The contracts against orbdata at the lock, FreeBSD at the pin and the generated files
-# (tools/contracts, op-5xv.1). No orbdata checkout, a missing lock commit or no Lua 5.4 for
+# The contracts against orbdata and orbsdk at their locks, FreeBSD at the pin and the generated
+# files (tools/contracts, op-5xv.1, op-5xv.3). No orbdata or orbsdk checkout, a missing lock
+# commit or no Lua 5.4 for
 # tools/build/sysent.sh is a failure of the step, not a skip.
 run contracts python3 "$REPO/tools/contracts/contracts.py" check
 if [ "$what" = all ]; then

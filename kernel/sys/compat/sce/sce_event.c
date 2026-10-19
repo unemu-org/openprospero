@@ -60,17 +60,6 @@
  */
 #define	SCE_EXT_MAGIC		0x5ce5ULL
 
-/* The 32-byte struct kevent of FreeBSD 11 and of the console. */
-struct sce_kevent {
-	uint64_t	ident;
-	short		filter;
-	unsigned short	flags;
-	unsigned int	fflags;
-	int64_t		data;
-	void		*udata;
-};
-_Static_assert(sizeof(struct sce_kevent) == 32, "Sony kevent is 32 bytes");
-
 struct sce_event_hint {
 	int		filter;
 	uint64_t	ident;

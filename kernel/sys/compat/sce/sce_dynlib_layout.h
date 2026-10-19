@@ -4,17 +4,46 @@
 #ifndef _COMPAT_SCE_SCE_DYNLIB_H_LAYOUT_
 #define _COMPAT_SCE_SCE_DYNLIB_H_LAYOUT_
 
-_Static_assert(sizeof(struct sce_module_info_ex) == 0x1a8, "sce_module_info_ex: size");
-_Static_assert(_Alignof(struct sce_module_info_ex) == 8, "sce_module_info_ex: alignment");
-_Static_assert(__offsetof(struct sce_module_info_ex, handle) == 0x108, "sce_module_info_ex.handle: offset");
-_Static_assert(sizeof(((struct sce_module_info_ex *)0)->handle) == 0x4, "sce_module_info_ex.handle: size");
-_Static_assert(__offsetof(struct sce_module_info_ex, init_proc) == 0x128, "sce_module_info_ex.init_proc: offset");
-_Static_assert(sizeof(((struct sce_module_info_ex *)0)->init_proc) == 0x8, "sce_module_info_ex.init_proc: size");
-_Static_assert(__offsetof(struct sce_module_info_ex, eh_frame_hdr_addr) == 0x148, "sce_module_info_ex.eh_frame_hdr_addr: offset");
-_Static_assert(sizeof(((struct sce_module_info_ex *)0)->eh_frame_hdr_addr) == 0x8, "sce_module_info_ex.eh_frame_hdr_addr: size");
-_Static_assert(__offsetof(struct sce_module_info_ex, segments) == 0x160, "sce_module_info_ex.segments: offset");
-_Static_assert(sizeof(((struct sce_module_info_ex *)0)->segments) == 0x40, "sce_module_info_ex.segments: size");
-_Static_assert(__offsetof(struct sce_module_info_ex, ref_count) == 0x1a4, "sce_module_info_ex.ref_count: offset");
-_Static_assert(sizeof(((struct sce_module_info_ex *)0)->ref_count) == 0x4, "sce_module_info_ex.ref_count: size");
+_Static_assert(sizeof(struct sce_module_info_ex) == 0x1a8,
+    "sce_module_info_ex: size 0x1a8 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(_Alignof(struct sce_module_info_ex) == 8,
+    "sce_module_info_ex: alignment 8 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(__offsetof(struct sce_module_info_ex, handle) == 0x108,
+    "sce_module_info_ex.handle: offset 0x108 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(sizeof(((struct sce_module_info_ex *)0)->handle) == 0x4,
+    "sce_module_info_ex.handle: size 0x4 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(__offsetof(struct sce_module_info_ex, init_proc) == 0x128,
+    "sce_module_info_ex.init_proc: offset 0x128 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(sizeof(((struct sce_module_info_ex *)0)->init_proc) == 0x8,
+    "sce_module_info_ex.init_proc: size 0x8 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(__offsetof(struct sce_module_info_ex, eh_frame_hdr_addr) == 0x148,
+    "sce_module_info_ex.eh_frame_hdr_addr: offset 0x148 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(sizeof(((struct sce_module_info_ex *)0)->eh_frame_hdr_addr) == 0x8,
+    "sce_module_info_ex.eh_frame_hdr_addr: size 0x8 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(__offsetof(struct sce_module_info_ex, segments) == 0x160,
+    "sce_module_info_ex.segments: offset 0x160 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(sizeof(((struct sce_module_info_ex *)0)->segments) == 0x40,
+    "sce_module_info_ex.segments: size 0x40 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(__offsetof(struct sce_module_info_ex, ref_count) == 0x1a4,
+    "sce_module_info_ex.ref_count: offset 0x1a4 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(sizeof(((struct sce_module_info_ex *)0)->ref_count) == 0x4,
+    "sce_module_info_ex.ref_count: size 0x4 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
+
+_Static_assert(sizeof(struct sce_module_segment) == 0x10,
+    "sce_module_segment: size 0x10 (read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(_Alignof(struct sce_module_segment) == 8,
+    "sce_module_segment: alignment 8 (read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(__offsetof(struct sce_module_segment, addr) == 0x0,
+    "sce_module_segment.addr: offset 0x0 (read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(sizeof(((struct sce_module_segment *)0)->addr) == 0x8,
+    "sce_module_segment.addr: size 0x8 (read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(__offsetof(struct sce_module_segment, size) == 0x8,
+    "sce_module_segment.size: offset 0x8 (read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(sizeof(((struct sce_module_segment *)0)->size) == 0x4,
+    "sce_module_segment.size: size 0x4 (read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(__offsetof(struct sce_module_segment, prot) == 0xc,
+    "sce_module_segment.prot: offset 0xc (read:libkernel.sprx@11.00#0x1eb0)");
+_Static_assert(sizeof(((struct sce_module_segment *)0)->prot) == 0x4,
+    "sce_module_segment.prot: size 0x4 (read:libkernel.sprx@11.00#0x1eb0)");
 
 #endif /* _COMPAT_SCE_SCE_DYNLIB_H_LAYOUT_ */

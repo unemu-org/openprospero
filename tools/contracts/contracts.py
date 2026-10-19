@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """The contract generator (op-5xv.1, chapter 11, docs/research/m1-contracts.md).
 
-Reads contracts/<personality>/*.toml, orbdata at the commit in contracts/orbdata.lock and
-FreeBSD's sys/kern/syscalls.master at the commit in tools/pins, both only through git (never a
-working copy). Generates kernel/sys/compat/<personality>/syscalls.master and, for every header
-named in types.toml, a <header>_layout.h of _Static_assert lines; checks that every fact holds
-and that the committed files are what the contracts generate; prints a coverage report.
+Reads contracts/<personality>/*.toml, orbdata at the commit in contracts/orbdata.lock, orbsdk's
+abi/orbis_abi.h at the commit in contracts/orbsdk.lock and FreeBSD at the commit in tools/pins,
+all only through git (never a working copy). Generates kernel/sys/compat/<personality>/
+syscalls.master, for every header named in types.toml a <header>_layout.h of _Static_assert
+lines, and compat/<personality>/<personality>_freebsd_layout.h for FreeBSD's own types
+(docs/research/m1-struct-layouts.md); checks that every fact holds and that the committed files
+are what the contracts generate; prints a coverage report.
 
   contracts.py gen      write the generated files
   contracts.py check    every fact and every generated file; exit 1 on any drift
   contracts.py report   coverage report (Markdown) on stdout
 
-Environment: ORBDATA (default ~/src/orbkit-dev/orbdata), FREEBSD_SRC (default
-~/src/orbkit-dev/freebsd-src). Standard library only (Python 3.11+, tomllib).
+Environment: ORBDATA (default ~/src/orbkit-dev/orbdata), ORBSDK (default
+~/src/orbis-ports/orbsdk), FREEBSD_SRC (default ~/src/orbkit-dev/freebsd-src). Standard library only (Python 3.11+, tomllib).
 """
 import argparse
 import json
@@ -34,9 +36,9 @@ STATUSES = ("missing", "partial", "implemented")
 
 
 import source  # noqa: E402  (the package's C and Python source reader)
-from facts import (  # noqa: E402,F401  (the package's one other module, re-exported)
-    ContractError, DictReader, GitReader, check_struct_fact, check_syscall_fact, parse_fact,
-    resolve, select)
+from facts import (  # noqa: E402,F401  (the package's facts module, re-exported)
+    ContractError, DictReader, GitReader, check_field_fact, check_orbsdk_fact, check_struct_fact,
+    check_syscall_fact, orbsdk_constant, parse_fact, resolve, select)
 
 
 # --- Contracts ----------------------------------------------------------------------------------
@@ -189,17 +191,7 @@ def check_undecided(undecided, records):
 # line and the orbis:::nosys probe. tests/orbis/images/*.c and *.h define them as
 # ENOSYS_PROBE_<name>; tests/orbis/run.py reads them through probe_defines().
 PROBE_DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(ENOSYS_PROBE_\w*)(.*)$", re.M)
-C_INT = re.compile(r"(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)[uUlL]{0,3}")
 PROBE_SOURCES = "tests/orbis/images"
-
-
-def c_int(text):
-    """A C integer constant (decimal, 0x hexadecimal, 0 octal, u/l suffixes), or None."""
-    m = C_INT.fullmatch(text)
-    if not m:
-        return None
-    v = m.group(1)
-    return int(v, 16) if v[:2] in ("0x", "0X") else int(v, 8) if v.startswith("0") else int(v)
 
 
 def probe_defines(repo):
@@ -216,7 +208,7 @@ def probe_defines(repo):
             masked = source.join_continuations(source.mask(f.read(), "c"))
         for m in PROBE_DEFINE.finditer(masked):
             name, value = m.group(1), m.group(2).strip()
-            nr = c_int(value) if m.group(2)[:1] in (" ", "\t") else None
+            nr = source.c_int(value) if m.group(2)[:1] in (" ", "\t") else None
             if nr is None:
                 raise ContractError("probe", f"{rel}: #define {name} {value!r} is not one C "
                                              "integer constant")
@@ -750,6 +742,41 @@ def normalized(text):
 
 # --- Struct layout asserts ----------------------------------------------------------------------
 
+def facts_of(rec):
+    """A struct's or a field's facts as a list (a string or a list of them)."""
+    f = rec.get("fact", [])
+    return f if isinstance(f, list) else [f]
+
+
+def cstr(text):
+    """A C string literal (facts hold no quote or backslash, parse_fact)."""
+    return '"' + text + '"'
+
+
+def assert_lines(st):
+    """The _Static_assert lines of one struct: size, alignment, each field's offset and size;
+    every message names the facts the number rests on (a field without facts of its own rests
+    on the struct's)."""
+    t, n = f"struct {st['name']}", st["name"]
+    whole = "; ".join(facts_of(st))
+    size = st["size"]
+    out = [f"_Static_assert(sizeof({t}) == {size:#x},",
+           f"    {cstr(f'{n}: size {size:#x} ({whole})')});"]
+    if "align" in st:
+        align = st["align"]
+        out += [f"_Static_assert(_Alignof({t}) == {align},",
+                f"    {cstr(f'{n}: alignment {align} ({whole})')});"]
+    for f in st.get("field", []):
+        fn, off, fsize = f["name"], f["offset"], f["size"]
+        why = "; ".join(facts_of(f)) or whole
+        out += [f"_Static_assert(__offsetof({t}, {fn}) == {off:#x},",
+                f"    {cstr(f'{n}.{fn}: offset {off:#x} ({why})')});",
+                f"_Static_assert(sizeof((({t} *)0)->{fn}) == {fsize:#x},",
+                f"    {cstr(f'{n}.{fn}: size {fsize:#x} ({why})')});"]
+    out.append("")
+    return out
+
+
 def gen_layout(header, structs):
     guard = "_" + re.sub(r"[^A-Za-z0-9]", "_", header).upper() + "_LAYOUT_"
     out = [f"/* GENERATED by tools/contracts from contracts/{PERSONALITY}/types.toml; do not edit.",
@@ -757,17 +784,32 @@ def gen_layout(header, structs):
            " * layout they must have is the contract's. */",
            f"#ifndef {guard}", f"#define {guard}", ""]
     for st in structs:
-        t, n = f"struct {st['name']}", st["name"]
-        out.append(f"_Static_assert(sizeof({t}) == {st['size']:#x}, \"{n}: size\");")
-        if "align" in st:
-            out.append(f"_Static_assert(_Alignof({t}) == {st['align']}, \"{n}: alignment\");")
-        for f in st.get("field", []):
-            fn = f["name"]
-            out.append(f"_Static_assert(__offsetof({t}, {fn}) == {f['offset']:#x}, "
-                       f"\"{n}.{fn}: offset\");")
-            out.append(f"_Static_assert(sizeof((({t} *)0)->{fn}) == {f['size']:#x}, "
-                       f"\"{n}.{fn}: size\");")
-        out.append("")
+        out += assert_lines(st)
+    out.append(f"#endif /* {guard} */")
+    return "\n".join(out) + "\n"
+
+
+FREEBSD_LAYOUT = f"compat/{PERSONALITY}/{PERSONALITY}_freebsd_layout.h"
+
+
+def gen_freebsd_layout(structs):
+    """One header of asserts on FreeBSD's own types at the pin (defined_by = "freebsd"). It is
+    self-contained: the defines that expose a type (`requires_define`), <sys/param.h>, then each
+    type's header. A personality source includes it before anything else, so the defines take
+    effect; asserts are compile-time only."""
+    guard = "_" + re.sub(r"[^A-Za-z0-9]", "_", FREEBSD_LAYOUT).upper() + "_"
+    out = [f"/* GENERATED by tools/contracts from contracts/{PERSONALITY}/types.toml; do not edit.",
+           " * FreeBSD's own types the personality copies to or from a Sony process, held to the",
+           " * layout the contract's facts give. Included first by orbis_sysvec.c. */",
+           f"#ifndef {guard}", f"#define {guard}", ""]
+    defines = sorted({st["requires_define"] for st in structs if "requires_define" in st})
+    out += [f"#define\t{d}" for d in defines] + ([""] if defines else [])
+    out.append("#include <sys/param.h>")
+    for h in sorted({st["header"] for st in structs}):
+        out.append(f"#include <{h}>")
+    out.append("")
+    for st in structs:
+        out += assert_lines(st)
     out.append(f"#endif /* {guard} */")
     return "\n".join(out) + "\n"
 
@@ -777,8 +819,12 @@ def layout_path(header):
     return f"kernel/sys/{stem}_layout.h"
 
 
-STRUCT_KEYS = {"name", "header", "size", "align", "fact", "field"}
-FIELD_KEYS = {"name", "offset", "size"}
+STRUCT_KEYS = {"name", "header", "size", "align", "fact", "field", "defined_by",
+               "requires_define", "orbsdk_prefix"}
+FIELD_KEYS = {"name", "offset", "size", "fact", "orbsdk_name", "accessor"}
+ORBSDK_PREFIX = re.compile(r"[A-Z][A-Z0-9_]*_")
+ORBSDK_CONST = re.compile(r"[A-Z][A-Z0-9_]*")
+DEFINED_BY = ("personality", "freebsd")
 HEADER_PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_/.-]*\.h")
 
 
@@ -786,10 +832,17 @@ def is_int(x, least):
     return type(x) is int and x >= least
 
 
+def check_fact_list(what, facts):
+    if not facts or not all(isinstance(f, str) for f in facts):
+        raise ContractError("contract", f"{what}: fact is a string or a list of them")
+    for f in facts:
+        parse_fact(f)
+
+
 def check_structs(structs):
     """types.toml against itself: known keys only, C identifiers, positive integers (not
-    bools), a header path under kernel/sys, one-line facts, fields unique, not overlapping and
-    inside the size."""
+    bools), a header path (under kernel/sys for the personality's types, FreeBSD's sys/ for
+    FreeBSD's), one-line facts, fields unique, not overlapping and inside the size."""
     if not isinstance(structs, list):
         raise ContractError("contract", "types.toml: [[struct]] is not a list of tables")
     seen = set()
@@ -807,16 +860,24 @@ def check_structs(structs):
             raise ContractError("contract", f"struct {name!r}: name is not a C identifier")
         if not is_int(st["size"], 1) or ("align" in st and not is_int(st["align"], 1)):
             raise ContractError("contract", f"struct {name}: size and align are positive integers")
+        by = st.get("defined_by", "personality")
+        if by not in DEFINED_BY:
+            raise ContractError("contract", f"struct {name}: defined_by {by!r} is not one of "
+                                            f"{', '.join(DEFINED_BY)}")
+        if "requires_define" in st and (by != "freebsd" or not isinstance(st["requires_define"], str)
+                                        or not IDENT.fullmatch(st["requires_define"])):
+            raise ContractError("contract", f"struct {name}: requires_define is a C identifier, "
+                                            "for a FreeBSD type only")
         h = st["header"]
         if not isinstance(h, str) or not HEADER_PATH.fullmatch(h) or ".." in h.split("/") \
-                or os.path.isabs(h):
+                or os.path.isabs(h) or (by == "freebsd" and not h.startswith("sys/")):
             raise ContractError("contract", f"struct {name}: header {h!r} is not a relative .h "
-                                            "path under kernel/sys")
-        facts = st["fact"] if isinstance(st["fact"], list) else [st["fact"]]
-        if not facts or not all(isinstance(f, str) for f in facts):
-            raise ContractError("contract", f"struct {name}: fact is a string or a list of them")
-        for f in facts:
-            parse_fact(f)
+                                            "path (under sys/ for a FreeBSD type)")
+        check_fact_list(f"struct {name}", facts_of(st))
+        if "orbsdk_prefix" in st and (not isinstance(st["orbsdk_prefix"], str)
+                                      or not ORBSDK_PREFIX.fullmatch(st["orbsdk_prefix"])):
+            raise ContractError("contract", f"struct {name}: orbsdk_prefix is an upper-case "
+                                            "constant prefix ending in _")
         if name in seen:
             raise ContractError("contract", f"struct {name} twice")
         seen.add(name)
@@ -825,12 +886,24 @@ def check_structs(structs):
             raise ContractError("contract", f"struct {name}: field is not a list of tables")
         names, spans = set(), []
         for f in fields:
-            if not isinstance(f, dict) or set(f) != FIELD_KEYS:
-                raise ContractError("contract", f"struct {name}: a field needs exactly name, "
-                                                f"offset and size: {f!r}")
+            if not isinstance(f, dict) or not {"name", "offset", "size"} <= set(f) \
+                    or not set(f) <= FIELD_KEYS:
+                raise ContractError("contract", f"struct {name}: a field needs name, offset and "
+                                                "size, and may have fact, orbsdk_name and "
+                                                f"accessor: {f!r}")
             if not isinstance(f["name"], str) or not IDENT.fullmatch(f["name"]) \
                     or not is_int(f["offset"], 0) or not is_int(f["size"], 1):
                 raise ContractError("contract", f"struct {name}: malformed field {f!r}")
+            if "fact" in f:
+                check_fact_list(f"struct {name}.{f['name']}", facts_of(f))
+            if "orbsdk_name" in f and (not isinstance(f["orbsdk_name"], str)
+                                       or not ORBSDK_CONST.fullmatch(f["orbsdk_name"])):
+                raise ContractError("contract", f"struct {name}.{f['name']}: orbsdk_name is an "
+                                                "upper-case constant name")
+            if "accessor" in f and (not isinstance(f["accessor"], str)
+                                    or not IDENT.fullmatch(f["accessor"])):
+                raise ContractError("contract", f"struct {name}.{f['name']}: accessor is a "
+                                                "function name")
             if f["name"] in names:
                 raise ContractError("contract", f"struct {name}.{f['name']} twice")
             names.add(f["name"])
@@ -843,11 +916,49 @@ def check_structs(structs):
             spans.append((f["offset"], f["offset"] + f["size"], f["name"]))
 
 
+def check_freebsd_types(structs, freebsd):
+    """Every FreeBSD type's header (an include path, so sys/<header> in the tree) exists at
+    the pin and defines `struct <name> {`."""
+    for st in structs:
+        if st.get("defined_by") != "freebsd":
+            continue
+        text = freebsd.read(f"sys/{st['header']}").decode()
+        if not re.search(rf"^struct\s+{st['name']}\s*\{{", text, re.M):
+            raise ContractError("freebsd", f"struct {st['name']}: FreeBSD's {st['header']} at the "
+                                           "pin does not define it")
+
+
+FREEBSD_LAYOUT_USER = f"compat/{PERSONALITY}/{PERSONALITY}_sysvec.c"
+
+
+def check_freebsd_layout_included(repo):
+    """orbis_sysvec.c, a source of the personality's kld, includes orbis_freebsd_layout.h as its
+    first line of code: outside every conditional, after comments, before any other directive
+    or declaration (the defines the header sets must come before any system header). Otherwise
+    the asserts would not be compiled, or not with their defines."""
+    want = f"#include <{FREEBSD_LAYOUT}>"
+    path = os.path.join(repo, "kernel", "sys", FREEBSD_LAYOUT_USER)
+    if os.path.normpath(path) not in {os.path.normpath(p) for p in module_sources(repo)}:
+        raise ContractError("contract", f"{FREEBSD_LAYOUT_USER} is not in {MODULE_MAKEFILE}'s SRCS")
+    with open(path) as f:
+        masked = source.mask(f.read(), "c")
+    lines = masked.split("\n")
+    for (depth, _), line in zip(source.line_depths(masked), lines):
+        if not line.strip():
+            continue
+        if depth == 0 and re.sub(r"\s+", " ", line.strip()).replace("# include", "#include") == want:
+            return
+        break
+    raise ContractError("contract", f"{FREEBSD_LAYOUT_USER} does not start with {want}, outside "
+                                    "any conditional")
+
+
 # --- The whole: inputs, generation, checks ------------------------------------------------------
 
 class Inputs:
-    def __init__(self, repo, orbdata, freebsd_reader, lock):
+    def __init__(self, repo, orbdata, freebsd_reader, lock, orbsdk=None, orbsdk_lock=None):
         self.repo, self.orbdata, self.freebsd, self.lock = repo, orbdata, freebsd_reader, lock
+        self.orbsdk, self.orbsdk_lock = orbsdk, orbsdk_lock
         cdir = os.path.join(repo, "contracts", PERSONALITY)
         self.records = load_toml(os.path.join(cdir, "syscalls.toml"), "syscall")
         self.undecided = load_toml(os.path.join(cdir, "syscalls.toml"), "undecided")
@@ -858,11 +969,16 @@ class Inputs:
         return parse_master(self.freebsd.read("sys/kern/syscalls.master").decode())
 
 
-def read_lock(repo):
-    with open(os.path.join(repo, "contracts", "orbdata.lock"), "rb") as f:
-        lock = tomllib.load(f).get("orbdata")
+def read_lock(repo, what="orbdata"):
+    """The commit contracts/<what>.lock pins: `<what> = "<40 hex digits>"`."""
+    path = os.path.join(repo, "contracts", f"{what}.lock")
+    try:
+        with open(path, "rb") as f:
+            lock = tomllib.load(f).get(what)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise ContractError("source", f"contracts/{what}.lock: {e}")
     if not isinstance(lock, str) or not re.fullmatch(r"[0-9a-f]{40}", lock):
-        raise ContractError("source", f"contracts/orbdata.lock: orbdata = {lock!r} is not a "
+        raise ContractError("source", f"contracts/{what}.lock: {what} = {lock!r} is not a "
                                       "full 40-digit commit")
     return lock
 
@@ -882,7 +998,12 @@ def open_inputs(repo=REPO):
     freebsd = GitReader(os.environ.get("FREEBSD_SRC",
                                        os.path.expanduser("~/src/orbkit-dev/freebsd-src")),
                         read_freebsd_pin(repo), "FreeBSD")
-    return Inputs(repo, orbdata, freebsd, lock)
+    # orbsdk's abi/orbis_abi.h, the second fact source (console measurements, op-5xv.3); read
+    # only through git at its lock, like orbdata. No checkout fails closed.
+    orbsdk_lock = read_lock(repo, "orbsdk")
+    orbsdk = GitReader(os.environ.get("ORBSDK", os.path.expanduser("~/src/orbis-ports/orbsdk")),
+                       orbsdk_lock, "orbsdk")
+    return Inputs(repo, orbdata, freebsd, lock, orbsdk, orbsdk_lock)
 
 
 def generate(inp):
@@ -893,9 +1014,16 @@ def generate(inp):
     check_structs(inp.structs)
     files = {f"kernel/sys/compat/{PERSONALITY}/syscalls.master":
              gen_master(inp.records, inp.freebsd_master(), Env(inp.repo, inp.freebsd))}
-    headers = {}
+    headers, fb = {}, []
     for st in inp.structs:
-        headers.setdefault(st["header"], []).append(st)
+        if st.get("defined_by") == "freebsd":
+            fb.append(st)
+        else:
+            headers.setdefault(st["header"], []).append(st)
+    if fb:
+        check_freebsd_types(fb, inp.freebsd)
+        check_freebsd_layout_included(inp.repo)
+        files[f"kernel/sys/{FREEBSD_LAYOUT}"] = gen_freebsd_layout(fb)
     for header, structs in headers.items():
         files[layout_path(header)] = gen_layout(header, structs)
     return files
@@ -905,9 +1033,37 @@ def check_facts(inp):
     for r in inp.records:
         check_syscall_fact(r, inp.orbdata, inp.lock)
     for st in inp.structs:
-        facts = st["fact"] if isinstance(st["fact"], list) else [st["fact"]]
-        for fact in facts:
-            check_struct_fact(st, fact, inp.orbdata, inp.lock)
+        for fact in facts_of(st):
+            if fact.startswith("orbsdk@"):
+                check_orbsdk_fact(f"struct {st['name']}: size", fact, st["size"],
+                                  orbsdk_reader(inp), inp.orbsdk_lock,
+                                  orbsdk_name(st, None))
+            else:
+                check_struct_fact(st, fact, inp.orbdata, inp.lock)
+        for f in st.get("field", []):
+            for fact in facts_of(f):
+                if fact.startswith("orbsdk@"):
+                    check_orbsdk_fact(f"struct {st['name']}.{f['name']}: offset", fact,
+                                      f["offset"], orbsdk_reader(inp), inp.orbsdk_lock,
+                                      orbsdk_name(st, f))
+                else:
+                    check_field_fact(st, f, fact, inp.orbdata, inp.lock)
+
+
+def orbsdk_name(st, field):
+    """The orbsdk constant a struct's size (field None) or a field's offset must come from:
+    <orbsdk_prefix>SIZE, <orbsdk_prefix><FIELD>, or the field's explicit orbsdk_name."""
+    if field is not None and "orbsdk_name" in field:
+        return field["orbsdk_name"]
+    if "orbsdk_prefix" not in st:
+        raise ContractError("contract", f"struct {st['name']}: an orbsdk fact needs orbsdk_prefix")
+    return st["orbsdk_prefix"] + ("SIZE" if field is None else field["name"].upper())
+
+
+def orbsdk_reader(inp):
+    if inp.orbsdk is None:
+        raise ContractError("source", "an orbsdk fact, but no orbsdk reader")
+    return inp.orbsdk
 
 
 def check_freebsd_tree(repo):
@@ -997,8 +1153,9 @@ def cmd_check(inp):
         attempt(check_sysent, inp.repo, master)
     for e in errors:
         print(f"contracts: {e}", file=sys.stderr)
+    sdk = f", orbsdk {inp.orbsdk_lock[:12]}" if inp.orbsdk_lock else ""
     print(f"contracts: {len(inp.records)} syscalls, {len(inp.structs)} structs, orbdata "
-          f"{inp.lock[:12]}, FreeBSD {inp.freebsd.commit[:12]}: "
+          f"{inp.lock[:12]}{sdk}, FreeBSD {inp.freebsd.commit[:12]}: "
           f"{'FAIL' if errors else 'ok'}")
     return 1 if errors else 0
 
@@ -1084,7 +1241,26 @@ def report(inp, libraries):
         got = pending.get(kind, [])
         summary.append(f"- freebsd records over a {kind} entry, not live yet: {len(got)} "
                        f"({fmt_nrs(got)})")
+    summary += struct_summary(inp.structs)
     return "\n".join(summary + [""] + rows) + "\n"
+
+
+def struct_summary(structs):
+    """Struct fields by what their offsets rest on: an orbsdk console measurement, an orbdata
+    accessor record (access-named: the access is measured, the field is its accessor's name),
+    or no measured fact (only read:, or no fact of its own: the struct's facts bound its size,
+    not its offsets)."""
+    fields = orbsdk = named = read_only = 0
+    for st in structs:
+        for f in st.get("field", []):
+            fields += 1
+            own = facts_of(f)
+            orbsdk += any(x.startswith("orbsdk@") for x in own)
+            named += any(x.startswith("orbdata@") for x in own)
+            read_only += all(x.startswith("read:") for x in own)
+    return [f"- structs: {len(structs)} ({sum(st.get('defined_by') == 'freebsd' for st in structs)}"
+            f" FreeBSD's); fields: {fields}; with an orbsdk fact: {orbsdk}; access-named "
+            f"(orbdata accessor): {named}; no measured offset (read: or none): {read_only}"]
 
 
 def fmt_nrs(nrs):
@@ -1113,6 +1289,8 @@ def main(argv=None):
     finally:
         inp.orbdata.close()
         inp.freebsd.close()
+        if inp.orbsdk is not None:
+            inp.orbsdk.close()
 
 
 if __name__ == "__main__":

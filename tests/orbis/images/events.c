@@ -117,7 +117,24 @@ int main(void)
     set(&k, 8, F_USER, 0, NOTE_TRIGGER, 0, 0x5678);
     r |= change(kq, &k, &f);
     check(!f && r == 0, "trigger both with udata (sceKernelTriggerUserEvent)");
-    r = wait(kq, e, 4, 0, &f);
+    /* Layout (op-5xv.3): the two events go into a buffer filled with 0xA5,
+     * room for five; the console wrote the second at 32 and nothing past 64
+     * (orbsdk abi/orbis_abi.h, kevent). */
+    {
+        u64 raw[20];
+        unsigned char *b = (unsigned char *)raw;
+        int j, clean = 1;
+        for (j = 0; j < (int)sizeof(raw); j++)
+            b[j] = 0xa5;
+        r = wait(kq, (struct kev *)raw, 5, 0, &f);
+        for (j = 64; j < (int)sizeof(raw); j++)
+            clean &= b[j] == 0xa5;
+        e[0] = ((struct kev *)raw)[0];
+        e[1] = *(struct kev *)(b + 32);
+        check(!f && r == 2 && clean && e[0].filter == F_USER && e[1].filter == F_USER &&
+                  e[0].ident + e[1].ident == 15,
+              "363 kevent: two events in a 160-byte buffer, the second at offset 32, nothing written from 64 on");
+    }
     check(!f && r == 2 && e[0].filter == F_USER && e[1].filter == F_USER &&
               ((e[0].ident == 7 && e[0].udata == 0x1234) || (e[1].ident == 7 && e[1].udata == 0x1234)) &&
               ((e[0].ident == 8 && e[0].udata == 0x5678) || (e[1].ident == 8 && e[1].udata == 0x5678)),

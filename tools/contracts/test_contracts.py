@@ -16,6 +16,7 @@ import unittest
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import contracts as C  # noqa: E402
+import facts as F  # noqa: E402
 
 LOCK = "f35563c2bf5ff4bf8baf0e474a01c445674bab7f"
 KJ = "measured/ps4/libkernel/kernel.json"
@@ -27,6 +28,7 @@ NID1 = "oneNIDaaaaa"  # 11 characters, as a NID
 NID2 = "twoNIDaaaaa"
 NID0 = "emptyNIDaaa"
 SNID = "structNIDaa"
+MNID = "memsetNIDaa"
 
 
 def orbdata():
@@ -54,8 +56,14 @@ def orbdata():
                                        "access_extent": {"bytes": 8},
                                        "accesses": [{"offset": 0, "width": 8}]},
     }}
+    structs["structures"][f"libkernel:{MNID}:arg0"] = {
+        "from": {"arg": 0, "function_nid": MNID}, "access_extent": {"bytes": 64},
+        "accesses": [{"offset": 0, "width": 32, "zero": True},
+                     {"offset": 32, "width": 32, "zero": True}]}
+    names = {"names": {SNID: "sceStructAccessor", MNID: "sceMemsetFunction"}}
     return C.DictReader({KJ: json.dumps(kernel).encode(), CORE: json.dumps(core).encode(),
-                         STRUCTS: json.dumps(structs).encode()}, LOCK)
+                         STRUCTS: json.dumps(structs).encode(),
+                         F.KNOWN_NAMES: json.dumps(names).encode()}, LOCK)
 
 
 def fact(sel, path=KJ, commit=LOCK[:12]):
@@ -277,6 +285,360 @@ struct s { uint64_t size; char name[256]; uint32_t handle; uint32_t pad;
         r = self.compile(dict(self.ST, size=0x138))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("s: size", r.stderr)
+
+
+FREEBSD_SYS = os.path.join(os.environ.get("FREEBSD_SRC", os.path.expanduser(
+    "~/src/orbkit-dev/freebsd-src")), "sys")
+
+
+@unittest.skipUnless(os.path.isdir(FREEBSD_SYS), "no FreeBSD checkout")
+class RealLayouts(unittest.TestCase):
+    """The generated layout headers against the real definitions: the personality's headers in
+    kernel/sys and FreeBSD's own types, compiled as the kernel sees them (-D_KERNEL, FreeBSD's
+    sys/ and machine/ headers). Positive: the committed headers compile. Negative: one number
+    changed in the contract fails to compile, and the message names the fact."""
+
+    def setUp(self):
+        self.cc = clang()
+        if self.cc is None:
+            self.skipTest("no clang")
+        self.inp = C.Inputs(C.REPO, orbdata(), None, LOCK)
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        os.symlink(os.path.join(FREEBSD_SYS, "amd64", "include"), os.path.join(self.tmp, "machine"))
+        os.symlink(os.path.join(FREEBSD_SYS, "x86", "include"), os.path.join(self.tmp, "x86"))
+
+    def compile(self, text, overlay=None):
+        over = os.path.join(self.tmp, "over")
+        if overlay:
+            for rel, body in overlay.items():
+                os.makedirs(os.path.dirname(os.path.join(over, rel)), exist_ok=True)
+                with open(os.path.join(over, rel), "w") as f:
+                    f.write(body)
+        src = os.path.join(self.tmp, "t.c")
+        with open(src, "w") as f:
+            f.write(text)
+        return subprocess.run([self.cc, "-target", "x86_64-unknown-freebsd15", "-ffreestanding",
+                               "-fsyntax-only", "-std=gnu11", "-nostdinc", "-D_KERNEL",
+                               "-I", over, "-I", self.tmp, "-I", FREEBSD_SYS,
+                               "-I", os.path.join(C.REPO, "kernel", "sys"), src],
+                              capture_output=True, text=True)
+
+    def structs(self, by):
+        return [st for st in self.inp.structs if st.get("defined_by", "personality") == by]
+
+    PERSONALITY = ("#include <sys/param.h>\n#include <compat/sce/sce_dynlib.h>\n"
+                   "#include <compat/sce/sce_event.h>\n")
+
+    def test_committed_headers_compile(self):
+        r = self.compile(self.PERSONALITY)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.compile(f"#include <{C.FREEBSD_LAYOUT}>\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_wrong_personality_layout_fails(self):
+        st = next(x for x in self.structs("personality") if x["name"] == "sce_kevent")
+        bad = dict(st, field=[dict(f, offset=0xa) if f["name"] == "filter" else f
+                              for f in st["field"]])
+        r = self.compile(self.PERSONALITY, {"compat/sce/sce_event_layout.h":
+                                            C.gen_layout(st["header"], [bad])})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("sce_kevent.filter: offset 0xa (orbsdk@", r.stderr)
+        st = next(x for x in self.structs("personality") if x["name"] == "sce_module_info_ex")
+        r = self.compile(self.PERSONALITY, {"compat/sce/sce_dynlib_layout.h": C.gen_layout(
+            st["header"], [dict(st, size=0x1b0), *[x for x in self.structs("personality")
+                                                   if x["name"] == "sce_module_segment"]])})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("sce_module_info_ex: size 0x1b0 (orbdata@", r.stderr)
+
+    def test_wrong_freebsd_layout_fails(self):
+        fb = self.structs("freebsd")
+        for name, change, want in (("freebsd11_kevent", dict(size=0x40), "freebsd11_kevent: size 0x40"),
+                                   ("timespec", None, "timespec.tv_nsec: offset 0x4"),
+                                   ("bintime", None, "bintime.frac: size 0x4")):
+            bad = []
+            for st in fb:
+                if st["name"] == name and change:
+                    st = dict(st, **change)
+                elif st["name"] == name == "timespec":
+                    st = dict(st, field=[dict(f, offset=4) if f["name"] == "tv_nsec" else f
+                                         for f in st["field"]])
+                elif st["name"] == name == "bintime":
+                    st = dict(st, field=[dict(f, size=4) if f["name"] == "frac" else f
+                                         for f in st["field"]])
+                bad.append(st)
+            r = self.compile(f"#include <{C.FREEBSD_LAYOUT}>\n",
+                             {C.FREEBSD_LAYOUT: C.gen_freebsd_layout(bad)})
+            self.assertNotEqual(r.returncode, 0, name)
+            self.assertIn(want, r.stderr)
+
+
+SDK_LOCK = "aab618d819231da9a916c70bcc7f1a5c5400db9f"
+SDK_H = """/* ------------------------------------------------------------------ [KERNEL] struct stat
+ * text with [HEADER] in it and = signs */
+enum {
+  ORBIS_ABI_STAT_MODE = 0x08, /* uint16 */
+  ORBIS_ABI_STAT_SIZE = 72
+};
+/* ------------------------------------------------------------------ [KERNEL] struct dirent */
+enum { ORBIS_ABI_DIRENT_NAME = 8 };
+/* ------------------------------------------------------------------ [SONY] memory */
+enum { ORBIS_ABI_DIRECT_ALIGN = 0x200000 };
+/* ------------------------------------------------------------------ [KERNEL] structs libkernel writes */
+enum {
+  ORBIS_ABI_KEVENT_SIZE = 32, /* FreeBSD 11; 12 grew it to 64 */
+  ORBIS_ABI_KEVENT_FILTER = 8,
+  ORBIS_ABI_EXPR = 2 * 8,
+  ORBIS_ABI_TWICE = 1,
+  ORBIS_ABI_TWICE = 1
+};
+/* enum { ORBIS_ABI_COMMENTED = 1 }; */
+"""
+
+
+def sdk_fact(name, commit=SDK_LOCK[:12]):
+    return f"orbsdk@{commit}:abi/orbis_abi.h#{name}"
+
+
+class Orbsdk(unittest.TestCase):
+    def setUp(self):
+        self.r = C.DictReader({"abi/orbis_abi.h": SDK_H.encode()}, SDK_LOCK, "orbsdk")
+
+    def value(self, name, **kw):
+        return C.orbsdk_constant(sdk_fact(name, **kw), self.r, SDK_LOCK)
+
+    def test_kernel_constants(self):
+        self.assertEqual(self.value("ORBIS_ABI_STAT_MODE"), 8)
+        self.assertEqual(self.value("ORBIS_ABI_KEVENT_FILTER"), 8)
+        C.check_orbsdk_fact("s", sdk_fact("ORBIS_ABI_KEVENT_SIZE"), 32, self.r, SDK_LOCK,
+                            "ORBIS_ABI_KEVENT_SIZE")
+        with self.assertRaises(C.ContractError) as e:
+            C.check_orbsdk_fact("s", sdk_fact("ORBIS_ABI_KEVENT_SIZE"), 64, self.r, SDK_LOCK,
+                                "ORBIS_ABI_KEVENT_SIZE")
+        self.assertIn("says 0x20, the contract 0x40", str(e.exception))
+
+    def test_meaning_not_value(self):
+        """Measured by the reviewer: a constant with the right value but another meaning."""
+        h = SDK_H + ("/* ------------------------------------------------------------------ "
+                     "[KERNEL] more\n */\nenum { ORBIS_ABI_DATA_ST_DEV = 0, "
+                     "ORBIS_ABI_TIMESPEC_SIZE = 16 };\n")
+        r = C.DictReader({"abi/orbis_abi.h": h.encode()}, SDK_LOCK, "orbsdk")
+        self.assertEqual(C.orbsdk_constant(sdk_fact("ORBIS_ABI_DATA_ST_DEV"), r, SDK_LOCK), 0)
+        seg = {"name": "sce_module_segment", "size": 16, "orbsdk_prefix": "ORBIS_ABI_SEGMENT_"}
+        addr = {"name": "addr", "offset": 0, "size": 8}
+        for what, fct, want, name in (
+                ("offset", "ORBIS_ABI_DATA_ST_DEV", 0, C.orbsdk_name(seg, addr)),
+                ("size", "ORBIS_ABI_TIMESPEC_SIZE", 16, C.orbsdk_name(seg, None))):
+            with self.assertRaises(C.ContractError, msg=fct) as e:
+                C.check_orbsdk_fact(what, sdk_fact(fct), want, r, SDK_LOCK, name)
+            self.assertIn(f"but this number's constant is {name}", str(e.exception))
+        self.assertEqual(C.orbsdk_name(seg, addr), "ORBIS_ABI_SEGMENT_ADDR")
+        self.assertEqual(C.orbsdk_name(seg, dict(addr, orbsdk_name="ORBIS_ABI_X")), "ORBIS_ABI_X")
+        with self.assertRaises(C.ContractError):
+            C.orbsdk_name({"name": "t"}, None)
+        with self.assertRaises(C.ContractError) as e:
+            C.orbsdk_constant("orbsdk@aab618d81923:abi/other.h#ORBIS_ABI_KEVENT_SIZE", self.r,
+                              SDK_LOCK)
+        self.assertIn("from abi/orbis_abi.h only", str(e.exception))
+
+    def test_dirent_prefix_refused_under_any_title(self):
+        h = ("/* ------------------------------------------------------------------ [KERNEL] "
+             "renamed\n */\nenum { ORBIS_ABI_DIRENT_SIZE = 264 };\n")
+        r = C.DictReader({"abi/orbis_abi.h": h.encode()}, SDK_LOCK, "orbsdk")
+        with self.assertRaises(C.ContractError) as e:
+            C.orbsdk_constant(sdk_fact("ORBIS_ABI_DIRENT_SIZE"), r, SDK_LOCK)
+        self.assertIn("ORBIS_ABI_DIRENT_* is refused", str(e.exception))
+
+    def test_section_headers_only_real(self):
+        hdr = "/* ------------------------------------------------------------------ [{}] {}\n */\n"
+        E = C.source.enum_constants
+        self.assertEqual(E(hdr.format("HEADER", "x") + 'const char *s =\n"/* -------------------'
+                           '------------------------------------------------- [KERNEL] fake";\n'
+                           "enum { A = 4 };\n")["A"], (4, "HEADER", "x"))
+        self.assertEqual(E(hdr.format("HEADER", "x") + "/* prose\n/* ---------------------------"
+                           "--------------------------------------- [KERNEL] fake\n */\n"
+                           "enum { B = 4 };\n")["B"], (4, "HEADER", "x"))
+        self.assertEqual(E(hdr.format("HEADER", "x") + " " + hdr.format("KERNEL", "indented") +
+                           "enum { I = 4 };\n")["I"], (4, "HEADER", "x"))
+        got = E("#if 0\n" + hdr.format("KERNEL", "x") + "enum { C0 = 4 };\n#endif\n"
+                + "#ifdef X\nenum { C1 = 4 };\n#endif\n")
+        self.assertNotIn("C0", got)
+        self.assertNotIn("C1", got)
+        guarded = ("#ifndef G_H\n#define G_H\n#if 0\nenum { C2 = 1 };\n#endif\n"
+                   + hdr.format("KERNEL", "in guard") + "enum { D = 8 };\n#endif\n")
+        got = E(guarded)
+        self.assertEqual(got["D"], (8, "KERNEL", "in guard"))
+        self.assertNotIn("C2", got)
+
+    def test_refused(self):
+        for name, what in (("ORBIS_ABI_DIRENT_NAME", "is refused"),
+                           ("ORBIS_ABI_DIRECT_ALIGN", "[SONY]"),
+                           ("ORBIS_ABI_EXPR", "not one C integer"),
+                           ("ORBIS_ABI_TWICE", "not one C integer"),
+                           ("ORBIS_ABI_COMMENTED", "no enumerator"),
+                           ("ORBIS_ABI_NOSUCH", "no enumerator")):
+            with self.assertRaises(C.ContractError, msg=name) as e:
+                self.value(name)
+            self.assertIn(what, str(e.exception))
+        with self.assertRaises(C.ContractError) as e:
+            self.value("ORBIS_ABI_STAT_MODE", commit="0123456789ab")
+        self.assertIn("is not the lock", str(e.exception))
+
+    def test_fact_form(self):
+        self.assertEqual(C.parse_fact(sdk_fact("X_1"))[0], "orbsdk")
+        for bad in ("orbsdk@aab618d:abi/orbis_abi.h#1X", "orbsdk@aab618d:abi/x.h",
+                    'read:a"b@1#0x1', "read:a\\b@1#0x1"):
+            with self.assertRaises(C.ContractError, msg=bad):
+                C.parse_fact(bad)
+        with self.assertRaises(C.ContractError):
+            C.check_syscall_fact({"nr": 1, "fact": sdk_fact("X")}, orbdata(), LOCK)
+
+    def test_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "contracts"))
+            with self.assertRaises(C.ContractError) as e:
+                C.read_lock(d, "orbsdk")
+            self.assertIn("orbsdk.lock", str(e.exception))
+            for text in ('orbsdk = "aab618d"\n', 'orbdata = "' + SDK_LOCK + '"\n'):
+                with open(os.path.join(d, "contracts", "orbsdk.lock"), "w") as f:
+                    f.write(text)
+                with self.assertRaises(C.ContractError, msg=text):
+                    C.read_lock(d, "orbsdk")
+            with open(os.path.join(d, "contracts", "orbsdk.lock"), "w") as f:
+                f.write(f'orbsdk = "{SDK_LOCK}"\n')
+            self.assertEqual(C.read_lock(d, "orbsdk"), SDK_LOCK)
+
+    def test_no_checkout_fails_closed(self):
+        old = os.environ.get("ORBSDK")
+        os.environ["ORBSDK"] = os.path.join(tempfile.gettempdir(), "no-such-orbsdk")
+        try:
+            with self.assertRaises(C.ContractError) as e:
+                C.open_inputs()
+            self.assertIn("no orbsdk checkout", str(e.exception))
+        except C.ContractError as e:  # pragma: no cover  (no orbdata or FreeBSD here)
+            self.skipTest(str(e))
+        finally:
+            if old is None:
+                del os.environ["ORBSDK"]
+            else:
+                os.environ["ORBSDK"] = old
+
+
+class FieldFacts(unittest.TestCase):
+    """D2: an orbdata accessor record is a field's fact only with an access at exactly its
+    offset and width."""
+    ST = {"name": "s", "size": 16, "header": "compat/x/x.h", "fact": "read:x@1#0x1"}
+
+    def test_access_at_offset_and_width(self):
+        r = orbdata()
+        f = fact(f"structures.libkernel:{SNID}:arg2", STRUCTS)
+        acc = "sceStructAccessor"
+        C.check_field_fact(self.ST, {"name": "b", "offset": 8, "size": 8, "accessor": acc}, f, r,
+                           LOCK)
+        for field in ({"name": "b", "offset": 8, "size": 4, "accessor": acc},
+                      {"name": "b", "offset": 4, "size": 8, "accessor": acc}):
+            with self.assertRaises(C.ContractError, msg=field) as e:
+                C.check_field_fact(self.ST, field, f, r, LOCK)
+            self.assertIn("has no access", str(e.exception))
+        with self.assertRaises(C.ContractError):  # the struct rules still hold: extent 16 > 8
+            C.check_field_fact(dict(self.ST, size=8), {"name": "a", "offset": 0, "size": 8,
+                                                       "accessor": acc}, f, r, LOCK)
+        C.check_field_fact(self.ST, {"name": "a", "offset": 0, "size": 8}, "read:x@1#0x1", r, LOCK)
+
+    def test_accessor_is_named(self):
+        """Measured by the reviewer: the GetEventId record passed for sce_module_segment.addr,
+        which no accessor of that name reads."""
+        r = orbdata()
+        f = fact(f"structures.libkernel:{SNID}:arg2", STRUCTS)
+        for field, what in (({"name": "addr", "offset": 0, "size": 8}, "needs `accessor`"),
+                            ({"name": "addr", "offset": 0, "size": 8,
+                              "accessor": "sceKernelGetModuleSegmentAddr"},
+                             "is the record of sceStructAccessor")):
+            with self.assertRaises(C.ContractError, msg=field) as e:
+                C.check_field_fact(self.ST, field, f, r, LOCK)
+            self.assertIn(what, str(e.exception))
+
+    def test_memset_is_no_field_fact(self):
+        """Measured by the reviewer: the zero-fill record passed for any 32-byte field at a
+        multiple of 0x20; it bounds a size, it locates no field."""
+        r = orbdata()
+        f = fact(f"structures.libkernel:{MNID}:arg0", STRUCTS)
+        st = dict(self.ST, size=64)
+        C.check_struct_fact(st, f, r, LOCK)
+        with self.assertRaises(C.ContractError) as e:
+            C.check_field_fact(st, {"name": "x", "offset": 0x20, "size": 32,
+                                    "accessor": "sceMemsetFunction"}, f, r, LOCK)
+        self.assertIn("zero-fill", str(e.exception))
+
+    def test_struct_schema(self):
+        base = dict(self.ST, field=[{"name": "a", "offset": 0, "size": 8,
+                                     "fact": sdk_fact("ORBIS_ABI_KEVENT_IDENT")}])
+        C.check_structs([base, dict(self.ST, name="t", defined_by="freebsd", header="sys/event.h",
+                                    requires_define="_WANT_X")])
+        for bad in (dict(base, defined_by="kernel"),
+                    dict(base, requires_define="_WANT_X"),
+                    dict(base, name="t", defined_by="freebsd", header="compat/x/x.h"),
+                    dict(base, name="t", defined_by="freebsd", header="sys/e.h",
+                         requires_define="a b"),
+                    dict(base, field=[{"name": "a", "offset": 0, "size": 8, "fact": 3}]),
+                    dict(base, field=[{"name": "a", "offset": 0, "size": 8, "fact": "x"}]),
+                    dict(base, field=[{"name": "a", "offset": 0, "size": 8, "note": "x"}])):
+            with self.assertRaises(C.ContractError, msg=bad):
+                C.check_structs([bad])
+
+    def test_freebsd_types(self):
+        fb = C.DictReader({"sys/sys/event.h": b"struct freebsd11_kevent {\n};\n"}, "x", "FreeBSD")
+        st = dict(self.ST, name="freebsd11_kevent", defined_by="freebsd", header="sys/event.h")
+        C.check_freebsd_types([st], fb)
+        for bad in (dict(st, name="kevent"), dict(st, header="sys/nosuch.h")):
+            with self.assertRaises(C.ContractError, msg=bad):
+                C.check_freebsd_types([bad], fb)
+
+    def test_freebsd_layout_included_first(self):
+        want = f"#include <{C.FREEBSD_LAYOUT}>\n"
+        mk = ".PATH:\t${.CURDIR}/../../compat/orbis\nSRCS=\torbis_sysvec.c a.c\n"
+        with tempfile.TemporaryDirectory() as d:
+            k = Kernel()
+            k.module_tree(d, {"compat/orbis/orbis_sysvec.c": "/* c */\n\n" + want +
+                              "#include <sys/param.h>\n", "compat/orbis/a.c": ""}, mk)
+            C.check_freebsd_layout_included(d)
+            for text in ("#include <sys/param.h>\n" + want,       # not first
+                         "/* " + want + " */\n",                    # in a comment
+                         "#if 0\n" + want + "#endif\n",             # under #if 0 (reviewer 3a)
+                         "#define _KERNEL_X 1\nstruct kevent;\n" + want,  # code first (3b)
+                         ""):
+                k.module_tree(d, {"compat/orbis/orbis_sysvec.c": text, "compat/orbis/a.c": want},
+                              mk)
+                with self.assertRaises(C.ContractError, msg=text):
+                    C.check_freebsd_layout_included(d)
+            # In another source only, or orbis_sysvec.c not in SRCS: refused.
+            k.module_tree(d, {"compat/orbis/orbis_sysvec.c": want, "compat/orbis/a.c": ""},
+                          ".PATH:\t${.CURDIR}/../../compat/orbis\nSRCS=\ta.c\n")
+            with self.assertRaises(C.ContractError):
+                C.check_freebsd_layout_included(d)
+
+    def test_messages_name_facts(self):
+        st = dict(self.ST, field=[{"name": "a", "offset": 0, "size": 8, "fact": [
+            sdk_fact("ORBIS_ABI_A"), "read:y@2#0x2"]}, {"name": "b", "offset": 8, "size": 8}])
+        text = C.gen_layout("compat/x/x.h", [st])
+        self.assertIn('"s: size 0x10 (read:x@1#0x1)"', text)
+        self.assertIn(f'"s.a: offset 0x0 ({sdk_fact("ORBIS_ABI_A")}; read:y@2#0x2)"', text)
+        self.assertIn('"s.b: offset 0x8 (read:x@1#0x1)"', text)
+        fbh = C.gen_freebsd_layout([dict(st, defined_by="freebsd", header="sys/event.h",
+                                         requires_define="_WANT_X")])
+        self.assertLess(fbh.index("#define\t_WANT_X"), fbh.index("#include <sys/param.h>"))
+        self.assertLess(fbh.index("#include <sys/param.h>"), fbh.index("#include <sys/event.h>"))
+
+    def test_summary(self):
+        sts = [dict(self.ST, field=[{"name": "a", "offset": 0, "size": 8},
+                                    {"name": "b", "offset": 8, "size": 8,
+                                     "fact": [sdk_fact("X"), fact("structures.libkernel:x:arg0",
+                                                                  STRUCTS)]}]),
+               dict(self.ST, name="t", defined_by="freebsd",
+                    field=[{"name": "c", "offset": 0, "size": 8, "fact": "read:z@1#0x1"}])]
+        self.assertEqual(C.struct_summary(sts), [
+            "- structs: 2 (1 FreeBSD's); fields: 3; with an orbsdk fact: 1; access-named "
+            "(orbdata accessor): 1; no measured offset (read: or none): 2"])
 
 
 class Master(unittest.TestCase):
@@ -672,7 +1034,7 @@ class Round3(unittest.TestCase):
     def test_1_keys_and_integers(self):
         self.refused(lambda: C.check_structs([dict(self.BASE, algin=4)]), "unknown key algin")
         self.refused(lambda: C.check_structs([dict(self.BASE, field=[
-            dict(name="a", offset=0, size=4, ofset=8)])]), "exactly name, offset and size")
+            dict(name="a", offset=0, size=4, ofset=8)])]), "may have fact, orbsdk_name and accessor")
         for bad in (dict(size=True), dict(size=0), dict(align=False), dict(align=0)):
             self.refused(lambda: C.check_structs([dict(self.BASE, **bad)]), "positive integers")
         for f in (dict(name="a", offset=True, size=4), dict(name="a", offset=-1, size=4),
@@ -796,7 +1158,14 @@ class Repo(unittest.TestCase):
             capture_output=True).stdout
         if not fb_text:
             self.skipTest("no FreeBSD checkout")
-        inp.freebsd = C.DictReader({"sys/kern/syscalls.master": fb_text}, "x", "FreeBSD")
+        files = {"sys/kern/syscalls.master": fb_text}
+        for st in inp.structs:
+            if st.get("defined_by") == "freebsd":
+                files[f"sys/{st['header']}"] = subprocess.run(
+                    ["git", "-C", os.path.dirname(FREEBSD_SYS), "show",
+                     f"{C.read_freebsd_pin(C.REPO)}:sys/{st['header']}"],
+                    capture_output=True, check=True).stdout
+        inp.freebsd = C.DictReader(files, "x", "FreeBSD")
         files = C.generate(inp)
         for path, text in files.items():
             with open(os.path.join(C.REPO, path)) as f:

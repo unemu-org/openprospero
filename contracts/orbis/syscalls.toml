@@ -1219,7 +1219,7 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.fou
 class = "adapter"   # 32-byte FreeBSD 11 kevent; Sony filters -13 -14 -20 -23 to our filter in the EVFILT_SENDFILE slot, -15 to EVFILT_TIMER in ns; errno also in fflags (ASSUMED); docs/research/s03-equeue.md
 proto = "int orbis_kevent(int fd, _In_ const void *changelist, int nchanges, _Out_ void *eventlist, int nevents, _In_opt_ const struct timespec *timeout);"
 status = "partial"  # gc/dce do not raise events yet (debug.sce_event_post stands in); -20/-23 never raised
-test = "tests/orbis/images/events.c"
+test = "tests/orbis/images/events.c#363 kevent: two events in a 160-byte buffer, the second at offset 32, nothing written from 64 on"
 
 [[syscall]]
 nr = 378
@@ -2173,7 +2173,7 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.fou
 class = "sony"
 proto = "int dynlib_get_info_ex(int handle, int flags, _Out_ void *info);"
 status = "partial"   # flags 1/2 not distinguished; eh_frame and reserved fields not filled
-test = "tests/orbis/dynlib/main.c"
+test = "tests/orbis/dynlib/main.c#608 writes its 0x1a8-byte result and nothing from 0x1a8 on"
 
 [[syscall]]
 nr = 609
