@@ -876,8 +876,12 @@ status = "missing"
 nr = 232
 name = "clock_gettime"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1090]"   # stub @0x1090 (export lLMT9vJAck0)
-class = "adapter"
-status = "missing"
+class = "adapter"   # Sony clock ids (op-5xv.7, docs/research/m1-clocks.md; sce_clock.c)
+overrides_freebsd = true
+override_reason = "adapter over FreeBSD's clock_gettime: Sony clock ids 15 (process time), 16-19 EIO, and the PS4's resolutions (op-5xv.7)"
+proto = "int orbis_clock_gettime(clockid_t clock_id, _Out_ _Contains_long_timet_ struct timespec *tp);"
+status = "partial"
+test = "tests/orbis/images/clocks.c#232 clock_gettime: id 15 is the time since the process started (ASSUMED start event: fork)"
 
 [[syscall]]
 nr = 233
@@ -890,8 +894,12 @@ status = "missing"
 nr = 234
 name = "clock_getres"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x10d0]"   # stub @0x10d0 (export smIj7eqzZE8)
-class = "adapter"
-status = "missing"
+class = "adapter"   # Sony clock ids (op-5xv.7, docs/research/m1-clocks.md; sce_clock.c)
+overrides_freebsd = true
+override_reason = "adapter over FreeBSD's clock_getres: Sony clock ids 15 (process time), 16-19 EIO, and the PS4's resolutions (op-5xv.7)"
+proto = "int orbis_clock_getres(clockid_t clock_id, _Out_ _Contains_long_timet_ struct timespec *tp);"
+status = "partial"
+test = "tests/orbis/images/clocks.c#234 clock_getres: the PS4's resolutions (81 ns, 1 ms, 1 s, 1000 ns) and EINVAL for 15-20"
 
 [[syscall]]
 nr = 235

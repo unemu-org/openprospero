@@ -1,0 +1,37 @@
+<118>run.begin m1_clocks
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.clocks getres id 0 rc 0 failed 0 sec 0 nsec 81
+<118>sce.clocks getres id 1 rc 0 failed 0 sec 0 nsec 1000000
+<118>sce.clocks getres id 2 rc 0 failed 0 sec 0 nsec 1000000
+<118>sce.clocks getres id 3 rc 22 failed 1 sec -1 nsec -1
+<118>sce.clocks getres id 4 rc 0 failed 0 sec 0 nsec 81
+<118>sce.clocks getres id 5 rc 0 failed 0 sec 0 nsec 81
+<118>sce.clocks getres id 6 rc 22 failed 1 sec -1 nsec -1
+<118>sce.clocks getres id 7 rc 0 failed 0 sec 0 nsec 81
+<118>sce.clocks getres id 8 rc 0 failed 0 sec 0 nsec 81
+<118>sce.clocks getres id 9 rc 0 failed 0 sec 0 nsec 81
+<118>sce.clocks getres id 10 rc 0 failed 0 sec 0 nsec 81
+<118>sce.clocks getres id 11 rc 0 failed 0 sec 0 nsec 81
+<118>sce.clocks getres id 12 rc 0 failed 0 sec 0 nsec 81
+<118>sce.clocks round 0 failed 0000 id4 3289.188803986 id15 2538.240953059 id20 3291.801940000 id4 3289.188809929
+<118>sce.clocks round 1 failed 0000 id4 3289.199991854 id15 2538.252141007 id20 3291.813110000 id4 3289.199997476
+<118>sce.clocks round 2 failed 0000 id4 3289.214950748 id15 2538.267099660 id20 3291.828063000 id4 3289.214956049
+<118>sce.clocks gettime id 16 rc 5 failed 1 sec -1 nsec -1
+<118>sce.clocks gettime id 17 rc 5 failed 1 sec -1 nsec -1
+<118>sce.clocks gettime id 18 rc 5 failed 1 sec -1 nsec -1
+<118>sce.clocks gettime id 19 rc 5 failed 1 sec -1 nsec -1
+<118>sce.clocks gettime id 21 rc 22 failed 1 sec -1 nsec -1
+<118>sce.clocks gettime id 22 rc 22 failed 1 sec -1 nsec -1
+<118>sce.clocks gettime id 23 rc 22 failed 1 sec -1 nsec -1
+<118>sce.clocks gettime id 24 rc 22 failed 1 sec -1 nsec -1
+<118>sce.clocks gettime id -2 rc 22 failed 1 sec -1 nsec -1
+<118>sce.clocks ktimer_create id 0 sigevent NULL rc 0 failed 0 timer 3
+<118>sce.clocks ktimer_delete 3 rc 0 failed 0
+<118>sce.clocks ktimer_create id 4 sigevent NULL rc 0 failed 0 timer 3
+<118>sce.clocks ktimer_delete 3 rc 0 failed 0
+<118>sce.clocks ktimer_create id 13 sigevent NULL rc 22 failed 1 timer -1
+<118>sce.clocks ktimer_create id 15 sigevent NULL rc 22 failed 1 timer -1
+<118>sce.clocks ktimer_create id 16 sigevent NULL rc 22 failed 1 timer -1
+<118>sce.clocks ktimer_create id 20 sigevent NULL rc 22 failed 1 timer -1
+<118>run.end m1_clocks

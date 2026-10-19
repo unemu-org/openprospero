@@ -54,6 +54,14 @@ struct orbis_sysctl_args {
 	char new_l_[PADL_(const void *)]; const void * new; char new_r_[PADR_(const void *)];
 	char newlen_l_[PADL_(size_t)]; size_t newlen; char newlen_r_[PADR_(size_t)];
 };
+struct orbis_clock_gettime_args {
+	char clock_id_l_[PADL_(clockid_t)]; clockid_t clock_id; char clock_id_r_[PADR_(clockid_t)];
+	char tp_l_[PADL_(struct timespec *)]; struct timespec * tp; char tp_r_[PADR_(struct timespec *)];
+};
+struct orbis_clock_getres_args {
+	char clock_id_l_[PADL_(clockid_t)]; clockid_t clock_id; char clock_id_r_[PADR_(clockid_t)];
+	char tp_l_[PADL_(struct timespec *)]; struct timespec * tp; char tp_r_[PADR_(struct timespec *)];
+};
 struct orbis_kevent_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
 	char changelist_l_[PADL_(const void *)]; const void * changelist; char changelist_r_[PADR_(const void *)];
@@ -125,6 +133,8 @@ int	sys_orbis_munmap(struct thread *, struct orbis_munmap_args *);
 int	sys_orbis_mprotect(struct thread *, struct orbis_mprotect_args *);
 int	sys_orbis_sysarch(struct thread *, struct orbis_sysarch_args *);
 int	sys_orbis_sysctl(struct thread *, struct orbis_sysctl_args *);
+int	sys_orbis_clock_gettime(struct thread *, struct orbis_clock_gettime_args *);
+int	sys_orbis_clock_getres(struct thread *, struct orbis_clock_getres_args *);
 int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
 int	sys_dynlib_dlsym(struct thread *, struct dynlib_dlsym_args *);
@@ -142,6 +152,8 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_mprotect	AUE_MPROTECT
 #define	ORBIS_SYS_AUE_orbis_sysarch	AUE_SYSARCH
 #define	ORBIS_SYS_AUE_orbis_sysctl	AUE_SYSCTL
+#define	ORBIS_SYS_AUE_orbis_clock_gettime	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_clock_getres	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_kevent	AUE_KEVENT
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
 #define	ORBIS_SYS_AUE_dynlib_dlsym	AUE_NULL

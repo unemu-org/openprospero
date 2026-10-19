@@ -185,6 +185,7 @@ struct sce_proc {
 	size_t		static_tls_size;	/* bytes below tp, all static blocks */
 	size_t		static_tls_align;
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
+	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
 	u_int		refs;		/* the process's own, plus sce_proc_hold() */
 };
 

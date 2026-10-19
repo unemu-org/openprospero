@@ -363,7 +363,7 @@ def main():
         os.replace(exe, os.path.join(dest, os.path.basename(exe)))
 
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
-                 "parallel_orbis", "privileged"):
+                 "parallel_orbis", "privileged", "clocks"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))

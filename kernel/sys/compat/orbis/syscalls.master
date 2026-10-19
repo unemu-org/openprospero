@@ -73,7 +73,23 @@
 		    size_t newlen
 		);
 	}
-203-361	AUE_NULL	UNIMPL	nosys
+203-231	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1090]
+232	AUE_NULL	STD {
+		int orbis_clock_gettime(
+		    clockid_t clock_id,
+		    _Out_ _Contains_long_timet_ struct timespec *tp
+		);
+	}
+233	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x10d0]
+234	AUE_NULL	STD {
+		int orbis_clock_getres(
+		    clockid_t clock_id,
+		    _Out_ _Contains_long_timet_ struct timespec *tp
+		);
+	}
+235-361	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1390]
 362	AUE_KQUEUE	NOPROTO {
 		int kqueue(void);

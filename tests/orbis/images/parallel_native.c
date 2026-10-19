@@ -7,6 +7,7 @@
 #include "sce_test.h"
 
 #define NR_READ 3
+#define NR_CLOCK_GETTIME 232
 #define NR_NANOSLEEP 240
 #define NR_KLDLOAD 304
 #define NR_SIGACTION 416
@@ -18,6 +19,7 @@
 #define WEXITED 16
 #define ENOENT 2
 #define EBADF 9
+#define EIO 5
 /* kldload("") at the pin, recorded from the first run (docs/research/m1-parallel-abi.md). */
 #define KLDLOAD_EMPTY_ERRNO ENOENT
 
@@ -83,6 +85,17 @@ int main(long *ap)
 
     sc6(NR_SIGACTION, SIGSYS, (i64)&sa, 0, 0, 0, 0, &f);
     check(!f, "parallel: sigaction(SIGSYS, SIG_IGN)");
+    {
+        /* op-5xv.7: the Sony clock ids stay in the personality. A Sony process gets EIO for
+         * 16-19 (the PS4's answer); FreeBSD has no clock 18 (EINVAL) and 16 is its TAI clock
+         * (whatever FreeBSD answers for it here, never Sony's EIO). */
+        i64 t16[2], t18[2];
+        int f16, f18;
+        i64 r16 = sc6(NR_CLOCK_GETTIME, 16, (i64)t16, 0, 0, 0, 0, &f16);
+        i64 r18 = sc6(NR_CLOCK_GETTIME, 18, (i64)t18, 0, 0, 0, 0, &f18);
+        check(f18 && r18 == EINVAL && !(f16 && r16 == EIO),
+              "parallel: native clocks 16 and 18 are FreeBSD's, not Sony's EIO");
+    }
     for (round = 1;; round++) {
         blocked(round);
         r = sc6(NR_READ, 0, (i64)token, sizeof(token), 0, 0, 0, &f);

@@ -11,6 +11,8 @@
 #define	ORBIS_SYS_orbis_mprotect	74
 #define	ORBIS_SYS_orbis_sysarch	165
 #define	ORBIS_SYS_orbis_sysctl	202
+#define	ORBIS_SYS_orbis_clock_gettime	232
+#define	ORBIS_SYS_orbis_clock_getres	234
 #define	ORBIS_SYS_kqueue	362
 #define	ORBIS_SYS_orbis_kevent	363
 #define	ORBIS_SYS_orbis_mmap	477

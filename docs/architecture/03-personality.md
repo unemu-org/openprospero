@@ -40,9 +40,13 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   SIGSYS za nieznany numer (`SV_SIGSYS` wyłączone). Test: `tests/orbis/parallel.sh` w kroku `orbis`
   `tools/check.sh`. Fork, exec i wait z procesu Orbis oraz kopia tablicy dynlib przy `fork`
   (`EVENTHANDLER(process_fork)`, `rfork(RFMEM)` jako nazwany błąd) są w `op-s98.9`.
-- **Identyfikatory zegarów:** 232, 234, 235 to adaptery, bo Sony używa id ≥ 15 (np. `WaitEqueue`
-  mierzy czas zegarem 15), a w `stable/15` id 15 to `CLOCK_PROCESS_CPUTIME_ID`. Znaczenie id Sony
-  rozstrzyga eksperyment `s06_edge`.
+- **Identyfikatory zegarów (op-5xv.7, `docs/research/m1-clocks.md`, pomiar PS4 11.00
+  2026-10-19):** 232 i 234 to adaptery tylko dla procesów Sony. Id 0–2, 4, 5, 7–14 idą do FreeBSD
+  (ten sam rodzaj zegara co na konsoli). Id 15 to czas od startu procesu (uptime minus `p_start`;
+  zdarzenie startu, fork czy exec, ASSUMED), bo tak liczy go `sceKernelGetProcessTime`; w
+  `stable/15` 15 to `CLOCK_PROCESS_CPUTIME_ID`. Id 16–19 dają `EIO` jak na konsoli (woła je
+  libSceRtc), 3, 6, 20 i reszta `EINVAL`. `clock_getres` zwraca wartości konsoli (81 ns, 1 ms, 1 s,
+  1000 ns). Odrzucony id jest logowany raz na proces. Timery 235–239 i `sigevent`: `op-s98.12`.
 - **Polityka wywołań uprzywilejowanych (op-5xv.8, `docs/research/m1-privileged.md`):** 18 numerów
   ma w kontrakcie `withheld` i nie może stać się żywe: `kld*` (304–309, 337, 444), `mount`,
   `unmount`, `nmount` (21, 22, 378), `reboot` (55), `swapon` (85), `chroot` (61), `ktrace` (45),
