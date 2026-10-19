@@ -49,17 +49,54 @@
 
 MALLOC_DEFINE(M_SCE_DYNLIB, "sce_dynlib", "Sony dynamic linker");
 
+/* Bound both input reads and escaped output; never split an escape. */
+static void
+sce_dynlib_log_escape(char *dst, size_t size, const char *src, size_t limit)
+{
+	static const char hex[] = "0123456789abcdef";
+	size_t i, n;
+	unsigned char c;
+
+	for (i = n = 0; i < limit && src[i] != '\0'; i++) {
+		c = (unsigned char)src[i];
+		if (c < 0x20 || c == 0x7f) {
+			if (size - n <= 4)
+				break;
+			dst[n++] = '\\';
+			dst[n++] = 'x';
+			dst[n++] = hex[c >> 4];
+			dst[n++] = hex[c & 0xf];
+		} else {
+			if (size - n <= 1)
+				break;
+			dst[n++] = c;
+		}
+	}
+	dst[n] = '\0';
+}
+
+static struct mtx sce_refused_mtx;
+MTX_SYSINIT(sce_refused_mtx, &sce_refused_mtx, "sce dynlib refusal rate", MTX_DEF);
+
 /* Why an image was refused, for the log (rate-limited on its own). */
 void
 sce_dynlib_refused(struct thread *td, const char *path, const char *why)
 {
 	static struct timeval last;
 	static int curpps;
+	char comm[4 * MAXCOMLEN + 1], name[128], reason[128];
+	bool allowed;
 
-	if (!ppsratecheck(&last, &curpps, 50))
+	mtx_lock(&sce_refused_mtx);
+	allowed = ppsratecheck(&last, &curpps, 50);
+	mtx_unlock(&sce_refused_mtx);
+	if (!allowed)
 		return;
+	sce_dynlib_log_escape(comm, sizeof(comm), td->td_proc->p_comm, MAXCOMLEN);
+	sce_dynlib_log_escape(name, sizeof(name), path, sizeof(name) - 1);
+	sce_dynlib_log_escape(reason, sizeof(reason), why, sizeof(reason) - 1);
 	log(LOG_WARNING, "sce: pid %d (%s): dynlib: refused %s: %s\n",
-	    td->td_proc->p_pid, td->td_proc->p_comm, path, why);
+	    td->td_proc->p_pid, comm, name, reason);
 }
 
 /* Load address of a position-independent executable (assumed: the

@@ -63,21 +63,32 @@ int
 sce_image_read(struct thread *td, const struct sce_image *im, uint64_t off,
     void *buf, size_t len, enum uio_seg seg)
 {
-	int i;
+	const char *why = "short or invalid image read";
+	uint64_t physical;
+	int error, i;
 
+	physical = off;
 	if (!im->self)
-		return (sce_image_physical(td, im, off, buf, len, seg));
+		goto read;
 	for (i = 0; i < im->nranges; i++) {
 		if (off < im->ranges[i].off ||
 		    !sce_range(im->ranges[i].len, off - im->ranges[i].off, len))
 			continue;
-		return (sce_image_physical(td, im, im->ranges[i].physical +
-		    (off - im->ranges[i].off), buf, len, seg));
+		physical = im->ranges[i].physical + (off - im->ranges[i].off);
+		goto read;
 	}
-	if (sce_range(im->header_size, off, len))
-		return (sce_image_physical(td, im, im->header_offset + off,
-		    buf, len, seg));
-	return (ENOEXEC);
+	if (!sce_range(im->header_size, off, len)) {
+		why = "uncovered SELF logical read";
+		error = ENOEXEC;
+		goto out;
+	}
+	physical = im->header_offset + off;
+read:
+	error = sce_image_physical(td, im, physical, buf, len, seg);
+out:
+	if (error == ENOEXEC)
+		sce_dynlib_refused(td, im->self ? "SELF" : "ELF", why);
+	return (error);
 }
 
 static bool
@@ -107,10 +118,18 @@ sce_image_structure(const struct sce_image *im)
 {
 	const Elf64_Phdr *ph, *other, *text;
 	uint64_t lo = UINT64_MAX, hi = 0, end;
-	int i, j;
+	int dynamic = 0, dynlibdata = 0, i, j;
 
 	for (i = 0; i < im->ehdr.e_phnum; i++) {
 		ph = &im->phdr[i];
+		if (ph->p_type == PT_DYNAMIC) {
+			if (++dynamic != 1 || ph->p_filesz == 0 ||
+			    ph->p_filesz % sizeof(Elf64_Dyn) != 0)
+				return ("duplicate, empty or partial PT_DYNAMIC");
+		}
+		if (ph->p_type == PT_SCE_DYNLIBDATA &&
+		    (++dynlibdata != 1 || ph->p_filesz == 0))
+			return ("duplicate or empty PT_SCE_DYNLIBDATA");
 		if (ph->p_type != PT_LOAD && ph->p_type != PT_SCE_RELRO)
 			continue;
 		if (ph->p_filesz > ph->p_memsz)
@@ -135,6 +154,8 @@ sce_image_structure(const struct sce_image *im)
 		lo = MIN(lo, ph->p_vaddr);
 		hi = MAX(hi, end);
 	}
+	if ((dynamic == 0) != (dynlibdata == 0))
+		return ("PT_DYNAMIC or PT_SCE_DYNLIBDATA missing");
 	if (hi <= lo || hi - lo > SCE_IMAGE_MAX_OFFSET)
 		return ("no mapped segment, or a span above 1 GiB");
 	text = sce_image_text(im);
@@ -156,7 +177,8 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 	Elf64_Ehdr *eh = &im->ehdr;
 	Elf64_Phdr *ph;
 	uint64_t elf, end, exinfo, ptype, props, index, len, off;
-	const char *why = "malformed SELF";
+	const char *why = "image attributes unavailable";
+	const char *kind = "image";
 	bool supplied[SCE_MAX_PHDRS] = { false };
 	int error, i, j, n;
 
@@ -164,17 +186,17 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 	im->vp = vp;
 	error = VOP_GETATTR(vp, &va, td->td_ucred);
 	if (error != 0)
-		return (error);
+		goto out;
+	why = "not a regular image file";
 	if (vp->v_type != VREG || va.va_size < 0)
-		return (ENOEXEC);
+		goto bad;
 	im->file_size = va.va_size;
+	why = "truncated image header";
 	error = sce_image_physical(td, im, 0, &sh, sizeof(sh), UIO_SYSSPACE);
-	if (error != 0) {
-		if (error == ENOEXEC)
-			sce_dynlib_refused(td, "image", "truncated image header");
-		return (error);
-	}
+	if (error != 0)
+		goto out;
 	im->self = sh.magic == SCE_SELF_MAGIC;
+	kind = im->self ? "SELF" : "ELF";
 	elf = 0;
 	if (im->self) {
 		why = "unsupported SELF profile";
@@ -229,6 +251,7 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 	if (error != 0)
 		goto out;
 	if (!im->self) {
+		why = "ELF segment outside file";
 		for (i = 0; i < eh->e_phnum; i++)
 			if (!sce_range(im->file_size, im->phdr[i].p_offset,
 			    im->phdr[i].p_filesz))
@@ -357,8 +380,10 @@ structure:
 	goto out;
 bad:
 	error = ENOEXEC;
-	sce_dynlib_refused(td, im->self ? "SELF" : "ELF", why);
 out:
+	/* Includes short physical reads and ENOEXEC propagated by VFS. */
+	if (error == ENOEXEC)
+		sce_dynlib_refused(td, kind, why);
 	free(se, M_TEMP);
 	return (error);
 }

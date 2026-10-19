@@ -232,7 +232,8 @@ imgact_sce(struct image_params *imgp)
 	}
 	/* Never hold the executable vnode across lookup of the second root. */
 	VOP_UNLOCK(imgp->vp);
-	if (error == 0 && !obj->relocated) {
+	/* Dynamic format, independent of the object's relocation lifecycle. */
+	if (error == 0 && obj->dynlib != NULL) {
 		error = sce_dynlib_load_path(td, sp, SCE_LIBKERNEL_PATH,
 		    SCE_ROLE_LIBKERNEL, &libkernel);
 		if (error == 0 && (libkernel->entry < libkernel->text_start ||

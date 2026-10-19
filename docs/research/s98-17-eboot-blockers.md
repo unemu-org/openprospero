@@ -668,3 +668,213 @@ To jawne granice analizy statycznej, nie wyniki części B. Nie wykonano testów
 [syscalle dynlib](../../kernel/sys/compat/sce/sce_dynlib_sys.c),
 [adaptery VM/sysctl](../../kernel/sys/compat/sce/sce_vm.c),
 [kontrakty](../../contracts/orbis/syscalls.toml).
+
+## 9. Część B, przebieg 1
+
+Diagnostyka hostowa 2026-10-19, gałąź `spike/s98-17-b`, baza `cff49d0`.
+Źródło obserwacji VM: raport nadzorcy `/tmp/op-s98.17-partB-run1.txt`; w tej sesji
+nie uruchamiano VM ani konsoli, nie używano sieci i nie wykonywano commitów.
+Ponownie odczytano **własne homebrew** `obj/exp-host/{exp_host.oelf,eboot.bin}`;
+rozmiary i oba SHA-256 są identyczne z tabelą części A. Nie czytano modułów Sony
+i nie dodano żadnych ich bajtów do repozytorium.
+
+### Przebieg zgłoszony przez nadzorcę
+
+VM TCG, deklarowane źródła `main cff49d0`, `orbis.ko` ładowany przy starcie.
+W gościu `/system/common/lib` zawierało odszyfrowane moduły 11.00 spoza repo,
+`/app0` oba pliki homebrew, a `/data/opexp.cfg` wybierał `hello601`.
+
+- `.oelf`: SIGSEGV, rc 139, sysvec `Orbis ELF64`, brak wejść Orbis w DTrace.
+  Mapy aplikacji: RX `0x400000–0x4a8000`, R `0x4a8000–0x4b4000`,
+  RW `0x4b4000–0x528000`; stały stos i shared page; brak libkernel.
+  Core: RIP `0x6f8d6`, RSP `0x7fffffffb998`, RDI `0x7fffffffb9a0`, RSI 3, RDX 0.
+- `eboot.bin`: `Exec format error`, rc 126, bez linii sce/imgact w kernel log.
+- `/data/opexp.log` nie powstał.
+
+### 1. Obraz jest dynamiczny; brak libkernel nie dowodzi ścieżki statycznej
+
+W `cff49d0` aktywator rozpoznaje FE00/FE10 i PROCPARAM, a decyzję o formacie
+podejmuje `sce_dynlib_load`, **nie tagi skanowane przez `imgact_sce`**:
+`dyn == NULL && obj->dynlib == NULL && is_exec` ustawia `relocated=true`
+dla obrazu statycznego. Brak tylko jednego z segmentów daje ENOEXEC.
+Przy obu segmentach wykonywany jest `sce_parse_dynamic`, obiekt pozostaje
+niezrelokowany/pending, a `imgact_sce` przy `!obj->relocated` ładuje libkernel.
+Typ FE10 sam w sobie nie przesądza o dynamice; `PT_INTERP` nie wybiera rtld FreeBSD.
+
+**Ten `.oelf` nie spełnia warunku statycznego.** Ma FE10, wejście `0x6f168`,
+10 PHDR, `PT_DYNAMIC` (#4) na offsecie `0x1169c8`, filesz `0x1e0`, oraz
+`PT_SCE_DYNLIBDATA` (#9) na `0x10bba8`, filesz `0xb000`, memsz 0.
+Pierwszy zakres kończy się dokładnie na końcu drugiego. Są dwa LOAD, SCE_RELRO,
+PROCPARAM, dwa INTERP, TLS i EH_FRAME — pełna tabela w sekcji 1 pozostaje aktualna.
+Memsz 0 dla DYNLIBDATA nie usuwa jego danych: loader czyta je z pliku według filesz.
+SCE string/symbol/RELA/JMPREL i tożsamość modułu przechodzą istniejący parser.
+
+Harness kompilujący rzeczywisty C parsera obrazu oraz funkcje analizy tabel i blok
+decyzji static/dynamic z `sce_dynlib.c` potwierdził dla **obu plików**, na kodzie
+`cff49d0` i po poprawkach: preflight 0, parsowanie dynamiczne 0, static 0.
+Każdy niepusty PHDR odczytany przez czytnik SELF daje identyczne dane jak `.oelf`.
+To poprawne wejście dla naszego loadera; opakowanie SELF nie naprawia ani nie
+przebudowuje jego tabel. Ogólne podejrzenie o pośredniej postaci OpenOrbis nie
+wyjaśnia tego konkretnego pliku. Zalecenie części A „najpierw `.oelf`” było poprawne
+jako próba izolująca kontener; nie obiecywało jeszcze przejścia inicjalizacji.
+
+RIP można wyjaśnić bez zgadywania odczytu instrukcji z auxv: crt czyta argc z RDI,
+wyznacza argv, a musl w `__init_libc` interpretuje auxv[23] jako AT_SECURE.
+Writer FreeBSD daje pod 23 AT_STACKPROT=3; stąd wywołanie `poll(fds,3,0)` z
+offsetu `0x6f2cb`. `poll@plt` jest na `0x6f8d0`; jego skok pośredni czyta GOT
+o VA `0xb0270` (offset plikowy `0xb4270`). Wartość na dysku to **`0x6f8d6`**,
+niezrelokowany adres kolejnej instrukcji PLT. Przy bazie `0x400000` wywołanie
+z `0x46f8d0` skacze więc pod niezmapowane `0x6f8d6`. RSI=3, RDX=0 oraz
+RDI=RSP+8 odpowiadają buforowi poll i adresowi powrotu na stosie. Nie dochodzi
+do syscalla poll, co wyjaśnia pusty DTrace. To silna zgodność statyczna z raportem;
+nie analizowano samego pliku core ani zawartości auxv z gościa.
+
+### 2. SELF nie oblewa żadnego sprawdzenia profilu w `cff49d0`
+
+Nagłówek ponownie sparsowany niezależnie przez `struct`: magic `0x1d3d154f`,
+version/mode/endian/attributes `0/1/1/0x12`, key `0x101`, header `0x400`,
+metadata `0x3d0`, filesize `787776`, entries `8`, flags `0x22`, reserved `0`.
+ELF jest na `0x120`, extended info na `0x390`, ptype 1. Tabela wpisów:
+
+| # | Properties | Offset SELF | filesz = memsz | Powiązanie |
+|---:|---:|---:|---:|---|
+| 0 | `0x110004` | `0x7d0` | `0x540` | metadata → SELF 1 |
+| 1 | `0x2804` | `0xd10` | `0xa8000` | PHDR 0 |
+| 2 | `0x310004` | `0xa8d10` | `0x60` | metadata → SELF 3 |
+| 3 | `0x102804` | `0xa8d70` | `0xc000` | PHDR 1 |
+| 4 | `0x510004` | `0xb4d70` | `0x20` | metadata → SELF 5 |
+| 5 | `0x202804` | `0xb4d90` | `0x750` | PHDR 2 |
+| 6 | `0x710004` | `0xb54e0` | `0x60` | metadata → SELF 7 |
+| 7 | `0x902804` | `0xb5540` | `0xb000` | PHDR 9 |
+
+**Lista niespełnionych kontroli jest pusta.** Sprawdzono wszystkie grupy warunków:
+profil i długość pliku; parzystą liczbę wpisów i envelope
+(`8*0x50+0x150=0x3d0`, `exinfo+0x70=0x400`); ELF64 LE AMD64 i granice PHDR;
+ptype; brak encrypted/compressed/nieznanych bits; wyrównanie fizyczne 16 B,
+rozłączność i granice wszystkich zakresów; równość filesz/memsz; metadata links
+oraz rozmiary `ceil(filesz/0x4000)*0x20`; indeksy, typy i rozmiary providerów;
+limit i rozłączność zakresów logicznych; pokrycie wszystkich PHDR, w tym DYNAMIC
+w DYNLIBDATA; wyrównanie mapowań 16 KiB, filesz≤memsz, granice VA i entry w tekście.
+Nie należy zmieniać masek properties, oczekiwać wyrównania payloadu SELF do 16 KiB
+ani uznawać DYNLIBDATA memsz 0 za brak segmentu.
+
+Wspólnie oba objawy pasują do uruchomienia **orbis.ko sprzed M2**: tam nawet
+dynamiczny executable startował bezpośrednio, a SELF nie był rozpoznawany
+(fallthrough −1, końcowe ENOEXEC bez logu SCE). To hipoteza o wdrożeniu, nie dowód
+tożsamości modułu w gościu. HEAD hosta i napis `Orbis ELF64` nie identyfikują
+załadowanego `.ko`. Alternatywą są inne bajty plików w gościu. Raport nie zawiera
+hashy modułu/pliku gościa, więc nie da się uczciwie przypisać odmowy do konkretnego
+warunku parsera. Przed kolejnym przebiegiem nadzorca powinien porównać hash
+zbudowanego, zainstalowanego i faktycznie ładowanego modułu oraz obu wejść w gościu.
+
+### Poprawki i walidacja hostowa
+
+Nie ma uzasadnionej poprawki formatu dla tych dwóch poprawnych plików. Wprowadzono
+minimalne poprawki diagnostyki i jawności wyboru ścieżki:
+
+- `imgact_sce` wybiera libkernel po obecności `obj->dynlib`, niezależnie od cyklu
+  życia flagi `relocated`. Dla badanych plików decyzja jest taka sama jak w M2.
+- `sce_image_structure` przed `exec_new_vmspace` odrzuca niepełną parę segmentów
+  dynamicznych, duplikaty, puste tablice i częściowy wpis Elf64_Dyn. Oba segmenty
+  nieobecne nadal pozwalają uruchamiać własne statyczne fixture.
+- W `sce_image_open` wszystkie ENOEXEC przechodzą jednym wyjściem logującym.
+  Wcześniej brakowało logu dla nieregularnego pliku oraz krótkich/błędnych odczytów
+  tabeli SELF, ELF, PHDR i extended info (`goto out` omijało `bad`). Początkowy
+  krótki nagłówek już miał diagnostykę. `sce_image_read` loguje teraz również
+  niepokryty zakres logiczny i błędny/krótki odczyt fizyczny. Każda odmowa daje
+  jedną nazwaną linię przez istniejący `sce_dynlib_refused` (limit 50/s);
+  oryginalne błędy I/O, np. EIO, pozostają zachowane.
+
+Testy `tests/orbis/test_sce_image.py` i adapter `host/sce_image_shim.h` kompilują
+produkcyjny C na hoście, budują własny freestanding executable z `images/`,
+dodają opisany wyżej układ OpenOrbis i generują SELF algorytmem `fake_self`
+z `build.py` (osobne nagłówki i pary metadata/data jak create-fself).
+Nie kopiują binarnego gospodarza do fixture. Obejmują FE00/FE10, static/dynamic,
+oba kontenery, odczyt każdego PHDR, brakujące/puste/powtórzone nagłówki, odrzucanie
+encrypted/compressed i wadliwych metadata oraz wymuszone krótkie odczyty,
+ENOEXEC/EIO na każdym wyjściu I/O parsera; liczą dokładnie jedno wywołanie loggera.
+Adapter nie testuje blokad vnode, limitera czasu, mapowania VM ani wykonania crt.
+
+Wyniki: 7 nowych testów hostowych i 5 istniejących testów `test_run.py` — sukces
+(`python3 -m unittest discover -s tests/orbis -p 'test_*.py' -v`). Czytnik przeszedł
+także wcześniejsze 30 negatywnych i 3 poprawne fixture własnych buildów
+z `/tmp/op-s98-round3`. Harness oryginalnego parsera `cff49d0` odtworzył ENOEXEC
+bez logu po wymuszeniu krótkiego odczytu tabeli SELF; poprawiony loguje raz.
+Cross-kompilacja 14 jednostek modułu przez Clang 21 i link `ld.lld -r` do
+`/tmp/op-s98-B-kmod-qdgh41c1/orbis.ko` — sukces z istniejącymi nagłówkami
+OPENPROSPERO; to nie pełny build kernela ani próba załadowania modułu.
+Pierwsze ręczne wywołanie zatrzymało się na istniejącym pointer-sign w SHA1
+w niezmienionym `sce_dynlib.c`; powtórzenie użyło dla tej jednostki
+`-Wno-pointer-sign`, zgodnie z `sys/conf/kern.mk` FreeBSD. Zmienione jednostki
+przeszły pełne `-Werror`. Beads: `bd prime/show/update op-s98.17 --claim`
+zgłosiły `openat LOCK: operation not permitted` (update/show także workspace gate
+poza worktree); stan zadania pozostał bez zmian. Nie wykonywano sync ani push.
+
+## 10. Część B, przebieg 2
+
+Źródło: odczytany raport nadzorcy `/tmp/op-s98.17-partB-run2.txt`, 2026-10-19,
+gałąź `spike/s98-17-b`, commit `5204346` zbudowany w jego worktree.
+Poniższe obserwacje wykonania pochodzą z tego raportu; w tej sesji wykonano
+wyłącznie kontrole hostowe, bez VM, `check.sh`, konsoli, sieci i commitów.
+Nie odczytywano ani nie dodawano bajtów modułów Sony.
+
+### Wynik wykonania i korekta przebiegu 1
+
+Rzeczywisty OpenOrbis fake SELF `./eboot.bin` oraz `./exp_host.oelf` przechodzą
+teraz exec i wejście przez **rzeczywisty libkernel**. Executable jest mapowany
+pod `0x400000`, libkernel i osiem dalszych modułów od `0x800000000`
+(27 referencji); stały stos i shared page są zgodne z założeniami.
+
+Pierwszy syscall Orbis to **599 `dynlib_process_needed_and_relocate`**.
+Zwraca errno 2 (`ENOENT`); kernel zgłasza:
+
+```text
+sce: pid N (eboot.bin): unsupported dynlib: libSceLibcInternal: cannot bind cjt-4ySmYTs#A#B (error 2)
+```
+
+Następnie libkernel kończy się `SIGBUS` (sygnał 10), RIP `0x800028742`,
+wewnątrz pierwszego modułu mapowanego pod `0x800000000`, RSP około
+`0x7fffffffbb20`. `/data/opexp.log` nie powstaje. Exec, kontener fake SELF
+i wejście przez libkernel działają; następną blokadą jest **3b: nierozwiązany
+import w libSceLibcInternal (`op-s98.6`)**, a następnie obsługa błędu 599
+przez libkernel, która w tym przebiegu prowadzi do SIGBUS.
+
+Raport potwierdza hipotezę z przebiegu 1: użyto wówczas **starego `orbis.ko`
+z wcześniejszego buildu głównego drzewa**. Pułapka: ścieżka obiektowa pod
+`MAKEOBJDIRPREFIX` odwzorowuje ścieżkę drzewa źródłowego; build z worktree
+ma inny katalog wynikowy modułu niż build głównego drzewa. Skopiowanie `.ko`
+ze starej ścieżki może więc wdrożyć stary moduł mimo udanego nowego buildu.
+Należy sprawdzać ścieżkę i hash konkretnego artefaktu budowanego, instalowanego
+i ładowanego. Wyników przebiegu 1 nie należy przypisywać parserowi `5204346`.
+
+### Poprawki po niezależnym przeglądzie
+
+- Wspólny `sce_dynlib_refused` ogranicza odczyt i długość każdego pola
+  tekstowego: `p_comm`, ścieżki/nazwy oraz powodu odmowy. Bajty sterujące
+  poniżej `0x20` oraz `0x7f`, w tym newline i ESC, zapisuje jako `\xHH`;
+  obcięcie pola nie rozcina sekwencji escape. Obejmuje to wszystkich
+  wywołujących helper, w tym odmowy `sce_image_open/read`.
+- Mutex chroni wspólne `last/curpps` przez całe `ppsratecheck`; limit pozostaje
+  50/s dla wszystkich procesów łącznie. Samo logowanie odbywa się po zwolnieniu
+  mutexu.
+- Klasyfikator hostowy kompiluje teraz także produkcyjne przypadki
+  `PT_DYNAMIC` i `PT_SCE_DYNLIBDATA` z `sce_dynlib_load`, wraz z walidacją
+  i odczytem, zamiast własnej kopii pętli odczytu. Własne fixture ELF i SELF
+  obejmują DYNAMIC 65520/65536/65552 B (pełne wpisy `Elf64_Dyn`) oraz
+  DYNLIBDATA 16777215/16777216/16777217 B. Wszystkie przechodzą preflight
+  obrazu; wartości ponad limit odrzuca właściwy kod loadera.
+
+Walidacja hostowa: `python3 -m unittest discover -s tests/orbis -p 'test_*.py' -v`
+— 17 testów, sukces. Harness loggera kompiluje rzeczywisty helper; sprawdza
+wszystkie niezerowe bajty sterujące ASCII w każdym polu, długie pola oraz
+obcinanie escape. Adapter pthread i stały zegar sprawdzają ochronę limitera
+oraz 50 dopuszczonych logów przy 1600 odmowach z 16 wątków, w dwóch kolejnych
+oknach czasu. To test kontraktu blokady i limitu na hoście, nie pomiar czasu
+ani wykonania blokad w kernelu. Hostowe harnessy kompilują C z `-Wall -Werror`.
+Zmieniony `sce_dynlib.c` przeszedł również hostową cross-kompilację dla FreeBSD
+amd64 z rzeczywistymi nagłówkami OPENPROSPERO i `-Wall -Werror`, z istniejącym
+wyjątkiem `-Wno-pointer-sign` dla SHA1. Wynik:
+`/tmp/op-s98-B-run2-kmod-ic2elb05/sce_dynlib.o`; nie ładowano go do kernela.
+`git diff --check` — sukces. Beads nadal niedostępny: `bd prime`,
+`bd show op-s98.17` i `bd update op-s98.17 --claim` zgłaszają
+`openat LOCK: operation not permitted`; stan zadania pozostaje bez zmian.
