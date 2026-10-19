@@ -24,6 +24,9 @@ Bare metal (M8) używa tego samego kernela z innym zestawem sterowników, bez os
   buildy kernela dają 2 592 identyczne pliki, także z innej ścieżki checkoutu i innego
   `MAKEOBJDIRPREFIX`. Obraz różni się tylko GUID-ami GPT, bo `mkimg` na macOS ignoruje `-t` dla
   UUID; system plików jest identyczny. Buildworld dwa razy nie był porównany (miejsce na dysku).
+- **Obraz VM ładuje `orbis.ko` przy starcie** (`orbis_load="YES"` w `loader.conf`, op-s98.13), więc
+  po `tools/qemu/run.sh` binarki Sony z `/root/orbis` działają bez `kldload`. Moduły DTrace
+  (`systrace_orbis`, `sdt`) zostają ręczne (`kldload systrace_orbis sdt`), jak domyślnie w FreeBSD.
 - **Jedna komenda:** `tools/check.sh [all|kernel]` robi kontrolę przypięcia, build, obraz,
   `smoke.py` i `tests/orbis/run.py`, podsumowanie na jeden ekran i kod wyjścia 0 tylko przy pełnym
   sukcesie (pełny przebieg około 270 s). Blokada `obj/image.lock` chroni `check.sh` przed drugim

@@ -57,6 +57,13 @@ DTRACE = (
 )
 
 
+def rc_of(out):
+    """The `name=<integer>` lines a step echoed, each on a line of its own. The typed command is
+    part of the output too, but there the value is still `$?` or `$w`, so it never matches."""
+    return {m.group(1): int(m.group(2))
+            for m in re.finditer(r"^([a-z][a-z-]*)=(\d+)$", out, re.M)}
+
+
 class Run:
     def __init__(self, console):
         self.c = console
@@ -118,12 +125,14 @@ def main():
         c.send("root\r")
         c.expect(r"root@[^ ]+:~ # ", 120)
 
-        o = r.sh("cd /root/orbis; ./syscalls; echo rc=$?")
-        r.check("without orbis.ko a Sony image does not run", "Exec format error" in o)
+        # The loader loads orbis.ko (boot/loader.conf, tools/build/mkimage.sh); the DTrace
+        # modules stay manual. kldload -n skips a module that is already loaded.
+        o = r.sh("cd /root/orbis; kldstat -n orbis")
+        r.check("orbis.ko is loaded at boot", "orbis.ko" in o, o)
 
-        o = r.sh("kldload orbis systrace_orbis sdt && kldstat | grep -E 'orbis|systrace|sdt'")
-        r.check("orbis, systrace_orbis and sdt load", "orbis.ko" in o and "systrace_orbis.ko" in o
-                and "sdt.ko" in o, o)
+        o = r.sh("kldload -n orbis systrace_orbis sdt; echo load-rc=$?; kldstat | grep -E 'orbis|systrace|sdt'")
+        r.check("systrace_orbis and sdt load beside orbis", rc_of(o).get("load-rc") == 0
+                and "orbis.ko" in o and "systrace_orbis.ko" in o and "sdt.ko" in o, o)
 
         o = r.sh(DTRACE, 300)
         m = re.search(r"dtrace-waited=(\d+)", o)
@@ -272,18 +281,47 @@ def main():
         o = r.sh("echo reloc-log=$(dmesg | grep -c 'relocation at 0x100 outside its writable segments')")
         m = re.search(r"reloc-log=(\d+)", o)
         r.check("dynlib hardening: the refused text relocation is logged", m is not None and int(m.group(1)) > 0, o)
-        o = r.sh("(i=0; while [ $i -lt 200 ]; do sysctl -n kern.sce.dynlib_maps > /dev/null || echo SYSCTL-FA\"\"IL;"
-                 " i=$((i+1)); done) & for j in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do"
-                 " ./syscalls > /dev/null; done; wait; echo stress-done")
-        r.check("kern.sce.dynlib_maps while Sony processes come and go", "stress-done" in o
-                and "SYSCTL-FAIL" not in o, o)
-        o = r.sh("kldunload systrace_orbis; (./spin > /dev/null &); sleep 1; kldunload orbis 2>&1;"
-                 " echo unload-busy-rc=$?; pkill spin; sleep 1; kldunload orbis 2>&1; echo unload-rc=$?;"
-                 " kldstat | grep -c orbis; kldload orbis && echo reload-ok")
-        r.check("kldunload orbis refused while a Sony process runs", "unload-busy-rc=1" in o
+        # Counts, not marker text: the shell's "[1] Done (...)" notice repeats the background
+        # command, so any text in it can show up in the output (rc_of).
+        o = r.sh("rm -f /tmp/dm.fails; (f=0; i=0; while [ $i -lt 200 ]; do"
+                 " sysctl -n kern.sce.dynlib_maps > /dev/null || f=$((f+1)); i=$((i+1)); done;"
+                 " echo $f > /tmp/dm.fails) & s=0; for j in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do"
+                 " ./syscalls > /dev/null || s=$((s+1)); done; wait; echo syscalls-fails=$s;"
+                 " echo sysctl-fails=$(cat /tmp/dm.fails)")
+        v = rc_of(o)
+        r.check("kern.sce.dynlib_maps while Sony processes come and go",
+                v.get("sysctl-fails") == 0 and v.get("syscalls-fails") == 0, o)
+        # Unload and reload orbis.ko, which the loader loaded at boot. The block ends with the
+        # module state it started with (orbis, systrace_orbis and sdt loaded), so later steps
+        # keep the DTrace provider. Every result is read from a `name=value` line of its own
+        # (rc_of), never from text that also appears in the typed command. The polls are capped
+        # at 100 x 0.1 s; a cap that expires prints `ps` and fails its check.
+        poll = ("w=0; while {cond}; do w=$((w+1)); if [ $w -ge 100 ]; then ps ax; break; fi;"
+                " sleep 0.1; done; echo {name}=$w;")
+        o = r.sh("kldunload systrace_orbis; echo dtrace-unload-rc=$?; (./spin > /dev/null &); "
+                 + poll.format(cond="! pgrep -x spin > /dev/null", name="spin-up-polls") +
+                 " kldunload orbis 2>&1; echo unload-busy-rc=$?; pkill -x spin; "
+                 + poll.format(cond="pgrep -x spin > /dev/null", name="spin-gone-polls") +
+                 " kldunload orbis 2>&1; echo unload-rc=$?; echo orbis-left=$(kldstat | grep -c orbis);"
+                 " ./syscalls; echo noorbis-rc=$?; kldload orbis; echo reload-rc=$?;"
+                 " ./syscalls > /dev/null; echo reload-syscalls-rc=$?;"
+                 " kldload -n systrace_orbis sdt; echo dtrace-reload-rc=$?")
+        v = rc_of(o)
+        r.check("systrace_orbis unloads, so only a Sony process can hold orbis",
+                v.get("dtrace-unload-rc") == 0, o)
+        r.check("spin is running before the unload (bounded poll)", v.get("spin-up-polls", 100) < 100, o)
+        r.check("kldunload orbis refused while a Sony process runs", v.get("unload-busy-rc") == 1
                 and "Device busy" in o, o)
-        r.check("kldunload orbis succeeds once no Sony process is left, and it loads again",
-                "unload-rc=0" in o and "reload-ok" in o, o)
+        r.check("spin is gone before the second unload (bounded poll)",
+                v.get("spin-gone-polls", 100) < 100, o)
+        r.check("kldunload of the boot-loaded orbis succeeds once no Sony process is left",
+                v.get("unload-rc") == 0 and v.get("orbis-left") == 0, o)
+        r.check("without orbis.ko a Sony image does not run", v.get("noorbis-rc", 0) != 0
+                and "Exec format error" in o, o)
+        r.check("orbis loads again and runs the syscalls image",
+                v.get("reload-rc") == 0 and v.get("reload-syscalls-rc") == 0, o)
+        r.check("systrace_orbis and sdt are loaded again (module state restored)",
+                v.get("dtrace-reload-rc") == 0, o)
 
         c.send("poweroff\r")
         c.expect(r"Uptime|Powering off|halted", 300)

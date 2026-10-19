@@ -149,7 +149,9 @@ Nowe w `run.py`:
 2. `a refused Sony exec from a native shell frees its table (no sce_dynlib leak)`;
 3. `kern.sce.dynlib_maps while Sony processes come and go`;
 4. `kldunload orbis refused while a Sony process runs`;
-5. `kldunload orbis succeeds once no Sony process is left, and it loads again`.
+5. `kldunload orbis succeeds once no Sony process is left, and it loads again` (od 2026-10-19, gdy
+   `orbis.ko` ładuje się przy starcie: `kldunload of the boot-loaded orbis succeeds once no Sony
+   process is left` i `orbis loads again and runs the syscalls image`, op-s98.13).
 
 Nowe w obrazach:
 

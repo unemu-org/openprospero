@@ -1,9 +1,9 @@
 #!/usr/sbin/dtrace -s
 /*
  * Trace every Orbis personality system call with arguments, result and
- * errno, plus unknown-syscall hits. Needs: kldload orbis systrace_orbis sdt
- * (sdt is loaded by dtraceall; orbis:::nosys and sce:::mdbg-out-text are SDT
- * probes).
+ * errno, plus unknown-syscall hits. Needs: kldload systrace_orbis sdt
+ * (orbis.ko itself loads at boot; sdt is loaded by dtraceall; orbis:::nosys
+ * and sce:::mdbg-out-text are SDT probes).
  * Optional: -p PID or a predicate on execname.
  */
 #pragma D option quiet

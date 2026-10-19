@@ -82,10 +82,13 @@ dumpdev="NO"
 sendmail_enable="NONE"
 cron_enable="NO"
 EOT
+# orbis.ko loads at boot, so /root/orbis binaries run without kldload. systrace_orbis and sdt
+# (DTrace only) stay manual: kldload systrace_orbis sdt.
 add boot/loader.conf 0644 <<'EOT'
 console="comconsole"
 autoboot_delay="1"
 beastie_disable="YES"
+orbis_load="YES"
 EOT
 
 # Extra files: IMAGE_EXTRA=<dir> is copied to / of the image (tests, scripts).

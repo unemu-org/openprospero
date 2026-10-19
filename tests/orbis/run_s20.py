@@ -33,7 +33,7 @@ OBJ = os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/ob
 MAP_D = ("-n 'sce:::dynlib-map { printf(\"SCEMAP %d %d %s 0x%x 0x%x 0x%x\\n\", arg0, arg1, "
          "stringof(arg2), arg3, arg4, arg5); }'")
 STEPS = [
-    ("modules", "kldload orbis systrace_orbis sdt fasttrap profile 2>&1; kldstat | grep -cE 'orbis|sdt|fasttrap|profile'"),
+    ("modules", "kldload -n orbis systrace_orbis sdt fasttrap profile 2>&1; kldstat | grep -cE 'orbis|sdt|fasttrap|profile'"),
     ("ustack raw and symbolised (dynlib_test)",
      "cd /root/orbis/dynlib; (dtrace -q -o /tmp/u.out " + MAP_D +
      " -n 'syscall:orbis::entry /execname == \"dynlib_test\"/ { printf(\"%s\\n\", probefunc); ustack(); }' &);"
