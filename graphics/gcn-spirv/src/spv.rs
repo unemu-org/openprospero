@@ -35,6 +35,12 @@ pub mod glsl {
     pub const SQRT: u32 = 31;
     /// Fma.
     pub const FMA: u32 = 50;
+    /// UMin.
+    pub const U_MIN: u32 = 38;
+    /// UMax.
+    pub const U_MAX: u32 = 41;
+    /// FClamp.
+    pub const FCLAMP: u32 = 43;
 }
 
 /// The types every module has.
@@ -66,6 +72,8 @@ pub struct Spv {
     pub glsl: Word,
     consts: HashMap<(Word, u64), Word>,
     caps: BTreeSet<u32>,
+    /// `PhysicalStorageBuffer` pointers to `u32` and `u64` (0 until [`Spv::physical`]).
+    psb: (Word, Word),
 }
 
 type R<T> = Result<T, rspirv::dr::Error>;
@@ -103,7 +111,88 @@ impl Spv {
             glsl,
             consts: HashMap::new(),
             caps,
+            psb: (0, 0),
         }
+    }
+
+    /// Guest memory through device addresses (port 8d): the
+    /// `PhysicalStorageBufferAddresses` capability, `SPV_KHR_physical_storage_buffer`, the
+    /// `PhysicalStorageBuffer64` addressing model; returns the pointer types to `u32` and
+    /// `u64`.
+    pub fn physical(&mut self) -> (Word, Word) {
+        if self.psb.0 == 0 {
+            self.need(Capability::PhysicalStorageBufferAddresses);
+            self.b.extension("SPV_KHR_physical_storage_buffer");
+            self.b.memory_model(
+                spirv::AddressingModel::PhysicalStorageBuffer64,
+                spirv::MemoryModel::GLSL450,
+            );
+            let (u32, u64) = (self.t.u32, self.u64());
+            let p32 = self
+                .b
+                .type_pointer(None, StorageClass::PhysicalStorageBuffer, u32);
+            let p64 = self
+                .b
+                .type_pointer(None, StorageClass::PhysicalStorageBuffer, u64);
+            self.psb = (p32, p64);
+        }
+        self.psb
+    }
+
+    /// The `u32` at device address `addr` (u64, 4-byte aligned).
+    pub fn load_u32_at(&mut self, addr: Word) -> R<Word> {
+        let (p32, _) = self.physical();
+        let p = self.op1(Op::ConvertUToPtr, p32, addr)?;
+        let u32 = self.t.u32;
+        self.b.load(
+            u32,
+            None,
+            p,
+            Some(spirv::MemoryAccess::ALIGNED),
+            [Operand::LiteralBit32(4)],
+        )
+    }
+
+    /// The `u64` at device address `addr` (u64, 8-byte aligned).
+    pub fn load_u64_at(&mut self, addr: Word) -> R<Word> {
+        let (_, p64) = self.physical();
+        let p = self.op1(Op::ConvertUToPtr, p64, addr)?;
+        let u64 = self.u64();
+        self.b.load(
+            u64,
+            None,
+            p,
+            Some(spirv::MemoryAccess::ALIGNED),
+            [Operand::LiteralBit32(8)],
+        )
+    }
+
+    /// Store `v` (u32) at device address `addr` (u64, 4-byte aligned).
+    pub fn store_u32_at(&mut self, addr: Word, v: Word) -> R<()> {
+        let (p32, _) = self.physical();
+        let p = self.op1(Op::ConvertUToPtr, p32, addr)?;
+        self.b.store(
+            p,
+            v,
+            Some(spirv::MemoryAccess::ALIGNED),
+            [Operand::LiteralBit32(4)],
+        )
+    }
+
+    /// Replace the bytes `mask` (u32) of the word at device address `addr` with those of
+    /// `v`, atomically per operation (`OpAtomicAnd` then `OpAtomicOr`, device scope,
+    /// relaxed): two invocations writing other bytes of the word do not undo each other.
+    pub fn store_bytes_at(&mut self, addr: Word, v: Word, mask: Word) -> R<()> {
+        let (p32, _) = self.physical();
+        let p = self.op1(Op::ConvertUToPtr, p32, addr)?;
+        let u32 = self.t.u32;
+        let scope = self.u32c(spirv::Scope::Device as u32);
+        let sem = self.u32c(0);
+        let keep = self.not(u32, mask)?;
+        self.b.atomic_and(u32, None, p, scope, sem, keep)?;
+        let set = self.and(u32, v, mask)?;
+        self.b.atomic_or(u32, None, p, scope, sem, set)?;
+        Ok(())
     }
 
     /// Declare `cap` once.

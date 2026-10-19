@@ -124,6 +124,52 @@ fn from_reg(v: u32, bits: u32, nfmt: u8) -> Option<u32> {
     })
 }
 
+/// VGPRs a DS instruction (name without `ds_`) names: address, data0, data1, destination.
+fn ds_widths(name: &str) -> (usize, usize, usize, usize) {
+    let wide = |n: &str| {
+        if n.ends_with("b128") {
+            4
+        } else if n.ends_with("b96") {
+            3
+        } else if n.ends_with("b64")
+            || n.ends_with("_x2")
+            || n.ends_with("i64")
+            || n.ends_with("u64")
+            || n.ends_with("f64")
+        {
+            2
+        } else {
+            1
+        }
+    };
+    let w = wide(name);
+    if name == "swizzle_b32" {
+        return (0, 1, 0, 1);
+    }
+    if name == "nop" {
+        return (0, 0, 0, 0);
+    }
+    if let Some(n) = name.strip_prefix("read2") {
+        let _ = n;
+        return (1, 0, 0, 2 * w);
+    }
+    if name.starts_with("read") {
+        return (1, 0, 0, w);
+    }
+    if name.starts_with("write2") {
+        return (1, w, w, 0);
+    }
+    if name.starts_with("wrxchg2") {
+        return (1, w, w, 2 * w);
+    }
+    if name.starts_with("write") {
+        return (1, w, 0, 0);
+    }
+    let two = name.contains("cmpst") || name.contains("wrap") || name.contains("mskor");
+    let rtn = name.contains("_rtn_");
+    (1, w, if two { w } else { 0 }, if rtn { w } else { 0 })
+}
+
 impl Exec<'_, '_, '_> {
     fn mread(&mut self, o: usize, va: u64, len: usize) -> Result<Vec<u8>, InterpError> {
         let mut b = vec![0; len];
@@ -167,7 +213,16 @@ impl Exec<'_, '_, '_> {
             SmrdOffset::Literal(k) => u64::from(k) * 4,
         };
         let sb = sbase as usize;
-        let (addr, limit) = if name.starts_with("s_buffer_load") {
+        // Every SGPR the instruction names must be in the allocation (op-3yj.1, as for the
+        // ALU): SBASE (a pair, or four for a V#) and SDST.
+        let buffer = name.starts_with("s_buffer_load");
+        for k in 0..if buffer { 4 } else { 2 } {
+            self.sgpr_ok(o, i, sb + k)?;
+        }
+        if let Operand::Sgpr(d) = sdst {
+            self.sgpr_ok(o, i, d as usize + n - 1)?;
+        }
+        let (addr, limit) = if buffer {
             let v = VSharp::of([
                 self.w.sgpr[sb],
                 self.w.sgpr[sb + 1],
@@ -183,30 +238,53 @@ impl Exec<'_, '_, '_> {
             } else {
                 u64::from(v.num_records) * u64::from(v.stride)
             };
-            ((v.base + off) & !3, Some((v.base, size)))
+            (v.base.wrapping_add(off) & !3, Some((v.base, size)))
         } else {
+            // A sum past 2^64 is a memory error, not a wrapped address (review A6;
+            // ASSUMED: the guide's "BASE + OFFSET, truncated to a Dword address" (7.2.1)
+            // gives no wrap).
             let base = u64::from(self.w.sgpr[sb]) | u64::from(self.w.sgpr[sb + 1]) << 32;
-            ((base + off) & !3, None)
+            let Some(a) = base.checked_add(off) else {
+                return Err(InterpError::Memory {
+                    offset: o,
+                    va: base,
+                    len: 4 * n,
+                });
+            };
+            (a & !3, None)
         };
+        // "If the memory address is out-of-range (clamped), the operation is not performed
+        // for any Dwords that are out-of-range" (7.4), whatever SDST is (review 8d round 2,
+        // B5).
+        let in_range = |a: u64| limit.is_none_or(|(base, size)| a + 4 <= base + size);
         let Operand::Sgpr(d) = sdst else {
             if n == 1 {
+                if !in_range(addr) {
+                    return Ok(());
+                }
                 let b = self.mread(o, addr, 4)?;
                 let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                 return self.swrite(o, i, sdst, v);
             }
             if n == 2 {
-                let b = self.mread(o, addr, 8)?;
-                let v = u64::from_le_bytes(b.try_into().expect("8 bytes"));
+                let mut v = self.sread64(o, i, sdst, super::Wide::Zero)?;
+                for k in 0..2 {
+                    let a = addr.wrapping_add(4 * k);
+                    if !in_range(a) {
+                        continue;
+                    }
+                    let b = self.mread(o, a, 4)?;
+                    let w = u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    v = v & !(0xffff_ffff << (32 * k)) | w << (32 * k);
+                }
                 return self.swrite64(o, i, sdst, v);
             }
             return Err(unsupported(o, i, "SMRD wide load to a special register"));
         };
         for k in 0..n {
-            let a = addr + 4 * k as u64;
-            if let Some((base, size)) = limit {
-                if a + 4 > base + size {
-                    continue;
-                }
+            let a = addr.wrapping_add(4 * k as u64);
+            if !in_range(a) {
+                continue;
             }
             let b = self.mread(o, a, 4)?;
             // "If SDST is out-of-range, the instruction is not executed" (7.4).
@@ -248,6 +326,36 @@ impl Exec<'_, '_, '_> {
             return Err(unsupported(o, i, "TFE"));
         }
         let r = srsrc as usize;
+        for k in 0..4 {
+            self.sgpr_ok(o, i, r + k)?;
+        }
+        // The address VGPRs (index, offset) and the data VGPRs must be in the allocation.
+        let naddr = usize::from(idxen) + usize::from(offen);
+        if naddr > 0 {
+            self.vgpr_ok(o, i, usize::from(vaddr) + naddr - 1)?;
+        }
+        let ndata = if name.starts_with("buffer_atomic") {
+            let pair = if name.ends_with("_x2") { 2 } else { 1 };
+            if name.contains("cmpswap") {
+                2 * pair
+            } else {
+                pair
+            }
+        } else {
+            crate::disasm::widths::mem_data(name) as usize
+        };
+        if !name.starts_with("buffer_wbinvl1") {
+            self.vgpr_ok(o, i, usize::from(vdata) + ndata - 1)?;
+        }
+        // SOFFSET is checked like the other operands, also with no lane (review I4).
+        if let Operand::Sgpr(n) = soffset {
+            self.sgpr_ok(o, i, usize::from(n))?;
+        }
+        // With no lane in EXEC the instruction does nothing: the resource errors below are
+        // those of the lanes that run it (the recompiler reports them per lane, port 8d).
+        if self.w.exec == 0 {
+            return Ok(());
+        }
         let v = VSharp::of([
             self.w.sgpr[r],
             self.w.sgpr[r + 1],
@@ -353,7 +461,8 @@ impl Exec<'_, '_, '_> {
             let mut regs = [0u32; 4];
             let mut byte = 0u32;
             for (k, &(bits, nf)) in comps.iter().enumerate() {
-                let coff = if format { off } else { off + byte };
+                // Modulo 2^32, as the address arithmetic (review I3).
+                let coff = if format { off } else { off.wrapping_add(byte) };
                 let in_range = self.in_range(
                     &v,
                     index,
@@ -362,7 +471,7 @@ impl Exec<'_, '_, '_> {
                     idxen,
                     if format { elem } else { bits / 8 },
                 );
-                let bo = self.buffer_offset(&v, index, off + byte);
+                let bo = self.buffer_offset(&v, index, off.wrapping_add(byte));
                 let va = v.base + soff + u64::from(bo);
                 let va = if bits >= 32 { va & !3 } else { va };
                 let nbytes = (bits / 8) as usize;
@@ -432,7 +541,12 @@ impl Exec<'_, '_, '_> {
             let (is, es) = (v.index_stride, v.element_size);
             let (imsb, ilsb) = (index / is, index % is);
             let (omsb, olsb) = (offset / es, offset % es);
-            (imsb * v.stride + omsb * es) * is + ilsb * es + olsb
+            // Modulo 2^32, as the linear form (a hostile V# overflows 32 bits).
+            imsb.wrapping_mul(v.stride)
+                .wrapping_add(omsb.wrapping_mul(es))
+                .wrapping_mul(is)
+                .wrapping_add(ilsb.wrapping_mul(es))
+                .wrapping_add(olsb)
         } else {
             index.wrapping_mul(v.stride).wrapping_add(offset)
         }
@@ -592,6 +706,13 @@ impl Exec<'_, '_, '_> {
         if gds {
             return Err(unsupported(o, i, "GDS"));
         }
+        // Every VGPR the instruction names must be in the allocation (review I2).
+        let (na, nd0, nd1, nv) = ds_widths(name);
+        for (r, n) in [(addr, na), (data0, nd0), (data1, nd1), (vdst, nv)] {
+            if n > 0 {
+                self.vgpr_ok(o, i, usize::from(r) + n - 1)?;
+            }
+        }
         let off16 = u32::from(offset0) | u32::from(offset1) << 8;
         if name == "swizzle_b32" {
             return self.swizzle(o, i, off16, data0, vdst);
@@ -629,7 +750,7 @@ impl Exec<'_, '_, '_> {
                 "write_b96" | "write_b128" => {
                     let n = if base_op == "write_b96" { 3 } else { 4 };
                     for (k, d) in dd0.iter().enumerate().take(n) {
-                        self.lds_put(at + 4 * k as u32, 4, u64::from(*d));
+                        self.lds_put(at.wrapping_add(4 * k as u32), 4, u64::from(*d));
                     }
                 }
                 "write2_b32" | "write2st64_b32" | "write2_b64" | "write2st64_b64" => {
@@ -676,7 +797,7 @@ impl Exec<'_, '_, '_> {
                 "read_b96" | "read_b128" => {
                     let n = if base_op == "read_b96" { 3 } else { 4 };
                     for k in 0..n {
-                        let x = self.lds_get(at + 4 * k as u32, 4) as u32;
+                        let x = self.lds_get(at.wrapping_add(4 * k as u32), 4) as u32;
                         put(self, k, x);
                     }
                 }
@@ -847,6 +968,20 @@ impl Exec<'_, '_, '_> {
         let r = srsrc as usize;
         let mut res = [0u32; 8];
         let n = if r128 { 4 } else { 8 };
+        // Every register the instruction names must be in the allocation (review I1): the
+        // resource, the sampler, the address and the data VGPRs.
+        self.sgpr_ok(o, i, r + n - 1)?;
+        if sampling {
+            self.sgpr_ok(o, i, ssamp as usize + 3)?;
+        }
+        let naddr_ok = usize::from(mimg_addr_dwords(name, da));
+        self.vgpr_ok(o, i, usize::from(vaddr) + naddr_ok - 1)?;
+        let ndata = if name.starts_with("image_gather") {
+            4
+        } else {
+            (dmask & 0xf).count_ones().max(1) as usize
+        };
+        self.vgpr_ok(o, i, usize::from(vdata) + ndata - 1)?;
         res[..n].copy_from_slice(&self.w.sgpr[r..r + n]);
         let sampler = sampling.then(|| {
             let s = ssamp as usize;

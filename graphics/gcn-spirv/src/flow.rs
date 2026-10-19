@@ -13,8 +13,10 @@
 //!   `continue` or the end of the program does not branch to the merge; a selection
 //!   without a merge gets an unreachable one.
 //! * `Loop`: a header block with `OpLoopMerge` only, the body (which starts at the GCN loop
-//!   header), a continue target running the GCN continue block (or branching straight
-//!   back), the merge.
+//!   header), a continue target that only branches back, the merge. A GCN continue block
+//!   runs in the body (review 8d round 2, B1): the body is wrapped in a loop that runs once,
+//!   whose merge holds the continue block's instructions; `continue` branches there, `break`
+//!   too, with a flag that sends it on to the merge.
 //!
 //! A branch is a whole-wave decision (cfg module docs). One invocation per lane evaluates
 //! it as follows ([`cond`]):
@@ -79,6 +81,11 @@ struct LoopCtx {
     break_states: Vec<Flow>,
     /// The loop's instance tag when it is a per-lane loop (model v2, rule R-e).
     tag: Option<u32>,
+    /// A loop whose GCN continue block runs in the body (review 8d round 2, B1): `cont` is
+    /// the merge of the once-loop around the body, which a `break` cannot leave for the
+    /// loop's merge; it sets this `Private` bool and goes to `cont`, where the bool
+    /// sends it on to `merge`.
+    flag: Option<Word>,
 }
 
 /// Whether `r` is the empty region (an arm that goes straight to the merge).
@@ -259,7 +266,14 @@ impl<'p> Emitter<'p> {
             Region::Break => {
                 let l = self.loops.last_mut().ok_or(shape("break outside a loop"))?;
                 l.break_states.push(c.snapshot());
-                let m = l.merge;
+                let (m, flag) = match l.flag {
+                    Some(f) => (l.cont, Some(f)),
+                    None => (l.merge, None),
+                };
+                if let Some(f) = flag {
+                    let t = c.s.boolc(true);
+                    c.s.store(f, t)?;
+                }
                 c.s.b.branch(m)?;
                 Ok(false)
             }
@@ -306,6 +320,16 @@ impl<'p> Emitter<'p> {
             .get(b)
             .ok_or(shape("a block outside the program"))?
             .term)
+    }
+
+    /// The offset of the first instruction of block `b`.
+    fn start_offset(&self, b: BlockId) -> CResult<usize> {
+        Ok(self
+            .p
+            .instructions(b)
+            .first()
+            .ok_or(shape("an empty block"))?
+            .0)
     }
 
     /// The last instruction of block `b`.
@@ -557,21 +581,57 @@ impl<'p> Emitter<'p> {
             .all(|(r, t)| entry.in_visit.get(r) == Some(t)));
         Ctx::foreignize(&mut assume, &keep);
         let (hdr, first, cont, merge) = (c.s.b.id(), c.s.b.id(), c.s.b.id(), c.s.b.id());
+        // Review 8d round 2, B1: the GCN continue block's instructions are translated in a
+        // block of the loop body (`latch`), not in the SPIR-V continue construct: a fault's
+        // return there would leave the continue construct other than by its back edge,
+        // which SPIR-V forbids. The continue target holds only the back edge. A `continue`
+        // from inside a selection may only branch to a merge or continue target of the
+        // innermost loop, so the body runs in a loop that runs once (as an inlined
+        // subroutine does) whose merge is `latch`: a `continue` is a branch to `latch`,
+        // and a `break` goes there too, with `flag` set, and on to the loop's merge.
+        let once = match continue_block {
+            Some(_) => Some((c.s.b.id(), c.s.b.id(), c.s.b.id(), c.s.b.id())),
+            None => None,
+        };
+        let latch = once.map_or(cont, |(_, _, _, l)| l);
+        let flag = match once {
+            Some(_) if exits(self.p, body).brk => {
+                let bt = c.s.t.bool;
+                Some(c.s.global(bt, rspirv::spirv::StorageClass::Private))
+            }
+            _ => None,
+        };
         c.s.b.branch(hdr)?;
         c.s.b.begin_block(Some(hdr))?;
         c.s.b.loop_merge(merge, cont, LoopControl::NONE, [])?;
         c.s.b.branch(first)?;
         c.s.b.begin_block(Some(first))?;
+        // Review 8d round 3, C2: every iteration starts by reading the wave's fault mark,
+        // so after a fault every invocation stops within one iteration of any loop.
+        let at = self.start_offset(header)?;
+        wave_stop(c, at)?;
+        if let Some((ohdr, ofirst, ocont, latch)) = once {
+            if let Some(f) = flag {
+                let no = c.s.boolc(false);
+                c.s.store(f, no)?;
+            }
+            c.s.b.branch(ohdr)?;
+            c.s.b.begin_block(Some(ohdr))?;
+            c.s.b.loop_merge(latch, ocont, LoopControl::NONE, [])?;
+            c.s.b.branch(ofirst)?;
+            c.s.b.begin_block(Some(ofirst))?;
+        }
         c.restore(assume.clone());
         if divergent {
             c.enter_with(tag);
         }
         self.loops.push(LoopCtx {
-            cont,
+            cont: latch,
             merge,
             cont_states: Vec::new(),
             break_states: Vec::new(),
             tag: divergent.then_some(tag),
+            flag,
         });
         let open = self.loop_body(c, body);
         if open? {
@@ -579,13 +639,26 @@ impl<'p> Emitter<'p> {
             if let Some(l) = self.loops.last_mut() {
                 l.cont_states.push(c.snapshot());
             }
-            c.s.b.branch(cont)?;
+            c.s.b.branch(latch)?;
         }
         let mut l = self
             .loops
             .pop()
             .ok_or(shape("a loop without its context"))?;
-        c.s.b.begin_block(Some(cont))?;
+        if let Some((ohdr, _, ocont, _)) = once {
+            // The once-loop's continue target: never reached.
+            c.s.b.begin_block(Some(ocont))?;
+            c.s.b.branch(ohdr)?;
+        }
+        c.s.b.begin_block(Some(latch))?;
+        if let Some(f) = flag {
+            let go = c.s.b.id();
+            let bt = c.s.t.bool;
+            let b = c.s.load(bt, f)?;
+            c.s.b.selection_merge(go, SelectionControl::NONE)?;
+            c.s.b.branch_conditional(b, merge, go, [])?;
+            c.s.b.begin_block(Some(go))?;
+        }
         let at_cont = join_all(&l.cont_states).unwrap_or_else(|| assume.clone());
         c.restore(at_cont);
         let back = match continue_block {
@@ -600,14 +673,14 @@ impl<'p> Emitter<'p> {
                 c.at(o, &i);
                 let lbl = |x: BlockId| -> CResult<Word> {
                     if x == header {
-                        Ok(hdr)
+                        Ok(cont)
                     } else if x == merge_block {
                         Ok(merge)
                     } else {
                         Err(shape("a continue block that leaves for another block"))
                     }
                 };
-                match self.term(cb)? {
+                let s = match self.term(cb)? {
                     Terminator::Branch {
                         cond: cnd,
                         taken,
@@ -652,7 +725,10 @@ impl<'p> Emitter<'p> {
                         s
                     }
                     _ => return Err(CompileError::Shape("a continue block that does not branch")),
-                }
+                };
+                c.s.b.begin_block(Some(cont))?;
+                c.s.b.branch(hdr)?;
+                s
             }
         };
         if divergent {
@@ -758,6 +834,8 @@ impl<'p> Emitter<'p> {
             c.s.b.begin_block(Some(t))?;
             let s0 = c.snapshot();
             outs.push(self.inline(c, va, sub, back)?);
+            // C2: and after every inlined subroutine.
+            wave_stop(c, o)?;
             c.s.b.branch(m)?;
             c.s.b.begin_block(Some(f))?;
             c.restore(s0);
@@ -791,6 +869,7 @@ impl<'p> Emitter<'p> {
             cont_states: Vec::new(),
             break_states: Vec::new(),
             tag: None,
+            flag: None,
         });
         e.ret = Some((1, back));
         let saved = c.prog_va.replace(va);
@@ -808,6 +887,17 @@ impl<'p> Emitter<'p> {
         c.restore(out.clone());
         Ok(out)
     }
+}
+
+/// Stop this invocation with [`Fault::Wave`] when the wave's fault mark is set (review 8d
+/// round 3, C2). Not a fact for [`Flow::lane_fault`]: the mark is set only by a fault, and
+/// the research note proves that the barriers of rule R-M7 stay met.
+fn wave_stop(c: &mut Ctx, o: usize) -> CResult<()> {
+    let f = c
+        .abi
+        .wave_faulted(&mut c.s)
+        .map_err(crate::regs::abi(Some(o)))?;
+    c.fault_stop(Fault::Wave, o, f)
 }
 
 fn join_all(fs: &[Flow]) -> Option<Flow> {
@@ -977,7 +1067,11 @@ mod tests {
         ) -> Result<(), AbiError> {
             unreachable!()
         }
-        fn interpolate(&mut self, _: &mut Spv, _: &Interp) -> Result<Word, AbiError> {
+        fn interpolate(
+            &mut self,
+            _: &mut Spv,
+            _: &Interp,
+        ) -> Result<(Word, Option<Word>), AbiError> {
             unreachable!()
         }
         fn message(
@@ -993,6 +1087,9 @@ mod tests {
             unreachable!()
         }
         fn fault(&mut self, _: &mut Spv, _: Fault, _: usize, _: Word) -> Result<(), AbiError> {
+            unreachable!()
+        }
+        fn wave_faulted(&mut self, _: &mut Spv) -> Result<Word, AbiError> {
             unreachable!()
         }
         fn end(&mut self, _: &mut dyn State) -> Result<(), AbiError> {

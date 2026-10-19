@@ -121,7 +121,7 @@ fn setup(c: &Case) -> (Wave, Regions) {
                 }
             }
             "region" => {
-                mem.regions.insert(num(&v[0]), vec![0; num(&v[1]) as usize]);
+                mem.map(num(&v[0]), num(&v[1]));
             }
             "mem" => {
                 let at = num(&v[0]);

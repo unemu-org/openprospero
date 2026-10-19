@@ -13,31 +13,54 @@ use opgpu_gcn::cfg::{Kind, Program};
 use opgpu_gcn::interp::{self, Env, ImageRequest, Images, InterpError, MemFault, Memory, Wave};
 use opgpu_gcn::Instruction;
 
-/// Memory made of regions; an access outside every region faults.
+/// Memory made of 16 KiB pages; an access outside every page faults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Regions {
-    /// `va -> bytes`.
+    /// Page VA -> its bytes.
     pub regions: BTreeMap<u64, Vec<u8>>,
 }
 
+/// The page size of the page table the recompiler reads guest memory through (port 8d):
+/// the test memory maps whole pages, so that an access faults here exactly when the
+/// table has no entry for it.
+pub const PAGE: u64 = 16 * 1024;
+
 impl Regions {
-    fn find(&mut self, va: u64, len: usize) -> Option<(&mut Vec<u8>, usize)> {
-        let (&base, buf) = self.regions.range_mut(..=va).next_back()?;
-        let off = (va - base) as usize;
-        (off + len <= buf.len()).then_some((buf, off))
+    /// Map the pages covering `[va, va + size)` (zero-filled; pages already mapped keep
+    /// their bytes).
+    pub fn map(&mut self, va: u64, size: u64) {
+        let mut p = va & !(PAGE - 1);
+        while p < va.saturating_add(size.max(1)) {
+            self.regions
+                .entry(p)
+                .or_insert_with(|| vec![0; PAGE as usize]);
+            p += PAGE;
+        }
+    }
+
+    fn byte(&mut self, va: u64) -> Option<&mut u8> {
+        let page = self.regions.get_mut(&(va & !(PAGE - 1)))?;
+        page.get_mut((va & (PAGE - 1)) as usize)
     }
 }
 
 impl Memory for Regions {
     fn read(&mut self, va: u64, out: &mut [u8]) -> Result<(), MemFault> {
-        let n = out.len();
-        let (buf, off) = self.find(va, n).ok_or(MemFault)?;
-        out.copy_from_slice(&buf[off..off + n]);
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = *self.byte(va.wrapping_add(k as u64)).ok_or(MemFault)?;
+        }
         Ok(())
     }
     fn write(&mut self, va: u64, data: &[u8]) -> Result<(), MemFault> {
-        let (buf, off) = self.find(va, data.len()).ok_or(MemFault)?;
-        buf[off..off + data.len()].copy_from_slice(data);
+        // All bytes or none: check first.
+        for k in 0..data.len() {
+            self.byte(va.wrapping_add(k as u64)).ok_or(MemFault)?;
+        }
+        for (k, d) in data.iter().enumerate() {
+            if let Some(b) = self.byte(va.wrapping_add(k as u64)) {
+                *b = *d;
+            }
+        }
         Ok(())
     }
 }

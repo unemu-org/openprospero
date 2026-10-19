@@ -710,8 +710,14 @@ impl Exec<'_, '_, '_> {
             return Err(unsupported(o, i, "v_interp with VSRC = VDST"));
         }
         self.vgpr_ok(o, i, vdst as usize)?;
-        if name != "v_interp_mov_f32" {
+        let mov = name == "v_interp_mov_f32";
+        if !mov {
             self.vgpr_ok(o, i, vsrc as usize)?;
+        }
+        // v_interp_mov's VSRC is a selector (P10, P20, P0): checked before any lane, and
+        // never read as a VGPR (review 8d round 2, I1).
+        if mov && vsrc > 2 {
+            return Err(unsupported(o, i, "v_interp_mov selector 3"));
         }
         let m = fp::Mode::of(self.w.mode);
         if name != "v_interp_mov_f32" && m.round != 0 && self.w.exec != 0 {
@@ -741,7 +747,11 @@ impl Exec<'_, '_, '_> {
                 (Some(a), Some(b), Some(c)) => (a, b, c),
                 _ => return Err(unsupported(o, i, "parameter outside the LDS allocation")),
             };
-            let s = self.w.vgpr[vsrc as usize][l];
+            let s = if mov {
+                0
+            } else {
+                self.w.vgpr[vsrc as usize][l]
+            };
             let d = self.w.vgpr[vdst as usize][l];
             // "D = P10 * S + P0": rounding of the product is an open question; it is
             // rounded here (MAD, not FMA), as v_mad_f32 is.

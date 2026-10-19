@@ -356,6 +356,7 @@ pub(super) fn lane(c: &mut Ctx, l: &mut Lane) -> CResult<Out> {
             let bad = bnot(&mut c.s, ok)?;
             let when = band(&mut c.s, bad, l.live)?;
             c.fault_stop(Fault::DivScale, o, when)?;
+            c.flow.lane_fault = true;
             let a = l.inputs(c, 1)?;
             let r = fp::out(&mut c.s, e, s0, &a)?;
             let f = c.s.boolc(false);
@@ -375,6 +376,7 @@ pub(super) fn lane(c: &mut Ctx, l: &mut Lane) -> CResult<Out> {
             )?;
             let when = band(&mut c.s, vcc, l.live)?;
             c.fault_stop(Fault::DivFmas, o, when)?;
+            c.flow.lane_fault = true;
             let r = fp::fma_flushed(&mut c.s, x, y, z)?;
             Out::D(fp::out(&mut c.s, e, r, &a)?)
         }

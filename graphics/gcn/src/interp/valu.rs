@@ -553,6 +553,8 @@ impl Exec<'_, '_, '_> {
             _ => (s as usize + m0, d as usize + m0),
         };
         let size = self.w.vgprs.min(self.w.vgpr.len());
+        // An out-of-range source reads VGPR0, which must exist (review 8d round 2, I1).
+        self.vgpr_ok(o, i, 0)?;
         for l in 0..LANES {
             if self.w.exec >> l & 1 == 0 {
                 continue;

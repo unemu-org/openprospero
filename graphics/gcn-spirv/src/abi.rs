@@ -152,6 +152,25 @@ pub enum Fault {
     /// A subroutine's `s_setpc_b64` to another address than the one after the call (the
     /// interpreter's `BadReturn`).
     BadReturn,
+    /// A memory access (SMRD, MUBUF, MTBUF) in range of its resource whose word the page
+    /// table does not map, or maps without the needed permission (the interpreter's
+    /// `Memory`; port 8d).
+    Memory,
+    /// A buffer instruction with a V# whose TYPE is not a buffer (the interpreter's
+    /// "resource TYPE is not a buffer").
+    Resource,
+    /// A buffer instruction with a format known only at run time that is packed or
+    /// invalid, or whose number format cannot be read or written at that width (the
+    /// interpreter's "packed or invalid data format", "number format not readable",
+    /// "number format not writable").
+    Format,
+    /// The ABI cannot give a VINTRP result in this lane ([`HostAbi::interpolate`]; the
+    /// interpreter's "parameter outside the LDS allocation").
+    Interp,
+    /// Not a fault of this invocation: another invocation of the wave reported one, and
+    /// this one stopped at its next loop iteration or subroutine return (port 8d review
+    /// round 3, C2: the interpreter stops the whole wave at a fault).
+    Wave,
 }
 
 impl Fault {
@@ -162,8 +181,22 @@ impl Fault {
             Fault::DivFmas => 2,
             Fault::NoSubroutine => 4,
             Fault::BadReturn => 8,
+            Fault::Memory => 16,
+            Fault::Resource => 32,
+            Fault::Format => 64,
+            Fault::Wave => 128,
+            Fault::Interp => 256,
         }
     }
+}
+
+/// A memory access the recompiler asks [`HostAbi::mem_word`] to translate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// A read of the word (the page's read permission).
+    Read,
+    /// A write of the word (the page's write permission).
+    Write,
 }
 
 /// Why the ABI refused.
@@ -222,6 +255,10 @@ pub trait State {
 /// any function.
 pub trait HostAbi {
     /// Before anything else: declare the interface the ABI needs (buffers, builtins).
+    ///
+    /// It runs once per translation attempt, each with a new module (a loop whose header
+    /// facts widen is translated again): an ABI must forget every id of an earlier
+    /// attempt here and reuse none (review A2 of port 8d).
     fn begin(&mut self, spv: &mut Spv) -> Result<(), AbiError>;
     /// The value of `r` at wave start (u32). Called once per register the program reads
     /// before writing it, in a function that runs before the program.
@@ -252,8 +289,12 @@ pub trait HostAbi {
         data: [Word; 4],
         live: Word,
     ) -> Result<(), AbiError>;
-    /// A VINTRP result for this lane (u32 bits of the f32).
-    fn interpolate(&mut self, spv: &mut Spv, i: &Interp) -> Result<Word, AbiError>;
+    /// A VINTRP result for this lane (u32 bits of the f32), and, when the ABI cannot give
+    /// it in some case (the parameters outside the LDS allocation in the test ABI), a bool
+    /// that holds in that case. The recompiler reports it as [`Fault::Interp`] through
+    /// [`HostAbi::fault`] and stops the invocation (port 8d review round 4, M1): an ABI
+    /// never reports a fault of the program by itself, so every fault marks the wave.
+    fn interpolate(&mut self, spv: &mut Spv, i: &Interp) -> Result<(Word, Option<Word>), AbiError>;
     /// An `s_sendmsg` with the M0 and EXEC (lo, hi) it carries.
     fn message(
         &mut self,
@@ -262,9 +303,20 @@ pub trait HostAbi {
         m0: Word,
         exec: [Word; 2],
     ) -> Result<(), AbiError>;
-    /// An `s_barrier`.
+    /// An `s_barrier`: a barrier over the workgroup's waves (guide 4.3; with one wave per
+    /// workgroup, as the interpreter models it, nothing). The recompiler emits it only
+    /// where every invocation of the wave reaches it (port 8d review round 2, B2: the
+    /// conditions of rule R-M7): not under per-lane control flow and after no instruction
+    /// that may stop only some lanes; elsewhere `s_barrier` is a named error. An
+    /// implementation that emits `OpControlBarrier` may rely on this. A stage without a
+    /// barrier (vertex, pixel) returns [`AbiError::Unsupported`], a named error of the
+    /// instruction.
     fn barrier(&mut self, spv: &mut Spv, offset: usize) -> Result<(), AbiError>;
-    /// Report `fault` when `when` (bool) holds.
+    /// Report `fault` when `when` (bool) holds, and then mark the wave faulted (every fault
+    /// of the program goes through here, review round 4, M1): every
+    /// later [`HostAbi::wave_faulted`] in any invocation of the wave gives true once the
+    /// mark is visible (port 8d review round 3, C2). The invocation stops right after (the
+    /// recompiler returns from the program).
     fn fault(
         &mut self,
         spv: &mut Spv,
@@ -272,6 +324,14 @@ pub trait HostAbi {
         offset: usize,
         when: Word,
     ) -> Result<(), AbiError>;
+    /// Whether an invocation of this wave has reported a fault ([`HostAbi::fault`]), as a
+    /// `bool` (port 8d review round 3, C2). The recompiler reads it at the start of every
+    /// loop iteration and after every inlined subroutine, and stops the invocation with
+    /// [`Fault::Wave`] when it holds, so every invocation of a faulted wave ends in bounded
+    /// time, as the interpreter stops the whole wave. The mark must become visible to the
+    /// other invocations of the wave eventually (a device-scope atomic: ASSUMED from the
+    /// Vulkan memory model, which makes atomic writes at a scope eventually visible there).
+    fn wave_faulted(&mut self, spv: &mut Spv) -> Result<Word, AbiError>;
     /// After the program's last instruction (`s_endpgm`).
     ///
     /// The final register state is not an output of a shader: `s_endpgm` terminates the
@@ -288,4 +348,43 @@ pub trait HostAbi {
     fn end(&mut self, state: &mut dyn State) -> Result<(), AbiError>;
     /// After the module's functions: declare the entry point for `main` and its modes.
     fn entry(&mut self, spv: &mut Spv, main: Word) -> Result<(), AbiError>;
+    /// Guest memory (port 8d): the device address (u64) of the 32-bit word at guest VA
+    /// `va` (u64, 4-byte aligned), or 0 when no page maps it or the page lacks the
+    /// permission `access` needs. The recompiler calls it only for an access that the
+    /// instruction makes (in range of its resource, this lane in EXEC), turns the address
+    /// into a `PhysicalStorageBuffer` pointer and makes the access, and reports
+    /// [`Fault::Memory`] for 0. The page table and its walk are the ABI's;
+    /// [`crate::mem::map_walk`] is the walk of the table the research note 8d describes,
+    /// for an ABI that keeps that layout.
+    fn mem_word(&mut self, spv: &mut Spv, va: Word, access: Access) -> Result<Word, AbiError> {
+        let _ = (spv, va, access);
+        Err(AbiError::Unsupported("guest memory"))
+    }
+
+    /// A vector access in this lane to the bytes `bytes` (u32, bits 0-3) of the word at
+    /// guest VA `va` (u64), after both words of the access were translated and before it
+    /// is made. Nothing for the production ABI; the test ABI records the lanes that read
+    /// and write each byte, to report the model boundaries R-M5 and R-M6 of port 8d.
+    fn mem_witness(
+        &mut self,
+        spv: &mut Spv,
+        va: Word,
+        bytes: Word,
+        write: bool,
+    ) -> Result<(), AbiError> {
+        let _ = (spv, va, bytes, write);
+        Ok(())
+    }
+
+    /// A control and memory barrier over the invocations of one wave, emitted where every
+    /// invocation of the wave reaches it (port 8d, rule R-M7: a scalar load before a store).
+    /// Only a compute stage whose workgroup is exactly one wave of 64 invocations has one;
+    /// the default (and a vertex or pixel stage) refuses.
+    fn wave_barrier(&mut self, spv: &mut Spv) -> Result<(), AbiError> {
+        let _ = spv;
+        Err(AbiError::Unsupported(
+            "no barrier over the wave in this stage (a scalar load before a vector store, port \
+             8d rule R-M7)",
+        ))
+    }
 }

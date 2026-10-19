@@ -106,7 +106,14 @@ pub(crate) fn vintrp(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         live,
         float,
     };
-    let r = c.abi.interpolate(&mut c.s, &req).map_err(abi(Some(o)))?;
+    let (r, bad) = c.abi.interpolate(&mut c.s, &req).map_err(abi(Some(o)))?;
+    if let Some(bad) = bad {
+        // Review 8d round 4, M1: as every other fault (the wave's mark, the stop).
+        let u32 = c.s.t.bool;
+        let bad = c.s.op2(rspirv::spirv::Op::LogicalAnd, u32, bad, live)?;
+        c.fault_stop(crate::abi::Fault::Interp, o, bad)?;
+        c.flow.lane_fault = true;
+    }
     let u32 = c.s.t.u32;
     let v = c.s.select(u32, live, r, d)?;
     c.set(StateReg::Vgpr(vdst), v)

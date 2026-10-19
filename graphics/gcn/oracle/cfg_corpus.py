@@ -17,6 +17,14 @@ Each program is assembled to an object with llvm-mc and its .text extracted with
 llvm-objcopy. Output: tests/data/cfg_corpus.txt, one program per line,
 `<name>\\t<loops in the source, or ->\\t<hex dwords>`. Regeneration is deterministic.
 
+A second set (port 8d of graphics/gcn-spirv) goes to tests/data/buffer_corpus.txt in the
+same format: BUFFERS random compute shaders with LLVM's buffer intrinsics (raw and struct
+buffer loads of dwords, bytes, shorts and formats, typed buffer loads, scalar buffer loads,
+some under a divergent condition), then stores of a result to per-lane slots of an output
+buffer (no load after a store: rule R-M1 of port 8d). The arguments fix the registers:
+s[0:3] the input V#, s[4:7] the output V#, s8 SOFFSET, v0 an index, v1 an offset, v2 a
+float.
+
     LLVM=/opt/homebrew/opt/llvm@21/bin python3 -I oracle/cfg_corpus.py
 """
 import os
@@ -32,6 +40,8 @@ LLVM = os.environ.get("LLVM", "/opt/homebrew/opt/llvm@21/bin")
 CPU = "gfx701"
 RANDOM = 150
 SEED = 20261017
+BUFFERS = 60
+BUFFER_SEED = 20261019
 
 
 def run(*args, stdin=None):
@@ -184,6 +194,150 @@ class Gen:
         return text + decl
 
 
+# Typed (MTBUF) formats LLVM's GFX7 encoding takes as dfmt | nfmt << 4: (dfmt, components)
+# with every readable number format; and the writable ones of 4 bytes for the store slot.
+TBUF_READ = [(1, 1), (2, 1), (3, 2), (4, 1), (5, 2), (10, 4), (11, 2), (12, 4), (13, 3), (14, 4)]
+TBUF_WRITE = [(5, 2, [0, 1, 4, 5, 7]), (10, 4, [0, 1, 4, 5])]
+
+
+def vec(n):
+    return "float" if n == 1 else f"<{n} x float>"
+
+
+def suffix(n):
+    return "f32" if n == 1 else f"v{n}f32"
+
+
+def buffer_program(rng):
+    """A random buffer compute shader (see the module docs)."""
+    lines, decls, vals = [], set(), []
+    n = [0]
+
+    def t():
+        n[0] += 1
+        return f"%t{n[0]}"
+
+    def scalar_of(v, k):
+        if k == 1:
+            return v
+        e = t()
+        lines.append(f"  {e} = extractelement <{k} x float> {v}, i32 {rng.randrange(k)}")
+        return e
+
+    def load():
+        kind = rng.choice(["raw", "rawv", "byte", "short", "fmt", "tbuf", "sbuf", "sbufs", "struct"])
+        v = t()
+        if kind == "raw":
+            lines.append(f"  {v} = call float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32> %in, i32 %voff, i32 %soff, i32 0)")
+            decls.add("declare float @llvm.amdgcn.raw.buffer.load.f32(<4 x i32>, i32, i32, i32)")
+            return v
+        if kind == "rawv":
+            k = rng.choice([2, 3, 4])
+            lines.append(f"  {v} = call {vec(k)} @llvm.amdgcn.raw.buffer.load.{suffix(k)}(<4 x i32> %in, i32 %voff, i32 %soff, i32 0)")
+            decls.add(f"declare {vec(k)} @llvm.amdgcn.raw.buffer.load.{suffix(k)}(<4 x i32>, i32, i32, i32)")
+            return scalar_of(v, k)
+        if kind in ("byte", "short"):
+            ty = "i8" if kind == "byte" else "i16"
+            lines.append(f"  {v} = call {ty} @llvm.amdgcn.raw.buffer.load.{ty}(<4 x i32> %in, i32 %voff, i32 %soff, i32 0)")
+            decls.add(f"declare {ty} @llvm.amdgcn.raw.buffer.load.{ty}(<4 x i32>, i32, i32, i32)")
+            f = t()
+            lines.append(f"  {f} = {rng.choice(['uitofp', 'sitofp'])} {ty} {v} to float")
+            return f
+        if kind == "fmt":
+            k = rng.choice([1, 2, 3, 4])
+            lines.append(f"  {v} = call {vec(k)} @llvm.amdgcn.struct.buffer.load.format.{suffix(k)}(<4 x i32> %in, i32 %vidx, i32 0, i32 %soff, i32 0)")
+            decls.add(f"declare {vec(k)} @llvm.amdgcn.struct.buffer.load.format.{suffix(k)}(<4 x i32>, i32, i32, i32, i32)")
+            return scalar_of(v, k)
+        if kind == "tbuf":
+            d, k = rng.choice(TBUF_READ)
+            nf = rng.choice([4, 5, 7]) if d in (4, 11, 13, 14) else rng.choice([0, 1, 2, 3, 4, 5, 6] + ([7] if d in (2, 5, 12) else []))
+            lines.append(f"  {v} = call {vec(k)} @llvm.amdgcn.raw.tbuffer.load.{suffix(k)}(<4 x i32> %in, i32 %voff, i32 %soff, i32 {d | nf << 4}, i32 0)")
+            decls.add(f"declare {vec(k)} @llvm.amdgcn.raw.tbuffer.load.{suffix(k)}(<4 x i32>, i32, i32, i32, i32)")
+            return scalar_of(v, k)
+        if kind in ("sbuf", "sbufs"):
+            off = f"i32 {4 * rng.randrange(16)}" if kind == "sbuf" else "i32 %soff"
+            lines.append(f"  {v} = call float @llvm.amdgcn.s.buffer.load.f32(<4 x i32> %in, {off}, i32 0)")
+            decls.add("declare float @llvm.amdgcn.s.buffer.load.f32(<4 x i32>, i32, i32)")
+            return v
+        lines.append(f"  {v} = call float @llvm.amdgcn.struct.buffer.load.f32(<4 x i32> %in, i32 %vidx, i32 %voff, i32 %soff, i32 0)")
+        decls.add("declare float @llvm.amdgcn.struct.buffer.load.f32(<4 x i32>, i32, i32, i32, i32)")
+        return v
+
+    for _ in range(rng.randint(1, 5)):
+        if rng.random() < 0.3:
+            # under a divergent condition
+            c, then, end = t(), f"then{n[0]}", f"end{n[0]}"
+            lines.append(f"  {c} = fcmp olt float %f, 0.5")
+            pre = lines[-1]
+            here = f"pre{n[0]}"
+            lines.append(f"  br label %{here}")
+            lines.append(f"{here}:")
+            lines.append(f"  br i1 {c}, label %{then}, label %{end}")
+            lines.append(f"{then}:")
+            x = load()
+            lines.append(f"  br label %{end}")
+            lines.append(f"{end}:")
+            ph = t()
+            lines.append(f"  {ph} = phi float [ {x}, %{then} ], [ 0.0, %{here} ]")
+            vals.append(ph)
+            del pre
+        else:
+            vals.append(load())
+    acc = vals[0]
+    for x in vals[1:]:
+        a = t()
+        lines.append(f"  {a} = fadd float {acc}, {x}")
+        acc = a
+    o = t()
+    lines.append(f"  {o} = mul i32 %vidx, 16")
+    if rng.random() < 0.25:
+        q = t()
+        lines.append(f"  {q} = insertelement <4 x float> <float 1.0, float 2.0, float 3.0, float 4.0>, float {acc}, i32 {rng.randrange(4)}")
+        lines.append(f"  call void @llvm.amdgcn.struct.buffer.store.format.v4f32(<4 x float> {q}, <4 x i32> %out, i32 %vidx, i32 0, i32 0, i32 0)")
+        decls.add("declare void @llvm.amdgcn.struct.buffer.store.format.v4f32(<4 x float>, <4 x i32>, i32, i32, i32, i32)")
+    else:
+        slots = rng.sample(["f32", "tbuf", "i8", "i16", "f32b"], rng.randint(1, 4))
+        for sl in slots:
+            if sl in ("f32", "f32b"):
+                k = 0 if sl == "f32" else 12
+                lines.append(f"  call void @llvm.amdgcn.raw.buffer.store.f32(float {acc}, <4 x i32> %out, i32 {o}, i32 {k}, i32 0)")
+                decls.add("declare void @llvm.amdgcn.raw.buffer.store.f32(float, <4 x i32>, i32, i32, i32)")
+            elif sl == "tbuf":
+                d, k, nfs = rng.choice(TBUF_WRITE)
+                nf = rng.choice(nfs)
+                q = t()
+                lines.append(f"  {q} = insertelement {vec(k)} zeroinitializer, float {acc}, i32 0")
+                lines.append(f"  call void @llvm.amdgcn.raw.tbuffer.store.{suffix(k)}({vec(k)} {q}, <4 x i32> %out, i32 {o}, i32 4, i32 {d | nf << 4}, i32 0)")
+                decls.add(f"declare void @llvm.amdgcn.raw.tbuffer.store.{suffix(k)}({vec(k)}, <4 x i32>, i32, i32, i32, i32)")
+            else:
+                ty, k = ("i8", 8) if sl == "i8" else ("i16", 10)
+                b = t()
+                c = t()
+                lines.append(f"  {b} = bitcast float {acc} to i32")
+                lines.append(f"  {c} = trunc i32 {b} to {ty}")
+                lines.append(f"  call void @llvm.amdgcn.raw.buffer.store.{ty}({ty} {c}, <4 x i32> %out, i32 {o}, i32 {k}, i32 0)")
+                decls.add(f"declare void @llvm.amdgcn.raw.buffer.store.{ty}({ty}, <4 x i32>, i32, i32, i32)")
+    head = ("define amdgpu_cs void @main(<4 x i32> inreg %in, <4 x i32> inreg %out, i32 inreg %soff, "
+            "i32 %vidx, i32 %voff, float %f) {\nentry:\n")
+    return head + "\n".join(lines) + "\n  ret void\n}\n" + "\n".join(sorted(decls)) + "\n"
+
+
+def buffers(tmp, version):
+    rng = random.Random(BUFFER_SEED)
+    out = []
+    for k in range(BUFFERS):
+        ir = buffer_program(rng)
+        words = assemble(compile_ll(ir, tmp), tmp)
+        out.append((f"buffer_{k:03}", "-", words))
+    with open(os.path.join(DATA, "buffer_corpus.txt"), "w") as fh:
+        fh.write(f"# generated by graphics/gcn/oracle/cfg_corpus.py; {version}, -mcpu={CPU}, seed {BUFFER_SEED}\n")
+        fh.write("# compute shaders: s[0:3] input V#, s[4:7] output V#, s8 SOFFSET, v0 index, v1 offset, v2 float\n")
+        fh.write("# <name>\\t-\\t<dwords>\n")
+        for name, loops, words in out:
+            fh.write(f"{name}\t{loops}\t{' '.join(f'{w:08x}' for w in words)}\n")
+    print(len(out), "buffer programs")
+
+
 def main():
     out = []
     cfg = os.path.join(DATA, "cfg")
@@ -206,6 +360,10 @@ def main():
             words = assemble(compile_ll(ir, tmp, mem2reg=True), tmp)
             out.append((f"random_{k:03}", str(g.loops), words))
     version = "LLVM " + re.search(r"LLVM version (\S+)", run(f"{LLVM}/llc", "--version")).group(1)
+    # The corpora are LLVM 21.1.8's output; another llc would silently change them.
+    assert version == "LLVM 21.1.8", f"{version}: set LLVM to an llvm@21 (21.1.8) bin directory"
+    with tempfile.TemporaryDirectory() as tmp:
+        buffers(tmp, version)
     with open(os.path.join(DATA, "cfg_corpus.txt"), "w") as fh:
         fh.write(f"# generated by graphics/gcn/oracle/cfg_corpus.py; {version}, -mcpu={CPU}, seed {SEED}\n")
         fh.write("# <name>\\t<loops in the source, or ->\\t<dwords>\n")

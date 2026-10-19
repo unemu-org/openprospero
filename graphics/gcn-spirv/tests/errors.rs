@@ -50,7 +50,7 @@ impl HostAbi for NoLane {
     ) -> Result<(), AbiError> {
         self.0.export(s, e, d, l)
     }
-    fn interpolate(&mut self, s: &mut Spv, i: &Interp) -> Result<Word, AbiError> {
+    fn interpolate(&mut self, s: &mut Spv, i: &Interp) -> Result<(Word, Option<Word>), AbiError> {
         self.0.interpolate(s, i)
     }
     fn message(
@@ -67,6 +67,9 @@ impl HostAbi for NoLane {
     }
     fn fault(&mut self, s: &mut Spv, f: Fault, o: usize, w: Word) -> Result<(), AbiError> {
         self.0.fault(s, f, o, w)
+    }
+    fn wave_faulted(&mut self, s: &mut Spv) -> Result<Word, AbiError> {
+        self.0.wave_faulted(s)
     }
     fn end(&mut self, _: &mut dyn State) -> Result<(), AbiError> {
         Ok(())
@@ -91,11 +94,10 @@ fn shapes_outside_8c_are_named() {
         compile(&p, &mut StateAbi::default()),
         Err(CompileError::Shape(_))
     ));
-    // s_load_dword s0, s[0:1], 0
+    // s_load_dword s0, s[0:1], 0: scalar memory translates since port 8d (its named
+    // errors are in tests/buffer_rules.rs).
     let p = program(&[0xc000_0100, 0xbf81_0000]);
-    let e = compile(&p, &mut StateAbi::default()).unwrap_err();
-    assert_eq!(e.reason(), "scalar memory and buffers (port 8d)");
-    assert!(e.to_string().contains("s_load_dword"), "{e}");
+    assert!(compile(&p, &mut StateAbi::default()).is_ok());
 }
 
 const V_CMP_LT_F32: u32 = 0x7c02_0300; // v_cmp_lt_f32 vcc, v0, v1

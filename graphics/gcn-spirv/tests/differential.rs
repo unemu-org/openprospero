@@ -21,13 +21,13 @@ mod support;
 use std::collections::BTreeMap;
 
 use opgpu_gcn_spirv::compile_with;
-use support::state_abi::{StateAbi, OUT_REC};
+use support::state_abi::StateAbi;
 
-/// Cases pieces 8a to 8c translate and run: scalar and vector ALU, `exp`, `v_interp_*`,
-/// control flow.
-const COVERED: usize = 225;
+/// Cases pieces 8a to 8d translate and run: scalar and vector ALU, `exp`, `v_interp_*`,
+/// control flow, scalar memory and buffers (8d: memory is compared byte by byte).
+const COVERED: usize = 247;
 /// Cases both the interpreter and the recompiler refuse.
-const BOTH_REFUSE: usize = 7;
+const BOTH_REFUSE: usize = 6;
 /// Cases only the recompiler refuses, by reason: later pieces, and the named errors of
 /// chapter 09 and of the design note (section 5).
 const REFUSED: &[(&str, usize)] = &[
@@ -38,7 +38,8 @@ const REFUSED: &[(&str, usize)] = &[
         "a cross-lane operation (needs the whole wave; design note W1)",
         4,
     ),
-    ("scalar memory and buffers (port 8d)", 24),
+    ("buffer atomics (not in port 8d, rule R-M4)", 2),
+    ("s_memtime (the host ABI has no clock)", 1),
 ];
 
 #[test]
@@ -47,6 +48,7 @@ fn interp_cases_agree() {
     let (mut agree, mut agree_refused, mut agree_fault, mut validated) = (0, 0, 0, 0);
     let mut refused: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut bad = Vec::new();
+    let mut boundary: Vec<String> = Vec::new();
     let all = support::cases();
     for c in &all {
         let Some(p) = support::program(c) else {
@@ -56,8 +58,15 @@ fn interp_cases_agree() {
                 .push(c.name.clone());
             continue;
         };
-        let (w0, _) = support::setup(c);
-        let (wf, r) = support::interpret(c, &p);
+        let (w0, mem0) = support::setup(c);
+        let mut mem = mem0.clone();
+        let (wf, r) = support::run_interp_mem(
+            w0.clone(),
+            &mut mem,
+            &p,
+            &BTreeMap::new(),
+            support::STEP_LIMIT,
+        );
         let mut abi = StateAbi::for_wave(&w0);
         let words = match compile_with(&p, &mut abi, &support::options()) {
             Ok(w) => w,
@@ -76,26 +85,29 @@ fn interp_cases_agree() {
             continue;
         }
         validated += 1;
-        let (inp, lds) = support::inputs(&w0);
-        let out = match vk.run(&words, &[&inp, &lds], OUT_REC as usize * 64) {
+        let run = match support::run_mem(&vk, &words, &w0, &mem0) {
             Ok(o) => o,
             Err(e) => {
                 bad.push(format!("{}: run: {e}", c.name));
                 continue;
             }
         };
+        if run.boundary {
+            boundary.push(c.name.clone());
+            continue;
+        }
+        let out = run.out;
         match &r {
-            Ok(o) => match support::compare(&out, &abi.spread, &wf, o, support::nan_mode()) {
+            Ok(o) => match support::compare(&out, &abi.spread, &wf, o, support::nan_mode())
+                .and_then(|()| support::compare_memory(&run.mem, &mem))
+            {
                 Ok(()) => agree += 1,
                 Err(e) => bad.push(format!("{}: {e}", c.name)),
             },
-            Err(e) => {
-                let (_, mem) = support::setup(c);
-                match support::check_faults(&out, &p, &w0, &mem) {
-                    Ok(_) => agree_fault += 1,
-                    Err(f) => bad.push(format!("{}: interpreter {e:?}: {f}", c.name)),
-                }
-            }
+            Err(e) => match support::check_faults(&out, &p, &w0, &mem0) {
+                Ok(_) => agree_fault += 1,
+                Err(f) => bad.push(format!("{}: interpreter {e:?}: {f}", c.name)),
+            },
         }
     }
     eprintln!(
@@ -107,10 +119,14 @@ fn interp_cases_agree() {
     for (why, names) in &refused {
         eprintln!("  refused ({}): {why}", names.len());
     }
+    for b in &boundary {
+        eprintln!("  MODEL BOUNDARY (two lanes wrote one byte, R-M5) {b}");
+    }
     for b in &bad {
         eprintln!("  MISMATCH {b}");
     }
     assert!(bad.is_empty(), "{} mismatches", bad.len());
+    assert!(boundary.is_empty(), "{boundary:?}");
     assert_eq!(agree + agree_fault, validated);
     assert_eq!(validated, COVERED);
     assert_eq!(agree_refused, BOTH_REFUSE);

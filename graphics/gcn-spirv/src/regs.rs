@@ -160,6 +160,13 @@ pub(crate) struct Flow {
     /// instance that may add lanes is allowed only from such a mask of the innermost one
     /// ([`Ctx::in_visit`]).
     pub in_visit: BTreeMap<StateReg, u32>,
+    /// Whether a vector store may have run on some path here (port 8d, rule R-M1: a load
+    /// after it is a named error).
+    pub stored: bool,
+    /// Whether an instruction that may stop some lanes and not others (a vector memory
+    /// access, `v_div_scale_f32`, `v_div_fmas_f32`) may have run on some path here (port
+    /// 8d, rule R-M7: the barrier after a scalar load must be met by every invocation).
+    pub lane_fault: bool,
 }
 
 /// The region tag of a diverged register that no per-lane region may read.
@@ -257,6 +264,8 @@ impl Flow {
                 .filter(|(r, v)| o.in_visit.get(r) == Some(v))
                 .map(|(r, v)| (*r, *v))
                 .collect(),
+            stored: self.stored || o.stored,
+            lane_fault: self.lane_fault || o.lane_fault,
         }
     }
 
@@ -273,6 +282,8 @@ impl Flow {
             && j.consts == self.consts
             && j.exec_kept == self.exec_kept
             && j.in_visit == self.in_visit
+            && j.stored == self.stored
+            && j.lane_fault == self.lane_fault
     }
 }
 
@@ -324,6 +335,8 @@ pub(crate) struct Ctx<'a> {
     /// and SMRD are strict too: an intended over-refusal (no SOPP instruction but a
     /// branch or `s_sendmsg` reads a register, and scalar memory is piece 8d).
     pub scalar_consumer: bool,
+    /// Whether the instruction being translated is SMRD (for the refusal's text only).
+    smrd: bool,
     /// Whether it read a diverged register.
     pub read_diverged: bool,
     /// The VA of the subroutine being inlined, if one is (`s_getpc_b64` in it).
@@ -331,6 +344,8 @@ pub(crate) struct Ctx<'a> {
     /// Whether MODE.VSKIP can be set somewhere in the program (vector instructions are
     /// then emitted under a test of it).
     pub vskip_possible: bool,
+    /// Whether the program (or a subroutine) has a vector store (port 8d, rule R-M7).
+    pub stores_possible: bool,
     /// For a register in [`Flow::exec_and`], a variable holding the wave-wide answer of
     /// a branch on it (u32 0 or 1).
     shadows: BTreeMap<StateReg, Word>,
@@ -364,9 +379,11 @@ impl<'a> Ctx<'a> {
             read_foreign: false,
             exec_live: false,
             scalar_consumer: false,
+            smrd: false,
             read_diverged: false,
             prog_va: None,
             vskip_possible: launch.mode >> 28 & 1 == 1,
+            stores_possible: false,
             shadows: BTreeMap::new(),
             cur: (0, "?"),
             lane_ok: false,
@@ -382,6 +399,7 @@ impl<'a> Ctx<'a> {
             i.format,
             Format::Sop2 | Format::Sopk | Format::Sop1 | Format::Sopc
         ) && !matches!(i.name(), "s_setpc_b64" | "s_swappc_b64");
+        self.smrd = i.format == Format::Smrd;
         self.lane_ok = false;
         self.lane_read = false;
         self.read_diverged = false;
@@ -607,6 +625,12 @@ impl<'a> Ctx<'a> {
             }
             if !self.active(t) {
                 self.read_foreign = true;
+                if !self.scalar_consumer && self.smrd {
+                    return Err(self.err(
+                        "a scalar value written under per-lane control flow is read by a \
+                         scalar memory instruction outside that region (H-pas, not proven)",
+                    ));
+                }
                 if !self.scalar_consumer {
                     return Err(self.err(
                         "a scalar value written under per-lane control flow is read by a \

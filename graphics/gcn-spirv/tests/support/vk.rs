@@ -10,6 +10,10 @@ use std::ffi::CStr;
 
 use ash::vk;
 
+/// Guest memory for [`Vk::run_mem`]: the buffer's words and the patch to apply with its
+/// device address.
+pub type Guest<'a> = (&'a mut Vec<u32>, &'a dyn Fn(u64, &mut [u32]));
+
 pub struct Vk {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -17,6 +21,7 @@ pub struct Vk {
     queue: vk::Queue,
     family: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
+    bda: ash::khr::buffer_device_address::Device,
     pub name: String,
 }
 
@@ -111,25 +116,34 @@ impl Vk {
                 })
                 .collect();
             let subset = c"VK_KHR_portability_subset";
-            let dext = if dexts.iter().any(|e| e == "VK_KHR_portability_subset") {
+            let mut dext = if dexts.iter().any(|e| e == "VK_KHR_portability_subset") {
                 vec![subset.as_ptr()]
             } else {
                 vec![]
             };
+            // Port 8d: guest memory through buffer device addresses (MAP table).
+            if !dexts.iter().any(|e| e == "VK_KHR_buffer_device_address") {
+                return Err(format!("{name}: no VK_KHR_buffer_device_address"));
+            }
+            dext.push(c"VK_KHR_buffer_device_address".as_ptr());
             let prio = [1.0f32];
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
                 .queue_priorities(&prio)];
             let enabled = vk::PhysicalDeviceFeatures::default().shader_int64(true);
+            let mut bda_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default()
+                .buffer_device_address(true);
             let dci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&qci)
                 .enabled_extension_names(&dext)
-                .enabled_features(&enabled);
+                .enabled_features(&enabled)
+                .push_next(&mut bda_features);
             let device = instance
                 .create_device(pd, &dci, None)
                 .map_err(err("create device"))?;
             let queue = device.get_device_queue(family, 0);
             let memory = instance.get_physical_device_memory_properties(pd);
+            let bda = ash::khr::buffer_device_address::Device::new(&instance, &device);
             Ok(Vk {
                 _entry: entry,
                 instance,
@@ -137,6 +151,7 @@ impl Vk {
                 queue,
                 family,
                 memory,
+                bda,
                 name,
             })
         }
@@ -150,6 +165,20 @@ impl Vk {
         inputs: &[&[u32]],
         out_words: usize,
     ) -> Result<Vec<u32>, String> {
+        self.run_mem(spirv, inputs, out_words, None)
+    }
+
+    /// [`Vk::run`] with guest memory (port 8d): `mem` is uploaded to a buffer with a device
+    /// address, bound after the output; `fix` is called with that address to patch `mem`
+    /// before the upload (absolute addresses in the page table), and `mem` holds the
+    /// buffer's contents after the dispatch.
+    pub fn run_mem(
+        &self,
+        spirv: &[u32],
+        inputs: &[&[u32]],
+        out_words: usize,
+        mut mem: Option<Guest<'_>>,
+    ) -> Result<Vec<u32>, String> {
         let d = &self.device;
         // SAFETY: as in `new`; all objects are created and destroyed here, and the queue
         // is idle before anything is freed.
@@ -157,13 +186,22 @@ impl Vk {
             let mut bufs = Vec::new();
             let mut sizes: Vec<usize> = inputs.iter().map(|i| i.len().max(1)).collect();
             sizes.push(out_words.max(1));
+            let mem_at = sizes.len();
+            if let Some((m, _)) = &mem {
+                sizes.push(m.len().max(1));
+            }
             for (k, &n) in sizes.iter().enumerate() {
                 let bytes = (n * 4) as u64;
+                let is_mem = k == mem_at;
+                let usage = if is_mem {
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                } else {
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                };
                 let b = d
                     .create_buffer(
-                        &vk::BufferCreateInfo::default()
-                            .size(bytes)
-                            .usage(vk::BufferUsageFlags::STORAGE_BUFFER),
+                        &vk::BufferCreateInfo::default().size(bytes).usage(usage),
                         None,
                     )
                     .map_err(err("buffer"))?;
@@ -178,14 +216,15 @@ impl Vk {
                                 .contains(want)
                     })
                     .ok_or("no host-visible memory")?;
-                let m = d
-                    .allocate_memory(
-                        &vk::MemoryAllocateInfo::default()
-                            .allocation_size(req.size)
-                            .memory_type_index(ty),
-                        None,
-                    )
-                    .map_err(err("memory"))?;
+                let mut flags = vk::MemoryAllocateFlagsInfo::default()
+                    .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                let mut mai = vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty);
+                if is_mem {
+                    mai = mai.push_next(&mut flags);
+                }
+                let m = d.allocate_memory(&mai, None).map_err(err("memory"))?;
                 d.bind_buffer_memory(b, m, 0).map_err(err("bind"))?;
                 let p = d
                     .map_memory(m, 0, bytes, vk::MemoryMapFlags::empty())
@@ -194,6 +233,15 @@ impl Vk {
                 words.fill(0);
                 if let Some(src) = inputs.get(k) {
                     words[..src.len()].copy_from_slice(src);
+                }
+                if is_mem {
+                    if let Some((src, fix)) = &mut mem {
+                        let base = self.bda.get_buffer_device_address(
+                            &vk::BufferDeviceAddressInfo::default().buffer(b),
+                        );
+                        fix(base, src);
+                        words[..src.len()].copy_from_slice(src);
+                    }
                 }
                 bufs.push((b, m, p, n));
             }
@@ -322,9 +370,15 @@ impl Vk {
                 .map_err(err("wait for the dispatch"))?;
             d.device_wait_idle().map_err(err("device idle"))?;
             let out = {
-                let (_, _, p, n) = bufs[bufs.len() - 1];
+                let (_, _, p, n) = bufs[mem_at - 1];
                 std::slice::from_raw_parts(p, n).to_vec()
             };
+            if let Some((dst, _)) = &mut mem {
+                let (_, _, p, n) = bufs[mem_at];
+                let got = std::slice::from_raw_parts(p, n);
+                let k = dst.len();
+                dst.copy_from_slice(&got[..k]);
+            }
             d.destroy_fence(fence, None);
             d.destroy_command_pool(cp, None);
             d.destroy_descriptor_pool(dp, None);

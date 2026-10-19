@@ -195,6 +195,31 @@ Vulkan: MoltenVK na Macu · Linux bez ekranu w CI · RADV + drm-kmod amdgpu na b
   z interpreterem; reszta to nazwane błędy (najczęściej SCC maski per linia przy `kill`, op-3yj.3).
   Program, który na sprzęcie się nie kończy, nie kończy się też w tłumaczeniu; ograniczenie czasu
   dyspozycji należy do wykonawcy (op-3yj.4).
+- **Pamięć w rekompilatorze (port 8d, `docs/research/port-gcn-spirv-8d.md`).** Shader sam przechodzi
+  tablicę stron wykonawcy (`mem::map_walk`): strona 16 KiB, VA 40 bitów, L1 16 384 wpisów `u64`
+  (`va[39:26]`, najniższe 3 bity zero), L2 4 096 wpisów (`va[25:14]`, bity 0–1 to `PAGE_READ`/
+  `PAGE_WRITE`, bity 2–13 zero), VA ≥ 2^40 niezmapowany, L1 zawsze w pełnym rozmiarze. Kontrakt
+  wykonawcy jest w sekcji „Kontrakt tablicy stron” notatki. Niezmiennik INV-M wymuszają reguły
+  konstrukcyjne:
+  - R-M1: odczyt, który może nastąpić po zapisie w tym samym programie, to nazwany błąd;
+  - R-M2: każdy dostęp wektorowy tylko pod własnym, dokładnym bitem EXEC;
+  - R-M3: odczyt skalarny w obszarze per linia dostaje znacznik obszaru, adres czytany ściśle;
+  - R-M4: atomiki to nazwany błąd (do pierwszej gry, która ich potrzebuje);
+  - R-M7: w programie z zapisem wektorowym po każdym odczycie skalarnym stoi bariera nad falą;
+    poza poziomem 0, po instrukcji mogącej zatrzymać część linii albo w VS/PS to nazwany błąd.
+    Stąd **kontrakt wykonawcy: w compute grupa robocza to dokładnie jedna fala 64 wywołań**.
+  Granice przyjęte jako założenie (ASSUMED), zgłaszane przez ABI testowe jako „MODEL BOUNDARY”:
+  R-M5 (linie nie zapisują tego samego bajtu) i R-M6 (linia nie zapisuje bajtu, który inna linia
+  odczytała, i odwrotnie). Zapisy krótsze niż słowo to atomowe AND i OR; konwersje formatów to dokładne
+  ścieżki całkowite.
+  **Model błędu (review rundy 3–4):** każdy błąd programu idzie przez `HostAbi::fault`, który
+  ustawia znacznik fali. Rekompilator czyta go na początku każdej iteracji pętli i po każdym
+  wstawionym podprogramie, więc po błędzie każde wywołanie kończy się najpóźniej po jednym obrocie
+  (`Fault::Wave`); widoczność atomiku w zasięgu urządzenia jest ASSUMED z modelu pamięci Vulkana.
+  Stan po błędzie jest nieokreślony (S2), wykonawca zgłasza błąd dyspozycji. Koszt (MEASURED,
+  MoltenVK): około 0,16 µs na obrót pętli bez dostępu do pamięci, na korpusach niewidoczny.
+  Pokrycie (MEASURED): unemups4 157/201, `interp_cases` 246 zgodnych, LLVM 60, LLVM bufory 33
+  (R-M7 kosztuje tu 26 programów; luzowanie: op-3yj.6).
 - **Pozostałe ustalenia portu 8:** skok `s_cbranch_vcc*` po rozbieżnym `v_cmp` dostaje lekką analizę
   jednolitości, a co nieudowodnione, to nazwany błąd; emiter SPIR-V to `rspirv` (Apache-2.0); wejścia
   startowe shadera z `RSRC2` dekoduje `opgpu-drawstate`; test różnicowy działa na MoltenVK, lavapipe
@@ -223,7 +248,7 @@ Strategia: S10 (`op-5ry.14`).
 | Dekoder GCN (GFX7) | `graphics/gcn` (`opgpu-gcn`): wszystkie 17 kodowań, 1 189 opcode'ów z przewodnika ISA Sea Islands z erratami potwierdzonymi przez LLVM i ACO; nazwany błąd zamiast „nieznanej instrukcji”; wyrocznia: 20 724 kodowań z `llvm-mc -mcpu=gfx701` (LLVM nie deasembluje GFX7, więc korpus powstaje przez asemblację); interpreter i GCN → SPIR-V to kolejne fragmenty (port 5) |
 | Przepływ sterowania GCN | `graphics/gcn::cfg`: zasięg programu z przejścia od offsetu 0 (GNM podaje adres, nie długość), warunki `s_cbranch_*` całofalowe jak w przewodniku ISA (VCCZ = VCC == 0), wywołanie fetch shadera jako terminator `Call` bez sklejania strumieni, drzewo regionów dla SPIR-V; każdy nieobsługiwany kształt to nazwany błąd (port 6) |
 | Interpreter GCN | `graphics/gcn::interp`: fala 64 linii po `cfg::Program`, warunki całofalowe, MODE (denormale, IEEE, DX10_CLAMP), pamięć przez trait, obrazy przez trait `Images` (adresowanie tekseli i filtrowanie to jednostka tekstur, poza przewodnikiem); 591 opcode'ów z cytatem strony przewodnika; przypadki testowe w `tests/data/interp_cases.txt` do odtworzenia na PS4; 35 otwartych pytań semantycznych (port 7) |
-| Rekompilator GCN → SPIR-V | `graphics/gcn-spirv` (`opgpu-gcn-spirv`, `rspirv`): jedno wywołanie na linię, rejestry bez wartości domyślnych, wąski `HostAbi` należący do wykonawcy; 8a: SALU, `exp`, `v_interp`; 8b: VALU z maskami per linia (`Spread`: Wave/Lane/Any; maska linii czytana jako wartość to nazwany błąd), polityka float z S21, statyczna kontrola indeksów rejestrów względem przydziału, wspólna z interpreterem tablica typów operandów; 8c: przepływ sterowania z drzewa regionów, skoki całofalowe, analiza jednolitości VCC, model per linia „tylko zawężanie”, wklejone wywołanie fetch shadera; reszta to nazwany `CompileError`; testy na MoltenVK (`spirv-val`, test różnicowy z interpreterem) |
+| Rekompilator GCN → SPIR-V | `graphics/gcn-spirv` (`opgpu-gcn-spirv`, `rspirv`): jedno wywołanie na linię, rejestry bez wartości domyślnych, wąski `HostAbi` należący do wykonawcy; 8a: SALU, `exp`, `v_interp`; 8b: VALU z maskami per linia (`Spread`: Wave/Lane/Any; maska linii czytana jako wartość to nazwany błąd), polityka float z S21, statyczna kontrola indeksów rejestrów względem przydziału, wspólna z interpreterem tablica typów operandów; 8c: przepływ sterowania z drzewa regionów, skoki całofalowe, analiza jednolitości VCC, model per linia „tylko zawężanie”, wklejone wywołanie fetch shadera; 8d: SMRD i bufory przez VA z tablicą stron w shaderze, formaty, reguły pamięci R-M1–R-M7, znacznik błędu fali; reszta to nazwany `CompileError`; testy na MoltenVK (`spirv-val`, test różnicowy z interpreterem) |
 | Transport vhost-user (host) | `graphics/transport/vhost` (`opgpu-vhost`, Rust, tylko libc); po stronie QEMU urządzenie `vhost-user-test-device-pci` z naszym ID, pamięć gościa `memory-backend-shm,share=on` (S09) |
 | Transport lokalny (bare metal) | `graphics/transport/local` |
 | AGC (M7) | `graphics/agc/` |

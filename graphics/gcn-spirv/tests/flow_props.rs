@@ -515,6 +515,11 @@ fn cfg_shapes_translate_or_name_the_reason() {
             skipped += 1;
             continue;
         }
+        // Review 8d round 3, C2: not on the GPU when a lane's path does not end alone.
+        if res.is_err() && !support::lanes_end(&p, &w0, &Regions::default(), &BTreeMap::new()) {
+            skipped += 1;
+            continue;
+        }
         if let Err(e) = support::spirv_val(&format!("cfg_{k}"), &words) {
             bad.push(format!("{k}: spirv-val: {e}"));
             continue;
@@ -545,7 +550,7 @@ fn cfg_shapes_translate_or_name_the_reason() {
     assert!(bad.is_empty(), "{} mismatches", bad.len());
     // Exact counts (review T4): translated, run, agree, step limit.
     let translated = outcome.get("translated").copied().unwrap_or(0);
-    assert_eq!((translated, runs, agree, skipped), (8124, 150, 137, 13));
+    assert_eq!((translated, runs, agree, skipped), (8126, 150, 136, 14));
 }
 
 /// The counts of `random_structured_programs_agree` (MEASURED; the generator is
@@ -623,4 +628,128 @@ fn exec_and_branch_in_a_region_agrees_for_every_exec() {
         }
     }
     assert_eq!(n, 10);
+}
+
+/// Port 8d review round 2, B1: instructions that may end an invocation early (a fault's
+/// return) or emit their own selections: `s_buffer_load_dword s12, s[4:7], 0x27`,
+/// `s_load_dword s12, s[4:5], 0`, `buffer_load_dword v3, v6, s[4:7], 0 offen`,
+/// `buffer_store_dword v4, v0, s[4:7], 0 offen`, `v_div_scale_f32 v8, vcc, v5, v5, v5`,
+/// `v_div_fmas_f32 v8, v5, v5, v5` and `s_barrier`.
+const FAULTING: [&[u32]; 7] = [
+    &[0xc206_0527],
+    &[0xc006_0500],
+    &[0xe030_1000, 0x8001_0306],
+    &[0xe070_1000, 0x8001_0400],
+    &[0xd2da_6a08, 0x0416_0b05],
+    &[0xd2de_0008, 0x0416_0b05],
+    &[0xbf8a_0000],
+];
+
+/// `cfg_program` with the instructions of [`FAULTING`] put in random blocks (without the
+/// store when `store` is false: rule R-M7 refuses a scalar load in a program with one).
+fn cfg_fault_program(r: &mut Rng, len: usize, store: bool) -> Vec<u32> {
+    let mut w = Vec::new();
+    for _ in 0..len {
+        let rel = |r: &mut Rng, at: usize| -> u32 {
+            let t = r.below(len as u64 + 2) as i64 - 1;
+            u32::from((t - at as i64 - 1) as i16 as u16)
+        };
+        let at = w.len();
+        match r.below(24) {
+            0..=5 => w.push(0xbf80_0000),
+            6 => w.push(0xbf81_0000),
+            7 | 8 => w.push(0xbf82_0000 | rel(r, at)),
+            9..=13 => {
+                let op = 4 + r.below(6) as u32;
+                w.push(0xbf80_0000 | op << 16 | rel(r, at));
+            }
+            14 => {
+                w.push(0xbe80_03ff);
+                w.push(r.next() as u32);
+            }
+            15 => w.push(0xbe80_2100),
+            16 => w.push(0x8a82_6a02),
+            17 => w.push(0xbe82_047e),
+            _ => {
+                let k = r.below(FAULTING.len() as u64) as usize;
+                if k != 3 || store {
+                    w.extend(FAULTING[k]);
+                }
+            }
+        }
+    }
+    w.push(0xbf81_0000);
+    w
+}
+
+const FAULT_PROGRAMS: usize = 12_000;
+
+/// B1 audit: every module `compile_full` returns `Ok` for passes spirv-val, over random
+/// branch graphs with instructions that may end an invocation early in random blocks
+/// (latches, arms, loop bodies, before an `s_endpgm`), and a subroutine with such an
+/// instruction and a return in each arm registered for the calls.
+#[test]
+fn every_module_returned_is_valid_spirv() {
+    // `v_div_scale_f32 v8, vcc, v5, v5, v5; s_cmp_eq_u32 s5, 0; s_cbranch_scc1 +2;
+    // buffer_load_dword v3, v6, s[4:7], 0 offen; s_setpc_b64 s[2:3]; s_setpc_b64 s[2:3]`
+    let sub = [
+        0xd2da_6a08,
+        0x0416_0b05,
+        0xbf06_8005,
+        0xbf85_0003,
+        0xe030_1000,
+        0x8001_0306,
+        0xbe80_2002,
+        0xbe80_2002,
+    ];
+    let mut subs = BTreeMap::new();
+    subs.insert(0x2000, Program::build(&sub, Kind::Subroutine).unwrap());
+    let mut r = Rng(0xb1b1_2026_1018_0001);
+    let mut outcome: BTreeMap<String, usize> = BTreeMap::new();
+    let mut modules = Vec::new();
+    for k in 0..FAULT_PROGRAMS {
+        let code = cfg_fault_program(&mut r, 4 + (k % 40), k % 2 == 0);
+        let Ok(p) = Program::build(&code, Kind::Shader) else {
+            *outcome.entry("cfg refuses".into()).or_default() += 1;
+            continue;
+        };
+        let mut abi = StateAbi::default();
+        match opgpu_gcn_spirv::compile_full(&p, &subs, &mut abi, &support::options()) {
+            Ok(w) => {
+                *outcome.entry("translated".into()).or_default() += 1;
+                modules.push((k, code, w));
+            }
+            Err(e) => *outcome.entry(e.reason().to_string()).or_default() += 1,
+        }
+    }
+    let bad: Vec<String> = std::thread::scope(|s| {
+        let per = modules.len().div_ceil(8).max(1);
+        let hs: Vec<_> = modules
+            .chunks(per)
+            .map(|ch| {
+                s.spawn(move || {
+                    ch.iter()
+                        .filter_map(|(k, code, w)| {
+                            support::spirv_val(&format!("fault_cfg_{k}"), w)
+                                .err()
+                                .map(|e| format!("{k} {code:08x?}: {e}"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    eprintln!("{FAULT_PROGRAMS} CFG shapes with faults: {outcome:#?}");
+    for b in bad.iter().take(5) {
+        eprintln!("  INVALID {b}");
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {} modules invalid",
+        bad.len(),
+        modules.len()
+    );
+    let translated = outcome.get("translated").copied().unwrap_or(0);
+    assert_eq!(translated, 3320);
 }

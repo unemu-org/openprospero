@@ -12,6 +12,13 @@
 //!   exports in which the lane is in EXEC are recorded: what a lane outside EXEC exports
 //!   has no effect, and under per-lane control flow (port 8c) a lane may skip it.
 //!
+//! * Binding 3 (`MEM`, port 8d), when the program touches guest memory: the page table, the
+//!   pages and the owner map of [`super::memory`], reached through device addresses. Words
+//!   0-1 hold the device address of level 1 of the page table, 2-3 that of the first page,
+//!   4 the word index of the owner map: per byte of the pages, the lane (plus one) that
+//!   last wrote it, so that two lanes writing one byte are reported as the model boundary
+//!   R-M5 ([`FAULT_BOUNDARY`]), not compared.
+//!
 //! `v_interp_*` reads its parameters from the LDS image exactly as `gcn::interp` does
 //! (guide 10.3.2; layout ASSUMED there, `Q-interp-layout`): the production ABI (port 9)
 //! takes them from the rasterizer instead.
@@ -36,6 +43,10 @@ pub const LDS_BYTES: u32 = 111;
 pub const FAULTS: u32 = REC;
 /// First export word of each output record.
 pub const EXPORTS: u32 = REC + 2;
+/// The wave's fault mark (port 8d review round 3, C2): word `REC + 1` of lane 0's output
+/// record (unused otherwise), set by an atomic OR at every fault, read at every loop
+/// iteration and subroutine return ([`HostAbi::wave_faulted`]).
+pub const WAVE_FAULT: u32 = REC + 1;
 /// Exports the ABI can record.
 pub const MAX_EXPORTS: usize = 8;
 /// First message word.
@@ -46,9 +57,12 @@ pub const MAX_MESSAGES: usize = 4;
 pub const OUT_REC: u32 = MESSAGES + 4 * MAX_MESSAGES as u32;
 /// Fault bit: a `v_interp_*` parameter outside the LDS allocation (`gcn::interp`'s
 /// "parameter outside the LDS allocation").
-pub const FAULT_INTERP_LDS: u32 = 1 << 8;
+pub const FAULT_INTERP_LDS: u32 = 1 << 8; // Fault::Interp.bit()
 /// Fault bit: more exports or messages than the record holds.
 pub const FAULT_RECORDS: u32 = 1 << 9;
+/// Not a fault: two lanes wrote the same byte (port 8d, model boundary R-M5); the run is
+/// reported as such, not compared.
+pub const FAULT_BOUNDARY: u32 = 1 << 10;
 /// The code VA every program runs at (as `gcn`'s interp_cases test).
 pub const CODE_VA: u64 = 0x1000_0000;
 
@@ -110,6 +124,13 @@ pub struct StateAbi {
     index_var: Word,
     exports: Word,
     messages: Word,
+    /// The `MEM` buffer (binding 3), declared on first use.
+    mem: Word,
+    /// The block type of the buffers (a runtime array of `u32`).
+    block: Word,
+    /// Whether the stage has a barrier over the wave ([`HostAbi::wave_barrier`]): this
+    /// ABI's compute workgroup is one wave; false stands for a vertex or pixel stage.
+    pub wave_barrier: bool,
 }
 
 impl Default for StateAbi {
@@ -126,6 +147,9 @@ impl Default for StateAbi {
             index_var: 0,
             exports: 0,
             messages: 0,
+            mem: 0,
+            block: 0,
+            wave_barrier: true,
         }
     }
 }
@@ -280,8 +304,148 @@ impl StateAbi {
     }
 }
 
+impl StateAbi {
+    /// The `MEM` buffer, declared on first use (after `begin`'s types exist).
+    fn mem_buffer(&mut self, spv: &mut Spv) -> Word {
+        if self.mem == 0 {
+            self.mem = Self::buffer(spv, self.block, 3, false);
+        }
+        self.mem
+    }
+
+    fn mem_get(&mut self, spv: &mut Spv, word: u32) -> R<Word> {
+        let m = self.mem_buffer(spv);
+        let k = spv.u32c(word);
+        let p = self.element(spv, m, k)?;
+        let u32 = spv.t.u32;
+        Ok(spv.load(u32, p)?)
+    }
+}
+
 impl HostAbi for StateAbi {
+    fn mem_word(
+        &mut self,
+        spv: &mut Spv,
+        va: Word,
+        access: opgpu_gcn_spirv::abi::Access,
+    ) -> R<Word> {
+        let (lo, hi) = (self.mem_get(spv, 0)?, self.mem_get(spv, 1)?);
+        let root = spv.pack(lo, hi)?;
+        let write = access == opgpu_gcn_spirv::abi::Access::Write;
+        Ok(opgpu_gcn_spirv::mem::map_walk(spv, root, va, write)?)
+    }
+
+    fn mem_witness(&mut self, spv: &mut Spv, va: Word, bytes: Word, write: bool) -> R<()> {
+        // The owner map: three words per byte of the pages: the lane (plus one) that wrote
+        // it, and the mask of lanes (two words) that read it with a vector load. A write by
+        // another lane than an earlier writer (R-M5) or reader (R-M6), or a read of a byte
+        // another lane wrote, is a model boundary. Both sides of each pair check, so the
+        // order in which the host runs the invocations does not matter.
+        let (lo, hi) = (self.mem_get(spv, 0)?, self.mem_get(spv, 1)?);
+        let root = spv.pack(lo, hi)?;
+        let addr = opgpu_gcn_spirv::mem::map_walk(spv, root, va, write)?;
+        let (u32, u64, bt) = (spv.t.u32, spv.u64(), spv.t.bool);
+        let (blo, bhi) = (self.mem_get(spv, 2)?, self.mem_get(spv, 3)?);
+        let heap = spv.pack(blo, bhi)?;
+        let owner = self.mem_get(spv, 4)?;
+        let z64 = spv.u64c(0);
+        let mapped = spv.cmp(Op::INotEqual, addr, z64)?;
+        let off = spv.sub(u64, addr, heap)?;
+        let off = spv.select(u64, mapped, off, z64)?;
+        let off = spv.op1(Op::UConvert, u32, off)?;
+        let lane = self.lane(spv)?;
+        let one = spv.u32c(1);
+        let me = spv.add(u32, lane, one)?;
+        let k31 = spv.u32c(31);
+        let sh = spv.and(u32, lane, k31)?;
+        let my_bit = spv.shl(u32, one, sh)?;
+        let k32 = spv.u32c(32);
+        let high = spv.cmp(Op::UGreaterThanEqual, lane, k32)?;
+        let m = self.mem_buffer(spv);
+        // Device scope, acquire-release on buffer memory (review 8d round 2, B4): every
+        // access here is a read-modify-write, so an RMW reads the last value before it in
+        // the location's modification order and, acquire-release, orders the access after
+        // it; relaxed, the store-buffering pattern (each side writes its word, then reads
+        // the other's) could miss the clash on both sides.
+        let sem = (opgpu_gcn_spirv::rspirv::spirv::MemorySemantics::ACQUIRE_RELEASE
+            | opgpu_gcn_spirv::rspirv::spirv::MemorySemantics::UNIFORM_MEMORY)
+            .bits();
+        let (scope, sem, z) = (spv.u32c(1), spv.u32c(sem), spv.u32c(0));
+        let no = spv.boolc(false);
+        let mut clash = no;
+        for k in 0..4u32 {
+            let bit = spv.u32c(1 << k);
+            let b = spv.and(u32, bytes, bit)?;
+            let set = spv.nz(b)?;
+            let go = spv.op2(Op::LogicalAnd, bt, set, mapped)?;
+            let kk = spv.u32c(k);
+            let byte = spv.add(u32, off, kk)?;
+            let k3 = spv.u32c(3);
+            let idx = spv.op2(Op::IMul, u32, byte, k3)?;
+            let idx = spv.add(u32, owner, idx)?;
+            let pw = self.element(spv, m, idx)?;
+            let i1 = spv.add(u32, idx, one)?;
+            let p_lo = self.element(spv, m, i1)?;
+            let two = spv.u32c(2);
+            let i2 = spv.add(u32, idx, two)?;
+            let p_hi = self.element(spv, m, i2)?;
+            let c = if write {
+                spv.guarded(bt, go, no, |s| {
+                    let old = s.b.atomic_exchange(u32, None, pw, scope, sem, me)?;
+                    let other = s.cmp(Op::INotEqual, old, z)?;
+                    let not_me = s.cmp(Op::INotEqual, old, me)?;
+                    let w = s.op2(Op::LogicalAnd, bt, other, not_me)?;
+                    let rl = s.b.atomic_or(u32, None, p_lo, scope, sem, z)?;
+                    let rh = s.b.atomic_or(u32, None, p_hi, scope, sem, z)?;
+                    // Readers other than this lane.
+                    let not_bit = s.not(u32, my_bit)?;
+                    let all = s.u32c(u32::MAX);
+                    let mine_lo = s.select(u32, high, all, not_bit)?;
+                    let mine_hi = s.select(u32, high, not_bit, all)?;
+                    let ol = s.and(u32, rl, mine_lo)?;
+                    let oh = s.and(u32, rh, mine_hi)?;
+                    let o = s.or(u32, ol, oh)?;
+                    let r = s.nz(o)?;
+                    s.op2(Op::LogicalOr, bt, w, r)
+                })?
+            } else {
+                spv.guarded(bt, go, no, |s| {
+                    let lo_bit = s.select(u32, high, z, my_bit)?;
+                    let hi_bit = s.select(u32, high, my_bit, z)?;
+                    s.b.atomic_or(u32, None, p_lo, scope, sem, lo_bit)?;
+                    s.b.atomic_or(u32, None, p_hi, scope, sem, hi_bit)?;
+                    let wr = s.b.atomic_or(u32, None, pw, scope, sem, z)?;
+                    let other = s.cmp(Op::INotEqual, wr, z)?;
+                    let not_me = s.cmp(Op::INotEqual, wr, me)?;
+                    s.op2(Op::LogicalAnd, bt, other, not_me)
+                })?
+            };
+            clash = spv.op2(Op::LogicalOr, bt, clash, c)?;
+        }
+        self.fault_bit(spv, FAULT_BOUNDARY, clash)
+    }
+
+    fn wave_barrier(&mut self, spv: &mut Spv) -> R<()> {
+        if !self.wave_barrier {
+            return Err(AbiError::Unsupported(
+                "no barrier over the wave in this stage (a scalar load before a vector \
+                 store, port 8d rule R-M7)",
+            ));
+        }
+        // The workgroup is the wave: a control barrier with acquire-release on buffer
+        // memory, at workgroup scope.
+        let wg = spv.u32c(opgpu_gcn_spirv::rspirv::spirv::Scope::Workgroup as u32);
+        let sem = spv.u32c(
+            (opgpu_gcn_spirv::rspirv::spirv::MemorySemantics::ACQUIRE_RELEASE
+                | opgpu_gcn_spirv::rspirv::spirv::MemorySemantics::UNIFORM_MEMORY)
+                .bits(),
+        );
+        Ok(spv.b.control_barrier(wg, wg, sem)?)
+    }
+
     fn begin(&mut self, spv: &mut Spv) -> R<()> {
+        // Each attempt is a new module: no id of an earlier one survives (review A2).
+        self.mem = 0;
         let u32 = spv.t.u32;
         let arr = spv.b.type_runtime_array(u32);
         spv.b
@@ -290,6 +454,7 @@ impl HostAbi for StateAbi {
         spv.b.decorate(st, Decoration::Block, []);
         spv.b
             .member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        self.block = st;
         self.input = Self::buffer(spv, st, 0, true);
         self.lds = Self::buffer(spv, st, 1, true);
         self.output = Self::buffer(spv, st, 2, false);
@@ -364,7 +529,7 @@ impl HostAbi for StateAbi {
         Ok(())
     }
 
-    fn interpolate(&mut self, spv: &mut Spv, i: &Interp) -> R<Word> {
+    fn interpolate(&mut self, spv: &mut Spv, i: &Interp) -> R<(Word, Option<Word>)> {
         let u32 = spv.t.u32;
         let m0 = i.m0;
         let ffff = spv.u32c(0xffff);
@@ -398,15 +563,9 @@ impl HostAbi for StateAbi {
         let inside = spv.cmp(Op::ULessThanEqual, end, size)?;
         let bt = spv.t.bool;
         let outside = spv.op1(Op::LogicalNot, bt, inside)?;
-        let bad = spv.op2(Op::LogicalAnd, bt, outside, i.live)?;
-        let faults = self.at(spv, OUT_REC, FAULTS)?;
-        let p = self.element(spv, self.output, faults)?;
-        let cur = spv.load(u32, p)?;
-        let bit = spv.u32c(FAULT_INTERP_LDS);
-        let z = spv.u32c(0);
-        let add = spv.select(u32, bad, bit, z)?;
-        let nv = spv.or(u32, cur, add)?;
-        spv.store(p, nv)?;
+        // Reported by the recompiler (Fault::Interp), which stops the invocation and marks
+        // the wave (review 8d round 4, M1).
+        let _ = bt;
         let three = spv.u32c(3);
         let words = spv.add(u32, size, three)?;
         let words = spv.shr(u32, words, two)?;
@@ -423,13 +582,14 @@ impl HostAbi for StateAbi {
         let (p0, p10, p20) = (bits[0], bits[1], bits[2]);
         // As `gcn::interp`: a v_mad_f32 under the program's MODE (the recompiler's own
         // float lowering, so the host's denormal flushing does not leak in).
-        match i.op {
-            InterpOp::P1 => mad(spv, i.float, p10, i.s, p0),
-            InterpOp::P2 => mad(spv, i.float, p20, i.s, i.d),
-            InterpOp::Mov(0) => Ok(p10),
-            InterpOp::Mov(1) => Ok(p20),
-            InterpOp::Mov(_) => Ok(p0),
-        }
+        let v = match i.op {
+            InterpOp::P1 => mad(spv, i.float, p10, i.s, p0)?,
+            InterpOp::P2 => mad(spv, i.float, p20, i.s, i.d)?,
+            InterpOp::Mov(0) => p10,
+            InterpOp::Mov(1) => p20,
+            InterpOp::Mov(_) => p0,
+        };
+        Ok((v, Some(outside)))
     }
 
     fn message(&mut self, spv: &mut Spv, m: &Message, m0: Word, exec: [Word; 2]) -> R<()> {
@@ -450,6 +610,12 @@ impl HostAbi for StateAbi {
     }
 
     fn barrier(&mut self, _spv: &mut Spv, _offset: usize) -> R<()> {
+        // A stage without a barrier over the wave has no `s_barrier` either.
+        if !self.wave_barrier {
+            return Err(AbiError::Unsupported(
+                "s_barrier in a stage without a barrier (vertex, pixel)",
+            ));
+        }
         // The workgroup is one wave: `s_barrier` has no effect (as in `gcn::interp`).
         Ok(())
     }
@@ -462,7 +628,35 @@ impl HostAbi for StateAbi {
         let (bit, z) = (spv.u32c(f.bit()), spv.u32c(0));
         let add = spv.select(u32, when, bit, z)?;
         let nv = spv.or(u32, cur, add)?;
-        Ok(spv.store(p, nv)?)
+        spv.store(p, nv)?;
+        if f == Fault::Wave {
+            // A stop because the mark is already set.
+            return Ok(());
+        }
+        // The wave's mark (review 8d round 3, C2): an atomic OR into WAVE_FAULT, only when
+        // the fault happens (review round 4, m1).
+        let _ = z;
+        let one = spv.u32c(1);
+        let k = spv.u32c(WAVE_FAULT);
+        let pw = self.element(spv, self.output, k)?;
+        let scope = spv.u32c(opgpu_gcn_spirv::rspirv::spirv::Scope::Device as u32);
+        let sem = spv.u32c(0);
+        spv.when(when, |s| {
+            s.b.atomic_or(u32, None, pw, scope, sem, one)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn wave_faulted(&mut self, spv: &mut Spv) -> R<Word> {
+        let u32 = spv.t.u32;
+        let k = spv.u32c(WAVE_FAULT);
+        let pw = self.element(spv, self.output, k)?;
+        let scope = spv.u32c(opgpu_gcn_spirv::rspirv::spirv::Scope::Device as u32);
+        let sem = spv.u32c(0);
+        let v = spv.b.atomic_load(u32, None, pw, scope, sem)?;
+        let z = spv.u32c(0);
+        Ok(spv.cmp(Op::INotEqual, v, z)?)
     }
 
     fn end(&mut self, state: &mut dyn State) -> R<()> {

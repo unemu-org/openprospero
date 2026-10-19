@@ -87,28 +87,49 @@ fn value(s: &str, l: usize) -> u32 {
     }
 }
 
-/// Memory made of regions; an access outside every region faults.
+/// Memory made of 16 KiB pages (page VA -> bytes); an access outside every page faults.
 #[derive(Debug, Clone, Default)]
 pub struct Regions(pub BTreeMap<u64, Vec<u8>>);
 
+/// The page size of the page table the recompiler reads guest memory through (port 8d):
+/// the test memory maps whole pages, so that an access faults here exactly when the
+/// table has no entry for it.
+pub const PAGE: u64 = 16 * 1024;
+
 impl Regions {
-    fn find(&mut self, va: u64, len: usize) -> Option<(&mut Vec<u8>, usize)> {
-        let (&base, buf) = self.0.range_mut(..=va).next_back()?;
-        let off = (va - base) as usize;
-        (off + len <= buf.len()).then_some((buf, off))
+    /// Map the pages covering `[va, va + size)` (zero-filled; pages already mapped keep
+    /// their bytes).
+    pub fn map(&mut self, va: u64, size: u64) {
+        let mut p = va & !(PAGE - 1);
+        while p < va.saturating_add(size.max(1)) {
+            self.0.entry(p).or_insert_with(|| vec![0; PAGE as usize]);
+            p += PAGE;
+        }
+    }
+
+    fn byte(&mut self, va: u64) -> Option<&mut u8> {
+        let page = self.0.get_mut(&(va & !(PAGE - 1)))?;
+        page.get_mut((va & (PAGE - 1)) as usize)
     }
 }
 
 impl Memory for Regions {
     fn read(&mut self, va: u64, out: &mut [u8]) -> Result<(), MemFault> {
-        let n = out.len();
-        let (buf, off) = self.find(va, n).ok_or(MemFault)?;
-        out.copy_from_slice(&buf[off..off + n]);
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = *self.byte(va.wrapping_add(k as u64)).ok_or(MemFault)?;
+        }
         Ok(())
     }
     fn write(&mut self, va: u64, data: &[u8]) -> Result<(), MemFault> {
-        let (buf, off) = self.find(va, data.len()).ok_or(MemFault)?;
-        buf[off..off + data.len()].copy_from_slice(data);
+        // All bytes or none: check first.
+        for k in 0..data.len() {
+            self.byte(va.wrapping_add(k as u64)).ok_or(MemFault)?;
+        }
+        for (k, d) in data.iter().enumerate() {
+            if let Some(b) = self.byte(va.wrapping_add(k as u64)) {
+                *b = *d;
+            }
+        }
         Ok(())
     }
 }
@@ -136,7 +157,7 @@ pub fn setup(c: &Case) -> (Wave, Regions) {
                 }
             }
             "region" => {
-                mem.0.insert(num(&v[0]), vec![0; num(&v[1]) as usize]);
+                mem.map(num(&v[0]), num(&v[1]));
             }
             "mem" => {
                 let at = num(&v[0]);
@@ -299,8 +320,19 @@ pub fn fault_bit(e: &InterpError) -> Option<u32> {
         },
         InterpError::NoSubroutine { .. } => Some(Fault::NoSubroutine.bit()),
         InterpError::BadReturn { .. } => Some(Fault::BadReturn.bit()),
+        InterpError::Memory { .. } => Some(Fault::Memory.bit()),
         _ => None,
     }
+    .or(match e {
+        InterpError::Unsupported { why, .. } => match *why {
+            "resource TYPE is not a buffer" => Some(Fault::Resource.bit()),
+            "packed or invalid data format"
+            | "number format not readable"
+            | "number format not writable" => Some(Fault::Format.bit()),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// When the interpreter stopped with an error, the module must have faulted in exactly
@@ -321,7 +353,7 @@ pub fn check_faults_subs(
     check_faults_with(out, p, w0, &Regions::default(), subs)
 }
 
-fn check_faults_with(
+pub fn check_faults_with(
     out: &[u32],
     p: &Program,
     w0: &Wave,
@@ -342,31 +374,335 @@ fn check_faults_with(
         }
         return Ok(LANES);
     }
+    // Otherwise (port 8d review round 3, C2; round 4, M2): a lane in EXEC runs its own
+    // path, which the interpreter gives for the lane alone (EXEC = its bit). It reports the
+    // error its lane meets alone, or stops with Fault::Wave once another invocation has
+    // faulted (the interpreter stops the whole wave; the state after the fault is not
+    // specified, review S2). A lane outside EXEC runs only the wave's scalar path, past the
+    // point where the interpreter stopped the wave, and the interpreter has no run for that
+    // path (EXEC = 0 changes the wave's EXEC tests: MEASURED, research note 8d, round 3): it
+    // reports nothing, Fault::Wave, or a fault the scalar path can raise in this program:
+    // Memory only if the program has a scalar memory load, NoSubroutine or BadReturn only
+    // if it has a call. At least one lane in EXEC reports its own error (the dispatch's
+    // result is a fault), unless the whole wave's error is itself at a scalar load or a
+    // call: then a lane outside EXEC reporting it counts too.
+    use opgpu_gcn_spirv::abi::Fault;
+    let wave = Fault::Wave.bit();
+    let progs = || std::iter::once(p).chain(subs.values());
+    let smrd = |i: &opgpu_gcn::decode::Instruction| {
+        i.format == opgpu_gcn::Format::Smrd
+            && i.name() != "s_memtime"
+            && !i.name().starts_with("s_dcache")
+    };
+    let has_smrd = progs().any(|q| q.insts.iter().any(|(_, i)| smrd(i)));
+    let has_call = progs().any(|q| {
+        q.insts
+            .iter()
+            .any(|(_, i)| matches!(i.name(), "s_swappc_b64" | "s_setpc_b64"))
+    });
+    let mut outside_ok = vec![0, wave];
+    if has_smrd {
+        outside_ok.push(Fault::Memory.bit());
+    }
+    if has_call {
+        outside_ok.extend([Fault::NoSubroutine.bit(), Fault::BadReturn.bit()]);
+    }
+    // The whole wave's error at a scalar load (an SMRD at its offset in the program or a
+    // subroutine; offsets of different programs may coincide, which only widens this).
+    let whole = run_interp_subs(w0.clone(), mem.clone(), p, subs).1;
+    let whole_scalar = match &whole {
+        Err(InterpError::Memory { offset, .. }) => {
+            progs().any(|q| q.insts.iter().any(|(o, i)| *o == *offset && smrd(i)))
+        }
+        _ => false,
+    };
+    // A lane whose path does not end alone (the step limit) can only stop with the mark.
+    let class = |exec: u64| -> Result<u32, String> {
+        let mut w = w0.clone();
+        w.exec = exec;
+        match run_interp_subs(w, mem.clone(), p, subs).1 {
+            Ok(_) => Ok(0),
+            Err(InterpError::StepLimit) => Ok(wave),
+            Err(e) => {
+                fault_bit(&e).ok_or_else(|| format!("interpreter {e:?} is not a runtime fault"))
+            }
+        }
+    };
     let mut n = 0;
     for l in 0..LANES {
         let got = out[l * OUT_REC as usize + FAULTS as usize];
-        let want = if w0.exec >> l & 1 == 0 {
-            0
-        } else {
-            let mut w = w0.clone();
-            w.exec = 1 << l;
-            match run_interp_subs(w, mem.clone(), p, subs).1 {
-                Ok(_) => 0,
-                Err(e) => fault_bit(&e)
-                    .ok_or_else(|| format!("lane {l}: interpreter {e:?} is not a runtime fault"))?,
+        if w0.exec >> l & 1 == 0 {
+            if !outside_ok.contains(&got) {
+                return Err(format!(
+                    "lane {l} (outside EXEC): fault word {got:#x}, not a fault of the wave's \
+                     scalar path in this program"
+                ));
             }
-        };
-        if got != want {
+            n += usize::from(whole_scalar && got == Fault::Memory.bit());
+            continue;
+        }
+        let want = class(1 << l).map_err(|e| format!("lane {l}: {e}"))?;
+        if got != want && got != wave {
             return Err(format!(
-                "lane {l}: fault word {got:#x}, interpreter class {want:#x}"
+                "lane {l}: fault word {got:#x}, interpreter class {want:#x} (alone) or {wave:#x} \
+                 (stopped by the wave's mark)"
             ));
         }
-        n += usize::from(want != 0);
+        n += usize::from(want != 0 && want != wave && got == want);
     }
     if n == 0 {
-        return Err("the interpreter stopped, but no lane meets an error alone".into());
+        return Err("the interpreter stopped, but no lane in EXEC reports its own error".into());
     }
     Ok(n)
+}
+
+/// Port 8d review round 3, C2: when the interpreter's whole-wave run of `p` ends in an
+/// error, whether the run with EXEC = 0 and the run of every lane in EXEC alone end within
+/// the step limit. An invocation of the module runs its lane's path until it faults, ends
+/// or sees the wave's mark; a path that does not end in the interpreter could run on the
+/// GPU until the mark is visible, so such programs are not run there.
+pub fn lanes_end(p: &Program, w0: &Wave, mem: &Regions, subs: &BTreeMap<u64, Program>) -> bool {
+    if run_interp_subs(w0.clone(), mem.clone(), p, subs).1.is_ok() {
+        return true;
+    }
+    let lanes = (0..LANES)
+        .filter(|l| w0.exec >> l & 1 == 1)
+        .map(|l| 1u64 << l);
+    for exec in std::iter::once(0).chain(lanes) {
+        let mut w = w0.clone();
+        w.exec = exec;
+        if let Err(InterpError::StepLimit) = run_interp_subs(w, mem.clone(), p, subs).1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Guest memory for the module (port 8d): the pages of `mem` behind the page table of
+/// `opgpu_gcn_spirv::mem`, in the `MEM` buffer of the test ABI (header, level 1, level-2
+/// tables, pages, owner map; `state_abi.rs`).
+pub struct MemImage {
+    /// The buffer's words (absolute addresses patched by [`MemImage::fix`]).
+    pub words: Vec<u32>,
+    pages: Vec<u64>,
+    l2: Vec<(u64, usize)>,
+    l1: usize,
+    heap: usize,
+    /// Words the pages are moved up by in [`MemImage::fix`], so that each page's device
+    /// address is 16 KiB aligned (the contract of `map_walk`, review round 3, C3).
+    shift: std::cell::Cell<usize>,
+    owner: usize,
+    /// Pages the GPU may only read (the table gives them no write permission).
+    pub readonly: Vec<u64>,
+    /// Bits set in the low 3 bits of every level-1 entry (review A5: the contract says
+    /// they are zero; the walk masks them).
+    pub l1_flags: u64,
+}
+
+const PAGE_WORDS: usize = (PAGE / 4) as usize;
+
+impl MemImage {
+    pub fn new(mem: &Regions) -> MemImage {
+        use opgpu_gcn_spirv::mem::{L1_ENTRIES, L2_ENTRIES};
+        let pages: Vec<u64> = mem.0.keys().copied().collect();
+        let mut l2: Vec<(u64, usize)> = Vec::new();
+        let l1 = 8;
+        let mut at = l1 + 2 * L1_ENTRIES as usize;
+        for &p in &pages {
+            let i1 = p >> 26 & (L1_ENTRIES - 1);
+            if !l2.iter().any(|(k, _)| *k == i1) {
+                l2.push((i1, at));
+                at += 2 * L2_ENTRIES as usize;
+            }
+        }
+        let heap = at;
+        // One page of slack: the pages move up to 16 KiB alignment when the buffer's device
+        // address is known.
+        let owner = heap + (pages.len() + 1) * PAGE_WORDS;
+        // The owner map: three words per byte (state_abi.rs, `mem_witness`).
+        let mut words = vec![0u32; owner + pages.len() * PAGE_WORDS * 4 * 3];
+        for (k, p) in pages.iter().enumerate() {
+            let bytes = &mem.0[p];
+            for (w, c) in words[heap + k * PAGE_WORDS..heap + (k + 1) * PAGE_WORDS]
+                .iter_mut()
+                .zip(bytes.chunks(4))
+            {
+                *w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        MemImage {
+            words,
+            pages,
+            l2,
+            l1,
+            heap,
+            shift: std::cell::Cell::new(0),
+            owner,
+            readonly: Vec::new(),
+            l1_flags: 0,
+        }
+    }
+
+    /// Patch the absolute addresses for the buffer at device address `base`.
+    pub fn fix(&self) -> impl Fn(u64, &mut [u32]) + '_ {
+        move |base, w| {
+            use opgpu_gcn_spirv::mem::{L2_ENTRIES, PAGE_READ, PAGE_WRITE};
+            let put = |w: &mut [u32], at: usize, v: u64| {
+                w[at] = v as u32;
+                w[at + 1] = (v >> 32) as u32;
+            };
+            let at = base + 4 * self.heap as u64;
+            let shift = ((PAGE - at % PAGE) % PAGE / 4) as usize;
+            let n = self.pages.len() * PAGE_WORDS;
+            w.copy_within(self.heap..self.heap + n, self.heap + shift);
+            w[self.heap..self.heap + shift].fill(0);
+            self.shift.set(shift);
+            let heap = self.heap + shift;
+            put(w, 0, base + 4 * self.l1 as u64);
+            put(w, 2, base + 4 * heap as u64);
+            w[4] = self.owner as u32;
+            for &(i1, at) in &self.l2 {
+                put(
+                    w,
+                    self.l1 + 2 * i1 as usize,
+                    (base + 4 * at as u64) | self.l1_flags,
+                );
+            }
+            for (k, &p) in self.pages.iter().enumerate() {
+                let i1 = p >> 26 & ((1 << 14) - 1);
+                let at = self.l2.iter().find(|(x, _)| *x == i1).expect("level 2").1;
+                let i2 = (p >> 14 & (L2_ENTRIES - 1)) as usize;
+                let page = base + 4 * (heap + k * PAGE_WORDS) as u64;
+                debug_assert_eq!(page % PAGE, 0);
+                let perm = if self.readonly.contains(&p) {
+                    PAGE_READ
+                } else {
+                    PAGE_READ | PAGE_WRITE
+                };
+                put(w, at + 2 * i2, page | perm);
+            }
+        }
+    }
+
+    /// The pages after the run, as [`Regions`].
+    pub fn regions(&self) -> Regions {
+        let mut r = Regions::default();
+        let heap = self.heap + self.shift.get();
+        for (k, &p) in self.pages.iter().enumerate() {
+            let bytes: Vec<u8> = self.words[heap + k * PAGE_WORDS..heap + (k + 1) * PAGE_WORDS]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            r.0.insert(p, bytes);
+        }
+        r
+    }
+}
+
+/// What a run with guest memory gives: the output records (the boundary bit cleared), the
+/// memory after it, and whether two lanes wrote one byte (model boundary R-M5: the run is
+/// then not compared).
+pub struct MemRun {
+    pub out: Vec<u32>,
+    pub mem: Regions,
+    pub boundary: bool,
+}
+
+/// Run `words` for wave `w` with guest memory `mem`.
+pub fn run_mem(vk: &vk::Vk, words: &[u32], w: &Wave, mem: &Regions) -> Result<MemRun, String> {
+    run_mem_ro(vk, words, w, mem, &[])
+}
+
+/// [`run_mem`] with the pages `readonly` mapped without write permission.
+pub fn run_mem_ro(
+    vk: &vk::Vk,
+    words: &[u32],
+    w: &Wave,
+    mem: &Regions,
+    readonly: &[u64],
+) -> Result<MemRun, String> {
+    run_mem_with(vk, words, w, mem, readonly, 0)
+}
+
+/// [`run_mem_ro`] with `l1_flags` in the level-1 entries.
+pub fn run_mem_with(
+    vk: &vk::Vk,
+    words: &[u32],
+    w: &Wave,
+    mem: &Regions,
+    readonly: &[u64],
+    l1_flags: u64,
+) -> Result<MemRun, String> {
+    let (inp, lds) = inputs(w);
+    let mut img = MemImage::new(mem);
+    img.readonly = readonly.to_vec();
+    img.l1_flags = l1_flags;
+    let mut buf = std::mem::take(&mut img.words);
+    let fix = img.fix();
+    let mut out = vk.run_mem(
+        words,
+        &[&inp, &lds],
+        OUT_REC as usize * LANES,
+        Some((&mut buf, &fix)),
+    )?;
+    drop(fix);
+    img.words = buf;
+    let mut boundary = false;
+    for l in 0..LANES {
+        let f = &mut out[l * OUT_REC as usize + FAULTS as usize];
+        boundary |= *f & state_abi::FAULT_BOUNDARY != 0;
+        *f &= !state_abi::FAULT_BOUNDARY;
+    }
+    Ok(MemRun {
+        out,
+        mem: img.regions(),
+        boundary,
+    })
+}
+
+/// The interpreter's run that keeps the memory (port 8d).
+pub fn run_interp_mem(
+    mut w: Wave,
+    mem: &mut Regions,
+    p: &Program,
+    subs: &BTreeMap<u64, Program>,
+    steps: u64,
+) -> (Wave, Result<Outcome, InterpError>) {
+    let mut env = Env {
+        code_va: CODE_VA,
+        subroutines: subs,
+        memory: mem,
+        images: None,
+        max_instructions: steps,
+        memtime: 0,
+    };
+    let r = interp::run(&mut w, p, &mut env);
+    (w, r)
+}
+
+/// The module's memory against the interpreter's, byte by byte.
+pub fn compare_memory(got: &Regions, want: &Regions) -> Result<(), String> {
+    for (p, w) in &want.0 {
+        let g = got.0.get(p).ok_or_else(|| format!("page {p:#x} missing"))?;
+        if let Some(k) = (0..w.len()).find(|&k| w[k] != g[k]) {
+            return Err(format!(
+                "memory at {:#x} = {:#04x}, interpreter {:#04x}",
+                p + k as u64,
+                g[k],
+                w[k]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Map the program `code` at [`CODE_VA`] (a constant pool read through `s_getpc_b64`).
+pub fn map_code(mem: &mut Regions, code: &[u32]) {
+    mem.map(CODE_VA, 4 * code.len() as u64);
+    for (k, w) in code.iter().enumerate() {
+        mem.write(CODE_VA + 4 * k as u64, &w.to_le_bytes())
+            .expect("code mapped");
+    }
 }
 
 /// The value of a register whose dumped words are spread over the lanes: a per-lane mask

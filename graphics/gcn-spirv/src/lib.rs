@@ -30,6 +30,7 @@ pub mod float;
 mod flow;
 mod io;
 mod mask;
+pub mod mem;
 mod regs;
 mod salu;
 pub mod spv;
@@ -117,9 +118,15 @@ pub fn compile_full(
         || std::iter::once(p)
             .chain(subs.values())
             .any(|q| q.insts.iter().any(|(_, i)| writes_mode(i)));
+    // Port 8d, rule R-M7: whether the program (or a subroutine) has a vector store.
+    let stores = std::iter::once(p).chain(subs.values()).any(|q| {
+        q.insts.iter().any(|(_, i)| {
+            matches!(i.format, Format::Mubuf | Format::Mtbuf) && i.name().contains("store")
+        })
+    });
     let mut hints = flow::Hints::new();
     for _ in 0..ATTEMPTS {
-        if let Some(words) = attempt(p, subs, host, launch, vskip, &mut hints)? {
+        if let Some(words) = attempt(p, subs, host, launch, (vskip, stores), &mut hints)? {
             return Ok(words);
         }
     }
@@ -142,7 +149,7 @@ fn attempt(
     subs: &BTreeMap<u64, Program>,
     host: &mut dyn HostAbi,
     launch: Launch,
-    vskip: bool,
+    (vskip, stores): (bool, bool),
     hints: &mut flow::Hints,
 ) -> Result<Option<Vec<u32>>, CompileError> {
     let mut s = Spv::new();
@@ -159,6 +166,7 @@ fn attempt(
     let body = s.b.begin_block(None)?;
     let mut c = Ctx::new(s, host, launch);
     c.vskip_possible = vskip;
+    c.stores_possible = stores;
     let mut e = flow::Emitter::new(p, None, subs, hints);
     if e.program(&mut c)? {
         return Err(CompileError::Shape(
@@ -221,7 +229,29 @@ pub(crate) fn step(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     let name = i.name();
     if NO_EFFECT.contains(&name) {
         if name == "s_barrier" {
-            c.abi.barrier(&mut c.s, o).map_err(abi(Some(o)))?;
+            // Review 8d round 2, B2: the conditions of rule R-M7. A host barrier is met only
+            // when every invocation of the wave reaches it: not under per-lane control flow,
+            // not after an instruction that may stop only some lanes.
+            if c.divergent() > 0 {
+                return Err(unsupported(
+                    o,
+                    i,
+                    "s_barrier under per-lane control flow (the host barrier would not be met \
+                     by every invocation; port 8d, rule R-M7)",
+                ));
+            }
+            if c.flow.lane_fault {
+                return Err(unsupported(
+                    o,
+                    i,
+                    "s_barrier after an instruction that may stop some lanes (the host barrier \
+                     would not be met by every invocation; port 8d, rule R-M7)",
+                ));
+            }
+            c.abi.barrier(&mut c.s, o).map_err(|e| match e {
+                crate::abi::AbiError::Unsupported(why) => unsupported(o, i, why),
+                e => abi(Some(o))(e),
+            })?;
         }
         return Ok(());
     }
@@ -282,9 +312,8 @@ fn instruction(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         Format::Exp => io::exp(c, o, i),
         Format::Vintrp => io::vintrp(c, o, i),
         Format::Vop1 | Format::Vop2 | Format::Vop3 | Format::Vopc => valu::emit(c, o, i),
-        Format::Smrd | Format::Mubuf | Format::Mtbuf => {
-            Err(unimplemented(o, i, "scalar memory and buffers (port 8d)"))
-        }
+        Format::Smrd => mem::smrd(c, o, i),
+        Format::Mubuf | Format::Mtbuf => mem::buffer(c, o, i),
         Format::Mimg => Err(unimplemented(o, i, "images (port 8e)")),
         Format::Ds => Err(unimplemented(o, i, "LDS (port 8f)")),
         Format::Flat => Err(unimplemented(o, i, "FLAT (no GFX7 aperture model)")),

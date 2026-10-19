@@ -22,9 +22,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use opgpu_gcn::cfg::{Kind, Program};
-use opgpu_gcn::interp::{Wave, LANES};
+use opgpu_gcn::interp::{Memory, Wave, LANES};
 use opgpu_gcn_spirv::compile_with;
-use support::state_abi::{StateAbi, OUT_REC};
+use support::state_abi::StateAbi;
 use support::vk::Vk;
 use support::Regions;
 
@@ -93,6 +93,8 @@ struct Tally {
     refused: BTreeMap<&'static str, usize>,
     /// Programs translated for one wave and refused for a later one (review S5).
     refused_later: Vec<String>,
+    /// Runs in which two lanes wrote one byte (model boundary R-M5): not compared.
+    boundary: Vec<String>,
     bad: Vec<String>,
 }
 
@@ -148,8 +150,20 @@ fn run(vk: &Vk, t: &mut Tally, name: &str, code: &[u32], seed: u64) {
             t.validated += 1;
         }
         first = false;
-        let (wf, r) =
-            support::run_interp_limit(w.clone(), Regions::default(), &p, &BTreeMap::new(), steps());
+        // Guest memory (port 8d): the first four pages with random words (the random SGPRs
+        // are mostly small, so pointers land there) and the program at its code VA (a
+        // constant pool through `s_getpc_b64`).
+        let mut mem0 = Regions::default();
+        mem0.map(0, 4 * support::PAGE);
+        // Its own generator: the waves stay those of the program's name.
+        let mr = &mut Rng((seed ^ h ^ 0x6d65_6d6f_7279_0000) | 1);
+        for a in (0..4 * support::PAGE).step_by(4) {
+            mem0.write(a, &(mr.next() as u32).to_le_bytes())
+                .expect("mapped");
+        }
+        support::map_code(&mut mem0, code);
+        let mut mem = mem0.clone();
+        let (wf, r) = support::run_interp_mem(w.clone(), &mut mem, &p, &BTreeMap::new(), steps());
         // A wave that does not end within the interpreter's step limit (a loop bound
         // from random input) is not run on the GPU, where nothing stops it.
         if r == Err(opgpu_gcn::interp::InterpError::StepLimit) {
@@ -160,19 +174,25 @@ fn run(vk: &Vk, t: &mut Tally, name: &str, code: &[u32], seed: u64) {
             }
             continue;
         }
-        let (inp, lds) = support::inputs(&w);
-        let out = match vk.run(&words, &[&inp, &lds], OUT_REC as usize * LANES) {
+        let run = match support::run_mem(vk, &words, &w, &mem0) {
             Ok(o) => o,
             Err(e) => {
                 t.bad.push(format!("{name}: run: {e}"));
                 return;
             }
         };
+        if run.boundary {
+            t.boundary.push(name.to_string());
+            return;
+        }
+        let out = run.out;
         compared = true;
         runs += 1;
         match &r {
             Ok(o) => {
-                if let Err(e) = support::compare(&out, &abi.spread, &wf, o, support::nan_mode()) {
+                if let Err(e) = support::compare(&out, &abi.spread, &wf, o, support::nan_mode())
+                    .and_then(|()| support::compare_memory(&run.mem, &mem))
+                {
                     t.bad.push(format!("{name} mode {mode:#x}: {e}"));
                     return;
                 }
@@ -180,7 +200,7 @@ fn run(vk: &Vk, t: &mut Tally, name: &str, code: &[u32], seed: u64) {
             Err(e) => {
                 // An interpreter error the module meets at run time is a fault there, in
                 // the same lanes and of the same class.
-                if let Err(f) = support::check_faults(&out, &p, &w, &Regions::default()) {
+                if let Err(f) = support::check_faults(&out, &p, &w, &mem0) {
                     t.bad.push(format!("{name}: interpreter {e:?}: {f}"));
                     return;
                 }
@@ -223,6 +243,9 @@ fn report(t: &Tally, what: &str, vk: &Vk) {
     for (why, n) in &t.refused {
         eprintln!("  refused ({n}): {why}");
     }
+    for b in &t.boundary {
+        eprintln!("  MODEL BOUNDARY (two lanes wrote one byte, R-M5) {b}");
+    }
     for r in &t.refused_later {
         eprintln!("  REFUSED FOR A LATER WAVE {r}");
     }
@@ -261,6 +284,7 @@ fn llvm_programs_agree() {
     }
     report(&t, "LLVM", &vk);
     assert!(t.bad.is_empty(), "{} mismatches", t.bad.len());
+    assert!(t.boundary.is_empty(), "{:?}", t.boundary);
     assert!(t.refused_later.is_empty(), "{:?}", t.refused_later);
     assert_eq!(t.programs, 159);
     assert_eq!(t.validated, 60);
@@ -323,8 +347,254 @@ fn unemups4_programs_agree() {
     }
     report(&t, "unemups4", &vk);
     assert!(t.bad.is_empty(), "{} mismatches", t.bad.len());
+    assert!(t.boundary.is_empty(), "{:?}", t.boundary);
     assert!(t.refused_later.is_empty(), "{:?}", t.refused_later);
     assert_eq!(t.validated, t.agree + t.not_run);
-    assert_eq!((t.programs, t.validated), (201, 131));
+    assert_eq!((t.programs, t.validated), (201, 157));
     assert!(t.step_names.is_empty());
 }
+
+/// Guest memory and descriptors for the LLVM buffer shaders (port 8d): the input buffer
+/// at 0x10000 (four pages of random words), the output at 0x40000 (one zeroed page);
+/// s[0:3] a random input V# (stride, records, swizzle, ADD_TID, formats; sometimes
+/// unbound, packed or short), s[4:7] the output V# (stride 16, 64 records, 32_32_32_32
+/// float), s8 SOFFSET, v0 the lane (each lane's 16-byte output slot), v1 an offset, v2 0.0
+/// or 1.0 (the divergent condition).
+fn buffer_wave(rng: &mut Rng, mode: u32) -> (Wave, Regions) {
+    let mut w = wave(rng, mode);
+    let mut mem = Regions::default();
+    mem.map(0x1_0000, 4 * support::PAGE);
+    for a in (0x1_0000..0x1_0000 + 4 * support::PAGE).step_by(4) {
+        let v = match rng.next() % 4 {
+            0 => (rng.next() % 2000) as f32 / 8.0,
+            1 => -((rng.next() % 2000) as f32) / 8.0,
+            _ => f32::from_bits(rng.next() as u32 & 0x3fff_ffff),
+        };
+        mem.write(a, &v.to_bits().to_le_bytes()).expect("mapped");
+    }
+    mem.map(0x4_0000, support::PAGE);
+    let pick = |rng: &mut Rng, xs: &[u32]| xs[(rng.next() % xs.len() as u64) as usize];
+    let stride = pick(rng, &[0, 4, 8, 16, 32]);
+    let records = match rng.next() % 4 {
+        0 => (rng.next() % 64) as u32,
+        _ => 0x8000,
+    };
+    let (dfmt, nfmt) = match rng.next() % 8 {
+        0 => (pick(rng, &[6, 7, 8, 9, 15]), 0),
+        1 => (0, 0),
+        _ => {
+            let d = pick(rng, &[1, 2, 3, 4, 5, 10, 11, 12, 13, 14]);
+            let nf = if matches!(d, 4 | 11 | 13 | 14) {
+                pick(rng, &[4, 5, 7])
+            } else if matches!(d, 2 | 5 | 12) {
+                (rng.next() % 8) as u32
+            } else {
+                (rng.next() % 7) as u32
+            };
+            (d, nf)
+        }
+    };
+    let swizzle = rng.next().is_multiple_of(5);
+    let add_tid = rng.next().is_multiple_of(6);
+    let sel = if rng.next().is_multiple_of(4) {
+        (0..4).fold(0, |a, k| a | ((rng.next() % 8) as u32) << (3 * k))
+    } else {
+        4 | 5 << 3 | 6 << 6 | 7 << 9
+    };
+    let w3 = sel
+        | nfmt << 12
+        | dfmt << 15
+        | ((rng.next() % 4) as u32) << 19
+        | ((rng.next() % 4) as u32) << 21
+        | u32::from(add_tid) << 23;
+    let v = [
+        0x1_0000,
+        stride << 16 | u32::from(swizzle) << 31,
+        records,
+        w3,
+    ];
+    let v = if dfmt == 0 && rng.next().is_multiple_of(2) {
+        [0; 4]
+    } else {
+        v
+    };
+    w.sgpr[..4].copy_from_slice(&v);
+    w.sgpr[4..8].copy_from_slice(&[
+        0x4_0000,
+        16 << 16,
+        64,
+        4 | 5 << 3 | 6 << 6 | 7 << 9 | 7 << 12 | 14 << 15,
+    ]);
+    w.sgpr[8] = 4 * (rng.next() % 4) as u32;
+    let odd = rng.next().is_multiple_of(4);
+    for l in 0..LANES {
+        w.vgpr[0][l] = l as u32;
+        w.vgpr[1][l] = if odd {
+            (rng.next() % 256) as u32
+        } else {
+            4 * (rng.next() % 64) as u32
+        };
+        w.vgpr[2][l] = if rng.next().is_multiple_of(2) {
+            0
+        } else {
+            0x3f80_0000
+        };
+    }
+    (w, mem)
+}
+
+/// The LLVM buffer shaders (`oracle/cfg_corpus.py`, `tests/data/buffer_corpus.txt`) against
+/// the interpreter, with guest memory in the state (port 8d). Before 8d: every one refused
+/// ("scalar memory and buffers (port 8d)").
+#[test]
+fn llvm_buffer_programs_agree() {
+    let vk = support::gpu();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gcn/tests/data");
+    let text = std::fs::read_to_string(data.join("buffer_corpus.txt")).unwrap();
+    let (mut programs, mut agree, mut faults, mut runs, mut host_nan) = (0, 0, 0, 0, 0);
+    let mut refused: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let (mut bad, mut boundary) = (Vec::new(), Vec::new());
+    for l in text.lines().filter(|l| !l.starts_with('#')) {
+        let mut f = l.split('\t');
+        let name = f.next().unwrap();
+        let code: Vec<u32> = f
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .map(|h| u32::from_str_radix(h, 16).unwrap())
+            .collect();
+        let p = Program::build(&code, Kind::Shader).unwrap();
+        programs += 1;
+        let h = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        let rng = &mut Rng(h | 1);
+        let mut ok = true;
+        for k in 0..BUFFER_WAVES {
+            let (w, mem0) = buffer_wave(rng, if k % 2 == 0 { 0xc0 } else { 0 });
+            let mut abi = StateAbi::for_wave(&w);
+            let words = match compile_with(&p, &mut abi, &support::options()) {
+                Ok(x) => x,
+                Err(e) => {
+                    *refused.entry(e.reason()).or_default() += 1;
+                    if std::env::var_os("CORPORA_TRACE").is_some() {
+                        eprintln!("  {name}: {e}");
+                    }
+                    ok = false;
+                    break;
+                }
+            };
+            if let Err(e) = support::spirv_val(name, &words) {
+                bad.push(format!("{name}: spirv-val: {e}"));
+                ok = false;
+                break;
+            }
+            let mut mem = mem0.clone();
+            let (wf, r) =
+                support::run_interp_mem(w.clone(), &mut mem, &p, &BTreeMap::new(), steps());
+            let run = match support::run_mem(&vk, &words, &w, &mem0) {
+                Ok(o) => o,
+                Err(e) => {
+                    bad.push(format!("{name}: run: {e}"));
+                    ok = false;
+                    break;
+                }
+            };
+            runs += 1;
+            if run.boundary {
+                boundary.push(name.to_string());
+                continue;
+            }
+            match &r {
+                Ok(o) => {
+                    if let Err(e) =
+                        support::compare(&run.out, &abi.spread, &wf, o, support::nan_mode())
+                            .and_then(|()| support::compare_memory(&run.mem, &mem))
+                    {
+                        // The host NaN mode is a named deviation in NaN bits (S21), and a
+                        // NaN's bits stored as bytes cannot be told from data. The same wave
+                        // translated in the GCN mode must then agree exactly.
+                        if support::nan_mode() == opgpu_gcn_spirv::NanMode::Host {
+                            let gcn = opgpu_gcn_spirv::Options {
+                                nan: opgpu_gcn_spirv::NanMode::Gcn,
+                            };
+                            let mut abi = StateAbi::for_wave(&w);
+                            let exact = compile_with(&p, &mut abi, &gcn)
+                                .map_err(|e| e.to_string())
+                                .and_then(|words| support::run_mem(&vk, &words, &w, &mem0))
+                                .and_then(|g| {
+                                    support::compare(
+                                        &g.out,
+                                        &abi.spread,
+                                        &wf,
+                                        o,
+                                        opgpu_gcn_spirv::NanMode::Gcn,
+                                    )
+                                    .and_then(|()| support::compare_memory(&g.mem, &mem))
+                                });
+                            if exact.is_ok() {
+                                host_nan += 1;
+                                continue;
+                            }
+                        }
+                        bad.push(format!("{name} wave {k}: {e}"));
+                        ok = false;
+                        break;
+                    }
+                }
+                Err(e) => match support::check_faults(&run.out, &p, &w, &mem0) {
+                    Ok(_) => faults += 1,
+                    Err(f) => {
+                        bad.push(format!("{name} wave {k}: interpreter {e:?}: {f}"));
+                        ok = false;
+                        break;
+                    }
+                },
+            }
+        }
+        agree += usize::from(ok);
+    }
+    eprintln!(
+        "LLVM buffers: {programs} programs, {agree} agree with the interpreter on {} \
+         ({runs} runs, {faults} of them interpreter error = module fault; {host_nan} differ \
+         only in stored NaN bits in the host NaN mode and agree in the GCN mode)",
+        vk.name
+    );
+    for (why, n) in &refused {
+        eprintln!("  refused ({n}): {why}");
+    }
+    for b in &boundary {
+        eprintln!("  MODEL BOUNDARY (two lanes wrote one byte, R-M5) {b}");
+    }
+    for b in &bad {
+        eprintln!("  MISMATCH {b}");
+    }
+    assert!(bad.is_empty(), "{} mismatches", bad.len());
+    assert!(boundary.is_empty(), "{boundary:?}");
+    assert_eq!((programs, agree), (60, LLVM_BUFFERS_AGREE));
+    // Refused (MEASURED): rule R-M7 (a scalar load before a vector store: after an
+    // instruction that may stop some lanes, or under per-lane control flow), and before it
+    // a scalar buffer load under a divergent condition read by VALU after it (8c, R-f).
+    let got: Vec<(&str, usize)> = refused.iter().map(|(k, v)| (*k, *v)).collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "a scalar load after an instruction that may stop some lanes, in a program \
+                 with a vector store (the barrier would not be met by every invocation; port \
+                 8d, rule R-M7)",
+                16
+            ),
+            (
+                "a scalar load under per-lane control flow in a program with a vector store \
+                 (port 8d, rule R-M7)",
+                11
+            ),
+        ]
+    );
+}
+
+/// Waves per LLVM buffer shader (alternating MODE 0xC0 and 0).
+const BUFFER_WAVES: usize = 8;
+/// MEASURED (59 before rule R-M7 of review round 1).
+const LLVM_BUFFERS_AGREE: usize = 33;
