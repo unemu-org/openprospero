@@ -13,11 +13,11 @@ mierzy i przechowuje OrbAtlas; OpenProspero ich nie kopiuje, tylko się do nich 
 
   | Źródło | Format | Co daje |
   |---|---|---|
-  | `orbdata/measured/*.json` | `orbatlas/1` | Arności, szerokości, układy, syscalle osiągane przez eksporty |
+  | `orbdata/measured/<platforma>/<biblioteka>/{core,structures,…}.json` | `orbatlas/2` | Arności, szerokości, układy (`structures`), syscalle osiągane przez eksporty (`core`) |
   | `orbdata/names/*.yaml` | `orbatlas-names/1` | Nazwy i typy, z odnośnikiem do źródła każdego pola |
   | `orbabi/include/orbis` | C z `_Static_assert` | Nagłówki bibliotek |
   | `orbabi/include/orbis/availability.json` | JSON | Dostępność NID per firmware |
-  | ATL-88 (w toku) | `orbatlas-kernel/1` | Numery syscalli, ioctl, ścieżki urządzeń, sysctl per platforma |
+  | `orbdata/measured/<platforma>/<biblioteka>/kernel.json` (ATL-88) | `orbatlas/2`, `kind=kernel` | Stuby syscalli (także nieeksportowane), ioctl, ścieżki urządzeń, sysctl per platforma |
 
 - **Rekord kontraktu** (`contracts/orbis/<obszar>.toml`):
 
@@ -25,25 +25,35 @@ mierzy i przechowuje OrbAtlas; OpenProspero ich nie kopiuje, tylko się do nich 
   [[syscall]]
   nr = 591
   name = "dynlib_dlsym"            # konwencja, nie fakt
-  fact = "orbdata@<commit>:measured/libkernel.json#functions.<NID>"
+  fact = "orbdata@<commit>:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1cb0]"
   class = "sony"                   # freebsd | adapter | sony
   status = "implemented"           # missing | partial | implemented
   test = "tests/abi/dynlib_dlsym"
   ```
 
-  Fakt wskazuje eksport po NID, a nie po nazwie, bo NID jest kluczem w orbdata. Gdy żaden eksport
-  nie osiąga wywołania (np. 596, 599 wołane z kodu startowego libkernel), fakt ma postać
-  `read:<obraz>@<firmware>#<adres>`. To odpowiednik rodzaju źródła `reading` w orbatlas; docelowo
-  takie fakty trafiają do orbdata przez ATL-88 (F2), a do tego czasu wymagają opisu w
-  `docs/research/` i potwierdzenia eksperymentem na konsoli. Do repozytorium trafiają tylko opisy
+  Fakt syscalla to stub z `kernel.json` wybrany po adresie albo eksport z `core.json` wybrany po NID
+  (eksport musi osiągać dokładnie ten jeden numer). Od ATL-88 stuby nieeksportowane (np. 596, 599)
+  też mają fakty w orbdata. Postać `read:<obraz>@<firmware>#<adres>` zostaje dla tego, czego orbdata
+  nie mierzy (dziś: offsety pól `sce_module_info_ex`); taki fakt wymaga opisu w `docs/research/` i
+  potwierdzenia eksperymentem na konsoli, a raport pokrycia liczy go osobno. Do repozytorium trafiają tylko opisy
   zachowania i układy struktur własnymi słowami z adresem jako odnośnikiem, nigdy bajty ani kod Sony
   (ADR-005). Pierwsze rekordy są
   w `contracts/orbis/syscalls.toml`, a commit orbdata w `contracts/orbdata.lock` (F3).
 
   `observed` i `verified` nie są polami: wynikają z rodzaju dowodu w orbdata (measured, hardware,
   names). `status` jest jedynym polem, które utrzymuje OpenProspero.
-- **Generowane jest tylko to, co wynika z faktów:** tablica numerów w `syscalls.master`, nagłówki
-  typów z asercjami, raport pokrycia. Implementacje pisze człowiek.
+- **Generowane jest tylko to, co wynika z faktów i kontraktów:** cały `syscalls.master` personality
+  (wpisy `freebsd` biorą prototyp i zdarzenie audytu z FreeBSD przy commicie z `tools/pins`; `adapter`
+  i `sony` mają prototyp `proto` w kontrakcie; wpis na żywym numerze FreeBSD wymaga
+  `overrides_freebsd` z powodem; reszta to `UNIMPL`), nagłówki `<nagłówek>_layout.h` z asercjami
+  rozmiaru, wyrównania i offsetów (`contracts/orbis/types.toml`; definicje C pisze człowiek) i raport
+  pokrycia. Implementacje pisze człowiek. `tools/contracts/contracts.py check` (krok `contracts` w
+  `tools/check.sh`) odrzuca każdy dryf: fakt niezgodny z orbdata przy blokadzie, ręczną zmianę
+  wygenerowanego pliku, wynik `sysent.sh` inny niż w repozytorium. orbdata jest czytane tylko przez
+  git przy commicie z blokady, nigdy z kopii roboczej (`docs/research/m1-contracts.md`).
+- **Fakt o strukturze z `structures.json` jest dolnym ograniczeniem:** dowodzi zasięgu dostępów
+  (rozmiar co najmniej tyle), a nie offsetów pól. Zapisy wołającego za końcem bufora nie są polem
+  (metoda orbdata: „never a size”).
 - **Jeden generator po stronie OpenProspero**, `tools/contracts`, który czyta orbdata przy podanym
   commicie i pliki `contracts/`. Nie dokładamy generatora `sys/compat` do OrbAtlas, dopóki nie
   potrzebuje go drugi konsument.
@@ -53,7 +63,7 @@ mierzy i przechowuje OrbAtlas; OpenProspero ich nie kopiuje, tylko się do nich 
 ## Interfejsy
 
 - Wejście: orbdata przy commicie zapisanym w `contracts/orbdata.lock`.
-- Wyjście: `sys/compat/*/syscalls.master` (fragmenty generowane), `*_types.h`, raport pokrycia.
+- Wyjście: `sys/compat/*/syscalls.master` (generowany w całości), `*_layout.h`, raport pokrycia (bez commitu).
 
 ## Czego nie robimy
 
@@ -63,7 +73,8 @@ mierzy i przechowuje OrbAtlas; OpenProspero ich nie kopiuje, tylko się do nich 
 
 ## Niewiadome
 
-- Brak spika. Format `orbatlas-kernel/1` zależy od ATL-88 i jest pracą po stronie OrbAtlas.
+- Dokładny rozmiar `sce_module_info_ex` (0x1a8 ASSUMED, dolne ograniczenie MEASURED): eksperyment na konsoli w `op-5xv.3`.
+- Postać wpisu `COMPATn` w tablicy personality: `op-5xv.2` (generator dziś go odmawia).
 
 ## Źródła
 

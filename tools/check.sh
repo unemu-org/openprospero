@@ -3,8 +3,9 @@
 # The M0 check in one command (op-bmr.40), then a one-screen summary.
 #
 # Usage: tools/check.sh [all|kernel|--help]
-#   all     (default) pins, build.sh all, mkimage.sh, tools/qemu/smoke.py, tests/orbis/run.py
-#   kernel  pins and build.sh kernel only: no image, no boot. It takes the lock all the same:
+#   all     (default) pins, contracts, build.sh all, mkimage.sh, tools/qemu/smoke.py,
+#           tests/orbis/run.py
+#   kernel  pins, contracts and build.sh kernel only: no image, no boot. It takes the lock all the same:
 #           build.sh applies the patches to the FreeBSD tree and writes the shared obj
 #
 # Exit status: 0 only when every step passed on pinned sources; 1 when a step failed; 3 when
@@ -12,7 +13,8 @@
 # overridden run never reports a clean pass); 129/130/143 on HUP/INT/TERM (the running step
 # gets the signal too).
 #
-# Environment: as tools/build/build.sh (FREEBSD_SRC, MAKEOBJDIRPREFIX, JOBS, OP_PIN_OVERRIDE,
+# Environment: ORBDATA (orbdata checkout for tools/contracts, default ~/src/orbkit-dev/orbdata);
+# as tools/build/build.sh (FREEBSD_SRC, MAKEOBJDIRPREFIX, JOBS, OP_PIN_OVERRIDE,
 # SOURCE_DATE_EPOCH, REPRODUCIBLE) and tests/orbis/run.py (PS4ABI_CONSOLE_RUN). Logs go to
 # $MAKEOBJDIRPREFIX/check/<date>/.
 #
@@ -236,6 +238,10 @@ pins() {
 }
 
 run pins pins
+# The contracts against orbdata at the lock, FreeBSD at the pin and the generated files
+# (tools/contracts, op-5xv.1). No orbdata checkout, a missing lock commit or no Lua 5.4 for
+# tools/build/sysent.sh is a failure of the step, not a skip.
+run contracts python3 "$REPO/tools/contracts/contracts.py" check
 if [ "$what" = all ]; then
 	run build "$REPO/tools/build/build.sh" all
 	run mkimage "$REPO/tools/build/mkimage.sh"

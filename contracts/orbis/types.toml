@@ -1,0 +1,50 @@
+# Layouts of structures the Orbis ABI passes (chapter 03, chapter 11).
+#
+# The C definitions are written by hand in `header` (under kernel/sys); tools/contracts
+# generates <header>_layout.h next to it with a _Static_assert for the size, the alignment and
+# each listed field's offset and size. A fact is either a structures.json record of one
+# function argument (orbdata@…:measured/ps4/<lib>/structures.json#structures.<lib>:<NID>:arg<N>)
+# or a reading (read:<image>@<firmware>#<address>, described in docs/research/). For a record
+# the check is: it is the record of that argument, its access extent fits `size` and every
+# access lies inside. That bounds the size from below; it says nothing about field offsets.
+
+[[struct]]
+name = "sce_module_info_ex"      # dynlib_get_info_ex (608) result, docs/research/s04-dynlib.md
+header = "compat/sce/sce_dynlib.h"
+size = 0x1a8
+align = 8
+# What each part rests on (docs/research/m1-contracts.md, section 10):
+# - size 0x1a8: only the orbdata record below, whose accesses are zero-fill writes from 0 to
+#   0x1a8 (13 x 32 bytes and 8 bytes at 0x1a0): sceKernelGetModuleInfoFromAddr clears 0x1a8
+#   bytes. A lower bound; that it is the whole structure is ASSUMED (S04 READ the same size);
+# - align 8 and the five field offsets and sizes: only the reading of libkernel (S04), no
+#   orbdata fact.
+fact = [
+    "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2",
+    "read:libkernel.sprx@11.00#0x1eb0",
+]
+
+[[struct.field]]
+name = "handle"
+offset = 0x108
+size = 4
+
+[[struct.field]]
+name = "init_proc"
+offset = 0x128
+size = 8
+
+[[struct.field]]
+name = "eh_frame_hdr_addr"
+offset = 0x148
+size = 8
+
+[[struct.field]]
+name = "segments"
+offset = 0x160
+size = 0x40
+
+[[struct.field]]
+name = "ref_count"
+offset = 0x1a4
+size = 4

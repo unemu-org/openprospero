@@ -89,12 +89,8 @@ struct sce_module_info_ex {
 	uint32_t	segment_count;		/* 0x1a0 */
 	uint32_t	ref_count;		/* 0x1a4 */
 };
-_Static_assert(sizeof(struct sce_module_info_ex) == 0x1a8, "info_ex size");
-_Static_assert(__offsetof(struct sce_module_info_ex, handle) == 0x108, "handle");
-_Static_assert(__offsetof(struct sce_module_info_ex, init_proc) == 0x128, "init");
-_Static_assert(__offsetof(struct sce_module_info_ex, eh_frame_hdr_addr) == 0x148, "eh");
-_Static_assert(__offsetof(struct sce_module_info_ex, segments) == 0x160, "segs");
-_Static_assert(__offsetof(struct sce_module_info_ex, ref_count) == 0x1a4, "refs");
+/* The layout asserts are generated from contracts/orbis/types.toml (tools/contracts). */
+#include <compat/sce/sce_dynlib_layout.h>
 
 /* dynlib_get_obj_member (649) indexes libkernel uses. */
 #define	SCE_OBJ_MEMBER_INIT	1

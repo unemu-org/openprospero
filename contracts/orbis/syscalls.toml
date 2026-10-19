@@ -1,21 +1,26 @@
 # Orbis (PS4 11.00) system calls implemented by sys/compat/orbis (chapter 11).
 #
-# `fact` points into orbdata at the commit in contracts/orbdata.lock. The
-# measured fact for a number is an export of libkernel that issues exactly
-# that syscall and nothing else ("syscalls" of the function, ABI-5), with the
-# corroboration orbdata records ("corroborated_by": an export named after
-# FreeBSD's syscall of that number). `name` is a convention, not a fact.
-# `class`: freebsd = FreeBSD's number, arguments and implementation (NOPROTO
-# in syscalls.master); adapter = FreeBSD's number, personality code checks or
-# converts before kern_*; sony = Sony's own call. `status` is the only field
-# OpenProspero maintains: missing | partial | implemented.
+# `fact` points into orbdata at the commit in contracts/orbdata.lock: the
+# libkernel syscall stub (ATL-88, measured/ps4/libkernel/kernel.json) at that
+# address issues this number. tools/contracts checks that it does. The comment
+# after a fact names the export that reaches the stub, if one does. `name` is
+# a convention, not a fact. `class`: freebsd = FreeBSD's number, arguments and
+# implementation (NOPROTO in syscalls.master, prototype from FreeBSD at the pin
+# in tools/pins; `freebsd` names its entry when the name differs); adapter =
+# FreeBSD's number, personality code checks or converts before kern_*; sony =
+# Sony's own call. `proto` (adapter, sony) is the prototype syscalls.master
+# gets, a convention of ours: one line, `<type> <name>(<params>);`, which the
+# generator writes one parameter per line. `status` is the only field OpenProspero
+# maintains: missing | partial | implemented. syscalls.master is generated
+# from this file (tools/contracts/contracts.py gen); do not edit it.
 #
 # Every number not listed returns ENOSYS with a log line and orbis:::nosys.
 
 [[syscall]]
 nr = 1
 name = "exit"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.6Z83sYWFlA8"   # _exit @0x28b0: nr 1, kernel_arity 1, freebsd_name sys_exit
+freebsd = "_exit"     # FreeBSD's entry name (sys/kern/syscalls.master)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x28b0]"   # _exit @0x28b0: nr 1, kernel_arity 1, freebsd_name sys_exit
 class = "freebsd"
 status = "implemented"
 test = "tests/orbis/images/syscalls.c"
@@ -23,7 +28,7 @@ test = "tests/orbis/images/syscalls.c"
 [[syscall]]
 nr = 4
 name = "write"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.FxVZqBAA7ks"   # _write @0x2910: nr 4, kernel_arity 3, corroborated by write (FN4gaPmuFV8)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2910]"   # _write @0x2910: nr 4, kernel_arity 3, corroborated by write (FN4gaPmuFV8)
 class = "freebsd"
 status = "implemented"
 test = "tests/orbis/images/syscalls.c"
@@ -31,7 +36,7 @@ test = "tests/orbis/images/syscalls.c"
 [[syscall]]
 nr = 6
 name = "close"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.bY-PO6JhzhQ"   # close @0xd950: nr 6; sceKernelDeleteEqueue (0x1ac90) calls it after namedobj_delete (READ, S03)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x26b0]"   # stub 0x26b0 (export NNtFaKJbPt0); the export close (bY-PO6JhzhQ, 0xd950) reaches it; sceKernelDeleteEqueue (0x1ac90) calls it after namedobj_delete (READ, S03)
 class = "freebsd"
 status = "implemented"
 test = "tests/orbis/images/events.c"
@@ -39,23 +44,29 @@ test = "tests/orbis/images/events.c"
 [[syscall]]
 nr = 73
 name = "munmap"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.UqDGjXA5yUM"   # munmap @0x9f0: nr 73, kernel_arity 2
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x9f0]"   # munmap @0x9f0: nr 73, kernel_arity 2
 class = "adapter"   # FreeBSD rules at 16 KiB pages (S07): the range widens to whole 16 KiB pages
+overrides_freebsd = true
+override_reason = "adapter over FreeBSD's munmap: 16 KiB pages (S07)"
+proto = "int orbis_munmap(_In_ void *addr, size_t len);"
 status = "implemented"
 test = "tests/orbis/images/syscalls.c"
 
 [[syscall]]
 nr = 74
 name = "mprotect"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.YQOfxL4QfeU"   # mprotect @0xa10: nr 74, kernel_arity 3
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa10]"   # mprotect @0xa10: nr 74, kernel_arity 3
 class = "adapter"   # FreeBSD rules at 16 KiB pages (S07); round-out MEASURED by orbsdk doc-8 (mprotect +4K..+8K faulted at +8K)
+overrides_freebsd = true
+override_reason = "adapter over FreeBSD's mprotect: 16 KiB pages (S07)"
+proto = "int orbis_mprotect(_In_ void *addr, size_t len, int prot);"
 status = "implemented"
 test = "tests/orbis/images/syscalls.c"
 
 [[syscall]]
 nr = 362
 name = "kqueue"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.nh2IFMgKTv8"   # kqueue @0x1390: nr 362, kernel_arity 0; sceKernelCreateEqueue (D0OdFMjp46I) reaches 362 then 557
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1390]"   # kqueue @0x1390: nr 362, kernel_arity 0; sceKernelCreateEqueue (D0OdFMjp46I) reaches 362 then 557
 class = "freebsd"
 status = "implemented"
 test = "tests/orbis/images/events.c"
@@ -63,116 +74,145 @@ test = "tests/orbis/images/events.c"
 [[syscall]]
 nr = 363
 name = "kevent"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.RW-GEfpnsqg"   # kevent @0x13b0: nr 363, kernel_arity 6; every sceKernel*Event export reaches it (S03)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x13b0]"   # kevent @0x13b0: nr 363, kernel_arity 6; every sceKernel*Event export reaches it (S03)
 class = "adapter"   # 32-byte FreeBSD 11 kevent; Sony filters -13 -14 -20 -23 to our filter in the EVFILT_SENDFILE slot, -15 to EVFILT_TIMER in ns; errno also in fflags (ASSUMED); docs/research/s03-equeue.md
+proto = "int orbis_kevent(int fd, _In_ const void *changelist, int nchanges, _Out_ void *eventlist, int nevents, _In_opt_ const struct timespec *timeout);"
 status = "partial"  # gc/dce do not raise events yet (debug.sce_event_post stands in); -20/-23 never raised
 test = "tests/orbis/images/events.c"
 
 [[syscall]]
 nr = 477
 name = "mmap"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.BPE9s9vQQXo"   # mmap @0x125a0: nr 477, kernel_arity 6; sceKernelMmap (PGhQHd-dzv8) also reaches 477
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2990]"   # stub 0x2990 (not exported); the export mmap (BPE9s9vQQXo, 0x125a0) reaches it, kernel_arity 6; sceKernelMmap (PGhQHd-dzv8) also reaches 477
 class = "adapter"   # 16 KiB pages (S07): lengths round up, kernel placements 16 KiB aligned, misaligned MAP_FIXED EINVAL; Sony bits (0x80 0x100 0x2000 0x200000 0x400000, prot 0x10 0x20) logged and EINVAL until S02
+overrides_freebsd = true
+override_reason = "adapter over FreeBSD's mmap: 16 KiB pages and Sony flags (S02, S07)"
+proto = "void *orbis_mmap(_In_ void *addr, size_t len, int prot, int flags, int fd, off_t pos);"
 status = "partial"
 test = "tests/orbis/images/syscalls.c"
 
 [[syscall]]
 nr = 601
 name = "mdbg_service"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.LYbbZxXNAns"   # mdbg_service @0x1dd0: one syscall, nr 601; sceKernelDebugOutText (9JYNqN6jAKI) calls it with rdi = 7
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1dd0]"   # mdbg_service @0x1dd0: one syscall, nr 601; sceKernelDebugOutText (9JYNqN6jAKI) calls it with rdi = 7
 class = "sony"
+overrides_freebsd = true
+override_reason = "Sony's mdbg_service; stable/15 gives 601 to pdwait (Sony range from 532, chapter 03)"
+proto = "int orbis_mdbg_service(int op, _In_opt_ const void *arg1, _In_opt_ const void *arg2);"
 status = "partial"  # op 7 (text in rsi, console-settled 2026-09-26) only; every other op is logged and fails ENOSYS
 test = "tests/orbis/images/syscalls.c"
 
 # --- Dynamic linking (S04, sys/compat/sce/sce_dynlib*.c). Arguments and structures as libkernel
-# 11.00 uses them, READ from its disassembly (docs/research/s04-dynlib.md). A `fact` of the form
-# "read:libkernel.sprx@11.00#<addr>" is a reading of the image, not an orbdata record: orbdata
-# has no export that reaches the number alone (chapter 11 gap, reported in S04).
+# 11.00 uses them, READ from its disassembly (docs/research/s04-dynlib.md). 596 and 599 have no
+# export that reaches them; until the orbdata lock moved to f35563c their facts were readings
+# (read:libkernel.sprx@11.00#<addr>), now they are the stubs ATL-88 measured.
 
 [[syscall]]
 nr = 591
 name = "dynlib_dlsym"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.LwG8g3niqwA"   # sceKernelDlsym @0x2c6f0: nr 591, arguments unmoved
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1cb0]"   # stub 0x1cb0 (not exported); the export sceKernelDlsym (LwG8g3niqwA, 0x2c6f0) reaches it, arguments unmoved
 class = "sony"
+overrides_freebsd = true
+override_reason = "Sony's dynlib_dlsym; stable/15 gives 591 to setcred (Sony range from 532, chapter 03)"
+proto = "int dynlib_dlsym(int handle, _In_z_ const char *name, _Out_ void **addr);"
 status = "partial"   # plain names and 11-character NID text; NID text acceptance assumed (console E1)
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
 nr = 592
 name = "dynlib_get_list"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.u+mlUkWpU3Y"   # sceKernelGetModuleListInternal @0x2c880; READ: stub 0x1cd0 (handles, max, size_t *count)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1cd0]"   # stub 0x1cd0 (not exported); sceKernelGetModuleListInternal (u+mlUkWpU3Y, 0x2c880) calls it; READ: (handles, max, size_t *count)
 class = "sony"
+overrides_freebsd = true
+override_reason = "Sony's dynlib_get_list; stable/15 gives 592 to exterrctl (Sony range from 532, chapter 03)"
+proto = "int dynlib_get_list(_Out_writes_(max) int *handles, size_t max, _Out_ size_t *count);"
 status = "partial"   # load order; the console lists system modules too (33 entries), the prototype only what it loaded
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
 nr = 594
 name = "dynlib_load_prx"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.nZHk+lpqwVQ"   # __sys_dynlib_load_prx @0x1d10: nr 594; READ: (path, flags, int *handle, 0)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1d10]"   # __sys_dynlib_load_prx @0x1d10: nr 594; READ: (path, flags, int *handle, 0)
 class = "sony"
+overrides_freebsd = true
+override_reason = "Sony's dynlib_load_prx; stable/15 gives 594 to inotify_rm_watch (Sony range from 532, chapter 03)"
+proto = "int dynlib_load_prx(_In_z_ const char *path, int flags, _Out_ int *handle, int unused);"
 status = "partial"   # flags ignored; maps by copying, no sandbox paths
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
 nr = 595
 name = "dynlib_unload_prx"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.GQli4UAXTfQ"   # __sys_dynlib_unload_prx @0x1d30: nr 595; READ: (handle, flags, 0)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1d30]"   # __sys_dynlib_unload_prx @0x1d30: nr 595; READ: (handle, flags, 0)
 class = "sony"
+overrides_freebsd = true
+override_reason = "Sony's dynlib_unload_prx; stable/15 gives 595 to getgroups (Sony range from 532, chapter 03)"
+proto = "int dynlib_unload_prx(int handle, int flags, int unused);"
 status = "partial"   # reference count only; the last unload does not unmap
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
 nr = 596
 name = "dynlib_do_copy_relocations"
-fact = "read:libkernel.sprx@11.00#0x1d50"   # stub; called once by the rtld at 0x29ea1, no arguments
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1d50]"   # stub; called once by the rtld at 0x29ea1, no arguments
 class = "sony"
+overrides_freebsd = true
+override_reason = "Sony's dynlib_do_copy_relocations; stable/15 gives 596 to setgroups (Sony range from 532, chapter 03)"
+proto = "int dynlib_do_copy_relocations(void);"
 status = "partial"   # returns 0; R_X86_64_COPY is refused by the relocation loop
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
 nr = 598
 name = "dynlib_get_proc_param"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.959qrazPIrg"   # sceKernelGetProcParam @0x1a790: nr 598; READ: (void **param, size_t *size)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1d70]"   # stub 0x1d70 (not exported); the export sceKernelGetProcParam (959qrazPIrg, 0x1a790) reaches it; READ: (void **param, size_t *size)
 class = "sony"
+overrides_freebsd = true
+override_reason = "Sony's dynlib_get_proc_param; stable/15 gives 598 to jail_remove_jd (Sony range from 532, chapter 03)"
+proto = "int dynlib_get_proc_param(_Out_ void **param, _Out_ size_t *size);"
 status = "implemented"
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
 nr = 599
 name = "dynlib_process_needed_and_relocate"
-fact = "read:libkernel.sprx@11.00#0x1d90"   # stub; the first call of libkernel's entry (0x286d2)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1d90]"   # stub; the first call of libkernel's entry (0x286d2)
 class = "sony"
+proto = "int dynlib_process_needed_and_relocate(void);"
 status = "partial"   # loads DT_SCE_NEEDED_MODULE from the executable's directory, sce_module/, /system/common/lib (search order assumed)
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
 nr = 608
 name = "dynlib_get_info_ex"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.HZO7xOos4xc"   # sceKernelGetModuleInfoInternal @0x2c9f0; READ: stub 0x1eb0 (handle, flags, info 0x1a8)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1eb0]"   # stub 0x1eb0 (not exported); sceKernelGetModuleInfoInternal (HZO7xOos4xc, 0x2c9f0) calls it; READ: (handle, flags, info 0x1a8)
 class = "sony"
+proto = "int dynlib_get_info_ex(int handle, int flags, _Out_ void *info);"
 status = "partial"   # flags 1/2 not distinguished; eh_frame and reserved fields not filled
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
 nr = 649
 name = "dynlib_get_obj_member"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.6eh9QGpaRWw"   # dynlib_get_obj_member @0x2310: nr 649; READ: indexes 1 init, 2 fini, 8 module param
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2310]"   # dynlib_get_obj_member @0x2310: nr 649; READ: indexes 1 init, 2 fini, 8 module param
 class = "sony"
+proto = "int dynlib_get_obj_member(int handle, int index, _Out_ void **out);"
 status = "partial"   # other indexes EINVAL with a log line
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
 nr = 659
 name = "dynlib_get_list2"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.P0jjY6bxakI"   # __sys_dynlib_get_list2 @0x2410: nr 659; console: 1 entry where 592 listed 33
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2410]"   # __sys_dynlib_get_list2 @0x2410: nr 659; console: 1 entry where 592 listed 33
 class = "sony"
+proto = "int dynlib_get_list2(_Out_writes_(max) int *handles, size_t max, _Out_ size_t *count);"
 status = "partial"   # same list as 592 (the console's narrower selection is not established)
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
 nr = 165
 name = "sysarch"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.b7uXQmnfB2s"   # sysarch @0xf70: nr 165, kernel_arity 2; amd64_set_fsbase (3SVaehJvYFk) also reaches 165
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf70]"   # sysarch @0xf70: nr 165, kernel_arity 2; amd64_set_fsbase (3SVaehJvYFk) also reaches 165
 class = "freebsd"
 status = "implemented"
 test = "tests/orbis/dynlib/main.c"
@@ -180,7 +220,10 @@ test = "tests/orbis/dynlib/main.c"
 [[syscall]]
 nr = 202
 name = "__sysctl"
-fact = "orbdata@e00305260c5f:measured/libkernel.json#functions.k+AXqu2-eBc"   # getpagesize; READ (S07): libkernel getpagesize 0xfbd0 calls the sysctl wrapper 0x111f0 (202) with {CTL_HW, HW_PAGESIZE}; console printed 16384 (orbis-porting-kit klog)
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1010]"   # stub 0x1010 (not exported, the sysctl wrapper); READ (S07): libkernel getpagesize 0xfbd0 calls the sysctl wrapper 0x111f0 (202) with {CTL_HW, HW_PAGESIZE}; console printed 16384 (orbis-porting-kit klog)
 class = "adapter"   # hw.pagesize reads 16384; everything else is FreeBSD's sysctl
+overrides_freebsd = true
+override_reason = "adapter over FreeBSD's __sysctl: Sony names and hw.pagesize (S05, S07)"
+proto = "int orbis_sysctl(_In_reads_(namelen) const int *name, u_int namelen, _Out_writes_bytes_opt_(*oldlenp) void *old, _Inout_opt_ size_t *oldlenp, _In_reads_bytes_opt_(newlen) const void *new, size_t newlen);"
 status = "partial"  # hw.pagesizes still lists the kernel's 4 KiB
 test = "tests/orbis/images/pages.c"

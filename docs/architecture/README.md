@@ -62,7 +62,7 @@ Tabela niżej opisuje kod zmergowany wcześniej.
 | `graphics/protocol/SPEC.md` | wersja 1 (`op-bmr.25`) | `HELLO` i wyjątek GPU w M5 |
 | `graphics/tools/replay`, `graphics/third_party`, `graphics/tools/link-unemups4.sh` | do usunięcia (S11; zależy od checkoutu unemups4) | usunąć po porcie wykonawcy i backendu |
 | `kernel/conf`, `tools/`, `tests/` (runnery, eksperymenty, diagnostyka) | infrastruktura | review przy pierwszej zmianie, która ich dotyka |
-| `contracts/` | dane docelowe | generator `tools/contracts` (M1) |
+| `contracts/`, `tools/contracts` | docelowy (`op-5xv.1`, trzy rundy review, log `docs/research/m1-contracts.md`) | — |
 
 ## Rozdziały
 
