@@ -1,0 +1,23 @@
+<118>run.begin s05_init_values
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>run.call s05 sceKernelGetProcParam
+<118>run.call s05 sceKernelGetCompiledSdkVersion
+<118>sce.init V1 kern.arandom rc 0 failed 0 len 64
+<118>sce.init V2 appinfo rc 0 failed 0 len 72 160000504 0 303031325358504e ff0000020032 8000000000000000 100000000 4a 100000200000 0
+<118>sce.init V3 {1,14,41} rc 0 failed 0 len 4 value 0x0
+<118>sce.init V4 auxv rc 0 failed 0 len 4
+<118>sce.init V5 598 rc 0xe failed 1 out 0x31ad0000
+<118>sce.init V5 procparam 0x0000000031ad0000
+<118>sce.init V5 procparam +0x0 60 54942524f
+<118>sce.init V5 procparam +0x10 11008001 318e6160
+<118>sce.init V5 procparam +0x20 318e6170 0
+<118>sce.init V5 procparam +0x30 0 31a9c0e0
+<118>sce.init V5 procparam +0x40 31a9c188 31a9c1c8
+<118>sce.init V5 compiled sdk rc 0x0 version 0x11008001
+<118>sce.init V6 585 is_in_sandbox rc 0 failed 0
+<118>sce.init V6 602 randomized_path rc 0 failed 0 len 64 text 
+<118>sce.init V6 586(-1) rc 0 failed 0
+<118>sce.init V6 612 rc 22 failed 1 40 0 0 0
+<118>sce.init V6 605 workaround8849 rc 22 failed 1
+<118>run.end s05_init_values

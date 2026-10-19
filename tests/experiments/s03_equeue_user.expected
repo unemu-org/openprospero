@@ -1,0 +1,35 @@
+<118>run.begin s03_equeue_user
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>run.call s03 sceKernelCreateEqueue
+<118>run.call s03 sceKernelAddUserEvent
+<118>run.call s03 sceKernelAddUserEventEdge
+<118>run.call s03 sceKernelTriggerUserEvent
+<118>run.call s03 sceKernelWaitEqueue
+<118>run.call s03 sceKernelAddTimerEvent
+<118>run.call s03 sceKernelAddHRTimerEvent
+<118>run.call s03 sceKernelDeleteEqueue
+<118>sce.equeue U1 create rc 0x0 handle 0x403f00000007
+<118>sce.equeue U2 add user 7 rc 0x0
+<118>sce.equeue U2 add edge 8 rc 0x0
+<118>sce.equeue U2 trigger 7 rc 0x0
+<118>sce.equeue U2 trigger 8 rc 0x0
+<118>sce.equeue U2 wait 1 rc 0x0 out 2
+<118>sce.equeue U2 wait 1 ev 0 ident 0x7 filter -11 flags 0x0 fflags 0x0 data 0x0 udata 0x1234
+<118>sce.equeue U2 wait 1 ev 1 ident 0x8 filter -11 flags 0x20 fflags 0x0 data 0x0 udata 0x5678
+<118>sce.equeue U2 wait 2 rc 0x0 out 1
+<118>sce.equeue U2 wait 2 ev 0 ident 0x7 filter -11 flags 0x0 fflags 0x0 data 0x0 udata 0x1234
+<118>sce.equeue U3 add timer rc 0x0
+<118>sce.equeue U3 add hrtimer rc 0x0
+<118>sce.equeue U3 wait rc 0x0 out 3
+<118>sce.equeue U3 wait ev 0 ident 0x7 filter -11 flags 0x0 fflags 0x0 data 0x0 udata 0x1234
+<118>sce.equeue U3 wait ev 1 ident 0x1 filter -7 flags 0x20 fflags 0x0 data 0x7 udata 0x71
+<118>sce.equeue U3 wait ev 2 ident 0x1 filter -15 flags 0x30 fflags 0x0 data 0x1 udata 0x72
+<118>sce.equeue U4 filter -30 rc 1 failed 0
+<118>sce.equeue U4 filter -30 ev 0 ident 0x3 filter -30 flags 0x4000 fflags 0x0 data 0x16 udata 0x0
+<118>sce.equeue U4 filter -12 rc 1 failed 0
+<118>sce.equeue U4 filter -12 ev 0 ident 0x7 filter -11 flags 0x0 fflags 0x0 data 0x0 udata 0x1234
+<118>sce.equeue U5 filter -13 ident 0 rc 1 failed 0
+<118>sce.equeue U5 filter -13 ev 0 ident 0x0 filter -13 flags 0x4000 fflags 0x0 data 0x9 udata 0x0
+<118>sce.equeue U6 delete rc 0x0
+<118>run.end s03_equeue_user

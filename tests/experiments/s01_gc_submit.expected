@@ -1,0 +1,9 @@
+# run.begin s01_gc_submit not captured by the log reader; lines below are from the raw capture
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>run.call s01 sceKernelGetDirectMemorySize
+<118>run.call s01 sceKernelAllocateDirectMemory
+<118>run.call s01 sceKernelMapDirectMemory
+<118>sce.submit S1 allocate rc 0x0 phys 0x2000430000
+<118>sce.submit S1 map rc 0x0 va 0x200010000
+<118>sce.submit open /dev/gc rc -2142502894 failed 1
+<118>run.end s01_gc_submit

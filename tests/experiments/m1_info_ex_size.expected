@@ -1,0 +1,11 @@
+<118>run.begin m1_info_ex_size
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.layout 592 rc 0 failed 0 count 33
+<118>sce.layout 608 h 0 preset 0x1a8 rc 0 failed 0 size_after 0x0 wrote up to 0x1a8 tail_untouched 1
+<118>sce.layout 608 h 0 preset 0x1b0 rc 22 failed 1 size_after 0x1b0 wrote up to 0x8 tail_untouched 1
+<118>sce.layout 608 h 0 preset 0x1a0 rc 22 failed 1 size_after 0x1a0 wrote up to 0x8 tail_untouched 1
+<118>sce.layout 608 h 0 preset 0x160 rc 22 failed 1 size_after 0x160 wrote up to 0x8 tail_untouched 1
+<118>sce.layout 608 h 0 preset 0x130 rc 22 failed 1 size_after 0x130 wrote up to 0x8 tail_untouched 1
+<118>sce.layout 608 h 0 preset 0x0 rc 22 failed 1 size_after 0x0 wrote up to 0x8 tail_untouched 1
+<118>run.end m1_info_ex_size

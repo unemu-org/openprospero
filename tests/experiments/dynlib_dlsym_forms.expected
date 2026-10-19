@@ -1,0 +1,44 @@
+<118>run.begin dynlib_dlsym_forms
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.dlsym h 0 module_start rc 3 failed 1 found 0
+<118>sce.dlsym h 0 BaOKcng8g88 rc 3 failed 1 found 0
+<118>sce.dlsym h 0 BaOKcng8g88#A#A rc 3 failed 1 found 0
+<118>sce.dlsym h 0 sceKernelDebugOutText rc 3 failed 1 found 0
+<118>sce.dlsym h 0 9JYNqN6jAKI rc 3 failed 1 found 0
+<118>sce.dlsym h 8193 module_start rc 3 failed 1 found 0
+<118>sce.dlsym h 8193 BaOKcng8g88 rc 3 failed 1 found 0
+<118>sce.dlsym h 8193 BaOKcng8g88#A#A rc 3 failed 1 found 0
+<118>sce.dlsym h 8193 sceKernelDebugOutText rc 0 failed 0 found 1
+<118>sce.dlsym h 8193 9JYNqN6jAKI rc 3 failed 1 found 0
+<118>sce.dlsym h 2 module_start rc 3 failed 1 found 0
+<118>sce.dlsym h 2 BaOKcng8g88 rc 3 failed 1 found 0
+<118>sce.dlsym h 2 BaOKcng8g88#A#A rc 3 failed 1 found 0
+<118>sce.dlsym h 2 sceKernelDebugOutText rc 3 failed 1 found 0
+<118>sce.dlsym h 2 9JYNqN6jAKI rc 3 failed 1 found 0
+<118>sce.dlsym h 17 module_start rc 3 failed 1 found 0
+<118>sce.dlsym h 17 BaOKcng8g88 rc 3 failed 1 found 0
+<118>sce.dlsym h 17 BaOKcng8g88#A#A rc 3 failed 1 found 0
+<118>sce.dlsym h 17 sceKernelDebugOutText rc 3 failed 1 found 0
+<118>sce.dlsym h 17 9JYNqN6jAKI rc 3 failed 1 found 0
+<118>sce.dlsym h 27 module_start rc 3 failed 1 found 0
+<118>sce.dlsym h 27 BaOKcng8g88 rc 3 failed 1 found 0
+<118>sce.dlsym h 27 BaOKcng8g88#A#A rc 3 failed 1 found 0
+<118>sce.dlsym h 27 sceKernelDebugOutText rc 3 failed 1 found 0
+<118>sce.dlsym h 27 9JYNqN6jAKI rc 3 failed 1 found 0
+<118>sce.dlsym h 28 module_start rc 3 failed 1 found 0
+<118>sce.dlsym h 28 BaOKcng8g88 rc 3 failed 1 found 0
+<118>sce.dlsym h 28 BaOKcng8g88#A#A rc 3 failed 1 found 0
+<118>sce.dlsym h 28 sceKernelDebugOutText rc 3 failed 1 found 0
+<118>sce.dlsym h 28 9JYNqN6jAKI rc 3 failed 1 found 0
+<118>sce.dlsym h 30 module_start rc 3 failed 1 found 0
+<118>sce.dlsym h 30 BaOKcng8g88 rc 3 failed 1 found 0
+<118>sce.dlsym h 30 BaOKcng8g88#A#A rc 3 failed 1 found 0
+<118>sce.dlsym h 30 sceKernelDebugOutText rc 3 failed 1 found 0
+<118>sce.dlsym h 30 9JYNqN6jAKI rc 3 failed 1 found 0
+<118>sce.dlsym h 45 module_start rc 3 failed 1 found 0
+<118>sce.dlsym h 45 BaOKcng8g88 rc 3 failed 1 found 0
+<118>sce.dlsym h 45 BaOKcng8g88#A#A rc 3 failed 1 found 0
+<118>sce.dlsym h 45 sceKernelDebugOutText rc 3 failed 1 found 0
+<118>sce.dlsym h 45 9JYNqN6jAKI rc 3 failed 1 found 0
+<118>run.end dynlib_dlsym_forms

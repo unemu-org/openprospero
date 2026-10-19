@@ -1,0 +1,29 @@
+<118>run.begin s02_dmem
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>run.call s02 sceKernelGetDirectMemorySize
+<118>run.call s02 sceKernelAllocateDirectMemory
+<118>run.call s02 sceKernelMapDirectMemory
+<118>run.call s02 sceKernelReleaseDirectMemory
+<118>run.call s02 sceKernelCheckedReleaseDirectMemory
+<118>run.call s02 sceKernelGetDirectMemoryType
+<118>run.call s02 sceKernelDirectMemoryQuery
+<118>sce.dmem D1 586(-1) rc 0 failed 0 size 0x30000000
+<118>sce.dmem D2 len 4K 0x80020016
+<118>sce.dmem D2 align 4K 0x80020016
+<118>sce.dmem D2 align 48K 0x80020016
+<118>sce.dmem D2 type 11 0x80020016
+<118>sce.dmem D2 8 GiB 0x80020023
+<118>sce.dmem D2 start 4K 0x0
+<118>sce.dmem D3 alloc rc 0x0 phys 0x200ea00000
+<118>sce.dmem D3 map rc 0x0 va 0x242748000
+<118>sce.dmem D3 572 rc 0 failed 0 242748000 242758000 200ea00000 300000033 30303a6e6f6e6112 3335313030303030 3735 0 0
+<118>sce.dmem D4 second map rc 0x0
+<118>sce.dmem D5 type of hole 0x0
+<118>sce.dmem D5 checked release of hole 0x80020002
+<118>sce.dmem D5 query next rc 0x0 start 0x0 end 0x10000 type 0x3
+<118>sce.dmem D6 release while mapped rc 0x0
+<118>sce.dmem D6 572 after release rc 13 failed 1 start 0x242748000
+<118>sce.dmem D6 alloc again rc 0x0 phys 0x200ea00000
+<118>sce.dmem D6 map rc 0x0 byte0 0x0
+<118>run.end s02_dmem

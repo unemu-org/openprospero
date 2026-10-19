@@ -1,0 +1,13 @@
+<118>run.begin dynlib_loadstart
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.load 594 rc 0 failed 0 handle 413
+<118>sce.load first 608 rc 0 failed 0 name libSceRandom.sprx refs 1 init +0x0
+<118>sce.load 591 sceRandomGetRandomNumber rc 0 failed 0 found 1
+<118>sce.load sceRandomGetRandomNumber before any DT_INIT rc 0x00000000
+<118>sce.load 594 again rc 0 failed 0 handle 413 same 1
+<118>sce.load second 608 rc 0 failed 0 name libSceRandom.sprx refs 2 init +0x0
+<118>sce.load 595 rc 0 failed 0
+<118>sce.load after one unload 608 rc 0 failed 0 name libSceRandom.sprx refs 1 init +0x0
+<118>sce.load 595 again rc 0 failed 0
+<118>run.end dynlib_loadstart

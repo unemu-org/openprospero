@@ -1,0 +1,23 @@
+<118>run.begin pages16k
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.pages P1 sysctl hw.pagesize rc 0 failed 0 value 16384 len 4
+<118>sce.pages P2 mmap len 0x1000 failed 0 low14 0x0
+<118>sce.pages P2 mmap len 0x2000 failed 0 low14 0x0
+<118>sce.pages P2 mmap len 0x3000 failed 0 low14 0x0
+<118>sce.pages P2 mmap len 0x4000 failed 0 low14 0x0
+<118>sce.pages P2 mmap len 0x5000 failed 0 low14 0x0
+<118>sce.pages P2 mmap len 0x6000 failed 0 low14 0x0
+<118>sce.pages P2 mmap len 0x7000 failed 0 low14 0x0
+<118>sce.pages P2 mmap len 0x8000 failed 0 low14 0x0
+<118>sce.pages P3 mmap FIXED at +0x1000 rc 22 failed 1
+<118>sce.pages P4 munmap(+0x1000, 0x1000) rc 0 failed 0
+<118>sce.pages P4 mprotect(+0, 0x1000) after it rc 0 failed 0
+<118>sce.pages P4 mprotect(+0x3000, 0x1000) after it rc 0 failed 0
+<118>sce.pages P5 mprotect(+0x2000, 0x10, R) rc 0 failed 0
+<118>sce.pages P5 mprotect(+0, 0x1000, RW) rc 0 failed 0
+<118>sce.pages P6 mmap len 0 rc 22 failed 1
+<118>sce.pages P6 munmap len 0 rc 22 failed 1
+<118>sce.pages P7 mmap(0x1000) failed 0; writing byte 0x3fff next
+<118>sce.pages P7 write to byte 0x3fff went through
+<118>run.end pages16k

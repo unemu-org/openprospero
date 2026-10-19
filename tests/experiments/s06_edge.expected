@@ -1,0 +1,64 @@
+# run.begin s06_edge not captured by the log reader; lines below are from the raw capture
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.edge read bad fd nr 3 rc 9 failed 1 (FreeBSD 11.4: EBADF 9)
+<118>sce.edge write bad fd nr 4 rc 9 failed 1 (FreeBSD 11.4: EBADF 9)
+<118>sce.edge open NULL path nr 5 rc 14 failed 1 (FreeBSD 11.4: EFAULT 14)
+<118>sce.edge close bad fd nr 6 rc 9 failed 1 (FreeBSD 11.4: EBADF 9)
+<118>sce.edge getpid nr 20 rc 45 failed 0 (FreeBSD 11.4: pid)
+<118>sce.edge setlogin NULL nr 50 rc 14 failed 1 (FreeBSD 11.4: EPERM 1 or EFAULT 14)
+<118>sce.edge ioctl bad fd nr 54 rc 9 failed 1 (FreeBSD 11.4: EBADF 9)
+<118>sce.edge revoke NULL nr 56 rc 14 failed 1 (FreeBSD 11.4: EFAULT 14 or EPERM 1)
+<118>sce.edge writev bad fd nr 121 rc 9 failed 1 (FreeBSD 11.4: EBADF 9)
+<118>sce.edge sysarch bad op nr 165 rc 22 failed 1 (FreeBSD 11.4: EINVAL 22)
+<118>sce.edge __sysctl namelen 0 nr 202 rc 22 failed 1 (FreeBSD 11.4: EINVAL 22)
+<118>sce.edge nanosleep NULL nr 240 rc 14 failed 1 (FreeBSD 11.4: EFAULT 14)
+<118>sce.edge sched_yield nr 331 rc 0 failed 0 (FreeBSD 11.4: 0)
+<118>sce.edge sigprocmask how 99 nr 340 rc 0 failed 0 (FreeBSD 11.4: EINVAL 22 (FreeBSD checks how only with a set; 0 here))
+<118>sce.edge sigaction signal 0 nr 416 rc 22 failed 1 (FreeBSD 11.4: EINVAL 22)
+<118>sce.edge sigaction signal 200 nr 416 rc 22 failed 1 (FreeBSD 11.4: EINVAL 22)
+<118>sce.edge thr_self NULL nr 432 rc 14 failed 1 (FreeBSD 11.4: EFAULT 14)
+<118>sce.edge thr_kill bad id nr 433 rc 0 failed 0 (FreeBSD 11.4: ESRCH 3)
+<118>sce.edge _umtx_lock NULL nr 434 rc 14 failed 1 (FreeBSD 11.4: ENOSYS 78 (11.4 has no 434; FreeBSD 9: EFAULT 14))
+<118>sce.edge _umtx_unlock NULL nr 435 rc 14 failed 1 (FreeBSD 11.4: ENOSYS 78 (FreeBSD 9: EFAULT 14))
+<118>sce.edge thr_wake bad id nr 443 rc 3 failed 1 (FreeBSD 11.4: ESRCH 3)
+<118>sce.edge kldunloadf bad id nr 444 rc 78 failed 1 (FreeBSD 11.4: EPERM 1 or ENOENT 2)
+<118>sce.edge thr_set_name bad id nr 464 rc 0 failed 0 (FreeBSD 11.4: ESRCH 3)
+<118>sce.edge rtprio_thread bad func nr 466 rc 22 failed 1 (FreeBSD 11.4: EINVAL 22)
+<118>sce.edge pread bad fd nr 475 rc 9 failed 1 (FreeBSD 11.4: EBADF 9)
+<118>sce.edge pwrite bad fd nr 476 rc 9 failed 1 (FreeBSD 11.4: EBADF 9)
+<118>sce.edge mmap len 0 nr 477 rc 22 failed 1 (FreeBSD 11.4: EINVAL 22)
+<118>sce.edge lseek bad fd nr 478 rc 9 failed 1 (FreeBSD 11.4: EBADF 9)
+<118>sce.edge truncate NULL nr 479 rc 14 failed 1 (FreeBSD 11.4: EFAULT 14)
+<118>sce.edge ftruncate bad fd nr 480 rc 9 failed 1 (FreeBSD 11.4: EBADF 9)
+<118>sce.edge thr_kill2 bad pid nr 481 rc 3 failed 1 (FreeBSD 11.4: ESRCH 3 or EINVAL 22)
+<118>sce.edge clock_gettime id 0 rc 0 failed 0 sec 1792411091 nsec 558912615
+<118>sce.edge clock_gettime id 1 rc 0 failed 0 sec 0 nsec 66686000
+<118>sce.edge clock_gettime id 2 rc 0 failed 0 sec 3 nsec 316904000
+<118>sce.edge clock_gettime id 3 rc 22 failed 1 sec -1 nsec -1
+<118>sce.edge clock_gettime id 4 rc 0 failed 0 sec 364 nsec 350974870
+<118>sce.edge clock_gettime id 5 rc 0 failed 0 sec 364 nsec 359424380
+<118>sce.edge clock_gettime id 6 rc 22 failed 1 sec -1 nsec -1
+<118>sce.edge clock_gettime id 7 rc 0 failed 0 sec 364 nsec 372997228
+<118>sce.edge clock_gettime id 8 rc 0 failed 0 sec 364 nsec 380539119
+<118>sce.edge clock_gettime id 9 rc 0 failed 0 sec 1792411091 nsec 624268517
+<118>sce.edge clock_gettime id 10 rc 0 failed 0 sec 1792411091 nsec 632451226
+<118>sce.edge clock_gettime id 11 rc 0 failed 0 sec 364 nsec 404424663
+<118>sce.edge clock_gettime id 12 rc 0 failed 0 sec 364 nsec 411540572
+<118>sce.edge clock_gettime id 13 rc 0 failed 0 sec 1792411091 nsec 0
+<118>sce.edge clock_gettime id 14 rc 0 failed 0 sec 0 nsec 330610000
+<118>sce.edge clock_gettime id 15 rc 0 failed 0 sec 342 nsec 795693767
+<118>sce.edge clock_gettime id 16 rc 5 failed 1 sec -1 nsec -1
+<118>sce.edge clock_gettime id 17 rc 5 failed 1 sec -1 nsec -1
+<118>sce.edge clock_gettime id 18 rc 5 failed 1 sec -1 nsec -1
+<118>sce.edge clock_gettime id 19 rc 5 failed 1 sec -1 nsec -1
+<118>sce.edge clock_gettime id 20 rc 0 failed 0 sec 367 nsec 115814000
+<118>sce.edge clock_getres id 13 rc 0 failed 0 sec 1 nsec 0
+<118>sce.edge clock_getres id 14 rc 0 failed 0 sec 0 nsec 1000
+<118>sce.edge clock_getres id 15 rc 22 failed 1 sec -1 nsec -1
+<118>sce.edge clock_getres id 16 rc 22 failed 1 sec -1 nsec -1
+<118>sce.edge clock_getres id 17 rc 22 failed 1 sec -1 nsec -1
+<118>sce.edge clock_getres id 18 rc 22 failed 1 sec -1 nsec -1
+<118>sce.edge clock_getres id 19 rc 22 failed 1 sec -1 nsec -1
+<118>sce.edge clock_getres id 20 rc 22 failed 1 sec -1 nsec -1
+<118>run.end s06_edge

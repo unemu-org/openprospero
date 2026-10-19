@@ -1,0 +1,5 @@
+<118>run.begin pages16k_unmap
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.unmap munmap(+0x1000, 0x1000) rc 0 failed 0; reading byte 0 next
+# console: SIGSEGV, page fault (user read data, page not present) at byte 0 — the munmap removed the whole 16 KiB page

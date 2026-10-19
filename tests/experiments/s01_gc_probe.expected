@@ -1,0 +1,4 @@
+# run.begin s01_gc_probe not captured by the log reader; lines below are from the raw capture
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.gc G1 open /dev/gc rc -2142502894 failed 1
+<118>run.end s01_gc_probe

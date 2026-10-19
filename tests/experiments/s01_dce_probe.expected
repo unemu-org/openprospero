@@ -1,0 +1,6 @@
+<118>run.begin s01_dce_probe
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.dce D1 open /dev/dce rc 8 failed 0
+<118>sce.dce D2 port open rc 16 failed 1 handle 0x0
+<118>run.end s01_dce_probe

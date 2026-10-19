@@ -1,0 +1,79 @@
+<118>run.begin dynlib_list
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.dynlib 592 rc 0 failed 0 count 33
+<118>sce.dynlib 608 #0 h 0 name eboot.bin tls_index 0x20001 tls 0/3000/3000/10 init +0x20 fini +0x532fa0 segs 2 refs 3
+<118>sce.dynlib 649 h 0 index 0 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 0 index 1 rc 0 failed 0 value +0x20
+<118>sce.dynlib 649 h 0 index 2 rc 0 failed 0 value +0x532fa0
+<118>sce.dynlib 649 h 0 index 3 rc 0 failed 0 value +0x6b306c
+<118>sce.dynlib 649 h 0 index 4 rc 0 failed 0 value +0x5cd468
+<118>sce.dynlib 649 h 0 index 5 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 0 index 6 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 0 index 7 rc 0 failed 0 value +0x720060
+<118>sce.dynlib 649 h 0 index 8 rc 0 failed 0 value +0x0
+<118>sce.dynlib 649 h 0 index 9 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 0 index 10 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 0 index 11 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 0 index 12 rc 22 failed 1 value +0x0
+<118>sce.dynlib 608 #1 h 8193 name libkernel_sys.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x38010 segs 2 refs 3
+<118>sce.dynlib 649 h 8193 index 0 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 8193 index 1 rc 0 failed 0 value +0x0
+<118>sce.dynlib 649 h 8193 index 2 rc 0 failed 0 value +0x38010
+<118>sce.dynlib 649 h 8193 index 3 rc 0 failed 0 value +0x50024
+<118>sce.dynlib 649 h 8193 index 4 rc 0 failed 0 value +0x3dc68
+<118>sce.dynlib 649 h 8193 index 5 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 8193 index 6 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 8193 index 7 rc 0 failed 0 value +0x0
+<118>sce.dynlib 649 h 8193 index 8 rc 0 failed 0 value +0x58000
+<118>sce.dynlib 649 h 8193 index 9 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 8193 index 10 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 8193 index 11 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 8193 index 12 rc 22 failed 1 value +0x0
+<118>sce.dynlib 608 #2 h 2 name libSceLibcInternal.sprx tls_index 0x10002 tls 180/560/3560/10 init +0x0 fini +0xd3d50 segs 2 refs 3
+<118>sce.dynlib 649 h 2 index 0 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 2 index 1 rc 0 failed 0 value +0x0
+<118>sce.dynlib 649 h 2 index 2 rc 0 failed 0 value +0xd3d50
+<118>sce.dynlib 649 h 2 index 3 rc 0 failed 0 value +0x126e94
+<118>sce.dynlib 649 h 2 index 4 rc 0 failed 0 value +0xf9368
+<118>sce.dynlib 649 h 2 index 5 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 2 index 6 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 2 index 7 rc 0 failed 0 value +0x142900
+<118>sce.dynlib 649 h 2 index 8 rc 0 failed 0 value +0x13c000
+<118>sce.dynlib 649 h 2 index 9 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 2 index 10 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 2 index 11 rc 22 failed 1 value +0x0
+<118>sce.dynlib 649 h 2 index 12 rc 22 failed 1 value +0x0
+<118>sce.dynlib 608 #3 h 17 name libSceSysmodule.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x6bd0 segs 2 refs 1
+<118>sce.dynlib 608 #4 h 27 name libSceIpmi.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x6f50 segs 2 refs 1
+<118>sce.dynlib 608 #5 h 28 name libSceNetCtl.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x5640 segs 2 refs 1
+<118>sce.dynlib 608 #6 h 30 name libSceNet.sprx tls_index 0x10003 tls 0/4/0/4 init +0x0 fini +0x2be20 segs 2 refs 1
+<118>sce.dynlib 608 #7 h 45 name libSceRtc.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x3b50 segs 2 refs 1
+<118>sce.dynlib 608 #8 h 46 name libSceSsl2.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0xe87e0 segs 2 refs 1
+<118>sce.dynlib 608 #9 h 48 name libSceHttp.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x2b850 segs 2 refs 1
+<118>sce.dynlib 608 #10 h 50 name libSceHttp2.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x26f60 segs 2 refs 1
+<118>sce.dynlib 608 #11 h 53 name libSceNpCommon.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x31150 segs 2 refs 1
+<118>sce.dynlib 608 #12 h 54 name libSceNpUtility.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x1c0b0 segs 2 refs 1
+<118>sce.dynlib 608 #13 h 81 name libSceRegMgr.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x19b0 segs 2 refs 1
+<118>sce.dynlib 608 #14 h 82 name libSceNpManager.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x3c270 segs 2 refs 1
+<118>sce.dynlib 608 #15 h 124 name libSceNpWebApi.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x11030 segs 2 refs 1
+<118>sce.dynlib 608 #16 h 125 name libSceNpWebApi2.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x19e70 segs 2 refs 1
+<118>sce.dynlib 608 #17 h 136 name libSceSystemService.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x2c900 segs 2 refs 1
+<118>sce.dynlib 608 #18 h 152 name libSceUserService.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x9d50 segs 2 refs 1
+<118>sce.dynlib 608 #19 h 153 name libSceSysUtil.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x1340 segs 2 refs 1
+<118>sce.dynlib 608 #20 h 154 name libSceMbus.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x6540 segs 2 refs 1
+<118>sce.dynlib 608 #21 h 155 name libSceAudioOut.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x10cb0 segs 2 refs 1
+<118>sce.dynlib 608 #22 h 156 name libSceAudioIn.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x5c20 segs 2 refs 1
+<118>sce.dynlib 608 #23 h 159 name libSceAvSetting.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x8880 segs 2 refs 1
+<118>sce.dynlib 608 #24 h 160 name libSceAjm.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x2240 segs 2 refs 1
+<118>sce.dynlib 608 #25 h 161 name libSceVoice.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x15dc0 segs 2 refs 1
+<118>sce.dynlib 608 #26 h 162 name libSceAppInstUtil.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x7ab0 segs 2 refs 1
+<118>sce.dynlib 608 #27 h 164 name libSceSharePlay.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x2670 segs 2 refs 1
+<118>sce.dynlib 608 #28 h 166 name libSceVnaInternal.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x2590 segs 2 refs 1
+<118>sce.dynlib 608 #29 h 168 name libSceRudp.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x1c6e0 segs 2 refs 1
+<118>sce.dynlib 608 #30 h 171 name libSceJson2.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0xec20 segs 2 refs 1
+<118>sce.dynlib 608 #31 h 196 name libSceRandom.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x300 segs 2 refs 1
+<118>sce.dynlib 608 #32 h 197 name libSceRemoteplay.sprx tls_index 0x10000 tls 0/0/0/1 init +0x0 fini +0x3c00 segs 2 refs 1
+<118>sce.dynlib 660 h 8193 rc 22 failed 1 wrote up to 0x8
+<118>sce.dynlib 593 h 8193 rc 0 failed 0 wrote up to 0x160
+<118>run.end dynlib_list

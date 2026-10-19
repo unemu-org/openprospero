@@ -1,0 +1,29 @@
+# run.begin s02_budget not captured by the log reader; lines below are from the raw capture
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>run.call s02 sceKernelConfiguredFlexibleMemorySize
+<118>run.call s02 sceKernelAvailableFlexibleMemorySize
+<118>run.call s02 sceKernelMapFlexibleMemory
+<118>run.call s02 sceKernelMapNamedSystemFlexibleMemory
+<118>run.call s02 sceKernelReleaseFlexibleMemory
+<118>sce.budget B1 configured rc 0x0 768 MiB
+<118>sce.budget B1 available rc 0x0 754 MiB
+<118>sce.budget B2 64 MiB mapped, available 754 MiB
+<118>sce.budget B2 128 MiB mapped, available 754 MiB
+<118>sce.budget B2 192 MiB mapped, available 754 MiB
+<118>sce.budget B2 256 MiB mapped, available 754 MiB
+<118>sce.budget B2 320 MiB mapped, available 754 MiB
+<118>sce.budget B2 384 MiB mapped, available 754 MiB
+<118>sce.budget B2 448 MiB mapped, available 754 MiB
+<118>sce.budget B2 512 MiB mapped, available 754 MiB
+<118>sce.budget B2 576 MiB mapped, available 754 MiB
+<118>sce.budget B2 640 MiB mapped, available 754 MiB
+<118>sce.budget B2 704 MiB mapped, available 754 MiB
+<118>sce.budget B2 768 MiB mapped, available 754 MiB
+<118>sce.budget B2 832 MiB mapped, available 754 MiB
+<118>sce.budget B2 896 MiB mapped, available 754 MiB
+<118>sce.budget B2 960 MiB mapped, available 754 MiB
+<118>sce.budget B2 1024 MiB mapped, available 754 MiB
+<118>sce.budget B3 system flexible 16 MiB rc 0x0
+<118>sce.budget B4 release rc 0x0 available 754 MiB
+<118>sce.budget B4 map after release rc 0x0
+<118>run.end s02_budget
