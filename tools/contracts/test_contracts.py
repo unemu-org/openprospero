@@ -372,6 +372,25 @@ class RealLayouts(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, name)
             self.assertIn(want, r.stderr)
 
+    def test_wrong_module_info_layout_fails(self):
+        """593's independent layout must catch both extent and field drift."""
+        structs = [s for s in self.structs("personality")
+                   if s["header"] == "compat/sce/sce_dynlib.h"]
+        for field, value in ((None, 0x168), ("name", 0x10), ("segments", 0x110),
+                             ("segment_count", 0x150), ("fingerprint", 0x150)):
+            with self.subTest(field=field):
+                bad = []
+                for st in structs:
+                    if st["name"] == "sce_module_info":
+                        st = dict(st, size=value) if field is None else dict(
+                            st, field=[dict(f, offset=value) if f["name"] == field else f
+                                       for f in st["field"]])
+                    bad.append(st)
+                r = self.compile(self.PERSONALITY, {"compat/sce/sce_dynlib_layout.h":
+                                                    C.gen_layout(structs[0]["header"], bad)})
+                self.assertNotEqual(r.returncode, 0, r.stderr)
+                self.assertIn("sce_module_info" + (f".{field}" if field else ": size"), r.stderr)
+
 
 SDK_LOCK = "aab618d819231da9a916c70bcc7f1a5c5400db9f"
 SDK_H = """/* ------------------------------------------------------------------ [KERNEL] struct stat

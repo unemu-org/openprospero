@@ -312,6 +312,14 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* dynlib_get_info */
+	case 593: {
+		struct dynlib_get_info_args *p = params;
+		iarg[a++] = p->handle; /* int */
+		uarg[a++] = (intptr_t)p->info; /* void * */
+		*n_args = 2;
+		break;
+	}
 	/* dynlib_load_prx */
 	case 594: {
 		struct dynlib_load_prx_args *p = params;
@@ -895,6 +903,19 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* dynlib_get_info */
+	case 593:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland void *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* dynlib_load_prx */
 	case 594:
 		switch (ndx) {
@@ -1189,6 +1210,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* dynlib_get_list */
 	case 592:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* dynlib_get_info */
+	case 593:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

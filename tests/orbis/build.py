@@ -215,6 +215,7 @@ def build_dynlib(orbsdk, out, dest, objdir):
          *link, os.path.join(src, "testmod.c"), "-o", mod_elf])
     run([sys.executable, elf_py, "build", mod_elf, "--oelf", os.path.join(work, "testmod.oelf"),
          "--prx", os.path.join(work, "testmod.sprx.self"), "--module-name", "testmod",
+         "--brand", "module-info-testmod",
          "--export", "testmod_add", "--export", "testmod_name_ok", "--emit-import-db", db],
         stdin=subprocess.DEVNULL)
     boot_elf = os.path.join(work, "bootdep.elf")
@@ -231,6 +232,7 @@ def build_dynlib(orbsdk, out, dest, objdir):
          os.path.join(src, "libkernel.S"), os.path.join(stubs, "bootdep.so"), "-o", kernel_elf])
     run([sys.executable, elf_py, "build", kernel_elf, "--oelf", os.path.join(work, "libkernel.oelf"),
          "--prx", os.path.join(work, "libkernel.self"), "--module-name", "libkernel",
+         "--brand", "module-info-kernel",
          "--export", "testkernel_cookie", "--nids", db, "--emit-import-db", db],
         stdin=subprocess.DEVNULL)
     kernel_data = open(os.path.join(work, "libkernel.oelf"), "rb").read()
@@ -249,7 +251,8 @@ def build_dynlib(orbsdk, out, dest, objdir):
          os.path.join(src, "start.S"), os.path.join(src, "main.c"),
          os.path.join(stubs, "testmod.so"), os.path.join(stubs, "libkernel.so"), "-o", exe_elf])
     run([sys.executable, elf_py, "build", exe_elf, "--oelf", os.path.join(work, "main.oelf"),
-         "--eboot", os.path.join(work, "eboot.bin"), "--nids", db], stdin=subprocess.DEVNULL)
+         "--eboot", os.path.join(work, "eboot.bin"), "--brand", "module-info-exec",
+         "--nids", db], stdin=subprocess.DEVNULL)
     for name, target in (("testmod.oelf", "testmod.prx"), ("main.oelf", "dynlib_test")):
         data = open(os.path.join(work, name), "rb").read()
         path = os.path.join(dest, "dynlib", target)

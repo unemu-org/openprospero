@@ -23,6 +23,43 @@
 # - read:<image>@<firmware>#<address>: a reading, described in docs/research/.
 
 [[struct]]
+name = "sce_module_info"         # dynlib_get_info (593); docs/research/m2-module-info.md
+header = "compat/sce/sce_dynlib.h"
+size = 0x160
+align = 8
+# Console dynlib_list.expected establishes size 0x160; orbdata's kUpgrXIrz7Q:arg1
+# caller_writes establishes the input preset, NOT field offsets (no callee accesses).
+# This read anchor identifies the interface: sceKernelGetModuleInfo forwards its
+# two arguments to 0x1cf0. Fields/alignment are ASSUMED from the public PS4SDK layout
+# described in orbsdk abi/measure/README.md; see m2-module-info.md for provenance.
+fact = "read:libkernel.sprx@11.00#0x2c920"
+
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "name"
+offset = 8
+size = 256
+
+[[struct.field]]
+name = "segments"
+offset = 0x108
+size = 0x40
+
+[[struct.field]]
+name = "segment_count"
+offset = 0x148
+size = 4
+
+[[struct.field]]
+name = "fingerprint"
+offset = 0x14c
+size = 20
+
+[[struct]]
 name = "sce_module_info_ex"      # dynlib_get_info_ex (608) result, docs/research/s04-dynlib.md
 header = "compat/sce/sce_dynlib.h"
 size = 0x1a8

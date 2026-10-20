@@ -660,7 +660,7 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 590 = nosys */
 	{ .sy_narg = AS(dynlib_dlsym_args), .sy_call = (sy_call_t *)sys_dynlib_dlsym, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 591 = dynlib_dlsym */
 	{ .sy_narg = AS(dynlib_get_list_args), .sy_call = (sy_call_t *)sys_dynlib_get_list, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 592 = dynlib_get_list */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 593 = nosys */
+	{ .sy_narg = AS(dynlib_get_info_args), .sy_call = (sy_call_t *)sys_dynlib_get_info, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 593 = dynlib_get_info */
 	{ .sy_narg = AS(dynlib_load_prx_args), .sy_call = (sy_call_t *)sys_dynlib_load_prx, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 594 = dynlib_load_prx */
 	{ .sy_narg = AS(dynlib_unload_prx_args), .sy_call = (sy_call_t *)sys_dynlib_unload_prx, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 595 = dynlib_unload_prx */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)sys_dynlib_do_copy_relocations, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 596 = dynlib_do_copy_relocations */

@@ -49,6 +49,7 @@ struct sce_obj {
  const Elf64_Rela *rela, *jmprel; size_t nrela, njmprel;
  struct sce_libref module, needed[64], exports[64], imports[64];
  int nneeded, nexports, nimports; bool relocated;
+ uint8_t fingerprint[20];
 };
 """
     api = r"""
@@ -75,6 +76,8 @@ int read_image(const char *path, uint64_t off, void *buf, size_t len, int short_
  fault(-1,0,0); fclose(vp.fp); return e;
 }
 static int last_static;
+static uint8_t last_fingerprint[20];
+void fingerprint(void *out) { memcpy(out,last_fingerprint,sizeof(last_fingerprint)); }
 int is_static(void) { return last_static; }
 int classify(const char *path) {
  struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread thread={0}, *td=&thread;
@@ -93,6 +96,7 @@ int classify(const char *path) {
  }
 @DECISION@
  last_static=obj->relocated;
+ memcpy(last_fingerprint,obj->fingerprint,sizeof(last_fingerprint));
 out_unmap:
  if(error==ENOEXEC && why) sce_dynlib_refused(td,"dynamic",why);
  free(dyn,M_TEMP); free(obj->dynlib,M_TEMP); fclose(vp.fp); return error;
@@ -113,6 +117,7 @@ out_unmap:
     lib = ctypes.CDLL(str(library))
     lib.probe.argtypes = [ctypes.c_char_p, ctypes.c_int]
     lib.classify.argtypes = [ctypes.c_char_p]
+    lib.fingerprint.argtypes = [ctypes.c_void_p]
     lib.reason.restype = lib.kind.restype = ctypes.c_char_p
     lib.fault.argtypes = [ctypes.c_int64, ctypes.c_int, ctypes.c_int]
     lib.read_image.argtypes = [ctypes.c_char_p, ctypes.c_uint64, ctypes.c_void_p,
@@ -210,6 +215,29 @@ class ImageReader(unittest.TestCase):
             buf = ctypes.create_string_buffer(ph[5])
             self.assertEqual(self.lib.read_image(path, ph[2], buf, ph[5], 0), 0, i)
             self.assertEqual(buf.raw, self.dynamic[ph[2]:ph[2] + ph[5]], i)
+
+    def test_fingerprint_extent_and_absent_tag(self):
+        self.assertEqual(self.lib.classify(self.save(self.dynamic)), 0)
+        buf = ctypes.create_string_buffer(20)
+        self.lib.fingerprint(buf)
+        self.assertEqual(buf.raw, bytes(20))
+        # Replace the unused NEEDED_MODULE tag, preserving module/string tables.
+        dyn = next(h for _, _, h in build.phdrs(self.dynamic) if h[0] == 2)
+        dl = next(h for _, _, h in build.phdrs(self.dynamic)
+                  if h[0] == build.PT_SCE_DYNLIBDATA)
+        for offset in (0, dl[5] - 20, dl[5] - 19, dl[5], 2**64 - 1):
+            plain = bytearray(self.dynamic)
+            struct.pack_into("<QQ", plain, dyn[2] + 6 * 16, 0x61000007, offset)
+            for wrapped in (False, True):
+                with self.subTest(offset=offset, wrapped=wrapped):
+                    path = self.save(build.fake_self(plain) if wrapped else plain)
+                    if offset <= dl[5] - 20:
+                        self.assertEqual(self.lib.classify(path), 0)
+                        self.lib.fingerprint(buf)
+                        self.assertEqual(buf.raw, plain[dl[2] + offset:dl[2] + offset + 20])
+                    else:
+                        self.assertEqual(self.lib.classify(path), errno.ENOEXEC)
+                        self.assertEqual(self.lib.reason(), b"fingerprint outside PT_SCE_DYNLIBDATA")
 
     def test_production_dynamic_read_limits(self):
         for index, limit, step, reason in (

@@ -637,6 +637,11 @@ def main():
             "649 of libkernel returns its own module parameters",
             "594 maps a generated fake SELF module through the shared reader",
             "fake SELF module has working RELATIVE and JUMP_SLOT relocations",
+            "593 exec, libkernel and testmod bytes match 608 and fingerprint fixtures; tail untouched",
+            "593 bad sizes return EINVAL without changing any bytes (ASSUMED)",
+            "593 bad handles return ESRCH without changing any bytes (ASSUMED)",
+            "593 unreadable size and unwritable output return EFAULT (ASSUMED)",
+            "593 rejects the retired testmod handle with ESRCH (ASSUMED)",
         ]:
             r.check(f"M2 dynamic exec: {what}", what in dynlib_checks(dyn_out, "dynlib_test"), "")
         r.check("M2 libkernel double reaches its pre-599 marker",

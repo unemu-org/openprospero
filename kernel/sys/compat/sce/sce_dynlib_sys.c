@@ -364,6 +364,45 @@ sys_dynlib_get_list2(struct thread *td, struct dynlib_get_list2_args *uap)
 	return (sce_get_list(td, uap->handles, uap->max, uap->count));
 }
 
+/*
+ * 593 dynlib_get_info(handle, info), sceKernelGetModuleInfo. The 0x160-byte
+ * copyout is MEASURED on 11.00. Size validation, zero size on success and
+ * errno/validation order are ASSUMED to follow 608; m2-module-info.md.
+ */
+int
+sys_dynlib_get_info(struct thread *td, struct dynlib_get_info_args *uap)
+{
+	struct sce_proc *sp = sce_proc_get(td->td_proc);
+	struct sce_module_info *info;
+	struct sce_obj *obj;
+	uint64_t usize;
+	int error, i;
+
+	error = copyin(uap->info, &usize, sizeof(usize));
+	if (error != 0)
+		return (error);
+	if (usize != sizeof(*info))
+		return (EINVAL);
+	info = malloc(sizeof(*info), M_TEMP, M_WAITOK | M_ZERO);
+	sx_slock(&sp->lock);
+	obj = sce_dynlib_find_handle(sp, uap->handle);
+	if (obj == NULL) {
+		error = ESRCH;
+	} else {
+		strlcpy(info->name, obj->module.name, sizeof(info->name));
+		for (i = 0; i < obj->nsegs; i++)
+			info->segments[i] = obj->segs[i];
+		info->segment_count = obj->nsegs;
+		memcpy(info->fingerprint, obj->fingerprint,
+		    sizeof(info->fingerprint));
+	}
+	sx_sunlock(&sp->lock);
+	if (error == 0)
+		error = copyout(info, uap->info, sizeof(*info));
+	free(info, M_TEMP);
+	return (error);
+}
+
 /* 608 dynlib_get_info_ex(handle, flags, info): flags 1 and 2 are passed by
  * libkernel (start-up, unwind); the prototype fills the same fields for
  * every flag (their difference is not established). */

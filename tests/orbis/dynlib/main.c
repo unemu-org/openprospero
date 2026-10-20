@@ -49,6 +49,18 @@ struct info_ex {
 };
 _Static_assert(sizeof(struct info_ex) == 0x1a8, "info_ex");
 
+/* 593: console extent plus public layout; m2-module-info.md distinguishes assumptions. */
+struct module_info {
+	uint64_t size;
+	char name[256];
+	struct { uint64_t addr; uint32_t size, prot; } segments[4];
+	uint32_t segment_count;
+	uint8_t fingerprint[20];
+};
+_Static_assert(sizeof(struct module_info) == 0x160, "module_info");
+_Static_assert(__builtin_offsetof(struct module_info, segments) == 0x108, "module_info.segments");
+_Static_assert(__builtin_offsetof(struct module_info, fingerprint) == 0x14c, "module_info.fingerprint");
+
 extern int testmod_add(int, int);
 extern int testmod_name_ok(void);
 extern int testkernel_cookie(void);
@@ -152,6 +164,96 @@ static int info(int h, struct info_ex *ie)
 	ie->size = sizeof *ie;
 	sc(608, h, 1, (long)ie, 0, 0, 0, &f);
 	return f ? -1 : 0;
+}
+
+static int bytes_equal(const void *a, const void *b, u64 n)
+{
+	const unsigned char *p = a, *q = b;
+	while (n--)
+		if (*p++ != *q++)
+			return 0;
+	return 1;
+}
+
+static void module_info_tests(void)
+{
+	/* build.py gives each own image a distinct DT_SCE_FINGERPRINT fixture. */
+	static const unsigned char fingerprints[3][20] = {
+		"module-info-exec", "module-info-kernel", "module-info-testmod"
+	};
+	static const u64 bad_sizes[] = { 0, 8, 0x158, 0x168, 0x1a8, ~(u64)0 };
+	int hs[3] = { 0, 8193, testmod_handle };
+	struct module_info want;
+	struct info_ex ie;
+	u64 raw[0x200 / 8], before[0x200 / 8];
+	int f, i, ok = 1;
+	long r, area;
+
+	for (i = 0; i < 3; i++) {
+		memset(raw, 0xa5, sizeof(raw));
+		raw[0] = sizeof(want);
+		memcpy(before, raw, sizeof(raw));
+		r = sc(593, hs[i], (long)raw, 0, 0, 0, 0, &f);
+		ok &= !f && r == 0;
+		memset(&want, 0, sizeof(want));
+		if (info(hs[i], &ie) != 0) {
+			ok = 0;
+			continue;
+		}
+		memcpy(want.name, ie.name, sizeof(want.name));
+		memcpy(want.segments, ie.segments, sizeof(want.segments));
+		want.segment_count = ie.segment_count;
+		memcpy(want.fingerprint, fingerprints[i], sizeof(want.fingerprint));
+		ok &= bytes_equal(raw, &want, sizeof(want));
+		ok &= bytes_equal((char *)raw + sizeof(want), (char *)before + sizeof(want),
+		    sizeof(raw) - sizeof(want));
+	}
+	check(30, ok,
+	    "593 exec, libkernel and testmod bytes match 608 and fingerprint fixtures; tail untouched\n");
+
+	ok = 1;
+	for (i = 0; i < (int)(sizeof(bad_sizes) / sizeof(bad_sizes[0])); i++) {
+		memset(raw, 0xa5, sizeof(raw));
+		raw[0] = bad_sizes[i];
+		memcpy(before, raw, sizeof(raw));
+		r = sc(593, 0, (long)raw, 0, 0, 0, 0, &f);
+		ok &= f && r == 22 && bytes_equal(raw, before, sizeof(raw));
+	}
+	check(30, ok, "593 bad sizes return EINVAL without changing any bytes (ASSUMED)\n");
+	ok = 1;
+	for (i = 0; i < 2; i++) {
+		memset(raw, 0xa5, sizeof(raw));
+		raw[0] = sizeof(want);
+		memcpy(before, raw, sizeof(raw));
+		r = sc(593, i ? 0x7fffffff : -1, (long)raw, 0, 0, 0, 0, &f);
+		ok &= f && r == 3 && bytes_equal(raw, before, sizeof(raw));
+	}
+	check(30, ok, "593 bad handles return ESRCH without changing any bytes (ASSUMED)\n");
+	r = sc(593, 0, 0, 0, 0, 0, 0, &f);
+	ok = f && r == 14;
+	r = sc(593, 0, -1, 0, 0, 0, 0, &f);
+	ok &= f && r == 14;
+	/* A readable size word with a read-only result tests copyout separately. */
+	area = sc(477, 0, 0x8000, 3, 0x1002, -1, 0, &f);
+	if (f) {
+		ok = 0;
+	} else {
+		u64 *edge = (u64 *)(area + 0x4000 - 8);
+		*edge = sizeof(want);
+		sc(74, area + 0x4000, 0x4000, 0, 0, 0, 0, &f);
+		ok &= !f;
+		/* copyin crosses into the inaccessible page. */
+		r = sc(593, 0, (long)edge + 4, 0, 0, 0, 0, &f);
+		ok &= f && r == 14;
+		sc(74, area, 0x4000, 1, 0, 0, 0, &f);
+		ok &= !f;
+		r = sc(593, 0, (long)edge, 0, 0, 0, 0, &f);
+		ok &= f && r == 14;
+		ok &= *edge == sizeof(want);
+		sc(73, area, 0x8000, 0, 0, 0, 0, &f);
+		ok &= !f;
+	}
+	check(30, ok, "593 unreadable size and unwritable output return EFAULT (ASSUMED)\n");
 }
 
 static void tls_setup(void)
@@ -315,6 +417,7 @@ int main(void)
 	check(3, tls_zero == 0, "static TLS .tbss is zero\n");
 	tls_value++;
 	check(4, tls_value == 0x1235, "static TLS writable\n");
+	module_info_tests();
 
 	r = sc(591, testmod_handle, (long)"testmod_add", (long)&sym, 0, 0, 0, &f);
 	check(5, !f && r == 0 && sym != 0 && sym == (void *)testmod_add &&
@@ -425,6 +528,13 @@ int main(void)
 		e2 = sc(595, old, 0, 0, 0, 0, 0, &f) == 3 && f;
 		sc(592, (long)handles, 16, (long)&n, 0, 0, 0, &f);
 		check(29, e1 && e2 && n == 3, "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 3)\n");
+		{
+			struct module_info mi;
+			mi.size = sizeof(mi);
+			r = sc(593, old, (long)&mi, 0, 0, 0, 0, &f);
+			check(30, f && r == 3,
+			    "593 rejects the retired testmod handle with ESRCH (ASSUMED)\n");
+		}
 		sc(594, (long)"/root/orbis/dynlib/testmod.prx", 0, (long)&h, 0, 0, 0, &f);
 		check(30, !f && h > old && info(h, &ie) == 0 && ie.ref_count == 1 &&
 		      sc(591, h, (long)"testmod_add", (long)&sym2, 0, 0, 0, &f) == 0 && !f &&

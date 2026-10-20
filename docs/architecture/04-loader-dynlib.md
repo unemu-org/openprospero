@@ -88,6 +88,11 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
   wywołał. Import danych, słaby (`STB_WEAK`) i każde inne wiązanie dalej dają `ENOENT`. Sloty
   z wartownikiem nie są wiązane ponownie po późniejszym 594 dostawcy ani po powtórnym 599 —
   założenie bez pomiaru na konsoli, przypięte testem; eksperyment do jego sprawdzenia opisuje notatka.
+- **593 `get_module_info` (op-s98.19, `docs/research/m2-module-info.md`):** wynik 0x160 B (pomiar
+  rozmiaru na PS4 11.00): `size`@0, nazwa[256]@8, 4 segmenty po 16 B @0x108 (ten sam układ i kodowanie
+  ochrony co 608), liczba segmentów @0x148, odcisk[20] @0x14c. Wypełniany z tych samych danych modułu
+  co 608, pod blokadą współdzieloną, `copyout` po jej zwolnieniu. Sysmodule ustawia rozmiar 0x160
+  i czyta tylko nazwę; znaczenie reszty pól, źródło odcisku i kody błędów to założenia.
 - **Format PS5 (S12):** ten sam loader z drugą tablicą: inna funkcja „adres → offset w pliku”, numery
   tagów PS5, pominięty `PT_LOAD` bez uprawnień, `PT_GNU_RELRO`. Format wybiera się per obraz
   (`PT_SCE_DYNLIBDATA` obecny → PS4). Szczegóły w rozdziale 14.

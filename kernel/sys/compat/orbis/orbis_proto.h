@@ -118,6 +118,10 @@ struct dynlib_get_list_args {
 	char max_l_[PADL_(size_t)]; size_t max; char max_r_[PADR_(size_t)];
 	char count_l_[PADL_(size_t *)]; size_t * count; char count_r_[PADR_(size_t *)];
 };
+struct dynlib_get_info_args {
+	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
+	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
+};
 struct dynlib_load_prx_args {
 	char path_l_[PADL_(const char *)]; const char * path; char path_r_[PADR_(const char *)];
 	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
@@ -176,6 +180,7 @@ int	sys_orbis_dmem_container(struct thread *, struct orbis_dmem_container_args *
 int	sys_orbis_mname(struct thread *, struct orbis_mname_args *);
 int	sys_dynlib_dlsym(struct thread *, struct dynlib_dlsym_args *);
 int	sys_dynlib_get_list(struct thread *, struct dynlib_get_list_args *);
+int	sys_dynlib_get_info(struct thread *, struct dynlib_get_info_args *);
 int	sys_dynlib_load_prx(struct thread *, struct dynlib_load_prx_args *);
 int	sys_dynlib_unload_prx(struct thread *, struct dynlib_unload_prx_args *);
 int	sys_dynlib_do_copy_relocations(struct thread *, struct dynlib_do_copy_relocations_args *);
@@ -256,6 +261,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_mname	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_dlsym	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_list	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_get_info	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_load_prx	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_unload_prx	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_do_copy_relocations	AUE_NULL

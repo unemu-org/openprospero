@@ -373,8 +373,21 @@ sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 
 	for (i = 0; i < ndyn && dyn[i].d_tag != DT_NULL; i++) {
 		struct sce_libref *ref = NULL;
+		const void *fingerprint;
 
 		switch (dyn[i].d_tag) {
+		case DT_SCE_FINGERPRINT:
+			/*
+			 * ASSUMED mapping to 593; m2-module-info.md. Bound the
+			 * whole array, including when the tag's offset is 0.
+			 */
+			fingerprint = sce_dyn_at(obj, dyn[i].d_un.d_val,
+			    sizeof(obj->fingerprint));
+			if (fingerprint == NULL)
+				return ("fingerprint outside PT_SCE_DYNLIBDATA");
+			memcpy(obj->fingerprint, fingerprint,
+			    sizeof(obj->fingerprint));
+			break;
 		case DT_SCE_MODULE_INFO:
 			ref = &obj->module;
 			break;

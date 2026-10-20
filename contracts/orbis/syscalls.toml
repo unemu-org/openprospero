@@ -2133,7 +2133,11 @@ nr = 593
 name = "dynlib_get_info"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1cf0]"   # stub @0x1cf0 (no export)
 class = "sony"
-status = "missing"
+overrides_freebsd = true
+override_reason = "Sony's dynlib_get_info; stable/15 gives 593 to inotify_add_watch_at (Sony range from 532, chapter 03)"
+proto = "int dynlib_get_info(int handle, _Inout_ void *info);"
+status = "partial"   # 0x160 copyout MEASURED; fields, errno and size semantics: m2-module-info.md
+test = "tests/orbis/dynlib/main.c#593 exec, libkernel and testmod bytes match 608 and fingerprint fixtures; tail untouched"
 
 [[syscall]]
 nr = 594

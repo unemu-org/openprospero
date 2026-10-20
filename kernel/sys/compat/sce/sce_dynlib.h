@@ -79,6 +79,18 @@ struct sce_module_segment {
 	uint32_t	prot;
 };
 
+/*
+ * dynlib_get_info (593), sceKernelGetModuleInfo: console 11.00 writes 0x160
+ * bytes. Field layout and remaining assumptions: docs/research/m2-module-info.md.
+ */
+struct sce_module_info {
+	uint64_t	size;			/* 0x000: input 0x160, output 0 (ASSUMED) */
+	char		name[256];		/* 0x008 */
+	struct sce_module_segment segments[4];	/* 0x108 */
+	uint32_t	segment_count;		/* 0x148 */
+	uint8_t		fingerprint[20];	/* 0x14c */
+};
+
 struct sce_module_info_ex {
 	uint64_t	size;			/* 0x000: input 0x1a8, output 0 */
 	char		name[256];		/* 0x008 */
@@ -152,6 +164,7 @@ struct sce_obj {
 	size_t		eh_frame_hdr_size;
 	struct sce_module_segment segs[4];
 	int		nsegs;
+	uint8_t		fingerprint[20]; /* DT_SCE_FINGERPRINT; zero if absent */
 	vm_offset_t	text_start, text_end;	/* first executable PT_LOAD */
 	vm_offset_t	data_start, data_end;	/* first writable PT_LOAD */
 	struct {

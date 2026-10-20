@@ -43,6 +43,7 @@
 #define	ORBIS_SYS_orbis_mname	588
 #define	ORBIS_SYS_dynlib_dlsym	591
 #define	ORBIS_SYS_dynlib_get_list	592
+#define	ORBIS_SYS_dynlib_get_info	593
 #define	ORBIS_SYS_dynlib_load_prx	594
 #define	ORBIS_SYS_dynlib_unload_prx	595
 #define	ORBIS_SYS_dynlib_do_copy_relocations	596

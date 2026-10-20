@@ -4,6 +4,31 @@
 #ifndef _COMPAT_SCE_SCE_DYNLIB_H_LAYOUT_
 #define _COMPAT_SCE_SCE_DYNLIB_H_LAYOUT_
 
+_Static_assert(sizeof(struct sce_module_info) == 0x160,
+    "sce_module_info: size 0x160 (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(_Alignof(struct sce_module_info) == 8,
+    "sce_module_info: alignment 8 (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(__offsetof(struct sce_module_info, size) == 0x0,
+    "sce_module_info.size: offset 0x0 (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(sizeof(((struct sce_module_info *)0)->size) == 0x8,
+    "sce_module_info.size: size 0x8 (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(__offsetof(struct sce_module_info, name) == 0x8,
+    "sce_module_info.name: offset 0x8 (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(sizeof(((struct sce_module_info *)0)->name) == 0x100,
+    "sce_module_info.name: size 0x100 (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(__offsetof(struct sce_module_info, segments) == 0x108,
+    "sce_module_info.segments: offset 0x108 (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(sizeof(((struct sce_module_info *)0)->segments) == 0x40,
+    "sce_module_info.segments: size 0x40 (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(__offsetof(struct sce_module_info, segment_count) == 0x148,
+    "sce_module_info.segment_count: offset 0x148 (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(sizeof(((struct sce_module_info *)0)->segment_count) == 0x4,
+    "sce_module_info.segment_count: size 0x4 (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(__offsetof(struct sce_module_info, fingerprint) == 0x14c,
+    "sce_module_info.fingerprint: offset 0x14c (read:libkernel.sprx@11.00#0x2c920)");
+_Static_assert(sizeof(((struct sce_module_info *)0)->fingerprint) == 0x14,
+    "sce_module_info.fingerprint: size 0x14 (read:libkernel.sprx@11.00#0x2c920)");
+
 _Static_assert(sizeof(struct sce_module_info_ex) == 0x1a8,
     "sce_module_info_ex: size 0x1a8 (orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:f7KBOafysXo:arg2; read:libkernel.sprx@11.00#0x1eb0)");
 _Static_assert(_Alignof(struct sce_module_info_ex) == 8,
