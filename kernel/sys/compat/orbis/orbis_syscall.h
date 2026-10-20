@@ -35,6 +35,8 @@
 #define	ORBIS_SYS_lseek	478
 #define	ORBIS_SYS_freebsd12_shm_open	482
 #define	ORBIS_SYS_cpuset_getaffinity	487
+#define	ORBIS_SYS_orbis_namedobj_create	557
+#define	ORBIS_SYS_orbis_namedobj_delete	558
 #define	ORBIS_SYS_dynlib_dlsym	591
 #define	ORBIS_SYS_dynlib_get_list	592
 #define	ORBIS_SYS_dynlib_load_prx	594

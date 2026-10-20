@@ -1,0 +1,288 @@
+"""Host execution of production 557/558 and sce_proc lifetime code; no guest.
+
+Only kernel primitives are doubled. POSIX mutexes exercise real serialization;
+allocation accounting checks exec/exit detachment and the final reference.
+Run: python3 -m unittest discover -s tests/orbis -p test_namedobj.py -v
+"""
+from concurrent.futures import ThreadPoolExecutor
+import ctypes as C
+import errno
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+
+
+REPO = Path(__file__).resolve().parents[2]
+SCE = REPO / "kernel/sys/compat/sce"
+SHIM = r"""
+#include <assert.h>
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/queue.h>
+#include "compat/sce/sce_sysctl.h"
+#define _KERNEL
+#include "compat/sce/sce_namedobj.h"
+#define M_SCE_DYNLIB 2
+#define M_WAITOK 1
+#define M_ZERO 2
+#define MALLOC_DEFINE(var, shortname, desc) int var = 1
+#define CTASSERT(expr) _Static_assert(expr, #expr)
+static _Atomic int live[3];
+static _Thread_local int sce_locked;
+static void (*namedobj_allocated)(void);
+static void *host_malloc(size_t n, int kind, int flags) {
+ assert(!(flags & M_WAITOK) || !sce_locked);
+ void *p = flags & M_ZERO ? calloc(1,n) : malloc(n);
+ assert(p); live[kind]++;
+ if(kind == 1 && namedobj_allocated) namedobj_allocated();
+ return p;
+}
+static void host_free(void *p, int kind) {
+ if(p) { live[kind]--; free(p); }
+}
+#define malloc(n, kind, flags) host_malloc(n, kind, flags)
+#define free(p, kind) host_free(p, kind)
+struct sx { pthread_mutex_t mutex; };
+static void sx_init(struct sx *s, const char *name) {
+ (void)name; assert(!pthread_mutex_init(&s->mutex,NULL));
+}
+static void sx_destroy(struct sx *s) { assert(!pthread_mutex_destroy(&s->mutex)); }
+static void sx_xlock(struct sx *s) { assert(!pthread_mutex_lock(&s->mutex)); sce_locked++; }
+static void sx_xunlock(struct sx *s) { sce_locked--; assert(!pthread_mutex_unlock(&s->mutex)); }
+struct proc { pthread_mutex_t mutex; void *p_emuldata; };
+#define MA_OWNED 1
+#define PROC_LOCK(p) assert(!pthread_mutex_lock(&(p)->mutex))
+#define PROC_UNLOCK(p) assert(!pthread_mutex_unlock(&(p)->mutex))
+#define PROC_LOCK_ASSERT(p, mode) ((void)(p), (void)(mode))
+struct thread { struct proc *td_proc; long td_retval[2]; };
+struct knlist { int unused; };
+static void knlist_init_mtx(struct knlist *k, void *m) { (void)k; (void)m; }
+static void knlist_destroy(struct knlist *k) { (void)k; }
+static void knlist_clear(struct knlist *k, int v) { (void)k; (void)v; }
+static void refcount_init(unsigned int *r, int n) { *r=n; }
+static void refcount_acquire(unsigned int *r) { ++*r; }
+static bool refcount_release(unsigned int *r) { return --*r == 0; }
+struct sce_obj { TAILQ_ENTRY(sce_obj) link; char *dynlib; };
+static int copyinstr(const void *src, void *dst, size_t n, size_t *done) {
+ assert(!sce_locked);
+ if((uintptr_t)src < 4096) return EFAULT;
+ for(size_t i=0;i<n;i++) {
+  ((char *)dst)[i]=((const char *)src)[i];
+  if(!((char *)dst)[i]) { if(done) *done=i+1; return 0; }
+ }
+ return ENAMETOOLONG;
+}
+struct orbis_namedobj_create_args { const char *name; uintptr_t object; int type; };
+struct orbis_namedobj_delete_args { int id, type; };
+"""
+API = r"""
+static struct proc processes[2] = {
+ { PTHREAD_MUTEX_INITIALIZER, NULL }, { PTHREAD_MUTEX_INITIALIZER, NULL }
+};
+static struct sce_proc *held[2];
+long create(int p, const char *name, uintptr_t object, int type) {
+ struct thread td={.td_proc=&processes[p]};
+ struct orbis_namedobj_create_args ap={name,object,type};
+ int e=sys_orbis_namedobj_create(&td,&ap);
+ return e ? -e : td.td_retval[0];
+}
+long destroy(int p, int id, int type) {
+ struct thread td={.td_proc=&processes[p],.td_retval={123,456}};
+ struct orbis_namedobj_delete_args ap={id,type};
+ int e=sys_orbis_namedobj_delete(&td,&ap);
+ return e ? -e : td.td_retval[0];
+}
+int stored(int p, int id, uintptr_t value, int type, const char *name) {
+ struct sce_proc *sp=sce_proc_get(&processes[p]); struct sce_namedobj *obj;
+ int match=0;
+ sx_xlock(&sp->lock);
+ TAILQ_FOREACH(obj,&sp->namedobjs.objects,link) {
+  if(obj->id==id) match=obj->object==value && obj->type==type && !strcmp(obj->name,name);
+ }
+ sx_xunlock(&sp->lock); return match;
+}
+void detach(int p) { sce_proc_free(&processes[p]); }
+void hold(int p) {
+ PROC_LOCK(&processes[p]); held[p]=sce_proc_hold(&processes[p]); PROC_UNLOCK(&processes[p]);
+}
+void release(int p) { sce_proc_release(held[p]); held[p]=NULL; }
+void allocation_hook(void (*hook)(void)) { namedobj_allocated=hook; }
+int allocations(int kind) { return live[kind]; }
+int capacity(void) { return SCE_NAMEDOBJ_MAX; }
+int id_max(void) { return SCE_NAMEDOBJ_ID_MAX; }
+int name_max(void) { return SCE_NAMEDOBJ_NAME_MAX; }
+"""
+
+
+class NamedObjects(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="orbis-namedobj-")
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cc = os.environ.get("CC") or shutil.which("clang")
+        if not cc:
+            raise RuntimeError("host clang required (CC)")
+        header = (SCE / "sce_dynlib.h").read_text()
+        state = header[header.index("struct sce_proc {"):header.index("struct sce_proc\t*")]
+        dynlib = (SCE / "sce_dynlib.c").read_text()
+        lifecycle = dynlib[dynlib.index("struct sce_proc *\nsce_proc_get("):
+                           dynlib.index("struct sce_obj *\nsce_dynlib_find_handle(")]
+        handlers = re.sub(r"^#include[^\n]*\n", "",
+                          (SCE / "sce_namedobj.c").read_text(), flags=re.M)
+        cfile = Path(cls.tmp.name) / "namedobj.c"
+        library = Path(cls.tmp.name) / "namedobj.so"
+        cfile.write_text(SHIM + state + lifecycle + handlers + API)
+        subprocess.run([cc, "-shared", "-fPIC", "-pthread", "-O2", "-Wall", "-Wextra",
+                        "-Werror", "-I", str(REPO / "kernel/sys"), str(cfile),
+                        "-o", str(library)], check=True)
+        cls.lib = C.CDLL(str(library))
+        cls.lib.create.argtypes = [C.c_int, C.c_void_p, C.c_size_t, C.c_int]
+        cls.lib.create.restype = cls.lib.destroy.restype = C.c_long
+        cls.lib.destroy.argtypes = [C.c_int, C.c_int, C.c_int]
+        cls.lib.stored.argtypes = [C.c_int, C.c_int, C.c_size_t, C.c_int, C.c_char_p]
+        cls.hook_type = C.CFUNCTYPE(None)
+        cls.lib.allocation_hook.argtypes = [cls.hook_type]
+
+    def tearDown(self):
+        self.lib.detach(0)
+        self.lib.detach(1)
+        self.assertEqual(self.lib.allocations(1), 0, "named object leak")
+        self.assertEqual(self.lib.allocations(2), 0, "sce_proc leak")
+
+    def test_round_trip_copies_name_and_keeps_full_opaque_value(self):
+        name = C.create_string_buffer(b"mutex")
+        value = 0xfedcba9876543210
+        obj = self.lib.create(0, name, value, 0x101)
+        self.assertGreater(obj, 0)
+        name.value = b"other"
+        self.assertEqual(self.lib.stored(0, obj, value, 0x101, b"mutex"), 1)
+        self.assertEqual(self.lib.destroy(0, obj, 0x107), -errno.EINVAL)
+        self.assertEqual(self.lib.destroy(0, obj, 0x101), 0)
+        self.assertEqual(self.lib.destroy(0, obj, 0x101), -errno.ESRCH)
+        for unknown in (0, -1, 0x7fffffff):
+            self.assertEqual(self.lib.destroy(0, unknown, 0x101), -errno.ESRCH)
+
+    def test_bad_names_do_not_allocate_or_consume_ids(self):
+        for name, error in ((None, errno.EFAULT), (1, errno.EFAULT),
+                            (b"n" * self.lib.name_max(), errno.ENAMETOOLONG)):
+            self.assertEqual(self.lib.create(0, name, 0, 0x101), -error)
+        self.assertEqual(self.lib.allocations(1), 0)
+        self.assertEqual(self.lib.allocations(2), 0)
+        self.assertEqual(self.lib.create(0, b"n" * (self.lib.name_max() - 1), 0, 0x101), 1)
+
+    def test_process_isolation_and_duplicate_names(self):
+        first = self.lib.create(0, b"same", 1, 0x101)
+        self.assertEqual(self.lib.destroy(1, first, 0x101), -errno.ESRCH)
+        duplicate = self.lib.create(0, b"same", 2, 0x101)
+        self.assertNotEqual(first, duplicate)
+        child = self.lib.create(1, b"same", 3, 0x101)
+        self.assertEqual(self.lib.destroy(1, child, 0x101), 0)
+        self.assertEqual(self.lib.stored(0, first, 1, 0x101, b"same"), 1)
+        self.assertEqual(self.lib.stored(0, duplicate, 2, 0x101, b"same"), 1)
+
+    def test_capacity_recovers_reusing_lowest_free_ids(self):
+        ids = [self.lib.create(0, b"many", i, 0x101) for i in range(self.lib.capacity())]
+        self.assertTrue(all(obj > 0 for obj in ids))
+        self.assertLessEqual(self.lib.capacity(), self.lib.id_max())
+        self.assertTrue(all(obj <= 0xffff for obj in ids))
+        self.assertEqual(len(set(ids)), self.lib.capacity())
+        self.assertEqual(self.lib.create(0, b"full", 0, 0x101), -errno.EMFILE)
+        for obj in ids:
+            self.assertEqual(self.lib.destroy(0, obj, 0x107), -errno.EINVAL)
+        self.assertEqual(self.lib.create(0, b"still full", 0, 0x101), -errno.EMFILE)
+        holes = [ids[0], ids[len(ids) // 2], ids[-1]]
+        for obj in reversed(holes):
+            self.assertEqual(self.lib.destroy(0, obj, 0x101), 0)
+            self.assertEqual(self.lib.destroy(0, obj, 0x101), -errno.ESRCH)
+        for obj in holes:
+            fresh = self.lib.create(0, b"fresh", obj, 0x101)
+            self.assertEqual(fresh, obj)
+            self.assertEqual(self.lib.stored(0, fresh, obj, 0x101, b"fresh"), 1)
+
+    def test_mutex_ids_survive_churn_past_16_bit_boundary(self):
+        # Keep an older same-type object live so truncated IDs cannot delete it.
+        guard = self.lib.create(0, b"guard", 0xfeed, 0x101)
+        for i in range(0x10001):
+            obj = self.lib.create(0, b"churn", i, 0x101)
+            self.assertTrue(1 <= obj <= 0xffff)
+            self.assertNotEqual(obj, guard)
+            packed = obj | 0x1010000  # READ: libkernel 11.00 @0x13af4
+            self.assertEqual(packed >> 16, 0x101)
+            self.assertEqual(self.lib.stored(0, packed & 0xffff, i, 0x101, b"churn"), 1)
+            self.assertEqual(self.lib.destroy(0, packed & 0xffff, packed >> 16), 0)
+        obj = self.lib.create(0, b"after churn", 0xbeef, 0x101)
+        packed = obj | 0x1010000
+        self.assertEqual(self.lib.destroy(0, packed & 0xffff, packed >> 16), 0)
+        self.assertEqual(self.lib.destroy(0, obj, 0x101), -errno.ESRCH)
+        self.assertEqual(self.lib.stored(0, guard, 0xfeed, 0x101, b"guard"), 1)
+        self.assertEqual(self.lib.destroy(0, guard, 0x101), 0)
+
+    def test_racing_allocations_recheck_capacity_and_free_loser(self):
+        for i in range(self.lib.capacity() - 1):
+            self.assertGreater(self.lib.create(0, b"many", i, 0x101), 0)
+        gate = threading.Barrier(2)
+        hook = self.hook_type(lambda: gate.wait(timeout=5))
+        self.lib.allocation_hook(hook)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda i: self.lib.create(0, b"race", i, 0x101),
+                                        range(2)))
+            self.assertFalse(gate.broken)
+            self.assertEqual(results.count(-errno.EMFILE), 1)
+            self.assertEqual(sum(obj > 0 for obj in results), 1)
+            self.assertEqual(self.lib.allocations(1), self.lib.capacity())
+        finally:
+            self.lib.allocation_hook(self.hook_type())
+
+    def test_exec_exit_free_entries_at_the_last_reference(self):
+        self.lib.create(0, b"old image", 0, 0x101)
+        self.lib.hold(0)
+        try:
+            self.lib.detach(0)
+            self.assertEqual(self.lib.allocations(1), 1)
+            self.assertEqual(self.lib.create(0, b"new image", 0, 0x101), 1)
+            self.assertEqual(self.lib.allocations(1), 2)
+        finally:
+            self.lib.release(0)
+        self.assertEqual(self.lib.allocations(1), 1)
+        self.lib.detach(0)
+        self.assertEqual(self.lib.allocations(1), 0)
+
+    def test_concurrent_creates_and_deletes(self):
+        # Initialize the process before racing calls, as imgact_sce does.
+        first = self.lib.create(0, b"first", 0, 0x101)
+        self.assertEqual(self.lib.destroy(0, first, 0x101), 0)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            ids = list(pool.map(lambda i: self.lib.create(0, b"race", i, 0x101),
+                                range(self.lib.capacity() + 8)))
+            positive = [obj for obj in ids if obj > 0]
+            self.assertEqual(len(set(positive)), self.lib.capacity())
+            self.assertEqual(ids.count(-errno.EMFILE), 8)
+            results = list(pool.map(lambda _: self.lib.destroy(0, positive[0], 0x101), range(8)))
+            self.assertEqual(results.count(0), 1)
+            self.assertEqual(results.count(-errno.ESRCH), 7)
+            results = list(pool.map(lambda obj: self.lib.destroy(0, obj, 0x101), positive[1:]))
+            self.assertEqual(set(results), {0})
+        self.assertEqual(self.lib.allocations(1), 0)
+
+    def test_empty_names_and_unknown_types_are_opaque(self):
+        for kind in (0, -1, 0x101, 0x102, 0x103, 0x104, 0x107):
+            obj = self.lib.create(0, b"", 0, kind)
+            self.assertGreater(obj, 0)
+            self.assertEqual(self.lib.destroy(0, obj, kind), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

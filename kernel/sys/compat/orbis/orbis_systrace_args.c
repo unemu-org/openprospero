@@ -243,6 +243,23 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 5;
 		break;
 	}
+	/* orbis_namedobj_create */
+	case 557: {
+		struct orbis_namedobj_create_args *p = params;
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		uarg[a++] = (intptr_t)p->object; /* uintptr_t */
+		iarg[a++] = p->type; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* orbis_namedobj_delete */
+	case 558: {
+		struct orbis_namedobj_delete_args *p = params;
+		iarg[a++] = p->id; /* int */
+		iarg[a++] = p->type; /* int */
+		*n_args = 2;
+		break;
+	}
 	/* dynlib_dlsym */
 	case 591: {
 		struct dynlib_dlsym_args *p = params;
@@ -725,6 +742,35 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_namedobj_create */
+	case 557:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "uintptr_t";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_namedobj_delete */
+	case 558:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* dynlib_dlsym */
 	case 591:
 		switch (ndx) {
@@ -1011,6 +1057,16 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* cpuset_getaffinity */
 	case 487:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_namedobj_create */
+	case 557:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_namedobj_delete */
+	case 558:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

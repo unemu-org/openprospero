@@ -260,7 +260,23 @@
 		    _Out_ cpuset_t *mask
 		);
 	}
-488-590	AUE_NULL	UNIMPL	nosys
+488-556	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1af0]
+557	AUE_NULL	STD {
+		int orbis_namedobj_create(
+		    _In_z_ const char *name,
+		    uintptr_t object,
+		    int type
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1b10]
+558	AUE_NULL	STD {
+		int orbis_namedobj_delete(
+		    int id,
+		    int type
+		);
+	}
+559-590	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1cb0]
 591	AUE_NULL	STD {
 		int dynlib_dlsym(

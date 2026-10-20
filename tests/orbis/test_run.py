@@ -1,10 +1,38 @@
 """Host-only regression checks for console result parsing; never start a guest."""
+from pathlib import Path
+import re
 import unittest
 
 import run
 
 
 class Results(unittest.TestCase):
+    def test_namedobj_expected_markers_match_guest_checks(self):
+        source = Path(run.HERE, "images/namedobj.c").read_text()
+        names = re.findall(r'^\s*check\([^;]*,\s*"([^"]+)"\);', source, re.M)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(names), run.NAMEDOBJ_CHECKS)
+
+    def test_namedobj_requires_every_marker_in_each_run(self):
+        markers = sorted(run.NAMEDOBJ_CHECKS)
+        complete = "".join(f"ok   {name}\n" for name in markers) + "rc=0\n"
+        self.assertTrue(run.namedobj_image_ok(complete))
+        self.assertFalse(run.namedobj_image_ok("rc=0\n"))
+        self.assertFalse(run.namedobj_image_ok(complete.replace("rc=0\n", "rc=1\n")))
+        self.assertFalse(run.namedobj_image_ok(complete.replace("rc=0\n", "")))
+        self.assertFalse(run.namedobj_image_ok(complete + "FAIL unexpected\n"))
+        recorder = run.Run(None)
+        recorder.image("tests/orbis/images/namedobj.c", complete)
+        for name in markers:
+            with self.subTest(missing=name):
+                partial = complete.replace(f"ok   {name}\n", "")
+                # A complete earlier run, echoed commands and duplicate markers cannot fill a gap.
+                recorder.image("tests/orbis/images/namedobj.c", partial)
+                self.assertFalse(run.namedobj_image_ok(partial))
+                self.assertFalse(run.namedobj_image_ok(partial + f"root@guest # echo ok   {name}\n"))
+                other = next(marker for marker in markers if marker != name)
+                self.assertFalse(run.namedobj_image_ok(partial + f"ok   {other}\n"))
+
     def test_status_requires_own_line(self):
         echo = 'root@guest # echo rc=0; echo leak=12; echo reloc-log=1\n'
         self.assertEqual(run.rc_of(echo), {})

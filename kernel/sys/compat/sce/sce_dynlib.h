@@ -190,6 +190,7 @@ struct sce_obj {
 };
 
 #include <compat/sce/sce_sysctl.h>
+#include <compat/sce/sce_namedobj.h>
 
 /* Per-process state, in p_emuldata. */
 struct sce_proc {
@@ -204,6 +205,7 @@ struct sce_proc {
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
 	uint8_t		appinfo[SCE_APPINFO_SIZE]; /* opaque, zero at exec; sp->lock */
+	struct sce_namedobj_table namedobjs; /* process-local; sp->lock */
 	u_int		refs;		/* the process's own, plus sce_proc_hold() */
 };
 

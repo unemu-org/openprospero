@@ -86,6 +86,15 @@ struct orbis_mmap_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
 	char pos_l_[PADL_(off_t)]; off_t pos; char pos_r_[PADR_(off_t)];
 };
+struct orbis_namedobj_create_args {
+	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
+	char object_l_[PADL_(uintptr_t)]; uintptr_t object; char object_r_[PADR_(uintptr_t)];
+	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
+};
+struct orbis_namedobj_delete_args {
+	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
+	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
+};
 struct dynlib_dlsym_args {
 	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
 	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
@@ -147,6 +156,8 @@ int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
 int	sys_orbis_thr_kill(struct thread *, struct orbis_thr_kill_args *);
 int	sys_orbis_thr_set_name(struct thread *, struct orbis_thr_set_name_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
+int	sys_orbis_namedobj_create(struct thread *, struct orbis_namedobj_create_args *);
+int	sys_orbis_namedobj_delete(struct thread *, struct orbis_namedobj_delete_args *);
 int	sys_dynlib_dlsym(struct thread *, struct dynlib_dlsym_args *);
 int	sys_dynlib_get_list(struct thread *, struct dynlib_get_list_args *);
 int	sys_dynlib_load_prx(struct thread *, struct dynlib_load_prx_args *);
@@ -222,6 +233,8 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_thr_kill	AUE_THR_KILL
 #define	ORBIS_SYS_AUE_orbis_thr_set_name	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
+#define	ORBIS_SYS_AUE_orbis_namedobj_create	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_namedobj_delete	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_dlsym	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_list	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_load_prx	AUE_NULL

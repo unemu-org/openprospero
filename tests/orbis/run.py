@@ -64,6 +64,26 @@ DTRACE = (
 # dmesg emits bare lines; syslog's console copies have this timestamp prefix.
 KERNEL_PREFIX = r"^(?:[A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d \S+ kernel: )?"
 
+# Every namedobj invocation must supply all markers in its own output.
+NAMEDOBJ_CHECKS = frozenset({
+    "namedobj create/delete round-trip",
+    "namedobj double delete returns ESRCH (ASSUMED)",
+    "namedobj unknown id returns ESRCH (ASSUMED)",
+    "namedobj wrong type preserves the object",
+    "namedobj bad name pointer returns EFAULT",
+    "namedobj NULL name returns EFAULT",
+    "namedobj name limit returns ENAMETOOLONG (ASSUMED)",
+    "namedobj maximum terminated name fits",
+    "namedobj duplicate names have independent ids (ASSUMED)",
+    "namedobj mutex ids survive more than 65536 creates",
+    "namedobj packed delete after churn preserves older object",
+    "namedobj table is bounded with unique live ids (ASSUMED)",
+    "namedobj freed capacity reuses lowest free id (ASSUMED)",
+    "equeue kqueue plus 557 then 558 plus close",
+    "equeue failure path closes its kqueue",
+    "namedobj live entries left for process exit",
+})
+
 
 def rc_of(out):
     """The `name=<integer>` lines a step echoed, each on a line of its own. The typed command is
@@ -91,6 +111,11 @@ def klog_in(out, text):
 
 def dynlib_checks(out, comm):
     return re.findall(rf"^\[\d+ {re.escape(comm)}\] dynlib: ok   ([^\n]+)$", out, re.M)
+
+
+def namedobj_image_ok(out):
+    checks = set(re.findall(r"^ok   (.+?)\s*$", out, re.M))
+    return rc_of(out).get("rc") == 0 and "FAIL" not in out and NAMEDOBJ_CHECKS <= checks
 
 
 def kernel_in(out, message, comm=r"[^)]+"):
@@ -321,6 +346,12 @@ def main():
         r.image("tests/orbis/images/events.c", o)
         r.check("S03 events: equeue on kqueue, Sony filters translated", rc_of(o).get("rc") == 0
                 and "FAIL" not in o, o)
+
+        for attempt in range(2):
+            o = r.sh("./namedobj; echo rc=$?")
+            r.image("tests/orbis/images/namedobj.c", o)
+            r.check(f"namedobj image run {attempt + 1}: every check passes",
+                    namedobj_image_ok(o), o)
 
         # op-5xv.4: a FreeBSD and an Orbis process at once (tests/orbis/parallel.sh).
         o = r.sh("cd /root/orbis; t0=$(date +%s); sh ./parallel.sh; echo rc=$?; "

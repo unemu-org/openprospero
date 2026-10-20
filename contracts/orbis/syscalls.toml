@@ -1930,14 +1930,26 @@ nr = 557
 name = "namedobj_create"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1af0]"   # stub @0x1af0 (export 3CNY4Z0Luc8)
 class = "sony"
-status = "missing"
+overrides_freebsd = true
+override_reason = "Orbis namedobj_create, not stable/15 getfsstat (S03/S06)"
+# Argument flow/type constants: orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3CNY4Z0Luc8
+# The raw stub's kernel_arity is unknown. This proto is our convention for
+# the S03 call path, not a copied orbdata type definition. See m3-namedobj.md.
+proto = "int orbis_namedobj_create(_In_z_ const char *name, uintptr_t object, int type);"
+status = "partial"  # bounded bookkeeping; IDs/limits/errors partly ASSUMED
+test = "tests/orbis/images/namedobj.c#namedobj create/delete round-trip"
 
 [[syscall]]
 nr = 558
 name = "namedobj_delete"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1b10]"   # stub @0x1b10 (export E7CmfLfeSuQ)
 class = "sony"
-status = "missing"
+overrides_freebsd = true
+override_reason = "Orbis namedobj_delete, not stable/15 fhstatfs (S03/S06)"
+# Argument flow/type constants: orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.E7CmfLfeSuQ
+proto = "int orbis_namedobj_delete(int id, int type);"
+status = "partial"  # unknown ID ESRCH is READ-supported; mismatch EINVAL ASSUMED
+test = "tests/orbis/images/namedobj.c#namedobj wrong type preserves the object"
 
 [[syscall]]
 nr = 559

@@ -19,6 +19,11 @@ rozszerzenia pthreads, których oczekuje libkernel.
   Trigger to jedna zmiana przez `kevent` (363) z 32-bajtowym `kevent` FreeBSD 11 i wartościami `EV_*`
   FreeBSD; `WaitEqueue` liczy limit w mikrosekundach. **Bez 557/558 equeue nie działa**: libkernel
   zamyka kqueue, gdy `namedobj_create` zawiedzie.
+- **Obiekty nazwane 557/558 (op-gf6.6, `docs/research/m3-namedobj.md`):** tylko dla procesów Sony,
+  tabela na proces w `sce_namedobj.c`, zwalniana przy `exec` i `exit`. Id są w zakresie 1–0xffff
+  i wracają do użytku od najmniejszego wolnego, bo libkernel pakuje id jako `id | 0x1010000` i przy
+  usuwaniu odczytuje 16 bitów. Limit 1024 obiektów, nazwy do 255 bajtów i kody błędów to założenia;
+  notatka opisuje eksperyment na konsoli, który je zmierzy.
 - **Filtry Sony:** −11 user (FreeBSD), −7 timer (FreeBSD), −13 display (VideoOut; typ w bitach 63:48
   identu: 6 flip, 7 vblank), −14 graphics (`sceGnmAddEqEvent`; ident = id zdarzenia), −15 timer
   wysokiej rozdzielczości, −20 wyjątek GPU, −23 cpumode. Rejestracja idzie wyłącznie przez `kevent`

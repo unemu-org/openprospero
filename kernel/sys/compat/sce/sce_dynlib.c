@@ -123,6 +123,7 @@ sce_proc_get(struct proc *p)
 	sp->next_tls_index = 1;
 	sp->static_tls_align = 16;
 	knlist_init_mtx(&sp->events, NULL);
+	sce_namedobj_init(&sp->namedobjs);
 	refcount_init(&sp->refs, 1);
 	PROC_LOCK(p);
 	old = p->p_emuldata;
@@ -130,6 +131,7 @@ sce_proc_get(struct proc *p)
 		p->p_emuldata = sp;
 	PROC_UNLOCK(p);
 	if (old != NULL) {
+		sce_namedobj_destroy(&sp->namedobjs);
 		knlist_destroy(&sp->events);
 		sx_destroy(&sp->lock);
 		free(sp, M_SCE_DYNLIB);
@@ -162,6 +164,7 @@ sce_proc_release(struct sce_proc *sp)
 
 	if (!refcount_release(&sp->refs))
 		return;
+	sce_namedobj_destroy(&sp->namedobjs);
 	knlist_destroy(&sp->events);
 	/* The address space goes away with the process or the exec. */
 	while ((obj = TAILQ_FIRST(&sp->objs)) != NULL) {
