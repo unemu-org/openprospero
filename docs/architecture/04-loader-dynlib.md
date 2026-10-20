@@ -94,6 +94,11 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
   w `rax`) i 602 z selektorem 0 zapisuje pusty tekst; układ argumentów 602 (selektor, bufor,
   `size_t *` długość) pochodzi z odczytu libkernel, reszta semantyki 602 to założenie. Wariantu
   sandboxowego z losowym słowem nie odtwarzamy; sandbox tytułu to jail (rozdział 07).
+- **Szukanie `DT_NEEDED` (op-s98.20, `docs/research/m2-priv-lib-path.md`):** katalog programu,
+  `<katalog programu>/sce_module/`, `/system/common/lib/`, `/system/priv/lib/`. W 11.00 12 zależności
+  modułów `common` leży tylko w `priv` (np. `libSceDipsw`), a żadna nazwa pliku nie występuje w obu
+  katalogach. Kolejność na konsoli nie jest zmierzona; Sysmodule sam ładuje moduły z `priv` jawną
+  ścieżką przed `common`.
 - **593 `get_module_info` (op-s98.19, `docs/research/m2-module-info.md`):** wynik 0x160 B (pomiar
   rozmiaru na PS4 11.00): `size`@0, nazwa[256]@8, 4 segmenty po 16 B @0x108 (ten sam układ i kodowanie
   ochrony co 608), liczba segmentów @0x148, odcisk[20] @0x14c. Wypełniany z tych samych danych modułu

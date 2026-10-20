@@ -1,6 +1,10 @@
 /* Own dependency needed only by the exec libkernel double. */
 #include <stdint.h>
 
+#ifndef M2_BOOTDEP_VALUE
+#define M2_BOOTDEP_VALUE 0x53454c46
+#endif
+
 __attribute__((section(".data.sce_module_param"), aligned(16), used))
 static struct {
 	uint64_t size;
@@ -11,7 +15,7 @@ static struct {
 __attribute__((noinline)) int
 bootdep_value(void)
 {
-	return (0x53454c46);
+	return (M2_BOOTDEP_VALUE);
 }
 
 int

@@ -38,12 +38,17 @@
 #include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 
-/* Where a needed module is looked for (assumed for the prototype: the
- * console's search order for DT_NEEDED is not established). */
+/*
+ * 11.00 common modules need priv libraries (NpCommon -> Dipsw). There are
+ * no common/priv filename collisions in that firmware; append priv to keep
+ * existing precedence. Console DT_NEEDED order remains unmeasured; see
+ * docs/research/m2-priv-lib-path.md for the inventory and path-string evidence.
+ */
 static const char *const sce_module_dirs[] = {
-	"",				/* the executable's directory */
-	"sce_module/",			/* <exec dir>/sce_module */
+	"",				/* the requesting object's directory */
+	"sce_module/",			/* <object dir>/sce_module */
 	"/system/common/lib/",
+	"/system/priv/lib/",
 };
 
 int

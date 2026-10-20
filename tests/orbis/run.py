@@ -615,7 +615,22 @@ def main():
                  " echo rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("S04 dynlib_test: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
         dyn_out = o
-        r.image("tests/orbis/dynlib/main.c", o, klog="dynlib_test", tag="dynlib:")
+        # The staged priv bootdep has a different cookie: startup proves that
+        # the common copy won. In a fresh process, leave only the good priv
+        # copy to exercise a common module's dependency across directories.
+        r.check("M2 DT_NEEDED: common shadows a different priv copy",
+                rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+        o = r.sh("(set -e;"
+                 " mv -f /system/priv/lib/bootdep.sprx /tmp/m2-bootdep-shadow.sprx;"
+                 " trap 'mv -f /system/priv/lib/bootdep.sprx /system/common/lib/bootdep.sprx;"
+                 " mv -f /tmp/m2-bootdep-shadow.sprx /system/priv/lib/bootdep.sprx' EXIT;"
+                 " mv -f /system/common/lib/bootdep.sprx /system/priv/lib/bootdep.sprx;"
+                 " cd /root/orbis/dynlib; ./priv_needed_test);"
+                 " echo priv-rc=$?", 300, kernel=True)
+        r.check("M2 DT_NEEDED: common module resolves a priv-only dependency",
+                rc_of(o).get("priv-rc") == 0 and line_in(o,
+                    "priv-needed: common libkernel resolved private bootdep"), o)
+        r.image("tests/orbis/dynlib/main.c", dyn_out, klog="dynlib_test", tag="dynlib:")
         for what in [
             "594 of a module relocating its text fails ENOEXEC",
             "the failed 594 left nothing behind (592 count unchanged)",

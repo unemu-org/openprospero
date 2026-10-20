@@ -244,10 +244,33 @@ def build_dynlib(orbsdk, out, dest, objdir):
     os.makedirs(system_lib, exist_ok=True)
     for name in ("libkernel", "bootdep"):
         shutil.copy2(os.path.join(work, name + ".oelf"), os.path.join(system_lib, name + ".sprx"))
+    # Same identity/exports, different cookie: common must shadow this priv copy.
+    # run.py also moves the good common copy into priv to test a priv-only need
+    # from our common/lib libkernel double, without changing the module graph.
+    shadow_elf = os.path.join(work, "bootdep-shadow.elf")
+    run([cc, *common, "-DM2_BOOTDEP_VALUE=0x50524956", "-fPIC",
+         "-fsemantic-interposition", "-shared", "-Wl,--no-undefined", *link,
+         os.path.join(src, "bootdep.c"), "-o", shadow_elf])
+    private_lib = os.path.join(out, "extra", "system", "priv", "lib")
+    os.makedirs(private_lib, exist_ok=True)
+    run([sys.executable, elf_py, "build", shadow_elf, "--oelf",
+         os.path.join(private_lib, "bootdep.sprx"), "--prx",
+         os.path.join(work, "bootdep-shadow.self"), "--module-name", "bootdep",
+         "--export", "bootdep_cookie", "--export", "bootdep_value"],
+        stdin=subprocess.DEVNULL)
     # A different spelling of the same identity exercises 594 reuse of the pinned runtime.
     shutil.copy2(os.path.join(work, "libkernel.oelf"), os.path.join(dest, "dynlib", "libkernel.prx"))
     run([sys.executable, nids_py, "stubs", "--db", db, "--out", stubs, "--llvm-bin", llvm_bin],
         stdin=subprocess.DEVNULL)
+    private_elf = os.path.join(work, "priv-needed.elf")
+    run([cc, *common, "-fPIE", "-pie", "-Wl,--dynamic-linker=/libexec/ld-elf.so.1", *link,
+         os.path.join(src, "unresolved_start.S"), os.path.join(src, "priv_needed.c"),
+         os.path.join(stubs, "libkernel.so"), "-o", private_elf])
+    private_exe = os.path.join(dest, "dynlib", "priv_needed_test")
+    run([sys.executable, elf_py, "build", private_elf, "--oelf", private_exe,
+         "--eboot", os.path.join(work, "priv-needed-eboot.bin"), "--nids", db],
+        stdin=subprocess.DEVNULL)
+    os.chmod(private_exe, 0o755)
     exe_elf = os.path.join(work, "main.elf")
     run([cc, *common, "-fPIE", "-pie", "-Wl,--dynamic-linker=/libexec/ld-elf.so.1", *link,
          os.path.join(src, "start.S"), os.path.join(src, "main.c"),
@@ -329,7 +352,7 @@ def build_dynlib(orbsdk, out, dest, objdir):
          os.path.join(work, "unresolved-eboot.bin"), "--nids", db], stdin=subprocess.DEVNULL)
     os.chmod(os.path.join(dest, "dynlib", "unresolved_test"), 0o755)
     return {n: sha256(os.path.join(dest, "dynlib", n)) for n in
-            ("testmod.prx", "dynlib_test", "unresolved.prx", "unresolved_test",
+            ("testmod.prx", "dynlib_test", "priv_needed_test", "unresolved.prx", "unresolved_test",
              "unresolved-data.prx", "unresolved-r64.prx", "unresolved-weak.prx",
              "unresolved-provider.prx")}
 
