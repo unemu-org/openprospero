@@ -115,6 +115,7 @@ sce_proc_get(struct proc *p)
 	sp = p->p_emuldata;
 	if (sp != NULL)
 		return (sp);
+	/* A fresh exec starts with a zero appinfo blob (op-gf6.5 READ). */
 	sp = malloc(sizeof(*sp), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 	sx_init(&sp->lock, "sce_dynlib");
 	TAILQ_INIT(&sp->objs);

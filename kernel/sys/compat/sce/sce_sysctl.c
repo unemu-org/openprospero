@@ -1,0 +1,289 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Orbis 202 read adapter. Never registers native sysctl nodes. In particular
+ * Sony 1.14.35.pid must not reach FreeBSD's KERN_PROC_ENV. Nonempty writes
+ * retain the existing passthrough (op-s98.11); name2oid is a meta operation.
+ * Sources, assumptions and unavailable names: docs/research/m3-sysctl-sony.md.
+ */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/lock.h>
+#include <sys/mutex.h>
+#include <sys/proc.h>
+#include <sys/sx.h>
+#include <sys/sysctl.h>
+#include <sys/sysent.h>
+#include <sys/sysproto.h>
+
+#include <compat/sce/sce.h>
+#include <compat/sce/sce_dynlib.h>
+#include <compat/orbis/orbis_proto.h>
+
+_Static_assert(sizeof(struct orbis_sysctl_args) == sizeof(struct __sysctl_args),
+    "orbis_sysctl_args is __sysctl_args");
+_Static_assert(sizeof(((struct sce_proc *)0)->appinfo) == 0x48,
+    "S05 V2: appinfo is 72 bytes");
+
+/* sysctl_old_user/userland_sysctl: copy a short prefix, ENOMEM, and report
+ * the bytes copied; a size query reports the full size. Do not fault user
+ * memory while holding a proc or SCE lock. */
+static int
+sce_sysctl_out(struct orbis_sysctl_args *uap, const void *data, size_t size)
+{
+	size_t len, copied;
+	int error;
+
+	len = 0;
+	if (uap->oldlenp != NULL) {
+		error = copyin(uap->oldlenp, &len, sizeof(len));
+		if (error != 0)
+			return (error);
+	}
+	copied = uap->old != NULL ? MIN(len, size) : size;
+	if (uap->old != NULL && copied != 0) {
+		error = copyout(data, uap->old, copied);
+		if (error != 0)
+			return (error);
+	}
+	if (uap->oldlenp != NULL) {
+		error = copyout(&copied, uap->oldlenp, sizeof(copied));
+		if (error != 0)
+			return (error);
+	}
+	return (uap->old != NULL && len < size ? ENOMEM : 0);
+}
+
+/* Orbis-only metadata, not registered in the host tree. OID 41's Sony name
+ * is unknown: the numeric leaf is an adapter alias, not a semantic claim.
+ * "S" denotes an uninterpreted opaque blob; size queries give its 72 bytes.
+ * The scalar "I" values are sizeof(int), not native sigtramp structures. */
+static const struct sce_sysctl_oid {
+	int mib[3];
+	u_int len;
+	const char *name;
+	u_int kind;
+	const char *fmt;
+	const char *descr;
+} sce_sysctl_oids[] = {
+	{ { CTL_KERN, KERN_PROC, SCE_KERN_PROC_APPINFO }, 3,
+	    "kern.proc.appinfo", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "S", "Orbis process appinfo (72 opaque bytes; append pid)" },
+	{ { CTL_KERN, KERN_PROC, SCE_KERN_PROC_41 }, 3,
+	    "kern.proc.41", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "I", "Orbis PS4 11.00 game-process value (4 bytes; meaning unknown)" },
+	{ { CTL_KERN, SCE_KERN_SDK_VERSION }, 2,
+	    "kern.sdk_version", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "I", "Orbis personality firmware SDK version (4 bytes)" },
+};
+
+static const struct sce_sysctl_oid *
+sce_sysctl_find(const int *mib, u_int len)
+{
+	u_int i;
+
+	for (i = 0; i < nitems(sce_sysctl_oids); i++) {
+		if (len >= sce_sysctl_oids[i].len &&
+		    memcmp(mib, sce_sysctl_oids[i].mib,
+		    sce_sysctl_oids[i].len * sizeof(int)) == 0)
+			return (&sce_sysctl_oids[i]);
+	}
+	return (NULL);
+}
+
+static int
+sce_sysctl_metadata(const struct sce_sysctl_oid *oid, int op,
+    const int *mib, u_int len, struct orbis_sysctl_args *uap)
+{
+	char name[64];
+	uint8_t fmt[sizeof(oid->kind) + 2];
+
+	/* Accept the appinfo handler prefix and one pid, including for oidfmt.
+	 * Never let malformed shadowed OIDs fall back to native metadata. */
+	if (len != oid->len && !(oid == &sce_sysctl_oids[0] &&
+	    len == oid->len + 1))
+		return (EINVAL);
+	switch (op) {
+	case CTL_SYSCTL_NAME:
+		if (len == oid->len)
+			return (sce_sysctl_out(uap, oid->name,
+			    strlen(oid->name) + 1));
+		snprintf(name, sizeof(name), "%s.%d", oid->name, mib[oid->len]);
+		return (sce_sysctl_out(uap, name, strlen(name) + 1));
+	case CTL_SYSCTL_OIDFMT:
+		memcpy(fmt, &oid->kind, sizeof(oid->kind));
+		memcpy(fmt + sizeof(oid->kind), oid->fmt, 2);
+		return (sce_sysctl_out(uap, fmt, sizeof(fmt)));
+	case CTL_SYSCTL_OIDDESCR:
+		return (sce_sysctl_out(uap, oid->descr, strlen(oid->descr) + 1));
+	case CTL_SYSCTL_OIDLABEL:
+		/* No aggregation label, as with an unlabeled native node. */
+		return (ENOENT);
+	default:
+		return (EINVAL);
+	}
+}
+
+static int
+sce_sysctl_cmp(const int *a, u_int alen, const int *b, u_int blen)
+{
+	u_int i;
+
+	for (i = 0; i < MIN(alen, blen); i++) {
+		if (a[i] != b[i])
+			return (a[i] < b[i] ? -1 : 1);
+	}
+	return (alen < blen ? -1 : alen > blen ? 1 : 0);
+}
+
+/* Merge Sony leaves with the live native walk, in numeric OID order. A
+ * collision appears once and its metadata comes from our table. No pid
+ * instances are enumerated, just the appinfo handler prefix, like env. */
+static int
+sce_sysctl_next(struct thread *td, int *name, u_int namelen,
+    struct orbis_sysctl_args *uap)
+{
+	const struct sce_sysctl_oid *oid;
+	int next[CTL_MAXNAME], error;
+	size_t cap, len;
+	u_int i;
+
+	cap = sizeof(next);
+	len = 0;
+	error = kernel_sysctl(td, name, namelen, next, &cap, NULL, 0, &len, 0);
+	if (error != 0 && error != ENOENT)
+		return (error);
+	for (i = 0; i < nitems(sce_sysctl_oids); i++) {
+		oid = &sce_sysctl_oids[i];
+		if (sce_sysctl_cmp(oid->mib, oid->len, name + 2, namelen - 2) > 0 &&
+		    (error == ENOENT || sce_sysctl_cmp(oid->mib, oid->len,
+		    next, len / sizeof(int)) < 0)) {
+			memcpy(next, oid->mib, oid->len * sizeof(int));
+			len = oid->len * sizeof(int);
+			error = 0;
+		}
+	}
+	if (error != 0)
+		return (error);
+	return (sce_sysctl_out(uap, next, len));
+}
+
+static int
+sce_sysctl_appinfo(struct thread *td, int pid, struct orbis_sysctl_args *uap)
+{
+	uint8_t info[SCE_APPINFO_SIZE];
+	struct sce_proc *sp;
+	struct proc *p;
+	int error;
+
+	if (pid <= 0 || (p = pfind(pid)) == NULL)
+		return (ESRCH);
+	/* pfind returns a locked process. p_emuldata may belong to another ABI. */
+	if (sce_exec_sysvec == NULL || p->p_sysent != sce_exec_sysvec ||
+	    (p->p_flag & P_WEXIT) != 0) {
+		PROC_UNLOCK(p);
+		return (ESRCH);
+	}
+	error = p_cansee(td, p);
+	sp = error == 0 ? sce_proc_hold(p) : NULL;
+	PROC_UNLOCK(p);
+	if (error != 0)
+		return (error);
+	if (sp == NULL)
+		return (ESRCH);
+	sx_slock(&sp->lock);
+	memcpy(info, sp->appinfo, sizeof(info));
+	sx_sunlock(&sp->lock);
+	sce_proc_release(sp);
+	return (sce_sysctl_out(uap, info, sizeof(info)));
+}
+
+int
+sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
+{
+	const struct sce_sysctl_oid *meta;
+	char lookup[MAXPATHLEN];
+	int name[CTL_MAXNAME], val, error;
+	size_t n;
+	u_int i;
+
+	if (uap->namelen < 2 || uap->namelen > CTL_MAXNAME)
+		return (EINVAL);
+	error = copyin(uap->name, name, uap->namelen * sizeof(int));
+	if (error != 0)
+		return (error);
+	if (uap->namelen == 2 && name[0] == CTL_SYSCTL &&
+	    name[1] == CTL_SYSCTL_NAME2OID && uap->new != NULL &&
+	    uap->newlen != 0 && uap->newlen < sizeof(lookup)) {
+		error = copyin(uap->new, lookup, uap->newlen);
+		if (error != 0)
+			return (error);
+		lookup[uap->newlen] = '\0';
+		/* FreeBSD accepts a trailing dot and a name with/without NUL. */
+		n = strlen(lookup);
+		if (n != 0 && lookup[n - 1] == '.')
+			lookup[n - 1] = '\0';
+		for (i = 0; i < nitems(sce_sysctl_oids); i++) {
+			meta = &sce_sysctl_oids[i];
+			if (strcmp(lookup, meta->name) == 0)
+				return (sce_sysctl_out(uap, meta->mib,
+				    meta->len * sizeof(int)));
+		}
+		/* These native names are shadowed by Sony leaves in Orbis. */
+		if (strcmp(lookup, "kern.proc.env") == 0 ||
+		    strcmp(lookup, "kern.proc.sigtramp") == 0)
+			return (ENOENT);
+		if (strcmp(lookup, "kern.proc.ptc") == 0 ||
+		    strcmp(lookup, "vm.ps4dev.trcmem_total") == 0 ||
+		    strcmp(lookup, "vm.ps4dev.trcmem_avail") == 0) {
+			sce_unsupported(td, "sysctl", "%s: value not measured",
+			    lookup);
+			return (ENOENT);
+		}
+	}
+	/* Keep the original pagesize adapter's zero-newlen behavior. */
+	if (uap->namelen == 2 && name[0] == CTL_HW &&
+	    name[1] == HW_PAGESIZE && uap->newlen == 0) {
+		val = SCE_PAGE_SIZE;
+		return (sce_sysctl_out(uap, &val, sizeof(val)));
+	}
+	/* No change to write handling, including a non-NULL zero-length new. */
+	if (uap->new != NULL || uap->newlen != 0)
+		return (sys___sysctl(td, (struct __sysctl_args *)uap));
+	if (name[0] == CTL_SYSCTL) {
+		switch (name[1]) {
+		case CTL_SYSCTL_NEXT:
+		case CTL_SYSCTL_NEXTNOSKIP:
+			return (sce_sysctl_next(td, name, uap->namelen, uap));
+		case CTL_SYSCTL_NAME:
+		case CTL_SYSCTL_OIDFMT:
+		case CTL_SYSCTL_OIDDESCR:
+		case CTL_SYSCTL_OIDLABEL:
+			meta = sce_sysctl_find(name + 2, uap->namelen - 2);
+			if (meta != NULL)
+				return (sce_sysctl_metadata(meta, name[1], name + 2,
+				    uap->namelen - 2, uap));
+			break;
+		}
+	}
+	if (name[0] == CTL_KERN && name[1] == KERN_PROC &&
+	    uap->namelen >= 3) {
+		if (name[2] == SCE_KERN_PROC_APPINFO) {
+			if (uap->namelen != 4)
+				return (EINVAL);
+			return (sce_sysctl_appinfo(td, name[3], uap));
+		}
+		if (name[2] == SCE_KERN_PROC_41) {
+			if (uap->namelen != 3)
+				return (EINVAL);
+			val = 0;	/* S05 V3, PS4 11.00 game process, 4 bytes. */
+			return (sce_sysctl_out(uap, &val, sizeof(val)));
+		}
+	}
+	if (uap->namelen == 2 && name[0] == CTL_KERN &&
+	    name[1] == SCE_KERN_SDK_VERSION) {
+		val = SCE_SDK_VERSION;
+		return (sce_sysctl_out(uap, &val, sizeof(val)));
+	}
+	return (sys___sysctl(td, (struct __sysctl_args *)uap));
+}

@@ -79,6 +79,12 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   aplikacji (0x48 B), a we FreeBSD `KERN_PROC_ENV`; `{CTL_KERN, KERN_PROC, 41}` (4 B) też ma
   znaczenie Sony. Start woła też po nazwie `kern.proc.ptc`, `vm.ps4dev.trcmem_total` i
   `machdep.tsc_freq`. Adapter 202 tłumaczy te nazwy i numery, zanim sysctl trafi do FreeBSD.
+  Stan (op-gf6.9, `docs/research/m3-sysctl-sony.md`, `sce_sysctl.c`): tylko dla procesów Sony
+  appinfo to blob 0x48 B na proces, zerowany przy `exec` (wartości pól to założenie; wypełni je
+  op-gf6.5), czytany dla widocznego procesu Sony (`p_cansee`, inaczej `ESRCH`); `{1,14,41}` daje 4 B
+  zera (pomiar); `kern.sdk_version` daje `0x11008001`; `kern.proc.ptc` i `vm.ps4dev.trcmem_*` dają
+  `ENOENT` z wpisem w logu, bo wartości nie są zmierzone. Metadane tych OID (`{0,1}`, `{0,2}`, `{0,4}`,
+  opis) są spójne z adapterem. Zapis przez 202 nie dotyka bloba (luka zapisu: `op-s98.11`).
 - **Typy jako kod generowany.** Każda struktura przekazywana przez ABI ma w nagłówku personality
   `_Static_assert` rozmiaru, wyrównania i offsetów pól. Pierwszy zestaw pochodzi z asercji orbsdk,
   zmierzonych na konsoli.

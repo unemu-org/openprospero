@@ -840,12 +840,12 @@ status = "missing"
 nr = 202
 name = "__sysctl"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1010]"   # stub 0x1010 (not exported, the sysctl wrapper); READ (S07): libkernel getpagesize 0xfbd0 calls the sysctl wrapper 0x111f0 (202) with {CTL_HW, HW_PAGESIZE}; console printed 16384 (orbis-porting-kit klog)
-class = "adapter"   # hw.pagesize reads 16384; everything else is FreeBSD's sysctl
+class = "adapter"   # Sony read MIBs/name2oid and hw.pagesize; see m3-sysctl-sony.md
 overrides_freebsd = true
 override_reason = "adapter over FreeBSD's __sysctl: Sony names and hw.pagesize (S05, S07)"
 proto = "int orbis_sysctl(_In_reads_(namelen) const int *name, u_int namelen, _Out_writes_bytes_opt_(*oldlenp) void *old, _Inout_opt_ size_t *oldlenp, _In_reads_bytes_opt_(newlen) const void *new, size_t newlen);"
-status = "partial"  # hw.pagesizes still lists the kernel's 4 KiB
-test = "tests/orbis/images/pages.c"
+status = "partial"  # appinfo zero default ASSUMED; ptc/trcmem unavailable; writes op-s98.11
+test = "tests/orbis/images/sysctl_sony.c#Sony sysctl read contract"
 
 [[syscall]]
 nr = 203

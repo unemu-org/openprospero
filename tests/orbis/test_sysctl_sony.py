@@ -1,0 +1,354 @@
+"""Host execution of the complete production 202 adapter with kernel I/O/lifetime doubles."""
+import ctypes as C
+import errno
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[2]
+SHIM = r"""
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
+#include <sys/types.h>
+#include "compat/sce/sce_sysctl.h"
+#define CTL_MAXNAME 24
+#define MAXPATHLEN 1024
+#define CTL_SYSCTL 0
+#define CTL_SYSCTL_NAME 1
+#define CTL_SYSCTL_NEXT 2
+#define CTL_SYSCTL_NAME2OID 3
+#define CTL_SYSCTL_OIDFMT 4
+#define CTL_SYSCTL_OIDDESCR 5
+#define CTL_SYSCTL_OIDLABEL 6
+#define CTL_SYSCTL_NEXTNOSKIP 7
+#define CTLTYPE_INT 2
+#define CTLTYPE_OPAQUE 5
+#define CTLFLAG_RD 0x80000000
+#define CTLFLAG_MPSAFE 0x00040000
+#define CTL_KERN 1
+#define KERN_PROC 14
+#define CTL_HW 6
+#define HW_PAGESIZE 7
+#define SCE_PAGE_SIZE 16384
+#define P_WEXIT 1
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#define nitems(a) (sizeof(a)/sizeof((a)[0]))
+struct sx { int locked; };
+struct sce_proc { struct sx lock; unsigned char appinfo[SCE_APPINFO_SIZE]; int refs; };
+struct proc { void *p_sysent; int p_flag; struct sce_proc *state; };
+struct thread { int unused; };
+struct orbis_sysctl_args {
+ const int *name; unsigned int namelen; void *old; size_t *oldlenp;
+ const void *new; size_t newlen;
+};
+struct __sysctl_args { struct orbis_sysctl_args a; };
+static int sysvec;
+static void *sce_exec_sysvec = &sysvec;
+static struct sce_proc self_state, other_state;
+static struct proc self_proc, other_proc, native_proc;
+static int proc_locked, sce_locked, visibility, native_calls, logs;
+static int next_error, next_calls;
+static int copyin(const void *src, void *dst, size_t n) {
+ if ((uintptr_t)src < 4096) return EFAULT;
+ memcpy(dst,src,n); return 0;
+}
+static int copyout(const void *src, void *dst, size_t n) {
+ if (proc_locked || sce_locked) return 900;
+ if ((uintptr_t)dst < 4096) return EFAULT;
+ memcpy(dst,src,n); return 0;
+}
+static struct proc *pfind(int pid) {
+ struct proc *p=pid==10 ? &self_proc : pid==20 ? &other_proc : pid==30 ? &native_proc : NULL;
+ if (p) proc_locked++;
+ return p;
+}
+#define PROC_UNLOCK(p) ((void)(p), proc_locked--)
+static int p_cansee(struct thread *td, struct proc *p) { (void)td; (void)p; return visibility; }
+static struct sce_proc *sce_proc_hold(struct proc *p) {
+ if (p->state) p->state->refs++;
+ return p->state;
+}
+static void sce_proc_release(struct sce_proc *sp) { sp->refs--; }
+static void sx_slock(struct sx *sx) { sx->locked++; sce_locked++; }
+static void sx_sunlock(struct sx *sx) { sx->locked--; sce_locked--; }
+static void sce_unsupported(struct thread *td, const char *what, const char *fmt, ...) {
+ (void)td; (void)what; (void)fmt; logs++;
+}
+static int sys___sysctl(struct thread *td, struct __sysctl_args *ap) {
+ (void)td; (void)ap; native_calls++; return 1234;
+}
+/* A native tree with env/sigtramp collisions and neighbors, but no SDK OID.
+ * Match kernel_sysctl's separate capacity and retval (oldlenp is input only). */
+static int kernel_sysctl(struct thread *td, int *name, unsigned int namelen,
+ void *old, size_t *oldlenp, void *new, size_t newlen, size_t *retval, int flags) {
+ static const struct { int mib[3]; unsigned int len; int node; } tree[] = {
+  {{1},1,1}, {{1,14},2,1}, {{1,14,34},3,0}, {{1,14,35},3,0},
+  {{1,14,36},3,0}, {{1,14,41},3,0}, {{1,14,42},3,0}, {{1,20},2,0}, {{6,7},2,0}
+ };
+ (void)td; (void)flags;
+ next_calls++;
+ if (next_error) return next_error;
+ if (name[0]!=0 || (name[1]!=2 && name[1]!=7) || new || newlen) return EINVAL;
+ for (unsigned int i=0; i<nitems(tree); i++) {
+  unsigned int j=0, len=namelen-2;
+  if (tree[i].node && name[1]==2) continue;
+  while (j<len && j<tree[i].len && tree[i].mib[j]==name[j+2]) j++;
+  int greater = j<len && j<tree[i].len ? tree[i].mib[j]>name[j+2] : tree[i].len>len;
+  if (!greater) continue;
+  size_t bytes=tree[i].len*sizeof(int);
+  if (*oldlenp<bytes) return ENOMEM;
+  memcpy(old,tree[i].mib,bytes); *retval=bytes; return 0;
+ }
+ return ENOENT;
+}
+"""
+API = r"""
+void reset(void) {
+ memset(&self_state,0,sizeof(self_state)); memset(&other_state,0,sizeof(other_state));
+ self_proc=(struct proc){sce_exec_sysvec,0,&self_state};
+ other_proc=(struct proc){sce_exec_sysvec,0,&other_state};
+ native_proc=(struct proc){NULL,0,NULL};
+ proc_locked=sce_locked=visibility=native_calls=logs=next_error=next_calls=0;
+}
+void policy(int err, int dying, int absent) {
+ visibility=err; other_proc.p_flag=dying; if (absent) other_proc.state=NULL;
+}
+void pattern(int val) { memset(other_state.appinfo,val,sizeof(other_state.appinfo)); }
+int call(struct orbis_sysctl_args *ap) {
+ struct thread td={0}; int r=sys_orbis_sysctl(&td,ap);
+ if (proc_locked || sce_locked || self_state.refs || other_state.refs) return 901;
+ return r;
+}
+int delegated(void) { return native_calls; }
+int logged(void) { return logs; }
+void next_policy(int error) { next_error=error; }
+int walked(void) { return next_calls; }
+"""
+
+
+class Args(C.Structure):
+    _fields_ = [('name', C.POINTER(C.c_int)), ('namelen', C.c_uint),
+                ('old', C.c_void_p), ('oldlenp', C.POINTER(C.c_size_t)),
+                ('new', C.c_void_p), ('newlen', C.c_size_t)]
+
+
+class SonySysctl(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='orbis-sysctl-')
+        cls.addClassCleanup(cls.tmp.cleanup)
+        src = (REPO / 'kernel/sys/compat/sce/sce_sysctl.c').read_text()
+        src = re.sub(r'^#include .*$', '', src, flags=re.M)
+        path = Path(cls.tmp.name)
+        (path / 'test.c').write_text(SHIM + src + API)
+        cc = os.environ.get('CC') or shutil.which('clang')
+        subprocess.run([cc, '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
+                        '-I', str(REPO / 'kernel/sys'), str(path / 'test.c'),
+                        '-o', str(path / 'test.so')], check=True, capture_output=True)
+        cls.lib = C.CDLL(str(path / 'test.so'))
+        cls.lib.call.argtypes = [C.POINTER(Args)]
+
+    def setUp(self):
+        self.lib.reset()
+
+    def invoke(self, mib, size=80, data=None, old=True, length=True, new=None, newlen=None):
+        name = (C.c_int * len(mib))(*mib)
+        buf = C.create_string_buffer(b'\xa5' * 80)
+        n = C.c_size_t(size)
+        ap = Args(name, len(mib), C.addressof(buf) if old else None,
+                  C.pointer(n) if length else None,
+                  C.cast(new, C.c_void_p) if new is not None else None,
+                  (len(new) if new is not None else 0) if newlen is None else newlen)
+        rc = self.lib.call(C.byref(ap))
+        if data is not None and rc == 0 and old:
+            self.assertEqual(buf.raw[:len(data)], data)
+            self.assertEqual(buf.raw[len(data)], 0xa5)
+        return rc, n.value, buf.raw
+
+    def test_values_sizes_prefixes_and_queries(self):
+        for mib, data in (([1, 14, 35, 10], bytes(72)), ([1, 14, 41], bytes(4)),
+                          ([1, 0x53434501], bytes.fromhex('01800011')),
+                          ([6, 7], bytes.fromhex('00400000'))):
+            with self.subTest(mib=mib):
+                self.assertEqual(self.invoke(mib, data=data)[:2], (0, len(data)))
+                self.assertEqual(self.invoke(mib, old=False)[:2], (0, len(data)))
+                for size in (0, 1, len(data)-1):
+                    rc, n, buf = self.invoke(mib, size=size)
+                    self.assertEqual((rc, n), (errno.ENOMEM, size))
+                    self.assertEqual(buf[:size], data[:size])
+                    self.assertEqual(buf[size], 0xa5)
+                self.assertEqual(self.invoke(mib, length=False)[0], errno.ENOMEM)
+                self.assertEqual(self.invoke(mib, old=False, length=False)[0], 0)
+
+    def test_target_state_and_visibility(self):
+        self.lib.pattern(0x5a)
+        self.assertEqual(self.invoke([1, 14, 35, 20], data=b'Z'*72)[0], 0)
+        self.assertEqual(self.invoke([1, 14, 35, 10], data=bytes(72))[0], 0)
+        for pid in (-1, 0, 30, 2147483647):
+            self.assertEqual(self.invoke([1, 14, 35, pid])[0], errno.ESRCH)
+        self.lib.policy(errno.EPERM, 0, 0)
+        self.assertEqual(self.invoke([1, 14, 35, 20])[0], errno.EPERM)
+        self.lib.policy(0, 1, 0)
+        self.assertEqual(self.invoke([1, 14, 35, 20])[0], errno.ESRCH)
+        self.lib.policy(0, 0, 1)
+        self.assertEqual(self.invoke([1, 14, 35, 20])[0], errno.ESRCH)
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_name2oid_and_unavailable_values(self):
+        for name, data in ((b'kern.proc.appinfo', bytes.fromhex('010000000e00000023000000')),
+                           (b'kern.proc.41', bytes.fromhex('010000000e00000029000000')),
+                           (b'kern.sdk_version', bytes.fromhex('0100000001454353'))):
+            for suffix in (b'', b'\0', b'.', b'.\0'):
+                self.assertEqual(self.invoke([0, 3], new=name+suffix, data=data)[:2], (0, len(data)))
+            self.assertEqual(self.invoke([0, 3], new=name, old=False)[:2], (0, len(data)))
+            rc, n, buf = self.invoke([0, 3], new=name, size=3)
+            self.assertEqual((rc, n, buf[:4]), (errno.ENOMEM, 3, data[:3]+b'\xa5'))
+        for name in (b'kern.proc.ptc', b'vm.ps4dev.trcmem_total', b'vm.ps4dev.trcmem_avail'):
+            self.assertEqual(self.invoke([0, 3], new=name)[0], errno.ENOENT)
+        self.assertEqual(self.lib.logged(), 3)
+        for name in (b'kern.proc.env', b'kern.proc.sigtramp'):
+            for suffix in (b'', b'.\0'):
+                self.assertEqual(self.invoke([0, 3], new=name+suffix)[0], errno.ENOENT)
+        for name in (b'machdep.tsc_freq', b'kern.smp.cpus', b'kern.sched.cpusetsize',
+                     b'kern.sdk_version.extra', b'unknown', b'', b'x'*1024):
+            self.assertEqual(self.invoke([0, 3], new=name)[0], 1234)
+
+    def assert_output(self, mib, data):
+        """Check metadata's wire bytes, lengths, short copies and canaries."""
+        self.assertEqual(self.invoke(mib, data=data)[:2], (0, len(data)))
+        self.assertEqual(self.invoke(mib, old=False)[:2], (0, len(data)))
+        for size in range(len(data)):
+            rc, n, buf = self.invoke(mib, size=size)
+            self.assertEqual((rc, n, buf[:size+1]),
+                             (errno.ENOMEM, size, data[:size]+b'\xa5'))
+
+    def test_metadata_round_trips(self):
+        for name, mib, kind, fmt, size, descr in (
+                (b'kern.proc.appinfo', [1, 14, 35], 5, b'S', 72,
+                 b'Orbis process appinfo (72 opaque bytes; append pid)'),
+                (b'kern.proc.41', [1, 14, 41], 2, b'I', 4,
+                 b'Orbis PS4 11.00 game-process value (4 bytes; meaning unknown)'),
+                (b'kern.sdk_version', [1, 0x53434501], 2, b'I', 4,
+                 b'Orbis personality firmware SDK version (4 bytes)')):
+            with self.subTest(name=name):
+                rc, n, buf = self.invoke([0, 3], new=name)
+                self.assertEqual(rc, 0)
+                resolved = list((C.c_int * (n//4)).from_buffer_copy(buf[:n]))
+                self.assertEqual(resolved, mib)
+                self.assert_output([0, 1]+resolved, name+b'\0')
+                wire_fmt = (kind | 0x80040000).to_bytes(4, 'little') + fmt+b'\0'
+                self.assert_output([0, 4]+resolved, wire_fmt)
+                self.assert_output([0, 5]+resolved, descr+b'\0')
+                self.assertEqual(self.invoke([0, 6]+resolved)[0], errno.ENOENT)
+                if size == 72:
+                    resolved += [10]
+                self.assertEqual(self.invoke(resolved, old=False)[:2], (0, size))
+        # Metadata does not look up a pid or require access to its appinfo.
+        self.lib.policy(errno.EPERM, 1, 1)
+        for pid in (10, 20, 30, 0, -2147483648, 2147483647):
+            self.assert_output([0, 1, 1, 14, 35, pid],
+                               f'kern.proc.appinfo.{pid}'.encode()+b'\0')
+            self.assert_output([0, 4, 1, 14, 35, pid], bytes.fromhex('050004805300'))
+            self.assertEqual(self.invoke([0, 5, 1, 14, 35, pid])[0], 0)
+            self.assertEqual(self.invoke([0, 6, 1, 14, 35, pid])[0], errno.ENOENT)
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_metadata_shapes_and_passthrough(self):
+        for op in (1, 4, 5, 6):
+            for mib in ([1, 14, 35, 10, 0], [1, 14, 41, 10], [1, 0x53434501, 0]):
+                self.assertEqual(self.invoke([0, op]+mib)[0], errno.EINVAL)
+            for mib in ([], [1], [1, 14], [1, 14, 36], [6, 7]):
+                self.assertEqual(self.invoke([0, op]+mib)[0], 1234)
+
+    def test_next_merges_native_tree_and_sony_leaves(self):
+        leaves = [[1, 14, n] for n in (34, 35, 36, 41, 42)] + [[1, 20], [1, 0x53434501], [6, 7]]
+        for op in (2, 7):
+            expected = ([[1], [1, 14]] if op == 7 else []) + leaves
+            cursor = []
+            for mib in expected:
+                wire = bytes((C.c_int * len(mib))(*mib))
+                self.assert_output([0, op]+cursor, wire)
+                cursor = mib
+            self.assertEqual(self.invoke([0, op]+cursor)[0], errno.ENOENT)
+            for cursor in ([1, 14, 35, 10], [1, 14, 40], [1, 14, 41]):
+                following = next(m for m in expected if m > cursor)
+                wire = bytes((C.c_int * len(following))(*following))
+                self.assertEqual(self.invoke([0, op]+cursor, data=wire)[0], 0)
+            # End of native tree can still expose SDK; unrelated errors survive.
+            self.lib.next_policy(errno.ENOENT)
+            self.assertEqual(self.invoke([0, op, 1, 20], data=bytes.fromhex('0100000001454353'))[0], 0)
+            self.assertEqual(self.invoke([0, op, 1, 0x53434501])[0], errno.ENOENT)
+            self.lib.next_policy(errno.EACCES)
+            self.assertEqual(self.invoke([0, op, 1, 20])[0], errno.EACCES)
+            self.lib.next_policy(0)
+        self.assertGreater(self.lib.walked(), 0)
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_metadata_faults_and_writes(self):
+        for mib in ([0, 1, 1, 14, 35, 10], [0, 4, 1, 14, 41],
+                    [0, 5, 1, 0x53434501], [0, 2, 1, 20], [0, 7, 1, 20]):
+            for kwargs in ({'old': 1}, {'oldlenp': C.cast(1, C.POINTER(C.c_size_t))}):
+                name = (C.c_int * len(mib))(*mib)
+                buf, n = C.create_string_buffer(80), C.c_size_t(80)
+                ap = Args(name, len(mib), C.addressof(buf), C.pointer(n), None, 0)
+                for key, value in kwargs.items(): setattr(ap, key, value)
+                self.assertEqual(self.lib.call(C.byref(ap)), errno.EFAULT)
+            for new, newlen in ((b'1234', 4), (b'', 0), (None, 1)):
+                self.assertEqual(self.invoke(mib, new=new, newlen=newlen)[0], 1234)
+
+    def test_writes_remain_delegated(self):
+        for mib in ([1, 14, 35, 10], [1, 14, 41], [1, 0x53434501], [6, 7]):
+            self.assertEqual(self.invoke(mib, new=b'1234')[0], 1234)
+        for mib in ([1, 14, 35, 10], [1, 14, 41], [1, 0x53434501]):
+            self.assertEqual(self.invoke(mib, new=b'', newlen=0)[0], 1234)
+            self.assertEqual(self.invoke(mib, newlen=1)[0], 1234)
+
+    def test_malformed_mibs_and_user_faults(self):
+        for mib in ([1], [1]*25, [1, 14, 35], [1, 14, 35, 10, 0], [1, 14, 41, 10]):
+            self.assertEqual(self.invoke(mib)[0], errno.EINVAL)
+        name = (C.c_int*4)(1,14,35,10)
+        buf = C.create_string_buffer(80)
+        n = C.c_size_t(80)
+        for kwargs in ({'name': C.cast(1, C.POINTER(C.c_int))},
+                       {'old': 1}, {'oldlenp': C.cast(1, C.POINTER(C.c_size_t))}):
+            ap = Args(name, 4, C.addressof(buf), C.pointer(n), None, 0)
+            for key, value in kwargs.items(): setattr(ap, key, value)
+            self.assertEqual(self.lib.call(C.byref(ap)), errno.EFAULT)
+        ap = Args((C.c_int*2)(0,3),2,C.addressof(buf),C.pointer(n),1,16)
+        self.assertEqual(self.lib.call(C.byref(ap)), errno.EFAULT)
+        self.assertEqual(self.lib.delegated(), 0)
+
+
+class FreeBSDCompilation(unittest.TestCase):
+    """Compile production and guest C against actual headers, rather than just doubles."""
+    def test_kernel_and_guest_translation_units(self):
+        cc = os.environ.get('CC') or shutil.which('clang')
+        freebsd = Path(os.environ.get('FREEBSD_SRC', '~/src/orbkit-dev/freebsd-src')).expanduser()
+        with tempfile.TemporaryDirectory(prefix='orbis-sysctl-headers-') as tmp:
+            Path(tmp, 'machine').symlink_to(freebsd / 'sys/amd64/include')
+            Path(tmp, 'x86').symlink_to(freebsd / 'sys/x86/include')
+            common = [cc, '-target', 'x86_64-unknown-freebsd15', '-ffreestanding',
+                      '-fsyntax-only', '-std=gnu11', '-nostdinc', '-Wall', '-Wextra',
+                      '-Werror', '-I', tmp, '-I', str(freebsd / 'sys'),
+                      '-I', str(freebsd / 'include'), '-I', str(REPO / 'kernel/sys')]
+            for source, flags in (
+                    ('kernel/sys/compat/sce/sce_sysctl.c',
+                     ['-D_KERNEL', '-DKLD_MODULE', '-Wno-unused-parameter']),
+                    ('tests/orbis/images/sysctl_sony.c', []),
+                    ('tests/orbis/images/sysctl_sony_native.c', [])):
+                with self.subTest(source=source):
+                    result = subprocess.run([*common, *flags, str(REPO / source)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

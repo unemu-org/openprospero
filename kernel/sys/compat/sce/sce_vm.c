@@ -31,10 +31,8 @@
 #include <sys/systm.h>
 #include <sys/mman.h>
 #include <sys/proc.h>
-#include <sys/sysctl.h>
 #include <sys/syscallsubr.h>
 #include <sys/sysent.h>
-#include <sys/sysproto.h>
 
 #include <compat/sce/sce.h>
 #include <compat/orbis/orbis_proto.h>
@@ -200,40 +198,4 @@ sys_orbis_mprotect(struct thread *td, struct orbis_mprotect_args *uap)
 	if (error != 0)
 		return (error);
 	return (kern_mprotect(td, addr, size, uap->prot, 0));
-}
-
-/*
- * 202 __sysctl: FreeBSD's, except hw.pagesize (CTL_HW, HW_PAGESIZE), which
- * reads 16384 for a Sony process. Whether Sony code reads it at all is in
- * docs/research/s07-*.md.
- */
-_Static_assert(sizeof(struct orbis_sysctl_args) == sizeof(struct __sysctl_args),
-    "orbis_sysctl_args is __sysctl_args");
-
-int
-sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
-{
-	int name[2], val = SCE_PAGE_SIZE, error;
-	size_t len;
-
-	if (uap->namelen == 2 && uap->newlen == 0 &&
-	    copyin(uap->name, name, sizeof(name)) == 0 &&
-	    name[0] == CTL_HW && name[1] == HW_PAGESIZE) {
-		/* As userland_sysctl(): no length means a 0-byte buffer. */
-		if (uap->oldlenp == NULL)
-			return (uap->old != NULL ? ENOMEM : 0);
-		if (uap->old != NULL) {
-			error = copyin(uap->oldlenp, &len, sizeof(len));
-			if (error != 0)
-				return (error);
-			if (len < sizeof(val))
-				return (ENOMEM);
-			error = copyout(&val, uap->old, sizeof(val));
-			if (error != 0)
-				return (error);
-		}
-		len = sizeof(val);
-		return (copyout(&len, uap->oldlenp, sizeof(len)));
-	}
-	return (sys___sysctl(td, (struct __sysctl_args *)uap));
 }

@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Orbis entry points whose implementation is shared in sys/compat/sce
- * (mmap, munmap, mprotect and sysctl moved to sce_vm.c in S07).
+ * (VM in sce_vm.c; sysctl in sce_sysctl.c).
  * Records: contracts/orbis/syscalls.toml.
  */
 

@@ -173,7 +173,8 @@ class ProductionRelocations(unittest.TestCase):
         c = Path(cls.tmp.name) / "reloc.c"
         c.write_text(SHIM + defines + "\n" + structures + helpers + symbols + escape + relocate + API)
         lib = c.with_suffix(".so")
-        subprocess.run([cc, "-shared", "-fPIC", "-O2", "-Wall", "-Werror", str(c),
+        subprocess.run([cc, "-shared", "-fPIC", "-O2", "-Wall", "-Werror",
+                        "-I", str(ROOT / "kernel/sys"), str(c),
                         "-o", str(lib)], check=True)
         cls.lib = ctypes.CDLL(str(lib))
 

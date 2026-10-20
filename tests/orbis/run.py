@@ -368,6 +368,20 @@ def main():
             r.check(f"{image}: 121 writev emits exactly both vectors",
                     start_writev_bytes_ok(o), o)
 
+        # op-gf6.9: no fork from Orbis; the native shell owns both processes.
+        o = r.sh("./spin >/tmp/sysctl-spin.out 2>&1 & P=$!; "
+                 "trap 'kill $P 2>/dev/null; wait $P 2>/dev/null' EXIT; "
+                 "i=0; until grep -q 'spin: running' /tmp/sysctl-spin.out || [ $i -ge 20 ]; "
+                 "do sleep 1; i=$((i+1)); done; "
+                 "./sysctl_sony $P $$ $(sysctl -n machdep.tsc_freq); echo sony-rc=$?; "
+                 "SYSCTL_SONY_NATIVE=freebsd-env-proof ./sysctl_sony_native; echo native-rc=$?; "
+                 "kill $P; wait $P 2>/dev/null; trap - EXIT")
+        r.image("tests/orbis/images/sysctl_sony.c", o)
+        r.image("tests/orbis/images/sysctl_sony_native.c", o)
+        r.check("Sony and native sysctl namespaces",
+                rc_of(o).get("sony-rc") == 0 and rc_of(o).get("native-rc") == 0
+                and "FAIL" not in o, o)
+
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
         r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
              " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")
