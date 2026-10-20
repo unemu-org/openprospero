@@ -945,3 +945,20 @@ nim libc woła 601 op 3 (`sceKernelDebugRaiseException`) i kończy się SIGILL p
 krytyczny.
 
 Następna przeszkoda: 588 (część `op-gf6.8`).
+
+## 16. Część B, przebieg 8 — `main` osiągnięty
+
+2026-10-20, `main` w `270fbb4` (po op-gf6.15). **Start libkernel i libc przechodzi do końca, a
+aplikacja-gospodarz wchodzi w `main`:** pisze na stdout `**** Base Mode ****` i
+`Gnm Initialize() error:0`, a potem na stderr
+`eboot.bin: failed to choose direct memory pool: Function not implemented` i kończy się
+`exit(1)` (bez sygnału, bez rdzenia). To samo w `exp_host.oelf`. Tekst błędu pochodzi z samej
+aplikacji: wybór puli direct memory woła **586** (`ENOSYS`).
+
+Po drodze `ENOSYS` dają też, bez skutku dla startu: 610, 532, 587, 585, 602, **5** (`open`),
+**54** (`ioctl`); 591 (`dlsym`) zwraca `ESRCH` dla dwóch symboli, a sysctl
+`kern.proc.ptc` i `vm.ps4dev.trcmem_total` dają `ENOENT` (wartości nie są zmierzone). libc tworzy
+kolejne obiekty nazwane (id 2–14).
+
+Następna przeszkoda: direct memory, czyli 586 i `/dev/dmem*` (`op-gf6.7`); zaraz po nim 5 i 54
+(`open`/`ioctl` urządzeń, z których korzysta Gnm), a do wyniku eksperymentu `/data/opexp.cfg`.
