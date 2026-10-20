@@ -920,3 +920,17 @@ sukcesem. Dalej libkernel woła 600, **610** (`ENOSYS`), 600, **532** `regmgr_ca
 tolerowany.
 
 Następna przeszkoda: 557/558 (`op-gf6.6`). 587 i 610 (`op-gf6.5`) idą zaraz po nim.
+
+## 14. Część B, przebieg 6
+
+2026-10-20, `main` w `06ce4ce` (po op-gf6.6). 557 zwraca id 1 (nazwa z libc, typ 0x101). Kolejne
+wywołanie to 477 `mmap(0x880000000, 16 MiB, RW, 0x3000)`: 0x3000 = `MAP_SYSTEM` (0x2000) |
+`MAP_ANON` (0x1000), adres jako wskazówka. Adapter odrzuca bit 0x2000 z `EINVAL` (`unsupported
+mmap`). Potem libc woła 601 `mdbg_service` z op 3 (`ENOSYS`, `unsupported mdbg_service: op 3`)
+i kończy się instrukcją niedozwoloną: SIGILL pod `rip 0x8000bf383` w `libSceLibcInternal`
+(offset 0x2f383), w `eboot.bin` i `exp_host.oelf` tak samo. 610, 532 i 587 nadal dają `ENOSYS`
+bez skutków na tej ścieżce.
+
+Następna przeszkoda: tłumaczenie bitu `MAP_SYSTEM` w adapterze 477 (rozdział 05; część
+`op-gf6.7`). Op 3 w 601 to najpewniej zgłoszenie błędu sterty przed przerwaniem, do potwierdzenia
+po naprawie `mmap`.
