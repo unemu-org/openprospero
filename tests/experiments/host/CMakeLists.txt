@@ -39,6 +39,9 @@ endforeach()
 
 file(GLOB EXPERIMENTS CONFIGURE_DEPENDS "${EXPERIMENT_DIR}/*.c")
 list(SORT EXPERIMENTS)
+# The table reads budget markers from the sources: a changed marker must
+# re-run configure and regenerate it.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${EXPERIMENTS})
 if(NOT EXPERIMENTS)
   message(FATAL_ERROR "No experiments in ${EXPERIMENT_DIR}")
 endif()
@@ -54,7 +57,23 @@ foreach(SOURCE IN LISTS EXPERIMENTS)
   set_source_files_properties("${SOURCE}" PROPERTIES
     COMPILE_DEFINITIONS "ps4abi_main=exp_${NAME}_main")
   string(APPEND TABLE_SOURCE "void exp_${NAME}_main(void);\n")
-  string(APPEND TABLE_ROWS "    { \"${NAME}\", exp_${NAME}_main },\n")
+  # Optional process-wide run budget (see ps4abi_host_arm): exactly one comment
+  # line " * exp-host budget-us N", N a positive integer of at most 12 digits.
+  # Any other line mentioning exp-host is a configure error, never "no budget";
+  # only a source with no such line at all runs without a run enforcer.
+  set(BUDGET 0)
+  file(STRINGS "${SOURCE}" BUDGET_LINES REGEX "exp-host")
+  list(LENGTH BUDGET_LINES BUDGET_COUNT)
+  if(BUDGET_COUNT GREATER 1)
+    message(FATAL_ERROR "${SOURCE}: more than one exp-host line")
+  elseif(BUDGET_COUNT EQUAL 1)
+    if(NOT BUDGET_LINES MATCHES "^ \\* exp-host budget-us ([1-9][0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?)$")
+      message(FATAL_ERROR "${SOURCE}: malformed exp-host line '${BUDGET_LINES}'; "
+        "expected ' * exp-host budget-us N' with N positive")
+    endif()
+    set(BUDGET "${CMAKE_MATCH_1}")
+  endif()
+  string(APPEND TABLE_ROWS "    { \"${NAME}\", exp_${NAME}_main, ${BUDGET} },\n")
 endforeach()
 string(APPEND TABLE_SOURCE "\nconst struct experiment exp_table[] = {\n${TABLE_ROWS}};\n"
   "const ps4abi_size exp_count = sizeof exp_table / sizeof exp_table[0];\n")

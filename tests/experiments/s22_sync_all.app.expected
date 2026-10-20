@@ -1,0 +1,26 @@
+<118>run.begin s22_sync_all
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.s22 subcase.begin s22_evf_sema watchdog 15000000us; timeout exits whole process
+<118>sce.s22 subcase.begin E+ mode 0
+<118>sce.s22 firmware rc 0x0 version 0x11008001; host TMPS10054 only
+<118>run.call create.00000001 sceKernelCreateEventFlag
+<118>sce.s22 before sceKernelCreateEventFlag owned_handle 0x0000000000000000
+<118>sce.s22 create name OpS22Evf attr 0x21 sema initial 2 max 3 / evf initial 0
+<118>sce.s22 create result 0x0 errno_snapshot 0 sce_errno 0 us {us}
+<118>sce.s22 output guards 1
+<118>run.call open.00000002 sceKernelOpenEventFlag
+<118>sce.s22 before sceKernelOpenEventFlag owned_handle 0x000000000000007d
+<118>sce.s22 open result 0x80020003 errno_snapshot 3 sce_errno 3 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 INCOMPLETE unexpected EVF/sema status; abort remaining subcases
+<118>run.call delete.00000003 sceKernelDeleteEventFlag
+<118>sce.s22 before sceKernelDeleteEventFlag owned_handle 0x000000000000007d
+<118>sce.s22 sceKernelDeleteEventFlag result 0x0 errno_snapshot 0 sce_errno 0 us {us}
+<118>sce.s22 subcase.end E+ mode 0 complete 0; all waiters joined and handles destroyed
+<118>sce.s22 before bounded join thread {addr_1} absolute {deadline}
+<118>sce.s22 bounded join rc 0x0
+<118>sce.s22 before bounded join thread {addr_2} absolute {deadline}
+<118>sce.s22 bounded join rc 0x0
+<118>sce.s22 subcase.end s22_evf_sema complete 0; worker joined
+# No run.end: aborted on unexpected sceKernelOpenEventFlag ESRCH (0x80020003); remaining subcases skipped.

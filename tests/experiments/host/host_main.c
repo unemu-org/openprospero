@@ -113,13 +113,17 @@ static const struct experiment *select_experiment(void)
 int main(void)
 {
     const struct experiment *experiment = select_experiment();
+    int publish_end = 0;
     if (experiment == 0) {
         available();
+    } else if (experiment->budget_us != 0 && !ps4abi_host_arm(experiment->budget_us)) {
+        /* Armed before the log is opened and before any export lookup. */
+        ps4abi_note("host: run enforcer for %s unavailable, nothing run", experiment->name);
     } else if (ps4abi_host_open() && ps4abi_host_log_ok()) {
-        ps4abi_host_run(experiment);
+        publish_end = ps4abi_host_run(experiment);
     }
     ps4abi_note("host: done; close the title with the PS button");
-    ps4abi_host_close();
+    ps4abi_host_finish(publish_end);
     /* The kit's orbis-new.sh documents SIGSYS in _exit on this console.
      * Idling also prevents an invalid configuration from resembling a crash.
      */

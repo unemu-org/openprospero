@@ -26,6 +26,12 @@ Usługi komunikują się swoimi transportami, które kernel obsługuje natywnie.
   rejestru usług poza tym, czego wymaga sam 622. Endpointy wystawiają oryginalne procesy: m.in.
   `SceLncService`, `SceUserService`, `SceAppContent`, `SceSaveData`, `SceShellCoreUtil` —
   SceShellCore; `SceSysCoreApp`, `SceMbusIpc` — SceSysCore.
+  Zmierzone na PS4 11.00 w procesie gry (`docs/research/s22-console-results.md`, op-5ry.58):
+  `SceLncService` odpowiada na `0x30013` 12 bajtami; własny serwer w tytule przechodzi pełny cykl
+  create → connect (rekord 201 `0x1`, sesja 4, odpowiedź 212) → sync invoke (`0x8041`, odpowiedź 232)
+  → disconnect (`0x3`, 222); 202 budzi dispatcher (`0xb0`); usunięcie serwera z żywym połączeniem
+  daje `EBUSY`, połączenie z nieistniejącą nazwą `EAGAIN` po limicie, nieaktualny KID `ENOENT`.
+  Async 241 i nazwane otwieranie flag/semaforów wymagają następnej rundy pomiarów.
 - **Najpierw oryginalne usługi (właściciel, 2026-10-20).** Tytuł dostaje usługi od oryginalnego
   SceSysCore i SceShellCore, nie od zamienników, choć start całego łańcucha jest droższy
   (budżety, authinfo, `/user/data`, urządzenia `mbus`, `sbl_srv`, `authmgr`; S22 §6). Otwarte

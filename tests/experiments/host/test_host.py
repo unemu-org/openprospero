@@ -37,10 +37,13 @@ DOUBLES = r'''
 #include <string.h>
 #include <unistd.h>
 #include <orbis/libkernel.h>
+#include <pthread.h>
+#include <time.h>
 
 static int cfg_fd = -1;
+static int write_failed, end_in_file;
 static int low_log_fd = -1, high_log_fd = -1;
-static int entered, ended, synced;
+static int entered, ended, synced, explicitly_incomplete;
 static int next_minimum = 100;
 static int active_log_fd(void)
 {
@@ -91,9 +94,11 @@ ssize_t test_write(int fd, const void *buf, size_t n)
     if (fd != active_log_fd()) abort();
     if (high_log_fd >= 0 && fcntl(low_log_fd, F_GETFD) >= 0) abort();
     if (getenv("TEST_WRITE_FAIL") || (entered && getenv("TEST_WRITE_AFTER_ENTRY_FAIL"))) {
+        write_failed = 1;
         errno = ENOSPC;
         return -1;
     }
+    if (n >= 12 && !memcmp(buf, "<118>run.end", 12)) end_in_file = 1;
     if (getenv("TEST_SHORT_WRITE")) {
         if (!interrupted++) { errno = EINTR; return -1; }
         if (n > 7) n = 7;
@@ -103,7 +108,8 @@ ssize_t test_write(int fd, const void *buf, size_t n)
 int test_fsync(int fd)
 {
     static int interrupted;
-    if (fd != active_log_fd() || (entered && !ended)) abort();
+    if (fd != active_log_fd() || (entered && !end_in_file && !explicitly_incomplete && !write_failed)) abort();
+    if (ended) abort(); /* klog run.end only after fsync and close. */
     if (getenv("TEST_FSYNC_EINTR") && !interrupted++) { errno = EINTR; return -1; }
     synced = 1;
     if (getenv("TEST_FSYNC_FAIL")) { errno = EIO; return -1; }
@@ -129,13 +135,15 @@ unsigned test_sleep(unsigned seconds)
         if (!synced || fcntl(low_log_fd, F_GETFD) >= 0 ||
             (high_log_fd >= 0 && fcntl(high_log_fd, F_GETFD) >= 0)) abort();
     }
+    /* Idle well past a short run budget: a stood-down enforcer must not fire. */
+    if (getenv("TEST_IDLE_PAST_BUDGET")) usleep(600000);
     exit(0);
 }
 int sceKernelDebugOutText(int channel, const char *line, ...)
 {
     if (channel != 0) abort();
     if (strstr(line, "sce.hello ")) entered = 1;
-    if (strstr(line, "run.end ")) ended = 1;
+    if (strstr(line, "<118>run.end ")) ended = 1;
     fputs(line, stdout);
     return 0;
 }
@@ -156,6 +164,20 @@ static int firmware(void *buf)
     return 0;
 }
 static void known(void) { ps4abi_record("probe", "called"); }
+int test_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                        void *(*fn)(void *), void *arg)
+{
+    if (getenv("TEST_NO_THREADS")) return EAGAIN;
+    return pthread_create(thread, attr, fn, arg);
+}
+void test__exit(int status)
+{
+    if (status != 1) abort();
+    fflush(stdout);
+    fputs("<118>TEST run enforcer exit\n", stdout);
+    fflush(stdout);
+    _exit(0);
+}
 int sceKernelDlsym(int handle, const char *name, void **out)
 {
     *out = 0;
@@ -171,6 +193,11 @@ static void probe(void)
     ps4abi_fn f = ps4abi_call("probe", "known");
     if (f) f();
     if (ps4abi_call("missing", "no_such_export")) abort();
+    if (getenv("TEST_INCOMPLETE")) {
+        explicitly_incomplete = 1;
+        ps4abi_host_incomplete("test incomplete teardown");
+        if (!ps4abi_host_flush() && !getenv("TEST_FSYNC_FAIL")) abort();
+    }
 }
 static void longline(void)
 {
@@ -188,6 +215,12 @@ static void longline(void)
     ps4abi_note("one newline\n\n");
     ps4abi_record("after", "separate line");
 }
+static void hang(void)
+{
+    entered = 1;
+    ps4abi_record("hang", "blocked forever");
+    for (;;) usleep(1000);
+}
 static void fdprobe(void)
 {
     int fd;
@@ -198,9 +231,10 @@ static void fdprobe(void)
 }
 void exp_hello601_main(void);
 const struct experiment exp_table[] = {
-    { "hello601", exp_hello601_main }, { "probe", probe },
-    { "longline", longline }, { "fdprobe", fdprobe },
-    { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", probe }
+    { "hello601", exp_hello601_main, 0 }, { "probe", probe, 0 },
+    { "longline", longline, 0 }, { "fdprobe", fdprobe, 0 },
+    { "budgeted", probe, 5000000 }, { "short", probe, 200000 }, { "hang", hang, 200000 },
+    { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", probe, 0 }
 };
 const ps4abi_size exp_count = sizeof exp_table / sizeof exp_table[0];
 '''
@@ -236,7 +270,8 @@ class HostCases:
             obj = cls.out / f"{i}.o"
             redirects = [] if source.name == "doubles.c" else [
                 "-D" + name + "=test_" + name
-                for name in ("open", "read", "write", "close", "sleep", "fcntl", "fsync")]
+                for name in ("open", "read", "write", "close", "sleep", "fcntl", "fsync",
+                             "_exit", "pthread_create")]
             subprocess.run([*cc, *flags, *extra, *redirects, "-c", str(source), "-o", str(obj)],
                            check=True)
             objects.append(str(obj))
@@ -277,6 +312,12 @@ class HostCases:
             if not incomplete_log:
                 self.assertEqual(output.encode(), log.read_bytes())
         return output
+
+    def test_incomplete_experiment_suppresses_end_and_flushes(self):
+        out = self.run_host(b"probe", TEST_INCOMPLETE="1")
+        self.assertIn("run.begin probe", out)
+        self.assertIn("incomplete experiment; run.end suppressed", out)
+        self.assertNotIn("<118>run.end", out)
 
     def test_rejected_configurations(self):
         cases = [(None, "missing"), (b"", "no experiment name"),
@@ -362,23 +403,52 @@ class HostCases:
                 self.assertEqual(sum(" [cut]\n" in line for line in lines), cuts)
                 self.assertIn("run.end longline\n", output)
 
+    def test_run_enforcer_ends_a_blocked_run(self):
+        output = self.run_host(b"hang", incomplete_log=True)
+        self.assertIn("run.begin hang", output)
+        self.assertIn("sce.hang blocked forever", output)
+        self.assertTrue(output.endswith("<118>TEST run enforcer exit\n"))
+        self.assertNotIn("run.end", output)
+
+    def test_budgeted_run_completes_normally(self):
+        output = self.run_host(b"budgeted")
+        self.assertIn("run.end budgeted\n", output)
+        self.assertNotIn("TEST run enforcer exit", output)
+
+    def test_enforcer_stands_down_after_finalized_run(self):
+        output = self.run_host(b"short", TEST_IDLE_PAST_BUDGET="1")
+        self.assertTrue(output.endswith("run.end short\n"))
+        self.assertNotIn("TEST run enforcer exit", output)
+
+    def test_missing_run_enforcer_runs_nothing(self):
+        # Armed before the log is opened: the old log is left untouched.
+        output = self.run_host(b"budgeted", preserve_log=True, TEST_NO_THREADS="1")
+        self.assertIn("run enforcer for budgeted unavailable, nothing run", output)
+        self.assertNotIn("run.begin", output)
+        self.assertNotIn(" on fd ", output)
+
     def test_log_write_error_after_entry(self):
         output = self.run_host(b"hello601", incomplete_log=True, TEST_WRITE_AFTER_ENTRY_FAIL="1")
         self.assertIn("sce.hello mdbg_service", output)
-        self.assertIn("run.end hello601\n", output)
+        # A partial file copy is a partial run: run.end is suppressed.
+        self.assertIn("incomplete experiment; run.end suppressed", output)
+        self.assertNotIn("run.end hello601", output)
         self.assertEqual(output.count("write failed"), 1)
         log = (self.out / "opexp.log").read_text()
         self.assertEqual(log, output[:output.index("<118>sce.hello ")])
 
     def test_log_close_error(self):
         output = self.run_host(b"hello601", incomplete_log=True, TEST_CLOSE_FAIL="1")
-        self.assertIn("run.end hello601\n", output)
-        self.assertTrue(output.splitlines()[-1].startswith("<118>ps4-abi: host: /data/opexp.log close failed"))
+        # The file copy has run.end, but klog gets it only after a clean close.
+        self.assertNotIn("run.end hello601\n", output)
+        lines = output.splitlines()
+        self.assertTrue(lines[-2].startswith("<118>ps4-abi: host: /data/opexp.log close failed"))
+        self.assertEqual(lines[-1], "<118>ps4-abi: host: evidence not finalized; run.end suppressed")
         self.assertNotIn("close failed", (self.out / "opexp.log").read_text())
 
     def test_log_fsync_error(self):
         output = self.run_host(b"hello601", incomplete_log=True, TEST_FSYNC_FAIL="1")
-        self.assertIn("run.end hello601\n", output)
+        self.assertNotIn("run.end hello601\n", output)
         self.assertIn("fsync failed", output)
         self.assertNotIn("fsync failed", (self.out / "opexp.log").read_text())
 

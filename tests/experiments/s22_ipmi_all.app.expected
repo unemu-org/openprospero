@@ -1,0 +1,998 @@
+<118>run.begin s22_ipmi_all
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.s22 subcase.begin s22_ipmi_connect watchdog 15000000us; timeout exits whole process
+<118>sce.s22 firmware rc 0x0 version 0x11008001; host TMPS10054 only
+<118>sce.s22 raw-only IPMI: no loaded Ipmi module, no hook, no public fatal create/cleanup paths; process watchdog owns unbounded calls
+<118>sce.s22 create endpoint OpS22Echo raw-only; object identity {addr_1}; no public library ownership
+<118>sce.s22 kernel.config +0x0 3800000000000000000100000000000000010000000000000000000001000000
+<118>sce.s22 kernel.config +0x20 000000000000000055445522000000000000000000000000
+<118>sce.s22 before raw622 seq 1 tid {tid_1} role client op 0x0 kid -1 result {addr_2} args {addr_3} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_1_le64}{addr_4_le64}{addr_5_le64}
+<118>sce.s22 raw622 seq 1 op 0x0 rax 0 carry 0 errno 0 result 0xa566 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_1_le64}{addr_4_le64}{addr_5_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 dispatcher create rc 0x0
+<118>sce.s22 before raw622 seq 2 tid {tid_2} role dispatcher op 0x201 kid 42342 result {addr_6} args {addr_7} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 create endpoint OpS22Echo raw-only; object identity {addr_10}; no public library ownership
+<118>sce.s22 kernel.config +0x0 5001000000000000010000000000000000010000000000000001000000000000
+<118>sce.s22 kernel.config +0x20 0100000000000000000100000000000000010000000000000100000000000000
+<118>sce.s22 kernel.config +0x40 4000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x60 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x80 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0xa0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0xc0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0xe0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x100 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x120 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x140 00000000000000005522552200000000
+<118>sce.s22 before raw622 seq 3 tid {tid_1} role client op 0x2 kid -1 result {addr_2} args {addr_3} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_10_le64}{addr_4_le64}{addr_5_le64}
+<118>sce.s22 raw622 seq 3 op 0x2 rax 0 carry 0 errno 0 result 0x257e guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_10_le64}{addr_4_le64}{addr_5_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 4 tid {tid_1} role client op 0x400 kid 9598 result {addr_11} args {addr_12} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 00000000000000000000000000000000{addr_13_le64}{addr_14_le64}
+<118>sce.s22 raw622 seq 2 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x0 5401000000000000010000007e2500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {pid_le32}00000000010000000000000000010000000000000001000000000000
+<118>sce.s22 201.payload.capacity1024 +0x20 0100000000000000000100000000000000010000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x40 0100000000000000400000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x60 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x80 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0xa0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0xc0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0xe0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x100 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x120 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x140 0000000000000000000000000000000000000000a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x1 dispatchKid 9598 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 5 tid {tid_2} role dispatcher op 0x4 kid -1 result {addr_6} args {addr_15} size 16 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_16_le64}{addr_17_le64}
+<118>sce.s22 raw622 seq 5 op 0x4 rax 0 carry 0 errno 0 result 0x4562 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_16_le64}{addr_17_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 6 tid {tid_2} role dispatcher op 0x212 kid 9598 result {addr_6} args {addr_18} size 4 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 00000000
+<118>sce.s22 raw622 seq 6 op 0x212 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 00000000
+<118>sce.s22 raw622 seq 4 op 0x400 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 7 tid {tid_2} role dispatcher op 0x201 kid 42342 result {addr_6} args {addr_7} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.after +0x0 00000000000000000000000000000000{addr_13_le64}{addr_14_le64}
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 connect handshake 0 timeout_remaining {timeout_remaining}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 8 tid {tid_1} role client op 0x302 kid 17762 result {addr_19} args {addr_12} size 8 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_13_le64}
+<118>sce.s22 raw622 seq 8 op 0x302 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_13_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 9 tid {tid_1} role client op 0x465 kid 17762 result {addr_19} args {addr_12} size 8 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_20_le64}
+<118>sce.s22 raw622 seq 9 op 0x465 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_20_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 peer pid {pid} server identity {addr_1} local server object {addr_1}; same-image only
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 10 tid {tid_1} role client op 0x310 kid 9598 result {addr_21} args {addr_22} size 8 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_23_le64}
+<118>sce.s22 raw622 seq 7 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x0 0800000000000000030000007e2500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {addr_16_le64}a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x120 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x140 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x3 dispatchKid 9598 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 11 tid {tid_2} role dispatcher op 0x222 kid 9598 result {addr_6} args {addr_24} size 4 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 00000000
+<118>sce.s22 raw622 seq 11 op 0x222 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 00000000
+<118>sce.s22 output guards 1
+<118>sce.s22 raw622 seq 10 op 0x310 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_23_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 12 tid {tid_2} role dispatcher op 0x201 kid 42342 result {addr_6} args {addr_7} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 disconnect remaining 0
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 13 tid {tid_1} role client op 0x202 kid 42342 result {addr_21} args {addr_25} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 010000000000000000000000000000000000000000000000
+<118>sce.s22 raw622 seq 12 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 13 op 0x202 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 args.after +0x0 010000000000000000000000000000000000000000000000
+<118>sce.s22 201.control.capacity256 +0x0 0000000000000000b0000000ffffffff0000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 before bounded join thread {addr_26} absolute {deadline}
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x120 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x140 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0xb0 dispatchKid -1 object 0x0; no received pointer dereferenced
+<118>sce.s22 bounded join rc 0x0
+<118>sce.s22 raw lifecycle connects 1 disconnects 1 sync 0 async 0 receives 3 KIDs client 9598 session 17762 server 42342
+<118>sce.s22 before raw622 seq 14 tid {tid_1} role client op 0x5 kid 17762 result {addr_27} args 0x0000000000000000 size 0 cookie 0xdeadbadecafebeaf
+<118>sce.s22 raw622 seq 14 op 0x5 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 15 tid {tid_1} role client op 0x3 kid 9598 result {addr_27} args 0x0000000000000000 size 0 cookie 0xdeadbadecafebeaf
+<118>sce.s22 raw622 seq 15 op 0x3 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 16 tid {tid_1} role client op 0x1 kid 42342 result {addr_27} args 0x0000000000000000 size 0 cookie 0xdeadbadecafebeaf
+<118>sce.s22 raw622 seq 16 op 0x1 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 before bounded join thread {addr_28} absolute {deadline}
+<118>sce.s22 bounded join rc 0x0
+<118>sce.s22 before bounded join thread {addr_29} absolute {deadline}
+<118>sce.s22 bounded join rc 0x0
+<118>sce.s22 subcase.end s22_ipmi_connect complete 1; worker joined
+<118>sce.s22 subcase.begin s22_ipmi_sync watchdog 15000000us; timeout exits whole process
+<118>sce.s22 firmware rc 0x0 version 0x11008001; host TMPS10054 only
+<118>sce.s22 raw-only IPMI: no loaded Ipmi module, no hook, no public fatal create/cleanup paths; process watchdog owns unbounded calls
+<118>sce.s22 create endpoint OpS22Echo raw-only; object identity {addr_1}; no public library ownership
+<118>sce.s22 kernel.config +0x0 3800000000000000000100000000000000010000000000000000000001000000
+<118>sce.s22 kernel.config +0x20 000000000000000055445522000000000000000000000000
+<118>sce.s22 before raw622 seq 17 tid {tid_3} role client op 0x0 kid -1 result {addr_30} args {addr_31} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_1_le64}{addr_4_le64}{addr_32_le64}
+<118>sce.s22 raw622 seq 17 op 0x0 rax 0 carry 0 errno 0 result 0xc566 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_1_le64}{addr_4_le64}{addr_32_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 dispatcher create rc 0x0
+<118>sce.s22 create endpoint OpS22Echo raw-only; object identity {addr_10}; no public library ownership
+<118>sce.s22 before raw622 seq 18 tid {tid_4} role dispatcher op 0x201 kid 50534 result {addr_33} args {addr_34} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 kernel.config +0x0 5001000000000000010000000000000000010000000000000001000000000000
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 kernel.config +0x20 0100000000000000000100000000000000010000000000000100000000000000
+<118>sce.s22 kernel.config +0x40 4000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x60 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x80 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0xa0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0xc0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0xe0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x100 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x120 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x140 00000000000000005522552200000000
+<118>sce.s22 before raw622 seq 19 tid {tid_3} role client op 0x2 kid -1 result {addr_30} args {addr_31} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_10_le64}{addr_4_le64}{addr_32_le64}
+<118>sce.s22 raw622 seq 19 op 0x2 rax 0 carry 0 errno 0 result 0x457f guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_10_le64}{addr_4_le64}{addr_32_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 20 tid {tid_3} role client op 0x400 kid 17791 result {addr_35} args {addr_36} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 00000000000000000000000000000000{addr_37_le64}{addr_38_le64}
+<118>sce.s22 raw622 seq 18 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x0 5401000000000000010000007f4500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {pid_le32}00000000010000000000000000010000000000000001000000000000
+<118>sce.s22 201.payload.capacity1024 +0x20 0100000000000000000100000000000000010000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x40 0100000000000000400000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x60 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x80 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0xa0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0xc0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0xe0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x100 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x120 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x140 0000000000000000000000000000000000000000a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x1 dispatchKid 17791 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 21 tid {tid_4} role dispatcher op 0x4 kid -1 result {addr_33} args {addr_39} size 16 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_16_le64}{addr_40_le64}
+<118>sce.s22 raw622 seq 21 op 0x4 rax 0 carry 0 errno 0 result 0x457d guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_16_le64}{addr_40_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 22 tid {tid_4} role dispatcher op 0x212 kid 17791 result {addr_33} args {addr_41} size 4 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 00000000
+<118>sce.s22 raw622 seq 22 op 0x212 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 20 op 0x400 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 00000000
+<118>sce.s22 output guards 1
+<118>sce.s22 args.after +0x0 00000000000000000000000000000000{addr_37_le64}{addr_38_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 connect handshake 0 timeout_remaining {timeout_remaining}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 23 tid {tid_4} role dispatcher op 0x201 kid 50534 result {addr_33} args {addr_34} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 before raw622 seq 24 tid {tid_3} role client op 0x302 kid 17789 result {addr_42} args {addr_36} size 8 cookie 0xdeadbadecafebeaf
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x8041 dispatchKid 17789 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 39 tid {tid_4} role dispatcher op 0x232 kid 17789 result {addr_43} args {addr_44} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 5522000001000000{addr_45_le64}0100000000000000
+<118>sce.s22 raw622 seq 38 op 0x320 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 39 op 0x232 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 5522000001000000{addr_45_le64}0100000000000000
+<118>sce.s22 args.after +0x0 01005522010000000100000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 args.after +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 reply descriptor 0 actual 17 capacity 17
+<118>sce.s22 fixture.reply +0x0 c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4
+<118>sce.s22 before raw622 seq 40 tid {tid_4} role dispatcher op 0x201 kid 50534 result {addr_33} args {addr_34} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 reply transport result 0x0 server_result 0x2255 guards 1 match 1
+<118>sce.s22 output guards 1
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 matrix count 2 length 0; controlled response fixture, not decoded echo
+<118>sce.s22 before raw622 seq 41 tid {tid_3} role client op 0x320 kid 17791 result {addr_49} args {addr_50} size 48 cookie 0x22550001
+<118>sce.s22 args.before +0x0 01005522020000000200000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 args.before +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 raw622 seq 40 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x0 2800000000000000418000007d4500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {addr_16_le64}{pid_le32}0100552202000000020000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x20 0000000000000000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x120 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x140 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x8041 dispatchKid 17789 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 42 tid {tid_4} role dispatcher op 0x232 kid 17789 result {addr_43} args {addr_44} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 5522000002000000{addr_45_le64}0100000000000000
+<118>sce.s22 raw622 seq 41 op 0x320 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 42 op 0x232 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 5522000002000000{addr_45_le64}0100000000000000
+<118>sce.s22 args.after +0x0 01005522020000000200000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 args.after +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 reply descriptor 0 actual 0 capacity 0
+<118>sce.s22 reply descriptor 1 actual 0 capacity 0
+<118>sce.s22 before raw622 seq 43 tid {tid_4} role dispatcher op 0x201 kid 50534 result {addr_33} args {addr_34} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 reply transport result 0x0 server_result 0x2255 guards 1 match 1
+<118>sce.s22 output guards 1
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 matrix count 2 length 1; controlled response fixture, not decoded echo
+<118>sce.s22 before raw622 seq 44 tid {tid_3} role client op 0x320 kid 17791 result {addr_49} args {addr_50} size 48 cookie 0x22550001
+<118>sce.s22 args.before +0x0 01005522020000000200000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 args.before +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 raw622 seq 43 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x0 2c00000000000000418000007d4500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {addr_16_le64}{pid_le32}0100552202000000020000000100000001010000
+<118>sce.s22 201.payload.capacity1024 +0x20 00200100000001000000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x120 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x140 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x8041 dispatchKid 17789 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 45 tid {tid_4} role dispatcher op 0x232 kid 17789 result {addr_43} args {addr_44} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 5522000002000000{addr_45_le64}0100000000000000
+<118>sce.s22 raw622 seq 44 op 0x320 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 45 op 0x232 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 01005522020000000200000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 args.after +0x0 5522000002000000{addr_45_le64}0100000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 args.after +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 reply descriptor 0 actual 1 capacity 1
+<118>sce.s22 fixture.reply +0x0 c1
+<118>sce.s22 before raw622 seq 46 tid {tid_4} role dispatcher op 0x201 kid 50534 result {addr_33} args {addr_34} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 reply descriptor 1 actual 1 capacity 1
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 fixture.reply +0x0 c8
+<118>sce.s22 reply transport result 0x0 server_result 0x2255 guards 1 match 1
+<118>sce.s22 output guards 1
+<118>sce.s22 matrix count 2 length 15; controlled response fixture, not decoded echo
+<118>sce.s22 before raw622 seq 47 tid {tid_3} role client op 0x320 kid 17791 result {addr_49} args {addr_50} size 48 cookie 0x22550001
+<118>sce.s22 args.before +0x0 01005522020000000200000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 args.before +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 raw622 seq 46 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x0 6400000000000000418000007d4500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {addr_16_le64}{pid_le32}0100552202000000020000000f00000002030405
+<118>sce.s22 201.payload.capacity1024 +0x20 060708090a0b0c0d0e0f100f0000002122232425262728292a2b2c2d2e2f0f00
+<118>sce.s22 201.payload.capacity1024 +0x40 00000f000000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x120 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x140 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x8041 dispatchKid 17789 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 48 tid {tid_4} role dispatcher op 0x232 kid 17789 result {addr_43} args {addr_44} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 5522000002000000{addr_45_le64}0100000000000000
+<118>sce.s22 raw622 seq 47 op 0x320 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 48 op 0x232 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 01005522020000000200000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 args.after +0x0 5522000002000000{addr_45_le64}0100000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 args.after +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 reply descriptor 0 actual 15 capacity 15
+<118>sce.s22 fixture.reply +0x0 c2c3c4c5c6c7c8c9cacbcccdcecfd0
+<118>sce.s22 before raw622 seq 49 tid {tid_4} role dispatcher op 0x201 kid 50534 result {addr_33} args {addr_34} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 reply descriptor 1 actual 15 capacity 15
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 fixture.reply +0x0 c9cacbcccdcecfd0d1d2d3d4d5d6d7
+<118>sce.s22 reply transport result 0x0 server_result 0x2255 guards 1 match 1
+<118>sce.s22 output guards 1
+<118>sce.s22 matrix count 2 length 16; controlled response fixture, not decoded echo
+<118>sce.s22 before raw622 seq 50 tid {tid_3} role client op 0x320 kid 17791 result {addr_49} args {addr_50} size 48 cookie 0x22550001
+<118>sce.s22 args.before +0x0 01005522020000000200000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 args.before +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 raw622 seq 49 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x0 6800000000000000418000007d4500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {addr_16_le64}{pid_le32}0100552202000000020000001000000003040506
+<118>sce.s22 201.payload.capacity1024 +0x20 0708090a0b0c0d0e0f1011121000000022232425262728292a2b2c2d2e2f3031
+<118>sce.s22 201.payload.capacity1024 +0x40 1000000010000000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x120 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x140 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x8041 dispatchKid 17789 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 51 tid {tid_4} role dispatcher op 0x232 kid 17789 result {addr_43} args {addr_44} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 5522000002000000{addr_45_le64}0100000000000000
+<118>sce.s22 raw622 seq 50 op 0x320 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 51 op 0x232 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 5522000002000000{addr_45_le64}0100000000000000
+<118>sce.s22 args.after +0x0 01005522020000000200000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 args.after +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 reply descriptor 0 actual 16 capacity 16
+<118>sce.s22 before raw622 seq 52 tid {tid_4} role dispatcher op 0x201 kid 50534 result {addr_33} args {addr_34} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 fixture.reply +0x0 c3c4c5c6c7c8c9cacbcccdcecfd0d1d2
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 reply descriptor 1 actual 16 capacity 16
+<118>sce.s22 fixture.reply +0x0 cacbcccdcecfd0d1d2d3d4d5d6d7d8d9
+<118>sce.s22 reply transport result 0x0 server_result 0x2255 guards 1 match 1
+<118>sce.s22 output guards 1
+<118>sce.s22 matrix count 2 length 17; controlled response fixture, not decoded echo
+<118>sce.s22 before raw622 seq 53 tid {tid_3} role client op 0x320 kid 17791 result {addr_49} args {addr_50} size 48 cookie 0x22550001
+<118>sce.s22 args.before +0x0 01005522020000000200000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 args.before +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 raw622 seq 52 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x0 6c00000000000000418000007d4500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {addr_16_le64}{pid_le32}0100552202000000020000001100000004050607
+<118>sce.s22 201.payload.capacity1024 +0x20 08090a0b0c0d0e0f101112131411000000232425262728292a2b2c2d2e2f3031
+<118>sce.s22 201.payload.capacity1024 +0x40 32331100000011000000a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x120 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x140 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x8041 dispatchKid 17789 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 54 tid {tid_4} role dispatcher op 0x232 kid 17789 result {addr_43} args {addr_44} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 5522000002000000{addr_45_le64}0100000000000000
+<118>sce.s22 raw622 seq 54 op 0x232 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 53 op 0x320 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 01005522020000000200000000000000{addr_46_le64}{addr_47_le64}
+<118>sce.s22 args.after +0x0 5522000002000000{addr_45_le64}0100000000000000
+<118>sce.s22 args.after +0x20 {addr_48_le64}0100000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 reply descriptor 0 actual 17 capacity 17
+<118>sce.s22 fixture.reply +0x0 c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4
+<118>sce.s22 before raw622 seq 55 tid {tid_4} role dispatcher op 0x201 kid 50534 result {addr_33} args {addr_34} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 reply descriptor 1 actual 17 capacity 17
+<118>sce.s22 fixture.reply +0x0 cbcccdcecfd0d1d2d3d4d5d6d7d8d9dadb
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 reply transport result 0x0 server_result 0x2255 guards 1 match 1
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 56 tid {tid_3} role client op 0x310 kid 17791 result {addr_51} args {addr_52} size 8 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_53_le64}
+<118>sce.s22 raw622 seq 55 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x0 0800000000000000030000007f4500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {addr_16_le64}a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x120 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x140 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x3 dispatchKid 17791 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 57 tid {tid_4} role dispatcher op 0x222 kid 17791 result {addr_33} args {addr_54} size 4 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 00000000
+<118>sce.s22 raw622 seq 57 op 0x222 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 56 op 0x310 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 00000000
+<118>sce.s22 args.after +0x0 {addr_53_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 disconnect remaining 0
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 58 tid {tid_4} role dispatcher op 0x201 kid 50534 result {addr_33} args {addr_34} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 before raw622 seq 59 tid {tid_3} role client op 0x202 kid 50534 result {addr_51} args {addr_55} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 args.before +0x0 010000000000000000000000000000000000000000000000
+<118>sce.s22 raw622 seq 58 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 59 op 0x202 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 args.after +0x0 010000000000000000000000000000000000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 before bounded join thread {addr_56} absolute {deadline}
+<118>sce.s22 201.control.capacity256 +0x0 0000000000000000b0000000ffffffff0000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x120 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x140 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0xb0 dispatchKid -1 object 0x0; no received pointer dereferenced
+<118>sce.s22 bounded join rc 0x0
+<118>sce.s22 raw lifecycle connects 1 disconnects 1 sync 10 async 0 receives 13 KIDs client 17791 session 17789 server 50534
+<118>sce.s22 before raw622 seq 60 tid {tid_3} role client op 0x5 kid 17789 result {addr_57} args 0x0000000000000000 size 0 cookie 0xdeadbadecafebeaf
+<118>sce.s22 raw622 seq 60 op 0x5 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 61 tid {tid_3} role client op 0x3 kid 17791 result {addr_57} args 0x0000000000000000 size 0 cookie 0xdeadbadecafebeaf
+<118>sce.s22 raw622 seq 61 op 0x3 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 62 tid {tid_3} role client op 0x1 kid 50534 result {addr_57} args 0x0000000000000000 size 0 cookie 0xdeadbadecafebeaf
+<118>sce.s22 raw622 seq 62 op 0x1 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 before bounded join thread {addr_58} absolute {deadline}
+<118>sce.s22 bounded join rc 0x0
+<118>sce.s22 before bounded join thread {addr_59} absolute {deadline}
+<118>sce.s22 bounded join rc 0x0
+<118>sce.s22 subcase.end s22_ipmi_sync complete 1; worker joined
+<118>sce.s22 subcase.begin s22_ipmi_async watchdog 15000000us; timeout exits whole process
+<118>sce.s22 firmware rc 0x0 version 0x11008001; host TMPS10054 only
+<118>sce.s22 raw-only IPMI: no loaded Ipmi module, no hook, no public fatal create/cleanup paths; process watchdog owns unbounded calls
+<118>sce.s22 create endpoint OpS22Echo raw-only; object identity {addr_1}; no public library ownership
+<118>sce.s22 kernel.config +0x0 3800000000000000000100000000000000010000000000000000000001000000
+<118>sce.s22 kernel.config +0x20 000000000000000055445522000000000000000000000000
+<118>sce.s22 before raw622 seq 63 tid {tid_5} role client op 0x0 kid -1 result {addr_2} args {addr_3} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_1_le64}{addr_4_le64}{addr_5_le64}
+<118>sce.s22 raw622 seq 63 op 0x0 rax 0 carry 0 errno 0 result 0xe566 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_1_le64}{addr_4_le64}{addr_5_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 dispatcher create rc 0x0
+<118>sce.s22 create endpoint OpS22Echo raw-only; object identity {addr_10}; no public library ownership
+<118>sce.s22 before raw622 seq 64 tid {tid_6} role dispatcher op 0x201 kid 58726 result {addr_60} args {addr_61} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 kernel.config +0x0 5001000000000000010000000000000000010000000000000001000000000000
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 kernel.config +0x20 0100000000000000000100000000000000010000000000000100000000000000
+<118>sce.s22 kernel.config +0x40 4000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x60 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x80 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0xa0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0xc0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0xe0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x100 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x120 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 kernel.config +0x140 00000000000000005522552200000000
+<118>sce.s22 before raw622 seq 65 tid {tid_5} role client op 0x2 kid -1 result {addr_2} args {addr_3} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_10_le64}{addr_4_le64}{addr_5_le64}
+<118>sce.s22 raw622 seq 65 op 0x2 rax 0 carry 0 errno 0 result 0x657e guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_10_le64}{addr_4_le64}{addr_5_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 66 tid {tid_5} role client op 0x400 kid 25982 result {addr_11} args {addr_12} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 00000000000000000000000000000000{addr_13_le64}{addr_14_le64}
+<118>sce.s22 raw622 seq 64 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x0 5401000000000000010000007e6500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {pid_le32}00000000010000000000000000010000000000000001000000000000
+<118>sce.s22 201.payload.capacity1024 +0x20 0100000000000000000100000000000000010000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x40 0100000000000000400000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x60 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x80 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0xa0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0xc0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0xe0 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x100 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x120 0000000000000000000000000000000000000000000000000000000000000000
+<118>sce.s22 201.payload.capacity1024 +0x140 0000000000000000000000000000000000000000a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0x1 dispatchKid 25982 object 0x0; no received pointer dereferenced
+<118>sce.s22 before raw622 seq 67 tid {tid_6} role dispatcher op 0x4 kid -1 result {addr_60} args {addr_62} size 16 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_16_le64}{addr_63_le64}
+<118>sce.s22 raw622 seq 67 op 0x4 rax 0 carry 0 errno 0 result 0x8562 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_16_le64}{addr_63_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 68 tid {tid_6} role dispatcher op 0x212 kid 25982 result {addr_60} args {addr_64} size 4 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 00000000
+<118>sce.s22 raw622 seq 66 op 0x400 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 68 op 0x212 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 00000000
+<118>sce.s22 args.after +0x0 00000000000000000000000000000000{addr_13_le64}{addr_14_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 connect handshake 0 timeout_remaining {timeout_remaining}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 69 tid {tid_6} role dispatcher op 0x201 kid 58726 result {addr_60} args {addr_61} size 32 cookie 0xdeadbadecafebeaf
+<118>sce.s22 before raw622 seq 70 tid {tid_5} role client op 0x302 kid 34146 result {addr_19} args {addr_12} size 8 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 args.before +0x0 {addr_13_le64}
+<118>sce.s22 raw622 seq 70 op 0x302 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_13_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 71 tid {tid_5} role client op 0x465 kid 34146 result {addr_19} args {addr_12} size 8 cookie 0xdeadbadecafebeaf
+<118>sce.s22 args.before +0x0 {addr_20_le64}
+<118>sce.s22 raw622 seq 71 op 0x465 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 args.after +0x0 {addr_20_le64}
+<118>sce.s22 output guards 1
+<118>sce.s22 peer pid {pid} server identity {addr_1} local server object {addr_1}; same-image only
+<118>sce.s22 output guards 1
+<118>sce.s22 matrix count 1 length 0; controlled response fixture, not decoded echo
+<118>sce.s22 before raw622 seq 72 tid {tid_5} role client op 0x241 kid 25982 result {addr_65} args {addr_66} size 48 cookie 0x22550002
+<118>sce.s22 args.before +0x0 020055220000000000000000000000000100000000000000{addr_67_le64}
+<118>sce.s22 args.before +0x20 {addr_68_le64}0100000000000000
+<118>sce.s22 raw622 seq 72 op 0x241 rax 22 carry 1 errno 22 result 0xffffffff guards 1 us {us}
+<118>sce.s22 args.after +0x0 020055220000000000000000000000000100000000000000{addr_67_le64}
+<118>sce.s22 args.after +0x20 {addr_68_le64}0100000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 INCOMPLETE unexpected raw622 failure; abort remaining subcases
+<118>sce.s22 before raw622 seq 73 tid {tid_5} role client op 0x520 kid 25982 result {addr_21} args 0x0000000000000000 size 0 cookie 0xdeadbadecafebeaf
+<118>sce.s22 raw622 seq 73 op 0x520 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 raw622 seq 69 op 0x201 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 args.after +0x0 {addr_8_le64}0004000000000000{addr_9_le64}0000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 74 tid {tid_5} role client op 0x202 kid 58726 result {addr_21} args {addr_25} size 24 cookie 0xdeadbadecafebeaf
+<118>sce.s22 201.control.capacity256 +0x0 0800000000000000a0000000628500000000000000000000a5a5a5a5a5a5a5a5
+<118>sce.s22 args.before +0x0 010000000000000000000000000000000000000000000000
+<118>sce.s22 raw622 seq 74 op 0x202 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 201.control.capacity256 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 args.after +0x0 010000000000000000000000000000000000000000000000
+<118>sce.s22 output guards 1
+<118>sce.s22 201.control.capacity256 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 before bounded join thread {addr_29} absolute {deadline}
+<118>sce.s22 201.control.capacity256 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.control.capacity256 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x0 {addr_16_le64}a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x20 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x40 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x60 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x80 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xa0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xc0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0xe0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x100 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x120 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x140 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x160 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x180 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x1e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x200 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x220 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x240 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x260 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x280 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x2e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x300 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x320 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x340 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x360 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x380 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3a0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3c0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201.payload.capacity1024 +0x3e0 a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+<118>sce.s22 201 kind 0xa0 dispatchKid 34146 object 0x0; no received pointer dereferenced
+<118>sce.s22 INCOMPLETE unexpected 201 kind; no callback or pointer guessed; abort remaining subcases
+<118>sce.s22 bounded join rc 0x0
+<118>sce.s22 raw lifecycle connects 1 disconnects 0 sync 0 async 0 receives 2 KIDs client 25982 session 34146 server 58726
+<118>sce.s22 before raw622 seq 75 tid {tid_5} role client op 0x5 kid 34146 result {addr_27} args 0x0000000000000000 size 0 cookie 0xdeadbadecafebeaf
+<118>sce.s22 raw622 seq 75 op 0x5 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 76 tid {tid_5} role client op 0x3 kid 25982 result {addr_27} args 0x0000000000000000 size 0 cookie 0xdeadbadecafebeaf
+<118>sce.s22 raw622 seq 76 op 0x3 rax 0 carry 0 errno 0 result 0x0 guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 before raw622 seq 77 tid {tid_5} role client op 0x1 kid 58726 result {addr_27} args 0x0000000000000000 size 0 cookie 0xdeadbadecafebeaf
+<118>sce.s22 raw622 seq 77 op 0x1 rax 16 carry 1 errno 16 result 0xffffffff guards 1 us {us}
+<118>sce.s22 output guards 1
+<118>sce.s22 teardown: s22_ipmi_async stuck in raw622 1 destroy-server; dispatcher finished; raw object destroy failed; process exit owns teardown; process exit after 100000us grace; no run.end
+# No run.end: async 241 EINVAL, unexpected 201 kind 0xa0, then destroy-server EBUSY; planned watchdog teardown _exit ended in SIGSYS.

@@ -3,8 +3,8 @@
 Implementacja `op-5ry.55`, według [projektu S54](../../../docs/research/s54-experiment-host.md).
 Zwykła aplikacja gry linkuje niezmienione `tests/experiments/*.c`. Każdy plik dostaje osobne
 `-Dps4abi_main=exp_<nazwa>_main`; CMake generuje posortowaną tabelę `exp_table.c` w katalogu
-konfiguracji. Obecnie 26 plików `tests/experiments/*.c` definiuje `ps4abi_main`; tabela zawiera
-te 26 eksperymentów. Nowy plik `.c` trafi do niej po przebudowie.
+konfiguracji. Tabela wynika z plików `tests/experiments/*.c` definiujących `ps4abi_main`;
+nowy plik `.c` trafi do niej po przebudowie.
 Jedyną funkcją eksperymentu o zewnętrznej widoczności może być `ps4abi_main`; pomocnicze muszą
 być `static`. Ścieżka `ps4-abi run` i jej źródła pozostają bez zmian.
 
@@ -91,14 +91,30 @@ wejściem do eksperymentu, eksperyment nie zostanie wywołany. Awaria nośnika p
 może pozostawić wyłącznie zapis w logu konsoli.
 
 Wybrany przebieg ma `run.begin`, notatkę o `sceKernelDebugOutText`, stempel buildu i firmware,
-linie eksperymentu oraz `run.end`, jeśli funkcja wróci. Notatka o `sceKernelDebugOutText` podaje
+linie eksperymentu oraz `run.end`, jeśli funkcja wróci bez jawnego oznaczenia niepełnego przebiegu
+i bez błędu zapisu logu (częściowa kopia pliku to przebieg niepełny, bez `run.end`).
+Źródło może zadeklarować komentarzem `exp-host budget-us N` łączny budżet przebiegu; CMake wpisuje
+go do tablicy eksperymentów. Znacznik musi być
+dokładnie jeden i mieć postać ` * exp-host budget-us N` z dodatnim N; inaczej konfiguracja CMake
+kończy się błędem, a zmiana znacznika ponownie generuje tablicę. Zaraz po przyjęciu cfg, przed
+otwarciem logu i przed rozwiązywaniem symboli, host uruchamia jeden wątek bez I/O (linkowane
+`pthread_create`, `clock_gettime`, `usleep`, `_exit`), który po N µs wywołuje `_exit(1)`. Obejmuje
+każdy zapis, join, checkpoint, `run.end`, `fsync` i `close`. Wycofuje się dopiero po
+sfinalizowaniu dowodów; potem tytuł czeka jak dotąd na zamknięcie przyciskiem PS, więc udany
+przebieg nie kończy się `_exit` z SIGSYS. Gdy wątku nie da się uruchomić, eksperyment nie startuje,
+a log nie jest otwierany. Eksperymenty bez znacznika działają jak dotąd.
+S22 ma dodatkowo wewnętrzny watchdog głównego wątku: po przekroczeniu limitu zapisuje operację w buforze,
+a osobny wątek próbuje zapisać log bez fsync. Po 100 000 µs watchdog kończy proces
+przez `_exit` niezależnie od postępu zapisu, bez `run.end` i bez sprzątania biblioteki. Podprzypadki
+kompozytów mają osobne granice i checkpoint logu; parser cfg nadal przyjmuje jedną nazwę. Notatka o `sceKernelDebugOutText` podaje
 adres używanego symbolu linkowanego z libkernel. Symbole żądane przez `ps4abi_resolve` i
 `ps4abi_call` oraz funkcja odczytująca firmware są rozwiązywane po nazwie przez
 `sceKernelGetModuleList` i `sceKernelDlsym` na rzeczywistych uchwytach modułów. Nierozwiązana
 funkcja nie dostaje `run.call`. Formatowanie zapewnia oryginalny `ps4abi_text.c`.
 
-Po `run.end` i końcowej notatce host wykonuje `fsync` logu (ponawia EINTR), sprawdza wynik
-`close` i zgłasza błędy obu operacji wyłącznie w logu konsoli. Tak samo finalizuje plik po błędzie
+Po końcowej notatce host dopisuje `run.end` tylko do pliku, wykonuje `fsync` logu (ponawia EINTR)
+i sprawdza `close`; błędy obu operacji zgłasza wyłącznie w logu konsoli. Do klog `run.end` trafia
+dopiero, gdy zapis, `fsync` i `close` się powiodły; każdy błąd oznacza brak `run.end`. Tak samo finalizuje plik po błędzie
 zapisu sprzed wejścia do eksperymentu. Po przebiegu lub odrzuceniu konfiguracji czeka w `sleep(1)` na zamknięcie tytułu
 przyciskiem PS. To świadome uaktualnienie założenia S54 o `return` z `main`: aktualny
 `scripts/orbis-new.sh` zestawu opisuje SIGSYS w `_exit` i błąd CE-34878-0 po takim powrocie.
@@ -198,8 +214,16 @@ zainstalowany PKG po odrzuceniu konfiguracji.
 
 ## Sprawdzenie lokalne bez konsoli
 
+Eksperymenty S22 (`op-5ry.58`): [cfg, kolejność i interpretacja](../s22_ipmi.README.md).
+Rodzina `s22_ipmi*` mierzy 622 i wyłącznie odczyt `GetAppStatus` w SceLncService;
+`s22_evf*` / `s22_sema*` mierzą własne flagi i semafory. Osobne pliki `.c` są
+automatycznie rejestrowane przez istniejący glob CMake; nie zmieniają formatu cfg.
+Próby błędów mają własne cfg i są uruchamiane na końcu; przed ryzykownym wywołaniem
+zostaje linia w logu, także gdy proces zginie zamiast zwrócić errno.
+
 ```bash
 python3 tests/experiments/host/test_host.py
+python3 tests/experiments/host/test_s22.py
 ```
 
 Test kompiluje rzeczywisty kod hosta, formatter, NID i `hello601` z lokalnymi atrapami libkernel
@@ -211,3 +235,7 @@ po `EINVAL` we wszystkich próbach. Oba warianty sprawdzają też błędy odczyt
 (także po wejściu do eksperymentu), fsync i close (w tym EINTR i krótki zapis). Niczego nie
 łączy z siecią, nie wykonuje surowych syscalli eksperymentów. Wymaga Pythona 3.8+ i clang; na Apple
 Silicon kompiluje test x86_64 i używa Rosetty, tak jak narzędzia SDK zestawu.
+
+Test `test_s22.py` używa wyłącznie lokalnych atrap 622, publicznych EVF/sema i wątków.
+Sprawdza kompozyty, unikalność tagów, canary, błędy rejestracji i join, zachowanie EINTR
+po EAGAIN oraz wyjście watchdoga po zablokowaniu 201/320. Nie wykonuje syscalli PS4.

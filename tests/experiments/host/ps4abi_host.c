@@ -10,7 +10,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <orbis/libkernel.h>
+#include <pthread.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PS4ABI_LINE 1024
@@ -18,7 +20,14 @@
 #define LOG_PATH "/data/opexp.log"
 
 static int log_fd = -1;
-static int log_failed;
+static _Atomic int log_failed;
+static _Atomic int run_incomplete;
+
+void ps4abi_host_incomplete(const char *reason)
+{
+    (void)reason;
+    run_incomplete = 1;
+}
 
 /* The shared formatter may fill the buffer before appending its newline.
  * Reserve the terminator and mark that case; collapse trailing newlines too.
@@ -37,14 +46,12 @@ static void finish_line(char *line)
     line[length] = 0;
 }
 
-static void write_line(char *line)
+/* File copy only; returns 0 if the line did not fully reach the file. */
+static int file_line(const char *line)
 {
-    size_t at = 0, length;
-    finish_line(line);
-    length = strlen(line);
-    sceKernelDebugOutText(0, line);
+    size_t at = 0, length = strlen(line);
     if (log_fd < 0 || log_failed) {
-        return;
+        return 0;
     }
     /* Normally one unbuffered write. Finish a short write and retry EINTR so
      * the file contains the same bytes as the console, including the newline.
@@ -58,15 +65,25 @@ static void write_line(char *line)
             char error[PS4ABI_LINE];
             int saved_errno = n < 0 ? errno : EIO;
             log_failed = 1;
+            /* A partial file copy is a partial run: never print run.end. */
+            run_incomplete = 1;
             ps4abi_line(error, sizeof error, PS4ABI_NOTE_PREFIX,
                         "host: %s write failed (errno %d); file copy incomplete",
                         LOG_PATH, saved_errno);
             finish_line(error);
             sceKernelDebugOutText(0, error);
-            return;
+            return 0;
         }
         at += (size_t)n;
     }
+    return 1;
+}
+
+static void write_line(char *line)
+{
+    finish_line(line);
+    sceKernelDebugOutText(0, line);
+    (void)file_line(line);
 }
 
 static void say(const char *prefix, const char *fmt, ...)
@@ -99,6 +116,23 @@ void ps4abi_note(const char *fmt, ...)
     ps4abi_vline(line, sizeof line, PS4ABI_NOTE_PREFIX, fmt, ap);
     __builtin_va_end(ap);
     write_line(line);
+}
+
+/* Normal completed-subcase checkpoint only; fsync itself can block.
+ * Fatal/watchdog paths must never call this or wait for evidence I/O.
+ * Lines already use unbuffered write; bound EINTR retries at this checkpoint. */
+int ps4abi_host_flush(void)
+{
+    int rc = -1;
+    for (unsigned tries = 0; tries < 3; ++tries) {
+        if (log_fd < 0 || log_failed) return 0;
+        rc = fsync(log_fd);
+        if (rc == 0) return 1;
+        if (errno != EINTR) break;
+    }
+    ps4abi_note("host: evidence flush failed (errno %d)", errno);
+    run_incomplete = 1;
+    return 0;
 }
 
 static int close_log_fd(int fd)
@@ -150,8 +184,10 @@ int ps4abi_host_log_ok(void)
     return log_fd >= 0 && !log_failed;
 }
 
-void ps4abi_host_close(void)
+/* Returns 1 only if the file copy is complete, synced and closed. */
+static int host_close(void)
 {
+    int ok = log_fd >= 0 && !log_failed;
     if (log_fd >= 0) {
         int fd = log_fd, rc;
         /* All finalization errors go to the console only. Do not retry close:
@@ -162,11 +198,15 @@ void ps4abi_host_close(void)
             rc = fsync(fd);
         } while (rc < 0 && errno == EINTR);
         if (rc < 0) {
+            ok = 0;
             ps4abi_note("host: %s fsync failed (errno %d); file copy may be incomplete",
                         LOG_PATH, errno);
         }
-        close_log_fd(fd);
+        if (!close_log_fd(fd)) {
+            ok = 0;
+        }
     }
+    return ok;
 }
 
 static void *resolve_quiet(const char *function, int *handle_out, int *error)
@@ -245,7 +285,60 @@ static void stamp_firmware(void)
         *(ps4abi_u32 *)(bytes + 0x24), rc);
 }
 
-void ps4abi_host_run(const struct experiment *experiment)
+/* Process-wide run enforcer for experiments that declare an exp-host budget.
+ * Armed by main() right after the configuration is accepted, before the log is
+ * opened and before any export lookup, using only linked primitives. It does
+ * no I/O. It stands down only once the evidence is finalized (ps4abi_host_finish);
+ * until then any block (logging, joins, fsync, close) ends in its _exit. */
+static _Atomic int enforcer_standdown;
+static struct timespec enforcer_deadline;
+
+static int enforcer_expired(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return 1; /* Fail closed. */
+    }
+    return now.tv_sec > enforcer_deadline.tv_sec ||
+           (now.tv_sec == enforcer_deadline.tv_sec && now.tv_nsec >= enforcer_deadline.tv_nsec);
+}
+
+static void *run_enforcer(void *unused)
+{
+    (void)unused;
+    while (!enforcer_standdown && !enforcer_expired()) {
+        usleep(10000);
+    }
+    if (!enforcer_standdown) {
+        _exit(1);
+    }
+    return 0;
+}
+
+int ps4abi_host_arm(ps4abi_u64 budget_us)
+{
+    pthread_t thread;
+    if (budget_us == 0 || clock_gettime(CLOCK_MONOTONIC, &enforcer_deadline) != 0) {
+        return 0;
+    }
+    enforcer_deadline.tv_sec += (time_t)(budget_us / 1000000);
+    enforcer_deadline.tv_nsec += (long)(budget_us % 1000000) * 1000;
+    if (enforcer_deadline.tv_nsec >= 1000000000) {
+        enforcer_deadline.tv_sec++;
+        enforcer_deadline.tv_nsec -= 1000000000;
+    }
+    if (pthread_create(&thread, 0, run_enforcer, 0) != 0) {
+        return 0;
+    }
+    (void)pthread_detach(thread);
+    return 1;
+}
+
+static char end_line[PS4ABI_LINE];
+
+/* Returns 1 when run.end may be published: the experiment returned complete and
+ * the run.end line is ready for ps4abi_host_finish. */
+int ps4abi_host_run(const struct experiment *experiment)
 {
     say("", PS4ABI_MARK_BEGIN "%s", experiment->name);
     ps4abi_note("sceKernelDebugOutText is %p, linked symbol", (void *)sceKernelDebugOutText);
@@ -254,8 +347,36 @@ void ps4abi_host_run(const struct experiment *experiment)
     stamp_firmware();
     if (!ps4abi_host_log_ok()) {
         ps4abi_note("host: file copy failed before experiment entry, nothing run");
-        return;
+        return 0;
     }
+    run_incomplete = 0;
     experiment->main();
-    say("", PS4ABI_MARK_END "%s", experiment->name);
+    if (run_incomplete || log_failed) {
+        ps4abi_note("host: incomplete experiment; run.end suppressed");
+        return 0;
+    }
+    ps4abi_line(end_line, sizeof end_line, "", PS4ABI_MARK_END "%s", experiment->name);
+    finish_line(end_line);
+    return 1;
+}
+
+/* Finalize the evidence, then publish. The file gets run.end last, then fsync
+ * and close; klog gets run.end only after all of that succeeded. Any failure
+ * means no run.end anywhere. Afterwards the enforcer stands down: the title
+ * idles (no clean exit exists on this console, see host_main.c). */
+void ps4abi_host_finish(int publish_end)
+{
+    int published = publish_end && file_line(end_line);
+    if (publish_end && !published) {
+        ps4abi_note("host: run.end not written to %s; run.end suppressed", LOG_PATH);
+    }
+    if (!host_close()) {
+        published = 0;
+    }
+    if (published) {
+        sceKernelDebugOutText(0, end_line);
+    } else if (publish_end) {
+        ps4abi_note("host: evidence not finalized; run.end suppressed");
+    }
+    enforcer_standdown = 1;
 }
