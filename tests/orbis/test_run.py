@@ -53,6 +53,20 @@ class Results(unittest.TestCase):
         self.assertEqual(run.rc_of(echo + 'rc=126\nleak=0\n'), {'rc': 126, 'leak': 0})
         self.assertEqual(run.rc_of('rc=01 trailing\nleak=\n'), {})
 
+    def test_mname_requires_every_guest_check_and_both_exit_codes(self):
+        names = set()
+        for name in ("mname.c", "mname_native.c"):
+            path = Path(run.HERE, "images", name)
+            names.update(run.contracts.check_names(str(path), path.read_text()))
+        self.assertGreater(len(names), 10)
+        complete = "".join(f"ok   {name}\n" for name in names) + "mname-rc=0\nnative-mname-rc=0\n"
+        self.assertTrue(run.mname_ok(complete))
+        self.assertFalse(run.mname_ok("mname-rc=0\nnative-mname-rc=0\n"))
+        for line in complete.splitlines():
+            self.assertFalse(run.mname_ok(complete.replace(line+"\n", "")))
+        self.assertFalse(run.mname_ok(complete.replace("native-mname-rc=0", "native-mname-rc=1")))
+        self.assertFalse(run.mname_ok(complete+"FAIL extra\n"))
+
     def test_text_result_requires_own_line(self):
         self.assertEqual(run.result_of('root@guest # echo self-fatal=success\n'), {})
         self.assertEqual(run.result_of('self-fatal=success\n'), {'self-fatal': 'success'})

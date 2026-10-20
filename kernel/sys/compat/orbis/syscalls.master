@@ -276,7 +276,16 @@
 		    int type
 		);
 	}
-559-590	AUE_NULL	UNIMPL	nosys
+559-587	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c90]
+588	AUE_NULL	STD {
+		int orbis_mname(
+		    _In_ void *addr,
+		    size_t len,
+		    _In_z_ const char *name
+		);
+	}
+589-590	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1cb0]
 591	AUE_NULL	STD {
 		int dynlib_dlsym(

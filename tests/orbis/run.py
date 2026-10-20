@@ -122,6 +122,18 @@ def klog_in(out, text):
     return re.search(rf"^\[\d+ [^\]]+\] {re.escape(text)}$", out, re.M) is not None
 
 
+def mname_ok(out):
+    if rc_of(out).get("mname-rc") != 0 or rc_of(out).get("native-mname-rc") != 0 or "FAIL" in out:
+        return False
+    expected = set()
+    for name in ("mname.c", "mname_native.c"):
+        path = os.path.join(HERE, "images", name)
+        with open(path) as f:
+            expected.update(contracts.check_names(path, f.read()))
+    got = set(re.findall(r"^ok   (.+?)\s*$", out, re.M))
+    return bool(expected) and expected <= got
+
+
 def dynlib_checks(out, comm):
     return re.findall(rf"^\[\d+ {re.escape(comm)}\] dynlib: ok   ([^\n]+)$", out, re.M)
 
@@ -277,6 +289,10 @@ def main():
         r.image("tests/orbis/images/mmap_bits_native.c", o)
         r.check("Sony mmap bits and native MAP_GUARD isolation",
                 mmap_bits_ok(o), o)
+        o = r.sh("./mname; echo mname-rc=$?; ./mname_native; echo native-mname-rc=$?")
+        r.image("tests/orbis/images/mname.c", o)
+        r.image("tests/orbis/images/mname_native.c", o)
+        r.check("Orbis mname ranges and native 588 isolation", mname_ok(o), o)
         o = r.sh("./exp-loader-pages16k; echo rc=$?")
         r.check("S07 pages16k payload runs in the VM", rc_of(o).get("rc") == 0
                 and klog_in(o, "<118>run.end pages16k"), o)

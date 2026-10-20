@@ -2082,7 +2082,13 @@ nr = 588
 name = "mname"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c90]"   # stub @0x1c90 (no export)
 class = "sony"
-status = "missing"
+# Argument order: libkernel 11.00 0x18290/0x1830c; edge rules ASSUMED,
+# including 32-byte name capacity (NUL included). docs/research/m3-mname.md.
+overrides_freebsd = true
+override_reason = "Sony range naming; stable/15 assigns 588 to kcmp"
+proto = "int orbis_mname(_In_ void *addr, size_t len, _In_z_ const char *name);"
+status = "partial"
+test = "tests/orbis/run.py#Orbis mname ranges and native 588 isolation"
 
 # --- Dynamic linking (S04, sys/compat/sce/sce_dynlib*.c): 591, 592, 594, 595, 596, 598, 599,
 # 608, 649 and 659 (and 165, sysarch, which dynlib_test uses for TLS). Arguments and structures

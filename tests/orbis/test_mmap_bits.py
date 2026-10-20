@@ -1,4 +1,4 @@
-"""Host execution of production 477/73/74 with only FreeBSD VM calls doubled.
+"""Host execution of production 477/73/74/588 with FreeBSD VM/copy calls doubled.
 These tests establish translation, delegation and metadata. An interval-map double
 models FIXED deletion before insertion failure; it does not simulate VM placement.
 """
@@ -27,6 +27,8 @@ SHIM = r"""
  for ((v)=TAILQ_FIRST(h); (v) && ((n)=TAILQ_NEXT(v,f),1); (v)=(n))
 #endif
 #define nitems(x) (sizeof(x)/sizeof((x)[0]))
+#define MIN(x,y) ((x)<(y)?(x):(y))
+#define VM_PROT_NONE 0
 #define roundup2(x,y) (((x)+((y)-1))&(~((y)-1)))
 #define rounddown2(x,y) ((x)&(~((y)-1)))
 #define SCE_PAGE_SHIFT 14
@@ -69,6 +71,14 @@ typedef uintptr_t vm_offset_t;
 struct sx { int locked; };
 static void sx_xlock(struct sx *s) { if(s->locked) abort(); s->locked=1; }
 static void sx_xunlock(struct sx *s) { if(!s->locked) abort(); s->locked=0; }
+static int copyinstr(const char *src, char *dst, size_t cap, size_t *done) {
+ if((uintptr_t)src <= 0x1000 || (uintptr_t)src == UINTPTR_MAX) return EFAULT;
+ for(size_t i=0; i<cap; i++) {
+  dst[i]=src[i];
+  if(!src[i]) { if(done) *done=i+1; return 0; }
+ }
+ return ENAMETOOLONG;
+}
 """
 AFTER_ATTR = r"""
 struct sce_proc { struct sx lock; TAILQ_HEAD(, sce_mmap_attr) mmap_attrs; };
@@ -82,6 +92,7 @@ struct thread { struct proc *td_proc; long td_retval[2]; };
 struct orbis_mmap_args { void *addr; size_t len; int prot, flags, fd; off_t pos; };
 struct orbis_munmap_args { void *addr; size_t len; };
 struct orbis_mprotect_args { void *addr; size_t len; int prot; };
+struct orbis_mname_args { void *addr; size_t len; const char *name; };
 struct mmap_req { uintptr_t mr_hint; size_t mr_len; int mr_prot, mr_flags, mr_fd; off_t mr_pos; };
 static struct sce_proc state;
 static struct vmspace space;
@@ -107,6 +118,19 @@ static bool vm_map_lookup_entry(vm_map_t m, uintptr_t addr, vm_map_entry_t *out)
   if(addr<e->end) return true;
  }
  return false;
+}
+static bool vm_map_range_valid(vm_map_t m, uintptr_t start, uintptr_t end) {
+ if(!m->locked) abort();
+ return start>=0x4000 && end>=start && end<=0x800000000000UL;
+}
+static bool vm_map_check_protection(vm_map_t m, uintptr_t start, uintptr_t end, int prot) {
+ vm_map_entry_t e;
+ if(prot || !vm_map_lookup_entry(m,start,&e)) return false;
+ for(; start<end; e=vm_map_entry_succ(e)) {
+  if(e==&m->header || start<e->start) return false;
+  start=e->end;
+ }
+ return true;
 }
 static vm_map_entry_t vm_entry(uintptr_t start, uintptr_t end, vm_map_entry_t next) {
  vm_map_entry_t e=malloc(sizeof(*e),0,M_WAITOK);
@@ -210,6 +234,24 @@ int attr_count(void) {
  TAILQ_FOREACH(a,&state.mmap_attrs,link) n++;
  return n;
 }
+int name_probe(uintptr_t addr, size_t len, const char *name) {
+ struct orbis_mname_args a={(void *)addr,len,name};
+ td.td_retval[0]=99; return sys_orbis_mname(&td,&a);
+}
+const char *stored_name(uintptr_t addr) {
+ struct sce_mmap_attr *a;
+ TAILQ_FOREACH(a,&state.mmap_attrs,link)
+  if(a->start<=addr && addr<a->end) return a->name;
+ return "";
+}
+int ordered(void) {
+ struct sce_mmap_attr *a; uintptr_t end=0;
+ TAILQ_FOREACH(a,&state.mmap_attrs,link) {
+  if(a->start<end || a->start>=a->end) return 0;
+  end=a->end;
+ }
+ return 1;
+}
 """
 
 
@@ -244,6 +286,9 @@ class MmapAdapter(unittest.TestCase):
         cls.lib.returned.restype = C.c_ulong
         cls.lib.attrs.argtypes = [C.c_ulong]
         cls.lib.mapped.argtypes = [C.c_ulong]
+        cls.lib.name_probe.argtypes = [C.c_ulong, C.c_ulong, C.c_void_p]
+        cls.lib.stored_name.argtypes = [C.c_ulong]
+        cls.lib.stored_name.restype = C.c_char_p
 
     def setUp(self):
         self.lib.reset()
@@ -262,6 +307,98 @@ class MmapAdapter(unittest.TestCase):
                          (0x0e001002, 3, 0x880000000, 0x1000000))
         self.assertEqual(self.lib.attrs(0x880000000), 0x2000)
         self.assertEqual(self.lib.returned(), 0x880000000)
+
+    def test_mname_heap_and_partial_rename_preserve_other_attributes(self):
+        base = 0x880000000
+        self.assertEqual(self.mmap(0x3000, prot=0x33, length=0x1000000), 0)
+        self.assertEqual(self.lib.name_probe(base, 0x1000000, b"libc heap"), 0)
+        self.assertEqual(self.lib.returned(), 0)
+        self.assertEqual(self.lib.name_probe(base+0x4001, 1, b"part"), 0)
+        for off, name in ((0, b"libc heap"), (0x3fff, b"libc heap"),
+                          (0x4000, b"part"), (0x7fff, b"part"), (0x8000, b"libc heap")):
+            self.assertEqual(self.lib.stored_name(base+off), name)
+            self.assertEqual(self.lib.attrs(base+off), 0x2030)
+        self.assertEqual(self.lib.attr_count(), 3)
+        self.assertEqual(self.lib.ordered(), 1)
+
+    def test_mname_fills_gaps_between_unsorted_mmap_calls(self):
+        base = 0x880000000
+        # All VM pages are adjacent, but only some carry attributes. Insert out of order.
+        for page, prot, flags in ((3, 3, 0x1000), (2, 0x13, 0x3000),
+                                   (0, 3, 0x1000), (1, 0x23, 0x1000), (4, 3, 0x3000)):
+            self.assertEqual(self.mmap(flags, prot=prot, output=base+page*0x4000), 0)
+        self.assertEqual(self.lib.name_probe(base, 0x14000, b"all"), 0)
+        for page, attrs in enumerate((0, 0x20, 0x2010, 0, 0x2000)):
+            self.assertEqual(self.lib.stored_name(base+page*0x4000), b"all")
+            self.assertEqual(self.lib.attrs(base+page*0x4000), attrs)
+        self.assertEqual(self.lib.ordered(), 1)
+
+    def test_mname_errors_are_atomic_and_names_are_bounded(self):
+        base = 0x880000000
+        self.assertEqual(self.mmap(length=0xc000), 0)
+        self.assertEqual(self.lib.name_probe(base, 0xc000, b"original"), 0)
+        for addr, length, name, error in (
+                (base, 0, b"x", errno.EINVAL),
+                (base+1, 2**64-1, b"x", errno.EINVAL),
+                (2**64-0x4000, 0x4000, b"x", errno.EINVAL),
+                (base-0x4000, 0x8000, b"x", errno.EINVAL),
+                (base+0x8000, 0x8000, b"x", errno.EINVAL),
+                (base, 0x4000, b"x"*32, errno.ENAMETOOLONG),
+                (base, 0x4000, b"x"*100, errno.ENAMETOOLONG),
+                (base, 0x4000, None, errno.EFAULT),
+                (base, 0x4000, 1, errno.EFAULT)):
+            self.assertEqual(self.lib.name_probe(addr, length, name), error)
+            self.assertEqual(self.lib.stored_name(base), b"original")
+            self.assertEqual(self.lib.attr_count(), 1)
+        self.assertEqual(self.lib.name_probe(base, 0xc000, b"x"*31), 0)
+        self.assertEqual(self.lib.stored_name(base), b"x"*31)
+        self.assertEqual(self.lib.name_probe(base, 0xc000, b""), 0)
+        self.assertEqual(self.lib.stored_name(base), b"")
+
+    def test_mname_hole_rejection_and_unmap_replacement_cleanup(self):
+        base = 0x880000000
+        self.assertEqual(self.mmap(0x3000, length=0xc000), 0)
+        self.assertEqual(self.lib.name_probe(base, 0xc000, b"old"), 0)
+        self.assertEqual(self.lib.unmap_probe(base+0x4000, 0x4000, 0), 0)
+        self.assertEqual(self.lib.name_probe(base, 0xc000, b"new"), errno.EINVAL)
+        self.assertEqual(self.lib.name_probe(base+0x4000, 1, b"new"), errno.EINVAL)
+        self.assertEqual(self.lib.stored_name(base), b"old")
+        self.assertEqual(self.lib.stored_name(base+0x8000), b"old")
+        self.assertEqual(self.mmap(0x1010, addr=base+0x4000, output=base+0x4000), 0)
+        self.assertEqual(self.lib.stored_name(base+0x4000), b"")
+        self.lib.fail_after_delete()
+        self.assertEqual(self.mmap(0x1010, addr=base+0x8000, error=errno.ENOMEM), errno.ENOMEM)
+        self.assertEqual(self.lib.stored_name(base+0x8000), b"")
+        self.assertEqual(self.lib.stored_name(base), b"old")
+
+    def test_mname_guard_and_plain_mapping_do_not_need_attribute_records(self):
+        base = 0x880000000
+        for flags, prot in ((0x100, 0), (0x1000, 0), (0x1000, 3)):
+            self.lib.reset()
+            self.assertEqual(self.mmap(flags, prot=prot), 0)
+            self.assertEqual(self.lib.attr_count(), 0)
+            self.assertEqual(self.lib.name_probe(base+0x3fff, 2, b"edge"), errno.EINVAL)
+            self.assertEqual(self.lib.name_probe(base+0x3fff, 1, b"edge"), 0)
+            self.assertEqual(self.lib.stored_name(base), b"edge")
+            self.assertEqual(self.lib.attrs(base), 0)
+
+    def test_mname_fixed_replacement_and_failed_excl_preserve_only_survivors(self):
+        base = 0x880000000
+        self.assertEqual(self.mmap(0x3000, prot=0x33, length=0xc000), 0)
+        self.assertEqual(self.lib.name_probe(base, 0xc000, b"old"), 0)
+        for flags in (0x1010, 0x1090):  # early failure and NO_OVERWRITE
+            self.assertEqual(self.mmap(flags, addr=base+0x4000, error=errno.ENOMEM), errno.ENOMEM)
+            self.assertEqual(self.lib.stored_name(base+0x4000), b"old")
+        self.assertEqual(self.mmap(0x3010, prot=0x13, addr=base+0x4000, output=base+0x4000), 0)
+        for off, name, attrs in ((0, b"old", 0x2030), (0x4000, b"", 0x2010),
+                                  (0x8000, b"old", 0x2030)):
+            self.assertEqual(self.lib.stored_name(base+off), name)
+            self.assertEqual(self.lib.attrs(base+off), attrs)
+        self.assertEqual(self.lib.name_probe(base+0x4000, 0x4000, b"new"), 0)
+        self.assertEqual(self.lib.unmap_probe(base+0x4000, 0x4000, errno.EINVAL), errno.EINVAL)
+        self.assertEqual(self.lib.stored_name(base+0x4000), b"new")
+        self.assertEqual(self.lib.unmap_probe(base, 0xc000, 0), 0)
+        self.assertEqual(self.lib.attr_count(), 0)
 
     def test_every_flag_translation(self):
         for sony, native in ((1, 1), (2, 2), (0x80, 2), (0x200, 0x202),

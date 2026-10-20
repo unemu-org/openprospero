@@ -59,6 +59,11 @@ księgowość nałożona na jego obiekty, a nie drugi podsystem pamięci.
   mapowania i czyszczone przy `munmap`, `exec` i po nieudanym `MAP_FIXED` (stan sprawdzany z mapy
   `vm`). `MAP_GUARD` sprawdza wartości wejściowe przed zaokrągleniem do 16 KiB. Skutek bitów 0x200000
   i 0x400000 to założenie.
+  588 (`mname`, op-gf6.15, `docs/research/m3-mname.md`) zapisuje nazwę zakresu w tych samych
+  metadanych mapowania. Zakres rozszerza się do granic 16 KiB, musi być w całości zmapowany, a nazwa
+  ma do 32 bajtów z kończącym zerem; te reguły to założenia, ale obejmują wszystkie stałe nazwy
+  z libkernel i libc 11.00 (najdłuższa ma 31 bajtów). Nazwy nic jeszcze nie odczytuje (572 nie jest
+  zaimplementowane).
 - **Typy pamięci (garlic/onion, WB/WC) i flaga GPU-visible** są atrybutami mapowania. Pomiar mesa-ps4
   używa ochrony `0x33` (CPU_RW | GPU_RW) i typu WB_ONION. W kernelu to atrybuty `pmap` (cache mode)
   plus bit „GPU-visible” w danych personality, eksportowany do runtime GPU (rozdział 09).

@@ -116,7 +116,13 @@ int stored(int p, int id, uintptr_t value, int type, const char *name) {
 void attach_mmap_attr(int p) {
  struct sce_proc *sp=sce_proc_get(&processes[p]);
  struct sce_mmap_attr *a=malloc(sizeof(*a),M_SCE_DYNLIB,M_WAITOK|M_ZERO);
+ strcpy(a->name,"old heap");
  sx_xlock(&sp->lock); TAILQ_INSERT_TAIL(&sp->mmap_attrs,a,link); sx_xunlock(&sp->lock);
+}
+int mmap_name_present(int p, int old) {
+ struct sce_proc *sp=old ? held[p] : sce_proc_get(&processes[p]);
+ struct sce_mmap_attr *a=TAILQ_FIRST(&sp->mmap_attrs);
+ return a && !strcmp(a->name,"old heap");
 }
 void detach(int p) { sce_proc_free(&processes[p]); }
 void hold(int p) {
@@ -272,6 +278,9 @@ class NamedObjects(unittest.TestCase):
         try:
             self.lib.detach(0)
             self.assertEqual(self.lib.allocations(2), 2)
+            self.assertEqual(self.lib.mmap_name_present(0, 1), 1)
+            self.assertEqual(self.lib.mmap_name_present(0, 0), 0)  # fresh exec
+            self.assertEqual(self.lib.allocations(2), 3)  # new state, empty names
             self.lib.attach_mmap_attr(0)  # a new exec's independent process state
             self.assertEqual(self.lib.allocations(2), 4)
         finally:

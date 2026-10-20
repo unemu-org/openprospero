@@ -108,11 +108,44 @@ sce_mmap_translate(uint32_t sony, int *flagsp)
 }
 
 /*
- * Only GPU/system attributes need a side record for the future MAP export.
+ * GPU/system attributes and range names share records for future query/MAP
+ * exports. Records are disjoint and sorted by start; absent records mean
+ * default attributes and an empty name.
  * sp->lock serializes adapter mmap/munmap with these edits. Native vm entries
  * remain the authority for CPU protections and placement. No budget is charged
  * here; system is the named exclusion point for op-gf6.7's game budget.
  */
+static void
+sce_mmap_metadata_insert(struct sce_proc *sp, struct sce_mmap_attr *attr)
+{
+	struct sce_mmap_attr *r;
+
+	TAILQ_FOREACH(r, &sp->mmap_attrs, link) {
+		if (r->start > attr->start) {
+			TAILQ_INSERT_BEFORE(r, attr, link);
+			return;
+		}
+	}
+	TAILQ_INSERT_TAIL(&sp->mmap_attrs, attr, link);
+}
+
+static void
+sce_mmap_metadata_split(struct sce_proc *sp, uintptr_t at)
+{
+	struct sce_mmap_attr *r, *n;
+
+	TAILQ_FOREACH(r, &sp->mmap_attrs, link) {
+		if (r->start < at && at < r->end) {
+			n = malloc(sizeof(*n), M_SCE_DYNLIB, M_WAITOK);
+			*n = *r;
+			n->start = at;
+			r->end = at;
+			TAILQ_INSERT_AFTER(&sp->mmap_attrs, r, n, link);
+			break;
+		}
+	}
+}
+
 static void
 sce_mmap_metadata_remove(struct sce_proc *sp, uintptr_t start, uintptr_t end)
 {
@@ -278,7 +311,7 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 		if (attr != NULL) {
 			attr->start = addr;
 			attr->end = addr + size;
-			TAILQ_INSERT_TAIL(&sp->mmap_attrs, attr, link);
+			sce_mmap_metadata_insert(sp, attr);
 			attr = NULL;
 		}
 		td->td_retval[0] += pageoff;
@@ -308,6 +341,83 @@ sce_page_range(uintptr_t addr0, size_t len, uintptr_t *addrp, size_t *sizep)
 		return (EINVAL);
 	*addrp = addr;
 	*sizep = size;
+	return (0);
+}
+
+/*
+ * 588: Orbis only. orbdata stub 0x1c90 and libkernel 11.00's 0x18290
+ * wrapper: (address, length, name). Edge semantics are ASSUMED:
+ * FreeBSD-style 16 KiB widening, EINVAL for zero/overflow/holes (atomic),
+ * copyinstr's EFAULT/ENAMETOOLONG, including NULL. m3-mname.md records
+ * evidence and the conservative 32-byte capacity, including NUL.
+ */
+int
+sys_orbis_mname(struct thread *td, struct orbis_mname_args *uap)
+{
+	struct sce_proc *sp;
+	struct sce_mmap_attr *r, *n, *attr;
+	vm_map_t map;
+	uintptr_t addr, end, cursor;
+	size_t size;
+	char name[sizeof(((struct sce_mmap_attr *)0)->name)] = { 0 };
+	int error;
+
+	if (uap->len == 0)
+		return (EINVAL);
+	error = sce_page_range((uintptr_t)uap->addr, uap->len, &addr, &size);
+	if (error != 0)
+		return (error);
+	error = copyinstr(uap->name, name, sizeof(name), NULL);
+	if (error != 0)
+		return (error);
+	end = addr + size;
+	sp = sce_proc_get(td->td_proc);
+	map = &td->td_proc->p_vmspace->vm_map;
+	sx_xlock(&sp->lock);
+	vm_map_lock_read(map);
+	/* PROT_NONE/guard entries count as mapped; no access permission needed. */
+	if (!vm_map_range_valid(map, addr, end) ||
+	    !vm_map_check_protection(map, addr, end, VM_PROT_NONE))
+		error = EINVAL;
+	vm_map_unlock_read(map);
+	if (error != 0) {
+		sx_xunlock(&sp->lock);
+		return (error);
+	}
+	/* Adapter mmap/munmap share sp->lock: the validated map stays put.
+	 * Split first so a rename never changes neighbouring names/attributes.
+	 * Allocate only after releasing the VM read lock (M_WAITOK). */
+	sce_mmap_metadata_split(sp, addr);
+	sce_mmap_metadata_split(sp, end);
+	cursor = addr;
+	TAILQ_FOREACH_SAFE(r, &sp->mmap_attrs, link, n) {
+		if (r->end <= addr)
+			continue;
+		if (cursor < r->start) {
+			attr = malloc(sizeof(*attr), M_SCE_DYNLIB,
+			    M_WAITOK | M_ZERO);
+			attr->start = cursor;
+			attr->end = MIN(r->start, end);
+			memcpy(attr->name, name, sizeof(name));
+			TAILQ_INSERT_BEFORE(r, attr, link);
+			cursor = attr->end;
+		}
+		if (r->start >= end)
+			break;
+		memcpy(r->name, name, sizeof(name));
+		cursor = r->end;
+		if (cursor == end)
+			break;
+	}
+	if (cursor < end) {
+		attr = malloc(sizeof(*attr), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+		attr->start = cursor;
+		attr->end = end;
+		memcpy(attr->name, name, sizeof(name));
+		TAILQ_INSERT_TAIL(&sp->mmap_attrs, attr, link);
+	}
+	sx_xunlock(&sp->lock);
+	td->td_retval[0] = 0;
 	return (0);
 }
 
