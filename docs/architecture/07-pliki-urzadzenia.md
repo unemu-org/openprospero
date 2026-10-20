@@ -17,7 +17,12 @@ tłumaczenia ścieżek w kernelu: drzewo buduje się z mechanizmów FreeBSD.
   Mechanizmu PS4 z losową ścieżką bibliotek `/<słowo>/common/lib` (602) nie odtwarzamy: służy tylko
   zaciemnieniu położenia bibliotek. Procesy Sony widzą 585 `is_in_sandbox` = 0, więc libkernel
   ładuje moduły z `/system/common/lib` (rozdział 04). Gdy jakaś biblioteka zmienia od 585 coś
-  więcej niż ścieżkę, obsługujemy to wprost (przegląd odbiorców: `docs/research/m3-sandbox-consumers.md`).
+  więcej niż ścieżkę, obsługujemy to wprost. Przegląd 29 modułów (`docs/research/m3-sandbox-consumers.md`):
+  nic nie potrzebuje losowości; 585 = 0 jest bezpieczne. Moduły, które składają ścieżki z pustego
+  słowa 602, oczekują w jailu `/common` (certyfikaty, czcionki, słowniki, pomocnicze SELF-y),
+  zapisywalnego `/common_temp`, `/priv/home`, `/sqlite` i widoków `/system_data`; gniazdo DiscMap
+  i ścieżki zwracane przez usługi muszą być z tym spójne. ContentSearch przy pustym słowie
+  przechodzi w lokalny tryb odzyskiwania — decyzja przy usługach (rozdział 08).
 - **Brak katalogu roboczego procesu** to semantyka konsoli (orbis-compat). Personality nie musi go
   usuwać; to zachowanie wynika z tego, jak init Sony uruchamia procesy. Mierzymy, zanim cokolwiek
   wymusimy.
