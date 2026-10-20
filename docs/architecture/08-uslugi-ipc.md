@@ -18,6 +18,19 @@ Usługi komunikują się swoimi transportami, które kernel obsługuje natywnie.
   współdzielona, nazwane semafory i event flagi, urządzenia znakowe, mechanizmy własne Sony
   (S15 (`op-5ry.19`)). Każdy transport, który jest mechanizmem FreeBSD, działa bez
   zmian; własne mechanizmy Sony dostają implementację w `sys/compat/sce`.
+- **IPMI to własny transport Sony przez syscall 622 (S22 (`op-5ry.57`), `docs/research/s22-ipmi.md`).**
+  Jeden syscall `ipmimgr_call(op, kid, result32*, args*, argsSize, cookie)` z około 50 operacjami:
+  serwery, klienci i sesje jako obiekty kernela z 32-bitowym KID, nazwane endpointy, connect,
+  invoke sync i async z kopiowaniem buforów między procesami, kolejki wiadomości, flagi sesji,
+  timeouty z `EINTR`. Implementacja w `sys/compat/sce` na kolejkach i blokadach FreeBSD, bez
+  rejestru usług poza tym, czego wymaga sam 622. Endpointy wystawiają oryginalne procesy: m.in.
+  `SceLncService`, `SceUserService`, `SceAppContent`, `SceSaveData`, `SceShellCoreUtil` —
+  SceShellCore; `SceSysCoreApp`, `SceMbusIpc` — SceSysCore.
+- **Najpierw oryginalne usługi (właściciel, 2026-10-20).** Tytuł dostaje usługi od oryginalnego
+  SceSysCore i SceShellCore, nie od zamienników, choć start całego łańcucha jest droższy
+  (budżety, authinfo, `/user/data`, urządzenia `mbus`, `sbl_srv`, `authmgr`; S22 §6). Otwarte
+  implementacje pozostają celem M6, jak w „Cel” wyżej; tymczasowy zamiennik tylko za zgodą
+  właściciela.
 - **Secure processor:** usługi zależne od SAMU (klucze, savedata, licencje) dostają warstwę stubów
   „fake SBL” z jawną semantyką każdej operacji. Stub nie udaje sukcesu tam, gdzie oryginał zwróciłby
   błąd, a każde użycie trafia do tracingu.
