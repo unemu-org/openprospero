@@ -29,6 +29,27 @@ Przy każdym nowym haku i przy każdym rebase na kolejne wydanie 15.x.
 
 - 2026-10-18: łatki FreeBSD są w `tools/build/patches/`, łatki QEMU w `tools/qemu/patches/` (wersje do zgłoszenia w `upstream/`). Łatka `vhost-user-base-reconnect.patch` jest opcjonalna (`QEMU_EXTRA`, op-5ry.34), nie wchodzi do domyślnego buildu i nie jest hakiem tego rejestru.
 
+- 2026-10-20 (decyzja właściciela): obok rejestru haków prowadzimy listę kontrolną wewnętrznych
+  interfejsów FreeBSD, z których korzysta moduł `orbis.ko` (`sys/compat/orbis`, `sys/compat/sce`).
+  To nie są łatki, ale FreeBSD nie gwarantuje ich stabilności między wydaniami, więc przy każdym
+  rebase sprawdzamy je razem z hakami. Nowe użycie wewnętrznego interfejsu dopisuje się tutaj w tym
+  samym commicie. Stan na `270fbb4`:
+
+  | Obszar | Interfejsy | Gdzie |
+  |---|---|---|
+  | Personality i exec | `struct sysentvec` (pola `sv_table`, `sv_fetch_syscall_args`, `sv_copyout_auxargs`, `sv_fixlimit`, `sv_onexec_old`, `sv_onexit`, `sv_psstrings`, `sv_shared_page_base`, `sv_usrstack`, `sv_stackprot`, `sv_flags`, `sv_syscallnames`), `exec_register`/`exec_unregister`, `exec_new_vmspace`, `exec_map_stack`, `exec_onexec_old`, `exec_check_permissions`, `elf64_coredump`, `DECLARE_MODULE` | `orbis_sysvec.c`, `imgact_sce.c`, `sce_image.c`, `sce_dynlib_sys.c` |
+  | Mapa pamięci | `kern_mmap`, `kern_munmap`, `kern_mprotect`, `kern_mmap_racct_check`, `vm_mmap_object`, `vm_mmap_to_errno`, `vm_map_find`, `vm_map_fixed`, `vm_map_insert`, `vm_map_delete`, `vm_map_remove`, `vm_map_protect`, `vm_map_lookup_entry`, `vm_map_entry_succ`, `vm_map_check_protection`, `vm_map_range_valid`, `vm_map_lock*` | `sce_vm.c`, `sce_dynlib.c`, `imgact_sce.c`, `orbis_sysvec.c` |
+  | Limity i rozliczanie | `kern_proc_setrlimit`, `racct_set`, `racct_set_force` | `orbis_sysvec.c`, `imgact_sce.c` |
+  | Pliki | `namei`, `vn_open_vnode`, `vn_close`, `vn_lock`, `vn_rdwr` | `sce_dynlib_sys.c`, `imgact_sce.c`, `sce_image.c` |
+  | Sysctl | `sys___sysctl`, `kernel_sysctl`, `sysctl_handle_int`, `sysctl_wire_old_buffer`; numery `{0,1..6}` (name, next, name2oid, oidfmt, opis) | `sce_sysctl.c`, `sce_dbg.c` |
+  | Procesy i wątki | `pfind`, `p_cansee`, `sys_thr_kill`, `sys_thr_set_name`, `kern_clock_gettime` | `sce_sysctl.c`, `orbis_misc.c`, `sce_clock.c` |
+  | Zdarzenia | `kern_kevent`, `kqueue_add_filteropts`, `kqueue_del_filteropts`; wolny slot −12 (`EVFILT_SENDFILE`) z rejestru wyżej | `sce_event.c` |
+  | Tracing | `SDT_PROVIDER_*`, `SDT_PROBE*`; hak `SYSTRACE_ABI_HEADER` z rejestru | `orbis_sysvec.c`, adaptery |
+  | Konfiguracja | opcje `COMPAT_FREEBSD10/11/12`, `KDTRACE_HOOKS`, `KDB`, `DDB` | `kernel/conf/OPENPROSPERO` |
+
+  Direct memory (`op-gf6.7`, w toku) dojdzie z `vm_pager_allocate(OBJT_PHYS)`, `vm_object_*`
+  i cdev z `d_mmap_single`.
+
 ## Źródła
 
 - [OpenProspero — plan techniczny v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), sekcja „Decyzje architektoniczne”.
