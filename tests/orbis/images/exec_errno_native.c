@@ -114,6 +114,40 @@ main(long *ap)
 	if (f)
 		return (2);
 	numeric_result("self-refused-pid=", pid);
+	if (equal(argv[1], "unresolved")) {
+		const char *modes[] = { "observe", "call1", "call2" };
+
+		if (ap[0] != 3 || !native())
+			return (2);
+		base = inuse();
+		if (base < 0)
+			return (2);
+		for (round = 0; round < 3; round++) {
+			error = sc6(2, 0, 0, 0, 0, 0, 0, &f);
+			if (f)
+				return (2);
+			if (error == 0) {
+				u64 limit[2] = {0, 0};
+				const char *args[] = { argv[2], modes[round], 0 };
+
+				sc6(195, 4, (i64)limit, 0, 0, 0, 0, &f);
+				if (f)
+					sys_exit(90);
+				sc6(59, (i64)argv[2], (i64)args, (i64)envp, 0, 0, 0, &f);
+				sys_exit(93);
+			}
+			sc6(7, error, (i64)&status, 0, 0, 0, 0, &f);
+			/* amd64 T_PROTFLT -> SIGBUS (10), BUS_OBJERR. */
+			if (f || (round == 0 ? status != 0 : (status & 0x7f) != 10) || !native()) {
+				out("unresolved: FAIL child status or native personality\n");
+				return (1);
+			}
+		}
+		if (inuse() != base)
+			return (1);
+		out("unresolved-result=observe exit 0, two SIGBUS, native parent alive, no sce_dynlib leak\n");
+		return (0);
+	}
 	if (equal(argv[1], "fatal")) {
 		if (ap[0] != 3 && ap[0] != 4)
 			return (2);

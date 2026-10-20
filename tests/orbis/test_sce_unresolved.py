@@ -1,0 +1,243 @@
+"""Host checks: compile the production resolver/relocator, never execute Sony code.
+
+M2_FIXTURE_DIR optionally points at build_dynlib's own generated ELF directory.
+"""
+import ctypes
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+
+from dynlib_oracle import Image, nid
+
+ROOT = Path(__file__).resolve().parents[2]
+SCE = ROOT / "kernel/sys/compat/sce"
+
+SHIM = r"""
+#include <sys/types.h>
+#include <sys/queue.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <errno.h>
+#define MAXPATHLEN 1024
+#define VM_MAXUSER_ADDRESS UINT64_C(0x0000800000000000)
+#define STB_LOCAL 0
+#define STB_GLOBAL 1
+#define STB_WEAK 2
+#define SHN_UNDEF 0
+#define ELF64_ST_BIND(i) ((i) >> 4)
+#define ELF64_R_TYPE(i) ((uint32_t)(i))
+#define ELF64_R_SYM(i) ((i) >> 32)
+#define R_X86_64_NONE 0
+#define R_X86_64_64 1
+#define R_X86_64_GLOB_DAT 6
+#define R_X86_64_JMP_SLOT 7
+#define R_X86_64_RELATIVE 8
+#define R_X86_64_DTPMOD64 16
+#define R_X86_64_DTPOFF64 17
+#define R_X86_64_TPOFF64 18
+typedef uintptr_t vm_offset_t;
+typedef size_t vm_size_t;
+typedef struct { uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx;
+ uint64_t st_value, st_size; } Elf64_Sym;
+typedef struct { uint64_t r_offset, r_info; int64_t r_addend; } Elf64_Rela;
+struct sx { int unused; };
+struct knlist { int unused; };
+struct proc { int unused; };
+struct thread { struct proc *td_proc; };
+static int writes;
+static char event[64];
+static char message[256];
+static int proc_writemem(struct thread *td, struct proc *p, vm_offset_t va,
+ const void *v, size_t n) { memcpy((void *)va,v,n); writes++; return n; }
+static void maybe_yield(void) {}
+static void sce_unsupported(struct thread *td, const char *area, const char *fmt, ...) {
+ va_list ap;
+ snprintf(event,sizeof(event),"%s",area);
+ va_start(ap,fmt); vsnprintf(message,sizeof(message),fmt,ap); va_end(ap);
+}
+static const char sce_nid_alphabet[] =
+ "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+"""
+
+API = r"""
+#define CHECK(c) do { if (!(c)) return __LINE__; } while (0)
+int run_case(int which) {
+ struct sce_obj obj={0}, provider={0}; struct sce_proc sp={0};
+ struct thread td={0};
+ char names[]="\0AAAAAAAAAAA#A#B\0BBBBBBBBBBB#A#B\0CCCCCCCCCCC#A#B\0";
+ char long_module[256];
+ Elf64_Sym syms[4]={{0},{.st_name=1,.st_info=0x12},
+  {.st_name=17,.st_info=0x12},{.st_name=33,.st_info=0x12}};
+ Elf64_Sym exp={.st_name=17,.st_info=0x12,.st_shndx=1,.st_value=0x1234};
+ Elf64_Rela jumps[3]={{0,(UINT64_C(3)<<32)|7,0},
+  {8,(UINT64_C(2)<<32)|7,0},{16,(UINT64_C(1)<<32)|7,0}};
+ Elf64_Rela rela={24,8,0x4321}; uint64_t slots[4]={0}; int error;
+ writes=0; event[0]=0;
+ obj.base=(uintptr_t)slots; obj.nwsegs=1;
+ obj.wsegs[0].start=obj.base; obj.wsegs[0].end=obj.base+sizeof(slots);
+ obj.module=(struct sce_libref){.id=0,.name="importer"};
+ obj.imports[0]=(struct sce_libref){.id=0,.name="library"}; obj.nimports=1;
+ obj.needed[0]=(struct sce_libref){.id=1,.name="provider"}; obj.nneeded=1;
+ obj.strtab=names; obj.strsz=sizeof(names); obj.symtab=syms; obj.nsyms=4;
+ obj.jmprel=jumps; obj.njmprel=3; obj.rela=&rela; obj.nrela=1;
+ provider.module.name="provider"; provider.relocated=true; provider.base=0x10000;
+ provider.exports[0]=(struct sce_libref){.id=0,.name="library"}; provider.nexports=1;
+ provider.strtab=names; provider.strsz=sizeof(names); provider.symtab=&exp; provider.nsyms=1;
+ TAILQ_INIT(&sp.objs); TAILQ_INSERT_TAIL(&sp.objs,&obj,link);
+ TAILQ_INSERT_TAIL(&sp.objs,&provider,link);
+ if (which==1) syms[3].st_info=0x22;             /* weak missing */
+ if (which==2) jumps[0].r_info=(UINT64_C(3)<<32)|6;
+ if (which==3) jumps[0].r_info=(UINT64_C(3)<<32)|1;
+ if (which==4) provider.module.name="other";     /* missing provider */
+ if (which==5) syms[3].st_name=sizeof(names);    /* invalid string */
+ if (which==6) jumps[0].r_info=(UINT64_C(99)<<32)|7;
+ if (which==7) jumps[0].r_offset=sizeof(slots);  /* outside writable range */
+ if (which==8) { obj.rela=&jumps[0]; obj.njmprel=0; } /* no JMPREL index */
+ if (which==9) { syms[2].st_info=0x22; }        /* weak resolved */
+ if (which==10) { provider.base=0; exp.st_value=0; } /* real address zero */
+ if (which==11) provider.exports[0].name="wrong-library";
+ if (which==12) jumps[0].r_info=(UINT64_C(3)<<32)|16; /* missing TLS */
+ if (which==13) { provider.relocated=false; provider.pending=false; }
+ if (which==14) { provider.relocated=false; provider.pending=true; }
+ if (which==15) { jumps[1].r_info=(UINT64_C(2)<<32)|1; jumps[1].r_addend=19; }
+ if (which>=16 && which<=28) syms[3].st_info=((which-13)<<4)|2; /* bindings 3..15 */
+ if (which==29 || which==30) {
+  jumps[0].r_info=(UINT64_C(3)<<32)|6;
+  if (which==29) { obj.module.name="imp\n\033\177"; names[33]='\n'; }
+  else { memset(long_module,'Q',sizeof(long_module)); obj.module.name=long_module; }
+ }
+ error=sce_dynlib_relocate(&td,&sp,&obj);
+ if (which==1 || which==2 || which==3 || which==4 || which==12 || which==13 || which>=16) {
+  CHECK(error==ENOENT && slots[0]==0 && !obj.relocated);
+  if (which==2 || which==3 || which==12) CHECK(!strcmp(event,"unresolved-data"));
+  if (which>=16 && which<=28) CHECK(writes==1); /* only the preceding RELATIVE */
+  if (which==29) CHECK(!strcmp(message,
+   "imp\\x0a\\x1b\\x7f: \\x0aCCCCCCCCCC#A#B relocation type 6"));
+  if (which==30) {
+   CHECK(strlen(message)==63+strlen(": CCCCCCCCCCC#A#B relocation type 6"));
+   CHECK(!strncmp(message,long_module,63));
+   CHECK(!strcmp(message+63,": CCCCCCCCCCC#A#B relocation type 6"));
+  }
+ } else if (which>=5 && which<=8) {
+  CHECK(error==ENOEXEC && slots[0]==0 && !obj.relocated);
+ } else {
+  CHECK(error==0 && obj.relocated);
+  CHECK(slots[0]==UINT64_C(0xeffffffe00000000));
+  CHECK(slots[2]==UINT64_C(0xeffffffe00000002));
+  CHECK(slots[3]==obj.base+0x4321);
+  CHECK(slots[1]==(which==10 ? 0 : which==11 ? UINT64_C(0xeffffffe00000001) :
+   which==15 ? 0x11234+19 : 0x11234));
+  CHECK(writes==4);
+  CHECK(sce_dynlib_relocate(&td,&sp,&obj)==0 && writes==4);
+  if (which==0) {
+   exp.st_name=33; /* provider now has the export for slot 0 */
+   CHECK(sce_dynlib_relocate(&td,&sp,&obj)==0 && writes==4);
+   CHECK(slots[0]==UINT64_C(0xeffffffe00000000));
+  }
+ }
+ return 0;
+}
+"""
+
+
+class ProductionRelocations(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="sce-unresolved-")
+        cc = os.environ.get("CC") or shutil.which("clang")
+        if not cc:
+            raise RuntimeError("host clang required")
+        source = (SCE / "sce_dynlib.c").read_text()
+        header = (SCE / "sce_dynlib.h").read_text()
+        structures = header[header.index("struct sce_module_segment {"):
+                            header.index("/* The layout asserts")]
+        structures += header[header.index("struct sce_libref {"):
+                             header.index("struct sce_proc\t*sce_proc_get")]
+        defines = "\n".join(l for l in header.splitlines() if l.startswith("#define\tSCE_"))
+        helpers = source[source.index("/* Decode a library or module id"):
+                         source.index("/* A pointer to [off, off+len)")]
+        symbols = source[source.index("static const char *\nsce_sym_name"):
+                         source.index("int\nsce_dynlib_dlsym")]
+        relocate = source[source.index("static int\nsce_write64"):
+                          source.index("/*\n * Take out every object loaded after")]
+        escape = source[source.index("/* Bound both input reads"):
+                        source.index("static struct mtx sce_refused_mtx")]
+        c = Path(cls.tmp.name) / "reloc.c"
+        c.write_text(SHIM + defines + "\n" + structures + helpers + symbols + escape + relocate + API)
+        lib = c.with_suffix(".so")
+        subprocess.run([cc, "-shared", "-fPIC", "-O2", "-Wall", "-Werror", str(c),
+                        "-o", str(lib)], check=True)
+        cls.lib = ctypes.CDLL(str(lib))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_production_resolution_and_relocation(self):
+        cases = ["JMPREL index not symbol or unresolved ordinal", "weak unresolved refusal",
+                 "strong GLOB_DAT refusal", "strong R64 refusal", "absent provider",
+                 "invalid string", "invalid symbol index", "invalid writable target",
+                 "JMP_SLOT outside JMPREL", "resolved weak", "resolved address zero",
+                 "wrong export library", "missing TLS", "failed provider excluded",
+                 "pending provider included", "resolved R64 addend",
+                 *[f"unresolved binding {b} refused" for b in range(3, 16)],
+                 "unresolved DATA diagnostic escapes controls",
+                 "unresolved DATA diagnostic bounds module text"]
+        for i, name in enumerate(cases):
+            with self.subTest(name=name):
+                self.assertEqual(self.lib.run_case(i), 0, "C harness failure line")
+
+
+@unittest.skipUnless(os.environ.get("M2_FIXTURE_DIR"), "set M2_FIXTURE_DIR after build_dynlib")
+class OwnFixture(unittest.TestCase):
+    def test_late_provider_matches_import_identity_and_exports(self):
+        root = Path(os.environ["M2_FIXTURE_DIR"])
+        module = Image(root / "unresolved.prx")
+        provider = Image(root / "unresolved-provider.prx")
+        self.assertEqual(provider.name, "testmod")
+        self.assertIn(provider.name, [module.cstr(v & 0xffffffff)
+                                     for t, v in module.tags if t == 0x6100000f])
+        libraries = {module.cstr(v & 0xffffffff)
+                     for t, v in module.tags if t == 0x61000015}
+        self.assertEqual(libraries, {provider.cstr(v & 0xffffffff)
+                                     for t, v in provider.tags if t == 0x61000013})
+        for name in ("m2_missing_first", "m2_missing_second"):
+            self.assertTrue(any(s.startswith(nid(name) + "#A#A") and sh
+                                for s, sh, _ in provider.syms))
+
+    def test_finished_fixture_has_two_missing_strong_jumps(self):
+        root = Path(os.environ["M2_FIXTURE_DIR"])
+        module = Image(root / "unresolved.prx")
+        system = root.parents[2] / "system/common/lib"
+        loaded = [Image(root / "testmod.prx"), Image(root / "unresolved_test"),
+                  Image(system / "libkernel.sprx"), Image(system / "bootdep.sprx")]
+        tags = dict(module.tags)
+        rows = [struct.unpack_from("<QQq", module.dynlib, o) for o in
+                range(tags[0x61000029], tags[0x61000029] + tags[0x6100002d], 24)]
+        expected = {nid("m2_missing_first"), nid("m2_missing_second")}
+        found = set()
+        for index, (_, info, addend) in enumerate(rows):
+            symidx = info >> 32
+            name, section, _ = module.syms[symidx]
+            if name[:11] not in expected:
+                continue
+            found.add(name[:11])
+            self.assertEqual((info & 0xffffffff, addend, section), (7, 0, 0))
+            binding = module.dynlib[tags[0x61000039] + symidx * 24 + 4]
+            self.assertEqual(binding, 0x12)
+            self.assertFalse(any(s.startswith(name[:11] + "#") and sh
+                                 for image in [module, *loaded] for s, sh, _ in image.syms))
+            self.assertNotEqual(symidx, index)
+        self.assertEqual(found, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

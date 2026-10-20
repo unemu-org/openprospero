@@ -75,12 +75,19 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
   - 599 przetwarza `DT_NEEDED` wszystkich obiektów załadowanych przy `exec`, także libkernel
     (libkernel zależy od `libSceLibcInternal`);
   - import bez eksportu nie przerywa ładowania: `libSceLibcInternal` importuje `fork` i 9 innych
-    symboli, których libkernel nie eksportuje. Prototyp wiąże je z 0; co robi konsola, nie wiadomo
-    (polityka do ustalenia przed M2, osobny bead);
+    symboli, których libkernel nie eksportuje. Polityka niżej („Import bez dostawcy”);
   - po 599 i `call_preloaded_init` libkernel woła 596, a `libSceSysmodule` dociąga 27 modułów z
     `/system/common/lib` przez 594;
   - init libc (`libSceLibcInternal`) to 3 kroki przed `module_start`: preinit (mutex Atexit,
     `_sceLibcParam` z procparam), 4 konstruktory, potem `module_start`.
+- **Import bez dostawcy (op-s98.6, `docs/research/m2-unresolved-imports.md`):** zmierzone na PS4
+  11.00 (`tests/experiments/m2_unresolved.app.expected`, 10/10 wartości). Silny (`STB_GLOBAL`)
+  `R_X86_64_JUMP_SLOT` bez eksportu nie przerywa 599; slot dostaje
+  `0xeffffffe00000000 | i`, gdzie `i` to indeks relokacji w `DT_SCE_JMPREL` liczony od 0, osobno dla
+  każdego obiektu. Adres jest niekanoniczny: u nas wywołanie kończy się #GP i SIGBUS w procesie, który je
+  wywołał. Import danych, słaby (`STB_WEAK`) i każde inne wiązanie dalej dają `ENOENT`. Sloty
+  z wartownikiem nie są wiązane ponownie po późniejszym 594 dostawcy ani po powtórnym 599 —
+  założenie bez pomiaru na konsoli, przypięte testem; eksperyment do jego sprawdzenia opisuje notatka.
 - **Format PS5 (S12):** ten sam loader z drugą tablicą: inna funkcja „adres → offset w pliku”, numery
   tagów PS5, pominięty `PT_LOAD` bez uprawnień, `PT_GNU_RELRO`. Format wybiera się per obraz
   (`PT_SCE_DYNLIBDATA` obecny → PS4). Szczegóły w rozdziale 14.
@@ -125,7 +132,7 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
 ## Niewiadome
 
 - Podział pracy kernel/libkernel i koszt relokacji w kernelu: S04 (`op-5ry.8`).
-- Co konsola robi z importem bez eksportu (S05 wiąże z 0): bead z S05.
+- Czy konsola wiąże ponownie slot z wartownikiem po późniejszym załadowaniu dostawcy (op-s98.6).
 
 ## Źródła
 

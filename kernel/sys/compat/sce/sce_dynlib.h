@@ -54,6 +54,9 @@
 #define	SCE_DYNLIB_MAX_RELA	(1024 * 1024)
 #define	SCE_DYNLIB_MAX_JMPREL	8192
 
+/* PS4 11.00 game process (MEASURED): low word is the zero-based JMPREL index. */
+#define	SCE_UNRESOLVED_JUMP_BASE	UINT64_C(0xeffffffe00000000)
+
 /* Handle of the executable (console: dlsym handle 0 is the executable). */
 #define	SCE_DYNLIB_HANDLE_EXEC	0
 #define	SCE_DYNLIB_HANDLE_LIBKERNEL 8193

@@ -872,6 +872,8 @@ sce_find_export(struct sce_obj *obj, const char *nid, const char *lib)
  * exports bind locally, as -Bsymbolic links them); an undefined one is
  * looked up by NID in the import library its name names, in the loaded
  * object whose module the name's module id names.
+ * Success with *defsym == NULL means a valid import with a loaded provider
+ * but no export. ENOENT means the provider is absent; ENOEXEC bad metadata.
  */
 static int
 sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
@@ -882,6 +884,7 @@ sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
 	struct sce_obj *o;
 	char nid[12];
 	int libid, modid, i;
+	bool provider_found = false;
 
 	if (symidx >= obj->nsyms)
 		return (ENOEXEC);
@@ -900,9 +903,10 @@ sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
 	/* Module id 0 is the object itself (its DT_SCE_MODULE_INFO id): an
 	 * undefined reference to one of its own exports. */
 	if (modid == obj->module.id) {
-		*defsym = sce_find_export(obj, nid, sce_export_lib(obj, libid));
-		if (*defsym == NULL)
-			return (ENOENT);
+		lib = sce_export_lib(obj, libid);
+		if (lib == NULL)
+			return (ENOEXEC);
+		*defsym = sce_find_export(obj, nid, lib);
 		*defobj = obj;
 		return (0);
 	}
@@ -926,12 +930,12 @@ sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
 		    strcmp(o->module.name, mod) != 0)
 			continue;
 		*defsym = sce_find_export(o, nid, lib);
-		if (*defsym != NULL) {
-			*defobj = o;
+		*defobj = o;
+		provider_found = true;
+		if (*defsym != NULL)
 			return (0);
-		}
 	}
-	return (ENOENT);
+	return (provider_found ? 0 : ENOENT);
 }
 
 int
@@ -979,7 +983,7 @@ sce_reloc_target_ok(struct sce_obj *obj, uint64_t r_offset)
 
 static int
 sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
-    const Elf64_Rela *r)
+    const Elf64_Rela *r, size_t pltidx)
 {
 	struct sce_obj *dobj = obj;
 	const Elf64_Sym *dsym = NULL;
@@ -1009,6 +1013,33 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 			sce_unsupported(td, "dynlib", "%s: cannot bind %s (error %d)",
 			    obj->module.name, n != NULL ? n : "?", error);
 			return (error);
+		}
+		if (dsym == NULL) {
+			const char *n = sce_sym_name(obj, &obj->symtab[symidx]);
+
+			/* Only GLOBAL imports have measured sentinel semantics. */
+			if (ELF64_ST_BIND(obj->symtab[symidx].st_info) != STB_GLOBAL) {
+				sce_unsupported(td, "dynlib", "%s: cannot bind %s "
+				    "(unresolved binding %u)", obj->module.name, n,
+				    ELF64_ST_BIND(obj->symtab[symidx].st_info));
+				return (ENOENT);
+			}
+			if (type != R_X86_64_JMP_SLOT) {
+				char module[64], symbol[64];
+
+				sce_dynlib_log_escape(module, sizeof(module),
+				    obj->module.name, sizeof(module) - 1);
+				sce_dynlib_log_escape(symbol, sizeof(symbol), n,
+				    sizeof(symbol) - 1);
+				sce_unsupported(td, "unresolved-data", "%s: %s "
+				    "relocation type %u", module, symbol, type);
+				return (ENOENT);
+			}
+			/* No JMPREL index exists for a JMP_SLOT placed in RELA. */
+			if (pltidx == SIZE_MAX)
+				return (ENOEXEC);
+			return (sce_write64(td, where,
+			    SCE_UNRESOLVED_JUMP_BASE | (uint64_t)pltidx));
 		}
 	}
 	switch (type) {
@@ -1047,7 +1078,8 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 	return (sce_write64(td, where, val));
 }
 
-/* All relocations of `obj`; ENOENT when an import's module is not loaded. */
+/* All relocations of `obj`; missing strong PLT exports get JMPREL sentinels.
+ * Missing providers, DATA and weak imports remain errors. */
 int
 sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 {
@@ -1057,17 +1089,21 @@ sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 	if (obj->relocated)
 		return (0);
 	for (i = 0; i < obj->nrela; i++) {
-		if ((error = sce_apply(td, sp, obj, &obj->rela[i])) != 0)
+		if ((error = sce_apply(td, sp, obj, &obj->rela[i], SIZE_MAX)) != 0)
 			return (error);
 		if ((i & 1023) == 1023)
 			maybe_yield();
 	}
 	for (i = 0; i < obj->njmprel; i++) {
-		if ((error = sce_apply(td, sp, obj, &obj->jmprel[i])) != 0)
+		if ((error = sce_apply(td, sp, obj, &obj->jmprel[i], i)) != 0)
 			return (error);
 		if ((i & 1023) == 1023)
 			maybe_yield();
 	}
+	/*
+	 * ASSUMED (unverified on console): sentinels finish relocation too.
+	 * Repeated 599 or a later 594 provider load will not rebind them.
+	 */
 	obj->relocated = true;
 	return (0);
 }

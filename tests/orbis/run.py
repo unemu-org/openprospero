@@ -389,6 +389,19 @@ def main():
             r.check(f"M2 dynamic exec: {what}", what in dynlib_checks(dyn_out, "dynlib_test"), "")
         r.check("M2 libkernel double reaches its pre-599 marker",
                 re.search(r"^self-entry: libkernel before 599$", dyn_out, re.M) is not None, dyn_out)
+        # op-s98.6: our own missing imports; the native observer waits for
+        # exact child statuses and checks its personality/allocation count.
+        o = r.sh("cd /root/orbis; ./exec_errno_native unresolved /root/orbis/dynlib/unresolved_test;"
+                 " echo unresolved-rc=$?")
+        r.check("M2 unresolved JMP_SLOT: 599 succeeds, exact sentinels, only callers die SIGBUS",
+                rc_of(o).get("unresolved-rc") == 0
+                and result_of(o).get("unresolved-result") ==
+                "observe exit 0, two SIGBUS, native parent alive, no sce_dynlib leak"
+                and len(re.findall(r"^unresolved: 599 success, both JMPREL sentinels exact$", o, re.M)) == 3
+                and len(re.findall(r"^unresolved: wrapper PLT bindings match real exports$", o, re.M)) == 3
+                and len(re.findall(r"^unresolved: later 594 provider and repeated 599 preserve sentinels$", o, re.M)) == 3
+                and len(re.findall(r"^unresolved: strong DATA and weak imports still refused ENOENT$", o, re.M)) == 3,
+                o)
         o = r.sh("cd /root/orbis/dynlib; M2_ENTRY=ok ./dynlib_test.self m2 self;"
                  " echo wrapped-dynlib-rc=$?; cd /root/orbis", 300)
         r.check("M2 dynamic fake SELF runs through libkernel and passes every dynlib check",

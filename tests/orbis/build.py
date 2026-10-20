@@ -287,7 +287,88 @@ def build_dynlib(orbsdk, out, dest, objdir):
         run([sys.executable, elf_py, "build", obj, "--oelf", target,
              "--prx", os.path.join(work, variant + ".self"), "--module-name", "libkernel",
              "--export", "testkernel_cookie", "--nids", db], stdin=subprocess.DEVNULL)
-    return {n: sha256(os.path.join(dest, "dynlib", n)) for n in ("testmod.prx", "dynlib_test")}
+    # op-s98.6: missing imports in our own module, with a real loaded provider.
+    unresolved_elf = os.path.join(work, "unresolved.elf")
+    run([cc, *common, "-fPIC", "-shared", "-Wl,--no-undefined", *link,
+         os.path.join(src, "unresolved.c"), os.path.join(stubs, "testmod.so"),
+         "-o", unresolved_elf])
+    unresolved_oelf = os.path.join(dest, "dynlib", "unresolved.prx")
+    run([sys.executable, elf_py, "build", unresolved_elf, "--oelf", unresolved_oelf,
+         "--prx", os.path.join(work, "unresolved.self"), "--module-name", "unresolved",
+         "--export", "unresolved_value", "--export", "unresolved_call",
+         "--nids", db, "--emit-import-db", db], stdin=subprocess.DEVNULL)
+    prepare_unresolved(unresolved_oelf, work)
+    # A later 594 can supply both missing NIDs in the same module/library.
+    # Do not publish this variant to the build-time import database.
+    provider_elf = os.path.join(work, "unresolved-provider.elf")
+    run([cc, *common, "-Dtestmod_add=m2_missing_first",
+         "-Dtestmod_name_ok=m2_missing_second", "-fPIC", "-fsemantic-interposition",
+         "-shared", "-Wl,--no-undefined", *link, os.path.join(src, "testmod.c"),
+         "-o", provider_elf])
+    run([sys.executable, elf_py, "build", provider_elf, "--oelf",
+         os.path.join(dest, "dynlib", "unresolved-provider.prx"), "--prx",
+         os.path.join(work, "unresolved-provider.self"), "--module-name", "testmod",
+         "--export", "m2_missing_first", "--export", "m2_missing_second"],
+        stdin=subprocess.DEVNULL)
+    run([sys.executable, nids_py, "stubs", "--db", db, "--out", stubs, "--llvm-bin", llvm_bin],
+        stdin=subprocess.DEVNULL)
+    unresolved_exe = os.path.join(work, "unresolved-main.elf")
+    run([cc, *common, "-I", work, "-fPIE", "-pie",
+         "-Wl,--dynamic-linker=/libexec/ld-elf.so.1", *link,
+         os.path.join(src, "unresolved_start.S"), os.path.join(src, "unresolved_main.c"),
+         os.path.join(stubs, "unresolved.so"), "-o", unresolved_exe])
+    run([sys.executable, elf_py, "build", unresolved_exe, "--oelf",
+         os.path.join(dest, "dynlib", "unresolved_test"), "--eboot",
+         os.path.join(work, "unresolved-eboot.bin"), "--nids", db], stdin=subprocess.DEVNULL)
+    os.chmod(os.path.join(dest, "dynlib", "unresolved_test"), 0o755)
+    return {n: sha256(os.path.join(dest, "dynlib", n)) for n in
+            ("testmod.prx", "dynlib_test", "unresolved.prx", "unresolved_test",
+             "unresolved-data.prx", "unresolved-r64.prx", "unresolved-weak.prx",
+             "unresolved-provider.prx")}
+
+
+def prepare_unresolved(path, work):
+    """Rename only our fixture's two import NIDs; preserve provider identities.
+
+    Compute the expected values from the finished JMPREL, not symbol order.
+    Negative variants change one relocation/binding, leaving valid metadata.
+    """
+    from dynlib_oracle import nid
+    data = bytearray(open(path, "rb").read())
+    dl = next(h for _, _, h in phdrs(data) if h[0] == PT_SCE_DYNLIBDATA)[2]
+    def tag(t):
+        return struct.unpack_from("<Q", data, dyn_entry(data, t))[0]
+    strings, symbols = dl + tag(DT_SCE_STRTAB), dl + tag(0x61000039)
+    entries = list(range(dl + tag(0x61000029),
+                         dl + tag(0x61000029) + tag(0x6100002d), 24))
+    found = {}
+    for index, off in enumerate(entries):
+        _, info, addend = struct.unpack_from("<QQq", data, off)
+        sym = symbols + (info >> 32) * 24
+        nameoff, binding, _, section = struct.unpack_from("<IBBH", data, sym)
+        name = strings + nameoff
+        for old, new, key in (("testmod_add", "m2_missing_first", "FIRST"),
+                              ("testmod_name_ok", "m2_missing_second", "SECOND")):
+            if data[name:name + 11] != nid(old).encode():
+                continue
+            assert binding == 0x12 and section == 0 and info & 0xffffffff == 7 and addend == 0
+            assert key not in found
+            data[name:name + 11] = nid(new).encode()
+            found[key] = (index, off, sym)
+    assert set(found) == {"FIRST", "SECOND"}
+    open(path, "wb").write(data)
+    with open(os.path.join(work, "unresolved_expected.h"), "w") as f:
+        for key, (index, _, _) in found.items():
+            f.write(f"#define M2_EXPECTED_{key} 0x{0xeffffffe00000000 | index:016x}UL\n")
+    for suffix, kind in (("data", 6), ("r64", 1), ("weak", None)):
+        variant = bytearray(data)
+        _, off, sym = found["FIRST"]
+        if kind is None:
+            variant[sym + 4] = 0x22       # STB_WEAK, STT_FUNC
+        else:
+            struct.pack_into("<I", variant, off + 8, kind)
+            variant[sym + 4] = 0x11       # STB_GLOBAL, STT_OBJECT
+        open(os.path.join(os.path.dirname(path), f"unresolved-{suffix}.prx"), "wb").write(variant)
 
 
 PT_TLS = 7

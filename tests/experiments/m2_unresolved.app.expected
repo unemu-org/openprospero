@@ -1,0 +1,125 @@
+<118>run.begin m2_unresolved
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.unresolved observe-only manifest libc-11.00-f7e625743963; no missing function calls
+<118>sce.unresolved firmware rc 0 sw 0x11008001
+<118>sce.unresolved 592 rc 0 failed 0 count 31
+<118>sce.unresolved module h 0 name eboot.bin segments 2
+<118>sce.unresolved segment h 0 index 0 addr 0x400000 size 0xac000 prot 0x5
+<118>sce.unresolved segment h 0 index 1 addr 0x4b8000 size 0x74000 prot 0x3
+<118>sce.unresolved module h 8193 name libkernel.sprx segments 2
+<118>sce.unresolved segment h 8193 index 0 addr 0x800000000 size 0x54000 prot 0x5
+<118>sce.unresolved segment h 8193 index 1 addr 0x800058000 size 0x38000 prot 0x3
+<118>sce.unresolved module h 2 name libSceLibcInternal.sprx segments 2
+<118>sce.unresolved segment h 2 index 0 addr 0x800090000 size 0x134000 prot 0x5
+<118>sce.unresolved segment h 2 index 1 addr 0x8001cc000 size 0x1c000 prot 0x3
+<118>sce.unresolved module h 17 name libSceSysmodule.sprx segments 2
+<118>sce.unresolved segment h 17 index 0 addr 0x8001e8000 size 0xc000 prot 0x5
+<118>sce.unresolved segment h 17 index 1 addr 0x8001f8000 size 0xc000 prot 0x3
+<118>sce.unresolved module h 19 name libSceDiscMap.sprx segments 2
+<118>sce.unresolved segment h 19 index 0 addr 0x800288000 size 0x4000 prot 0x5
+<118>sce.unresolved segment h 19 index 1 addr 0x800290000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 20 name libSceFios2.prx segments 2
+<118>sce.unresolved segment h 20 index 0 addr 0x800294000 size 0x4000 prot 0x5
+<118>sce.unresolved segment h 20 index 1 addr 0x8002a0000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 21 name libc.prx segments 2
+<118>sce.unresolved segment h 21 index 0 addr 0x8002a4000 size 0x4000 prot 0x5
+<118>sce.unresolved segment h 21 index 1 addr 0x8002b0000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 22 name libSceNet.sprx segments 2
+<118>sce.unresolved segment h 22 index 0 addr 0x8002b4000 size 0x38000 prot 0x5
+<118>sce.unresolved segment h 22 index 1 addr 0x8002f0000 size 0x114000 prot 0x3
+<118>sce.unresolved module h 37 name libSceIpmi.sprx segments 2
+<118>sce.unresolved segment h 37 index 0 addr 0x800404000 size 0xc000 prot 0x5
+<118>sce.unresolved segment h 37 index 1 addr 0x800414000 size 0x14000 prot 0x3
+<118>sce.unresolved module h 38 name libSceMbus.sprx segments 2
+<118>sce.unresolved segment h 38 index 0 addr 0x800428000 size 0xc000 prot 0x5
+<118>sce.unresolved segment h 38 index 1 addr 0x800438000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 39 name libSceRegMgr.sprx segments 2
+<118>sce.unresolved segment h 39 index 0 addr 0x80043c000 size 0x4000 prot 0x5
+<118>sce.unresolved segment h 39 index 1 addr 0x800444000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 40 name libSceRtc.sprx segments 2
+<118>sce.unresolved segment h 40 index 0 addr 0x800448000 size 0x8000 prot 0x5
+<118>sce.unresolved segment h 40 index 1 addr 0x800454000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 41 name libSceAvSetting.sprx segments 2
+<118>sce.unresolved segment h 41 index 0 addr 0x800458000 size 0xc000 prot 0x5
+<118>sce.unresolved segment h 41 index 1 addr 0x800468000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 42 name libSceVideoOut.sprx segments 2
+<118>sce.unresolved segment h 42 index 0 addr 0x80046c000 size 0x18000 prot 0x5
+<118>sce.unresolved segment h 42 index 1 addr 0x800488000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 43 name libSceGnmDriver.sprx segments 2
+<118>sce.unresolved segment h 43 index 0 addr 0x80048c000 size 0xc000 prot 0x5
+<118>sce.unresolved segment h 43 index 1 addr 0x80049c000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 45 name libSceAudioOut.sprx segments 2
+<118>sce.unresolved segment h 45 index 0 addr 0x8004a0000 size 0x18000 prot 0x5
+<118>sce.unresolved segment h 45 index 1 addr 0x8004bc000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 46 name libSceAudioIn.sprx segments 2
+<118>sce.unresolved segment h 46 index 0 addr 0x8004c0000 size 0x8000 prot 0x5
+<118>sce.unresolved segment h 46 index 1 addr 0x8004cc000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 49 name libSceAjm.sprx segments 2
+<118>sce.unresolved segment h 49 index 0 addr 0x8004d0000 size 0x4000 prot 0x5
+<118>sce.unresolved segment h 49 index 1 addr 0x8004d8000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 50 name libScePad.sprx segments 2
+<118>sce.unresolved segment h 50 index 0 addr 0x8004dc000 size 0xc000 prot 0x5
+<118>sce.unresolved segment h 50 index 1 addr 0x8004ec000 size 0x8000 prot 0x3
+<118>sce.unresolved module h 51 name libSceCamera.sprx segments 2
+<118>sce.unresolved segment h 51 index 0 addr 0x8004f4000 size 0x14000 prot 0x5
+<118>sce.unresolved segment h 51 index 1 addr 0x80050c000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 54 name libSceNetCtl.sprx segments 2
+<118>sce.unresolved segment h 54 index 0 addr 0x800510000 size 0x8000 prot 0x5
+<118>sce.unresolved segment h 54 index 1 addr 0x80051c000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 56 name libSceHttp.sprx segments 2
+<118>sce.unresolved segment h 56 index 0 addr 0x800520000 size 0x38000 prot 0x5
+<118>sce.unresolved segment h 56 index 1 addr 0x80055c000 size 0x8000 prot 0x3
+<118>sce.unresolved module h 58 name libSceSsl2.sprx segments 2
+<118>sce.unresolved segment h 58 index 0 addr 0x800564000 size 0x13c000 prot 0x5
+<118>sce.unresolved segment h 58 index 1 addr 0x8006bc000 size 0x8000 prot 0x3
+<118>sce.unresolved module h 60 name libSceNpCommon.sprx segments 2
+<118>sce.unresolved segment h 60 index 0 addr 0x8006c4000 size 0x44000 prot 0x5
+<118>sce.unresolved segment h 60 index 1 addr 0x80070c000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 61 name libSceNpManager.sprx segments 2
+<118>sce.unresolved segment h 61 index 0 addr 0x800710000 size 0x54000 prot 0x5
+<118>sce.unresolved segment h 61 index 1 addr 0x800768000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 104 name libSceNpWebApi.sprx segments 2
+<118>sce.unresolved segment h 104 index 0 addr 0x80076c000 size 0x18000 prot 0x5
+<118>sce.unresolved segment h 104 index 1 addr 0x800788000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 105 name libSceSaveData.sprx segments 2
+<118>sce.unresolved segment h 105 index 0 addr 0x80078c000 size 0x48000 prot 0x5
+<118>sce.unresolved segment h 105 index 1 addr 0x8007d8000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 106 name libSceSystemService.sprx segments 2
+<118>sce.unresolved segment h 106 index 0 addr 0x8007dc000 size 0x3c000 prot 0x5
+<118>sce.unresolved segment h 106 index 1 addr 0x80081c000 size 0xc000 prot 0x3
+<118>sce.unresolved module h 122 name libSceUserService.sprx segments 2
+<118>sce.unresolved segment h 122 index 0 addr 0x800828000 size 0x10000 prot 0x5
+<118>sce.unresolved segment h 122 index 1 addr 0x80083c000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 123 name libSceCommonDialog.sprx segments 2
+<118>sce.unresolved segment h 123 index 0 addr 0x800840000 size 0x4000 prot 0x5
+<118>sce.unresolved segment h 123 index 1 addr 0x800848000 size 0x4000 prot 0x3
+<118>sce.unresolved module h 125 name libSceSysUtil.sprx segments 2
+<118>sce.unresolved segment h 125 index 0 addr 0x80084c000 size 0x4000 prot 0x5
+<118>sce.unresolved segment h 125 index 1 addr 0x800854000 size 0x4000 prot 0x3
+<118>sce.unresolved libc h 2 bias 0x800090000 anchors match
+<118>sce.unresolved control getpid slot +0x137ee0 read 1 value 0x8000006f0 export_match 1
+<118>sce.unresolved control sceKernelGetProcParam slot +0x137f90 read 1 value 0x80001a790 export_match 1
+<118>sce.unresolved control scePthreadSelf slot +0x137ff0 read 1 value 0x800014130 export_match 1
+<118>sce.unresolved binding Qsxbb+aty0U#A#B name __getcwd slot +0x138180 value 0xeffffffe00000054 kind unreadable-nonzero
+<118>sce.unresolved lookup-summary Qsxbb+aty0U absent 31 errors 0
+<118>sce.unresolved binding cjt-4ySmYTs#A#B name fork slot +0x138150 value 0xeffffffe0000004e kind unreadable-nonzero
+<118>sce.unresolved lookup-summary cjt-4ySmYTs absent 31 errors 0
+<118>sce.unresolved binding t6haf4s-eE0#A#B name fstatat slot +0x1381a8 value 0xeffffffe00000059 kind unreadable-nonzero
+<118>sce.unresolved lookup-summary t6haf4s-eE0 absent 31 errors 0
+<118>sce.unresolved binding Pd7KtJ1gybk#A#B name link slot +0x138288 value 0xeffffffe00000075 kind unreadable-nonzero
+<118>sce.unresolved lookup-summary Pd7KtJ1gybk absent 31 errors 0
+<118>sce.unresolved binding oc98+zOImus#A#B name pathconf slot +0x138238 value 0xeffffffe0000006b kind unreadable-nonzero
+<118>sce.unresolved lookup-summary oc98+zOImus absent 31 errors 0
+<118>sce.unresolved binding pd02UI9TbOA#A#B name readlink slot +0x138268 value 0xeffffffe00000071 kind unreadable-nonzero
+<118>sce.unresolved lookup-summary pd02UI9TbOA absent 31 errors 0
+<118>sce.unresolved binding 8fryvN6BDtY#A#B name setpgid slot +0x1381f0 value 0xeffffffe00000062 kind unreadable-nonzero
+<118>sce.unresolved lookup-summary 8fryvN6BDtY absent 31 errors 0
+<118>sce.unresolved binding edJoqV2FIWs#A#B name setsid slot +0x138158 value 0xeffffffe0000004f kind unreadable-nonzero
+<118>sce.unresolved lookup-summary edJoqV2FIWs absent 31 errors 0
+<118>sce.unresolved binding ngZnQWyUvGI#A#B name statfs slot +0x138230 value 0xeffffffe0000006a kind unreadable-nonzero
+<118>sce.unresolved lookup-summary ngZnQWyUvGI absent 31 errors 0
+<118>sce.unresolved binding 9jJTRrWCWK0#A#B name vfork slot +0x1381d8 value 0xeffffffe0000005f kind unreadable-nonzero
+<118>sce.unresolved lookup-summary 9jJTRrWCWK0 absent 31 errors 0
+<118>sce.unresolved summary observed 10 zero 0 export_matches 0 stable 1; other targets require semantic analysis, never call them
+<118>run.end m2_unresolved
