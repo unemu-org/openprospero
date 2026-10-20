@@ -31,6 +31,14 @@ Usługi komunikują się swoimi transportami, które kernel obsługuje natywnie.
   (budżety, authinfo, `/user/data`, urządzenia `mbus`, `sbl_srv`, `authmgr`; S22 §6). Otwarte
   implementacje pozostają celem M6, jak w „Cel” wyżej; tymczasowy zamiennik tylko za zgodą
   właściciela.
+- **Start SceSysCore → SceShellCore (S23 (`op-5ry.59`), `docs/research/s23-syscore-boot.md`).**
+  SysCore 11.00 w statycznie sprawdzonej ścieżce nie wymaga PID 1 (brak testu `getpid()==1`,
+  brak `getppid`, `wait4(-1)` działa dla zwykłego procesu), więc roboczo startuje jako dziecko
+  `opsupervisor`. Przed nim musi istnieć stan bootu, który na konsoli tworzy wcześniejszy init:
+  flaga `SceBootStatusFlags`, budżety, `/user/data`, authinfo i typ procesu; SysCore uruchamia
+  ShellCore przez rfork+exec i czeka kqueue. Pomocnicze procesy (audiod, compositor, proxy
+  wideo, decid) da się pominąć dopiero na działającej bazie, po jednym. Plan dziewięciu kroków
+  i obserwacje do potwierdzenia na konsoli są w notatce; werdykt o PID 1 pozostaje do pomiaru.
 - **Secure processor:** usługi zależne od SAMU (klucze, savedata, licencje) dostają warstwę stubów
   „fake SBL” z jawną semantyką każdej operacji. Stub nie udaje sukcesu tam, gdzie oryginał zwróciłby
   błąd, a każde użycie trafia do tracingu.
