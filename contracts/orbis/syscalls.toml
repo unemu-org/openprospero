@@ -53,7 +53,8 @@ nr = 3
 name = "read"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x27d0]"   # stub @0x27d0 (export DRuBt2pvICk)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#3 read returns input bytes and EBADF for a bad fd"
 
 [[syscall]]
 nr = 4
@@ -132,7 +133,8 @@ nr = 20
 name = "getpid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x6f0]"   # stub @0x6f0 (export HoLVWNanBBc)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#20 getpid matches the execing shell PID"
 
 [[syscall]]
 nr = 21
@@ -631,7 +633,8 @@ nr = 121
 name = "writev"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2930]"   # stub @0x2930 (export YSHRBRLn2pI)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#121 writev writes both vectors and rejects a bad fd"
 
 [[syscall]]
 nr = 122
@@ -941,7 +944,8 @@ nr = 240
 name = "nanosleep"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2730]"   # stub @0x2730 (export NhpspxdjEKU)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#240 nanosleep accepts zero time and rejects NULL"
 
 [[syscall]]
 nr = 251
@@ -955,7 +959,8 @@ nr = 253
 name = "issetugid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1190]"   # stub @0x1190 (export AxUhC3zNrhk)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#253 issetugid is zero for this ordinary executable"
 
 [[syscall]]
 nr = 254
@@ -1150,7 +1155,8 @@ nr = 331
 name = "sched_yield"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x12f0]"   # stub @0x12f0 (export 6XG4B33N09g)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#331 sched_yield succeeds"
 
 [[syscall]]
 nr = 332
@@ -1193,7 +1199,8 @@ nr = 340
 name = "sigprocmask"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a70]"   # stub @0x2a70 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#340 sigprocmask sets and restores masks; how 99 needs a set to fail"
 
 [[syscall]]
 nr = 341
@@ -1389,7 +1396,8 @@ nr = 416
 name = "sigaction"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a50]"   # stub @0x2a50 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#416 sigaction round trips SIG_IGN and rejects signals 0 and 200"
 
 [[syscall]]
 nr = 429
@@ -1410,35 +1418,43 @@ nr = 431
 name = "thr_exit"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1570]"   # stub @0x1570 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#431 thr_exit writes completion and removes the child TID without returning"
 
 [[syscall]]
 nr = 432
 name = "thr_self"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1590]"   # stub @0x1590 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#432 thr_self writes a positive TID and rejects NULL"
 
 [[syscall]]
 nr = 433
 name = "thr_kill"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x15b0]"   # stub @0x15b0 (no export)
-class = "freebsd"
-status = "missing"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "S06 PS4 11.00: thr_kill(-1, 0) succeeds even without another thread; preserve other FreeBSD errors"
+proto = "int orbis_thr_kill(long id, int sig);"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#433 thr_kill finds self and accepts the measured minus-one probe"
 
 [[syscall]]
 nr = 434
 name = "_umtx_lock"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x15d0]"   # stub @0x15d0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#434 COMPAT10 umtx_lock acquires the owner word and rejects NULL"
 
 [[syscall]]
 nr = 435
 name = "_umtx_unlock"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x15f0]"   # stub @0x15f0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#435 COMPAT10 umtx_unlock clears the owner word and rejects NULL"
 
 [[syscall]]
 nr = 441
@@ -1475,7 +1491,8 @@ nr = 455
 name = "thr_new"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16b0]"   # stub @0x16b0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#455 thr_new starts a thread with matching TIDs and validates pointer and size"
 
 [[syscall]]
 nr = 456
@@ -1536,8 +1553,12 @@ status = "missing"
 nr = 464
 name = "thr_set_name"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16f0]"   # stub @0x16f0 (no export)
-class = "freebsd"
-status = "missing"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "S06 PS4 11.00: thr_set_name(-1, valid name) succeeds; preserve copyin errors and other ids"
+proto = "int orbis_thr_set_name(long id, _In_z_ const char *name);"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#464 thr_set_name names self and accepts the measured minus-one probe"
 
 [[syscall]]
 nr = 465
@@ -1551,7 +1572,8 @@ nr = 466
 name = "rtprio_thread"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1710]"   # stub @0x1710 (export 2I2RV6LyNng)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#466 rtprio_thread reads normal priority and rejects function 99"
 
 [[syscall]]
 nr = 475
@@ -1583,7 +1605,8 @@ nr = 478
 name = "lseek"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2970]"   # stub @0x2970 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#478 lseek rewinds a regular fd and rejects a bad fd"
 
 [[syscall]]
 nr = 479
@@ -1611,7 +1634,8 @@ nr = 482
 name = "shm_open"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1750]"   # stub @0x1750 (export QuJYZ2KVGGQ)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#482 COMPAT12 shm_open creates a new shm descriptor, closes it and rejects NULL"
 
 [[syscall]]
 nr = 483
@@ -1646,7 +1670,8 @@ nr = 487
 name = "cpuset_getaffinity"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17b0]"   # stub @0x17b0 (export Pdgml4rbxYk)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/start_syscalls.c#487 cpuset_getaffinity returns CPUs and rejects a bad mask pointer"
 
 [[syscall]]
 nr = 488

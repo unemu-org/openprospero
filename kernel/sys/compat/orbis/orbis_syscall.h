@@ -5,17 +5,36 @@
  */
 
 #define	ORBIS_SYS__exit	1
+#define	ORBIS_SYS_read	3
 #define	ORBIS_SYS_write	4
 #define	ORBIS_SYS_close	6
+#define	ORBIS_SYS_getpid	20
 #define	ORBIS_SYS_orbis_munmap	73
 #define	ORBIS_SYS_orbis_mprotect	74
+#define	ORBIS_SYS_writev	121
 #define	ORBIS_SYS_orbis_sysarch	165
 #define	ORBIS_SYS_orbis_sysctl	202
 #define	ORBIS_SYS_orbis_clock_gettime	232
 #define	ORBIS_SYS_orbis_clock_getres	234
+#define	ORBIS_SYS_nanosleep	240
+#define	ORBIS_SYS_issetugid	253
+#define	ORBIS_SYS_sched_yield	331
+#define	ORBIS_SYS_sigprocmask	340
 #define	ORBIS_SYS_kqueue	362
 #define	ORBIS_SYS_orbis_kevent	363
+#define	ORBIS_SYS_sigaction	416
+#define	ORBIS_SYS_thr_exit	431
+#define	ORBIS_SYS_thr_self	432
+#define	ORBIS_SYS_orbis_thr_kill	433
+#define	ORBIS_SYS_freebsd10__umtx_lock	434
+#define	ORBIS_SYS_freebsd10__umtx_unlock	435
+#define	ORBIS_SYS_thr_new	455
+#define	ORBIS_SYS_orbis_thr_set_name	464
+#define	ORBIS_SYS_rtprio_thread	466
 #define	ORBIS_SYS_orbis_mmap	477
+#define	ORBIS_SYS_lseek	478
+#define	ORBIS_SYS_freebsd12_shm_open	482
+#define	ORBIS_SYS_cpuset_getaffinity	487
 #define	ORBIS_SYS_dynlib_dlsym	591
 #define	ORBIS_SYS_dynlib_get_list	592
 #define	ORBIS_SYS_dynlib_load_prx	594

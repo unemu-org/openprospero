@@ -19,6 +19,15 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* read */
+	case 3: {
+		struct read_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->buf; /* void * */
+		uarg[a++] = p->nbyte; /* size_t */
+		*n_args = 3;
+		break;
+	}
 	/* write */
 	case 4: {
 		struct write_args *p = params;
@@ -35,6 +44,11 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* getpid */
+	case 20: {
+		*n_args = 0;
+		break;
+	}
 	/* orbis_munmap */
 	case 73: {
 		struct orbis_munmap_args *p = params;
@@ -49,6 +63,15 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = (intptr_t)p->addr; /* void * */
 		uarg[a++] = p->len; /* size_t */
 		iarg[a++] = p->prot; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* writev */
+	case 121: {
+		struct writev_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->iovp; /* const struct iovec * */
+		uarg[a++] = p->iovcnt; /* u_int */
 		*n_args = 3;
 		break;
 	}
@@ -88,6 +111,33 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
+	/* nanosleep */
+	case 240: {
+		struct nanosleep_args *p = params;
+		uarg[a++] = (intptr_t)p->rqtp; /* const struct timespec * */
+		uarg[a++] = (intptr_t)p->rmtp; /* struct timespec * */
+		*n_args = 2;
+		break;
+	}
+	/* issetugid */
+	case 253: {
+		*n_args = 0;
+		break;
+	}
+	/* sched_yield */
+	case 331: {
+		*n_args = 0;
+		break;
+	}
+	/* sigprocmask */
+	case 340: {
+		struct sigprocmask_args *p = params;
+		iarg[a++] = p->how; /* int */
+		uarg[a++] = (intptr_t)p->set; /* const sigset_t * */
+		uarg[a++] = (intptr_t)p->oset; /* sigset_t * */
+		*n_args = 3;
+		break;
+	}
 	/* kqueue */
 	case 362: {
 		*n_args = 0;
@@ -105,6 +155,62 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 6;
 		break;
 	}
+	/* sigaction */
+	case 416: {
+		struct sigaction_args *p = params;
+		iarg[a++] = p->sig; /* int */
+		uarg[a++] = (intptr_t)p->act; /* const struct sigaction * */
+		uarg[a++] = (intptr_t)p->oact; /* struct sigaction * */
+		*n_args = 3;
+		break;
+	}
+	/* thr_exit */
+	case 431: {
+		struct thr_exit_args *p = params;
+		uarg[a++] = (intptr_t)p->state; /* long * */
+		*n_args = 1;
+		break;
+	}
+	/* thr_self */
+	case 432: {
+		struct thr_self_args *p = params;
+		uarg[a++] = (intptr_t)p->id; /* long * */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_thr_kill */
+	case 433: {
+		struct orbis_thr_kill_args *p = params;
+		iarg[a++] = p->id; /* long */
+		iarg[a++] = p->sig; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* thr_new */
+	case 455: {
+		struct thr_new_args *p = params;
+		uarg[a++] = (intptr_t)p->param; /* struct thr_param * */
+		iarg[a++] = p->param_size; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* orbis_thr_set_name */
+	case 464: {
+		struct orbis_thr_set_name_args *p = params;
+		iarg[a++] = p->id; /* long */
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		*n_args = 2;
+		break;
+	}
+	/* rtprio_thread */
+	case 466: {
+		struct rtprio_thread_args *p = params;
+		iarg[a++] = p->function; /* int */
+		iarg[a++] = p->lwpid; /* lwpid_t */
+		uarg[a++] = (intptr_t)p->rtp; /* struct rtprio * */
+		*n_args = 3;
+		break;
+	}
 	/* orbis_mmap */
 	case 477: {
 		struct orbis_mmap_args *p = params;
@@ -115,6 +221,26 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		iarg[a++] = p->fd; /* int */
 		iarg[a++] = p->pos; /* off_t */
 		*n_args = 6;
+		break;
+	}
+	/* lseek */
+	case 478: {
+		struct lseek_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->offset; /* off_t */
+		iarg[a++] = p->whence; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* cpuset_getaffinity */
+	case 487: {
+		struct cpuset_getaffinity_args *p = params;
+		iarg[a++] = p->level; /* cpulevel_t */
+		iarg[a++] = p->which; /* cpuwhich_t */
+		iarg[a++] = p->id; /* id_t */
+		uarg[a++] = p->cpusetsize; /* size_t */
+		uarg[a++] = (intptr_t)p->mask; /* cpuset_t * */
+		*n_args = 5;
 		break;
 	}
 	/* dynlib_dlsym */
@@ -228,6 +354,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* read */
+	case 3:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland void *";
+			break;
+		case 2:
+			p = "size_t";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* write */
 	case 4:
 		switch (ndx) {
@@ -254,6 +396,9 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* getpid */
+	case 20:
+		break;
 	/* orbis_munmap */
 	case 73:
 		switch (ndx) {
@@ -278,6 +423,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* writev */
+	case 121:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const struct iovec *";
+			break;
+		case 2:
+			p = "u_int";
 			break;
 		default:
 			break;
@@ -347,6 +508,41 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* nanosleep */
+	case 240:
+		switch (ndx) {
+		case 0:
+			p = "userland const struct timespec *";
+			break;
+		case 1:
+			p = "userland struct timespec *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* issetugid */
+	case 253:
+		break;
+	/* sched_yield */
+	case 331:
+		break;
+	/* sigprocmask */
+	case 340:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const sigset_t *";
+			break;
+		case 2:
+			p = "userland sigset_t *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* kqueue */
 	case 362:
 		break;
@@ -375,6 +571,97 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* sigaction */
+	case 416:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const struct sigaction *";
+			break;
+		case 2:
+			p = "userland struct sigaction *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* thr_exit */
+	case 431:
+		switch (ndx) {
+		case 0:
+			p = "userland long *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* thr_self */
+	case 432:
+		switch (ndx) {
+		case 0:
+			p = "userland long *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_thr_kill */
+	case 433:
+		switch (ndx) {
+		case 0:
+			p = "long";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* thr_new */
+	case 455:
+		switch (ndx) {
+		case 0:
+			p = "userland struct thr_param *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_thr_set_name */
+	case 464:
+		switch (ndx) {
+		case 0:
+			p = "long";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* rtprio_thread */
+	case 466:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "lwpid_t";
+			break;
+		case 2:
+			p = "userland struct rtprio *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_mmap */
 	case 477:
 		switch (ndx) {
@@ -395,6 +682,44 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 5:
 			p = "off_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* lseek */
+	case 478:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "off_t";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* cpuset_getaffinity */
+	case 487:
+		switch (ndx) {
+		case 0:
+			p = "cpulevel_t";
+			break;
+		case 1:
+			p = "cpuwhich_t";
+			break;
+		case 2:
+			p = "id_t";
+			break;
+		case 3:
+			p = "size_t";
+			break;
+		case 4:
+			p = "userland cpuset_t *";
 			break;
 		default:
 			break;
@@ -566,6 +891,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "void";
 		break;
+	/* read */
+	case 3:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
 	/* write */
 	case 4:
 		if (ndx == 0 || ndx == 1)
@@ -576,6 +906,8 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* getpid */
+	case 20:
 	/* orbis_munmap */
 	case 73:
 		if (ndx == 0 || ndx == 1)
@@ -585,6 +917,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	case 74:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
+		break;
+	/* writev */
+	case 121:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
 		break;
 	/* orbis_sysarch */
 	case 165:
@@ -606,6 +943,20 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* nanosleep */
+	case 240:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* issetugid */
+	case 253:
+	/* sched_yield */
+	case 331:
+	/* sigprocmask */
+	case 340:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* kqueue */
 	case 362:
 	/* orbis_kevent */
@@ -613,10 +964,55 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* sigaction */
+	case 416:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* thr_exit */
+	case 431:
+		if (ndx == 0 || ndx == 1)
+			p = "void";
+		break;
+	/* thr_self */
+	case 432:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_thr_kill */
+	case 433:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* thr_new */
+	case 455:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_thr_set_name */
+	case 464:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* rtprio_thread */
+	case 466:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_mmap */
 	case 477:
 		if (ndx == 0 || ndx == 1)
 			p = "void *";
+		break;
+	/* lseek */
+	case 478:
+		if (ndx == 0 || ndx == 1)
+			p = "off_t";
+		break;
+	/* cpuset_getaffinity */
+	case 487:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
 		break;
 	/* dynlib_dlsym */
 	case 591:

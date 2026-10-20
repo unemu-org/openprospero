@@ -21,7 +21,15 @@
 		    int rval
 		);
 	}
-2-3	AUE_NULL	UNIMPL	nosys
+2	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x27d0]
+3	AUE_READ	NOPROTO {
+		ssize_t read(
+		    int fd,
+		    _Out_writes_bytes_(nbyte) void *buf,
+		    size_t nbyte
+		);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2910]
 4	AUE_WRITE	NOPROTO {
 		ssize_t write(
@@ -37,7 +45,12 @@
 		    int fd
 		);
 	}
-7-72	AUE_NULL	UNIMPL	nosys
+7-19	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x6f0]
+20	AUE_GETPID	NOPROTO {
+		pid_t getpid(void);
+	}
+21-72	AUE_NULL	UNIMPL	nosys
 ; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x9f0]
 73	AUE_MUNMAP	STD {
 		int orbis_munmap(
@@ -53,7 +66,16 @@
 		    int prot
 		);
 	}
-75-164	AUE_NULL	UNIMPL	nosys
+75-120	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2930]
+121	AUE_WRITEV	NOPROTO {
+		ssize_t writev(
+		    int fd,
+		    _In_reads_(iovcnt) _Contains_long_ptr_ const struct iovec *iovp,
+		    u_int iovcnt
+		);
+	}
+122-164	AUE_NULL	UNIMPL	nosys
 ; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf70]
 165	AUE_SYSARCH	STD {
 		int orbis_sysarch(
@@ -89,7 +111,34 @@
 		    _Out_ _Contains_long_timet_ struct timespec *tp
 		);
 	}
-235-361	AUE_NULL	UNIMPL	nosys
+235-239	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2730]
+240	AUE_NULL	NOPROTO {
+		int nanosleep(
+		    _In_ _Contains_long_timet_ const struct timespec *rqtp,
+		    _Out_opt_ _Contains_long_timet_ struct timespec *rmtp
+		);
+	}
+241-252	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1190]
+253	AUE_ISSETUGID	NOPROTO {
+		int issetugid(void);
+	}
+254-330	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x12f0]
+331	AUE_NULL	NOPROTO {
+		int sched_yield(void);
+	}
+332-339	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a70]
+340	AUE_SIGPROCMASK	NOPROTO {
+		int sigprocmask(
+		    int how,
+		    _In_opt_ const sigset_t *set,
+		    _Out_opt_ sigset_t *oset
+		);
+	}
+341-361	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1390]
 362	AUE_KQUEUE	NOPROTO {
 		int kqueue(void);
@@ -105,7 +154,73 @@
 		    _In_opt_ const struct timespec *timeout
 		);
 	}
-364-476	AUE_NULL	UNIMPL	nosys
+364-415	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a50]
+416	AUE_SIGACTION	NOPROTO {
+		int sigaction(
+		    int sig,
+		    _In_opt_ _Contains_ptr_ const struct sigaction *act,
+		    _Out_opt_ _Contains_ptr_ struct sigaction *oact
+		);
+	}
+417-430	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1570]
+431	AUE_THR_EXIT	NOPROTO {
+		void thr_exit(
+		    _Out_opt_ long *state
+		);
+	}
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1590]
+432	AUE_NULL	NOPROTO {
+		int thr_self(
+		    _Out_ long *id
+		);
+	}
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x15b0]
+433	AUE_THR_KILL	STD {
+		int orbis_thr_kill(
+		    long id,
+		    int sig
+		);
+	}
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x15d0]
+434	AUE_NULL	COMPAT10|NOPROTO {
+		int _umtx_lock(
+		    _Inout_ struct umtx *umtx
+		);
+	}
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x15f0]
+435	AUE_NULL	COMPAT10|NOPROTO {
+		int _umtx_unlock(
+		    _Inout_ struct umtx *umtx
+		);
+	}
+436-454	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16b0]
+455	AUE_THR_NEW	NOPROTO {
+		int thr_new(
+		    _In_ _Contains_long_ptr_ struct thr_param *param,
+		    int param_size
+		);
+	}
+456-463	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16f0]
+464	AUE_NULL	STD {
+		int orbis_thr_set_name(
+		    long id,
+		    _In_z_ const char *name
+		);
+	}
+465	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1710]
+466	AUE_RTPRIO	NOPROTO {
+		int rtprio_thread(
+		    int function,
+		    lwpid_t lwpid,
+		    _Inout_ struct rtprio *rtp
+		);
+	}
+467-476	AUE_NULL	UNIMPL	nosys
 ; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2990]
 477	AUE_MMAP	STD {
 		void *orbis_mmap(
@@ -117,7 +232,35 @@
 		    off_t pos
 		);
 	}
-478-590	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2970]
+478	AUE_LSEEK	NOPROTO {
+		off_t lseek(
+		    int fd,
+		    off_t offset,
+		    int whence
+		);
+	}
+479-481	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1750]
+482	AUE_SHMOPEN	COMPAT12|NOPROTO {
+		int shm_open(
+		    _In_z_ const char *path,
+		    int flags,
+		    mode_t mode
+		);
+	}
+483-486	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17b0]
+487	AUE_NULL	NOPROTO {
+		int cpuset_getaffinity(
+		    cpulevel_t level,
+		    cpuwhich_t which,
+		    id_t id,
+		    size_t cpusetsize,
+		    _Out_ cpuset_t *mask
+		);
+	}
+488-590	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1cb0]
 591	AUE_NULL	STD {
 		int dynlib_dlsym(

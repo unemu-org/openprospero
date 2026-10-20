@@ -33,6 +33,13 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   `COMPAT_FREEBSDn` w efektywnej konfiguracji kernela (bez niej makro po cichu daje `nosys`).
   Wpisy `NOSTD` z modułów (`ksem` 400–408, 441; `kmq` 457–462) wymagają `requires_module` i
   `MODULE_DEPEND(orbis, …)`, jak warstwa linux.
+- **Syscalle startu libkernel (op-gf6.10, `docs/research/m3-start-syscalls.md`):** numery FreeBSD,
+  których prawdziwy libkernel 11.00 używa przy starcie (3, 20, 121, 240, 253, 331, 340, 416,
+  431–435, 455, 464, 466, 478, 482, 487), są żywe: natywne `sys_*`, 434/435 przez COMPAT10, 482 przez
+  COMPAT12, a 433 i 464 przez adaptery tylko dla procesów Sony w przypadkach, w których pomiar PS4
+  różni się od FreeBSD. Układ struktur, które te wywołania przyjmują, sprawdzają asercje w
+  `orbis_start_layout.h`. 454 (`_umtx_op`) oraz 417, 421–423 zostają `UNIMPL`: 454 dostanie adapter
+  ograniczony do konkretnej operacji dopiero po ustaleniu numeracji operacji i układu obiektów.
 - **Dwa ABI naraz (op-5xv.4, `docs/research/m1-parallel-abi.md`):** proces Orbis i proces FreeBSD
   działają w jednym kernelu jednocześnie, każdy zablokowany w syscallu własnej tablicy (`ps -o emul`:
   „Orbis ELF64” i „FreeBSD ELF64”), a te same numery dają semantykę swojego ABI (591: `setcred`

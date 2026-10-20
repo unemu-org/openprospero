@@ -871,9 +871,11 @@ class Anchors(unittest.TestCase):
 class Probes(unittest.TestCase):
     def test_probes_come_from_the_tests(self):
         probes = C.enosys_probes(C.REPO)
-        self.assertEqual(sorted(probes), [304, 650, 5000])
+        self.assertEqual(sorted(probes), [304, 417, 421, 422, 423, 454, 650, 5000])
         self.assertEqual(probes[304], "tests/orbis/images/parallel_orbis.c")
         self.assertEqual(probes[650], "tests/orbis/images/syscalls.c")
+        for nr in (417, 421, 422, 423, 454):
+            self.assertEqual(probes[nr], "tests/orbis/images/start_syscalls.c")
 
     def test_live_record_on_a_probe(self):
         C.check_probes([rec(650, status="missing")], {650: "t.c"})
@@ -1170,21 +1172,17 @@ class Repo(unittest.TestCase):
 
     def test_master_is_generated(self):
         inp = C.Inputs(C.REPO, orbdata(), None, LOCK)
-        fb_text = subprocess.run(["git", "-C", os.environ.get("FREEBSD_SRC", os.path.expanduser(
-            "~/src/orbkit-dev/freebsd-src")), "show",
-            f"{C.read_freebsd_pin(C.REPO)}:sys/kern/syscalls.master"],
-            capture_output=True).stdout
-        if not fb_text:
-            self.skipTest("no FreeBSD checkout")
-        files = {"sys/kern/syscalls.master": fb_text}
-        for st in inp.structs:
-            if st.get("defined_by") == "freebsd":
-                files[f"sys/{st['header']}"] = subprocess.run(
-                    ["git", "-C", os.path.dirname(FREEBSD_SYS), "show",
-                     f"{C.read_freebsd_pin(C.REPO)}:sys/{st['header']}"],
-                    capture_output=True, check=True).stdout
-        inp.freebsd = C.DictReader(files, "x", "FreeBSD")
-        files = C.generate(inp)
+        try:
+            inp.freebsd = C.GitReader(os.environ.get("FREEBSD_SRC", os.path.expanduser(
+                "~/src/orbkit-dev/freebsd-src")), C.read_freebsd_pin(C.REPO), "FreeBSD")
+        except C.ContractError:
+            self.skipTest("no FreeBSD checkout at the pin")
+        # Live COMPATn entries also read DEFAULTS/GENERIC and their includes to
+        # check the effective kernel options; use the complete pinned reader.
+        try:
+            files = C.generate(inp)
+        finally:
+            inp.freebsd.close()
         for path, text in files.items():
             with open(os.path.join(C.REPO, path)) as f:
                 self.assertEqual(f.read(), text, path)

@@ -77,6 +77,10 @@ def result_of(out):
     return dict(re.findall(r"^([a-z][a-z-]*)=([^\n]*)$", out, re.M))
 
 
+def start_writev_bytes_ok(out):
+    return result_of(out).get("writev-bytes") == b"start: writev\n".hex()
+
+
 def line_in(out, text):
     return re.search(rf"^{re.escape(text)}$", out, re.M) is not None
 
@@ -350,6 +354,19 @@ def main():
         o = r.sh("cd /root/orbis; ./clocks; echo rc=$?")
         r.image("tests/orbis/images/clocks.c", o)
         r.check("clocks image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+
+        # op-gf6.10: a regular stdin tests read/lseek without enabling open(5).
+        # exec preserves the shell PID, giving getpid an independent oracle.
+        for image in ("start_syscalls", "start_syscalls_native"):
+            o = r.sh("printf 'start\\n' > /tmp/start-input; "
+                     f"sh -c 'exec ./{image} $$' < /tmp/start-input 2>/tmp/start-writev; "
+                     "echo rc=$?; printf 'writev-bytes='; "
+                     "od -An -tx1 /tmp/start-writev | tr -d ' \\n'; echo")
+            r.image(f"tests/orbis/images/{image}.c", o)
+            r.check(f"{image} image: every check passes",
+                    rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+            r.check(f"{image}: 121 writev emits exactly both vectors",
+                    start_writev_bytes_ok(o), o)
 
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
         r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
