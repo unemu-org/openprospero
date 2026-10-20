@@ -62,6 +62,7 @@ Tabela niżej opisuje kod zmergowany wcześniej.
 | `graphics/protocol/SPEC.md` | wersja 1 (`op-bmr.25`) | `HELLO` i wyjątek GPU w M5 |
 | `graphics/tools/replay`, `graphics/third_party`, `graphics/tools/link-unemups4.sh` | do usunięcia (S11; zależy od checkoutu unemups4) | usunąć po porcie wykonawcy i backendu |
 | `kernel/conf`, `tools/`, `tests/` (runnery, eksperymenty, diagnostyka) | infrastruktura | review przy pierwszej zmianie, która ich dotyka |
+| `runtime/policies` | dane w repo (`op-gf6.5`, review Sol, kod Claude Opus) | polityka authinfo kompilowana do kernela przez `tools/contracts`; wpisy `fixture:`/`assumed:` |
 | `contracts/`, `tools/contracts` | docelowy (`op-5xv.1`, trzy rundy review, log `docs/research/m1-contracts.md`) | — |
 | `tests/experiments/host` | infrastruktura testowa (`op-5ry.55`, review Claude, kod GPT-6.1-Sol) | aplikacja PS4 (TMPS10054) uruchamiająca eksperymenty jako zwykły proces gry; buduje się zestawem właściciela poza repozytorium |
 

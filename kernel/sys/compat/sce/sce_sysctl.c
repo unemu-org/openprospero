@@ -11,6 +11,7 @@
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
+#include <sys/signalvar.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
@@ -75,6 +76,25 @@ static const struct sce_sysctl_oid {
 	{ { CTL_KERN, SCE_KERN_SDK_VERSION }, 2,
 	    "kern.sdk_version", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "I", "Orbis personality firmware SDK version (4 bytes)" },
+	{ { CTL_MACHDEP, SCE_MACHDEP_IDPS }, 2,
+	    "machdep.idps", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "S", "Orbis console IDPS (16 bytes; retail CEX product code)" },
+};
+
+/*
+ * machdep.idps (op-gf6.5, docs/research/m3-authinfo.md). name2oid succeeds
+ * for every Orbis process (MEASURED: 8-byte OID on a PS4 11.00 title). A
+ * title reading the value is killed with SIGSYS (MEASURED, same run,
+ * tests/experiments/m3_authinfo.app.expected); here the signal goes to the
+ * calling thread for this read only and the call fails ENOSYS, as nosys()
+ * does (SV_SIGSYS stays off for Orbis). A process with a listed (non-title)
+ * profile reads the 16 bytes (ASSUMED: libkernel's IsDevKit/IsCEX family,
+ * READ 0x1ba10-0x1c07c, reads only the u16 at +4 and a bit of +6; IsCEX is
+ * true for the big-endian value 0x0183..0x0191). Retail: the lowest CEX
+ * value, every other byte zero (ASSUMED; no console IDPS is copied here).
+ */
+static const uint8_t sce_idps[SCE_MACHDEP_IDPS_SIZE] = {
+	[4] = 0x01, [5] = 0x83,
 };
 
 static const struct sce_sysctl_oid *
@@ -166,6 +186,25 @@ sce_sysctl_next(struct thread *td, int *name, u_int namelen,
 	if (error != 0)
 		return (error);
 	return (sce_sysctl_out(uap, next, len));
+}
+
+/* Whether the caller runs with the default (title) authinfo profile. */
+static bool
+sce_sysctl_title(struct thread *td)
+{
+	struct sce_proc *sp;
+	bool title;
+
+	PROC_LOCK(td->td_proc);
+	sp = sce_proc_hold(td->td_proc);
+	PROC_UNLOCK(td->td_proc);
+	if (sp == NULL)
+		return (true);
+	sx_slock(&sp->lock);
+	title = sp->title;
+	sx_sunlock(&sp->lock);
+	sce_proc_release(sp);
+	return (title);
 }
 
 static int
@@ -284,6 +323,16 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 	    name[1] == SCE_KERN_SDK_VERSION) {
 		val = SCE_SDK_VERSION;
 		return (sce_sysctl_out(uap, &val, sizeof(val)));
+	}
+	if (uap->namelen == 2 && name[0] == CTL_MACHDEP &&
+	    name[1] == SCE_MACHDEP_IDPS) {
+		if (sce_sysctl_title(td)) {
+			PROC_LOCK(td->td_proc);
+			tdsignal(td, SIGSYS);
+			PROC_UNLOCK(td->td_proc);
+			return (ENOSYS);
+		}
+		return (sce_sysctl_out(uap, sce_idps, sizeof(sce_idps)));
 	}
 	return (sys___sysctl(td, (struct __sysctl_args *)uap));
 }

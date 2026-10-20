@@ -1,0 +1,45 @@
+# Process identity (authinfo) of Sony processes, per binary (chapter 08, op-gf6.5).
+#
+# The kernel sets a process's authinfo at exec only from this file: tools/contracts compiles it
+# into kernel/sys/compat/sce/sce_authinfo_policy.h (contracts.py gen; contracts.py check refuses
+# drift). Design, evidence and the default profile: docs/research/m3-authinfo.md.
+#
+# Matching: `path` is the executable's path inside the caller's jail, taken from the executed
+# vnode by walking up to the prison's root vnode (chroot and symlinks do not change it). A binary
+# without an entry, or whose path does not resolve, gets the default: the title profile. Names
+# are only as trustworthy as the tree: the supervisor must mount /system read-only in the jail.
+# Only Orbis (Sony) processes have authinfo at all.
+#
+# Every value is a fact about the console or an explicit assumption:
+#   source = "store:<path under the ps4-abi store>"  a <module>.authinfo.json written by the dump
+#            tool (S16 format); contracts.py check compares the values. Not for the default.
+#   source = "fixture:<tests/experiments/*.expected>#<record>[+<record>...][; note]"  console
+#            records of tests/experiments/m3_authinfo.c; contracts.py compares the values.
+#   source = "assumed: <why>"                       no measurement yet; the reason says what the
+#            values rest on. Never invent caps or attrs bits: unmeasured bits are zero.
+#
+# Fields: authid (u64, authinfo +0x00), caps (4 x u64, +0x08), attrs (4 x u64, +0x28), ptype
+# (the value 610 budget_get_ptype returns for the process). Integers are written in hex strings.
+
+[default]
+authid = "0x0"
+caps = ["0x2000000000000000", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 0
+source = "fixture:tests/experiments/m3_authinfo.app.expected#A1 587 getpid+A1 587 pid0+A3 610 getpid+A3 610 pid-1; a PS4 11.00 title (TMPS10054) measured with 587 and 610"
+
+[[binary]]
+path = "/system/sys/SceSysCore.elf"
+authid = "0x0"
+caps = ["0x0", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 2
+source = "assumed: system process type 2 (SysCore 11.00 compares 610 with 2 at +0x17c06; public budget type names, unverified); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented"
+
+[[binary]]
+path = "/system/vsh/SceShellCore.elf"
+authid = "0x0"
+caps = ["0x0", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 2
+source = "assumed: system process type 2 as SceSysCore (spawned by SysCore, S23); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented"

@@ -41,6 +41,7 @@
 #define	ORBIS_SYS_orbis_namedobj_delete	558
 #define	ORBIS_SYS_orbis_is_in_sandbox	585
 #define	ORBIS_SYS_orbis_dmem_container	586
+#define	ORBIS_SYS_orbis_get_authinfo	587
 #define	ORBIS_SYS_orbis_mname	588
 #define	ORBIS_SYS_dynlib_dlsym	591
 #define	ORBIS_SYS_dynlib_get_list	592
@@ -53,6 +54,7 @@
 #define	ORBIS_SYS_orbis_mdbg_service	601
 #define	ORBIS_SYS_orbis_randomized_path	602
 #define	ORBIS_SYS_dynlib_get_info_ex	608
+#define	ORBIS_SYS_orbis_budget_get_ptype	610
 #define	ORBIS_SYS_dynlib_get_obj_member	649
 #define	ORBIS_SYS_dynlib_get_list2	659
 #define	ORBIS_SYS_MAXSYSCALL	1024

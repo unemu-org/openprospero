@@ -608,6 +608,41 @@ def main():
         r.check("Orbis sandbox path raw ABI and pointer validation",
                 rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+        # op-gf6.5: authinfo by the executed vnode's path inside the caller's jail. The test
+        # image has no /system/sys; the listed path is staged and removed here. A symlink resolves
+        # to the listed file; a chroot does not change the path, a jail strips its root. A title
+        # reading machdep.idps dies with SIGSYS (12): the shell reports 128 + 12.
+        o = r.sh("if [ -e /system/sys/SceSysCore.elf ]; then echo staged-exists=1; else "
+                 "./spin >/tmp/authinfo-spin.out 2>&1 & P=$!; "
+                 "trap 'kill $P 2>/dev/null; wait $P 2>/dev/null' EXIT; "
+                 "i=0; until grep -q 'spin: running' /tmp/authinfo-spin.out || [ $i -ge 20 ]; "
+                 "do sleep 1; i=$((i+1)); done; "
+                 "S=/system/sys/SceSysCore.elf; R=/tmp/authinfo-root; "
+                 "./authinfo title $P $$; echo title-rc=$?; "
+                 "mkdir -p /system/sys && cp authinfo $S && $S $S $P $$; echo listed-rc=$?; "
+                 "ln -sf $S /tmp/authinfo-link && /tmp/authinfo-link $S $P $$; echo link-rc=$?; "
+                 "rm -rf $R && mkdir -p $R/system/sys && cp authinfo $R$S && "
+                 "chroot $R $S title 0 0; echo chroot-rc=$?; "
+                 "jail -c path=$R command=$S $S 0 0; echo jail-rc=$?; "
+                 "(ulimit -c 0; exec ./authinfo_idps); echo idps-rc=$?; "
+                 "./authinfo_native; echo native-rc=$?; "
+                 "rm -rf $S /system/sys /tmp/authinfo-link $R; "
+                 "kill $P; wait $P 2>/dev/null; trap - EXIT; fi")
+        r.image("tests/orbis/images/authinfo.c", o)
+        r.image("tests/orbis/images/authinfo_idps.c", o)
+        r.image("tests/orbis/images/authinfo_native.c", o)
+        rcs = rc_of(o)
+        r.check("Orbis authinfo: title, listed path, symlink, chroot and jail",
+                "staged-exists" not in rcs
+                and all(rcs.get(k) == 0 for k in ("title-rc", "listed-rc", "link-rc", "chroot-rc",
+                                                  "jail-rc"))
+                and o.count("ok   Orbis authinfo contract") == 5 and "FAIL" not in o, o)
+        r.check("a title reading machdep.idps gets SIGSYS after name2oid succeeds",
+                rcs.get("idps-rc") == 128 + 12 and "ok   idps name2oid" in o
+                and "FAIL idps" not in o, o)
+        r.check("native 587/607/610 and sysctl keep FreeBSD semantics",
+                rcs.get("native-rc") == 0 and "FAIL" not in o, o)
+
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
         r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
              " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")

@@ -1,0 +1,449 @@
+"""Host execution of the production sce_authinfo.c (op-gf6.5) with kernel doubles, against a
+policy table generated from a test TOML by tools/contracts/authinfo.py; and a syntax check of the
+kernel and guest sources against FreeBSD's headers at the pin.
+
+  python3 -m unittest tests/orbis/test_sce_authinfo.py
+"""
+import ctypes as C
+import errno
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'tools/contracts'))
+sys.dont_write_bytecode = True
+import authinfo as A  # noqa: E402
+
+POLICY = '''[default]
+authid = "0x0"
+caps = ["0x2000000000000000", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 0
+source = "assumed: test"
+
+[[binary]]
+path = "/system/sys/SceSysCore.elf"
+authid = "0x3800000000000007"
+caps = ["0x4000000000000000", "0x1", "0x2", "0x3"]
+attrs = ["0x4", "0x5", "0x6", "0x7"]
+ptype = 2
+source = "assumed: test values"
+
+[[binary]]
+path = "/system/vsh/SceShellCore.elf"
+authid = "0x3800000000000010"
+caps = ["0x0", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 3
+source = "assumed: test values"
+'''
+
+SHIM = r"""
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#ifndef __offsetof
+#define __offsetof offsetof
+#endif
+#include "compat/sce/sce_authinfo.h"
+#include "policy.h"
+#define M_TEMP 0
+#define SA_XLOCKED 1
+#define P_WEXIT 1
+#define VREG 1
+#define VDIR 2
+#define LOOKUP 0
+#define FOLLOW 0
+#define UIO_USERSPACE 0
+struct sx { int locked; };
+struct sce_proc { struct sx lock; struct sce_authinfo authinfo; int ptype; bool title; int refs; };
+struct mount;
+struct vnode {
+ int v_type; int v_vflag; char name[64]; struct vnode *parent; int refs; int fail; int doomed;
+ struct mount *v_mount; struct mount *v_mountedhere;
+};
+struct mount { struct vnode *mnt_vnodecovered; };
+struct prison { struct vnode *pr_root; };
+struct ucred { struct prison *cr_prison; };
+struct proc { int p_pid; void *p_sysent; int p_flag; struct sce_proc *p_emuldata; };
+struct thread { struct proc *td_proc; struct ucred *td_ucred; long td_retval[2]; };
+static int sysvec;
+static void *sce_exec_sysvec = &sysvec;
+static struct prison prison;
+static struct ucred cred = { &prison };
+static struct sce_proc self_state, other_state;
+static struct proc self_proc, other_proc, native_proc;
+static struct thread td;
+#define NV 64
+#define VV_ROOT 1
+#define LK_SHARED 1
+#define LK_RETRY 2
+#define ENAMETOOLONG 63
+#define MAXPATHLEN 1024
+#define VN_IS_DOOMED(vp) ((vp)->doomed)
+static struct vnode vnodes[NV];
+static struct mount mounts[4];
+static int nv, nmounts, steps, rename_step = -1;
+static struct vnode *rename_vp;
+static char rename_to[64];
+static struct vnode *rootvnode = &vnodes[0];
+static void vref(struct vnode *vp) { vp->refs++; }
+static void vrele(struct vnode *vp) { vp->refs--; }
+static void vput(struct vnode *vp) { vp->refs--; }
+static int vn_lock(struct vnode *vp, int flags) { (void)vp; (void)flags; return 0; }
+/* As FreeBSD's: on success *vpp is the parent, held, and the name is prepended;
+ * on failure the reference on *vpp is gone. A rename can land between steps. */
+static int vn_vptocnp(struct vnode **vpp, char *buf, size_t *buflen) {
+ struct vnode *vp = *vpp; size_t n = strlen(vp->name);
+ if (steps++ == rename_step) strcpy(rename_vp->name, rename_to);
+ if (vp->fail || vp->parent == NULL) { vrele(vp); return ENOENT; }
+ if (*buflen < n) { vrele(vp); return ENOMEM; }
+ *buflen -= n; memcpy(buf + *buflen, vp->name, n);
+ *vpp = vp->parent; vref(vp->parent); vrele(vp); return 0;
+}
+static int proc_locked, sce_locked, visibility, logs, frees;
+static int copyout(const void *src, void *dst, size_t n) {
+ if (proc_locked || sce_locked) return 900;
+ if ((uintptr_t)dst < 4096) return EFAULT;
+ memcpy(dst, src, n); return 0;
+}
+static struct proc *pfind(int pid) {
+ struct proc *p = pid == 20 ? &other_proc : pid == 30 ? &native_proc : NULL;
+ if (p) proc_locked++;
+ return p;
+}
+#define PROC_LOCK(p) ((void)(p), proc_locked++)
+#define PROC_UNLOCK(p) ((void)(p), proc_locked--)
+static int p_cansee(struct thread *t, struct proc *p) { (void)t; (void)p; return visibility; }
+static struct sce_proc *sce_proc_hold(struct proc *p) {
+ if (p->p_emuldata) p->p_emuldata->refs++;
+ return p->p_emuldata;
+}
+static void sce_proc_release(struct sce_proc *sp) { sp->refs--; }
+static void sx_slock(struct sx *sx) { sx->locked++; sce_locked++; }
+static void sx_sunlock(struct sx *sx) { sx->locked--; sce_locked--; }
+static void sx_assert(struct sx *sx, int what) { (void)sx; (void)what; }
+static void sce_unsupported(struct thread *t, const char *what, const char *fmt, ...) {
+ (void)t; (void)what; (void)fmt; logs++;
+}
+#define M_WAITOK 0
+static void *malloc_shim(size_t n, int type, int flags) { (void)type; (void)flags; return malloc(n); }
+#define malloc(n, t, f) malloc_shim(n, t, f)
+static void free_shim(void *p, int type) { (void)type; frees++; free(p); }
+#define free(p, t) free_shim(p, t)
+"""
+
+API = r"""
+#undef free
+#undef malloc
+/* The vnode for a global path, created (with its parents) if new. */
+static struct vnode *walk(const char *path, int create) {
+ struct vnode *vp = &vnodes[0], *c; char comp[64]; const char *p = path;
+ while (*p == '/') p++;
+ while (*p) {
+  size_t n = strcspn(p, "/"); memcpy(comp, p, n); comp[n] = 0; p += n; while (*p == '/') p++;
+  c = NULL;
+  for (int i = 1; i < nv; i++) {
+   if (vnodes[i].parent == vp && strcmp(vnodes[i].name, comp) == 0) { c = &vnodes[i]; break; }
+  }
+  if (!c) {
+   if (!create) return NULL;
+   c = &vnodes[nv++]; memset(c, 0, sizeof(*c)); strcpy(c->name, comp); c->parent = vp;
+   c->v_type = VDIR;
+  }
+  vp = c;
+ }
+ return vp;
+}
+void reset(const char *root) {
+ memset(&self_state, 0, sizeof(self_state)); memset(&other_state, 0, sizeof(other_state));
+ memset(vnodes, 0, sizeof(vnodes)); nv = 1; nmounts = 0; vnodes[0].v_type = VDIR;
+ steps = 0; rename_step = -1;
+ prison.pr_root = walk(root, 1);
+ self_proc = (struct proc){10, sce_exec_sysvec, 0, &self_state};
+ other_proc = (struct proc){20, sce_exec_sysvec, 0, &other_state};
+ native_proc = (struct proc){30, NULL, 0, NULL};
+ td = (struct thread){&self_proc, &cred, {0, 0}};
+ proc_locked = sce_locked = visibility = logs = frees = 0;
+}
+/* Mount a new file system root over the directory at path: the root (VV_ROOT, no parent)
+ * covers it; its own children are created with mounted_child(). */
+int mount_over(const char *path) {
+ struct vnode *covered = walk(path, 1), *r = &vnodes[nv++];
+ struct mount *m = &mounts[nmounts++];
+ memset(r, 0, sizeof(*r)); r->v_type = VDIR; r->v_vflag = VV_ROOT; r->v_mount = m;
+ m->mnt_vnodecovered = covered; covered->v_mountedhere = m;
+ return (int)(r - vnodes);
+}
+int child(int dir, const char *name, int type) {
+ struct vnode *c = &vnodes[nv++];
+ memset(c, 0, sizeof(*c)); strcpy(c->name, name); c->parent = &vnodes[dir]; c->v_type = type;
+ c->v_mount = vnodes[dir].v_mount;
+ return (int)(c - vnodes);
+}
+int node(const char *path) { struct vnode *v = walk(path, 1); return (int)(v - vnodes); }
+void set_root(int idx) { prison.pr_root = &vnodes[idx]; }
+void make_file(int idx) { vnodes[idx].v_type = VREG; }
+void fail_at(int idx) { vnodes[idx].fail = 1; }
+void doom(int idx) { vnodes[idx].doomed = 1; }
+void unmounted(int mnt_root) { vnodes[mnt_root].v_mount->mnt_vnodecovered->v_mountedhere = NULL; }
+void rename_at_step(int step, int idx, const char *to) {
+ rename_step = step; rename_vp = &vnodes[idx]; strcpy(rename_to, to);
+}
+int held(void) { int n = 0; for (int i = 0; i < nv; i++) n += vnodes[i].refs; return n; }
+void exec_vnode(int idx) {
+ self_state.lock.locked = 1;
+ sce_authinfo_exec(&td, &self_state, &vnodes[idx]);
+ self_state.lock.locked = 0;
+}
+void exec_path(const char *global) {
+ struct vnode *v = walk(global, 1); v->v_type = VREG; exec_vnode((int)(v - vnodes));
+}
+void other_profile(int ptype, uint64_t authid) { other_state.ptype = ptype; other_state.authinfo.authid = authid; }
+void policy(int err, int dying, int absent) {
+ visibility = err; other_proc.p_flag = dying; if (absent) other_proc.p_emuldata = NULL;
+}
+static int settle(int r) {
+ if (proc_locked || sce_locked || self_state.refs || other_state.refs || held())
+  return 901;
+ return r;
+}
+int get(int pid, void *buf) {
+ struct orbis_get_authinfo_args a = { pid, buf };
+ td.td_retval[0] = -7; return settle(sys_orbis_get_authinfo(&td, &a));
+}
+int title(void) { return self_state.title; }
+int ptype(int pid, long *out) {
+ struct orbis_budget_get_ptype_args a = { pid };
+ int r = settle(sys_orbis_budget_get_ptype(&td, &a)); *out = td.td_retval[0]; return r;
+}
+long retval(void) { return td.td_retval[0]; }
+int logged(void) { return logs; }
+int freed(void) { return frees; }
+"""
+
+ARGS = r"""
+struct orbis_get_authinfo_args { int pid; void *info; };
+struct orbis_budget_get_ptype_args { int pid; };
+"""
+
+SYSCORE = (0x3800000000000007, [1 << 62, 1, 2, 3], [4, 5, 6, 7], 2)
+SHELLCORE = (0x3800000000000010, [0] * 4, [0] * 4, 3)
+DEFAULT = (0, [1 << 61, 0, 0, 0], [0] * 4, 0)
+
+
+def words(t):
+    authid, caps, attrs, _ = t
+    return b''.join(w.to_bytes(8, 'little') for w in [authid, *caps, *attrs]) + bytes(0x40)
+
+
+class Authinfo(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='orbis-authinfo-')
+        cls.addClassCleanup(cls.tmp.cleanup)
+        path = Path(cls.tmp.name)
+        (path / 'policy.h').write_text(A.gen(A.load(POLICY)))
+        src = (REPO / 'kernel/sys/compat/sce/sce_authinfo.c').read_text()
+        src = re.sub(r'^#include .*$', '', src, flags=re.M)
+        (path / 'test.c').write_text(SHIM + ARGS + src + API)
+        cc = os.environ.get('CC') or shutil.which('clang')
+        subprocess.run([cc, '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
+                        '-Wno-unused-parameter', '-I', str(REPO / 'kernel/sys'), '-I', str(path),
+                        str(path / 'test.c'), '-o', str(path / 'test.so')],
+                       check=True, capture_output=True)
+        cls.lib = C.CDLL(str(path / 'test.so'))
+        cls.lib.reset.argtypes = [C.c_char_p]
+        cls.lib.exec_path.argtypes = [C.c_char_p]
+        cls.lib.node.argtypes = [C.c_char_p]
+        cls.lib.mount_over.argtypes = [C.c_char_p]
+        cls.lib.child.argtypes = [C.c_int, C.c_char_p, C.c_int]
+        cls.lib.rename_at_step.argtypes = [C.c_int, C.c_int, C.c_char_p]
+        cls.lib.other_profile.argtypes = [C.c_int, C.c_uint64]
+        cls.lib.get.argtypes = [C.c_int, C.c_void_p]
+        cls.lib.ptype.argtypes = [C.c_int, C.POINTER(C.c_long)]
+        cls.lib.retval.restype = C.c_long
+
+    def setUp(self):
+        self.lib.reset(b'/')
+
+    def read(self, pid):
+        buf = C.create_string_buffer(b'\xa5' * 0x90)
+        rc = self.lib.get(pid, C.addressof(buf))
+        return rc, buf.raw
+
+    def assert_profile(self, profile, pid=10):
+        rc, raw = self.read(pid)
+        self.assertEqual(rc, 0)
+        self.assertEqual(raw[:0x88], words(profile))
+        self.assertEqual(raw[0x88:0x90], b'\xa5' * 8)
+        out = C.c_long()
+        # 610's self is -1, its 0 is ENOSYS (MEASURED); 587's self is 0.
+        self.assertEqual(self.lib.ptype(-1 if pid == 0 else pid, C.byref(out)), 0)
+        self.assertEqual(out.value, profile[3])
+
+    def test_exec_matches_listed_paths_exactly(self):
+        for path, profile in ((b'/system/sys/SceSysCore.elf', SYSCORE),
+                              (b'/system/vsh/SceShellCore.elf', SHELLCORE),
+                              (b'/system/sys/SceSysCore.elf2', DEFAULT),
+                              (b'/system/sys/SceSysCore', DEFAULT),
+                              (b'/root/orbis/authinfo', DEFAULT),
+                              (b'/tmp/x/system/sys/SceSysCore.elf', DEFAULT)):
+            with self.subTest(path=path):
+                self.lib.reset(b'/')
+                self.lib.exec_path(path)
+                self.assert_profile(profile)
+                self.assertEqual(self.lib.title(), profile is DEFAULT)
+                self.assertEqual(self.lib.held(), 0)
+        self.assertEqual(self.lib.logged(), 0)
+
+    def test_walk_stops_at_the_jail_root_vnode(self):
+        for root, path, profile in (
+                (b'/jails/orbis', b'/jails/orbis/system/sys/SceSysCore.elf', SYSCORE),
+                (b'/jails/orbis', b'/jails/orbisx/system/sys/SceSysCore.elf', DEFAULT),
+                (b'/jails/orbis', b'/system/sys/SceSysCore.elf', DEFAULT),
+                (b'/j', b'/j/system/vsh/SceShellCore.elf', SHELLCORE)):
+            with self.subTest(root=root, path=path):
+                self.lib.reset(root)
+                self.lib.exec_path(path)
+                self.assert_profile(profile)
+                self.assertEqual(self.lib.held(), 0)
+
+    def test_rename_of_the_jail_root_during_the_walk(self):
+        # Every step of the walk: rename the jail root (and its parent) on the host while it
+        # runs. The walk ends at the root vnode, so no name above it is ever read.
+        for step in range(6):
+            for renamed in (b'/jails/orbis', b'/jails'):
+                with self.subTest(step=step, renamed=renamed):
+                    self.lib.reset(b'/jails/orbis')
+                    self.lib.rename_at_step(step, self.lib.node(renamed), b'renamed')
+                    self.lib.exec_path(b'/jails/orbis/system/sys/SceSysCore.elf')
+                    self.assert_profile(SYSCORE)
+                    self.assertEqual((self.lib.logged(), self.lib.held()), (0, 0))
+
+    def test_mount_points_are_crossed(self):
+        # /jails/orbis/system is a nullfs-like mount: its root covers the directory.
+        self.lib.reset(b'/jails/orbis')
+        mroot = self.lib.mount_over(b'/jails/orbis/system')
+        exe = self.lib.child(self.lib.child(mroot, b'sys', 2), b'SceSysCore.elf', 1)
+        self.lib.exec_vnode(exe)
+        self.assert_profile(SYSCORE)
+        self.assertEqual(self.lib.held(), 0)
+        # The jail root itself is a mount root.
+        self.lib.reset(b'/')
+        jroot = self.lib.mount_over(b'/jails/orbis')
+        self.lib.set_root(jroot)
+        sys_dir = self.lib.child(self.lib.child(jroot, b'system', 2), b'sys', 2)
+        self.lib.exec_vnode(self.lib.child(sys_dir, b'SceSysCore.elf', 1))
+        self.assert_profile(SYSCORE)
+        self.assertEqual((self.lib.logged(), self.lib.held()), (0, 0))
+
+    def test_failures_give_the_title_profile_and_log(self):
+        cases = ('name', 'doomed', 'unmounted', 'outside')
+        for case in cases:
+            with self.subTest(case=case):
+                self.lib.reset(b'/jails/orbis')
+                mroot = self.lib.mount_over(b'/jails/orbis/system')
+                sys_dir = self.lib.child(mroot, b'sys', 2)
+                exe = self.lib.child(sys_dir, b'SceSysCore.elf', 1)
+                if case == 'name':
+                    self.lib.fail_at(sys_dir)
+                elif case == 'doomed':
+                    self.lib.doom(mroot)
+                elif case == 'unmounted':
+                    self.lib.unmounted(mroot)
+                else:
+                    exe = self.lib.node(b'/elsewhere/system/sys/SceSysCore.elf')
+                    self.lib.make_file(exe)
+                self.lib.exec_vnode(exe)
+                self.assert_profile(DEFAULT)
+                self.assertTrue(self.lib.title())
+                self.assertEqual((self.lib.logged(), self.lib.held(), self.lib.freed()),
+                                 (1, 0, 1))
+
+    def test_a_directory_is_not_an_executable(self):
+        self.lib.reset(b'/')
+        self.lib.exec_vnode(self.lib.node(b'/system/sys'))
+        self.assert_profile(DEFAULT)
+        self.assertEqual((self.lib.logged(), self.lib.held()), (1, 0))
+
+    def read_untouched(self, pid, err):
+        rc, raw = self.read(pid)
+        self.assertEqual(rc, err)
+        self.assertEqual(raw[:0x90], b'\xa5' * 0x90)
+
+    def test_targets_and_errors(self):
+        self.lib.exec_path(b'/system/sys/SceSysCore.elf')
+        self.lib.other_profile(5, 0x1234)
+        out = C.c_long()
+        for pid in (0, 10):
+            self.assert_profile(SYSCORE, pid)            # 587: 0 and getpid (MEASURED)
+        self.read_untouched(-1, errno.ESRCH)             # 587(-1) ESRCH (MEASURED)
+        for pid in (-1, 10):
+            self.assertEqual((self.lib.ptype(pid, C.byref(out)), out.value), (0, 2))
+        self.assertEqual(self.lib.ptype(0, C.byref(out)), errno.ENOSYS)   # MEASURED
+        rc, raw = self.read(20)
+        self.assertEqual((rc, raw[:8]), (0, (0x1234).to_bytes(8, 'little')))
+        self.assertEqual((self.lib.ptype(20, C.byref(out)), out.value), (0, 5))
+        for pid in (30, 99, -2, -2147483648):
+            with self.subTest(pid=pid):
+                self.read_untouched(pid, errno.ESRCH)
+                self.assertEqual(self.lib.ptype(pid, C.byref(out)), errno.ESRCH)
+        self.lib.policy(errno.EPERM, 0, 0)
+        self.read_untouched(20, errno.EPERM)
+        self.assert_profile(SYSCORE)            # self needs no visibility check
+        self.lib.policy(0, 1, 0)
+        self.read_untouched(20, errno.ESRCH)
+        self.lib.policy(0, 0, 1)
+        self.read_untouched(20, errno.ESRCH)
+        self.assertEqual(self.lib.get(10, 1), errno.EFAULT)
+        self.assertEqual(self.lib.get(10, None), errno.EFAULT)
+
+
+class FreeBSDCompilation(unittest.TestCase):
+    """Compile production and guest C against FreeBSD's headers at the pin, not just doubles."""
+    def test_kernel_and_guest_translation_units(self):
+        cc = os.environ.get('CC') or shutil.which('clang')
+        freebsd = Path(os.environ.get('FREEBSD_SRC', '~/src/orbkit-dev/freebsd-src')).expanduser()
+        if not (freebsd / 'sys/sys/param.h').exists():
+            self.skipTest('no FreeBSD source tree')
+        with tempfile.TemporaryDirectory(prefix='orbis-authinfo-headers-') as tmp:
+            Path(tmp, 'machine').symlink_to(freebsd / 'sys/amd64/include')
+            Path(tmp, 'x86').symlink_to(freebsd / 'sys/x86/include')
+            common = [cc, '-target', 'x86_64-unknown-freebsd15', '-ffreestanding',
+                      '-fsyntax-only', '-std=gnu11', '-nostdinc', '-Wall', '-Wextra',
+                      '-Werror', '-I', tmp, '-I', str(freebsd / 'sys'),
+                      '-I', str(freebsd / 'include'), '-I', str(REPO / 'kernel/sys')]
+            kernel = ['-D_KERNEL', '-DKLD_MODULE', '-Wno-unused-parameter']
+            # vnode_if.h is generated by the kernel build: use the obj tree's if there is one.
+            obj = Path(os.environ.get('MAKEOBJDIRPREFIX', '~/src/orbkit-dev/obj')).expanduser()
+            kobj = Path(f'{obj}{freebsd.resolve()}/amd64.amd64/sys/OPENPROSPERO')
+            if not (kobj / 'vnode_if.h').exists():
+                self.skipTest(f'no kernel build at {kobj} (vnode_if.h)')
+            kernel += ['-I', str(kobj)]
+            for source, flags in (
+                    ('kernel/sys/compat/sce/sce_authinfo.c', kernel),
+                    ('kernel/sys/compat/sce/imgact_sce.c', kernel),
+                    ('kernel/sys/compat/sce/sce_sysctl.c', kernel),
+                    ('tests/orbis/images/authinfo.c', ['-I', str(REPO / 'tests/orbis/images')]),
+                    ('tests/orbis/images/authinfo_native.c',
+                     ['-I', str(REPO / 'tests/orbis/images')]),
+                    ('tests/orbis/images/authinfo_idps.c',
+                     ['-I', str(REPO / 'tests/orbis/images')])):
+                with self.subTest(source=source):
+                    result = subprocess.run([*common, *flags, str(REPO / source)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

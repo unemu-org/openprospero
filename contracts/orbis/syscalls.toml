@@ -2089,7 +2089,15 @@ nr = 587
 name = "get_authinfo"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c70]"   # stub @0x1c70 (export igMefp4SAv0)
 class = "sony"
-status = "missing"
+# READ libkernel 11.00: predicates pass getpid() and a cleared 0x88 buffer (0x33482, 0x1e500).
+# MEASURED on a PS4 11.00 title (tests/experiments/m3_authinfo.app.expected): getpid() and 0 give
+# 0x88 bytes (authid 0, caps[0] bit 61), -1 fails ESRCH and writes nothing. System profiles and
+# other pids ASSUMED. docs/research/m3-authinfo.md.
+status = "partial"  # title profile measured; system profiles assumed
+proto = "int orbis_get_authinfo(int pid, _Out_ void *info);"
+overrides_freebsd = true
+override_reason = "Sony get_authinfo; stable/15 assigns 587 to timerfd_settime"
+test = "tests/orbis/images/authinfo.c#587 getpid and 0 return this profile, nothing past 0x88"
 
 [[syscall]]
 nr = 588
@@ -2258,6 +2266,10 @@ nr = 607
 name = "get_self_auth_info"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e90]"   # stub @0x1e90 (export p2xgfB-30g8)
 class = "sony"
+# READ: first argument a pointer (SceSysCore 11.00 +0x17a48, +0x8de4c). MEASURED on a PS4 11.00
+# title (tests/experiments/m3_authinfo.app.expected): ENOENT for every system path tried,
+# EPERM for /app0/eboot.bin; the ABI is not established, so 607 stays ENOSYS
+# (tests/orbis/images/authinfo.c ENOSYS_PROBE_GET_SELF_AUTH_INFO). docs/research/m3-authinfo.md.
 status = "missing"
 
 [[syscall]]
@@ -2281,7 +2293,12 @@ nr = 610
 name = "budget_get_ptype"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ed0]"   # stub @0x1ed0 (no export)
 class = "sony"
-status = "missing"
+# READ: sceKernelGetProcessType (0x233e0) returns rax of 610(pid); libc 11.00 passes getpid()
+# and -1. MEASURED on a PS4 11.00 title (m3_authinfo.app.expected): getpid() and -1 give 0, 0
+# fails ENOSYS. Type from the policy until budgets exist. docs/research/m3-authinfo.md.
+status = "partial"  # process type from the authinfo policy, not from a budget
+proto = "int orbis_budget_get_ptype(int pid);"
+test = "tests/orbis/images/authinfo.c#610 returns the process type for getpid and -1, ENOSYS for 0"
 
 [[syscall]]
 nr = 611

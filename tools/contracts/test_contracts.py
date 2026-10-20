@@ -890,7 +890,7 @@ class Anchors(unittest.TestCase):
 class Probes(unittest.TestCase):
     def test_probes_come_from_the_tests(self):
         probes = C.enosys_probes(C.REPO)
-        self.assertEqual(sorted(probes), [304, 417, 421, 422, 423, 454, 650, 5000])
+        self.assertEqual(sorted(probes), [304, 417, 421, 422, 423, 454, 607, 650, 5000])
         self.assertEqual(probes[304], "tests/orbis/images/parallel_orbis.c")
         self.assertEqual(probes[650], "tests/orbis/images/syscalls.c")
         for nr in (417, 421, 422, 423, 454):

@@ -10,6 +10,8 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
+# machdep.idps (op-gf6.5): retail CEX product code 0x0183 at +4, the rest zero (ASSUMED).
+IDPS = bytes(4) + bytes.fromhex('0183') + bytes(10)
 SHIM = r"""
 #include <errno.h>
 #include <stddef.h>
@@ -17,6 +19,7 @@ SHIM = r"""
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <sys/types.h>
 #include "compat/sce/sce_sysctl.h"
 #define CTL_MAXNAME 24
@@ -36,15 +39,16 @@ SHIM = r"""
 #define CTL_KERN 1
 #define KERN_PROC 14
 #define CTL_HW 6
+#define CTL_MACHDEP 7
 #define HW_PAGESIZE 7
 #define SCE_PAGE_SIZE 16384
 #define P_WEXIT 1
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define nitems(a) (sizeof(a)/sizeof((a)[0]))
 struct sx { int locked; };
-struct sce_proc { struct sx lock; unsigned char appinfo[SCE_APPINFO_SIZE]; int refs; };
+struct sce_proc { struct sx lock; unsigned char appinfo[SCE_APPINFO_SIZE]; bool title; int refs; };
 struct proc { void *p_sysent; int p_flag; struct sce_proc *state; };
-struct thread { int unused; };
+struct thread { struct proc *td_proc; };
 struct orbis_sysctl_args {
  const int *name; unsigned int namelen; void *old; size_t *oldlenp;
  const void *new; size_t newlen;
@@ -71,6 +75,10 @@ static struct proc *pfind(int pid) {
  return p;
 }
 #define PROC_UNLOCK(p) ((void)(p), proc_locked--)
+#define PROC_LOCK(p) ((void)(p), proc_locked++)
+#define SIGSYS 12
+static int signals;
+static void tdsignal(struct thread *td, int sig) { (void)td; if (sig == SIGSYS && proc_locked) signals++; }
 static int p_cansee(struct thread *td, struct proc *p) { (void)td; (void)p; return visibility; }
 static struct sce_proc *sce_proc_hold(struct proc *p) {
  if (p->state) p->state->refs++;
@@ -116,18 +124,20 @@ void reset(void) {
  self_proc=(struct proc){sce_exec_sysvec,0,&self_state};
  other_proc=(struct proc){sce_exec_sysvec,0,&other_state};
  native_proc=(struct proc){NULL,0,NULL};
- proc_locked=sce_locked=visibility=native_calls=logs=next_error=next_calls=0;
+ proc_locked=sce_locked=visibility=native_calls=logs=next_error=next_calls=signals=0;
 }
 void policy(int err, int dying, int absent) {
  visibility=err; other_proc.p_flag=dying; if (absent) other_proc.state=NULL;
 }
 void pattern(int val) { memset(other_state.appinfo,val,sizeof(other_state.appinfo)); }
 int call(struct orbis_sysctl_args *ap) {
- struct thread td={0}; int r=sys_orbis_sysctl(&td,ap);
+ struct thread td={&self_proc}; int r=sys_orbis_sysctl(&td,ap);
  if (proc_locked || sce_locked || self_state.refs || other_state.refs) return 901;
  return r;
 }
 int delegated(void) { return native_calls; }
+void set_title(int t) { self_state.title = t; }
+int signalled(void) { return signals; }
 int logged(void) { return logs; }
 void next_policy(int error) { next_error=error; }
 int walked(void) { return next_calls; }
@@ -176,6 +186,7 @@ class SonySysctl(unittest.TestCase):
     def test_values_sizes_prefixes_and_queries(self):
         for mib, data in (([1, 14, 35, 10], bytes(72)), ([1, 14, 41], bytes(4)),
                           ([1, 0x53434501], bytes.fromhex('01800011')),
+                          ([7, 0x53434502], IDPS),
                           ([6, 7], bytes.fromhex('00400000'))):
             with self.subTest(mib=mib):
                 self.assertEqual(self.invoke(mib, data=data)[:2], (0, len(data)))
@@ -187,6 +198,22 @@ class SonySysctl(unittest.TestCase):
                     self.assertEqual(buf[size], 0xa5)
                 self.assertEqual(self.invoke(mib, length=False)[0], errno.ENOMEM)
                 self.assertEqual(self.invoke(mib, old=False, length=False)[0], 0)
+
+    def test_title_idps_read_is_sigsys(self):
+        # MEASURED (m3_authinfo.app.expected A4): name2oid works, a title's read dies by SIGSYS.
+        self.lib.set_title(1)
+        self.assertEqual(self.invoke([0, 3], new=b'machdep.idps',
+                                     data=bytes.fromhex('0700000002454353'))[0], 0)
+        for kwargs in ({}, {'old': False}):
+            rc, n, buf = self.invoke([7, 0x53434502], **kwargs)
+            self.assertEqual(rc, errno.ENOSYS)
+            self.assertEqual(buf[:16], b'\xa5' * 16)
+        self.assertEqual(self.lib.signalled(), 2)
+        self.assert_output([0, 1, 7, 0x53434502], b'machdep.idps\0')
+        self.lib.set_title(0)
+        self.assertEqual(self.invoke([7, 0x53434502], data=IDPS)[0], 0)
+        self.assertEqual(self.lib.signalled(), 2)
+        self.assertEqual(self.lib.delegated(), 0)
 
     def test_target_state_and_visibility(self):
         self.lib.pattern(0x5a)
@@ -205,7 +232,8 @@ class SonySysctl(unittest.TestCase):
     def test_name2oid_and_unavailable_values(self):
         for name, data in ((b'kern.proc.appinfo', bytes.fromhex('010000000e00000023000000')),
                            (b'kern.proc.41', bytes.fromhex('010000000e00000029000000')),
-                           (b'kern.sdk_version', bytes.fromhex('0100000001454353'))):
+                           (b'kern.sdk_version', bytes.fromhex('0100000001454353')),
+                           (b'machdep.idps', bytes.fromhex('0700000002454353'))):
             for suffix in (b'', b'\0', b'.', b'.\0'):
                 self.assertEqual(self.invoke([0, 3], new=name+suffix, data=data)[:2], (0, len(data)))
             self.assertEqual(self.invoke([0, 3], new=name, old=False)[:2], (0, len(data)))
@@ -237,7 +265,9 @@ class SonySysctl(unittest.TestCase):
                 (b'kern.proc.41', [1, 14, 41], 2, b'I', 4,
                  b'Orbis PS4 11.00 game-process value (4 bytes; meaning unknown)'),
                 (b'kern.sdk_version', [1, 0x53434501], 2, b'I', 4,
-                 b'Orbis personality firmware SDK version (4 bytes)')):
+                 b'Orbis personality firmware SDK version (4 bytes)'),
+                (b'machdep.idps', [7, 0x53434502], 5, b'S', 16,
+                 b'Orbis console IDPS (16 bytes; retail CEX product code)')):
             with self.subTest(name=name):
                 rc, n, buf = self.invoke([0, 3], new=name)
                 self.assertEqual(rc, 0)
@@ -263,13 +293,15 @@ class SonySysctl(unittest.TestCase):
 
     def test_metadata_shapes_and_passthrough(self):
         for op in (1, 4, 5, 6):
-            for mib in ([1, 14, 35, 10, 0], [1, 14, 41, 10], [1, 0x53434501, 0]):
+            for mib in ([1, 14, 35, 10, 0], [1, 14, 41, 10], [1, 0x53434501, 0],
+                        [7, 0x53434502, 0]):
                 self.assertEqual(self.invoke([0, op]+mib)[0], errno.EINVAL)
             for mib in ([], [1], [1, 14], [1, 14, 36], [6, 7]):
                 self.assertEqual(self.invoke([0, op]+mib)[0], 1234)
 
     def test_next_merges_native_tree_and_sony_leaves(self):
-        leaves = [[1, 14, n] for n in (34, 35, 36, 41, 42)] + [[1, 20], [1, 0x53434501], [6, 7]]
+        leaves = [[1, 14, n] for n in (34, 35, 36, 41, 42)] + [[1, 20], [1, 0x53434501], [6, 7],
+                                                              [7, 0x53434502]]
         for op in (2, 7):
             expected = ([[1], [1, 14]] if op == 7 else []) + leaves
             cursor = []
@@ -282,10 +314,12 @@ class SonySysctl(unittest.TestCase):
                 following = next(m for m in expected if m > cursor)
                 wire = bytes((C.c_int * len(following))(*following))
                 self.assertEqual(self.invoke([0, op]+cursor, data=wire)[0], 0)
-            # End of native tree can still expose SDK; unrelated errors survive.
+            # End of native tree can still expose SDK and IDPS; unrelated errors survive.
             self.lib.next_policy(errno.ENOENT)
             self.assertEqual(self.invoke([0, op, 1, 20], data=bytes.fromhex('0100000001454353'))[0], 0)
-            self.assertEqual(self.invoke([0, op, 1, 0x53434501])[0], errno.ENOENT)
+            self.assertEqual(self.invoke([0, op, 1, 0x53434501],
+                                         data=bytes.fromhex('0700000002454353'))[0], 0)
+            self.assertEqual(self.invoke([0, op, 7, 0x53434502])[0], errno.ENOENT)
             self.lib.next_policy(errno.EACCES)
             self.assertEqual(self.invoke([0, op, 1, 20])[0], errno.EACCES)
             self.lib.next_policy(0)
@@ -305,7 +339,7 @@ class SonySysctl(unittest.TestCase):
                 self.assertEqual(self.invoke(mib, new=new, newlen=newlen)[0], 1234)
 
     def test_writes_remain_delegated(self):
-        for mib in ([1, 14, 35, 10], [1, 14, 41], [1, 0x53434501], [6, 7]):
+        for mib in ([1, 14, 35, 10], [1, 14, 41], [1, 0x53434501], [6, 7], [7, 0x53434502]):
             self.assertEqual(self.invoke(mib, new=b'1234')[0], 1234)
         for mib in ([1, 14, 35, 10], [1, 14, 41], [1, 0x53434501]):
             self.assertEqual(self.invoke(mib, new=b'', newlen=0)[0], 1234)

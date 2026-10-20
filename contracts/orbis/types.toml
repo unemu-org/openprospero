@@ -388,3 +388,37 @@ size = 8
 name = "size"
 offset = 24
 size = 8
+
+[[struct]]
+name = "sce_authinfo"            # get_authinfo (587), get_self_auth_info (607); docs/research/m3-authinfo.md
+header = "compat/sce/sce_authinfo.h"
+size = 0x88
+align = 8
+# Size: every libkernel 11.00 predicate clears 0x88 bytes on its stack before 587 or 607 (READ
+# 0x1e500: three 32-byte and one 8-byte store at +0x80, then 587). orbdata's
+# igMefp4SAv0:arg1 caller_writes (640 sites) clears the same 0x88 bytes but has no callee access,
+# so it is not a fact here. Fields: one reading of the accessing predicate each.
+fact = "read:libkernel.sprx@11.00#0x1e500"
+
+[[struct.field]]
+name = "authid"
+offset = 0
+size = 8
+fact = "read:libkernel.sprx@11.00#0x1e620"   # compares the u64 at +0 with 0x3800000000000006
+
+[[struct.field]]
+name = "caps"
+offset = 8
+size = 32
+fact = "read:libkernel.sprx@11.00#0x1e500"   # bit 62 of the u64 at +8 (caps[0])
+
+[[struct.field]]
+name = "attrs"
+offset = 0x28
+size = 32
+fact = "read:libkernel.sprx@11.00#0x1e400"   # bit 26 of the u32 at +0x28 after 607 (attrs[0])
+
+[[struct.field]]
+name = "unknown"
+offset = 0x48
+size = 0x40

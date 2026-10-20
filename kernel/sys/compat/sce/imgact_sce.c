@@ -232,6 +232,9 @@ imgact_sce(struct image_params *imgp)
 	}
 	/* Never hold the executable vnode across lookup of the second root. */
 	VOP_UNLOCK(imgp->vp);
+	/* Identity from the policy by the vnode's path (op-gf6.5). */
+	if (error == 0)
+		sce_authinfo_exec(td, sp, imgp->vp);
 	/* Dynamic format, independent of the object's relocation lifecycle. */
 	if (error == 0 && obj->dynlib != NULL) {
 		error = sce_dynlib_load_path(td, sp, SCE_LIBKERNEL_PATH,

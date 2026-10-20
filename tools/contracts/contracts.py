@@ -4,7 +4,8 @@
 Reads contracts/<personality>/*.toml, orbdata at the commit in contracts/orbdata.lock, orbsdk's
 abi/orbis_abi.h at the commit in contracts/orbsdk.lock and FreeBSD at the commit in tools/pins,
 all only through git (never a working copy). Generates kernel/sys/compat/<personality>/
-syscalls.master, for every header named in types.toml a <header>_layout.h of _Static_assert
+syscalls.master, kernel/sys/compat/sce/sce_authinfo_policy.h from runtime/policies/authinfo.toml
+(authinfo.py, op-gf6.5), for every header named in types.toml a <header>_layout.h of _Static_assert
 lines, and compat/<personality>/<personality>_freebsd_layout.h for FreeBSD's own types
 (docs/research/m1-struct-layouts.md); checks that every fact holds and that the committed files
 are what the contracts generate; prints a coverage report.
@@ -13,7 +14,8 @@ are what the contracts generate; prints a coverage report.
   contracts.py check    every fact and every generated file; exit 1 on any drift
   contracts.py report   coverage report (Markdown) on stdout
 
-Environment: ORBDATA (default ~/src/orbkit-dev/orbdata), ORBSDK (default
+Environment: ORBDATA (default ~/src/orbkit-dev/orbdata), PS4ABI_STORE (authinfo store: entries,
+default ~/ps4-abi-store), ORBSDK (default
 ~/src/orbis-ports/orbsdk), FREEBSD_SRC (default ~/src/orbkit-dev/freebsd-src). Standard library only (Python 3.11+, tomllib).
 """
 import argparse
@@ -35,6 +37,7 @@ CLASSES = ("freebsd", "adapter", "sony")
 STATUSES = ("missing", "partial", "implemented")
 
 
+import authinfo  # noqa: E402  (runtime/policies/authinfo.toml, op-gf6.5)
 import source  # noqa: E402  (the package's C and Python source reader)
 from facts import (  # noqa: E402,F401  (the package's facts module, re-exported)
     ContractError, DictReader, GitReader, check_field_fact, check_orbsdk_fact, check_struct_fact,
@@ -972,6 +975,8 @@ class Inputs:
         self.undecided = load_toml(os.path.join(cdir, "syscalls.toml"), "undecided")
         types = os.path.join(cdir, "types.toml")
         self.structs = load_toml(types, "struct") if os.path.exists(types) else []
+        with open(os.path.join(repo, authinfo.POLICY), encoding="utf-8") as f:
+            self.authinfo = f.read()
 
     def freebsd_master(self):
         return parse_master(self.freebsd.read("sys/kern/syscalls.master").decode())
@@ -1034,6 +1039,9 @@ def generate(inp):
         files[f"kernel/sys/{FREEBSD_LAYOUT}"] = gen_freebsd_layout(fb)
     for header, structs in headers.items():
         files[layout_path(header)] = gen_layout(header, structs)
+    policy = authinfo.load(inp.authinfo)
+    authinfo.check_fixtures(policy, inp.repo)
+    files[authinfo.HEADER] = authinfo.gen(policy)
     return files
 
 
@@ -1146,6 +1154,9 @@ def cmd_check(inp):
 
     files = attempt(generate, inp) or {}
     attempt(check_facts, inp)
+    policy = attempt(authinfo.load, inp.authinfo)
+    stored = attempt(authinfo.check_store, policy) if policy is not None else None
+    fixed = attempt(authinfo.check_fixtures, policy, inp.repo) if policy is not None else None
     for path, text in files.items():
         try:
             with open(os.path.join(inp.repo, path)) as f:
@@ -1162,6 +1173,9 @@ def cmd_check(inp):
     for e in errors:
         print(f"contracts: {e}", file=sys.stderr)
     sdk = f", orbsdk {inp.orbsdk_lock[:12]}" if inp.orbsdk_lock else ""
+    if policy is not None:
+        print(f"contracts: authinfo policy: {len(policy['binaries'])} binaries, "
+              f"{stored or 0} checked against the store, {fixed or 0} against console fixtures")
     print(f"contracts: {len(inp.records)} syscalls, {len(inp.structs)} structs, orbdata "
           f"{inp.lock[:12]}{sdk}, FreeBSD {inp.freebsd.commit[:12]}: "
           f"{'FAIL' if errors else 'ok'}")

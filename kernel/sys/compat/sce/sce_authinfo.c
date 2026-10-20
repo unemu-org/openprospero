@@ -1,0 +1,240 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Process identity of Sony processes (op-gf6.5, chapter 08 "Uprawnienia"):
+ * 587 get_authinfo and 610 budget_get_ptype. 607 get_self_auth_info stays
+ * unimplemented until its ABI is established (a title gets ENOENT/EPERM).
+ * Design, evidence levels and assumptions: docs/research/m3-authinfo.md.
+ *
+ * The only source of values is runtime/policies/authinfo.toml, compiled by
+ * tools/contracts into sce_authinfo_policy.h. A binary is identified by the
+ * path of its vnode inside the caller's jail (walked up to the prison's
+ * root vnode, see sce_authinfo_relpath). chroot and symlinks do not change it; a
+ * binary without an entry, or whose path cannot be resolved, gets the
+ * default (title) profile.
+ *
+ * authinfo confers no FreeBSD privilege: no priv(9), MAC or ucred field
+ * changes. It is what Sony userspace reads about itself. Native processes
+ * never reach this file: the calls are in the Orbis table only, and a
+ * target process must run with the Sony sysvec.
+ */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/jail.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/mount.h>
+#include <sys/mutex.h>
+#include <sys/proc.h>
+#include <sys/sx.h>
+#include <sys/sysent.h>
+#include <sys/ucred.h>
+#include <sys/vnode.h>
+
+#include <compat/sce/sce.h>
+#include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_authinfo.h>
+#include <compat/sce/sce_authinfo_policy.h>
+#include <compat/orbis/orbis_proto.h>
+
+/*
+ * The path of the regular file vp relative to root, built in buf (size
+ * bytes) by walking up the vnode tree with vn_vptocnp(9) until root, the
+ * way vn_fullpath_dir() walks to rootvnode: mount roots cross to the
+ * covered vnode, every other vnode to its parent. The walk stops at the
+ * root VNODE, so the jail root's own name (and any rename of it, or of its
+ * ancestors, during the walk) plays no part. Reaching the global root
+ * first means vp is outside the jail: ENOENT. vp is referenced and stays
+ * so; every reference taken here is released.
+ */
+static int
+sce_authinfo_relpath(struct vnode *vp, struct vnode *root, char *buf,
+    size_t size, char **pathp)
+{
+	struct vnode *up;
+	size_t len;
+	int error;
+
+	if (vp->v_type != VREG || size < 2)
+		return (EINVAL);
+	len = size - 1;
+	buf[len] = '\0';
+	vref(vp);
+	/* The file's own name; vp becomes its directory (held). */
+	error = vn_vptocnp(&vp, buf, &len);
+	if (error != 0)
+		return (error);
+	for (;;) {
+		if (len == 0) {
+			vrele(vp);
+			return (ENAMETOOLONG);
+		}
+		buf[--len] = '/';
+		/* Mount roots: to the covered vnode, as vn_fullpath_dir does. */
+		while (vp != root && vp != rootvnode &&
+		    (vp->v_vflag & VV_ROOT) != 0) {
+			vn_lock(vp, LK_SHARED | LK_RETRY);
+			if (VN_IS_DOOMED(vp) ||
+			    (up = vp->v_mount->mnt_vnodecovered) == NULL ||
+			    up->v_mountedhere != vp->v_mount) {
+				vput(vp);
+				return (ENOENT);
+			}
+			vref(up);
+			vput(vp);
+			vp = up;
+		}
+		if (vp == root)
+			break;
+		if (vp == rootvnode) {
+			vrele(vp);
+			return (ENOENT);
+		}
+		error = vn_vptocnp(&vp, buf, &len);
+		if (error != 0)
+			return (error);
+	}
+	vrele(vp);
+	*pathp = buf + len;
+	return (0);
+}
+
+/*
+ * The policy entry for vp, which is referenced and unlocked: its path
+ * relative to the caller's prison root vnode (pr_root; rootvnode for
+ * prison0), matched exactly. Anything that does not resolve, or lies
+ * outside the jail, gets the default (title) profile and one log line: the
+ * measured, least-privileged identity, so a failure can never raise a
+ * process to a listed system identity. A match is only as trustworthy as
+ * the file tree: the supervisor must give the jail /system read-only
+ * (docs/research/m3-authinfo.md section 2).
+ */
+static const struct sce_authinfo_policy *
+sce_authinfo_policy(struct thread *td, struct vnode *vp)
+{
+	const struct sce_authinfo_policy *pol;
+	char *buf, *path;
+	int error, i;
+
+	buf = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	/* (c): pr_root is set at jail creation and never changes. */
+	error = sce_authinfo_relpath(vp, td->td_ucred->cr_prison->pr_root,
+	    buf, MAXPATHLEN, &path);
+	pol = &sce_authinfo_default;
+	if (error != 0)
+		sce_unsupported(td, "authinfo",
+		    "executable path in the jail not resolved (error %d): "
+		    "title profile", error);
+	for (i = 0; error == 0 && i < SCE_AUTHINFO_NPOLICIES; i++) {
+		if (strcmp(path, sce_authinfo_policies[i].path) == 0) {
+			pol = &sce_authinfo_policies[i];
+			break;
+		}
+	}
+	free(buf, M_TEMP);
+	return (pol);
+}
+
+static void
+sce_authinfo_fill(struct sce_authinfo *ai,
+    const struct sce_authinfo_policy *pol)
+{
+
+	memset(ai, 0, sizeof(*ai));
+	ai->authid = pol->authid;
+	memcpy(ai->caps, pol->caps, sizeof(ai->caps));
+	memcpy(ai->attrs, pol->attrs, sizeof(ai->attrs));
+}
+
+void
+sce_authinfo_exec(struct thread *td, struct sce_proc *sp, struct vnode *vp)
+{
+	const struct sce_authinfo_policy *pol;
+
+	sx_assert(&sp->lock, SA_XLOCKED);
+	pol = sce_authinfo_policy(td, vp);
+	sce_authinfo_fill(&sp->authinfo, pol);
+	sp->ptype = pol->ptype;
+	sp->title = pol == &sce_authinfo_default;
+}
+
+/*
+ * The process 587 and 610 ask about. Which pid means "the caller" differs
+ * per call (MEASURED, PS4 11.00 title, tests/experiments/m3_authinfo.app.expected):
+ * 587 takes 0 (and -1 fails ESRCH), 610 takes -1 (and 0 fails ENOSYS, which
+ * the caller handles before this). The caller's own pid is the caller for
+ * both. Any other positive pid: a visible process that runs with the Sony
+ * sysvec, the rule kern.proc.appinfo uses (ASSUMED); other negative pids
+ * ESRCH (ASSUMED). Returns a held table or an errno; nothing is written.
+ */
+static int
+sce_authinfo_target(struct thread *td, int pid, int self, struct sce_proc **spp)
+{
+	struct sce_proc *sp;
+	struct proc *p;
+	int error;
+
+	if (pid == self || pid == td->td_proc->p_pid) {
+		p = td->td_proc;
+		PROC_LOCK(p);
+	} else if (pid <= 0 || (p = pfind(pid)) == NULL)
+		return (ESRCH);
+	/* pfind returns a locked process. p_emuldata may belong to another ABI. */
+	if (sce_exec_sysvec == NULL || p->p_sysent != sce_exec_sysvec ||
+	    (p->p_flag & P_WEXIT) != 0) {
+		PROC_UNLOCK(p);
+		return (ESRCH);
+	}
+	error = p != td->td_proc ? p_cansee(td, p) : 0;
+	sp = error == 0 ? sce_proc_hold(p) : NULL;
+	PROC_UNLOCK(p);
+	if (error != 0)
+		return (error);
+	if (sp == NULL)
+		return (ESRCH);
+	*spp = sp;
+	return (0);
+}
+
+/* 587 get_authinfo(pid, info): the process's authinfo, 0x88 bytes. */
+int
+sys_orbis_get_authinfo(struct thread *td, struct orbis_get_authinfo_args *uap)
+{
+	struct sce_authinfo ai;
+	struct sce_proc *sp;
+	int error;
+
+	error = sce_authinfo_target(td, uap->pid, 0, &sp);
+	if (error != 0)
+		return (error);
+	sx_slock(&sp->lock);
+	ai = sp->authinfo;
+	sx_sunlock(&sp->lock);
+	sce_proc_release(sp);
+	error = copyout(&ai, uap->info, sizeof(ai));
+	if (error == 0)
+		td->td_retval[0] = 0;
+	return (error);
+}
+
+/* 610 budget_get_ptype(pid): the process type in rax (from the policy). */
+int
+sys_orbis_budget_get_ptype(struct thread *td,
+    struct orbis_budget_get_ptype_args *uap)
+{
+	struct sce_proc *sp;
+	int error, ptype;
+
+	/* MEASURED: 610(0) is ENOSYS on a PS4 11.00 title (no signal). */
+	if (uap->pid == 0)
+		return (ENOSYS);
+	error = sce_authinfo_target(td, uap->pid, -1, &sp);
+	if (error != 0)
+		return (error);
+	sx_slock(&sp->lock);
+	ptype = sp->ptype;
+	sx_sunlock(&sp->lock);
+	sce_proc_release(sp);
+	td->td_retval[0] = ptype;
+	return (0);
+}

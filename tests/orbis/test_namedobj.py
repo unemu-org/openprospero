@@ -39,6 +39,7 @@ SHIM = r"""
 #define __offsetof(s,f) offsetof(s,f)
 #endif
 #include "compat/sce/sce_dmem.h"
+#include "compat/sce/sce_authinfo.h"
 #define M_SCE_DYNLIB 2
 #define M_WAITOK 1
 #define M_ZERO 2

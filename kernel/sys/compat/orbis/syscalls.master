@@ -303,7 +303,13 @@
 		    int container
 		);
 	}
-587	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c70]
+587	AUE_NULL	STD {
+		int orbis_get_authinfo(
+		    int pid,
+		    _Out_ void *info
+		);
+	}
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c90]
 588	AUE_NULL	STD {
 		int orbis_mname(
@@ -395,7 +401,14 @@
 		    _Out_ void *info
 		);
 	}
-609-648	AUE_NULL	UNIMPL	nosys
+609	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ed0]
+610	AUE_NULL	STD {
+		int orbis_budget_get_ptype(
+		    int pid
+		);
+	}
+611-648	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2310]
 649	AUE_NULL	STD {
 		int dynlib_get_obj_member(

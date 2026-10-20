@@ -51,6 +51,14 @@ Usługi komunikują się swoimi transportami, które kernel obsługuje natywnie.
     bez odszyfrowywania); pełne authinfo daje dopiero kernel konsoli przez syscall 607
     (`get_self_auth_info`, przy dumpie) albo 587 (`get_authinfo`, dla działającej usługi). Obecny store
     nie ma żadnego z nich, więc do zmiany narzędzia do dumpów wpisy są jawnymi założeniami.
+  - **Stan (op-gf6.5, `docs/research/m3-authinfo.md`):** kernel nie czyta TOML: `tools/contracts`
+    kompiluje plik do `sce_authinfo_policy.h`, a `contracts.py check` pilnuje zgodności, także
+    z rekordami konsoli (`fixture:`). Binarium rozpoznaje ścieżka vnode względem katalogu głównego
+    jaila (przejście po vnode do `pr_root`), więc polityka jest tak wiarygodna jak `/system` tylko
+    do odczytu, którego pilnuje nadzorca (`op-gf6.20`). Nieznane binarium dostaje zmierzony profil
+    tytułu (authid 0, `caps[0]` bit 61, typ 0); procesy systemowe mają jawne założenia. 587 i 610
+    mają konwencje pid konsoli (587: 0 = ja, −1 = `ESRCH`; 610: −1 = ja, 0 = `ENOSYS`); 607 zostaje
+    `ENOSYS` do ustalenia ABI; tytuł czytający `machdep.idps` dostaje SIGSYS jak na konsoli.
   - **Co kernel musi odpowiadać:** 587, 607, 610 (`sceKernelGetProcessType`), sysctl
     `kern.proc.appinfo` (MIB {1,14,35,pid}, 0x48 B) i `machdep.idps`. Biblioteki sprawdzają głównie
     bity 62, 61 i 60 w `caps[0]` oraz zakres authid; np. libkernel przy bicie 62 daje wątkom domyślny

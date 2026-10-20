@@ -3,8 +3,8 @@
 Implementacja `op-5ry.55`, według [projektu S54](../../../docs/research/s54-experiment-host.md).
 Zwykła aplikacja gry linkuje niezmienione `tests/experiments/*.c`. Każdy plik dostaje osobne
 `-Dps4abi_main=exp_<nazwa>_main`; CMake generuje posortowaną tabelę `exp_table.c` w katalogu
-konfiguracji. Obecnie 24 pliki `tests/experiments/*.c` definiują `ps4abi_main`; tabela zawiera
-te 24 eksperymenty. Nowy plik `.c` trafi do niej po przebudowie.
+konfiguracji. Obecnie 26 plików `tests/experiments/*.c` definiuje `ps4abi_main`; tabela zawiera
+te 26 eksperymentów. Nowy plik `.c` trafi do niej po przebudowie.
 Jedyną funkcją eksperymentu o zewnętrznej widoczności może być `ps4abi_main`; pomocnicze muszą
 być `static`. Ścieżka `ps4-abi run` i jej źródła pozostają bez zmian.
 

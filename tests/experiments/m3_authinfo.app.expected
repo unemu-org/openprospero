@@ -1,0 +1,18 @@
+<118>run.begin m3_authinfo
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.authinfo A1 587 getpid rc 0 failed 0 authid 0 caps 2000000000000000 0 0 0 attrs 0 0 0 0 rest-zero 1 canary a5
+<118>sce.authinfo A1 587 pid0 rc 0 failed 0 authid 0 caps 2000000000000000 0 0 0 attrs 0 0 0 0 rest-zero 1 canary a5
+<118>sce.authinfo A1 587 pid-1 rc 3 failed 1 authid a5a5a5a5a5a5a5a5 caps a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 attrs a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 rest-zero 0 canary a5
+<118>sce.authinfo A2 607 /system/sys/SceSysCore.elf rc 2 failed 1 authid a5a5a5a5a5a5a5a5 caps a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 attrs a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 rest-zero 0 canary a5
+<118>sce.authinfo A2 607 /system/vsh/SceShellCore.elf rc 2 failed 1 authid a5a5a5a5a5a5a5a5 caps a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 attrs a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 rest-zero 0 canary a5
+<118>sce.authinfo A2 607 /system/common/lib/libkernel.sprx rc 2 failed 1 authid a5a5a5a5a5a5a5a5 caps a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 attrs a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 rest-zero 0 canary a5
+<118>sce.authinfo A2 607 /system/common/lib/libSceSysmodule.sprx rc 2 failed 1 authid a5a5a5a5a5a5a5a5 caps a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 attrs a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 rest-zero 0 canary a5
+<118>sce.authinfo A2 607 /app0/eboot.bin rc 1 failed 1 authid a5a5a5a5a5a5a5a5 caps a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 attrs a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 rest-zero 0 canary a5
+<118>sce.authinfo A2 607 /system rc 2 failed 1 authid a5a5a5a5a5a5a5a5 caps a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 attrs a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 rest-zero 0 canary a5
+<118>sce.authinfo A2 607 /nonexistent-op-gf6.5 rc 2 failed 1 authid a5a5a5a5a5a5a5a5 caps a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 attrs a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 rest-zero 0 canary a5
+<118>sce.authinfo A3 610 getpid rc 0 failed 0
+<118>sce.authinfo A3 610 pid0 rc 78 failed 1
+<118>sce.authinfo A3 610 pid-1 rc 0 failed 0
+<118>sce.authinfo A4 idps name2oid rc 0 failed 0 len 8
+# no run.end: reading machdep.idps killed the title with SIGSYS (signal 12), PS4 11.00 game process, 2026-10-20
