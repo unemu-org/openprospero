@@ -999,3 +999,31 @@ a 602 `randomized_path` też `ENOSYS`, więc słowo sandboxa to `NULL`. Proces g
 konsoli dostał 585 = 0 i 602 = sukces z pustym tekstem (`s05_init_values.expected`), czyli wariant
 `/system/common/lib`. Następna przeszkoda: 585 i 602 dla procesów Sony (`op-gf6.11`), spójnie
 z niesandboxowanym układem plików.
+
+## 18. Część B, przebieg 10 — preload modułów działa
+
+2026-10-20, `main` w `32a7b07` (po 593 i 585/602). libkernel ładuje Sysmodule z
+`/system/common/lib`, a Sysmodule doładowuje przez 594 **24 moduły** (lista z dtrace `copyinstr`:
+libc, DiscMap, Fios2, Net, Ipmi, Mbus, RegMgr, Rtc, AvSetting, VideoOut, AudioOut, AudioIn, Ajm, Pad,
+Camera, NetCtl, Http, Ssl2, NpCommon, NpManager, NpWebApi, SaveData, SystemService, Sysmodule),
+zgodnie z kolejnością S05 (§2). Jedyny nieudany: `libSceNpCommon` potrzebuje `libSceDipsw`, którego
+nie ma w obrazie ani w lokalnym store (store ma tylko `system/common/lib`; Dipsw leży na konsoli
+w `system/priv/lib`).
+
+Aplikacja idzie dalej i loguje kolejne braki (żaden sam nie zatrzymuje startu):
+`/dev/dipsw` nie istnieje (`isDevelopmentMode dipsw open failed`, wiele razy),
+`[DiskMap BitmapInfo] socket() failed` (97 `socket` nie jest żywe), 653 blockpool, Gnm bez `/dev/gc`.
+Ostatnie przed błędem:
+
+```
+[IPMI(1263) 153] sceIpmiMgrCreateClient, pServiceName[SceLncService], pClient=…, m_clientKid=0x8002004E
+[IPMI(1263) 115] ClientImpl::~ClientImpl(), m_clientKid(0x8002004e:) has not been destroyed.
+Illegal instruction (core dumped)
+```
+
+Klient IPMI do usługi `SceLncService` (launcher) nie powstaje: 622 (wywołanie IPMI) daje `ENOSYS`
+(0x8002004E = `ENOSYS`), a moduł kończy się SIGILL pod `rip 0x80026c318`. To pierwszy punkt, w którym
+tytuł potrzebuje **usługi systemowej** przez IPC — obszar rozdziału 08 (S15, `op-5ry.19`).
+
+Następne przeszkody, od największej: IPMI 622 i usługa `SceLncService` (projekt, rozdział 08);
+`libSceDipsw` i inne moduły z `system/priv/lib` (dane od właściciela); `/dev/dipsw`; 97 `socket`.
