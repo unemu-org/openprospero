@@ -1593,12 +1593,12 @@ status = "missing"
 nr = 477
 name = "mmap"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2990]"   # stub 0x2990 (not exported); the export mmap (BPE9s9vQQXo, 0x125a0) reaches it, kernel_arity 6; sceKernelMmap (PGhQHd-dzv8) also reaches 477
-class = "adapter"   # 16 KiB pages (S07): lengths round up, kernel placements 16 KiB aligned, misaligned MAP_FIXED EINVAL; Sony bits (0x80 0x100 0x2000 0x200000 0x400000, prot 0x10 0x20) logged and EINVAL until S02
+class = "adapter"   # S07 16 KiB pages preserved; explicit Sony bit table, GPU/system metadata; unknown bits logged/EINVAL. Evidence and remaining budget/MAP export work: docs/research/m3-mmap-bits.md
 overrides_freebsd = true
 override_reason = "adapter over FreeBSD's mmap: 16 KiB pages and Sony flags (S02, S07)"
 proto = "void *orbis_mmap(_In_ void *addr, size_t len, int prot, int flags, int fd, off_t pos);"
 status = "partial"
-test = "tests/orbis/images/syscalls.c"
+test = "tests/orbis/run.py#Sony mmap bits and native MAP_GUARD isolation"
 
 [[syscall]]
 nr = 478

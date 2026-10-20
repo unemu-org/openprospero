@@ -53,6 +53,12 @@ księgowość nałożona na jego obiekty, a nie drugi podsystem pamięci.
   0x2000 (`MAP_SYSTEM`) nie liczy się do budżetu gry; 0x200000 i 0x400000 nie zmieniają mapowania;
   mapowanie anonimowe bez obu flag to `MAP_PRIVATE`. Uwaga: 0x2000 u Sony to `MAP_SYSTEM`, a we FreeBSD
   ta wartość to `MAP_GUARD`, więc bitów nie wolno przepuszczać bez tłumaczenia.
+  Stan (op-gf6.14, `docs/research/m3-mmap-bits.md`): adapter 477 ma jawną tabelę bitów; nieznany bit
+  daje `EINVAL` z wpisem w logu. `MAP_SYSTEM` daje zwykłą pamięć anonimową, na razie bez licznika
+  budżetu (budżet i direct memory: `op-gf6.7`). Atrybuty GPU i `MAP_SYSTEM` są przechowywane obok
+  mapowania i czyszczone przy `munmap`, `exec` i po nieudanym `MAP_FIXED` (stan sprawdzany z mapy
+  `vm`). `MAP_GUARD` sprawdza wartości wejściowe przed zaokrągleniem do 16 KiB. Skutek bitów 0x200000
+  i 0x400000 to założenie.
 - **Typy pamięci (garlic/onion, WB/WC) i flaga GPU-visible** są atrybutami mapowania. Pomiar mesa-ps4
   używa ochrony `0x33` (CPU_RW | GPU_RW) i typu WB_ONION. W kernelu to atrybuty `pmap` (cache mode)
   plus bit „GPU-visible” w danych personality, eksportowany do runtime GPU (rozdział 09).

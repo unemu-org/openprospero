@@ -192,6 +192,15 @@ struct sce_obj {
 #include <compat/sce/sce_sysctl.h>
 #include <compat/sce/sce_namedobj.h>
 
+/* Sony-only attributes of a successful 477 mapping, for the future MAP export.
+ * CPU protection and backing always come from the live VM map, not this list. */
+struct sce_mmap_attr {
+	TAILQ_ENTRY(sce_mmap_attr) link;
+	uintptr_t start, end;
+	int gpu_prot;
+	bool system;                 /* op-gf6.7: excluded from game budget */
+};
+
 /* Per-process state, in p_emuldata. */
 struct sce_proc {
 	struct sx	lock;
@@ -205,6 +214,7 @@ struct sce_proc {
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
 	uint8_t		appinfo[SCE_APPINFO_SIZE]; /* opaque, zero at exec; sp->lock */
+	TAILQ_HEAD(, sce_mmap_attr) mmap_attrs; /* sp->lock; GPU/system only */
 	struct sce_namedobj_table namedobjs; /* process-local; sp->lock */
 	u_int		refs;		/* the process's own, plus sce_proc_hold() */
 };

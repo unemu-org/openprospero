@@ -113,6 +113,11 @@ int stored(int p, int id, uintptr_t value, int type, const char *name) {
  }
  sx_xunlock(&sp->lock); return match;
 }
+void attach_mmap_attr(int p) {
+ struct sce_proc *sp=sce_proc_get(&processes[p]);
+ struct sce_mmap_attr *a=malloc(sizeof(*a),M_SCE_DYNLIB,M_WAITOK|M_ZERO);
+ sx_xlock(&sp->lock); TAILQ_INSERT_TAIL(&sp->mmap_attrs,a,link); sx_xunlock(&sp->lock);
+}
 void detach(int p) { sce_proc_free(&processes[p]); }
 void hold(int p) {
  PROC_LOCK(&processes[p]); held[p]=sce_proc_hold(&processes[p]); PROC_UNLOCK(&processes[p]);
@@ -135,7 +140,7 @@ class NamedObjects(unittest.TestCase):
         if not cc:
             raise RuntimeError("host clang required (CC)")
         header = (SCE / "sce_dynlib.h").read_text()
-        state = header[header.index("struct sce_proc {"):header.index("struct sce_proc\t*")]
+        state = header[header.index("struct sce_mmap_attr {"):header.index("struct sce_proc\t*")]
         dynlib = (SCE / "sce_dynlib.c").read_text()
         lifecycle = dynlib[dynlib.index("struct sce_proc *\nsce_proc_get("):
                            dynlib.index("struct sce_obj *\nsce_dynlib_find_handle(")]
@@ -259,6 +264,21 @@ class NamedObjects(unittest.TestCase):
         self.assertEqual(self.lib.allocations(1), 1)
         self.lib.detach(0)
         self.assertEqual(self.lib.allocations(1), 0)
+
+    def test_mmap_attributes_survive_detach_until_final_reference(self):
+        self.lib.attach_mmap_attr(0)
+        self.assertEqual(self.lib.allocations(2), 2)  # process and attribute
+        self.lib.hold(0)
+        try:
+            self.lib.detach(0)
+            self.assertEqual(self.lib.allocations(2), 2)
+            self.lib.attach_mmap_attr(0)  # a new exec's independent process state
+            self.assertEqual(self.lib.allocations(2), 4)
+        finally:
+            self.lib.release(0)
+        self.assertEqual(self.lib.allocations(2), 2)
+        self.lib.detach(0)
+        self.assertEqual(self.lib.allocations(2), 0)
 
     def test_concurrent_creates_and_deletes(self):
         # Initialize the process before racing calls, as imgact_sce does.

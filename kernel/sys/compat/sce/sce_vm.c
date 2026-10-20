@@ -29,56 +29,174 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
 #include <sys/mman.h>
 #include <sys/proc.h>
 #include <sys/syscallsubr.h>
 #include <sys/sysent.h>
+#include <sys/sx.h>
+
+#include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/pmap.h>
+#include <vm/vm_map.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 
-/*
- * FreeBSD's mmap(2) protection and flag bits that mean the same on the
- * console, the only ones passed on. Not here, on purpose (READ, libkernel
- * 11.00 wrappers, S07): 0x2000 is Sony's "MAP_SYSTEM" (MapNamedSystem-
- * FlexibleMemory), not FreeBSD's MAP_GUARD; 0x80, 0x100, 0x200000 and
- * 0x400000 and prot 0x10/0x20 (GPU) are Sony's too. They are logged and
- * fail until S02 implements them. MAP_EXCL (0x4000) is FreeBSD's; whether
- * the console has it is not known (FreeBSD 9 did not).
- */
-#define	SCE_PROT_KNOWN		(PROT_READ | PROT_WRITE | PROT_EXEC)
-#define	SCE_MAP_KNOWN		(MAP_SHARED | MAP_PRIVATE | MAP_FIXED |	\
-	MAP_HASSEMAPHORE | MAP_STACK | MAP_NOSYNC | MAP_ANON |		\
-	MAP_EXCL | MAP_NOCORE | MAP_PREFAULT_READ | MAP_32BIT |		\
-	MAP_ALIGNMENT_MASK)
+MALLOC_DECLARE(M_SCE_DYNLIB);
 
 /*
- * 477 mmap. The number and arity are FreeBSD's (orbdata: export mmap,
- * BPE9s9vQQXo, reaches 477 with six arguments). Sony's own prot and flag
- * bits are not implemented: they are logged and fail EINVAL (chapter 03).
+ * Sony values, never a native flag allowlist. S02/S07 wrapper reads and
+ * orbdata 477: docs/research/m3-mmap-bits.md has evidence per row.
+ * Entries marked ASSUMED retain the pre-existing adapter's BSD extensions;
+ * they are not evidence that PS4 supports these newer FreeBSD bits.
  */
+#define	SCE_PROT_GPU		0x30
+#define	SCE_MAP_NO_OVERWRITE	0x80
+#define	SCE_MAP_RESERVE		0x100
+#define	SCE_MAP_SYSTEM		0x2000
+
+static const struct {
+	uint32_t sony;
+	int native;
+} sce_mmap_bits[] = {
+	{ 0x00000001, MAP_SHARED },
+	{ 0x00000002, MAP_PRIVATE },
+	{ 0x00000010, MAP_FIXED },
+	{ 0x00000080, 0 },            /* NO_OVERWRITE: conditional below */
+	{ 0x00000100, MAP_GUARD },    /* ReserveVirtualRange */
+	{ 0x00000200, MAP_HASSEMAPHORE }, /* ASSUMED */
+	{ 0x00000400, MAP_STACK },    /* made one plain mapping below */
+	{ 0x00000800, MAP_NOSYNC },   /* ASSUMED */
+	{ 0x00001000, MAP_ANON },
+	{ 0x00002000, 0 },            /* SYSTEM: metadata, NOT MAP_GUARD */
+	{ 0x00004000, MAP_EXCL },     /* ASSUMED */
+	{ 0x00020000, MAP_NOCORE },   /* ASSUMED */
+	{ 0x00040000, MAP_PREFAULT_READ }, /* ASSUMED */
+	{ 0x00080000, MAP_32BIT },    /* ASSUMED */
+	{ 0x00200000, 0 },            /* accepted; placement meaning unknown */
+	{ 0x00400000, 0 },            /* NO_COALESCE: placement meaning unknown */
+};
+
+static int
+sce_mmap_translate(uint32_t sony, int *flagsp)
+{
+	uint32_t remaining = sony & ~0xff000000U;
+	int flags = MAP_ALIGNED(sony >> 24);
+	u_int i;
+
+	for (i = 0; i < nitems(sce_mmap_bits); i++) {
+		if ((remaining & sce_mmap_bits[i].sony) != 0) {
+			remaining &= ~sce_mmap_bits[i].sony;
+			flags |= sce_mmap_bits[i].native;
+		}
+	}
+	if (remaining != 0)
+		return (EINVAL);
+	if ((sony & SCE_MAP_NO_OVERWRITE) != 0 && (flags & MAP_FIXED) != 0)
+		flags |= MAP_EXCL;
+	if ((sony & SCE_MAP_RESERVE) != 0)
+		flags &= ~(MAP_SHARED | MAP_PRIVATE | MAP_ANON);
+	else if ((flags & (MAP_ANON | MAP_STACK)) != 0 &&
+	    (flags & (MAP_SHARED | MAP_PRIVATE)) == 0)
+		flags |= MAP_PRIVATE;
+	*flagsp = flags;
+	return (0);
+}
+
+/*
+ * Only GPU/system attributes need a side record for the future MAP export.
+ * sp->lock serializes adapter mmap/munmap with these edits. Native vm entries
+ * remain the authority for CPU protections and placement. No budget is charged
+ * here; system is the named exclusion point for op-gf6.7's game budget.
+ */
+static void
+sce_mmap_metadata_remove(struct sce_proc *sp, uintptr_t start, uintptr_t end)
+{
+	struct sce_mmap_attr *r, *n;
+
+	TAILQ_FOREACH_SAFE(r, &sp->mmap_attrs, link, n) {
+		if (r->end <= start || r->start >= end)
+			continue;
+		if (r->start < start && r->end > end) {
+			n = malloc(sizeof(*n), M_SCE_DYNLIB, M_WAITOK);
+			*n = *r;
+			n->start = end;
+			r->end = start;
+			TAILQ_INSERT_AFTER(&sp->mmap_attrs, r, n, link);
+			break;
+		}
+		if (r->start < start)
+			r->end = start;
+		else if (r->end > end)
+			r->start = end;
+		else {
+			TAILQ_REMOVE(&sp->mmap_attrs, r, link);
+			free(r, M_SCE_DYNLIB);
+		}
+	}
+}
+
+/*
+ * vm_map_fixed may delete the old range and then fail to insert its
+ * replacement. Keep attributes only where VM entries survived. The caller
+ * holds sp->lock, as for the other adapter VM/metadata operations.
+ */
+static void
+sce_mmap_metadata_reconcile(struct sce_proc *sp, vm_map_t map,
+    uintptr_t start, uintptr_t end)
+{
+	vm_map_entry_t entry;
+
+	vm_map_lock_read(map);
+	if (!vm_map_lookup_entry(map, start, &entry))
+		entry = vm_map_entry_succ(entry);
+	while (start < end) {
+		if (entry == &map->header || entry->start >= end) {
+			sce_mmap_metadata_remove(sp, start, end);
+			break;
+		}
+		if (start < entry->start)
+			sce_mmap_metadata_remove(sp, start, entry->start);
+		start = entry->end;
+		entry = vm_map_entry_succ(entry);
+	}
+	vm_map_unlock_read(map);
+}
+
+/* 477: only the Orbis syscall table reaches this adapter. */
 int
 sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 {
 	struct mmap_req mr;
+	struct sce_proc *sp;
+	struct sce_mmap_attr *attr;
 	vm_offset_t addr = (uintptr_t)uap->addr;
 	off_t pos = uap->pos;
 	size_t size, pageoff;
-	int flags = uap->flags, align, error;
+	int flags, prot, align, error;
 
-	if ((uap->prot & ~SCE_PROT_KNOWN) != 0 ||
-	    (flags & ~SCE_MAP_KNOWN) != 0) {
+	prot = uap->prot & ~SCE_PROT_GPU;
+	error = sce_mmap_translate(uap->flags, &flags);
+	if ((prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 || error != 0) {
 		sce_unsupported(td, "mmap", "prot %#x flags %#x",
-		    uap->prot, flags);
+		    uap->prot, uap->flags);
 		return (EINVAL);
 	}
 	if (uap->len == 0)
 		return (EINVAL);
-	/* libkernel's flexible-memory wrappers send MAP_ANON with neither
-	 * MAP_SHARED nor MAP_PRIVATE (READ 0x17340); FreeBSD 15 rejects that,
-	 * FreeBSD before 11 treated it as private. */
-	if ((flags & (MAP_SHARED | MAP_PRIVATE)) == 0)
-		flags |= MAP_PRIVATE;
+	/*
+	 * Check GUARD's original parameters before STACK or page rounding can
+	 * hide them (kern_mmap). Translation has removed the reservation's
+	 * Sony SHARED/PRIVATE/ANON bits; no other native GUARD flags are allowed.
+	 */
+	if ((flags & MAP_GUARD) != 0 && (prot != PROT_NONE || uap->fd != -1 ||
+	    pos != 0 || (flags & ~(MAP_FIXED | MAP_GUARD | MAP_EXCL |
+	    MAP_32BIT | MAP_ALIGNMENT_MASK)) != 0))
+		return (EINVAL);
 	/*
 	 * MAP_STACK: libkernel maps a thread stack with flags 0x400 alone and
 	 * fd -1, then places its own named "stack guard" with a second,
@@ -130,7 +248,7 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 		if (align == MAP_ALIGNED_SUPER)
 			align = size >= NBPDR ? MAP_ALIGNED(PDRSHIFT) :
 			    MAP_ALIGNED(SCE_PAGE_SHIFT);
-		else if ((align >> MAP_ALIGNMENT_SHIFT) < SCE_PAGE_SHIFT)
+		else if (((u_int)align >> MAP_ALIGNMENT_SHIFT) < SCE_PAGE_SHIFT)
 			align = MAP_ALIGNED(SCE_PAGE_SHIFT);
 		flags = (flags & ~MAP_ALIGNMENT_MASK) | align;
 		addr = roundup2(addr, SCE_PAGE_SIZE);
@@ -139,14 +257,37 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	mr = (struct mmap_req){
 		.mr_hint = addr,
 		.mr_len = size,
-		.mr_prot = uap->prot,
+		.mr_prot = prot,
 		.mr_flags = flags,
 		.mr_fd = uap->fd,
 		.mr_pos = pos,
 	};
+	sp = sce_proc_get(td->td_proc);
+	attr = NULL;
+	if ((uap->prot & SCE_PROT_GPU) != 0 ||
+	    (uap->flags & SCE_MAP_SYSTEM) != 0) {
+		attr = malloc(sizeof(*attr), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+		attr->gpu_prot = uap->prot & SCE_PROT_GPU;
+		attr->system = (uap->flags & SCE_MAP_SYSTEM) != 0;
+	}
+	sx_xlock(&sp->lock);
 	error = kern_mmap(td, &mr);
-	if (error == 0)
+	if (error == 0) {
+		addr = td->td_retval[0];
+		sce_mmap_metadata_remove(sp, addr, addr + size);
+		if (attr != NULL) {
+			attr->start = addr;
+			attr->end = addr + size;
+			TAILQ_INSERT_TAIL(&sp->mmap_attrs, attr, link);
+			attr = NULL;
+		}
 		td->td_retval[0] += pageoff;
+	} else if ((flags & (MAP_FIXED | MAP_EXCL)) == MAP_FIXED &&
+	    addr + size > addr)
+		sce_mmap_metadata_reconcile(sp, &td->td_proc->p_vmspace->vm_map,
+		    addr, addr + size);
+	sx_xunlock(&sp->lock);
+	free(attr, M_SCE_DYNLIB);
 	return (error);
 }
 
@@ -174,6 +315,7 @@ sce_page_range(uintptr_t addr0, size_t len, uintptr_t *addrp, size_t *sizep)
 int
 sys_orbis_munmap(struct thread *td, struct orbis_munmap_args *uap)
 {
+	struct sce_proc *sp;
 	uintptr_t addr;
 	size_t size;
 	int error;
@@ -183,7 +325,13 @@ sys_orbis_munmap(struct thread *td, struct orbis_munmap_args *uap)
 	error = sce_page_range((uintptr_t)uap->addr, uap->len, &addr, &size);
 	if (error != 0)
 		return (error);
-	return (kern_munmap(td, addr, size));
+	sp = sce_proc_get(td->td_proc);
+	sx_xlock(&sp->lock);
+	error = kern_munmap(td, addr, size);
+	if (error == 0)
+		sce_mmap_metadata_remove(sp, addr, addr + size);
+	sx_xunlock(&sp->lock);
+	return (error);
 }
 
 /* 74 mprotect: FreeBSD's rules at 16 KiB (orbdata: mprotect, YQOfxL4QfeU). */

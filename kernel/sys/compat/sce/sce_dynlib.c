@@ -119,6 +119,7 @@ sce_proc_get(struct proc *p)
 	sp = malloc(sizeof(*sp), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 	sx_init(&sp->lock, "sce_dynlib");
 	TAILQ_INIT(&sp->objs);
+	TAILQ_INIT(&sp->mmap_attrs);
 	sp->next_handle = 1;
 	sp->next_tls_index = 1;
 	sp->static_tls_align = 16;
@@ -161,6 +162,7 @@ void
 sce_proc_release(struct sce_proc *sp)
 {
 	struct sce_obj *obj;
+	struct sce_mmap_attr *attr;
 
 	if (!refcount_release(&sp->refs))
 		return;
@@ -171,6 +173,10 @@ sce_proc_release(struct sce_proc *sp)
 		TAILQ_REMOVE(&sp->objs, obj, link);
 		free(obj->dynlib, M_SCE_DYNLIB);
 		free(obj, M_SCE_DYNLIB);
+	}
+	while ((attr = TAILQ_FIRST(&sp->mmap_attrs)) != NULL) {
+		TAILQ_REMOVE(&sp->mmap_attrs, attr, link);
+		free(attr, M_SCE_DYNLIB);
 	}
 	sx_destroy(&sp->lock);
 	free(sp, M_SCE_DYNLIB);

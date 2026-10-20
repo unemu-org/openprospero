@@ -51,8 +51,8 @@ int main(void)
         check(6, !f && r == 0, "munmap = 0");
     }
 
-    r = sc6(NR_MMAP, 0, 0x4000, PROT_READ | 0x10, MAP_ANON | MAP_PRIVATE, -1, 0, &f);
-    check(7, f && r == EINVAL, "mmap(prot with unknown bit 0x10) fails EINVAL");
+    r = sc6(NR_MMAP, 0, 0x4000, PROT_READ | 0x40, MAP_ANON | MAP_PRIVATE, -1, 0, &f);
+    check(7, f && r == EINVAL, "mmap(prot with unknown bit 0x40) fails EINVAL");
 
     r = sc6(NR_MUNMAP, 0x10000, 0, 0, 0, 0, 0, &f);
     check(8, f && r == EINVAL, "munmap(len 0) fails EINVAL");

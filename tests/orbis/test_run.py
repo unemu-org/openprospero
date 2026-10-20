@@ -33,6 +33,20 @@ class Results(unittest.TestCase):
                 other = next(marker for marker in markers if marker != name)
                 self.assertFalse(run.namedobj_image_ok(partial + f"ok   {other}\n"))
 
+    def test_mmap_requires_every_guest_check(self):
+        names = set()
+        for name in ("mmap_bits.c", "mmap_bits_native.c"):
+            path = Path(run.HERE, "images", name)
+            names.update(run.contracts.check_names(str(path), path.read_text()))
+        complete = "".join(f"ok   {name}\n" for name in names) + "mmap-rc=0\nnative-mmap-rc=0\n"
+        self.assertTrue(run.mmap_bits_ok(complete))
+        self.assertFalse(run.mmap_bits_ok("mmap-rc=0\nnative-mmap-rc=0\n"))
+        for name in names:
+            with self.subTest(missing=name):
+                self.assertFalse(run.mmap_bits_ok(complete.replace(f"ok   {name}\n", "")))
+        self.assertFalse(run.mmap_bits_ok(complete.replace("native-mmap-rc=0", "native-mmap-rc=1")))
+        self.assertFalse(run.mmap_bits_ok(complete + "FAIL extra\n"))
+
     def test_status_requires_own_line(self):
         echo = 'root@guest # echo rc=0; echo leak=12; echo reloc-log=1\n'
         self.assertEqual(run.rc_of(echo), {})

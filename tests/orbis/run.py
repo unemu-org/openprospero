@@ -105,6 +105,19 @@ def line_in(out, text):
     return re.search(rf"^{re.escape(text)}$", out, re.M) is not None
 
 
+def mmap_bits_ok(out):
+    """Require every current guest oracle, not just a zero exit status."""
+    if rc_of(out).get("mmap-rc") != 0 or rc_of(out).get("native-mmap-rc") != 0 or "FAIL" in out:
+        return False
+    expected = set()
+    for name in ("mmap_bits.c", "mmap_bits_native.c"):
+        path = os.path.join(HERE, "images", name)
+        with open(path) as f:
+            expected.update(contracts.check_names(path, f.read()))
+    got = set(re.findall(r"^ok   (.+?)\s*$", out, re.M))
+    return bool(expected) and expected <= got
+
+
 def klog_in(out, text):
     return re.search(rf"^\[\d+ [^\]]+\] {re.escape(text)}$", out, re.M) is not None
 
@@ -258,6 +271,12 @@ def main():
         o = r.sh("./pages; echo rc=$?")
         r.image("tests/orbis/images/pages.c", o)
         r.check("S07 pages: 16 KiB page semantics", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+        o = r.sh("proccontrol -m aslr -s disable ./mmap_bits; echo mmap-rc=$?; "
+                 "./mmap_bits_native; echo native-mmap-rc=$?")
+        r.image("tests/orbis/images/mmap_bits.c", o)
+        r.image("tests/orbis/images/mmap_bits_native.c", o)
+        r.check("Sony mmap bits and native MAP_GUARD isolation",
+                mmap_bits_ok(o), o)
         o = r.sh("./exp-loader-pages16k; echo rc=$?")
         r.check("S07 pages16k payload runs in the VM", rc_of(o).get("rc") == 0
                 and klog_in(o, "<118>run.end pages16k"), o)
@@ -577,7 +596,7 @@ def main():
                 kernel_in(o, r"unknown syscall 304, rip 0x[0-9a-f]+", "parallel_orbis"), o)
         r.check("unknown syscall logged", kernel_in(o, rf"unknown syscall {INSIDE}, rip 0x[0-9a-f]+")
                 and kernel_in(o, rf"unknown syscall {BEYOND}, rip 0x[0-9a-f]+"), o)
-        r.check("unsupported mmap bit logged", kernel_in(o, "unsupported mmap: prot 0x11 flags 0x1002"), o)
+        r.check("unsupported mmap bit logged", kernel_in(o, "unsupported mmap: prot 0x41 flags 0x1002"), o)
         r.check("unsupported mdbg op logged", kernel_in(o, "unsupported mdbg_service: op 3"), o)
 
         # Hardening (op-5xv.6).

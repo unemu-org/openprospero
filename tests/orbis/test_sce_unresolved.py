@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCE = ROOT / "kernel/sys/compat/sce"
 
 SHIM = r"""
+#define _KERNEL
 #include <sys/types.h>
 #include <sys/queue.h>
 #include <stdint.h>
