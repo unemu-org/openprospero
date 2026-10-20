@@ -934,3 +934,14 @@ bez skutków na tej ścieżce.
 Następna przeszkoda: tłumaczenie bitu `MAP_SYSTEM` w adapterze 477 (rozdział 05; część
 `op-gf6.7`). Op 3 w 601 to najpewniej zgłoszenie błędu sterty przed przerwaniem, do potwierdzenia
 po naprawie `mmap`.
+
+## 15. Część B, przebieg 7
+
+2026-10-20, `main` w `38c8c6c` (po op-gf6.14). `mmap(0x880000000, 16 MiB, RW, MAP_SYSTEM|MAP_ANON)`
+kończy się sukcesem pod adresem wskazówki 0x880000000 (dtrace drukuje dolne 32 bity wyniku jako
+-2147483648). Następne wywołanie libc to **588** (`mname`, nazwa zakresu pamięci), `ENOSYS`; zaraz po
+nim libc woła 601 op 3 (`sceKernelDebugRaiseException`) i kończy się SIGILL pod tym samym
+`rip 0x8000bf383`, co w przebiegu 6. Libc traktuje więc niepowodzenie 588 dla swojej sterty jako błąd
+krytyczny.
+
+Następna przeszkoda: 588 (część `op-gf6.8`).
