@@ -41,6 +41,7 @@
 #include <vm/vm_param.h>
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
+#include <vm/vm_object.h>
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
@@ -183,21 +184,68 @@ sce_mmap_metadata_reconcile(struct sce_proc *sp, vm_map_t map,
     uintptr_t start, uintptr_t end)
 {
 	vm_map_entry_t entry;
+	uintptr_t hole_start, hole_end;
 
-	vm_map_lock_read(map);
-	if (!vm_map_lookup_entry(map, start, &entry))
-		entry = vm_map_entry_succ(entry);
+	/* Snapshot one hole at a time. Metadata may need a split record, so
+	 * remove only after dropping the VM lock (no M_WAITOK under it). */
 	while (start < end) {
+		vm_map_lock_read(map);
+		if (!vm_map_lookup_entry(map, start, &entry))
+			entry = vm_map_entry_succ(entry);
+		hole_start = start;
 		if (entry == &map->header || entry->start >= end) {
-			sce_mmap_metadata_remove(sp, start, end);
+			hole_end = end;
+			start = end;
+		} else {
+			hole_end = MIN(end, entry->start);
+			start = entry->end;
+		}
+		vm_map_unlock_read(map);
+		if (hole_start < hole_end)
+			sce_mmap_metadata_remove(sp, hole_start, hole_end);
+	}
+}
+
+/* Release searches live objects and offsets, including unnamed aliases and
+ * aliases split by 73/74/FIXED. No second VA-to-token table is maintained. */
+int
+sce_mmap_revoke(struct thread *td, struct sce_proc *sp, vm_object_t object,
+    uint64_t start, uint64_t end)
+{
+	vm_map_t map = &td->td_proc->p_vmspace->vm_map;
+	vm_map_entry_t entry;
+	uintptr_t va, vend;
+	uint64_t lo, hi;
+	int error;
+
+	sx_assert(&sp->lock, SA_XLOCKED);
+	for (;;) {
+		va = vend = 0;
+		vm_map_lock_read(map);
+		for (entry = vm_map_entry_first(map); entry != &map->header;
+		    entry = vm_map_entry_succ(entry)) {
+			if ((entry->eflags & MAP_ENTRY_IS_SUB_MAP) != 0 ||
+			    entry->object.vm_object != object)
+				continue;
+			lo = MAX(start, entry->offset);
+			hi = MIN(end, entry->offset + entry->end - entry->start);
+			if (lo >= hi)
+				continue;
+			va = entry->start + lo - entry->offset;
+			vend = entry->start + hi - entry->offset;
 			break;
 		}
-		if (start < entry->start)
-			sce_mmap_metadata_remove(sp, start, entry->start);
-		start = entry->end;
-		entry = vm_map_entry_succ(entry);
+		vm_map_unlock_read(map);
+		if (va == vend)
+			return (0);
+		/* Reserve metadata splits before the destructive VM operation. */
+		sce_mmap_metadata_split(sp, va);
+		sce_mmap_metadata_split(sp, vend);
+		error = kern_munmap(td, va, vend - va);
+		if (error != 0)
+			return (error);
+		sce_mmap_metadata_remove(sp, va, vend);
 	}
-	vm_map_unlock_read(map);
 }
 
 /* 477: only the Orbis syscall table reaches this adapter. */
@@ -298,17 +346,28 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	sp = sce_proc_get(td->td_proc);
 	attr = NULL;
 	if ((uap->prot & SCE_PROT_GPU) != 0 ||
-	    (uap->flags & SCE_MAP_SYSTEM) != 0) {
+	    (uap->flags & SCE_MAP_SYSTEM) != 0 || uap->fd >= 0) {
 		attr = malloc(sizeof(*attr), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 		attr->gpu_prot = uap->prot & SCE_PROT_GPU;
 		attr->system = (uap->flags & SCE_MAP_SYSTEM) != 0;
+		attr->kind = (flags & MAP_GUARD) != 0 ? SCE_MMAP_RESERVATION :
+		    (flags & MAP_ANON) != 0 ? SCE_MMAP_FLEXIBLE : SCE_MMAP_OTHER;
 	}
 	sx_xlock(&sp->lock);
+	sp->dmem_mapper = td;
+	sp->dmem_map_len = uap->len;
+	sp->dmem_map_offset = uap->pos;
+	sp->dmem_map_flags = flags;
+	sp->dmem_map_direct = false;
 	error = kern_mmap(td, &mr);
+	sp->dmem_mapper = NULL;
 	if (error == 0) {
 		addr = td->td_retval[0];
 		sce_mmap_metadata_remove(sp, addr, addr + size);
-		if (attr != NULL) {
+		if (attr != NULL && (sp->dmem_map_direct || attr->gpu_prot != 0 ||
+		    attr->system)) {
+			if (sp->dmem_map_direct)
+				attr->kind = SCE_MMAP_DIRECT;
 			attr->start = addr;
 			attr->end = addr + size;
 			sce_mmap_metadata_insert(sp, attr);
@@ -448,6 +507,7 @@ sys_orbis_munmap(struct thread *td, struct orbis_munmap_args *uap)
 int
 sys_orbis_mprotect(struct thread *td, struct orbis_mprotect_args *uap)
 {
+	struct sce_proc *sp;
 	uintptr_t addr;
 	size_t size;
 	int error;
@@ -455,5 +515,9 @@ sys_orbis_mprotect(struct thread *td, struct orbis_mprotect_args *uap)
 	error = sce_page_range((uintptr_t)uap->addr, uap->len, &addr, &size);
 	if (error != 0)
 		return (error);
-	return (kern_mprotect(td, addr, size, uap->prot, 0));
+	sp = sce_proc_get(td->td_proc);
+	sx_xlock(&sp->lock);
+	error = kern_mprotect(td, addr, size, uap->prot, 0);
+	sx_xunlock(&sp->lock);
+	return (error);
 }

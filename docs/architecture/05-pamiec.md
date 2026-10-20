@@ -64,6 +64,16 @@ księgowość nałożona na jego obiekty, a nie drugi podsystem pamięci.
   ma do 32 bajtów z kończącym zerem; te reguły to założenia, ale obejmują wszystkie stałe nazwy
   z libkernel i libc 11.00 (najdłuższa ma 31 bajtów). Nazwy nic jeszcze nie odczytuje (572 nie jest
   zaimplementowane).
+- **Direct memory, krok 1 (op-gf6.7, `docs/research/m3-dmem-design.md`, `sce_dmem.c`):** tylko dla
+  procesów Sony. Pula na proces z trzema urządzeniami `/dev/dmem0..2` (0: 768 MiB, pomiar dla tego
+  profilu; 1 i 2 otwierają się, ale są puste), 586(-1) daje pulę 0. Każda pula i typ pamięci ma jeden
+  leniwie tworzony `vm_object` `OBJT_PHYS`; „adres fizyczny” zwracany aplikacji to przesunięcie
+  w puli (założenie, przeliczane w jednym miejscu). ioctl: rozmiar, przydział (cofany w całości,
+  gdy `copyout` wyniku zawiedzie), zwolnienie (najpierw odpina wszystkie mapowania, potem usuwa
+  strony), wolna pamięć; nieznany ioctl daje `ENOTTY`. Mapowanie idzie przez adapter 477 i
+  `d_mmap_single`, a metadane w tych samych przedziałach co op-gf6.14/.15. Proces natywny jest
+  odrzucany przy `open`, `ioctl` i `mmap`. W tablicy Orbis dochodzą 5 (`open`), 54 (`ioctl`
+  przez adapter) i 586. Bez budżetu flexible memory, 572 i fork (kolejne kroki projektu).
 - **Typy pamięci (garlic/onion, WB/WC) i flaga GPU-visible** są atrybutami mapowania. Pomiar mesa-ps4
   używa ochrony `0x33` (CPU_RW | GPU_RW) i typu WB_ONION. W kernelu to atrybuty `pmap` (cache mode)
   plus bit „GPU-visible” w danych personality, eksportowany do runtime GPU (rozdział 09).

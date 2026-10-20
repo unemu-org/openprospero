@@ -267,3 +267,87 @@ offset = 8
 size = 8
 accessor = "pthread_cond_timedwait"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/structures.json#structures.libkernel:27bAgiJmOh0:arg2"
+
+# R: libkernel 11.00 wrapper writes + ioctl extent; m3-dmem-design.md.
+[[struct]]
+name = "sce_dmem_alloc_args"
+header = "compat/sce/sce_dmem.h"
+size = 40
+align = 8
+fact = "read:libkernel.sprx@11.00#0x1763c"
+
+[[struct.field]]
+name = "start"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "end"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "len"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "align"
+offset = 24
+size = 8
+
+[[struct.field]]
+name = "type"
+offset = 32
+size = 4
+
+[[struct.field]]
+name = "pad"
+offset = 36
+size = 4
+
+# R: libkernel 11.00 wrapper writes + ioctl extent; m3-dmem-design.md.
+[[struct]]
+name = "sce_dmem_release_args"
+header = "compat/sce/sce_dmem.h"
+size = 16
+align = 8
+fact = "read:libkernel.sprx@11.00#0x17800"
+
+[[struct.field]]
+name = "start"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "len"
+offset = 8
+size = 8
+
+# R: libkernel 11.00 wrapper writes + ioctl extent; m3-dmem-design.md.
+[[struct]]
+name = "sce_dmem_available_args"
+header = "compat/sce/sce_dmem.h"
+size = 32
+align = 8
+fact = "read:libkernel.sprx@11.00#0x18fa0"
+
+[[struct.field]]
+name = "start"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "end"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "align"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "size"
+offset = 24
+size = 8

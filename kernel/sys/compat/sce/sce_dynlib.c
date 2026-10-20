@@ -120,6 +120,7 @@ sce_proc_get(struct proc *p)
 	sx_init(&sp->lock, "sce_dynlib");
 	TAILQ_INIT(&sp->objs);
 	TAILQ_INIT(&sp->mmap_attrs);
+	sce_dmem_init(sp);
 	sp->next_handle = 1;
 	sp->next_tls_index = 1;
 	sp->static_tls_align = 16;
@@ -132,6 +133,7 @@ sce_proc_get(struct proc *p)
 		p->p_emuldata = sp;
 	PROC_UNLOCK(p);
 	if (old != NULL) {
+		sce_dmem_destroy(sp);
 		sce_namedobj_destroy(&sp->namedobjs);
 		knlist_destroy(&sp->events);
 		sx_destroy(&sp->lock);
@@ -166,6 +168,7 @@ sce_proc_release(struct sce_proc *sp)
 
 	if (!refcount_release(&sp->refs))
 		return;
+	sce_dmem_destroy(sp);
 	sce_namedobj_destroy(&sp->namedobjs);
 	knlist_destroy(&sp->events);
 	/* The address space goes away with the process or the exec. */

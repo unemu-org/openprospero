@@ -655,7 +655,7 @@ def main():
 
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
                  "parallel_orbis", "privileged", "clocks", "boundaries", "start_syscalls",
-                 "sysctl_sony", "namedobj", "mmap_bits", "mname"):
+                 "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
@@ -681,6 +681,10 @@ def main():
                        [os.path.join(IMAGES, "native_crt.S"),
                         os.path.join(IMAGES, "mname_native.c")], objdir)
     os.replace(exe, os.path.join(dest, "mname_native"))
+    for name in ("dmem_native", "dmem_driver"):
+        exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
+                                         os.path.join(IMAGES, name + ".c")], objdir)
+        os.replace(exe, os.path.join(dest, name))
     # op-s98.14: the native side of the 16 KiB boundaries check.
     exe = build_native(cc, lld, "boundaries_native", [os.path.join(IMAGES, "native_crt.S"),
                                                       os.path.join(IMAGES, "boundaries_native.c")],

@@ -38,7 +38,14 @@
 		    size_t nbyte
 		);
 	}
-5	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2750]
+5	AUE_OPEN_RWTC	NOPROTO {
+		int open(
+		    _In_z_ const char *path,
+		    int flags,
+		    mode_t mode
+		);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x26b0]
 6	AUE_CLOSE	NOPROTO {
 		int close(
@@ -50,7 +57,16 @@
 20	AUE_GETPID	NOPROTO {
 		pid_t getpid(void);
 	}
-21-72	AUE_NULL	UNIMPL	nosys
+21-53	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x970]
+54	AUE_IOCTL	STD {
+		int orbis_ioctl(
+		    int fd,
+		    u_long com,
+		    char *data
+		);
+	}
+55-72	AUE_NULL	UNIMPL	nosys
 ; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x9f0]
 73	AUE_MUNMAP	STD {
 		int orbis_munmap(
@@ -276,7 +292,14 @@
 		    int type
 		);
 	}
-559-587	AUE_NULL	UNIMPL	nosys
+559-585	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c50]
+586	AUE_NULL	STD {
+		int orbis_dmem_container(
+		    int container
+		);
+	}
+587	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c90]
 588	AUE_NULL	STD {
 		int orbis_mname(

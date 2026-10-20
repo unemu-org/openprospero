@@ -37,6 +37,15 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* open */
+	case 5: {
+		struct open_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->flags; /* int */
+		iarg[a++] = p->mode; /* mode_t */
+		*n_args = 3;
+		break;
+	}
 	/* close */
 	case 6: {
 		struct close_args *p = params;
@@ -47,6 +56,15 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 	/* getpid */
 	case 20: {
 		*n_args = 0;
+		break;
+	}
+	/* orbis_ioctl */
+	case 54: {
+		struct orbis_ioctl_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = p->com; /* u_long */
+		uarg[a++] = (intptr_t)p->data; /* char * */
+		*n_args = 3;
 		break;
 	}
 	/* orbis_munmap */
@@ -260,6 +278,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
+	/* orbis_dmem_container */
+	case 586: {
+		struct orbis_dmem_container_args *p = params;
+		iarg[a++] = p->container; /* int */
+		*n_args = 1;
+		break;
+	}
 	/* orbis_mname */
 	case 588: {
 		struct orbis_mname_args *p = params;
@@ -412,6 +437,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* open */
+	case 5:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "mode_t";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* close */
 	case 6:
 		switch (ndx) {
@@ -424,6 +465,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* getpid */
 	case 20:
+		break;
+	/* orbis_ioctl */
+	case 54:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "u_long";
+			break;
+		case 2:
+			p = "userland char *";
+			break;
+		default:
+			break;
+		};
 		break;
 	/* orbis_munmap */
 	case 73:
@@ -780,6 +837,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_dmem_container */
+	case 586:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_mname */
 	case 588:
 		switch (ndx) {
@@ -972,6 +1039,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "ssize_t";
 		break;
+	/* open */
+	case 5:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* close */
 	case 6:
 		if (ndx == 0 || ndx == 1)
@@ -979,6 +1051,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* getpid */
 	case 20:
+	/* orbis_ioctl */
+	case 54:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_munmap */
 	case 73:
 		if (ndx == 0 || ndx == 1)
@@ -1092,6 +1169,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_namedobj_delete */
 	case 558:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_dmem_container */
+	case 586:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

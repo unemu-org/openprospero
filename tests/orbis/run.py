@@ -142,6 +142,40 @@ def mname_ok(out):
     return bool(expected) and expected <= got
 
 
+def dmem_ok(out, image="dmem.c", status="dmem-rc"):
+    """Require each fresh invocation's own exit status and every guest anchor."""
+    if rc_of(out).get(status) != 0 or "FAIL" in out:
+        return False
+    path = os.path.join(HERE, "images", image)
+    with open(path) as f:
+        expected = set(contracts.check_names(path, f.read()))
+    got = set(re.findall(r"^ok   (.+?)\s*$", out, re.M))
+    return bool(expected) and expected <= got
+
+
+def check_dmem(r):
+    # Orbis 59 is nosys. Each lifetime is a fresh shell exec, followed by
+    # a separate native invocation. Do not claim an Orbis->native exec or
+    # inherited-fd guest check until op-s98.9 admits that transition.
+    before = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
+    dmem_results = []
+    for attempt in range(4):
+        o = r.sh("./dmem; echo dmem-rc=$?")
+        r.image("tests/orbis/images/dmem.c", o)
+        dmem_results.append(dmem_ok(o))
+        r.check(f"Orbis direct memory fresh shell exec {attempt+1}", dmem_results[-1], o)
+    for image, status in (("dmem_native", "native-dmem-rc"), ("dmem_driver", "isolation-rc")):
+        o = r.sh(f"timeout 60 ./{image}; echo {status}=$?")
+        r.image("tests/orbis/images/" + image + ".c", o)
+        dmem_results.append(dmem_ok(o, image + ".c", status))
+        r.check(f"direct memory {image} after repeated Orbis exit", dmem_results[-1], o)
+    after = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
+    inuse = [rc_of(x).get("leak") for x in (before, after)]
+    r.check("Orbis direct memory slice 1 and native device isolation",
+            all(dmem_results) and inuse[0] is not None and inuse[0] == inuse[1],
+            f"{before} {after}")
+
+
 def dynlib_checks(out, comm):
     return re.findall(rf"^\[\d+ {re.escape(comm)}\] dynlib: ok   ([^\n]+)$", out, re.M)
 
@@ -409,6 +443,7 @@ def main():
         r.image("tests/orbis/images/mmap_bits_native.c", o)
         r.check("Sony mmap bits and native MAP_GUARD isolation",
                 mmap_bits_ok(o), o)
+        check_dmem(r)
         o = r.sh("./mname; echo mname-rc=$?; ./mname_native; echo native-mname-rc=$?")
         r.image("tests/orbis/images/mname.c", o)
         r.image("tests/orbis/images/mname_native.c", o)

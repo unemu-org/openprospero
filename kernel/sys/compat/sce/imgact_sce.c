@@ -342,8 +342,13 @@ sce_modevent(module_t mod __unused, int type, void *data __unused)
 	switch (type) {
 	case MOD_LOAD:
 		error = exec_register(&sce_execsw);
-		if (error != 0)
+		if (error != 0) {
 			printf("sce: exec_register failed (%d)\n", error);
+			return (error);
+		}
+		error = sce_dmem_load();
+		if (error != 0)
+			exec_unregister(&sce_execsw);
 		return (error);
 	case MOD_QUIESCE:
 		return (sce_inuse() ? EBUSY : 0);
@@ -356,6 +361,8 @@ sce_modevent(module_t mod __unused, int type, void *data __unused)
 		error = exec_unregister(&sce_execsw);
 		if (error != 0)
 			printf("sce: exec_unregister failed (%d)\n", error);
+		else
+			sce_dmem_unload();
 		return (error);
 	default:
 		return (EOPNOTSUPP);

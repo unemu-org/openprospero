@@ -27,6 +27,7 @@ SHIM = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
@@ -34,6 +35,10 @@ SHIM = r"""
 #include "compat/sce/sce_sysctl.h"
 #define _KERNEL
 #include "compat/sce/sce_namedobj.h"
+#ifndef __offsetof
+#define __offsetof(s,f) offsetof(s,f)
+#endif
+#include "compat/sce/sce_dmem.h"
 #define M_SCE_DYNLIB 2
 #define M_WAITOK 1
 #define M_ZERO 2
@@ -42,11 +47,13 @@ SHIM = r"""
 static _Atomic int live[3];
 static _Thread_local int sce_locked;
 static void (*namedobj_allocated)(void);
+static void (*proc_allocated)(void);
 static void *host_malloc(size_t n, int kind, int flags) {
  assert(!(flags & M_WAITOK) || !sce_locked);
  void *p = flags & M_ZERO ? calloc(1,n) : malloc(n);
  assert(p); live[kind]++;
  if(kind == 1 && namedobj_allocated) namedobj_allocated();
+ if(kind == 2 && proc_allocated) proc_allocated();
  return p;
 }
 static void host_free(void *p, int kind) {
@@ -54,6 +61,10 @@ static void host_free(void *p, int kind) {
 }
 #define malloc(n, kind, flags) host_malloc(n, kind, flags)
 #define free(p, kind) host_free(p, kind)
+struct vm_object { int refs; };
+static void vm_object_deallocate(struct vm_object *o) {
+ if(o && --o->refs == 0) free(o,0);
+}
 struct sx { pthread_mutex_t mutex; };
 static void sx_init(struct sx *s, const char *name) {
  (void)name; assert(!pthread_mutex_init(&s->mutex,NULL));
@@ -129,6 +140,27 @@ void hold(int p) {
  PROC_LOCK(&processes[p]); held[p]=sce_proc_hold(&processes[p]); PROC_UNLOCK(&processes[p]);
 }
 void release(int p) { sce_proc_release(held[p]); held[p]=NULL; }
+static struct vm_object *mapped_objects[2];
+int dmem_fresh(int p, int old) {
+ struct sce_proc *sp=old ? held[p] : sce_proc_get(&processes[p]);
+ return sp->dmem[0].capacity == SCE_DMEM_CAPACITY &&
+  sp->dmem[1].capacity == 0 && sp->dmem[2].capacity == 0 &&
+  TAILQ_EMPTY(&sp->dmem[0].allocations) && sp->dmem[0].objects[0] == NULL;
+}
+void attach_dmem(int p) {
+ struct sce_proc *sp=sce_proc_get(&processes[p]);
+ struct sce_dmem_allocation *a=malloc(sizeof(*a),M_SCE_DYNLIB,M_WAITOK|M_ZERO);
+ struct vm_object *o=malloc(sizeof(*o),0,M_WAITOK|M_ZERO);
+ a->end=0x4000; o->refs=2; /* pool + one surviving VM mapping */
+ sx_xlock(&sp->lock);
+ TAILQ_INSERT_TAIL(&sp->dmem[0].allocations,a,link);
+ sp->dmem[0].objects[0]=o;
+ mapped_objects[p]=o;
+ sx_xunlock(&sp->lock);
+}
+int mapped_refs(int p) { return mapped_objects[p]->refs; }
+void drop_mapping(int p) { vm_object_deallocate(mapped_objects[p]); mapped_objects[p]=NULL; }
+void proc_allocation_hook(void (*hook)(void)) { proc_allocated=hook; }
 void allocation_hook(void (*hook)(void)) { namedobj_allocated=hook; }
 int allocations(int kind) { return live[kind]; }
 int capacity(void) { return SCE_NAMEDOBJ_MAX; }
@@ -154,7 +186,10 @@ class NamedObjects(unittest.TestCase):
                           (SCE / "sce_namedobj.c").read_text(), flags=re.M)
         cfile = Path(cls.tmp.name) / "namedobj.c"
         library = Path(cls.tmp.name) / "namedobj.so"
-        cfile.write_text(SHIM + state + lifecycle + handlers + API)
+        dmem = (SCE / "sce_dmem.c").read_text()
+        pool_lifetime = dmem[dmem.index("void\nsce_dmem_init("):
+                             dmem.index("/* No fd owns a domain:")]
+        cfile.write_text(SHIM + state + pool_lifetime + lifecycle + handlers + API)
         subprocess.run([cc, "-shared", "-fPIC", "-pthread", "-O2", "-Wall", "-Wextra",
                         "-Werror", "-I", str(REPO / "kernel/sys"), str(cfile),
                         "-o", str(library)], check=True)
@@ -165,10 +200,12 @@ class NamedObjects(unittest.TestCase):
         cls.lib.stored.argtypes = [C.c_int, C.c_int, C.c_size_t, C.c_int, C.c_char_p]
         cls.hook_type = C.CFUNCTYPE(None)
         cls.lib.allocation_hook.argtypes = [cls.hook_type]
+        cls.lib.proc_allocation_hook.argtypes = [cls.hook_type]
 
     def tearDown(self):
         self.lib.detach(0)
         self.lib.detach(1)
+        self.assertEqual(self.lib.allocations(0), 0, "dmem object leak")
         self.assertEqual(self.lib.allocations(1), 0, "named object leak")
         self.assertEqual(self.lib.allocations(2), 0, "sce_proc leak")
 
@@ -288,6 +325,35 @@ class NamedObjects(unittest.TestCase):
         self.assertEqual(self.lib.allocations(2), 2)
         self.lib.detach(0)
         self.assertEqual(self.lib.allocations(2), 0)
+
+    def test_direct_domain_detaches_and_mapping_outlives_final_proc_reference(self):
+        self.assertEqual(self.lib.dmem_fresh(0, 0), 1)
+        self.lib.attach_dmem(0)
+        self.lib.hold(0)
+        try:
+            self.lib.detach(0)
+            self.assertEqual(self.lib.mapped_refs(0), 2)
+            self.assertEqual(self.lib.dmem_fresh(0, 1), 0)  # held old domain
+            self.assertEqual(self.lib.dmem_fresh(0, 0), 1)  # exec's new domain
+            self.assertEqual(self.lib.dmem_fresh(1, 0), 1)  # independent process
+        finally:
+            self.lib.release(0)
+        self.assertEqual(self.lib.mapped_refs(0), 1)
+        self.assertEqual(self.lib.allocations(0), 1)
+        self.lib.drop_mapping(0)
+        self.assertEqual(self.lib.allocations(0), 0)
+
+    def test_losing_lazy_process_init_frees_its_empty_domain(self):
+        gate = threading.Barrier(2)
+        hook = self.hook_type(lambda: gate.wait(timeout=5))
+        self.lib.proc_allocation_hook(hook)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda _: self.lib.dmem_fresh(0, 0), range(2)))
+            self.assertEqual(results, [1, 1])
+            self.assertEqual(self.lib.allocations(2), 1)
+        finally:
+            self.lib.proc_allocation_hook(self.hook_type())
 
     def test_concurrent_creates_and_deletes(self):
         # Initialize the process before racing calls, as imgact_sce does.

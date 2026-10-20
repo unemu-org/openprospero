@@ -1,0 +1,6 @@
+# Install as part of /etc/devfs.rules and set the Orbis jail's devfs_ruleset=100.
+# The standard FreeBSD jail rules retain their existing console/null policy.
+# Visibility is convenience: sce_dmem checks personality at every entry point.
+[devfsrules_orbis=100]
+add include $devfsrules_jail
+add path 'dmem[0-2]' unhide

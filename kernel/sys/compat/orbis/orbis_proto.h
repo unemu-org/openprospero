@@ -33,6 +33,11 @@ struct thread;
 #define	PADR_(t)	0
 #endif
 
+struct orbis_ioctl_args {
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+	char com_l_[PADL_(u_long)]; u_long com; char com_r_[PADR_(u_long)];
+	char data_l_[PADL_(char *)]; char * data; char data_r_[PADR_(char *)];
+};
 struct orbis_munmap_args {
 	char addr_l_[PADL_(void *)]; void * addr; char addr_r_[PADR_(void *)];
 	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
@@ -95,6 +100,9 @@ struct orbis_namedobj_delete_args {
 	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
 	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
 };
+struct orbis_dmem_container_args {
+	char container_l_[PADL_(int)]; int container; char container_r_[PADR_(int)];
+};
 struct orbis_mname_args {
 	char addr_l_[PADL_(void *)]; void * addr; char addr_r_[PADR_(void *)];
 	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
@@ -151,6 +159,7 @@ struct dynlib_get_list2_args {
 	char max_l_[PADL_(size_t)]; size_t max; char max_r_[PADR_(size_t)];
 	char count_l_[PADL_(size_t *)]; size_t * count; char count_r_[PADR_(size_t *)];
 };
+int	sys_orbis_ioctl(struct thread *, struct orbis_ioctl_args *);
 int	sys_orbis_munmap(struct thread *, struct orbis_munmap_args *);
 int	sys_orbis_mprotect(struct thread *, struct orbis_mprotect_args *);
 int	sys_orbis_sysarch(struct thread *, struct orbis_sysarch_args *);
@@ -163,6 +172,7 @@ int	sys_orbis_thr_set_name(struct thread *, struct orbis_thr_set_name_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
 int	sys_orbis_namedobj_create(struct thread *, struct orbis_namedobj_create_args *);
 int	sys_orbis_namedobj_delete(struct thread *, struct orbis_namedobj_delete_args *);
+int	sys_orbis_dmem_container(struct thread *, struct orbis_dmem_container_args *);
 int	sys_orbis_mname(struct thread *, struct orbis_mname_args *);
 int	sys_dynlib_dlsym(struct thread *, struct dynlib_dlsym_args *);
 int	sys_dynlib_get_list(struct thread *, struct dynlib_get_list_args *);
@@ -229,6 +239,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 
 #endif /* COMPAT_FREEBSD14 */
 
+#define	ORBIS_SYS_AUE_orbis_ioctl	AUE_IOCTL
 #define	ORBIS_SYS_AUE_orbis_munmap	AUE_MUNMAP
 #define	ORBIS_SYS_AUE_orbis_mprotect	AUE_MPROTECT
 #define	ORBIS_SYS_AUE_orbis_sysarch	AUE_SYSARCH
@@ -241,6 +252,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
 #define	ORBIS_SYS_AUE_orbis_namedobj_create	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_namedobj_delete	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_dmem_container	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_mname	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_dlsym	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_list	AUE_NULL

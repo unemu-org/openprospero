@@ -27,6 +27,7 @@ SHIM = r"""
  for ((v)=TAILQ_FIRST(h); (v) && ((n)=TAILQ_NEXT(v,f),1); (v)=(n))
 #endif
 #define nitems(x) (sizeof(x)/sizeof((x)[0]))
+#define MAX(x,y) ((x)>(y)?(x):(y))
 #define MIN(x,y) ((x)<(y)?(x):(y))
 #define VM_PROT_NONE 0
 #define roundup2(x,y) (((x)+((y)-1))&(~((y)-1)))
@@ -61,7 +62,9 @@ SHIM = r"""
 #define M_ZERO 2
 #define M_SCE_DYNLIB 0
 #define MALLOC_DECLARE(x)
+static int vm_locks_held;
 static void *kmalloc(size_t n, int type, int flags) {
+ if((flags & M_WAITOK) && vm_locks_held) abort();
  (void)type; return flags & M_ZERO ? calloc(1,n) : malloc(n);
 }
 static void kfree(void *p, int type) { (void)type; free(p); }
@@ -70,6 +73,8 @@ static void kfree(void *p, int type) { (void)type; free(p); }
 typedef uintptr_t vm_offset_t;
 struct sx { int locked; };
 static void sx_xlock(struct sx *s) { if(s->locked) abort(); s->locked=1; }
+#define SA_XLOCKED 1
+#define sx_assert(s,a) do { (void)(a); if(!(s)->locked) abort(); } while(0)
 static void sx_xunlock(struct sx *s) { if(!s->locked) abort(); s->locked=0; }
 static int copyinstr(const char *src, char *dst, size_t cap, size_t *done) {
  if((uintptr_t)src <= 0x1000 || (uintptr_t)src == UINTPTR_MAX) return EFAULT;
@@ -81,8 +86,17 @@ static int copyinstr(const char *src, char *dst, size_t cap, size_t *done) {
 }
 """
 AFTER_ATTR = r"""
-struct sce_proc { struct sx lock; TAILQ_HEAD(, sce_mmap_attr) mmap_attrs; };
-struct vm_map_entry { uintptr_t start, end; struct vm_map_entry *next; };
+struct thread;
+struct sce_proc { struct sx lock; TAILQ_HEAD(, sce_mmap_attr) mmap_attrs;
+ struct thread *dmem_mapper;
+ uint64_t dmem_map_len, dmem_map_offset;
+ int dmem_map_flags; bool dmem_map_direct;
+};
+typedef struct vm_object *vm_object_t;
+#define MAP_ENTRY_IS_SUB_MAP 1
+struct vm_map_entry { uintptr_t start, end; struct vm_map_entry *next;
+ unsigned eflags; struct { vm_object_t vm_object; } object; uint64_t offset;
+};
 typedef struct vm_map_entry *vm_map_entry_t;
 struct vm_map { struct vm_map_entry header; int locked; };
 typedef struct vm_map *vm_map_t;
@@ -105,9 +119,10 @@ static int delete_on_failure;
 static struct sce_proc *sce_proc_get(struct proc *p) { return p->sp; }
 static void vm_map_lock_read(vm_map_t m) {
  if(!state.lock.locked || m->locked) abort();
- m->locked=1;
+ m->locked=1; vm_locks_held++;
 }
-static void vm_map_unlock_read(vm_map_t m) { if(!m->locked) abort(); m->locked=0; }
+static void vm_map_unlock_read(vm_map_t m) { if(!m->locked) abort(); m->locked=0; vm_locks_held--; }
+static vm_map_entry_t vm_map_entry_first(vm_map_t m) { return m->header.next; }
 static vm_map_entry_t vm_map_entry_succ(vm_map_entry_t e) { return e->next; }
 static bool vm_map_lookup_entry(vm_map_t m, uintptr_t addr, vm_map_entry_t *out) {
  if(!m->locked) abort();
@@ -134,7 +149,7 @@ static bool vm_map_check_protection(vm_map_t m, uintptr_t start, uintptr_t end, 
 }
 static vm_map_entry_t vm_entry(uintptr_t start, uintptr_t end, vm_map_entry_t next) {
  vm_map_entry_t e=malloc(sizeof(*e),0,M_WAITOK);
- *e=(struct vm_map_entry){start,end,next}; return e;
+ *e=(struct vm_map_entry){.start=start,.end=end,.next=next}; return e;
 }
 static void vm_delete(uintptr_t start, uintptr_t end) {
  vm_map_t m=&space.vm_map;

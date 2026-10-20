@@ -7,8 +7,10 @@
 #define	ORBIS_SYS__exit	1
 #define	ORBIS_SYS_read	3
 #define	ORBIS_SYS_write	4
+#define	ORBIS_SYS_open	5
 #define	ORBIS_SYS_close	6
 #define	ORBIS_SYS_getpid	20
+#define	ORBIS_SYS_orbis_ioctl	54
 #define	ORBIS_SYS_orbis_munmap	73
 #define	ORBIS_SYS_orbis_mprotect	74
 #define	ORBIS_SYS_writev	121
@@ -37,6 +39,7 @@
 #define	ORBIS_SYS_cpuset_getaffinity	487
 #define	ORBIS_SYS_orbis_namedobj_create	557
 #define	ORBIS_SYS_orbis_namedobj_delete	558
+#define	ORBIS_SYS_orbis_dmem_container	586
 #define	ORBIS_SYS_orbis_mname	588
 #define	ORBIS_SYS_dynlib_dlsym	591
 #define	ORBIS_SYS_dynlib_get_list	592

@@ -191,12 +191,15 @@ struct sce_obj {
 
 #include <compat/sce/sce_sysctl.h>
 #include <compat/sce/sce_namedobj.h>
+#include <compat/sce/sce_dmem.h>
 
 /* Sony-only attributes of live ranges (477/588), for future query/MAP exports.
  * CPU protection and backing always come from the live VM map, not this list. */
 struct sce_mmap_attr {
 	TAILQ_ENTRY(sce_mmap_attr) link;
 	uintptr_t start, end;
+	enum { SCE_MMAP_OTHER, SCE_MMAP_DIRECT, SCE_MMAP_FLEXIBLE,
+	    SCE_MMAP_RESERVATION } kind;
 	int gpu_prot;
 	bool system;                 /* op-gf6.7: excluded from game budget */
 	char name[32];               /* ASSUMED capacity incl. NUL; m3-mname.md */
@@ -216,6 +219,12 @@ struct sce_proc {
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
 	uint8_t		appinfo[SCE_APPINFO_SIZE]; /* opaque, zero at exec; sp->lock */
 	TAILQ_HEAD(, sce_mmap_attr) mmap_attrs; /* sp->lock; sorted, disjoint */
+	struct sce_dmem_pool dmem[SCE_DMEM_UNITS]; /* sp->lock; process domain */
+	/* Synchronous 477 admission context, valid only while sp->lock is held. */
+	struct thread *dmem_mapper;
+	uint64_t dmem_map_len, dmem_map_offset;
+	int dmem_map_flags;
+	bool dmem_map_direct;
 	struct sce_namedobj_table namedobjs; /* process-local; sp->lock */
 	u_int		refs;		/* the process's own, plus sce_proc_hold() */
 };

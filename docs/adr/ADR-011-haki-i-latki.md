@@ -47,8 +47,7 @@ Przy każdym nowym haku i przy każdym rebase na kolejne wydanie 15.x.
   | Tracing | `SDT_PROVIDER_*`, `SDT_PROBE*`; hak `SYSTRACE_ABI_HEADER` z rejestru | `orbis_sysvec.c`, adaptery |
   | Konfiguracja | opcje `COMPAT_FREEBSD10/11/12`, `KDTRACE_HOOKS`, `KDB`, `DDB` | `kernel/conf/OPENPROSPERO` |
 
-  Direct memory (`op-gf6.7`, w toku) dojdzie z `vm_pager_allocate(OBJT_PHYS)`, `vm_object_*`
-  i cdev z `d_mmap_single`.
+  | Direct memory (op-gf6.7) | `vm_pager_allocate(OBJT_PHYS)`, `vm_object_*` (referencje, `vm_object_page_remove`), `make_dev`/`destroy_dev` z `d_mmap_single`, `kern_ioctl` | `sce_dmem.c`, `sce_vm.c` |
 
 ## Źródła
 

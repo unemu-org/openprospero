@@ -1,0 +1,533 @@
+"""Execute production dmem/477/73 code with checked VM/phys-pager doubles.
+The doubles enforce lock order, reference ownership and revoke-before-remove;
+real faults, cache modes and VM integration still require the guest fixtures.
+"""
+import ctypes as C
+import errno
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import sys
+import tomllib
+import unittest
+
+import test_mmap_bits as vm
+
+REPO = vm.REPO
+PREFIX = r'''
+#include <stdarg.h>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#define powerof2(x) (((x)&((x)-1))==0)
+#define FREAD 1
+#define FWRITE 2
+#define EPERM 1
+#define OBJT_PHYS 4
+#define VM_MEMATTR_WRITE_COMBINING 1
+#define VM_MEMATTR_WRITE_BACK 0
+#define OFF_TO_IDX(x) ((x)>>12)
+#define sx_xlocked(s) ((s)->locked)
+typedef uint64_t vm_ooffset_t;
+typedef size_t vm_size_t;
+struct vm_object { int refs, attr, locked; uint64_t size; };
+struct cdev { int unit; };
+#define dev2unit(d) ((d)->unit)
+struct make_dev_args { int mda_flags, mda_unit, mda_uid, mda_gid, mda_mode; void *mda_devsw; };
+struct thread;
+struct cdevsw {
+ int d_version; const char *d_name;
+ int (*d_open)(struct cdev *, int, int, struct thread *);
+ int (*d_ioctl)(struct cdev *, unsigned long, char *, int, struct thread *);
+ int (*d_mmap_single)(struct cdev *, vm_ooffset_t *, vm_size_t, struct vm_object **, int);
+};
+#define D_VERSION 1
+#define MAKEDEV_CHECKNAME 1
+#define MAKEDEV_WAITOK 2
+#define UID_ROOT 0
+#define GID_WHEEL 0
+static int nodes, fail_node=-1;
+static void make_dev_args_init(struct make_dev_args *a) { memset(a,0,sizeof(*a)); }
+static int make_dev_s(struct make_dev_args *a, struct cdev **d, const char *fmt, int i) {
+ (void)fmt; if(i==fail_node) return ENOMEM;
+ *d=malloc(sizeof(**d),0,M_WAITOK); (*d)->unit=a->mda_unit; nodes++; return 0;
+}
+static void destroy_dev(struct cdev *d) { nodes--; free(d,0); }
+struct orbis_dmem_container_args { int container; };
+struct orbis_ioctl_args { int fd; unsigned long com; char *data; };
+struct ioctl_args { int fd; unsigned long com; char *data; };
+static int copyin(const void *, void *, size_t);
+static int copyout(const void *, void *, size_t);
+static int kern_ioctl(struct thread *, int, unsigned long, char *);
+static int sys_ioctl(struct thread *, struct ioctl_args *);
+'''
+
+EXTRA = r'''
+static struct thread *curthread=&td;
+static void *sce_exec_sysvec=(void *)42;
+static int objects, removes, fail_pager, fail_attr;
+static vm_object_t pending_object;
+static uint64_t pending_offset;
+static int fail_copyin, fail_copyout, fail_ioctl, copyouts, ioctl_calls, native_calls;
+static int allocation_transport;
+static int copyin(const void *src, void *dst, size_t n) {
+ if(fail_copyin || !src) return EFAULT;
+ memcpy(dst,src,n); return 0;
+}
+static int copyout(const void *src, void *dst, size_t n) {
+ if(vm_locks_held || (allocation_transport && !state.lock.locked)) abort();
+ copyouts++;
+ if(fail_copyout || !dst) {
+  if(fail_copyout==2 && dst) memcpy(dst,src,8); /* partial delivery */
+  return EFAULT;
+ }
+ memcpy(dst,src,n); return 0;
+}
+static int sce_dmem_mmap_single(struct cdev *, vm_ooffset_t *, vm_size_t, vm_object_t *, int);
+int sce_mmap_revoke(struct thread *, struct sce_proc *, vm_object_t, uint64_t, uint64_t);
+static void obj_lock(vm_object_t o) {
+ if(space.vm_map.locked || o->locked || !state.lock.locked) abort(); o->locked=1; vm_locks_held++;
+}
+static void obj_unlock(vm_object_t o) { if(!o->locked) abort(); o->locked=0; vm_locks_held--; }
+#define VM_OBJECT_WLOCK(o) obj_lock(o)
+#define VM_OBJECT_WUNLOCK(o) obj_unlock(o)
+static vm_object_t vm_pager_allocate(int type, void *handle, uint64_t size, int prot,
+ uint64_t off, void *cred) {
+ (void)prot; (void)cred;
+ if(type!=OBJT_PHYS || handle || off || space.vm_map.locked || !state.lock.locked) abort();
+ if(fail_pager) return NULL;
+ vm_object_t o=malloc(sizeof(*o),0,M_ZERO); o->refs=1; o->size=size; objects++; return o;
+}
+static void vm_object_reference(vm_object_t o) { if(o->refs<=0) abort(); o->refs++; }
+static void vm_object_deallocate(vm_object_t o) {
+ if(!o) return;
+ if(o->refs<=0 || o->locked) abort();
+ if(--o->refs==0) { objects--; free(o,0); }
+}
+static int vm_object_set_memattr(vm_object_t o, int attr) {
+ if(!o->locked) abort(); o->attr=attr; return fail_attr ? EINVAL : 0;
+}
+static void vm_object_page_remove(vm_object_t o, uint64_t lo, uint64_t hi, int opts) {
+ if(!o->locked || opts || lo>=hi || space.vm_map.locked) abort();
+ for(vm_map_entry_t e=space.vm_map.header.next; e!=&space.vm_map.header; e=e->next)
+  if(e->object.vm_object==o && e->offset<(hi<<12) &&
+     (lo<<12)<e->offset+e->end-e->start) abort();
+ removes++;
+}
+'''
+
+API = r'''
+static struct cdev devices[3]={{0},{1},{2}};
+static int kern_ioctl(struct thread *t, int fd, unsigned long cmd, char *data) {
+ ioctl_calls++;
+ if(fail_ioctl) return fail_ioctl; /* fd/capability rejection before dispatch */
+ if(fd==13) { /* another device using the same public INOUT command */
+  if(cmd!=SCE_DMEM_ALLOCATE) abort();
+  ((struct sce_dmem_alloc_args *)data)->start=0x1234; return 0;
+ }
+ if(fd<0 || fd>=3) return EBADF;
+ allocation_transport=cmd==SCE_DMEM_ALLOCATE;
+ int error=sce_dmem_ioctl(&devices[fd],cmd,data,3,t);
+ allocation_transport=0;
+ return error;
+}
+static int sys_ioctl(struct thread *t, struct ioctl_args *a) {
+ uint32_t cmd=a->com;
+ size_t n=(cmd>>16)&0x1fff;
+ unsigned char data[128]={0};
+ int error;
+ native_calls++;
+ if(n>sizeof(data)) abort();
+ if(cmd&0x80000000U) { error=copyin(a->data,data,n); if(error) return error; }
+ error=kern_ioctl(t,a->fd,cmd,n ? (char *)data : (char *)&a->data);
+ if(!error && (cmd&0x40000000U)) error=copyout(data,a->data,n);
+ return error;
+}
+void dreset(void) {
+ result=0; pending_object=NULL; pending_offset=0;
+ reset();
+ sce_dmem_destroy(&state); memset(state.dmem,0,sizeof(state.dmem)); sce_dmem_init(&state);
+ process.p_sysent=sce_exec_sysvec;
+ td.td_ucred=NULL;
+ fail_pager=fail_attr=removes=0;
+ fail_copyin=fail_copyout=fail_ioctl=copyouts=ioctl_calls=native_calls=0;
+}
+int dio(int unit, unsigned long cmd, void *arg) {
+ struct orbis_ioctl_args a={unit,cmd,arg};
+ return sys_orbis_ioctl(&td,&a);
+}
+int native_dio(int unit, unsigned long cmd, void *arg) {
+ struct ioctl_args a={unit,cmd,arg}; return sys_ioctl(&td,&a);
+}
+void copy_faults(int in, int out) { fail_copyin=in; fail_copyout=out; }
+void ioctl_fault(int error) { fail_ioctl=error; }
+int copyout_count(void) { return copyouts; }
+int ioctl_count(void) { return ioctl_calls; }
+int native_ioctl_count(void) { return native_calls; }
+int dopen(int unit, int flags) { return sce_dmem_open(&devices[unit],flags,0,&td); }
+void native(int yes) { process.p_sysent=yes ? NULL : sce_exec_sysvec; }
+int pool_select(int value) {
+ struct orbis_dmem_container_args a={value}; return sys_orbis_dmem_container(&td,&a);
+}
+int raw_callback(void) {
+ vm_ooffset_t off=0; vm_object_t o=NULL;
+ return sce_dmem_mmap_single(&devices[0],&off,0x4000,&o,3);
+}
+int object_refs(int type) { vm_object_t o=state.dmem[0].objects[type]; return o ? o->refs : 0; }
+int object_attr(int type) { vm_object_t o=state.dmem[0].objects[type]; return o ? o->attr : -1; }
+int live_objects(void) { return objects; }
+int removal_count(void) { return removes; }
+int allocation_count(void) {
+ int n=0; struct sce_dmem_allocation *a;
+ TAILQ_FOREACH(a,&state.dmem[0].allocations,link) n++;
+ return n;
+}
+int attr_kind(uintptr_t addr) {
+ struct sce_mmap_attr *a;
+ TAILQ_FOREACH(a,&state.mmap_attrs,link) if(a->start<=addr && addr<a->end) return a->kind;
+ return -1;
+}
+void fail_object(int pager, int attr) { fail_pager=pager; fail_attr=attr; }
+void drop_domain(void) { sce_dmem_destroy(&state); memset(state.dmem,0,sizeof(state.dmem)); sce_dmem_init(&state); }
+int registration(int fail) { fail_node=fail; return sce_dmem_load(); }
+int node_count(void) { return nodes; }
+void unregister(void) { sce_dmem_unload(); }
+'''
+
+
+def program():
+    header = (REPO/'kernel/sys/compat/sce/sce_dmem.h').read_text()
+    header = re.sub(r'^#include .*\n', '', header, flags=re.M)
+    attr = (REPO/'kernel/sys/compat/sce/sce_dynlib.h').read_text().split('struct sce_mmap_attr {')[1]
+    attr = 'struct sce_mmap_attr {' + attr.split('/* Per-process state')[0]
+    after = vm.AFTER_ATTR
+    after = after.replace('struct sce_proc { struct sx lock;',
+                          'struct sce_proc { struct sce_dmem_pool dmem[3]; struct sx lock;')
+    after = after.replace('struct vmspace *p_vmspace;','struct vmspace *p_vmspace; void *p_sysent;')
+    after = after.replace('long td_retval[2];','long td_retval[2]; void *td_ucred;')
+    after = after.replace('static struct proc process = { &state, &space };',
+                          'static struct proc process = { .sp=&state, .p_vmspace=&space };')
+    after = after.replace('static struct thread td = { &process, {0,0} };',
+                          'static struct thread td = { .td_proc=&process };')
+    # Give VM operations full object/offset/ref semantics instead of a VA-only map.
+    pos = after.index('static void vm_delete(')
+    after = after[:pos] + EXTRA + after[pos:]
+    after = after.replace('e->next=vm_entry(end,e->end,e->next); e->end=start;', '''
+   vm_map_entry_t n=vm_entry(end,e->end,e->next);
+   n->object=e->object; n->offset=e->offset+end-e->start;
+   if(n->object.vm_object) vm_object_reference(n->object.vm_object);
+   e->next=n; e->end=start;''')
+    after = after.replace('e->start=end; break;', 'e->offset+=end-e->start; e->start=end; break;')
+    after = after.replace('*link=e->next; free(e,0);',
+                          '*link=e->next; vm_object_deallocate(e->object.vm_object); free(e,0);')
+    after = after.replace('*link=vm_entry(start,end,*link);', '''*link=vm_entry(start,end,*link);
+ (*link)->object.vm_object=pending_object; (*link)->offset=pending_offset;''')
+    a=after.index('static void sce_unsupported(')
+    b=after.index('static int kern_mmap(',a)
+    after=after[:a]+'''static void sce_unsupported(struct thread *t, const char *name, const char *fmt, ...) {
+ (void)t; (void)name; (void)fmt; logs++;
+}
+'''+after[b:]
+    after=after.replace('if(result && !delete_on_failure) return result;', '''if(result && !delete_on_failure) return result;
+ pending_object=NULL; pending_offset=mr->mr_pos;
+ if(mr->mr_fd>=10 && mr->mr_fd<=12) {
+  struct cdev dev={mr->mr_fd-10};
+  int err=sce_dmem_mmap_single(&dev,&pending_offset,mr->mr_len,&pending_object,mr->mr_prot);
+  if(err) return err;
+ }''')
+    after=after.replace('if(result) { t->td_retval[0]',
+                        'if(result) { vm_object_deallocate(pending_object); t->td_retval[0]')
+    api=vm.API.replace('free(e,0); e=next;',
+                       'vm_object_deallocate(e->object.vm_object); free(e,0); e=next;')
+    src = ''
+    for name in ('sce_vm.c', 'sce_dmem.c'):
+        src += re.sub(r'^#include .*\n', '', (REPO/'kernel/sys/compat/sce'/name).read_text(), flags=re.M)
+    layout = (REPO/'kernel/sys/compat/sce/sce_dmem_layout.h').read_text()
+    return vm.SHIM + PREFIX + '#define _KERNEL\n#ifndef __offsetof\n#define __offsetof(s,f) offsetof(s,f)\n#endif\n' + header + layout + attr + after + src + api + API
+
+
+class Allocate(C.Structure):
+    _fields_=[('start',C.c_uint64),('end',C.c_uint64),('length',C.c_uint64),
+              ('align',C.c_uint64),('type',C.c_uint32),('pad',C.c_uint32)]
+
+
+class Release(C.Structure):
+    _fields_=[('start',C.c_uint64),('length',C.c_uint64)]
+
+
+class Available(C.Structure):
+    _fields_=[('start',C.c_uint64),('end',C.c_uint64),('align',C.c_uint64),('size',C.c_uint64)]
+
+
+class DirectMemory(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp=tempfile.TemporaryDirectory(prefix='orbis-dmem-')
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cfile,lib=Path(cls.tmp.name)/'dmem.c',Path(cls.tmp.name)/'dmem.so'
+        cfile.write_text(program())
+        cc=os.environ.get('CC') or shutil.which('clang')
+        p=subprocess.run([cc,'-shared','-fPIC','-Wall','-Wextra','-Werror',str(cfile),'-o',str(lib)],
+                         capture_output=True,text=True)
+        if p.returncode: raise RuntimeError(p.stderr)
+        cls.lib=C.CDLL(str(lib))
+        cls.lib.dio.argtypes=[C.c_int,C.c_ulong,C.c_void_p]
+        cls.lib.native_dio.argtypes=[C.c_int,C.c_ulong,C.c_void_p]
+        cls.lib.probe.argtypes=[C.c_ulong,C.c_ulong,C.c_int,C.c_int,C.c_int,C.c_long,C.c_ulong,C.c_int]
+        cls.lib.unmap_probe.argtypes=[C.c_ulong,C.c_ulong,C.c_int]
+        cls.lib.name_probe.argtypes=[C.c_ulong,C.c_ulong,C.c_char_p]
+        cls.lib.stored_name.argtypes=[C.c_ulong]; cls.lib.stored_name.restype=C.c_char_p
+        cls.lib.attr_kind.argtypes=[C.c_ulong]
+        cls.lib.mapped.argtypes=[C.c_ulong]
+        cls.lib.attrs.argtypes=[C.c_ulong]
+
+    def setUp(self): self.lib.dreset()
+    def tearDown(self): self.lib.dreset()
+    def io(self,cmd,arg,unit=0): return self.lib.dio(unit,cmd,C.byref(arg))
+    def alloc(self,start=0,end=0x30000000,length=0x4000,align=0,type=0,unit=0):
+        a=Allocate(start,end,length,align,type,0xffffffff)
+        return self.io(0xc0288001,a,unit),a
+    def available(self,start=0,end=0x30000000,align=0,unit=0):
+        a=Available(start,end,align,0xffffffffffffffff)
+        return self.io(0xc0208016,a,unit),a
+    def release(self,start=0,length=0x4000): return self.io(0x80108002,Release(start,length))
+    def mmap(self,base=0x880000000,length=0x4000,pos=0,flags=1,unit=0,error=0):
+        return self.lib.probe(base,length,0x33,flags,10+unit,pos,base,error)
+
+    def test_device_contract_layout_commands_and_runner_anchor(self):
+        sys.path.insert(0,str(REPO/'tools/contracts'))
+        import contracts
+        record=tomllib.loads((REPO/'contracts/orbis/devices.toml').read_text())['device'][0]
+        contracts.check_test('dmem',record['test'],str(REPO))
+        layouts=tomllib.loads((REPO/'contracts/orbis/types.toml').read_text())['struct']
+        sizes={s['name']:s['size'] for s in layouts}
+        sizes['uint64_t']=8
+        header=(REPO/'kernel/sys/compat/sce/sce_dmem.h').read_text()
+        self.assertEqual(len(record['ioctl']),4)
+        for command in record['ioctl']:
+            self.assertEqual(command['size'],sizes[command['payload']])
+            self.assertEqual((command['command']>>16)&0x1fff,command['size'])
+            self.assertEqual(command['command']>>29,{'out':2,'in':4,'inout':6}[command['direction']])
+            contracts.parse_fact(command['fact'])
+            self.assertRegex(header,rf"SCE_DMEM_{command['name'].upper()}\s+0x{command['command']:x}UL")
+
+    def test_lp64_layout_and_zero_padding(self):
+        self.assertEqual((C.sizeof(Allocate),C.alignment(Allocate)),(40,8))
+        self.assertEqual([getattr(Allocate,n).offset for n,_ in Allocate._fields_],[0,8,16,24,32,36])
+        self.assertEqual((C.sizeof(Release),Release.length.offset),(16,8))
+        self.assertEqual([getattr(Available,n).offset for n,_ in Available._fields_],[0,8,16,24])
+        self.assertEqual(C.sizeof(Available),32)
+        for ty in (0,3,10,11):
+            error,a=self.alloc(type=ty)
+            self.assertEqual(a.pad,0xffffffff if ty==11 else 0)
+            self.assertEqual(error,errno.EINVAL if ty==11 else 0)
+
+    def test_ioctl_delivery_failure_rolls_back_only_tentative_allocation(self):
+        self.assertEqual(self.alloc()[0],0)
+        for partial in (1,2):
+            for _ in range(3):
+                a=Allocate(0,0x30000000,0x30000000-0x4000,0,0,0xffffffff)
+                self.lib.copy_faults(0,partial)
+                self.assertEqual(self.io(0xc0288001,a),errno.EFAULT)
+                self.assertEqual(self.lib.allocation_count(),1)
+                self.lib.copy_faults(0,0)
+                error,av=self.available()
+                self.assertEqual((error,av.start,av.size),(0,0x4000,0x30000000-0x4000))
+        # Copyin succeeds but delivery fails even for a sign-extended command.
+        self.lib.copy_faults(0,1)
+        self.assertEqual(self.io(0xffffffffc0288001,Allocate(0,0x30000000,0x4000,0,0,0)),errno.EFAULT)
+        self.lib.copy_faults(0,0)
+        before=self.lib.copyout_count()
+        error,a=self.alloc(length=0x30000000-0x4000)
+        self.assertEqual((error,a.start,a.pad),(0,0x4000,0))
+        self.assertEqual(self.lib.copyout_count(),before+1)  # no trailing sys_ioctl copyout
+        self.assertEqual(self.available()[1].size,0)
+
+    def test_ioctl_copyin_and_descriptor_failures_do_not_allocate(self):
+        self.lib.copy_faults(1,0)
+        self.assertEqual(self.alloc()[0],errno.EFAULT)
+        self.assertEqual(self.lib.ioctl_count(),0)
+        self.lib.copy_faults(0,0)
+        for error in (errno.EBADF,errno.EPERM):
+            self.lib.ioctl_fault(error)
+            self.assertEqual(self.alloc()[0],error)
+        self.assertEqual(self.lib.allocation_count(),0)
+        self.assertEqual(self.lib.copyout_count(),0)
+
+    def test_ioctl_delegates_other_commands_and_devices(self):
+        self.assertEqual(self.available()[0],0)
+        self.assertEqual(self.lib.native_ioctl_count(),1)
+        self.assertEqual(self.io(0x2000807f,C.c_uint64()),errno.ENOTTY)
+        before=self.lib.copyout_count()
+        error,a=self.alloc(unit=13)
+        self.assertEqual((error,a.start),(0,0x1234))
+        self.assertEqual(self.lib.copyout_count(),before+1)
+        self.assertEqual(self.lib.allocation_count(),0)
+
+    def test_init_units_open_mode_and_pool_policy(self):
+        for unit in range(3):
+            self.assertEqual(self.lib.dopen(unit,3),0)
+            self.assertEqual(self.lib.dopen(unit,1),errno.EACCES)
+            self.assertEqual(self.lib.dopen(unit,2),errno.EACCES)
+            size=C.c_uint64(~0)
+            self.assertEqual(self.io(0x4008800a,size,unit),0)
+            self.assertEqual(size.value,0x30000000 if unit==0 else 0)
+        for unit in (1,2):
+            self.assertEqual(self.alloc(unit=unit)[0],errno.EAGAIN)
+            error,av=self.available(unit=unit)
+            self.assertEqual((error,av.size),(0,0))
+        self.assertEqual(self.lib.pool_select(-1),0)
+        for value in (-2,0,1,2,3,2**31-1): self.assertEqual(self.lib.pool_select(value),errno.EPERM)
+        self.assertEqual(self.io(0x80108015,Release()),errno.ENOTTY)
+
+    def test_gap_first_fit_largest_ties_and_unaligned_search_start(self):
+        self.assertEqual(self.alloc(start=0x1000)[1].start,0x4000)
+        self.assertEqual(self.alloc(start=0x10000)[1].start,0x10000)
+        error,av=self.available(end=0x20000)
+        self.assertEqual((error,av.start,av.size),(0,0x14000,0xc000))
+        self.assertEqual(self.alloc(end=0x20000,length=0x8000)[1].start,0x8000)
+        # [0,0x4000) and [0x14000,0x18000) tie; select the lowest.
+        error,av=self.available(end=0x18000)
+        self.assertEqual((error,av.start,av.size),(0,0,0x4000))
+        self.assertEqual(self.release(start=0x8000,length=0x8000),0)
+        self.assertEqual(self.alloc(start=1,align=0x10000)[1].start,0x20000)
+
+    def test_arithmetic_and_rejections_do_not_mutate_allocations(self):
+        for args in (dict(length=0),dict(length=0x1000),dict(align=0x1000),dict(align=0xc000),
+                     dict(align=1<<63),dict(start=1<<63),dict(end=2**64-1),dict(type=11)):
+            self.assertEqual(self.alloc(**args)[0],errno.EINVAL)
+        for args in (dict(length=8<<30),dict(start=(1<<63)-1),dict(start=0x30000000),
+                     dict(align=1<<62,start=1),dict(start=0x8000,end=0x4000)):
+            self.assertEqual(self.alloc(**args)[0],errno.EAGAIN)
+        self.assertEqual(self.lib.allocation_count(),0)
+        for start,length in ((0,0),(1,0x4000),(0,0x1000),(2**64-0x4000,0x8000),
+                             (0x30000000,0x4000),(0,2**64-0x4000)):
+            self.assertEqual(self.release(start,length),errno.EINVAL)
+        self.assertEqual(self.release(),0) # ordinary holes, assumed policy
+
+    def test_mapping_coverage_original_alignment_and_types(self):
+        self.assertEqual(self.mmap(),errno.EINVAL)
+        self.assertEqual(self.alloc(length=0x8000)[0],0)
+        self.assertEqual(self.alloc(start=0x8000,length=0x4000,type=3)[0],0)
+        for params in (dict(length=1),dict(pos=1),dict(pos=-0x4000),dict(flags=0),
+                       dict(flags=2),dict(flags=3),dict(length=0x10000),dict(length=0xc000),
+                       dict(unit=1)):
+            self.assertEqual(self.mmap(**params),errno.EINVAL)
+        self.assertEqual(self.mmap(length=0x8000,flags=1|(21<<24)),0)
+        self.assertEqual(self.lib.attr_kind(0x880000000),1)
+        self.assertEqual(self.lib.raw_callback(),errno.EPERM) # no transaction admission
+        self.assertEqual(self.lib.object_refs(0),2)
+        self.assertEqual(self.lib.object_attr(0),0)
+        self.assertEqual(self.mmap(base=0x990000000,pos=0x8000),0)
+        self.assertEqual(self.lib.object_attr(3),1)
+
+    def test_alias_refcounts_unmap_and_final_domain_drop(self):
+        self.alloc(length=0xc000)
+        for base in (0x880000000,0x990000000): self.assertEqual(self.mmap(base,length=0xc000),0)
+        self.assertEqual(self.lib.object_refs(0),3)
+        self.assertEqual(self.lib.unmap_probe(0x880004000,0x4000,0),0)
+        self.assertEqual(self.lib.object_refs(0),4) # map split references same object
+        self.assertEqual(self.lib.allocation_count(),1)
+        self.lib.drop_domain()
+        self.assertEqual(self.lib.live_objects(),1) # VM still owns three refs
+        self.assertEqual(self.available()[1].size,0x30000000)
+        # The same unit fd resolves the new domain, not the retained VM object.
+        self.assertEqual(self.mmap(base=0xaa0000000),errno.EINVAL)
+        self.assertEqual(self.lib.unmap_probe(0x880000000,0xc000,0),0)
+        self.assertEqual(self.lib.unmap_probe(0x990000000,0xc000,0),0)
+        self.assertEqual(self.lib.live_objects(),0)
+
+    def test_release_partial_all_aliases_then_pages_and_metadata(self):
+        base,alias=0x880000000,0x990000000
+        self.alloc(length=0x10000)
+        self.assertEqual(self.mmap(base,length=0x10000),0)
+        self.assertEqual(self.mmap(alias,length=0x8000,pos=0x4000),0)
+        self.assertEqual(self.lib.name_probe(base,0x10000,b'direct'),0)
+        self.assertEqual(self.release(0x4000,0x8000),0)
+        for va in (base+0x4000,base+0x8000,alias,alias+0x4000):
+            self.assertEqual(self.lib.mapped(va),0)
+            self.assertEqual(self.lib.stored_name(va),b'')
+        for va in (base,base+0xc000):
+            self.assertEqual(self.lib.mapped(va),1)
+            self.assertEqual(self.lib.stored_name(va),b'direct')
+            self.assertEqual(self.lib.attrs(va),0x30)
+        self.assertEqual(self.lib.allocation_count(),2)
+        self.assertEqual(self.lib.removal_count(),1)
+        self.assertEqual(self.alloc(length=0x8000)[1].start,0x4000)
+
+    def test_mmap_rollback_and_revoke_failure_never_reuses_live_allocations(self):
+        base=0x880000000
+        self.alloc(length=0xc000)
+        for fail in ((1,0),(0,1)):
+            self.lib.fail_object(*fail)
+            self.assertEqual(self.mmap(),errno.ENOMEM if fail[0] else errno.EINVAL)
+            self.assertEqual(self.lib.live_objects(),0)
+            self.assertEqual(self.lib.attr_kind(base),-1)
+        self.lib.fail_object(0,0)
+        self.lib.fail_after_delete()
+        self.assertEqual(self.mmap(error=errno.ENOMEM),errno.ENOMEM)
+        self.assertEqual(self.lib.object_refs(0),1) # callback reference rolled back
+        self.assertEqual(self.lib.attr_kind(base),-1)
+        self.assertEqual(self.mmap(length=0xc000),0)
+        self.lib.probe(0,0x4000,3,0x1000,-1,0,base+0x100000,errno.EBUSY)
+        self.assertEqual(self.release(0,0xc000),errno.EBUSY)
+        self.assertEqual(self.lib.allocation_count(),1)
+        self.assertEqual(self.lib.removal_count(),0)
+        self.assertEqual(self.lib.mapped(base),1)
+        self.assertEqual(self.available()[1].start,0xc000)
+
+    def test_fixed_replacement_keeps_only_surviving_direct_aliases(self):
+        base,alias=0x880000000,0x990000000
+        self.alloc(length=0xc000)
+        self.assertEqual(self.mmap(base,length=0xc000),0)
+        self.assertEqual(self.mmap(alias,length=0xc000),0)
+        self.assertEqual(self.lib.name_probe(base,0xc000,b'old'),0)
+        self.assertEqual(self.lib.probe(base+0x4000,0x4000,3,0x1010,-1,0,base+0x4000,0),0)
+        self.lib.fail_after_delete()
+        self.assertEqual(self.lib.probe(base+0x8000,0x4000,3,0x1010,-1,0,base+0x8000,errno.ENOMEM),errno.ENOMEM)
+        self.assertEqual(self.lib.attr_kind(base),1)
+        self.assertEqual(self.lib.stored_name(base),b'old')
+        self.assertEqual(self.lib.attr_kind(base+0x8000),-1)
+        self.lib.probe(0,0x4000,3,0x1000,-1,0,base+0x100000,0)
+        self.assertEqual(self.release(0,0xc000),0)
+        self.assertEqual(self.lib.mapped(base),0)
+        self.assertEqual(self.lib.mapped(alias),0)
+        self.assertEqual(self.lib.mapped(base+0x4000),1)  # unrelated replacement survives
+        self.assertEqual(self.lib.allocation_count(),0)
+
+    def test_adjacent_same_type_allocations_share_one_lazy_object(self):
+        self.assertEqual(self.alloc(length=0x4000,type=10)[0],0)
+        self.assertEqual(self.alloc(length=0x4000,type=10)[0],0)
+        self.assertEqual(self.lib.live_objects(),0)
+        self.assertEqual(self.mmap(length=0x8000),0)
+        self.assertEqual(self.mmap(base=0x990000000,pos=0x4000),0)
+        self.assertEqual(self.lib.live_objects(),1)
+        self.assertEqual(self.lib.object_refs(10),3)
+        self.assertEqual(self.lib.object_attr(10),0)
+
+    def test_native_entry_rejection_with_inherited_fd(self):
+        self.alloc(); self.mmap()
+        self.lib.native(1)
+        for flags in (1,2,3): self.assertEqual(self.lib.dopen(0,flags),errno.EPERM)
+        self.assertEqual(self.io(0x4008800a,C.c_uint64()),errno.EPERM)
+        self.assertEqual(self.io(0x2000807f,C.c_uint64()),errno.EPERM)
+        for cmd,arg in ((0x4008800a,C.c_uint64()), (0xc0288001,Allocate())):
+            self.assertEqual(self.lib.native_dio(0,cmd,C.byref(arg)),errno.EPERM)
+        self.assertEqual(self.mmap(base=0x990000000),errno.EPERM)
+        self.assertEqual(self.lib.raw_callback(),errno.EPERM)
+        self.assertEqual(self.lib.object_refs(0),2)
+
+    def test_registration_failure_rolls_back_all_nodes(self):
+        for fail in (0,1,2):
+            self.assertEqual(self.lib.registration(fail),errno.ENOMEM)
+            self.assertEqual(self.lib.node_count(),0)
+        self.assertEqual(self.lib.registration(-1),0)
+        self.assertEqual(self.lib.node_count(),3)
+        self.lib.unregister()
+        self.assertEqual(self.lib.node_count(),0)
+
+
+if __name__=='__main__': unittest.main()

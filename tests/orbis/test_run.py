@@ -464,6 +464,53 @@ class Results(unittest.TestCase):
         self.assertFalse(run.mmap_bits_ok(complete.replace("native-mmap-rc=0", "native-mmap-rc=1")))
         self.assertFalse(run.mmap_bits_ok(complete + "FAIL extra\n"))
 
+    def test_dmem_requires_every_anchor_and_exit_code_in_each_invocation(self):
+        for name, status in (("dmem.c", "dmem-rc"), ("dmem_native.c", "native-dmem-rc"),
+                             ("dmem_driver.c", "isolation-rc")):
+            path = Path(run.HERE, "images", name)
+            names = set(run.contracts.check_names(str(path), path.read_text()))
+            complete = "".join(f"ok   {marker}\n" for marker in names) + f"{status}=0\n"
+            with self.subTest(image=name):
+                self.assertTrue(run.dmem_ok(complete, name, status))
+                for line in complete.splitlines():
+                    self.assertFalse(run.dmem_ok(complete.replace(line+"\n", ""), name, status))
+                self.assertFalse(run.dmem_ok(complete.replace(f"{status}=0", f"{status}=124"), name, status))
+                self.assertFalse(run.dmem_ok(complete+"FAIL extra\n", name, status))
+
+    def test_dmem_shell_lifetimes_fail_independently_and_require_no_leak(self):
+        class Recorder:
+            def __init__(self, bad=None):
+                self.bad, self.commands, self.results = bad, [], []
+
+            def sh(self, cmd):
+                self.commands.append(cmd)
+                step = len(self.commands)
+                if "vmstat" in cmd:
+                    return "leak=13\n" if self.bad == step else "leak=12\n"
+                image, status = (("dmem.c", "dmem-rc") if step <= 5 else
+                                 ("dmem_native.c", "native-dmem-rc") if step == 6 else
+                                 ("dmem_driver.c", "isolation-rc"))
+                path = Path(run.HERE, "images", image)
+                names = sorted(run.contracts.check_names(str(path), path.read_text()))
+                if self.bad == step:
+                    names.pop()  # a preceding invocation must not fill this gap
+                return "".join(f"ok   {name}\n" for name in names) + f"{status}=0\n"
+
+            def image(self, *args): pass
+            def check(self, name, ok, detail): self.results.append((name, ok))
+
+        good = Recorder()
+        run.check_dmem(good)
+        self.assertEqual(good.commands[1:5], ["./dmem; echo dmem-rc=$?"] * 4)
+        self.assertIn("./dmem_native;", good.commands[5])
+        self.assertIn("./dmem_driver;", good.commands[6])
+        self.assertTrue(all(ok for _, ok in good.results))
+        for step in range(2,9):
+            with self.subTest(step=step):
+                bad = Recorder(step)
+                run.check_dmem(bad)
+                self.assertFalse(bad.results[-1][1])
+
     def test_status_requires_own_line(self):
         echo = 'root@guest # echo rc=0; echo leak=12; echo reloc-log=1\n'
         self.assertEqual(run.rc_of(echo), {})

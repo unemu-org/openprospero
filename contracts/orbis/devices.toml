@@ -1,0 +1,44 @@
+# Device ABI record v1: syscalls.toml owns transport 5/54/477, types.toml
+# owns generated payload layout assertions. No pre-existing device schema.
+# M/R/A evidence and policy boundaries: docs/research/m3-dmem-design.md.
+[[device]]
+name = "dmem"
+paths = ["/dev/dmem0", "/dev/dmem1", "/dev/dmem2"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis direct memory slice 1 and native device isolation"
+open_mode = "O_RDWR"
+isolation = "Orbis caller at open, ioctl and mmap; process-owned domain"
+unknown_ioctl = "ENOTTY"
+
+[[device.ioctl]]
+name = "size"
+command = 0x4008800a
+direction = "out"
+size = 8
+payload = "uint64_t"
+fact = "read:libkernel.sprx@11.00#0x17229"
+
+[[device.ioctl]]
+name = "allocate"
+command = 0xc0288001
+direction = "inout"
+size = 40
+payload = "sce_dmem_alloc_args"
+fact = "read:libkernel.sprx@11.00#0x1763c"
+
+[[device.ioctl]]
+name = "release"
+command = 0x80108002
+direction = "in"
+size = 16
+payload = "sce_dmem_release_args"
+fact = "read:libkernel.sprx@11.00#0x17800"
+
+[[device.ioctl]]
+name = "available"
+command = 0xc0208016
+direction = "inout"
+size = 32
+payload = "sce_dmem_available_args"
+fact = "read:libkernel.sprx@11.00#0x18fa0"

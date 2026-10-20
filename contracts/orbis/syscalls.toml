@@ -69,7 +69,8 @@ nr = 5
 name = "open"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2750]"   # stub @0x2750 (export 6c3rCVE-fTU)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/run.py#Orbis direct memory slice 1 and native device isolation"
 
 [[syscall]]
 nr = 6
@@ -334,8 +335,12 @@ status = "missing"
 nr = 54
 name = "ioctl"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x970]"   # stub @0x970 (export PfccT7qURYE, wW+k21cmbwQ)
-class = "freebsd"
-status = "missing"
+class = "adapter"
+status = "partial"
+proto = "int orbis_ioctl(int fd, u_long com, char *data);"
+overrides_freebsd = true
+override_reason = "dmem allocate owns INOUT delivery and rollback under the domain lock; other commands delegate to native ioctl"
+test = "tests/orbis/run.py#Orbis direct memory slice 1 and native device isolation"
 
 [[syscall]]
 nr = 55
@@ -2068,7 +2073,12 @@ nr = 586
 name = "dmem_container"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c50]"   # stub @0x1c50 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+test = "tests/orbis/run.py#Orbis direct memory slice 1 and native device isolation"
+
+overrides_freebsd = true
+override_reason = "Sony pool selection; stable/15 assigns 586 to timerfd_gettime"
+proto = "int orbis_dmem_container(int container);"
 
 [[syscall]]
 nr = 587
