@@ -603,6 +603,11 @@ def main():
                 rc_of(o).get("sony-rc") == 0 and rc_of(o).get("native-rc") == 0
                 and "FAIL" not in o, o)
 
+        o = r.sh("./sandbox_path; echo rc=$?")
+        r.image("tests/orbis/images/sandbox_path.c", o)
+        r.check("Orbis sandbox path raw ABI and pointer validation",
+                rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
         r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
              " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")
@@ -626,6 +631,7 @@ def main():
             r.check(f"dynlib hardening: {what}", what in dynlib_checks(dyn_out, "dynlib_test"), "")
 
         for what in [
+            "585 selects /system/common/lib through the libkernel test double and 594",
             "exec entered libkernel, relocated its private dependency and reached AT_ENTRY",
             "libkernel preserves argc, argv and their terminator",
             "libkernel preserves envp, AT_ENTRY, AT_BASE and 16 KiB auxv",

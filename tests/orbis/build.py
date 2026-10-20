@@ -229,11 +229,13 @@ def build_dynlib(orbsdk, out, dest, objdir):
         stdin=subprocess.DEVNULL)
     kernel_elf = os.path.join(work, "libkernel.elf")
     run([cc, *common, "-fPIC", "-shared", "-Wl,--no-undefined", *link,
-         os.path.join(src, "libkernel.S"), os.path.join(stubs, "bootdep.so"), "-o", kernel_elf])
+         os.path.join(src, "libkernel.S"), os.path.join(src, "sandbox_path.c"),
+         os.path.join(stubs, "bootdep.so"), "-o", kernel_elf])
     run([sys.executable, elf_py, "build", kernel_elf, "--oelf", os.path.join(work, "libkernel.oelf"),
          "--prx", os.path.join(work, "libkernel.self"), "--module-name", "libkernel",
          "--brand", "module-info-kernel",
-         "--export", "testkernel_cookie", "--nids", db, "--emit-import-db", db],
+         "--export", "testkernel_cookie", "--export", "testkernel_load_system_module",
+         "--nids", db, "--emit-import-db", db],
         stdin=subprocess.DEVNULL)
     kernel_data = open(os.path.join(work, "libkernel.oelf"), "rb").read()
     if struct.unpack_from("<Q", kernel_data, 0x18)[0] != 0:
@@ -285,11 +287,13 @@ def build_dynlib(orbsdk, out, dest, objdir):
                                                 f"-DM2_RELOC_SLOT={slot}"])):
         obj = os.path.join(work, variant + ".elf")
         run([cc, *common, *defines, "-fPIC", "-shared", "-Wl,--no-undefined", *link,
-             os.path.join(src, "libkernel.S"), os.path.join(stubs, "bootdep.so"), "-o", obj])
+             os.path.join(src, "libkernel.S"), os.path.join(src, "sandbox_path.c"),
+             os.path.join(stubs, "bootdep.so"), "-o", obj])
         target = os.path.join(dest, "dynlib", variant + ".sprx")
         run([sys.executable, elf_py, "build", obj, "--oelf", target,
              "--prx", os.path.join(work, variant + ".self"), "--module-name", "libkernel",
-             "--export", "testkernel_cookie", "--nids", db], stdin=subprocess.DEVNULL)
+             "--export", "testkernel_cookie", "--export", "testkernel_load_system_module",
+             "--nids", db], stdin=subprocess.DEVNULL)
     # op-s98.6: missing imports in our own module, with a real loaded provider.
     unresolved_elf = os.path.join(work, "unresolved.elf")
     run([cc, *common, "-fPIC", "-shared", "-Wl,--no-undefined", *link,
@@ -658,7 +662,7 @@ def main():
 
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
                  "parallel_orbis", "privileged", "clocks", "boundaries", "start_syscalls",
-                 "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem"):
+                 "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "sandbox_path"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))

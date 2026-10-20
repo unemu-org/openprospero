@@ -2066,7 +2066,11 @@ nr = 585
 name = "is_in_sandbox"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c30]"   # stub @0x1c30 (export WaThXSvAQNc)
 class = "sony"
-status = "missing"
+status = "partial"  # unsandboxed policy only; docs/research/m3-sandbox-path.md
+proto = "int orbis_is_in_sandbox(void);"
+overrides_freebsd = true
+override_reason = "Sony sandbox flag; stable/15 assigns 585 to timerfd_create"
+test = "tests/orbis/images/sandbox_path.c#585 returns the unsandboxed flag in rax"
 
 [[syscall]]
 nr = 586
@@ -2215,7 +2219,11 @@ nr = 602
 name = "randomized_path"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1df0]"   # stub @0x1df0 (export n0ErFZ2hmKs)
 class = "sony"
-status = "missing"
+status = "partial"  # unsandboxed policy only; docs/research/m3-sandbox-path.md
+proto = "int orbis_randomized_path(int selector, _Out_ char *buf, _Inout_ size_t *len);"
+overrides_freebsd = true
+override_reason = "Sony randomized path; stable/15 assigns 602 to renameat2"
+test = "tests/orbis/images/sandbox_path.c#602 selector zero returns an empty terminated word and preserves capacity (ASSUMED)"
 
 [[syscall]]
 nr = 603

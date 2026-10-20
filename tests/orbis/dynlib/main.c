@@ -64,6 +64,7 @@ _Static_assert(__builtin_offsetof(struct module_info, fingerprint) == 0x14c, "mo
 extern int testmod_add(int, int);
 extern int testmod_name_ok(void);
 extern int testkernel_cookie(void);
+extern int testkernel_load_system_module(void);
 __attribute__((visibility("hidden"))) u64 entry_cookie;
 __attribute__((visibility("hidden"))) long *entry_ap;
 __attribute__((visibility("hidden"))) extern void _start(void);
@@ -392,6 +393,18 @@ int main(void)
 	void *sym = 0;
 	int f;
 	long r;
+
+	{
+		struct info_ex ie;
+		int h = testkernel_load_system_module();
+		int ok = h == 2 && info(h, &ie) == 0 && ie.ref_count == 2;
+		if (h >= 0) {
+			r = sc(595, h, 0, 0, 0, 0, 0, &f);
+			ok &= !f && r == 0 && info(h, &ie) == 0 && ie.ref_count == 1;
+		}
+		check(18, ok,
+		    "585 selects /system/common/lib through the libkernel test double and 594\n");
+	}
 
 	{
 		struct info_ex ie;

@@ -39,6 +39,7 @@
 #define	ORBIS_SYS_cpuset_getaffinity	487
 #define	ORBIS_SYS_orbis_namedobj_create	557
 #define	ORBIS_SYS_orbis_namedobj_delete	558
+#define	ORBIS_SYS_orbis_is_in_sandbox	585
 #define	ORBIS_SYS_orbis_dmem_container	586
 #define	ORBIS_SYS_orbis_mname	588
 #define	ORBIS_SYS_dynlib_dlsym	591
@@ -50,6 +51,7 @@
 #define	ORBIS_SYS_dynlib_get_proc_param	598
 #define	ORBIS_SYS_dynlib_process_needed_and_relocate	599
 #define	ORBIS_SYS_orbis_mdbg_service	601
+#define	ORBIS_SYS_orbis_randomized_path	602
 #define	ORBIS_SYS_dynlib_get_info_ex	608
 #define	ORBIS_SYS_dynlib_get_obj_member	649
 #define	ORBIS_SYS_dynlib_get_list2	659

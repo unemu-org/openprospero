@@ -100,6 +100,9 @@ struct orbis_namedobj_delete_args {
 	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
 	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
 };
+struct orbis_is_in_sandbox_args {
+	syscallarg_t dummy;
+};
 struct orbis_dmem_container_args {
 	char container_l_[PADL_(int)]; int container; char container_r_[PADR_(int)];
 };
@@ -148,6 +151,11 @@ struct orbis_mdbg_service_args {
 	char arg1_l_[PADL_(const void *)]; const void * arg1; char arg1_r_[PADR_(const void *)];
 	char arg2_l_[PADL_(const void *)]; const void * arg2; char arg2_r_[PADR_(const void *)];
 };
+struct orbis_randomized_path_args {
+	char selector_l_[PADL_(int)]; int selector; char selector_r_[PADR_(int)];
+	char buf_l_[PADL_(char *)]; char * buf; char buf_r_[PADR_(char *)];
+	char len_l_[PADL_(size_t *)]; size_t * len; char len_r_[PADR_(size_t *)];
+};
 struct dynlib_get_info_ex_args {
 	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
 	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
@@ -176,6 +184,7 @@ int	sys_orbis_thr_set_name(struct thread *, struct orbis_thr_set_name_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
 int	sys_orbis_namedobj_create(struct thread *, struct orbis_namedobj_create_args *);
 int	sys_orbis_namedobj_delete(struct thread *, struct orbis_namedobj_delete_args *);
+int	sys_orbis_is_in_sandbox(struct thread *, struct orbis_is_in_sandbox_args *);
 int	sys_orbis_dmem_container(struct thread *, struct orbis_dmem_container_args *);
 int	sys_orbis_mname(struct thread *, struct orbis_mname_args *);
 int	sys_dynlib_dlsym(struct thread *, struct dynlib_dlsym_args *);
@@ -187,6 +196,7 @@ int	sys_dynlib_do_copy_relocations(struct thread *, struct dynlib_do_copy_reloca
 int	sys_dynlib_get_proc_param(struct thread *, struct dynlib_get_proc_param_args *);
 int	sys_dynlib_process_needed_and_relocate(struct thread *, struct dynlib_process_needed_and_relocate_args *);
 int	sys_orbis_mdbg_service(struct thread *, struct orbis_mdbg_service_args *);
+int	sys_orbis_randomized_path(struct thread *, struct orbis_randomized_path_args *);
 int	sys_dynlib_get_info_ex(struct thread *, struct dynlib_get_info_ex_args *);
 int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args *);
 int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
@@ -257,6 +267,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
 #define	ORBIS_SYS_AUE_orbis_namedobj_create	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_namedobj_delete	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_is_in_sandbox	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_dmem_container	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_mname	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_dlsym	AUE_NULL
@@ -268,6 +279,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_dynlib_get_proc_param	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_process_needed_and_relocate	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_mdbg_service	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_randomized_path	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_info_ex	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_obj_member	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_list2	AUE_NULL

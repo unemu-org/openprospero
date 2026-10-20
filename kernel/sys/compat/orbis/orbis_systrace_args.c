@@ -278,6 +278,11 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
+	/* orbis_is_in_sandbox */
+	case 585: {
+		*n_args = 0;
+		break;
+	}
 	/* orbis_dmem_container */
 	case 586: {
 		struct orbis_dmem_container_args *p = params;
@@ -363,6 +368,15 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		iarg[a++] = p->op; /* int */
 		uarg[a++] = (intptr_t)p->arg1; /* const void * */
 		uarg[a++] = (intptr_t)p->arg2; /* const void * */
+		*n_args = 3;
+		break;
+	}
+	/* orbis_randomized_path */
+	case 602: {
+		struct orbis_randomized_path_args *p = params;
+		iarg[a++] = p->selector; /* int */
+		uarg[a++] = (intptr_t)p->buf; /* char * */
+		uarg[a++] = (intptr_t)p->len; /* size_t * */
 		*n_args = 3;
 		break;
 	}
@@ -845,6 +859,9 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_is_in_sandbox */
+	case 585:
+		break;
 	/* orbis_dmem_container */
 	case 586:
 		switch (ndx) {
@@ -981,6 +998,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "userland const void *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_randomized_path */
+	case 602:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland char *";
+			break;
+		case 2:
+			p = "userland size_t *";
 			break;
 		default:
 			break;
@@ -1193,6 +1226,8 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_is_in_sandbox */
+	case 585:
 	/* orbis_dmem_container */
 	case 586:
 		if (ndx == 0 || ndx == 1)
@@ -1239,6 +1274,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	case 599:
 	/* orbis_mdbg_service */
 	case 601:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_randomized_path */
+	case 602:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
