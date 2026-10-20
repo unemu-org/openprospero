@@ -12,6 +12,12 @@ tłumaczenia ścieżek w kernelu: drzewo buduje się z mechanizmów FreeBSD.
   katalogi z dumpu (tylko do odczytu) i katalogi danych (zapis). Zero kodu kernela.
   Alternatywa `kern_alternate_path` (jak `/compat/linux`) zostaje odrzucona, jeśli nullfs wystarczy
   (S18 (`op-5ry.22`)).
+- **Sandbox tytułu = ten jail, bez losowego słowa (decyzja właściciela 2026-10-20).** Izolację
+  i własny widok plików tytułu (`/app0`, `/savedata0`, `/download0`, `/temp0`) daje jail z nullfs.
+  Mechanizmu PS4 z losową ścieżką bibliotek `/<słowo>/common/lib` (602) nie odtwarzamy: służy tylko
+  zaciemnieniu położenia bibliotek. Procesy Sony widzą 585 `is_in_sandbox` = 0, więc libkernel
+  ładuje moduły z `/system/common/lib` (rozdział 04). Gdy jakaś biblioteka zmienia od 585 coś
+  więcej niż ścieżkę, obsługujemy to wprost (przegląd odbiorców: `docs/research/m3-sandbox-consumers.md`).
 - **Brak katalogu roboczego procesu** to semantyka konsoli (orbis-compat). Personality nie musi go
   usuwać; to zachowanie wynika z tego, jak init Sony uruchamia procesy. Mierzymy, zanim cokolwiek
   wymusimy.

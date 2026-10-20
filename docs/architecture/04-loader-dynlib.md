@@ -92,9 +92,8 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
   ładuje Sysmodule (i warunkowo UBSan) z `/system/common/lib`, gdy 585 `is_in_sandbox` daje 0,
   a z `/<słowo>/common/lib` (słowo z 602) w sandboxie. Proces Sony dostaje dziś 585 = 0 (wartość
   w `rax`) i 602 z selektorem 0 zapisuje pusty tekst; układ argumentów 602 (selektor, bufor,
-  `size_t *` długość) pochodzi z odczytu libkernel, reszta semantyki 602 to założenie. Prawdziwe
-  gry na PS4 są w sandboxie; wariant sandboxowy wymaga słowa na proces i aliasu
-  `/<słowo>/common/lib` w drzewie plików (rozdział 07), zanim 585 zwróci 1.
+  `size_t *` długość) pochodzi z odczytu libkernel, reszta semantyki 602 to założenie. Wariantu
+  sandboxowego z losowym słowem nie odtwarzamy; sandbox tytułu to jail (rozdział 07).
 - **593 `get_module_info` (op-s98.19, `docs/research/m2-module-info.md`):** wynik 0x160 B (pomiar
   rozmiaru na PS4 11.00): `size`@0, nazwa[256]@8, 4 segmenty po 16 B @0x108 (ten sam układ i kodowanie
   ochrony co 608), liczba segmentów @0x148, odcisk[20] @0x14c. Wypełniany z tych samych danych modułu
