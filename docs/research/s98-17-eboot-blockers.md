@@ -908,3 +908,15 @@ zwraca `ENOMEM`. MIB idzie do natywnego FreeBSD, gdzie `{1,14,35}` to `KERN_PROC
 
 Następna przeszkoda: adapter 202 dla appinfo i pozostałych sysctl Sony ze startu (`op-gf6.9`,
 część odczytu z `op-gf6.5`).
+
+## 13. Część B, przebieg 5
+
+2026-10-20, `main` w `6c8c5ab` (po op-gf6.9). Oba sysctl appinfo `{1,14,35,pid}` kończą się
+sukcesem. Dalej libkernel woła 600, **610** (`ENOSYS`), 600, **532** `regmgr_call` (`ENOSYS`), 600,
+`getpid`, **587** `get_authinfo` (`ENOSYS`), a ostatnie wywołanie przed błędem to **557**
+`namedobj_create` (`ENOSYS`). Proces ginie z SIGBUS w `libSceLibcInternal` pod `rip 0x8000c5954`
+(offset 0x35954 tego modułu: funkcja z samym `int $0x44`, czyli pułapka libc), w `eboot.bin` i
+`exp_host.oelf` tak samo. To zgadza się z S05: brak 557 jest krytyczny (mutex libc), a 532 był
+tolerowany.
+
+Następna przeszkoda: 557/558 (`op-gf6.6`). 587 i 610 (`op-gf6.5`) idą zaraz po nim.
