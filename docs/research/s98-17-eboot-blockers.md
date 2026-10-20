@@ -989,3 +989,13 @@ tak samo. „Get CU Mask Fails” to Gnm bez `/dev/gc` — nie zatrzymuje startu
 
 Następne przeszkody: 593 (`get_module_info`) i ładowanie modułów przez Sysmodule (594 z modułami
 spoza obrazu, preload 31 modułów gry, część A §2); potem `/dev/dipsw`, blockpool 653 i GPU.
+
+### Rozpoznanie z obrazem gałęzi `m2/module-info` (593)
+
+Z działającym 593 komunikaty Sysmodule o `sceKernelGetModuleInfo` znikają. dtrace z `copyinstr`
+pokazuje ścieżkę nieudanego 594: **`/(null)/common/lib/libSceSysmodule.sprx`**. libkernel składa ją
+z szablonu `/%s/common/lib/...` (wariant sandbox, S05 krok 10), bo 585 `is_in_sandbox` daje `ENOSYS`,
+a 602 `randomized_path` też `ENOSYS`, więc słowo sandboxa to `NULL`. Proces gospodarza GoldHEN na
+konsoli dostał 585 = 0 i 602 = sukces z pustym tekstem (`s05_init_values.expected`), czyli wariant
+`/system/common/lib`. Następna przeszkoda: 585 i 602 dla procesów Sony (`op-gf6.11`), spójnie
+z niesandboxowanym układem plików.
