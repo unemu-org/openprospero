@@ -1027,3 +1027,19 @@ tytuł potrzebuje **usługi systemowej** przez IPC — obszar rozdziału 08 (S15
 
 Następne przeszkody, od największej: IPMI 622 i usługa `SceLncService` (projekt, rozdział 08);
 `libSceDipsw` i inne moduły z `system/priv/lib` (dane od właściciela); `/dev/dipsw`; 97 `socket`.
+
+## 19. Część B, przebieg 11
+
+2026-10-20, `main` w `55c3b83` (po op-s98.20), obraz z modułami `system/priv/lib` z dumpu 11.00
+(poza repo). `libSceDipsw` ładuje się (brak błędu `NpCommon needs libSceDipsw`). Start dochodzi
+do pierwszych wywołań usług przez IPMI i na nich staje:
+
+```
+[NpMgrSdkInit   ] sceNpManagerPrxStart() sceNpManagerIntInit failed. ret = 0x8002004e
+[SceLncUtil] …lnc_util_ipc_client.cpp(418) getAppStatus: LNC_ISOK::0x80940001
+Bus error (core dumped)
+```
+
+Oba błędy to brak 622 (`ENOSYS`): NpManager nie łączy się z `SceNpMgrIpc`, a LncUtil nie dostaje
+statusu aplikacji od `SceLncService` (`0x30013`, S22 §5). Dalszy postęp wymaga IPMI (`op-gf6.16`,
+czeka na pomiar `op-5ry.58`) i oryginalnych usług SysCore/ShellCore (`op-gf6.19`, rozdział 08).
