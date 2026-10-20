@@ -896,3 +896,15 @@ wyjątkiem `-Wno-pointer-sign` dla SHA1. Wynik:
 - Wniosek: następna przeszkoda to syscalle FreeBSD ze startu libkernel (lista z S05, bead
   `op-gf6.10`), zaczynając od 20 i 340. Doładowanie modułów (31 w grze wobec 9 u nas) jeszcze nie
   zostało osiągnięte.
+
+## 12. Część B, przebieg 4
+
+2026-10-20, `main` w `7f18ea9` (po op-gf6.10). 20 (`getpid`) i 340 (`sigprocmask`) działają.
+Start staje teraz na pierwszym sysctl po `getpid`: `{1,14,35,pid}` (appinfo) z buforem 72 B
+zwraca `ENOMEM`. MIB idzie do natywnego FreeBSD, gdzie `{1,14,35}` to `KERN_PROC_ENV`
+(środowisko procesu), więc bufor jest za mały. Libkernel kończy się tą samą asercją
+(`int $0x44`, `rip 0x800029962`, SIGBUS) w `eboot.bin` i `exp_host.oelf`. Sysctl z `namelen` 4 przed
+599 to ten sam MIB z `pid` (wcześniej -1, stąd `ESRCH` w przebiegu 3).
+
+Następna przeszkoda: adapter 202 dla appinfo i pozostałych sysctl Sony ze startu (`op-gf6.9`,
+część odczytu z `op-gf6.5`).
