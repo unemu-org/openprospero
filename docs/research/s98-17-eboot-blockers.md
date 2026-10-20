@@ -878,3 +878,21 @@ wyjątkiem `-Wno-pointer-sign` dla SHA1. Wynik:
 `git diff --check` — sukces. Beads nadal niedostępny: `bd prime`,
 `bd show op-s98.17` i `bd update op-s98.17 --claim` zgłaszają
 `openat LOCK: operation not permitted`; stan zadania pozostaje bez zmian.
+
+## 11. Część B, przebieg 3
+
+2026-10-20, `main` w `9ff938c` (po op-s98.6), obraz zbudowany z tego samego drzewa co kernel
+(`tools/check.sh all`, potem `IMAGE_EXTRA=… tools/build/mkimage.sh`). Moduły Sony tylko w obrazie VM.
+
+- 599 kończy się sukcesem: brakujące importy `libSceLibcInternal` dostają wartownika (op-s98.6).
+- Dalej libkernel woła kolejno: sysctl, 608 dla każdego modułu, 600 (`get_proc_param`), 340, 592
+  (`get_list`), znowu 340 i 608, potem **20 (`getpid`)**. 20 i 340 (`sigprocmask`) nie ma w tablicy
+  Orbis: zwracają `ENOSYS` (errno 78), kernel loguje `unknown syscall`. Sysctl przed i po 599 zwraca
+  raz errno 3 (do sprawdzenia, który MIB).
+- Po 20 libkernel woła funkcję z wynikiem `getpid` jako argumentem; ta zwraca wartość ujemną
+  i libkernel kończy się własną asercją (komunikat z linią 1488, potem `int $0x44`). `int $0x44`
+  bez bramki w IDT daje #GP, więc proces ginie z SIGBUS: `rip 0x800029962` w libkernel, ten sam
+  w `eboot.bin` i `exp_host.oelf`. `/data/opexp.log` nie powstaje; `main` nie zostaje osiągnięty.
+- Wniosek: następna przeszkoda to syscalle FreeBSD ze startu libkernel (lista z S05, bead
+  `op-gf6.10`), zaczynając od 20 i 340. Doładowanie modułów (31 w grze wobec 9 u nas) jeszcze nie
+  zostało osiągnięte.
