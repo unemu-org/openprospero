@@ -962,3 +962,30 @@ kolejne obiekty nazwane (id 2–14).
 
 Następna przeszkoda: direct memory, czyli 586 i `/dev/dmem*` (`op-gf6.7`); zaraz po nim 5 i 54
 (`open`/`ioctl` urządzeń, z których korzysta Gnm), a do wyniku eksperymentu `/data/opexp.cfg`.
+
+## 17. Część B, przebieg 9
+
+2026-10-20, `main` w `192b5dd` (po kroku 1 direct memory, op-gf6.7; pierwszy przebieg z nowym
+kanałem wyników op-57b). Wybór puli direct memory przechodzi (586, `open` `/dev/dmem*`, ioctl
+rozmiaru). Aplikacja pisze dalej, aż do błędu sterty systemowej Sysmodule:
+
+```
+**** Base Mode ****
+Gnm Initialize() error:0
+eboot.bin: failed to initialize blockpool: Function not implemented
+sce::Gnm::Initialize Error: Get CU Mask Fails (0)
+dipsw [0x06]: open failed, err = 0x80020002
+[Sysmodule(1263) 1080] sceKernelGetModuleInfo() fails (80020000)
+[Sysmodule(1263) 414] ps4GetProcessInfo() fails (ffffffff)
+Bus error (core dumped)
+```
+
+Ślad syscalli po starcie: 653 `blockpool_open` (`ENOSYS`, tylko log), `/dev/dipsw` nie istnieje
+(`ENOENT`), **593** (`ENOSYS`; w sesji konsoli 593 pisze 0x160 B, czyli `sceKernelGetModuleInfo`),
+605 (`ENOSYS`), sysctl z `namelen` 3, a potem **594 `dynlib_load_prx`** zwraca `ENOENT` (ścieżka
+modułu do odczytania w następnym przebiegu). Proces ginie z SIGBUS pod `rip 0x80002a1fa`
+w libkernel (najpewniej asercja po nieudanym ładowaniu modułu), w `eboot.bin` i `exp_host.oelf`
+tak samo. „Get CU Mask Fails” to Gnm bez `/dev/gc` — nie zatrzymuje startu.
+
+Następne przeszkody: 593 (`get_module_info`) i ładowanie modułów przez Sysmodule (594 z modułami
+spoza obrazu, preload 31 modułów gry, część A §2); potem `/dev/dipsw`, blockpool 653 i GPU.
