@@ -21,10 +21,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 class Console:
-    def __init__(self, cmd, log):
+    def __init__(self, cmd, log, env=None):
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, bufsize=0)
+                                  stderr=subprocess.STDOUT, bufsize=0, env=env)
+        os.set_blocking(self.p.stdin.fileno(), False)
         self.buf = b""
         self.pos = 0
         self.log = log
@@ -56,30 +57,140 @@ class Console:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError(pattern)
-            r, _, _ = select.select([self.p.stdout], [], [], min(left, 1.0))
-            if r:
-                data = os.read(self.p.stdout.fileno(), 65536)
-                if not data:
-                    raise EOFError(pattern)
-                self.buf += data
-                self._stamp(data)
-                self.log.write(data)
-                self.log.flush()
+            self.pump(min(left, 1.0), pattern)
 
-    def send(self, s):
-        # Slow typing: the emulated UART has a small FIFO.
+    def pump(self, timeout, what="console"):
+        """Append what the console sends within timeout to buf and the log. Keep calling it while
+        waiting on another channel: a QEMU whose stdout pipe is full stops the guest's UART."""
+        r, _, _ = select.select([self.p.stdout], [], [], timeout)
+        if not r:
+            return False
+        data = os.read(self.p.stdout.fileno(), 65536)
+        if not data:
+            raise EOFError(what)
+        self.buf += data
+        self._stamp(data)
+        self.log.write(data)
+        self.log.flush()
+        return True
+
+    def wait_exit(self, timeout):
+        """Log the console until QEMU exits (EOF on its stdout); TimeoutError if it does not,
+        RuntimeError if it exits with a nonzero status or by a signal."""
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("QEMU exit")
+            try:
+                self.pump(min(left, 1.0), "QEMU exit")
+            except EOFError:
+                rc = self.p.wait(timeout=max(1, left))
+                if rc != 0:
+                    raise RuntimeError(f"QEMU exited with status {rc}")
+                return
+
+    def send(self, s, timeout=60):
+        # Slow typing: the emulated UART has a small FIFO. Neither a full pipe
+        # nor UART pacing may keep recovery/teardown past the caller's budget.
+        deadline = time.monotonic() + timeout
+        fd = self.p.stdin.fileno()
         for ch in s.encode():
-            self.p.stdin.write(bytes([ch]))
-            self.p.stdin.flush()
-            time.sleep(0.01)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("console write deadline")
+                _, ready, _ = select.select([], [fd], [], left)
+                if not ready:
+                    raise TimeoutError("console write deadline")
+                try:
+                    os.write(fd, bytes([ch]))
+                    break
+                except BlockingIOError:
+                    continue
+            time.sleep(min(0.01, max(0, deadline - time.monotonic())))
 
-    def quit(self):
+    def quit(self, timeout=10):
+        deadline = time.monotonic() + timeout
         try:
-            self.p.stdin.write(b"\x01x")  # QEMU monitor escape: C-a x
-            self.p.stdin.flush()
-            self.p.wait(10)
-        except Exception:
+            self.send("\x01x", timeout=min(1, timeout))  # QEMU mux: C-a x
+            self.p.wait(timeout=max(0, deadline - time.monotonic()))
+        except (TimeoutError, OSError, subprocess.TimeoutExpired):
+            # run.sh execs QEMU, so this also works when its stdin is wedged.
             self.p.kill()
+            try:
+                self.p.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                print("WARN  QEMU did not exit after kill", file=sys.stderr)
+        finally:
+            self.p.stdin.close()
+            self.p.stdout.close()
+
+
+class Channel:
+    """The guest's second serial port (COM2, /dev/cuau1), which tools/qemu/run.sh writes to the host
+    file $RESULTS. Only what the guest writes to that port arrives here: kernel printf, syslog and
+    DDB stay on the console. While waiting, the console is drained, and a kernel panic on it ends
+    the wait at once instead of after the timeout. The match is not anchored to a line start:
+    vpanic() prints no leading newline, so its text can follow a partial console line."""
+
+    PANIC = re.compile(rb"panic: |Fatal trap ")
+
+    def __init__(self, path, console):
+        self.path = path
+        self.console = console
+        self.f = None
+        self.buf = b""
+        self.pos = 0
+        self.cpos = len(console.buf) if console else 0  # console scanned for a panic up to here
+
+    def _read(self):
+        if self.f is None:
+            try:
+                self.f = open(self.path, "rb")
+            except FileNotFoundError:  # QEMU creates it when it starts
+                return
+        data = self.f.read()
+        if data:
+            self.buf += data
+
+    def check_panic(self, what="the result channel"):
+        """Drain what the console has already sent; raise if a kernel panic is on it."""
+        if self.console is None:
+            return
+        try:
+            while self.console.pump(0, what):
+                pass
+        except EOFError:  # QEMU has exited; everything it sent is in buf
+            pass
+        # Rescan the last partial line too: "panic: " may have arrived in two pieces.
+        start = max(0, min(self.cpos, len(self.console.buf) - 16))
+        if self.PANIC.search(self.console.buf, start):
+            raise RuntimeError(f"guest panic on the console while waiting for {what}")
+        self.cpos = len(self.console.buf)
+
+    def expect(self, pattern, timeout):
+        rx = re.compile(pattern.encode())
+        deadline = time.monotonic() + timeout
+        while True:
+            self._read()
+            m = rx.search(self.buf, self.pos)
+            # A result counts only if the console, drained first, shows no panic.
+            self.check_panic(pattern)
+            if m:
+                self.pos = m.end()
+                return m
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(pattern)
+            if self.console is not None:
+                self.console.pump(min(left, 0.05), pattern)
+            else:
+                time.sleep(min(left, 0.05))
+
+    def close(self):
+        if self.f is not None:
+            self.f.close()
 
 
 def main():
@@ -115,13 +226,13 @@ def main():
                                 or "Tracing pid" in tail)
             c.send("bt\r")
             c.expect(r"db> ", 60)
-        except (TimeoutError, EOFError) as e:
+        except (TimeoutError, EOFError, OSError) as e:
             print(f"\nSMOKE FAIL waiting for {e!r} after {c.elapsed():.1f}s",
                   file=sys.stderr)
-            c.quit()
             print(res)
             return 1
-        c.quit()
+        finally:
+            c.quit()
     print()
     for k, v in res.items():
         print(f"SMOKE {k}: {v:.1f}s" if isinstance(v, float) else f"SMOKE {k}: {v}")

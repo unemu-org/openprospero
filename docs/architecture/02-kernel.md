@@ -11,7 +11,10 @@ Rebase na kolejne wydania 15.x ma być rutyną, a nie projektem.
 - **Baza:** `stable/15`, wspierana do 31 grudnia 2029 (ADR-001). FreeBSD 11.4 zostaje tylko jako
   maszyna referencyjna do testów różnicowych.
 - **Jedna konfiguracja:** `kernel/conf/OPENPROSPERO` w tym repozytorium: `include GENERIC` plus
-  jawnie wpisane `COMPAT_FREEBSD11`, `KDTRACE_HOOKS`, `KDB`, `KDB_TRACE`, `DDB` i `GDB`. Build
+  jawnie wpisane `COMPAT_FREEBSD11`, `KDTRACE_HOOKS`, `KDB`, `KDB_TRACE`, `DDB`, `GDB` oraz
+  `PRINTF_BUFR_SIZE=256` (op-57b: rekord printf/log do 253 znaków trafia do msgbuf jednym zapisem,
+  więc testy czytają komunikaty kernela w całości; tylko rozmiar bufora, 128 B stosu więcej, bez
+  zmiany ABI). Build
   wskazuje ją przez `KERNCONFDIR`, więc nic nie jest kopiowane do drzewa FreeBSD. `DDB` i `GDB` nie
   są w `GENERIC` gałęzi `stable/15` (tylko w `sys/conf/std.debug`), więc ich jawne wpisanie jest
   konieczne, a nie tylko porządkiem (S08).

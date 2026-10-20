@@ -29,7 +29,10 @@ Bare metal (M8) używa tego samego kernela z innym zestawem sterowników, bez os
   (`systrace_orbis`, `sdt`) zostają ręczne (`kldload systrace_orbis sdt`), jak domyślnie w FreeBSD.
 - **Jedna komenda:** `tools/check.sh [all|kernel]` robi kontrolę przypięcia, build, obraz,
   `smoke.py` i `tests/orbis/run.py`, podsumowanie na jeden ekran i kod wyjścia 0 tylko przy pełnym
-  sukcesie (pełny przebieg około 270 s). Blokada `obj/image.lock` chroni `check.sh` przed drugim
+  sukcesie (pełny przebieg około 15 min). Wyniki testów w gościu idą drugim portem szeregowym
+  (COM2), do którego pisze tylko sesja `script(1)` z testami; konsola służy do wpisywania poleceń
+  i wykrywania paniki. Każdy krok ma ramki z losowym znacznikiem sesji, a komunikaty kernela testy
+  wycinają z `dmesg -a` między własnymi znacznikami (op-57b, `docs/research/console-results.md`). Blokada `obj/image.lock` chroni `check.sh` przed drugim
   `check.sh` (osobno uruchomione `run.sh`, `smoke.py`, `run.py` sprawdza tylko test procesu QEMU);
   krok, który zostawia procesy, to błąd. Ograniczenie: `SIGKILL` samego `check.sh` zostawia
   blokadę jako nieaktualną, a komunikat wskazuje grupę procesów do sprawdzenia.

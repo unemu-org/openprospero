@@ -15,6 +15,10 @@
 #   QEMU_VHOST=1  use the vhost-user build from tools/qemu/build-qemu-macos.sh
 #           ($QEMU_PREFIX/bin, default ~/src/orbkit-dev/qemu-vhost) unless QEMU is set
 #   PERSIST=1  write to the image (default: -snapshot, image stays unchanged)
+#   RESULTS host file for a second serial port, COM2 (-serial, index 1) (guest /dev/cuau1), that only the test
+#           session writes (tests/orbis/run.py). The kernel console stays on COM1: the loader and
+#           the kernel use port 0x3F8 only, and /etc/ttys starts no getty on ttyu1 (onifconsole).
+#           Unset: no second port. The path must not contain a comma (QEMU option syntax).
 #
 set -eu
 
@@ -35,6 +39,13 @@ esac
 if [ -z "${QEMU:-}" ] && [ "${QEMU_VHOST:-0}" = 1 ]; then
 	QEMU=${QEMU_PREFIX:-$HOME/src/orbkit-dev/qemu-vhost}/bin/qemu-system-x86_64
 	[ -x "$QEMU" ] || { echo "run.sh: $QEMU missing; run tools/qemu/build-qemu-macos.sh" >&2; exit 1; }
+fi
+
+if [ -n "${RESULTS:-}" ]; then
+	case "$RESULTS" in *,*) echo "run.sh: RESULTS must not contain a comma" >&2; exit 1 ;; esac
+	# Name both ports: any explicit serial port drops -nographic's default mon:stdio serial.
+	set -- -serial mon:stdio -chardev file,id=results,path="$RESULTS" \
+	    -serial chardev:results "$@"
 fi
 
 SNAP=-snapshot

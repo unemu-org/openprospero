@@ -7,14 +7,22 @@ Stdlib only, like tools/qemu/smoke.py; this is what CI runs (op-bmr.2).
   tests/orbis/run.py --no-image       boot the existing image
   ACCEL=kvm tests/orbis/run.py        on Legion
 
-Writes <out>/console.log, <out>/checks.txt and, per experiment, <out>/runs/<date>-<name>/run.klog
-in the console's klog format (tests/orbis/klog.py).
+Writes <out>/console.log, <out>/results.log, <out>/checks.txt and, per experiment,
+<out>/runs/<date>-<name>/run.klog in the console's klog format (tests/orbis/klog.py).
+
+Results never come from the console (op-57b, docs/research/console-results.md). The console is only
+used to log in and start the test session: script(1) runs a login shell on a pty and copies the pty
+to the second serial port, /dev/cuau1, which QEMU writes to <out>/results.log (tools/qemu/run.sh
+RESULTS). Commands are still typed on the console; script forwards them. Each step's output is
+framed on that port, and kernel lines a step needs are its own msgbuf slice, read with dmesg inside
+the same frame. The console stays fully live for boot messages, syslog, panics and DDB.
 """
 import argparse
 import datetime
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tomllib
@@ -24,7 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "tools", "qemu"))
 sys.path.insert(0, HERE)
-from smoke import Console  # noqa: E402
+from smoke import Channel, Console  # noqa: E402
 import klog  # noqa: E402
 
 # The ENOSYS probes the syscalls image calls, read by the same code that keeps them free of
@@ -56,7 +64,7 @@ DTRACE = (
     "-n 'syscall:orbis::entry /execname == \"parallel_orbis\"/ "
     "{ printf(\"DT par orbis %d %s\\n\", pid, probefunc); }' "
     "-n 'syscall:freebsd::entry /execname == \"parallel_native\"/ "
-    "{ printf(\"DT par native %d %s\\n\", pid, probefunc); }' &"
+    "{ printf(\"DT par native %d %s\\n\", pid, probefunc); }' 2>/tmp/dt.err &"
     " i=0; until grep -q DTRACE-READY /tmp/dt.out 2>/dev/null || [ $i -ge 120 ];"
     " do sleep 1; i=$((i+1)); done; echo dtrace-waited=$i"
 )
@@ -163,20 +171,120 @@ def fatal_refused(out, path, reason):
             == "16 SIGABRT, no sce_dynlib leak, native parent alive")
 
 
+# kernel/conf/OPENPROSPERO. A kernel printf/log record whose text has PRINTF_BUFR_SIZE - 2
+# characters or more reaches msgbuf in pieces, and another writer can land between them.
+PRINTF_BUFR_SIZE = 256
+# syslogd's console copies (KERNEL_PREFIX) reach msgbuf through /dev/console, not printf.
+SYSLOG_COPY = re.compile(r"^[A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d \S+ kernel: ")
+
+
+def step_frame(buf, n, nonce, kernel=False):
+    """The text step n framed on the result channel, or None while its end has not arrived.
+
+    Delimiters carry the session's random nonce, so a test program's output cannot match one by
+    accident, and each is a line of its own ('\\n%s\\n'). Any line of this session's markers
+    inside the frame fails the session, except a kernel step's own dmesg separator and
+    boundaries, whose layout kernel_slice then checks."""
+    text = buf.decode("utf-8", "replace").replace("\r", "")
+    begin = re.search(rf"\nF3-{nonce}-STEP-{n}-BEGIN\n", text)
+    end = begin and re.search(rf"\nF3-{nonce}-STEP-{n}-END\n", text[begin.end():])
+    if not end:
+        return None
+    body = text[begin.end():begin.end() + end.start()]
+    allowed = ({f"F3-{nonce}-DMESG-{n}", f"F3-{nonce}-KERNEL-{n}-BEGIN",
+                f"F3-{nonce}-KERNEL-{n}-END"} if kernel else set())
+    stray = set(re.findall(rf"^F3-{nonce}-.*$", body, re.M)) - allowed
+    if stray:
+        raise RuntimeError(f"step {n}: a session marker inside its frame: {sorted(stray)}")
+    return body
+
+
+def kernel_slice(body, n, nonce):
+    """Split a kernel step's frame into its output and the msgbuf lines written between its two
+    boundaries. Fail closed: a failed dmesg; a boundary missing, duplicated or overwritten in the
+    whole snapshot (msgbuf wrapped) or lost during the read; a missing part; or a kernel line long
+    enough to have been split in msgbuf. None of these can yield a slice that passes a check."""
+    sep = f"\nF3-{nonce}-DMESG-{n}\n"
+    out, found, part = body.partition(sep)
+    if not found or sep in part or re.search(rf"^F3-{nonce}-", out, re.M):
+        raise RuntimeError(f"step {n}: no single dmesg part in its frame")
+    lines = part.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    begin, end = f"F3-{nonce}-KERNEL-{n}-BEGIN", f"F3-{nonce}-KERNEL-{n}-END"
+    head = ["dmesg-rc=0", "dmesg-begins=1", "dmesg-ends=1"]
+    if (len(lines) < 6 or lines[:3] != head or lines[3] != begin or lines[-2] != end
+            or lines[-1] != "dmesg-recheck=1"
+            or any(x.startswith(f"F3-{nonce}-") for x in lines[4:-2])):
+        raise RuntimeError(f"step {n}: kernel boundaries not read whole (msgbuf wrapped?): {part!r}")
+    logged = lines[4:-2]
+    split = [x for x in logged if len(x) >= PRINTF_BUFR_SIZE - 2 and not SYSLOG_COPY.match(x)]
+    if split:
+        raise RuntimeError(f"step {n}: kernel line may be split in msgbuf: {split[0]!r}")
+    return out, logged
+
+
 class Run:
-    def __init__(self, console):
+    def __init__(self, console, channel=None):
         self.c = console
+        self.ch = channel
+        self.nonce = secrets.token_hex(8)
         self.n = 0
         self.results = []
         self.passed = set()  # (test file, check name) for anchors in contracts/orbis/syscalls.toml
+        self.klog_lines = []  # (receipt stamp, bytes): mdbg lines from the kernel steps' slices
 
-    def sh(self, cmd, timeout=600):
-        tag = f"F3-STEP-{self.n}-DONE"
+    def start_session(self):
+        """From the console's root shell, start the test session on the result channel.
+
+        script(1) gives a login shell a pty as its controlling terminal and copies the pty to
+        /dev/cuau1, so programs keep a terminal (line-buffered stdio, imgact_sce's uprintf) and
+        script is the port's only writer. The shell is started as "-sh", like getty's login shell,
+        because checks match its error messages. The console's tty is in raw mode until script
+        exits; typed text reaches the session shell, which neither echoes nor edits it. stty comes
+        after set +o: leaving libedit restores the terminal state it saved, echo included."""
+        self.c.send("mkdir -p /tmp/f3-session && ln -sf /bin/sh /tmp/f3-session/-sh &&"
+                    " PATH=/tmp/f3-session:$PATH script -q /dev/null -sh > /dev/cuau1\r")
+        # Typing before the shell reads would race script's TCSAFLUSH of the console.
+        self.ch.expect(r"root@[^ ]+:~ # ", 120)
+        self.c.send("set +o emacs +o vi; stty -echo; printf '\\n%s\\n' "
+                    f"F3-{self.nonce}-READY\r")
+        self.ch.expect(rf"\nF3-{self.nonce}-READY\r*\n", 60)
+
+    def sh(self, cmd, timeout=600, *, kernel=False):
+        """Run cmd in the session shell; return its framed output from the result channel.
+
+        kernel=True: also return the kernel messages written while cmd ran. Two boundaries written
+        to /dev/console go to msgbuf too (kern.log_console_output, on by default). In the same
+        frame, dmesg -a is saved once; each boundary must occur exactly once in that whole
+        snapshot before the guest cuts the lines between them. A second read must still find the
+        first boundary: msgbuf overwrites oldest first, so then nothing after it was lost while the
+        first read ran (sys/kern/subr_msgbuf.c skips overwritten bytes silently)."""
+        n, tag = self.n, f"F3-{self.nonce}"
         self.n += 1
-        start = len(self.c.buf)
-        self.c.send(cmd + f"; echo {tag}\r")
-        self.c.expect(rf"\n{tag}", timeout)
-        return self.c.buf[start:].decode("utf-8", "replace").replace("\r", "")
+        if kernel:
+            kb, ke = f"{tag}-KERNEL-{n}-BEGIN", f"{tag}-KERNEL-{n}-END"
+            cmd = (f"printf '%s\\n' {kb} > /dev/console; {cmd};"
+                   f" printf '%s\\n' {ke} > /dev/console; printf '\\n%s\\n' {tag}-DMESG-{n};"
+                   f" dmesg -a > /tmp/f3-dmesg; echo dmesg-rc=$?;"
+                   f" echo dmesg-begins=$(grep -c '^{kb}$' /tmp/f3-dmesg);"
+                   f" echo dmesg-ends=$(grep -c '^{ke}$' /tmp/f3-dmesg);"
+                   f" sed -n '/^{kb}$/,/^{ke}$/p' /tmp/f3-dmesg;"
+                   f" echo dmesg-recheck=$(dmesg -a | grep -c '^{kb}$')")
+        start = len(self.ch.buf)
+        self.c.send(f"printf '\\n%s\\n' {tag}-STEP-{n}-BEGIN; {cmd};"
+                    f" printf '\\n%s\\n' {tag}-STEP-{n}-END\r", timeout=timeout)
+        self.ch.expect(rf"\n{tag}-STEP-{n}-END\r*\n", timeout)
+        body = step_frame(self.ch.buf[start:], n, self.nonce, kernel)
+        if body is None:
+            raise RuntimeError(f"step {n}: end without its begin on the result channel")
+        if not kernel:
+            return body
+        out, logged = kernel_slice(body, n, self.nonce)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S.%f")[:-3]
+        self.klog_lines.extend((stamp, line.encode("utf-8")) for line in logged
+                               if re.match(r"^\[\d+ [^\]]+\] ", line))
+        return out + "\n" + "".join(line + "\n" for line in logged)
 
     def image(self, src, out, klog=None, tag=None):
         """Remember the checks a test image printed as passed: "ok   <name>" on its own line,
@@ -214,15 +322,28 @@ def main():
         with open(os.path.join(a.out, "mkimage.log"), "w") as f:
             subprocess.run([os.path.join(REPO, "tools", "build", "mkimage.sh")], env=env,
                            check=True, stdout=f, stderr=subprocess.STDOUT)
-    manifest = json.load(open(os.path.join(a.out, "payloads.json")))
+    with open(os.path.join(a.out, "payloads.json")) as f:
+        manifest = json.load(f)
 
     log = open(os.path.join(a.out, "console.log"), "wb")
-    c = Console([os.path.join(REPO, "tools", "qemu", "run.sh")], log)
-    r = Run(c)
+    results = os.path.join(a.out, "results.log")
+    if os.path.exists(results):
+        os.remove(results)  # never read a previous run's frames before QEMU truncates the file
+    c = Console([os.path.join(REPO, "tools", "qemu", "run.sh")], log,
+                env=dict(os.environ, RESULTS=results))
+    ch = Channel(results, c)
+    r = Run(c, ch)
     try:
         c.expect(r"login: ", 900)
         c.send("root\r")
         c.expect(r"root@[^ ]+:~ # ", 120)
+        r.start_session()
+        # The result channel is not a kernel console and only the session's script(1) holds it.
+        o = r.sh("echo console=$(sysctl -n kern.console); fstat /dev/cuau1 /dev/ttyu1")
+        active = result_of(o).get("console", "/").split("/")[0].split(",")
+        holders = re.findall(r"^\S+\s+(\S+)\s+\d+\s.*/dev/(?:cuau1|ttyu1)$", o, re.M)
+        r.check("result channel: COM2 is no console and only script(1) writes it",
+                "ttyu0" in active and "ttyu1" not in active and holders == ["script"], o)
 
         # The loader loads orbis.ko (boot/loader.conf, tools/build/mkimage.sh); the DTrace
         # modules stay manual. kldload -n skips a module that is already loaded.
@@ -259,8 +380,7 @@ def main():
         # Leave one second between batches for the kernel's refusal log rate limit.
         # Every batch performs 32 direct execve calls in ONE surviving native process.
         for fixture, reason in manifest["self"]["refused"].items():
-            o = r.sh(f"sleep 1; ./exec_errno_native {fixture}; echo refusal-rc=$?;"
-                     " dmesg | tail -n 80")
+            o = r.sh(f"sleep 1; ./exec_errno_native {fixture}; echo refusal-rc=$?", kernel=True)
             pid = rc_of(o).get("self-refused-pid")
             refusal = KERNEL_PREFIX + rf"sce: pid {pid} \([^)]+\): dynlib: refused "
             # Bad magic must fall through all activators; a SCE diagnostic
@@ -274,10 +394,10 @@ def main():
                     == "32 ENOEXEC, own vmmap unchanged, no Sony data, in-use unchanged"
                     and "FAIL" not in o, o)
 
-        o = r.sh("./exp-loader-hello601; echo rc=$?")
+        o = r.sh("./exp-loader-hello601; echo rc=$?", kernel=True)
         r.check("exp-loader runs hello601", rc_of(o).get("rc") == 0 and klog_in(o, "<118>run.end hello601"), o)
 
-        o = r.sh("./exp-loader-hello; echo rc=$?")
+        o = r.sh("./exp-loader-hello; echo rc=$?", kernel=True)
         r.check("exp-loader runs ps4-abi's hello", rc_of(o).get("rc") == 0 and klog_in(o, "<118>run.end hello"), o)
 
         o = r.sh("./pages; echo rc=$?")
@@ -293,11 +413,11 @@ def main():
         r.image("tests/orbis/images/mname.c", o)
         r.image("tests/orbis/images/mname_native.c", o)
         r.check("Orbis mname ranges and native 588 isolation", mname_ok(o), o)
-        o = r.sh("./exp-loader-pages16k; echo rc=$?")
+        o = r.sh("./exp-loader-pages16k; echo rc=$?", kernel=True)
         r.check("S07 pages16k payload runs in the VM", rc_of(o).get("rc") == 0
                 and klog_in(o, "<118>run.end pages16k"), o)
 
-        o = r.sh("./exp-loader-pages16k_unmap; echo rc=$?")
+        o = r.sh("./exp-loader-pages16k_unmap; echo rc=$?", kernel=True)
         r.check("S07 munmap of 4 KiB removes the whole 16 KiB page (read faults)",
                 klog_in(o, "<118>sce.unmap munmap(+0x1000, 0x1000) rc 0 failed 0; reading byte 0 next")
                 and "only 4 KiB" not in o and rc_of(o).get("rc", 0) != 0, o)
@@ -368,7 +488,7 @@ def main():
                 and v.get("raise-readback-max") == 0x10000, o)
         # RLIMIT_AS below what the fixed stack needs: exec fails cleanly (the process dies with
         # the error printed), no panic; a limit with room for it runs the image.
-        # (imgact_sce's uprintf goes to the terminal, so it is read from the console output.)
+        # (imgact_sce's uprintf goes to the session's terminal, the pty that script copies.)
         o = r.sh("sh -c 'ulimit -v 1024 && exec ./syscalls'; echo vlow-rc=$?;"
                  " sh -c 'ulimit -v 65536 && exec ./syscalls' > /dev/null 2>&1; echo vok-rc=$?")
         v = rc_of(o)
@@ -390,7 +510,7 @@ def main():
 
         # op-5xv.4: a FreeBSD and an Orbis process at once (tests/orbis/parallel.sh).
         o = r.sh("cd /root/orbis; t0=$(date +%s); sh ./parallel.sh; echo rc=$?; "
-                 "echo parallel-seconds=$(( $(date +%s) - t0 ))", 300)
+                 "echo parallel-seconds=$(( $(date +%s) - t0 ))", 300, kernel=True)
         r.image("tests/orbis/images/parallel_orbis.c", o, tag="orbis:")
         r.image("tests/orbis/images/parallel_native.c", o, tag="native:")
         m = re.search(r"^parallel: pids orbis (\d+) native (\d+)$", o, re.M)
@@ -452,7 +572,7 @@ def main():
         r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
              " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")
         o = r.sh("cd /root/orbis/dynlib && M2_ENTRY=ok ./dynlib_test m2 self;"
-                 " echo rc=$?; cd /root/orbis", 300)
+                 " echo rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("S04 dynlib_test: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
         dyn_out = o
         r.image("tests/orbis/dynlib/main.c", o, klog="dynlib_test", tag="dynlib:")
@@ -500,7 +620,7 @@ def main():
                 and len(re.findall(r"^unresolved: strong DATA and weak imports still refused ENOENT$", o, re.M)) == 3,
                 o)
         o = r.sh("cd /root/orbis/dynlib; M2_ENTRY=ok ./dynlib_test.self m2 self;"
-                 " echo wrapped-dynlib-rc=$?; cd /root/orbis", 300)
+                 " echo wrapped-dynlib-rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("M2 dynamic fake SELF runs through libkernel and passes every dynlib check",
                 rc_of(o).get("wrapped-dynlib-rc") == 0 and "FAIL" not in o
                 and dynlib_checks(o, "dynlib_test.self") == dynlib_checks(dyn_out, "dynlib_test")
@@ -537,8 +657,8 @@ def main():
             ("after-libkernel", "dynlib/testmod.prx", "exec libkernel has the wrong module identity"),
         ):
             o = r.sh(f"sleep 1; cp -f {source} /tmp/m2-root/system/common/lib/libkernel.sprx;"
-                     " ./exec_errno_native fatal /app/main /tmp/m2-root; echo invalid-libkernel-rc=$?;"
-                     " dmesg | tail -n 80")
+                     " ./exec_errno_native fatal /app/main /tmp/m2-root; echo invalid-libkernel-rc=$?",
+                     kernel=True)
             r.check(f"M2 libkernel {name}: expected refusal and complete rollback after 16 attempts",
                     rc_of(o).get("invalid-libkernel-rc") == 0
                     and fatal_refused(o, "/system/common/lib/libkernel.sprx", reason)
@@ -549,8 +669,8 @@ def main():
                  " echo reset-root-libkernel-rc=$?;"
                  " cp -f dynlib/fail-after-exec /tmp/m2-root/app/fail-after-exec;"
                  " echo stage-malformed-exec-rc=$?;"
-                 " ./exec_errno_native fatal /app/fail-after-exec /tmp/m2-root; echo mapped-exec-rc=$?;"
-                 " dmesg | tail -n 80")
+                 " ./exec_errno_native fatal /app/fail-after-exec /tmp/m2-root; echo mapped-exec-rc=$?",
+                 kernel=True)
         r.check("M2 malformed dynamic table after mapping executable rolls back on every attempt",
                 rc_of(o).get("mapped-exec-rc") == 0
                 and rc_of(o).get("reset-root-libkernel-rc") == 0
@@ -621,7 +741,7 @@ def main():
             ("bad/empty-text-first", "M2 empty LOAD X before real text is refused before VM replacement"),
         ):
             o = r.sh(f"cd /root/orbis; sleep 1; ./exec_errno_native {fixture}; echo entry-helper-rc=$?;"
-                     f" ./{fixture}; echo badentry-rc=$?; dmesg | tail -n 80")
+                     f" ./{fixture}; echo badentry-rc=$?", kernel=True)
             v = rc_of(o)
             r.check(name, v.get("entry-helper-rc") == 0 and v.get("badentry-rc") == 126
                     and result_of(o).get("self-refused")
@@ -696,16 +816,21 @@ def main():
 
         c.send("poweroff\r")
         c.expect(r"Uptime|Powering off|halted", 300)
-    except (TimeoutError, EOFError) as e:
-        r.check("console session", False, f"waiting for {e!r} after {c.elapsed():.1f}s")
+        # FreeBSD prints the uptime before the shutdown_post_sync/final handlers run: watch the
+        # console until QEMU exits (-no-reboot), so a panic in them is not missed.
+        c.wait_exit(120)
+        ch.check_panic()
+    except (TimeoutError, EOFError, RuntimeError, OSError) as e:
+        r.check("console session", False, f"{e!r} after {c.elapsed():.1f}s")
     finally:
         c.quit()
+        ch.close()
         log.close()
 
     # The experiments' klogs, cut the way the console's are.
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     for name in ("hello601", "hello", "pages16k"):
-        lines = klog.cut(c.lines, name)
+        lines = klog.cut(r.klog_lines, name)
         d = os.path.join(a.out, "runs", f"{date}-{name}")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "run.klog"), "w") as f:
@@ -737,7 +862,7 @@ def main():
         import dynlib_oracle
         want = dynlib_oracle.expected(os.path.join(a.out, "extra", "root", "orbis", "dynlib"))
         got = [l[l.find("<118>"):].strip() for l in klog.text_of(
-            [x.decode("utf-8", "replace") for _, x in c.lines]) if "<118>sce.dynlib" in l]
+            [x.decode("utf-8", "replace") for _, x in r.klog_lines]) if "<118>sce.dynlib" in l]
         for w in want:
             r.check(f"S04 oracle: {w[len('<118>sce.dynlib '):][:70]}", w in got, f"got {got}")
     except Exception as e:  # noqa: BLE001
