@@ -214,6 +214,19 @@ def mname_ok(out):
     return bool(expected) and expected <= got
 
 
+def fpu_ok(out):
+    """op-5ry.35: both invocations exit 0 and print every check of both images."""
+    if rc_of(out).get("fpu-rc") != 0 or rc_of(out).get("native-fpu-rc") != 0 or "FAIL" in out:
+        return False
+    expected = set()
+    for name in ("fpu.c", "fpu_native.c"):
+        path = os.path.join(HERE, "images", name)
+        with open(path) as f:
+            expected.update(contracts.check_names(path, f.read()))
+    got = set(re.findall(r"^ok   (.+?)\s*$", out, re.M))
+    return bool(expected) and expected <= got
+
+
 def dmem_ok(out, image="dmem.c", status="dmem-rc"):
     """Require each fresh invocation's own exit status and every guest anchor."""
     if rc_of(out).get(status) != 0 or "FAIL" in out:
@@ -776,6 +789,12 @@ def guest_checks(r, manifest):
         r.image("tests/orbis/images/mname.c", o)
         r.image("tests/orbis/images/mname_native.c", o)
         r.check("Orbis mname ranges and native 588 isolation", mname_ok(o), o)
+    if r.group("fpu"):
+        # op-5ry.35: Orbis threads start with the console's MXCSR; native ones keep FreeBSD's.
+        o = r.sh(f"{J} ./fpu; echo fpu-rc=$?; ./fpu_native; echo native-fpu-rc=$?")
+        r.image("tests/orbis/images/fpu.c", o)
+        r.image("tests/orbis/images/fpu_native.c", o)
+        r.check("op-5ry.35: Orbis MXCSR 0x9fc0 and native MXCSR 0x1f80", fpu_ok(o), o)
     if r.group("pages"):
         o = r.sh(f"{J} ./exp-loader-pages16k; echo rc=$?", kernel=True)
         r.check("S07 pages16k payload runs in the VM", rc_of(o).get("rc") == 0

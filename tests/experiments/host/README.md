@@ -211,6 +211,8 @@ the installed PKG after rejecting the configuration.
 | `s05_init_values` | Process initialisation values, procparam and SDK version |
 | `s06_edge` | Edge cases of system calls |
 | `s06_umtx_ctx` | `_umtx_op` and the context format from `getcontext` |
+| `t1_mxcsr` | MXCSR and x87 control word at entry, in threads and around `strtod` (op-5ry.35) |
+| `t1_sonylib` | Deterministic results of libSceRtc and libSceLibcInternal (T1 differential) |
 
 ## Local check without a console
 
@@ -242,8 +244,11 @@ after EAGAIN, and the watchdog exit after blocking 201/320. It does not execute 
 
 ## In the VM gate
 
-`tests/orbis/run.py` group `title` (`op-gf6.31`) runs this app with `hello601` in the VM, in the
-jail `sony`, and compares `/data/opexp.log` with `tests/experiments/hello601.app.expected`. It takes
+`tests/orbis/run.py` group `title` (`op-gf6.31`) runs this app in the VM, in the jail `sony`, once
+per experiment of `EXPERIMENTS` in `tests/orbis/title_guest.py` (`hello601`, `t1_sonylib`, `t1_mxcsr`), and
+compares each `/data/opexp.log` with `tests/experiments/<name>.app.expected`. While that console
+record is missing, the log check is a SKIP (`console record missing`) and the VM's log stays in
+`<out>/runs/title-<name>/opexp.log`. It takes
 the app from `OP_TITLE_APP` (a `pkg-stage` directory) or builds it with the commands above into
 `<out>/title-host` when `ORBIS_KIT_DIR` is set, and the firmware modules from `OP_PS4_FW`. Inputs,
 oracle and SKIP policy: chapter 12, "The title check (T1)".

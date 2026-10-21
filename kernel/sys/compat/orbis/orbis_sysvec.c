@@ -26,8 +26,10 @@
 #include <sys/sysproto.h>
 #include <sys/syslog.h>
 
+#include <machine/fpu.h>
 #include <machine/frame.h>
 #include <machine/md_var.h>
+#include <machine/pcb.h>
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
@@ -36,6 +38,14 @@
 
 /* At most this many "unknown syscall" lines per second (chapter 10). */
 #define	ORBIS_NOSYS_PPS		10
+
+/*
+ * The FPU state a PS4 11.00 thread starts with (op-5ry.35, MEASURED by
+ * tests/experiments/t1_mxcsr.app.expected): MXCSR 0x9fc0 is FreeBSD's 0x1f80
+ * with FTZ (bit 15) and DAZ (bit 6) set; the x87 control word is FreeBSD's.
+ */
+#define	ORBIS_INITIAL_MXCSR	0x9fc0
+#define	ORBIS_INITIAL_FPUCW	0x037f
 
 extern struct sysent orbis_sysent[];
 extern const char *orbis_syscallnames[];
@@ -92,6 +102,49 @@ orbis_fetch_syscall_args(struct thread *td)
 	if (error == 0 && td->td_sa.callp == &nosys_sysent)
 		td->td_sa.callp = &orbis_nosys_sysent;
 	return (error);
+}
+
+/*
+ * Give td a fresh user FPU state with the Orbis MXCSR: FreeBSD's initial
+ * state (fpu_initialstate, so the x87 and extended state are as natively)
+ * written to the user save area and marked initialised, the way fpusetregs()
+ * does for a context. FreeBSD's own initial state only enters where it would
+ * otherwise be loaded lazily: after exec and on signal delivery, both of which
+ * drop the FPU state first (fpstate_drop). Threads (thr_new, copy_thread()) and
+ * fork children copy their creator's state, as natively; since every Orbis
+ * image starts here, they inherit 0x9fc0 unless the creator changed it.
+ */
+static void
+orbis_fpu_init(struct thread *td)
+{
+	struct savefpu *fsa;
+
+	fpstate_drop(td);
+	critical_enter();
+	fsa = get_pcb_user_save_td(td);
+	fpu_save_area_reset(fsa);
+	fsa->sv_env.en_cw = ORBIS_INITIAL_FPUCW;
+	fsa->sv_env.en_mxcsr = ORBIS_INITIAL_MXCSR & cpu_mxcsr_mask;
+	fpuuserinited(td);
+	critical_exit();
+}
+
+static void
+orbis_exec_setregs(struct thread *td, struct image_params *imgp,
+    uintptr_t stack)
+{
+	exec_setregs(td, imgp, stack);
+	orbis_fpu_init(td);
+}
+
+/* A handler starts with the initial FPU state, as natively (sendsig drops
+ * it); on the console that state is 0x9fc0 too (ASSUMED: measured for the
+ * main thread and new threads, not inside a handler). */
+static void
+orbis_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
+{
+	sendsig(catcher, ksi, mask);
+	orbis_fpu_init(curthread);
 }
 
 /* The dynamic linker's table lives in p_emuldata (sys/compat/sce). */
@@ -208,6 +261,8 @@ orbis_sysvec_init(void *arg __unused)
 	orbis_sysvec.sv_onexit = orbis_onexit;
 	orbis_sysvec.sv_onexec_old = orbis_onexec_old;
 	orbis_sysvec.sv_fixlimit = orbis_fixlimit;
+	orbis_sysvec.sv_setregs = orbis_exec_setregs;
+	orbis_sysvec.sv_sendsig = orbis_sendsig;
 	/* The PS4's main stack is RW (m2_s07_stack, p=3); signal trampolines
 	 * are on the shared page, so nothing needs an executable stack.
 	 * AT_STACKPROT follows (imgact_sce sets no stack_prot). */

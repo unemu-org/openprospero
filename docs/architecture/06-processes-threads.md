@@ -45,6 +45,14 @@ the pthreads extensions that libkernel expects.
   difference. `mcontext_t` is 800 B in 9, 11 and 15, but the free fields changed meaning (11:
   `mc_flags`, `mc_xfpustate`; 15: `mc_tlsbase`); which layout Sony fills is decided by the experiment
   `s06_umtx_ctx` (S06). `sigprocmask` (340) is among the first ten syscalls.
+- **FPU state (op-5ry.35, MEASURED by `t1_mxcsr`, `docs/research/t1-mxcsr.md`):** a PS4 11.00
+  title starts with MXCSR 0x9fc0 (FreeBSD's 0x1f80 with FTZ and DAZ) and x87 control word 0x037f, in
+  the main thread and in threads from `scePthreadCreate` and `pthread_create`. The same libkernel
+  shows 0x1f80 under FreeBSD's rules, so the console kernel sets it. The Orbis sysentvec seeds that
+  state where FreeBSD loads its initial one: `sv_setregs` (exec) and `sv_sendsig` (a handler starts
+  with a fresh state; the value inside a handler is ASSUMED). New threads (`thr_new`) and fork
+  children copy their creator's state, as in FreeBSD (`copy_thread()`); native processes keep
+  0x1f80. Without it `strtod` of libSceLibcInternal returns subnormals where the console returns 0.
 - **TLS and `fsbase`:** `amd64_set_fsbase` through `sysarch` (165), as in FreeBSD. Needed from the
   first Sony process with TLS, because libkernel sets up TLS (chapter 04, S04).
 - **Logging from userspace:** syscall 601 (`mdbg_service`, `rdi = 7`) is the channel through which

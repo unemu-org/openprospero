@@ -1,5 +1,5 @@
-"""The T1 title check (op-gf6.31): the host app eboot.bin runs hello601 in the jail; imported by
-run.py.
+"""The T1 title check (op-gf6.31): the host app eboot.bin runs each experiment of EXPERIMENTS in
+the jail, one process per experiment; imported by run.py.
 
 The demo of docs/research/s98-17-eboot-blockers.md section 21 ("VM run 16") as a gate check. The
 host app (tests/experiments/host, title TMPS10054) and the decrypted 11.00 firmware modules are
@@ -16,7 +16,12 @@ error. OP_TITLE_REQUIRED=1 turns the SKIP into an error (chapter 12).
 
 In the image the firmware waits under /root/title/system; the test /system of build.py (the
 libkernel double and bootdep) has the same paths, so the step swaps the two directories for the
-run and swaps them back on every exit path. The step is the last of the traversal.
+run and swaps them back on every exit path. The title steps are the last of the traversal.
+
+hello601 is the gate's demo and keeps its check names and artifact directory. Every other
+experiment (op-gf6.2: a Sony library other than libkernel) is compared with its
+tests/experiments/<name>.app.expected; while that console record does not exist, its log check is
+a SKIP ("console record missing") and the VM's log is still kept in the run's artifacts.
 """
 import os
 from pathlib import Path
@@ -27,13 +32,34 @@ import subprocess
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 EXPERIMENT = "hello601"
-EXPECTED = os.path.join("tests", "experiments", EXPERIMENT + ".app.expected")
+# Run in this order, each in its own process; hello601 first, as before.
+EXPERIMENTS = (EXPERIMENT, "t1_sonylib", "t1_mxcsr")
+
+
+def expected_path(experiment):
+    return os.path.join("tests", "experiments", experiment + ".app.expected")
+
+
+def run_check(experiment):
+    return f"T1 title: eboot.bin runs {experiment} in the jail 'sony' and idles until stopped"
+
+
+def log_check(experiment):
+    return f"T1 title: /data/opexp.log equals {expected_path(experiment)}"
+
+
+def end_line(experiment):
+    return f"<118>run.end {experiment}"
+
+
+EXPECTED = expected_path(EXPERIMENT)
 STAGED = ("app0", "data", "root/title")  # what stage() owns under IMAGE_EXTRA
 
-RUN_CHECK = "T1 title: eboot.bin runs hello601 in the jail 'sony' and idles until stopped"
-LOG_CHECK = "T1 title: /data/opexp.log equals tests/experiments/hello601.app.expected"
+RUN_CHECK = run_check(EXPERIMENT)
+LOG_CHECK = log_check(EXPERIMENT)
+MISSING = "console record missing"
 DONE = "<118>ps4-abi: host: done; close the title with the PS button"
-END = f"<118>run.end {EXPERIMENT}"
+END = end_line(EXPERIMENT)
 # The host's resolver notes (tests/experiments/host/ps4abi_host.c), the only lines allowed
 # besides the expected ones. They carry addresses and handles of this run.
 DIAGNOSTIC = re.compile(r"^<118>ps4-abi: (?:sceKernelDebugOutText is 0x[0-9a-fA-F]+, linked symbol"
@@ -130,6 +156,7 @@ trap restore EXIT
 mv /system /root/title/test-system && mv /root/title/system /system; echo title-swap-rc=$?
 [ -f /system/common/lib/libkernel.sprx ] || exit 1
 rm -f /data/opexp.log /tmp/title-dt.txt /tmp/title-eboot.out
+printf '%s\n' 'EXPERIMENT' > /data/opexp.cfg
 dtrace -q -o /tmp/title-dt.txt -n 'BEGIN { printf("TITLE-DT-READY\n"); }' \
     -n 'syscall:orbis::return /execname == "eboot.bin" && errno != 0/ { printf("%s = %d errno %d\n", probefunc, (int)arg0, errno); }' \
     2>/tmp/title-dt.err & D=$!
@@ -160,9 +187,12 @@ sed 's/^/title-out: /' /tmp/title-eboot.out
 )'''
 
 
-def command(jexec):
+def command(jexec, experiment=EXPERIMENT):
+    """The step for one experiment: it writes /data/opexp.cfg itself, so the experiments of one
+    traversal share the staged image and differ only in their command."""
     return (COMMAND.replace("JEXEC", jexec.replace('"$PWD"', "/app0"))
-            .replace("WAIT", str(WAIT_S)).replace("'END'", f"'{END}'").replace("'DONE'", f"'{DONE}'"))
+            .replace("WAIT", str(WAIT_S)).replace("'EXPERIMENT'", f"'{experiment}'")
+            .replace("'END'", f"'{end_line(experiment)}'").replace("'DONE'", f"'{DONE}'"))
 
 
 def lines(out, tag):
@@ -170,7 +200,7 @@ def lines(out, tag):
     return [x[len(head):] for x in out.splitlines() if x.startswith(head)]
 
 
-def log_problems(log, expected):
+def log_problems(log, expected, experiment=EXPERIMENT):
     """Compare /data/opexp.log with the .app.expected text. Returns (problems, commit).
 
     The done line must occur once, at the end: the current host writes it just before the file's
@@ -179,7 +209,8 @@ def log_problems(log, expected):
     All other lines must be the expected ones, in order, none missing and none extra; {commit}
     matches the stamp's commit field (COMMIT)."""
     problems, commit = [], None
-    if log.count(DONE) != 1 or DONE not in log[-2:] or (log[-1] != DONE and log[-1] != END):
+    end = end_line(experiment)
+    if log.count(DONE) != 1 or DONE not in log[-2:] or (log[-1] != DONE and log[-1] != end):
         problems.append(f"{DONE!r} is not once at the end (last line, or before a final run.end)")
     body = [x for x in log if x != DONE and not DIAGNOSTIC.match(x)]
     want = expected.splitlines()
@@ -200,27 +231,37 @@ def log_problems(log, expected):
     return problems, commit
 
 
-def check_title(r, title, rc_of, jexec):
+def check_title(r, title, rc_of, jexec, experiments=EXPERIMENTS):
+    for experiment in experiments:
+        check_experiment(r, title, rc_of, jexec, experiment)
+
+
+def check_experiment(r, title, rc_of, jexec, experiment):
     if not title or not title.get("staged"):
-        r.skip(RUN_CHECK, (title or {}).get("reason", "inputs not staged"))
-        r.skip(LOG_CHECK, (title or {}).get("reason", "inputs not staged"))
+        r.skip(run_check(experiment), (title or {}).get("reason", "inputs not staged"))
+        r.skip(log_check(experiment), (title or {}).get("reason", "inputs not staged"))
         return
-    o = r.sh(command(jexec), WAIT_S + 300)
+    o = r.sh(command(jexec, experiment), WAIT_S + 300)
     v = rc_of(o)
-    r.check(RUN_CHECK, v.get("title-swap-rc") == 0 and v.get("title-done") == 1
+    r.check(run_check(experiment), v.get("title-swap-rc") == 0 and v.get("title-done") == 1
             and v.get("title-alive") == 1 and v.get("title-left") == 0
             and v.get("title-restore-rc") == 0, o)
     log = lines(o, "log")
-    with open(os.path.join(REPO, EXPECTED)) as f:
-        problems, commit = log_problems(log, f.read())
-    r.check(LOG_CHECK, not problems, "; ".join(problems))
+    expected = Path(REPO, expected_path(experiment))
+    commit = None
+    if expected.is_file():
+        problems, commit = log_problems(log, expected.read_text(), experiment)
+        r.check(log_check(experiment), not problems, "; ".join(problems))
+    else:
+        # The plan is the same either way: only the verdict waits for the console's record.
+        r.skip(log_check(experiment), MISSING)
     out = getattr(r, "out", None)
     if out:
-        d = Path(out, "runs", "title")
+        d = Path(out, "runs", "title" if experiment == EXPERIMENT else f"title-{experiment}")
         d.mkdir(parents=True, exist_ok=True)
         (d / "opexp.log").write_text("".join(x + "\n" for x in log))
         (d / "failures.txt").write_text("".join(x + "\n" for x in lines(o, "dt")))
         (d / "klog.txt").write_text("".join(x + "\n" for x in lines(o, "klog")))
         (d / "step.txt").write_text(o)
-        print(f"INFO  title: stamp commit {commit}, {v.get('title-waited')} s to the done line,"
+        print(f"INFO  title {experiment}: stamp commit {commit}, {v.get('title-waited')} s to the done line,"
               f" {len(lines(o, 'dt'))} failed orbis calls traced ({d})")

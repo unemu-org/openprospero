@@ -1,0 +1,16 @@
+<118>run.begin t1_mxcsr
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.mxcsr X1 entry mxcsr 0x00009fc0 ftz 1 daz 1 fcw 0x037f
+<118>sce.mxcsr X2 scePthreadCreate/Join rc 0x00000000
+<118>sce.mxcsr X2 scePthread mxcsr 0x00009fc0 ftz 1 daz 1 fcw 0x037f
+<118>sce.mxcsr X3 pthread_create/join rc 0
+<118>sce.mxcsr X3 pthread mxcsr 0x00009fc0 ftz 1 daz 1 fcw 0x037f
+<118>sce.mxcsr X4 as started strtod 2.2250738585072011e-308 bits 0000000000000000 4.9406564584124654e-324 bits 0000000000000000
+<118>sce.mxcsr X4 as started mxcsr 0x00009ff0 ftz 1 daz 1 fcw 0x037f
+<118>sce.mxcsr X5 ftz daz cleared strtod 2.2250738585072011e-308 bits 000fffffffffffff 4.9406564584124654e-324 bits 0000000000000001
+<118>sce.mxcsr X5 ftz daz cleared mxcsr 0x00001fb0 ftz 0 daz 0 fcw 0x037f
+<118>sce.mxcsr X5 ftz daz set strtod 2.2250738585072011e-308 bits 0000000000000000 4.9406564584124654e-324 bits 0000000000000000
+<118>sce.mxcsr X5 ftz daz set mxcsr 0x00009ff0 ftz 1 daz 1 fcw 0x037f
+<118>sce.mxcsr X6 restored mxcsr 0x00009fc0 ftz 1 daz 1 fcw 0x037f
+<118>run.end t1_mxcsr

@@ -1,0 +1,62 @@
+<118>run.begin t1_sonylib
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.rtc sceSysmoduleLoadModuleInternal 0x80000020 rc 0x00000000
+<118>sce.rtc module libSceRtc.sprx loaded
+<118>sce.rtc R1 leap 1900 0 2000 1 2023 0 2024 1 2100 0
+<118>sce.rtc R2 days 2024-02 29 2023-02 28 1900-02 28 2000-02 29 2024-04 30 2024-13 0x80b50009
+<118>sce.rtc R3 dow 0001-01-01 1 1970-01-01 4 2000-01-01 6 2024-02-29 4 9999-12-31 5
+<118>sce.rtc R4 tick 2024-02-29T12:34:56.789012 rc 0x00000000 tick 63844806896789012
+<118>sce.rtc R4 tick 1970-01-01 rc 0x00000000 tick 62135596800000000
+<118>sce.rtc R5 settick 0 rc 0x00000000 1-1-1 0:0:0.0
+<118>sce.rtc R5 settick 315537897599999999 rc 0x00000000 9999-12-31 23:59:59.999999
+<118>sce.rtc R6 valid 2023-02-29 0x80b5000a 2024-02-29 0x00000000
+<118>sce.rtc R6 valid hour24 0x80b5000b us1000000 0x80b5000e
+<118>sce.rtc R7 rfc3339 off 0 rc 0x00000000 '2024-02-29T12:34:56.78Z'
+<118>sce.rtc R7 rfc3339 off 330 rc 0x00000000 '2024-02-29T18:04:56.78+05:30'
+<118>sce.rtc R7 rfc3339 off -480 rc 0x00000000 '2024-02-29T04:34:56.78-08:00'
+<118>sce.rtc R8 rfc2822 off 0 rc 0x00000000 'Thu, 29 Feb 2024 12:34:56 +0000'
+<118>sce.rtc R8 rfc2822 off 60 rc 0x00000000 'Thu, 29 Feb 2024 13:34:56 +0100'
+<118>sce.rtc R8 rfc2822 off -570 rc 0x00000000 'Thu, 29 Feb 2024 03:04:56 -0930'
+<118>sce.rtc R9 parse '2024-02-29T12:34:56.789+05:30' rc 0x00000000 tick 63844787096789000
+<118>sce.rtc R9 parse '1970-01-01T00:00:00Z' rc 0x00000000 tick 62135596800000000
+<118>sce.rtc R9 parse '2024-13-01T00:00:00Z' rc 0x80b50009 tick 6510615555426900570
+<118>sce.rtc R10 2024-01-31 +1 month rc 0x00000000 2024-2-29
+<118>sce.rtc R10 2024-01-31 -13 months rc 0x00000000 2022-12-31
+<118>sce.rtc R10 2000-03-01 -1 day rc 0x00000000 2000-2-29
+<118>sce.rtc R11 time_t 2147483647 rc 0x00000000 2038-1-19 3:14:7
+<118>sce.rtc R11 get time_t 2024-02-29T12:34:56 rc 0x00000000 1709210096
+<118>sce.rtc R12 compare 1,2 -1 2,1 1 2,2 0
+<118>sce.libc module libSceLibcInternal.sprx loaded
+<118>sce.libc L1 snprintf third rc 71 '0.333333|3.333333e-01|0.333333|0x1.5555555555555p-2|0.33333333333333331'
+<118>sce.libc L2 snprintf rounding rc 49 '1 2 3 0.3 1.00 1.235e+04 1e-05 1.23457e+08 0.0001'
+<118>sce.libc L3 snprintf inf nan zero rc 40 'inf -INF inf nan nan -0 -0.000  0.000000'
+<118>sce.libc L4 snprintf limits rc 105 '1.7976931348623157e+308 2.2250738585072014e-308 4.9406564584124654e-324 0x1p-1074 0x1.fffffffffffffp+1023'
+<118>sce.libc L5 snprintf %.30f 0.1 rc 32 '0.100000000000000005550000000000'
+<118>sce.libc L6 snprintf ints rc 96 '-9223372036854775808|deadbeefcafebabe|010|+7| 7|-0042|42   |abc|    x|Q|%|0|18446744073709551615'
+<118>sce.libc L7 snprintf truncate n 4 rc 11 'abc'
+<118>sce.libc L8 strtod '0.1' bits 3fb999999999999a end +3
+<118>sce.libc L8 strtod '2.2250738585072011e-308' bits 0000000000000000 end +23
+<118>sce.libc L8 strtod '0x1p-1074' bits 0000000000000001 end +9
+<118>sce.libc L8 strtod '1e-400' bits 0000000000000000 end +6
+<118>sce.libc L8 strtod '1e400' bits 7ff0000000000000 end +5
+<118>sce.libc L8 strtod '  -inf' bits fff0000000000000 end +6
+<118>sce.libc L8 strtod 'nan' bits 7ff8000000000000 end +3
+<118>sce.libc L8 strtod '4.9406564584124654e-324xyz' bits 0000000000000000 end +23
+<118>sce.libc L8 strtod '1.7976931348623157e308' bits 7fefffffffffffff end +22
+<118>sce.libc L8 strtod '-0.0' bits 8000000000000000 end +4
+<118>sce.libc L8 strtod '1e' bits 3ff0000000000000 end +1
+<118>sce.libc L9 strtof 3.4028235e38 bits 7f7fffff 1e-46 bits 00000000
+<118>sce.libc L10 strtol '0777' base 0 511 end +4
+<118>sce.libc L10 strtol '-0x80' base 0 -128 end +5
+<118>sce.libc L10 strtol '9223372036854775808' base 0 9223372036854775807 end +19
+<118>sce.libc L10 strtol '  +12abc' base 0 12 end +5
+<118>sce.libc L11 qsort -2147483648,-100,-7,-1,0,1,3,5,8,17,23,42,64,99,1000,2147483647
+<118>sce.libc L12 bsearch 17 index 9
+<118>sce.libc L12 bsearch 4 index -1
+<118>sce.libc L12 bsearch -2147483648 index 0
+<118>sce.libc L13 strftime n 74 '2024-02-29 13:05:09|Thu Thursday Feb February|060 08 09 4 4|24 20 29 01 PM'
+<118>sce.libc L14 strftime n 79 'Thu Feb 29 13:05:09 2024|02/29/24|13:05:09|02/29/24|13:05:09|13:05|09 2024 24|%'
+<118>sce.libc L15 strftime too small n 0
+<118>sce.libc L16 sscanf rc 4 x -12 y 31 word 'abcdefg' z bits 3fe4000000000000
+<118>run.end t1_sonylib

@@ -149,7 +149,8 @@ class Step(unittest.TestCase):
         manifest = {"self": {"refused": {}}}
         staged = run.make_plan(dict(manifest, title={"staged": True}))
         absent = run.make_plan(dict(manifest, title={"staged": False, "reason": "x"}))
-        self.assertEqual([c[3] for c in staged.commands].count("title"), 1)
+        self.assertEqual([c[3] for c in staged.commands].count("title"),
+                         len(title_guest.EXPERIMENTS))
         self.assertEqual(staged.commands[-1][3], "title")
         self.assertNotIn("title", [c[3] for c in absent.commands])
         self.assertNotEqual(staged.digest, absent.digest)
@@ -162,12 +163,12 @@ class Step(unittest.TestCase):
                           "title-left=0"] + [f"title-log: {x}" for x in log]
                          + ["title-dt: #532 = -1 errno 78", "title-restore-rc=0", ""])
 
-    def checks(self, out, title=None):
+    def checks(self, out, title=None, experiments=(title_guest.EXPERIMENT,)):
         r = run.Run(None)
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
             r.out = d
             r.sh = lambda cmd, timeout=600: out
-            title_guest.check_title(r, title or {"staged": True}, run.rc_of, run.J)
+            title_guest.check_title(r, title or {"staged": True}, run.rc_of, run.J, experiments)
             if title is None or title.get("staged"):
                 self.assertEqual(Path(d, "runs/title/opexp.log").read_text().splitlines(),
                                  title_guest.lines(out, "log"))
@@ -183,10 +184,39 @@ class Step(unittest.TestCase):
         self.assertFalse(self.checks(self.guest(RUN16[1:])).results[1][1])
 
     def test_absent_inputs_skip_visibly_and_pass_nothing(self):
-        r = self.checks("", {"staged": False, "reason": "OP_PS4_FW is not set"})
+        r = self.checks("", {"staged": False, "reason": "OP_PS4_FW is not set"},
+                        title_guest.EXPERIMENTS)
         self.assertEqual(r.results, [])
-        self.assertEqual([x[1] for x in r.skipped], ["OP_PS4_FW is not set"] * 2)
+        self.assertEqual([x[1] for x in r.skipped],
+                         ["OP_PS4_FW is not set"] * 2 * len(title_guest.EXPERIMENTS))
         self.assertNotIn(("tests/orbis/run.py", title_guest.RUN_CHECK), r.passed)
+
+    def test_every_experiment_has_its_own_step_and_checks(self):
+        cmds = []
+        r = run.Run(None)
+        r.sh = lambda cmd, timeout=600: cmds.append(cmd) or ""
+        with contextlib.redirect_stdout(io.StringIO()):
+            title_guest.check_title(r, {"staged": True}, run.rc_of, run.J)
+        self.assertEqual(len(cmds), len(title_guest.EXPERIMENTS))
+        for cmd, name in zip(cmds, title_guest.EXPERIMENTS):
+            self.assertIn(f"printf '%s\\n' '{name}' > /data/opexp.cfg", cmd)
+            self.assertIn(f"grep -qxF '<118>run.end {name}'", cmd)
+        names = [n for n, _, _ in r.results] + [n for n, _ in r.skipped]
+        for name in title_guest.EXPERIMENTS:
+            self.assertIn(title_guest.run_check(name), names)
+            self.assertIn(title_guest.log_check(name), names)
+
+    def test_missing_console_record_is_a_skip_and_keeps_the_vm_log(self):
+        log = [x.replace("hello601", "t1_nothing") for x in RUN16]
+        r = run.Run(None)
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            r.out = d
+            r.sh = lambda cmd, timeout=600: self.guest(log)
+            title_guest.check_title(r, {"staged": True}, run.rc_of, run.J, ("t1_nothing",))
+            self.assertEqual(Path(d, "runs/title-t1_nothing/opexp.log").read_text().splitlines(),
+                             log)
+        self.assertEqual(r.results[0][:2], (title_guest.run_check("t1_nothing"), True))
+        self.assertEqual(r.skipped, [(title_guest.log_check("t1_nothing"), title_guest.MISSING)])
 
 
 class Required(unittest.TestCase):

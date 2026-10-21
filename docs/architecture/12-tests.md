@@ -85,16 +85,19 @@ phases, each step and the moment each check is judged; `check.sh` records the st
 
 The group `title` (`op-gf6.31`, `tests/orbis/title_guest.py`) turns the T1 demo into a gate check:
 the host app `eboot.bin` (`tests/experiments/host`, title `TMPS10054`), built with the kit and
-unchanged, runs `hello601` in the jail `sony` with the original 11.00 libkernel and system modules,
-as in VM run 16 (`docs/research/s98-17-eboot-blockers.md`, section 21). The step writes
-`/data/opexp.cfg` = `hello601`, starts `jexec -d /app0 sony /app0/eboot.bin`, waits at most 300 s
-for `run.end hello601` and the host's final line `ps4-abi: host: done; close the title with the PS
+unchanged, runs each experiment of `EXPERIMENTS` in `title_guest.py` (`hello601`, `t1_sonylib`,
+`t1_mxcsr`), one process each, in the jail `sony` with the original 11.00 libkernel and system modules,
+as in VM run 16 (`docs/research/s98-17-eboot-blockers.md`, section 21). `t1_sonylib` is the
+differential of Sony libraries other than libkernel (libSceRtc, libSceLibcInternal; op-gf6.2) and
+`t1_mxcsr` the floating-point control state (op-5ry.35). Each step writes
+`/data/opexp.cfg` = the experiment's name, starts `jexec -d /app0 sony /app0/eboot.bin`, waits at most 300 s
+for `run.end <name>` and the host's final line `ps4-abi: host: done; close the title with the PS
 button` in `/data/opexp.log`, checks that the app still runs (it idles waiting for the PS button, as
 on the console), then stops it. Two checks:
 
 - the app reached the done line, was still alive, was stopped and left no process, and the image's
   `/system` was restored;
-- `/data/opexp.log` equals `tests/experiments/hello601.app.expected`: every expected line, in
+- `/data/opexp.log` equals `tests/experiments/<name>.app.expected` (the console's record): every expected line, in
   order, none extra, and the done line once at the end (the current host writes it just before the
   file's final `run.end`, the build of run 16 after it; both are accepted). `{commit}` matches the stamp's commit field
   (`<ps4abi>+op<openprospero>`, each optionally `-dirty`), since it depends on the build, not on the
@@ -102,7 +105,9 @@ on the console), then stops it. Two checks:
   `ps4-abi: … asked by name`), matched by their exact form.
 
 The failure trace (every Orbis return with an errno, `ENOSYS` included, by DTrace), the app's kernel
-lines and the log go to `<out>/runs/title/` as artifacts; they are not pass conditions.
+lines and the log go to `<out>/runs/title/` (`hello601`) and `<out>/runs/title-<name>/` as artifacts;
+they are not pass conditions. An experiment whose `.app.expected` does not exist yet gets its log
+check as a SKIP (`console record missing`).
 
 **Inputs come from the environment, never from the repository** (ADR-000):
 
@@ -144,8 +149,9 @@ questions for the console. The unemups4 interpreter serves only as material for 
 ABI tests in TCG are reliable for SSE4a (`extrq`, `insertq`, `movntss`, `movntsd`) in the cases defined
 by AMD; Sony code 11.00 and 7.00 uses only such cases (S19). Tests that depend on the misaligned SSE
 mode (MXCSR.MM, bit 17), on undefined SSE4a results, or on #GP when reserved MXCSR bits are written go
-to real hardware only (BC-250, or KVM): TCG accepts MM without an error and ignores it. Sony code does not enable MM itself; the
-initial MXCSR value on the console awaits measurement.
+to real hardware only (BC-250, or KVM): TCG accepts MM without an error and ignores it. Sony code does not enable MM itself. The
+initial MXCSR of a PS4 11.00 title is 0x9fc0 (FTZ and DAZ set), MEASURED by `t1_mxcsr`; the Orbis
+personality starts its threads with it (chapter 06, `docs/research/t1-mxcsr.md`).
 
 ## What we do not do
 
