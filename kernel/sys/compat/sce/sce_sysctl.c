@@ -81,6 +81,9 @@ static const struct sce_sysctl_oid {
 	{ { CTL_MACHDEP, SCE_MACHDEP_IDPS }, 2,
 	    "machdep.idps", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "S", "Orbis console IDPS (16 bytes; retail CEX product code)" },
+	{ { CTL_KERN, SCE_KERN_RNG_PSEUDO }, 2,
+	    "kern.rng_pseudo", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "S", "Orbis pseudo-random bytes (up to 64 per read)" },
 };
 
 /*
@@ -98,6 +101,37 @@ static const struct sce_sysctl_oid {
 static const uint8_t sce_idps[SCE_MACHDEP_IDPS_SIZE] = {
 	[4] = 0x01, [5] = 0x83,
 };
+
+/*
+ * kern.rng_pseudo (op-mol.4, docs/research/m3-sysctl-sony.md). READ: every
+ * PS4 11.00 caller is an inlined sceRandomGetRandomNumber (libSceRandom
+ * 0x150, libSceSsl2 0xe8630, SceSysCore, ...): sysctlbyname with a zeroed
+ * 64-byte buffer, oldlen 64, no new value; it ignores the returned length,
+ * copies the first 1..64 bytes out as seed material, and maps any failure to
+ * 0x817c00ff. Fresh arc4random bytes on every read, as kern.arandom
+ * (sysctl_kern_arnd): a short buffer gets that many bytes and no ENOMEM; a
+ * size query reports 64 (ASSUMED; console behavior beyond 64-byte reads is
+ * not measured).
+ */
+static int
+sce_sysctl_rng_pseudo(struct orbis_sysctl_args *uap)
+{
+	uint8_t buf[SCE_KERN_RNG_PSEUDO_SIZE];
+	size_t len;
+	int error;
+
+	len = 0;
+	if (uap->old != NULL && uap->oldlenp != NULL) {
+		error = copyin(uap->oldlenp, &len, sizeof(len));
+		if (error != 0)
+			return (error);
+	}
+	len = uap->old != NULL ? MIN(len, sizeof(buf)) : sizeof(buf);
+	arc4random_buf(buf, sizeof(buf));
+	error = sce_sysctl_out(uap, buf, len);
+	explicit_bzero(buf, sizeof(buf));
+	return (error);
+}
 
 static const struct sce_sysctl_oid *
 sce_sysctl_find(const int *mib, u_int len)
@@ -326,6 +360,9 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 		val = SCE_SDK_VERSION;
 		return (sce_sysctl_out(uap, &val, sizeof(val)));
 	}
+	if (uap->namelen == 2 && name[0] == CTL_KERN &&
+	    name[1] == SCE_KERN_RNG_PSEUDO)
+		return (sce_sysctl_rng_pseudo(uap));
 	if (uap->namelen == 2 && name[0] == CTL_MACHDEP &&
 	    name[1] == SCE_MACHDEP_IDPS) {
 		if (sce_sysctl_title(td)) {

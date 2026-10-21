@@ -120,6 +120,47 @@ static int next_oid(int op, const int *cursor, int count, const int *want, int w
     return value(meta, count + 2, (const unsigned char *)want, want_count * 4);
 }
 
+/* kern.rng_pseudo (op-mol.4): READ 11.00 callers read 64 bytes by name.
+ * Fresh bytes per read; short buffers get that many bytes without ENOMEM. */
+static int rng_pseudo(void)
+{
+    static const unsigned char fmt[6] = {0x05, 0x00, 0x04, 0x80, 'S', 0};
+    unsigned char a[80], b[80];
+    int oid[24], meta[4] = {0, 1, 0, 0}, f, ok = 1, differ = 0;
+    u64 len = sizeof(oid);
+    i64 rc = byname("kern.rng_pseudo", oid, &len, 0, &f);
+    ok &= !f && rc == 0 && len == 8 && oid[0] == 1 && oid[1] == 0x53434503;
+    if (!ok) return 0;
+    meta[2] = oid[0]; meta[3] = oid[1];
+    ok &= value(meta, 4, (const unsigned char *)"kern.rng_pseudo", 16);
+    meta[1] = 4;
+    ok &= value(meta, 4, fmt, sizeof(fmt));
+    meta[2] = 1; meta[3] = 0x53434502;
+    ok &= next_oid(2, meta + 2, 2, oid, 2) && next_oid(7, meta + 2, 2, oid, 2);
+    len = 0;
+    rc = read_mib(oid, 2, 0, &len, &f);
+    ok &= !f && rc == 0 && len == 64;
+    for (u64 i = 0; i < sizeof(a); i++) a[i] = b[i] = 0xa5;
+    len = 64;
+    rc = read_mib(oid, 2, a, &len, &f);
+    ok &= !f && rc == 0 && len == 64 && a[64] == 0xa5;
+    len = 80;
+    rc = read_mib(oid, 2, b, &len, &f);
+    ok &= !f && rc == 0 && len == 64 && b[64] == 0xa5;
+    for (int i = 0; i < 64; i++) differ |= a[i] != b[i];
+    ok &= differ;
+    for (u64 size = 1; size < 64; size += 39) {
+        for (u64 i = 0; i < sizeof(a); i++) a[i] = 0xa5;
+        len = size;
+        rc = read_mib(oid, 2, a, &len, &f);
+        ok &= !f && rc == 0 && len == size && a[size] == 0xa5;
+    }
+    len = 64;
+    rc = read_mib(oid, 2, (void *)1, &len, &f);
+    ok &= f && rc == EFAULT;
+    return ok;
+}
+
 int main(long *ap)
 {
     const char **argv = (const char **)(ap + 1);
@@ -182,6 +223,7 @@ int main(long *ap)
     len = 0;
     rc = byname("kern.sdk_version", 0, &len, 0, &f);
     check(!f && rc == 0 && len == 8, "name2oid size query");
+    check(rng_pseudo(), "kern.rng_pseudo name2oid, name/oidfmt/next, 64-byte reads differ");
     const char *unknown[] = {"kern.proc.ptc", "vm.ps4dev.trcmem_total", "vm.ps4dev.trcmem_avail"};
     for (int i = 0; i < 3; i++) {
         len = sizeof(oid);

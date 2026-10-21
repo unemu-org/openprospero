@@ -32,6 +32,59 @@ this change does not invent them. No other startup `trcmem_*` names were found
 in the repository research. Direct `__sysctlbyname` is outside this adapter;
 libkernel's documented path uses 202 name2oid followed by a numeric 202 read.
 
+## `kern.rng_pseudo` (op-mol.4)
+
+The first SceSysCore run (`docs/research/s24-syscore-blockers.md`, blocker 1)
+stops when `libSceSsl2`'s module start resolves `kern.rng_pseudo` by name
+(202 `{0,3}`) and gets `ENOENT`; the preload then fails and Sysmodule aborts.
+
+Evidence (READ, PS4 11.00 firmware; orbdata `kernel.calls.found` records the
+string argument of the `sysctlbyname` call for libSceRandom and five images):
+
+- libSceRandom 0x150 (export `PI7jIZj4pcE`, `sceRandomGetRandomNumber`) and
+  identical inlined copies in libSceSsl2 0xe8630, libSceJitBridge 0x90a0,
+  libScePlayReady2 0x506a0, libSceAbstractTwitter 0x12940, libSceNpWebApi2
+  0x19cc0 and libmono-btls-shared 0xf6cf0 (function addresses from orbdata),
+  and in SceSysCore, SceShellCore, ScePlayReady2.self, coredump,
+  GnmCompositor, gpudump and NPXS21001 (`len = 64` store at SceSysCore
+  0x8c163, SceShellCore 0xd16683). Every copy: if the compiled SDK version
+  (`WB66evu8bsU`; orbdata `measured/ps4/libSceRandom/gates.json`, threshold
+  0x08000000) is at least 0x08000000,
+  reject a NULL buffer or a request over 64 bytes (`0x817c0016`), zero a
+  64-byte stack buffer, call `sysctlbyname("kern.rng_pseudo", buf, &len, NULL, 0)`
+  with `len = 64`, map any nonzero return to `0x817c00ff`, otherwise copy the
+  first 1..64 bytes to the caller. The returned length is not checked. Older
+  SDKs use `/dev/rng` ioctl `0x40445302` (68 bytes, 64 of them random).
+- libSceSsl2 0x34300 asks for 4 and then 40 bytes (DRBG seed material, stored
+  at 0x15b700); 0x34420 asks for 40 bytes on reseed. A failure returns
+  `0x8095407b`, which fails the module start.
+- No caller writes the name.
+
+Implementation: an adapter-private leaf `{1,0x53434503}` (not a Sony MIB
+number) in the same table as the other Sony leaves, so name2oid, `{0,1}`,
+`{0,2}`/`{0,7}`, `{0,4}` (`CTLTYPE_OPAQUE` / `S`) and `{0,5}` are consistent;
+Orbis 202 only. Each read draws fresh `arc4random_buf` bytes, the generator
+behind FreeBSD's `kern.arandom`, capped at 64 bytes: `MIN(oldlen, 64)` bytes
+are copied, with no `ENOMEM` for a short buffer (as `sysctl_kern_arnd`); a size
+query reports 64. Writes reach FreeBSD like the other private leaves and fail
+there (no native node). The S24 workaround (answering with the MIB of
+`kern.arandom`) is not used: it would give a 256-byte cap and native metadata
+under another name.
+
+**MEASURED**: none on a console. **READ**: name, 64-byte read, read-only use,
+error handling. **ASSUMED**: the 64-byte cap for larger buffers, short-read
+and size-query behavior, the write error and the numeric MIB. Console
+questions: (1) the Sony MIB number and oidfmt of `kern.rng_pseudo`; (2) the
+result of a read with `oldlen` above 64 and below 64 (`ENOMEM` or a short
+copy); (3) the size query value; (4) whether a write fails and with which
+errno.
+
+Tests: `tests/orbis/test_sysctl_sony.py` (name2oid, metadata round trip,
+iteration, 64-byte reads that differ, larger/short buffers, size query,
+faults, writes delegated) and the guest check in
+`tests/orbis/images/sysctl_sony.c` (name2oid, name/oidfmt/next, size query,
+two 64-byte reads differ, 1- and 40-byte reads, fault).
+
 ## OID metadata (independent review P2)
 
 At `dff37df`, numeric reads were translated but metadata still used the host

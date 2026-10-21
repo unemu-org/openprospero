@@ -115,7 +115,9 @@ code.
   blob per process, zeroed at `exec` (the field values are an assumption; op-gf6.5 will fill them),
   read for a visible Sony process (`p_cansee`, otherwise `ESRCH`); `{1,14,41}` gives 4 B of zeros
   (measured); `kern.sdk_version` gives `0x11008001`; `kern.proc.ptc` and `vm.ps4dev.trcmem_*` give
-  `ENOENT` with an entry in the log, because their values are not measured. The metadata of these
+  `ENOENT` with an entry in the log, because their values are not measured; `kern.rng_pseudo`
+(op-mol.4; READ: every 11.00 `sceRandomGetRandomNumber` copy, including libSceSsl2's start,
+reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The metadata of these
   OIDs (`{0,1}`, `{0,2}`, `{0,4}`, description) is consistent with the adapter. Writes through 202
   do not touch the blob. Writes through 202 reach FreeBSD's sysctl, which a jailed Sony process may
   use only for `CTLFLAG_PRISON` and `CTLFLAG_ANYBODY` OIDs (op-gf6.24; op-s98.11 closed).

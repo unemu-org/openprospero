@@ -60,6 +60,14 @@ static struct sce_proc self_state, other_state;
 static struct proc self_proc, other_proc, native_proc;
 static int proc_locked, sce_locked, visibility, native_calls, logs;
 static int next_error, next_calls;
+static unsigned char rng_counter;
+static size_t rng_bytes;
+/* Distinct bytes on every call stand in for arc4random. */
+static void arc4random_buf(void *buf, size_t n) {
+ for (size_t i=0; i<n; i++) ((unsigned char *)buf)[i]=++rng_counter;
+ rng_bytes+=n;
+}
+static void explicit_bzero(void *buf, size_t n) { memset(buf,0,n); }
 static int copyin(const void *src, void *dst, size_t n) {
  if ((uintptr_t)src < 4096) return EFAULT;
  memcpy(dst,src,n); return 0;
@@ -125,6 +133,7 @@ void reset(void) {
  other_proc=(struct proc){sce_exec_sysvec,0,&other_state};
  native_proc=(struct proc){NULL,0,NULL};
  proc_locked=sce_locked=visibility=native_calls=logs=next_error=next_calls=signals=0;
+ rng_counter=0; rng_bytes=0;
 }
 void policy(int err, int dying, int absent) {
  visibility=err; other_proc.p_flag=dying; if (absent) other_proc.state=NULL;
@@ -141,6 +150,7 @@ int signalled(void) { return signals; }
 int logged(void) { return logs; }
 void next_policy(int error) { next_error=error; }
 int walked(void) { return next_calls; }
+size_t rng_drawn(void) { return rng_bytes; }
 """
 
 
@@ -199,6 +209,35 @@ class SonySysctl(unittest.TestCase):
                 self.assertEqual(self.invoke(mib, length=False)[0], errno.ENOMEM)
                 self.assertEqual(self.invoke(mib, old=False, length=False)[0], 0)
 
+    def test_rng_pseudo_reads(self):
+        # READ: 11.00 callers pass a 64-byte buffer and oldlen 64 (op-mol.4).
+        rng = [1, 0x53434503]
+        self.assertEqual(self.invoke([0, 3], new=b'kern.rng_pseudo',
+                                     data=bytes.fromhex('0100000003454353'))[0], 0)
+        reads = []
+        for _ in range(2):
+            rc, n, buf = self.invoke(rng, size=64)
+            self.assertEqual((rc, n, buf[64]), (0, 64, 0xa5))
+            reads.append(buf[:64])
+        self.assertNotEqual(reads[0], reads[1])
+        # Larger buffers get 64 bytes; a size query reports 64.
+        rc, n, buf = self.invoke(rng, size=80)
+        self.assertEqual((rc, n, buf[64]), (0, 64, 0xa5))
+        self.assertEqual(self.invoke(rng, old=False)[:2], (0, 64))
+        self.assertEqual(self.invoke(rng, old=False, length=False)[0], 0)
+        # Short buffers: that many fresh bytes and no ENOMEM, as kern.arandom.
+        for size in (0, 1, 4, 40, 63):
+            rc, n, buf = self.invoke(rng, size=size)
+            self.assertEqual((rc, n, buf[size]), (0, size, 0xa5))
+        self.assertEqual(self.invoke(rng, length=False)[:1], (0,))
+        for kwargs in ({'old': 1}, {'oldlenp': C.cast(1, C.POINTER(C.c_size_t))}):
+            name, buf, n = (C.c_int * 2)(*rng), C.create_string_buffer(80), C.c_size_t(64)
+            ap = Args(name, 2, C.addressof(buf), C.pointer(n), None, 0)
+            for key, value in kwargs.items(): setattr(ap, key, value)
+            self.assertEqual(self.lib.call(C.byref(ap)), errno.EFAULT)
+        self.assertGreater(self.lib.rng_drawn(), 0)
+        self.assertEqual(self.lib.delegated(), 0)
+
     def test_title_idps_read_is_sigsys(self):
         # MEASURED (m3_authinfo.app.expected A4): name2oid works, a title's read dies by SIGSYS.
         self.lib.set_title(1)
@@ -233,7 +272,8 @@ class SonySysctl(unittest.TestCase):
         for name, data in ((b'kern.proc.appinfo', bytes.fromhex('010000000e00000023000000')),
                            (b'kern.proc.41', bytes.fromhex('010000000e00000029000000')),
                            (b'kern.sdk_version', bytes.fromhex('0100000001454353')),
-                           (b'machdep.idps', bytes.fromhex('0700000002454353'))):
+                           (b'machdep.idps', bytes.fromhex('0700000002454353')),
+                           (b'kern.rng_pseudo', bytes.fromhex('0100000003454353'))):
             for suffix in (b'', b'\0', b'.', b'.\0'):
                 self.assertEqual(self.invoke([0, 3], new=name+suffix, data=data)[:2], (0, len(data)))
             self.assertEqual(self.invoke([0, 3], new=name, old=False)[:2], (0, len(data)))
@@ -267,7 +307,9 @@ class SonySysctl(unittest.TestCase):
                 (b'kern.sdk_version', [1, 0x53434501], 2, b'I', 4,
                  b'Orbis personality firmware SDK version (4 bytes)'),
                 (b'machdep.idps', [7, 0x53434502], 5, b'S', 16,
-                 b'Orbis console IDPS (16 bytes; retail CEX product code)')):
+                 b'Orbis console IDPS (16 bytes; retail CEX product code)'),
+                (b'kern.rng_pseudo', [1, 0x53434503], 5, b'S', 64,
+                 b'Orbis pseudo-random bytes (up to 64 per read)')):
             with self.subTest(name=name):
                 rc, n, buf = self.invoke([0, 3], new=name)
                 self.assertEqual(rc, 0)
@@ -294,13 +336,14 @@ class SonySysctl(unittest.TestCase):
     def test_metadata_shapes_and_passthrough(self):
         for op in (1, 4, 5, 6):
             for mib in ([1, 14, 35, 10, 0], [1, 14, 41, 10], [1, 0x53434501, 0],
-                        [7, 0x53434502, 0]):
+                        [7, 0x53434502, 0], [1, 0x53434503, 0]):
                 self.assertEqual(self.invoke([0, op]+mib)[0], errno.EINVAL)
             for mib in ([], [1], [1, 14], [1, 14, 36], [6, 7]):
                 self.assertEqual(self.invoke([0, op]+mib)[0], 1234)
 
     def test_next_merges_native_tree_and_sony_leaves(self):
-        leaves = [[1, 14, n] for n in (34, 35, 36, 41, 42)] + [[1, 20], [1, 0x53434501], [6, 7],
+        leaves = [[1, 14, n] for n in (34, 35, 36, 41, 42)] + [[1, 20], [1, 0x53434501],
+                                                              [1, 0x53434503], [6, 7],
                                                               [7, 0x53434502]]
         for op in (2, 7):
             expected = ([[1], [1, 14]] if op == 7 else []) + leaves
@@ -318,6 +361,8 @@ class SonySysctl(unittest.TestCase):
             self.lib.next_policy(errno.ENOENT)
             self.assertEqual(self.invoke([0, op, 1, 20], data=bytes.fromhex('0100000001454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 1, 0x53434501],
+                                         data=bytes.fromhex('0100000003454353'))[0], 0)
+            self.assertEqual(self.invoke([0, op, 1, 0x53434503],
                                          data=bytes.fromhex('0700000002454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 7, 0x53434502])[0], errno.ENOENT)
             self.lib.next_policy(errno.EACCES)
@@ -339,7 +384,8 @@ class SonySysctl(unittest.TestCase):
                 self.assertEqual(self.invoke(mib, new=new, newlen=newlen)[0], 1234)
 
     def test_writes_remain_delegated(self):
-        for mib in ([1, 14, 35, 10], [1, 14, 41], [1, 0x53434501], [6, 7], [7, 0x53434502]):
+        for mib in ([1, 14, 35, 10], [1, 14, 41], [1, 0x53434501], [6, 7], [7, 0x53434502],
+                    [1, 0x53434503]):
             self.assertEqual(self.invoke(mib, new=b'1234')[0], 1234)
         for mib in ([1, 14, 35, 10], [1, 14, 41], [1, 0x53434501]):
             self.assertEqual(self.invoke(mib, new=b'', newlen=0)[0], 1234)
