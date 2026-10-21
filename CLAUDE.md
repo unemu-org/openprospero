@@ -97,13 +97,18 @@ never go there. Before adding one, check `bd memories <keyword>` and update inst
 - Epic `op-5ry`: architecture spikes. `F1`–`F4` are foundations (type `task`, label `fundament`).
   `S01`–`S18` are spikes (type `spike`, label `spike`). Titles start with the spike key, e.g.
   `S04: …`.
-- Epics `op-bmr` (M0), `op-5xv` (M1), `op-s98` (M2) and `op-gf6` (M3) hold milestone tasks. Each
-  milestone epic is blocked by the previous one, so its tasks become ready only after the gate.
-- Epic `op-49p` holds environment work taken out of the M0 gate (owner decision 2026-10-18): booting
-  bare-metal on the AMD BC-250 board (owner decision 2026-10-21, replaces KVM on the Legion), the CI
-  runner on it, the pinned QEMU CPU model and upstream submissions. It gates no milestone.
-- Epic `op-3yj` holds the GPU runtime port from unemups4 (preparation for M5). It runs on the host,
-  does not depend on an Orbis process, and is not part of any milestone gate.
+- Work is organised by **target epics** that end in a demo (owner decision 2026-10-21): `op-4h1` T1
+  host app starts like a title (no services), `op-mol` T2 original Sony services boot, `op-hdt` T3
+  title talks to the services, `op-gjz` T4 game loop without graphics, `op-xe1` T5 graphics (M5;
+  holds `op-3yj`, the GPU runtime port from unemups4), `op-q8o` T6 commercial game to the title
+  screen, `op-3p0` T7 Prospero. Each target is blocked by the previous one (T7 by T1); its
+  description says when it is done. A new task goes under the target it brings closer.
+- Hardware track: `op-49p` H1 OpenProspero on the BC-250 board (bare metal, CI; replaces KVM on the
+  Legion), `op-8ii` H2 the BC-250's GPU role. Cross-cutting: `op-ddb` upstream submissions,
+  `op-c1b` quality, hardening and accepted gaps (jail escapes are P4 there). None of these gate a
+  target.
+- The old milestone epics `op-bmr` (M0), `op-5xv` (M1), `op-s98` (M2) and `op-gf6` (M3) are closed;
+  task ids keep their old prefixes.
 - A spike's or foundation's description holds the full content: question, foundations, what is
   known, hypothesis, method, time box, result, done-when, what happens if the hypothesis fails,
   what it feeds.
