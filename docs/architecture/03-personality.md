@@ -188,4 +188,9 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
   ABI (Linux) fails with `ENOEXEC` before anything changes, because that ABI frees its own
   `p_emuldata` after the exec. Readers outside the process trust the field only for the Sony
   sysvec (`sce_proc_hold`).
+- **appinfo write (2026-10-22, op-mol.16, `docs/research/t2-appinfo-write.md`):** `kern.proc.appinfo.<pid>`
+  accepts a write of exactly 0x48 bytes from a process with a system profile, to itself or another
+  visible Orbis process; a title gets `EPERM`, also for its own pid (ASSUMED: in orbdata only
+  SceSysCore imports `sceKernelSetAppInfo`; console question open). SysCore's spawn children
+  inherit the system profile through fork (ADR-013).
 
