@@ -85,9 +85,16 @@ sendmail_enable="NONE"
 cron_enable="NO"
 jail_enable="YES"
 jail_list="sony"
+devfs_load_rulesets="YES"
 EOT
 # The jail every Sony process runs in (op-gf6.24): rc.d/jail creates it at boot from this file.
 add etc/jail.conf 0644 < "$REPO/tools/build/jail.conf"
+# Load the named include after /etc/defaults/devfs.rules, before rc.d/jail mounts devfs.
+add etc/devfs.rules 0644 < "$REPO/config/devfs.orbis.rules"
+# Separate root mountpoint. Both directories must precede their contents in METALOG.
+mkdir -p "$STAGE/jails/sony"
+echo './jails type=dir uname=root gname=wheel mode=0755' >> "$STAGE/METALOG"
+echo './jails/sony type=dir uname=root gname=wheel mode=0755' >> "$STAGE/METALOG"
 # orbis.ko loads at boot, so /root/orbis binaries run without kldload. systrace_orbis and sdt
 # (DTrace only) stay manual: kldload systrace_orbis sdt.
 add boot/loader.conf 0644 <<'EOT'

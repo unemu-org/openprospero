@@ -16,7 +16,7 @@
  * The probe code follows the abandoned MAC attempt (op-gf6.23, branch m3/mac-priv), minus the
  * probes a jail does not deny (root in a jail keeps file, rlimit and credential privileges;
  * running as a title uid is op-gf6.25), plus the jail's own: visibility of prison0 processes and
- * the host's device nodes that step 1 still shows (path "/").
+ * the host's device nodes that step 1b hides with a separate devfs (op-gf6.27).
  */
 #include "sce_test.h"
 
@@ -34,7 +34,7 @@
 #define NR_CPUSET_GETAFFINITY 487
 #define NR_CPUSET_SETAFFINITY 488
 
-#define O_RDWR 2
+#define O_RDONLY 0
 #define I386_SET_IOPERM 4
 #define RTP_SET 1
 #define RTP_PRIO_REALTIME 2
@@ -182,12 +182,14 @@ static i64 probe_rtprio(void)
     return probe_err(r, f);
 }
 
-/* 5: open a device node read-write and close it. /dev/io: PRIV_IO (iodev.c); /dev/mem for
- * writing: PRIV_KMEM_WRITE (memdev.c). Both nodes are the host's in step 1 (path "/"). */
-static i64 probe_open_rw(const char *path)
+/* 5: open read-only and close without reading. Hidden nodes must give ENOENT, not a
+ * privilege denial: jailed root has PRIV_KMEM_READ, and securelevel only blocks disk/memory
+ * writes. The native twin proves each tested node exists and opens in prison0. vtbd0 is the
+ * virtio-blk root disk of tools/qemu/run.sh; gpt/rootfs also checks its GEOM label alias. */
+static i64 probe_open_ro(const char *path)
 {
     int f, g;
-    i64 r = sc6(NR_OPEN, (i64)path, O_RDWR, 0, 0, 0, 0, &f);
+    i64 r = sc6(NR_OPEN, (i64)path, O_RDONLY, 0, 0, 0, 0, &f);
     if (!f)
         sc6(NR_CLOSE, r, 0, 0, 0, 0, 0, &g);
     return probe_err(r, f);
@@ -343,8 +345,11 @@ int main(long *ap)
     probe_out("proc-visibility", probe_visibility(host));
     probe_out("sysarch-ioperm", probe_ioperm());
     probe_out("rtprio-realtime", probe_rtprio());
-    probe_out("open-dev-io", probe_open_rw("/dev/io"));
-    probe_out("open-dev-mem", probe_open_rw("/dev/mem"));
+    probe_out("open-dev-io", probe_open_ro("/dev/io"));
+    probe_out("open-dev-mem", probe_open_ro("/dev/mem"));
+    probe_out("open-dev-kmem", probe_open_ro("/dev/kmem"));
+    probe_out("open-dev-disk", probe_open_ro("/dev/vtbd0"));
+    probe_out("open-dev-rootfs", probe_open_ro("/dev/gpt/rootfs"));
     probe_out("cpuset-irq", probe_cpuset_irq());
     probe_out("cpuset-base", probe_cpuset_base());
     probe_out("sched-init", probe_sched_init());

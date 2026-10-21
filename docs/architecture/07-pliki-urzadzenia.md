@@ -29,11 +29,18 @@ tłumaczenia ścieżek w kernelu: drzewo buduje się z mechanizmów FreeBSD.
   (`tools/build/jail.conf`, `rc.d/jail`); Sony images start with `jexec sony`. The jail is what
   limits the privileges of the root they run as (no hostname, routing, raw sockets, reserved ports,
   mounts, mlock, time, nested jails, vnet or SysV IPC; securelevel 3; only its own processes
-  visible). State of step 1: `path = "/"`, so the jail still shares the host's file tree and `/dev`
-  (no devfs ruleset yet); root in the jail can read and write host files and read `/dev/mem` and
-  raw disks. Next steps: op-gf6.20 (the supervisor's own tree with nullfs, `/system` read-only, devfs
-  with a ruleset, and the `/common`, `/common_temp`, `/priv/home`, `/sqlite`, `/system_data` views
-  above) and op-gf6.25 (a title uid instead of root).
+  visible). **Step 1b (op-gf6.27)** gives it a distinct root: a read-write nullfs view of `/` at
+  `/jails/sony`, with `mount.devfs` and ruleset 100. `mkimage.sh` installs
+  `config/devfs.orbis.rules` as `/etc/devfs.rules` and loads the rules at boot. The rules copy
+  FreeBSD's `devfsrules_jail` (4) baseline, then add only `dmem[0-2]` for Sony direct memory and
+  its existing ioctl/mmap tests. The baseline is flattened because the default devfs include depth of 1 would
+  silently skip the nested hide rule if ruleset 100 included ruleset 4 directly. Memory (`mem`,
+  `kmem`), I/O ports (`io`), raw disks, partitions and GEOM aliases stay hidden; the host's `/dev` is a separate mount. Read-only open probes require `ENOENT` in
+  Sony and successful opens natively, because securelevel 3 alone does not protect memory/disk
+  reads. Tests also check every VM disk and the absence of another route through `/jails/sony/dev`.
+  Host file contents remain shared and writable. Next steps: op-gf6.20 (the supervisor's full
+  tree with `/system` read-only and the `/common`, `/common_temp`, `/priv/home`, `/sqlite`,
+  `/system_data` views above, retaining filtered devfs) and op-gf6.25 (a title uid instead of root).
 - **Brak katalogu roboczego procesu** to semantyka konsoli (orbis-compat). Personality nie musi go
   usuwać; to zachowanie wynika z tego, jak init Sony uruchamia procesy. Mierzymy, zanim cokolwiek
   wymusimy.
@@ -55,8 +62,8 @@ tłumaczenia ścieżek w kernelu: drzewo buduje się z mechanizmów FreeBSD.
 |---|---|
 | Układ jaila i punkty montowania | `runtime/supervisor/layout.toml` |
 | `cdev` urządzeń Sony (dmem, gc, VideoOut, …) | `sys/compat/orbis/dev/*` |
-| Reguły devfs dla jaila | `runtime/supervisor/devfs.rules` |
-| Jail step 1 (op-gf6.24): parameters | `tools/build/jail.conf` (installed as `/etc/jail.conf`) |
+| Jail devfs rules (step 1b, op-gf6.27) | `config/devfs.orbis.rules` (installed as `/etc/devfs.rules`) |
+| Jail steps 1/1b (op-gf6.24, op-gf6.27): parameters and mounts | `tools/build/jail.conf` (installed as `/etc/jail.conf`) |
 
 ## Interfejsy
 

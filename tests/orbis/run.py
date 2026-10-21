@@ -89,15 +89,18 @@ J = f'jexec -d "$PWD" {JAIL}'
 # contracts/orbis/syscalls.toml, ENOSYS before; the errno of the native root process in prison0).
 # The socket, cpuset and sched probes start checking the jail by themselves when op-gf6.21 makes
 # their calls live. Reasons: docs/research/m3-sony-jail.md, section 5.
-EPERM, ESRCH, EACCES, ENOSYS = 1, 3, 13, 78
+EPERM, ENOENT, ESRCH, EACCES, ENOSYS = 1, 2, 3, 13, 78
 JAIL_PROBES = {
     "sysctl-hostname": ((202,), EPERM, 0),   # CTLFLAG_PRISON, allow.set_hostname = false
     "sysctl-write": ((202,), EPERM, 0),      # PRIV_SYSCTL_WRITE: never in a jail (op-s98.11)
     "proc-visibility": ((202,), ESRCH, 0),   # kern.proc.pid of a prison0 pid: p_cansee
     "sysarch-ioperm": ((165,), EPERM, 0),    # 165 adapter; PRIV_IO
     "rtprio-realtime": ((466,), EPERM, 0),   # PRIV_SCHED_RTPRIO
-    "open-dev-io": ((5,), EPERM, 0),         # PRIV_IO
-    "open-dev-mem": ((5,), EPERM, 0),        # PRIV_KMEM_WRITE
+    "open-dev-io": ((5,), ENOENT, 0),        # separate devfs: hidden, even for root
+    "open-dev-mem": ((5,), ENOENT, 0),       # read-only: securelevel cannot protect this
+    "open-dev-kmem": ((5,), ENOENT, 0),
+    "open-dev-disk": ((5,), ENOENT, 0),      # QEMU's virtio-blk root disk, vtbd0
+    "open-dev-rootfs": ((5,), ENOENT, 0),    # the same disk through its GEOM label
     "cpuset-irq": ((488,), EPERM, 0),        # PRIV_SCHED_CPUSET_INTR
     "cpuset-base": ((488,), EPERM, 0),       # own cpuset: set 1 natively, the jail's root set
     "sched-init": ((329,), EPERM, 0),        # PRIV_SCHED_SETPOLICY
@@ -123,7 +126,8 @@ def probe_results(out):
 
 
 # The parameters run.py checks on the running jail (jls -n prints booleans as name or noname).
-JAIL_PARAMS = ("path=/", "persist", "securelevel=3", "children.max=0", "enforce_statfs=2",
+JAIL_PARAMS = ("path=/jails/sony", "devfs_ruleset=100", "persist", "securelevel=3",
+               "children.max=0", "enforce_statfs=2",
                "vnet=inherit", "allow.noset_hostname", "allow.noreserved_ports",
                "allow.noraw_sockets", "allow.norouting", "allow.nomount", "allow.nomlock",
                "allow.nosocket_af", "sysvmsg=disable", "sysvsem=disable", "sysvshm=disable")
@@ -653,6 +657,25 @@ def guest_checks(r, manifest):
         r.check("op-gf6.24: the Sony jail runs with the parameters of tools/build/jail.conf",
                 rc_of(o).get("jls-rc") == 0 and set(JAIL_PARAMS) <= got, o)
 
+        # Step 1b: verify actual mounts as well as jail parameters. nullfs must not give a
+        # second route to the host devfs through the jail's own mountpoint in the shared tree.
+        o = r.sh("mount -p")
+        mounts = {tuple(l.split()[:3]) for l in o.splitlines() if len(l.split()) == 6}
+        r.check("op-gf6.27: the Sony root is nullfs with a separate devfs; host /dev stays mounted",
+                {("/", "/jails/sony", "nullfs"), ("devfs", "/jails/sony/dev", "devfs"),
+                 ("devfs", "/dev", "devfs")} <= mounts, o)
+        o = r.sh(f"{J} sh -c 'for p in /dev/mem /dev/kmem /dev/io /dev/vtbd0 /dev/gpt/rootfs"
+                 " /jails/sony/dev/mem /jails/sony/dev/kmem /jails/sony/dev/io"
+                 " /jails/sony/dev/vtbd0 /jails/sony/dev/gpt/rootfs; do"
+                 " test ! -e \"$p\" || exit 1; done;"
+                 " for p in null zero random urandom dmem0 dmem1 dmem2; do"
+                 " test -c /dev/$p || exit 1; done'; echo devfs-rc=$?;"
+                 " disks=$(sysctl -n kern.disks) && test -n \"$disks\" &&"
+                 f" {J} sh -c 'for d; do test ! -e /dev/$d || exit 1; done' sh $disks;"
+                 " echo disks-hidden-rc=$?")
+        r.check("op-gf6.27: devfs hides host memory, I/O and every VM disk, keeps basic I/O and dmem",
+                rc_of(o).get("devfs-rc") == 0 and rc_of(o).get("disks-hidden-rc") == 0, o)
+
         o = r.sh(DTRACE, 300)
         r.check("dtrace starts", rc_of(o).get("dtrace-waited", 120) < 120, o)
 
@@ -974,8 +997,14 @@ def guest_checks(r, manifest):
 
     if r.group("dynlib"):
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
-        r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
-             " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")
+        # Mount in the jail's view: nullfs does not mirror mounts made on host /tmp/nx.
+        # The native runner owns the fixture; Sony retains allow.mount=false.
+        o = r.sh("mkdir -p /jails/sony/tmp/nx &&"
+                 " mount -t tmpfs -o noexec tmpfs /jails/sony/tmp/nx &&"
+                 " cp /root/orbis/dynlib/testmod.prx /jails/sony/tmp/nx/ &&"
+                 " rm -f /tmp/fifo.prx && mkfifo /tmp/fifo.prx; echo dynlib-fixtures-rc=$?")
+        r.check("dynlib hardening: FIFO and jail-visible noexec fixture created",
+                rc_of(o).get("dynlib-fixtures-rc") == 0, o)
         o = r.sh(f"cd /root/orbis/dynlib && M2_ENTRY=ok {J} ./dynlib_test m2 self;"
                  " echo rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("S04 dynlib_test: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
@@ -1249,6 +1278,13 @@ def guest_checks(r, manifest):
                 v.get("reload-rc") == 0 and v.get("reload-syscalls-rc") == 0, o)
         r.check("systrace_orbis and sdt are loaded again (module state restored)",
                 v.get("dtrace-reload-rc") == 0, o)
+
+    if r.group("dynlib"):
+        # Last guest step, inside the planned traversal: remove the runner's extra mount
+        # before rc.d/jail unmounts the jail root at shutdown.
+        o = r.sh("umount /jails/sony/tmp/nx; echo noexec-unmount-rc=$?")
+        r.check("dynlib hardening: jail noexec fixture unmounted",
+                rc_of(o).get("noexec-unmount-rc") == 0, o)
 
 
 

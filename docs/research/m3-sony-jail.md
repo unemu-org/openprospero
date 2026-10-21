@@ -1,7 +1,8 @@
-# M3: Sony processes only in a jail, step 1 (`op-gf6.24`)
+# M3: Sony processes only in a jail, steps 1 and 1b (`op-gf6.24`, `op-gf6.27`)
 
-State: implemented on branch `m3/sony-jail`. Labels: **MEASURED** (seen in a run), **READ** (read in
-source), **ASSUMED**. Sources: FreeBSD `03d26200a599` (stable/15 pin, read only), OpenProspero
+State: step 1 implemented on branch `m3/sony-jail`; step 1b implemented on `m3/jail-devfs`
+(runtime validation of step 1b is recorded separately below). Labels: **MEASURED** (seen in a run),
+**READ** (read in source), **ASSUMED**. Sources: FreeBSD `03d26200a599` (stable/15 pin, read only), OpenProspero
 `main` at `b94ff7a`.
 
 ## 1. Decision and scope
@@ -16,12 +17,15 @@ FreeBSD already has (ADR-010) and was already the planned sandbox (chapter 07).
 
 Steps:
 
-1. **This task.** The kernel refuses to exec a Sony image in prison0. The test runner and the VM
-   image start Sony images in the jail `sony`, created by `jail(8)` from `/etc/jail.conf`, with
-   `path = "/"`.
-2. `op-gf6.20`: the jail gets its own tree (nullfs, `/system` read-only) and its own devfs with a
-   ruleset; `opsupervisor` creates it.
-3. `op-gf6.25`: Sony processes run as a title uid instead of root, after a console measurement.
+1. **Step 1 (`op-gf6.24`).** The kernel refuses to exec a Sony image in prison0. The test runner
+   and the VM image start Sony images in the jail `sony`, created by `jail(8)` from
+   `/etc/jail.conf`. Initially it used `path = "/"`.
+2. **Step 1b (`op-gf6.27`, owner decision 2026-10-21).** Close the host-device exposure now:
+   a read-write nullfs view of `/` at `/jails/sony`, with its own devfs and ruleset 100.
+   File contents are still shared; no read-only `/system` or supervisor tree in this step.
+3. `op-gf6.20`: the supervisor creates the full tree (nullfs, `/system` read-only), including
+   the console path views; it retains the separate filtered devfs.
+4. `op-gf6.25`: Sony processes run as a title uid instead of root, after a console measurement.
 
 ## 2. Kernel: exec of a Sony image in prison0 is refused
 
@@ -65,13 +69,14 @@ no new format: `jail(8)` and `rc.d/jail` are base FreeBSD). Defaults of a new ja
 
 | Parameter | Value | Reason |
 |---|---|---|
-| `path` | `/` | Step 1: the host's tree; op-gf6.20 gives the jail its own root. |
+| `path` | `/jails/sony` | Step 1b: a distinct root vnode, so mounting devfs here cannot cover the host's `/dev`. File contents remain shared until op-gf6.20. |
+| `mount` | `/ /jails/sony nullfs rw 0 0` | Base `jail(8)` mounts the root view before creating the jail and unmounts it after removal. Read-write for this step; nullfs does not mirror submounts of the source. |
 | `persist` | on | The jail exists without a process; Sony images join it with `jexec`. |
 | `host` | `new` | The jail's hostname, domain and hostid are its own copy: no write could ever reach prison0's (`sysctl_hostname` walks up to the first `PR_HOST` prison). |
 | `allow.set_hostname` | false | **Default is true.** `kern.hostname`, `kern.domainname`, `kern.hostuuid`, `kern.hostid` are `CTLFLAG_PRISON`; with this flag their writes fail `EPERM`. |
-| `securelevel` | 3 | The jail's own level (prison0 stays at −1). With `path = "/"` the jail sees the host's `/dev`: level ≥ 2 refuses opening disks for writing (`g_dev_open`), ≥ 1 refuses `/dev/mem`/`/dev/kmem` writes and `/dev/io`, `I386_SET_IOPERM`, kld loading and clearing system file flags. Nothing a test or a Sony library does needs a lower level. |
+| `securelevel` | 3 | The jail's own level (prison0 stays at −1). Level ≥ 2 refuses opening disks for writing (`g_dev_open`), ≥ 1 refuses `/dev/mem`/`/dev/kmem` writes and `/dev/io`, `I386_SET_IOPERM`, kld loading and clearing system file flags. It does not stop reads of memory or disks: step 1b hides those nodes in devfs. Nothing a test or a Sony library does needs a lower level. |
 | `children.max` | 0 | No nested jails from a Sony process. (The authinfo test's jail case is made from prison0.) |
-| `enforce_statfs` | 2 | Default: mount points only below the jail root (all of them while `path = "/"`). |
+| `enforce_statfs` | 2 | Default: only the filesystem containing the jail root is visible through filesystem statistics; other mounts are hidden. |
 | `vnet` | not set (`jls`: `inherit`) | With a vnet `prison_priv_check` grants most `PRIV_NET_*` (interfaces, routes, BPF); the jail must not have its own stack. Not written out: naming `vnet` at all (even `inherit`) next to `ip4`/`ip6` fails creation, "vnet jails cannot have IP address restrictions" (READ `kern_jail.c`: both set bits in `ch_flags`; MEASURED in the first gate run). `run.py` checks `vnet=inherit` on the running jail. |
 | `ip4`, `ip6` | inherit | Network libraries (libSceNet, NpManager; `op-s98.17` reaches socket 97 once op-gf6.21 lands) need AF_INET; per-jail addresses come with the supervisor. Inheriting addresses grants no privilege. |
 | `allow.socket_af` | false | Only `PF_LOCAL`, `PF_INET`, `PF_INET6`, `PF_ROUTE`, `PF_NETLINK` sockets. |
@@ -84,7 +89,34 @@ no new format: `jail(8)` and `rc.d/jail` are base FreeBSD). Defaults of a new ja
 | `allow.settime`, `allow.adjtime` | false | Setting time is D4 of m1-privileged (open, not live). |
 | `allow.read_msgbuf` | false | Sony processes do not read the kernel message buffer. |
 | `allow.suser`, `allow.unprivileged_proc_debug` | default (true) | Root in the jail keeps jail-local privileges until op-gf6.25. |
-| `mount.devfs`, `devfs_ruleset` | not set | With `path = "/"` the jail uses the host's `/dev`; a jail devfs with a ruleset is op-gf6.20. |
+| `mount.devfs`, `devfs_ruleset` | on, 100 | Step 1b: `jail(8)` mounts devfs on `/jails/sony/dev` with the ruleset already selected, before Sony can enter. The jail cannot mount or change the ruleset. |
+
+### Step 1b: separate root and device allowlist (`op-gf6.27`)
+
+READ: `nullfs_mount` gives the view its own root vnode; `null_lookup` wraps lower vnodes rather
+than crossing their mountpoints. Thus the host devfs on `/dev` is not copied into the nullfs view.
+`jail(8)` mounts the jail's devfs there, and on jail removal unmounts devfs before nullfs. No
+`exec.start` boot script runs inside the jail; the existing persistent jail and `jexec` entry stay.
+`mkimage.sh` creates `/jails/sony` in the staging tree and METALOG and installs
+`config/devfs.orbis.rules` as `/etc/devfs.rules`. `devfs_load_rulesets="YES"` loads it after the
+base `/etc/defaults/devfs.rules` during boot, before `rc.d/jail`.
+
+| Rules | Reason |
+|---|---|
+| Copy the baseline from `devfsrules_jail` (base ruleset 4) | FreeBSD's standard jail baseline: hide all, then basic devices (`null`, `zero`, `crypto`, `random`, `urandom`), login/pty and fd devices, and the baseline's `fuse`/`zfs`. Basic I/O supports native helpers, shell redirection and Sony userspace; the baseline is kept intact. |
+| Unhide `dmem[0-2]` | The three implemented Sony direct-memory banks, opened by libkernel and `tests/orbis/images/dmem.c`; existing tests exercise their ioctl/mmap interface. The driver still checks personality. This is the only addition to the ruleset 4 baseline. |
+
+READ: `vfs.devfs.rule_depth` defaults to **1** (`devfs_devs.c`), and `devfs_rule_run` silently
+skips deeper includes. A direct `add include $devfsrules_jail` in ruleset 100 would skip rule 4's
+nested hide/basic/login includes and expose host devices. Ruleset 100 therefore copies rule 4's
+five rules (includes of `hide_all`, `unhide_basic`, `unhide_login`, then `fuse` and `zfs`) and adds
+dmem. This works at the stock include depth without changing a host sysctl.
+
+No rule unhides `mem`, `kmem`, `io`, disks, partitions, GEOM aliases, host consoles or serial
+ports. The runner's console/result descriptors are opened by the native session in prison0 and
+inherited through `jexec`; Sony does not need to open `/dev/console` or `/dev/cuau1`. The only
+other explicit device opens in the current Orbis image sources are the negative `jail_priv`
+probes. Future devices require a measured consumer and an explicit rule with a reason.
 
 ## 4. Runner and VM tools
 
@@ -111,6 +143,8 @@ no new format: `jail(8)` and `rc.d/jail` are base FreeBSD). Defaults of a new ja
 | Unprivileged `RLIMIT_STACK` (as `nobody`) | `spin` and `rlimit_native` both run in the jail | READ `kern_prot.c` `cr_can_tamper_with_subjail`: an unprivileged prison0 process may not change a jailed one (`PRIV_DEBUG_DIFFJAIL`), which would turn the expected success of lowering into `EPERM`. Root's `rlimit_native` stays in prison0 (it has that privilege). |
 | `badentry`, `bad/*` | Run through `jexec sony sh -c` | `jexec` reports a failed exec with exit 1; the checks expect `sh`'s 126 and its message. |
 | `parallel.sh` | Only `parallel_orbis` starts in the jail (`PARALLEL_JAIL=sony`); the driver and `parallel_native` stay in prison0 | MEASURED in the second gate run: with the whole script jailed, `parallel_native`'s `kldload("")` got `EPERM` (the jail denies `PRIV_KLD_LOAD`) instead of FreeBSD's error for an empty name; the native half is a native comparison and belongs in prison0. |
+| Noexec dynlib fixture (step 1b) | The native runner mounts tmpfs at `/jails/sony/tmp/nx`, copies the fixture there, and unmounts it before shutdown | nullfs does not mirror a mount on host `/tmp/nx`; the original fixture became invisible in the jail. Sony keeps `allow.mount = false`. |
+| Parallel ABI snapshot (step 1b) | Sample `ps -o emul` only after both children report ready and are observed blocked in their own syscalls | FIFO opens can finish before `jexec` execs the Sony child; sampling immediately can report the native jexec ABI. No sleep added. |
 | `dmem_driver` | Runs in the jail | It execs the Sony `dmem` image (MEASURED: refused in prison0); `dmem_native` stays in prison0. |
 
 ## 5. Tests
@@ -128,8 +162,10 @@ calls switch from `ENOSYS` to checking the jail by themselves when that branch r
 | `proc-visibility` (`kern.proc.pid.<prison0 pid>`) | 202 | `ESRCH` | 0 | `pget(PGET_CANSEE)` |
 | `sysarch-ioperm` | 165 | `EPERM` | 0 | 165 adapter; `PRIV_IO` and securelevel too |
 | `rtprio-realtime` (own thread) | 466 | `EPERM` | 0 | `PRIV_SCHED_RTPRIO` |
-| `open-dev-io` | 5 | `EPERM` | 0 | `PRIV_IO` (`iodev.c`) |
-| `open-dev-mem` (read-write) | 5 | `EPERM` | 0 | `PRIV_KMEM_WRITE` (`memdev.c`) |
+| `open-dev-io` (read-only) | 5 | `ENOENT` | 0 | Node hidden by the jail devfs, before `PRIV_IO` |
+| `open-dev-mem`, `open-dev-kmem` (read-only) | 5 | `ENOENT` | 0 | Nodes hidden; jailed root otherwise has `PRIV_KMEM_READ` |
+| `open-dev-disk` (`/dev/vtbd0`, read-only) | 5 | `ENOENT` | 0 | The QEMU virtio-blk root disk is hidden; securelevel alone allows reads |
+| `open-dev-rootfs` (`/dev/gpt/rootfs`, read-only) | 5 | `ENOENT` | 0 | The root partition's GEOM label alias is also hidden |
 | `cpuset-irq` (IRQ 4 to its own mask) | 488 | `EPERM` | 0 | `PRIV_SCHED_CPUSET_INTR` |
 | `cpuset-base` (own set, `CPU_LEVEL_CPUSET`, to itself) | 488 | `EPERM` | 0 | natively the system default set 1 (`PRIV_SCHED_CPUSET`); in the jail its own root set, which `cpuset_modify` refuses. `CPU_LEVEL_ROOT` does not discriminate: natively it reaches set 0, read-only even for root (MEASURED `EPERM` in the first gate run) |
 | `sched-init` (init's policy to itself) | 329 | `EPERM` | 0 | `PRIV_SCHED_SETPOLICY`, checked before the target |
@@ -149,7 +185,13 @@ Other checks:
 - A Sony image in prison0: `exec_errno_native prison0 ./syscalls` gets `EPERM` 32 times with its VM
   map, personality data and in-use count unchanged; the kernel line is logged; `./syscalls` from the
   prison0 shell gives 126 and "Operation not permitted".
-- The jail runs with the parameters of section 3 (`jls -n`).
+- The jail runs with the parameters of section 3 (`jls -n`), including its distinct root and
+  ruleset 100.
+- Step 1b: the actual nullfs and separate devfs mounts exist, and host `/dev` stays mounted.
+  In the jail, `test -e` finds none of the dangerous nodes or their paths through
+  `/jails/sony/dev`; `test -c` finds basic I/O and all three dmem banks. Every disk reported by
+  the host's `kern.disks` is absent in the jail. The native twin opens each explicit device
+  probe successfully, proving absence is specific to the jail. No device is read or written.
 - Every existing Sony check now runs in the jail (section 4).
 
 Results of the gate: section 8.
@@ -175,7 +217,9 @@ credential lookups (`net.inet.{tcp,udp}.getcred`). orbis.ko adds one: the test h
 `debug.sce_event_post`, which acts on the caller only. Evidence: probes `sysctl-write` and
 `sysctl-hostname` (`EPERM`, no hostname changed) and the prison0 refusal check.
 
-## 8. Gate (MEASURED, 2026-10-21)
+## 8. Validation (MEASURED, 2026-10-21)
+
+### Step 1 (`op-gf6.24`) gate
 
 - Run 1 (`obj/check/20261021-105400`): `rc.d/jail` could not create the jail ("vnet jails cannot
   have IP address restrictions", `vnet` was written out next to `ip4`/`ip6`); every Sony exec was
@@ -191,14 +235,46 @@ credential lookups (`net.inet.{tcp,udp}.getcred`). orbis.ko adds one: the test h
 - Run 3 (`obj/check/20261021-113559`): **`tools/check.sh all` PASS in 1133 s, `run.py` 176/176**,
   including the five op-gf6.24 checks and every earlier check, now with its Sony images in the jail.
 
-## 9. Known limits of step 1 and follow-ups
+### Step 1b (`op-gf6.27`)
 
-- **The host's file tree and device nodes are visible** (`path = "/"`). Root in a jail keeps the VFS
-  privileges (`PRIV_VFS_READ`/`WRITE`/`ADMIN`, READ `prison_priv_check`), so a Sony process can still
-  read and write any host file. `PRIV_KMEM_READ` is granted in jails, so it can read `/dev/mem` and
-  `/dev/kmem`, and raw disks open for reading (securelevel 3 refuses only writes). Step 1 limits
-  kernel privileges, not the file tree: op-gf6.20 (own root, `/system` read-only, devfs ruleset that
-  hides `mem`, `kmem`, `io` and disks) and op-gf6.25 (title uid) close these.
+- `tools/check.sh all` was invoked in the worktree twice; both attempts exited **3 before
+  any gate step**. Initially it could not take the shared `obj/image.lock`; the final attempt
+  reported `stale lock /Users/mikolajmikolajczyk/src/orbkit-dev/obj/image.lock` (owner 94872,
+  last step 31908). The shared object directory is outside the session's writable sandbox and
+  process inspection is restricted, so the reported owner state cannot be verified here.
+  The lock was left untouched. Final gate log: `/tmp/openprospero-op-gf6.27-gate.log`.
+  This is **not a gate PASS**; the full gate still needs an environment with access to the
+  shared object tree and lock owner.
+- Host runner regressions: **34/34 pass** (`python3 -B -m unittest discover -s tests/orbis
+  -p test_run.py`), log `/tmp/openprospero-op-gf6.27-host-tests.log`. Both probe twins compile
+  with the pinned LLVM 22.1.8 and the normal image build functions (`-Wall -Wextra -Werror`).
+  Shell syntax passes for `mkimage.sh` and `parallel.sh`; ruleset 100's baseline was compared with the pinned
+  FreeBSD ruleset 4 and is identical, followed only by the dmem rule. Every jail setting apart
+  from root/devfs was also compared with the last built image and is unchanged.
+- First disposable snapshot run: **173/178**. All device, dmem and jail privilege checks passed.
+  Four failures were the noexec fixture mounted in the host view, and one was the parallel ABI
+  snapshot taken before `jexec` completed. The runner now mounts and removes the noexec fixture
+  in the jail view; `parallel.sh` samples ABI only after readiness and syscall blocking (section 4).
+- Corrected disposable snapshot run: **180/180 Orbis checks pass**, including every existing
+  check, the new mount/device checks and fixture setup/cleanup. Sony read-only opens of `mem`,
+  `kmem`, `io`, `vtbd0` and `gpt/rootfs` give **ENOENT (2)**; the native twin opens all five
+  successfully. All three dmem banks, native personality isolation, noexec enforcement,
+  prison0 exec refusal, module unload/reload and shutdown pass.
+  Logs: `/tmp/openprospero-op-gf6.27-snapshot/run.log`, `checks.txt`, `results.log`, `console.log`.
+  This used a private copy of the last built image/kernel and test payloads, with the new jail
+  configuration, rules, probe twins and `parallel.sh` installed into the disposable guest.
+  `run.py --no-build --no-image` ran all its normal checks through a temporary setup adapter
+  (serial pacing reduced to 1 ms; result framing unchanged). It validates runtime behavior,
+  **not** a fresh `mkimage.sh` build or the full gate.
+
+## 9. Known limits after step 1b and follow-ups
+
+- **File contents are still shared and writable.** Step 1b's nullfs root shares host files.
+  Root in a jail keeps the VFS privileges (`PRIV_VFS_READ`/`WRITE`/`ADMIN`, READ
+  `prison_priv_check`), so this is not the final filesystem sandbox. op-gf6.20 provides the
+  supervisor's full tree with `/system` read-only; op-gf6.25 provides a title uid. The direct
+  `/dev/mem`, `/dev/kmem`, `/dev/io` and raw-disk exposure is addressed separately by step 1b's
+  filtered devfs; it is not accepted until op-gf6.20.
 - **Withheld records (m1-privileged D1/D2) may shrink.** READ `prison_priv_check`: inside the jail
   `mount`/`unmount`/`nmount` (`allow.mount`), `reboot` (`PRIV_REBOOT`), `swapon` (`PRIV_SWAPON`),
   `kenv` set (`PRIV_KENV_SET`) and `kldload`/`kldunload` (`PRIV_KLD_*`) are denied by the jail itself;

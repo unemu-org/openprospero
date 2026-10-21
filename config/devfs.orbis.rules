@@ -1,6 +1,16 @@
-# Install as part of /etc/devfs.rules and set the Orbis jail's devfs_ruleset=100.
-# The standard FreeBSD jail rules retain their existing console/null policy.
-# Visibility is convenience: sce_dmem checks personality at every entry point.
+# Installed as /etc/devfs.rules by mkimage.sh; jail.conf selects ruleset 100.
+# Start with FreeBSD's jail policy (4): hide all, then basic I/O, random,
+# login/pty and fd devices (plus the base policy's fuse/zfs). No host console,
+# physical memory, I/O ports, disks or disk aliases are added.
 [devfsrules_orbis=100]
-add include $devfsrules_jail
+# Same baseline as devfsrules_jail (4) in the pinned /etc/defaults/devfs.rules.
+# Flatten that ruleset here: vfs.devfs.rule_depth defaults to 1, so including 4
+# would silently skip its nested hide_all/basic/login includes and expose devices.
+add include $devfsrules_hide_all
+add include $devfsrules_unhide_basic
+add include $devfsrules_unhide_login
+add path fuse unhide
+add path zfs unhide
+# Sony direct-memory ioctl/mmap interface (libkernel and tests/orbis/images/dmem.c).
+# All three implemented banks are required; sce_dmem also checks personality.
 add path 'dmem[0-2]' unhide

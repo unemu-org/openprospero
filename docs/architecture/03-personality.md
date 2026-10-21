@@ -66,9 +66,10 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   `prison_priv_check`, process visibility only inside the jail and sysctl writes only for
   `CTLFLAG_PRISON`. This closed the 202 sysctl-write gap (op-s98.11). 165 `sysarch` keeps its
   adapter (only FSBASE; `I386_SET_IOPERM` `EPERM`) as a contract on the operations, no longer as a
-  privilege guard. Step 1 shares the host's file tree and `/dev` (`path = "/"`): root in the jail
-  can still read and write host files and read `/dev/mem`; op-gf6.20 (own tree, devfs ruleset) and
-  op-gf6.25 (title uid) close that. `fork`, `vfork`, `rfork` with personality data: `op-s98.9`.
+  privilege guard. Step 1b (op-gf6.27) gives the jail a distinct nullfs root and a separate
+  filtered devfs (chapter 07): memory, I/O ports and raw disks are hidden. Host file contents
+  remain shared and writable until op-gf6.20 (the supervisor's full tree, `/system` read-only)
+  and op-gf6.25 (title uid). `fork`, `vfork`, `rfork` with personality data: `op-s98.9`.
 - **Rodowód FreeBSD 9.** Orbis wywodzi się z linii FreeBSD 9 z backportami. Struktury sprzed ino64
   (`stat`, `dirent`, `kevent` 32 B) są identyczne w 9 i 11, więc `COMPAT_FREEBSD11` je pokrywa.
 - **Rozpoznanie ABI przy `exec`:** `e_type` Sony (`ET_SCE_EXEC` 0xFE00, `ET_SCE_EXEC_ASLR` 0xFE10,
