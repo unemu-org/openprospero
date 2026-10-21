@@ -14,19 +14,26 @@
 #           dependencies; pins, contracts, incremental build, ONE test image, selected VM run.
 #           No smoke boot. Reports PARTIAL; it never qualifies a merge.
 #
-# Exit status: 0 only when every step of all (the default, no selection) passed on pinned sources;
-# 1 when a step failed; 3 when the image is in use; 4 when every step passed but
-# OP_PIN_OVERRIDE=1 (summary "UNPINNED": an overridden run never reports a clean pass);
-# 5 when a partial run (kernel or orbis --only) passed on pinned sources (not a merge gate);
-# 129/130/143 on HUP/INT/TERM (the running step gets the signal too).
-# Precedence: signals, image in use (3), failure (1), UNPINNED (4), partial pass (5).
+# Exit status: 0 only when every step and every check of all (the default, no selection) passed
+# on pinned sources, none SKIPPED; 1 when a step failed; 3 when the image is in use; 4 when every
+# step passed but OP_PIN_OVERRIDE=1 (summary "UNPINNED": an overridden run never reports a clean
+# pass); 5 when a partial run (kernel or orbis --only) passed on pinned sources, or a full run
+# passed with SKIPPED checks (not a merge gate); 129/130/143 on HUP/INT/TERM (the running step
+# gets the signal too).
+# Precedence: signals, image in use (3), failure (1), UNPINNED (4), partial or skipped pass (5).
 # A successful UNPINNED partial run returns 4 and reports PARTIAL UNPINNED: source-pin
 # trust takes precedence over partial success as the more cautious non-zero status.
+#
+# A check whose inputs are absent (the title check, op-gf6.31) reports SKIP: the run returns 5
+# at best, the verdict line says "N orbis check(s) SKIPPED" and the summary lists them.
+# OP_TITLE_REQUIRED=1 turns that SKIP into a failure when the title group is selected (a full
+# run selects it; orbis --only of another group does not).
 #
 # Environment: ORBDATA (orbdata checkout for tools/contracts, default ~/src/orbkit-dev/orbdata);
 # ORBSDK (orbsdk checkout for tools/contracts' orbsdk facts, default ~/src/orbis-ports/orbsdk);
 # as tools/build/build.sh (FREEBSD_SRC, MAKEOBJDIRPREFIX, JOBS, OP_PIN_OVERRIDE,
-# SOURCE_DATE_EPOCH, REPRODUCIBLE) and tests/orbis/run.py (PS4ABI_CONSOLE_RUN). Logs go to
+# SOURCE_DATE_EPOCH, REPRODUCIBLE) and tests/orbis/run.py (PS4ABI_CONSOLE_RUN; for the title
+# check OP_PS4_FW, OP_TITLE_APP or ORBIS_KIT_DIR, OP_TITLE_REQUIRED). Logs go to
 # $MAKEOBJDIRPREFIX/check/<date>/.
 #
 # The lock: $MAKEOBJDIRPREFIX/image and the obj tree are shared by every run. The check takes
@@ -223,7 +230,10 @@ SKIP  $name"
 	# shellcheck disable=SC2086
 	[ -n "$pending" ] && stop $pending
 	if wait "$child"; then step_rc=0; else step_rc=$?; fi
-	if [ "$step_rc" = 0 ] || { [ "$step_rc" = 5 ] && [ "$what" = orbis ] && [ "$name" = orbis ]; }; then
+	# run.py returns 5 for a partial pass, and for a full pass with SKIPPED checks (counted
+	# below); a full run's 5 without a SKIP line is a failure.
+	if [ "$step_rc" = 0 ] || { [ "$step_rc" = 5 ] && [ "$name" = orbis ] &&
+	    { [ "$what" = orbis ] || grep -q '^SKIP  ' "$LOGS/orbis.log"; }; }; then
 		res=PASS
 	else
 		res=FAIL; failed=1
@@ -287,11 +297,17 @@ if [ $failed = 1 ]; then
 	verdict=FAIL; rc=1
 elif [ "${OP_PIN_OVERRIDE:-0}" = 1 ]; then
 	verdict="UNPINNED (every step passed, but OP_PIN_OVERRIDE=1)"; rc=4
-elif [ "$what" != all ]; then
-	verdict=PASS; rc=5
 else
 	verdict=PASS; rc=0
 fi
+# Checks without their inputs (the title check without OP_PS4_FW, chapter 12): they do not fail
+# the gate, but they never count as passed: the status is 5 like a partial run, and the verdict
+# and the summary name them.
+skipped=$(grep -c '^SKIP  ' "$LOGS/orbis.log" 2>/dev/null)
+if [ $rc = 0 ] && { [ "$what" != all ] || [ "${skipped:-0}" != 0 ]; }; then
+	rc=5
+fi
+[ "${skipped:-0}" = 0 ] || verdict="$verdict, $skipped orbis check(s) SKIPPED (not a full pass)"
 echo
 [ "$what" = all ] || verdict="PARTIAL $verdict (full gate required before every merge)"
 echo "check ($what): $verdict in $(( $(date +%s) - t_all )) s"
@@ -299,4 +315,5 @@ echo "$SUMMARY" | sed '/^$/d'
 if [ "$what" != kernel ] && [ $failed = 0 ]; then
 	echo "orbis checks passed: $(grep -c '^PASS' "$LOGS/orbis.log" 2>/dev/null || echo 0)"
 fi
+[ "${skipped:-0}" = 0 ] || grep '^SKIP  ' "$LOGS/orbis.log"
 exit $rc

@@ -57,13 +57,16 @@ runs the selected groups. The report is marked `PARTIAL`, without an extra smoke
 Orbis tests; it also reports `PARTIAL`.
 
 Exit statuses of the runner and the gate: `5` means success of a partial run (`run.py --only`,
-`check.sh orbis --only` or `check.sh kernel`), and `1` a failure, also for a partial run. Only
-`check.sh all` (also the default invocation), without a test selection and on pinned sources, can
-return `0` after running the whole gate. Precedence in `check.sh`: `129/130/143` for HUP/INT/TERM,
-`3` for an image in use, `1` for failure, `4` for `UNPINNED`, `5` for partial success. A successful
+`check.sh orbis --only` or `check.sh kernel`) or of a full run in which a check was `SKIP`ped, and
+`1` a failure, also for a partial run. Only `check.sh all` (also the default invocation), without a
+test selection, on pinned sources and without any `SKIP`, can return `0` after running the whole
+gate: `0` means a full pass and nothing less (owner decision 2026-10-21). Precedence in `check.sh`:
+`129/130/143` for HUP/INT/TERM, `3` for an image in use, `1` for failure, `4` for `UNPINNED`, `5`
+for partial or skipped success. A successful
 partial run with `OP_PIN_OVERRIDE=1` reports `PARTIAL UNPINNED` and returns `4`: missing trust in
 the source pins takes precedence over partial success as the more cautious non-zero status. A full
-`run.py` and `run.py --prepare-only` still return `0` on success.
+`run.py` returns `0` on success only when no check was `SKIP`ped (otherwise `5`);
+`run.py --prepare-only` returns `0` on success.
 
 The full runner still requires the named check of **every live record** to pass. A partial run
 checks only the records of the selected groups, writes the lists `evaluated`, `not_evaluated` and
@@ -77,6 +80,54 @@ the session. COM2 stays the only source of results, the console still detects pa
 boundaries and integrity of the dmesg slices are checked as before. `profile.json` records the
 phases, each step and the moment each check is judged; `check.sh` records the stage times in
 `timings.tsv`.
+
+## The title check (T1)
+
+The group `title` (`op-gf6.31`, `tests/orbis/title_guest.py`) turns the T1 demo into a gate check:
+the host app `eboot.bin` (`tests/experiments/host`, title `TMPS10054`), built with the kit and
+unchanged, runs `hello601` in the jail `sony` with the original 11.00 libkernel and system modules,
+as in VM run 16 (`docs/research/s98-17-eboot-blockers.md`, section 21). The step writes
+`/data/opexp.cfg` = `hello601`, starts `jexec -d /app0 sony /app0/eboot.bin`, waits at most 300 s
+for `run.end hello601` and the host's final line `ps4-abi: host: done; close the title with the PS
+button` in `/data/opexp.log`, checks that the app still runs (it idles waiting for the PS button, as
+on the console), then stops it. Two checks:
+
+- the app reached the done line, was still alive, was stopped and left no process, and the image's
+  `/system` was restored;
+- `/data/opexp.log` equals `tests/experiments/hello601.app.expected`: every expected line, in
+  order, none extra, and the done line once at the end (the current host writes it just before the
+  file's final `run.end`, the build of run 16 after it; both are accepted). `{commit}` matches the stamp's commit field
+  (`<ps4abi>+op<openprospero>`, each optionally `-dirty`), since it depends on the build, not on the
+  kernel. The only other lines allowed are the host's resolver notes (`ps4-abi: … linked symbol`,
+  `ps4-abi: … asked by name`), matched by their exact form.
+
+The failure trace (every Orbis return with an errno, `ENOSYS` included, by DTrace), the app's kernel
+lines and the log go to `<out>/runs/title/` as artifacts; they are not pass conditions.
+
+**Inputs come from the environment, never from the repository** (ADR-000):
+
+| Variable | Meaning |
+|---|---|
+| `OP_PS4_FW` | Root of the decrypted 11.00 firmware, with `system/common/lib` and `system/priv/lib` (e.g. `~/src/orbkit-dev/obj/ps4fw-11.00/11.00`) |
+| `OP_TITLE_APP` | A built host app's `pkg-stage` (`eboot.bin`, `sce_module/`); takes precedence |
+| `ORBIS_KIT_DIR` | Otherwise the runner builds the host app from this checkout into `<out>/title-host`, with the steps of `tests/experiments/host/README.md` (`ORBIS_COMPAT_DIR`, `OO_PS4_TOOLCHAIN`, `PS4ABI_CONSOLE_RUN` as there) |
+| `OP_TITLE_REQUIRED=1` | A missing input is an error instead of a SKIP, when the `title` group is selected (a full run selects it; `--only` of another group does not) |
+
+The runner stages the inputs while it prepares the image (`IMAGE_EXTRA`, hard links): `/app0`
+(`eboot.bin`, `sce_module/`), `/data/opexp.cfg`, and the whole `common/lib` and `priv/lib` under
+`/root/title/system` (about 530 MB). The whole directories, not a list of the modules one run
+loaded: the set a title loads grows with every service that comes up, and a derived list would
+change the test's environment silently. The image's `/system` holds the test doubles of
+`build.py` (libkernel, bootdep) at the same paths, so the step swaps the two directories for its run
+and swaps them back on every exit path; it is the last step of the traversal.
+
+**SKIP policy.** An input that is not set makes both checks `SKIP` with the reason; one that is set
+but unusable (missing directory, failed build) is an error. A SKIP does not fail `run.py` or
+`check.sh`, because the inputs are Sony binaries that a CI runner or a contributor may not have, but
+it never counts as a pass: a run with a SKIP returns `5`, like a partial run, never `0`; `run.py`
+prints `N SKIPPED` after the count, `checks.txt` lists it, and the verdict of `check.sh` reads
+`PASS, N orbis check(s) SKIPPED (not a full pass)` followed by the SKIP lines. The merge gate on the
+Mac runs with the inputs set and `OP_TITLE_REQUIRED=1`, so a merge needs the title check PASS there.
 
 ## The truth about shader semantics
 

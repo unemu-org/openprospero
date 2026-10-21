@@ -1089,3 +1089,7 @@ The services are still missing and their errors are not fatal for this start: Np
 532 `regmgr_call`, 653 `blockpool_open`, 612, 605, 99 and 113 (Sony networking). Next: the original
 services (SysCore/ShellCore, chapter 08), named open of shared event flags (op-gf6.30), and a
 driver for this run inside the repository so that the demo becomes a gate check.
+
+**Gate check (op-gf6.31, 2026-10-21):** run 16 is now the runner group `title`
+(`tests/orbis/title_guest.py`); its inputs, SKIP policy and oracle are in chapter 12, "The title
+check (T1)".

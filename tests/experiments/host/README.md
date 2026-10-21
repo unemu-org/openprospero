@@ -239,3 +239,11 @@ Silicon it compiles the x86_64 test and uses Rosetta, just like the SDK tools of
 The test `test_s22.py` uses only local stubs of 622, public EVF/sema and threads.
 It checks composites, tag uniqueness, canary, registration and join errors, EINTR behaviour
 after EAGAIN, and the watchdog exit after blocking 201/320. It does not execute PS4 syscalls.
+
+## In the VM gate
+
+`tests/orbis/run.py` group `title` (`op-gf6.31`) runs this app with `hello601` in the VM, in the
+jail `sony`, and compares `/data/opexp.log` with `tests/experiments/hello601.app.expected`. It takes
+the app from `OP_TITLE_APP` (a `pkg-stage` directory) or builds it with the commands above into
+`<out>/title-host` when `ORBIS_KIT_DIR` is set, and the firmware modules from `OP_PS4_FW`. Inputs,
+oracle and SKIP policy: chapter 12, "The title check (T1)".

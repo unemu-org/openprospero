@@ -15,7 +15,7 @@ import run
 
 class Gate(unittest.TestCase):
     def execute(self, *args, orbis_status=None, pin_override="0", image_in_use=False,
-                gate_signal=None):
+                gate_signal=None, orbis_print=""):
         with tempfile.TemporaryDirectory() as d:
             repo = Path(d)
             for name in ("tools/build", "tools/contracts", "tools/qemu", "tests/orbis"):
@@ -45,6 +45,7 @@ pin_fail() { return 1; }
                        f'os.kill(os.getppid(), {gate_signal!r})\n'
                        'signal.pause()\n'
                        if name == "contracts" and gate_signal is not None else '')
+                    + (f'print({orbis_print!r})\n' if name == "orbis" else '')
                     + (f'status = {orbis_status!r}\n'
                        'if "--prepare-only" not in sys.argv: '
                        'sys.exit(status if status is not None else (5 if "--only" in sys.argv else 0))\n'
@@ -85,6 +86,28 @@ pin_fail() { return 1; }
         self.assertIn("orbis --no-build --no-image", calls[4])
         self.assertIn("check (all): PASS", result.stdout)
         self.assertEqual(len(rows), 7)  # header + six gate steps
+
+    def test_full_run_with_skip_returns_5_and_names_the_skips(self):
+        skip = "SKIP  T1 title: fixture (OP_PS4_FW is not set)"
+        # run.py returns 5 for a full run with a SKIP; a 0 with a SKIP line is held to 5 too.
+        for status in (5, 0):
+            with self.subTest(status=status):
+                result, _, rows = self.execute("all", orbis_print=skip, orbis_status=status)
+                self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+                self.assertIn("check (all): PASS, 1 orbis check(s) SKIPPED (not a full pass)",
+                              result.stdout)
+                self.assertIn(skip, result.stdout.splitlines())
+                self.assertTrue(rows[-1].endswith("\tPASS"))
+
+    def test_full_run_without_skip_returns_0(self):
+        result, _, _ = self.execute("all")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("SKIPPED", result.stdout)
+
+    def test_full_run_with_skip_unpinned_returns_4(self):
+        skip = "SKIP  T1 title: fixture (OP_PS4_FW is not set)"
+        result, _, _ = self.execute("all", orbis_print=skip, orbis_status=5, pin_override="1")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
 
     def test_partial_mode_passes_selection_to_both_runs_and_skips_smoke(self):
         result, calls, _ = self.execute("orbis", "--only", "594", "--only", "ipmi")
@@ -158,9 +181,12 @@ pin_fail() { return 1; }
 
 class RunnerExitStatus(unittest.TestCase):
     def test_full_and_partial_exit_statuses(self):
-        for partial, passed, expected in ((False, True, 0), (False, False, 1),
-                                         (True, True, 5), (True, False, 1)):
-            with self.subTest(partial=partial, passed=passed), tempfile.TemporaryDirectory() as d:
+        for partial, passed, skipped, expected in (
+                (False, True, False, 0), (False, False, False, 1),
+                (True, True, False, 5), (True, False, False, 1),
+                (False, True, True, 5), (False, False, True, 1)):
+            with self.subTest(partial=partial, passed=passed, skipped=skipped), \
+                    tempfile.TemporaryDirectory() as d:
                 manifest = {"payloads": {"hello601": {"commit": "host-fixture"}}}
                 Path(d, "payloads.json").write_text(json.dumps(manifest))
                 hello = Path(run.REPO, "tests/experiments/hello601.expected").read_text()
@@ -173,6 +199,8 @@ class RunnerExitStatus(unittest.TestCase):
                 def checks(r, manifest):
                     r.group("ipmi")
                     r.check("host fixture", passed, "")
+                    if skipped:
+                        r.skip("host fixture skipped", "input absent")
 
                 with patch.object(run.sys, "argv", args), \
                         patch.object(run, "Console"), patch.object(run, "Channel"), \

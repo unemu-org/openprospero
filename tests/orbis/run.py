@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """F3 kernel-lab test: build the test files, put them in the image, boot it, check the Orbis
-personality, the hello experiment and DTrace. Exit status 0 for a full pass, 5 for a successful
-partial run, 1 for failed checks (including partial runs). Successful preparation returns 0.
+personality, the hello experiment and DTrace. Exit status 0 only for a full pass, 5 for a successful
+partial run or a passing run in which a check was SKIPPED, 1 for failed checks (including partial
+runs). Successful preparation returns 0.
 Stdlib only, like tools/qemu/smoke.py; this is what CI runs (op-bmr.2).
 
   tests/orbis/run.py                  build.py + mkimage.sh (needs build.sh kernel/world first) + boot
   tests/orbis/run.py --no-image       boot the existing image
   ACCEL=kvm tests/orbis/run.py        on Legion
+
+The group "title" (op-gf6.31, tests/orbis/title_guest.py) needs Sony inputs from the environment:
+OP_PS4_FW and OP_TITLE_APP or ORBIS_KIT_DIR. Without them its checks are reported as SKIP and
+the run returns 5 at best; OP_TITLE_REQUIRED=1 makes that an error when the title group is
+selected (a full run selects it).
 
 Writes <out>/console.log, <out>/results.log, <out>/checks.txt and, per experiment,
 <out>/runs/<date>-<name>/run.klog in the console's klog format (tests/orbis/klog.py).
@@ -43,6 +49,7 @@ from smoke import Channel, Console  # noqa: E402
 import klog  # noqa: E402
 import evf_guest
 import ipmi_guest  # noqa: E402
+import title_guest  # noqa: E402
 
 # The ENOSYS probes the syscalls image calls, read by the same code that keeps them free of
 # live records (tools/contracts/contracts.py check).
@@ -435,6 +442,9 @@ class Plan:
     def check(self, name, ok, detail=""):
         self.anchor("tests/orbis/run.py", name)
 
+    def skip(self, name, reason):
+        pass
+
     @property
     def packed_commands(self):
         # A partial traversal stops the setup DTrace job without running the trace oracles.
@@ -540,6 +550,8 @@ class Run:
         self.results = []
         self.passed = set()  # (test file, check name) for anchors in contracts/orbis/syscalls.toml
         self.klog_lines = []  # (receipt stamp, bytes): mdbg lines from the kernel steps' slices
+        self.skipped = []  # (check name, reason): checks whose inputs are absent (title_guest)
+        self.out = None  # where checks may write artifacts
 
     def group(self, name):
         self.group_name = name
@@ -631,6 +643,7 @@ class Run:
         self.passed.update((src, m.group(1)) for m in line.finditer(out))
 
     def skip(self, name, reason):
+        self.skipped.append((name, reason))
         print(f"SKIP  {name} ({reason})")
 
     def check(self, name, ok, detail=""):
@@ -1331,14 +1344,20 @@ def guest_checks(r, manifest):
         r.check("dynlib hardening: jail noexec fixture unmounted",
                 rc_of(o).get("noexec-unmount-rc") == 0, o)
 
+    if r.group("title"):
+        # op-gf6.31: the T1 demo. Last: it swaps /system for the firmware for its own run.
+        title_guest.check_title(r, manifest.get("title"), rc_of, J)
+
 
 
 def main():
     ap = argparse.ArgumentParser(description="Orbis VM checks. The full tools/check.sh all gate "
                                  "is mandatory before every merge.",
                                  epilog="Exit status: 0 full pass (or successful --prepare-only); "
-                                 "1 failed checks, including partial runs; 5 partial pass (--only), "
-                                 "not a merge gate.")
+                                 "1 failed checks, including partial runs; 5 partial pass (--only) "
+                                 "or a pass with SKIPPED checks, not a merge gate. "
+                                 "OP_TITLE_REQUIRED=1 makes a title SKIP an error when the "
+                                 "title group is selected.")
     ap.add_argument("--out", default=os.path.join(
         os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj")),
         "tests-orbis"))
@@ -1359,8 +1378,15 @@ def main():
         if not a.no_build:
             subprocess.run([sys.executable, os.path.join(HERE, "build.py"), "--out", a.out,
                             "--ps4abi", a.ps4abi], check=True, stdout=subprocess.DEVNULL)
+            # After build.py, which writes <out>/extra; the record keeps the run phase's plan
+            # equal to the packed one whatever its environment.
+            title = title_guest.stage(a.out, os.environ, a.ps4abi)
+            Path(a.out, "title.json").write_text(json.dumps(title, indent=2) + "\n")
     with open(os.path.join(a.out, "payloads.json")) as f:
         manifest = json.load(f)
+    title_json = Path(a.out, "title.json")
+    manifest["title"] = (json.loads(title_json.read_text()) if title_json.exists()
+                         else {"staged": False, "reason": "no title.json: payloads built before op-gf6.31"})
     with open(os.path.join(REPO, "contracts", "orbis", "syscalls.toml"), "rb") as f:
         records = tomllib.load(f).get("syscall", [])
     all_plan = make_plan(manifest)
@@ -1368,6 +1394,11 @@ def main():
         selected = select_groups(a.only, all_plan, records)
     except ValueError as e:
         ap.error(str(e))
+    # The requirement applies only when the title group runs (a full run selects it).
+    if (not manifest["title"]["staged"] and os.environ.get("OP_TITLE_REQUIRED") == "1"
+            and (selected is None or "title" in selected)):
+        ap.error("OP_TITLE_REQUIRED=1, but the title check would be skipped: "
+                 + manifest["title"]["reason"])
     plan = make_plan(manifest, selected)
     plan.bind(all_plan)
     if not a.typed and not a.no_image:
@@ -1393,6 +1424,7 @@ def main():
                 env=dict(os.environ, RESULTS=results))
     ch = Channel(results, c)
     r = Run(c, ch, plan=None if a.typed else plan, selected=selected, profile=profile)
+    r.out = a.out
     try:
         with profile.phase("boot and login"):
             c.expect(r"login: ", 900)
@@ -1477,10 +1509,15 @@ def main():
     with open(os.path.join(a.out, "checks.txt"), "w") as f:
         for name, ok, detail in r.results:
             f.write(f"{'PASS' if ok else 'FAIL'}  {name}\n")
+        for name, reason in r.skipped:
+            f.write(f"SKIP  {name} ({reason})\n")
     failed = [n for n, ok, _ in r.results if not ok]
+    # A SKIP does not fail the run, but it is never counted as a pass: a run with a SKIP returns
+    # 5 like a partial run; 0 means only a full pass (chapter 12).
     print(f"{len(r.results) - len(failed)}/{len(r.results)} checks passed"
+          + (f", {len(r.skipped)} SKIPPED (not a full pass)" if r.skipped else "")
           + (" (PARTIAL; not a merge gate)" if selected is not None else ""))
-    return 1 if failed else (5 if selected is not None else 0)
+    return 1 if failed else (5 if selected is not None or r.skipped else 0)
 
 
 if __name__ == "__main__":

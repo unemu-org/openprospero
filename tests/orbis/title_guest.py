@@ -1,0 +1,226 @@
+"""The T1 title check (op-gf6.31): the host app eboot.bin runs hello601 in the jail; imported by
+run.py.
+
+The demo of docs/research/s98-17-eboot-blockers.md section 21 ("VM run 16") as a gate check. The
+host app (tests/experiments/host, title TMPS10054) and the decrypted 11.00 firmware modules are
+Sony or SDK binaries: they never enter the repository (ADR-000). They come from the environment
+and are staged into the image through IMAGE_EXTRA:
+
+  OP_PS4_FW      the decrypted firmware root, with system/common/lib and system/priv/lib
+                 (e.g. ~/src/orbkit-dev/obj/ps4fw-11.00/11.00)
+  OP_TITLE_APP   a built host app's pkg-stage directory (eboot.bin, sce_module/); or else
+  ORBIS_KIT_DIR  build the host app from this checkout (tests/experiments/host/README.md)
+
+An input that is not set makes the check a visible SKIP; an input that is set but unusable is an
+error. OP_TITLE_REQUIRED=1 turns the SKIP into an error (chapter 12).
+
+In the image the firmware waits under /root/title/system; the test /system of build.py (the
+libkernel double and bootdep) has the same paths, so the step swaps the two directories for the
+run and swaps them back on every exit path. The step is the last of the traversal.
+"""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+EXPERIMENT = "hello601"
+EXPECTED = os.path.join("tests", "experiments", EXPERIMENT + ".app.expected")
+STAGED = ("app0", "data", "root/title")  # what stage() owns under IMAGE_EXTRA
+
+RUN_CHECK = "T1 title: eboot.bin runs hello601 in the jail 'sony' and idles until stopped"
+LOG_CHECK = "T1 title: /data/opexp.log equals tests/experiments/hello601.app.expected"
+DONE = "<118>ps4-abi: host: done; close the title with the PS button"
+END = f"<118>run.end {EXPERIMENT}"
+# The host's resolver notes (tests/experiments/host/ps4abi_host.c), the only lines allowed
+# besides the expected ones. They carry addresses and handles of this run.
+DIAGNOSTIC = re.compile(r"^<118>ps4-abi: (?:sceKernelDebugOutText is 0x[0-9a-fA-F]+, linked symbol"
+                        r"|\w+ is 0x[0-9a-fA-F]+, handle -?\d+, asked by name)$")
+# The stamp's commit field: <ps4abi HEAD>+op<openprospero HEAD>, each with an optional -dirty
+# (tests/experiments/host/README.md). Its value depends on the build, not on the kernel.
+COMMIT = r"[0-9a-f]{7,40}(?:-dirty)?\+op[0-9a-f]{7,40}(?:-dirty)?"
+WAIT_S = 300  # bound for the app to reach the done line (TCG); run 16 needed well under a minute
+
+
+def _link_tree(src, dst):
+    """Hard links (copies across file systems): each gate run has its own IMAGE_EXTRA, and the
+    firmware is about 530 MB."""
+    for root, _, files in os.walk(src):
+        target = Path(dst, os.path.relpath(root, src))
+        target.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            try:
+                os.link(os.path.join(root, name), target / name)
+            except OSError:
+                shutil.copy2(os.path.join(root, name), target / name)
+
+
+def build_app(out, env, ps4abi):
+    """Build the host app from this checkout as tests/experiments/host/README.md does, in
+    <out>/title-host (CMake refuses a build directory in the repository). Returns pkg-stage."""
+    obj = Path(out, "title-host")
+    env = dict(env, PS4ABI_CONSOLE_RUN=ps4abi)
+    env.setdefault("ORBIS_COMPAT_DIR", os.path.expanduser("~/src/orbis-ports/orbis-compat"))
+    env.setdefault("OO_PS4_TOOLCHAIN", os.path.expanduser("~/.local/opt/openorbis"))
+    script = ('set -e; . "$ORBIS_KIT_DIR/scripts/ps4/orbis-env.sh";'
+              ' cmake -S "$1" -B "$2" -DCMAKE_TOOLCHAIN_FILE="$ORBIS_CMAKE_TOOLCHAIN"'
+              ' -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN" -DPS4_BUILD_PKG=ON;'
+              ' cmake --build "$2"')
+    with open(os.path.join(out, "title-build.log"), "w") as log:
+        rc = subprocess.run(["bash", "-c", script, "bash",
+                             os.path.join(REPO, "tests", "experiments", "host"), str(obj)],
+                            env=env, stdout=log, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL).returncode
+    if rc != 0:
+        raise SystemExit(f"run.py: host app build failed ({rc}); see {out}/title-build.log")
+    return obj / "pkg-stage"
+
+
+def stage(out, env, ps4abi):
+    """Stage the title's inputs into <out>/extra, or say why not. Returns the record that run.py
+    keeps in <out>/title.json, so the run phase (--no-build) plans the same commands."""
+    extra = Path(out, "extra")
+    for sub in STAGED:
+        shutil.rmtree(extra / sub, ignore_errors=True)
+    fw = env.get("OP_PS4_FW")
+    if not fw:
+        return {"staged": False, "reason": "OP_PS4_FW is not set"}
+    system = Path(fw).expanduser() / "system"
+    for need in ("common/lib/libkernel.sprx", "priv/lib"):
+        if not (system / need).exists():
+            raise SystemExit(f"run.py: OP_PS4_FW={fw}: no system/{need}")
+    if env.get("OP_TITLE_APP"):
+        app, source = Path(env["OP_TITLE_APP"]).expanduser(), "OP_TITLE_APP"
+    elif env.get("ORBIS_KIT_DIR"):
+        app, source = build_app(out, env, ps4abi), "built with ORBIS_KIT_DIR"
+    else:
+        return {"staged": False, "reason": "neither OP_TITLE_APP nor ORBIS_KIT_DIR is set"}
+    if not (app / "eboot.bin").is_file() or not (app / "sce_module").is_dir():
+        raise SystemExit(f"run.py: {app}: no eboot.bin and sce_module/ (a host app pkg-stage)")
+    # The whole common/lib and priv/lib: which modules a title loads grows with every service
+    # that comes up, and a list derived from one run would change the environment silently.
+    for sub in ("common/lib", "priv/lib"):
+        _link_tree(system / sub, extra / "root/title/system" / sub)
+    (extra / "app0").mkdir(parents=True)
+    _link_tree(app / "sce_module", extra / "app0/sce_module")
+    shutil.copy2(app / "eboot.bin", extra / "app0/eboot.bin")
+    (extra / "app0/eboot.bin").chmod(0o755)  # mkimage.sh keeps the x bit; the kit leaves it 0644
+    (extra / "data").mkdir(parents=True)
+    (extra / "data/opexp.cfg").write_text(EXPERIMENT + "\n")
+    return {"staged": True, "firmware": str(system.parent), "app": str(app), "source": source}
+
+
+# One step in a subshell whose EXIT trap stops the app and DTrace and restores the test /system,
+# whatever fails. Every wait is bounded. The failure trace (every orbis return with an errno,
+# ENOSYS included) and the app's kernel lines are artifacts, not pass conditions.
+COMMAND = r'''(
+set -u
+P= D=
+restore() {
+    [ -z "$P" ] || { kill -KILL "$P" 2>/dev/null; wait "$P" 2>/dev/null; }
+    [ -z "$D" ] || { kill "$D" 2>/dev/null; wait "$D" 2>/dev/null; }
+    if [ -d /root/title/test-system ]; then
+        { [ ! -e /system ] || mv /system /root/title/system; } &&
+            mv /root/title/test-system /system; echo title-restore-rc=$?
+    fi
+}
+trap restore EXIT
+mv /system /root/title/test-system && mv /root/title/system /system; echo title-swap-rc=$?
+[ -f /system/common/lib/libkernel.sprx ] || exit 1
+rm -f /data/opexp.log /tmp/title-dt.txt /tmp/title-eboot.out
+dtrace -q -o /tmp/title-dt.txt -n 'BEGIN { printf("TITLE-DT-READY\n"); }' \
+    -n 'syscall:orbis::return /execname == "eboot.bin" && errno != 0/ { printf("%s = %d errno %d\n", probefunc, (int)arg0, errno); }' \
+    2>/tmp/title-dt.err & D=$!
+i=0; until grep -q TITLE-DT-READY /tmp/title-dt.txt 2>/dev/null || [ $i -ge 60 ]; do sleep 1; i=$((i+1)); done
+echo title-dtrace-waited=$i
+cd /app0
+JEXEC /app0/eboot.bin > /tmp/title-eboot.out 2>&1 & P=$!
+w=0; ok=0
+while [ $w -lt WAIT ]; do
+    if grep -qxF 'END' /data/opexp.log 2>/dev/null && grep -qxF 'DONE' /data/opexp.log; then
+        ok=1; break
+    fi
+    kill -0 $P 2>/dev/null || break
+    sleep 1; w=$((w+1))
+done
+echo title-waited=$w; echo title-done=$ok
+sleep 2
+if kill -0 $P 2>/dev/null; then echo title-alive=1; else echo title-alive=0; fi
+kill -TERM $P 2>/dev/null; w=0
+while kill -0 $P 2>/dev/null && [ $w -lt 50 ]; do sleep 0.1; w=$((w+1)); done
+kill -KILL $P 2>/dev/null; wait $P; echo title-status=$?; P=
+echo title-left=$(pgrep -x eboot.bin | wc -l | tr -d ' ')
+kill $D; wait $D; D=
+sed 's/^/title-log: /' /data/opexp.log
+grep -v -e TITLE-DT-READY -e '^$' /tmp/title-dt.txt | sed 's/^/title-dt: /'
+dmesg | grep -E '\(eboot\.bin\)|^\[[0-9]+ eboot\.bin\]' | sed 's/^/title-klog: /'
+sed 's/^/title-out: /' /tmp/title-eboot.out
+)'''
+
+
+def command(jexec):
+    return (COMMAND.replace("JEXEC", jexec.replace('"$PWD"', "/app0"))
+            .replace("WAIT", str(WAIT_S)).replace("'END'", f"'{END}'").replace("'DONE'", f"'{DONE}'"))
+
+
+def lines(out, tag):
+    head = f"title-{tag}: "
+    return [x[len(head):] for x in out.splitlines() if x.startswith(head)]
+
+
+def log_problems(log, expected):
+    """Compare /data/opexp.log with the .app.expected text. Returns (problems, commit).
+
+    The done line must occur once, at the end: the current host writes it just before the file's
+    final run.end (host_main.c, ps4abi_host_finish), older builds after it, so it may be the last
+    line or the one before a final run.end. The resolver notes (DIAGNOSTIC) may stand anywhere.
+    All other lines must be the expected ones, in order, none missing and none extra; {commit}
+    matches the stamp's commit field (COMMIT)."""
+    problems, commit = [], None
+    if log.count(DONE) != 1 or DONE not in log[-2:] or (log[-1] != DONE and log[-1] != END):
+        problems.append(f"{DONE!r} is not once at the end (last line, or before a final run.end)")
+    body = [x for x in log if x != DONE and not DIAGNOSTIC.match(x)]
+    want = expected.splitlines()
+    for n, (got, line) in enumerate(zip(body, want), 1):
+        if "{commit}" in line:
+            pattern = re.escape(line).replace(re.escape("{commit}"), f"({COMMIT})")
+            m = re.fullmatch(pattern, got)
+            if m:
+                commit = m.group(1)
+                continue
+        elif got == line:
+            continue
+        problems.append(f"line {n}: got {got!r}, want {line!r}")
+    if len(body) < len(want):
+        problems.append(f"missing: {want[len(body):]}")
+    if len(body) > len(want):
+        problems.append(f"unexpected: {body[len(want):]}")
+    return problems, commit
+
+
+def check_title(r, title, rc_of, jexec):
+    if not title or not title.get("staged"):
+        r.skip(RUN_CHECK, (title or {}).get("reason", "inputs not staged"))
+        r.skip(LOG_CHECK, (title or {}).get("reason", "inputs not staged"))
+        return
+    o = r.sh(command(jexec), WAIT_S + 300)
+    v = rc_of(o)
+    r.check(RUN_CHECK, v.get("title-swap-rc") == 0 and v.get("title-done") == 1
+            and v.get("title-alive") == 1 and v.get("title-left") == 0
+            and v.get("title-restore-rc") == 0, o)
+    log = lines(o, "log")
+    with open(os.path.join(REPO, EXPECTED)) as f:
+        problems, commit = log_problems(log, f.read())
+    r.check(LOG_CHECK, not problems, "; ".join(problems))
+    out = getattr(r, "out", None)
+    if out:
+        d = Path(out, "runs", "title")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "opexp.log").write_text("".join(x + "\n" for x in log))
+        (d / "failures.txt").write_text("".join(x + "\n" for x in lines(o, "dt")))
+        (d / "klog.txt").write_text("".join(x + "\n" for x in lines(o, "klog")))
+        (d / "step.txt").write_text(o)
+        print(f"INFO  title: stamp commit {commit}, {v.get('title-waited')} s to the done line,"
+              f" {len(lines(o, 'dt'))} failed orbis calls traced ({d})")

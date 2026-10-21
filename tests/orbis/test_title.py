@@ -1,0 +1,229 @@
+"""Host checks for the T1 title check (op-gf6.31): staging, SKIP, the step and the log oracle."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import tomllib
+from unittest.mock import patch
+import unittest
+
+import run
+import title_guest
+
+EXPECTED = Path(run.REPO, title_guest.EXPECTED).read_text()
+# The shape of /data/opexp.log in VM run 16 (docs/research/s98-17-eboot-blockers.md section 21).
+RUN16 = [
+    "<118>run.begin hello601",
+    "<118>ps4-abi: sceKernelDebugOutText is 0x0000000800022d80, linked symbol",
+    "<118>stamp    commit e53bd78+op430fce5   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg"
+    "   title TMPS10054",
+    "<118>ps4-abi: sceKernelGetSystemSwVersion is 0x000000080001a850, handle 8193, asked by name",
+    "<118>stamp    firmware 11.008.001 (0x11008001), rc 0",
+    "<118>sce.hello mdbg_service op 7 reached the log",
+    "<118>sce.hello nid sceKernelDebugOutText 9JYNqN6jAKI",
+    "<118>run.end hello601",
+    "<118>ps4-abi: host: done; close the title with the PS button",
+]
+
+
+class LogOracle(unittest.TestCase):
+    def test_run16_log_passes_and_yields_the_commit(self):
+        self.assertEqual(title_guest.log_problems(RUN16, EXPECTED), ([], "e53bd78+op430fce5"))
+        dirty = [x.replace("e53bd78+op430fce5", "e53bd78-dirty+op430fce5-dirty") for x in RUN16]
+        self.assertEqual(title_guest.log_problems(dirty, EXPECTED)[0], [])
+        # The current host writes the done line just before the file's final run.end.
+        current = RUN16[:-2] + [RUN16[-1], RUN16[-2]]
+        self.assertEqual(title_guest.log_problems(current, EXPECTED)[0], [])
+
+    def test_every_deviation_fails(self):
+        cases = {
+            "missing done": RUN16[:-1],
+            "line missing": RUN16[:5] + RUN16[6:],
+            "extra line": RUN16[:-2] + ["<118>sce.hello again"] + RUN16[-2:],
+            "order": [RUN16[0], RUN16[4], RUN16[2]] + RUN16[5:],
+            "bad commit": [x.replace("e53bd78+op430fce5", "{commit}") for x in RUN16],
+            "run.end twice": RUN16 + ["<118>run.end hello601"],
+            "done twice": RUN16[:-2] + [RUN16[-1], RUN16[-2], RUN16[-1]],
+            "done early": RUN16[:1] + RUN16[-1:] + RUN16[1:-1],
+            "line after done": RUN16 + ["<118>sce.hello nid sceKernelDebugOutText 9JYNqN6jAKI"],
+            "foreign note": RUN16[:-1] + ["<118>ps4-abi: foo is 0x1, unresolved"] + RUN16[-1:],
+            "empty": [],
+        }
+        for name, log in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(title_guest.log_problems(log, EXPECTED)[0], [])
+
+    def test_diagnostics_need_their_exact_form(self):
+        self.assertTrue(title_guest.DIAGNOSTIC.match(RUN16[1]))
+        self.assertTrue(title_guest.DIAGNOSTIC.match(RUN16[3]))
+        self.assertFalse(title_guest.DIAGNOSTIC.match(RUN16[3] + " "))
+        self.assertFalse(title_guest.DIAGNOSTIC.match("<118>ps4-abi: host: done"))
+
+
+class Staging(unittest.TestCase):
+    def fixture(self, d):
+        fw = Path(d, "fw")
+        for f in ("system/common/lib/libkernel.sprx", "system/common/lib/libc.sprx",
+                  "system/priv/lib/libSceSdma.sprx"):
+            Path(fw, f).parent.mkdir(parents=True, exist_ok=True)
+            Path(fw, f).write_text(f)
+        app = Path(d, "pkg-stage")
+        (app / "sce_module").mkdir(parents=True)
+        (app / "eboot.bin").write_text("eboot")
+        (app / "sce_module/libc.prx").write_text("libc")
+        out = Path(d, "out")
+        (out / "extra/system/common/lib").mkdir(parents=True)  # build.py's doubles stay
+        return fw, app, out
+
+    def test_absent_inputs_are_a_skip_and_clear_a_previous_stage(self):
+        with tempfile.TemporaryDirectory() as d:
+            fw, app, out = self.fixture(d)
+            env = {"OP_PS4_FW": str(fw), "OP_TITLE_APP": str(app)}
+            self.assertTrue(title_guest.stage(out, env, d)["staged"])
+            for env, reason in (({}, "OP_PS4_FW is not set"),
+                                ({"OP_PS4_FW": str(fw)}, "neither OP_TITLE_APP nor ORBIS_KIT_DIR")):
+                with self.subTest(reason):
+                    got = title_guest.stage(out, env, d)
+                    self.assertFalse(got["staged"])
+                    self.assertIn(reason, got["reason"])
+                    for sub in title_guest.STAGED:
+                        self.assertFalse((out / "extra" / sub).exists())
+                    self.assertTrue((out / "extra/system/common/lib").is_dir())
+
+    def test_set_but_unusable_input_is_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            fw, app, out = self.fixture(d)
+            for env in ({"OP_PS4_FW": str(app)},
+                        {"OP_PS4_FW": str(fw), "OP_TITLE_APP": str(fw)}):
+                with self.subTest(env=env), self.assertRaises(SystemExit):
+                    title_guest.stage(out, env, d)
+
+    def test_stage_layout(self):
+        with tempfile.TemporaryDirectory() as d:
+            fw, app, out = self.fixture(d)
+            got = title_guest.stage(out, {"OP_PS4_FW": str(fw), "OP_TITLE_APP": str(app)}, d)
+            self.assertEqual(got["source"], "OP_TITLE_APP")
+            extra = out / "extra"
+            self.assertEqual((extra / "data/opexp.cfg").read_text(), "hello601\n")
+            self.assertEqual((extra / "app0/eboot.bin").read_text(), "eboot")
+            self.assertTrue(os.access(extra / "app0/eboot.bin", os.X_OK))
+            self.assertTrue((extra / "app0/sce_module/libc.prx").is_file())
+            for f in ("common/lib/libkernel.sprx", "common/lib/libc.sprx", "priv/lib/libSceSdma.sprx"):
+                self.assertTrue((extra / "root/title/system" / f).is_file(), f)
+            self.assertFalse((extra / "system/common/lib/libkernel.sprx").exists())
+
+    def test_kit_build_uses_the_readme_steps_outside_the_repository(self):
+        with tempfile.TemporaryDirectory() as d:
+            fw, app, out = self.fixture(d)
+            calls = []
+
+            def fake(args, **kw):
+                calls.append((args, kw["env"]))
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch.object(title_guest.subprocess, "run", side_effect=fake), \
+                    self.assertRaises(SystemExit):  # the fake built nothing
+                title_guest.stage(out, {"OP_PS4_FW": str(fw), "ORBIS_KIT_DIR": "/kit"}, "/abi")
+            (args, env), = calls
+            self.assertIn("-DPS4_BUILD_PKG=ON", args[2])
+            self.assertIn("orbis-env.sh", args[2])
+            self.assertEqual(args[5], str(out / "title-host"))
+            self.assertEqual(env["PS4ABI_CONSOLE_RUN"], "/abi")
+
+
+class Step(unittest.TestCase):
+    def test_command_is_complete_shell(self):
+        cmd = title_guest.command(run.J)
+        self.assertIn("jexec -d /app0 sony /app0/eboot.bin", cmd)
+        self.assertIn("trap restore EXIT", cmd)
+        self.assertIn(f"grep -qxF '{title_guest.DONE}'", cmd)
+        self.assertIn(f"grep -qxF '{title_guest.END}'", cmd)
+        for word in ("JEXEC", "WAIT ", "'END'", "'DONE'"):
+            self.assertNotIn(word, cmd)
+        subprocess.run(["sh", "-n", "-c", cmd], check=True)
+
+    def test_plan_has_the_title_step_only_when_staged(self):
+        records = tomllib.loads(Path(run.REPO, "contracts/orbis/syscalls.toml").read_text())["syscall"]
+        manifest = {"self": {"refused": {}}}
+        staged = run.make_plan(dict(manifest, title={"staged": True}))
+        absent = run.make_plan(dict(manifest, title={"staged": False, "reason": "x"}))
+        self.assertEqual([c[3] for c in staged.commands].count("title"), 1)
+        self.assertEqual(staged.commands[-1][3], "title")
+        self.assertNotIn("title", [c[3] for c in absent.commands])
+        self.assertNotEqual(staged.digest, absent.digest)
+        for plan in (staged, absent):
+            self.assertEqual(run.select_groups(["title"], plan, records), {"setup", "title"})
+
+    def guest(self, log, alive=1, done=1):
+        return "\n".join(["title-swap-rc=0", "title-dtrace-waited=1", "title-waited=12",
+                          f"title-done={done}", f"title-alive={alive}", "title-status=143",
+                          "title-left=0"] + [f"title-log: {x}" for x in log]
+                         + ["title-dt: #532 = -1 errno 78", "title-restore-rc=0", ""])
+
+    def checks(self, out, title=None):
+        r = run.Run(None)
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            r.out = d
+            r.sh = lambda cmd, timeout=600: out
+            title_guest.check_title(r, title or {"staged": True}, run.rc_of, run.J)
+            if title is None or title.get("staged"):
+                self.assertEqual(Path(d, "runs/title/opexp.log").read_text().splitlines(),
+                                 title_guest.lines(out, "log"))
+                self.assertIn("#532", Path(d, "runs/title/failures.txt").read_text())
+        return r
+
+    def test_check_passes_on_run16_and_fails_closed(self):
+        r = self.checks(self.guest(RUN16))
+        self.assertEqual([ok for _, ok, _ in r.results], [True, True])
+        for out in (self.guest(RUN16, alive=0), self.guest(RUN16, done=0),
+                    self.guest(RUN16).replace("title-restore-rc=0", "title-restore-rc=1")):
+            self.assertFalse(self.checks(out).results[0][1])
+        self.assertFalse(self.checks(self.guest(RUN16[1:])).results[1][1])
+
+    def test_absent_inputs_skip_visibly_and_pass_nothing(self):
+        r = self.checks("", {"staged": False, "reason": "OP_PS4_FW is not set"})
+        self.assertEqual(r.results, [])
+        self.assertEqual([x[1] for x in r.skipped], ["OP_PS4_FW is not set"] * 2)
+        self.assertNotIn(("tests/orbis/run.py", title_guest.RUN_CHECK), r.passed)
+
+
+class Required(unittest.TestCase):
+    def main(self, *extra, prepare=True):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "payloads.json").write_text('{"self": {"refused": {}}}')
+            Path(d, "title.json").write_text('{"staged": false, "reason": "OP_PS4_FW is not set"}')
+            args = ["run.py", "--no-build", "--no-image", "--out", d, *extra]
+            if prepare:
+                args.append("--prepare-only")
+            with patch.object(run.sys, "argv", args), \
+                    patch.dict(os.environ, {"OP_TITLE_REQUIRED": "1"}), \
+                    patch.object(run, "Console") as console, \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                try:
+                    status = run.main()
+                except SystemExit as e:
+                    status = ("exit", e.code)
+            return status, err.getvalue(), console
+
+    def test_required_title_without_inputs_is_an_error(self):
+        for prepare in (True, False):  # the mkimage step and the full VM run
+            with self.subTest(prepare=prepare):
+                status, err, console = self.main(prepare=prepare)
+                self.assertEqual(status, ("exit", 2))
+                self.assertIn("OP_TITLE_REQUIRED=1", err)
+                self.assertIn("OP_PS4_FW is not set", err)
+                console.assert_not_called()  # fails before any VM boots
+
+    def test_required_title_applies_only_when_the_title_group_is_selected(self):
+        status, err, _ = self.main("--only", "ipmi")
+        self.assertEqual(status, 0, err)
+        status, err, _ = self.main("--only", "title")
+        self.assertEqual(status, ("exit", 2))
+        self.assertIn("OP_TITLE_REQUIRED=1", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
