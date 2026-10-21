@@ -41,6 +41,18 @@ Services communicate through their transports, which the kernel handles natively
   waits for the late reply (the server executes the call once); a completed reply belongs to the
   client and closing it does not change that. The other operations return `ENOSYS`. Tests: host
   (`tests/orbis/test_ipmi.py`) and two Orbis processes in the VM (`tests/orbis/test_ipmi_guest.py`).
+- **Event flags 538–546 (op-gf6.17, partial).** `sce_evf.c` implements private
+  Orbis event flags with bounded jail-tree domains, positive 32-bit IDs, one mutex/CV
+  and explicit FIFO/priority waiter queues. Create/delete and named open ESRCH for
+  attr `0x21` are measured on PS4 11.00; the console run stopped there. Predicates,
+  keep-mask clear, clear-on-wait, microsecond timeouts, remaining-time EINTR,
+  ECANCELED cancellation and EIDRM deletion wakeups are provisional policies.
+  Open returns ESRCH until the publication rule is measured; successful named
+  sharing is not claimed. Image detach removes handles and wakes waiters before
+  final process-state release; OSD and active references protect jail teardown.
+  Host state-machine tests and the guest runner group `evf` cover the implementation.
+  Evidence, ABI register layouts, limits and next console questions:
+  [m3-evf.md](../research/m3-evf.md).
 - **Original services first (owner, 2026-10-20).** The title gets its services from the original
   SceSysCore and SceShellCore, not from replacements, although starting the whole chain is more
   expensive (budgets, authinfo, `/user/data`, `mbus` devices, `sbl_srv`, `authmgr`; S22 §6). Open

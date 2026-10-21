@@ -1802,63 +1802,108 @@ nr = 538
 name = "evf_create"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1890]"   # stub @0x1890 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_evf_create(const char *name, uint32_t attr, uint64_t bits);"
+test = "tests/orbis/images/evf.c#evf create returns a signed positive KID"
+
+overrides_freebsd = true
+override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 539
 name = "evf_delete"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18b0]"   # stub @0x18b0 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_evf_delete(uint32_t id);"
+test = "tests/orbis/images/evf.c#evf delete invalidates handle"
+
+overrides_freebsd = true
+override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 540
 name = "evf_open"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18d0]"   # stub @0x18d0 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_evf_open(const char *name);"
+test = "tests/orbis/images/evf.c#evf attr 0x21 named open returns measured ESRCH"
+
+overrides_freebsd = true
+override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 541
 name = "evf_close"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18f0]"   # stub @0x18f0 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_evf_close(uint32_t id);"
+test = "tests/orbis/images/evf.c#evf close releases private handle (provisional)"
+
+overrides_freebsd = true
+override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 542
 name = "evf_wait"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1910]"   # stub @0x1910 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_evf_wait(uint32_t id, uint64_t bits, uint32_t mode, uint64_t *result, uint32_t *timeout);"
+test = "tests/orbis/images/evf.c#evf timeout updates microseconds and preserves result (provisional)"
+
+overrides_freebsd = true
+override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 543
 name = "evf_trywait"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1930]"   # stub @0x1930 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_evf_trywait(uint32_t id, uint64_t bits, uint32_t mode, uint64_t *result);"
+test = "tests/orbis/images/evf.c#evf empty poll returns EBUSY (provisional)"
+
+overrides_freebsd = true
+override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 544
 name = "evf_set"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1950]"   # stub @0x1950 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_evf_set(uint32_t id, uint64_t bits);"
+test = "tests/orbis/images/evf.c#evf set accepts 64 bits"
+
+overrides_freebsd = true
+override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 545
 name = "evf_clear"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1970]"   # stub @0x1970 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_evf_clear(uint32_t id, uint64_t bits);"
+test = "tests/orbis/images/evf.c#evf clear uses a keep mask (provisional)"
+
+overrides_freebsd = true
+override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 546
 name = "evf_cancel"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1990]"   # stub @0x1990 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_evf_cancel(uint32_t id, uint64_t bits, int *count);"
+test = "tests/orbis/images/evf.c#evf cancel replaces bits and reports waiter count (provisional)"
+
+overrides_freebsd = true
+override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 547

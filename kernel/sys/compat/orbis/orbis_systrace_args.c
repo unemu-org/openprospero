@@ -261,6 +261,82 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 5;
 		break;
 	}
+	/* orbis_evf_create */
+	case 538: {
+		struct orbis_evf_create_args *p = params;
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		uarg[a++] = p->attr; /* uint32_t */
+		uarg[a++] = p->bits; /* uint64_t */
+		*n_args = 3;
+		break;
+	}
+	/* orbis_evf_delete */
+	case 539: {
+		struct orbis_evf_delete_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_evf_open */
+	case 540: {
+		struct orbis_evf_open_args *p = params;
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_evf_close */
+	case 541: {
+		struct orbis_evf_close_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_evf_wait */
+	case 542: {
+		struct orbis_evf_wait_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		uarg[a++] = p->bits; /* uint64_t */
+		uarg[a++] = p->mode; /* uint32_t */
+		uarg[a++] = (intptr_t)p->result; /* uint64_t * */
+		uarg[a++] = (intptr_t)p->timeout; /* uint32_t * */
+		*n_args = 5;
+		break;
+	}
+	/* orbis_evf_trywait */
+	case 543: {
+		struct orbis_evf_trywait_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		uarg[a++] = p->bits; /* uint64_t */
+		uarg[a++] = p->mode; /* uint32_t */
+		uarg[a++] = (intptr_t)p->result; /* uint64_t * */
+		*n_args = 4;
+		break;
+	}
+	/* orbis_evf_set */
+	case 544: {
+		struct orbis_evf_set_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		uarg[a++] = p->bits; /* uint64_t */
+		*n_args = 2;
+		break;
+	}
+	/* orbis_evf_clear */
+	case 545: {
+		struct orbis_evf_clear_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		uarg[a++] = p->bits; /* uint64_t */
+		*n_args = 2;
+		break;
+	}
+	/* orbis_evf_cancel */
+	case 546: {
+		struct orbis_evf_cancel_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		uarg[a++] = p->bits; /* uint64_t */
+		uarg[a++] = (intptr_t)p->count; /* int * */
+		*n_args = 3;
+		break;
+	}
 	/* orbis_namedobj_create */
 	case 557: {
 		struct orbis_namedobj_create_args *p = params;
@@ -857,6 +933,135 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_evf_create */
+	case 538:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "uint32_t";
+			break;
+		case 2:
+			p = "uint64_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_evf_delete */
+	case 539:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_evf_open */
+	case 540:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_evf_close */
+	case 541:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_evf_wait */
+	case 542:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		case 1:
+			p = "uint64_t";
+			break;
+		case 2:
+			p = "uint32_t";
+			break;
+		case 3:
+			p = "userland uint64_t *";
+			break;
+		case 4:
+			p = "userland uint32_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_evf_trywait */
+	case 543:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		case 1:
+			p = "uint64_t";
+			break;
+		case 2:
+			p = "uint32_t";
+			break;
+		case 3:
+			p = "userland uint64_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_evf_set */
+	case 544:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		case 1:
+			p = "uint64_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_evf_clear */
+	case 545:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		case 1:
+			p = "uint64_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_evf_cancel */
+	case 546:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		case 1:
+			p = "uint64_t";
+			break;
+		case 2:
+			p = "userland int *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_namedobj_create */
 	case 557:
 		switch (ndx) {
@@ -1288,6 +1493,51 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* cpuset_getaffinity */
 	case 487:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_evf_create */
+	case 538:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_evf_delete */
+	case 539:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_evf_open */
+	case 540:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_evf_close */
+	case 541:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_evf_wait */
+	case 542:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_evf_trywait */
+	case 543:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_evf_set */
+	case 544:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_evf_clear */
+	case 545:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_evf_cancel */
+	case 546:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

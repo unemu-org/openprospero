@@ -220,6 +220,7 @@ struct sce_mmap_attr {
 };
 
 struct sce_ipmi_owner;
+struct sce_evf_owner;
 
 /* Per-process state, in p_emuldata. */
 struct sce_proc {
@@ -244,6 +245,7 @@ struct sce_proc {
 	uint64_t dmem_map_len, dmem_map_offset;
 	int dmem_map_flags;
 	bool dmem_map_direct;
+	struct sce_evf_owner *evf; /* event flags, image lifetime */
 	struct sce_ipmi_owner *ipmi; /* independent image owner; detach before release */
 	struct sce_namedobj_table namedobjs; /* process-local; sp->lock */
 	u_int		refs;		/* the process's own, plus sce_proc_hold() */

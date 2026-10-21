@@ -276,7 +276,75 @@
 		    _Out_ cpuset_t *mask
 		);
 	}
-488-556	AUE_NULL	UNIMPL	nosys
+488-537	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1890]
+538	AUE_NULL	STD {
+		int orbis_evf_create(
+		    const char *name,
+		    uint32_t attr,
+		    uint64_t bits
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18b0]
+539	AUE_NULL	STD {
+		int orbis_evf_delete(
+		    uint32_t id
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18d0]
+540	AUE_NULL	STD {
+		int orbis_evf_open(
+		    const char *name
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18f0]
+541	AUE_NULL	STD {
+		int orbis_evf_close(
+		    uint32_t id
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1910]
+542	AUE_NULL	STD {
+		int orbis_evf_wait(
+		    uint32_t id,
+		    uint64_t bits,
+		    uint32_t mode,
+		    uint64_t *result,
+		    uint32_t *timeout
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1930]
+543	AUE_NULL	STD {
+		int orbis_evf_trywait(
+		    uint32_t id,
+		    uint64_t bits,
+		    uint32_t mode,
+		    uint64_t *result
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1950]
+544	AUE_NULL	STD {
+		int orbis_evf_set(
+		    uint32_t id,
+		    uint64_t bits
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1970]
+545	AUE_NULL	STD {
+		int orbis_evf_clear(
+		    uint32_t id,
+		    uint64_t bits
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1990]
+546	AUE_NULL	STD {
+		int orbis_evf_cancel(
+		    uint32_t id,
+		    uint64_t bits,
+		    int *count
+		);
+	}
+547-556	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1af0]
 557	AUE_NULL	STD {
 		int orbis_namedobj_create(

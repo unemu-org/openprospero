@@ -686,7 +686,7 @@ def main():
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
                  "parallel_orbis", "privileged", "clocks", "boundaries", "start_syscalls",
                  "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "sandbox_path",
-                 "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "jail_priv"):
+                 "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "jail_priv", "evf"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))

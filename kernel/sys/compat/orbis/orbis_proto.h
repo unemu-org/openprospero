@@ -91,6 +91,46 @@ struct orbis_mmap_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
 	char pos_l_[PADL_(off_t)]; off_t pos; char pos_r_[PADR_(off_t)];
 };
+struct orbis_evf_create_args {
+	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
+	char attr_l_[PADL_(uint32_t)]; uint32_t attr; char attr_r_[PADR_(uint32_t)];
+	char bits_l_[PADL_(uint64_t)]; uint64_t bits; char bits_r_[PADR_(uint64_t)];
+};
+struct orbis_evf_delete_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+};
+struct orbis_evf_open_args {
+	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
+};
+struct orbis_evf_close_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+};
+struct orbis_evf_wait_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+	char bits_l_[PADL_(uint64_t)]; uint64_t bits; char bits_r_[PADR_(uint64_t)];
+	char mode_l_[PADL_(uint32_t)]; uint32_t mode; char mode_r_[PADR_(uint32_t)];
+	char result_l_[PADL_(uint64_t *)]; uint64_t * result; char result_r_[PADR_(uint64_t *)];
+	char timeout_l_[PADL_(uint32_t *)]; uint32_t * timeout; char timeout_r_[PADR_(uint32_t *)];
+};
+struct orbis_evf_trywait_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+	char bits_l_[PADL_(uint64_t)]; uint64_t bits; char bits_r_[PADR_(uint64_t)];
+	char mode_l_[PADL_(uint32_t)]; uint32_t mode; char mode_r_[PADR_(uint32_t)];
+	char result_l_[PADL_(uint64_t *)]; uint64_t * result; char result_r_[PADR_(uint64_t *)];
+};
+struct orbis_evf_set_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+	char bits_l_[PADL_(uint64_t)]; uint64_t bits; char bits_r_[PADR_(uint64_t)];
+};
+struct orbis_evf_clear_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+	char bits_l_[PADL_(uint64_t)]; uint64_t bits; char bits_r_[PADR_(uint64_t)];
+};
+struct orbis_evf_cancel_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+	char bits_l_[PADL_(uint64_t)]; uint64_t bits; char bits_r_[PADR_(uint64_t)];
+	char count_l_[PADL_(int *)]; int * count; char count_r_[PADR_(int *)];
+};
 struct orbis_namedobj_create_args {
 	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
 	char object_l_[PADL_(uintptr_t)]; uintptr_t object; char object_r_[PADR_(uintptr_t)];
@@ -197,6 +237,15 @@ int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
 int	sys_orbis_thr_kill(struct thread *, struct orbis_thr_kill_args *);
 int	sys_orbis_thr_set_name(struct thread *, struct orbis_thr_set_name_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
+int	sys_orbis_evf_create(struct thread *, struct orbis_evf_create_args *);
+int	sys_orbis_evf_delete(struct thread *, struct orbis_evf_delete_args *);
+int	sys_orbis_evf_open(struct thread *, struct orbis_evf_open_args *);
+int	sys_orbis_evf_close(struct thread *, struct orbis_evf_close_args *);
+int	sys_orbis_evf_wait(struct thread *, struct orbis_evf_wait_args *);
+int	sys_orbis_evf_trywait(struct thread *, struct orbis_evf_trywait_args *);
+int	sys_orbis_evf_set(struct thread *, struct orbis_evf_set_args *);
+int	sys_orbis_evf_clear(struct thread *, struct orbis_evf_clear_args *);
+int	sys_orbis_evf_cancel(struct thread *, struct orbis_evf_cancel_args *);
 int	sys_orbis_namedobj_create(struct thread *, struct orbis_namedobj_create_args *);
 int	sys_orbis_namedobj_delete(struct thread *, struct orbis_namedobj_delete_args *);
 int	sys_orbis_is_in_sandbox(struct thread *, struct orbis_is_in_sandbox_args *);
@@ -283,6 +332,15 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_thr_kill	AUE_THR_KILL
 #define	ORBIS_SYS_AUE_orbis_thr_set_name	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
+#define	ORBIS_SYS_AUE_orbis_evf_create	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_evf_delete	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_evf_open	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_evf_close	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_evf_wait	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_evf_trywait	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_evf_set	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_evf_clear	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_evf_cancel	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_namedobj_create	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_namedobj_delete	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_is_in_sandbox	AUE_NULL

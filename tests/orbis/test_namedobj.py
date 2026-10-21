@@ -62,6 +62,12 @@ static void host_free(void *p, int kind) {
 }
 #define malloc(n, kind, flags) host_malloc(n, kind, flags)
 #define free(p, kind) host_free(p, kind)
+struct sce_evf_owner { int unused; };
+static int evf_detaches;
+static void sce_evf_detach(struct sce_evf_owner *o) {
+ assert(!sce_locked);
+ if(o) { evf_detaches++;free(o,0); }
+}
 struct sce_ipmi_owner { int unused; };
 static int ipmi_detaches;
 static void sce_ipmi_detach(struct sce_ipmi_owner *ipmi) {
@@ -146,6 +152,12 @@ void attach_ipmi(int p) {
  struct sce_proc *sp=sce_proc_get(&processes[p]);
  sp->ipmi=malloc(sizeof(*sp->ipmi),0,M_WAITOK|M_ZERO);
 }
+void attach_evf(int p) {
+ struct sce_proc *sp=sce_proc_get(&processes[p]);
+ sp->evf=malloc(sizeof(*sp->evf),0,M_WAITOK|M_ZERO);
+}
+int detached_evf(void) { return evf_detaches; }
+int held_evf_gone(int p) { return held[p]->evf == NULL; }
 int detached_ipmi(void) { return ipmi_detaches; }
 int held_ipmi_gone(int p) { return held[p]->ipmi == NULL; }
 void detach(int p) { sce_proc_free(&processes[p]); }
@@ -221,6 +233,15 @@ class NamedObjects(unittest.TestCase):
         self.assertEqual(self.lib.allocations(0), 0, "dmem object leak")
         self.assertEqual(self.lib.allocations(1), 0, "named object leak")
         self.assertEqual(self.lib.allocations(2), 0, "sce_proc leak")
+
+    def test_evf_detaches_before_final_process_reference_release(self):
+        before = self.lib.detached_evf()
+        self.lib.attach_evf(0)
+        self.lib.hold(0)
+        self.lib.detach(0)
+        self.assertEqual(self.lib.detached_evf(), before + 1)
+        self.assertTrue(self.lib.held_evf_gone(0))
+        self.lib.release(0)
 
     def test_ipmi_detaches_before_final_process_reference_release(self):
         self.lib.attach_ipmi(0)

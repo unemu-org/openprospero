@@ -37,6 +37,15 @@
 #define	ORBIS_SYS_lseek	478
 #define	ORBIS_SYS_freebsd12_shm_open	482
 #define	ORBIS_SYS_cpuset_getaffinity	487
+#define	ORBIS_SYS_orbis_evf_create	538
+#define	ORBIS_SYS_orbis_evf_delete	539
+#define	ORBIS_SYS_orbis_evf_open	540
+#define	ORBIS_SYS_orbis_evf_close	541
+#define	ORBIS_SYS_orbis_evf_wait	542
+#define	ORBIS_SYS_orbis_evf_trywait	543
+#define	ORBIS_SYS_orbis_evf_set	544
+#define	ORBIS_SYS_orbis_evf_clear	545
+#define	ORBIS_SYS_orbis_evf_cancel	546
 #define	ORBIS_SYS_orbis_namedobj_create	557
 #define	ORBIS_SYS_orbis_namedobj_delete	558
 #define	ORBIS_SYS_orbis_is_in_sandbox	585

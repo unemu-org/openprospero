@@ -1,0 +1,84 @@
+struct actor { struct proc p; struct sce_proc sp; struct thread td; struct ucred cred; };
+static struct actor actors[8];
+static struct prison prisons[3];
+void setup(void) {
+ memset(actors,0,sizeof(actors));memset(prisons,0,sizeof(prisons));memset(&prison0,0,sizeof(prison0));
+ copy_fault_address=0;copy_gate_address=0;
+ host_clock=0;host_deadline=0;
+ mtx_init(&prison0.pr_mtx,"",0,0);
+ for(int i=0;i<3;i++){mtx_init(&prisons[i].pr_mtx,"",0,0);prisons[i].pr_parent=&prison0;}
+ prisons[1].pr_parent=&prisons[0];
+ for(int i=0;i<8;i++) {
+  struct actor *a=&actors[i];pthread_mutex_init(&a->sp.lock.m,0);
+  a->p=(struct proc){sce_exec_sysvec,&a->sp,100+i};
+  a->cred.cr_prison=&prison0;
+  a->td.td_proc=&a->p;a->td.td_ucred=&a->cred;a->td.td_priority=100;
+ }
+ evf_init(0);
+}
+/* Each wait uses a distinct td, while sharing the selected process owner. */
+long probe(int who,int op,uint32_t id,uint64_t bits,uint32_t mode,void *p,void *q) {
+ struct thread td={.td_proc=&actors[who].p,.td_ucred=&actors[who].cred,
+  .td_priority=mode>>16};
+ current=&td; int e;
+ switch(op) {
+ case 538: {struct orbis_evf_create_args a={p,mode,bits};e=sys_orbis_evf_create(&td,&a);break;}
+ case 539: {struct orbis_evf_delete_args a={id};e=sys_orbis_evf_delete(&td,&a);break;}
+ case 540: {struct orbis_evf_open_args a={p};e=sys_orbis_evf_open(&td,&a);break;}
+ case 541: {struct orbis_evf_close_args a={id};e=sys_orbis_evf_close(&td,&a);break;}
+ case 542: {struct orbis_evf_wait_args a={id,bits,mode&0xffff,p,q};e=sys_orbis_evf_wait(&td,&a);break;}
+ case 543: {struct orbis_evf_trywait_args a={id,bits,mode&0xffff,p};e=sys_orbis_evf_trywait(&td,&a);break;}
+ case 544: {struct orbis_evf_set_args a={id,bits};e=sys_orbis_evf_set(&td,&a);break;}
+ case 545: {struct orbis_evf_clear_args a={id,bits};e=sys_orbis_evf_clear(&td,&a);break;}
+ case 546: {struct orbis_evf_cancel_args a={id,bits,p};e=sys_orbis_evf_cancel(&td,&a);break;}
+ default: abort();
+ }
+ if(consumed){osd_free_reserved(consumed);consumed=0;}
+ return e ? -e : td.td_retval[0];
+}
+void detach(int who) {
+ struct sce_evf_owner *o=actors[who].sp.evf;
+ actors[who].sp.evf=0;sce_evf_detach(o);
+}
+int teardown(void) {
+ for(int i=0;i<8;i++)detach(i);
+ if(prison0.osd){osd_destructor(prison0.osd);prison0.osd=0;}
+ for(int i=0;i<3;i++)if(prisons[i].osd){osd_destructor(prisons[i].osd);prisons[i].osd=0;}
+ for(int i=0;i<8;i++)pthread_mutex_destroy(&actors[i].sp.lock.m);
+ for(int i=0;i<3;i++)mtx_destroy(&prisons[i].pr_mtx);
+ mtx_destroy(&prison0.pr_mtx);return allocations;
+}
+int waiters(int who) {
+ struct sce_evf_owner *o=actors[who].sp.evf;if(!o)return 0;
+ struct evf_domain *d=o->domain;mtx_lock(&d->lock);
+ unsigned n=d->changed.waiters;mtx_unlock(&d->lock);return n;
+}
+void interrupt_waiters(int who,int error) {
+ struct evf_domain *d=actors[who].sp.evf->domain;
+ mtx_lock(&d->lock);
+ /* Host CV double observes this at return, including ERESTART. */
+ host_interrupt=error;cv_broadcast(&d->changed);mtx_unlock(&d->lock);
+}
+void spurious(int who) {
+ struct evf_domain *d=actors[who].sp.evf->domain;
+ mtx_lock(&d->lock);cv_broadcast(&d->changed);mtx_unlock(&d->lock);
+}
+void native(int who) { actors[who].p.p_sysent=0; }
+void jail(int who,int n) { actors[who].cred.cr_prison=&prisons[n]; }
+int attach_to(int who,int n) { return evf_attach(&prisons[n],&actors[who].td); }
+int same_domain(int a,int b) { return actors[a].sp.evf->domain==actors[b].sp.evf->domain; }
+void next_id(int who,uint32_t n) { actors[who].sp.evf->domain->next_id=n; }
+void clock_at_us(int64_t us) { host_clock=ustosbt(us); }
+int64_t deadline_sbt(void) { return host_deadline; }
+void fault_at(uint64_t p) { copy_fault_address=p; }
+void gate_at(uint64_t p) {copy_gate_state=0;copy_gate_address=p;}
+int gate_waiting(void) {return copy_gate_state==1;}
+void release_gate(void) {
+ pthread_mutex_lock(&copy_gate_mutex);copy_gate_address=0;copy_gate_state=2;
+ pthread_cond_broadcast(&copy_gate_cv);pthread_mutex_unlock(&copy_gate_mutex);
+}
+/* OSD can drop its reference while active image owners still pin the domain. */
+void remove_jail(int who) {
+ struct prison *pr=evf_root(actors[who].cred.cr_prison);
+ void *d=pr->osd;pr->osd=0;if(d)osd_destructor(d);
+}

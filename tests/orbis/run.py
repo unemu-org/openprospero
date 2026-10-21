@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.join(REPO, "tools", "qemu"))
 sys.path.insert(0, HERE)
 from smoke import Channel, Console  # noqa: E402
 import klog  # noqa: E402
+import evf_guest
 import ipmi_guest  # noqa: E402
 
 # The ENOSYS probes the syscalls image calls, read by the same code that keeps them free of
@@ -734,6 +735,9 @@ def guest_checks(r, manifest):
                 mmap_bits_ok(o), o)
     if r.group("dmem"):
         check_dmem(r)
+    if r.group("evf"):
+        evf_guest.check_evf(r, rc_of, J)
+
     if r.group("ipmi"):
         ipmi_guest.check_ipmi(r, rc_of, J)
     if r.group("mname"):

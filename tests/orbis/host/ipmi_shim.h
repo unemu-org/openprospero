@@ -37,7 +37,8 @@ typedef unsigned int u_int;
 #define PR_MAXMETHOD 5
 #define PR_METHOD_ATTACH 4
 #define C_ABSOLUTE 1
-#define SBT_1US 1000
+#define SBT_1S (1LL << 32)
+#define SBT_1US (SBT_1S / 1000000)
 #ifndef ERESTART
 #define ERESTART 999
 #endif
@@ -46,6 +47,26 @@ typedef unsigned int u_int;
 #endif
 typedef int lwpid_t;
 typedef int64_t sbintime_t;
+/* FreeBSD sys/sys/time.h: 32.32 seconds, decimal -> SBT rounds up,
+ * SBT -> decimal rounds down. Split seconds to avoid overflow. Inputs here
+ * are nonnegative monotonic times and uint32_t microsecond budgets. */
+static inline __unused sbintime_t ustosbt(int64_t us) {
+ return us/1000000*SBT_1S+(us%1000000*SBT_1S+999999)/1000000;
+}
+static inline __unused int64_t sbttous(sbintime_t sbt) {
+ return sbt/SBT_1S*1000000+sbt%SBT_1S*1000000/SBT_1S;
+}
+static inline sbintime_t nstosbt(int64_t ns) {
+ return ns/1000000000*SBT_1S+(ns%1000000000*SBT_1S+999999999)/1000000000;
+}
+static inline int64_t sbttons(sbintime_t sbt) {
+ return sbt/SBT_1S*1000000000+sbt%SBT_1S*1000000000/SBT_1S;
+}
+#ifdef HOST_EVF_CLOCK
+/* A frozen monotonic clock lets EVF tests inspect 71-minute deadlines without
+ * waiting in real time; CVs still use pthreads and can be signalled normally. */
+static _Atomic sbintime_t host_clock, host_deadline;
+#endif
 static _Thread_local int locks;
 static _Atomic int allocations;
 struct mtx { pthread_mutex_t m; };
@@ -65,7 +86,12 @@ static void sx_xunlock(struct sx *s) { locks--;assert(!pthread_mutex_unlock(&s->
 static void cv_init(struct cv *c,const char *n) { (void)n;c->waiters=0;assert(!pthread_cond_init(&c->c,0)); }
 static void cv_destroy(struct cv *c) { assert(!pthread_cond_destroy(&c->c)); }
 static void cv_broadcast(struct cv *c) { assert(!pthread_cond_broadcast(&c->c)); }
-static sbintime_t sbinuptime(void) { struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000000000LL+t.tv_nsec; }
+static sbintime_t sbinuptime(void) {
+#ifdef HOST_EVF_CLOCK
+ sbintime_t now=atomic_load(&host_clock);if(now)return now;
+#endif
+ struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*SBT_1S+nstosbt(t.tv_nsec);
+}
 struct prison { struct prison *pr_parent;struct mtx pr_mtx;void *osd; };
 static struct prison prison0;
 struct ucred { struct prison *cr_prison; };
@@ -80,7 +106,10 @@ static int cv_wait_sig(struct cv *c,struct mtx *m) {
 }
 static int cv_timedwait_sig_sbt(struct cv *c,struct mtx *m,sbintime_t d,int p,int f) {
  (void)p;(void)f;struct timespec t;clock_gettime(CLOCK_REALTIME,&t);
- int64_t ns=t.tv_sec*1000000000LL+t.tv_nsec+d-sbinuptime();t.tv_sec=ns/1000000000;t.tv_nsec=ns%1000000000;
+#ifdef HOST_EVF_CLOCK
+ host_deadline=d;
+#endif
+ int64_t ns=t.tv_sec*1000000000LL+t.tv_nsec+sbttons(d-sbinuptime());t.tv_sec=ns/1000000000;t.tv_nsec=ns%1000000000;
  int e=atomic_exchange(&current->interrupt,0);if(e)return e;
  c->waiters++;locks--;e=pthread_cond_timedwait(&c->c,&m->m,&t);locks++;c->waiters--;
  int sig=atomic_exchange(&current->interrupt,0);return sig ? sig : e==ETIMEDOUT ? EWOULDBLOCK : e;
