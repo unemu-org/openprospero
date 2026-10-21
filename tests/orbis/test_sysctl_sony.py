@@ -14,6 +14,7 @@ REPO = Path(__file__).resolve().parents[2]
 IDPS = bytes(4) + bytes.fromhex('0183') + bytes(10)
 SHIM = r"""
 #include <errno.h>
+#include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -69,6 +70,7 @@ static void arc4random_buf(void *buf, size_t n) {
 }
 static void explicit_bzero(void *buf, size_t n) { memset(buf,0,n); }
 static int copyin(const void *src, void *dst, size_t n) {
+ if (proc_locked || sce_locked) return 900;
  if ((uintptr_t)src < 4096) return EFAULT;
  memcpy(dst,src,n); return 0;
 }
@@ -89,12 +91,22 @@ static int signals;
 static void tdsignal(struct thread *td, int sig) { (void)td; if (sig == SIGSYS && proc_locked) signals++; }
 static int p_cansee(struct thread *td, struct proc *p) { (void)td; (void)p; return visibility; }
 static struct sce_proc *sce_proc_hold(struct proc *p) {
+ assert(proc_locked > 0);
  if (p->state) p->state->refs++;
  return p->state;
 }
-static void sce_proc_release(struct sce_proc *sp) { sp->refs--; }
-static void sx_slock(struct sx *sx) { sx->locked++; sce_locked++; }
-static void sx_sunlock(struct sx *sx) { sx->locked--; sce_locked--; }
+static void sce_proc_release(struct sce_proc *sp) {
+ assert(!sce_locked && sp->refs > 0); sp->refs--;
+}
+static void sx_slock(struct sx *sx) {
+ assert(!proc_locked && !sx->locked); sx->locked++; sce_locked++;
+}
+static void sx_sunlock(struct sx *sx) {
+ assert(sx->locked && sce_locked); sx->locked--; sce_locked--;
+}
+static int write_locks;
+static void sx_xlock(struct sx *sx) { sx_slock(sx); write_locks++; }
+static void sx_xunlock(struct sx *sx) { sx_sunlock(sx); }
 static void sce_unsupported(struct thread *td, const char *what, const char *fmt, ...) {
  (void)td; (void)what; (void)fmt; logs++;
 }
@@ -131,9 +143,11 @@ void reset(void) {
  memset(&self_state,0,sizeof(self_state)); memset(&other_state,0,sizeof(other_state));
  self_proc=(struct proc){sce_exec_sysvec,0,&self_state};
  other_proc=(struct proc){sce_exec_sysvec,0,&other_state};
- native_proc=(struct proc){NULL,0,NULL};
+ /* Native emuldata may be stale or belong to a different ABI. */
+ native_proc=(struct proc){NULL,0,&other_state};
  proc_locked=sce_locked=visibility=native_calls=logs=next_error=next_calls=signals=0;
  rng_counter=0; rng_bytes=0;
+ write_locks=0;
 }
 void policy(int err, int dying, int absent) {
  visibility=err; other_proc.p_flag=dying; if (absent) other_proc.state=NULL;
@@ -145,6 +159,7 @@ int call(struct orbis_sysctl_args *ap) {
  return r;
 }
 int delegated(void) { return native_calls; }
+int replacements(void) { return write_locks; }
 void set_title(int t) { self_state.title = t; }
 int signalled(void) { return signals; }
 int logged(void) { return logs; }
@@ -383,13 +398,78 @@ class SonySysctl(unittest.TestCase):
             for new, newlen in ((b'1234', 4), (b'', 0), (None, 1)):
                 self.assertEqual(self.invoke(mib, new=new, newlen=newlen)[0], 1234)
 
-    def test_writes_remain_delegated(self):
-        for mib in ([1, 14, 35, 10], [1, 14, 41], [1, 0x53434501], [6, 7], [7, 0x53434502],
+    def test_other_writes_remain_delegated(self):
+        for mib in ([1, 14, 41], [1, 0x53434501], [6, 7], [7, 0x53434502],
                     [1, 0x53434503]):
             self.assertEqual(self.invoke(mib, new=b'1234')[0], 1234)
-        for mib in ([1, 14, 35, 10], [1, 14, 41], [1, 0x53434501]):
+        for mib in ([1, 14, 41], [1, 0x53434501]):
             self.assertEqual(self.invoke(mib, new=b'', newlen=0)[0], 1234)
             self.assertEqual(self.invoke(mib, newlen=1)[0], 1234)
+
+    def test_appinfo_system_writes_self_and_child(self):
+        # ASSUMED policy: reset's listed/system caller may set either pid.
+        for pid in (10, 20):
+            data = bytes((i + pid) % 256 for i in range(72))
+            self.assertEqual(self.invoke([1, 14, 35, pid], old=False,
+                                         length=False, new=data)[0], 0)
+            self.assertEqual(self.invoke([1, 14, 35, pid], data=data)[:2], (0, 72))
+        self.assertEqual(self.lib.replacements(), 2)
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_appinfo_title_cannot_write_even_self(self):
+        self.lib.set_title(1)
+        for pid in (10, 20):
+            rc, n, buf = self.invoke([1, 14, 35, pid], new=b'X' * 72)
+            self.assertEqual((rc, n, buf[:72]), (errno.EPERM, 80, b'\xa5' * 72))
+            self.assertEqual(self.invoke([1, 14, 35, pid], data=bytes(72))[0], 0)
+        self.assertEqual(self.lib.replacements(), 0)
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_appinfo_write_size_shape_and_input_faults(self):
+        for size in (0, 1, 71, 73, 4096):
+            self.assertEqual(self.invoke([1, 14, 35, 10], new=b'X' * size)[0], errno.EINVAL)
+        for newlen in (1, 71, 73):
+            self.assertEqual(self.invoke([1, 14, 35, 10], newlen=newlen)[0], errno.EINVAL)
+        # Exact size with NULL or inaccessible new is a copyin fault.
+        self.assertEqual(self.invoke([1, 14, 35, 10], newlen=72)[0], errno.EFAULT)
+        mib = (C.c_int * 4)(1, 14, 35, 10)
+        self.assertEqual(self.lib.call(C.byref(Args(mib, 4, None, None, 1, 72))), errno.EFAULT)
+        for mib in ([1, 14, 35], [1, 14, 35, 10, 0]):
+            self.assertEqual(self.invoke(mib, new=b'X' * 72)[0], errno.EINVAL)
+        self.assertEqual(self.invoke([1, 14, 35, 10], data=bytes(72))[0], 0)
+        self.assertEqual(self.lib.replacements(), 0)
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_appinfo_write_target_checks(self):
+        for pid in (-1, 0, 30, 2147483647):
+            self.assertEqual(self.invoke([1, 14, 35, pid], new=b'X'*72)[0], errno.ESRCH)
+        for visibility, dying, absent, error in ((errno.EPERM, 0, 0, errno.EPERM),
+                                                (errno.ESRCH, 0, 0, errno.ESRCH),
+                                                (0, 1, 0, errno.ESRCH),
+                                                (0, 0, 1, errno.ESRCH)):
+            self.lib.policy(visibility, dying, absent)
+            self.assertEqual(self.invoke([1, 14, 35, 20], new=b'X'*72)[0], error)
+        self.lib.policy(0, 0, 0)
+        self.assertEqual(self.invoke([1, 14, 35, 10], data=bytes(72))[0], 0)
+        self.assertEqual(self.lib.replacements(), 0)
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_appinfo_combined_read_write_and_output_errors(self):
+        mib = [1, 14, 35, 20]
+        self.lib.pattern(0x5a)
+        # Return the preceding snapshot and store all 72 new bytes.
+        self.assertEqual(self.invoke(mib, new=b'X'*72, data=b'Z'*72)[:2], (0, 72))
+        self.assertEqual(self.invoke(mib, data=b'X'*72)[0], 0)
+        self.assertEqual(self.invoke(mib, size=71, new=b'Y'*72)[:2], (errno.ENOMEM, 71))
+        for field, pointer in (('old', 1), ('oldlenp', C.cast(1, C.POINTER(C.c_size_t)))):
+            name, buf, n, new = ((C.c_int*4)(*mib), C.create_string_buffer(80),
+                                 C.c_size_t(80), C.create_string_buffer(b'Y'*72))
+            ap = Args(name, 4, C.addressof(buf), C.pointer(n), C.addressof(new), 72)
+            setattr(ap, field, pointer)
+            self.assertEqual(self.lib.call(C.byref(ap)), errno.EFAULT)
+        self.assertEqual(self.invoke(mib, data=b'X'*72)[0], 0)
+        self.assertEqual(self.lib.replacements(), 1)
+        self.assertEqual(self.lib.delegated(), 0)
 
     def test_malformed_mibs_and_user_faults(self):
         for mib in ([1], [1]*25, [1, 14, 35], [1, 14, 35, 10, 0], [1, 14, 41, 10]):
@@ -423,6 +503,7 @@ class FreeBSDCompilation(unittest.TestCase):
                     ('kernel/sys/compat/sce/sce_sysctl.c',
                      ['-D_KERNEL', '-DKLD_MODULE', '-Wno-unused-parameter']),
                     ('tests/orbis/images/sysctl_sony.c', []),
+                    ('tests/orbis/images/appinfo_write.c', []),
                     ('tests/orbis/images/sysctl_sony_native.c', [])):
                 with self.subTest(source=source):
                     result = subprocess.run([*common, *flags, str(REPO / source)],

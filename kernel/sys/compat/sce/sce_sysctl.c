@@ -1,8 +1,9 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Orbis 202 read adapter. Never registers native sysctl nodes. In particular
- * Sony 1.14.35.pid must not reach FreeBSD's KERN_PROC_ENV. Nonempty writes
+ * Orbis 202 adapter. Never registers native sysctl nodes. In particular
+ * Sony 1.14.35.pid must not reach FreeBSD's KERN_PROC_ENV. Appinfo writes
+ * affect only visible Sony process state (t2-appinfo-write.md). Other writes
  * pass through to FreeBSD; a Sony process runs only in a jail (op-gf6.24),
  * so FreeBSD itself refuses a write unless the OID is CTLFLAG_PRISON or
  * CTLFLAG_ANYBODY (this closed op-s98.11). name2oid is a meta operation.
@@ -246,11 +247,25 @@ sce_sysctl_title(struct thread *td)
 static int
 sce_sysctl_appinfo(struct thread *td, int pid, struct orbis_sysctl_args *uap)
 {
-	uint8_t info[SCE_APPINFO_SIZE];
+	uint8_t info[SCE_APPINFO_SIZE], newinfo[SCE_APPINFO_SIZE];
 	struct sce_proc *sp;
 	struct proc *p;
+	bool write;
 	int error;
 
+	write = uap->new != NULL || uap->newlen != 0;
+	if (write) {
+		/* READ: SetAppInfo writes exactly 0x48 bytes, without a read.
+		 * ASSUMED: only listed/system profiles may write, including self.
+		 * A fork child inherits that identity (ADR-013). */
+		if (uap->newlen != sizeof(newinfo))
+			return (EINVAL);
+		if (sce_sysctl_title(td))
+			return (EPERM);
+		error = copyin(uap->new, newinfo, sizeof(newinfo));
+		if (error != 0)
+			return (error);
+	}
 	if (pid <= 0 || (p = pfind(pid)) == NULL)
 		return (ESRCH);
 	/* pfind returns a locked process. p_emuldata may belong to another ABI. */
@@ -269,8 +284,22 @@ sce_sysctl_appinfo(struct thread *td, int pid, struct orbis_sysctl_args *uap)
 	sx_slock(&sp->lock);
 	memcpy(info, sp->appinfo, sizeof(info));
 	sx_sunlock(&sp->lock);
+	if (!write) {
+		sce_proc_release(sp);
+		return (sce_sysctl_out(uap, info, sizeof(info)));
+	}
+	/* As for a native sysctl, return the old value before accepting a new
+	 * one. User faults/short old buffers leave the record untouched. The
+	 * snapshot and replacement are separate operations, not an exchange.
+	 * No proc or SCE lock spans user memory access. */
+	error = sce_sysctl_out(uap, info, sizeof(info));
+	if (error == 0) {
+		sx_xlock(&sp->lock);
+		memcpy(sp->appinfo, newinfo, sizeof(newinfo));
+		sx_xunlock(&sp->lock);
+	}
 	sce_proc_release(sp);
-	return (sce_sysctl_out(uap, info, sizeof(info)));
+	return (error);
 }
 
 int
@@ -322,7 +351,15 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 		val = SCE_PAGE_SIZE;
 		return (sce_sysctl_out(uap, &val, sizeof(val)));
 	}
-	/* No change to write handling, including a non-NULL zero-length new. */
+	/* Shadow the whole Sony appinfo subtree before native write dispatch;
+	 * malformed writes must not reach FreeBSD's KERN_PROC_ENV either. */
+	if (uap->namelen >= 3 && name[0] == CTL_KERN &&
+	    name[1] == KERN_PROC && name[2] == SCE_KERN_PROC_APPINFO) {
+		if (uap->namelen != 4)
+			return (EINVAL);
+		return (sce_sysctl_appinfo(td, name[3], uap));
+	}
+	/* Other writes retain native jail/privilege checks. */
 	if (uap->new != NULL || uap->newlen != 0)
 		return (sys___sysctl(td, (struct __sysctl_args *)uap));
 	if (name[0] == CTL_SYSCTL) {
@@ -343,11 +380,6 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 	}
 	if (name[0] == CTL_KERN && name[1] == KERN_PROC &&
 	    uap->namelen >= 3) {
-		if (name[2] == SCE_KERN_PROC_APPINFO) {
-			if (uap->namelen != 4)
-				return (EINVAL);
-			return (sce_sysctl_appinfo(td, name[3], uap));
-		}
 		if (name[2] == SCE_KERN_PROC_41) {
 			if (uap->namelen != 3)
 				return (EINVAL);

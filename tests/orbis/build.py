@@ -713,10 +713,11 @@ def main():
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
 
-    exe = build_image(cc, lld, "fork_orbis", [os.path.join(IMAGES, "sce_crt.S"),
-                      os.path.join(IMAGES, "fork_child.S"),
-                      os.path.join(IMAGES, "fork_orbis.c")], objdir)
-    os.replace(exe, os.path.join(dest, "fork_orbis"))
+    for name in ("fork_orbis", "appinfo_write"):
+        exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
+                          os.path.join(IMAGES, "fork_child.S"),
+                          os.path.join(IMAGES, name + ".c")], objdir)
+        os.replace(exe, os.path.join(dest, name))
     for name in ("fork_native", "fork_driver"):
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                            os.path.join(IMAGES, name + ".c")], objdir)

@@ -1087,6 +1087,9 @@ def guest_checks(r, manifest):
                      "do sleep 1; i=$((i+1)); done; "
                      "S=/system/sys/SceSysCore.elf; R=/tmp/authinfo-root; "
                      "./authinfo title $P $$; echo title-rc=$?; "
+                     "./appinfo_write; echo appinfo-title-rc=$?; "
+                     "mkdir -p /system/sys && cp -f appinfo_write $S && "
+                     "timeout -k 2 20 $S system; echo appinfo-system-rc=$?; "
                      "mkdir -p /system/sys && cp authinfo $S && $S $S $P $$; echo listed-rc=$?; "
                      "ln -sf $S /tmp/authinfo-link && /tmp/authinfo-link $S $P $$; echo link-rc=$?; "
                      "rm -rf $R && mkdir -p $R/system/sys && cp authinfo $R$S && "
@@ -1099,7 +1102,14 @@ def guest_checks(r, manifest):
         r.image("tests/orbis/images/authinfo.c", o)
         r.image("tests/orbis/images/authinfo_idps.c", o)
         r.image("tests/orbis/images/authinfo_native.c", o)
+        r.image("tests/orbis/images/appinfo_write.c", o)
         rcs = rc_of(o)
+        appinfo_checks = contracts.check_names("tests/orbis/images/appinfo_write.c",
+                            Path(REPO, "tests/orbis/images/appinfo_write.c").read_text())
+        r.check("appinfo writes: system profile, child identity and independent records",
+                all(rcs.get(k) == 0 for k in ("appinfo-title-rc", "appinfo-system-rc"))
+                and appinfo_checks <= set(re.findall(r"^ok   (.+)$", o, re.M))
+                and "FAIL" not in o, o)
         r.check("Orbis authinfo: title, listed path, symlink, chroot and jail",
                 "staged-exists" not in rcs
                 and all(rcs.get(k) == 0 for k in ("title-rc", "listed-rc", "link-rc", "chroot-rc",
