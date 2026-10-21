@@ -1,0 +1,89 @@
+struct actor { struct proc p;struct sce_proc sp;struct thread td;struct ucred cred; };
+static struct actor actors[8];
+static struct prison prisons[4];
+void setup(void) {
+ copy_fault_address=0;
+ memset(actors,0,sizeof(actors));memset(prisons,0,sizeof(prisons));memset(&prison0,0,sizeof(prison0));
+ mtx_init(&prison0.pr_mtx,"",0,0);
+ for(int i=0;i<4;i++){mtx_init(&prisons[i].pr_mtx,"",0,0);prisons[i].pr_parent=&prison0;}
+ prisons[1].pr_parent=&prisons[0];
+ for(int i=0;i<8;i++) {
+  struct actor *a=&actors[i];pthread_mutex_init(&a->sp.lock.m,0);
+  a->p=(struct proc){sce_exec_sysvec,&a->sp,100+i};
+  a->cred.cr_prison=&prison0;
+  a->td.td_proc=&a->p;a->td.td_ucred=&a->cred;a->td.td_tid=1000+i;
+ }
+ ipmi_init(0);
+}
+int probe(int actor,uint32_t op,uint32_t kid,void *arg,size_t n,int32_t *result) {
+ struct orbis_ipmimgr_call_args u={op,kid,result,arg,n,0x1234};
+ current=&actors[actor].td;
+ int e=sys_orbis_ipmimgr_call(current,&u);
+ if(consumed){osd_free_reserved(consumed);consumed=0;}
+ return e;
+}
+void detach(int actor) {
+ struct actor *a=&actors[actor];struct sce_ipmi_owner *o=a->sp.ipmi;a->sp.ipmi=0;sce_ipmi_detach(o);
+}
+int teardown(void) {
+ for(int i=0;i<8;i++)detach(i);
+ if(prison0.osd){osd_destructor(prison0.osd);prison0.osd=0;}
+ for(int i=0;i<4;i++)if(prisons[i].osd){osd_destructor(prisons[i].osd);prisons[i].osd=0;}
+ for(int i=0;i<8;i++)pthread_mutex_destroy(&actors[i].sp.lock.m);
+ for(int i=0;i<4;i++)mtx_destroy(&prisons[i].pr_mtx);
+ mtx_destroy(&prison0.pr_mtx);
+ return allocations;
+}
+void native(int actor) { actors[actor].p.p_sysent=0; }
+void jail(int actor,int n) { actors[actor].cred.cr_prison=&prisons[n]; }
+int attach_to(int actor,int n) { return ipmi_attach(&prisons[n],&actors[actor].td); }
+void interrupt(int actor,int error) {
+ struct actor *a=&actors[actor];struct sce_ipmi_domain *d=a->sp.ipmi->domain;
+ mtx_lock(&d->lock);a->td.interrupt=error;cv_broadcast(&d->changed);mtx_unlock(&d->lock);
+}
+uint64_t bytes(int actor) {
+ struct sce_ipmi_domain *d=actors[actor].sp.ipmi->domain;
+ mtx_lock(&d->lock);uint64_t v=d->bytes;mtx_unlock(&d->lock);return v;
+}
+int request_state(int actor) {
+ struct sce_ipmi_owner *o=actors[actor].sp.ipmi;if(!o)return -1;
+ struct sce_ipmi_domain *d=o->domain;
+ mtx_lock(&d->lock);struct ipmi_request *r=TAILQ_FIRST(&d->requests);
+ int state=r ? r->state : -1;mtx_unlock(&d->lock);return state;
+}
+void spurious(int actor) {
+ struct sce_ipmi_domain *d=actors[actor].sp.ipmi->domain;
+ mtx_lock(&d->lock);cv_broadcast(&d->changed);mtx_unlock(&d->lock);
+}
+
+unsigned requests(int actor) {
+ struct sce_ipmi_domain *d=actors[actor].sp.ipmi->domain;
+ mtx_lock(&d->lock);unsigned n=0;struct ipmi_request *r;
+ TAILQ_FOREACH(r,&d->requests,link)n++;
+ mtx_unlock(&d->lock);return n;
+}
+void next_kid(int actor,uint32_t kid) {
+ struct sce_ipmi_domain *d=actors[actor].sp.ipmi->domain;
+ mtx_lock(&d->lock);d->next_kid=kid;mtx_unlock(&d->lock);
+}
+
+void gate_at(uint64_t address) { copy_gate_state=0;copy_gate_address=address; }
+int gate_waiting(void) { return copy_gate_state==1; }
+void release_gate(void) {
+ pthread_mutex_lock(&copy_gate_mutex);copy_gate_address=0;copy_gate_state=2;
+ pthread_cond_broadcast(&copy_gate_cv);pthread_mutex_unlock(&copy_gate_mutex);
+}
+
+/* Independent kernel thread in the same server image. */
+int probe_dispatcher(int actor,uint32_t kid,void *arg,int32_t *result) {
+ struct thread td={.td_proc=&actors[actor].p,.td_ucred=&actors[actor].cred,
+  .td_tid=2000+actor};
+ struct orbis_ipmimgr_call_args u={0x201,kid,result,arg,32,0x1234};
+ current=&td;
+ return sys_orbis_ipmimgr_call(&td,&u);
+}
+unsigned waiters(int actor) {
+ struct sce_ipmi_domain *d=actors[actor].sp.ipmi->domain;
+ mtx_lock(&d->lock);unsigned n=d->changed.waiters;mtx_unlock(&d->lock);return n;
+}
+void fault_at(uint64_t address) { copy_fault_address=address; }

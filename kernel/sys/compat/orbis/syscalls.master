@@ -408,7 +408,19 @@
 		    int pid
 		);
 	}
-611-648	AUE_NULL	UNIMPL	nosys
+611-621	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2010]
+622	AUE_NULL	STD {
+		int orbis_ipmimgr_call(
+		    uint32_t op,
+		    uint32_t kid,
+		    _Out_ int32_t *result,
+		    _In_ const void *args,
+		    size_t args_size,
+		    uint64_t cookie
+		);
+	}
+623-648	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2310]
 649	AUE_NULL	STD {
 		int dynlib_get_obj_member(

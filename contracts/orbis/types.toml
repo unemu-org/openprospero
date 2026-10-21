@@ -422,3 +422,352 @@ fact = "read:libkernel.sprx@11.00#0x1e400"   # bit 26 of the u32 at +0x28 after 
 name = "unknown"
 offset = 0x48
 size = 0x40
+
+[[struct]]
+name = "sce_ipmi_create"
+header = "compat/sce/sce_ipmi.h"
+size = 24
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x3ee0"
+
+[[struct.field]]
+name = "object"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "name"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "config"
+offset = 16
+size = 8
+
+[[struct]]
+name = "sce_ipmi_session"
+header = "compat/sce/sce_ipmi.h"
+size = 16
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x40c0"
+
+[[struct.field]]
+name = "object"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "config"
+offset = 8
+size = 8
+
+[[struct]]
+name = "sce_ipmi_connect"
+header = "compat/sce/sce_ipmi.h"
+size = 32
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x42f0"
+
+[[struct.field]]
+name = "data"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "size"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "result"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "timeout"
+offset = 24
+size = 8
+
+[[struct]]
+name = "sce_ipmi_receive"
+header = "compat/sce/sce_ipmi.h"
+size = 32
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x41b0"
+
+[[struct.field]]
+name = "data"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "capacity"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "control"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "optional"
+offset = 24
+size = 8
+
+[[struct]]
+name = "sce_ipmi_invoke"
+header = "compat/sce/sce_ipmi.h"
+size = 48
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x46c0"
+
+[[struct.field]]
+name = "method"
+offset = 0
+size = 4
+
+[[struct.field]]
+name = "inputs"
+offset = 4
+size = 4
+
+[[struct.field]]
+name = "outputs"
+offset = 8
+size = 4
+
+[[struct.field]]
+name = "in"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "out"
+offset = 24
+size = 8
+
+[[struct.field]]
+name = "result"
+offset = 32
+size = 8
+
+[[struct.field]]
+name = "mode"
+offset = 40
+size = 4
+
+[[struct]]
+name = "sce_ipmi_reply"
+header = "compat/sce/sce_ipmi.h"
+size = 24
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x4790"
+
+[[struct.field]]
+name = "result"
+offset = 0
+size = 4
+
+[[struct.field]]
+name = "count"
+offset = 4
+size = 4
+
+[[struct.field]]
+name = "buffers"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "mode"
+offset = 16
+size = 4
+
+[[struct]]
+name = "sce_ipmi_data"
+header = "compat/sce/sce_ipmi.h"
+size = 16
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x926"
+
+[[struct.field]]
+name = "data"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "size"
+offset = 8
+size = 8
+
+[[struct]]
+name = "sce_ipmi_buffer"
+header = "compat/sce/sce_ipmi.h"
+size = 24
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x926"
+
+[[struct.field]]
+name = "data"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "capacity"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "actual"
+offset = 16
+size = 8
+
+[[struct]]
+name = "sce_ipmi_control"
+header = "compat/sce/sce_ipmi.h"
+size = 24
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x1d90"
+
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "kind"
+offset = 8
+size = 4
+
+[[struct.field]]
+name = "kid"
+offset = 12
+size = 4
+
+[[struct.field]]
+name = "object"
+offset = 16
+size = 8
+
+[[struct]]
+name = "sce_ipmi_server_config"
+header = "compat/sce/sce_ipmi.h"
+size = 56
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x1913"
+
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "input_size"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "output_size"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "flags"
+offset = 24
+size = 12
+
+[[struct.field]]
+name = "user_data"
+offset = 40
+size = 8
+
+[[struct.field]]
+name = "handler"
+offset = 48
+size = 8
+
+[[struct]]
+name = "sce_ipmi_client_config"
+header = "compat/sce/sce_ipmi.h"
+size = 336
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x44c"
+
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "sync_count"
+offset = 8
+size = 4
+
+[[struct.field]]
+name = "sync_input"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "sync_output"
+offset = 24
+size = 8
+
+[[struct.field]]
+name = "async_count"
+offset = 32
+size = 4
+
+[[struct.field]]
+name = "async_input"
+offset = 40
+size = 8
+
+[[struct.field]]
+name = "async_output"
+offset = 48
+size = 8
+
+[[struct.field]]
+name = "queues"
+offset = 56
+size = 4
+
+[[struct.field]]
+name = "queue_size"
+offset = 64
+size = 256
+
+[[struct.field]]
+name = "parameter"
+offset = 320
+size = 4
+
+[[struct.field]]
+name = "flags"
+offset = 324
+size = 4
+
+[[struct.field]]
+name = "user_data"
+offset = 328
+size = 8
+
+[[struct]]
+name = "sce_ipmi_session_config"
+header = "compat/sce/sce_ipmi.h"
+size = 16
+align = 8
+fact = "read:libSceIpmi.sprx@11.00#0x385e"
+
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "user_data"
+offset = 8
+size = 8

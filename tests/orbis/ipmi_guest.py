@@ -1,0 +1,138 @@
+"""Guest orchestration and strict result oracles; imported by run.py.
+The native shell execs two independent Orbis images. It never uses Orbis fork.
+"""
+
+
+def markers(out):
+    return [line[5:] for line in out.splitlines() if line.startswith('ok   ')]
+
+
+def pair_ok(out, mode, rc_of):
+    codes = rc_of(out)
+    if 'FAIL' in out or codes.get('client-rc') != 0 or codes.get('server-rc') != 0:
+        return False
+    got = markers(out)
+    if mode == 'reject':
+        return (got.count('ipmi handshake has separate result') == 1
+                and got.count('ipmi 201 record and untouched tails') == 1
+                and 'ipmi destroy server' in got)
+    common = {'ipmi handshake has separate result', 'ipmi destroy session',
+              'ipmi 202 B0 record stops dispatcher', 'ipmi destroy server'}
+    if not common <= set(got):
+        return False
+    if mode == 'clientdeath':
+        return 'ipmi client death rejects delivered reply' in got
+    if mode == 'signal-invoke' and not {
+            'ipmi EINTR in signal mcontext', 'ipmi delivered invoke interrupted',
+            'ipmi interrupted invoke retry consumes reply',
+            'ipmi session usable after signal'} <= set(got):
+        return False
+    required = {'ipmi live connection keeps server EBUSY', 'ipmi 0x30013 opaque 12-byte response',
+                'ipmi disconnect 310/222', 'ipmi destroy client',
+                'ipmi stale KID returns ENOENT', 'ipmi missing name timeout EAGAIN'}
+    return (required <= set(got) and got.count('ipmi two-process sync') == 10
+            and got.count('ipmi 201 record and untouched tails') == (14 if mode == 'terminate' else 13)
+            and (mode != 'terminate' or {'ipmi terminateConnection',
+                                       'ipmi A0 does not complete disconnect'} <= set(got)))
+
+
+# Every wait is bounded. A failed prerequisite exits the subshell through the
+# trap, which kills and reaps both exec'd images and closes control FIFOs.
+PRELUDE = r'''
+(
+set -u
+p=/tmp/op-ipmi-$$
+s= c=
+cleanup() {
+    [ -z "$s" ] || { kill -KILL "$s" 2>/dev/null || :; wait "$s" 2>/dev/null || :; }
+    [ -z "$c" ] || { kill -KILL "$c" 2>/dev/null || :; wait "$c" 2>/dev/null || :; }
+    rm -f "$p.s" "$p.c" "$p.go" "$p.client"
+}
+trap cleanup EXIT HUP INT TERM
+waitline() {
+    i=0
+    until grep -q "$1" "$2" 2>/dev/null; do
+        i=$((i+1)); [ "$i" -lt 100 ] || { echo FAIL-ipmi-wait; exit 1; }
+        sleep .05
+    done
+}
+waitblocked() {
+    i=0
+    until ps -o wchan= -p "$1" | grep -q '^ *ipmi *$'; do
+        i=$((i+1)); [ "$i" -lt 100 ] || { echo FAIL-ipmi-block; exit 1; }
+        sleep .05
+    done
+}
+'''
+
+
+def pair_command(mode):
+    # FIFO RDWR opens never wait for a counterpart. Child processes inherit
+    # only their intended read side; parent holds the write descriptors.
+    cmd = PRELUDE + '\n'
+    if mode in ('clientdeath', 'signal-invoke', 'serverdeath'):
+        cmd += 'mkfifo "$p.go"; exec 3<>"$p.go"\n'
+        server_in = '<&3 3<&-'
+    else:
+        server_in = '</dev/null'
+    if mode == 'terminate':
+        cmd += 'mkfifo "$p.client"; exec 4<>"$p.client"\n'
+        client_in = '<&4 4<&-'
+    else:
+        client_in = '</dev/null'
+    cmd += f'./ipmi_server {mode} {server_in} >"$p.s" 2>&1 & s=$!\n'
+    cmd += 'waitline IPMI-READY "$p.s"\n'
+    cmd += f'./ipmi_client {mode} {client_in} >"$p.c" 2>&1 & c=$!\n'
+    if mode in ('clientdeath', 'signal-invoke', 'serverdeath'):
+        cmd += 'waitline IPMI-DELIVERED "$p.s"\n'
+        if mode == 'serverdeath':
+            cmd += 'kill -KILL "$s"; wait "$s"; echo killed-server-rc=$?; s=\n'
+        elif mode == 'clientdeath':
+            cmd += 'kill -KILL "$c"; wait "$c"; echo killed-client-rc=$?; c=\n'
+            cmd += 'echo client-rc=0\nprintf G >&3\n'
+        else:
+            cmd += 'waitblocked "$c"\nkill -USR1 "$c"\nwaitline IPMI-INTERRUPTED "$p.c"\nprintf G >&3\n'
+    elif mode == 'terminate':
+        cmd += 'waitline IPMI-A0 "$p.s"\nprintf G >&4\n'
+    cmd += '[ -z "$c" ] || { wait "$c"; echo client-rc=$?; c=; }\n'
+    if mode == 'serverdeath':
+        cmd += 'echo server-rc=0\n'
+    else:
+        cmd += 'wait "$s"; echo server-rc=$?; s=\n'
+    cmd += 'cat "$p.s" "$p.c"\n)'
+    return cmd
+
+
+def signal_command(image, mode):
+    return (PRELUDE + f'\n./{image} {mode} >"$p.s" 2>&1 & s=$!\n'
+            + ('waitline IPMI-READY "$p.s"\n' if image == 'ipmi_server'
+               else 'waitline IPMI-WAITING "$p.s"\n')
+            + 'waitblocked "$s"\nkill -USR1 "$s"\nwait "$s"; echo signal-rc=$?; s=\ncat "$p.s"\n)')
+
+
+def check_ipmi(r, rc_of):
+    for mode in ('normal', 'reject', 'terminate', 'serverdeath', 'clientdeath', 'signal-invoke'):
+        out = r.sh('timeout -k 2 20 sh -c ' + shell_quote(pair_command(mode)), timeout=40)
+        r.image('tests/orbis/images/ipmi_client.c', out)
+        r.image('tests/orbis/images/ipmi_server.c', out)
+        if mode == 'serverdeath':
+            good = (rc_of(out).get('killed-server-rc') == 137 and rc_of(out).get('client-rc') == 0
+                    and 'ipmi server death wakes sync client' in markers(out) and 'FAIL' not in out)
+        else:
+            good = pair_ok(out, mode, rc_of)
+            if mode == 'clientdeath':
+                good = good and rc_of(out).get('killed-client-rc') == 137
+        r.check('IPMI two Orbis processes: ' + mode, good, out)
+    for image, mode in (('ipmi_server', 'signal-receive'), ('ipmi_client', 'signal-connect')):
+        out = r.sh('timeout -k 2 20 sh -c ' + shell_quote(signal_command(image, mode)), timeout=40)
+        r.check('IPMI EINTR: ' + mode, rc_of(out).get('signal-rc') == 0
+                and 'ipmi EINTR in signal mcontext' in markers(out) and 'FAIL' not in out, out)
+    out = r.sh('./ipmi_native; echo native-ipmi-rc=$?')
+    r.image('tests/orbis/images/ipmi_native.c', out)
+    r.check('IPMI native ABI rejection', rc_of(out).get('native-ipmi-rc') == 0
+            and 'ipmi native process rejected' in markers(out) and 'FAIL' not in out, out)
+
+
+def shell_quote(text):
+    import shlex
+    return shlex.quote(text)

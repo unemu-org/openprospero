@@ -404,6 +404,18 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* orbis_ipmimgr_call */
+	case 622: {
+		struct orbis_ipmimgr_call_args *p = params;
+		uarg[a++] = p->op; /* uint32_t */
+		uarg[a++] = p->kid; /* uint32_t */
+		uarg[a++] = (intptr_t)p->result; /* int32_t * */
+		uarg[a++] = (intptr_t)p->args; /* const void * */
+		uarg[a++] = p->args_size; /* size_t */
+		uarg[a++] = p->cookie; /* uint64_t */
+		*n_args = 6;
+		break;
+	}
 	/* dynlib_get_obj_member */
 	case 649: {
 		struct dynlib_get_obj_member_args *p = params;
@@ -1073,6 +1085,31 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_ipmimgr_call */
+	case 622:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		case 1:
+			p = "uint32_t";
+			break;
+		case 2:
+			p = "userland int32_t *";
+			break;
+		case 3:
+			p = "userland const void *";
+			break;
+		case 4:
+			p = "size_t";
+			break;
+		case 5:
+			p = "uint64_t";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* dynlib_get_obj_member */
 	case 649:
 		switch (ndx) {
@@ -1332,6 +1369,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_budget_get_ptype */
 	case 610:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_ipmimgr_call */
+	case 622:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

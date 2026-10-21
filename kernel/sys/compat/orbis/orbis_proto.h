@@ -168,6 +168,14 @@ struct dynlib_get_info_ex_args {
 struct orbis_budget_get_ptype_args {
 	char pid_l_[PADL_(int)]; int pid; char pid_r_[PADR_(int)];
 };
+struct orbis_ipmimgr_call_args {
+	char op_l_[PADL_(uint32_t)]; uint32_t op; char op_r_[PADR_(uint32_t)];
+	char kid_l_[PADL_(uint32_t)]; uint32_t kid; char kid_r_[PADR_(uint32_t)];
+	char result_l_[PADL_(int32_t *)]; int32_t * result; char result_r_[PADR_(int32_t *)];
+	char args_l_[PADL_(const void *)]; const void * args; char args_r_[PADR_(const void *)];
+	char args_size_l_[PADL_(size_t)]; size_t args_size; char args_size_r_[PADR_(size_t)];
+	char cookie_l_[PADL_(uint64_t)]; uint64_t cookie; char cookie_r_[PADR_(uint64_t)];
+};
 struct dynlib_get_obj_member_args {
 	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
 	char index_l_[PADL_(int)]; int index; char index_r_[PADR_(int)];
@@ -207,6 +215,7 @@ int	sys_orbis_mdbg_service(struct thread *, struct orbis_mdbg_service_args *);
 int	sys_orbis_randomized_path(struct thread *, struct orbis_randomized_path_args *);
 int	sys_dynlib_get_info_ex(struct thread *, struct dynlib_get_info_ex_args *);
 int	sys_orbis_budget_get_ptype(struct thread *, struct orbis_budget_get_ptype_args *);
+int	sys_orbis_ipmimgr_call(struct thread *, struct orbis_ipmimgr_call_args *);
 int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args *);
 int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 
@@ -292,6 +301,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_randomized_path	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_info_ex	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get_ptype	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_ipmimgr_call	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_obj_member	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_list2	AUE_NULL
 

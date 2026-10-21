@@ -32,6 +32,15 @@ Usługi komunikują się swoimi transportami, które kernel obsługuje natywnie.
   → disconnect (`0x3`, 222); 202 budzi dispatcher (`0xb0`); usunięcie serwera z żywym połączeniem
   daje `EBUSY`, połączenie z nieistniejącą nazwą `EAGAIN` po limicie, nieaktualny KID `ENOENT`.
   Async 241 i nazwane otwieranie flag/semaforów wymagają następnej rundy pomiarów.
+  **Stan (krok 1, op-gf6.16, `docs/research/m3-ipmi-step1.md`):** `sce_ipmi.c` obsługuje serwer
+  i klienta (tworzenie, usuwanie), connect z odbiorem 201, sesją 4 i odpowiedzią 212, sync invoke 320
+  z doręczeniem 201 i odpowiedzią 232, disconnect 310/222 i budzenie 202 (`0xb0`). Przestrzeń nazw
+  jest na drzewo jaili (OSD jaila), dane idą copyin → bufor kernela → copyout, jedna blokada domeny
+  z CV. Reguły tymczasowe, niezmierzone na konsoli: żądanie większe niż bufor odbiorczy serwera
+  odpada przed kolejką; jedno wywołanie sync na połączenie; po `EINTR` w doręczonym 320 ponowienie
+  czeka na spóźnioną odpowiedź (serwer wykonuje wywołanie raz); zakończona odpowiedź należy do
+  klienta i zamknięcie jej nie zmienia. Pozostałe operacje zwracają `ENOSYS`. Testy: host
+  (`tests/orbis/test_ipmi.py`) i dwa procesy Orbis w VM (`tests/orbis/test_ipmi_guest.py`).
 - **Najpierw oryginalne usługi (właściciel, 2026-10-20).** Tytuł dostaje usługi od oryginalnego
   SceSysCore i SceShellCore, nie od zamienników, choć start całego łańcucha jest droższy
   (budżety, authinfo, `/user/data`, urządzenia `mbus`, `sbl_srv`, `authmgr`; S22 §6). Otwarte

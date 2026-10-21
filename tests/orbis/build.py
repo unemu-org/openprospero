@@ -47,7 +47,7 @@ IMAGE_CFLAGS = [
     "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fno-pic", "-fno-pie",
     "-mno-red-zone", "-O2", "-g0", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", IMAGES,
     # Frame pointers, as Sony's code has them: ustack() walks rbp (S20).
-    "-fno-omit-frame-pointer",
+    "-fno-omit-frame-pointer", "-I", os.path.join(REPO, "kernel", "sys"),
 ]
 
 
@@ -686,7 +686,7 @@ def main():
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
                  "parallel_orbis", "privileged", "clocks", "boundaries", "start_syscalls",
                  "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "sandbox_path",
-                 "authinfo", "authinfo_idps"):
+                 "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
@@ -716,7 +716,7 @@ def main():
                        [os.path.join(IMAGES, "native_crt.S"),
                         os.path.join(IMAGES, "authinfo_native.c")], objdir)
     os.replace(exe, os.path.join(dest, "authinfo_native"))
-    for name in ("dmem_native", "dmem_driver"):
+    for name in ("dmem_native", "dmem_driver", "ipmi_native"):
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                                          os.path.join(IMAGES, name + ".c")], objdir)
         os.replace(exe, os.path.join(dest, name))

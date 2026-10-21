@@ -2382,7 +2382,10 @@ nr = 622
 name = "ipmimgr_call"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2010]"   # stub @0x2010 (export Hk7iHmGxB18)
 class = "sony"
-status = "missing"
+proto = "int orbis_ipmimgr_call(uint32_t op, uint32_t kid, _Out_ int32_t *result, _In_ const void *args, size_t args_size, uint64_t cookie);"
+status = "partial"
+test = "tests/orbis/images/ipmi_client.c#ipmi two-process sync"
+# S22 READ + console fixtures; unmeasured policy and missing ops: m3-ipmi-step1.md.
 
 [[syscall]]
 nr = 623

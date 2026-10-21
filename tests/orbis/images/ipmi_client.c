@@ -1,0 +1,84 @@
+/* Own Orbis client, launched independently from ipmi_server by run.py. */
+#include "ipmi_test.h"
+int main(u64 *stack)
+{
+    const char *mode=stack[0]>1 ? (const char *)stack[2] : "normal";
+    int kid,r,hs=SENTINEL,error;
+    uint32_t timeout=2000000;
+    struct sce_ipmi_connect connect={0,0,PTR(&hs),PTR(&timeout)};
+    if(is(mode,"signal-connect")) {
+        enable_signal(); kid=make_client("OpMissingIPMI");
+        connect.timeout=0; out("IPMI-WAITING\n");
+        error=call(0x400,kid,&connect,32,&r);
+        check(error==EINTR,"ipmi connect interrupted"); return fails;
+    }
+    kid=make_client("OpStep1IPMI");
+    if(kid<0)return 80;
+    error=call(0x400,kid,&connect,32,&r);
+    check(!error && !r && hs==(is(mode,"reject") ? -7 : 0),"ipmi handshake has separate result");
+    if(error || fails)return 81;
+    if(is(mode,"reject")) { simple(3,kid); return fails; }
+    if(is(mode,"signal-invoke")) enable_signal();
+    unsigned sizes[5]={0,1,15,16,17};
+    for(unsigned count=1;count<=2;count++) for(unsigned n=0;n<5;n++) {
+        unsigned len=sizes[n];
+        unsigned char in[2][49],outbuf[2][49];
+        struct sce_ipmi_data data[2]; struct sce_ipmi_buffer bufs[2];
+        int method=SENTINEL;
+        fill(in,0x5a,sizeof(in)); fill(outbuf,0xa5,sizeof(outbuf));
+        for(unsigned i=0;i<2;i++) {
+            for(unsigned j=0;j<len;j++)in[i][16+j]=(unsigned char)(j+31*i+n);
+            data[i]=(struct sce_ipmi_data){PTR(in[i]+16),len};
+            bufs[i]=(struct sce_ipmi_buffer){PTR(outbuf[i]+16),len,~0UL};
+        }
+        struct sce_ipmi_invoke a={.method=0x22550001,.inputs=count,.outputs=count,
+            .in=PTR(data),.out=PTR(bufs),.result=PTR(&method),.mode=1};
+        if(!is(mode,"normal") && !is(mode,"terminate") && !is(mode,"signal-invoke")) {
+            out("IPMI-WAITING\n"); error=call(0x320,kid,&a,48,&r);
+            check(is(mode,"serverdeath") && error==ECONNRESET && method==SENTINEL,
+                "ipmi server death wakes sync client");
+            return fails;
+        }
+        if(is(mode,"signal-invoke") && count==1 && n==0) {
+            error=invoke_with_signal(kid,&a,&r);
+            check(error==EINTR && method==SENTINEL,"ipmi delivered invoke interrupted");
+            out("IPMI-INTERRUPTED\n");
+            /* Same logical call; server must see exactly one delivery. */
+            error=call(0x320,kid,&a,48,&r);
+            check(!error && method==0x2255,"ipmi interrupted invoke retry consumes reply");
+        } else error=call(0x320,kid,&a,48,&r);
+        int ok=!error && !r && method==0x2255;
+        for(unsigned i=0;i<count;i++) {
+            ok &= bufs[i].actual==len && bufs[i].capacity==len && bufs[i].data==PTR(outbuf[i]+16);
+            for(unsigned j=0;j<49;j++)
+                ok &= outbuf[i][j]==(j>=16 && j<16+len ? (unsigned char)(0xc0+j-16+7*i+n) : 0xa5);
+        }
+        check(ok,"ipmi two-process sync");
+        if(is(mode,"signal-invoke") && count==1 && n==1)
+            check(ok,"ipmi session usable after signal");
+    }
+    /* Same 0x30013 shape as measured, supplied by our server fixture. */
+    unsigned char status[12]; int method=SENTINEL;
+    struct sce_ipmi_buffer buf={PTR(status),12,~0UL};
+    struct sce_ipmi_invoke status_call={.method=0x30013,.outputs=1,.out=PTR(&buf),.result=PTR(&method),.mode=1};
+    error=call(0x320,kid,&status_call,48,&r);
+    unsigned char expected[12]={0x0e,0x2c,0x00,0x60,0x01,0x25,0x00,0x60,0x05,0,0,0};
+    check(!error && !r && !method && buf.actual==12 && equal(status,expected,12),"ipmi 0x30013 opaque 12-byte response");
+    if(is(mode,"terminate")) {
+        check(!simple(0x520,kid),"ipmi terminateConnection");
+        /* Server acknowledges receipt through stdin synchronization in run.py. */
+        out("IPMI-TERMINATED\n"); if(!input_byte())return 87;
+    }
+    timeout=1000000; u64 disc=PTR(&timeout);
+    error=call(0x310,kid,&disc,8,&r);
+    check(!error && !r && timeout==0,"ipmi disconnect 310/222");
+    check(!simple(3,kid),"ipmi destroy client");
+    r=SENTINEL; u64 dest=0,ptr=PTR(&dest);
+    error=call(0x467,kid,&ptr,8,&r);
+    check(error==ENOENT && r==SENTINEL,"ipmi stale KID returns ENOENT");
+    kid=make_client("OpMissingIPMI"); hs=SENTINEL; timeout=10000;
+    error=call(0x400,kid,&connect,32,&r);
+    check(error==EAGAIN && hs==SENTINEL && timeout==0,"ipmi missing name timeout EAGAIN");
+    simple(3,kid);
+    return fails;
+}

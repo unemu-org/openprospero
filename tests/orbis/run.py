@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.join(REPO, "tools", "qemu"))
 sys.path.insert(0, HERE)
 from smoke import Channel, Console  # noqa: E402
 import klog  # noqa: E402
+import ipmi_guest  # noqa: E402
 
 # The ENOSYS probes the syscalls image calls, read by the same code that keeps them free of
 # live records (tools/contracts/contracts.py check).
@@ -444,6 +445,7 @@ def main():
         r.check("Sony mmap bits and native MAP_GUARD isolation",
                 mmap_bits_ok(o), o)
         check_dmem(r)
+        ipmi_guest.check_ipmi(r, rc_of)
         o = r.sh("./mname; echo mname-rc=$?; ./mname_native; echo native-mname-rc=$?")
         r.image("tests/orbis/images/mname.c", o)
         r.image("tests/orbis/images/mname_native.c", o)

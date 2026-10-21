@@ -219,6 +219,8 @@ struct sce_mmap_attr {
 	char name[32];               /* ASSUMED capacity incl. NUL; m3-mname.md */
 };
 
+struct sce_ipmi_owner;
+
 /* Per-process state, in p_emuldata. */
 struct sce_proc {
 	struct sx	lock;
@@ -242,6 +244,7 @@ struct sce_proc {
 	uint64_t dmem_map_len, dmem_map_offset;
 	int dmem_map_flags;
 	bool dmem_map_direct;
+	struct sce_ipmi_owner *ipmi; /* independent image owner; detach before release */
 	struct sce_namedobj_table namedobjs; /* process-local; sp->lock */
 	u_int		refs;		/* the process's own, plus sce_proc_hold() */
 };

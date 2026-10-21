@@ -49,6 +49,7 @@ Przy każdym nowym haku i przy każdym rebase na kolejne wydanie 15.x.
 
   | Tożsamość procesu (op-gf6.5) | `vn_vptocnp`, `rootvnode`, `VV_ROOT`, `mnt_vnodecovered`/`v_mountedhere`, `VN_IS_DOOMED`, `cr_prison->pr_root`, `tdsignal`, `pfind`, `p_cansee` | `sce_authinfo.c`, `sce_sysctl.c` |
   | Direct memory (op-gf6.7) | `vm_pager_allocate(OBJT_PHYS)`, `vm_object_*` (referencje, `vm_object_page_remove`), `make_dev`/`destroy_dev` z `d_mmap_single`, `kern_ioctl` | `sce_dmem.c`, `sce_vm.c` |
+  | Sony IPMI (op-gf6.16, krok 1; zależność bez łatek) | `osd_jail_register`/`osd_jail_deregister`, `osd_jail_get`, `osd_jail_set_reserved`, `osd_reserve`/`osd_free_reserved`, `PR_METHOD_ATTACH`, `prison0`, `pr_parent`/`pr_mtx`, `cv_wait_sig`, `cv_timedwait_sig_sbt` (`C_ABSOLUTE`), `sbinuptime`/`SBT_1US`, `refcount_*`; istniejące haki `sce_proc_hold`/detach | `sce_ipmi.c`, `sce_dynlib.c`; polityka i testy: `docs/research/m3-ipmi-step1.md` |
 
 ## Źródła
 

@@ -62,6 +62,12 @@ static void host_free(void *p, int kind) {
 }
 #define malloc(n, kind, flags) host_malloc(n, kind, flags)
 #define free(p, kind) host_free(p, kind)
+struct sce_ipmi_owner { int unused; };
+static int ipmi_detaches;
+static void sce_ipmi_detach(struct sce_ipmi_owner *ipmi) {
+ assert(!sce_locked);
+ if(ipmi) { ipmi_detaches++;free(ipmi,0); }
+}
 struct vm_object { int refs; };
 static void vm_object_deallocate(struct vm_object *o) {
  if(o && --o->refs == 0) free(o,0);
@@ -136,6 +142,12 @@ int mmap_name_present(int p, int old) {
  struct sce_mmap_attr *a=TAILQ_FIRST(&sp->mmap_attrs);
  return a && !strcmp(a->name,"old heap");
 }
+void attach_ipmi(int p) {
+ struct sce_proc *sp=sce_proc_get(&processes[p]);
+ sp->ipmi=malloc(sizeof(*sp->ipmi),0,M_WAITOK|M_ZERO);
+}
+int detached_ipmi(void) { return ipmi_detaches; }
+int held_ipmi_gone(int p) { return held[p]->ipmi == NULL; }
 void detach(int p) { sce_proc_free(&processes[p]); }
 void hold(int p) {
  PROC_LOCK(&processes[p]); held[p]=sce_proc_hold(&processes[p]); PROC_UNLOCK(&processes[p]);
@@ -209,6 +221,16 @@ class NamedObjects(unittest.TestCase):
         self.assertEqual(self.lib.allocations(0), 0, "dmem object leak")
         self.assertEqual(self.lib.allocations(1), 0, "named object leak")
         self.assertEqual(self.lib.allocations(2), 0, "sce_proc leak")
+
+    def test_ipmi_detaches_before_final_process_reference_release(self):
+        self.lib.attach_ipmi(0)
+        self.lib.hold(0)
+        before=self.lib.detached_ipmi()
+        self.lib.detach(0)
+        self.assertEqual(self.lib.detached_ipmi(), before+1)
+        self.assertEqual(self.lib.held_ipmi_gone(0), 1)
+        self.assertGreater(self.lib.allocations(2), 0)
+        self.lib.release(0)
 
     def test_round_trip_copies_name_and_keeps_full_opaque_value(self):
         name = C.create_string_buffer(b"mutex")

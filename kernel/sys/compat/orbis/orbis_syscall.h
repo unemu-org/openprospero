@@ -55,6 +55,7 @@
 #define	ORBIS_SYS_orbis_randomized_path	602
 #define	ORBIS_SYS_dynlib_get_info_ex	608
 #define	ORBIS_SYS_orbis_budget_get_ptype	610
+#define	ORBIS_SYS_orbis_ipmimgr_call	622
 #define	ORBIS_SYS_dynlib_get_obj_member	649
 #define	ORBIS_SYS_dynlib_get_list2	659
 #define	ORBIS_SYS_MAXSYSCALL	1024
