@@ -593,7 +593,10 @@ nr = 99
 name = "netcontrol"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb90]"   # stub @0xb90 (export zsTvhCDrOjQ)
 class = "sony"
-status = "missing"
+# READ argument layouts: docs/research/t2-net-init.md (11.00 libSceNet).
+proto = "int orbis_netcontrol(int fd, int op, _Out_ void *buf, unsigned int size);"
+status = "partial"
+test = "tests/orbis/images/net_init.c#99 netcontrol init seed writes four bytes and rejects unknown operations"
 
 [[syscall]]
 nr = 100
@@ -646,14 +649,20 @@ nr = 113
 name = "socketex"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc70]"   # stub @0xc70 (export pG70GT5yRo4)
 class = "sony"
-status = "missing"
+# READ argument layouts: docs/research/t2-net-init.md (11.00 libSceNet).
+proto = "int orbis_socketex(_In_z_ const char *name, int domain, int type, int protocol);"
+status = "partial"
+test = "tests/orbis/images/net_init.c#113 socketex creates named TCP and UDP sockets and the init scratch socket"
 
 [[syscall]]
 nr = 114
 name = "socketclose"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc90]"   # stub @0xc90 (export t+rTx5NW+qU)
 class = "sony"
-status = "missing"
+# READ argument layouts: docs/research/t2-net-init.md (11.00 libSceNet).
+proto = "int orbis_socketclose(int fd);"
+status = "partial"
+test = "tests/orbis/images/net_init.c#114 socketclose closes the init socket and rejects a stale descriptor"
 
 [[syscall]]
 nr = 116
@@ -817,7 +826,10 @@ nr = 141
 name = "kqueueex"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xeb0]"   # stub @0xeb0 (export 2M+dFM8Wmq4)
 class = "sony"
-status = "missing"
+# READ argument layouts: docs/research/t2-net-init.md (11.00 libSceNet).
+proto = "int orbis_kqueueex(_In_z_ const char *name);"
+status = "partial"
+test = "tests/orbis/images/net_init.c#141 kqueueex creates the epoll queue and 363 delivers socket readiness"
 
 [[syscall]]
 nr = 147

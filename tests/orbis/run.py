@@ -1034,6 +1034,12 @@ def guest_checks(r, manifest):
         r.check("Orbis sandbox path raw ABI and pointer validation",
                 rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("net_init"):
+        o = r.sh(f"{J} ./net_init; echo net-init-rc=$?")
+        r.image("tests/orbis/images/net_init.c", o)
+        r.check("Orbis network init and epoll socket readiness",
+                dmem_ok(o, "net_init.c", "net-init-rc"), o)
+
     if r.group("start_stubs"):
         # op-gf6.11: 532, 605 and 612 as a title's start path calls them, inside the jail.
         o = r.sh(f"{J} ./start_stubs; echo rc=$?")

@@ -94,6 +94,19 @@ Services communicate through their transports, which the kernel handles natively
   libSceNet init through 113 `socketex` / 99 `netcontrol` (`op-mol.5`), and `libkernel_sys.sprx`
   for system processes (`op-mol.6`). Error branches can only be skipped after `main`. The PID 1
   question stays open. Exploration driver: `tests/orbis/syscore_explore.py` (not part of the gate).
+- **Network initialization (op-mol.5, partial).** READ of 11.00 libSceNet identifies
+  `socketex(name, domain, type, protocol)` (113), the four-argument
+  `netcontrol(fd, op, buffer, size)` (99), `socketclose(fd)` (114), and
+  `kqueueex(name)` (141). Sony epoll uses 141 plus the existing 32-byte kevent
+  adapter (363), so ordinary socket readiness comes from FreeBSD kqueue.
+  `sce_net.c` delegates ordinary named sockets to FreeBSD, answers the init seed
+  query `99(-1, 0x14, out, 4)`, and traces copied socket/queue names. Init also
+  requires a type-6 P2P scratch socket and ioctl `0x802450c9`: a provisional
+  adapter retains its READ seed payload for the image, with no P2P data plane.
+  Other type-6 creates and unknown netcontrol operations log and return ENOSYS.
+  Guest group `net_init` and host handler tests cover the boundary. Passing
+  libSceNet/Http2 in an S24 run remains unverified; evidence, limits and console
+  questions: [t2-net-init.md](../research/t2-net-init.md).
 - **Secure processor:** services that depend on the SAMU (keys, savedata, licences) get a layer of
   "fake SBL" stubs with an explicit semantics for each operation. A stub does not pretend to succeed
   where the original would return an error, and every use goes to tracing.

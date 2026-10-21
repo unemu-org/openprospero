@@ -365,6 +365,16 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* orbis_netcontrol */
+	case 99: {
+		struct orbis_netcontrol_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->op; /* int */
+		uarg[a++] = (intptr_t)p->buf; /* void * */
+		uarg[a++] = p->size; /* unsigned int */
+		*n_args = 4;
+		break;
+	}
 	/* getpriority */
 	case 100: {
 		struct getpriority_args *p = params;
@@ -399,6 +409,23 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		iarg[a++] = p->s; /* int */
 		iarg[a++] = p->backlog; /* int */
 		*n_args = 2;
+		break;
+	}
+	/* orbis_socketex */
+	case 113: {
+		struct orbis_socketex_args *p = params;
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		iarg[a++] = p->domain; /* int */
+		iarg[a++] = p->type; /* int */
+		iarg[a++] = p->protocol; /* int */
+		*n_args = 4;
+		break;
+	}
+	/* orbis_socketclose */
+	case 114: {
+		struct orbis_socketclose_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		*n_args = 1;
 		break;
 	}
 	/* gettimeofday */
@@ -546,6 +573,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = (intptr_t)p->path; /* const char * */
 		uarg[a++] = (intptr_t)p->tptr; /* const struct timeval * */
 		*n_args = 2;
+		break;
+	}
+	/* orbis_kqueueex */
+	case 141: {
+		struct orbis_kqueueex_args *p = params;
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		*n_args = 1;
 		break;
 	}
 	/* setsid */
@@ -2192,6 +2226,25 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_netcontrol */
+	case 99:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "userland void *";
+			break;
+		case 3:
+			p = "unsigned int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* getpriority */
 	case 100:
 		switch (ndx) {
@@ -2250,6 +2303,35 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			p = "int";
 			break;
 		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_socketex */
+	case 113:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_socketclose */
+	case 114:
+		switch (ndx) {
+		case 0:
 			p = "int";
 			break;
 		default:
@@ -2505,6 +2587,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 1:
 			p = "userland const struct timeval *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_kqueueex */
+	case 141:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
 			break;
 		default:
 			break;
@@ -4541,6 +4633,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_netcontrol */
+	case 99:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* getpriority */
 	case 100:
 		if (ndx == 0 || ndx == 1)
@@ -4558,6 +4655,16 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* listen */
 	case 106:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_socketex */
+	case 113:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_socketclose */
+	case 114:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
@@ -4643,6 +4750,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* utimes */
 	case 138:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_kqueueex */
+	case 141:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

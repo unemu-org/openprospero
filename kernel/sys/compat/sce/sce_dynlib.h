@@ -255,6 +255,8 @@ struct sce_proc {
 	struct sce_sema_owner *sema; /* semaphore handles, image lifetime */
 	struct sce_ipmi_owner *ipmi; /* independent image owner; detach before release */
 	struct sce_namedobj_table namedobjs; /* process-local; sp->lock */
+	uint8_t net_p2p_seed[16]; /* 54 P2P init, provisional; image lifetime, sp->lock */
+	bool net_p2p_seed_set;
 	u_int		refs;		/* the process's own, plus sce_proc_hold() */
 };
 

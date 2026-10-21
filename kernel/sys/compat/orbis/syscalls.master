@@ -354,7 +354,15 @@
 		    __socklen_t namelen
 		);
 	}
-99	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb90]
+99	AUE_NULL	STD {
+		int orbis_netcontrol(
+		    int fd,
+		    int op,
+		    _Out_ void *buf,
+		    unsigned int size
+		);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xbb0]
 100	AUE_GETPRIORITY	NOPROTO {
 		int getpriority(
@@ -388,7 +396,23 @@
 		    int backlog
 		);
 	}
-107-115	AUE_NULL	UNIMPL	nosys
+107-112	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc70]
+113	AUE_NULL	STD {
+		int orbis_socketex(
+		    _In_z_ const char *name,
+		    int domain,
+		    int type,
+		    int protocol
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc90]
+114	AUE_NULL	STD {
+		int orbis_socketclose(
+		    int fd
+		);
+	}
+115	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xcb0]
 116	AUE_GETTIMEOFDAY	NOPROTO {
 		int gettimeofday(
@@ -524,7 +548,14 @@
 		    _In_ _Contains_long_timet_ const struct timeval *tptr
 		);
 	}
-139-146	AUE_NULL	UNIMPL	nosys
+139-140	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xeb0]
+141	AUE_NULL	STD {
+		int orbis_kqueueex(
+		    _In_z_ const char *name
+		);
+	}
+142-146	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf10]
 147	AUE_SETSID	NOPROTO {
 		int setsid(void);

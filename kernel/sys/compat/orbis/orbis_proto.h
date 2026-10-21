@@ -47,6 +47,24 @@ struct orbis_mprotect_args {
 	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
 	char prot_l_[PADL_(int)]; int prot; char prot_r_[PADR_(int)];
 };
+struct orbis_netcontrol_args {
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+	char op_l_[PADL_(int)]; int op; char op_r_[PADR_(int)];
+	char buf_l_[PADL_(void *)]; void * buf; char buf_r_[PADR_(void *)];
+	char size_l_[PADL_(unsigned int)]; unsigned int size; char size_r_[PADR_(unsigned int)];
+};
+struct orbis_socketex_args {
+	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
+	char domain_l_[PADL_(int)]; int domain; char domain_r_[PADR_(int)];
+	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
+	char protocol_l_[PADL_(int)]; int protocol; char protocol_r_[PADR_(int)];
+};
+struct orbis_socketclose_args {
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+};
+struct orbis_kqueueex_args {
+	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
+};
 struct orbis_sysarch_args {
 	char op_l_[PADL_(int)]; int op; char op_r_[PADR_(int)];
 	char parms_l_[PADL_(char *)]; char * parms; char parms_r_[PADR_(char *)];
@@ -296,6 +314,10 @@ struct dynlib_get_list2_args {
 int	sys_orbis_ioctl(struct thread *, struct orbis_ioctl_args *);
 int	sys_orbis_munmap(struct thread *, struct orbis_munmap_args *);
 int	sys_orbis_mprotect(struct thread *, struct orbis_mprotect_args *);
+int	sys_orbis_netcontrol(struct thread *, struct orbis_netcontrol_args *);
+int	sys_orbis_socketex(struct thread *, struct orbis_socketex_args *);
+int	sys_orbis_socketclose(struct thread *, struct orbis_socketclose_args *);
+int	sys_orbis_kqueueex(struct thread *, struct orbis_kqueueex_args *);
 int	sys_orbis_sysarch(struct thread *, struct orbis_sysarch_args *);
 int	sys_orbis_sysctl(struct thread *, struct orbis_sysctl_args *);
 int	sys_orbis_clock_gettime(struct thread *, struct orbis_clock_gettime_args *);
@@ -406,6 +428,10 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_ioctl	AUE_IOCTL
 #define	ORBIS_SYS_AUE_orbis_munmap	AUE_MUNMAP
 #define	ORBIS_SYS_AUE_orbis_mprotect	AUE_MPROTECT
+#define	ORBIS_SYS_AUE_orbis_netcontrol	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_socketex	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_socketclose	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_kqueueex	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_sysarch	AUE_SYSARCH
 #define	ORBIS_SYS_AUE_orbis_sysctl	AUE_SYSCTL
 #define	ORBIS_SYS_AUE_orbis_clock_gettime	AUE_NULL

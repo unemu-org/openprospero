@@ -51,10 +51,13 @@
 #define	ORBIS_SYS_setpriority	96
 #define	ORBIS_SYS_socket	97
 #define	ORBIS_SYS_connect	98
+#define	ORBIS_SYS_orbis_netcontrol	99
 #define	ORBIS_SYS_getpriority	100
 #define	ORBIS_SYS_bind	104
 #define	ORBIS_SYS_setsockopt	105
 #define	ORBIS_SYS_listen	106
+#define	ORBIS_SYS_orbis_socketex	113
+#define	ORBIS_SYS_orbis_socketclose	114
 #define	ORBIS_SYS_gettimeofday	116
 #define	ORBIS_SYS_getrusage	117
 #define	ORBIS_SYS_getsockopt	118
@@ -72,6 +75,7 @@
 #define	ORBIS_SYS_mkdir	136
 #define	ORBIS_SYS_rmdir	137
 #define	ORBIS_SYS_utimes	138
+#define	ORBIS_SYS_orbis_kqueueex	141
 #define	ORBIS_SYS_setsid	147
 #define	ORBIS_SYS_orbis_sysarch	165
 #define	ORBIS_SYS_setegid	182

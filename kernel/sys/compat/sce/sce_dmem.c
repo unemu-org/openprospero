@@ -24,6 +24,7 @@
 #include <vm/vm_page.h>
 #include <vm/vm_pager.h>
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_net.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 
@@ -241,6 +242,8 @@ sys_orbis_ioctl(struct thread *td, struct orbis_ioctl_args *uap)
 	int error;
 
 	/* Match native ioctl's truncation, including sign-extended commands. */
+	if ((uint32_t)uap->com == SCE_NET_P2P_INIT)
+		return (sce_net_ioctl(td, uap->fd, uap->data));
 	if ((uint32_t)uap->com != SCE_DMEM_ALLOCATE)
 		return (sys_ioctl(td, &native));
 	error = copyin(uap->data, &io.arg, sizeof(io.arg));
