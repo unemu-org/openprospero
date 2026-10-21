@@ -60,7 +60,7 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 ## Build & Test
 
-Nothing builds yet. The kernel build and VM image come with F3 (`op-5ry.3`).
+`tools/check.sh all` builds the kernel and the VM image and runs the gate (chapters 12 and 13).
 
 ## Architecture Overview
 
@@ -94,9 +94,9 @@ never go there. Before adding one, check `bd memories <keyword>` and update inst
 
 ### Beads layout
 
-- Epic `op-5ry`: architecture spikes. `F1`–`F4` are foundations (type `task`, label `fundament`).
-  `S01`–`S18` are spikes (type `spike`, label `spike`). Titles start with the spike key, e.g.
-  `S04: …`.
+- Spikes have type `spike` and label `spike`; titles start with the spike key, e.g. `S04: …`.
+  They live under the target epic they serve. The old spike epic `op-5ry` (`S01`–`S23`, foundations
+  `F1`–`F4`) is closed.
 - Work is organised by **target epics** that end in a demo (owner decision 2026-10-21): `op-4h1` T1
   host app starts like a title (no services), `op-mol` T2 original Sony services boot, `op-hdt` T3
   title talks to the services, `op-gjz` T4 game loop without graphics, `op-xe1` T5 graphics (M5;
@@ -132,7 +132,7 @@ milestone task written as target code with review. Prototypes merged before S02 
    `--deps discovered-from:<spike id>`, update the risk map in
    `docs/architecture/15-risks.md`, then close the spike with a reason that says the hypothesis
    failed and names the plan B bead.
-5. A new unknown found during work becomes a new spike under `op-5ry` with
+5. A new unknown found during work becomes a new spike under the target epic it serves, with
    `--deps discovered-from:<id>` and a row in the risk map.
 6. When a spike runs past its time box, write down what is known and ask the owner whether to
    extend it, take plan B, or accept the risk in an ADR.
