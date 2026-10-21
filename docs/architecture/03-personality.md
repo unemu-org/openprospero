@@ -119,6 +119,16 @@ code.
   OIDs (`{0,1}`, `{0,2}`, `{0,4}`, description) is consistent with the adapter. Writes through 202
   do not touch the blob. Writes through 202 reach FreeBSD's sysctl, which a jailed Sony process may
   use only for `CTLFLAG_PRISON` and `CTLFLAG_ANYBODY` OIDs (op-gf6.24; op-s98.11 closed).
+- **Start-path calls without kernel state (op-gf6.11, `docs/research/t1-start-stubs.md`):** 532
+  `regmgr_call`, 605 `workaround8849` and 612 `get_proc_type_info` are live for Sony processes
+  (`sce_start.c`) and give the answer that sends the 11.00 caller down the path a title without
+  that state takes. 532 is the kernel registry (libSceRegMgr, Sysmodule, libc and libkernel call it
+  directly), but no registry contents are measured: every operation fails `ENOENT` with a log line
+  naming op, id and name hash; callers treat any failure as "use the default". 605 fails `EINVAL`
+  (measured for id 0), which leaves libkernel's workaround flag clear. 612 answers its 16-byte
+  `{size 0x10, u32, u32 flags}` with no flags and rejects other sizes with `EINVAL` (measured for
+  0x40). All three are `partial` and provisional; the console questions are in the note. A
+  registry with values comes only with measured values or the original registry files.
 - **Types as generated code.** Every structure passed through the ABI has `_Static_assert`s in the
   personality header for size, alignment and field offsets. The first set comes from orbsdk
   assertions, measured on the console.

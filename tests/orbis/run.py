@@ -1012,6 +1012,13 @@ def guest_checks(r, manifest):
         r.check("Orbis sandbox path raw ABI and pointer validation",
                 rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("start_stubs"):
+        # op-gf6.11: 532, 605 and 612 as a title's start path calls them, inside the jail.
+        o = r.sh(f"{J} ./start_stubs; echo rc=$?")
+        r.image("tests/orbis/images/start_stubs.c", o)
+        r.check("Orbis start stubs 532, 605 and 612 raw ABI",
+                rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+
     if r.group("authinfo"):
         # op-gf6.5: authinfo by the executed vnode's path inside the caller's jail. The test
         # image has no /system/sys; the listed path is staged and removed here. A symlink resolves

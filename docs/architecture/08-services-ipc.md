@@ -14,6 +14,12 @@ Services communicate through their transports, which the kernel handles natively
 - **The choice of a service implementation is a profile file**, read by the supervisor: for each
   service, "original" or "open". Strongly coupled services are swapped as a group. There is no service
   registry in the kernel and no own bus.
+- **The system registry (regmgr) is kernel state, not a service.** Every 11.00 library that reads
+  or writes registry entries (libSceRegMgr, Sysmodule, libc, libkernel) issues syscall 532 directly,
+  with no IPC (READ, `docs/research/t1-start-stubs.md`), so no original service answers it and no
+  open service replaces it. Until the values are measured or the original registry files are
+  available, 532 reports every entry as missing (`ENOENT`, chapter 03); a kernel-side registry
+  store is future work that needs that evidence first.
 - **Sony IPC on FreeBSD mechanisms.** First we measure the transports: Unix sockets, shared memory,
   named semaphores and event flags, character devices, Sony's own mechanisms (S15 (`op-5ry.19`)).
   Every transport that is a FreeBSD mechanism works without changes; Sony's own mechanisms get an

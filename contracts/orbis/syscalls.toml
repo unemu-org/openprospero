@@ -1907,7 +1907,14 @@ nr = 532
 name = "regmgr_call"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17f0]"   # stub @0x17f0 (export 7NwggrWJ5cA)
 class = "sony"
-status = "missing"
+# READ: (op, id, int *result, value, len); libSceRegMgr, Sysmodule, libc and libkernel call it
+# directly. No registry contents are measured: every op fails ENOENT (provisional; the console's
+# missing-key status is a console question). docs/research/t1-start-stubs.md.
+status = "partial"  # no registry: every operation reports a missing entry
+proto = "int orbis_regmgr_call(int op, int id, _Out_opt_ int *result, _Inout_opt_ void *value, size_t len);"
+overrides_freebsd = true
+override_reason = "Sony's regmgr_call; stable/15 gives 532 to wait6 (Sony range from 532, chapter 03)"
+test = "tests/orbis/images/start_stubs.c#532 reports a missing entry with ENOENT and writes nothing (ASSUMED)"
 
 [[syscall]]
 nr = 533
@@ -2437,7 +2444,13 @@ nr = 605
 name = "workaround8849"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e50]"   # stub @0x1e50 (export jTPE1AS7uak)
 class = "sony"
-status = "missing"
+# READ: libkernel start calls it with 0x78028a00 (0x29f94) and sets flag 0x71274 on 0. MEASURED
+# (s05_init_values.expected): 605(0) is EINVAL; EINVAL for 0x78028a00 is ASSUMED.
+status = "partial"  # EINVAL for every id; docs/research/t1-start-stubs.md
+proto = "int orbis_workaround8849(int id);"
+overrides_freebsd = true
+override_reason = "Sony's workaround8849; stable/15 gives 605 to pdptrace (Sony range from 532, chapter 03)"
+test = "tests/orbis/images/start_stubs.c#605 fails EINVAL for zero (measured) and for the start id (ASSUMED)"
 
 [[syscall]]
 nr = 606
@@ -2497,7 +2510,11 @@ nr = 612
 name = "get_proc_type_info"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f10]"   # stub @0x1f10 (export nG-FYqFutUo)
 class = "sony"
-status = "missing"
+# READ: libSceSysmodule 0x27d0 passes a 16-byte {u64 size = 0x10, u32, u32 flags} and tests flag
+# bits of +0xc. MEASURED (s05_init_values.expected): size 0x40 is EINVAL, buffer unchanged.
+status = "partial"  # size 0x10 answered with type 0 and no flags (ASSUMED for a title)
+proto = "int orbis_get_proc_type_info(_Inout_ void *info);"
+test = "tests/orbis/images/start_stubs.c#612 answers size 0x10 with no flags and rejects size 0x40 (measured)"
 
 [[syscall]]
 nr = 613

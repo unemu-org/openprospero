@@ -1265,7 +1265,18 @@
 		    _In_opt_ const sigset_t *sm
 		);
 	}
-523-537	AUE_NULL	UNIMPL	nosys
+523-531	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17f0]
+532	AUE_NULL	STD {
+		int orbis_regmgr_call(
+		    int op,
+		    int id,
+		    _Out_opt_ int *result,
+		    _Inout_opt_ void *value,
+		    size_t len
+		);
+	}
+533-537	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1890]
 538	AUE_NULL	STD {
 		int orbis_evf_create(
@@ -1449,7 +1460,14 @@
 		    _Inout_ size_t *len
 		);
 	}
-603-607	AUE_NULL	UNIMPL	nosys
+603-604	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e50]
+605	AUE_NULL	STD {
+		int orbis_workaround8849(
+		    int id
+		);
+	}
+606-607	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1eb0]
 608	AUE_NULL	STD {
 		int dynlib_get_info_ex(
@@ -1465,7 +1483,14 @@
 		    int pid
 		);
 	}
-611-621	AUE_NULL	UNIMPL	nosys
+611	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f10]
+612	AUE_NULL	STD {
+		int orbis_get_proc_type_info(
+		    _Inout_ void *info
+		);
+	}
+613-621	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2010]
 622	AUE_NULL	STD {
 		int orbis_ipmimgr_call(

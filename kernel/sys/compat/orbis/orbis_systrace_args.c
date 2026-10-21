@@ -1249,6 +1249,17 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 6;
 		break;
 	}
+	/* orbis_regmgr_call */
+	case 532: {
+		struct orbis_regmgr_call_args *p = params;
+		iarg[a++] = p->op; /* int */
+		iarg[a++] = p->id; /* int */
+		uarg[a++] = (intptr_t)p->result; /* int * */
+		uarg[a++] = (intptr_t)p->value; /* void * */
+		uarg[a++] = p->len; /* size_t */
+		*n_args = 5;
+		break;
+	}
 	/* orbis_evf_create */
 	case 538: {
 		struct orbis_evf_create_args *p = params;
@@ -1452,6 +1463,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* orbis_workaround8849 */
+	case 605: {
+		struct orbis_workaround8849_args *p = params;
+		iarg[a++] = p->id; /* int */
+		*n_args = 1;
+		break;
+	}
 	/* dynlib_get_info_ex */
 	case 608: {
 		struct dynlib_get_info_ex_args *p = params;
@@ -1465,6 +1483,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 	case 610: {
 		struct orbis_budget_get_ptype_args *p = params;
 		iarg[a++] = p->pid; /* int */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_get_proc_type_info */
+	case 612: {
+		struct orbis_get_proc_type_info_args *p = params;
+		uarg[a++] = (intptr_t)p->info; /* void * */
 		*n_args = 1;
 		break;
 	}
@@ -3569,6 +3594,28 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_regmgr_call */
+	case 532:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "userland int *";
+			break;
+		case 3:
+			p = "userland void *";
+			break;
+		case 4:
+			p = "size_t";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_evf_create */
 	case 538:
 		switch (ndx) {
@@ -3900,6 +3947,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_workaround8849 */
+	case 605:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* dynlib_get_info_ex */
 	case 608:
 		switch (ndx) {
@@ -3921,6 +3978,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		switch (ndx) {
 		case 0:
 			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_get_proc_type_info */
+	case 612:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
 			break;
 		default:
 			break;
@@ -4706,6 +4773,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_regmgr_call */
+	case 532:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_evf_create */
 	case 538:
 		if (ndx == 0 || ndx == 1)
@@ -4822,6 +4894,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_workaround8849 */
+	case 605:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* dynlib_get_info_ex */
 	case 608:
 		if (ndx == 0 || ndx == 1)
@@ -4829,6 +4906,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_budget_get_ptype */
 	case 610:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_get_proc_type_info */
+	case 612:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

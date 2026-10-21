@@ -166,6 +166,7 @@
 #define	ORBIS_SYS_symlinkat	502
 #define	ORBIS_SYS_unlinkat	503
 #define	ORBIS_SYS_pselect	522
+#define	ORBIS_SYS_orbis_regmgr_call	532
 #define	ORBIS_SYS_orbis_evf_create	538
 #define	ORBIS_SYS_orbis_evf_delete	539
 #define	ORBIS_SYS_orbis_evf_open	540
@@ -191,8 +192,10 @@
 #define	ORBIS_SYS_dynlib_process_needed_and_relocate	599
 #define	ORBIS_SYS_orbis_mdbg_service	601
 #define	ORBIS_SYS_orbis_randomized_path	602
+#define	ORBIS_SYS_orbis_workaround8849	605
 #define	ORBIS_SYS_dynlib_get_info_ex	608
 #define	ORBIS_SYS_orbis_budget_get_ptype	610
+#define	ORBIS_SYS_orbis_get_proc_type_info	612
 #define	ORBIS_SYS_orbis_ipmimgr_call	622
 #define	ORBIS_SYS_dynlib_get_obj_member	649
 #define	ORBIS_SYS_dynlib_get_list2	659
