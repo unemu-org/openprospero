@@ -370,6 +370,20 @@ sys_dynlib_get_list2(struct thread *td, struct dynlib_get_list2_args *uap)
 }
 
 /*
+ * Console 11.00 reports the file name, including .sprx/.prx (or eboot.bin),
+ * not DT_SCE_MODULE_INFO. See dynlib_list.expected and
+ * m2_unresolved.app.expected. Keep module.name for dependency/symbol lookup.
+ */
+static const char *
+sce_module_filename(const struct sce_obj *obj)
+{
+	const char *slash;
+
+	slash = strrchr(obj->path, '/');
+	return (slash != NULL ? slash + 1 : obj->path);
+}
+
+/*
  * 593 dynlib_get_info(handle, info), sceKernelGetModuleInfo. The 0x160-byte
  * copyout is MEASURED on 11.00. Size validation, zero size on success and
  * errno/validation order are ASSUMED to follow 608; m2-module-info.md.
@@ -394,7 +408,7 @@ sys_dynlib_get_info(struct thread *td, struct dynlib_get_info_args *uap)
 	if (obj == NULL) {
 		error = ESRCH;
 	} else {
-		strlcpy(info->name, obj->module.name, sizeof(info->name));
+		strlcpy(info->name, sce_module_filename(obj), sizeof(info->name));
 		for (i = 0; i < obj->nsegs; i++)
 			info->segments[i] = obj->segs[i];
 		info->segment_count = obj->nsegs;
@@ -432,7 +446,7 @@ sys_dynlib_get_info_ex(struct thread *td, struct dynlib_get_info_ex_args *uap)
 		error = ESRCH;
 	} else {
 		/* Console 11.00 copies out size as zero (the buffer is M_ZERO). */
-		strlcpy(info->name, obj->module.name, sizeof(info->name));
+		strlcpy(info->name, sce_module_filename(obj), sizeof(info->name));
 		info->handle = obj->handle;
 		info->tls_index = obj->tls_index;
 		info->tls_init_addr = obj->tls_init;

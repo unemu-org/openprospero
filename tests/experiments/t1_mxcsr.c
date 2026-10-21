@@ -64,11 +64,10 @@ static int mx_names(const char *got, const char *file)
         got++;
         file++;
     }
-    return *got == 0 && (*file == 0 || (file[0] == '.' && file[1] == 's' && file[2] == 'p' &&
-                                         file[3] == 'r' && file[4] == 'x' && file[5] == 0));
+    return *got == 0 && *file == 0;
 }
 
-/* 608's name is the file name on the console and the module name in the VM (t1_sonylib.c). */
+/* Require the console's file name, including .sprx (t1_sonylib.app.expected). */
 static int mx_find(const char *name)
 {
     static struct s04_info_ex info;

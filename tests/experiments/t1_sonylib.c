@@ -54,17 +54,14 @@ static void *t1_sym(int handle, const char *tag, const char *name)
     return address;
 }
 
-/* 608's name is the file name on the console ("libSceRtc.sprx", m2_unresolved.app.expected);
- * the VM gives the module name ("libSceRtc") as of 2026-10-21. Either names the module; the
- * printed line is the same. */
+/* Require the console's file name, including .sprx (m2_unresolved.app.expected). */
 static int t1_names(const char *got, const char *file)
 {
     while (*got && *got == *file) {
         got++;
         file++;
     }
-    return *got == 0 && (*file == 0 || (file[0] == '.' && file[1] == 's' && file[2] == 'p' &&
-                                         file[3] == 'r' && file[4] == 'x' && file[5] == 0));
+    return *got == 0 && *file == 0;
 }
 
 /* The handle of the loaded module whose 608 name is `name`, or -1. */

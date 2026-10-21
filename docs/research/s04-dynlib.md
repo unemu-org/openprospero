@@ -105,6 +105,25 @@ Layout of 608 (`struct sce_module_info_ex`, `kernel/sys/compat/sce/sce_dynlib.h`
 
 Fields 0x138, 0x140 and 0x158 are not read by libkernel, and their meaning is unknown.
 
+### Module-info names (T1 correction, op-4h1.1, 2026-10-21)
+
+The name at +8 is the loaded **file basename**, including its extension, rather than
+`DT_SCE_MODULE_INFO`. MEASURED: [dynlib_list.expected](../../tests/experiments/dynlib_list.expected)
+reports `eboot.bin`, `libkernel_sys.sprx` and `libSceRtc.sprx`;
+[dynlib_loadstart.expected](../../tests/experiments/dynlib_loadstart.expected) reports
+`libSceRandom.sprx` across repeated load/unload. The title record
+[m2_unresolved.app.expected](../../tests/experiments/m2_unresolved.app.expected) reports
+`eboot.bin`, `libkernel.sprx`, `libSceFios2.prx` and `libc.prx`.
+
+The current S04 oracle therefore expects `dynlib_test`, `libkernel.sprx`, `testmod.prx`
+and `bootdep.sprx` for its own images. The `main`/`testmod` names in the original
+prototype transcript below describe the old behavior, not console expectations.
+The internal ELF module identity still drives DT_NEEDED and import binding.
+593 follows 608's filename rule by analogy; its actual name bytes remain unmeasured.
+659 contains handles only; 660 and the libdbg variants 656/672 remain unimplemented,
+with no established name layout. Evidence, scope and console questions are in
+[t1-module-info-name.md](t1-module-info-name.md).
+
 ### What libkernel does around 594 and 595 (READ; needed in M2)
 
 - `sceKernelLoadStartModule(path, args, argp, flags, opt, int *res)`: `flags` must be 0, and `opt`

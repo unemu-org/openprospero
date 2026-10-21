@@ -35,6 +35,7 @@ struct sce_obj {
  TAILQ_ENTRY(sce_obj) link;
  int handle, refs, tls_index, nsegs;
  bool unloaded;
+ char path[1024];
  struct { const char *name; } module;
  struct sce_module_segment segs[4];
  uint8_t fingerprint[20];
@@ -82,9 +83,12 @@ void reset(void) {
  fail_in=fail_out=outputs=0; TAILQ_INIT(&state.objs);
  memset(objects,0,sizeof(objects));
  static const char *names[] = {"own-exec", "own-libkernel", "own-testmod"};
+ static const char *paths[] = {"/app0/eboot.bin",
+  "/system/common/lib/libkernel_sys.sprx", "/app0/sce_module/own-testmod.prx"};
  for(int i=0;i<3;i++) {
   struct sce_obj *o=&objects[i];
   o->handle=i==0?0:i==1?8193:17; o->module.name=names[i];
+  strlcpy(o->path,paths[i],sizeof(o->path));
   o->nsegs=i+1; o->refs=i+1;
   for(int j=0;j<o->nsegs;j++)
    o->segs[j]=(struct sce_module_segment){0x800000000ULL+i*0x100000+j*0x4000,
@@ -96,12 +100,15 @@ void reset(void) {
 int query(int h, void *out, int extended) {
  struct thread td={0};
  struct dynlib_get_info_args a={h,out};
- struct dynlib_get_info_ex_args b={h,1,out};
+ struct dynlib_get_info_ex_args b={h,extended,out};
  return extended?sys_dynlib_get_info_ex(&td,&b):sys_dynlib_get_info(&td,&a);
 }
 void faults(int in, int out) { fail_in=in; fail_out=out; }
 void retire(void) { objects[2].unloaded=true; }
-void name(const char *s) { objects[2].module.name=s; }
+void path(const char *s) { strlcpy(objects[2].path,s,sizeof(objects[2].path)); }
+int identity_handle(const char *s) {
+ struct sce_obj *o=sce_find_module(&state,s); return o?o->handle:-1;
+}
 int clean(void) { return !allocations && !state.lock; }
 int copied(void) { return outputs; }
 """
@@ -117,20 +124,23 @@ class ModuleInfo(unittest.TestCase):
         if not cc:
             raise RuntimeError("host clang required (CC)")
         source = (SCE / "sce_dynlib_sys.c").read_text()
-        handlers = source[source.index("int\nsys_dynlib_get_info("):
+        handlers = source[source.index("static const char *\nsce_module_filename("):
                           source.index("/* 649 dynlib_get_obj_member")]
+        module_lookup = source[source.index("static struct sce_obj *\nsce_find_module("):
+                               source.index("/* Discover one object's direct dependencies")]
         source = (SCE / "sce_dynlib.c").read_text()
         lookup = source[source.index("struct sce_obj *\nsce_dynlib_find_handle("):
                         source.index("/* --- NID")]
         cfile = out / "module.c"
-        cfile.write_text(SHIM + lookup + handlers + API)
+        cfile.write_text(SHIM + lookup + module_lookup + handlers + API)
         library = out / "module.so"
         subprocess.run([cc, "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-I", str(REPO / "kernel/sys"), str(cfile), "-o", str(library)],
                        check=True)
         cls.lib = ctypes.CDLL(str(library))
         cls.lib.query.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
-        cls.lib.name.argtypes = [ctypes.c_char_p]
+        cls.lib.path.argtypes = [ctypes.c_char_p]
+        cls.lib.identity_handle.argtypes = [ctypes.c_char_p]
 
     def setUp(self):
         self.lib.reset()
@@ -168,6 +178,29 @@ class ModuleInfo(unittest.TestCase):
             self.assertEqual(b.raw, before)
         self.assertEqual(self.lib.copied(), 0)
 
+    def test_filenames_are_independent_of_module_identity(self):
+        for h, filename in ((0, b"eboot.bin"), (8193, b"libkernel_sys.sprx"),
+                            (17, b"own-testmod.prx")):
+            for flags in (0, 1, 2):
+                with self.subTest(handle=h, flags=flags):
+                    b = self.buffer(0x1a8 if flags else 0x160)
+                    self.assertEqual(self.lib.query(h, b, flags), 0)
+                    self.assertEqual(b.raw[8:0x108], filename.ljust(256, b"\0"))
+        # A different filename must never replace the ELF identity used by DT_NEEDED.
+        for path, filename in ((b"renamed.prx", b"renamed.prx"),
+                               (b"/system/priv/lib/libSceRtc.sprx", b"libSceRtc.sprx"),
+                               (b"./sce_module/alias.self.prx", b"alias.self.prx"),
+                               (b"/app0/libc.prx", b"libc.prx")):
+            self.lib.path(path)
+            for flags in (0, 1, 2):
+                b = self.buffer(0x1a8 if flags else 0x160)
+                self.assertEqual(self.lib.query(17, b, flags), 0)
+                self.assertEqual(b.raw[8:0x108], filename.ljust(256, b"\0"))
+            self.assertEqual(self.lib.identity_handle(b"own-testmod"), 17)
+            self.assertEqual(self.lib.identity_handle(filename), -1)
+        self.lib.retire()
+        self.assertEqual(self.lib.identity_handle(b"own-testmod"), -1)
+
     def test_retired_handle(self):
         self.lib.retire()
         b = self.buffer()
@@ -194,11 +227,13 @@ class ModuleInfo(unittest.TestCase):
         self.assertEqual(b.raw, bytes(8) + before[8:])
 
     def test_long_name_is_terminated_and_unused_segments_are_zero(self):
-        self.lib.name(b"x" * 300)
-        b = self.buffer()
-        self.assertEqual(self.lib.query(17, b, 0), 0)
-        self.assertEqual(b.raw[8:0x108], b"x" * 255 + b"\0")
-        self.assertEqual(b.raw[0x138:0x148], bytes(16))
+        self.lib.path(b"/app0/" + b"x" * 300)
+        for flags in (0, 1, 2):
+            b = self.buffer(0x1a8 if flags else 0x160)
+            self.assertEqual(self.lib.query(17, b, flags), 0)
+            self.assertEqual(b.raw[8:0x108], b"x" * 255 + b"\0")
+            if not flags:
+                self.assertEqual(b.raw[0x138:0x148], bytes(16))
 
 
 if __name__ == "__main__":

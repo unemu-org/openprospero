@@ -49,7 +49,7 @@ input offset/width/preset also has the orbdata caller evidence above.
 | Offset | Bytes | Field | Source of returned value |
 |---|---:|---|---|
 | 0x000 | 8 | size | zero, ASSUMED by analogy with measured 608 behavior |
-| 0x008 | 256 | name | `obj->module.name`, same bounded NUL-terminated copy as 608 |
+| 0x008 | 256 | name | basename of `obj->path`, same bounded NUL-terminated copy as 608; see [T1 correction](t1-module-info-name.md) |
 | 0x108 | 64 | segments[4] | `obj->segs`, same records/order as 608 at 0x160 |
 | 0x148 | 4 | segment_count | `obj->nsegs`, same value as 608 at 0x1a0 |
 | 0x14c | 20 | fingerprint | per-object copy from DT_SCE_FINGERPRINT, ASSUMED |

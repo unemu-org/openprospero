@@ -1160,6 +1160,7 @@ def guest_checks(r, manifest):
             "594 maps a generated fake SELF module through the shared reader",
             "fake SELF module has working RELATIVE and JUMP_SLOT relocations",
             "593 exec, libkernel and testmod bytes match 608 and fingerprint fixtures; tail untouched",
+            "593 and 608 flags 1/2 return file basenames with extensions",
             "593 bad sizes return EINVAL without changing any bytes (ASSUMED)",
             "593 bad handles return ESRCH without changing any bytes (ASSUMED)",
             "593 unreadable size and unwritable output return EFAULT (ASSUMED)",

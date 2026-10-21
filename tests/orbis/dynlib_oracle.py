@@ -4,7 +4,8 @@ host from the same image files by an independent reader (stdlib only, no kernel 
 
 expected(dir) returns the `<118>sce.dynlib ...` lines dynlib_test prints when the kernel binds the
 imports, lays out static TLS and reports DT_INIT the way the image says it must:
-  - object lines: module name (DT_SCE_MODULE_INFO), tls_index (1 for the executable's PT_TLS, 0 for
+  - object lines: loaded file basename (console: dynlib_list.expected and
+    m2_unresolved.app.expected), tls_index (1 for the executable's PT_TLS, 0 for
     a module without TLS), tls_offset = round_up(PT_TLS memsz, align) for the executable only,
     DT_INIT relative to the first segment, the number of PT_LOAD segments;
   - bind line: each import resolves to the exporting module's base + st_value of the symbol whose
@@ -33,6 +34,7 @@ def nid(name):
 
 class Image:
     def __init__(self, path):
+        self.filename = os.path.basename(path)
         d = self.d = open(path, "rb").read()
         phoff, = struct.unpack_from("<Q", d, 0x20)
         phnum, = struct.unpack_from("<H", d, 0x38)
@@ -93,7 +95,7 @@ def expected(directory):
 
     def obj(handle, im, tls_index, tls_off):
         init = (im.init - im.loads[0][3]) if im.init is not None else 0
-        return (f"<118>sce.dynlib object handle {hex(handle)} name {im.name} tls_index "
+        return (f"<118>sce.dynlib object handle {hex(handle)} name {im.filename} tls_index "
                 f"{hex(tls_index)} tls_offset {hex(tls_off)} init {hex(init)} segments "
                 f"{hex(len(im.loads))}")
     return [

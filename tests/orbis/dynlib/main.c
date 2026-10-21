@@ -176,19 +176,36 @@ static int bytes_equal(const void *a, const void *b, u64 n)
 	return 1;
 }
 
-static void module_info_tests(void)
+static void module_info_tests(const char *exec_path)
 {
 	/* build.py gives each own image a distinct DT_SCE_FINGERPRINT fixture. */
 	static const unsigned char fingerprints[3][20] = {
 		"module-info-exec", "module-info-kernel", "module-info-testmod"
 	};
+	/* Console basename evidence: dynlib_list / m2_unresolved expected records.
+	 * The runner executes both dynlib_test and dynlib_test.self. */
+	char filenames[3][256] = {
+		"", "libkernel.sprx", "testmod.prx"
+	};
 	static const u64 bad_sizes[] = { 0, 8, 0x158, 0x168, 0x1a8, ~(u64)0 };
 	int hs[3] = { 0, 8193, testmod_handle };
 	struct module_info want;
-	struct info_ex ie;
+	struct info_ex ie, ie2;
 	u64 raw[0x200 / 8], before[0x200 / 8];
-	int f, i, ok = 1;
+	int f, i, ok = 1, names_ok = 1;
 	long r, area;
+	const char *basename = exec_path, *p;
+	u64 len;
+
+	for (p = exec_path; *p != 0; p++)
+		if (*p == '/')
+			basename = p + 1;
+	for (len = 0; basename[len] != 0; len++)
+		;
+	if (len == 0 || len >= sizeof(filenames[0]))
+		names_ok = 0;
+	else
+		memcpy(filenames[0], basename, len);
 
 	for (i = 0; i < 3; i++) {
 		memset(raw, 0xa5, sizeof(raw));
@@ -196,12 +213,20 @@ static void module_info_tests(void)
 		memcpy(before, raw, sizeof(raw));
 		r = sc(593, hs[i], (long)raw, 0, 0, 0, 0, &f);
 		ok &= !f && r == 0;
+		names_ok &= !f && r == 0 &&
+		    bytes_equal((char *)raw + 8, filenames[i], sizeof(filenames[i]));
 		memset(&want, 0, sizeof(want));
 		if (info(hs[i], &ie) != 0) {
 			ok = 0;
+			names_ok = 0;
 			continue;
 		}
 		memcpy(want.name, ie.name, sizeof(want.name));
+		names_ok &= bytes_equal(ie.name, filenames[i], sizeof(filenames[i]));
+		ie2.size = sizeof(ie2);
+		r = sc(608, hs[i], 2, (long)&ie2, 0, 0, 0, &f);
+		names_ok &= !f && r == 0 &&
+		    bytes_equal(ie2.name, filenames[i], sizeof(filenames[i]));
 		memcpy(want.segments, ie.segments, sizeof(want.segments));
 		want.segment_count = ie.segment_count;
 		memcpy(want.fingerprint, fingerprints[i], sizeof(want.fingerprint));
@@ -211,6 +236,7 @@ static void module_info_tests(void)
 	}
 	check(30, ok,
 	    "593 exec, libkernel and testmod bytes match 608 and fingerprint fixtures; tail untouched\n");
+	check(30, names_ok, "593 and 608 flags 1/2 return file basenames with extensions\n");
 
 	ok = 1;
 	for (i = 0; i < (int)(sizeof(bad_sizes) / sizeof(bad_sizes[0])); i++) {
@@ -369,7 +395,7 @@ void s04_rtld(void)
 		end(&l);
 		if (handles[i] == 0)
 			continue;	/* libkernel skips the executable */
-		if (ie.name[0] == 't') {
+		if (bytes_equal(ie.name, "testmod.prx", sizeof("testmod.prx"))) {
 			testmod_handle = handles[i];
 			testmod_base = ie.segments[0].addr;
 		}
@@ -414,7 +440,8 @@ int main(void)
 		check(18, f && r == 16 && info(8193, &ie) == 0 && ie.ref_count == 1,
 		    "595 refuses the last exec libkernel reference with EBUSY\n");
 		r = sc(594, (long)"libkernel.prx", 0, (long)&h, 0, 0, 0, &f);
-		check(18, !f && r == 0 && h == 8193 && info(h, &ie) == 0 && ie.ref_count == 2,
+		check(18, !f && r == 0 && h == 8193 && info(h, &ie) == 0 && ie.ref_count == 2 &&
+		    bytes_equal(ie.name, "libkernel.sprx", sizeof("libkernel.sprx")),
 		    "594 of a libkernel alias reuses handle 8193\n");
 		sc(595, h, 0, 0, 0, 0, 0, &f);
 		check(18, !f && info(8193, &ie) == 0 && ie.ref_count == 1,
@@ -430,7 +457,7 @@ int main(void)
 	check(3, tls_zero == 0, "static TLS .tbss is zero\n");
 	tls_value++;
 	check(4, tls_value == 0x1235, "static TLS writable\n");
-	module_info_tests();
+	module_info_tests((const char *)entry_ap[1]);
 
 	r = sc(591, testmod_handle, (long)"testmod_add", (long)&sym, 0, 0, 0, &f);
 	check(5, !f && r == 0 && sym != 0 && sym == (void *)testmod_add &&
@@ -502,7 +529,12 @@ int main(void)
 		r = sc(649, testmod_handle, 1, (long)&v, 0, 0, 0, &f);
 		check(13, !f && info(testmod_handle, &ie) == 0 && (u64)v == ie.init_proc, "649 index 1 == 608 init_proc\n");
 		r = sc(659, (long)list2, 16, (long)&n2, 0, 0, 0, &f);
-		check(14, !f && n2 == nhandles, "659 get_list2 lists the same objects\n");
+		{
+			int ok = !f && n2 == nhandles;
+			for (int i = 0; ok && i < n2; i++)
+				ok &= list2[i] == handles[i] && info(list2[i], &ie) == 0;
+			check(14, ok, "659 get_list2 lists the same objects\n");
+		}
 	}
 
 	/* Hardening (op-s98.7): hostile modules, made by tests/orbis/build.py from testmod.prx. */
@@ -560,7 +592,8 @@ int main(void)
 		int (*name_ok)(void) = 0;
 
 		r = sc(594, (long)"testmod.self.prx", 0, (long)&h, 0, 0, 0, &f);
-		check(18, !f && r == 0 && info(h, &ie) == 0,
+		check(18, !f && r == 0 && info(h, &ie) == 0 &&
+		    bytes_equal(ie.name, "testmod.self.prx", sizeof("testmod.self.prx")),
 		    "594 maps a generated fake SELF module through the shared reader\n");
 		if (!f && h >= 0 && info(h, &ie) == 0) {
 			if (ie.init_proc != 0)
