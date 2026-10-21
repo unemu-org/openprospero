@@ -16,6 +16,7 @@ The ADRs were originally settled in the document [“OpenProspero — technical 
 | 009 | Sources of definitions and contract status | accepted 2026-10-18 | Status `implemented` lives in OpenProspero; facts in OrbAtlas | [ADR-009](ADR-009-contract-sources-status.md) |
 | 010 | Minimum of moving parts | accepted | Every moving part requires a justification; own processes are only `opsupervisor` and `opgpu` | [ADR-010](ADR-010-minimum-moving-parts.md) |
 | 011 | Hooks and patches outside our code | accepted | Changes to FreeBSD outside `sys/compat` only as named hooks from the register | [ADR-011](ADR-011-hooks-and-patches.md) |
+| 012 | How Sony firmware enters a system | accepted | One zip/tar.gz archive with the console tree, checked against a hash manifest; below 11.00 refused, above 11.00 accepted with warnings and binary-free reports; firmware on its own read-only disk | [ADR-012](ADR-012-sony-firmware-intake.md) |
 
 ## Decisions without a separate ADR
 
