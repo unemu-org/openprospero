@@ -41,6 +41,16 @@ openprospero/
 └── docs/                   architecture/, adr/
 ```
 
+## Developer setup
+
+Editors that use clangd (Zed, VS Code, Emacs, Vim) need `compile_commands.json` at the checkout root; without it clangd knows no kernel types, not even `uint64_t`. After a build (`tools/check.sh` or `tools/build/build.sh kernel`) run:
+
+```
+python3 tools/dev/compile_commands.py
+```
+
+The script adds no build step and no build system (ADR-010): it only reads what the existing builds use. The kernel modules get the newest compile line of each source from `$MAKEOBJDIRPREFIX/check/*/build.log` (or `--log`), rewritten to this checkout and its module obj dir (`machine/`, `opt_*.h`, `vnode_if.h`); a checkout that was never built borrows another worktree's obj dir. The guest images, the S04 dynlib test and the experiments get the flags of `tests/orbis/build.py` (imported, not copied); `tests/experiments/host` gets the flags of a configured exp-host CMake directory; the host harness fragments of `tests/orbis/host` get the shim and kernel source prefix of their `test_*.py`, written to `.cache/clangd/op-host/`. Paths follow the script's own checkout, so it works in every worktree (`--root` indexes another checkout). It prints what it skipped (missing ps4-abi, Mesa, staged world or build log); run it again after adding a source file or a fresh build. `compile_commands.json` and `.cache/clangd` are ignored by git. The repository's `.clangd` removes `-Werror` in the editor only (clangd skips function bodies of headers in its preamble, so static helpers look unused) and turns off the include-cleaner hints that do not fit FreeBSD headers. Rust under `graphics/` is for rust-analyzer.
+
 ## What we do not do
 
 - We do not build the kernel in a TCG VM; the build runs natively on the host (macOS or Linux).

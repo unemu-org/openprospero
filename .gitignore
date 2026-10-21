@@ -7,3 +7,7 @@
 *.gate.lock*
 __pycache__/
 *.pyc
+
+# clangd (tools/dev/compile_commands.py)
+compile_commands.json
+.cache/clangd/

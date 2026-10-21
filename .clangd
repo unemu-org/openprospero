@@ -1,0 +1,10 @@
+# clangd settings for this repository (portable: no local paths). The flags themselves come
+# from compile_commands.json, written by tools/dev/compile_commands.py.
+CompileFlags:
+  # -Werror turns every warning into an error in the editor; worse, clangd skips function
+  # bodies in headers it parses as a preamble, so static helpers there look unused and the
+  # build's -Werror stops the file at "too many errors". The build keeps -Werror.
+  Remove: [-Werror, -pipe, -ffile-prefix-map=*, -fdebug-prefix-map=*]
+Diagnostics:
+  UnusedIncludes: None
+  MissingIncludes: None
