@@ -33,6 +33,7 @@ authid = "0x3800000000000007"
 caps = ["0x4000000000000000", "0x1", "0x2", "0x3"]
 attrs = ["0x4", "0x5", "0x6", "0x7"]
 ptype = 2
+proc_type_flags = "0x90"
 source = "assumed: test values"
 
 [[binary]]
@@ -65,7 +66,10 @@ SHIM = r"""
 #define FOLLOW 0
 #define UIO_USERSPACE 0
 struct sx { int locked; };
-struct sce_proc { struct sx lock; struct sce_authinfo authinfo; int ptype; bool title; int refs; };
+struct sce_proc {
+ struct sx lock; struct sce_authinfo authinfo; int ptype; uint32_t proc_type_flags; bool title;
+ int refs;
+};
 struct mount;
 struct vnode {
  int v_type; int v_vflag; char name[64]; struct vnode *parent; int refs; int fail; int doomed;
@@ -226,6 +230,8 @@ int ptype(int pid, long *out) {
  struct orbis_budget_get_ptype_args a = { pid };
  int r = settle(sys_orbis_budget_get_ptype(&td, &a)); *out = td.td_retval[0]; return r;
 }
+int ptflags(uint32_t *out) { *out = 0xa5a5a5a5; return settle(sce_authinfo_proc_type_flags(&td, out)); }
+void native_caller(void) { td.td_proc = &native_proc; }
 long retval(void) { return td.td_retval[0]; }
 int logged(void) { return logs; }
 int freed(void) { return frees; }
@@ -236,13 +242,13 @@ struct orbis_get_authinfo_args { int pid; void *info; };
 struct orbis_budget_get_ptype_args { int pid; };
 """
 
-SYSCORE = (0x3800000000000007, [1 << 62, 1, 2, 3], [4, 5, 6, 7], 2)
-SHELLCORE = (0x3800000000000010, [0] * 4, [0] * 4, 3)
-DEFAULT = (0, [1 << 61, 0, 0, 0], [0] * 4, 0)
+SYSCORE = (0x3800000000000007, [1 << 62, 1, 2, 3], [4, 5, 6, 7], 2, 0x90)
+SHELLCORE = (0x3800000000000010, [0] * 4, [0] * 4, 3, 0)
+DEFAULT = (0, [1 << 61, 0, 0, 0], [0] * 4, 0, 0)
 
 
 def words(t):
-    authid, caps, attrs, _ = t
+    authid, caps, attrs, _, _ = t
     return b''.join(w.to_bytes(8, 'little') for w in [authid, *caps, *attrs]) + bytes(0x40)
 
 
@@ -271,6 +277,7 @@ class Authinfo(unittest.TestCase):
         cls.lib.other_profile.argtypes = [C.c_int, C.c_uint64]
         cls.lib.get.argtypes = [C.c_int, C.c_void_p]
         cls.lib.ptype.argtypes = [C.c_int, C.POINTER(C.c_long)]
+        cls.lib.ptflags.argtypes = [C.POINTER(C.c_uint32)]
         cls.lib.retval.restype = C.c_long
 
     def setUp(self):
@@ -290,6 +297,11 @@ class Authinfo(unittest.TestCase):
         # 610's self is -1, its 0 is ENOSYS (MEASURED); 587's self is 0.
         self.assertEqual(self.lib.ptype(-1 if pid == 0 else pid, C.byref(out)), 0)
         self.assertEqual(out.value, profile[3])
+        if pid in (0, 10):
+            # 612's flag word: the profile's proc_type_flags; titles have none (op-mol.8).
+            flags = C.c_uint32()
+            self.assertEqual(self.lib.ptflags(C.byref(flags)), 0)
+            self.assertEqual(flags.value, profile[4])
 
     def test_exec_matches_listed_paths_exactly(self):
         for path, profile in ((b'/system/sys/SceSysCore.elf', SYSCORE),
@@ -407,6 +419,13 @@ class Authinfo(unittest.TestCase):
         self.read_untouched(20, errno.ESRCH)
         self.assertEqual(self.lib.get(10, 1), errno.EFAULT)
         self.assertEqual(self.lib.get(10, None), errno.EFAULT)
+
+    def test_proc_type_flags_need_a_sony_caller(self):
+        self.lib.exec_path(b'/system/sys/SceSysCore.elf')
+        self.lib.native_caller()
+        flags = C.c_uint32()
+        self.assertEqual(self.lib.ptflags(C.byref(flags)), errno.ESRCH)
+        self.assertEqual(flags.value, 0xa5a5a5a5)
 
 
 class FreeBSDCompilation(unittest.TestCase):

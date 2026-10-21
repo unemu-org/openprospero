@@ -22,7 +22,9 @@
 #            values rest on. Never invent caps or attrs bits: unmeasured bits are zero.
 #
 # Fields: authid (u64, authinfo +0x00), caps (4 x u64, +0x08), attrs (4 x u64, +0x28), ptype
-# (the value 610 budget_get_ptype returns for the process). Integers are written in hex strings.
+# (the value 610 budget_get_ptype returns for the process), and for [[binary]] only the optional
+# proc_type_flags (u32, the word 612 get_proc_type_info returns at +0xc; default 0, the title
+# answer; non-zero only with an assumed: source). Integers are written in hex strings.
 
 [default]
 authid = "0x0"
@@ -37,7 +39,8 @@ authid = "0x0"
 caps = ["0x0", "0x0", "0x0", "0x0"]
 attrs = ["0x0", "0x0", "0x0", "0x0"]
 ptype = 2
-source = "assumed: system process type 2 (SysCore 11.00 compares 610 with 2 at +0x17c06; public budget type names, unverified); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented"
+proc_type_flags = "0x20"
+source = "assumed: system process type 2 (SysCore 11.00 compares 610 with 2 at +0x17c06; public budget type names, unverified); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md"
 
 [[binary]]
 path = "/system/vsh/SceShellCore.elf"
@@ -45,4 +48,5 @@ authid = "0x0"
 caps = ["0x0", "0x0", "0x0", "0x0"]
 attrs = ["0x0", "0x0", "0x0", "0x0"]
 ptype = 2
-source = "assumed: system process type 2 as SceSysCore (spawned by SysCore, S23); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented"
+proc_type_flags = "0x20"
+source = "assumed: system process type 2 as SceSysCore (spawned by SysCore, S23); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md"

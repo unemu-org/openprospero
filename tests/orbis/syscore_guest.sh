@@ -113,6 +113,12 @@ syscall:orbis:orbis_sysctl:return /errno != 0 && self->a4 != 0 && self->a5 > 0 &
 	printf("%6d %d %s sysctl name %s\n", (timestamp - t0) / 1000000, pid, execname,
 	    copyinstr(self->a4, self->a5));
 }
+/* 612: the flag word the kernel answered (op-mol.8) */
+syscall:orbis:orbis_get_proc_type_info:return /errno == 0/ {
+	this->q = (uint32_t *)copyin(self->a0, 16);
+	printf("%6d %d %s proc_type_info flags 0x%x\n", (timestamp - t0) / 1000000, pid, execname,
+	    this->q[3]);
+}
 syscall:orbis:orbis_ipmimgr_call:entry {
 	printf("%6d %d %s ipmi op 0x%x kid 0x%x\n", (timestamp - t0) / 1000000, pid, execname,
 	    arg0, arg1);

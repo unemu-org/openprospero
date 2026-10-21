@@ -28,10 +28,17 @@ struct orbis_regmgr_call_args { int op; int id; int *result; void *value; size_t
 struct orbis_workaround8849_args { int id; };
 struct orbis_get_proc_type_info_args { void *info; };
 static struct thread td;
+static uint32_t profile_flags; static int profile_error;
+/* sce_authinfo.c's lookup of the caller's profile (tests/orbis/test_sce_authinfo.py). */
+static int sce_authinfo_proc_type_flags(struct thread *t __unused, uint32_t *flagsp) {
+ if (profile_error) return profile_error;
+ *flagsp = profile_flags; return 0;
+}
 static struct { uintptr_t p; size_t n; int write; } regions[8];
 static int count, writes, logs;
 static char last_log[256];
-void reset(void) { count=0; writes=0; logs=0; last_log[0]=0; td.td_retval[0]=0xdead; }
+void profile(uint32_t flags, int error) { profile_flags=flags; profile_error=error; }
+void reset(void) { profile_flags=0; profile_error=0; count=0; writes=0; logs=0; last_log[0]=0; td.td_retval[0]=0xdead; }
 void allow(void *p, size_t n, int write) {
  regions[count].p=(uintptr_t)p; regions[count].n=n; regions[count++].write=write;
 }
@@ -92,6 +99,7 @@ class StartStubs(unittest.TestCase):
         cls.k.allow.argtypes = [C.c_void_p, C.c_size_t, C.c_int]
         cls.k.regmgr.argtypes = [C.c_int, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t]
         cls.k.proc_type_info.argtypes = [C.c_void_p]
+        cls.k.profile.argtypes = [C.c_uint32, C.c_int]
         cls.k.retval.restype = C.c_long
         cls.k.log_text.restype = C.c_char_p
 
@@ -139,6 +147,25 @@ class StartStubs(unittest.TestCase):
         self.assertEqual(self.k.proc_type_info(info), 0)
         self.assertEqual(list(info), [0x10, 0, 0xa5a5a5a5a5a5a5a5])
         self.assertEqual(self.k.retval(), 0)
+
+    def test_proc_type_info_answers_the_profile_flags(self):
+        # op-mol.8: a listed system profile's proc_type_flags at +0xc, type 0 at +8.
+        for flags in (0x90, 0xffffffff, 0):
+            with self.subTest(flags=flags):
+                self.k.reset()
+                self.k.profile(flags, 0)
+                info = (C.c_ulonglong * 2)(0x10, 0xa5a5a5a5a5a5a5a5)
+                self.k.allow(info, 16, 1)
+                self.assertEqual(self.k.proc_type_info(info), 0)
+                self.assertEqual(list(info), [0x10, flags << 32])
+
+    def test_proc_type_info_profile_error_writes_nothing(self):
+        self.k.profile(0x90, errno.ESRCH)
+        info = (C.c_ulonglong * 2)(0x10, 7)
+        self.k.allow(info, 16, 1)
+        self.assertEqual(self.k.proc_type_info(info), errno.ESRCH)
+        self.assertEqual((list(info), self.k.copyouts()), ([0x10, 7], 0))
+        self.assertEqual(self.k.retval(), 0xdead)
 
     def test_proc_type_info_other_sizes_are_einval_without_output(self):
         for size in (0, 8, 0xf, 0x11, 0x40, 0xffffffffffffffff):

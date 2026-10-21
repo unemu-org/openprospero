@@ -128,8 +128,9 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
   directly), but no registry contents are measured: every operation fails `ENOENT` with a log line
   naming op, id and name hash; callers treat any failure as "use the default". 605 fails `EINVAL`
   (measured for id 0), which leaves libkernel's workaround flag clear. 612 answers its 16-byte
-  `{size 0x10, u32, u32 flags}` with no flags and rejects other sizes with `EINVAL` (measured for
-  0x40). All three are `partial` and provisional; the console questions are in the note. A
+  `{size 0x10, u32, u32 flags}` with the profile's `proc_type_flags` from the authinfo policy (0
+  for titles; `0x20` for the listed system processes, chosen by experiment in op-mol.8) and rejects
+  other sizes with `EINVAL` (measured for 0x40). All three are `partial` and provisional; the console questions are in the note. A
   registry with values comes only with measured values or the original registry files.
 - **Types as generated code.** Every structure passed through the ABI has `_Static_assert`s in the
   personality header for size, alignment and field offsets. The first set comes from orbsdk

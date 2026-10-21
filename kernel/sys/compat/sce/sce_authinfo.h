@@ -33,6 +33,7 @@ struct sce_authinfo_policy {
 	uint64_t	caps[4];
 	uint64_t	attrs[4];
 	int		ptype;
+	uint32_t	proc_type_flags;	/* 612 flag word (op-mol.8) */
 };
 
 #ifdef _KERNEL
@@ -43,6 +44,8 @@ struct vnode;
 /* imgact_sce, with sp->lock held exclusively and vp unlocked. */
 void	sce_authinfo_exec(struct thread *td, struct sce_proc *sp,
 	    struct vnode *vp);
+/* 612: the calling Sony process's flag word, from its profile. */
+int	sce_authinfo_proc_type_flags(struct thread *td, uint32_t *flagsp);
 #endif
 
 #include <compat/sce/sce_authinfo_layout.h>

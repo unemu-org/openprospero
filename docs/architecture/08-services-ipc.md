@@ -128,7 +128,13 @@ Services communicate through their transports, which the kernel handles natively
     (authid 0, `caps[0]` bit 61, type 0); system processes have explicit assumptions. 587 and 610 have
     console pid conventions (587: 0 = me, −1 = `ESRCH`; 610: −1 = me, 0 = `ENOSYS`); 607 stays `ENOSYS`
     until the ABI is determined; a title that reads `machdep.idps` gets SIGSYS, as on the console.
-  - **What the kernel must answer:** 587, 607, 610 (`sceKernelGetProcessType`), the sysctl
+  - **612 flag word (op-mol.8, `docs/research/t2-proc-type-flags.md`):** an entry may also set
+    `proc_type_flags`, the 32-bit word 612 `get_proc_type_info` returns at +0xc; the default
+    (title) profile has none. libSceSysmodule chooses its start preload from it: with flags 0
+    SysCore gets the title list (Np\*, Http2) and dies in NpManager's start; with `0x20` it gets
+    a 13-library system list and reaches its `main` (MEASURED in the VM). The value is chosen by
+    experiment, not read from Sony code or a console, so it is an `assumed:` entry.
+  - **What the kernel must answer:** 587, 607, 610 (`sceKernelGetProcessType`), 612, the sysctl
     `kern.proc.appinfo` (MIB {1,14,35,pid}, 0x48 B) and `machdep.idps`. The libraries check mainly bits
     62, 61 and 60 in `caps[0]` and the range of the authid; e.g. libkernel with bit 62 gives threads a
     default stack of 2 MiB.

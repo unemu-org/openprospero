@@ -14,6 +14,7 @@
 #include <sys/proc.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_authinfo.h>
 #include <compat/orbis/orbis_proto.h>
 
 /* Start of the handlers (tests/orbis/test_start_stubs.py compiles from here). */
@@ -67,9 +68,14 @@ sys_orbis_workaround8849(struct thread *td __unused,
  * caller sets the leading 64-bit size to 0x10 before every call and tests
  * flag bits 0x02, 0x10, 0x20, 0x40 and 0x80 in the 32-bit word at +0xc.
  * MEASURED (s05_init_values): size 0x40 fails EINVAL and leaves the buffer
- * as it was. Size 0x10 is answered with the size, 0 at +8 and no flags: the
- * flags pick system-process paths (web process, named executables), and an
- * ordinary title is ASSUMED to have none.
+ * as it was. Size 0x10 is answered with the size, 0 at +8 and the flags of
+ * the caller's authinfo profile (proc_type_flags in
+ * runtime/policies/authinfo.toml): an ordinary title is ASSUMED to have
+ * none. MEASURED in the VM (op-mol.8, docs/research/t2-proc-type-flags.md):
+ * with bit 0x20 libSceSysmodule takes the system preload list for SysCore
+ * (no Np*, Http2) and SysCore reaches main; 0x02, 0x10, 0x40 and 0x80 alone
+ * keep the title list. The listed system profiles' 0x20 is ASSUMED: chosen
+ * by that experiment, not read from Sony code or measured on a console.
  */
 #define	SCE_PROC_TYPE_INFO_SIZE	0x10
 
@@ -94,7 +100,9 @@ sys_orbis_get_proc_type_info(struct thread *td,
 	if (info.size != SCE_PROC_TYPE_INFO_SIZE)
 		return (EINVAL);
 	info.type = 0;
-	info.flags = 0;
+	error = sce_authinfo_proc_type_flags(td, &info.flags);
+	if (error != 0)
+		return (error);
 	error = copyout(&info, uap->info, sizeof(info));
 	if (error == 0)
 		td->td_retval[0] = 0;

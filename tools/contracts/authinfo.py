@@ -11,6 +11,11 @@ ps4-abi store (S16 format); check_store compares the values. The store is outsid
 ($PS4ABI_STORE, default ~/ps4-abi-store) and needed only when such an entry exists. [default]
 cannot come from the store (it describes no one file).
 
+A [[binary]] entry may set `proc_type_flags` (u32 hex string, default "0x0"): the flag word 612
+get_proc_type_info answers the process with (op-mol.8). [default] cannot set it (a title has no
+flags, ASSUMED in sce_start.c), and a non-zero value needs an `assumed:` source, because neither
+the store nor the console fixtures vouch for it.
+
 `source = "fixture:<tests/experiments/….expected>#<record>[+<record>…][; <note>]"` names console
 records of tests/experiments/m3_authinfo.c in the repository; check_fixtures compares them: an
 `A1 587 …` record gives authid, caps and attrs (rc 0, the tail zero), an `A3 610 …` record the
@@ -27,6 +32,7 @@ HEADER = "kernel/sys/compat/sce/sce_authinfo_policy.h"
 U64 = (1 << 64) - 1
 # 610 returns the type in rax as an int; libc compares it with 0 and 1, SysCore with 2.
 PTYPE_MAX = 0x7fffffff
+U32 = (1 << 32) - 1
 # A path as the kernel compares it: absolute, normalised, printable ASCII without quote or
 # backslash (it becomes a C string literal), shorter than MAXPATHLEN (1024) with its NUL.
 PATH = re.compile(r"(/[!#-.0-\[\]-~]+)+")
@@ -36,6 +42,7 @@ SOURCE = re.compile(r"(store:(?P<store>[A-Za-z0-9_./+-]+)|assumed: (?P<why>\S.*)
                     r"#(?P<records>[A-Za-z0-9 -]+(\+[A-Za-z0-9 -]+)*)(; (?P<note>\S.*))?)")
 ENTRY_KEYS = {"authid", "caps", "attrs", "ptype", "source"}
 BINARY_KEYS = ENTRY_KEYS | {"path"}
+OPTIONAL_KEYS = {"proc_type_flags"}  # [[binary]] only
 
 
 def u64(value, what):
@@ -45,11 +52,11 @@ def u64(value, what):
     return int(value, 16)
 
 
-def entry(rec, what, keys):
-    """One [default] or [[binary]] table as (authid, caps, attrs, ptype, source)."""
+def entry(rec, what, keys, optional=frozenset()):
+    """One [default] or [[binary]] table as (authid, caps, attrs, ptype, source, flags)."""
     if not isinstance(rec, dict):
         raise ContractError("authinfo", f"{what} is not a table")
-    extra, missing = set(rec) - keys, keys - set(rec)
+    extra, missing = set(rec) - keys - optional, keys - set(rec)
     if extra or missing:
         raise ContractError("authinfo", f"{what}: unknown keys {sorted(extra)}, missing "
                                         f"{sorted(missing)}")
@@ -72,7 +79,14 @@ def entry(rec, what, keys):
     if m.group("store") is not None and (m.group("store").startswith("/") or
                                          ".." in m.group("store").split("/")):
         raise ContractError("authinfo", f"{what}.source: the store path must be relative")
-    return authid, words["caps"], words["attrs"], ptype, source
+    flags = u64(rec.get("proc_type_flags", "0x0"), f"{what}.proc_type_flags")
+    if flags > U32:
+        raise ContractError("authinfo", f"{what}.proc_type_flags: {flags:#x} is wider than "
+                                        "32 bits")
+    if flags and m.group("why") is None:
+        raise ContractError("authinfo", f"{what}.proc_type_flags: a non-zero value is not "
+                                        "covered by a store or fixture source; use assumed:")
+    return authid, words["caps"], words["attrs"], ptype, source, flags
 
 
 def check_path(path, what):
@@ -111,18 +125,19 @@ def load(text):
         if rec["path"] in seen:
             raise ContractError("authinfo", f"{what}: {rec['path']} is listed twice")
         seen.add(rec["path"])
-        binaries.append((rec["path"], entry(rec, f"{what} ({rec['path']})", BINARY_KEYS)))
+        binaries.append((rec["path"], entry(rec, f"{what} ({rec['path']})", BINARY_KEYS,
+                                            OPTIONAL_KEYS)))
     binaries.sort(key=lambda b: b[0].encode())
     return {"default": default, "binaries": binaries}
 
 
 def c_entry(path, e):
-    authid, caps, attrs, ptype, source = e
+    authid, caps, attrs, ptype, source, flags = e
     words = lambda ws: "{ " + ", ".join(f"{w:#x}" for w in ws) + " }"  # noqa: E731
     target = "NULL" if path is None else f'"{path}"'
     return [f"\t/* {source} */",
             f"\t{{ {target}, {authid:#x}, {words(caps)},",
-            f"\t    {words(attrs)}, {ptype} }},"]
+            f"\t    {words(attrs)}, {ptype}, {flags:#x} }},"]
 
 
 def gen(policy):
@@ -167,7 +182,7 @@ def check_store(policy, root=None):
     if not os.path.isdir(root):
         raise ContractError("authinfo", f"{len(stored)} store: entries, but no store at {root} "
                                         "(set PS4ABI_STORE)")
-    for path, (authid, caps, attrs, _, source) in stored:
+    for path, (authid, caps, attrs, _, source, _) in stored:
         rel = source[len("store:"):]
         try:
             with open(os.path.join(root, rel), encoding="utf-8") as f:
@@ -205,7 +220,7 @@ def check_fixtures(policy, repo):
     """Every `fixture:` source against the console records it names. Returns how many."""
     rows = [("default", policy["default"])] + list(policy["binaries"])
     n = 0
-    for who, (authid, caps, attrs, ptype, source) in rows:
+    for who, (authid, caps, attrs, ptype, source, _) in rows:
         m = SOURCE.fullmatch(source)
         if m.group("fixture") is None:
             continue

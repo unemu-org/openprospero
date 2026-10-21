@@ -52,10 +52,17 @@ class Load(unittest.TestCase):
     def test_values_sorted_and_parsed(self):
         p = A.load(DEFAULT + binary("/system/vsh/B.elf") + binary("/system/sys/A.elf", ptype=7))
         self.assertEqual([b[0] for b in p["binaries"]], ["/system/sys/A.elf", "/system/vsh/B.elf"])
-        authid, caps, attrs, ptype, source = p["binaries"][0][1]
-        self.assertEqual((authid, caps[0], caps[3], attrs, ptype),
-                         (0x3800000000000010, 1 << 62, 1, [0] * 4, 7))
+        authid, caps, attrs, ptype, source, flags = p["binaries"][0][1]
+        self.assertEqual((authid, caps[0], caps[3], attrs, ptype, flags),
+                         (0x3800000000000010, 1 << 62, 1, [0] * 4, 7, 0))
         self.assertEqual(p["default"][:4], (0, [0] * 4, [0] * 4, 0))
+        self.assertEqual(p["default"][5], 0)
+
+    def test_proc_type_flags(self):
+        p = A.load(DEFAULT + binary("/a", extra='proc_type_flags = "0xffffffff"'))
+        self.assertEqual(p["binaries"][0][1][5], 0xffffffff)
+        p = A.load(DEFAULT + binary("/a", source="store:x.json", extra='proc_type_flags = "0x0"'))
+        self.assertEqual(p["binaries"][0][1][5], 0)
 
     def test_rejects(self):
         bad = {
@@ -91,6 +98,14 @@ class Load(unittest.TestCase):
             "fixture without record": DEFAULT + binary(
                 "/a", source="fixture:tests/experiments/x.expected"),
             "syntax": DEFAULT + "[[binary]\n",
+            "flags in default": DEFAULT + 'proc_type_flags = "0x10"\n',
+            "wide flags": DEFAULT + binary("/a", extra='proc_type_flags = "0x100000000"'),
+            "int flags": DEFAULT + binary("/a", extra="proc_type_flags = 16"),
+            "flags from store": DEFAULT + binary("/a", source="store:x.json",
+                                                 extra='proc_type_flags = "0x10"'),
+            "flags from fixture": DEFAULT + binary(
+                "/a", source="fixture:tests/experiments/x.expected#A1 587 getpid",
+                extra='proc_type_flags = "0x10"'),
         }
         for what, text in bad.items():
             with self.subTest(what=what):
@@ -103,7 +118,8 @@ class Generate(unittest.TestCase):
         cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
         if cc is None:
             self.skipTest("no C compiler")
-        p = A.load(DEFAULT + binary("/system/sys/A.elf", authid="0xffffffffffffffff"))
+        p = A.load(DEFAULT + binary("/system/sys/A.elf", authid="0xffffffffffffffff",
+                                    extra='proc_type_flags = "0x90"'))
         with tempfile.TemporaryDirectory() as tmp:
             hdr = os.path.join(tmp, "policy.h")
             with open(hdr, "w") as f:
@@ -112,18 +128,20 @@ class Generate(unittest.TestCase):
             with open(src, "w") as f:
                 f.write('#include <stdint.h>\n#include <stdio.h>\n#include <stddef.h>\n'
                         'struct sce_authinfo_policy { const char *path; uint64_t authid, '
-                        'caps[4], attrs[4]; int ptype; };\n#include "policy.h"\n'
+                        'caps[4], attrs[4]; int ptype; uint32_t proc_type_flags; };\n'
+                        '#include "policy.h"\n'
                         'int main(void) { const struct sce_authinfo_policy *e = '
-                        '&sce_authinfo_policies[0];\n printf("%d %s %llx %llx %llx %d %d\\n", '
+                        '&sce_authinfo_policies[0];\n printf("%d %s %llx %llx %llx %d %d %x %x\\n", '
                         'SCE_AUTHINFO_NPOLICIES, e->path, (unsigned long long)e->authid, '
                         '(unsigned long long)e->caps[0], (unsigned long long)e->caps[3], '
-                        'e->ptype, sce_authinfo_default.path == NULL); return 0; }\n')
+                        'e->ptype, sce_authinfo_default.path == NULL, e->proc_type_flags, '
+                        'sce_authinfo_default.proc_type_flags); return 0; }\n')
             exe = os.path.join(tmp, "t")
             subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", exe],
                            check=True, capture_output=True)
             out = subprocess.run([exe], check=True, capture_output=True, text=True).stdout
         self.assertEqual(out.split(), ["1", "/system/sys/A.elf", "ffffffffffffffff",
-                                       "4000000000000000", "1", "2", "1"])
+                                       "4000000000000000", "1", "2", "1", "90", "0"])
 
     def test_empty_table(self):
         text = A.gen(A.load(DEFAULT))

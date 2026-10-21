@@ -2,8 +2,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Process identity of Sony processes (op-gf6.5, chapter 08 "Permissions"):
- * 587 get_authinfo and 610 budget_get_ptype. 607 get_self_auth_info stays
- * unimplemented until its ABI is established (a title gets ENOENT/EPERM).
+ * 587 get_authinfo, 610 budget_get_ptype and the 612 flag word (op-mol.8).
+ * 607 get_self_auth_info stays unimplemented until its ABI is established
+ * (a title gets ENOENT/EPERM).
  * Design, evidence levels and assumptions: docs/research/m3-authinfo.md.
  *
  * The only source of values is runtime/policies/authinfo.toml, compiled by
@@ -155,6 +156,7 @@ sce_authinfo_exec(struct thread *td, struct sce_proc *sp, struct vnode *vp)
 	pol = sce_authinfo_policy(td, vp);
 	sce_authinfo_fill(&sp->authinfo, pol);
 	sp->ptype = pol->ptype;
+	sp->proc_type_flags = pol->proc_type_flags;
 	sp->title = pol == &sce_authinfo_default;
 }
 
@@ -215,6 +217,23 @@ sys_orbis_get_authinfo(struct thread *td, struct orbis_get_authinfo_args *uap)
 	if (error == 0)
 		td->td_retval[0] = 0;
 	return (error);
+}
+
+/* 612 get_proc_type_info: the caller's flag word (from the policy). */
+int
+sce_authinfo_proc_type_flags(struct thread *td, uint32_t *flagsp)
+{
+	struct sce_proc *sp;
+	int error;
+
+	error = sce_authinfo_target(td, td->td_proc->p_pid, 0, &sp);
+	if (error != 0)
+		return (error);
+	sx_slock(&sp->lock);
+	*flagsp = sp->proc_type_flags;
+	sx_sunlock(&sp->lock);
+	sce_proc_release(sp);
+	return (0);
 }
 
 /* 610 budget_get_ptype(pid): the process type in rax (from the policy). */

@@ -1,4 +1,5 @@
-/* op-gf6.5: 587/610/607 and machdep.idps for an Orbis process, no Sony runtime.
+/* op-gf6.5: 587/610/607, 612 (op-mol.8) and machdep.idps for an Orbis process, no Sony
+ * runtime.
  * argv: <"title" or a listed policy path> <other Orbis pid or 0> <native pid or 0>
  * Title values are the console's (PS4 11.00 game process,
  * tests/experiments/m3_authinfo.app.expected), written here, not taken from the generated
@@ -12,6 +13,7 @@ struct sce_authinfo_policy {
     const char *path;
     u64 authid, caps[4], attrs[4];
     int ptype;
+    unsigned int proc_type_flags;
 };
 #include "../../../kernel/sys/compat/sce/sce_authinfo_policy.h"
 
@@ -23,9 +25,10 @@ struct sce_authinfo_policy {
 #define GUARD 16
 static int fails;
 
-/* MEASURED: A1 587 getpid/pid0 and A3 610 getpid/pid-1 of m3_authinfo.app.expected. */
+/* MEASURED: A1 587 getpid/pid0 and A3 610 getpid/pid-1 of m3_authinfo.app.expected.
+ * The 612 flag word 0 of a title is ASSUMED (sce_start.c). */
 static const struct sce_authinfo_policy console_title = {
-    NULL, 0, { 0x2000000000000000UL, 0, 0, 0 }, { 0, 0, 0, 0 }, 0
+    NULL, 0, { 0x2000000000000000UL, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 0
 };
 
 static void check(int ok, const char *what)
@@ -143,6 +146,13 @@ int main(long *ap)
     check(ok, "610 returns the process type for getpid and -1, ENOSYS for 0");
     check(ptype(0x7fffffff, &t) && t == ESRCH && ptype(-2, &t) && t == ESRCH,
           "610 missing or other negative pid is ESRCH");
+
+    /* 612: size 0x10 in, the profile's flag word at +0xc, type 0 at +8. */
+    u64 info[3] = {0x10, 0xa5a5a5a5a5a5a5a5UL, 0xa5a5a5a5a5a5a5a5UL};
+    r = sc6(612, (i64)info, 0, 0, 0, 0, 0, &f);
+    check(!f && r == 0 && info[0] == 0x10 &&
+          info[1] == (u64)pol->proc_type_flags << 32 && info[2] == 0xa5a5a5a5a5a5a5a5UL,
+          "612 answers this profile's flag word, nothing past 0x10");
 
     check(refused(ENOSYS_PROBE_GET_SELF_AUTH_INFO, (i64)"/system/sys/SceSysCore.elf", ENOSYS),
           "607 is not live and writes nothing");

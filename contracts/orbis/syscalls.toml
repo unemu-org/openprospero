@@ -2567,7 +2567,9 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.fou
 class = "sony"
 # READ: libSceSysmodule 0x27d0 passes a 16-byte {u64 size = 0x10, u32, u32 flags} and tests flag
 # bits of +0xc. MEASURED (s05_init_values.expected): size 0x40 is EINVAL, buffer unchanged.
-status = "partial"  # size 0x10 answered with type 0 and no flags (ASSUMED for a title)
+# Flags come from the authinfo profile (op-mol.8): 0 for a title (ASSUMED), 0x20 for listed
+# system processes (ASSUMED, chosen by VM experiment; docs/research/t2-proc-type-flags.md).
+status = "partial"  # size 0x10 answered with type 0 and the profile's proc_type_flags
 proto = "int orbis_get_proc_type_info(_Inout_ void *info);"
 test = "tests/orbis/images/start_stubs.c#612 answers size 0x10 with no flags and rejects size 0x40 (measured)"
 

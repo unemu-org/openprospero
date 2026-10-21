@@ -334,3 +334,64 @@ symptom. This moves row 5 of section 5 (process identity, 612) to the head of th
 | 612 get_proc_type_info: flags for system processes (SysCore, ShellCore) | READ the flag bits libSceSysmodule (+0x27d0 caller) uses to choose the preload list; answer listed system profiles from `runtime/policies/authinfo.toml` with them; host test plus an S24 re-run | P1, S + READ |
 | NpManager IPMI server before ShellCore | only if the 612 fix keeps Np\* in SysCore's preload: decide between a stub server and another preload | P2, after the 612 bead |
 | S24 driver: decode the IPMI client name | DTrace the name from the op 0x2 create configuration in `syscore_guest.sh` | P3, S |
+
+## 9. Re-run 2026-10-21 (op-mol.8): 612 flags for system processes
+
+Branch `t2/proc-type-flags` (on `spike/s24-rerun` `6e579bc`), kernel and image from `80e82e3`,
+runs r10–r13 with the setup of section 8 plus a temporary knob that sets the 612 word of listed
+system profiles. Experiment table, method and the chosen value:
+[T2 612 flags](t2-proc-type-flags.md). Results stay in `$MAKEOBJDIRPREFIX/s24/runs/`.
+
+### 9.1 Result
+
+MEASURED. **612 bit `0x20` makes Sysmodule take the system preload, and SysCore reaches `main`.**
+With the word `0x20` (alone or with 0x02, 0x10, 0x40, 0x80) the preload is 13 libraries:
+Sysmodule, Ipmi, RegMgr, Mbus, AudioOut, AudioIn, AvSetting, Rtc, Pad, Net, VideoOut, SysUtil,
+Dipsw; Ssl2, Http, Http2, NetCtl, NpCommon and NpManager are not loaded. Bits 0x02, 0x10, 0x40,
+0x80 alone leave r9's title list and its NpManager death unchanged. Section 8.3 row 1 is therefore
+solved by `proc_type_flags = "0x20"` in the authinfo policy (ASSUMED value, chosen by experiment);
+row 2 (an NpManager server before ShellCore) is not needed for SysCore's start.
+
+SysCore's start then runs (r11-f20, times in ms since the trace started, exec at ~1050):
+
+- ~1740–1760: the preload above, all starts succeed; `[Syscore Umd] failed to get backup restore
+  mode : 0x80020002` (sysctl `kern.backup_restore_mode` `ENOENT`, tolerated).
+- ~1758–2216: SysCore reads `/system_ex/app/NPXS20001/vsh_prefetch_list.dat` and opens the listed
+  modules and ShellCore (prefetch, no loads); `/preinst/common/font/*` do not exist (tolerated).
+  Sony output: `Load libSwDiag.sprx`, **`[SceSysCore] launched`**.
+- ~2217: `sceKernelGetBudget failed 8002004e` (609 `nosys`), `SceBootStatusFlags` event flag
+  open `ESRCH` (`Boot evf opening failed 80020003`, also from AvSetting twice), the
+  `SceDtlMtx:State` object, `/user/data/sce_logs/log.bin` created (the jail's `/` is writable).
+- ~2226: two of eight `thr_new` calls fail `EPERM` (not fatal yet).
+- ~2227: sysctl `debug.tentativeppid` `ENOENT`, 378 `nmount` `nosys` (`nmount /data to
+  /user/data failed 78`), `/dev/icc_power`, `/dev/da0x6x0(.crypt)`, `/dev/geom.ctl` missing,
+  syscall 85 `nosys`, `machdep.rcmgr_intdev` `ENOENT`; all tolerated.
+- ~2230–2240: SysCore's application-manager objects (`SceSysCoreProcessSpawn`, `AppIdGen`,
+  `PackageInfoManager`, many `AppInfoLock`/`AppStateLock`/`AddProcLock`), `ExpandCpuSetMode :
+  enable`.
+- ~2247: **fatal.** IPMI op 0x0 (server create) succeeds and returns kid `0x1f00`; the next call
+  on that server, **op `0x10`, is not implemented** (`sce_ipmi.c` logs `unsupported ipmimgr_call:
+  op 0x10`, `ENOSYS`). libSceIpmi asserts (`[IPMI(pid) 372] [ASSERT_EQ] Actual -2147352498
+  Expect 0`, i.e. `0x8002004e`), raises `mdbg_service` op 3 with `0xa002031e` and executes
+  `ud2` in two threads (SIGILL, core dumped).
+
+### 9.2 Ordered blockers after this run
+
+1. **IPMI server op `0x10`** (the call after create on a server object). Evidence: r11-f20 and
+   every r12 run; fatal. Component: `sce_ipmi.c` (server side, chapter 08). Its arguments are not
+   decoded by the driver; a READ of the libSceIpmi caller or the 11.00 IPMI ABI notes is needed
+   before an implementation. Size S–M.
+2. **`thr_new` `EPERM` for two SysCore threads.** Evidence: r11-f20 (not yet fatal; the threads
+   are missing afterwards). ASSUMED cause: a scheduling or priority request that a jailed process
+   may not make. Component: threads (Sony priorities in the jail). Size S after the cause is
+   traced.
+3. **Budgets (609 `nosys` → `sceKernelGetBudget failed`) and `SceBootStatusFlags`** (no producer;
+   S23 §2 step 3). Tolerated in this run; section 5 row 7. Size M.
+4. **Jail tree and devices** (section 5 row 8): 378 `nmount`, syscall 85, `debug.tentativeppid`,
+   `kern.backup_restore_mode`, `machdep.rcmgr_intdev`, `/dev/geom.ctl`, `/dev/icc_power`,
+   `/dev/da0x6x0*`, `/preinst`. All tolerated so far.
+5. **ShellCore's needed `libScePlayGoDev`.** Evidence: r13-shell-f20 (ShellCore started
+   directly): exec-time dependency processing fails `SceShellCore needs libScePlayGoDev: error 2`,
+   SIGBUS, before Sysmodule or 612. Fatal for ShellCore once SysCore spawns it. Whether the
+   library is in the 11.00 firmware is open (not read). Component: loader/firmware staging. Size S.
+6. Spawn of ShellCore and SysCore's other servers: not reached (section 5 rows 9–10).

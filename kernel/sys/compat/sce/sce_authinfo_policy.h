@@ -8,16 +8,16 @@
 	/* fixture:tests/experiments/m3_authinfo.app.expected#A1 587 getpid+A1 587 pid0+A3 610 getpid+A3 610 pid-1; a PS4 11.00 title (TMPS10054) measured with 587 and 610 */
 static const struct sce_authinfo_policy sce_authinfo_default =
 	{ NULL, 0x0, { 0x2000000000000000, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 0 };
+	    { 0x0, 0x0, 0x0, 0x0 }, 0, 0x0 };
 
 #define	SCE_AUTHINFO_NPOLICIES	2
 static const struct sce_authinfo_policy sce_authinfo_policies[SCE_AUTHINFO_NPOLICIES] = {
-	/* assumed: system process type 2 (SysCore 11.00 compares 610 with 2 at +0x17c06; public budget type names, unverified); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented */
+	/* assumed: system process type 2 (SysCore 11.00 compares 610 with 2 at +0x17c06; public budget type names, unverified); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md */
 	{ "/system/sys/SceSysCore.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2 },
-	/* assumed: system process type 2 as SceSysCore (spawned by SysCore, S23); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented */
+	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
+	/* assumed: system process type 2 as SceSysCore (spawned by SysCore, S23); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md */
 	{ "/system/vsh/SceShellCore.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2 },
+	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
 };
 
 #endif /* !_COMPAT_SCE_SCE_AUTHINFO_POLICY_H_ */

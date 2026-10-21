@@ -241,6 +241,7 @@ struct sce_proc {
 	uint8_t		appinfo[SCE_APPINFO_SIZE]; /* opaque, zero at exec; sp->lock */
 	struct sce_authinfo authinfo;	/* from the policy at exec; sp->lock */
 	int		ptype;		/* 610 process type, policy; sp->lock */
+	uint32_t	proc_type_flags; /* 612 flag word, policy; sp->lock */
 	bool		title;		/* default (title) profile; sp->lock */
 	TAILQ_HEAD(, sce_mmap_attr) mmap_attrs; /* sp->lock; sorted, disjoint */
 	struct sce_dmem_pool dmem[SCE_DMEM_UNITS]; /* sp->lock; process domain */
