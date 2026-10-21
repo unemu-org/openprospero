@@ -27,6 +27,11 @@ static MALLOC_DEFINE(M_EVF, "sce_evf", "Sony event flags");
 #define EVF_OWNER_MAX 1024
 #define EVF_DOMAIN_MAX 8192
 #define EVF_WAITERS_MAX 1024
+/* Attr bits read in 11.00 Sony callers (m3-evf.md): 1/2 queue, 0x10/0x20
+ * waiters; 0x100 is set on every flag whose name another module opens, so
+ * it is inferred (not measured) to mean a shared, openable flag. */
+#define EVF_ATTR_SHARED 0x100U
+#define EVF_ATTR_MASK (EVF_ATTR_SHARED | 0x33U)
 
 struct evf_object;
 TAILQ_HEAD(evf_objects, evf_object);
@@ -282,8 +287,9 @@ sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 
 	if (td->td_proc->p_sysent != sce_exec_sysvec)
 		return (ENOSYS);
-	/* 0 defaults to FIFO/single. Other policies are provisional. */
-	if ((uap->attr & ~0x33U) != 0 || (uap->attr & 3) == 3 ||
+	/* 0 defaults to FIFO/single. Other policies are provisional. 0x100 is
+	 * stored only: publication by name is not implemented (open is ESRCH). */
+	if ((uap->attr & ~EVF_ATTR_MASK) != 0 || (uap->attr & 3) == 3 ||
 	    (uap->attr & 0x30) == 0x30)
 		return (EINVAL);
 	error = copyinstr(uap->name, name, sizeof(name), NULL);
@@ -339,7 +345,8 @@ sys_orbis_evf_open(struct thread *td, struct orbis_evf_open_args *uap)
 	if (td->td_proc->p_sysent != sce_exec_sysvec)
 		return (ENOSYS);
 	error = copyinstr(uap->name, name, sizeof(name), NULL);
-	/* No publication attribute has been established. Do not invent one. */
+	/* 0x100 marks the flags Sony opens by name, but the open handle model
+	 * (ownership, close/delete, duplicates) is unmeasured. See m3-evf.md. */
 	return (error != 0 ? error : ESRCH);
 }
 

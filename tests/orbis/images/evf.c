@@ -114,6 +114,14 @@ int main(u64 *stack)
               "evf cancel replaces bits and reports waiter count (provisional)");
         check(!call(539,id,0,0,0,0) && call(544,id,1,0,0,0)==-3,
               "evf delete invalidates handle");
+        /* libSceNpManager 0x15966 creates SceNpMgrIpcC<pid> with attr 0x121. */
+        int sf;i64 shared=sc6(538,PTR("OpGuestEvfShared"),0x121,0,0,0,0,&sf);
+        if(sf)shared=-shared;
+        check(shared>0 && !call(544,shared,2,0,0,0) && !call(543,shared,2,1,&bits,0) &&
+              bits==2 && !call(539,shared,0,0,0,0),
+              "evf attr 0x121 creates a usable flag (NpManager)");
+        i64 bad=sc6(538,PTR("OpGuestEvfBad"),0x221,0,0,0,0,&sf);
+        check(sf && bad==22,"evf attr bit 0x200 rejected with EINVAL (provisional)");
         id=create();
         check(id>0 && !call(541,id,0,0,0,0) && call(539,id,0,0,0,0)==-3,
               "evf close releases private handle (provisional)");

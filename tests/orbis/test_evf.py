@@ -162,7 +162,8 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
                 self.call(545,id,0)
 
     def test_fifo_priority_and_clear_compete(self):
-        for attr, expected in ((0x21,0),(0x22,1)):
+        # 0x100 must not change queue order (NpManager 0x121, Compositor 0x122).
+        for attr, expected in ((0x21,0),(0x22,1),(0x121,0),(0x122,1)):
             id = self.create(attr)
             a = self.pool.submit(self.wait,id,1,0x22|(150<<16))
             self.blocked()
@@ -226,7 +227,8 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
     def test_faults_validation_capacity_stale_and_id_exhaustion(self):
         self.assertEqual(self.call(538,p=1),-errno.EFAULT)
         self.assertEqual(self.call(538,p=C.c_char_p(b'x'*256)),-errno.ENAMETOOLONG)
-        for attr in (3,0x30,0x40):
+        # Only bits read in 11.00 Sony callers are accepted (m3-evf.md).
+        for attr in (3,0x30,0x40,0x80,0x103,0x130,0x200,0x1000,0x80000000):
             self.assertEqual(self.call(538,mode=attr,p=C.c_char_p(b'OpEvf')),-errno.EINVAL)
         id = self.create()
         for mode in (0,3,0x31,4):
@@ -283,3 +285,26 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         self.assertEqual(self.wait(id)[0],-errno.EPERM)
         self.call(544,id,1)
         self.assertEqual(f.result(2)[0],0)
+
+    def test_sony_attr_combinations_and_shared_bit(self):
+        # Every attr value read at 11.00 sceKernelCreateEventFlag call sites.
+        for attr in (0,1,0x10,0x11,0x12,0x20,0x21,0x22,
+                     0x100,0x101,0x110,0x111,0x112,0x120,0x121,0x122):
+            id = self.create(attr)
+            self.call(544,id,4)
+            self.assertEqual(self.wait(id,4,1,poll=True)[:2],(0,4))
+            self.assertEqual(self.call(539,id),0)
+        # 0x100 keeps the waiter selector: 0x110 single, 0x120 multiple.
+        id = self.create(0x110)
+        future = self.pool.submit(self.wait,id)
+        self.blocked()
+        self.assertEqual(self.wait(id,mode=2,us=0)[0],-errno.EPERM)
+        self.call(544,id,1);self.assertEqual(future.result(2)[0],0)
+        id = self.create(0x120)
+        a = self.pool.submit(self.wait,id)
+        b = self.pool.submit(self.wait,id)
+        self.blocked(2);self.call(544,id,1)
+        self.assertEqual((a.result(2)[0],b.result(2)[0]),(0,0))
+        # Publication is not implemented: no open oracle for 0x100 is asserted
+        # beyond the current ESRCH placeholder, which the console must settle.
+        self.assertEqual(self.call(540,p=C.c_char_p(b'OpEvf')),-errno.ESRCH)

@@ -19,12 +19,64 @@ deleting and drops the delete-wakes-waiter claim. Neither FIFO nor priority was
 measured in these captures.
 
 Accordingly, **open returns ESRCH**, including for a just-created `0x21` object
-and in another Sony process. No undocumented attribute publishes a name. Names
+and in another Sony process. Attr `0x100` is now accepted and is very likely the
+publication attribute (see [Create attributes](#create-attributes-op-gf628)),
+but open still does not publish anything: the open handle model is unmeasured. Names
 are copied labels on private objects, and duplicate labels are allowed
 (provisional). A successful two-process named-sharing test would contradict the
 available evidence; the guest pair instead verifies the measured failure while
 the creator is live. Once a publication rule is established, add name indexing
 and per-owner open handles; do not weaken this oracle to accept either result.
+
+## Create attributes (`op-gf6.28`)
+
+VM run 15: libSceNpManager start called 538 with attr `0x121` and got EINVAL,
+because create accepted only `0x33`; NpManager then failed with `0x80020016`.
+The same code runs on the console, so `0x100` is a valid attribute.
+
+**READ, PS4 11.00 modules** (`obj/ps4fw-11.00/11.00`, read-only):
+
+- libkernel `sceKernelCreateEventFlag` (`0x231c0`) forwards attr unchanged in
+  esi to the 538 stub at `0x1890` (`0x231d6`); it does not mask or add bits.
+- libSceNpManager `0x15966` loads `0x121` into edx and calls import
+  `amFi-Av19hU` (`sce::np::EventFlag::Create(const char *, unsigned)`, NpCommon)
+  at `0x1596e`, on a name formatted as `"%sC%08x"` from `"SceNpMgrIpc"` and
+  `getpid()` (snprintf at `0x1595a`, strings `0x3cb3a`/`0x3cb42`).
+- libSceNpCommon `EventFlag::Create` (`0x1c540`) passes attr through to its
+  wrapper `0x7170`, which zeroes the option argument and calls
+  `sceKernelCreateEventFlag` (`BpFoboUJoZU`, GOT `0x45450`).
+- **orbdata fact:** `measured/ps4/libSceUserService/kernel.json` (lock
+  `f35563c2bf5f`) records sceKernelCreateEventFlag at `0x1b42` with attr `0x110`
+  and at `0x1b6e` with `0x20`.
+
+A census of the constant edx at every `sceKernelCreateEventFlag` and
+`np::EventFlag::Create` call site in the 11.00 module set found only these
+values: `0`, `1`, `0x10`, `0x11`, `0x12`, `0x20`, `0x21`, `0x22`, `0x100`,
+`0x101`, `0x110`, `0x111`, `0x112`, `0x120`, `0x121`, `0x122` (187 call sites
+in 79 modules; five pass a register: the NpCommon and ClSysCallWrapper
+pass-through wrappers and three music-player modules). Examples with `0x100`: SceShellCore `SceNpMgrVshReq`
+(`0x692925`, `0x121`) and `SceSystemStateMgrInfo` (`0x585713`, `0x120`),
+libSceUserService `0x1b42` (`0x110`), LoginMgr flags (`0x112`), Compositor
+flags (`0x122`), TTS server (`0x111`), `SceNpPbtcLibEventFlag` (`0x101`).
+No site passes `3`, `0x30` or any bit outside `0x133`.
+
+Meaning of `0x100`: **every** name passed as a string constant to
+`sceKernelOpenEventFlag` (`1vDaenmJtyA`) whose creator was found in the module
+set is created with `0x100` (39 names; e.g. `SceAppInstallerEventFlag`,
+`SceShellCoreUtilUIStatus`, `SceLoginMgrServerDialogResponse`,
+`SceTtsServerEventFlag`, `SceCompositorEventflag`). No opened name is created
+without it, and the measured console open of a `0x21` flag fails with ESRCH.
+This is consistent with `0x100` meaning "shared, may be opened by name by other
+processes", but that is an inference from reads, not a measurement.
+
+Implementation: create accepts `0x133`, with the existing selector conflicts
+(`3`, `0x30`) still rejected; other bits stay EINVAL. The attr, including
+`0x100`, is stored on the object. `0x100` does not change queue order or
+waiter admission. Open still returns ESRCH for every name: publication needs
+a handle model (does open return a new per-process ID, does close/delete by
+an opener remove the object, duplicate shared names, creator exit, jail scope,
+authinfo), and none of that is measured. When shared flags are opened, this
+is the next step; the rule "publish iff attr & `0x100`" is the starting point.
 
 ## ABI and provenance
 
@@ -64,7 +116,7 @@ The following policy is **DESIGN / ASSUMED**, not a claim of console parity:
 
 | Operation / condition | Current behavior |
 |---|---|
-| Create | attr 0 defaults FIFO/single; low bits 1 FIFO, 2 priority; `0x10` single, `0x20` multiple; zero selector defaults single. Other bits or conflicting selectors: EINVAL. |
+| Create | attr 0 defaults FIFO/single; low bits 1 FIFO, 2 priority; `0x10` single, `0x20` multiple; zero selector defaults single; `0x100` (shared, READ) stored only. Other bits or conflicting selectors: EINVAL. |
 | Named open | ESRCH. This includes the measured `0x21` case. Bad name pointers: EFAULT; names without NUL in 256 bytes: ENAMETOOLONG. |
 | ID lookup | Private to image owner and jail-tree domain; missing, foreign, closed/deleted IDs: ESRCH. |
 | Set / clear | Set ORs bits; clear ANDs the supplied **keep mask**. Both accept all 64 bits. |
@@ -167,9 +219,11 @@ the follow-up changes still require the owner's VM gate run.
 
 Next console round must isolate create-handle operations from named-open failure:
 
-1. Establish publication attributes and any authinfo requirements, same-process
-   and two-process open, duplicate names, close/delete ownership and creator exit.
-2. Measure valid/invalid attr combinations (especially default 0 and 0x21),
+1. Confirm that `0x100` publishes the name (create `0x121`, open from the same
+   and from a second process), then any authinfo requirements, duplicate shared
+   names, the ID that open returns, close/delete ownership and creator exit.
+2. Measure valid/invalid attr combinations (especially default 0, 0x21, 0x121,
+   and bits outside `0x133`),
    zero/overlong/NULL names, ID errors and quota errno.
 3. Measure AND/OR snapshots, keep-mask clear, clear-on-wait modes, zero bits,
    bad modes/pointers and output mutation on all failures.
