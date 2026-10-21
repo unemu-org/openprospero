@@ -94,3 +94,55 @@ firmware tree to answer it. The run without flags (r13-shell-f00) was not evalua
 - Console question (for the PS5/PS4 harness): 612's word in SysCore and ShellCore. A title cannot
   read another process's 612, so this needs a privileged payload; until then the value stays
   `assumed:`.
+
+## 8. Sysmodule preload lists (READ, owner, 2026-10-21)
+
+A static reading of libSceSysmodule 11.00 by the owner, after the merge of this task. Module and
+address only (ADR-000); the measured runs above are unchanged.
+
+**612 flag bits.** The caller at +0x27d0 reads the word from its 612 buffer and turns bits into
+globals that the preload routine +0x2c70 tests later:
+
+| Bit | What it does (READ) | Tested in +0x2c70 |
+|---|---|---|
+| 0x02 | takes a path that checks the name of the executable module | — |
+| 0x10 | gates further module-name comparisons (`web_core` among them) | — |
+| 0x20 | sets the global at +0x189c9 | +0x303a, +0x3239 |
+| 0x40 | sets the global at +0x189ca; adds a ProcParam check | +0x304c, +0x324b |
+| 0x80 | sets the global at +0x1885f | +0x3043, +0x3242 |
+
+This agrees with section 4: only 0x20 changed SysCore's preload in the VM.
+
+**Two lists.** +0x89c0 and +0x8a60 are each 40 u32 module indices ending with two zeros; the
+names come from the 64-byte module table at +0x107d0 (name at +0x10, read through +0x1b70). Both
+lists hold the same 38 modules. They differ only in the position of index 0x25,
+`libSceRazorCpu`: +0x8a60 places it right after `libSceRtc` (0x9), before AvSetting, VideoOut,
+GnmDriver, AudioOut, Pad, NetCtl, Http, Np\* and SaveData; +0x89c0 places it after `libSceSysUtil`
+(0x1d), just before `libSceRazorCpu_debug` (0x26).
+
+**Choice** (+0x2c70 at +0x2f80, when +0x26d0 returns false): +0x8a60 when the process's compiled
+SDK version (+0xf40, saved during init at +0xcc0) is above 0x04ffffff or the development-mode
+switch is 1; +0x89c0 otherwise. The development-mode check (+0xf70) is Sysmodule's private copy of
+`isDevelopmentMode`: `/dev/dipsw` ioctl 0x40048806 ([t1-dipsw](t1-dipsw.md)). The same command is
+issued by libkernel (PS4 0x19810 `sceKernelEnableDmemAliasing`, 0x2d1b0; PS5 0x1a650, 0x34b50),
+libkernel_devtoollog, libkernel_web and, on PS4, libSceOrbisCompatForVideoService.
+
+**Walk.** Entries 1 and 2 (libkernel, libSceLibcInternal) are skipped, ASSUMED because they are
+already loaded. A first loop takes the four entries from offset 8 (Mat, DiscMap, Fios2, libc), a
+second loop the next 32 from offset 0x18; the 612 call sits in the second loop (+0x31ea). Each
+entry passes filters (+0x2600, +0x1b60, +0x1b90, +0x3970 with the pid, the flag globals, the
+development-mode switch) before +0x1530 loads it; a failure prints the module's name. +0x37c0
+tests whether an index is on +0x89c0.
+
+**Consequences for OpenProspero.**
+
+- MEASURED agreement: in r9 (SysCore, SDK 11.00) RazorCpu loads right after Rtc and before
+  AvSetting, i.e. list +0x8a60.
+- The list choice does not decide whether Np\* load; the per-entry filters do (13 modules with
+  0x20, 23 with 0). Mat and DiscMap are on both lists but SysCore does not load them; which filter
+  drops them is open and matters for titles (T3, T6).
+- `/dev/dipsw` answers development mode 0 (retail, ASSUMED in [t1-dipsw](t1-dipsw.md)), so a title
+  built with SDK 4.xx or older takes +0x89c0, RazorCpu late, as on a retail console. No change
+  needed.
+- The owner's interpretation, not measured: from SDK 5.00 (or on a development unit) the CPU
+  profiler loads before graphics, audio and network so it can observe them from the start.
