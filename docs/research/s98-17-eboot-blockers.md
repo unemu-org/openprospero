@@ -1043,3 +1043,29 @@ Bus error (core dumped)
 Oba błędy to brak 622 (`ENOSYS`): NpManager nie łączy się z `SceNpMgrIpc`, a LncUtil nie dostaje
 statusu aplikacji od `SceLncService` (`0x30013`, S22 §5). Dalszy postęp wymaga IPMI (`op-gf6.16`,
 czeka na pomiar `op-5ry.58`) i oryginalnych usług SysCore/ShellCore (`op-gf6.19`, rozdział 08).
+
+## 20. Część B, przebiegi 12 i 13
+
+2026-10-21. Przebieg 12, `main` w `a55fae8` (po IPMI krok 1): od op-gf6.5 proces dostaje
+zmierzony profil tytułu, więc Sysmodule ładuje `libSceFios2` i `libc` z `/app0/sce_module`
+(jak na konsoli), a nie z `/system/common/lib`. Obraz VM nie miał tego katalogu; po dodaniu
+modułów z paczki OpenOrbis (poza repo) loader odrzucał je jako `overlapping SELF logical
+ranges`. Poprawione w op-s98.22 (`7602195`, `docs/research/m2-self-overlap.md`).
+
+Przebieg 13, `main` w `7602195`: preload 26 modułów kończy się sukcesem, start dochodzi do tego
+samego miejsca co przebieg 11 (komunikaty NpMgr `0x8002004e` i LncUtil `0x80940001`, potem
+SIGBUS w `eboot.bin` pod `rip 0x46f2d4`). Ślad dtrace parujący każde `ENOSYS` z numerem
+pokazuje, że **eboot nie woła 622 ani razu**; wniosek z przebiegu 11 (brak 622) był błędny.
+`ENOSYS` dostają kolejno: 532 `regmgr_call`, 653 `blockpool_open`, 612, 605, **97 `socket`**,
+99 `netcontrol`, 113 `socketex`, **538 `evf_create`**, **480 `ftruncate`**, **209 `poll`**.
+
+- Komunikat NpMgr pada zaraz po 538 (`evf_create`): `0x8002004e` to `ENOSYS` z event flag,
+  nie z IPMI (`op-gf6.17`).
+- Komunikat LncUtil nie ma przed sobą żadnego `ENOSYS` od 538; jego przyczyna jest do
+  ustalenia, gdy klient IPMI dojdzie do 622.
+- Ostatnie wywołania przed SIGBUS: `shm_open` (sukces), 480 `ftruncate` (`ENOSYS`), 209 `poll`
+  (`ENOSYS`). Obiekt pamięci współdzielonej zostaje z rozmiarem 0, a dostęp do jego mapowania
+  daje SIGBUS.
+
+Następne przeszkody: syscalle klasy `freebsd` z kontraktu, które nadal są `missing` (189 z 364,
+m.in. 97, 209, 480), oraz 538 i reszta event flag (`op-gf6.17`).
