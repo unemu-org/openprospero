@@ -37,6 +37,15 @@ example `kern.sdk_version`) are made for PS4 11.00.
 6. **Applications** follow the same pattern: the user's own decrypted application as an archive
    with an `app0/` tree, or a PKG, mounted as the title's `/app0`.
 
+## Amendments
+
+- 2026-10-21 (owner decision): **discovery and layout.** At boot (or on request) a script looks on
+  the attached block devices (USB stick, extra VM disk, partitions; mounted read-only) for files
+  named `ps4fw_<version>.zip` and `ps5fw_<version>.zip` (also `.tar.gz`), checks them as above and
+  installs them into the fixed location `/firmwares/<platform>/<version>/` (e.g.
+  `/firmwares/ps4/11.00/`). The version in the file name must equal the top directory in the
+  archive. Later (not now): `/etc/openprospero.conf` selects the firmware version per title.
+
 ## Consequences
 
 - One documented archive format; tests (`OP_PS4_FW`) move from a directory to the archive.
