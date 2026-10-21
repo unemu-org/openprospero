@@ -114,12 +114,16 @@ core were complete. Runs 2–4 have the full trace (run 3 and 4 added sysctl nam
 - READ, libSceSysmodule: +0x33ca logs "cannot be loaded", +0x33cf loads `0xa0020104` and calls
   +0x1000, which calls a libkernel import and then `ud2`. A failed preload is fatal by design.
 
+Run 3 trace, selected lines in order (ms since the trace start; "…" is `1288 SceSysCore.elf`;
+run 4 shows the same sequence 89 ms earlier):
+
 ```
-   966 … path dynlib_load_prx("/system/common/lib/libSceSsl2.sprx", 0x10000) = 0 errno 0
-   966 … path orbis_namedobj_create("SceSslCtx", 0x880001320) = 34 errno 0
-   965 … sysctl name kern.rng_pseudo            (run 4: mib 0.3, ENOENT)
-  1092 … fail orbis_mdbg_service(0x3, 0xffffffffa0020104, 0x0, 0x0) = -1 errno 78
-  1092 … signal-send 4 to 1288 (SceSysCore.elf)
+  1053 … path dynlib_load_prx("/system/common/lib/libSceSsl2.sprx", 0x10000) = 0 errno 0
+  1054 … path orbis_namedobj_create("SceSslCtx", 0x880001320) = 34 errno 0
+  1054 … sysctl mib 0.3 len 2 = errno 2
+  1054 … sysctl name kern.rng_pseudo
+  1055 … fail orbis_mdbg_service(0x3, 0xffffffffa0020104, 0x0, 0x0) = -1 errno 78
+  1056 … signal-send 4 to 1288 (SceSysCore.elf)
 ```
 
 ### Run 5 (+W1): `libSceHttp2` start needs semaphores
@@ -244,3 +248,89 @@ bit `0x10` (`EINVAL`, as in S98.17 run 15), `shm_open` `ENOENT`, and `mdbg_servi
 - Runs were in TCG with the jail of step 1b (nullfs of `/`, devfs ruleset 100), not the supervisor
   tree of op-gf6.20.
 - No console run: the list of libraries Sysmodule preloads for SysCore on a PS4 is not measured.
+
+## 8. Re-run 2026-10-21 (op-mol.7): after rows 1–4 were implemented
+
+Branch `spike/s24-rerun`, kernel and image built from `bc04ce5` (on `main` `611933d`): with
+`kern.rng_pseudo` (op-mol.4), semaphores 549–556 (op-gf6.18), libSceNet init 99/113/114/141
+(op-mol.5) and libkernel_sys for listed system processes (op-mol.6). Run **r9**, no workarounds,
+`--wait 60`, otherwise the setup of section 2. Results stay in `$MAKEOBJDIRPREFIX/s24/runs/r9`.
+
+### 8.1 Result
+
+MEASURED. **SysCore still does not reach `main`.** It dies at ~1.36 s, again inside Sysmodule's
+preload, now at the 23rd library: `libSceNpManager`.
+
+- Rows 1–4 are passed on this path without workarounds: `libSceSsl2` and `libSceHttp2` start;
+  `netcontrol`, `socketex` and `kqueueex` are called once each and none fails; no semaphore call
+  fails; the system libkernel is selected by the loader (W3 not needed). 612
+  `get_proc_type_info` is now answered (7 calls, none failing).
+- Preload order (594 loads): Sysmodule, Fios2, libc, Net, Ipmi, Mbus, RegMgr, Rtc, RazorCpu,
+  AvSetting, VideoOut, GnmDriver, AudioOut, AudioIn, Ajm, Pad, Camera, NetCtl, Http, Ssl2, Http2,
+  **NpCommon, NpManager**. Loading NpManager also maps `libSceSystemService.sprx` and
+  `libSceSysCore.sprx` as its dependencies.
+- `libSceNpManager` start creates the named objects `SceNpManagerPrx`, `SceNpGlobalHeap`,
+  `SceNpMgrPRX`, `SceNpMgrIpcClient`, `SceNpMgrIpcCCb`, `SceNpMgrIpcCReq`, `SceNpMgrIpcCEvCb` and
+  the event flag `SceNpMgrIpcC00000509`, then makes an IPMI client:
+
+```
+  1360 … ipmi op 0x2 kid 0x0
+  1360 … ipmi op 0x400 kid 0x1
+  1360 … fail orbis_ipmimgr_call(0x400, 0x1, 0x7fffffffa22c, 0x7fffffffa208) = -1 errno 35
+  1361 … ipmi op 0x310 kid 0x1
+  1361 … fail orbis_ipmimgr_call(0x310, 0x1, 0x7fffffffa24c, 0x7fffffffa240) = -1 errno 57
+  1361 … ipmi op 0x3 kid 0x1
+  1364 … fail orbis_mdbg_service(0x3, 0xffffffffa0020104, 0x0, 0x0) = -1 errno 78
+  1364 … signal-send 4 to 1289 (SceSysCore.elf)
+```
+
+  ("…" is `1289 SceSysCore.elf`.) Create (0x2) succeeds; connect (0x400) fails `EAGAIN` within
+  ~1 ms: in `sce_ipmi.c` `ipmi_connect` waits for a server registered under the client's name
+  until the caller's deadline, and none exists in the jail domain. Disconnect (0x310) then fails
+  `ENOTCONN` and the client is destroyed (0x3). Sony debug output:
+
+```
+[NpMgrIpcCli   	] _sceNpManagerIpcClientCreateClient() IPMI::Client::connect failed. ret = 0x8002003c
+[NpMgrSdkInit  	] sceNpManagerPrxStart() sceNpManagerIntInit failed. ret = 0x8002003c
+[Sysmodule(1289) 846] libSceNpManager cannot be loaded (0x80020064)
+```
+
+  Then the fatal path of section 4 (`mdbg_service` op 3, `ud2`, SIGILL).
+- The client's server name is not in the trace (the driver does not decode the op 0x2
+  configuration).
+- Tolerated on the way (as in section 5): `regmgr_call` op 0x19 → `ENOENT` ×5, sysctl
+  `kern.proc.ptc` and `vm.ps4dev.trcmem_total` → `ENOENT`, `{1,14,44,pid}` → `ENOTTY`,
+  `/dev/hmd_cmd` open, four Gnm ioctls on fd 0 → `ENOTTY`, `shm_open` → `ENOENT`, `write(-1)` →
+  `EBADF` ×2, `workaround8849(0x78028a00)` → `EINVAL`.
+- Not reached: SysCore `main`, budgets, the jail tree's writable paths, spawn.
+
+### 8.2 Interpretation
+
+ASSUMED, not verified (no static reading of the selection logic was done in this re-run).
+SysCore's preload list is now the title's list (S98.17 §18: NpCommon, NpManager, …) plus Http2.
+612 answers every process with flags 0, the "ordinary title" answer (`sce_start.c`), and the
+comment there records that libSceSysmodule (READ +0x27d0) tests flag bits 0x02, 0x10, 0x20, 0x40,
+0x80 that pick system-process paths. On a console SysCore cannot depend on an NpManager IPMI
+server at its own start, because that server lives in a process SysCore starts later (ASSUMED:
+the ShellCore side). The likely blocker is therefore **612 returning title flags for a system
+process**, so Sysmodule picks the title preload list; the missing NpManager server is the
+symptom. This moves row 5 of section 5 (process identity, 612) to the head of the list.
+
+### 8.3 Ordered blockers after this run
+
+1. **612 `get_proc_type_info` flags for listed system processes.** Evidence: r9 preload order and
+   the NpManager failure above; component: process identity (authinfo profile → 612 flags),
+   `sce_start.c`. Needs a READ of which flag bits select the system preload in libSceSysmodule,
+   or a console measurement of 612 in SysCore, before any value is chosen (ADR-010).
+2. **Only if (1) does not remove Np\* from the preload:** an NpManager IPMI server present before
+   ShellCore (stub, or a different preload). Component: IPMI services. Unknown size.
+3. Everything after section 5 row 5 (budgets and `main`'s first steps, jail tree, spawn, SysCore's
+   servers) is still unmeasured.
+
+### 8.4 Proposed follow-ups (for the supervisor)
+
+| Title | Scope | Priority |
+|---|---|---|
+| 612 get_proc_type_info: flags for system processes (SysCore, ShellCore) | READ the flag bits libSceSysmodule (+0x27d0 caller) uses to choose the preload list; answer listed system profiles from `runtime/policies/authinfo.toml` with them; host test plus an S24 re-run | P1, S + READ |
+| NpManager IPMI server before ShellCore | only if the 612 fix keeps Np\* in SysCore's preload: decide between a stub server and another preload | P2, after the 612 bead |
+| S24 driver: decode the IPMI client name | DTrace the name from the op 0x2 create configuration in `syscore_guest.sh` | P3, S |

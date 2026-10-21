@@ -14,12 +14,16 @@ image: hard-links the whole decrypted firmware (OP_PS4_FW, default
 /system_ex of the image (no test /system: this image is not the gate's), then runs
 tools/build/mkimage.sh into <out>/image. --kernel first runs tools/build/build.sh kernel from this
 checkout (the kernel obj tree is shared). Both steps hold $MAKEOBJDIRPREFIX/image.lock in the
-format of tools/check.sh, and wait while another check runs or holds it.
+format of tools/check.sh and wait while a live owner holds it; a stale lock stops the driver.
 
 run: puts tests/orbis/syscore_guest.sh and its configuration on a small ISO (a second virtio
 disk), boots <out>/image (snapshot mode: the image is never changed), runs the script as root in
 prison0 with its output on the result port, and splits the result into
-<out>/runs/<label>/{setup,final,stdout,klog,trace,cores,files}.txt. The script starts the
+<out>/runs/<label>/{setup,final,stdout,klog,trace,cores,files}.txt. The boot does NOT hold the
+image lock: it reads only <out>/image (never $MAKEOBJDIRPREFIX/image or the obj tree, and the
+check's QEMU test does not match its path), so it cannot corrupt a check. It waits for a free
+lock before it starts, only to avoid two TCG VMs at once; a check started during the run is
+not blocked (tools/check.sh would refuse, not wait, if the run held the lock). The script starts the
 program with jexec in the jail, traces every Orbis call that fails (with its entry arguments),
 missing syscalls, path and name arguments, dynlib loads, process creation/exec/exit, signals
 and mdbg text with DTrace, snapshots the jail's processes with kernel stacks, and reads cores
@@ -52,18 +56,47 @@ def lstart(pid):
                           text=True, env=dict(os.environ, LC_ALL="C")).stdout.strip()
 
 
-def check_running():
-    out = subprocess.run(["pgrep", "-f", "tools/check.sh"], capture_output=True, text=True).stdout
-    return [p for p in out.split() if int(p) != os.getpid()]
+def owner_alive(target):
+    """Whether a lock target "<pid> <start time>" is a live process with that start time."""
+    pid, _, start = target.partition(" ")
+    if not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return lstart(pid) == start
 
 
 def wait_free(what):
-    """Wait until no tools/check.sh runs and the image lock is absent."""
+    """Wait while a live owner holds the image lock; stop on a stale one.
+
+    Only the lock is checked. tools/check.sh holds it for its whole run, so no process list is
+    searched (pgrep -f would also match an editor or a pager that has check.sh open). A stale
+    lock (dead owner, or a reused pid) is not taken over: like tools/check.sh, the driver names
+    it and stops, and a person removes it.
+    """
     t0 = time.monotonic()
-    while check_running() or os.path.lexists(LOCK):
+    while True:
+        try:
+            owner = os.readlink(LOCK)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            raise SystemExit(f"syscore_explore: cannot read {LOCK}: {e}")
+        if not owner_alive(owner):
+            try:
+                if os.readlink(LOCK) != owner:
+                    continue  # released and retaken meanwhile: look again
+            except FileNotFoundError:
+                return
+            raise SystemExit(f"syscore_explore: stale lock {LOCK} ({owner} is gone); remove it "
+                             f"by hand (and {LOCK}.step) if no VM run uses {OBJ}/image")
         if time.monotonic() - t0 > 4 * 3600:
-            raise SystemExit("syscore_explore: the image lock stayed taken for 4 h")
-        print(f"syscore_explore: {what}: waiting for tools/check.sh / {LOCK}", flush=True)
+            raise SystemExit(f"syscore_explore: {LOCK} stayed held by {owner} for 4 h")
+        print(f"syscore_explore: {what}: waiting for {LOCK} (held by {owner})", flush=True)
         time.sleep(30)
 
 
@@ -81,8 +114,11 @@ class Lock:
                 continue
 
     def __exit__(self, *exc):
-        if os.readlink(LOCK) == self.me:
-            os.unlink(LOCK)
+        try:
+            if os.readlink(LOCK) == self.me:
+                os.unlink(LOCK)
+        except FileNotFoundError:
+            pass
 
 
 def image(a):
