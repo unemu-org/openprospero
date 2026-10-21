@@ -6,6 +6,7 @@ directory. No owner binary, SDK module, guest or network is needed.
 """
 import ctypes
 import errno
+from itertools import permutations
 import os
 from pathlib import Path
 import re
@@ -65,6 +66,24 @@ int probe(const char *path, int type) {
  reset_logs(); if(!vp.fp) return errno;
  int e=sce_image_open(&td,&vp,&im); fclose(vp.fp); return e;
 }
+int layout(const char *path, uint32_t *types, int *nranges) {
+ struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread td={0}; struct sce_image im;
+ reset_logs(); if(!vp.fp) return errno;
+ int e=sce_image_open(&td,&vp,&im);
+ if(!e) {
+  for(int i=0;i<im.ehdr.e_phnum;i++) types[i]=im.phdr[i].p_type;
+  *nranges=im.nranges;
+ }
+ fclose(vp.fp); return e;
+}
+int text_index(const char *path) {
+ struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread td={0}; struct sce_image im;
+ reset_logs(); if(!vp.fp) return -1;
+ int e=sce_image_open(&td,&vp,&im);
+ const Elf64_Phdr *text=e ? NULL : sce_image_text(&im);
+ int index=text ? (int)(text-im.phdr) : -1;
+ fclose(vp.fp); return index;
+}
 int read_image(const char *path, uint64_t off, void *buf, size_t len, int short_read) {
  struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread td={0}; struct sce_image im;
  reset_logs(); if(!vp.fp) return errno;
@@ -116,6 +135,9 @@ out_unmap:
                     "-Wno-macro-redefined", str(source), "-o", str(library)], check=True)
     lib = ctypes.CDLL(str(library))
     lib.probe.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    lib.layout.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32),
+                           ctypes.POINTER(ctypes.c_int)]
+    lib.text_index.argtypes = [ctypes.c_char_p]
     lib.classify.argtypes = [ctypes.c_char_p]
     lib.fingerprint.argtypes = [ctypes.c_void_p]
     lib.reason.restype = lib.kind.restype = ctypes.c_char_p
@@ -160,6 +182,61 @@ def dynamic_fixture(static):
     for i, ph in enumerate(headers):
         struct.pack_into("<II6Q", elf, 64 + 56 * i, *ph)
     struct.pack_into("<H", elf, 0x38, len(headers))
+    return elf
+
+
+def duplicate_load_fixture(size=0x28, copies=2):
+    """Synthetic module: duplicate RW LOADs, BSS and a MODULEPARAM subview.
+
+    The default has the measured eight-PHDR/five-provider shape. Every byte is
+    generated here; no SDK or title file is read. Larger sizes exercise the
+    comparison loop beyond its first 16 KiB chunk.
+    """
+    fileoff = (0x10000 + size + 15) & ~15
+    elf = bytearray(fileoff)
+    elf[0x4000:] = bytes((i * 17 + 3) % 256 for i in range(fileoff - 0x4000))
+    strings = b"fixture\0libkernel\0"
+    blob = bytearray(strings + bytes(24))
+    dynoff = (len(blob) + 15) & ~15
+    blob.extend(bytes(dynoff - len(blob)))
+    tags = [(0x61000035, 0), (0x61000037, len(strings)),
+            (0x61000039, len(strings)), (0x6100003F, 24),
+            (0x6100003B, 24), (0x6100000D, 0x101 << 32),
+            (0x6100000F, (1 << 48) | (0x101 << 32) | 8), (0, 0)]
+    blob.extend(b"".join(struct.pack("<QQ", *tag) for tag in tags))
+    elf.extend(blob)
+    load = (build.PT_LOAD, 6, 0x10000, 0xC000, 0xC000, size, size + 0x10, 0x4000)
+    headers = [(build.PT_LOAD, 5, 0x4000, 0, 0, 0x4000, 0x4000, 0x4000),
+               (build.PT_SCE_RELRO, 4, 0x8000, 0x4000, 0x4000, 0x8000, 0x8000, 0x4000),
+               *([load] * copies),
+               (0x61000002, 4, 0x10000, 0xC000, 0xC000, 0x18, 0x18, 8),
+               (2, 6, fileoff + dynoff, fileoff + dynoff, fileoff + dynoff,
+                len(tags) * 16, len(tags) * 16, 8),
+               (0x6474E550, 4, 0x41CC, 0x1CC, 0x1CC, 0x34, 0x34, 4),
+               (build.PT_SCE_DYNLIBDATA, 4, fileoff, 0, 0, len(blob), 0, 0x10)]
+    struct.pack_into("<16sHHIQQQIHHHHHH", elf, 0, b"\x7fELF\x02\x01\x01" + bytes(9),
+                     0xFE18, 62, 1, 0, 64, 0, 0, 64, 56, len(headers), 0, 0, 0)
+    for i, ph in enumerate(headers):
+        struct.pack_into("<II6Q", elf, 64 + 56 * i, *ph)
+    return elf
+
+
+def self_entries(data):
+    count, = struct.unpack_from("<H", data, 0x18)
+    return [(32 + i * 32, struct.unpack_from("<4Q", data, 32 + i * 32))
+            for i in range(count)]
+
+
+def executable_duplicate_fixture(duplicate=True):
+    """Two distinct executable LOADs A and B, optionally followed by A again."""
+    elf = duplicate_load_fixture(copies=1)
+    headers = [ph for _, _, ph in build.phdrs(elf)]
+    a = headers[0]
+    b = (build.PT_LOAD, 5, *headers[2][2:])
+    headers = [a, b, *([a] if duplicate else []), headers[1], *headers[3:]]
+    struct.pack_into("<H", elf, 0x38, len(headers))
+    for i, ph in enumerate(headers):
+        struct.pack_into("<II6Q", elf, 64 + 56 * i, *ph)
     return elf
 
 
@@ -215,6 +292,162 @@ class ImageReader(unittest.TestCase):
             buf = ctypes.create_string_buffer(ph[5])
             self.assertEqual(self.lib.read_image(path, ph[2], buf, ph[5], 0), 0, i)
             self.assertEqual(buf.raw, self.dynamic[ph[2]:ph[2] + ph[5]], i)
+
+    def test_duplicate_loads_are_one_provider_and_one_mapping(self):
+        for size, copies in ((0x28, 2), (0x4001, 2), (0x28, 3)):
+            plain = duplicate_load_fixture(size, copies)
+            wrapped = build.fake_self(plain)
+            with self.subTest(size=size, copies=copies):
+                path = self.save(wrapped)
+                self.assertEqual(self.lib.classify(path), 0)
+                self.assertEqual(self.lib.is_static(), 0)
+                types = (ctypes.c_uint32 * 64)()
+                nranges = ctypes.c_int()
+                self.assertEqual(self.lib.layout(path, types, ctypes.byref(nranges)), 0)
+                self.assertEqual(list(types[2:2 + copies]), [1] + [0] * (copies - 1))
+                self.assertEqual(nranges.value, 4)
+                for i, _, ph in build.phdrs(plain):
+                    if not ph[5]:
+                        continue
+                    buf = ctypes.create_string_buffer(ph[5])
+                    self.assertEqual(self.lib.read_image(path, ph[2], buf, ph[5], 0), 0, i)
+                    self.assertEqual(buf.raw, plain[ph[2]:ph[2] + ph[5]], i)
+                # Normalization affects only the loader's PHDR view.
+                buf = ctypes.create_string_buffer(64 + 56 * len(build.phdrs(plain)))
+                self.assertEqual(self.lib.read_image(path, 0, buf, len(buf), 0), 0)
+                self.assertEqual(buf.raw, plain[:len(buf)])
+                self.assertEqual(self.lib.logs(), 0)
+
+    def test_duplicate_load_provider_order(self):
+        for copies in (2, 3):
+            valid = build.fake_self(duplicate_load_fixture(copies=copies))
+            entries = self_entries(valid)
+            offsets = [entries[5 + i * 2][0] for i in range(copies)]
+            for order in permutations(offsets):
+                wrapped = bytearray(valid)
+                for dest, source in zip(offsets, order):
+                    wrapped[dest:dest + 32] = valid[source:source + 32]
+                with self.subTest(copies=copies, order=order):
+                    path = self.save(wrapped)
+                    types = (ctypes.c_uint32 * 64)()
+                    nranges = ctypes.c_int()
+                    self.assertEqual(self.lib.layout(path, types, ctypes.byref(nranges)), 0)
+                    self.assertEqual(list(types[2:2 + copies]), [1] + [0] * (copies - 1))
+                    self.assertEqual(nranges.value, 4)
+
+    def test_separated_executable_duplicates_preserve_text_and_layout(self):
+        baseline = executable_duplicate_fixture(duplicate=False)
+        expected_types = [ph[0] for _, _, ph in build.phdrs(baseline)]
+        for duplicate, reverse in ((False, False), (True, False), (True, True)):
+            plain = executable_duplicate_fixture(duplicate)
+            wrapped = build.fake_self(plain)
+            if reverse:
+                entries = self_entries(wrapped)
+                a, b = entries[1][0], entries[5][0]
+                wrapped[a:a + 32], wrapped[b:b + 32] = wrapped[b:b + 32], wrapped[a:a + 32]
+            with self.subTest(duplicate=duplicate, reverse=reverse):
+                path = self.save(wrapped)
+                self.assertEqual(self.lib.text_index(path), 0)
+                types = (ctypes.c_uint32 * 64)()
+                nranges = ctypes.c_int()
+                self.assertEqual(self.lib.layout(path, types, ctypes.byref(nranges)), 0)
+                actual = list(types[:len(build.phdrs(plain))])
+                if duplicate:
+                    self.assertEqual(actual[2], 0)
+                    del actual[2]
+                self.assertEqual(actual, expected_types)
+                self.assertEqual(nranges.value, 4)
+                self.assertEqual(self.lib.logs(), 0)
+
+    def test_separated_executable_duplicates_preserve_entry_validation(self):
+        for typ in (0xFE00, 0xFE10):
+            for entry, accepted in ((0, True), (0x100, True), (0x3FFF, True),
+                                    (0x4000, False), (0xC000, False), (0xC010, False)):
+                for duplicate, reverse in ((False, False), (True, False), (True, True)):
+                    plain = executable_duplicate_fixture(duplicate)
+                    struct.pack_into("<H", plain, 16, typ)
+                    struct.pack_into("<Q", plain, 24, entry)
+                    wrapped = build.fake_self(plain)
+                    if reverse:
+                        entries = self_entries(wrapped)
+                        a, b = entries[1][0], entries[5][0]
+                        wrapped[a:a + 32], wrapped[b:b + 32] = wrapped[b:b + 32], wrapped[a:a + 32]
+                    with self.subTest(type=typ, entry=entry, duplicate=duplicate, reverse=reverse):
+                        if accepted:
+                            path = self.save(wrapped)
+                            self.assertEqual(self.lib.probe(path, 1), 0)
+                            self.assertEqual(self.lib.text_index(path), 0)
+                            self.assertEqual(self.lib.logs(), 0)
+                        else:
+                            self.refused(wrapped, "entry is outside the text segment")
+
+    def test_duplicate_load_requires_every_phdr_field_to_match(self):
+        # Even byte-identical aliases cannot change mapping, BSS or protection.
+        for field, value in ((0, build.PT_SCE_RELRO), (1, 4), (2, 0x10010),
+                             (3, 0x10000), (4, 0x10000), (5, 0x27),
+                             (6, 0x39), (7, 0x8000)):
+            plain = duplicate_load_fixture()
+            ph = list(build.phdrs(plain)[3][2])
+            ph[field] = value
+            struct.pack_into("<II6Q", plain, 64 + 3 * 56, *ph)
+            with self.subTest(field=field):
+                self.refused(build.fake_self(plain), "overlapping SELF logical ranges")
+
+    def test_duplicate_load_requires_all_payload_bytes_to_match(self):
+        valid = build.fake_self(duplicate_load_fixture(0x4001))
+        entries = self_entries(valid)
+        for entry in (5, 7):
+            for at in (0, 0x3FFF, 0x4000):
+                wrapped = bytearray(valid)
+                wrapped[entries[entry][1][1] + at] ^= 0x80
+                with self.subTest(entry=entry, offset=at):
+                    self.refused(wrapped, "inconsistent SELF duplicate LOAD")
+
+    def test_duplicate_load_compare_preserves_io_errors_and_short_reads(self):
+        wrapped = build.fake_self(duplicate_load_fixture(0x4001))
+        entries = self_entries(wrapped)
+        for entry in (5, 7):
+            for chunk in (0, 0x4000):
+                off = entries[entry][1][1] + chunk
+                with self.subTest(entry=entry, chunk=chunk):
+                    for code, short_read in ((0, 1), (errno.ENOEXEC, 0)):
+                        self.lib.fault(off, code, short_read)
+                        self.refused(wrapped, "inconsistent SELF duplicate LOAD")
+                    self.lib.fault(off, errno.EIO, 0)
+                    self.assertEqual(self.lib.probe(self.save(wrapped), 1), errno.EIO)
+                    self.assertEqual(self.lib.logs(), 0)
+                    self.lib.fault(-1, 0, 0)
+
+    def test_duplicate_load_does_not_bypass_container_checks(self):
+        plain = duplicate_load_fixture()
+        valid = build.fake_self(plain)
+        entries = self_entries(valid)
+        at, (props, off, size, _) = entries[7]
+        for pos, value, reason in (
+            (at, props | 2, "encrypted SELF is unsupported"),
+            (at, props | 8, "unsupported SELF data properties"),
+            (at, props | 0x20000, "unsupported SELF data properties"),
+            (at, entries[5][1][0], "duplicate SELF provider"),
+            (at + 8, len(valid) + 16, "SELF payload outside file"),
+            (at + 8, (1 << 64) - 16, "SELF payload outside file"),
+            (at + 8, entries[5][1][1], "overlapping SELF physical ranges"),
+            (entries[6][0], 0x110004, "invalid SELF metadata link"),
+        ):
+            wrapped = bytearray(valid)
+            struct.pack_into("<Q", wrapped, pos, value)
+            with self.subTest(position=pos, value=value):
+                self.refused(wrapped, reason)
+        self.refused(build.fake_self(plain, omit=(3,)), "missing SELF provider")
+
+    def test_virtual_overlap_and_plain_elf_duplicates_stay_rejected(self):
+        plain = duplicate_load_fixture()
+        self.refused(plain, "overlapping segments")
+        # A disjoint logical provider must not alias the same virtual pages.
+        ph = build.phdrs(plain)[3][2]
+        off = (len(plain) + 0x3FFF) & ~0x3FFF
+        plain.extend(bytes(off - len(plain)) + plain[ph[2]:ph[2] + ph[5]])
+        struct.pack_into("<Q", plain, 64 + 3 * 56 + 8, off)
+        self.refused(build.fake_self(plain), "overlapping segments")
 
     def test_fingerprint_extent_and_absent_tag(self):
         self.assertEqual(self.lib.classify(self.save(self.dynamic)), 0)

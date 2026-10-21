@@ -98,6 +98,48 @@ sce_self_data(const Elf64_Phdr *ph)
 	    ph->p_type == PT_SCE_DYNLIBDATA);
 }
 
+/* OpenOrbis can emit the same LOAD twice, with separate SELF payloads. */
+static bool
+sce_self_same_load(const Elf64_Phdr *a, const Elf64_Phdr *b)
+{
+	return (a->p_type == PT_LOAD && b->p_type == PT_LOAD &&
+	    a->p_flags == b->p_flags && a->p_offset == b->p_offset &&
+	    a->p_vaddr == b->p_vaddr && a->p_paddr == b->p_paddr &&
+	    a->p_filesz == b->p_filesz && a->p_memsz == b->p_memsz &&
+	    a->p_align == b->p_align);
+}
+
+/* Compare the whole duplicate, using bounded storage and checked vnode reads. */
+static int
+sce_self_compare(struct thread *td, const struct sce_image *im, uint64_t a,
+    uint64_t b, uint64_t len)
+{
+	char *buf;
+	size_t chunk;
+	int error = 0;
+
+	buf = malloc(2 * SCE_PAGE_SIZE, M_TEMP, M_WAITOK);
+	while (len != 0) {
+		chunk = MIN(len, SCE_PAGE_SIZE);
+		error = sce_image_physical(td, im, a, buf, chunk, UIO_SYSSPACE);
+		if (error != 0)
+			break;
+		error = sce_image_physical(td, im, b, buf + SCE_PAGE_SIZE,
+		    chunk, UIO_SYSSPACE);
+		if (error != 0)
+			break;
+		if (memcmp(buf, buf + SCE_PAGE_SIZE, chunk) != 0) {
+			error = ENOEXEC;
+			break;
+		}
+		a += chunk;
+		b += chunk;
+		len -= chunk;
+	}
+	free(buf, M_TEMP);
+	return (error);
+}
+
 /* The first LOAD X defines text, even when empty; never fall through to another. */
 const Elf64_Phdr *
 sce_image_text(const struct sce_image *im)
@@ -180,6 +222,8 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 	const char *why = "image attributes unavailable";
 	const char *kind = "image";
 	bool supplied[SCE_MAX_PHDRS] = { false };
+	bool duplicate[SCE_MAX_PHDRS] = { false };
+	int provider[SCE_MAX_PHDRS];
 	int error, i, j, n;
 
 	bzero(im, sizeof(*im));
@@ -322,13 +366,33 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 			goto bad;
 		supplied[index] = true;
 		why = "overlapping SELF logical ranges";
-		/* Logical payload providers must be disjoint. */
-		for (j = 0; j < im->nranges; j++)
+		/* Only exact LOAD duplicates may share a logical range. */
+		for (j = 0; j < im->nranges; j++) {
 			if (len != 0 && im->ranges[j].len != 0 &&
 			    ph->p_offset < im->ranges[j].off + im->ranges[j].len &&
-			    im->ranges[j].off < ph->p_offset + len)
-				goto bad;
+			    im->ranges[j].off < ph->p_offset + len) {
+				if (!sce_self_same_load(ph, &im->phdr[provider[j]]))
+					goto bad;
+				why = "inconsistent SELF duplicate LOAD";
+				error = sce_self_compare(td, im, off,
+				    im->ranges[j].physical, len);
+				if (error != 0)
+					goto out;
+				/* PHDR order defines text and other mapping decisions. */
+				if (index < provider[j]) {
+					duplicate[provider[j]] = true;
+					provider[j] = index;
+					im->ranges[j].physical = off;
+				} else {
+					duplicate[index] = true;
+				}
+				break;
+			}
+		}
+		if (j < im->nranges)
+			continue;
 		n = im->nranges++;
+		provider[n] = index;
 		im->ranges[n].off = ph->p_offset;
 		im->ranges[n].len = len;
 		im->ranges[n].physical = off;
@@ -372,6 +436,15 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 		if (n != 1)
 			goto bad;
 	}
+	/*
+	 * Keep original PHDR indices and on-disk headers, but expose only the
+	 * lowest-index copy of each LOAD (text, span, fill, protections and
+	 * module info), independent of SELF entry order.
+	 * Every duplicate's entry, payload and PHDR coverage was checked above.
+	 */
+	for (i = 0; i < eh->e_phnum; i++)
+		if (duplicate[i])
+			im->phdr[i].p_type = PT_NULL;
 structure:
 	why = sce_image_structure(im);
 	if (why != NULL)

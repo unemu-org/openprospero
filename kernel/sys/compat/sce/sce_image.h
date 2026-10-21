@@ -25,6 +25,7 @@ struct sce_image {
 	uint64_t	header_offset, header_size;
 	bool		self;
 	Elf64_Ehdr	ehdr;
+	/* Validated loader view: redundant SELF LOADs become PT_NULL. */
 	Elf64_Phdr	phdr[SCE_MAX_PHDRS];
 	struct {
 		uint64_t off, len, physical;

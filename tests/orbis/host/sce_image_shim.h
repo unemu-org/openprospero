@@ -18,6 +18,7 @@
 #define NOCRED NULL
 #define UIO_READ 0
 #define VM_MAXUSER_ADDRESS (1ULL<<47)
+#define PT_NULL 0
 #define PT_LOAD 1
 #define PT_DYNAMIC 2
 #define ELFCLASS64 2

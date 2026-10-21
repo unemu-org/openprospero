@@ -142,6 +142,10 @@ inicjalizacji są w kernelu, tak jak u Sony. Nie ma osobnego dynamic linkera w u
   z OpenOrbis (homebrew), czytany z vnode z walidacją każdego zakresu przed podmianą przestrzeni
   adresowej; zaszyfrowany SELF z konsoli jest odrzucany z `ENOEXEC` (decyzja właściciela
   2026-10-19, op-s98.1, `docs/research/m2-self-entry.md`, poprawka ADR-000).
+  Profil obejmuje dokładne duplikaty PT_LOAD (identyczny nagłówek i bajty), które generator
+  OpenOrbis tworzy w modułach tytułu z `/app0/sce_module`: kanoniczny jest nagłówek o najniższym
+  indeksie, duplikat staje się PT_NULL; każde inne nakładanie zakresów jest odrzucane (op-s98.22,
+  `docs/research/m2-self-overlap.md`).
 - Nie mamy rtld w userspace ani helpera.
 - Nie ładujemy modułów z repozytorium; moduły Sony są poza repozytorium (ADR-000).
 
