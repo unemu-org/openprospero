@@ -1,0 +1,205 @@
+#!/bin/sh
+# S24 (op-mol.3): one exploratory start of the original SceSysCore in the jail "sony".
+# Run by tests/orbis/syscore_explore.py from a read-only ISO mounted at /mnt, as root in prison0,
+# with stdout on the result port (/dev/cuau1). NOT part of the gate (tests/orbis/run.py).
+#
+# /mnt/s24.conf sets:
+#   PROG         the Sony executable to start in the jail (default /system/sys/SceSysCore.elf)
+#   WAIT         seconds to let it run (bounded; it is killed afterwards)
+#   WORKAROUNDS  space-separated names of environment workarounds (case below); each one is
+#                recorded in the output, because it changes what the run shows
+#
+# Output sections start with "=== <name> ===" lines; syscore_explore.py splits them into files.
+set -u
+PROG=/system/sys/SceSysCore.elf
+WAIT=60
+WORKAROUNDS=
+. /mnt/s24.conf
+J=/jails/sony
+R=/tmp/s24          # host-side results
+W=/tmp/s24w         # the process's cwd and core directory (same path in the jail: nullfs of /)
+rm -rf $R $W; mkdir -p $R $W
+
+echo "=== setup ==="
+uname -v
+echo "prog=$PROG wait=$WAIT workarounds=$WORKAROUNDS"
+kldload -n systrace_orbis sdt dtraceall; echo kldload-rc=$?
+sysctl kern.corefile="$W/%N.%P.core" kern.coredump=1 kern.logsigexit=1
+for w in $WORKAROUNDS; do
+	echo "workaround: $w"
+	case $w in
+	console)    # the jail's devfs ruleset hides /dev/console; expose it (and deci_* do not exist)
+		devfs -m $J/dev rule apply path console unhide ;;
+	userdirs)   # writable trees SysCore/ShellCore use (s23 section 3)
+		mkdir -p /user/data /user/home /user/system /system_data/settings /system_data/priv \
+		    /system_tmp /data ;;
+	kernelsys)  # the loader always maps /system/common/lib/libkernel.sprx (SCE_LIBKERNEL_PATH);
+		    # put the system variant there (the image runs in snapshot mode)
+		cp /system/common/lib/libkernel_sys.sprx /system/common/lib/libkernel.sprx ;;
+	ttydev)     # map the jail's console onto a pty-less null (diagnostic only)
+		devfs -m $J/dev rule apply path 'tty*' unhide ;;
+	*)	echo "unknown workaround $w"; exit 2 ;;
+	esac
+done
+ls -la $J/dev | head -40
+
+cat > $R/trace.d <<'EOF'
+#pragma D option quiet
+#pragma D option bufsize=32m
+#pragma D option switchrate=20hz
+#pragma D option dynvarsize=32m
+#pragma D option strsize=256
+BEGIN { t0 = timestamp; printf("S24-DT-READY\n"); }
+syscall:orbis::entry {
+	self->a0 = arg0; self->a1 = arg1; self->a2 = arg2; self->a3 = arg3; self->a4 = arg4;
+	self->a5 = arg5;
+}
+syscall:orbis::entry { @calls[execname, probefunc] = count(); }
+orbis:::nosys { printf("%6d %d %s nosys %d\n", (timestamp - t0) / 1000000, pid, execname, (int)arg0); }
+syscall:orbis::return /errno != 0/ {
+	printf("%6d %d %s fail %s(0x%x, 0x%x, 0x%x, 0x%x) = %d errno %d\n", (timestamp - t0) / 1000000,
+	    pid, execname, probefunc, self->a0, self->a1, self->a2, self->a3, (int)arg0, errno);
+	@fail[execname, probefunc, errno] = count();
+}
+/* path or name argument in arg0 */
+syscall:orbis::return
+/self->a0 != 0 && (probefunc == "open" || probefunc == "access" || probefunc == "mkdir" ||
+    probefunc == "compat11.stat" || probefunc == "compat11.lstat" || probefunc == "readlink" ||
+    probefunc == "chdir" || probefunc == "unlink" || probefunc == "rename" ||
+    probefunc == "rmdir" || probefunc == "truncate" || probefunc == "compat11.statfs" ||
+    probefunc == "chmod" || probefunc == "compat12.shm_open" || probefunc == "shm_unlink" ||
+    probefunc == "orbis_evf_create" || probefunc == "orbis_evf_open" ||
+    probefunc == "orbis_namedobj_create" || probefunc == "dynlib_load_prx" ||
+    probefunc == "ksem_open" || probefunc == "kmq_open")/ {
+	printf("%6d %d %s path %s(\"%s\", 0x%x) = %d errno %d\n", (timestamp - t0) / 1000000, pid,
+	    execname, probefunc, copyinstr(self->a0), self->a1, (int)arg0, errno);
+}
+/* path in arg1 */
+syscall:orbis::return
+/self->a1 != 0 && (probefunc == "openat" || probefunc == "mkdirat" ||
+    probefunc == "compat11.fstatat" || probefunc == "unlinkat")/ {
+	printf("%6d %d %s path %s(%d, \"%s\") = %d errno %d\n", (timestamp - t0) / 1000000, pid,
+	    execname, probefunc, (int)self->a0, copyinstr(self->a1), (int)arg0, errno);
+}
+/* Sony semaphores (549-556): args from registers, systrace has no layout for them */
+syscall:orbis::entry /probefunc == "#549" || probefunc == "#550" || probefunc == "#551" ||
+    probefunc == "#552" || probefunc == "#553" || probefunc == "#554" || probefunc == "#555" ||
+    probefunc == "#556"/ {
+	self->sem = 1;
+	printf("%6d %d %s sema %s(0x%x, 0x%x, 0x%x, 0x%x)\n", (timestamp - t0) / 1000000, pid,
+	    execname, probefunc, uregs[R_RDI], uregs[R_RSI], uregs[R_RDX], uregs[R_R10]);
+}
+syscall:orbis::entry /(probefunc == "#549" || probefunc == "#551") && uregs[R_RDI] != 0/ {
+	printf("%6d %d %s sema name %s\n", (timestamp - t0) / 1000000, pid, execname,
+	    copyinstr(uregs[R_RDI]));
+}
+syscall:orbis::return /self->sem/ {
+	self->sem = 0;
+	printf("%6d %d %s sema %s = %d errno %d\n", (timestamp - t0) / 1000000, pid, execname,
+	    probefunc, (int)arg0, errno);
+}
+/* the MIB (first two levels) and, for name2oid, the name of a failed sysctl */
+syscall:orbis:orbis_sysctl:return /errno != 0/ {
+	this->m = (int *)copyin(self->a0, 8);
+	printf("%6d %d %s sysctl mib %d.%d len %d = errno %d\n", (timestamp - t0) / 1000000, pid,
+	    execname, this->m[0], this->m[1], (int)self->a1, errno);
+}
+syscall:orbis:orbis_sysctl:return /errno != 0 && self->a1 >= 4/ {
+	this->m = (int *)copyin(self->a0, 16);
+	printf("%6d %d %s sysctl mib4 %d.%d.%d.%d\n", (timestamp - t0) / 1000000, pid, execname,
+	    this->m[0], this->m[1], this->m[2], this->m[3]);
+}
+syscall:orbis:orbis_sysctl:return /errno != 0 && self->a4 != 0 && self->a5 > 0 && self->a5 < 128/ {
+	printf("%6d %d %s sysctl name %s\n", (timestamp - t0) / 1000000, pid, execname,
+	    copyinstr(self->a4, self->a5));
+}
+syscall:orbis:orbis_ipmimgr_call:entry {
+	printf("%6d %d %s ipmi op 0x%x kid 0x%x\n", (timestamp - t0) / 1000000, pid, execname,
+	    arg0, arg1);
+}
+proc:::create {
+	printf("%6d %d %s proc create child %d\n", (timestamp - t0) / 1000000, pid, execname,
+	    args[0]->p_pid);
+}
+proc:::exec { printf("%6d %d %s proc exec %s\n", (timestamp - t0) / 1000000, pid, execname,
+	    stringof(arg0)); }
+proc:::exec-failure { printf("%6d %d %s proc exec-failure %d\n", (timestamp - t0) / 1000000, pid,
+	    execname, arg0); }
+proc:::exec-success { printf("%6d %d %s proc exec-success\n", (timestamp - t0) / 1000000, pid,
+	    execname); }
+proc:::exit { printf("%6d %d %s proc exit reason %d\n", (timestamp - t0) / 1000000, pid, execname,
+	    arg0); }
+proc:::signal-send /execname != "dtrace"/ {
+	printf("%6d %d %s signal-send %d to %d (%s)\n", (timestamp - t0) / 1000000, pid, execname,
+	    arg2, args[1]->p_pid, stringof(args[1]->p_comm));
+}
+sce:::dynlib-map { printf("%6d %d %s map handle %d %s base 0x%x text 0x%x-0x%x\n",
+	    (timestamp - t0) / 1000000, arg0, execname, arg1, stringof(arg2), arg3, arg4, arg5); }
+sce:::mdbg-out-text { printf("%6d %d %s mdbg %s\n", (timestamp - t0) / 1000000, pid, execname,
+	    stringof(arg1)); }
+END { printa("count %s %s %@d\n", @calls); printa("failcount %s %s errno %d: %@d\n", @fail); }
+EOF
+dtrace -s $R/trace.d -o $R/dt.txt 2> $R/dt.err & D=$!
+i=0; until grep -q S24-DT-READY $R/dt.txt 2>/dev/null || [ $i -ge 120 ] || ! kill -0 $D 2>/dev/null
+do sleep 1; i=$((i+1)); done
+echo dtrace-waited=$i
+cat $R/dt.err
+
+dmesg -c > /dev/null
+cd $W
+# jexec execs the command: $! is the Sony process.
+jexec -d $W sony $PROG > $R/out.txt 2>&1 < /dev/null & P=$!
+echo "started pid $P at $(date +%T)"
+
+JID=$(jls -j sony jid)
+jpids() { ps -ax -o jid=,pid= | awk -v j=$JID '$1 == j { print $2 }'; }
+snap() {
+	echo "--- snapshot $1 at $(date +%T)"
+	ps -axww -o jid,pid,ppid,pgid,stat,wchan,nlwp,time,comm,args | awk -v j=$JID 'NR == 1 || $1 == j'
+	for p in $(jpids); do
+		procstat -kk $p 2>&1 | head -60
+	done
+}
+t=0
+while [ $t -lt $WAIT ]; do
+	case $t in 3|10|30) snap $t ;; esac
+	if ! kill -0 $P 2>/dev/null && [ -z "$(jpids)" ]; then
+		echo "jail empty after ${t}s"; break
+	fi
+	sleep 1; t=$((t+1))
+done
+alive=0; kill -0 $P 2>/dev/null && alive=1
+echo "waited=$t prog-alive=$alive"
+
+echo "=== final ==="
+snap final
+sysctl -n kern.sce.dynlib_maps
+for p in $(jpids); do
+	echo "--- procstat -f/-v/-t $p"
+	procstat -f $p 2>&1
+	procstat -t $p 2>&1
+	procstat -v $p 2>&1 | head -150
+done
+pkill -KILL -j sony 2>/dev/null; sleep 1
+wait $P; echo "prog-status=$?"
+echo "left=$(jpids | wc -l | tr -d ' ')"
+
+kill $D; wait $D
+echo "=== stdout ==="
+cat $R/out.txt
+echo "=== klog ==="
+dmesg
+echo "=== trace ==="
+grep -v S24-DT-READY $R/dt.txt
+echo "=== cores ==="
+for c in $W/*.core; do
+	[ -e "$c" ] || continue
+	echo "--- core $c"
+	procstat -v $c 2>&1 | head -200
+	lldb --batch -c $c -o 'register read' -o 'thread list' -o 'bt' 2>&1 | head -80
+done
+echo "=== files ==="
+for d in /user /system_data /data /system_tmp; do
+	[ -e $d ] && find $d -ls 2>&1 | head -40
+done
+echo "=== end ==="

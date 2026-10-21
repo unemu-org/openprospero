@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""S24 (op-mol.3): exploratory start of the original SceSysCore 11.00 in the jail "sony".
+
+NOT part of the gate: tools/check.sh and tests/orbis/run.py never call it, and it checks nothing.
+It shows how far the original firmware gets and records what it hits
+(docs/research/s24-syscore-blockers.md). Stdlib only.
+
+  tests/orbis/syscore_explore.py image [--kernel]   stage the firmware, build the image
+  tests/orbis/syscore_explore.py run --label r1 [--wait 60] [--workaround console ...]
+                                                    boot it, start SysCore once, collect
+
+image: hard-links the whole decrypted firmware (OP_PS4_FW, default
+~/src/orbkit-dev/obj/ps4fw-11.00/11.00) system/ and system_ex/ into <out>/extra as /system and
+/system_ex of the image (no test /system: this image is not the gate's), then runs
+tools/build/mkimage.sh into <out>/image. --kernel first runs tools/build/build.sh kernel from this
+checkout (the kernel obj tree is shared). Both steps hold $MAKEOBJDIRPREFIX/image.lock in the
+format of tools/check.sh, and wait while another check runs or holds it.
+
+run: puts tests/orbis/syscore_guest.sh and its configuration on a small ISO (a second virtio
+disk), boots <out>/image (snapshot mode: the image is never changed), runs the script as root in
+prison0 with its output on the result port, and splits the result into
+<out>/runs/<label>/{setup,final,stdout,klog,trace,cores,files}.txt. The script starts the
+program with jexec in the jail, traces every Orbis call that fails (with its entry arguments),
+missing syscalls, path and name arguments, dynlib loads, process creation/exec/exit, signals
+and mdbg text with DTrace, snapshots the jail's processes with kernel stacks, and reads cores
+with procstat -v and lldb. Workarounds are named in the configuration and in the output.
+
+Firmware and results stay outside the repository (ADR-000).
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, os.path.join(REPO, "tools", "qemu"))
+sys.path.insert(0, HERE)
+from smoke import Channel, Console  # noqa: E402
+from title_guest import _link_tree  # noqa: E402
+
+OBJ = os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj"))
+LOCK = os.path.join(OBJ, "image.lock")
+
+
+def lstart(pid):
+    return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                          text=True, env=dict(os.environ, LC_ALL="C")).stdout.strip()
+
+
+def check_running():
+    out = subprocess.run(["pgrep", "-f", "tools/check.sh"], capture_output=True, text=True).stdout
+    return [p for p in out.split() if int(p) != os.getpid()]
+
+
+def wait_free(what):
+    """Wait until no tools/check.sh runs and the image lock is absent."""
+    t0 = time.monotonic()
+    while check_running() or os.path.lexists(LOCK):
+        if time.monotonic() - t0 > 4 * 3600:
+            raise SystemExit("syscore_explore: the image lock stayed taken for 4 h")
+        print(f"syscore_explore: {what}: waiting for tools/check.sh / {LOCK}", flush=True)
+        time.sleep(30)
+
+
+class Lock:
+    """$MAKEOBJDIRPREFIX/image.lock, owned by this process, as tools/check.sh takes it."""
+    def __enter__(self):
+        me = f"{os.getpid()} {lstart(os.getpid())}"
+        while True:
+            wait_free("lock")
+            try:
+                os.symlink(me, LOCK)
+                self.me = me
+                return self
+            except FileExistsError:
+                continue
+
+    def __exit__(self, *exc):
+        if os.readlink(LOCK) == self.me:
+            os.unlink(LOCK)
+
+
+def image(a):
+    fw = Path(a.firmware).expanduser()
+    extra = Path(a.out, "extra")
+    shutil.rmtree(extra, ignore_errors=True)
+    for sub in ("system", "system_ex"):
+        if not (fw / sub).is_dir():
+            raise SystemExit(f"syscore_explore: no {fw / sub}")
+        _link_tree(fw / sub, extra / sub)
+    with Lock():
+        if a.kernel:
+            with open(Path(a.out, "build.log"), "w") as f:
+                subprocess.run([os.path.join(REPO, "tools", "build", "build.sh"), "kernel"],
+                               check=True, stdout=f, stderr=subprocess.STDOUT)
+        env = dict(os.environ, IMAGE_EXTRA=str(extra), IMAGE_SIZE=a.size)
+        with open(Path(a.out, "mkimage.log"), "w") as f:
+            subprocess.run([os.path.join(REPO, "tools", "build", "mkimage.sh"),
+                            str(Path(a.out, "image"))], env=env, check=True,
+                           stdout=f, stderr=subprocess.STDOUT)
+    head = subprocess.run(["git", "-C", REPO, "rev-parse", "--short", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", REPO, "status", "--porcelain", "kernel"],
+                           capture_output=True, text=True).stdout.strip()
+    Path(a.out, "image", "source.txt").write_text(f"{head}{'-dirty' if dirty else ''}\n")
+    print(f"image: {a.out}/image (source {head}{' dirty kernel' if dirty else ''})")
+
+
+SECTIONS = ("setup", "final", "stdout", "klog", "trace", "cores", "files")
+
+
+def run(a):
+    img = Path(a.out, "image", "openprospero.qcow2")
+    if not img.exists():
+        raise SystemExit(f"syscore_explore: no {img}; run the image step first")
+    d = Path(a.out, "runs", a.label)
+    shutil.rmtree(d, ignore_errors=True)
+    iso_dir = d / "iso"
+    iso_dir.mkdir(parents=True)
+    shutil.copy2(os.path.join(HERE, "syscore_guest.sh"), iso_dir / "guest.sh")
+    (iso_dir / "s24.conf").write_text(
+        f"PROG='{a.prog}'\nWAIT={a.wait}\nWORKAROUNDS='{' '.join(a.workaround)}'\n")
+    iso = d / "guest.iso"
+    subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(iso), str(iso_dir)],
+                   check=True)
+    wait_free("boot")
+    results = d / "results.log"
+    log = open(d / "console.log", "wb")
+    env = dict(os.environ, RESULTS=str(results), IMAGE=str(img))
+    c = Console([os.path.join(REPO, "tools", "qemu", "run.sh"),
+                 "-drive", f"file={iso},format=raw,if=virtio,readonly=on"], log, env=env)
+    ch = Channel(str(results), c)
+    status = "ok"
+    try:
+        c.expect(r"login: ", 900)
+        c.send("root\r")
+        c.expect(r"root@[^ ]+:~ # ", 120)
+        c.send("mount -t cd9660 -o ro /dev/vtbd1 /mnt && sh /mnt/guest.sh > /dev/cuau1 2>&1;"
+               " echo S24-GUEST-EXIT=$?\r")
+        c.expect(r"S24-GUEST-EXIT=\d+", a.wait + 900)
+        ch.expect(r"=== end ===", 60)
+        c.send("poweroff\r")
+        c.expect(r"Uptime|Powering off|halted", 300)
+        c.wait_exit(120)
+    except (TimeoutError, EOFError, RuntimeError, OSError) as e:
+        status = f"{e!r} after {c.elapsed():.1f}s"
+    finally:
+        c.quit()
+        ch._read()
+        ch.close()
+        log.close()
+    text = ch.buf.decode("utf-8", "replace").replace("\r", "")
+    parts = re.split(r"^=== (\w+) ===$", text, flags=re.M)
+    for name, body in zip(parts[1::2], parts[2::2]):
+        (d / f"{name}.txt").write_text(body.lstrip("\n"))
+    (d / "status.txt").write_text(status + "\n")
+    print(f"run {a.label}: {status}; results in {d}")
+    return 0 if status == "ok" else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--out", default=os.path.join(OBJ, "s24"))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("image")
+    i.add_argument("--kernel", action="store_true", help="build.sh kernel first")
+    i.add_argument("--firmware", default=os.environ.get(
+        "OP_PS4_FW", os.path.expanduser("~/src/orbkit-dev/obj/ps4fw-11.00/11.00")))
+    i.add_argument("--size", default="8g")
+    r = sub.add_parser("run")
+    r.add_argument("--label", required=True)
+    r.add_argument("--prog", default="/system/sys/SceSysCore.elf")
+    r.add_argument("--wait", type=int, default=60)
+    r.add_argument("--workaround", action="append", default=[],
+                   help="a workaround name from syscore_guest.sh (repeatable)")
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    return image(a) if a.cmd == "image" else run(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

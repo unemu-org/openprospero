@@ -73,6 +73,15 @@ Services communicate through their transports, which the kernel handles natively
   proxy, decid) can be skipped only on a working base, one at a time. The nine-step plan and the
   observations to be confirmed on the console are in the note; the verdict on PID 1 remains to be
   measured.
+- **First real SysCore run (S24, `op-mol.3`, `docs/research/s24-syscore-blockers.md`, 2026-10-21).**
+  Started in the Sony jail, the original SceSysCore 11.00 never reaches its `main`: it dies in
+  libkernel's process start, where Sysmodule preloads about 20 libraries and any failed module
+  start is fatal (`0x80020064`, then `ud2`). The plan therefore gains a first stage before the S23
+  steps: a system process must finish its libkernel start. In the order hit: sysctl
+  `kern.rng_pseudo` (libSceSsl2, `op-mol.4`), Sony semaphores 549–556 (libSceHttp2, `op-gf6.18`),
+  libSceNet init through 113 `socketex` / 99 `netcontrol` (`op-mol.5`), and `libkernel_sys.sprx`
+  for system processes (`op-mol.6`). Error branches can only be skipped after `main`. The PID 1
+  question stays open. Exploration driver: `tests/orbis/syscore_explore.py` (not part of the gate).
 - **Secure processor:** services that depend on the SAMU (keys, savedata, licences) get a layer of
   "fake SBL" stubs with an explicit semantics for each operation. A stub does not pretend to succeed
   where the original would return an error, and every use goes to tracing.
