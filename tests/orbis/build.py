@@ -244,6 +244,17 @@ def build_dynlib(orbsdk, out, dest, objdir):
     os.makedirs(system_lib, exist_ok=True)
     for name in ("libkernel", "bootdep"):
         shutil.copy2(os.path.join(work, name + ".oelf"), os.path.join(system_lib, name + ".sprx"))
+    # Same module/library identity, different cookie: exec must select by
+    # profile before DT_NEEDED/599 reuses the pinned libkernel (op-mol.6).
+    system_kernel_elf = os.path.join(work, "libkernel_sys.elf")
+    run([cc, *common, "-DM2_SYSTEM_LIBKERNEL", "-fPIC", "-shared", "-Wl,--no-undefined", *link,
+         os.path.join(src, "libkernel.S"), os.path.join(src, "sandbox_path.c"),
+         os.path.join(stubs, "bootdep.so"), "-o", system_kernel_elf])
+    run([sys.executable, elf_py, "build", system_kernel_elf, "--oelf",
+         os.path.join(system_lib, "libkernel_sys.sprx"), "--prx",
+         os.path.join(work, "libkernel_sys.self"), "--module-name", "libkernel",
+         "--export", "testkernel_cookie", "--export", "testkernel_load_system_module",
+         "--nids", db], stdin=subprocess.DEVNULL)
     # Same identity/exports, different cookie: common must shadow this priv copy.
     # run.py also moves the good common copy into priv to test a priv-only need
     # from our common/lib libkernel double, without changing the module graph.
@@ -271,6 +282,15 @@ def build_dynlib(orbsdk, out, dest, objdir):
          "--eboot", os.path.join(work, "priv-needed-eboot.bin"), "--nids", db],
         stdin=subprocess.DEVNULL)
     os.chmod(private_exe, 0o755)
+    profile_elf = os.path.join(work, "kernel-profile.elf")
+    run([cc, *common, "-fPIE", "-pie", "-Wl,--dynamic-linker=/libexec/ld-elf.so.1", *link,
+         os.path.join(src, "unresolved_start.S"), os.path.join(src, "kernel_profile.c"),
+         os.path.join(stubs, "libkernel.so"), "-o", profile_elf])
+    profile_exe = os.path.join(dest, "dynlib", "kernel_profile_test")
+    run([sys.executable, elf_py, "build", profile_elf, "--oelf", profile_exe,
+         "--eboot", os.path.join(work, "kernel-profile-eboot.bin"), "--nids", db],
+        stdin=subprocess.DEVNULL)
+    os.chmod(profile_exe, 0o755)
     exe_elf = os.path.join(work, "main.elf")
     run([cc, *common, "-fPIE", "-pie", "-Wl,--dynamic-linker=/libexec/ld-elf.so.1", *link,
          os.path.join(src, "start.S"), os.path.join(src, "main.c"),

@@ -1,0 +1,115 @@
+"""Execute production authinfo and imgact's dynamic exec block with VFS doubles.
+
+No Sony code: the real policy walk feeds the real exec path selection. The
+guest kernel_profile_test also checks mapping, startup and import binding.
+"""
+import ctypes as C
+import errno
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import test_sce_authinfo as A
+
+SCE = Path(__file__).resolve().parents[2] / "kernel/sys/compat/sce"
+
+LOADER = r"""
+struct sce_obj { void *dynlib; unsigned long entry, text_start, text_end; };
+enum sce_exec_role { SCE_ROLE_LIBKERNEL = 2 };
+static struct sce_obj image, kernel;
+static char path[128];
+static int calls, load_error, load_role;
+static struct thread *const exec_thread=&td;
+#define uprintf(...) ((void)0)
+static int sce_dynlib_load_path(struct thread *t, struct sce_proc *s,
+ const char *p, enum sce_exec_role role, struct sce_obj **out) {
+ if (!s->lock.locked) abort();
+ calls++; strcpy(path, p); load_role=role;
+ if (!load_error) *out=&kernel;
+ return load_error;
+}
+int load(int dynamic, int error, int fail, int bad_entry) {
+ struct sce_proc *sp=&self_state;
+ struct thread *td=exec_thread;
+ struct sce_obj *obj=&image, *libkernel=NULL;
+ image.dynlib=dynamic ? &image : NULL;
+ kernel=(struct sce_obj){NULL, bad_entry ? 20 : 10, 10, 20};
+ calls=0; path[0]=0; load_error=fail; load_role=-1;
+ sp->lock.locked=1;
+ EXEC_BLOCK
+ sp->lock.locked=0;
+ return error;
+}
+const char *chosen(void) { return path; }
+int attempts(void) { return calls; }
+int role(void) { return load_role; }
+"""
+
+
+class ExecLibkernel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="orbis-libkernel-")
+        cls.addClassCleanup(cls.tmp.cleanup)
+        directory = Path(cls.tmp.name)
+        (directory / "policy.h").write_text(A.A.gen(A.A.load(A.POLICY)))
+        auth = re.sub(r"^#include .*$", "", (SCE / "sce_authinfo.c").read_text(), flags=re.M)
+        imgact = (SCE / "imgact_sce.c").read_text()
+        start = imgact.index("\t/* Dynamic format,")
+        end = imgact.index("\n\tif (error == 0)\n\t\tentry =", start)
+        block = imgact[start:end]
+        constants = "\n".join(re.findall(r"^#define\s+SCE_LIBKERNEL(?:_SYS)?_PATH\s+.*$",
+                                         (SCE / "sce_dynlib.h").read_text(), flags=re.M))
+        source = A.SHIM + A.ARGS + auth + A.API
+        (directory / "test.c").write_text(source + constants + "\n" +
+                                          LOADER.replace("EXEC_BLOCK", block))
+        cc = os.environ.get("CC") or shutil.which("clang")
+        subprocess.run([cc, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                        "-Wno-unused-parameter", "-I", str(SCE.parents[1]), "-I", str(directory),
+                        str(directory / "test.c"), "-o", str(directory / "test.so")],
+                       check=True, capture_output=True)
+        cls.lib = C.CDLL(str(directory / "test.so"))
+        cls.lib.reset.argtypes = [C.c_char_p]
+        cls.lib.exec_path.argtypes = [C.c_char_p]
+        cls.lib.chosen.restype = C.c_char_p
+
+    def profile(self, path):
+        self.lib.reset(b"/")
+        self.lib.exec_path(path)
+
+    def test_profile_selects_exec_root_independent_of_needed_and_budget_type(self):
+        # The test policy deliberately gives ShellCore type 3, not 2.
+        for path, name in ((b"/app0/eboot.bin", "libkernel"),
+                           (b"/system/sys/SceSysCore.elf", "libkernel_sys"),
+                           (b"/system/vsh/SceShellCore.elf", "libkernel_sys"),
+                           (b"/system/sys/SceSysCore.elf2", "libkernel"),
+                           (b"/tmp/SceSysCore.elf", "libkernel")):
+            with self.subTest(path=path):
+                self.profile(path)
+                self.assertEqual(self.lib.load(1, 0, 0, 0), 0)
+                self.assertEqual(self.lib.chosen().decode(), f"/system/common/lib/{name}.sprx")
+                self.assertEqual(self.lib.attempts(), 1)
+                self.assertEqual(self.lib.role(), 2)
+
+    def test_system_load_errors_do_not_fall_back_to_title(self):
+        self.profile(b"/system/sys/SceSysCore.elf")
+        for error in (errno.ENOENT, errno.EACCES, errno.ENOEXEC):
+            self.assertEqual(self.lib.load(1, 0, error, 0), error)
+            self.assertEqual(self.lib.attempts(), 1)
+            self.assertEqual(self.lib.chosen(), b"/system/common/lib/libkernel_sys.sprx")
+        self.assertEqual(self.lib.load(1, 0, 0, 1), errno.ENOEXEC)
+
+    def test_static_exec_and_prior_failure_do_not_load_a_runtime(self):
+        for path in (b"/app0/eboot.bin", b"/system/sys/SceSysCore.elf"):
+            self.profile(path)
+            for dynamic, error in ((0, 0), (1, errno.ENOEXEC)):
+                self.assertEqual(self.lib.load(dynamic, error, 0, 0), error)
+                self.assertEqual(self.lib.attempts(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -174,7 +174,10 @@ The native FreeBSD sysctl tree does not change: a native process gets `ENOENT` f
 ## 8. What was not done
 
 - System identities not measured (§3); 607 not implemented (§5.2).
-- No policies in the kernel based on authinfo, apart from reading `machdep.idps`.
+- At M3, no policies in the kernel based on authinfo apart from reading `machdep.idps`.
+  T2 subsequently uses the same default/title versus listed/system boundary to select the exec
+  libkernel variant; see [t2-libkernel-sys](t2-libkernel-sys.md). This does not establish Sony's
+  exact authinfo predicate or the relationship to budget process types.
 - appinfo unchanged (§5.4). 612 `get_proc_type_info` stays `missing`.
 - Enforcement of `/system` read-only in the jail: a task of the supervisor (§2).
 - Chapter 08 and the ADR were not changed (the supervisor does it). Proposal for 08, the point "Source in the repository" and "What the kernel must answer": "The kernel does not read TOML: `tools/contracts` compiles the file to `sce_authinfo_policy.h`, and `contracts.py check` enforces consistency, also with the console records (`fixture:`). A binary is recognized by the vnode path relative to the root directory of the jail (walk over vnodes to `pr_root`), so the policy is as reliable as `/system` read-only, which the supervisor enforces. An unknown binary gets the measured title profile (authid 0, `caps[0]` bit 61, type 0); system processes have explicit assumptions. The kernel answers 587 and 610 with the pid conventions of the console (587: 0 = me, −1 = `ESRCH`; 610: −1 = me, 0 = `ENOSYS`); 607 stays `ENOSYS` until the ABI is established; a title reading `machdep.idps` gets SIGSYS as on the console (`docs/research/m3-authinfo.md`)."

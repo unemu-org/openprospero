@@ -271,7 +271,15 @@ imgact_sce(struct image_params *imgp)
 		sce_authinfo_exec(td, sp, imgp->vp);
 	/* Dynamic format, independent of the object's relocation lifecycle. */
 	if (error == 0 && obj->dynlib != NULL) {
-		error = sce_dynlib_load_path(td, sp, SCE_LIBKERNEL_PATH,
+		/*
+		 * Both variants identify as libkernel in DT_NEEDED. Select the
+		 * exec root from the identity assigned above, before 599 runs.
+		 * The system/title policy boundary is ASSUMED, not a measured
+		 * Sony authinfo predicate (docs/research/t2-libkernel-sys.md).
+		 * Never fall back: the title variant lacks system imports.
+		 */
+		error = sce_dynlib_load_path(td, sp,
+		    sp->title ? SCE_LIBKERNEL_PATH : SCE_LIBKERNEL_SYS_PATH,
 		    SCE_ROLE_LIBKERNEL, &libkernel);
 		if (error == 0 && (libkernel->entry < libkernel->text_start ||
 		    libkernel->entry >= libkernel->text_end))

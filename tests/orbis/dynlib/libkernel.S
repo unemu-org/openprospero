@@ -165,7 +165,11 @@ _start:
 	.globl	testkernel_cookie
 	.type	testkernel_cookie,@function
 testkernel_cookie:
+#ifdef M2_SYSTEM_LIBKERNEL
+	movl	$0x5359534b, %eax
+#else
 	movl	$0x53454c46, %eax
+#endif
 	ret
 	.size	testkernel_cookie,.-testkernel_cookie
 	.section .rodata

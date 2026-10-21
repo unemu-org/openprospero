@@ -424,6 +424,73 @@ class ConsoleWrites(unittest.TestCase):
 
 
 class Results(unittest.TestCase):
+    def test_dynlib_guest_checks_pass_with_successful_outputs_from_each_command(self):
+        path = Path(run.HERE, "dynlib/main.c")
+        names = sorted(run.contracts.check_names(str(path), path.read_text()))
+        dyn_out = "".join(f"[123 dynlib_test] dynlib: ok   {name}\n" for name in names)
+        dyn_out += "self-entry: libkernel before 599\nrc=0\n"
+        profile_out = ("kernel-profile: title libkernel\n"
+                       + "kernel-profile: system libkernel_sys\n" * 2 + "profile-rc=0\n")
+        fatal = "self-fatal=16 SIGABRT, no sce_dynlib leak, native parent alive\n"
+        missing = fatal + "imgact_sce: exec libkernel cannot be loaded (error 2)\n"
+
+        def refused(path, reason):
+            return fatal + "".join(
+                f"self-fatal-child={pid}\n"
+                f"sce: pid {pid} (exec_errno_native): dynlib: refused {path}: {reason}\n"
+                for pid in range(100, 116))
+
+        replies = [
+            ("echo dynlib-fixtures-rc=$?", "dynlib-fixtures-rc=0\n"),
+            ("./dynlib_test m2 self", dyn_out),
+            ("echo profile-rc=$?", profile_out),
+            ("./priv_needed_test", "priv-rc=0\n"
+             "priv-needed: common libkernel resolved private bootdep\n"),
+            ("echo unresolved-rc=$?", "unresolved-rc=0\n"
+             "unresolved-result=observe exit 0, two SIGBUS, native parent alive, no sce_dynlib leak\n"
+             + ("unresolved: 599 success, both JMPREL sentinels exact\n"
+                "unresolved: wrapper PLT bindings match real exports\n"
+                "unresolved: later 594 provider and repeated 599 preserve sentinels\n"
+                "unresolved: strong DATA and weak imports still refused ENOENT\n") * 3),
+            ("./dynlib_test.self m2 self", dyn_out.replace("dynlib_test]", "dynlib_test.self]")
+             .replace("rc=0\n", "wrapped-dynlib-rc=0\n")),
+            ("echo root-probe-rc=$?", "outside-probe-rc=0\nroot-probe-rc=42\n"
+             "self-entry: confined libkernel root probe\n"),
+            ("echo root-escape-rc=$?", missing + "root-escape-rc=0\n"),
+            ("echo missing-libkernel-rc=$?", missing + "missing-libkernel-rc=0\n"),
+            ("cp -f syscalls", refused("/system/common/lib/libkernel.sprx", "not a Sony module")
+             + "invalid-libkernel-rc=0\nimgact_sce: exec libkernel cannot be loaded (error 8)\n"),
+            ("cp -f dynlib/testmod.prx", refused("/system/common/lib/libkernel.sprx",
+             "exec libkernel has the wrong module identity")
+             + "invalid-libkernel-rc=0\nimgact_sce: exec libkernel cannot be loaded (error 8)\n"),
+            ("echo mapped-exec-rc=$?", refused("/app/fail-after-exec",
+             "a table outside PT_SCE_DYNLIBDATA")
+             + "mapped-exec-rc=0\nreset-root-libkernel-rc=0\nstage-malformed-exec-rc=0\n"),
+            ("echo partial-reloc-rc=$?", "partial-reloc-rc=0\nrestore-failure-probe-rc=0\n"
+             "partial-before=12\npartial-after=12\n"
+             "self-entry: partial relocation, 32 persistent ENOEXEC, slot/list/refs unchanged\n"),
+            ("/root/orbis/crash", "rc=139\ncore-type-rc=0\ncore-machine-rc=0\n"),
+            ("kill %1; wait", ""),
+            ("echo noexec-unmount-rc=$?", "noexec-unmount-rc=0\n"),
+        ]
+        outputs = iter(replies)
+
+        def sh(command, *args, **kwargs):
+            expected, output = next(outputs)
+            self.assertIn(expected, command)
+            return output
+
+        runner = run.Run(None, selected={"dynlib"})
+        with patch.object(runner, "sh", side_effect=sh) as shell, \
+                contextlib.redirect_stdout(io.StringIO()):
+            run.guest_checks(runner, {})
+        self.assertEqual(shell.call_count, len(replies))
+        self.assertTrue(runner.results)
+        self.assertEqual([(name, detail) for name, ok, detail in runner.results if not ok], [])
+        shadow = next(result for result in runner.results
+                      if result[0] == "M2 DT_NEEDED: common shadows a different priv copy")
+        self.assertEqual(shadow[2], dyn_out)
+
     def test_namedobj_expected_markers_match_guest_checks(self):
         source = Path(run.HERE, "images/namedobj.c").read_text()
         names = re.findall(r'^\s*check\([^;]*,\s*"([^"]+)"\);', source, re.M)

@@ -18,6 +18,14 @@ Spike S04 confirms the cost of relocation in the kernel; if the hypothesis fails
 
 Confirmed in S04: libkernel 11.00 contains no relocation code or symbol binding, and its first syscall is 599 (dynlib_process_needed_and_relocate). The prototype of this role in the kernel is about 1,220 lines; we estimate the full contract at 2.8–3.2 thousand.
 
+Exec variant contract (op-mol.6): the kernel maps the runtime before entering userspace and before
+599 walks dependencies. The default title profile selects `libkernel.sprx`; listed system profiles
+select `libkernel_sys.sprx`. Both provide module `libkernel`, retain handle 8193 and the exec role,
+and satisfy the same `DT_NEEDED=libkernel.prx` identity. A selected-image error fails exec without
+fallback. Static images keep direct entry. This profile selector is a compatibility assumption;
+Sony's precise authinfo/process-type predicate remains unmeasured. Evidence and host/guest checks:
+[T2 libkernel_sys](../research/t2-libkernel-sys.md).
+
 ## Re-evaluation
 
 If experiments on the console contradict this reading.

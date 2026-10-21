@@ -61,6 +61,7 @@
 #define	SCE_DYNLIB_HANDLE_EXEC	0
 #define	SCE_DYNLIB_HANDLE_LIBKERNEL 8193
 #define	SCE_LIBKERNEL_PATH	"/system/common/lib/libkernel.sprx"
+#define	SCE_LIBKERNEL_SYS_PATH	"/system/common/lib/libkernel_sys.sprx"
 
 enum sce_exec_role {
 	SCE_ROLE_MODULE,

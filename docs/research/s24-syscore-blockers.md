@@ -183,6 +183,11 @@ completes (not measured here). Sizes: S < 1 day, M 2–5 days, L more than a wee
    (`BVafm-M0GNw` → 568, `OX9wtyjVAJY` → 609, `5ifAYsFspMM` → 614). With the game libkernel they
    stay unresolved (`0xeffffffe…` slots, `m2-unresolved-imports.md`) and fault when called.
    Component: loader plus the process profile (the authinfo policy could name the variant). Size S.
+   Follow-up `op-mol.6`: [T2 libkernel_sys](t2-libkernel-sys.md) selects the system runtime for
+   listed system profiles, with host checks and a guest regression in the normal gate. All
+   29/22 missing providers match statically; an updated S24 runtime trace and the full VM/title
+   gate remain pending outside the implementation sandbox. Sony's exact exec selector remains
+   a console question, distinct from the implemented profile assumption.
 5. **Process identity for the preload and libraries: 612 `get_proc_type_info` and 532
    `regmgr_call`.** Evidence: 612 is called 7 times and 532 5 times before any fatal error, all
    `ENOSYS`, all tolerated so far. ASSUMED: they steer what libraries and Sysmodule do for a system

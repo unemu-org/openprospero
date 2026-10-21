@@ -1116,11 +1116,27 @@ def guest_checks(r, manifest):
                  " echo rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("S04 dynlib_test: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
         dyn_out = o
+        # One image, identical needed list: only its exec profile changes.
+        # Refuse occupied firmware paths and clean up only our staged files.
+        o = r.sh("(set -e; S=/system/sys/SceSysCore.elf; H=/system/vsh/SceShellCore.elf;"
+                 " test ! -e $S && test ! -e $H;"
+                 " mkdir -p /system/sys /system/vsh;"
+                 " trap 'rm -f $S $H' EXIT;"
+                 " cp -f /root/orbis/dynlib/kernel_profile_test $S;"
+                 " cp -f /root/orbis/dynlib/kernel_profile_test $H;"
+                 f" {J} /root/orbis/dynlib/kernel_profile_test; {J} $S; {J} $H);"
+                 " echo profile-rc=$?", 300, kernel=True)
+        r.image("tests/orbis/dynlib/kernel_profile.c", o)
+        r.check("exec profile selects libkernel for a title and libkernel_sys for SysCore/ShellCore",
+                rc_of(o).get("profile-rc") == 0
+                and line_in(o, "kernel-profile: title libkernel")
+                and sum(line == "kernel-profile: system libkernel_sys"
+                        for line in o.splitlines()) == 2, o)
         # The staged priv bootdep has a different cookie: startup proves that
         # the common copy won. In a fresh process, leave only the good priv
         # copy to exercise a common module's dependency across directories.
         r.check("M2 DT_NEEDED: common shadows a different priv copy",
-                rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+                rc_of(dyn_out).get("rc") == 0 and "FAIL" not in dyn_out, dyn_out)
         o = r.sh("(set -e;"
                  " mv -f /system/priv/lib/bootdep.sprx /tmp/m2-bootdep-shadow.sprx;"
                  " trap 'mv -f /system/priv/lib/bootdep.sprx /system/common/lib/bootdep.sprx;"

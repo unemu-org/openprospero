@@ -81,6 +81,17 @@ userspace.
     `/system/common/lib` through 594;
   - libc init (`libSceLibcInternal`) is 3 steps before `module_start`: preinit (Atexit mutex,
     `_sceLibcParam` from procparam), 4 constructors, then `module_start`.
+- **Exec libkernel variant (op-mol.6, [T2 evidence](../research/t2-libkernel-sys.md)):** after
+  assigning the executable's authinfo profile, dynamic exec maps `/system/common/lib/libkernel.sprx`
+  for the default/title profile and `/system/common/lib/libkernel_sys.sprx` for listed system
+  profiles (currently SysCore and ShellCore). Both files identify as module `libkernel`; the
+  executable's `DT_NEEDED=libkernel.prx` does not select the variant. The chosen object retains
+  exec role, handle 8193, `AT_BASE`, and the entry point; 599 reuses it by module identity.
+  Lookup stays relative to the process root, and a missing or invalid selected file fails exec
+  without trying the other variant. Static images still enter directly. The mapping from our
+  profile boundary to variant is **ASSUMED**: 11.00 userspace proves the common identity and
+  required system exports, but does not reveal Sony's kernel predicate on authinfo/process type.
+  No `ptype == 2`, path-prefix or missing-import heuristic is used.
 - **Import without a provider (op-s98.6, `docs/research/m2-unresolved-imports.md`):** measured on PS4
   11.00 (`tests/experiments/m2_unresolved.app.expected`, 10/10 values). A strong (`STB_GLOBAL`)
   `R_X86_64_JUMP_SLOT` without an export does not stop 599; the slot gets
@@ -163,8 +174,9 @@ userspace.
 
 ## Process start (op-s98.1)
 
-A dynamic Orbis exec maps the executable and the application `libkernel` from
-`/system/common/lib/libkernel.sprx` inside the process root (both with a "text" reference for the whole read),
+A dynamic Orbis exec maps the executable and the profile-selected `libkernel` from
+`/system/common/lib/libkernel.sprx` (title) or `/system/common/lib/libkernel_sys.sprx` (listed system)
+inside the process root (both with a "text" reference for the whole read),
 starts at the libkernel entry with `AT_ENTRY` of the executable and `AT_BASE` of libkernel,
 registers libkernel with handle 8193 (as on the console; the last 595 gives `EBUSY`). An image without
 dynamic tables keeps the direct entry. Structural image errors give `ENOEXEC` before the old
