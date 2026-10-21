@@ -16,6 +16,8 @@ def normal_output(mode='normal'):
     names += ['ipmi 201 record and untouched tails']*(14 if mode=='terminate' else 13)
     if mode=='terminate':
         names += ['ipmi terminateConnection', 'ipmi A0 does not complete disconnect']
+    if mode=='normal':
+        names += ['ipmi 0x10 diagnostic event']
     return '\n'.join('ok   '+x for x in names)+'\nclient-rc=0\nserver-rc=0\n'
 
 
@@ -30,6 +32,12 @@ class IPMIGuest(unittest.TestCase):
                         out.replace('ok   ipmi 201 record and untouched tails\n','',1),
                         out+'FAIL bad tail\n',out.replace('ok   ipmi destroy server','wrong marker')):
                 self.assertFalse(guest.pair_ok(bad,mode,run.rc_of))
+
+    def test_normal_requires_diagnostic_event(self):
+        out=normal_output()
+        self.assertTrue(guest.pair_ok(out,'normal',run.rc_of))
+        self.assertFalse(guest.pair_ok(out.replace('ok   ipmi 0x10 diagnostic event\n',''),
+                                       'normal',run.rc_of))
 
     def test_signal_invoke_requires_retry_further_call_and_no_duplicate_delivery(self):
         names=['ipmi EINTR in signal mcontext', 'ipmi delivered invoke interrupted',

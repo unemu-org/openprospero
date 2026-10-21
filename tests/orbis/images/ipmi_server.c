@@ -10,6 +10,14 @@ int main(u64 *stack)
     int server=-1,session=-1,r,error,done=0;
     /* Measured outer size 23 accepted with a full pointer block underneath. */
     if(call(0,-1,&create,23,&server))return 70;
+    if(is(mode,"normal")) {
+        /* op 0x10 diagnostic event as SysCore's dispatchers send it (op-mol.10):
+         * event id in kid, 64-byte record; malformed size rejected. */
+        u64 record[8]={1,2,3,4,5,6,7,8}; int d=SENTINEL,bad=SENTINEL;
+        check(call(0x10,0x1f00,record,64,&d)==0 && d==0 &&
+            call(0x10,0x1f00,record,24,&bad)==EINVAL && bad==SENTINEL &&
+            call(0x10,0x1f01,0,0,&d)==0 && d==0,"ipmi 0x10 diagnostic event");
+    }
     if(is(mode,"signal-receive"))enable_signal();
     out("IPMI-READY\n");
     unsigned matrix=0;

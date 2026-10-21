@@ -155,4 +155,16 @@ static void *osd_jail_get(struct prison *p,int s) { (void)s;return p->osd; }
 /* Real reserved storage is consumed without allocating/freeing under pr_mtx. */
 static _Thread_local void **consumed;
 static int osd_jail_set_reserved(struct prison *p,int s,void **r,void *d) { (void)s;p->osd=d;consumed=r;return 0; }
+/* SDT double: records the last ipmi-diag firing (pid, kid, size, record). */
+static _Atomic int diag_fired __unused;
+static int diag_pid __unused;
+static uint32_t diag_kid __unused;
+static size_t diag_size __unused;
+static uint64_t diag_record[8] __unused;
+static void host_diag(int pid,uint32_t kid,size_t size,const uint64_t *record) {
+ diag_pid=pid;diag_kid=kid;diag_size=size;memcpy(diag_record,record,sizeof(diag_record));diag_fired++;
+}
+#define SDT_PROVIDER_DECLARE(p)
+#define SDT_PROBE_DEFINE6(p,m,f,n,...)
+#define SDT_PROBE6(p,m,f,n,a0,a1,a2,a3,a4,a5) host_diag(a0,a1,a2,a5)
 struct orbis_ipmimgr_call_args { uint32_t op,kid;int32_t *result;const void *args;size_t args_size;uint64_t cookie; };

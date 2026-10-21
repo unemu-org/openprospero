@@ -2,7 +2,8 @@ struct actor { struct proc p;struct sce_proc sp;struct thread td;struct ucred cr
 static struct actor actors[8];
 static struct prison prisons[4];
 void setup(void) {
- copy_fault_address=0;
+ copy_fault_address=0;diag_fired=0;diag_pid=0;diag_kid=0;diag_size=0;
+ memset(diag_record,0,sizeof(diag_record));
  memset(actors,0,sizeof(actors));memset(prisons,0,sizeof(prisons));memset(&prison0,0,sizeof(prison0));
  mtx_init(&prison0.pr_mtx,"",0,0);
  for(int i=0;i<4;i++){mtx_init(&prisons[i].pr_mtx,"",0,0);prisons[i].pr_parent=&prison0;}
@@ -87,3 +88,10 @@ unsigned waiters(int actor) {
  mtx_lock(&d->lock);unsigned n=d->changed.waiters;mtx_unlock(&d->lock);return n;
 }
 void fault_at(uint64_t address) { copy_fault_address=address; }
+
+/* Last ipmi-diag probe firing: count, pid, kid, size and 64-byte record. */
+int diag(int *pid,uint32_t *kid,size_t *size,uint64_t *record) {
+ *pid=diag_pid;*kid=diag_kid;*size=diag_size;memcpy(record,diag_record,sizeof(diag_record));
+ return diag_fired;
+}
+int owner(int actor) { return actors[actor].sp.ipmi!=0; }

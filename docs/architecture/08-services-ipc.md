@@ -47,6 +47,13 @@ Services communicate through their transports, which the kernel handles natively
   waits for the late reply (the server executes the call once); a completed reply belongs to the
   client and closing it does not change that. The other operations return `ENOSYS`. Tests: host
   (`tests/orbis/test_ipmi.py`) and two Orbis processes in the VM (`tests/orbis/test_ipmi_guest.py`).
+  **Diagnostic operations (2026-10-21, op-mol.10, `docs/research/t2-ipmi-op10.md`):** op `0x10` is
+  a diagnostic event with the event identifier in `kid` (not an object KID) and an optional 64-byte
+  record; SysCore's dispatchers send it right after server create. The kernel accepts size 0 or 64,
+  copies the record in, writes result 0 and fires the SDT probe `sce:::ipmi-diag` (pid, kid, size,
+  record); it keeps no state and creates no IPMI owner. This counts as traced, not as a silent no-op:
+  diagnostic operations are traced, not modelled. The other diagnostic operations (`12d`, `12e`,
+  `271`, `372`, `473`) still return `ENOSYS` until a process needs them.
 - **Event flags 538–546 (op-gf6.17, partial).** `sce_evf.c` implements private
   Orbis event flags with bounded jail-tree domains, positive 32-bit IDs, one mutex/CV
   and explicit FIFO/priority waiter queues. Create/delete and named open ESRCH for

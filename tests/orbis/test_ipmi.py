@@ -253,8 +253,37 @@ class IPMI(unittest.TestCase):
         self.call(1,3,client);self.call(1,3,client,error=errno.ENOENT)
         self.call(1,0x467,client,U64(0),error=errno.ENOENT)
         self.lib.native(2);self.call(2,0,args=(U64*3)(),error=errno.ENOSYS)
-        for op in (0x241,0x242,0x243,0x444,0x490,0x251,0x10,0xdead):
+        for op in (0x241,0x242,0x243,0x444,0x490,0x251,0x11,0x12d,0xdead):
             self.call(0,op,error=errno.ENOSYS)
+
+    def diag(self):
+        pid, kid, size, record = C.c_int(), U32(), C.c_size_t(), (U64*8)()
+        fired = self.lib.diag(C.byref(pid), C.byref(kid), C.byref(size), record)
+        return fired, pid.value, kid.value, size.value, list(record)
+
+    def test_diag_event_0x10_is_traced_without_state(self):
+        """op 0x10: event id in kid (S22 READ), 64-byte record as in the VM trace
+        (op-mol.10). Accepted with result 0, traced through SDT, no object state."""
+        # Shape seen from SysCore (S24 r14): server KID, local address, 0x7100, zeros.
+        words = (U64*8)(1,0x880012cd0,0x7100,0,0,0,0,0xffffffffffffffff)
+        self.assertEqual(self.call(3,0x10,0x1f00,words),0)
+        self.assertEqual(self.diag(),(1,103,0x1f00,64,list(words)))
+        self.assertFalse(self.lib.owner(3),'a diagnostic event must not create IPMI state')
+        self.assertEqual(self.call(3,0x10,0x1f01,None,0),0)
+        self.assertEqual(self.diag(),(2,103,0x1f01,0,[0]*8))
+        # Malformed sizes and faults: no probe, result32 untouched.
+        for n in (8,24,63,65,128):
+            self.call(3,0x10,0x1f00,words,n,error=errno.EINVAL)
+        self.call(3,0x10,0x1f00,None,64,error=errno.EFAULT)
+        self.call(3,0x10,0x1f00,words,error=errno.EFAULT,result_ptr=C.POINTER(C.c_int32)())
+        self.assertEqual(self.diag()[0],2)
+        self.assertFalse(self.lib.owner(3))
+        # kid is an event id, not an object: a server with that KID is untouched.
+        server=self.create(3)
+        self.assertEqual(self.call(3,0x10,server,words),0)
+        self.call(3,1,server);self.call(3,1,server,error=errno.ENOENT)
+        self.lib.native(4);self.call(4,0x10,0x1f00,words,error=errno.ENOSYS)
+        self.assertEqual(self.diag()[0],3)
 
     def test_rejected_handshake(self):
         server,client=self.create(),self.create(1,False)

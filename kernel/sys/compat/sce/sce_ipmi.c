@@ -16,6 +16,7 @@
 #include <sys/osd.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
+#include <sys/sdt.h>
 #include <sys/sx.h>
 #include <sys/ucred.h>
 #include <compat/sce/sce.h>
@@ -1280,6 +1281,32 @@ fail:
 	return (error != 0 ? error : ipmi_out(&zero, result, 4));
 }
 
+/* 0x10: diagnostic event. S22 READ: the event identifier travels in `kid`
+ * (not an object KID) with an optional 64-byte record; SysCore's dispatcher
+ * threads send kid 0x1f00 with a 64-byte block (VM trace, op-mol.10). The
+ * record has no decoded meaning, so it is traced through SDT, never modelled:
+ * no object lookup, no owner/domain, no state. arg5 points at a kernel copy
+ * that is valid only for the probe's duration. */
+SDT_PROVIDER_DECLARE(sce);
+SDT_PROBE_DEFINE6(sce, , , ipmi__diag, "pid_t", "uint32_t", "size_t", "uint64_t",
+    "uint64_t", "uint64_t *");
+static int
+ipmi_diag(struct thread *td, uint32_t kid, uint64_t arg, size_t size,
+    uint64_t result)
+{
+	uint64_t record[8];
+	int error, zero = 0;
+	if (size != 0 && size != sizeof(record))
+		return (EINVAL);
+	memset(record, 0, sizeof(record));
+	if ((error = ipmi_in(arg, record, size)) != 0 ||
+	    (error = ipmi_out(&zero, result, 4)) != 0)
+		return (error);
+	SDT_PROBE6(sce, , , ipmi__diag, td->td_proc->p_pid, kid, size, record[0],
+	    record[1], record);
+	return (0);
+}
+
 int
 sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 {
@@ -1295,6 +1322,12 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 	/* Defense in depth; only the Orbis sysent has this entry. */
 	if (td->td_proc->p_sysent != sce_exec_sysvec)
 		return (ENOSYS);
+	if (op == 0x10) {
+		error = ipmi_diag(td, uap->kid, arg, uap->args_size, result);
+		if (error == 0)
+			td->td_retval[0] = 0;
+		return (error);
+	}
 	switch (op) {
 	case 0: case 1: case 2: case 3: case 4: case 5:
 	case 0x201: case 0x202: case 0x212: case 0x222:

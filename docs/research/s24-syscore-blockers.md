@@ -369,18 +369,21 @@ SysCore's start then runs (r11-f20, times in ms since the trace started, exec at
 - ~2230–2240: SysCore's application-manager objects (`SceSysCoreProcessSpawn`, `AppIdGen`,
   `PackageInfoManager`, many `AppInfoLock`/`AppStateLock`/`AddProcLock`), `ExpandCpuSetMode :
   enable`.
-- ~2247: **fatal.** IPMI op 0x0 (server create) succeeds and returns kid `0x1f00`; the next call
-  on that server, **op `0x10`, is not implemented** (`sce_ipmi.c` logs `unsupported ipmimgr_call:
-  op 0x10`, `ENOSYS`). libSceIpmi asserts (`[IPMI(pid) 372] [ASSERT_EQ] Actual -2147352498
+- ~2247: **fatal.** IPMI op 0x0 (server create; the preceding named object is
+  `SceIpmi00_SceSysCoreApp`) succeeds; then two threads call **op `0x10` with kid `0x1f00`**,
+  which is not implemented (`sce_ipmi.c` logs `unsupported ipmimgr_call: op 0x10`, `ENOSYS`).
+  Corrected 2026-10-21 (op-mol.10): `0x1f00` is op 0x10's `kid` argument, the diagnostic event
+  identifier of S22 §2, not the KID that create returned; the trace shows create as
+  `ipmi op 0x0 kid 0x0`. libSceIpmi asserts (`[IPMI(pid) 372] [ASSERT_EQ] Actual -2147352498
   Expect 0`, i.e. `0x8002004e`), raises `mdbg_service` op 3 with `0xa002031e` and executes
   `ud2` in two threads (SIGILL, core dumped).
 
 ### 9.2 Ordered blockers after this run
 
-1. **IPMI server op `0x10`** (the call after create on a server object). Evidence: r11-f20 and
-   every r12 run; fatal. Component: `sce_ipmi.c` (server side, chapter 08). Its arguments are not
+1. **IPMI op `0x10`** (a diagnostic event after server create; see the correction in 9.1).
+   Evidence: r11-f20 and every r12 run; fatal. Component: `sce_ipmi.c` (server side, chapter 08). Its arguments are not
    decoded by the driver; a READ of the libSceIpmi caller or the 11.00 IPMI ABI notes is needed
-   before an implementation. Size S–M.
+   before an implementation. Size S–M. **Solved by op-mol.10 (section 10).**
 2. **`thr_new` `EPERM` for two SysCore threads.** Evidence: r11-f20 (not yet fatal; the threads
    are missing afterwards). ASSUMED cause: a scheduling or priority request that a jailed process
    may not make. Component: threads (Sony priorities in the jail). Size S after the cause is
@@ -395,3 +398,51 @@ SysCore's start then runs (r11-f20, times in ms since the trace started, exec at
    SIGBUS, before Sysmodule or 612. Fatal for ShellCore once SysCore spawns it. Whether the
    library is in the 11.00 firmware is open (not read). Component: loader/firmware staging. Size S.
 6. Spawn of ShellCore and SysCore's other servers: not reached (section 5 rows 9–10).
+
+## 10. Re-run 2026-10-21 (op-mol.10): IPMI op 0x10
+
+Branch `t2/ipmi-op10`, kernel and image from `c6f1092` (on `main` `7b03f92`). Op 0x10 is
+implemented as a traced diagnostic event ([T2 IPMI op 0x10](t2-ipmi-op10.md)). Run
+**r14-op10-decode**, `--wait 40`, no workarounds, otherwise the setup of section 8. The driver's
+DTrace now also prints every 622 call's argument size, cookie, thread and `result32`, and the op
+0x10 block as raw words. Results are in `$MAKEOBJDIRPREFIX/s24/runs/r14-op10-decode`.
+
+### 10.1 Result
+
+MEASURED.
+
+- **Op 0x10 no longer stops SysCore.** After each server create (`SceSysCoreApp` KID 1,
+  `SceSysCoreApp2` KID 2), eight dispatcher threads each send op 0x10. Each call has kid
+  `0x1f00` and a 64-byte record (server KID, a per-thread local address, `0x7100`, zeros). Each
+  call gets result 0, and then each thread blocks in `201`. The layout is in the T2 note, §3.
+- Then, about 2362–2370 ms:
+  - `nosys` 122, 609 (repeated), 251 ×2, 22, 454 and 7;
+  - `evf_set`/`evf_wait` on the missing boot flags fail `ESRCH`, and `/dev/dipsw` ioctls fail
+    `EPERM`/`ENXIO`;
+  - Sony output: `launching Audiod/GnmCompositor/VdecProxy/VencProxy failed ret=0x8002004e`,
+    **`[SceSysCore] ___: Couldn't start Shell Core.`**, `spawn /system/sys/fs_cleaner.elf
+    failed 78`, `cpuset_setaffinity : errno = 1`;
+  - the `SceMdbg:*` objects and `SceIpmi00_SceMDBG0SRV` are created.
+- ~2370 ms: **fatal SIGBUS** in the main thread, inside libSceLibcInternal (+0x35954), called
+  from SceSysCore +0x1175/+0x34f8f; the core is dumped. All dispatchers return `EINTR` from `201`
+  as the process dies.
+- Unchanged from section 9: two `thr_new` `EPERM`, 378 `nmount`, 85 `swapon`,
+  `kern.backup_restore_mode` and the other tolerated items.
+
+### 10.2 Ordered blockers after this run
+
+1. **SIGBUS in SysCore's main thread after the spawn failures.** Evidence: r14 core. Fatal.
+   The cause is not known (ASSUMED: a consequence of an earlier failure, not a library bug).
+   Next step: trace the main thread's last calls before the fault, and the faulting address
+   and mapping from the core (`procstat -v`, `lldb` registers: `rdi` is in libc data). Do not
+   read the binaries. Size S to trace; the fix is unknown.
+2. **Process spawn: budgets 609 `budget_getid` (and the 568/569/571 family), `rfork` 251 and
+   `wait4` 7.** Evidence: `sceKernelGetBudget failed`, `launching … failed 0x8002004e`, `Couldn't
+   start Shell Core`, `spawn fs_cleaner failed 78`. This is section 5 rows 7 and 9: SysCore
+   cannot start any child. Size M–L.
+3. **`cpuset_setaffinity` `EPERM` and `thr_new` `EPERM`** in the jail (section 9.2 row 2).
+   Evidence: `ERROR : cpuset_setaffinity : errno = 1` right before the fault. Size S once traced.
+4. **`SceBootStatusFlags` and the other missing event flags** (`evf_set`/`evf_wait` `ESRCH`)
+   and `/dev/dipsw` ioctls (`EPERM`/`ENXIO`). Size M.
+5. Section 9.2 rows 4–5 (jail tree and devices; ShellCore's `libScePlayGoDev`) are unchanged;
+   a missing 122 `settimeofday`, 22 `unmount` and 454 were added.

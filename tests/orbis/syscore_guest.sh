@@ -120,8 +120,33 @@ syscall:orbis:orbis_get_proc_type_info:return /errno == 0/ {
 	    this->q[3]);
 }
 syscall:orbis:orbis_ipmimgr_call:entry {
-	printf("%6d %d %s ipmi op 0x%x kid 0x%x\n", (timestamp - t0) / 1000000, pid, execname,
-	    arg0, arg1);
+	printf("%6d %d %s ipmi op 0x%x kid 0x%x args 0x%x size %d cookie 0x%x tid %d\n",
+	    (timestamp - t0) / 1000000, pid, execname, arg0, arg1, arg3, (int)arg4, arg5, tid);
+}
+/* op 0x10 (diagnostic event, op-mol.10): the argument block as raw words */
+syscall:orbis:orbis_ipmimgr_call:entry /arg0 == 0x10 && arg3 != 0 && arg4 >= 64/ {
+	this->w = (uint64_t *)copyin(arg3, 64);
+	printf("%6d %d %s ipmi 0x10 words %016x %016x %016x %016x %016x %016x %016x %016x\n",
+	    (timestamp - t0) / 1000000, pid, execname, this->w[0], this->w[1], this->w[2],
+	    this->w[3], this->w[4], this->w[5], this->w[6], this->w[7]);
+}
+syscall:orbis:orbis_ipmimgr_call:entry /arg0 == 0x10 && arg3 != 0 && arg4 >= 8 && arg4 < 64/ {
+	this->w = (uint64_t *)copyin(arg3, 8);
+	printf("%6d %d %s ipmi 0x10 word0 %016x\n", (timestamp - t0) / 1000000, pid, execname,
+	    this->w[0]);
+}
+/* every 622 return: syscall status and the result32 word */
+syscall:orbis:orbis_ipmimgr_call:return /self->a2 != 0/ {
+	this->r = (int *)copyin(self->a2, 4);
+	printf("%6d %d %s ipmi op 0x%x = %d errno %d result32 %d\n", (timestamp - t0) / 1000000,
+	    pid, execname, self->a0, (int)arg0, errno, this->r[0]);
+}
+/* kernel side of op 0x10 (absent from kernels before op-mol.10; dtrace -Z tolerates that) */
+sce:::ipmi-diag {
+	this->k = (uint64_t *)arg5;
+	printf("%6d %d %s sdt ipmi-diag kid 0x%x size %d %016x %016x %016x %016x %016x %016x %016x %016x\n",
+	    (timestamp - t0) / 1000000, arg0, execname, arg1, (int)arg2, this->k[0], this->k[1],
+	    this->k[2], this->k[3], this->k[4], this->k[5], this->k[6], this->k[7]);
 }
 proc:::create {
 	printf("%6d %d %s proc create child %d\n", (timestamp - t0) / 1000000, pid, execname,
@@ -145,7 +170,7 @@ sce:::mdbg-out-text { printf("%6d %d %s mdbg %s\n", (timestamp - t0) / 1000000, 
 	    stringof(arg1)); }
 END { printa("count %s %s %@d\n", @calls); printa("failcount %s %s errno %d: %@d\n", @fail); }
 EOF
-dtrace -s $R/trace.d -o $R/dt.txt 2> $R/dt.err & D=$!
+dtrace -Z -s $R/trace.d -o $R/dt.txt 2> $R/dt.err & D=$!
 i=0; until grep -q S24-DT-READY $R/dt.txt 2>/dev/null || [ $i -ge 120 ] || ! kill -0 $D 2>/dev/null
 do sleep 1; i=$((i+1)); done
 echo dtrace-waited=$i

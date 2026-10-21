@@ -238,6 +238,10 @@ EAGAIN for full/empty, ETIMEDOUT for the deadline, ECONNRESET for peer death,
 ECANCELED for cancel, ENOMEM/ENOSPC for a limit. The `errno/result32` channel of each of them
 requires measurement; do not freeze this list as ABI. Unknown op: explicit ENOSYS and tracing,
 without success; the unimplemented diagnostic operations 10/12d/12e/271/372/473 are not no-ops either.
+**Amendment 2026-10-21 (op-mol.10, architect decision):** op 10 is implemented as a traced
+diagnostic event: size 0 or 64 validated, record copied in, result 0, SDT probe `sce:::ipmi-diag`
+with kid and the record words, no state ([T2 IPMI op 0x10](t2-ipmi-op10.md)). A probe firing
+counts as traced, not as a silent no-op. 12d/12e/271/372/473 stay `ENOSYS`.
 
 ## 8. Small implementation steps and test plan (nothing has been run here)
 

@@ -30,6 +30,8 @@ def pair_ok(out, mode, rc_of):
     required = {'ipmi live connection keeps server EBUSY', 'ipmi 0x30013 opaque 12-byte response',
                 'ipmi disconnect 310/222', 'ipmi destroy client',
                 'ipmi stale KID returns ENOENT', 'ipmi missing name timeout EAGAIN'}
+    if mode == 'normal' and 'ipmi 0x10 diagnostic event' not in got:
+        return False
     return (required <= set(got) and got.count('ipmi two-process sync') == 10
             and got.count('ipmi 201 record and untouched tails') == (14 if mode == 'terminate' else 13)
             and (mode != 'terminate' or {'ipmi terminateConnection',
