@@ -229,6 +229,19 @@ struct sce_sema_owner;
 /*
  * Sony state lifetime and lock order (ADR-013).
  *
+ * Ownership of p_emuldata follows the process's current sysvec, as in
+ * FreeBSD's Linux ABI: the pointer is a Sony sce_proc only while p_sysent is
+ * sce_exec_sysvec. FreeBSD never initialises the field (proc_init does not,
+ * fork1's zero and copy ranges exclude it, proc_zone items are reused), so a
+ * process with another sysvec may hold a stale pointer or another ABI's
+ * state there; Sony code never reads, frees or adopts it. Enforced at:
+ * exec, where sce_proc_exec() decides by the previous sysvec and installs
+ * fresh state (imgact_sce refuses non-FreeBSD ABIs, which keep their state
+ * in the field across exec); fork, where sce_process_fork() sets the child's
+ * field only for a Sony parent; sce_proc_hold(), which returns NULL for any
+ * other sysvec; sce_proc_get(), which asserts the Sony sysvec. Other direct
+ * readers check the sysvec first (sce_event_post).
+ *
  * p_emuldata owns sce_proc; sce_proc owns one reference to its sce_aspace.
  * sp->aspace is set before publication and immutable until sp is freed.
  * The current process may borrow it through sce_proc_get(); other readers must
@@ -295,9 +308,13 @@ struct sce_proc *sce_proc_alloc(struct sce_aspace *sa);
 int	sce_aspace_xlock(struct sce_aspace *sa);
 int	sce_fork_load(void);
 void	sce_fork_unload(void);
+/* The current Sony process's state; asserts the Sony sysvec. */
 struct sce_proc	*sce_proc_get(struct proc *p);
+/* imgact_sce only: fresh state for a Sony exec, by the previous sysvec. */
+struct sce_proc	*sce_proc_exec(struct proc *p);
 void	sce_proc_free(struct proc *p);
-/* With the proc lock held: process state with a reference, or NULL. */
+/* With the proc lock held: process state with a reference, or NULL (also
+ * for every process that does not run the Sony sysvec). */
 struct sce_proc	*sce_proc_hold(struct proc *p);
 void	sce_proc_release(struct sce_proc *sp);
 /* Caller already owns a reference, directly or via a live sce_proc. */

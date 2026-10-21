@@ -79,8 +79,11 @@ native(void)
 	int state = -1;
 	u64 len = sizeof(state);
 
+	/* Bit 0 only: on a native process p_emuldata is not Sony state and may
+	 * hold a stale value from a reused proc_zone item (op-c1b.6), so bit 1
+	 * says nothing here; leaks are checked through the malloc counters. */
 	return (!byname("kern.sce.proc_state", &state, &len) &&
-	    len == sizeof(state) && state == 0);
+	    len == sizeof(state) && (state & 1) == 0);
 }
 
 static void

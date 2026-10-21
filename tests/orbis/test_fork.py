@@ -32,7 +32,7 @@ def source():
                         '(void)name; assert(!pthread_mutex_init(&s->mutex,NULL)); assert(!pthread_cond_init(&s->cv,NULL));')
     shim = shim.replace('assert(!pthread_mutex_destroy(&s->mutex));',
                         'assert(!pthread_cond_destroy(&s->cv)); assert(!pthread_mutex_destroy(&s->mutex));')
-    shim = shim.replace('struct proc { pthread_mutex_t mutex; void *p_emuldata; };',
+    shim = shim.replace('struct proc { pthread_mutex_t mutex; void *p_emuldata; void *p_sysent; };',
                         'struct vm_map { int readers; }; /* macOS sys/types.h has segsz_t */\n'
                         'struct vmspace { struct vm_map vm_map; segsz_t vm_ssize; unsigned long snapshot; };\n'
                         'struct proc { pthread_mutex_t mutex; void *p_emuldata; void *p_sysent; struct vmspace *p_vmspace; };')

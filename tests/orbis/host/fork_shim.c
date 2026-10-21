@@ -3,7 +3,6 @@
 #define __unused __attribute__((unused))
 #endif
 #define MALLOC_DECLARE(x)
-#define KASSERT(c, m) assert(c)
 #define RFPROC 0x10
 #define RFMEM 0x20
 #define RFFDG 4
@@ -17,7 +16,6 @@
 #ifndef ERESTART
 #define ERESTART 85
 #endif
-static void *sce_exec_sysvec = (void *)1;
 static _Atomic int sleeping, interrupt_wait, interrupt_lock;
 static int sx_xlock_sig(struct sx *s) {
  int error=atomic_exchange(&interrupt_lock, 0); /* the errno to return */

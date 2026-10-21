@@ -180,3 +180,12 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
   is copied; kernel-object handle tables start empty in the child (ASSUMED). A copying fork with
   live direct memory or a pool reservation is a named error. Details:
   `docs/research/t2-fork-exec-wait.md`.
+- **Ownership of `p_emuldata` (2026-10-21, op-c1b.6, `docs/research/c1b6-emuldata-ownership.md`):**
+  FreeBSD never initialises `p_emuldata` (not in `proc_init`, outside fork's zero and copy ranges),
+  so the field is a Sony `sce_proc` only while `p_sysent` is the Sony sysvec. A Sony exec decides
+  from the previous sysvec: from a Sony image the old state is detached as before; from a FreeBSD
+  image the old value is ignored and a fresh state installed. A Sony exec from another emulated
+  ABI (Linux) fails with `ENOEXEC` before anything changes, because that ABI frees its own
+  `p_emuldata` after the exec. Readers outside the process trust the field only for the Sony
+  sysvec (`sce_proc_hold`).
+

@@ -109,7 +109,12 @@ sce_sysctl_dynlib_maps(SYSCTL_HANDLER_ARGS)
 SYSCTL_NODE(_kern, OID_AUTO, sce, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
     "Sony personality");
 
-/* Inspect only the caller; also detects a leaked table on a native process. */
+/*
+ * Inspect only the caller; also detects a leaked table on a native process.
+ * Bit 1 compares the raw pointer and never dereferences it: on another
+ * sysvec the field is not Sony state (sce_dynlib.h), so it is a diagnostic,
+ * not proof that a Sony table is attached.
+ */
 static int
 sce_sysctl_proc_state(SYSCTL_HANDLER_ARGS)
 {

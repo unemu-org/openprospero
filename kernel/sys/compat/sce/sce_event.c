@@ -160,7 +160,11 @@ sce_event_post(struct proc *p, int filter, uint64_t ident, int64_t data)
 
 	if (!sce_kernel_raised(filter))
 		return (0);
-	/* A process without a table has registered nothing. */
+	/* A process without a table has registered nothing. p_emuldata is not
+	 * ours on another sysvec (sce_dynlib.h); the debug sysctl checks this
+	 * too, kernel drivers raising events will not. */
+	if (sce_exec_sysvec == NULL || p->p_sysent != sce_exec_sysvec)
+		return (0);
 	sp = p->p_emuldata;
 	if (sp == NULL)
 		return (0);

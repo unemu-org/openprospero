@@ -238,6 +238,19 @@ imgact_sce(struct image_params *imgp)
 		return (EPERM);
 	}
 
+	/*
+	 * Another ABI may keep its own state in p_emuldata across exec and
+	 * free it afterwards (the Linux ABI does so in linux_common_execve
+	 * when the new image is not Linux). Sony state cannot share the field
+	 * with it (sce_dynlib.h), so only a FreeBSD-ABI process (native or
+	 * Sony) may exec a Sony image. Refused before anything changes.
+	 */
+	if (imgp->proc->p_sysent != sv &&
+	    SV_PROC_ABI(imgp->proc) != SV_ABI_FREEBSD) {
+		uprintf("imgact_sce: exec from a non-FreeBSD ABI is refused\n");
+		return (ENOEXEC);
+	}
+
 	VOP_UNLOCK(imgp->vp);
 	error = exec_new_vmspace(imgp, sv);
 	if (error != 0) {
@@ -246,12 +259,15 @@ imgact_sce(struct image_params *imgp)
 	}
 
 	/*
-	 * The old image's state went with sv_onexec_old; start new process and
-	 * address-space state. Take the process lock before the aspace lock,
-	 * both before the vnode lock (594 and 599 also take aspace before vnode).
-	 * sce_dynlib_load_path() opens modules under the aspace lock.
+	 * Start new process and address-space state. p_sysent is still the
+	 * previous image's sysvec: a Sony image's state went with its
+	 * sv_onexec_old; any other p_emuldata value is not ours and is
+	 * replaced, never adopted (sce_proc_exec). Take the process lock
+	 * before the aspace lock, both before the vnode lock (594 and 599 also
+	 * take aspace before vnode). sce_dynlib_load_path() opens modules
+	 * under the aspace lock.
 	 */
-	sp = sce_proc_get(imgp->proc);
+	sp = sce_proc_exec(imgp->proc);
 	sx_xlock(&sp->lock);
 	sx_xlock(&sp->aspace->lock);
 	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
@@ -315,10 +331,11 @@ imgact_sce(struct image_params *imgp)
 	}
 	if (error != 0) {
 		/*
-		 * The new table belongs to this image only. The process still
-		 * runs under its old sysvec, whose sv_onexit may not be ours
-		 * (a native shell exec'ing a broken Sony image), so free it
-		 * here rather than leak it.
+		 * The new table belongs to this image only. Depending on where
+		 * the failure happened the process runs under its old sysvec,
+		 * whose sv_onexit may not be ours (a native shell exec'ing a
+		 * broken Sony image), or already under ours; free it here in
+		 * both cases rather than leak it (sv_onexit then finds NULL).
 		 */
 		VOP_UNLOCK(imgp->vp);
 		sx_xlock(&sp->aspace->lock);

@@ -91,7 +91,10 @@ static void sx_init(struct sx *s, const char *name) {
 static void sx_destroy(struct sx *s) { assert(!pthread_mutex_destroy(&s->mutex)); }
 static void sx_xlock(struct sx *s) { assert(!pthread_mutex_lock(&s->mutex)); sce_locked++; }
 static void sx_xunlock(struct sx *s) { sce_locked--; assert(!pthread_mutex_unlock(&s->mutex)); }
-struct proc { pthread_mutex_t mutex; void *p_emuldata; };
+#define KASSERT(c, m) assert(c)
+/* The Sony sysvec; a process with another p_sysent owns no Sony state. */
+static void *sce_exec_sysvec = (void *)1;
+struct proc { pthread_mutex_t mutex; void *p_emuldata; void *p_sysent; };
 #define MA_OWNED 1
 #define PROC_LOCK(p) assert(!pthread_mutex_lock(&(p)->mutex))
 #define PROC_UNLOCK(p) assert(!pthread_mutex_unlock(&(p)->mutex))
@@ -108,6 +111,7 @@ static bool refcount_release(unsigned int *r) {
 }
 struct sce_proc;
 void sce_proc_release(struct sce_proc *);
+void sce_proc_free(struct proc *);
 struct sce_obj { TAILQ_ENTRY(sce_obj) link; char *dynlib; };
 static int copyinstr(const void *src, void *dst, size_t n, size_t *done) {
  assert(!sce_locked);
@@ -123,7 +127,7 @@ struct orbis_namedobj_delete_args { int id, type; };
 """
 API = r"""
 static struct proc processes[2] = {
- { PTHREAD_MUTEX_INITIALIZER, NULL }, { PTHREAD_MUTEX_INITIALIZER, NULL }
+ { PTHREAD_MUTEX_INITIALIZER, NULL, (void *)1 }, { PTHREAD_MUTEX_INITIALIZER, NULL, (void *)1 }
 };
 static struct sce_proc *held[2];
 long create(int p, const char *name, uintptr_t object, int type) {

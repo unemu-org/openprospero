@@ -171,11 +171,18 @@ sce_proc_alloc(struct sce_aspace *sa)
 	return (sp);
 }
 
+/*
+ * The state of a process running the Sony sysvec (see the ownership rule in
+ * sce_dynlib.h). Only Sony syscalls and paths that checked the sysvec of the
+ * current process reach this; for them a NULL pointer is ours to fill.
+ */
 struct sce_proc *
 sce_proc_get(struct proc *p)
 {
 	struct sce_proc *sp, *old;
 
+	KASSERT(sce_exec_sysvec != NULL && p->p_sysent == sce_exec_sysvec,
+	    ("sce_proc_get: process %p does not run the Sony sysvec", p));
 	sp = p->p_emuldata;
 	if (sp != NULL)
 		return (sp);
@@ -195,9 +202,40 @@ sce_proc_get(struct proc *p)
 }
 
 /*
+ * Install fresh state for the Sony image being activated (imgact_sce, after
+ * exec_new_vmspace, while p_sysent is still the previous image's sysvec).
+ * Ownership is decided by that previous sysvec, never by a NULL test:
+ *  - Sony: the pointer is ours. sv_onexec_old (orbis_onexec_old) has already
+ *    detached it; sce_proc_free() is a no-op then and keeps this path free
+ *    of leaks even if it had not.
+ *  - Any other FreeBSD-ABI sysvec: the pointer is not state of any ABI; it
+ *    holds whatever the proc_zone item last held (proc_init and fork1 leave
+ *    p_emuldata alone). Overwrite it; never read, free or adopt it.
+ * imgact_sce refuses other ABIs (Linux) before this point: their state lives
+ * in p_emuldata across the exec and their own code frees it afterwards.
+ * Single-threaded (exec), so no Sony syscall of this process runs meanwhile;
+ * other readers use sce_proc_hold(), which sees the old sysvec and returns
+ * NULL until imgact_sce switches p_sysent.
+ */
+struct sce_proc *
+sce_proc_exec(struct proc *p)
+{
+	struct sce_proc *sp;
+
+	if (sce_exec_sysvec != NULL && p->p_sysent == sce_exec_sysvec)
+		sce_proc_free(p);
+	sp = sce_proc_alloc(sce_aspace_alloc());
+	PROC_LOCK(p);
+	p->p_emuldata = sp;
+	PROC_UNLOCK(p);
+	return (sp);
+}
+
+/*
  * Readers outside the process (kern.sce.dynlib_maps) take a reference under
  * the proc lock, so that exec or exit cannot free the detached sce_proc or
- * its owned sce_aspace under them.
+ * its owned sce_aspace under them. A process that does not run the Sony
+ * sysvec has no Sony state, whatever its p_emuldata holds.
  */
 struct sce_proc *
 sce_proc_hold(struct proc *p)
@@ -205,6 +243,8 @@ sce_proc_hold(struct proc *p)
 	struct sce_proc *sp;
 
 	PROC_LOCK_ASSERT(p, MA_OWNED);
+	if (sce_exec_sysvec == NULL || p->p_sysent != sce_exec_sysvec)
+		return (NULL);
 	sp = p->p_emuldata;
 	if (sp != NULL)
 		refcount_acquire(&sp->refs);
@@ -223,7 +263,11 @@ sce_proc_release(struct sce_proc *sp)
 	free(sp, M_SCE_DYNLIB);
 }
 
-/* Detach process state (exec of a new image, exit); drop its owning ref. */
+/*
+ * Detach process state (exec of a new image, exit); drop its owning ref.
+ * Only where the pointer is known to be ours: the Sony sysvec's exit and
+ * exec hooks, and imgact_sce's error path after sce_proc_exec().
+ */
 void
 sce_proc_free(struct proc *p)
 {
