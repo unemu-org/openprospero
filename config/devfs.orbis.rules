@@ -14,3 +14,8 @@ add path zfs unhide
 # Sony direct-memory ioctl/mmap interface (libkernel and tests/orbis/images/dmem.c).
 # All three implemented banks are required; sce_dmem also checks personality.
 add path 'dmem[0-2]' unhide
+# Sony configuration switches (op-gf6.12): libkernel, libSceDipsw and the private copies in
+# Sysmodule, VideoOut and others read them on every title start (tests/orbis/images/dipsw.c).
+# Read-only answers, no state; sce_dipsw also checks personality. The host console stays hidden:
+# only libc's DebugOut stream opens it, and a jailed reader could take the root console's input.
+add path dipsw unhide

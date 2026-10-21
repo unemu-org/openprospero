@@ -42,3 +42,63 @@ direction = "inout"
 size = 32
 payload = "sce_dmem_available_args"
 fact = "read:libkernel.sprx@11.00#0x18fa0"
+
+# /dev/dipsw (op-gf6.12): reads a title's start path issues; retail values ASSUMED.
+# Evidence and the SysCore-only commands left out: docs/research/t1-dipsw.md.
+[[device]]
+name = "dipsw"
+paths = ["/dev/dipsw"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis /dev/dipsw retail reads and native isolation"
+open_mode = "O_RDONLY or O_RDWR"
+isolation = "Orbis caller at open and ioctl; no state"
+unknown_ioctl = "ENOTTY"
+
+[[device.ioctl]]
+name = "check"
+command = 0xc0088803
+direction = "inout"
+size = 8
+payload = "sce_dipsw_check_args"
+fact = "read:libSceDipsw.sprx@11.00#0x441"
+
+[[device.ioctl]]
+name = "devmode"
+command = 0x40048806
+direction = "out"
+size = 4
+payload = "int32_t"
+fact = "read:libkernel.sprx@11.00#0x2d1e3"
+
+[[device.ioctl]]
+name = "value7"
+command = 0x40048807
+direction = "out"
+size = 4
+payload = "int32_t"
+fact = "read:libSceSysmodule.sprx@11.00#0x4e23"
+
+[[device.ioctl]]
+name = "value8"
+command = 0x40088808
+direction = "out"
+size = 8
+payload = "sce_dipsw_value_args"
+fact = "read:libSceSysmodule.sprx@11.00#0x4f03"
+
+[[device.ioctl]]
+name = "value9"
+command = 0x40088809
+direction = "out"
+size = 8
+payload = "sce_dipsw_value_args"
+fact = "read:libkernel.sprx@11.00#0x2bc94"
+
+[[device.ioctl]]
+name = "switches"
+command = 0x8010880a
+direction = "in"
+size = 16
+payload = "sce_dipsw_switches_args"
+fact = "read:libSceDipsw.sprx@11.00#0x75c"

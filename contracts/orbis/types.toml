@@ -771,3 +771,60 @@ size = 8
 name = "user_data"
 offset = 8
 size = 8
+
+# R: /dev/dipsw payloads as the 11.00 callers build and read them; docs/research/t1-dipsw.md.
+[[struct]]
+name = "sce_dipsw_check_args"
+header = "compat/sce/sce_dipsw.h"
+size = 8
+align = 4
+fact = "read:libSceDipsw.sprx@11.00#0x441"
+
+[[struct.field]]
+name = "index"
+offset = 0
+size = 2
+
+[[struct.field]]
+name = "pad"
+offset = 2
+size = 2
+
+[[struct.field]]
+name = "value"
+offset = 4
+size = 4
+
+[[struct]]
+name = "sce_dipsw_value_args"
+header = "compat/sce/sce_dipsw.h"
+size = 8
+align = 4
+fact = "read:libSceSysmodule.sprx@11.00#0x4f03"
+
+[[struct.field]]
+name = "first"
+offset = 0
+size = 4
+
+[[struct.field]]
+name = "value"
+offset = 4
+size = 4
+
+[[struct]]
+name = "sce_dipsw_switches_args"
+header = "compat/sce/sce_dipsw.h"
+size = 16
+align = 8
+fact = "read:libSceDipsw.sprx@11.00#0x75c"
+
+[[struct.field]]
+name = "buf"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "size"
+offset = 8
+size = 8

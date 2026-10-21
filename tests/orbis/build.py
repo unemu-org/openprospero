@@ -688,7 +688,7 @@ def main():
                  "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "sandbox_path",
                  "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
-                 "freebsd_cleanup_guest", "evf", "start_stubs"):
+                 "freebsd_cleanup_guest", "evf", "start_stubs", "dipsw"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))

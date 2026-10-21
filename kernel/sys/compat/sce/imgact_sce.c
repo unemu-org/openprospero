@@ -41,6 +41,7 @@
 #include <vm/vm_extern.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_dipsw.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/sce/sce_image.h>
 #include <compat/sce/sce_event.h>
@@ -383,6 +384,11 @@ sce_modevent(module_t mod __unused, int type, void *data __unused)
 			return (error);
 		}
 		error = sce_dmem_load();
+		if (error == 0) {
+			error = sce_dipsw_load();
+			if (error != 0)
+				sce_dmem_unload();
+		}
 		if (error != 0)
 			exec_unregister(&sce_execsw);
 		return (error);
@@ -397,8 +403,10 @@ sce_modevent(module_t mod __unused, int type, void *data __unused)
 		error = exec_unregister(&sce_execsw);
 		if (error != 0)
 			printf("sce: exec_unregister failed (%d)\n", error);
-		else
+		else {
+			sce_dipsw_unload();
 			sce_dmem_unload();
+		}
 		return (error);
 	default:
 		return (EOPNOTSUPP);

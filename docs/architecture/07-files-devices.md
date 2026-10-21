@@ -33,6 +33,16 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 - **No working directory for a process** is console semantics (orbis-compat). The personality does not have to remove it; this behavior follows from how Sony's init starts processes. We measure before we enforce anything.
 - **Known `stat` differences:** on `/data` the console returns `st_dev`, `st_ino` and `st_nlink` equal to 0 (orbsdk doc-5). We reproduce this only if the behavior of Sony code depends on it.
 - **Sony devices are `cdev` in `sys/compat/*`.** Each device has its own file, a measured set of ioctls and error semantics. ATL-88 measurements: 31 ioctl commands on PS4 11.00 and 34 on PS5 7.00, in the groups `'E'`, `'f'`, `'t'`, 0x80, 0x81, 0x8e, 0xa5 (shared) and `'H'`, 0xac, 0xae, 0xaf (PS5 only). The mapping of groups to devices is set by spikes S01 and S02. Known from S01: `/dev/gc` (GPU, group 0x81, doorbell page), `/dev/dce` (VideoOut, group 0x82), `/dev/dmem%d` (direct memory, ioctl 0xc0288001), `/dev/dipsw` (configuration). ATL-88 stage 1 does not assign ioctls called through PLT, so some commands we know from reading the libraries (READ).
+- **Device list of the jail (op-gf6.12).** Sony devices present for Sony processes: `/dev/dmem0..2`
+  (direct memory, `sce_dmem.c`, `docs/research/m3-dmem-design.md`) and `/dev/dipsw` (configuration
+  switches, `sce_dipsw.c`, `docs/research/t1-dipsw.md`). `/dev/dipsw` answers the six read commands
+  a title issues (0xc0088803, 0x40048806-0x40088809, 0x8010880a) as a retail console: development
+  mode 0, every switch off (ASSUMED until measured); the commands only SysCore issues fail `ENOTTY`
+  and log once. Both refuse non-Sony callers with `EPERM` and are unhidden by
+  `config/devfs.orbis.rules`. **`/dev/console` is not exposed:** a title reaches it only through
+  libc's `DebugOut` stream, whose open may fail, and the host console is the VM's root terminal,
+  whose input a jailed reader could take. Still missing on the start path: `/dev/gc` (M5),
+  `/dev/notification0/1`, `/dev/camera`, `/dev/rng`; their absence does not stop the start.
 - **Unknown device or ioctl** gives `ENODEV`/`ENOTTY` and a diagnostic entry with the path name, command and argument size (chapter 10). There is no generic stub returning 0.
 
 ## Elements
@@ -40,7 +50,7 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 | Element | Location |
 |---|---|
 | Jail layout and mount points | `runtime/supervisor/layout.toml` |
-| `cdev` of Sony devices (dmem, gc, VideoOut, …) | `sys/compat/orbis/dev/*` |
+| `cdev` of Sony devices (dmem, dipsw; later gc, VideoOut, …) | `kernel/sys/compat/sce/sce_dmem.c`, `sce_dipsw.c` (records: `contracts/orbis/devices.toml`) |
 | Jail devfs rules (step 1b, op-gf6.27) | `config/devfs.orbis.rules` (installed as `/etc/devfs.rules`) |
 | Jail steps 1/1b (op-gf6.24, op-gf6.27): parameters and mounts | `tools/build/jail.conf` (installed as `/etc/jail.conf`) |
 

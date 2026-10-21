@@ -696,16 +696,16 @@ def guest_checks(r, manifest):
         r.check("op-gf6.27: the Sony root is nullfs with a separate devfs; host /dev stays mounted",
                 {("/", "/jails/sony", "nullfs"), ("devfs", "/jails/sony/dev", "devfs"),
                  ("devfs", "/dev", "devfs")} <= mounts, o)
-        o = r.sh(f"{J} sh -c 'for p in /dev/mem /dev/kmem /dev/io /dev/vtbd0 /dev/gpt/rootfs"
+        o = r.sh(f"{J} sh -c 'for p in /dev/mem /dev/kmem /dev/io /dev/console /dev/vtbd0 /dev/gpt/rootfs"
                  " /jails/sony/dev/mem /jails/sony/dev/kmem /jails/sony/dev/io"
                  " /jails/sony/dev/vtbd0 /jails/sony/dev/gpt/rootfs; do"
                  " test ! -e \"$p\" || exit 1; done;"
-                 " for p in null zero random urandom dmem0 dmem1 dmem2; do"
+                 " for p in null zero random urandom dmem0 dmem1 dmem2 dipsw; do"
                  " test -c /dev/$p || exit 1; done'; echo devfs-rc=$?;"
                  " disks=$(sysctl -n kern.disks) && test -n \"$disks\" &&"
                  f" {J} sh -c 'for d; do test ! -e /dev/$d || exit 1; done' sh $disks;"
                  " echo disks-hidden-rc=$?")
-        r.check("op-gf6.27: devfs hides host memory, I/O and every VM disk, keeps basic I/O and dmem",
+        r.check("op-gf6.27: devfs hides host memory, I/O, console and every VM disk, keeps basic I/O, dmem and dipsw",
                 rc_of(o).get("devfs-rc") == 0 and rc_of(o).get("disks-hidden-rc") == 0, o)
 
         o = r.sh(DTRACE, 300)
@@ -1018,6 +1018,19 @@ def guest_checks(r, manifest):
         r.image("tests/orbis/images/start_stubs.c", o)
         r.check("Orbis start stubs 532, 605 and 612 raw ABI",
                 rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+
+    if r.group("dipsw"):
+        # op-gf6.12: /dev/dipsw in the jail as a title reads it; native processes are refused
+        # (EPERM at open) and the host console stays out of the jail.
+        o = r.sh(f"{J} ./dipsw; echo dipsw-rc=$?;"
+                 " sh -c ': < /dev/dipsw' 2>&1 | grep -q 'Operation not permitted';"
+                 " echo native-dipsw-eperm=$?;"
+                 f" {J} sh -c 'test -c /dev/dipsw && test ! -e /dev/console';"
+                 " echo dipsw-devfs-rc=$?")
+        r.image("tests/orbis/images/dipsw.c", o)
+        r.check("Orbis /dev/dipsw retail reads and native isolation",
+                dmem_ok(o, "dipsw.c", "dipsw-rc") and rc_of(o).get("native-dipsw-eperm") == 0
+                and rc_of(o).get("dipsw-devfs-rc") == 0, o)
 
     if r.group("authinfo"):
         # op-gf6.5: authinfo by the executed vnode's path inside the caller's jail. The test
