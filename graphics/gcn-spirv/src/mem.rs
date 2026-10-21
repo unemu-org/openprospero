@@ -11,7 +11,7 @@
 //! a guest VA into a device address; [`map_walk`] walks the page table of the research note
 //! for an ABI that keeps that layout.
 //!
-//! Rules (research note, "Niezmiennik pamięci"):
+//! Rules (research note docs/research/port-gcn-spirv-8d.md, "Memory invariant"):
 //!
 //! * R-M1: a load (scalar or vector) that may run after a vector store in the same program
 //!   is a named error ([`crate::regs::Flow::stored`]): the invocations of a wave are not

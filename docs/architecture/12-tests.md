@@ -1,0 +1,112 @@
+# 12 — Tests
+
+## Goal
+
+Every contract has a test that can be run in the VM image with one command, and every Sony behavior
+has a reference test on the console. Tests check compatibility of behavior, not similarity of code.
+
+## Decisions
+
+- **Two levels of running.** On the host there is one runner, `tests/orbis/run.py` (stdlib only, like
+  `tools/qemu/smoke.py`). It builds image add-ons, boots the VM, controls it through the serial
+  console and collects the result; this is what goes to CI. Guest test programs report through the
+  COM2 result channel (chapter 13). ATF/Kyua is not a target (owner decision 2026-10-21, op-5xv.5
+  closed): the runner already gives one command, nonce-framed results and panic detection, and a
+  move would rewrite every check without a gain.
+- **Orbis test programs before M2** are built by `tests/orbis/build.py`: own crt, `sce.ld`, Sony
+  `e_type` and `PT_SCE_PROCPARAM`, no imports. `orbis-elf.py` from orbsdk needs a full orbsdk link
+  (PT_INTERP, PLT, imports), i.e. a working dynlib, so it comes in from M2 (F3).
+- **F1 experiments use the same ELF payload file on the console and in the VM.** We build the payload
+  exactly by the ps4-abi rules (`tests/orbis/build.py` gives byte for byte the same file as
+  `ps4-abi run --no-send`). In the VM it is run by `exp-loader`. The BinLoader register convention on
+  payload entry is an assumption today and awaits measurement on PS4.
+- **Differential tests against the console** run through `ps4-abi-console-run`: the payload is sent to
+  the GoldHEN BinLoader (port 9090), the result is read from the klog (port 3232) and saved with the
+  commit and firmware markers. The same C file gives a result on the console and in OpenProspero; we
+  compare the texts.
+- **Loader oracle:** unemups4 loads the same module; we compare relocations, symbols, TLS and the
+  initialization order.
+- **GPU oracles:** PM4 dumps from the console and the GCN interpreter from unemups4; the mesa-ps4
+  corpus and VK-GL-CTS.
+
+| Level | What | Where |
+|---|---|---|
+| Unit | Conversions, decoders, contract generator | Host |
+| ABI | Syscalls, TLS, signals, loader, dynlib | VM image: TCG on the Mac; BC-250 bare metal in CI |
+| Integration | Processes, IPC, services, GPU | BC-250 bare metal for processes, IPC and services; GPU stays on the Mac; BC-250 GPU role open (S08b `op-5ry.23`) |
+| Reference | Compatibility with the console | PS4 11.00 (harness exists), PS5 7.00 (S14) |
+
+## Full gate and test selection
+
+**`tools/check.sh all` is mandatory before every merge that changes code, tests or the build.** A
+partial run only serves work on a change; its success does not replace the full gate. The check
+before a merge follows from what the change touches (owner decision 2026-10-21):
+
+| Change | Check before merge |
+|---|---|
+| Documentation only (`*.md`), no code, tools or tests | Review and a link check; no gate |
+| Documentation plus comments or file paths in code, tools or tests | `python3 tools/contracts/contracts.py check` and the host unit tests; no VM |
+| Any change to code, tests, tools or the build | Full `tools/check.sh all` |
+
+`tests/orbis/run.py --only ipmi`, `--only ipmi_client.c`, `--only 594` or `--only dynlib_load_prx`
+select a group, an image or a contract record (number or name). The flag can be repeated; the
+runner extends the selection with session setup and oracle dependencies. `tools/check.sh orbis
+--only 594` checks pins and contracts, builds incrementally, creates one image with the tests and
+runs the selected groups. The report is marked `PARTIAL`, without an extra smoke boot.
+`tools/check.sh kernel` runs only pins, contracts and the kernel build, without image, smoke and
+Orbis tests; it also reports `PARTIAL`.
+
+Exit statuses of the runner and the gate: `5` means success of a partial run (`run.py --only`,
+`check.sh orbis --only` or `check.sh kernel`), and `1` a failure, also for a partial run. Only
+`check.sh all` (also the default invocation), without a test selection and on pinned sources, can
+return `0` after running the whole gate. Precedence in `check.sh`: `129/130/143` for HUP/INT/TERM,
+`3` for an image in use, `1` for failure, `4` for `UNPINNED`, `5` for partial success. A successful
+partial run with `OP_PIN_OVERRIDE=1` reports `PARTIAL UNPINNED` and returns `4`: missing trust in
+the source pins takes precedence over partial success as the more cautious non-zero status. A full
+`run.py` and `run.py --prepare-only` still return `0` on success.
+
+The full runner still requires the named check of **every live record** to pass. A partial run
+checks only the records of the selected groups, writes the lists `evaluated`, `not_evaluated` and
+`unmet` and `full=false` to `coverage.json`, and does not report full coverage. An unknown or
+unrunnable selection is an error. Groups and dependencies: `tests/orbis/run.py`; measurements:
+[gate-speed](../research/gate-speed.md).
+
+Commands and their frames go into the image through `IMAGE_EXTRA` before its only build. The host
+types a short `f3 <nr>`; the commands run in the same login shell on the pty, with a new nonce for
+the session. COM2 stays the only source of results, the console still detects panics, and the
+boundaries and integrity of the dmesg slices are checked as before. `profile.json` records the
+phases, each step and the moment each check is judged; `check.sh` records the stage times in
+`timings.tsv`.
+
+## The truth about shader semantics
+
+The source of truth for the semantics of GCN instructions is the PS4, not any emulator or
+interpreter. The console harness (F1) runs small GCN compute shaders on PS4 through GNM: a test case
+is the program code, the initial registers and memory, and the result saved from the console. The same
+case file is replayed by the GCN interpreter (`graphics/gcn`) and by the GCN → SPIR-V recompiler on the
+host; both must give the console result. Until measurement on the console, expected results come from
+the Sea Islands ISA guide and are marked as unconfirmed; ambiguities in the guide go to the list of
+questions for the console. The unemups4 interpreter serves only as material for review.
+
+## TCG reliability
+
+ABI tests in TCG are reliable for SSE4a (`extrq`, `insertq`, `movntss`, `movntsd`) in the cases defined
+by AMD; Sony code 11.00 and 7.00 uses only such cases (S19). Tests that depend on the misaligned SSE
+mode (MXCSR.MM, bit 17), on undefined SSE4a results, or on #GP when reserved MXCSR bits are written go
+to real hardware only (BC-250, or KVM): TCG accepts MM without an error and ignores it. Sony code does not enable MM itself; the
+initial MXCSR value on the console awaits measurement.
+
+## What we do not do
+
+- We do not measure progress by the number of syscalls. Metrics: coverage of contracts by tests, stage
+  of process start, coverage of service dependencies, gaps in CPU instructions.
+- We do not make tests depend on a working GUI.
+
+## Unknowns
+
+- PS5 harness: S14 (`op-5ry.18`).
+
+## Sources
+
+- ps4-abi-console-run `docs/console-experiments.md`; orbsdk `tools/orbis-elf.py`.
+- ps4-mesa-docs `cts.md`; unemups4 `tools/ps4-gnm-scrape`.

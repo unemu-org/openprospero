@@ -1,28 +1,28 @@
-# M1: procesy obu ABI jednocześnie (`op-5xv.4`) — projekt
+# M1: processes of both ABIs at the same time (`op-5xv.4`) — design
 
-Stan: **zaakceptowany; faza A zaimplementowana** (punkt 6). P4b, P6b, G1 i G2 przeniesione do `op-s98.9` (M2). Oznaczenia: **MEASURED** (zmierzone),
-**READ** (przeczytane w źródle), **ASSUMED** (założone). Dane: OpenProspero `main` przy `2c8aec7`,
-FreeBSD `03d26200a599` (`tools/pins`), rekordy `contracts/orbis/syscalls.toml`. Pomiary w VM: obraz
-z ostatniego `tools/check.sh`, TCG, sesja konsoli z `tools/qemu/run.sh -snapshot` (skrypt w katalogu
-tymczasowym, nie w repozytorium).
+Status: **accepted; phase A implemented** (point 6). P4b, P6b, G1 and G2 moved to `op-s98.9` (M2). Labels: **MEASURED** (measured),
+**READ** (read in the source), **ASSUMED** (assumed). Data: OpenProspero `main` at `2c8aec7`,
+FreeBSD `03d26200a599` (`tools/pins`), records `contracts/orbis/syscalls.toml`. Measurements in the VM: image
+from the last `tools/check.sh`, TCG, console session with `tools/qemu/run.sh -snapshot` (script in a
+temporary directory, not in the repository).
 
-## 0. Punkt wyjścia (MEASURED)
+## 0. Starting point (MEASURED)
 
-- **Żywe rekordy Orbis (21):** 1, 4, 6, 73, 74, 165, 202, 362, 363, 477, 591, 592, 594, 595, 596,
-  598, 599, 601, 608, 649 i 659.
-- **Proces Orbis nie ma dziś procesów potomnych ani czytania:** `fork` (2), `read` (3),
+- **Live Orbis records (21):** 1, 4, 6, 73, 74, 165, 202, 362, 363, 477, 591, 592, 594, 595, 596,
+  598, 599, 601, 608, 649 and 659.
+- **The Orbis process has no child processes or reading today:** `fork` (2), `read` (3),
   `open` (5), `wait4` (7), `getpid` (20), `kill` (37), `execve` (59), `vfork` (66), `rfork` (251)
-  i `sigaction` (416) to `missing`, czyli `ENOSYS`. Wszystko, co wymaga, żeby proces Orbis
-  rozwidlał się, uruchamiał program, czekał albo obsługiwał sygnał, nie da się dziś zbadać bez
-  ożywienia rekordów (punkt 3).
-- **`ps -o emul` pokazuje ABI procesu:** pole to `p_sysent->sv_name`. Działający obraz `spin`
-  ma `EMUL` = `Orbis ELF64`, a wszystko inne w systemie `FreeBSD ELF64`. To bezpośrednia
-  obserwacja, że oba ABI żyją w jednym kernelu jednocześnie.
-- **`vmstat -m`, typ `sce_dynlib`:** przy jednym procesie `spin` InUse 2 (8320 B); po `pkill spin`
-  InUse 0. Tablica dynlib w `p_emuldata` znika przy wyjściu z sygnałem.
-- **`kern.signosys` = 1, `kern.lognosys` = 0:** natywny proces dostaje `SIGSYS` za nieznany
-  numer. Proces Orbis nie dostaje (READ: `orbis_sysvec.c` czyści `SV_SIGSYS`).
-- **Numery, gdzie tablice się rozchodzą** (rekord Orbis wobec FreeBSD pod pinem):
+  and `sigaction` (416) are `missing`, that is `ENOSYS`. Everything that requires an Orbis process to
+  fork, run a program, wait or handle a signal cannot be examined today without bringing records to life
+  (point 3).
+- **`ps -o emul` shows the ABI of a process:** this field is `p_sysent->sv_name`. A running `spin` image
+  has `EMUL` = `Orbis ELF64`, and everything else in the system `FreeBSD ELF64`. This is direct
+  observation that both ABIs live in one kernel at the same time.
+- **`vmstat -m`, type `sce_dynlib`:** with one `spin` process InUse 2 (8320 B); after `pkill spin`
+  InUse 0. The dynlib table in `p_emuldata` disappears when the process exits with a signal.
+- **`kern.signosys` = 1, `kern.lognosys` = 0:** a native process gets `SIGSYS` for an unknown
+  number. An Orbis process does not get it (READ: `orbis_sysvec.c` clears `SV_SIGSYS`).
+- **Numbers where the tables diverge** (Orbis record versus FreeBSD under the pin):
 
   | nr | Orbis | FreeBSD |
   |---|---|---|
@@ -31,297 +31,292 @@ tymczasowym, nie w repozytorium).
   | 594 | `dynlib_load_prx` | `inotify_rm_watch` |
   | 598 | `dynlib_get_proc_param` | `jail_remove_jd` |
   | 601 | `mdbg_service` (sony, partial) | `pdwait` (STD) |
-  | 650 | `budget_get_ptype_of_budget` (missing) | brak wpisu (poza tablicą) |
-  | 304 | `kldload` (freebsd, missing; polityka `op-5xv.8`: nigdy dla Sony) | `kldload` |
+  | 650 | `budget_get_ptype_of_budget` (missing) | no entry (outside the table) |
+  | 304 | `kldload` (freebsd, missing; policy `op-5xv.8`: never for Sony) | `kldload` |
 
-## 1. Co „jednocześnie” musi udowodnić i jak to zobaczyć
+## 1. What "at the same time" must prove and how to see it
 
-| # | Własność | Jak obserwujemy | Dziś |
+| # | Property | How we observe it | Today |
 |---|---|---|---|
-| P1 | Dwa procesy, po jednym na ABI, żyją i wykonują syscalle w nakładających się oknach | (a) `ps -o pid,emul,wchan` w chwili, gdy oba są zablokowane w syscallu własnej tablicy: proces Orbis w `kevent` (`kqread`), proces FreeBSD w `read` z FIFO (`piperd`); (b) DTrace `syscall:orbis::entry` i `syscall:freebsd::entry` z `timestamp` i `pid`: wpisy obu procesów przeplatają się runda po rundzie | możliwe teraz |
-| P2 | Proces FreeBSD dostaje semantykę FreeBSD na numerach Orbis | 591 `setcred(0, NULL, 0)` → `EINVAL` (READ: `size != sizeof(wcred)`); 601 `pdwait(-1, …)` → `EBADF` (READ: `kern_pdwait` → `fget`); 304 `kldload("")` → errno inny niż `ENOSYS` (ASSUMED, zapisany przy pierwszym przebiegu); 650 → `SIGSYS`, a po `SIG_IGN` `ENOSYS` (READ `kern_sig.c` `nosys`, MEASURED `kern.signosys` = 1) | możliwe teraz |
-| P3 | Proces Orbis dostaje na tych samych numerach semantykę Sony albo `ENOSYS` | 591 z nieznanym uchwytem → `ESRCH` (dynlib); 601 op 7 → 0 i linia w klogu; 304 → `ENOSYS` bez sygnału, linia `unknown syscall 304` i sonda `orbis:::nosys`; 650 → `ENOSYS` bez sygnału | możliwe teraz |
-| P4a | Proces FreeBSD rozwidla się i potomek uruchamia program Sony | sterownik (natywny `sh`) robi `fork` + `exec` obrazu Orbis; potomek ma `EMUL` = `Orbis ELF64`; rodzic dostaje status przez `wait4` | możliwe teraz (dziś robi to każde `./syscalls` z powłoki) |
-| P4b | Proces Orbis rozwidla się i potomek uruchamia program FreeBSD | obraz Orbis: `fork`, w potomku `execve` natywnego programu, w rodzicu `wait4` | **przeniesione do `op-s98.9`**: wymaga żywych 2, 59 i 7 oraz zmiany kernela G1 (punkt 3) |
-| P5 | Czas życia `p_emuldata` bez wycieku i bez use-after-free | `vmstat -m` `sce_dynlib` InUse przed i po każdym scenariuszu musi być równe; scenariusze: wyjście normalne, zabicie sygnałem, `exec` FreeBSD→Sony, `exec` Sony→FreeBSD (P4b), `fork` (P4b) | wyjście i zabicie: MEASURED działa (2 → 0); `exec` FreeBSD→Sony: jest test w `run.py`; `exec` i `fork` z Orbis: czeka na P4b |
-| P6 | Sygnały i `wait` między rodzicem a potomkiem z różnych ABI | (a) rodzic FreeBSD, potomek Orbis: `kill -TERM` potomka zablokowanego w `kevent`, `wait4` w rodzicu daje `WIFSIGNALED` z `SIGTERM`, a tablica jest zwolniona; (b) rodzic Orbis, potomek FreeBSD: `wait4` i `kill` z procesu Orbis | (a) możliwe teraz; (b) czeka na P4b. Handlery sygnałów w procesie Orbis są poza M1: 416 `missing`, a układ `mcontext` Sony to S06 `undecided` (417, 421–423) |
+| P1 | Two processes, one per ABI, live and execute syscalls in overlapping windows | (a) `ps -o pid,emul,wchan` at the moment both are blocked in a syscall of their own table: the Orbis process in `kevent` (`kqread`), the FreeBSD process in `read` from a FIFO (`piperd`); (b) DTrace `syscall:orbis::entry` and `syscall:freebsd::entry` with `timestamp` and `pid`: the entries of both processes interleave round by round | possible now |
+| P2 | The FreeBSD process gets FreeBSD semantics on Orbis numbers | 591 `setcred(0, NULL, 0)` → `EINVAL` (READ: `size != sizeof(wcred)`); 601 `pdwait(-1, …)` → `EBADF` (READ: `kern_pdwait` → `fget`); 304 `kldload("")` → an errno other than `ENOSYS` (ASSUMED, recorded at the first run); 650 → `SIGSYS`, and after `SIG_IGN` `ENOSYS` (READ `kern_sig.c` `nosys`, MEASURED `kern.signosys` = 1) | possible now |
+| P3 | The Orbis process gets Sony semantics or `ENOSYS` on the same numbers | 591 with an unknown handle → `ESRCH` (dynlib); 601 op 7 → 0 and a line in klog; 304 → `ENOSYS` without a signal, line `unknown syscall 304` and probe `orbis:::nosys`; 650 → `ENOSYS` without a signal | possible now |
+| P4a | A FreeBSD process forks and the child runs a Sony program | the driver (native `sh`) does `fork` + `exec` of an Orbis image; the child has `EMUL` = `Orbis ELF64`; the parent gets the status through `wait4` | possible now (today every `./syscalls` from the shell does this) |
+| P4b | An Orbis process forks and the child runs a FreeBSD program | Orbis image: `fork`, in the child `execve` of a native program, in the parent `wait4` | **moved to `op-s98.9`**: requires live 2, 59 and 7 and kernel change G1 (point 3) |
+| P5 | Lifetime of `p_emuldata` without a leak and without use-after-free | `vmstat -m` `sce_dynlib` InUse before and after each scenario must be equal; scenarios: normal exit, kill by signal, `exec` FreeBSD→Sony, `exec` Sony→FreeBSD (P4b), `fork` (P4b) | exit and kill: MEASURED working (2 → 0); `exec` FreeBSD→Sony: there is a test in `run.py`; `exec` and `fork` from Orbis: waiting for P4b |
+| P6 | Signals and `wait` between parent and child of different ABIs | (a) FreeBSD parent, Orbis child: `kill -TERM` of the child blocked in `kevent`, `wait4` in the parent gives `WIFSIGNALED` with `SIGTERM`, and the table is freed; (b) Orbis parent, FreeBSD child: `wait4` and `kill` from the Orbis process | (a) possible now; (b) waiting for P4b. Signal handlers in the Orbis process are outside M1: 416 `missing`, and the Sony `mcontext` layout is S06 `undecided` (417, 421–423) |
 
-Wymiar „nakładających się okien” (P1) mierzymy zdarzeniem, nie czasem. W każdej rundzie oba
-procesy są jednocześnie zablokowane w syscallu i to widać w jednej migawce `ps`. Przeplot
-syscalli w DTrace jest dowodem pomocniczym.
+The "overlapping windows" dimension (P1) is measured by an event, not by time. In each round
+both processes are blocked in a syscall at the same time, and this is visible in one `ps` snapshot. The interleaving
+of syscalls in DTrace is supporting evidence.
 
-## 2. Jak test biegnie w gościu
+## 2. How the test runs in the guest
 
-### Programy
+### Programs
 
-- **`tests/orbis/images/parallel_orbis.c`** (obraz Sony, budowany jak pozostałe przez
-  `tests/orbis/build.py`): kqueue (362), w nim `EVFILT_READ` z `EV_CLEAR` na fd 0 (FIFO od
-  sterownika). Proces Orbis nie ma `read` (3 `missing`), więc czeka na dane przez `kevent` (363,
-  żywy) i ich nie konsumuje: `EV_CLEAR` uzbraja zdarzenie od nowa przy każdym nowym zapisie.
-  - W każdej rundzie wykonuje 591, 601, 304 i 650.
-  - Na fd 1 (FIFO do sterownika) wypisuje linie `ok   <nazwa>`/`FAIL <nazwa>`, a potem
-    `round <k> blocked` tuż przed kolejnym `kevent`.
-  - Numer 304 definiuje jako `ENOSYS_PROBE_KLDLOAD`, żeby `contracts.py check` pilnował, że nigdy
-    nie stanie się żywy bez przeniesienia sondy (mechanizm z `op-5xv.2`).
-- **`tests/orbis/images/parallel_native.c`** (program FreeBSD): ten sam freestanding styl co
-  obrazy (własne `_start`, surowe `syscall`, bez libc), ale zwykły ELF FreeBSD (`EI_OSABI` =
-  FreeBSD, bez `e_type` Sony). `build.py` dostaje regułę `build_native` (ten sam clang i lld,
-  bez `make_sce`).
-  - Czyta tokeny `read`-em z fd 0.
-  - Ustawia `SIG_IGN` dla `SIGSYS` przez `sigaction`.
-  - W każdej rundzie wykonuje 591, 601, 304 i 650 oraz wypisuje linie w tym samym formacie.
-  - Alternatywa to build w sysroot świata z `build.sh` (z libc). Odrzucam ją: zależność od
-    obiektów świata dla jednego pliku, a obrazy Sony i tak są freestanding.
-- **`tests/orbis/parallel.sh`** (sterownik, natywny `/bin/sh`, kopiowany do obrazu):
-  - Tworzy cztery FIFO i startuje oba procesy w tle (P4a dla procesu Orbis).
-  - Dla każdej z R rund (R = 3): zapisuje token do obu FIFO wejściowych i czyta z FIFO
-    wyjściowych aż do `round <k> blocked` od obu.
-  - Potem w pętli z limitem iteracji czeka, aż `ps -o pid,emul,wchan` pokaże oba procesy
-    zablokowane (`kqread` i `piperd`). Wypisuje migawkę i linię `parallel: both blocked in
+- **`tests/orbis/images/parallel_orbis.c`** (Sony image, built like the others through
+  `tests/orbis/build.py`): kqueue (362), with `EVFILT_READ` and `EV_CLEAR` on fd 0 (FIFO from the driver). The Orbis process has no `read` (3 `missing`), so it waits for data through `kevent` (363,
+  live) and does not consume them: `EV_CLEAR` re-arms the event on each new write.
+  - In each round it executes 591, 601, 304 and 650.
+  - On fd 1 (FIFO to the driver) it prints lines `ok   <name>`/`FAIL <name>`, and then
+    `round <k> blocked` just before the next `kevent`.
+  - It defines number 304 as `ENOSYS_PROBE_KLDLOAD`, so that `contracts.py check` makes sure it never becomes live without moving the probe (mechanism from `op-5xv.2`).
+- **`tests/orbis/images/parallel_native.c`** (FreeBSD program): the same freestanding style as the
+  images (its own `_start`, raw `syscall`, no libc), but a plain FreeBSD ELF (`EI_OSABI` =
+  FreeBSD, without the Sony `e_type`). `build.py` gets a rule `build_native` (the same clang and lld,
+  without `make_sce`).
+  - It reads tokens with `read` from fd 0.
+  - It sets `SIG_IGN` for `SIGSYS` through `sigaction`.
+  - In each round it executes 591, 601, 304 and 650 and prints lines in the same format.
+  - The alternative is a build in the sysroot of the world with `build.sh` (with libc). I reject it: a dependency on
+    world objects for one file, and the Sony images are freestanding anyway.
+- **`tests/orbis/parallel.sh`** (driver, native `/bin/sh`, copied into the image):
+  - Creates four FIFOs and starts both processes in the background (P4a for the Orbis process).
+  - For each of R rounds (R = 3): writes a token to both input FIFOs and reads from the output FIFOs
+    until `round <k> blocked` from both.
+  - Then, in a loop with an iteration limit, waits until `ps -o pid,emul,wchan` shows both processes
+    blocked (`kqread` and `piperd`). It prints a snapshot and the line `parallel: both blocked in
     round <k>`.
-  - Na koniec: `kill -TERM` procesu Orbis (zablokowanego w `kevent`), `wait` na oba, statusy
-    wyjścia, `vmstat -m` przed i po.
+  - At the end: `kill -TERM` of the Orbis process (blocked in `kevent`), `wait` for both, exit statuses,
+    `vmstat -m` before and after.
 
-### Bez zależności od czasu
+### No dependence on time
 
-- Każdy krok czeka na zdarzenie: otwarcie FIFO blokuje do drugiej strony, odczyt linii blokuje do
-  zapisu, a `kevent`/`read` blokują do tokenu.
-- Jedyna pętla to „poczekaj, aż `ps` pokaże oba procesy w `wchan`”. Jej wynik nie zależy od
-  tempa, bo każdy proces wypisuje `blocked` tuż przed wejściem w syscall, w którym zostaje do
-  następnego tokenu. Limit to tylko bezpiecznik przed zawieszeniem i przy przekroczeniu daje
-  FAIL z migawką.
-- Bez `sleep` jako synchronizacji.
+- Each step waits for an event: opening a FIFO blocks until the other side opens it, reading a line blocks until
+  a write, and `kevent`/`read` block until a token.
+- The only loop is "wait until `ps` shows both processes in `wchan`". Its result does not depend on
+  speed, because each process prints `blocked` just before entering the syscall in which it stays until the next
+  token. The limit is only a fuse against hanging, and when exceeded it gives
+  FAIL with a snapshot.
+- No `sleep` as synchronisation.
 
-### `run.py` i kotwice
+### `run.py` and anchors
 
-- Nowy krok `r.sh("./parallel.sh; echo rc=$?")`:
+- New step `r.sh("./parallel.sh; echo rc=$?")`:
   - `r.image("tests/orbis/images/parallel_orbis.c", o)`, `r.image("tests/orbis/images/
-    parallel_native.c", o)`; linie sterownika rozróżnia prefiks procesu, jak w rundzie 2
+    parallel_native.c", o)`; the driver's lines are told apart by the process prefix, as in round 2 of
     `op-5xv.3`;
-  - sprawdzenia `run.py`: „parallel: both ABIs blocked in their own syscall at once (3 rounds)”,
-    „parallel: an Orbis child of a FreeBSD shell, killed by SIGTERM, reported to its parent and
-    its table freed”.
-- DTrace: do skryptu `DTRACE` dochodzi para sond z `timestamp` dla `execname` `parallel_orbis`
-  i `parallel_native`. Sprawdzenie: w każdej rundzie oba procesy mają wpis, a kolejność rund się
-  przeplata.
-- **Kotwice rekordów:** 591 i 601 dostają kotwice do sprawdzeń z `parallel_orbis.c` („591 with
-  an unknown handle fails ESRCH while a FreeBSD process gets setcred's EINVAL”). Obecne kotwice na
-  poziomie pliku zostają tam, gdzie są.
+  - checks in `run.py`: "parallel: both ABIs blocked in their own syscall at once (3 rounds)",
+    "parallel: an Orbis child of a FreeBSD shell, killed by SIGTERM, reported to its parent and
+    its table freed".
+- DTrace: a pair of probes with `timestamp` for `execname` `parallel_orbis` and
+  `parallel_native` is added to the `DTRACE` script. Check: in each round both processes have an entry, and the order of rounds
+  interleaves.
+- **Record anchors:** 591 and 601 get anchors for checks from `parallel_orbis.c` ("591 with
+  an unknown handle fails ESRCH while a FreeBSD process gets setcred's EINVAL"). Existing anchors at file level stay where they are.
 
-## 3. Luki w kernelu i kontraktach, które test ujawnia
+## 3. Gaps in the kernel and contracts that the test reveals
 
-- **G1, `fork` a `p_emuldata` (READ):**
-  - FreeBSD przy `fork` kopiuje pola `struct proc` od `p_startcopy` do `p_endcopy` i zeruje od
-    `p_startzero` do `p_endzero` (`kern_fork.c:443–449`). `p_emuldata` leży poza obydwoma
-    zakresami (`sys/proc.h`). Kod `sys/compat/sce` nie ma obsługi `fork`: `grep` nie znajduje
-    `process_fork` ani zapisu `p_emuldata` poza `sce_proc_get`/`sce_proc_free`.
-  - **Skutek:** potomek procesu Orbis dostaje `p_sysent` Orbis (skopiowane), ale tablicę dynlib
-    pustą (`p_emuldata` NULL z nowej struktury; ASSUMED, że zawsze NULL, bo każdy właściciel
-    zeruje ją przy wyjściu). Moduły są zmapowane w skopiowanej przestrzeni adresowej, ale 592
-    pokaże 0, a 591 da `ESRCH`.
-  - Dziś to nieosiągalne, bo `fork` jest `missing`. Rozdział 03 już mówi, że „`fork`, `vfork` i
-    `rfork` muszą obsłużyć dane personality procesu (`p_emuldata`)”.
-  - **Propozycja:** handler `EVENTHANDLER(process_fork)` w `sce` (rejestrowany przy ładowaniu
-    modułu, działa tylko dla `p1->p_sysent == sce_exec_sysvec`). Kopiuje tablicę (obiekty z
-    licznikami odwołań, te same adresy), a dla `RFMEM` (wspólna przestrzeń) decyzja osobno.
-    Jeden mechanizm FreeBSD zamiast trzech adapterów (2, 66, 251), zgodnie z ADR-010. Do decyzji
-    (D2), bez zmiany kodu w tym zadaniu.
-- **G2, rekordy dla P4b i P6b:** 2 `fork`, 59 `execve` i 7 `wait4` (oraz 20 `getpid` dla
-  czytelności testu) muszą stać się żywe, każdy z testem.
-  - Klasa S06 to `freebsd`. Dla 2 po G1 zostaje `freebsd`, bo handler działa niezależnie od
-    numeru.
-  - `execve` z procesu Orbis do programu FreeBSD: `orbis_onexec_old` zwalnia tablicę, a natywny
-    aktywator ELF ustawia natywny `sysentvec` (READ). Do sprawdzenia testem P5.
-- **G3, sygnały z handlerem w procesie Orbis:** poza M1. 416 `sigaction` jest `missing`, a ramka
-  sygnału Sony (`mcontext`) to S06 `undecided`. W M1 sprawdzamy tylko akcje domyślne (P6a).
-- **Brak luki w P1–P3, P4a, P5 (wyjście) i P6a** według kodu (READ) i pomiarów (MEASURED,
-  punkt 0). Test to potwierdzi albo pokaże błąd; błędu kernela nie poprawiam bez zgody.
+- **G1, `fork` and `p_emuldata` (READ):**
+  - FreeBSD on `fork` copies the fields of `struct proc` from `p_startcopy` to `p_endcopy` and zeroes from
+    `p_startzero` to `p_endzero` (`kern_fork.c:443–449`). `p_emuldata` lies outside both
+    ranges (`sys/proc.h`). The `sys/compat/sce` code has no `fork` handling: `grep` finds neither
+    `process_fork` nor a write to `p_emuldata` outside `sce_proc_get`/`sce_proc_free`.
+  - **Effect:** the child of an Orbis process gets the Orbis `p_sysent` (copied), but an empty dynlib table
+    (`p_emuldata` NULL from the new structure; ASSUMED that it is always NULL, because every owner
+    zeroes it on exit). The modules are mapped in the copied address space, but 592
+    will show 0, and 591 will give `ESRCH`.
+  - Today this is unreachable, because `fork` is `missing`. Chapter 03 already says that "`fork`, `vfork` and
+    `rfork` must handle the process personality data (`p_emuldata`)".
+  - **Proposal:** an `EVENTHANDLER(process_fork)` in `sce` (registered when the module loads, works only for
+    `p1->p_sysent == sce_exec_sysvec`). It copies the table (objects with
+    reference counts, the same addresses), and for `RFMEM` (shared address space) a decision separately.
+    One FreeBSD mechanism instead of three adapters (2, 66, 251), in line with ADR-010. For decision
+    (D2), without a code change in this task.
+- **G2, records for P4b and P6b:** 2 `fork`, 59 `execve` and 7 `wait4` (and 20 `getpid` for the
+  readability of the test) must become live, each with a test.
+  - The S06 class is `freebsd`. For 2 after G1 it stays `freebsd`, because the handler works regardless of
+    the number.
+  - `execve` from an Orbis process to a FreeBSD program: `orbis_onexec_old` frees the table, and the native
+    ELF activator sets the native `sysentvec` (READ). To be checked by test P5.
+- **G3, signals with a handler in the Orbis process:** outside M1. 416 `sigaction` is `missing`, and the Sony
+  signal frame (`mcontext`) is S06 `undecided`. In M1 we check only the default actions (P6a).
+- **No gap in P1–P3, P4a, P5 (exit) and P6a** according to the code (READ) and measurements (MEASURED,
+  point 0). The test will confirm it or show a bug; I do not fix a kernel bug without consent.
 
-## 4. `tools/check.sh` i czas
+## 4. `tools/check.sh` and time
 
-- **Bez nowego kroku:** test to jedno wywołanie w `tests/orbis/run.py` (krok `orbis`), plus dwa
-  obrazy w `build.py` i skrypt w `IMAGE_EXTRA`.
-- **Czas (ASSUMED, zmierzę przy implementacji):** start procesu w TCG to ułamek sekundy, 3 rundy
-  po 4 syscalle na proces i jedna migawka `ps` na rundę dają kilka sekund. Krok `orbis` trwa dziś
-  około 145–150 s (MEASURED w ostatnich trzech przebiegach), więc dodatek jest mały.
-- **P4b i P6b** (po G1 i G2) dochodzą tym samym sterownikiem jako drugi scenariusz, gdy rekordy
-  staną się żywe.
+- **No new step:** the test is one call in `tests/orbis/run.py` (step `orbis`), plus two images in
+  `build.py` and a script in `IMAGE_EXTRA`.
+- **Time (ASSUMED, I will measure at implementation):** starting a process in TCG takes a fraction of a second; 3 rounds
+  of 4 syscalls per process and one `ps` snapshot per round give a few seconds. The `orbis` step takes today
+  about 145–150 s (MEASURED in the last three runs), so the addition is small.
+- **P4b and P6b** (after G1 and G2) come in through the same driver as a second scenario, once the records
+  become live.
 
-## 5. Plan i decyzje
+## 5. Plan and decisions
 
-- **Faza A (to zadanie, bez zmian w kernelu):**
-  - P1, P2, P3, P4a, P5 (wyjście, zabicie, `exec` FreeBSD→Sony) i P6a;
-  - dwa programy, sterownik, sprawdzenia i kotwice 591/601;
-  - sonda `ENOSYS_PROBE_KLDLOAD` 304.
-- **Faza B (po decyzjach):**
-  - G1 (handler `process_fork`);
-  - G2 (rekordy 2, 59, 7, 20 żywe z testami);
-  - P4b, P5 dla `fork` i `exec` z Orbis, P6b.
-- **Decyzje:**
-  - **D1:** czy DoD „procesy obu ABI działają jednocześnie” zamyka faza A (dwa ABI w jednym
-    kernelu naraz, każde z własną semantyką, oraz rodzic FreeBSD z potomkiem Orbis), a P4b i P6b
-    idą do osobnego beada z G1 i G2.
-  - **D2:** G1 przez `EVENTHANDLER(process_fork)` w `sce` (kopia tablicy) albo przez adaptery
-    2/66/251; zachowanie dla `rfork(RFMEM)`.
-  - **D3:** natywny program jako freestanding ELF FreeBSD (propozycja) czy build w sysroot
-    świata.
-  - **D4:** 304 `kldload` jako sonda `ENOSYS` (zgodne z polityką `op-5xv.8`: nigdy dla Sony) czy
-    inny numer.
+- **Phase A (this task, no kernel changes):**
+  - P1, P2, P3, P4a, P5 (exit, kill, `exec` FreeBSD→Sony) and P6a;
+  - two programs, the driver, checks and anchors 591/601;
+  - probe `ENOSYS_PROBE_KLDLOAD` for 304.
+- **Phase B (after decisions):**
+  - G1 (`process_fork` handler);
+  - G2 (records 2, 59, 7, 20 live with tests);
+  - P4b, P5 for `fork` and `exec` from Orbis, P6b.
+- **Decisions:**
+  - **D1:** whether the DoD "processes of both ABIs work at the same time" is closed by phase A (two ABIs in one
+    kernel at once, each with its own semantics, and a FreeBSD parent with an Orbis child), with P4b and P6b
+    going to a separate bead with G1 and G2.
+  - **D2:** G1 through `EVENTHANDLER(process_fork)` in `sce` (a copy of the table) or through adapters
+    2/66/251; the behaviour for `rfork(RFMEM)`.
+  - **D3:** the native program as a freestanding FreeBSD ELF (proposal) or a build in the sysroot
+    of the world.
+  - **D4:** 304 `kldload` as an `ENOSYS` probe (consistent with policy `op-5xv.8`: never for Sony) or
+    another number.
 
-## 6. Decyzje i implementacja fazy A
+## 6. Decisions and implementation of phase A
 
-### Decyzje
+### Decisions
 
-- **D1:** faza A (P1, P2, P3, P4a, P5 dla wyjścia i zabicia, P6a) zamyka punkt DoD M1. P4b, P6b,
-  G1 i G2 przechodzą do **`op-s98.9`** (M2): kopia tablicy przy `fork` to sprawa dynlib.
-- **D2 (zapis dla `op-s98.9`, nie implementowane tu):**
-  - G1 przez `EVENTHANDLER(process_fork)` w `sce`, mechanizm FreeBSD (ADR-010), jedno miejsce
-    zamiast trzech adapterów.
-  - `rfork(RFMEM)` z procesu Orbis jest odrzucane nazwanym błędem, dopóki orbdata nie pokaże
-    biblioteki Sony, która go używa.
-- **D3:** program FreeBSD jako freestanding ELF FreeBSD, z tą samą regułą clang/lld.
-- **D4:** sonda 304. S06 klasyfikuje 304 jako `freebsd` (`kldload`, rekord `missing`; READ
-  `contracts/orbis/syscalls.toml`), czyli wywołanie uprzywilejowane, którego `op-5xv.8` nie daje
-  procesom Sony. Warunek zgody spełniony.
+- **D1:** phase A (P1, P2, P3, P4a, P5 for exit and kill, P6a) closes the M1 DoD point. P4b, P6b,
+  G1 and G2 move to **`op-s98.9`** (M2): copying the table at `fork` is a dynlib matter.
+- **D2 (record for `op-s98.9`, not implemented here):**
+  - G1 through `EVENTHANDLER(process_fork)` in `sce`, a FreeBSD mechanism (ADR-010), one place
+    instead of three adapters.
+  - `rfork(RFMEM)` from an Orbis process is rejected with a named error, until orbdata shows
+    a Sony library that uses it.
+- **D3:** the FreeBSD program as a freestanding FreeBSD ELF, with the same clang/lld rule.
+- **D4:** probe 304. S06 classifies 304 as `freebsd` (`kldload`, record `missing`; READ
+  `contracts/orbis/syscalls.toml`), that is a privileged call which `op-5xv.8` does not give to
+  Sony processes. The condition of consent is met.
 
-### Co zrobiono
+### What was done
 
-- **`tests/orbis/images/parallel_orbis.c`** (obraz Sony): kqueue i `EVFILT_READ`|`EV_CLEAR` na
-  fd 0. Po każdym tokenie wykonuje 591 (nieznany uchwyt), 601 op 7, 304 i 650 i sprawdza wynik.
-  Definiuje `ENOSYS_PROBE_KLDLOAD 304`, więc `contracts.py check` odrzuci żywy rekord 304.
-- **`tests/orbis/images/parallel_native.c`** i **`images/native_crt.S`** (program FreeBSD):
-  `sigaction(SIGSYS, SIG_IGN)`, `read` tokenu, potem 591 `setcred(0, NULL, 0)`, 601
-  `pdwait(-1, NULL, WEXITED)`, 304 `kldload("")` i 650.
-- **`tests/orbis/build.py` `build_native`:** te same flagi clang co obrazy, lld `-static
-  -nostdlib -e _start` z domyślnym układem. Sprawdza, że wynik to `ET_EXEC` z `EI_OSABI` =
-  FreeBSD (9), bo po tym `imgact_elf` rozpoznaje markę; nie zakładamy tego z samej trójki
-  docelowej.
-- **`tests/orbis/parallel.sh`** (sterownik, `/bin/sh` w gościu):
-  - cztery FIFO;
-  - 3 rundy plus migawka końcowa;
-  - w każdej rundzie odpytywanie `ps -o pid= -o wchan=`, aż proces Orbis jest w `kqread`, a
-    proces FreeBSD w `piperd`; potem migawka `ps -o pid,emul,stat,wchan,comm`;
-  - limit 200 odpytań co 0,05 s (10 s) jest tylko bezpiecznikiem. Po jego przekroczeniu sterownik
-    wypisuje `parallel: FAIL …` z migawką `ps` i kończy się kodem 1;
-  - na końcu `SIGTERM` do procesu Orbis, EOF do procesu FreeBSD, oba statusy i `sce_dynlib`
-    InUse przed startem, w trakcie i po.
+- **`tests/orbis/images/parallel_orbis.c`** (Sony image): kqueue and `EVFILT_READ`|`EV_CLEAR` on
+  fd 0. After each token it executes 591 (unknown handle), 601 op 7, 304 and 650 and checks the result.
+  It defines `ENOSYS_PROBE_KLDLOAD 304`, so `contracts.py check` rejects a live record 304.
+- **`tests/orbis/images/parallel_native.c`** and **`images/native_crt.S`** (FreeBSD program):
+  `sigaction(SIGSYS, SIG_IGN)`, `read` of a token, then 591 `setcred(0, NULL, 0)`, 601
+  `pdwait(-1, NULL, WEXITED)`, 304 `kldload("")` and 650.
+- **`tests/orbis/build.py` `build_native`:** the same clang flags as the images, lld `-static
+  -nostdlib -e _start` with the default layout. It checks that the result is `ET_EXEC` with `EI_OSABI` =
+  FreeBSD (9), because after that `imgact_elf` recognises the brand; we do not assume it from the
+  target triple alone.
+- **`tests/orbis/parallel.sh`** (driver, `/bin/sh` in the guest):
+  - four FIFOs;
+  - 3 rounds plus a final snapshot;
+  - in each round polling of `ps -o pid= -o wchan=` until the Orbis process is in `kqread` and
+    the FreeBSD process in `piperd`; then a snapshot `ps -o pid,emul,stat,wchan,comm`;
+  - a limit of 200 polls every 0.05 s (10 s) is only a fuse. When it is exceeded the driver
+    prints `parallel: FAIL …` with a `ps` snapshot and exits with code 1;
+  - at the end `SIGTERM` to the Orbis process, EOF to the FreeBSD process, both statuses and `sce_dynlib`
+    InUse before, during and after.
 - **`tests/orbis/run.py`:**
-  - krok `parallel.sh`; linie `orbis: ok …` i `native: ok …` zbiera `r.image` z tagiem;
-  - sprawdzenia: oba procesy zablokowane jednocześnie w każdej rundzie; `emul` obok siebie;
-    potomek Orbis powłoki FreeBSD zabity `SIGTERM`, zgłoszony rodzicowi, tablica zwolniona;
-    linia `unknown syscall 304` z `parallel_orbis`;
-  - DTrace: tylko „oba dostawcy zadziałali dla obu procesów” (`syscall:orbis` z `dynlib_dlsym` w
-    `parallel_orbis`, `syscall:freebsd` z `setcred` w `parallel_native`). Bez twierdzenia o
-    kolejności, bo ta zależy od czasu.
-- **Kotwice:** 591 → „parallel: 591 is dynlib_dlsym: an unknown handle fails ESRCH”, 601 →
-  „parallel: 601 is mdbg_service: op 7 prints a line”, oba w `parallel_orbis.c`.
+  - the step `parallel.sh`; lines `orbis: ok …` and `native: ok …` are collected by `r.image` with a tag;
+  - checks: both processes blocked at the same time in each round; `emul` side by side;
+    the Orbis child of the FreeBSD shell killed by `SIGTERM`, reported to the parent, table freed;
+    line `unknown syscall 304` from `parallel_orbis`;
+  - DTrace: only "both providers worked for both processes" (`syscall:orbis` with `dynlib_dlsym` in
+    `parallel_orbis`, `syscall:freebsd` with `setcred` in `parallel_native`). No claim about
+    order, because that depends on time.
+- **Anchors:** 591 → "parallel: 591 is dynlib_dlsym: an unknown handle fails ESRCH", 601 →
+  "parallel: 601 is mdbg_service: op 7 prints a line", both in `parallel_orbis.c`.
 
-### Wartości: skąd pochodzą
+### Values: where they come from
 
-| Wywołanie (proces FreeBSD) | Wartość | Źródło |
+| Call (FreeBSD process) | Value | Source |
 |---|---|---|
-| 591 `setcred(0, NULL, 0)` | `EINVAL` | READ (`size != sizeof(wcred)`); potwierdzone w pierwszym przebiegu |
-| 601 `pdwait(-1, NULL, WEXITED)` | `EBADF` | READ (`wait6_checkopt`, potem `fget_procdesc`). Uwaga: projekt podawał `pdwait(-1, …)` bez opcji; MEASURED w pierwszym przebiegu: opcje 0 dają błąd inny niż `EBADF`, bo `wait6_checkopt` odrzuca je jako `EINVAL`, zanim sprawdzi deskryptor. Test używa więc `WEXITED` |
-| 304 `kldload("")` | `ENOENT` (2) | **pierwszy przebieg** (MEASURED: `native: kldload("") errno 2`), od tej pory sprawdzane dokładnie |
-| 650 | `ENOSYS` przy zignorowanym `SIGSYS` | READ (`nosys`, `kern.signosys` = 1 MEASURED) |
+| 591 `setcred(0, NULL, 0)` | `EINVAL` | READ (`size != sizeof(wcred)`); confirmed in the first run |
+| 601 `pdwait(-1, NULL, WEXITED)` | `EBADF` | READ (`wait6_checkopt`, then `fget_procdesc`). Note: the design gave `pdwait(-1, …)` without an option; MEASURED in the first run: option 0 gives an error other than `EBADF`, because `wait6_checkopt` rejects it as `EINVAL` before it checks the descriptor. The test therefore uses `WEXITED` |
+| 304 `kldload("")` | `ENOENT` (2) | **first run** (MEASURED: `native: kldload("") errno 2`), checked exactly from then on |
+| 650 | `ENOSYS` with `SIGSYS` ignored | READ (`nosys`, `kern.signosys` = 1 MEASURED) |
 
-| Wywołanie (proces Orbis) | Wartość | Źródło |
+| Call (Orbis process) | Value | Source |
 |---|---|---|
-| 591 z uchwytem 0x7fff | `ESRCH` | READ (`sys_dynlib_dlsym`) |
-| 601 op 7 | 0 i linia w klogu | READ i MEASURED (linia `[pid parallel_orbis] <118>parallel: …` w konsoli) |
-| 304, 650 | `ENOSYS`, bez sygnału | READ (`orbis_nosys`, bez `SV_SIGSYS`) |
-| `wchan` w oczekiwaniu | `kqread` (Orbis), `piperd` (FreeBSD) | MEASURED w pierwszym przebiegu (migawka `ps`) |
+| 591 with handle 0x7fff | `ESRCH` | READ (`sys_dynlib_dlsym`) |
+| 601 op 7 | 0 and a line in klog | READ and MEASURED (line `[pid parallel_orbis] <118>parallel: …` on the console) |
+| 304, 650 | `ENOSYS`, without a signal | READ (`orbis_nosys`, without `SV_SIGSYS`) |
+| `wchan` while waiting | `kqread` (Orbis), `piperd` (FreeBSD) | MEASURED in the first run (`ps` snapshot) |
 
-### Wyniki (MEASURED)
+### Results (MEASURED)
 
-- Migawki z przebiegu: w każdej z 4 rund `parallel_orbis` (`Orbis ELF64`, `S+`, `kqread`) i
-  `parallel_native` (`FreeBSD ELF64`, `S+`, `piperd`) są jednocześnie zablokowane.
+- Snapshots from the run: in each of the 4 rounds `parallel_orbis` (`Orbis ELF64`, `S+`, `kqread`) and
+  `parallel_native` (`FreeBSD ELF64`, `S+`, `piperd`) are blocked at the same time.
 - `orbis status 143` (`SIGTERM`); `sce_dynlib in use: before 0, while running 2, after 0`.
-- DTrace w jednym przebiegu: `parallel_orbis` ma `dynlib_dlsym`, `orbis_mdbg_service`, `#304`,
-  `#650`, `orbis_kevent`, `kqueue` i `write`; `parallel_native` ma `setcred`, `pdwait`,
-  `kldload`, `read`, `sigaction`, `write` i `_exit`.
-- **Pierwsze dwa przebiegi pokazały dwa błędy testu, nie kernela:**
-  - `ps -o pid=,wchan=` daje kolumnę `pid` z nagłówkiem `,wchan=`, więc odpytywanie nic nie
-    widziało i bezpiecznik zadziałał z migawką, zgodnie z projektem;
-  - `pdwait` z opcjami 0 (wyżej).
+- DTrace in one run: `parallel_orbis` has `dynlib_dlsym`, `orbis_mdbg_service`, `#304`,
+  `#650`, `orbis_kevent`, `kqueue` and `write`; `parallel_native` has `setcred`, `pdwait`,
+  `kldload`, `read`, `sigaction`, `write` and `_exit`.
+- **The first two runs showed two bugs in the test, not in the kernel:**
+  - `ps -o pid=,wchan=` gives a `pid` column with the header `,wchan=`, so the polling saw nothing and the fuse fired with a snapshot, as designed;
+  - `pdwait` with options 0 (above).
 
-- **Dwa pełne przebiegi `tools/check.sh` po poprawkach** (stabilność):
-  - PASS w 316 s i 299 s;
-  - `run.py` 62/62 w obu, w tym 5 nowych sprawdzeń `parallel` i kotwice 4 żywych rekordów
+- **Two full runs of `tools/check.sh` after the fixes** (stability):
+  - PASS in 316 s and 299 s;
+  - `run.py` 62/62 in both, including 5 new `parallel` checks and anchors of 4 live records
     (363, 608, 591, 601);
-  - w obu takie same statusy i liczniki: `orbis status 143`, `native status 0`, `sce_dynlib`
+  - in both the same statuses and counters: `orbis status 143`, `native status 0`, `sce_dynlib`
     0 → 2 → 0.
-- **Koszt czasu:**
-  - sam `parallel.sh` trwał 2 s w obu przebiegach (`parallel-seconds=2`);
-  - krok `orbis` trwał 157 s i 142 s, czyli w zakresie wcześniejszych 142–150 s;
-  - różnica ginie w rozrzucie TCG.
+- **Time cost:**
+  - `parallel.sh` itself took 2 s in both runs (`parallel-seconds=2`);
+  - the `orbis` step took 157 s and 142 s, which is within the earlier 142–150 s;
+  - the difference disappears in the TCG spread.
 
-### Przegląd, runda 1: poprawki
+### Review, round 1: fixes
 
-- **Każde oczekiwanie ma limit:**
-  - linia od procesu: `read -t 10`;
-  - odpytywanie `ps`: 200 × 0,05 s, jak dotąd;
-  - cały przebieg: strażnik `SIGALRM` po 60 s, który obejmuje też otwarcia FIFO i końcowe
+- **Every wait has a limit:**
+  - a line from a process: `read -t 10`;
+  - `ps` polling: 200 × 0.05 s, as before;
+  - the whole run: a `SIGALRM` guard after 60 s, which also covers FIFO opening and the final
     `wait`.
-- **Błędy i sygnały:** `SIGPIPE` (proces zamknął swoje FIFO przed zapisem tokenu), `SIGINT`,
-  `SIGTERM` i każde wcześniejsze zakończenie (`EXIT`) prowadzą do jednej ścieżki. Wypisuje ona
-  `parallel: FAIL <powód>` i migawkę `ps`, zabija oba procesy, usuwa katalog FIFO i kończy kodem
-  1. Tak samo kończą się błędne statusy na końcu.
-- **Wymuszony przestój (MEASURED, ręcznie w VM, nie w `run.py`):**
-  - `PARALLEL_STALL=2` każe `parallel_orbis` pominąć linię rundy 2 (`--stall 2`);
-  - wynik: `parallel: FAIL no line from fd 5 for 10 s, waiting for 'orbis: round 2 blocked'` z
-    migawką, kod 1 po 11 s;
-  - potem `pgrep` nie znajduje procesów `parallel_`, katalog `/tmp/parallel.*` zniknął,
+- **Errors and signals:** `SIGPIPE` (a process closed its FIFO before a token was written), `SIGINT`,
+  `SIGTERM` and any earlier termination (`EXIT`) lead to one path. It prints
+  `parallel: FAIL <reason>` and a `ps` snapshot, kills both processes, removes the FIFO directory and exits with
+  code 1. Wrong statuses at the end end the same way.
+- **Forced stall (MEASURED, by hand in the VM, not in `run.py`):**
+  - `PARALLEL_STALL=2` makes `parallel_orbis` skip the line of round 2 (`--stall 2`);
+  - result: `parallel: FAIL no line from fd 5 for 10 s, waiting for 'orbis: round 2 blocked'` with a
+    snapshot, exit code 1 after 11 s;
+  - then `pgrep` finds no `parallel_` processes, the directory `/tmp/parallel.*` has disappeared,
     `sce_dynlib` InUse 0;
-  - zwykły przebieg w tej samej sesji: kod 0.
-  - Ścieżka `SIGPIPE` nie była wymuszona w VM; prowadzi do tej samej funkcji `fail`.
-- **601:** nowe sprawdzenie `run.py` „parallel: 601 in the Orbis process prints its klog line
-  (mdbg_service)” szuka w konsoli linii `[<pid> parallel_orbis] <118>parallel: 601 is
-  mdbg_service in the Orbis process` z pidem, który wypisuje sterownik. Kotwica rekordu 601
-  wskazuje to sprawdzenie.
-- **DTrace:** sterownik wypisuje `parallel: pids orbis <pid> native <pid>`. Sprawdzenie żąda
-  dokładnie `DT par orbis <pid> dynlib_dlsym` i `DT par native <pid> setcred` dla tych pidów.
-- **`build_native`:** sprawdza magię, `EI_CLASS` 64-bit, `EI_DATA` little-endian, `EI_OSABI`
-  FreeBSD i pełne `e_type` = `ET_EXEC` (2 bajty).
-- **Kotwica 591:** wskazuje sprawdzenie udanego rozwiązania symbolu w `dynlib/main.c`, czyli
-  „591 dlsym by NID text”. Sprawdzenie `ESRCH` w `parallel_orbis.c` zostaje jako dodatkowe.
-- **Bramki (MEASURED):**
+  - a normal run in the same session: exit code 0.
+  - The `SIGPIPE` path was not forced in the VM; it leads to the same function `fail`.
+- **601:** new check in `run.py` "parallel: 601 in the Orbis process prints its klog line
+  (mdbg_service)" looks in the console for the line `[<pid> parallel_orbis] <118>parallel: 601 is
+  mdbg_service in the Orbis process` with the pid that the driver prints. The anchor of record 601
+  points to this check.
+- **DTrace:** the driver prints `parallel: pids orbis <pid> native <pid>`. The check requires
+  exactly `DT par orbis <pid> dynlib_dlsym` and `DT par native <pid> setcred` for these pids.
+- **`build_native`:** checks the magic, 64-bit `EI_CLASS`, little-endian `EI_DATA`, `EI_OSABI`
+  FreeBSD and the full `e_type` = `ET_EXEC` (2 bytes).
+- **Anchor 591:** points to the check of successful symbol resolution in `dynlib/main.c`, that is
+  "591 dlsym by NID text". The `ESRCH` check in `parallel_orbis.c` stays as an extra.
+- **Gates (MEASURED):**
   - `unittest -W error` OK;
   - `contracts.py check` ok;
-  - dwa pełne `tools/check.sh`: PASS w 318 s i 305 s, `run.py` 63/63 w obu, krok `orbis` 153 s
-    i 149 s, `parallel.sh` 1–2 s.
+  - two full `tools/check.sh`: PASS in 318 s and 305 s, `run.py` 63/63 in both, step `orbis` 153 s
+    and 149 s, `parallel.sh` 1–2 s.
 
-### Weryfikacja, runda 3
+### Verification, round 3
 
-- **`cat <&6` zastąpione ograniczoną pętlą `read -t`.** `sh` wykonuje pułapkę `SIGALRM` tylko
-  między poleceniami, a nie podczas zewnętrznego polecenia na pierwszym planie, więc `cat` mógł
-  wstrzymać strażnika. Wybrałem pętlę, nie `set -T`, żeby nie zmieniać obsługi pułapek w reszcie
-  skryptu.
-- **Przekroczenie czasu `read -t` a termin całego przebiegu:** oba kończą `read` kodem 128+n.
-  `timed_out` porównuje zegar z początkiem przebiegu i zgłasza „deadline”, gdy minął.
-- **Strażnik:** nie trzyma deskryptorów sterownika (`exec </dev/null >/dev/null 2>&1` w
-  podpowłoce), a `cleanup` zabija też jego `sleep` (`pkill -P`). Wcześniej osierocony `sleep`
-  trzymał otwartą rurę wywołującego i potok czekał 60 s.
-- **Drugie pokrętło, ręczne:** `PARALLEL_NATIVE_IGNORE_EOF=1` (`--ignore-eof`). Przy EOF
-  `parallel_native` pisze `native: ignoring EOF` na stderr i śpi godzinę z otwartym wyjściem.
-- **Znalezisko przy tym (MEASURED, błąd testów, nie kernela):**
-  - Pokrętło działało niedeterministycznie (1 z 4 przebiegów). Przyczyna: oba crt testów
-    (`images/sce_crt.S` sprzed tego zadania i nowy `images/native_crt.S`) przekazywały do `main`
-    `rsp` jako adres `argc`.
-  - READ `sys/amd64/amd64/exec_machdep.c:443–444`: `exec_setregs` ustawia `rdi` = adres `argc`,
-    a `rsp` = `((stack - 8) & ~0xF) + 8`, czyli `argc` albo 8 bajtów pod nim, zależnie od
-    wyrównania napisów argumentów i środowiska.
-  - Oba crt przekazują teraz `rdi` bez zmian. `pages.c` (jedyny wcześniejszy użytkownik
-    argumentu `main`, czyta auxv) dalej przechodzi; przypadek `rsp` ≠ adres `argc` nie
-    trafiał się w jego wywołaniu.
-- **Wymuszone awarie (MEASURED, ręcznie w VM, po 3 razy, deterministycznie):**
+- **`cat <&6` replaced by a bounded `read -t` loop.** `sh` runs the `SIGALRM` trap only
+  between commands, not during an external foreground command, so `cat` could have stalled the
+  guard. I chose a loop, not `set -T`, so as not to change trap handling in the rest of the
+  script.
+- **`read -t` timeout and the deadline of the whole run:** both end `read` with code 128+n.
+  `timed_out` compares the clock with the start of the run and reports "deadline" when it has passed.
+- **Guard:** it does not hold the driver's descriptors (`exec </dev/null >/dev/null 2>&1` in
+  a subshell), and `cleanup` also kills its `sleep` (`pkill -P`). Previously an orphaned `sleep`
+  held the caller's pipe open and the pipeline waited 60 s.
+- **Second knob, manual:** `PARALLEL_NATIVE_IGNORE_EOF=1` (`--ignore-eof`). On EOF
+  `parallel_native` writes `native: ignoring EOF` to stderr and sleeps for an hour with its output open.
+- **Finding from this (MEASURED, test error, not kernel):**
+  - The knob worked non-deterministically (1 out of 4 runs). Cause: both test crts
+    (`images/sce_crt.S` from before this task and the new `images/native_crt.S`) passed `rsp`
+    to `main` as the address of `argc`.
+  - READ `sys/amd64/amd64/exec_machdep.c:443–444`: `exec_setregs` sets `rdi` = address of `argc`,
+    and `rsp` = `((stack - 8) & ~0xF) + 8`, that is `argc` or 8 bytes below it, depending on
+    the alignment of the argument and environment strings.
+  - Both crts now pass `rdi` unchanged. `pages.c` (the only earlier user of the `main` argument, it reads
+    auxv) still passes; the case `rsp` ≠ address of `argc` did not occur in its call.
+- **Forced failures (MEASURED, by hand in the VM, 3 times each, deterministic):**
   - `PARALLEL_STALL=2`: `parallel: FAIL no line for 10 s, waiting for 'orbis: round 2 blocked'
-    on fd 5` z migawką, kod 1 po 10–11 s;
-  - `PARALLEL_NATIVE_IGNORE_EOF=1`: `native: ignoring EOF`, potem `parallel: FAIL no line for
-    10 s, waiting for native to close its output after EOF on its input` z migawką
-    (`parallel_native` w `nanslp`), kod 1 po 11 s;
-  - po każdej awarii brak procesów `parallel_` i katalogu `/tmp/parallel.*`, `sce_dynlib`
+    on fd 5` with a snapshot, exit code 1 after 10–11 s;
+  - `PARALLEL_NATIVE_IGNORE_EOF=1`: `native: ignoring EOF`, then `parallel: FAIL no line for
+    10 s, waiting for native to close its output after EOF on its input` with a snapshot
+    (`parallel_native` in `nanslp`), exit code 1 after 11 s;
+  - after each failure no `parallel_` processes and no `/tmp/parallel.*` directory, `sce_dynlib`
     InUse 0;
-  - zwykły przebieg w tej samej sesji: kod 0.
-- **Pełny `tools/check.sh`:** PASS w 308 s, `run.py` 63/63 (w tym `S07 pages`).
+  - a normal run in the same session: exit code 0.
+- **Full `tools/check.sh`:** PASS in 308 s, `run.py` 63/63 (including `S07 pages`).
 - **`unittest -W error`:** OK. **`contracts.py check`:** ok.

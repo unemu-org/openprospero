@@ -1,132 +1,132 @@
-# Utwardzenie: sce_dynlib (prototyp S04, op-s98.7)
+# Hardening: sce_dynlib (prototype S04, op-s98.7)
 
-Review linia po linii kodu z `main` @ `7c24715`. Data: 2026-10-18. Gałąź `harden/dynlib`. Bead
-`op-s98.7` (odkryty z `op-s98.1`). To tylko część utwardzająca: funkcje M2 są wypisane w punkcie 3
-jako luki, nie poprawki.
+Line-by-line review of the code from `main` @ `7c24715`. Date: 2026-10-18. Branch `harden/dynlib`. Bead
+`op-s98.7` (discovered from `op-s98.1`). This is only the hardening part: the M2 functions are listed in point 3
+as gaps, not fixes.
 
-Zakres:
+Scope:
 
 - `kernel/sys/compat/sce/sce_dynlib.c`, `sce_dynlib.h`, `sce_dynlib_sys.c`;
-- handlery 591, 592, 594, 595, 596, 599, 608, 649, 659 (i 598, który siedzi w tym samym pliku);
-- miejsca, w których inny kod bierze blokadę tablicy: `imgact_sce.c` (exec) i `sce_dbg.c`
+- handlers 591, 592, 594, 595, 596, 599, 608, 649, 659 (and 598, which sits in the same file);
+- places where other code takes the table lock: `imgact_sce.c` (exec) and `sce_dbg.c`
   (`kern.sce.dynlib_maps`).
 
-Obraz Sony traktuję jako wrogie wejście: każdy offset i rozmiar z nagłówków, z `PT_DYNAMIC` i z
-`PT_SCE_DYNLIBDATA` musi być sprawdzony, zanim kernel go użyje.
+I treat the Sony image as hostile input: every offset and size from the headers, from `PT_DYNAMIC` and from
+`PT_SCE_DYNLIBDATA` must be checked before the kernel uses it.
 
-## Wynik w skrócie
+## Summary
 
-- **26 znalezisk:** 10 bug, 3 ABI risk, 1 FreeBSD-style (kolejność blokad), 1 dead code,
-  1 diagnostyka, 7 won't fix, 3 przejrzane bez uwag.
-- **16 poprawionych, 7 won't fix** z uzasadnieniem, 3 bez zmian.
-- **VM:** `tests/orbis/run.py` daje **56/56** (MEASURED, QEMU TCG): 39 dotychczasowych i 17 nowych.
-  W `dynlib_test` jest 10 nowych sprawdzeń (bity 15 i 22–30).
-- **Luki M2** (punkt 3): ładowanie libkernel przy exec, DT_NEEDED obiektów z exec w 599, polityka
-  nierozwiązanych importów (op-s98.6), format PS5 (S12), mapowanie plików COW, prawdziwy unload.
+- **26 findings:** 10 bug, 3 ABI risk, 1 FreeBSD-style (lock order), 1 dead code,
+  1 diagnostics, 7 won't fix, 3 reviewed without comments.
+- **16 fixed, 7 won't fix** with a justification, 3 unchanged.
+- **VM:** `tests/orbis/run.py` gives **56/56** (MEASURED, QEMU TCG): 39 existing and 17 new.
+  `dynlib_test` has 10 new checks (bits 15 and 22–30).
+- **M2 gaps** (point 3): loading libkernel at exec, DT_NEEDED of exec objects in 599, the policy for
+  unresolved imports (op-s98.6), PS5 format (S12), COW file mapping, real unload.
 
-## 1. Znaleziska
+## 1. Findings
 
-Numery linii z `main` @ `7c24715`. Pliki względem `kernel/sys/compat/sce/`.
+Line numbers from `main` @ `7c24715`. Files relative to `kernel/sys/compat/sce/`.
 
-| # | Plik:linia | Ciężar | Znalezisko | Poprawka |
+| # | File:line | Weight | Finding | Fix |
 |---|---|---|---|---|
-| D1 | `sce_dynlib.c:424–432` | bug | `p_offset + p_filesz > va_size` zawija się przez 2^64: offset bliski 2^64 przechodzi test. Nagłówki spoza `PT_LOAD`/`PT_SCE_RELRO` (`PT_DYNAMIC`, `PT_SCE_DYNLIBDATA`) nie były sprawdzane wcale, chronił je tylko `vn_rdwr` | **poprawione**: każdy nagłówek, `p_offset ≤ va_size` i `p_filesz ≤ va_size − p_offset`. Test: `bad/offwrap` (`p_offset = 2^64 − 0x4000`) → `ENOEXEC` |
-| D2 | `sce_dynlib.c:433–437` | ABI risk | Reguła 16 KiB z S07 nie była egzekwowana: `rounddown2` po cichu poszerzał segment do strony. Konsola odrzuca takie obrazy (READ: każdy z 413 modułów ma `vaddr` i offset na stronie 16 KiB; ASSUMED z komunikatu loadera „not page aligned”) | **poprawione**: `PT_LOAD`/`PT_SCE_RELRO` z `p_vaddr` albo `p_offset` poza stroną 16 KiB → `ENOEXEC`. Testy: `bad/misaligned` (exec, 0x405000) i `dynlib/bad/misaligned.prx` (594) |
-| D3 | `sce_dynlib.c:424–438` | bug | Nakładające się segmenty były przyjmowane: późniejsze kopiowanie nadpisywało wcześniejsze, a pętla ochrony dawała stronie ochronę ostatniego segmentu (np. tekst i dane na jednej stronie) | **poprawione**: zakresy zaokrąglone do 16 KiB muszą być rozłączne. Test: `bad/overlap` |
-| D4 | `sce_dynlib.c:510–526` | bug | `PT_TLS`: drugi nagłówek nadpisywał pierwszy i brał drugi indeks; `p_align`, które nie jest potęgą 2, dawało w `roundup2` śmieciowy `tls_offset` (libkernel liczy to samo i kładzie blok pod `tp − offset`); `filesz > memsz` i obraz init poza obrazem nie były sprawdzane (libkernel kopiuje z `tls_init_addr`) | **poprawione**: jeden `PT_TLS`; `filesz ≤ memsz`; wyrównanie potęgą 2, najwyżej 16 KiB; blok najwyżej 1 GiB (pola 608 są u32; limity ASSUMED); obraz init w obrazie. Testy: `bad/tlsalign` (0x18), `bad/tls2` |
-| D5 | `sce_dynlib.c:511` | bug | Indeks TLS był brany przy parsowaniu, także przez obraz, którego ładowanie potem padało: dziury w numeracji DTV | **poprawione**: indeks dostaje dopiero obiekt wstawiony do tablicy. Test: brak bezpośredniego (numer widać tylko w 608 udanego obiektu); pośrednio sprawdzenia TLS `dynlib_test` (2–4, 20) |
-| D6 | `sce_dynlib.c:527–535` | ABI risk | `PT_SCE_PROCPARAM`/`MODULEPARAM` i `PT_GNU_EH_FRAME` poza obrazem: 598, 649 i 608 oddawały libkernel adresy spoza obiektu | **poprawione**: zakres musi leżeć w obrazie (`sce_in_span`), inaczej `ENOEXEC`. Test: brak osobnego obrazu; ta sama funkcja co w D4 |
-| D7 | `sce_dynlib.c:398–402` | ABI risk | 594 nie sprawdzał `EI_DATA` (exec robił to w `imgact_sce`) | **poprawione**: tylko `ELFDATA2LSB` |
-| D8 | `sce_dynlib.c:761–762` | bug | Cel relokacji sprawdzany względem `[0, size)`, a `r_offset` to vaddr obrazu: dla executable spoza vaddr 0 `proc_writemem()` mógł pisać poniżej obrazu, a prawdziwe cele były odrzucane. W każdym obiekcie relokacja mogła łatać tekst (`proc_writemem` omija ochronę) | **poprawione**: 8 zapisywanych bajtów musi leżeć w jednym zapisywalnym `PT_LOAD` albo `PT_SCE_RELRO` tego obiektu; inaczej `ENOEXEC` i linia w logu. Test: `dynlib/bad/textreloc.prx` (pierwszy wpis RELA → 0x100, tekst) → `ENOEXEC`, w `dmesg` „relocation at 0x100 outside its writable segments” |
-| D9 | `sce_dynlib_sys.c:160–190` | bug | 594, który padł po załadowaniu (brak modułu z DT_NEEDED, odrzucona relokacja), zostawiał obiekty w tablicy: następny 594 tej ścieżki oddawał handle niezrelokowanego modułu (skok w niezwiązany PLT), a każdy kolejny 594 padał na nim w `relocate_pending` | **poprawione**: `sce_dynlib_unload_after()` zdejmuje, odmapowuje i zwalnia wszystko, co to wywołanie załadowało. Test: po `textreloc.prx` 592 pokazuje tyle samo obiektów co przed, a późniejsze 594 działają |
-| D10 | `sce_dynlib_sys.c:192–211` | bug | 595 schodził tylko do `refs = 1` i logował „unsupported”: moduł miał na zawsze ważny handle z `ref_count 1`, więc nieaktualny handle działał dalej po `fini` w libkernel | **poprawione**: ostatnie 595 wycofuje obiekt. Handle nie wracają (tylko rosną); 591/592/595/608/649 i wyszukiwanie po ścieżce i nazwie modułu go nie widzą; kolejny 594 tego pliku ładuje świeżą kopię z nowym handle. Mapowanie zostaje (M2), więc kod związany ze starą kopią działa. Testy: `dynlib_test` 29 i 30 |
-| D11 | `sce_dynlib_sys.c:48–65` | bug | `sce_dynlib_load_path` otwierał wszystko i kopiował jako kod wykonywalny: moduł z systemu plików zamontowanego `noexec` stawał się kodem (`mmap` z `PROT_EXEC` takiego pliku odmawia), urządzenie było czytane jak plik | **poprawione**: jak exec (`exec_check_permissions`), zwykły plik na montażu bez `MNT_NOEXEC`, inaczej `EACCES`. Bit wykonania nie jest wymagany (jak `dlopen` rtld). Testy: tmpfs `noexec`, `/dev/zero`, katalog → `EACCES` |
-| D12 | `sce_dynlib_sys.c:55–57` | bug | Otwarcie urządzenia (tty) mogło blokować z zablokowaną tablicą, a przez D14 także fork i exit całego systemu. FIFO nie blokuje: `fifo_open` odrzuca otwarcie z kernela bez pliku (`EINVAL`, READ i MEASURED) | **poprawione**: `FNONBLOCK` i D11. Test: FIFO kończy się od razu błędem |
-| D13 | `imgact_sce.c:94–102` | FreeBSD-style | Exec brał sx tablicy przy zablokowanym vnode obrazu, a 594/599 otwierają moduły (blokady vnode) pod sx: odwrotne kolejności. Zakleszczenia nie ma (tablica exec jest nowa, proces jednowątkowy), ale WITNESS by to zgłosił | **poprawione**: exec bierze sx przed ponownym zablokowaniem vnode. Kernel nie ma WITNESS, więc sprawdzone czytaniem; exec obrazów Sony w `run.py` działa |
-| D14 | `sce_dbg.c:85` | bug | `kern.sce.dynlib_maps` spał na sx tablicy z trzymanym `allproc_lock`: 594 czytający wolny plik wstrzymywał każdy fork i exit za czytelnikiem | **poprawione**: `sx_try_slock`; proces w trakcie ładowania jest pomijany. Test: sprawdzenie „dynlib_maps while Sony processes come and go” przechodzi |
-| D15 | `sce_dynlib.c:259–266` | dead code | `sce_libref` dostawał `is_module`, a obie gałęzie wyrażenia na `version` były takie same (ADR-010) | **poprawione**: argument usunięty |
-| D16 | `imgact_sce.c:103–110` | diagnostyka | Odrzucony obraz nie mówił dlaczego (proces dostawał tylko `Abort trap`) | **poprawione**: `imgact_sce: the image cannot be loaded (error N)` na terminalu; używają tego testy |
-| W1 | `sce_dynlib.c:474–482` | won't fix | Segmenty są kopiowane `vn_rdwr(UIO_USERSPACE)` do pamięci procesu przy zablokowanym vnode i sx. Gdyby inny wątek podmienił rezerwację na mapowanie tego samego pliku, page fault w kopiowaniu sięgnąłby po zablokowany vnode | **won't fix**: mapowanie plików COW (M2) usuwa tę ścieżkę kopiowania; dotyczy tylko własnego procesu (ASSUMED rzadkie) |
-| W2 | `sce_dynlib.c:288–289`, `734`, `787` | won't fix | `DT_INIT`/`DT_FINI` i `st_value` nie są ograniczane do obrazu | **won't fix**: to tylko adresy przestrzeni użytkownika, które oddajemy libkernel albo zapisujemy w GOT procesu; obraz szkodzi wyłącznie sobie |
-| W3 | `sce_dynlib.c:300–307` | won't fix | Tablice w DYNLIBDATA pod niewyrównanym offsetem są czytane jako `Elf64_Sym`/`Elf64_Rela` | **won't fix**: amd64 czyta niewyrównane słowa, kernel jest budowany bez SSE; odrzucenie mogłoby złamać prawdziwe obrazy (wyrównania Sony nie sprawdzałem) |
-| W4 | `sce_dynlib_sys.c:112–117` | won't fix | Nazwa modułu z DT_NEEDED z „/” albo „..” wychodzi poza katalogi wyszukiwania | **won't fix**: proces może i tak podać 594 dowolną ścieżkę; D11 dotyczy pliku końcowego |
-| W5 | `sce_dynlib_sys.c:185–186` | won't fix | Gdy `copyout` handle po udanym 594 zawodzi, referencja zostaje | **won't fix**: błąd wołającego, skutek tylko w jego procesie |
-| W6 | `sce_dbg.c:46–51` | won't fix | `sce:::dynlib-map` odpala też dla obiektów, które D9 potem wycofuje (nie ma sondy unmap) | **won't fix**: narzędzie S20; sonda unmap przyjdzie z prawdziwym unloadem (M2) |
-| W7 | `sce_dynlib.h:13–35` | won't fix | Stałe `DT_SCE_*`, których kod nie używa (np. `HASH`, `FINGERPRINT`) | **won't fix**: dokumentują format w jednym miejscu; ADR-010 dotyczy ścieżek kodu |
-| W8 | `sce_dynlib_sys.c:283–326` | przejrzane | 608: wyciek stosu albo sterty przy `copyout` 0x1a8 bajtów? | bez uwag: bufor z `M_ZERO`, struktura bez dziur (asercje rozmiaru i offsetów w `.h`), `name` przez `strlcpy` do wyzerowanego bufora |
-| W9 | `sce_dynlib_sys.c:242–266` | przejrzane | 592/659: `copyout` pod współdzielonym sx | bez uwag: sx pozwala spać, ścieżka page fault nie bierze `sp->lock` |
-| W10 | `sce_dynlib.c:789–790` | przejrzane | `R_X86_64_DTPMOD64` do obiektu bez TLS zapisuje 0 | bez uwag (ASSUMED): libkernel nie sięga do DTV dla takiego modułu |
+| D1 | `sce_dynlib.c:424–432` | bug | `p_offset + p_filesz > va_size` wraps around 2^64: an offset close to 2^64 passes the test. Headers outside `PT_LOAD`/`PT_SCE_RELRO` (`PT_DYNAMIC`, `PT_SCE_DYNLIBDATA`) were not checked at all; only `vn_rdwr` protected them | **fixed**: every header, `p_offset ≤ va_size` and `p_filesz ≤ va_size − p_offset`. Test: `bad/offwrap` (`p_offset = 2^64 − 0x4000`) → `ENOEXEC` |
+| D2 | `sce_dynlib.c:433–437` | ABI risk | The 16 KiB rule from S07 was not enforced: `rounddown2` silently widened the segment to the page. The console rejects such images (READ: each of the 413 modules has `vaddr` and offset on a 16 KiB page; ASSUMED from the loader message "not page aligned") | **fixed**: `PT_LOAD`/`PT_SCE_RELRO` with `p_vaddr` or `p_offset` outside a 16 KiB page → `ENOEXEC`. Tests: `bad/misaligned` (exec, 0x405000) and `dynlib/bad/misaligned.prx` (594) |
+| D3 | `sce_dynlib.c:424–438` | bug | Overlapping segments were accepted: a later copy overwrote an earlier one, and the protection loop gave the page the protection of the last segment (e.g. text and data on one page) | **fixed**: ranges rounded to 16 KiB must be disjoint. Test: `bad/overlap` |
+| D4 | `sce_dynlib.c:510–526` | bug | `PT_TLS`: a second header overwrote the first and took the second index; a `p_align` that is not a power of 2 gave a garbage `tls_offset` in `roundup2` (libkernel computes the same and puts the block at `tp − offset`); `filesz > memsz` and an init image outside the image were not checked (libkernel copies from `tls_init_addr`) | **fixed**: one `PT_TLS`; `filesz ≤ memsz`; alignment a power of 2, at most 16 KiB; block at most 1 GiB (the 608 fields are u32; limits ASSUMED); init image inside the image. Tests: `bad/tlsalign` (0x18), `bad/tls2` |
+| D5 | `sce_dynlib.c:511` | bug | The TLS index was taken at parse time, also for an image whose load later failed: gaps in the DTV numbering | **fixed**: the index is given only to the object inserted into the table. Test: no direct one (the number is visible only in 608 of a successful object); indirectly the TLS checks of `dynlib_test` (2–4, 20) |
+| D6 | `sce_dynlib.c:527–535` | ABI risk | `PT_SCE_PROCPARAM`/`MODULEPARAM` and `PT_GNU_EH_FRAME` outside the image: 598, 649 and 608 gave libkernel addresses outside the object | **fixed**: the range must lie inside the image (`sce_in_span`), otherwise `ENOEXEC`. Test: no separate image; the same function as in D4 |
+| D7 | `sce_dynlib.c:398–402` | ABI risk | 594 did not check `EI_DATA` (exec did it in `imgact_sce`) | **fixed**: only `ELFDATA2LSB` |
+| D8 | `sce_dynlib.c:761–762` | bug | Relocation targets were checked against `[0, size)`, but `r_offset` is the image vaddr: for an executable outside vaddr 0, `proc_writemem()` could write below the image, and real targets were rejected. In any object a relocation could patch the text (`proc_writemem` bypasses protection) | **fixed**: the 8 bytes written must lie in one writable `PT_LOAD` or `PT_SCE_RELRO` of that object; otherwise `ENOEXEC` and a log line. Test: `dynlib/bad/textreloc.prx` (first RELA entry → 0x100, text) → `ENOEXEC`, in `dmesg` "relocation at 0x100 outside its writable segments" |
+| D9 | `sce_dynlib_sys.c:160–190` | bug | 594 that failed after loading (missing module from DT_NEEDED, rejected relocation) left objects in the table: the next 594 on this path returned the handle of an unrelocated module (a jump into an unbound PLT), and every further 594 failed on it in `relocate_pending` | **fixed**: `sce_dynlib_unload_after()` removes, unmaps and frees everything that this call loaded. Test: after `textreloc.prx`, 592 shows the same number of objects as before, and later 594 work |
+| D10 | `sce_dynlib_sys.c:192–211` | bug | 595 only went down to `refs = 1` and logged "unsupported": the module kept a handle valid forever with `ref_count 1`, so a stale handle kept working after `fini` in libkernel | **fixed**: the last 595 retires the object. Handles are not reused (they only grow); 591/592/595/608/649 and search by path and module name do not see it; the next 594 of this file loads a fresh copy with a new handle. The mapping stays (M2), so code bound to the old copy still works. Tests: `dynlib_test` 29 and 30 |
+| D11 | `sce_dynlib_sys.c:48–65` | bug | `sce_dynlib_load_path` opened everything and copied it as executable code: a module from a filesystem mounted `noexec` became code (`mmap` with `PROT_EXEC` of such a file is refused), and a device was read like a file | **fixed**: as exec (`exec_check_permissions`), a regular file on a mount without `MNT_NOEXEC`, otherwise `EACCES`. The execute bit is not required (as `dlopen` rtld). Tests: tmpfs `noexec`, `/dev/zero`, a directory → `EACCES` |
+| D12 | `sce_dynlib_sys.c:55–57` | bug | Opening a device (tty) could block while the table was locked, and through D14 also fork and exit of the whole system. A FIFO does not block: `fifo_open` rejects an open without a file from the kernel (`EINVAL`, READ and MEASURED) | **fixed**: `FNONBLOCK` and D11. Test: a FIFO fails at once |
+| D13 | `imgact_sce.c:94–102` | FreeBSD-style | Exec took the table sx while the image vnode was locked, and 594/599 open modules (vnode locks) under sx: opposite orders. There is no deadlock (the exec table is new, the process is single-threaded), but WITNESS would report it | **fixed**: exec takes sx before relocking the vnode. The kernel has no WITNESS, so checked by reading; exec of Sony images in `run.py` works |
+| D14 | `sce_dbg.c:85` | bug | `kern.sce.dynlib_maps` slept on the table sx while holding `allproc_lock`: a 594 reading a slow file stopped every fork and exit behind the reader | **fixed**: `sx_try_slock`; a process still loading is skipped. Test: the check "dynlib_maps while Sony processes come and go" passes |
+| D15 | `sce_dynlib.c:259–266` | dead code | `sce_libref` received `is_module`, and both branches of the expression for `version` were the same (ADR-010) | **fixed**: argument removed |
+| D16 | `imgact_sce.c:103–110` | diagnostics | A rejected image did not say why (the process got only `Abort trap`) | **fixed**: `imgact_sce: the image cannot be loaded (error N)` on the terminal; the tests use it |
+| W1 | `sce_dynlib.c:474–482` | won't fix | Segments are copied with `vn_rdwr(UIO_USERSPACE)` into the process memory while the vnode and sx are locked. If another thread replaced the reservation with a mapping of the same file, a page fault in the copy would reach the locked vnode | **won't fix**: COW file mapping (M2) removes this copy path; it concerns only the process's own (ASSUMED rare) |
+| W2 | `sce_dynlib.c:288–289`, `734`, `787` | won't fix | `DT_INIT`/`DT_FINI` and `st_value` are not bounded to the image | **won't fix**: these are only user-space addresses that we give to libkernel or write into the process GOT; the image harms only itself |
+| W3 | `sce_dynlib.c:300–307` | won't fix | Tables in DYNLIBDATA at an unaligned offset are read as `Elf64_Sym`/`Elf64_Rela` | **won't fix**: amd64 reads unaligned words, and the kernel is built without SSE; rejecting could break real images (I did not check Sony's alignment) |
+| W4 | `sce_dynlib_sys.c:112–117` | won't fix | A module name from DT_NEEDED containing "/" or ".." leaves the search directories | **won't fix**: a process can pass any path to 594 anyway; D11 concerns the final file |
+| W5 | `sce_dynlib_sys.c:185–186` | won't fix | When `copyout` of the handle after a successful 594 fails, the reference stays | **won't fix**: the caller's error, the effect is only in its process |
+| W6 | `sce_dbg.c:46–51` | won't fix | `sce:::dynlib-map` also fires for objects that D9 later retires (there is no unmap probe) | **won't fix**: the S20 tool; the unmap probe comes with real unload (M2) |
+| W7 | `sce_dynlib.h:13–35` | won't fix | `DT_SCE_*` constants that the code does not use (e.g. `HASH`, `FINGERPRINT`) | **won't fix**: they document the format in one place; ADR-010 concerns code paths |
+| W8 | `sce_dynlib_sys.c:283–326` | reviewed | 608: stack or heap leak at `copyout` of 0x1a8 bytes? | no comments: buffer with `M_ZERO`, structure without holes (size and offset assertions in `.h`), `name` by `strlcpy` into a zeroed buffer |
+| W9 | `sce_dynlib_sys.c:242–266` | reviewed | 592/659: `copyout` under shared sx | no comments: sx allows sleeping, the page fault path does not take `sp->lock` |
+| W10 | `sce_dynlib.c:789–790` | reviewed | `R_X86_64_DTPMOD64` to an object without TLS writes 0 | no comments (ASSUMED): libkernel does not reach the DTV for such a module |
 
-Kolejność blokad po poprawkach (READ): `sx` tablicy → vnode → mapa vm (`vm_map_*`,
-`proc_writemem`); `PROC_LOCK` tylko bez sx (`sce_proc_get`, `sce_proc_hold`); `allproc_lock` → próba
-`sx` bez spania (`sce_dbg.c`). Ścieżki w odwrotnej kolejności nie ma.
+Lock order after the fixes (READ): table `sx` → vnode → vm map (`vm_map_*`,
+`proc_writemem`); `PROC_LOCK` only without sx (`sce_proc_get`, `sce_proc_hold`); `allproc_lock` → try of
+`sx` without sleeping (`sce_dbg.c`). There is no path in the reverse order.
 
-### Druga runda (niezależny review, 2026-10-18)
+### Second round (independent review, 2026-10-18)
 
-Numery linii z `harden/dynlib` @ `6237df5`. Poprawki w commicie `6c80d7c`. Testy dla S1–S7 są w
-`op-s98.8` (filtr bezpieczeństwa zatrzymywał pracę nad nimi); pełne `tests/orbis/run.py` po poprawkach:
-56/56 (MEASURED), czyli poprawki nie psują niczego, co już było sprawdzane.
+Line numbers from `harden/dynlib` @ `6237df5`. Fixes in commit `6c80d7c`. Tests for S1–S7 are in
+`op-s98.8` (a safety filter stopped work on them); the full `tests/orbis/run.py` after the fixes:
+56/56 (MEASURED), so the fixes do not break anything that was already checked.
 
-| # | Plik:linia | Ciężar | Znalezisko | Poprawka |
+| # | File:line | Weight | Finding | Fix |
 |---|---|---|---|---|
-| S1 | `sce_dynlib.c:437` | bug | `PT_LOAD`/`PT_SCE_RELRO` z `p_memsz == 0` pomijał wszystkie sprawdzenia, a pętla wypełniania czytała `p_filesz` bajtów pod `base + p_vaddr`: zapis pod dowolny adres użytkownika | **poprawione** (bez testu): `p_filesz > p_memsz` → `ENOEXEC` przed pominięciem pustego segmentu; każdy odczyt ograniczony do `[lo, hi)` |
-| S2 | `sce_dynlib_sys.c:194`, `sce_dynlib.c:969` | bug | Nieudane 594 mogło zostawić wiszące wpisy GOT: `relocate_pending` przechodził całą listę, więc starszy, niezrelokowany obiekt (po nieudanym 599) wiązał się z obiektami, które rollback potem zwalniał | **poprawione** (bez testu): flaga `pending`; wywołanie relokuje tylko własne obiekty i wiąże tylko z własnymi albo zrelokowanymi; `sce_dynlib_settle()` na końcu 594 i 599; nieudane 599 zostawia obiekty, a 594 ich ścieżki zwraca `ENOEXEC` |
-| S3 | `sce_dynlib.c:969` | ABI risk | Wycofany obiekt, który nigdy się nie związał, psuł każde następne 594 (`ENOENT`) | **poprawione** (bez testu): `relocate_pending` pomija `unloaded` |
-| S4 | `sce_dynlib.c:722–737` | ABI risk | Wyszukiwanie symbolu liniowe na relokację, pod wyłącznym `sx`: kwadratowy koszt dla wrogiego obrazu | **poprawione** (bez testu): limity 128 Ki symboli, 1 Mi RELA, 8192 JMPREL (×4 maksimum z 413 modułów 11.00, READ), `maybe_yield()` co 1024 relokacje; hash `DT_SCE_HASH` w M2 |
-| S5 | `sce_dynlib_sys.c:59` | bug | `vn_open` uruchamiał `VOP_OPEN` urządzenia przed sprawdzeniem `VREG`/`MNT_NOEXEC` | **poprawione** (bez testu): `namei(LOCKLEAF \| LOCKSHARED)`, sprawdzenie, potem `vn_open_vnode(FREAD)`; kontrakt `vn_open_vnode` sprawdzony w `vfs_vnops.c` (READ) |
-| S6 | `sce_dynlib.c:491–495` | ABI risk | Rezerwacja obrazu nie była liczona do `RLIMIT_VMEM`/racct (swap reserve liczy `vm_map_insert`, READ) | **poprawione** (bez testu): `kern_mmap_racct_check()` przed rezerwacją, jak w `vm_mmap_object()` |
-| S7 | `sce_dynlib_sys.c` (W4) | bug | Nazwa `DT_SCE_NEEDED_MODULE` z „/” albo „..” wychodziła poza katalogi wyszukiwania | **poprawione** (bez testu): `ENOENT` i wpis w logu; W4 nie jest już „won't fix” |
-| S8 | `tests/orbis/dynlib/main.c:292` | test gap | Check 26 przyjmował dowolny errno | otwarte w `op-s98.8` |
-| S9 | `tests/orbis/dynlib/main.c:288` | test gap | Check 24 nie odróżniał powodu `ENOEXEC` | częściowo: każdy `ENOEXEC` loguje teraz powód (`sce_dynlib_refused`); asercja w `op-s98.8` |
-| S10 | `tests/orbis/run.py:207–211` | test gap | Test D14 nie mógł wykryć błędu (nic nie trzymało `sp->lock`) | otwarte w `op-s98.8` |
-| S11 | `sce_dynlib.c` (moduł z `lo != 0`) | bug | Wyciek `obj` (`goto out` zamiast `out_free`) | **poprawione** (bez testu) |
+| S1 | `sce_dynlib.c:437` | bug | `PT_LOAD`/`PT_SCE_RELRO` with `p_memsz == 0` skipped all checks, and the fill loop read `p_filesz` bytes under `base + p_vaddr`: a write to any user address | **fixed** (no test): `p_filesz > p_memsz` → `ENOEXEC` before skipping the empty segment; every read bounded to `[lo, hi)` |
+| S2 | `sce_dynlib_sys.c:194`, `sce_dynlib.c:969` | bug | A failed 594 could leave dangling GOT entries: `relocate_pending` walked the whole list, so an older, unrelocated object (after a failed 599) bound to objects that the rollback later freed | **fixed** (no test): a `pending` flag; a call relocates only its own objects and binds only to its own or already relocated ones; `sce_dynlib_settle()` at the end of 594 and 599; a failed 599 leaves the objects, and 594 returns `ENOEXEC` on their path |
+| S3 | `sce_dynlib.c:969` | ABI risk | A retired object that was never bound broke every later 594 (`ENOENT`) | **fixed** (no test): `relocate_pending` skips `unloaded` |
+| S4 | `sce_dynlib.c:722–737` | ABI risk | Linear symbol lookup per relocation, under exclusive `sx`: quadratic cost for a hostile image | **fixed** (no test): limits of 128 Ki symbols, 1 Mi RELA, 8192 JMPREL (×4 the maximum of the 413 modules of 11.00, READ), `maybe_yield()` every 1024 relocations; hash `DT_SCE_HASH` in M2 |
+| S5 | `sce_dynlib_sys.c:59` | bug | `vn_open` ran the device's `VOP_OPEN` before checking `VREG`/`MNT_NOEXEC` | **fixed** (no test): `namei(LOCKLEAF \| LOCKSHARED)`, the check, then `vn_open_vnode(FREAD)`; the contract of `vn_open_vnode` checked in `vfs_vnops.c` (READ) |
+| S6 | `sce_dynlib.c:491–495` | ABI risk | The image reservation was not counted towards `RLIMIT_VMEM`/racct (swap reserve is counted by `vm_map_insert`, READ) | **fixed** (no test): `kern_mmap_racct_check()` before the reservation, as in `vm_mmap_object()` |
+| S7 | `sce_dynlib_sys.c` (W4) | bug | A `DT_SCE_NEEDED_MODULE` name with "/" or ".." left the search directories | **fixed** (no test): `ENOENT` and a log entry; W4 is no longer "won't fix" |
+| S8 | `tests/orbis/dynlib/main.c:292` | test gap | Check 26 accepted any errno | open in `op-s98.8` |
+| S9 | `tests/orbis/dynlib/main.c:288` | test gap | Check 24 did not distinguish the reason for `ENOEXEC` | partly: every `ENOEXEC` now logs its reason (`sce_dynlib_refused`); assertion in `op-s98.8` |
+| S10 | `tests/orbis/run.py:207–211` | test gap | The D14 test could not detect the bug (nothing held `sp->lock`) | open in `op-s98.8` |
+| S11 | `sce_dynlib.c` (module with `lo != 0`) | bug | Leak of `obj` (`goto out` instead of `out_free`) | **fixed** (no test) |
 
-## 2. Testy (MEASURED)
+## 2. Tests (MEASURED)
 
-`tests/orbis/run.py` (QEMU TCG, kernel z gałęzi po ostatnim commicie): **56/56**.
+`tests/orbis/run.py` (QEMU TCG, kernel from the branch after the last commit): **56/56**.
 
-Nowe w `build.py` (`build_hostile`): obrazy zrobione z naszych własnych przez łatanie nagłówków,
-bez bajtów Sony. Z `syscalls`: `bad/misaligned`, `bad/overlap`, `bad/offwrap`. Z `dynlib_test`:
-`bad/tlsalign`, `bad/tls2`. Z `testmod.prx`: `dynlib/bad/textreloc.prx`, `dynlib/bad/misaligned.prx`,
+New in `build.py` (`build_hostile`): images made from our own by patching headers,
+without any Sony bytes. From `syscalls`: `bad/misaligned`, `bad/overlap`, `bad/offwrap`. From `dynlib_test`:
+`bad/tlsalign`, `bad/tls2`. From `testmod.prx`: `dynlib/bad/textreloc.prx`, `dynlib/bad/misaligned.prx`,
 `dynlib/bad/strtab.prx`.
 
-Nowe w `run.py` (17):
+New in `run.py` (17):
 
-1. pięć wrogich executable odrzuconych z `ENOEXEC` (jedno sprawdzenie na obraz);
-2. odrzucone executable zwalniają tablicę (`vmstat -m`, `sce_dynlib` bez zmian);
-3. odrzucona relokacja tekstu jest w logu;
-4. dziesięć sprawdzeń `dynlib_test` osobno: tekst-relokacja `ENOEXEC`; nic nie zostaje po
-   nieudanym 594; moduł niewyrównany i strtab poza DYNLIBDATA `ENOEXEC`; FIFO od razu błąd;
-   urządzenie, `noexec` i katalog `EACCES`; ostatnie 595 wycofuje handle; ponowny 594 daje nową
-   kopię, a stare wiązanie działa.
+1. five hostile executables rejected with `ENOEXEC` (one check per image);
+2. rejected executables free the table (`vmstat -m`, `sce_dynlib` unchanged);
+3. a rejected text relocation is in the log;
+4. ten `dynlib_test` checks separately: text relocation `ENOEXEC`; nothing is left after a
+   failed 594; unaligned module and strtab outside DYNLIBDATA `ENOEXEC`; FIFO fails at once;
+   device, `noexec` and directory `EACCES`; the last 595 retires the handle; a repeated 594 gives a new
+   copy, and the old binding works.
 
-`run.py` montuje przed `dynlib_test` tmpfs z `noexec` w `/tmp/nx` i robi FIFO `/tmp/fifo.prx`.
+Before `dynlib_test`, `run.py` mounts a tmpfs with `noexec` at `/tmp/nx` and makes the FIFO `/tmp/fifo.prx`.
 
-Na `main` sprawdzenia D2, D4, D8, D10 i D11 nie przechodzą (READ z kodu: `misaligned` się ładuje,
-`textreloc.prx` łata tekst i 594 zwraca 0, ostatnie 595 zostawia `ref_count 1`, `noexec` się ładuje).
-Na `main` ich nie uruchamiałem.
+On `main` the checks D2, D4, D8, D10 and D11 do not pass (READ from the code: `misaligned` loads,
+`textreloc.prx` patches the text and 594 returns 0, the last 595 leaves `ref_count 1`, `noexec` loads).
+I did not run them on `main`.
 
-## 3. Luki M2 (nie poprawki)
+## 3. M2 gaps (not fixes)
 
-- **exec ładuje libkernel** (S05): dziś `AT_BASE` = 0 i libkernel nie jest w tablicy.
-- **599 a DT_NEEDED obiektów z exec**: 599 przetwarza tylko DT_NEEDED executable i tego, co z
-  niego wynika; obiekty, które exec załaduje sam (libkernel), M2 musi objąć tym samym przebiegiem.
-- **Polityka nierozwiązanych importów** (op-s98.6): dziś każdy nierozwiązany import kończy 594/599
+- **exec loads libkernel** (S05): today `AT_BASE` = 0 and libkernel is not in the table.
+- **599 and DT_NEEDED of exec objects**: 599 processes only the DT_NEEDED of the executable and what follows
+  from it; objects that exec loads itself (libkernel) M2 must cover in the same pass.
+- **Policy for unresolved imports** (op-s98.6): today every unresolved import ends 594/599 with
   `ENOENT`.
-- **Format PS5 7.00** (S12): osobna gałąź loadera.
-- **Mapowanie plików COW** zamiast kopiowania (usuwa też W1).
-- **Prawdziwy unload**: odmapowanie wycofanego obiektu, liczniki referencji zależności, sonda
-  unmap (W6). Dziś wycofane obiekty liczą się do `SCE_DYNLIB_MAX_OBJS` (256), więc proces, który
-  załaduje 256 modułów w ciągu życia, dostaje potem `ENOMEM`.
-- Wyszukiwanie przez `DT_SCE_HASH` (dziś liniowe) i ponowne `RELRO` read-only po późnym wiązaniu.
+- **PS5 7.00 format** (S12): a separate loader branch.
+- **COW file mapping** instead of copying (also removes W1).
+- **Real unload**: unmapping a retired object, reference counts of dependencies, unmap probe
+  (W6). Today retired objects count towards `SCE_DYNLIB_MAX_OBJS` (256), so a process that
+  loads 256 modules during its life gets `ENOMEM` afterwards.
+- Lookup through `DT_SCE_HASH` (today linear) and read-only `RELRO` again after late binding.
 
-## 4. Propozycje (do beadów, bez zmian w `docs/architecture/`)
+## 4. Proposals (for beads, no changes to `docs/architecture/`)
 
-1. Rozdział 04 może zapisać regułę 16 KiB dla segmentów modułów jako kontrakt loadera (dziś jest
-   tylko w S07) i to, że relokacje piszą wyłącznie do segmentów zapisywalnych i RELRO.
-2. Warto zmierzyć na konsoli (E-test S04): `EACCES` czy inny kod dla 594 z `noexec`, z urządzenia
-   i z katalogu, oraz co konsola robi z handle po ostatnim 595.
+1. Chapter 04 may write the 16 KiB rule for module segments as a loader contract (today it is
+   only in S07), and that relocations write only to writable and RELRO segments.
+2. It is worth measuring on the console (E-test S04): `EACCES` or another code for 594 with `noexec`, from a
+   device and from a directory, and what the console does with the handle after the last 595.
 
-## Kroki na Legionie
+## Steps on Legion
 
 `ACCEL=kvm python3 tests/orbis/run.py`.

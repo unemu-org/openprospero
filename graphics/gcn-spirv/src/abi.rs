@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! The host ABI: the one narrow interface between the recompiler and whoever runs its
-//! modules (chapter 09, "Shadery"; design: `docs/research/port-gcn-spirv-design.md`).
+//! modules (chapter 09, "Shaders"; design: `docs/research/port-gcn-spirv-design.md`).
 //!
 //! The recompiler never names a descriptor set, a binding, a push-constant offset, a
 //! builtin or an execution model. Everything that depends on how the module is run goes

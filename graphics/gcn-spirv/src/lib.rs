@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Mikołaj Mikołajczyk
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! GCN (GFX7) to SPIR-V for the OpenProspero GPU runtime (`opgpu`, chapter 09, "Shadery").
+//! GCN (GFX7) to SPIR-V for the OpenProspero GPU runtime (`opgpu`, chapter 09, "Shaders").
 //!
 //! One SPIR-V invocation runs one lane of a GCN wave. Scalar state is computed identically
 //! by every invocation of the wave, except masks written by vector instructions, which each
@@ -17,7 +17,7 @@
 //! `opgpu_gcn::interp` instruction by instruction; the differential test
 //! (`tests/differential.rs`) runs both on the interpreter's known-answer cases.
 //!
-//! Floating point follows chapter 09 ("Arytmetyka zmiennoprzecinkowa hosta"): the host
+//! Floating point follows chapter 09 ("Host floating-point arithmetic"): the host
 //! flushes f32 denormals and makes NaNs canonical whatever the module asks for, so the
 //! recompiler never relies on its float behaviour where it differs from GCN (`valu/fp.rs`).
 

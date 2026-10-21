@@ -1,41 +1,39 @@
-# Decyzje architektoniczne (ADR)
+# Architecture decisions (ADR)
 
-ADR-y zostały pierwotnie rozstrzygnięte w dokumencie [„OpenProspero — plan techniczny
-v3”](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6); od teraz zapisem decyzji są te pliki, a
-zmiana wymaga nowego ADR albo sekcji z poprawką i datą.
+The ADRs were originally settled in the document [“OpenProspero — technical plan v3”](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6); from now on these files are the record of decisions, and a change requires a new ADR or a section with an amendment and a date.
 
-| ADR | Tytuł | Status | Decyzja | Plik |
+| ADR | Title | Status | Decision | File |
 |---|---|---|---|---|
-| 000 | Pochodzenie binariów Sony | przyjęte 2026-10-18 | Moduły Sony tylko z dumpów z własnych konsol (PS4 11.00, PS5 7.00); nigdy w repozytorium | [ADR-000](ADR-000-pochodzenie-binariow-sony.md) |
-| 001 | FreeBSD 15 (stable/15) jako baza | przyjęte 2026-10-18 | Kernel śledzi stable/15 i jest rebase'owany na kolejne wydania 15.x | [ADR-001](ADR-001-freebsd-15-baza.md) |
-| 002 | Personality jako osobne `sysentvec` | przyjęte 2026-10-18 | Orbis i Prospero mają własne tablice syscalli; natywne ABI FreeBSD nietknięte | [ADR-002](ADR-002-personality-sysentvec.md) |
-| 003 | QEMU jako platforma developerska, bare metal jako ograniczenie | proponowane; doprecyzowanie przyjęte 2026-10-17 | Żaden komponent nie zależy od QEMU; na Macu własny build QEMU z jedną łatką | [ADR-003](ADR-003-qemu-bare-metal.md) |
-| 004 | Kontrakt dynlib | przyjęte (potwierdzone w S04) | Dynlib działa w kernelu, tak jak u Sony | [ADR-004](ADR-004-kontrakt-dynlib.md) |
-| 005 | Komponenty Sony z zewnątrz, własny kod z ewidencją | przyjęte 2026-10-18 | Brak bibliotek Sony w repozytorium; każdy kontrakt ma źródło wiedzy | [ADR-005](ADR-005-komponenty-sony-ewidencja.md) |
-| 006 | Kolejność personality | przyjęte (wariant A) | Orbis w M1–M3, Prospero od M4 | [ADR-006](ADR-006-kolejnosc-personality.md) |
-| 007 | Licencje | przyjęte | BSD dla kernela i własnych komponentów | [ADR-007](ADR-007-licencje-bsd.md) |
-| 008 | unemups4, oracles i sigprobe | przyjęte 2026-10-17 | Runtime GPU z kodu unemups4, przenoszony do `graphics/` na BSD z review każdego fragmentu | [ADR-008](ADR-008-unemups4-oracles-sigprobe.md) |
-| 009 | Źródła definicji i status kontraktów | przyjęte 2026-10-18 | Status `implemented` żyje w OpenProspero; fakty w OrbAtlas | [ADR-009](ADR-009-zrodla-status-kontraktow.md) |
-| 010 | Minimum ruchomych części | przyjęte | Każda ruchoma część wymaga uzasadnienia; własne procesy to tylko `opsupervisor` i `opgpu` | [ADR-010](ADR-010-minimum-ruchomych-czesci.md) |
-| 011 | Haki i łatki poza naszym kodem | przyjęte | Zmiany w FreeBSD poza `sys/compat` tylko jako nazwane haki z rejestru | [ADR-011](ADR-011-haki-i-latki.md) |
+| 000 | Origin of Sony binaries | accepted 2026-10-18 | Sony modules only from dumps of our own consoles (PS4 11.00, PS5 7.00); never in the repository | [ADR-000](ADR-000-sony-binary-provenance.md) |
+| 001 | FreeBSD 15 (stable/15) as base | accepted 2026-10-18 | The kernel tracks stable/15 and is rebased onto subsequent 15.x releases | [ADR-001](ADR-001-freebsd-15-base.md) |
+| 002 | Personality as a separate `sysentvec` | accepted 2026-10-18 | Orbis and Prospero have their own syscall tables; native FreeBSD ABI untouched | [ADR-002](ADR-002-personality-sysentvec.md) |
+| 003 | QEMU as development platform, bare metal as a constraint | proposed; clarification accepted 2026-10-17 | No component depends on QEMU; on macOS our own QEMU build with one patch | [ADR-003](ADR-003-qemu-bare-metal.md) |
+| 004 | Dynlib contract | accepted (confirmed in S04) | Dynlib runs in the kernel, as at Sony | [ADR-004](ADR-004-dynlib-contract.md) |
+| 005 | Sony components from outside, own code with a register | accepted 2026-10-18 | No Sony libraries in the repository; every contract has a source of knowledge | [ADR-005](ADR-005-sony-component-register.md) |
+| 006 | Personality order | accepted (variant A) | Orbis in M1–M3, Prospero from M4 | [ADR-006](ADR-006-personality-order.md) |
+| 007 | Licenses | accepted | BSD for the kernel and own components | [ADR-007](ADR-007-bsd-licenses.md) |
+| 008 | unemups4, oracles and sigprobe | accepted 2026-10-17 | GPU runtime from unemups4 code, ported into `graphics/` under BSD with review of each piece | [ADR-008](ADR-008-unemups4-oracles-sigprobe.md) |
+| 009 | Sources of definitions and contract status | accepted 2026-10-18 | Status `implemented` lives in OpenProspero; facts in OrbAtlas | [ADR-009](ADR-009-contract-sources-status.md) |
+| 010 | Minimum of moving parts | accepted | Every moving part requires a justification; own processes are only `opsupervisor` and `opgpu` | [ADR-010](ADR-010-minimum-moving-parts.md) |
+| 011 | Hooks and patches outside our code | accepted | Changes to FreeBSD outside `sys/compat` only as named hooks from the register | [ADR-011](ADR-011-hooks-and-patches.md) |
 
-## Decyzje bez osobnego ADR
+## Decisions without a separate ADR
 
-Tabela podsumowania z planu, według obszaru.
+Summary table from the plan, by area.
 
-| Obszar | Decyzja | Dlaczego |
+| Area | Decision | Why |
 |---|---|---|
-| Baza kernela | FreeBSD 15, gałąź stable/15 | Zgodność ABI zapewnia personality; nowa baza daje drm-kmod, virtio, poprawki bezpieczeństwa i cross-build |
-| CPU | x86-64, profil Zen 2 | Natywna architektura PS5; profil ujawnia brakujące instrukcje |
-| Emulacja | Stock QEMU | Urządzenia własne jako virtio + backend vhost-user, bez forka |
-| Kolejność ABI | Orbis w M1–M3, Prospero od M4 (przyjęte) | Wykorzystuje istniejące dane, orbsdk i PS4 na 11.00 |
-| Usługi | Oryginalne Sony na początek | Nie reimplementujemy całego userspace |
-| Grafika | Translacja w userspace hosta; GNM (M5) przed AGC (M7) | Izolacja, wydajność, przenośność; cała istniejąca wiedza i testy GPU dotyczą GNM |
-| Backendy GPU | Vulkan wszędzie, MoltenVK na macOS | Jeden backend, kod z unemups4 (ADR-008); natywny Metal tylko po pomiarach M5.6 |
-| Hardware | QEMU teraz, bare metal w M8 | Bare metal to ograniczenie projektowe, nie równoległy cel |
-| RE | Interoperacyjność z ewidencją pochodzenia | OrbAtlas korzysta z dekompilacji; nazywamy to wprost |
-| Licencja | BSD dla kernela i własnych komponentów | ADR-007 |
-| Status kontraktów | implemented w OpenProspero | OrbAtlas zapisuje fakty, wybory robi konsument (ADR-009) |
-| unemups4 | Wyrocznia loadera i baza backendu GPU (przyjęte 2026-10-17)[^unemups4] | Dojrzały frontend GNM i backend Vulkan; licencja do zmiany przez autora (ADR-007, ADR-008) |
+| Kernel base | FreeBSD 15, stable/15 branch | ABI compatibility is provided by the personality; a new base gives drm-kmod, virtio, security fixes and cross-build |
+| CPU | x86-64, Zen 2 profile | PS5's native architecture; the profile exposes missing instructions |
+| Emulation | Stock QEMU | Own devices as virtio + vhost-user backend, without a fork |
+| ABI order | Orbis in M1–M3, Prospero from M4 (accepted) | Uses existing data, orbsdk and PS4 on 11.00 |
+| Services | Original Sony at the start | We do not reimplement the whole userspace |
+| Graphics | Translation in host userspace; GNM (M5) before AGC (M7) | Isolation, performance, portability; all existing GPU knowledge and tests concern GNM |
+| GPU backends | Vulkan everywhere, MoltenVK on macOS | One backend, code from unemups4 (ADR-008); native Metal only after measurements in M5.6 |
+| Hardware | QEMU now, bare metal in M8 | Bare metal is a design constraint, not a parallel target |
+| RE | Interoperability with a provenance register | OrbAtlas uses decompilation; we name it directly |
+| License | BSD for the kernel and own components | ADR-007 |
+| Contract status | implemented in OpenProspero | OrbAtlas records facts, the consumer makes choices (ADR-009) |
+| unemups4 | Loader oracle and GPU backend base (accepted 2026-10-17)[^unemups4] | Mature GNM frontend and Vulkan backend; license to be changed by the author (ADR-007, ADR-008) |
 
-[^unemups4]: Status jak w ADR-008. Tabela w planie nadal miała „(propozycja)”.
+[^unemups4]: Status as in ADR-008. The table in the plan still had “(proposal)”.

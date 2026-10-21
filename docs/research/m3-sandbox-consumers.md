@@ -4,7 +4,7 @@
 **Answer:** all observed 585 consumers select library roots only. However, 602 is
 also a data/resource/IPC namespace input and an implicit sandbox-state query;
 585=0 does not suppress those consumers. Empty 602 output needs explicit layout
-and recovery policy, even with the title jail decision in [architecture 07](../architecture/07-pliki-urzadzenia.md).
+and recovery policy, even with the title jail decision in [architecture 07](../architecture/07-files-devices.md).
 
 ## Sources, census and limits
 

@@ -1,339 +1,330 @@
-# Port z unemups4: analiza przepływu sterowania GCN (`graphics/gcn`, moduł `cfg`)
+# Port from unemups4: GCN control flow analysis (`graphics/gcn`, module `cfg`)
 
-Szósty fragment portu runtime GPU (`op-bmr.7`, ADR-008). Leży między dekoderem (fragment 5) a
-interpreterem i rekompilatorem GCN→SPIR-V. Data: 2026-10-17. Gałąź `port/gcn-cfg` od `7fdd8c6`.
-Moduł `cfg` w crate `opgpu-gcn` (Rust, BSD-2-Clause, bez zależności, bez `unsafe`).
+Sixth fragment of the GPU runtime port (`op-bmr.7`, ADR-008). It sits between the decoder (fragment 5) and the
+interpreter and the GCN→SPIR-V recompiler. Date: 2026-10-17. Branch `port/gcn-cfg` from `7fdd8c6`.
+The `cfg` module in the crate `opgpu-gcn` (Rust, BSD-2-Clause, no dependencies, no `unsafe`).
 
-Oznaczenia:
+Markers:
 
-- **MEASURED**: uruchomione tutaj (testy, LLVM 21.1.8, kod unemups4 skompilowany poza repo);
-- **READ**: przeczytane w źródle pierwotnym;
-- **ASSUMED**: wniosek albo wiedza nieczytana w tej sesji.
+- **MEASURED**: run here (tests, LLVM 21.1.8, unemups4 code compiled outside the repo);
+- **READ**: read in the original source;
+- **ASSUMED**: a conclusion, or knowledge not re-read in this session.
 
-## Wynik w skrócie
+## Summary
 
-**Moduł przeniesiony: 1852 linie (`src/cfg/*.rs`, w tym 50 linii testów jednostkowych); 18
-ustaleń przeglądu (14 poprawionych, 4 usunięte lub zmienione).**
+**Module ported: 1852 lines (`src/cfg/*.rs`, including 50 lines of unit tests); 18
+review findings (14 fixed, 4 removed or changed).**
 
-**Korpus unemups4: 203 programy, 203 ustrukturyzowane, 0 odrzuconych** (MEASURED).
+**unemups4 corpus: 203 programs, 203 structured, 0 rejected** (MEASURED).
 
-Pozostałe testy (MEASURED):
+Other tests (MEASURED):
 
-| Korpus | Programy | Wynik |
+| Corpus | Programs | Result |
 |---|---|---|
-| unemups4 (`crates/gcn/tests/corpus`, `.code.bin` i `.sb`) | 203 | 203 ustrukturyzowane |
-| LLVM 21.1.8 `llc -mcpu=gfx701`: 9 ręcznych IR i 150 losowych | 159 | 159 ustrukturyzowanych |
-| ręczne programy `.s` (każda forma skoku i zagnieżdżenia) | 50 | 31 drzew zgodnych z oczekiwanym, 19 nazwanych błędów zgodnych z oczekiwanym |
-| losowy kod (property test) | 20 000 | 8594 ustrukturyzowane, reszta to nazwane błędy |
+| unemups4 (`crates/gcn/tests/corpus`, `.code.bin` and `.sb`) | 203 | 203 structured |
+| LLVM 21.1.8 `llc -mcpu=gfx701`: 9 hand-written IR and 150 random | 159 | 159 structured |
+| hand-written `.s` programs (every form of jump and nesting) | 50 | 31 trees matching the expected, 19 named errors matching the expected |
+| random code (property test) | 20 000 | 8594 structured, the rest named errors |
 
-Dla porównania (MEASURED): kod `cfg.rs` z unemups4, skompilowany w scratchpadzie bez zmian,
-strukturyzuje 59 ze 159 programów LLVM (65 po `fold_exec_rooted_scc`). Odrzuca 90 jako
-`IrreducibleLoop`, choć są redukowalne.
+For comparison (MEASURED): the `cfg.rs` code from unemups4, compiled in the scratchpad unchanged,
+structures 59 of 159 LLVM programs (65 after `fold_exec_rooted_scc`). It rejects 90 as
+`IrreducibleLoop`, although they are reducible.
 
-Dla każdego ustrukturyzowanego programu z korpusów LLVM, ręcznego i losowego drzewo regionów
-przechodzi test równoważności śladów (MEASURED): dla 4 do 64 ziaren losowych wyników skoków
-przejście po drzewie odwiedza dokładnie te same bloki w tej samej kolejności co przejście po CFG.
+For each structured program from the LLVM, hand-written and random corpora, the region tree
+passes the trace equivalence test (MEASURED): for 4 to 64 seeds of random jump results, the walk over the tree
+visits exactly the same blocks in the same order as the walk over the CFG.
 
-## Co jest w module
+## What is in the module
 
 - **`Program::build(code, Kind)`:**
-  - zasięg programu przez rekurencyjne przejście od offsetu 0 (dekodowane jest tylko to, do czego
-    dochodzi sterowanie);
-  - bloki podstawowe i terminatory: `Fall`, `Jump`, `Branch{cond, taken, fall}`,
+  - program extent by recursive walk from offset 0 (only what control reaches is decoded);
+  - basic blocks and terminators: `Fall`, `Jump`, `Branch{cond, taken, fall}`,
     `Call{ret, target, next}`, `End`, `Return{pair}`;
-  - `Kind::Shader` albo `Kind::Subroutine` (shader fetch GNM).
-- **`Graph::of`:** poprzednicy, RPO, dominatory (Cooper, Harvey, Kennedy 2001), krawędzie
-  cofające się w DFS.
+  - `Kind::Shader` or `Kind::Subroutine` (GNM shader fetch).
+- **`Graph::of`:** predecessors, RPO, dominators (Cooper, Harvey, Kennedy 2001), back edges
+  from DFS.
 - **`structurize(&Program) -> Structure`:**
-  - drzewo `Region`: `Block`, `Seq`, `If{header, cond, taken, fall, merge}`,
+  - `Region` tree: `Block`, `Seq`, `If{header, cond, taken, fall, merge}`,
     `Loop{header, body, continue_block, merge}`, `Break`, `Continue`;
-  - lista pętli;
-  - lista bloków emitowanych drugi raz (`duplicated`);
-  - `Region::describe` daje zwartą postać tekstową do testów.
-- **`check_call(caller, block, callee)`:** czy podprogram pasuje do miejsca wywołania.
-- **`exec::scalar_writes(&Instruction)`:** które rejestry skalarne i SCC instrukcja może zapisać.
-- **`exec::scc_mask_tests(&Program)`:** które `s_cbranch_scc0/1` testują pustość maski
-  wywiedzionej z EXEC (fakt, bez przepisywania CFG).
-- **`CfgError`:** każdy kształt spoza modelu ma nazwę i miejsce, a `reason()` służy do zliczania.
-  - Budowa programu:
+  - list of loops;
+  - list of blocks emitted a second time (`duplicated`);
+  - `Region::describe` gives a compact text form for tests.
+- **`check_call(caller, block, callee)`:** whether a subroutine fits the call site.
+- **`exec::scalar_writes(&Instruction)`:** which scalar registers and SCC an instruction may write.
+- **`exec::scc_mask_tests(&Program)`:** which `s_cbranch_scc0/1` test the emptiness of the mask
+  derived from EXEC (a fact, without rewriting the CFG).
+- **`CfgError`:** every shape outside the model has a name and a place, and `reason()` is used for counting.
+  - Building a program:
     - `Decode`, `TargetOutOfRange`, `Overlap`, `RunsOffEnd`;
     - `Unsupported{ForkJoin, DebugBranch, Trap, IndirectJump, NestedCall, EndInSubroutine,
       PcOperand}`.
-  - Struktura:
+  - Structure:
     - `Irreducible`, `LoopWithoutExit`, `LoopExits`;
     - `Unstructured{CrossEdge, Escape, Duplication}`.
-  - Wywołanie: `Call{NotACall, NotASubroutine, ReturnPair, Clobbered}`.
+  - Call: `Call{NotACall, NotASubroutine, ReturnPair, Clobbered}`.
 
-## Pochodzenie i licencja
+## Origin and licence
 
-- **Źródło portu:** unemups4 w commicie `677473512722cbbd675858418a4ca0a111344197`:
-  - `crates/gcn/src/cfg.rs` (2343 l.) i `fetch_call.rs` (323 l.);
-  - dla kontekstu: wywołania w `interp.rs` (`execute`, `run_region_tree`, `run_if_region`,
-    `run_loop_region`) i `recompile.rs`.
-- **Licencja:** port na BSD-2-Clause przez właściciela (zapis u koordynatora).
-- **Co przeszło z unemups4:**
-  - podział na bloki;
-  - typ drzewa regionów (`Block/Seq/If/Loop/Break/Continue`);
-  - scalanie wyboru przez post-dominator;
-  - pętle naturalne przez dominację;
-  - definicja „maski wywiedzionej z EXEC” (port bez zmian reguł);
-  - kształt wywołania shadera fetch (`s_swappc_b64` / `s_setpc_b64` przez parę SGPR).
-- **Testy unemups4 przeniesione:** 31 testów z `cfg.rs`. Trzy testy `branch_target_*` są testem
-  jednostkowym w `src/cfg/mod.rs`. Pozostałe 28 to programy `tests/data/cfg/*.s` złożone przez
-  llvm-mc; każdy plik podaje w nagłówku nazwę testu unemups4. Testy
-  `fetch_call.rs` są w `call.s`, `fetch*.s` i w teście korpusu.
-- **Wyrocznie i dane:**
-  - LLVM 21.1.8 (Homebrew `llvm@21`): `llc` kompiluje IR do GFX7 (`-mcpu=gfx701`), `llvm-mc`
-    składa, `llvm-objcopy` wyciąga `.text`;
-  - `tests/data/cfg_corpus.txt` to wyjście tych narzędzi z naszych źródeł (`.s`, `.ll`, losowe
-    IR z `oracle/cfg_corpus.py`, ziarno 20261017);
-  - regeneracja daje identyczne bajty (MEASURED: `cmp`).
-- **Mesa ACO** (`fbae286fd75`) tylko czytane (READ); ACO nie było uruchamiane.
+- **Port source:** unemups4 at commit `677473512722cbbd675858418a4ca0a111344197`:
+  - `crates/gcn/src/cfg.rs` (2343 lines) and `fetch_call.rs` (323 lines);
+  - for context: the calls in `interp.rs` (`execute`, `run_region_tree`, `run_if_region`,
+    `run_loop_region`) and `recompile.rs`.
+- **Licence:** port to BSD-2-Clause by the owner (recorded with the coordinator).
+- **What came over from unemups4:**
+  - the split into blocks;
+  - the region tree type (`Block/Seq/If/Loop/Break/Continue`);
+  - merging of a choice through the post-dominator;
+  - natural loops through dominance;
+  - the definition of "mask derived from EXEC" (port without changing the rules);
+  - the shape of the shader fetch call (`s_swappc_b64` / `s_setpc_b64` through a pair of SGPRs).
+- **unemups4 tests ported:** 31 tests from `cfg.rs`. Three `branch_target_*` tests are unit tests
+  in `src/cfg/mod.rs`. The other 28 are programs `tests/data/cfg/*.s` assembled by
+  llvm-mc; each file gives the unemups4 test name in its header. The `fetch_call.rs` tests are
+  in `call.s`, `fetch*.s` and in the corpus test.
+- **Oracles and data:**
+  - LLVM 21.1.8 (Homebrew `llvm@21`): `llc` compiles IR to GFX7 (`-mcpu=gfx701`), `llvm-mc`
+    assembles, `llvm-objcopy` extracts `.text`;
+  - `tests/data/cfg_corpus.txt` is the output of these tools from our sources (`.s`, `.ll`, random
+    IR from `oracle/cfg_corpus.py`, seed 20261017);
+  - regeneration gives identical bytes (MEASURED: `cmp`).
+- **Mesa ACO** (`fbae286fd75`) only read (READ); ACO was not run.
 
-## Model maszyny (READ: przewodnik AMD Sea Islands ISA, 2013)
+## Machine model (READ: AMD Sea Islands ISA guide, 2013)
 
-- **3.2:** „Branches jump to (PC_of_the_instruction_after_the_branch + offset)”. Rozdział 12:
-  `PC = PC + signext(SIMM16 * 4) + 4`. SOPP ma jeden dword, więc w dwordach cel to
+- **3.2:** "Branches jump to (PC_of_the_instruction_after_the_branch + offset)". Chapter 12:
+  `PC = PC + signext(SIMM16 * 4) + 4`. SOPP has one dword, so in dwords the target is
   `offset + 1 + simm16` (`branch_target`).
-- **3.3:** EXEC „does not affect scalar execution or branches”. Skok jest decyzją całej fali.
-  Rozbieżność wątków wyraża się wyłącznie zapisami do EXEC. CFG w module jest więc CFG fali, a
-  każdy `Cond` jest własnością fali.
-- **Rozdział 12, warunki:**
-  - `s_cbranch_vccz`: „if(VCC == 0)”;
-  - `s_cbranch_execz`: „if(EXEC == 0)”;
-  - `s_cbranch_scc0`: „if(SCC == 0)”;
-  - tabela 3.1: VCCZ to „VCC is zero”.
+- **3.3:** EXEC "does not affect scalar execution or branches". A jump is a decision for the whole wave.
+  Divergence of threads is expressed only by writes to EXEC. The CFG in the module is therefore the CFG of
+  the wave, and each `Cond` is a property of the wave.
+- **Chapter 12, conditions:**
+  - `s_cbranch_vccz`: "if(VCC == 0)";
+  - `s_cbranch_execz`: "if(EXEC == 0)";
+  - `s_cbranch_scc0`: "if(SCC == 0)";
+  - table 3.1: VCCZ is "VCC is zero".
 
-  Warunek VCCZ to cały 64-bitowy VCC, nie `VCC & EXEC`. Po `V_CMP` to bez różnicy, bo sekcja
-  3.9 mówi `VCC[n] = EXEC[n] & test`. Różnica pojawia się po skalarnym zapisie VCC.
-- **4.2 i rozdział 12:**
-  - `S_SETPC_B64`: „PC = S0.u”;
-  - `S_SWAPPC_B64`: „D.u = PC + 4; PC = S0.u”;
-  - `S_GETPC_B64` nie jest skokiem;
-  - `S_CBRANCH_G_FORK/I_FORK/JOIN` używają stosu w SGPR (rozdz. 4, „Arbitrary Divergent
-    Control Flow”: „intended for more complex, irreducible control flow graphs”);
-  - `S_CBRANCH_CDBG*` zależą od bitów debuggera;
-  - `S_TRAP` i `S_RFE_B64` to wejście do procedury pułapki i powrót z niej.
-- **Zapisy SCC:** na podstawie opisów instrukcji SALU w rozdziale 12. Lista instrukcji, które
-  SCC nie piszą, jest w `exec.rs`; wyciągnięto ją skryptem z tekstu przewodnika (READ).
+  The VCCZ condition is the whole 64-bit VCC, not `VCC & EXEC`. After `V_CMP` this makes no difference, because
+  section 3.9 says `VCC[n] = EXEC[n] & test`. The difference appears after a scalar write to VCC.
+- **4.2 and chapter 12:**
+  - `S_SETPC_B64`: "PC = S0.u";
+  - `S_SWAPPC_B64`: "D.u = PC + 4; PC = S0.u";
+  - `S_GETPC_B64` is not a jump;
+  - `S_CBRANCH_G_FORK/I_FORK/JOIN` use a stack in SGPRs (chapter 4, "Arbitrary Divergent
+    Control Flow": "intended for more complex, irreducible control flow graphs");
+  - `S_CBRANCH_CDBG*` depend on debugger bits;
+  - `S_TRAP` and `S_RFE_B64` are entry to and return from a trap procedure.
+- **SCC writes:** based on the descriptions of SALU instructions in chapter 12. The list of instructions that
+  do not write SCC is in `exec.rs`; it was extracted with a script from the guide text (READ).
 
-## Zasięg programu i wywołania
+## Program extent and calls
 
-- **Zasięg:** GNM podaje adres, nie długość, a za kodem bywają dane (`s_getpc_b64` pozwala
-  czytać własny kod). Dlatego zasięg wyznacza przejście rekurencyjne.
-  - Zatrzymuje się na `s_endpgm`, `s_branch` (po dopisaniu celu) i `s_setpc_b64` w podprogramie.
-  - Bajty, do których nie prowadzi żadna ścieżka, nie są dekodowane.
-  - `data_after_end.s` (MEASURED): martwe słowo `0xffffffff` między ramionami i słowo
-    `0xbf9b0000` za końcem nie dekodują się, a program buduje się; `extent` 6, 1 martwy dword.
-- **Wywołanie (READ: `fetch_call.rs`):** GNM wywołuje shader fetch przez
-  `s_swappc_b64 s[0:1], s[0:1]`, a fetch wraca przez `s_setpc_b64 s[0:1]`.
-  - Moduł modeluje to jako `Terminator::Call` z następnikiem w następnej instrukcji. Kod
-    wywoływany nie jest częścią programu: jego adres to dane.
-  - Podprogram (`Kind::Subroutine`) kończy się `Return` i nie może ani wywoływać (`NestedCall`),
-    ani kończyć fali (`EndInSubroutine`).
-  - `check_call` sprawdza, że każdy powrót czyta parę, w którą wywołanie zapisało adres, i że
-    podprogram tej pary nie nadpisuje.
-  - MEASURED: `inline_fetch_vs` i `inline_multi_fetch_vs` z korpusu unemups4 pasują do
+- **Extent:** GNM gives an address, not a length, and data may follow the code (`s_getpc_b64` allows
+  reading one's own code). That is why the extent is determined by recursive walk.
+  - It stops at `s_endpgm`, at `s_branch` (after adding the target) and at `s_setpc_b64` in a subroutine.
+  - Bytes that no path leads to are not decoded.
+  - `data_after_end.s` (MEASURED): a dead word `0xffffffff` between the arms and a word
+    `0xbf9b0000` after the end are not decoded, and the program builds; `extent` 6, 1 dead dword.
+- **Call (READ: `fetch_call.rs`):** GNM calls the shader fetch with
+  `s_swappc_b64 s[0:1], s[0:1]`, and the fetch returns with `s_setpc_b64 s[0:1]`.
+  - The module models this as `Terminator::Call` with the successor in the next instruction. The called code
+    is not part of the program: its address is data.
+  - A subroutine (`Kind::Subroutine`) ends with `Return` and may neither call (`NestedCall`)
+    nor end the wave (`EndInSubroutine`).
+  - `check_call` checks that every return reads the pair into which the call wrote the address, and that
+    the subroutine does not overwrite this pair.
+  - MEASURED: `inline_fetch_vs` and `inline_multi_fetch_vs` from the unemups4 corpus match
     `fetch_pos_vs`.
 
-## Strukturyzacja: zasady i źródła
+## Structurization: rules and sources
 
-Cel to strukturalny przepływ SPIR-V (specyfikacja 2.11, „Structured Control Flow”; ASSUMED, nie
-czytane w tej sesji):
+The target is structured SPIR-V flow (specification 2.11, "Structured Control Flow"; ASSUMED, not read in this session):
 
-- wybór ma nagłówek i blok scalenia;
-- pętla ma nagłówek, blok kontynuacji i blok scalenia;
-- konstrukcję można opuścić przez `break`, `continue` albo zakończenie programu.
+- a selection has a header and a merge block;
+- a loop has a header, a continue block and a merge block;
+- a construct can be left by `break`, `continue` or the end of the program.
 
-Zasady w kodzie:
+Rules in the code:
 
-1. **Pętle.**
-   - Pętle są naturalne w redukowalnym CFG: każda krawędź cofająca się w DFS musi iść do bloku,
-     który dominuje jej źródło. W przeciwnym razie błąd `Irreducible`.
-   - Krawędzie wsteczne do jednego nagłówka tworzą jedną pętlę.
-   - Pętla może zaczynać się na wejściu programu.
-2. **Scalenie pętli.**
-   - Scalenie to jedyny cel wyjścia, który nie kończy programu.
-   - Wyjścia do bloków kończących program są terminalnymi ramionami w ciele pętli.
-   - Gdy wszystkie wyjścia kończą program, scaleniem jest ten blok, do którego prowadzi
-     zatrzask.
-   - Gdy jest kilka kontynuujących wyjść, scaleniem jest to, do którego prowadzą wszystkie
-     pozostałe, bez wchodzenia do pętli. Te pozostałe ścieżki to ogony wyjścia, wykonywane przed
-     `break`.
-   - W pozostałych przypadkach błąd `LoopExits`.
-3. **Blok kontynuacji.** Jest nim jedyny zatrzask (różny od nagłówka), który prowadzi tylko do
-   nagłówka albo scalenia. Przy kilku zatrzaskach każda krawędź wsteczna to `Continue` prosto do
-   nagłówka.
-4. **Scalenie wyboru:** kolejno trzy próby (`Pass`), na grafie przyciętym do bieżącej
-   konstrukcji. Krawędzie do nagłówka, bloku kontynuacji i scalenia pętli idą do wirtualnego
-   wyjścia.
-   - **(a)** Najbliższy post-dominator, gdy pominięte są krawędzie do bloków kończących program
-     oraz `break`/`continue`. Daje miejsce, w którym spotykają się ścieżki idące dalej.
-   - **(b)** Najbliższy post-dominator, gdy pominięte są tylko wczesne wyjścia (blok kończący
-     program, którego nagłówek nie dominuje) i bloki, z których nie da się dojść do końca
-     regionu.
-   - **(c)** Pierwszy w RPO blok osiągalny z obu ramion.
-   - Bez wyniku: oba ramiona kończą się `break`, `continue` albo końcem programu, a wybór nie ma
-     scalenia.
-5. **Każdy blok należy do jednego regionu.** Wyjątek to ogon: blok osiągnięty z drugiego
-   regionu, z którego każda ścieżka dochodzi do końca bieżącego regionu, do końca programu albo
-   do `break`/`continue`, bez nagłówka pętli. Taki ogon jest emitowany drugi raz.
-   - To rozszczepienie węzłów w acyklicznej części grafu, więc jest dokładne.
-   - Pętli nigdy się nie powiela (`CrossEdge`).
-   - Limit powielenia: 4× liczba instrukcji programu (`Duplication`).
-   - MEASURED: 35 ze 159 programów LLVM ma powielony ogon; łącznie 179 z 7001 instrukcji, w
-     jednym programie najwyżej 0,26×.
+1. **Loops.**
+   - Loops are natural in a reducible CFG: every back edge in the DFS must go to a block
+     that dominates its source. Otherwise the error `Irreducible`.
+   - Back edges to one header form one loop.
+   - A loop may start at the program entry.
+2. **Loop merge.**
+   - The merge is the only exit target that does not end the program.
+   - Exits to blocks that end the program are terminal arms in the loop body.
+   - When all exits end the program, the merge is the block to which the latch leads.
+   - When there are several continuing exits, the merge is the one to which all the others lead,
+     without entering the loop. These other paths are exit tails, executed before the `break`.
+   - In other cases the error `LoopExits`.
+3. **Continue block.** It is the only latch (different from the header) that leads only to the header or the
+   merge. With several latches, each back edge is a `Continue` straight to the header.
+4. **Selection merge:** three attempts in turn (`Pass`), on the graph trimmed to the current
+   construct. Edges to the header, the continue block and the loop merge go to a virtual exit.
+   - **(a)** The nearest post-dominator, when edges to blocks that end the program and
+     `break`/`continue` are omitted. It gives the place where the paths that go further meet.
+   - **(b)** The nearest post-dominator, when only early exits are omitted (a block that ends the
+     program whose header does not dominate it) and blocks from which the end of the
+     region cannot be reached.
+   - **(c)** The first block in RPO reachable from both arms.
+   - No result: both arms end with `break`, `continue` or the end of the program, and the choice has no merge.
+5. **Every block belongs to one region.** The exception is a tail: a block reached from a second region, from which every path
+   reaches the end of the current region, the end of the program or a `break`/`continue`, without the loop header. Such a tail is
+   emitted a second time.
+   - This is node splitting in the acyclic part of the graph, so it is exact.
+   - A loop is never duplicated (`CrossEdge`).
+   - Duplication limit: 4× the number of instructions of the program (`Duplication`).
+   - MEASURED: 35 of 159 LLVM programs have a duplicated tail; in total 179 of 7001 instructions, in
+     one program at most 0.26×.
 
-Dlaczego te kształty występują (MEASURED na wyjściu `llc` 21.1.8; READ w ACO):
+Why these shapes occur (MEASURED on the output of `llc` 21.1.8; READ in ACO):
 
-- **LLVM układa bloki pętli „obrócone”:** wejście `s_branch` do testu na dole, ciało powyżej.
-  Bloki if/else stoją w pamięci w odwrotnej kolejności (`llc_early_return`).
-- **LLVM `kill`:** każde miejsce skacze `s_cbranch_scc0` do jednego wspólnego bloku
+- **LLVM lays out loop blocks "rotated":** entry by `s_branch` to the test at the bottom, body above.
+  If/else blocks lie in memory in reverse order (`llc_early_return`).
+- **LLVM `kill`:** every place jumps with `s_cbranch_scc0` to one shared block
   `s_mov_b64 exec, 0; exp null; s_endpgm` (`llc_kill`, `kill_shared.s`).
-- **LLVM `s_cbranch_execz`:** z jednego ramienia potrafi skoczyć do drugiego ramienia albo do
-  wspólnego ogona (losowe programy; przykład `random_001`).
+- **LLVM `s_cbranch_execz`:** from one arm it can jump to the other arm or to a shared tail
+  (random programs; example `random_001`).
 - **ACO** (`aco_isel_cfg.cpp`):
-  - wybór rozbieżny: `begin_divergent_if_then` → blok „invert” → `end_divergent_if`;
-  - pętla ma jedno wyjście `loop_exit` (`begin_loop`, `end_loop`);
-  - `break` jednolity skacze wprost do wyjścia, rozbieżny przez blok `break`
+  - divergent selection: `begin_divergent_if_then` → "invert" block → `end_divergent_if`;
+  - a loop has one exit `loop_exit` (`begin_loop`, `end_loop`);
+  - a uniform `break` jumps straight to the exit, a divergent one through a `break` block
     (`emit_loop_break`).
 - **ACO** (`aco_lower_branches.cpp`):
-  - `try_rotate_latch_block` obraca pętlę i dodaje `s_branch` z bloku przed pętlą;
-  - `try_merge_break_with_continue` daje test `s_andn2_b64 ...; s_cbranch_scc0` wewnątrz pętli
+  - `try_rotate_latch_block` rotates the loop and adds `s_branch` from the block before the loop;
+  - `try_merge_break_with_continue` gives the test `s_andn2_b64 ...; s_cbranch_scc0` inside the loop
     (`scc_loop.s`);
-  - `can_remove_branch` usuwa skoki `execz` nad krótkimi blokami.
+  - `can_remove_branch` removes `execz` jumps over short blocks.
 
-  Kod ACO nie był uruchamiany; krok na Legionie niżej.
-- **Nazwy przebiegów LLVM** (`StructurizeCFG`, `SILowerControlFlow`) jako źródło kształtów:
-  ASSUMED. Sprawdzone jest wyjście, nie źródła.
+  ACO code was not run; the step on Legion is below.
+- **Names of LLVM passes** (`StructurizeCFG`, `SILowerControlFlow`) as the source of the shapes:
+  ASSUMED. The output was checked, not the sources.
 
-## Model EXEC (`exec.rs`)
+## EXEC model (`exec.rs`)
 
-unemups4 wpisał decyzję jednego wywołania (per-invocation) w CFG. `fold_exec_rooted_scc`
-zamienia `s_cbranch_scc*`, którego SCC to „maska wywiedziona z EXEC ≠ 0”, na skok bezwarunkowy
-do krawędzi „maska niepusta”, i robi to przed strukturyzacją.
+unemups4 put the decision of a single call (per-invocation) into the CFG. `fold_exec_rooted_scc`
+turns an `s_cbranch_scc*` whose SCC is "mask derived from EXEC ≠ 0" into an unconditional jump
+to the edge "mask non-empty", and does it before structurization.
 
-Uzasadnienie w komentarzu unemups4 jest wnioskiem o rekompilatorze, nie faktem o sprzętcie
-(ASSUMED): ścieżka ogólna kompilatora jest poprawna dla każdego pasa, więc wybór krawędzi jest
-nieobserwowalny.
+The justification in the unemups4 comment is a conclusion about the recompiler, not a fact about the hardware
+(ASSUMED): the general path of the compiler is correct for every lane, so the choice of edge is
+unobservable.
 
-Tu zostaje sam fakt: `scc_mask_tests` z tą samą definicją „wywiedzenia”. Rekompilator może go
-użyć, interpreter nie musi. Strukturyzacja tego nie potrzebuje: `kill_shared.s` i
-`discard_overlap.s`, które unemups4 strukturyzował tylko po przepisaniu, tu strukturyzują się bez
-zmian.
+Only the fact remains here: `scc_mask_tests` with the same definition of "derivation". The recompiler may
+use it, the interpreter need not. Structurization does not need it: `kill_shared.s` and
+`discard_overlap.s`, which unemups4 structured only after rewriting, here structure without
+changes.
 
 ## Review log
 
-| # | Miejsce w unemups4 | Ustalenie | Akcja |
+| # | Place in unemups4 | Finding | Action |
 |---|---|---|---|
-| 1 | `cfg.rs` `build_cfg` (`end_index`) i `decode_all` z `Inst::Unknown` | Kod dekodowany liniowo od 0, koniec zgadywany („pierwszy `s_endpgm` za najdalszym celem w przód”). Nieznane słowa i dane idą do bloków. MEASURED: `decode_error.s` przechodzi | **poprawione**: przejście rekurencyjne, `Decode` w osiągalnym kodzie |
-| 2 | `cfg.rs` `Terminator::Return` („`s_endpgm` or end of stream”), `fall: usize::MAX` | Koniec strumienia traktowany jak `s_endpgm`, a `s_cbranch` na końcu ma „nieosiągalny” fall. MEASURED: `runs_off_end.s` przechodzi | **poprawione**: `RunsOffEnd` |
-| 3 | `cfg.rs` `classify_terminator` | `s_cbranch_g_fork/i_fork/join`, `s_cbranch_cdbg*`, `s_trap`, `s_rfe_b64`, `s_setpc_b64` w shaderze, `s_swappc_b64` (bez splotu) i zły operand PC to zwykłe instrukcje. MEASURED: 10 takich programów `.s` przechodzi jako kod liniowy | **poprawione**: `Unsupported{…}` |
-| 4 | `cfg.rs` `validate_target` | Cel w środku instrukcji zgłaszany jako `TargetOutOfRange`; cel ujemny zgłaszany jako `target: 0`. MEASURED: `overlap.s`, `negative_target.s` | **poprawione**: `Overlap{offset}`, dokładny cel |
-| 5 | `cfg.rs` `analyze_loops` (`off(v) <= off(u)`) | Krawędź „wsteczna w pamięci”, której cel nie dominuje źródła, odrzucana jako nieredukowalna. Pętle obrócone i odwrócony układ if/else są redukowalne. MEASURED: 90 ze 159 programów LLVM odrzuconych (`IrreducibleLoop`), w tym `llc_early_return` bez żadnej pętli; `rotated_loop.s` | **poprawione**: DFS i dominacja |
-| 6 | `cfg.rs` `analyze_loops` (`header == 0`) | Nagłówek pętli na wejściu programu odrzucany („no pre-header”). To ograniczenie emisji SPIR-V, nie CFG | **usunięte** (`loop_at_entry.s`) |
-| 7 | `cfg.rs` `analyze_loops` (`seen_headers`) | Dwa zatrzaski jednego nagłówka odrzucane. Drzewo z liśćmi `Continue` wyraża je wprost | **poprawione** (`two_latches.s`) |
-| 8 | `cfg.rs` `Region::Loop` | Brak bloku kontynuacji: zatrzask osiągany dwiema ścieżkami jest `NonStructured`. MEASURED: `scc_loop.s` (kształt ACO); pętle LLVM | **poprawione**: `continue_block` |
-| 9 | `cfg.rs` `analyze_loops` (wyjścia) | Wyjście do bloku kończącego program liczone jako drugie scalenie. MEASURED: `loop_exit_to_end.s`, `llc_kill_in_loop` | **poprawione**: terminalne ramiona i ogony wyjścia |
-| 10 | `cfg.rs` `build_region` | Wczesny koniec w ramieniu i wspólny blok `kill` dają `NonStructured`, chyba że skok SCC zostanie przepisany. MEASURED: `kill_shared.s`, `discard_overlap.s`, `cross_edge_dup.s` odrzucone | **poprawione**: trzy próby scalenia i dokładne powielanie ogonów |
-| 11 | `cfg.rs` `fold_exec_rooted_scc` | Przepisuje wspólny CFG decyzją rekompilatora (argument ASSUMED) przed strukturyzacją; interpreter dostaje inny program niż rekompilator | **zmienione**: fakt `exec::scc_mask_tests`, bez przepisywania |
-| 12 | `cfg.rs` `fold_exec_rooted_scc` | Każdy program z krawędzią wsteczną w pamięci jest pomijany (zwraca 0). MEASURED: `scc_loop.s` niewidoczny | **poprawione**: punkt stały na całym CFG |
-| 13 | `cfg.rs` `mask_transfer` | Zbiór zapisów pomija SGPR-y celu `v_readfirstlane_b32`/`v_readlane_b32` (dekoder unemups4 czyta je jako VGPR, ustalenie 9 z przeglądu dekodera); `s_movreld` traktowany jak zapis `sdst`, nie dowolnego SGPR | **poprawione**: `scalar_writes` z typowanego dekodera, sprawdzone na `writes.s` (31 instrukcji) |
-| 14 | `fetch_call.rs` `resolve_fetch_call` | Splot wstawia kod fetch i numeruje offsety od nowa. Skoki programu głównego przez miejsce wywołania mają `simm16` liczone od starego układu, więc ich cel przesuwa się o długość kodu fetch minus 1 (READ, arytmetyka) | **poprawione**: bez splotu; `Terminator::Call` |
-| 15 | `fetch_call.rs` `is_fetch_return` | `s_swappc_b64` w kodzie fetch przyjmowany jako powrót (wywołanie zagnieżdżone wzięte za powrót) | **poprawione**: `NestedCall` |
-| 16 | `fetch_call.rs` `resolve_fetch_call` | Nie sprawdza, że powrót czyta parę zapisaną przez wywołanie ani że fetch jej nie nadpisuje; kod za pierwszym powrotem znika bez słowa | **poprawione**: `check_call` (`ReturnPair`, `Clobbered`), `Kind::Subroutine` |
-| 17 | `fetch_call.rs` (`MultipleCalls`, „RE'd from the 5 real Celeste VS”) | Reguła „dokładnie jedno `s_swappc_b64`” z pięciu shaderów jednej gry siedzi w warstwie wspólnej | **usunięte** z CFG (dowolna liczba wywołań; liczba to decyzja warstwy GNM) |
-| 18 | `cfg.rs` `CfgError::UnsupportedCondBranch`, `TermKind::Cond{cond: None}` | Martwy kod: nic go nie wytwarza | **usunięte** |
+| 1 | `cfg.rs` `build_cfg` (`end_index`) and `decode_all` with `Inst::Unknown` | Code decoded linearly from 0, the end guessed ("first `s_endpgm` after the furthest forward target"). Unknown words and data go into blocks. MEASURED: `decode_error.s` passes | **fixed**: recursive walk, `Decode` in reachable code |
+| 2 | `cfg.rs` `Terminator::Return` ("`s_endpgm` or end of stream"), `fall: usize::MAX` | End of stream treated as `s_endpgm`, and an `s_cbranch` at the end has an "unreachable" fall. MEASURED: `runs_off_end.s` passes | **fixed**: `RunsOffEnd` |
+| 3 | `cfg.rs` `classify_terminator` | `s_cbranch_g_fork/i_fork/join`, `s_cbranch_cdbg*`, `s_trap`, `s_rfe_b64`, `s_setpc_b64` in a shader, `s_swappc_b64` (without a pair) and a bad PC operand are treated as ordinary instructions. MEASURED: 10 such `.s` programs pass as linear code | **fixed**: `Unsupported{…}` |
+| 4 | `cfg.rs` `validate_target` | A target inside an instruction reported as `TargetOutOfRange`; a negative target reported as `target: 0`. MEASURED: `overlap.s`, `negative_target.s` | **fixed**: `Overlap{offset}`, exact target |
+| 5 | `cfg.rs` `analyze_loops` (`off(v) <= off(u)`) | A "backward in memory" edge whose target does not dominate the source rejected as irreducible. Rotated loops and the reversed if/else layout are reducible. MEASURED: 90 of 159 LLVM programs rejected (`IrreducibleLoop`), including `llc_early_return` with no loop at all; `rotated_loop.s` | **fixed**: DFS and dominance |
+| 6 | `cfg.rs` `analyze_loops` (`header == 0`) | A loop header at the program entry rejected ("no pre-header"). This is a limit of SPIR-V emission, not of the CFG | **removed** (`loop_at_entry.s`) |
+| 7 | `cfg.rs` `analyze_loops` (`seen_headers`) | Two latches of one header rejected. A tree with `Continue` leaves expresses them directly | **fixed** (`two_latches.s`) |
+| 8 | `cfg.rs` `Region::Loop` | No continue block: a latch reached by two paths is `NonStructured`. MEASURED: `scc_loop.s` (ACO shape); LLVM loops | **fixed**: `continue_block` |
+| 9 | `cfg.rs` `analyze_loops` (exits) | An exit to a block that ends the program counted as a second merge. MEASURED: `loop_exit_to_end.s`, `llc_kill_in_loop` | **fixed**: terminal arms and exit tails |
+| 10 | `cfg.rs` `build_region` | An early end in an arm and a shared `kill` block give `NonStructured`, unless the SCC jump is rewritten. MEASURED: `kill_shared.s`, `discard_overlap.s`, `cross_edge_dup.s` rejected | **fixed**: three merge attempts and exact tail duplication |
+| 11 | `cfg.rs` `fold_exec_rooted_scc` | Rewrites the shared CFG with the recompiler's decision (ASSUMED argument) before structurization; the interpreter gets a different program from the recompiler | **changed**: the fact `exec::scc_mask_tests`, without rewriting |
+| 12 | `cfg.rs` `fold_exec_rooted_scc` | Every program with a back edge in memory is skipped (returns 0). MEASURED: `scc_loop.s` invisible | **fixed**: fixed point over the whole CFG |
+| 13 | `cfg.rs` `mask_transfer` | The write set omits the SGPR destination of `v_readfirstlane_b32`/`v_readlane_b32` (the unemups4 decoder reads them as VGPR, finding 9 of the decoder review); `s_movreld` treated as a write to `sdst`, not to any SGPR | **fixed**: `scalar_writes` from the typed decoder, checked on `writes.s` (31 instructions) |
+| 14 | `fetch_call.rs` `resolve_fetch_call` | Splicing inserts fetch code and renumbers offsets. Jumps of the main program across the call site have `simm16` counted from the old layout, so their target shifts by the length of the fetch code minus 1 (READ, arithmetic) | **fixed**: no splicing; `Terminator::Call` |
+| 15 | `fetch_call.rs` `is_fetch_return` | `s_swappc_b64` in fetch code accepted as a return (a nested call taken for a return) | **fixed**: `NestedCall` |
+| 16 | `fetch_call.rs` `resolve_fetch_call` | Does not check that the return reads the pair written by the call, or that the fetch does not overwrite it; code after the first return disappears without a trace | **fixed**: `check_call` (`ReturnPair`, `Clobbered`), `Kind::Subroutine` |
+| 17 | `fetch_call.rs` (`MultipleCalls`, "RE'd from the 5 real Celeste VS") | The rule "exactly one `s_swappc_b64`" from five shaders of one game sits in the shared layer | **removed** from the CFG (any number of calls; the number is the decision of the GNM layer) |
+| 18 | `cfg.rs` `CfgError::UnsupportedCondBranch`, `TermKind::Cond{cond: None}` | Dead code: nothing produces it | **removed** |
 
-Liczba: 18 ustaleń. Poprawione: 1–5, 7–10, 12–16 (14). Usunięte lub zmienione: 6, 11, 17, 18 (4).
+Count: 18 findings. Fixed: 1–5, 7–10, 12–16 (14). Removed or changed: 6, 11, 17, 18 (4).
 
-Skróty i kształty z gier (MEASURED, `grep` po `LN`, `Celeste`, `task-`):
+Game-specific shapes and names (MEASURED, `grep` for `LN`, `Celeste`, `task-`):
 
-- w `cfg.rs` gry występują tylko w komentarzach i testach („LN 0x91658ba00 shape”, „LN's
-  composite shader”);
-- kod nie ma gałęzi zależnych od gry;
-- jedyna reguła wzięta z jednej gry to nr 17.
+- in `cfg.rs` the games appear only in comments and tests ("LN 0x91658ba00 shape", "LN's
+  composite shader");
+- the code has no branches that depend on the game;
+- the only rule taken from one game is number 17.
 
-## Uwagi do podziału interpreter/rekompilator (zakres 4)
+## Notes on the interpreter / recompiler split (scope 4)
 
-1. **Interpreter unemups4 nie wykonuje CFG, tylko drzewo regionów** (READ: `interp.rs`
-   `execute` woła `build_cfg` i `structurize`, potem `run_region_tree`).
-   - W `run_if_region` skok `s_cbranch_vcc*` rozdziela pasy: ramię „taken” dostaje
-     `exec & !vcc`, „fall” resztę.
-   - Sprzęt robi co innego: skok jest decyzją fali (3.3: EXEC „does not affect ... branches”),
-     więc wykonuje się jedno ramię z pełnym EXEC.
-   - Do tego VCCZ liczone jest jako `(vcc & exec) == 0`, a przewodnik mówi `VCC == 0`.
-   - Komentarz unemups4 sam opisuje wynikającą asymetrię VCC („KNOWN ASYMMETRY”).
-   - Ponieważ interpreter i rekompilator dzielą `structurize`, test różnicowy nie może wykryć
-     błędu strukturyzacji.
+1. **The unemups4 interpreter does not execute the CFG, only the region tree** (READ: `interp.rs`
+   `execute` calls `build_cfg` and `structurize`, then `run_region_tree`).
+   - In `run_if_region` the jump `s_cbranch_vcc*` splits the lanes: the "taken" arm gets
+     `exec & !vcc`, "fall" the rest.
+   - The hardware does something else: the jump is a decision of the wave (3.3: EXEC "does not affect ... branches"),
+     so one arm runs with the full EXEC.
+   - In addition VCCZ is computed as `(vcc & exec) == 0`, while the guide says `VCC == 0`.
+   - The unemups4 comment itself describes the resulting asymmetry of VCC ("KNOWN ASYMMETRY").
+   - Because the interpreter and the recompiler share `structurize`, a differential test cannot detect
+     a structurization error.
 
-   **Propozycja:** interpreter wykonuje falę po `cfg::Program` (PC, bloki, `Terminator`, warunki
-   całej fali) i nie używa `structurize`. Rekompilator używa `structurize` i sam obniża EXEC do
-   modelu jednego wywołania. Wtedy test różnicowy niezależnie sprawdza strukturyzację i
-   obniżenie. W tym porcie odpowiednikiem strukturalnym jest test równoważności śladów
-   (`tests/cfg_support`).
-2. **Decyzje jednego wywołania należą do rekompilatora.** Dotyczy to `fold` SCC i „statycznego
-   EXEC” (`s_cbranch_execz` nigdy niebrany), nie wspólnego CFG. CFG podaje fakty
+   **Proposal:** the interpreter executes the wave over `cfg::Program` (PC, blocks, `Terminator`, conditions of
+   the whole wave) and does not use `structurize`. The recompiler uses `structurize` and lowers EXEC itself to the
+   single-call model. Then the differential test checks structurization and lowering independently. In this
+   port the structural equivalent is the trace equivalence test (`tests/cfg_support`).
+2. **Decisions of a single call belong to the recompiler.** This concerns the SCC `fold` and "static
+   EXEC" (`s_cbranch_execz` never taken), not the shared CFG. The CFG gives facts
    (`scc_mask_tests`, `scalar_writes`).
-3. **Wywołania:**
-   - interpreter wykonuje osobny `Program` podprogramu w miejscu `Call`;
-   - rekompilator wstawia go w region albo emituje jako funkcję SPIR-V;
-   - splot strumieni instrukcji (unemups4) przestawia cele skoków (ustalenie 14).
-4. **Powielone ogony** (`Structure::duplicated`) emituje tylko rekompilator. Interpreter po CFG
-   ich nie widzi.
+3. **Calls:**
+   - the interpreter executes a separate `Program` of the subroutine at the `Call`;
+   - the recompiler inserts it into a region or emits it as a SPIR-V function;
+   - splicing of instruction streams (unemups4) moves jump targets (finding 14).
+4. **Duplicated tails** (`Structure::duplicated`) are emitted only by the recompiler. The interpreter does not
+   see them in the CFG.
 
-## Testy (MEASURED)
+## Tests (MEASURED)
 
-`cargo test`: 28 testów i 2 ignorowane. `cargo clippy --all-targets -- -D warnings`,
-`cargo fmt --check` i `cargo doc` (z `-D warnings`) są czyste.
+`cargo test`: 28 tests and 2 ignored. `cargo clippy --all-targets -- -D warnings`,
+`cargo fmt --check` and `cargo doc` (with `-D warnings`) are clean.
 
 - `tests/cfg.rs`:
-  - 50 ręcznych programów z oczekiwanym drzewem albo błędem, w tym duplikaty i `scc_mask_tests`;
-  - miejsca błędów;
-  - wywołanie fetch;
-  - zapisy skalarne (`writes.s`);
-  - 159 programów LLVM: struktura, równoważność śladów (32 ziarna), liczba pętli nie większa niż
-    w źródle. LLVM usuwa pętle, które dowodzi martwymi (`kill` wszystkich pasów przed nimi):
-    247 z 251; sprawdzone `print<loops>` na IR i ręcznie na `random_058`/`random_117`.
-- `tests/cfg_props.rs`: 20 000 losowych programów.
-  - Zawsze albo `Ok` ze wszystkimi własnościami grafu i drzewa oraz równoważnością śladów, albo
-    nazwany błąd.
-  - Wynik: 8594 ustrukturyzowane; `target out of range` 3180; `irreducible` 2616;
+  - 50 hand-written programs with the expected tree or error, including duplicates and `scc_mask_tests`;
+  - error locations;
+  - the fetch call;
+  - scalar writes (`writes.s`);
+  - 159 LLVM programs: structure, trace equivalence (32 seeds), number of loops not larger than
+    in the source. LLVM removes loops that it proves dead (`kill` of all arms before them):
+    247 of 251; checked `print<loops>` on IR and by hand on `random_058`/`random_117`.
+- `tests/cfg_props.rs`: 20 000 random programs.
+  - Always either `Ok` with all graph and tree properties and trace equivalence, or a named error.
+  - Result: 8594 structured; `target out of range` 3180; `irreducible` 2616;
     `loop without exit` 2403; `overlap` 1652; `loop exits` 911; `decode` 587; `cross edge` 48;
     `fork/join` 6; `runs off end` 3.
-  - Własności grafu:
-    - każdy blok osiągalny;
-    - każda krawędź trafia na granicę instrukcji, która zaczyna blok;
-    - instrukcje się nie nakładają.
-  - Własności drzewa:
-    - każdy blok w drzewie;
-    - każde powtórzenie jest na liście `duplicated`;
-    - bloki ze skokiem warunkowym tylko jako nagłówki `If`.
-- `tests/shaders.rs` (`#[ignore]`, wymaga `UNEMUPS4`): korpus unemups4.
-  - 203 programy;
-  - 50 z więcej niż jednym blokiem, 2 podprogramy;
-  - 59 wyborów, 10 pętli;
-  - 2 z powielonym ogonem;
-  - 6 skoków SCC testujących maskę EXEC.
+  - Graph properties:
+    - every block reachable;
+    - every edge hits an instruction boundary that starts a block;
+    - instructions do not overlap.
+  - Tree properties:
+    - every block in the tree;
+    - every duplication is on the `duplicated` list;
+    - blocks with a conditional jump only as `If` headers.
+- `tests/shaders.rs` (`#[ignore]`, requires `UNEMUPS4`): unemups4 corpus.
+  - 203 programs;
+  - 50 with more than one block, 2 subroutines;
+  - 59 selections, 10 loops;
+  - 2 with a duplicated tail;
+  - 6 SCC jumps testing the EXEC mask.
 
-Odtworzenie:
+Reproduction:
 
-- korpus: `LLVM=/opt/homebrew/opt/llvm@21/bin python3 -I oracle/cfg_corpus.py` (około 9 s);
-- korpus unemups4:
+- corpus: `LLVM=/opt/homebrew/opt/llvm@21/bin python3 -I oracle/cfg_corpus.py` (about 9 s);
+- unemups4 corpus:
   `UNEMUPS4=~/src/unemu-org/unemups4 cargo test --test shaders -- --ignored --nocapture`.
 
-## Otwarte
+## Open
 
-- **Shadery z gier:** żadnego lokalnie. Krok na Legionie: zrzucić VS/PS/CS z działającej gry
-  (adresy `SPI_SHADER_PGM_*`, opgpu-drawstate), przepuścić przez `Program::build` i `structurize`
-  i policzyć odrzucenia według `reason()`.
-- **Binaria ACO dla GFX7:** krok na Legionie (albo każdej maszynie z Mesą):
-  - zbudować testy ACO (`src/amd/compiler/tests`) albo RADV z `ACO_DEBUG`/`RADV_DEBUG=shaders`
-    dla GFX7;
-  - zrzucić kod;
-  - przepuścić przez ten sam test co korpus LLVM.
-- **Pętle z kilkoma kontynuującymi wyjściami** (`LoopExits`): wymagają zmiennej strażnika.
-  Żaden program LLVM ani korpusu go nie potrzebował.
-- **`s_setvskip`:** wyłącza instrukcje wektorowe, ale nie jest skokiem. Moduł traktuje go jak
-  zwykłą instrukcję; semantyka należy do interpretera i rekompilatora.
-- **`s_sethalt`:** to samo.
+- **Shaders from games:** none locally. Step on Legion: dump VS/PS/CS from a running game
+  (addresses `SPI_SHADER_PGM_*`, opgpu-drawstate), pass them through `Program::build` and `structurize`,
+  and count the rejections by `reason()`.
+- **ACO binaries for GFX7:** step on Legion (or any machine with Mesa):
+  - build the ACO tests (`src/amd/compiler/tests`) or RADV with `ACO_DEBUG`/`RADV_DEBUG=shaders`
+    for GFX7;
+  - dump the code;
+  - pass it through the same test as the LLVM corpus.
+- **Loops with several continuing exits** (`LoopExits`): they need a guard variable.
+  No LLVM or corpus program needed it.
+- **`s_setvskip`:** disables vector instructions, but is not a jump. The module treats it as an
+  ordinary instruction; its semantics belong to the interpreter and the recompiler.
+- **`s_sethalt`:** the same.

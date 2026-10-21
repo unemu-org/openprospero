@@ -1,59 +1,62 @@
 # 14 — Prospero
 
-## Cel
+## Purpose
 
-Druga personality na tym samym mechanizmie co Orbis: `sysentvec`, `exec`, dynlib, pamięć, urządzenia,
-tracing. Różni się tablicą syscalli, formatem modułów i urządzeniami. Wspólny kod trafia do
-`sys/compat/sce` dopiero, gdy różnice są zmierzone.
+The second personality on the same mechanism as Orbis: `sysentvec`, `exec`, dynlib, memory, devices,
+tracing. It differs in the syscall table, the module format and the devices. Shared code moves to
+`sys/compat/sce` only once the differences are measured.
 
-## Decyzje
+## Decisions
 
-- **Firmware referencyjny 7.00.** To jedyny dump i ten sam, z którego mierzy orbdata
-  (`ps5/firmware/7.00`: 521 `.sprx`, 12 `.self`, 3 `.elf`; dump nie zawiera kernela).
-- **Format modułów: ta sama rodzina co PS4, inny parser (S12 (`op-5ry.16`),
-  `docs/research/s12-format-prospero.md`).** 537 obrazów 7.00, 12 różnic względem PS4, każda do
-  obsłużenia w gałęzi formatu w `imgact_sce` i `sce_dynlib.c`. Osobny `imgact_prospero` nie jest
-  potrzebny. Najważniejsze różnice:
-  - brak `PT_SCE_DYNLIBDATA`: tablice dynamiczne są w zwykłym `PT_DYNAMIC` ze standardowymi
-    `DT_STRTAB`, `DT_SYMTAB`, `DT_RELA`, `DT_JMPREL`, `DT_HASH`, a leżą w `PT_LOAD` bez uprawnień,
-    który zaczyna się w ostatniej stronie 16 KiB `.bss`. Loader czyta go z pliku i go nie mapuje;
-  - tagi modułów i bibliotek 0x61000041/43/45/47/49 zamiast numerów PS4, z tym samym układem wartości;
-  - 5 `PT_LOAD` (X, R, RW, RW, bez uprawnień), `PT_GNU_RELRO` zamiast `PT_SCE_RELRO`, `p_align` TLS 0;
-  - procparam 0x60 B, wersja SDK w górnej połowie u64 na +0x10;
-  - bez zmian: `e_type`, typy relokacji, hash NID (algorytm PS4 nazywa 84,1% importów), moduleparam,
-    rtld w libkernel z 599/596, więc podział kernel/libkernel z rozdziału 04 obowiązuje.
-  Format wybiera się **per obraz**, nie per proces: zrzut PS5 zawiera moduł w formacie PS4
-  (`store.prx`). `e_shoff` za końcem pliku występuje tylko w 2 plikach; loader i tak nie czyta sekcji.
-- **Tablica syscalli bez nazw.** ATL-88 zna 374 numery; tylko na PS5 są 140, 701–723 i 725–728.
-  orbatlas decision-20 zakazuje nadawania nazw i arności numerom PS5 bez dowodu. Semantykę ustalamy
-  tracingiem na konsoli (S13 (`op-5ry.17`), S14 (`op-5ry.18`)).
-- **Urządzenia:** dodatkowe grupy ioctl `'H'`, 0xac, 0xae, 0xaf. Grafika AGC (RDNA2) to M7 na tym
-  samym protokole i runtime GPU, z osobnym frontendem.
-- **GUI PS5** (hipoteza: React Native z warstwą .NET) potwierdzamy na 7.00 przed M7.
+- **Reference firmware 7.00.** It is the only dump, and the same one that orbdata measures
+  (`ps5/firmware/7.00`: 521 `.sprx`, 12 `.self`, 3 `.elf`; the dump does not contain the kernel).
+- **Module format: the same family as PS4, a different parser (S12 (`op-5ry.16`),
+  `docs/research/s12-format-prospero.md`).** 537 images of 7.00, 12 differences from PS4, each to be
+  handled in the format branch in `imgact_sce` and `sce_dynlib.c`. A separate `imgact_prospero` is
+  not needed. The most important differences:
+  - no `PT_SCE_DYNLIBDATA`: the dynamic tables are in a plain `PT_DYNAMIC` with the standard
+    `DT_STRTAB`, `DT_SYMTAB`, `DT_RELA`, `DT_JMPREL`, `DT_HASH`, and they sit in a `PT_LOAD` without
+    permissions that starts in the last 16 KiB page of `.bss`. The loader reads it from the file and
+    does not map it;
+  - module and library tags 0x61000041/43/45/47/49 instead of PS4 numbers, with the same layout of
+    values;
+  - 5 `PT_LOAD` (X, R, RW, RW, no permissions), `PT_GNU_RELRO` instead of `PT_SCE_RELRO`, `p_align` of TLS 0;
+  - procparam 0x60 B, SDK version in the upper half of the u64 at +0x10;
+  - unchanged: `e_type`, relocation types, NID hash (the PS4 algorithm accounts for 84.1% of imports),
+    moduleparam, rtld in libkernel with 599/596, so the kernel/libkernel split from chapter 04 holds.
+  The format is chosen **per image**, not per process: a PS5 dump contains a module in PS4 format
+  (`store.prx`). `e_shoff` past the end of the file occurs in only 2 files; the loader does not read
+  sections anyway.
+- **Syscall table without names.** ATL-88 knows 374 numbers; only on PS5 are 140, 701–723 and 725–728.
+  orbatlas decision-20 forbids giving PS5 numbers names and arity without evidence. We establish the
+  semantics by tracing on the console (S13 (`op-5ry.17`), S14 (`op-5ry.18`)).
+- **Devices:** additional ioctl groups `'H'`, 0xac, 0xae, 0xaf. The AGC graphics (RDNA2) is M7 on the
+  same protocol and GPU runtime, with a separate frontend.
+- **PS5 GUI** (hypothesis: React Native with a .NET layer) is to be confirmed on 7.00 before M7.
 
-## Elementy
+## Elements
 
-| Element | Miejsce |
+| Element | Location |
 |---|---|
 | `prospero_syscalls.master`, `prospero_sysvec.c` | `sys/compat/prospero` |
-| Loader formatu PS5 | `sys/compat/sce/imgact_sce.c` (gałąź PS5) |
-| Urządzenia PS5 | `sys/compat/prospero/dev/*` |
-| Frontend AGC | `graphics/agc/` |
+| PS5 format loader | `sys/compat/sce/imgact_sce.c` (PS5 branch) |
+| PS5 devices | `sys/compat/prospero/dev/*` |
+| AGC frontend | `graphics/agc/` |
 
-## Czego nie robimy
+## What we do not do
 
-- Nie zakładamy, że numer PS5 ma semantykę FreeBSD albo PS4.
-- Nie wydzielamy wspólnego kodu „na oko”.
+- We do not assume that a PS5 number has FreeBSD or PS4 semantics.
+- We do not extract shared code "by eye".
 
-## Niewiadome
+## Unknowns
 
-- Znaczenie dodatkowych pól procparam PS5 (+0x10 dolna połowa, +0x58): bead z S12.
-- Na czym M4.0 testuje exec: brak odszyfrowanego pliku wykonywalnego gry PS5 (bead z S12).
-- Semantyka syscalli PS5: S13 (`op-5ry.17`).
-- Harness PS5: S14 (`op-5ry.18`).
+- The meaning of the additional PS5 procparam fields (+0x10 lower half, +0x58): bead from S12.
+- What M4.0 tests exec on: no decrypted PS5 game executable (bead from S12).
+- Semantics of PS5 syscalls: S13 (`op-5ry.17`).
+- PS5 harness: S14 (`op-5ry.18`).
 - authinfo: S16 (`op-5ry.20`).
 
-## Źródła
+## Sources
 
 - orbatlas `atlas-shared/src/sce.rs`, `atlas-image/src/sce.rs`, decision-20.
 - ps4-abi abi-36; unemups4 `crates/loader/src/image.rs`, `linker.rs`.

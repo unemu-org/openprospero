@@ -1,287 +1,288 @@
-# S05: inicjalizacja libkernel i libc na PS4 11.00
+# S05: initialization of libkernel and libc on PS4 11.00
 
-Spike `op-5ry.9`. Data: 2026-10-18. Mac (M5 Pro), QEMU TCG, FreeBSD `stable/15` @ `03d26200a599`,
-gałąź `spike/s05` od `27d2eb0`.
+Spike `op-5ry.9`. Date: 2026-10-18. Mac (M5 Pro), QEMU TCG, FreeBSD `stable/15` @ `03d26200a599`,
+branch `spike/s05` from `27d2eb0`.
 
-Oznaczenia:
+Markers:
 
-- **MEASURED**: przebieg w VM (prototyp na gałęzi) albo pomiar orbdata/orbsdk.
-- **READ**: lokalna deasemblacja `libkernel.sprx` i `libSceLibcInternal.sprx` 11.00.
-- **ASSUMED**: wniosek, który nie został sprawdzony.
+- **MEASURED**: a run in the VM (prototype on the branch) or a measurement of orbdata/orbsdk;
+- **READ**: local disassembly of `libkernel.sprx` and `libSceLibcInternal.sprx` 11.00;
+- **ASSUMED**: a conclusion that has not been checked.
 
-Adresy to adresy wirtualne danej biblioteki i służą tylko jako odnośniki. Opis jest własnymi
-słowami, bez kodu i bajtów Sony. Klasy numerów pochodzą z S06 (`docs/research/s06-syscalls-orbis.md`).
+Addresses are virtual addresses of the given library and serve only as references. The description
+is in our own words, without code or Sony bytes. The syscall number classes come from S06
+(`docs/research/s06-syscalls-orbis.md`).
 
-## Wynik w skrócie
+## Summary
 
-**Prawdziwy libkernel 11.00 przechodzi w VM całą inicjalizację i wywołuje `main` homebrew
-(MEASURED).** Pusty program orbsdk (`int main(void) { return 7; }`) kończy się kodem **7**.
-Prototyp jest tylko na gałęzi `spike/s05`.
+**The real libkernel 11.00 runs the whole initialization in the VM and calls the homebrew `main`
+(MEASURED).** An empty orbsdk program (`int main(void) { return 7; }`) ends with exit code **7**.
+The prototype is only on the branch `spike/s05`.
 
-Przebieg (MEASURED, DTrace na `syscall:orbis`):
+Run (MEASURED, DTrace on `syscall:orbis`):
 
-- **838 wywołań**, w tym **43 różne numery**;
-- **17 sysctl**, w tym 5 przez nazwę: `kern.smp.cpus`, `kern.proc.ptc`, `kern.sched.cpusetsize`,
+- **838 calls**, including **43 different numbers**;
+- **17 sysctls**, of which 5 by name: `kern.smp.cpus`, `kern.proc.ptc`, `kern.sched.cpusetsize`,
   `machdep.tsc_freq`, `vm.ps4dev.trcmem_total`;
-- **44 otwarcia plików i urządzeń**, 16 różnych ścieżek;
-- **27 modułów** z `/system/common/lib`, które ładuje `libSceSysmodule` (`sceSysmodulePreloadModuleForLibkernel`);
-- 10 modułów ładuje 599: libkernel, `libSceLibcInternal`, `libSceGnmDriver` i ich zależności.
+- **44 opens of files and devices**, 16 different paths;
+- **27 modules** from `/system/common/lib` that `libSceSysmodule` loads (`sceSysmodulePreloadModuleForLibkernel`);
+- 10 modules are loaded by 599: libkernel, `libSceLibcInternal`, `libSceGnmDriver` and their dependencies.
 
-Statycznie (READ, punkt 2) inicjalizacja samego libkernel to 30 kroków od wejścia do skoku pod
-`AT_ENTRY`. Mapa kroków na syscalle, sysctl i pliki jest w tabelach punktu 2. libc
-(`libSceLibcInternal`) ma 3 kroki inicjalizacji przed `module_start`.
+Statically (READ, point 2) the initialization of libkernel alone is 30 steps from the entry to the
+jump to `AT_ENTRY`. The map of steps to syscalls, sysctls and files is in the tables of point 2.
+libc (`libSceLibcInternal`) has 3 initialization steps before `module_start`.
 
-**Blokery dla M3** (bez nich proces nie dochodzi do `main`; każdy był w VM błędem krytycznym, zanim
-go dodałem):
+**Blockers for M3** (without them the process does not reach `main`; each was a critical error in
+the VM before I added it):
 
-1. exec ładuje libkernel i startuje w jego wejściu (op-s98.1);
-2. 599 ładuje też zależności libkernel;
-3. import bez eksportu wiąże się z 0, zamiast przerywać ładowanie (op-s98.2; nowe ustalenie:
-   `libSceLibcInternal` importuje `fork` i 9 innych symboli, których libkernel nie eksportuje);
-4. sysctl app info `{1, 14, 35, pid}` i `{1, 14, 41}` w adapterze 202 (op-gf6.5);
-5. 557/558 `namedobj` (op-gf6.6) i 588 `mname` (op-gf6.8);
-6. 0x2000 `MAP_SYSTEM` w 477 i cała pamięć direct z S02: `/dev/dmem0..2`, 586, ioctl
+1. exec loads libkernel and starts at its entry (op-s98.1);
+2. 599 also loads the dependencies of libkernel;
+3. an import without an export binds to 0, instead of aborting the loading (op-s98.2; new finding:
+   `libSceLibcInternal` imports `fork` and 9 other symbols that libkernel does not export);
+4. sysctl app info `{1, 14, 35, pid}` and `{1, 14, 41}` in adapter 202 (op-gf6.5);
+5. 557/558 `namedobj` (op-gf6.6) and 588 `mname` (op-gf6.8);
+6. 0x2000 `MAP_SYSTEM` in 477 and all direct memory from S02: `/dev/dmem0..2`, 586, ioctl
    (op-gf6.7);
-7. syscalle FreeBSD wołane od pierwszych kroków: 20, 340, 165, 416, 432, 466, 5, 54
-   i pozostałe z punktu 5.
+7. FreeBSD syscalls called from the first steps: 20, 340, 165, 416, 432, 466, 5, 54
+   and the others from point 5.
 
-Wywołania, które zwracały `ENOSYS`, a libkernel i biblioteki szły dalej:
+Calls that returned `ENOSYS`, while libkernel and the libraries went on:
 
 - 587 `get_authinfo` (147×), 532 `regmgr_call` (6×), 610 `budget_get_ptype` (3×);
 - 487 `cpuset_getaffinity`, 482 `shm_open`;
 - 99 `netcontrol`, 113 `socketex`, 538 `evf_create`;
 - 593, 602, 612, 653 `blockpool_open`, 253 `issetugid`.
 
-Brakujące urządzenia (`/dev/gc`, `/dev/dipsw`, `/dev/notification*`, `/dev/camera`,
-`/dev/rng`) też nie zatrzymują startu. Biblioteki wypisują błąd i idą dalej.
+Missing devices (`/dev/gc`, `/dev/dipsw`, `/dev/notification*`, `/dev/camera`,
+`/dev/rng`) also do not stop the start. The libraries print an error and go on.
 
-## 1. Stos i auxv przy wejściu (READ, wejście 0x286c8 i funkcja 0x29780)
+## 1. Stack and auxv at entry (READ, entry 0x286c8 and function 0x29780)
 
-- Kernel startuje proces w wejściu libkernel (rozdział 04). Rejestry przy wejściu:
-  - `%rdi` = wskaźnik na `argc` na stosie (konwencja FreeBSD amd64: `exec_setregs` ustawia
-    `%rdi` na stos);
-  - `%rbp` libkernel sam zeruje.
-- Pierwsze wywołanie to **599**. Jeśli zwróci błąd, libkernel kończy proces pułapką `int $0x44`.
-  W VM daje to SIGBUS (MEASURED).
-- 0x29780 czyta ze stosu:
-  - `argc` z `ap[0]` i `argv` = `ap + 8`;
-  - `envp` = `ap + 8 × (argc + 2)`; zapisuje go w globalnej 0x8e420 (`environ`);
-  - za zerem kończącym `envp` są pary auxv. Wpisy typów 0–23 zbiera do tablicy na stosie.
-- **Z auxv używa tylko `AT_ENTRY` (9).** Zero albo brak kończy proces (`int $0x44`). Innych
-  pól auxv nie czyta (READ: jedyny odczyt tablicy to 0x299f7). `AT_PAGESZ`/`AT_PAGESIZES`
-  czytają dalej libc i `getpagesize` (S07).
-- Na koniec libkernel zeruje rejestry (MMX, AVX, ogólne) i skacze do `AT_ENTRY` z:
-  - `%rdi` = ten sam `ap`;
-  - `%rsi` = wskaźnik na funkcję sprzątającą 0x2a540 (procedura `atexit` libkernel).
+- The kernel starts the process at the libkernel entry (chapter 04). Registers at entry:
+  - `%rdi` = pointer to `argc` on the stack (FreeBSD amd64 convention: `exec_setregs` sets
+    `%rdi` to the stack);
+  - libkernel zeroes `%rbp` itself.
+- The first call is **599**. If it returns an error, libkernel ends the process with a trap `int $0x44`.
+  In the VM this gives SIGBUS (MEASURED).
+- 0x29780 reads from the stack:
+  - `argc` from `ap[0]` and `argv` = `ap + 8`;
+  - `envp` = `ap + 8 × (argc + 2)`; it stores it in the global 0x8e420 (`environ`);
+  - after the zero that ends `envp` come the auxv pairs. It collects the entries of types 0–23 into
+    a table on the stack.
+- **It uses only `AT_ENTRY` (9) from auxv.** Zero or missing ends the process (`int $0x44`). It does
+  not read other auxv fields (READ: the only read of the table is at 0x299f7). `AT_PAGESZ`/`AT_PAGESIZES`
+  are read later by libc and `getpagesize` (S07).
+- At the end libkernel zeroes the registers (MMX, AVX, general) and jumps to `AT_ENTRY` with:
+  - `%rdi` = the same `ap`;
+  - `%rsi` = pointer to the cleanup function 0x2a540 (libkernel's `atexit` procedure).
 
-  Zgadza się to z crt orbsdk: wejście dostaje `rdi = ap`, `rsi = cleanup`.
-- **procparam:** `sceKernelGetProcParam` (598) i `sceKernelGetCompiledSdkVersion` (598, wersja
-  SDK do globalnej 0x617a0) czyta libkernel. Z pól procparam korzysta potem libc, przez wskaźnik
-  na `_sceLibcParam` (READ `libSceLibcInternal` 0x28210, 0xaf020). orbsdk opisuje układ: 0x50 B,
-  magia „ORBI”, `sdk_version` i wskaźniki `libc_param`, `mem_param`, `fs_param`.
-  Kernel zwraca w 598 adres `PT_SCE_PROCPARAM` pliku wykonywalnego (S04, MEASURED w VM).
+  This matches the orbsdk crt: the entry gets `rdi = ap`, `rsi = cleanup`.
+- **procparam:** `sceKernelGetProcParam` (598) and `sceKernelGetCompiledSdkVersion` (598, SDK version
+  into the global 0x617a0) are read by libkernel. libc later uses the procparam fields, through a pointer
+  to `_sceLibcParam` (READ `libSceLibcInternal` 0x28210, 0xaf020). orbsdk describes the layout: 0x50 B,
+  magic "ORBI", `sdk_version` and the pointers `libc_param`, `mem_param`, `fs_param`.
+  The kernel returns in 598 the address of the `PT_SCE_PROCPARAM` of the executable (S04, MEASURED in the VM).
 
-## 2. Kolejność kroków libkernel (READ, 0x286c8 → 0x29780)
+## 2. Order of libkernel steps (READ, 0x286c8 → 0x29780)
 
-Numery syscalli z S06. „Klasa” to klasa z S06. Kroki w nawiasach kwadratowych są warunkowe.
+Syscall numbers from S06. "Class" is the class from S06. Steps in square brackets are conditional.
 
-| # | Krok (adres) | Wywołania kernela | Oczekiwany wynik | Klasa |
+| # | Step (address) | Kernel calls | Expected result | Class |
 |---|---|---|---|---|
-| 1 | wejście 0x286d2 | **599** `dynlib_process_needed_and_relocate` | 0; kernel ładuje i relokuje zależności (`libSceLibcInternal`, `libSceGnmDriver`, …) | sony |
-| 2 | 0xee40 | **202** sysctl `{CTL_KERN, 37}` (`kern.arandom`), 64 B | dokładnie 64 B, inaczej `abort` | freebsd |
-| 3 | 0x29780: stos, `environ`, auxv | — | `AT_ENTRY` ≠ 0 | — |
-| 4 | `sceKernelGetCompiledSdkVersion` (0x1a920) | **598** | procparam pliku wykonywalnego | sony |
+| 1 | entry 0x286d2 | **599** `dynlib_process_needed_and_relocate` | 0; the kernel loads and relocates the dependencies (`libSceLibcInternal`, `libSceGnmDriver`, …) | sony |
+| 2 | 0xee40 | **202** sysctl `{CTL_KERN, 37}` (`kern.arandom`), 64 B | exactly 64 B, otherwise `abort` | freebsd |
+| 3 | 0x29780: stack, `environ`, auxv | — | `AT_ENTRY` ≠ 0 | — |
+| 4 | `sceKernelGetCompiledSdkVersion` (0x1a920) | **598** | procparam of the executable | sony |
 | 5 | 0x2f640 | 20 `getpid`, 4 `write` (log) | — | freebsd |
-| 6 | 0x2afc0, lista modułów | **592** `dynlib_get_list`, **608** `get_info_ex` | uchwyty w kolejności `DT_INIT` | sony |
-| 7 | `sceKernelGetAppInfo` (0x1e060) | **202** sysctl `{CTL_KERN, KERN_PROC, 35, pid}`, 0x48 B | struktura app info do 0x8e488 (bit 0x2 w +4 zmienia podpowiedź adresu w `mmap`, S02) | adapter: we FreeBSD 35 to `KERN_PROC_ENV` |
+| 6 | 0x2afc0, module list | **592** `dynlib_get_list`, **608** `get_info_ex` | handles in the `DT_INIT` order | sony |
+| 7 | `sceKernelGetAppInfo` (0x1e060) | **202** sysctl `{CTL_KERN, KERN_PROC, 35, pid}`, 0x48 B | app info structure into 0x8e488 (bit 0x2 at +4 changes the address hint in `mmap`, S02) | adapter: in FreeBSD 35 is `KERN_PROC_ENV` |
 | 8 | `sceKernelTitleWorkaroundIsEnabled` | (sysctl/app info) | — | — |
-| 9 | `_malloc_init` (import z libc) | wywołania libc | — | — |
-| 10 | `sceKernelIsInSandbox`, `sceKernelGetFsSandboxRandomWord` | **585** `is_in_sandbox`, **602** `randomized_path` | ścieżka `/%s/common/lib/libSceSysmodule.sprx` albo `/system/common/lib/libSceSysmodule.sprx` | sony |
-| 11 | 0x332c0, ładowanie libSceSysmodule | **594** `dynlib_load_prx`, **591** `dlsym`, 5/6 open/close, 54 ioctl, 588 `mname` | moduł załadowany | sony/freebsd |
+| 9 | `_malloc_init` (import from libc) | libc calls | — | — |
+| 10 | `sceKernelIsInSandbox`, `sceKernelGetFsSandboxRandomWord` | **585** `is_in_sandbox`, **602** `randomized_path` | path `/%s/common/lib/libSceSysmodule.sprx` or `/system/common/lib/libSceSysmodule.sprx` | sony |
+| 11 | 0x332c0, loading libSceSysmodule | **594** `dynlib_load_prx`, **591** `dlsym`, 5/6 open/close, 54 ioctl, 588 `mname` | module loaded | sony/freebsd |
 | 12 | 0x29b77, `get_module_info_list` | **592**, **608** | — | sony |
-| 13 | `_rtld_allocate_tls_for_primary_thread` (0x2b6d0, 0x292b0) | 477 `mmap` (TLS), **165** `sysarch(AMD64_SET_FSBASE)` | TCB pod `%fs:0` (S04) | adapter/freebsd |
-| 14 | 0x33770 | 340 `sigprocmask`, 416 `sigaction`, 454 `_umtx_op` | sygnały i pierwszy wątek | freebsd/undecided |
-| 15 | `call_preloaded_init` (0x2a440) | **591**, **649** `get_obj_member`, **652** | `DT_INIT` i `module_start` modułów załadowanych przez 599 | sony |
+| 13 | `_rtld_allocate_tls_for_primary_thread` (0x2b6d0, 0x292b0) | 477 `mmap` (TLS), **165** `sysarch(AMD64_SET_FSBASE)` | TCB under `%fs:0` (S04) | adapter/freebsd |
+| 14 | 0x33770 | 340 `sigprocmask`, 416 `sigaction`, 454 `_umtx_op` | signals and the first thread | freebsd/undecided |
+| 15 | `call_preloaded_init` (0x2a440) | **591**, **649** `get_obj_member`, **652** | `DT_INIT` and `module_start` of the modules loaded by 599 | sony |
 | 16 | 0x1d50 | **596** `dynlib_do_copy_relocations` | 0 | sony |
 | 17 | `sceKernelGetProcParam` | **598** | — | sony |
 | 18 | `sceKernelSetProcessName`, `scePthreadSelf/SetName/Setprio` | **464** `thr_set_name`, **466** `rtprio_thread` | — | freebsd |
-| 19 | `__sys_workaround8849` | **605** | 0 ustawia flagę 0x71274 | sony |
-| 20 | 0x29fe8 | **202** sysctl `{CTL_KERN, KERN_PROC, 41}`, 4 B | wartość 32-bitowa (znaczenie nieznane; we FreeBSD 41 to `KERN_PROC_SIGTRAMP` z pid) | adapter |
-| 21 | [sandbox] | **585**, **602** | ścieżka `libSceDbgUBSanitizer.sprx` (warunkowo) | sony |
-| 22 | `sceKernelLoadStartModuleForSysmodule` ×2 | **594**, 591, `module_start` | moduły systemowe | sony |
-| 23 | `sceSysmoduleIsCameraPreloaded` (dlsym, wywołanie) | 591 | — | sony |
-| 24 | `sceKernelGetDirectMemorySize` | **586**(−1), open `/dev/dmem0..2`, ioctl 0x4008800a, **653** `blockpool_open` (S02) | rozmiar puli; błąd = `exit(1)` | sony |
+| 19 | `__sys_workaround8849` | **605** | 0 sets the flag 0x71274 | sony |
+| 20 | 0x29fe8 | **202** sysctl `{CTL_KERN, KERN_PROC, 41}`, 4 B | 32-bit value (meaning unknown; in FreeBSD 41 is `KERN_PROC_SIGTRAMP` with a pid) | adapter |
+| 21 | [sandbox] | **585**, **602** | path `libSceDbgUBSanitizer.sprx` (conditional) | sony |
+| 22 | `sceKernelLoadStartModuleForSysmodule` ×2 | **594**, 591, `module_start` | system modules | sony |
+| 23 | `sceSysmoduleIsCameraPreloaded` (dlsym, call) | 591 | — | sony |
+| 24 | `sceKernelGetDirectMemorySize` | **586**(−1), open `/dev/dmem0..2`, ioctl 0x4008800a, **653** `blockpool_open` (S02) | pool size; an error = `exit(1)` | sony |
 | 25 | `sceKernelAvailableDirectMemorySize` | ioctl 0xc0208016 | — | sony |
 | 26 | 0x360e0 | **532** `regmgr_call` | — | sony |
-| 27 | `sceSysmodulePreloadModuleForLibkernel` (dlsym, wywołanie) | 591; moduły z sysmodule | — | sony |
+| 27 | `sceSysmodulePreloadModuleForLibkernel` (dlsym, call) | 591; modules from sysmodule | — | sony |
 | 28 | `sceKernelIsNeoMode`, 0x1e590, 0x1f510 | **587** `get_authinfo` | — | sony |
 | 29 | [`sceKernelReserveSystemDirectMemory`] | ioctl 0x4008800a, 0xc010801a | — | sony |
-| 30 | skok do `AT_ENTRY` | — | `rdi = ap`, `rsi = 0x2a540` | — |
+| 30 | jump to `AT_ENTRY` | — | `rdi = ap`, `rsi = 0x2a540` | — |
 
-Sysctl używane przez inicjalizację:
+Sysctls used by the initialization:
 
-| MIB / nazwa | Gdzie | Oczekiwane |
+| MIB / name | Where | Expected |
 |---|---|---|
-| `{1, 37}` kern.arandom | krok 2 | 64 B |
-| `{1, 14, 35, pid}` | krok 7 | 0x48 B app info (Sony) |
-| `{1, 14, 41}` | krok 20 | 4 B (Sony) |
-| `vm.ps4dev.trcmem_total`, `vm.ps4dev.trcmem_avail` | inicjalizacja dmem (S02) | MIB; brak nie jest błędem |
+| `{1, 37}` kern.arandom | step 2 | 64 B |
+| `{1, 14, 35, pid}` | step 7 | 0x48 B app info (Sony) |
+| `{1, 14, 41}` | step 20 | 4 B (Sony) |
+| `vm.ps4dev.trcmem_total`, `vm.ps4dev.trcmem_avail` | dmem initialization (S02) | MIB; absence is not an error |
 | `hw.pagesize` | libc, `getpagesize` (S07) | 16384 |
-| `vm.budgets.mlock_*`, `kern.dmem.game_budget_limit` | eksporty pamięci (S02) | budżety |
+| `vm.budgets.mlock_*`, `kern.dmem.game_budget_limit` | memory exports (S02) | budgets |
 
-Pliki i urządzenia:
+Files and devices:
 
-| Ścieżka | Krok |
+| Path | Step |
 |---|---|
-| `/system/common/lib/libSceLibcInternal.sprx`, `libSceGnmDriver.sprx` (DT_NEEDED libkernel), `libkernel.sprx` | 599 |
-| `/system/common/lib/libSceSysmodule.sprx` albo `/<randomized>/common/lib/…` | 10–11 |
-| `/system/common/lib/libSceDbgUBSanitizer.sprx` (warunkowo) | 21 |
+| `/system/common/lib/libSceLibcInternal.sprx`, `libSceGnmDriver.sprx` (DT_NEEDED of libkernel), `libkernel.sprx` | 599 |
+| `/system/common/lib/libSceSysmodule.sprx` or `/<randomized>/common/lib/…` | 10–11 |
+| `/system/common/lib/libSceDbgUBSanitizer.sprx` (conditional) | 21 |
 | `/dev/dmem0`, `/dev/dmem1`, `/dev/dmem2` | 24 (S02) |
-| `/dev/dipsw` | `EnableDmemAliasing` (S02), nie w inicjalizacji |
+| `/dev/dipsw` | `EnableDmemAliasing` (S02), not in the initialization |
 
-Globalne libkernel ustawiane po drodze (READ):
+Libkernel globals set along the way (READ):
 
 - 0x8e420 `environ`;
-- 0x617a0 wersja SDK;
+- 0x617a0 SDK version;
 - 0x8e488 app info;
-- 0x8e418 lista modułów;
-- 0x71274 flaga workaround 8849;
-- 0x71278 / 0x7127c etapy startu;
-- 0x5803c / 0x58038 kontener i fd dmem (S02);
-- 0x580b0 fd blockpool.
+- 0x8e418 module list;
+- 0x71274 workaround 8849 flag;
+- 0x71278 / 0x7127c start stages;
+- 0x5803c / 0x58038 container and dmem fd (S02);
+- 0x580b0 blockpool fd.
 
-## 3. Inicjalizacja libc (`libSceLibcInternal.sprx`, READ)
+## 3. Initialization of libc (`libSceLibcInternal.sprx`, READ)
 
-`libSceLibcInternal` to libc ładowana do każdego procesu (orbsdk doc-19). Ładuje ją 599 jako
-DT_NEEDED libkernel. Homebrew orbsdk ma własną, statyczną libc (MEASURED: `empty.oelf` potrzebuje
-tylko `libkernel.prx`). Inicjalizację uruchamia krok 15 libkernel:
+`libSceLibcInternal` is the libc loaded into every process (orbsdk doc-19). 599 loads it as the
+DT_NEEDED of libkernel. The homebrew orbsdk has its own static libc (MEASURED: `empty.oelf` needs
+only `libkernel.prx`). Step 15 of libkernel runs the initialization:
 
-1. `_init` (adres 0) uruchamia tablicę z 0x145ff8. Wpis 0x940 tworzy mutex `Atexit`, czyta
-   procparam (`_sceLibcParam`) i ustawia muteksy `std::execution`.
-2. Konstruktory, od końca tablicy: 0x4baf0, 0x48130 (lokalizacje: `setlocale`, fasety), 0x83260
-   (atrybuty wątku głównego i afinicja), 0x829f0.
-3. `module_start` (trzeci argument `_init`, S04).
+1. `_init` (address 0) runs the table from 0x145ff8. Entry 0x940 creates the `Atexit` mutex, reads
+   procparam (`_sceLibcParam`) and sets the `std::execution` mutexes.
+2. Constructors, from the end of the table: 0x4baf0, 0x48130 (locales: `setlocale`, facets), 0x83260
+   (main thread attributes and affinity), 0x829f0.
+3. `module_start` (third argument of `_init`, S04).
 
-Wywołania kernela libc idą przez libkernel:
+Kernel calls from libc go through libkernel:
 
-- muteksy i warunki `scePthread*` (454 `_umtx_op`);
-- afinicja (487 `cpuset_getaffinity`);
+- mutexes and `scePthread*` conditions (454 `_umtx_op`);
+- affinity (487 `cpuset_getaffinity`);
 - procparam (598);
-- wersja SDK (598).
+- SDK version (598).
 
-Bez `_sceLibcParam` libc się nie inicjalizuje (orbsdk doc-19).
+Without `_sceLibcParam` libc does not initialize (orbsdk doc-19).
 
-## 4. Prototyp na gałęzi: prawdziwy libkernel w VM
+## 4. Prototype on the branch: real libkernel in the VM
 
-Gałąź `spike/s05`, nie trafia do `main`.
+Branch `spike/s05`, not merged into `main`.
 
-Zmiany prototypu:
+Changes in the prototype:
 
-- `imgact_sce.c`: przy `debug.sce_exec_libkernel=1` exec ładuje
-  `/system/common/lib/libkernel.sprx` przez loader S04. Startuje w wejściu libkernel, a w
-  `AT_ENTRY` daje wejście pliku wykonywalnego; `AT_BASE` = baza libkernel.
+- `imgact_sce.c`: with `debug.sce_exec_libkernel=1` exec loads
+  `/system/common/lib/libkernel.sprx` through the S04 loader. It starts at the libkernel entry, and
+  in `AT_ENTRY` it gives the entry of the executable; `AT_BASE` = base of libkernel.
 - `sce_dynlib*.c`:
-  - 599 ładuje zależności każdego załadowanego obiektu;
-  - niezwiązany import wiąże się z 0 i trafia do logu.
-- Tablica Orbis:
+  - 599 loads the dependencies of every loaded object;
+  - an unbound import binds to 0 and goes to the log.
+- Orbis table:
   - FreeBSD (NOPROTO): 3, 20, 121, 232, 240, 331, 340, 416, 431, 432, 433, 454, 455, 464, 466,
     478;
-  - zaślepki Sony (`sce_s05.c`, wartości ASSUMED): 585 → 0, 605 → 0, 557 → kolejne id,
+  - Sony stubs (`sce_s05.c`, values ASSUMED): 585 → 0, 605 → 0, 557 → next id,
     558 → 0, 588 → 0;
-  - sysctl 35/41 zwracają zera.
-- Wzięte z `spike/s02` (cherry-pick `ca4d8c1`): `/dev/dmem0..2`, 5, 54, 75, 572, 586, 643
-  i tłumaczenie bitów 477.
+  - sysctls 35/41 return zeros.
+- Taken from `spike/s02` (cherry-pick `ca4d8c1`): `/dev/dmem0..2`, 5, 54, 75, 572, 586, 643
+  and the translation of the 477 bits.
 - `tests/orbis/run_s05.py`:
-  - obraz VM z lokalnymi bibliotekami 11.00 (`IMAGE_EXTRA`, poza repozytorium);
-  - DTrace na wszystkie `syscall:orbis`, z `copyinstr` dla `open`/`dynlib_load_prx` i nazw
-    sysctl;
-  - kolejne iteracje podają moduły jądra z dysku FAT, więc obraz budowany jest raz.
+  - VM image with the local 11.00 libraries (`IMAGE_EXTRA`, outside the repository);
+  - DTrace on all `syscall:orbis`, with `copyinstr` for `open`/`dynlib_load_prx` and sysctl names;
+  - successive iterations pass the kernel modules from a FAT disk, so the image is built once.
 
-Przebieg iteracji (każda kończyła się na kolejnym brakującym elemencie):
+Run of the iterations (each one stopped at the next missing element):
 
-| Iteracja | Gdzie stanęła | Co dodałem |
+| Iteration | Where it stopped | What I added |
 |---|---|---|
-| 1 | 599: `libkernel: cannot bind ZT4ODD2Ts9o` (`Need_sceLibcInternal`) | 599 ładuje zależności libkernel |
-| 2 | 599: `libSceLibcInternal: cannot bind fork` | niezwiązany import → 0 |
-| 3 | `getpid` ENOSYS → sysctl app info z pid −1 → `int $0x44` (SIGBUS) | 20, 340 i inne FreeBSD; sysctl 35/41 |
+| 1 | 599: `libkernel: cannot bind ZT4ODD2Ts9o` (`Need_sceLibcInternal`) | 599 loads the dependencies of libkernel |
+| 2 | 599: `libSceLibcInternal: cannot bind fork` | unbound import → 0 |
+| 3 | `getpid` ENOSYS → sysctl app info with pid −1 → `int $0x44` (SIGBUS) | 20, 340 and others from FreeBSD; sysctl 35/41 |
 | 4 | 557 ENOSYS → SIGBUS | 557/558 |
-| 5 | `mmap(0x880000000, 16 MiB, RW, MAP_ANON \| MAP_SYSTEM)` EINVAL → `mdbg_service(3)` → SIGILL | 0x2000 zdejmowane |
+| 5 | `mmap(0x880000000, 16 MiB, RW, MAP_ANON \| MAP_SYSTEM)` EINVAL → `mdbg_service(3)` → SIGILL | 0x2000 removed |
 | 6 | 588 ENOSYS → SIGILL | 588 |
-| 7 | `open` ENOSYS przy `/dev/dmem*` → „failed to choose direct memory pool” → `exit(1)` | S02: dmem, 5, 54, 586 |
-| 8 | **`main` wywołane, kod 7** | — |
+| 7 | `open` ENOSYS on `/dev/dmem*` → "failed to choose direct memory pool" → `exit(1)` | S02: dmem, 5, 54, 586 |
+| 8 | **`main` called, code 7** | — |
 
-Kolejność z ostatniego przebiegu (MEASURED; skrót, pełny log w `obj/s05-r4/s05.txt`):
+Order from the last run (MEASURED; summary, full log in `obj/s05-r4/s05.txt`):
 
 1. 599 → sysctl `kern.arandom` (64 B) → 598 → 340 → 592 → 608 ×10;
 2. 20 + sysctl `{1, 14, 35, pid}` ×2 → 598, 610, 532, 587;
-3. 557 + `mmap(0x880000000, 16 MiB, MAP_SYSTEM)` + 588 (sterta libc w pamięci systemowej);
-4. 585 → sysctl `kern.smp.cpus` i `{6, 7}` `hw.pagesize` → 432 `thr_self` → `mmap` stosu
+3. 557 + `mmap(0x880000000, 16 MiB, MAP_SYSTEM)` + 588 (libc heap in system memory);
+4. 585 → sysctl `kern.smp.cpus` and `{6, 7}` `hw.pagesize` → 432 `thr_self` → `mmap` of the stack
    (16 KiB) → 466 → 165 `sysarch` (fsbase) → 416 → 340 ×3;
-5. 591 `module_start` dla każdego modułu (ESRCH, bez skutków), sysctl `kern.proc.ptc` (ENOENT),
+5. 591 `module_start` for each module (ESRCH, no effect), sysctl `kern.proc.ptc` (ENOENT),
    `open /dev/console`;
-6. 557 ×12 (muteksy libc) → sysctl `kern.sched.cpusetsize` → 487;
-7. `open /dev/gc` (ENOENT) i ioctl `/dev/gc` (`Gnm Initialize() error:0`), czyli to
-   `libSceGnmDriver`, DT_NEEDED libkernel;
+6. 557 ×12 (libc mutexes) → sysctl `kern.sched.cpusetsize` → 487;
+7. `open /dev/gc` (ENOENT) and ioctl `/dev/gc` (`Gnm Initialize() error:0`), that is
+   `libSceGnmDriver`, DT_NEEDED of libkernel;
 8. sysctl `vm.ps4dev.trcmem_total` (ENOENT) → 586(−1) → open `/dev/dmem0..2` → ioctl 0x4008800a
-   → 653 (ENOSYS, „failed to initialize blockpool”);
-9. ioctl 0xc0288001 (przydział) → `mmap(0xfe0000000, 64 KiB, prot 0x13, …)` + 588 + `mprotect`
+   → 653 (ENOSYS, "failed to initialize blockpool");
+9. ioctl 0xc0288001 (allocation) → `mmap(0xfe0000000, 64 KiB, prot 0x13, …)` + 588 + `mprotect`
    (0x10, GPU-R);
-10. 594 `libSceSysmodule.sprx`, potem 26 modułów preload. Każdy otwiera `/dev/dipsw`; niektóre
-    otwierają `/app0/sce_discmap*.plt`, `/dev/notification0/1`, `/dev/camera`, `/dev/rng`;
-    `libSceNpCommon` potrzebuje `libSceDipsw` (brak w zrzucie `common/lib`);
-11. crt orbsdk: `/data/*-env.txt`;
+10. 594 `libSceSysmodule.sprx`, then 26 preloaded modules. Each opens `/dev/dipsw`; some
+    open `/app0/sce_discmap*.plt`, `/dev/notification0/1`, `/dev/camera`, `/dev/rng`;
+    `libSceNpCommon` needs `libSceDipsw` (missing from the `common/lib` dump);
+11. orbsdk crt: `/data/*-env.txt`;
 12. `main` → `_exit(7)`.
 
-## 5. Lista dla kernela (checklista M2/M3)
+## 5. List for the kernel (M2/M3 checklist)
 
-Co kernel musi dać, żeby oryginalny libkernel z libc doszedł do `main`. Klasy z S06.
-✔ oznacza element, który już jest na `main`.
+What the kernel must provide for the original libkernel with libc to reach `main`. Classes from S06.
+✔ marks an element that is already on `main`.
 
-| # | Element | Klasa | Bead |
+| # | Element | Class | Bead |
 |---|---|---|---|
-| 1 | exec: libkernel z `/system/common/lib`, start w jego wejściu, `AT_ENTRY`, `AT_BASE`, `rdi` = stos | personality | op-s98.1 |
-| 2 | 599: zależności wszystkich obiektów, w tym libkernel (`libSceLibcInternal`, `libSceGnmDriver` + ich zależności, 10 modułów) | sony | op-s98.2 |
-| 3 | Wiązanie importu bez eksportu: zachowanie konsoli nieznane (prototyp: 0) | sony | **nowy** (S04 dalej) |
-| 4 | 592, 608, 598, 591, 649, 594, 596 (dynlib z S04) | sony | ✔ S04 / op-s98.2 |
-| 5 | 202: `kern.arandom` 64 B, `hw.pagesize`, `{1, 14, 35, pid}` app info 0x48 B, `{1, 14, 41}` 4 B, `kern.smp.cpus`, `kern.sched.cpusetsize`, `machdep.tsc_freq`, `kern.proc.ptc`, `vm.ps4dev.trcmem_*` | adapter | op-gf6.5 (35), **nowy** (41, ptc, trcmem) |
+| 1 | exec: libkernel from `/system/common/lib`, start at its entry, `AT_ENTRY`, `AT_BASE`, `rdi` = stack | personality | op-s98.1 |
+| 2 | 599: dependencies of all objects, including libkernel (`libSceLibcInternal`, `libSceGnmDriver` + their dependencies, 10 modules) | sony | op-s98.2 |
+| 3 | Binding of an import without an export: console behaviour unknown (prototype: 0) | sony | **new** (S04 continues) |
+| 4 | 592, 608, 598, 591, 649, 594, 596 (dynlib from S04) | sony | ✔ S04 / op-s98.2 |
+| 5 | 202: `kern.arandom` 64 B, `hw.pagesize`, `{1, 14, 35, pid}` app info 0x48 B, `{1, 14, 41}` 4 B, `kern.smp.cpus`, `kern.sched.cpusetsize`, `machdep.tsc_freq`, `kern.proc.ptc`, `vm.ps4dev.trcmem_*` | adapter | op-gf6.5 (35), **new** (41, ptc, trcmem) |
 | 6 | 557/558 | sony | op-gf6.6 |
 | 7 | 588 `mname` | sony | op-gf6.8 |
-| 8 | 477 z `MAP_SYSTEM`, GPU `prot`, dmem; 73/74; 586; `/dev/dmem0..2`; ioctl S02 | adapter/sony | op-gf6.7 |
-| 9 | 653 `blockpool_open` (bez niego libkernel pisze błąd i idzie dalej) | sony | op-gf6.8 |
-| 10 | FreeBSD: 3, 4, 5, 6, 20, 54, 121, 165, 232, 240, 331, 340, 416, 431, 432, 433, 454, 455, 464, 466, 478 | freebsd | **nowy** (M3.1: tabela z S06) |
-| 11 | 585 `is_in_sandbox` (0), 605 `workaround8849` (0) | sony | **nowy** |
+| 8 | 477 with `MAP_SYSTEM`, GPU `prot`, dmem; 73/74; 586; `/dev/dmem0..2`; ioctl S02 | adapter/sony | op-gf6.7 |
+| 9 | 653 `blockpool_open` (without it libkernel writes an error and goes on) | sony | op-gf6.8 |
+| 10 | FreeBSD: 3, 4, 5, 6, 20, 54, 121, 165, 232, 240, 331, 340, 416, 431, 432, 433, 454, 455, 464, 466, 478 | freebsd | **new** (M3.1: table from S06) |
+| 11 | 585 `is_in_sandbox` (0), 605 `workaround8849` (0) | sony | **new** |
 | 12 | 587, 610 (authinfo, ptype) | sony | op-gf6.5 |
-| 13 | 532 `regmgr_call`, 612, 593, 602 | sony | **nowy** (usługi M3) |
-| 14 | 487 `cpuset_getaffinity`, 482 `shm_open` (COMPAT12), 253 `issetugid` | freebsd | **nowy** (razem z 10) |
-| 15 | Urządzenia, których brak nie blokuje: `/dev/gc` (M5), `/dev/dipsw`, `/dev/notification0/1`, `/dev/camera`, `/dev/rng`, `/dev/console` | — | **nowy** (`dipsw` + `console` dla M3) |
-| 16 | Pliki: `/app0/sce_discmap*.plt` (montowanie `/app0`) | — | op-gf6.3 |
+| 13 | 532 `regmgr_call`, 612, 593, 602 | sony | **new** (M3 services) |
+| 14 | 487 `cpuset_getaffinity`, 482 `shm_open` (COMPAT12), 253 `issetugid` | freebsd | **new** (together with 10) |
+| 15 | Devices whose absence does not block: `/dev/gc` (M5), `/dev/dipsw`, `/dev/notification0/1`, `/dev/camera`, `/dev/rng`, `/dev/console` | — | **new** (`dipsw` + `console` for M3) |
+| 16 | Files: `/app0/sce_discmap*.plt` (mounting `/app0`) | — | op-gf6.3 |
 
-## 6. Eksperymenty na konsolę
+## 6. Experiments on the console
 
-`s05_init_values.c` (E1; buduje się regułami ps4-abi, MEASURED 12 184 B). Payload działa po
-inicjalizacji, więc zadaje te same pytania ponownie:
+`s05_init_values.c` (E1; builds with the ps4-abi rules, MEASURED 12 184 B). The payload runs after
+initialization, so it asks the same questions again:
 
 - V1: `kern.arandom` 64 B;
-- V2: app info `{1, 14, 35, pid}` (0x48 B, surowo);
+- V2: app info `{1, 14, 35, pid}` (0x48 B, raw);
 - V3: `{1, 14, 41}`;
-- V4: auxv procesu przez `{1, 14, 36, pid}`;
-- V5: 598, procparam (10 qwordów), wersja SDK;
+- V4: process auxv through `{1, 14, 36, pid}`;
+- V5: 598, procparam (10 qwords), SDK version;
 - V6: 585, 602, 586(−1), 612, 605.
 
-## 7. Otwarte pytania
+## 7. Open questions
 
-1. Treść app info (35) i wartości `{1, 14, 41}` (E1 V2, V3).
-2. Jak konsola wiąże import bez eksportu (`fork` w `libSceLibcInternal`; libkernel go nie
-   eksportuje). Prototyp wiąże go z 0.
-3. Które moduły ładuje `sceSysmodulePreloadModuleForLibkernel`.
-4. Czy `libSceGnmDriver` (DT_NEEDED libkernel) jest ładowany w każdym procesie i z jakimi
-   zależnościami.
+1. The content of app info (35) and the values of `{1, 14, 41}` (E1 V2, V3).
+2. How the console binds an import without an export (`fork` in `libSceLibcInternal`; libkernel does
+   not export it). The prototype binds it to 0.
+3. Which modules `sceSysmodulePreloadModuleForLibkernel` loads.
+4. Whether `libSceGnmDriver` (DT_NEEDED of libkernel) is loaded in every process, and with which
+   dependencies.
 
-## Kroki na Legionie
+## Steps on the Legion
 
-`ACCEL=kvm python3 tests/orbis/run_s05.py --exe <empty.oelf>` (tylko gałąź `spike/s05`; biblioteki
-z lokalnego zrzutu 11.00, nigdy w repozytorium).
+`ACCEL=kvm python3 tests/orbis/run_s05.py --exe <empty.oelf>` (only the `spike/s05` branch; libraries
+from the local 11.00 dump, never in the repository).
 
-## Czas
+## Time
 
-Około 5 godzin (statycznie 1,5 h, prototyp i 10 przebiegów VM 3,5 h) przy limicie 4 dni.
+About 5 hours (static 1.5 h, prototype and 10 VM runs 3.5 h) against a limit of 4 days.

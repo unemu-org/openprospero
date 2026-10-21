@@ -3,7 +3,7 @@
  *
  * Orbis (PS4 11.00) personality: the sysentvec and the handler for unknown
  * system calls. Executables reach it through imgact_sce (sys/compat/sce).
- * docs/architecture/03-personality.md, 10-diagnostyka.md.
+ * docs/architecture/03-personality.md, 10-diagnostics.md.
  */
 
 /* First: FreeBSD's types held to the Orbis layout (generated; it sets the

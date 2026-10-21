@@ -1,235 +1,231 @@
-# opgpu-vhost: odporność back endu i BAR 4 jako pamięć współdzielona
+# opgpu-vhost: back end robustness and BAR 4 as shared memory
 
-Zadanie `op-5ry.34`. Data: 2026-10-17. Mac (M5 Pro), QEMU 11.1.2 (`tools/qemu/build-qemu-macos.sh`,
-łatka kick-pipe), TCG, `-cpu EPYC-Rome`, 4 vCPU. Gałąź `spike/vhost-robust` od `417210a`.
+Task `op-5ry.34`. Date: 2026-10-17. Mac (M5 Pro), QEMU 11.1.2 (`tools/qemu/build-qemu-macos.sh`,
+kick-pipe patch), TCG, `-cpu EPYC-Rome`, 4 vCPU. Branch `spike/vhost-robust` from `417210a`.
 
-Oznaczenia:
+Markers:
 
-- **MEASURED**: uruchomione tutaj (`tests/vhost/run_robust.py`, `tests/vhost/run_s09.py`);
-- **READ**: przeczytane w kodzie QEMU;
-- **ASSUMED**: wniosek.
+- **MEASURED**: run here (`tests/vhost/run_robust.py`, `tests/vhost/run_s09.py`);
+- **READ**: read in the QEMU code;
+- **ASSUMED**: a conclusion.
 
-## Sprzeczności i zmiany w QEMU (najpierw)
+## Contradictions and changes in QEMU (first)
 
-1. **Restart back endu nie jest wspierany przez `vhost-user-test-device-pci` w QEMU 11.1.2** (READ,
-   MEASURED). Rozdział 09 tego nie zakłada, ale też o tym nie mówi.
-   - `vhost-user-base` nie ma reconnectu. `vub_connect()` nie woła drugi raz `vhost_dev_init()`,
-     realize nie czeka na połączenie (brak `qemu_chr_fe_wait_connected`), a `vub->connected` po
-     realize jest `false`, więc `vub_disconnect()` niczego nie sprząta
-     (`hw/virtio/vhost-user-base.c`). `vhost-user-blk` ma to wszystko.
-   - Napisałem łatkę `tools/qemu/patches/vhost-user-base-reconnect.patch` (wzór z
-     `vhost-user-blk`). Jest opcjonalna w skrypcie buildu (`QEMU_EXTRA`) i nie wchodzi do ADR-011.
-     Na macOS nie pomogła: QEMU w ogóle nie zauważył śmierci back endu (sekcja 1). Na Linuksie jest
-     do sprawdzenia.
-   - Bez łatki `reconnect-ms=` na chardevie psuje start urządzenia:
-     `vhost_backend_init failed: Protocol error`, bo realize nie czeka na gniazdo.
-2. **Reset urządzenia przez gościa po śmierci back endu kończy QEMU** (MEASURED, z łatką i bez):
+1. **Restarting the back end is not supported by `vhost-user-test-device-pci` in QEMU 11.1.2** (READ,
+   MEASURED). Chapter 09 does not assume this, but does not say it either.
+   - `vhost-user-base` has no reconnect. `vub_connect()` does not call `vhost_dev_init()` a second time,
+     realize does not wait for the connection (no `qemu_chr_fe_wait_connected`), and `vub->connected` is
+     `false` after realize, so `vub_disconnect()` cleans up nothing
+     (`hw/virtio/vhost-user-base.c`). `vhost-user-blk` has all of this.
+   - I wrote the patch `tools/qemu/patches/vhost-user-base-reconnect.patch` (modelled on
+     `vhost-user-blk`). It is optional in the build script (`QEMU_EXTRA`) and is not part of ADR-011.
+     On macOS it did not help: QEMU did not notice the death of the back end at all (section 1). On
+     Linux it still has to be checked.
+   - Without the patch, `reconnect-ms=` on the chardev breaks device start:
+     `vhost_backend_init failed: Protocol error`, because realize does not wait for the socket.
+2. **A device reset by the guest after the back end dies ends QEMU** (MEASURED, with and without the patch):
    - `Failed to write msg`, `vhost VQ 0 ring restore failed: -22`;
-   - potem `Assertion failed: (i != mr->ioeventfd_nb), function memory_region_del_eventfd`;
-   - opgpu(4) nie może więc robić resetu jako sposobu naprawy, przynajmniej na macOS.
-3. **BAR 4 działa na macOS bez zmian w QEMU**, z dwoma obejściami w back endzie (sekcja 2):
-   - region musi być zwykłym plikiem, nie obiektem `shm_open`;
-   - `SHMEM_MAP` można wysłać dopiero po starcie kolejki.
-   Oba omijają błędy QEMU, które warto zgłosić upstream (propozycja beada).
+   - then `Assertion failed: (i != mr->ioeventfd_nb), function memory_region_del_eventfd`;
+   - so opgpu(4) cannot use a reset as a way of repair, at least on macOS.
+3. **BAR 4 works on macOS without changes in QEMU**, with two workarounds in the back end (section 2):
+   - the region must be a plain file, not an `shm_open` object;
+   - `SHMEM_MAP` can be sent only after the queue has started.
+   Both avoid QEMU errors that are worth reporting upstream (bead proposal).
 
-## Wynik w skrócie
+## Summary of results
 
-**Restart back endu: niewspierany (na macOS QEMU nie zauważa martwego back endu, a reset gościa
-kończy QEMU). BAR 4: działa na macOS.**
+**Back end restart: unsupported (on macOS QEMU does not notice a dead back end, and a guest reset
+ends QEMU). BAR 4: works on macOS.**
 
-- **Odporność back endu:**
-  - zastąpione deskryptory call są zamykane bezpiecznie: liczba otwartych fd stoi na 8 przez 11
-    startów kolejki (MEASURED);
-  - SEG_MAX dla blk: odczyt sekwencyjny około 3,2 GB/s zamiast 291 MB/s (MEASURED; czas `dd` ma
-    rozdzielczość 10 ms);
-  - INFLIGHT_SHMFD jest bezużyteczne dla tego urządzenia: QEMU go nie używa (READ).
+- **Back end robustness:**
+  - replaced call descriptors are closed safely: the number of open fds stays at 8 over 11
+    queue starts (MEASURED);
+  - SEG_MAX for blk: sequential read about 3.2 GB/s instead of 291 MB/s (MEASURED; `dd` timing has
+    10 ms resolution);
+  - INFLIGHT_SHMFD is useless for this device: QEMU does not use it (READ).
 - **BAR 4** (256 MB, MEASURED):
-  - gość pisze do niego z tą samą prędkością co do zwykłego RAM (1,8–2,2 GB/s, ograniczenie TCG);
-  - back end czyta bez kopiowania, około 70 GB/s;
-  - RAM gościa czytany po adresie (jak przez tablicę `MAP`) daje 13–19 GB/s przy pierwszym dotyku
-    i około 70–85 GB/s po rozgrzaniu mapowania;
-  - różnica to koszt pierwszego dotyku stron w mapowaniu back endu, nie rodzaj pamięci.
-- **Rekomendacja dla kanału opgpu: kolejka + bezpośredni odczyt RAM gościa przez `MAP`, bez BAR.**
-  BAR nie daje przepustowości (wąskim gardłem jest TCG po stronie gościa), a wymaga obejść.
-  - Odporność zapewnić inaczej: mały, stabilny proces trzyma połączenie vhost-user i pamięć, a
-    runtime GPU restartuje się za nim (propozycja beada).
+  - the guest writes to it at the same speed as to ordinary RAM (1.8–2.2 GB/s, a TCG limit);
+  - the back end reads without copying, about 70 GB/s;
+  - guest RAM read by address (as through the `MAP` table) gives 13–19 GB/s on first touch and
+    about 70–85 GB/s once the mapping is warm;
+  - the difference is the cost of the first touch of pages in the back end's mapping, not the kind of memory.
+- **Recommendation for the opgpu channel: queue + direct read of guest RAM through `MAP`, no BAR.**
+  BAR gives no throughput (the bottleneck is TCG on the guest side), and it requires workarounds.
+  - Get resilience another way: a small, stable process holds the vhost-user connection and the
+    memory, and the GPU runtime restarts behind it (bead proposal).
 
-## 1. Odporność back endu
+## 1. Back end resilience
 
-### Bezpieczne zamykanie deskryptorów call (MEASURED)
+### Safe closing of call descriptors (MEASURED)
 
-- Do tej pory stary fd po `SET_VRING_CALL` był celowo przeciekany (wątek kolejki mógł do niego
-  akurat pisać).
-- Teraz stary fd trafia do listy `retired` kolejki. Wątek kolejki zamyka ją na początku następnej
-  pętli, czyli po każdym zapisie do starego fd. Bez działającego wątku fd jest zamykany od razu, a
-  `stop_worker` zamyka resztę.
-- Stary kick po nowym `SET_VRING_KICK` jest zamykany po zatrzymaniu wątku.
-- Test `fds`: 10 cykli `kldunload`/`kldload` (każdy to reset urządzenia oraz nowe kick i call) z
-  200 pingami. Back end przy każdym starcie kolejki loguje liczbę otwartych fd: `8` we wszystkich
-  11 startach.
+- Until now the old fd after `SET_VRING_CALL` was deliberately leaked (the queue thread could be
+  writing to it at that moment).
+- Now the old fd goes to the `retired` list of the queue. The queue thread closes it at the start of
+  the next loop, that is after every write to the old fd. Without a running thread the fd is closed
+  at once, and `stop_worker` closes the rest.
+- An old kick after a new `SET_VRING_KICK` is closed after the thread has stopped.
+- Test `fds`: 10 cycles of `kldunload`/`kldload` (each one is a device reset plus a new kick and call)
+  with 200 pings. At each queue start the back end logs the number of open fds: `8` in all 11 starts.
 
 ### INFLIGHT_SHMFD (READ)
 
-- `hw/virtio/vhost-user-base.c` nie woła `vhost_dev_get_inflight()` ani `vhost_dev_set_inflight()`;
-  robią to tylko `vhost-user-blk` i `vhost-user-scsi`. QEMU nie wyśle więc `GET_INFLIGHT_FD` do
-  naszego urządzenia, a back end nie ma po co tego implementować.
-- Bez tego, gdy `GET_VRING_BASE` zawiedzie (martwy back end), QEMU cofa `last_avail` do `used`
-  (`hw/virtio/vhost.c:1516-1531`). Przy starcie z nowym back endem kolejka podałaby więc ponownie
-  żądania w locie: semantyka „co najmniej raz” dla kolejki split.
-- Dla opgpu oznacza to: komunikaty muszą być idempotentne albo mieć numer sekwencyjny, który
-  runtime pamięta. `seq` z nagłówka `SPEC.md` się do tego nadaje.
+- `hw/virtio/vhost-user-base.c` does not call `vhost_dev_get_inflight()` or `vhost_dev_set_inflight()`;
+  only `vhost-user-blk` and `vhost-user-scsi` do. QEMU will therefore not send `GET_INFLIGHT_FD` to our
+  device, and the back end has no reason to implement it.
+- Without it, when `GET_VRING_BASE` fails (a dead back end), QEMU rolls `last_avail` back to `used`
+  (`hw/virtio/vhost.c:1516-1531`). So when starting with a new back end, the queue would re-submit
+  requests that were in flight: "at least once" semantics for a split queue.
+- For opgpu this means messages must be idempotent or carry a sequence number that the runtime
+  remembers. The `seq` from the header of `SPEC.md` fits this.
 
-### Restart w trakcie pracy (MEASURED, `run_robust.py --scenarios restart,restart-rc`)
+### Restart during work (MEASURED, `run_robust.py --scenarios restart,restart-rc`)
 
-Scenariusz:
+Scenario:
 
-1. 1000 pingów;
-2. `timeout_ms=5000`, potem bieg 150 000 pingów;
-3. po 3 s host zabija back end, a po 1 s startuje nowy na tym samym gnieździe;
-4. 500 pingów z timeoutem 1 s;
+1. 1000 pings;
+2. `timeout_ms=5000`, then a run of 150 000 pings;
+3. after 3 s the host kills the back end, and after 1 s a new one starts on the same socket;
+4. 500 pings with a 1 s timeout;
 5. `reset=1`;
-6. 500 pingów.
+6. 500 pings.
 
-| | QEMU domyślny | QEMU + `vhost-user-base-reconnect`, `reconnect-ms=500` |
+| | QEMU default | QEMU + `vhost-user-base-reconnect`, `reconnect-ms=500` |
 |---|---|---|
-| przed | 1000/1000, mediana 44 µs | to samo |
-| bieg z zabiciem | 69 597 ok, potem 8 timeoutów (wszystkie sloty) i ENOSPC | 64 562 ok, 8 timeoutów, ENOSPC |
-| nowy back end | nikt się nie łączy | nikt się nie łączy |
-| po restarcie | ENOSPC (sloty zajęte przez żądania bez odpowiedzi) | to samo |
-| `reset=1` | QEMU: `Failed to write msg` …, potem **assert w `memory_region_del_eventfd`, QEMU kończy pracę** | to samo |
+| before | 1000/1000, median 44 µs | the same |
+| run with kill | 69 597 ok, then 8 timeouts (all slots) and ENOSPC | 64 562 ok, 8 timeouts, ENOSPC |
+| new back end | nobody connects | nobody connects |
+| after restart | ENOSPC (slots taken by requests without a reply) | the same |
+| `reset=1` | QEMU: `Failed to write msg` …, then **assert in `memory_region_del_eventfd`, QEMU exits** | the same |
 
-- QEMU na macOS nie zauważa zamknięcia gniazda: nie ma zdarzenia `CHR_EVENT_CLOSED` ani próby
-  ponownego połączenia. Dowiaduje się dopiero przy pierwszym zapisie.
-- Przyczyny nie ustaliłem. `poll()` na macOS zgłasza `POLLHUP` dla zamkniętego AF_UNIX (MEASURED,
-  `socketpair` w Pythonie: zdarzenia 0x10 i 0x11), więc nie chodzi o brak HUP w jądrze.
-- Wcześniejszy test z QEMU jako serwerem (`server=on`, back end `--connect`) też nie działał:
-  nowy back end dostał połączenie, które QEMU od razu zamknął.
-- Na Linuksie (Legion) to trzeba sprawdzić osobno (kroki niżej).
+- QEMU on macOS does not notice the socket closing: there is no `CHR_EVENT_CLOSED` event and no
+  reconnect attempt. It learns only on the first write.
+- I did not establish the cause. `poll()` on macOS reports `POLLHUP` for a closed AF_UNIX socket (MEASURED,
+  `socketpair` in Python: events 0x10 and 0x11), so it is not a lack of HUP in the kernel.
+- An earlier test with QEMU as server (`server=on`, back end `--connect`) also did not work:
+  the new back end got a connection, which QEMU closed at once.
+- On Linux (Legion) this has to be checked separately (steps below).
 
-### Co musi robić opgpu(4) (zrobione w sterowniku)
+### What opgpu(4) must do (done in the driver)
 
-- **Timeout na żądanie** (`dev.opgpu.0.timeout_ms`, domyślnie 1 s), także w trybie spin.
-  Wcześniej spin czekał w nieskończoność.
-- **Sloty żądań** (8) z ciasteczkiem. Żądanie po timeoucie zostaje w pierścieniu jako zajęty slot.
-  Przed każdym nowym żądaniem sterownik zdejmuje spóźnione odpowiedzi (`stale`), więc odpowiedź po
-  restarcie nie pomyli kolejności.
-- **ENOSPC, gdy wszystkie sloty wiszą**: to jest sygnał „transport martwy”. Sterownik zwraca błąd
-  wywołującemu, ale niczego nie resetuje.
-- **`dev.opgpu.0.reset`** (virtio reset i świeże pierścienie) istnieje, ale **na macOS nie wolno go
-  używać po śmierci back endu**, bo kończy QEMU. Działa przy żywym back endzie (każdy
-  `kldunload`/`kldload` to ten sam reset; 11/11 OK).
-- Wniosek: na Macu jedyną naprawą martwego back endu jest restart VM. Kernel ma zgłosić błąd
-  procesom GPU (equeue/ERROR) i czekać, zamiast próbować.
+- **Timeout per request** (`dev.opgpu.0.timeout_ms`, default 1 s), also in spin mode.
+  Before, spin waited forever.
+- **Request slots** (8) with a cookie. A request after a timeout stays in the ring as an occupied slot.
+  Before each new request the driver removes late replies (`stale`), so a reply after a restart
+  cannot confuse the order.
+- **ENOSPC when all slots hang**: this is the signal "transport dead". The driver returns an error to
+  the caller but resets nothing.
+- **`dev.opgpu.0.reset`** (virtio reset and fresh rings) exists, but **on macOS it must not be used after
+  the back end dies**, because it ends QEMU. It works with a live back end (each `kldunload`/`kldload`
+  is the same reset; 11/11 OK).
+- Conclusion: on a Mac the only repair of a dead back end is a VM restart. The kernel should report an
+  error to GPU processes (equeue/ERROR) and wait, instead of trying.
 
-### SEG_MAX dla blk (MEASURED)
+### SEG_MAX for blk (MEASURED)
 
-- Back end ogłasza `VIRTIO_BLK_F_SEG_MAX` (60 segmentów: łańcuch musi się zmieścić w 64-wpisowym
-  pierścieniu bez deskryptorów pośrednich) i `F_SIZE_MAX` (1 MiB).
+- The back end advertises `VIRTIO_BLK_F_SEG_MAX` (60 segments: the chain must fit in a 64-entry ring
+  without indirect descriptors) and `F_SIZE_MAX` (1 MiB).
 - `run_s09.py`:
-  - odczyt sekwencyjny `dd bs=1m count=64` daje 0,02 s, czyli około 3,2 GB/s (wcześniej 0,22 s,
-    291 MB/s);
-  - około 350 żądań na 64 MiB, czyli około 190 KB na żądanie;
-  - odczyt 512 B: 67 µs (wcześniej 72).
-- Pozostałe sprawdzenia `run_s09.py` przechodzą.
+  - sequential read `dd bs=1m count=64` takes 0.02 s, about 3.2 GB/s (before 0.22 s, 291 MB/s);
+  - about 350 requests for 64 MiB, that is about 190 KB per request;
+  - 512 B read: 67 µs (before 72).
+- The other checks of `run_s09.py` pass.
 
-## 2. BAR 4: pamięć współdzielona (MEASURED, READ)
+## 2. BAR 4: shared memory (MEASURED, READ)
 
-### Co oferuje QEMU 11.1.2 (READ)
+### What QEMU 11.1.2 offers (READ)
 
-- `vhost-user-test-device-pci` tworzy BAR 4 z regionów pamięci współdzielonej virtio
+- `vhost-user-test-device-pci` creates BAR 4 from the virtio shared memory regions
   (`hw/virtio/vhost-user-test-device-pci.c`, `VIRTIO_DEVICE_PCI_SHMEM_BAR 4`).
-- Regiony pochodzą od back endu:
-  - cecha protokołu `VHOST_USER_PROTOCOL_F_SHMEM` (22);
-  - `VHOST_USER_GET_SHMEM_CONFIG` (44): liczba regionów i rozmiary, czytane w realize;
-  - kanał żądań back endu (`F_BACKEND_REQ`, `SET_BACKEND_REQ_FD`);
-  - na tym kanale `VHOST_USER_BACKEND_SHMEM_MAP` (9) z fd, offsetem i długością
+- The regions come from the back end:
+  - protocol feature `VHOST_USER_PROTOCOL_F_SHMEM` (22);
+  - `VHOST_USER_GET_SHMEM_CONFIG` (44): number of regions and their sizes, read in realize;
+  - the back end request channel (`F_BACKEND_REQ`, `SET_BACKEND_REQ_FD`);
+  - on this channel `VHOST_USER_BACKEND_SHMEM_MAP` (9) with an fd, an offset and a length
     (`hw/virtio/vhost-user.c:1939`).
-- QEMU robi z fd `memory_region_init_ram_from_fd`, czyli zwykłą pamięć RAM gościa. Wersja dla
-  POSIX jest budowana na macOS (`system/memory.c:1626`).
-- `VHOST_USER_GET_SHARED_OBJECT` (współdzielenie obiektów przez UUID, dla dmabuf) to inny
-  mechanizm i nie daje gościowi mapowania.
+- QEMU turns the fd into `memory_region_init_ram_from_fd`, that is ordinary guest RAM. The POSIX
+  version is built on macOS (`system/memory.c:1626`).
+- `VHOST_USER_GET_SHARED_OBJECT` (sharing objects by UUID, for dmabuf) is a different mechanism and
+  does not give the guest a mapping.
 
-### Dwa błędy QEMU, które back end omija (MEASURED)
+### Two QEMU errors that the back end works around (MEASURED)
 
-1. **fd z `shm_open` jest odrzucany.** QEMU ustawia każdy odebrany fd jako blokujący przez
-   `fcntl(F_SETFL)` (`io/channel-socket.c`, `qio_channel_handle_fds`). macOS odmawia dla obiektów
-   POSIX shm:
+1. **An fd from `shm_open` is rejected.** QEMU sets every received fd to blocking through
+   `fcntl(F_SETFL)` (`io/channel-socket.c`, `qio_channel_handle_fds`). macOS refuses this for POSIX
+   shm objects:
    `qemu-system-x86_64: Can't set file descriptor 23 blocking: Inappropriate ioctl for device`.
-   Mapowanie przepada, a BAR zostaje bez pamięci: zapisy gościa idą przez ścieżkę MMIO, 77 MB/s.
-   - Obejście: region to zwykły plik (`mkstemp` w `$TMPDIR`, `unlink`, `ftruncate`, `mmap`).
-   - ASSUMED: system może zapisywać brudne strony takiego pliku na dysk; przy 256 MB nie widziałem
-     wpływu.
-2. **`SHMEM_MAP` przed startem urządzenia kończy QEMU (SIGSEGV).**
-   `vhost_user_backend_handle_shmem_map` czyta `dev->vdev->shmem_list`, a `dev->vdev` jest
-   ustawiane dopiero w `vhost_dev_start` (`hw/virtio/vhost.c:2203`; READ). Wysłanie mapy zaraz po
-   `SET_BACKEND_REQ_FD` daje status 139.
-   - Obejście: back end wysyła `SHMEM_MAP` przy pierwszym `SET_VRING_KICK`.
+   The mapping is lost and the BAR stays without memory: guest writes go through the MMIO path, 77 MB/s.
+   - Workaround: the region is a plain file (`mkstemp` in `$TMPDIR`, `unlink`, `ftruncate`, `mmap`).
+   - ASSUMED: the system can write dirty pages of such a file to disk; at 256 MB I saw no effect.
+2. **`SHMEM_MAP` before the device starts ends QEMU (SIGSEGV).**
+   `vhost_user_backend_handle_shmem_map` reads `dev->vdev->shmem_list`, and `dev->vdev` is set only in
+   `vhost_dev_start` (`hw/virtio/vhost.c:2203`; READ). Sending the map right after `SET_BACKEND_REQ_FD`
+   gives status 139.
+   - Workaround: the back end sends `SHMEM_MAP` at the first `SET_VRING_KICK`.
 
-### Gość
+### Guest
 
-- opgpu(4) alokuje BAR 4 rodzica `virtio_pci` jako zasób pamięci i mapuje go z
-  `VM_MEMATTR_WRITE_COMBINING` (`bus_map_resource`). WC ma znaczenie dla KVM; TCG nie modeluje
-  cache.
+- opgpu(4) allocates BAR 4 of the `virtio_pci` parent as a memory resource and maps it with
+  `VM_MEMATTR_WRITE_COMBINING` (`bus_map_resource`). WC matters for KVM; TCG does not model caches.
 - `dmesg`: `opgpu0: shared memory: BAR 4, 256 MB at 0xc000000000`.
-- Rozmiar musi być potęgą dwójki (PCI BAR); back end bierze `--shmem MB`.
+- The size must be a power of two (PCI BAR); the back end takes `--shmem MB`.
 
-### Przepustowość (MEASURED, 2 przebiegi na rozmiar, po rozgrzewce)
+### Throughput (MEASURED, 2 runs per size, after warm-up)
 
-Test: gość pisze `len` bajtów słowami 8-bajtowymi, a potem wysyła `SUM_SHM` albo `SUM_RAM`. Back
-end sumuje zakres i odsyła sumę; zgodność jest sprawdzana (`sum_ok=1` we wszystkich).
+Test: the guest writes `len` bytes as 8-byte words, then sends `SUM_SHM` or `SUM_RAM`. The back
+end sums the range and returns the sum; correctness is checked (`sum_ok=1` in all).
 
-| Ścieżka | Zapis gościa (256 MB) | Round trip sumy w back endzie (256 MB) |
+| Path | Guest write (256 MB) | Sum round trip in the back end (256 MB) |
 |---|---|---|
-| BAR 4 | 125–150 ms, 1,8–2,2 GB/s | 3,7–3,8 ms, około 70 GB/s |
-| RAM gościa po adresie (`contigmalloc`, `vtophys`) | 121–135 ms, 2,0–2,2 GB/s | 15,7–18,2 ms, 15–17 GB/s |
+| BAR 4 | 125–150 ms, 1.8–2.2 GB/s | 3.7–3.8 ms, about 70 GB/s |
+| guest RAM by address (`contigmalloc`, `vtophys`) | 121–135 ms, 2.0–2.2 GB/s | 15.7–18.2 ms, 15–17 GB/s |
 
-`OPGPU_SUM_TWICE=1` (back end czyta drugi raz i loguje oba przebiegi):
+`OPGPU_SUM_TWICE=1` (the back end reads a second time and logs both runs):
 
-- RAM: pierwszy przebieg 12,5–19,5 GB/s, drugi 58–87 GB/s;
-- BAR: oba około 68–77 GB/s, bo te same strony są już zmapowane od rozgrzewki;
-- RAM w teście jest za każdym razem świeżo alokowany, więc zawsze płaci pierwszy dotyk.
+- RAM: first run 12.5–19.5 GB/s, second 58–87 GB/s;
+- BAR: both about 68–77 GB/s, because the same pages are already mapped from the warm-up;
+- RAM in the test is freshly allocated each time, so it always pays the first touch.
 
-Wniosek: pamięć jest ta sama, różni się tylko koszt pierwszego dotyku w mapowaniu back endu.
-Sterta GPU żyje długo, więc po pierwszym dotyku RAM czytany przez `MAP` zachowuje się jak BAR
-(ASSUMED z tych liczb).
+Conclusion: the memory is the same; only the cost of the first touch in the back end's mapping differs.
+The GPU heap lives long, so after the first touch RAM read through `MAP` behaves like BAR
+(ASSUMED from these numbers).
 
-## 3. Kanał komunikatów opgpu: rekomendacja
+## 3. opgpu message channel: recommendation
 
-| Wariant | Przepustowość danych (TCG) | Koszt | Uwagi |
+| Variant | Data throughput (TCG) | Cost | Notes |
 |---|---|---|---|
-| tylko kolejka (dane w deskryptorach) | ograniczona do porcji w deskryptorach; i tak RAM gościa | najprostszy | dane i tak trzeba skopiować do bufora żądania |
-| kolejka + BAR 4 | zapis gościa około 2 GB/s, odczyt back endu około 70 GB/s | dwa obejścia błędów QEMU, plik na dysku hosta, kernel musi przydzielać pamięć z BAR | sensowne tylko, gdyby kernel umieścił direct memory Sony w BAR |
-| **kolejka + RAM gościa przez tablicę `MAP`** | zapis gościa około 2 GB/s, odczyt 13–19 GB/s na zimno, około 70 GB/s na ciepło | żadnych zmian; działa od S09 | pamięć procesu Sony już jest w RAM gościa, nic nie trzeba przenosić |
+| queue only (data in descriptors) | limited to the chunks in descriptors; still guest RAM | simplest | the data still has to be copied into the request buffer |
+| queue + BAR 4 | guest write about 2 GB/s, back end read about 70 GB/s | two QEMU error workarounds, a file on the host disk, the kernel must allocate memory from BAR | makes sense only if the kernel put Sony's direct memory into BAR |
+| **queue + guest RAM through the `MAP` table** | guest write about 2 GB/s, read 13–19 GB/s cold, about 70 GB/s warm | no changes; works since S09 | Sony's process memory is already in guest RAM, nothing has to be moved |
 
-**Rekomendacja: kolejka + RAM gościa przez `MAP`.**
+**Recommendation: queue + guest RAM through `MAP`.**
 
-- Wąskim gardłem w TCG jest zapis gościa (około 2 GB/s), a nie odczyt back endu.
-- BAR nie skraca żadnej ścieżki, a dodaje dwa obejścia.
-- BAR zostaje opcją na później, np. dla pierścienia dużych ramek obrazu przy KVM. Wtedy trzeba
-  zmierzyć WC kontra WB po stronie gościa.
+- The bottleneck in TCG is the guest write (about 2 GB/s), not the back end read.
+- BAR does not shorten any path, and it adds two workarounds.
+- BAR stays an option for later, e.g. for a ring of large image frames under KVM. Then WC versus WB
+  on the guest side has to be measured.
 
-## Kroki na Legionie (KVM)
+## Steps on Legion (KVM)
 
-1. Stockowe QEMU: `tests/vhost/run_robust.py --qemu /usr/bin/qemu-system-x86_64 --backend …
-   --scenarios shm,fds,restart --out /tmp/rb`. Na Linuksie `shm_open` powinien przejść, więc
-   można też sprawdzić wersję z shm (ASSUMED).
-2. QEMU z łatką reconnect (zbudowany ze źródeł z `tools/qemu/patches/vhost-user-base-reconnect.patch`):
-   `--qemu-rc … --scenarios restart-rc`. Pytanie: czy Linux widzi zamknięcie gniazda i czy żądanie
-   w locie przeżywa przerwę 1 s przy `timeout_ms=5000` (oczekiwane `err=0`).
-3. `shm` na KVM: zapis gościa do BAR z WC kontra RAM (WB). Tu mapowanie WC ma realny wpływ.
+1. Stock QEMU: `tests/vhost/run_robust.py --qemu /usr/bin/qemu-system-x86_64 --backend …
+   --scenarios shm,fds,restart --out /tmp/rb`. On Linux `shm_open` should pass, so the shm version
+   can be checked as well (ASSUMED).
+2. QEMU with the reconnect patch (built from source with `tools/qemu/patches/vhost-user-base-reconnect.patch`):
+   `--qemu-rc … --scenarios restart-rc`. Question: does Linux see the socket close, and does a request
+   in flight survive the 1 s pause with `timeout_ms=5000` (expected `err=0`).
+3. `shm` on KVM: guest write to BAR with WC versus RAM (WB). Here the WC mapping has a real effect.
 
-## Pliki
+## Files
 
 - `graphics/transport/vhost/src/{main,ping,blk}.rs`:
-  - zamykanie fd (`retired`);
+  - closing of fds (`retired`);
   - `--shmem MB` (`F_SHMEM`, `GET_SHMEM_CONFIG`, `SET_BACKEND_REQ_FD`, `SHMEM_MAP`);
   - `--connect`;
-  - `SUM_SHM` i `SUM_RAM`;
-  - SEG_MAX i SIZE_MAX;
-  - `OPGPU_SUM_TWICE` i `OPGPU_DEBUG`.
-- `kernel/sys/dev/virtio/opgpu/opgpu.c`: sloty i timeouty, `stale`, `reset`, BAR 4 z WC,
-  `shm_bench`, `ram_bench`, komunikaty 32 B.
+  - `SUM_SHM` and `SUM_RAM`;
+  - SEG_MAX and SIZE_MAX;
+  - `OPGPU_SUM_TWICE` and `OPGPU_DEBUG`.
+- `kernel/sys/dev/virtio/opgpu/opgpu.c`: slots and timeouts, `stale`, `reset`, BAR 4 with WC,
+  `shm_bench`, `ram_bench`, 32 B messages.
 - `graphics/protocol/SPEC.md`: `SUM_SHM` / `SUM_RAM` (0x05–0x08).
-- `tools/qemu/build-qemu-macos.sh`: `QEMU_EXTRA` i katalog buildu per prefiks.
-- `tools/qemu/patches/vhost-user-base-reconnect.patch` (opcjonalna, poza ADR-011).
+- `tools/qemu/build-qemu-macos.sh`: `QEMU_EXTRA` and the build directory per prefix.
+- `tools/qemu/patches/vhost-user-base-reconnect.patch` (optional, outside ADR-011).
 - `tests/vhost/run_robust.py`.

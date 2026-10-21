@@ -1,21 +1,21 @@
-# Gospodarz eksperymentów PS4
+# PS4 experiment host
 
-Implementacja `op-5ry.55`, według [projektu S54](../../../docs/research/s54-experiment-host.md).
-Zwykła aplikacja gry linkuje niezmienione `tests/experiments/*.c`. Każdy plik dostaje osobne
-`-Dps4abi_main=exp_<nazwa>_main`; CMake generuje posortowaną tabelę `exp_table.c` w katalogu
-konfiguracji. Tabela wynika z plików `tests/experiments/*.c` definiujących `ps4abi_main`;
-nowy plik `.c` trafi do niej po przebudowie.
-Jedyną funkcją eksperymentu o zewnętrznej widoczności może być `ps4abi_main`; pomocnicze muszą
-być `static`. Ścieżka `ps4-abi run` i jej źródła pozostają bez zmian.
+Implementation of `op-5ry.55`, according to the [S54 project](../../../docs/research/s54-experiment-host.md).
+An ordinary game application links the unchanged `tests/experiments/*.c`. Each file gets its own
+`-Dps4abi_main=exp_<name>_main`; CMake generates a sorted table `exp_table.c` in the build
+directory. The table comes from the files `tests/experiments/*.c` that define `ps4abi_main`;
+a new `.c` file gets into it after a rebuild.
+The only function of an experiment with external visibility may be `ps4abi_main`; helpers must be
+`static`. The `ps4-abi run` path and its sources stay unchanged.
 
-Identyfikatory są stałe: `TITLE_ID=TMPS10054`, `CONTENT_LABEL=OPEXPHOST0000000`, tytuł
-„OpenProspero experiments”. Aplikacja nie otwiera VideoOut i niczego nie renderuje.
+The identifiers are fixed: `TITLE_ID=TMPS10054`, `CONTENT_LABEL=OPEXPHOST0000000`, the title
+"OpenProspero experiments". The application does not open VideoOut and renders nothing.
 
-## Budowanie
+## Building
 
-Polecenia z korzenia OpenProspero, w powłoce **bash**. Wymagane są lokalne checkouty zestawu,
-`orbis-compat` i `ps4-abi-console-run`, SDK OpenOrbis oraz narzędzia wskazane przez `--check`.
-Nie trzeba pobierać żadnych danych z konsoli. Nie należy modyfikować zestawu.
+Commands from the root of OpenProspero, in the **bash** shell. Local checkouts of the kit,
+`orbis-compat` and `ps4-abi-console-run`, the OpenOrbis SDK and the tools indicated by `--check` are required.
+No data needs to be fetched from the console. The kit must not be modified.
 
 ```bash
 export ORBIS_KIT_DIR="$HOME/src/orbis-ports/orbis-porting-kit"
@@ -36,97 +36,97 @@ wc -c "$OBJ/eboot.bin" "$PKG"
 shasum -a 256 "$OBJ/eboot.bin" "$PKG"
 ```
 
-`PS4ABI_CONSOLE_RUN` można też podać tylko przez środowisko; domyślnie jest to
-`~/src/orbis-ports/ps4-abi-console-run`, jak w `tests/orbis/build.py`. CMake kompiluje bezpośrednio
-stamtąd `abi-core/runtime/ps4abi_nid.c` i `ps4abi_text.c`, używając niezmienionego `ps4abi.h`.
-Nie kopiuje runtime, nie kompiluje `ps4abi.c` ani nie używa `payload.ld`.
+`PS4ABI_CONSOLE_RUN` can also be given only through the environment; by default it is
+`~/src/orbis-ports/ps4-abi-console-run`, as in `tests/orbis/build.py`. CMake compiles directly
+from there `abi-core/runtime/ps4abi_nid.c` and `ps4abi_text.c`, using the unchanged `ps4abi.h`.
+It does not copy the runtime, does not compile `ps4abi.c` and does not use `payload.ld`.
 
-Budowanie korzysta z toolchaina zestawu, `orbis_compat_verify()`, `ps4_create_eboot()` i
-`ps4_create_pkg()`, z `-Wall -Wextra -Werror`. Własny runtime hosta korzysta z libc i libkernel;
-toolchain dodaje obowiązkowy overlay `orbis-compat`. Opcjonalne `liborbis-runtime.a`, `ps4-app`
-i Mesa nie są potrzebne. Wyniki to `$OBJ/exp_host` (ELF), `$OBJ/exp_host.oelf`, `$OBJ/eboot.bin`
-oraz powyższy PKG (zestaw tworzy też symlink `TMPS10054.pkg`). CMake odmawia konfiguracji
-wewnątrz repozytorium. Żaden ELF, SELF, PKG ani moduł SDK nie trafia do repozytorium.
+The build uses the kit's toolchain, `orbis_compat_verify()`, `ps4_create_eboot()` and
+`ps4_create_pkg()`, with `-Wall -Wextra -Werror`. The host's own runtime uses libc and libkernel;
+the toolchain adds the mandatory `orbis-compat` overlay. The optional `liborbis-runtime.a`, `ps4-app`
+and Mesa are not needed. The results are `$OBJ/exp_host` (ELF), `$OBJ/exp_host.oelf`, `$OBJ/eboot.bin`
+and the PKG above (the kit also creates a symlink `TMPS10054.pkg`). CMake refuses to configure
+inside the repository. No ELF, SELF, PKG or SDK module ends up in the repository.
 
-Stempel ma postać `stamp    commit <ps4abi>+op<openprospero>   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054`.
-Oba pola zawierają skrócone HEAD odpowiednich repozytoriów. Każde niezależnie dostaje `-dirty`:
-`<ps4abi>` przy zmianach w `abi-core/runtime`, `<openprospero>` przy zmianach w `tests/experiments`
-(łącznie z hostem, nagłówkami, dokumentacją, testami i plikami `.expected`, także nowymi plikami).
-Ponieważ aplikacja zawiera wszystkie eksperymenty, znacznik dotyczy całego obrazu. Każde
-`cmake --build` sprawdza HEAD i stan plików obu checkoutów; zmieniony stempel aktualizuje nagłówek
-i przebudowuje hosta. Nie wymaga to ręcznej ponownej konfiguracji. Pole commit pozostaje jednym
-tokenem; parsery stamp i record w `abi-core` zachowują je w całości jako `harness.commit`.
+The stamp has the form `stamp    commit <ps4abi>+op<openprospero>   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054`.
+Both fields contain the shortened HEAD of the corresponding repositories. Each independently gets `-dirty`:
+`<ps4abi>` for changes in `abi-core/runtime`, `<openprospero>` for changes in `tests/experiments`
+(including the host, headers, documentation, tests and `.expected` files, also new files).
+Because the application contains all experiments, the stamp applies to the whole image. Each
+`cmake --build` checks the HEAD and the file state of both checkouts; a changed stamp updates the header
+and rebuilds the host. It does not require a manual reconfiguration. The commit field remains a single
+token; the stamp and record parsers in `abi-core` keep it whole as `harness.commit`.
 
-## Konfiguracja i zachowanie
+## Configuration and behaviour
 
-`/data/opexp.cfg` zawiera dokładnie jedną znaczącą linię: pełną nazwę z tabeli niżej, bez `.c`.
-Puste linie i komentarze zaczynające się od `#` w pierwszej kolumnie są pomijane; komentarze nie
-mają limitu długości. Nazwa ma najwyżej 64 bajty. Akceptowane są LF, CRLF i ostatnia linia bez LF.
-Spacje nie są obcinane, wielkość liter ma znaczenie, komentarze po nazwie nie są obsługiwane.
+`/data/opexp.cfg` contains exactly one significant line: the full name from the table below, without `.c`.
+Empty lines and comments starting with `#` in the first column are skipped; comments have no
+length limit. The name is at most 64 bytes. LF, CRLF and a last line without LF are accepted.
+Spaces are not trimmed, letter case matters, comments after the name are not supported.
 
-Brak pliku, błąd odczytu, pusty plik, nieznana nazwa, druga nazwa (także identyczna), nazwa dłuższa
-niż 64 bajty lub bajt NUL oznaczają: powód i pełna lista dostępnych nazw, **bez `run.begin` i bez
-wywołania eksperymentu**. Nie ma eksperymentu domyślnego. Cały plik jest sprawdzany przed startem.
-Błędna konfiguracja daje diagnostykę wyłącznie w logu konsoli; nie otwiera ani nie zeruje
-`/data/opexp.log`, więc poprzedni przebieg pozostaje do odbioru. NUL jest błędem także w komentarzu.
+A missing file, a read error, an empty file, an unknown name, a second name (also an identical one), a name longer
+than 64 bytes or a NUL byte mean: a reason and the full list of available names, **without `run.begin` and without
+calling the experiment**. There is no default experiment. The whole file is checked before the start.
+An invalid configuration gives diagnostics only in the console log; it does not open or zero
+`/data/opexp.log`, so the previous run remains to be collected. NUL is an error also in a comment.
 
-Każda linia runtime trafia przez `sceKernelDebugOutText(0, line)` do logu konsoli i bez buforowania
-do `/data/opexp.log`, z tym samym prefiksem `<118>` i dokładnie jednym końcowym LF. Linie mają
-najwyżej 1023 bajty razem z LF; zbyt długi tekst jest obcinany ze znacznikiem ` [cut]` przed LF.
-Plik jest zerowany przy każdym starcie z poprawną konfiguracją (jeden eksperyment na uruchomienie),
-otwierany z `O_APPEND`; zwykle jest jeden `write` na linię, z obsługą EINTR i krótkich
-zapisów. Host próbuje przenieść deskryptor przez `fcntl(F_DUPFD, n)`, kolejno dla
-`n = 100, 50, 25, 12, 6` (dopóki minimum jest większe od pierwotnego fd). Po sukcesie zamyka
-pierwotny fd przed wejściem do eksperymentu i wypisuje `host: /data/opexp.log on fd N`.
-Jeżeli wszystkie próby zawiodą, zachowuje fd otrzymany z `open` i wypisuje
-`host: /data/opexp.log stays on fd N (F_DUPFD errno E)`; eksperyment nadal się uruchamia.
-Obie notatki trafiają wyłącznie do logu konsoli, przed `run.begin`. Ochrona logu przed zamykaniem
-niskich fd zależy więc od udanej duplikacji; eksperymenty nie mogą zamykać cudzych deskryptorów.
-**Pomiar PS4 11.00, 2026-10-19, dwa uruchomienia tytułu:** każde wywołanie
-`fcntl(F_DUPFD, n)` zwróciło `EINVAL`, także dla niższych minimów. To zaobserwowane zachowanie
-procesu gry, które wymaga pozostawienia logu na pierwotnym fd.
-Należy go odebrać przed kolejnym poprawnym startem. Brak możliwości otwarcia pliku blokuje eksperyment
-i daje powód w logu konsoli. Błąd zapisu daje tam diagnostykę niepełnej kopii; jeżeli wystąpi przed
-wejściem do eksperymentu, eksperyment nie zostanie wywołany. Awaria nośnika podczas eksperymentu
-może pozostawić wyłącznie zapis w logu konsoli.
+Each runtime line goes through `sceKernelDebugOutText(0, line)` to the console log and, without buffering,
+to `/data/opexp.log`, with the same prefix `<118>` and exactly one final LF. Lines are at most
+1023 bytes together with LF; text that is too long is truncated with the marker ` [cut]` before the LF.
+The file is zeroed at each start with a valid configuration (one experiment per run),
+opened with `O_APPEND`; usually there is one `write` per line, with handling of EINTR and short
+writes. The host tries to move the descriptor with `fcntl(F_DUPFD, n)`, in turn for
+`n = 100, 50, 25, 12, 6` (as long as the minimum is greater than the original fd). After success it closes
+the original fd before entering the experiment and prints `host: /data/opexp.log on fd N`.
+If all attempts fail, it keeps the fd obtained from `open` and prints
+`host: /data/opexp.log stays on fd N (F_DUPFD errno E)`; the experiment still runs.
+Both notes go only to the console log, before `run.begin`. Protecting the log from being closed
+on low fds therefore depends on a successful duplication; experiments must not close descriptors they do not own within the same process, especially the host's log fd.
+**PS4 11.00 measurement, 2026-10-19, two runs of the title:** each call of
+`fcntl(F_DUPFD, n)` returned `EINVAL`, also for the lower minimums. This is the observed behaviour of the
+game process, which requires leaving the log on the original fd.
+It must be collected before the next valid start. A failure to open the file blocks the experiment
+and gives the reason in the console log. A write error gives there a diagnostic of an incomplete copy; if it occurs before
+entry into the experiment, the experiment will not be called. A failure of the medium during the experiment
+may leave only the record in the console log.
 
-Wybrany przebieg ma `run.begin`, notatkę o `sceKernelDebugOutText`, stempel buildu i firmware,
-linie eksperymentu oraz `run.end`, jeśli funkcja wróci bez jawnego oznaczenia niepełnego przebiegu
-i bez błędu zapisu logu (częściowa kopia pliku to przebieg niepełny, bez `run.end`).
-Źródło może zadeklarować komentarzem `exp-host budget-us N` łączny budżet przebiegu; CMake wpisuje
-go do tablicy eksperymentów. Znacznik musi być
-dokładnie jeden i mieć postać ` * exp-host budget-us N` z dodatnim N; inaczej konfiguracja CMake
-kończy się błędem, a zmiana znacznika ponownie generuje tablicę. Zaraz po przyjęciu cfg, przed
-otwarciem logu i przed rozwiązywaniem symboli, host uruchamia jeden wątek bez I/O (linkowane
-`pthread_create`, `clock_gettime`, `usleep`, `_exit`), który po N µs wywołuje `_exit(1)`. Obejmuje
-każdy zapis, join, checkpoint, `run.end`, `fsync` i `close`. Wycofuje się dopiero po
-sfinalizowaniu dowodów; potem tytuł czeka jak dotąd na zamknięcie przyciskiem PS, więc udany
-przebieg nie kończy się `_exit` z SIGSYS. Gdy wątku nie da się uruchomić, eksperyment nie startuje,
-a log nie jest otwierany. Eksperymenty bez znacznika działają jak dotąd.
-S22 ma dodatkowo wewnętrzny watchdog głównego wątku: po przekroczeniu limitu zapisuje operację w buforze,
-a osobny wątek próbuje zapisać log bez fsync. Po 100 000 µs watchdog kończy proces
-przez `_exit` niezależnie od postępu zapisu, bez `run.end` i bez sprzątania biblioteki. Podprzypadki
-kompozytów mają osobne granice i checkpoint logu; parser cfg nadal przyjmuje jedną nazwę. Notatka o `sceKernelDebugOutText` podaje
-adres używanego symbolu linkowanego z libkernel. Symbole żądane przez `ps4abi_resolve` i
-`ps4abi_call` oraz funkcja odczytująca firmware są rozwiązywane po nazwie przez
-`sceKernelGetModuleList` i `sceKernelDlsym` na rzeczywistych uchwytach modułów. Nierozwiązana
-funkcja nie dostaje `run.call`. Formatowanie zapewnia oryginalny `ps4abi_text.c`.
+The selected run has `run.begin`, a note about `sceKernelDebugOutText`, the build and firmware stamp,
+the experiment lines and `run.end`, if the function returns without an explicit mark of an incomplete run
+and without a log write error (a partial copy of the file is an incomplete run, without `run.end`).
+The source may declare a total run budget with the comment `exp-host budget-us N`; CMake writes
+it into the experiment table. The marker must be
+exactly one and have the form ` * exp-host budget-us N` with a positive N; otherwise the CMake configuration
+ends with an error, and a change of the marker regenerates the table. Right after the cfg is accepted, before
+opening the log and before resolving symbols, the host starts one thread without I/O (linked
+`pthread_create`, `clock_gettime`, `usleep`, `_exit`), which after N µs calls `_exit(1)`. It covers
+every write, join, checkpoint, `run.end`, `fsync` and `close`. It withdraws only after
+the evidence is finalised; then the title waits, as before, for closing with the PS button, so a successful
+run does not end with `_exit` by SIGSYS. If the thread cannot be started, the experiment does not start
+and the log is not opened. Experiments without the marker work as before.
+S22 additionally has an internal watchdog of the main thread: after the limit is exceeded it writes the operation to the buffer,
+and a separate thread tries to write the log without fsync. After 100 000 µs the watchdog ends the process
+with `_exit` regardless of the write progress, without `run.end` and without cleaning up the library. Sub-cases
+of composites have separate limits and a log checkpoint; the cfg parser still accepts one name. The note about `sceKernelDebugOutText` gives the
+address of the symbol used, linked from libkernel. The symbols requested by `ps4abi_resolve` and
+`ps4abi_call`, and the function reading the firmware, are resolved by name through
+`sceKernelGetModuleList` and `sceKernelDlsym` on the real module handles. An unresolved
+function does not get `run.call`. The formatting is provided by the original `ps4abi_text.c`.
 
-Po końcowej notatce host dopisuje `run.end` tylko do pliku, wykonuje `fsync` logu (ponawia EINTR)
-i sprawdza `close`; błędy obu operacji zgłasza wyłącznie w logu konsoli. Do klog `run.end` trafia
-dopiero, gdy zapis, `fsync` i `close` się powiodły; każdy błąd oznacza brak `run.end`. Tak samo finalizuje plik po błędzie
-zapisu sprzed wejścia do eksperymentu. Po przebiegu lub odrzuceniu konfiguracji czeka w `sleep(1)` na zamknięcie tytułu
-przyciskiem PS. To świadome uaktualnienie założenia S54 o `return` z `main`: aktualny
-`scripts/orbis-new.sh` zestawu opisuje SIGSYS w `_exit` i błąd CE-34878-0 po takim powrocie.
-Eksperyment zakończony sygnałem lub zawieszony nie wypisze `run.end`; drugi eksperyment nigdy
-nie uruchamia się w tym samym procesie.
+After the final note the host appends `run.end` only to the file, performs `fsync` on the log (retrying EINTR)
+and checks `close`; errors of both operations are reported only in the console log. `run.end` goes to the klog
+only once the write, `fsync` and `close` have succeeded; each error means no `run.end`. It finalises the file in the same way after an error
+of the write before entry into the experiment. After the run or after rejecting the configuration it waits in `sleep(1)` for the title to be closed
+with the PS button. This is a deliberate update of the S54 assumption about `return` from `main`: the current
+`scripts/orbis-new.sh` of the kit describes SIGSYS in `_exit` and error CE-34878-0 after such a return.
+An experiment ended by a signal or hung will not print `run.end`; a second experiment never
+starts in the same process.
 
-## Instalacja, uruchomienie i odbiór — polecenia dla właściciela
+## Installation, running and collection — commands for the owner
 
-Poniższe polecenia są tylko przygotowane. Agent nie uruchamia `deploy.sh`, `logs.sh`, `record`
-ani żadnego połączenia, sprawdzenia portu lub wysyłki do konsoli. Właściciel wykonuje je ręcznie.
-Pierwszy pomiar: `hello601`, potem `m1_privileged`, `s01_gc_probe`, `s03_equeue_gpu`, na końcu
-`s01_gc_submit` (rzeczywiście wysyła pakiety do GPU; opis warunków w źródle i S54).
+The commands below are only prepared. The agent does not run `deploy.sh`, `logs.sh`, `record`
+or any connection, port check or upload to the console. The owner runs them by hand.
+The first measurement: `hello601`, then `m1_privileged`, `s01_gc_probe`, `s03_equeue_gpu`, and finally
+`s01_gc_submit` (it actually sends packets to the GPU; description of the conditions in the source and S54).
 
 ```bash
 KIT="$HOME/src/orbis-ports/orbis-porting-kit"
@@ -135,107 +135,107 @@ EXP=hello601
 PKG="$OBJ/IV0000-TMPS10054_00-OPEXPHOST0000000.pkg"
 printf '%s\n' "$EXP" > "$OBJ/opexp.cfg"
 
-# 1. Właściciel wysyła PKG i konfigurację.
+# 1. Owner sends the PKG and configuration.
 "$KIT/scripts/ps4/deploy.sh" --pkg "$PKG" --name opexp \
     --also "$OBJ/opexp.cfg:/data/opexp.cfg"
 
-# 2. Właściciel instaluje /data/pkg/opexp-YYYYMMDD.pkg z menu konsoli.
-#    Nowy PKG pod tym samym TITLE_ID wymaga ponownej instalacji.
+# 2. Owner installs /data/pkg/opexp-YYYYMMDD.pkg from the console menu.
+#    A new PKG under the same TITLE_ID requires reinstallation.
 
-# 3. Opcjonalnie: właściciel włącza record PRZED uruchomieniem aplikacji.
-#    Katalog roboczy pozostaje poza checkoutem ps4-abi-console-run i repozytorium.
+# 3. Optionally: the owner enables the record BEFORE launching the application.
+#    The working directory stays outside the ps4-abi-console-run checkout and the repository.
 SCRATCH="$OBJ/record"
 ps4-abi record "$EXP" --binary "$OBJ/eboot.bin" \
     --source "tests/experiments/$EXP.c" --root "$SCRATCH" \
     --hardware "$SCRATCH/hardware" --captures "$SCRATCH/captures"
 
-# 4. Właściciel uruchamia „OpenProspero experiments” z menu konsoli.
-#    record kończy po run.end; po przebiegu właściciel zamyka tytuł przyciskiem PS.
+# 4. Owner launches “OpenProspero experiments” from the console menu.
+#    the record ends after run.end; after the run the owner closes the title with the PS button.
 
-# 5. Po przebiegu właściciel odbiera /data/opexp.log (także bez wcześniejszego record).
+# 5. After the run the owner collects /data/opexp.log (also without an earlier record).
 PS4_LOG_DIR="$OBJ/logs" "$KIT/scripts/ps4/logs.sh" opexp
 
-# Alternatywnie log konsoli na żywo: uruchomić przed startem aplikacji,
-# w osobnym terminalu. Obejmuje też błędy sprzed main().
+# Alternatively, the live console log: start it before launching the application,
+# in a separate terminal. It also covers errors before main().
 PS4_LOG_DIR="$OBJ/logs" "$KIT/scripts/ps4/logs.sh" klog
 ```
 
-Przy zmianie samej nazwy eksperymentu nie trzeba budować ani instalować PKG ponownie:
+When only the name of the experiment changes, the PKG does not need to be built or installed again:
 
 ```bash
 EXP=m1_privileged
 printf '%s\n' "$EXP" > "$OBJ/opexp.cfg"
 "$KIT/scripts/ps4/deploy.sh" --also "$OBJ/opexp.cfg:/data/opexp.cfg"
-# Następnie ponowić kroki 3–5; uruchomić tytuł w nowym procesie.
+# Then repeat steps 3–5; start the title in a new process.
 ```
 
-`logs.sh opexp` filtruje nazwy zawierające `opexp` i pobiera pliki `.log`, więc obsługuje tę nazwę
-bez prefiksu `orbis-`. `PS4_LOG_DIR` kieruje przechwycenia poza repozytorium i zestaw.
-Odczyt `abi-core/src/record.rs` potwierdza, że `--binary` jest tylko czytane do obliczenia SHA256;
-nie ma walidacji formatu płaskiego payloadu, więc `eboot.bin` jest dopuszczalne. Sam `record`
-nie wysyła binarium, ale łączy się z logiem konsoli, dlatego również wykonuje go wyłącznie właściciel.
+`logs.sh opexp` filters names containing `opexp` and downloads the `.log` files, so it handles this name
+without the `orbis-` prefix. `PS4_LOG_DIR` directs the captures outside the repository and the kit.
+Reading `abi-core/src/record.rs` confirms that `--binary` is only read to compute the SHA256;
+there is no format validation of the flat payload, so `eboot.bin` is acceptable. `record` itself
+does not send the binary, but it connects to the console log, so the owner alone runs it too.
 
-Wyniki z procesu gry będą osobnymi `tests/experiments/<nazwa>.app.expected`, z `{commit}` jak
-w istniejących wynikach. Ten task ich nie tworzy; obecne `.expected` pozostają wynikami payloadów.
-Pierwszy pomiar musi potwierdzić kanały wyjścia, firmware, zachowanie po `run.end` i uprawnienia
-zwykłego procesu gry; lokalne testy nie zastępują tych pomiarów.
+Results from the game process will be separate `tests/experiments/<name>.app.expected` files, with `{commit}` as
+in the existing results. This task does not create them; the current `.expected` files remain the results of payloads.
+The first measurement must confirm the output channels, firmware, behaviour after `run.end` and the permissions of
+an ordinary game process; local tests do not replace these measurements.
 
-## Eksperymenty w tabeli
+## Experiments in the table
 
-Lista odpowiada obecnym plikom `.c`; podczas działania rozstrzygająca jest lista wypisana przez
-zainstalowany PKG po odrzuceniu konfiguracji.
+The list matches the current `.c` files; at run time the authoritative list is the one printed by
+the installed PKG after rejecting the configuration.
 
-| Nazwa | Zakres |
+| Name | Scope |
 |---|---|
-| `dynlib_dlsym_forms` | Formy nazwy i NID w `dynlib_dlsym` |
-| `dynlib_list` | Lista modułów, segmenty, TLS i informacje o modułach |
-| `dynlib_loadstart` | Ładowanie modułu, relokacje i liczniki referencji |
-| `hello601` | Kontrola kanału logu i obliczenia NID |
-| `m1_clocks` | Identyfikatory zegarów, rozdzielczość i tworzenie timerów |
-| `m1_info_ex_size` | Rozmiar danych zapisanych przez `dynlib_get_info_ex` |
-| `m1_privileged` | Wyniki wywołań uprzywilejowanych w procesie gry |
-| `m2_s07_file_offset` | Granularność przesunięć pliku przy mapowaniu |
-| `m2_s07_mincore` | Wektor `mincore`, wartości i krok stron |
-| `m2_s07_mprotect_part` | Ochrona fragmentu strony 16 KiB przez `mprotect` |
-| `m2_s07_mprotect_top` | `mprotect` za górną granicą mapy użytkownika |
-| `m2_s07_stack` | Mapa stosu bieżącego wątku i kandydat na stos główny |
-| `pages16k` | Granularność `mmap`, `munmap` i `mprotect` |
-| `pages16k_unmap` | Odczyt po częściowym `munmap`; celowy SIGSEGV, możliwy brak `run.end` |
-| `s01_dce_probe` | Interfejs urządzenia DCE |
-| `s01_gc_probe` | Otwarcie `/dev/gc` i kontrolowane próby ioctl |
-| `s01_gc_submit` | Submit z pamięci bezpośredniej, pakiety NOP i etykieta GPU |
-| `s02_budget` | Budżet pamięci procesu |
-| `s02_dmem` | Przydzielanie i mapowanie pamięci bezpośredniej |
-| `s03_equeue_gpu` | Zdarzenia graficzne equeue, vblank i flip |
-| `s03_equeue_user` | Zdarzenia użytkownika i timery equeue |
-| `s05_init_values` | Wartości inicjalizacyjne procesu, procparam i wersja SDK |
-| `s06_edge` | Brzegowe przypadki wywołań systemowych |
-| `s06_umtx_ctx` | `_umtx_op` i format kontekstu z `getcontext` |
+| `dynlib_dlsym_forms` | Forms of name and NID in `dynlib_dlsym` |
+| `dynlib_list` | List of modules, segments, TLS and module information |
+| `dynlib_loadstart` | Module loading, relocations and reference counters |
+| `hello601` | Check of the log channel and NID computation |
+| `m1_clocks` | Clock identifiers, resolution and timer creation |
+| `m1_info_ex_size` | Size of the data written by `dynlib_get_info_ex` |
+| `m1_privileged` | Results of privileged calls in the game process |
+| `m2_s07_file_offset` | Granularity of file offsets when mapping |
+| `m2_s07_mincore` | `mincore` vector, values and page step |
+| `m2_s07_mprotect_part` | Protection of a fragment of a 16 KiB page through `mprotect` |
+| `m2_s07_mprotect_top` | `mprotect` above the upper bound of the user map |
+| `m2_s07_stack` | Stack map of the current thread and candidate for the main stack |
+| `pages16k` | Granularity of `mmap`, `munmap` and `mprotect` |
+| `pages16k_unmap` | Read after a partial `munmap`; deliberate SIGSEGV, possibly no `run.end` |
+| `s01_dce_probe` | DCE device interface |
+| `s01_gc_probe` | Opening `/dev/gc` and controlled ioctl attempts |
+| `s01_gc_submit` | Submit from direct memory, NOP packets and the GPU label |
+| `s02_budget` | Process memory budget |
+| `s02_dmem` | Allocation and mapping of direct memory |
+| `s03_equeue_gpu` | equeue graphics events, vblank and flip |
+| `s03_equeue_user` | User events and equeue timers |
+| `s05_init_values` | Process initialisation values, procparam and SDK version |
+| `s06_edge` | Edge cases of system calls |
+| `s06_umtx_ctx` | `_umtx_op` and the context format from `getcontext` |
 
-## Sprawdzenie lokalne bez konsoli
+## Local check without a console
 
-Eksperymenty S22 (`op-5ry.58`): [cfg, kolejność i interpretacja](../s22_ipmi.README.md).
-Rodzina `s22_ipmi*` mierzy 622 i wyłącznie odczyt `GetAppStatus` w SceLncService;
-`s22_evf*` / `s22_sema*` mierzą własne flagi i semafory. Osobne pliki `.c` są
-automatycznie rejestrowane przez istniejący glob CMake; nie zmieniają formatu cfg.
-Próby błędów mają własne cfg i są uruchamiane na końcu; przed ryzykownym wywołaniem
-zostaje linia w logu, także gdy proces zginie zamiast zwrócić errno.
+S22 experiments (`op-5ry.58`): [cfg, order and interpretation](../s22_ipmi.README.md).
+The `s22_ipmi*` family measures 622 and only the read of `GetAppStatus` in SceLncService;
+`s22_evf*` / `s22_sema*` measure their own flags and semaphores. Separate `.c` files are
+registered automatically by the existing CMake glob; they do not change the cfg format.
+Error attempts have their own cfg and are run at the end; before a risky call
+a line stays in the log, even when the process dies instead of returning errno.
 
 ```bash
 python3 tests/experiments/host/test_host.py
 python3 tests/experiments/host/test_s22.py
 ```
 
-Test kompiluje rzeczywisty kod hosta, formatter, NID i `hello601` z lokalnymi atrapami libkernel
-i wejścia/wyjścia. Sprawdza odrzucanie konfiguracji, granicę 64 bajtów, CRLF, znaczniki i stempel,
-rozwiązywanie po rzadkich uchwytach modułów, brak `run.call` przy błędzie, identyczność pliku z logiem,
-zachowanie poprzedniego logu przy błędnej konfiguracji i zerowanie przy poprawnej, długie linie,
-ochronę fd po udanej duplikacji, kolejne minima duplikacji oraz pozostawienie pierwotnego fd
-po `EINVAL` we wszystkich próbach. Oba warianty sprawdzają też błędy odczytu, zapisu
-(także po wejściu do eksperymentu), fsync i close (w tym EINTR i krótki zapis). Niczego nie
-łączy z siecią, nie wykonuje surowych syscalli eksperymentów. Wymaga Pythona 3.8+ i clang; na Apple
-Silicon kompiluje test x86_64 i używa Rosetty, tak jak narzędzia SDK zestawu.
+The test compiles the real host code, the formatter, NID and `hello601` with local libkernel stubs
+and inputs/outputs. It checks the rejection of configurations, the 64-byte limit, CRLF, markers and stamp,
+resolution through rare module handles, no `run.call` on error, identity of the file with the log,
+preservation of the previous log on an invalid configuration and zeroing on a valid one, long lines,
+fd protection after successful duplication, successive duplication minimums and leaving the original fd
+after `EINVAL` in all attempts. Both variants also check read, write errors
+(also after entry into the experiment), fsync and close errors (including EINTR and a short write). It does not
+connect to the network and does not execute raw experiment syscalls. It requires Python 3.8+ and clang; on Apple
+Silicon it compiles the x86_64 test and uses Rosetta, just like the SDK tools of the kit.
 
-Test `test_s22.py` używa wyłącznie lokalnych atrap 622, publicznych EVF/sema i wątków.
-Sprawdza kompozyty, unikalność tagów, canary, błędy rejestracji i join, zachowanie EINTR
-po EAGAIN oraz wyjście watchdoga po zablokowaniu 201/320. Nie wykonuje syscalli PS4.
+The test `test_s22.py` uses only local stubs of 622, public EVF/sema and threads.
+It checks composites, tag uniqueness, canary, registration and join errors, EINTR behaviour
+after EAGAIN, and the watchdog exit after blocking 201/320. It does not execute PS4 syscalls.

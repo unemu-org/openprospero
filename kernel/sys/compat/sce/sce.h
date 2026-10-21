@@ -3,7 +3,7 @@
  *
  * Shared by the Sony personalities (Orbis now, Prospero later): image
  * format constants, the image activator and the mdbg_service (601) logger.
- * docs/architecture/03-personality.md, 04-loader-dynlib.md, 06-procesy-watki.md.
+ * docs/architecture/03-personality.md, 04-loader-dynlib.md, 06-processes-threads.md.
  */
 #ifndef _COMPAT_SCE_SCE_H_
 #define	_COMPAT_SCE_SCE_H_

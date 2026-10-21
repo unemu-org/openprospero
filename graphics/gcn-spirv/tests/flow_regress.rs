@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Mikołaj Mikołajczyk
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Regressions of port 8c's first review (`docs/research/port-gcn-spirv-8c.md`, "Review
-//! koordynatora"): programs that were translated and ran differently from `gcn::interp`
+//! Regressions of port 8c's first review (`docs/research/port-gcn-spirv-8c.md`, "Coordinator
+//! review"): programs that were translated and ran differently from `gcn::interp`
 //! (or would hang the GPU) before the fixes, each now a named error. Assembled by llvm-mc
 //! (gfx701); the wave: every lane in EXEC, `v0 < v1` exactly in lanes 40-63.
 
@@ -127,7 +127,7 @@ fn review_regressions_are_named_errors() {
     outcome(R2, true).unwrap().unwrap();
 }
 
-// Round 2 of the review ("Review koordynatora, runda 2").
+// Round 2 of the review ("Coordinator review, round 2").
 
 /// C1: an EXEC arm writes the call target `s0 = 0x2000` (lanes 40-63 run it, the wave runs
 /// it), then after the merge `s_mov_b32 s1, 0; s_swappc_b64 s[2:3], s[0:1]`.

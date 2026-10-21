@@ -68,7 +68,7 @@ OpenProspero is a FreeBSD stable/15 kernel fork with Orbis (PS4 11.00) and Prosp
 syscall personalities that run original, unmodified Sony userspace. Read
 `docs/architecture/README.md` first. Architecture decisions are ADR-000 to ADR-011 in `docs/adr/`;
 a change needs a new ADR or a dated amendment there. The milestones and roadmap are in the Claude Docs
-document "OpenProspero — plan techniczny v3":
+document "OpenProspero — technical plan v3":
 https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6
 
 Guiding rule (ADR-010): as few moving parts as possible. Use a mechanism FreeBSD already has before
@@ -99,8 +99,9 @@ never go there. Before adding one, check `bd memories <keyword>` and update inst
   `S04: …`.
 - Epics `op-bmr` (M0), `op-5xv` (M1), `op-s98` (M2) and `op-gf6` (M3) hold milestone tasks. Each
   milestone epic is blocked by the previous one, so its tasks become ready only after the gate.
-- Epic `op-49p` holds environment work taken out of the M0 gate (owner decision 2026-10-18): KVM on
-  the Legion, the CI runner, the pinned CPU model and upstream submissions. It gates no milestone.
+- Epic `op-49p` holds environment work taken out of the M0 gate (owner decision 2026-10-18): booting
+  bare-metal on the AMD BC-250 board (owner decision 2026-10-21, replaces KVM on the Legion), the CI
+  runner on it, the pinned QEMU CPU model and upstream submissions. It gates no milestone.
 - Epic `op-3yj` holds the GPU runtime port from unemups4 (preparation for M5). It runs on the host,
   does not depend on an Orbis process, and is not part of any milestone gate.
 - A spike's or foundation's description holds the full content: question, foundations, what is
@@ -124,7 +125,7 @@ milestone task written as target code with review. Prototypes merged before S02 
    `bd close <id> --reason "Hypothesis held; updated docs/architecture/04-loader-dynlib.md"`.
 4. **Hypothesis failed:** create the plan B work as a new bead with
    `--deps discovered-from:<spike id>`, update the risk map in
-   `docs/architecture/15-ryzyka.md`, then close the spike with a reason that says the hypothesis
+   `docs/architecture/15-risks.md`, then close the spike with a reason that says the hypothesis
    failed and names the plan B bead.
 5. A new unknown found during work becomes a new spike under `op-5ry` with
    `--deps discovered-from:<id>` and a row in the risk map.
@@ -134,7 +135,7 @@ milestone task written as target code with review. Prototypes merged before S02 
 ### Code quality states
 
 Every directory is either target code, a spike prototype, or slated for removal; the table is in
-`docs/architecture/README.md` ("Jakość kodu w repozytorium"). Spike prototypes that stay are hardened
+`docs/architecture/README.md` ("Code quality in the repository"). Spike prototypes that stay are hardened
 in place, not rewritten: a line-by-line review with a findings log in `docs/research/`, the same
 procedure as for code ported from unemups4. Prototype code never counts towards a milestone's
 Definition of Done until it has passed that review. When you change a directory's state, update the
@@ -154,5 +155,6 @@ unemups4 checkout from a merged build; `graphics/third_party/` links are for spi
   there freely. Only the supervisor moves `main`, by a squash merge after review (`git merge
   --squash`, one commit per task with a message that describes the whole change), and only the
   owner pushes. Never push or merge from a task branch yourself.
-- Documentation and beads text is written in Polish; code, identifiers and commit messages in
-  English.
+- Everything in the repository is English: code, comments, identifiers, commit messages,
+  documentation, file names and beads text (owner decision 2026-10-21), whatever language the user
+  speaks to the agent.

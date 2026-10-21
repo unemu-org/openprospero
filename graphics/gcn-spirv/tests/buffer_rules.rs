@@ -318,7 +318,7 @@ fn memory_under_per_lane_control_flow() {
     );
 }
 
-// Review round 1 of port 8d (research note, "Review koordynatora, runda 1").
+// Review round 1 of port 8d (research note, "Coordinator review, round 1").
 
 /// A delay of `n` VALU pairs in an EXEC arm of lanes 0-31 (`v_mul_f32 v5, v5, v5;
 /// v_add_f32 v5, 1.0, v5`): the host runs those lanes' invocations later than lanes 32-63.
@@ -550,7 +550,7 @@ fn scalar_load_before_a_store_rules() {
     );
 }
 
-// Review round 2 of port 8d (research note, "Review koordynatora, runda 2").
+// Review round 2 of port 8d (research note, "Coordinator review, round 2").
 
 /// `s_mov_b32 s42, 0; L1: s_cmp_eq_u32 s21, 1; s_cbranch_scc1 U2; v_add_i32 v4, vcc, 1, v4;
 /// U2: <x>; s_add_u32 s42, s42, 1; s_cmp_lt_u32 s42, 2; s_cbranch_scc1 L1; s_endpgm`: `x`
@@ -913,7 +913,7 @@ fn smrd_reading_a_diverged_value_names_itself() {
     );
 }
 
-// Review round 3 of port 8d (research note, "Review koordynatora, runda 3").
+// Review round 3 of port 8d (research note, "Coordinator review, round 3").
 
 /// C1: a scalar load in an EXEC arm runs only in that arm's invocations, so its fault stops
 /// only them: a later `s_barrier` at level 0 is refused (`s_load_dword` and
@@ -1018,7 +1018,7 @@ fn a_fault_stops_the_wave_within_one_iteration() {
     }
 }
 
-// Review round 4 of port 8d (research note, "Review koordynatora, runda 4").
+// Review round 4 of port 8d (research note, "Coordinator review, round 4").
 
 /// M2 (reviewer's h1): `buffer_load_dword v1, v0, s[4:7], 0 offen` of an unmapped page with
 /// EXEC = lane 0. The program has no scalar load, so a Memory fault outside EXEC is a vector

@@ -1,234 +1,234 @@
-# S16: authinfo w dumpach
+# S16: authinfo in dumps
 
-Spike `op-5ry.20`. Data: 2026-10-17. Mac (M5 Pro). Gałąź `spike/s16` od `cc1d5ec`.
-Store: `~/ps4-abi-store` (PS4 11.00, PS5 7.00, katalogi `callers`).
+Spike `op-5ry.20`. Date: 2026-10-17. Mac (M5 Pro). Branch `spike/s16` from `cc1d5ec`.
+Store: `~/ps4-abi-store` (PS4 11.00, PS5 7.00, `callers` directories).
 
-Oznaczenia:
+Labels:
 
-- **MEASURED**: odczytane z plików w store tutaj (tylko liczby, przesunięcia i pola nagłówków);
-- **READ**: przeczytane w deasemblacji `libkernel.sprx` 11.00 i kilku bibliotek systemowych, w
-  `orbsdk/tools/orbis-elf.py` albo w opisach publicznych;
-- **ASSUMED**: wniosek.
+- **MEASURED**: read from the files in the store here (only numbers, offsets and header fields);
+- **READ**: read in the disassembly of `libkernel.sprx` 11.00 and a few system libraries, in
+  `orbsdk/tools/orbis-elf.py` or in public descriptions;
+- **ASSUMED**: a conclusion.
 
-Adresy to adresy wirtualne modułów PS4 11.00. Nie ma tu bajtów Sony, tylko opis zachowania, numery
-syscalli, przesunięcia pól i wartości authid. Deasemblację zrobiłem lokalnie (capstone 5.0.7) na
-plikach w store.
+The addresses are virtual addresses of PS4 11.00 modules. There are no Sony bytes here, only a
+description of behaviour, syscall numbers, field offsets and authid values. I made the disassembly
+locally (capstone 5.0.7) on the files in the store.
 
-## Sprzeczności z architekturą
+## Contradictions with the architecture
 
-Brak sprzeczności. Dwa uzupełnienia:
+None. Two additions:
 
-- Rozdział 08 mówi, że authid i capabilities „mają pochodzić z authinfo”. Nagłówek SELF daje
-  jednak tylko authid (i typ programu). Capabilities i atrybuty nie leżą w żadnym jawnym polu
-  pliku. Dostarcza je kernel Sony przez syscalle 587/607.
-- ADR-000 (nie odszyfrowujemy SELF) wystarcza. Nagłówek SELF jest jawny, a authinfo można
-  odczytać na konsoli syscallem. Żadna z dróg nie wymaga odszyfrowania.
+- Chapter 08 says that authid and capabilities "are to come from authinfo". The SELF header, however,
+  gives only the authid (and the program type). Capabilities and attributes are not in any explicit
+  field of the file. Sony's kernel supplies them through syscalls 587/607.
+- ADR-000 (we do not decrypt SELF) is sufficient. The SELF header is explicit, and authinfo can be
+  read on the console with a syscall. Neither path requires decryption.
 
-## Wynik w skrócie
+## Summary
 
-**authinfo jest dostępne tylko po zmianie narzędzia dumpującego.**
+**authinfo is available only after a change to the dumping tool.**
 
-1. **Store nie ma dziś authinfo** (MEASURED):
-   - wszystkie moduły firmware'u to zwykłe, odszyfrowane ELF-y: PS4 11.00 413/413, PS5 7.00
-     537/537 (w tym 12 plików `.self`);
-   - żaden nie ma nagłówka SELF ani bajtów za ostatnią strukturą ELF.
-   - Nagłówki SELF są tylko w `callers` (3 gry), ale to fałszywe SELF-y ze zrzutu gier. Mają
-     domyślny authid `0x3100000000000001`/`…02`, typ programu 1 („fake”) i pusty blok authinfo.
-   - Jedyny oryginalny, zaszyfrowany SELF to `sce_sys/about/right.sprx` (authid
-     `0x350000000001869f`). Jego nagłówek czyta się bez odszyfrowania.
-2. **Nagłówek SELF daje authid, typ programu i wersje, ale nie capabilities** (READ, publiczne
-   opisy i `orbis-elf.py`). Pełne authinfo (0x88 bajtów: authid, 4×caps, 4×attrs i reszta) kernel
-   Sony zwraca syscallami **587 `get_authinfo(pid, buf)`** i **607 `get_self_auth_info`**.
-   Narzędzie dumpujące na konsoli może je wołać dla każdego pliku albo procesu.
-3. **Kod Sony odpytuje authinfo w 23 modułach PS4 i 36 PS5** (MEASURED: import NID).
-   - Każda biblioteka ma wkompilowany ten sam zestaw około 36 małych predykatów.
-   - W użyciu są głównie trzy: bity 62, 61 i 60 słowa `caps[0]`.
-   - Drugi rodzaj predykatu porównuje authid z listą stałych authid procesów systemowych.
-   - Libkernel przy starcie ustala na podstawie bitu 62 domyślny rozmiar stosu wątku.
-4. **Rekomendacja: (c) oba.**
-   - W store: obok ELF-a plik `.authinfo.json` z polami nagłówka SELF i z authinfo z syscalla 607.
-   - W repo: deklaratywny plik polityki per binarka, sprawdzany testem względem store.
+1. **The store does not have authinfo today** (MEASURED):
+   - all firmware modules are plain, decrypted ELFs: PS4 11.00 413/413, PS5 7.00
+     537/537 (including 12 `.self` files);
+   - none has a SELF header or bytes after the last ELF structure.
+   - SELF headers exist only in `callers` (3 games), but these are fake SELFs from the games' dump. They have the
+     default authid `0x3100000000000001`/`…02`, program type 1 ("fake") and an empty authinfo block.
+   - The only original, encrypted SELF is `sce_sys/about/right.sprx` (authid
+     `0x350000000001869f`). Its header can be read without decryption.
+2. **The SELF header gives the authid, the program type and the versions, but not the capabilities** (READ,
+   public descriptions and `orbis-elf.py`). The full authinfo (0x88 bytes: authid, 4×caps, 4×attrs and the
+   rest) is returned by Sony's kernel through syscalls **587 `get_authinfo(pid, buf)`** and **607
+   `get_self_auth_info`**. A dumping tool on the console can call them for every file or process.
+3. **Sony code queries authinfo in 23 PS4 modules and 36 PS5 modules** (MEASURED: import NID).
+   - Each library has compiled in the same set of about 36 small predicates.
+   - Mainly three are in use: bits 62, 61 and 60 of the word `caps[0]`.
+   - The second kind of predicate compares the authid with a list of constant authids of system processes.
+   - At start, libkernel sets the default thread stack size based on bit 62.
+4. **Recommendation: (c) both.**
+   - In the store: next to the ELF a file `.authinfo.json` with the SELF header fields and the authinfo from syscall 607.
+   - In the repo: a declarative policy file per binary, checked by a test against the store.
 
-## 1. Co jest w store (MEASURED)
+## 1. What is in the store (MEASURED)
 
-Narzędzie: `tools/diagnostics/self_probe.py` (nasz kod). Klasyfikuje plik jako ELF albo SELF.
-Wypisuje `e_type`, typy nagłówków programu SCE, obecność magii SELF gdziekolwiek w pliku, bajty za
-ostatnią strukturą ELF i, dla SELF, pola przed zaszyfrowaną treścią.
+Tool: `tools/diagnostics/self_probe.py` (our code). It classifies a file as ELF or SELF.
+It prints `e_type`, the types of SCE program headers, the presence of the SELF magic anywhere in the file, the bytes after
+the last ELF structure and, for SELF, the fields before the encrypted content.
 
 ```
 python3 -I tools/diagnostics/self_probe.py ~/ps4-abi-store > ~/src/orbkit-dev/obj/s16/store.tsv
 ```
 
-| Zbiór | Pliki | Kontener | Nagłówek SELF | Bajty za ELF |
+| Set | Files | Container | SELF header | Bytes after ELF |
 |---|---|---|---|---|
-| PS4 11.00 firmware | 413 `.sprx` | ELF `0xfe18` | brak | 0 we wszystkich |
-| PS5 7.00 firmware | 521 `.sprx`, 12 `.self`, 3 `.elf`, 1 `.prx` | ELF (`0xfe10` ×15, `0xfe18` ×522) | brak | 0 we wszystkich |
-| PS4 `callers/npxs` | 63 | ELF | brak | 0 |
-| PS4 `callers/cusa-03173`, `cusa-05952` | 9 + 9 | SELF PS4 (magia `4F 15 3D 1D`) | jest | — |
-| PS5 `callers/ppsa-01341` | 4 | SELF w formacie PS4 (ta sama magia) | jest | — |
+| PS4 11.00 firmware | 413 `.sprx` | ELF `0xfe18` | none | 0 in all |
+| PS5 7.00 firmware | 521 `.sprx`, 12 `.self`, 3 `.elf`, 1 `.prx` | ELF (`0xfe10` ×15, `0xfe18` ×522) | none | 0 in all |
+| PS4 `callers/npxs` | 63 | ELF | none | 0 |
+| PS4 `callers/cusa-03173`, `cusa-05952` | 9 + 9 | SELF PS4 (magic `4F 15 3D 1D`) | present | — |
+| PS5 `callers/ppsa-01341` | 4 | SELF in PS4 format (the same magic) | present | — |
 
-- 12 plików `.self` z PS5 7.00 to zwykłe ELF-y (`e_type` 0xFE10 dla procesów, np. `NKWebProcess`,
-  `ScePlayReady2`). Rozszerzenie zostało, kontener zniknął przy dumpie.
-- Magia SELF wewnątrz ELF-a (nie na początku) pojawia się w 4 programach PS4 `npxs` i w PS5
-  `libSceSysBridge`. To stałe w kodzie, które sprawdzają magię cudzych plików, a nie osadzony
-  nagłówek. Każdy z tych plików ma 0 bajtów poza strukturami ELF.
-- Typy nagłówków programu w ELF-ach firmware'u:
-  - PS4: `SCE_DYNLIBDATA`, `SCE_MODULE_PARAM` albo `SCE_PROCPARAM`, `SCE_RELRO`, `SCE_VERSION`;
-  - PS5: `SCE_COMMENT`, `SCE_MODULE_PARAM` albo `SCE_PROCPARAM`, `SCE_VERSION`, `GNU_RELRO`.
-  - Żaden nie niesie authid.
+- The 12 `.self` files from PS5 7.00 are plain ELFs (`e_type` 0xFE10 for processes, e.g. `NKWebProcess`,
+  `ScePlayReady2`). The extension stayed, the container disappeared during the dump.
+- The SELF magic inside an ELF (not at the start) appears in 4 PS4 `npxs` programs and in PS5
+  `libSceSysBridge`. It is constant code that checks the magic of foreign files, not an embedded header. Each
+  of these files has 0 bytes outside the ELF structures.
+- Program header types in the firmware ELFs:
+  - PS4: `SCE_DYNLIBDATA`, `SCE_MODULE_PARAM` or `SCE_PROCPARAM`, `SCE_RELRO`, `SCE_VERSION`;
+  - PS5: `SCE_COMMENT`, `SCE_MODULE_PARAM` or `SCE_PROCPARAM`, `SCE_VERSION`, `GNU_RELRO`.
+  - None carries an authid.
 
-SELF-y w `callers` (pola nagłówka, MEASURED):
+SELFs in `callers` (header fields, MEASURED):
 
-| Plik | key type | authid | typ programu | wersje app/fw | segmenty zaszyfrowane | blok authinfo w podpisie |
+| File | key type | authid | program type | app/fw versions | encrypted segments | authinfo block in the signature |
 |---|---|---|---|---|---|---|
-| `eboot.bin`, `sce_module/*.prx` (3 gry) | 0x101 | `0x3100000000000001` (eboot CUSA) albo `…0002` | 1 (fake) | 0 / 0 | nie | pusty (0x100 bajtów zer) |
-| `sce_sys/about/right.sprx` (PS4) | 0x501 | `0x350000000001869f` | 5 (NPDRM dynlib) | 0x10000000000 / 0x10000000000 | tak | podpis (255 niezerowych bajtów) |
+| `eboot.bin`, `sce_module/*.prx` (3 games) | 0x101 | `0x3100000000000001` (eboot CUSA) or `…0002` | 1 (fake) | 0 / 0 | no | empty (0x100 zero bytes) |
+| `sce_sys/about/right.sprx` (PS4) | 0x501 | `0x350000000001869f` | 5 (NPDRM dynlib) | 0x10000000000 / 0x10000000000 | yes | signature (255 non-zero bytes) |
 
-Wniosek (ASSUMED, z pól): SELF-y gier w `callers` wyprodukował dumper w stylu `make_fself`:
-- domyślny authid i typ 1 to wartości domyślne OpenOrbis `make_fself.py`;
-- wersje są zerowe;
-- blok sterujący NPDRM ma typ 3;
-- pole authinfo w podpisie jest puste.
+Conclusion (ASSUMED, from the fields): the game SELFs in `callers` were produced by a dumper in the style of `make_fself`:
+- the default authid and type 1 are the default values of OpenOrbis `make_fself.py`;
+- the versions are zero;
+- the NPDRM control block has type 3;
+- the authinfo field in the signature is empty.
 
-Ich authid nie jest więc authid oryginału. `right.sprx` to oryginał, którego dumper nie ruszył. Na
-nim widać, że nagłówek SELF z authid jest jawny, choć treść jest zaszyfrowana.
+Their authid is therefore not the authid of the original. `right.sprx` is the original, which the dumper did not
+touch. On it one can see that the SELF header with the authid is explicit, although the content is encrypted.
 
-## 2. Gdzie leży authinfo i skąd je wziąć
+## 2. Where authinfo lies and where to get it
 
-### Kontener SELF, własnymi słowami (READ)
+### The SELF container, in our own words (READ)
 
-Źródła: psdevwiki „SELF File Format” i „Authentication ID”; orbsdk `tools/orbis-elf.py`
-(`make_self`, BSD, nasz), który pisze fałszywe SELF-y przyjmowane przez konsolę; OpenOrbis
-`scripts/make_fself.py` (GPL-3, tylko jako odnośnik, kodu nie kopiowałem).
+Sources: psdevwiki "SELF File Format" and "Authentication ID"; orbsdk `tools/orbis-elf.py`
+(`make_self`, BSD, ours), which writes fake SELFs accepted by the console; OpenOrbis
+`scripts/make_fself.py` (GPL-3, only as a reference, I did not copy the code).
 
-- Nagłówek wspólny (0x20 bajtów):
-  - magia;
-  - wersja, tryb, endian, atrybuty;
-  - typ klucza;
-  - rozmiar nagłówka i metadanych;
-  - rozmiar pliku;
-  - liczba wpisów i flagi.
-- Tablica wpisów, po 32 bajty. Każdy wpis opisuje jeden blok treści: segment albo jego tablicę
-  bloków, z bitami „zaszyfrowany”, „skompresowany”, „podpisany”.
-- Kopia nagłówka ELF i nagłówków programu, jawna.
-- **Rozszerzone info SCE**, wyrównane do 16 (0x40 bajtów, jawne):
+- Common header (0x20 bytes):
+  - magic;
+  - version, mode, endianness, attributes;
+  - key type;
+  - header and metadata size;
+  - file size;
+  - number of entries and flags.
+- Entry table, 32 bytes each. Each entry describes one content block: a segment or its table of
+  blocks, with the bits "encrypted", "compressed", "signed".
+- A copy of the ELF header and the program headers, in the clear.
+- **Extended SCE info**, aligned to 16 (0x40 bytes, in the clear):
   - authid (program authority id, u64);
-  - typ programu (u64): 1 fake, 4/5 NPDRM exec/dynlib, 8/9 system exec/dynlib, …;
-  - wersja aplikacji;
-  - wersja firmware'u;
-  - 32-bajtowy skrót.
-- Opcjonalny blok sterujący NPDRM: typ 3, z content id. Mają go programy NPDRM.
-- Metadane z kluczami i podpisem, zaszyfrowane w oryginałach. W fałszywym SELF ostatnie 0x100
-  bajtów metadanych może nieść authinfo (0x88 bajtów). Robi to `make_fself.py --auth-info`, a
-  HEN korzysta z tego przy fałszywym podpisie.
+  - program type (u64): 1 fake, 4/5 NPDRM exec/dynlib, 8/9 system exec/dynlib, …;
+  - application version;
+  - firmware version;
+  - 32-byte digest.
+- Optional NPDRM control block: type 3, with a content id. NPDRM programs have it.
+- Metadata with keys and signature, encrypted in the originals. In a fake SELF the last 0x100
+  bytes of the metadata can carry authinfo (0x88 bytes). `make_fself.py --auth-info` does this, and
+  HEN uses it with a fake signature.
 
-### Pola authinfo, które mają znaczenie (READ)
+### Authinfo fields that matter (READ)
 
-Bufor 0x88 bajtów, który wypełnia syscall 587. Układ potwierdza deasemblacja predykatów w
-libkernel (sekcja 3): każdy zeruje dokładnie 0x88 bajtów i czyta pola pod tymi przesunięciami.
+A 0x88-byte buffer, filled in by syscall 587. The layout is confirmed by the disassembly of the predicates in
+libkernel (section 3): each one zeroes exactly 0x88 bytes and reads fields at these offsets.
 
-| Przesunięcie | Pole | Kto czyta (READ) |
+| Offset | Field | Who reads it (READ) |
 |---|---|---|
-| 0x00 | authid (u64) | predykaty „czy proces to X”: porównanie z 21 stałymi `0x38000000xxxxxxxx` i dwa zakresy |
-| 0x08 | caps[0] | bity 62, 61, 60 (`shr 0x3e/0x3d/0x3c`), bajty 0x16 bit 7 i 0x17 bity 5/6 |
-| 0x10 | caps[1] | bit 57 (jeden predykat) |
-| 0x18–0x27 | caps[2], caps[3] | brak odczytów w predykatach |
-| 0x28 | attrs[0] | bajt 0x2a bity 6/7; w buforze z 607 bit 26 (`bextr 0x11a`) |
-| 0x38 | attrs[2] | bajt 0x38 z 607 (jeden predykat) |
-| 0x48–0x87 | reszta | brak odczytów |
+| 0x00 | authid (u64) | predicates "is this process X": comparison with 21 constants `0x38000000xxxxxxxx` and two ranges |
+| 0x08 | caps[0] | bits 62, 61, 60 (`shr 0x3e/0x3d/0x3c`), byte 0x16 bit 7 and byte 0x17 bits 5/6 |
+| 0x10 | caps[1] | bit 57 (one predicate) |
+| 0x18–0x27 | caps[2], caps[3] | no reads in predicates |
+| 0x28 | attrs[0] | byte 0x2a bits 6/7; in the buffer from 607 bit 26 (`bextr 0x11a`) |
+| 0x38 | attrs[2] | byte 0x38 from 607 (one predicate) |
+| 0x48–0x87 | rest | no reads |
 
-Nazwy bitów (np. który bit to „system”, a który „debug”) podają opisy publiczne. Nie
-weryfikowałem ich i nie są nam potrzebne do decyzji: kernel ma zwrócić te same bity co konsola.
+The names of the bits (e.g. which bit is "system" and which is "debug") come from public descriptions. I did
+not verify them and we do not need them for the decision: the kernel has to return the same bits as the console.
 
-### Skąd narzędzie dumpujące może je wziąć (READ, ASSUMED)
+### Where a dumping tool can get them (READ, ASSUMED)
 
-- **Nagłówek SELF na dysku konsoli** jest jawny (MEASURED na `right.sprx`). Daje authid, typ
-  programu i wersje bez odszyfrowania. Capabilities i atrybutów w nim nie ma.
+- **The SELF header on the console disk** is explicit (MEASURED on `right.sprx`). It gives the authid, the
+  program type and the versions without decryption. It contains no capabilities or attributes.
 - **Syscall 607 `get_self_auth_info`**:
-  - na podstawie publicznej listy syscalli przyjmuje ścieżkę SELF-a i bufor 0x88 (ASSUMED; w
-    deasemblacji widać tylko, że drugi argument to bufor 0x88);
-  - dumper, który i tak otwiera każdy plik, może go zawołać i zapisać wynik;
-  - działa to w każdym procesie: libkernel eksportuje wrapper (`p2xgfB-30g8`).
-- **Syscall 587 `get_authinfo(pid, buf)`** daje authinfo działającego procesu. Harness (S14)
-  może go zawołać dla usług po starcie.
-- Odczyt struktury `ucred` z kernela konsoli też by zadziałał, ale wymaga eksploita kernela. Nie
-  proponuję tego.
+  - based on the public syscall list, it takes the SELF path and a 0x88 buffer (ASSUMED; the disassembly
+    shows only that the second argument is a 0x88 buffer);
+  - a dumper that opens every file anyway can call it and save the result;
+  - it works in every process: libkernel exports a wrapper (`p2xgfB-30g8`).
+- **Syscall 587 `get_authinfo(pid, buf)`** gives the authinfo of a running process. The harness (S14)
+  can call it for services after start.
+- Reading the `ucred` structure from the console kernel would also work, but it requires a kernel exploit. I do
+  not propose this.
 
-## 3. Gdzie kod Sony pyta o swoją tożsamość (READ, MEASURED)
+## 3. Where Sony code asks about its identity (READ, MEASURED)
 
-### Syscalle i sysctl w libkernel 11.00
+### Syscalls and sysctls in libkernel 11.00
 
-| Eksport (NID) | Adres | Mechanizm | Co zwraca / sprawdza |
+| Export (NID) | Address | Mechanism | What it returns / checks |
 |---|---|---|---|
-| `get_authinfo` (`igMefp4SAv0`) | 0x1c70 | syscall **587** `(rdi, rsi)` | authinfo procesu do bufora 0x88 |
-| `get_self_auth_info` (`p2xgfB-30g8`) | 0x1e90 | syscall **607** `(rdi, rsi)` | authinfo pliku SELF (ASSUMED: ścieżka) |
-| `sceKernelGetAppInfo` (`G-MYv5erXaU`) | 0x1e060 | `__sysctl` (202), MIB `{1, 14, 35, pid}`, 0x48 bajtów | appinfo procesu (`kern.proc.appinfo`) |
-| `sceKernelGetProcessType` (`+g+UP8Pyfmo`) | 0x233e0 | syscall **610** `budget_get_ptype` | typ procesu w budżecie |
-| `sceKernelIsDevKit` (`QNjGUdj1HPM`) | 0x1ba10 | `sysctlbyname("machdep.idps")`, 16 bajtów | kod produktu pod +4 == 0x8101 |
+| `get_authinfo` (`igMefp4SAv0`) | 0x1c70 | syscall **587** `(rdi, rsi)` | authinfo of the process into a 0x88 buffer |
+| `get_self_auth_info` (`p2xgfB-30g8`) | 0x1e90 | syscall **607** `(rdi, rsi)` | authinfo of a SELF file (ASSUMED: path) |
+| `sceKernelGetAppInfo` (`G-MYv5erXaU`) | 0x1e060 | `__sysctl` (202), MIB `{1, 14, 35, pid}`, 0x48 bytes | app info of the process (`kern.proc.appinfo`) |
+| `sceKernelGetProcessType` (`+g+UP8Pyfmo`) | 0x233e0 | syscall **610** `budget_get_ptype` | process type in the budget |
+| `sceKernelIsDevKit` (`QNjGUdj1HPM`) | 0x1ba10 | `sysctlbyname("machdep.idps")`, 16 bytes | product code at +4 == 0x8101 |
 | `sceKernelIsDebuggerAttached` (`K0ZTCJ-wFrM`) | 0x22ce0 | syscall **601** `mdbg_service` | — |
 
-Nazwy eksportów pochodzą z bazy NID orbsdk (`nids/libkernel.yaml`, ps4libdoc ∩ eksporty 11.00).
-Numery i argumenty pochodzą z deasemblacji i z `ps4-abi-console-run/measured/libkernel.json`.
+Export names come from the NID base of orbsdk (`nids/libkernel.yaml`, ps4libdoc ∩ exports 11.00).
+Numbers and arguments come from the disassembly and from `ps4-abi-console-run/measured/libkernel.json`.
 
-### Predykaty authinfo
+### Authinfo predicates
 
-- Libkernel 11.00 ma pod 0x1e400–0x1f800 blok 36 małych funkcji. Każda zeruje bufor 0x88, woła
-  587 albo 607 z argumentem wywołującego i sprawdza jedno pole.
-- Ten sam blok jest wkompilowany w biblioteki, które importują 587/607. Ma te same stałe w tej
-  samej kolejności, np. w `libSceUserService`, `libSceSysmodule` i `libSceIpmi`.
-- Rodzaje predykatów:
-  - 21 porównań authid ze stałą, np. `0x3800000000000006`, `0x3800000000000010`,
+- Libkernel 11.00 has a block of 36 small functions between 0x1e400 and 0x1f800. Each zeroes the 0x88 buffer,
+  calls 587 or 607 with the caller's argument, and checks one field.
+- The same block is compiled into the libraries that import 587/607. It has the same constants in the
+  same order, e.g. in `libSceUserService`, `libSceSysmodule` and `libSceIpmi`.
+- Kinds of predicates:
+  - 21 comparisons of the authid with a constant, e.g. `0x3800000000000006`, `0x3800000000000010`,
     `0x380000000000003c`, `0x3800000010000009`;
-  - dwa testy zakresu:
+  - two range tests:
     - authid − `0x3800000010000004` ∈ {0, 13, 14};
-    - klasa authid `& 0xff0f000000000000` ∈ {`0x3801…`, `0x3802…`};
-  - 9 testów bitów `caps[0]`/`caps[1]`/`attrs[0]`;
-  - 4 testy na buforze z 607.
-- Faktycznie wywoływane (zliczone bezpośrednie wywołania, PS4 11.00):
+    - authid class `& 0xff0f000000000000` ∈ {`0x3801…`, `0x3802…`};
+  - 9 bit tests of `caps[0]`/`caps[1]`/`attrs[0]`;
+  - 4 tests on the buffer from 607.
+- Actually called (direct calls counted, PS4 11.00):
 
-| Moduł | Predykaty z wywołaniami (liczba miejsc) |
+| Module | Predicates with calls (number of call sites) |
 |---|---|
-| `libkernel` | caps[0] bit 62 (2: start wątków ok. 0x33484 i 0x22b18), bit 61 (1) i bit 60 (1) w jednej funkcji wewnętrznej ok. 0x2a367 (cel nieustalony) |
+| `libkernel` | caps[0] bit 62 (2: thread start at about 0x33484 and 0x22b18), bit 61 (1) and bit 60 (1) in one internal function at about 0x2a367 (target not determined) |
 | `libSceSysmodule` | bit 62 (11), bit 61 (1), bit 60 (1) |
-| `libSceSystemService` | bit 62 (5), zakres authid `0x3800000010000004+{0,13,14}` (2) |
+| `libSceSystemService` | bit 62 (5), authid range `0x3800000010000004+{0,13,14}` (2) |
 | `libSceVideoOut` | bit 62 (4), bit 60 (1) |
-| `libSceHttp`, `libSceSsl` | bity 62, 61, 60 (po 2–3) |
+| `libSceHttp`, `libSceSsl` | bits 62, 61, 60 (2–3 each) |
 | `libSceUserService`, `libSceSaveData` | bit 62 (2, 1) |
-| `libSceIpmi` | zakres authid (2) |
-| `libSceAudioIn`, `libSceCamera` | bity 62/61, 61/60 |
+| `libSceIpmi` | authid range (2) |
+| `libSceAudioIn`, `libSceCamera` | bits 62/61, 61/60 |
 
-Najważniejsze zachowanie w libkernel: przy inicjalizacji wątków libkernel woła `getpid` (20),
-potem predykat bitu 62. Gdy bit jest ustawiony, domyślny rozmiar stosu to 0x200000 (2 MiB), w
-przeciwnym razie wartość z innej zmiennej (READ 0x3347d–0x334a1). Bez 587 (dziś `UNIMPL` w naszym
-`syscalls.master`) predykat zwraca −1 i libkernel wybiera drugą gałąź.
+The most important behaviour in libkernel: at thread initialisation libkernel calls `getpid` (20),
+then the bit 62 predicate. When the bit is set, the default stack size is 0x200000 (2 MiB); otherwise the value
+from another variable (READ 0x3347d–0x334a1). Without 587 (today `UNIMPL` in our `syscalls.master`) the predicate
+returns −1 and libkernel takes the second branch.
 
-Zasięg importów (MEASURED, NID w tablicy symboli):
+Reach of the imports (MEASURED, NIDs in the symbol table):
 
 | | PS4 11.00 | PS5 7.00 |
 |---|---|---|
-| 587 `get_authinfo` | 23 moduły | 36 modułów |
+| 587 `get_authinfo` | 23 modules | 36 modules |
 | 607 `get_self_auth_info` | 24 | 36 |
 | `sceKernelGetAppInfo` | 29 | 63 |
 | `sceKernelGetProcessType` | 5 | 5 |
 
-PS5 nie ma `PT_SCE_DYNLIBDATA`, więc jego predykatów nie rozkładałem. Obecność tych samych NID
-wskazuje ten sam mechanizm (ASSUMED).
+PS5 has no `PT_SCE_DYNLIBDATA`, so I did not disassemble its predicates. The presence of the same NIDs
+points to the same mechanism (ASSUMED).
 
-### Co musi odpowiadać nasz kernel
+### What our kernel must match
 
 1. Syscall 587 `get_authinfo(pid, struct authinfo *)`:
-   - wypełnia 0x88 bajtów;
-   - zwraca 0 albo błąd;
-   - predykaty traktują błąd jako „nie wiem” (−1), nie jako fałsz.
-2. Syscall 607 `get_self_auth_info(…, struct authinfo *)`: authinfo pliku.
+   - fills 0x88 bytes;
+   - returns 0 or an error;
+   - the predicates treat an error as "don't know" (−1), not as false.
+2. Syscall 607 `get_self_auth_info(…, struct authinfo *)`: authinfo of the file.
 3. Syscall 610 `budget_get_ptype(pid)`.
-4. Sysctl `kern.proc.appinfo` (MIB 1.14.35.pid, 0x48 bajtów) i `machdep.idps` (16 bajtów).
-5. Źródło wartości: authinfo przypięte do procesu przy exec, z polityki per binarka (sekcja 4).
+4. Sysctl `kern.proc.appinfo` (MIB 1.14.35.pid, 0x48 bytes) and `machdep.idps` (16 bytes).
+5. Source of the values: authinfo pinned to the process at exec, from the per-binary policy (section 4).
 
-## 4. Rekomendacja: (c) oba
+## 4. Recommendation: (c) both
 
-**(a) W store, obok ELF-a: plik `<moduł>.authinfo.json`.** Store jest poza repo, więc bajty Sony
-mogą tam leżeć. Proponowany format:
+**(a) In the store, next to the ELF: a file `<module>.authinfo.json`.** The store is outside the repo, so Sony's bytes
+may lie there. Proposed format:
 
 ```json
 {
@@ -251,57 +251,57 @@ mogą tam leżeć. Proponowany format:
 }
 ```
 
-- Opcjonalnie surowy nagłówek SELF (do końca bloku NPDRM) jako `<moduł>.selfhdr`, żeby wszystkie
-  pola dało się kiedyś zinterpretować ponownie.
-- `MANIFEST.tsv`: każdy nowy plik dostaje swój wiersz (path, sha256, bytes, from), jak dziś.
-- Proponuję też kolumnę `kind` (`elf`, `authinfo`, `selfhdr`), żeby narzędzia nie zgadywały po
-  rozszerzeniu.
-- Dla procesów usług: drugi plik `<proces>.authinfo.runtime.json` z syscalla 587 (pid po starcie,
-  harness S14). Authinfo procesu może się różnić od authinfo pliku.
+- Optionally the raw SELF header (up to the end of the NPDRM block) as `<module>.selfhdr`, so that all
+  fields can be interpreted again later.
+- `MANIFEST.tsv`: each new file gets its own row (path, sha256, bytes, from), as today.
+- I also propose a `kind` column (`elf`, `authinfo`, `selfhdr`), so that tools do not guess from the
+  extension.
+- For service processes: a second file `<process>.authinfo.runtime.json` from syscall 587 (pid after start,
+  harness S14). The authinfo of a process may differ from the authinfo of the file.
 
-**(b) W repo: deklaratywna polityka per binarka**, np. `runtime/policies/authinfo.toml`:
+**(b) In the repo: a declarative policy per binary**, e.g. `runtime/policies/authinfo.toml`:
 
 ```toml
 [[binary]]
-path = "/system/common/lib/libSceSysmodule.sprx"   # albo proces: /system/vsh/SceShellCore.elf
+path = "/system/common/lib/libSceSysmodule.sprx"   # or process: /system/vsh/SceShellCore.elf
 authid = "0x38000000000000xx"
 caps = ["0x…", "0x…", "0x…", "0x…"]
 attrs = ["0x…", "0x…", "0x…", "0x…"]
-source = "store:ps4/firmware/11.00/…/libSceSysmodule.authinfo.json"   # albo "assumed: <powód>"
+source = "store:ps4/firmware/11.00/…/libSceSysmodule.authinfo.json"   # or "assumed: <reason>"
 ```
 
-- Liczby to fakty o konsoli, nie kod ani bajty Sony. Mogą wejść do repo tak jak numery syscalli.
-- Wpis bez źródła w store ma `source = "assumed: …"`. To dokładnie „jawne założenie” z rozdziału 08.
+- The numbers are facts about the console, not Sony's code or bytes. They may enter the repo the way syscall
+  numbers do.
+- An entry without a source in the store has `source = "assumed: …"`. This is exactly the "explicit assumption" from chapter 08.
 
-**Dlaczego oba:** store trzyma pomiar, a repo trzyma decyzję. Test w repo sprawdza, że każdy wpis
-`source = "store:…"` zgadza się z plikiem w store. Kernel czyta tylko politykę. Gdy dumpera nie
-da się zmienić (np. dla PS5), (b) działa sam, z jawnymi założeniami.
+**Why both:** the store keeps the measurement, and the repo keeps the decision. A test in the repo checks that every
+entry `source = "store:…"` matches the file in the store. The kernel reads only the policy. When the dumper cannot be
+changed (e.g. for PS5), (b) works on its own, with explicit assumptions.
 
-**Wpływ na rozdział 08:** zdanie „Identyfikatory procesu (authid, capabilities) mają pochodzić z
-authinfo, którego obecne dumpy nie zawierają” zamienić na:
+**Impact on chapter 08:** replace the sentence "Process identifiers (authid, capabilities) are to come from
+authinfo, which the current dumps do not contain" with:
 
-> authinfo procesu pochodzi z pliku polityki w repo (authid, caps[4], attrs[4] per binarka).
-> Wartości mierzymy na konsoli syscallem 607 przy dumpie (store: `<moduł>.authinfo.json`) albo 587
-> dla działających usług. Bez pomiaru wpis jest jawnym założeniem. Kernel implementuje 587, 607,
-> 610, `kern.proc.appinfo` i `machdep.idps` (S16).
+> The authinfo of a process comes from the policy file in the repo (authid, caps[4], attrs[4] per binary).
+> We measure the values on the console with syscall 607 during the dump (store: `<module>.authinfo.json`), or with 587
+> for running services. Without a measurement the entry is an explicit assumption. The kernel implements 587, 607,
+> 610, `kern.proc.appinfo` and `machdep.idps` (S16).
 
-**Wpływ na ADR-000:** decyzja się nie zmienia. Proponuję dopisać jedno zdanie:
+**Impact on ADR-000:** the decision does not change. I propose adding one sentence:
 
-> Nagłówki SELF (jawne) i wynik syscalli authinfo mogą być zapisywane w store obok ELF-ów. Do repo
-> trafiają tylko wartości liczbowe w pliku polityki.
+> SELF headers (explicit) and the result of the authinfo syscalls may be saved in the store next to the ELFs. Only
+> numeric values in the policy file go into the repo.
 
-## Kroki na konsoli (nie Legion)
+## Steps on the console (not the Legion)
 
-Do wykonania przez właściciela dumpera; tego spike'u nie dotyczą zmiany w store.
+To be done by the owner of the dumper; this spike does not require changes in the store.
 
-1. W dumperze PS4 dla każdego pliku: przeczytać nagłówek SELF do końca rozszerzonego info i
-   zawołać 607 na ścieżce. Zapisać `.authinfo.json`.
-2. Na PS4 sprawdzić, co dokładnie przyjmuje 607 (ścieżka czy deskryptor). Sprawdzić to na jednym
-   pliku przed masowym dumpem.
-3. Harness S14: dla każdej usługi po starcie zawołać 587 z jej pid.
-4. To samo dla PS5 7.00, jeśli dumper PS5 pozwala na wywołanie syscalla.
+1. In the PS4 dumper, for every file: read the SELF header up to the end of the extended info and
+   call 607 on the path. Save `.authinfo.json`.
+2. On PS4, check exactly what 607 accepts (path or descriptor). Check this on one file before the mass dump.
+3. Harness S14: for every service after start, call 587 with its pid.
+4. The same for PS5 7.00, if the PS5 dumper allows calling the syscall.
 
-## Pliki
+## Files
 
-- `tools/diagnostics/self_probe.py`: klasyfikacja ELF/SELF i pola nagłówka (tylko liczby).
-- Wyniki: `~/src/orbkit-dev/obj/s16/store.tsv` (poza repo).
+- `tools/diagnostics/self_probe.py`: ELF/SELF classification and header fields (numbers only).
+- Results: `~/src/orbkit-dev/obj/s16/store.tsv` (outside the repo).

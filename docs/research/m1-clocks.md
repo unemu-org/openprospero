@@ -1,250 +1,248 @@
-# M1: identyfikatory zegarów Sony (232/234/235, `op-5xv.7`) — projekt
+# M1: Sony clock identifiers (232/234/235, `op-5xv.7`) — design
 
-Stan: **zaakceptowany i zaimplementowany** (wynik `m1_clocks`, decyzje i implementacja w punkcie 7).
-Oznaczenia: **MEASURED** (zmierzone), **READ** (przeczytane w źródle), **ASSUMED** (założone). Dane:
-`tests/experiments/s06_edge.expected` (PS4 11.00, 2026-10-19, proces gospodarza `ScePartyDaemon`
-z podniesionymi uprawnieniami, `docs/research/console-2026-10-19.md`), orbdata `f35563c` (tylko
-odczyt przez git), FreeBSD `03d26200a599` (`sys/sys/_clock_id.h`, `sys/kern/kern_time.c`).
+Status: **accepted and implemented** (result `m1_clocks`, decisions and implementation in point 7).
+Labels: **MEASURED** (measured), **READ** (read in the source), **ASSUMED** (assumed). Data:
+`tests/experiments/s06_edge.expected` (PS4 11.00, 2026-10-19, host process `ScePartyDaemon`
+with raised privileges, `docs/research/console-2026-10-19.md`), orbdata `f35563c` (read-only
+through git), FreeBSD `03d26200a599` (`sys/sys/_clock_id.h`, `sys/kern/kern_time.c`).
 
-## 0. Stan dzisiejszy (MEASURED)
+## 0. Current state (MEASURED)
 
-- 232 `clock_gettime`, 234 `clock_getres` i 235 `ktimer_create` to rekordy `adapter`, `missing`.
-  Proces Sony dostaje dziś na nich `ENOSYS`.
-- Pod pinem FreeBSD: 232 `clock_gettime`, 234 `clock_getres`, 235 `ktimer_create`, wszystkie
-  `STD`. `clock_nanosleep` to 244 i nie ma rekordu: S06 go nie klasyfikuje i orbdata go nie
-  osiąga.
-- **Kto osiąga 232/234/235 (orbdata, eksporty libkernel):**
+- 232 `clock_gettime`, 234 `clock_getres` and 235 `ktimer_create` are records `adapter`, `missing`.
+  A Sony process gets `ENOSYS` from them today.
+- Under the FreeBSD pin: 232 `clock_gettime`, 234 `clock_getres`, 235 `ktimer_create`, all
+  `STD`. `clock_nanosleep` is 244 and has no record: S06 does not classify it and orbdata does not
+  reach it.
+- **Who reaches 232/234/235 (orbdata, libkernel exports):**
   - 232: `clock_gettime`, `sceKernelClockGettime`, `sceKernelGetProcessTime`;
   - 234: `clock_getres`, `sceKernelClockGetres`;
   - 235: `ktimer_create`.
-- **Identyfikatory przekazywane przez wołających** (`core.json`, `call_constants` argumentu 0,
-  miejsca wołań w innych obrazach):
+- **Identifiers passed by callers** (`core.json`, `call_constants` of argument 0,
+  call sites in other images):
 
-  | id | Kto przekazuje (MEASURED) |
+  | id | Who passes it (MEASURED) |
   |---|---|
   | 0 | `clock_gettime`: `libScePigletv2VSH`, `libScePsmUtil`; `sceKernelClockGettime`: `libSceRtc`, `libSceCustomMusicCore`, `libSceVrTracker` |
-  | 4 | `clock_gettime`: `libSceJsc`, `libSceOrbisCompat`; `sceKernelClockGettime`: `libSceCustomMusicCore`, `libSceFios2`, `libSceHttp` i inne |
+  | 4 | `clock_gettime`: `libSceJsc`, `libSceOrbisCompat`; `sceKernelClockGettime`: `libSceCustomMusicCore`, `libSceFios2`, `libSceHttp` and others |
   | 12 | `clock_gettime`: `libSceNKWebKit` |
   | 13 | `clock_gettime`: `libSceLibcInternal`, `libc` |
   | 14 | `clock_gettime`: `libSceNKWebKit` |
-  | **15** | `clock_gettime` z **wnętrza libkernel**, z funkcji `sceKernelGetProcessTime` (0x14d50) |
-  | **16, 17, 18, 19** | `clock_gettime`: po jednej funkcji `libSceRtc` (0x640, 0x7a0, 0x880, 0x6f0) |
-  | 1–3, 5–11, 20 | nikt w zmierzonych obrazach |
+  | **15** | `clock_gettime` from **inside libkernel**, from the function `sceKernelGetProcessTime` (0x14d50) |
+  | **16, 17, 18, 19** | `clock_gettime`: one function each in `libSceRtc` (0x640, 0x7a0, 0x880, 0x6f0) |
+  | 1–3, 5–11, 20 | nobody in the measured images |
 
-  Dla 234 i 235 orbdata nie ma stałych identyfikatora.
+  For 234 and 235 orbdata has no identifier constants.
 
-## 1. Znaczenie identyfikatorów i kolizje z FreeBSD `stable/15`
+## 1. Meaning of identifiers and collisions with FreeBSD `stable/15`
 
-Wartości z `s06_edge` w jednej sesji. Czas od startu (`id 4`) to około 364 s, czas ścienny
-1792411091 s.
+Values from `s06_edge` in one session. Time since start (`id 4`) is about 364 s, wall-clock
+time 1792411091 s.
 
-| id | PS4 (MEASURED) | Odczyt | FreeBSD `stable/15` (READ `_clock_id.h`) | Kolizja |
+| id | PS4 (MEASURED) | Reading | FreeBSD `stable/15` (READ `_clock_id.h`) | Collision |
 |---|---|---|---|---|
-| 0, 9, 10 | 1792411091 s | czas ścienny | `REALTIME`, `REALTIME_PRECISE`, `REALTIME_FAST` | nie |
-| 1 | 0,067 s | CPU w trybie użytkownika | `VIRTUAL` | nie |
-| 2 | 3,32 s | CPU łącznie | `PROF` | nie |
-| 3, 6 | `EINVAL` | brak zegara | brak (`EINVAL`) | nie |
-| 4, 5, 7, 8, 11, 12 | ~364 s | czas od startu systemu | `MONOTONIC`, `UPTIME`, `UPTIME_PRECISE`, `UPTIME_FAST`, `MONOTONIC_PRECISE`, `MONOTONIC_FAST` | nie |
-| 13 | 1792411091 s, nsec 0 | sekundy czasu ściennego | `SECOND` | nie |
-| 14 | 0,33 s | CPU wątku | `THREAD_CPUTIME_ID` | nie |
-| **15** | **342,8 s** | ≈ id 4 minus 21,6 s: **czas od startu procesu**, nie czas CPU (ten jest ≤ 3,32 s, id 2). Nazwa `sceKernelGetProcessTime` (READ) się zgadza; dokładna definicja ASSUMED | `PROCESS_CPUTIME_ID` (czas CPU procesu) | **tak** |
-| **16–19** | **`EIO`** | zegary Sony używane przez `libSceRtc`; `EIO` w procesie gospodarza, znaczenie nieznane | 16 = `TAI` (czas ścienny + TAI), 17–19 brak (`EINVAL`) | **tak** (16 działa we FreeBSD, 17–19 inny błąd) |
-| **20** | **367,1 s** | rośnie jak zegar od startu, ale o 2,7 s przed id 4 w tej samej serii; offset czy upływ czasu między odczytami, nie wiadomo | brak (`EINVAL`) | **tak** |
+| 0, 9, 10 | 1792411091 s | wall-clock time | `REALTIME`, `REALTIME_PRECISE`, `REALTIME_FAST` | no |
+| 1 | 0,067 s | CPU in user mode | `VIRTUAL` | no |
+| 2 | 3,32 s | total CPU | `PROF` | no |
+| 3, 6 | `EINVAL` | no clock | none (`EINVAL`) | no |
+| 4, 5, 7, 8, 11, 12 | ~364 s | time since system start | `MONOTONIC`, `UPTIME`, `UPTIME_PRECISE`, `UPTIME_FAST`, `MONOTONIC_PRECISE`, `MONOTONIC_FAST` | no |
+| 13 | 1792411091 s, nsec 0 | seconds of wall-clock time | `SECOND` | no |
+| 14 | 0,33 s | thread CPU | `THREAD_CPUTIME_ID` | no |
+| **15** | **342,8 s** | ≈ id 4 minus 21,6 s: **time since process start**, not CPU time (that one is ≤ 3,32 s, id 2). The name `sceKernelGetProcessTime` (READ) matches; the exact definition is ASSUMED | `PROCESS_CPUTIME_ID` (process CPU time) | **yes** |
+| **16–19** | **`EIO`** | Sony clocks used by `libSceRtc`; `EIO` in the host process, meaning unknown | 16 = `TAI` (wall-clock time + TAI), 17–19 none (`EINVAL`) | **yes** (16 works in FreeBSD, 17–19 give another error) |
+| **20** | **367,1 s** | grows like a clock since start, but 2,7 s ahead of id 4 in the same series; offset or elapsed time between reads, unknown | none (`EINVAL`) | **yes** |
 
-`clock_getres` (MEASURED): 13 → 1 s; 14 → 1000 ns; 15–20 → `EINVAL`; 0–12 niezmierzone.
+`clock_getres` (MEASURED): 13 → 1 s; 14 → 1000 ns; 15–20 → `EINVAL`; 0–12 not measured.
 
-- FreeBSD (READ `kern_clock_getres`): 13 → 1 s, zgodne.
-- 14 → `1e9 / cpu_tickrate() + 1` ns, czyli nanosekundy. **PS4 podaje 1000 ns**, co pasuje też do
-  wartości `clock_gettime` 1, 2 i 14 na PS4, wszystkie wielokrotności 1000 ns.
-- 15 → wartość we FreeBSD, `EINVAL` na PS4.
-- 16 → wartość we FreeBSD (`TAI`), `EINVAL` na PS4.
-- **orbsdk** (`abi/orbis_abi.h`, `[KERNEL]`) potwierdza 0, 1, 2 i 4 (`REALTIME`, `VIRTUAL`,
-  `PROF`, `MONOTONIC`) i to, że 4 jest monotoniczny.
+- FreeBSD (READ `kern_clock_getres`): 13 → 1 s, matches.
+- 14 → `1e9 / cpu_tickrate() + 1` ns, that is nanoseconds. **PS4 gives 1000 ns**, which also fits
+  the `clock_gettime` values of 1, 2 and 14 on PS4, all multiples of 1000 ns.
+- 15 → a value in FreeBSD, `EINVAL` on PS4.
+- 16 → a value in FreeBSD (`TAI`), `EINVAL` on PS4.
+- **orbsdk** (`abi/orbis_abi.h`, `[KERNEL]`) confirms 0, 1, 2 and 4 (`REALTIME`, `VIRTUAL`,
+  `PROF`, `MONOTONIC`) and that 4 is monotonic.
 
-## 2. Adapter 232 i 234 (235 osobno, punkt 3)
+## 2. Adapter 232 and 234 (235 separately, point 3)
 
 **232 `clock_gettime(id, tp)`** (`orbis_clock_gettime`):
 
-| id | Co robi adapter | Podstawa |
+| id | What the adapter does | Basis |
 |---|---|---|
-| 0–2, 4, 5, 7–14 | `kern_clock_gettime` FreeBSD bez zmian | wartości PS4 zgodne z semantyką FreeBSD (MEASURED) |
-| 3, 6 | `EINVAL` (FreeBSD daje to samo) | MEASURED, PS4 `EINVAL` |
-| 15 | czas od startu procesu: `nanouptime()` minus `p_stats->p_start` (READ: `microuptime` przy `fork`, `kern_fork.c:790`) | wartość PS4 (MEASURED), znaczenie ASSUMED; eksperyment, punkt 5 |
-| 16–19 | `EIO` i linia `sce: … unsupported clock_gettime: id N` | MEASURED, PS4 `EIO` (w procesie gospodarza; dla zwykłej gry ASSUMED) |
-| 20 | `EINVAL` i linia diagnostyczna | znaczenie nieznane, nikt go nie przekazuje; nie zgadujemy (rozdział 03: „nie udajemy”) |
-| ujemne i > 20 | `EINVAL` | FreeBSD przyjmuje ujemne id jako zegary CPU (`CPUCLOCK`); Sony nie ma 247 `clock_getcpuclockid2` w tablicy, więc takiego id nie zdobędzie; zachowanie PS4 nieznane (eksperyment: -2, 21–24) |
+| 0–2, 4, 5, 7–14 | FreeBSD `kern_clock_gettime` unchanged | PS4 values match FreeBSD semantics (MEASURED) |
+| 3, 6 | `EINVAL` (FreeBSD gives the same) | MEASURED, PS4 `EINVAL` |
+| 15 | time since process start: `nanouptime()` minus `p_stats->p_start` (READ: `microuptime` at `fork`, `kern_fork.c:790`) | PS4 value (MEASURED), meaning ASSUMED; experiment, point 5 |
+| 16–19 | `EIO` and the line `sce: … unsupported clock_gettime: id N` | MEASURED, PS4 `EIO` (in the host process; for an ordinary game ASSUMED) |
+| 20 | `EINVAL` and a diagnostic line | meaning unknown, nobody passes it; we do not guess (chapter 03: "we do not fake it") |
+| negative and > 20 | `EINVAL` | FreeBSD accepts negative ids as CPU clocks (`CPUCLOCK`); Sony has no 247 `clock_getcpuclockid2` in the table, so it cannot obtain such an id; PS4 behaviour unknown (experiment: -2, 21–24) |
 
 **234 `clock_getres(id, tp)`** (`orbis_clock_getres`):
 
-| id | Co robi adapter | Podstawa |
+| id | What the adapter does | Basis |
 |---|---|---|
-| 13 | `kern_clock_getres` (1 s) | MEASURED, zgodne |
-| 14 | `{0, 1000}` | MEASURED, PS4 1000 ns (FreeBSD daje nanosekundy) |
-| 0–2, 4, 5, 7–12 | `kern_clock_getres` FreeBSD | ASSUMED, do czasu eksperymentu (`getres` 0–12) |
-| 3, 6, 15–20 i reszta | `EINVAL` | MEASURED dla 15–20; dla 3 i 6 jak `clock_gettime` (ASSUMED) |
+| 13 | `kern_clock_getres` (1 s) | MEASURED, matches |
+| 14 | `{0, 1000}` | MEASURED, PS4 1000 ns (FreeBSD gives nanoseconds) |
+| 0–2, 4, 5, 7–12 | FreeBSD `kern_clock_getres` | ASSUMED, until the experiment (`getres` 0–12) |
+| 3, 6, 15–20 and the rest | `EINVAL` | MEASURED for 15–20; for 3 and 6 like `clock_gettime` (ASSUMED) |
 
-- **Rekordy:** 232 i 234 stają się `partial` (adapter z niepełną wiedzą o 20 i 0–12), każdy z
-  kotwicą do sprawdzenia w gościu. Klasa `adapter` i `overrides_freebsd` z powodem
-  („identyfikatory zegarów Sony”).
-- **Kod:** nowe `kernel/sys/compat/sce/sce_clock.c` (dwa handlery i jedna tablica id); prototypy
-  w kontrakcie.
+- **Records:** 232 and 234 become `partial` (adapter with incomplete knowledge of 20 and 0–12), each with
+  an anchor to check in the guest. Class `adapter` and `overrides_freebsd` with the reason
+  ("Sony clock identifiers").
+- **Code:** new `kernel/sys/compat/sce/sce_clock.c` (two handlers and one id table); prototypes
+  in the contract.
 
-## 3. 235 `ktimer_create` i `sigevent`
+## 3. 235 `ktimer_create` and `sigevent`
 
-- `ktimer_create(clock_id, evp, timerid)` wymaga dwóch rzeczy, których nie znamy:
-  - które id zegara przyjmuje PS4;
-  - układu `sigevent` Sony. D5 z `op-5xv.3`: czeka na eksperyment albo jawne ASSUMED.
-- **Decyzja proponowana:**
-  - 235 zostaje `missing` (`ENOSYS`) w M1.
-  - Eksperyment konsolowy (punkt 5) sprawdza przyjmowane id z `evp` = NULL. Bez `sigevent` to
-    bezpieczne: timer powstaje bez zdarzenia, nie jest uzbrajany i od razu się go usuwa.
-  - Układ `sigevent` wymaga osobnego eksperymentu: rozmiaru i pola, które kernel czyta. Razem z
-    235 i 236–239 (`ktimer_*`, dziś `missing`) idzie do nowego beada w M2, bo M1 zamyka się na tym
-    zadaniu.
-- 236–239 nie mają identyfikatora zegara w argumentach, więc nie dotyczy ich ta tablica.
+- `ktimer_create(clock_id, evp, timerid)` requires two things we do not know:
+  - which clock ids the PS4 accepts;
+  - the layout of the Sony `sigevent`. D5 from `op-5xv.3`: waits for an experiment or an explicit ASSUMED.
+- **Proposed decision:**
+  - 235 stays `missing` (`ENOSYS`) in M1.
+  - The console experiment (point 5) checks the accepted ids with `evp` = NULL. Without `sigevent` this is
+    safe: the timer is created without an event, is not armed, and is deleted at once.
+  - The `sigevent` layout needs a separate experiment: the size and the fields the kernel reads. Together with
+    235 and 236–239 (`ktimer_*`, today `missing`) it goes to a new bead in M2, because M1 closes on this
+    task.
+- 236–239 have no clock identifier in their arguments, so this table does not concern them.
 
-## 4. Testy w gościu
+## 4. Tests in the guest
 
-Obraz `tests/orbis/images/clocks.c` z kotwicami rekordów 232 i 234.
+Image `tests/orbis/images/clocks.c` with anchors for records 232 and 234.
 
-- **Asercje z wartości PS4 (MEASURED):**
-  - id 0, 9 i 10 dają czas ścienny (sekundy > 1,7·10⁹);
-  - id 13 ma nsec = 0, a sekundy równe id 0 ±1;
-  - id 4 nie maleje między dwoma odczytami;
-  - id 3 i 6 dają `EINVAL`, 16–19 `EIO`;
+- **Assertions from PS4 values (MEASURED):**
+  - ids 0, 9 and 10 give wall-clock time (seconds > 1,7·10⁹);
+  - id 13 has nsec = 0, and seconds equal to id 0 ±1;
+  - id 4 does not decrease between two reads;
+  - ids 3 and 6 give `EINVAL`, 16–19 `EIO`;
   - `getres` 13 = {1, 0}, 14 = {0, 1000}, 15–20 `EINVAL`.
-- **Asercje z założeń (ASSUMED, opisane w nazwie sprawdzenia):**
-  - id 15: 0 ≤ id 15 ≤ id 4 i nie maleje; proces testowy startuje ułamek sekundy przed odczytem,
-    więc id 15 jest mały;
-  - id 20 i id > 20 oraz ujemne: `EINVAL`.
-- **Natywnie bez zmian:** proces FreeBSD dalej dostaje `PROCESS_CPUTIME_ID` dla 15 i `TAI` dla
-  16. Sprawdzenie w `parallel_native` (dwie linie) pokazuje, że adapter nie wycieka do natywnego
+- **Assertions from assumptions (ASSUMED, described in the name of the check):**
+  - id 15: 0 ≤ id 15 ≤ id 4 and it does not decrease; the test process starts a fraction of a second before the read,
+    so id 15 is small;
+  - id 20 and id > 20 and negative ids: `EINVAL`.
+- **Native, unchanged:** a FreeBSD process still gets `PROCESS_CPUTIME_ID` for 15 and `TAI` for
+  16. The check in `parallel_native` (two lines) shows that the adapter does not leak into the native
   ABI.
-- Linie diagnostyczne `unsupported clock_gettime: id 16` i `… id 20` w `dmesg` po pidzie.
+- Diagnostic lines `unsupported clock_gettime: id 16` and `… id 20` in `dmesg` with the pid.
 
-## 5. Eksperyment konsolowy (napisany teraz: `tests/experiments/m1_clocks.c`)
+## 5. Console experiment (written now: `tests/experiments/m1_clocks.c`)
 
-- **`clock_getres` dla id 0–12:** tylko odczyt.
-- **Trzy rundy odczytów id 4, 15, 20, 4:** czy 15 i 20 to zegary monotoniczne ze stałym
-  przesunięciem względem 4 (różnice w każdej rundzie). Rozstrzyga ASSUMED dla 15 i 20.
-- **`clock_gettime` dla 16–19 ponownie** (czy `EIO` jest stałe) oraz dla 21–24 i -2.
-- **`ktimer_create(id, NULL, &t)` dla id 0, 4, 13, 15, 16 i 20:** każdy utworzony timer jest od
-  razu usuwany (`ktimer_delete`, 236). Nic nie jest uzbrajane.
-- Buduje się regułami payloadu (MEASURED: ELF 11392 B), bez tabeli `ps4-abi`. Uruchamia właściciel;
-  portów konsoli nie dotykam.
+- **`clock_getres` for ids 0–12:** read only.
+- **Three rounds of reads of ids 4, 15, 20, 4:** whether 15 and 20 are monotonic clocks with a constant offset
+  from 4 (differences in each round). Decides the ASSUMED for 15 and 20.
+- **`clock_gettime` for 16–19 again** (whether `EIO` is constant) and for 21–24 and -2.
+- **`ktimer_create(id, NULL, &t)` for ids 0, 4, 13, 15, 16 and 20:** each created timer is deleted at once
+  (`ktimer_delete`, 236). Nothing is armed.
+- It builds with payload rules (MEASURED: ELF 11392 B), without the `ps4-abi` table. The owner runs it; I do not touch
+  the console ports.
 
-## 6. Decyzje
+## 6. Decisions
 
-- **D1:** mapowanie z punktu 2, w tym `EIO` dla 16–19 (jak PS4 w procesie gospodarza) i `EINVAL`
-  dla 20 do czasu eksperymentu.
-- **D2:** id 15 jako czas od startu procesu (`p_start`), ASSUMED do czasu eksperymentu, czy
-  `EINVAL` do czasu pomiaru. Uwaga: libkernel woła 15 w `sceKernelGetProcessTime`, więc `EINVAL`
-  zepsuje ten eksport.
-- **D3:** `getres` 14 = 1000 ns (PS4) zamiast wartości FreeBSD.
-- **D4:** 235 (i 236–239 oraz `sigevent`) zostaje `missing` i idzie do nowego beada w M2.
-- **D5:** 232 i 234 jako `partial` z kotwicami do `clocks.c`.
+- **D1:** the mapping from point 2, including `EIO` for 16–19 (as the PS4 in the host process) and `EINVAL`
+  for 20 until the experiment.
+- **D2:** id 15 as time since process start (`p_start`), ASSUMED until the experiment on whether it is
+  `EINVAL` until measured. Note: libkernel calls 15 in `sceKernelGetProcessTime`, so `EINVAL`
+  would break that export.
+- **D3:** `getres` 14 = 1000 ns (PS4) instead of the FreeBSD value.
+- **D4:** 235 (and 236–239 and `sigevent`) stays `missing` and goes to a new bead in M2.
+- **D5:** 232 and 234 as `partial` with anchors to `clocks.c`.
 
-## 7. Wynik `m1_clocks`, decyzje i implementacja
+## 7. Result of `m1_clocks`, decisions and implementation
 
-### Wynik konsoli (MEASURED, PS4 11.00, 2026-10-19, `tests/experiments/m1_clocks.expected`)
+### Console result (MEASURED, PS4 11.00, 2026-10-19, `tests/experiments/m1_clocks.expected`)
 
-Proces gospodarza: `SceSpZeroConf` (pid 71), uruchomiony ponownie wcześniej w sesji. W `s06_edge`
-był to `ScePartyDaemon`. Oba mają uprawnienia podniesione przez GoldHEN.
+Host process: `SceSpZeroConf` (pid 71), started again earlier in the session. In `s06_edge`
+it was `ScePartyDaemon`. Both have privileges raised by GoldHEN.
 
-- **id 15:** id 4 − id 15 = 750,947851 s we wszystkich trzech rundach, ze stałością lepszą niż
-  1 µs (750,947850927; …847; …851088). 15 rośnie więc tak samo jak 4, ze stałym przesunięciem.
-  W `s06_edge` przesunięcie wynosiło ~21,6 s w innym procesie gospodarza.
-  - To potwierdza „czas od startu procesu”, zmierzone w dwóch procesach (już nie ASSUMED).
-  - **Założone zostaje tylko zdarzenie startu:** `fork` czy `exec`.
-- **id 20:** id 20 − id 4 = 2,613136 / 2,613118 / 2,613112 s (`s06_edge`: ~2,7 s, odczyty
-  kolejne), a nanosekundy są pełnymi mikrosekundami.
-  - To zegar podobny do czasu od startu, z przesunięciem i rozdzielczością 1 µs.
-  - Pochodzenie przesunięcia jest nieznane.
-- **`getres`:** 0, 4, 5 i 7–12 dają 81 ns; 1 i 2 dają 1 ms; 3 i 6 `EINVAL`. Razem z `s06_edge`:
+- **id 15:** id 4 − id 15 = 750,947851 s in all three rounds, with stability better than
+  1 µs (750,947850927; …847; …851088). So 15 grows the same way as 4, with a constant offset.
+  In `s06_edge` the offset was ~21,6 s in another host process.
+  - This confirms "time since process start", measured in two processes (no longer ASSUMED).
+  - **Only the start event stays assumed:** `fork` or `exec`.
+- **id 20:** id 20 − id 4 = 2,613136 / 2,613118 / 2,613112 s (`s06_edge`: ~2,7 s, consecutive
+  reads), and the nanoseconds are full microseconds.
+  - This is a clock similar to time since start, with an offset and a resolution of 1 µs.
+  - The origin of the offset is unknown.
+- **`getres`:** 0, 4, 5 and 7–12 give 81 ns; 1 and 2 give 1 ms; 3 and 6 `EINVAL`. Together with `s06_edge`:
   13 = 1 s, 14 = 1000 ns, 15–20 `EINVAL`.
-- **`clock_gettime`:** 16–19 ponownie `EIO` (drugi proces gospodarza); 21–24 i -2 `EINVAL`.
-- **`ktimer_create(id, NULL, &t)`** przyjmuje tylko 0 i 4. Dla 13, 15, 16 i 20 daje `EINVAL`.
+- **`clock_gettime`:** 16–19 `EIO` again (second host process); 21–24 and -2 `EINVAL`.
+- **`ktimer_create(id, NULL, &t)`** accepts only 0 and 4. For 13, 15, 16 and 20 it gives `EINVAL`.
 
-### Decyzje
+### Decisions
 
-- **D1:** mapowanie z punktu 2. 16–19 dają `EIO` (zmierzone w dwóch procesach gospodarza). 20
-  zostaje `EINVAL`: orbdata nie pokazuje żadnego wołającego, więc nie emulujemy zegara, którego
-  przesunięcia nie umiemy wyjaśnić. Pomiar zostaje zapisany wyżej.
-- **D2:** id 15 = `nanouptime()` minus początek procesu.
-  - Zdarzenie startu to `p_stats->p_start` FreeBSD, czyli `microuptime()` przy `fork`
+- **D1:** the mapping from point 2. 16–19 give `EIO` (measured in two host processes). 20
+  stays `EINVAL`: orbdata shows no caller, so we do not emulate a clock whose offset we cannot explain. The measurement is recorded above.
+- **D2:** id 15 = `nanouptime()` minus the process start.
+  - The start event is FreeBSD `p_stats->p_start`, that is `microuptime()` at `fork`
     (`kern_fork.c:790`, READ).
-  - Proces Sony uruchomiony z powłoki dostaje więc czas od `fork`, który poprzedza jego `exec`.
-    Czy PS4 liczy od `fork`, czy od `exec`, jest nadal ASSUMED.
-- **D3:** `getres` odpowiada wartościami PS4, nie wartością FreeBSD liczoną z taktowania:
-  - 81 ns dla 0, 4, 5 i 7–12;
-  - 1 ms dla 1 i 2;
-  - 1 s dla 13;
-  - 1000 ns dla 14.
-  - Wartość z konsoli jest kontraktem.
-- **D4:** 235, 236–239 i `sigevent` przechodzą do beada w M2, który zakłada koordynator. Zmierzone
-  przyjmowane id dla `ktimer_create` to 0 i 4.
-- **D5:** 232 i 234 mają status `partial` i kotwice do `clocks.c`.
+  - A Sony process started from a shell thus gets time from the `fork`, which precedes its `exec`.
+    Whether the PS4 counts from `fork` or from `exec` is still ASSUMED.
+- **D3:** `getres` answers with the PS4 values, not with the FreeBSD value computed from the tick rate:
+  - 81 ns for 0, 4, 5 and 7–12;
+  - 1 ms for 1 and 2;
+  - 1 s for 13;
+  - 1000 ns for 14.
+  - The value from the console is the contract.
+- **D4:** 235, 236–239 and `sigevent` go to the bead in M2 that the coordinator sets up. The measured
+  ids accepted by `ktimer_create` are 0 and 4.
+- **D5:** 232 and 234 have status `partial` and anchors to `clocks.c`.
 
-### Co zrobiono
+### What was done
 
-- **`kernel/sys/compat/sce/sce_clock.c`** (w `SRCS` modułu):
-  - `sys_orbis_clock_gettime`: ids 0–2, 4, 5 i 7–14 idą do `kern_clock_gettime`; 15 to czas od
-    startu procesu; 16–19 dają `EIO`; reszta `EINVAL`. Każda odmowa daje linię
+- **`kernel/sys/compat/sce/sce_clock.c`** (in the module's `SRCS`):
+  - `sys_orbis_clock_gettime`: ids 0–2, 4, 5 and 7–14 go to `kern_clock_gettime`; 15 is time since
+    process start; 16–19 give `EIO`; the rest `EINVAL`. Each refusal gives the line
     `sce: … unsupported clock_gettime: id N: …`.
-  - `sys_orbis_clock_getres`: NULL `tp` daje 0 przed sprawdzeniem id; dla niepustego `tp`
-    tabela wartości PS4, reszta `EINVAL`.
-- **Rekordy 232 i 234:** `adapter`, `partial`, `overrides_freebsd` z powodem, prototypy
-  `orbis_clock_gettime`/`orbis_clock_getres` (te same typy co FreeBSD) i kotwice:
-  - „232 clock_gettime: id 15 is the time since the process started (ASSUMED start event:
-    fork)”;
-  - „234 clock_getres: the PS4's resolutions (81 ns, 1 ms, 1 s, 1000 ns) and EINVAL for 15-20”.
-- **`tests/orbis/images/clocks.c`**, 10 sprawdzeń:
-  - zegar ścienny 0, 9 i 10;
-  - 13 to pełne sekundy;
-  - 4 nie maleje;
-  - działają 1, 2, 5, 7, 8, 11, 12 i 14;
-  - 15: 0 ≤ 15 ≤ 4, mały w świeżym procesie i w stałej odległości od 4 (±1 ms);
-  - 3 i 6 dają `EINVAL`, 16–19 `EIO`, a 20–24 i -2 `EINVAL`;
-  - pełna tabela `getres`;
-  - `getres(20, NULL)` i `getres(0, NULL)` dają 0.
-- **`parallel_native.c`:** sprawdzenie, że proces FreeBSD dostaje dla 16 i 18 odpowiedzi
-  FreeBSD, a nie `EIO` Sony (18 to `EINVAL` we FreeBSD).
-  - Pierwsza wersja zakładała, że 16 (`CLOCK_TAI`) działa natywnie. MEASURED w VM: nie działa,
-    bo `sysclock_snap2bintime` zwraca błąd bez danych NTP (READ `kern_time.c`). Sprawdzenie
-    twierdzi więc tylko „nie `EIO`”.
-- **`tests/experiments/m1_clocks.expected`:** wynik z konsoli w formacie pozostałych plików.
+  - `sys_orbis_clock_getres`: NULL `tp` gives 0 before the id is checked; for a non-empty `tp`
+    the table of PS4 values, the rest `EINVAL`.
+- **Records 232 and 234:** `adapter`, `partial`, `overrides_freebsd` with the reason, prototypes
+  `orbis_clock_gettime`/`orbis_clock_getres` (the same types as FreeBSD) and anchors:
+  - "232 clock_gettime: id 15 is the time since the process started (ASSUMED start event:
+    fork)";
+  - "234 clock_getres: the PS4's resolutions (81 ns, 1 ms, 1 s, 1000 ns) and EINVAL for 15-20".
+- **`tests/orbis/images/clocks.c`**, 10 checks:
+  - wall-clock 0, 9 and 10;
+  - 13 is whole seconds;
+  - 4 does not decrease;
+  - 1, 2, 5, 7, 8, 11, 12 and 14 work;
+  - 15: 0 ≤ 15 ≤ 4, small in a fresh process and at a constant distance from 4 (±1 ms);
+  - 3 and 6 give `EINVAL`, 16–19 `EIO`, and 20–24 and -2 `EINVAL`;
+  - the full `getres` table;
+  - `getres(20, NULL)` and `getres(0, NULL)` give 0.
+- **`parallel_native.c`:** a check that a FreeBSD process gets for 16 and 18 FreeBSD answers,
+  and not the Sony `EIO` (18 is `EINVAL` in FreeBSD).
+  - The first version assumed that 16 (`CLOCK_TAI`) works natively. MEASURED in the VM: it does not work,
+    because `sysclock_snap2bintime` returns an error without NTP data (READ `kern_time.c`). The check
+    therefore claims only "not `EIO`".
+- **`tests/experiments/m1_clocks.expected`:** the console result in the format of the other files.
 
-### Przegląd, runda 1
+### Review, round 1
 
-- **Dziennik:** odmowy zegarów nie idą przez wspólny limit `sce_unsupported()` (10 linii/s dla
-  wszystkich). Gra, której `libSceRtc` pyta o 16–19 w każdej klatce, zużyłaby ten limit i ukryła
-  inne linie.
-  - Wybór: jedna linia na id, wywołanie i proces. Bit dla id 0–30 w `sce_proc` procesu, osobne
-    słowo dla `clock_gettime` i `clock_getres` (`clock_logged[2]`, `atomic_testandset_int`), bit
-    31 wspólny dla każdego innego id.
-  - `sce_proc` istnieje już dla każdego procesu Sony (tworzy go `imgact_sce`), więc to nie
-    dodaje nowego stanu poza jednym słowem.
-- **Sprawdzenie id 15 odporne na TCG:** odczyty 4, 15, 15, 4 dają zawsze `a − b ≤ d − c`, a
-  różnica jest ograniczona luźno przez 50 ms.
-- **Kolejność w `getres` (MEASURED, PS4 11.00, 2026-10-19, drugi przebieg):**
-  `getres(20, NULL)` i `getres(0, NULL)` zwracają 0. PS4 sprawdza NULL `tp` przed id,
-  jak FreeBSD. Adapter teraz zachowuje tę kolejność; dla niepustego `tp` błędne id nadal
-  daje `EINVAL` i jedną linię przez `sce_clock_refused`. Wyniki są zapisane w
-  `tests/experiments/m1_clocks.expected`, a oba przypadki sprawdza `tests/orbis/images/clocks.c`.
-- **`clockid_t`:** adapter czyta tylko dolne 32 bity, jak natywny FreeBSD. Zachowanie PS4 dla
-  górnych bitów nie jest zmierzone.
-- **id 14:** ten sam rodzaj zegara (CPU wątku). FreeBSD daje wartości w nanosekundach, a PS4 w
-  pełnych mikrosekundach (`s06_edge`). Adapter przepuszcza wartość FreeBSD; różnica w precyzji
-  jest zapisana i świadoma.
-- **`override_reason` 232/234:** „15 (process time), 16-19 EIO”.
+- **Log:** clock refusals do not go through the shared limit `sce_unsupported()` (10 lines/s for
+  everything). A game whose `libSceRtc` asks about 16–19 in every frame would use up that limit and hide
+  other lines.
+  - Choice: one line per id, call and process. A bit for ids 0–30 in the process `sce_proc`, a separate
+    word for `clock_gettime` and `clock_getres` (`clock_logged[2]`, `atomic_testandset_int`), bit
+    31 shared for every other id.
+  - `sce_proc` already exists for every Sony process (created by `imgact_sce`), so this adds
+    no new state beyond one word.
+- **Check of id 15 robust against TCG:** reads 4, 15, 15, 4 always give `a − b ≤ d − c`, and the
+  difference is loosely bounded by 50 ms.
+- **Order in `getres` (MEASURED, PS4 11.00, 2026-10-19, second run):**
+  `getres(20, NULL)` and `getres(0, NULL)` return 0. The PS4 checks NULL `tp` before the id,
+  as FreeBSD does. The adapter now keeps this order; for a non-empty `tp` a wrong id still
+  gives `EINVAL` and one line through `sce_clock_refused`. The results are recorded in
+  `tests/experiments/m1_clocks.expected`, and both cases are checked by `tests/orbis/images/clocks.c`.
+- **`clockid_t`:** the adapter reads only the low 32 bits, as native FreeBSD does. The PS4 behaviour for
+  the high bits is not measured.
+- **id 14:** the same kind of clock (thread CPU). FreeBSD gives values in nanoseconds, and the PS4 in
+  full microseconds (`s06_edge`). The adapter passes the FreeBSD value through; the difference in precision
+  is recorded and deliberate.
+- **`override_reason` 232/234:** "15 (process time), 16-19 EIO".
 
-### Bramki (MEASURED)
+### Gates (MEASURED)
 
 - `unittest -W error` OK; `contracts.py check` ok.
-- Pełny `tools/check.sh` po rebase na `9b8975f`: PASS w 290 s, `run.py` 65/65. W tym `clocks
-  image: every check passes`, sprawdzenie natywne i kotwice 7 żywych rekordów. W `dmesg`
-  pojawiają się linie `unsupported clock_gettime` dla 3, 6 i 16–21.
-- Po rundzie 1: `unittest -W error` OK, `contracts.py check` ok, pełny `tools/check.sh` PASS w
-  294 s, `run.py` 65/65. W `dmesg` jest po jednej linii na odmówione id i wywołanie: 20 linii, w
-  tym `getres` 3, 6 i 15–20 osobno od `gettime`.
-
+- Full `tools/check.sh` after rebase onto `9b8975f`: PASS in 290 s, `run.py` 65/65. This includes `clocks
+  image: every check passes`, the native check and the anchors of 7 live records. The `dmesg`
+  shows `unsupported clock_gettime` lines for 3, 6 and 16–21.
+- After round 1: `unittest -W error` OK, `contracts.py check` ok, full `tools/check.sh` PASS in
+  294 s, `run.py` 65/65. `dmesg` has one line per refused id and call: 20 lines, including
+  `getres` 3, 6 and 15–20 separately from `gettime`.

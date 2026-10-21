@@ -2,7 +2,7 @@
 
 2026-10-20, branch `m3/start-syscalls`. Sources: architecture chapter 03,
 [S05](s05-init-libkernel.md), [S06](s06-syscalls-orbis.md),
-[S98.17 section 11](s98-17-eboot-blockers.md#11-część-b-przebieg-3),
+[S98.17 section 11](s98-17-eboot-blockers.md#11-part-b-run-3),
 `tests/experiments/s06_edge.{c,expected}`, the contracts' pinned orbdata
 `f35563c2bf5f`, and FreeBSD `03d26200a599` in `tools/pins`.
 

@@ -1,0 +1,63 @@
+# 07 — Files and devices
+
+## Goal
+
+A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/data`, `/dev`, …) built from the dump modules and data directories, and Sony devices as character devfs devices. There is no path translation layer in the kernel: the tree is built from FreeBSD mechanisms.
+
+## Decisions
+
+- **File tree = jail + nullfs.** The supervisor creates the root directory of the jail and mounts through nullfs the directories from the dump (read-only) and the data directories (write). Zero kernel code. The alternative `kern_alternate_path` (like `/compat/linux`) is rejected, if nullfs is enough (S18 (`op-5ry.22`)).
+- **Title sandbox = this jail, without the random word (owner decision 2026-10-20).** The isolation and the title's own file view (`/app0`, `/savedata0`, `/download0`, `/temp0`) come from the jail with nullfs. The PS4 mechanism with the random library path `/<word>/common/lib` (602) is not reproduced: it serves only to obscure the location of libraries. Sony processes see 585 `is_in_sandbox` = 0, so libkernel loads modules from `/system/common/lib` (chapter 04). If a library changes anything beyond the path after 585, we handle it explicitly. Review of 29 modules (`docs/research/m3-sandbox-consumers.md`): nothing needs randomness; 585 = 0 is safe. Modules that build paths from the empty word 602 expect in the jail `/common` (certificates, fonts, dictionaries, auxiliary SELF files), a writable `/common_temp`, `/priv/home`, `/sqlite` and `/system_data` views; the DiscMap socket and paths returned by services must be consistent with this. ContentSearch, with an empty word, switches to the local recovery mode — decision at the services (chapter 08).
+- **Step 1 of the sandbox (op-gf6.24, owner decision 2026-10-21, `docs/research/m3-sony-jail.md`).**
+  Every Sony process already runs in a jail: `imgact_sce` refuses to exec a Sony image in prison0
+  (`EPERM`), and the VM image creates the jail `sony` at boot from `/etc/jail.conf`
+  (`tools/build/jail.conf`, `rc.d/jail`); Sony images start with `jexec sony`. The jail is what
+  limits the privileges of the root they run as (no hostname, routing, raw sockets, reserved ports,
+  mounts, mlock, time, nested jails, vnet or SysV IPC; securelevel 3; only its own processes
+  visible). **Step 1b (op-gf6.27)** gives it a distinct root: a read-write nullfs view of `/` at
+  `/jails/sony`, with `mount.devfs` and ruleset 100. `mkimage.sh` installs
+  `config/devfs.orbis.rules` as `/etc/devfs.rules` and loads the rules at boot. The rules copy
+  FreeBSD's `devfsrules_jail` (4) baseline, then add only `dmem[0-2]` for Sony direct memory and
+  its existing ioctl/mmap tests. The baseline is flattened because the default devfs include depth of 1 would
+  silently skip the nested hide rule if ruleset 100 included ruleset 4 directly. Memory (`mem`,
+  `kmem`), I/O ports (`io`), raw disks, partitions and GEOM aliases stay hidden; the host's `/dev` is a separate mount. Read-only open probes require `ENOENT` in
+  Sony and successful opens natively, because securelevel 3 alone does not protect memory/disk
+  reads. Tests also check every VM disk and the absence of another route through `/jails/sony/dev`.
+  Host file contents remain shared and writable. Next steps: op-gf6.20 (the supervisor's full
+  tree with `/system` read-only and the `/common`, `/common_temp`, `/priv/home`, `/sqlite`,
+  `/system_data` views above, retaining filtered devfs) and op-gf6.25 (a title uid instead of root).
+- **No working directory for a process** is console semantics (orbis-compat). The personality does not have to remove it; this behavior follows from how Sony's init starts processes. We measure before we enforce anything.
+- **Known `stat` differences:** on `/data` the console returns `st_dev`, `st_ino` and `st_nlink` equal to 0 (orbsdk doc-5). We reproduce this only if the behavior of Sony code depends on it.
+- **Sony devices are `cdev` in `sys/compat/*`.** Each device has its own file, a measured set of ioctls and error semantics. ATL-88 measurements: 31 ioctl commands on PS4 11.00 and 34 on PS5 7.00, in the groups `'E'`, `'f'`, `'t'`, 0x80, 0x81, 0x8e, 0xa5 (shared) and `'H'`, 0xac, 0xae, 0xaf (PS5 only). The mapping of groups to devices is set by spikes S01 and S02. Known from S01: `/dev/gc` (GPU, group 0x81, doorbell page), `/dev/dce` (VideoOut, group 0x82), `/dev/dmem%d` (direct memory, ioctl 0xc0288001), `/dev/dipsw` (configuration). ATL-88 stage 1 does not assign ioctls called through PLT, so some commands we know from reading the libraries (READ).
+- **Unknown device or ioctl** gives `ENODEV`/`ENOTTY` and a diagnostic entry with the path name, command and argument size (chapter 10). There is no generic stub returning 0.
+
+## Elements
+
+| Element | Location |
+|---|---|
+| Jail layout and mount points | `runtime/supervisor/layout.toml` |
+| `cdev` of Sony devices (dmem, gc, VideoOut, …) | `sys/compat/orbis/dev/*` |
+| Jail devfs rules (step 1b, op-gf6.27) | `config/devfs.orbis.rules` (installed as `/etc/devfs.rules`) |
+| Jail steps 1/1b (op-gf6.24, op-gf6.27): parameters and mounts | `tools/build/jail.conf` (installed as `/etc/jail.conf`) |
+
+## Interfaces
+
+- Sony processes: ordinary `open`/`read`/`ioctl` on console paths.
+- Supervisor: layout file (console path → source directory, mode).
+
+## What we do not do
+
+- We do not write a PFS filesystem and do not mount PKG images. Data enters as unpacked directories.
+- We do not translate paths in the kernel as long as nullfs is enough.
+- We do not add a device "just in case". A device is created when a Sony process opens it and we have a measurement.
+
+## Unknowns
+
+- The console file tree and what requires writes: S18 (`op-5ry.22`).
+- GPU and VideoOut devices: S01 (`op-5ry.5`).
+- Direct memory device: S02 (`op-5ry.6`).
+
+## Sources
+
+- `.research/kernel-interfaces-survey.md`, orbatlas ATL-88.
+- orbis-compat README §2; orbsdk `.backlog/docs` doc-5.

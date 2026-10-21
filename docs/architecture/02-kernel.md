@@ -1,67 +1,69 @@
-# 02 — Kernel bazowy
+# 02 — Base kernel
 
-## Cel
+## Goal
 
-Fork FreeBSD `stable/15`, który od upstreamu różni się prawie wyłącznie katalogami `sys/compat/*`,
-jedną konfiguracją kernela i minimalnymi hakami w miejscach, których `sys/compat` nie może dosięgnąć.
-Rebase na kolejne wydania 15.x ma być rutyną, a nie projektem.
+A fork of FreeBSD `stable/15` that differs from upstream almost only in the `sys/compat/*`
+directories, one kernel configuration, and minimal hooks in places that `sys/compat` cannot reach.
+Rebasing onto later 15.x releases should be routine, not a project.
 
-## Decyzje
+## Decisions
 
-- **Baza:** `stable/15`, wspierana do 31 grudnia 2029 (ADR-001). FreeBSD 11.4 zostaje tylko jako
-  maszyna referencyjna do testów różnicowych.
-- **Jedna konfiguracja:** `kernel/conf/OPENPROSPERO` w tym repozytorium: `include GENERIC` plus
-  jawnie wpisane `COMPAT_FREEBSD11`, `KDTRACE_HOOKS`, `KDB`, `KDB_TRACE`, `DDB`, `GDB` oraz
-  `PRINTF_BUFR_SIZE=256` (op-57b: rekord printf/log do 253 znaków trafia do msgbuf jednym zapisem,
-  więc testy czytają komunikaty kernela w całości; tylko rozmiar bufora, 128 B stosu więcej, bez
-  zmiany ABI). Build
-  wskazuje ją przez `KERNCONFDIR`, więc nic nie jest kopiowane do drzewa FreeBSD. `DDB` i `GDB` nie
-  są w `GENERIC` gałęzi `stable/15` (tylko w `sys/conf/std.debug`), więc ich jawne wpisanie jest
-  konieczne, a nie tylko porządkiem (S08).
-- **Personality jako moduły kernela budowane razem z kernelem** przez `LOCAL_MODULES` z
-  `kernel/sys/modules` tego repozytorium (cross-build wymaga `-DWITH_LOCAL_MODULES`). Jeden build,
-  jedna wersja; poza tym nic w drzewie FreeBSD się nie zmienia (S17).
-- **Jeden moduł do czasu Prospero.** `sys/compat/sce` (aktywator, 601, wspólne mechanizmy) jest
-  kompilowany do `orbis.ko`; osobny moduł `sce` powstaje dopiero, gdy potrzebuje go Prospero (F3).
-- **Haki poza `sys/compat` tylko przez ADR-011.** Każdy hak ma nazwę, uzasadnienie, łatkę w
-  `tools/build/patches/` i test. Przyjęty: `SYSTRACE_ABI_HEADER` w `sys/cddl/dev/systrace/systrace.c`
-  (20 linii, bez nazw OpenProspero, kandydat do upstreamu; S17). Kandydatka: typy pamięci w `vm`
-  (S02). Strona 16 KiB nie potrzebuje haka (S07).
-  Zależność bez łatki, wpisana do rejestru ADR-011: filtry Sony zajmują wolny slot kqueue −12
-  (`EVFILT_SENDFILE`) przez `kqueue_add_filteropts`. Działa, dopóki `stable/15` go nie używa (rozdział 06).
-- **Wzorzec:** `sys/compat/linux` i `sys/compat/freebsd32`. To dwie istniejące personality FreeBSD;
-  wszystko, co one robią (własny `sysentvec`, `imgact`, tablice generowane z `syscalls.master`,
-  dostawca DTrace `systrace_*`), robimy tak samo.
+- **Base:** `stable/15`, supported until 31 December 2029 (ADR-001). FreeBSD 11.4 stays only as a
+  reference machine for differential tests.
+- **One configuration:** `kernel/conf/OPENPROSPERO` in this repository: `include GENERIC` plus
+  explicitly listed `COMPAT_FREEBSD11`, `KDTRACE_HOOKS`, `KDB`, `KDB_TRACE`, `DDB`, `GDB` and
+  `PRINTF_BUFR_SIZE=256` (op-57b: a printf/log record of up to 253 characters goes to msgbuf in one
+  write, so tests read kernel messages in full; only the buffer size changes, 128 B more stack, no
+  ABI change). The build
+  points to it through `KERNCONFDIR`, so nothing is copied into the FreeBSD tree. `DDB` and `GDB` are
+  not in the `GENERIC` of the `stable/15` branch (only in `sys/conf/std.debug`), so listing them
+  explicitly is necessary, not just tidy (S08).
+- **Personalities as kernel modules built together with the kernel** through `LOCAL_MODULES` from
+  `kernel/sys/modules` of this repository (a cross-build requires `-DWITH_LOCAL_MODULES`). One build,
+  one version; apart from that, nothing in the FreeBSD tree changes (S17).
+- **One module until Prospero.** `sys/compat/sce` (activator, 601, shared mechanisms) is compiled
+  into `orbis.ko`; a separate `sce` module is created only when Prospero needs it (F3).
+- **Hooks outside `sys/compat` only through ADR-011.** Each hook has a name, a justification, a patch
+  in `tools/build/patches/` and a test. Accepted: `SYSTRACE_ABI_HEADER` in `sys/cddl/dev/systrace/systrace.c`
+  (20 lines, no OpenProspero names, a candidate for upstream; S17). Candidate: memory types in `vm`
+  (S02). The 16 KiB page does not need a hook (S07).
+  A dependency without a patch, recorded in the ADR-011 register: Sony filters take the free kqueue
+  slot −12 (`EVFILT_SENDFILE`) through `kqueue_add_filteropts`. It works as long as `stable/15` does
+  not use it (chapter 06).
+- **Pattern:** `sys/compat/linux` and `sys/compat/freebsd32`. These are two existing FreeBSD
+  personalities; everything they do (their own `sysentvec`, `imgact`, tables generated from
+  `syscalls.master`, the DTrace provider `systrace_*`) we do the same way.
 
-## Elementy
+## Elements
 
-| Element | Źródło wzorca | Uwagi |
+| Element | Pattern source | Notes |
 |---|---|---|
-| `syscalls.master` personality | `sys/compat/linux/syscalls.master` | Generowane tabele przez `makesyscalls` |
-| `sysentvec` | `linux_sysvec.c` | Osobny dla Orbis i Prospero |
-| `imgact` | własny aktywator `EXEC_SET` (`imgact_sce`), wzór `imgact_elf.c` | `imgact_elf.c` odrzuca `e_type` inne niż `ET_EXEC`/`ET_DYN` przed sprawdzeniem brandów, więc `elf_brand_list` nie wystarcza (S17) |
-| Urządzenia Sony | `make_dev` w `sys/compat/*` | Rozdział 07 |
-| Provider DTrace | `linux_systrace_args`, `sys/cddl/dev/systrace` | Rozdział 10; generowany przez `tools/build/sysent.sh` (Lua 5.4) |
+| `syscalls.master` of the personality | `sys/compat/linux/syscalls.master` | Tables generated by `makesyscalls` |
+| `sysentvec` | `linux_sysvec.c` | Separate one for Orbis and Prospero |
+| `imgact` | own activator `EXEC_SET` (`imgact_sce`), pattern `imgact_elf.c` | `imgact_elf.c` rejects `e_type` other than `ET_EXEC`/`ET_DYN` before it checks brands, so `elf_brand_list` is not enough (S17) |
+| Sony devices | `make_dev` in `sys/compat/*` | Chapter 07 |
+| DTrace provider | `linux_systrace_args`, `sys/cddl/dev/systrace` | Chapter 10; generated by `tools/build/sysent.sh` (Lua 5.4) |
 
-## Interfejsy
+## Interfaces
 
-- Kod personality woła implementacje FreeBSD przez `kern_*` (np. `kern_openat`, `kern_mmap`), tak jak
-  `linux` compat. Nie woła `sys_*` z podmienionymi argumentami użytkownika.
-- Starsze wersje syscalli (`freebsd11_stat`, `freebsd11_getdirentries`, `freebsd11_kevent`) są
-  dostępne przez `COMPAT_FREEBSD11` i używane, gdy pomiar potwierdzi zgodność numeru i semantyki (S06).
+- Personality code calls the FreeBSD implementations through `kern_*` (e.g. `kern_openat`, `kern_mmap`),
+  as the `linux` compat does. It does not call `sys_*` with user arguments replaced.
+- Older syscall versions (`freebsd11_stat`, `freebsd11_getdirentries`, `freebsd11_kevent`) are
+  available through `COMPAT_FREEBSD11` and are used when a measurement confirms the compatibility of
+  number and semantics (S06).
 
-## Czego nie robimy
+## What we do not do
 
-- Nie przenosimy kodu z kernela Sony; nie mamy go i nie odtwarzamy jego implementacji.
-- Nie łatamy `GENERIC` ani wspólnych plików konfiguracyjnych.
-- Nie trzymamy osobnego drzewa kernela dla Maca, Legiona i bare metal.
+- We do not port code from the Sony kernel; we do not have it and do not reproduce its implementation.
+- We do not patch `GENERIC` or the shared configuration files.
+- We do not keep a separate kernel tree for the Mac VM and bare metal (BC-250).
 
-## Niewiadome
+## Unknowns
 
-- Build `stable/15` i boot w TCG: S08 (`op-5ry.12`), zamknięty; build z Linuksa i KVM: S08b (`op-5ry.23`).
-- Strona 16 KiB: S07 (`op-5ry.11`), zamknięty; wystarczyły adaptery w `sys/compat`.
+- Build of `stable/15` and boot under TCG: S08 (`op-5ry.12`), closed; boot bare-metal on the BC-250: S08b (`op-5ry.23`).
+- The 16 KiB page: S07 (`op-5ry.11`), closed; the adapters in `sys/compat` were sufficient.
 
-## Źródła
+## Sources
 
 - FreeBSD `sys/compat/linux`, `sys/compat/freebsd32`, `tools/build/make.py`.
-- orbatlas `pins.toml`: piny FreeBSD 9 i 11 używane do porównań.
+- orbatlas `pins.toml`: FreeBSD 9 and 11 pins used for comparisons.

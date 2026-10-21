@@ -1,305 +1,198 @@
-# M3: tożsamość procesu Sony (authinfo, typ procesu, IDPS)
+# M3: Sony process identity (authinfo, process type, IDPS)
 
-Zadanie `op-gf6.5`. Data: 2026-10-20. Mac, gałąź `m3/authinfo` od `3c0f777`. Poprawki po
-przeglądzie Sol i po przebiegu `tests/experiments/m3_authinfo.c` na PS4 11.00 (proces gry,
-`tests/experiments/m3_authinfo.app.expected`, commit `084d9cf`).
-Podstawa: rozdział 08 („Uprawnienia”), [S16](s16-authinfo.md), [S05](s05-init-libkernel.md),
-[S23](s23-syscore-boot.md), [s98-17](s98-17-eboot-blockers.md) §13–§19,
-[m3-sysctl-sony](m3-sysctl-sony.md).
+Task `op-gf6.5`. Date: 2026-10-20. Mac, branch `m3/authinfo` from `3c0f777`. Corrections after the Sol review and after the run of `tests/experiments/m3_authinfo.c` on PS4 11.00 (game process, `tests/experiments/m3_authinfo.app.expected`, commit `084d9cf`).
+Basis: chapter 08 ("Permissions"), [S16](s16-authinfo.md), [S05](s05-init-libkernel.md), [S23](s23-syscore-boot.md), [s98-17](s98-17-eboot-blockers.md) §13–§19, [m3-sysctl-sony](m3-sysctl-sony.md).
 
-Oznaczenia:
+Labels:
 
-- **MEASURED**: pomiar na konsoli albo w VM;
-- **READ**: przeczytane w deasemblacji odszyfrowanych modułów 11.00 (lokalnie, capstone 5.0.7,
-  tylko do odczytu, poza repozytorium) albo w źródłach FreeBSD przy pinie;
-- **ASSUMED**: wybór albo wniosek bez pomiaru.
+- **MEASURED**: measurement on the console or in the VM;
+- **READ**: read in the disassembly of decrypted 11.00 modules (locally, capstone 5.0.7, read-only, outside the repository) or in FreeBSD sources at the pin;
+- **ASSUMED**: a choice or a conclusion without measurement.
 
-Adresy to adresy wirtualne modułów PS4 11.00. W repozytorium są tylko opisy zachowania, numery
-i stałe liczbowe, nie bajty ani listingi Sony.
+Addresses are virtual addresses of PS4 11.00 modules. The repository contains only descriptions of behaviour, numbers and numeric constants, not bytes or listings from Sony.
 
-## 1. Wynik w skrócie
+## 1. Result in brief
 
-- Kernel daje procesowi Sony authinfo (0x88 B) i typ procesu przy `exec`, wyłącznie z
-  `runtime/policies/authinfo.toml`.
-- `tools/contracts` kompiluje plik do `kernel/sys/compat/sce/sce_authinfo_policy.h` (tablica
-  inicjalizatorów C, commitowana). `contracts.py check` odrzuca dryf, jak przy `syscalls.master`,
-  i porównuje wpisy `fixture:` z rekordami konsoli w repozytorium. Nie ma parsera TOML w kernelu
-  ani nowego kroku builda.
-- Binarium rozpoznaje ścieżka jego vnode liczona od vnode katalogu głównego jaila. Nieznane
-  binarium dostaje profil tytułu, **zmierzony**: authid 0, `caps[0]` = `0x2000000000000000`
-  (bit 61), reszta zero, typ 0.
-- Żywe są 587 `get_authinfo` i 610 `budget_get_ptype` (tylko tablica Orbis) z konwencjami pid
-  zmierzonymi na konsoli, oraz `machdep.idps` (tylko adapter 202 Orbis): `name2oid` działa, a
-  odczyt wartości przez tytuł kończy się SIGSYS, jak na konsoli.
-- 607 `get_self_auth_info` zostaje `missing` (`ENOSYS`): tytuł na konsoli dostaje `ENOENT` dla
-  każdej ścieżki systemowej i `EPERM` dla własnego `eboot.bin`, więc ABI nie jest ustalone.
-- appinfo zostaje zerem przy `exec`: wypełnia go proces uruchamiający, nie kernel (§5.4).
-- Tożsamości systemowe (SceSysCore, SceShellCore) pozostają jawnymi założeniami: tytuł nie może
-  ich odczytać (607), a caps i attrs nie są wymyślane.
+- The kernel gives the Sony process authinfo (0x88 B) and the process type at `exec`, solely from `runtime/policies/authinfo.toml`.
+- `tools/contracts` compiles the file to `kernel/sys/compat/sce/sce_authinfo_policy.h` (a table of C initializers, committed). `contracts.py check` rejects drift, as with `syscalls.master`, and compares the `fixture:` entries with the console records in the repository. There is no TOML parser in the kernel and no new build step.
+- A binary is recognized by the vnode path of it counted from the root vnode of the jail. An unknown binary gets the title profile, **measured**: authid 0, `caps[0]` = `0x2000000000000000` (bit 61), the rest zero, type 0.
+- The 587 `get_authinfo` and 610 `budget_get_ptype` (only the Orbis table) are live, with pid conventions measured on the console, and `machdep.idps` (only the Orbis adapter 202): `name2oid` works, and reading the value through a title ends in SIGSYS, as on the console.
+- 607 `get_self_auth_info` stays `missing` (`ENOSYS`): the title on the console gets `ENOENT` for every system path and `EPERM` for its own `eboot.bin`, so the ABI is not established.
+- appinfo stays zero at `exec`: the launching process fills it, not the kernel (§5.4).
+- System identities (SceSysCore, SceShellCore) remain explicit assumptions: the title cannot read them (607), and caps and attrs are not invented.
 
-## 2. Jak kernel dostaje politykę
+## 2. How the kernel gets the policy
 
-### Wybór: generator w `tools/contracts`, nagłówek w repozytorium
+### Choice: a generator in `tools/contracts`, header in the repository
 
-| Wariant | Ocena |
+| Variant | Assessment |
 |---|---|
-| Parser TOML w kernelu | Odrzucony: nowy format w kernelu, nowy kod analizujący dane wejściowe w ring 0. |
-| Polityka ładowana z userspace (sysctl, ioctl, plik czytany przez nadzorcę) | Odrzucony na teraz: nowy interfejs i nowy proces, a do tego okno, w którym proces Sony startuje bez polityki. Rozdział 08 mówi „wyłącznie z tego pliku”. |
-| Osobny krok builda (generator wołany z Makefile modułu) | Odrzucony: nowy krok i zależność builda od Pythona przy kernelu. |
-| **Generator w `tools/contracts`, wynik commitowany, `check` pilnuje zgodności** | **Wybrany.** Ten sam mechanizm co `syscalls.master` i `*_layout.h`: jeden generator po stronie OpenProspero (rozdział 11), jeden krok `contracts` w `tools/check.sh`, kernel kompiluje zwykły nagłówek. |
+| TOML parser in the kernel | Rejected: a new format in the kernel, new code parsing input in ring 0. |
+| Policy loaded from userspace (sysctl, ioctl, a file read by the supervisor) | Rejected for now: a new interface and a new process, and a window in which a Sony process starts without a policy. Chapter 08 says "solely from this file". |
+| Separate build step (generator called from the module Makefile) | Rejected: a new step and a build dependency on Python for the kernel. |
+| **Generator in `tools/contracts`, committed output, `check` enforces consistency** | **Chosen.** The same mechanism as `syscalls.master` and `*_layout.h`: one generator on the OpenProspero side (chapter 11), one `contracts` step in `tools/check.sh`, the kernel compiles an ordinary header. |
 
-- Moduł: `tools/contracts/authinfo.py`. `contracts.py gen` pisze nagłówek, `contracts.py check`
-  porównuje go z plikiem polityki i sprawdza wpisy `store:` względem store.
-- Walidacja pliku: dokładnie `[default]` i `[[binary]]`; każdy wpis ma `authid`, 4 × `caps`,
-  4 × `attrs` (u64 jako tekst `0x…`), `ptype` (int 0…0x7fffffff) i `source`.
-- `source` to `store:<ścieżka względna w store>`, `fixture:<tests/experiments/….expected>#<rekord>[+<rekord>…][; uwaga]`
-  albo `assumed: <powód>`. Pusty powód jest błędem. Profil domyślny nie może mieć `store:` (nie
-  opisuje żadnego pliku).
-- `fixture:` wskazuje rekordy `sce.authinfo` eksperymentu `m3_authinfo`: rekord `A1 587 …` musi
-  być udany (rc 0, ogon zerowy, kanarek nietknięty) i mieć te same authid, caps i attrs; rekord
-  `A3 610 …` ten sam typ procesu. Każdy rekord musi wystąpić dokładnie raz, a źródło `fixture:`
-  musi pokrywać wszystkie pola (co najmniej jeden rekord A1 i jeden A3); pola niezmierzone
-  wymagają wpisu `assumed:`.
-- Ścieżka musi być bezwzględna, znormalizowana (bez `.`, `..`, `//`, końcowego `/`), z
-  drukowalnych znaków ASCII bez cudzysłowu i backslasha, najwyżej 1023 bajty. Duplikat jest błędem.
-- Wpis `store:` wskazuje `<moduł>.authinfo.json` w formacie S16 (`ps4-abi-authinfo/1`).
-  `check` porównuje `source_path`, authid, caps i attrs. Store jest poza repozytorium
-  (`$PS4ABI_STORE`, domyślnie `~/ps4-abi-store`). Brak store przy istniejącym wpisie `store:` to
-  błąd, nie pominięcie. Dziś nie ma żadnego wpisu `store:` (S16: store nie ma authinfo), więc
-  `check` nie czyta store.
-- Nagłówek trzyma też źródło każdego wpisu jako komentarz.
+- Module: `tools/contracts/authinfo.py`. `contracts.py gen` writes the header, `contracts.py check` compares it with the policy file and checks `store:` entries against the store.
+- File validation: exactly `[default]` and `[[binary]]`; each entry has `authid`, 4 × `caps`, 4 × `attrs` (u64 as text `0x…`), `ptype` (int 0…0x7fffffff) and `source`.
+- `source` is `store:<path relative to the store>`, `fixture:<tests/experiments/….expected>#<record>[+<record>…][; note]` or `assumed: <reason>`. An empty reason is an error. The default profile cannot have `store:` (it does not describe any file).
+- `fixture:` points to records `sce.authinfo` of the experiment `m3_authinfo`: the record `A1 587 …` must be successful (rc 0, zero tail, canary untouched) and have the same authid, caps and attrs; the record `A3 610 …` the same process type. Each record must occur exactly once, and a `fixture:` source must cover all fields (at least one A1 record and one A3 record); fields not measured require an `assumed:` entry.
+- The path must be absolute, normalized (no `.`, `..`, `//`, no trailing `/`), made of printable ASCII characters without quotes and backslash, at most 1023 bytes. A duplicate is an error.
+- A `store:` entry points to `<module>.authinfo.json` in the format of S16 (`ps4-abi-authinfo/1`). `check` compares `source_path`, authid, caps and attrs. The store is outside the repository (`$PS4ABI_STORE`, by default `~/ps4-abi-store`). A missing store with an existing `store:` entry is an error, not a skip. Today there is no `store:` entry at all (S16: the store has no authinfo), so `check` does not read the store.
+- The header also keeps the source of each entry as a comment.
 
-### Klucz tożsamości: ścieżka vnode w jailu
+### Identity key: the vnode path in the jail
 
-Kernel idzie w górę drzewa vnode od wykonywanego pliku (`vn_vptocnp(9)`: nazwa i rodzic, z
-cache nazw albo `VOP_VPTOCNP`), aż dojdzie do vnode katalogu głównego jaila wołającego
-(`cr_prison->pr_root`, pole stałe od utworzenia jaila; `rootvnode` dla prison0). Korzeń
-zamontowanego systemu plików przechodzi na przykryty vnode, jak `vn_fullpath_dir()` (z tym samym
-sprawdzeniem odmontowania pod blokadą vnode). Złożoną ścieżkę porównuje dokładnie, bajt po bajcie,
-ze ścieżkami z polityki. Dojście do `rootvnode` przed `pr_root` znaczy „poza jailem”.
+The kernel walks up the vnode tree from the executed file (`vn_vptocnp(9)`: name and parent, from the name cache or `VOP_VPTOCNP`), until it reaches the root vnode of the calling jail (`cr_prison->pr_root`, a field fixed since the jail was created; `rootvnode` for prison0). The root of a mounted file system passes to the covered vnode, like `vn_fullpath_dir()` (with the same check of unmounting under the vnode lock). The assembled path is compared exactly, byte by byte, with the paths from the policy. Reaching `rootvnode` before `pr_root` means "outside the jail".
 
-Dlaczego przejście po vnode (przegląd Sol, dwie rundy): napis `pr_path` jest ustalany przy
-tworzeniu jaila i nie śledzi zmiany nazwy katalogu na hoście, a dwa osobne wywołania
-`vn_fullpath_global` (pliku i `pr_root`) nie mają wspólnej migawki: zmiana nazwy katalogu
-głównego między nimi dawała prawidłowemu SysCore profil tytułu. Przejście kończy się na
-tożsamości vnode `pr_root`, więc nazwa katalogu głównego i jego przodków nie jest w ogóle czytana.
-Wybrałem przejście zamiast ponawiania z walidacją, bo KPI FreeBSD daje je czysto: `vn_vptocnp`,
-`VV_ROOT`, `mnt_vnodecovered`/`v_mountedhere`, `VN_IS_DOOMED` i `rootvnode` są eksportowane, a
-pętla to ta sama co w `vn_fullpath_dir` (statycznej). Zmiana nazwy składowej *poniżej* korzenia
-jaila w trakcie przejścia może dać nazwę mieszaną, jak w każdym `vn_fullpath`; wynikiem jest wtedy
-najwyżej profil tytułu.
+Why a walk over vnodes (review by Sol, two rounds): the string `pr_path` is fixed when the jail is created and does not follow a rename of a directory on the host, and two separate `vn_fullpath_global` calls (for the file and for `pr_root`) do not share a snapshot: a rename of the root directory between them gave a correct SysCore a title profile. The walk ends at the vnode identity of `pr_root`, so the name of the root directory and its ancestors is not read at all. I chose the walk instead of retrying with validation, because the FreeBSD KPI gives it cleanly: `vn_vptocnp`, `VV_ROOT`, `mnt_vnodecovered`/`v_mountedhere`, `VN_IS_DOOMED` and `rootvnode` are exported, and the loop is the same as in `vn_fullpath_dir` (static). A rename of a component *below* the root of the jail during the walk may give a mixed name, as in any `vn_fullpath`; the result is then at most a title profile.
 
-| Kandydat | Ocena |
+| Candidate | Assessment |
 |---|---|
-| **Przejście po vnode do `pr_root`** | **Wybrany.** Te same ścieżki co na konsoli (`/system/sys/SceSysCore.elf`), działa dla ELF-ów z dumpu i fake SELF, koszt jednego przejścia po cache nazw na `exec`. |
-| Napis `pr_path` | Odrzucony (przegląd Sol): nie śledzi zmiany nazwy katalogu głównego jaila. |
-| Dwa `vn_fullpath_global` (plik i `pr_root`) i obcięcie przedrostka | Odrzucony (przegląd Sol): brak wspólnej migawki; zmiana nazwy między wywołaniami gubi dopasowanie. |
-| Ścieżka podana do `execve` (`imgp->execpath`) | Odrzucony: względna wobec chroot, nie rozwiązuje symlinków, zależy od wołającego. |
-| `vn_fullpath_jail` | Odrzucony: dla procesu spoza jaila pierwszy `chroot` ustawia `pwd_jdir` (READ, `pwd_chroot`, `kern_descrip.c`), więc chroot zmieniałby tożsamość. |
-| Skrót treści pliku | Odrzucony na teraz: czytanie całego pliku przy każdym `exec`; plik na obrazie (fake SELF) ma inny skrót niż ELF w store; store nie ma skrótów. Może wrócić jako dodatkowe pole wpisu. |
-| Pola nagłówka SELF (authid, typ programu) | Odrzucony: ELF-y z dumpu nie mają nagłówka SELF (S16), nagłówek nie niesie caps ani attrs, a w fake SELF authid jest wartością domyślną narzędzia. Nagłówek nie jest uwierzytelniony (`sce_image.c`). |
+| **Walk over vnodes to `pr_root`** | **Chosen.** The same paths as on the console (`/system/sys/SceSysCore.elf`), works for ELFs from a dump and for fake SELF, the cost of one walk over the name cache per `exec`. |
+| String `pr_path` | Rejected (review by Sol): does not follow a rename of the root directory of the jail. |
+| Two `vn_fullpath_global` (file and `pr_root`) and truncation of the prefix | Rejected (review by Sol): no shared snapshot; a rename between calls breaks the match. |
+| Path given to `execve` (`imgp->execpath`) | Rejected: relative to the chroot, does not resolve symlinks, depends on the caller. |
+| `vn_fullpath_jail` | Rejected: for a process outside the jail the first `chroot` sets `pwd_jdir` (READ, `pwd_chroot`, `kern_descrip.c`), so a chroot would change the identity. |
+| Hash of the file content | Rejected for now: reads the whole file at every `exec`; a file on the image (fake SELF) has a different hash from the ELF in the store; the store has no hashes. May return as an extra field of an entry. |
+| SELF header fields (authid, program type) | Rejected: ELFs from a dump have no SELF header (S16), the header carries neither caps nor attrs, and in a fake SELF the authid is the tool's default value. The header is not authenticated (`sce_image.c`). |
 
-**Zaufanie.** Rozpoznanie po nazwie jest tylko tak wiarygodne jak drzewo plików. Kto może
-utworzyć plik pod ścieżką z polityki (albo podmienić `/system` w jailu), ten dostaje tożsamość
-systemową. Warunkiem jest więc `/system` w jailu zamontowany tylko do odczytu przez nadzorcę i
-niezapisywalny dla procesów jaila; kernel tego dziś nie sprawdza. Do czasu egzekwowania tego
-warunku (zadanie nadzorcy) wpisy systemowe nie mogą być podstawą decyzji bezpieczeństwa w kernelu.
+**Trust.** Recognition by name is only as reliable as the file tree. Whoever can create a file under a path from the policy (or replace `/system` in the jail) gets the system identity. The precondition is therefore `/system` in the jail mounted read-only by the supervisor and not writable by processes of the jail; the kernel does not check this today. Until this condition is enforced (a task of the supervisor), the system entries cannot be the basis of a security decision in the kernel.
 
-Skutki (sprawdzone testami w gościu i na hoście):
+Consequences (checked by tests in the guest and on the host):
 
-- **Symlink** nie jest tożsamością: liczy się nazwa vnode celu.
-- **chroot** nie zmienia ścieżki (przejście kończy się na `pr_root`, nie na katalogu chroot). Proces Sony i tak nie ma
-  `chroot` (61 jest wstrzymane, rozdział 03).
-- **Jail**: ścieżka liczy się od katalogu głównego jaila, z granicą na składowej (`/j/orbis`
-  nie pasuje do `/j/orbisx/...`); zmiana nazwy katalogu głównego albo jego przodków na hoście,
-  także w trakcie przejścia, nie zmienia wyniku. Punkty montowania (np. `/system` z nullfs) są
-  przechodzone.
-- **Twardy link**: cache nazw może zwrócić dowolną nazwę tego samego pliku; link w zapisywalnym
-  katalogu daje najwyżej profil tytułu albo ten sam wpis.
-- **Nierozwiązana nazwa** (brak wpisu w cache nazw, vnode odzyskany, odmontowanie w trakcie,
-  plik poza jailem, vnode niebędący plikiem regularnym): profil tytułu i jedna linia `sce: … unsupported authinfo: … not resolved` w logu
-  (z limitem). To bezpieczny kierunek: profil tytułu jest najmniej uprzywilejowany i zmierzony,
-  więc błąd nigdy nie podnosi procesu do tożsamości systemowej, a tytuł działa jak na konsoli.
-- authinfo **nie daje uprawnień FreeBSD**: nie zmienia `ucred`, nie przechodzi przez `priv(9)`
-  ani MAC. Jedyny skutek w kernelu to odczyt `machdep.idps` (§5.5).
+- **A symlink** is not an identity: the vnode name of the target counts.
+- **chroot** does not change the path (the walk ends at `pr_root`, not at the chroot directory). The Sony process has no `chroot` anyway (61 is blocked, chapter 03).
+- **Jail**: the path counts from the root of the jail, with a boundary at a component (`/j/orbis` does not match `/j/orbisx/...`); a rename of the root directory or of its ancestors on the host, also during the walk, does not change the result. Mount points (e.g. `/system` from nullfs) are walked through.
+- **Hard link**: the name cache may return any name of the same file; a link in a writable directory gives at most the title profile or the same entry.
+- **Unresolved name** (no entry in the name cache, vnode reclaimed, unmounted during the walk, file outside the jail, a vnode that is not a regular file): title profile and one line `sce: … unsupported authinfo: … not resolved` in the log (with a limit). This is the safe direction: the title profile is the least privileged and measured, so an error never raises a process to the system identity, and the title behaves as on the console.
+- authinfo **does not give FreeBSD privileges**: it does not change `ucred`, does not pass through `priv(9)` or MAC. The only effect in the kernel is reading `machdep.idps` (§5.5).
 
-## 3. Profil domyślny i wpisy
+## 3. Default profile and entries
 
-Profil domyślny (`[default]`) to profil tytułu: każde binarium spoza listy, w tym tytuły
-(`/app0/eboot.bin` ma tę samą ścieżkę w każdej grze).
+The default profile (`[default]`) is the title profile: every binary not on the list, including titles (`/app0/eboot.bin` has the same path in every game).
 
-| Pole | Wartość | Podstawa |
+| Field | Value | Basis |
 |---|---|---|
-| authid | 0 | MEASURED: `A1 587 getpid` i `A1 587 pid0` w `m3_authinfo.app.expected` (TMPS10054, PS4 11.00) |
-| caps[0] | `0x2000000000000000` (bit 61) | MEASURED, jak wyżej |
-| caps[1..3], attrs[0..3], +0x48…+0x87 | 0 | MEASURED („rest-zero 1”, kanarek pod +0x88 nietknięty) |
-| ptype | 0 | MEASURED: `A3 610 getpid` i `A3 610 pid-1` |
+| authid | 0 | MEASURED: `A1 587 getpid` and `A1 587 pid0` in `m3_authinfo.app.expected` (TMPS10054, PS4 11.00) |
+| caps[0] | `0x2000000000000000` (bit 61) | MEASURED, as above |
+| caps[1..3], attrs[0..3], +0x48…+0x87 | 0 | MEASURED ("rest-zero 1", canary under +0x88 untouched) |
+| ptype | 0 | MEASURED: `A3 610 getpid` and `A3 610 pid-1` |
 
-Skutek bitu 61 i braku bitu 62: libkernel wybiera domyślny rozmiar stosu wątku z drugiej gałęzi
-(READ 0x33484–0x334a1); predykaty bitu 61 w libkernel, Sysmodule, Http/Ssl i AudioIn/Camera (S16)
-są prawdziwe. Wartości są jednym pomiarem jednej aplikacji (gospodarz eksperymentów, pakiet
-deweloperski); że każdy tytuł ma te same, jest ASSUMED.
+Effect of bit 61 and the absence of bit 62: libkernel chooses the default thread stack size from the second branch (READ 0x33484–0x334a1); the predicates of bit 61 in libkernel, Sysmodule, Http/Ssl and AudioIn/Camera (S16) are true. The values are one measurement of one application (the experiment host, a developer package); that every title has the same ones is ASSUMED.
 
-Wpisy w pliku:
+Entries in the file:
 
-| Ścieżka | authid, caps, attrs | ptype | Źródło |
+| Path | authid, caps, attrs | ptype | Source |
 |---|---|---|---|
-| `/system/sys/SceSysCore.elf` | 0 | 2 | `assumed:` SysCore porównuje 610 z 2 (READ SysCore +0x17c06, w dziecku po `rfork`); reszta niezmierzona |
-| `/system/vsh/SceShellCore.elf` | 0 | 2 | `assumed:` jak SysCore (proces uruchamiany przez SysCore, S23) |
+| `/system/sys/SceSysCore.elf` | 0 | 2 | `assumed:` SysCore compares 610 with 2 (READ SysCore +0x17c06, in the child after `rfork`); the rest unmeasured |
+| `/system/vsh/SceShellCore.elf` | 0 | 2 | `assumed:` as SysCore (process started by SysCore, S23) |
 
-Zerowe caps procesów systemowych (mniej niż tytuł) są prawie na pewno niezgodne z konsolą, ale
-tytuł nie może ich odczytać (607 daje `ENOENT`), a każdy inny wybór byłby zmyślony. Pomiar wymaga
-uprzywilejowanego procesu na konsoli (587 dla pid usługi) albo dumpera z 607 (S16 §4).
+Zero caps of system processes (less than a title) are almost certainly inconsistent with the console, but the title cannot read them (607 gives `ENOENT`), and any other choice would be invented. Measurement requires a privileged process on the console (587 for the pid of a service) or a dumper with 607 (S16 §4).
 
-## 4. Kontrakty i testy
+## 4. Contracts and tests
 
-- `contracts/orbis/syscalls.toml`: 587 i 610 mają `status = "partial"`, prototyp i test; 607
-  wraca do `missing`. 587 nadpisuje żywy numer FreeBSD (`timerfd_settime`): `overrides_freebsd`.
-  610 leży za końcem tablicy stable/15 (605).
-- `contracts/orbis/types.toml`: `struct sce_authinfo` (0x88 B, wyrównanie 8, authid +0,
-  caps +0x08, attrs +0x28, reszta +0x48) z faktami `read:libkernel.sprx@11.00#…` (§5.1).
-- Testy w gościu: `tests/orbis/images/authinfo.c` uruchamiany pięć razy (spod nieznanej ścieżki,
-  spod `/system/sys/SceSysCore.elf`, przez symlink, w `chroot`, w jailu). Wartości tytułu są
-  wpisane w test z rekordów konsoli, niezależnie od wygenerowanej tablicy; wpis systemowy test
-  bierze z tablicy (wartości ASSUMED). Sprawdza konwencje pid 587/610, 16 bajtów strażnika za
-  0x88, nietknięty bufor przy każdym błędzie (`ESRCH`, `EFAULT`, `ENOSYS`), 607 jako sondę
-  `ENOSYS` (`ENOSYS_PROBE_GET_SELF_AUTH_INFO`, więc kontrakt nie może go ożywić bez zmiany
-  testu), drugi proces Orbis, proces natywny i `name2oid` dla `machdep.idps`.
-  `tests/orbis/images/authinfo_idps.c` działa we własnym procesie: po udanym `name2oid` czyta
-  wartość, a `run.py` sprawdza, że powłoka zgłasza 128 + 12 (SIGSYS). `authinfo_native.c`
-  sprawdza, że 587 to nadal `timerfd_settime` (`EBADF`), 607 i 610 dają `ENOSYS`, a natywny
-  sysctl nie zna `machdep.idps`.
-- Testy na hoście: `tools/contracts/test_authinfo.py` (walidacja pliku, `store:` na profilu
-  domyślnym odrzucone, generator, kompilacja nagłówka, porównanie ze store i z rekordami
-  konsoli), `tests/orbis/test_sce_authinfo.py` (produkcyjny `sce_authinfo.c` z dublerami:
-  dopasowanie ścieżek, granica jaila, zmiana nazwy katalogu głównego i przodka wstrzyknięta
-  przed każdym krokiem przejścia, punkty montowania, odmontowanie, nierozwiązane nazwy, licznik
-  referencji vnode,
-  konwencje pid, nietknięty bufor przy błędach; kompilacja z nagłówkami FreeBSD przy pinie) i
-  `test_sysctl_sony.py` (SIGSYS dla tytułu, wartość dla profilu z listy).
+- `contracts/orbis/syscalls.toml`: 587 and 610 have `status = "partial"`, a prototype and a test; 607 returns to `missing`. 587 overrides a live FreeBSD number (`timerfd_settime`): `overrides_freebsd`. 610 lies beyond the end of the stable/15 table (605).
+- `contracts/orbis/types.toml`: `struct sce_authinfo` (0x88 B, alignment 8, authid +0, caps +0x08, attrs +0x28, the rest +0x48) with the facts `read:libkernel.sprx@11.00#…` (§5.1).
+- Tests in the guest: `tests/orbis/images/authinfo.c` run five times (from an unknown path, from `/system/sys/SceSysCore.elf`, through a symlink, in a `chroot`, in a jail). The title values are written into the test from the console records, independently of the generated table; the system entry the test takes from the table (values ASSUMED). It checks the pid conventions 587/610, 16 guard bytes after 0x88, an untouched buffer on every error (`ESRCH`, `EFAULT`, `ENOSYS`), 607 as an `ENOSYS` probe (`ENOSYS_PROBE_GET_SELF_AUTH_INFO`, so the contract cannot revive it without changing the test), a second Orbis process, a native process and `name2oid` for `machdep.idps`.
+  `tests/orbis/images/authinfo_idps.c` runs in its own process: after a successful `name2oid` it reads the value, and `run.py` checks that the shell reports 128 + 12 (SIGSYS). `authinfo_native.c` checks that 587 is still `timerfd_settime` (`EBADF`), 607 and 610 give `ENOSYS`, and the native sysctl does not know `machdep.idps`.
+- Host tests: `tools/contracts/test_authinfo.py` (file validation, `store:` on the default profile rejected, generator, header compilation, comparison with the store and with the console records), `tests/orbis/test_sce_authinfo.py` (production `sce_authinfo.c` with doubles: path matching, the jail boundary, a rename of the root directory and of an ancestor injected before each step of the walk, mount points, unmounting, unresolved names, the vnode reference count, pid conventions, untouched buffer on errors; compilation with FreeBSD headers at the pin) and `test_sysctl_sony.py` (SIGSYS for the title, value for a profile from the list).
 
 ## 5. ABI
 
 ### 5.1 587 `get_authinfo(pid, info)`
 
-| Element | Wartość | Dowód |
+| Element | Value | Proof |
 |---|---|---|
-| Numer i stub | 587, libkernel 0x1c70 (eksport `igMefp4SAv0`) | MEASURED (orbdata `kernel.json`) |
-| Argumenty | `rdi` pid, `rsi` bufor 0x88 B | READ: predykaty 0x1e400–0x1f800 zerują 0x88 B i przekazują swój argument jako pid; libkernel woła je z `getpid()` (0x22b11, 0x33482) |
-| `getpid()` i 0 | proces wołający, wynik 0, dokładnie 0x88 B | MEASURED (A1) |
-| −1 | `ESRCH`, bufor nietknięty | MEASURED (A1 `pid-1`: rc 3, kanarki) |
-| Układ | authid +0, caps[0..3] +0x08, attrs[0..3] +0x28, +0x48…+0x87 zero | READ (S16, predykaty: authid 0x1e620, `caps[0]` bit 62 0x1e500, `attrs[0]` 0x1e400); ogon zerowy MEASURED |
-| Inny pid > 0 | widoczny (`p_cansee`) proces Orbis; inaczej `ESRCH`, błąd `p_cansee` przechodzi dalej | ASSUMED, reguła `kern.proc.appinfo` |
-| Proces natywny, nieistniejący, pid < −1 | `ESRCH`, bufor nietknięty | ASSUMED |
-| Zły bufor | `EFAULT` | ASSUMED (copyout) |
+| Number and stub | 587, libkernel 0x1c70 (export `igMefp4SAv0`) | MEASURED (orbdata `kernel.json`) |
+| Arguments | `rdi` pid, `rsi` buffer 0x88 B | READ: the predicates 0x1e400–0x1f800 zero 0x88 B and pass their argument as pid; libkernel calls them with `getpid()` (0x22b11, 0x33482) |
+| `getpid()` and 0 | the calling process, result 0, exactly 0x88 B | MEASURED (A1) |
+| −1 | `ESRCH`, buffer untouched | MEASURED (A1 `pid-1`: rc 3, canaries) |
+| Layout | authid +0, caps[0..3] +0x08, attrs[0..3] +0x28, +0x48…+0x87 zero | READ (S16, predicates: authid 0x1e620, `caps[0]` bit 62 0x1e500, `attrs[0]` 0x1e400); zero tail MEASURED |
+| Another pid > 0 | visible (`p_cansee`) Orbis process; otherwise `ESRCH`, an error of `p_cansee` passes on | ASSUMED, rule of `kern.proc.appinfo` |
+| Native process, nonexistent, pid < −1 | `ESRCH`, buffer untouched | ASSUMED |
+| Bad buffer | `EFAULT` | ASSUMED (copyout) |
 
-### 5.2 607 `get_self_auth_info` — nie zaimplementowane
+### 5.2 607 `get_self_auth_info` — not implemented
 
-| Element | Wartość | Dowód |
+| Element | Value | Proof |
 |---|---|---|
-| Numer i stub | 607, libkernel 0x1e90 (eksport `p2xgfB-30g8`) | MEASURED (orbdata) |
-| Pierwszy argument | wskaźnik | READ: SysCore +0x17a48 sprawdza go na NULL i podaje do 607 (+0x8de4c) |
-| Tytuł na konsoli | `ENOENT` dla SceSysCore, SceShellCore, libkernel, Sysmodule, `/system` i brakującej ścieżki; `EPERM` dla `/app0/eboot.bin`; bufor nietknięty | MEASURED (A2) |
-| U nas | `missing`, `ENOSYS` z wpisem w logu (`orbis_nosys`) | — |
+| Number and stub | 607, libkernel 0x1e90 (export `p2xgfB-30g8`) | MEASURED (orbdata) |
+| First argument | a pointer | READ: SysCore at +0x17a48 checks it against NULL and passes it to 607 (+0x8de4c) |
+| Title on the console | `ENOENT` for SceSysCore, SceShellCore, libkernel, Sysmodule, `/system` and a missing path; `EPERM` for `/app0/eboot.bin`; buffer untouched | MEASURED (A2) |
+| In our system | `missing`, `ENOSYS` with an entry in the log (`orbis_nosys`) | — |
 
-Wynik nie potwierdza, że argument to ścieżka (`ENOENT` dla istniejących plików może znaczyć
-sandbox tytułu, inną przestrzeń nazw albo inny rodzaj argumentu), więc implementacja z
-ustalonymi ścieżkami byłaby zgadywaniem. Do ustalenia: pomiar z procesu systemowego.
+The result does not confirm that the argument is a path (`ENOENT` for existing files may mean the sandbox of the title, another namespace or another kind of argument), so an implementation with fixed paths would be a guess. To be established: a measurement from a system process.
 
 ### 5.3 610 `budget_get_ptype(pid)`
 
-| Element | Wartość | Dowód |
+| Element | Value | Proof |
 |---|---|---|
-| Numer i stub | 610, libkernel 0x1ed0 (bez eksportu) | MEASURED (orbdata) |
-| Wrapper | `sceKernelGetProcessType(pid)` (0x233e0) zwraca `rax` z 610, błąd jako kod SCE | READ |
-| `getpid()` i −1 | typ procesu (tytuł: 0) | MEASURED (A3); libc woła z `getpid()` (0x999) i −1 (0x2e7d1), READ |
-| 0 | `ENOSYS`, bez sygnału | MEASURED (A3 `pid0`: rc 78) |
-| Wynik | `ptype` z polityki w `rax` | ASSUMED: na konsoli typ należy do budżetu (568/571); do czasu budżetów bierzemy go z polityki |
-| Inny pid > 0, pid < −1, natywny | jak 587 | ASSUMED |
+| Number and stub | 610, libkernel 0x1ed0 (no export) | MEASURED (orbdata) |
+| Wrapper | `sceKernelGetProcessType(pid)` (0x233e0) returns `rax` from 610, the error as an SCE code | READ |
+| `getpid()` and −1 | process type (title: 0) | MEASURED (A3); libc calls with `getpid()` (0x999) and −1 (0x2e7d1), READ |
+| 0 | `ENOSYS`, no signal | MEASURED (A3 `pid0`: rc 78) |
+| Result | `ptype` from the policy in `rax` | ASSUMED: on the console the type belongs to the budget (568/571); until the budgets we take it from the policy |
+| Another pid > 0, pid < −1, native | as 587 | ASSUMED |
 
 ### 5.4 appinfo (`kern.proc.appinfo`, 0x48 B)
 
-Bez zmian: zero przy `exec`. `sceKernelSetAppInfo` (libkernel 0x1e0f0, eksport `CkomU+GYCQ8`) to
-zapis sysctl `{1, 14, 35, pid}` z 0x48 B (READ), a SysCore woła go dla dziecka przy spawnie
-(+0x17234, S23). Wartości daje więc proces uruchamiający, nie kernel. Jedyny pomiar (S05 V2,
-proces gospodarza GoldHEN) opisuje proces uruchomiony przez launcher konsoli i nie mówi nic o
-wartościach przy samym `exec`. Zapis przez 202 to `op-s98.11`.
+Unchanged: zero at `exec`. `sceKernelSetAppInfo` (libkernel 0x1e0f0, export `CkomU+GYCQ8`) is a sysctl write `{1, 14, 35, pid}` with 0x48 B (READ), and SysCore calls it for the child at spawn (+0x17234, S23). The values are therefore given by the launching process, not by the kernel. The only measurement (S05 V2, the GoldHEN host process) describes a process started by the console launcher and says nothing about the values at `exec` itself. The write through 202 is `op-s98.11`.
 
 ### 5.5 `machdep.idps` (16 B)
 
-| Element | Wartość | Dowód |
+| Element | Value | Proof |
 |---|---|---|
-| Kto czyta | `sceKernelIsDevKit`, `IsGenuineDevKit`, `IsTestKit`, `IsGenuineTestKit`, `IsCEX`, `IsGenuineCEX`, `IsGenuineKratosCex`, `IsKratos`, `IsGenuineN`, `GetProductCode`, `GetIdPs`, `IsAllowedToSelectDvdRegion` (0x1ba10–0x1c07c) przez `sysctlbyname`, 16 B | MEASURED (orbdata `kernel.json` `calls`) i READ |
-| `name2oid` | sukces, OID 8 B (dwa składniki) | MEASURED (A4) |
-| Odczyt wartości przez tytuł | proces ginie od SIGSYS (12) | MEASURED (A4: brak `run.end`, sygnał 12) |
-| U nas, tytuł | `tdsignal(td, SIGSYS)` do wołającego wątku tylko dla tego odczytu, wynik `ENOSYS` (jak `nosys()`); `SV_SIGSYS` dla Orbis pozostaje wyłączone | wybór; sygnał zgodny z pomiarem, errno przy zignorowanym sygnale ASSUMED |
+| Who reads it | `sceKernelIsDevKit`, `IsGenuineDevKit`, `IsTestKit`, `IsGenuineTestKit`, `IsCEX`, `IsGenuineCEX`, `IsGenuineKratosCex`, `IsKratos`, `IsGenuineN`, `GetProductCode`, `GetIdPs`, `IsAllowedToSelectDvdRegion` (0x1ba10–0x1c07c) through `sysctlbyname`, 16 B | MEASURED (orbdata `kernel.json` `calls`) and READ |
+| `name2oid` | success, OID 8 B (two components) | MEASURED (A4) |
+| Reading the value through a title | the process dies of SIGSYS (12) | MEASURED (A4: no `run.end`, signal 12) |
+| In ours, title | `tdsignal(td, SIGSYS)` to the calling thread only for this read, result `ENOSYS` (as `nosys()`); `SV_SIGSYS` for Orbis stays disabled | choice; the signal matches the measurement, errno with the ignored signal ASSUMED |
 
-Maskowanie SIGSYS i to, do którego wątku konsola kieruje sygnał, nie są zmierzone; nasze
-zachowanie to semantyka `tdsignal` FreeBSD (sygnał zablokowany czeka jako oczekujący, wywołanie
-zwraca `ENOSYS`).
-| U nas, profil z listy (procesy systemowe) | 16 B: bajty 4–5 = `01 83`, reszta zero | ASSUMED: dostęp procesów systemowych niezmierzony; zakładamy, że czytają (rodzina `IsDevKit`/`IsCEX` jest w libkernel każdego procesu). Znaczenie +4 (big-endian): 0x0181 DevKit, 0x0182 TestKit, 0x0183…0x0191 CEX, 0x01a0 Kratos (READ); 0x0183 to najniższy kod CEX, region niezmierzony; żadne IDPS konsoli nie jest kopiowane |
-| Metadane, `next` | spójne z adapterem, bez sygnału | — |
+Signal masking and which thread the console directs the signal to are not measured; our behaviour is the `tdsignal` semantics of FreeBSD (a blocked signal waits as pending, the call returns `ENOSYS`).
+| In ours, profile from the list (system processes) | 16 B: bytes 4–5 = `01 83`, the rest zero | ASSUMED: access by system processes is unmeasured; we assume they read it (the family `IsDevKit`/`IsCEX` is in the libkernel of every process). Meaning of +4 (big-endian): 0x0181 DevKit, 0x0182 TestKit, 0x0183…0x0191 CEX, 0x01a0 Kratos (READ); 0x0183 is the lowest CEX code, the region unmeasured; no IDPS of a console is copied |
+| Metadata, `next` | consistent with the adapter, no signal | — |
 
-Natywne drzewo sysctl FreeBSD się nie zmienia: proces natywny dostaje `ENOENT` dla
-`machdep.idps` (test w gościu).
+The native FreeBSD sysctl tree does not change: a native process gets `ENOENT` for `machdep.idps` (test in the guest).
 
-## 6. Izolacja od FreeBSD
+## 6. Isolation from FreeBSD
 
-- 587 i 610 są tylko w tablicy Orbis (607 nie jest żywe nigdzie). Natywny 587 to
-  `timerfd_settime`; 607 i 610 nie istnieją w stable/15 (test w gościu).
-- Cel 587/610 musi mieć `p_sysent` Sony; proces natywny daje `ESRCH`.
-- authinfo i ptype leżą w `p_emuldata` (`struct sce_proc`, pod `sp->lock`), ustawiane tylko w
-  `imgact_sce` (razem z flagą `title`). `fork` z procesu Orbis nie jest jeszcze żywy (`op-s98.9`); gdy będzie, kopia
-  `sce_proc` musi skopiować authinfo, ptype i `title` (ASSUMED: dziecko dziedziczy tożsamość do `exec`).
+- 587 and 610 are only in the Orbis table (607 is not live anywhere). The native 587 is `timerfd_settime`; 607 and 610 do not exist in stable/15 (test in the guest).
+- The target 587/610 must have the Sony `p_sysent`; a native process gets `ESRCH`.
+- authinfo and ptype lie in `p_emuldata` (`struct sce_proc`, under `sp->lock`), set only in `imgact_sce` (together with the `title` flag). `fork` from an Orbis process is not live yet (`op-s98.9`); when it is, the copy of `sce_proc` must copy authinfo, ptype and `title` (ASSUMED: the child inherits the identity up to `exec`).
 
-## 7. Interfejsy FreeBSD użyte w tym zadaniu (do tabeli ADR-011)
+## 7. FreeBSD interfaces used in this task (for the ADR-011 table)
 
-| Interfejs | Gdzie | Uwagi |
+| Interface | Where | Notes |
 |---|---|---|
-| `vn_vptocnp(9)`, `vref`/`vrele`/`vput`, `vn_lock` | `sce_authinfo.c` | przejście w górę do `pr_root`; każda referencja zwalniana |
-| `rootvnode`, `VV_ROOT`, `v_mount->mnt_vnodecovered`, `v_mountedhere`, `VN_IS_DOOMED` | `sce_authinfo.c` | przejście przez punkty montowania jak `vn_fullpath_dir` |
-| `struct prison` `pr_root` przez `td_ucred->cr_prison` | `sce_authinfo.c` | pole `(c)`: stałe od utworzenia jaila |
-| `pfind`, `p_cansee`, `PROC_LOCK`/`PROC_UNLOCK`, `P_WEXIT` | `sce_authinfo.c` | ta sama reguła co `sce_sysctl.c` |
-| `tdsignal(9)` z `SIGSYS` | `sce_sysctl.c` | jak `kern_nosys`, pod `PROC_LOCK` |
-| `copyout(9)` | `sce_authinfo.c` | po zwolnieniu blokad |
-| `sx_assert`, `sx_slock`/`sx_sunlock` | `sce_authinfo.c`, `sce_sysctl.c` | blokada `sce_proc` |
+| `vn_vptocnp(9)`, `vref`/`vrele`/`vput`, `vn_lock` | `sce_authinfo.c` | walk up to `pr_root`; every reference released |
+| `rootvnode`, `VV_ROOT`, `v_mount->mnt_vnodecovered`, `v_mountedhere`, `VN_IS_DOOMED` | `sce_authinfo.c` | walk through mount points as `vn_fullpath_dir` |
+| `struct prison` `pr_root` through `td_ucred->cr_prison` | `sce_authinfo.c` | field `(c)`: fixed since the jail was created |
+| `pfind`, `p_cansee`, `PROC_LOCK`/`PROC_UNLOCK`, `P_WEXIT` | `sce_authinfo.c` | the same rule as `sce_sysctl.c` |
+| `tdsignal(9)` with `SIGSYS` | `sce_sysctl.c` | as `kern_nosys`, under `PROC_LOCK` |
+| `copyout(9)` | `sce_authinfo.c` | after releasing the locks |
+| `sx_assert`, `sx_slock`/`sx_sunlock` | `sce_authinfo.c`, `sce_sysctl.c` | the `sce_proc` lock |
 
-## 8. Czego nie zrobiono
+## 8. What was not done
 
-- Tożsamości systemowe niezmierzone (§3); 607 niezaimplementowane (§5.2).
-- Brak polityk w kernelu opartych na authinfo, poza odczytem `machdep.idps`.
-- appinfo bez zmian (§5.4). 612 `get_proc_type_info` zostaje `missing`.
-- Egzekwowanie `/system` tylko do odczytu w jailu: zadanie nadzorcy (§2).
-- Rozdziału 08 i ADR nie zmieniałem (robi to nadzorca). Propozycja do 08, punkt „Źródło w
-  repozytorium” i „Co kernel musi odpowiadać”: „Kernel nie czyta TOML: `tools/contracts`
-  kompiluje plik do `sce_authinfo_policy.h`, a `contracts.py check` pilnuje zgodności, także z
-  rekordami konsoli (`fixture:`). Binarium rozpoznaje ścieżka vnode względem katalogu głównego
-  jaila (przejście po vnode do `pr_root`), więc polityka jest tak wiarygodna jak `/system` tylko do odczytu, którego pilnuje
-  nadzorca. Nieznane binarium dostaje zmierzony profil tytułu (authid 0, `caps[0]` bit 61, typ 0);
-  procesy systemowe mają jawne założenia. Kernel odpowiada na 587 i 610 z konwencjami pid konsoli
-  (587: 0 = ja, −1 = `ESRCH`; 610: −1 = ja, 0 = `ENOSYS`); 607 pozostaje `ENOSYS` do ustalenia
-  ABI; tytuł czytający `machdep.idps` dostaje SIGSYS jak na konsoli
-  (`docs/research/m3-authinfo.md`).”
+- System identities not measured (§3); 607 not implemented (§5.2).
+- No policies in the kernel based on authinfo, apart from reading `machdep.idps`.
+- appinfo unchanged (§5.4). 612 `get_proc_type_info` stays `missing`.
+- Enforcement of `/system` read-only in the jail: a task of the supervisor (§2).
+- Chapter 08 and the ADR were not changed (the supervisor does it). Proposal for 08, the point "Source in the repository" and "What the kernel must answer": "The kernel does not read TOML: `tools/contracts` compiles the file to `sce_authinfo_policy.h`, and `contracts.py check` enforces consistency, also with the console records (`fixture:`). A binary is recognized by the vnode path relative to the root directory of the jail (walk over vnodes to `pr_root`), so the policy is as reliable as `/system` read-only, which the supervisor enforces. An unknown binary gets the measured title profile (authid 0, `caps[0]` bit 61, type 0); system processes have explicit assumptions. The kernel answers 587 and 610 with the pid conventions of the console (587: 0 = me, −1 = `ESRCH`; 610: −1 = me, 0 = `ENOSYS`); 607 stays `ENOSYS` until the ABI is established; a title reading `machdep.idps` gets SIGSYS as on the console (`docs/research/m3-authinfo.md`)."
 
-## 9. Pomiar na konsoli
+## 9. Measurement on the console
 
-`tests/experiments/m3_authinfo.c`, wynik `tests/experiments/m3_authinfo.app.expected` (PS4 11.00,
-proces gry TMPS10054, 2026-10-20):
+`tests/experiments/m3_authinfo.c`, result `tests/experiments/m3_authinfo.app.expected` (PS4 11.00, game process TMPS10054, 2026-10-20):
 
-- A1: 587 `getpid()` i 0: rc 0, authid 0, `caps[0]` = `0x2000000000000000`, reszta zero, nic za
-  0x88; −1: `ESRCH`, bufor nietknięty.
-- A2: 607: `ENOENT` dla każdej ścieżki systemowej, katalogu i brakującej ścieżki; `EPERM` dla
-  `/app0/eboot.bin`; bufor nietknięty.
-- A3: 610 `getpid()` i −1: 0; 0: `ENOSYS`.
-- A4: `machdep.idps`: `name2oid` rc 0, 8 B; odczyt wartości zabił tytuł sygnałem SIGSYS (brak
-  `run.end`).
+- A1: 587 `getpid()` and 0: rc 0, authid 0, `caps[0]` = `0x2000000000000000`, the rest zero, nothing past 0x88; −1: `ESRCH`, buffer untouched.
+- A2: 607: `ENOENT` for every system path, directory and missing path; `EPERM` for `/app0/eboot.bin`; buffer untouched.
+- A3: 610 `getpid()` and −1: 0; 0: `ENOSYS`.
+- A4: `machdep.idps`: `name2oid` rc 0, 8 B; reading the value killed the title with the signal SIGSYS (no `run.end`).
 
-Otwarte pytania:
+Open questions:
 
-1. Authinfo i typ procesów systemowych (SysCore, ShellCore): wymaga pomiaru z uprzywilejowanego
-   procesu albo dumpera z 607.
-2. ABI 607 (ścieżka czy inny argument; czy `ENOENT` to sandbox tytułu).
-3. Czy 587/610 dla cudzego pid wymaga uprawnień albo zeruje caps.
-4. Czy procesy systemowe mogą czytać `machdep.idps`, i jaki jest kod regionu CEX.
-5. Typy procesów (0/1/2…) i ich związek z budżetami 568–571.
-6. Czy każdy tytuł ma ten sam profil co gospodarz eksperymentów (pakiet deweloperski).
+1. Authinfo and the type of system processes (SysCore, ShellCore): requires a measurement from a privileged process or a dumper with 607.
+2. ABI of 607 (path or another argument; whether `ENOENT` is the sandbox of the title).
+3. Whether 587/610 for another pid requires permissions or zeroes caps.
+4. Whether system processes can read `machdep.idps`, and what the code of the CEX region is.
+5. Process types (0/1/2…) and their relation to the budgets 568–571.
+6. Whether every title has the same profile as the experiment host (developer package).

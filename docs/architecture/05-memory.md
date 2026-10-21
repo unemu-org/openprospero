@@ -1,0 +1,126 @@
+# 05 — Memory
+
+## Goal
+
+A Sony process sees the Sony memory model: 16 KiB pages, direct memory as a physical pool that the
+process maps itself, flexible memory with a limit, JIT through shared memory with two views, and a
+shared CPU/GPU address space. Underneath is plain FreeBSD `vm`; the Sony model is policy and
+accounting laid over its objects, not a second memory subsystem.
+
+## Decisions
+
+- **Direct memory is the devices `/dev/dmem0..2`, not a family of syscalls** (S02 (`op-5ry.6`),
+  libkernel 11.00 read, prototype on branch `spike/s02`). On first use libkernel calls 586 (container
+  selection), opens three devices and reads the pool size with ioctl 0x4008800a; if anything fails,
+  the process exits. Allocation, release, type, available size and query are ioctls on `/dev/dmem`
+  (table in `docs/research/s02-direct-memory.md`); mapping is `mmap` (477) on the device descriptor,
+  with the offset in the pool as the "physical address" and `MAP_SHARED | MAP_ALIGNED`. Validation
+  (16 KiB alignment, allowed bits, code 0x80020016) is already done by userspace.
+- **The pool does not require physically contiguous pages:** one `OBJT_PHYS` object per memory type
+  (the type sets the cache mode), allocation accounting every 16 KiB, and the "physical" address is the
+  offset in the pool. Pool size as on the console: 0x120000000 (orbsdk doc-8); 2 MiB alignment is only
+  an SDK convention. No hook in `vm` (S02).
+- **Flexible memory is ordinary anonymous memory with a limit.** `MapFlexibleMemory` is an anonymous
+  `mmap` without `MAP_SHARED` and `MAP_PRIVATE`, and release is `madvise(MADV_FREE)`, not `munmap`.
+  The Sony budget reads from the sysctl `vm.budgets.mlock_total`/`mlock_avail`. Value: 448 MiB
+  (assumption from unemups4, consistent with the orbsdk measurement: 439 MiB free at start);
+  console measurement: experiment `s02_budget`.
+- **The 16 KiB page is a contract of the personality, not a change of `PAGE_SIZE` (S07
+  (`op-5ry.11`)).** The kernel stays at 4 KiB, and `vm` has everything needed (`MAP_ALIGNED`,
+  `kern_mmap`, `kern_munmap`, `kern_mprotect`). Adapters 477, 73 and 74 apply FreeBSD rules with a
+  16 KiB page: ranges expand to full 16 KiB pages, places chosen by the kernel are aligned to 16 KiB
+  (`MAP_ALIGNED(14)`), and `EINVAL` is only for an unaligned `MAP_FIXED` and length 0. This agrees with
+  the orbsdk measurement: `mprotect` on part of a page changes the whole 16 KiB page and returns no
+  error. `hw.pagesize` = 16384 through the adapter `__sysctl` (202), because `getpagesize` is libkernel
+  code that reads this sysctl; `AT_PAGESZ` = 16384 and `AT_PAGESIZES` starting at 16384 in auxv. Code:
+  `sys/compat/sce/sce_vm.c`, about 125 lines.
+- **No two mappings of a Sony process share a 16 KiB page** (op-s98.14,
+  `docs/research/s07-16k-boundaries.md`), because only then is the expansion of `munmap`/`mprotect`
+  safe. Everything applies only to Sony processes; the native layout is unchanged:
+  - the shared page lies on a 16 KiB boundary (`orbis_sysvec.c`), and `imgact_sce` sets `p_sysent`
+    before `exec_map_stack`;
+  - the main stack is a fixed 2 MiB RW with a 16 KiB guard, without growth, as on PS4 (measurement
+    `m2_s07_stack`: one 2 MiB entry, 16 KiB guard, `RLIMIT_STACK` 2 MiB); mapping checks `RLIMIT_AS`
+    and racct and does not overwrite other entries;
+  - `RLIMIT_STACK` of a Sony process is read as min(limit, 2 MiB) in 16 KiB steps (it never grows, so
+    there is no privilege bypass), also in `AT_USRSTACKLIM`; lowering the limit changes protection only
+    inside the original stack range, in 16 KiB steps;
+  - `MAP_STACK` is an ordinary anonymous mapping (the guard is placed by libkernel), and every placement
+    chosen by the kernel, including `MAP_ALIGNED_SUPER`, is at least 16 KiB;
+  - a range outside the map: `munmap` gives `EINVAL`, `mprotect` clips, as in FreeBSD and on PS4
+    (measurement `m2_s07_mprotect_top`).
+  Open: the stack top on PS4 is 0x7eeffc000, ours is 0x7fffffffc000 (address space layout).
+- **`mmap` bits that Sony adapter 477 translates** (S02): protection 0x10/0x20 (GPU) is recorded for the
+  `MAP` export; 0x80 with `MAP_FIXED` is `MAP_EXCL`; 0x100 is a range reservation, i.e. `MAP_GUARD`;
+  0x2000 (`MAP_SYSTEM`) does not count against the game budget; 0x200000 and 0x400000 do not change the
+  mapping; an anonymous mapping without both flags is `MAP_PRIVATE`. Note: at Sony, 0x2000 is
+  `MAP_SYSTEM`, and in FreeBSD this value is `MAP_GUARD`, so the bits must not be passed through
+  without translation.
+  Status (op-gf6.14, `docs/research/m3-mmap-bits.md`): adapter 477 has an explicit bit table; an unknown
+  bit gives `EINVAL` with an entry in the log. `MAP_SYSTEM` gives ordinary anonymous memory, for now
+  without a budget counter (budget and direct memory: `op-gf6.7`). GPU attributes and `MAP_SYSTEM` are
+  stored next to the mapping and cleared on `munmap`, `exec` and after a failed `MAP_FIXED` (state
+  checked against the `vm` map). `MAP_GUARD` checks the input values before rounding to 16 KiB. The
+  effect of bits 0x200000 and 0x400000 is an assumption.
+  588 (`mname`, op-gf6.15, `docs/research/m3-mname.md`) writes the range name into the same mapping
+  metadata. The range expands to 16 KiB boundaries, must be fully mapped, and the name is up to 32 bytes
+  including the terminating zero; these rules are assumptions, but they cover all constant names from
+  libkernel and libc 11.00 (the longest has 31 bytes). Nothing reads the name yet (572 is not
+  implemented).
+- **Direct memory, step 1 (op-gf6.7, `docs/research/m3-dmem-design.md`, `sce_dmem.c`):** only for Sony
+  processes. A pool per process with three devices `/dev/dmem0..2` (0: 768 MiB, a measurement for this
+  profile; 1 and 2 open but are empty); 586(-1) gives pool 0. Each pool and memory type has one lazily
+  created `vm_object` `OBJT_PHYS`; the "physical address" returned to the application is the offset in
+  the pool (assumption, computed in one place). ioctl: size, allocation (rolled back entirely if the
+  `copyout` of the result fails), release (first unmaps all mappings, then removes the pages), free
+  memory; an unknown ioctl gives `ENOTTY`. Mapping goes through adapter 477 and `d_mmap_single`, and the
+  metadata is in the same ranges as op-gf6.14/.15. A native process is rejected on `open`, `ioctl` and
+  `mmap`. The Orbis table adds 5 (`open`), 54 (`ioctl` through the adapter) and 586. Not included:
+  flexible memory budget, 572 and fork (next steps of the project).
+- **Memory types (garlic/onion, WB/WC) and the GPU-visible flag** are attributes of the mapping. The
+  mesa-ps4 measurement uses protection `0x33` (CPU_RW | GPU_RW) and type WB_ONION. In the kernel these
+  are `pmap` attributes (cache mode) plus a "GPU-visible" bit in the personality data, exported to the
+  GPU runtime (chapter 09).
+- **JIT:** `sceKernelJitCreateSharedMemory` (syscall 533) and `JitCreateAlias` (534) create one `vm`
+  object with two mappings: write and execute. orbsdk measured that mapping direct memory right away as
+  RX gives `EACCES`, while RW works, followed by `mprotect` to RWX.
+- **Memory syscalls measured on 11.00:** `mmap` 477, `mtypeprotect` 379, `virtual_query` 572,
+  `virtual_query_all` 674, `is_stack` 547, `enable_dmem_aliasing` 643, memory pools 654/655/657/673,
+  page table statistics 671. The `sceKernel*DirectMemory` family did not appear on the measured path as
+  any syscall of its own; it is probably an ioctl on the device (S02 (`op-5ry.6`)).
+- **Shared CPU/GPU address space.** The GPU uses the same virtual addresses as the process (mesa-ps4
+  reports that the RADV address window equals the direct memory arena). The kernel exports to the GPU
+  runtime the mappings VA → physical page for GPU-visible pages.
+
+## Elements
+
+| Element | Location |
+|---|---|
+| `sce_dmem.c`: pool, allocations, direct memory mappings | `sys/compat/sce` |
+| `sce_vm.c`: 16 KiB, flexible budget, memory types, JIT | `sys/compat/sce` |
+| Export of GPU mappings | `sys/compat/orbis/gc` (chapter 09) |
+
+## Interfaces
+
+- Syscalls and ioctls from the table above, with error semantics matching the console.
+- To the GPU runtime: a stream of events "mapped / unmapped / attributes changed" for the GPU-visible
+  pages of a given process (chapter 09).
+
+## What we do not do
+
+- We do not change the global kernel `PAGE_SIZE`.
+- We do not write our own physical allocator next to `vm_page`.
+- We do not emulate the physical addresses of the console; the "physical" address of direct memory is
+  an offset in the pool.
+
+## Unknowns
+
+- The direct memory mechanism and its ioctl: S02 (`op-5ry.6`).
+- The 16 KiB page: S07 (`op-5ry.11`).
+- CPU/GPU coherence at runtime: S10 (`op-5ry.14`).
+
+## Sources
+
+- orbsdk `abi/orbis_abi.h`, `runtime/liborbis/src/orbis_jit.c`, `.backlog/docs` doc-8, doc-25.
+- mesa-ps4 `src/amd/common/ac_orbis_drm.c` (arena, protection 0x33, WB_ONION).
+- ps4-abi `measured/libkernel.json`; unemups4 `crates/libs/src/libkernel/mman.rs`.

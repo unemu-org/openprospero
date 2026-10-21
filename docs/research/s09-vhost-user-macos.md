@@ -1,64 +1,63 @@
-# S09: vhost-user w QEMU na macOS
+# S09: vhost-user in QEMU on macOS
 
-Spike `op-5ry.13`. Data: 2026-10-17. Mac (M5 Pro, macOS 27). QEMU v11.1.2 (`4fc49f4`), budowany
-lokalnie. Gałąź `spike/s09` od `9f2e980`.
+Spike `op-5ry.13`. Data: 2026-10-17. Mac (M5 Pro, macOS 27). QEMU v11.1.2 (`4fc49f4`), built
+locally. Branch `spike/s09` from `9f2e980`.
 
-Oznaczenia:
+Labels:
 
-- **MEASURED**: uruchomione tutaj;
-- **READ**: przeczytane w kodzie QEMU albo FreeBSD, z odnośnikami `plik:linia`;
-- **ASSUMED**: wniosek.
+- **MEASURED**: run here;
+- **READ**: read in the QEMU or FreeBSD code, with references `file:line`;
+- **ASSUMED**: a conclusion.
 
-## Sprzeczność z architekturą (najpierw)
+## Conflict with the architecture (first)
 
-Rozdział 09 („Czego nie robimy”: „Nie forkujemy QEMU”) i ADR-003 zakładają QEMU z dystrybucji.
-**Na macOS to dziś nie wystarcza:**
+Chapter 09 ("What we do not do": "We do not fork QEMU") and ADR-003 assume QEMU from the distribution.
+**On macOS this is not enough today:**
 
-1. QEMU z Homebrew nie ma żadnego urządzenia vhost-user. Trzeba własnej kompilacji z
+1. QEMU from Homebrew has no vhost-user device at all. It must be built from source with
    `--enable-vhost-user`.
-2. Nawet z własną kompilacją start urządzenia vhost-user kończy się błędem. Powodem jest błąd w
-   QEMU (jest też w `master`): wstrzyknięty „kick” jest zapisywany do deskryptora, który na macOS jest
-   końcem do czytania potoku. Potrzebna jest 3-liniowa łatka
-   (`tools/qemu/patches/vhost-user-kick-pipe.patch`).
+2. Even with our own build, starting a vhost-user device fails. The cause is a bug in QEMU (it is
+   also in `master`): the injected "kick" is written to a descriptor that on macOS is the read end of
+   a pipe. A 3-line patch is needed (`tools/qemu/patches/vhost-user-kick-pipe.patch`).
 
-To nie jest fork w sensie utrzymywania gałęzi. To jest jednak zmodyfikowane QEMU, dopóki łatka nie
-trafi do upstreamu. Propozycja: wysłać łatkę na qemu-devel i do tego czasu trzymać przepis budowania
-(`--enable-vhost-user --disable-vhost-net` + łatka) w repo. Decyzja należy do architekta.
+This is not a fork in the sense of maintaining a branch. It is, however, a modified QEMU until the patch
+reaches upstream. Proposal: send the patch to qemu-devel and, until then, keep the build recipe
+(`--enable-vhost-user --disable-vhost-net` + patch) in the repo. The decision belongs to the architect.
 
-Druga, mniejsza rozbieżność: w QEMU na macOS nie ma `vhost-user-blk-pci` ani innych gotowych
-urządzeń vhost-user zależnych od Linuksa. Działa tylko ogólne `vhost-user-test-device-pci`.
-Rozdział 09 tego nie zakłada, ale też nie wyklucza. Dla opgpu to urządzenie wystarcza, bo i tak
-potrzebujemy własnego ID virtio.
+A second, smaller discrepancy: QEMU on macOS has no `vhost-user-blk-pci` or other ready-made vhost-user
+devices that depend on Linux. Only the generic `vhost-user-test-device-pci` works. Chapter 09 does not
+assume this, but does not rule it out either. For opgpu this device is enough, because we need our own
+virtio ID anyway.
 
-## Wynik w skrócie
+## Summary
 
-**vhost-user na macOS działa, z zastrzeżeniami: własna kompilacja QEMU, łatka na kick przez potok,
-tylko ogólne urządzenie `vhost-user-test-device-pci`.**
+**vhost-user on macOS works, with caveats: our own QEMU build, a patch for the kick through the pipe,
+only the generic `vhost-user-test-device-pci` device.**
 
-- **Pamięć gościa trafia do zewnętrznego backendu** przez `memory-backend-shm,share=on`
-  (MEASURED). Backend mapuje regiony z `SET_MEM_TABLE` i czyta całą RAM gościa (4 GiB) z
-  prędkością **11,8–13,6 GB/s** (MEASURED, cztery przebiegi: 11,84, 12,65, 13,60, 13,34 GB/s).
-- **Pełny dowód end to end z OPENPROSPERO w TCG** (MEASURED, `tests/vhost/run_s09.py`, wyjście 0):
-  stockowy `vtblk(4)` widzi `vtbd1`, gość czyta magiczny sektor z pliku hosta, host widzi zapis
-  gościa, backend znajduje stronę gościa po treści.
-- **Opóźnienie: 72 µs na odczyt 512 B** przez kolejkę (MEASURED, `dd` 20000 razy). To górna granica
-  pustego żądania: zawiera syscall, GEOM i sterownik gościa w TCG.
-- **Własny backend to około 640 linii Rust** w `graphics/transport/vhost` (BSD-2-Clause, tylko
+- **Guest memory goes to an external backend** through `memory-backend-shm,share=on` (MEASURED). The
+  backend maps the regions from `SET_MEM_TABLE` and reads the whole guest RAM (4 GiB) at
+  **11.8–13.6 GB/s** (MEASURED, four runs: 11.84, 12.65, 13.60, 13.34 GB/s).
+- **Full end-to-end proof with OPENPROSPERO in TCG** (MEASURED, `tests/vhost/run_s09.py`, exit 0):
+  stock `vtblk(4)` sees `vtbd1`, the guest reads a magic sector from the host file, the host sees the
+  guest's write, the backend finds the guest page by its content.
+- **Latency: 72 µs per 512 B read** through the queue (MEASURED, `dd` 20000 times). This is an upper
+  bound for an empty request: it includes the syscall, GEOM and the guest driver in TCG.
+- **Our own backend is about 640 lines of Rust** in `graphics/transport/vhost` (BSD-2-Clause, only
   `libc`).
 
-## 1. Czego potrzeba w QEMU na macOS
+## 1. What QEMU on macOS needs
 
-### QEMU z Homebrew (MEASURED, READ)
+### QEMU from Homebrew (MEASURED, READ)
 
-- `qemu-system-x86_64 -device help` z Homebrew nie pokazuje żadnego urządzenia `vhost-user-*`.
-- Powód: `meson.build:227` ustawia vhost-user jako `disable_auto_if(host_os != 'linux')`. Formuła
-  Homebrew nie włącza go jawnie.
-- `qemu-storage-daemon` z Homebrew odrzuca `--export type=vhost-user-blk`. Serwer
-  `vhost_user_blk_server` jest budowany tylko na Linuksie.
+- `qemu-system-x86_64 -device help` from Homebrew does not show any `vhost-user-*` device.
+- Reason: `meson.build:227` sets vhost-user to `disable_auto_if(host_os != 'linux')`. The Homebrew
+  formula does not enable it explicitly.
+- `qemu-storage-daemon` from Homebrew rejects `--export type=vhost-user-blk`. The
+  `vhost_user_blk_server` is built only on Linux.
 
-### Własna kompilacja (MEASURED)
+### Our own build (MEASURED)
 
-Źródła w `~/src/orbkit-dev/qemu-src` (tag v11.1.2), instalacja w `~/src/orbkit-dev/qemu-vhost`.
+Sources in `~/src/orbkit-dev/qemu-src` (tag v11.1.2), installation in `~/src/orbkit-dev/qemu-vhost`.
 
 ```
 ./configure --prefix=$HOME/src/orbkit-dev/qemu-vhost --target-list=x86_64-softmmu \
@@ -66,64 +65,64 @@ tylko ogólne urządzenie `vhost-user-test-device-pci`.**
 make -j && make install
 ```
 
-- `--disable-vhost-net` jest konieczne: bez niego `hw/net/vhost_net.c` nie kompiluje się
+- `--disable-vhost-net` is required: without it `hw/net/vhost_net.c` does not compile
   (`linux-headers/linux/vhost.h: 'linux/vhost_types.h' not found`).
-- Przebudowa po zmianie jednego pliku trwa około 18,5 s.
-- W tej kompilacji dostępne są `vhost-user-test-device` i `vhost-user-test-device-pci`
+- Rebuilding after changing one file takes about 18.5 s.
+- In this build `vhost-user-test-device` and `vhost-user-test-device-pci` are available
   (`hw/virtio/Kconfig:140`, `depends on VIRTIO && VHOST_USER`).
-- `vhost-user-blk-pci` nie istnieje: jego Kconfig ma `depends on VIRTIO && VHOST_USER && LINUX`.
+- `vhost-user-blk-pci` does not exist: its Kconfig has `depends on VIRTIO && VHOST_USER && LINUX`.
 
-### Pamięć gościa współdzielona z backendem (MEASURED)
+### Guest memory shared with the backend (MEASURED)
 
 ```
 -object memory-backend-shm,id=mem0,size=4G,share=on -machine memory-backend=mem0
 ```
 
-- `memory-backend-memfd` na macOS nie istnieje: `hostmem-memfd.c` jest budowany tylko dla
-  `host_os == 'linux'` (READ, `backends/meson.build:20-21`). `memory-backend-shm` (POSIX shm) działa.
-- `share=on` i `-machine memory-backend=` są potrzebne, żeby RAM gościa miała deskryptor. QEMU
-  wysyła w `SET_MEM_TABLE` tylko regiony z `fd > 0` (READ, `hw/virtio/vhost-user.c:632-633`).
-  Wariantu bez `share=on` nie uruchamiałem.
-- Backend dostał 3 regiony (deskryptory przez `SCM_RIGHTS`):
-  - GPA `0x0`, rozmiar `0xa0000`;
-  - GPA `0xc0000`, rozmiar `0x7ff40000`;
-  - GPA `0x100000000`, rozmiar `0x80000000`.
-- QEMU wysyła `SET_MEM_TABLE` ponownie, gdy gość zmienia mapę pamięci (np. BIOS i potem kernel).
-  Backend musi wtedy zatrzymać wątki kolejek, przemapować pamięć i wznowić kolejki.
+- `memory-backend-memfd` does not exist on macOS: `hostmem-memfd.c` is built only for
+  `host_os == 'linux'` (READ, `backends/meson.build:20-21`). `memory-backend-shm` (POSIX shm) works.
+- `share=on` and `-machine memory-backend=` are needed so that guest RAM has a descriptor. QEMU
+  sends in `SET_MEM_TABLE` only the regions with `fd > 0` (READ, `hw/virtio/vhost-user.c:632-633`).
+  I did not run the variant without `share=on`.
+- The backend got 3 regions (descriptors via `SCM_RIGHTS`):
+  - GPA `0x0`, size `0xa0000`;
+  - GPA `0xc0000`, size `0x7ff40000`;
+  - GPA `0x100000000`, size `0x80000000`.
+- QEMU sends `SET_MEM_TABLE` again when the guest changes its memory map (e.g. BIOS and then the kernel).
+  The backend must then stop the queue threads, remap the memory and resume the queues.
 
-### Urządzenie
+### Device
 
 ```
 -chardev socket,id=vhu0,path=<sock>
 -device vhost-user-test-device-pci,chardev=vhu0,virtio-id=2,num_vqs=1,config_size=60
 ```
 
-- `virtio-id=2` to virtio-blk. Przestrzeń konfiguracji (60 bajtów) idzie przez
-  `VHOST_USER_GET_CONFIG`, więc backend musi ogłosić protocol feature CONFIG (bit 9).
-- Dysk root dostał `bootindex=0` w `tools/qemu/run.sh`. Bez tego SeaBIOS próbował startować z dysku
-  vhost i kończył na „No bootable device”.
+- `virtio-id=2` is virtio-blk. The configuration space (60 bytes) goes through
+  `VHOST_USER_GET_CONFIG`, so the backend must announce the CONFIG protocol feature (bit 9).
+- The root disk got `bootindex=0` in `tools/qemu/run.sh`. Without it SeaBIOS tried to boot from the
+  vhost disk and ended with "No bootable device".
 
-### Błąd QEMU: kick przez potok (MEASURED, READ)
+### QEMU bug: kick through the pipe (MEASURED, READ)
 
-`hw/virtio/vhost-user.c`, `vhost_user_set_vring_kick` (linia 1490 w v11.1.2):
+`hw/virtio/vhost-user.c`, `vhost_user_set_vring_kick` (line 1490 in v11.1.2):
 
-- po `SET_VRING_KICK` QEMU „wstrzykuje” jeden kick, zapisując 8 bajtów do `file->fd`;
-- na Linuksie to eventfd, więc zapis i odczyt idą przez ten sam deskryptor;
-- na macOS `EventNotifier` to potok, a `file->fd` to jego koniec do czytania;
-- `write()` zwraca `EBADF`, funkcja zwraca błąd, a QEMU wypisuje
-  `Error starting vhost-user-base: 9` i urządzenie nie startuje.
+- after `SET_VRING_KICK` QEMU "injects" one kick by writing 8 bytes to `file->fd`;
+- on Linux this is an eventfd, so the write and the read go through the same descriptor;
+- on macOS `EventNotifier` is a pipe, and `file->fd` is its read end;
+- `write()` returns `EBADF`, the function returns an error, and QEMU prints
+  `Error starting vhost-user-base: 9` and the device does not start.
 
-Łatka ignoruje `EBADF` w tym miejscu. Wstrzyknięty kick to tylko ułatwienie zgodności (komentarz w
-kodzie mówi „The spec suggests this to improve compatibility”). Lepsza poprawka dla upstreamu: zapisać
-do `event_notifier_get_wfd()` zamiast do `file->fd`. Sprawdziłem tylko wariant z `EBADF`.
+The patch ignores `EBADF` at this point. The injected kick is only a compatibility aid (the comment in
+the code says "The spec suggests this to improve compatibility"). A better fix for upstream: write
+to `event_notifier_get_wfd()` instead of `file->fd`. I checked only the variant with `EBADF`.
 
-Przed łatką SeaBIOS zdążył obsłużyć 33 żądania, a FreeBSD wypisał
-`vtblk1: 64MB (131072 512 byte sectors)`. Potem start urządzenia w kernelu padał na tym błędzie.
+Before the patch SeaBIOS managed to handle 33 requests, and FreeBSD printed
+`vtblk1: 64MB (131072 512 byte sectors)`. Then the device start in the kernel failed on this bug.
 
-## 2. Dowód end to end (MEASURED)
+## 2. End-to-end proof (MEASURED)
 
-Skrypt: `tests/vhost/run_s09.py`. Backend: `graphics/transport/vhost` (`opgpu-vhost`). Obraz:
-OPENPROSPERO z S08 (`tools/qemu/run.sh`), TCG.
+Script: `tests/vhost/run_s09.py`. Backend: `graphics/transport/vhost` (`opgpu-vhost`). Image:
+OPENPROSPERO from S08 (`tools/qemu/run.sh`), TCG.
 
 ```
 python3 tests/vhost/run_s09.py \
@@ -131,17 +130,17 @@ python3 tests/vhost/run_s09.py \
   --backend ~/src/orbkit-dev/obj/opgpu-vhost-target/release/opgpu-vhost
 ```
 
-Scenariusz:
+Scenario:
 
-1. Host tworzy plik dysku 64 MiB; sektor 0 zawiera `OPGPU-S09-DISK-MAGIC`.
-2. Gość widzi `vtbd1` (stockowy `vtblk(4)`).
-3. Gość czyta sektor 0 przez `dd` i znajduje magiczny napis.
-4. Gość zapisuje `written-by-guest-…` do sektora 1. Host sprawdza plik po zakończeniu.
-5. Gość mierzy `dd` (opóźnienie i przepustowość).
-6. Gość zapisuje znacznik do pliku w swojej pamięci. Backend szuka go w całej RAM gościa i
-   wypisuje GPA.
+1. The host creates a 64 MiB disk file; sector 0 contains `OPGPU-S09-DISK-MAGIC`.
+2. The guest sees `vtbd1` (stock `vtblk(4)`).
+3. The guest reads sector 0 with `dd` and finds the magic string.
+4. The guest writes `written-by-guest-…` to sector 1. The host checks the file after it finishes.
+5. The guest measures with `dd` (latency and throughput).
+6. The guest writes a marker to a file in its memory. The backend searches all of guest RAM for it and
+   prints the GPA.
 
-Wynik (MEASURED, `~/src/orbkit-dev/obj/s09/run-full2.log`):
+Result (MEASURED, `~/src/orbkit-dev/obj/s09/run-full2.log`):
 
 ```
 {'attach': True, 'read_magic': True, 'lat_us_per_512B_read': 72.0, 'seq_read_MBps': 290.9,
@@ -150,94 +149,93 @@ opgpu-vhost: scan: "OPGPU-S09-GUEST-PAGE-MARKER" at guest-physical 0xd232000 (fo
 opgpu-vhost: front end disconnected; 36504 requests served
 ```
 
-- Gość doszedł do `login:` z urządzeniem vhost-user podłączonym przez cały start.
-- Backend obsłużył 36504 żądania: 33 z SeaBIOS, około 43 przy starcie kernela, reszta z `dd`.
-- QEMU wysłało `SET_MEM_TABLE` trzy razy (start, SeaBIOS, kernel).
+- The guest reached `login:` with the vhost-user device attached throughout the boot.
+- The backend served 36504 requests: 33 from SeaBIOS, about 43 at kernel start, the rest from `dd`.
+- QEMU sent `SET_MEM_TABLE` three times (start, SeaBIOS, kernel).
 
-## 3. Własny backend (MEASURED)
+## 3. Our own backend (MEASURED)
 
-`graphics/transport/vhost` (Rust, BSD-2-Clause, tylko nasz kod, zależność `libc`). Około 640 linii:
+`graphics/transport/vhost` (Rust, BSD-2-Clause, only our code, dependency `libc`). About 640 lines:
 
-- `mem.rs`: mapuje regiony z `SET_MEM_TABLE` (`mmap` `MAP_SHARED` na deskryptorze shm, z
-  `mmap_offset`), tłumaczy GPA i adresy VA frontendu;
-- `virtq.rs`: kolejka split: zdejmowanie łańcuchów deskryptorów z avail, zapis do used, bariery;
-- `blk.rs`: minimalny virtio-blk na pliku hosta (IN, OUT, FLUSH, GET_ID);
-- `main.rs`: protokół vhost-user na gnieździe UNIX, wątek na kolejkę (poll na kick, zapis do call),
-  tryby `--bench` (odczyt całej RAM gościa) i `--scan TEXT` (szukanie strony gościa).
+- `mem.rs`: maps the regions from `SET_MEM_TABLE` (`mmap` `MAP_SHARED` on the shm descriptor, with
+  `mmap_offset`), translates GPA and the frontend's VA addresses;
+- `virtq.rs`: split queue: taking descriptor chains from avail, writing to used, barriers;
+- `blk.rs`: minimal virtio-blk on a host file (IN, OUT, FLUSH, GET_ID);
+- `main.rs`: vhost-user protocol on a UNIX socket, one thread per queue (poll for the kick, write to
+  call), `--bench` modes (reading all guest RAM) and `--scan TEXT` (searching the guest page).
 
-Obsługiwane komunikaty: GET/SET_FEATURES, GET/SET_PROTOCOL_FEATURES, SET_OWNER, GET_QUEUE_NUM,
+Supported messages: GET/SET_FEATURES, GET/SET_PROTOCOL_FEATURES, SET_OWNER, GET_QUEUE_NUM,
 SET_MEM_TABLE, SET_VRING_NUM/ADDR/BASE/KICK/CALL/ERR, GET_VRING_BASE, SET_VRING_ENABLE, GET_CONFIG,
 SET_CONFIG.
 
-Dwie pułapki z testów (MEASURED). Obie dotyczą każdego backendu, także przyszłego opgpu:
+Two traps from the tests (MEASURED). Both apply to any backend, including the future opgpu:
 
-1. QEMU wysłało drugie `SET_MEM_TABLE` bez `GET_VRING_BASE`. Stary wątek kolejki czytał wtedy
-   odmapowaną pamięć i backend padał (SIGSEGV). Poprawka: zatrzymać wątki przed zmianą mapy i
-   uruchomić je ponownie na nowej mapie.
-2. QEMU wymienia deskryptor call (`SET_VRING_CALL`) w trakcie pracy kolejki. Robi to przy
-   maskowaniu przerwań i konfiguracji MSI-X (READ, `hw/virtio/vhost.c:1934-1936`). Wątek, który
-   zapamiętał stary deskryptor, wysyłał przerwania donikąd. Gość wisiał na starcie po 35 żądaniach,
-   bez `login:`. Poprawka: deskryptor call jest wspólny (`AtomicI32`) i czytany przy każdym
-   powiadomieniu.
+1. QEMU sent a second `SET_MEM_TABLE` without `GET_VRING_BASE`. The old queue thread then read unmapped
+   memory and the backend crashed (SIGSEGV). Fix: stop the threads before changing the map and start
+   them again on the new map.
+2. QEMU replaces the call descriptor (`SET_VRING_CALL`) while the queue is working. It does this when
+   masking interrupts and configuring MSI-X (READ, `hw/virtio/vhost.c:1934-1936`). A thread that had
+   remembered the old descriptor sent interrupts nowhere. The guest hung at boot after 35 requests,
+   without `login:`. Fix: the call descriptor is shared (`AtomicI32`) and read at every notification.
 
-Dalej w kodzie zostaje: stare deskryptory call są celowo nie zamykane (wyścig z zapisem wątku), brak
-`EVENT_IDX`, brak `INFLIGHT`, brak reconnect.
+Still left in the code: old call descriptors are deliberately not closed (race with a thread's write),
+no `EVENT_IDX`, no `INFLIGHT`, no reconnect.
 
-## 4. Pomiary (MEASURED, TCG, ten Mac)
+## 4. Measurements (MEASURED, TCG, this Mac)
 
-| Pomiar | Wynik | Metoda |
+| Measurement | Result | Method |
 |---|---|---|
-| Odczyt całej RAM gościa przez backend | 11,84–13,60 GB/s (4,29 GB w 0,32–0,36 s) | `--bench`, odczyt `volatile` 8 B, 4 przebiegi |
-| Odczyt 512 B przez kolejkę, w obie strony | 72 µs na żądanie | `dd if=/dev/vtbd1 bs=512 count=20000`: 1,44 s |
-| Odczyt sekwencyjny | 291 MB/s | `dd bs=1m count=64`: 0,218 s |
-| Znalezienie strony gościa po treści | 0,239 s na 4 GiB | `--scan` |
+| Reading all guest RAM through the backend | 11.84–13.60 GB/s (4.29 GB in 0.32–0.36 s) | `--bench`, `volatile` reads of 8 B, 4 runs |
+| 512 B read through the queue, round trip | 72 µs per request | `dd if=/dev/vtbd1 bs=512 count=20000`: 1.44 s |
+| Sequential read | 291 MB/s | `dd bs=1m count=64`: 0.218 s |
+| Finding the guest page by its content | 0.239 s for 4 GiB | `--scan` |
 
-- Odczyt RAM gościa jest blisko przepustowości pamięci hosta, bo to zwykłe `mmap` tego samego
-  obiektu shm. Nie ma kopiowania przez QEMU.
-- 72 µs to górna granica pustego żądania. Zawiera: syscall `read` w gościu, GEOM, `vtblk`, zapis do
-  rejestru notify (wyjście z TCG), potok kick, `poll` w backendzie, `pread` z pliku, potok call,
-  wątek QEMU wstrzykujący MSI-X i przerwanie w gościu. Pustego żądania nie mierzyłem osobno; do tego
-  potrzebne jest własne urządzenie (propozycja beada).
-- 291 MB/s jest zaniżone przez backend: konfiguracja nie ogłasza `SEG_MAX` ani `SIZE_MAX`, więc
-  `vtblk` dzieli 1 MiB na żądania po około 4 KiB (64 MiB dało około 16400 żądań, ASSUMED z licznika).
-- W TCG koszt jest po stronie gościa. Backend obsługuje żądanie w mikrosekundach (ASSUMED, nie
-  profilowałem).
+- Reading guest RAM is close to the host memory bandwidth, because it is a plain `mmap` of the same
+  shm object. QEMU does no copying.
+- 72 µs is an upper bound for an empty request. It includes: the `read` syscall in the guest, GEOM,
+  `vtblk`, the write to the notify register (exit from TCG), the kick pipe, `poll` in the backend,
+  `pread` from the file, the call pipe, the QEMU thread injecting MSI-X and the interrupt in the guest.
+  I did not measure an empty request separately; that needs our own device (proposal for a bead).
+- 291 MB/s is held down by the backend: the configuration does not announce `SEG_MAX` or `SIZE_MAX`, so
+  `vtblk` splits 1 MiB into requests of about 4 KiB (64 MiB gave about 16400 requests, ASSUMED from the counter).
+- In TCG the cost is on the guest side. The backend serves a request in microseconds (ASSUMED, I did
+  not profile it).
 
-## 5. Strona gościa
+## 5. Guest side
 
-- **virtio-blk działa bez zmian w FreeBSD** (MEASURED): stockowy `vtblk(4)` przypina się do
-  `vhost-user-test-device-pci` z `virtio-id=2`.
-- **Własne ID urządzenia wymaga własnego sterownika** (READ). `virtio_pci` przypina się do każdego
-  urządzenia virtio PCI. Sterownik potomny wybiera jednak urządzenie po typie
+- **virtio-blk works without changes in FreeBSD** (MEASURED): stock `vtblk(4)` attaches to
+  `vhost-user-test-device-pci` with `virtio-id=2`.
+- **Our own device ID needs our own driver** (READ). `virtio_pci` attaches to every virtio PCI device.
+  A child driver selects the device by type, however
   (`VIRTIO_SIMPLE_PNPINFO`/`VIRTIO_SIMPLE_PROBE`, `sys/dev/virtio/virtio.h:79-89`;
-  przykład: `sys/dev/virtio/block/virtio_blk.c:284`). Dla ID opgpu nic się nie przypnie, więc potrzebny
-  jest mały moduł kernela `opgpu(4)` na API `virtio_*` i `virtqueue_*`. Rdzenia virtio nie trzeba
-  zmieniać.
-- **Ograniczenie ID** (READ): nowoczesny virtio PCI w FreeBSD akceptuje PCI device ID
+  example: `sys/dev/virtio/block/virtio_blk.c:284`). For the opgpu ID nothing would attach, so a small
+  kernel module `opgpu(4)` on the `virtio_*` and `virtqueue_*` API is needed. The virtio core does not
+  need to change.
+- **ID limit** (READ): modern virtio PCI in FreeBSD accepts PCI device IDs
   `0x1040`–`0x107F` (`sys/dev/virtio/pci/virtio_pci_var.h:43-44`, `virtio_pci_modern.c:259-267`),
-  czyli ID virtio 0–63. ID opgpu musi mieścić się w tym zakresie.
-- **Po stronie QEMU nic nie wymusza forka**, poza łatką z sekcji 1. `vhost-user-test-device-pci`
-  przyjmuje dowolne `virtio-id`, `num_vqs` i `config_size`. Ma też BAR 4 na pamięć współdzieloną
-  (`VIRTIO_DEVICE_PCI_SHMEM_BAR 4` w `hw/virtio/vhost-user-test-device-pci.c`), czego nie testowałem.
-- Uwaga (READ): nazwa „test-device” sugeruje urządzenie testowe. W v11.1.2 jest budowane domyślnie
-  (`default y`), ale upstream może je kiedyś zmienić. To ryzyko dla ADR-003.
+  that is virtio IDs 0–63. The opgpu ID must fall within this range.
+- **Nothing on the QEMU side forces a fork**, apart from the patch from section 1. `vhost-user-test-device-pci`
+  accepts any `virtio-id`, `num_vqs` and `config_size`. It also has BAR 4 for shared memory
+  (`VIRTIO_DEVICE_PCI_SHMEM_BAR 4` in `hw/virtio/vhost-user-test-device-pci.c`), which I did not test.
+- Note (READ): the name "test-device" suggests a test device. In v11.1.2 it is built by default
+  (`default y`), but upstream may change this some day. This is a risk for ADR-003.
 
-## Kroki na Legionie
+## Steps on the Legion
 
-Na Linuksie QEMU z dystrybucji ma vhost-user i memfd, a kick idzie przez eventfd, więc łatka nie jest
-potrzebna (ASSUMED, nie sprawdzałem).
+On Linux the distribution QEMU has vhost-user and memfd, and the kick goes through eventfd, so the patch
+is not needed (ASSUMED, not checked).
 
-1. `qemu-system-x86_64 -device help | grep vhost-user` (oczekiwane: `vhost-user-test-device-pci`,
+1. `qemu-system-x86_64 -device help | grep vhost-user` (expected: `vhost-user-test-device-pci`,
    `vhost-user-blk-pci`).
-2. Zbudować backend: `cd graphics/transport/vhost && cargo build --release`.
-3. Uruchomić `tests/vhost/run_s09.py` ze stockowym QEMU i ścieżką do backendu. Zamienić w skrypcie
-   `memory-backend-shm` na `memory-backend-memfd,share=on`, jeśli shm nie działa.
-4. Porównać opóźnienie i przepustowość z KVM (`-accel kvm`) i z TCG.
+2. Build the backend: `cd graphics/transport/vhost && cargo build --release`.
+3. Run `tests/vhost/run_s09.py` with the stock QEMU and the path to the backend. In the script, change
+   `memory-backend-shm` to `memory-backend-memfd,share=on` if shm does not work.
+4. Compare latency and throughput with KVM (`-accel kvm`) and with TCG.
 
-## Pliki
+## Files
 
 - `graphics/transport/vhost/`: backend `opgpu-vhost`.
-- `tests/vhost/run_s09.py`: scenariusz end to end.
-- `tools/qemu/run.sh`: zmienna `QEMU`, `bootindex=0` dla dysku root.
-- `tools/qemu/patches/vhost-user-kick-pipe.patch`: łatka QEMU.
-- Logi: `~/src/orbkit-dev/obj/s09/` (console.log, backend.log), `~/src/orbkit-dev/logs/s09-*`.
+- `tests/vhost/run_s09.py`: end-to-end scenario.
+- `tools/qemu/run.sh`: variable `QEMU`, `bootindex=0` for the root disk.
+- `tools/qemu/patches/vhost-user-kick-pipe.patch`: QEMU patch.
+- Logs: `~/src/orbkit-dev/obj/s09/` (console.log, backend.log), `~/src/orbkit-dev/logs/s09-*`.

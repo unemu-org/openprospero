@@ -1,371 +1,367 @@
-# M1: testy układu struktur kernela (`op-5xv.3`) — projekt
+# M1: kernel structure layout tests (`op-5xv.3`) — design
 
-Stan: **zaakceptowany i zaimplementowany** (decyzje i wyniki w punkcie 6).
-Oznaczenia: **MEASURED** (zmierzone), **READ** (przeczytane w źródle), **ASSUMED** (założone).
-Dane: orbdata `f35563c` (blokada `contracts/orbdata.lock`), FreeBSD `03d26200a599` (`tools/pins`),
-OpenProspero `main` przy `56e81fd`. Skrypty odczytu orbdata (tylko `git show` przy blokadzie) są w
-katalogu tymczasowym, nie w repozytorium.
+Status: **accepted and implemented** (decisions and results in point 6).
+Markers: **MEASURED** (measured), **READ** (read in the source), **ASSUMED** (assumed).
+Data: orbdata `f35563c` (lock `contracts/orbdata.lock`), FreeBSD `03d26200a599` (`tools/pins`),
+OpenProspero `main` at `56e81fd`. The orbdata reading scripts (only `git show` at the lock) are in a
+temporary directory, not in the repository.
 
-## 0. Gdzie są źródła, które wskazuje bead (MEASURED)
+## 0. Where the sources are that the bead points to (MEASURED)
 
-- **`orbis_abi.h` nie jest w orbabi, tylko w orbsdk:** `~/src/orbis-ports/orbsdk/abi/orbis_abi.h`.
-  Ostatnio zmieniony w commicie `802706e403e1` (2026-09-23); HEAD orbsdk to `aab618d`.
-  - To nagłówek pisany ręcznie, dla userspace: `#error`, jeśli nie ma `__ORBIS__`/`__PS4__`. Nie da
-    się go dołączyć do builda kernela.
-  - Stałe są oznaczone źródłem: `[KERNEL]` (zmierzone na konsoli przez odczyt bufora wypełnionego
-    wzorem), `[SONY]`, `[LIBC]` i `[HEADER]`.
-  - Dotyczy nas sekcja „[KERNEL] structs libkernel writes” (zmierzone 2026-09-21): `kevent` 32 B i
-    jego pola, `timespec` 16, `timeval` 16, `sigaction` 32, `sigset` 16, `rusage` 144, `pollfd`,
-    `iovec`, `stack_t`. Do tego sekcje `struct stat` (offsety zmierzone na konsoli) i `struct dirent`.
-  - Uwaga z samego nagłówka: `dirent` to kształt nagłówka sysroota, „the kernel side is
-    unmeasured”. To nie jest pomiar kernela.
-- **orbabi** (`~/src/orbkit-dev/orbabi`) jest generowane z orbdata `a3975d9` przez orbatlas
+- **`orbis_abi.h` is not in orbabi, but in orbsdk:** `~/src/orbis-ports/orbsdk/abi/orbis_abi.h`.
+  Last changed in commit `802706e403e1` (2026-09-23); orbsdk HEAD is `aab618d`.
+  - It is a hand-written header, for userspace: `#error` if `__ORBIS__`/`__PS4__` is missing. It cannot
+    be included in a kernel build.
+  - Constants are marked with their source: `[KERNEL]` (measured on the console by reading a buffer filled
+    with a pattern), `[SONY]`, `[LIBC]` and `[HEADER]`.
+  - Relevant to us is the section "[KERNEL] structs libkernel writes" (measured 2026-09-21): `kevent` 32 B and
+    its fields, `timespec` 16, `timeval` 16, `sigaction` 32, `sigset` 16, `rusage` 144, `pollfd`,
+    `iovec`, `stack_t`. In addition, sections of `struct stat` (offsets measured on the console) and `struct dirent`.
+  - A note from the header itself: `dirent` is the shape of the sysroot header, "the kernel side is
+    unmeasured". This is not a kernel measurement.
+- **orbabi** (`~/src/orbkit-dev/orbabi`) is generated from orbdata `a3975d9` by orbatlas
   `3f7bd7f` (`orbabi.toml`).
-  - Commit `a3975d9` nie leży na linii naszej blokady `f35563c`: gałęzie się rozeszły, 20 i 27
-    commitów od wspólnego przodka.
-  - `include/orbis/libkernel.h` deklaruje tylko prototypy; `struct stat` jest tam deklaracją
-    wyprzedzającą bez układu. **orbabi nie daje dziś żadnego układu struktury kernela**, więc go
-    nie pinujemy.
-- **orbdata `structures.json` libkernel przy blokadzie:** 524 rekordy argumentów. Rekordy funkcji,
-  które przekazują wskaźnik prosto do syscalla (`stat`, `fstat`, `sceKernelStat`, `kevent`,
-  `sceKernelWaitEqueue` arg1, `clock_gettime`, `getdents`, `sysctl` arg2, `sigaction`…), nie mają
-  zakresu ani dostępów: libkernel sam nie dotyka bufora, więc nie ma czego mierzyć. Przydatne
-  rekordy są w tabeli w punkcie 1.
+  - Commit `a3975d9` is not on our lock line `f35563c`: the branches diverged, 20 and 27
+    commits from the common ancestor.
+  - `include/orbis/libkernel.h` declares only prototypes; `struct stat` there is a forward declaration
+    without a layout. **orbabi gives no kernel structure layout today, so we do not pin it.**
+- **orbdata `structures.json` for libkernel at the lock:** 524 argument records. Records of functions that pass
+  a pointer straight to a syscall (`stat`, `fstat`, `sceKernelStat`, `kevent`,
+  `sceKernelWaitEqueue` arg1, `clock_gettime`, `getdents`, `sysctl` arg2, `sigaction`…) have no range or accesses:
+  libkernel does not touch the buffer itself, so there is nothing to measure. The useful
+  records are in the table in point 1.
 
-## 1. Struktury, które personality kopiuje z procesu Sony albo do niego
+## 1. Structures that the personality copies from or to the Sony process
 
-### Dziś (MEASURED: grep `copyin|copyout|SYSCTL_IN` w `kernel/sys/compat/{orbis,sce}`)
+### Today (MEASURED: grep `copyin|copyout|SYSCTL_IN` in `kernel/sys/compat/{orbis,sce}`)
 
-| Struktura | Definicja | Kopiowanie | Źródła prawdy (punkt 2) |
+| Structure | Definition | Copying | Sources of truth (point 2) |
 |---|---|---|---|
-| `sce_module_info_ex` (0x1a8) z `sce_module_segment` (16 B) | `sce/sce_dynlib.h:65`, `:71` | `sce_dynlib_sys.c:346` (copyin pola `size`), `:377` (copyout całości) | orbdata `f7KBOafysXo:arg2` (dolne ograniczenie 0x1a8); `read:libkernel.sprx@11.00#0x1eb0` (pola) |
-| `sce_kevent` (32 B, `kevent` FreeBSD 11) | `sce/sce_event.c:64`, ręczny assert rozmiaru `:73` | `sce_event.c:265` (copyin listy zmian), `:296` (copyout zdarzeń) | orbsdk `ORBIS_ABI_KEVENT_*` (konsola); orbdata akcesory `sceKernelGetEvent*` arg0; FreeBSD `struct freebsd11_kevent` (`sys/sys/event.h:96`) |
-| `struct bintime` (16 B), dane filtra HR timer | FreeBSD `sys/sys/time.h:53` | `sce_event.c:237` | orbdata `sceKernelAddHRTimerEvent` `R74tt43xP6k:arg2` (zakres 16, odczyty 0/8 i 8/8) |
-| `struct timespec` (16 B), timeout 363 | FreeBSD | `sce_event.c:318` | orbsdk `ORBIS_ABI_TIMESPEC_SIZE`; orbdata `sceKernelNanosleep` `QvsZxomvUHs:arg1` (zapis 0/16), `pthread_cond_timedwait` `27bAgiJmOh0:arg2` (odczyty 0/8, 8/8) |
-| tablica `u_long` `AT_PAGESIZES` | — | `orbis/orbis_sysvec.c:119` | FreeBSD (natywny zapis auxv), `read:` S05/S07 |
+| `sce_module_info_ex` (0x1a8) with `sce_module_segment` (16 B) | `sce/sce_dynlib.h:65`, `:71` | `sce_dynlib_sys.c:346` (copyin of the `size` field), `:377` (copyout of the whole) | orbdata `f7KBOafysXo:arg2` (lower bound 0x1a8); `read:libkernel.sprx@11.00#0x1eb0` (fields) |
+| `sce_kevent` (32 B, FreeBSD 11 `kevent`) | `sce/sce_event.c:64`, manual size assert `:73` | `sce_event.c:265` (copyin of the change list), `:296` (copyout of events) | orbsdk `ORBIS_ABI_KEVENT_*` (console); orbdata accessors `sceKernelGetEvent*` arg0; FreeBSD `struct freebsd11_kevent` (`sys/sys/event.h:96`) |
+| `struct bintime` (16 B), HR timer filter data | FreeBSD `sys/sys/time.h:53` | `sce_event.c:237` | orbdata `sceKernelAddHRTimerEvent` `R74tt43xP6k:arg2` (range 16, reads 0/8 and 8/8) |
+| `struct timespec` (16 B), timeout 363 | FreeBSD | `sce_event.c:318` | orbsdk `ORBIS_ABI_TIMESPEC_SIZE`; orbdata `sceKernelNanosleep` `QvsZxomvUHs:arg1` (write 0/16), `pthread_cond_timedwait` `27bAgiJmOh0:arg2` (reads 0/8, 8/8) |
+| `u_long` array `AT_PAGESIZES` | — | `orbis/orbis_sysvec.c:119` | FreeBSD (native auxv write), `read:` S05/S07 |
 
-Skalary bez struktury (rozmiar wynika z prototypu w `syscalls.toml`, nie z `types.toml`):
-- 591 adres u64 (`sce_dynlib_sys.c:288`);
-- 592/659 tablica `int` uchwytów i licznik `size_t` (`:311`, `:318`);
-- 594 uchwyt `int` (`:235`);
-- 649 wartość 8 B (`:410`);
-- 598 dwa u64 (`:434`, `:436`);
-- 202 nazwa `int[2]`, `size_t`, `int` (`sce_vm.c:172–188`);
-- napisy `copyinstr` (`sce_dynlib_sys.c:207`, `:277`, `sce_mdbg.c:71`).
+Scalars without a structure (the size follows from the prototype in `syscalls.toml`, not from `types.toml`):
+- 591 address u64 (`sce_dynlib_sys.c:288`);
+- 592/659 array of `int` handles and a `size_t` counter (`:311`, `:318`);
+- 594 `int` handle (`:235`);
+- 649 8 B value (`:410`);
+- 598 two u64 (`:434`, `:436`);
+- 202 name `int[2]`, `size_t`, `int` (`sce_vm.c:172–188`);
+- `copyinstr` strings (`sce_dynlib_sys.c:207`, `:277`, `sce_mdbg.c:71`).
 
-Licznik w 592 ma 8 B (`size_t`) według odczytu S04; przy tej strukturze to READ, nie fakt orbdata.
+The counter in 592 is 8 B (`size_t`) according to the S04 reading; for this structure that is READ, not an orbdata fact.
 
-Poza zakresem:
-- **`sce_event_post_req`** (`sce_event.c:330`): to nasz własny sysctl testowy, a nie ABI Sony.
-- **Struktury pliku ELF** (`Elf64_Dyn`, `Elf64_Sym`, `Elf64_Rela`): `sce_dynlib.c:306–311` sprawdza
-  je w czasie ładowania wobec `DT_SCE_SYMENT`/`DT_SCE_RELAENT`. To format pliku, a nie układ
-  przekazywany przez syscall.
+Out of scope:
+- **`sce_event_post_req`** (`sce_event.c:330`): our own test sysctl, not Sony ABI.
+- **ELF file structures** (`Elf64_Dyn`, `Elf64_Sym`, `Elf64_Rela`): `sce_dynlib.c:306–311` checks
+  them at load time against `DT_SCE_SYMENT`/`DT_SCE_RELAENT`. This is the file format, not a layout passed through a syscall.
 
-### Następne w M1 i tuż za nim (READ: bead-y i `docs/research/s06-syscalls-orbis.md`)
+### Next in M1 and just after it (READ: beads and `docs/research/s06-syscalls-orbis.md`)
 
-| Struktura | Kiedy | Źródła prawdy |
+| Structure | When | Sources of truth |
 |---|---|---|
-| `struct timespec` dla 232/234 (`clock_gettime`/`clock_getres`, adaptery) | `op-5xv.7` (M1) | jak wyżej |
-| `struct sigevent` dla 235 `ktimer_create` (adapter) | `op-5xv.7` (M1) | FreeBSD `sys/sys/signal.h:173`. Brak faktu orbdata i stałej orbsdk. Że układ Sony = FreeBSD, to ASSUMED; wymaga eksperymentu |
-| `freebsd11_stat` (188, 189, 190, 493) | pierwszy żywy rekord `COMPAT11` (S06: M3) | orbsdk `ORBIS_ABI_STAT_*` (konsola); FreeBSD `sys/sys/stat.h:122` |
-| `freebsd11_dirent` (196, 272) | jw. | FreeBSD `sys/sys/dirent.h:80`; orbsdk `ORBIS_ABI_DIRENT_*` to tylko kształt nagłówka, niezmierzony po stronie kernela |
-| `freebsd11_statfs` (395–397) | jw. | tylko FreeBSD `sys/sys/mount.h:116` |
-| informacje o aplikacji 0x48 B (sysctl `{CTL_KERN, KERN_PROC, 35, pid}`) | adapter 202 (S05) | tylko `read:` (S05); bez faktu orbdata |
+| `struct timespec` for 232/234 (`clock_gettime`/`clock_getres`, adapters) | `op-5xv.7` (M1) | as above |
+| `struct sigevent` for 235 `ktimer_create` (adapter) | `op-5xv.7` (M1) | FreeBSD `sys/sys/signal.h:173`. No orbdata fact and no orbsdk constant. That the Sony layout equals FreeBSD is ASSUMED; it needs an experiment |
+| `freebsd11_stat` (188, 189, 190, 493) | first live record of `COMPAT11` (S06: M3) | orbsdk `ORBIS_ABI_STAT_*` (console); FreeBSD `sys/sys/stat.h:122` |
+| `freebsd11_dirent` (196, 272) | as above | FreeBSD `sys/sys/dirent.h:80`; orbsdk `ORBIS_ABI_DIRENT_*` is only the header shape, unmeasured on the kernel side |
+| `freebsd11_statfs` (395–397) | as above | only FreeBSD `sys/sys/mount.h:116` |
+| application info 0x48 B (sysctl `{CTL_KERN, KERN_PROC, 35, pid}`) | adapter 202 (S05) | only `read:` (S05); no orbdata fact |
 
-## 2. Źródło prawdy dla każdej struktury i jak się do niego odwołać
+## 2. Source of truth for each structure and how to refer to it
 
-Rodzaje źródeł, od najsilniejszego:
+Kinds of sources, from the strongest:
 
-1. **Pomiar na konsoli w orbsdk** (`[KERNEL]` w `orbis_abi.h`): offsety i rozmiary odczytane z
-   bufora, który zapisał kernel albo libkernel. Dziś dotyczy `kevent`, `timespec` i `stat`.
-2. **orbdata `structures.json`.** Dziś fakt ma tylko formę dolnego ograniczenia: zakres dostępów
-   mieści się w `size`.
-   - Rekordy akcesorów zdarzenia dają więcej: każdy czyta dokładnie jedno pole (MEASURED, wszystkie
-     `evidence: observed`, `libkernel_sys` równe):
+1. **Measurement on the console in orbsdk** (`[KERNEL]` in `orbis_abi.h`): offsets and sizes read from
+   a buffer that the kernel or libkernel wrote. Today this applies to `kevent`, `timespec` and `stat`.
+2. **orbdata `structures.json`.** Today the fact has only the form of a lower bound: the range of
+   accesses fits in `size`.
+   - Accessor records of events give more: each reads exactly one field (MEASURED, all
+     `evidence: observed`, `libkernel_sys` equal):
      - `sceKernelGetEventId` `mJ7aghmgvfc:arg0` (0/8);
      - `…Filter` `23CPPI1tyBY:arg0` (8/2);
      - `…Fflags` `Q0qr9AyqJSk:arg0` (0xc/4);
      - `…Error` `Uu-iDFC9aUc:arg0` (0xc/4);
      - `…Data` `kwGyyjohI50:arg0` (0x10/8);
      - `…UserData` `vz+pg2zdopI:arg0` (0x18/8).
-   - Dostęp pod offsetem jest MEASURED. To, że jest to pole `data`, wynika z nazwy funkcji
-     (`names`, napisane przez człowieka), czyli READ.
-   - `flags` (10/2) nie ma akcesora.
-3. **Własny typ FreeBSD** (`freebsd11_*`, `bintime`, `timespec`, `sigevent`): mówi, co kernel
-   skopiuje, a nie, czego oczekuje Sony. Assert na nim pilnuje, żeby podniesienie pinu FreeBSD nie
-   zmieniło układu po cichu.
-4. **`read:`** (S04, S05): odczyt kodu libkernel własnymi słowami z adresem. Wymaga potwierdzenia
-   eksperymentem.
+   - The access at an offset is MEASURED. That it is the `data` field follows from the function name
+     (`names`, written by a person), so it is READ.
+   - `flags` (10/2) has no accessor.
+3. **Own FreeBSD type** (`freebsd11_*`, `bintime`, `timespec`, `sigevent`): says what the kernel
+   copies, not what Sony expects. An assert on it makes sure that raising the FreeBSD pin does not change the
+   layout silently.
+4. **`read:`** (S04, S05): reading of libkernel code in our own words, with an address. It needs confirmation
+   by an experiment.
 
-**Jak odwołać się do orbsdk bez przepisywania (rozdział 11):** proponuję nową formę faktu dla pola
-albo rozmiaru:
+**How to refer to orbsdk without retyping (chapter 11):** I propose a new form of fact for a field
+or size:
 
 ```toml
 fact = "orbsdk@802706e403e1:abi/orbis_abi.h#ORBIS_ABI_KEVENT_FILTER"
 ```
 
-- **Blokada:** commit orbsdk w `contracts/orbsdk.lock` (pełne 40 cyfr, jak `orbdata.lock`).
-- **Odczyt:** `check` czyta plik przez `GitReader` przy tym commicie (nigdy z kopii roboczej).
-  Znajduje stałą wyliczenia `NAME = <stała C>` poza komentarzami (czytnik `tools/contracts/source.py`
-  z `op-5xv.2`) i porównuje ją z offsetem albo rozmiarem w `types.toml`. Brak stałej albo inna
-  wartość to nazwany błąd.
-- **Tylko pomiar:** przyjmujemy wyłącznie stałe z sekcji oznaczonej `[KERNEL]`. Stałe `dirent`
-  stoją w sekcji `[KERNEL]`, ale sam nagłówek mówi, że to kształt nagłówka. Dlatego dla `dirent`
-  stała orbsdk nie jest faktem, tylko odnośnikiem w komentarzu.
-- **Do decyzji (D1):**
-  - (a) ta forma faktu i blokada orbsdk;
-  - (b) bez blokady, stałe orbsdk tylko w komentarzach (słabiej: nic nie sprawdza dryfu);
-  - (c) najpierw przenieść pomiary orbsdk do orbdata jako nowy rodzaj dowodu po stronie OrbAtlas.
-    Długoterminowo poprawne, ale to decyzja OrbAtlas i poza tym zadaniem.
-  - Rozdział 11 wymienia dziś jako źródło orbabi, nie orbsdk, a rozdział 03 mówi, że „pierwszy
-    zestaw pochodzi z asercji orbsdk”. Wybór (a) wymaga dopisku w rozdziale 11 (Twoim).
-- **Fakt pola z orbdata (D2):** `fact` przy polu w postaci
+- **Lock:** the orbsdk commit in `contracts/orbsdk.lock` (full 40 digits, like `orbdata.lock`).
+- **Reading:** `check` reads the file through `GitReader` at this commit (never from the working copy).
+  It finds the enum constant `NAME = <C constant>` outside comments (the reader `tools/contracts/source.py`
+  from `op-5xv.2`) and compares it with the offset or size in `types.toml`. A missing constant or
+  a different value is a named error.
+- **Measurement only:** we accept only constants from the section marked `[KERNEL]`. The `dirent` constants
+  stand in the `[KERNEL]` section, but the header itself says it is the header shape. Therefore for `dirent`
+  the orbsdk constant is not a fact, only a reference in a comment.
+- **To decide (D1):**
+  - (a) this form of fact and the orbsdk lock;
+  - (b) no lock, orbsdk constants only in comments (weaker: nothing checks drift);
+  - (c) first move the orbsdk measurements into orbdata as a new kind of evidence on the OrbAtlas side.
+    Correct in the long run, but it is an OrbAtlas decision and outside this task.
+  - Chapter 11 today names orbabi as the source, not orbsdk, and chapter 03 says that "the first
+    set comes from orbsdk assertions". Choice (a) requires a note in chapter 11 (yours).
+- **Fact of a field from orbdata (D2):** `fact` on a field in the form
   `orbdata@…/structures.json#structures.libkernel:<NID>:arg<N>`.
-  - `check` żąda, żeby rekord miał dostęp dokładnie pod offsetem pola o szerokości równej
-    rozmiarowi pola. Do tego obowiązują reguły dzisiejszego faktu struktury: zgodne `from` i zakres
-    nie większy niż `size`.
-  - To nie łamie zasady z rozdziału 11 („fakt o strukturze to dolne ograniczenie, nie offsety”):
-    fakt dowodzi dostępu pod offsetem, a przypisanie go do pola opiera się na nazwie akcesora.
-  - Raport liczy takie pola osobno jako „dostęp akcesora”.
-  - Do decyzji: przyjąć tę formę albo zostawić akcesory jako komentarz.
+  - `check` requires the record to have an access exactly at the field's offset with a width equal to the
+    field's size. The rules of today's structure fact also apply: matching `from` and a range
+    no larger than `size`.
+  - This does not break the rule from chapter 11 ("a structure fact is a lower bound, not offsets"):
+    the fact proves an access at an offset, and assigning it to the field rests on the accessor name.
+  - The report counts such fields separately as "accessor access".
+  - To decide: adopt this form or leave the accessors as a comment.
 
-Proponowane rekordy (wszystkie wartości z tabeli w punkcie 1):
+Proposed records (all values from the table in point 1):
 
-| Struktura | `size`/`align` | Pola z faktem |
+| Structure | `size`/`align` | Fields with a fact |
 |---|---|---|
-| `sce_module_info_ex` | 0x1a8 / 8, jak dziś | 5 pól z `read:`. Po eksperymencie (punkt 3) rozmiar z wyniku konsoli; fakt dalej `read:` + orbdata, z opisem wyniku w notatce |
-| `sce_module_segment` | 16 / 8 | `addr`, `size`, `prot` z `read:` (S04) |
-| `sce_kevent` | 32 / 8 | wszystkie 6 pól: orbsdk dla 6, akcesor orbdata dla 5 (bez `flags`) |
-| `freebsd11_kevent` | 32 | te same fakty co `sce_kevent`: assert, że FreeBSD pod pinem ma ten sam układ |
+| `sce_module_info_ex` | 0x1a8 / 8, as today | 5 fields from `read:`. After the experiment (point 3) the size from the console result; the fact stays `read:` + orbdata, with the description of the result in a note |
+| `sce_module_segment` | 16 / 8 | `addr`, `size`, `prot` from `read:` (S04) |
+| `sce_kevent` | 32 / 8 | all 6 fields: orbsdk for 6, orbdata accessor for 5 (without `flags`) |
+| `freebsd11_kevent` | 32 | the same facts as `sce_kevent`: assert that FreeBSD at the pin has the same layout |
 | `bintime` | 16 | `sec` 0/8, `frac` 8/8: orbdata `R74tt43xP6k:arg2` |
-| `timespec` | 16 | `tv_sec` 0/8, `tv_nsec` 8/8: orbsdk (rozmiar), orbdata `27bAgiJmOh0:arg2` (dostępy) |
-| `freebsd11_stat` | wpis, gdy pierwszy rekord `COMPAT11` stanie się żywy | 12 pól z orbsdk `ORBIS_ABI_STAT_*` |
-| `sigevent` | wpis z `op-5xv.7` | tylko FreeBSD i `read:`; bez faktu orbdata dodamy go dopiero z eksperymentem |
+| `timespec` | 16 | `tv_sec` 0/8, `tv_nsec` 8/8: orbsdk (size), orbdata `27bAgiJmOh0:arg2` (accesses) |
+| `freebsd11_stat` | entry when the first `COMPAT11` record becomes live | 12 fields from orbsdk `ORBIS_ABI_STAT_*` |
+| `sigevent` | entry from `op-5xv.7` | only FreeBSD and `read:`; we add an orbdata fact only with the experiment |
 
-`freebsd11_dirent` i `freebsd11_statfs` czekają na żywe rekordy w M3; nie dodajemy ich teraz.
+`freebsd11_dirent` and `freebsd11_statfs` wait for live records in M3; we do not add them now.
 
-## 3. Co jest generowane i jakie testy gdzie biegną
+## 3. What is generated and which tests run where
 
-### Generowane (`tools/contracts`)
+### Generated (`tools/contracts`)
 
-- **`types.toml` dostaje pole `defined_by`:**
-  - `personality` (domyślne, jak dziś): definicję C pisze człowiek w `header`, a generator pisze
-    `<header>_layout.h`, który nagłówek dołącza na końcu;
-  - `freebsd`: typ FreeBSD. Asercje idą do jednego wygenerowanego pliku
-    `kernel/sys/compat/orbis/orbis_freebsd_layout.h`, który dołącza `orbis_sysvec.c`. Plik definiuje
-    potrzebne `_WANT_FREEBSD11_KEVENT` przed `sys/event.h` (READ: `freebsd11_kevent` jest tylko pod
-    tym makrem; `freebsd11_stat` i `freebsd11_dirent` są też pod `_KERNEL`).
-- **Pole `fact` przy `[[struct.field]]`** jest opcjonalne. Pole bez faktu dziedziczy fakt struktury
-  (dziś: `read:`).
-- **Komunikat każdej asercji wskazuje fakt,** np.
+- **`types.toml` gets a field `defined_by`:**
+  - `personality` (default, as today): a person writes the C definition in `header`, and the generator writes
+    `<header>_layout.h`, which the header includes at the end;
+  - `freebsd`: a FreeBSD type. The assertions go to one generated file
+    `kernel/sys/compat/orbis/orbis_freebsd_layout.h`, which `orbis_sysvec.c` includes. The file defines the
+    needed `_WANT_FREEBSD11_KEVENT` before `sys/event.h` (READ: `freebsd11_kevent` is only under
+    this macro; `freebsd11_stat` and `freebsd11_dirent` are also under `_KERNEL`).
+- **The `fact` field on `[[struct.field]]`** is optional. A field without a fact inherits the structure's fact
+  (today: `read:`).
+- **The message of each assertion names the fact,** e.g.
   `"sce_kevent.filter: offset 0x8 (orbsdk@802706e403e1:abi/orbis_abi.h#ORBIS_ABI_KEVENT_FILTER)"`.
-  Błąd kompilacji od razu mówi, który pomiar się nie zgadza.
-- **`sce_kevent` przenosi się z `sce_event.c` do `sce_event.h`** (`types.toml` wymaga nagłówka).
-  Ręczny assert `sce_event.c:73` znika, bo zastępuje go wygenerowany. Zmiana w `sce_event.c` jest
-  mechaniczna.
-- **Nowe sprawdzenia w `check`:**
-  - fakt orbsdk (punkt 2);
-  - fakt pola z orbdata;
-  - nazwa i nagłówek typu FreeBSD istnieją pod pinem;
-  - plik `orbis_freebsd_layout.h` jest dołączany przez kod personality i jest w `SRCS` modułu
-    (ten sam czytnik co dla `MODULE_DEPEND`).
+  A compile error says at once which measurement does not match.
+- **`sce_kevent` moves from `sce_event.c` to `sce_event.h`** (`types.toml` requires the header).
+  The manual assert `sce_event.c:73` disappears, because the generated one replaces it. The change in `sce_event.c`
+  is mechanical.
+- **New checks in `check`:**
+  - orbsdk fact (point 2);
+  - orbdata fact of a field;
+  - the name and header of the FreeBSD type exist at the pin;
+  - the file `orbis_freebsd_layout.h` is included by the personality code and is in the module's `SRCS`
+    (the same reader as for `MODULE_DEPEND`).
 
-### Testy
+### Tests
 
-- **Asercje w czasie kompilacji (kernel, krok `build` w `tools/check.sh`).** Sprawdzają, że
-  definicje C mają układ z kontraktu. Nie sprawdzają, że kernel kopiuje tyle bajtów, ile trzeba.
-- **Test w gościu (warto, mały koszt):** dwa sprawdzenia w istniejących obrazach, z kotwicami
-  rekordów 363 i 608, wypełniane wzorem jak eksperyment konsolowy, żeby teksty dało się porównać:
-  - `events.c`: wait na dwa zdarzenia do bufora 160 B wypełnionego wzorem. Drugie zdarzenie musi
-    być pod offsetem 32, a bajty od 64 nietknięte (ten sam pomiar co orbsdk `s.kevent`);
-  - `dynlib/main.c`: 608 do bufora 0x200 wypełnionego wzorem z `size` = 0x1a8 zapisuje do 0x1a8 i
-    nie dalej.
-  - Te sprawdzenia łapią błąd, którego asercje nie widzą: zły rozmiar w `copyout`.
-- **Eksperyment konsolowy 608:** `tests/experiments/m1_info_ex_size.c` (szkic w tym commicie,
-  oczekiwany wynik pusty, nieuruchomiony).
-  - Pierwszy uchwyt z 592; dla `size` 0x1a8, 0x1b0, 0x1a0, 0x160, 0x130 i 0: bufor 0x200 z 0xA5,
+- **Compile-time assertions (kernel, `build` step in `tools/check.sh`).** They check that the C definitions
+  have the layout from the contract. They do not check that the kernel copies as many bytes as needed.
+- **Test in the guest (worth it, small cost):** two checks in existing images, with anchors of
+  records 363 and 608, filled with a pattern like the console experiment, so that the texts can be compared:
+  - `events.c`: wait for two events into a 160 B buffer filled with a pattern. The second event must be at
+    offset 32, and the bytes from 64 untouched (the same measurement as orbsdk `s.kevent`);
+  - `dynlib/main.c`: 608 into a 0x200 buffer filled with a pattern with `size` = 0x1a8 writes up to 0x1a8 and
+    not further.
+  - These checks catch a bug that the assertions cannot see: a wrong size in `copyout`.
+- **Console experiment 608:** `tests/experiments/m1_info_ex_size.c` (sketch in this commit, expected result
+  empty, not run).
+  - First handle from 592; for `size` 0x1a8, 0x1b0, 0x1a0, 0x160, 0x130 and 0: buffer 0x200 with 0xA5,
     608(h, 1, buf).
-  - Zapisuje rc, carry, `size` po wywołaniu, do którego bajtu wywołanie pisało i czy 0x1a8–0x1af
-    zostały nietknięte.
-  - Odpowiada na pytanie z `op-5xv.1`: czy cała struktura ma 0x1a8 i czy kernel PS4 odrzuca inny
-    `size` (nasz kernel daje `EINVAL`, `sce_dynlib_sys.c:349`).
-  - Uruchomienie z właścicielem przez `ps4-abi-console-run`, później. Wynik trafi do `.expected`, a
-    test w gościu porówna się z nim.
-- **ATF (`op-5xv.5`):** testy w gościu przejdą tam razem z resztą.
+  - It writes rc, carry, `size` after the call, up to which byte the call wrote, and whether 0x1a8–0x1af
+    were left untouched.
+  - It answers the question from `op-5xv.1`: whether the whole structure is 0x1a8 and whether the PS4 kernel rejects another
+    `size` (our kernel gives `EINVAL`, `sce_dynlib_sys.c:349`).
+  - Run with the owner through `ps4-abi-console-run`, later. The result goes to `.expected`, and the test in the guest
+    compares itself with it.
+- **ATF (`op-5xv.5`):** the tests in the guest will run there together with the rest.
 
-## 4. Koszt i ryzyko
+## 4. Cost and risk
 
-- **Co dziś psuje build:** tylko asercje `sce_module_info_ex` (5 pól, rozmiar, wyrównanie) i ręczny
-  assert rozmiaru `sce_kevent`.
-  - Zła liczba w `types.toml` albo zła definicja C kończy build kernela błędem
-    `_Static_assert` w `sce_dynlib.h`.
-  - Komunikat podaje dziś strukturę i pole, a po zmianie także fakt.
-- **Po zmianie:**
-  - Każda rozbieżność między kontraktem a definicją C (nasza albo FreeBSD pod pinem) to błąd
-    kompilacji `orbis.ko` z faktem w komunikacie.
-  - Rozbieżność między kontraktem a źródłem (orbsdk, orbdata) to błąd kroku `contracts`, zanim
-    ruszy build.
-  - Podniesienie pinu FreeBSD, które zmienia `freebsd11_*`, `bintime` albo `timespec`, zatrzyma
-    build.
-- **Czego asercje nie złapią:**
-  - Kontrakt i definicja C mogą być błędne zgodnie, bo oba pochodzą z tego samego `read:`. Łapie to
-    tylko konsola (eksperyment) albo test w gościu porównany z wynikiem konsoli.
-  - Dla `sce_module_info_ex` pięć offsetów pól stoi wyłącznie na `read:`.
-- **Koszt:**
-  - generator: pole `defined_by`, fakt pola i fakt orbsdk (około 150 linii z testami);
+- **What breaks the build today:** only the assertions of `sce_module_info_ex` (5 fields, size, alignment) and the manual
+  size assert of `sce_kevent`.
+  - A wrong number in `types.toml` or a wrong C definition ends the kernel build with an error
+    `_Static_assert` in `sce_dynlib.h`.
+  - The message today gives the structure and the field, and after the change also the fact.
+- **After the change:**
+  - Every mismatch between the contract and the C definition (ours or FreeBSD at the pin) is a compile error of
+    `orbis.ko` with the fact in the message.
+  - A mismatch between the contract and the source (orbsdk, orbdata) is an error of the `contracts` step, before
+    the build starts.
+  - Raising the FreeBSD pin that changes `freebsd11_*`, `bintime` or `timespec` will stop the build.
+- **What the assertions will not catch:**
+  - The contract and the C definition can both be wrong in the same way, because both come from the same `read:`. Only the
+    console (experiment) or a guest test compared with the console result catches this.
+  - For `sce_module_info_ex` five field offsets rest only on `read:`.
+- **Cost:**
+  - generator: field `defined_by`, field fact and orbsdk fact (about 150 lines with tests);
   - `contracts/orbsdk.lock`;
-  - przeniesienie `sce_kevent` do nagłówka;
-  - dwa sprawdzenia w gościu;
-  - zero kosztu w czasie działania.
-- **Ryzyko:**
-  - orbsdk zmieni nazwę stałej: `check` zgłosi nazwany błąd przy podniesieniu blokady orbsdk, a
-    nie po cichu;
-  - orbsdk to repozytorium SDK, nie zbiór danych: czy jego pomiary mają status faktu, rozstrzyga
+  - moving `sce_kevent` into the header;
+  - two checks in the guest;
+  - zero cost at run time.
+- **Risk:**
+  - orbsdk renames a constant: `check` reports a named error when the orbsdk lock is raised, and not silently;
+  - orbsdk is an SDK repository, not a data set: whether its measurements have the status of a fact is decided by
     D1.
 
-## 5. Decyzje do podjęcia
+## 5. Decisions to make
 
-- **D1:** forma faktu orbsdk z blokadą (`orbsdk@<commit>:abi/orbis_abi.h#<STAŁA>`,
-  `contracts/orbsdk.lock`), tylko komentarz, czy najpierw ingest do orbdata.
-- **D2:** fakt pola z rekordu akcesora orbdata (dostęp pod offsetem o szerokości pola).
-- **D3:** typy FreeBSD w `types.toml` z `defined_by = "freebsd"` i jednym wygenerowanym plikiem
-  asercji w `compat/orbis`; czy także `freebsd11_kevent` (krzyżowo z `sce_kevent`).
-- **D4:** dwa sprawdzenia w gościu (363 i 608) z kotwicami teraz, czy po wyniku konsoli.
-- **D5:** czy `sigevent` (235) czeka na eksperyment, czy wchodzi teraz jako typ FreeBSD z samym
+- **D1:** the orbsdk fact form with a lock (`orbsdk@<commit>:abi/orbis_abi.h#<CONSTANT>`,
+  `contracts/orbsdk.lock`), only a comment, or ingest into orbdata first.
+- **D2:** the fact of a field from an orbdata accessor record (an access at an offset of the field's width).
+- **D3:** FreeBSD types in `types.toml` with `defined_by = "freebsd"` and one generated assertion file
+  in `compat/orbis`; whether also `freebsd11_kevent` (cross-checked with `sce_kevent`).
+- **D4:** two checks in the guest (363 and 608) with anchors now, or after the console result.
+- **D5:** whether `sigevent` (235) waits for the experiment, or enters now as a FreeBSD type with only
   `read:`.
 
-## 6. Decyzje i implementacja (`op-5xv.3`)
+## 6. Decisions and implementation (`op-5xv.3`)
 
-### Decyzje
+### Decisions
 
-- **D1 (właściciel):** orbsdk jest drugim źródłem faktów. Forma
-  `orbsdk@<commit>:abi/orbis_abi.h#<STAŁA>`, commit w `contracts/orbsdk.lock`, odczyt przez git
-  przy blokadzie (`$ORBSDK`, domyślnie `~/src/orbis-ports/orbsdk`). Liczą się tylko stałe z sekcji
-  `[KERNEL]`; sekcja `struct dirent` jest odrzucona. Brak checkoutu kończy krok `contracts`
-  błędem.
-- **D2:** fakt pola z rekordu akcesora orbdata wymaga dostępu dokładnie pod offsetem pola o jego
-  szerokości. Raport liczy takie pola osobno („access-named”).
-- **D3:** `defined_by`, `orbis_freebsd_layout.h`, `fact` przy polu, fakt w każdym komunikacie
-  asercji, `sce_kevent` w `sce_event.h`, rekord krzyżowy `freebsd11_kevent`.
-- **D4:** oba sprawdzenia w gościu z kotwicami.
-- **D5:** `sigevent` bez rekordu; przyjdzie z `op-5xv.7`.
+- **D1 (owner):** orbsdk is the second source of facts. The form
+  `orbsdk@<commit>:abi/orbis_abi.h#<CONSTANT>`, commit in `contracts/orbsdk.lock`, reading through git
+  at the lock (`$ORBSDK`, default `~/src/orbis-ports/orbsdk`). Only constants from the
+  `[KERNEL]` section count; the `struct dirent` section is rejected. A missing checkout ends the `contracts` step
+  with an error.
+- **D2:** a fact of a field from an orbdata accessor record requires an access exactly at the field's offset with its width.
+  The report counts such fields separately ("access-named").
+- **D3:** `defined_by`, `orbis_freebsd_layout.h`, `fact` on a field, the fact in every assertion message,
+  `sce_kevent` in `sce_event.h`, the cross record `freebsd11_kevent`.
+- **D4:** both checks in the guest with anchors.
+- **D5:** `sigevent` without a record; it comes with `op-5xv.7`.
 
-### Co zrobiono
+### What was done
 
-- **Blokada orbsdk:** `contracts/orbsdk.lock` = `aab618d819231da9a916c70bcc7f1a5c5400db9f` (HEAD
-  orbsdk; `abi/orbis_abi.h` ostatnio zmieniony w `802706e4`).
-- **Czytnik:** `tools/contracts/source.py` `enum_constants` czyta wyliczenia poza komentarzami i
-  przypisuje każde do sekcji z nagłówka komentarza `/* ---- [TAG] tytuł`. Znaczniki sekcji są
-  parsowane, nazwy stałych nie są wpisane na sztywno. Odrzucona jest tylko sekcja o tytule
-  `struct dirent`, z powodem w kodzie (`facts.ORBSDK_REFUSED`).
-  - Stała poza `[KERNEL]`, której nie ma, podana dwa razy albo o wartości niebędącej jedną stałą
-    całkowitą C to nazwany błąd.
-- **Fakty:**
-  - fakt orbsdk na strukturze równa się `size`, na polu offsetowi;
-  - fakt orbdata na polu przechodzi reguły faktu struktury i ma dostęp `offset`/`width` równy
-    polu;
-  - fakt nie może zawierać cudzysłowu ani backslasha, bo trafia do napisu C.
-- **Rekordy `types.toml`** (6 struktur, 24 pola):
-  - `sce_module_info_ex` bez zmian liczb;
-  - nowy `sce_module_segment` (`read:`);
-  - `sce_kevent` (personality) i `freebsd11_kevent` (FreeBSD, `_WANT_FREEBSD11_KEVENT`), oba z
-    sześcioma polami: orbsdk dla wszystkich, akcesor orbdata dla pięciu;
-  - `bintime` i `timespec` (FreeBSD).
-  - Raport: pola z faktem orbsdk 12, access-named 14, bez zmierzonego offsetu (`read:` albo brak
-    faktu) 8.
-- **Generowane:**
-  - `sce_dynlib_layout.h` (teraz z faktami w komunikatach);
-  - nowy `sce_event_layout.h`;
-  - nowy `compat/orbis/orbis_freebsd_layout.h`.
-  - `check` sprawdza, że nagłówek FreeBSD pod pinem definiuje każdą strukturę oraz że jakiś plik
-    z `SRCS` modułu dołącza `orbis_freebsd_layout.h` jako pierwszy nagłówek
+- **orbsdk lock:** `contracts/orbsdk.lock` = `aab618d819231da9a916c70bcc7f1a5c5400db9f` (orbsdk HEAD;
+  `abi/orbis_abi.h` last changed in `802706e4`).
+- **Reader:** `tools/contracts/source.py` `enum_constants` reads enums outside comments and assigns each one to a
+  section from the header comment `/* ---- [TAG] title`. The section markers are
+  parsed; the constant names are not hard-coded. Only the section titled
+  `struct dirent` is rejected, with the reason in the code (`facts.ORBSDK_REFUSED`).
+  - A constant outside `[KERNEL]` that is missing, given twice, or with a value that is not a single
+    integer C constant is a named error.
+- **Facts:**
+  - the orbsdk fact on a structure equals `size`, on a field the offset;
+  - the orbdata fact on a field passes the rules of the structure fact and has an access `offset`/`width` equal to
+    the field;
+  - a fact may not contain a quote or a backslash, because it goes into a C string.
+- **Records of `types.toml`** (6 structures, 24 fields):
+  - `sce_module_info_ex` with no change to the numbers;
+  - new `sce_module_segment` (`read:`);
+  - `sce_kevent` (personality) and `freebsd11_kevent` (FreeBSD, `_WANT_FREEBSD11_KEVENT`), both with
+    six fields: orbsdk for all, orbdata accessor for five;
+  - `bintime` and `timespec` (FreeBSD).
+  - Report: fields with an orbsdk fact 12, access-named 14, without a measured offset (`read:` or no
+    fact) 8.
+- **Generated:**
+  - `sce_dynlib_layout.h` (now with facts in the messages);
+  - new `sce_event_layout.h`;
+  - new `compat/orbis/orbis_freebsd_layout.h`.
+  - `check` verifies that the FreeBSD header at the pin defines every structure, and that some file
+    in the module's `SRCS` includes `orbis_freebsd_layout.h` as its first header
     (`orbis_sysvec.c`).
-- **Kernel:** `struct sce_kevent` przeniesiona z `sce_event.c` do `sce_event.h`; ręczny assert
-  rozmiaru usunięty (zastępuje go wygenerowany). `orbis_sysvec.c` dołącza
-  `orbis_freebsd_layout.h` jako pierwszy.
-- **Testy w gościu (z kotwicami rekordów):**
-  - 363: `events.c` „363 kevent: two events in a 160-byte buffer, the second at offset 32,
-    nothing written from 64 on”;
-  - 608: `dynlib/main.c` „608 writes its 0x1a8-byte result and nothing from 0x1a8 on”.
-  - Oba przechodzą w TCG.
-- **Poprawka w `run.py`:** wyrażenie linii `ok` nie przyjmowało prefiksu klogu
-  `[<pid> dynlib_test] `, z jakim linie `dynlib_test` (pisane przez 601) trafiają na konsolę.
-  Kotwica do `dynlib/main.c` nie mogła więc nigdy przejść. MEASURED: pierwszy pełny
-  `check.sh` dał „56/57” z tą kotwicą jako niezaliczoną, choć linia
-  `dynlib: ok   608 writes …` była na konsoli. Po poprawce przechodzi; to nie był błąd kernela.
-- **Eksperyment:** `tests/experiments/m1_info_ex_size.c` kompiluje się regułami payloadu
-  `tests/orbis/build.py` (`build_payload`, runtime `abi-core/runtime` z ps4-abi-console-run, z
-  którego pochodzi `ps4abi.h`). MEASURED: ELF 10960 B; kontrolnie `dynlib_list.c` tak samo
-  (11336 B). IDE nie widzi `ps4abi.h`, bo ten nagłówek jest w ps4-abi-console-run, nie w
-  repozytorium. Nieuruchomiony; `.expected` pusty.
+- **Kernel:** `struct sce_kevent` moved from `sce_event.c` to `sce_event.h`; the manual size assert
+  removed (the generated one replaces it). `orbis_sysvec.c` includes
+  `orbis_freebsd_layout.h` first.
+- **Guest tests (with record anchors):**
+  - 363: `events.c` "363 kevent: two events in a 160-byte buffer, the second at offset 32,
+    nothing written from 64 on";
+  - 608: `dynlib/main.c` "608 writes its 0x1a8-byte result and nothing from 0x1a8 on".
+  - Both pass in TCG.
+- **Fix in `run.py`:** the expression for the `ok` line did not accept the klog prefix
+  `[<pid> dynlib_test] `, with which the `dynlib_test` lines (written by 601) reach the console.
+  The anchor to `dynlib/main.c` could therefore never pass. MEASURED: the first full
+  `check.sh` gave "56/57" with this anchor counted as failed, although the line
+  `dynlib: ok   608 writes …` was on the console. After the fix it passes; it was not a kernel bug.
+- **Experiment:** `tests/experiments/m1_info_ex_size.c` compiles with the payload rules of
+  `tests/orbis/build.py` (`build_payload`, runtime `abi-core/runtime` from ps4-abi-console-run, which is where
+  `ps4abi.h` comes from). MEASURED: ELF 10960 B; as a control `dynlib_list.c` the same
+  (11336 B). The IDE does not see `ps4abi.h`, because this header is in ps4-abi-console-run, not in the
+  repository. Not run; `.expected` empty.
 
-### Sprawdzenia (MEASURED)
+### Checks (MEASURED)
 
-- `unittest -W error`: 76 testów OK. W tym kompilacja clang obu wygenerowanych nagłówków wobec
-  prawdziwych definicji (`-D_KERNEL`, nagłówki FreeBSD z drzewa przy pinie):
-  - pozytywnie: oba nagłówki się kompilują;
-  - negatywnie: zła liczba (`sce_kevent.filter`, rozmiar `sce_module_info_ex`, rozmiar
-    `freebsd11_kevent`, offset `timespec.tv_nsec`, rozmiar `bintime.frac`) nie kompiluje się, a
-    komunikat zawiera fakt.
+- `unittest -W error`: 76 tests OK. This includes a clang compilation of both generated headers against the
+  real definitions (`-D_KERNEL`, FreeBSD headers from the tree at the pin):
+  - positive: both headers compile;
+  - negative: a wrong number (`sce_kevent.filter`, size of `sce_module_info_ex`, size of
+    `freebsd11_kevent`, offset of `timespec.tv_nsec`, size of `bintime.frac`) does not compile, and the
+    message contains the fact.
 - `contracts.py check`: ok (orbdata `f35563c2bf5f`, orbsdk `aab618d81923`).
 - **Build:**
-  - `kernel` i `kernel.full` mają skrót identyczny jak przed zmianą.
-  - `orbis.ko` ma inny skrót, ale wszystkie sekcje ładowane poza `.note.gnu.build-id` są bajt w
-    bajt takie same (`.text`, `.rodata`, `.data` i reszta).
-  - Różnią się tylko `.note.gnu.build-id` i `.gnu_debuglink` oraz w `orbis.ko.full` sekcje
-    `.debug_*` (inne numery linii i nowe pliki nagłówków). Build-id liczy się z całego pliku
-    razem z informacją debug, więc to skutek, nie zmiana kodu.
-- Pełny `tools/check.sh`: PASS w 298 s, `run.py` 57/57; kotwice 363 i 608 zaliczone
-  („2 named”).
+  - `kernel` and `kernel.full` have the same hash as before the change.
+  - `orbis.ko` has a different hash, but all sections loaded apart from `.note.gnu.build-id` are byte for
+    byte the same (`.text`, `.rodata`, `.data` and the rest).
+  - Only `.note.gnu.build-id` and `.gnu_debuglink` differ, and in `orbis.ko.full` the
+    `.debug_*` sections (different line numbers and new header files). The build-id is computed from the whole file
+    together with the debug information, so this is an effect, not a code change.
+- Full `tools/check.sh`: PASS in 298 s, `run.py` 57/57; anchors 363 and 608 passed
+  ("2 named").
 
 
-### Przegląd, runda 1: poprawki
+### Review, round 1: fixes
 
-- **Fakt związany ze znaczeniem, nie tylko z wartością.** Recenzent zmierzył cztery fałszywe
-  dopasowania; każde jest teraz testem i nazwanym błędem:
-  - `ORBIS_ABI_DATA_ST_DEV` (0) dla dowolnego pola pod 0;
-  - `TIMESPEC_SIZE` jako rozmiar `sce_module_segment`;
-  - akcesor `GetEventId` dla `sce_module_segment.addr`;
-  - rekord memset dla pola 32 B pod wielokrotnością 0x20.
-- **Reguły orbsdk:**
-  - ścieżka tylko `abi/orbis_abi.h`;
-  - struktura deklaruje `orbsdk_prefix` (np. `ORBIS_ABI_KEVENT_`);
-  - fakt rozmiaru musi być `<prefix>SIZE`, fakt pola `<prefix><POLE wielkimi literami>`.
-  - Wyjątek `orbsdk_name` przy polu jest obsługiwany, ale dziś żadne pole go nie używa: nazwy
-    wszystkich 12 pól z faktem orbsdk (`ident`, `filter`, `flags`, `fflags`, `data`, `udata` w
-    `sce_kevent` i `freebsd11_kevent`) zgadzają się z prefiksem. Wyjątek będzie potrzebny dopiero
-    wtedy, gdy nazwa pola w C różni się od nazwy stałej (np. `st_mode` wobec `ORBIS_ABI_STAT_MODE`
-    przy `freebsd11_stat`), i wtedy uzasadnienie trafi do tej notatki.
-- **Reguły faktu akcesora orbdata:**
-  - pole deklaruje `accessor`, a funkcja rekordu musi mieć tę nazwę w orbdata przy blokadzie
-    (`external/ps4libdoc/known-names.json`, czytane przez git);
-  - dostęp pod offsetem pola musi nie być zapisem zerującym (`zero: true`). Rekord memset może
-    być wyłącznie dolnym ograniczeniem rozmiaru struktury.
-  - Akcesory w `types.toml`:
-    - `sceKernelGetEventId`, `…Filter`, `…Fflags`, `…Data`, `…UserData` (pola `kevent`);
+- **A fact tied to meaning, not only to value.** The reviewer measured four false matches; each is now a test and a
+  named error:
+  - `ORBIS_ABI_DATA_ST_DEV` (0) for any field at 0;
+  - `TIMESPEC_SIZE` as the size of `sce_module_segment`;
+  - the accessor `GetEventId` for `sce_module_segment.addr`;
+  - a memset record for a 32 B field at a multiple of 0x20.
+- **orbsdk rules:**
+  - the path is only `abi/orbis_abi.h`;
+  - a structure declares `orbsdk_prefix` (e.g. `ORBIS_ABI_KEVENT_`);
+  - the size fact must be `<prefix>SIZE`, the field fact `<prefix><FIELD IN UPPERCASE>`.
+  - The `orbsdk_name` exception on a field is supported, but today no field uses it: the names of all 12 fields with
+    an orbsdk fact (`ident`, `filter`, `flags`, `fflags`, `data`, `udata` in
+    `sce_kevent` and `freebsd11_kevent`) match the prefix. The exception will be needed only when
+    the field name in C differs from the constant name (e.g. `st_mode` versus `ORBIS_ABI_STAT_MODE`
+    in `freebsd11_stat`), and then the justification will go into this note.
+- **orbdata accessor fact rules:**
+  - a field declares an `accessor`, and the record's function must have this name in orbdata at the lock
+    (`external/ps4libdoc/known-names.json`, read through git);
+  - an access at the field's offset must not be a zeroing write (`zero: true`). A memset record may
+    be only a lower bound on the structure size.
+  - Accessors in `types.toml`:
+    - `sceKernelGetEventId`, `…Filter`, `…Fflags`, `…Data`, `…UserData` (fields of `kevent`);
     - `sceKernelAddHRTimerEvent` (`bintime`);
     - `pthread_cond_timedwait` (`timespec`).
-- **Nagłówki sekcji orbsdk:** liczy się tylko komentarz otwarty w kodzie w kolumnie 0, poza
-  warunkami preprocesora. Wyjątkiem jest strażnik dołączania pliku (`#ifndef X`/`#define X` …
-  ostatni `#endif`), który obejmuje cały `orbis_abi.h`. Wyliczenia pod `#if 0` i innymi
-  warunkami nie liczą się. Testy: nagłówek w prozie, w napisie, wcięty, wyliczenie pod `#if 0`
-  i `#ifdef`, plik ze strażnikiem.
-- **Prefiks `ORBIS_ABI_DIRENT_`** jest odrzucany bez względu na tytuł sekcji.
-- **`orbis_freebsd_layout.h`:** musi być pierwszą linią kodu `orbis_sysvec.c` (który musi być w
-  `SRCS`), poza warunkami.
-  - Zamiast `source.unconditional_lines`, które pomija linie dyrektyw, używam `source.line_depths`
-    (głębokość warunków dla każdej linii) z tego samego modułu.
-  - Odrzucane: dołączenie pod `#if 0`, kod albo `#define` przed nim, dołączenie tylko w innym
-    pliku.
-- **`align = 8`** dla `freebsd11_kevent`, `bintime` i `timespec`. MEASURED: test clang na
-  nagłówkach FreeBSD przy pinie przechodzi z asercją `_Alignof == 8`.
-- **Test 608:** `last == 0x1a7`. To ostatni bajt `ref_count` (u32 pod 0x1a4), czyli jego górny
-  bajt. Dla każdej liczby mniejszej niż 2^24, także 0, ma wartość 0x00, a `copyout` zapisuje go
-  zawsze. Ponieważ 0x00 ≠ 0xA5, warunek trzyma także przy `ref_count` = 0.
-- **`run.py`:** prefiks klogu musi nieść nazwę procesu obrazu. `r.image(…, klog="dynlib_test",
-  tag="dynlib:")`; linia innego procesu się nie liczy. Obrazy bez klogu przyjmują tylko
-  `ok   <nazwa>` od początku linii.
-- **Sprawdzenia (MEASURED):**
-  - `unittest -W error`: 81 testów OK, w tym testy clang pozytywne i negatywne obu nagłówków;
+- **Section headers of orbsdk:** only a comment opened in column 0 in the code counts, outside
+  preprocessor conditions. The exception is the include guard (`#ifndef X`/`#define X` …
+  the last `#endif`), which covers the whole `orbis_abi.h`. Enums under `#if 0` and other
+  conditions do not count. Tests: a header in prose, in a string, indented, an enum under `#if 0`
+  and `#ifdef`, a file with a guard.
+- **Prefix `ORBIS_ABI_DIRENT_`** is rejected regardless of the section title.
+- **`orbis_freebsd_layout.h`:** it must be the first line of code in `orbis_sysvec.c` (which must be in
+  `SRCS`), outside conditions.
+  - Instead of `source.unconditional_lines`, which skips directive lines, I use `source.line_depths`
+    (condition depth for each line) from the same module.
+  - Rejected: an include under `#if 0`, code or a `#define` before it, an include only in another
+    file.
+- **`align = 8`** for `freebsd11_kevent`, `bintime` and `timespec`. MEASURED: a clang test on the
+  FreeBSD headers at the pin passes with the assertion `_Alignof == 8`.
+- **Test 608:** `last == 0x1a7`. This is the last byte of `ref_count` (u32 at 0x1a4), that is its upper
+  byte. For every number smaller than 2^24, also 0, it has the value 0x00, and `copyout` always writes it.
+  Since 0x00 ≠ 0xA5, the condition holds also when `ref_count` = 0.
+- **`run.py`:** the klog prefix must carry the process name of the image. `r.image(…, klog="dynlib_test",
+  tag="dynlib:")`; a line of another process does not count. Images without klog accept only
+  `ok   <name>` from the start of the line.
+- **Checks (MEASURED):**
+  - `unittest -W error`: 81 tests OK, including the positive and negative clang tests of both headers;
   - `contracts.py check`: ok;
-  - pełny `tools/check.sh`: PASS w 311 s, `run.py` 57/57, kotwice 363 i 608 zaliczone.
+  - full `tools/check.sh`: PASS in 311 s, `run.py` 57/57, anchors 363 and 608 passed.

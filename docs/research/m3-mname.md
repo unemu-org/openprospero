@@ -9,7 +9,7 @@ in our own words, or explicitly labelled compatibility choices.
 ## Evidence
 
 - **MEASURED (OpenProspero guest, previously recorded):**
-  [S98.17 section 15](s98-17-eboot-blockers.md#15-część-b-przebieg-7),
+  [S98.17 section 15](s98-17-eboot-blockers.md#15-part-b-run-7),
   `38c8c6c`, shows the successful 16 MiB RW SYSTEM|ANON heap mapping at
   `0x880000000`, followed by 588 returning ENOSYS. Libc then calls 601 op 3
   (DebugRaiseException) and traps at libc offset `0x2f383`. This establishes

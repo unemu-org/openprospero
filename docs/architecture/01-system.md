@@ -1,67 +1,67 @@
-# 01 — System i warstwy
+# 01 — System and layers
 
-## Cel
+## Goal
 
-Jeden kernel FreeBSD, na którym obok siebie działają trzy rodzaje procesów: natywne procesy FreeBSD,
-oryginalne procesy Orbis (PS4 11.00) i oryginalne procesy Prospero (PS5 7.00). Każdy proces ma swoje
-ABI wybrane przy `exec` i nie wie o pozostałych. Pod kernelem jest QEMU albo fizyczny PC AMD i nic
-powyżej kernela nie zależy od tego wyboru.
+One FreeBSD kernel, on which three kinds of processes run side by side: native FreeBSD processes,
+original Orbis processes (PS4 11.00) and original Prospero processes (PS5 7.00). Each process has its
+ABI selected at `exec` and does not know about the others. Below the kernel there is QEMU or a physical
+AMD PC, and nothing above the kernel depends on that choice.
 
-Docelowy obraz systemu po M8:
+Target system image after M8:
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│ Procesy Sony (bez zmian binarium)        │ Procesy FreeBSD            │
-│  gry, shell, usługi systemowe            │  sh, narzędzia, opsupervisor│
-│  libkernel, libc, biblioteki Sony         │  opgpu (runtime GPU)        │
+│ Sony processes (binary unchanged)        │ FreeBSD processes          │
+│  games, shell, system services           │  sh, tools, opsupervisor    │
+│  libkernel, libc, Sony libraries         │  opgpu (runtime GPU)        │
 ├──────────────────────────────────────────┼────────────────────────────┤
-│ Personality Orbis / Prospero              │ Natywne ABI FreeBSD        │
-│  sysentvec, adaptery, dynlib, urządzenia  │                            │
+│ Personality Orbis / Prospero              │ Native FreeBSD ABI         │
+│  sysentvec, adapters, dynlib, devices     │                            │
 ├──────────────────────────────────────────┴────────────────────────────┤
 │ Kernel OPENPROSPERO = FreeBSD stable/15 + sys/compat/{orbis,prospero} │
 ├──────────────────────────────────────────────────────────────────────┤
-│ QEMU (TCG na Macu, KVM na Legionie)   albo   PC AMD (bare metal, M8)  │
+│ QEMU (TCG on Mac)            or     AMD PC (bare metal, M8)          │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-## Decyzje
+## Decisions
 
-- **Procesy Sony są gośćmi w jailu.** Cały userspace Sony startuje w jednym jailu z własnym drzewem
-  plików (rozdział 07). Natywne procesy FreeBSD działają poza nim i mogą go diagnozować.
-- **Nie ma emulatora CPU.** Kod Sony wykonuje się natywnie na x86-64. W QEMU TCG wykonuje się w TCG,
-  ale to wciąż ten sam kernel i te same ścieżki co na KVM i bare metal.
-- **Dwa procesy własne w userspace, nie więcej:** nadzorca i runtime GPU. Dynlib, pamięć, urządzenia
-  i tracing są w kernelu (rozdziały 04, 05, 07, 10).
-- **Usługi Sony są oryginalne**, dopóki M6 nie zastąpi konkretnej usługi otwartą implementacją.
+- **Sony processes are guests in a jail.** All Sony userspace starts in one jail with its own file
+  tree (chapter 07). Native FreeBSD processes run outside it and can diagnose it.
+- **There is no CPU emulator.** Sony code runs natively on x86-64. In QEMU TCG it runs under TCG, but
+  it is still the same kernel and the same paths as on bare metal (BC-250).
+- **Two own processes in userspace, no more:** the supervisor and the GPU runtime. Dynlib, memory,
+  devices and tracing are in the kernel (chapters 04, 05, 07, 10).
+- **Sony services are original** until M6 replaces a specific service with an open implementation.
 
-## Elementy
+## Elements
 
-| Element | Gdzie | Odpowiedzialność |
+| Element | Where | Responsibility |
 |---|---|---|
-| Personality | `kernel/sys/compat/{orbis,prospero}` | Tablice syscalli, adaptery, brand ELF, urządzenia Sony |
-| Wspólny kod personality | `kernel/sys/compat/sce` | To, co obie personality mają identyczne (po zmierzeniu) |
-| `opsupervisor` | `runtime/supervisor` | Jail, start init Sony, reaper, restart, zrzut stanu |
-| `opgpu` | `graphics/` | Runtime GPU (rozdział 09) |
-| `contracts/` | repo | Status implementacji kontraktów |
+| Personality | `kernel/sys/compat/{orbis,prospero}` | Syscall tables, adapters, Sony ELF brand, Sony devices |
+| Shared personality code | `kernel/sys/compat/sce` | What the two personalities have in identical form (after measurement) |
+| `opsupervisor` | `runtime/supervisor` | Jail, start of Sony init, reaper, restart, state dump |
+| `opgpu` | `graphics/` | GPU runtime (chapter 09) |
+| `contracts/` | repo | Status of contract implementation |
 
-## Interfejsy
+## Interfaces
 
-- Proces Sony ↔ kernel: wyłącznie syscalle personality i ioctl urządzeń Sony.
-- Kernel ↔ `opgpu`: protokół urządzenia GPU (rozdział 09).
-- Kernel ↔ `opsupervisor`: zwykłe ABI FreeBSD (jail, procctl, kqueue).
-- System ↔ OrbAtlas: eksport śladów (rozdział 10) i import faktów (rozdział 11), oba offline.
+- Sony process ↔ kernel: only personality syscalls and Sony device ioctls.
+- Kernel ↔ `opgpu`: GPU device protocol (chapter 09).
+- Kernel ↔ `opsupervisor`: ordinary FreeBSD ABI (jail, procctl, kqueue).
+- System ↔ OrbAtlas: trace export (chapter 10) and fact import (chapter 11), both offline.
 
-## Czego nie robimy
+## What we do not do
 
-- Nie przejmujemy PID 1 dla init Sony, dopóki sekwencja startowa nie jest stabilna (M4.4).
-- Nie dodajemy demona-pośrednika do dynlib, pamięci ani urządzeń.
-- Nie wprowadzamy własnej magistrali komunikatów między usługami. Usługi Sony używają swoich
-  transportów (rozdział 08).
+- We do not take over PID 1 for Sony init until the startup sequence is stable (M4.4).
+- We do not add a proxy daemon to dynlib, memory or devices.
+- We do not introduce our own message bus between services. Sony services use their own transports
+  (chapter 08).
 
-## Niewiadome
+## Unknowns
 
-- Czy init Sony da się uruchomić bez PID 1: S15 (`op-5ry.19`).
+- Whether Sony init can run without PID 1: S15 (`op-5ry.19`).
 
-## Źródła
+## Sources
 
-- Plan techniczny v3, sekcje „Cel architektoniczny”, ADR-002, ADR-003.
+- Technical plan v3, sections "Architectural goal", ADR-002, ADR-003.

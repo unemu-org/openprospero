@@ -1,127 +1,128 @@
-# S20: libproc, provider pid i ustack() dla procesów Sony
+# S20: libproc, pid provider and ustack() for Sony processes
 
-Spike `op-5ry.25`. Data: 2026-10-17. Mac (M5 Pro), QEMU 11.1.2 TCG, FreeBSD stable/15
-`03d26200a`. Gałąź `spike/s20` od `ec937df`.
+Spike `op-5ry.25`. Date: 2026-10-17. Mac (M5 Pro), QEMU 11.1.2 TCG, FreeBSD stable/15
+`03d26200a`. Branch `spike/s20` from `ec937df`.
 
-Oznaczenia:
+Labels:
 
-- **MEASURED**: uruchomione w VM (`tests/orbis/run_s20.py`, transkrypt w
+- **MEASURED**: run in the VM (`tests/orbis/run_s20.py`, transcript in
   `~/src/orbkit-dev/obj/s20/s20.txt`);
-- **READ**: przeczytane w źródłach stable/15, z odnośnikami `plik:linia`;
-- **ASSUMED**: wniosek.
+- **READ**: read in the stable/15 sources, with references `file:line`;
+- **ASSUMED**: a conclusion.
 
-## Sprzeczności z architekturą
+## Contradictions with the architecture
 
-Brak sprzeczności. Dwie poprawki faktów w rozdziale 10, „Ograniczenia”:
+None. Two corrections of facts in chapter 10, "Limitations":
 
-- **`dtrace -c` działa z `-x evaltime=exec`** (MEASURED). Bez tej opcji kończy się „failed to
-  control pid”, bo czeka na zdarzenie rtld, które nie przychodzi (sekcja 1).
-- **`dtrace -p` działa** (MEASURED): przyłącza się do procesu Sony, a `ustack()` i `profile` dają
-  stosy.
+- **`dtrace -c` works with `-x evaltime=exec`** (MEASURED). Without this option it ends with "failed to
+  control pid", because it waits for an rtld event that never arrives (section 1).
+- **`dtrace -p` works** (MEASURED): it attaches to a Sony process, and `ustack()` and `profile` give
+  stacks.
 
-## Wynik w skrócie
+## Summary
 
-**ustack() dla procesów Sony działa po zmianie w naszym repo; kod FreeBSD bez zmian.**
+**ustack() for Sony processes works after a change in our repo; the FreeBSD code is unchanged.**
 
-- Kernel i tak zbiera stosy: `ustack()` idzie po `rbp`. Brakowało tylko mapy modułów.
-- Zmiana:
-  - sonda SDT `sce:::dynlib-map` i sysctl `kern.sce.dynlib_maps`, oba w `sys/compat/sce`
+- The kernel collects stacks anyway: `ustack()` walks `rbp`. Only the module map was missing.
+- The change:
+  - SDT probe `sce:::dynlib-map` and sysctl `kern.sce.dynlib_maps`, both in `sys/compat/sce`
     (`sce_dbg.c`);
-  - filtr `tools/diagnostics/sce-ustack` (sh + awk + `nm`), który zamienia adresy na
-    `moduł`symbol+offset`.
-- Natywna symbolizacja w samym dtrace (bez filtra) i provider `pid` wymagałyby zmiany w
-  `lib/librtld_db` FreeBSD. To byłby wpis do ADR-011; opis i koszt są w sekcji 3.
-- `truss` wymagałby zmiany w `usr.bin/truss` i `libsysdecode`. Nie warto: `syscall:orbis` daje
-  to samo.
-- **gdb przez gdbstub też działa** (MEASURED): `bt` z nazwami funkcji w procesie Sony po
-  `add-symbol-file` z bazą z `kern.sce.dynlib_maps`. To narzędzie do interaktywnego
-  debugowania, DTrace do śledzenia.
+  - a filter `tools/diagnostics/sce-ustack` (sh + awk + `nm`), which turns addresses into
+    `module`symbol+offset`.
+- Native symbolisation in dtrace itself (without the filter) and the `pid` provider would require a
+  change in `lib/librtld_db` of FreeBSD. That would be an entry in ADR-011; the description and the cost
+  are in section 3.
+- `truss` would require a change in `usr.bin/truss` and `libsysdecode`. Not worth it: `syscall:orbis`
+  gives the same.
+- **gdb through gdbstub also works** (MEASURED): `bt` with function names in a Sony process after
+  `add-symbol-file` with the base from `kern.sce.dynlib_maps`. It is a tool for interactive
+  debugging; DTrace is for tracing.
 
-| Narzędzie | Dziś (bez zmian) | Po zmianie w repo (ta gałąź) | Wymaga zmiany FreeBSD |
+| Tool | Today (unchanged) | After the change in the repo (this branch) | Requires a FreeBSD change |
 |---|---|---|---|
-| `ustack()` w `-n …` | gołe adresy (MEASURED) | `moduł`symbol+off` przez `sce-ustack` | natywnie: librtld_db |
-| `dtrace -p PID` | przyłącza się, `ustack()` i `profile` działają, adresy gołe | symbolizowane przez `sce-ustack -p` | — |
-| `dtrace -c` | „failed to control pid” | działa z `-x evaltime=exec` (bez zmian w kodzie) | domyślny `evaltime`: zdarzenia rtld_db |
-| provider `pid` | „does not match any probes”, także po adresie | bez zmian | librtld_db + mapowanie z vnode |
-| `truss` | „ABI Orbis ELF64 … is not supported” | bez zmian | `usr.bin/truss` + `libsysdecode` |
-| gdb (gdbstub) | działa po ręcznym `add-symbol-file` | baza z `kern.sce.dynlib_maps` | — |
+| `ustack()` in `-n …` | bare addresses (MEASURED) | `module`symbol+off` via `sce-ustack` | natively: librtld_db |
+| `dtrace -p PID` | attaches, `ustack()` and `profile` work, addresses bare | symbolised by `sce-ustack -p` | — |
+| `dtrace -c` | "failed to control pid" | works with `-x evaltime=exec` (no change in code) | default `evaltime`: rtld_db events |
+| `pid` provider | "does not match any probes", also by address | unchanged | librtld_db + mapping from the vnode |
+| `truss` | "ABI Orbis ELF64 … is not supported" | unchanged | `usr.bin/truss` + `libsysdecode` |
+| gdb (gdbstub) | works after a manual `add-symbol-file` | base from `kern.sce.dynlib_maps` | — |
 
-## 1. Gdzie narzędzia odrzucają albo źle czytają proces Sony (READ, MEASURED)
+## 1. Where the tools reject or misread a Sony process (READ, MEASURED)
 
 ### libproc
 
-- `proc_init()` (`lib/libproc/proc_create.c:72-123`) sprawdza tylko klasę ELF pliku z
-  `kern.proc.pathname`. Plik wykonywalny Sony to ELF64, więc libproc go przyjmuje.
-  `proc_getmodel` zwraca `PR_MODEL_LP64`.
-- `proc_attach()` (tamże, 126-171) to `PT_ATTACH` i `waitpid`. Działa dla procesu Sony: `dtrace -p`
-  się przyłącza (MEASURED).
-- Obiekty procesu libproc bierze z librtld_db: `_proc_addr2map()` → `proc_rdagent()` → `rd_new()`
-  (`lib/libproc/proc_sym.c:423-436`, `proc_rtld.c:110-127`). Gdy `rd_new` zwraca NULL, libproc
-  nie ma żadnych mapowań. Wtedy:
-  - `Plookup_by_addr` i `Pobjname` zawodzą, więc dtrace drukuje gołe adresy;
-  - `Pname_to_map("a.out")` i `Pobject_iter` zawodzą, więc provider `pid` nie tworzy sond.
+- `proc_init()` (`lib/libproc/proc_create.c:72-123`) checks only the ELF class of the file from
+  `kern.proc.pathname`. The Sony executable is ELF64, so libproc accepts it.
+  `proc_getmodel` returns `PR_MODEL_LP64`.
+- `proc_attach()` (ibid., 126-171) is `PT_ATTACH` and `waitpid`. It works for a Sony process: `dtrace -p`
+  attaches (MEASURED).
+- libproc takes the process objects from librtld_db: `_proc_addr2map()` → `proc_rdagent()` → `rd_new()`
+  (`lib/libproc/proc_sym.c:423-436`, `proc_rtld.c:110-127`). When `rd_new` returns NULL, libproc
+  has no mappings at all. Then:
+  - `Plookup_by_addr` and `Pobjname` fail, so dtrace prints bare addresses;
+  - `Pname_to_map("a.out")` and `Pobject_iter` fail, so the `pid` provider creates no probes.
 
 ### librtld_db
 
-To jest właściwa blokada.
+This is the real blocker.
 
-- `rd_new()` woła `rd_reset()` i zwraca NULL, gdy ten zawiedzie (`lib/librtld_db/rtld_db.c:230-246`).
-- `rd_reset()` (tamże, 352-395) wymaga trzech rzeczy:
-  1. `AT_BASE` w auxv;
-  2. wpisu `kern.proc.vmmap` zaczynającego się pod `AT_BASE`, z plikiem;
-  3. w tym pliku globalnych funkcji `r_debug_state` i `_r_debug_postinit` w `.dynsym`, czyli
-     rtld FreeBSD (`rtld_syms`, 262-341).
-- Proces Sony nie ma rtld FreeBSD. `AT_BASE` = 0 (MEASURED, `procstat -x`; `imgact_sce.c` go nie
-  ustawia), więc `rd_reset` zawodzi zawsze.
-- Na konsoli w `AT_BASE` byłby libkernel, który i tak nie ma tych symboli (ASSUMED).
-- `rd_loadobj_iter()` (tamże, 156-219) nie czyta `r_debug`: bierze obiekty z `kern.proc.vmmap` i
-  ścieżki z `kve_path` wpisów `KVME_TYPE_VNODE`. Nasz loader (S04) mapuje moduły w pamięci
-  anonimowej (`sce_dynlib.c`: `vm_map_find` z obiektem NULL i `vn_rdwr`). `procstat -v` pokazuje
-  więc wpisy `sw` bez ścieżki (MEASURED). Nawet z działającym `rd_reset` libproc nie znalazłby
-  plików do symboli.
+- `rd_new()` calls `rd_reset()` and returns NULL when it fails (`lib/librtld_db/rtld_db.c:230-246`).
+- `rd_reset()` (ibid., 352-395) requires three things:
+  1. `AT_BASE` in the auxv;
+  2. a `kern.proc.vmmap` entry starting at `AT_BASE`, with a file;
+  3. in that file, the global functions `r_debug_state` and `_r_debug_postinit` in `.dynsym`, i.e. the
+     FreeBSD rtld (`rtld_syms`, 262-341).
+- A Sony process has no FreeBSD rtld. `AT_BASE` = 0 (MEASURED, `procstat -x`; `imgact_sce.c` does not
+  set it), so `rd_reset` always fails.
+- On the console, `AT_BASE` would be libkernel, which does not have these symbols anyway (ASSUMED).
+- `rd_loadobj_iter()` (ibid., 156-219) does not read `r_debug`: it takes the objects from
+  `kern.proc.vmmap` and the paths from the `kve_path` entries of type `KVME_TYPE_VNODE`. Our loader (S04)
+  maps modules in anonymous memory (`sce_dynlib.c`: `vm_map_find` with a NULL object and `vn_rdwr`).
+  So `procstat -v` shows `sw` entries without a path (MEASURED). Even with a working `rd_reset`, libproc
+  would not find the files for symbols.
 
 ### dtrace
 
-- `dtrace -c`: domyślny `evaltime` to `preinit` (`dt_open.c:1180`).
-  - Wątek kontrolny czeka na zdarzenie `RD_PREINIT` z rtld_db (`dt_proc.c:298-302`), które przy
-    braku agenta nigdy nie przychodzi.
-  - Proces dobiega do końca, a dtrace pisze „failed to control pid N: process exited with status 0”
+- `dtrace -c`: the default `evaltime` is `preinit` (`dt_open.c:1180`).
+  - The control thread waits for the `RD_PREINIT` event from rtld_db (`dt_proc.c:298-302`), which never
+    comes when there is no agent.
+  - The process runs to the end, and dtrace writes "failed to control pid N: process exited with status 0"
     (`dt_proc.c:715-723`; MEASURED).
-  - `-x evaltime=exec` zatrzymuje proces przy exec (`DT_PROC_STOP_CREATE`, `dt_options.c:398`) i
-    działa: 47 wywołań `syscall:orbis` w `dynlib_test` (MEASURED).
-- Provider `pid`: `pid$target:a.out:spin_inner:entry` i `pid$target::-:400170` (adres) dają „does
-  not match any probes” (MEASURED). Forma z adresem też wymaga mapowania `a.out` w libproc
-  (`dt_pid.c:515-528`).
-- `ustack()`: zbiera kernel (`dtrace_getupcstack`, `sys/cddl/dev/dtrace/amd64/dtrace_isa.c:168-221`,
-  idzie po `rbp`), bez sprawdzania ABI. Działa, gdy kod ma wskaźniki ramek:
-  - kod Sony je ma (S16: `push rbp; mov rbp, rsp` w libkernel);
-  - testy budujemy teraz z `-fno-omit-frame-pointer`;
-  - dla `spin` dostajemy 5 ramek do `_start` (MEASURED).
-- Komunikaty „dtrace: sysctl(kern.proc): No such process” przy krótkich procesach to próba
-  symbolizacji po zakończeniu procesu. Są nieszkodliwe.
+  - `-x evaltime=exec` stops the process at exec (`DT_PROC_STOP_CREATE`, `dt_options.c:398`) and works:
+    47 calls of `syscall:orbis` in `dynlib_test` (MEASURED).
+- `pid` provider: `pid$target:a.out:spin_inner:entry` and `pid$target::-:400170` (address) give "does
+  not match any probes" (MEASURED). The form with an address also requires the mapping of `a.out` in
+  libproc (`dt_pid.c:515-528`).
+- `ustack()`: the kernel collects it (`dtrace_getupcstack`, `sys/cddl/dev/dtrace/amd64/dtrace_isa.c:168-221`,
+  walks `rbp`), without checking the ABI. It works when the code has frame pointers:
+  - Sony code has them (S16: `push rbp; mov rbp, rsp` in libkernel);
+  - we now build tests with `-fno-omit-frame-pointer`;
+  - for `spin` we get 5 frames down to `_start` (MEASURED).
+- The messages "dtrace: sysctl(kern.proc): No such process" for short processes are an attempt to
+  symbolise after the process has ended. They are harmless.
 
 ### truss
 
-`usr.bin/truss/setup.c:240-258`: ABI z `kern.proc.sv_name` porównywane z tablicą (`FreeBSD`,
-`FreeBSD32`, `Linux`, `Linux32`); „Orbis ELF64” daje „not supported” (MEASURED). Dodanie ABI to
-nowy wpis w truss i tablica nazw syscalli w libsysdecode, czyli zmiana poza repo.
+`usr.bin/truss/setup.c:240-258`: the ABI from `kern.proc.sv_name` is compared with a table (`FreeBSD`,
+`FreeBSD32`, `Linux`, `Linux32`); "Orbis ELF64" gives "not supported" (MEASURED). Adding an ABI is a
+new entry in truss and a table of syscall names in libsysdecode, i.e. a change outside the repo.
 
-## 2. Zmiana w repo i prototyp (MEASURED)
+## 2. Change in the repo and prototype (MEASURED)
 
-`kernel/sys/compat/sce/sce_dbg.c` (część `orbis.ko`):
+`kernel/sys/compat/sce/sce_dbg.c` (part of `orbis.ko`):
 
-- `sce:::dynlib-map(pid, handle, path, base, text_start, text_end)`: odpala się w
-  `sce_dynlib_load()` dla pliku wykonywalnego przy exec i dla każdego modułu;
-- `sysctl kern.sce.dynlib_maps`: tekst, wiersz na obiekt każdego procesu Sony, który wołający
-  może debugować (`p_candebug`); kolumny pid, handle, base, text_start, text_end, size, path.
+- `sce:::dynlib-map(pid, handle, path, base, text_start, text_end)`: fires in
+  `sce_dynlib_load()` for the executable at exec and for every module;
+- `sysctl kern.sce.dynlib_maps`: text, one row per object of every Sony process that the caller may
+  debug (`p_candebug`); columns pid, handle, base, text_start, text_end, size, path.
 
-`tools/diagnostics/sce-ustack` (sh + awk + `nm` z systemu bazowego; trafia do obrazu przez
+`tools/diagnostics/sce-ustack` (sh + awk + `nm` from the base system; it gets into the image through
 `tests/orbis/build.py`):
 
-- czyta wiersze `SCEMAP` (z sondy) albo, z `-p PID`, mapę z sysctl;
-- adres z `ustack()` zamienia na `moduł`symbol+0xoff`, a bez tablicy symboli na `moduł`+0xoff`.
+- reads `SCEMAP` rows (from the probe) or, with `-p PID`, the map from the sysctl;
+- turns the address from `ustack()` into `module`symbol+0xoff`, and without a symbol table into `module`+0xoff`.
 
-Wynik, `dtrace -n 'sce:::dynlib-map {…}' -n 'syscall:orbis::entry /execname == "dynlib_test"/ {
+Result, `dtrace -n 'sce:::dynlib-map {…}' -n 'syscall:orbis::entry /execname == "dynlib_test"/ {
 ustack(); }' | sce-ustack`:
 
 ```
@@ -138,7 +139,7 @@ dynlib_dlsym                           (after sce-ustack, a later call from main
               dynlib_test`_start+0x10
 ```
 
-`dtrace -p` na działającym `spin` (proces Sony bez końca; `kern.sce.dynlib_maps`:
+`dtrace -p` on a running `spin` (a Sony process without end; `kern.sce.dynlib_maps`:
 `1264 0 0 0x400000 0x400220 0x8000 /root/orbis/spin`):
 
 ```
@@ -149,71 +150,70 @@ syscall:orbis::entry, ustack()    sce-ustack -p
   0x400145                        spin`main+0x35
   0x4000fc                        spin`_start+0xc
 
-profile-997, @[ustack()] przez 3 s: 2880 próbek spin_inner+0x30 ← spin_middle ← spin_outer ← main
-← _start, 71 próbek w spin_inner+0x20 (po syscallu)
+profile-997, @[ustack()] for 3 s: 2880 samples spin_inner+0x30 ← spin_middle ← spin_outer ← main
+← _start, 71 samples in spin_inner+0x20 (after the syscall)
 ```
 
-Ograniczenia prototypu:
+Limitations of the prototype:
 
-- Symbole są tylko tam, gdzie plik ma `.symtab`: nasze testy i buildy orbsdk. Moduły Sony mają
-  tylko eksporty po NID, więc dostaną `moduł`+off`. Nazwy eksportów można by dodać z tablicy
-  eksportów w kernelu i bazy NID (propozycja beada).
-- Filtr działa w gościu, więc pliki modułów muszą tam być pod ścieżką z mapy.
-- Proces, który już się skończył, symbolizuje się tylko z wierszy `SCEMAP` w tym samym wyjściu
-  dtrace.
+- Symbols exist only where the file has `.symtab`: our tests and the orbsdk builds. Sony modules have
+  only exports by NID, so they get `module`+off`. Export names could be added from the export table in
+  the kernel and the NID base (proposal for a bead).
+- The filter runs in the guest, so the module files must be there under the path from the map.
+- A process that has already ended is symbolised only from the `SCEMAP` rows in the same dtrace output.
 
-## 3. Minimalna zmiana FreeBSD dla natywnej symbolizacji i providera pid (ADR-011, niezrobione)
+## 3. Minimal FreeBSD change for native symbolisation and the pid provider (ADR-011, not done)
 
-Gdyby natywne `ustack()`, provider `pid` i `dtrace -c` bez opcji były potrzebne, minimum to
-(ASSUMED, z lektury):
+If native `ustack()`, the `pid` provider and `dtrace -c` without options were needed, the minimum is
+(ASSUMED, from reading):
 
-1. **`lib/librtld_db/rtld_db.c`, `rd_new()`**: nie zwracać NULL, gdy `rd_reset()` zawiedzie (brak
-   rtld FreeBSD). Agent bez zdarzeń; `rd_loadobj_iter` i tak działa z `kern.proc.vmmap`. Około 5
-   linii, wpis do ADR-011.
-2. **W repo: mapowanie tekstu modułów z vnode** (obiekt vnode, COW, jak `imgact_elf`), żeby
-   `kern.proc.vmmap` miało ścieżki. To zmienia loader S04: relokacje piszą przez COW. Wtedy libproc
-   bierze symbole z `.symtab` (nasze buildy), a `a.out` to mapowanie z `execpath`.
-   - Alternatywa bez zmiany loadera: w librtld_db brać obiekty z `kern.sce.dynlib_maps`. To
-     około 40 linii w `lib/` i większy wpis do ADR-011.
-3. `dtrace -c` z domyślnym `evaltime` dalej by czekał na `RD_PREINIT`. Zostaje
-   `-x evaltime=exec` albo emulacja zdarzeń w rtld_db (większa zmiana).
+1. **`lib/librtld_db/rtld_db.c`, `rd_new()`**: do not return NULL when `rd_reset()` fails (no FreeBSD
+   rtld). The agent works without events; `rd_loadobj_iter` works anyway with `kern.proc.vmmap`. About 5
+   lines, an entry in ADR-011.
+2. **In the repo: mapping module text from a vnode** (a vnode object, COW, like `imgact_elf`), so that
+   `kern.proc.vmmap` has paths. This changes loader S04: relocations write through COW. Then libproc
+   takes symbols from `.symtab` (our builds), and `a.out` is the mapping from `execpath`.
+   - Alternative without changing the loader: in librtld_db take the objects from
+     `kern.sce.dynlib_maps`. That is about 40 lines in `lib/` and a bigger entry in ADR-011.
+3. `dtrace -c` with the default `evaltime` would still wait for `RD_PREINIT`. What remains is
+   `-x evaltime=exec` or emulation of events in rtld_db (a bigger change).
 
-Moja rekomendacja (ASSUMED): nie robić tego teraz. Prototyp z repo pokrywa `ustack()` i `-p`; brak
-providera `pid` dla kodu Sony nie blokuje żadnego kamienia milowego. Wrócić do tego, jeśli M3+
-będzie potrzebować sond na funkcjach w modułach.
+My recommendation (ASSUMED): do not do this now. The prototype in the repo covers `ustack()` and `-p`;
+the lack of a `pid` provider for Sony code blocks no milestone. Return to this if M3+ needs probes on
+functions in modules.
 
-## 4. gdb przez gdbstub (MEASURED)
+## 4. gdb through gdbstub (MEASURED)
 
-`tests/orbis/run_s20.py` uruchamia QEMU z `-s`. Gdy `spin` działa, gdb z hosta
+`tests/orbis/run_s20.py` starts QEMU with `-s`. When `spin` runs, gdb from the host
 (`/opt/homebrew/bin/gdb`):
 
-1. `thread apply all p/x $rip`: vCPU 2 ma `rip = 0x4001a0`, czyli tekst `spin`; pozostałe są w
-   `hlt` kernela.
-2. `thread 3`, `add-symbol-file spin.gdb.elf -o 0`. Bazę bierze się z `kern.sce.dynlib_maps`;
-   kopia pliku ma `e_type` zmienione na `ET_EXEC`, bo BFD gdb nie zna 0xFE10.
+1. `thread apply all p/x $rip`: vCPU 2 has `rip = 0x4001a0`, which is the text of `spin`; the others are in
+   the kernel's `hlt`.
+2. `thread 3`, `add-symbol-file spin.gdb.elf -o 0`. The base is taken from `kern.sce.dynlib_maps`;
+   the copy of the file has `e_type` changed to `ET_EXEC`, because BFD in gdb does not know 0xFE10.
 3. `bt`: `spin_inner ← spin_middle ← spin_outer ← main ← _start`.
 
-Wnioski:
+Conclusions:
 
-- gdb nie wczyta sam listy modułów. Bazy podaje `kern.sce.dynlib_maps`, a skrypt gdb (Python)
-  mógłby je wczytywać automatycznie (propozycja).
-- gdbstub zatrzymuje całą VM i widzi proces tylko wtedy, gdy któryś vCPU go wykonuje.
-  Breakpointy na adresach użytkownika trafiają każdy proces z tym VA.
-- Do interaktywnego debugowania jednego procesu wystarcza, do śledzenia nie.
+- gdb does not load the module list by itself. The bases are given by `kern.sce.dynlib_maps`, and a gdb
+  script (Python) could load them automatically (proposal).
+- gdbstub stops the whole VM and sees a process only when some vCPU executes it. Breakpoints on user
+  addresses hit every process with that VA.
+- It is enough for interactive debugging of one process, not for tracing.
 
-## Kroki na Legionie
+## Steps on the Legion
 
-1. `tools/build/build.sh kernel`, `python3 tests/orbis/run.py` (32 sprawdzenia, obraz z `spin` i
+1. `tools/build/build.sh kernel`, `python3 tests/orbis/run.py` (32 checks, image with `spin` and
    `sce-ustack`).
-2. `ACCEL=kvm python3 tests/orbis/run_s20.py`. Na KVM gdbstub działa tak samo
-   (`-s`); gdb hosta musi znać `i386:x86-64`.
-3. Porównać `s20.txt`, zwłaszcza głębokość stosów z `profile-997` (na KVM więcej próbek).
+2. `ACCEL=kvm python3 tests/orbis/run_s20.py`. On KVM gdbstub works the same way
+   (`-s`); the host gdb must know `i386:x86-64`.
+3. Compare `s20.txt`, especially the stack depth from `profile-997` (on KVM more samples).
 
-## Pliki
+## Files
 
-- `kernel/sys/compat/sce/sce_dbg.c`, `sce_dynlib.c` (wywołanie sondy), `sce_dynlib.h`,
+- `kernel/sys/compat/sce/sce_dbg.c`, `sce_dynlib.c` (probe call), `sce_dynlib.h`,
   `kernel/sys/modules/orbis/Makefile`.
 - `tools/diagnostics/sce-ustack`.
 - `tests/orbis/images/spin.c`, `tests/orbis/build.py` (`spin`, `-fno-omit-frame-pointer`,
-  kopia `sce-ustack`).
+  copy of `sce-ustack`).
 - `tests/orbis/run_s20.py`.

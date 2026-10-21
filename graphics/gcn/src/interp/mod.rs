@@ -3,7 +3,7 @@
 
 //! A GFX7 wave interpreter: one 64-lane wave runs a [`Program`] with a program
 //! counter and whole-wave branch conditions, the way the hardware does (chapter 09,
-//! "Shadery: interpreter i rekompilator"). It never uses [`structurize`](crate::cfg::structurize).
+//! "Shaders: interpreter and recompiler"). It never uses [`structurize`](crate::cfg::structurize).
 //!
 //! # Model
 //!

@@ -1,0 +1,115 @@
+# 08 — Init, services and IPC
+
+## Purpose
+
+The original Sony init starts in a jail under one supervising process and runs the original services.
+Services communicate through their transports, which the kernel handles natively. Open implementations
+(M6) replace the services one by one without changing the rest of the system.
+
+## Decisions
+
+- **One supervisor, `opsupervisor`.** It creates the jail and the file tree, becomes a subreaper
+  (`procctl(PROC_REAP_ACQUIRE)`), starts Sony's init, collects exit codes and can stop and restart the
+  whole tree. It is not PID 1.
+- **The choice of a service implementation is a profile file**, read by the supervisor: for each
+  service, "original" or "open". Strongly coupled services are swapped as a group. There is no service
+  registry in the kernel and no own bus.
+- **Sony IPC on FreeBSD mechanisms.** First we measure the transports: Unix sockets, shared memory,
+  named semaphores and event flags, character devices, Sony's own mechanisms (S15 (`op-5ry.19`)).
+  Every transport that is a FreeBSD mechanism works without changes; Sony's own mechanisms get an
+  implementation in `sys/compat/sce`.
+- **IPMI is Sony's own transport through syscall 622 (S22 (`op-5ry.57`), `docs/research/s22-ipmi.md`).**
+  One syscall `ipmimgr_call(op, kid, result32*, args*, argsSize, cookie)` with about 50 operations:
+  servers, clients and sessions as kernel objects with a 32-bit KID, named endpoints, connect, sync
+  and async invoke with copying of buffers between processes, message queues, session flags, timeouts
+  with `EINTR`. Implementation in `sys/compat/sce` on FreeBSD queues and locks, with no service registry
+  beyond what syscall 622 itself requires. Endpoints are exposed by the original processes: among
+  others `SceLncService`, `SceUserService`, `SceAppContent`, `SceSaveData`, `SceShellCoreUtil` —
+  SceShellCore; `SceSysCoreApp`, `SceMbusIpc` — SceSysCore.
+  Measured on PS4 11.00 in a game process (`docs/research/s22-console-results.md`, op-5ry.58):
+  `SceLncService` answers `0x30013` with 12 bytes; our own server in a title goes through a full cycle
+  create → connect (record 201 `0x1`, session 4, reply 212) → sync invoke (`0x8041`, reply 232)
+  → disconnect (`0x3`, 222); 202 wakes the dispatcher (`0xb0`); removing a server with a live
+  connection gives `EBUSY`, a connection to a nonexistent name `EAGAIN` after the limit, a stale KID
+  `ENOENT`. Async 241 and named opening of flags and semaphores require the next round of measurements.
+  **State (step 1, op-gf6.16, `docs/research/m3-ipmi-step1.md`):** `sce_ipmi.c` handles the server and
+  the client (create, delete), connect with receipt of 201, session 4 and reply 212, sync invoke 320
+  with delivery of 201 and reply 232, disconnect 310/222 and waking 202 (`0xb0`). The namespace is per
+  jail tree (jail OSD), data goes copyin → kernel buffer → copyout, one domain lock with a CV.
+  Temporary rules, not measured on the console: a request larger than the server's receive buffer is
+  dropped before the queue; one sync call per connection; after `EINTR` in a delivered 320, a retry
+  waits for the late reply (the server executes the call once); a completed reply belongs to the
+  client and closing it does not change that. The other operations return `ENOSYS`. Tests: host
+  (`tests/orbis/test_ipmi.py`) and two Orbis processes in the VM (`tests/orbis/test_ipmi_guest.py`).
+- **Original services first (owner, 2026-10-20).** The title gets its services from the original
+  SceSysCore and SceShellCore, not from replacements, although starting the whole chain is more
+  expensive (budgets, authinfo, `/user/data`, `mbus` devices, `sbl_srv`, `authmgr`; S22 §6). Open
+  implementations remain the goal of M6, as in "Purpose" above; a temporary replacement only with the
+  owner's consent.
+- **Start SceSysCore → SceShellCore (S23 (`op-5ry.59`), `docs/research/s23-syscore-boot.md`).**
+  SysCore 11.00 on the statically checked path does not require PID 1 (no `getpid()==1` test, no
+  `getppid`, `wait4(-1)` works for an ordinary process), so, provisionally, it starts as a child of
+  `opsupervisor`. Before it, a boot state must exist that an earlier init creates on the console: the
+  `SceBootStatusFlags` flag, budgets, `/user/data`, authinfo and the process type. SysCore starts
+  ShellCore through rfork+exec and waits on kqueue. Auxiliary processes (audiod, compositor, video
+  proxy, decid) can be skipped only on a working base, one at a time. The nine-step plan and the
+  observations to be confirmed on the console are in the note; the verdict on PID 1 remains to be
+  measured.
+- **Secure processor:** services that depend on the SAMU (keys, savedata, licences) get a layer of
+  "fake SBL" stubs with an explicit semantics for each operation. A stub does not pretend to succeed
+  where the original would return an error, and every use goes to tracing.
+- **Permissions:** Sony's policies instead of "everyone has root". The process identity is the
+  authinfo: 0x88 bytes, authid at +0, `caps[0..3]` at +0x08, `attrs[0..3]` at +0x28 (S16 (`op-5ry.20`)).
+  - **Source in the repository:** a declarative file `runtime/policies/authinfo.toml` with an entry
+    per binary (authid, caps, attrs, source `store:…` or `assumed:…`). The kernel sets a process's
+    authinfo at `exec` solely from this file; a test compares the file with the store.
+  - **Where the values come from:** the SELF header on the console disk gives only the authid and the
+    program type (plain text, without decryption); the full authinfo comes only from the console's
+    kernel, through syscall 607 (`get_self_auth_info`, during a dump) or 587 (`get_authinfo`, for a
+    running service). The current store has none of them, so until the dump tooling changes, the
+    entries are explicit assumptions.
+  - **State (op-gf6.5, `docs/research/m3-authinfo.md`):** the kernel does not read TOML: `tools/contracts`
+    compiles the file to `sce_authinfo_policy.h`, and `contracts.py check` keeps it consistent, also with
+    console records (`fixture:`). The binary is recognized by its vnode path relative to the jail root
+    (a walk along the vnode to `pr_root`), so the policy is as reliable as `/system`, which is read-only
+    and watched by the supervisor (`op-gf6.20`). An unknown binary gets the measured title profile
+    (authid 0, `caps[0]` bit 61, type 0); system processes have explicit assumptions. 587 and 610 have
+    console pid conventions (587: 0 = me, −1 = `ESRCH`; 610: −1 = me, 0 = `ENOSYS`); 607 stays `ENOSYS`
+    until the ABI is determined; a title that reads `machdep.idps` gets SIGSYS, as on the console.
+  - **What the kernel must answer:** 587, 607, 610 (`sceKernelGetProcessType`), the sysctl
+    `kern.proc.appinfo` (MIB {1,14,35,pid}, 0x48 B) and `machdep.idps`. The libraries check mainly bits
+    62, 61 and 60 in `caps[0]` and the range of the authid; e.g. libkernel with bit 62 gives threads a
+    default stack of 2 MiB.
+
+## Elements
+
+| Element | Location |
+|---|---|
+| `opsupervisor` | `runtime/supervisor` |
+| Service profile | `runtime/supervisor/profiles/*.toml` |
+| Sony's own IPC mechanisms | `sys/compat/sce/ipc_*` |
+| Fake SBL | `sys/compat/prospero/sbl` or a userspace service (decision after S15) |
+| Open services (M6) | `services/<name>` |
+
+## Interfaces
+
+- Supervisor ↔ system: jail, nullfs, procctl, kqueue.
+- Open service ↔ clients: exactly the protocol that the original uses, confirmed by a differential
+  test against the console.
+
+## What we do not do
+
+- We do not take over PID 1 until the start sequence is stable.
+- We do not normalise different transports into one protocol. The diagnostic layer normalises only
+  the events in tracing.
+- We do not implement a service based only on function names.
+
+## Unknowns
+
+- IPC transports and the service start order: S15 (`op-5ry.19`).
+- authinfo: S16 (`op-5ry.20`).
+- PS5 harness for observing services: S14 (`op-5ry.18`).
+
+## Sources
+
+- Technical plan v3, M4.3–M4.7, M6.

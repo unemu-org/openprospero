@@ -1,16 +1,16 @@
-# ADR-002 — Personality jako osobne `sysentvec`
+# ADR-002 — Personality as a separate `sysentvec`
 
-Status: przyjęte 2026-10-18 (decyzja właściciela przy przeniesieniu do docs/adr)
+Status: accepted 2026-10-18 (owner decision when moved to docs/adr)
 
-## Decyzja
+## Decision
 
-Orbis i Prospero mają własne tablice syscalli, typy i konwersje.
+Orbis and Prospero have their own syscall tables, types and conversions.
 
-## Konsekwencje
+## Consequences
 
-Natywne ABI FreeBSD pozostaje nietknięte, więc powłoka i narzędzia diagnostyczne działają zawsze.
+The native FreeBSD ABI stays untouched, so the shell and diagnostic tools always work.
 
-## Źródła
+## Sources
 
-- [OpenProspero — plan techniczny v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), sekcja „Decyzje architektoniczne”.
-- [01 System i warstwy](../architecture/01-system.md).
+- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- [01 System and layers](../architecture/01-system.md).

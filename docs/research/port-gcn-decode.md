@@ -1,152 +1,151 @@
-# Port z unemups4: dekoder instrukcji GCN GFX7 (`graphics/gcn`)
+# Port from unemups4: GCN GFX7 instruction decoder (`graphics/gcn`)
 
-Piąty fragment portu runtime GPU (`op-bmr.7`, ADR-008) i pierwszy fragment stosu shaderów. Data:
-2026-10-17. Gałąź `port/gcn-decode` od `9cafef5`. Crate `opgpu-gcn` w `graphics/gcn` (Rust,
-BSD-2-Clause, bez zależności, bez `unsafe`). Zakres: dekodowanie i disasembler. Interpreter i
-GCN→SPIR-V przyjdą później.
+The fifth piece of the GPU runtime port (`op-bmr.7`, ADR-008) and the first piece of the shader stack. Date:
+2026-10-17. Branch `port/gcn-decode` from `9cafef5`. Crate `opgpu-gcn` in `graphics/gcn` (Rust,
+BSD-2-Clause, no dependencies, no `unsafe`). Scope: decoding and the disassembler. The interpreter and
+GCN→SPIR-V will come later.
 
-Oznaczenia:
+Tags:
 
-- **MEASURED**: uruchomione tutaj (testy, LLVM, Mesa ACO);
-- **READ**: przeczytane w źródle pierwotnym;
-- **ASSUMED**: wniosek.
+- **MEASURED**: run here (tests, LLVM, Mesa ACO);
+- **READ**: read in the primary source;
+- **ASSUMED**: conclusion.
 
-## Wynik w skrócie
+## Summary
 
-**Dekoder przeniesiony: 1812 linii biblioteki pisanej ręcznie (bez testów) plus 1272 linie tablic
-generowanych z przewodnika AMD; 15 ustaleń przeglądu (14 poprawionych, 1 usunięte).**
+**The decoder was ported: 1812 lines of hand-written library code (without tests) plus 1272 lines of tables
+generated from the AMD guide; 15 review findings (14 fixed, 1 removed).**
 
-**Korpus LLVM: 20 724 instrukcje, 20 721 zgodnych, 3 różne.** Te 3 to przypadki, w których tekst
-LLVM jest stratny, a nasz zostaje.
+**LLVM corpus: 20 724 instructions, 20 721 match, 3 differ.** These 3 are cases where the LLVM text
+is lossy, and ours stays.
 
-**Prawdziwe shadery: 2401 instrukcji zdekodowanych, 0 nieznanych.**
+**Real shaders: 2401 instructions decoded, 0 unknown.**
 
-- **Typowany dekoder:**
-  - `decode(&[u32]) -> Result<Instruction, DecodeError>` zwraca format, opcode, pola typowane per
-    format i długość w dwordach;
-  - `decode_all` przechodzi cały program;
-  - każdy z 17 formatów GFX7: SOP2, SOPK, SOP1, SOPC, SOPP, SMRD, VOP2, VOP1, VOPC, VOP3 (a/b),
+- **Typed decoder:**
+  - `decode(&[u32]) -> Result<Instruction, DecodeError>` returns the format, opcode, fields typed per
+    format and the length in dwords;
+  - `decode_all` walks the whole program;
+  - each of the 17 GFX7 formats: SOP2, SOPK, SOP1, SOPC, SOPP, SMRD, VOP2, VOP1, VOPC, VOP3 (a/b),
     VINTRP, DS, MUBUF, MTBUF, MIMG, EXP, FLAT;
-  - stałe inline, literały (także SMRD-literal CI, `s_setreg_imm32_b32`, K w
-    `v_madmk/madak`) i wszystkie kody operandów;
-  - błąd ma nazwę:
+  - inline constants, literals (also SMRD-literal CI, `s_setreg_imm32_b32`, K in
+    `v_madmk/madak`) and all operand codes;
+  - errors have names:
     - `Empty`, `ReservedEncoding`, `UnknownOpcode`, `Truncated`;
     - `ReservedOperand`, `LiteralNotAllowed`, `ReservedExportTarget`;
-  - nie ma wartości „nieznana instrukcja” ani domyślnego zera za brakujący dword.
-- **Tablice opcodów** (1189 instrukcji) generowane z przewodnika AMD *Sea Islands Series
-  Instruction Set Architecture* (grudzień 2013), rozdział 13. Wyjątek: 4 poprawki potwierdzone
-  zarówno przez LLVM, jak i przez Mesa ACO (niżej).
-- **Disasembler w składni LLVM** (`_e32`/`_e64`, zakresy rejestrów, modyfikatory, `s_waitcnt`,
-  `sendmsg`, `hwreg`, formaty buforów, `swizzle`).
-- **Wyrocznia LLVM** (MEASURED): LLVM 21.1.8 z Homebrew (`llvm@21`), `llvm-mc -triple=amdgcn
+  - there is no "unknown instruction" value and no default zero for a missing dword.
+- **Opcode tables** (1189 instructions) generated from the AMD guide *Sea Islands Series
+  Instruction Set Architecture* (December 2013), chapter 13. Exception: 4 corrections confirmed
+  by both LLVM and Mesa ACO (below).
+- **Disassembler in LLVM syntax** (`_e32`/`_e64`, register ranges, modifiers, `s_waitcnt`,
+  `sendmsg`, `hwreg`, buffer formats, `swizzle`).
+- **LLVM oracle** (MEASURED): LLVM 21.1.8 from Homebrew (`llvm@21`), `llvm-mc -triple=amdgcn
   -mcpu=gfx701`.
-  - LLVM nie umie disasemblować GFX6/7 (`LLVM ERROR: disassembly not yet supported for
-    subtarget`, MEASURED także dla `bonaire`). Korpus powstaje więc odwrotnie: generator pisze
-    asembler dla każdego opcodu w wielu kształtach i szerokościach operandów, LLVM przyjmuje albo
-    odrzuca każdą linię i wypisuje tekst kanoniczny z kodowaniem.
-  - Test wymaga, by nasz dekoder dał długość LLVM, a nasz disasembler dokładnie tekst LLVM.
-  - LLVM przyjął 1185 z 1189 opcodów.
-  - Liverpool w LLVM: LLVM nie zna nazwy „Liverpool”. `gfx701` to w LLVM „hawaii”. Kodowanie
-    GFX7 jest wspólne dla `gfx700`–`gfx705`; w tym `bonaire`, którego używa korpus unemups4.
-- **Mesa ACO** (`aco_opcodes.py`, `fbae286fd75`): 1052 numery GFX7 zgodne z naszymi tablicami.
-  Różnice to tylko zmiany nazw (`v_add_co_u32` w miejsce `v_add_i32`) i 3 wpisy wyjaśnione niżej.
-- **Prawdziwe shadery:**
-  - korpus unemups4 (własny, bez danych Sony): 116 programów `.code.bin` i 87 opakowań `.sb`,
-    2401 instrukcji, 142 różne opcody, 0 błędów;
-  - shaderów z gier nie ma lokalnie: przechwycenia Celeste i LN to bufory poleceń, kodu shaderów
-    nie zawierają.
+  - LLVM cannot disassemble GFX6/7 (`LLVM ERROR: disassembly not yet supported for
+    subtarget`, MEASURED also for `bonaire`). The corpus is therefore built in reverse: the generator writes assembly for each opcode in many
+    shapes and operand widths, LLVM accepts or rejects each line and prints the canonical text with the encoding.
+  - The test requires our decoder to give LLVM's length, and our disassembler to give LLVM's text exactly.
+  - LLVM accepted 1185 of 1189 opcodes.
+  - Liverpool in LLVM: LLVM does not know the name "Liverpool". In LLVM `gfx701` is "hawaii". The GFX7 encoding
+    is shared by `gfx700`–`gfx705`, including `bonaire`, which the unemups4 corpus uses.
+- **Mesa ACO** (`aco_opcodes.py`, `fbae286fd75`): 1052 GFX7 numbers match our tables.
+  The differences are only name changes (`v_add_co_u32` instead of `v_add_i32`) and 3 entries explained below.
+- **Real shaders:**
+  - the unemups4 corpus (our own, no Sony data): 116 `.code.bin` programs and 87 `.sb` wrappers,
+    2401 instructions, 142 distinct opcodes, 0 errors;
+  - there are no game shaders locally: the Celeste and LN captures are command buffers and do not
+    contain shader code.
 
-## Pochodzenie i licencja
+## Origin and license
 
-- **Źródło portu:** unemups4 w commicie `677473512722cbbd675858418a4ca0a111344197`:
+- **Source of the port:** unemups4 at commit `677473512722cbbd675858418a4ca0a111344197`:
   - `crates/gcn/src/decoder.rs` (1020 l.), `inst.rs` (332), `operand.rs` (251),
     `opcodes.rs` (2406), `disasm.rs` (974);
-  - testy `crates/gcn/tests/decode.rs` i testy w tych plikach;
-  - korpus `crates/gcn/tests/corpus` czytany w miejscu.
-- **Co przeszło z unemups4:**
-  - podział formatów po bitach kodowania;
-  - pola i rozmiary per format;
+  - tests `crates/gcn/tests/decode.rs` and the tests in these files;
+  - the corpus `crates/gcn/tests/corpus` read in place.
+- **What came over from unemups4:**
+  - the split of formats by encoding bits;
+  - fields and sizes per format;
   - SMRD-literal CI;
-  - stała K w `madmk`/`madak`;
-  - lista VOP3b (zgodna z naszą);
-  - 248 nazwanych stałych opcodów (wszystkie numery zgodne z przewodnikiem, MEASURED);
-  - testy (`tests/from_unemups4.rs`, 14; oczekiwany tekst w składni LLVM).
-- **Co jest nowe:**
-  - tablice z przewodnika;
-  - wszystkie typowane pola;
-  - nazwane błędy;
-  - disasembler LLVM;
-  - wyrocznie LLVM i ACO.
-- **Licencja:**
-  - unemups4: właściciel licencjonuje na BSD-2-Clause przez ten port (zapis u koordynatora);
-  - przewodnik AMD jest czytany w miejscu (`oracles/amd/ci-isa.pdf` w unemups4) przez poppler
-    `pdftotext`; do repozytorium trafiają tylko numery i nazwy instrukcji (fakty) z notą o źródle
-    w `src/opcodes.rs`;
-  - `tests/data/aco_gfx7.txt` (dane z `aco_opcodes.py`, MIT, Valve Corporation) niesie notę MIT;
-  - `tests/data/llvm_corpus.txt` i `llvm_names.txt` to wyjście narzędzia LLVM (kodowania i tekst),
-    nie kod LLVM.
+  - the constant K in `madmk`/`madak`;
+  - the VOP3b list (matches ours);
+  - 248 named opcode constants (all numbers match the guide, MEASURED);
+  - tests (`tests/from_unemups4.rs`, 14; expected text in LLVM syntax).
+- **What is new:**
+  - the tables from the guide;
+  - all typed fields;
+  - named errors;
+  - the LLVM disassembler;
+  - the LLVM and ACO oracles.
+- **License:**
+  - unemups4: the owner licenses it under BSD-2-Clause through this port (recorded with the coordinator);
+  - the AMD guide is read in place (`oracles/amd/ci-isa.pdf` in unemups4) through poppler
+    `pdftotext`; only instruction numbers and names (facts) go into the repository, with a source note
+    in `src/opcodes.rs`;
+  - `tests/data/aco_gfx7.txt` (data from `aco_opcodes.py`, MIT, Valve Corporation) carries an MIT notice;
+  - `tests/data/llvm_corpus.txt` and `llvm_names.txt` are output of the LLVM tool (encodings and text),
+    not LLVM code.
 
-## Źródła prawdy
+## Sources of truth
 
-| Fakt | Źródło |
+| Fact | Source |
 |---|---|
-| Formaty, bity `ENCODE`, położenie pól, kody operandów | AMD Sea Islands ISA, rozdz. 13 (READ) |
-| Numery i nazwy opcodów | jw., rozdz. 13; rodziny VOPC z tabeli bazy i przesunięcia; poprawki niżej |
-| Długości, pola i tekst każdej formy | LLVM 21.1.8 `llvm-mc -mcpu=gfx701 -show-encoding` (MEASURED, korpus) |
-| Numery GFX7 | Mesa ACO `aco_opcodes.py` (MEASURED, `tests/tables.rs`) |
-| `flat_scratch_lo/hi` = kody 104/105 | LLVM (przewodnik: „reserved”) |
+| Formats, `ENCODE` bits, field positions, operand codes | AMD Sea Islands ISA, ch. 13 (READ) |
+| Opcode numbers and names | ditto, ch. 13; VOPC families from the base table and offsets; corrections below |
+| Lengths, fields and text of each form | LLVM 21.1.8 `llvm-mc -mcpu=gfx701 -show-encoding` (MEASURED, corpus) |
+| GFX7 numbers | Mesa ACO `aco_opcodes.py` (MEASURED, `tests/tables.rs`) |
+| `flat_scratch_lo/hi` = codes 104/105 | LLVM (guide: "reserved") |
 
 ## Review log
 
-| # | Miejsce w unemups4 | Ustalenie | Akcja |
+| # | Place in unemups4 | Finding | Action |
 |---|---|---|---|
-| 1 | `decoder.rs` `decode_one`/`unknown()`, `Inst::Unknown`; `lib.rs` („unrecognized encoding becomes Inst::Unknown … the walk continues”) | Nieznane kodowanie lub opcode to wartość, a przejście idzie dalej o 1 albo 2 dwordy | **poprawione**: `DecodeError::{ReservedEncoding, UnknownOpcode}`; `decode_all` zatrzymuje się na pierwszym błędzie i podaje jego offset |
-| 2 | `decoder.rs` `0b110111 => unknown_two_dwords` | FLAT (GFX7, `[31:26] = 110111`) traktowany jako nieznany | **poprawione**: format FLAT, 46 opcodów, wszystkie pola |
-| 3 | `operand.rs` `decode_src` | 104/105, 108–123 (TBA/TMA/TTMP), 251/252 (VCCZ/EXECZ), 254 (LDS direct) jako `Raw` | **poprawione**: nazwane operandy (104/105 jak w LLVM: `flat_scratch_lo/hi`) |
-| 4 | `operand.rs` (`other => Operand::Raw`) | Kody zarezerwowane (125, 209–239, 248–250, 254 w polu skalarnym) bez błędu | **poprawione**: `ReservedOperand` |
-| 5 | `decoder.rs` `decode_vop3` | Kod 255 w VOP3 dawał `Literal(0)` bez czytania dworda. GFX7 nie ma literału w VOP3 (LLVM: „literal operands are not supported”) | **poprawione**: `LiteralNotAllowed` |
-| 6 | `decoder.rs` SOPK | `s_setreg_imm32_b32` ma literał 32-bit; unemups4 liczył 1 dword, więc kolejna instrukcja była zła | **poprawione** |
-| 7 | `decoder.rs` (`words.get(..).unwrap_or(0)` w literałach, VOP3 w1, DS, MUBUF, MIMG, EXP, K) i `decode_all` (przycinanie `size_dwords`) | Brakujący dword czytany jako 0, a rozmiar przycinany po cichu | **poprawione**: `Truncated { format, need, have }` |
-| 8 | `decoder.rs` `decode_smrd` | Literał SMRD tylko przy `words.len() >= 2`, w przeciwnym razie offset 0xFF jako zwykły immediate | **poprawione**: `Truncated` |
-| 9 | `decoder.rs` `decode_vop2` | `v_readlane_b32`/`v_writelane_b32`: pola VDST/VSRC1 z kodem SGPR dekodowane jako VGPR | **poprawione**: kody skalarne dla tych pól |
-| 10 | `inst.rs` `Mubuf`/`Mtbuf`/`Mimg` | Brak pól GLC, SLC, TFE, LDS (bufory) oraz GLC, SLC, R128, TFE, LWE (MIMG) | **poprawione**: wszystkie pola z przewodnika |
-| 11 | `decoder.rs` `decode_mubuf` | SOFFSET = 255 zostawał jako `Raw(255)` | **poprawione**: `LiteralNotAllowed` |
-| 12 | `inst.rs` `ExportTarget::Raw` | Cele 10, 11, 16–31 to wartość | **poprawione**: `ReservedExportTarget` |
-| 13 | `opcodes.rs` | 248 nazwanych stałych z 1189 opcodów GFX7 (21%). Numery zgodne, nazwy w stylu LLVM (`v_cmp_ne_i32`) | **poprawione**: pełne tablice z przewodnika |
-| 14 | `disasm.rs` | Własna składnia: bez `_e32`/`_e64`, 64-bit jako pojedynczy rejestr (`s_mov_b64 s0, exec_lo`), baza `s_buffer_load` jako para (`s[0:1]`; to V#, cztery SGPR) | **poprawione**: składnia LLVM, sprawdzona korpusem |
-| 15 | `decoder.rs` `TRACE_ENV`, `trace_enabled`, `tracing::info!` | Śledzenie sterowane zmienną środowiskową w dekoderze | **usunięte** (dekoder jest czysty; śledzenie należy do wołającego) |
+| 1 | `decoder.rs` `decode_one`/`unknown()`, `Inst::Unknown`; `lib.rs` ("unrecognized encoding becomes Inst::Unknown … the walk continues") | An unknown encoding or opcode is a value, and the walk moves on by 1 or 2 dwords | **fixed**: `DecodeError::{ReservedEncoding, UnknownOpcode}`; `decode_all` stops at the first error and reports its offset |
+| 2 | `decoder.rs` `0b110111 => unknown_two_dwords` | FLAT (GFX7, `[31:26] = 110111`) treated as unknown | **fixed**: FLAT format, 46 opcodes, all fields |
+| 3 | `operand.rs` `decode_src` | 104/105, 108–123 (TBA/TMA/TTMP), 251/252 (VCCZ/EXECZ), 254 (LDS direct) as `Raw` | **fixed**: named operands (104/105 as in LLVM: `flat_scratch_lo/hi`) |
+| 4 | `operand.rs` (`other => Operand::Raw`) | Reserved codes (125, 209–239, 248–250, 254 in the scalar field) without an error | **fixed**: `ReservedOperand` |
+| 5 | `decoder.rs` `decode_vop3` | Code 255 in VOP3 gave `Literal(0)` without reading a dword. GFX7 has no literal in VOP3 (LLVM: "literal operands are not supported") | **fixed**: `LiteralNotAllowed` |
+| 6 | `decoder.rs` SOPK | `s_setreg_imm32_b32` has a 32-bit literal; unemups4 counted 1 dword, so the next instruction was wrong | **fixed** |
+| 7 | `decoder.rs` (`words.get(..).unwrap_or(0)` in literals, VOP3 w1, DS, MUBUF, MIMG, EXP, K) and `decode_all` (trimming `size_dwords`) | A missing dword read as 0, and the size silently trimmed | **fixed**: `Truncated { format, need, have }` |
+| 8 | `decoder.rs` `decode_smrd` | SMRD literal only when `words.len() >= 2`, otherwise offset 0xFF as a plain immediate | **fixed**: `Truncated` |
+| 9 | `decoder.rs` `decode_vop2` | `v_readlane_b32`/`v_writelane_b32`: VDST/VSRC1 fields with an SGPR code decoded as VGPR | **fixed**: scalar codes for these fields |
+| 10 | `inst.rs` `Mubuf`/`Mtbuf`/`Mimg` | No GLC, SLC, TFE, LDS fields (buffers) or GLC, SLC, R128, TFE, LWE (MIMG) | **fixed**: all fields from the guide |
+| 11 | `decoder.rs` `decode_mubuf` | SOFFSET = 255 stayed as `Raw(255)` | **fixed**: `LiteralNotAllowed` |
+| 12 | `inst.rs` `ExportTarget::Raw` | Targets 10, 11, 16–31 are a value | **fixed**: `ReservedExportTarget` |
+| 13 | `opcodes.rs` | 248 named constants out of 1189 GFX7 opcodes (21%). Numbers match, names in LLVM style (`v_cmp_ne_i32`) | **fixed**: full tables from the guide |
+| 14 | `disasm.rs` | Own syntax: no `_e32`/`_e64`, 64-bit as a single register (`s_mov_b64 s0, exec_lo`), `s_buffer_load` base as a pair (`s[0:1]`; this is a V#, four SGPRs) | **fixed**: LLVM syntax, checked by the corpus |
+| 15 | `decoder.rs` `TRACE_ENV`, `trace_enabled`, `tracing::info!` | Tracing controlled by an environment variable in the decoder | **removed** (the decoder is clean; tracing belongs to the caller) |
 
-Liczba: 15 ustaleń; poprawione 1–14 (14); usunięte 15 (1).
+Count: 15 findings; fixed 1–14 (14); removed 15 (1).
 
-### Różnice przewodnika AMD względem LLVM i ACO
+### Differences between the AMD guide and LLVM and ACO
 
-Każda poprawka ma potwierdzenie obu kompilatorów. Oba działają na sprzęcie GFX7.
+Each correction has confirmation from both compilers. Both run on GFX7 hardware.
 
-| Miejsce w przewodniku | Przewodnik | LLVM 21 i ACO | Decyzja |
+| Place in the guide | Guide | LLVM 21 and ACO | Decision |
 |---|---|---|---|
-| MIMG, rozdz. 12 i 13 | `IMAGE_GATHER4_L/B/B_CL/LZ/C/C_CL` = 66–71 | 68–73. ACO ma przy tym komentarz „following instructions have different opcodes according to ISA sheet” | numery LLVM/ACO (MEASURED: korpus, `tests/tables.rs`) |
-| DS, rozdz. 12 i 13 | `DS_WRITE_SRC2_B32/B64` = 140/204 | 141/205 | numery LLVM/ACO |
-| VOP3, rozdz. 13 | Brak form VOP3 dla nowości CI w VOP1 (`V_TRUNC/CEIL/RNDNE/FLOOR_F64`, `V_LOG/EXP_LEGACY_F32`) | VOP1 + 384 | dodane |
-| VOP3b, rozdz. 13 | `V_MAD_U64_U32`/`V_MAD_I64_I32` nie na liście VOP3b, choć opis mówi `{vcc_out,D.u64}` | układ VOP3b | VOP3b |
-| VOPC, rozdz. 12 i 13 | Porównania całkowite `LG`, `TRU` | LLVM: `ne`, `t` (unemups4 też `ne`) | nazwa z przewodnika w tablicy, pisownia LLVM w disasemblerze |
-| Kody 104/105 | „reserved” | LLVM: `flat_scratch_lo/hi` | jak LLVM |
-| MUBUF, rozdz. 13 | pole `OP` opisane jako `[15:8]` | `[24:18]` (LLVM, ACO, unemups4) | `[24:18]` (literówka przewodnika) |
-| DS 24 w tekście PDF | `DS_GWS_SEMA_RELEASE_ALLGDS` | `ds_gws_sema_release_all` | artefakt ekstrakcji, poprawiony w generatorze |
+| MIMG, ch. 12 and 13 | `IMAGE_GATHER4_L/B/B_CL/LZ/C/C_CL` = 66–71 | 68–73. ACO also has the comment "following instructions have different opcodes according to ISA sheet" | LLVM/ACO numbers (MEASURED: corpus, `tests/tables.rs`) |
+| DS, ch. 12 and 13 | `DS_WRITE_SRC2_B32/B64` = 140/204 | 141/205 | LLVM/ACO numbers |
+| VOP3, ch. 13 | No VOP3 forms for the CI additions in VOP1 (`V_TRUNC/CEIL/RNDNE/FLOOR_F64`, `V_LOG/EXP_LEGACY_F32`) | VOP1 + 384 | added |
+| VOP3b, ch. 13 | `V_MAD_U64_U32`/`V_MAD_I64_I32` not on the VOP3b list, although the description says `{vcc_out,D.u64}` | VOP3b layout | VOP3b |
+| VOPC, ch. 12 and 13 | Integer comparisons `LG`, `TRU` | LLVM: `ne`, `t` (unemups4 also `ne`) | guide name in the table, LLVM spelling in the disassembler |
+| Codes 104/105 | "reserved" | LLVM: `flat_scratch_lo/hi` | as LLVM |
+| MUBUF, ch. 13 | `OP` field described as `[15:8]` | `[24:18]` (LLVM, ACO, unemups4) | `[24:18]` (typo in the guide) |
+| DS 24 in the PDF text | `DS_GWS_SEMA_RELEASE_ALLGDS` | `ds_gws_sema_release_all` | extraction artifact, fixed in the generator |
 
-Zostawione bez zmian (MEASURED):
+Left unchanged (MEASURED):
 
-- LLVM nie przyjmuje 4 opcodów z przewodnika:
-  - VOP3 `v_readlane_b32` (257), `v_writelane_b32` (258), `v_readfirstlane_b32` (386): LLVM ma
-    te instrukcje tylko jako VOP1/VOP2 („e64 variant of this instruction is not supported”);
+- LLVM does not accept 4 opcodes from the guide:
+  - VOP3 `v_readlane_b32` (257), `v_writelane_b32` (258), `v_readfirstlane_b32` (386): LLVM has
+    these instructions only as VOP1/VOP2 ("e64 variant of this instruction is not supported");
   - `ds_condxchg32_rtn_b128` (253).
-- ACO ma 3 wpisy, których nie mamy:
-  - `s_mov_fed_b32` (SOP1 53; nie ma go ani przewodnik, ani LLVM dla GFX7);
-  - VOP3 288/289 (`v_madmk/madak_f32`): ACO numeruje każdy VOP2 mechanicznie, a te nie mają formy
-    VOP3.
+- ACO has 3 entries we do not have:
+  - `s_mov_fed_b32` (SOP1 53; neither the guide nor LLVM has it for GFX7);
+  - VOP3 288/289 (`v_madmk/madak_f32`): ACO numbers every VOP2 mechanically, and these have no
+    VOP3 form.
 
-### Pokrycie
+### Coverage
 
-| Format | Opcody (przewodnik + poprawki) | Przyjęte przez LLVM | W ACO GFX7 | Instrukcje w korpusie LLVM |
+| Format | Opcodes (guide + corrections) | Accepted by LLVM | In ACO GFX7 | Instructions in the LLVM corpus |
 |---|---|---|---|---|
 | SOP2 | 43 | 43 | 43 | 1535 |
 | SOPK | 20 | 20 | 20 | 66 |
@@ -165,72 +164,71 @@ Zostawione bez zmian (MEASURED):
 | MIMG | 92 | 92 | 92 | 2448 |
 | EXP | 1 | 1 | 1 | 104 |
 | FLAT | 46 | 46 | 46 | 253 |
-| **Razem** | **1189** | **1185** | 1055 | **20 724** |
+| **Total** | **1189** | **1185** | 1055 | **20 724** |
 
-Każda instrukcja korpusu dekoduje się z długością LLVM. 20 721 disasembluje się dokładnie do
-tekstu LLVM. Pozostałe 3 to `ds_swizzle_b32` z offsetem 0x7fff: maski AND, OR i XOR są wszystkie
-ustawione i żaden ciąg `swizzle(BITMASK_PERM, ...)` tego nie wyrazi. LLVM pisze `"00000"`, co po
-ponownym złożeniu daje offset 0 (MEASURED). My wypisujemy surowy offset.
+Every corpus instruction decodes with LLVM's length. 20 721 disassemble exactly to
+LLVM's text. The remaining 3 are `ds_swizzle_b32` with offset 0x7fff: the AND, OR and XOR masks are all
+set and no `swizzle(BITMASK_PERM, ...)` string can express this. LLVM writes `"00000"`, which when
+reassembled gives offset 0 (MEASURED). We print the raw offset.
 
-ACO zna mniej opcodów VOPC i VOP2, bo nie definiuje rodzin `v_cmps*` ani kilku operacji VOP2, a
-liczy tylko instrukcje, które generuje. VOP3 w ACO liczy formy mechaniczne.
+ACO knows fewer VOPC and VOP2 opcodes, because it does not define the `v_cmps*` families or some VOP2
+operations, and it counts only the instructions it generates. VOP3 in ACO counts mechanical forms.
 
-### Konwencje disasemblera (MEASURED na korpusie)
+### Disassembler conventions (MEASURED on the corpus)
 
-- **Szerokości rejestrów nie są kodowane.** Wynikają z nazwy instrukcji (`widths::alu`,
-  `widths::mem_data`) i są sprawdzone na każdej instrukcji korpusu.
-- **Adres MIMG.** Liczba dwordów adresu nie jest zakodowana: sprzęt bierze ją z instrukcji i
-  stanu. Wypisujemy ją według konwencji `mimg_addr_dwords`: dwie współrzędne, +1 za `da`, `mip`,
-  `o`, `b`, `c`, `l`, `cl`, +4 za `d`/`cd`. LLVM przyjmuje 1–12. Generator korpusu używa tej
-  samej konwencji, więc ten jeden szczegół nie jest weryfikowany przez LLVM.
-- **Skąd tekst LLVM.** LLVM drukuje część immediate'ów tak, jak je zapisano: offsety skoków SOPP
-  i `s_endpgm`. Generator zapisuje je naszą pisownią: skoki ze znakiem, reszta jak drukuje LLVM
-  (dziesiętnie do 64, wyżej szesnastkowo).
-- **`s_waitcnt`.** Bity spoza trzech liczników są pomijane, jak w LLVM i w sprzęcie.
+- **Register widths are not encoded.** They follow from the instruction name (`widths::alu`,
+  `widths::mem_data`) and are checked on every corpus instruction.
+- **MIMG address.** The number of address dwords is not encoded: the hardware takes it from the instruction and
+  state. We print it according to the `mimg_addr_dwords` convention: two coordinates, +1 for `da`, `mip`,
+  `o`, `b`, `c`, `l`, `cl`, +4 for `d`/`cd`. LLVM accepts 1–12. The corpus generator uses the
+  same convention, so this one detail is not verified by LLVM.
+- **Where the LLVM text comes from.** LLVM prints some immediates as written: the SOPP jump offsets
+  and `s_endpgm`. The generator writes them in our spelling: signed jumps, the rest as LLVM prints them
+  (decimal up to 64, hexadecimal above).
+- **`s_waitcnt`.** Bits outside the three counters are skipped, as in LLVM and in the hardware.
 
 ## API
 
 - `decode(&[u32]) -> Result<Instruction, DecodeError>`.
 - `decode_all(&[u32]) -> Result<Vec<(usize, Instruction)>, (usize, DecodeError)>`.
-- `Instruction { format, op, body, dwords }` z `name()`; `Body` per format z polami przewodnika.
-- `Operand` (SGPR, VGPR, rejestry nazwane, `Int`, `Float`, `Literal`, `Vccz`/`Execz`/`Scc`,
+- `Instruction { format, op, body, dwords }` with `name()`; `Body` per format with the guide's fields.
+- `Operand` (SGPR, VGPR, named registers, `Int`, `Float`, `Literal`, `Vccz`/`Execz`/`Scc`,
   `LdsDirect`).
-- `opcodes::{SOP2, …, FLAT, VOP3B}` i `Format::name(op)`.
+- `opcodes::{SOP2, …, FLAT, VOP3B}` and `Format::name(op)`.
 - `disasm(&Instruction) -> String`, `disasm::llvm_name`, `disasm::mimg_addr_dwords`.
 
-## Testy (MEASURED)
+## Tests (MEASURED)
 
-`cargo test`: 20 testów i 1 ignorowany. `cargo clippy --all-targets -- -D warnings`,
-`cargo fmt --check` i `cargo doc` są czyste. Generatory dają identyczne bajty przy ponownym
-uruchomieniu (`cmp`).
+`cargo test`: 20 tests and 1 ignored. `cargo clippy --all-targets -- -D warnings`,
+`cargo fmt --check` and `cargo doc` are clean. The generators produce identical bytes on a rerun (`cmp`).
 
-- `tests/llvm_corpus.rs`: 20 724 kodowania LLVM; wynik per format.
+- `tests/llvm_corpus.rs`: 20 724 LLVM encodings; result per format.
 - `tests/tables.rs`:
-  - LLVM odrzuca dokładnie 4 opcody;
-  - 1052 numery ACO zgodne, z jawną listą aliasów i 3 wyjątkami.
+  - LLVM rejects exactly 4 opcodes;
+  - 1052 ACO numbers match, with an explicit list of aliases and 3 exceptions.
 - `tests/errors.rs`:
-  - każdy nazwany błąd;
-  - 400 000 pseudolosowych strumieni bez paniki, z długością w granicach i niepustym tekstem.
+  - every named error;
+  - 400 000 pseudo-random streams without a panic, with the length within bounds and non-empty text.
 - `tests/from_unemups4.rs` (14).
 - `src/operand.rs` (1).
 - `tests/shaders.rs` (`#[ignore]`):
-  - uruchomienie: `UNEMUPS4=… cargo test --test shaders -- --ignored`;
-  - zła ścieżka albo brak zmiennej kończą test błędem.
+  - run: `UNEMUPS4=… cargo test --test shaders -- --ignored`;
+  - a wrong path or a missing variable makes the test fail.
 
-Odtworzenie:
+Reproduction:
 
-- tablice: `CI_ISA_PDF=… python3 -I gen/isa_tables.py` (wymaga poppler `pdftotext` z Homebrew i
+- tables: `CI_ISA_PDF=… python3 -I gen/isa_tables.py` (requires poppler `pdftotext` from Homebrew and
   `rustfmt`);
-- korpus: `LLVM_MC=/opt/homebrew/opt/llvm@21/bin/llvm-mc python3 -I oracle/llvm_corpus.py`
-  (około 1 s);
+- corpus: `LLVM_MC=/opt/homebrew/opt/llvm@21/bin/llvm-mc python3 -I oracle/llvm_corpus.py`
+  (about 1 s);
 - ACO: `MESA=~/src/orbis-ports/mesa-ps4 python3 -I oracle/aco_check.py`.
 
-## Otwarte
+## Open
 
-- **Shadery z gier:** żadnego lokalnie. Krok na Legionie: zrzucić kod VS/PS z adresów
-  `SPI_SHADER_PGM_*` (opgpu-drawstate) z działającej gry i przepuścić przez `decode_all`.
-- **Druga wyrocznia disasemblera** (CLRX, GPL, tylko jako narzędzie poza repozytorium) potwierdziłaby
-  adresy MIMG i konwencje SOPP, których LLVM nie sprawdza.
-- **`s_mov_fed_b32`** (ACO: GFX7 0x35): brak w przewodniku i w LLVM. Do sprawdzenia na konsoli.
-- **Formy VOP3 `v_readlane`/`v_writelane`/`v_readfirstlane`:** przewodnik je wymienia, LLVM nie.
-  Do sprawdzenia, czy sprzęt je przyjmuje.
+- **Game shaders:** none locally. Step on the Legion: dump the VS/PS code from the addresses in
+  `SPI_SHADER_PGM_*` (opgpu-drawstate) from a running game and pass it through `decode_all`.
+- **A second disassembler oracle** (CLRX, GPL, used only as a tool outside the repository) would confirm the
+  MIMG addresses and SOPP conventions that LLVM does not check.
+- **`s_mov_fed_b32`** (ACO: GFX7 0x35): absent from the guide and from LLVM. To be checked on the console.
+- **VOP3 forms of `v_readlane`/`v_writelane`/`v_readfirstlane`:** the guide lists them, LLVM does not.
+  To be checked whether the hardware accepts them.

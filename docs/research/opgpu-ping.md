@@ -1,185 +1,184 @@
-# opgpu ping: ID virtio, sterownik opgpu(4) i pusty komunikat przez vhost-user
+# opgpu ping: virtio ID, the opgpu(4) driver and an empty message over vhost-user
 
-Zadania `op-5ry.33` (ID virtio, sterownik gościa, pomiar) i `op-bmr.8` (przepis buildu QEMU na
-macOS, łatka do upstreamu). Data: 2026-10-17. Mac (M5 Pro, macOS 27), QEMU 11.1.2 budowany przez
-`tools/qemu/build-qemu-macos.sh`, TCG, `-cpu EPYC-Rome`, 4 vCPU. Gałąź `spike/opgpu-ping` od
+Tasks `op-5ry.33` (virtio ID, guest driver, measurement) and `op-bmr.8` (QEMU build recipe on
+macOS, patch for upstream). Date: 2026-10-17. Mac (M5 Pro, macOS 27), QEMU 11.1.2 built by
+`tools/qemu/build-qemu-macos.sh`, TCG, `-cpu EPYC-Rome`, 4 vCPU. Branch `spike/opgpu-ping` from
 `5d0bc39`.
 
-Oznaczenia:
+Markers:
 
-- **MEASURED**: uruchomione tutaj;
-- **READ**: przeczytane w kodzie QEMU, FreeBSD albo w specyfikacji virtio;
-- **ASSUMED**: wniosek.
+- **MEASURED**: run here;
+- **READ**: read in the QEMU or FreeBSD code, or in the virtio specification;
+- **ASSUMED**: a conclusion.
 
-## Sprzeczności z architekturą (najpierw)
+## Contradictions with the architecture (first)
 
-1. **Rozdział 09 mówi o „własnym ID urządzenia virtio ≤ 63”. Stockowe QEMU przyjmuje jednak tylko
-   ID, które zna z nazwy** (READ, MEASURED):
-   - `virtio_init()` woła `virtio_id_to_name()` (`hw/virtio/virtio.c:204-209`, 3796). Ta funkcja
-     ma `assert` na indeks w tablicy `virtio_device_names[]` i na niepustą nazwę.
-   - `vhost-user-test-device-pci,virtio-id=63` kończy QEMU od razu:
+1. **Chapter 09 speaks of "its own virtio device ID ≤ 63". However, stock QEMU accepts only IDs that it
+   knows by name** (READ, MEASURED):
+   - `virtio_init()` calls `virtio_id_to_name()` (`hw/virtio/virtio.c:204-209`, 3796). This function
+     has an `assert` on the index into the `virtio_device_names[]` table and on a non-empty name.
+   - `vhost-user-test-device-pci,virtio-id=63` ends QEMU at once:
      `Assertion failed: (device_id < G_N_ELEMENTS(virtio_device_names)), function virtio_id_to_name`.
-   - Tablica kończy się na 45 (SPI). ID 14, 15 i 42–44 też nie mają w niej nazwy. Wolnych ID
-     46–63 nie da się więc użyć bez drugiej zmiany w QEMU.
-   - Nie robię tej zmiany (ADR-011: jedna łatka). Wybrałem ID z tablicy QEMU, którego nie
-     obsługuje żaden sterownik (sekcja 2).
-   - Jeśli architekt woli „prawdziwe” wolne ID (np. 63), potrzebna jest druga, 1–2-liniowa łatka
-     QEMU. Upstream raczej by jej nie przyjął w tej postaci (ASSUMED).
-2. **Innych zmian w QEMU nie było.** Pomiar szedł na tej samej łatce `vhost-user-kick-pipe.patch`.
-   Łatkę proponowaną do upstreamu też przetestowałem (sekcja 1).
+   - The table ends at 45 (SPI). IDs 14, 15 and 42–44 also have no name in it. Free IDs
+     46–63 therefore cannot be used without a second change in QEMU.
+   - I am not making this change (ADR-011: one patch). I chose an ID from the QEMU table that no
+     driver supports (section 2).
+   - If the architect prefers a "real" free ID (e.g. 63), a second, 1–2-line QEMU patch is needed.
+     Upstream would probably not accept it in this form (ASSUMED).
+2. **There were no other changes in QEMU.** The measurement ran on the same
+   `vhost-user-kick-pipe.patch` patch. I also tested the patch proposed for upstream (section 1).
 
-## Wynik w skrócie
+## Summary
 
-**opgpu ping działa. W TCG pusty komunikat z przerwaniem ma medianę 45 µs (p99 81 µs). Sam przejazd
-przez kolejkę bez przerwania trwa 3–4 µs.**
+**opgpu ping works. In TCG, an empty message with an interrupt has a median of 45 µs (p99 81 µs). The
+trip through the queue alone, without an interrupt, takes 3–4 µs.**
 
-10 000 pingów na konfigurację, po 1000 pingów rozgrzewki (MEASURED, `tests/vhost/run_ping.py`,
+10 000 pings per configuration, after 1000 warm-up pings (MEASURED, `tests/vhost/run_ping.py`,
 `~/src/orbkit-dev/obj/png/results-10k-upstreampatch.json`):
 
-| Back end | EVENT_IDX | Gość czeka | mediana µs | p99 µs | min | max | błędy |
+| Back end | EVENT_IDX | Guest waits | median µs | p99 µs | min | max | errors |
 |---|---|---|---|---|---|---|---|
-| kick (czeka na kick) | tak | przerwanie | **45** | **81** | 5 | 175 | 0 |
-| kick | tak | spin na used | 3 | 6 | 1 | 92 | 0 |
-| kick | nie | przerwanie | 47 | 88 | 1 | 337 | 0 |
-| kick | nie | spin na used | 4 | 11 | 2 | 115 | 0 |
-| poll (busy-poll avail) | tak | przerwanie | 1 | 55 | 0 | 178 | 0 |
-| poll | tak | spin na used | 1 | 9 | 0 | 174 | 0 |
-| poll | nie | przerwanie | 35 | 73 | 0 | 175 | 0 |
-| poll | nie | spin na used | ≤1 | 3 | 0 | 47 | 0 |
+| kick (waits for kick) | yes | interrupt | **45** | **81** | 5 | 175 | 0 |
+| kick | yes | spin on used | 3 | 6 | 1 | 92 | 0 |
+| kick | no | interrupt | 47 | 88 | 1 | 337 | 0 |
+| kick | no | spin on used | 4 | 11 | 2 | 115 | 0 |
+| poll (busy-poll avail) | yes | interrupt | 1 | 55 | 0 | 178 | 0 |
+| poll | yes | spin on used | 1 | 9 | 0 | 174 | 0 |
+| poll | no | interrupt | 35 | 73 | 0 | 175 | 0 |
+| poll | no | spin on used | ≤1 | 3 | 0 | 47 | 0 |
 
-Powtórka z łatką `kick-pipe` (domyślną) dla back endu kick daje te same liczby: 45/84, 4/10,
+A repeat with the `kick-pipe` patch (the default) for the kick back end gives the same numbers: 45/84, 4/10,
 43/81, 4/11 µs (`~/src/orbkit-dev/obj/pngk`).
 
-Rozdzielczość: TSC gościa w TCG ma kroki 1 µs (MEASURED: wszystkie wyniki są wielokrotnościami
-1000 ns). Mediany „1” i „≤1” znaczą więc „poniżej rozdzielczości”.
+Resolution: the guest TSC in TCG has 1 µs steps (MEASURED: all results are multiples of
+1000 ns). Medians "1" and "≤1" therefore mean "below resolution".
 
-Wnioski (ASSUMED z tabeli):
+Conclusions (ASSUMED from the table):
 
-- **Koszt to przerwanie, nie kolejka.** Kick gościa (zapis MMIO, potok, `poll` w back endzie)
-  plus odpowiedź kosztuje około 3–4 µs. Przerwanie do gościa kosztuje około 40 µs: zapis do potoku
-  call, główna pętla QEMU, MSI-X, przerwanie w TCG, wątek przerwań i `wakeup`.
-- **EVENT_IDX sam nie pomaga, gdy jest jeden komunikat w locie** (45 wobec 47 µs). Pomaga przy
-  back endzie z pollingiem: odpowiedź przychodzi, zanim gość zaśnie. `virtqueue_enable_intr`
-  zwraca wtedy „już jest” i przerwanie nie jest potrzebne (mediana 1 µs, gość dostał 4877
-  przerwań na 22 000 żądań).
-- **Dla opgpu:** pętla submitów z spinem po stronie gościa albo z back endem w pollingu schodzi
-  do pojedynczych µs. Ścieżka z przerwaniem (fence → equeue) kosztuje w TCG około 45 µs na zdarzenie.
-  Na KVM spodziewam się dużo mniej (irqfd), co pokażą kroki na Legionie.
+- **The cost is the interrupt, not the queue.** A guest kick (MMIO write, pipe, `poll` in the back end)
+  plus the response costs about 3–4 µs. An interrupt to the guest costs about 40 µs: a write to the
+  call pipe, the QEMU main loop, MSI-X, the interrupt in TCG, the interrupt thread and `wakeup`.
+- **EVENT_IDX alone does not help when there is one message in flight** (45 against 47 µs). It helps
+  with a polling back end: the response arrives before the guest sleeps. `virtqueue_enable_intr`
+  then returns "already pending" and no interrupt is needed (median 1 µs, the guest received 4877
+  interrupts for 22 000 requests).
+- **For opgpu:** a submit loop with a spin on the guest side, or with a polling back end, drops to
+  single-digit µs. The interrupt path (fence → equeue) costs about 45 µs per event in TCG.
+  On KVM I expect much less (irqfd); the steps on the Legion will show it.
 
-## 1. Build QEMU na macOS i łatka do upstreamu (`op-bmr.8`)
+## 1. QEMU build on macOS and the patch for upstream (`op-bmr.8`)
 
-`tools/qemu/build-qemu-macos.sh` (MEASURED, oba warianty zbudowane i uruchomione):
+`tools/qemu/build-qemu-macos.sh` (MEASURED, both variants built and run):
 
-- przypięta wersja: `v11.1.2`, commit `4fc49f46dc95…`; skrypt sprawdza HEAD i nie resetuje drzewa;
-- klonuje do `~/src/orbkit-dev/qemu-src`, jeśli go nie ma;
-- nakłada łatkę idempotentnie: `QEMU_PATCH=kick-pipe` (domyślnie, łatka z rejestru ADR-011) albo
-  `QEMU_PATCH=upstream`; przełącza się między nimi i odmawia, gdy drzewo ma inne zmiany;
+- pinned version: `v11.1.2`, commit `4fc49f46dc95…`; the script checks HEAD and does not reset the tree;
+- clones into `~/src/orbkit-dev/qemu-src` if it is not there;
+- applies the patch idempotently: `QEMU_PATCH=kick-pipe` (default, patch from the ADR-011 register) or
+  `QEMU_PATCH=upstream`; it switches between them and refuses when the tree has other changes;
 - configure: `--enable-vhost-user --disable-vhost-net --enable-slirp --disable-docs
   --disable-werror --target-list=x86_64-softmmu`;
-- instaluje do `~/src/orbkit-dev/qemu-vhost` i sprawdza, że jest `vhost-user-test-device-pci`;
-- przebudowa po zmianie łatki trwa około 20 s.
+- installs into `~/src/orbkit-dev/qemu-vhost` and checks that `vhost-user-test-device-pci` is there;
+- a rebuild after a patch change takes about 20 s.
 
-`tools/qemu/run.sh`: `QEMU_VHOST=1` wybiera `$QEMU_PREFIX/bin/qemu-system-x86_64`
-(domyślnie `~/src/orbkit-dev/qemu-vhost`), o ile `QEMU` nie jest ustawione.
+`tools/qemu/run.sh`: `QEMU_VHOST=1` selects `$QEMU_PREFIX/bin/qemu-system-x86_64`
+(default `~/src/orbkit-dev/qemu-vhost`), as long as `QEMU` is not set.
 
-**Łatka do upstreamu**: `tools/qemu/patches/upstream/0001-vhost-user-inject-kick-through-the-notifier.patch`.
+**Patch for upstream**: `tools/qemu/patches/upstream/0001-vhost-user-inject-kick-through-the-notifier.patch`.
 
-- Zamiast ignorować `EBADF`, `vhost_user_set_vring_kick()` ustawia host notifier kolejki
+- Instead of ignoring `EBADF`, `vhost_user_set_vring_kick()` sets the queue's host notifier
   (`event_notifier_set(virtio_queue_get_host_notifier(virtio_get_queue(dev->vdev, file->index)))`).
-  `event_notifier_set()` pisze do końca zapisu, ponawia przy `EINTR` i traktuje `EAGAIN` jak sukces.
-- Na Linuksie to ten sam zapis do tego samego eventfd.
-- `file->index` to bezwzględny indeks kolejki: `vhost_user_get_vq_index()` zwraca `idx` bez zmian
-  (READ, `hw/virtio/vhost-user.c:2699`). Jedynym wołającym jest `vhost_virtqueue_start()`
-  (`hw/virtio/vhost.c:1461`), gdzie `dev->vdev` jest już ustawione.
-- `scripts/checkpatch.pl`: 0 błędów, 0 ostrzeżeń.
-- Test (MEASURED): z tą łatką zamiast `kick-pipe` przechodzi `tests/vhost/run_s09.py`
-  (vhost-user-blk, wyjście 0) i pełny pomiar 10 000 pingów (tabela wyżej).
-- Nic nie zostało wysłane. Przed wysłaniem trzeba wpisać adres w `From:` i `Signed-off-by:`.
-- Uwaga (READ): wstrzyknięty kick jest w praktyce nadmiarowy. QEMU i tak ustawia host notifier przy
-  starcie ioeventfd (`hw/virtio/virtio.c:4378`), więc back end widzi kick na starcie przy obu
-  łatkach (MEASURED: „kick pending at start: true”). To argument w mailu, że poprawka jest
-  bezpieczna, a nie ratunek dla back endów.
+  `event_notifier_set()` writes until the write completes, retries on `EINTR` and treats `EAGAIN` as success.
+- On Linux it is the same write to the same eventfd.
+- `file->index` is the absolute queue index: `vhost_user_get_vq_index()` returns `idx` unchanged
+  (READ, `hw/virtio/vhost-user.c:2699`). The only caller is `vhost_virtqueue_start()`
+  (`hw/virtio/vhost.c:1461`), where `dev->vdev` is already set.
+- `scripts/checkpatch.pl`: 0 errors, 0 warnings.
+- Test (MEASURED): with this patch instead of `kick-pipe`, `tests/vhost/run_s09.py`
+  passes (vhost-user-blk, exit 0), and so does the full measurement of 10 000 pings (table above).
+- Nothing has been sent. Before sending, the address must be entered in `From:` and `Signed-off-by:`.
+- Note (READ): the injected kick is in practice redundant. QEMU sets the host notifier at the start of
+  the ioeventfd anyway (`hw/virtio/virtio.c:4378`), so the back end sees a kick at the start with both
+  patches (MEASURED: "kick pending at start: true"). This is an argument in the mail that the fix is
+  safe, not a rescue for the back ends.
 
-## 2. ID urządzenia virtio
+## 2. virtio device ID
 
-Wybór: **6** („ioMemory”).
+Choice: **6** ("ioMemory").
 
-- Rejestr (READ, `oasis-tcs/virtio-spec` `content.tex`, tabela „Device Types”, stan 2026-10):
-  - przydzielone są 1–13, 16–36 i 38–50;
-  - nie przydzielono 14, 15, 37 i 51–63;
-  - spec mówi, że część ID jest „reserved for devices which are not currently defined in this
-    standard”;
-  - nie ma zakresu eksperymentalnego ani prywatnego.
-- Ograniczenie FreeBSD (READ): nowoczesne virtio PCI to PCI ID `0x1040`–`0x107F`, czyli virtio
+- Registry (READ, `oasis-tcs/virtio-spec` `content.tex`, table "Device Types", state 2026-10):
+  - assigned: 1–13, 16–36 and 38–50;
+  - not assigned: 14, 15, 37 and 51–63;
+  - the spec says some IDs are "reserved for devices which are not currently defined in this
+    standard";
+  - there is no experimental or private range.
+- FreeBSD limitation (READ): modern virtio PCI is PCI ID `0x1040`–`0x107F`, that is virtio
   ID 0–63 (`virtio_pci_var.h:43-44`).
-- Ograniczenie QEMU (sprzeczność 1): ID musi mieć nazwę w `virtio_device_names[]`, czyli 1–13,
-  16–41 albo 45.
-- Spośród nich 6 jest bezpieczne dla urządzenia spoza drzewa:
-  - ID 6 jest w tabeli spec jako nazwa bez specyfikacji (nigdy nie powstał rozdział o urządzeniu);
-  - nie ma dla niego sterownika we FreeBSD (`sys/dev/virtio/*`, lista `VIRTIO_SIMPLE_PNPINFO`) ani w
-    Linuksie (ASSUMED: brak sterownika w Linuksie znam z pamięci, nie sprawdzałem w drzewie);
-  - QEMU nie ma dla niego urządzenia, a w `virtio-qmp.c` jest na liście „No features”, więc
-    `x-query-virtio-status` nie wpada w `g_assert_not_reached`;
-  - ID 6 nie wymaga trybu legacy.
-- Kandydat zapasowy: 10 („mac80211 wlan”), z tych samych powodów.
-- Sterownik bierze ID z tunable `hw.opgpu.virtio_id`, a runner ze stałej, więc zmiana to jedna
-  liczba po każdej stronie.
+- QEMU limitation (contradiction 1): the ID must have a name in `virtio_device_names[]`, that is 1–13,
+  16–41 or 45.
+- Among these, 6 is safe for a device outside the tree:
+  - ID 6 is in the spec table as a name without a specification (no chapter on the device was ever written);
+  - there is no driver for it in FreeBSD (`sys/dev/virtio/*`, list `VIRTIO_SIMPLE_PNPINFO`) or in
+    Linux (ASSUMED: I know the lack of a Linux driver from memory, I did not check the tree);
+  - QEMU has no device for it, and in `virtio-qmp.c` it is on the "No features" list, so
+    `x-query-virtio-status` does not hit `g_assert_not_reached`;
+  - ID 6 does not need legacy mode.
+- Backup candidate: 10 ("mac80211 wlan"), for the same reasons.
+- The driver takes the ID from the tunable `hw.opgpu.virtio_id`, and the runner from a constant, so a
+  change is one number on each side.
 
-## 3. Sterownik gościa `opgpu(4)` (`kernel/sys/dev/virtio/opgpu/opgpu.c`)
+## 3. Guest driver `opgpu(4)` (`kernel/sys/dev/virtio/opgpu/opgpu.c`)
 
-- Moduł `LOCAL_MODULES` (`kernel/sys/modules/opgpu`). Dodany do domyślnej listy w
-  `tools/build/build.sh` i `tools/build/mkimage.sh`. Kompiluje się w buildzie kernela z `-Werror`
+- Module `LOCAL_MODULES` (`kernel/sys/modules/opgpu`). Added to the default list in
+  `tools/build/build.sh` and `tools/build/mkimage.sh`. It compiles in the kernel build with `-Werror`
   (MEASURED).
-- `probe`: `virtio_get_device_type(dev) == hw.opgpu.virtio_id`. Rdzeń virtio FreeBSD bez zmian.
+- `probe`: `virtio_get_device_type(dev) == hw.opgpu.virtio_id`. The FreeBSD virtio core is unchanged.
 - `attach`:
-  - negocjuje `VIRTIO_RING_F_EVENT_IDX`, jeśli back end go oferuje i `hw.opgpu.event_idx=1`;
-  - alokuje jedną kolejkę z handlerem przerwania i `virtio_setup_intr`.
+  - negotiates `VIRTIO_RING_F_EVENT_IDX` if the back end offers it and `hw.opgpu.event_idx=1`;
+  - allocates one queue with an interrupt handler and `virtio_setup_intr`.
 - Ping:
-  - żądanie 24 B (nagłówek `SPEC.md` + `u64 payload`, typ `PING` 0x03) w deskryptorze do odczytu;
-  - odpowiedź 24 B (`PONG` 0x04) w deskryptorze do zapisu;
-  - sterownik sprawdza magię, typ, `seq` i payload.
+  - request 24 B (`SPEC.md` header + `u64 payload`, type `PING` 0x03) in a read-only descriptor;
+  - response 24 B (`PONG` 0x04) in a write descriptor;
+  - the driver checks the magic, the type, `seq` and the payload.
 - Sysctl:
-  - `dev.opgpu.0.ping=N` uruchamia N pingów i blokuje do końca;
-  - `dev.opgpu.0.wait` = 0 (przerwanie, `msleep`) albo 1 (spin w `virtqueue_poll`, przerwania
-    wyłączone);
-  - wynik w `dev.opgpu.0.result` (n, błędy, min, mediana, p99, max, średnia w ns);
-  - `dev.opgpu.0.event_idx` i `dev.opgpu.0.intrs` do diagnostyki.
-- Czas mierzy TSC przeliczony przez `tsc_freq`. Timecounter jądra w TCG też ma kroki 1 µs.
-- Pułapka EVENT_IDX (MEASURED): przy przerwaniach trzeba ponawiać `virtqueue_enable_intr()` przed
-  każdym zaśnięciem. Po pierwszym pingu `used_event` zostaje inaczej w miejscu, back end przestaje
-  przerywać i sterownik czekał 1 s (timeout). Teraz pętla woła `enable_intr` i, gdy ten zwraca
-  „już jest”, nie śpi.
+  - `dev.opgpu.0.ping=N` runs N pings and blocks until they finish;
+  - `dev.opgpu.0.wait` = 0 (interrupt, `msleep`) or 1 (spin in `virtqueue_poll`, interrupts disabled);
+  - the result is in `dev.opgpu.0.result` (n, errors, min, median, p99, max, average in ns);
+  - `dev.opgpu.0.event_idx` and `dev.opgpu.0.intrs` for diagnostics.
+- Time is measured by the TSC, converted through `tsc_freq`. The kernel timecounter in TCG also has
+  1 µs steps.
+- EVENT_IDX trap (MEASURED): with interrupts, `virtqueue_enable_intr()` must be retried before
+  each sleep. After the first ping `used_event` stays in a different place, the back end stops
+  interrupting and the driver waited 1 s (timeout). Now the loop calls `enable_intr` and, when it
+  returns "already pending", does not sleep.
 
 ## 4. Back end (`graphics/transport/vhost`, `--opgpu`)
 
 - `opgpu-vhost --socket S --opgpu [--poll]`:
-  - serwuje PING → PONG (`src/ping.rs`);
-  - oferuje `VERSION_1 | PROTOCOL_FEATURES | EVENT_IDX` i czyta potwierdzone cechy z
+  - serves PING → PONG (`src/ping.rs`);
+  - offers `VERSION_1 | PROTOCOL_FEATURES | EVENT_IDX` and reads the confirmed features from
     `SET_FEATURES`.
 - EVENT_IDX:
-  - przed czekaniem back end ustawia `avail_event` = `last_avail`;
-  - przerwanie wysyła wtedy, gdy wymaga tego `used_event` (`vring_need_event`);
-  - bez EVENT_IDX patrzy na `VRING_AVAIL_F_NO_INTERRUPT`.
+  - before waiting, the back end sets `avail_event` = `last_avail`;
+  - it then sends an interrupt when `used_event` requires it (`vring_need_event`);
+  - without EVENT_IDX it looks at `VRING_AVAIL_F_NO_INTERRUPT`.
 - `--poll`:
-  - wątek kolejki kręci się na `avail->idx`;
-  - gościowi mówi „nie kopnij” (`VRING_USED_F_NO_NOTIFY`, a z EVENT_IDX `avail_event` 0x8000 do
-    przodu);
-  - zajmuje jeden rdzeń hosta na kolejkę.
-- Licznik żądań, kicków (w tym jałowych) i przerwań, wypisywany co 5 s i na końcu.
-- Tryb virtio-blk z S09 działa dalej: `run_s09.py` przechodzi.
+  - the queue thread spins on `avail->idx`;
+  - it tells the guest "do not kick" (`VRING_USED_F_NO_NOTIFY`, and with EVENT_IDX `avail_event` 0x8000 ahead);
+  - it takes one host core per queue.
+- Counter of requests, kicks (including idle ones) and interrupts, printed every 5 s and at the end.
+- The virtio-blk mode from S09 still works: `run_s09.py` passes.
 
 ## 5. Runner
 
 `tests/vhost/run_ping.py` (stdlib):
 
-1. buduje obraz dysku z `opgpu.ko` (szuka go w `obj` albo bierze z `--ko`);
-2. uruchamia back end, potem QEMU z `memory-backend-shm` i `vhost-user-test-device-pci,virtio-id=6`;
-3. ładuje moduł w gościu;
-4. dla EVENT_IDX 1/0 (`kenv` + `kldunload`/`kldload`) i dla `wait` 0/1 robi rozgrzewkę i N pingów;
-5. powtarza całość dla back endu `kick` i `poll`.
+1. builds a disk image with `opgpu.ko` (it looks for it in `obj` or takes it from `--ko`);
+2. starts the back end, then QEMU with `memory-backend-shm` and `vhost-user-test-device-pci,virtio-id=6`;
+3. loads the module in the guest;
+4. for EVENT_IDX 1/0 (`kenv` + `kldunload`/`kldload`) and for `wait` 0/1 it does a warm-up and N pings;
+5. repeats everything for the `kick` and `poll` back ends.
 
-Wynik: tabela na stdout i `results.json` w `--out` (domyślnie `~/src/orbkit-dev/obj/png`; ścieżka
-musi być krótka, bo leży tam socket). Kod wyjścia 0, gdy każda konfiguracja ma N pingów i 0 błędów.
+Result: a table on stdout and `results.json` in `--out` (default `~/src/orbkit-dev/obj/png`; the path
+must be short, because the socket lives there). Exit code 0 when every configuration has N pings and 0 errors.
 
 ```
 tools/build/build.sh kernel     # opgpu.ko
@@ -189,27 +188,27 @@ python3 tests/vhost/run_ping.py --qemu ~/src/orbkit-dev/qemu-vhost/bin/qemu-syst
   --backend <target>/release/opgpu-vhost -n 10000
 ```
 
-Pełny przebieg to 2 boty i 8 konfiguracji po 10 000 pingów.
+A full run is 2 boots and 8 configurations of 10 000 pings each.
 
-## Kroki na Legionie (KVM)
+## Steps on the Legion (KVM)
 
-1. Stockowe QEMU z dystrybucji: `qemu-system-x86_64 -device help | grep vhost-user-test-device`.
-   Łatka nie jest potrzebna (eventfd), build ze skryptu też nie.
-2. `tools/build/build.sh kernel` (moduł `opgpu` jest w `LOCAL_MODULES`).
+1. Stock QEMU from the distribution: `qemu-system-x86_64 -device help | grep vhost-user-test-device`.
+   The patch is not needed (eventfd), and neither is the build from the script.
+2. `tools/build/build.sh kernel` (module `opgpu` is in `LOCAL_MODULES`).
 3. `cd graphics/transport/vhost && cargo build --release`.
 4. `ACCEL=kvm python3 tests/vhost/run_ping.py --qemu /usr/bin/qemu-system-x86_64 --backend …
-   -n 10000 --out /tmp/png`. Jeśli `memory-backend-shm` nie działa, zamienić na
+   -n 10000 --out /tmp/png`. If `memory-backend-shm` does not work, replace it with
    `memory-backend-memfd,share=on`.
-5. Oczekiwane (ASSUMED): przerwanie przez irqfd zamiast głównej pętli QEMU, więc mediana z
-   przerwaniem w pojedynczych µs. Kick przez ioeventfd, więc spin poniżej 2 µs.
-6. Porównać `results.json` z Maca (`~/src/orbkit-dev/obj/png/results-10k-upstreampatch.json`).
+5. Expected (ASSUMED): the interrupt through irqfd instead of the QEMU main loop, so the median with
+   an interrupt in single-digit µs. Kick through ioeventfd, so the spin under 2 µs.
+6. Compare `results.json` with the Mac (`~/src/orbkit-dev/obj/png/results-10k-upstreampatch.json`).
 
-## Pliki
+## Files
 
 - `tools/qemu/build-qemu-macos.sh`, `tools/qemu/run.sh` (`QEMU_VHOST=1`).
 - `tools/qemu/patches/upstream/0001-vhost-user-inject-kick-through-the-notifier.patch`.
 - `kernel/sys/dev/virtio/opgpu/opgpu.c`, `kernel/sys/modules/opgpu/Makefile`,
-  `tools/build/build.sh` i `tools/build/mkimage.sh` (`opgpu` w `LOCAL_MODULES`).
+  `tools/build/build.sh` and `tools/build/mkimage.sh` (`opgpu` in `LOCAL_MODULES`).
 - `graphics/transport/vhost/src/{main,ping,virtq,blk}.rs`.
-- `graphics/protocol/SPEC.md`: `PING` 0x03 i `PONG` 0x04.
+- `graphics/protocol/SPEC.md`: `PING` 0x03 and `PONG` 0x04.
 - `tests/vhost/run_ping.py`.

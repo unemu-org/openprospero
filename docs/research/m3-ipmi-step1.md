@@ -146,7 +146,7 @@ contracts, syscall tables, FreeBSD behavior and Prospero behavior are unchanged.
 | Contracts | `contracts/orbis/{syscalls,types}.toml` |
 | Guest | `tests/orbis/images/{ipmi_server.c,ipmi_client.c,ipmi_native.c,ipmi_test.h}`, `tests/orbis/{build.py,run.py,ipmi_guest.py}` |
 | Host | `tests/orbis/{test_ipmi.py,test_ipmi_guest.py,test_namedobj.py}`, `tests/orbis/host/{ipmi_shim.h,ipmi_api.h}` |
-| Evidence/KPIs | This note; new dependency row in `docs/adr/ADR-011-haki-i-latki.md` |
+| Evidence/KPIs | This note; new dependency row in `docs/adr/ADR-011-hooks-and-patches.md` |
 
 ## Implemented behavior and measured bytes
 

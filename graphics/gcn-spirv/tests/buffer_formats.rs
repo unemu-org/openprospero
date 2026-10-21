@@ -9,7 +9,7 @@
 //!   mantissas, ±0, ±inf, NaNs, denormals, the edges of each format) through
 //!   `tbuffer_store_format_x` into every writable 8- and 16-bit format.
 //!
-//! The recompiler converts on integers (research note 8d, "Formaty"), so the results must
+//! The recompiler converts on integers (research note 8d, "Formats"), so the results must
 //! be bit for bit the interpreter's, whatever the host's float division and denormal
 //! handling do.
 

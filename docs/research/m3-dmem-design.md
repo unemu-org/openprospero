@@ -8,15 +8,15 @@ for 572, GPU execution, or an unmeasured flexible-memory charging policy.
 
 **M** = recorded console/guest measurement; **R** = local source/module read; **A** = proposed
 compatibility policy, requiring a test, not a Sony fact.
-Sources: [chapter 05](../architecture/05-pamiec.md), [S02](s02-direct-memory.md),
-[S98.17 §16](s98-17-eboot-blockers.md#16-część-b-przebieg-8--main-osiągnięty),
+Sources: [chapter 05](../architecture/05-memory.md), [S02](s02-direct-memory.md),
+[S98.17 §16](s98-17-eboot-blockers.md#16-part-b-run-8--main-reached),
 `tests/experiments/s02_{dmem,budget}.{c,expected}`, current `sce_vm.c` / `sce_dynlib.h`.
 Prototype read with `git show spike/s02:<path>` (tip `ca4d8c17620c`):
 `kernel/sys/compat/sce/sce_dmem.{c,h}`, `sce_vm.c`, `tests/orbis/images/dmem.c`.
 Its 46 guest checks establish feasibility, not PS4 conformance; do not merge it.
 FreeBSD reads refer to `~/src/orbkit-dev/freebsd-src`, stable/15 `03d26200a599`.
 
-Per [chapter 11](../architecture/11-kontrakty.md), orbdata was read through git at
+Per [chapter 11](../architecture/11-contracts.md), orbdata was read through git at
 `f35563c2bf5ff4bf8baf0e474a01c445674bab7f` (`contracts/orbdata.lock`), files
 `measured/ps4/libkernel/{kernel,core,structures}.json`. Useful selectors:
 `kernel.stubs.found[address=0x1c50/0x1c10/0x2290]` = 586/572/643;

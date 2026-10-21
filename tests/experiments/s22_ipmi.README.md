@@ -191,7 +191,7 @@ control probes are included.
 
 ## Owner build/run/capture and placeholders
 
-The owner builds/reinstalls the host using [host/README.md](host/README.md#budowanie).
+The owner builds/reinstalls the host using [host/README.md](host/README.md#building).
 Keep all objects, PKGs, record directories and captures outside this checkout.
 The provenance stamp must cover the new headers/selectors. For **each** name
 in the ordered nine-launch plan, with `OBJ`/`KIT` from the host README:

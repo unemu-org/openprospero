@@ -1,0 +1,81 @@
+# 06 — Processes, threads, signals, events
+
+## Goal
+
+Sony processes and threads are plain FreeBSD `proc` and `thread`. The personality adds only what
+Sony semantics differ in: syscall numbering, process attributes, event queues with Sony filters, and
+the pthreads extensions that libkernel expects.
+
+## Decisions
+
+- **Threads are FreeBSD kernel threads** (`thr_new`), with no scheduler of their own. Sony priorities
+  and affinity map to `rtprio`/`cpuset` where the semantics match.
+- **umtx:** the raw syscall 454 returns `ENOSYS` on the console, and libkernel uses another path
+  (orbsdk). The personality exposes what libkernel uses and nothing more
+  (S06 (`op-5ry.10`)).
+- **Event queues (equeue) are kqueue** (S03 (`op-5ry.7`), confirmed by reading libkernel 11.00).
+  `sceKernelCreateEqueue` = `kqueue` (362) + `namedobj_create` (557); the equeue handle is a u64: the
+  kqueue fd in the lower 32 bits, the named object id in the upper ones. `DeleteEqueue` = 558 +
+  `close`. Each Add/Delete/Trigger is one change through `kevent` (363) with the 32-byte FreeBSD 11
+  `kevent` and FreeBSD `EV_*` values; `WaitEqueue` computes the limit in microseconds. **Without
+  557/558 equeue does not work**: libkernel closes the kqueue when `namedobj_create` fails.
+- **Named objects 557/558 (op-gf6.6, `docs/research/m3-namedobj.md`):** only for Sony processes, a
+  table per process in `sce_namedobj.c`, freed on `exec` and `exit`. IDs are in the range 1–0xffff and
+  are reused from the smallest free one, because libkernel packs the id as `id | 0x1010000` and reads
+  16 bits when deleting. The limit of 1024 objects, names up to 255 bytes and the error codes are
+  assumptions; the note describes a console experiment that will measure them.
+- **Sony filters:** −11 user (FreeBSD), −7 timer (FreeBSD), −13 display (VideoOut; the type sits in
+  bits 63:48 of the ident: 6 flip, 7 vblank), −14 graphics (`sceGnmAddEqEvent`; ident = event id),
+  −15 high-resolution timer, −20 GPU exception, −23 cpumode. Registration goes only through `kevent`
+  with (filter, ident), without ioctl and without a device fd; the `gc` and `dce` drivers report
+  events through `sce_event_post()`. −13, −14 and −15 collide with `EVFILT_EMPTY`, `EVFILT_JAIL` and
+  `EVFILT_JAILDESC` of FreeBSD 15, and −20 and −23 lie outside the filter table.
+- **Implementation (no changes in the FreeBSD tree; decision ADR-011 after hardening `op-5xv.6`):**
+  adapter 363 translates Sony filters into one free slot (−12, `EVFILT_SENDFILE`, unused in
+  `stable/15`) and folds the filter into the top byte of the ident: `ident ^ (t << 56)`, with t = 12,
+  13, 14, 19, 22 for −13, −14, −15, −20, −23. The filter and ident come back from `ext[]` on read.
+  The folding is one-to-one, because the adapter rejects with `EINVAL` any ident outside the proven
+  range (`docs/research/harden-personality.md`):
+  - filters raised by the kernel require a top byte of 0;
+  - −15 (HR timer) requires an ident that is an int32 sign-extended value.
+  All known Sony idents fit these conditions (GNM ids, display `type << 48 | port << 40`, GPU
+  exception 0, int timers). We do not make a hook in `kern_event.c`. We come back to it only when
+  Prospero needs more filters or when FreeBSD starts using `EVFILT_SENDFILE`.
+- **Signals:** numbering and the `ucontext` layout as in FreeBSD amd64, until a measurement shows a
+  difference. `mcontext_t` is 800 B in 9, 11 and 15, but the free fields changed meaning (11:
+  `mc_flags`, `mc_xfpustate`; 15: `mc_tlsbase`); which layout Sony fills is decided by the experiment
+  `s06_umtx_ctx` (S06). `sigprocmask` (340) is among the first ten syscalls.
+- **TLS and `fsbase`:** `amd64_set_fsbase` through `sysarch` (165), as in FreeBSD. Needed from the
+  first Sony process with TLS, because libkernel sets up TLS (chapter 04, S04).
+- **Logging from userspace:** syscall 601 (`mdbg_service`, `rdi = 7`) is the channel through which
+  processes write to klog; it feeds into tracing (chapter 10).
+
+## Elements
+
+| Element | Location |
+|---|---|
+| `sce_event.c`: Sony kqueue filters | `sys/compat/sce` |
+| `sce_thread.c`: thread extensions | `sys/compat/sce` |
+| `sce_mdbg.c`: syscall 601 | `sys/compat/sce` |
+
+## Interfaces
+
+- To the GPU and VideoOut runtime: triggering kqueue events (EOP, flip) from the kernel after a
+  completion message (chapter 09).
+- To the supervisor: plain `procctl`, `wait6`, kqueue `EVFILT_PROC`.
+
+## What we do not do
+
+- We do not write our own scheduler or our own synchronization primitives in the kernel.
+- We do not emulate the cores reserved for the system on the console; any CPU limits are `cpuset`.
+
+## Unknowns
+
+- Equeue and Sony filters: S03 (`op-5ry.7`).
+- Thread syscalls and umtx: S06 (`op-5ry.10`).
+
+## Sources
+
+- orbsdk `abi/orbis_abi.h`; orbis-compat README §2 (Sony pthreads: attributes as 8-byte pointers).
+- ps4-abi-console-run `abi-core/runtime/ps4abi.c` (syscall 601).
+- `.research/kernel-interfaces-survey.md` (frequency of the numbers).

@@ -8,7 +8,7 @@ lock, module name and segment records as 608. Native FreeBSD retains its own
 
 ## Evidence and its limits
 
-- [VM blocker, section 17](s98-17-eboot-blockers.md#17-część-b-przebieg-9):
+- [VM blocker, section 17](s98-17-eboot-blockers.md#17-part-b-run-9):
   Sysmodule reaches 593, receives ENOSYS, and reports
   `sceKernelGetModuleInfo() fails (80020000)`. This motivates the implementation;
   it does not establish successful output fields or error precedence.

@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Process identity of Sony processes (op-gf6.5, chapter 08 "Uprawnienia"):
+ * Process identity of Sony processes (op-gf6.5, chapter 08 "Permissions"):
  * 587 get_authinfo and 610 budget_get_ptype. 607 get_self_auth_info stays
  * unimplemented until its ABI is established (a title gets ENOENT/EPERM).
  * Design, evidence levels and assumptions: docs/research/m3-authinfo.md.

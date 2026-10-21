@@ -1,147 +1,114 @@
-# Port z unemups4: projekt rekompilatora GCN → SPIR-V (`graphics/gcn-spirv`)
+# Port from unemups4: GCN to SPIR-V recompiler design (`graphics/gcn-spirv`)
 
-Ósmy fragment portu runtime GPU (`op-bmr.7`, ADR-008; obniżanie drzewa regionów: `op-bmr.23`). To
-notatka projektowa, kodu portu tu nie ma. Zawiera mapę `recompile.rs`, podział na moduły i
-podfragmenty oraz jeden pomiar: co MoltenVK na tym Macu daje dla fali 64 pasów. Data: 2026-10-18.
-Gałąź `port/gcn-spirv-design` od `cedeef8`.
+Eighth fragment of the GPU runtime port (`op-bmr.7`, ADR-008; lowering of the region tree: `op-bmr.23`). This is a design note, the port code is not here yet. It contains the map of `recompile.rs`, the split into modules and subfragments, and one measurement: what MoltenVK gives on this Mac for a 64-lane wave. Date: 2026-10-18. Branch `port/gcn-spirv-design` from `cedeef8`.
 
-Oznaczenia:
+Labels:
 
-- **MEASURED**: uruchomione tutaj (sonda Vulkan, zliczanie po korpusach, `vulkaninfo`);
-- **READ**: przeczytane w źródle pierwotnym;
-- **ASSUMED**: wniosek albo hipoteza bez pomiaru.
+- **MEASURED**: run here (Vulkan probe, counting over corpora, `vulkaninfo`);
+- **READ**: read in the primary source;
+- **ASSUMED**: conclusion or hypothesis without measurement.
 
-## Wynik w skrócie
+## Summary
 
-- **`recompile.rs` (unemups4 `6774735`, 16 982 linie) ma 15 odpowiedzialności i testy.** Jedna
-  trzecia linii (5 486) to komentarze, często z numerami zadań i świadkami z gier. Ze sobą
-  ciągnie jeszcze 4 717 linii w innych plikach (`desc_array`, `cube_idiom`, `div_idiom`,
-  `esgs_ring`, `gsvs_ring`, `uop`, `sendmsg`) i 16 127 linii testów (`tests/recompile.rs`,
-  `differential.rs`, `spirv_eval`).
-- **Proponowany crate `opgpu-gcn-spirv`: 20 modułów po 200–1 300 linii, razem około 12 tys.**
-  Zależności: `opgpu-gcn`, `opgpu-drawstate`, `rspirv`.
-  - Wejście: `cfg::Program` i `cfg::Structure`. Nie powstaje drugi CFG ani druga strukturyzacja.
-  - ABI hosta (wiązania, push constants, wejścia etapu, eksport) jest za jednym traitem
-    `HostAbi`. Implementację produkcyjną pisze wykonawca (fragment 9), testową harness.
-- **Sześć podfragmentów (8a–8f).** Każdy ma własną wyrocznię: `spirv-val` na każdym module i test
-  różnicowy z `gcn::interp` na przypadkach z `tests/data/interp_cases.txt`. Pokrycie po 8f
-  (MEASURED, zliczenie rodzin instrukcji):
-  - 200 z 203 programów unemups4;
-  - 159 ze 159 programów LLVM;
-  - 264 z 275 przypadków. Pozostałe 11 to operacje całofalowe, które dają nazwany błąd.
-- **Fala 64 na M5 Pro z MoltenVK 1.4.2 (MEASURED):**
+- **`recompile.rs` (unemups4 `6774735`, 16 982 lines) has 15 responsibilities and tests.** One third of the lines (5 486) are comments, often with task numbers and witnesses from games. It also pulls in another 4 717 lines from other files (`desc_array`, `cube_idiom`, `div_idiom`, `esgs_ring`, `gsvs_ring`, `uop`, `sendmsg`) and 16 127 lines of tests (`tests/recompile.rs`, `differential.rs`, `spirv_eval`).
+- **Proposed crate `opgpu-gcn-spirv`: 20 modules of 200–1 300 lines each, about 12 thousand in total.** Dependencies: `opgpu-gcn`, `opgpu-drawstate`, `rspirv`.
+  - Input: `cfg::Program` and `cfg::Structure`. No second CFG and no second structurization is built.
+  - The host ABI (bindings, push constants, stage inputs, export) sits behind one trait `HostAbi`. The production implementation is written by the executor (fragment 9), the test one by the harness.
+- **Six subfragments (8a–8f).** Each has its own oracle: `spirv-val` on every module and a differential test against `gcn::interp` on cases from `tests/data/interp_cases.txt`. Coverage after 8f (MEASURED, count by instruction family):
+  - 200 of 203 unemups4 programs;
+  - 159 of 159 LLVM programs;
+  - 264 of 275 cases. The remaining 11 are wave-wide operations that give a named error.
+- **Wave 64 on M5 Pro with MoltenVK 1.4.2 (MEASURED):**
   - subgroupSize = 32, min 4, max 32;
-  - `requiredSubgroupSizeStages` jest puste;
-  - subgrupy działają tylko we fragmentach, compute i tess control, **w vertex nie ma ich wcale**;
-  - **nie da się wymagać 64.** Gorzej: pipeline z `requiredSubgroupSize = 64` tworzy się z
-    `VK_SUCCESS` i po cichu działa z subgrupą 32.
-- **Zalecenie dla fali 64:**
-  - model jednego wywołania (jak w unemups4);
-  - nazwane błędy dla operacji międzypasowych;
-  - operacje na czwórkach pasów przez operacje quad w SPIR-V;
-  - emulacja 64 pasów (para subgrup 32 + pamięć workgroup) tylko w compute i dopiero wtedy, gdy
-    będzie jej potrzebował shader z gry. W obu korpusach nie ma żadnej operacji międzypasowej poza
-    `s_wqm_b64 exec, exec` w 3 PS.
-- **Harness różnicowy:** mały runner compute na `ash` (bez okna), a nie port ewaluatora SPIR-V na
-  CPU.
+  - `requiredSubgroupSizeStages` is empty;
+  - subgroups work only in fragment, compute and tess control, **there are none in vertex at all**;
+  - **64 cannot be required.** Worse: a pipeline with `requiredSubgroupSize = 64` is created with `VK_SUCCESS` and silently runs with subgroup 32.
+- **Recommendation for wave 64:**
+  - the one-invocation model (as in unemups4);
+  - named errors for cross-lane operations;
+  - operations on quads of lanes through quad operations in SPIR-V;
+  - emulation of 64 lanes (a pair of subgroups of 32 plus workgroup memory) only in compute, and only when a game shader needs it. Both corpora contain no cross-lane operation except `s_wqm_b64 exec, exec` in 3 PS.
+- **Differential harness:** a small compute runner on `ash` (no window), not a port of the SPIR-V evaluator to the CPU.
 
-## 1. Mapa `recompile.rs`
+## 1. Map of `recompile.rs`
 
-Źródło: `~/src/unemu-org/unemups4/crates/gcn/src/recompile.rs` @ `677473512722` (READ). Zakresy
-linii są przybliżone do granic funkcji.
+Source: `~/src/unemu-org/unemups4/crates/gcn/src/recompile.rs` @ `677473512722` (READ). Line ranges are approximate to function boundaries.
 
-### Model, na którym stoi plik
+### Model the file rests on
 
-- **Jedno wywołanie = jeden pas.**
-  - Każdy dotknięty rejestr to dwie zmienne `Function`, `u32` i `f32`. Zapis pisze obie przez
-    `OpBitcast` (6382–6474).
-  - Brak SSA i `OpPhi`; wartości płyną przez load/store.
-  - Wszystkie zmienne są inicjalizowane zerem (task-134: RADV padał na niezainicjalizowanych
-    odczytach).
-- **Maski EXEC, VCC i pary SGPR to jeden `bool` pasa** (`PredKey`, 4558).
-  - EXEC jest statycznie `true`, dopóki nikt go nie zapisze.
-  - Zapis VGPR przy dynamicznym EXEC to `OpSelect(exec, nowa, stara)` (6483).
-  - Odczyt maski jako wartości 32/64-bitowej jest odrzucany (`reject_mask_value_read`, 6810).
-- **Żadnych operacji subgrup.** Deklarowana jest tylko `Capability::Shader` (4947), bo zakazywała
-  ich „decision-3” w unemups4. `v_readlane`, `v_writelane`, `v_mbcnt`, `ds_swizzle` nie istnieją
-  nawet jako nazwy w dekoderze unemups4.
-- **Przepływ sterowania:** `cfg::build_cfg` → `cfg::fold_exec_rooted_scc` → `cfg::structurize` z
-  unemups4 (5428–5434, 5791).
-  - Skoki `s_cbranch_vcc*` i `s_cbranch_exec*` są per pas, bez sprawdzenia jednolitości
-    (5830–5838).
-  - Skoki SCC przechodzą tylko przy SCC jednolitym (`require_uniform_scc`, 9121).
+- **One invocation = one lane.**
+  - Each touched register is two `Function` variables, `u32` and `f32`. A write stores both through `OpBitcast` (6382–6474).
+  - No SSA and no `OpPhi`; values flow through load and store.
+  - All variables are initialized to zero (task-134: RADV crashed on uninitialized reads).
+- **EXEC, VCC and SGPR pairs used as masks are one `bool` per lane** (`PredKey`, 4558).
+  - EXEC is statically `true` until someone writes it.
+  - A VGPR write with dynamic EXEC is `OpSelect(exec, new, old)` (6483).
+  - Reading a mask as a 32/64-bit value is rejected (`reject_mask_value_read`, 6810).
+- **No subgroup operations.** Only `Capability::Shader` is declared (4947), because unemups4's "decision-3" forbade them. `v_readlane`, `v_writelane`, `v_mbcnt`, `ds_swizzle` do not even exist as names in the unemups4 decoder.
+- **Control flow:** `cfg::build_cfg` → `cfg::fold_exec_rooted_scc` → `cfg::structurize` from unemups4 (5428–5434, 5791).
+  - Branches `s_cbranch_vcc*` and `s_cbranch_exec*` are per lane, without a uniformity check (5830–5838).
+  - SCC branches pass only when SCC is uniform (`require_uniform_scc`, 9121).
 
-### Odpowiedzialności
+### Responsibilities
 
-| # | Odpowiedzialność | Linie (główne zakresy) | ≈ linii |
+| # | Responsibility | Lines (main ranges) | ≈ lines |
 |---|---|---|---|
-| 1 | Publiczne API i orkiestracja: `recompile*` (siedem wejść, z czego `recompile_full` ma 9 parametrów), `emit` (kolejność przebiegów), `emit_inst` (rozdział po kodowaniu), `finish` (odmowy kształtu, podniesienie zmiennych do bloku wejścia, złożenie) | 1–92, 1382–1483, 2748–3031, 5362–5764, 6196–6304 | 1 100 |
-| 2 | ABI uruchomienia (SPI/VGT): `ComputeLaunch` z `COMPUTE_PGM_RSRC2` (gdzie lądują TGID, TG_SIZE, TIDIG), `GfxLaunch` (rozmiary ringów ES/GS, topologia), sprawdzenia wykonalności | 94–433, 2864–2943, 3739–4076 | 800 |
-| 3 | ABI hosta: stałe numerów wiązań (set 0, wiązania 0–144, rozłączność sprawdzana `SET0_LAYOUT`), układ push constants (128 B: VS 0–79, PS 80–127, CS 64 B grup strumieni + 64 B user data, GS bajt 124), `IoLayout`/`IoVar`/`*Binding`, deklaracje SSBO/obrazów/samplerów, okno user data | 684–1380, 1704–2459, 10076–10142, 13852–14166, 15149–15616 | 2 700 |
-| 4 | Analizy wstępne: rodzaj definicji SGPR (maska czy wartość, `sgpr_def_of`), VCC jako stała (`shader_reads_vcc_value`), pochodzenie deskryptorów (`index_program_defs`, `descriptor_source_at`), jednolitość VGPR w workgroup dla `v_readfirstlane` (705 linii, buduje własny CFG drugi raz), odczyty user SGPR | 3033–3737, 3810–4070, 4580–4742, 5132–5360 | 1 500 |
-| 5 | Rozpoznawanie idiomów: dzielenie (`div_scale`/`fmas`/`fixup` → `OpFDiv`), kostka (`v_cube*` → kierunek), tablice deskryptorów (bindless, `OpSwitch` po elemencie), pula stałych przez `s_getpc` (V# złożony w czasie kompilacji z bajtów obrazu przez `ps4_core::BoundedRead`) | 7150–7203, 7957–7984, 8712–8818, 10179–10594, 11503–11921 (+2 022 w `div_idiom`, `cube_idiom`, `desc_array`) | 1 150 |
-| 6 | Model rejestrów i operandów: stan `Recompiler` (około 80 pól), sloty, ładowanie i zapis, materializacja wartości startowych (indeks wierzchołka, ID grupy) przy odczycie i ich „spill” przed pierwszym zapisem, ewaluacja operandów | 4078–4546, 6306–6981, 7348–7372 | 1 150 |
-| 7 | Maski i predykaty pasa: algebra 64-bitowych operacji SALU na `bool`, saveexec, CMPX, śledzenie rozbieżności (używane tylko dla SCC) | 7205–7346, 9021–9368 | 500 |
-| 8 | Emisja przepływu sterowania z drzewa regionów: `If` z syntetycznym blokiem scalenia, `Loop` z syntetycznym nagłówkiem, ścieżka „statycznego EXEC”, osobna ścieżka liniowa dla jednego bloku (utrzymywana „byte-stable for goldens”) | 1485–1702, 5766–6194 | 650 |
-| 9 | Lowering SALU: SOPK (tylko `s_movk_i32`), SOP1, SOP2, SOPC, `s_getpc` | 6983–7148, 9505–9884 | 550 |
-| 10 | Lowering VALU: VOP1, VOP2, VOP3, VOPC, wspólna algebra f32 (`uop::AluBuilder`) | 7374–9019, 9370–9503, 9886–9925, 15619–15694 | 1 900 |
-| 11 | Pamięć skalarna i bufory: `s_load` (nic nie emituje: deskryptor czyta wykonawca), `s_buffer_load`, MUBUF/MTBUF (pull z polami V# z push constants, fold z puli), konwersja formatów, zapisy | 9927–10074, 10144–10177, 10596–11501, 11923–12368 | 1 900 |
-| 12 | Obrazy: sample/gather/`_C`/`_O`/`_L`/`_LZ`, `image_load`, `image_store` | 12427–13177, 13653–13850 | 950 |
-| 13 | LDS i bariery: tablica `Workgroup` `uint[]`, granica `min(M0, LDS_SIZE)`, 10 opcodów DS, bariery przesuwane na granicę regionu przy wielu falach | 13179–13651 | 470 |
-| 14 | Interpolacja, eksport i I/O etapów VS/PS: mapa `SPI_PS_INPUT_CNTL`, `PA_CL_VS_OUT_CNTL`, `exp pos/param/mrt/mrtz`, `v_interp_*` jako zwykły odczyt `Location` (bez M0 i płaszczyzn), warstwa przekazywana VS→PS przez `Location 15` | 435–682, 12370–12425, 14168–14422, 14787–15147 | 1 050 |
-| 15 | Etapy ES/GS jako compute: ringi ESGS/GSVS, argumenty startowe GS, `s_sendmsg` emit/cut, liczenie wyjść GS po drzewie regionów | 1542–1624, 10917–11207 (część), 14457–14785 (+2 346 w `esgs_ring`, `gsvs_ring`, `sendmsg`) | 650 |
-| — | Testy w pliku | 2461–2746, 15696–16982 | 1 580 |
+| 1 | Public API and orchestration: `recompile*` (seven entry points, of which `recompile_full` has 9 parameters), `emit` (order of passes), `emit_inst` (split by encoding), `finish` (shape refusals, lifting variables to the entry block, assembly) | 1–92, 1382–1483, 2748–3031, 5362–5764, 6196–6304 | 1 100 |
+| 2 | Launch ABI (SPI/VGT): `ComputeLaunch` with `COMPUTE_PGM_RSRC2` (where TGID, TG_SIZE, TIDIG land), `GfxLaunch` (ES/GS ring sizes, topology), feasibility checks | 94–433, 2864–2943, 3739–4076 | 800 |
+| 3 | Host ABI: constants of binding numbers (set 0, bindings 0–144, disjointness checked by `SET0_LAYOUT`), push constant layout (128 B: VS 0–79, PS 80–127, CS 64 B of stream groups + 64 B user data, GS byte 124), `IoLayout`/`IoVar`/`*Binding`, SSBO/image/sampler declarations, user data window | 684–1380, 1704–2459, 10076–10142, 13852–14166, 15149–15616 | 2 700 |
+| 4 | Preliminary analyses: kind of SGPR definition (mask or value, `sgpr_def_of`), VCC as a constant (`shader_reads_vcc_value`), origin of descriptors (`index_program_defs`, `descriptor_source_at`), VGPR uniformity in the workgroup for `v_readfirstlane` (705 lines, builds its own CFG a second time), user SGPR reads | 3033–3737, 3810–4070, 4580–4742, 5132–5360 | 1 500 |
+| 5 | Idiom recognition: division (`div_scale`/`fmas`/`fixup` → `OpFDiv`), cube (`v_cube*` → direction), descriptor arrays (bindless, `OpSwitch` on the element), constant pool through `s_getpc` (V# assembled at compile time from image bytes through `ps4_core::BoundedRead`) | 7150–7203, 7957–7984, 8712–8818, 10179–10594, 11503–11921 (+2 022 in `div_idiom`, `cube_idiom`, `desc_array`) | 1 150 |
+| 6 | Register and operand model: `Recompiler` state (about 80 fields), slots, loading and storing, materialization of start values (vertex index, group ID) on read and their "spill" before the first write, operand evaluation | 4078–4546, 6306–6981, 7348–7372 | 1 150 |
+| 7 | Lane masks and predicates: 64-bit SALU operation algebra on `bool`, saveexec, CMPX, tracking of divergence (used only for SCC) | 7205–7346, 9021–9368 | 500 |
+| 8 | Control-flow emission from the region tree: `If` with a synthetic merge block, `Loop` with a synthetic header, the "static EXEC" path, a separate linear path for one block (kept "byte-stable for goldens") | 1485–1702, 5766–6194 | 650 |
+| 9 | SALU lowering: SOPK (only `s_movk_i32`), SOP1, SOP2, SOPC, `s_getpc` | 6983–7148, 9505–9884 | 550 |
+| 10 | VALU lowering: VOP1, VOP2, VOP3, VOPC, shared f32 algebra (`uop::AluBuilder`) | 7374–9019, 9370–9503, 9886–9925, 15619–15694 | 1 900 |
+| 11 | Scalar memory and buffers: `s_load` (emits nothing: the executor reads the descriptor), `s_buffer_load`, MUBUF/MTBUF (pull with V# fields from push constants, fold from the pool), format conversion, stores | 9927–10074, 10144–10177, 10596–11501, 11923–12368 | 1 900 |
+| 12 | Images: sample/gather/`_C`/`_O`/`_L`/`_LZ`, `image_load`, `image_store` | 12427–13177, 13653–13850 | 950 |
+| 13 | LDS and barriers: `Workgroup` array `uint[]`, bound `min(M0, LDS_SIZE)`, 10 DS opcodes, barriers moved to the region boundary when there are several waves | 13179–13651 | 470 |
+| 14 | Interpolation, export and VS/PS stage I/O: `SPI_PS_INPUT_CNTL` map, `PA_CL_VS_OUT_CNTL`, `exp pos/param/mrt/mrtz`, `v_interp_*` as a plain read of a `Location` (no M0 and no plane equations), a layer passed VS→PS through `Location 15` | 435–682, 12370–12425, 14168–14422, 14787–15147 | 1 050 |
+| 15 | ES/GS stages as compute: ESGS/GSVS rings, GS start arguments, `s_sendmsg` emit/cut, counting GS outputs through the region tree | 1542–1624, 10917–11207 (part), 14457–14785 (+2 346 in `esgs_ring`, `gsvs_ring`, `sendmsg`) | 650 |
+| — | Tests in the file | 2461–2746, 15696–16982 | 1 580 |
 
-**Spostrzeżenia z mapy:**
+**Observations from the map:**
 
-- **Granice odpowiedzialności przecinają się w jednym typie.**
-  - `Recompiler` trzyma naraz stan SPIR-V, rejestry, maski, idiomy, ABI hosta i stan etapów.
-  - Prawie każda funkcja lowering zna numery wiązań albo pola push constants: na przykład
-    `emit_mubuf` czyta `stride`, `dst_sel` i format z push constants.
-  - Dlatego ABI hosta nie da się dziś wymienić bez dotykania lowering. To główny powód podziału.
-- **HS i LS nie istnieją** (`ShaderStage` ma VS/PS/CS/ES/GS).
-- **Nieaktualne dokumentacje:**
-  - nagłówek modułu (1–20) i komentarz 9021–9026 mówią „straight-line only”, a CFG, pętle i GS
-    istnieją;
-  - komentarze do numerów wiązań (1708, 2017, 2295) opisują stary układ.
+- **Responsibility boundaries cross in one type.**
+  - `Recompiler` holds at once the SPIR-V state, registers, masks, idioms, host ABI and stage state.
+  - Almost every lowering function knows the binding numbers or the push constant fields: for example `emit_mubuf` reads `stride`, `dst_sel` and the format from push constants.
+  - That is why the host ABI cannot be swapped today without touching the lowering. This is the main reason for the split.
+- **HS and LS do not exist** (`ShaderStage` has VS/PS/CS/ES/GS).
+- **Outdated documentation:**
+  - the module header (1–20) and the comment at 9021–9026 say "straight-line only", while CFG, loops and GS exist;
+  - the comments on binding numbers (1708, 2017, 2295) describe the old layout.
 
-## 2. Struktura `graphics/gcn-spirv`
+## 2. Structure of `graphics/gcn-spirv`
 
-### Zasady
+### Rules
 
-1. **Wejście to `cfg::Program`, `cfg::Structure` i podprogramy wywoływane.**
-   - Nie ma drugiego CFG, strukturyzacji ani `fold_exec_rooted_scc`.
-   - Rekompilator używa faktów z CFG (`exec::scc_mask_tests`, `exec::scalar_writes`).
-   - `Call` wkleja `Program` podprogramu w miejscu wywołania; `check_call` musi przejść.
-   - Powielone ogony (`Structure::duplicated`) emituje się po prostu drugi raz.
-2. **`opgpu-gcn` zostaje bez zależności** (ADR-010).
-   - `rspirv` wchodzi tylko do `opgpu-gcn-spirv`.
-   - Deskryptory (V#/T#/S#) dekoduje `opgpu-drawstate::descriptor`. Rekompilator dostaje ich pola
-     jako klucz specjalizacji, nigdy jako przesłanki wołającego (unemups4: `VolumeBindings`,
-     `StorageFormats`, domyślne wartości przy braku).
-3. **ABI hosta za jednym traitem.**
-   - Rdzeń nigdy nie nazywa numeru wiązania, zestawu ani offsetu push constants.
-   - `HostAbi` ma dwie implementacje:
-     - wykonawca (fragment 9): Vulkan, graficzne VS/PS i compute;
-     - harness testowy: compute, w którym 64 wywołania = 1 fala, stan startowy z SSBO i zrzut
-       stanu końcowego do SSBO.
-4. **Semantyka instrukcji jak w `gcn::interp`, przypadek po przypadku.**
-   - Co interpreter nazywa błędem (`Unimplemented`, `Unsupported`, `Mode`), rekompilator też
-     nazywa błędem w czasie kompilacji.
-   - Otwarte pytania Q-… z `port-gcn-interp.md` obowiązują obie strony.
-5. **Pamięć buforów przez adres, jak na sprzęcie** (propozycja do decyzji, pytanie O-1).
-   - `s_load` V# z pamięci to zwykły odczyt.
-   - MUBUF/MTBUF liczą adres, krok, swizzle i kontrolę zakresu z pól V# w czasie wykonania, jak
-     interpreter (8.1.x przewodnika).
-   - ABI tłumaczy VA na dostęp: przez tablicę `MAP` i `bufferDeviceAddress` (MoltenVK go ma,
-     MEASURED `vulkaninfo`) albo przez bufor, który wykonawca wiąże dla zakresu użycia.
-   - Dzięki temu nie potrzeba śledzenia pochodzenia V# ani pól V# w push constants. Działają też
-     deskryptory wyliczone w shaderze, które unemups4 odrzuca albo po cichu bierze za
-     `InlineVSharp`.
-   - Pochodzenie statyczne zostaje potrzebne tylko dla T# i S#, bo próbkowanie wymaga
-     prawdziwego `VkImage` i samplera.
+1. **Input is `cfg::Program`, `cfg::Structure` and the called subprograms.**
+   - There is no second CFG, structurization or `fold_exec_rooted_scc`.
+   - The recompiler uses facts from the CFG (`exec::scc_mask_tests`, `exec::scalar_writes`).
+   - `Call` pastes the `Program` of the subprogram at the call site; `check_call` must pass.
+   - Duplicated tails (`Structure::duplicated`) are emitted simply a second time.
+2. **`opgpu-gcn` stays without dependencies** (ADR-010).
+   - `rspirv` enters only `opgpu-gcn-spirv`.
+   - Descriptors (V#/T#/S#) are decoded by `opgpu-drawstate::descriptor`. The recompiler receives their fields as part of the specialization key, never as the caller's assumptions (unemups4: `VolumeBindings`, `StorageFormats`, default values when absent).
+3. **Host ABI behind one trait.**
+   - The core never names a binding number, a set or a push constant offset.
+   - `HostAbi` has two implementations:
+     - the executor (fragment 9): Vulkan, graphics VS/PS and compute;
+     - the test harness: compute, where 64 invocations = 1 wave, start state from SSBO and a dump of the final state to SSBO.
+4. **Instruction semantics as in `gcn::interp`, case by case.**
+   - What the interpreter calls an error (`Unimplemented`, `Unsupported`, `Mode`), the recompiler also calls an error at compile time.
+   - Open questions Q-… from `port-gcn-interp.md` apply to both sides.
+5. **Buffer memory through an address, as on hardware** (proposal for decision, question O-1).
+   - `s_load` of a V# from memory is a plain read.
+   - MUBUF/MTBUF compute the address, stride, swizzle and range check from the V# fields at run time, as the interpreter does (8.1.x of the guide).
+   - The ABI translates the VA into an access: through the `MAP` table and `bufferDeviceAddress` (MoltenVK has it, MEASURED `vulkaninfo`) or through a buffer that the executor binds for the range of use.
+   - As a result, tracking the origin of V# and the V# fields in push constants is not needed. Descriptors computed in the shader also work, which unemups4 rejects or silently takes for `InlineVSharp`.
+   - Static origin remains needed only for T# and S#, because sampling requires a real `VkImage` and sampler.
 
-### Publiczny interfejs (szkic)
+### Public interface (sketch)
 
 ```rust
 /// Pass 1: facts the executor needs before it can build the key.
@@ -166,351 +133,273 @@ pub trait HostAbi {
 }
 ```
 
-Opis układu wejść startowych (`Input`: które SGPR to user data, TGID, TG_SIZE, które VGPR to
-TIDIG, indeks wierzchołka, barycentryki) dostaje rekompilator gotowy. Liczy go warstwa SPI z
-`opgpu-drawstate::Shader::rsrc2`, nie rekompilator. To odpowiednik przeniesienia `LaunchAbi` z
-interpretera (ustalenie 16 portu 7).
+The description of the start input layout (`Input`: which SGPRs are user data, TGID, TG_SIZE, which VGPRs are TIDIG, vertex index, barycentrics) is received by the recompiler ready-made. The SPI layer computes it from `opgpu-drawstate::Shader::rsrc2`, not the recompiler. This is the counterpart of moving `LaunchAbi` out of the interpreter (finding 16 of port 7).
 
-### Moduły
+### Modules
 
-Rozmiary to szacunek (ASSUMED). Port opiera się na: rozmiarze odpowiadających fragmentów
-unemups4 bez komentarzy z historią zadań; interpreterze (3 593 linie na 591 opcodów), bo emisja
-SPIR-V jest około 2× dłuższa od wykonania na CPU; usunięciach z sekcji 4.
+Sizes are an estimate (ASSUMED). The port is based on: the size of the corresponding fragments of unemups4 without the comments on task history; the interpreter (3 593 lines for 591 opcodes), because SPIR-V emission is about 2× longer than CPU execution; and removals from section 4.
 
-| Moduł | Odpowiedzialność | Interfejs | ≈ linii | Źródło w `recompile.rs` |
+| Module | Responsibility | Interface | ≈ lines | Source in `recompile.rs` |
 |---|---|---|---|---|
-| `lib.rs` | `analyze`, `emit`, `Module`, `Stage`, `Key` | publiczny | 250 | 2748–3031, 5362–5513 (kolejność przebiegów) |
-| `error.rs` | `CompileError` z offsetem i `reason()` do zliczania, jak `CfgError` | publiczny | 200 | 1398–1483 |
-| `abi.rs` | trait `HostAbi`, `Input`, `MemAccess`, `ImageUse`, `Export`, `Interp`, `FinalState` | publiczny; jedyna granica z wykonawcą | 350 | zastępuje 684–1380, 1704–2459, 15149–15616 |
-| `spv.rs` | cienka warstwa nad `rspirv`: typy, stałe, GLSL.std.450, zmienne `Function` podnoszone do bloku wejścia, capabilities na żądanie | `Spv` (wewn.) | 450 | 61–92, 4078–4089, 6241–6271, 6306–6333, 14424–14455 |
-| `analysis.rs` | fakty o programie: rodzaj definicji SGPR (maska/wartość) z `scalar_writes`, odczyty wejść startowych, rejestry masek czytane jako wartość | `Facts` (wewn.) | 700 | 3810–4070, 4580–4742, 5132–5308 (bez śledzenia V#) |
-| `resources.rs` | pochodzenie T#/S# (para user SGPR + offset, user SGPR, względem kodu po `s_getpc`), lista użyć dla wykonawcy; deskryptor wyliczony w shaderze → błąd | `ImageUse` | 600 | 809–869, 5310–5360, 11209–11244 |
-| `regs.rs` | plik rejestrów: slot `u32` kanoniczny, widoki typowane, M0, wartości startowe z `HostAbi::input`, ewaluacja operandów (inline, literał) | `Regs` (wewn.) | 700 | 6335–6981, 7348–7372 |
-| `mask.rs` | EXEC/VCC/pary SGPR/SCC jako `bool` pasa, algebra b64, saveexec, CMPX, warunki skoków per pas, lista odmów całofalowych (sekcja 5) | `Masks` (wewn.) | 600 | 7205–7346, 9021–9368, 6766–6846 |
-| `flow.rs` | `Region` → `OpSelectionMerge`/`OpLoopMerge`, `Break`/`Continue`, powielone ogony, wklejanie `Call`, `s_endpgm` | `emit_region` (wewn.) | 700 | 1485–1702, 5766–6194 |
-| `salu.rs` | SOP1, SOP2, SOPK, SOPC, SOPP (bez skoków), `s_getpc`, `s_setreg` MODE | wewn. | 900 | 6983–7203, 9505–9884 |
-| `valu/fp.rs` | MODE (denormale, IEEE, DX10_CLAMP), CLAMP, OMOD, modyfikatory, konwersje, NaN, f16 | wewn. | 600 | 8820–9019 |
-| `valu/vop.rs` | VOP1 i VOP2 (także ich kodowania VOP3) | wewn. | 1 300 | 7374–7955, 15619–15694 |
-| `valu/vop3.rs` | opcody tylko-VOP3: `mad`/`fma`/`bfe`/`bfi`/`alignbit`/`med3`/`sad`/`cube*`/`div_*`/`mul_hi`/`mad_u64` | wewn. | 1 200 | 7986–8818 |
-| `valu/cmp.rs` | VOPC i porównania VOP3, `v_cmp_class`, CMPX | wewn. | 450 | 9370–9503, 9886–9925 |
-| `smem.rs` | SMRD: `s_load_*` (odczyt pamięci przez ABI), `s_buffer_load` z kontrolą zakresu | wewn. | 350 | 9927–10074 |
-| `buffer.rs` | MUBUF/MTBUF: adres (8.1.5, idxen/offen/swizzle), kontrola zakresu, odczyt i zapis, `glc`/`slc` | wewn. | 1 000 | 10596–11501 |
-| `format.rs` | dfmt/nfmt/`dst_sel` (tabele 8.4, 12.10, 12.11), statycznie z klucza albo `OpSwitch` z V# | wewn. | 500 | 11947–12368 |
-| `image.rs` | MIMG: sample/gather/`_C`/`_O`/`_L`/`_LZ`/load/store, `dmask`, odtworzenie kierunku kostki przy próbce | wewn. | 1 200 | 12427–13177, 13653–13850 |
-| `lds.rs` | DS (granica `min(M0, LDS)`), atomiki LDS, `s_barrier`, operacje quad (sekcja 5) | wewn. | 600 | 13179–13651 |
-| `io.rs` | EXP i VINTRP przez `HostAbi::export`/`interpolant` | wewn. | 400 | 12370–12425, 14168–14422 |
+| `lib.rs` | `analyze`, `emit`, `Module`, `Stage`, `Key` | public | 250 | 2748–3031, 5362–5513 (order of passes) |
+| `error.rs` | `CompileError` with offset and `reason()` for counting, as `CfgError` | public | 200 | 1398–1483 |
+| `abi.rs` | trait `HostAbi`, `Input`, `MemAccess`, `ImageUse`, `Export`, `Interp`, `FinalState` | public; the only boundary with the executor | 350 | replaces 684–1380, 1704–2459, 15149–15616 |
+| `spv.rs` | thin layer over `rspirv`: types, constants, GLSL.std.450, `Function` variables lifted to the entry block, capabilities on request | `Spv` (internal) | 450 | 61–92, 4078–4089, 6241–6271, 6306–6333, 14424–14455 |
+| `analysis.rs` | facts about the program: kind of SGPR definition (mask/value) from `scalar_writes`, reads of start inputs, mask registers read as a value | `Facts` (internal) | 700 | 3810–4070, 4580–4742, 5132–5308 (without V# tracking) |
+| `resources.rs` | origin of T#/S# (user SGPR pair + offset, user SGPR, relative to code after `s_getpc`), list of uses for the executor; a descriptor computed in the shader → error | `ImageUse` | 600 | 809–869, 5310–5360, 11209–11244 |
+| `regs.rs` | register file: canonical `u32` slot, typed views, M0, start values from `HostAbi::input`, operand evaluation (inline, literal) | `Regs` (internal) | 700 | 6335–6981, 7348–7372 |
+| `mask.rs` | EXEC/VCC/SGPR pairs/SCC as a `bool` per lane, b64 algebra, saveexec, CMPX, per-lane branch conditions, list of wave-wide refusals (section 5) | `Masks` (internal) | 600 | 7205–7346, 9021–9368, 6766–6846 |
+| `flow.rs` | `Region` → `OpSelectionMerge`/`OpLoopMerge`, `Break`/`Continue`, duplicated tails, pasting `Call`, `s_endpgm` | `emit_region` (internal) | 700 | 1485–1702, 5766–6194 |
+| `salu.rs` | SOP1, SOP2, SOPK, SOPC, SOPP (without branches), `s_getpc`, `s_setreg` MODE | internal | 900 | 6983–7203, 9505–9884 |
+| `valu/fp.rs` | MODE (denormals, IEEE, DX10_CLAMP), CLAMP, OMOD, modifiers, conversions, NaN, f16 | internal | 600 | 8820–9019 |
+| `valu/vop.rs` | VOP1 and VOP2 (including their VOP3 encodings) | internal | 1 300 | 7374–7955, 15619–15694 |
+| `valu/vop3.rs` | VOP3-only opcodes: `mad`/`fma`/`bfe`/`bfi`/`alignbit`/`med3`/`sad`/`cube*`/`div_*`/`mul_hi`/`mad_u64` | internal | 1 200 | 7986–8818 |
+| `valu/cmp.rs` | VOPC and VOP3 comparisons, `v_cmp_class`, CMPX | internal | 450 | 9370–9503, 9886–9925 |
+| `smem.rs` | SMRD: `s_load_*` (memory read through the ABI), `s_buffer_load` with range check | internal | 350 | 9927–10074 |
+| `buffer.rs` | MUBUF/MTBUF: address (8.1.5, idxen/offen/swizzle), range check, read and write, `glc`/`slc` | internal | 1 000 | 10596–11501 |
+| `format.rs` | dfmt/nfmt/`dst_sel` (tables 8.4, 12.10, 12.11), statically from the key or `OpSwitch` from the V# | internal | 500 | 11947–12368 |
+| `image.rs` | MIMG: sample/gather/`_C`/`_O`/`_L`/`_LZ`/load/store, `dmask`, reconstruction of the cube direction in sampling | internal | 1 200 | 12427–13177, 13653–13850 |
+| `lds.rs` | DS (bound `min(M0, LDS)`), LDS atomics, `s_barrier`, quad operations (section 5) | internal | 600 | 13179–13651 |
+| `io.rs` | EXP and VINTRP through `HostAbi::export`/`interpolant` | internal | 400 | 12370–12425, 14168–14422 |
 
-Razem około 12 100 linii. Największy moduł (`valu/vop.rs`) ma 1 300 linii, więc każdy da się
-przeczytać za jednym posiedzeniem. Testy są osobno (sekcja 3 i 6):
+Total about 12 100 lines. The largest module (`valu/vop.rs`) has 1 300 lines, so each can be read in one sitting. Tests are separate (sections 3 and 6):
 
-- harness Vulkan, około 600 linii;
-- ABI testowe, około 500 linii;
-- przypadki i korpusy, około 500 linii.
+- Vulkan harness, about 600 lines;
+- test ABI, about 500 lines;
+- cases and corpora, about 500 lines.
 
-Gdzie trafia reszta unemups4:
+Where the rest of unemups4 goes:
 
-- **Do wykonawcy (fragment 9):**
-  - numery wiązań i push constants (odp. 3);
-  - deklaracje wejść i wyjść VS/PS (część odp. 14);
-  - przekazywanie warstwy przez `Location 15`.
-- **Do warstwy SPI w `opgpu-drawstate`:** dekodowanie `RSRC2` (odp. 2).
-- **Nie teraz:**
-  - ES/GS (odp. 15);
-  - idiomy (odp. 5);
-  - analiza jednolitości (część odp. 4).
+- **To the executor (fragment 9):**
+  - binding numbers and push constants (item 3);
+  - declarations of VS/PS inputs and outputs (part of item 14);
+  - passing the layer through `Location 15`.
+- **To the SPI layer in `opgpu-drawstate`:** decoding `RSRC2` (item 2).
+- **Not now:**
+  - ES/GS (item 15);
+  - idioms (item 5);
+  - uniformity analysis (part of item 4).
 
-Powody są w sekcji 4.
+Reasons are in section 4.
 
-## 3. Podfragmenty
+## 3. Subfragments
 
-Pokrycie (MEASURED): program jest pokryty po podfragmencie k, gdy każda rodzina jego instrukcji
-jest obsłużona w podfragmentach ≤ k. Zliczenie idzie po kodzie osiągalnym z `Program::build`
-(narzędzie w scratchpadzie, sekcja 7). Mamy 203 programy unemups4 (177 PS, 20 VS, 6 CS), 159
-programów LLVM (wszystkie `amdgpu_ps`) i 275 przypadków.
+Coverage (MEASURED): the program is covered after subfragment k when every instruction family of it is handled in subfragments ≤ k. Counting goes over the code reachable from `Program::build` (tool in the scratchpad, section 7). We have 203 unemups4 programs (177 PS, 20 VS, 6 CS), 159 LLVM programs (all `amdgpu_ps`) and 275 cases.
 
-| | Zakres | Moduły | ≈ linii | unemups4 | LLVM | przypadki |
+| | Scope | Modules | ≈ lines | unemups4 | LLVM | cases |
 |---|---|---|---|---|---|---|
-| **8a** | Szkielet: `HostAbi`, `spv`, `regs`, SALU, EXP/VINTRP przez ABI, kod liniowy; harness Vulkan i ABI testowe | lib, error, abi, spv, regs, salu, io, analysis (część) | 3 300 + 1 100 testów | 0 | 0 | 68 |
-| **8b** | VALU i maski | valu/*, mask | 3 150 | 97 | 39 | 224 |
-| **8c** | Przepływ: regiony, pętle, ogony, `Call`, skoki całofalowe per pas | flow | 700 | 145 | 159 | 228 |
-| **8d** | Pamięć: SMRD, MUBUF/MTBUF, formaty | smem, buffer, format | 1 850 | 173 | 159 | 253 |
-| **8e** | Obrazy: pochodzenie T#/S#, MIMG | resources, image | 1 800 | 196 | 159 | 253 |
-| **8f** | LDS, DS, bariery, wiele fal w workgroup | lds | 600 | 200 | 159 | 264 |
+| **8a** | Skeleton: `HostAbi`, `spv`, `regs`, SALU, EXP/VINTRP through the ABI, linear code; Vulkan harness and test ABI | lib, error, abi, spv, regs, salu, io, analysis (part) | 3 300 + 1 100 tests | 0 | 0 | 68 |
+| **8b** | VALU and masks | valu/*, mask | 3 150 | 97 | 39 | 224 |
+| **8c** | Flow: regions, loops, tails, `Call`, wave-wide branches per lane | flow | 700 | 145 | 159 | 228 |
+| **8d** | Memory: SMRD, MUBUF/MTBUF, formats | smem, buffer, format | 1 850 | 173 | 159 | 253 |
+| **8e** | Images: origin of T#/S#, MIMG | resources, image | 1 800 | 196 | 159 | 253 |
+| **8f** | LDS, DS, barriers, several waves in a workgroup | lds | 600 | 200 | 159 | 264 |
 
-Kolumny korpusów są skumulowane. Trzy programy unemups4 i 11 przypadków poza tabelą zawierają
-operacje całofalowe (sekcja 5) i w 8a–8f kończą się nazwanym błędem. `s_wqm_b64 exec, exec` w 3 PS
-pokrywa 8f przez `gl_HelperInvocation` (sekcja 5), a wtedy unemups4 ma 203/203.
+The corpus columns are cumulative. Three unemups4 programs and 11 cases outside the table contain wave-wide operations (section 5) and end with a named error in 8a–8f. `s_wqm_b64 exec, exec` in 3 PS is covered by 8f through `gl_HelperInvocation` (section 5), and then unemups4 is at 203/203.
 
-**Wyrocznie każdego podfragmentu:**
+**Oracles of each subfragment:**
 
-1. **`spirv-val --target-env vulkan1.1`** (SPIRV-Tools v2026.4) na każdym wyemitowanym module:
-   z korpusów i z przypadków, także z modułów odrzuconych przez test różnicowy.
-2. **Test różnicowy z `gcn::interp`.**
-   - Dla każdego przypadku z `interp_cases.txt` w zasięgu podfragmentu: interpreter wykonuje falę,
-     a moduł z ABI testowym biegnie jako compute (64 wywołania = 1 fala).
-   - ABI testowe wczytuje `init` (SGPR, VGPR, EXEC, VCC, M0, MODE, LDS, regiony pamięci) i zrzuca
-     rejestry wymienione w `expect`.
-   - Porównanie bit w bit. Przypadki z `open Q-…` porównują się tak samo, bo obie strony mają tę
-     samą odpowiedź.
-   - Przypadek, który rekompilator odrzuca nazwanym błędem, musi być na liście oczekiwanych odmów
-     (sekcja 5); każda inna odmowa to porażka.
-3. **Korpusy (od 8b):**
-   - każdy program unemups4 i LLVM w zasięgu przechodzi `spirv-val`;
-   - program LLVM uruchomiony z losowymi wejściami (ziarno stałe) daje te same eksporty i zapisy
-     co interpreter;
-   - w 8c to jest test hipotezy H-pas (sekcja 5).
-4. **Ręczne programy `tests/data/cfg/*.s`** (od 8c): każda forma drzewa regionów, w tym
-   `two_latches`, `cross_edge_dup` i `kill_shared`.
+1. **`spirv-val --target-env vulkan1.1`** (SPIRV-Tools v2026.4) on every emitted module: from the corpora and from the cases, including modules rejected by the differential test.
+2. **Differential test against `gcn::interp`.**
+   - For each case from `interp_cases.txt` within the scope of the subfragment: the interpreter runs the wave, and the module with the test ABI runs as compute (64 invocations = 1 wave).
+   - The test ABI loads `init` (SGPR, VGPR, EXEC, VCC, M0, MODE, LDS, memory regions) and dumps the registers listed in `expect`.
+   - Bit-for-bit comparison. Cases with `open Q-…` compare the same way, because both sides have the same answer.
+   - A case that the recompiler rejects with a named error must be on the list of expected refusals (section 5); any other refusal is a failure.
+3. **Corpora (from 8b):**
+   - every unemups4 and LLVM program within scope passes `spirv-val`;
+   - an LLVM program run with random inputs (fixed seed) gives the same exports and writes as the interpreter;
+   - in 8c this is the test of hypothesis H-lane (section 5).
+4. **Hand-written programs `tests/data/cfg/*.s`** (from 8c): every form of the region tree, including `two_latches`, `cross_edge_dup` and `kill_shared`.
 
-Wykonawca (fragment 9) dopisuje drugą implementację `HostAbi` (graficzne VS/PS). Jej test to
-render korpusu VS/PS do pliku i porównanie z eksportami interpretera.
+The executor (fragment 9) adds a second implementation of `HostAbi` (graphics VS/PS). Its test is rendering the VS/PS corpus to a file and comparing it with the interpreter's exports.
 
-## 4. Czego nie przenosić
+## 4. What not to carry over
 
-| Co | Miejsce | Powód |
+| What | Location | Reason |
 |---|---|---|
-| Wyjątek „legacy LN modules” w liczeniu wyjść GS | 1542–1624 | Reguła z jednej gry we wspólnej warstwie (jak ustalenie 17 portu 6). GS i tak nie wchodzi teraz |
-| Kotwica puli stałych `base == image_container_end` („header_addr+28”) | 11691, 11503–11820 | Dokładna równość zmierzona na shaderach LN. Pula przez `s_getpc` staje się zwykłym użyciem `CodeRelative`: wykonawca wiąże strony kodu jak bufor, nie ma składania V# w czasie kompilacji ani `ps4_core::BoundedRead` |
-| Limity strumieni 6/4, podział push constants 20/12, `MAX_*` tekstur i obrazów „measured on LN/UE4” | 1720–1840, 2044–2109, 2257 | To limity układu wiązań wykonawcy, a nie fakty o GCN. Przy adresowaniu przez `HostAbi::memory` nie ma ich wcale |
-| Osobna ścieżka emisji dla jednego bloku („byte-stable for goldens”, Celeste) | 5452–5462 | Druga ścieżka tej samej semantyki. Jeden blok to `Region::Block` |
-| `cfg::fold_exec_rooted_scc` | 5428–5434 | Przepisuje CFG decyzją rekompilatora. Nasz CFG podaje fakt `scc_mask_tests` (port 6, ustalenie 11), a decyzja zostaje w `mask.rs` |
-| `InlineVSharp` jako domyślne źródło deskryptora | 5359 | Cichy wybór, gdy pochodzenie jest nieznane. W tym projekcie V# nie potrzebuje pochodzenia, a T#/S# bez pochodzenia to błąd |
-| Błąd foldu MTBUF połykany, potem ścieżka pull | 11284–11298 | Cicha zmiana ścieżki |
-| Nieznany dfmt czytany jako surowy dword, nieznany nfmt jako unorm, `dst_sel` 2/3 → składowa 0 (komentarz mówi co innego) | 12049, 12078, 12280 | Ciche złe wartości. Tabela 8.4 przewodnika ma znaczenie dla każdego selektora, a format spoza modelu to nazwany błąd (jak w interpreterze) |
-| Zerowe pola push constants degenerują odczyt (indeks 0, krok 0, kanały 0.0) | 15383–15388 | Brak danych daje wynik zamiast błędu |
-| `STORAGE_IMAGE_FORMAT` Rgba16f przy niepodanym formacie, `stride_bytes` 16 jako „placeholder” | 1055, 1186, 13885 | Wartości domyślne zamiast danych. Format bierzemy z T# przez klucz |
-| Nadmiar strumieni składany na ostatni strumień (dopiero `finish` to odrzuca) | 15491–15579 | Stan pośredni jest błędny, a poprawność zależy od późniejszego sprawdzenia |
-| Atrybut PS ≥ 32 → tożsamość, „dangling” atrybut → 0 („our choice for hardware-undefined data”) | 580–621 | Wybór bez źródła. `SPI_PS_INPUT_CNTL.DEFAULT_VAL` i `OFFSET` należą do warstwy SPI wykonawcy. Nieopisany przypadek to pytanie do konsoli |
-| `s_mov_b32 vcc_*` odrzucane poza „value mode”, `scalar_scc_const.unwrap_or(false)`, nieznane SCC = 0 | 7134, 9531, 9640 | Ciche no-op i domyślne wartości. Niezapisany rejestr ma wartość z zerowej inicjalizacji jawnie, w jednym miejscu (`regs.rs`) |
-| Porównanie „waterfall” deskryptora = stała `true` | 8063–8068 | Przybliżenie poprawne tylko w rozpoznanym idiomie bindless. Bindless nie wchodzi teraz |
-| `s_andn2_b64 X, exec` = `false` przy statycznym EXEC (świadek: LN PS) | 9553–9580 | Wynika z ogólnej algebry `bool` (`x & !true`), nie potrzeba osobnej reguły |
-| `s_wqm_b64` jako tożsamość | 7207–7240 | Poza PS to fałsz. W PS dokładne jest `exec := true` przy `exec₀ = !gl_HelperInvocation` (sekcja 5) |
-| VINTRP bez M0 i barycentryk (`DIVERGENCE(interp)`) | 12370–12425 | Inna semantyka niż interpreter, więc test różnicowy jej nie sprawdzi. Interpolację liczy `HostAbi::interpolant`: wykonawca bierze sprzętową (`Location`), ABI testowe liczy `P0 + i·P10 + j·P20` z LDS jak interpreter |
-| `image_load`/`store`: wartość warstwy DA sprawdzona i porzucona; `InvocationId` = 0 | 13019–13177, 14526 | Ciche zgubienie współrzędnej. Albo obsłużyć, albo nazwany błąd |
-| Idiom dzielenia (`v_div_*` → `OpFDiv`) | 8712–8818, `div_idiom.rs` (599) | Zastępuje trzy instrukcje innym wynikiem (ULP, denormale, VCC). Każdą z trzech lowerujemy jak przewodnik i interpreter (Q-div-scale wspólne) |
-| Idiom kostki (dopasowanie sekwencji `v_cube*` → kierunek, gość dostaje 0.5 zamiast addendu) | 7957–7984, `cube_idiom.rs` (506) | Rejestr dostaje wartość inną niż na sprzęcie. Kierunek odtwarzamy lokalnie przy próbce z `(face, s, t)` z tabeli 8.9, bez szukania sekwencji |
-| Analiza jednolitości dla `v_readfirstlane` | 3033–3737 | Buduje drugi CFG (`build_cfg` + `structurize`); 0 użyć `v_readfirstlane` w obu korpusach (MEASURED). Na teraz nazwany błąd; wraca razem z emulacją fali 64 (sekcja 5) |
-| Tablice deskryptorów (bindless, `OpSwitch` po elemencie) | 10179–10594, `desc_array.rs` (917) | 0 instrukcji `addr64` w korpusach (MEASURED). Wymaga decyzji wykonawcy o tablicach deskryptorów. Odłożone do shadera z gry |
-| ES/GS jako compute, ringi | odp. 15, `esgs_ring.rs`, `gsvs_ring.rs`, `sendmsg.rs` (2 346) | 0 programów ES/GS w korpusach. Sposób emulacji geometrii to decyzja wykonawcy. Wraca jako osobny fragment |
-| Martwy kod | `predicates` (4429, zapis 9209, brak odczytu); `GfxLaunch::from_rsrc2`/`es` bez wywołań (355, 364); nieużywany parametr `_block` i `offset: 0` w `cond_bool_for_branch` (6176); `let _ = (stage, tgt)` (14292); podwójne `#[allow]` (10935) | Nic go nie używa |
-| Nieaktualne komentarze | 1–20, 1708, 2017, 2295, 5425, 9021, 13494 | Opisują stan sprzed CFG i stary układ wiązań |
+| Exception "legacy LN modules" in counting GS outputs | 1542–1624 | A rule from one game in the shared layer (as finding 17 of port 6). GS is not included now anyway |
+| Anchor of the constant pool `base == image_container_end` ("header_addr+28") | 11691, 11503–11820 | Exact equality measured on LN shaders. The pool through `s_getpc` becomes a plain `CodeRelative` use: the executor binds code pages like a buffer, there is no compile-time V# assembly or `ps4_core::BoundedRead` |
+| Stream limits 6/4, push constant split 20/12, `MAX_*` of textures and images "measured on LN/UE4" | 1720–1840, 2044–2109, 2257 | These are limits of the executor's binding layout, not facts about GCN. With access through `HostAbi::memory` they do not exist at all |
+| Separate emission path for one block ("byte-stable for goldens", Celeste) | 5452–5462 | A second path for the same semantics. One block is `Region::Block` |
+| `cfg::fold_exec_rooted_scc` | 5428–5434 | Rewrites the CFG by the recompiler's decision. Our CFG gives the fact `scc_mask_tests` (port 6, finding 11), and the decision stays in `mask.rs` |
+| `InlineVSharp` as the default source of a descriptor | 5359 | A silent choice when the origin is unknown. In this project a V# does not need an origin, and a T#/S# without an origin is an error |
+| MTBUF fold error swallowed, then the pull path | 11284–11298 | A silent change of path |
+| Unknown dfmt read as a raw dword, unknown nfmt as unorm, `dst_sel` 2/3 → component 0 (the comment says otherwise) | 12049, 12078, 12280 | Silent wrong values. Table 8.4 of the guide matters for every selector, and a format outside the model is a named error (as in the interpreter) |
+| Zero push constant fields degenerate the read (index 0, stride 0, channels 0.0) | 15383–15388 | Missing data gives a result instead of an error |
+| `STORAGE_IMAGE_FORMAT` Rgba16f when no format is given, `stride_bytes` 16 as a "placeholder" | 1055, 1186, 13885 | Default values instead of data. The format is taken from the T# through the key |
+| Excess streams folded onto the last stream (only `finish` rejects it) | 15491–15579 | An intermediate state is wrong, and correctness depends on a later check |
+| PS attribute ≥ 32 → identity, "dangling" attribute → 0 ("our choice for hardware-undefined data") | 580–621 | A choice without a source. `SPI_PS_INPUT_CNTL.DEFAULT_VAL` and `OFFSET` belong to the executor's SPI layer. An undescribed case is a question for the console |
+| `s_mov_b32 vcc_*` rejected outside "value mode", `scalar_scc_const.unwrap_or(false)`, unknown SCC = 0 | 7134, 9531, 9640 | Silent no-ops and default values. An unwritten register has the zero-initialized value explicitly, in one place (`regs.rs`) |
+| "Waterfall" comparison of a descriptor = constant `true` | 8063–8068 | An approximation valid only in the recognized bindless idiom. Bindless is not included now |
+| `s_andn2_b64 X, exec` = `false` with static EXEC (witness: LN PS) | 9553–9580 | Follows from the general `bool` algebra (`x & !true`), no separate rule needed |
+| `s_wqm_b64` as identity | 7207–7240 | Outside PS it is false. In PS, `exec := true` with `exec₀ = !gl_HelperInvocation` is exact (section 5) |
+| VINTRP without M0 and barycentrics (`DIVERGENCE(interp)`) | 12370–12425 | Different semantics from the interpreter, so the differential test will not check it. The interpolation is computed by `HostAbi::interpolant`: the executor takes the hardware one (`Location`), the test ABI computes `P0 + i·P10 + j·P20` from LDS as the interpreter does |
+| `image_load`/`store`: the DA layer value checked and discarded; `InvocationId` = 0 | 13019–13177, 14526 | A silent loss of a coordinate. Either handle it or name an error |
+| Division idiom (`v_div_*` → `OpFDiv`) | 8712–8818, `div_idiom.rs` (599) | Replaces three instructions with another result (ULP, denormals, VCC). Each of the three is lowered as the guide and the interpreter say (Q-div-scale shared) |
+| Cube idiom (matching the `v_cube*` sequence → direction, the guest gets 0.5 instead of the addend) | 7957–7984, `cube_idiom.rs` (506) | The register gets a value different from the hardware. The direction is reconstructed locally at sampling from `(face, s, t)` of table 8.9, without searching for the sequence |
+| Uniformity analysis for `v_readfirstlane` | 3033–3737 | Builds a second CFG (`build_cfg` + `structurize`); 0 uses of `v_readfirstlane` in both corpora (MEASURED). For now a named error; returns together with wave 64 emulation (section 5) |
+| Descriptor arrays (bindless, `OpSwitch` on the element) | 10179–10594, `desc_array.rs` (917) | 0 `addr64` instructions in the corpora (MEASURED). Needs a decision by the executor about descriptor arrays. Postponed to a game shader |
+| ES/GS as compute, rings | item 15, `esgs_ring.rs`, `gsvs_ring.rs`, `sendmsg.rs` (2 346) | 0 ES/GS programs in the corpora. The way of emulating geometry is the executor's decision. Returns as a separate fragment |
+| Dead code | `predicates` (4429, written 9209, never read); `GfxLaunch::from_rsrc2`/`es` without calls (355, 364); unused parameter `_block` and `offset: 0` in `cond_bool_for_branch` (6176); `let _ = (stage, tgt)` (14292); double `#[allow]` (10935) | Nothing uses it |
+| Outdated comments | 1–20, 1708, 2017, 2295, 5425, 9021, 13494 | They describe the state before CFG and the old binding layout |
 
-**Co przechodzi:**
+**What carries over:**
 
-- model jednego wywołania;
-- dwa widoki rejestru;
-- `OpSelect` dla zapisów VGPR przy dynamicznym EXEC;
-- `bool` pasa dla masek;
-- przewidywanie zapisu maski jako wartości (`sgpr_def_of`, w `analysis.rs` z typowanego
-  `scalar_writes`);
-- predykowane zapisy eksportu;
-- lowering pojedynczych opcodów tam, gdzie zgadza się z interpreterem;
-- zerowa inicjalizacja zmiennych.
+- the one-invocation model;
+- two views of a register;
+- `OpSelect` for VGPR writes with dynamic EXEC;
+- a `bool` per lane for masks;
+- prediction of a mask write as a value (`sgpr_def_of`, in `analysis.rs` from the typed `scalar_writes`);
+- predicated export writes;
+- lowering of single opcodes where it agrees with the interpreter;
+- zero initialization of variables.
 
-## 5. Fala 64 na MoltenVK (pomiar)
+## 5. Wave 64 on MoltenVK (measurement)
 
-### Co daje urządzenie (MEASURED)
+### What the device gives (MEASURED)
 
-Sprzęt: Apple M5 Pro, MoltenVK 1.4.2, loader 1.4.363, `apiVersion` 1.4.357. Źródła: `vulkaninfo`
-i sonda (kod w sekcji 7).
+Hardware: Apple M5 Pro, MoltenVK 1.4.2, loader 1.4.363, `apiVersion` 1.4.357. Sources: `vulkaninfo` and the probe (code in section 7).
 
-| Właściwość | Wartość |
+| Property | Value |
 |---|---|
 | `subgroupSize` | 32 |
 | `minSubgroupSize` / `maxSubgroupSize` | 4 / 32 |
-| `requiredSubgroupSizeStages` | brak (0) |
-| `subgroupSizeControl`, `computeFullSubgroups` | tak, tak |
-| `subgroupSupportedStages` | `TESSELLATION_CONTROL`, `FRAGMENT`, `COMPUTE` (**bez VERTEX**) |
+| `requiredSubgroupSizeStages` | none (0) |
+| `subgroupSizeControl`, `computeFullSubgroups` | yes, yes |
+| `subgroupSupportedStages` | `TESSELLATION_CONTROL`, `FRAGMENT`, `COMPUTE` (**without VERTEX**) |
 | `subgroupSupportedOperations` | BASIC, VOTE, ARITHMETIC, BALLOT, SHUFFLE, SHUFFLE_RELATIVE, CLUSTERED, QUAD, ROTATE, ROTATE_CLUSTERED |
-| `quadOperationsInAllStages` | tak |
+| `quadOperationsInAllStages` | yes |
 | `maxComputeSharedMemorySize` | 32 768 |
-| `shaderSharedInt64Atomics` | nie |
-| `bufferDeviceAddress`, `vulkanMemoryModel`, `shaderDemoteToHelperInvocation` | tak, tak, tak |
+| `shaderSharedInt64Atomics` | no |
+| `bufferDeviceAddress`, `vulkanMemoryModel`, `shaderDemoteToHelperInvocation` | yes, yes, yes |
 
-Sonda: compute `local_size_x = 64`, 9 wariantów tworzenia pipeline'u, każdy uruchomiony na 4
-grupach:
+Probe: compute `local_size_x = 64`, 9 pipeline creation variants, each run on 4 groups:
 
-- **Każdy wariant daje `VK_SUCCESS`**, także `requiredSubgroupSize = 64` i `= 16`. Każdy działa z
-  `gl_SubgroupSize` = 32 i 2 subgrupami na grupę.
-  - Wymaganego rozmiaru MoltenVK nie odrzuca, ale też nie stosuje.
-  - Według specyfikacji (ASSUMED, nie czytana w tej sesji) jest to błędne użycie API: etap nie
-    jest w `requiredSubgroupSizeStages`, a 64 > `maxSubgroupSize`.
-  - Wniosek: **wymagać 64 się nie da, a próba nie zgłasza błędu.** Rekompilator nie może opierać
-    się na tej ścieżce ani na samym sukcesie tworzenia pipeline'u.
-- **Układ:** `gl_LocalInvocationIndex = gl_SubgroupID · 32 + gl_SubgroupInvocationID` we
-  wszystkich 256 wywołaniach każdego wariantu, a `subgroupBallot` zgadza się z pasami subgrupy.
-  Połowa fali GCN to więc jedna subgrupa. Specyfikacja tego nie gwarantuje (ASSUMED), więc
-  emulacja musi to sprawdzać przy starcie.
+- **Every variant gives `VK_SUCCESS`**, including `requiredSubgroupSize = 64` and `= 16`. Each runs with `gl_SubgroupSize` = 32 and 2 subgroups per group.
+  - MoltenVK does not reject the required size, but it does not apply it either.
+  - According to the specification (ASSUMED, not read in this session) this is an incorrect use of the API: the stage is not in `requiredSubgroupSizeStages`, and 64 > `maxSubgroupSize`.
+  - Conclusion: **requiring 64 is not possible, and the attempt reports no error.** The recompiler cannot rely on this path or on the mere success of pipeline creation.
+- **Layout:** `gl_LocalInvocationIndex = gl_SubgroupID · 32 + gl_SubgroupInvocationID` in all 256 invocations of each variant, and `subgroupBallot` agrees with the lanes of the subgroup. Half of a GCN wave is therefore one subgroup. The specification does not guarantee this (ASSUMED), so the emulation must check it at startup.
 
-### Które instrukcje potrzebują całej fali (MEASURED)
+### Which instructions need the whole wave (MEASURED)
 
-Zliczenie po kodzie osiągalnym. Rejestry masek śledzone są liniowo w kolejności adresów
-(przybliżenie). Klasy:
+Counting over reachable code. Mask registers are tracked linearly in address order (an approximation). Classes:
 
-- **W1:** operacje międzypasowe na danych: `v_readlane`, `v_writelane`, `v_readfirstlane`,
-  `v_mbcnt_*`, `ds_swizzle`, `s_quadmask`, `s_wqm`.
-- **W2:** maska (EXEC, VCC albo para SGPR zapisana porównaniem) czytana jako wartość, na przykład
-  `s_bcnt1_i32_b64 exec`, `v_mov_b32 v0, vcc_lo`, `s_cmp` na połówce maski.
-- **W3:** SCC = „maska ≠ 0” (redukcja „któryś pas”) użyte przez skok albo `s_cselect`.
-- **W4:** skok na warunku całej fali: `s_cbranch_vccz/vccnz/execz/execnz`.
+- **W1:** cross-lane operations on data: `v_readlane`, `v_writelane`, `v_readfirstlane`, `v_mbcnt_*`, `ds_swizzle`, `s_quadmask`, `s_wqm`.
+- **W2:** a mask (EXEC, VCC or a SGPR pair written by a comparison) read as a value, for example `s_bcnt1_i32_b64 exec`, `v_mov_b32 v0, vcc_lo`, `s_cmp` on a half of the mask.
+- **W3:** SCC = "mask ≠ 0" (a reduction "some lane") used by a branch or `s_cselect`.
+- **W4:** a branch on the condition of the whole wave: `s_cbranch_vccz/vccnz/execz/execnz`.
 
-| Korpus | Programy | W1 | W2 | W3 | W4 |
+| Corpus | Programs | W1 | W2 | W3 | W4 |
 |---|---|---|---|---|---|
-| unemups4 | 203 | 3 programy: `s_wqm_b64 exec, exec` ×3 (PS) | 0 (poza tym samym `s_wqm`) | 6 skoków w 6 programach | 47 skoków w 35 programach: `vccz` 28, `vccnz` 12, `execz` 7 |
-| LLVM gfx701 (PS) | 159 | 0 | 0 | 99 skoków w 65 programach | 622 skoki w 100 programach: `execz` 430, `execnz` 9, `vccz` 78, `vccnz` 105 |
-| `interp_cases.txt` | 275 | 10 przypadków: `ds_swizzle` 2, `v_mbcnt_lo` 2, `v_mbcnt_hi` 1, `v_readlane` 1, `v_writelane` 1, `v_readfirstlane` 2, `s_quadmask` 1, `s_wqm_b64` 1 | 0 | 0 | 3 przypadki |
+| unemups4 | 203 | 3 programs: `s_wqm_b64 exec, exec` ×3 (PS) | 0 (apart from the same `s_wqm`) | 6 branches in 6 programs | 47 branches in 35 programs: `vccz` 28, `vccnz` 12, `execz` 7 |
+| LLVM gfx701 (PS) | 159 | 0 | 0 | 99 branches in 65 programs | 622 branches in 100 programs: `execz` 430, `execnz` 9, `vccz` 78, `vccnz` 105 |
+| `interp_cases.txt` | 275 | 10 cases: `ds_swizzle` 2, `v_mbcnt_lo` 2, `v_mbcnt_hi` 1, `v_readlane` 1, `v_writelane` 1, `v_readfirstlane` 2, `s_quadmask` 1, `s_wqm_b64` 1 | 0 | 0 | 3 cases |
 
-Liczba W3 jest równa sumie `exec::scc_mask_tests` po programach (6 + 99), więc zliczenie zgadza
-się z CFG.
+The W3 count equals the sum of `exec::scc_mask_tests` over programs (6 + 99), so the count agrees with the CFG.
 
-Skąd VCC przy skokach VCC:
+Where VCC comes from in VCC branches:
 
-- **LLVM:** wszystkie 183 skoki biorą VCC z `s_and_b64 vcc, exec, s[…]` (104), `s_andn2_b64 vcc,
-  exec, s[…]` (78) albo `s_mov_b64 vcc, s[…]` (1). To test „któryś aktywny pas”, a ramiona są
-  zamaskowane przez EXEC.
-- **unemups4:** wszystkie 40 skoków biorą VCC wprost z `v_cmp_*` (ręcznie pisany korpus).
+- **LLVM:** all 183 branches take VCC from `s_and_b64 vcc, exec, s[…]` (104), `s_andn2_b64 vcc,
+  exec, s[…]` (78) or `s_mov_b64 vcc, s[…]` (1). This is the test "some active lane", and the arms are masked by EXEC.
+- **unemups4:** all 40 branches take VCC directly from `v_cmp_*` (a hand-written corpus).
 
-### Hipoteza H-pas i jej granice
+### Hypothesis H-lane and its limits
 
-**H-pas (ASSUMED):** w kodzie z kompilatorów strukturalnych (LLVM, ACO, SC Sony) zamiana
-warunku W3/W4 na bit własnego pasa daje każdemu pasowi te same obserwowalne wyniki. Powody:
+**H-lane (ASSUMED):** in code from structured compilers (LLVM, ACO, Sony SC) replacing the condition of W3/W4 with the bit of the own lane gives every lane the same observable results. Reasons:
 
-1. ramiona, których pas „nie powinien” wykonać, są dla niego zamaskowane EXEC;
-2. wartości SGPR zmienione w pominiętym ramieniu nie są przez ten pas czytane później.
+1. arms that a lane "should not" execute are masked for it by EXEC;
+2. SGPR values changed in a skipped arm are not read later by that lane.
 
-Hipotezę sprawdza 8c testem różnicowym na 159 programach LLVM. Wiadomo, gdzie jest fałszywa:
+Section 8c tests the hypothesis with a differential test on 159 LLVM programs. It is known where it is false:
 
-- **VCC z `v_cmp` o rozbieżnym wyniku.**
-  - Sprzęt (VCCZ = całe VCC == 0): gdy któryś pas ma 1, wszystkie pasy idą w ramię fall z
-    pełnym EXEC.
-  - Wersja per pas wysyła pasy z 0 w ramię taken.
-  - Dotyczy 40 skoków unemups4 i przypadku `s_cbranch_vccz.vcc_outside_exec`; unemups4 opisuje to
-    jako „KNOWN ASYMMETRY”.
-  - Poprawne lowering wymaga dowodu, że VCC jest jednolite, albo redukcji 64 pasów. Inaczej to
-    nazwany błąd (pytanie O-3).
-- **SALU w ramieniu pominiętym per pas**, którego wynik jest czytany za scaleniem. Sprzęt
-  wykonuje SALU w ramieniu z każdym EXEC ≠ 0. Na wyjściu LLVM ASSUMED nieobecne: analiza
-  rozbieżności trzyma takie wartości w VGPR. Dla SC Sony nieznane.
+- **VCC from `v_cmp` with a divergent result.**
+  - Hardware (VCCZ = whole VCC == 0): when some lane has 1, all lanes go into the fall-through arm with full EXEC.
+  - The per-lane version sends the lanes with 0 into the taken arm.
+  - This concerns the 40 unemups4 branches and the case `s_cbranch_vccz.vcc_outside_exec`; unemups4 describes this as "KNOWN ASYMMETRY".
+  - A correct lowering requires proof that VCC is uniform, or a reduction over 64 lanes. Otherwise it is a named error (question O-3).
+- **SALU in an arm skipped per lane**, whose result is read after the merge. The hardware executes SALU in an arm with every EXEC ≠ 0. In the LLVM output this is ASSUMED absent: divergence analysis keeps such values in VGPRs. For Sony SC it is unknown.
 
-### Opcje emulacji
+### Emulation options
 
-Koszt zmierzony: 16 384 grupy po 64 wywołania, pętla 1 024 iteracji, najlepszy z 5 przebiegów,
-znaczniki czasu GPU (MEASURED).
+Measured cost: 16 384 groups of 64 invocations, a loop of 1 024 iterations, the best of 5 runs, GPU timestamps (MEASURED).
 
-| Wariant | Czas | Narzut ponad ALU | Wynik ballot 64 |
+| Variant | Time | Overhead over ALU | Ballot 64 result |
 |---|---|---|---|
-| tylko ALU (podłoga) | 2,156 ms | — | — |
-| `subgroupBallot` (32 pasy, błędny dla fali 64) | 2,084 ms | ≈ 0 | 1 048 576/1 048 576 błędnych |
-| ballot 64: `atomicOr` w pamięci workgroup + 3 bariery | 10,960 ms | +8,8 ms (×5,1) | 0 błędnych |
-| ballot 64: para subgrup 32 + wymiana w pamięci workgroup + 2 bariery | 5,571 ms | +3,4 ms (×2,6) | 0 błędnych |
-| `v_readlane` 64: tablica w pamięci workgroup + 2 bariery | 5,295 ms | +3,1 ms (×2,5) | — |
-| `v_readlane` w obrębie subgrupy (`subgroupBroadcast`) | 2,308 ms | +0,15 ms | — |
+| ALU only (floor) | 2.156 ms | — | — |
+| `subgroupBallot` (32 lanes, wrong for wave 64) | 2.084 ms | ≈ 0 | 1 048 576/1 048 576 wrong |
+| ballot 64: `atomicOr` in workgroup memory + 3 barriers | 10.960 ms | +8.8 ms (×5.1) | 0 wrong |
+| ballot 64: pair of subgroups of 32 + exchange in workgroup memory + 2 barriers | 5.571 ms | +3.4 ms (×2.6) | 0 wrong |
+| `v_readlane` 64: array in workgroup memory + 2 barriers | 5.295 ms | +3.1 ms (×2.5) | — |
+| `v_readlane` within a subgroup (`subgroupBroadcast`) | 2.308 ms | +0.15 ms | — |
 
-Ocena opcji:
+Assessment of the options:
 
-1. **Pamięć workgroup na maski i wartości.**
-   - Działa tylko w compute: VS i PS nie mają pamięci workgroup. Wymaga grupy będącej
-     wielokrotnością 64; fala GCN w CS to 64 kolejne `LocalInvocationIndex` (ASSUMED, zgodne z
-     ABI SPI).
-   - Bariera musi stać w jednolitym przepływie. W modelu jednego wywołania pas z wyłączonym EXEC
-     jest już gdzie indziej, więc region z operacją całofalową trzeba emitować bez skoków per
-     pas: wszystkie wywołania idą ścieżką fali, a EXEC jest predykatem. Oznacza to drugi tryb
-     emisji w `flow.rs` i `mask.rs`.
-   - Koszt: ×5 na operację z atomikami.
-   - Poprawna dla W1/W2/W3/W4 w CS.
-2. **Para subgrup 32.**
-   - To samo ograniczenie do compute i jednolitego przepływu.
-   - Koszt ×2,6: o połowę taniej niż atomiki, bo ballot w subgrupie jest prawie darmowy, a do
-     pamięci idą tylko dwa słowa.
-   - Wymaga subgrupy = połówki fali: zmierzone tak, ale bez gwarancji specyfikacji, więc
-     sprawdzane przy starcie, z nazwanym błędem przy innym układzie. Plus `REQUIRE_FULL_SUBGROUPS`,
-     które przechodzi.
-   - Operacje w obrębie połówki (`v_readlane` ze stałym pasem z tej samej połówki, `ds_swizzle` w
-     trybie masek bitowych, który przewodnik definiuje w grupach po 32 pasy) są tu dokładne i
-     prawie darmowe (+0,15 ms).
-3. **Operacje quad SPIR-V** (FS, CS; `quadOperationsInAllStages`).
-   - `s_wqm`, `s_quadmask` i `ds_swizzle` w trybie `quad_perm` działają w czwórkach kolejnych
-     pasów. Czwórka nigdy nie przekracza granicy subgrupy 32, więc te operacje mapują się dokładnie
-     na `OpGroupNonUniformQuad*`.
-   - W PS `s_wqm_b64 exec, exec` (3 programy unemups4) jest dokładne nawet bez operacji quad:
-     Vulkan uruchamia wywołania pomocnicze w każdej czwórce z żywym pikselem, więc przy
-     `exec₀ = !gl_HelperInvocation` wynik WQM to `true` (ASSUMED według semantyki helperów; do
-     sprawdzenia testem w 8f).
-4. **Nazwane błędy.**
-   - Koszt zerowy, poprawność przez odmowę.
-   - Strata pokrycia (MEASURED): 0 programów w obu korpusach, bo W1/W2 nie występują poza
-     `s_wqm`; 10 przypadków `interp_cases`.
-   - W VS jedyna opcja dla W1/W2: brak subgrup i pamięci workgroup.
+1. **Workgroup memory for masks and values.**
+   - Works only in compute: VS and PS have no workgroup memory. It requires a group whose size is a multiple of 64; a GCN wave in CS is 64 consecutive `LocalInvocationIndex` (ASSUMED, consistent with the SPI ABI).
+   - The barrier must stand in uniform flow. In the one-invocation model a lane with EXEC off is already elsewhere, so a region with a wave-wide operation has to be emitted without per-lane branches: all invocations take the wave path, and EXEC is a predicate. This means a second emission mode in `flow.rs` and `mask.rs`.
+   - Cost: ×5 per operation with atomics.
+   - Correct for W1/W2/W3/W4 in CS.
+2. **Pair of subgroups of 32.**
+   - The same restriction to compute and uniform flow.
+   - Cost ×2.6: half as expensive as atomics, because ballot within a subgroup is almost free and only two words go to memory.
+   - Requires subgroup = half a wave: measured this way, but without a guarantee from the specification, so checked at startup, with a named error for a different layout. Plus `REQUIRE_FULL_SUBGROUPS`, which passes.
+   - Operations within a half (`v_readlane` with a constant lane from the same half, `ds_swizzle` in the bit-mask mode which the guide defines in groups of 32 lanes) are exact here and almost free (+0.15 ms).
+3. **SPIR-V quad operations** (FS, CS; `quadOperationsInAllStages`).
+   - `s_wqm`, `s_quadmask` and `ds_swizzle` in the `quad_perm` mode work on quads of consecutive lanes. A quad never crosses the 32-lane subgroup boundary, so these operations map exactly to `OpGroupNonUniformQuad*`.
+   - In PS, `s_wqm_b64 exec, exec` (3 unemups4 programs) is exact even without quad operations: Vulkan runs helper invocations in each quad with a live pixel, so with `exec₀ = !gl_HelperInvocation` the WQM result is `true` (ASSUMED from the helper semantics; to be checked by the test in 8f).
+4. **Named errors.**
+   - Zero cost, correctness through refusal.
+   - Coverage loss (MEASURED): 0 programs in both corpora, because W1/W2 do not occur outside `s_wqm`; 10 `interp_cases` cases.
+   - In VS the only option for W1/W2: no subgroups and no workgroup memory.
 
-**Zalecenie:**
+**Recommendation:**
 
-- 8a–8f: model jednego wywołania. W3/W4 per pas (H-pas, sprawdzana w 8c). W1/W2 to nazwany błąd
-  z listą odmów, z dwoma wyjątkami: `s_wqm_b64 exec, exec` w PS i operacje quad w FS/CS.
-- **Emulacja fali 64** (para subgrup 32 + pamięć workgroup, tryb emisji bez skoków per pas) to
-  osobny, późniejszy fragment, tylko dla CS. Powstaje dopiero, gdy shader z gry go potrzebuje
-  (krok na Legionie: zrzut shaderów z gry i zliczenie tym samym narzędziem).
-- **Nigdy** `requiredSubgroupSize = 64` na MoltenVK.
+- 8a–8f: the one-invocation model. W3/W4 per lane (H-lane, checked in 8c). W1/W2 are a named error with a list of refusals, with two exceptions: `s_wqm_b64 exec, exec` in PS and quad operations in FS/CS.
+- **Emulation of wave 64** (a pair of subgroups of 32 + workgroup memory, an emission mode without per-lane branches) is a separate, later fragment, only for CS. It is built only when a game shader needs it (step on the Legion: dump of game shaders and counting with the same tool).
+- **Never** `requiredSubgroupSize = 64` on MoltenVK.
 
-## 6. Harness różnicowy: runner Vulkan czy ewaluator CPU
+## 6. Differential harness: Vulkan runner or CPU evaluator
 
-| | Runner compute na `ash` (bez okna) | Port ewaluatora SPIR-V na CPU |
+| | Compute runner on `ash` (no window) | Port of the SPIR-V evaluator to the CPU |
 |---|---|---|
-| Rozmiar | ≈ 600 linii (instancja z portability enumeration, urządzenie, bufory host-visible, pipeline compute, dispatch, odczyt) plus ABI testowe ≈ 500. Sonda w C ma 226 linii i robi to samo bez obsługi błędów | `spirv_eval/mod.rs` w unemups4 ma 1 877 linii i 80 opcodów SPIR-V, ale tylko jeden blok liniowy. Doliczyć: `OpBranch*`/`OpLoopMerge`/`OpSwitch` (≈ 300), wiele wywołań z barierami i pamięcią workgroup (≈ 400), obrazy, operacje quad i subgrup (≈ 500). Razem ≈ 3–3,5 tys. linii, które same wymagają review (ADR-008) |
-| Co sprawdza | Rzeczywisty sterownik docelowy: MoltenVK → SPIRV-Cross → Metal. Łapie też różnice precyzji, NaN i denormali hosta, czyli to, co zobaczy gra | Strukturę modułu przeciw interpreterowi. Arytmetyka ewaluatora z założenia „mirrors the interp oracle's exact f32 semantics” (nagłówek `spirv_eval`), więc wyrocznia jest częściowo kołowa: nie wykryje, że `FMin` albo `Exp2` zachowuje się na GPU inaczej niż w specyfikacji |
-| Środowisko | Mac: MoltenVK (MEASURED: compute bez powierzchni działa). Linux CI: lavapipe albo RADV bez ekranu. Test `#[ignore]` bez sterownika, jak testy korpusów | Wszędzie, w `cargo test` |
-| Zależność | `ash` (MIT/Apache-2.0) tylko w dev-dependencies | brak nowych (`rspirv` jest już) |
-| Ryzyko | Niedeterminizm transcendentalnych na różnych GPU: porównanie z budżetem ULP dla `v_sin`/`v_exp` itd. (Q-transcendental-precision) | Rozjazd ewaluatora i sterownika ukryty aż do fragmentu 9 |
+| Size | ≈ 600 lines (instance with portability enumeration, device, host-visible buffers, compute pipeline, dispatch, readback) plus test ABI ≈ 500. The C probe has 226 lines and does the same without error handling | `spirv_eval/mod.rs` in unemups4 has 1 877 lines and 80 SPIR-V opcodes, but only one linear block. To add: `OpBranch*`/`OpLoopMerge`/`OpSwitch` (≈ 300), several invocations with barriers and workgroup memory (≈ 400), images, quad and subgroup operations (≈ 500). Total ≈ 3–3.5 thousand lines, which themselves need review (ADR-008) |
+| What it checks | The real target driver: MoltenVK → SPIRV-Cross → Metal. It also catches differences in precision, NaN and host denormals, which is what the game will see | The structure of the module against the interpreter. The evaluator's arithmetic is by design "mirrors the interp oracle's exact f32 semantics" (header of `spirv_eval`), so the oracle is partly circular: it will not detect that `FMin` or `Exp2` behaves differently on the GPU than in the specification |
+| Environment | Mac: MoltenVK (MEASURED: compute without a surface works). Linux CI: lavapipe or RADV without a screen. A `#[ignore]` test without a driver, like the corpus tests | Everywhere, in `cargo test` |
+| Dependency | `ash` (MIT/Apache-2.0) only in dev-dependencies | none new (`rspirv` is already there) |
+| Risk | Non-determinism of transcendentals on different GPUs: comparison with an ULP budget for `v_sin`/`v_exp` etc. (Q-transcendental-precision) | A divergence of the evaluator and the driver hidden until fragment 9 |
 
-**Zalecenie: runner na `ash`.**
+**Recommendation: the runner on `ash`.**
 
-- Ten sam kod z drugą implementacją `HostAbi` staje się szkieletem wykonawcy (fragment 9), a
-  ewaluator CPU zostałby kodem tylko testowym.
-- `spirv-val` zostaje wyrocznią statyczną, której CI nie może pominąć.
-- Pytanie O-2: czy CI ma sterownik (lavapipe).
+- The same code with a second `HostAbi` implementation becomes the skeleton of the executor (fragment 9), and the CPU evaluator would become test-only code.
+- `spirv-val` stays the static oracle that CI must not skip.
+- Question O-2: does CI have a driver (lavapipe)?
 
-## 7. Odtworzenie pomiarów
+## 7. Reproducing the measurements
 
-Kod pomiarów jest jednorazowy, poza repo (nie do merge):
+The measurement code is one-off and outside the repository (not for merge):
 
-- sonda fali 64: `probe.c`, `info.comp`, `bench.comp`. Kompilacja `glslangValidator -V --target-env
-  vulkan1.3 -DMODE=n bench.comp` i `cc probe.c -lvulkan`. Wynik w `probe.out`;
-- zliczanie: crate `wavecount` z zależnością path na `graphics/gcn` z tej gałęzi; uruchomienie
-  `UNEMUPS4=~/src/unemu-org/unemups4 GCN=…/graphics/gcn wavecount`.
+- wave 64 probe: `probe.c`, `info.comp`, `bench.comp`. Compilation `glslangValidator -V --target-env
+  vulkan1.3 -DMODE=n bench.comp` and `cc probe.c -lvulkan`. Output in `probe.out`;
+- counting: crate `wavecount` with a path dependency on `graphics/gcn` from this branch; run `UNEMUPS4=~/src/unemu-org/unemups4 GCN=…/graphics/gcn wavecount`.
 
-Ścieżki są w raporcie dla koordynatora. Jeśli ma to zostać, sonda pasuje do `tests/experiments/`,
-a zliczanie do testu `#[ignore]` w `graphics/gcn-spirv` (8a).
+The paths are in the report for the coordinator. If this is to stay, the probe fits `tests/experiments/`, and the counting fits a `#[ignore]` test in `graphics/gcn-spirv` (8a).
 
-## Otwarte pytania
+## Open questions
 
-1. **O-1: bufory przez adres czy przez wiązania?**
-   - Zasada 5 proponuje adresowanie VA w shaderze (pola V# w czasie wykonania, tłumaczenie VA
-     przez ABI), zamiast śledzenia pochodzenia V# i pól w push constants jak w unemups4.
-   - To zmienia kontrakt z wykonawcą i styka się z S10 (spójność pamięci) i z tablicą `MAP`
-     (BDA vs wiązanie zakresu). Decyzja koordynatora lub właściciela; ewentualnie zmiana rozdziału
-     09.
-2. **O-2: sterownik Vulkan w CI** (lavapipe) dla testu różnicowego.
-3. **O-3: `s_cbranch_vccz/vccnz` na VCC z rozbieżnego `v_cmp`.** Lekka analiza jednolitości (VGPR
-   wywiedzione tylko z SGPR i stałych) czy nazwany błąd? Dotyczy 40 skoków korpusu unemups4; w LLVM
-   0.
-4. **O-4: `rspirv` (Apache-2.0, trzy zależności przechodnie: `spirv`, `rustc-hash`, `bitflags`)
-   czy własny emiter słów SPIR-V** (szacunek ≈ 700 linii)? ADR-010 wymaga uzasadnienia nowej
-   zależności. Za `rspirv`: typowane opcody, używa go unemups4. Przeciw: druga zależność
-   zewnętrzna w `graphics/` po `libc`.
-5. **O-5: SALU w ramionach pominiętych per pas w kodzie SC Sony** (H-pas, punkt 2). Krok na
-   Legionie: zrzut shaderów z gry, zliczenie W1–W4 i zapisów SGPR w regionach rozbieżnych.
-6. **O-6: kolejność `LocalInvocationIndex` → subgrupa.** Zmierzona liniowa, a gwarancji w
-   specyfikacji nie znamy (ASSUMED). Emulacja fali 64 musi ją sprawdzać przy starcie.
-7. **O-7: wejścia startowe (`Input`)** liczy warstwa SPI. Moduł w `opgpu-drawstate` (dekodowanie
-   `RSRC2` dla CS/VS/PS) potrzebny przed 8a jako mały fragment albo jako część 8a po stronie
-   testów.
+1. **O-1: buffers through an address or through bindings?**
+   - Rule 5 proposes VA addressing in the shader (V# fields at run time, VA translation through the ABI), instead of tracking the origin of V# and the fields in push constants as in unemups4.
+   - This changes the contract with the executor and touches S10 (memory coherence) and the `MAP` table (BDA vs range binding). Decision by the coordinator or the owner; possibly a change of chapter 09.
+2. **O-2: Vulkan driver in CI** (lavapipe) for the differential test.
+3. **O-3: `s_cbranch_vccz/vccnz` on VCC from a divergent `v_cmp`.** Light uniformity analysis (VGPRs derived only from SGPRs and constants) or a named error? It concerns the 40 branches of the unemups4 corpus; in LLVM, 0.
+4. **O-4: `rspirv` (Apache-2.0, three transitive dependencies: `spirv`, `rustc-hash`, `bitflags`) or an own SPIR-V word emitter** (estimate ≈ 700 lines)? ADR-010 requires justification for a new dependency. For `rspirv`: typed opcodes, used by unemups4. Against: a second external dependency in `graphics/` after `libc`.
+5. **O-5: SALU in arms skipped per lane in Sony SC code** (H-lane, point 2). Step on the Legion: dump of game shaders, counting W1–W4 and SGPR writes in divergent regions.
+6. **O-6: order of `LocalInvocationIndex` → subgroup.** Measured as linear, but the guarantee in the specification is not known (ASSUMED). Wave 64 emulation must check it at startup.
+7. **O-7: start inputs (`Input`)** are computed by the SPI layer. The module in `opgpu-drawstate` (decoding `RSRC2` for CS/VS/PS) is needed before 8a as a small fragment or as part of 8a on the test side.
 
-## Źródła
+## Sources
 
-- unemups4 `crates/gcn/src/recompile.rs`, `uop.rs`, `div_idiom.rs`, `cube_idiom.rs`,
-  `desc_array.rs`, `esgs_ring.rs`, `gsvs_ring.rs`, `sendmsg.rs`, `tests/spirv_eval/mod.rs` @
-  `677473512722` (READ).
-- `docs/research/port-gcn-cfg.md`, `port-gcn-interp.md`, rozdział 09.
-- AMD Sea Islands ISA (2013): 3.3 (EXEC i skoki), 8.1 (bufory), 8.9 (kostka), rozdział 12
-  (`DS_SWIZZLE`, `S_WQM`), cytowane za notatkami portów 6 i 7.
-- `vulkaninfo` (Vulkan-Tools 1.4.363) i sonda na Apple M5 Pro, MoltenVK 1.4.2 (MEASURED,
-  2026-10-18).
+- unemups4 `crates/gcn/src/recompile.rs`, `uop.rs`, `div_idiom.rs`, `cube_idiom.rs`, `desc_array.rs`, `esgs_ring.rs`, `gsvs_ring.rs`, `sendmsg.rs`, `tests/spirv_eval/mod.rs` @ `677473512722` (READ).
+- `docs/research/port-gcn-cfg.md`, `port-gcn-interp.md`, chapter 09.
+- AMD Sea Islands ISA (2013): 3.3 (EXEC and branches), 8.1 (buffers), 8.9 (cube), chapter 12 (`DS_SWIZZLE`, `S_WQM`), cited through the notes of ports 6 and 7.
+- `vulkaninfo` (Vulkan-Tools 1.4.363) and the probe on Apple M5 Pro, MoltenVK 1.4.2 (MEASURED, 2026-10-18).

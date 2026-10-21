@@ -1,95 +1,95 @@
-# Architektura OpenProspero
+# OpenProspero architecture
 
-Ten katalog opisuje docelowy kształt systemu, rozdział po rozdziale. Plan techniczny (milestone'y,
-ADR-y, backlog) żyje w dokumencie „OpenProspero — plan techniczny v3”; tutaj jest to, **do czego
-dążymy** i **dlaczego tak**. Każda niewiadoma, która może zmienić kształt rozdziału, ma własny spike
-w beads (epic `op-5ry`), a mapa ryzyka w [15-ryzyka.md](15-ryzyka.md).
+This directory describes the target shape of the system, chapter by chapter. The technical plan
+(milestones, ADRs, backlog) lives in the document "OpenProspero — technical plan v3"; here is
+**what we are aiming for** and **why**. Every unknown that could change the shape of a chapter has its
+own spike in beads (epic `op-5ry`), and the risk map is in [15-risks.md](15-risks.md).
 
-## Zasada nadrzędna: jak najmniej ruchomych części (ADR-010)
+## Guiding principle: as few moving parts as possible (ADR-010)
 
-Ruchoma część to wszystko, co może się zepsuć niezależnie od reszty: osobny proces, osobny protokół,
-osobny format danych, osobny build, osobna kopia tej samej wiedzy. Każda z nich wymaga testów,
-wersjonowania i diagnostyki. Dlatego:
+A moving part is anything that can break independently of the rest: a separate process, a separate
+protocol, a separate data format, a separate build, a separate copy of the same knowledge. Each one
+needs tests, versioning and diagnostics. Therefore:
 
-1. **Najpierw mechanizm, który FreeBSD już ma.** Jail, nullfs, devfs, `procctl(PROC_REAP_ACQUIRE)`,
-   DTrace, `sysentvec`, `imgact`, ATF/Kyua, `make buildkernel`. Własny kod piszemy dopiero, gdy
-   mechanizm FreeBSD nie pokrywa kontraktu Sony.
-2. **Kontrakt odtwarzamy tam, gdzie Sony go umieściło.** Jeśli libkernel oczekuje syscalla, robi to
-   kernel. Nie dokładamy procesu pośredniczącego, który musi być zsynchronizowany z kernelem.
-3. **Jeden protokół na jedną granicę.** Grafika ma jeden protokół między kernelem a runtime GPU,
-   niezależny od transportu (virtio w QEMU, kanał lokalny na bare metal).
-4. **Jedno źródło każdego faktu.** Fakty o ABI są w orbdata (OrbAtlas), stan implementacji jest
-   w `contracts/` tego repozytorium. Nic nie jest przepisywane ręcznie w dwóch miejscach.
-5. **Jeden backend na jedną warstwę.** Jeden renderer (Vulkan), jeden runtime GPU, jedna
-   konfiguracja kernela, jeden obraz VM.
-6. **Brak to błąd, nie sukces.** Każde nieobsłużone wywołanie, urządzenie albo usługa daje wpis
-   diagnostyczny i błąd, który zwróciłby oryginalny system. Nie ma cichych stubów.
+1. **Use the mechanism FreeBSD already has first.** Jail, nullfs, devfs, `procctl(PROC_REAP_ACQUIRE)`,
+   DTrace, `sysentvec`, `imgact`, `make buildkernel`. We write our own code only when the
+   FreeBSD mechanism does not cover the Sony contract.
+2. **Recreate the contract where Sony put it.** If libkernel expects a syscall, the kernel does it.
+   We do not add an intermediary process that has to be kept in sync with the kernel.
+3. **One protocol per boundary.** Graphics has one protocol between the kernel and the GPU runtime,
+   independent of the transport (virtio in QEMU, a local channel on bare metal).
+4. **One source for each fact.** Facts about the ABI are in orbdata (OrbAtlas), and the implementation
+   status is in `contracts/` in this repository. Nothing is rewritten by hand in two places.
+5. **One backend per layer.** One renderer (Vulkan), one GPU runtime, one kernel configuration, one VM
+   image.
+6. **Missing is an error, not a success.** Every unsupported call, device or service produces a
+   diagnostic entry and an error that the original system would return. There are no silent stubs.
 
-## Inwentarz ruchomych części (docelowy)
+## Inventory of moving parts (target)
 
-| Część | Rodzaj | Dlaczego musi istnieć |
+| Part | Kind | Why it must exist |
 |---|---|---|
-| Kernel OPENPROSPERO (fork FreeBSD stable/15) | binarium | Fundament; personality żyje w `sys/compat/*` |
-| `sys/compat/orbis`, `sys/compat/prospero` | kod kernela | Kontrakty ABI Sony |
-| Nadzorca (`opsupervisor`) | proces | Uruchamia init Sony w jailu i trzyma drzewo procesów |
-| Runtime GPU (`opgpu`) | proces | Tłumaczenie PM4/GCN na Vulkan; poza kernelem z powodu złożoności |
-| Protokół urządzenia GPU | specyfikacja | Jedyna granica kernel ↔ runtime GPU |
-| `contracts/` | dane w repo | Status `implemented` kontraktów (ADR-009) |
-| Obraz VM (QCOW2) | artefakt | Jedno środowisko dla Maca, Legiona i CI |
+| Kernel OPENPROSPERO (fork of FreeBSD stable/15) | binary | Foundation; the personality lives in `sys/compat/*` |
+| `sys/compat/orbis`, `sys/compat/prospero` | kernel code | Sony ABI contracts |
+| Supervisor (`opsupervisor`) | process | Starts Sony's init in a jail and holds the process tree |
+| GPU runtime (`opgpu`) | process | Translation of PM4/GCN to Vulkan; outside the kernel because of its complexity |
+| GPU device protocol | specification | The only boundary between the kernel and the GPU runtime |
+| `contracts/` | data in the repo | `implemented` status of the contracts (ADR-009) |
+| VM image (QCOW2) | artifact | One environment for the Mac; the same kernel boots bare-metal on the BC-250 for CI |
 
-Wszystko poza tą tabelą wymaga uzasadnienia w rozdziale albo w ADR. Usługi otwarte (M6) dochodzą jako
-procesy zastępujące oryginalne, nie jako nowa warstwa.
+Everything outside this table needs a justification in a chapter or in an ADR. Open services (M6) come
+in as processes that replace the original ones, not as a new layer.
 
-## Jakość kodu w repozytorium
+## Code quality in the repository
 
-Kod powstaje dwiema drogami: jako prototyp w spiku (żeby odpowiedzieć na pytanie) albo jako kod
-docelowy (port z review albo implementacja milestone'u). Prototyp, który zostaje, jest **utwardzany w
-miejscu**, a nie pisany od nowa: przechodzi review linia po linii z logiem znalezisk w `docs/research/`,
-tak samo jak kod przenoszony z unemups4. **Kod prototypowy nie zalicza Definition of Done żadnego
-milestone'u**, dopóki nie przejdzie review.
+Code is produced in two ways: as a prototype in a spike (to answer a question), or as target code (a
+port with review, or the implementation of a milestone). A prototype that stays is **hardened in
+place**, not rewritten from scratch: it goes through a line-by-line review with a findings log in
+`docs/research/`, the same way as code ported from unemups4. **Prototype code does not count towards
+the Definition of Done of any milestone** until it has passed review.
 
-Od S02 (decyzja właściciela 2026-10-17) kod spików **nie jest mergowany** do `main`: zostaje na gałęzi
-`spike/<klucz>`, a do `main` idą tylko notatka badawcza, zmiana architektury i eksperymenty na konsolę.
-Tabela niżej opisuje kod zmergowany wcześniej.
+Since S02 (owner decision 2026-10-17), spike code is **not merged** into `main`: it stays on the branch
+`spike/<key>`, and only the research note, the architecture change and the console experiments go to
+`main`. The table below describes code merged earlier.
 
-| Katalog | Stan | Utwardzanie |
+| Directory | State | Hardening |
 |---|---|---|
-| `graphics/{tiling,pm4,drawstate,surface,gcn}` | docelowy (port ADR-008, dwa review, wyrocznie AddrLib/Mesa/LLVM) | — |
-| `kernel/sys/compat/{orbis,sce}`: sysvec, syscalle, `imgact_sce`, 601, `sce_vm`, `sce_event` | docelowy (utwardzony `op-5xv.6`, log `docs/research/harden-personality.md`) | — |
-| `kernel/sys/compat/sce/sce_dynlib*` | docelowy (utwardzony `op-s98.7`, dwa review, log `docs/research/harden-dynlib.md`) | testy drugiej rundy `op-s98.8` przed DoD M2; funkcje M2 w `op-s98.1`, `op-s98.2`, `op-s98.6` |
-| `kernel/sys/compat/sce/sce_dbg.c` | docelowy (utwardzony `op-5xv.6`) | — |
-| `kernel/sys/dev/virtio/opgpu`, `graphics/transport/vhost` | docelowy (utwardzony `op-bmr.25`, dwa review, log `docs/research/harden-opgpu.md`) | — |
-| `graphics/protocol/SPEC.md` | wersja 1 (`op-bmr.25`) | `HELLO` i wyjątek GPU w M5 |
-| `graphics/tools/replay`, `graphics/third_party`, `graphics/tools/link-unemups4.sh` | do usunięcia (S11; zależy od checkoutu unemups4) | usunąć po porcie wykonawcy i backendu |
-| `kernel/conf`, `tools/`, `tests/` (runnery, eksperymenty, diagnostyka) | infrastruktura | review przy pierwszej zmianie, która ich dotyka |
-| `runtime/policies` | dane w repo (`op-gf6.5`, review Sol, kod Claude Opus) | polityka authinfo kompilowana do kernela przez `tools/contracts`; wpisy `fixture:`/`assumed:` |
-| `contracts/`, `tools/contracts` | docelowy (`op-5xv.1`, trzy rundy review, log `docs/research/m1-contracts.md`) | — |
-| `tests/experiments/host` | infrastruktura testowa (`op-5ry.55`, review Claude, kod GPT-6.1-Sol) | aplikacja PS4 (TMPS10054) uruchamiająca eksperymenty jako zwykły proces gry; buduje się zestawem właściciela poza repozytorium |
+| `graphics/{tiling,pm4,drawstate,surface,gcn}` | target (port of ADR-008, two reviews, oracles AddrLib/Mesa/LLVM) | — |
+| `kernel/sys/compat/{orbis,sce}`: sysvec, syscalls, `imgact_sce`, 601, `sce_vm`, `sce_event` | target (hardened `op-5xv.6`, log `docs/research/harden-personality.md`) | — |
+| `kernel/sys/compat/sce/sce_dynlib*` | target (hardened `op-s98.7`, two reviews, log `docs/research/harden-dynlib.md`) | second-round tests of `op-s98.8` before the M2 DoD; M2 functions in `op-s98.1`, `op-s98.2`, `op-s98.6` |
+| `kernel/sys/compat/sce/sce_dbg.c` | target (hardened `op-5xv.6`) | — |
+| `kernel/sys/dev/virtio/opgpu`, `graphics/transport/vhost` | target (hardened `op-bmr.25`, two reviews, log `docs/research/harden-opgpu.md`) | — |
+| `graphics/protocol/SPEC.md` | version 1 (`op-bmr.25`) | `HELLO` and the GPU exception in M5 |
+| `graphics/tools/replay`, `graphics/third_party`, `graphics/tools/link-unemups4.sh` | to be removed (S11; depends on the unemups4 checkout) | remove after the executor and backend ports are complete |
+| `kernel/conf`, `tools/`, `tests/` (runners, experiments, diagnostics) | infrastructure | review at the first change that touches them |
+| `runtime/policies` | data in the repo (`op-gf6.5`, review by Sol, code by Claude Opus) | authinfo policy compiled into the kernel by `tools/contracts`; `fixture:`/`assumed:` entries |
+| `contracts/`, `tools/contracts` | target (`op-5xv.1`, three review rounds, log `docs/research/m1-contracts.md`) | — |
+| `tests/experiments/host` | test infrastructure (`op-5ry.55`, review by Claude, code by GPT-6.1-Sol) | a PS4 application (TMPS10054) that runs the experiments as an ordinary game process; built by the owner's set outside the repository |
 
-## Rozdziały
+## Chapters
 
-| # | Rozdział | Milestone |
+| # | Chapter | Milestone |
 |---|---|---|
-| 01 | [System i warstwy](01-system.md) | całość |
-| 02 | [Kernel bazowy](02-kernel.md) | M0 |
+| 01 | [System and layers](01-system.md) | whole |
+| 02 | [Base kernel](02-kernel.md) | M0 |
 | 03 | [Personality ABI](03-personality.md) | M1, M4 |
-| 04 | [Loader i dynlib](04-loader-dynlib.md) | M2 |
-| 05 | [Pamięć](05-pamiec.md) | M3, M5 |
-| 06 | [Procesy, wątki, sygnały, zdarzenia](06-procesy-watki.md) | M3 |
-| 07 | [Pliki i urządzenia](07-pliki-urzadzenia.md) | M3 |
-| 08 | [Init, usługi i IPC](08-uslugi-ipc.md) | M4, M6 |
-| 09 | [Grafika](09-grafika.md) | M5, M7, M8 |
-| 10 | [Diagnostyka i tracing](10-diagnostyka.md) | M3+ |
-| 11 | [Kontrakty i źródła danych](11-kontrakty.md) | M1+ |
-| 12 | [Testy](12-testy.md) | całość |
-| 13 | [Środowiska, build i repozytorium](13-srodowiska-build.md) | M0, M8 |
+| 04 | [Loader and dynlib](04-loader-dynlib.md) | M2 |
+| 05 | [Memory](05-memory.md) | M3, M5 |
+| 06 | [Processes, threads, signals, events](06-processes-threads.md) | M3 |
+| 07 | [Files and devices](07-files-devices.md) | M3 |
+| 08 | [Init, services and IPC](08-services-ipc.md) | M4, M6 |
+| 09 | [Graphics](09-graphics.md) | M5, M7, M8 |
+| 10 | [Diagnostics and tracing](10-diagnostics.md) | M3+ |
+| 11 | [Contracts and data sources](11-contracts.md) | M1+ |
+| 12 | [Tests](12-tests.md) | whole |
+| 13 | [Environments, build and repository](13-environments-build.md) | M0, M8 |
 | 14 | [Prospero](14-prospero.md) | M4, M7 |
-| 15 | [Ryzyka i spiki](15-ryzyka.md) | całość |
+| 15 | [Risks and spikes](15-risks.md) | whole |
 
-## Konwencje
+## Conventions
 
-- Każdy rozdział ma sekcje: **Cel**, **Decyzje**, **Elementy**, **Interfejsy**, **Czego nie robimy**,
-  **Niewiadome** (z identyfikatorami spików w beads), **Źródła**.
-- „Fakt” w tych dokumentach ma źródło (repozytorium, plik, pomiar). Bez źródła to hipoteza i jest tak
-  nazwana.
-- Firmware referencyjny: PS4 11.00, PS5 7.00 (ADR-000).
+- Every chapter has the sections: **Goal**, **Decisions**, **Elements**, **Interfaces**, **What we do
+  not do**, **Unknowns** (with spike identifiers in beads), **Sources**.
+- A "fact" in these documents has a source (repository, file, measurement). Without a source it is a
+  hypothesis and is named as one.
+- Reference firmware: PS4 11.00, PS5 7.00 (ADR-000).

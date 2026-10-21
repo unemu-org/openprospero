@@ -9,7 +9,7 @@ Only `ENOENT` advances to the next directory. Explicit-path loads are unchanged.
 This is an Orbis personality change, not a FreeBSD native rtld search-path change.
 
 Appending private libraries fixes the missing lookup behind the
-[NpCommon → Dipsw failure](s98-17-eboot-blockers.md#18-część-b-przebieg-10--preload-modułów-działa).
+[NpCommon → Dipsw failure](s98-17-eboot-blockers.md#18-part-b-run-10--module-preload-works).
 It does not establish Sony's directory precedence or promise that Dipsw will
 initialize successfully: its syscalls/devices and the installed module set still
 matter. The older VM observation that Dipsw was absent from the common-only store

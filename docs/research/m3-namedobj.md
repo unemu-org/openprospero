@@ -44,7 +44,7 @@ supports both user mutex addresses and descriptor values without reading
 either as memory. No Sony code or binaries are included.
 
 The existing READ account in [S03](s03-equeue.md) and
-[chapter 06](../architecture/06-procesy-watki.md) establishes the wrapper
+[chapter 06](../architecture/06-processes-threads.md) establishes the wrapper
 sequence: kqueue, then 557; the handle has the fd in the low 32 bits and
 named object ID in the high 32 bits. Deletion is 558 then close; create
 failure closes the newly opened kqueue. The equeue type comes from the
@@ -59,7 +59,7 @@ this revision. `s05_init_values.expected` measures startup sysctls and
 other calls, not namedobj. The incremental IDs and unconditional delete
 success of the [S05 prototype](s05-init-libkernel.md) were **ASSUMED**.
 
-[S98 section 13](s98-17-eboot-blockers.md#13-część-b-przebieg-5) records
+[S98 section 13](s98-17-eboot-blockers.md#13-part-b-run-5) records
 the latest startup failure immediately after 557 returns ENOSYS, in the
 libc trap. Its rows 557/558 identify this bead as the next startup blocker;
 they do not establish complete console semantics.

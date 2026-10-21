@@ -1,59 +1,63 @@
 # 03 — Personality ABI
 
-## Cel
+## Goal
 
-Proces Sony dostaje przy `exec` własny `sysentvec`: własną tablicę syscalli, własne typy, własne
-kody błędów i własny układ startu procesu. Natywne ABI FreeBSD zostaje nietknięte. Personality jest
-cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
+A Sony process gets its own `sysentvec` at `exec`: its own syscall table, its own types, its own
+error codes and its own process start layout. The native FreeBSD ABI stays untouched. The
+personality is a thin adapter: it translates arguments and results, and the work is done by FreeBSD
+code.
 
-## Decyzje
+## Decisions
 
-- **Tablica syscalli z numerów zmierzonych, nie z założeń.** ATL-88 zna 349 numerów syscalli
-  wołanych przez biblioteki PS4 11.00 (374 dla PS5 7.00). Tablica personality zawiera dokładnie te
-  numery, które są potrzebne; reszta zwraca `ENOSYS` z wpisem diagnostycznym.
-- **Numer nie oznacza semantyki FreeBSD.** Sony przenumerowało część wywołań: surowy `_umtx_op` 454
-  zwraca `ENOSYS`, a działa tylko eksport libkernel (orbsdk `abi/orbis_abi.h`). Każdy numer ma w
-  `contracts/` stan: *FreeBSD-identyczny* (potwierdzony pomiarem), *adapter* albo *własny Sony*.
-  ABI-146 z ps4-abi pokazało, że 127 cienkich wrapperów używa numerów wspólnych dla FreeBSD 9 i 11.
-- **Klasyfikacja 369 numerów PS4 11.00 (S06 (`op-5ry.10`), tabela w
-  `docs/research/s06-syscalls-orbis.md`):** 215 `freebsd`, 10 `adapter`, 139 `sony`, 5 nierozstrzygniętych
-  (454 `_umtx_op` oraz 417, 421–423, gdzie nie wiadomo, który układ `mcontext_t` wypełnia Sony).
-  Dwie grupy numerów, które Sony użyło inaczej niż FreeBSD i które **nigdy** nie mogą trafić do
-  natywnych `sys_*`: stare sloty COMPAT 4.3BSD (99, 101, 102, 113, 114, 125 — sieć Sony; 141
-  `kqueueex`) i cały zakres od 532 w górę (FreeBSD 10/11 dał 532–550 innym wywołaniom, a `stable/15`
-  używa dużej części od 551, np. 591 `setcred`, 601 `pdwait`).
-- **Kontrakty i tablica (op-5xv.2, `docs/research/m1-syscall-table.md`):** każdy z 364
-  sklasyfikowanych numerów ma rekord w `contracts/orbis/syscalls.toml` z faktem z orbdata; 5
-  nierozstrzygniętych jest na liście `undecided` i nie ma rekordu. Żywy wpis w tablicy dają tylko
-  rekordy `partial` i `implemented`, każdy z testem `ścieżka#nazwa`, którego przejście sprawdza
-  `tests/orbis/run.py`; rekord `missing` zostaje `UNIMPL` (`ENOSYS` z wpisem diagnostycznym), więc
-  dopisanie rekordu nie zmienia zachowania procesu Sony. Numer używany przez test jako sonda `ENOSYS`
-  (`ENOSYS_PROBE_*`) nie może być żywy. Wpisy, które w `stable/15` są `COMPATn` (15 numerów, np. 188
-  `stat`), stają się żywe jako `COMPATn|NOPROTO` dopiero z `compat_set="native"` i opcją
-  `COMPAT_FREEBSDn` w efektywnej konfiguracji kernela (bez niej makro po cichu daje `nosys`).
-  Wpisy `NOSTD` z modułów (`ksem` 400–408, 441; `kmq` 457–462) wymagają `requires_module` i
-  `MODULE_DEPEND(orbis, …)`, jak warstwa linux.
-- **Syscalle startu libkernel (op-gf6.10, `docs/research/m3-start-syscalls.md`):** numery FreeBSD,
-  których prawdziwy libkernel 11.00 używa przy starcie (3, 20, 121, 240, 253, 331, 340, 416,
-  431–435, 455, 464, 466, 478, 482, 487), są żywe: natywne `sys_*`, 434/435 przez COMPAT10, 482 przez
-  COMPAT12, a 433 i 464 przez adaptery tylko dla procesów Sony w przypadkach, w których pomiar PS4
-  różni się od FreeBSD. Układ struktur, które te wywołania przyjmują, sprawdzają asercje w
-  `orbis_start_layout.h`. 454 (`_umtx_op`) oraz 417, 421–423 zostają `UNIMPL`: 454 dostanie adapter
-  ograniczony do konkretnej operacji dopiero po ustaleniu numeracji operacji i układu obiektów.
-- **Dwa ABI naraz (op-5xv.4, `docs/research/m1-parallel-abi.md`):** proces Orbis i proces FreeBSD
-  działają w jednym kernelu jednocześnie, każdy zablokowany w syscallu własnej tablicy (`ps -o emul`:
-  „Orbis ELF64” i „FreeBSD ELF64”), a te same numery dają semantykę swojego ABI (591: `setcred`
-  EINVAL kontra dynlib ESRCH; 304: ENOENT kontra ENOSYS bez sygnału). Proces Orbis nie dostaje
-  SIGSYS za nieznany numer (`SV_SIGSYS` wyłączone). Test: `tests/orbis/parallel.sh` w kroku `orbis`
-  `tools/check.sh`. Fork, exec i wait z procesu Orbis oraz kopia tablicy dynlib przy `fork`
-  (`EVENTHANDLER(process_fork)`, `rfork(RFMEM)` jako nazwany błąd) są w `op-s98.9`.
-- **Identyfikatory zegarów (op-5xv.7, `docs/research/m1-clocks.md`, pomiar PS4 11.00
-  2026-10-19):** 232 i 234 to adaptery tylko dla procesów Sony. Id 0–2, 4, 5, 7–14 idą do FreeBSD
-  (ten sam rodzaj zegara co na konsoli). Id 15 to czas od startu procesu (uptime minus `p_start`;
-  zdarzenie startu, fork czy exec, ASSUMED), bo tak liczy go `sceKernelGetProcessTime`; w
-  `stable/15` 15 to `CLOCK_PROCESS_CPUTIME_ID`. Id 16–19 dają `EIO` jak na konsoli (woła je
-  libSceRtc), 3, 6, 20 i reszta `EINVAL`. `clock_getres` zwraca wartości konsoli (81 ns, 1 ms, 1 s,
-  1000 ns). Odrzucony id jest logowany raz na proces. Timery 235–239 i `sigevent`: `op-s98.12`.
+- **Syscall table from measured numbers, not from assumptions.** ATL-88 knows 349 syscall numbers
+  called by PS4 11.00 libraries (374 for PS5 7.00). The personality table contains exactly the
+  numbers that are needed; the rest return `ENOSYS` with a diagnostic entry.
+- **A number does not mean FreeBSD semantics.** Sony renumbered some calls: raw `_umtx_op` 454
+  returns `ENOSYS`, and only the libkernel export works (orbsdk `abi/orbis_abi.h`). Every number has
+  a state in `contracts/`: *FreeBSD-identical* (confirmed by measurement), *adapter* or *Sony-own*.
+  ABI-146 from ps4-abi showed that 127 thin wrappers use numbers shared by FreeBSD 9 and 11.
+- **Classification of 369 PS4 11.00 numbers (S06 (`op-5ry.10`), table in
+  `docs/research/s06-syscalls-orbis.md`):** 215 `freebsd`, 10 `adapter`, 139 `sony`, 5 undecided
+  (454 `_umtx_op` and 417, 421–423, where it is not known which `mcontext_t` layout Sony fills). Two
+  groups of numbers that Sony used differently from FreeBSD and that **must never** reach native
+  `sys_*`: the old COMPAT 4.3BSD slots (99, 101, 102, 113, 114, 125 — Sony networking; 141
+  `kqueueex`) and the whole range from 532 up (FreeBSD 10/11 gave 532–550 to other calls, and
+  `stable/15` uses a large part from 551 on, e.g. 591 `setcred`, 601 `pdwait`).
+- **Contracts and table (op-5xv.2, `docs/research/m1-syscall-table.md`):** each of the 364 classified
+  numbers has a record in `contracts/orbis/syscalls.toml` with a fact from orbdata; the 5 undecided
+  numbers are on the `undecided` list and have no record. Only `partial` and `implemented` records
+  give a live table entry, each with a test `path#name` whose pass is checked by
+  `tests/orbis/run.py`; a `missing` record stays `UNIMPL` (`ENOSYS` with a diagnostic entry), so
+  adding a record does not change the behavior of a Sony process. A number used by a test as an
+  `ENOSYS` probe (`ENOSYS_PROBE_*`) cannot be live. Entries that are `COMPATn` in `stable/15` (15
+  numbers, e.g. 188 `stat`) become live as `COMPATn|NOPROTO` only with `compat_set="native"` and the
+  `COMPAT_FREEBSDn` option in the effective kernel configuration (without it the macro silently
+  gives `nosys`). `NOSTD` entries from modules (`ksem` 400–408, 441; `kmq` 457–462) require
+  `requires_module` and `MODULE_DEPEND(orbis, …)`, like the linux layer.
+- **libkernel start syscalls (op-gf6.10, `docs/research/m3-start-syscalls.md`):** FreeBSD numbers
+  that the real libkernel 11.00 uses at start (3, 20, 121, 240, 253, 331, 340, 416, 431–435, 455,
+  464, 466, 478, 482, 487) are live: native `sys_*`, 434/435 through COMPAT10, 482 through COMPAT12,
+  and 433 and 464 through adapters only for Sony processes in cases where the PS4 measurement
+  differs from FreeBSD. The layout of the structures these calls take is checked by assertions in
+  `orbis_start_layout.h`. 454 (`_umtx_op`) and 417, 421–423 stay `UNIMPL`: 454 gets an adapter
+  limited to a specific operation only after the operation numbering and the object layout are
+  established.
+- **Two ABIs at once (op-5xv.4, `docs/research/m1-parallel-abi.md`):** an Orbis process and a
+  FreeBSD process run in one kernel at the same time, each blocked in a syscall of its own table
+  (`ps -o emul`: "Orbis ELF64" and "FreeBSD ELF64"), and the same numbers give the semantics of their
+  own ABI (591: `setcred` EINVAL versus dynlib ESRCH; 304: ENOENT versus ENOSYS without a signal). An
+  Orbis process does not get SIGSYS for an unknown number (`SV_SIGSYS` disabled). Test:
+  `tests/orbis/parallel.sh` in the `orbis` step of `tools/check.sh`. Fork, exec and wait from an
+  Orbis process, and copying the dynlib table on `fork` (`EVENTHANDLER(process_fork)`,
+  `rfork(RFMEM)` as a named error), are in `op-s98.9`.
+- **Clock identifiers (op-5xv.7, `docs/research/m1-clocks.md`, PS4 11.00 measurement 2026-10-19):**
+  232 and 234 are adapters for Sony processes only. IDs 0–2, 4, 5, 7–14 go to FreeBSD (the same
+  clock type as on the console). ID 15 is the time since process start (uptime minus `p_start`; the
+  start event, fork or exec, is ASSUMED), because `sceKernelGetProcessTime` counts it that way; in
+  `stable/15`, 15 is `CLOCK_PROCESS_CPUTIME_ID`. IDs 16–19 give `EIO` as on the console (libSceRtc
+  calls them), 3, 6, 20 and the rest give `EINVAL`. `clock_getres` returns console values (81 ns,
+  1 ms, 1 s, 1000 ns). A rejected ID is logged once per process. Timers 235–239 and `sigevent`:
+  `op-s98.12`.
 - **Privileged calls (op-5xv.8, `docs/research/m1-privileged.md`; jail since op-gf6.24,
   `docs/research/m3-sony-jail.md`, owner decision 2026-10-21):** 18 numbers are `withheld` in the
   contract and cannot become live: `kld*` (304–309, 337, 444), `mount`, `unmount`, `nmount` (21, 22,
@@ -66,67 +70,73 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   `prison_priv_check`, process visibility only inside the jail and sysctl writes only for
   `CTLFLAG_PRISON`. This closed the 202 sysctl-write gap (op-s98.11). 165 `sysarch` keeps its
   adapter (only FSBASE; `I386_SET_IOPERM` `EPERM`) as a contract on the operations, no longer as a
-  privilege guard. Step 1b (op-gf6.27) gives the jail a distinct nullfs root and a separate
-  filtered devfs (chapter 07): memory, I/O ports and raw disks are hidden. Host file contents
-  remain shared and writable until op-gf6.20 (the supervisor's full tree, `/system` read-only)
-  and op-gf6.25 (title uid). `fork`, `vfork`, `rfork` with personality data: `op-s98.9`.
-- **Rodowód FreeBSD 9.** Orbis wywodzi się z linii FreeBSD 9 z backportami. Struktury sprzed ino64
-  (`stat`, `dirent`, `kevent` 32 B) są identyczne w 9 i 11, więc `COMPAT_FREEBSD11` je pokrywa.
-- **Rozpoznanie ABI przy `exec`:** `e_type` Sony (`ET_SCE_EXEC` 0xFE00, `ET_SCE_EXEC_ASLR` 0xFE10,
-  `ET_SCE_DYNAMIC` 0xFE18) plus obecność `PT_SCE_PROCPARAM`. Platformę (Orbis czy Prospero)
-  rozróżnia format modułu (rozdział 14), nie flaga w konfiguracji. Rozpoznaje je własny aktywator
-  `imgact_sce` zarejestrowany przez `EXEC_SET`, bo `imgact_elf.c` odrzuca `e_type` Sony (S17).
-- **Własny aktywator niesie wszystko, co `imgact_elf` daje za darmo:** `sv_coredump` (bo
-  `elf64_coredump` zakłada brandinfo ELF) i sloty UNIMPL tablicy jako `SY_THR_STATIC`, żeby
-  nieznany numer trafiał do handlera personality, a nie do natywnego `nosys` (S17).
-- **Stos startowy i auxv (S05 (`op-5ry.9`)):** libkernel dostaje w `rdi` adres `argc`, zbiera
-  auxv typów 0–23, ale używa tylko `AT_ENTRY` (0 albo brak to pułapka). Procparam czyta przez 598,
-  nie z auxv. Do wejścia programu skacze z `rdi` = wskaźnik stosu i `rsi` = funkcja sprzątająca.
-- **Sysctl Sony w adapterze 202 (S05):** `{CTL_KERN, KERN_PROC, 35, pid}` to w Sony informacje o
-  aplikacji (0x48 B), a we FreeBSD `KERN_PROC_ENV`; `{CTL_KERN, KERN_PROC, 41}` (4 B) też ma
-  znaczenie Sony. Start woła też po nazwie `kern.proc.ptc`, `vm.ps4dev.trcmem_total` i
-  `machdep.tsc_freq`. Adapter 202 tłumaczy te nazwy i numery, zanim sysctl trafi do FreeBSD.
-  Stan (op-gf6.9, `docs/research/m3-sysctl-sony.md`, `sce_sysctl.c`): tylko dla procesów Sony
-  appinfo to blob 0x48 B na proces, zerowany przy `exec` (wartości pól to założenie; wypełni je
-  op-gf6.5), czytany dla widocznego procesu Sony (`p_cansee`, inaczej `ESRCH`); `{1,14,41}` daje 4 B
-  zera (pomiar); `kern.sdk_version` daje `0x11008001`; `kern.proc.ptc` i `vm.ps4dev.trcmem_*` dają
-  `ENOENT` z wpisem w logu, bo wartości nie są zmierzone. Metadane tych OID (`{0,1}`, `{0,2}`, `{0,4}`,
-  opis) są spójne z adapterem. Zapis przez 202 nie dotyka bloba. Writes through 202 reach FreeBSD's sysctl, which a jailed Sony process may use only for `CTLFLAG_PRISON` and `CTLFLAG_ANYBODY` OIDs (op-gf6.24; op-s98.11 closed).
-- **Typy jako kod generowany.** Każda struktura przekazywana przez ABI ma w nagłówku personality
-  `_Static_assert` rozmiaru, wyrównania i offsetów pól. Pierwszy zestaw pochodzi z asercji orbsdk,
-  zmierzonych na konsoli.
-- **Kody błędów:** errno FreeBSD w kernelu; mapowanie na kody `SCE_KERNEL_ERROR_*` robi libkernel w
-  userspace (orbatlas decision-17). Kernel nie zna kodów Sony.
+  privilege guard. Step 1b (op-gf6.27) gives the jail a distinct nullfs root and a separate filtered
+  devfs (chapter 07): memory, I/O ports and raw disks are hidden. Host file contents remain shared
+  and writable until op-gf6.20 (the supervisor's full tree, `/system` read-only) and op-gf6.25
+  (title uid). `fork`, `vfork`, `rfork` with personality data: `op-s98.9`.
+- **FreeBSD 9 lineage.** Orbis descends from the FreeBSD 9 line with backports. Structures from
+  before ino64 (`stat`, `dirent`, `kevent` 32 B) are identical in 9 and 11, so `COMPAT_FREEBSD11`
+  covers them.
+- **ABI recognition at `exec`:** Sony `e_type` (`ET_SCE_EXEC` 0xFE00, `ET_SCE_EXEC_ASLR` 0xFE10,
+  `ET_SCE_DYNAMIC` 0xFE18) plus the presence of `PT_SCE_PROCPARAM`. The platform (Orbis or Prospero)
+  is told apart by the module format (chapter 14), not by a flag in the configuration. It is
+  recognized by the own activator `imgact_sce`, registered through `EXEC_SET`, because `imgact_elf.c`
+  rejects Sony `e_type` (S17).
+- **The own activator carries everything `imgact_elf` gives for free:** `sv_coredump` (because
+  `elf64_coredump` assumes ELF brandinfo) and the UNIMPL slots of the table as `SY_THR_STATIC`, so
+  that an unknown number reaches the personality handler and not the native `nosys` (S17).
+- **Start stack and auxv (S05 (`op-5ry.9`)):** libkernel gets the address of `argc` in `rdi`, collects
+  auxv types 0–23, but uses only `AT_ENTRY` (0 or missing is a trap). Procparam is read through 598,
+  not from auxv. To enter the program it jumps with `rdi` = stack pointer and `rsi` = cleanup
+  function.
+- **Sony sysctl in adapter 202 (S05):** `{CTL_KERN, KERN_PROC, 35, pid}` is application information
+  in Sony (0x48 B), and `KERN_PROC_ENV` in FreeBSD; `{CTL_KERN, KERN_PROC, 41}` (4 B) also has a Sony
+  meaning. Start also calls by name `kern.proc.ptc`, `vm.ps4dev.trcmem_total` and `machdep.tsc_freq`.
+  Adapter 202 translates these names and numbers before the sysctl reaches FreeBSD. State (op-gf6.9,
+  `docs/research/m3-sysctl-sony.md`, `sce_sysctl.c`): only for Sony processes, appinfo is a 0x48 B
+  blob per process, zeroed at `exec` (the field values are an assumption; op-gf6.5 will fill them),
+  read for a visible Sony process (`p_cansee`, otherwise `ESRCH`); `{1,14,41}` gives 4 B of zeros
+  (measured); `kern.sdk_version` gives `0x11008001`; `kern.proc.ptc` and `vm.ps4dev.trcmem_*` give
+  `ENOENT` with an entry in the log, because their values are not measured. The metadata of these
+  OIDs (`{0,1}`, `{0,2}`, `{0,4}`, description) is consistent with the adapter. Writes through 202
+  do not touch the blob. Writes through 202 reach FreeBSD's sysctl, which a jailed Sony process may
+  use only for `CTLFLAG_PRISON` and `CTLFLAG_ANYBODY` OIDs (op-gf6.24; op-s98.11 closed).
+- **Types as generated code.** Every structure passed through the ABI has `_Static_assert`s in the
+  personality header for size, alignment and field offsets. The first set comes from orbsdk
+  assertions, measured on the console.
+- **Error codes:** FreeBSD errno in the kernel; mapping to `SCE_KERNEL_ERROR_*` codes is done by
+  libkernel in userspace (orbatlas decision-17). The kernel does not know Sony codes.
 
-## Elementy
+## Elements
 
-| Element | Plik | Zawartość |
+| Element | File | Content |
 |---|---|---|
-| `orbis_syscalls.master` | `sys/compat/orbis` | Numery, sygnatury, odnośnik do faktu w orbdata |
-| `orbis_sysvec.c` | `sys/compat/orbis` | `sysentvec`, brand, układ stosu startowego, `sv_fixup` |
-| `orbis_misc.c` itd. | `sys/compat/orbis` | Adaptery syscalli własnych Sony |
-| `orbis_types.h` | generowany | Typy ABI z asercjami układu |
+| `orbis_syscalls.master` | `sys/compat/orbis` | Numbers, signatures, link to a fact in orbdata |
+| `orbis_sysvec.c` | `sys/compat/orbis` | `sysentvec`, brand, start stack layout, `sv_fixup` |
+| `orbis_misc.c` etc. | `sys/compat/orbis` | Adapters for Sony's own syscalls |
+| `orbis_types.h` | generated | ABI types with layout assertions |
 
-## Interfejsy
+## Interfaces
 
-- Wejście: numer syscalla i argumenty w rejestrach zgodnie z konwencją amd64 FreeBSD (`syscall`,
-  numer w `rax`, argumenty w `rdi, rsi, rdx, r10, r8, r9`). Konwencja jest ta sama co FreeBSD;
-  ps4-abi-console-run potwierdził, że `syscall` niszczy `r8`, `r9` i `r10`.
-- Start procesu: `sv_fixup` buduje stos i auxv tak, jak oczekuje crt Sony. orbsdk zmierzył, że
-  punkt wejścia pliku wykonywalnego dostaje `rdi = ap`, `rsi = cleanup` (jak `_start` rtld FreeBSD).
-- Wyjście: errno FreeBSD w `rax` z flagą carry, jak w natywnym ABI.
+- Input: syscall number and arguments in registers according to the FreeBSD amd64 convention
+  (`syscall`, number in `rax`, arguments in `rdi, rsi, rdx, r10, r8, r9`). The convention is the same
+  as FreeBSD; ps4-abi-console-run confirmed that `syscall` clobbers `r8`, `r9` and `r10`.
+- Process start: `sv_fixup` builds the stack and auxv the way Sony's crt expects them. orbsdk measured
+  that the entry point of the executable gets `rdi = ap`, `rsi = cleanup` (like `_start` of FreeBSD
+  rtld).
+- Output: FreeBSD errno in `rax` with the carry flag, as in the native ABI.
 
-## Czego nie robimy
+## What we do not do
 
-- Nie kopiujemy tablicy syscalli FreeBSD 9 w całości „na zapas”.
-- Nie udajemy sukcesu dla nieznanego numeru.
-- Nie mapujemy kodów błędów Sony w kernelu.
+- We do not copy the whole FreeBSD 9 syscall table "just in case".
+- We do not fake success for an unknown number.
+- We do not map Sony error codes in the kernel.
 
-## Niewiadome
+## Unknowns
 
-- Które numery mają semantykę FreeBSD, a które własną: S06 (`op-5ry.10`).
+- Which numbers have FreeBSD semantics and which have their own: S06 (`op-5ry.10`).
 
-## Źródła
+## Sources
 
 - orbatlas ATL-88, `.research/kernel-interfaces-survey.md`.
 - orbsdk `abi/orbis_abi.h`, `runtime/crt/start.S`.

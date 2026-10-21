@@ -1,0 +1,64 @@
+# ADR-011 — Hooks and patches outside our code
+
+Status: accepted
+
+## Decision
+
+Changes to the FreeBSD tree outside `sys/compat` are allowed only as named hooks from this register. Each hook has a justification, a patch in `tools/build/patches/`, a test, and contains no OpenProspero names, so that it can be proposed upstream.
+
+## Register
+
+| Hook | File | Reason | Status |
+|---|---|---|---|
+| `SYSTRACE_ABI_HEADER` | `sys/cddl/dev/systrace/systrace.c` (+20 lines) | DTrace provider for ABI outside the tree; dependency on the native `systrace` (S17) | accepted; to be reported upstream |
+| Host patch `mktables` | `lib/libsysdecode/mktables` | Build from macOS (S08); does not change the result | accepted; to be reported upstream |
+| QEMU kick patch | `tools/qemu/patches/vhost-user-kick-pipe.patch` (QEMU hw/virtio/vhost-user.c, 3 lines) | vhost-user on macOS: notifier kick is a pipe, a write to the read end gives EBADF (S09); build on Mac only | accepted; patch ready to be reported upstream |
+| kqueue slot −12 (dependency without a patch) | sys/compat/sce/sce_event.c (kqueue_add_filteropts) | Sony filters −13/−14/−15/−20/−23 in the free EVFILT_SENDFILE slot, with the filter packed into the upper byte of the ident, unique thanks to validation (S03, op-5xv.6); works as long as stable/15 does not use the slot | accepted 2026-10-18; hook in kern_event.c only if Prospero needs more filters |
+
+## Consequences
+
+The 16 KiB page does not need a hook (S07). Candidate: memory types in `vm` (S02).
+
+## Re-evaluation
+
+With every new hook and with every rebase onto a subsequent 15.x release.
+
+## Amendments
+
+- 2026-10-18: FreeBSD patches are in `tools/build/patches/`, QEMU patches in `tools/qemu/patches/` (versions to be reported in `upstream/`). The `vhost-user-base-reconnect.patch` is optional (`QEMU_EXTRA`, op-5ry.34), is not part of the default build and is not a hook of this register.
+
+- 2026-10-20 (owner decision): alongside the hook register we keep a checklist of internal FreeBSD interfaces used by the `orbis.ko` module (`sys/compat/orbis`, `sys/compat/sce`). These are not patches, but FreeBSD does not guarantee their stability between releases, so at every rebase we check them together with the hooks. A new use of an internal interface is added here in the same commit. State at `270fbb4`:
+
+  | Area | Interfaces | Where |
+  |---|---|---|
+  | Personality and exec | `struct sysentvec` (fields `sv_table`, `sv_fetch_syscall_args`, `sv_copyout_auxargs`, `sv_fixlimit`, `sv_onexec_old`, `sv_onexit`, `sv_psstrings`, `sv_shared_page_base`, `sv_usrstack`, `sv_stackprot`, `sv_flags`, `sv_syscallnames`), `exec_register`/`exec_unregister`, `exec_new_vmspace`, `exec_map_stack`, `exec_onexec_old`, `exec_check_permissions`, `elf64_coredump`, `DECLARE_MODULE` | `orbis_sysvec.c`, `imgact_sce.c`, `sce_image.c`, `sce_dynlib_sys.c` |
+  | Memory map | `kern_mmap`, `kern_munmap`, `kern_mprotect`, `kern_mmap_racct_check`, `vm_mmap_object`, `vm_mmap_to_errno`, `vm_map_find`, `vm_map_fixed`, `vm_map_insert`, `vm_map_delete`, `vm_map_remove`, `vm_map_protect`, `vm_map_lookup_entry`, `vm_map_entry_succ`, `vm_map_check_protection`, `vm_map_range_valid`, `vm_map_lock*` | `sce_vm.c`, `sce_dynlib.c`, `imgact_sce.c`, `orbis_sysvec.c` |
+  | Limits and accounting | `kern_proc_setrlimit`, `racct_set`, `racct_set_force` | `orbis_sysvec.c`, `imgact_sce.c` |
+  | Files | `namei`, `vn_open_vnode`, `vn_close`, `vn_lock`, `vn_rdwr` | `sce_dynlib_sys.c`, `imgact_sce.c`, `sce_image.c` |
+  | Sysctl | `sys___sysctl`, `kernel_sysctl`, `sysctl_handle_int`, `sysctl_wire_old_buffer`; numbers `{0,1..6}` (name, next, name2oid, oidfmt, description) | `sce_sysctl.c`, `sce_dbg.c` |
+  | Processes and threads | `pfind`, `p_cansee`, `sys_thr_kill`, `sys_thr_set_name`, `kern_clock_gettime` | `sce_sysctl.c`, `orbis_misc.c`, `sce_clock.c` |
+  | Events | `kern_kevent`, `kqueue_add_filteropts`, `kqueue_del_filteropts`; free slot −12 (`EVFILT_SENDFILE`) from the register above | `sce_event.c` |
+  | Tracing | `SDT_PROVIDER_*`, `SDT_PROBE*`; hook `SYSTRACE_ABI_HEADER` from the register | `orbis_sysvec.c`, adapters |
+  | Configuration | options `COMPAT_FREEBSD10/11/12`, `KDTRACE_HOOKS`, `KDB`, `DDB` | `kernel/conf/OPENPROSPERO` |
+
+  | Process identity (op-gf6.5) | `vn_vptocnp`, `rootvnode`, `VV_ROOT`, `mnt_vnodecovered`/`v_mountedhere`, `VN_IS_DOOMED`, `cr_prison->pr_root`, `tdsignal`, `pfind`, `p_cansee` | `sce_authinfo.c`, `sce_sysctl.c` |
+  | Direct memory (op-gf6.7) | `vm_pager_allocate(OBJT_PHYS)`, `vm_object_*` (references, `vm_object_page_remove`), `make_dev`/`destroy_dev` z `d_mmap_single`, `kern_ioctl` | `sce_dmem.c`, `sce_vm.c` |
+  | Sony IPMI (op-gf6.16, step 1; dependency without patches) | `osd_jail_register`/`osd_jail_deregister`, `osd_jail_get`, `osd_jail_set_reserved`, `osd_reserve`/`osd_free_reserved`, `PR_METHOD_ATTACH`, `prison0`, `pr_parent`/`pr_mtx`, `cv_wait_sig`, `cv_timedwait_sig_sbt` (`C_ABSOLUTE`), `sbinuptime`/`SBT_1US`, `refcount_*`; existing hooks `sce_proc_hold`/detach | `sce_ipmi.c`, `sce_dynlib.c`; policy and tests: `docs/research/m3-ipmi-step1.md` |
+  | Sony processes only in a jail (op-gf6.24; no patch) | `jailed()`, `td_ucred->cr_prison`, `imgp->execpath`, `ppsratecheck`; sysctl flag `CTLFLAG_PRISON` (its write rule in `sysctl_root`) | `imgact_sce.c`, `sce_event.c`; reasons: `docs/research/m3-sony-jail.md` |
+
+## Sources
+
+- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- FreeBSD patches: [`tools/build/patches/`](../../tools/build/patches/); QEMU patches: [`tools/qemu/patches/`](../../tools/qemu/patches/).
+- Chapters that refer to this ADR: [02 Kernel base](../architecture/02-kernel.md),
+  [06 Processes, threads, signals, events](../architecture/06-processes-threads.md),
+  [09 Graphics](../architecture/09-graphics.md), [10 Diagnostics and tracing](../architecture/10-diagnostics.md),
+  [13 Environments, build and repository](../architecture/13-environments-build.md),
+  [15 Risks and spikes](../architecture/15-risks.md).
+- Spike S02 (`op-5ry.6`): [s02-direct-memory.md](../research/s02-direct-memory.md).
+- Spike S03 (`op-5ry.7`): [s03-equeue.md](../research/s03-equeue.md); hardening `op-5xv.6`:
+  [harden-personality.md](../research/harden-personality.md).
+- Spike S07 (`op-5ry.11`): [s07-pages16k.md](../research/s07-pages16k.md).
+- Spike S08 (`op-5ry.12`): [s08-build-boot-tcg.md](../research/s08-build-boot-tcg.md).
+- Spike S09 (`op-5ry.13`): [s09-vhost-user-macos.md](../research/s09-vhost-user-macos.md).
+- Spike S17 (`op-5ry.21`): [s17-systrace-orbis.md](../research/s17-systrace-orbis.md).

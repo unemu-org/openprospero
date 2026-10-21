@@ -1,769 +1,760 @@
-# Port z unemups4: rekompilator GCN → SPIR-V, fragment 8c (przepływ sterowania)
+# Port from unemups4: GCN → SPIR-V recompiler, fragment 8c (control flow)
 
-Trzeci kawałek portu 8 (`op-bmr.35`; projekt: `docs/research/port-gcn-spirv-design.md`, sekcja 5;
-decyzje: rozdział 09, „Shadery”, w tym O-3: lekka analiza jednolitości dla `s_cbranch_vcc*`).
-Data: 2026-10-18. Gałąź `port/gcn-spirv-8c` od `570fcb4`. Crate `opgpu-gcn-spirv`.
+Third piece of port 8 (`op-bmr.35`; design: `docs/research/port-gcn-spirv-design.md`, section 5;
+decisions: chapter 09, "Shaders", including O-3: light uniformity analysis for `s_cbranch_vcc*`).
+Date: 2026-10-18. Branch `port/gcn-spirv-8c` from `570fcb4`. Crate `opgpu-gcn-spirv`.
 
-Oznaczenia:
+Markers:
 
-- **MEASURED**: uruchomione tutaj (testy, Apple M5 Pro, MoltenVK 1.4.2, SPIRV-Tools v2026.4);
-- **READ**: przeczytane w źródle pierwotnym (przewodnik ISA Sea Islands, unemups4 `6774735`);
-- **ASSUMED**: wniosek albo hipoteza bez pomiaru.
+- **MEASURED**: run here (tests, Apple M5 Pro, MoltenVK 1.4.2, SPIRV-Tools v2026.4);
+- **READ**: read in the primary source (Sea Islands ISA guide, unemups4 `6774735`);
+- **ASSUMED**: a conclusion or hypothesis without measurement.
 
-## Wynik w skrócie
+## Summary
 
-**Biblioteka: 7 587 linii (8c dodaje 2 050, w tym `flow.rs` 1 021). 21 ustaleń portu (6
-poprawionych w porcie, 12 rozbieżności unemups4 zastąpionych modelem, 3 zapisane jako ASSUMED),
-16 ustaleń pierwszego review koordynatora i 1 znalezione przy nim, 13 ustaleń drugiego review,
-potem model per-lane v2 („shrink-only”, sekcja o nim: niezmiennik INV z dowodem zamiast
-kolejnych łat). Liczby w tabeli są po wdrożeniu modelu v2.**
+**Library: 7 587 lines (8c adds 2 050, including `flow.rs` 1 021). 21 findings of the port (6
+fixed in the port, 12 discrepancies of unemups4 replaced by the model, 3 recorded as ASSUMED),
+16 findings of the coordinator's first review and 1 found by it, 13 findings of the second review,
+then the per-lane model v2 ("shrink-only", section on it: invariant INV with a proof instead of
+successive patches). The numbers in the table are after the implementation of model v2.**
 
-| Wyrocznia | Wynik (MEASURED, oba tryby NaN) |
+| Oracle | Result (MEASURED, both NaN modes) |
 |---|---|
-| `spirv-val --target-env vulkan1.1` | każdy uruchomiony moduł: 225 przypadków, 60 programów LLVM, 131 unemups4, 300 programów losowych, 150 kształtów CFG, wywołania |
-| Test różnicowy, `interp_cases.txt` (275) | **225/225** uruchomionych zgodnych (8b: 221; +4 przypadki przepływu); 7 odrzuconych przez obie strony; 43 nazwane odmowy (8d/8f 37, IEEE 2, W1 4) |
-| Korpus LLVM (159 PS) | **60 przetłumaczonych, 60 zgodnych** (MODE 0xC0 i 0, po dwa przebiegi; przed review 96, po pierwszym 62, po drugim 58); pierwsza odmowa: R-c 55, R-h 17, W3 16, O-3 9, zapis EXEC (R-a/R-b) 1, C6 1; przebiegi w limicie kroków: `random_106` w MODE 0xC0 |
-| Korpus unemups4 (201, `#[ignore]`) | **131 przetłumaczonych, 131 zgodnych** (bez zmian); 8 przebiegów: błąd interpretera = błąd czasu wykonania modułu; odmowy: pamięć 28, obrazy 20, O-3 14, LDS 4, W3 4; 0 przebiegów w limicie kroków |
-| Losowe programy strukturalne (300, `flow_props.rs`) | **177 zgodnych na całym stanie końcowym i eksportach** (po drugim review 146), 0 rozjazdów; odmowy: O-3 58, odczyt wartości obszaru poza nim 43, R-c 14, R-h 6, C6 2; 217 pominiętych rejestrów Diverged (najwięcej 10 w programie, granica 35). Generator zmieniony w pierwszym review (T1, T2), więc liczby nie są porównywalne z 277 sprzed niego |
-| Kształty CFG (20 000, generator `cfg_props.rs`) | 8 124 przetłumaczone (przed review 7 928, po drugim 7 857), reszta to nazwane błędy (w tym R-h 141); 0 paniki; 150 uruchomionych: 137 zgodnych, 13 w limicie kroków |
-| EXEC ∧ U w obszarze per pas | 10/10 zgodnych: U ∈ {0, −1}, EXEC pełny, rzadki, jeden pas (41 i 0), 0 |
-| O-3 dokładnie (`vcc_branch_is_translated_only_when_proven_uniform`) | 24/24 gałęzi VCC o udowodnionej jednolitości zgodnych (oba kierunki; EXEC pełny, losowy, jeden pas, 0); 2 nieudowodnione odmówione |
-| Wywołania (`calls.rs`) | powrót, zły adres powrotu (BadReturn), brak podprogramu (NoSubroutine), powrót z ramienia selekcji, `s_getpc_b64` w podprogramie, stały cel i limit kandydatów: 6/6 |
-| Regresje review (`flow_regress.rs`) | runda 1: B1–B5, R3 nazwane błędy, R2 zgodny od modelu v2; runda 2: C1–C6 nazwane błędy, C2 zgodny; warianty B1 (S3): 3 odmówione, `s_mov_b64 vcc` zgodny od v2; błąd czasu wykonania w pętli i w podprogramie zatrzymuje wywołanie; model v2: w1–w5b nazwane błędy (w5, w5b tylko tłumaczone), V1–V3 (punkty dowodu) nazwane błędy, V2 dozwolony zgodny, m1–m3 nazwane błędy, m4 zgodny; test jednostkowy niezgodnych znaczników połówek VCC przy cieniu |
+| `spirv-val --target-env vulkan1.1` | every module that was run: 225 cases, 60 LLVM programs, 131 unemups4, 300 random programs, 150 CFG shapes, calls |
+| Differential test, `interp_cases.txt` (275) | **225/225** runs agree (8b: 221; +4 control-flow cases); 7 rejected by both sides; 43 named refusals (8d/8f 37, IEEE 2, W1 4) |
+| LLVM corpus (159 PS) | **60 translated, 60 agree** (MODE 0xC0 and 0, two runs each; before review 96, after the first 62, after the second 58); first refusal: R-c 55, R-h 17, W3 16, O-3 9, EXEC write (R-a/R-b) 1, C6 1; runs within the step limit: `random_106` in MODE 0xC0 |
+| unemups4 corpus (201, `#[ignore]`) | **131 translated, 131 agree** (unchanged); 8 runs: interpreter error = runtime error of the module; refusals: memory 28, images 20, O-3 14, LDS 4, W3 4; 0 runs over the step limit |
+| Random structured programs (300, `flow_props.rs`) | **177 agree on the whole final state and exports** (after the second review 146), 0 divergences; refusals: O-3 58, reading a region's value outside it 43, R-c 14, R-h 6, C6 2; 217 skipped Diverged registers (most 10 in one program, limit 35). The generator was changed in the first review (T1, T2), so the numbers are not comparable with the 277 from before it |
+| CFG shapes (20 000, generator `cfg_props.rs`) | 8 124 translated (before review 7 928, after the second 7 857), the rest are named errors (including R-h 141); 0 panics; 150 run: 137 agree, 13 over the step limit |
+| EXEC ∧ U in a per-lane region | 10/10 agree: U ∈ {0, −1}, EXEC full, sparse, one lane (41 and 0), 0 |
+| O-3 exactly (`vcc_branch_is_translated_only_when_proven_uniform`) | 24/24 VCC branches with proven uniformity agree (both directions; EXEC full, random, one lane, 0); 2 unproven refused |
+| Calls (`calls.rs`) | return, bad return address (BadReturn), no subroutine (NoSubroutine), return from a selection arm, `s_getpc_b64` in a subroutine, fixed target and candidate limit: 6/6 |
+| Review regressions (`flow_regress.rs`) | round 1: B1–B5, R3 named errors, R2 agrees from model v2; round 2: C1–C6 named errors, C2 agrees; variants of B1 (S3): 3 refused, `s_mov_b64 vcc` agrees from v2; runtime error in a loop and in a subroutine stops the call; model v2: w1–w5b named errors (w5, w5b only translated), V1–V3 (proof points) named errors, V2 allowed agrees, m1–m3 named errors, m4 agrees; unit test of disagreeing VCC half markers under shadow |
 
-Projekt przewidywał 228 przypadków, LLVM 159/159 i unemups4 145/203. Różnice:
+The design predicted 228 cases, LLVM 159/159 and unemups4 145/203. Differences:
 
-- **Przypadki: 225.** Przewidywanie 224 + 4 z 8b było o 3 za wysokie; to nazwane odmowy z 8b
-  (IEEE 2, LDS direct 1).
-- **LLVM: 96.** Koordynator zdecydował, że SCC maski per pas przy `s_cbranch_scc*` to nazwany błąd
-  (W3). Wszystkie programy LLVM z `kill` mają taki skok (`s_andn2_b64 s[..], s[..], vcc;
-  s_cbranch_scc0`). Pomiar alternatywy (MEASURED, kod wycofany): z SCC per pas według reguły H-pas
-  jest **115/159 zgodnych**, a nowymi odmowami są skoki na SCC zapisanym w obszarze per pas (23).
-  Do decyzji właściciela (pytanie O-1).
-- **LLVM, odmowy O-3 (16).** To testy „któryś aktywny pas” na masce z porównania (`v_cmp`
-  rozbieżny, potem `s_and_b64 vcc, exec, s[..]`): redukcja po fali, której model jednego wywołania
-  nie liczy.
-- **LLVM po review: 62.** Spadek z 96 to reguły B3 i R2: 39 programów skacze na EXEC albo VCC
-  zapisanym w obszarze per pas, poza nim (READ w wyjściu `CORPORA_TRACE`: wzorzec LLVM if-else
-  `s_xor_b64 exec, …` i liczniki pętli rozbieżnej), 9 czyta taką wartość przez VALU. Przed review te programy były zgodne
-  (MEASURED), ale tylko dlatego, że losowe fale nie trafiły na przypadki B1–B4 (ASSUMED). Dowód
-  ich poprawności to praca H-pas (pytanie O-1 i bead koordynatora), nie tego fragmentu.
-- **unemups4: 131.** 14 odmów O-3 to ręcznie pisane `v_cmp` + `s_cbranch_vccz` na danych per pas
-  („KNOWN ASYMMETRY” unemups4); 4 to W3.
+- **Cases: 225.** The prediction of 224 + 4 from 8b was 3 too high; these are the named refusals
+  from 8b (IEEE 2, LDS direct 1).
+- **LLVM: 96.** The coordinator decided that per-lane SCC in `s_cbranch_scc*` is a named error
+  (W3). All LLVM programs with `kill` have such a jump (`s_andn2_b64 s[..], s[..], vcc;
+  s_cbranch_scc0`). Measurement of the alternative (MEASURED, code withdrawn): with per-lane SCC
+  under the H-lane rule it is **115/159 agreeing**, and the new refusals are jumps on SCC written in a
+  per-lane region (23). For the owner's decision (question O-1).
+- **LLVM, O-3 refusals (16).** These are tests "some lane is active" on a mask from a comparison
+  (`v_cmp` divergent, then `s_and_b64 vcc, exec, s[..]`): a reduction across the wave, which the
+  single-invocation model does not count.
+- **LLVM after review: 62.** The drop from 96 comes from rules B3 and R2: 39 programs jump on EXEC or
+  VCC written in a per-lane region, outside it (READ in the output of `CORPORA_TRACE`: the LLVM
+  if-else pattern `s_xor_b64 exec, …` and the counters of divergent loops), 9 read such a value
+  through VALU. Before the review these programs agreed (MEASURED), but only because random waves did
+  not hit cases B1–B4 (ASSUMED). The proof of their correctness is the H-lane work (question O-1 and
+  the coordinator's bead), not this fragment.
+- **unemups4: 131.** 14 O-3 refusals are hand-written `v_cmp` + `s_cbranch_vccz` on per-lane data
+  ("KNOWN ASYMMETRY" of unemups4); 4 are W3.
 
 ## Model
 
-### Emisja z drzewa regionów
+### Emission from the region tree
 
-- Wejście to `opgpu_gcn::cfg::structurize` (bez drugiego strukturyzatora). Każdy `Region` daje
-  konstrukcję SPIR-V:
-  - `Block`: instrukcje bez skoku; `s_branch` to po prostu następny region;
-  - `If`: `OpSelectionMerge` + `OpBranchConditional`; ramię kończące się `break`, `continue`
-    albo końcem programu nie skacze do scalenia; selekcja bez scalenia dostaje nieosiągalny blok
-    scalenia;
-  - `Loop`: blok nagłówka z samym `OpLoopMerge`, ciało od nagłówka GCN, cel `continue`
-    wykonujący blok continue GCN (albo sam skok wstecz), blok scalenia;
-  - powielone ogony tłumaczą się po prostu drugi raz.
-- **`s_endpgm` w dowolnym miejscu** to `OpReturn` funkcji programu. Program jest osobną funkcją;
-  `main` ładuje wartości startowe, woła program i uruchamia `HostAbi::end`. Rejestry są
-  zmiennymi modułu, więc stan jest widoczny po powrocie.
-- **Fakty statyczne** (`regs::Flow`) łączą się na scaleniach. Obejmują rozkład rejestru, rozbieżność,
-  jednolite VGPR, MODE, rejestry zapisane na każdej ścieżce, pochodzenie EXEC∧U i maski 0/−1.
-  - Nagłówek pętli zakłada fakty z wejścia.
-  - Jeśli krawędź wsteczna przynosi mniej precyzyjne fakty, program tłumaczy się jeszcze raz z
-    poszerzonym założeniem (`flow::Hints`, najwyżej 8 prób). To punkt stały przez powtórną
-    translację, bez drugiej implementacji analizy.
-- **Rejestry czytane przed zapisem** liczone są względem zapisów pewnych na każdej ścieżce, a nie
-  kolejności emisji (rejestr zapisany w jednym ramieniu dostaje wartość startową).
+- The input is `opgpu_gcn::cfg::structurize` (no second structurizer). Each `Region` gives a SPIR-V
+  construction:
+  - `Block`: instructions without a jump; `s_branch` is simply the next region;
+  - `If`: `OpSelectionMerge` + `OpBranchConditional`; an arm that ends in `break`, `continue` or the
+    end of the program does not jump to the merge; a selection without a merge gets an unreachable
+    merge block;
+  - `Loop`: header block with only `OpLoopMerge`, body from the GCN header, `continue` target
+    executing the GCN continue block (or just the backward jump), merge block;
+  - duplicated tails are simply translated a second time.
+- **`s_endpgm` anywhere** is the `OpReturn` of the program function. The program is a separate
+  function; `main` loads the start values, calls the program and runs `HostAbi::end`. Registers are
+  module variables, so the state is visible after the return.
+- **Static facts** (`regs::Flow`) are joined at merges. They cover the register distribution,
+  divergence, uniform VGPRs, MODE, registers written on every path, the origin of EXEC∧U and the 0/−1
+  masks.
+  - The loop header assumes the facts from the entry.
+  - If the back edge brings less precise facts, the program is translated again with the widened
+    assumption (`flow::Hints`, at most 8 attempts). This is a fixed point through repeated
+    translation, without a second implementation of the analysis.
+- **Registers read before written** are computed against writes that are certain on every path, not
+  against the emission order (a register written in one arm gets the start value).
 
-### Warunki skoków (`flow::cond`)
+### Jump conditions (`flow::cond`)
 
-| Skok | Rejestr | Tłumaczenie |
+| Jump | Register | Translation |
 |---|---|---|
-| `s_cbranch_scc0/1` | SCC wspólne dla fali, nie rozbieżne | warunek fali, dokładnie |
-| | SCC maski per pas (`Spread::Any`) | **nazwany błąd W3** (decyzja koordynatora) |
-| | SCC rozbieżne, w obszarze per pas | per pas (H-pas) |
-| | SCC rozbieżne, poza takim obszarem | nazwany błąd |
-| `s_cbranch_execz/execnz` | EXEC wspólny dla fali, nie rozbieżny | `EXEC == 0` całej fali, dokładnie |
-| | EXEC per pas albo rozbieżny | **bit EXEC własnego pasa (H-pas)**; ramiona i pętla z takim wyjściem to obszar per pas |
-| `s_cbranch_vccz/vccnz` | VCC wspólny dla fali, nie rozbieżny | `VCC == 0` całej fali, dokładnie |
-| | VCC = EXEC ∧ U, U ∈ {0, −1} wspólne dla fali | „U = −1”, tylko w ramieniu testu EXEC, które biorą pasy w EXEC, przy EXEC niezmienionym od wejścia (review C4): każde wywołanie tam jest pasem w EXEC, więc odpowiedź jest dokładna (przy H-pas) |
-| | każdy inny VCC per pas | **nazwany błąd O-3** |
+| `s_cbranch_scc0/1` | SCC shared by the wave, not divergent | wave condition, exactly |
+| | per-lane mask SCC (`Spread::Any`) | **named error W3** (coordinator's decision) |
+| | divergent SCC, inside a per-lane region | per lane (H-lane) |
+| | divergent SCC, outside such a region | named error |
+| `s_cbranch_execz/execnz` | EXEC shared by the wave, not divergent | `EXEC == 0` of the whole wave, exactly |
+| | EXEC per lane or divergent | **the EXEC bit of its own lane (H-lane)**; arms and loops with such an exit are a per-lane region |
+| `s_cbranch_vccz/vccnz` | VCC shared by the wave, not divergent | `VCC == 0` of the whole wave, exactly |
+| | VCC = EXEC ∧ U, U ∈ {0, −1} shared by the wave | "U = −1", only in an arm of an EXEC test that lanes in EXEC take, with EXEC unchanged since the entry (review C4): every invocation there is a lane in EXEC, so the answer is exact (with H-lane) |
+| | any other per-lane VCC | **named error O-3** |
 
-- **Analiza jednolitości (O-3):**
-  - VGPR jest jednolity, gdy zapisała go instrukcja VALU, której wszystkie źródła są jednolite:
-    stałe, SGPR wspólne dla fali i nierozbieżne, inne jednolite VGPR.
-  - Fakt dotyczy „epoki” EXEC (każdy zapis EXEC ją zmienia) i niesie słowo SPIR-V wartości. Każde
-    wywołanie liczy je tak samo, więc stoi ono także za pasy spoza EXEC.
-  - Nie wchodzą opcody zależne od pasa (`v_mbcnt`, `v_cndmask`, przeniesienia, `v_div_fmas`).
-  - Porównanie o jednolitych źródłach przy EXEC wspólnym dla fali zapisuje maskę jako wartość
-    fali: `test ? EXEC : 0`. Skok VCC jest wtedy dokładny, a maska nadaje się do każdego odczytu.
-  - Fakty nie przechodzą przez nagłówek pętli ani przez blok pod testem VSKIP.
-- **EXEC ∧ U** to wzorzec LLVM dla jednolitego skoku wewnątrz kodu rozbieżnego (`s_mov_b64 s[..],
+- **Uniformity analysis (O-3):**
+  - a VGPR is uniform when it was written by a VALU instruction whose sources are all uniform:
+    constants, SGPRs shared by the wave and not divergent, other uniform VGPRs.
+  - The fact applies to an EXEC "epoch" (every EXEC write changes it) and carries the SPIR-V word of
+    the value. Every invocation computes it the same way, so it also stands for lanes outside EXEC.
+  - Lane-dependent opcodes are not included (`v_mbcnt`, `v_cndmask`, moves, `v_div_fmas`).
+  - A comparison with uniform sources under EXEC shared by the wave writes the mask as a wave value:
+    `test ? EXEC : 0`. The VCC jump is then exact, and the mask is valid for every read.
+  - Facts do not pass through the loop header or through a block under the VSKIP test.
+- **EXEC ∧ U** is the LLVM pattern for a uniform jump inside divergent code (`s_mov_b64 s[..],
   -1`; `s_and_b64 vcc, exec, s[..]`; `s_cbranch_vccnz`).
-  - Odpowiedź „U ≠ 0” zapisywana jest w zmiennej cienia przy `s_and_b64`/`s_andn2_b64`.
-  - Każde wywołanie bierze tę odpowiedź, także pas spoza EXEC. Wersja „własny bit VCC” dawała pasom
-    spoza EXEC zawsze 0 i zapętlała je w pętli, którą fala opuszcza (MEASURED na `random_027`:
-    zawieszony dispatch).
+  - The answer "U ≠ 0" is written to a shadow variable at `s_and_b64`/`s_andn2_b64`.
+  - Every invocation takes this answer, including a lane outside EXEC. The version "own VCC bit"
+    gave lanes outside EXEC always 0 and looped them in a loop that the wave leaves (MEASURED on
+    `random_027`: a hung dispatch).
 
-### H-pas i rozbieżność
+### H-lane and divergence
 
-- **Obszar per pas** to ramiona selekcji z warunkiem per pas oraz cała pętla, której blok ma
-  `s_cbranch_execz/execnz`.
-- Wartość skalarna zapisana w takim obszarze albo policzona z rozbieżnej jest **rozbieżna**
-  (`Spread::Diverged`): każde wywołanie trzyma wartość ścieżki własnego pasa.
-- Rozbieżność niesie znacznik instancji obszaru, który ją zapisał (`Flow::diverged`; każde
-  wejście w ramię albo w ciało pętli to nowa instancja, a nagłówek pętli zamienia znaczniki
-  z poprzednich obrotów w „obce”).
-- **Dozwolone:**
-  - odczyt przez SALU, które pisze tylko rejestry skalarne (rozbieżność przechodzi dalej; rodzaj
-    odczytu wynika z instrukcji w `Ctx::at`, review C1);
-  - odczyt w tej samej instancji obszaru, która zapisała wartość, także bitu EXEC jako maski
-    zapisu instrukcji wektorowej.
-- **Nazwany błąd:** VALU, skok, komunikat, maska pasa (`Lane::mask`), cel wywołania albo adres
-  powrotu czytające rozbieżną wartość w każdym innym miejscu, na każdej głębokości (review B2,
-  B3, C1); instrukcja wektorowa pod EXEC zapisanym w obszarze, poza nim (review C6); cel
-  wywołania albo adres powrotu rozbieżny w ogóle (C1).
-- **Pętle:** pas spoza EXEC idzie własnym ramieniem testu EXEC; jeśli to ramię może wrócić do
-  pętli (`continue` na dowolnej głębokości albo dalsza część ciała, gdy drugie ramię może
-  opuścić pętlę), a blok continue nie wyprowadza pasów spoza EXEC z pętli, to nazwany błąd
+- **A per-lane region** is the selection arms with a per-lane condition and the whole loop whose block
+  has `s_cbranch_execz/execnz`.
+- A scalar value written in such a region, or computed from a divergent one, is **divergent**
+  (`Spread::Diverged`): every invocation holds the value of the path of its own lane.
+- Divergence carries the marker of the region instance that wrote it (`Flow::diverged`; every entry
+  into an arm or a loop body is a new instance, and the loop header turns the markers from the
+  previous turns into "foreign").
+- **Allowed:**
+  - a read by SALU that writes only scalar registers (divergence passes on; the kind of read follows
+    from the instruction in `Ctx::at`, review C1);
+  - a read in the same region instance that wrote the value, also of the EXEC bit as the mask of a
+    vector instruction's write.
+- **Named error:** VALU, jump, message, lane mask (`Lane::mask`), call target or return address
+  reading a divergent value anywhere else, at any depth (review B2, B3, C1); a vector instruction
+  under EXEC written in the region, outside it (review C6); a call target or return address that is
+  divergent at all (C1).
+- **Loops:** a lane outside EXEC takes its own EXEC test arm; if this arm can return to the loop
+  (`continue` at any depth, or a further part of the body when the second arm may leave the loop),
+  and the continue block does not move lanes outside EXEC out of the loop, it is a named error
   (review B4, C3).
-- **Porównanie stanu końcowego** pomija rejestry rozbieżne. Eksporty porównuje się po pasie: ABI
-  testowe zapisuje tylko eksporty, w których pas jest w EXEC, licznikiem w czasie wykonania (eksport
-  w pętli albo w powielonym ogonie to kilka rekordów). Eksport pasa spoza EXEC nie ma skutku.
-- Hipoteza H-pas (ASSUMED w projekcie) przeszła na 58 programach LLVM, 131 unemups4, 146
-  losowych i 138 kształtach CFG bez rozjazdu (MEASURED). Przed review przeszła też na 96 LLVM i
-  277 losowych, ale oba review pokazały programy, na których jest fałszywa (B1–B4, C1–C6). Nie
-  jest udowodniona. Programy, które łamią jej warunki statycznie, dostają nazwany błąd.
+- **The comparison of the final state** skips divergent registers. Exports are compared per lane: the
+  test ABI writes only the exports in which the lane is in EXEC, with a counter at runtime (an export
+  in a loop or in a duplicated tail is several records). An export of a lane outside EXEC has no
+  effect.
+- Hypothesis H-lane (ASSUMED in the design) passed on 58 LLVM programs, 131 unemups4, 146 random and
+  138 CFG shapes without divergence (MEASURED). Before the review it also passed on 96 LLVM and 277
+  random programs, but both reviews showed programs on which it is false (B1–B4, C1–C6). It is not
+  proven. Programs that break its conditions statically get a named error.
 
-### Wywołanie fetch shadera
+### Fetch shader call
 
-- `s_swappc_b64 s[r], s[t]`: zapisuje adres powrotu (`code_va + 4·początek następnego bloku`), a
-  potem łańcuch `if (target == VA)` po zarejestrowanych podprogramach (`compile_full`). Brak
-  dopasowania to `Fault::NoSubroutine`, jak `NoSubroutine` interpretera.
-- **Podprogram jest wklejany w pętlę wykonywaną raz; jego `s_setpc_b64` to `break`.** Uzasadnienie
-  wobec osobnej funkcji SPIR-V:
-  - analiza (rozkład, rozbieżność, jednolitość, MODE) płynie przez wywołanie bez interfejsu;
-  - powrót z dowolnej selekcji podprogramu jest strukturalnym `break`;
-  - podprogram wołany jest raz na VS (Celeste, unemups4), więc kopia nic nie kosztuje;
-  - nie powstaje druga funkcja z parametrami (ADR-010).
-  Powrót z pętli podprogramu to nazwany błąd (żaden fetch shader go nie ma, ASSUMED).
-- Adres powrotu sprawdzany jest w czasie wykonania (`Fault::BadReturn`, jak `BadReturn`
-  interpretera). `cfg::check_call` nie filtruje kandydatów, bo interpreter też tego nie robi.
-- `s_getpc_b64` w podprogramie daje jego własny VA.
-- Wywołanie w obszarze per pas albo z podprogramu to nazwany błąd.
+- `s_swappc_b64 s[r], s[t]`: writes the return address (`code_va + 4·start of the next block`), and
+  then a chain `if (target == VA)` over the registered subroutines (`compile_full`). No match is
+  `Fault::NoSubroutine`, like the `NoSubroutine` of the interpreter.
+- **The subroutine is pasted into a loop executed once; its `s_setpc_b64` is a `break`.** Justification
+  against a separate SPIR-V function:
+  - analysis (distribution, divergence, uniformity, MODE) flows through the call without an interface;
+  - a return from any selection in the subroutine is a structural `break`;
+  - the subroutine is called once per VS (Celeste, unemups4), so the copy costs nothing;
+  - no second function with parameters is created (ADR-010).
+  A return from a loop of the subroutine is a named error (no fetch shader has one, ASSUMED).
+- The return address is checked at runtime (`Fault::BadReturn`, like the `BadReturn` of the
+  interpreter). `cfg::check_call` does not filter candidates, because the interpreter does not either.
+- `s_getpc_b64` in a subroutine gives its own VA.
+- A call in a per-lane region or from a subroutine is a named error.
 
-### Pozostałe
+### Other
 
-- **VSKIP:** gdy któraś instrukcja programu albo podprogramu może zapisać MODE (`s_setreg*`,
-  `s_setvskip`), każda instrukcja wektorowa stoi pod testem. W 8b decydowała kolejność emisji, co
-  przy pętlach byłoby błędne.
-- **ABI testowe:**
-  - liczniki eksportów i komunikatów w czasie wykonania (zmienne `Private` z inicjalizatorem);
-  - przepełnienie rekordu to bit błędu `FAULT_RECORDS`;
-  - `ExportSite::index` to teraz numer miejsca w kodzie, nie liczba wykonań.
-- **Uruchomienia testowe** pomijają falę, której interpreter nie kończy w limicie kroków (pętla z
-  losowym ograniczeniem). Na GPU nic jej nie zatrzyma, a zawieszony dispatch psuje kolejne.
+- **VSKIP:** when some instruction of the program or of a subroutine may write MODE (`s_setreg*`,
+  `s_setvskip`), every vector instruction is under the test. In 8b the emission order decided, which
+  would be wrong with loops.
+- **Test ABI:**
+  - counters of exports and messages at runtime (`Private` variables with an initializer);
+  - a record overflow is the `FAULT_RECORDS` error bit;
+  - `ExportSite::index` is now the number of the place in the code, not the number of executions.
+- **Test runs** skip a wave that the interpreter does not finish within the step limit (a loop with a
+  random bound). On the GPU nothing would stop it, and a hung dispatch breaks the next ones.
 
-## Pochodzenie i licencja
+## Provenance and licence
 
-- Przeglądany kod unemups4 (`677473512722`, READ):
-  - `recompile.rs`: 5766–6194 (emisja regionów, warunki, pętle), 9021–9135 (rozbieżność
-    predykatów, `operand_uniform`, `require_uniform_scc`), 3205–3230 i 5150–5280
+- Reviewed unemups4 code (`677473512722`, READ):
+  - `recompile.rs`: 5766–6194 (emission of regions, conditions, loops), 9021–9135 (divergence of
+    predicates, `operand_uniform`, `require_uniform_scc`), 3205–3230 and 5150–5280
     (`s_setpc`/`s_swappc`);
-  - `fetch_call.rs` w całości (323).
-- Semantyka skoków, wywołań i powrotów pochodzi z `opgpu_gcn::interp` i `opgpu_gcn::cfg`.
-- Licencja BSD-2-Clause.
+  - `fetch_call.rs` entirely (323).
+- The semantics of jumps, calls and returns come from `opgpu_gcn::interp` and `opgpu_gcn::cfg`.
+- Licence BSD-2-Clause.
 
 ## Review log
 
-| # | Miejsce w unemups4 | Ustalenie | Akcja |
+| # | Place in unemups4 | Finding | Action |
 |---|---|---|---|
-| U1 | 5766–5781 `emit_cfg` | Własny `cfg::structurize` (drugi strukturyzator) | **zastąpione**: drzewo z `opgpu_gcn::cfg` |
-| U2 | 5784–5830 `cond_predicate` | `s_cbranch_execz/execnz` przy nigdy nie zapisanym EXEC składane statycznie do „nigdy/zawsze” | **poprawione**: test pełnego EXEC w czasie wykonania (fala może startować z EXEC = 0) |
-| U3 | 5784–5800 | `s_cbranch_vccz/vccnz` na bool własnego pasa bez sprawdzenia jednolitości („KNOWN ASYMMETRY”) | **poprawione**: analiza O-3 albo nazwany błąd |
-| U4 | 5800–5830 | `execz` per pas bez śledzenia skutków skalarnych w pominiętym ramieniu | **poprawione**: rozbieżność wartości skalarnych, nazwany błąd przy odczycie po obszarze |
-| U5 | 9121–9131 `require_uniform_scc` | SCC z maski rozbieżnej przy skoku to odmowa | **potwierdzone** (W3) |
-| U6 | 6185–6194 `cond_bool_for_branch` | Skok na predykacie „never written in this shader” (VCC z uruchomienia) to błąd | **poprawione**: wartość startowa jest wspólna dla fali i dokładna |
-| U7 | 9109–9114 `operand_uniform` | SGPR zawsze jednolity, także policzony w kodzie rozbieżnym; VGPR jednolity bez względu na zmiany EXEC | **poprawione**: SGPR wspólny i nierozbieżny; VGPR w epoce EXEC, z wartością liczoną przez każde wywołanie |
-| U8 | 5960–5977 | `s_endpgm` jako `OpReturn` z `main` (ABI końca w każdym miejscu albo wcale) | **zmienione**: program jest funkcją, `HostAbi::end` raz w `main` |
-| U9 | 6100–6145 `emit_loop_region` | Blok continue zawsze sam skok wstecz; warunek wyjścia w ciele | **zmienione**: blok continue GCN w celu `continue` (pętla do-while bez duplikacji) |
-| U10 | 5875–5890, 6118 | Bariery grupy przy LDS w wielu falach | **przeniesione** do 8f |
-| U11 | `fetch_call.rs` 122–170 | Wklejenie na poziomie strumienia: adres powrotu nie jest zapisywany do `sdst`, powrót niesprawdzany, jedno wywołanie, rozpoznawany kształt, przenumerowane offsety (`s_getpc_b64` w podprogramie daje zły adres) | **poprawione**: `Call` z `cfg`, zapis pary powrotu, sprawdzenie powrotu, VA podprogramu |
-| U12 | 5280–5300 | `s_setpc`/`s_swappc` poza fetch shaderem zamykają region bez nazwy | **poprawione**: `cfg` odrzuca skok pośredni nazwanym błędem |
+| U1 | 5766–5781 `emit_cfg` | Own `cfg::structurize` (a second structurizer) | **replaced**: the tree from `opgpu_gcn::cfg` |
+| U2 | 5784–5830 `cond_predicate` | `s_cbranch_execz/execnz` on an EXEC that is never written, folded statically to "never/always" | **fixed**: runtime test of the full EXEC (a wave may start with EXEC = 0) |
+| U3 | 5784–5800 | `s_cbranch_vccz/vccnz` on the bool of its own lane without a uniformity check ("KNOWN ASYMMETRY") | **fixed**: O-3 analysis or a named error |
+| U4 | 5800–5830 | `execz` per lane without tracking the scalar effects in the skipped arm | **fixed**: divergence of scalar values, named error when read after the region |
+| U5 | 9121–9131 `require_uniform_scc` | SCC from a divergent mask at a jump is a refusal | **confirmed** (W3) |
+| U6 | 6185–6194 `cond_bool_for_branch` | A jump on a predicate "never written in this shader" (VCC from the launch) is an error | **fixed**: the start value is shared by the wave and exact |
+| U7 | 9109–9114 `operand_uniform` | An SGPR is always uniform, also when computed in divergent code; a VGPR is uniform regardless of EXEC changes | **fixed**: SGPR shared and not divergent; VGPR in an EXEC epoch, with the value computed by every invocation |
+| U8 | 5960–5977 | `s_endpgm` as `OpReturn` from `main` (end ABI everywhere or nowhere) | **changed**: the program is a function, `HostAbi::end` once in `main` |
+| U9 | 6100–6145 `emit_loop_region` | The continue block is always just the backward jump; the exit condition is in the body | **changed**: the GCN continue block is the `continue` target (do-while loop without duplication) |
+| U10 | 5875–5890, 6118 | Group barriers with LDS in many waves | **moved** to 8f |
+| U11 | `fetch_call.rs` 122–170 | Pasting at the stream level: the return address is not written to `sdst`, the return is not checked, one call, a recognized shape, renumbered offsets (`s_getpc_b64` in a subroutine gives a wrong address) | **fixed**: `Call` from `cfg`, writing the return pair, return check, the VA of the subroutine |
+| U12 | 5280–5300 | `s_setpc`/`s_swappc` outside a fetch shader close a region without a name | **fixed**: `cfg` rejects the indirect jump with a named error |
 
-**Ustalenia w porcie:**
+**Findings in the port:**
 
-| # | Ustalenie | Akcja |
+| # | Finding | Action |
 |---|---|---|
-| P1 | VCC = EXEC ∧ U oceniany bitem własnego pasa zapętlał pasy spoza EXEC w pętli, którą fala opuszcza (`random_027`, zawieszony dispatch) | **poprawione**: zmienna cienia z odpowiedzią fali; ASSUMED: któryś pas w EXEC |
-| P2 | Uniformity VGPR tylko „w pasach EXEC”: pasy spoza EXEC trzymały stare wartości, a maska porównania przestawała być wartością fali | **poprawione**: fakt niesie słowo wartości, liczone tak samo w każdym wywołaniu |
-| P3 | `mask::salu_end` zabierał listę zapisów, zanim zobaczyła ją rozbieżność | **poprawione**: kopia |
-| P4 | `cfg::check_call` filtrował kandydatów, a interpreter woła i zgłasza BadReturn | **poprawione**: sprawdzenie powrotu w czasie wykonania |
-| P5 | Rejestr czytany przed zapisem liczony w kolejności emisji: zapis w jednym ramieniu ukrywał brak wartości na drugim | **poprawione**: zbiór zapisów pewnych w `Flow` |
-| P6 | Losowe dane wejściowe jako ograniczenia pętli wieszały GPU; zawieszony dispatch psuł wszystkie następne | **poprawione** w testach: pomijanie fal przekraczających limit kroków interpretera, rejestry małe częściej |
-| P7 | Wymiana VSKIP: test zależny od kolejności emisji | **poprawione**: statyczny przegląd programu i podprogramów |
-| P8 | H-pas: wartości skalarne w obszarze per pas | **zapisane** (ASSUMED, zmierzone bez rozjazdu) |
-| P9 | EXEC ∧ U: założenie „któryś pas w EXEC” | **zapisane** (ASSUMED, pytanie do konsoli) |
+| P1 | VCC = EXEC ∧ U evaluated with the bit of its own lane looped lanes outside EXEC in a loop that the wave leaves (`random_027`, a hung dispatch) | **fixed**: a shadow variable with the wave's answer; ASSUMED: some lane in EXEC |
+| P2 | Uniformity of VGPRs only "in EXEC lanes": lanes outside EXEC kept old values, and the comparison mask stopped being a wave value | **fixed**: the fact carries the value word, computed the same way in every invocation |
+| P3 | `mask::salu_end` took the list of writes before divergence saw it | **fixed**: a copy |
+| P4 | `cfg::check_call` filtered candidates, while the interpreter calls and reports BadReturn | **fixed**: the return check at runtime |
+| P5 | A register read before written was computed in emission order: a write in one arm hid the lack of a value on the other | **fixed**: a set of certain writes in `Flow` |
+| P6 | Random inputs as loop bounds hung the GPU; a hung dispatch broke all the next ones | **fixed** in tests: skipping waves that exceed the interpreter's step limit, registers small more often |
+| P7 | VSKIP exchange: a test dependent on the emission order | **fixed**: static review of the program and subroutines |
+| P8 | H-lane: scalar values in a per-lane region | **recorded** (ASSUMED, measured without divergence) |
+| P9 | EXEC ∧ U: the assumption "some lane in EXEC" | **recorded** (ASSUMED, question for the console) |
 
-Liczba: 21. Poprawione w porcie: P1–P7 (6 w kodzie, 1 w testach); rozbieżności unemups4: U1–U12;
-ASSUMED: P8, P9 i pomiar W3 (pytanie O-1).
+Count: 21. Fixed in the port: P1–P7 (6 in code, 1 in tests); unemups4 discrepancies: U1–U12;
+ASSUMED: P8, P9 and the measurement W3 (question O-1).
 
-## Review koordynatora, runda 1
+## Coordinator review, round 1
 
-Każda poprawka ma test regresji, który przed poprawką nie przechodził. Wartości „przed” zmierzono
-na kodzie `5eb722c` (MEASURED, M5 Pro), „po” na tej gałęzi. Programy B1–B5, R2 i R3 są w
-`tests/flow_regress.rs`; fala ma wszystkie pasy w EXEC, a `v0 < v1` dokładnie w pasach 40–63.
-Semantyka skoków: `s_cbranch_*` testuje cały rejestr fali (`S_CBRANCH_EXECZ: if (EXEC == 0)`,
-`S_CBRANCH_VCCZ: if (VCC == 0)`; przewodnik Sea Islands, 4.2 i opisy SOPP, READ). Cała fala idzie
-jedną drogą, także pasy spoza EXEC. Każda reguła niżej pilnuje, żeby model „jedno wywołanie na
-pas” dawał tę samą drogę albo nazwany błąd.
+Each fix has a regression test that did not pass before the fix. The "before" values were measured on
+the code `5eb722c` (MEASURED, M5 Pro), the "after" on this branch. Programs B1–B5, R2 and R3 are in
+`tests/flow_regress.rs`; the wave has all lanes in EXEC, and `v0 < v1` exactly in lanes 40–63.
+Jump semantics: `s_cbranch_*` tests the whole register of the wave (`S_CBRANCH_EXECZ: if (EXEC == 0)`,
+`S_CBRANCH_VCCZ: if (VCC == 0)`; the Sea Islands guide, 4.2 and the SOPP descriptions, READ). The whole
+wave goes one way, also the lanes outside EXEC. Each rule below makes sure that the model "one
+invocation per lane" gives the same path or a named error.
 
-| # | Ustalenie | Przed (MEASURED) | Poprawka | Po (MEASURED) |
+| # | Finding | Before (MEASURED) | Fix | After (MEASURED) |
 |---|---|---|---|---|
-| B1 | Fakty `full`/`exec_and` trzymane na połówce: zapis `s5` po `s_mov_b64 s[4:5], -1` zostawiał „pełną” parę; cień VCC nie sprawdzał rozbieżności górnej połówki | pas 40: `v3 = 0x0`, interpreter `0x3f800000` | fakty kluczowane parą, kasowane zapisem dowolnej połówki; cień wymaga `!diverged(hi)` | odmowa O-3 |
-| B2 | `Lane::mask` (np. `v_cndmask` z VCC) czytał rozbieżną maskę bez sprawdzenia | pas 0: `v3 = 0x40000000`, interpreter `0x3f800000` | odczyt maski sprawdza rozbieżność; wyjątek tylko dla bitu własnego pasa EXEC | „…read by a vector instruction outside that region” |
-| B3 | Odczyt rozbieżnego SGPR w innym obszarze per pas (rodzeństwo) przechodził, bo liczyła się tylko głębokość | pas 0: `v3 = 0x0`, interpreter `0x5` | znaczniki instancji obszaru (`Ctx::frames`); odczyt tylko w instancji, która zapisała | „…outside that region” |
-| B4 | `s_cbranch_execz` per pas na krawędzi wstecznej: pasy spoza EXEC (bit 0) zawsze wracają do pętli, którą fala opuszcza | przetłumaczony (pasy spoza EXEC krążą bez końca; nie uruchomiony, żeby nie zawiesić GPU) | nazwany błąd dla skoku per pas na krawędzi wstecznej i w bloku continue, którym idą pasy spoza EXEC, chyba że pętla ma dla nich wyjście (`inactive_leaves`) | „a per-lane EXEC test sends lanes outside EXEC round a loop again…” |
-| B5 | U z EXEC ∧ U zapisane w obszarze per pas brane jako wartość fali | przetłumaczony | `!diverged(U)` zawsze | odmowa O-3 |
-| R1 | Odpowiedź cienia „U ≠ 0” nie jest dokładna: GCN pyta `EXEC ∧ U ≠ 0`, czyli o OR po fali | — | dokładność per wywołanie jest niemożliwa przy EXEC per pas (wymaga redukcji fali, W1). Cień dopuszczony tylko w obszarze per pas, gdzie fala weszła z niepustym EXEC; założenie „któryś pas w EXEC” zostaje ASSUMED (P9, pytanie do konsoli) | test cienia: 10/10 przy EXEC pełnym, rzadkim, jednym pasie i 0; test O-3: 24/24 z EXEC = 0 |
-| R2 | `s_cbranch_execz` na EXEC rozbieżnym przy głębokości 0 (po pętli rozbieżnej) brany per pas | przetłumaczony | EXEC/VCC nieczytelne poza obszarem to nazwany błąd (ta sama reguła co B3) | „a branch on EXEC or VCC written under per-lane control flow, outside that region” |
-| R3 | Brak dowodu, że `s_sendmsg` w obszarze per pas jest odrzucany | odrzucany regułą W2 (EXEC per pas) | własny powód i test w `errors.rs` i `flow_regress.rs` | „s_sendmsg under per-lane control flow” |
-| R4 | Dlaczego rozbieżne SGPR w stanie końcowym nie są widoczne | — | `s_endpgm` kończy falę (przewodnik, 4.1, READ); nic nie czyta potem rejestrów. Wyjściem są eksporty, pamięć i komunikaty. Produkcyjnego `HostAbi` jeszcze nie ma (READ: jedyne implementacje to ABI testowe); kontrakt zapisany w komentarzu `HostAbi::end`. ABI testowe pomija rejestry Diverged i liczy je (T3) | dokumentacja |
-| R5 | `expect` w `flow.rs` i selekcja bez scalenia z otwartym ramieniem | brak paniki na 20 000 kształtach CFG (MEASURED na `5eb722c`; test nie łapał błędu przed poprawką) | `CompileError::Shape` zamiast paniki; selekcja bez scalenia z otwartym ramieniem to `Shape` | 0 paniki na 20 000 kształtach, asercja liczb |
-| R6 | Stały cel wywołania wklejał wszystkie zarejestrowane podprogramy | moduł z 6 podprogramami: 20 038 słów, z 1: 19 253 | stały cel (`consts`) wkleja tylko swój podprogram; nieznany cel: najwyżej 4 kandydaci (`MAX_CANDIDATES`), więcej to nazwany błąd | 19 253 = 19 253; 4 kandydaci zgodni (s5 = 0x2000 i 0x5000), 5 to błąd |
-| T1 | Generator bez SALU w obszarach | — | SALU w ramionach i pętlach | 0 rozjazdów; nowe odmowy w losowych: 45 odczytów poza obszarem, 12 B4 |
-| T2 | Brak przypadku EXEC ∧ U w generatorze | — | przypadek 6 i osobny test z EXEC rzadkim, jednym pasem i 0 | 10/10 |
-| T3 | Liczba pomijanych rejestrów Diverged niewidoczna | — | liczona; granica 39 połówek (rejestry zapisywane w obszarach przez generator) | 204 razem, najwięcej 10 |
-| T4 | Asercje liczb `flow_props` niedokładne | — | `EXPECTED_COUNTS` (zgodne, limit kroków, odmowy według powodu, Diverged) i liczby kształtów CFG w asercji | jak w tabeli wyników |
-| T5 | Liczby przebiegów w limicie kroków korpusów niesprawdzane | — | liczone osobno dla MODE 0xC0 i 0, asercja; limit badany przez `CORPORA_STEPS` | LLVM [4, 2] przy 10⁵, 10⁶ i 10⁷ krokach (`llc_loop_break` 2+2, `llc_uniform_loop` 1, `random_136` 1: ograniczenie pętli z losowego wejścia); unemups4 [0, 0]. Podniesienie limitu nic nie daje, zostaje 10⁵ |
+| B1 | Facts `full`/`exec_and` held on a half: a write of `s5` after `s_mov_b64 s[4:5], -1` left the "full" pair; the VCC shadow did not check divergence of the upper half | lane 40: `v3 = 0x0`, interpreter `0x3f800000` | facts keyed by the pair, cleared by a write of either half; the shadow requires `!diverged(hi)` | O-3 refusal |
+| B2 | `Lane::mask` (e.g. `v_cndmask` with VCC) read a divergent mask without a check | lane 0: `v3 = 0x40000000`, interpreter `0x3f800000` | the mask read checks divergence; the exception only for the bit of its own lane in EXEC | "…read by a vector instruction outside that region" |
+| B3 | A read of a divergent SGPR in another per-lane region (a sibling) passed, because only depth counted | lane 0: `v3 = 0x0`, interpreter `0x5` | region instance markers (`Ctx::frames`); read only in the instance that wrote it | "…outside that region" |
+| B4 | `s_cbranch_execz` per lane on the back edge: lanes outside EXEC (bit 0) always return to the loop that the wave leaves | translated (lanes outside EXEC circle forever; not run, to avoid hanging the GPU) | a named error for a per-lane jump on the back edge and in the continue block that lanes outside EXEC go through, unless the loop has an exit for them (`inactive_leaves`) | "a per-lane EXEC test sends lanes outside EXEC round a loop again…" |
+| B5 | U from EXEC ∧ U written in a per-lane region taken as a wave value | translated | `!diverged(U)` always | O-3 refusal |
+| R1 | The shadow answer "U ≠ 0" is not exact: GCN asks `EXEC ∧ U ≠ 0`, which is an OR across the wave | — | exactness per invocation is impossible with EXEC per lane (it needs a wave reduction, W1). The shadow is allowed only in a per-lane region that the wave entered with a non-empty EXEC; the assumption "some lane in EXEC" stays ASSUMED (P9, question for the console) | shadow test: 10/10 with EXEC full, sparse, one lane and 0; O-3 test: 24/24 with EXEC = 0 |
+| R2 | `s_cbranch_execz` on a divergent EXEC at depth 0 (after a divergent loop) taken per lane | translated | EXEC/VCC unreadable outside the region is a named error (the same rule as B3) | "a branch on EXEC or VCC written under per-lane control flow, outside that region" |
+| R3 | No proof that `s_sendmsg` in a per-lane region is rejected | rejected by rule W2 (per-lane EXEC) | its own reason and test in `errors.rs` and `flow_regress.rs` | "s_sendmsg under per-lane control flow" |
+| R4 | Why divergent SGPRs in the final state are not visible | — | `s_endpgm` ends the wave (guide, 4.1, READ); nothing reads registers afterwards. The output is the exports, memory and messages. A production `HostAbi` does not exist yet (READ: the only implementations are test ABIs); the contract is written in the comment of `HostAbi::end`. The test ABI skips Diverged registers and counts them (T3) | documentation |
+| R5 | `expect` in `flow.rs` and a selection without a merge with an open arm | no panic on 20 000 CFG shapes (MEASURED on `5eb722c`; the test did not catch the error before the fix) | `CompileError::Shape` instead of a panic; a selection without a merge with an open arm is `Shape` | 0 panics on 20 000 shapes, assertion of the numbers |
+| R6 | A fixed call target pasted all registered subroutines | a module with 6 subroutines: 20 038 words, with 1: 19 253 | the fixed target (`consts`) pastes only its own subroutine; an unknown target: at most 4 candidates (`MAX_CANDIDATES`), more is a named error | 19 253 = 19 253; 4 candidates agree (s5 = 0x2000 and 0x5000), 5 is an error |
+| T1 | Generator without SALU in the regions | — | SALU in arms and loops | 0 divergences; new refusals in random: 45 reads outside the region, 12 B4 |
+| T2 | No case of EXEC ∧ U in the generator | — | case 6 and a separate test with EXEC sparse, one lane and 0 | 10/10 |
+| T3 | Number of skipped Diverged registers not visible | — | counted; limit 39 halves (registers written in regions by the generator) | 204 total, most 10 |
+| T4 | Assertions of `flow_props` numbers not exact | — | `EXPECTED_COUNTS` (agreeing, step limit, refusals by reason, Diverged) and the CFG shape numbers in the assertion | as in the results table |
+| T5 | Numbers of corpus runs within the step limit not checked | — | counted separately for MODE 0xC0 and 0, asserted; the limit tested by `CORPORA_STEPS` | LLVM [4, 2] at 10⁵, 10⁶ and 10⁷ steps (`llc_loop_break` 2+2, `llc_uniform_loop` 1, `random_136` 1: a loop bound from a random input); unemups4 [0, 0]. Raising the limit gives nothing, 10⁵ stays |
 
-**Znalezione przy review:**
+**Found during review:**
 
-| # | Ustalenie | Akcja |
+| # | Finding | Action |
 |---|---|---|
-| P10 | Błąd czasu wykonania (`NoSubroutine`, `BadReturn`, `v_div_*`) ustawiał tylko bit błędu, a wywołanie biegło dalej. Interpreter się zatrzymuje, więc moduł krążył w pętli, którą interpreter przerwał (kształt CFG nr 29: zawieszony dispatch, MEASURED) | **poprawione**: `Ctx::fault_stop`, błąd kończy wywołanie (`OpReturn` programu) |
+| P10 | A runtime error (`NoSubroutine`, `BadReturn`, `v_div_*`) set only the error bit, and the call went on. The interpreter stops, so the module circled in a loop that the interpreter had interrupted (CFG shape no. 29: a hung dispatch, MEASURED) | **fixed**: `Ctx::fault_stop`, an error ends the call (`OpReturn` of the program) |
 
-Decyzja O-1 koordynatora: SCC maski per pas (W3) zostaje nazwanym błędem w 8c; H-pas dla SCC nie
-jest implementowany (osobny bead).
+Coordinator's decision O-1: per-lane SCC of W3 stays a named error in 8c; H-lane for SCC is not
+implemented (separate bead).
 
-## Review koordynatora, runda 2
+## Coordinator review, round 2
 
-Koordynator: każda runda znajdowała kolejną dziurę w śledzeniu faktów per pas, więc tam, gdzie
-fakt trudno utrzymać poprawnie, wybieram regułę ostrożniejszą. Mniej przetłumaczonych programów
-jest w porządku, cicho błędny program nie.
+Coordinator: each round found another hole in tracking the per-lane facts, so where a fact is hard
+to keep correct I choose the more cautious rule. Fewer translated programs is acceptable, a silently
+wrong program is not.
 
-Każdy test regresji uruchomiłem na `8690b59` (kopia gałęzi w osobnym worktree z nowymi testami;
-MEASURED, M5 Pro). Programy są w `tests/flow_regress.rs` (`review_round_2_regressions`); fala jak
-w rundzie 1: wszystkie pasy w EXEC, `v0 < v1` dokładnie w pasach 40–63. Programów, które
-zawieszają GPU (C3), nie uruchamiam: test tylko je tłumaczy.
+Each regression test was run on `8690b59` (a copy of the branch in a separate worktree with the new
+tests; MEASURED, M5 Pro). The programs are in `tests/flow_regress.rs` (`review_round_2_regressions`);
+the wave is as in round 1: all lanes in EXEC, `v0 < v1` exactly in lanes 40–63. Programs that hang the
+GPU (C3) are not run: the test only translates them.
 
-| # | Ustalenie | Przed, na `8690b59` (MEASURED) | Poprawka | Po (MEASURED) |
+| # | Finding | Before, on `8690b59` (MEASURED) | Fix | After (MEASURED) |
 |---|---|---|---|---|
-| C1 | Odczyt celu wywołania i adresu powrotu (`c.get64`) używał nieaktualnej flagi `scalar_consumer` (ustawiała ją poprzednia instrukcja), więc obcy rozbieżny SGPR przechodził | wywołanie: ramię EXEC pisze `s0 = 0x2000`; pas 0: `v3 = 0x40000000` (podprogram 0x3000), interpreter `0x3f800000`. Powrót: podprogram przesuwa `s2` w ramieniu EXEC; interpreter BadReturn, pas 0: słowo błędów `0x0` | flaga wynika teraz z instrukcji w `Ctx::at` (SALU, które pisze tylko rejestry skalarne; nie `s_setpc`/`s_swappc`), a nie z poprzedniej; cel i adres powrotu czyta `Ctx::control64`, które odrzuca rozbieżną połówkę w każdym obszarze. Przegląd odczytów: VSKIP (MODE), `s_sendmsg` (M0), `v_interp` (M0), eksport i zapis wektorowy (EXEC) są ścisłe, bo nie są SALU | oba: „a call target or return address written under per-lane control flow” |
-| C2 | `Flow::covers` pomijał `consts`: nagłówek pętli trzymał stałą z wejścia, a cel wywołania zmieniony na końcu ciała wklejał w drugim obrocie stary podprogram | pętla wołająca 0x2000, potem 0x3000: pas 0: maska błędów `0x4` (NoSubroutine), interpreter bez błędu | nagłówek pętli czyści `consts` (jak `uniform`), a `covers` porównuje `consts` i nowe `exec_kept` | zgodny (obaj kandydaci wklejeni) |
-| C3 | Sprawdzenie B4 patrzyło tylko na `continue` na początku ramienia; `Seq[Block(x), Continue]`, zagnieżdżona selekcja i pętla bez bloku continue przechodziły (zawieszenie GPU) | trzy kształty przetłumaczone (`C3_SEQ`, `C3_NESTED`, `C3_LATCH`; nie uruchomione) | `flow::exits` liczy wyjścia regionu (spadek, `continue`, `break`, koniec) po wszystkich ścieżkach, `flow::rounds` dalszą część ciała pętli (stos `Emitter::kont`). Ramię pasów spoza EXEC jest błędem, gdy może dojść do `continue` albo spaść w dalszą część ciała, która wraca do pętli, podczas gdy drugie ramię może ją opuścić, chyba że blok continue wyprowadza pasy spoza EXEC (`inactive_leaves`) | trzy nazwane błędy „…round a loop again…” |
-| C4 | Odpowiedź cienia R1 („któryś pas w EXEC”) nie wynikała ze strażnika na wejściu: EXEC może stać się 0 w obszarze (`v_cmpx` bez żadnego pasa) | `v_cmpx_lt_f32 vcc, v1, v1` w ramieniu, potem `s_and_b64 vcc, exec, s[4:5]; s_cbranch_vccz`: pas 40: `v3 = 0x3f800000`, interpreter `0x0` | fakt `Flow::exec_kept`: znacznik ramienia testu EXEC, które biorą pasy w EXEC, ustawiany na wejściu i kasowany każdym zapisem EXEC (`Ctx::set`); cień tylko gdy `Ctx::exec_nonzero` | odmowa O-3 |
-| C5 | Aktualizacja maskowana (`s_andn2_b64 d, d, exec` i podobne) zostawiała stary znacznik, także „brak”: `d` wspólne dla fali przed obszarem było nim dalej, choć kopie w obszarze miały `d & ~EXEC` | ramię z `exec = s[40:41]` (EXEC fali) i zagnieżdżone ramię EXEC z `s_andn2_b64 s[20:21], s[20:21], exec`, potem `s_cmp_eq_u32 s20, 0; s_cbranch_scc1`: pas 0: `s20 = 0xffffffff`, interpreter `0x0` | **usunięte w całości**: `masked_update`, `Flow::shrunk`, `saved`, `sub_exec`, `ones`, `keep_tags` i ponowna translacja `nonshrink` (fakt trudny do utrzymania; dawał w rundzie 1 jeden program LLVM). Zapis w obszarze ma znacznik obszaru | „a branch on SCC written under per-lane control flow, outside that region” |
-| C6 | Wyjątek „bit EXEC dla zapisu wektorowego” wracał, zanim ustawił `read_diverged`; wynik VALU w parze SGPR/VCC poza obszarem przy rozbieżnym EXEC był wspólny dla fali. Szerzej: ten sam wyjątek ufał bitowi EXEC pasa, który ominął zapis EXEC w obszarze (`s_mov_b64 exec, -1`) | VCC: `v_cmp_lt_f32_e64 s[20:21]` po takim obszarze: `s[20:21]` (Lane) `0x0`, interpreter `0xffffffff`. VGPR: `v_mov_b32 v3, 1.0` po nim: pas 0: `v3 = 0x0`, interpreter `0x3f800000` | wyjątek tylko w instancji obszaru, która zapisała EXEC; poza nią nazwany błąd (ostrożniej niż propozycja koordynatora, która nie łapie wariantu VGPR); `read_diverged` ustawiane przed wyjątkiem | oba: „a vector instruction under an EXEC written under per-lane control flow, outside that region” |
+| C1 | Reading the call target and the return address (`c.get64`) used a stale `scalar_consumer` flag (set by the previous instruction), so a foreign divergent SGPR passed | call: the EXEC arm writes `s0 = 0x2000`; lane 0: `v3 = 0x40000000` (subroutine 0x3000), interpreter `0x3f800000`. Return: the subroutine shifts `s2` in the EXEC arm; interpreter BadReturn, lane 0: error word `0x0` | the flag now follows from the instruction in `Ctx::at` (SALU that writes only scalar registers; not `s_setpc`/`s_swappc`), not from the previous one; the target and return address are read by `Ctx::control64`, which rejects a divergent half in every region. Review of reads: VSKIP (MODE), `s_sendmsg` (M0), `v_interp` (M0), export and vector write (EXEC) are strict, because they are not SALU | both: "a call target or return address written under per-lane control flow" |
+| C2 | `Flow::covers` skipped `consts`: the loop header kept a constant from the entry, and a call target changed at the end of the body pasted the old subroutine in the second turn | loop calling 0x2000, then 0x3000: lane 0: error mask `0x4` (NoSubroutine), interpreter without error | the loop header clears `consts` (as `uniform`), and `covers` compares `consts` and the new `exec_kept` | agrees (both candidates pasted) |
+| C3 | The B4 check looked only at `continue` at the start of an arm; `Seq[Block(x), Continue]`, a nested selection and a loop without a continue block passed (GPU hang) | three shapes translated (`C3_SEQ`, `C3_NESTED`, `C3_LATCH`; not run) | `flow::exits` counts the region's exits (fall-through, `continue`, `break`, end) over all paths, `flow::rounds` the further part of the loop body (stack `Emitter::kont`). The arm of lanes outside EXEC is an error when it can reach `continue` or fall into the further part of the body that returns to the loop, while the second arm may leave it, unless the continue block moves lanes outside EXEC out (`inactive_leaves`) | three named errors "…round a loop again…" |
+| C4 | The shadow answer R1 ("some lane in EXEC") did not follow from a guard on entry: EXEC may become 0 in the region (`v_cmpx` with no lane) | `v_cmpx_lt_f32 vcc, v1, v1` in an arm, then `s_and_b64 vcc, exec, s[4:5]; s_cbranch_vccz`: lane 40: `v3 = 0x3f800000`, interpreter `0x0` | the fact `Flow::exec_kept`: a marker of the EXEC-test arm that lanes in EXEC take, set on entry and cleared by every EXEC write (`Ctx::set`); the shadow only when `Ctx::exec_nonzero` | O-3 refusal |
+| C5 | A masked update (`s_andn2_b64 d, d, exec` and similar) left the old marker, also "none": `d` shared by the wave before the region stayed so, although the copies in the region had `d & ~EXEC` | an arm with `exec = s[40:41]` (the wave's EXEC) and a nested EXEC arm with `s_andn2_b64 s[20:21], s[20:21], exec`, then `s_cmp_eq_u32 s20, 0; s_cbranch_scc1`: lane 0: `s20 = 0xffffffff`, interpreter `0x0` | **removed entirely**: `masked_update`, `Flow::shrunk`, `saved`, `sub_exec`, `ones`, `keep_tags` and the re-translation `nonshrink` (a fact hard to keep; in round 1 it gave one LLVM program). A write in a region carries the region's marker | "a branch on SCC written under per-lane control flow, outside that region" |
+| C6 | The exception "EXEC bit for a vector write" returned before it set `read_diverged`; a VALU result in an SGPR/VCC pair outside the region with divergent EXEC was shared by the wave. More broadly, the same exception trusted the EXEC bit of a lane that skipped an EXEC write in the region (`s_mov_b64 exec, -1`) | VCC: `v_cmp_lt_f32_e64 s[20:21]` after such a region: `s[20:21]` (Lane) `0x0`, interpreter `0xffffffff`. VGPR: `v_mov_b32 v3, 1.0` after it: lane 0: `v3 = 0x0`, interpreter `0x3f800000` | the exception only in the instance of the region that wrote EXEC; outside it a named error (more cautious than the coordinator's proposal, which does not catch the VGPR variant); `read_diverged` set before the exception | both: "a vector instruction under an EXEC written under per-lane control flow, outside that region" |
 
-**Mniejsze:**
+**Smaller:**
 
-| # | Ustalenie | Akcja |
+| # | Finding | Action |
 |---|---|---|
-| S1 | `self.p.blocks[next]`, `[b]`, `[cb]` bez sprawdzenia | `Emitter::term` i `.get()` z `CompileError::Shape`; `divergent_loop` przy bloku spoza programu bierze pętlę jako per pas (bezpieczna strona) |
-| S2 | `abi.end` biegnie po błędzie zatrzymującym wywołanie, z faktami zwykłych końców | **udokumentowane** w `HostAbi::end` i `Ctx::fault_stop`: stan końcowy po błędzie nie ma znaczenia; interpreter nie robi wtedy końca, a ABI testowe porównuje tylko słowa błędów (`check_faults`). Nie łączę faktów z miejsca błędu: produkcyjne ABI nie czyta stanu końcowego (R4) |
-| S3 | Warianty B1 bez testu; błąd w pętli i w podprogramie | `exec_and_ends_with_any_write_of_the_pair`: `v_cmp` do VCC, zapis samego VCC_HI, `s_mov_b64 vcc, s[8:9]`, `s_and_saveexec_b64 vcc, s[8:9]` po `s_and_b64 vcc, exec, s[4:5]`: wszystkie odmowa O-3 (MEASURED także na `8690b59`). `faults_stop_inside_loops_and_subroutines`: pętla bez końca wołająca podprogram z `v_div_fmas_f32` przy VCC = −1 (DivFmas) i wołająca 0x4000 (NoSubroutine): zgodne z interpreterem |
-| S4 | Granica T3 w komentarzu sumowała się do 37, nie 39 | wyprowadzona z `Gen`: s0–s11, s20–s37, VCC, EXEC, SCC = 35; test sprawdza też, że każdy rejestr Diverged jest w tym zbiorze |
-| S5 | Odmowa dla późniejszej fali w korpusie wracała bez liczenia | `Tally::refused_later`, asercja pustej listy (oba korpusy: 0) |
-| S6 | LLVM 96 → 62: czy odmowy „outside that region” to prawdziwe odczyty między obszarami | ręcznie (lista niżej) |
-| Q | Skok cienia VCC sprawdzał tylko `exec_and(lo)` | jawne sprawdzenie: oba znaczniki rozbieżności VCC równe (obie połówki z jednego `s_and_b64`); komentarz w `flow::cond`, czemu nie `!diverged(hi)`: VCC zapisany w obszarze per pas jest tam zawsze rozbieżny |
+| S1 | `self.p.blocks[next]`, `[b]`, `[cb]` without a check | `Emitter::term` and `.get()` with `CompileError::Shape`; `divergent_loop` for a block outside the program takes the loop as per lane (the safe side) |
+| S2 | `abi.end` runs after an error that stops the call, with the facts of normal ends | **documented** in `HostAbi::end` and `Ctx::fault_stop`: the final state after an error does not matter; the interpreter then does not end, and the test ABI compares only the error words (`check_faults`). I do not join facts from the error place: the production ABI does not read the final state (R4) |
+| S3 | Variants of B1 without a test; an error in a loop and in a subroutine | `exec_and_ends_with_any_write_of_the_pair`: `v_cmp` to VCC, a write of VCC_HI only, `s_mov_b64 vcc, s[8:9]`, `s_and_saveexec_b64 vcc, s[8:9]` after `s_and_b64 vcc, exec, s[4:5]`: all O-3 refusal (MEASURED also on `8690b59`). `faults_stop_inside_loops_and_subroutines`: an endless loop calling a subroutine with `v_div_fmas_f32` at VCC = −1 (DivFmas) and calling 0x4000 (NoSubroutine): agrees with the interpreter |
+| S4 | The T3 limit in the comment summed to 37, not 39 | derived from `Gen`: s0–s11, s20–s37, VCC, EXEC, SCC = 35; the test also checks that every Diverged register is in this set |
+| S5 | A refusal for a later wave in the corpus returned without counting | `Tally::refused_later`, assertion of an empty list (both corpora: 0) |
+| S6 | LLVM 96 → 62: are the "outside that region" refusals real reads between regions? | manually (list below) |
+| Q | The VCC shadow jump checked only `exec_and(lo)` | an explicit check: both divergence markers of VCC equal (both halves from one `s_and_b64`); a comment in `flow::cond` on why not `!diverged(hi)`: a VCC written in a per-lane region is always divergent there |
 
-**C2: pola `Flow` w nagłówku pętli.** Każde pole jest czyszczone albo porównywane przez `covers`:
+**C2: fields of `Flow` in the loop header.** Each field is cleared or compared by `covers`:
 
-- porównywane: `spread`, `diverged`, `mode`, `exec_and`, `full`, `within`, `consts`, `exec_kept`;
-- czyszczone: `uniform` (i `epoch` zwiększany), `consts`;
-- `definite`: nie musi; ścieżki od nagłówka tylko dopisują zapisy, więc krawędź wsteczna ma
-  zawsze nadzbiór zbioru z wejścia, a złączenie daje zbiór z wejścia (READ w `Flow::join`).
+- compared: `spread`, `diverged`, `mode`, `exec_and`, `full`, `within`, `consts`, `exec_kept`;
+- cleared: `uniform` (and `epoch` incremented), `consts`;
+- `definite`: not needed; paths from the header only add writes, so the back edge always has a
+  superset of the set from the entry, and the join gives the set from the entry (READ in `Flow::join`).
 
-**S6: ręczny przegląd odmów „outside that region” w korpusie LLVM** (po tej rundzie; `CORPORA_TRACE=1`
-i dezasemblacja `opgpu_gcn::disasm`, READ). 11 programów:
+**S6: manual review of the "outside that region" refusals in the LLVM corpus** (after this round;
+`CORPORA_TRACE=1` and the disassembly `opgpu_gcn::disasm`, READ). 11 programs:
 
-| Program | Odmowa | Co czyta | Ocena |
+| Program | Refusal | What it reads | Assessment |
 |---|---|---|---|
-| `llc_continue` | `s_cbranch_execz` @10, blok continue | `s[4:5]` z `s_orn2_b64 s[4:5], vcc, exec` w ramieniu @24 | prawdziwy odczyt między obszarami (idiom aktualizacji maskowanej z C5) |
-| `llc_loop_break` | `s_cbranch_execz` @9 | `s[2:3]` z `s_andn2_b64 s[2:3], s[2:3], exec` w ramieniu @15 | prawdziwy (jak wyżej) |
-| `random_047` | `s_cbranch_execz` @11 | `s[2:3]` z `s_andn2_b64` w bloku @4 w ramieniu | prawdziwy (jak wyżej) |
-| `random_076` | `s_cbranch_execz` @11 | `s[2:3]` z `s_andn2_b64` w bloku @4 w ramieniu | prawdziwy (jak wyżej) |
-| `random_105` | `s_cbranch_execz` @9 | `s[6:7]` z `s_andn2_b64` w ramieniu @15 | prawdziwy (jak wyżej) |
-| `random_123` | `s_cbranch_execz` @15 | `s[6:7]` z `s_andn2_b64` w bloku @8 w ramieniu | prawdziwy (jak wyżej) |
-| `random_130` | `s_cbranch_execz` @8 | `s[2:3]` z `s_andn2_b64` w ramieniu @14 | prawdziwy (jak wyżej) |
-| `random_060` | `s_cbranch_execz` @14 | EXEC zapisany w ramieniu „then” (`s_and_saveexec_b64` @6, `s_or_b64 exec` @12), czytany przez `s_andn2_saveexec_b64` „else” | prawdziwy (EXEC z ramienia) |
-| `random_004` | `s_cbranch_vccz` @21 | `s[2:3]` zapisany w obu ramionach selekcji `s_cbranch_scc1` na SCC z `s8` obszaru | **nadmierna odmowa** |
-| `random_012` | `s_cbranch_vccz` @10 | `s[4:5]` z obu ramion selekcji SCC na `s1` obszaru | **nadmierna odmowa** |
-| `random_118` | `s_cbranch_vccz` @9 | `s[6:7]` z obu ramion selekcji SCC na `s1` obszaru | **nadmierna odmowa** |
+| `llc_continue` | `s_cbranch_execz` @10, continue block | `s[4:5]` from `s_orn2_b64 s[4:5], vcc, exec` in the arm @24 | a real read between regions (the masked-update idiom from C5) |
+| `llc_loop_break` | `s_cbranch_execz` @9 | `s[2:3]` from `s_andn2_b64 s[2:3], s[2:3], exec` in the arm @15 | real (as above) |
+| `random_047` | `s_cbranch_execz` @11 | `s[2:3]` from `s_andn2_b64` in block @4 in the arm | real (as above) |
+| `random_076` | `s_cbranch_execz` @11 | `s[2:3]` from `s_andn2_b64` in block @4 in the arm | real (as above) |
+| `random_105` | `s_cbranch_execz` @9 | `s[6:7]` from `s_andn2_b64` in the arm @15 | real (as above) |
+| `random_123` | `s_cbranch_execz` @15 | `s[6:7]` from `s_andn2_b64` in block @8 in the arm | real (as above) |
+| `random_130` | `s_cbranch_execz` @8 | `s[2:3]` from `s_andn2_b64` in the arm @14 | real (as above) |
+| `random_060` | `s_cbranch_execz` @14 | EXEC written in the "then" arm (`s_and_saveexec_b64` @6, `s_or_b64 exec` @12), read by `s_andn2_saveexec_b64` in "else" | real (EXEC from the arm) |
+| `random_004` | `s_cbranch_vccz` @21 | `s[2:3]` written in both arms of the selection `s_cbranch_scc1` on SCC from `s8` of the region | **over-refusal** |
+| `random_012` | `s_cbranch_vccz` @10 | `s[4:5]` from both arms of the SCC selection on `s1` of the region | **over-refusal** |
+| `random_118` | `s_cbranch_vccz` @9 | `s[6:7]` from both arms of the SCC selection on `s1` of the region | **over-refusal** |
 
-Wynik: 8 z 11 to prawdziwe odczyty między obszarami. 3 to nadmierna odmowa ze złączania
-znaczników: selekcja `Way::Path` (warunek rozbieżny, ale z aktywnej instancji) też dostaje
-osobne instancje ramion, a ich znaczniki łączą się na scaleniu w obcy. Wszystkie wywołania w
-instancji liczyły ten sam warunek z tych samych wartości, więc biorą to samo ramię (ASSUMED,
-nie zmierzone osobno). Ramiona `Path` mogłyby więc dzielić instancję otaczającą. Tego nie
-zmieniam: odmowa jest po bezpiecznej stronie. To pytanie O-4 niżej.
+Result: 8 of 11 are real reads between regions. 3 are over-refusal from joining the markers: the
+selection `Way::Path` (a divergent condition, but from an active instance) also gets separate arm
+instances, and their markers join at the merge into a foreign one. All invocations in the instance
+computed the same condition from the same values, so they take the same arm (ASSUMED, not measured
+separately). The `Path` arms could therefore share the enclosing instance. I am not changing this:
+the refusal is on the safe side. This is question O-4 below.
 
-**Pokrycie po rundzie 2 (MEASURED):**
+**Coverage after round 2 (MEASURED):**
 
-- LLVM 62 → 58. Nowe odmowy: `llc_early_return`, `random_035`, `random_114` (C6: eksport albo VALU
-  pod EXEC z ramienia, którego przywrócenie nie jest rozpoznane) i `llc_loop_break` (C5: idiom
-  aktualizacji maskowanej). Część odmów zmieniła powód albo miejsce, bo zasady działają
-  wcześniej.
-- unemups4 bez zmian (131).
-- Losowe 154 → 146.
-- Kształty CFG 7 866 → 7 857.
-- Przebiegi w limicie kroków LLVM [4, 2] → [0, 0]. `llc_loop_break` jest odrzucany.
-  `llc_uniform_loop` i `random_136` dostają inne fale: jeden generator idzie przez korpus, a
-  przed nimi uruchamia się mniej programów.
+- LLVM 62 → 58. New refusals: `llc_early_return`, `random_035`, `random_114` (C6: an export or VALU
+  under EXEC from an arm whose restoration is not recognized) and `llc_loop_break` (C5: the masked
+  update idiom). Some refusals changed reason or place, because the rules act earlier.
+- unemups4 unchanged (131).
+- Random 154 → 146.
+- CFG shapes 7 866 → 7 857.
+- Runs within the step limit: LLVM [4, 2] → [0, 0]. `llc_loop_break` is rejected. `llc_uniform_loop`
+  and `random_136` get other waves: one generator goes through the corpus, and fewer programs run
+  before them.
 
-**Ryzyko, które zostaje:** pasy spoza EXEC wykonują ramię, którego sprzęt nie wykonał. Pętla w
-takim ramieniu z wyjściem `Path` kończy się tylko wtedy, gdy kończy się jej kod przy wartościach
-tych pasów. Model tego nie dowodzi (H-pas, ASSUMED).
+**Remaining risk:** lanes outside EXEC execute an arm that the hardware did not execute. A loop in
+such an arm with a `Path` exit ends only if its code ends with those lanes' values. The model does not
+prove this (H-lane, ASSUMED).
 
-## Model per-lane v2 (shrink-only)
+## Per-lane model v2 (shrink-only)
 
-Status: zaakceptowany przez koordynatora (runda 4, z (a) `in_visit`, (b) R-h, (c) R-f1/R-f2,
-(d) usunięciem `continues_early`) i wdrożony; wdrożenie i pomiar na końcu sekcji. Powód: adwersarialny
-review `db131ba` (harness `/private/tmp/claude-501/rev3a`, przypadki w1–w5b, MEASURED przez
-recenzenta). Model v1 dopuszczał dwa zdarzenia, których nie ma w sprzęcie: pas spoza EXEC
-odzyskuje bit, gdy jego wywołanie już coś ominęło (w1, w1b, w1c, w2, w4), i wywołanie
-wykonuje kod, którego sprzęt nie wykonał (w3, w5, w5b). Model v2 zabrania obu zdarzeń
-konstrukcją, a nie wykrywaniem skutków.
+Status: accepted by the coordinator (round 4, with (a) `in_visit`, (b) R-h, (c) R-f1/R-f2, (d) removal
+of `continues_early`) and implemented; implementation and measurement at the end of the section.
+Reason: the adversarial review of `db131ba` (harness `/private/tmp/claude-501/rev3a`, cases w1–w5b,
+MEASURED by the reviewer). Model v1 allowed two events that do not exist in the hardware: a lane outside
+EXEC regains its bit when its invocation has already skipped something (w1, w1b, w1c, w2, w4), and an
+invocation executes code that the hardware did not execute (w3, w5, w5b). Model v2 forbids both events
+by construction, not by detecting their effects.
 
-### Pojęcia
+### Concepts
 
-- **Instancja per pas** `J`: ramię testu EXEC, które biorą pasy z bitem EXEC 1 (*ramię
-  aktywne*), albo pętla per pas (definicja w R-e). Instancje się zagnieżdżają; `Ctx::frames` to
-  stos instancji.
-- **Wizyta** instancji: jedno wejście w ramię albo jeden obrót pętli per pas.
-- `X_J`: zbiór wywołań, które wykonują bieżącą wizytę `J`.
-  - Ramię aktywne: wywołania z bitem 1 przy teście, czyli pasy w `EXEC_hw` przy teście.
-  - Pętla: w pierwszym obrocie wszystkie wywołania instancji otaczającej. W obrocie `k+1`
-    wywołania, które w obrocie `k` przeszły krawędź wsteczną. W trakcie obrotu `X_L` traci też
-    pasy, które wychodzą na teście wyjścia (od tego punktu do końca obrotu).
-- `EXEC_hw(p)`: EXEC fali w sprzęcie w punkcie `p` tej samej wizyty.
-- **Zaparkowane** wywołanie instancji `J`: należy do wizyty instancji otaczającej, ale nie do
-  `X_J`. W tłumaczeniu takie wywołanie skacze od razu do wyjścia `J`, czyli do scalenia
-  selekcji albo bloku za pętlą. Wywołania nie komunikują się ze sobą, więc kolejność między nimi
-  nie ma znaczenia. Liczy się tylko, czy stan zaparkowanego wywołania na wyjściu `J` jest stanem
-  jego pasa w sprzęcie w chwili, gdy fala tam dochodzi.
+- **Per-lane instance** `J`: an EXEC test arm that the lanes with EXEC bit 1 take (*active arm*), or a
+  per-lane loop (definition in R-e). Instances nest; `Ctx::frames` is the stack of instances.
+- **Visit** of an instance: one entry into an arm, or one turn of a per-lane loop.
+- `X_J`: the set of invocations that execute the current visit of `J`.
+  - Active arm: the invocations with bit 1 at the test, that is the lanes in `EXEC_hw` at the test.
+  - Loop: in the first turn, all invocations of the enclosing instance. In turn `k+1`, the invocations
+    that in turn `k` passed the back edge. During a turn, `X_L` also loses the lanes that leave at the
+    exit test (from that point to the end of the turn).
+- `EXEC_hw(p)`: the EXEC of the wave in the hardware at point `p` of the same visit.
+- **Parked** invocation of instance `J`: it belongs to a visit of the enclosing instance, but not to
+  `X_J`. In the translation such an invocation jumps at once to the exit of `J`, that is to the merge
+  of the selection or to the block after the loop. Invocations do not communicate with each other, so
+  the order between them does not matter. Only whether the state of a parked invocation at the exit of
+  `J` is the state of its lane in the hardware at the moment the wave arrives there counts.
 
-### INV (centralna teza)
+### INV (central thesis)
 
-Doprecyzowuję wersję koordynatora: po zwykłym zawężeniu bez skoku (`s_and_b64 exec, exec, x` w
-środku ramienia) wywołania pasów usuniętych z EXEC dalej wykonują ramię jako zamaskowane.
-Równość „wykonujący = EXEC” jest więc prawdziwa na wejściu ramienia, a dalej tylko jako
-zawieranie.
+I make the coordinator's version precise: after a plain narrowing without a jump (`s_and_b64 exec, exec, x`
+in the middle of an arm), the invocations of the lanes removed from EXEC still execute the arm as
+masked. The equality "executing = EXEC" is therefore true at the entry of the arm, and afterwards only
+as inclusion.
 
-> **INV.** W każdym punkcie `p` wizyty instancji `J`:
+> **INV.** At every point `p` of a visit of instance `J`:
 >
-> 1. Wywołania wykonujące `p` to dokładnie `X_J`. Na wejściu ramienia aktywnego `X_J = EXEC_hw`.
+> 1. The invocations executing `p` are exactly `X_J`. At the entry of an active arm, `X_J = EXEC_hw`.
 > 2. `EXEC_hw(p) ⊆ X_J`.
-> 3. Wywołanie zaparkowane w `J` od chwili zaparkowania niczego nie wykonało. Do końca wizyty
->    `J` jego pasa nie ma w `EXEC_hw`. Wznawia się na wyjściu `J`, gdy fala tam dochodzi.
-> 4. Każde wywołanie z `X_J` ma w `p` takie wartości jak sprzęt dla swojego pasa:
->    - każdego SGPR, M0, VCC, SCC, MODE, który nie jest obcy (bez znacznika albo ze znacznikiem
->      aktywnej instancji);
->    - bitu własnego pasa EXEC i każdej maski `Spread::Lane`;
->    - wszystkich VGPR swojego pasa.
+> 3. A parked invocation in `J` has executed nothing since it was parked. Until the end of the visit of
+>    `J`, its lane is not in `EXEC_hw`. It resumes at the exit of `J`, when the wave arrives there.
+> 4. Every invocation in `X_J` has at `p` the values that the hardware has for its lane:
+>    - every SGPR, M0, VCC, SCC, MODE that is not foreign (no marker, or a marker of an active instance);
+>    - the bit of its own lane in EXEC and every mask `Spread::Lane`;
+>    - all VGPRs of its lane.
 >
-> Poza wszystkimi instancjami (poziom 0) wykonują wszystkie wywołania, każde w kroku ze
-> sprzętem, z dokładnym bitem własnego pasa (model masek z 8b).
+> Outside all instances (level 0), all invocations execute, each in a step with the hardware, with the
+> exact bit of its own lane (the mask model from 8b).
 
-### Reguły (dopracowane R-a…R-g)
+### Rules (refined R-a…R-g)
 
-**R-a + R-b: EXEC nie wychodzi poza `X_J`.** Łączę R-a i R-b w jedną regułę.
+**R-a + R-b: EXEC does not leave `X_J`.** I combine R-a and R-b into one rule.
 
-- W instancji `J`, w tym w podinstancjach, zapis EXEC jest dozwolony tylko wtedy, gdy wynik da
-  się udowodnić jako podzbiór `X_J` bieżącej wizyty. Wszystko inne to nazwany błąd.
-- Dowód niesie nowy fakt `Flow::in_visit`: maska pary rejestrów (po niższej połówce) → znacznik
-  instancji, w której wizycie maska jest podzbiorem `X_J`.
-- Źródła faktu:
-  - `D` instrukcji `s_*_saveexec_b64` i `s_mov_b64 d, exec` (stary EXEC ⊆ `X_J`);
-  - `s_mov_b64 d, s`: kopia maski z faktem dostaje ten sam znacznik;
-  - `s_and_b64`/`s_andn2_b64` z jednym argumentem `in_visit(J)` albo EXEC (pierwszym dla
-    `andn2`). Gdy oba argumenty `s_and_b64` mają fakt, wynik bierze znacznik pierwszego
-    (wystarczy jeden, bo AND daje podzbiór każdego argumentu);
-  - `s_or_b64`/`s_xor_b64` z oboma argumentami `in_visit(J)` albo EXEC.
-- Fakt jest liczony z argumentów przed instrukcją, a zapisywany po niej (instrukcja może nadpisać
-  własny argument, `s_xor_b64 s[2:3], exec, s[2:3]`).
-- Zapis dowolnej połówki kasuje fakt (jak `exec_and`).
-- Dozwolone zapisy EXEC w `J`:
-  - `s_and_b64`/`s_andn2_b64 exec, exec, x`, `s_and_saveexec_b64`, `v_cmpx_*`: zawsze, bo dają
-    podzbiór EXEC ⊆ `X_J`;
-  - `s_or_b64 exec, exec, s`, `s_or_saveexec_b64`, `s_xor_b64 exec, exec, s`,
-    `s_andn2_saveexec_b64`, `s_xor_saveexec_b64`, `s_mov_b64 exec, s`: tylko przy
-    `in_visit[s] == J`.
-- Każdy inny zapis EXEC w instancji to nazwany błąd, także `s_orn2/s_nand/s_nor/s_xnor_saveexec_b64`,
-  `s_not_b64` i zapisy 32-bitowe połówek (reguła działa w trybie fail-closed: lista dozwolonych, a
-  nie zakazanych).
-- Argument maski musi być czytelny w `J`, czyli nie obcy. Inaczej kopia wywołania nie jest
-  wartością sprzętu i wynik nie ma dokładnego bitu.
-- Na poziomie 0 nic się nie zmienia: każda operacja bitowa jest dokładna na bicie pasa.
-- Odrzucane przypadki: w1 i w1c (`exec = -1`), w1b (maska zapisana poza ramieniem), w2 (maska
-  zapisana przed pętlą: `in_visit` tamtej instancji, nie pętli), w4 (zapis EXEC w ramieniu
-  nieaktywnym, zob. R-c).
+- In instance `J`, including in sub-instances, an EXEC write is allowed only when the result can be
+  proven to be a subset of `X_J` of the current visit. Anything else is a named error.
+- The proof is carried by a new fact `Flow::in_visit`: a register-pair mask (by its lower half) → the
+  marker of the instance in whose visit the mask is a subset of `X_J`.
+- Sources of the fact:
+  - `D` of the instructions `s_*_saveexec_b64` and `s_mov_b64 d, exec` (old EXEC ⊆ `X_J`);
+  - `s_mov_b64 d, s`: a copy of a mask with the fact gets the same marker;
+  - `s_and_b64`/`s_andn2_b64` with one argument `in_visit(J)` or EXEC (the first one for `andn2`).
+    When both arguments of `s_and_b64` have the fact, the result takes the marker of the first (one is
+    enough, because AND gives a subset of each argument);
+  - `s_or_b64`/`s_xor_b64` with both arguments `in_visit(J)` or EXEC.
+- The fact is computed from the arguments before the instruction, and written after it (the instruction
+  may overwrite its own argument, `s_xor_b64 s[2:3], exec, s[2:3]`).
+- A write of either half clears the fact (as `exec_and`).
+- Allowed EXEC writes in `J`:
+  - `s_and_b64`/`s_andn2_b64 exec, exec, x`, `s_and_saveexec_b64`, `v_cmpx_*`: always, because they
+    give a subset, EXEC ⊆ `X_J`;
+  - `s_or_b64 exec, exec, s`, `s_or_saveexec_b64`, `s_xor_b64 exec, exec, s`, `s_andn2_saveexec_b64`,
+    `s_xor_saveexec_b64`, `s_mov_b64 exec, s`: only when `in_visit[s] == J`.
+- Every other EXEC write in an instance is a named error, also `s_orn2/s_nand/s_nor/s_xnor_saveexec_b64`,
+  `s_not_b64`, and 32-bit writes of the halves (the rule works in fail-closed mode: a list of allowed
+  writes, not of forbidden ones).
+- The mask argument must be readable in `J`, that is, not foreign. Otherwise the copy of the invocation
+  is not a hardware value and the result has no exact bit.
+- At level 0 nothing changes: every bit operation is exact on the lane bit.
+- Rejected cases: w1 and w1c (`exec = -1`), w1b (mask written outside the arm), w2 (mask written before
+  the loop: `in_visit` of that instance, not of the loop), w4 (EXEC write in an inactive arm, see R-c).
 
-**R-b, przywrócenie na wyjściu.** Przywrócenie na scaleniu, np. `s_or_b64 exec, exec, s0` po
-ramieniu, stoi w instancji otaczającej albo na poziomie 0. Podlega więc regule wyżej (w instancji)
-albo żadnej (poziom 0). Nie wymaga osobnej reguły „tylko na wyjściu”. Przywrócenie w środku `J`
-maski zapisanej w `J` jest dozwolone: dodaje tylko pasy z `X_J`, czyli wykonujące.
+**R-b, restoration at the exit.** A restoration at the merge, e.g. `s_or_b64 exec, exec, s0` after an
+arm, stands in the enclosing instance or at level 0. It is therefore subject to the rule above (in an
+instance) or to none (level 0). It needs no separate rule "only at the exit". Restoring inside `J` a mask
+written in `J` is allowed: it adds only lanes of `X_J`, that is, the executing ones.
 
-**R-c: ramię nieaktywne jest puste.**
+**R-c: the inactive arm is empty.**
 
-- Ramię testu EXEC, które biorą pasy z bitem 0, musi być puste (`Seq[]`, spadek na scalenie).
-- Wyjątek: test wyjścia pętli per pas, czyli selekcja na najwyższym poziomie ciała pętli per pas,
-  w której ramię nieaktywne to samo `Break` (R-e).
-- Wszystko inne to nazwany błąd: `s_endpgm` (w3), pętla (w5, w5b), zapis EXEC (w4), zapisy
-  skalarne, `continue`, ogon powielony przez strukturyzator. Ogonów powielonych nie dowodzę, tylko
-  odrzucam.
-- Uwaga o pokryciu (MEASURED, review v2): strukturyzator robi z pierwszego testu wyjścia selekcję
-  bez scalenia (`merge: None`) i zagnieżdża resztę ciała w jej ramieniu aktywnym. Drugi test
-  wyjścia w tym samym obrocie (przypadki recenzenta c03, c04) ani test wyjścia po `continue` fali
-  nie stoją więc na najwyższym poziomie ciała. Ich ramię `Break` jest niepustym ramieniem
-  nieaktywnym i R-c je odrzuca.
+- The arm of an EXEC test that lanes with bit 0 take must be empty (`Seq[]`, a fall-through to the merge).
+- Exception: the exit test of a per-lane loop, that is a selection at the top level of the body of a
+  per-lane loop, in which the inactive arm is the same `Break` (R-e).
+- Everything else is a named error: `s_endpgm` (w3), a loop (w5, w5b), an EXEC write (w4), scalar
+  writes, `continue`, a tail duplicated by the structurizer. I do not prove duplicated tails, I only
+  reject them.
+- Coverage note (MEASURED, review v2): the structurizer makes a selection without a merge
+  (`merge: None`) from the first exit test and nests the rest of the body in its active arm. A second
+  exit test in the same turn (reviewer cases c03, c04), nor an exit test after a `continue` of the wave,
+  therefore do not stand at the top level of the body. Their `Break` arm is a non-empty inactive arm,
+  and R-c rejects it.
 
-**R-h (nowa): ramię aktywne kończy się na scaleniu.**
+**R-h (new): an active arm ends at the merge.**
 
-- Wyjścia ramienia aktywnego (`flow::exits`) mogą być tylko spadkiem na scalenie. `break`,
-  `continue`, `s_endpgm` i powrót z podprogramu wychodzące z ramienia to nazwany błąd.
-- Powód: fala, która wychodzi z ramienia inaczej niż przez scalenie, nie dochodzi do wyjścia `J`,
-  a tam czekają wywołania zaparkowane (INV 3).
-- Najmocniejszy przypadek to `s_endpgm`. Sprzęt kończy całą falę razem z pasami zaparkowanymi,
-  a w modelu te wywołania szłyby dalej.
-- Dlatego `s_endpgm` i powrót z podprogramu gdziekolwiek w instancji per pas, także w
-  selekcji fali w niej, to nazwany błąd.
+- The exits of the active arm (`flow::exits`) may only be a fall-through to the merge. `break`,
+  `continue`, `s_endpgm` and a return from a subroutine that leaves the arm are named errors.
+- Reason: a wave that leaves the arm other than through the merge does not reach the exit of `J`, and
+  the parked invocations wait there (INV 3).
+- The strongest case is `s_endpgm`. The hardware ends the whole wave together with the parked lanes,
+  while in the model those invocations would go on.
+- Therefore `s_endpgm` and a return from a subroutine anywhere in a per-lane instance, also in a wave
+  selection inside it, is a named error.
 
-**R-d: if/else z LLVM to dwa kolejne obszary.**
+**R-d: if/else from LLVM is two consecutive regions.**
 
 - Idiom: `s_and_saveexec_b64 s0, vcc; s_xor_b64 s0, exec, s0; s_cbranch_execz ELSE; then…;
   ELSE: s_or_saveexec_b64 s0, s0; s_xor_b64 exec, exec, s0; s_cbranch_execz END; else…; END:
   s_or_b64 exec, exec, s0`.
-- Ramię „then” to instancja z pustym ramieniem nieaktywnym, bo `execz` skacze na scalenie
-  `ELSE`. Blok `ELSE` stoi za tą instancją: na poziomie 0 jest po prostu dokładny. W instancji
-  otaczającej `J` jest dozwolony przez R-a+R-b:
-  - `s0` z `s_xor_b64 s0, exec, s0`, gdzie `s0` to `D` saveexec, czyli xor dwóch masek
-    `in_visit(J)`, więc `in_visit(J)`;
-  - `s_or_saveexec_b64 s0, s0` ma `in_visit[s0] == J`;
-  - jego `D` (stary EXEC) jest `in_visit(J)`, więc `s_xor_b64 exec, exec, s0` też.
-- Ramię „else” to druga instancja.
-- Koszt: zero odmów z tego powodu. W pomiarze niżej tylko `random_035` i `random_114` mają
-  przywrócenia wewnątrz instancji; oba to ten idiom w ramieniu.
+- The "then" arm is an instance with an empty inactive arm, because `execz` jumps to the merge `ELSE`.
+  The block `ELSE` stands after this instance: at level 0 it is simply exact. In an enclosing instance
+  `J` it is allowed by R-a+R-b:
+  - `s0` from `s_xor_b64 s0, exec, s0`, where `s0` is `D` of the saveexec, that is the xor of two masks
+    `in_visit(J)`, so `in_visit(J)`;
+  - `s_or_saveexec_b64 s0, s0` has `in_visit[s0] == J`;
+  - its `D` (the old EXEC) is `in_visit(J)`, so `s_xor_b64 exec, exec, s0` too.
+- The "else" arm is a second instance.
+- Cost: zero refusals for this reason. In the measurement below, only `random_035` and `random_114` have
+  restorations inside an instance; both are this idiom in an arm.
 
-**R-e: pętle per pas.**
+**R-e: per-lane loops.**
 
-- Pętla jest instancją per pas, gdy jej blok continue kończy się testem EXEC albo gdy na
-  najwyższym poziomie ciała ma test wyjścia (R-c).
-- Blok continue z testem EXEC musi wysyłać pasy z bitem 0 do scalenia pętli (`inactive_leaves`;
-  inaczej nazwany błąd, jak B4).
-- Inne testy EXEC w pętli to zwykłe instancje ramienia (R-c, R-h).
-- Wywołania z bitem 0 przy teście wyjścia albo bloku continue parkują za pętlą.
-- Fakty `in_visit` z bieżącej pętli giną:
-  - w nagłówku (to fakty z poprzedniego obrotu). Mechanizmem jest złączenie z wejściem: nagłówek
-    zakłada `entry.join(hint)`, a stan wejścia nie ma faktu instancji, która powstaje później
-    (świeży znacznik). Sprawdza to `debug_assert` w `Emitter::lp`, a test pokazuje przypadek g03
-    (review v2, F3);
-  - za testem wyjścia, bo część `X_L` właśnie wyszła, a maska zapisana wcześniej w tym obrocie
-    mogłaby ją przywrócić.
-- Ponowne poszerzenie EXEC w ciele odpada z R-a+R-b. Osobny warunek „EXEC na krawędzi wstecznej ⊆
-  EXEC na wejściu” wynika z INV 2 i nie jest potrzebny.
+- A loop is a per-lane instance when its continue block ends with an EXEC test, or when at the top level
+  of its body it has an exit test (R-c).
+- A continue block with an EXEC test must send lanes with bit 0 to the merge of the loop
+  (`inactive_leaves`; otherwise a named error, like B4).
+- Other EXEC tests in the loop are ordinary arm instances (R-c, R-h).
+- Invocations with bit 0 at the exit test or the continue block park after the loop.
+- The `in_visit` facts from the current loop are lost:
+  - at the header (these are facts from the previous turn). The mechanism is the join with the entry:
+    the header assumes `entry.join(hint)`, and the state at the entry has no fact of an instance that
+    arises later (a fresh marker). A `debug_assert` in `Emitter::lp` checks it, and test g03 shows the
+    case (review v2, F3);
+  - after the exit test, because part of `X_L` has just left, and a mask written earlier in this turn
+    could restore it.
+- Re-widening EXEC in the body is excluded by R-a+R-b. A separate condition "EXEC on the back edge ⊆
+  EXEC at the entry" follows from INV 2 and is not needed.
 
-**R-f: wartości skalarne obszaru.** Bez zmian: zapis w instancji ma jej znacznik; poza wizytą,
-która zapisała, wartość jest obca. Dwa rozluźnienia, każde z dowodem niżej:
+**R-f: scalar values of a region.** Unchanged: a write in an instance carries its marker; outside the
+visit that wrote it, the value is foreign. Two relaxations, each with a proof below:
 
-- **R-f1:** selekcja na wartości rozbieżnej, ale z aktywnej instancji (`Way::Path`), albo na EXEC
-  wspólnym dla fali (`Spread::Wave`) ze znacznikiem aktywnej instancji, jest decyzją fali. EXEC
-  `Lane` zostaje testem per pas (`flow::cond`). Nie tworzy nowych instancji ramion. Usuwa to
-  nadmierne odmowy z S6 (pytanie O-4).
-- **R-f2:** EXEC na wyjściu instancji (w każdym stanie wyjścia, przed złączeniem) traci znacznik
-  tej instancji i dostaje `Spread::Lane`: bit pasa jest dokładny u wszystkich, wartość 64-bitowa
-  nie. Odczyt całej wartości jest wtedy nazwanym błędem W2. Przywrócenie rozpoznane przez
-  `Flow::within` (`EXEC ⊆ s`) daje dalej `exec = s` jako wartość fali.
+- **R-f1:** a selection on a divergent value, but from an active instance (`Way::Path`), or on EXEC
+  shared by the wave (`Spread::Wave`) with the marker of an active instance, is a wave decision. EXEC
+  `Lane` stays a per-lane test (`flow::cond`). It creates no new instances for arms. This removes the
+  over-refusals from S6 (question O-4).
+- **R-f2:** EXEC at the exit of an instance (in every exit state, before the join) loses the marker of
+  this instance and gets `Spread::Lane`: the bit of the lane is exact for everyone, the 64-bit value is
+  not. Reading the whole value is then a named error W2. A restoration recognized by `Flow::within`
+  (`EXEC ⊆ s`) gives, further on, `exec = s` as the wave value.
 
-**R-g: co usuwam.** Lista w „Fakty i mechanizmy” niżej.
+**R-g: what I remove.** The list is in "Facts and mechanisms" below.
 
-### Szkic dowodu INV
+### Sketch of the INV proof
 
-Indukcja po tłumaczeniu drzewa regionów, w kolejności wykonania jednej wizyty.
+Induction over the translation of the region tree, in the order of execution of one visit.
 
-1. **Poziom 0.** Każda instrukcja wykonuje się we wszystkich wywołaniach w kroku ze sprzętem.
-   Wartości skalarne są wspólne i dokładne, maski są dokładne na bicie pasa, VALU jest maskowane
-   bitem pasa (8b). Instancji nie ma, INV nie dotyczy.
-2. **Wejście w ramię aktywne `A` testu EXEC** (EXEC `Lane` albo rozbieżny obcy).
-   - Wywołanie bierze ramię aktywne, gdy jego bit EXEC jest 1. Ten bit jest dokładny (INV 4 albo
-     poziom 0).
-   - Stąd `X_A = EXEC_hw` przy teście (INV 1, 2). Sprzęt wchodzi w to ramię, gdy `EXEC_hw ≠ 0`.
-     Gdy `EXEC_hw = 0`, `X_A` jest puste i nikt nie wykonuje ramienia, a sprzęt idzie ramieniem
-     nieaktywnym.
-   - Wywołania z bitem 0 idą ramieniem nieaktywnym, które jest puste (R-c), więc parkują na
-     scaleniu, niczego nie wykonawszy.
-   - Ich pasa nie ma w `EXEC_hw` przy teście. Każdy zapis EXEC w `A` daje podzbiór `X_A` (R-a+R-b,
-     indukcja po `in_visit`), więc nie ma go też do końca wizyty (INV 3).
-3. **Instrukcja w `J`.**
-   - SALU: argumenty są nieobce, więc są wartościami sprzętu (INV 4). Każde wywołanie z `X_J`
-     liczy to, co sprzęt, a zapis dostaje znacznik `J`.
-   - VALU: każde wywołanie z `X_J` wykonuje ją pod własnym, dokładnym bitem EXEC, czyli jak sprzęt
-     dla jego pasa. Pasy zaparkowane są poza `EXEC_hw`, więc sprzęt ich nie zmienia.
-   - Zapis EXEC: R-a+R-b utrzymuje INV 2.
-   - Eksport i komunikat działają tylko pod bitem pasa; komunikat w obszarze jest już odrzucany
-     (R3).
-4. **Selekcja fali albo `Path` w `J`.** Warunek jest nieobcy, więc u każdego wywołania z `X_J`
-   równy wartości sprzętu. Wszystkie idą ramieniem sprzętu i `X_J` się nie zmienia (R-f1).
-   - Dla `Path` to jest dowód R-f1. Wartość ze znacznikiem aktywnej instancji `K ⊇ J` policzyły
-     wszystkie wywołania `X_K ⊇ X_J` z wartości sprzętu.
-   - To samo dotyczy EXEC wspólnego dla fali (`Spread::Wave`) ze znacznikiem aktywnej instancji:
-     jego 64-bitowa wartość jest w `X_J` wartością sprzętu, więc test `EXEC == 0` jest dokładny.
-     EXEC `Lane` ma dokładny tylko bit pasa, więc test na nim jest per pas (krok 2).
-5. **Wyjście z `A` (scalenie).**
-   - Ramię aktywne kończy się spadkiem na scalenie (R-h), więc sprzęt tam dochodzi. Zaparkowane
-     wywołania wznawiają się w tej samej wizycie instancji otaczającej.
-   - Ich VGPR są wartościami sprzętu (INV 3: sprzęt ich nie ruszał). Bit EXEC: u nich 0, w sprzęcie
-     też 0 (INV 3), więc R-f2 jest dokładne.
-   - Skalary zapisane w `A` mają u nich wartość sprzed `A`. Mają też znacznik `A`, który po
-     wyjściu jest obcy, więc odczyt poza SALU to nazwany błąd, a SALU niesie obcość dalej (R-f).
-   - Wszystkie fakty, które nie są znacznikami, łączą się na scaleniu jak dotąd (`Flow::join`).
-   - Zbiór wykonujących wraca do `X` instancji otaczającej (INV 1 tam).
-6. **Pętla per pas `L`.**
-   - Obrót `k+1` biorą wywołania, które przeszły krawędź wsteczną.
-   - Blok continue z testem EXEC: wywołanie wraca, gdy jego bit to 1, a wtedy `EXEC_hw ≠ 0` i
-     sprzęt też wraca. Wywołanie z bitem 0 idzie do scalenia pętli (`inactive_leaves`) i parkuje.
-   - Krawędź wsteczna fali (warunek nieobcy): wszystkie wywołania z `X_L` robią to, co sprzęt.
-   - Test wyjścia: wywołania z bitem 0 robią `Break` i parkują za pętlą. Fakty `in_visit(L)` giną,
-     więc żaden późniejszy zapis EXEC w tym obrocie nie przywróci ich pasów. W następnych obrotach
-     `X_L` już ich nie ma.
-   - INV 2 obejmuje więc całe `L` aż do wyjścia. Na wyjściu fala ma `EXEC_hw = 0` (test bloku
-     continue albo test wyjścia) albo wychodzi decyzją fali, a zaparkowani są tam od dawna (krok 5,
-     z R-f2 dla EXEC).
-   - Znacznik pętli może przechodzić przez krawędź wsteczną bez warunku `!continues_early`. Wartość
-     zapisaną w obrocie `k` zapisały wszystkie wywołania `X_L(k)`, a `X_L(k+1) ⊆ X_L(k)`. Pominąć
-     zapis mogą tylko wszystkie naraz: zapis w ramieniu fali (krok 4) albo za testem wyjścia (wtedy
-     tych wywołań już nie ma w `L`).
-7. **Zakończenie.**
-   - Ciąg punktów wykonanych przez wywołanie to ciąg punktów sprzętu z wyciętymi odcinkami
-     parkowania (kroki 2–6). Program, który kończy się w sprzęcie, kończy się więc w każdym
-     wywołaniu.
-   - Wywołanie nie kończy się wcześniej niż sprzęt, bo `s_endpgm` w instancji jest odrzucany
-     (R-h). Na poziomie 0 kończą wszystkie razem.
+1. **Level 0.** Every instruction executes in all invocations, in a step with the hardware. Scalar
+   values are shared and exact, masks are exact on the lane bit, VALU is masked by the lane bit (8b).
+   There are no instances, so INV does not apply.
+2. **Entry into the active arm `A` of an EXEC test** (EXEC `Lane`, or a divergent foreign value).
+   - An invocation takes the active arm when its EXEC bit is 1. This bit is exact (INV 4, or level 0).
+   - Hence `X_A = EXEC_hw` at the test (INV 1, 2). The hardware enters this arm when `EXEC_hw ≠ 0`. When
+     `EXEC_hw = 0`, `X_A` is empty and nobody executes the arm; the hardware goes through the inactive arm.
+   - Invocations with bit 0 go through the inactive arm, which is empty (R-c), so they park at the merge,
+     having executed nothing.
+   - Their lane is not in `EXEC_hw` at the test. Every EXEC write in `A` gives a subset of `X_A` (R-a+R-b,
+     induction on `in_visit`), so it is also not there until the end of the visit (INV 3).
+3. **Instruction in `J`.**
+   - SALU: the arguments are not foreign, so they are hardware values (INV 4). Every invocation of `X_J`
+     computes what the hardware does, and the write gets the marker `J`.
+   - VALU: every invocation of `X_J` executes it under its own exact EXEC bit, that is, as the hardware
+     does for its lane. Parked lanes are outside `EXEC_hw`, so the hardware does not change them.
+   - EXEC write: R-a+R-b keeps INV 2.
+   - An export and a message work only under the lane bit; a message in a region is already rejected (R3).
+4. **Wave selection or `Path` in `J`.** The condition is not foreign, so for every invocation of `X_J` it
+   equals the hardware value. All go through the hardware arm, and `X_J` does not change (R-f1).
+   - For `Path` this is the proof of R-f1. The value with the marker of the active instance `K ⊇ J` was
+     computed by all invocations `X_K ⊇ X_J` from the hardware values.
+   - The same holds for EXEC shared by the wave (`Spread::Wave`) with the marker of an active instance:
+     its 64-bit value is, in `X_J`, the hardware value, so the test `EXEC == 0` is exact. EXEC `Lane` has
+     only the exact lane bit, so a test on it is per lane (step 2).
+5. **Exit from `A` (merge).**
+   - The active arm ends with a fall-through to the merge (R-h), so the hardware gets there. Parked
+     invocations resume in the same visit of the enclosing instance.
+   - Their VGPRs are hardware values (INV 3: the hardware did not touch them). Their EXEC bit is 0, and
+     also 0 in the hardware (INV 3), so R-f2 is exact.
+   - Scalars written in `A` have, for them, the value from before `A`. They also have the marker `A`, which
+     after the exit is foreign, so reading them outside SALU is a named error, and SALU carries the
+     foreignness further (R-f).
+   - All facts that are not markers join at the merge as before (`Flow::join`).
+   - The set of executing invocations returns to `X` of the enclosing instance (INV 1 there).
+6. **Per-lane loop `L`.**
+   - Turn `k+1` is taken by the invocations that passed the back edge.
+   - Continue block with an EXEC test: an invocation returns when its bit is 1, and then `EXEC_hw ≠ 0`
+     and the hardware returns too. An invocation with bit 0 goes to the merge of the loop
+     (`inactive_leaves`) and parks.
+   - The back edge of the wave (non-foreign condition): all invocations of `X_L` do what the hardware does.
+   - Exit test: invocations with bit 0 do `Break` and park after the loop. The facts `in_visit(L)` are
+     lost, so no later EXEC write in this turn restores their lanes. In the next turns, `X_L` no longer
+     has them.
+   - INV 2 therefore covers the whole `L` up to the exit. At the exit the wave has `EXEC_hw = 0` (the
+     continue block's test or the exit test), or it leaves by a wave decision, and the parked invocations
+     have been there for a long time (step 5, with R-f2 for EXEC).
+   - A marker of the loop may pass the back edge without the condition `!continues_early`. The value
+     written in turn `k` was written by all invocations of `X_L(k)`, and `X_L(k+1) ⊆ X_L(k)`. Only all of
+     them at once could skip the write: a write in an arm of the wave (step 4), or after the exit test
+     (then these invocations are no longer in `L`).
+7. **Termination.**
+   - The sequence of points executed by an invocation is the sequence of hardware points with the parking
+     sections cut out (steps 2–6). A program that ends in the hardware therefore ends in every invocation.
+   - An invocation does not end earlier than the hardware, because `s_endpgm` in an instance is rejected
+     (R-h). At level 0 they all end together.
 
-**Cień VCC (zostaje, dowód z INV).**
+**Shadow VCC (stays, proof from INV).**
 
-- Odpowiedź „U ≠ 0” dla `VCC = EXEC ∧ U` jest dokładna, gdy `EXEC_hw ≠ 0`.
-- Fakt `exec_kept(A)` mówi, że od wejścia w ramię aktywne `A` nie było zapisu EXEC. Z INV 1 daje
-  to `EXEC_hw = X_A` w tym punkcie.
-- Każde wywołanie, które wykonuje `s_and_b64`, należy do `X_A`, więc `EXEC_hw ∋` jego pas i
-  `EXEC_hw ≠ 0`.
-- W zagnieżdżonej selekcji fali albo `Path` zbiór wykonujących się nie zmienia (krok 4), więc
-  fakt nadal działa.
-- `exec_kept` musi być porównywany w `covers` i kasowany każdym zapisem EXEC (jak teraz).
+- The answer "U ≠ 0" for `VCC = EXEC ∧ U` is exact when `EXEC_hw ≠ 0`.
+- The fact `exec_kept(A)` says that since the entry into the active arm `A` there was no EXEC write.
+  From INV 1 this gives `EXEC_hw = X_A` at this point.
+- Every invocation that executes `s_and_b64` belongs to `X_A`, so `EXEC_hw ∋` its lane and `EXEC_hw ≠ 0`.
+- In a nested wave selection or `Path`, the set of executing invocations does not change (step 4), so the
+  fact still holds.
+- `exec_kept` must be compared in `covers` and cleared by every EXEC write (as now).
 
-### Fakty i mechanizmy
+### Facts and mechanisms
 
-| Co | Decyzja |
+| What | Decision |
 |---|---|
-| `Flow::diverged`, `Ctx::frames`, `foreignize`, znaczniki instancji (R-f) | **zostają**; ramiona `Path` i selekcje na EXEC aktywnym bez nowych instancji (R-f1) |
-| `Ctx::scalar_consumer` z instrukcji, `control64`, cień VCC + `exec_and` + `exec_kept`, `Flow::within` i rozpoznane przywrócenie, `consts` czyszczone w nagłówku, `full`, `uniform`/O-3, `mode`, `definite`, `fault_stop`, `MAX_CANDIDATES` | **zostają** |
-| `Flow::in_visit` (R-a+R-b, R-e) | **nowe**; porównywane w `covers`; w nagłówku pętli per pas giną wpisy z jej znacznikiem |
-| Konwersja EXEC na `Lane` na wyjściu instancji (R-f2) | **nowa** |
-| Sprawdzenia R-c, R-h, `s_endpgm`/powrót w instancji, test wyjścia pętli (R-e) | **nowe**, w `Emitter::selection`/`block` |
-| `flow::exits` | **zostaje** w prostej postaci (dla R-h), jedno przejście |
-| `flow::rounds`, `Emitter::kont`, sprawdzenie C3 w `selection` | **usuwane**: R-c (ramię nieaktywne puste albo `Break` testu wyjścia) i R-h wykluczają każdą ścieżkę, na której pas spoza EXEC wraca do pętli bez fali; znika też koszt O(n²) |
-| Sprawdzenie B4 w bloku continue | **zostaje** jako warunek `inactive_leaves` (R-e) |
-| `continues_early` | **usuwane** (krok 6 dowodu) |
-| Wyjątek C6 (bit EXEC dla zapisu wektorowego tylko w instancji, która zapisała EXEC) | **zostaje** jako obrona. Po R-f2 EXEC nie bywa rozbieżny poza instancją, chyba że zapisany na poziomie 0 z obcych argumentów |
-| `Way::Path` jako obszar per pas | **zmienione**: decyzja fali w instancji (R-f1) |
+| `Flow::diverged`, `Ctx::frames`, `foreignize`, the region instance markers (R-f) | **stay**; `Path` arms and selections on an active EXEC without new instances (R-f1) |
+| `Ctx::scalar_consumer` from the instruction, `control64`, the VCC shadow + `exec_and` + `exec_kept`, `Flow::within` and the recognized restoration, `consts` cleared in the header, `full`, `uniform`/O-3, `mode`, `definite`, `fault_stop`, `MAX_CANDIDATES` | **stay** |
+| `Flow::in_visit` (R-a+R-b, R-e) | **new**; compared in `covers`; in the header of a per-lane loop the entries with its marker are lost |
+| Conversion of EXEC to `Lane` at the exit of an instance (R-f2) | **new** |
+| Checks R-c, R-h, `s_endpgm`/return in an instance, the exit test of a loop (R-e) | **new**, in `Emitter::selection`/`block` |
+| `flow::exits` | **stays** in simple form (for R-h), one pass |
+| `flow::rounds`, `Emitter::kont`, the check C3 in `selection` | **removed**: R-c (inactive arm empty, or `Break` of the exit test) and R-h exclude every path on which a lane outside EXEC returns to the loop without the wave; the O(n²) cost also disappears |
+| Check B4 in the continue block | **stays** as the condition `inactive_leaves` (R-e) |
+| `continues_early` | **removed** (step 6 of the proof) |
+| Exception C6 (EXEC bit for a vector write, only in the instance that wrote EXEC) | **stays** as a defence. After R-f2, EXEC is not divergent outside an instance, unless it was written at level 0 from foreign arguments |
+| `Way::Path` as a per-lane region | **changed**: a wave decision in an instance (R-f1) |
 
-### Szacunek pokrycia (MEASURED prototypem strukturalnym)
+### Coverage estimate (MEASURED with a structural prototype)
 
-- Tymczasowy test (`tests/zz_scan.rs`, poza commitem) przechodzi drzewo regionów każdego programu
-  obu korpusów i sprawdza strukturalne części reguł: R-c, R-h, `s_endpgm`/powrót w instancji,
-  zapisy EXEC w instancjach z podziałem na zawężenia i formy wymagające `in_visit`, B4 bloku
-  continue, test wyjścia pętli.
-- Prototyp zakłada, że każdy test EXEC jest per pas. Faktów `in_visit` nie liczy (przywrócenia
-  w instancji tylko liczy), a odmów R-f, W3, O-3 nie zmienia. Wynik zestawiłem z dzisiejszym
-  wynikiem tłumaczenia (`CORPORA_TRACE`).
-- **LLVM:** z 58 dziś przetłumaczonych 2 łamią reguły strukturalne:
-  - `random_084`: ramię nieaktywne zagnieżdżonego testu EXEC to ogon powielony przez
-    strukturyzator;
-  - `random_117`: ramię aktywne idzie do `exp; s_endpgm`.
-- **LLVM, kandydaci do odzyskania:** 4 dziś odrzucane programy są strukturalnie zgodne, a ich
-  odmowy biorą się ze znaczników: `llc_nested_loops`, `random_034`, `random_035`, `random_114`.
-  `random_035` i `random_114` to C6, które R-f2 i R-d powinny odzyskać.
-- **Szacunek LLVM: 56–60 z 159** (dziś 58).
-- **unemups4:** 0 ze 131 łamie reguły (`loop_execz_ps` przechodzi dzięki wyjątkowi testu wyjścia),
-  0 kandydatów. **Szacunek: 131** (bez zmian).
-- Odmowy W3 (34) i O-3 (15) nie ruszam. Strukturalnie zgodnych, ale odrzucanych przez W3 lub O-3
-  jest 14 programów LLVM i 18 unemups4.
-- Najczęstsze naruszenia wśród wszystkich programów (393 z ręcznymi przypadkami, z tego 99
-  łamiących):
-  - ramię aktywne wychodzi (194);
-  - ramię nieaktywne niepuste (164; głównie `continue` w pętlach LLVM, które już dziś są
-    odrzucane przez R-f);
-  - `s_endpgm` w instancji (74);
-  - `s_mov_b64 exec` w instancji (52).
+- A temporary test (`tests/zz_scan.rs`, outside the commit) walks the region tree of every program of
+  both corpora and checks the structural parts of the rules: R-c, R-h, `s_endpgm`/return in an instance,
+  EXEC writes in instances (split into narrowings and forms requiring `in_visit`), B4 of the continue
+  block, and the exit test of the loop.
+- The prototype assumes that every EXEC test is per lane. It does not count `in_visit` facts (it only
+  counts restorations inside an instance), and it does not change the refusals R-f, W3, O-3. I compared
+  the result with today's translation result (`CORPORA_TRACE`).
+- **LLVM:** of the 58 translated today, 2 break the structural rules:
+  - `random_084`: the inactive arm of a nested EXEC test is a tail duplicated by the structurizer;
+  - `random_117`: the active arm goes to `exp; s_endpgm`.
+- **LLVM, candidates for recovery:** 4 programs rejected today are structurally compliant, and their
+  refusals come from markers: `llc_nested_loops`, `random_034`, `random_035`, `random_114`. `random_035`
+  and `random_114` are C6 that R-f2 and R-d should recover.
+- **LLVM estimate: 56–60 of 159** (58 today).
+- **unemups4:** 0 of 131 breaks the rules (`loop_execz_ps` passes thanks to the exception for the exit
+  test), 0 candidates. **Estimate: 131** (unchanged).
+- The refusals W3 (34) and O-3 (15) I do not touch. Structurally compliant but rejected by W3 or O-3 are
+  14 LLVM programs and 18 unemups4.
+- Most frequent violations among all programs (393 with manual cases, of them 99 breaking):
+  - active arm exits (194);
+  - inactive arm non-empty (164; mainly `continue` in LLVM loops, which are already rejected today by R-f);
+  - `s_endpgm` in an instance (74);
+  - `s_mov_b64 exec` in an instance (52).
 
-### Możliwe rozluźnienie (nie proponuję teraz)
+### Possible relaxation (not proposed now)
 
-- Ramię nieaktywne `continue`, gdy ramię aktywne też kończy się tylko `continue`. Obie drogi
-  spotykają się w celu continue, więc to selekcja ze scaleniem w bloku continue.
-- Programy z tym kształtem (`llc_continue`, `llc_loop_break`, `random_047`, `random_105`,
-  `random_130`) i tak czytają w bloku continue maski zapisane w ramieniu (R-f, S6). Zysk byłby
-  zerowy.
+- An inactive arm `continue`, when the active arm also ends only with `continue`. Both paths meet at the
+  continue target, so it is a selection with a merge in the continue block.
+- Programs with this shape (`llc_continue`, `llc_loop_break`, `random_047`, `random_105`, `random_130`)
+  anyway read in the continue block masks written in the arm (R-f, S6). The gain would be zero.
 
-### Wdrożenie i pomiar (runda 4, MEASURED)
+### Implementation and measurement (round 4, MEASURED)
 
-- Kod jest taki jak w opisie wyżej:
+- The code is as described above:
   - `Flow::in_visit`, `Ctx::in_visit`, `Ctx::exec_out` (R-f2);
-  - `salu::exec_write_ok` sprawdzany w `lib.rs::step` przed instrukcją, z błędem po niej, gdy
-    zapisała EXEC;
-  - `Emitter::selection`: R-c, R-h, test wyjścia; `Emitter::loop_body`, `is_exit_test`;
-  - R-h dla `s_endpgm` i powrotu w `Emitter::block`;
-  - `Way::Path` usunięty (R-f1).
-- Usunięte: `rounds`, `kont`, `continues_early`, `divergent_loop`, `LoopCtx::inactive_leaves`
-  (B4 w bloku continue zostaje).
-- **Błąd znaleziony przy wdrożeniu.** Fakt `in_visit` liczony po instrukcji gubił argument, który
-  ta sama instrukcja nadpisywała (`s_xor_b64 s[2:3], exec, s[2:3]`). `random_035` był przez to
-  odrzucany. Teraz fakt liczony jest przed instrukcją, a zapisywany po niej.
-- **Testy punktów dowodu** (`shrink_only_proof_points`), wszystkie nazwane błędy R-a/R-b:
-  - V1: maska ramienia `J` użyta w pętli w `J` (aktualna instancja to najbardziej wewnętrzna);
-  - V2: maska zapisana w ciele pętli przed testem wyjścia, użyta po nim. Ta sama maska użyta
-    przed testem jest dozwolona i zgodna na GPU.
-  - V3: licznik pętli per pas czytany po pętli przez VALU („outside that region”) i przez skok
-    (SCC).
-- **Przypadki adwersarialne:** w1, w1b, w1c, w2 dają R-a/R-b; w3, w4 dają R-c; w5, w5b dają R-c
-  (tylko tłumaczone). m1 i m3 dają „outside that region”, m2 daje W3 (SCC z obszaru złączony z SCC
-  maski z saveexec), m4 (zagnieżdżone przywrócenie) jest zgodny na GPU.
-- **Zmiany wyników dawnych testów:**
-  - R2 (`s_cbranch_execz` po pętli per pas) jest teraz zgodny: EXEC po pętli ma dokładny bit
+  - `salu::exec_write_ok` checked in `lib.rs::step` before the instruction, with an error after it when
+    the instruction wrote EXEC;
+  - `Emitter::selection`: R-c, R-h, the exit test; `Emitter::loop_body`, `is_exit_test`;
+  - R-h for `s_endpgm` and return in `Emitter::block`;
+  - `Way::Path` removed (R-f1).
+- Removed: `rounds`, `kont`, `continues_early`, `divergent_loop`, `LoopCtx::inactive_leaves` (B4 in the
+  continue block stays).
+- **Error found during implementation.** The fact `in_visit` computed after the instruction lost an
+  argument that the same instruction overwrote (`s_xor_b64 s[2:3], exec, s[2:3]`). `random_035` was
+  rejected because of this. Now the fact is computed before the instruction, and written after it.
+- **Tests of the proof points** (`shrink_only_proof_points`), all named errors of R-a/R-b:
+  - V1: a mask of arm `J` used in a loop in `J` (the current instance is the innermost one);
+  - V2: a mask written in the loop body before the exit test, used after it. The same mask used before
+    the test is allowed and agrees on the GPU;
+  - V3: a counter of a per-lane loop read after the loop by VALU ("outside that region") and by a jump (SCC).
+- **Adversarial cases:** w1, w1b, w1c, w2 give R-a/R-b; w3, w4 give R-c; w5, w5b give R-c (only
+  translated). m1 and m3 give "outside that region", m2 gives W3 (SCC from the region joined with the SCC
+  of a mask from saveexec), m4 (a nested restoration) agrees on the GPU.
+- **Changes in the results of the old tests:**
+  - R2 (`s_cbranch_execz` after a per-lane loop) is now agreeing: EXEC after the loop has the exact bit
     (R-f2);
-  - wariant B1 `s_mov_b64 vcc, s[8:9]` w ramieniu jest zgodny (R-f1);
-  - B4 i trzy kształty C3 dają R-c;
-  - C5, C6 i C6 VGPR dają R-a/R-b;
-  - sama reguła C6 ma nowy test (`C6 foreign`: EXEC policzony za obszarem z maski obszaru).
-- **Cień VCC:** zostaje (dowód z INV). Test jednostkowy
-  `flow::tests::shadow_branch_refuses_halves_of_different_instances` buduje stan ręcznie, bo
-  żaden program go nie osiąga. Bez sprawdzenia znaczników test nie przechodzi (MEASURED).
-- **Korpus LLVM 58 → 60:**
-  - stracony `random_084` (R-c, przewidziany);
-  - odzyskane `random_035`, `random_114` (straty C6) i `random_122`;
-  - `random_117` nie wypadł wbrew szacunkowi: jego test EXEC jest decyzją fali (EXEC wspólny dla
-    fali, R-f1), a prototyp brał każdy test EXEC za per pas.
-- **O-4 zamknięte (MEASURED):** `random_004`, `random_012`, `random_118` przechodzą miejsce
-  nadmiernej odmowy (te same słowa) i zatrzymują się dopiero na O-3 (VCC w bloku continue nie
-  jest udowodnioną wartością fali).
-- **Pozostałe odmowy z nowych reguł w LLVM:**
-  - `random_073`: `s_andn2_b64` zapisujący EXEC w obszarze bez dowodu R-a/R-b (słowo 50; formy
-    nie rozbierałem);
-  - `llc_nested_loops`: C6, EXEC z obcej maski.
-- **Zmiana liczb `cfg_shapes` w `7f49048`** (7 857 → 8 124 przetłumaczonych, zgodne 138 → 137, limit
-  kroków 12 → 13; MEASURED przez porównanie numerów uruchomionych programów):
-  - Żaden program nie przeszedł ze zgodnych do limitu kroków; limit zależy tylko od programu i
-    fali w interpreterze.
-  - Zmieniła się próbka: test uruchamia pierwsze 150 przetłumaczonych.
-  - Z próbki wypadły 17, 61 i 205 (teraz odrzucane; 205 był w limicie kroków) oraz 347, 349, 350
-    (wcześniej przetłumaczonych jest więcej).
-  - Weszły 53, 67, 133, 195, 262, 328 (teraz przetłumaczone); 67 i 262 są w limicie kroków.
-  - Razem: limit −1 +2, zgodne −1.
-- **Korpusy, krok z rundy 3:** fale programu biorą się z generatora zasianego nazwą (FNV-1a),
-  więc nie zależą od programów przed nim. Limit kroków jest sprawdzany po nazwie: LLVM
-  `random_106` w MODE 0xC0, unemups4 nic.
+  - variant B1 `s_mov_b64 vcc, s[8:9]` in the arm agrees (R-f1);
+  - B4 and three C3 shapes give R-c;
+  - C5, C6 and C6 VGPR give R-a/R-b;
+  - the rule C6 itself has a new test (`C6 foreign`: EXEC computed beyond the region from the region's mask).
+- **VCC shadow:** stays (proof from INV). The unit test
+  `flow::tests::shadow_branch_refuses_halves_of_different_instances` builds the state by hand, because no
+  program reaches it. Without the marker check the test does not pass (MEASURED).
+- **LLVM corpus 58 → 60:**
+  - lost `random_084` (R-c, predicted);
+  - recovered `random_035`, `random_114` (losses of C6) and `random_122`;
+  - `random_117` did not drop against the estimate: its EXEC test is a wave decision (EXEC shared by the
+    wave, R-f1), while the prototype took every EXEC test as per lane.
+- **O-4 closed (MEASURED):** `random_004`, `random_012`, `random_118` pass the place of the over-refusal
+  (the same words) and stop only at O-3 (VCC in the continue block is not a proven wave value).
+- **Other refusals from the new rules in LLVM:**
+  - `random_073`: `s_andn2_b64` writing EXEC in a region without the proof R-a/R-b (word 50; forms not
+    analysed);
+  - `llc_nested_loops`: C6, EXEC from a foreign mask.
+- **Change of the `cfg_shapes` numbers in `7f49048`** (7 857 → 8 124 translated, agreeing 138 → 137, step
+  limit 12 → 13; MEASURED by comparing the numbers of the programs run):
+  - no program went from agreeing to the step limit; the limit depends only on the program and the wave
+    in the interpreter;
+  - the sample changed: the test runs the first 150 translated ones;
+  - from the sample dropped 17, 61 and 205 (now rejected; 205 was over the step limit) and 347, 349, 350
+    (more were translated before);
+  - added 53, 67, 133, 195, 262, 328 (now translated); 67 and 262 are over the step limit;
+  - total: limit −1 +2, agreeing −1.
+- **Corpora, step from round 3:** the waves of a program come from a generator seeded by the name (FNV-1a),
+  so they do not depend on the programs before it. The step limit is checked by name: LLVM `random_106`
+  in MODE 0xC0, unemups4 nothing.
 
-### Ostatnie review modelu v2 (F1–F6)
+### Last review of model v2 (F1–F6)
 
-Recenzent adwersarialny (harness `/private/tmp/claude-501/rev5`): 16 300 programów fuzz na GPU,
-5 513 przetłumaczonych, 0 rozjazdów; około 70 tys. wrogich strumieni słów, 0 paniki. Recenzent
-kodu wobec dowodu: bez czerwonych uwag.
+The adversarial reviewer (harness `/private/tmp/claude-501/rev5`): 16 300 fuzz programs on the GPU,
+5 513 translated, 0 divergences; about 70 thousand hostile word streams, 0 panics. The code reviewer, on
+the proof: no red comments.
 
-- **F1, nie zrobione dosłownie.** Propozycja: w gałęzi testu wyjścia R-e sprawdzać `exits()`
-  ramienia aktywnego tak jak w R-h.
-  - Pomiar (MEASURED, zmiana cofnięta): odrzuca każdą pętlę z testem wyjścia, bo jej ramię
-    aktywne zawsze kończy się `continue`. unemups4 spada 131 → 129 (`loop_execz_ps`), a testy R2,
-    V2 dozwolony i V3 przestają się tłumaczyć.
-  - Dowód, że `break` i `continue` są tam poprawne: ramię aktywne testu wyjścia nie jest instancją
-    z pasami czekającymi na scaleniu, tylko dalszym ciągiem pętli `L`. `continue` i `break` na
-    wartości nieobcej to decyzje fali dla wszystkich wywołań z `X_L` (krok 4). Pasy, które wyszły,
-    czekają za pętlą, a tam prowadzi każdy `break`.
-  - W kodzie zostaje sprawdzenie samego wyjścia z programu (`exits().end`) jako obrona, bo
-    `Emitter::block` odrzuca je i tak.
-  - Test: `exit_test_arms_back_edge_and_earlier_visits`. Testy wyjścia z `break` na `s8 == 1` i z
-    `continue` na nim tłumaczą się i są zgodne na GPU.
-- **F2:** sprawdzenie B4 bloku continue jest osiągalne. Blok zatrzaskowy, do którego ciało
-  dochodzi dwiema drogami, staje się blokiem continue, a jego `s_cbranch_execz L` wysyła pasy
-  spoza EXEC do nagłówka. Test sprawdza dokładny komunikat (tylko tłumaczenie, nie uruchamiam).
-- **F3:** usunięte dwa `in_visit.retain` bez skutku (w `Ctx::enter` i w nagłówku pętli; znacznik
-  jest świeży). Działa złączenie z wejściem (wyżej, R-e). `debug_assert` w `Emitter::lp` sprawdza,
-  że każdy fakt założenia nagłówka jest faktem wejścia. Test g03: maska zapisana w `J` i użyta w
-  następnej wizycie `J` przez pętlę fali daje nazwany błąd R-a/R-b. `retain` za testem wyjścia ma
-  skutek (V2) i zostaje.
-- **F4:** poprawione sformułowania: R-f1 i krok 4 (EXEC `Wave` ze znacznikiem aktywnej instancji),
-  `X_L` (pasy wychodzące na teście wyjścia), R-e (złączenie z wejściem), R-c (uwaga o pokryciu:
-  c03, c04 i test wyjścia po `continue` fali odrzucane, MEASURED), R-a (fail-closed; źródła faktu
-  `s_mov_b64 d, s` i pierwszy argument `s_and_b64`).
-- **F5:** zmiana liczb `cfg_shapes`: wyżej, „Wdrożenie i pomiar”.
-- **F6:** MoltenVK odrzuca poprawny moduł. `spirv-val` przechodzi, a `vkCreateComputePipelines`
-  zwraca `VK_ERROR_INITIALIZATION_FAILED`.
-  - Słowa: `befe0400 be942100 7e068704 befe0400 87fe6a7e bf810000` (wywołanie bez podprogramu i
-    `v_movrels`), początkowy EXEC `0x0f0f00ffff00fff0`.
-  - Błąd jest jawny, nie cichy; to sprawa sterownika, nie rekompilatora. Nie obchodzę go.
-- **Zakończenie:** program, który w sprzęcie pętli się bez końca, tłumaczy się na moduł, który też
-  pętli się bez końca (przypadek recenzenta e07). To wierne tłumaczenie, więc rekompilator tego nie
-  zmienia. Watchdog dispatchu dostaje wykonawca (bead koordynatora).
+- **F1, not done literally.** The proposal: in the branch of the exit test of R-e, check `exits()` of the
+  active arm as in R-h.
+  - Measurement (MEASURED, change reverted): it rejects every loop with an exit test, because its active
+    arm always ends with `continue`. unemups4 drops 131 → 129 (`loop_execz_ps`), and tests R2, V2 allowed
+    and V3 stop translating.
+  - Proof that `break` and `continue` are correct there: the active arm of the exit test is not an instance
+    with lanes waiting for the merge, but a further part of loop `L`. `continue` and `break` on a
+    non-foreign value are wave decisions for all invocations of `X_L` (step 4). Lanes that left wait after
+    the loop, and every `break` leads there.
+  - The check of the exit of the program itself (`exits().end`) stays in the code as a defence, because
+    `Emitter::block` rejects it anyway.
+  - Test: `exit_test_arms_back_edge_and_earlier_visits`. The exit tests with `break` on `s8 == 1` and with
+    `continue` on it translate and agree on the GPU.
+- **F2:** the B4 check of the continue block is reachable. A latch block, which the body reaches by two
+  paths, becomes the continue block, and its `s_cbranch_execz L` sends lanes outside EXEC to the header.
+  The test checks the exact message (translation only, not run).
+- **F3:** removed two `in_visit.retain` calls without effect (in `Ctx::enter` and in the loop header; the
+  marker is fresh). The join with the entry works (above, R-e). A `debug_assert` in `Emitter::lp` checks
+  that every fact of the header assumption is a fact of the entry. Test g03: a mask written in `J` and used
+  in the next visit of `J` through a wave loop gives a named error R-a/R-b. The `retain` after the exit test
+  has an effect (V2) and stays.
+- **F4:** corrected wording: R-f1 and step 4 (EXEC `Wave` with the marker of an active instance), `X_L`
+  (lanes leaving at the exit test), R-e (the join with the entry), R-c (coverage note: c03, c04 and the exit
+  test after a wave `continue` rejected, MEASURED), R-a (fail-closed; sources of the fact `s_mov_b64 d, s`
+  and the first argument of `s_and_b64`).
+- **F5:** change of the `cfg_shapes` numbers: above, in "Implementation and measurement".
+- **F6:** MoltenVK rejects a valid module. `spirv-val` passes, and `vkCreateComputePipelines` returns
+  `VK_ERROR_INITIALIZATION_FAILED`.
+  - Words: `befe0400 be942100 7e068704 befe0400 87fe6a7e bf810000` (a call without a subroutine, and
+    `v_movrels`), initial EXEC `0x0f0f00ffff00fff0`.
+  - The error is explicit, not silent; it is a matter of the driver, not of the recompiler. I do not work
+    around it.
+- **Termination:** a program that loops forever in the hardware translates to a module that also loops
+  forever (reviewer's case e07). This is a faithful translation, so the recompiler does not change it. The
+  dispatch watchdog goes to the implementer (coordinator's bead).
 
-## Luki (każda to nazwany błąd)
+## Gaps (each is a named error)
 
-- **Skoki W3:** SCC maski per pas przy `s_cbranch_scc*` (LLVM: 16 jako pierwsza odmowa, unemups4 4).
-- **Skoki O-3:** VCC per pas, który nie jest jednolity ani EXEC ∧ (0/−1) w ramieniu z niezmienionym
-  EXEC (LLVM: 9 jako pierwsza odmowa, unemups4 14).
+- **W3 jumps:** per-lane SCC of `s_cbranch_scc*` (LLVM: 16 as the first refusal, unemups4 4).
+- **O-3 jumps:** per-lane VCC that is neither uniform nor EXEC ∧ (0/−1) in an arm with unchanged EXEC
+  (LLVM: 9 as the first refusal, unemups4 14).
 - **Model v2:**
-  - niepuste ramię pasów spoza EXEC (R-c; LLVM 55, w tym ogony powielone);
-  - ramię pasów w EXEC, które wychodzi inaczej niż przez scalenie (R-h; LLVM 17);
-  - `s_endpgm` albo powrót w obszarze per pas (R-h);
-  - zapis EXEC, który może dodać pasy spoza bieżącej wizyty (R-a, R-b; LLVM 1).
-- **Wartość skalarna obszaru per pas** czytana przez VALU, skok, komunikat, maskę pasa, cel
-  wywołania albo adres powrotu poza instancją obszaru, która ją zapisała (R-f).
-- **Instrukcja wektorowa pod EXEC policzonym z obcej maski** (C6; LLVM 1).
-- **Wywołania:** wywołanie w obszarze per pas, wywołanie z podprogramu, powrót z pętli
-  podprogramu, nieznany cel przy więcej niż 4 zarejestrowanych podprogramach.
-- **`s_sendmsg`** w obszarze per pas (czyta EXEC per pas: W2).
-- **Pamięć, obrazy, LDS** (8d–8f).
+  - non-empty arm of lanes outside EXEC (R-c; LLVM 55, including duplicated tails);
+  - arm of lanes in EXEC that exits other than through the merge (R-h; LLVM 17);
+  - `s_endpgm` or a return in a per-lane region (R-h);
+  - an EXEC write that may add lanes outside the current visit (R-a, R-b; LLVM 1).
+- **Scalar value of a per-lane region** read by VALU, a jump, a message, a lane mask, a call target or a
+  return address outside the instance of the region that wrote it (R-f).
+- **Vector instruction under EXEC computed from a foreign mask** (C6; LLVM 1).
+- **Calls:** a call in a per-lane region; a call from a subroutine; a return from a loop of a subroutine;
+  an unknown target with more than 4 registered subroutines.
+- **`s_sendmsg`** in a per-lane region (reads the per-lane EXEC: W2).
+- **Memory, images, LDS** (8d–8f).
 
-## Testy (MEASURED)
+## Tests (MEASURED)
 
-`cargo test`: 39 testów + 1 `#[ignore]` (w tym 1 jednostkowy), około 4 min na M5 Pro (debug,
-`--test-threads 1`), oba tryby NaN. `cargo fmt` i `cargo clippy --all-targets -- -D warnings` uruchomione na końcu.
+`cargo test`: 39 tests + 1 `#[ignore]` (including 1 unit test), about 4 min on M5 Pro (debug,
+`--test-threads 1`), both NaN modes. `cargo fmt` and `cargo clippy --all-targets -- -D warnings` were
+run at the end.
 
-- `tests/flow_props.rs`: 300 losowych programów strukturalnych, 20 000 kształtów CFG, EXEC ∧ U
-  w obszarze, test O-3; dokładne liczby w asercjach.
-- `tests/flow_regress.rs`: regresje review B1–B5, R2, R3 (runda 1), C1–C6 i S3 (runda 2),
-  w1–w5b, m1–m4, V1–V3 (model v2) i F1–F3, g03 (ostatnie review).
-- `tests/calls.rs`: 6 testów wywołania (w tym R6).
-- `tests/errors.rs`: nazwane błędy W3 przy skoku, H-pas po obszarze, `s_sendmsg` w obszarze.
-- `tests/corpora.rs`: LLVM 60/60 (asercja 60 przetłumaczonych; limit kroków po nazwie:
-  `random_106`, MODE 0xC0), unemups4 (`#[ignore]`, asercja 131/201, limit kroków: nic); fale
-  zasiane nazwą programu; odmowy dla późniejszej fali: 0.
-- `tests/differential.rs`: 225, lista odmów według powodu.
-- `tests/salu_props.rs`: `s_swappc_b64` uruchamia się teraz jako wywołanie bez podprogramu (błąd
-  czasu wykonania po obu stronach).
+- `tests/flow_props.rs`: 300 random structured programs, 20 000 CFG shapes, EXEC ∧ U in a region, the
+  O-3 test; exact numbers in the assertions.
+- `tests/flow_regress.rs`: regressions of review B1–B5, R2, R3 (round 1), C1–C6 and S3 (round 2),
+  w1–w5b, m1–m4, V1–V3 (model v2), and F1–F3, g03 (last review).
+- `tests/calls.rs`: 6 call tests (including R6).
+- `tests/errors.rs`: named errors W3 at a jump, H-lane after a region, `s_sendmsg` in a region.
+- `tests/corpora.rs`: LLVM 60/60 (assertion: 60 translated; step limit by name: `random_106`, MODE 0xC0),
+  unemups4 (`#[ignore]`, assertion 131/201, step limit: nothing); waves seeded by the program name;
+  refusals for a later wave: 0.
+- `tests/differential.rs`: 225, list of refusals by reason.
+- `tests/salu_props.rs`: `s_swappc_b64` now runs as a call without a subroutine (a runtime error on both
+  sides).
 
-## Pytania do konsoli (dopisane do F1, `op-5ry.40`)
+## Questions for the console (added to F1, `op-5ry.40`)
 
-1. `s_cbranch_vccz/vccnz` przy VCC = EXEC ∧ U, gdy żaden pas nie jest w EXEC. Po C4 cień działa
-   tylko tam, gdzie EXEC ≠ 0, więc pytanie P9 dotyczy już tylko samej H-pas.
-2. H-pas na prawdziwych shaderach gier: wartości SGPR zapisane w regionach rozbieżnych. Od
-   modelu v2 H-pas nie jest już założeniem tłumaczenia (INV ma dowód); pytanie zostaje jako
-   sprawdzenie dowodu na sprzęcie.
+1. `s_cbranch_vccz/vccnz` with VCC = EXEC ∧ U when no lane is in EXEC. After C4 the shadow works only where
+   EXEC ≠ 0, so question P9 now concerns only H-lane itself.
+2. H-lane on real game shaders: SGPR values written in divergent regions. Since model v2, H-lane is no
+   longer an assumption of the translation (INV has a proof); the question stays as a check of the proof on
+   the hardware.
 
-## Otwarte pytania
+## Open questions
 
-1. **O-1: W3 per pas?** Reguła H-pas dla SCC maski (jak dla EXEC) daje LLVM 115/159 zamiast 96
-   (MEASURED). Dziś nazwany błąd, zgodnie z decyzją koordynatora.
-2. **O-4: ramiona `Path` we wspólnej instancji?** Zamknięte: R-f1 z dowodem (INV 4); trzy
-   programy z S6 przechodzą nadmierną odmowę (MEASURED, „Wdrożenie i pomiar”).
-3. **O-2: koszt powtórnej translacji pętli.** Najwyżej 8 prób. Zmierzone na korpusach i programach
-   losowych: zawsze wystarczyły (żaden program nie wyczerpał limitu), czasu nie mierzyłem osobno.
+1. **O-1: W3 per lane?** The H-lane rule for the mask SCC (as for EXEC) gives LLVM 115/159 instead of 96
+   (MEASURED). Today a named error, per the coordinator's decision.
+2. **O-4: `Path` arms in a shared instance?** Closed: R-f1 with proof (INV 4); three programs from S6 pass
+   the over-refusal (MEASURED, "Implementation and measurement").
+3. **O-2: cost of re-translating loops.** At most 8 attempts. Measured on corpora and random programs: they
+   always sufficed (no program exhausted the limit); time not measured separately.

@@ -216,7 +216,7 @@ fn soffset_outside_the_allocation_with_no_lane() {
     );
 }
 
-// Review round 2 of port 8d (research note, "Review koordynatora, runda 2").
+// Review round 2 of port 8d (research note, "Coordinator review, round 2").
 
 /// I1: `v_interp_mov_f32 v1, <selector 98>, attr3.y` (words c8060d62) with 8 VGPRs and the
 /// VGPR file cut to them: the selector is refused before any lane, and VSRC is never read

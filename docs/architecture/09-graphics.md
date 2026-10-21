@@ -1,0 +1,294 @@
+# 09 — Graphics
+
+## Goal
+
+The original libSceGnmDriver (later AGC) runs unchanged. The kernel passes its submits through one
+protocol to one process, the GPU runtime (`opgpu`), which translates PM4 and GCN shaders to Vulkan.
+In QEMU the protocol goes through virtio and vhost-user; on bare metal it goes through a local
+channel. The runtime is the same in both modes; only the transport and the GPU underneath change.
+
+```
+Orbis process: libSceGnmDriver builds PM4 (DCB) and GCN shaders in direct memory
+   │ ioctl submitu / flipu
+   ▼
+sys/compat/orbis/gc: validation, queues, export of VA → page mappings, fence interrupts
+   │ GPU device protocol (one specification)
+   ├── QEMU (M5): virtqueue + vhost-user, shared memory of guest and host
+   └── bare metal (M8): local channel in the system
+   ▼
+opgpu: PM4 decoder, shadow registers, GCN → SPIR-V, detiling, resource model, fence, flip
+   ▼
+Vulkan: MoltenVK on Mac · Linux without a display in CI · RADV + drm-kmod amdgpu on bare metal
+```
+
+## Decisions
+
+- **GNM before AGC.** M5 is GNM for Orbis processes (it requires only M3). AGC and the PS5 GUI are M7.
+- **The kernel does not interpret PM4 content** (S01, `op-5ry.5`). A submit is an ioctl on `/dev/gc`
+  with a list of 16-byte `INDIRECT_BUFFER` packets (0x3F, DCB) and `INDIRECT_BUFFER_CONST` packets
+  (0x33, CCB), built by libSceGnmDriver. The `gc` driver decodes only these packets: the header, a
+  40-bit address aligned to 4 B, a size of 1..2^20−1 words; it **masks** undefined bits (libSceGnmDriver
+  leaves stack garbage in them) and checks whether the range lies within the process mappings readable
+  by the GPU. It never reads the DCB content: the EOP, the flip label and the flip packets are written by
+  userspace. Decoding happens in `opgpu`.
+- **One protocol, independent of the transport.** Version 1 is in `graphics/protocol/SPEC.md`, and it is
+  the source of the message layout (S11, S01, hardening `op-bmr.25`). Kernel → runtime: `MAP`/`UNMAP`/
+  `ATTR`/`DIRTY` (the MAP attribute also marks the label area of `/dev/dce` and the doorbell page),
+  `SUBMIT` with an ordered list of CCB/DCB packets and a u64 `flip_token`, `FLIP` with `flip_mode` and
+  index −1 (blank), `QUEUE_MAP` 0x32 and `QUEUE_UNMAP` 0x34 (0x33 reserved for the doorbell). Runtime →
+  kernel: `LABEL` with `int_sel`, `SUBMIT_COMPLETE` 0x51, `ERROR` with codes 1–6. The header carries
+  version 1. `HELLO` and the GPU exception event for a dead transport come in M5. The same definition
+  serves virtio, the local channel and the F4 dump format (a dump is the same messages plus page images,
+  expected responses and reference images).
+- **The runtime reads process memory only through the `MAP` table** (process VA → offset in the shared
+  region). It never assumes that the process VA is its own VA: on macOS arm64 the whole range below 4 GiB
+  is reserved, and Sony executables load at 0x400000; host libraries land at random addresses that
+  collide with the guest ranges (S11, measurement).
+- **GNM differs from Mesa on the graphics queue:** it uses `ACQUIRE_MEM` where the GFX7 path in Mesa uses
+  `SURFACE_SYNC`, and Celeste copies through `DMA_DATA` to `CP_DMA_READ_TAGS` without incrementing the
+  address (probably a prefetch; to be explained when porting the executor).
+- **Fences are written faithfully.** The runtime writes the EOP/EOS label to process memory when the GPU
+  work completes, and it sends `LABEL`. There are no per-game policies and no label suppression.
+- **GPU runtime from unemups4.** The PM4 decoder and shadow registers (`crates/gnm`), tiling
+  (`core/tiling.rs`), the GCN interpreter and the GCN → SPIR-V recompiler (`crates/gcn`), the Vulkan
+  backend (`crates/gpu`, `ash`). The code is **ported** to `graphics/` under BSD, piece by piece, and each
+  piece goes through review before it merges, because unemups4 was written with an older model (ADR-007,
+  ADR-008, accepted 2026-10-17). The refactor from S11 happens during the porting, not in the unemups4
+  repo. The entry point changes from HLE `sceGnmSubmit*` to protocol messages. S11 (`op-5ry.15`) showed
+  that the GPU crates depend on the emulator only through about 8 global touch points in `ps4-core`, and
+  the `Vec<BackendCmd>` boundary between the decoder and Vulkan already exists. About 70 thousand lines of
+  runtime code (plus ~50 thousand lines of tests) will come in; the condition is a refactor in unemups4 of
+  the order of 2–3 thousand lines: address translation instead of identity, a narrow memory trait,
+  faithful labels (removing `fence_policy` and the game rescue paths), rendering without a window,
+  splitting `ps4-core`, and the macOS build fix. The side channel of embedded HLE shaders has no place in
+  the protocol.
+- **One renderer: Vulkan.** On Mac through MoltenVK. Native Metal only if measurements show that MoltenVK
+  is the bottleneck.
+- **The Mac is the M5 host.** GNM needs only an Orbis process, so TCG is enough for functional tests, and
+  the image goes to a window. The headless variant (rendering to a file and image comparison) was
+  planned for KVM on the Legion; with the BC-250 as the test machine its GPU role is open (S08b
+  `op-5ry.23`).
+- **Native does not mean without translation.** On bare metal the CPU runs natively, but PS4 is gfx7
+  (Liverpool), and current AMD cards are RDNA. Passthrough with a matching GPU generation (a gfx7 card for
+  GNM, RDNA2 for AGC) is an option after M8, outside the plan.
+
+## Submit path
+
+1. libSceGnm (the game library) writes PM4 and GCN shaders to direct memory; the CPU and GPU see the same
+   addresses. libSceGnmDriver builds IB packets from the buffers and patches the flip place.
+2. The submit goes through ioctl. mesa-ps4 calls `sceGnmSubmitCommandBuffers` without CCB; it flattens
+   `IT_INDIRECT_BUFFER` chains, because gfx7 has no IB3.
+3. The kernel exports mappings of GPU-visible pages with attributes (garlic/onion, WB/WC).
+4. `opgpu` walks the PM4, maintains the Liverpool registers, and on draw builds the Vulkan pipeline,
+   translates shaders from the cache by hash, turns T#/V# descriptors into resources, and performs
+   detiling.
+5. `EVENT_WRITE_EOP` becomes a Vulkan fence. After the signal, `opgpu` writes the label to process memory
+   and sends "fence completed"; the kernel triggers the process's kqueue event (chapter 06).
+6. Flip combined with submit (S01): libSceGnmDriver finds a `prepareFlip` reservation in the DCB (NOP
+   0xC03E1000 with magic 0x68750777–81, 64 words before the end; it is present in 600/600 Celeste dumps).
+   `sceVideoOutSubmitEopFlip` reports the flip to `/dev/dce` and returns a token; the first 5 words of the
+   reservation become `WRITE_DATA` 1 to the flip label in the shared area of `/dev/dce`, and the submit
+   goes with the token. The flip label lives in the memory of `/dev/dce`, so that area must be in the
+   `MAP` table. `opgpu` presents the image: a window, a file, or KMS.
+7. **Compute bypasses the kernel:** `sceGnmMapComputeQueue` registers the queue with an ioctl, and
+   `sceGnmDingDong` writes the write pointer directly to the 16 KiB doorbell page mapped from `/dev/gc`,
+   with no syscall. The doorbell page must be shared with the runtime; how the runtime notices the write
+   (polling or write protection of the page) is decided by the experiment with the compute queue.
+
+## Transport: facts from S09
+
+- vhost-user on macOS works: the backend maps the regions from `SET_MEM_TABLE` through `mmap(MAP_SHARED)`,
+  reads all guest memory at 11.8–13.6 GB/s, and a 512 B request through the queue takes at most 72 µs in
+  TCG (with the guest syscall and GEOM; an empty message was not measured).
+- The backend must cope with two things QEMU does during operation: a repeated `SET_MEM_TABLE` without
+  `GET_VRING_BASE` (stop the queues, remap, resume) and replacement of the `call` descriptor of a running
+  queue (masking, MSI-X).
+- The test device has BAR 4 with shared memory; it is a candidate for the GPU heap channel (unverified).
+- An empty message through the opgpu queue (PING/PONG from `SPEC.md`) in TCG on the Mac: median 45 µs, p99
+  81 µs with the interrupt; 3–4 µs when the guest actively waits on the used queue. About 40 µs is the
+  delivery of the interrupt; `EVENT_IDX` alone does not help with one request in flight. A backend that
+  polls the queue (one host core per queue) often answers before the guest sleeps (opgpu-ping).
+- A driver using `EVENT_IDX` must re-arm the interrupts (`virtqueue_enable_intr`) before each sleep,
+  otherwise the backend stops sending them.
+- **The message channel = a virtio queue + direct reads of guest memory through the `MAP` table.** BAR 4 of
+  the test device works on macOS (guest pages are written at ~2 GB/s, like ordinary memory), but it needs
+  two workarounds for QEMU bugs and a file on the host, and the bottleneck in TCG is the guest's writes,
+  not the backend's reads (13–19 GB/s cold, ~70 GB/s warm). BAR stays an option for later
+  (opgpu-vhost-robust).
+- **At-least-once delivery, deduplication in the protocol contract.** Without `INFLIGHT_SHMFD` (vhost-user-base
+  does not use it), QEMU rolls `last_avail` back to `used` after a queue stop failure, so requests may come
+  back. Each request has a `seq`, and the runtime remembers the replies to the last 64: an older `seq` gets
+  a `STALE` reply, and a `seq` more than 64 ahead is `BAD_MESSAGE` with no change of state. The kernel
+  starts `seq` at 1 at each device initialization, and the runtime clears the window when the ring starts
+  from index 0. The runtime treats the guest as hostile: every address, length and descriptor is checked
+  (`docs/research/harden-opgpu.md`).
+- **No backend restart on macOS.** QEMU does not notice the death of a vhost-user backend, and a device
+  reset in the guest after its death ends QEMU with an assertion. `opgpu(4)` has a time limit per request
+  and 8 slots; when all of them hang, it reports "transport dead" (`ENXIO`) and **does not reset the
+  device**. The kernel reports the error to GPU processes through equeue. Recovery in the development
+  environment = a VM restart. We do not add an intermediate process in front of the GPU runtime (ADR-010);
+  we come back to this if Linux/KVM behaves the same way and a runtime restart becomes necessary. On bare
+  metal the transport is local and the problem disappears.
+
+## Shaders: interpreter and recompiler
+
+- **The interpreter does not use structure recovery.** It executes `cfg::Program` with a program counter and
+  whole-wave conditions, as the hardware does. The region tree (`structurize`) and the EXEC lowering per
+  call belong only to the GCN → SPIR-V recompiler. Thanks to this, the differential test interpreter /
+  recompiler also catches structurization errors (port 6: the unemups4 interpreter walked the region tree
+  and counted VCCZ as VCC & EXEC, which contradicts the ISA guide).
+- **Calls stay a `Call` terminator:** the interpreter runs a separate called program, and the recompiler
+  either pastes it in or emits a SPIR-V function.
+- **Recompiler: one SPIR-V call per wave line, whole-wave operations as a named error (port 8,
+  `docs/research/port-gcn-spirv-design.md`).** GCN counts in waves of 64 lines, and the M5 host GPU (Apple
+  M5 Pro, MoltenVK 1.4.2) has subgroups of 32 and **64 cannot be forced** (MEASURED):
+  `requiredSubgroupSize = 64` is accepted and silently ignored, and the vertex stage has no subgroups at
+  all. Therefore:
+  - EXEC and VCC are per-line predicates; whole-wave branches are lowered through the region tree;
+  - operations that read the wave mask as a value or move data between lines (`v_readlane`, a ballot to an
+    SGPR pair, permutations) are a named error. There are almost none in the corpora: unemups4 has only
+    `s_wqm_b64` in 3 pixel shaders (lowered exactly through helper invocations), LLVM has 0;
+  - quad operations map to SPIR-V quad operations (they work in all stages);
+  - emulation of 64 lines (two subgroups of 32 + workgroup memory, ×2.6 cost in measurement) is added only
+    in compute, and only when a game shader needs it;
+  - we never rely on `requiredSubgroupSize = 64`.
+  Pieces of port 8a–8f, each one reviewed separately, with the oracle `spirv-val` and a differential test
+  against the interpreter through a small compute runner in `ash` without a window.
+- **The host float arithmetic differs from GCN (port 8a, S21 (`op-5ry.53`), `docs/research/s21-metal-float.md`;
+  MEASURED on M5 Pro / MoltenVK 1.4.2).** The host f32 always flushes denormals on input and output,
+  canonicalizes NaN, computes in RTE and gives `0 * −1 = +0`, although it declares the sign-of-zero
+  behaviour. Float-control and fast-math settings change nothing. f16 keeps denormals. **f64 is absent**
+  (`shaderFloat64 = false`). VALU policy (8b):
+  - game MODEs from the corpora (FLOAT_MODE 0xC0, DX10_CLAMP = 1, IEEE = 0, that is every write in the dumps
+    except 64 CS writes in LN) compute natively, with the sign-of-zero fix (×1.07 cost);
+  - modes in which GCN keeps f32 denormals go through a guard and integer-based soft float (bit-exact with
+    the CPU; ×1.86 on ordinary data, ×10.6 on data full of denormals);
+  - RTZ, IEEE = 1 and f64 operations are a named error; soft f64 on `Int64` is possible later;
+  - NaN bits (owner decision 2026-10-18): kept by default as on GCN, through a fix in the shader (×1.27); one
+    global runtime switch selects a named deviation (NaN with host bits) for performance measurements. The
+    switch is not a per-game setting (S11 rule), and each test report states which mode it ran in.
+  Never silently accept the host behaviour.
+- **The shader compilation ladder (S21).** The Metal compiler (the Apple AGX backend, not MoltenVK) crashes
+  above ~135 simultaneously live 32-bit values in 5.7–9.4% of modules, deterministically but not
+  monotonically. Real shaders need up to 216 (LN: 128 VGPR + 88 SGPR). The failure shows up as
+  `VK_ERROR_INITIALIZATION_FAILED`. The executor builds the shader natively; when the pipeline does not
+  create, it builds it once more with the registers in an array with a dynamic index (saves 128/128 cases,
+  cost ×3.3–6.0); when that also fails, a named error. The interpreter (~3,500× slower) serves only
+  diagnostics. The workaround relies on the compiler's behaviour, not on the specification, so a regression
+  test checks it on each MoltenVK and macOS version.
+- **Buffers by address, as in hardware (owner decision 2026-10-18, O-1 from the port 8 project).** The
+  shader reads V# fields at run time and computes the address, stride, swizzle and range check itself, as
+  the interpreter and the hardware do. The host layer translates guest VA to memory through the `MAP` table
+  and `bufferDeviceAddress`. There is no tracking of V# origin and no V# fields in push constants. Static
+  origin remains only for T# and S#, because sampling requires a real `VkImage` and sampler. The host ABI is
+  one and narrow, and it belongs to the executor (port 9).
+- **Per-lane control: the "narrowing only" model (port 8c, owner decision 2026-10-18,
+  `docs/research/port-gcn-spirv-8c.md`, "Per-lane model v2").** A call bypasses the EXEC test arm with its
+  own EXEC bit. This agrees with the hardware only if EXEC does not give lines to it during the bypass and
+  if the call does not execute code that the hardware did not execute. The first model (v1, tracking the
+  effects) broke in every review round (including 6 wrong results on GPU and programs hanging the GPU), so
+  the rules enforce this by construction:
+  - in a per-lane region the EXEC write must give a subset of the lines that execute the current visit of
+    the region (`in_visit`); narrowings (`s_and`/`s_andn2` with EXEC, `s_and_saveexec`, `v_cmpx`) are always
+    allowed, restoration only with the mask saved in the same visit of the deepest region; anything else is a
+    named error;
+  - the arm for lines outside EXEC is empty (exception: a loop exit test with just `break`); an active arm ends
+    in a merge; `s_endpgm` and a return from a subroutine inside a per-lane region are a named error;
+  - a scalar value written in a region is unreadable for VALU, branches and messages after it;
+  - if/else from LLVM are two consecutive regions and pass at no cost.
+  Coverage after the change (MEASURED): LLVM 60/159, unemups4 131/201, every translated program agrees with the
+  interpreter; the rest are named errors (most often the per-lane SCC mask at `kill`, op-3yj.3). A program that
+  does not finish on the hardware does not finish in the translation either; the limit on dispatch time
+  belongs to the executor (op-3yj.4).
+- **Memory in the recompiler (port 8d, `docs/research/port-gcn-spirv-8d.md`).** The shader itself walks the
+  executor's page table (`mem::map_walk`): a 16 KiB page, a 40-bit VA, L1 with 16,384 `u64` entries
+  (`va[39:26]`, lowest 3 bits zero), L2 with 4,096 entries (`va[25:14]`, bits 0–1 are `PAGE_READ`/`PAGE_WRITE`,
+  bits 2–13 zero), VA ≥ 2^40 unmapped, L1 always at full size. The executor contract is in the "Page table
+  contract" section of the note. The invariant INV-M is enforced by construction rules:
+  - R-M1: a read that may happen after a write in the same program is a named error;
+  - R-M2: each vector access only under its own exact EXEC bit;
+  - R-M3: a scalar read in a per-lane region gets a region marker, and the address is read strictly;
+  - R-M4: atomics are a named error (until the first game that needs them);
+  - R-M7: in a program with a vector write, every scalar read is followed by a wave barrier; outside level 0,
+    after an instruction that may stop some lines, or in VS/PS, it is a named error.
+  Hence **the executor contract: in compute, a workgroup is exactly one wave of 64 invocations.**
+  Boundaries adopted as assumptions (ASSUMED), reported by the test ABI as "MODEL BOUNDARY": R-M5 (lines do
+  not write the same byte) and R-M6 (a line does not write a byte that another line has read, and vice versa).
+  Writes shorter than a word are atomic AND and OR; format conversions are exact integer paths.
+  **Error model (review rounds 3–4):** each program error goes through `HostAbi::fault`, which sets the wave
+  flag. The recompiler reads it at the start of each loop iteration and after each inserted subroutine, so
+  after an error each call ends after at most one turn (`Fault::Wave`); visibility of an atomic at device
+  scope is ASSUMED from the Vulkan memory model. The state after an error is undefined (S2), and the executor
+  reports a dispatch error. Cost (MEASURED, MoltenVK): about 0.16 µs per loop turn without memory access,
+  invisible on the corpora.
+  Coverage (MEASURED): unemups4 157/201, `interp_cases` 246 agree, LLVM 60, LLVM buffers 33 (R-M7 costs 26
+  programs here; relaxing it: op-3yj.6).
+- **Other findings of port 8:** a `s_cbranch_vcc*` jump after a divergent `v_cmp` gets a light uniformity
+  analysis, and what is not proven is a named error; the SPIR-V emitter is `rspirv` (Apache-2.0); the entry
+  inputs of the shader from `RSRC2` are decoded by `opgpu-drawstate`; the differential test runs on MoltenVK,
+  and lavapipe comes to CI (machine to be decided with the BC-250 runner, `op-bmr.2`).
+
+- **Submit on PS4 does not check IB addresses (S01, PS4 11.00 measurement of 2026-10-19 through the host
+  application, `tests/experiments/s01_gc_submit.app.expected`):** `/dev/gc` opens in the game process, ordinary
+  submits run on the GPU, and an IB outside the process space passes through the ioctl without error; the GPU
+  reports an asynchronous page fault (`GPU_FAULT_PAGE_FAULT_ASYNC`, 0xa0d0c005), and the system kills only
+  that title. The `opgpu` executor must therefore likewise rely on address translation (the `MAP` table) and
+  end with an error only in the process that called it, never in the host.
+
+## Memory coherence
+
+PS4 has shared CPU and GPU memory: the game writes CPU data and reads GPU results without copying. `opgpu`
+must detect CPU writes (a hash or write protection of pages) and return GPU results to process memory at the
+fence. Copies can be avoided through `VK_EXT_external_memory_host`: RADV has it, and MoltenVK on the M5 Pro
+Mac too, with `minImportedHostPointerAlignment` 16384, which is exactly the Sony page (S11, measurement).
+Strategy: S10 (`op-5ry.14`).
+
+## Elements
+
+| Element | Location |
+|---|---|
+| `gc` and `dce` drivers | `sys/compat/orbis/dev/gc` (submit, compute queues, doorbell page), `sys/compat/orbis/dev/dce` (VideoOut: port, buffers, flip, label area shared with the process); a flip from EOP links the `dce` token with the `gc` submit (S01) |
+| Virtio driver (guest) | `kernel/sys/dev/virtio/opgpu` (module `opgpu.ko`, LOCAL_MODULES). Virtio device type 6 ("ioMemory"): stock QEMU accepts only types known by name (1–13, 16–41, 45; a free ID ends with an assertion), and 6 has no specification, no FreeBSD driver and no device in QEMU. The type is the tunable `hw.opgpu.virtio_id`; fallback 10 (opgpu-ping) |
+| Protocol specification | `graphics/protocol/SPEC.md` |
+| `opgpu` | `graphics/` (crates from unemups4) |
+| GFX7 tiling | `graphics/tiling` (`opgpu-tiling`): driven by the Liverpool `GB_TILE_MODE`/`GB_MACROTILE_MODE` table, addresses as in AddrLib (182 surfaces checked bit by bit against AddrLib from Mesa); the pitch is taken from the descriptor; pipe/bank swizzle, PRT and mips open (port 1) |
+| PM4 decoder and shadow registers | `graphics/pm4` (`opgpu-pm4`): bytes + VA, memory through a trait, IB jumps returned to the caller; 0 unknown packets in 2.6 million packets from the console (Celeste, Little Nightmares); after `CLEAR_STATE` the context registers are "unwritten" until we have a PS4 state image (port 2) |
+| Draw state | `graphics/drawstate` (`opgpu-drawstate`): a typed `DrawState` from the shadow registers and the draw packet, independent of the backend; a catalogue of 1,330 registers generated from Mesa `gfx7.json` (AMD/MIT notice); a missing register goes to an explicit `missing` list and never receives a silent default value; the mapping to host formats and topologies belongs to the backend (port 3). `drawstate::launch` decodes from the `*_PGM_RSRC*`, `COMPUTE_NUM_THREAD_*`, `SPI_PS_INPUT_*` and `VGT_PRIMITIVEID_EN` registers with which a wave starts (system SGPRs and VGPRs, workgroup, LDS); an input that cannot be decided goes to the `ambiguous` list instead of being guessed (port 8-0) |
+| Surfaces | `graphics/surface` (`opgpu-surface`): CB/DB/T# → VA range, hardware format (without host mapping), `Layout` from `opgpu-tiling` for each mip level; mips and the 2D → 1D transition as in AddrLib; a non-zero base swizzle, MSAA and unsupported modes are rejected with a named reason (port 4) |
+| GCN decoder (GFX7) | `graphics/gcn` (`opgpu-gcn`): all 17 encodings, 1,189 opcodes from the Sea Islands ISA guide with errata confirmed by LLVM and ACO; a named error instead of "unknown instruction"; oracle: 20,724 encodings from `llvm-mc -mcpu=gfx701` (LLVM does not disassemble GFX7, so the corpus is built by assembling); the interpreter and GCN → SPIR-V are the next pieces (port 5) |
+| GCN control flow | `graphics/gcn::cfg`: program extent from the jump from offset 0 (GNM gives an address, not a length), whole-wave `s_cbranch_*` conditions as in the ISA guide (VCCZ = VCC == 0), the fetch shader call as a `Call` terminator without stitching streams, a region tree for SPIR-V; every unsupported shape is a named error (port 6) |
+| GCN interpreter | `graphics/gcn::interp`: a 64-line wave on `cfg::Program`, whole-wave conditions, MODE (denormals, IEEE, DX10_CLAMP), memory through a trait, images through an `Images` trait (texel addressing and filtering belong to the texture unit, outside the guide); 591 opcodes with a page citation of the guide; test cases in `tests/data/interp_cases.txt` to be reproduced on PS4; 35 open semantic questions (port 7) |
+| GCN → SPIR-V recompiler | `graphics/gcn-spirv` (`opgpu-gcn-spirv`, `rspirv`): one call per line, registers without default values, a narrow `HostAbi` belonging to the executor; 8a: SALU, `exp`, `v_interp`; 8b: VALU with per-line masks (`Spread`: Wave/Lane/Any; a line mask read as a value is a named error), the float policy from S21, a static check of register indexes against the allocation, an operand type table shared with the interpreter; 8c: control flow from the region tree, whole-wave jumps, VCC uniformity analysis, the per-line "narrowing only" model, an inlined fetch-shader call; 8d: SMRD and buffers by VA with the page table in the shader, formats, memory rules R-M1–R-M7, the wave error flag; the rest is a named `CompileError`; tests on MoltenVK (`spirv-val`, differential test with the interpreter) |
+| Transport vhost-user (host) | `graphics/transport/vhost` (`opgpu-vhost`, Rust, libc only); on the QEMU side the device `vhost-user-test-device-pci` with our ID, guest memory `memory-backend-shm,share=on` (S09) |
+| Local transport (bare metal) | `graphics/transport/local` |
+| AGC (M7) | `graphics/agc/` |
+
+## Tests
+
+- GNM corpus: mesa-ps4 (RADV on libSceGnmDriver) and a port of VK-GL-CTS (6590 tests) generate known good
+  PM4 streams through the original driver.
+- Oracles: PM4 dumps from the console (`ps4-gnm-scrape`) and the GCN interpreter from unemups4.
+- Integration: homebrew with orbsdk, then games.
+
+## What we do not do
+
+- We do not fork QEMU. On Linux we use stock QEMU. On macOS we need our own build (`--enable-vhost-user`,
+  because Homebrew disables vhost-user outside Linux) with one patch from the ADR-011 register
+  (`tools/qemu/patches/vhost-user-kick-pipe.patch`, 3 lines), until upstream accepts it (S09).
+- We do not write a second renderer (Metal) or a second runtime.
+- We do not put the PM4 decoder or the shader compiler into the kernel.
+
+## Unknowns
+
+- GPU ioctl, submit and flip: S01 (`op-5ry.5`).
+- Direct memory and export of mappings: S02 (`op-5ry.6`).
+- EOP and flip events in equeue: S03 (`op-5ry.7`).
+- vhost-user on macOS: S09 (`op-5ry.13`).
+- Memory coherence: S10 (`op-5ry.14`).
+- Separation of the runtime from unemups4: S11 (`op-5ry.15`).
+
+## Sources
+
+- mesa-ps4 `src/amd/common/ac_orbis_drm.c`, `src/vulkan/wsi/wsi_orbis.c`; ps4-mesa-docs `docs/PLAN.md`,
+  `docs/research/01-submission.md`, `cts.md`.
+- unemups4 `crates/gnm`, `crates/gcn`, `crates/gpu`, `core/src/tiling.rs`, `tools/ps4-gnm-scrape`.

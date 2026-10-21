@@ -1,334 +1,328 @@
-# Port z unemups4: rekompilator GCN → SPIR-V, fragment 8a (`graphics/gcn-spirv`)
+# Port from unemups4: GCN → SPIR-V recompiler, fragment 8a (`graphics/gcn-spirv`)
 
-Pierwszy kawałek portu 8 (`op-bmr.33`; projekt: `docs/research/port-gcn-spirv-design.md`;
-decyzje: rozdział 09, „Shadery”). Data: 2026-10-18. Gałąź `port/gcn-spirv-8a` od `04b1293`.
-Crate `opgpu-gcn-spirv` (Rust, BSD-2-Clause, bez `unsafe` w bibliotece). Zależności: `opgpu-gcn`,
-`rspirv` 0.13.0 (decyzja O-4); tylko w testach `ash` 0.38.0. Obie wersje są przypięte, bo
-`Cargo.lock` nie jest trzymany (jak w pozostałych crate'ach `graphics/`).
+First piece of port 8 (`op-bmr.33`; design: `docs/research/port-gcn-spirv-design.md`;
+decisions: chapter 09, "Shaders"). Date: 2026-10-18. Branch `port/gcn-spirv-8a` from `04b1293`.
+Crate `opgpu-gcn-spirv` (Rust, BSD-2-Clause, no `unsafe` in the library). Dependencies: `opgpu-gcn`,
+`rspirv` 0.13.0 (decision O-4); only in tests `ash` 0.38.0. Both versions are pinned, because
+`Cargo.lock` is not kept (as in the other crates of `graphics/`).
 
-Oznaczenia:
+Markers:
 
-- **MEASURED**: uruchomione tutaj (testy, Apple M5 Pro, MoltenVK 1.4.2, SPIRV-Tools v2026.4);
-- **READ**: przeczytane w źródle pierwotnym;
-- **ASSUMED**: wniosek bez pomiaru.
+- **MEASURED**: run here (tests, Apple M5 Pro, MoltenVK 1.4.2, SPIRV-Tools v2026.4);
+- **READ**: read in the original source;
+- **ASSUMED**: a conclusion without measurement.
 
-## Wynik w skrócie
+## Summary
 
-**Biblioteka: 2 135 linii (`src/*.rs`, 1 723 bez komentarzy i pustych); testy i harness: 1 778.
-22 ustalenia przeglądu (16 poprawionych, 2 zmienione, 2 usunięte, 2 potwierdzone).**
+**Library: 2 135 lines (`src/*.rs`, 1 723 without comments and blank lines); tests and harness: 1 778.
+22 review findings (16 fixed, 2 changed, 2 removed, 2 confirmed).**
 
-| Wyrocznia | Wynik (MEASURED) |
+| Oracle | Result (MEASURED) |
 |---|---|
-| `spirv-val --target-env vulkan1.1` na każdym wyemitowanym module | 1 578/1 578 |
-| Test różnicowy z `gcn::interp` na `interp_cases.txt` (275 przypadków) | 69/69 uruchomionych zgodnych; 1 przypadek z zakresu 8a odrzucony przez obie strony (`s_getreg.other_register`); 6 kolejnych odrzuconych przez obie strony spoza zakresu; 199 nazwanych odmów (VALU 159, pamięć i bufory 24, LDS 12, przepływ 4) |
-| Właściwości SALU: każdy opcode SOP2/SOP1/SOPC/SOPK z tablic dekodera, losowe oba źródła (SGPR, inline int/float, literał; jeden literał na instrukcję) i losowy stan, 6 prób; do tego krawędzie `s_bfe` (szerokość 0, 1, 31–33, 63–65, 127; 6 klas offsetu) | 122 opcody, 719 prób zgodnych, 14 prób odrzuconych przez obie strony; pominięte dokładnie 6 opcodów sterowania (lista w teście, 8c); 180 prób krawędzi `s_bfe` i 456 prób `s_movrel` przy przydziale SGPR poniżej 104 zgodnych |
-| Właściwości `exp`/`v_interp_*`: 200 losowych programów (1–4 instrukcje), losowe EXEC, M0, ATTR 0–63, LDS 64 B – 64 KiB (także za małe) | 509 instrukcji; 118 programów zgodnych, 35 to błąd interpretera = błąd czasu wykonania w module (bit błędu ABI testowego), 47 odrzuconych przez obie strony (ATTR > 32, VSRC = VDST) |
-| Znana odpowiedź z układu parametrów przewodnika (rys. 10.3), liczona ręcznie | interpreter i moduł zgodne z ręcznym wynikiem dla 64 pasów w trzech prymitywach |
+| `spirv-val --target-env vulkan1.1` on every emitted module | 1 578/1 578 |
+| Differential test against `gcn::interp` on `interp_cases.txt` (275 cases) | 69/69 run and consistent; 1 case from the 8a scope rejected by both sides (`s_getreg.other_register`); 6 more rejected by both sides outside the scope; 199 named refusals (VALU 159, memory and buffers 24, LDS 12, flow 4) |
+| SALU properties: every SOP2/SOP1/SOPC/SOPK opcode from the decoder tables, random both sources (SGPR, inline int/float, literal; one literal per instruction) and random state, 6 tries; plus `s_bfe` edges (width 0, 1, 31–33, 63–65, 127; 6 offset classes) | 122 opcodes, 719 tries consistent, 14 tries rejected by both sides; exactly 6 control opcodes skipped (list in the test, 8c); 180 `s_bfe` edge tries and 456 `s_movrel` tries with SGPR allocation below 104 consistent |
+| `exp`/`v_interp_*` properties: 200 random programs (1–4 instructions), random EXEC, M0, ATTR 0–63, LDS 64 B – 64 KiB (also too small) | 509 instructions; 118 programs consistent, 35 are an interpreter error = runtime error in the module (test ABI error bit), 47 rejected by both sides (ATTR > 32, VSRC = VDST) |
+| Known answer from the guide's parameter layout (figure 10.3), computed by hand | interpreter and module consistent with the hand result for 64 lanes in three primitives |
 
-Oczekiwane w zleceniu 68 przypadków to teraz 70: `s_wqm_b64` i `s_quadmask_b32` są w 8a dokładne
-(sekcja „Model”). Jeden z 70 (`s_getreg.other_register`) oczekuje błędu i obie strony go dają.
+The 68 cases expected in the assignment are now 70: `s_wqm_b64` and `s_quadmask_b32` are exact in 8a
+(section "Model"). One of the 70 (`s_getreg.other_register`) expects an error and both sides give it.
 
-Runner Vulkan działa na MoltenVK bez okna (MEASURED); `cargo test` trwa około 15 s.
+The Vulkan runner works on MoltenVK without a window (MEASURED); `cargo test` takes about 15 s.
 
 ## Model
 
-- **Jedno wywołanie SPIR-V = jeden pas fali.**
-  - Stan skalarny (SGPR, EXEC, VCC, SCC, M0, MODE) liczy każde wywołanie fali identycznie.
-  - VGPR są na wywołanie.
-- **Rejestry:** każdy `StateReg` to zmienna `Private` `u32`, tworzona przy pierwszym użyciu.
-  - Jeden widok `u32`, a nie dwa sloty `u32`/`f32` jak w unemups4.
-  - Rejestr czytany przed zapisem dostaje wartość startową z `HostAbi::initial`.
-  - Blok 0 funkcji `main` jest wypełniany na końcu, gdy wiadomo, które rejestry są czytane
-    przed zapisem; program to blok 1.
-  - Nic nie startuje z zera domyślnie: ABI, które nie zna wartości, daje
-    `AbiError::Undefined`, a kompilacja nazwany błąd.
-- **EXEC i VCC w 8a to 64-bitowe wartości skalarne**, a nie predykaty pasa.
-  - W tym fragmencie pisze je tylko jednostka skalarna, więc są jednakowe w całej fali.
-  - Dlatego każda operacja SALU na masce jest dokładna, także `s_bcnt1_i32_b64 exec`,
-    `s_ff1`, `s_wqm`, `s_quadmask`, `saveexec` z dowolnym literałem.
-  - Bit EXEC pasa to `EXEC >> lane & 1`, z pasem z `HostAbi::lane`.
-  - Maski per pas z porównań wektorowych dochodzą w 8b.
-  - Doprecyzowanie projektu: klasa W1 dotyczy masek per pas, nie wartości skalarnych.
-- **Liczby 64-bitowe przez `Int64`** (`OpTypeInt 64`, deklarowane przy pierwszym użyciu).
-  - Wymaga `shaderInt64`: MoltenVK ma (MEASURED `vulkaninfo`), RADV ma (ASSUMED).
-  - Pytanie O-1 niżej.
-- **Operacje bitowe na 32 bitach.** Vulkan dopuszcza `OpBitCount`, `OpBitReverse`,
-  `FindILsb`/`FindUMsb` i `BitFieldSExtract` tylko dla 32 bitów, więc wersje 64-bitowe składają
-  się z połówek.
+- **One SPIR-V invocation = one wave lane.**
+  - Scalar state (SGPR, EXEC, VCC, SCC, M0, MODE) is computed identically by every invocation of the wave.
+  - VGPRs are per invocation.
+- **Registers:** each `StateReg` is a `Private` `u32` variable, created at first use.
+  - One `u32` view, not two `u32`/`f32` slots as in unemups4.
+  - A register read before it is written gets its start value from `HostAbi::initial`.
+  - Block 0 of function `main` is filled at the end, when it is known which registers are read
+    before they are written; the program is block 1.
+  - Nothing starts from zero by default: an ABI that does not know a value gives
+    `AbiError::Undefined`, and compilation a named error.
+- **EXEC and VCC in 8a are 64-bit scalar values**, not lane predicates.
+  - In this fragment only the scalar unit writes them, so they are the same across the whole wave.
+  - Therefore every SALU operation on a mask is exact, including `s_bcnt1_i32_b64 exec`,
+    `s_ff1`, `s_wqm`, `s_quadmask`, `saveexec` with any literal.
+  - The lane bit of EXEC is `EXEC >> lane & 1`, with the lane from `HostAbi::lane`.
+  - Per-lane masks from vector comparisons come in 8b.
+  - Clarification of the design: class W1 concerns per-lane masks, not scalar values.
+- **64-bit numbers through `Int64`** (`OpTypeInt 64`, declared at first use).
+  - Requires `shaderInt64`: MoltenVK has it (MEASURED `vulkaninfo`), RADV has it (ASSUMED).
+  - Question O-1 below.
+- **32-bit bit operations.** Vulkan allows `OpBitCount`, `OpBitReverse`,
+  `FindILsb`/`FindUMsb` and `BitFieldSExtract` only for 32 bits, so the 64-bit versions
+  are built from halves.
 - **`compile(&Program, &mut dyn HostAbi) -> Result<Vec<u32>, CompileError>`.**
-  - Program musi mieć jeden blok zakończony `s_endpgm`; przepływ to 8c.
-  - Podział na `analyze`/`emit` z projektu przyjdzie z zasobami (8d/8e), gdy będzie co
-    analizować.
-- **`HostAbi`** (`src/abi.rs`) ma 11 metod: `begin`, `initial`, `lane`, `code_va`, `export`,
+  - The program must have one block ending in `s_endpgm`; flow is 8c.
+  - The split into `analyze`/`emit` from the design will come with the resources (8d/8e), when there is
+    something to analyze.
+- **`HostAbi`** (`src/abi.rs`) has 11 methods: `begin`, `initial`, `lane`, `code_va`, `export`,
   `interpolate`, `message`, `barrier`, `fault`, `end`, `entry`.
-  - Rdzeń nie zna wiązań, push constants, builtinów ani modelu wykonania.
-  - `entry` deklaruje punkt wejścia, więc model wykonania i interfejs należą do ABI.
-  - `State` w `end` daje odczyt rejestrów i informację, czy program je zapisał.
-- **Błąd czasu wykonania** (`Fault`): warunek, którego rekompilator nie tłumaczy, a który
-  znany jest dopiero przy uruchomieniu, idzie do `HostAbi::fault`.
-  - W 8a jest jeden: instrukcja wektorowa przy ustawionym MODE.VSKIP. Sprzęt ją pomija, a
-    pominięcia nie modelujemy.
-  - ABI testowe zapisuje bity błędów; wykonawca ma je zgłosić (pytanie O-3).
-- **Eksport i interpolacja wyłącznie przez ABI:**
-  - `exp` przekazuje pola instrukcji, cztery surowe słowa VGPR (niezależnie od EN, jak
-    interpreter) i bit EXEC pasa;
-  - `v_interp_*` przekazuje opcode, ATTR, ATTRCHAN, M0, S, D i bit EXEC pasa, a rdzeń zostawia
-    wartość pasów poza EXEC;
-  - ABI testowe liczy parametry z LDS dokładnie jak interpreter (układ `Q-interp-layout`);
-    wykonawca weźmie je z rasteryzera.
-- **`s_sendmsg`** idzie przez `HostAbi::message`, a **`s_barrier`** przez `HostAbi::barrier`.
-  W ABI testowym grupa to jedna fala, więc bariera nie ma skutku, jak w interpreterze.
+  - The core knows no bindings, push constants, builtins or execution model.
+  - `entry` declares the entry point, so the execution model and the interface belong to the ABI.
+  - `State` in `end` gives read access to the registers and the information whether the program wrote them.
+- **Runtime error** (`Fault`): a condition the recompiler does not translate and that is known only at
+  run time goes to `HostAbi::fault`.
+  - In 8a there is one: a vector instruction with MODE.VSKIP set. The hardware skips it, and we do not
+    model skipping.
+  - The test ABI stores the error bits; the executor is to report them (question O-3).
+- **Export and interpolation only through the ABI:**
+  - `exp` passes the instruction fields, four raw VGPR words (regardless of EN, as the
+    interpreter does) and the lane bit of EXEC;
+  - `v_interp_*` passes the opcode, ATTR, ATTRCHAN, M0, S, D and the lane bit of EXEC, and the core leaves
+    the value of lanes outside EXEC alone;
+  - the test ABI computes parameters from LDS exactly as the interpreter does (layout `Q-interp-layout`);
+    the executor will take them from the rasterizer.
+- **`s_sendmsg`** goes through `HostAbi::message`, and **`s_barrier`** through `HostAbi::barrier`.
+  In the test ABI the group is one wave, so the barrier has no effect, as in the interpreter.
 
-## ABI testowe i runner
+## Test ABI and runner
 
-`tests/support/state_abi.rs`: compute, `LocalSize` 64×1×1, jedna grupa = jedna fala.
+`tests/support/state_abi.rs`: compute, `LocalSize` 64×1×1, one group = one wave.
 
-- **Wiązanie 0:** stan startowy, 368 słów na pas.
-- **Wiązanie 1:** LDS.
-- **Wiązanie 2:** stan końcowy w tym samym układzie, słowo błędów, do 8 eksportów (po 8 słów)
-  i do 4 komunikatów na pas.
-- **Porównanie z interpreterem obejmuje cały stan:** wszystkie SGPR i 256 VGPR każdego pasa,
-  EXEC, VCC, SCC, M0, MODE, każdy eksport z bitem EXEC i danymi, każdy komunikat i słowo błędów.
-- **Runner** (`tests/support/vk.rs`, 350 linii): `ash` z loaderem systemowym; na macOS
-  dodatkowo `/opt/homebrew/lib/libvulkan.1.dylib` albo `OPGPU_VULKAN_LIB`.
-  - Portability enumeration, `shaderInt64`, bufory host-visible, jedna grupa, odczyt.
-  - Bez sterownika albo `spirv-val` testy kończą się błędem z nazwą tego, czego brakuje.
+- **Binding 0:** start state, 368 words per lane.
+- **Binding 1:** LDS.
+- **Binding 2:** end state in the same layout, an error word, up to 8 exports (8 words each)
+  and up to 4 messages per lane.
+- **Comparison with the interpreter covers the whole state:** all SGPRs and 256 VGPRs of each lane,
+  EXEC, VCC, SCC, M0, MODE, every export with its EXEC bit and data, every message and the error word.
+- **Runner** (`tests/support/vk.rs`, 350 lines): `ash` with the system loader; on macOS additionally
+  `/opt/homebrew/lib/libvulkan.1.dylib` or `OPGPU_VULKAN_LIB`.
+  - Portability enumeration, `shaderInt64`, host-visible buffers, one group, readback.
+  - Without a driver or `spirv-val` the tests end with an error naming what is missing.
 
-## Fakty o hoście (MEASURED, Apple M5 Pro, MoltenVK 1.4.2)
+## Facts about the host (MEASURED, Apple M5 Pro, MoltenVK 1.4.2)
 
-1. **Błąd wewnętrzny kompilatora Metal przy dużej presji rejestrów.**
-   - Pierwsza wersja ABI testowego ładowała wszystkie 368 rejestrów na starcie i trzymała je
-     żywe do końca. Niektóre programy (`s_flbit_i32`, opcody saveexec, `s_ashr_i64`) kończyły
-     się wtedy `VK_ERROR_INITIALIZATION_FAILED`: Metal „Internal compiler error.”
-     (`AGXMetalG17X` code 3).
-   - Zrzut MSL (`MVK_CONFIG_DEBUG=1`) skompilowany przez `MTLDevice.makeLibrary` daje ten sam
-     błąd.
-   - Usunięcie kilkunastu z 367 zapisów do bufora wyjściowego albo dowolna drobna zmiana
-     przepływu danych błąd usuwa (bisekcja na MSL, skrypt w scratchpadzie). Decyduje presja,
-     nie opcode: trzy różne sformułowania `s_flbit_i32` padały, a po zmianie ABI każde
-     przechodzi.
-   - Obejście w ABI testowym: rejestr, którego program nie zapisał, jest kopiowany z bufora
-     wejściowego, a nie ładowany ze zmiennej (`State::written`).
-   - Dla prawdziwych shaderów z wieloma żywymi VGPR to ryzyko: spike S21 (`op-5ry.53`).
-2. **Arytmetyka f32 hosta spłaszcza denormale i kanonizuje NaN.**
-   - Sprawdzone na `v_interp_p1_f32`:
-     - `P10 = 0x00400000`, `S = 1.0` daje 0 (interpreter `0x00400000`);
-     - `P10 = 0x7fa00001` daje `0x7fc00000` (interpreter `0x7fe00001`).
-   - Tak samo przy `MVK_CONFIG_FAST_MATH_ENABLED=0`.
+1. **Internal error of the Metal compiler under high register pressure.**
+   - The first version of the test ABI loaded all 368 registers at start and kept them live to the end.
+     Some programs (`s_flbit_i32`, opcodes saveexec, `s_ashr_i64`) then ended with
+     `VK_ERROR_INITIALIZATION_FAILED`: Metal "Internal compiler error." (`AGXMetalG17X` code 3).
+   - An MSL dump (`MVK_CONFIG_DEBUG=1`) compiled by `MTLDevice.makeLibrary` gives the same error.
+   - Removing a dozen of the 367 writes to the output buffer, or any small change of data flow, removes
+     the error (bisection on MSL, script in the scratchpad). Pressure decides, not the opcode: three
+     different formulations of `s_flbit_i32` failed, and after the ABI change each passes.
+   - Workaround in the test ABI: a register the program did not write is copied from the input buffer,
+     not loaded from a variable (`State::written`).
+   - For real shaders with many live VGPRs this is a risk: spike S21 (`op-5ry.53`).
+2. **The host's f32 arithmetic flushes denormals and canonicalizes NaN.**
+   - Checked on `v_interp_p1_f32`:
+     - `P10 = 0x00400000`, `S = 1.0` gives 0 (interpreter `0x00400000`);
+     - `P10 = 0x7fa00001` gives `0x7fc00000` (interpreter `0x7fe00001`).
+   - The same with `MVK_CONFIG_FAST_MATH_ENABLED=0`.
    - `vulkaninfo`: `shaderDenormPreserveFloat32 = false`, `shaderSignedZeroInfNanPreserveFloat32
      = true`.
-   - Właściwości `exp`/`v_interp` używają więc wyłącznie normalnych liczb (otwarte pytania
+   - Properties of `exp`/`v_interp` therefore use only normal numbers (open questions
      `Q-denorm-ops`, `Q-nan-bits`).
-   - Wniosek dla 8b (notatka w `op-bmr.34`): MODE.FP_DENORM i bity NaN trzeba realizować jawnie
-     albo dać nazwany błąd; arytmetyka hosta tego nie zapewni.
-3. **`NoContraction` jest przestrzegane.** `v_interp_p1/p2` (`P10 * S + P0` z dwoma
-   zaokrągleniami) zgadzają się co do bitu na każdym `v_interp` testów właściwości.
+   - Conclusion for 8b (note in `op-bmr.34`): MODE.FP_DENORM and the NaN bits must be implemented
+     explicitly or give a named error; host arithmetic will not guarantee them.
+3. **`NoContraction` is respected.** `v_interp_p1/p2` (`P10 * S + P0` with two roundings) agree bit for
+   bit on every `v_interp` of the property tests.
 
-## Pochodzenie i licencja
+## Origin and licence
 
-- **Przeglądany kod unemups4** (`677473512722`, READ):
+- **Reviewed unemups4 code** (`677473512722`, READ):
   - `crates/gcn/src/recompile.rs`:
-    - 1–92 (nagłówek, GLSL);
-    - 4078–4546 (stan);
-    - 6306–6981 (rejestry, operandy);
+    - 1–92 (header, GLSL);
+    - 4078–4546 (state);
+    - 6306–6981 (registers, operands);
     - 6983–7372 (SOPK, SOP1, getpc, `s_mov_b64`, saveexec);
-    - 9021–9368 (maski);
+    - 9021–9368 (masks);
     - 9505–9884 (SOP2, SOPC);
-    - 5526–5764 (rozdział instrukcji, SOPP);
+    - 5526–5764 (instruction dispatch, SOPP);
     - 12370–12425 (VINTRP);
     - 14168–14422 (EXP);
-  - semantyka każdego opcodu jest z `opgpu_gcn::interp` (`interp/salu.rs`, `interp/mod.rs`),
-    z tymi samymi odpowiedziami na pytania Q-….
-- **Co przeszło z unemups4:**
-  - model jednego wywołania;
-  - zmienne rejestrów tworzone przy pierwszym użyciu;
-  - odczyt wszystkich źródeł przed zapisem (`s_mov_b64` na nakładających się parach);
-  - maskowanie przesunięć do [4:0]/[5:0];
-  - wzory przepełnienia `s_add_i32`/`s_sub_i32`.
-- **Licencja:** port na BSD-2-Clause przez właściciela. `rspirv` jest Apache-2.0, `ash` MIT lub
-  Apache-2.0 (tylko testy); kodu z nich nie kopiowano.
+  - the semantics of each opcode come from `opgpu_gcn::interp` (`interp/salu.rs`, `interp/mod.rs`),
+    with the same answers to the Q-… questions.
+- **What carried over from unemups4:**
+  - the one-invocation model;
+  - register variables created at first use;
+  - reading all sources before writing (`s_mov_b64` on overlapping pairs);
+  - masking of shifts to [4:0]/[5:0];
+  - the overflow formulas of `s_add_i32`/`s_sub_i32`.
+- **Licence:** port to BSD-2-Clause by the owner. `rspirv` is Apache-2.0, `ash` MIT or
+  Apache-2.0 (tests only); no code from them was copied.
 
 ## Review log
 
-| # | Miejsce w unemups4 | Ustalenie | Akcja |
+| # | Place in unemups4 | Finding | Action |
 |---|---|---|---|
-| 1 | `recompile.rs` 6983–7047 `emit_sopk` | Tylko `s_movk_i32`; pozostałe 18 opcodów SOPK to `UnsupportedInst` | **poprawione**: 19 (bez `s_cbranch_i_fork`, który idzie do 8c; 12 `s_cmpk_*`, `s_cmovk`, `s_addk`, `s_mulk`, `s_getreg`/`s_setreg`/`s_setreg_imm32` dla MODE) |
-| 2 | 7049–7148 `emit_sop1` | Tylko `s_mov_b32`, `s_getpc`, `s_mov`/`s_wqm_b64`, `s_not_b64`, saveexec | **poprawione**: 44 (bez 4 opcodów sterowania `s_setpc`/`s_swappc`/`s_rfe`/`s_cbranch_join`, które idą do 8c) |
-| 3 | 9505–9837 `emit_sop2` | Około 20 z 42 opcodów (brak `s_bfe*`, `s_bfm*`, `s_absdiff`, `s_nand/nor/xnor/orn2_b32`, 64-bitowych przesunięć i innych) | **poprawione**: 42 (bez `s_cbranch_g_fork`) |
-| 4 | 9839–9884 `emit_sopc` | Tylko `s_cmp_*`; brak `s_bitcmp*`, `s_setvskip` | **poprawione**: 17/17 |
-| 5 | 7134–7136 | `s_mov_b32 vcc_*` sprawdzane i porzucane poza `vcc_value_mode` (cichy no-op) | **poprawione**: VCC jest zwykłym stanem skalarnym |
-| 6 | 7205–7346, 9300–9368 | Maski w SALU jako `bool` pasa: literał inny niż 0/-1 to `InvalidOperand`, odczyt maski jako wartości odrzucany, `s_bcnt`/`s_ff1` na EXEC niemożliwe | **poprawione**: EXEC/VCC jako 64-bitowa wartość skalarna (8a); bit pasa z ABI |
-| 7 | 7207–7240 | `s_wqm_b64 exec, exec` jako tożsamość („fully covered quad”) | **poprawione**: dokładna algebra czwórek |
-| 8 | 9553–9580 | `s_andn2_b64 X, exec` przy statycznym EXEC to stała `false` (świadek: LN PS) | **usunięte**: ogólna algebra, bez reguły |
-| 9 | 9640–9689 (`s_cselect`, `s_addc`) | Niezapisane SCC czytane jako `false` | **poprawione**: SCC czytane przed zapisem to wartość startowa z ABI |
-| 10 | 6382–6418 | Wszystkie sloty inicjalizowane zerem (task-134) | **poprawione**: wartości startowe z `HostAbi::initial`, `Undefined` jako błąd |
-| 11 | 6402–6474 | Dwa sloty `u32`/`f32` na rejestr, zapis do obu | **zmienione**: jeden slot `u32`, bitcast przy użyciu |
-| 12 | 7150–7203 `emit_getpc` | Wymaga osadzonego obrazu i stałej z kompilacji; zapis do kraty stałych | **zmienione**: `HostAbi::code_va` + offset w czasie wykonania, bez kraty |
-| 13 | 9505–9540, `scalar_const`, `scalar_scc_const` | Krata stałych (getpc → add → mov) dla foldu MTBUF | **usunięte** (fold MTBUF nie wchodzi, projekt sekcja 4) |
-| 14 | cały plik, `.expect(...)` przy każdym wywołaniu buildera | Panika na błędzie buildera wbrew „never a panic” | **poprawione**: `Result` wszędzie (`CompileError::Spirv`) |
-| 15 | 12370–12425 `emit_vintrp` | Odczyt wejścia `Location`; M0, barycentryki i akumulacja `p2` ignorowane (`DIVERGENCE(interp)`) | **poprawione**: `HostAbi::interpolate` z S, D, M0, ATTR, ATTRCHAN i bitem EXEC; ABI testowe = semantyka interpretera |
-| 16 | 14168–14300 `emit_exp` | Rozdział po etapie (`pos0` → `Position` itd.), rozpakowanie `compr` do f32 w rekompilatorze, wyłączony kanał jako 0.0, `done`/`vm` ignorowane, cel `null` porzucany, `exp` w CS/ES/GS odrzucany przez rekompilator | **poprawione**: wszystko do `HostAbi::export` (surowe słowa, pola, bit pasa) |
-| 17 | 14376–14422 `store_output` | Polityka „predicated-off” w rekompilatorze | **poprawione**: ABI dostaje bit EXEC pasa i decyduje |
-| 18 | 5526–5764 | `s_barrier` tylko w CS i odrzucany w rozbieżnym przepływie; `s_sendmsg` tylko emit/cut GS | **poprawione**: `HostAbi::barrier`, `HostAbi::message` (każdy komunikat z M0 i EXEC) |
-| 19 | 7652–7955, 9505–9837 (przesunięcia) | Przesunięcie maskowane do [4:0] | **potwierdzone** (też [5:0] dla 64 bitów) |
-| 20 | 7212–7273 `emit_smov_b64` | Obie połówki źródła czytane przed zapisem | **potwierdzone**: ogólna reguła, źródła przed zapisami |
-| 21 | całość | Brak rejestru MODE (`s_getreg`/`s_setreg` nieobsługiwane) | **poprawione**: MODE jako stan, `s_getreg`/`s_setreg`/`s_setvskip` |
-| 22 | całość | Brak `s_movrels`/`s_movreld` | **poprawione**: indeks z M0 w czasie wykonania (wybór spośród 104 SGPR), poza zakresem jak w interpreterze |
+| 1 | `recompile.rs` 6983–7047 `emit_sopk` | Only `s_movk_i32`; the other 18 SOPK opcodes are `UnsupportedInst` | **fixed**: 19 (without `s_cbranch_i_fork`, which goes to 8c; 12 `s_cmpk_*`, `s_cmovk`, `s_addk`, `s_mulk`, `s_getreg`/`s_setreg`/`s_setreg_imm32` for MODE) |
+| 2 | 7049–7148 `emit_sop1` | Only `s_mov_b32`, `s_getpc`, `s_mov`/`s_wqm_b64`, `s_not_b64`, saveexec | **fixed**: 44 (without the 4 control opcodes `s_setpc`/`s_swappc`/`s_rfe`/`s_cbranch_join`, which go to 8c) |
+| 3 | 9505–9837 `emit_sop2` | About 20 of 42 opcodes (no `s_bfe*`, `s_bfm*`, `s_absdiff`, `s_nand/nor/xnor/orn2_b32`, 64-bit shifts and others) | **fixed**: 42 (without `s_cbranch_g_fork`) |
+| 4 | 9839–9884 `emit_sopc` | Only `s_cmp_*`; no `s_bitcmp*`, `s_setvskip` | **fixed**: 17/17 |
+| 5 | 7134–7136 | `s_mov_b32 vcc_*` checked and dropped outside `vcc_value_mode` (silent no-op) | **fixed**: VCC is an ordinary scalar state |
+| 6 | 7205–7346, 9300–9368 | Masks in SALU as a lane `bool`: a literal other than 0/-1 is `InvalidOperand`, reading a mask as a value rejected, `s_bcnt`/`s_ff1` on EXEC impossible | **fixed**: EXEC/VCC as a 64-bit scalar value (8a); lane bit from the ABI |
+| 7 | 7207–7240 | `s_wqm_b64 exec, exec` as identity ("fully covered quad") | **fixed**: exact quad algebra |
+| 8 | 9553–9580 | `s_andn2_b64 X, exec` with static EXEC is a constant `false` (witness: LN PS) | **removed**: general algebra, without the rule |
+| 9 | 9640–9689 (`s_cselect`, `s_addc`) | Unwritten SCC read as `false` | **fixed**: SCC read before it is written is the start value from the ABI |
+| 10 | 6382–6418 | All slots initialized to zero (task-134) | **fixed**: start values from `HostAbi::initial`, `Undefined` as an error |
+| 11 | 6402–6474 | Two `u32`/`f32` slots per register, write to both | **changed**: one `u32` slot, bitcast at use |
+| 12 | 7150–7203 `emit_getpc` | Requires an embedded image and a constant from compilation; writes to a constant lattice | **changed**: `HostAbi::code_va` + offset at run time, without a lattice |
+| 13 | 9505–9540, `scalar_const`, `scalar_scc_const` | Constant lattice (getpc → add → mov) for MTBUF folding | **removed** (MTBUF folding is not in, design section 4) |
+| 14 | whole file, `.expect(...)` at each builder call | Panic on a builder error, against "never a panic" | **fixed**: `Result` everywhere (`CompileError::Spirv`) |
+| 15 | 12370–12425 `emit_vintrp` | Reads the `Location` input; M0, barycentrics and accumulation of `p2` ignored (`DIVERGENCE(interp)`) | **fixed**: `HostAbi::interpolate` with S, D, M0, ATTR, ATTRCHAN and the EXEC bit; test ABI = interpreter semantics |
+| 16 | 14168–14300 `emit_exp` | Split by stage (`pos0` → `Position` etc.), unpacking `compr` to f32 in the recompiler, disabled channel as 0.0, `done`/`vm` ignored, target `null` dropped, `exp` in CS/ES/GS rejected by the recompiler | **fixed**: everything to `HostAbi::export` (raw words, fields, lane bit) |
+| 17 | 14376–14422 `store_output` | "Predicated-off" policy in the recompiler | **fixed**: the ABI gets the EXEC lane bit and decides |
+| 18 | 5526–5764 | `s_barrier` only in CS and rejected in divergent flow; `s_sendmsg` only emit/cut GS | **fixed**: `HostAbi::barrier`, `HostAbi::message` (each message with M0 and EXEC) |
+| 19 | 7652–7955, 9505–9837 (shifts) | Shift masked to [4:0] | **confirmed** (also [5:0] for 64 bits) |
+| 20 | 7212–7273 `emit_smov_b64` | Both halves of the source read before the write | **confirmed**: general rule, sources before writes |
+| 21 | whole | No MODE register (`s_getreg`/`s_setreg` unsupported) | **fixed**: MODE as state, `s_getreg`/`s_setreg`/`s_setvskip` |
+| 22 | whole | No `s_movrels`/`s_movreld` | **fixed**: index from M0 at run time (choice among 104 SGPRs), out of range as in the interpreter |
 
-Liczba: 22. Poprawione: 1–7, 9, 10, 14–18, 21, 22 (16). Zmienione: 11, 12. Usunięte: 8, 13.
-Potwierdzone: 19, 20.
+Count: 22. Fixed: 1–7, 9, 10, 14–18, 21, 22 (16). Changed: 11, 12. Removed: 8, 13.
+Confirmed: 19, 20.
 
-**Własne błędy złapane przez testy przed commitem (MEASURED):**
+**Own bugs caught by tests before the commit (MEASURED):**
 
-- `s_movreld_b64`: drugie słowo zapisywane w osobnym przejściu po rejestrach cofało pierwsze.
-  Złapał to test właściwości SALU; poprawione na jedno przejście.
-- Indeks `s_movrel` liczony w `u32` zawijał się przy dużym M0. Poprawione na `u64`, jak
-  `usize` interpretera.
+- `s_movreld_b64`: the second word was written in a separate pass over the registers and undid the
+  first. Caught by the SALU property test; fixed to a single pass.
+- The `s_movrel` index computed in `u32` wrapped at a large M0. Fixed to `u64`, like the interpreter's
+  `usize`.
 
-Gry występują w przeglądanym kodzie tylko w komentarzach (LN, Celeste). Żadna reguła z gry nie
-przeszła.
+Games appear in the reviewed code only in comments (LN, Celeste). No rule from a game passed through.
 
-## Luki (każda to nazwany błąd)
+## Gaps (each is a named error)
 
-- **Rodziny instrukcji:**
-  - VALU i VOPC (8b);
-  - przepływ i podprogramy (8c);
+- **Instruction families:**
+  - VALU and VOPC (8b);
+  - flow and subroutines (8c);
   - SMRD, MUBUF, MTBUF (8d);
   - MIMG (8e);
-  - DS i operand LDS direct (8f);
-  - FLAT (bez modelu apertur, jak w interpreterze).
-- **Operandy `flat_scratch`, TBA, TMA, TTMP:** interpreter je czyta, tu są odrzucane. Żaden
-  przypadek ani korpus ich nie używa.
-- **MODE.VSKIP:** instrukcja wektorowa przy ustawionym bicie to błąd czasu wykonania; interpreter
-  ją pomija. Pominięcie wymaga przepływu (8c).
-- **`s_sendmsghalt`, `s_sethalt`, `s_setkill`:** odrzucane, jak w interpreterze.
-- **Limity ABI testowego:** 8 eksportów i 4 komunikaty na program. Nadmiar to `AbiError`.
+  - DS and the LDS direct operand (8f);
+  - FLAT (without an aperture model, as in the interpreter).
+- **Operands `flat_scratch`, TBA, TMA, TTMP:** the interpreter reads them, here they are rejected. No case
+  or corpus uses them.
+- **MODE.VSKIP:** a vector instruction with the bit set is a runtime error; the interpreter skips it.
+  Skipping requires flow (8c).
+- **`s_sendmsghalt`, `s_sethalt`, `s_setkill`:** rejected, as in the interpreter.
+- **Limits of the test ABI:** 8 exports and 4 messages per program. Excess is `AbiError`.
 
-## Testy (MEASURED)
+## Tests (MEASURED)
 
-`cargo test`: 7 testów; około 60 s na M5 Pro. `cargo clippy --all-targets -- -D warnings`
-uruchomione na końcu, `cargo fmt --check` i `cargo doc` (`-D warnings`) są czyste.
+`cargo test`: 7 tests; about 60 s on the M5 Pro. `cargo clippy --all-targets -- -D warnings`
+run at the end, `cargo fmt --check` and `cargo doc` (`-D warnings`) are clean.
 
-- `tests/differential.rs`: 275 przypadków.
-- `tests/salu_props.rs`: 122 opcody SALU, 713 prób; krawędzie `s_bfe`, 180 prób; ziarno stałe.
-- `tests/io_props.rs`: 200 programów `exp`/`v_interp`, ziarno stałe; znana odpowiedź z rys. 10.3.
-- `tests/errors.rs`: nazwane odmowy kształtu, rodzin i ABI (`Unsupported`, `Undefined`).
+- `tests/differential.rs`: 275 cases.
+- `tests/salu_props.rs`: 122 SALU opcodes, 713 tries; `s_bfe` edges, 180 tries; fixed seed.
+- `tests/io_props.rs`: 200 `exp`/`v_interp` programs, fixed seed; known answer from fig. 10.3.
+- `tests/errors.rs`: named refusals of shape, families and ABI (`Unsupported`, `Undefined`).
 
-Potrzebne: sterownik Vulkan (MoltenVK) i `spirv-val` w `PATH` albo w `SPIRV_VAL`. Testy GPU nie są `#[ignore]`: bez sterownika albo `spirv-val` kończą się jednym komunikatem, który mówi, czego brakuje (`support::gpu`).
+Needed: a Vulkan driver (MoltenVK) and `spirv-val` in `PATH` or in `SPIRV_VAL`. GPU tests are not `#[ignore]`d:
+without a driver or `spirv-val` they end with one message saying what is missing (`support::gpu`).
 
-## Otwarte pytania
+## Open questions
 
-1. **O-1: `Int64` w modułach.**
-   - Wykonawca musi włączać `shaderInt64` (MoltenVK i RADV mają).
-   - Alternatywa: 64-bitowe SALU na połówkach 32-bitowych, około 150 linii, bez wymagania.
-2. **O-2: presja rejestrów a kompilator Metal** (S21, `op-5ry.53`): próg i kształt emisji, który
-   go omija, przed 8b.
-3. **O-3: błąd czasu wykonania w produkcji:** jak wykonawca zgłasza `Fault` (słowo w buforze
-   błędów i zdarzenie `ERROR` protokołu?). To decyzja portu 9.
-4. **O-4: denormale i NaN hosta** (fakt 2): decyzja w 8b. Wejście: `Q-mode-default`,
+1. **O-1: `Int64` in modules.**
+   - The executor must enable `shaderInt64` (MoltenVK and RADV have it).
+   - Alternative: 64-bit SALU on 32-bit halves, about 150 lines, no requirement.
+2. **O-2: register pressure vs. the Metal compiler** (S21, `op-5ry.53`): the threshold and the shape of
+   emission that avoids it, before 8b.
+3. **O-3: runtime error in production:** how the executor reports `Fault` (a word in the error buffer and
+   a `ERROR` event of the protocol?). This is a decision of port 9.
+4. **O-4: host denormals and NaN** (fact 2): decision in 8b. Input: `Q-mode-default`,
    `Q-denorm-ops`, `Q-nan-bits`.
-5. **O-5: układ parametrów `v_interp` w LDS** (`Q-interp-layout`, ASSUMED): ABI testowe dzieli
-   założenie z interpreterem, więc test różnicowy go nie sprawdza. Szczegóły: pytanie K10 niżej.
+5. **O-5: layout of `v_interp` parameters in LDS** (`Q-interp-layout`, ASSUMED): the test ABI shares the
+   assumption with the interpreter, so the differential test does not check it. Details: question K10 below.
 
-## Review koordynatora (2026-10-18)
+## Coordinator review (2026-10-18)
 
-| # | Miejsce | Ustalenie | Akcja |
+| # | Place | Finding | Action |
 |---|---|---|---|
-| K1 | `salu.rs` `bfe` (ze znakiem) | Przy szerokości 0 przesunięcie `w - 1` = 0xffffffff na `u64` (UB w SPIR-V, choć wynik jest potem odrzucany) | **poprawione**: najpierw `keep = full ∨ w == 0`, potem `wm1_safe = select(keep, 0, w - 1)`; test krawędzi `s_bfe_i32/u32/i64/u64` z szerokością 0 (`91cf0e1`) |
-| K2 | `salu.rs` ścieżka 64-bitowa SOP1 | `write_scc(c, 0, scc, false)`: id 0 i zły znacznik szerokości | **poprawione**: prawdziwy wynik i `wide` zgodny z wynikiem (`50e6615`) |
-| K3 | `regs.rs` `src` | `unreachable!` | **poprawione**: nazwany `CompileError::Unsupported` (`50e6615`) |
-| K4 | `regs.rs` `live` | Przesunięcie o niemaskowany pas | **poprawione**: `lane & 63`; kontrakt opisany przy `HostAbi::lane` (`50e6615`) |
-| K5 | `lib.rs` `compile` | `insts.len() - 1` przepełnia się dla pustego bloku; ostatnia instrukcja porzucana bez sprawdzenia | **poprawione**: `split_last`, nazwane błędy `empty program` i `the program does not end with s_endpgm` (`50e6615`) |
-| K6 | `tests/support/vk.rs` | Wynik `wait_for_fences` sprawdzany po odczycie i zwolnieniu | **poprawione**: najpierw płot, potem `device_wait_idle`, odczyt i zwolnienie; przy błędzie obiekty są porzucane, nie zwalniane pod działającym dispatchem (`07317fa`) |
-| K7 | `salu_props.rs` | `_ => continue` po cichu pomijało opcody | **poprawione**: pominięte nazwy zbierane i porównywane z jawną listą `EXCLUDED`; każdy pozostały opcode musi się zgodzić (`91cf0e1`) |
-| K8 | `salu_props.rs` | `ssrc0` zawsze `s0` | **poprawione**: oba źródła z `source()` (inline, float, literał, także 64-bitowy literał ze znakiem) (`91cf0e1`) |
-| K9 | `io_props.rs` | ATTR tylko 0–3 | **poprawione**: 0–63, LDS do 64 KiB (`9782395`) |
-| GPU | testy różnicowe i właściwości | — | Nie są `#[ignore]`; `support::gpu` sprawdza sterownik Vulkan i `spirv-val` na początku i kończy test jednym komunikatem (`ee9bcb1`) |
+| K1 | `salu.rs` `bfe` (signed) | With width 0 the shift `w - 1` = 0xffffffff on `u64` (UB in SPIR-V, although the result is later rejected) | **fixed**: first `keep = full ∨ w == 0`, then `wm1_safe = select(keep, 0, w - 1)`; edge test of `s_bfe_i32/u32/i64/u64` with width 0 (`91cf0e1`) |
+| K2 | `salu.rs` 64-bit SOP1 path | `write_scc(c, 0, scc, false)`: id 0 and a wrong width flag | **fixed**: the real result and `wide` consistent with the result (`50e6615`) |
+| K3 | `regs.rs` `src` | `unreachable!` | **fixed**: named `CompileError::Unsupported` (`50e6615`) |
+| K4 | `regs.rs` `live` | Shift by an unmasked lane | **fixed**: `lane & 63`; the contract described at `HostAbi::lane` (`50e6615`) |
+| K5 | `lib.rs` `compile` | `insts.len() - 1` overflows for an empty block; the last instruction dropped without a check | **fixed**: `split_last`, named errors `empty program` and `the program does not end with s_endpgm` (`50e6615`) |
+| K6 | `tests/support/vk.rs` | The result of `wait_for_fences` checked after readback and release | **fixed**: fence first, then `device_wait_idle`, readback and release; on error the objects are abandoned, not released under a running dispatch (`07317fa`) |
+| K7 | `salu_props.rs` | `_ => continue` silently skipped opcodes | **fixed**: skipped names collected and compared with an explicit `EXCLUDED` list; every remaining opcode must agree (`91cf0e1`) |
+| K8 | `salu_props.rs` | `ssrc0` always `s0` | **fixed**: both sources from `source()` (inline, float, literal, also a 64-bit signed literal) (`91cf0e1`) |
+| K9 | `io_props.rs` | ATTR only 0–3 | **fixed**: 0–63, LDS up to 64 KiB (`9782395`) |
+| GPU | differential and property tests | — | Not `#[ignore]`d; `support::gpu` checks the Vulkan driver and `spirv-val` at the start and ends the test with one message (`ee9bcb1`) |
 
-### Odpowiedzi na pytania
+### Answers to the questions
 
-**K10: układ parametrów `interpolate()` (ASSUMED w stosunku do sprzętu).**
+**K10: layout of the `interpolate()` parameters (ASSUMED against the hardware).**
 
-- Przewodnik (READ, Sea Islands 10.3.2, tabela 10.1, rysunek 10.3) podaje:
+- The guide (READ, Sea Islands 10.3.2, table 10.1, figure 10.3) gives:
   - M0 = `{ 1'b0, new_prim_mask[15:1], lds_param_offset[15:0] }`;
-  - `new_prim_mask` ma jeden bit na czwórkę, a pierwsza czwórka fali zawsze zaczyna prymityw;
-  - rekord to `P0`, `P10`, `P20` po cztery kanały (+0, +16, +32 bajty);
-  - rekordy idą per prymityw w obrębie atrybutu: „Prim 0, Attribute 0”, „Prim 1, Attribute 0”,
-    „Prim 2, Attribute 0”, potem „Prim 0, Attribute 1”.
-- Wzór interpretera i ABI testowego `base + (attr · prims + prim) · 48 + chan · 4` jest odczytem
-  tego rysunku. Przewodnik nie podaje przykładu liczbowego.
-- Dodałem znaną odpowiedź wyprowadzoną ręcznie z rysunku (`interp_layout_from_figure_10_3`,
-  `763e69a`): trzy prymitywy, ATTR 2, kanał W, `v_interp_mov` P0 i `v_interp_p1`. Interpreter i
-  moduł dają wynik liczony ręcznie dla wszystkich 64 pasów.
-- Rysunek jest jednak schematem, nie specyfikacją rozmiaru. Prawdę ustali konsola (pytanie
-  dopisane do F1, `op-5ry.40`).
-- Przy okazji (READ): przewodnik podaje ATTR „0 to 32” w polu 6-bitowym. Interpreter i 8a liczą
-  wzór także dla 33–63 (ASSUMED; pytanie do F1).
-- Przewodnik wymaga też `VSRC ≠ VDST` dla `v_interp_p1`; ani interpreter, ani 8a tego nie
-  odrzucają (otwarte).
+  - `new_prim_mask` has one bit per quad, and the first quad of a wave always starts a primitive;
+  - the record is `P0`, `P10`, `P20` with four channels each (+0, +16, +32 bytes);
+  - records go per primitive within an attribute: "Prim 0, Attribute 0", "Prim 1, Attribute 0",
+    "Prim 2, Attribute 0", then "Prim 0, Attribute 1".
+- The formula of the interpreter and of the test ABI, `base + (attr · prims + prim) · 48 + chan · 4`, is a
+  reading of this figure. The guide gives no numerical example.
+- I added a known answer derived by hand from the figure (`interp_layout_from_figure_10_3`,
+  `763e69a`): three primitives, ATTR 2, channel W, `v_interp_mov` P0 and `v_interp_p1`. The interpreter and
+  the module give the hand-computed result for all 64 lanes.
+- The figure is, however, a diagram, not a specification of size. The truth will be settled by the console
+  (question added to F1, `op-5ry.40`).
+- Incidentally (READ): the guide gives ATTR "0 to 32" in a 6-bit field. The interpreter and 8a compute the
+  formula also for 33–63 (ASSUMED; question for F1).
+- The guide also requires `VSRC ≠ VDST` for `v_interp_p1`; neither the interpreter nor 8a rejects it (open).
 
-**K11: `S_CMP_EQ_U64`/`S_CMP_LG_U64` na GFX7.** Nie ma ich (READ):
+**K11: `S_CMP_EQ_U64`/`S_CMP_LG_U64` on GFX7.** They do not exist (READ):
 
-- tabela opcodów SOPC przewodnika Sea Islands (rozdz. 13) ma opcody 0–16: `S_CMP_{EQ,LG,GT,GE,
+- the SOPC opcode table of the Sea Islands guide (chapter 13) has opcodes 0–16: `S_CMP_{EQ,LG,GT,GE,
   LT,LE}_{I32,U32}`, `S_BITCMP0/1_B32/B64`, `S_SETVSKIP`;
-- zestawienie SALU (rozdz. 4) wymienia tylko `S_CMP_{EQ,NE,GT,GE,LE,LT}_{I32,U32}`;
-- w tablicy dekodera (`opcodes.rs`, SOPC: 17 nazw) też ich nie ma.
+- the SALU summary (chapter 4) lists only `S_CMP_{EQ,NE,GT,GE,LE,LT}_{I32,U32}`;
+- the decoder table (`opcodes.rs`, SOPC: 17 names) does not have them either.
 
-64-bitowe porównania skalarne pojawiają się później (GFX8, według pamięci koordynatora;
-nie sprawdzałem przewodnika GFX8). Słowo z takim opcodem dekoder odrzuca jako niezdefiniowany
-opcode.
+64-bit scalar comparisons appear later (GFX8, from the coordinator's memory; I did not check the GFX8
+guide). A word with such an opcode is rejected by the decoder as an undefined opcode.
 
-**K12: `s_movrel` poza zakresem.**
+**K12: `s_movrel` out of range.**
 
-- Przewodnik (READ, 3.6.1 „Out-of-Range Behavior”, SGPR): „Source or destination out-of-range
-  = (sgpr < 0 || (sgpr >= sgpr_size))”, „Source out-of-range: returns the value of SGPR0 (not the
-  value 0)”, „Destination out-of-range: instruction writes no SGPR result”.
-- Odczyt jako SGPR0 i pominięty zapis zgadzają się więc z przewodnikiem.
-- Różnica: przewodnik liczy zakres względem `sgpr_size`, czyli przydziału fali
-  (`PGM_RSRC1.SGPRS`), a interpreter i 8a względem 104 rejestrów architektury. Dla programu, który
-  przydziela mniej niż 104 SGPR, indeks między przydziałem a 104 daje u nas odczyt/zapis
-  zwykłego rejestru, a na sprzęcie SGPR0 / brak zapisu (READ, nie sprawdzone).
-- Zachowanie 64-bitowego `s_movrel` częściowo poza zakresem przewodnik pomija (ASSUMED:
-  każde słowo osobno).
-- Pytanie dopisane do F1 (`op-5ry.40`). Poprawka wymaga przydziału SGPR w ABI (`Launch::rsrc1`
-  z portu 8-0); zostawiam ją na decyzję.
+- The guide (READ, 3.6.1 "Out-of-Range Behavior", SGPR): "Source or destination out-of-range
+  = (sgpr < 0 || (sgpr >= sgpr_size))", "Source out-of-range: returns the value of SGPR0 (not the
+  value 0)", "Destination out-of-range: instruction writes no SGPR result".
+- The read as SGPR0 and the skipped write therefore agree with the guide.
+- Difference: the guide counts the range against `sgpr_size`, that is the wave's allocation
+  (`PGM_RSRC1.SGPRS`), while the interpreter and 8a count against the 104 architectural registers. For a
+  program that allocates fewer than 104 SGPRs, an index between the allocation and 104 gives us a read/write
+  of an ordinary register, while on hardware it is SGPR0 / no write (READ, not checked).
+- The 64-bit `s_movrel` partly out of range is skipped by the guide (ASSUMED: each word separately).
+- Question added to F1 (`op-5ry.40`). The fix requires SGPR allocation in the ABI (`Launch::rsrc1`
+  from port 8-0); I leave it for a decision.
 
-## Review koordynatora, runda 3 (2026-10-18)
+## Coordinator review, round 3 (2026-10-18)
 
-Trzy ustalenia poboczne z rundy 2 poprawione według przewodnika, po obu stronach: interpreter
-(`graphics/gcn`) i 8a. Test różnicowy dalej porównuje to samo.
+Three side findings from round 2 fixed according to the guide, on both sides: the interpreter
+(`graphics/gcn`) and 8a. The differential test still compares the same thing.
 
-| # | Miejsce | Ustalenie | Akcja |
+| # | Place | Finding | Action |
 |---|---|---|---|
-| R1 | `interp/salu.rs` `movrel`, `salu.rs` `movrel` | Zakres liczony względem 104 SGPR; przewodnik 3.6.1: `sgpr >= sgpr_size`, czyli przydziału fali | **poprawione**: interpreter dostaje przydział jako stan startowy (`Wave::sgprs`, domyślnie 104), 8a przez `HostAbi::sgpr_allocation` (jedna liczba, `Launch::rsrc1.sgprs` z portu 8-0). 64-bitowy ruch częściowo poza zakresem jest obsługiwany słowo po słowie (ASSUMED, pytanie w F1). Właściwości: połowa losowych fal ma 8–96 SGPR, osobny test 456 prób na sześciu przydziałach z M0 przy końcu przydziału (`ac9a29e`, `3e7e4b5`, `4d278cc`) |
-| R1a | `interp/salu.rs` `movrel` | Test właściwości złapał niezgodność: interpreter w 64-bitowym `s_movrels` czytał drugie słowo źródła po zapisaniu pierwszego (`s_movrels_b64 s[4:5], s[2:3]` przy M0 = 1 czyta s3, s4 i pisze s4), 8a czytał oba przed zapisem | **poprawione** w interpreterze: oba słowa źródła przed zapisem, jak każdy 64-bitowy ruch skalarny (`s_mov_b64`, saveexec). Test w `interp_api.rs` (`3179bfa`) |
-| R2 | `interp/mod.rs` `vintrp`, `io.rs` `vintrp` | ATTR powyżej zakresu przewodnika liczony wzorem | **poprawione**: ATTR > 32 to nazwany błąd (`v_interp attribute above 32`) w interpreterze i w 8a (w kompilacji) (`ac9a29e`, `3e7e4b5`) |
-| R3 | jak R2 | `VSRC = VDST` nie odrzucane | **poprawione**: nazwany błąd (`v_interp with VSRC = VDST`) po obu stronach dla `v_interp_p1_f32` i `v_interp_p2_f32`; `v_interp_mov_f32` wyłączony, bo jego VSRC to selektor, nie rejestr (`ac9a29e`, `3e7e4b5`) |
-| R4 | `tests/support/mod.rs` `spirv_val` | Testy biegną równolegle i walidowały programy o tej samej nazwie w jednym pliku (fałszywy błąd „Id is defined more than once”) | **poprawione**: plik unikalny na wywołanie (`4d278cc`) |
+| R1 | `interp/salu.rs` `movrel`, `salu.rs` `movrel` | Range counted against 104 SGPRs; guide 3.6.1: `sgpr >= sgpr_size`, that is the wave's allocation | **fixed**: the interpreter gets the allocation as start state (`Wave::sgprs`, default 104), 8a through `HostAbi::sgpr_allocation` (one number, `Launch::rsrc1.sgprs` from port 8-0). A 64-bit move partly out of range is handled word by word (ASSUMED, question in F1). Properties: half of the random waves have 8–96 SGPRs, a separate test of 456 tries on six allocations with M0 at the end of the allocation (`ac9a29e`, `3e7e4b5`, `4d278cc`) |
+| R1a | `interp/salu.rs` `movrel` | The property test caught a mismatch: the interpreter in 64-bit `s_movrels` read the second source word after writing the first (`s_movrels_b64 s[4:5], s[2:3]` with M0 = 1 reads s3, s4 and writes s4), while 8a read both before the write | **fixed** in the interpreter: both source words before the write, as in every 64-bit scalar move (`s_mov_b64`, saveexec). Test in `interp_api.rs` (`3179bfa`) |
+| R2 | `interp/mod.rs` `vintrp`, `io.rs` `vintrp` | ATTR above the guide's range computed by the formula | **fixed**: ATTR > 32 is a named error (`v_interp attribute above 32`) in the interpreter and in 8a (at compilation) (`ac9a29e`, `3e7e4b5`) |
+| R3 | as R2 | `VSRC = VDST` not rejected | **fixed**: named error (`v_interp with VSRC = VDST`) on both sides for `v_interp_p1_f32` and `v_interp_p2_f32`; `v_interp_mov_f32` excluded, because its VSRC is a selector, not a register (`ac9a29e`, `3e7e4b5`) |
+| R4 | `tests/support/mod.rs` `spirv_val` | Tests run in parallel and validated programs with the same name in one file (false error "Id is defined more than once") | **fixed**: a unique file per call (`4d278cc`) |
 
-**Granica ATTR: ≤ 32 czy < 32** (READ, przewodnik Sea Islands):
+**ATTR boundary: ≤ 32 or < 32** (READ, Sea Islands guide):
 
-- „0 to 32” w 10.3.2 (tekst i tabela 10.1) oraz „The ATTR field indicates which attribute (0-32)
-  to interpolate” przy każdym z trzech opcodów VINTRP (rozdz. 12) i w opisie formatu.
-- Pięć miejsc, wszystkie włącznie, więc ≤ 32 (33 wartości).
-- Wbrew temu `SPI_PS_INPUT_CNTL` ma 32 sloty (0–31). „32” może być błędem przewodnika (ASSUMED);
-  pytanie zostaje w F1 (`op-5ry.40`). Do jego rozstrzygnięcia obie strony przyjmują ATTR 32.
+- "0 to 32" in 10.3.2 (text and table 10.1) and "The ATTR field indicates which attribute (0-32)
+  to interpolate" at each of the three VINTRP opcodes (chapter 12) and in the format description.
+- Five places, all inclusive, so ≤ 32 (33 values).
+- Against this, `SPI_PS_INPUT_CNTL` has 32 slots (0–31). "32" may be an error in the guide (ASSUMED);
+  the question stays in F1 (`op-5ry.40`). Until it is settled, both sides accept ATTR 32.
 
-**`VSRC = VDST`:** przewodnik podaje regułę w opisie pola VSRC („VSRC must not be the same register
-as VDST because 16-bank LDS chips implement v_interp_p1 as a macro of two instructions”).
+**`VSRC = VDST`:** the guide gives the rule in the description of the VSRC field ("VSRC must not be the same register
+as VDST because 16-bank LDS chips implement v_interp_p1 as a macro of two instructions").
 
-- Uzasadnienie dotyczy `p1`, ale reguła stoi przy polu, które dla `p1` i `p2` jest rejestrem I/J.
-  Dlatego dotyczy obu (ASSUMED w części `p2`).
+- The rationale concerns `p1`, but the rule stands at the field which for `p1` and `p2` is the I/J register.
+  Therefore it applies to both (ASSUMED for the `p2` part).
 
-**Poza zakresem tej rundy** (READ, 3.6.1):
+**Outside the scope of this round** (READ, 3.6.1):
 
-- Ta sama reguła zakresu dotyczy każdego SGPR poza przydziałem („Out-of-range can occur through
-  GPR-indexing or bad programming”) i VGPR (`vgpr_size`, `v_movrel*`, 8b).
-- 8a i interpreter stosują ją dziś tylko do `s_movrel`. Zwykły operand `s50` przy 16
-  przydzielonych SGPR czyta u nas s50, a według przewodnika SGPR0. Do decyzji przy 8b.
+- The same range rule applies to every SGPR outside the allocation ("Out-of-range can occur through
+  GPR-indexing or bad programming") and to VGPRs (`vgpr_size`, `v_movrel*`, 8b).
+- 8a and the interpreter apply it today only to `s_movrel`. An ordinary operand `s50` with 16
+  allocated SGPRs reads s50 for us, while according to the guide it reads SGPR0. To be decided at 8b.
 
-Liczby po rundzie 3:
+Numbers after round 3:
 
-- biblioteka 2 153 linie (1 732 bez komentarzy i pustych), testy i harness 1 899;
-- `cargo test` w `gcn-spirv`: 9 testów; w `gcn`: wszystkie zielone, `interp_api` 7;
-- clippy `-D warnings` uruchomione na końcu w obu crate'ach.
+- library 2 153 lines (1 732 without comments and blank lines), tests and harness 1 899;
+- `cargo test` in `gcn-spirv`: 9 tests; in `gcn`: all green, `interp_api` 7;
+- clippy `-D warnings` run at the end in both crates.

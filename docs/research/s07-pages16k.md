@@ -1,226 +1,164 @@
-# S07: strona 16 KiB na FreeBSD amd64
+# S07: 16 KiB page on FreeBSD amd64
 
-Spike `op-5ry.11`. Data: 2026-10-17. Mac (M5 Pro), QEMU TCG, FreeBSD `stable/15` @
-`03d26200a599`, gałąź `spike/s07` od `2f5036d`.
+Spike `op-5ry.11`. Date: 2026-10-17. Mac (M5 Pro), QEMU TCG, FreeBSD `stable/15` @ `03d26200a599`, branch `spike/s07` from `2f5036d`.
 
-Oznaczenia:
+Labels:
 
-- **MEASURED**: konsola albo dane zmierzone.
-- **READ**: deasemblacja libkernel 11.00 albo źródła.
-- **ASSUMED**: wniosek.
+- **MEASURED**: console or measured data;
+- **READ**: disassembly of libkernel 11.00 or sources;
+- **ASSUMED**: conclusion.
 
-Adresy dotyczą `libkernel.sprx` 11.00. Odczyt deasemblacji zrobił lokalnie agent badawczy; nie
-ma tu kodu ani bajtów Sony.
+Addresses refer to `libkernel.sprx` 11.00. The disassembly reading was done locally by a research agent; there is no code or Sony bytes here.
 
-## Wynik w skrócie
+## Result in brief
 
-**16 KiB tylko w `sys/compat`: tak.** Nie trzeba haka w `vm` ani nowej łatki w drzewie FreeBSD.
+**16 KiB only in `sys/compat`: yes.** No hook in `vm` and no new patch to the FreeBSD tree is needed.
 
-- `PAGE_SIZE` kernela zostaje 4 KiB. Personality stosuje w syscallach te same reguły, które
-  FreeBSD stosuje przy swojej stronie, tylko ze stroną 16 KiB (`kernel/sys/compat/sce/sce_vm.c`,
-  125 linii kodu).
-- Wszystko, czego to wymaga, `vm` FreeBSD już ma: `MAP_ALIGNED(n)` dla wyrównanego przydziału
-  adresu, `VMFS_ALIGNED_SPACE` dla loadera, `kern_mmap`/`kern_munmap`/`kern_mprotect` z dowolnym
-  zakresem wyrównanym do 4 KiB. Własny aktywator obrazu (`imgact_sce`) i własny zapis auxv dają
-  `AT_PAGESZ`.
-- **Przesłanka spika jest nieaktualna.** `sv_pagesize` nie istnieje w `stable/15`. Strony nie
-  ustawia się per ABI w `sysentvec`; ustawia się ją w miejscach, przez które proces ją widzi.
-- **Kod Sony bierze rozmiar strony z sysctl `hw.pagesize`** (READ: `getpagesize` w libkernel;
-  ścieżka przez auxv wygląda na martwą). Konsola wypisała 16384 (MEASURED, klog
-  orbis-porting-kit). Personality odpowiada 16384 przez adapter syscalla 202.
-- **Wrappery libkernel nie wyrównują niczego dla kernela.** `mmap`, `munmap`, `mprotect` i
-  `mtypeprotect` przechodzą bez zmian (READ). Dlatego to kernel (u nas personality) musi stosować
-  reguły 16 KiB.
-- `mprotect` na fragmencie strony 16 KiB **rozszerza zakres do całej strony i nie zwraca błędu**:
-  orbsdk doc-8 zmierzył zapis na +8K, który dostał fault po `mprotect(+4K…+8K)` (MEASURED). To
-  reguła FreeBSD przy stronie 16 KiB, a nie `EINVAL`. Prototyp robi to samo. Robocze założenie
-  koordynatora („EINVAL dla munmap/mprotect na połowie strony”) jest więc sprzeczne z pomiarem:
-  `EINVAL` daje tylko `MAP_FIXED` z adresem niewyrównanym do 16 KiB (reguła FreeBSD).
+- The kernel's `PAGE_SIZE` stays 4 KiB. The personality applies in syscalls the same rules that FreeBSD applies for its own page, only with a 16 KiB page (`kernel/sys/compat/sce/sce_vm.c`, 125 lines of code).
+- Everything this requires, `vm` of FreeBSD already has: `MAP_ALIGNED(n)` for an aligned address allocation, `VMFS_ALIGNED_SPACE` for the loader, `kern_mmap`/`kern_munmap`/`kern_mprotect` with any range aligned to 4 KiB. The own image activator (`imgact_sce`) and our own auxv writing give `AT_PAGESZ`.
+- **The premise of the spike is outdated.** `sv_pagesize` does not exist in `stable/15`. Pages are not set per ABI in `sysentvec`; they are set in the places through which the process sees them.
+- **Sony code takes the page size from the sysctl `hw.pagesize`** (READ: `getpagesize` in libkernel; the auxv path looks dead). The console printed 16384 (MEASURED, klog orbis-porting-kit). The personality answers 16384 through the adapter of syscall 202.
+- **libkernel wrappers align nothing for the kernel.** `mmap`, `munmap`, `mprotect` and `mtypeprotect` pass unchanged (READ). That is why the kernel (in our case the personality) must apply the 16 KiB rules.
+- `mprotect` on a fragment of a 16 KiB page **extends the range to the whole page and returns no error**: orbsdk doc-8 measured a write at +8K that got a fault after `mprotect(+4K…+8K)` (MEASURED). This is the FreeBSD rule with a 16 KiB page, not `EINVAL`. The prototype does the same. The working assumption of the coordinator ("EINVAL for munmap/mprotect on half a page") therefore contradicts the measurement: `EINVAL` gives only `MAP_FIXED` with an address not aligned to 16 KiB (FreeBSD rule).
 
-## 1. Jak stable/15 obsługuje rozmiar strony
+## 1. How stable/15 handles the page size
 
-Sprawdzone `grep` po `sys/`:
+Checked with `grep` over `sys/`:
 
-| Miejsce | Zachowanie | Per ABI? |
+| Place | Behaviour | Per ABI? |
 |---|---|---|
-| `sv_pagesize` | **nie ma** w `struct sysentvec` (stable/15) | — |
-| `AT_PAGESZ` | `imgact_elf.c:1453` `elf_auxargs->pagesz = PAGE_SIZE`; zapisuje `sv_copyout_auxargs` | tak, przez własny aktywator i auxargs |
-| `AT_PAGESIZES` | `kern_exec.c:1844` kopiuje globalne `pagesizes[]` na stos; wskaźnik w auxv | tak, przez nadpisanie tablicy w `sv_copyout_auxargs` |
-| `hw.pagesize` | `kern_mib.c:177` `SYSCTL_INT … PAGE_SIZE`, stała globalna | nie; potrzebny adapter `__sysctl` w personality |
-| `hw.pagesizes` | `kern_mib.c:258`, globalne (z wariantem 32-bit) | nie (prototyp go nie zmienia) |
-| `kern_mmap` | `pageoff` z `pos & PAGE_MASK`; długość zaokrąglana; `MAP_FIXED` z niezgodnym offsetem → `EINVAL`; `MAP_ALIGNED(n)` z `n ≥ PAGE_SHIFT` | adapter liczy to samo dla 16 KiB i woła `kern_mmap` z zakresem wyrównanym do 16 KiB |
-| `kern_munmap`, `kern_mprotect` | adres zaokrąglany w dół, koniec w górę do `PAGE_SIZE`; bez `EINVAL` za brak wyrównania | adapter robi to samo dla 16 KiB |
-| `imgact_elf` | `maxsalign` i ASLR z `pagesizes[]` | nie dotyczy; obrazy Sony ładuje `imgact_sce`/`sce_dynlib` |
+| `sv_pagesize` | **does not exist** in `struct sysentvec` (stable/15) | — |
+| `AT_PAGESZ` | `imgact_elf.c:1453` `elf_auxargs->pagesz = PAGE_SIZE`; written by `sv_copyout_auxargs` | yes, through own activator and auxargs |
+| `AT_PAGESIZES` | `kern_exec.c:1844` copies the global `pagesizes[]` onto the stack; pointer in auxv | yes, through overwriting the table in `sv_copyout_auxargs` |
+| `hw.pagesize` | `kern_mib.c:177` `SYSCTL_INT … PAGE_SIZE`, global constant | no; an `__sysctl` adapter in the personality is needed |
+| `hw.pagesizes` | `kern_mib.c:258`, global (with a 32-bit variant) | no (the prototype does not change it) |
+| `kern_mmap` | `pageoff` from `pos & PAGE_MASK`; length rounded up; `MAP_FIXED` with a mismatched offset → `EINVAL`; `MAP_ALIGNED(n)` with `n ≥ PAGE_SHIFT` | the adapter computes the same for 16 KiB and calls `kern_mmap` with a range aligned to 16 KiB |
+| `kern_munmap`, `kern_mprotect` | address rounded down, end rounded up to `PAGE_SIZE`; no `EINVAL` for lack of alignment | the adapter does the same for 16 KiB |
+| `imgact_elf` | `maxsalign` and ASLR from `pagesizes[]` | not applicable; Sony images are loaded by `imgact_sce`/`sce_dynlib` |
 
-Co per-ABI rozmiar strony daje „za darmo”: nic, bo mechanizmu nie ma. Co daje tylko
-personality: wszystko, co proces widzi (auxv, sysctl, wyniki i błędy syscalli pamięci).
+What a per-ABI page size gives "for free": nothing, because the mechanism does not exist. What only the personality gives: everything the process sees (auxv, sysctl, results and errors of memory syscalls).
 
-Czego personality nie zmienia i co jest niewidoczne:
+What the personality does not change and what is invisible:
 
-- Wewnętrzna granulacja 4 KiB: faulty, rozrost stosu, strona współdzielona 4 KiB na górze
-  przestrzeni.
-- Mapowania tworzone przez kernel poza syscallami personality: stos z `exec_map_stack`, strona
-  współdzielona.
+- The internal 4 KiB granularity: faults, stack growth, the shared 4 KiB page at the top of the address space.
+- Mappings created by the kernel outside the personality's syscalls: the stack from `exec_map_stack`, the shared page.
 
-Proces nie dostaje do nich adresu, który mógłby zinterpretować inaczej (ASSUMED; zakresy stosu
-i strony współdzielonej są wyrównane do 4 KiB, ale proces Sony ich nie unmapuje).
+The process does not get an address to them that it could interpret differently (ASSUMED; the stack and shared-page ranges are aligned to 4 KiB, but the Sony process does not unmap them).
 
-## 2. Czego oczekuje kod Sony
+## 2. What Sony code expects
 
-Szczegóły i adresy są w raporcie agenta (podsumowanie niżej).
+Details and addresses are in the agent's report (summary below).
 
-- **`getpagesize`** (`k+AXqu2-eBc`, 0xfbd0, READ) robi to samo co algorytm FreeBSD:
-  1. zwraca zapamiętaną wartość, jeśli jest;
-  2. inaczej woła `_elf_aux_info(AT_PAGESZ)`;
-  3. inaczej woła **sysctl {6, 7}** (202).
+- **`getpagesize`** (`k+AXqu2-eBc`, 0xfbd0, READ) does the same as the FreeBSD algorithm:
+  1. returns the remembered value, if there is one;
+  2. otherwise calls `_elf_aux_info(AT_PAGESZ)`;
+  3. otherwise calls **sysctl {6, 7}** (202).
 
-  Wskaźnika auxv, który czyta `_elf_aux_info` (0x8e460), nikt w libkernel nie zapisuje. Ścieżka
-  auxv jest więc martwa, a działa sysctl (READ z braku zapisującego; ASSUMED, że nic spoza tekstu
-  go nie ustawia).
-- `sysconf(_SC_PAGESIZE)` woła `getpagesize`; `_SC_THREAD_STACK_MIN` to stałe 0x4000. Wątki
-  odrzucają stos < 16 KiB (READ; MEASURED w orbsdk doc-8).
-- rtld w libkernel sam używa masek 0x3fff przy rezerwacji i mapowaniu własnej pamięci (READ).
-- **Wrappery bez kontroli:** `mmap`, `munmap`, `mprotect`, `sceKernelMmap/Munmap/Mprotect`,
-  `sceKernelMtypeprotect` (READ).
-- **Wrappery z kontrolą (odrzucają 0x80020016):** `MapFlexibleMemory`, `MapNamedFlexibleMemory`,
-  `ReleaseFlexibleMemory`, `MapDirectMemory`, `ReserveVirtualRange`, `MapSanitizerShadowMemory`.
-  Sprawdzają długość, a większość także adres. `MapFlexibleMemory` nie sprawdza adresu.
-  `ReserveVirtualRange` przepuszcza długość 0 (READ).
-- **Flagi i ochrona Sony w 477** (READ; nazwy w cudzysłowie to konwencja społeczności):
-  - 0x80 „NO_OVERWRITE”;
-  - 0x100 „VOID” (z fd −1, bez `MAP_ANON`);
-  - **0x2000 „SYSTEM” (koliduje z `MAP_GUARD` FreeBSD)**;
+  No one in libkernel writes the auxv pointer that `_elf_aux_info` (0x8e460) reads. The auxv path is therefore dead, and the sysctl works (READ from the lack of a writer; ASSUMED that nothing outside the text sets it).
+- `sysconf(_SC_PAGESIZE)` calls `getpagesize`; `_SC_THREAD_STACK_MIN` is the constant 0x4000. Threads reject a stack < 16 KiB (READ; MEASURED in orbsdk doc-8).
+- rtld in libkernel itself uses the masks 0x3fff when reserving and mapping its own memory (READ).
+- **Wrappers without checks:** `mmap`, `munmap`, `mprotect`, `sceKernelMmap/Munmap/Mprotect`, `sceKernelMtypeprotect` (READ).
+- **Wrappers with checks (they reject with 0x80020016):** `MapFlexibleMemory`, `MapNamedFlexibleMemory`, `ReleaseFlexibleMemory`, `MapDirectMemory`, `ReserveVirtualRange`, `MapSanitizerShadowMemory`. They check the length, and most also the address. `MapFlexibleMemory` does not check the address. `ReserveVirtualRange` passes length 0 (READ).
+- **Flags and Sony protection in 477** (READ; names in quotes are community conventions):
+  - 0x80 "NO_OVERWRITE";
+  - 0x100 "VOID" (with fd −1, without `MAP_ANON`);
+  - **0x2000 "SYSTEM" (collides with FreeBSD's `MAP_GUARD`)**;
   - 0x200000;
-  - 0x400000 „NO_COALESCE”;
-  - ochrona 0x10 i 0x20 (GPU);
-  - `MAP_ALIGNED(≥14)` z `ReserveVirtualRange` i `MapDirectMemory`;
-  - `MAP_ANON` bez `SHARED` i bez `PRIVATE` z wrapperów flexible memory.
-- **Obrazy Sony** (READ, wszystkie 413 modułów `/system/common/lib` 11.00):
-  - każdy `PT_LOAD` (826) i `PT_SCE_RELRO` (413) ma `p_align = 0x4000` oraz `vaddr` i offset
-    wyrównane do 16 KiB;
-  - żaden segment nie dzieli strony 16 KiB z innym;
-  - `p_memsz` prawie nigdy nie jest wielokrotnością 16 KiB, a następny segment zaczyna się
-    dokładnie od zaokrąglenia w górę;
-  - komunikat „rtld: segment #2 … is not page aligned” (doc-9, MEASURED) wskazuje, że loader
-    konsoli wymaga 16 KiB (ASSUMED: kernel).
-- **unemups4** (READ): wyrównuje tylko przydział „gdziekolwiek”, unmap robi w 4 KiB, mprotect nic
-  nie egzekwuje, `sysconf` zwraca 4096, a auxv jest pusty. Jako wyrocznia dla 16 KiB się nie
-  nadaje.
+  - 0x400000 "NO_COALESCE";
+  - protection 0x10 and 0x20 (GPU);
+  - `MAP_ALIGNED(≥14)` with `ReserveVirtualRange` and `MapDirectMemory`;
+  - `MAP_ANON` without `SHARED` and without `PRIVATE` from the flexible memory wrappers.
+- **Sony images** (READ, all 413 modules of `/system/common/lib` 11.00):
+  - every `PT_LOAD` (826) and `PT_SCE_RELRO` (413) has `p_align = 0x4000` and `vaddr` and offset aligned to 16 KiB;
+  - no segment shares a 16 KiB page with another;
+  - `p_memsz` is almost never a multiple of 16 KiB, and the next segment starts exactly at the rounding up;
+  - the message "rtld: segment #2 … is not page aligned" (doc-9, MEASURED) shows that the console loader requires 16 KiB (ASSUMED: kernel).
+- **unemups4** (READ): aligns only the "anywhere" allocation, unmap works in 4 KiB, mprotect enforces nothing, `sysconf` returns 4096, and auxv is empty. It is not usable as an oracle for 16 KiB.
 
-## 3. Prototyp
+## 3. Prototype
 
-`kernel/sys/compat/sce/sce_vm.c` (125 linii kodu):
+`kernel/sys/compat/sce/sce_vm.c` (125 lines of code):
 
 - **477 `orbis_mmap`:**
   - `len == 0` → `EINVAL`;
-  - bez `SHARED`/`PRIVATE` → `PRIVATE`;
-  - `pageoff = pos & 0x3fff`, długość zaokrąglona do 16 KiB;
-  - `MAP_FIXED` z adresem minus `pageoff` niewyrównanym → `EINVAL`;
-  - bez `MAP_FIXED` dodaje `MAP_ALIGNED(14)` (chyba że proces poprosił o większe), a podpowiedź
-    zaokrągla w górę;
-  - wynik + `pageoff`.
+  - without `SHARED`/`PRIVATE` → `PRIVATE`;
+  - `pageoff = pos & 0x3fff`, length rounded to 16 KiB;
+  - `MAP_FIXED` with the address minus `pageoff` not aligned → `EINVAL`;
+  - without `MAP_FIXED` adds `MAP_ALIGNED(14)` (unless the process asked for more), and the hint is rounded up;
+  - result + `pageoff`.
 
-  Bity Sony z listy wyżej (w tym 0x2000) są logowane i dają `EINVAL` do S02. Nie są przekazywane
-  jako ich znaczenie we FreeBSD.
-- **73 `orbis_munmap`, 74 `orbis_mprotect`:** zakres rozszerzony do całych stron 16 KiB, potem
-  `kern_munmap`/`kern_mprotect`. `munmap` z długością 0 → `EINVAL` (jak FreeBSD).
-- **202 `orbis_sysctl`:** `{CTL_HW, HW_PAGESIZE}` → 16384, reszta przez `sys___sysctl`. Asercja
-  sprawdza, że struktury argumentów są te same.
-- **auxv:** `imgact_sce` daje `Elf_Auxargs` z `pagesz = 16384`. Personality opakowuje natywny
-  `sv_copyout_auxargs` i nadpisuje tablicę `AT_PAGESIZES` na `{16384, 2 MiB, 0}`.
-- **Loader S04** (`sce_dynlib.c`): zakres obrazu i ochrona segmentów są liczone w stronach 16 KiB,
-  a moduły trafiają pod adres wyrównany do 16 KiB (`VMFS_ALIGNED_SPACE(14)`). Obrazy Sony mają
-  `p_align` 0x4000 i nie dzielą stron (wyżej), więc ochrona per segment w stronach 16 KiB jest
-  jednoznaczna.
+  The Sony bits from the list above (including 0x2000) are logged and give `EINVAL` up to S02. They are not passed on with their meaning in FreeBSD.
+- **73 `orbis_munmap`, 74 `orbis_mprotect`:** the range extended to whole 16 KiB pages, then `kern_munmap`/`kern_mprotect`. `munmap` with length 0 → `EINVAL` (as in FreeBSD).
+- **202 `orbis_sysctl`:** `{CTL_HW, HW_PAGESIZE}` → 16384, the rest through `sys___sysctl`. An assertion checks that the argument structures are the same.
+- **auxv:** `imgact_sce` gives `Elf_Auxargs` with `pagesz = 16384`. The personality wraps the native `sv_copyout_auxargs` and overwrites the `AT_PAGESIZES` table with `{16384, 2 MiB, 0}`.
+- **Loader S04** (`sce_dynlib.c`): the image range and the protection of segments are counted in 16 KiB pages, and modules are placed at an address aligned to 16 KiB (`VMFS_ALIGNED_SPACE(14)`). Sony images have `p_align` 0x4000 and do not share pages (above), so per-segment protection in 16 KiB pages is unambiguous.
 
-Zmiany w drzewie FreeBSD poza ADR-011: **żadne**.
+Changes in the FreeBSD tree outside ADR-011: **none**.
 
-### Testy (`tests/orbis/run.py`: 32/32, było 28)
+### Tests (`tests/orbis/run.py`: 32/32, was 28)
 
-`tests/orbis/images/pages.c` (14 sprawdzeń, wszystkie ok):
+`tests/orbis/images/pages.c` (14 checks, all ok):
 
 - auxv `AT_PAGESZ` = 16384, `AT_PAGESIZES[0]` = 16384, sysctl `hw.pagesize` = 16384;
-- 8 × mmap bez `MAP_FIXED` daje adresy wyrównane do 16 KiB;
-- mmap(0x1000) mapuje całą stronę 16 KiB (bajt 0x3fff można zapisać);
-- `MAP_FIXED` na +0x1000 → `EINVAL`;
-- munmap 4 KiB w środku strony usuwa całą stronę 16 KiB (`MAP_FIXED|MAP_EXCL` w tym miejscu się
-  udaje);
-- mprotect 16 bajtów i powrót do RW działają;
-- długość 0 → `EINVAL`;
-- `MAP_ANON` bez `SHARED`/`PRIVATE` działa;
-- flaga 0x2000 → `EINVAL`.
+- 8 × mmap without `MAP_FIXED` gives addresses aligned to 16 KiB;
+- mmap(0x1000) maps the whole 16 KiB page (byte 0x3fff can be written);
+- `MAP_FIXED` at +0x1000 → `EINVAL`;
+- munmap of 4 KiB in the middle removes the whole 16 KiB page (`MAP_FIXED|MAP_EXCL` succeeds there);
+- mprotect of 16 bytes and back to RW work;
+- length 0 → `EINVAL`;
+- `MAP_ANON` without `SHARED`/`PRIVATE` works;
+- flag 0x2000 → `EINVAL`.
 
-`pages_mprotect.c`: `mprotect(+0x2000, 0x10, R)`, potem zapis na bajt 0 kończy się SIGBUS (kod
-wyjścia 138), czyli ochrona objęła całą stronę 16 KiB. Tak samo zachowała się konsola w doc-8.
+`pages_mprotect.c`: `mprotect(+0x2000, 0x10, R)`, then a write to byte 0 ends with SIGBUS (exit code 138), so the protection covered the whole 16 KiB page. The console behaved the same in doc-8.
 
-Eksperymenty konsolowe uruchomione też w VM przez exp-loader:
+Console experiments also run in the VM through exp-loader:
 
-- `pages16k` daje klog w formacie konsoli (`runs/<data>-pages16k/run.klog`): P1 `value 16384`,
-  P2 `low14 0x0` ×8, P3 `rc 22`, P6 `rc 22` ×2, P7 zapis bajtu 0x3fff się udaje;
-- `pages16k_unmap` dostaje fault przy odczycie bajtu 0 po munmap(+0x1000, 0x1000), czyli usunięta
-  została cała strona.
+- `pages16k` gives a klog in the console format (`runs/<data>-pages16k/run.klog`): P1 `value 16384`, P2 `low14 0x0` ×8, P3 `rc 22`, P6 `rc 22` ×2, P7 write of byte 0x3fff succeeds;
+- `pages16k_unmap` gets a fault when reading byte 0 after munmap(+0x1000, 0x1000), that is, the whole page was removed.
 
-Wszystkie 28 wcześniejszych sprawdzeń zostaje zielone. Jedna nazwa sondy się zmieniła, bo munmap
-jest teraz adapterem: `syscall:orbis:orbis_munmap` (op-bmr.6).
+All 28 earlier checks stay green. One probe name changed, because munmap is now an adapter: `syscall:orbis:orbis_munmap` (op-bmr.6).
 
-## 4. Interakcja z loaderem S04
+## 4. Interaction with the S04 loader
 
-- Obrazy Sony mają `p_align` 0x4000 i segmenty wyrównane do 16 KiB (READ, 413 modułów). Loader
-  musi: (1) mapować w całych stronach 16 KiB (robi); (2) dawać modułom bazę wyrównaną do 16 KiB
-  (robi); (3) odrzucać segment niewyrównany do 16 KiB tak jak konsola. Tego jeszcze nie robi:
-  komunikat z doc-9 sugeruje błąd 0x80aa001a przy spawn. To M2 (op-s98.1).
-- Ostatnia częściowa strona 16 KiB modułu należy do niego. Nic innego nie może tam trafić; loader
-  to zapewnia, rezerwując całe strony.
+- Sony images have `p_align` 0x4000 and segments aligned to 16 KiB (READ, 413 modules). The loader must: (1) map in whole 16 KiB pages (it does); (2) give modules a base aligned to 16 KiB (it does); (3) reject a segment not aligned to 16 KiB as the console does (it does not do this yet: the message from doc-9 suggests error 0x80aa001a at spawn). This is M2 (op-s98.1).
+- The last partial 16 KiB page of a module belongs to it. Nothing else may land there; the loader ensures this by reserving whole pages.
 
-## 5. Eksperymenty na konsolę (`tests/experiments/`, `.expected` puste)
+## 5. Console experiments (`tests/experiments/`, `.expected` empty)
 
 - `pages16k.c`:
   - P1: sysctl `hw.pagesize`;
-  - P2: wyrównanie 8 mmapów;
-  - P3: niewyrównany `MAP_FIXED`;
-  - P4: munmap połowy strony plus mprotect (słaby test: FreeBSD 15 nie zgłasza błędu mprotect na
-    dziurze);
-  - P5: mprotect 16 bajtów;
-  - P6: długość 0;
-  - P7 (ostatni, może zakończyć run): zapis bajtu 0x3fff po mmap(0x1000).
+  - P2: alignment of 8 mmaps;
+  - P3: unaligned `MAP_FIXED`;
+  - P4: munmap of half a page plus mprotect (a weak test: FreeBSD 15 reports no mprotect error on a hole);
+  - P5: mprotect of 16 bytes;
+  - P6: length 0;
+  - P7 (last, may end the run): write of byte 0x3fff after mmap(0x1000).
 
-  W VM zgodne z założeniami, a wynik VM jest zapisany w formacie klogu do porównania.
-- `pages16k_unmap.c`: munmap(+0x1000, 0x1000), potem odczyt bajtu 0. Fault oznacza 16 KiB
-  (zachowanie VM); wartość 0x5a oznaczałaby 4 KiB.
-- Dalsze pomiary od agenta (opisane, niezaimplementowane):
-  - zrzut auxv z własnego crt (czy kernel daje `AT_PAGESZ`);
-  - `MAP_ALIGNED(12/13)` (`EINVAL` oznacza, że wewnętrzny `PAGE_SHIFT` to 14);
-  - mmap pliku z offsetem 0x1000;
-  - które bity Sony kernel przyjmuje;
-  - `ReserveVirtualRange` z długością 0;
-  - `MapDirectMemory2` z długością 0x1000;
+  In the VM it agrees with the assumptions, and the VM result is saved in the klog format for comparison.
+- `pages16k_unmap.c`: munmap(+0x1000, 0x1000), then a read of byte 0. A fault means 16 KiB (VM behaviour); the value 0x5a would mean 4 KiB.
+- Further measurements by the agent (described, not implemented):
+  - a dump of auxv from our own crt (whether the kernel gives `AT_PAGESZ`);
+  - `MAP_ALIGNED(12/13)` (`EINVAL` means the internal `PAGE_SHIFT` is 14);
+  - mmap of a file with offset 0x1000;
+  - which Sony bits the kernel accepts;
+  - `ReserveVirtualRange` with length 0;
+  - `MapDirectMemory2` with length 0x1000;
   - `sceKernelGetPhysPageSize` (677).
 
-## 6. Konflikty z architekturą
+## 6. Conflicts with the architecture
 
-1. **Rozdział 05, Decyzje, „Personality wyrównuje adresy i długości mmap/munmap/mprotect do
-   16 KiB i zwraca 16384 z getpagesize i sysctl hw.pagesize. Jak dokładnie, ustala S07”.**
-   Proponowane zdanie: „Personality stosuje w 477, 73 i 74 reguły FreeBSD z rozmiarem strony
-   16 KiB: długości i zakresy rozszerzane do całych stron 16 KiB, przydział adresu wyrównany do
-   16 KiB (`MAP_ALIGNED(14)`), `EINVAL` tylko dla niewyrównanego `MAP_FIXED` i długości 0
-   (mprotect: MEASURED doc-8). `hw.pagesize` = 16384 przez adapter 202 (z niego czyta
-   `getpagesize` libkernel), `AT_PAGESZ` = 16384 w auxv. Bez zmian w `vm`.”
-2. **Rozdział 05, „getpagesize”.** `getpagesize` to funkcja libkernel w userspace, a nie syscall.
-   Kontraktem jest sysctl `{CTL_HW, HW_PAGESIZE}`.
-3. **Bead S07, „sv_pagesize”.** Takie pole nie istnieje w stable/15; trzeba to poprawić w opisie,
-   jeśli bead będzie cytowany.
-4. **Rozdział 05 i S02.** Bity Sony w 477 (0x80, 0x100, 0x2000, 0x200000, 0x400000; ochrona
-   0x10/0x20) i brak `SHARED`/`PRIVATE` należą do kontraktu flexible i direct memory.
-   **0x2000 = „MAP_SYSTEM” koliduje z `MAP_GUARD`**, więc adapter musi tłumaczyć bity, a nie je
-   przepuszczać. Prototyp odrzuca je z logiem.
-5. **Rozdział 04 (loader).** Segment niewyrównany do 16 KiB powinien dawać błąd spawn jak na
-   konsoli (0x80aa001a, doc-9), a nie mapowanie.
-6. **ADR-011.** Brak nowych haków.
+1. **Chapter 05, Decisions, "The personality aligns the addresses and lengths of mmap/munmap/mprotect to 16 KiB and returns 16384 from getpagesize and the sysctl hw.pagesize. How exactly, S07 establishes".**
+   Proposed sentence: "The personality applies in 477, 73 and 74 the FreeBSD rules with a page size of 16 KiB: lengths and ranges extended to whole 16 KiB pages, address allocation aligned to 16 KiB (`MAP_ALIGNED(14)`), `EINVAL` only for an unaligned `MAP_FIXED` and length 0 (mprotect: MEASURED doc-8). `hw.pagesize` = 16384 through adapter 202 (`getpagesize` of libkernel reads it from there), `AT_PAGESZ` = 16384 in auxv. No change in `vm`."
+2. **Chapter 05, "getpagesize".** `getpagesize` is a libkernel function in userspace, not a syscall. The contract is the sysctl `{CTL_HW, HW_PAGESIZE}`.
+3. **Bead S07, "sv_pagesize".** Such a field does not exist in stable/15; it must be corrected in the description if the bead is cited.
+4. **Chapter 05 and S02.** The Sony bits in 477 (0x80, 0x100, 0x2000, 0x200000, 0x400000; protection 0x10/0x20) and the lack of `SHARED`/`PRIVATE` belong to the contract of flexible and direct memory. **0x2000 = "MAP_SYSTEM" collides with `MAP_GUARD`**, so the adapter must translate the bits, not pass them through. The prototype rejects them with a log.
+5. **Chapter 04 (loader).** A segment not aligned to 16 KiB should give a spawn error as on the console (0x80aa001a, doc-9), not a mapping.
+6. **ADR-011.** No new hooks.
 
-## Kroki na Legionie
+## Steps on the Legion
 
 `ACCEL=kvm python3 tests/orbis/run.py`.
 
-## Czas
+## Time
 
-Około 1,5 godziny przy limicie 3 dni.
+About 1.5 hours against a limit of 3 days.

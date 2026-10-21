@@ -86,7 +86,7 @@ mkdir -p "$MAKEOBJDIRPREFIX"
 
 LOCK=$MAKEOBJDIRPREFIX/image.lock
 child=""
-# The start time of a process, the same in every locale (the default gives "pon. 19 paź …").
+# The start time of a process, the same in every locale (LC_ALL=C fixes the date format).
 lstart() {
 	LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//'
 }

@@ -1,0 +1,49 @@
+# ADR-010 — Minimum of moving parts
+
+Status: accepted
+
+## Decision
+
+Every moving part (process, protocol, format, build) requires a justification. Our own processes in userspace are only the supervisor (`opsupervisor`) and the GPU runtime (`opgpu`).
+
+## Consequences
+
+Accepted consequences:
+
+- dynlib in the kernel (ADR-004);
+- the Sony file tree from a jail and nullfs, without path translation in the kernel (spike S18);
+- DTrace (`systrace_orbis` and SDT probes) as the only tracing mechanism (S17);
+- ATF/Kyua from the FreeBSD base as the test framework in the guest;
+- the contract generator in OpenProspero (`tools/contracts`), not in OrbAtlas, until a second consumer needs it;
+- equeue as kqueue with Sony filters (hypothesis, S03).
+
+Details, plan B and the scope of each decision are described in `docs/architecture/` in the repository (risk map in `15-risks.md`), and the spikes are in beads (epic `op-5ry`).
+
+## Re-evaluation
+
+When a spike of „large” scope overturns its hypothesis.
+
+## Amendments
+
+- 2026-10-21 (owner decision, `op-5xv.5` closed): ATF/Kyua is dropped as a target, superseding
+  the guest test framework consequence above. The host runner `tests/orbis/run.py` and guest test
+  programs reporting through COM2 remain the test setup (chapter 12).
+
+- 2026-10-21 (owner decision, `op-gf6.24`): the privileges of Sony processes are limited by a FreeBSD
+  jail, which this ADR already names as the sandbox mechanism, and not by a MAC hook or per-syscall
+  adapters (this replaces D3 of `docs/research/m1-privileged.md`). The kernel refuses to exec a Sony
+  image outside a jail; no knob for prison0 (no legitimate case: test runner, SysCore boot under the
+  supervisor and manual eboot runs all use the jail). Step 1 adds no moving part: the jail is
+  described in `/etc/jail.conf` (`tools/build/jail.conf`) and created by `rc.d/jail`; `opsupervisor`
+  takes it over in op-gf6.20. Details: `docs/research/m3-sony-jail.md`.
+
+## Sources
+
+- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- [Architecture README](../architecture/README.md) (overriding principle, inventory of moving parts),
+  [15 Risks and spikes](../architecture/15-risks.md), [09 Graphics](../architecture/09-graphics.md).
+- Spike S03 (`op-5ry.7`): [s03-equeue.md](../research/s03-equeue.md).
+- Spike S17 (`op-5ry.21`): [s17-systrace-orbis.md](../research/s17-systrace-orbis.md).
+- Spike S18 (`op-5ry.22`): open, without a research note.
+- [ADR-004](ADR-004-dynlib-contract.md).
+- `op-gf6.24`: [m3-sony-jail.md](../research/m3-sony-jail.md).

@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Mikołaj Mikołajczyk
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Floating-point building blocks on `u32` bit patterns (chapter 09, "Arytmetyka
-//! zmiennoprzecinkowa hosta"; `docs/research/s21-metal-float.md`).
+//! Floating-point building blocks on `u32` bit patterns (chapter 09, "Host
+//! floating-point arithmetic"; `docs/research/s21-metal-float.md`).
 //!
 //! The host (MEASURED on M5 Pro / MoltenVK 1.4.2, S21) flushes f32 denormals on input and
 //! output whatever the module declares, returns a canonical NaN from arithmetic, and gives

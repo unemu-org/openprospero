@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Process identity of Sony processes (authinfo, process type), op-gf6.5.
- * Chapter 08 "Uprawnienia"; design, evidence and assumptions:
+ * Chapter 08 "Permissions"; design, evidence and assumptions:
  * docs/research/m3-authinfo.md. The values come only from
  * runtime/policies/authinfo.toml (generated sce_authinfo_policy.h).
  */

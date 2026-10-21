@@ -1,283 +1,270 @@
-# M0: przypięte źródła i odtwarzalność buildu (`op-bmr.40`)
+# M0: pinned sources and build reproducibility (`op-bmr.40`)
 
-Stan: zrobione (M5 Pro, macOS, TCG). Oznaczenia: **MEASURED** (zmierzone), **READ**
-(przeczytane w źródle), **ASSUMED** (założone).
+Status: done (M5 Pro, macOS, TCG). Labels: **MEASURED** (measured), **READ** (read in the
+source), **ASSUMED** (assumed).
 
-**Wynik w skrócie (MEASURED):** dwa buildy kernela z czystego obj dają bajt w bajt te same 2592
-pliki (`kernel`, `kernel.full`, `kernel.debug`, każdy `*.ko`, `*.ko.full`, `*.ko.debug`), także
-z checkoutu repozytorium pod inną ścieżką. Dwa obrazy z tego samego obj mają te same 40 149
-plików w drzewie stage i ten sam system plików UFS; różnią się tylko identyfikatorami GPT
-(GUID dysku, GUID-y dwóch partycji i dwie sumy CRC), bo `mkimg` na macOS bierze UUID z
-`uuid_generate_time` i ignoruje `-t`.
+**Summary (MEASURED):** two kernel builds from a clean obj give byte for byte the same 2592
+files (`kernel`, `kernel.full`, `kernel.debug`, every `*.ko`, `*.ko.full`, `*.ko.debug`), also
+from a repository checkout at a different path. Two images from the same obj have the same 40 149
+files in the stage tree and the same UFS file system; they differ only in GPT identifiers
+(disk GUID, GUIDs of the two partitions and two CRC sums), because `mkimg` on macOS takes the UUID
+from `uuid_generate_time` and ignores `-t`.
 
-## Co jest przypięte
+## What is pinned
 
-Plik `tools/pins` (do wczytania z powłoki) trzyma:
+The file `tools/pins` (to be sourced from the shell) holds:
 
-| Źródło | Pin | Łatki |
+| Source | Pin | Patches |
 |---|---|---|
-| FreeBSD `stable/15` (`https://git.freebsd.org/src.git`) | `03d26200a599dfab5dfe4a1b5f1d2356d6210ef7` (2026-10-15 20:44:46 −0700, „MFC: MFV: zlib: Fix buffer overflow bug …”) | `systrace-abi-header`, `macos-libsysdecode-mktables` (tylko macOS) z `tools/build/patches/` |
-| QEMU (`https://gitlab.com/qemu-project/qemu.git`) | `v11.1.2`, `4fc49f46dc95d4a27de2509e7fceb2931e91faeb` | `vhost-user-kick-pipe` (domyślna, ADR-011); `vhost-user-base-reconnect` opcjonalna (`QEMU_EXTRA`, `op-5ry.34`) z `tools/qemu/patches/` |
+| FreeBSD `stable/15` (`https://git.freebsd.org/src.git`) | `03d26200a599dfab5dfe4a1b5f1d2356d6210ef7` (2026-10-15 20:44:46 −0700, „MFC: MFV: zlib: Fix buffer overflow bug …”) | `systrace-abi-header`, `macos-libsysdecode-mktables` (macOS only) from `tools/build/patches/` |
+| QEMU (`https://gitlab.com/qemu-project/qemu.git`) | `v11.1.2`, `4fc49f46dc95d4a27de2509e7fceb2931e91faeb` | `vhost-user-kick-pipe` (default, ADR-011); `vhost-user-base-reconnect` optional (`QEMU_EXTRA`, `op-5ry.34`) from `tools/qemu/patches/` |
 
-- Przypięte to, na czym stoją checkouty (READ, `git reflog`): `freebsd-src` od klonu 2026-10-16
-  nie ruszał się z `03d26200a`, `qemu-src` od klonu 2026-10-17 z `4fc49f4`. Wszystkie buildy i
-  testy od tego czasu szły z tych commitów; że obejmuje to ostatnie zielone testy na `main`, to
-  ASSUMED (z dat, nie z logów).
-- Stan checkoutów (MEASURED): w `freebsd-src` zmienione są tylko dwa pliki obu łatek; w
-  `qemu-src` nałożone są `vhost-user-kick-pipe` i `vhost-user-base-reconnect` (build z
-  `QEMU_EXTRA`). QEMU z Homebrew w `PATH` to też 11.1.2 (boot i testy ABI go używają).
+- What is pinned is what the checkouts stand on (READ, `git reflog`): `freebsd-src` has not moved
+  from `03d26200a` since the clone of 2026-10-16, `qemu-src` has not moved from `4fc49f4` since the
+  clone of 2026-10-17. All builds and tests since then ran from these commits; that this covers the
+  last green tests on `main` is ASSUMED (from dates, not from logs).
+- State of the checkouts (MEASURED): in `freebsd-src` only the two files of both patches are changed;
+  in `qemu-src` `vhost-user-kick-pipe` and `vhost-user-base-reconnect` are applied (build with
+  `QEMU_EXTRA`). QEMU from Homebrew on `PATH` is also 11.1.2 (boot and ABI tests use it).
 
-## Sprawdzanie pinu (po review rundy 1)
+## Checking the pin (after review round 1)
 
-Wszystkie sprawdzenia są w `tools/pins`, a `build.sh`, `mkimage.sh`, `build-qemu-macos.sh` i
-`check.sh` je wołają. Błędy mają nazwy („pin mismatch: …”, „patch error: …”).
-`OP_PIN_OVERRIDE=1` zamienia „pin mismatch” w ostrzeżenie; błędu łatki nie zamienia.
+All checks are in `tools/pins`, and `build.sh`, `mkimage.sh`, `build-qemu-macos.sh` and `check.sh`
+call them. Errors have names („pin mismatch: …”, „patch error: …”).
+`OP_PIN_OVERRIDE=1` turns "pin mismatch" into a warning; it does not turn a patch error into one.
 
-- `pin_check`: checkout pod innym commitem.
-- Łatki z nazwanych list (`FREEBSD_PATCHES`, `QEMU_PATCHES`, `QEMU_OPTIONAL_PATCHES`), nie z
-  `*.patch`: plik `.patch` w katalogu łatek bez nazwy w `tools/pins` to błąd, nazwa bez pliku też.
-  `QEMU_EXTRA` przyjmuje tylko łatki z `QEMU_OPTIONAL_PATCHES`.
-- `freebsd_tree_check` (`build.sh` po nałożeniu łatek, `mkimage.sh`, `check.sh`): drzewo to
-  dokładnie commit pod pinem plus łatki w mocy na tym hoście, **po treści**:
-  - pliki, których łatki nie dotykają: bez zmian, bez plików nieśledzonych i bez plików
-    ignorowanych (`git status --porcelain --untracked-files=all --ignored=matching`, prawdziwy
-    indeks, więc szybko). Drzewo pod pinem nie ma żadnego pliku ignorowanego (MEASURED: 0
-    wpisów `!!`, 0,3 s), więc każdy taki plik to błąd;
-  - pliki, których łatki dotykają: treść równa tej w tymczasowym indeksie (`GIT_INDEX_FILE`)
-    zrobionym z commita pod pinem i łatek nałożonych `git apply --cached`. Porównanie tylko tych
-    plików trzyma sprawdzenie w 0,8 s na drzewie FreeBSD (MEASURED); reszta jest pokryta przez
-    `git status`.
-  - błąd `git apply --numstat` ma własną nazwę;
-  - oba miejsca zawodzą bezpiecznie: nieudane `git show` daje `cmp` pusty strumień, czyli
-    różnicę; ścieżka ze spacją rozpada się na nieistniejące nazwy, więc porównanie się nie udaje
-    (komentarze w `tools/pins`).
-- Sprawdzone (MEASURED) na prawdziwym drzewie (przechodzi) i na małym repozytorium testowym
-  z jedną łatką: czyste drzewo przechodzi; plik nieśledzony, inna treść pliku z łatki,
-  zmieniony plik spoza łatek, plik ignorowany (`*.o` przy `.gitignore`), łatka nienałożona,
-  łatka bez nazwy, nazwa bez pliku i zepsuta łatka (`--numstat`) dają błąd; z `OP_PIN_OVERRIDE=1` błędy pinu dają ostrzeżenie i kod 0.
-- `REPRODUCIBLE` przyjmuje tylko 0 albo 1.
-- `SOURCE_DATE_EPOCH`: wartość i źródło są wypisywane („pin <commit>”, „caller”, „override
-  tree HEAD”, gdy commita pod pinem nie ma w drzewie). Wartość od wołającego inna niż czas
-  commita pod pinem daje ostrzeżenie. **Zamierzone:** źródłem zostaje czas commita pod pinem także
-  przy nadpisanym drzewie, bo data w ciągu wersji to data drzewa bazowego, a zmiany ponad nim i
-  tak zmieniają wyniki.
-- `check.sh` wyciąga pole wersji z `qemu-system-x86_64 --version` (albo `$QEMU`) i porównuje
-  je przez `=` z wersją pod pinem (MEASURED: Homebrew 11.1.2 przechodzi; fałszywe pliki z
-  „version 10.0.0” i „version 11.1.20” dają FAIL kroku pins; wcześniejsze dopasowanie wzorca bez
-  końca przepuszczało 11.1.20). **Granica:** sprawdzana jest wersja, nie commit ani łatki, z
-  których binarka jest zbudowana.
-- Nowy cel `build.sh kernel-toolchain`: narzędzia hosta, których potrzebuje `buildkernel`, dla
-  drzewa obj z samym kernelem.
+- `pin_check`: checkout at another commit.
+- Patches come from named lists (`FREEBSD_PATCHES`, `QEMU_PATCHES`, `QEMU_OPTIONAL_PATCHES`), not from
+  `*.patch`: a `.patch` file in the patch directory without a name in `tools/pins` is an error, and so is
+  a name without a file. `QEMU_EXTRA` accepts only patches from `QEMU_OPTIONAL_PATCHES`.
+- `freebsd_tree_check` (`build.sh` after applying the patches, `mkimage.sh`, `check.sh`): the tree is
+  exactly the commit under the pin plus the patches in force on this host, **by content**:
+  - files that the patches do not touch: no changes, no untracked files and no ignored files
+    (`git status --porcelain --untracked-files=all --ignored=matching`, the real index, so it is fast).
+    The tree under the pin has no ignored file at all (MEASURED: 0 `!!` entries, 0.3 s), so every such
+    file is an error;
+  - files that the patches touch: content equal to that in a temporary index (`GIT_INDEX_FILE`) built
+    from the commit under the pin with the patches applied by `git apply --cached`. Comparing only these
+    files keeps the check at 0.8 s on the FreeBSD tree (MEASURED); the rest is covered by `git status`;
+  - an error of `git apply --numstat` has its own name;
+  - both places fail safely: a failed `git show` gives an empty `cmp` stream, that is a difference; a
+    path with a space splits into nonexistent names, so the comparison fails (comments in `tools/pins`).
+- Checked (MEASURED) on the real tree (passes) and on a small test repository with one patch: a clean
+  tree passes; an untracked file, different content of a file from the patch, a changed file outside the
+  patches, an ignored file (`*.o` with `.gitignore`), a patch not applied, a patch without a name, a name
+  without a file and a broken patch (`--numstat`) each give an error; with `OP_PIN_OVERRIDE=1` pin errors
+  give a warning and exit code 0.
+- `REPRODUCIBLE` accepts only 0 or 1.
+- `SOURCE_DATE_EPOCH`: the value and its source are printed („pin <commit>”, „caller”, „override
+  tree HEAD”, when the commit under the pin is not in the tree). A value from the caller that differs from
+  the commit time under the pin gives a warning. **Intended:** the source remains the commit time under the
+  pin even when the tree is overridden, because the date in the version string is the date of the base
+  tree, and changes on top of it change the results anyway.
+- `check.sh` extracts the version field from `qemu-system-x86_64 --version` (or `$QEMU`) and compares it
+  with `=` to the version under the pin (MEASURED: Homebrew 11.1.2 passes; fake outputs with "version
+  10.0.0" and "version 11.1.20" give FAIL in the pins step; an earlier pattern match without an end let
+  11.1.20 through). **Limit:** the version is checked, not the commit or the patches the binary was built
+  from.
+- New target `build.sh kernel-toolchain`: host tools that `buildkernel` needs, for an obj tree with the
+  kernel only.
 
-## Odtwarzalność: ustawienia
+## Reproducibility: settings
 
-Tylko stockowe mechanizmy FreeBSD (ADR-010), READ ze źródeł pod pinem:
+Only stock FreeBSD mechanisms (ADR-010), READ from the sources under the pin:
 
-- `WITH_REPRODUCIBLE_BUILD` (domyślnie w `build.sh`; `REPRODUCIBLE=0` wyłącza): `sys/conf/kern.opts.mk`
-  wymienia go jako domyślnie wyłączony, ale w buildzie przez `buildkernel` działa domyślne „tak”
-  z `share/mk/bsd.opts.mk` (MEASURED niżej); jawna opcja usuwa tę zależność. Włączony usuwa
-  użytkownika, host i ścieżkę z ciągu wersji (`sys/conf/newvers.sh`) i ścieżki z danych
-  debugowych (`kern.post.mk`, `kmod.mk`, `bsd.debug.mk`).
-- `SOURCE_DATE_EPOCH`: domyślnie czas commita HEAD drzewa FreeBSD (pod pinem 1792122286), tak
-  jak `Makefile.inc1` robi to dla pakietów; `newvers.sh` bierze z niego datę.
-- Obraz: `makefs -T "$SOURCE_DATE_EPOCH"` (czasy i-węzłów, czas superbloku i ziarno `random()`
-  dla `di_gen`, `usr.sbin/makefs/ffs.c`) i `mkimg -t "$SOURCE_DATE_EPOCH"` (UUID-y GPT,
-  `usr.bin/mkimg/uuid.c`). Na macOS `-t` nie działa dla UUID-ów (MEASURED niżej).
+- `WITH_REPRODUCIBLE_BUILD` (default in `build.sh`; `REPRODUCIBLE=0` turns it off): `sys/conf/kern.opts.mk`
+  lists it as off by default, but in a build through `buildkernel` the default "yes" from
+  `share/mk/bsd.opts.mk` applies (MEASURED below); an explicit option removes this dependency. When on, it
+  removes the user, the host and the path from the version string (`sys/conf/newvers.sh`) and paths from
+  the debug data (`kern.post.mk`, `kmod.mk`, `bsd.debug.mk`).
+- `SOURCE_DATE_EPOCH`: by default the commit time of HEAD of the FreeBSD tree (under the pin 1792122286),
+  as `Makefile.inc1` does for packages; `newvers.sh` takes the date from it.
+- Image: `makefs -T "$SOURCE_DATE_EPOCH"` (inode times, superblock time and the `random()` seed for
+  `di_gen`, `usr.sbin/makefs/ffs.c`) and `mkimg -t "$SOURCE_DATE_EPOCH"` (GPT UUIDs,
+  `usr.bin/mkimg/uuid.c`). On macOS `-t` does not work for UUIDs (MEASURED below).
 
-## Pomiary odtwarzalności (MEASURED, M5 Pro)
+## Reproducibility measurements (MEASURED, M5 Pro)
 
-Rozmiary: główne drzewo obj 11 GiB (world + kernel; obj kernela 2,7 GiB, `tmp` 1,3 GiB),
-`obj/image` 11 GiB (raw 6,0, qcow2 2,4, stage 2,4). Drzewo z samym kernelem (`obj/m0-pin-a`, po
-pomiarach usunięte): `kernel-toolchain` 83 s i 169 MiB, po `buildkernel` 2,8 GiB. Przed każdym
-buildem obj kernela był usuwany w całości (czysty obj kernela). Narzędzia z `kernel-toolchain`
-były wspólne, tak jak kompilator.
+Sizes: the main obj tree 11 GiB (world + kernel; kernel obj 2.7 GiB, `tmp` 1.3 GiB), `obj/image`
+11 GiB (raw 6.0, qcow2 2.4, stage 2.4). Kernel-only tree (`obj/m0-pin-a`, removed after the
+measurements): `kernel-toolchain` 83 s and 169 MiB, after `buildkernel` 2.8 GiB. Before each build the
+kernel obj was removed completely (a clean kernel obj). The tools from `kernel-toolchain` were shared,
+as was the compiler.
 
-| Build | Ustawienia | Czas | Wynik porównania |
+| Build | Settings | Time | Comparison result |
 |---|---|---|---|
-| base1 | stock (`build.sh` z 4b9d103: bez jawnego `WITH_REPRODUCIBLE_BUILD`, bez `SOURCE_DATE_EPOCH`) | 114 s | — |
-| base2 | `REPRODUCIBLE=0` (`-DWITHOUT_REPRODUCIBLE_BUILD`) | 104 s | wszystkie 2592 pliki inne niż w base1 |
-| rep1 | `WITH_REPRODUCIBLE_BUILD` i `SOURCE_DATE_EPOCH` | 101 s | wobec base1 inne tylko `kernel`, `kernel.full`, `kernel.debug` |
-| rep2 | jak rep1 | 109 s | **wszystkie 2592 pliki jak w rep1** |
-| rep3 | jak rep1 i mapowanie ścieżki repozytorium w modułach (niżej) | 127 s | wobec rep2 inne tylko 3 moduły spoza drzewa (`.ko`, `.full`, `.debug`) |
-| rep4 | jak rep3, z kopii `kernel/` i `tools/` pod inną ścieżką | 126 s | **wszystkie 2592 pliki jak w rep3** |
+| base1 | stock (`build.sh` from 4b9d103: no explicit `WITH_REPRODUCIBLE_BUILD`, no `SOURCE_DATE_EPOCH`) | 114 s | — |
+| base2 | `REPRODUCIBLE=0` (`-DWITHOUT_REPRODUCIBLE_BUILD`) | 104 s | all 2592 files differ from base1 |
+| rep1 | `WITH_REPRODUCIBLE_BUILD` and `SOURCE_DATE_EPOCH` | 101 s | against base1 only `kernel`, `kernel.full`, `kernel.debug` differ |
+| rep2 | as rep1 | 109 s | **all 2592 files as in rep1** |
+| rep3 | as rep1 and the mapping of the repository path in the modules (below) | 127 s | against rep2 only 3 modules outside the tree (`.ko`, `.full`, `.debug`) differ |
+| rep4 | as rep3, from a copy of `kernel/` and `tools/` at another path | 126 s | **all 2592 files as in rep3** |
 
-Co się okazało:
+What turned out:
 
-- **Stock jest już prawie odtwarzalny.** `REPRODUCIBLE_BUILD` jest domyślnie włączone w
-  `share/mk/bsd.opts.mk` i to ustawienie dochodzi do buildu kernela (READ). MEASURED: moduły z
-  base1 mają ścieżki `/usr/src/...` z `-ffile-prefix-map`, więc domyślne „nie” z
-  `sys/conf/kern.opts.mk` w tym buildzie nie działa. base2 pokazuje, co daje opcja: bez niej
-  każdy plik zawiera ścieżki obj i źródeł, a moduły różnią się Build ID (`--build-id=sha1`
-  liczony z zawartości z tymi ścieżkami). `build.sh` podaje ją teraz jawnie, żeby nie zależeć od
-  wartości domyślnej.
-- **Jedyna różnica stock między dwoma buildami to data w ciągu wersji kernela.** base1 ma
-  `FreeBSD 15.1-STABLE #0 stable/15-03d26200a599-dirty: Mon Oct 19 03:19:38 CEST 2026`, a rep1
-  datę z `SOURCE_DATE_EPOCH`: `Fri Oct 16 03:44:46 UTC 2026`, czyli czas commita pod pinem. Tę
-  różnicę usuwa `SOURCE_DATE_EPOCH`. Znacznik „-dirty” zostaje, bo drzewo FreeBSD ma nałożone
-  łatki; to stały stan, nie różnica między buildami.
-- **Ścieżka repozytorium w modułach spoza drzewa.** `orbis.ko` zawierał w `__FILE__` (KASSERT,
-  panic) pełną ścieżkę checkoutu (`…/.worktrees/openprospero-m0-pin/kernel/sys/modules/orbis/
-  ../../compat/sce/imgact_sce.c`), a pliki `.debug` wszystkich trzech modułów też; `kmod.mk`
-  mapuje `SYSDIR`, katalog buildu kernela i `.OBJDIR` modułu, ale nie `kernel/sys` tego
-  repozytorium (READ, `sys/conf/kmod.mk`).
-  - Poprawka: jeden plik `kernel/sys/modules/Makefile.inc`, który `bsd.init.mk` dołącza do
-    każdego modułu stąd (stockowo: `../Makefile.inc` modułu), z tą samą flagą co `kmod.mk`:
-    `-ffile-prefix-map=${.CURDIR:H:H}=/usr/src/openprospero/kernel/sys` przy
-    `MK_REPRODUCIBLE_BUILD`. `.OBJDIR` i katalog buildu kernela mapuje już `kmod.mk`, więc nie
-    dodaję ich drugi raz.
-  - Prefiks `/usr/src/openprospero/kernel/sys` naśladuje `/usr/src/sys`, który `kmod.mk` daje
-    drzewu FreeBSD: komunikat paniki dalej mówi, z którego drzewa jest plik, a stała ścieżka nie
-    zależy od checkoutu.
-  - Po niej żaden z trzech modułów ani ich `.debug` nie zawiera ścieżki checkoutu, a build z
-    innej ścieżki daje te same bajty (rep4).
-  - `${.CURDIR:H:H}` to `kernel/sys` tylko dla modułu leżącego bezpośrednio w
-    `kernel/sys/modules`. Sprawdza to `module_check` w `tools/pins`, wołane przez `build.sh` i
-    `mkimage.sh`: każdy wpis `LOCAL_MODULES` musi być nazwą bez `/`, katalogiem (nie dowiązaniem
-    symbolicznym) z plikiem `kernel/sys/modules/<nazwa>/Makefile`, inaczej nazwany błąd „module
-    error: …” (MEASURED: na kopii drzewa `sub/deep`, `..` i nieistniejący moduł dają błąd przed
-    `make`; katalog modułu jako dowiązanie symboliczne daje błąd; `LOCAL_MODULES=a/b
-    tools/build/mkimage.sh` z prefiksem w katalogu tymczasowym kończy się kodem 2, zanim cokolwiek
-    zapisze).
-  - **Poprawka do rundy 2:** strażnik w `Makefile.inc` (`${.CURDIR:H:tA} != ${.PARSEDIR:tA}`)
-    był tautologią i jest usunięty. `bsd.init.mk` dołącza `${.CURDIR}/../Makefile.inc`, więc
-    `.PARSEDIR` to zawsze `${.CURDIR}/..`; moduł o dwa poziomy głębiej w ogóle nie dołącza tego
-    pliku (dostaje swój `../Makefile.inc` albo żaden), więc nie dostaje ani mapy, ani błędu. Mój
-    test z rundy 2 („MEASURED z `bmake`”) był wadliwy: głębszy moduł testowy dołączał ten plik
-    jawnie przez `${.CURDIR}/../../Makefile.inc`, czego stockowy build nigdy nie robi.
-  - Czysty build kernela z innym `MAKEOBJDIRPREFIX` (196 s, runda 2) dał wszystkie 2592 pliki
-    jak rep3, w tym `orbis.ko` (MEASURED); usunięcie strażnika nie zmienia flag kompilacji.
-  - Po przeniesieniu flagi do `Makefile.inc` (review rundy 1): build kernela z innym
-    `MAKEOBJDIRPREFIX` (`obj/m0-pin-b`, `kernel-toolchain` i `buildkernel` razem 198 s) daje
-    wszystkie 2592 pliki jak rep3 (MEASURED), więc ani ścieżka obj, ani przeniesienie flagi
-    niczego nie zmieniają.
-- Sumy z rep2, pod pinem, sprzed mapowania ścieżki: `kernel`
-  `20405a221f730f917f8502ba7da5df953ab2da9f593ada0a8b36dbc5b2952f48` (mapowanie go nie zmienia,
-  rep3 i rep4 mają tę samą sumę). Moduły spoza drzewa mają po mapowaniu inne sumy, niezależne od
-  ścieżki.
+- **Stock is already almost reproducible.** `REPRODUCIBLE_BUILD` is on by default in
+  `share/mk/bsd.opts.mk` and this setting reaches the kernel build (READ). MEASURED: the modules from
+  base1 have `/usr/src/...` paths from `-ffile-prefix-map`, so the default "no" from
+  `sys/conf/kern.opts.mk` does not work in this build. base2 shows what the option gives: without it
+  every file contains obj and source paths, and the modules differ in Build ID (`--build-id=sha1`
+  computed from the content with these paths). `build.sh` now passes it explicitly, so as not to depend
+  on the default value.
+- **The only stock difference between two builds is the date in the kernel version string.** base1 has
+  `FreeBSD 15.1-STABLE #0 stable/15-03d26200a599-dirty: Mon Oct 19 03:19:38 CEST 2026`, and rep1 has the
+  date from `SOURCE_DATE_EPOCH`: `Fri Oct 16 03:44:46 UTC 2026`, which is the commit time under the pin.
+  `SOURCE_DATE_EPOCH` removes this difference. The "-dirty" marker stays, because the FreeBSD tree has
+  patches applied; this is a constant state, not a difference between builds.
+- **Repository path in modules outside the tree.** `orbis.ko` contained in `__FILE__` (KASSERT,
+  panic) the full path of the checkout (`…/.worktrees/openprospero-m0-pin/kernel/sys/modules/orbis/
+  ../../compat/sce/imgact_sce.c`), and the `.debug` files of all three modules too; `kmod.mk`
+  maps `SYSDIR`, the kernel build directory and the module's `.OBJDIR`, but not `kernel/sys` of this
+  repository (READ, `sys/conf/kmod.mk`).
+  - Fix: one file `kernel/sys/modules/Makefile.inc`, which `bsd.init.mk` includes for every module
+    from here (stock: the module's `../Makefile.inc`), with the same flag as `kmod.mk`:
+    `-ffile-prefix-map=${.CURDIR:H:H}=/usr/src/openprospero/kernel/sys` under
+    `MK_REPRODUCIBLE_BUILD`. `kmod.mk` already maps `.OBJDIR` and the kernel build directory, so I do
+    not add them a second time.
+  - The prefix `/usr/src/openprospero/kernel/sys` imitates `/usr/src/sys`, which `kmod.mk` gives the
+    FreeBSD tree: the panic message still says which tree the file comes from, and the fixed path does
+    not depend on the checkout.
+  - After it, none of the three modules or their `.debug` files contains the checkout path, and a build
+    from another path gives the same bytes (rep4).
+  - `${.CURDIR:H:H}` is `kernel/sys` only for a module lying directly in `kernel/sys/modules`. The
+    `module_check` in `tools/pins` verifies this, called by `build.sh` and `mkimage.sh`: each `LOCAL_MODULES`
+    entry must be a name without `/`, a directory (not a symlink) with a file `kernel/sys/modules/<name>/Makefile`,
+    otherwise a named error „module error: …” (MEASURED: on a copy of the tree, `sub/deep`, `..` and a
+    nonexistent module give an error before `make`; a module directory as a symlink gives an error;
+    `LOCAL_MODULES=a/b tools/build/mkimage.sh` with a prefix in a temporary directory exits with code 2
+    before writing anything).
+  - **Fix for round 2:** the guard in `Makefile.inc` (`${.CURDIR:H:tA} != ${.PARSEDIR:tA}`) was a
+    tautology and is removed. `bsd.init.mk` includes `${.CURDIR}/../Makefile.inc`, so `.PARSEDIR` is always
+    `${.CURDIR}/..`; a module two levels deeper does not include this file at all (it gets its own
+    `../Makefile.inc` or none), so it gets neither the map nor an error. My round 2 test („MEASURED with
+    `bmake`”) was faulty: the deeper test module included this file explicitly through
+    `${.CURDIR}/../../Makefile.inc`, which the stock build never does.
+  - A clean kernel build with another `MAKEOBJDIRPREFIX` (196 s, round 2) gave all 2592 files as rep3,
+    including `orbis.ko` (MEASURED); removing the guard does not change the compile flags.
+  - After moving the flag to `Makefile.inc` (review round 1): a kernel build with another
+    `MAKEOBJDIRPREFIX` (`obj/m0-pin-b`, `kernel-toolchain` and `buildkernel` together 198 s) gives all
+    2592 files as rep3 (MEASURED), so neither the obj path nor the move of the flag changes anything.
+- Sums from rep2, under the pin, before the path mapping: `kernel`
+  `20405a221f730f917f8502ba7da5df953ab2da9f593ada0a8b36dbc5b2952f48` (the mapping does not change it,
+  rep3 and rep4 have the same sum). Modules outside the tree have different sums after the mapping,
+  independent of the path.
 
-**Obraz.** Cztery przebiegi `mkimage.sh` z tego samego obj, do `obj/image`, bez działającej VM;
-każdy zastępował poprzedni i zostawały tylko sumy; 63 s każdy.
+**Image.** Four runs of `mkimage.sh` from the same obj, to `obj/image`, without a working VM; each
+replaced the previous one and only the sums remained; 63 s each.
 
-- Drzewo stage: te same 40 149 plików (sha256 każdego). Installworld, installkernel,
-  distribution i dodane pliki obrazu dają to samo.
-- `openprospero.raw` (6 GiB): różnią się tylko dwa bloki 64 KiB z 98 306, pierwszy i ostatni,
-  czyli główna i zapasowa tablica GPT.
-  - Różne bajty: CRC nagłówka (LBA 1 + 16), GUID dysku (LBA 1 + 56), CRC tablicy wpisów
-    (LBA 1 + 88) i unikalne GUID-y obu partycji (LBA 2 + 16 i LBA 2 + 144). W GUID-ach różnią się
-    część czasowa UUID (`time_low`) oraz `clock_seq` i `node`.
-  - System plików UFS (`makefs -T`) jest bajt w bajt ten sam.
-- Przyczyna (READ, `usr.bin/mkimg/uuid.c`): na macOS `osdep_uuidgen` woła
-  `uuid_generate_time`. Znacznik `-t` działa tylko w gałęzi Linux/FreeBSD: tam czas jest z `-t`,
-  a reszta z `random()` bez ziarna.
-  - Na Linuksie i FreeBSD GUID-y powinny więc być stałe: ASSUMED, niezmierzone, bo nie budowałem
-    tam obrazu.
-  - Stockowej opcji na macOS nie ma. Tryb `unit_testing` w `mkimg` to opcja testów, nie do
-    obrazów.
-  - Różnica zostaje nazwana: GUID-y GPT i ich CRC.
-- `openprospero.qcow2` różni się jako konsekwencja różnicy w raw.
+- Stage tree: the same 40 149 files (sha256 of each). Installworld, installkernel,
+  distribution and the added image files give the same result.
+- `openprospero.raw` (6 GiB): only two blocks of 64 KiB out of 98 306 differ, the first and the last,
+  i.e. the primary and the backup GPT table.
+  - Different bytes: the header CRC (LBA 1 + 16), the disk GUID (LBA 1 + 56), the CRC of the entry table
+    (LBA 1 + 88) and the unique GUIDs of both partitions (LBA 2 + 16 and LBA 2 + 144). In the GUIDs the
+    time part of the UUID (`time_low`) differs, as well as `clock_seq` and `node`.
+  - The UFS file system (`makefs -T`) is byte for byte the same.
+- Cause (READ, `usr.bin/mkimg/uuid.c`): on macOS `osdep_uuidgen` calls `uuid_generate_time`. The `-t`
+  flag works only in the Linux/FreeBSD branch: there the time comes from `-t`, and the rest from
+  `random()` without a seed.
+  - On Linux and FreeBSD the GUIDs should therefore be constant: ASSUMED, not measured, because I did not
+    build an image there.
+  - There is no stock option on macOS. The `unit_testing` mode of `mkimg` is a test option, not for images.
+  - The difference stays named: GPT GUIDs and their CRCs.
+- `openprospero.qcow2` differs as a consequence of the difference in raw.
 
-**Czego nie porównałem:** dwóch buildworld z czystego obj (dwa drzewa world to 22 GiB przy
-15–23 GiB wolnego miejsca). Identyczne drzewo stage między przebiegami pokazuje tylko, że
-instalacja z tego samego obj jest stała, nie że sam buildworld jest odtwarzalny.
+**What I did not compare:** two buildworld runs from a clean obj (two world trees are 22 GiB with
+15–23 GiB of free space). The identical stage tree between runs shows only that installation from the same
+obj is stable, not that buildworld itself is reproducible.
 
-**Stan `obj/image` po pomiarach:** obraz bez `IMAGE_EXTRA` (z ostatniego przebiegu
-`mkimage.sh`). `tests/orbis/run.py` i tak buduje swój obraz od nowa.
+**State of `obj/image` after the measurements:** the image without `IMAGE_EXTRA` (from the last run of
+`mkimage.sh`). `tests/orbis/run.py` builds its own image from scratch anyway.
 
-## Jedna komenda: `tools/check.sh`
+## One command: `tools/check.sh`
 
-- Kroki: sprawdzenie pinu (FreeBSD; QEMU z `PATH` z wersją), `build.sh all|kernel`,
-  `mkimage.sh`, `tools/qemu/smoke.py`, `tests/orbis/run.py`; podsumowanie na jednym ekranie,
-  kod wyjścia 0 tylko gdy wszystko przeszło; po pierwszym błędzie reszta jest pomijana. Logi w
-  `$MAKEOBJDIRPREFIX/check/<data>/`.
-- Tryb `kernel`: tylko pins (bez wersji QEMU) i `build.sh kernel`; bez obrazu i bootu. Blokadę
-  bierze tak samo jak `all` (review rundy 2): `build.sh` nakłada łatki na drzewo FreeBSD i pisze
-  do wspólnego obj, więc dwa przebiegi naraz by się ścigały.
-- Kod wyjścia: 0 tylko gdy wszystko przeszło na źródłach pod pinem; 1 przy błędzie kroku; 3 gdy
-  obraz jest zajęty; 4 („UNPINNED”) gdy wszystko przeszło, ale z `OP_PIN_OVERRIDE=1` (przebieg z
-  nadpisaniem nigdy nie jest czystym PASS; MEASURED: `OP_PIN_OVERRIDE=1 check.sh kernel` daje 4);
-  129/130/143 przy HUP/INT/TERM.
-- Blokada (oba tryby): dowiązanie symboliczne `$MAKEOBJDIRPREFIX/image.lock`, którego celem jest
-  pid właściciela i czas startu procesu (`LC_ALL=C ps -o lstart`, przycięty z obu stron), więc
-  ponownie użyty pid jest rozpoznany jako martwa blokada. `LC_ALL=C` w obu miejscach: domyślne
-  locale daje „pon. 19 paź …”, a C „Mon Oct 19 …”, więc bez niego żywy właściciel wyglądałby na
-  martwego, gdy procesy mają różne locale. Tworzone atomowo; gdy właściciel zwolni je między nieudanym
-  `ln` a `readlink`, jedna ponowna próba. Odmowa, gdy trzyma je żywy właściciel albo gdy proces
-  QEMU używa obrazu spod `$MAKEOBJDIRPREFIX/image`. Martwej blokady skrypt nie przejmuje: nazywa
-  ją i kończy, usuwa ją człowiek.
-- Sygnały (review rundy 2):
-  - Bez kontroli zadań `/bin/sh` (bash 3.2) uruchamia zadania w tle z ignorowanym SIGINT, więc
-    INT do kroku nic nie dawał, a `wait` czekał do końca buildu z blokadą. Teraz `set -m`: każdy
-    krok ma własną grupę procesów i domyślny SIGINT (MEASURED: krok w grupie innej niż
-    `check.sh`; `signal.getsignal(SIGINT)` w kroku to `default_int_handler`, nie 1).
-  - INT/TERM/HUP: TERM do grupy kroku (`kill -TERM -- -$pgid`), KILL po 5 s, potem wyjście z
-    kodem 130/143/129; blokadę zwalnia tylko pułapka EXIT. Pułapki są ustawione przed `ln`.
-  - Sygnał między forkiem kroku a `child=$!` jest wstrzymany do chwili, gdy pid jest znany, i
-    wtedy obsłużony.
-  - Znalezione w teście (MEASURED): sygnał tuż po udanym `ln`, a przed ustawieniem flagi
-    „blokada wzięta”, zostawiał blokadę. Flaga jest usunięta: `unlock` zwalnia blokadę, gdy jej
-    cel to pid i czas startu tego procesu.
-  - Runda 3 (review końcowy): drugi INT w czasie 5 s karencji zostawiał przebieg niedokończony
-    (krok ignorujący TERM dalej działał, blokada zostawała; MEASURED u recenzenta). Teraz `stop()`
-    na początku ignoruje kolejne INT/TERM/HUP, wysyła TERM do grupy kroku, KILL po 5 s z
-    zegarka we własnej grupie, czeka na krok (`wait` zbiera też lidera-zombie, przez którego
-    `kill -0` na grupie było prawdziwe i każde zatrzymanie trwało pełne 5 s) i kończy z kodem
-    pierwszego sygnału.
-  - Kroki czytają `/dev/null`: z kontrolą zadań krok w tle, który czyta terminal, stanąłby na
+- Steps: the pin check (FreeBSD; QEMU with the version on `PATH`), `build.sh all|kernel`,
+  `mkimage.sh`, `tools/qemu/smoke.py`, `tests/orbis/run.py`; a summary on one screen, exit code 0 only
+  when everything passed; after the first error the rest is skipped. Logs in
+  `$MAKEOBJDIRPREFIX/check/<date>/`.
+- `kernel` mode: only pins (without the QEMU version) and `build.sh kernel`; no image and no boot. It takes
+  the lock in the same way as `all` (round 2 review): `build.sh` applies the patches to the FreeBSD tree and
+  writes to the shared obj, so two runs at once would race.
+- Exit code: 0 only when everything passed on the sources under the pin; 1 on a step error; 3 when the
+  image is busy; 4 („UNPINNED”) when everything passed but with `OP_PIN_OVERRIDE=1` (a run with an override
+  is never a clean PASS; MEASURED: `OP_PIN_OVERRIDE=1 check.sh kernel` gives 4); 129/130/143 on HUP/INT/TERM.
+- Lock (both modes): a symbolic link `$MAKEOBJDIRPREFIX/image.lock` whose target is the owner's pid and the
+  process start time (`LC_ALL=C ps -o lstart`, trimmed on both sides), so a reused pid is recognised as a
+  dead lock. `LC_ALL=C` in both places: the default locale gives „pon. 19 paź …”, and C gives „Mon Oct 19 …”,
+  so without it a live owner would look dead when the processes have different locales. Created atomically;
+  when the owner releases it between a failed `ln` and a `readlink`, one retry. Refused when a live owner
+  holds it, or when a QEMU process uses the image from `$MAKEOBJDIRPREFIX/image`. The script does not take
+  over a dead lock: it names it and exits; a person removes it.
+- Signals (round 2 review):
+  - Without job control, `/bin/sh` (bash 3.2) runs background jobs with SIGINT ignored, so INT to a step did
+    nothing, and `wait` waited until the end of the build with the lock held. Now `set -m`: each step has its
+    own process group and the default SIGINT (MEASURED: a step in a group other than `check.sh`;
+    `signal.getsignal(SIGINT)` in a step is `default_int_handler`, not 1).
+  - INT/TERM/HUP: TERM to the step's group (`kill -TERM -- -$pgid`), KILL after 5 s, then exit with code
+    130/143/129; the lock is released only by the EXIT trap. The traps are set before `ln`.
+  - A signal between the step's fork and `child=$!` is held until the pid is known, and then handled.
+  - Found in a test (MEASURED): a signal right after a successful `ln`, and before the flag „lock taken”
+    was set, left the lock behind. The flag is removed: `unlock` releases the lock when its target is the pid
+    and start time of this process.
+  - Round 3 (final review): a second INT during the 5 s grace period left the run unfinished (a step ignoring
+    TERM kept running and the lock stayed; MEASURED by the reviewer). Now `stop()` at the start ignores further
+    INT/TERM/HUP, sends TERM to the step's group, KILL after 5 s from a watchdog in its own group, waits for the
+    step (`wait` also collects the leader zombie, through which `kill -0` on the group was true and every stop
+    took the full 5 s), and exits with the code of the first signal.
+  - Steps read `/dev/null`: with job control, a background step that reads the terminal would stop on
     SIGTTIN.
-  - Powiadomień kontroli zadań w podsumowaniu nie ma (MEASURED na zaślepce), więc nic ich nie
-    wycisza.
-  - **Granica:** SIGKILL `check.sh` (albo awaria) nie uruchamia sprzątania: grupa kroku działa
-    dalej, a blokada wygląda na martwą (martwy pid). Pgid ostatniego kroku jest w
-    `$MAKEOBJDIRPREFIX/image.lock.step`. Numer może przeżyć grupę i zostać użyty ponownie, więc
-    komunikat o martwej blokadzie podaje linię `kill` tylko wtedy, gdy grupa istnieje, razem z
-    jej procesami (pid, czas startu, polecenie z `ps`), żeby człowiek mógł to sprawdzić; gdy grupy
-    nie ma, mówi, że wystarczy usunąć oba pliki. Grupę zabija i pliki usuwa człowiek. SIGKILL
-    w czasie 5 s karencji zostawia też działający zegarek KILL: nieszkodliwy, wysyła sygnał tylko
-    do kończącej się grupy. To samo stoi w `check.sh --help`.
-  - Krok, który kończy się kodem 0, ale zostawia procesy w swojej grupie, jest FAIL („left
-    processes in group N”, lista procesów w logu kroku); grupa jest potem kończona (TERM, KILL po
-    5 s). Prawdziwe kroki nic nie zostawiają (MEASURED: pełny przebieg PASS, żaden krok nie
-    zgłosił pozostawionych procesów, po nim żaden `qemu-system` nie działa).
-- **Ograniczenie:** blokada i test procesu QEMU chronią przebiegi `check.sh` tylko przed sobą
-  nawzajem. `run.sh`, `smoke.py` i `run.py` uruchamiane osobno blokady nie biorą, a test QEMU
-  widzi tylko już działającą VM. To samo stoi w `check.sh --help`.
-- Sprawdzone (MEASURED, z własnym prefiksem obj w katalogu tymczasowym):
-  - żywy właściciel (pid i zgodny czas startu): kod 3, „in use by check pid …”;
-  - ten sam żywy pid z innym czasem startu (ponownie użyty pid): „stale lock”, kod 3;
-  - martwy pid: „stale lock”, kod 3, blokada zostaje;
-  - proces z `qemu-system` i ścieżką obrazu w argumentach: kod 3;
-  - TERM do `check.sh` w trakcie kroku `build` (25 s po starcie, `make.py` działał): kod 143,
-    blokada zwolniona, żaden proces buildu z tego prefiksu nie został (runda 1);
-  - z krokiem, który niczego nie łapie (skrypt z `sleep`), na kopii `check.sh` z zaślepkami
-    pinów (runda 2): INT, TERM i HUP do `check.sh` dają 130, 143 i 129; INT do całej grupy
-    `check.sh` (jak Ctrl-C z terminala, `kill -INT -<pgid>`) daje 130; za każdym razem blokada
-    zwolniona i nie zostaje żaden proces kroku;
-  - wyścig: 80 przebiegów z TERM w losowej chwili 0–90 ms po starcie (przed blokadą, między
-    `ln` a krokiem, w forku): 80 razy kod 143, bez blokady i bez procesu kroku (przed usunięciem
-    flagi: przy 10 ms blokada zostawała); po rundzie 3 powtórzone: 80 z 80, także bez pliku
-    `image.lock.step`;
-  - runda 3, z krokiem zwykłym: INT, TERM, HUP i INT do grupy kończą się w 0,0 s (wcześniej
-    pełne 5 s), kody 130/143/129/130;
-  - runda 3, z krokiem ignorującym TERM: INT; INT i INT; INT, INT i INT; INT i TERM; dwa razy
-    INT do grupy (kolejne sygnały co 1 s): każdy przypadek kończy się po 5,0 s (KILL po
-    karencji) z kodem 130, blokada zwolniona, bez procesu kroku, bez procesu `check.sh`, bez
-    pliku `image.lock.step`;
-  - runda 4: krok, który zostawia `sleep 61` w tle i kończy się kodem 0: „FAIL (left processes in
-    group N)”, w logu `sleep 61` z czasem startu, `sleep 61` zakończony, blokada i plik `.step`
-    usunięte; testy sygnałów i 80 przebiegów wyścigu powtórzone z tym samym wynikiem; po SIGKILL
-    komunikat przy żywej grupie podaje jej procesy (`/bin/sh …/build.sh kernel`, `sleep 287`) i
-    linię `kill`, a po jej zabiciu mówi „process group N is gone; remove only …”;
-  - runda 3, SIGKILL `check.sh` w trakcie kroku: blokada zostaje z martwym pid, krok działa,
-    `image.lock.step` ma jego pgid; następny `check.sh` mówi „stale lock …” i „its last step ran
+  - There are no job-control notifications in the summary (MEASURED on a stub), so nothing silences them.
+  - **Limit:** SIGKILL of `check.sh` (or a crash) runs no cleanup: the step's group keeps running, and the lock
+    looks dead (dead pid). The pgid of the last step is in `$MAKEOBJDIRPREFIX/image.lock.step`. The number can
+    outlive the group and be reused, so the message about a dead lock gives the `kill` line only when the group
+    exists, together with its processes (pid, start time, command from `ps`), so that a person can check it; when
+    the group does not exist, it says that removing the two files is enough. The person kills the group and
+    removes the files. SIGKILL during the 5 s grace period also leaves a running KILL watchdog: harmless, it sends
+    a signal only to the group that is ending. The same is stated in `check.sh --help`.
+  - A step that ends with code 0 but leaves processes in its group is FAIL („left processes in group N”, the
+    process list in the step log); the group is then ended (TERM, KILL after 5 s). Real steps leave nothing
+    (MEASURED: a full PASS run, no step reported left processes, and no `qemu-system` runs after it).
+- **Limit:** the lock and the QEMU process test protect `check.sh` runs only against each other. `run.sh`,
+  `smoke.py` and `run.py` run separately do not take the lock, and the QEMU test sees only a VM that is already
+  running. The same is stated in `check.sh --help`.
+- Checked (MEASURED, with its own obj prefix in a temporary directory):
+  - live owner (pid and matching start time): exit code 3, „in use by check pid …”;
+  - the same live pid with another start time (reused pid): „stale lock”, code 3;
+  - dead pid: „stale lock”, code 3, the lock stays;
+  - a process with `qemu-system` and the image path in its arguments: code 3;
+  - TERM to `check.sh` during the `build` step (25 s after the start, `make.py` running): code 143, lock released,
+    no build process with this prefix was left (round 1);
+  - with a step that catches nothing (a script with `sleep`), on a copy of `check.sh` with stubs for the pins
+    (round 2): INT, TERM and HUP to `check.sh` give 130, 143 and 129; INT to the whole group of `check.sh`
+    (as Ctrl-C from the terminal, `kill -INT -<pgid>`) gives 130; each time the lock released and no step
+    process left;
+  - race: 80 runs with TERM at a random moment 0–90 ms after the start (before the lock, between `ln` and the
+    step, in the fork): 80 times code 143, no lock and no step process (before the flag was removed: at 10 ms
+    the lock stayed); after round 3 repeated: 80 of 80, also without the file `image.lock.step`;
+  - round 3, with a normal step: INT, TERM, HUP and INT to the group end in 0.0 s (earlier the full 5 s), codes
+    130/143/129/130;
+  - round 3, with a step ignoring TERM: INT; INT and INT; INT, INT and INT; INT and TERM; INT twice to the group
+    (further signals every 1 s): each case ends after 5.0 s (KILL after the grace period) with code 130, lock
+    released, no step process, no `check.sh` process, no file `image.lock.step`;
+  - round 4: a step that leaves `sleep 61` in the background and ends with code 0: „FAIL (left processes in
+    group N)”, in the log `sleep 61` with start time, `sleep 61` ended, lock and `.step` file removed; the signal
+    tests and the 80 race runs repeated with the same result; after SIGKILL the message with a live group names
+    its processes (`/bin/sh …/build.sh kernel`, `sleep 287`) and the `kill` line, and after killing it says
+    „process group N is gone; remove only …”;
+  - round 3, SIGKILL of `check.sh` during a step: the lock stays with the dead pid, the step runs,
+    `image.lock.step` has its pgid; the next `check.sh` says „stale lock …” and „its last step ran
     in process group <pgid> … kill -TERM -- -<pgid>, then remove …”; `kill -TERM -- -<pgid>`
-    kończy krok;
-  - po zwykłym końcu (błąd kroku pins, reszta „SKIP”): blokada zwolniona.
-- Pełny przebieg (MEASURED, wspólny `obj`, przyrostowo): `pins` 1 s, `build all` 60 s,
-  `mkimage` 77 s, `smoke` 19 s, `orbis` 146 s (56 sprawdzeń PASS); razem 303 s, kod 0. Po
-  zmianach review rundy 1: `pins` 0 s, `build all` 58 s, `mkimage` 67 s, `smoke` 19 s, `orbis`
-  138 s (56 PASS); razem 282 s, kod 0. Po zmianach review rundy 2: `pins` 0 s, `build all`
-  56 s, `mkimage` 62 s, `smoke` 18 s, `orbis` 135 s (56 PASS); razem 271 s, PASS. Po rundzie
-  3: `pins` 1 s, `build all` 55 s, `mkimage` 64 s, `smoke` 18 s, `orbis` 135 s (56 PASS); razem
-  273 s, PASS; potem `check.sh kernel` na wspólnym obj (prawdziwa lista modułów przyjęta): 9 s,
-  PASS. Po rundzie 4: `pins` 1 s, `build all` 55 s, `mkimage` 62 s, `smoke` 19 s, `orbis` 134 s
-  (56 PASS); razem 271 s, PASS, bez pozostawionych procesów.
+    ends the step;
+  - after a normal end (an error in the pins step, the rest „SKIP”): lock released.
+- Full run (MEASURED, shared `obj`, incremental): `pins` 1 s, `build all` 60 s,
+  `mkimage` 77 s, `smoke` 19 s, `orbis` 146 s (56 checks PASS); total 303 s, exit code 0. After the
+  changes of review round 1: `pins` 0 s, `build all` 58 s, `mkimage` 67 s, `smoke` 19 s, `orbis`
+  138 s (56 PASS); total 282 s, exit code 0. After the changes of review round 2: `pins` 0 s, `build all`
+  56 s, `mkimage` 62 s, `smoke` 18 s, `orbis` 135 s (56 PASS); total 271 s, PASS. After round
+  3: `pins` 1 s, `build all` 55 s, `mkimage` 64 s, `smoke` 18 s, `orbis` 135 s (56 PASS); total
+  273 s, PASS; then `check.sh kernel` on the shared obj (the real module list accepted): 9 s,
+  PASS. After round 4: `pins` 1 s, `build all` 55 s, `mkimage` 62 s, `smoke` 19 s, `orbis` 134 s
+  (56 PASS); total 271 s, PASS, no processes left.
