@@ -94,3 +94,16 @@ Primary sources:
 - https://github.com/freebsd/drm-kmod-firmware (cyan_skillfish2_* present)
 - https://www.computerbase.de/forum/threads/projektvorstellung-spielen-auf-einer-umfunktionierten-ps5-mining-apu-bc-250.2228917/
 - https://tildes.net/~comp/1u6u/my_week_with_a_bc_250_or_how_i_made_a_gaming_htpc_with_a_chopped_ps5
+
+## Debug and service headers (owner pointer, 2026-10-21)
+
+Source: <https://elektricm.github.io/amd-bc250-docs/hardware/pinouts/>.
+
+- **J2, JTAG:** unpopulated 20-pin 1.27 mm footprint on the bottom side, described as an AMD HDT+
+  debug connector (VDDIO on pins 1 and 19, TCK, TMS, TDI, TDO, TRST_L, PWROK_BUF, DBRDY0-3,
+  DBREQ_L, RESET_L, TEST18/19). Full HDT debugging needs AMD's tools and a debug unlock; whether
+  this board allows it is unknown. A generic adapter can at least try to read the chain.
+- **J4004, SPI:** BIOS flash header for the 16 MB BIOS_A1 chip; never flash SIO1_R (Super I/O).
+- **TPMS1, LPC (18-pin, 2.0 mm):** LPC bus signals; candidate for a POST-code card or an LPC UART
+  as a serial console, since no UART header is documented.
+- **I2C_HEADER1:** PMBus to the Intersil power controllers.
