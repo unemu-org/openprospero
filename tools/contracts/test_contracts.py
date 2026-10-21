@@ -1220,13 +1220,15 @@ class Repo(unittest.TestCase):
                       "| test |", text)
         self.assertIn("| 1 | exit | 1 | freebsd | implemented | yes | stub | STD | "
                       "tests/orbis/images/syscalls.c |", text)
-        self.assertIn("| 188 | stat | 0 | freebsd | missing | no | stub | COMPAT11 |  |", text)
-        self.assertIn("| 400 | ksem_close | 0 | freebsd | missing | no | stub | NOSTD |  |", text)
+        self.assertIn("| 188 | stat | 0 | freebsd | partial | yes | stub | COMPAT11 | "
+                      "tests/orbis/images/freebsd_files.c#188 COMPAT11 stat writes the old layout and reports ENOENT |", text)
+        self.assertIn("| 400 | ksem_close | 0 | freebsd | partial | yes | stub | NOSTD | "
+                      "tests/orbis/images/freebsd_ipc.c#400 ksem_close closes a named semaphore descriptor |", text)
         self.assertIn("| 417 |  | 0 | undecided (S06) |  | no |  | STD |  |", text)
         self.assertIn("| 454 |  | 1 | undecided (S06) |  | no |  | STD |  |", text)
         self.assertIn("- reached, no class (no record, not undecided): 0 (none)", text)
         self.assertIn("- undecided (S06), no record: 5 (417, 421, 422, 423, 454)", text)
-        self.assertIn("- freebsd records over a NOSTD entry, not live yet: 16", text)
+        self.assertIn("- freebsd records over a NOSTD entry, not live yet: 1 (461)", text)
         inp.undecided = [417, 421, 422, 423]
         text = C.report(inp, ["libkernel"])
         self.assertIn("| 454 |  | 1 | no class |  | no |  | STD |  |", text)

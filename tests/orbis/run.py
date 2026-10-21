@@ -105,8 +105,8 @@ JAIL_PROBES = {
     "cpuset-irq": ((488,), EPERM, 0),        # PRIV_SCHED_CPUSET_INTR
     "cpuset-base": ((488,), EPERM, 0),       # own cpuset: set 1 natively, the jail's root set
     "sched-init": ((329,), EPERM, 0),        # PRIV_SCHED_SETPOLICY
-    "nice-lower": ((96,), EPERM, 0),         # PRIV_SCHED_SETPRIORITY
-    "nice-other": ((96,), ESRCH, 0),         # setpriority of a prison0 pid: p_cansee
+    "nice-lower": ((96,), EACCES, 0),        # donice maps denied PRIV_SCHED_SETPRIORITY to EACCES
+    "nice-other": ((96,), ESRCH, 0),         # setpriority of a prison0 pid: p_cansched
     "route-delete": ((97, 4), EPERM, ESRCH),  # PRIV_NET_ROUTE, allow.routing = false
     "raw-socket": ((97,), EPERM, 0),         # PRIV_NETINET_RAW, allow.raw_sockets = false
     "bind-80": ((97, 104), EACCES, 0),       # PRIV_NETINET_RESERVEDPORT, allow.reserved_ports
@@ -214,6 +214,21 @@ def dmem_ok(out, image="dmem.c", status="dmem-rc"):
     path = os.path.join(HERE, "images", image)
     with open(path) as f:
         expected = set(contracts.check_names(path, f.read()))
+    got = set(re.findall(r"^ok   (.+?)\s*$", out, re.M))
+    return bool(expected) and expected <= got
+
+
+def freebsd_class_ok(out, image):
+    """A truncated image, absent anchors, FAIL, or timeout cannot satisfy the gate."""
+    if image not in {"freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc"}:
+        return False
+    if any(rc_of(out).get(key) != 0 for key in ("freebsd-pre", "freebsd-post", "freebsd-rc")) or "FAIL" in out:
+        return False
+    if image == "freebsd_state" and not line_in(out, "state-driver: reaped stopped target and observer"):
+        return False
+    path = os.path.join(HERE, "images", image + ".c")
+    with open(path) as f:
+        expected = contracts.check_names(path, f.read())
     got = set(re.findall(r"^ok   (.+?)\s*$", out, re.M))
     return bool(expected) and expected <= got
 
@@ -615,6 +630,9 @@ class Run:
         line = re.compile(rf"^{head}ok   (.+?)\s*$", re.M)
         self.passed.update((src, m.group(1)) for m in line.finditer(out))
 
+    def skip(self, name, reason):
+        print(f"SKIP  {name} ({reason})")
+
     def check(self, name, ok, detail=""):
         self.profile.add("check", name, time.monotonic(), step=self.n - 1,
                          group=self.group_name, passed=bool(ok))
@@ -933,6 +951,29 @@ def guest_checks(r, manifest):
                     rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
             r.check(f"{image}: 121 writev emits exactly both vectors",
                     start_writev_bytes_ok(o), o)
+
+    if r.group("freebsd"):
+        # Each Sony executable is a fresh jailed child; native helpers stay in prison0.
+        # /tmp is on the shared UFS root (no submount); mktemp and relative fixtures
+        # therefore have the same path through the jail's nullfs view.
+        # POSIX IPC names are jail-scoped, so the Sony cleanup twin cleans that
+        # namespace too; the native cleanup alone cannot see the jail's queues.
+        cleanup = ("/root/orbis/freebsd_cleanup; native=$?; "
+                   f"{J} /root/orbis/freebsd_cleanup_guest; jailed=$?; "
+                   'test "$native" = 0 && test "$jailed" = 0')
+        for image in ("freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc"):
+            args = ' "$(id -u)" "$(id -g)"' if image == "freebsd_state" else ""
+            command = ("/root/orbis/freebsd_state_driver /root/orbis/freebsd_state"
+                       if image == "freebsd_state" else f"/root/orbis/{image}")
+            o = r.sh(cleanup + "; pre=$?; "
+                     "work=$(mktemp -d /tmp/orbis-freebsd.XXXXXX) || exit 1; "
+                     '(cd "$work" && ' +
+                     f"{J} timeout -f -k 2 30 {command}" + args +
+                     "); status=$?; " + cleanup + "; post=$?; "
+                     'rm -rf "$work"; echo freebsd-pre=$pre; echo freebsd-post=$post; '
+                     "echo freebsd-rc=$status", timeout=45)
+            r.image("tests/orbis/images/" + image + ".c", o)
+            r.check(f"{image}: all raw ABI checks and exit status", freebsd_class_ok(o, image), o)
 
     if r.group("sysctl"):
         # op-gf6.9: no fork from Orbis; the native shell owns both processes.

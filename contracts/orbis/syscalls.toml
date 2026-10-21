@@ -92,42 +92,48 @@ nr = 9
 name = "link"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Pd7KtJ1gybk"   # no stub; export Pd7KtJ1gybk reaches only syscall 9
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#9 link creates a hard link"
 
 [[syscall]]
 nr = 10
 name = "unlink"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x690]"   # stub @0x690 (export VAzswvTOCzI)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#10 unlink removes a directory entry"
 
 [[syscall]]
 nr = 12
 name = "chdir"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x6b0]"   # stub @0x6b0 (export 6mMQ1MSPW-Q)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#12 chdir enters a directory"
 
 [[syscall]]
 nr = 13
 name = "fchdir"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.gnyVA6Tj-ak"   # no stub; export gnyVA6Tj-ak reaches only syscall 13
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#13 fchdir returns through a descriptor"
 
 [[syscall]]
 nr = 15
 name = "chmod"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x6d0]"   # stub @0x6d0 (export z0dtnPxYgtg)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#15 chmod changes old mode bits"
 
 [[syscall]]
 nr = 16
 name = "chown"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.+2HAuc7yVbc"   # no stub; export +2HAuc7yVbc reaches only syscall 16
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#16 chown changes distinct uid and gid in the old stat layout"
 
 [[syscall]]
 nr = 20
@@ -158,21 +164,24 @@ nr = 23
 name = "setuid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x710]"   # stub @0x710 (export JVmUZwK-HJU)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#23 setuid changes real and effective uid and cannot regain root"
 
 [[syscall]]
 nr = 24
 name = "getuid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x730]"   # stub @0x730 (export kg4x8Prhfxw)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#24 getuid matches the native shell uid"
 
 [[syscall]]
 nr = 25
 name = "geteuid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x750]"   # stub @0x750 (export tvpHe5kBO4E)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#25 geteuid matches the native shell uid"
 
 [[syscall]]
 nr = 26
@@ -187,63 +196,72 @@ nr = 27
 name = "recvmsg"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2830]"   # stub @0x2830 (export PcKApW9kVoQ)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#27 recvmsg writes the old msghdr and both iovecs"
 
 [[syscall]]
 nr = 28
 name = "sendmsg"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2870]"   # stub @0x2870 (export +L22kkFiXok)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#28 sendmsg reads the old msghdr and both iovecs"
 
 [[syscall]]
 nr = 29
 name = "recvfrom"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2810]"   # stub @0x2810 (export gPcQ3OrFBUA)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#29 recvfrom reads connected stream bytes with MSG_WAITALL"
 
 [[syscall]]
 nr = 30
 name = "accept"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2670]"   # stub @0x2670 (export B+zfF7bMswI)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#30 accept returns a connected socket and BSD peer address"
 
 [[syscall]]
 nr = 31
 name = "getpeername"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x770]"   # stub @0x770 (export TXFFFiNldU8, rTNM7adVYog)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#31 getpeername returns the connected server port"
 
 [[syscall]]
 nr = 32
 name = "getsockname"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x790]"   # stub @0x790 (export 6Gwl39KKUEI, RenI1lL1WFk)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#32 getsockname returns the bound ephemeral port"
 
 [[syscall]]
 nr = 33
 name = "access"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x7b0]"   # stub @0x7b0 (export 8vE6Z6VEYyk)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#33 access permits read write and denies execute without execute bits"
 
 [[syscall]]
 nr = 34
 name = "chflags"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x7d0]"   # stub @0x7d0 (export ixrw0h2tWuI)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#34 chflags accepts the old zero flag mask"
 
 [[syscall]]
 nr = 35
 name = "fchflags"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x7f0]"   # stub @0x7f0 (export UJrQCyYpyic)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#35 fchflags accepts the old zero flag mask"
 
 [[syscall]]
 nr = 36
@@ -251,6 +269,7 @@ name = "sync"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x810]"   # stub @0x810 (export Y2OqwJQ3lr8)
 class = "freebsd"
 status = "missing"
+withheld = "kern_sync walks the global mountlist, causing host-wide I/O outside the jail view"
 
 [[syscall]]
 nr = 37
@@ -259,33 +278,39 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.fou
 class = "freebsd"
 status = "missing"
 
+# Signal delivery needs the Orbis signal frame and sigreturn (417).
+
 [[syscall]]
 nr = 39
 name = "getppid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x870]"   # stub @0x870 (export e6ovBo9ZvJc)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#39 getppid returns a live parent pid"
 
 [[syscall]]
 nr = 41
 name = "dup"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x8b0]"   # stub @0x8b0 (export iiQjzvfWDq0)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#41 dup creates an independent descriptor"
 
 [[syscall]]
 nr = 42
 name = "pipe"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x5f0]"   # stub @0x5f0 (export -Jp7F+pXxNg)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#42 COMPAT10 pipe returns two registers and transfers bytes"
 
 [[syscall]]
 nr = 43
 name = "getegid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x8d0]"   # stub @0x8d0 (export 72rYuYoDTWk)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#43 getegid matches the native shell gid"
 
 [[syscall]]
 nr = 44
@@ -307,14 +332,16 @@ nr = 47
 name = "getgid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x910]"   # stub @0x910 (export AfuS23bX6kg)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#47 getgid matches the native shell gid"
 
 [[syscall]]
 nr = 49
 name = "getlogin"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x28d0]"   # stub @0x28d0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#49 getlogin copies the bounded session login name"
 
 [[syscall]]
 nr = 50
@@ -329,7 +356,8 @@ nr = 53
 name = "sigaltstack"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x950]"   # stub @0x950 (export sHziAegVp74)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#53 sigaltstack round trips the old stack layout and disables it"
 
 [[syscall]]
 nr = 54
@@ -339,7 +367,7 @@ class = "adapter"
 status = "partial"
 proto = "int orbis_ioctl(int fd, u_long com, char *data);"
 overrides_freebsd = true
-override_reason = "dmem allocate owns INOUT delivery and rollback under the domain lock; other commands delegate to native ioctl"
+override_reason = "dmem allocate owns INOUT delivery and rollback; other commands delegate to native ioctl"
 test = "tests/orbis/run.py#Orbis direct memory slice 1 and native device isolation"
 
 [[syscall]]
@@ -362,14 +390,16 @@ nr = 57
 name = "symlink"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.waIF+5fE5HQ"   # no stub; export waIF+5fE5HQ reaches only syscall 57
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#57 symlink creates a symbolic link"
 
 [[syscall]]
 nr = 58
 name = "readlink"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.pd02UI9TbOA"   # no stub; export pd02UI9TbOA reaches only syscall 58
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#58 readlink returns link bytes without a terminator"
 
 [[syscall]]
 nr = 59
@@ -383,7 +413,8 @@ nr = 60
 name = "umask"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Rb6ziJKvCCQ"   # no stub; export Rb6ziJKvCCQ reaches only syscall 60
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#60 umask round trips old permission bits"
 
 [[syscall]]
 nr = 61
@@ -448,7 +479,8 @@ nr = 79
 name = "getgroups"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa70]"   # stub @0xa70 (export 3yjZbSvan2g)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#79 COMPAT14 getgroups puts the changed egid first"
 
 [[syscall]]
 nr = 80
@@ -456,6 +488,8 @@ name = "setgroups"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa90]"   # stub @0xa90 (export M8VZ3iIlmyg)
 class = "freebsd"
 status = "missing"
+
+# COMPAT14 setgroups mutates the published credential outside PROC_LOCK; needs an atomic credential adapter.
 
 [[syscall]]
 nr = 82
@@ -484,63 +518,72 @@ nr = 86
 name = "getitimer"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xad0]"   # stub @0xad0 (export J1H1QRCJf2Q)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#86 getitimer observes the disarmed old timer"
 
 [[syscall]]
 nr = 89
 name = "getdtablesize"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xaf0]"   # stub @0xaf0 (export sZuwaDPATKs)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#89 getdtablesize agrees with RLIMIT_NOFILE"
 
 [[syscall]]
 nr = 90
 name = "dup2"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb10]"   # stub @0xb10 (export W8f1adVl+48, wdUufa9g-D8)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#90 dup2 replaces the destination descriptor"
 
 [[syscall]]
 nr = 92
 name = "fcntl"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb30]"   # stub @0xb30 (export 8nY19bKoiZk, t0fXUzq61Z4)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#92 fcntl round trips descriptor flags and accepts old flock"
 
 [[syscall]]
 nr = 93
 name = "select"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2850]"   # stub @0x2850 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#93 select uses BSD fd_set words and timeval timeout"
 
 [[syscall]]
 nr = 95
 name = "fsync"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x26f0]"   # stub @0x26f0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#95 fsync flushes a regular file"
 
 [[syscall]]
 nr = 96
 name = "setpriority"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb50]"   # stub @0xb50 (export TUC9xC1YQjs)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#96 setpriority increases niceness and denies lowering it in jail with EACCES"
 
 [[syscall]]
 nr = 97
 name = "socket"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb70]"   # stub @0xb70 (export TU-d9PfIHPM)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#97 socket creates an IPv4 TCP descriptor and rejects an unknown family"
 
 [[syscall]]
 nr = 98
 name = "connect"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x26d0]"   # stub @0x26d0 (export KFDGyLj80MY)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#98 connect completes a loopback TCP handshake"
 
 [[syscall]]
 nr = 99
@@ -554,7 +597,8 @@ nr = 100
 name = "getpriority"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xbb0]"   # stub @0xbb0 (export miQ1wVwSexE)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#100 getpriority reads normal process niceness"
 
 [[syscall]]
 nr = 101
@@ -575,21 +619,24 @@ nr = 104
 name = "bind"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc10]"   # stub @0xc10 (export 4boImm4wxu0, KuOmgKoqCdY)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#104 bind accepts BSD length and family bytes on loopback"
 
 [[syscall]]
 nr = 105
 name = "setsockopt"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc30]"   # stub @0xc30 (export a4KKvF-ME4M, fFxGkxF2bVo)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#105 setsockopt accepts BSD SOL_SOCKET SO_KEEPALIVE"
 
 [[syscall]]
 nr = 106
 name = "listen"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc50]"   # stub @0xc50 (export 6EYF3tXjXbU, pxnCmagrtao)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#106 listen enables a local TCP listener"
 
 [[syscall]]
 nr = 113
@@ -610,28 +657,32 @@ nr = 116
 name = "gettimeofday"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xcb0]"   # stub @0xcb0 (export n88vx3C5nW8)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#116 gettimeofday returns old timeval microseconds and agrees with realtime"
 
 [[syscall]]
 nr = 117
 name = "getrusage"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xcd0]"   # stub @0xcd0 (export hHlZQUnlxSM)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#117 getrusage writes the 144 byte old ABI without touching the canary"
 
 [[syscall]]
 nr = 118
 name = "getsockopt"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xcf0]"   # stub @0xcf0 (export 6O8EwYOgH9Y, cL2QUlo9Vnk)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#118 getsockopt returns the enabled BSD option"
 
 [[syscall]]
 nr = 120
 name = "readv"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x27f0]"   # stub @0x27f0 (export +WRlkKjZvag)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#120 readv advances the offset across vectors"
 
 [[syscall]]
 nr = 121
@@ -653,14 +704,16 @@ nr = 123
 name = "fchown"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.ruyD9QkP8dI"   # no stub; export ruyD9QkP8dI reaches only syscall 123
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#123 fchown changes distinct uid and gid in the old fstat layout"
 
 [[syscall]]
 nr = 124
 name = "fchmod"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd30]"   # stub @0xd30 (export n01yNbQO5W4)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#124 fchmod changes descriptor permissions"
 
 [[syscall]]
 nr = 125
@@ -674,70 +727,80 @@ nr = 126
 name = "setreuid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd70]"   # stub @0xd70 (export 6w8tPp+Yk6E)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#126 setreuid changes real uid and preserves effective uid then restores it"
 
 [[syscall]]
 nr = 127
 name = "setregid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd90]"   # stub @0xd90 (export ROILLZdYZPc)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#127 setregid changes and reads back distinct real and effective gids then restores them"
 
 [[syscall]]
 nr = 128
 name = "rename"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xdb0]"   # stub @0xdb0 (export NN01qLRhiqU)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#128 rename moves a directory entry"
 
 [[syscall]]
 nr = 131
 name = "flock"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xdd0]"   # stub @0xdd0 (export 9eMlfusH4sU)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#131 flock acquires and releases a nonblocking exclusive lock"
 
 [[syscall]]
 nr = 133
 name = "sendto"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2890]"   # stub @0x2890 (export lvDhwhUC05E)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#133 sendto writes connected stream bytes"
 
 [[syscall]]
 nr = 134
 name = "shutdown"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xdf0]"   # stub @0xdf0 (export TUuiYS2kE8s)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#134 shutdown produces peer EOF"
 
 [[syscall]]
 nr = 135
 name = "socketpair"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xe10]"   # stub @0xe10 (export MZb0GKT3mo8)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#135 socketpair creates two connected local descriptors"
 
 [[syscall]]
 nr = 136
 name = "mkdir"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xe30]"   # stub @0xe30 (export JGMio+21L4c)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#136 mkdir creates a directory"
 
 [[syscall]]
 nr = 137
 name = "rmdir"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xe50]"   # stub @0xe50 (export c7ZnT7V1B98)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#137 rmdir removes an empty directory"
 
 [[syscall]]
 nr = 138
 name = "utimes"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xe70]"   # stub @0xe70 (export GDuV00CHrUg)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#138 utimes converts old timeval microseconds"
 
 [[syscall]]
 nr = 140
@@ -758,7 +821,8 @@ nr = 147
 name = "setsid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf10]"   # stub @0xf10 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#147 setsid creates a session then refuses an existing session leader"
 
 [[syscall]]
 nr = 165
@@ -776,70 +840,80 @@ nr = 182
 name = "setegid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf90]"   # stub @0xf90 (export 4oKwKmeOKjM)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#182 setegid changes effective gid while preserving real gid"
 
 [[syscall]]
 nr = 183
 name = "seteuid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xfb0]"   # stub @0xfb0 (export HTxb6gmexa0)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#183 seteuid changes effective uid while preserving real uid then restores it"
 
 [[syscall]]
 nr = 188
 name = "stat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x850]"   # stub @0x850 (export E6ao34wPw+U)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#188 COMPAT11 stat writes the old layout and reports ENOENT"
 
 [[syscall]]
 nr = 189
 name = "fstat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x9d0]"   # stub @0x9d0 (export A0O5kF5x4LQ, mqQMh1zPPT8)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#189 COMPAT11 fstat writes the old layout with a size and canary"
 
 [[syscall]]
 nr = 190
 name = "lstat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x890]"   # stub @0x890 (export DRGXpDDh8Ng)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#190 COMPAT11 lstat preserves symbolic link type"
 
 [[syscall]]
 nr = 191
 name = "pathconf"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xfd0]"   # stub @0xfd0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#191 pathconf reads old PC_NAME_MAX"
 
 [[syscall]]
 nr = 192
 name = "fpathconf"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xff0]"   # stub @0xff0 (export cZq1zIzFN7s)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#192 fpathconf reads old PC_NAME_MAX"
 
 [[syscall]]
 nr = 194
 name = "getrlimit"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xed0]"   # stub @0xed0 (export Wh7HbV7JFqc)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#194 getrlimit reads old RLIMIT_NOFILE"
 
 [[syscall]]
 nr = 195
 name = "setrlimit"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xef0]"   # stub @0xef0 (export 4X0QwvuCfjc)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#195 setrlimit round trips a bounded old rlimit"
 
 [[syscall]]
 nr = 196
 name = "getdirentries"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf30]"   # stub @0xf30 (export f09KvIPy-QY, sfKygSjIbI8)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#196 COMPAT11 getdirentries returns old dirent records and base"
 
 [[syscall]]
 nr = 202
@@ -871,14 +945,16 @@ nr = 206
 name = "futimes"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1070]"   # stub @0x1070 (export +0EDo7YzcoU)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#206 futimes changes and reads back mtime seconds and microseconds"
 
 [[syscall]]
 nr = 209
 name = "poll"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2790]"   # stub @0x2790 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#209 poll reports readiness and POLLNVAL and ignores negative fds"
 
 [[syscall]]
 nr = 232
@@ -972,7 +1048,8 @@ nr = 254
 name = "lchown"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.WsAtWvLkO7Q"   # no stub; export WsAtWvLkO7Q reaches only syscall 254
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#254 lchown changes link owners and preserves target owners"
 
 [[syscall]]
 nr = 255
@@ -993,35 +1070,40 @@ nr = 272
 name = "getdents"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x11b0]"   # stub @0x11b0 (export 2G6i6hMIUUY)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#272 COMPAT11 getdents returns old dirent records"
 
 [[syscall]]
 nr = 274
 name = "lchmod"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.wVo8f0DV38E"   # no stub; export wVo8f0DV38E reaches only syscall 274
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#274 lchmod handles a symbolic link"
 
 [[syscall]]
 nr = 276
 name = "lutimes"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.PmZfv0lup1c"   # no stub; export PmZfv0lup1c reaches only syscall 276
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#276 lutimes changes link timestamps"
 
 [[syscall]]
 nr = 289
 name = "preadv"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x11d0]"   # stub @0x11d0 (export ZaRzaapAZwM)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#289 preadv reads both old ABI vectors"
 
 [[syscall]]
 nr = 290
 name = "pwritev"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x11f0]"   # stub @0x11f0 (export FCcmRZhWtOk)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#290 pwritev writes both old ABI vectors"
 
 [[syscall]]
 nr = 304
@@ -1076,7 +1158,8 @@ nr = 310
 name = "getsid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1210]"   # stub @0x1210 (export gokWod7GAH4)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#310 getsid reads the newly created session"
 
 [[syscall]]
 nr = 314
@@ -1125,35 +1208,40 @@ nr = 326
 name = "__getcwd"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Qsxbb+aty0U"   # no stub; export Qsxbb+aty0U reaches only syscall 326
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#326 __getcwd returns an absolute nul terminated path"
 
 [[syscall]]
 nr = 327
 name = "sched_setparam"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1270]"   # stub @0x1270 (export yawdym+zDvw)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#327 sched_setparam changes and reads back normal priority then restores it"
 
 [[syscall]]
 nr = 328
 name = "sched_getparam"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1290]"   # stub @0x1290 (export O6gKl8uvGyE)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#328 sched_getparam reads the old single int priority"
 
 [[syscall]]
 nr = 329
 name = "sched_setscheduler"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x12b0]"   # stub @0x12b0 (export puT82CSQzDE)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#329 sched_setscheduler denies policy changes in jail and preserves policy and priority"
 
 [[syscall]]
 nr = 330
 name = "sched_getscheduler"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x12d0]"   # stub @0x12d0 (export SD7oNCIQWvE)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#330 sched_getscheduler reads SCHED_OTHER"
 
 [[syscall]]
 nr = 331
@@ -1168,21 +1256,24 @@ nr = 332
 name = "sched_get_priority_max"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1310]"   # stub @0x1310 (export CBNtXOoef-E)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#332 sched_get_priority_max returns the FIFO upper bound"
 
 [[syscall]]
 nr = 333
 name = "sched_get_priority_min"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1330]"   # stub @0x1330 (export m0iS6jNsXds)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#333 sched_get_priority_min returns the FIFO lower bound"
 
 [[syscall]]
 nr = 334
 name = "sched_rr_get_interval"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1350]"   # stub @0x1350 (export PrsRaaSO-X0)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#334 sched_rr_get_interval returns an old timespec"
 
 [[syscall]]
 nr = 335
@@ -1219,21 +1310,24 @@ nr = 343
 name = "sigpending"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x930]"   # stub @0x930 (export hpoDTzy9Yy0)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#343 sigpending returns the old blocked signal bitmap"
 
 [[syscall]]
 nr = 345
 name = "sigtimedwait"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2ab0]"   # stub @0x2ab0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#345 sigtimedwait consumes a signal and returns EAGAIN on an empty zero timeout"
 
 [[syscall]]
 nr = 346
 name = "sigwaitinfo"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2ad0]"   # stub @0x2ad0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#346 sigwaitinfo returns self thr_kill siginfo signo pid uid code and zero value"
 
 [[syscall]]
 nr = 359
@@ -1287,14 +1381,16 @@ nr = 391
 name = "lchflags"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.DPd5RrM+-+A"   # no stub; export DPd5RrM+-+A reaches only syscall 391
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#391 lchflags handles a symbolic link"
 
 [[syscall]]
 nr = 392
 name = "uuidgen"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x13f0]"   # stub @0x13f0 (export PlmVIwQdarI)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#392 uuidgen writes two distinct 16 byte UUIDs"
 
 [[syscall]]
 nr = 393
@@ -1310,19 +1406,23 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.EARPL-r8
 class = "freebsd"
 status = "missing"
 
+# COMPAT11 getfsstat divides by sizeof(ostatfs) but copies freebsd11_statfs; unsafe buffer bound.
+
 [[syscall]]
 nr = 396
 name = "statfs"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.ngZnQWyUvGI"   # no stub; export ngZnQWyUvGI reaches only syscall 396
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#396 COMPAT11 statfs returns the old filesystem layout"
 
 [[syscall]]
 nr = 397
 name = "fstatfs"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xf50]"   # stub @0xf50 (export 17Mfe1B3X6U)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#397 COMPAT11 fstatfs returns the old filesystem layout"
 
 [[syscall]]
 nr = 400
@@ -1330,7 +1430,8 @@ name = "ksem_close"
 requires_module = "sem"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1410]"   # stub @0x1410 (export pv9M2jHJ6iw)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#400 ksem_close closes a named semaphore descriptor"
 
 [[syscall]]
 nr = 401
@@ -1338,7 +1439,8 @@ name = "ksem_post"
 requires_module = "sem"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1430]"   # stub @0x1430 (export s8gWJrY1W-k)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#401 ksem_post increments the semaphore count"
 
 [[syscall]]
 nr = 402
@@ -1346,7 +1448,8 @@ name = "ksem_wait"
 requires_module = "sem"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1450]"   # stub @0x1450 (export rQvMIxmFD6A)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#402 ksem_wait consumes an available token"
 
 [[syscall]]
 nr = 403
@@ -1354,7 +1457,8 @@ name = "ksem_trywait"
 requires_module = "sem"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1470]"   # stub @0x1470 (export gVaofuRvLdU)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#403 ksem_trywait returns EAGAIN for an empty semaphore"
 
 [[syscall]]
 nr = 404
@@ -1362,7 +1466,8 @@ name = "ksem_init"
 requires_module = "sem"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1490]"   # stub @0x1490 (export TEwqtzAmezo)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#404 ksem_init creates an unnamed semaphore and rejects a bad output pointer"
 
 [[syscall]]
 nr = 405
@@ -1370,7 +1475,8 @@ name = "ksem_open"
 requires_module = "sem"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x14b0]"   # stub @0x14b0 (export k5QQrJEpRYY)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#405 ksem_open uses the old id pointer first argument order"
 
 [[syscall]]
 nr = 406
@@ -1378,7 +1484,8 @@ name = "ksem_unlink"
 requires_module = "sem"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x14d0]"   # stub @0x14d0 (export tvkQRDe6hNo)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#406 ksem_unlink removes the named semaphore"
 
 [[syscall]]
 nr = 407
@@ -1386,7 +1493,8 @@ name = "ksem_getvalue"
 requires_module = "sem"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x14f0]"   # stub @0x14f0 (export rOT0UMvtCCA)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#407 ksem_getvalue reads the initial count"
 
 [[syscall]]
 nr = 408
@@ -1394,7 +1502,8 @@ name = "ksem_destroy"
 requires_module = "sem"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1510]"   # stub @0x1510 (export asSKL30+heA)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#408 ksem_destroy removes the unnamed semaphore"
 
 [[syscall]]
 nr = 416
@@ -1409,7 +1518,8 @@ nr = 429
 name = "sigwait"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1530]"   # stub @0x1530 (export mrbHXqK8wkg)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#429 sigwait consumes a pending blocked signal without a handler"
 
 [[syscall]]
 nr = 430
@@ -1467,21 +1577,24 @@ name = "ksem_timedwait"
 requires_module = "sem"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1610]"   # stub @0x1610 (export vE+WlomLSh4)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#441 ksem_timedwait consumes a token then times out at an old absolute deadline"
 
 [[syscall]]
 nr = 442
 name = "thr_suspend"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1630]"   # stub @0x1630 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#442 thr_suspend zero timeout returns ETIMEDOUT without blocking"
 
 [[syscall]]
 nr = 443
 name = "thr_wake"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1650]"   # stub @0x1650 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#443 thr_wake grants self a consumable wake permit"
 
 [[syscall]]
 nr = 444
@@ -1506,13 +1619,16 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.fou
 class = "freebsd"
 status = "missing"
 
+# Signal delivery needs the Orbis signal frame and sigreturn (417).
+
 [[syscall]]
 nr = 457
 name = "kmq_open"
 requires_module = "mqueuefs"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3VpUbHUfQLM"   # no stub; export 3VpUbHUfQLM reaches only syscall 457
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#457 kmq_open creates a queue with old mq_attr limits"
 
 [[syscall]]
 nr = 458
@@ -1520,7 +1636,8 @@ name = "kmq_setattr"
 requires_module = "mqueuefs"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.adCOiUc2758"   # no stub; export adCOiUc2758 reaches only syscall 458
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#458 kmq_setattr round trips old nonblocking attributes"
 
 [[syscall]]
 nr = 459
@@ -1528,7 +1645,8 @@ name = "kmq_timedreceive"
 requires_module = "mqueuefs"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.AUbtwPEbmXo"   # no stub; export AUbtwPEbmXo reaches only syscall 459
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#459 kmq_timedreceive returns bytes and priority then EAGAIN in nonblocking mode"
 
 [[syscall]]
 nr = 460
@@ -1536,7 +1654,8 @@ name = "kmq_timedsend"
 requires_module = "mqueuefs"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.IMb6dZxKqrY"   # no stub; export IMb6dZxKqrY reaches only syscall 460
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#460 kmq_timedsend enqueues bytes with the old priority and deadline"
 
 [[syscall]]
 nr = 461
@@ -1546,13 +1665,16 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.wl-GeZ-8
 class = "freebsd"
 status = "missing"
 
+# Native notification modes can deliver signals; needs a SIGEV_NONE-only adapter or Orbis signal return.
+
 [[syscall]]
 nr = 462
 name = "kmq_unlink"
 requires_module = "mqueuefs"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.NTkdvODRVXA"   # no stub; export NTkdvODRVXA reaches only syscall 462
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_ipc.c#462 kmq_unlink removes the queue name"
 
 [[syscall]]
 nr = 464
@@ -1585,14 +1707,16 @@ nr = 475
 name = "pread"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x29b0]"   # stub @0x29b0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#475 pread reads at a byte offset"
 
 [[syscall]]
 nr = 476
 name = "pwrite"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x29d0]"   # stub @0x29d0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#476 pwrite writes at a byte offset"
 
 [[syscall]]
 nr = 477
@@ -1618,14 +1742,16 @@ nr = 479
 name = "truncate"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x29f0]"   # stub @0x29f0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#479 truncate changes size by path"
 
 [[syscall]]
 nr = 480
 name = "ftruncate"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2950]"   # stub @0x2950 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#480 shm growth permits shared mapping writes without SIGBUS"
 
 [[syscall]]
 nr = 481
@@ -1647,7 +1773,8 @@ nr = 483
 name = "shm_unlink"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1770]"   # stub @0x1770 (export tPWsbOUGO8k)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#483 shm_unlink removes a named shared memory object"
 
 [[syscall]]
 nr = 484
@@ -1668,7 +1795,8 @@ nr = 486
 name = "cpuset_getid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1790]"   # stub @0x1790 (export DGY7qWLcHGA)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#486 cpuset_getid writes the current thread cpuset id"
 
 [[syscall]]
 nr = 487
@@ -1683,84 +1811,96 @@ nr = 488
 name = "cpuset_setaffinity"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17d0]"   # stub @0x17d0 (export 0Ma-LQjv6So)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#488 cpuset_setaffinity reads back a one CPU subset then restores the old ABI mask"
 
 [[syscall]]
 nr = 490
 name = "fchmodat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.nsBDTu22CBU"   # no stub; export nsBDTu22CBU reaches only syscall 490
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#490 fchmodat accepts old mode bits"
 
 [[syscall]]
 nr = 491
 name = "fchownat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.ZUcBjUH-Agc"   # no stub; export ZUcBjUH-Agc reaches only syscall 491
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#491 fchownat changes distinct owners through old fstatat"
 
 [[syscall]]
 nr = 493
 name = "fstatat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.t6haf4s-eE0"   # no stub; export t6haf4s-eE0 reaches only syscall 493
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#493 COMPAT11 fstatat returns old stat relative to a directory fd"
 
 [[syscall]]
 nr = 494
 name = "futimesat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Fc-j1ASNCfc"   # no stub; export Fc-j1ASNCfc reaches only syscall 494
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#494 futimesat changes and reads back relative file mtime"
 
 [[syscall]]
 nr = 495
 name = "linkat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.WwV9Mv0aV2A"   # no stub; export WwV9Mv0aV2A reaches only syscall 495
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#495 linkat reads back two links to the same regular inode"
 
 [[syscall]]
 nr = 496
 name = "mkdirat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.uHkueep1tc8"   # no stub; export uHkueep1tc8 reaches only syscall 496
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#496 mkdirat reads back directory type mode and link count"
 
 [[syscall]]
 nr = 499
 name = "openat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2770]"   # stub @0x2770 (export bGVEgWXy6dg)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#499 openat creates a file relative to a directory fd"
 
 [[syscall]]
 nr = 501
 name = "renameat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3P7i3vxeZ18"   # no stub; export 3P7i3vxeZ18 reaches only syscall 501
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#501 renameat moves a relative entry"
 
 [[syscall]]
 nr = 502
 name = "symlinkat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.-f6yjokBu4U"   # no stub; export -f6yjokBu4U reaches only syscall 502
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#502 symlinkat reads back target bytes and symbolic link type"
 
 [[syscall]]
 nr = 503
 name = "unlinkat"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.tCFbw1wGrqk"   # no stub; export tCFbw1wGrqk reaches only syscall 503
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_files.c#503 unlinkat removes files and old AT_REMOVEDIR directories"
 
 [[syscall]]
 nr = 522
 name = "pselect"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x27b0]"   # stub @0x27b0 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_sockets.c#522 pselect uses timespec and the old sigset mask"
 
 [[syscall]]
 nr = 532

@@ -53,9 +53,191 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* link */
+	case 9: {
+		struct link_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		uarg[a++] = (intptr_t)p->link; /* const char * */
+		*n_args = 2;
+		break;
+	}
+	/* unlink */
+	case 10: {
+		struct unlink_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		*n_args = 1;
+		break;
+	}
+	/* chdir */
+	case 12: {
+		struct chdir_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		*n_args = 1;
+		break;
+	}
+	/* fchdir */
+	case 13: {
+		struct fchdir_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		*n_args = 1;
+		break;
+	}
+	/* chmod */
+	case 15: {
+		struct chmod_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->mode; /* mode_t */
+		*n_args = 2;
+		break;
+	}
+	/* chown */
+	case 16: {
+		struct chown_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->uid; /* int */
+		iarg[a++] = p->gid; /* int */
+		*n_args = 3;
+		break;
+	}
 	/* getpid */
 	case 20: {
 		*n_args = 0;
+		break;
+	}
+	/* setuid */
+	case 23: {
+		struct setuid_args *p = params;
+		uarg[a++] = p->uid; /* uid_t */
+		*n_args = 1;
+		break;
+	}
+	/* getuid */
+	case 24: {
+		*n_args = 0;
+		break;
+	}
+	/* geteuid */
+	case 25: {
+		*n_args = 0;
+		break;
+	}
+	/* recvmsg */
+	case 27: {
+		struct recvmsg_args *p = params;
+		iarg[a++] = p->s; /* int */
+		uarg[a++] = (intptr_t)p->msg; /* struct msghdr * */
+		iarg[a++] = p->flags; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* sendmsg */
+	case 28: {
+		struct sendmsg_args *p = params;
+		iarg[a++] = p->s; /* int */
+		uarg[a++] = (intptr_t)p->msg; /* const struct msghdr * */
+		iarg[a++] = p->flags; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* recvfrom */
+	case 29: {
+		struct recvfrom_args *p = params;
+		iarg[a++] = p->s; /* int */
+		uarg[a++] = (intptr_t)p->buf; /* void * */
+		uarg[a++] = p->len; /* size_t */
+		iarg[a++] = p->flags; /* int */
+		uarg[a++] = (intptr_t)p->from; /* struct sockaddr * */
+		uarg[a++] = (intptr_t)p->fromlenaddr; /* __socklen_t * */
+		*n_args = 6;
+		break;
+	}
+	/* accept */
+	case 30: {
+		struct accept_args *p = params;
+		iarg[a++] = p->s; /* int */
+		uarg[a++] = (intptr_t)p->name; /* struct sockaddr * */
+		uarg[a++] = (intptr_t)p->anamelen; /* __socklen_t * */
+		*n_args = 3;
+		break;
+	}
+	/* getpeername */
+	case 31: {
+		struct getpeername_args *p = params;
+		iarg[a++] = p->fdes; /* int */
+		uarg[a++] = (intptr_t)p->asa; /* struct sockaddr * */
+		uarg[a++] = (intptr_t)p->alen; /* __socklen_t * */
+		*n_args = 3;
+		break;
+	}
+	/* getsockname */
+	case 32: {
+		struct getsockname_args *p = params;
+		iarg[a++] = p->fdes; /* int */
+		uarg[a++] = (intptr_t)p->asa; /* struct sockaddr * */
+		uarg[a++] = (intptr_t)p->alen; /* __socklen_t * */
+		*n_args = 3;
+		break;
+	}
+	/* access */
+	case 33: {
+		struct access_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->amode; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* chflags */
+	case 34: {
+		struct chflags_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		uarg[a++] = p->flags; /* u_long */
+		*n_args = 2;
+		break;
+	}
+	/* fchflags */
+	case 35: {
+		struct fchflags_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = p->flags; /* u_long */
+		*n_args = 2;
+		break;
+	}
+	/* getppid */
+	case 39: {
+		*n_args = 0;
+		break;
+	}
+	/* dup */
+	case 41: {
+		struct dup_args *p = params;
+		uarg[a++] = p->fd; /* u_int */
+		*n_args = 1;
+		break;
+	}
+	/* getegid */
+	case 43: {
+		*n_args = 0;
+		break;
+	}
+	/* getgid */
+	case 47: {
+		*n_args = 0;
+		break;
+	}
+	/* getlogin */
+	case 49: {
+		struct getlogin_args *p = params;
+		uarg[a++] = (intptr_t)p->namebuf; /* char * */
+		uarg[a++] = p->namelen; /* u_int */
+		*n_args = 2;
+		break;
+	}
+	/* sigaltstack */
+	case 53: {
+		struct sigaltstack_args *p = params;
+		uarg[a++] = (intptr_t)p->ss; /* const struct sigaltstack * */
+		uarg[a++] = (intptr_t)p->oss; /* struct sigaltstack * */
+		*n_args = 2;
 		break;
 	}
 	/* orbis_ioctl */
@@ -65,6 +247,30 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = p->com; /* u_long */
 		uarg[a++] = (intptr_t)p->data; /* char * */
 		*n_args = 3;
+		break;
+	}
+	/* symlink */
+	case 57: {
+		struct symlink_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		uarg[a++] = (intptr_t)p->link; /* const char * */
+		*n_args = 2;
+		break;
+	}
+	/* readlink */
+	case 58: {
+		struct readlink_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		uarg[a++] = (intptr_t)p->buf; /* char * */
+		uarg[a++] = p->count; /* size_t */
+		*n_args = 3;
+		break;
+	}
+	/* umask */
+	case 60: {
+		struct umask_args *p = params;
+		iarg[a++] = p->newmask; /* mode_t */
+		*n_args = 1;
 		break;
 	}
 	/* orbis_munmap */
@@ -84,6 +290,153 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* getitimer */
+	case 86: {
+		struct getitimer_args *p = params;
+		iarg[a++] = p->which; /* int */
+		uarg[a++] = (intptr_t)p->itv; /* struct itimerval * */
+		*n_args = 2;
+		break;
+	}
+	/* getdtablesize */
+	case 89: {
+		*n_args = 0;
+		break;
+	}
+	/* dup2 */
+	case 90: {
+		struct dup2_args *p = params;
+		uarg[a++] = p->from; /* u_int */
+		uarg[a++] = p->to; /* u_int */
+		*n_args = 2;
+		break;
+	}
+	/* fcntl */
+	case 92: {
+		struct fcntl_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->cmd; /* int */
+		uarg[a++] = (intptr_t)p->arg; /* intptr_t */
+		*n_args = 3;
+		break;
+	}
+	/* select */
+	case 93: {
+		struct select_args *p = params;
+		iarg[a++] = p->nd; /* int */
+		uarg[a++] = (intptr_t)p->in; /* fd_set * */
+		uarg[a++] = (intptr_t)p->ou; /* fd_set * */
+		uarg[a++] = (intptr_t)p->ex; /* fd_set * */
+		uarg[a++] = (intptr_t)p->tv; /* struct timeval * */
+		*n_args = 5;
+		break;
+	}
+	/* fsync */
+	case 95: {
+		struct fsync_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		*n_args = 1;
+		break;
+	}
+	/* setpriority */
+	case 96: {
+		struct setpriority_args *p = params;
+		iarg[a++] = p->which; /* int */
+		iarg[a++] = p->who; /* int */
+		iarg[a++] = p->prio; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* socket */
+	case 97: {
+		struct socket_args *p = params;
+		iarg[a++] = p->domain; /* int */
+		iarg[a++] = p->type; /* int */
+		iarg[a++] = p->protocol; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* connect */
+	case 98: {
+		struct connect_args *p = params;
+		iarg[a++] = p->s; /* int */
+		uarg[a++] = (intptr_t)p->name; /* const struct sockaddr * */
+		iarg[a++] = p->namelen; /* __socklen_t */
+		*n_args = 3;
+		break;
+	}
+	/* getpriority */
+	case 100: {
+		struct getpriority_args *p = params;
+		iarg[a++] = p->which; /* int */
+		iarg[a++] = p->who; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* bind */
+	case 104: {
+		struct bind_args *p = params;
+		iarg[a++] = p->s; /* int */
+		uarg[a++] = (intptr_t)p->name; /* const struct sockaddr * */
+		iarg[a++] = p->namelen; /* __socklen_t */
+		*n_args = 3;
+		break;
+	}
+	/* setsockopt */
+	case 105: {
+		struct setsockopt_args *p = params;
+		iarg[a++] = p->s; /* int */
+		iarg[a++] = p->level; /* int */
+		iarg[a++] = p->name; /* int */
+		uarg[a++] = (intptr_t)p->val; /* const void * */
+		iarg[a++] = p->valsize; /* __socklen_t */
+		*n_args = 5;
+		break;
+	}
+	/* listen */
+	case 106: {
+		struct listen_args *p = params;
+		iarg[a++] = p->s; /* int */
+		iarg[a++] = p->backlog; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* gettimeofday */
+	case 116: {
+		struct gettimeofday_args *p = params;
+		uarg[a++] = (intptr_t)p->tp; /* struct timeval * */
+		uarg[a++] = (intptr_t)p->tzp; /* struct timezone * */
+		*n_args = 2;
+		break;
+	}
+	/* getrusage */
+	case 117: {
+		struct getrusage_args *p = params;
+		iarg[a++] = p->who; /* int */
+		uarg[a++] = (intptr_t)p->rusage; /* struct rusage * */
+		*n_args = 2;
+		break;
+	}
+	/* getsockopt */
+	case 118: {
+		struct getsockopt_args *p = params;
+		iarg[a++] = p->s; /* int */
+		iarg[a++] = p->level; /* int */
+		iarg[a++] = p->name; /* int */
+		uarg[a++] = (intptr_t)p->val; /* void * */
+		uarg[a++] = (intptr_t)p->avalsize; /* __socklen_t * */
+		*n_args = 5;
+		break;
+	}
+	/* readv */
+	case 120: {
+		struct readv_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->iovp; /* const struct iovec * */
+		uarg[a++] = p->iovcnt; /* u_int */
+		*n_args = 3;
+		break;
+	}
 	/* writev */
 	case 121: {
 		struct writev_args *p = params;
@@ -93,11 +446,164 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* fchown */
+	case 123: {
+		struct fchown_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->uid; /* int */
+		iarg[a++] = p->gid; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* fchmod */
+	case 124: {
+		struct fchmod_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->mode; /* mode_t */
+		*n_args = 2;
+		break;
+	}
+	/* setreuid */
+	case 126: {
+		struct setreuid_args *p = params;
+		iarg[a++] = p->ruid; /* int */
+		iarg[a++] = p->euid; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* setregid */
+	case 127: {
+		struct setregid_args *p = params;
+		iarg[a++] = p->rgid; /* int */
+		iarg[a++] = p->egid; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* rename */
+	case 128: {
+		struct rename_args *p = params;
+		uarg[a++] = (intptr_t)p->from; /* const char * */
+		uarg[a++] = (intptr_t)p->to; /* const char * */
+		*n_args = 2;
+		break;
+	}
+	/* flock */
+	case 131: {
+		struct flock_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->how; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* sendto */
+	case 133: {
+		struct sendto_args *p = params;
+		iarg[a++] = p->s; /* int */
+		uarg[a++] = (intptr_t)p->buf; /* const void * */
+		uarg[a++] = p->len; /* size_t */
+		iarg[a++] = p->flags; /* int */
+		uarg[a++] = (intptr_t)p->to; /* const struct sockaddr * */
+		iarg[a++] = p->tolen; /* __socklen_t */
+		*n_args = 6;
+		break;
+	}
+	/* shutdown */
+	case 134: {
+		struct shutdown_args *p = params;
+		iarg[a++] = p->s; /* int */
+		iarg[a++] = p->how; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* socketpair */
+	case 135: {
+		struct socketpair_args *p = params;
+		iarg[a++] = p->domain; /* int */
+		iarg[a++] = p->type; /* int */
+		iarg[a++] = p->protocol; /* int */
+		uarg[a++] = (intptr_t)p->rsv; /* int * */
+		*n_args = 4;
+		break;
+	}
+	/* mkdir */
+	case 136: {
+		struct mkdir_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->mode; /* mode_t */
+		*n_args = 2;
+		break;
+	}
+	/* rmdir */
+	case 137: {
+		struct rmdir_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		*n_args = 1;
+		break;
+	}
+	/* utimes */
+	case 138: {
+		struct utimes_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		uarg[a++] = (intptr_t)p->tptr; /* const struct timeval * */
+		*n_args = 2;
+		break;
+	}
+	/* setsid */
+	case 147: {
+		*n_args = 0;
+		break;
+	}
 	/* orbis_sysarch */
 	case 165: {
 		struct orbis_sysarch_args *p = params;
 		iarg[a++] = p->op; /* int */
 		uarg[a++] = (intptr_t)p->parms; /* char * */
+		*n_args = 2;
+		break;
+	}
+	/* setegid */
+	case 182: {
+		struct setegid_args *p = params;
+		iarg[a++] = p->egid; /* gid_t */
+		*n_args = 1;
+		break;
+	}
+	/* seteuid */
+	case 183: {
+		struct seteuid_args *p = params;
+		uarg[a++] = p->euid; /* uid_t */
+		*n_args = 1;
+		break;
+	}
+	/* pathconf */
+	case 191: {
+		struct pathconf_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->name; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* fpathconf */
+	case 192: {
+		struct fpathconf_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->name; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* getrlimit */
+	case 194: {
+		struct getrlimit_args *p = params;
+		uarg[a++] = p->which; /* u_int */
+		uarg[a++] = (intptr_t)p->rlp; /* struct rlimit * */
+		*n_args = 2;
+		break;
+	}
+	/* setrlimit */
+	case 195: {
+		struct setrlimit_args *p = params;
+		uarg[a++] = p->which; /* u_int */
+		uarg[a++] = (intptr_t)p->rlp; /* struct rlimit * */
 		*n_args = 2;
 		break;
 	}
@@ -111,6 +617,23 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = (intptr_t)p->new; /* const void * */
 		uarg[a++] = p->newlen; /* size_t */
 		*n_args = 6;
+		break;
+	}
+	/* futimes */
+	case 206: {
+		struct futimes_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->tptr; /* const struct timeval * */
+		*n_args = 2;
+		break;
+	}
+	/* poll */
+	case 209: {
+		struct poll_args *p = params;
+		uarg[a++] = (intptr_t)p->fds; /* struct pollfd * */
+		uarg[a++] = p->nfds; /* u_int */
+		iarg[a++] = p->timeout; /* int */
+		*n_args = 3;
 		break;
 	}
 	/* orbis_clock_gettime */
@@ -142,9 +665,123 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 0;
 		break;
 	}
+	/* lchown */
+	case 254: {
+		struct lchown_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->uid; /* int */
+		iarg[a++] = p->gid; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* lchmod */
+	case 274: {
+		struct lchmod_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->mode; /* mode_t */
+		*n_args = 2;
+		break;
+	}
+	/* lutimes */
+	case 276: {
+		struct lutimes_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		uarg[a++] = (intptr_t)p->tptr; /* const struct timeval * */
+		*n_args = 2;
+		break;
+	}
+	/* preadv */
+	case 289: {
+		struct preadv_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->iovp; /* struct iovec * */
+		uarg[a++] = p->iovcnt; /* u_int */
+		iarg[a++] = p->offset; /* off_t */
+		*n_args = 4;
+		break;
+	}
+	/* pwritev */
+	case 290: {
+		struct pwritev_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->iovp; /* struct iovec * */
+		uarg[a++] = p->iovcnt; /* u_int */
+		iarg[a++] = p->offset; /* off_t */
+		*n_args = 4;
+		break;
+	}
+	/* getsid */
+	case 310: {
+		struct getsid_args *p = params;
+		iarg[a++] = p->pid; /* pid_t */
+		*n_args = 1;
+		break;
+	}
+	/* __getcwd */
+	case 326: {
+		struct __getcwd_args *p = params;
+		uarg[a++] = (intptr_t)p->buf; /* char * */
+		uarg[a++] = p->buflen; /* size_t */
+		*n_args = 2;
+		break;
+	}
+	/* sched_setparam */
+	case 327: {
+		struct sched_setparam_args *p = params;
+		iarg[a++] = p->pid; /* pid_t */
+		uarg[a++] = (intptr_t)p->param; /* const struct sched_param * */
+		*n_args = 2;
+		break;
+	}
+	/* sched_getparam */
+	case 328: {
+		struct sched_getparam_args *p = params;
+		iarg[a++] = p->pid; /* pid_t */
+		uarg[a++] = (intptr_t)p->param; /* struct sched_param * */
+		*n_args = 2;
+		break;
+	}
+	/* sched_setscheduler */
+	case 329: {
+		struct sched_setscheduler_args *p = params;
+		iarg[a++] = p->pid; /* pid_t */
+		iarg[a++] = p->policy; /* int */
+		uarg[a++] = (intptr_t)p->param; /* const struct sched_param * */
+		*n_args = 3;
+		break;
+	}
+	/* sched_getscheduler */
+	case 330: {
+		struct sched_getscheduler_args *p = params;
+		iarg[a++] = p->pid; /* pid_t */
+		*n_args = 1;
+		break;
+	}
 	/* sched_yield */
 	case 331: {
 		*n_args = 0;
+		break;
+	}
+	/* sched_get_priority_max */
+	case 332: {
+		struct sched_get_priority_max_args *p = params;
+		iarg[a++] = p->policy; /* int */
+		*n_args = 1;
+		break;
+	}
+	/* sched_get_priority_min */
+	case 333: {
+		struct sched_get_priority_min_args *p = params;
+		iarg[a++] = p->policy; /* int */
+		*n_args = 1;
+		break;
+	}
+	/* sched_rr_get_interval */
+	case 334: {
+		struct sched_rr_get_interval_args *p = params;
+		iarg[a++] = p->pid; /* pid_t */
+		uarg[a++] = (intptr_t)p->interval; /* struct timespec * */
+		*n_args = 2;
 		break;
 	}
 	/* sigprocmask */
@@ -154,6 +791,30 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = (intptr_t)p->set; /* const sigset_t * */
 		uarg[a++] = (intptr_t)p->oset; /* sigset_t * */
 		*n_args = 3;
+		break;
+	}
+	/* sigpending */
+	case 343: {
+		struct sigpending_args *p = params;
+		uarg[a++] = (intptr_t)p->set; /* sigset_t * */
+		*n_args = 1;
+		break;
+	}
+	/* sigtimedwait */
+	case 345: {
+		struct sigtimedwait_args *p = params;
+		uarg[a++] = (intptr_t)p->set; /* const sigset_t * */
+		uarg[a++] = (intptr_t)p->info; /* struct __siginfo * */
+		uarg[a++] = (intptr_t)p->timeout; /* const struct timespec * */
+		*n_args = 3;
+		break;
+	}
+	/* sigwaitinfo */
+	case 346: {
+		struct sigwaitinfo_args *p = params;
+		uarg[a++] = (intptr_t)p->set; /* const sigset_t * */
+		uarg[a++] = (intptr_t)p->info; /* struct __siginfo * */
+		*n_args = 2;
 		break;
 	}
 	/* kqueue */
@@ -173,6 +834,91 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 6;
 		break;
 	}
+	/* lchflags */
+	case 391: {
+		struct lchflags_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		uarg[a++] = p->flags; /* u_long */
+		*n_args = 2;
+		break;
+	}
+	/* uuidgen */
+	case 392: {
+		struct uuidgen_args *p = params;
+		uarg[a++] = (intptr_t)p->store; /* struct uuid * */
+		iarg[a++] = p->count; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* ksem_close */
+	case 400: {
+		struct ksem_close_args *p = params;
+		iarg[a++] = p->id; /* semid_t */
+		*n_args = 1;
+		break;
+	}
+	/* ksem_post */
+	case 401: {
+		struct ksem_post_args *p = params;
+		iarg[a++] = p->id; /* semid_t */
+		*n_args = 1;
+		break;
+	}
+	/* ksem_wait */
+	case 402: {
+		struct ksem_wait_args *p = params;
+		iarg[a++] = p->id; /* semid_t */
+		*n_args = 1;
+		break;
+	}
+	/* ksem_trywait */
+	case 403: {
+		struct ksem_trywait_args *p = params;
+		iarg[a++] = p->id; /* semid_t */
+		*n_args = 1;
+		break;
+	}
+	/* ksem_init */
+	case 404: {
+		struct ksem_init_args *p = params;
+		uarg[a++] = (intptr_t)p->idp; /* semid_t * */
+		uarg[a++] = p->value; /* unsigned int */
+		*n_args = 2;
+		break;
+	}
+	/* ksem_open */
+	case 405: {
+		struct ksem_open_args *p = params;
+		uarg[a++] = (intptr_t)p->idp; /* semid_t * */
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		iarg[a++] = p->oflag; /* int */
+		iarg[a++] = p->mode; /* mode_t */
+		uarg[a++] = p->value; /* unsigned int */
+		*n_args = 5;
+		break;
+	}
+	/* ksem_unlink */
+	case 406: {
+		struct ksem_unlink_args *p = params;
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		*n_args = 1;
+		break;
+	}
+	/* ksem_getvalue */
+	case 407: {
+		struct ksem_getvalue_args *p = params;
+		iarg[a++] = p->id; /* semid_t */
+		uarg[a++] = (intptr_t)p->val; /* int * */
+		*n_args = 2;
+		break;
+	}
+	/* ksem_destroy */
+	case 408: {
+		struct ksem_destroy_args *p = params;
+		iarg[a++] = p->id; /* semid_t */
+		*n_args = 1;
+		break;
+	}
 	/* sigaction */
 	case 416: {
 		struct sigaction_args *p = params;
@@ -180,6 +926,14 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = (intptr_t)p->act; /* const struct sigaction * */
 		uarg[a++] = (intptr_t)p->oact; /* struct sigaction * */
 		*n_args = 3;
+		break;
+	}
+	/* sigwait */
+	case 429: {
+		struct sigwait_args *p = params;
+		uarg[a++] = (intptr_t)p->set; /* const sigset_t * */
+		uarg[a++] = (intptr_t)p->sig; /* int * */
+		*n_args = 2;
 		break;
 	}
 	/* thr_exit */
@@ -204,12 +958,82 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
+	/* ksem_timedwait */
+	case 441: {
+		struct ksem_timedwait_args *p = params;
+		iarg[a++] = p->id; /* semid_t */
+		uarg[a++] = (intptr_t)p->abstime; /* const struct timespec * */
+		*n_args = 2;
+		break;
+	}
+	/* thr_suspend */
+	case 442: {
+		struct thr_suspend_args *p = params;
+		uarg[a++] = (intptr_t)p->timeout; /* const struct timespec * */
+		*n_args = 1;
+		break;
+	}
+	/* thr_wake */
+	case 443: {
+		struct thr_wake_args *p = params;
+		iarg[a++] = p->id; /* long */
+		*n_args = 1;
+		break;
+	}
 	/* thr_new */
 	case 455: {
 		struct thr_new_args *p = params;
 		uarg[a++] = (intptr_t)p->param; /* struct thr_param * */
 		iarg[a++] = p->param_size; /* int */
 		*n_args = 2;
+		break;
+	}
+	/* kmq_open */
+	case 457: {
+		struct kmq_open_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->flags; /* int */
+		iarg[a++] = p->mode; /* mode_t */
+		uarg[a++] = (intptr_t)p->attr; /* const struct mq_attr * */
+		*n_args = 4;
+		break;
+	}
+	/* kmq_setattr */
+	case 458: {
+		struct kmq_setattr_args *p = params;
+		iarg[a++] = p->mqd; /* int */
+		uarg[a++] = (intptr_t)p->attr; /* const struct mq_attr * */
+		uarg[a++] = (intptr_t)p->oattr; /* struct mq_attr * */
+		*n_args = 3;
+		break;
+	}
+	/* kmq_timedreceive */
+	case 459: {
+		struct kmq_timedreceive_args *p = params;
+		iarg[a++] = p->mqd; /* int */
+		uarg[a++] = (intptr_t)p->msg_ptr; /* char * */
+		uarg[a++] = p->msg_len; /* size_t */
+		uarg[a++] = (intptr_t)p->msg_prio; /* unsigned * */
+		uarg[a++] = (intptr_t)p->abs_timeout; /* const struct timespec * */
+		*n_args = 5;
+		break;
+	}
+	/* kmq_timedsend */
+	case 460: {
+		struct kmq_timedsend_args *p = params;
+		iarg[a++] = p->mqd; /* int */
+		uarg[a++] = (intptr_t)p->msg_ptr; /* const char * */
+		uarg[a++] = p->msg_len; /* size_t */
+		uarg[a++] = p->msg_prio; /* unsigned */
+		uarg[a++] = (intptr_t)p->abs_timeout; /* const struct timespec * */
+		*n_args = 5;
+		break;
+	}
+	/* kmq_unlink */
+	case 462: {
+		struct kmq_unlink_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		*n_args = 1;
 		break;
 	}
 	/* orbis_thr_set_name */
@@ -227,6 +1051,26 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		iarg[a++] = p->lwpid; /* lwpid_t */
 		uarg[a++] = (intptr_t)p->rtp; /* struct rtprio * */
 		*n_args = 3;
+		break;
+	}
+	/* pread */
+	case 475: {
+		struct pread_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->buf; /* void * */
+		uarg[a++] = p->nbyte; /* size_t */
+		iarg[a++] = p->offset; /* off_t */
+		*n_args = 4;
+		break;
+	}
+	/* pwrite */
+	case 476: {
+		struct pwrite_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->buf; /* const void * */
+		uarg[a++] = p->nbyte; /* size_t */
+		iarg[a++] = p->offset; /* off_t */
+		*n_args = 4;
 		break;
 	}
 	/* orbis_mmap */
@@ -250,6 +1094,39 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* truncate */
+	case 479: {
+		struct truncate_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->length; /* off_t */
+		*n_args = 2;
+		break;
+	}
+	/* ftruncate */
+	case 480: {
+		struct ftruncate_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->length; /* off_t */
+		*n_args = 2;
+		break;
+	}
+	/* shm_unlink */
+	case 483: {
+		struct shm_unlink_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		*n_args = 1;
+		break;
+	}
+	/* cpuset_getid */
+	case 486: {
+		struct cpuset_getid_args *p = params;
+		iarg[a++] = p->level; /* cpulevel_t */
+		iarg[a++] = p->which; /* cpuwhich_t */
+		iarg[a++] = p->id; /* id_t */
+		uarg[a++] = (intptr_t)p->setid; /* cpusetid_t * */
+		*n_args = 4;
+		break;
+	}
 	/* cpuset_getaffinity */
 	case 487: {
 		struct cpuset_getaffinity_args *p = params;
@@ -259,6 +1136,117 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = p->cpusetsize; /* size_t */
 		uarg[a++] = (intptr_t)p->mask; /* cpuset_t * */
 		*n_args = 5;
+		break;
+	}
+	/* cpuset_setaffinity */
+	case 488: {
+		struct cpuset_setaffinity_args *p = params;
+		iarg[a++] = p->level; /* cpulevel_t */
+		iarg[a++] = p->which; /* cpuwhich_t */
+		iarg[a++] = p->id; /* id_t */
+		uarg[a++] = p->cpusetsize; /* size_t */
+		uarg[a++] = (intptr_t)p->mask; /* const cpuset_t * */
+		*n_args = 5;
+		break;
+	}
+	/* fchmodat */
+	case 490: {
+		struct fchmodat_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->mode; /* mode_t */
+		iarg[a++] = p->flag; /* int */
+		*n_args = 4;
+		break;
+	}
+	/* fchownat */
+	case 491: {
+		struct fchownat_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		uarg[a++] = p->uid; /* uid_t */
+		iarg[a++] = p->gid; /* gid_t */
+		iarg[a++] = p->flag; /* int */
+		*n_args = 5;
+		break;
+	}
+	/* futimesat */
+	case 494: {
+		struct futimesat_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		uarg[a++] = (intptr_t)p->times; /* const struct timeval * */
+		*n_args = 3;
+		break;
+	}
+	/* linkat */
+	case 495: {
+		struct linkat_args *p = params;
+		iarg[a++] = p->fd1; /* int */
+		uarg[a++] = (intptr_t)p->path1; /* const char * */
+		iarg[a++] = p->fd2; /* int */
+		uarg[a++] = (intptr_t)p->path2; /* const char * */
+		iarg[a++] = p->flag; /* int */
+		*n_args = 5;
+		break;
+	}
+	/* mkdirat */
+	case 496: {
+		struct mkdirat_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->mode; /* mode_t */
+		*n_args = 3;
+		break;
+	}
+	/* openat */
+	case 499: {
+		struct openat_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->flag; /* int */
+		iarg[a++] = p->mode; /* mode_t */
+		*n_args = 4;
+		break;
+	}
+	/* renameat */
+	case 501: {
+		struct renameat_args *p = params;
+		iarg[a++] = p->oldfd; /* int */
+		uarg[a++] = (intptr_t)p->old; /* const char * */
+		iarg[a++] = p->newfd; /* int */
+		uarg[a++] = (intptr_t)p->new; /* const char * */
+		*n_args = 4;
+		break;
+	}
+	/* symlinkat */
+	case 502: {
+		struct symlinkat_args *p = params;
+		uarg[a++] = (intptr_t)p->path1; /* const char * */
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->path2; /* const char * */
+		*n_args = 3;
+		break;
+	}
+	/* unlinkat */
+	case 503: {
+		struct unlinkat_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->flag; /* int */
+		*n_args = 3;
+		break;
+	}
+	/* pselect */
+	case 522: {
+		struct pselect_args *p = params;
+		iarg[a++] = p->nd; /* int */
+		uarg[a++] = (intptr_t)p->in; /* fd_set * */
+		uarg[a++] = (intptr_t)p->ou; /* fd_set * */
+		uarg[a++] = (intptr_t)p->ex; /* fd_set * */
+		uarg[a++] = (intptr_t)p->ts; /* const struct timespec * */
+		uarg[a++] = (intptr_t)p->sm; /* const sigset_t * */
+		*n_args = 6;
 		break;
 	}
 	/* orbis_evf_create */
@@ -588,8 +1576,285 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* link */
+	case 9:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* unlink */
+	case 10:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* chdir */
+	case 12:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* fchdir */
+	case 13:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* chmod */
+	case 15:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "mode_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* chown */
+	case 16:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* getpid */
 	case 20:
+		break;
+	/* setuid */
+	case 23:
+		switch (ndx) {
+		case 0:
+			p = "uid_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getuid */
+	case 24:
+		break;
+	/* geteuid */
+	case 25:
+		break;
+	/* recvmsg */
+	case 27:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland struct msghdr *";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sendmsg */
+	case 28:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const struct msghdr *";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* recvfrom */
+	case 29:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland void *";
+			break;
+		case 2:
+			p = "size_t";
+			break;
+		case 3:
+			p = "int";
+			break;
+		case 4:
+			p = "userland struct sockaddr *";
+			break;
+		case 5:
+			p = "userland __socklen_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* accept */
+	case 30:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland struct sockaddr *";
+			break;
+		case 2:
+			p = "userland __socklen_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getpeername */
+	case 31:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland struct sockaddr *";
+			break;
+		case 2:
+			p = "userland __socklen_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getsockname */
+	case 32:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland struct sockaddr *";
+			break;
+		case 2:
+			p = "userland __socklen_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* access */
+	case 33:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* chflags */
+	case 34:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "u_long";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* fchflags */
+	case 35:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "u_long";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getppid */
+	case 39:
+		break;
+	/* dup */
+	case 41:
+		switch (ndx) {
+		case 0:
+			p = "u_int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getegid */
+	case 43:
+		break;
+	/* getgid */
+	case 47:
+		break;
+	/* getlogin */
+	case 49:
+		switch (ndx) {
+		case 0:
+			p = "userland char *";
+			break;
+		case 1:
+			p = "u_int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sigaltstack */
+	case 53:
+		switch (ndx) {
+		case 0:
+			p = "userland const struct sigaltstack *";
+			break;
+		case 1:
+			p = "userland struct sigaltstack *";
+			break;
+		default:
+			break;
+		};
 		break;
 	/* orbis_ioctl */
 	case 54:
@@ -602,6 +1867,45 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "userland char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* symlink */
+	case 57:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* readlink */
+	case 58:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "userland char *";
+			break;
+		case 2:
+			p = "size_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* umask */
+	case 60:
+		switch (ndx) {
+		case 0:
+			p = "mode_t";
 			break;
 		default:
 			break;
@@ -636,6 +1940,259 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* getitimer */
+	case 86:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland struct itimerval *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getdtablesize */
+	case 89:
+		break;
+	/* dup2 */
+	case 90:
+		switch (ndx) {
+		case 0:
+			p = "u_int";
+			break;
+		case 1:
+			p = "u_int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* fcntl */
+	case 92:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "intptr_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* select */
+	case 93:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland fd_set *";
+			break;
+		case 2:
+			p = "userland fd_set *";
+			break;
+		case 3:
+			p = "userland fd_set *";
+			break;
+		case 4:
+			p = "userland struct timeval *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* fsync */
+	case 95:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* setpriority */
+	case 96:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* socket */
+	case 97:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* connect */
+	case 98:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const struct sockaddr *";
+			break;
+		case 2:
+			p = "__socklen_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getpriority */
+	case 100:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* bind */
+	case 104:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const struct sockaddr *";
+			break;
+		case 2:
+			p = "__socklen_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* setsockopt */
+	case 105:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "userland const void *";
+			break;
+		case 4:
+			p = "__socklen_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* listen */
+	case 106:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* gettimeofday */
+	case 116:
+		switch (ndx) {
+		case 0:
+			p = "userland struct timeval *";
+			break;
+		case 1:
+			p = "userland struct timezone *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getrusage */
+	case 117:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland struct rusage *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getsockopt */
+	case 118:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "userland void *";
+			break;
+		case 4:
+			p = "userland __socklen_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* readv */
+	case 120:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const struct iovec *";
+			break;
+		case 2:
+			p = "u_int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* writev */
 	case 121:
 		switch (ndx) {
@@ -652,6 +2209,183 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* fchown */
+	case 123:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* fchmod */
+	case 124:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "mode_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* setreuid */
+	case 126:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* setregid */
+	case 127:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* rename */
+	case 128:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* flock */
+	case 131:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sendto */
+	case 133:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const void *";
+			break;
+		case 2:
+			p = "size_t";
+			break;
+		case 3:
+			p = "int";
+			break;
+		case 4:
+			p = "userland const struct sockaddr *";
+			break;
+		case 5:
+			p = "__socklen_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* shutdown */
+	case 134:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* socketpair */
+	case 135:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "userland int *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* mkdir */
+	case 136:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "mode_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* rmdir */
+	case 137:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* utimes */
+	case 138:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "userland const struct timeval *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* setsid */
+	case 147:
+		break;
 	/* orbis_sysarch */
 	case 165:
 		switch (ndx) {
@@ -660,6 +2394,78 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 1:
 			p = "userland char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* setegid */
+	case 182:
+		switch (ndx) {
+		case 0:
+			p = "gid_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* seteuid */
+	case 183:
+		switch (ndx) {
+		case 0:
+			p = "uid_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* pathconf */
+	case 191:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* fpathconf */
+	case 192:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getrlimit */
+	case 194:
+		switch (ndx) {
+		case 0:
+			p = "u_int";
+			break;
+		case 1:
+			p = "userland struct rlimit *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* setrlimit */
+	case 195:
+		switch (ndx) {
+		case 0:
+			p = "u_int";
+			break;
+		case 1:
+			p = "userland struct rlimit *";
 			break;
 		default:
 			break;
@@ -685,6 +2491,35 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 5:
 			p = "size_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* futimes */
+	case 206:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const struct timeval *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* poll */
+	case 209:
+		switch (ndx) {
+		case 0:
+			p = "userland struct pollfd *";
+			break;
+		case 1:
+			p = "u_int";
+			break;
+		case 2:
+			p = "int";
 			break;
 		default:
 			break;
@@ -732,8 +2567,196 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	/* issetugid */
 	case 253:
 		break;
+	/* lchown */
+	case 254:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* lchmod */
+	case 274:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "mode_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* lutimes */
+	case 276:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "userland const struct timeval *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* preadv */
+	case 289:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland struct iovec *";
+			break;
+		case 2:
+			p = "u_int";
+			break;
+		case 3:
+			p = "off_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* pwritev */
+	case 290:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland struct iovec *";
+			break;
+		case 2:
+			p = "u_int";
+			break;
+		case 3:
+			p = "off_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* getsid */
+	case 310:
+		switch (ndx) {
+		case 0:
+			p = "pid_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* __getcwd */
+	case 326:
+		switch (ndx) {
+		case 0:
+			p = "userland char *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sched_setparam */
+	case 327:
+		switch (ndx) {
+		case 0:
+			p = "pid_t";
+			break;
+		case 1:
+			p = "userland const struct sched_param *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sched_getparam */
+	case 328:
+		switch (ndx) {
+		case 0:
+			p = "pid_t";
+			break;
+		case 1:
+			p = "userland struct sched_param *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sched_setscheduler */
+	case 329:
+		switch (ndx) {
+		case 0:
+			p = "pid_t";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "userland const struct sched_param *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sched_getscheduler */
+	case 330:
+		switch (ndx) {
+		case 0:
+			p = "pid_t";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* sched_yield */
 	case 331:
+		break;
+	/* sched_get_priority_max */
+	case 332:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sched_get_priority_min */
+	case 333:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sched_rr_get_interval */
+	case 334:
+		switch (ndx) {
+		case 0:
+			p = "pid_t";
+			break;
+		case 1:
+			p = "userland struct timespec *";
+			break;
+		default:
+			break;
+		};
 		break;
 	/* sigprocmask */
 	case 340:
@@ -746,6 +2769,45 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "userland sigset_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sigpending */
+	case 343:
+		switch (ndx) {
+		case 0:
+			p = "userland sigset_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sigtimedwait */
+	case 345:
+		switch (ndx) {
+		case 0:
+			p = "userland const sigset_t *";
+			break;
+		case 1:
+			p = "userland struct __siginfo *";
+			break;
+		case 2:
+			p = "userland const struct timespec *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sigwaitinfo */
+	case 346:
+		switch (ndx) {
+		case 0:
+			p = "userland const sigset_t *";
+			break;
+		case 1:
+			p = "userland struct __siginfo *";
 			break;
 		default:
 			break;
@@ -779,6 +2841,140 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* lchflags */
+	case 391:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "u_long";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* uuidgen */
+	case 392:
+		switch (ndx) {
+		case 0:
+			p = "userland struct uuid *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* ksem_close */
+	case 400:
+		switch (ndx) {
+		case 0:
+			p = "semid_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* ksem_post */
+	case 401:
+		switch (ndx) {
+		case 0:
+			p = "semid_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* ksem_wait */
+	case 402:
+		switch (ndx) {
+		case 0:
+			p = "semid_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* ksem_trywait */
+	case 403:
+		switch (ndx) {
+		case 0:
+			p = "semid_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* ksem_init */
+	case 404:
+		switch (ndx) {
+		case 0:
+			p = "userland semid_t *";
+			break;
+		case 1:
+			p = "unsigned int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* ksem_open */
+	case 405:
+		switch (ndx) {
+		case 0:
+			p = "userland semid_t *";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "mode_t";
+			break;
+		case 4:
+			p = "unsigned int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* ksem_unlink */
+	case 406:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* ksem_getvalue */
+	case 407:
+		switch (ndx) {
+		case 0:
+			p = "semid_t";
+			break;
+		case 1:
+			p = "userland int *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* ksem_destroy */
+	case 408:
+		switch (ndx) {
+		case 0:
+			p = "semid_t";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* sigaction */
 	case 416:
 		switch (ndx) {
@@ -790,6 +2986,19 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "userland struct sigaction *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sigwait */
+	case 429:
+		switch (ndx) {
+		case 0:
+			p = "userland const sigset_t *";
+			break;
+		case 1:
+			p = "userland int *";
 			break;
 		default:
 			break;
@@ -828,6 +3037,39 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* ksem_timedwait */
+	case 441:
+		switch (ndx) {
+		case 0:
+			p = "semid_t";
+			break;
+		case 1:
+			p = "userland const struct timespec *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* thr_suspend */
+	case 442:
+		switch (ndx) {
+		case 0:
+			p = "userland const struct timespec *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* thr_wake */
+	case 443:
+		switch (ndx) {
+		case 0:
+			p = "long";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* thr_new */
 	case 455:
 		switch (ndx) {
@@ -836,6 +3078,95 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 1:
 			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* kmq_open */
+	case 457:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "mode_t";
+			break;
+		case 3:
+			p = "userland const struct mq_attr *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* kmq_setattr */
+	case 458:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const struct mq_attr *";
+			break;
+		case 2:
+			p = "userland struct mq_attr *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* kmq_timedreceive */
+	case 459:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland char *";
+			break;
+		case 2:
+			p = "size_t";
+			break;
+		case 3:
+			p = "userland unsigned *";
+			break;
+		case 4:
+			p = "userland const struct timespec *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* kmq_timedsend */
+	case 460:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		case 2:
+			p = "size_t";
+			break;
+		case 3:
+			p = "unsigned";
+			break;
+		case 4:
+			p = "userland const struct timespec *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* kmq_unlink */
+	case 462:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
 			break;
 		default:
 			break;
@@ -865,6 +3196,44 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "userland struct rtprio *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* pread */
+	case 475:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland void *";
+			break;
+		case 2:
+			p = "size_t";
+			break;
+		case 3:
+			p = "off_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* pwrite */
+	case 476:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const void *";
+			break;
+		case 2:
+			p = "size_t";
+			break;
+		case 3:
+			p = "off_t";
 			break;
 		default:
 			break;
@@ -911,6 +3280,61 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* truncate */
+	case 479:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "off_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* ftruncate */
+	case 480:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "off_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* shm_unlink */
+	case 483:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* cpuset_getid */
+	case 486:
+		switch (ndx) {
+		case 0:
+			p = "cpulevel_t";
+			break;
+		case 1:
+			p = "cpuwhich_t";
+			break;
+		case 2:
+			p = "id_t";
+			break;
+		case 3:
+			p = "userland cpusetid_t *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* cpuset_getaffinity */
 	case 487:
 		switch (ndx) {
@@ -928,6 +3352,218 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 4:
 			p = "userland cpuset_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* cpuset_setaffinity */
+	case 488:
+		switch (ndx) {
+		case 0:
+			p = "cpulevel_t";
+			break;
+		case 1:
+			p = "cpuwhich_t";
+			break;
+		case 2:
+			p = "id_t";
+			break;
+		case 3:
+			p = "size_t";
+			break;
+		case 4:
+			p = "userland const cpuset_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* fchmodat */
+	case 490:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		case 2:
+			p = "mode_t";
+			break;
+		case 3:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* fchownat */
+	case 491:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		case 2:
+			p = "uid_t";
+			break;
+		case 3:
+			p = "gid_t";
+			break;
+		case 4:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* futimesat */
+	case 494:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		case 2:
+			p = "userland const struct timeval *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* linkat */
+	case 495:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "userland const char *";
+			break;
+		case 4:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* mkdirat */
+	case 496:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		case 2:
+			p = "mode_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* openat */
+	case 499:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "mode_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* renameat */
+	case 501:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* symlinkat */
+	case 502:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* unlinkat */
+	case 503:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland const char *";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* pselect */
+	case 522:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland fd_set *";
+			break;
+		case 2:
+			p = "userland fd_set *";
+			break;
+		case 3:
+			p = "userland fd_set *";
+			break;
+		case 4:
+			p = "userland const struct timespec *";
+			break;
+		case 5:
+			p = "userland const sigset_t *";
 			break;
 		default:
 			break;
@@ -1383,12 +4019,132 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* link */
+	case 9:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* unlink */
+	case 10:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* chdir */
+	case 12:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* fchdir */
+	case 13:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* chmod */
+	case 15:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* chown */
+	case 16:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* getpid */
 	case 20:
+	/* setuid */
+	case 23:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* getuid */
+	case 24:
+	/* geteuid */
+	case 25:
+	/* recvmsg */
+	case 27:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
+	/* sendmsg */
+	case 28:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
+	/* recvfrom */
+	case 29:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
+	/* accept */
+	case 30:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* getpeername */
+	case 31:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* getsockname */
+	case 32:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* access */
+	case 33:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* chflags */
+	case 34:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* fchflags */
+	case 35:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* getppid */
+	case 39:
+	/* dup */
+	case 41:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* getegid */
+	case 43:
+	/* getgid */
+	case 47:
+	/* getlogin */
+	case 49:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sigaltstack */
+	case 53:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_ioctl */
 	case 54:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
+		break;
+	/* symlink */
+	case 57:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* readlink */
+	case 58:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
+	/* umask */
+	case 60:
+		if (ndx == 0 || ndx == 1)
+			p = "mode_t";
 		break;
 	/* orbis_munmap */
 	case 73:
@@ -1400,18 +4156,202 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* getitimer */
+	case 86:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* getdtablesize */
+	case 89:
+	/* dup2 */
+	case 90:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* fcntl */
+	case 92:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* select */
+	case 93:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* fsync */
+	case 95:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* setpriority */
+	case 96:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* socket */
+	case 97:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* connect */
+	case 98:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* getpriority */
+	case 100:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* bind */
+	case 104:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* setsockopt */
+	case 105:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* listen */
+	case 106:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* gettimeofday */
+	case 116:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* getrusage */
+	case 117:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* getsockopt */
+	case 118:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* readv */
+	case 120:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
 	/* writev */
 	case 121:
 		if (ndx == 0 || ndx == 1)
 			p = "ssize_t";
 		break;
+	/* fchown */
+	case 123:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* fchmod */
+	case 124:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* setreuid */
+	case 126:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* setregid */
+	case 127:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* rename */
+	case 128:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* flock */
+	case 131:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sendto */
+	case 133:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
+	/* shutdown */
+	case 134:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* socketpair */
+	case 135:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* mkdir */
+	case 136:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* rmdir */
+	case 137:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* utimes */
+	case 138:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* setsid */
+	case 147:
 	/* orbis_sysarch */
 	case 165:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* setegid */
+	case 182:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* seteuid */
+	case 183:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* pathconf */
+	case 191:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* fpathconf */
+	case 192:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* getrlimit */
+	case 194:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* setrlimit */
+	case 195:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_sysctl */
 	case 202:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* futimes */
+	case 206:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* poll */
+	case 209:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
@@ -1432,10 +4372,95 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* issetugid */
 	case 253:
+	/* lchown */
+	case 254:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* lchmod */
+	case 274:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* lutimes */
+	case 276:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* preadv */
+	case 289:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
+	/* pwritev */
+	case 290:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
+	/* getsid */
+	case 310:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* __getcwd */
+	case 326:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sched_setparam */
+	case 327:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sched_getparam */
+	case 328:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sched_setscheduler */
+	case 329:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sched_getscheduler */
+	case 330:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* sched_yield */
 	case 331:
+	/* sched_get_priority_max */
+	case 332:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sched_get_priority_min */
+	case 333:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sched_rr_get_interval */
+	case 334:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* sigprocmask */
 	case 340:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sigpending */
+	case 343:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sigtimedwait */
+	case 345:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sigwaitinfo */
+	case 346:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
@@ -1446,8 +4471,68 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* lchflags */
+	case 391:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* uuidgen */
+	case 392:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* ksem_close */
+	case 400:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* ksem_post */
+	case 401:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* ksem_wait */
+	case 402:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* ksem_trywait */
+	case 403:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* ksem_init */
+	case 404:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* ksem_open */
+	case 405:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* ksem_unlink */
+	case 406:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* ksem_getvalue */
+	case 407:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* ksem_destroy */
+	case 408:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* sigaction */
 	case 416:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sigwait */
+	case 429:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
@@ -1466,8 +4551,48 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* ksem_timedwait */
+	case 441:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* thr_suspend */
+	case 442:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* thr_wake */
+	case 443:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* thr_new */
 	case 455:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* kmq_open */
+	case 457:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* kmq_setattr */
+	case 458:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* kmq_timedreceive */
+	case 459:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* kmq_timedsend */
+	case 460:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* kmq_unlink */
+	case 462:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
@@ -1481,6 +4606,16 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* pread */
+	case 475:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
+	/* pwrite */
+	case 476:
+		if (ndx == 0 || ndx == 1)
+			p = "ssize_t";
+		break;
 	/* orbis_mmap */
 	case 477:
 		if (ndx == 0 || ndx == 1)
@@ -1491,8 +4626,83 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "off_t";
 		break;
+	/* truncate */
+	case 479:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* ftruncate */
+	case 480:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* shm_unlink */
+	case 483:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* cpuset_getid */
+	case 486:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* cpuset_getaffinity */
 	case 487:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* cpuset_setaffinity */
+	case 488:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* fchmodat */
+	case 490:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* fchownat */
+	case 491:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* futimesat */
+	case 494:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* linkat */
+	case 495:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* mkdirat */
+	case 496:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* openat */
+	case 499:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* renameat */
+	case 501:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* symlinkat */
+	case 502:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* unlinkat */
+	case 503:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* pselect */
+	case 522:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

@@ -42,6 +42,11 @@ code.
   `orbis_start_layout.h`. 454 (`_umtx_op`) and 417, 421–423 stay `UNIMPL`: 454 gets an adapter
   limited to a specific operation only after the operation numbering and the object layout are
   established.
+- **Signal limitation (op-gf6.22):** a signal handler that returns cannot resume an Orbis process
+  until the Orbis signal frame and 417 `sigreturn` exist. This is a gap of the whole process with no
+  effect on the kernel or other processes, so syscalls that can generate signals are not gated one
+  by one; only 37 `kill`, 456 `sigqueue` and signal notification in 461 `kmq_notify` wait for
+  op-gf6.22 (see `docs/research/m3-freebsd-class.md`).
 - **Two ABIs at once (op-5xv.4, `docs/research/m1-parallel-abi.md`):** an Orbis process and a
   FreeBSD process run in one kernel at the same time, each blocked in a syscall of its own table
   (`ps -o emul`: "Orbis ELF64" and "FreeBSD ELF64"), and the same numbers give the semantics of their
@@ -73,7 +78,20 @@ code.
   privilege guard. Step 1b (op-gf6.27) gives the jail a distinct nullfs root and a separate filtered
   devfs (chapter 07): memory, I/O ports and raw disks are hidden. Host file contents remain shared
   and writable until op-gf6.20 (the supervisor's full tree, `/system` read-only) and op-gf6.25
-  (title uid). `fork`, `vfork`, `rfork` with personality data: `op-s98.9`.
+  (title uid). `fork`, `vfork`, `rfork` with personality data: `op-s98.9`. Known gap: a jailed
+  process can name a prison0 process in its session as SIGIO owner (`fsetown` checks only the
+  session, `pgsigio` has no prison check; fcntl, ioctl and accept inheritance). Jail escapes are
+  not a goal now (owner decision 2026-10-21); P4 bead op-gf6.29, details in
+  `docs/research/m3-sony-jail.md` section 9.
+- **Audit of the remaining FreeBSD records (op-gf6.21, `docs/research/m3-freebsd-class.md`):** the
+  audit of the 189 missing freebsd-class records separates number compatibility from compatibility
+  of structures, flags and behaviour. 129 records are `partial` with their own guest-test anchor;
+  10 of them use COMPAT10/11/14, and the NOSTD records depend on `sem` and `mqueuefs`. The
+  assertions in `orbis_freebsd_class_layout.h` freeze the FreeBSD side. Inheriting unmeasured
+  fields and Sony extensions stays an explicit assumption; missing adapters and calls without a
+  success test stay `UNIMPL`. The rule for making a record live does not change. Kept out with
+  reasons: 395 `getfsstat` (COMPAT11 handler sizes its capacity with the wrong struct), 80
+  `setgroups` (credential race in `kern_setgroups`), and the signal senders below.
 - **FreeBSD 9 lineage.** Orbis descends from the FreeBSD 9 line with backports. Structures from
   before ino64 (`stat`, `dirent`, `kevent` 32 B) are identical in 9 and 11, so `COMPAT_FREEBSD11`
   covers them.

@@ -169,8 +169,8 @@ calls switch from `ENOSYS` to checking the jail by themselves when that branch r
 | `cpuset-irq` (IRQ 4 to its own mask) | 488 | `EPERM` | 0 | `PRIV_SCHED_CPUSET_INTR` |
 | `cpuset-base` (own set, `CPU_LEVEL_CPUSET`, to itself) | 488 | `EPERM` | 0 | natively the system default set 1 (`PRIV_SCHED_CPUSET`); in the jail its own root set, which `cpuset_modify` refuses. `CPU_LEVEL_ROOT` does not discriminate: natively it reaches set 0, read-only even for root (MEASURED `EPERM` in the first gate run) |
 | `sched-init` (init's policy to itself) | 329 | `EPERM` | 0 | `PRIV_SCHED_SETPOLICY`, checked before the target |
-| `nice-lower` | 96 | `EPERM` | 0 | `PRIV_SCHED_SETPRIORITY` |
-| `nice-other` (a prison0 pid) | 96 | `ESRCH` | 0 | `p_cansee` |
+| `nice-lower` | 96 | `EACCES` | 0 | `donice` maps a denied `PRIV_SCHED_SETPRIORITY` to `EACCES` (READ `kern_resource.c`) |
+| `nice-other` (a prison0 pid) | 96 | `ESRCH` | 0 | `p_cansched` → `prison_check` |
 | `route-delete` (`RTM_DELETE` 192.0.2.0/24) | 97, 4 | `EPERM` | `ESRCH` | `PRIV_NET_ROUTE`; natively the lookup after the check finds nothing |
 | `raw-socket` | 97 | `EPERM` | 0 | `PRIV_NETINET_RAW` |
 | `bind-80` (127.0.0.1) | 97, 104 | `EACCES` | 0 | `PRIV_NETINET_RESERVEDPORT` |
@@ -285,3 +285,18 @@ credential lookups (`net.inet.{tcp,udp}.getcred`). orbis.ko adds one: the test h
 - `allow.mlock` when mlock goes live; `allow.settime` with D4; SysV namespaces when a SysV number goes
   live (section 3).
 - Eboot driver for op-s98.17 part B lives outside the repository and must prefix `jexec sony`.
+- **SIGIO owner across the jail boundary (known gap, P4 bead `op-gf6.29`; owner decision
+  2026-10-21: jail isolation against escapes is not a goal now).** READ at FreeBSD
+  03d26200a599: `jail_attach()` keeps the caller's session and process group, so a process
+  started with `jexec sony` shares the launcher's prison0 session. `kern_descrip.c::fsetown()`
+  only requires the target pid or pgid to be in the caller's session; it never calls
+  `prison_check()`. `kern_sig.c::pgsigio()` then delivers when `CANSIGIO` holds, which compares
+  uids only (root always passes). A jailed process can therefore name a prison0 process or group
+  in its session as the SIGIO/SIGURG owner of a descriptor through `fcntl(F_SETOWN)`, the
+  `FIOSETOWN`/`SIOCSPGRP`/`TIOCSPGRP` ioctls, and `kern_accept4(ACCEPT4_INHERIT)`, which copies
+  the listener's owner with `fsetown()` and ignores its error. This is native FreeBSD behaviour
+  for any jailed process, not specific to the personality. Upstream-ready fix: in `fsetown()`
+  require `prison_check(curthread->td_ucred, target->p_ucred) == 0` for the target process (and
+  for the group's session leader or each member, as policy decides), or add a `prison_check()`
+  to `CANSIGIO`/`pgsigio()` at delivery. OpenProspero adds no per-path owner adapter: record 92
+  (`fcntl`) stays plain `freebsd` and ioctl owner commands go to `sys_ioctl()` unchanged.

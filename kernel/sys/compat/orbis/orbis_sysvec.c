@@ -9,6 +9,7 @@
 /* First: FreeBSD's types held to the Orbis layout (generated; it sets the
  * defines that expose them before any system header is read). */
 #include <compat/orbis/orbis_freebsd_layout.h>
+#include <compat/orbis/orbis_freebsd_class_layout.h>
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -257,3 +258,6 @@ SYSUNINIT(orbis_sysvec, SI_SUB_EXEC, SI_ORDER_ANY, orbis_sysvec_uninit, NULL);
 
 /* DECLARE_MODULE(sce) is in imgact_sce.c; this names the file's version. */
 MODULE_VERSION(orbis, 1);
+/* NOSTD syscalls use the real handlers exported by these modules. */
+MODULE_DEPEND(orbis, sem, 1, 1, 1);
+MODULE_DEPEND(orbis, mqueuefs, 1, 1, 1);

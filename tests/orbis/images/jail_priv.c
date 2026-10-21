@@ -250,7 +250,8 @@ static i64 probe_sched_init(void)
     return probe_err(r, f);
 }
 
-/* 96: a lower nice value for this process (PRIV_SCHED_SETPRIORITY), then 0 again. */
+/* 96: a lower nice value for this process (PRIV_SCHED_SETPRIORITY), then 0 again.
+ * kern_resource.c::donice maps a denied privilege to EACCES, not EPERM. */
 static i64 probe_nice(void)
 {
     int f, g;
@@ -260,7 +261,7 @@ static i64 probe_nice(void)
     return probe_err(r, f);
 }
 
-/* 96: nice 0 (what the session shell has) for a prison0 process: p_cansee, ESRCH in a jail. */
+/* 96: nice 0 (what the session shell has) for a prison0 process: p_cansched, ESRCH in a jail. */
 static i64 probe_nice_other(u64 pid)
 {
     int f;
