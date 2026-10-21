@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  * Orbis-only /dev/dmem0..2. No host physical addresses or budget enforcement.
- * Lock order: sce_proc sx -> VM map -> object. Faults never acquire the sx.
+ * Lock order: sce_aspace sx -> VM map -> object. Faults never acquire the sx.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -47,28 +47,28 @@ sce_dmem_token(uint64_t offset)
 }
 
 void
-sce_dmem_init(struct sce_proc *sp)
+sce_dmem_init(struct sce_aspace *sa)
 {
 	int i;
 
 	for (i = 0; i < SCE_DMEM_UNITS; i++)
-		TAILQ_INIT(&sp->dmem[i].allocations);
-	sp->dmem[0].capacity = SCE_DMEM_CAPACITY;
+		TAILQ_INIT(&sa->dmem[i].allocations);
+	sa->dmem[0].capacity = SCE_DMEM_CAPACITY;
 }
 
 void
-sce_dmem_destroy(struct sce_proc *sp)
+sce_dmem_destroy(struct sce_aspace *sa)
 {
 	struct sce_dmem_allocation *a;
 	int i, t;
 
 	for (i = 0; i < SCE_DMEM_UNITS; i++) {
-		while ((a = TAILQ_FIRST(&sp->dmem[i].allocations)) != NULL) {
-			TAILQ_REMOVE(&sp->dmem[i].allocations, a, link);
+		while ((a = TAILQ_FIRST(&sa->dmem[i].allocations)) != NULL) {
+			TAILQ_REMOVE(&sa->dmem[i].allocations, a, link);
 			free(a, M_SCE_DYNLIB);
 		}
 		for (t = 0; t < SCE_DMEM_TYPES; t++)
-			vm_object_deallocate(sp->dmem[i].objects[t]);
+			vm_object_deallocate(sa->dmem[i].objects[t]);
 	}
 }
 
@@ -139,8 +139,8 @@ sce_dmem_gap(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
 	}
 }
 
-/* Caller holds sp->lock. EINVAL for bad length/type/bounds, EAGAIN when no
- * gap fits. The allocation is recorded at once; sce_dmem_uncarve undoes it. */
+/* Caller holds the aspace lock. EINVAL for bad length/type/bounds, EAGAIN
+ * when no gap fits. The allocation is recorded at once; sce_dmem_uncarve undoes it. */
 int
 sce_dmem_carve(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
     uint64_t align, uint64_t len, uint32_t type, bool pooled, uint64_t *out)
@@ -203,8 +203,8 @@ sce_dmem_allocate(struct thread *td, struct sce_dmem_pool *pool,
 	if (error != 0)
 		return (error);
 	arg->start = sce_dmem_token(best);
-	/* The caller holds sp->lock through delivery and rollback. No mapping or
-	 * release can observe the tentative allocation, even if copyout faults
+	/* The caller holds the aspace lock through delivery and rollback. No
+	 * mapping or release can observe the tentative allocation, even if copyout faults
 	 * after another thread changes the destination's protection. */
 	error = copyout(arg, user_arg, sizeof(*arg));
 	if (error != 0) {
@@ -338,8 +338,8 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 	if (!sce_dmem_orbis(td))
 		return (EPERM);
 	sp = sce_proc_get(td->td_proc);
-	pool = &sp->dmem[dev2unit(dev)];
-	sx_xlock(&sp->lock);
+	pool = &sp->aspace->dmem[dev2unit(dev)];
+	sx_xlock(&sp->aspace->lock);
 	switch (cmd) {
 	case SCE_DMEM_SIZE:
 		*(uint64_t *)data = pool->capacity;
@@ -368,13 +368,13 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		error = ENOTTY;
 		break;
 	}
-	sx_xunlock(&sp->lock);
+	sx_xunlock(&sp->aspace->lock);
 	return (error);
 }
 
 /* Called synchronously by kern_mmap through Orbis 477 with the sx held.
  * Native mmap, inherited fds and any other unadmitted path fail closed.
- * Never acquire sp->lock here: 477 already holds this non-recursive lock. */
+ * Never acquire the aspace lock here: 477 already holds it non-recursively. */
 static int
 sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
     vm_object_t *object, int prot)
@@ -390,16 +390,17 @@ sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
 	if (!sce_dmem_orbis(td))
 		return (EPERM);
 	sp = sce_proc_get(td->td_proc);
-	if (!sx_xlocked(&sp->lock) || sp->dmem_mapper != td)
+	if (!sx_xlocked(&sp->aspace->lock) || sp->aspace->dmem_mapper != td)
 		return (EPERM);
-	sx_assert(&sp->lock, SA_XLOCKED);
-	if ((sp->dmem_map_flags & (MAP_SHARED | MAP_PRIVATE)) != MAP_SHARED ||
-	    sp->dmem_map_len == 0 ||
-	    (sp->dmem_map_len & SCE_PAGE_MASK) != 0 ||
-	    (sp->dmem_map_offset & SCE_PAGE_MASK) != 0)
+	sx_assert(&sp->aspace->lock, SA_XLOCKED);
+	if ((sp->aspace->dmem_map_flags & (MAP_SHARED | MAP_PRIVATE)) !=
+	    MAP_SHARED ||
+	    sp->aspace->dmem_map_len == 0 ||
+	    (sp->aspace->dmem_map_len & SCE_PAGE_MASK) != 0 ||
+	    (sp->aspace->dmem_map_offset & SCE_PAGE_MASK) != 0)
 		return (EINVAL);
 	error = sce_dmem_offset(*offset, &start);
-	pool = &sp->dmem[dev2unit(dev)];
+	pool = &sp->aspace->dmem[dev2unit(dev)];
 	if (error != 0 || size == 0 || (size & SCE_PAGE_MASK) != 0 ||
 	    start > pool->capacity || size > pool->capacity - start)
 		return (EINVAL);
@@ -437,7 +438,7 @@ sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
 	vm_object_reference(obj); /* mapping ref; kern_mmap rolls it back on error */
 	*object = obj;
 	*offset = start;
-	sp->dmem_map_direct = true;
+	sp->aspace->dmem_map_direct = true;
 	return (0);
 }
 

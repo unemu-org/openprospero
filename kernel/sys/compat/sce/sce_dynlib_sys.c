@@ -104,7 +104,7 @@ sce_find_path(struct sce_proc *sp, const char *path)
 {
 	struct sce_obj *obj;
 
-	TAILQ_FOREACH(obj, &sp->objs, link)
+	TAILQ_FOREACH(obj, &sp->aspace->objs, link)
 		if (!obj->unloaded && strcmp(obj->path, path) == 0)
 			return (obj);
 	return (NULL);
@@ -115,7 +115,7 @@ sce_find_module(struct sce_proc *sp, const char *name)
 {
 	struct sce_obj *obj;
 
-	TAILQ_FOREACH(obj, &sp->objs, link)
+	TAILQ_FOREACH(obj, &sp->aspace->objs, link)
 		if (!obj->unloaded && strcmp(obj->module.name, name) == 0)
 			return (obj);
 	return (NULL);
@@ -177,7 +177,7 @@ sce_load_graph(struct thread *td, struct sce_proc *sp)
 	struct sce_obj *obj;
 	int error;
 
-	TAILQ_FOREACH(obj, &sp->objs, link) {
+	TAILQ_FOREACH(obj, &sp->aspace->objs, link) {
 		if (obj->unloaded || obj->needed_done || !obj->pending)
 			continue;
 		error = sce_load_needed(td, sp, obj);
@@ -197,10 +197,10 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 	struct sce_obj *exec;
 	int error;
 
-	sx_xlock(&sp->lock);
+	sx_xlock(&sp->aspace->lock);
 	exec = sce_dynlib_find_handle(sp, SCE_DYNLIB_HANDLE_EXEC);
-	if (sp->startup_done) {
-		error = sp->startup_error;
+	if (sp->aspace->startup_done) {
+		error = sp->aspace->startup_error;
 		goto out;
 	}
 	error = exec == NULL ? ENOEXEC : sce_load_graph(td, sp);
@@ -214,10 +214,10 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 	 * 594 refuses to hand out its handle.
 	 */
 	sce_dynlib_settle(sp);
-	sp->startup_error = error;
-	sp->startup_done = true;
+	sp->aspace->startup_error = error;
+	sp->aspace->startup_done = true;
 out:
-	sx_xunlock(&sp->lock);
+	sx_xunlock(&sp->aspace->lock);
 	return (error);
 }
 
@@ -244,14 +244,14 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 	error = copyinstr(uap->path, path, MAXPATHLEN, NULL);
 	if (error != 0)
 		goto out;
-	sx_xlock(&sp->lock);
+	sx_xlock(&sp->aspace->lock);
 	obj = sce_find_path(sp, path);
 	if (obj != NULL && !obj->relocated) {
 		error = ENOEXEC;	/* left unrelocated by a failed 599 */
 	} else if (obj != NULL) {
 		obj->refs++;
 	} else {
-		last = TAILQ_LAST(&sp->objs, sce_obj_list);
+		last = TAILQ_LAST(&sp->aspace->objs, sce_obj_list);
 		error = sce_dynlib_load_path(td, sp, path, SCE_ROLE_MODULE, &obj);
 		if (error == 0)
 			error = sce_load_graph(td, sp);
@@ -267,7 +267,7 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 		sce_dynlib_settle(sp);
 	}
 	handle = error == 0 ? obj->handle : -1;
-	sx_xunlock(&sp->lock);
+	sx_xunlock(&sp->aspace->lock);
 	if (error == 0)
 		error = copyout(&handle, uap->handle, sizeof(handle));
 out:
@@ -289,7 +289,7 @@ sys_dynlib_unload_prx(struct thread *td, struct dynlib_unload_prx_args *uap)
 	struct sce_obj *obj;
 	int error = 0;
 
-	sx_xlock(&sp->lock);
+	sx_xlock(&sp->aspace->lock);
 	obj = sce_dynlib_find_handle(sp, uap->handle);
 	if (obj == NULL || obj->is_exec)
 		error = ESRCH;
@@ -297,7 +297,7 @@ sys_dynlib_unload_prx(struct thread *td, struct dynlib_unload_prx_args *uap)
 		error = EBUSY;
 	else if (--obj->refs == 0)
 		obj->unloaded = true;
-	sx_xunlock(&sp->lock);
+	sx_xunlock(&sp->aspace->lock);
 	return (error);
 }
 
@@ -315,13 +315,13 @@ sys_dynlib_dlsym(struct thread *td, struct dynlib_dlsym_args *uap)
 	error = copyinstr(uap->name, name, sizeof(name), NULL);
 	if (error != 0)
 		return (error);
-	sx_slock(&sp->lock);
+	sx_slock(&sp->aspace->lock);
 	obj = sce_dynlib_find_handle(sp, uap->handle);
 	if (obj == NULL)
 		error = ESRCH;
 	else
 		error = sce_dynlib_dlsym(obj, name, &addr);
-	sx_sunlock(&sp->lock);
+	sx_sunlock(&sp->aspace->lock);
 	if (error == 0)
 		error = copyout(&addr, uap->addr, sizeof(addr));
 	return (error);
@@ -337,8 +337,8 @@ sce_get_list(struct thread *td, int *uhandles, size_t max, size_t *ucount)
 	size_t n = 0;
 	int error = 0, h;
 
-	sx_slock(&sp->lock);
-	TAILQ_FOREACH(obj, &sp->objs, link) {
+	sx_slock(&sp->aspace->lock);
+	TAILQ_FOREACH(obj, &sp->aspace->objs, link) {
 		if (obj->unloaded)
 			continue;
 		if (n >= max) {
@@ -351,7 +351,7 @@ sce_get_list(struct thread *td, int *uhandles, size_t max, size_t *ucount)
 			break;
 		n++;
 	}
-	sx_sunlock(&sp->lock);
+	sx_sunlock(&sp->aspace->lock);
 	if (error == 0)
 		error = copyout(&n, ucount, sizeof(n));
 	return (error);
@@ -403,7 +403,7 @@ sys_dynlib_get_info(struct thread *td, struct dynlib_get_info_args *uap)
 	if (usize != sizeof(*info))
 		return (EINVAL);
 	info = malloc(sizeof(*info), M_TEMP, M_WAITOK | M_ZERO);
-	sx_slock(&sp->lock);
+	sx_slock(&sp->aspace->lock);
 	obj = sce_dynlib_find_handle(sp, uap->handle);
 	if (obj == NULL) {
 		error = ESRCH;
@@ -415,7 +415,7 @@ sys_dynlib_get_info(struct thread *td, struct dynlib_get_info_args *uap)
 		memcpy(info->fingerprint, obj->fingerprint,
 		    sizeof(info->fingerprint));
 	}
-	sx_sunlock(&sp->lock);
+	sx_sunlock(&sp->aspace->lock);
 	if (error == 0)
 		error = copyout(info, uap->info, sizeof(*info));
 	free(info, M_TEMP);
@@ -440,7 +440,7 @@ sys_dynlib_get_info_ex(struct thread *td, struct dynlib_get_info_ex_args *uap)
 	if (usize != sizeof(*info))
 		return (EINVAL);
 	info = malloc(sizeof(*info), M_TEMP, M_WAITOK | M_ZERO);
-	sx_slock(&sp->lock);
+	sx_slock(&sp->aspace->lock);
 	obj = sce_dynlib_find_handle(sp, uap->handle);
 	if (obj == NULL) {
 		error = ESRCH;
@@ -463,7 +463,7 @@ sys_dynlib_get_info_ex(struct thread *td, struct dynlib_get_info_ex_args *uap)
 		info->segment_count = obj->nsegs;
 		info->ref_count = obj->refs;
 	}
-	sx_sunlock(&sp->lock);
+	sx_sunlock(&sp->aspace->lock);
 	if (error == 0)
 		error = copyout(info, uap->info, sizeof(*info));
 	free(info, M_TEMP);
@@ -481,7 +481,7 @@ sys_dynlib_get_obj_member(struct thread *td,
 	vm_offset_t v = 0;
 	int error = 0;
 
-	sx_slock(&sp->lock);
+	sx_slock(&sp->aspace->lock);
 	obj = sce_dynlib_find_handle(sp, uap->handle);
 	if (obj == NULL)
 		error = ESRCH;
@@ -496,7 +496,7 @@ sys_dynlib_get_obj_member(struct thread *td,
 		    uap->index);
 		error = EINVAL;
 	}
-	sx_sunlock(&sp->lock);
+	sx_sunlock(&sp->aspace->lock);
 	if (error == 0)
 		error = copyout(&v, uap->out, sizeof(v));
 	return (error);
@@ -513,13 +513,13 @@ sys_dynlib_get_proc_param(struct thread *td,
 	uint64_t param = 0, size = 0;
 	int error;
 
-	sx_slock(&sp->lock);
+	sx_slock(&sp->aspace->lock);
 	obj = sce_dynlib_find_handle(sp, SCE_DYNLIB_HANDLE_EXEC);
 	if (obj != NULL) {
 		param = obj->procparam;
 		size = obj->procparam_size;
 	}
-	sx_sunlock(&sp->lock);
+	sx_sunlock(&sp->aspace->lock);
 	if (obj == NULL)
 		return (ESRCH);
 	error = copyout(&param, uap->param, sizeof(param));

@@ -53,8 +53,8 @@ code.
   own ABI (591: `setcred` EINVAL versus dynlib ESRCH; 304: ENOENT versus ENOSYS without a signal). An
   Orbis process does not get SIGSYS for an unknown number (`SV_SIGSYS` disabled). Test:
   `tests/orbis/parallel.sh` in the `orbis` step of `tools/check.sh`. Fork, exec and wait from an
-  Orbis process, and copying the dynlib table on `fork` (`EVENTHANDLER(process_fork)`,
-  `rfork(RFMEM)` as a named error), are in `op-s98.9`.
+  Orbis process are in `op-s98.9`; the rule for Sony state across them is ADR-013 (amendment
+  below).
 - **Clock identifiers (op-5xv.7, `docs/research/m1-clocks.md`, PS4 11.00 measurement 2026-10-19):**
   232 and 234 are adapters for Sony processes only. IDs 0–2, 4, 5, 7–14 go to FreeBSD (the same
   clock type as on the console). ID 15 is the time since process start (uptime minus `p_start`; the
@@ -172,3 +172,11 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
 - orbatlas ATL-88, `.research/kernel-interfaces-survey.md`.
 - orbsdk `abi/orbis_abi.h`, `runtime/crt/start.S`.
 - ps4-abi ABI-146, orbatlas decision-4, decision-17, decision-20.
+- **Sony state across fork and exec (2026-10-21, op-s98.9, ADR-013):** replaces the M1 D2 rule
+  that `rfork(RFMEM)` is a named error. SysCore spawns with `rfork_thread` flags `0x1030`
+  (`RFPROC | RFMEM | RFCFDG`, MEASURED in S24 r15). `sce_proc` is split: address-space state
+  (dynlib, TLS, mmap attributes, dmem domain, bpool) moves to a reference-counted `sce_aspace` that is
+  shared on `RFMEM` and deep-copied otherwise; identity (authinfo, type, flags, appinfo, budget)
+  is copied; kernel-object handle tables start empty in the child (ASSUMED). A copying fork with
+  live direct memory or a pool reservation is a named error. Details:
+  `docs/research/t2-fork-exec-wait.md`.

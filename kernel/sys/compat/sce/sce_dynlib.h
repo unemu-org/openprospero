@@ -3,7 +3,7 @@
  *
  * In-kernel dynamic linking for Sony executables and modules (chapter 04,
  * ADR-004). S04 PROTOTYPE: the structure of the real thing (a table of
- * loaded objects per process, symbol lookup by NID, a relocation loop),
+ * loaded objects per address space, symbol lookup by NID, a relocation loop),
  * with only what the S04 test needs implemented.
  */
 #ifndef _COMPAT_SCE_SCE_DYNLIB_H_
@@ -226,9 +226,27 @@ struct sce_ipmi_owner;
 struct sce_evf_owner;
 struct sce_sema_owner;
 
-/* Per-process state, in p_emuldata. */
-struct sce_proc {
+/*
+ * Sony state lifetime and lock order (ADR-013).
+ *
+ * p_emuldata owns sce_proc; sce_proc owns one reference to its sce_aspace.
+ * sp->aspace is set before publication and immutable until sp is freed.
+ * The current process may borrow it through sce_proc_get(); other readers must
+ * use sce_proc_hold() under PROC_LOCK, then drop PROC_LOCK before taking either
+ * sx. A live sce_proc reference pins sp->aspace. To outlive that reference,
+ * acquire sce_aspace_hold(sp->aspace) before sce_proc_release().
+ *
+ * sp->lock protects identity and handle tables (events use knlist locking,
+ * clock_logged uses atomics); sa->lock protects all address-space state below.
+ * If both are needed, take sp->lock BEFORE sa->lock; never acquire sp->lock
+ * while holding sa->lock. Both precede vnode/VM/object locks on paths using
+ * them. Final release requires neither object's sx to be held and exclusive
+ * ownership (the last reference); it destroys state without locking.
+ * Fork does not yet copy or share either object (step 2).
+ */
+struct sce_aspace {
 	struct sx	lock;
+	u_int		refs;		/* refcount(9), owning sce_procs + holds */
 	TAILQ_HEAD(sce_obj_list, sce_obj) objs;
 	int		next_handle;
 	int		startup_error;	/* persistent 599 failure: no retry */
@@ -236,6 +254,21 @@ struct sce_proc {
 	int		next_tls_index;
 	size_t		static_tls_size;	/* bytes below tp, all static blocks */
 	size_t		static_tls_align;
+	TAILQ_HEAD(, sce_mmap_attr) mmap_attrs; /* sa->lock; sorted, disjoint */
+	struct sce_dmem_pool dmem[SCE_DMEM_UNITS]; /* sa->lock; process domain */
+	/* Synchronous 477 admission context, valid only while sa->lock is held. */
+	struct thread *dmem_mapper;
+	uint64_t dmem_map_len, dmem_map_offset;
+	int dmem_map_flags;
+	bool dmem_map_direct;
+	bool dmem_map_pool;		/* 477 reached the blockpool's fo_mmap */
+	struct sce_bpool bpool;		/* 653 memory pool; sa->lock */
+};
+
+/* Per-process identity and kernel-object handles, in p_emuldata. */
+struct sce_proc {
+	struct sx	lock;
+	struct sce_aspace *aspace;	/* immutable; owns one reference */
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
 	uint8_t		appinfo[SCE_APPINFO_SIZE]; /* opaque, zero at exec; sp->lock */
@@ -243,15 +276,6 @@ struct sce_proc {
 	int		ptype;		/* 610 process type, policy; sp->lock */
 	uint32_t	proc_type_flags; /* 612 flag word, policy; sp->lock */
 	bool		title;		/* default (title) profile; sp->lock */
-	TAILQ_HEAD(, sce_mmap_attr) mmap_attrs; /* sp->lock; sorted, disjoint */
-	struct sce_dmem_pool dmem[SCE_DMEM_UNITS]; /* sp->lock; process domain */
-	/* Synchronous 477 admission context, valid only while sp->lock is held. */
-	struct thread *dmem_mapper;
-	uint64_t dmem_map_len, dmem_map_offset;
-	int dmem_map_flags;
-	bool dmem_map_direct;
-	bool dmem_map_pool;		/* 477 reached the blockpool's fo_mmap */
-	struct sce_bpool bpool;		/* 653 memory pool; sp->lock */
 	struct sce_evf_owner *evf; /* event flags, image lifetime */
 	struct sce_sema_owner *sema; /* semaphore handles, image lifetime */
 	struct sce_ipmi_owner *ipmi; /* independent image owner; detach before release */
@@ -263,10 +287,14 @@ struct sce_proc {
 
 struct sce_proc	*sce_proc_get(struct proc *p);
 void	sce_proc_free(struct proc *p);
-/* With the proc lock held: the table with a reference, or NULL. */
+/* With the proc lock held: process state with a reference, or NULL. */
 struct sce_proc	*sce_proc_hold(struct proc *p);
 void	sce_proc_release(struct sce_proc *sp);
+/* Caller already owns a reference, directly or via a live sce_proc. */
+void	sce_aspace_hold(struct sce_aspace *sa);
+void	sce_aspace_release(struct sce_aspace *sa);
 
+/* Dynlib operations require sp->aspace->lock (exclusive for mutations). */
 int	sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	    const char *path, enum sce_exec_role role, struct sce_obj **objp);
 int	sce_dynlib_relocate(struct thread *td, struct sce_proc *sp,

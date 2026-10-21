@@ -88,16 +88,16 @@ sce_sysctl_dynlib_maps(SYSCTL_HANDLER_ARGS)
 		 * reads take, which would stall every fork and exit behind
 		 * this reader. A process that is loading is left out.
 		 */
-		if (!sx_try_slock(&sp->lock)) {
+		if (!sx_try_slock(&sp->aspace->lock)) {
 			sce_proc_release(sp);
 			continue;
 		}
-		TAILQ_FOREACH(obj, &sp->objs, link)
+		TAILQ_FOREACH(obj, &sp->aspace->objs, link)
 			sbuf_printf(&sb, "%d %d %#jx %#jx %#jx %#jx %s\n",
 			    p->p_pid, obj->handle, (uintmax_t)obj->base,
 			    (uintmax_t)obj->text_start, (uintmax_t)obj->text_end,
 			    (uintmax_t)obj->size, obj->path);
-		sx_sunlock(&sp->lock);
+		sx_sunlock(&sp->aspace->lock);
 		sce_proc_release(sp);
 	}
 	sx_sunlock(&allproc_lock);

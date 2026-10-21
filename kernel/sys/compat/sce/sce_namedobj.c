@@ -59,7 +59,7 @@ sys_orbis_namedobj_create(struct thread *td,
 		return (error);
 	sp = sce_proc_get(td->td_proc);
 	table = &sp->namedobjs;
-	/* M_WAITOK must not stall deletes or dynlib operations on sp->lock. */
+	/* M_WAITOK must not stall deletes on sp->lock. */
 	obj = malloc(sizeof(*obj), M_SCE_NAMEDOBJ, M_WAITOK | M_ZERO);
 	strcpy(obj->name, name);
 	obj->object = uap->object;

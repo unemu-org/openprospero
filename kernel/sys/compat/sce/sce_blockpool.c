@@ -6,9 +6,9 @@
  * Evidence, provisional choices and console questions:
  * docs/research/t1-memory.md; chapter 05.
  *
- * The pool belongs to the process, like the direct domain (sce_dmem.c):
+ * The pool belongs to sce_aspace, like the direct domain (sce_dmem.c):
  * every 653 fd is a handle to it, and its operations resolve the calling
- * Orbis process. Expand takes direct memory from the process's domain;
+ * Orbis process's aspace. Expand takes direct memory from that domain;
  * that memory is never mappable or releasable through /dev/dmem. Reserve
  * maps one OBJT_PHYS object with no CPU access; commit gives blocks of
  * that object the requested protection, decommit takes it away again and
@@ -16,7 +16,7 @@
  * are bounded by the expanded total; unmapping a reservation returns its
  * committed blocks (sce_mmap_metadata_remove).
  *
- * Lock order as sce_dmem.c: sce_proc sx -> VM map -> object.
+ * Lock order as sce_dmem.c: sce_aspace sx -> VM map -> object.
  */
 
 #include <sys/param.h>
@@ -66,9 +66,9 @@ static void
 sce_bpool_stats(struct sce_proc *sp, struct sce_bpool_stats *st)
 {
 	memset(st, 0, sizeof(*st));
-	st->avail_flushed = (sp->bpool.total - sp->bpool.committed) /
+	st->avail_flushed = (sp->aspace->bpool.total - sp->aspace->bpool.committed) /
 	    SCE_BPOOL_BLOCK;
-	st->alloc_flushed = sp->bpool.committed / SCE_BPOOL_BLOCK;
+	st->alloc_flushed = sp->aspace->bpool.committed / SCE_BPOOL_BLOCK;
 }
 
 static int
@@ -83,11 +83,11 @@ sce_bpool_expand(struct sce_proc *sp, struct sce_bpool_expand_args *a)
 	    (a->len & SCE_BPOOL_MASK) != 0)
 		return (EINVAL);
 	align = MAX((uint64_t)1 << shift, SCE_BPOOL_BLOCK);
-	error = sce_dmem_carve(&sp->dmem[0], a->start, a->end, align, a->len,
+	error = sce_dmem_carve(&sp->aspace->dmem[0], a->start, a->end, align, a->len,
 	    0, true, &offset);
 	if (error != 0)
 		return (error);
-	sp->bpool.total += a->len;
+	sp->aspace->bpool.total += a->len;
 	a->start = sce_dmem_token(offset);
 	return (0);
 }
@@ -102,7 +102,7 @@ sce_bpool_ioctl(struct file *fp __unused, u_long com, void *data,
 	if (!sce_bpool_orbis(td))
 		return (EPERM);
 	sp = sce_proc_get(td->td_proc);
-	sx_xlock(&sp->lock);
+	sx_xlock(&sp->aspace->lock);
 	switch ((uint32_t)com) {
 	case SCE_BPOOL_EXPAND:
 		error = sce_bpool_expand(sp, data);
@@ -114,13 +114,13 @@ sce_bpool_ioctl(struct file *fp __unused, u_long com, void *data,
 		error = ENOTTY;
 		break;
 	}
-	sx_xunlock(&sp->lock);
+	sx_xunlock(&sp->aspace->lock);
 	return (error);
 }
 
 /*
- * Reserve: reached only through Orbis 477 (sys_orbis_mmap holds sp->lock and
- * names this thread as the mapper). libkernel asks for protection 0x33 and
+ * Reserve: reached only through Orbis 477 (sys_orbis_mmap holds the aspace
+ * lock and names this thread as the mapper). libkernel asks for 0x33 and
  * MAP_SHARED; the range starts with no CPU access until 654 commits blocks.
  */
 static int
@@ -135,11 +135,11 @@ sce_bpool_mmap(struct file *fp __unused, vm_map_t map, vm_offset_t *addr,
 	if (!sce_bpool_orbis(td))
 		return (ENODEV);
 	sp = sce_proc_get(td->td_proc);
-	if (!sx_xlocked(&sp->lock) || sp->dmem_mapper != td)
+	if (!sx_xlocked(&sp->aspace->lock) || sp->aspace->dmem_mapper != td)
 		return (ENODEV);
 	if ((flags & (MAP_SHARED | MAP_PRIVATE)) != MAP_SHARED || foff != 0 ||
-	    size == 0 || sp->dmem_map_offset != 0 ||
-	    (sp->dmem_map_len & SCE_BPOOL_MASK) != 0)
+	    size == 0 || sp->aspace->dmem_map_offset != 0 ||
+	    (sp->aspace->dmem_map_len & SCE_BPOOL_MASK) != 0)
 		return (EINVAL);
 	obj = vm_pager_allocate(OBJT_PHYS, NULL, size, VM_PROT_ALL, 0,
 	    td->td_ucred);
@@ -151,7 +151,7 @@ sce_bpool_mmap(struct file *fp __unused, vm_map_t map, vm_offset_t *addr,
 		vm_object_deallocate(obj);
 		return (error);
 	}
-	sp->dmem_map_pool = true;
+	sp->aspace->dmem_map_pool = true;
 	return (0);
 }
 
@@ -167,7 +167,7 @@ sce_bpool_stat(struct file *fp __unused, struct stat *sb,
 static int
 sce_bpool_close(struct file *fp __unused, struct thread *td __unused)
 {
-	/* The pool and its reservations live as long as the process image. */
+	/* The pool belongs to the aspace; VM entries own their backing refs. */
 	return (0);
 }
 
@@ -249,7 +249,7 @@ sce_bpool_covered(struct sce_proc *sp, uintptr_t start, uintptr_t end,
 	struct sce_mmap_attr *r;
 	uintptr_t cursor = start;
 
-	TAILQ_FOREACH(r, &sp->mmap_attrs, link) {
+	TAILQ_FOREACH(r, &sp->aspace->mmap_attrs, link) {
 		if (r->end <= cursor)
 			continue;
 		if (r->start > cursor || r->kind != SCE_MMAP_POOL ||
@@ -287,10 +287,11 @@ sys_orbis_blockpool_map(struct thread *td,
 		sce_unsupported(td, "blockpool_map", "flags %#x ignored",
 		    uap->flags);
 	sp = sce_proc_get(td->td_proc);
-	sx_xlock(&sp->lock);
+	sx_xlock(&sp->aspace->lock);
 	if (!sce_bpool_covered(sp, start, end, false)) {
 		error = EINVAL;
-	} else if (sp->bpool.total - sp->bpool.committed < end - start) {
+	} else if (sp->aspace->bpool.total - sp->aspace->bpool.committed <
+	    end - start) {
 		error = ENOMEM;
 	} else {
 		error = kern_mprotect(td, start, end - start,
@@ -298,7 +299,7 @@ sys_orbis_blockpool_map(struct thread *td,
 	}
 	if (error == 0) {
 		sce_mmap_metadata_cover(sp, start, end);
-		TAILQ_FOREACH(r, &sp->mmap_attrs, link) {
+		TAILQ_FOREACH(r, &sp->aspace->mmap_attrs, link) {
 			if (r->end <= start)
 				continue;
 			if (r->start >= end)
@@ -307,9 +308,9 @@ sys_orbis_blockpool_map(struct thread *td,
 			r->mtype = uap->type;
 			r->gpu_prot = uap->prot & SCE_PROT_GPU;
 		}
-		sp->bpool.committed += end - start;
+		sp->aspace->bpool.committed += end - start;
 	}
-	sx_xunlock(&sp->lock);
+	sx_xunlock(&sp->aspace->lock);
 	return (error);
 }
 
@@ -359,7 +360,7 @@ sys_orbis_blockpool_unmap(struct thread *td,
 		sce_unsupported(td, "blockpool_unmap", "flags %#x ignored",
 		    uap->flags);
 	sp = sce_proc_get(td->td_proc);
-	sx_xlock(&sp->lock);
+	sx_xlock(&sp->aspace->lock);
 	if (!sce_bpool_covered(sp, start, end, true))
 		error = EINVAL;
 	else
@@ -367,18 +368,18 @@ sys_orbis_blockpool_unmap(struct thread *td,
 	if (error == 0) {
 		sce_bpool_discard(&td->td_proc->p_vmspace->vm_map, start, end);
 		sce_mmap_metadata_cover(sp, start, end);
-		TAILQ_FOREACH(r, &sp->mmap_attrs, link) {
+		TAILQ_FOREACH(r, &sp->aspace->mmap_attrs, link) {
 			if (r->end <= start)
 				continue;
 			if (r->start >= end)
 				break;
 			if (r->committed)
-				sp->bpool.committed -= r->end - r->start;
+				sp->aspace->bpool.committed -= r->end - r->start;
 			r->committed = false;
 			r->mtype = SCE_MTYPE_NONE;
 			r->gpu_prot = 0;
 		}
 	}
-	sx_xunlock(&sp->lock);
+	sx_xunlock(&sp->aspace->lock);
 	return (error);
 }

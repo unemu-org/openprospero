@@ -40,9 +40,11 @@ struct sce_obj {
  int nneeded;
  bool unloaded, pending, needed_done;
 };
-struct sce_proc { TAILQ_HEAD(, sce_obj) objs; };
+struct sce_aspace { TAILQ_HEAD(, sce_obj) objs; };
+struct sce_proc { struct sce_aspace *aspace; };
 enum sce_exec_role { SCE_ROLE_MODULE };
-static struct sce_proc sp;
+static struct sce_aspace aspace;
+static struct sce_proc sp = { .aspace=&aspace };
 static struct sce_obj root;
 static struct {
  struct sce_obj obj;
@@ -66,7 +68,7 @@ static int sce_dynlib_load_path(struct thread *td, struct sce_proc *proc,
   obj->path=files[i].path; obj->module.name=files[i].name;
   obj->needed[0].name=files[i].needed;
   obj->nneeded=files[i].needed[0] != '\0'; obj->pending=true;
-  TAILQ_INSERT_TAIL(&proc->objs, obj, link);
+  TAILQ_INSERT_TAIL(&proc->aspace->objs, obj, link);
   snprintf(loaded[nloaded++], MAXPATHLEN, "%s", path);
   *objp=obj;
   return 0;
@@ -82,7 +84,7 @@ void reset(const char *path, const char *need) {
  /* Python holds these strings until run_graph returns. */
  root.path=path; root.module.name="root"; root.needed[0].name=need;
  root.nneeded=1; root.pending=true;
- TAILQ_INIT(&sp.objs); TAILQ_INSERT_TAIL(&sp.objs, &root, link);
+ TAILQ_INIT(&sp.aspace->objs); TAILQ_INSERT_TAIL(&sp.aspace->objs, &root, link);
 }
 void add_file(const char *path, const char *name, const char *need, int error) {
  if (nfiles >= 16) abort();

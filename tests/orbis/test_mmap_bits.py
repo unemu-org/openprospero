@@ -90,12 +90,13 @@ struct thread;
 #define SCE_MTYPE_NONE (-1)
 #define SCE_DMEM_TYPES 11
 struct sce_bpool { uint64_t total, committed; };
-struct sce_proc { struct sx lock; TAILQ_HEAD(, sce_mmap_attr) mmap_attrs;
+struct sce_aspace { struct sx lock; TAILQ_HEAD(, sce_mmap_attr) mmap_attrs;
  struct thread *dmem_mapper;
  uint64_t dmem_map_len, dmem_map_offset;
  int dmem_map_flags; bool dmem_map_direct, dmem_map_pool;
  struct sce_bpool bpool;
 };
+struct sce_proc { struct sce_aspace *aspace; };
 void sce_mmap_metadata_cover(struct sce_proc *, uintptr_t, uintptr_t);
 typedef struct vm_object *vm_object_t;
 #define MAP_ENTRY_IS_SUB_MAP 1
@@ -114,7 +115,8 @@ struct orbis_mprotect_args { void *addr; size_t len; int prot; };
 struct orbis_mname_args { void *addr; size_t len; const char *name; };
 struct orbis_mtypeprotect_args { void *addr; size_t len; int type, prot; };
 struct mmap_req { uintptr_t mr_hint; size_t mr_len; int mr_prot, mr_flags, mr_fd; off_t mr_pos; };
-static struct sce_proc state;
+static struct sce_aspace aspace;
+static struct sce_proc state = { .aspace=&aspace };
 static struct vmspace space;
 static struct proc process = { &state, &space };
 static struct thread td = { &process, {0,0} };
@@ -124,7 +126,7 @@ static int calls, result, logs, logged_prot, logged_flags;
 static int delete_on_failure;
 static struct sce_proc *sce_proc_get(struct proc *p) { return p->sp; }
 static void vm_map_lock_read(vm_map_t m) {
- if(!state.lock.locked || m->locked) abort();
+ if(!state.aspace->lock.locked || m->locked) abort();
  m->locked=1; vm_locks_held++;
 }
 static void vm_map_unlock_read(vm_map_t m) { if(!m->locked) abort(); m->locked=0; vm_locks_held--; }
@@ -182,7 +184,7 @@ static void sce_unsupported(struct thread *t, const char *name, const char *fmt,
  (void)t; (void)name; (void)fmt; logs++; logged_prot=p; logged_flags=f;
 }
 static int kern_mmap(struct thread *t, const struct mmap_req *mr) {
- if(!state.lock.locked) abort();
+ if(!state.aspace->lock.locked) abort();
  calls++; seen=*mr;
  /* Early errors preserve the map. vm_map_fixed otherwise deletes first,
   * unless EXCL was requested, then vm_map_insert can fail (e.g. swap_reserve).
@@ -196,7 +198,7 @@ static int kern_mmap(struct thread *t, const struct mmap_req *mr) {
  t->td_retval[0]=placed; return 0;
 }
 static int kern_munmap(struct thread *t, uintptr_t addr, size_t len) {
- (void)t; if(!state.lock.locked) abort();
+ (void)t; if(!state.aspace->lock.locked) abort();
  calls++; seen.mr_hint=addr; seen.mr_len=len;
  if(!result) vm_delete(addr,addr+len);
  return result;
@@ -209,10 +211,10 @@ static int kern_mprotect(struct thread *t, uintptr_t addr, size_t len, int prot,
 API = r"""
 void reset(void) {
  struct sce_mmap_attr *a;
- while((a=TAILQ_FIRST(&state.mmap_attrs)) != NULL) {
-  TAILQ_REMOVE(&state.mmap_attrs,a,link); free(a,M_SCE_DYNLIB);
+ while((a=TAILQ_FIRST(&state.aspace->mmap_attrs)) != NULL) {
+  TAILQ_REMOVE(&state.aspace->mmap_attrs,a,link); free(a,M_SCE_DYNLIB);
  }
- TAILQ_INIT(&state.mmap_attrs); state.lock.locked=0; state.bpool.committed=0;
+ TAILQ_INIT(&state.aspace->mmap_attrs); state.aspace->lock.locked=0; state.aspace->bpool.committed=0;
  vm_map_entry_t e=space.vm_map.header.next;
  while(e && e!=&space.vm_map.header) {
   vm_map_entry_t next=e->next; free(e,0); e=next;
@@ -246,13 +248,13 @@ int last_flags(void) { return logged_flags; }
 uintptr_t returned(void) { return td.td_retval[0]; }
 int attrs(uintptr_t addr) {
  struct sce_mmap_attr *a;
- TAILQ_FOREACH(a,&state.mmap_attrs,link)
+ TAILQ_FOREACH(a,&state.aspace->mmap_attrs,link)
   if(a->start<=addr && addr<a->end) return a->gpu_prot | (a->system ? 0x2000 : 0);
  return 0;
 }
 int attr_count(void) {
  struct sce_mmap_attr *a; int n=0;
- TAILQ_FOREACH(a,&state.mmap_attrs,link) n++;
+ TAILQ_FOREACH(a,&state.aspace->mmap_attrs,link) n++;
  return n;
 }
 int protect_probe(uintptr_t addr, size_t len, int prot, int error) {
@@ -265,7 +267,7 @@ int mtype_probe(uintptr_t addr, size_t len, int type, int prot, int error) {
 }
 int mtype_of(uintptr_t addr) {
  struct sce_mmap_attr *a;
- TAILQ_FOREACH(a,&state.mmap_attrs,link)
+ TAILQ_FOREACH(a,&state.aspace->mmap_attrs,link)
   if(a->start<=addr && addr<a->end) return a->mtype;
  return -2;
 }
@@ -274,24 +276,24 @@ void pool_record(uintptr_t addr, size_t len, int committed) {
  struct sce_mmap_attr *a=calloc(1,sizeof(*a));
  a->start=addr; a->end=addr+len; a->kind=SCE_MMAP_POOL; a->committed=committed;
  a->mtype=SCE_MTYPE_NONE;
- TAILQ_INSERT_TAIL(&state.mmap_attrs,a,link);
+ TAILQ_INSERT_TAIL(&state.aspace->mmap_attrs,a,link);
  vm_insert(addr,addr+len);
- if(committed) state.bpool.committed+=len;
+ if(committed) state.aspace->bpool.committed+=len;
 }
-uint64_t pool_committed(void) { return state.bpool.committed; }
+uint64_t pool_committed(void) { return state.aspace->bpool.committed; }
 int name_probe(uintptr_t addr, size_t len, const char *name) {
  struct orbis_mname_args a={(void *)addr,len,name};
  td.td_retval[0]=99; return sys_orbis_mname(&td,&a);
 }
 const char *stored_name(uintptr_t addr) {
  struct sce_mmap_attr *a;
- TAILQ_FOREACH(a,&state.mmap_attrs,link)
+ TAILQ_FOREACH(a,&state.aspace->mmap_attrs,link)
   if(a->start<=addr && addr<a->end) return a->name;
  return "";
 }
 int ordered(void) {
  struct sce_mmap_attr *a; uintptr_t end=0;
- TAILQ_FOREACH(a,&state.mmap_attrs,link) {
+ TAILQ_FOREACH(a,&state.aspace->mmap_attrs,link) {
   if(a->start<end || a->start>=a->end) return 0;
   end=a->end;
  }
@@ -313,7 +315,7 @@ class MmapAdapter(unittest.TestCase):
         src = (REPO / "kernel/sys/compat/sce/sce_vm.c").read_text()
         src = re.sub(r"^#include .*\n", "", src, flags=re.M)
         header = (REPO / "kernel/sys/compat/sce/sce_dynlib.h").read_text()
-        attr = header[header.index("struct sce_mmap_attr {"):header.index("/* Per-process state")]
+        attr = header[header.index("struct sce_mmap_attr {"):header.index("/*\n * Sony state lifetime")]
         cfile, lib = Path(cls.tmp.name) / "vm.c", Path(cls.tmp.name) / "vm.so"
         cfile.write_text(SHIM + attr + AFTER_ATTR + src + API)
         cc = os.environ.get("CC") or shutil.which("clang")

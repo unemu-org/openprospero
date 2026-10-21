@@ -71,7 +71,8 @@ static const char sce_nid_alphabet[] =
 API = r"""
 #define CHECK(c) do { if (!(c)) return __LINE__; } while (0)
 int run_case(int which) {
- struct sce_obj obj={0}, provider={0}; struct sce_proc sp={0};
+ struct sce_obj obj={0}, provider={0};
+ struct sce_aspace aspace={0}; struct sce_proc sp={.aspace=&aspace};
  struct thread td={0};
  char names[]="\0AAAAAAAAAAA#A#B\0BBBBBBBBBBB#A#B\0CCCCCCCCCCC#A#B\0";
  char long_module[256];
@@ -92,8 +93,8 @@ int run_case(int which) {
  provider.module.name="provider"; provider.relocated=true; provider.base=0x10000;
  provider.exports[0]=(struct sce_libref){.id=0,.name="library"}; provider.nexports=1;
  provider.strtab=names; provider.strsz=sizeof(names); provider.symtab=&exp; provider.nsyms=1;
- TAILQ_INIT(&sp.objs); TAILQ_INSERT_TAIL(&sp.objs,&obj,link);
- TAILQ_INSERT_TAIL(&sp.objs,&provider,link);
+ TAILQ_INIT(&sp.aspace->objs); TAILQ_INSERT_TAIL(&sp.aspace->objs,&obj,link);
+ TAILQ_INSERT_TAIL(&sp.aspace->objs,&provider,link);
  if (which==1) syms[3].st_info=0x22;             /* weak missing */
  if (which==2) jumps[0].r_info=(UINT64_C(3)<<32)|6;
  if (which==3) jumps[0].r_info=(UINT64_C(3)<<32)|1;

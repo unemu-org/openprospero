@@ -42,33 +42,35 @@ struct sce_obj {
  uint64_t tls_init, tls_init_size, tls_size, tls_offset, tls_align;
  uint64_t init, fini, eh_frame_hdr, eh_frame_hdr_size;
 };
-struct sce_proc { int lock; TAILQ_HEAD(,sce_obj) objs; };
+struct sce_aspace { int lock; TAILQ_HEAD(,sce_obj) objs; };
+struct sce_proc { struct sce_aspace *aspace; };
 struct proc { int unused; };
 struct thread { struct proc *td_proc; };
 struct dynlib_get_info_args { int handle; void *info; };
 struct dynlib_get_info_ex_args { int handle, flags; void *info; };
-static struct sce_proc state;
+static struct sce_aspace aspace;
+static struct sce_proc state = { .aspace=&aspace };
 static struct sce_obj objects[3];
 static int allocations, fail_in, fail_out, outputs;
 static struct sce_proc *sce_proc_get(struct proc *p) { (void)p; return &state; }
 static void sx_slock(int *lock) { assert(!*lock); *lock=1; }
 static void sx_sunlock(int *lock) { assert(*lock); *lock=0; }
 static void *host_alloc(size_t n) {
- assert(!state.lock); allocations++; return calloc(1,n);
+ assert(!state.aspace->lock); allocations++; return calloc(1,n);
 }
-static void host_free(void *p) { assert(!state.lock); allocations--; free(p); }
+static void host_free(void *p) { assert(!state.aspace->lock); allocations--; free(p); }
 #define M_TEMP 0
 #define M_WAITOK 0
 #define M_ZERO 0
 #define malloc(n,t,f) host_alloc(n)
 #define free(p,t) host_free(p)
 static int copyin(const void *src, void *dst, size_t n) {
- assert(!state.lock);
+ assert(!state.aspace->lock);
  if(fail_in || !src || src==(void *)(uintptr_t)-1) return EFAULT;
  memcpy(dst,src,n); return 0;
 }
 static int copyout(const void *src, void *dst, size_t n) {
- assert(!state.lock); outputs++;
+ assert(!state.aspace->lock); outputs++;
  if(fail_out || !dst) {
   if(fail_out==2 && dst) memcpy(dst,src,8);
   return EFAULT;
@@ -79,8 +81,8 @@ static int copyout(const void *src, void *dst, size_t n) {
 
 API = r"""
 void reset(void) {
- assert(!allocations && !state.lock);
- fail_in=fail_out=outputs=0; TAILQ_INIT(&state.objs);
+ assert(!allocations && !state.aspace->lock);
+ fail_in=fail_out=outputs=0; TAILQ_INIT(&state.aspace->objs);
  memset(objects,0,sizeof(objects));
  static const char *names[] = {"own-exec", "own-libkernel", "own-testmod"};
  static const char *paths[] = {"/app0/eboot.bin",
@@ -94,7 +96,7 @@ void reset(void) {
    o->segs[j]=(struct sce_module_segment){0x800000000ULL+i*0x100000+j*0x4000,
                                        0x1234+j,(j+1)&7};
   for(int j=0;j<20;j++) o->fingerprint[j]=i*32+j;
-  TAILQ_INSERT_TAIL(&state.objs,o,link);
+  TAILQ_INSERT_TAIL(&state.aspace->objs,o,link);
  }
 }
 int query(int h, void *out, int extended) {
@@ -109,7 +111,7 @@ void path(const char *s) { strlcpy(objects[2].path,s,sizeof(objects[2].path)); }
 int identity_handle(const char *s) {
  struct sce_obj *o=sce_find_module(&state,s); return o?o->handle:-1;
 }
-int clean(void) { return !allocations && !state.lock; }
+int clean(void) { return !allocations && !state.aspace->lock; }
 int copied(void) { return outputs; }
 """
 

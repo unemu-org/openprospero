@@ -6,7 +6,7 @@
  * Recognises an ELF64 x86-64 image with e_type ET_SCE_EXEC or
  * ET_SCE_EXEC_ASLR and a PT_SCE_PROCPARAM header, replaces the address
  * space, and loads the image through the in-kernel dynamic linker
- * (sce_dynlib.c), which becomes the process's object table (handle 0).
+ * (sce_dynlib.c), which enters the image's sce_aspace object table (handle 0).
  * imgact_elf cannot be used because it rejects any e_type other than
  * ET_EXEC and ET_DYN before it consults brands (S17).
  *
@@ -246,12 +246,14 @@ imgact_sce(struct image_params *imgp)
 	}
 
 	/*
-	 * The old image's table went with sv_onexec_old; start a new one.
-	 * Its lock is taken before the vnode lock, the order 594 and 599 use
-	 * (sce_dynlib_load_path() opens modules under it).
+	 * The old image's state went with sv_onexec_old; start new process and
+	 * address-space state. Take the process lock before the aspace lock,
+	 * both before the vnode lock (594 and 599 also take aspace before vnode).
+	 * sce_dynlib_load_path() opens modules under the aspace lock.
 	 */
 	sp = sce_proc_get(imgp->proc);
 	sx_xlock(&sp->lock);
+	sx_xlock(&sp->aspace->lock);
 	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	error = sce_dynlib_load(td, sp, imgp->vp,
 	    imgp->execpath != NULL ? imgp->execpath : "", SCE_ROLE_EXEC, &obj);
@@ -292,6 +294,7 @@ imgact_sce(struct image_params *imgp)
 		entry = libkernel != NULL ? libkernel->entry : obj->entry;
 	else
 		sce_dynlib_unload_after(td, sp, NULL);
+	sx_xunlock(&sp->aspace->lock);
 	sx_xunlock(&sp->lock);
 	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	/*
@@ -318,9 +321,9 @@ imgact_sce(struct image_params *imgp)
 		 * here rather than leak it.
 		 */
 		VOP_UNLOCK(imgp->vp);
-		sx_xlock(&sp->lock);
+		sx_xlock(&sp->aspace->lock);
 		sce_dynlib_unload_after(td, sp, NULL);
-		sx_xunlock(&sp->lock);
+		sx_xunlock(&sp->aspace->lock);
 		sce_proc_free(imgp->proc);
 		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 		return (error);

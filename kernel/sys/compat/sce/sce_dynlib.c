@@ -5,9 +5,10 @@
  *
  * S04 PROTOTYPE. Loads an executable (ET_SCE_EXEC/ET_SCE_EXEC_ASLR) or a
  * module (ET_SCE_DYNAMIC) into the current process, keeps a table of loaded
- * objects in p_emuldata, resolves symbols by NID ("NID#lib#module", ids in
- * the NID base64 alphabet) and applies relocations. Written from the image
- * format as orbsdk's orbis-elf produces it (doc-18, doc-22) and the facts in
+ * objects in sce_aspace (owned through p_emuldata), resolves symbols by NID
+ * ("NID#lib#module", ids in the NID base64 alphabet) and applies relocations.
+ * Written from the image format as orbsdk's orbis-elf produces it (doc-18,
+ * doc-22) and the facts in
  * docs/architecture/04-loader-dynlib.md; no Sony code.
  *
  * Not done (sized in docs/research/s04-*.md): unload and reference counts,
@@ -108,7 +109,53 @@ sce_dynlib_refused(struct thread *td, const char *path, const char *why)
 /* Where modules are placed (a hint; the map picks free space). */
 #define	SCE_MODULE_HINT		0x800000000UL
 
-/* --- per-process table -------------------------------------------------- */
+/* --- process and address-space state ----------------------------------- */
+
+static struct sce_aspace *
+sce_aspace_alloc(void)
+{
+	struct sce_aspace *sa;
+
+	sa = malloc(sizeof(*sa), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+	sx_init(&sa->lock, "sce_aspace");
+	refcount_init(&sa->refs, 1);
+	TAILQ_INIT(&sa->objs);
+	TAILQ_INIT(&sa->mmap_attrs);
+	sce_dmem_init(sa);
+	sa->next_handle = 1;
+	sa->next_tls_index = 1;
+	sa->static_tls_align = 16;
+	return (sa);
+}
+
+void
+sce_aspace_hold(struct sce_aspace *sa)
+{
+	refcount_acquire(&sa->refs);
+}
+
+void
+sce_aspace_release(struct sce_aspace *sa)
+{
+	struct sce_obj *obj;
+	struct sce_mmap_attr *attr;
+
+	if (!refcount_release(&sa->refs))
+		return;
+	sce_dmem_destroy(sa);
+	/* No VM unmapping here: the vmspace has its own lifetime. */
+	while ((obj = TAILQ_FIRST(&sa->objs)) != NULL) {
+		TAILQ_REMOVE(&sa->objs, obj, link);
+		free(obj->dynlib, M_SCE_DYNLIB);
+		free(obj, M_SCE_DYNLIB);
+	}
+	while ((attr = TAILQ_FIRST(&sa->mmap_attrs)) != NULL) {
+		TAILQ_REMOVE(&sa->mmap_attrs, attr, link);
+		free(attr, M_SCE_DYNLIB);
+	}
+	sx_destroy(&sa->lock);
+	free(sa, M_SCE_DYNLIB);
+}
 
 struct sce_proc *
 sce_proc_get(struct proc *p)
@@ -122,12 +169,7 @@ sce_proc_get(struct proc *p)
 	 * launcher writes it with sceKernelSetAppInfo); imgact_sce sets authinfo. */
 	sp = malloc(sizeof(*sp), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 	sx_init(&sp->lock, "sce_dynlib");
-	TAILQ_INIT(&sp->objs);
-	TAILQ_INIT(&sp->mmap_attrs);
-	sce_dmem_init(sp);
-	sp->next_handle = 1;
-	sp->next_tls_index = 1;
-	sp->static_tls_align = 16;
+	sp->aspace = sce_aspace_alloc();
 	knlist_init_mtx(&sp->events, NULL);
 	sce_namedobj_init(&sp->namedobjs);
 	refcount_init(&sp->refs, 1);
@@ -137,11 +179,7 @@ sce_proc_get(struct proc *p)
 		p->p_emuldata = sp;
 	PROC_UNLOCK(p);
 	if (old != NULL) {
-		sce_dmem_destroy(sp);
-		sce_namedobj_destroy(&sp->namedobjs);
-		knlist_destroy(&sp->events);
-		sx_destroy(&sp->lock);
-		free(sp, M_SCE_DYNLIB);
+		sce_proc_release(sp);
 		return (old);
 	}
 	return (sp);
@@ -149,8 +187,8 @@ sce_proc_get(struct proc *p)
 
 /*
  * Readers outside the process (kern.sce.dynlib_maps) take a reference under
- * the proc lock, so that exec or exit, which detach the table, cannot free it
- * under them.
+ * the proc lock, so that exec or exit cannot free the detached sce_proc or
+ * its owned sce_aspace under them.
  */
 struct sce_proc *
 sce_proc_hold(struct proc *p)
@@ -167,29 +205,16 @@ sce_proc_hold(struct proc *p)
 void
 sce_proc_release(struct sce_proc *sp)
 {
-	struct sce_obj *obj;
-	struct sce_mmap_attr *attr;
-
 	if (!refcount_release(&sp->refs))
 		return;
-	sce_dmem_destroy(sp);
+	sce_aspace_release(sp->aspace);
 	sce_namedobj_destroy(&sp->namedobjs);
 	knlist_destroy(&sp->events);
-	/* The address space goes away with the process or the exec. */
-	while ((obj = TAILQ_FIRST(&sp->objs)) != NULL) {
-		TAILQ_REMOVE(&sp->objs, obj, link);
-		free(obj->dynlib, M_SCE_DYNLIB);
-		free(obj, M_SCE_DYNLIB);
-	}
-	while ((attr = TAILQ_FIRST(&sp->mmap_attrs)) != NULL) {
-		TAILQ_REMOVE(&sp->mmap_attrs, attr, link);
-		free(attr, M_SCE_DYNLIB);
-	}
 	sx_destroy(&sp->lock);
 	free(sp, M_SCE_DYNLIB);
 }
 
-/* Detach the table from the process (exec of a new image, exit). */
+/* Detach process state (exec of a new image, exit); drop its owning ref. */
 void
 sce_proc_free(struct proc *p)
 {
@@ -225,7 +250,7 @@ sce_dynlib_find_handle(struct sce_proc *sp, int handle)
 {
 	struct sce_obj *obj;
 
-	TAILQ_FOREACH(obj, &sp->objs, link)
+	TAILQ_FOREACH(obj, &sp->aspace->objs, link)
 		if (obj->handle == handle && !obj->unloaded)
 			return (obj);
 	return (NULL);
@@ -510,11 +535,12 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	}
 
 	nobjs = 0;
-	TAILQ_FOREACH(obj, &sp->objs, link)
+	TAILQ_FOREACH(obj, &sp->aspace->objs, link)
 		nobjs++;
 	obj = NULL;
 	if (nobjs >= SCE_DYNLIB_MAX_OBJS ||
-	    (!is_exec && role != SCE_ROLE_LIBKERNEL && sp->next_handle == INT_MAX)) {
+	    (!is_exec && role != SCE_ROLE_LIBKERNEL &&
+	    sp->aspace->next_handle == INT_MAX)) {
 		error = ENOMEM;
 		goto out;
 	}
@@ -828,19 +854,19 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 
 	/* Numbers are taken only by an image that loaded. */
 	if (have_tls)
-		obj->tls_index = sp->next_tls_index++;
+		obj->tls_index = sp->aspace->next_tls_index++;
 	if (role == SCE_ROLE_EXEC)
 		obj->handle = SCE_DYNLIB_HANDLE_EXEC;
 	else if (role == SCE_ROLE_LIBKERNEL)
 		obj->handle = SCE_DYNLIB_HANDLE_LIBKERNEL;
 	else {
-		if (sp->next_handle == SCE_DYNLIB_HANDLE_LIBKERNEL)
-			sp->next_handle++;
-		obj->handle = sp->next_handle++;
+		if (sp->aspace->next_handle == SCE_DYNLIB_HANDLE_LIBKERNEL)
+			sp->aspace->next_handle++;
+		obj->handle = sp->aspace->next_handle++;
 	}
 	/* Relocated by the call that loaded it (sce_dynlib_relocate_pending). */
 	obj->pending = !obj->relocated;
-	TAILQ_INSERT_TAIL(&sp->objs, obj, link);
+	TAILQ_INSERT_TAIL(&sp->aspace->objs, obj, link);
 	sce_dbg_mapped(td->td_proc, obj);
 	*objp = obj;
 	obj = NULL;
@@ -963,7 +989,7 @@ sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
 			mod = obj->needed[i].name;
 	if (lib == NULL || mod == NULL)
 		return (ENOEXEC);
-	TAILQ_FOREACH(o, &sp->objs, link) {
+	TAILQ_FOREACH(o, &sp->aspace->objs, link) {
 		/*
 		 * Not a retired object, and not one a failed call left
 		 * unrelocated: binding into it would run code whose own
@@ -1166,10 +1192,10 @@ sce_dynlib_unload_after(struct thread *td, struct sce_proc *sp,
 	vm_map_t map = &td->td_proc->p_vmspace->vm_map;
 	struct sce_obj *obj;
 
-	sx_assert(&sp->lock, SA_XLOCKED);
-	while ((obj = TAILQ_LAST(&sp->objs, sce_obj_list)) != NULL &&
+	sx_assert(&sp->aspace->lock, SA_XLOCKED);
+	while ((obj = TAILQ_LAST(&sp->aspace->objs, sce_obj_list)) != NULL &&
 	    obj != last) {
-		TAILQ_REMOVE(&sp->objs, obj, link);
+		TAILQ_REMOVE(&sp->aspace->objs, obj, link);
 		(void)vm_map_remove(map, obj->map_start, obj->map_end);
 		free(obj->dynlib, M_SCE_DYNLIB);
 		free(obj, M_SCE_DYNLIB);
@@ -1188,7 +1214,7 @@ sce_dynlib_relocate_pending(struct thread *td, struct sce_proc *sp)
 	 * into objects a failing call then takes out again, and a retired
 	 * object never fails a later call.
 	 */
-	TAILQ_FOREACH(obj, &sp->objs, link) {
+	TAILQ_FOREACH(obj, &sp->aspace->objs, link) {
 		if (obj->unloaded || !obj->pending)
 			continue;
 		error = sce_dynlib_relocate(td, sp, obj);
@@ -1204,6 +1230,6 @@ sce_dynlib_settle(struct sce_proc *sp)
 {
 	struct sce_obj *obj;
 
-	TAILQ_FOREACH(obj, &sp->objs, link)
+	TAILQ_FOREACH(obj, &sp->aspace->objs, link)
 		obj->pending = false;
 }

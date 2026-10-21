@@ -58,27 +58,28 @@ struct sce_dmem_pool {
 	TAILQ_HEAD(, sce_dmem_allocation) allocations;
 	struct vm_object *objects[SCE_DMEM_TYPES]; /* pool's owning refs */
 };
-/* Per process, like the direct domain: every 653 fd is a handle to it. */
+/* Per address space, like the direct domain: every 653 fd is a handle to it. */
 struct sce_bpool {
 	uint64_t total;             /* bytes added by expand */
 	uint64_t committed;         /* bytes backed by 654 in live reservations */
 };
 struct sce_proc;
+struct sce_aspace;
 struct thread;
-void sce_dmem_init(struct sce_proc *sp);
-/* Caller holds sp->lock. Direct memory for the pool, never mappable as dmem. */
+void sce_dmem_init(struct sce_aspace *sa);
+/* Caller holds the aspace lock. Pool memory is never mappable as dmem. */
 int sce_dmem_carve(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
     uint64_t align, uint64_t len, uint32_t type, bool pooled, uint64_t *out);
 void sce_dmem_uncarve(struct sce_dmem_pool *pool, uint64_t start);
 /* The token user space sees for a direct-memory offset (sce_dmem.c). */
 uint64_t sce_dmem_token(uint64_t offset);
-void sce_dmem_destroy(struct sce_proc *sp);
+void sce_dmem_destroy(struct sce_aspace *sa);
 int sce_dmem_load(void);
 void sce_dmem_unload(void);
-/* Caller holds sp->lock. Live map/object offset is the backing authority. */
+/* Caller holds the aspace lock. Live map/object offset is authoritative. */
 int sce_mmap_revoke(struct thread *td, struct sce_proc *sp,
     struct vm_object *object, uint64_t start, uint64_t end);
-/* Caller holds sp->lock: records cover [start, end) exactly (sce_vm.c). */
+/* Caller holds sp->aspace->lock: records cover [start, end) exactly (sce_vm.c). */
 void sce_mmap_metadata_cover(struct sce_proc *sp, uintptr_t start,
     uintptr_t end);
 #endif

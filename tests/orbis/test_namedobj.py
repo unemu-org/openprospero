@@ -102,8 +102,12 @@ static void knlist_init_mtx(struct knlist *k, void *m) { (void)k; (void)m; }
 static void knlist_destroy(struct knlist *k) { (void)k; }
 static void knlist_clear(struct knlist *k, int v) { (void)k; (void)v; }
 static void refcount_init(unsigned int *r, int n) { *r=n; }
-static void refcount_acquire(unsigned int *r) { ++*r; }
-static bool refcount_release(unsigned int *r) { return --*r == 0; }
+static void refcount_acquire(unsigned int *r) { assert(__atomic_fetch_add(r,1,__ATOMIC_RELAXED)>0); }
+static bool refcount_release(unsigned int *r) {
+ unsigned n=__atomic_fetch_sub(r,1,__ATOMIC_ACQ_REL); assert(n>0); return n==1;
+}
+struct sce_proc;
+void sce_proc_release(struct sce_proc *);
 struct sce_obj { TAILQ_ENTRY(sce_obj) link; char *dynlib; };
 static int copyinstr(const void *src, void *dst, size_t n, size_t *done) {
  assert(!sce_locked);
@@ -147,11 +151,11 @@ void attach_mmap_attr(int p) {
  struct sce_proc *sp=sce_proc_get(&processes[p]);
  struct sce_mmap_attr *a=malloc(sizeof(*a),M_SCE_DYNLIB,M_WAITOK|M_ZERO);
  strcpy(a->name,"old heap");
- sx_xlock(&sp->lock); TAILQ_INSERT_TAIL(&sp->mmap_attrs,a,link); sx_xunlock(&sp->lock);
+ sx_xlock(&sp->aspace->lock); TAILQ_INSERT_TAIL(&sp->aspace->mmap_attrs,a,link); sx_xunlock(&sp->aspace->lock);
 }
 int mmap_name_present(int p, int old) {
  struct sce_proc *sp=old ? held[p] : sce_proc_get(&processes[p]);
- struct sce_mmap_attr *a=TAILQ_FIRST(&sp->mmap_attrs);
+ struct sce_mmap_attr *a=TAILQ_FIRST(&sp->aspace->mmap_attrs);
  return a && !strcmp(a->name,"old heap");
 }
 void attach_ipmi(int p) {
@@ -180,20 +184,59 @@ void release(int p) { sce_proc_release(held[p]); held[p]=NULL; }
 static struct vm_object *mapped_objects[2];
 int dmem_fresh(int p, int old) {
  struct sce_proc *sp=old ? held[p] : sce_proc_get(&processes[p]);
- return sp->dmem[0].capacity == SCE_DMEM_CAPACITY &&
-  sp->dmem[1].capacity == 0 && sp->dmem[2].capacity == 0 &&
-  TAILQ_EMPTY(&sp->dmem[0].allocations) && sp->dmem[0].objects[0] == NULL;
+ return sp->aspace->dmem[0].capacity == SCE_DMEM_CAPACITY &&
+  sp->aspace->dmem[1].capacity == 0 && sp->aspace->dmem[2].capacity == 0 &&
+  TAILQ_EMPTY(&sp->aspace->dmem[0].allocations) && sp->aspace->dmem[0].objects[0] == NULL;
 }
 void attach_dmem(int p) {
  struct sce_proc *sp=sce_proc_get(&processes[p]);
  struct sce_dmem_allocation *a=malloc(sizeof(*a),M_SCE_DYNLIB,M_WAITOK|M_ZERO);
  struct vm_object *o=malloc(sizeof(*o),0,M_WAITOK|M_ZERO);
  a->end=0x4000; o->refs=2; /* pool + one surviving VM mapping */
- sx_xlock(&sp->lock);
- TAILQ_INSERT_TAIL(&sp->dmem[0].allocations,a,link);
- sp->dmem[0].objects[0]=o;
+ sx_xlock(&sp->aspace->lock);
+ TAILQ_INSERT_TAIL(&sp->aspace->dmem[0].allocations,a,link);
+ sp->aspace->dmem[0].objects[0]=o;
  mapped_objects[p]=o;
- sx_xunlock(&sp->lock);
+ sx_xunlock(&sp->aspace->lock);
+}
+static struct sce_aspace *aspaces[2];
+void hold_aspace(int p, int slot) {
+ struct sce_proc *sp;
+ PROC_LOCK(&processes[p]); sp=sce_proc_hold(&processes[p]); PROC_UNLOCK(&processes[p]);
+ assert(sp && !aspaces[slot]);
+ aspaces[slot]=sp->aspace;
+ sce_aspace_hold(aspaces[slot]);
+ sce_proc_release(sp);
+}
+void release_aspace(int slot) {
+ sce_aspace_release(aspaces[slot]); aspaces[slot]=NULL;
+}
+unsigned aspace_refs(int slot) { return __atomic_load_n(&aspaces[slot]->refs,__ATOMIC_RELAXED); }
+int aspace_name_present(int slot) {
+ struct sce_aspace *sa=aspaces[slot]; int present;
+ sx_xlock(&sa->lock);
+ struct sce_mmap_attr *a=TAILQ_FIRST(&sa->mmap_attrs);
+ present=a && !strcmp(a->name,"old heap");
+ sx_xunlock(&sa->lock); return present;
+}
+int aspace_fresh(int p) {
+ struct sce_aspace *sa=sce_proc_get(&processes[p])->aspace;
+ return sa->refs==1 && sa->next_handle==1 && sa->next_tls_index==1 &&
+  sa->static_tls_size==0 && sa->static_tls_align==16 &&
+  !sa->startup_done && !sa->startup_error && TAILQ_EMPTY(&sa->objs) &&
+  TAILQ_EMPTY(&sa->mmap_attrs) && !sa->bpool.total && !sa->bpool.committed &&
+  !sa->dmem_mapper && !sa->dmem_map_len && !sa->dmem_map_offset &&
+  !sa->dmem_map_flags && !sa->dmem_map_direct && !sa->dmem_map_pool;
+}
+void churn_aspace(int slot) {
+ struct sce_aspace *sa=aspaces[slot];
+ for(int i=0;i<10000;i++) { sce_aspace_hold(sa); sce_aspace_release(sa); }
+}
+void attach_dynlib(int p) {
+ struct sce_aspace *sa=sce_proc_get(&processes[p])->aspace;
+ struct sce_obj *obj=malloc(sizeof(*obj),M_SCE_DYNLIB,M_WAITOK|M_ZERO);
+ obj->dynlib=malloc(32,M_SCE_DYNLIB,M_WAITOK|M_ZERO);
+ sx_xlock(&sa->lock); TAILQ_INSERT_TAIL(&sa->objs,obj,link); sx_xunlock(&sa->lock);
 }
 int mapped_refs(int p) { return mapped_objects[p]->refs; }
 void drop_mapping(int p) { vm_object_deallocate(mapped_objects[p]); mapped_objects[p]=NULL; }
@@ -217,7 +260,7 @@ class NamedObjects(unittest.TestCase):
         header = (SCE / "sce_dynlib.h").read_text()
         state = header[header.index("struct sce_mmap_attr {"):header.index("struct sce_proc\t*")]
         dynlib = (SCE / "sce_dynlib.c").read_text()
-        lifecycle = dynlib[dynlib.index("struct sce_proc *\nsce_proc_get("):
+        lifecycle = dynlib[dynlib.index("static struct sce_aspace *\nsce_aspace_alloc("):
                            dynlib.index("struct sce_obj *\nsce_dynlib_find_handle(")]
         handlers = re.sub(r"^#include[^\n]*\n", "",
                           (SCE / "sce_namedobj.c").read_text(), flags=re.M)
@@ -226,7 +269,9 @@ class NamedObjects(unittest.TestCase):
         dmem = (SCE / "sce_dmem.c").read_text()
         pool_lifetime = dmem[dmem.index("void\nsce_dmem_init("):
                              dmem.index("/* No fd owns a domain:")]
-        cfile.write_text(SHIM + state + pool_lifetime + lifecycle + handlers + API)
+        cls.source = SHIM + state + pool_lifetime + lifecycle + handlers + API
+        cls.cc = cc
+        cfile.write_text(cls.source)
         subprocess.run([cc, "-shared", "-fPIC", "-pthread", "-O2", "-Wall", "-Wextra",
                         "-Werror", "-I", str(REPO / "kernel/sys"), str(cfile),
                         "-o", str(library)], check=True)
@@ -245,6 +290,62 @@ class NamedObjects(unittest.TestCase):
         self.assertEqual(self.lib.allocations(0), 0, "dmem object leak")
         self.assertEqual(self.lib.allocations(1), 0, "named object leak")
         self.assertEqual(self.lib.allocations(2), 0, "sce_proc leak")
+
+    def test_aspace_create_hold_release_frees_only_the_last_reference(self):
+        self.assertTrue(self.lib.aspace_fresh(0))
+        self.lib.attach_mmap_attr(0)
+        self.lib.attach_dynlib(0)
+        self.lib.attach_dmem(0)
+        self.lib.hold_aspace(0, 0)
+        self.lib.hold_aspace(0, 1)
+        self.assertEqual(self.lib.aspace_refs(0), 3)
+        self.lib.detach(0)
+        self.assertEqual(self.lib.aspace_refs(0), 2)
+        self.assertEqual(self.lib.allocations(2), 5)  # aspace, attr, obj+data, dmem record
+        self.assertTrue(self.lib.aspace_name_present(0))
+        self.lib.release_aspace(0)
+        self.assertEqual(self.lib.aspace_refs(1), 1)
+        self.assertTrue(self.lib.aspace_name_present(1))
+        self.assertEqual(self.lib.mapped_refs(0), 2)
+        self.lib.release_aspace(1)
+        self.assertEqual(self.lib.allocations(2), 0)
+        self.assertEqual(self.lib.mapped_refs(0), 1)
+        self.lib.drop_mapping(0)
+
+    def test_aspace_hold_outlives_exec_and_process_reader(self):
+        self.lib.attach_mmap_attr(0)
+        self.lib.hold(0)
+        self.lib.hold_aspace(0, 0)
+        self.lib.detach(0)
+        self.assertTrue(self.lib.aspace_fresh(0))
+        self.lib.release(0)
+        self.assertEqual(self.lib.aspace_refs(0), 1)
+        self.assertTrue(self.lib.aspace_name_present(0))
+        self.assertFalse(self.lib.mmap_name_present(0, 0))
+        self.lib.release_aspace(0)
+        self.assertEqual(self.lib.allocations(2), 2)  # new process and aspace
+
+    def test_aspace_concurrent_reference_churn_after_process_detach(self):
+        self.lib.attach_mmap_attr(0)
+        self.lib.hold_aspace(0, 0)
+        self.lib.detach(0)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda _: self.lib.churn_aspace(0), range(4)))
+        self.assertEqual(self.lib.aspace_refs(0), 1)
+        self.assertTrue(self.lib.aspace_name_present(0))
+        self.lib.release_aspace(0)
+        self.assertEqual(self.lib.allocations(2), 0)
+
+    def test_aspace_lifetime_under_address_and_undefined_sanitizers(self):
+        directory = Path(self.tmp.name)
+        source = directory / "aspace_lifetime.c"
+        source.write_text(self.source + (REPO / "tests/orbis/host/aspace_lifetime.c").read_text())
+        exe = directory / "aspace_lifetime"
+        subprocess.run([self.cc, "-pthread", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                        "-I", str(REPO / "kernel/sys"), str(source), "-o", str(exe)],
+                       check=True, capture_output=True)
+        subprocess.run([str(exe)], check=True, capture_output=True)
 
     def test_evf_detaches_before_final_process_reference_release(self):
         before = self.lib.detached_evf()
@@ -375,19 +476,19 @@ class NamedObjects(unittest.TestCase):
 
     def test_mmap_attributes_survive_detach_until_final_reference(self):
         self.lib.attach_mmap_attr(0)
-        self.assertEqual(self.lib.allocations(2), 2)  # process and attribute
+        self.assertEqual(self.lib.allocations(2), 3)  # process, aspace and attribute
         self.lib.hold(0)
         try:
             self.lib.detach(0)
-            self.assertEqual(self.lib.allocations(2), 2)
+            self.assertEqual(self.lib.allocations(2), 3)
             self.assertEqual(self.lib.mmap_name_present(0, 1), 1)
             self.assertEqual(self.lib.mmap_name_present(0, 0), 0)  # fresh exec
-            self.assertEqual(self.lib.allocations(2), 3)  # new state, empty names
+            self.assertEqual(self.lib.allocations(2), 5)  # new process/aspace, empty names
             self.lib.attach_mmap_attr(0)  # a new exec's independent process state
-            self.assertEqual(self.lib.allocations(2), 4)
+            self.assertEqual(self.lib.allocations(2), 6)
         finally:
             self.lib.release(0)
-        self.assertEqual(self.lib.allocations(2), 2)
+        self.assertEqual(self.lib.allocations(2), 3)
         self.lib.detach(0)
         self.assertEqual(self.lib.allocations(2), 0)
 
@@ -416,7 +517,7 @@ class NamedObjects(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(lambda _: self.lib.dmem_fresh(0, 0), range(2)))
             self.assertEqual(results, [1, 1])
-            self.assertEqual(self.lib.allocations(2), 1)
+            self.assertEqual(self.lib.allocations(2), 2)
         finally:
             self.lib.proc_allocation_hook(self.hook_type())
 

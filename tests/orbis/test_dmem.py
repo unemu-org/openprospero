@@ -84,7 +84,7 @@ static int copyin(const void *src, void *dst, size_t n) {
  memcpy(dst,src,n); return 0;
 }
 static int copyout(const void *src, void *dst, size_t n) {
- if(vm_locks_held || (allocation_transport && !state.lock.locked)) abort();
+ if(vm_locks_held || (allocation_transport && !state.aspace->lock.locked)) abort();
  copyouts++;
  if(fail_copyout || !dst) {
   if(fail_copyout==2 && dst) memcpy(dst,src,8); /* partial delivery */
@@ -95,7 +95,7 @@ static int copyout(const void *src, void *dst, size_t n) {
 static int sce_dmem_mmap_single(struct cdev *, vm_ooffset_t *, vm_size_t, vm_object_t *, int);
 int sce_mmap_revoke(struct thread *, struct sce_proc *, vm_object_t, uint64_t, uint64_t);
 static void obj_lock(vm_object_t o) {
- if(space.vm_map.locked || o->locked || !state.lock.locked) abort(); o->locked=1; vm_locks_held++;
+ if(space.vm_map.locked || o->locked || !state.aspace->lock.locked) abort(); o->locked=1; vm_locks_held++;
 }
 static void obj_unlock(vm_object_t o) { if(!o->locked) abort(); o->locked=0; vm_locks_held--; }
 #define VM_OBJECT_WLOCK(o) obj_lock(o)
@@ -103,7 +103,7 @@ static void obj_unlock(vm_object_t o) { if(!o->locked) abort(); o->locked=0; vm_
 static vm_object_t vm_pager_allocate(int type, void *handle, uint64_t size, int prot,
  uint64_t off, void *cred) {
  (void)prot; (void)cred;
- if(type!=OBJT_PHYS || handle || off || space.vm_map.locked || !state.lock.locked) abort();
+ if(type!=OBJT_PHYS || handle || off || space.vm_map.locked || !state.aspace->lock.locked) abort();
  if(fail_pager) return NULL;
  vm_object_t o=malloc(sizeof(*o),0,M_ZERO); o->refs=1; o->size=size; objects++; return o;
 }
@@ -155,7 +155,7 @@ static int sys_ioctl(struct thread *t, struct ioctl_args *a) {
 void dreset(void) {
  result=0; pending_object=NULL; pending_offset=0;
  reset();
- sce_dmem_destroy(&state); memset(state.dmem,0,sizeof(state.dmem)); sce_dmem_init(&state);
+ sce_dmem_destroy(state.aspace); memset(state.aspace->dmem,0,sizeof(state.aspace->dmem)); sce_dmem_init(state.aspace);
  process.p_sysent=sce_exec_sysvec;
  td.td_ucred=NULL;
  fail_pager=fail_attr=removes=0;
@@ -182,29 +182,29 @@ int raw_callback(void) {
  vm_ooffset_t off=0; vm_object_t o=NULL;
  return sce_dmem_mmap_single(&devices[0],&off,0x4000,&o,3);
 }
-int object_refs(int type) { vm_object_t o=state.dmem[0].objects[type]; return o ? o->refs : 0; }
-int object_attr(int type) { vm_object_t o=state.dmem[0].objects[type]; return o ? o->attr : -1; }
+int object_refs(int type) { vm_object_t o=state.aspace->dmem[0].objects[type]; return o ? o->refs : 0; }
+int object_attr(int type) { vm_object_t o=state.aspace->dmem[0].objects[type]; return o ? o->attr : -1; }
 int live_objects(void) { return objects; }
 int removal_count(void) { return removes; }
 int allocation_count(void) {
  int n=0; struct sce_dmem_allocation *a;
- TAILQ_FOREACH(a,&state.dmem[0].allocations,link) n++;
+ TAILQ_FOREACH(a,&state.aspace->dmem[0].allocations,link) n++;
  return n;
 }
 int attr_kind(uintptr_t addr) {
  struct sce_mmap_attr *a;
- TAILQ_FOREACH(a,&state.mmap_attrs,link) if(a->start<=addr && addr<a->end) return a->kind;
+ TAILQ_FOREACH(a,&state.aspace->mmap_attrs,link) if(a->start<=addr && addr<a->end) return a->kind;
  return -1;
 }
 void fail_object(int pager, int attr) { fail_pager=pager; fail_attr=attr; }
-void drop_domain(void) { sce_dmem_destroy(&state); memset(state.dmem,0,sizeof(state.dmem)); sce_dmem_init(&state); }
+void drop_domain(void) { sce_dmem_destroy(state.aspace); memset(state.aspace->dmem,0,sizeof(state.aspace->dmem)); sce_dmem_init(state.aspace); }
 int registration(int fail) { fail_node=fail; return sce_dmem_load(); }
-/* The blockpool's expand (sce_blockpool.c) carves pooled direct memory under sp->lock. */
+/* The blockpool's expand (sce_blockpool.c) carves pooled direct memory under sp->aspace->lock. */
 long pool_carve(uint64_t len, uint64_t align) {
  uint64_t out; int e;
- sx_xlock(&state.lock);
- e=sce_dmem_carve(&state.dmem[0],0,0x30000000,align,len,0,true,&out);
- sx_xunlock(&state.lock);
+ sx_xlock(&state.aspace->lock);
+ e=sce_dmem_carve(&state.aspace->dmem[0],0,0x30000000,align,len,0,true,&out);
+ sx_xunlock(&state.aspace->lock);
  return e ? -e : (long)out;
 }
 int node_count(void) { return nodes; }
@@ -216,10 +216,10 @@ def program():
     header = (REPO/'kernel/sys/compat/sce/sce_dmem.h').read_text()
     header = re.sub(r'^#include .*\n', '', header, flags=re.M)
     attr = (REPO/'kernel/sys/compat/sce/sce_dynlib.h').read_text().split('struct sce_mmap_attr {')[1]
-    attr = 'struct sce_mmap_attr {' + attr.split('/* Per-process state')[0]
+    attr = 'struct sce_mmap_attr {' + attr.split('/*\n * Sony state lifetime')[0]
     after = vm.AFTER_ATTR.replace('struct sce_bpool { uint64_t total, committed; };\n', '')
-    after = after.replace('struct sce_proc { struct sx lock;',
-                          'struct sce_proc { struct sce_dmem_pool dmem[3]; struct sx lock;')
+    after = after.replace('struct sce_aspace { struct sx lock;',
+                          'struct sce_aspace { struct sce_dmem_pool dmem[3]; struct sx lock;')
     after = after.replace('struct vmspace *p_vmspace;','struct vmspace *p_vmspace; void *p_sysent;')
     after = after.replace('long td_retval[2];','long td_retval[2]; void *td_ucred;')
     after = after.replace('static struct proc process = { &state, &space };',

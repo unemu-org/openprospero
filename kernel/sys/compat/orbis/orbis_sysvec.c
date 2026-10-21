@@ -147,7 +147,7 @@ orbis_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 	orbis_fpu_init(curthread);
 }
 
-/* The dynamic linker's table lives in p_emuldata (sys/compat/sce). */
+/* Sony process state owns its sce_aspace through p_emuldata (sys/compat/sce). */
 static void
 orbis_onexit(struct proc *p)
 {

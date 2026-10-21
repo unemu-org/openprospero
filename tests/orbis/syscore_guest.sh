@@ -55,6 +55,32 @@ syscall:orbis::entry {
 	self->a5 = arg5;
 }
 syscall:orbis::entry { @calls[execname, probefunc] = count(); }
+/* Missing slots have no systrace argument decoder. Read the amd64 syscall
+ * registers so #251's zero argN values cannot be mistaken for rfork flags.
+ * Keep the live names too, for the implementation re-run. RIP identifies the
+ * library syscall site; the remaining registers may be wrapper state, not
+ * additional kernel arguments (rfork takes only flags).
+ */
+syscall:orbis::entry
+/probefunc == "#251" || probefunc == "rfork" || probefunc == "orbis_rfork"/ {
+	printf("%6d %d %s rfork tid %d flags 0x%x regs(0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x) rip 0x%x\n",
+	    (timestamp - t0) / 1000000, pid, execname, tid, (uint32_t)uregs[R_RDI],
+	    uregs[R_RDI], uregs[R_RSI], uregs[R_RDX], uregs[R_R10], uregs[R_R8], uregs[R_R9],
+	    uregs[R_RIP]);
+}
+/* Observe exec attempts even before 59 is live, including their path. */
+syscall:orbis::entry
+/probefunc == "#59" || probefunc == "execve" || probefunc == "orbis_execve"/ {
+	printf("%6d %d %s execve tid %d regs(0x%x, 0x%x, 0x%x) rip 0x%x\n",
+	    (timestamp - t0) / 1000000, pid, execname, tid, uregs[R_RDI], uregs[R_RSI],
+	    uregs[R_RDX], uregs[R_RIP]);
+}
+syscall:orbis::entry
+/(probefunc == "#59" || probefunc == "execve" || probefunc == "orbis_execve") &&
+    uregs[R_RDI] != 0/ {
+	printf("%6d %d %s execve path %s\n", (timestamp - t0) / 1000000, pid, execname,
+	    copyinstr(uregs[R_RDI]));
+}
 orbis:::nosys { printf("%6d %d %s nosys %d\n", (timestamp - t0) / 1000000, pid, execname, (int)arg0); }
 syscall:orbis::return /errno != 0/ {
 	printf("%6d %d %s fail %s(0x%x, 0x%x, 0x%x, 0x%x) = %d errno %d\n", (timestamp - t0) / 1000000,
