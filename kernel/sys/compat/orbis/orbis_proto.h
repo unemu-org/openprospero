@@ -75,6 +75,12 @@ struct orbis_kevent_args {
 	char nevents_l_[PADL_(int)]; int nevents; char nevents_r_[PADR_(int)];
 	char timeout_l_[PADL_(const struct timespec *)]; const struct timespec * timeout; char timeout_r_[PADR_(const struct timespec *)];
 };
+struct orbis_mtypeprotect_args {
+	char addr_l_[PADL_(void *)]; void * addr; char addr_r_[PADR_(void *)];
+	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
+	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
+	char prot_l_[PADL_(int)]; int prot; char prot_r_[PADR_(int)];
+};
 struct orbis_thr_kill_args {
 	char id_l_[PADL_(long)]; long id; char id_r_[PADR_(long)];
 	char sig_l_[PADL_(int)]; int sig; char sig_r_[PADR_(int)];
@@ -234,6 +240,21 @@ struct dynlib_get_obj_member_args {
 	char index_l_[PADL_(int)]; int index; char index_r_[PADR_(int)];
 	char out_l_[PADL_(void **)]; void ** out; char out_r_[PADR_(void **)];
 };
+struct orbis_blockpool_open_args {
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
+};
+struct orbis_blockpool_map_args {
+	char addr_l_[PADL_(void *)]; void * addr; char addr_r_[PADR_(void *)];
+	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
+	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
+	char prot_l_[PADL_(int)]; int prot; char prot_r_[PADR_(int)];
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
+};
+struct orbis_blockpool_unmap_args {
+	char addr_l_[PADL_(void *)]; void * addr; char addr_r_[PADR_(void *)];
+	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
+};
 struct dynlib_get_list2_args {
 	char handles_l_[PADL_(int *)]; int * handles; char handles_r_[PADR_(int *)];
 	char max_l_[PADL_(size_t)]; size_t max; char max_r_[PADR_(size_t)];
@@ -247,6 +268,7 @@ int	sys_orbis_sysctl(struct thread *, struct orbis_sysctl_args *);
 int	sys_orbis_clock_gettime(struct thread *, struct orbis_clock_gettime_args *);
 int	sys_orbis_clock_getres(struct thread *, struct orbis_clock_getres_args *);
 int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
+int	sys_orbis_mtypeprotect(struct thread *, struct orbis_mtypeprotect_args *);
 int	sys_orbis_thr_kill(struct thread *, struct orbis_thr_kill_args *);
 int	sys_orbis_thr_set_name(struct thread *, struct orbis_thr_set_name_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
@@ -282,6 +304,9 @@ int	sys_orbis_budget_get_ptype(struct thread *, struct orbis_budget_get_ptype_ar
 int	sys_orbis_get_proc_type_info(struct thread *, struct orbis_get_proc_type_info_args *);
 int	sys_orbis_ipmimgr_call(struct thread *, struct orbis_ipmimgr_call_args *);
 int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args *);
+int	sys_orbis_blockpool_open(struct thread *, struct orbis_blockpool_open_args *);
+int	sys_orbis_blockpool_map(struct thread *, struct orbis_blockpool_map_args *);
+int	sys_orbis_blockpool_unmap(struct thread *, struct orbis_blockpool_unmap_args *);
 int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 
 #ifdef COMPAT_43
@@ -345,6 +370,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_clock_gettime	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_clock_getres	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_kevent	AUE_KEVENT
+#define	ORBIS_SYS_AUE_orbis_mtypeprotect	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_kill	AUE_THR_KILL
 #define	ORBIS_SYS_AUE_orbis_thr_set_name	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
@@ -380,6 +406,9 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_get_proc_type_info	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_ipmimgr_call	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_obj_member	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_blockpool_open	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_blockpool_map	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_blockpool_unmap	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_list2	AUE_NULL
 
 #undef PAD_

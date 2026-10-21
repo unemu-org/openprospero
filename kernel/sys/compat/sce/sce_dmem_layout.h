@@ -67,4 +67,30 @@ _Static_assert(__offsetof(struct sce_dmem_available_args, size) == 0x18,
 _Static_assert(sizeof(((struct sce_dmem_available_args *)0)->size) == 0x8,
     "sce_dmem_available_args.size: size 0x8 (read:libkernel.sprx@11.00#0x18fa0)");
 
+_Static_assert(sizeof(struct sce_bpool_expand_args) == 0x20,
+    "sce_bpool_expand_args: size 0x20 (read:libkernel.sprx@11.00#0x19d80)");
+_Static_assert(_Alignof(struct sce_bpool_expand_args) == 8,
+    "sce_bpool_expand_args: alignment 8 (read:libkernel.sprx@11.00#0x19d80)");
+_Static_assert(__offsetof(struct sce_bpool_expand_args, len) == 0x0,
+    "sce_bpool_expand_args.len: offset 0x0 (read:libkernel.sprx@11.00#0x19d80)");
+_Static_assert(sizeof(((struct sce_bpool_expand_args *)0)->len) == 0x8,
+    "sce_bpool_expand_args.len: size 0x8 (read:libkernel.sprx@11.00#0x19d80)");
+_Static_assert(__offsetof(struct sce_bpool_expand_args, start) == 0x8,
+    "sce_bpool_expand_args.start: offset 0x8 (read:libkernel.sprx@11.00#0x19d80)");
+_Static_assert(sizeof(((struct sce_bpool_expand_args *)0)->start) == 0x8,
+    "sce_bpool_expand_args.start: size 0x8 (read:libkernel.sprx@11.00#0x19d80)");
+_Static_assert(__offsetof(struct sce_bpool_expand_args, end) == 0x10,
+    "sce_bpool_expand_args.end: offset 0x10 (read:libkernel.sprx@11.00#0x19d80)");
+_Static_assert(sizeof(((struct sce_bpool_expand_args *)0)->end) == 0x8,
+    "sce_bpool_expand_args.end: size 0x8 (read:libkernel.sprx@11.00#0x19d80)");
+_Static_assert(__offsetof(struct sce_bpool_expand_args, flags) == 0x18,
+    "sce_bpool_expand_args.flags: offset 0x18 (read:libkernel.sprx@11.00#0x19d80)");
+_Static_assert(sizeof(((struct sce_bpool_expand_args *)0)->flags) == 0x4,
+    "sce_bpool_expand_args.flags: size 0x4 (read:libkernel.sprx@11.00#0x19d80)");
+
+_Static_assert(sizeof(struct sce_bpool_stats) == 0x10,
+    "sce_bpool_stats: size 0x10 (read:libkernel.sprx@11.00#0x19e80)");
+_Static_assert(_Alignof(struct sce_bpool_stats) == 4,
+    "sce_bpool_stats: alignment 4 (read:libkernel.sprx@11.00#0x19e80)");
+
 #endif /* _COMPAT_SCE_SCE_DMEM_H_LAYOUT_ */

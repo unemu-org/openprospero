@@ -113,6 +113,7 @@
 #define	ORBIS_SYS_sigwaitinfo	346
 #define	ORBIS_SYS_kqueue	362
 #define	ORBIS_SYS_orbis_kevent	363
+#define	ORBIS_SYS_orbis_mtypeprotect	379
 #define	ORBIS_SYS_lchflags	391
 #define	ORBIS_SYS_uuidgen	392
 #define	ORBIS_SYS_freebsd11_statfs	396
@@ -198,5 +199,8 @@
 #define	ORBIS_SYS_orbis_get_proc_type_info	612
 #define	ORBIS_SYS_orbis_ipmimgr_call	622
 #define	ORBIS_SYS_dynlib_get_obj_member	649
+#define	ORBIS_SYS_orbis_blockpool_open	653
+#define	ORBIS_SYS_orbis_blockpool_map	654
+#define	ORBIS_SYS_orbis_blockpool_unmap	655
 #define	ORBIS_SYS_dynlib_get_list2	659
 #define	ORBIS_SYS_MAXSYSCALL	1024

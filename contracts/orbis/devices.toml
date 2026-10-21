@@ -102,3 +102,32 @@ direction = "in"
 size = 16
 payload = "sce_dipsw_switches_args"
 fact = "read:libSceDipsw.sprx@11.00#0x75c"
+
+# The memory pool: no device node, 653 blockpool_open returns the descriptor (a file object of
+# the personality). Its mmap is the pool reserve (sceKernelMemoryPoolReserve 0x19f30: prot 0x33,
+# MAP_SHARED, offset 0). Evidence and policy: docs/research/t1-memory.md.
+[[device]]
+name = "blockpool"
+paths = []
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis memory pool, GPU protection bits and mtypeprotect raw ABI"
+open_mode = "653 blockpool_open(0)"
+isolation = "Orbis caller at ioctl and mmap; process-owned pool"
+unknown_ioctl = "ENOTTY"
+
+[[device.ioctl]]
+name = "expand"
+command = 0xc020a801
+direction = "inout"
+size = 32
+payload = "sce_bpool_expand_args"
+fact = "read:libkernel.sprx@11.00#0x19d80"
+
+[[device.ioctl]]
+name = "stats"
+command = 0x4010a802
+direction = "out"
+size = 16
+payload = "sce_bpool_stats"
+fact = "read:libkernel.sprx@11.00#0x19e80"

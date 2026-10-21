@@ -70,7 +70,8 @@ The failure path uses the requested normalized interval, never `td_retval`.
 Exec/exit release the list with the process
 state. `system` is the named future game-budget exclusion point. No accounting
 counter or limit is introduced. CPU-only mprotect leaves these GPU attributes
-intact; GPU protection in mprotect is still unsupported. The future MAP
+intact; GPU protection in mprotect is handled since op-gf6.8
+(`t1-memory.md`). The future MAP
 consumer must use live VM entries for CPU protection/backing and intersect
 these attributes with the live map. This change does not implement that export
 or attributes for mappings made by future non-477 facilities. Process-state

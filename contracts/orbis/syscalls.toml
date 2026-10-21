@@ -457,6 +457,9 @@ class = "adapter"   # FreeBSD rules at 16 KiB pages (S07); round-out MEASURED by
 overrides_freebsd = true
 override_reason = "adapter over FreeBSD's mprotect: 16 KiB pages (S07)"
 proto = "int orbis_mprotect(_In_ void *addr, size_t len, int prot);"
+# READ (op-gf6.8): libSceGnmDriver 11.00 0x350/0x370 call sceKernelMprotect with 0x10 and 0x13;
+# GPU bits 0x30 recorded, CPU part applied exactly; uncommitted pool blocks EACCES, ASSUMED
+# (docs/research/t1-memory.md).
 status = "implemented"
 test = "tests/orbis/images/syscalls.c"
 
@@ -1366,7 +1369,10 @@ nr = 379
 name = "mtypeprotect"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x13d0]"   # stub @0x13d0 (no export)
 class = "sony"
-status = "missing"
+# READ: sceKernelMtypeprotect 0x18f70 passes (addr, len, type, prot) unchanged (orbsdk signature).
+status = "partial"  # type recorded per range, no page move; uncommitted pool blocks EACCES (ASSUMED)
+proto = "int orbis_mtypeprotect(_In_ void *addr, size_t len, int type, int prot);"
+test = "tests/orbis/images/mempool.c#379 mtypeprotect type 3 with 0x33: CPU RW, contents kept (provisional)"
 
 [[syscall]]
 nr = 390
@@ -2792,21 +2798,33 @@ nr = 653
 name = "blockpool_open"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2350]"   # stub @0x2350 (export JVgZfJt3ZqQ)
 class = "sony"
-status = "missing"
+# READ: the libkernel dmem initializer 0x16ff0 calls it with 0 at 0x17244 and keeps the fd at
+# 0x580b0; MemoryPoolExpand 0x19d80 (ioctl 0xc020a801), GetBlockStats 0x19e80 (0x4010a802) and
+# Reserve 0x19f30 (mmap prot 0x33, SHARED) use that fd. docs/research/t1-memory.md.
+status = "partial"  # flags other than 0 refused; per-process pool (ASSUMED)
+proto = "int orbis_blockpool_open(int flags);"
+test = "tests/orbis/images/mempool.c#653 blockpool_open(0) returns a descriptor"
 
 [[syscall]]
 nr = 654
 name = "blockpool_map"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2370]"   # stub @0x2370 (export 99XpfyBTg9c)
 class = "sony"
-status = "missing"
+# READ: sceKernelMemoryPoolCommit 0x19cf0 passes its arguments unchanged; order from the public
+# SDK signature (addr, len, type, prot, flags), ASSUMED. 64 KiB blocks ASSUMED.
+status = "partial"
+proto = "int orbis_blockpool_map(_In_ void *addr, size_t len, int type, int prot, int flags);"
+test = "tests/orbis/images/mempool.c#654 commit of 4 blocks with 0x33: CPU RW zero pages, statistics 12 available 4 allocated"
 
 [[syscall]]
 nr = 655
 name = "blockpool_unmap"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2390]"   # stub @0x2390 (export KZchfealTT4)
 class = "sony"
-status = "missing"
+# READ: sceKernelMemoryPoolDecommit 0x19d20 passes (addr, len, flags) unchanged (order ASSUMED).
+status = "partial"
+proto = "int orbis_blockpool_unmap(_In_ void *addr, size_t len, int flags);"
+test = "tests/orbis/images/mempool.c#655 decommit of 2 blocks: no CPU access there, the rest stays, statistics 14/2"
 
 [[syscall]]
 nr = 656
@@ -2820,6 +2838,8 @@ nr = 657
 name = "blockpool_batch"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x23d0]"   # stub @0x23d0 (export -pOg5A6Yr6g)
 class = "sony"
+# sceKernelMemoryPoolBatch 0x19cc0 passes its arguments unchanged; the entry layout has no
+# evidence in 11.00 system modules (none imports it). Follow-up: docs/research/t1-memory.md.
 status = "missing"
 
 [[syscall]]
@@ -2934,6 +2954,8 @@ nr = 673
 name = "blockpool_move"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x25d0]"   # stub @0x25d0 (no export)
 class = "sony"
+# sceKernelMemoryPoolMove 0x19d50 passes its arguments unchanged; arguments unknown.
+# Follow-up: docs/research/t1-memory.md.
 status = "missing"
 
 [[syscall]]

@@ -1032,6 +1032,13 @@ def guest_checks(r, manifest):
                 dmem_ok(o, "dipsw.c", "dipsw-rc") and rc_of(o).get("native-dipsw-eperm") == 0
                 and rc_of(o).get("dipsw-devfs-rc") == 0, o)
 
+    if r.group("mempool"):
+        # op-gf6.8: 653-655 memory pool, GPU bits of 74 and 379 mtypeprotect, inside the jail.
+        o = r.sh(f"{J} ./mempool; echo rc=$?")
+        r.image("tests/orbis/images/mempool.c", o)
+        r.check("Orbis memory pool, GPU protection bits and mtypeprotect raw ABI",
+                rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+
     if r.group("authinfo"):
         # op-gf6.5: authinfo by the executed vnode's path inside the caller's jail. The test
         # image has no /system/sys; the listed path is staged and removed here. A symlink resolves

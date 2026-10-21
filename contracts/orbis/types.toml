@@ -389,6 +389,44 @@ name = "size"
 offset = 24
 size = 8
 
+# R: libkernel 11.00 sceKernelMemoryPoolExpand writes {len, search start, search end,
+# log2(align) << 24} and reads the start back as the result; docs/research/t1-memory.md.
+[[struct]]
+name = "sce_bpool_expand_args"
+header = "compat/sce/sce_dmem.h"
+size = 32
+align = 8
+fact = "read:libkernel.sprx@11.00#0x19d80"
+
+[[struct.field]]
+name = "len"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "start"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "end"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "flags"
+offset = 24
+size = 4
+
+# R: sceKernelMemoryPoolGetBlockStats copies at most 16 bytes of the ioctl's output; the four
+# counters' order is ASSUMED (public SDK); docs/research/t1-memory.md.
+[[struct]]
+name = "sce_bpool_stats"
+header = "compat/sce/sce_dmem.h"
+size = 16
+align = 4
+fact = "read:libkernel.sprx@11.00#0x19e80"
+
 [[struct]]
 name = "sce_authinfo"            # get_authinfo (587), get_self_auth_info (607); docs/research/m3-authinfo.md
 header = "compat/sce/sce_authinfo.h"

@@ -834,7 +834,17 @@
 		    _In_opt_ const struct timespec *timeout
 		);
 	}
-364-390	AUE_NULL	UNIMPL	nosys
+364-378	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x13d0]
+379	AUE_NULL	STD {
+		int orbis_mtypeprotect(
+		    _In_ void *addr,
+		    size_t len,
+		    int type,
+		    int prot
+		);
+	}
+380-390	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.DPd5RrM+-+A
 391	AUE_LCHFLAGS	NOPROTO {
 		int lchflags(
@@ -1511,7 +1521,32 @@
 		    _Out_ void **out
 		);
 	}
-650-658	AUE_NULL	UNIMPL	nosys
+650-652	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2350]
+653	AUE_NULL	STD {
+		int orbis_blockpool_open(
+		    int flags
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2370]
+654	AUE_NULL	STD {
+		int orbis_blockpool_map(
+		    _In_ void *addr,
+		    size_t len,
+		    int type,
+		    int prot,
+		    int flags
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2390]
+655	AUE_NULL	STD {
+		int orbis_blockpool_unmap(
+		    _In_ void *addr,
+		    size_t len,
+		    int flags
+		);
+	}
+656-658	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2410]
 659	AUE_NULL	STD {
 		int dynlib_get_list2(

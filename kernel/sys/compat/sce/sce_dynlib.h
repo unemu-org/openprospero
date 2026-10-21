@@ -213,8 +213,10 @@ struct sce_mmap_attr {
 	TAILQ_ENTRY(sce_mmap_attr) link;
 	uintptr_t start, end;
 	enum { SCE_MMAP_OTHER, SCE_MMAP_DIRECT, SCE_MMAP_FLEXIBLE,
-	    SCE_MMAP_RESERVATION } kind;
-	int gpu_prot;
+	    SCE_MMAP_RESERVATION, SCE_MMAP_POOL } kind;
+	int gpu_prot;                /* Sony 0x10 GPU read, 0x20 GPU write */
+	int mtype;                   /* 379/654 memory type, SCE_MTYPE_NONE */
+	bool committed;              /* SCE_MMAP_POOL: blocks backed (654) */
 	bool system;                 /* op-gf6.7: excluded from game budget */
 	char name[32];               /* ASSUMED capacity incl. NUL; m3-mname.md */
 };
@@ -245,6 +247,8 @@ struct sce_proc {
 	uint64_t dmem_map_len, dmem_map_offset;
 	int dmem_map_flags;
 	bool dmem_map_direct;
+	bool dmem_map_pool;		/* 477 reached the blockpool's fo_mmap */
+	struct sce_bpool bpool;		/* 653 memory pool; sp->lock */
 	struct sce_evf_owner *evf; /* event flags, image lifetime */
 	struct sce_ipmi_owner *ipmi; /* independent image owner; detach before release */
 	struct sce_namedobj_table namedobjs; /* process-local; sp->lock */

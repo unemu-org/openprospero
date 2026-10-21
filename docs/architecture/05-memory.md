@@ -77,6 +77,21 @@ accounting laid over its objects, not a second memory subsystem.
   metadata is in the same ranges as op-gf6.14/.15. A native process is rejected on `open`, `ioctl` and
   `mmap`. The Orbis table adds 5 (`open`), 54 (`ioctl` through the adapter) and 586. Not included:
   flexible memory budget, 572 and fork (next steps of the project).
+- **GPU protection bits, 379 and the memory pool (op-gf6.8, `docs/research/t1-memory.md`,
+  `sce_vm.c`, `sce_blockpool.c`):** 74 `mprotect` accepts the Sony GPU bits 0x10/0x20. The CPU part
+  (bits 0-2) is applied exactly, so 0x10 alone leaves the CPU no access (libSceGnmDriver toggles a
+  64 KiB page between 0x10 and 0x13); the GPU part is recorded in the mapping metadata for the `MAP`
+  export, and a CPU-only call keeps it. 379 `mtypeprotect` sets the CPU protection and records the
+  memory type and GPU bits per range; pages are not moved between the per-type objects, so the host
+  cache mode stays that of the backing (provisional). 653 `blockpool_open` returns a descriptor (a
+  personality file object, no device node) to the process's pool: its ioctls expand the pool with
+  direct memory from the process's domain (that memory can then be neither mapped nor released through
+  `/dev/dmem`) and report block statistics; its `mmap` (through adapter 477) reserves a range backed by
+  one `OBJT_PHYS` object with no CPU access. 654 commits 64 KiB blocks of a reservation with a type and a
+  protection (bounded by the expanded total), 655 decommits them (no CPU access, pages invalidated, the
+  next commit reads zeros); 74 and 379 cannot give CPU access to an uncommitted block (`EACCES`,
+  provisional); `munmap` of a reservation returns its committed blocks. 657 (batch), 673
+  (move) and 628 (`mmap_dmem`, reached only from container 1) are not implemented.
 - **Memory types (garlic/onion, WB/WC) and the GPU-visible flag** are attributes of the mapping. The
   mesa-ps4 measurement uses protection `0x33` (CPU_RW | GPU_RW) and type WB_ONION. In the kernel these
   are `pmap` attributes (cache mode) plus a "GPU-visible" bit in the personality data, exported to the
@@ -98,6 +113,7 @@ accounting laid over its objects, not a second memory subsystem.
 |---|---|
 | `sce_dmem.c`: pool, allocations, direct memory mappings | `sys/compat/sce` |
 | `sce_vm.c`: 16 KiB, flexible budget, memory types, JIT | `sys/compat/sce` |
+| `sce_blockpool.c`: memory pool 653-655 | `sys/compat/sce` |
 | Export of GPU mappings | `sys/compat/orbis/gc` (chapter 09) |
 
 ## Interfaces

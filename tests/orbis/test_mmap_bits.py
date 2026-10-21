@@ -87,11 +87,16 @@ static int copyinstr(const char *src, char *dst, size_t cap, size_t *done) {
 """
 AFTER_ATTR = r"""
 struct thread;
+#define SCE_MTYPE_NONE (-1)
+#define SCE_DMEM_TYPES 11
+struct sce_bpool { uint64_t total, committed; };
 struct sce_proc { struct sx lock; TAILQ_HEAD(, sce_mmap_attr) mmap_attrs;
  struct thread *dmem_mapper;
  uint64_t dmem_map_len, dmem_map_offset;
- int dmem_map_flags; bool dmem_map_direct;
+ int dmem_map_flags; bool dmem_map_direct, dmem_map_pool;
+ struct sce_bpool bpool;
 };
+void sce_mmap_metadata_cover(struct sce_proc *, uintptr_t, uintptr_t);
 typedef struct vm_object *vm_object_t;
 #define MAP_ENTRY_IS_SUB_MAP 1
 struct vm_map_entry { uintptr_t start, end; struct vm_map_entry *next;
@@ -107,6 +112,7 @@ struct orbis_mmap_args { void *addr; size_t len; int prot, flags, fd; off_t pos;
 struct orbis_munmap_args { void *addr; size_t len; };
 struct orbis_mprotect_args { void *addr; size_t len; int prot; };
 struct orbis_mname_args { void *addr; size_t len; const char *name; };
+struct orbis_mtypeprotect_args { void *addr; size_t len; int type, prot; };
 struct mmap_req { uintptr_t mr_hint; size_t mr_len; int mr_prot, mr_flags, mr_fd; off_t mr_pos; };
 static struct sce_proc state;
 static struct vmspace space;
@@ -206,7 +212,7 @@ void reset(void) {
  while((a=TAILQ_FIRST(&state.mmap_attrs)) != NULL) {
   TAILQ_REMOVE(&state.mmap_attrs,a,link); free(a,M_SCE_DYNLIB);
  }
- TAILQ_INIT(&state.mmap_attrs); state.lock.locked=0;
+ TAILQ_INIT(&state.mmap_attrs); state.lock.locked=0; state.bpool.committed=0;
  vm_map_entry_t e=space.vm_map.header.next;
  while(e && e!=&space.vm_map.header) {
   vm_map_entry_t next=e->next; free(e,0); e=next;
@@ -249,6 +255,30 @@ int attr_count(void) {
  TAILQ_FOREACH(a,&state.mmap_attrs,link) n++;
  return n;
 }
+int protect_probe(uintptr_t addr, size_t len, int prot, int error) {
+ struct orbis_mprotect_args a={(void *)addr,len,prot};
+ calls=0; result=error; return sys_orbis_mprotect(&td,&a);
+}
+int mtype_probe(uintptr_t addr, size_t len, int type, int prot, int error) {
+ struct orbis_mtypeprotect_args a={(void *)addr,len,type,prot};
+ calls=0; result=error; return sys_orbis_mtypeprotect(&td,&a);
+}
+int mtype_of(uintptr_t addr) {
+ struct sce_mmap_attr *a;
+ TAILQ_FOREACH(a,&state.mmap_attrs,link)
+  if(a->start<=addr && addr<a->end) return a->mtype;
+ return -2;
+}
+/* A committed pool record over [addr, addr+len), as 654 leaves it. */
+void pool_record(uintptr_t addr, size_t len, int committed) {
+ struct sce_mmap_attr *a=calloc(1,sizeof(*a));
+ a->start=addr; a->end=addr+len; a->kind=SCE_MMAP_POOL; a->committed=committed;
+ a->mtype=SCE_MTYPE_NONE;
+ TAILQ_INSERT_TAIL(&state.mmap_attrs,a,link);
+ vm_insert(addr,addr+len);
+ if(committed) state.bpool.committed+=len;
+}
+uint64_t pool_committed(void) { return state.bpool.committed; }
 int name_probe(uintptr_t addr, size_t len, const char *name) {
  struct orbis_mname_args a={(void *)addr,len,name};
  td.td_retval[0]=99; return sys_orbis_mname(&td,&a);
@@ -304,6 +334,11 @@ class MmapAdapter(unittest.TestCase):
         cls.lib.name_probe.argtypes = [C.c_ulong, C.c_ulong, C.c_void_p]
         cls.lib.stored_name.argtypes = [C.c_ulong]
         cls.lib.stored_name.restype = C.c_char_p
+        cls.lib.protect_probe.argtypes = [C.c_ulong, C.c_ulong, C.c_int, C.c_int]
+        cls.lib.mtype_probe.argtypes = [C.c_ulong, C.c_ulong, C.c_int, C.c_int, C.c_int]
+        cls.lib.mtype_of.argtypes = [C.c_ulong]
+        cls.lib.pool_record.argtypes = [C.c_ulong, C.c_ulong, C.c_int]
+        cls.lib.pool_committed.restype = C.c_ulong
 
     def setUp(self):
         self.lib.reset()
@@ -476,6 +511,75 @@ class MmapAdapter(unittest.TestCase):
                 self.assertEqual(self.lib.attrs(0x880000000), prot & 0x30)
         self.assertEqual(self.mmap(prot=3), 0)
         self.assertEqual(self.lib.attr_count(), 0)
+
+    def test_mprotect_gpu_bits_apply_cpu_part_and_record_gpu(self):
+        base = 0x880000000
+        self.assertEqual(self.mmap(0x1000, prot=3, length=0x10000), 0)
+        # libSceGnmDriver 0x350: 0x10 alone leaves the CPU no access.
+        self.assertEqual(self.lib.protect_probe(base, 0x4000, 0x10, 0), 0)
+        self.assertEqual((self.req.hint, self.req.length, self.req.prot), (base, 0x4000, 0))
+        self.assertEqual(self.lib.attrs(base), 0x10)
+        self.assertEqual(self.lib.attrs(base + 0x4000), 0)
+        self.assertEqual(self.lib.protect_probe(base + 1, 0x4000, 0x33, 0), 0)
+        self.assertEqual((self.req.hint, self.req.length, self.req.prot), (base, 0x8000, 3))
+        self.assertEqual((self.lib.attrs(base), self.lib.attrs(base + 0x4000)), (0x30, 0x30))
+        # CPU-only keeps recorded GPU bits; a failed call records nothing.
+        self.assertEqual(self.lib.protect_probe(base, 0x4000, 1, 0), 0)
+        self.assertEqual(self.lib.attrs(base), 0x30)
+        self.assertEqual(self.lib.protect_probe(base + 0x8000, 0x4000, 0x20, errno.EACCES),
+                         errno.EACCES)
+        self.assertEqual(self.lib.attrs(base + 0x8000), 0)
+        self.assertTrue(self.lib.ordered())
+
+    def test_mprotect_gpu_bits_do_not_record_holes(self):
+        base = 0x880000000
+        self.assertEqual(self.mmap(0x1000, prot=3, length=0x4000), 0)
+        self.assertEqual(self.lib.protect_probe(base, 0xc000, 0x13, 0), 0)
+        self.assertEqual(self.lib.attrs(base), 0x10)
+        self.assertEqual(self.lib.attr_count(), 1)
+
+    def test_mtypeprotect_validates_and_records_type_and_gpu(self):
+        base = 0x880000000
+        self.assertEqual(self.mmap(0x1000, prot=0x33, length=0x8000), 0)
+        for t, prot in ((11, 3), (-1, 3), (0, 0x43), (0, 0x80)):
+            with self.subTest(type=t, prot=hex(prot)):
+                self.assertEqual(self.lib.mtype_probe(base, 0x4000, t, prot, 0), errno.EINVAL)
+                self.assertEqual(self.lib.count_calls(), 0)
+        self.assertEqual(self.lib.mtype_probe(base, 0x4000, 3, 0x3, 0), 0)
+        self.assertEqual(self.req.prot, 3)
+        # 379 sets the GPU bits it is given, including none.
+        self.assertEqual((self.lib.attrs(base), self.lib.mtype_of(base)), (0, 3))
+        self.assertEqual((self.lib.attrs(base + 0x4000), self.lib.mtype_of(base + 0x4000)),
+                         (0x30, -1))
+        self.assertEqual(self.lib.mtype_probe(base, 0x4000, 10, 0x31, errno.ENOMEM), errno.ENOMEM)
+        self.assertEqual(self.lib.mtype_of(base), 3)
+
+    def test_protect_refuses_uncommitted_pool_blocks(self):
+        base = 0x880000000
+        self.lib.pool_record(base, 0x10000, 1)
+        self.lib.pool_record(base + 0x10000, 0x10000, 0)
+        for probe in (lambda a, n: self.lib.protect_probe(a, n, 3, 0),
+                      lambda a, n: self.lib.mtype_probe(a, n, 0, 0x33, 0)):
+            for addr, length in ((base + 0x10000, 0x4000), (base, 0x14000), (base + 0x1c000, 1)):
+                with self.subTest(addr=hex(addr), length=hex(length)):
+                    self.assertEqual(probe(addr, length), errno.EACCES)
+                    self.assertEqual(self.lib.count_calls(), 0)
+        self.assertEqual(self.lib.mtype_of(base + 0x10000), -1)
+        self.assertEqual(self.lib.protect_probe(base, 0x10000, 0x13, 0), 0)
+        self.assertEqual(self.lib.attrs(base), 0x10)
+        self.assertEqual(self.lib.pool_committed(), 0x10000)
+
+    def test_unmap_returns_committed_pool_blocks(self):
+        base = 0x880000000
+        self.lib.pool_record(base, 0x20000, 1)
+        self.lib.pool_record(base + 0x20000, 0x20000, 0)
+        self.assertEqual(self.lib.pool_committed(), 0x20000)
+        self.assertEqual(self.lib.unmap_probe(base + 0x10000, 0x20000, 0), 0)
+        self.assertEqual(self.lib.pool_committed(), 0x10000)
+        self.assertEqual(self.lib.unmap_probe(base, 0x40000, errno.EINVAL), errno.EINVAL)
+        self.assertEqual(self.lib.pool_committed(), 0x10000)
+        self.assertEqual(self.lib.unmap_probe(base, 0x40000, 0), 0)
+        self.assertEqual((self.lib.pool_committed(), self.lib.attr_count()), (0, 0))
 
     def test_metadata_split_trim_replace_and_failures(self):
         base = 0x880000000

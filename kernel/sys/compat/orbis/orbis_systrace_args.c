@@ -834,6 +834,16 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 6;
 		break;
 	}
+	/* orbis_mtypeprotect */
+	case 379: {
+		struct orbis_mtypeprotect_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* void * */
+		uarg[a++] = p->len; /* size_t */
+		iarg[a++] = p->type; /* int */
+		iarg[a++] = p->prot; /* int */
+		*n_args = 4;
+		break;
+	}
 	/* lchflags */
 	case 391: {
 		struct lchflags_args *p = params;
@@ -1511,6 +1521,33 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		iarg[a++] = p->handle; /* int */
 		iarg[a++] = p->index; /* int */
 		uarg[a++] = (intptr_t)p->out; /* void ** */
+		*n_args = 3;
+		break;
+	}
+	/* orbis_blockpool_open */
+	case 653: {
+		struct orbis_blockpool_open_args *p = params;
+		iarg[a++] = p->flags; /* int */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_blockpool_map */
+	case 654: {
+		struct orbis_blockpool_map_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* void * */
+		uarg[a++] = p->len; /* size_t */
+		iarg[a++] = p->type; /* int */
+		iarg[a++] = p->prot; /* int */
+		iarg[a++] = p->flags; /* int */
+		*n_args = 5;
+		break;
+	}
+	/* orbis_blockpool_unmap */
+	case 655: {
+		struct orbis_blockpool_unmap_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* void * */
+		uarg[a++] = p->len; /* size_t */
+		iarg[a++] = p->flags; /* int */
 		*n_args = 3;
 		break;
 	}
@@ -2866,6 +2903,25 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_mtypeprotect */
+	case 379:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* lchflags */
 	case 391:
 		switch (ndx) {
@@ -4034,6 +4090,54 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_blockpool_open */
+	case 653:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_blockpool_map */
+	case 654:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "int";
+			break;
+		case 4:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_blockpool_unmap */
+	case 655:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* dynlib_get_list2 */
 	case 659:
 		switch (ndx) {
@@ -4538,6 +4642,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_mtypeprotect */
+	case 379:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* lchflags */
 	case 391:
 		if (ndx == 0 || ndx == 1)
@@ -4921,6 +5030,21 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* dynlib_get_obj_member */
 	case 649:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_blockpool_open */
+	case 653:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_blockpool_map */
+	case 654:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_blockpool_unmap */
+	case 655:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

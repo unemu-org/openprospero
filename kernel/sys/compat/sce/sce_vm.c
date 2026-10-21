@@ -155,6 +155,10 @@ sce_mmap_metadata_remove(struct sce_proc *sp, uintptr_t start, uintptr_t end)
 	TAILQ_FOREACH_SAFE(r, &sp->mmap_attrs, link, n) {
 		if (r->end <= start || r->start >= end)
 			continue;
+		/* Blocks of a vanished pool mapping go back to the pool. */
+		if (r->kind == SCE_MMAP_POOL && r->committed)
+			sp->bpool.committed -= MIN(r->end, end) -
+			    MAX(r->start, start);
 		if (r->start < start && r->end > end) {
 			n = malloc(sizeof(*n), M_SCE_DYNLIB, M_WAITOK);
 			*n = *r;
@@ -203,6 +207,44 @@ sce_mmap_metadata_reconcile(struct sce_proc *sp, vm_map_t map,
 		vm_map_unlock_read(map);
 		if (hole_start < hole_end)
 			sce_mmap_metadata_remove(sp, hole_start, hole_end);
+	}
+}
+
+/*
+ * Make records cover [start, end) exactly: split at both ends and fill holes
+ * with default records (no GPU bits, no type, no name). The caller holds
+ * sp->lock and edits the records in the range afterwards.
+ */
+void
+sce_mmap_metadata_cover(struct sce_proc *sp, uintptr_t start, uintptr_t end)
+{
+	struct sce_mmap_attr *r, *attr;
+	uintptr_t cursor = start;
+
+	sx_assert(&sp->lock, SA_XLOCKED);
+	sce_mmap_metadata_split(sp, start);
+	sce_mmap_metadata_split(sp, end);
+	TAILQ_FOREACH(r, &sp->mmap_attrs, link) {
+		if (r->end <= start)
+			continue;
+		if (r->start >= end)
+			break;
+		if (cursor < r->start) {
+			attr = malloc(sizeof(*attr), M_SCE_DYNLIB,
+			    M_WAITOK | M_ZERO);
+			attr->start = cursor;
+			attr->end = r->start;
+			attr->mtype = SCE_MTYPE_NONE;
+			TAILQ_INSERT_BEFORE(r, attr, link);
+		}
+		cursor = r->end;
+	}
+	if (cursor < end) {
+		attr = malloc(sizeof(*attr), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+		attr->start = cursor;
+		attr->end = end;
+		attr->mtype = SCE_MTYPE_NONE;
+		sce_mmap_metadata_insert(sp, attr);
 	}
 }
 
@@ -349,6 +391,7 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	    (uap->flags & SCE_MAP_SYSTEM) != 0 || uap->fd >= 0) {
 		attr = malloc(sizeof(*attr), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 		attr->gpu_prot = uap->prot & SCE_PROT_GPU;
+		attr->mtype = SCE_MTYPE_NONE;
 		attr->system = (uap->flags & SCE_MAP_SYSTEM) != 0;
 		attr->kind = (flags & MAP_GUARD) != 0 ? SCE_MMAP_RESERVATION :
 		    (flags & MAP_ANON) != 0 ? SCE_MMAP_FLEXIBLE : SCE_MMAP_OTHER;
@@ -359,13 +402,20 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	sp->dmem_map_offset = uap->pos;
 	sp->dmem_map_flags = flags;
 	sp->dmem_map_direct = false;
+	sp->dmem_map_pool = false;
 	error = kern_mmap(td, &mr);
 	sp->dmem_mapper = NULL;
 	if (error == 0) {
 		addr = td->td_retval[0];
 		sce_mmap_metadata_remove(sp, addr, addr + size);
-		if (attr != NULL && (sp->dmem_map_direct || attr->gpu_prot != 0 ||
-		    attr->system)) {
+		if (attr != NULL && sp->dmem_map_pool) {
+			/* A pool reservation starts with no committed block; the
+			 * GPU bits of 654 apply per block (sce_blockpool.c). */
+			attr->kind = SCE_MMAP_POOL;
+			attr->gpu_prot = 0;
+		}
+		if (attr != NULL && (sp->dmem_map_direct || sp->dmem_map_pool ||
+		    attr->gpu_prot != 0 || attr->system)) {
 			if (sp->dmem_map_direct)
 				attr->kind = SCE_MMAP_DIRECT;
 			attr->start = addr;
@@ -414,9 +464,9 @@ int
 sys_orbis_mname(struct thread *td, struct orbis_mname_args *uap)
 {
 	struct sce_proc *sp;
-	struct sce_mmap_attr *r, *n, *attr;
+	struct sce_mmap_attr *r;
 	vm_map_t map;
-	uintptr_t addr, end, cursor;
+	uintptr_t addr, end;
 	size_t size;
 	char name[sizeof(((struct sce_mmap_attr *)0)->name)] = { 0 };
 	int error;
@@ -444,36 +494,14 @@ sys_orbis_mname(struct thread *td, struct orbis_mname_args *uap)
 		return (error);
 	}
 	/* Adapter mmap/munmap share sp->lock: the validated map stays put.
-	 * Split first so a rename never changes neighbouring names/attributes.
-	 * Allocate only after releasing the VM read lock (M_WAITOK). */
-	sce_mmap_metadata_split(sp, addr);
-	sce_mmap_metadata_split(sp, end);
-	cursor = addr;
-	TAILQ_FOREACH_SAFE(r, &sp->mmap_attrs, link, n) {
+	 * Cover splits first so a rename never changes neighbouring records. */
+	sce_mmap_metadata_cover(sp, addr, end);
+	TAILQ_FOREACH(r, &sp->mmap_attrs, link) {
 		if (r->end <= addr)
 			continue;
-		if (cursor < r->start) {
-			attr = malloc(sizeof(*attr), M_SCE_DYNLIB,
-			    M_WAITOK | M_ZERO);
-			attr->start = cursor;
-			attr->end = MIN(r->start, end);
-			memcpy(attr->name, name, sizeof(name));
-			TAILQ_INSERT_BEFORE(r, attr, link);
-			cursor = attr->end;
-		}
 		if (r->start >= end)
 			break;
 		memcpy(r->name, name, sizeof(name));
-		cursor = r->end;
-		if (cursor == end)
-			break;
-	}
-	if (cursor < end) {
-		attr = malloc(sizeof(*attr), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
-		attr->start = cursor;
-		attr->end = end;
-		memcpy(attr->name, name, sizeof(name));
-		TAILQ_INSERT_TAIL(&sp->mmap_attrs, attr, link);
 	}
 	sx_xunlock(&sp->lock);
 	td->td_retval[0] = 0;
@@ -503,21 +531,109 @@ sys_orbis_munmap(struct thread *td, struct orbis_munmap_args *uap)
 	return (error);
 }
 
-/* 74 mprotect: FreeBSD's rules at 16 KiB (orbdata: mprotect, YQOfxL4QfeU). */
-int
-sys_orbis_mprotect(struct thread *td, struct orbis_mprotect_args *uap)
+/*
+ * Record Sony GPU protection on the live part of [addr, end). The caller
+ * holds sp->lock and has just changed the CPU protection successfully.
+ */
+static void
+sce_mmap_set_gpu(struct sce_proc *sp, vm_map_t map, uintptr_t addr,
+    uintptr_t end, int gpu_prot, int mtype)
+{
+	struct sce_mmap_attr *r;
+
+	sce_mmap_metadata_cover(sp, addr, end);
+	TAILQ_FOREACH(r, &sp->mmap_attrs, link) {
+		if (r->end <= addr)
+			continue;
+		if (r->start >= end)
+			break;
+		r->gpu_prot = gpu_prot;
+		if (mtype != SCE_MTYPE_NONE)
+			r->mtype = mtype;
+	}
+	/* No record for a hole the native protection clamped away. */
+	sce_mmap_metadata_reconcile(sp, map, addr, end);
+}
+
+/*
+ * 74 mprotect: FreeBSD's rules at 16 KiB (orbdata: mprotect, YQOfxL4QfeU),
+ * plus Sony's GPU bits 0x10 (read) and 0x20 (write). READ: libSceGnmDriver
+ * 11.00 maps a 64 KiB type-3 page with protection 0x13 (0x2c0) and toggles
+ * it with sceKernelMprotect 0x10 (0x350) and 0x13 (0x370). The GPU bits
+ * do not grant CPU access: the CPU part (bits 0-2) is applied exactly, so
+ * 0x10 leaves the CPU no access, as the separate PS4 bits say. With no GPU
+ * yet (T5) the GPU part is recorded for the MAP export; a CPU-only call
+ * keeps recorded GPU bits (m3-dmem-design.md). t1-memory.md.
+ *
+ * A memory-pool reservation gets CPU access only through 654 commit: 74
+ * and 379 over any block that is not committed fail EACCES (ASSUMED, the
+ * console's errno is a question in t1-memory.md). Otherwise a title could
+ * fault in phys-pager pages outside the pool's committed total.
+ */
+static bool
+sce_protect_pool_ok(struct sce_proc *sp, uintptr_t start, uintptr_t end)
+{
+	struct sce_mmap_attr *r;
+
+	TAILQ_FOREACH(r, &sp->mmap_attrs, link) {
+		if (r->end <= start)
+			continue;
+		if (r->start >= end)
+			break;
+		if (r->kind == SCE_MMAP_POOL && !r->committed)
+			return (false);
+	}
+	return (true);
+}
+
+static int
+sce_protect(struct thread *td, void *uaddr, size_t len, int prot, int mtype)
 {
 	struct sce_proc *sp;
 	uintptr_t addr;
 	size_t size;
 	int error;
 
-	error = sce_page_range((uintptr_t)uap->addr, uap->len, &addr, &size);
+	error = sce_page_range((uintptr_t)uaddr, len, &addr, &size);
 	if (error != 0)
 		return (error);
 	sp = sce_proc_get(td->td_proc);
 	sx_xlock(&sp->lock);
-	error = kern_mprotect(td, addr, size, uap->prot, 0);
+	if (!sce_protect_pool_ok(sp, addr, addr + size)) {
+		sx_xunlock(&sp->lock);
+		return (EACCES);
+	}
+	error = kern_mprotect(td, addr, size, prot & ~SCE_PROT_GPU, 0);
+	if (error == 0 && size != 0 &&
+	    ((prot & SCE_PROT_GPU) != 0 || mtype != SCE_MTYPE_NONE))
+		sce_mmap_set_gpu(sp, &td->td_proc->p_vmspace->vm_map, addr,
+		    addr + size, prot & SCE_PROT_GPU, mtype);
 	sx_xunlock(&sp->lock);
 	return (error);
+}
+
+int
+sys_orbis_mprotect(struct thread *td, struct orbis_mprotect_args *uap)
+{
+	return (sce_protect(td, uap->addr, uap->len, uap->prot,
+	    SCE_MTYPE_NONE));
+}
+
+/*
+ * 379 mtypeprotect(addr, len, type, prot): sceKernelMtypeprotect 0x18f70
+ * passes its four arguments unchanged (READ, orbsdk signature). Type and
+ * protection change together. ASSUMED until measured: any live range is
+ * accepted, the type is recorded per range (no page moves between the
+ * direct pool's per-type objects, so the host cache mode stays that of the
+ * backing, m3-dmem-design.md), and GPU bits are set as given (0 clears).
+ */
+int
+sys_orbis_mtypeprotect(struct thread *td, struct orbis_mtypeprotect_args *uap)
+{
+	if (uap->type < 0 || uap->type >= SCE_DMEM_TYPES)
+		return (EINVAL);
+	if ((uap->prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC |
+	    SCE_PROT_GPU)) != 0)
+		return (EINVAL);
+	return (sce_protect(td, uap->addr, uap->len, uap->prot, uap->type));
 }

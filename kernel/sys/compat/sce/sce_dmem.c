@@ -39,7 +39,7 @@ sce_dmem_offset(uint64_t token, uint64_t *offset)
 	return (0);
 }
 
-static uint64_t
+uint64_t
 sce_dmem_token(uint64_t offset)
 {
 	return (offset);
@@ -138,30 +138,29 @@ sce_dmem_gap(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
 	}
 }
 
-static int
-sce_dmem_allocate(struct thread *td, struct sce_dmem_pool *pool,
-    struct sce_dmem_alloc_args *arg, void *user_arg)
+/* Caller holds sp->lock. EINVAL for bad length/type/bounds, EAGAIN when no
+ * gap fits. The allocation is recorded at once; sce_dmem_uncarve undoes it. */
+int
+sce_dmem_carve(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
+    uint64_t align, uint64_t len, uint32_t type, bool pooled, uint64_t *out)
 {
 	struct sce_dmem_allocation *a, *r;
-	uint64_t start = arg->start, end = arg->end, align = arg->align;
 	uint64_t best, size;
 	int error;
 
-	/* Never echo user-supplied ABI padding in a successful result. */
-	arg->pad = 0;
-	if (arg->len == 0 || (arg->len & SCE_PAGE_MASK) != 0 ||
-	    arg->type >= SCE_DMEM_TYPES)
+	if (len == 0 || (len & SCE_PAGE_MASK) != 0 || type >= SCE_DMEM_TYPES)
 		return (EINVAL);
 	error = sce_dmem_bounds(pool, &start, &end, &align);
 	if (error != 0)
 		return (error);
-	sce_dmem_gap(pool, start, end, align, arg->len, &best, &size);
-	if (size < arg->len)
+	sce_dmem_gap(pool, start, end, align, len, &best, &size);
+	if (size < len)
 		return (EAGAIN);
 	a = malloc(sizeof(*a), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 	a->start = best;
-	a->end = best + arg->len; /* bounded by the gap, cannot wrap */
-	a->type = arg->type;
+	a->end = best + len; /* bounded by the gap, cannot wrap */
+	a->type = type;
+	a->pooled = pooled;
 	TAILQ_FOREACH(r, &pool->allocations, link) {
 		if (r->start > best) {
 			TAILQ_INSERT_BEFORE(r, a, link);
@@ -170,19 +169,50 @@ sce_dmem_allocate(struct thread *td, struct sce_dmem_pool *pool,
 	}
 	if (r == NULL)
 		TAILQ_INSERT_TAIL(&pool->allocations, a, link);
+	*out = best;
+	return (0);
+}
+
+/* Roll back the allocation sce_dmem_carve just made at start. */
+void
+sce_dmem_uncarve(struct sce_dmem_pool *pool, uint64_t start)
+{
+	struct sce_dmem_allocation *a;
+
+	TAILQ_FOREACH(a, &pool->allocations, link) {
+		if (a->start == start) {
+			TAILQ_REMOVE(&pool->allocations, a, link);
+			free(a, M_SCE_DYNLIB);
+			return;
+		}
+	}
+}
+
+static int
+sce_dmem_allocate(struct thread *td, struct sce_dmem_pool *pool,
+    struct sce_dmem_alloc_args *arg, void *user_arg)
+{
+	uint64_t best;
+	int error;
+
+	/* Never echo user-supplied ABI padding in a successful result. */
+	arg->pad = 0;
+	error = sce_dmem_carve(pool, arg->start, arg->end, arg->align, arg->len,
+	    arg->type, false, &best);
+	if (error != 0)
+		return (error);
 	arg->start = sce_dmem_token(best);
 	/* The caller holds sp->lock through delivery and rollback. No mapping or
 	 * release can observe the tentative allocation, even if copyout faults
 	 * after another thread changes the destination's protection. */
 	error = copyout(arg, user_arg, sizeof(*arg));
 	if (error != 0) {
-		TAILQ_REMOVE(&pool->allocations, a, link);
-		free(a, M_SCE_DYNLIB);
+		sce_dmem_uncarve(pool, best);
 		return (error);
 	}
-	if (a->type != 0 && a->type != 3 && a->type != 10)
+	if (arg->type != 0 && arg->type != 3 && arg->type != 10)
 		sce_unsupported(td, "dmem", "type %u uses assumed WB fallback",
-		    a->type);
+		    arg->type);
 	return (0);
 }
 
@@ -240,6 +270,11 @@ sce_dmem_release(struct thread *td, struct sce_proc *sp,
 	    arg->len > pool->capacity - start)
 		return (EINVAL);
 	end = start + arg->len;
+	/* Pool memory goes back only with the pool (ASSUMED, t1-memory.md). */
+	TAILQ_FOREACH(a, &pool->allocations, link) {
+		if (a->pooled && a->start < end && a->end > start)
+			return (EINVAL);
+	}
 	/* At most one middle split in a disjoint allocation list. */
 	split = malloc(sizeof(*split), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 	for (t = 0; t < SCE_DMEM_TYPES; t++) {
@@ -370,7 +405,8 @@ sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
 	TAILQ_FOREACH(a, &pool->allocations, link) {
 		if (a->end <= cursor)
 			continue;
-		if (a->start > cursor || (type != -1 && type != (int)a->type))
+		if (a->start > cursor || a->pooled ||
+		    (type != -1 && type != (int)a->type))
 			return (EINVAL);
 		type = a->type;
 		cursor = MIN(end, a->end);

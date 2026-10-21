@@ -193,6 +193,14 @@ int attr_kind(uintptr_t addr) {
 void fail_object(int pager, int attr) { fail_pager=pager; fail_attr=attr; }
 void drop_domain(void) { sce_dmem_destroy(&state); memset(state.dmem,0,sizeof(state.dmem)); sce_dmem_init(&state); }
 int registration(int fail) { fail_node=fail; return sce_dmem_load(); }
+/* The blockpool's expand (sce_blockpool.c) carves pooled direct memory under sp->lock. */
+long pool_carve(uint64_t len, uint64_t align) {
+ uint64_t out; int e;
+ sx_xlock(&state.lock);
+ e=sce_dmem_carve(&state.dmem[0],0,0x30000000,align,len,0,true,&out);
+ sx_xunlock(&state.lock);
+ return e ? -e : (long)out;
+}
 int node_count(void) { return nodes; }
 void unregister(void) { sce_dmem_unload(); }
 '''
@@ -203,7 +211,7 @@ def program():
     header = re.sub(r'^#include .*\n', '', header, flags=re.M)
     attr = (REPO/'kernel/sys/compat/sce/sce_dynlib.h').read_text().split('struct sce_mmap_attr {')[1]
     attr = 'struct sce_mmap_attr {' + attr.split('/* Per-process state')[0]
-    after = vm.AFTER_ATTR
+    after = vm.AFTER_ATTR.replace('struct sce_bpool { uint64_t total, committed; };\n', '')
     after = after.replace('struct sce_proc { struct sx lock;',
                           'struct sce_proc { struct sce_dmem_pool dmem[3]; struct sx lock;')
     after = after.replace('struct vmspace *p_vmspace;','struct vmspace *p_vmspace; void *p_sysent;')
@@ -283,6 +291,7 @@ class DirectMemory(unittest.TestCase):
         cls.lib.attr_kind.argtypes=[C.c_ulong]
         cls.lib.mapped.argtypes=[C.c_ulong]
         cls.lib.attrs.argtypes=[C.c_ulong]
+        cls.lib.pool_carve.argtypes=[C.c_uint64,C.c_uint64]; cls.lib.pool_carve.restype=C.c_long
 
     def setUp(self): self.lib.dreset()
     def tearDown(self): self.lib.dreset()
@@ -313,6 +322,22 @@ class DirectMemory(unittest.TestCase):
             self.assertEqual(command['command']>>29,{'out':2,'in':4,'inout':6}[command['direction']])
             contracts.parse_fact(command['fact'])
             self.assertRegex(header,rf"SCE_DMEM_{command['name'].upper()}\s+0x{command['command']:x}UL")
+
+    def test_blockpool_contract_commands_match_header(self):
+        sys.path.insert(0,str(REPO/'tools/contracts'))
+        import contracts
+        record=next(d for d in tomllib.loads((REPO/'contracts/orbis/devices.toml').read_text())['device']
+                    if d['name']=='blockpool')
+        contracts.check_test('blockpool',record['test'],str(REPO))
+        sizes={s['name']:s['size'] for s in
+               tomllib.loads((REPO/'contracts/orbis/types.toml').read_text())['struct']}
+        header=(REPO/'kernel/sys/compat/sce/sce_dmem.h').read_text()
+        for command in record['ioctl']:
+            self.assertEqual(command['size'],sizes[command['payload']])
+            self.assertEqual((command['command']>>16)&0x1fff,command['size'])
+            self.assertEqual(command['command']>>29,{'out':2,'in':4,'inout':6}[command['direction']])
+            contracts.parse_fact(command['fact'])
+            self.assertRegex(header,rf"SCE_BPOOL_{command['name'].upper()}\s+0x{command['command']:x}UL")
 
     def test_lp64_layout_and_zero_padding(self):
         self.assertEqual((C.sizeof(Allocate),C.alignment(Allocate)),(40,8))
@@ -507,6 +532,20 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.lib.live_objects(),1)
         self.assertEqual(self.lib.object_refs(10),3)
         self.assertEqual(self.lib.object_attr(10),0)
+
+    def test_pool_memory_is_neither_mappable_nor_releasable(self):
+        self.assertEqual(self.alloc(length=0x4000)[0],0)
+        self.assertEqual(self.lib.pool_carve(0x10000,0x10000),0x10000)
+        self.assertEqual(self.lib.pool_carve(0x4000,0x4000+1),-errno.EINVAL)
+        self.assertEqual(self.mmap(pos=0x10000,length=0x10000),errno.EINVAL)
+        self.assertEqual(self.mmap(pos=0,length=0x14000),errno.EINVAL)
+        self.assertEqual(self.release(0x10000,0x4000),errno.EINVAL)
+        self.assertEqual(self.release(0,0x14000),errno.EINVAL)
+        self.assertEqual(self.lib.allocation_count(),2)
+        err,av=self.available(start=0x10000)
+        self.assertEqual((err,av.start),(0,0x20000))
+        self.assertEqual(self.release(0,0x4000),0)
+        self.assertEqual(self.lib.allocation_count(),1)
 
     def test_native_entry_rejection_with_inherited_fd(self):
         self.alloc(); self.mmap()
