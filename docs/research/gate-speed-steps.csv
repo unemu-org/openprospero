@@ -1,0 +1,383 @@
+step,group,command,before_s,after_s,before_typing_s,after_typing_s,after_dmesg_s,before_bytes,after_bytes
+0,setup,echo console=$(sysctl -n kern.console); fstat /dev/cuau1 /dev/ttyu1,2.0506,0.1167,1.9954,0.0616,,166,5
+1,setup,cd /root/orbis; kldstat -n orbis > /dev/null; echo boot-orbis-rc=$?,2.0037,0.0601,2.0036,0.0599,,166,5
+2,setup,kldload -n orbis systrace_orbis sdt; echo load-rc=$?; kldstat -n orbis > /dev/null; echo orbis-rc=$?; kldstat -n systrace_orbis > /dev/null; echo systrace-rc=$?; kldstat -n sdt > /dev/null; echo sdt-rc=$?,3.8713,0.2237,3.6596,0.0605,,303,5
+3,setup,jls -j sony -n path persist securelevel children.max enforce_statfs vnet allow.set_hostname allow.reserved_ports allow.raw_sockets allow.routing allow.mount allow.mlock allow.socket_af sysvmsg sysvsem sysvshm; echo jls-rc=$?,3.9105,0.0628,3.9104,0.0626,,323,5
+4,setup,"dtrace -q -o /tmp/dt.out -n 'BEGIN { printf(""DTRACE-READY\n""); }' -n 'syscall:orbis::entry /execname == ""syscalls""/ { printf(""DT entry %s %x %x %x\n"", probefunc, arg0, arg1, arg2); }' -n 'syscall:orbis::return /execname == ""syscalls""/ { printf(""DT return %s = %d errno %d\n"", probefunc, (int)arg0, errno); }' -n 'orbis:::nosys { printf(""DT nosys %d %s\n"", (int)arg0, execname); }' -n 'sce:::mdbg-out-text { printf(""DT mdbg %s %s\n"", execname, stringof(arg1)); }' -n 'syscall:orbis:dynlib_*:return /execname == ""dynlib_test""/ { printf(""DT dynlib %s = %d errno %d\n"", probefunc, (int)arg0, errno); }' -n 'syscall:orbis:dynlib_process_needed_and_relocate:entry /execname == ""dynlib_test""/ { printf(""DT dynlib entry 599\n""); }' -n 'syscall:orbis:dynlib_process_needed_and_relocate:return /execname == ""fail-partial-reloc""/ { printf(""DT partial 599 = %d errno %d\n"", (int)arg0, errno); }' -n 'syscall:orbis:orbis_kevent:return /execname == ""events""/ { printf(""DT return %s = %d errno %d\n"", probefunc, (int)arg0, errno); }' -n 'syscall:orbis::entry /execname == ""parallel_orbis""/ { printf(""DT par orbis %d %s\n"", pid, probefunc); }' -n 'syscall:freebsd::entry /execname == ""parallel_native""/ { printf(""DT par native %d %s\n"", pid, probefunc); }' 2>/tmp/dt.err & i=0; until grep -q DTRACE-READY /tmp/dt.out 2>/dev/null || [ $i -ge 120 ]; do sleep 1; i=$((i+1)); done; echo dtrace-waited=$i",18.8959,1.1179,17.8746,0.0586,,1482,5
+5,syscalls,"jexec -d ""$PWD"" sony ./syscalls; echo rc=$?",1.7748,0.1235,1.7157,0.0586,,142,5
+6,self,"mv -f /system/common/lib/libkernel.sprx /tmp/m2-libkernel.sprx; echo hide-libkernel-rc=$?; jexec -d ""$PWD"" sony ./syscalls > /tmp/self-elf.out; echo self-elf-rc=$?; jexec -d ""$PWD"" sony ./syscalls.self > /tmp/self-wrapped.out; echo self-wrapped-rc=$?; cmp -s /tmp/self-elf.out /tmp/self-wrapped.out; echo self-cmp-rc=$?; mv -f /tmp/m2-libkernel.sprx /system/common/lib/libkernel.sprx; echo restore-libkernel-rc=$?",6.2265,0.145,6.1898,0.0592,,512,5
+7,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/compressed; echo refusal-rc=$?",10.5546,1.4942,9.0687,0.0586,0.0527,749,5
+8,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/count-overflow; echo refusal-rc=$?",10.5507,1.4865,9.114,0.058,0.0,753,5
+9,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/count-zero; echo refusal-rc=$?",10.5239,1.5482,9.0341,0.0609,0.0549,749,5
+10,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/dynamic-outside-dynlibdata; echo refusal-rc=$?",10.7998,1.5556,9.3144,0.068,0.0522,775,6
+11,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/elf-magic; echo refusal-rc=$?",10.6371,1.5555,9.1421,0.0722,0.1029,758,6
+12,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/empty-text-first; echo refusal-rc=$?",10.6142,1.5367,9.1783,0.069,0.0922,765,6
+13,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/encrypted; echo refusal-rc=$?",10.6344,1.5512,9.1417,0.0711,0.0533,758,6
+14,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/filesz-above-memsz; echo refusal-rc=$?",10.7324,1.5552,9.2496,0.0655,0.1086,767,6
+15,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/header-size; echo refusal-rc=$?",10.661,1.5654,9.1775,0.0691,0.1135,760,6
+16,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/invalid-entry; echo refusal-rc=$?",10.6456,1.556,9.1568,0.0744,0.0526,762,6
+17,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/logical-overlap; echo refusal-rc=$?",10.6639,1.599,9.2131,0.0661,0.0538,764,6
+18,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/magic; echo refusal-rc=$?",10.5953,1.5481,9.1109,0.0683,0.1006,754,6
+19,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/metadata-link; echo refusal-rc=$?",10.6715,1.5392,9.1842,0.0691,0.084,762,6
+20,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/offset-wrap; echo refusal-rc=$?",10.6488,1.5615,9.1815,0.0705,0.1102,760,6
+21,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/overlap; echo refusal-rc=$?",10.5917,1.5539,9.0963,0.0692,0.1026,756,6
+22,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/past-eof; echo refusal-rc=$?",10.6201,1.5549,9.1272,0.0724,0.1067,757,6
+23,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/phnum-overflow; echo refusal-rc=$?",10.6402,1.5539,9.1443,0.0685,0.055,763,6
+24,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/physical-misalignment; echo refusal-rc=$?",10.8304,1.5404,9.3129,0.0733,0.0878,770,6
+25,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/provider-duplicate; echo refusal-rc=$?",10.76,1.5648,9.275,0.069,0.1058,767,6
+26,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/provider-missing; echo refusal-rc=$?",10.6793,1.5536,9.2005,0.0726,0.0548,765,6
+27,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/provider-out-of-range; echo refusal-rc=$?",10.7557,1.5535,9.2099,0.0711,0.1074,770,6
+28,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/reserved; echo refusal-rc=$?",10.5047,1.5559,9.0229,0.069,0.1073,757,6
+29,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/retail-profile; echo refusal-rc=$?",10.6306,1.5988,9.1101,0.0706,0.111,763,6
+30,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/segment-size; echo refusal-rc=$?",10.6031,1.5547,9.1249,0.0737,0.1015,761,6
+31,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/size; echo refusal-rc=$?",10.5616,1.592,9.0242,0.0702,0.1093,753,6
+32,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/truncated-header; echo refusal-rc=$?",10.6787,1.5574,9.1869,0.073,0.1102,765,6
+33,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/truncated-payload; echo refusal-rc=$?",10.7407,1.5885,9.1964,0.0672,0.1453,766,6
+34,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/truncated-table; echo refusal-rc=$?",10.8464,1.5577,9.1657,0.0684,0.1082,764,6
+35,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/uncovered-phdr; echo refusal-rc=$?",10.6681,1.5927,9.1025,0.0711,0.1414,763,6
+36,self,"sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native self-bad/virtual-overlap; echo refusal-rc=$?",10.6522,1.5519,9.1087,0.0705,0.0522,764,6
+37,experiments,"jexec -d ""$PWD"" sony ./exp-loader-hello601; echo rc=$?",8.7711,0.1838,8.6063,0.0735,0.055,724,6
+38,experiments,"jexec -d ""$PWD"" sony ./exp-loader-hello; echo rc=$?",8.7401,0.1806,8.5798,0.0741,0.1063,721,6
+39,memory,"jexec -d ""$PWD"" sony ./pages; echo rc=$?",1.7197,0.0697,1.6676,0.0696,,141,6
+40,memory,"jexec -d ""$PWD"" sony proccontrol -m aslr -s disable ./mmap_bits; echo mmap-rc=$?; ./mmap_bits_native; echo native-mmap-rc=$?",2.7518,0.126,2.701,0.0748,,225,6
+41,dmem,"vmstat -m | awk '$1==""sce_dynlib"" {print ""leak="" $2}'",2.3072,0.4644,1.8209,0.0725,,154,6
+42,dmem,"jexec -d ""$PWD"" sony ./dmem; echo dmem-rc=$?",1.7835,0.1222,1.7294,0.0675,,145,6
+43,dmem,"jexec -d ""$PWD"" sony ./dmem; echo dmem-rc=$?",1.8008,0.1225,1.7402,0.0713,,145,6
+44,dmem,"jexec -d ""$PWD"" sony ./dmem; echo dmem-rc=$?",1.8867,0.1262,1.7377,0.0708,,145,6
+45,dmem,"jexec -d ""$PWD"" sony ./dmem; echo dmem-rc=$?",1.7819,0.0909,1.7305,0.0722,,145,6
+46,dmem,timeout 60 ./dmem_native; echo native-dmem-rc=$?,1.8382,0.1251,1.7828,0.0715,,149,6
+47,dmem,"jexec -d ""$PWD"" sony timeout 60 ./dmem_driver; echo isolation-rc=$?",2.0693,0.1261,2.0177,0.0709,,168,6
+48,dmem,"vmstat -m | awk '$1==""sce_dynlib"" {print ""leak="" $2}'",2.2846,0.4887,1.8548,0.0649,,154,6
+49,ipmi,"jexec -d ""$PWD"" sony timeout -k 2 20 sh -c '
+(
+set -u
+p=/tmp/op-ipmi-$$
+s= c=
+cleanup() {
+    [ -z ""$s"" ] || { kill -KILL ""$s"" 2>/dev/null || :; wait ""$s"" 2>/dev/null || :; }
+    [ -z ""$c"" ] || { kill -KILL ""$c"" 2>/dev/null || :; wait ""$c"" 2>/dev/null || :; }
+    rm -f ""$p.s"" ""$p.c"" ""$p.go"" ""$p.client""
+}
+trap cleanup EXIT HUP INT TERM
+waitline() {
+    i=0
+    until grep -q ""$1"" ""$2"" 2>/dev/null; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-wait; exit 1; }
+        sleep .05
+    done
+}
+waitblocked() {
+    i=0
+    until ps -o wchan= -p ""$1"" | grep -q '""'""'^ *ipmi *$'""'""'; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-block; exit 1; }
+        sleep .05
+    done
+}
+
+./ipmi_server normal </dev/null >""$p.s"" 2>&1 & s=$!
+waitline IPMI-READY ""$p.s""
+./ipmi_client normal </dev/null >""$p.c"" 2>&1 & c=$!
+[ -z ""$c"" ] || { wait ""$c""; echo client-rc=$?; c=; }
+wait ""$s""; echo server-rc=$?; s=
+cat ""$p.s"" ""$p.c""
+)'",12.5176,0.1244,12.4091,0.0725,,1036,6
+50,ipmi,"jexec -d ""$PWD"" sony timeout -k 2 20 sh -c '
+(
+set -u
+p=/tmp/op-ipmi-$$
+s= c=
+cleanup() {
+    [ -z ""$s"" ] || { kill -KILL ""$s"" 2>/dev/null || :; wait ""$s"" 2>/dev/null || :; }
+    [ -z ""$c"" ] || { kill -KILL ""$c"" 2>/dev/null || :; wait ""$c"" 2>/dev/null || :; }
+    rm -f ""$p.s"" ""$p.c"" ""$p.go"" ""$p.client""
+}
+trap cleanup EXIT HUP INT TERM
+waitline() {
+    i=0
+    until grep -q ""$1"" ""$2"" 2>/dev/null; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-wait; exit 1; }
+        sleep .05
+    done
+}
+waitblocked() {
+    i=0
+    until ps -o wchan= -p ""$1"" | grep -q '""'""'^ *ipmi *$'""'""'; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-block; exit 1; }
+        sleep .05
+    done
+}
+
+./ipmi_server reject </dev/null >""$p.s"" 2>&1 & s=$!
+waitline IPMI-READY ""$p.s""
+./ipmi_client reject </dev/null >""$p.c"" 2>&1 & c=$!
+[ -z ""$c"" ] || { wait ""$c""; echo client-rc=$?; c=; }
+wait ""$s""; echo server-rc=$?; s=
+cat ""$p.s"" ""$p.c""
+)'",12.4931,0.1219,12.4391,0.0716,,1036,6
+51,ipmi,"jexec -d ""$PWD"" sony timeout -k 2 20 sh -c '
+(
+set -u
+p=/tmp/op-ipmi-$$
+s= c=
+cleanup() {
+    [ -z ""$s"" ] || { kill -KILL ""$s"" 2>/dev/null || :; wait ""$s"" 2>/dev/null || :; }
+    [ -z ""$c"" ] || { kill -KILL ""$c"" 2>/dev/null || :; wait ""$c"" 2>/dev/null || :; }
+    rm -f ""$p.s"" ""$p.c"" ""$p.go"" ""$p.client""
+}
+trap cleanup EXIT HUP INT TERM
+waitline() {
+    i=0
+    until grep -q ""$1"" ""$2"" 2>/dev/null; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-wait; exit 1; }
+        sleep .05
+    done
+}
+waitblocked() {
+    i=0
+    until ps -o wchan= -p ""$1"" | grep -q '""'""'^ *ipmi *$'""'""'; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-block; exit 1; }
+        sleep .05
+    done
+}
+
+mkfifo ""$p.client""; exec 4<>""$p.client""
+./ipmi_server terminate </dev/null >""$p.s"" 2>&1 & s=$!
+waitline IPMI-READY ""$p.s""
+./ipmi_client terminate <&4 4<&- >""$p.c"" 2>&1 & c=$!
+waitline IPMI-A0 ""$p.s""
+printf G >&4
+[ -z ""$c"" ] || { wait ""$c""; echo client-rc=$?; c=; }
+wait ""$s""; echo server-rc=$?; s=
+cat ""$p.s"" ""$p.c""
+)'",13.3741,0.1733,13.3191,0.0665,,1117,6
+52,ipmi,"jexec -d ""$PWD"" sony timeout -k 2 20 sh -c '
+(
+set -u
+p=/tmp/op-ipmi-$$
+s= c=
+cleanup() {
+    [ -z ""$s"" ] || { kill -KILL ""$s"" 2>/dev/null || :; wait ""$s"" 2>/dev/null || :; }
+    [ -z ""$c"" ] || { kill -KILL ""$c"" 2>/dev/null || :; wait ""$c"" 2>/dev/null || :; }
+    rm -f ""$p.s"" ""$p.c"" ""$p.go"" ""$p.client""
+}
+trap cleanup EXIT HUP INT TERM
+waitline() {
+    i=0
+    until grep -q ""$1"" ""$2"" 2>/dev/null; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-wait; exit 1; }
+        sleep .05
+    done
+}
+waitblocked() {
+    i=0
+    until ps -o wchan= -p ""$1"" | grep -q '""'""'^ *ipmi *$'""'""'; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-block; exit 1; }
+        sleep .05
+    done
+}
+
+mkfifo ""$p.go""; exec 3<>""$p.go""
+./ipmi_server serverdeath <&3 3<&- >""$p.s"" 2>&1 & s=$!
+waitline IPMI-READY ""$p.s""
+./ipmi_client serverdeath </dev/null >""$p.c"" 2>&1 & c=$!
+waitline IPMI-DELIVERED ""$p.s""
+kill -KILL ""$s""; wait ""$s""; echo killed-server-rc=$?; s=
+[ -z ""$c"" ] || { wait ""$c""; echo client-rc=$?; c=; }
+echo server-rc=0
+cat ""$p.s"" ""$p.c""
+)'",13.7797,0.1238,13.7247,0.0713,,1148,6
+53,ipmi,"jexec -d ""$PWD"" sony timeout -k 2 20 sh -c '
+(
+set -u
+p=/tmp/op-ipmi-$$
+s= c=
+cleanup() {
+    [ -z ""$s"" ] || { kill -KILL ""$s"" 2>/dev/null || :; wait ""$s"" 2>/dev/null || :; }
+    [ -z ""$c"" ] || { kill -KILL ""$c"" 2>/dev/null || :; wait ""$c"" 2>/dev/null || :; }
+    rm -f ""$p.s"" ""$p.c"" ""$p.go"" ""$p.client""
+}
+trap cleanup EXIT HUP INT TERM
+waitline() {
+    i=0
+    until grep -q ""$1"" ""$2"" 2>/dev/null; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-wait; exit 1; }
+        sleep .05
+    done
+}
+waitblocked() {
+    i=0
+    until ps -o wchan= -p ""$1"" | grep -q '""'""'^ *ipmi *$'""'""'; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-block; exit 1; }
+        sleep .05
+    done
+}
+
+mkfifo ""$p.go""; exec 3<>""$p.go""
+./ipmi_server clientdeath <&3 3<&- >""$p.s"" 2>&1 & s=$!
+waitline IPMI-READY ""$p.s""
+./ipmi_client clientdeath </dev/null >""$p.c"" 2>&1 & c=$!
+waitline IPMI-DELIVERED ""$p.s""
+kill -KILL ""$c""; wait ""$c""; echo killed-client-rc=$?; c=
+echo client-rc=0
+printf G >&3
+[ -z ""$c"" ] || { wait ""$c""; echo client-rc=$?; c=; }
+wait ""$s""; echo server-rc=$?; s=
+cat ""$p.s"" ""$p.c""
+)'",14.3597,0.1235,14.3046,0.0704,,1194,6
+54,ipmi,"jexec -d ""$PWD"" sony timeout -k 2 20 sh -c '
+(
+set -u
+p=/tmp/op-ipmi-$$
+s= c=
+cleanup() {
+    [ -z ""$s"" ] || { kill -KILL ""$s"" 2>/dev/null || :; wait ""$s"" 2>/dev/null || :; }
+    [ -z ""$c"" ] || { kill -KILL ""$c"" 2>/dev/null || :; wait ""$c"" 2>/dev/null || :; }
+    rm -f ""$p.s"" ""$p.c"" ""$p.go"" ""$p.client""
+}
+trap cleanup EXIT HUP INT TERM
+waitline() {
+    i=0
+    until grep -q ""$1"" ""$2"" 2>/dev/null; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-wait; exit 1; }
+        sleep .05
+    done
+}
+waitblocked() {
+    i=0
+    until ps -o wchan= -p ""$1"" | grep -q '""'""'^ *ipmi *$'""'""'; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-block; exit 1; }
+        sleep .05
+    done
+}
+
+mkfifo ""$p.go""; exec 3<>""$p.go""
+./ipmi_server signal-invoke <&3 3<&- >""$p.s"" 2>&1 & s=$!
+waitline IPMI-READY ""$p.s""
+./ipmi_client signal-invoke </dev/null >""$p.c"" 2>&1 & c=$!
+waitline IPMI-DELIVERED ""$p.s""
+waitblocked ""$c""
+kill -USR1 ""$c""
+waitline IPMI-INTERRUPTED ""$p.c""
+printf G >&3
+[ -z ""$c"" ] || { wait ""$c""; echo client-rc=$?; c=; }
+wait ""$s""; echo server-rc=$?; s=
+cat ""$p.s"" ""$p.c""
+)'",14.3539,0.1765,14.2502,0.0727,,1190,6
+55,ipmi,"jexec -d ""$PWD"" sony timeout -k 2 20 sh -c '
+(
+set -u
+p=/tmp/op-ipmi-$$
+s= c=
+cleanup() {
+    [ -z ""$s"" ] || { kill -KILL ""$s"" 2>/dev/null || :; wait ""$s"" 2>/dev/null || :; }
+    [ -z ""$c"" ] || { kill -KILL ""$c"" 2>/dev/null || :; wait ""$c"" 2>/dev/null || :; }
+    rm -f ""$p.s"" ""$p.c"" ""$p.go"" ""$p.client""
+}
+trap cleanup EXIT HUP INT TERM
+waitline() {
+    i=0
+    until grep -q ""$1"" ""$2"" 2>/dev/null; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-wait; exit 1; }
+        sleep .05
+    done
+}
+waitblocked() {
+    i=0
+    until ps -o wchan= -p ""$1"" | grep -q '""'""'^ *ipmi *$'""'""'; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-block; exit 1; }
+        sleep .05
+    done
+}
+
+./ipmi_server signal-receive >""$p.s"" 2>&1 & s=$!
+waitline IPMI-READY ""$p.s""
+waitblocked ""$s""
+kill -USR1 ""$s""
+wait ""$s""; echo signal-rc=$?; s=
+cat ""$p.s""
+)'",11.5291,0.1227,11.474,0.0702,,954,6
+56,ipmi,"jexec -d ""$PWD"" sony timeout -k 2 20 sh -c '
+(
+set -u
+p=/tmp/op-ipmi-$$
+s= c=
+cleanup() {
+    [ -z ""$s"" ] || { kill -KILL ""$s"" 2>/dev/null || :; wait ""$s"" 2>/dev/null || :; }
+    [ -z ""$c"" ] || { kill -KILL ""$c"" 2>/dev/null || :; wait ""$c"" 2>/dev/null || :; }
+    rm -f ""$p.s"" ""$p.c"" ""$p.go"" ""$p.client""
+}
+trap cleanup EXIT HUP INT TERM
+waitline() {
+    i=0
+    until grep -q ""$1"" ""$2"" 2>/dev/null; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-wait; exit 1; }
+        sleep .05
+    done
+}
+waitblocked() {
+    i=0
+    until ps -o wchan= -p ""$1"" | grep -q '""'""'^ *ipmi *$'""'""'; do
+        i=$((i+1)); [ ""$i"" -lt 100 ] || { echo FAIL-ipmi-block; exit 1; }
+        sleep .05
+    done
+}
+
+./ipmi_client signal-connect >""$p.s"" 2>&1 & s=$!
+waitline IPMI-WAITING ""$p.s""
+waitblocked ""$s""
+kill -USR1 ""$s""
+wait ""$s""; echo signal-rc=$?; s=
+cat ""$p.s""
+)'",11.4926,0.127,11.4389,0.0727,,956,6
+57,ipmi,./ipmi_native; echo native-ipmi-rc=$?,1.6374,0.0707,1.6373,0.0706,,138,6
+58,mname,"jexec -d ""$PWD"" sony ./mname; echo mname-rc=$?; ./mname_native; echo native-mname-rc=$?",2.2986,0.1213,2.2434,0.0709,,188,6
+59,pages,"jexec -d ""$PWD"" sony ./exp-loader-pages16k; echo rc=$?",8.7167,0.1762,8.5417,0.0696,0.0525,724,6
+60,pages,"jexec -d ""$PWD"" sony ./exp-loader-pages16k_unmap; echo rc=$?",8.7422,0.2388,8.5654,0.0711,0.1064,730,6
+61,pages,"jexec -d ""$PWD"" sony ./pages_mprotect; echo rc=$?",1.8301,0.1262,1.7757,0.0711,,150,6
+62,pages,"jexec -d ""$PWD"" sony sh -c 'ulimit -s 200 && ulimit -d 4100 && exec ./boundaries $$ 200'; echo boundaries-rc=$?; jexec -d ""$PWD"" sony sh -c 'ulimit -s 8192 && ulimit -d 4100 && exec ./boundaries $$ 8192'; echo boundaries-big-rc=$?",3.9283,0.1223,3.8731,0.0698,,331,6
+63,pages,sh -c 'ulimit -s 200 && exec proccontrol -m aslr -s disable ./boundaries_native $$ grow'; echo native-rc=$?,2.4953,0.1288,2.4406,0.0736,,208,6
+64,pages,"(jexec -d ""$PWD"" sony sh -c 'ulimit -s 8192 && exec ./spin' > /dev/null &); w=0; while ! pgrep -x spin > /dev/null; do w=$((w+1)); if [ $w -ge 100 ]; then ps ax; break; fi; sleep 0.1; done; P=$(pgrep -x spin); procstat -v $P > /tmp/m1; echo snap-one=$?; ./rlimit_native $P 200; echo helper-rc=$?; procstat -v $P > /tmp/m2; echo snap-two=$?; awk 'NR>1 {print ""MAPA"", $2, $3, $4, $10}' /tmp/m1; awk 'NR>1 {print ""MAPB"", $2, $3, $4, $10}' /tmp/m2; pkill -x spin",6.739,0.2901,6.6315,0.0743,,559,6
+65,pages,"cp /root/orbis/spin /root/orbis/rlimit_native /tmp/ && chmod 755 /tmp/spin /tmp/rlimit_native && (jexec -d ""$PWD"" sony su -m nobody -c 'ulimit -s 200 && exec /tmp/spin' > /dev/null 2>&1 &); w=0; while ! pgrep -x -U nobody spin > /dev/null; do w=$((w+1)); if [ $w -ge 100 ]; then ps ax; break; fi; sleep 0.1; done; P=$(pgrep -x -U nobody spin); jexec -d ""$PWD"" sony su -m nobody -c ""/tmp/rlimit_native $P 8192 above""; jexec -d ""$PWD"" sony su -m nobody -c ""/tmp/rlimit_native $P 64 lower""; jexec -d ""$PWD"" sony su -m nobody -c ""/tmp/rlimit_native $P 2048 raise""; pkill -x -U nobody spin",8.4175,0.3431,8.1511,0.074,,685,6
+66,pages,"jexec -d ""$PWD"" sony sh -c 'ulimit -v 1024 && exec ./syscalls'; echo vlow-rc=$?; jexec -d ""$PWD"" sony sh -c 'ulimit -v 65536 && exec ./syscalls' > /dev/null 2>&1; echo vok-rc=$?",3.397,0.1145,3.3306,0.0727,,278,6
+67,events,"jexec -d ""$PWD"" sony ./events; echo rc=$?",1.7609,0.1246,1.7074,0.0711,,142,6
+68,namedobj,"jexec -d ""$PWD"" sony ./namedobj; echo rc=$?",2.3127,0.6053,1.7244,0.0675,,144,6
+69,namedobj,"jexec -d ""$PWD"" sony ./namedobj; echo rc=$?",2.3043,0.6515,1.7131,0.0692,,144,6
+70,parallel,cd /root/orbis; t0=$(date +%s); PARALLEL_JAIL=sony sh ./parallel.sh; echo rc=$?; echo parallel-seconds=$(( $(date +%s) - t0 )),11.0787,1.5854,9.5451,0.0731,0.0536,796,6
+71,privileged,"cd /root/orbis; jexec -d ""$PWD"" sony ./privileged; echo rc=$?",1.949,0.0721,1.9489,0.072,,162,6
+72,jail,"cd /root/orbis; echo host-before=$(hostname); jh=$(jexec -d ""$PWD"" sony hostname) && echo ""jail-host-before=[$jh]""; jexec -d ""$PWD"" sony ./jail_priv $$; echo rc=$?; echo host-after=$(hostname); jh=$(jexec -d ""$PWD"" sony hostname) && echo ""jail-host-after=[$jh]""",4.359,0.1044,4.3073,0.0733,,362,6
+73,jail,cd /root/orbis; ./jail_priv_native $$; echo native-rc=$?,1.9338,0.0718,1.8788,0.0715,,157,6
+74,jail,cd /root/orbis; sleep 1; ./exec_errno_native prison0 ./syscalls; echo prison-helper-rc=$?; ./syscalls; echo prison-shell-rc=$?,11.0219,1.6236,9.4747,0.0736,0.1084,796,6
+75,clocks,"cd /root/orbis; jexec -d ""$PWD"" sony ./clocks; echo rc=$?",1.9414,0.1285,1.889,0.0739,,158,6
+76,start_syscalls,"printf 'start\n' > /tmp/start-input; jexec -d ""$PWD"" sony sh -c 'exec ./start_syscalls $$' < /tmp/start-input 2>/tmp/start-writev; echo rc=$?; printf 'writev-bytes='; od -An -tx1 /tmp/start-writev | tr -d ' \n'; echo",3.9037,0.1353,3.8219,0.074,,317,6
+77,start_syscalls,printf 'start\n' > /tmp/start-input; sh -c 'exec ./start_syscalls_native $$' < /tmp/start-input 2>/tmp/start-writev; echo rc=$?; printf 'writev-bytes='; od -An -tx1 /tmp/start-writev | tr -d ' \n'; echo,3.6914,0.1233,3.6383,0.0723,,303,6
+78,sysctl,"jexec -d ""$PWD"" sony sh -c './spin >/tmp/sysctl-spin.out 2>&1 & P=$!; trap '""'""'kill $P 2>/dev/null; wait $P 2>/dev/null'""'""' EXIT; i=0; until grep -q '""'""'spin: running'""'""' /tmp/sysctl-spin.out || [ $i -ge 20 ]; do sleep 1; i=$((i+1)); done; ./sysctl_sony $P $$ $(sysctl -n machdep.tsc_freq); echo sony-rc=$?; kill $P; wait $P 2>/dev/null; trap - EXIT'; SYSCTL_SONY_NATIVE=freebsd-env-proof ./sysctl_sony_native; echo native-rc=$?",6.4163,0.1283,6.366,0.0731,,533,6
+79,sandbox,"jexec -d ""$PWD"" sony ./sandbox_path; echo rc=$?",1.8269,0.0976,1.774,0.07,,148,6
+80,authinfo,"if [ -e /system/sys/SceSysCore.elf ]; then echo staged-exists=1; else S=/system/sys/SceSysCore.elf; R=/tmp/authinfo-root; jexec -d ""$PWD"" sony sh -c './spin >/tmp/authinfo-spin.out 2>&1 & P=$!; trap '""'""'kill $P 2>/dev/null; wait $P 2>/dev/null'""'""' EXIT; i=0; until grep -q '""'""'spin: running'""'""' /tmp/authinfo-spin.out || [ $i -ge 20 ]; do sleep 1; i=$((i+1)); done; S=/system/sys/SceSysCore.elf; R=/tmp/authinfo-root; ./authinfo title $P $$; echo title-rc=$?; mkdir -p /system/sys && cp authinfo $S && $S $S $P $$; echo listed-rc=$?; ln -sf $S /tmp/authinfo-link && /tmp/authinfo-link $S $P $$; echo link-rc=$?; rm -rf $R && mkdir -p $R/system/sys && cp authinfo $R$S && chroot $R $S title 0 0; echo chroot-rc=$?; (ulimit -c 0; exec ./authinfo_idps); echo idps-rc=$?; kill $P; wait $P 2>/dev/null; trap - EXIT'; jail -c path=$R command=$S $S 0 0; echo jail-rc=$?; ./authinfo_native; echo native-rc=$?; rm -rf $S /system/sys /tmp/authinfo-link $R; fi",12.7138,0.1782,12.609,0.0716,,1054,6
+81,dynlib,mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx && cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx,3.0277,0.1235,2.9738,0.0688,,248,6
+82,dynlib,"cd /root/orbis/dynlib && M2_ENTRY=ok jexec -d ""$PWD"" sony ./dynlib_test m2 self; echo rc=$?; cd /root/orbis",9.489,0.2272,9.2898,0.0702,0.1075,777,6
+83,dynlib,"(set -e; mv -f /system/priv/lib/bootdep.sprx /tmp/m2-bootdep-shadow.sprx; trap 'mv -f /system/priv/lib/bootdep.sprx /system/common/lib/bootdep.sprx; mv -f /tmp/m2-bootdep-shadow.sprx /system/priv/lib/bootdep.sprx' EXIT; mv -f /system/common/lib/bootdep.sprx /system/priv/lib/bootdep.sprx; cd /root/orbis/dynlib; jexec -d ""$PWD"" sony ./priv_needed_test); echo priv-rc=$?",12.6245,0.2034,12.4254,0.0738,0.1037,1039,6
+84,dynlib,"cd /root/orbis; jexec -d ""$PWD"" sony ./exec_errno_native unresolved /root/orbis/dynlib/unresolved_test; echo unresolved-rc=$?",3.1292,0.4823,2.7052,0.0682,,226,6
+85,dynlib,"cd /root/orbis/dynlib; M2_ENTRY=ok jexec -d ""$PWD"" sony ./dynlib_test.self m2 self; echo wrapped-dynlib-rc=$?; cd /root/orbis",9.721,0.2465,9.5172,0.0731,0.1049,795,6
+86,dynlib,"mkdir -p /tmp/m2-root/app /tmp/m2-root/system/common/lib; cp -f dynlib/dynlib_test /tmp/m2-root/app/main; cp -f dynlib/root-probe.sprx /tmp/m2-root/inside.sprx; cp -f dynlib/root-probe.sprx /tmp/m2-outside.sprx; cmp -s dynlib/root-probe.sprx /tmp/m2-outside.sprx; echo outside-probe-rc=$?; ln -sf /../../inside.sprx /tmp/m2-root/system/common/lib/libkernel.sprx; jexec -d ""$PWD"" sony /usr/sbin/chroot /tmp/m2-root /app/main; echo root-probe-rc=$?",6.5873,0.1245,6.5348,0.0718,,547,6
+87,dynlib,"ln -sf /tmp/m2-outside.sprx /tmp/m2-root/system/common/lib/libkernel.sprx; jexec -d ""$PWD"" sony ./exec_errno_native fatal /app/main /tmp/m2-root; echo root-escape-rc=$?",3.6302,0.5012,3.1954,0.0737,,269,6
+88,dynlib,"rm -f /tmp/m2-root/system/common/lib/libkernel.sprx; jexec -d ""$PWD"" sony ./exec_errno_native fatal /app/main /tmp/m2-root; echo missing-libkernel-rc=$?",3.4306,0.4995,2.9994,0.073,,253,6
+89,dynlib,"sleep 1; cp -f syscalls /tmp/m2-root/system/common/lib/libkernel.sprx; jexec -d ""$PWD"" sony ./exec_errno_native fatal /app/main /tmp/m2-root; echo invalid-libkernel-rc=$?",11.5998,1.5821,10.0532,0.0707,0.055,840,6
+90,dynlib,"sleep 1; cp -f dynlib/testmod.prx /tmp/m2-root/system/common/lib/libkernel.sprx; jexec -d ""$PWD"" sony ./exec_errno_native fatal /app/main /tmp/m2-root; echo invalid-libkernel-rc=$?",11.7037,1.6167,10.148,0.0731,0.1449,850,6
+91,dynlib,"sleep 1; cp -f dynlib/libkernel.prx /tmp/m2-root/system/common/lib/libkernel.sprx; echo reset-root-libkernel-rc=$?; cp -f dynlib/fail-after-exec /tmp/m2-root/app/fail-after-exec; echo stage-malformed-exec-rc=$?; jexec -d ""$PWD"" sony ./exec_errno_native fatal /app/fail-after-exec /tmp/m2-root; echo mapped-exec-rc=$?",13.3518,1.6309,11.7631,0.0692,0.1052,986,6
+92,dynlib,"mv -f /system/common/lib/libkernel.sprx /tmp/m2-libkernel.sprx; cp -f dynlib/failure-probe.sprx /system/common/lib/libkernel.sprx; B=$(vmstat -m | awk '$1==""sce_dynlib"" {print $2}'); cd dynlib; jexec -d ""$PWD"" sony ./fail-partial-reloc; echo partial-reloc-rc=$?; cd ..; A=$(vmstat -m | awk '$1==""sce_dynlib"" {print $2}'); echo partial-before=$B; echo partial-after=$A; mv -f /tmp/m2-libkernel.sprx /system/common/lib/libkernel.sprx; echo restore-failure-probe-rc=$?",7.5964,0.8817,6.7184,0.0714,,566,6
+93,dynlib,"cd /tmp && jexec -d ""$PWD"" sony /root/orbis/crash; echo rc=$?; readelf -h crash.core | grep -q 'Type:.*CORE'; echo core-type-rc=$?; readelf -h crash.core | grep -q 'Machine:.*X86-64'; echo core-machine-rc=$?; cd /root/orbis",4.3458,0.4476,3.8708,0.0706,,324,6
+94,trace,sleep 2; kill %1; wait; cat /tmp/dt.out,4.798,2.5724,1.6788,0.0686,,140,6
+95,trace,dmesg | grep -E 'unknown syscall|sce: pid',1.9227,0.2868,1.715,0.074,,143,6
+96,hardening,"cd /root/orbis; sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native badentry; echo entry-helper-rc=$?; jexec -d ""$PWD"" sony sh -c ./badentry; echo badentry-rc=$?",11.4508,1.6243,9.8973,0.072,0.1005,829,6
+97,hardening,"cd /root/orbis; sleep 1; jexec -d ""$PWD"" sony ./exec_errno_native bad/empty-text-first; echo entry-helper-rc=$?; jexec -d ""$PWD"" sony sh -c ./bad/empty-text-first; echo badentry-rc=$?",11.7351,1.5753,10.1781,0.0736,0.0524,853,6
+98,hardening,"cd /root/orbis; B=$(vmstat -m | awk '$1==""sce_dynlib"" {print $2}'); for i in 1 2 3 4 5 6 7 8 9 10; do jexec -d ""$PWD"" sony ./badentry > /dev/null 2>&1; done; A=$(vmstat -m | awk '$1==""sce_dynlib"" {print $2}'); echo leak-before=$B; echo leak-after=$A",5.6232,1.3589,4.179,0.072,,350,6
+99,hardening,"vmstat -m | awk '$1==""sce_dynlib"" {print ""leak="" $2}'",2.2645,0.444,1.836,0.0715,,154,6
+100,hardening,"cd /root/orbis; jexec -d ""$PWD"" sony sh -c ./bad/misaligned",1.9618,0.1392,1.9272,0.0845,,162,7
+101,hardening,"cd /root/orbis; jexec -d ""$PWD"" sony sh -c ./bad/overlap",1.9469,0.1373,1.8918,0.082,,159,7
+102,hardening,"cd /root/orbis; jexec -d ""$PWD"" sony sh -c ./bad/offwrap",1.9653,0.1203,1.9118,0.0806,,159,7
+103,hardening,"cd /root/orbis; jexec -d ""$PWD"" sony sh -c ./bad/tlsalign",1.9839,0.1368,1.9298,0.0857,,160,7
+104,hardening,"cd /root/orbis; jexec -d ""$PWD"" sony sh -c ./bad/tls2",1.9325,0.1399,1.8771,0.0856,,156,7
+105,hardening,"vmstat -m | awk '$1==""sce_dynlib"" {print ""leak="" $2}'",2.2846,0.5234,1.858,0.0859,,156,7
+106,hardening,echo reloc-log=$(dmesg | grep -c 'relocation at 0x100 outside its writable segments'),2.2987,0.1399,2.2435,0.0861,,188,7
+107,hardening,"rm -f /tmp/dm.fails; (f=0; i=0; while [ $i -lt 200 ]; do sysctl -n kern.sce.dynlib_maps > /dev/null || f=$((f+1)); i=$((i+1)); done; echo $f > /tmp/dm.fails) & s=0; for j in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do jexec -d ""$PWD"" sony ./syscalls > /dev/null || s=$((s+1)); done; wait; echo syscalls-fails=$s; echo sysctl-fails=$(cat /tmp/dm.fails)",6.5693,1.1366,5.5407,0.0833,,465,7
+108,modules,"kldunload systrace_orbis; echo dtrace-unload-rc=$?; (jexec -d ""$PWD"" sony ./spin > /dev/null &); w=0; while ! pgrep -x spin > /dev/null; do w=$((w+1)); if [ $w -ge 100 ]; then ps ax; break; fi; sleep 0.1; done; echo spin-up-polls=$w; kldunload orbis 2>&1; echo unload-busy-rc=$?; pkill -x spin; w=0; while pgrep -x spin > /dev/null; do w=$((w+1)); if [ $w -ge 100 ]; then ps ax; break; fi; sleep 0.1; done; echo spin-gone-polls=$w; kldunload orbis 2>&1; echo unload-rc=$?; echo orbis-left=$(kldstat | grep -c orbis); ./syscalls; echo noorbis-rc=$?; kldload orbis; echo reload-rc=$?; jexec -d ""$PWD"" sony ./syscalls > /dev/null; echo reload-syscalls-rc=$?; kldload -n systrace_orbis sdt; echo dtrace-reload-rc=$?",9.9444,0.2654,9.7381,0.083,,814,7

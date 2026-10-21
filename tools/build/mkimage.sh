@@ -63,9 +63,11 @@ mk() {
 t0=$(date +%s)
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-mk installworld
-mk installkernel
-mk distribution
+for target in installworld installkernel distribution; do
+	_step_start=$(date +%s)
+	mk "$target"
+	echo "==> image $target done in $(( $(date +%s) - _step_start )) s"
+done
 
 # Image-specific configuration. Every file added here must be in METALOG.
 add() {	# add <path> <mode> ; content on stdin
@@ -103,7 +105,7 @@ if [ -n "${IMAGE_EXTRA:-}" ]; then
 		echo "$d type=dir uname=root gname=wheel mode=0755" >> "$STAGE/METALOG"
 	done
 	( cd "$IMAGE_EXTRA" && find . -type f ) | while read -r f; do
-		cp "$IMAGE_EXTRA/$f" "$STAGE/$f"
+		cp -f "$IMAGE_EXTRA/$f" "$STAGE/$f"
 		if [ -x "$IMAGE_EXTRA/$f" ]; then m=0755; else m=0644; fi
 		echo "$f type=file uname=root gname=wheel mode=$m" >> "$STAGE/METALOG"
 	done
@@ -111,7 +113,7 @@ fi
 
 # makefs creates directories with mode 000 if their contents come first.
 env -i LC_COLLATE=C sort -u "$STAGE/METALOG" > "$STAGE/METALOG.sorted"
-mv "$STAGE/METALOG.sorted" "$STAGE/METALOG"
+mv -f "$STAGE/METALOG.sorted" "$STAGE/METALOG"
 
 ( cd "$STAGE" && makefs -t ffs -B little -s "$IMAGE_SIZE" -D -N "$STAGE/etc" \
     -T "$SOURCE_DATE_EPOCH" \

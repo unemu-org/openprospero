@@ -142,6 +142,7 @@ class Channel:
         self.f = None
         self.buf = b""
         self.pos = 0
+        self.receipts = []  # (ending byte offset, monotonic receipt time) for step profiling
         self.cpos = len(console.buf) if console else 0  # console scanned for a panic up to here
 
     def _read(self):
@@ -153,6 +154,7 @@ class Channel:
         data = self.f.read()
         if data:
             self.buf += data
+            self.receipts.append((len(self.buf), time.monotonic()))
 
     def check_panic(self, what="the result channel"):
         """Drain what the console has already sent; raise if a kernel panic is on it."""

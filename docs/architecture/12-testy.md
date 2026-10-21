@@ -32,6 +32,41 @@ ma test referencyjny na konsoli. Testy sprawdzają zgodność zachowania, nie po
 | Integracja | Procesy, IPC, usługi, GPU | KVM na Legionie; GPU także Mac |
 | Referencja | Zgodność z konsolą | PS4 11.00 (harness istnieje), PS5 7.00 (S14) |
 
+## Bramka pełna i wybór testów
+
+**Przed każdym merge obowiązkowo uruchamiamy `tools/check.sh all`.** Częściowy przebieg służy
+wyłącznie pracy nad zmianą; jego sukces nie zastępuje pełnej bramki.
+
+`tests/orbis/run.py --only ipmi`, `--only ipmi_client.c`, `--only 594` lub `--only dynlib_load_prx`
+wybierają grupę, obraz albo rekord kontraktu (numer lub nazwa). Flagę można powtarzać; runner
+rozszerza wybór o przygotowanie sesji i zależności wyroczni. `tools/check.sh orbis --only 594`
+sprawdza przypięcia i kontrakty, buduje przyrostowo, tworzy jeden obraz z testami i uruchamia
+wybrane grupy. Raport jest oznaczony `PARTIAL`, bez dodatkowego bootu smoke.
+`tools/check.sh kernel` uruchamia tylko przypięcia, kontrakty i build kernela, bez obrazu,
+smoke i testów Orbis; również raportuje `PARTIAL`.
+
+Kody wyjścia runnera i bramki: `5` oznacza sukces częściowego przebiegu (`run.py --only`,
+`check.sh orbis --only` lub `check.sh kernel`), a `1` niepowodzenie także przy częściowym
+przebiegu. Tylko `check.sh all` (także domyślne wywołanie), bez wyboru testów i na przypiętych
+źródłach, może zwrócić `0` po wykonaniu całej bramki. Kolejność pierwszeństwa w `check.sh`:
+`129/130/143` dla HUP/INT/TERM, `3` dla zajętego obrazu, `1` dla niepowodzenia, `4` dla
+`UNPINNED`, `5` dla częściowego sukcesu. Przy udanym częściowym przebiegu z `OP_PIN_OVERRIDE=1`
+raport to `PARTIAL UNPINNED`, a kod to `4`: brak zaufania do przypięć źródeł ma pierwszeństwo
+przed częściowym sukcesem jako ostrożniejszy status niezerowy. Pełny `run.py` i
+`run.py --prepare-only` nadal zwracają `0` po sukcesie.
+
+Pełny runner nadal wymaga, żeby przeszedł nazwany check **każdego żywego rekordu**. Częściowy
+sprawdza tylko rekordy grup objętych wyborem, zapisuje w `coverage.json` listy `evaluated`,
+`not_evaluated` i `unmet` oraz `full=false`; nie raportuje pełnego pokrycia. Nieznany lub
+nieuruchamialny wybór jest błędem. Grupy i zależności: `tests/orbis/run.py`, pomiary:
+[gate-speed](../research/gate-speed.md).
+
+Polecenia i ich ramki trafiają przez `IMAGE_EXTRA` do obrazu przed jego jedynym buildem. Host
+wpisuje krótkie `f3 <nr>`; komendy są wykonywane w tej samej powłoce logowania na pty, z nowym
+nonce dla sesji. COM2 pozostaje jedynym źródłem wyników, konsola nadal wykrywa panikę, a granice
+i integralność wycinków dmesg są sprawdzane tak jak wcześniej. `profile.json` zapisuje fazy,
+każdy krok i moment oceny każdego checka; `check.sh` zapisuje czasy etapów w `timings.tsv`.
+
 ## Prawda o semantyce shaderów
 
 Źródłem prawdy o semantyce instrukcji GCN jest PS4, nie żaden emulator ani interpreter. Harness

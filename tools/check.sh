@@ -2,16 +2,26 @@
 #
 # The M0 check in one command (op-bmr.40), then a one-screen summary.
 #
-# Usage: tools/check.sh [all|kernel|--help]
+# Usage: tools/check.sh [all|kernel|orbis --only GROUP|IMAGE|RECORD|--help]
 #   all     (default) pins, contracts, build.sh all, mkimage.sh, tools/qemu/smoke.py,
-#           tests/orbis/run.py
+#           tests/orbis/run.py (the full gate is mandatory before EVERY merge)
 #   kernel  pins, contracts and build.sh kernel only: no image, no boot. It takes the lock all the same:
 #           build.sh applies the patches to the FreeBSD tree and writes the shared obj
+#           Reports PARTIAL; it never qualifies a merge.
 #
-# Exit status: 0 only when every step passed on pinned sources; 1 when a step failed; 3 when
-# the image is in use; 4 when every step passed but OP_PIN_OVERRIDE=1 (summary "UNPINNED": an
-# overridden run never reports a clean pass); 129/130/143 on HUP/INT/TERM (the running step
-# gets the signal too).
+#   orbis --only <selector> [--only <selector> ...]
+#           development gate with selected Orbis groups/images/syscall nr or name, plus
+#           dependencies; pins, contracts, incremental build, ONE test image, selected VM run.
+#           No smoke boot. Reports PARTIAL; it never qualifies a merge.
+#
+# Exit status: 0 only when every step of all (the default, no selection) passed on pinned sources;
+# 1 when a step failed; 3 when the image is in use; 4 when every step passed but
+# OP_PIN_OVERRIDE=1 (summary "UNPINNED": an overridden run never reports a clean pass);
+# 5 when a partial run (kernel or orbis --only) passed on pinned sources (not a merge gate);
+# 129/130/143 on HUP/INT/TERM (the running step gets the signal too).
+# Precedence: signals, image in use (3), failure (1), UNPINNED (4), partial pass (5).
+# A successful UNPINNED partial run returns 4 and reports PARTIAL UNPINNED: source-pin
+# trust takes precedence over partial success as the more cautious non-zero status.
 #
 # Environment: ORBDATA (orbdata checkout for tools/contracts, default ~/src/orbkit-dev/orbdata);
 # ORBSDK (orbsdk checkout for tools/contracts' orbsdk facts, default ~/src/orbis-ports/orbsdk);
@@ -54,9 +64,18 @@ set -m
 
 case "${1:-all}" in
 -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
-all|kernel) what=${1:-all} ;;
-*) echo "usage: $0 [all|kernel|--help]" >&2; exit 2 ;;
+all|kernel|orbis) what=${1:-all}; [ "$#" -eq 0 ] || shift ;;
+*) echo "usage: $0 [all|kernel|orbis --only GROUP|IMAGE|RECORD|--help]" >&2; exit 2 ;;
 esac
+
+# Preserve the selection arguments for both image preparation and execution.
+if [ "$what" = orbis ]; then
+	[ "$#" -gt 0 ] || { echo "check: orbis requires --only <group|image|record>" >&2; exit 2; }
+	python3 -c 'import sys; a=sys.argv[1:]; sys.exit(0 if len(a)%2==0 and all(a[i]=="--only" and a[i+1] for i in range(0,len(a),2)) else 2)' "$@" || exit 2
+elif [ "$#" -ne 0 ]; then
+	echo "check: --only is for the partial orbis mode; all is mandatory before every merge" >&2
+	exit 2
+fi
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$HOME/src/orbkit-dev/obj}
@@ -170,7 +189,7 @@ take_lock() {
 }
 
 take_lock || exit 3
-if [ "$what" = all ]; then
+if [ "$what" != kernel ]; then
 	if pgrep -f "qemu-system.*$MAKEOBJDIRPREFIX/image" >/dev/null 2>&1; then
 		echo "check: a QEMU process uses $MAKEOBJDIRPREFIX/image:" >&2
 		pgrep -fl "qemu-system.*$MAKEOBJDIRPREFIX/image" >&2
@@ -180,6 +199,7 @@ fi
 
 LOGS=$MAKEOBJDIRPREFIX/check/$(date '+%Y%m%d-%H%M%S')
 mkdir -p "$LOGS"
+printf 'step\tstart_epoch\tduration_s\tresult\n' > "$LOGS/timings.tsv"
 SUMMARY=""
 failed=0
 t_all=$(date +%s)
@@ -202,7 +222,12 @@ SKIP  $name"
 	forking=0
 	# shellcheck disable=SC2086
 	[ -n "$pending" ] && stop $pending
-	if wait "$child"; then res=PASS; else res=FAIL; failed=1; fi
+	if wait "$child"; then step_rc=0; else step_rc=$?; fi
+	if [ "$step_rc" = 0 ] || { [ "$step_rc" = 5 ] && [ "$what" = orbis ] && [ "$name" = orbis ]; }; then
+		res=PASS
+	else
+		res=FAIL; failed=1
+	fi
 	# A step must not leave processes in its group (a QEMU, a server): the step fails and the
 	# group is ended (TERM, KILL after the grace). The leader is reaped by now, so the group
 	# exists only if other members do.
@@ -217,6 +242,7 @@ SKIP  $name"
 	child=""
 	dt=$(( $(date +%s) - t0 ))
 	echo "$res ${dt} s"
+	printf '%s\t%s\t%s\t%s\n' "$name" "$t0" "$dt" "$res" >> "$LOGS/timings.tsv"
 	SUMMARY="$SUMMARY
 $res  $name  ${dt} s  $LOGS/$name.log"
 }
@@ -227,7 +253,7 @@ pins() {
 	pin_check FreeBSD "$FREEBSD_SRC" "$FREEBSD_COMMIT" || return 1
 	freebsd_tree_check "$FREEBSD_SRC" "$REPO/tools/build/patches" || return 1
 	echo "FreeBSD $FREEBSD_BRANCH $FREEBSD_COMMIT + $FREEBSD_PATCHES"
-	[ "$what" = all ] || return 0
+	[ "$what" != kernel ] || return 0
 	q=$(command -v "${QEMU:-qemu-system-x86_64}") || { echo "no QEMU in PATH"; return 1; }
 	line=$("$q" --version | head -1)
 	v=$(echo "$line" | sed -n 's/^QEMU emulator version \([0-9][0-9.]*\).*/\1/p')
@@ -244,11 +270,15 @@ run pins pins
 # commit or no Lua 5.4 for
 # tools/build/sysent.sh is a failure of the step, not a skip.
 run contracts python3 "$REPO/tools/contracts/contracts.py" check
-if [ "$what" = all ]; then
+if [ "$what" != kernel ]; then
 	run build "$REPO/tools/build/build.sh" all
-	run mkimage "$REPO/tools/build/mkimage.sh"
-	run smoke python3 "$REPO/tools/qemu/smoke.py" --log "$LOGS/smoke-console.log"
-	run orbis python3 "$REPO/tests/orbis/run.py" --out "$LOGS/orbis"
+	# Prepare payloads and their command plan BEFORE the sole image build. Smoke and Orbis
+	# now boot exactly that image; build and install use this same checkout/obj path.
+	run mkimage python3 "$REPO/tests/orbis/run.py" --prepare-only --out "$LOGS/orbis" "$@"
+	if [ "$what" = all ]; then
+		run smoke python3 "$REPO/tools/qemu/smoke.py" --log "$LOGS/smoke-console.log"
+	fi
+	run orbis python3 "$REPO/tests/orbis/run.py" --no-build --no-image --out "$LOGS/orbis" "$@"
 else
 	run build "$REPO/tools/build/build.sh" kernel
 fi
@@ -257,13 +287,16 @@ if [ $failed = 1 ]; then
 	verdict=FAIL; rc=1
 elif [ "${OP_PIN_OVERRIDE:-0}" = 1 ]; then
 	verdict="UNPINNED (every step passed, but OP_PIN_OVERRIDE=1)"; rc=4
+elif [ "$what" != all ]; then
+	verdict=PASS; rc=5
 else
 	verdict=PASS; rc=0
 fi
 echo
+[ "$what" = all ] || verdict="PARTIAL $verdict (full gate required before every merge)"
 echo "check ($what): $verdict in $(( $(date +%s) - t_all )) s"
 echo "$SUMMARY" | sed '/^$/d'
-if [ "$what" = all ] && [ $failed = 0 ]; then
+if [ "$what" != kernel ] && [ $failed = 0 ]; then
 	echo "orbis checks passed: $(grep -c '^PASS' "$LOGS/orbis.log" 2>/dev/null || echo 0)"
 fi
 exit $rc

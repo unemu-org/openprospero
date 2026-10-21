@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """F3 kernel-lab test: build the test files, put them in the image, boot it, check the Orbis
-personality, the hello experiment and DTrace. Exit status 0 only when every check passes.
+personality, the hello experiment and DTrace. Exit status 0 for a full pass, 5 for a successful
+partial run, 1 for failed checks (including partial runs). Successful preparation returns 0.
 Stdlib only, like tools/qemu/smoke.py; this is what CI runs (op-bmr.2).
 
   tests/orbis/run.py                  build.py + mkimage.sh (needs build.sh kernel/world first) + boot
@@ -13,12 +14,17 @@ Writes <out>/console.log, <out>/results.log, <out>/checks.txt and, per experimen
 Results never come from the console (op-57b, docs/research/console-results.md). The console is only
 used to log in and start the test session: script(1) runs a login shell on a pty and copies the pty
 to the second serial port, /dev/cuau1, which QEMU writes to <out>/results.log (tools/qemu/run.sh
-RESULTS). Commands are still typed on the console; script forwards them. Each step's output is
+RESULTS). Commands and their frames are packed into IMAGE_EXTRA before mkimage; the host types only a
+short dispatcher call. --typed retains the original transport for timing comparisons. Each step's output is
 framed on that port, and kernel lines a step needs are its own msgbuf slice, read with dmesg inside
 the same frame. The console stays fully live for boot messages, syslog, panics and DDB.
 """
 import argparse
 import datetime
+import hashlib
+import time
+from contextlib import contextmanager
+from pathlib import Path
 import json
 import os
 import re
@@ -314,8 +320,199 @@ def kernel_slice(body, n, nonce):
     return out, logged
 
 
+def framed_command(cmd, n, nonce, kernel=False):
+    tag = f"F3-{nonce}"
+    if kernel:
+        kb, ke = f"{tag}-KERNEL-{n}-BEGIN", f"{tag}-KERNEL-{n}-END"
+        cmd = (f"printf '%s\\n' {kb} > /dev/console; {cmd};"
+               f" printf '%s\\n' {ke} > /dev/console; printf '\\n%s\\n' {tag}-DMESG-{n};"
+               f" dmesg -a > /tmp/f3-dmesg; echo dmesg-rc=$?;"
+               f" echo dmesg-begins=$(grep -c '^{kb}$' /tmp/f3-dmesg);"
+               f" echo dmesg-ends=$(grep -c '^{ke}$' /tmp/f3-dmesg);"
+               f" sed -n '/^{kb}$/,/^{ke}$/p' /tmp/f3-dmesg;"
+               f" echo dmesg-recheck=$(dmesg -a | grep -c '^{kb}$')")
+    return (f"printf '\\n%s\\n' {tag}-STEP-{n}-BEGIN; {cmd};"
+            f" printf '\\n%s\\n' {tag}-STEP-{n}-END")
+
+
+class Profile:
+    """Host monotonic durations; UTC receipt times for correlation with external logs."""
+    def __init__(self):
+        self.t0 = time.monotonic()
+        self.events = []
+
+    def add(self, kind, name, start, **fields):
+        self.events.append(dict(kind=kind, name=name, start_s=start - self.t0,
+                                duration_s=time.monotonic() - start,
+                                utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                **fields))
+
+    @contextmanager
+    def phase(self, name):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.add("phase", name, start)
+
+    def write(self, out, name="profile.json"):
+        Path(out, name).write_text(json.dumps(self.events, indent=2) + "\n")
+
+
+# Dependencies are whole groups: a selected oracle always gets all its producers/setup.
+DEPENDENCIES = {
+    "trace": {"syscalls", "experiments", "events", "parallel", "dynlib"},
+    "hardening": {"dynlib"},
+}
+
+
+class Plan:
+    """Traverse the real checks with empty output, recording commands/anchors without guest I/O.
+
+    The runtime verifies every command against this plan before dispatching it. Checks are still
+    evaluated only by Run; planning never puts anything in Run.passed.
+    """
+    def __init__(self, selected=None):
+        self.selected = selected
+        self.commands = []
+        self.master = None
+        self.ids = None
+        self.images = {}  # image/binary aliases -> groups that invoke them
+        self.anchors = {}  # (source, check) -> set of groups
+        self.groups = set()
+        self.group_name = "setup"
+
+    def group(self, name):
+        self.group_name = name
+        self.groups.add(name)
+        return self.selected is None or name in self.selected
+
+    def sh(self, cmd, timeout=600, *, kernel=False):
+        self.commands.append((cmd, timeout, kernel, self.group_name))
+        # Include callers that do not collect guest anchors (crash, spin, exec driver,
+        # mprotect, etc.). A changed image can affect every group that invokes it.
+        for binary in re.findall(r"(?:\./|/root/orbis/)([A-Za-z0-9_./-]+)", cmd):
+            name = Path(binary).name
+            aliases = {binary, name}
+            source = "exp_loader" if name.startswith("exp-loader-") else name
+            path = "tests/orbis/images/" + source + ".c"
+            if Path(REPO, path).is_file():
+                aliases.update((path, source + ".c"))
+            for alias in aliases:
+                self.images.setdefault(alias, set()).add(self.group_name)
+        return ""
+
+    def anchor(self, src, name):
+        self.anchors.setdefault((src, name), set()).add(self.group_name)
+
+    def image(self, src, out, **kwargs):
+        for alias in (src, Path(src).name, Path(src).stem):
+            self.images.setdefault(alias, set()).add(self.group_name)
+        path = Path(REPO, src)
+        for name in contracts.check_names(src, path.read_text()):
+            self.anchor(src, name)
+
+    def check(self, name, ok, detail=""):
+        self.anchor("tests/orbis/run.py", name)
+
+    @property
+    def packed_commands(self):
+        # A partial traversal stops the setup DTrace job without running the trace oracles.
+        return self.commands + [("kill %1; wait", 600, False, "setup")]
+
+    def bind(self, master):
+        """Use the full dispatch table even for a subset; an existing full image can serve both."""
+        self.master = master
+        used = set()
+        self.ids = []
+        for command in self.commands:
+            n = next(i for i, candidate in enumerate(master.packed_commands)
+                     if candidate == command and i not in used)
+            used.add(n)
+            self.ids.append(n)
+
+    @property
+    def digest(self):
+        if self.master is not None:
+            return self.master.digest
+        return hashlib.sha256(json.dumps(self.packed_commands).encode()).hexdigest()[:24]
+
+    def pack(self, extra):
+        path = Path(extra, "root/orbis/f3-steps")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = "# Generated by tests/orbis/run.py; sourced by the login shell.\nf3() {\ncase $1 in\n"
+        for n, (cmd, _, kernel, _) in enumerate(self.packed_commands):
+            text += f"{n})\n" + framed_command(cmd, n, "@NONCE@", kernel) + "\n;;\n"
+        text += ("*) echo invalid-f3-step >&2; return 1 ;;\nesac\n}\n"
+                 f"printf '\\n%s\\n' F3-@NONCE@-PLAN-{self.digest}\n")
+        path.write_text(text)
+        return path
+
+
+def make_plan(manifest, selected=None):
+    plan = Plan(selected)
+    guest_checks(plan, manifest)
+    # Post-boot host oracles belong to their producers, too.
+    plan.group_name = "experiments"
+    plan.anchor("tests/orbis/run.py", "hello601 klog equals tests/experiments/hello601.expected")
+    return plan
+
+
+def select_groups(selectors, plan, records):
+    """Exact group, image basename/path, or syscall nr/name. Unknown input is an error."""
+    if not selectors:
+        return None
+    chosen = {"setup"}
+    for selector in selectors:
+        matches = set()
+        if selector in plan.groups:
+            matches.add(selector)
+        else:
+            matches.update(plan.images.get(selector, set()))
+        for (src, name), groups in plan.anchors.items():
+            if selector in (src, Path(src).name, Path(src).stem, src + "#" + name):
+                matches.update(groups)
+        recs = [x for x in records if selector in (str(x["nr"]), x.get("name"),
+                                                  "syscall:" + str(x["nr"]))]
+        for rec in recs:
+            src, _, check = rec.get("test", "").partition("#")
+            for (file, anchor), groups in plan.anchors.items():
+                if src == file and (not check or check == anchor):
+                    matches.update(groups)
+        if not matches:
+            raise ValueError(f"unknown or unrunnable selection: {selector!r}; groups: "
+                             + ", ".join(sorted(plan.groups)))
+        chosen.update(matches)
+    while True:
+        expanded = chosen | set().union(*(DEPENDENCIES.get(g, set()) for g in chosen))
+        if expanded == chosen:
+            return chosen
+        chosen = expanded
+
+
+def contract_coverage(r, records, selected, plan):
+    anchored = [x for x in records if x.get("status") in ("partial", "implemented")
+                and "#" in x.get("test", "")]
+    covered = [x for x in anchored if selected is None or
+               plan.anchors.get(tuple(x["test"].split("#", 1)), set()) & selected]
+    unmet = [f"{x['nr']} {x['test']}" for x in covered
+             if tuple(x["test"].split("#", 1)) not in r.passed]
+    if selected is None:
+        name = f"contracts: the check each live record names passed ({len(anchored)} named)"
+    else:
+        name = (f"contracts PARTIAL: selected live records' named checks passed "
+                f"({len(covered)}/{len(anchored)} named; full coverage NOT evaluated)")
+    r.check(name, not unmet, "; ".join(unmet))
+    return {"full": selected is None, "evaluated": [x["nr"] for x in covered],
+            "not_evaluated": [x["nr"] for x in anchored if x not in covered], "unmet": unmet}
+
+
 class Run:
-    def __init__(self, console, channel=None):
+    def __init__(self, console, channel=None, *, plan=None, selected=None, profile=None):
+        self.plan = plan
+        self.selected = selected
+        self.profile = profile or Profile()
+        self.group_name = "setup"
         self.c = console
         self.ch = channel
         self.nonce = secrets.token_hex(8)
@@ -323,6 +520,10 @@ class Run:
         self.results = []
         self.passed = set()  # (test file, check name) for anchors in contracts/orbis/syscalls.toml
         self.klog_lines = []  # (receipt stamp, bytes): mdbg lines from the kernel steps' slices
+
+    def group(self, name):
+        self.group_name = name
+        return self.selected is None or name in self.selected
 
     def start_session(self):
         """From the console's root shell, start the test session on the result channel.
@@ -340,6 +541,14 @@ class Run:
         self.c.send("set +o emacs +o vi; stty -echo; printf '\\n%s\\n' "
                     f"F3-{self.nonce}-READY\r")
         self.ch.expect(rf"\nF3-{self.nonce}-READY\r*\n", 60)
+        if self.plan is not None:
+            # Materialize the session nonce once; source into this login shell so cwd, shell
+            # variables, job control, $$ and error messages retain the old semantics.
+            self.c.send(f"sed 's/@NONCE@/{self.nonce}/g' /root/orbis/f3-steps > /tmp/f3-steps;"
+                        ". /tmp/f3-steps\r")
+            match = self.ch.expect(rf"\nF3-{self.nonce}-PLAN-([0-9a-f]+)\r*\n", 60)
+            if match.group(1).decode() != self.plan.digest:
+                raise RuntimeError("image has a different command plan; rebuild it")
 
     def sh(self, cmd, timeout=600, *, kernel=False):
         """Run cmd in the session shell; return its framed output from the result channel.
@@ -350,21 +559,37 @@ class Run:
         snapshot before the guest cuts the lines between them. A second read must still find the
         first boundary: msgbuf overwrites oldest first, so then nothing after it was lost while the
         first read ran (sys/kern/subr_msgbuf.c skips overwritten bytes silently)."""
-        n, tag = self.n, f"F3-{self.nonce}"
+        ordinal = self.n
+        n = self.plan.ids[ordinal] if self.plan is not None and self.plan.ids is not None else ordinal
+        tag = f"F3-{self.nonce}"
         self.n += 1
-        if kernel:
-            kb, ke = f"{tag}-KERNEL-{n}-BEGIN", f"{tag}-KERNEL-{n}-END"
-            cmd = (f"printf '%s\\n' {kb} > /dev/console; {cmd};"
-                   f" printf '%s\\n' {ke} > /dev/console; printf '\\n%s\\n' {tag}-DMESG-{n};"
-                   f" dmesg -a > /tmp/f3-dmesg; echo dmesg-rc=$?;"
-                   f" echo dmesg-begins=$(grep -c '^{kb}$' /tmp/f3-dmesg);"
-                   f" echo dmesg-ends=$(grep -c '^{ke}$' /tmp/f3-dmesg);"
-                   f" sed -n '/^{kb}$/,/^{ke}$/p' /tmp/f3-dmesg;"
-                   f" echo dmesg-recheck=$(dmesg -a | grep -c '^{kb}$')")
+        wire = framed_command(cmd, n, self.nonce, kernel)
         start = len(self.ch.buf)
-        self.c.send(f"printf '\\n%s\\n' {tag}-STEP-{n}-BEGIN; {cmd};"
-                    f" printf '\\n%s\\n' {tag}-STEP-{n}-END\r", timeout=timeout)
+        command = wire + "\r"
+        if self.plan is not None:
+            expected = self.plan.commands[ordinal]
+            if (cmd, timeout, kernel, self.group_name) != expected:
+                raise RuntimeError(f"step {n}: execution differs from packed command plan")
+            command = f"f3 {n}\r"
+        sent = time.monotonic()
+        self.c.send(command, timeout=timeout)
+        typed = time.monotonic() - sent
         self.ch.expect(rf"\n{tag}-STEP-{n}-END\r*\n", timeout)
+        # Receipt times split guest execution from the bounded dmesg snapshot/checks.
+        # File polling resolves these boundaries to about 50 ms; no guest clock assumption.
+        def receipt(marker):
+            offset = self.ch.buf.find(marker.encode(), start)
+            return next((t for end, t in self.ch.receipts if end > offset), None) if offset >= 0 else None
+        begin_at = receipt(f"{tag}-STEP-{n}-BEGIN")
+        dmesg_at = receipt(f"{tag}-DMESG-{n}") if kernel else None
+        end_at = receipt(f"{tag}-STEP-{n}-END")
+        self.profile.add("step", cmd, sent, step=ordinal, frame_id=n, group=self.group_name,
+                         kernel=kernel, typed_s=typed, wire_chars=len(command),
+                         legacy_chars=len(wire) + 1, command_chars=len(cmd),
+                         frame_chars=len(framed_command(cmd, n, self.nonce)) - len(cmd) + 1,
+                         dmesg_chars=len(wire) - len(framed_command(cmd, n, self.nonce)),
+                         guest_s=end_at - begin_at if begin_at and end_at else None,
+                         dmesg_s=end_at - dmesg_at if dmesg_at and end_at else None)
         body = step_frame(self.ch.buf[start:], n, self.nonce, kernel)
         if body is None:
             raise RuntimeError(f"step {n}: end without its begin on the result channel")
@@ -386,48 +611,21 @@ class Run:
         self.passed.update((src, m.group(1)) for m in line.finditer(out))
 
     def check(self, name, ok, detail=""):
+        self.profile.add("check", name, time.monotonic(), step=self.n - 1,
+                         group=self.group_name, passed=bool(ok))
         self.results.append((name, bool(ok), detail))
         if ok:
             self.passed.add(("tests/orbis/run.py", name))
         print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail and not ok else ""))
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=os.path.join(
-        os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj")),
-        "tests-orbis"))
-    ap.add_argument("--no-build", action="store_true", help="reuse <out>/extra")
-    ap.add_argument("--no-image", action="store_true", help="boot the existing image")
-    ap.add_argument("--ps4abi", default=os.environ.get(
-        "PS4ABI_CONSOLE_RUN", os.path.expanduser("~/src/orbis-ports/ps4-abi-console-run")))
-    a = ap.parse_args()
-    os.makedirs(a.out, exist_ok=True)
+def guest_checks(r, manifest):
+    """Shared execution/packing plan. Commands never depend on guest output.
 
-    if not a.no_build:
-        subprocess.run([sys.executable, os.path.join(HERE, "build.py"), "--out", a.out,
-                        "--ps4abi", a.ps4abi], check=True, stdout=subprocess.DEVNULL)
-    if not a.no_image:
-        env = dict(os.environ, IMAGE_EXTRA=os.path.join(a.out, "extra"))
-        with open(os.path.join(a.out, "mkimage.log"), "w") as f:
-            subprocess.run([os.path.join(REPO, "tools", "build", "mkimage.sh")], env=env,
-                           check=True, stdout=f, stderr=subprocess.STDOUT)
-    with open(os.path.join(a.out, "payloads.json")) as f:
-        manifest = json.load(f)
-
-    log = open(os.path.join(a.out, "console.log"), "wb")
-    results = os.path.join(a.out, "results.log")
-    if os.path.exists(results):
-        os.remove(results)  # never read a previous run's frames before QEMU truncates the file
-    c = Console([os.path.join(REPO, "tools", "qemu", "run.sh")], log,
-                env=dict(os.environ, RESULTS=results))
-    ch = Channel(results, c)
-    r = Run(c, ch)
-    try:
-        c.expect(r"login: ", 900)
-        c.send("root\r")
-        c.expect(r"root@[^ ]+:~ # ", 120)
-        r.start_session()
+    Plan records this traversal without I/O; Run executes the identical selected traversal.
+    Host oracles remain here and always examine fresh framed results.
+    """
+    if r.group("setup"):
         # The result channel is not a kernel console and only the session's script(1) holds it.
         o = r.sh("echo console=$(sysctl -n kern.console); fstat /dev/cuau1 /dev/ttyu1")
         active = result_of(o).get("console", "/").split("/")[0].split(",")
@@ -458,10 +656,12 @@ def main():
         o = r.sh(DTRACE, 300)
         r.check("dtrace starts", rc_of(o).get("dtrace-waited", 120) < 120, o)
 
+    if r.group("syscalls"):
         o = r.sh(f"{J} ./syscalls; echo rc=$?")
         r.image("tests/orbis/images/syscalls.c", o)
         r.check("syscalls image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("self"):
         # Static SELF must use the same direct entry and produce the same stdout as its ELF.
         # Kernel logs go to the console, so they cannot confuse the byte-for-byte comparison.
         o = r.sh("mv -f /system/common/lib/libkernel.sprx /tmp/m2-libkernel.sprx;"
@@ -492,12 +692,14 @@ def main():
                     == "32 ENOEXEC, own vmmap unchanged, no Sony data, in-use unchanged"
                     and "FAIL" not in o, o)
 
+    if r.group("experiments"):
         o = r.sh(f"{J} ./exp-loader-hello601; echo rc=$?", kernel=True)
         r.check("exp-loader runs hello601", rc_of(o).get("rc") == 0 and klog_in(o, "<118>run.end hello601"), o)
 
         o = r.sh(f"{J} ./exp-loader-hello; echo rc=$?", kernel=True)
         r.check("exp-loader runs ps4-abi's hello", rc_of(o).get("rc") == 0 and klog_in(o, "<118>run.end hello"), o)
 
+    if r.group("memory"):
         o = r.sh(f"{J} ./pages; echo rc=$?")
         r.image("tests/orbis/images/pages.c", o)
         r.check("S07 pages: 16 KiB page semantics", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
@@ -507,12 +709,16 @@ def main():
         r.image("tests/orbis/images/mmap_bits_native.c", o)
         r.check("Sony mmap bits and native MAP_GUARD isolation",
                 mmap_bits_ok(o), o)
+    if r.group("dmem"):
         check_dmem(r)
+    if r.group("ipmi"):
         ipmi_guest.check_ipmi(r, rc_of, J)
+    if r.group("mname"):
         o = r.sh(f"{J} ./mname; echo mname-rc=$?; ./mname_native; echo native-mname-rc=$?")
         r.image("tests/orbis/images/mname.c", o)
         r.image("tests/orbis/images/mname_native.c", o)
         r.check("Orbis mname ranges and native 588 isolation", mname_ok(o), o)
+    if r.group("pages"):
         o = r.sh(f"{J} ./exp-loader-pages16k; echo rc=$?", kernel=True)
         r.check("S07 pages16k payload runs in the VM", rc_of(o).get("rc") == 0
                 and klog_in(o, "<118>run.end pages16k"), o)
@@ -597,17 +803,20 @@ def main():
                 and line_in(o, "imgact_sce: the main stack cannot be mapped (error 12)")
                 and v.get("vok-rc") == 0, o)
 
+    if r.group("events"):
         o = r.sh(f"{J} ./events; echo rc=$?")
         r.image("tests/orbis/images/events.c", o)
         r.check("S03 events: equeue on kqueue, Sony filters translated", rc_of(o).get("rc") == 0
                 and "FAIL" not in o, o)
 
+    if r.group("namedobj"):
         for attempt in range(2):
             o = r.sh(f"{J} ./namedobj; echo rc=$?")
             r.image("tests/orbis/images/namedobj.c", o)
             r.check(f"namedobj image run {attempt + 1}: every check passes",
                     namedobj_image_ok(o), o)
 
+    if r.group("parallel"):
         # op-5xv.4: a FreeBSD and an Orbis process at once (tests/orbis/parallel.sh).
         o = r.sh(f"cd /root/orbis; t0=$(date +%s); PARALLEL_JAIL={JAIL} sh ./parallel.sh; echo rc=$?; "
                  "echo parallel-seconds=$(( $(date +%s) - t0 ))", 300, kernel=True)
@@ -631,11 +840,13 @@ def main():
                     r"^parallel: sce_dynlib in use: before (\d+), while running \d+, after \1$", o, re.M)
                 is not None, o)
 
+    if r.group("privileged"):
         # op-5xv.8: the privileged-call policy (withheld numbers, sysarch).
         o = r.sh(f"cd /root/orbis; {J} ./privileged; echo rc=$?")
         r.image("tests/orbis/images/privileged.c", o)
         r.check("privileged image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("jail"):
         # op-gf6.24: the jail denies the Sony process each live path to a privilege and the sight
         # of prison0 processes; the same probes in a native root process in prison0 succeed. The
         # Sony process tries another hostname; neither the host's nor the jail's may change.
@@ -676,11 +887,13 @@ def main():
                 and line_in(o, "imgact_sce: a Sony image runs only inside a jail")
                 and line_in(o, "-sh: ./syscalls: Operation not permitted"), o)
 
+    if r.group("clocks"):
         # op-5xv.7: Sony clock ids.
         o = r.sh(f"cd /root/orbis; {J} ./clocks; echo rc=$?")
         r.image("tests/orbis/images/clocks.c", o)
         r.check("clocks image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("start_syscalls"):
         # op-gf6.10: a regular stdin tests read/lseek without enabling open(5).
         # exec preserves the shell PID, giving getpid an independent oracle.
         for image, where in (("start_syscalls", J + " "), ("start_syscalls_native", "")):
@@ -694,6 +907,7 @@ def main():
             r.check(f"{image}: 121 writev emits exactly both vectors",
                     start_writev_bytes_ok(o), o)
 
+    if r.group("sysctl"):
         # op-gf6.9: no fork from Orbis; the native shell owns both processes.
         # The whole step runs in the jail: the native target ($$, the jailed sh) must be a process
         # the Sony one can see, so ESRCH for it is the personality's answer, not the jail's.
@@ -711,11 +925,13 @@ def main():
                 rc_of(o).get("sony-rc") == 0 and rc_of(o).get("native-rc") == 0
                 and "FAIL" not in o, o)
 
+    if r.group("sandbox"):
         o = r.sh(f"{J} ./sandbox_path; echo rc=$?")
         r.image("tests/orbis/images/sandbox_path.c", o)
         r.check("Orbis sandbox path raw ABI and pointer validation",
                 rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("authinfo"):
         # op-gf6.5: authinfo by the executed vnode's path inside the caller's jail. The test
         # image has no /system/sys; the listed path is staged and removed here. A symlink resolves
         # to the listed file; a chroot does not change the path, a jail strips its root. A title
@@ -756,6 +972,7 @@ def main():
         r.check("native 587/607/610 and sysctl keep FreeBSD semantics",
                 rcs.get("native-rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("dynlib"):
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
         r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
              " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")
@@ -910,6 +1127,7 @@ def main():
         r.check("a crashing Sony process dumps an ELF core", rc_of(o).get("core-type-rc") == 0
                 and rc_of(o).get("core-machine-rc") == 0, o)
 
+    if r.group("trace"):
         o = r.sh("sleep 2; kill %1; wait; cat /tmp/dt.out")
         for want, what in [
             (r"DT entry orbis_mdbg_service 7 [0-9a-f]+ [0-9a-f]+", "systrace: mdbg_service entry with op 7"),
@@ -944,6 +1162,11 @@ def main():
         r.check("unsupported mmap bit logged", kernel_in(o, "unsupported mmap: prot 0x41 flags 0x1002"), o)
         r.check("unsupported mdbg op logged", kernel_in(o, "unsupported mdbg_service: op 3"), o)
 
+    if r.selected is not None and "trace" not in r.selected:
+        r.group("setup")
+        r.sh("kill %1; wait")
+
+    if r.group("hardening"):
         # Hardening (op-5xv.6).
         for fixture, name in (
             ("badentry", "imgact_sce refuses an entry outside the text segment"),
@@ -992,6 +1215,7 @@ def main():
         v = rc_of(o)
         r.check("kern.sce.dynlib_maps while Sony processes come and go",
                 v.get("sysctl-fails") == 0 and v.get("syscalls-fails") == 0, o)
+    if r.group("modules"):
         # Unload and reload orbis.ko, which the loader loaded at boot. The block ends with the
         # module state it started with (orbis, systrace_orbis and sdt loaded), so later steps
         # keep the DTrace provider. Every result is read from a `name=value` line of its own
@@ -1026,13 +1250,86 @@ def main():
         r.check("systrace_orbis and sdt are loaded again (module state restored)",
                 v.get("dtrace-reload-rc") == 0, o)
 
-        c.send("poweroff\r")
-        c.expect(r"Uptime|Powering off|halted", 300)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Orbis VM checks. The full tools/check.sh all gate "
+                                 "is mandatory before every merge.",
+                                 epilog="Exit status: 0 full pass (or successful --prepare-only); "
+                                 "1 failed checks, including partial runs; 5 partial pass (--only), "
+                                 "not a merge gate.")
+    ap.add_argument("--out", default=os.path.join(
+        os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj")),
+        "tests-orbis"))
+    ap.add_argument("--no-build", action="store_true", help="reuse <out>/extra")
+    ap.add_argument("--no-image", action="store_true",
+                    help="explicitly reuse an image; caller must ensure its kernel/payloads are current")
+    ap.add_argument("--ps4abi", default=os.environ.get(
+        "PS4ABI_CONSOLE_RUN", os.path.expanduser("~/src/orbis-ports/ps4-abi-console-run")))
+    ap.add_argument("--only", action="append", default=[], metavar="GROUP|IMAGE|RECORD",
+                    help="development subset (repeatable); full gate required before every merge")
+    ap.add_argument("--prepare-only", action="store_true", help="build payloads and image, no VM")
+    ap.add_argument("--typed", action="store_true", help="legacy transport for timing comparison")
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+
+    profile = Profile()
+    with profile.phase("payload build"):
+        if not a.no_build:
+            subprocess.run([sys.executable, os.path.join(HERE, "build.py"), "--out", a.out,
+                            "--ps4abi", a.ps4abi], check=True, stdout=subprocess.DEVNULL)
+    with open(os.path.join(a.out, "payloads.json")) as f:
+        manifest = json.load(f)
+    with open(os.path.join(REPO, "contracts", "orbis", "syscalls.toml"), "rb") as f:
+        records = tomllib.load(f).get("syscall", [])
+    all_plan = make_plan(manifest)
+    try:
+        selected = select_groups(a.only, all_plan, records)
+    except ValueError as e:
+        ap.error(str(e))
+    plan = make_plan(manifest, selected)
+    plan.bind(all_plan)
+    if not a.typed and not a.no_image:
+        all_plan.pack(os.path.join(a.out, "extra"))
+    with profile.phase("image build"):
+        if not a.no_image:
+            env = dict(os.environ, IMAGE_EXTRA=os.path.join(a.out, "extra"))
+            with open(os.path.join(a.out, "mkimage.log"), "w") as f:
+                subprocess.run([os.path.join(REPO, "tools", "build", "mkimage.sh")], env=env,
+                               check=True, stdout=f, stderr=subprocess.STDOUT)
+    profile.write(a.out, "prepare-profile.json" if a.prepare_only else "profile.json")
+    if a.prepare_only:
+        return 0
+    if selected is not None:
+        print("PARTIAL Orbis run; full gate required before every merge. Groups: "
+              + ", ".join(sorted(selected)))
+
+    log = open(os.path.join(a.out, "console.log"), "wb")
+    results = os.path.join(a.out, "results.log")
+    if os.path.exists(results):
+        os.remove(results)  # never read a previous run's frames before QEMU truncates the file
+    c = Console([os.path.join(REPO, "tools", "qemu", "run.sh")], log,
+                env=dict(os.environ, RESULTS=results))
+    ch = Channel(results, c)
+    r = Run(c, ch, plan=None if a.typed else plan, selected=selected, profile=profile)
+    try:
+        with profile.phase("boot and login"):
+            c.expect(r"login: ", 900)
+            c.send("root\r")
+            c.expect(r"root@[^ ]+:~ # ", 120)
+        with profile.phase("session setup"):
+            r.start_session()
+        guest_checks(r, manifest)
+
+        with profile.phase("poweroff to uptime"):
+            c.send("poweroff\r")
+            c.expect(r"Uptime|Powering off|halted", 300)
         # FreeBSD prints the uptime before the shutdown_post_sync/final handlers run: watch the
         # console until QEMU exits (-no-reboot), so a panic in them is not missed.
-        c.wait_exit(120)
+        with profile.phase("wait_exit"):
+            c.wait_exit(120)
         ch.check_panic()
-    except (TimeoutError, EOFError, RuntimeError, OSError) as e:
+    except (TimeoutError, EOFError, RuntimeError, OSError, IndexError) as e:
         r.check("console session", False, f"{e!r} after {c.elapsed():.1f}s")
     finally:
         c.quit()
@@ -1041,7 +1338,11 @@ def main():
 
     # The experiments' klogs, cut the way the console's are.
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    r.group_name = "experiments"
     for name in ("hello601", "hello", "pages16k"):
+        producer = "pages" if name == "pages16k" else "experiments"
+        if selected is not None and producer not in selected:
+            continue
         lines = klog.cut(r.klog_lines, name)
         d = os.path.join(a.out, "runs", f"{date}-{name}")
         os.makedirs(d, exist_ok=True)
@@ -1070,33 +1371,35 @@ def main():
 
     # S04 differential: the kernel's binding, TLS offsets and init against the host oracle that
     # reads the same images (tests/orbis/dynlib_oracle.py).
+    r.group_name = "dynlib"
     try:
         import dynlib_oracle
+        if selected is not None and "dynlib" not in selected:
+            raise StopIteration
         want = dynlib_oracle.expected(os.path.join(a.out, "extra", "root", "orbis", "dynlib"))
         got = [l[l.find("<118>"):].strip() for l in klog.text_of(
             [x.decode("utf-8", "replace") for _, x in r.klog_lines]) if "<118>sce.dynlib" in l]
         for w in want:
             r.check(f"S04 oracle: {w[len('<118>sce.dynlib '):][:70]}", w in got, f"got {got}")
+    except StopIteration:
+        pass
     except Exception as e:  # noqa: BLE001
         r.check("S04 oracle", False, repr(e))
 
-    # Every live record whose test names a check (`<file>#<check name>`) needs that check passed
-    # in this run (docs/research/m1-syscall-table.md, point 4).
-    with open(os.path.join(REPO, "contracts", "orbis", "syscalls.toml"), "rb") as f:
-        records = tomllib.load(f).get("syscall", [])
-    anchored = [x for x in records if x.get("status") in ("partial", "implemented")
-                and "#" in x.get("test", "")]
-    unmet = [f"{x['nr']} {x['test']}" for x in anchored
-             if tuple(x["test"].split("#", 1)) not in r.passed]
-    r.check(f"contracts: the check each live record names passed ({len(anchored)} named)",
-            not unmet, "; ".join(unmet))
+    if r.plan is not None and r.n != len(r.plan.commands):
+        r.check("all packed steps executed", False, f"{r.n}/{len(r.plan.commands)}")
+    r.group_name = "contracts"
+    coverage = contract_coverage(r, records, selected, all_plan)
+    Path(a.out, "coverage.json").write_text(json.dumps(coverage, indent=2) + "\n")
+    profile.write(a.out)
 
     with open(os.path.join(a.out, "checks.txt"), "w") as f:
         for name, ok, detail in r.results:
             f.write(f"{'PASS' if ok else 'FAIL'}  {name}\n")
     failed = [n for n, ok, _ in r.results if not ok]
-    print(f"{len(r.results) - len(failed)}/{len(r.results)} checks passed")
-    return 1 if failed else 0
+    print(f"{len(r.results) - len(failed)}/{len(r.results)} checks passed"
+          + (" (PARTIAL; not a merge gate)" if selected is not None else ""))
+    return 1 if failed else (5 if selected is not None else 0)
 
 
 if __name__ == "__main__":

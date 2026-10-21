@@ -127,8 +127,6 @@ npid=$!
 # Each open pairs with the child's (the child opens its input, then its output).
 exec 3>"$D/o_in" 4>"$D/n_in" 5<"$D/o_out" 6<"$D/n_out"
 
-emuls=$(ps -o emul= -p "$opid"; ps -o emul= -p "$npid")
-echo "parallel: emul of orbis/native: $(echo $emuls)"
 echo "parallel: pids orbis $opid native $npid"
 
 k=1
@@ -136,6 +134,13 @@ while [ $k -le $((ROUNDS + 1)) ]; do
 	until_line 5 "orbis: round $k blocked"
 	until_line 6 "native: round $k blocked"
 	both_blocked $k
+	if [ "$k" -eq 1 ]; then
+		# FIFO opens happen in the child shell before jexec/exec. Only the child output
+		# and blocked syscalls prove both execs have completed. Keep them blocked while
+		# sampling the personalities, before giving either process its first token.
+		emuls=$(ps -o emul= -p "$opid"; ps -o emul= -p "$npid")
+		echo "parallel: emul of orbis/native: $(echo $emuls)"
+	fi
 	if [ $k -le $ROUNDS ]; then
 		echo t >&3
 		echo t >&4

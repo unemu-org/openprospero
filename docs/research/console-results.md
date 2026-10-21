@@ -1,5 +1,10 @@
 # Wyniki testów Orbis poza konsolą (op-57b)
 
+Aktualizacja op-zt3: polecenia wraz z ramkami są teraz pakowane do obrazu i wykonywane przez
+krótkie `f3 <nr>` w tej samej powłoce. Nonce jest podstawiany raz przy starcie sesji; ramki,
+wycinki dmesg i wykrywanie paniki pozostają takie jak opisano poniżej.
+[Pomiary i wybór testów](gate-speed.md).
+
 ## Problem
 
 `tests/orbis/run.py` uruchamia programy testowe w maszynie QEMU i do tej pory czytał ich wyniki

@@ -1,0 +1,177 @@
+check,group,last_step,before_completed_s,after_completed_s,before_since_previous_check_s,after_since_previous_check_s,before_passed,after_passed
+result channel: COM2 is no console and only script(1) writes it,setup,0,23.3703,21.8417,23.3703,21.8417,True,True
+orbis.ko is loaded at boot,setup,1,25.374,21.9018,2.0038,0.0602,True,True
+systrace_orbis and sdt load beside orbis,setup,2,29.2454,22.1256,3.8714,0.2238,True,True
+op-gf6.24: the Sony jail runs with the parameters of tools/build/jail.conf,setup,3,33.156,22.1885,3.9106,0.0629,True,True
+dtrace starts,setup,4,52.052,23.3066,18.896,1.1181,True,True
+syscalls image: every check passes,syscalls,5,53.8269,23.4303,1.7749,0.1238,True,True
+"M2 static fake SELF runs without libkernel, with exactly the ELF stdout",self,6,60.0535,23.5755,6.2266,0.1452,True,True
+"M2 self-bad/compressed: 32 ENOEXEC at the expected branch, own state unchanged",self,7,70.6087,25.0704,10.5552,1.4949,True,True
+"M2 self-bad/count-overflow: 32 ENOEXEC at the expected branch, own state unchanged",self,8,81.16,26.5575,10.5513,1.487,True,True
+"M2 self-bad/count-zero: 32 ENOEXEC at the expected branch, own state unchanged",self,9,91.6843,28.1061,10.5243,1.5486,True,True
+"M2 self-bad/dynamic-outside-dynlibdata: 32 ENOEXEC at the expected branch, own state unchanged",self,10,102.4847,29.6622,10.8003,1.5562,True,True
+"M2 self-bad/elf-magic: 32 ENOEXEC at the expected branch, own state unchanged",self,11,113.1222,31.2182,10.6375,1.556,True,True
+"M2 self-bad/empty-text-first: 32 ENOEXEC at the expected branch, own state unchanged",self,12,123.7369,32.7554,10.6147,1.5372,True,True
+"M2 self-bad/encrypted: 32 ENOEXEC at the expected branch, own state unchanged",self,13,134.3722,34.3072,10.6353,1.5518,True,True
+"M2 self-bad/filesz-above-memsz: 32 ENOEXEC at the expected branch, own state unchanged",self,14,145.1052,35.8629,10.733,1.5557,True,True
+"M2 self-bad/header-size: 32 ENOEXEC at the expected branch, own state unchanged",self,15,155.7667,37.4288,10.6615,1.5659,True,True
+"M2 self-bad/invalid-entry: 32 ENOEXEC at the expected branch, own state unchanged",self,16,166.4127,38.9853,10.646,1.5564,True,True
+"M2 self-bad/logical-overlap: 32 ENOEXEC at the expected branch, own state unchanged",self,17,177.0771,40.5848,10.6644,1.5995,True,True
+"M2 self-bad/magic: 32 ENOEXEC at the expected branch, own state unchanged",self,18,187.6727,42.1333,10.5956,1.5485,True,True
+"M2 self-bad/metadata-link: 32 ENOEXEC at the expected branch, own state unchanged",self,19,198.3448,43.6731,10.672,1.5397,True,True
+"M2 self-bad/offset-wrap: 32 ENOEXEC at the expected branch, own state unchanged",self,20,208.9941,45.2351,10.6493,1.5621,True,True
+"M2 self-bad/overlap: 32 ENOEXEC at the expected branch, own state unchanged",self,21,219.5864,46.7896,10.5923,1.5545,True,True
+"M2 self-bad/past-eof: 32 ENOEXEC at the expected branch, own state unchanged",self,22,230.2068,48.3449,10.6204,1.5553,True,True
+"M2 self-bad/phnum-overflow: 32 ENOEXEC at the expected branch, own state unchanged",self,23,240.8474,49.8992,10.6406,1.5543,True,True
+"M2 self-bad/physical-misalignment: 32 ENOEXEC at the expected branch, own state unchanged",self,24,251.6783,51.4405,10.8309,1.5413,True,True
+"M2 self-bad/provider-duplicate: 32 ENOEXEC at the expected branch, own state unchanged",self,25,262.4388,53.0059,10.7605,1.5653,True,True
+"M2 self-bad/provider-missing: 32 ENOEXEC at the expected branch, own state unchanged",self,26,273.1186,54.56,10.6798,1.5542,True,True
+"M2 self-bad/provider-out-of-range: 32 ENOEXEC at the expected branch, own state unchanged",self,27,283.8749,56.114,10.7563,1.554,True,True
+"M2 self-bad/reserved: 32 ENOEXEC at the expected branch, own state unchanged",self,28,294.3801,57.6705,10.5052,1.5564,True,True
+"M2 self-bad/retail-profile: 32 ENOEXEC at the expected branch, own state unchanged",self,29,305.011,59.2697,10.6309,1.5992,True,True
+"M2 self-bad/segment-size: 32 ENOEXEC at the expected branch, own state unchanged",self,30,315.6146,60.825,10.6036,1.5553,True,True
+"M2 self-bad/size: 32 ENOEXEC at the expected branch, own state unchanged",self,31,326.1768,62.4175,10.5622,1.5925,True,True
+"M2 self-bad/truncated-header: 32 ENOEXEC at the expected branch, own state unchanged",self,32,336.856,63.9754,10.6792,1.5579,True,True
+"M2 self-bad/truncated-payload: 32 ENOEXEC at the expected branch, own state unchanged",self,33,347.5971,65.5643,10.7411,1.5889,True,True
+"M2 self-bad/truncated-table: 32 ENOEXEC at the expected branch, own state unchanged",self,34,358.444,67.1226,10.8469,1.5582,True,True
+"M2 self-bad/uncovered-phdr: 32 ENOEXEC at the expected branch, own state unchanged",self,35,369.1127,68.7158,10.6687,1.5932,True,True
+"M2 self-bad/virtual-overlap: 32 ENOEXEC at the expected branch, own state unchanged",self,36,379.7654,70.2683,10.6527,1.5525,True,True
+exp-loader runs hello601,experiments,37,388.5368,70.4524,8.7714,0.1841,True,True
+exp-loader runs ps4-abi's hello,experiments,38,397.2773,70.6333,8.7405,0.1809,True,True
+S07 pages: 16 KiB page semantics,memory,39,398.9972,70.7032,1.7199,0.0698,True,True
+Sony mmap bits and native MAP_GUARD isolation,memory,40,401.7504,70.8303,2.7532,0.1271,True,True
+Orbis direct memory fresh shell exec 1,dmem,42,405.8424,71.4177,4.0921,0.5875,True,True
+Orbis direct memory fresh shell exec 2,dmem,43,407.644,71.541,1.8015,0.1232,True,True
+Orbis direct memory fresh shell exec 3,dmem,44,409.5314,71.6678,1.8874,0.1268,True,True
+Orbis direct memory fresh shell exec 4,dmem,45,411.3139,71.7595,1.7826,0.0917,True,True
+direct memory dmem_native after repeated Orbis exit,dmem,46,413.1526,71.8849,1.8387,0.1254,True,True
+direct memory dmem_driver after repeated Orbis exit,dmem,47,415.2223,72.0114,2.0697,0.1265,True,True
+Orbis direct memory slice 1 and native device isolation,dmem,48,417.507,72.5002,2.2847,0.4888,True,True
+IPMI two Orbis processes: normal,ipmi,49,430.0249,72.6248,12.5178,0.1246,True,True
+IPMI two Orbis processes: reject,ipmi,50,442.5181,72.747,12.4932,0.1221,True,True
+IPMI two Orbis processes: terminate,ipmi,51,455.8924,72.9205,13.3743,0.1736,True,True
+IPMI two Orbis processes: serverdeath,ipmi,52,469.6722,73.0445,13.7798,0.1239,True,True
+IPMI two Orbis processes: clientdeath,ipmi,53,484.032,73.1681,14.3599,0.1237,True,True
+IPMI two Orbis processes: signal-invoke,ipmi,54,498.3862,73.3448,14.3541,0.1767,True,True
+IPMI EINTR: signal-receive,ipmi,55,509.9154,73.4677,11.5292,0.1228,True,True
+IPMI EINTR: signal-connect,ipmi,56,521.4082,73.5948,11.4928,0.1271,True,True
+IPMI native ABI rejection,ipmi,57,523.0457,73.6656,1.6375,0.0708,True,True
+Orbis mname ranges and native 588 isolation,mname,58,525.3449,73.7875,2.2992,0.1219,True,True
+S07 pages16k payload runs in the VM,pages,59,534.062,73.9641,8.7171,0.1766,True,True
+S07 munmap of 4 KiB removes the whole 16 KiB page (read faults),pages,60,542.8045,74.2033,8.7425,0.2391,True,True
+S07 mprotect inside a 16 KiB page covers the whole page,pages,61,544.6348,74.3297,1.8303,0.1264,True,True
+"op-s98.14: no two mappings of a Sony process share a 16 KiB page (MAP_STACK region, fixed 2 MiB main stack with a 16 KiB guard under RLIMIT_STACK 200 KiB and 8 MiB); widened munmap and mprotect change only the named mapping; wrapping ranges fail EINVAL",pages,62,548.5633,74.4523,3.9286,0.1226,True,True
+"op-s98.14: a FreeBSD process keeps FreeBSD's MAP_STACK, stack limit and shared page",pages,63,551.0588,74.5812,2.4954,0.1289,True,True
+op-s98.14: kern.proc.rlimit lowering a Sony process's RLIMIT_STACK to 200 KiB reads 192 KiB and makes only the stack below top - 192 KiB inaccessible (16 KiB-aligned); no other mapping changes,pages,64,557.798,74.8715,6.7392,0.2903,True,True
+"op-s98.14: unprivileged, a Sony process's stack limit cannot be raised above the inherited hard limit, not even after lowering it (no elevation through orbis_fixlimit)",pages,65,566.2156,75.2148,8.4176,0.3433,True,True
+op-s98.14: RLIMIT_AS too low for the 2 MiB stack fails the Sony exec with ENOMEM; a larger one runs it,pages,66,569.6127,75.3295,3.3972,0.1147,True,True
+"S03 events: equeue on kqueue, Sony filters translated",events,67,571.3738,75.4543,1.7611,0.1248,True,True
+namedobj image run 1: every check passes,namedobj,68,573.6867,76.0598,2.3128,0.6056,True,True
+namedobj image run 2: every check passes,namedobj,69,575.9911,76.7115,2.3045,0.6517,True,True
+parallel: 601 in the Orbis process prints its klog line (mdbg_service),parallel,70,587.0703,78.2974,11.0791,1.5859,True,True
+"parallel: an Orbis and a FreeBSD process blocked in their own syscalls at once, in every round",parallel,70,587.0703,78.2975,0.0,0.0001,True,True
+parallel: emul shows Orbis ELF64 and FreeBSD ELF64 side by side,parallel,70,587.0703,78.2975,0.0,0.0,False,True
+"parallel: an Orbis child of a FreeBSD shell, killed by SIGTERM, reported to its parent, and its table freed",parallel,70,587.0704,78.2976,0.0001,0.0001,True,True
+privileged image: every check passes,privileged,71,589.0194,78.3698,1.949,0.0722,True,True
+op-gf6.24: in the jail a Sony process is denied every live path to a privilege and sees no prison0 process (ENOSYS where the call is not live yet),jail,72,593.3827,78.4787,4.3633,0.1089,True,True
+op-gf6.24: the Sony process's kern.hostname write changed neither hostname,jail,72,593.3827,78.4787,0.0,0.0,True,True
+op-gf6.24: a native root process in prison0 passes the same probes,jail,73,595.3166,78.5506,1.9339,0.0719,True,True
+"op-gf6.24: exec of a Sony image in prison0 fails EPERM, logged, caller unchanged",jail,74,606.3389,80.1747,11.0223,1.6241,True,True
+clocks image: every check passes,clocks,75,608.2805,80.3034,1.9416,0.1286,True,True
+start_syscalls image: every check passes,start_syscalls,76,612.1843,80.4388,3.9038,0.1355,True,True
+start_syscalls: 121 writev emits exactly both vectors,start_syscalls,76,612.1843,80.4389,0.0,0.0,True,True
+start_syscalls_native image: every check passes,start_syscalls,77,615.8758,80.5624,3.6915,0.1235,True,True
+start_syscalls_native: 121 writev emits exactly both vectors,start_syscalls,77,615.8758,80.5625,0.0,0.0001,True,True
+Sony and native sysctl namespaces,sysctl,78,622.2924,80.6911,6.4165,0.1285,True,True
+Orbis sandbox path raw ABI and pointer validation,sandbox,79,624.1194,80.7888,1.827,0.0978,True,True
+"Orbis authinfo: title, listed path, symlink, chroot and jail",authinfo,80,636.8334,80.9674,12.7141,0.1786,True,True
+a title reading machdep.idps gets SIGSYS after name2oid succeeds,authinfo,80,636.8334,80.9674,0.0,0.0,True,True
+native 587/607/610 and sysctl keep FreeBSD semantics,authinfo,80,636.8334,80.9674,0.0,0.0,True,True
+S04 dynlib_test: every check passes,dynlib,82,649.3506,81.3185,12.5172,0.3511,True,True
+M2 DT_NEEDED: common shadows a different priv copy,dynlib,82,649.3506,81.3186,0.0,0.0,True,True
+M2 DT_NEEDED: common module resolves a priv-only dependency,dynlib,83,661.9754,81.5223,12.6248,0.2037,True,True
+dynlib hardening: 594 of a module relocating its text fails ENOEXEC,dynlib,83,661.9755,81.5224,0.0001,0.0001,True,True
+dynlib hardening: the failed 594 left nothing behind (592 count unchanged),dynlib,83,661.9755,81.5224,0.0,0.0,True,True
+dynlib hardening: 594 of a module with a PT_LOAD not on a 16 KiB page fails ENOEXEC,dynlib,83,661.9755,81.5224,0.0,0.0,True,True
+dynlib hardening: 594 of a module whose strtab is outside DYNLIBDATA fails ENOEXEC,dynlib,83,661.9756,81.5225,0.0,0.0,True,True
+dynlib hardening: 594 of a FIFO fails at once,dynlib,83,661.9756,81.5225,0.0,0.0,True,True
+dynlib hardening: 594 of a device fails EACCES,dynlib,83,661.9756,81.5225,0.0,0.0,True,True
+dynlib hardening: 594 from a noexec mount fails EACCES,dynlib,83,661.9756,81.5225,0.0,0.0,True,True
+dynlib hardening: 594 of a directory fails EACCES,dynlib,83,661.9756,81.5225,0.0,0.0,True,True
+"dynlib hardening: the last 595 retires the handle (608 and 595 ESRCH, 592 lists 3)",dynlib,83,661.9756,81.5225,0.0,0.0,True,True
+dynlib hardening: 594 again loads a fresh copy with a new handle; code bound to the old one still runs,dynlib,83,661.9756,81.5225,0.0,0.0,True,True
+M2 dynamic exec: 585 selects /system/common/lib through the libkernel test double and 594,dynlib,83,661.9756,81.5225,0.0,0.0,True,True
+"M2 dynamic exec: exec entered libkernel, relocated its private dependency and reached AT_ENTRY",dynlib,83,661.9756,81.5226,0.0,0.0,True,True
+"M2 dynamic exec: libkernel preserves argc, argv and their terminator",dynlib,83,661.9756,81.5226,0.0,0.0,True,True
+"M2 dynamic exec: libkernel preserves envp, AT_ENTRY, AT_BASE and 16 KiB auxv",dynlib,83,661.9756,81.5226,0.0,0.0,True,True
+"M2 dynamic exec: 592 get_list: exec, libkernel, testmod and libkernel-only bootdep",dynlib,83,661.9757,81.5226,0.0,0.0,True,True
+"M2 dynamic exec: repeated 599 preserves objects, refs and relocated imports",dynlib,83,661.9757,81.5226,0.0,0.0,True,True
+M2 dynamic exec: 595 refuses the last exec libkernel reference with EBUSY,dynlib,83,661.9757,81.5226,0.0,0.0,True,True
+M2 dynamic exec: 594 of a libkernel alias reuses handle 8193,dynlib,83,661.9757,81.5226,0.0,0.0,True,True
+M2 dynamic exec: 595 drops an extra libkernel reference without retiring the exec role,dynlib,83,661.9757,81.5226,0.0,0.0,True,True
+M2 dynamic exec: 649 of libkernel returns its own module parameters,dynlib,83,661.9757,81.5227,0.0,0.0,True,True
+M2 dynamic exec: 594 maps a generated fake SELF module through the shared reader,dynlib,83,661.9757,81.5227,0.0,0.0,True,True
+M2 dynamic exec: fake SELF module has working RELATIVE and JUMP_SLOT relocations,dynlib,83,661.9757,81.5227,0.0,0.0,True,True
+"M2 dynamic exec: 593 exec, libkernel and testmod bytes match 608 and fingerprint fixtures; tail untouched",dynlib,83,661.9757,81.5227,0.0,0.0,True,True
+M2 dynamic exec: 593 bad sizes return EINVAL without changing any bytes (ASSUMED),dynlib,83,661.9757,81.5227,0.0,0.0,True,True
+M2 dynamic exec: 593 bad handles return ESRCH without changing any bytes (ASSUMED),dynlib,83,661.9757,81.5227,0.0,0.0,True,True
+M2 dynamic exec: 593 unreadable size and unwritable output return EFAULT (ASSUMED),dynlib,83,661.9758,81.5228,0.0,0.0,True,True
+M2 dynamic exec: 593 rejects the retired testmod handle with ESRCH (ASSUMED),dynlib,83,661.9758,81.5228,0.0,0.0,True,True
+M2 libkernel double reaches its pre-599 marker,dynlib,83,661.9758,81.5228,0.0,0.0,True,True
+"M2 unresolved JMP_SLOT: 599 succeeds, exact sentinels, only callers die SIGBUS",dynlib,84,665.1052,82.0053,3.1294,0.4825,True,True
+M2 dynamic fake SELF runs through libkernel and passes every dynlib check,dynlib,85,674.8266,82.2522,9.7214,0.247,True,True
+M2 libkernel absolute symlink and dot-dot resolve within the process root,dynlib,86,681.414,82.3769,6.5874,0.1247,True,True
+M2 libkernel lookup cannot escape chroot via an absolute symlink to a host file,dynlib,87,685.0444,82.8783,3.6304,0.5014,True,True
+"M2 missing libkernel in the process root fails after exec mapping, without fallback",dynlib,88,688.4751,83.3779,3.4307,0.4996,True,True
+M2 libkernel not-module: expected refusal and complete rollback after 16 attempts,dynlib,89,700.0754,84.9605,11.6004,1.5826,True,True
+M2 libkernel after-libkernel: expected refusal and complete rollback after 16 attempts,dynlib,90,711.7795,86.5776,11.7041,1.6171,True,True
+M2 malformed dynamic table after mapping executable rolls back on every attempt,dynlib,91,725.1318,88.209,13.3523,1.6314,True,True
+M2 partial relocation failure persists across 32 retries without changing slot/list/refs,dynlib,92,732.7284,89.0909,7.5965,0.8819,True,True
+a crashing Sony process dumps an ELF core,dynlib,93,737.0743,89.5387,4.346,0.4478,True,True
+systrace: mdbg_service entry with op 7,trace,94,741.8726,92.1114,4.7982,2.5726,True,True
+systrace: mdbg_service(3) ENOSYS,trace,94,741.8726,92.1114,0.0,0.0,True,True
+systrace: mmap arguments,trace,94,741.8726,92.1114,0.0,0.0,True,True
+systrace: mmap unknown prot EINVAL,trace,94,741.8726,92.1114,0.0,0.0,True,True
+systrace: munmap errno,trace,94,741.8726,92.1114,0.0,0.0,True,True
+systrace: write result,trace,94,741.8726,92.1114,0.0,0.0,True,True
+orbis:::nosys inside the table,trace,94,741.8726,92.1115,0.0,0.0,True,True
+orbis:::nosys beyond the table,trace,94,741.8726,92.1115,0.0,0.0,True,True
+sce:::mdbg-out-text,trace,94,741.8726,92.1115,0.0,0.0,True,True
+systrace: 599,trace,94,741.8727,92.1115,0.0,0.0001,True,True
+systrace: libkernel enters 599,trace,94,741.8727,92.1116,0.0,0.0001,True,True
+systrace: 608,trace,94,741.8728,92.1117,0.0,0.0001,True,True
+systrace: 591 ESRCH,trace,94,741.8728,92.1117,0.0001,0.0001,True,True
+systrace: 363 kevent,trace,94,741.8729,92.1118,0.0,0.0,True,True
+M2 systrace: initial partial-relocation 599 and all 32 retries return ENOEXEC,trace,94,741.873,92.1119,0.0001,0.0001,True,True
+"parallel: syscall:orbis fired for parallel_orbis (dynlib_dlsym) and syscall:freebsd for parallel_native (setcred), by their pids",trace,94,741.8731,92.112,0.0001,0.0001,True,True
+parallel: the Orbis process's 304 logged as an unknown syscall,trace,95,743.7962,92.3992,1.9231,0.2872,True,True
+unknown syscall logged,trace,95,743.7966,92.3997,0.0004,0.0004,True,True
+unsupported mmap bit logged,trace,95,743.7967,92.3998,0.0001,0.0002,True,True
+unsupported mdbg op logged,trace,95,743.7968,92.4,0.0001,0.0001,True,True
+imgact_sce refuses an entry outside the text segment,hardening,96,755.2481,94.0248,11.4512,1.6248,True,True
+M2 empty LOAD X before real text is refused before VM replacement,hardening,97,766.9835,95.6005,11.7355,1.5757,True,True
+a refused Sony exec from a native shell frees its table (no sce_dynlib leak),hardening,98,772.607,96.9595,5.6234,1.3591,True,True
+dynlib hardening: an executable with a PT_LOAD not on a 16 KiB page is refused (ENOEXEC),hardening,100,776.8334,97.5429,4.2265,0.5834,True,True
+dynlib hardening: an executable with two PT_LOADs on one 16 KiB page is refused (ENOEXEC),hardening,101,778.7805,97.6804,1.947,0.1375,True,True
+dynlib hardening: an executable with a p_offset + p_filesz that wraps around 2^64 is refused (ENOEXEC),hardening,102,780.7459,97.8008,1.9655,0.1204,True,True
+dynlib hardening: an executable with a PT_TLS alignment that is not a power of 2 is refused (ENOEXEC),hardening,103,782.7299,97.9377,1.984,0.1369,True,True
+dynlib hardening: an executable with two PT_TLS is refused (ENOEXEC),hardening,104,784.6625,98.0778,1.9326,0.14,True,True
+dynlib hardening: refused executables free their table,hardening,105,786.9472,98.6013,2.2847,0.5236,True,True
+dynlib hardening: the refused text relocation is logged,hardening,106,789.246,98.7413,2.2988,0.14,True,True
+kern.sce.dynlib_maps while Sony processes come and go,hardening,107,795.8154,99.878,6.5694,1.1367,True,True
+"systrace_orbis unloads, so only a Sony process can hold orbis",modules,108,805.76,100.1436,9.9445,0.2655,True,True
+spin is running before the unload (bounded poll),modules,108,805.76,100.1436,0.0,0.0,True,True
+kldunload orbis refused while a Sony process runs,modules,108,805.76,100.1436,0.0,0.0,True,True
+spin is gone before the second unload (bounded poll),modules,108,805.76,100.1436,0.0,0.0,True,True
+kldunload of the boot-loaded orbis succeeds once no Sony process is left,modules,108,805.76,100.1437,0.0,0.0,True,True
+without orbis.ko a Sony image does not run,modules,108,805.76,100.1437,0.0,0.0,True,True
+orbis loads again and runs the syscalls image,modules,108,805.76,100.1437,0.0,0.0,True,True
+systrace_orbis and sdt are loaded again (module state restored),modules,108,805.76,100.1437,0.0,0.0,True,True
+hello601 klog equals tests/experiments/hello601.expected,experiments,108,813.7569,108.2643,7.9969,8.1206,True,True
+S04 oracle: object handle 0x0 name main tls_index 0x1 tls_offset 0x20 init 0x0 seg,dynlib,108,813.759,108.267,0.0022,0.0027,True,True
+S04 oracle: object handle 0x2001 name libkernel tls_index 0x0 tls_offset 0x0 init ,dynlib,108,813.759,108.267,0.0,0.0,True,True
+S04 oracle: object handle 0x1 name testmod tls_index 0x0 tls_offset 0x0 init 0x0 s,dynlib,108,813.759,108.267,0.0,0.0,True,True
+S04 oracle: object handle 0x2 name bootdep tls_index 0x0 tls_offset 0x0 init 0x0 s,dynlib,108,813.759,108.267,0.0,0.0,True,True
+S04 oracle: bind testmod_add testmod+0x10 testmod_name_ok testmod+0x30,dynlib,108,813.7591,108.267,0.0,0.0,True,True
+S04 oracle: tls tls_value tp-0x20 tls_zero tp-0x1c,dynlib,108,813.7591,108.267,0.0,0.0,True,True
+contracts: the check each live record names passed (40 named),contracts,108,813.7591,108.2671,0.0001,0.0001,True,True
