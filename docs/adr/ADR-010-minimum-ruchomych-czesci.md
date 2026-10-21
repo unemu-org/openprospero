@@ -26,6 +26,16 @@ w `15-ryzyka.md`), a spiki są w beads (epic `op-5ry`).
 
 Gdy spike o zasięgu „duży” obali swoją hipotezę.
 
+## Amendments
+
+- 2026-10-21 (owner decision, `op-gf6.24`): the privileges of Sony processes are limited by a FreeBSD
+  jail, which this ADR already names as the sandbox mechanism, and not by a MAC hook or per-syscall
+  adapters (this replaces D3 of `docs/research/m1-privileged.md`). The kernel refuses to exec a Sony
+  image outside a jail; no knob for prison0 (no legitimate case: test runner, SysCore boot under the
+  supervisor and manual eboot runs all use the jail). Step 1 adds no moving part: the jail is
+  described in `/etc/jail.conf` (`tools/build/jail.conf`) and created by `rc.d/jail`; `opsupervisor`
+  takes it over in op-gf6.20. Details: `docs/research/m3-sony-jail.md`.
+
 ## Źródła
 
 - [OpenProspero — plan techniczny v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), sekcja „Decyzje architektoniczne”.
@@ -35,3 +45,4 @@ Gdy spike o zasięgu „duży” obali swoją hipotezę.
 - Spike S17 (`op-5ry.21`): [s17-systrace-orbis.md](../research/s17-systrace-orbis.md).
 - Spike S18 (`op-5ry.22`): otwarty, bez notatki badawczej.
 - [ADR-004](ADR-004-kontrakt-dynlib.md).
+- `op-gf6.24`: [m3-sony-jail.md](../research/m3-sony-jail.md).

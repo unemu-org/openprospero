@@ -19,6 +19,7 @@
 #include <sys/exec.h>
 #include <sys/imgact.h>
 #include <sys/imgact_elf.h>
+#include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -30,6 +31,7 @@
 #include <sys/resourcevar.h>
 #include <sys/racct.h>
 #include <sys/sysent.h>
+#include <sys/syslog.h>
 #include <sys/vnode.h>
 
 #include <vm/vm.h>
@@ -150,6 +152,26 @@ sce_fixed_stack(struct image_params *imgp)
 	return (0);
 }
 
+/*
+ * The refusal of a Sony exec outside a jail: one kernel log line (about one a
+ * second: ppsratecheck() is unsynchronized, so concurrent refusals may each
+ * log; a loop of refused execs still cannot flood msgbuf) and the reason on
+ * the caller's terminal, as the activator's other refusals do.
+ */
+static void
+sce_exec_unjailed(struct thread *td, struct image_params *imgp)
+{
+	static struct timeval last;
+	static int curpps;
+
+	if (ppsratecheck(&last, &curpps, 1))
+		log(LOG_WARNING, "sce: pid %d (%s): exec of a Sony image outside "
+		    "a jail refused: %.96s\n", td->td_proc->p_pid,
+		    td->td_proc->p_comm,
+		    imgp->execpath != NULL ? imgp->execpath : "?");
+	uprintf("imgact_sce: a Sony image runs only inside a jail\n");
+}
+
 static int
 imgact_sce(struct image_params *imgp)
 {
@@ -202,6 +224,17 @@ imgact_sce(struct image_params *imgp)
 	if (sv == NULL) {
 		uprintf("imgact_sce: no Sony personality loaded\n");
 		return (ENOEXEC);
+	}
+	/*
+	 * A Sony process runs only inside a jail (op-gf6.24,
+	 * docs/research/m3-sony-jail.md): the jail is what limits its
+	 * privileges (prison_priv_check, process visibility, sysctl writes
+	 * only for CTLFLAG_PRISON). Refused before anything of the process
+	 * changes, so the caller gets the error and keeps running.
+	 */
+	if (!jailed(td->td_ucred)) {
+		sce_exec_unjailed(td, imgp);
+		return (EPERM);
 	}
 
 	VOP_UNLOCK(imgp->vp);

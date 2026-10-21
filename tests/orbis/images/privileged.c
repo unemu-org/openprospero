@@ -1,7 +1,7 @@
 /* op-5xv.8: the privileged-call policy for Sony processes (docs/research/m1-privileged.md).
  * The withheld numbers fail ENOSYS (they are UNIMPL, so nothing reaches FreeBSD's code, which
  * makes even reboot safe to call here); sysarch passes only the fsbase operations. One line per
- * check. Sysctl writes through 202 are a known gap (op-s98.11). Records:
+ * check. Sysctl writes through 202 are limited by the jail (op-gf6.24, jail_priv.c). Records:
  * contracts/orbis/syscalls.toml (withheld, 165).
  */
 #include "sce_test.h"

@@ -23,6 +23,17 @@ tłumaczenia ścieżek w kernelu: drzewo buduje się z mechanizmów FreeBSD.
   zapisywalnego `/common_temp`, `/priv/home`, `/sqlite` i widoków `/system_data`; gniazdo DiscMap
   i ścieżki zwracane przez usługi muszą być z tym spójne. ContentSearch przy pustym słowie
   przechodzi w lokalny tryb odzyskiwania — decyzja przy usługach (rozdział 08).
+- **Step 1 of the sandbox (op-gf6.24, owner decision 2026-10-21, `docs/research/m3-sony-jail.md`).**
+  Every Sony process already runs in a jail: `imgact_sce` refuses to exec a Sony image in prison0
+  (`EPERM`), and the VM image creates the jail `sony` at boot from `/etc/jail.conf`
+  (`tools/build/jail.conf`, `rc.d/jail`); Sony images start with `jexec sony`. The jail is what
+  limits the privileges of the root they run as (no hostname, routing, raw sockets, reserved ports,
+  mounts, mlock, time, nested jails, vnet or SysV IPC; securelevel 3; only its own processes
+  visible). State of step 1: `path = "/"`, so the jail still shares the host's file tree and `/dev`
+  (no devfs ruleset yet); root in the jail can read and write host files and read `/dev/mem` and
+  raw disks. Next steps: op-gf6.20 (the supervisor's own tree with nullfs, `/system` read-only, devfs
+  with a ruleset, and the `/common`, `/common_temp`, `/priv/home`, `/sqlite`, `/system_data` views
+  above) and op-gf6.25 (a title uid instead of root).
 - **Brak katalogu roboczego procesu** to semantyka konsoli (orbis-compat). Personality nie musi go
   usuwać; to zachowanie wynika z tego, jak init Sony uruchamia procesy. Mierzymy, zanim cokolwiek
   wymusimy.
@@ -45,6 +56,7 @@ tłumaczenia ścieżek w kernelu: drzewo buduje się z mechanizmów FreeBSD.
 | Układ jaila i punkty montowania | `runtime/supervisor/layout.toml` |
 | `cdev` urządzeń Sony (dmem, gc, VideoOut, …) | `sys/compat/orbis/dev/*` |
 | Reguły devfs dla jaila | `runtime/supervisor/devfs.rules` |
+| Jail step 1 (op-gf6.24): parameters | `tools/build/jail.conf` (installed as `/etc/jail.conf`) |
 
 ## Interfejsy
 

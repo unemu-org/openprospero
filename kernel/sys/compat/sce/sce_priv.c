@@ -1,23 +1,23 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Privileges a Sony process must not reach through calls that are live in
- * its table (op-5xv.8, docs/research/m1-privileged.md). Sony processes run
- * as whatever user starts them, root in the lab, so FreeBSD's own priv(9)
- * checks pass for them. This adapter closes one of the two live paths
- * measured; the other, sysctl writes through 202, is a known gap (op-s98.11,
- * owner decision 2026-10-19):
+ * 165 sysarch for Sony processes (op-5xv.8, docs/research/m1-privileged.md):
+ * only the operations Sony userspace reaches. orbdata shows one: libkernel's
+ * amd64_set_fsbase passes AMD64_SET_FSBASE (0x81); the get is its read-only
+ * pair. I386_SET_IOPERM fails EPERM; every other operation fails EINVAL, as an
+ * unknown one does in FreeBSD.
  *
- *  - 165 sysarch: only the operations Sony userspace reaches. orbdata shows
- *    one: libkernel's amd64_set_fsbase passes AMD64_SET_FSBASE (0x81); the
- *    get is its read-only pair. I386_SET_IOPERM fails EPERM (it would
- *    grant I/O port access); every other operation fails EINVAL, as an
- *    unknown one does in FreeBSD.
+ * Privileges are not this file's job any more. Since op-gf6.24 (owner
+ * decision 2026-10-21, docs/research/m3-sony-jail.md) a Sony image runs only
+ * inside a jail (imgact_sce refuses it in prison0), and the jail limits the
+ * live paths to privileges: prison_priv_check denies PRIV_IO, so
+ * I386_SET_IOPERM would fail EPERM without this adapter too. The adapter
+ * stays because the operation list is part of the 165 contract (an `adapter`
+ * record), not because of the privilege; no MAC hook and no further
+ * per-call privilege adapters are planned.
  *
  * Calls that are not live are withheld in the contract instead
- * (contracts/orbis/syscalls.toml `withheld`). If a third live call turns
- * out to reach a privilege, a mac_priv_check hook becomes the candidate
- * (one place instead of one adapter per call).
+ * (contracts/orbis/syscalls.toml `withheld`).
  */
 
 #include <sys/param.h>

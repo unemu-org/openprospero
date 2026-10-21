@@ -341,8 +341,14 @@ sysctl_sce_event_post(SYSCTL_HANDLER_ARGS)
 	raised = sce_event_post(req->td->td_proc, r.filter, r.ident, r.data);
 	return (raised > 0 ? 0 : ENOENT);
 }
+/*
+ * CTLFLAG_PRISON: Sony processes run only in a jail (op-gf6.24), where a
+ * sysctl without it needs PRIV_SYSCTL_WRITE, which prison_priv_check never
+ * grants. The hook acts on the calling Sony process only, so a jail-writable
+ * flag reaches nothing outside the caller. Test-only; removed by op-bmr.30.
+ */
 SYSCTL_PROC(_debug, OID_AUTO, sce_event_post,
-    CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_MPSAFE, NULL, 0,
+    CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_PRISON | CTLFLAG_MPSAFE, NULL, 0,
     sysctl_sce_event_post, "S,sce_event_post_req",
     "Raise a Sony kernel event on the calling Sony process (S03 test hook)");
 

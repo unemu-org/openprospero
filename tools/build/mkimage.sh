@@ -81,7 +81,11 @@ hostname="openprospero"
 dumpdev="NO"
 sendmail_enable="NONE"
 cron_enable="NO"
+jail_enable="YES"
+jail_list="sony"
 EOT
+# The jail every Sony process runs in (op-gf6.24): rc.d/jail creates it at boot from this file.
+add etc/jail.conf 0644 < "$REPO/tools/build/jail.conf"
 # orbis.ko loads at boot, so /root/orbis binaries run without kldload. systrace_orbis and sdt
 # (DTrace only) stay manual: kldload systrace_orbis sdt.
 add boot/loader.conf 0644 <<'EOT'

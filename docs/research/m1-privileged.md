@@ -193,6 +193,19 @@ wywołań. Nazwy pojawiają się tylko w listach eksportów i deklaracjach. Nie 
   konsola.
 - **D5:** eksperyment `tests/experiments/m1_privileged.c` napisany i uruchomiony.
 
+- **Amendment 2026-10-21 (owner decision, replaces D3; `op-gf6.24`,
+  [m3-sony-jail.md](m3-sony-jail.md)):** G-P1 and every later live path to a privilege are closed by
+  a FreeBSD jail, not by adapters (D3 as decided) and not by a MAC hook (the abandoned `op-gf6.23`,
+  branch `m3/mac-priv`). `imgact_sce` refuses to exec a Sony image in prison0 (`EPERM`), so every Sony
+  process is jailed; the jail `sony` (`tools/build/jail.conf`) denies what `prison_priv_check` denies,
+  hides prison0 processes and allows sysctl writes only for `CTLFLAG_PRISON`/`CTLFLAG_ANYBODY` OIDs.
+  This closes the 202 write gap (`op-s98.11`) with the probes `sysctl-write` and `sysctl-hostname` as
+  evidence. The 165 adapter stays as the operation contract; `debug.sce_event_post` became
+  `CTLFLAG_PRISON` (the hook acts on the caller only). The "third live call" trigger for a
+  `mac_priv_check` hook above no longer applies. Follow-up, not done here: inside the jail most of
+  the 18 `withheld` numbers are denied by the jail itself, so D1/D2 could shrink to kld*, chroot and
+  ktrace (plus a decision on setlogin and ptrace); m3-sony-jail.md §9.
+
 ### Wynik konsoli (MEASURED, PS4 11.00, 2026-10-19, `tests/experiments/m1_privileged.expected`)
 
 **Zastrzeżenie:** GoldHEN uruchamia payload w demonie systemowym (`ScePartyDaemon`), któremu sam

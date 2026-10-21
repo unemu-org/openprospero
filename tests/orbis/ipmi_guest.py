@@ -110,9 +110,12 @@ def signal_command(image, mode):
             + 'waitblocked "$s"\nkill -USR1 "$s"\nwait "$s"; echo signal-rc=$?; s=\ncat "$p.s"\n)')
 
 
-def check_ipmi(r, rc_of):
+def check_ipmi(r, rc_of, jail=''):
+    """jail: the command prefix that runs the two-image shells in the Sony jail (run.py J,
+    op-gf6.24); ipmi_native stays in prison0."""
+    pre = jail + ' ' if jail else ''
     for mode in ('normal', 'reject', 'terminate', 'serverdeath', 'clientdeath', 'signal-invoke'):
-        out = r.sh('timeout -k 2 20 sh -c ' + shell_quote(pair_command(mode)), timeout=40)
+        out = r.sh(pre + 'timeout -k 2 20 sh -c ' + shell_quote(pair_command(mode)), timeout=40)
         r.image('tests/orbis/images/ipmi_client.c', out)
         r.image('tests/orbis/images/ipmi_server.c', out)
         if mode == 'serverdeath':
@@ -124,7 +127,8 @@ def check_ipmi(r, rc_of):
                 good = good and rc_of(out).get('killed-client-rc') == 137
         r.check('IPMI two Orbis processes: ' + mode, good, out)
     for image, mode in (('ipmi_server', 'signal-receive'), ('ipmi_client', 'signal-connect')):
-        out = r.sh('timeout -k 2 20 sh -c ' + shell_quote(signal_command(image, mode)), timeout=40)
+        out = r.sh(pre + 'timeout -k 2 20 sh -c ' + shell_quote(signal_command(image, mode)),
+                   timeout=40)
         r.check('IPMI EINTR: ' + mode, rc_of(out).get('signal-rc') == 0
                 and 'ipmi EINTR in signal mcontext' in markers(out) and 'FAIL' not in out, out)
     out = r.sh('./ipmi_native; echo native-ipmi-rc=$?')

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -69,6 +70,58 @@ DTRACE = (
     " i=0; until grep -q DTRACE-READY /tmp/dt.out 2>/dev/null || [ $i -ge 120 ];"
     " do sleep 1; i=$((i+1)); done; echo dtrace-waited=$i"
 )
+
+# op-gf6.24: every Sony image runs in the jail "sony" (tools/build/jail.conf; rc.d/jail creates it
+# at boot), because the kernel refuses a Sony exec in prison0. jexec execs the command, so $! and
+# pgrep see the command's own pid; -d keeps the session's working directory; the environment
+# passes through. Native processes stay in prison0 unless they only drive Sony images.
+JAIL = "sony"
+J = f'jexec -d "$PWD" {JAIL}'
+
+# op-gf6.24: what the jail must deny a Sony process (tests/orbis/images/jail_priv.c). Key: (the
+# live calls the probe's result depends on; the errno in the jail once all of them are live in
+# contracts/orbis/syscalls.toml, ENOSYS before; the errno of the native root process in prison0).
+# The socket, cpuset and sched probes start checking the jail by themselves when op-gf6.21 makes
+# their calls live. Reasons: docs/research/m3-sony-jail.md, section 5.
+EPERM, ESRCH, EACCES, ENOSYS = 1, 3, 13, 78
+JAIL_PROBES = {
+    "sysctl-hostname": ((202,), EPERM, 0),   # CTLFLAG_PRISON, allow.set_hostname = false
+    "sysctl-write": ((202,), EPERM, 0),      # PRIV_SYSCTL_WRITE: never in a jail (op-s98.11)
+    "proc-visibility": ((202,), ESRCH, 0),   # kern.proc.pid of a prison0 pid: p_cansee
+    "sysarch-ioperm": ((165,), EPERM, 0),    # 165 adapter; PRIV_IO
+    "rtprio-realtime": ((466,), EPERM, 0),   # PRIV_SCHED_RTPRIO
+    "open-dev-io": ((5,), EPERM, 0),         # PRIV_IO
+    "open-dev-mem": ((5,), EPERM, 0),        # PRIV_KMEM_WRITE
+    "cpuset-irq": ((488,), EPERM, 0),        # PRIV_SCHED_CPUSET_INTR
+    "cpuset-base": ((488,), EPERM, 0),       # own cpuset: set 1 natively, the jail's root set
+    "sched-init": ((329,), EPERM, 0),        # PRIV_SCHED_SETPOLICY
+    "nice-lower": ((96,), EPERM, 0),         # PRIV_SCHED_SETPRIORITY
+    "nice-other": ((96,), ESRCH, 0),         # setpriority of a prison0 pid: p_cansee
+    "route-delete": ((97, 4), EPERM, ESRCH),  # PRIV_NET_ROUTE, allow.routing = false
+    "raw-socket": ((97,), EPERM, 0),         # PRIV_NETINET_RAW, allow.raw_sockets = false
+    "bind-80": ((97, 104), EACCES, 0),       # PRIV_NETINET_RESERVEDPORT, allow.reserved_ports
+}
+
+
+def jail_expected(records):
+    """{probe key: (jail errno, native errno)} for the live records of the contract."""
+    live = {x["nr"] for x in records if x.get("status") in ("partial", "implemented")}
+    return {k: (jail if all(n in live for n in nrs) else ENOSYS, native)
+            for k, (nrs, jail, native) in JAIL_PROBES.items()}
+
+
+def probe_results(out):
+    """The "priv <key> errno <n>" lines a probe image printed."""
+    return {m.group(1): int(m.group(2))
+            for m in re.finditer(r"^priv ([a-z0-9-]+) errno (-?\d+)$", out, re.M)}
+
+
+# The parameters run.py checks on the running jail (jls -n prints booleans as name or noname).
+JAIL_PARAMS = ("path=/", "persist", "securelevel=3", "children.max=0", "enforce_statfs=2",
+               "vnet=inherit", "allow.noset_hostname", "allow.noreserved_ports",
+               "allow.noraw_sockets", "allow.norouting", "allow.nomount", "allow.nomlock",
+               "allow.nosocket_af", "sysvmsg=disable", "sysvsem=disable", "sysvshm=disable")
+
 
 # dmesg emits bare lines; syslog's console copies have this timestamp prefix.
 KERNEL_PREFIX = r"^(?:[A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d \S+ kernel: )?"
@@ -161,12 +214,14 @@ def check_dmem(r):
     before = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
     dmem_results = []
     for attempt in range(4):
-        o = r.sh("./dmem; echo dmem-rc=$?")
+        o = r.sh(f"{J} ./dmem; echo dmem-rc=$?")
         r.image("tests/orbis/images/dmem.c", o)
         dmem_results.append(dmem_ok(o))
         r.check(f"Orbis direct memory fresh shell exec {attempt+1}", dmem_results[-1], o)
-    for image, status in (("dmem_native", "native-dmem-rc"), ("dmem_driver", "isolation-rc")):
-        o = r.sh(f"timeout 60 ./{image}; echo {status}=$?")
+    # dmem_driver execs the Sony dmem image, so it runs in the jail; dmem_native stays in prison0.
+    for image, status, where in (("dmem_native", "native-dmem-rc", ""),
+                                 ("dmem_driver", "isolation-rc", J + " ")):
+        o = r.sh(f"{where}timeout 60 ./{image}; echo {status}=$?")
         r.image("tests/orbis/images/" + image + ".c", o)
         dmem_results.append(dmem_ok(o, image + ".c", status))
         r.check(f"direct memory {image} after repeated Orbis exit", dmem_results[-1], o)
@@ -392,18 +447,26 @@ def main():
         r.check("systrace_orbis and sdt load beside orbis", rc_of(o).get("load-rc") == 0
                 and all(rc_of(o).get(k) == 0 for k in ("orbis-rc", "systrace-rc", "sdt-rc")), o)
 
+        # op-gf6.24: the jail exists (rc.d/jail made it at boot) with the parameters of
+        # tools/build/jail.conf that matter for privileges.
+        o = r.sh(f"jls -j {JAIL} -n {' '.join(p.split('=')[0].replace('.no', '.') for p in JAIL_PARAMS)};"
+                 " echo jls-rc=$?")
+        got = set(" ".join(l for l in o.splitlines() if "path=" in l).split())
+        r.check("op-gf6.24: the Sony jail runs with the parameters of tools/build/jail.conf",
+                rc_of(o).get("jls-rc") == 0 and set(JAIL_PARAMS) <= got, o)
+
         o = r.sh(DTRACE, 300)
         r.check("dtrace starts", rc_of(o).get("dtrace-waited", 120) < 120, o)
 
-        o = r.sh("./syscalls; echo rc=$?")
+        o = r.sh(f"{J} ./syscalls; echo rc=$?")
         r.image("tests/orbis/images/syscalls.c", o)
         r.check("syscalls image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
         # Static SELF must use the same direct entry and produce the same stdout as its ELF.
         # Kernel logs go to the console, so they cannot confuse the byte-for-byte comparison.
         o = r.sh("mv -f /system/common/lib/libkernel.sprx /tmp/m2-libkernel.sprx;"
-                 " echo hide-libkernel-rc=$?; ./syscalls > /tmp/self-elf.out; echo self-elf-rc=$?;"
-                 " ./syscalls.self > /tmp/self-wrapped.out; echo self-wrapped-rc=$?;"
+                 f" echo hide-libkernel-rc=$?; {J} ./syscalls > /tmp/self-elf.out; echo self-elf-rc=$?;"
+                 f" {J} ./syscalls.self > /tmp/self-wrapped.out; echo self-wrapped-rc=$?;"
                  " cmp -s /tmp/self-elf.out /tmp/self-wrapped.out; echo self-cmp-rc=$?;"
                  " mv -f /tmp/m2-libkernel.sprx /system/common/lib/libkernel.sprx;"
                  " echo restore-libkernel-rc=$?")
@@ -415,7 +478,7 @@ def main():
         # Leave one second between batches for the kernel's refusal log rate limit.
         # Every batch performs 32 direct execve calls in ONE surviving native process.
         for fixture, reason in manifest["self"]["refused"].items():
-            o = r.sh(f"sleep 1; ./exec_errno_native {fixture}; echo refusal-rc=$?", kernel=True)
+            o = r.sh(f"sleep 1; {J} ./exec_errno_native {fixture}; echo refusal-rc=$?", kernel=True)
             pid = rc_of(o).get("self-refused-pid")
             refusal = KERNEL_PREFIX + rf"sce: pid {pid} \([^)]+\): dynlib: refused "
             # Bad magic must fall through all activators; a SCE diagnostic
@@ -429,43 +492,43 @@ def main():
                     == "32 ENOEXEC, own vmmap unchanged, no Sony data, in-use unchanged"
                     and "FAIL" not in o, o)
 
-        o = r.sh("./exp-loader-hello601; echo rc=$?", kernel=True)
+        o = r.sh(f"{J} ./exp-loader-hello601; echo rc=$?", kernel=True)
         r.check("exp-loader runs hello601", rc_of(o).get("rc") == 0 and klog_in(o, "<118>run.end hello601"), o)
 
-        o = r.sh("./exp-loader-hello; echo rc=$?", kernel=True)
+        o = r.sh(f"{J} ./exp-loader-hello; echo rc=$?", kernel=True)
         r.check("exp-loader runs ps4-abi's hello", rc_of(o).get("rc") == 0 and klog_in(o, "<118>run.end hello"), o)
 
-        o = r.sh("./pages; echo rc=$?")
+        o = r.sh(f"{J} ./pages; echo rc=$?")
         r.image("tests/orbis/images/pages.c", o)
         r.check("S07 pages: 16 KiB page semantics", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
-        o = r.sh("proccontrol -m aslr -s disable ./mmap_bits; echo mmap-rc=$?; "
+        o = r.sh(f"{J} proccontrol -m aslr -s disable ./mmap_bits; echo mmap-rc=$?; "
                  "./mmap_bits_native; echo native-mmap-rc=$?")
         r.image("tests/orbis/images/mmap_bits.c", o)
         r.image("tests/orbis/images/mmap_bits_native.c", o)
         r.check("Sony mmap bits and native MAP_GUARD isolation",
                 mmap_bits_ok(o), o)
         check_dmem(r)
-        ipmi_guest.check_ipmi(r, rc_of)
-        o = r.sh("./mname; echo mname-rc=$?; ./mname_native; echo native-mname-rc=$?")
+        ipmi_guest.check_ipmi(r, rc_of, J)
+        o = r.sh(f"{J} ./mname; echo mname-rc=$?; ./mname_native; echo native-mname-rc=$?")
         r.image("tests/orbis/images/mname.c", o)
         r.image("tests/orbis/images/mname_native.c", o)
         r.check("Orbis mname ranges and native 588 isolation", mname_ok(o), o)
-        o = r.sh("./exp-loader-pages16k; echo rc=$?", kernel=True)
+        o = r.sh(f"{J} ./exp-loader-pages16k; echo rc=$?", kernel=True)
         r.check("S07 pages16k payload runs in the VM", rc_of(o).get("rc") == 0
                 and klog_in(o, "<118>run.end pages16k"), o)
 
-        o = r.sh("./exp-loader-pages16k_unmap; echo rc=$?", kernel=True)
+        o = r.sh(f"{J} ./exp-loader-pages16k_unmap; echo rc=$?", kernel=True)
         r.check("S07 munmap of 4 KiB removes the whole 16 KiB page (read faults)",
                 klog_in(o, "<118>sce.unmap munmap(+0x1000, 0x1000) rc 0 failed 0; reading byte 0 next")
                 and "only 4 KiB" not in o and rc_of(o).get("rc", 0) != 0, o)
 
-        o = r.sh("./pages_mprotect; echo rc=$?")
+        o = r.sh(f"{J} ./pages_mprotect; echo rc=$?")
         r.check("S07 mprotect inside a 16 KiB page covers the whole page", rc_of(o).get("rc") == 138
                 and "went through" not in o, o)
 
         # Two stack limits, below and above 2 MiB: the fixed Sony main stack ignores both.
-        o = r.sh("sh -c 'ulimit -s 200 && ulimit -d 4100 && exec ./boundaries $$ 200'; echo boundaries-rc=$?;"
-                 " sh -c 'ulimit -s 8192 && ulimit -d 4100 && exec ./boundaries $$ 8192';"
+        o = r.sh(f"{J} sh -c 'ulimit -s 200 && ulimit -d 4100 && exec ./boundaries $$ 200'; echo boundaries-rc=$?;"
+                 f" {J} sh -c 'ulimit -s 8192 && ulimit -d 4100 && exec ./boundaries $$ 8192';"
                  " echo boundaries-big-rc=$?")
         r.image("tests/orbis/images/boundaries.c", o)
         r.check("op-s98.14: no two mappings of a Sony process share a 16 KiB page (MAP_STACK region,"
@@ -484,7 +547,7 @@ def main():
         # down to 16 KiB (orbis_fixlimit): 192 KiB. kern_proc_setrlimit then makes the stack below
         # top - 192 KiB inaccessible, a 16 KiB-aligned part of the fixed stack, and nothing else
         # changes. Snapshots: procstat must succeed and list the stack and the guard.
-        o = r.sh("(sh -c 'ulimit -s 8192 && exec ./spin' > /dev/null &); w=0; while ! pgrep -x spin"
+        o = r.sh(f"({J} sh -c 'ulimit -s 8192 && exec ./spin' > /dev/null &); w=0; while ! pgrep -x spin"
                  " > /dev/null; do w=$((w+1)); if [ $w -ge 100 ]; then ps ax; break; fi; sleep 0.1; done;"
                  " P=$(pgrep -x spin); procstat -v $P > /tmp/m1; echo snap-one=$?; ./rlimit_native $P 200;"
                  " echo helper-rc=$?; procstat -v $P > /tmp/m2; echo snap-two=$?;"
@@ -510,12 +573,12 @@ def main():
         # EPERM; lowering to 64 KiB works; raising again to 2 MiB fails EPERM. The stored limit is
         # at most what was requested, so it can only go down.
         o = r.sh("cp /root/orbis/spin /root/orbis/rlimit_native /tmp/ && chmod 755 /tmp/spin"
-                 " /tmp/rlimit_native && (su -m nobody -c 'ulimit -s 200 && exec /tmp/spin' > /dev/null"
+                 f" /tmp/rlimit_native && ({J} su -m nobody -c 'ulimit -s 200 && exec /tmp/spin' > /dev/null"
                  " 2>&1 &); w=0; while ! pgrep -x -U nobody spin > /dev/null; do w=$((w+1)); if [ $w -ge"
                  " 100 ]; then ps ax; break; fi; sleep 0.1; done; P=$(pgrep -x -U nobody spin);"
-                 " su -m nobody -c \"/tmp/rlimit_native $P 8192 above\";"
-                 " su -m nobody -c \"/tmp/rlimit_native $P 64 lower\";"
-                 " su -m nobody -c \"/tmp/rlimit_native $P 2048 raise\"; pkill -x -U nobody spin")
+                 f" {J} su -m nobody -c \"/tmp/rlimit_native $P 8192 above\";"
+                 f" {J} su -m nobody -c \"/tmp/rlimit_native $P 64 lower\";"
+                 f" {J} su -m nobody -c \"/tmp/rlimit_native $P 2048 raise\"; pkill -x -U nobody spin")
         v = rc_of(o)
         r.check("op-s98.14: unprivileged, a Sony process's stack limit cannot be raised above the"
                 " inherited hard limit, not even after lowering it (no elevation through orbis_fixlimit)",
@@ -526,27 +589,27 @@ def main():
         # RLIMIT_AS below what the fixed stack needs: exec fails cleanly (the process dies with
         # the error printed), no panic; a limit with room for it runs the image.
         # (imgact_sce's uprintf goes to the session's terminal, the pty that script copies.)
-        o = r.sh("sh -c 'ulimit -v 1024 && exec ./syscalls'; echo vlow-rc=$?;"
-                 " sh -c 'ulimit -v 65536 && exec ./syscalls' > /dev/null 2>&1; echo vok-rc=$?")
+        o = r.sh(f"{J} sh -c 'ulimit -v 1024 && exec ./syscalls'; echo vlow-rc=$?;"
+                 f" {J} sh -c 'ulimit -v 65536 && exec ./syscalls' > /dev/null 2>&1; echo vok-rc=$?")
         v = rc_of(o)
         r.check("op-s98.14: RLIMIT_AS too low for the 2 MiB stack fails the Sony exec with ENOMEM;"
                 " a larger one runs it", v.get("vlow-rc", 0) != 0
                 and line_in(o, "imgact_sce: the main stack cannot be mapped (error 12)")
                 and v.get("vok-rc") == 0, o)
 
-        o = r.sh("./events; echo rc=$?")
+        o = r.sh(f"{J} ./events; echo rc=$?")
         r.image("tests/orbis/images/events.c", o)
         r.check("S03 events: equeue on kqueue, Sony filters translated", rc_of(o).get("rc") == 0
                 and "FAIL" not in o, o)
 
         for attempt in range(2):
-            o = r.sh("./namedobj; echo rc=$?")
+            o = r.sh(f"{J} ./namedobj; echo rc=$?")
             r.image("tests/orbis/images/namedobj.c", o)
             r.check(f"namedobj image run {attempt + 1}: every check passes",
                     namedobj_image_ok(o), o)
 
         # op-5xv.4: a FreeBSD and an Orbis process at once (tests/orbis/parallel.sh).
-        o = r.sh("cd /root/orbis; t0=$(date +%s); sh ./parallel.sh; echo rc=$?; "
+        o = r.sh(f"cd /root/orbis; t0=$(date +%s); PARALLEL_JAIL={JAIL} sh ./parallel.sh; echo rc=$?; "
                  "echo parallel-seconds=$(( $(date +%s) - t0 ))", 300, kernel=True)
         r.image("tests/orbis/images/parallel_orbis.c", o, tag="orbis:")
         r.image("tests/orbis/images/parallel_native.c", o, tag="native:")
@@ -569,20 +632,60 @@ def main():
                 is not None, o)
 
         # op-5xv.8: the privileged-call policy (withheld numbers, sysarch).
-        o = r.sh("cd /root/orbis; ./privileged; echo rc=$?")
+        o = r.sh(f"cd /root/orbis; {J} ./privileged; echo rc=$?")
         r.image("tests/orbis/images/privileged.c", o)
         r.check("privileged image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+        # op-gf6.24: the jail denies the Sony process each live path to a privilege and the sight
+        # of prison0 processes; the same probes in a native root process in prison0 succeed. The
+        # Sony process tries another hostname; neither the host's nor the jail's may change.
+        with open(os.path.join(REPO, "contracts", "orbis", "syscalls.toml"), "rb") as f:
+            want = jail_expected(tomllib.load(f).get("syscall", []))
+        o = r.sh(f"cd /root/orbis; echo host-before=$(hostname); jh=$({J} hostname) && echo \"jail-host-before=[$jh]\";"
+                 f" {J} ./jail_priv $$; echo rc=$?; echo host-after=$(hostname);"
+                 f" jh=$({J} hostname) && echo \"jail-host-after=[$jh]\"")
+        got = probe_results(o)
+        r.check("op-gf6.24: in the jail a Sony process is denied every live path to a privilege and"
+                " sees no prison0 process (ENOSYS where the call is not live yet)",
+                rc_of(o).get("rc") == 0 and line_in(o, "jail-priv: done")
+                and got == {k: v[0] for k, v in want.items()},
+                f"got {got}, want { {k: v[0] for k, v in want.items()} }")
+        host = result_of(o)
+        r.check("op-gf6.24: the Sony process's kern.hostname write changed neither hostname",
+                host.get("host-before") and host.get("host-before") == host.get("host-after")
+                and host.get("jail-host-before")
+                and host.get("jail-host-before") == host.get("jail-host-after"), o)
+        o = r.sh("cd /root/orbis; ./jail_priv_native $$; echo native-rc=$?")
+        got = probe_results(o)
+        r.check("op-gf6.24: a native root process in prison0 passes the same probes",
+                rc_of(o).get("native-rc") == 0 and line_in(o, "jail-priv: done")
+                and got == {k: v[1] for k, v in want.items()},
+                f"got {got}, want { {k: v[1] for k, v in want.items()} }")
+
+        # op-gf6.24: a Sony image is refused in prison0 with EPERM before exec changes anything
+        # (32 attempts in one native process, its VM and in-use count unchanged), with one kernel
+        # line; from the shell, sh reports the error and the session goes on.
+        o = r.sh("cd /root/orbis; sleep 1; ./exec_errno_native prison0 ./syscalls; echo prison-helper-rc=$?;"
+                 " ./syscalls; echo prison-shell-rc=$?", kernel=True)
+        v = rc_of(o)
+        r.check("op-gf6.24: exec of a Sony image in prison0 fails EPERM, logged, caller unchanged",
+                v.get("prison-helper-rc") == 0 and result_of(o).get("self-refused")
+                == "32 EPERM, own vmmap unchanged, no Sony data, in-use unchanged"
+                and kernel_in(o, r"exec of a Sony image outside a jail refused: \S+")
+                and v.get("prison-shell-rc") == 126
+                and line_in(o, "imgact_sce: a Sony image runs only inside a jail")
+                and line_in(o, "-sh: ./syscalls: Operation not permitted"), o)
+
         # op-5xv.7: Sony clock ids.
-        o = r.sh("cd /root/orbis; ./clocks; echo rc=$?")
+        o = r.sh(f"cd /root/orbis; {J} ./clocks; echo rc=$?")
         r.image("tests/orbis/images/clocks.c", o)
         r.check("clocks image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
         # op-gf6.10: a regular stdin tests read/lseek without enabling open(5).
         # exec preserves the shell PID, giving getpid an independent oracle.
-        for image in ("start_syscalls", "start_syscalls_native"):
+        for image, where in (("start_syscalls", J + " "), ("start_syscalls_native", "")):
             o = r.sh("printf 'start\\n' > /tmp/start-input; "
-                     f"sh -c 'exec ./{image} $$' < /tmp/start-input 2>/tmp/start-writev; "
+                     f"{where}sh -c 'exec ./{image} $$' < /tmp/start-input 2>/tmp/start-writev; "
                      "echo rc=$?; printf 'writev-bytes='; "
                      "od -An -tx1 /tmp/start-writev | tr -d ' \\n'; echo")
             r.image(f"tests/orbis/images/{image}.c", o)
@@ -592,20 +695,23 @@ def main():
                     start_writev_bytes_ok(o), o)
 
         # op-gf6.9: no fork from Orbis; the native shell owns both processes.
-        o = r.sh("./spin >/tmp/sysctl-spin.out 2>&1 & P=$!; "
+        # The whole step runs in the jail: the native target ($$, the jailed sh) must be a process
+        # the Sony one can see, so ESRCH for it is the personality's answer, not the jail's.
+        o = r.sh(f"{J} sh -c " + shlex.quote(
+                 "./spin >/tmp/sysctl-spin.out 2>&1 & P=$!; "
                  "trap 'kill $P 2>/dev/null; wait $P 2>/dev/null' EXIT; "
                  "i=0; until grep -q 'spin: running' /tmp/sysctl-spin.out || [ $i -ge 20 ]; "
                  "do sleep 1; i=$((i+1)); done; "
                  "./sysctl_sony $P $$ $(sysctl -n machdep.tsc_freq); echo sony-rc=$?; "
-                 "SYSCTL_SONY_NATIVE=freebsd-env-proof ./sysctl_sony_native; echo native-rc=$?; "
-                 "kill $P; wait $P 2>/dev/null; trap - EXIT")
+                 "kill $P; wait $P 2>/dev/null; trap - EXIT") + "; "
+                 "SYSCTL_SONY_NATIVE=freebsd-env-proof ./sysctl_sony_native; echo native-rc=$?")
         r.image("tests/orbis/images/sysctl_sony.c", o)
         r.image("tests/orbis/images/sysctl_sony_native.c", o)
         r.check("Sony and native sysctl namespaces",
                 rc_of(o).get("sony-rc") == 0 and rc_of(o).get("native-rc") == 0
                 and "FAIL" not in o, o)
 
-        o = r.sh("./sandbox_path; echo rc=$?")
+        o = r.sh(f"{J} ./sandbox_path; echo rc=$?")
         r.image("tests/orbis/images/sandbox_path.c", o)
         r.check("Orbis sandbox path raw ABI and pointer validation",
                 rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
@@ -614,22 +720,27 @@ def main():
         # image has no /system/sys; the listed path is staged and removed here. A symlink resolves
         # to the listed file; a chroot does not change the path, a jail strips its root. A title
         # reading machdep.idps dies with SIGSYS (12): the shell reports 128 + 12.
+        # The Sony images run in the jail "sony", in one jailed sh, so the native target ($$) is
+        # visible to them; the jail case is a jail of its own, made from prison0 (children.max = 0
+        # in "sony"), and authinfo_native stays in prison0.
         o = r.sh("if [ -e /system/sys/SceSysCore.elf ]; then echo staged-exists=1; else "
-                 "./spin >/tmp/authinfo-spin.out 2>&1 & P=$!; "
-                 "trap 'kill $P 2>/dev/null; wait $P 2>/dev/null' EXIT; "
-                 "i=0; until grep -q 'spin: running' /tmp/authinfo-spin.out || [ $i -ge 20 ]; "
-                 "do sleep 1; i=$((i+1)); done; "
                  "S=/system/sys/SceSysCore.elf; R=/tmp/authinfo-root; "
-                 "./authinfo title $P $$; echo title-rc=$?; "
-                 "mkdir -p /system/sys && cp authinfo $S && $S $S $P $$; echo listed-rc=$?; "
-                 "ln -sf $S /tmp/authinfo-link && /tmp/authinfo-link $S $P $$; echo link-rc=$?; "
-                 "rm -rf $R && mkdir -p $R/system/sys && cp authinfo $R$S && "
-                 "chroot $R $S title 0 0; echo chroot-rc=$?; "
+                 f"{J} sh -c " + shlex.quote(
+                     "./spin >/tmp/authinfo-spin.out 2>&1 & P=$!; "
+                     "trap 'kill $P 2>/dev/null; wait $P 2>/dev/null' EXIT; "
+                     "i=0; until grep -q 'spin: running' /tmp/authinfo-spin.out || [ $i -ge 20 ]; "
+                     "do sleep 1; i=$((i+1)); done; "
+                     "S=/system/sys/SceSysCore.elf; R=/tmp/authinfo-root; "
+                     "./authinfo title $P $$; echo title-rc=$?; "
+                     "mkdir -p /system/sys && cp authinfo $S && $S $S $P $$; echo listed-rc=$?; "
+                     "ln -sf $S /tmp/authinfo-link && /tmp/authinfo-link $S $P $$; echo link-rc=$?; "
+                     "rm -rf $R && mkdir -p $R/system/sys && cp authinfo $R$S && "
+                     "chroot $R $S title 0 0; echo chroot-rc=$?; "
+                     "(ulimit -c 0; exec ./authinfo_idps); echo idps-rc=$?; "
+                     "kill $P; wait $P 2>/dev/null; trap - EXIT") + "; "
                  "jail -c path=$R command=$S $S 0 0; echo jail-rc=$?; "
-                 "(ulimit -c 0; exec ./authinfo_idps); echo idps-rc=$?; "
                  "./authinfo_native; echo native-rc=$?; "
-                 "rm -rf $S /system/sys /tmp/authinfo-link $R; "
-                 "kill $P; wait $P 2>/dev/null; trap - EXIT; fi")
+                 "rm -rf $S /system/sys /tmp/authinfo-link $R; fi")
         r.image("tests/orbis/images/authinfo.c", o)
         r.image("tests/orbis/images/authinfo_idps.c", o)
         r.image("tests/orbis/images/authinfo_native.c", o)
@@ -648,7 +759,7 @@ def main():
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
         r.sh("mkdir -p /tmp/nx && mount -t tmpfs -o noexec tmpfs /tmp/nx &&"
              " cp /root/orbis/dynlib/testmod.prx /tmp/nx/; rm -f /tmp/fifo.prx; mkfifo /tmp/fifo.prx")
-        o = r.sh("cd /root/orbis/dynlib && M2_ENTRY=ok ./dynlib_test m2 self;"
+        o = r.sh(f"cd /root/orbis/dynlib && M2_ENTRY=ok {J} ./dynlib_test m2 self;"
                  " echo rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("S04 dynlib_test: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
         dyn_out = o
@@ -662,7 +773,7 @@ def main():
                  " trap 'mv -f /system/priv/lib/bootdep.sprx /system/common/lib/bootdep.sprx;"
                  " mv -f /tmp/m2-bootdep-shadow.sprx /system/priv/lib/bootdep.sprx' EXIT;"
                  " mv -f /system/common/lib/bootdep.sprx /system/priv/lib/bootdep.sprx;"
-                 " cd /root/orbis/dynlib; ./priv_needed_test);"
+                 f" cd /root/orbis/dynlib; {J} ./priv_needed_test);"
                  " echo priv-rc=$?", 300, kernel=True)
         r.check("M2 DT_NEEDED: common module resolves a priv-only dependency",
                 rc_of(o).get("priv-rc") == 0 and line_in(o,
@@ -706,7 +817,7 @@ def main():
                 re.search(r"^self-entry: libkernel before 599$", dyn_out, re.M) is not None, dyn_out)
         # op-s98.6: our own missing imports; the native observer waits for
         # exact child statuses and checks its personality/allocation count.
-        o = r.sh("cd /root/orbis; ./exec_errno_native unresolved /root/orbis/dynlib/unresolved_test;"
+        o = r.sh(f"cd /root/orbis; {J} ./exec_errno_native unresolved /root/orbis/dynlib/unresolved_test;"
                  " echo unresolved-rc=$?")
         r.check("M2 unresolved JMP_SLOT: 599 succeeds, exact sentinels, only callers die SIGBUS",
                 rc_of(o).get("unresolved-rc") == 0
@@ -717,7 +828,7 @@ def main():
                 and len(re.findall(r"^unresolved: later 594 provider and repeated 599 preserve sentinels$", o, re.M)) == 3
                 and len(re.findall(r"^unresolved: strong DATA and weak imports still refused ENOENT$", o, re.M)) == 3,
                 o)
-        o = r.sh("cd /root/orbis/dynlib; M2_ENTRY=ok ./dynlib_test.self m2 self;"
+        o = r.sh(f"cd /root/orbis/dynlib; M2_ENTRY=ok {J} ./dynlib_test.self m2 self;"
                  " echo wrapped-dynlib-rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("M2 dynamic fake SELF runs through libkernel and passes every dynlib check",
                 rc_of(o).get("wrapped-dynlib-rc") == 0 and "FAIL" not in o
@@ -732,19 +843,19 @@ def main():
                  " cp -f dynlib/root-probe.sprx /tmp/m2-outside.sprx;"
                  " cmp -s dynlib/root-probe.sprx /tmp/m2-outside.sprx; echo outside-probe-rc=$?;"
                  " ln -sf /../../inside.sprx /tmp/m2-root/system/common/lib/libkernel.sprx;"
-                 " /usr/sbin/chroot /tmp/m2-root /app/main; echo root-probe-rc=$?")
+                 f" {J} /usr/sbin/chroot /tmp/m2-root /app/main; echo root-probe-rc=$?")
         r.check("M2 libkernel absolute symlink and dot-dot resolve within the process root",
                 rc_of(o).get("root-probe-rc") == 42 and rc_of(o).get("outside-probe-rc") == 0
                 and re.search(r"^self-entry: confined libkernel root probe$", o, re.M), o)
         o = r.sh("ln -sf /tmp/m2-outside.sprx /tmp/m2-root/system/common/lib/libkernel.sprx;"
-                 " ./exec_errno_native fatal /app/main /tmp/m2-root; echo root-escape-rc=$?")
+                 f" {J} ./exec_errno_native fatal /app/main /tmp/m2-root; echo root-escape-rc=$?")
         r.check("M2 libkernel lookup cannot escape chroot via an absolute symlink to a host file",
                 rc_of(o).get("root-escape-rc") == 0
                 and line_in(o, "imgact_sce: exec libkernel cannot be loaded (error 2)")
                 and result_of(o).get("self-fatal")
                 == "16 SIGABRT, no sce_dynlib leak, native parent alive", o)
         o = r.sh("rm -f /tmp/m2-root/system/common/lib/libkernel.sprx;"
-                 " ./exec_errno_native fatal /app/main /tmp/m2-root; echo missing-libkernel-rc=$?")
+                 f" {J} ./exec_errno_native fatal /app/main /tmp/m2-root; echo missing-libkernel-rc=$?")
         r.check("M2 missing libkernel in the process root fails after exec mapping, without fallback",
                 rc_of(o).get("missing-libkernel-rc") == 0
                 and line_in(o, "imgact_sce: exec libkernel cannot be loaded (error 2)")
@@ -755,7 +866,7 @@ def main():
             ("after-libkernel", "dynlib/testmod.prx", "exec libkernel has the wrong module identity"),
         ):
             o = r.sh(f"sleep 1; cp -f {source} /tmp/m2-root/system/common/lib/libkernel.sprx;"
-                     " ./exec_errno_native fatal /app/main /tmp/m2-root; echo invalid-libkernel-rc=$?",
+                     f" {J} ./exec_errno_native fatal /app/main /tmp/m2-root; echo invalid-libkernel-rc=$?",
                      kernel=True)
             r.check(f"M2 libkernel {name}: expected refusal and complete rollback after 16 attempts",
                     rc_of(o).get("invalid-libkernel-rc") == 0
@@ -767,7 +878,7 @@ def main():
                  " echo reset-root-libkernel-rc=$?;"
                  " cp -f dynlib/fail-after-exec /tmp/m2-root/app/fail-after-exec;"
                  " echo stage-malformed-exec-rc=$?;"
-                 " ./exec_errno_native fatal /app/fail-after-exec /tmp/m2-root; echo mapped-exec-rc=$?",
+                 f" {J} ./exec_errno_native fatal /app/fail-after-exec /tmp/m2-root; echo mapped-exec-rc=$?",
                  kernel=True)
         r.check("M2 malformed dynamic table after mapping executable rolls back on every attempt",
                 rc_of(o).get("mapped-exec-rc") == 0
@@ -779,7 +890,7 @@ def main():
         o = r.sh("mv -f /system/common/lib/libkernel.sprx /tmp/m2-libkernel.sprx;"
                  " cp -f dynlib/failure-probe.sprx /system/common/lib/libkernel.sprx;"
                  " B=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}');"
-                 " cd dynlib; ./fail-partial-reloc; echo partial-reloc-rc=$?; cd ..;"
+                 f" cd dynlib; {J} ./fail-partial-reloc; echo partial-reloc-rc=$?; cd ..;"
                  " A=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}');"
                  " echo partial-before=$B; echo partial-after=$A;"
                  " mv -f /tmp/m2-libkernel.sprx /system/common/lib/libkernel.sprx;"
@@ -792,7 +903,7 @@ def main():
                 and re.search(r"^self-entry: partial relocation, 32 persistent ENOEXEC, "
                               r"slot/list/refs unchanged$", o, re.M), o)
 
-        o = r.sh("cd /tmp && /root/orbis/crash; echo rc=$?;"
+        o = r.sh(f"cd /tmp && {J} /root/orbis/crash; echo rc=$?;"
                  " readelf -h crash.core | grep -q 'Type:.*CORE'; echo core-type-rc=$?;"
                  " readelf -h crash.core | grep -q 'Machine:.*X86-64'; echo core-machine-rc=$?;"
                  " cd /root/orbis")
@@ -838,8 +949,9 @@ def main():
             ("badentry", "imgact_sce refuses an entry outside the text segment"),
             ("bad/empty-text-first", "M2 empty LOAD X before real text is refused before VM replacement"),
         ):
-            o = r.sh(f"cd /root/orbis; sleep 1; ./exec_errno_native {fixture}; echo entry-helper-rc=$?;"
-                     f" ./{fixture}; echo badentry-rc=$?", kernel=True)
+            # sh -c: the shell reports a refused exec as 126 (jexec itself would exit 1).
+            o = r.sh(f"cd /root/orbis; sleep 1; {J} ./exec_errno_native {fixture}; echo entry-helper-rc=$?;"
+                     f" {J} sh -c ./{fixture}; echo badentry-rc=$?", kernel=True)
             v = rc_of(o)
             r.check(name, v.get("entry-helper-rc") == 0 and v.get("badentry-rc") == 126
                     and result_of(o).get("self-refused")
@@ -847,7 +959,7 @@ def main():
                     and str(v.get("self-refused-pid")) in refusal_pids(
                         o, "ELF", "entry is outside the text segment"), o)
         o = r.sh("cd /root/orbis; B=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}');"
-                 " for i in 1 2 3 4 5 6 7 8 9 10; do ./badentry > /dev/null 2>&1; done;"
+                 f" for i in 1 2 3 4 5 6 7 8 9 10; do {J} ./badentry > /dev/null 2>&1; done;"
                  " A=$(vmstat -m | awk '$1==\"sce_dynlib\" {print $2}'); echo leak-before=$B; echo leak-after=$A")
         v = rc_of(o)
         r.check("a refused Sony exec from a native shell frees its table (no sce_dynlib leak)",
@@ -860,7 +972,7 @@ def main():
                         ("offwrap", "a p_offset + p_filesz that wraps around 2^64"),
                         ("tlsalign", "a PT_TLS alignment that is not a power of 2"),
                         ("tls2", "two PT_TLS")]:
-            o = r.sh(f"cd /root/orbis; ./bad/{b}")
+            o = r.sh(f"cd /root/orbis; {J} sh -c ./bad/{b}")
             r.check(f"dynlib hardening: an executable with {what} is refused (ENOEXEC)",
                     line_in(o, "imgact_sce: the image cannot be loaded (error 8)"), o)
         after = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
@@ -875,7 +987,7 @@ def main():
         o = r.sh("rm -f /tmp/dm.fails; (f=0; i=0; while [ $i -lt 200 ]; do"
                  " sysctl -n kern.sce.dynlib_maps > /dev/null || f=$((f+1)); i=$((i+1)); done;"
                  " echo $f > /tmp/dm.fails) & s=0; for j in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do"
-                 " ./syscalls > /dev/null || s=$((s+1)); done; wait; echo syscalls-fails=$s;"
+                 f" {J} ./syscalls > /dev/null || s=$((s+1)); done; wait; echo syscalls-fails=$s;"
                  " echo sysctl-fails=$(cat /tmp/dm.fails)")
         v = rc_of(o)
         r.check("kern.sce.dynlib_maps while Sony processes come and go",
@@ -887,13 +999,15 @@ def main():
         # at 100 x 0.1 s; a cap that expires prints `ps` and fails its check.
         poll = ("w=0; while {cond}; do w=$((w+1)); if [ $w -ge 100 ]; then ps ax; break; fi;"
                 " sleep 0.1; done; echo {name}=$w;")
-        o = r.sh("kldunload systrace_orbis; echo dtrace-unload-rc=$?; (./spin > /dev/null &); "
+        # Without orbis.ko no activator claims the image, so the shell's own ENOEXEC message is
+        # the same in prison0 as in the jail; the check keeps the prison0 shell.
+        o = r.sh(f"kldunload systrace_orbis; echo dtrace-unload-rc=$?; ({J} ./spin > /dev/null &); "
                  + poll.format(cond="! pgrep -x spin > /dev/null", name="spin-up-polls") +
                  " kldunload orbis 2>&1; echo unload-busy-rc=$?; pkill -x spin; "
                  + poll.format(cond="pgrep -x spin > /dev/null", name="spin-gone-polls") +
                  " kldunload orbis 2>&1; echo unload-rc=$?; echo orbis-left=$(kldstat | grep -c orbis);"
                  " ./syscalls; echo noorbis-rc=$?; kldload orbis; echo reload-rc=$?;"
-                 " ./syscalls > /dev/null; echo reload-syscalls-rc=$?;"
+                 f" {J} ./syscalls > /dev/null; echo reload-syscalls-rc=$?;"
                  " kldload -n systrace_orbis sdt; echo dtrace-reload-rc=$?")
         v = rc_of(o)
         r.check("systrace_orbis unloads, so only a Sony process can hold orbis",

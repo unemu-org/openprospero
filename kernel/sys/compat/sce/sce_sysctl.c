@@ -3,7 +3,9 @@
  *
  * Orbis 202 read adapter. Never registers native sysctl nodes. In particular
  * Sony 1.14.35.pid must not reach FreeBSD's KERN_PROC_ENV. Nonempty writes
- * retain the existing passthrough (op-s98.11); name2oid is a meta operation.
+ * pass through to FreeBSD; a Sony process runs only in a jail (op-gf6.24),
+ * so FreeBSD itself refuses a write unless the OID is CTLFLAG_PRISON or
+ * CTLFLAG_ANYBODY (this closed op-s98.11). name2oid is a meta operation.
  * Sources, assumptions and unavailable names: docs/research/m3-sysctl-sony.md.
  */
 #include <sys/param.h>

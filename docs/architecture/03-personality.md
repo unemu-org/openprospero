@@ -54,15 +54,21 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   `stable/15` 15 to `CLOCK_PROCESS_CPUTIME_ID`. Id 16–19 dają `EIO` jak na konsoli (woła je
   libSceRtc), 3, 6, 20 i reszta `EINVAL`. `clock_getres` zwraca wartości konsoli (81 ns, 1 ms, 1 s,
   1000 ns). Odrzucony id jest logowany raz na proces. Timery 235–239 i `sigevent`: `op-s98.12`.
-- **Polityka wywołań uprzywilejowanych (op-5xv.8, `docs/research/m1-privileged.md`):** 18 numerów
-  ma w kontrakcie `withheld` i nie może stać się żywe: `kld*` (304–309, 337, 444), `mount`,
-  `unmount`, `nmount` (21, 22, 378), `reboot` (55), `swapon` (85), `chroot` (61), `ktrace` (45),
-  `kenv` (390), `setlogin` (50), `ptrace` (26). Zostają `UNIMPL` (`ENOSYS`); PS4 11.00 też odpowiada
-  `ENOSYS` na `kld*` (MEASURED). Żadna biblioteka Sony nie importuje ich eksportów. Ustawianie czasu
-  (122, 233, 140) nie jest wstrzymane, bo woła je libSceRtc. Żywe wywołania, które dają uprawnienia,
-  zamykają adaptery: 165 `sysarch` przepuszcza tylko FSBASE (`I386_SET_IOPERM`: `EPERM`). **Znana
-  luka:** zapis sysctl przez 202 idzie do FreeBSD bez filtra (`op-s98.11`, do zamknięcia przed M3);
-  `fork`, `vfork`, `rfork` z danymi personality: `op-s98.9`.
+- **Privileged calls (op-5xv.8, `docs/research/m1-privileged.md`; jail since op-gf6.24,
+  `docs/research/m3-sony-jail.md`, owner decision 2026-10-21):** 18 numbers are `withheld` in the
+  contract and cannot become live: `kld*` (304–309, 337, 444), `mount`, `unmount`, `nmount` (21, 22,
+  378), `reboot` (55), `swapon` (85), `chroot` (61), `ktrace` (45), `kenv` (390), `setlogin` (50),
+  `ptrace` (26). They stay `UNIMPL` (`ENOSYS`); PS4 11.00 also answers `ENOSYS` to `kld*`
+  (MEASURED). Setting the time (122, 233, 140) is not withheld, because libSceRtc calls it. **The
+  privileges that live calls reach are limited by a FreeBSD jail**, not by a MAC hook and not by
+  per-call adapters: `imgact_sce` refuses to exec a Sony image in prison0 (`EPERM`, one log line a
+  second), so every Sony process is a jailed process, and the jail (`tools/build/jail.conf`) gives
+  `prison_priv_check`, process visibility only inside the jail and sysctl writes only for
+  `CTLFLAG_PRISON`. This closed the 202 sysctl-write gap (op-s98.11). 165 `sysarch` keeps its
+  adapter (only FSBASE; `I386_SET_IOPERM` `EPERM`) as a contract on the operations, no longer as a
+  privilege guard. Step 1 shares the host's file tree and `/dev` (`path = "/"`): root in the jail
+  can still read and write host files and read `/dev/mem`; op-gf6.20 (own tree, devfs ruleset) and
+  op-gf6.25 (title uid) close that. `fork`, `vfork`, `rfork` with personality data: `op-s98.9`.
 - **Rodowód FreeBSD 9.** Orbis wywodzi się z linii FreeBSD 9 z backportami. Struktury sprzed ino64
   (`stat`, `dirent`, `kevent` 32 B) są identyczne w 9 i 11, więc `COMPAT_FREEBSD11` je pokrywa.
 - **Rozpoznanie ABI przy `exec`:** `e_type` Sony (`ET_SCE_EXEC` 0xFE00, `ET_SCE_EXEC_ASLR` 0xFE10,
@@ -84,7 +90,7 @@ cienkim adapterem: tłumaczy argumenty i wynik, a pracę wykonuje kod FreeBSD.
   op-gf6.5), czytany dla widocznego procesu Sony (`p_cansee`, inaczej `ESRCH`); `{1,14,41}` daje 4 B
   zera (pomiar); `kern.sdk_version` daje `0x11008001`; `kern.proc.ptc` i `vm.ps4dev.trcmem_*` dają
   `ENOENT` z wpisem w logu, bo wartości nie są zmierzone. Metadane tych OID (`{0,1}`, `{0,2}`, `{0,4}`,
-  opis) są spójne z adapterem. Zapis przez 202 nie dotyka bloba (luka zapisu: `op-s98.11`).
+  opis) są spójne z adapterem. Zapis przez 202 nie dotyka bloba. Writes through 202 reach FreeBSD's sysctl, which a jailed Sony process may use only for `CTLFLAG_PRISON` and `CTLFLAG_ANYBODY` OIDs (op-gf6.24; op-s98.11 closed).
 - **Typy jako kod generowany.** Każda struktura przekazywana przez ABI ma w nagłówku personality
   `_Static_assert` rozmiaru, wyrównania i offsetów pól. Pierwszy zestaw pochodzi z asercji orbsdk,
   zmierzonych na konsoli.

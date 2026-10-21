@@ -106,7 +106,7 @@ main(long *ap)
 {
 	char **argv = (char **)&ap[1], **envp = argv + ap[0] + 1;
 	i64 error, base;
-	int f, n, m, i, round, status;
+	int f, n, m, i, round, status, want;
 
 	if (ap[0] < 2)
 		return (2);
@@ -188,14 +188,24 @@ main(long *ap)
 		out("self-fatal=16 SIGABRT, no sce_dynlib leak, native parent alive\n");
 		return (0);
 	}
+	/* "prison0 <image>" (op-gf6.24): run in prison0, a Sony image is refused EPERM
+	 * before anything changes; otherwise argv[1] is a malformed image (ENOEXEC). */
+	want = 8;
+	if (equal(argv[1], "prison0")) {
+		if (ap[0] != 3)
+			return (2);
+		want = 1;
+		argv++;
+	}
 	base = inuse();
 	n = vmmap(before);
 	if (base < 0 || n < 1 || !native())
 		return (2);
 	for (round = 0; round < 32; round++) {
 		error = sc6(59, (i64)argv[1], (i64)&argv[1], (i64)envp, 0, 0, 0, &f);
-		if (!f || error != 8) {
-			out("self-refused: FAIL expected ENOEXEC\n");
+		if (!f || error != want) {
+			out(want == 8 ? "self-refused: FAIL expected ENOEXEC\n" :
+			    "self-refused: FAIL expected EPERM\n");
 			return (1);
 		}
 		m = vmmap(after);
@@ -209,6 +219,8 @@ main(long *ap)
 	}
 	if (inuse() != base)
 		return (1);
-	out("self-refused=32 ENOEXEC, own vmmap unchanged, no Sony data, in-use unchanged\n");
+	out(want == 8 ?
+	    "self-refused=32 ENOEXEC, own vmmap unchanged, no Sony data, in-use unchanged\n" :
+	    "self-refused=32 EPERM, own vmmap unchanged, no Sony data, in-use unchanged\n");
 	return (0);
 }

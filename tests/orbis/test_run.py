@@ -501,8 +501,10 @@ class Results(unittest.TestCase):
 
         good = Recorder()
         run.check_dmem(good)
-        self.assertEqual(good.commands[1:5], ["./dmem; echo dmem-rc=$?"] * 4)
+        self.assertEqual(good.commands[1:5], [f"{run.J} ./dmem; echo dmem-rc=$?"] * 4)
         self.assertIn("./dmem_native;", good.commands[5])
+        self.assertFalse(good.commands[5].startswith("jexec"))  # native stays in prison0
+        self.assertTrue(good.commands[6].startswith(run.J))  # drives Sony images: in the jail
         self.assertIn("./dmem_driver;", good.commands[6])
         self.assertTrue(all(ok for _, ok in good.results))
         for step in range(2,9):

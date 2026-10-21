@@ -21,7 +21,8 @@
 # "parallel: FAIL <reason>" and a ps snapshot, kills both children, removes the FIFOs and
 # exits 1.
 #
-# Knobs to show the loud failure, set by hand only (run.py sets neither):
+# run.py sets PARALLEL_JAIL (the Sony jail). Knobs to show the loud failure, set by hand only
+# (run.py sets neither):
 # PARALLEL_STALL=<k> makes parallel_orbis skip its "round <k> blocked" line;
 # PARALLEL_NATIVE_IGNORE_EOF=1 makes parallel_native sleep instead of exiting on EOF.
 #
@@ -112,7 +113,14 @@ both_blocked() {
 }
 
 before=$(inuse)
-./parallel_orbis ${PARALLEL_STALL:+--stall "$PARALLEL_STALL"} <"$D/o_in" >"$D/o_out" &
+# PARALLEL_JAIL=<jail>: start the Sony image in that jail (op-gf6.24: the kernel refuses a Sony
+# exec in prison0); jexec execs it, so $! is its pid. parallel_native stays where the driver runs.
+if [ -n "${PARALLEL_JAIL:-}" ]; then
+	set -- jexec -d "$PWD" "$PARALLEL_JAIL"
+else
+	set --
+fi
+"$@" ./parallel_orbis ${PARALLEL_STALL:+--stall "$PARALLEL_STALL"} <"$D/o_in" >"$D/o_out" &
 opid=$!
 ./parallel_native ${PARALLEL_NATIVE_IGNORE_EOF:+--ignore-eof} <"$D/n_in" >"$D/n_out" &
 npid=$!
