@@ -1056,3 +1056,36 @@ shows that **eboot does not call 622 even once**; the conclusion from run 11 (la
 
 Next obstacles: the syscalls of the `freebsd` class from the contract that are still `missing` (189 of 364,
 among them 97, 209, 480), and 538 and the rest of the event flags (`op-gf6.17`).
+
+## 21. Part B, runs 14 to 16 — hello601 runs like on the PS4
+
+2026-10-21. Every run starts the app inside the jail: `jexec -d /app0 sony /app0/eboot.bin`.
+
+- **Run 14** (`main` at `afcb79e`, event flags merged, freebsd-class not yet): NpMgr's error changes
+  from `0x8002004e` (ENOSYS) to `0x80020016` (EINVAL); SIGBUS from 480 `ftruncate` remains.
+- **Run 15** (same tree, full failure trace): the EINVAL is 538 `evf_create(name, attr=0x121, 0)`;
+  the kernel accepted only attr bits 0x33 (fixed in op-gf6.28). Other failures noted for later:
+  477 `mprotect(0xfe0000000, 0x10000, 0x10)` gives EINVAL (Sony protection bit 0x10), and several
+  `open` calls give ENOENT.
+- **Run 16** (`main` at `4f1490b` plus op-gf6.28, i.e. `3cc1b08`): no crash and no core dump. The
+  app reaches `main`, runs hello601 and writes to `/data/opexp.log`:
+
+  ```
+  <118>run.begin hello601
+  <118>stamp    commit e53bd78+op430fce5   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+  <118>stamp    firmware 11.008.001 (0x11008001), rc 0
+  <118>sce.hello mdbg_service op 7 reached the log
+  <118>sce.hello nid sceKernelDebugOutText 9JYNqN6jAKI
+  <118>run.end hello601
+  <118>ps4-abi: host: done; close the title with the PS button
+  ```
+
+  Apart from the resolver diagnostics (`ps4-abi: ... linked symbol`, `asked by name`), the lines
+  equal `tests/experiments/hello601.app.expected`. Then the app idles waiting for the PS button, as
+  on the console. **This is the demo goal of op-s98.17.**
+
+The services are still missing and their errors are not fatal for this start: NpMgr and LncUtil
+(`getAppStatus` `0x80940001`) report errors and the app continues. Still ENOSYS on the start path:
+532 `regmgr_call`, 653 `blockpool_open`, 612, 605, 99 and 113 (Sony networking). Next: the original
+services (SysCore/ShellCore, chapter 08), named open of shared event flags (op-gf6.30), and a
+driver for this run inside the repository so that the demo becomes a gate check.
