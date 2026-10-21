@@ -47,6 +47,7 @@
 #include <compat/sce/sce_dynlib.h>
 #include <compat/sce/sce_ipmi.h>
 #include <compat/sce/sce_evf.h>
+#include <compat/sce/sce_sema.h>
 #include <compat/sce/sce_image.h>
 
 MALLOC_DEFINE(M_SCE_DYNLIB, "sce_dynlib", "Sony dynamic linker");
@@ -195,6 +196,7 @@ sce_proc_free(struct proc *p)
 	struct sce_proc *sp;
 	struct sce_ipmi_owner *ipmi;
 	struct sce_evf_owner *evf;
+	struct sce_sema_owner *sema;
 
 	PROC_LOCK(p);
 	sp = p->p_emuldata;
@@ -205,10 +207,13 @@ sce_proc_free(struct proc *p)
 	sx_xlock(&sp->lock);
 	evf = sp->evf;
 	sp->evf = NULL;
+	sema = sp->sema;
+	sp->sema = NULL;
 	ipmi = sp->ipmi;
 	sp->ipmi = NULL;
 	sx_xunlock(&sp->lock);
 	sce_evf_detach(evf);
+	sce_sema_detach(sema);
 	sce_ipmi_detach(ipmi);
 	/* Knotes still on a kqueue are detached and go away with it. */
 	knlist_clear(&sp->events, 0);

@@ -144,6 +144,39 @@ struct orbis_evf_cancel_args {
 	char bits_l_[PADL_(uint64_t)]; uint64_t bits; char bits_r_[PADR_(uint64_t)];
 	char count_l_[PADL_(int *)]; int * count; char count_r_[PADR_(int *)];
 };
+struct orbis_osem_create_args {
+	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
+	char attr_l_[PADL_(uint32_t)]; uint32_t attr; char attr_r_[PADR_(uint32_t)];
+	char init_l_[PADL_(int)]; int init; char init_r_[PADR_(int)];
+	char max_l_[PADL_(int)]; int max; char max_r_[PADR_(int)];
+};
+struct orbis_osem_delete_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+};
+struct orbis_osem_open_args {
+	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
+};
+struct orbis_osem_close_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+};
+struct orbis_osem_wait_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+	char need_l_[PADL_(int)]; int need; char need_r_[PADR_(int)];
+	char timeout_l_[PADL_(uint32_t *)]; uint32_t * timeout; char timeout_r_[PADR_(uint32_t *)];
+};
+struct orbis_osem_trywait_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+	char need_l_[PADL_(int)]; int need; char need_r_[PADR_(int)];
+};
+struct orbis_osem_post_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+	char count_l_[PADL_(int)]; int count; char count_r_[PADR_(int)];
+};
+struct orbis_osem_cancel_args {
+	char id_l_[PADL_(uint32_t)]; uint32_t id; char id_r_[PADR_(uint32_t)];
+	char count_l_[PADL_(int)]; int count; char count_r_[PADR_(int)];
+	char waiters_l_[PADL_(int *)]; int * waiters; char waiters_r_[PADR_(int *)];
+};
 struct orbis_namedobj_create_args {
 	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
 	char object_l_[PADL_(uintptr_t)]; uintptr_t object; char object_r_[PADR_(uintptr_t)];
@@ -282,6 +315,14 @@ int	sys_orbis_evf_trywait(struct thread *, struct orbis_evf_trywait_args *);
 int	sys_orbis_evf_set(struct thread *, struct orbis_evf_set_args *);
 int	sys_orbis_evf_clear(struct thread *, struct orbis_evf_clear_args *);
 int	sys_orbis_evf_cancel(struct thread *, struct orbis_evf_cancel_args *);
+int	sys_orbis_osem_create(struct thread *, struct orbis_osem_create_args *);
+int	sys_orbis_osem_delete(struct thread *, struct orbis_osem_delete_args *);
+int	sys_orbis_osem_open(struct thread *, struct orbis_osem_open_args *);
+int	sys_orbis_osem_close(struct thread *, struct orbis_osem_close_args *);
+int	sys_orbis_osem_wait(struct thread *, struct orbis_osem_wait_args *);
+int	sys_orbis_osem_trywait(struct thread *, struct orbis_osem_trywait_args *);
+int	sys_orbis_osem_post(struct thread *, struct orbis_osem_post_args *);
+int	sys_orbis_osem_cancel(struct thread *, struct orbis_osem_cancel_args *);
 int	sys_orbis_namedobj_create(struct thread *, struct orbis_namedobj_create_args *);
 int	sys_orbis_namedobj_delete(struct thread *, struct orbis_namedobj_delete_args *);
 int	sys_orbis_is_in_sandbox(struct thread *, struct orbis_is_in_sandbox_args *);
@@ -384,6 +425,14 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_evf_set	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_evf_clear	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_evf_cancel	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_osem_create	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_osem_delete	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_osem_open	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_osem_close	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_osem_wait	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_osem_trywait	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_osem_post	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_osem_cancel	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_namedobj_create	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_namedobj_delete	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_is_in_sandbox	AUE_NULL

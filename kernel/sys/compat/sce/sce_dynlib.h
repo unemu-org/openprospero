@@ -223,6 +223,7 @@ struct sce_mmap_attr {
 
 struct sce_ipmi_owner;
 struct sce_evf_owner;
+struct sce_sema_owner;
 
 /* Per-process state, in p_emuldata. */
 struct sce_proc {
@@ -250,6 +251,7 @@ struct sce_proc {
 	bool dmem_map_pool;		/* 477 reached the blockpool's fo_mmap */
 	struct sce_bpool bpool;		/* 653 memory pool; sp->lock */
 	struct sce_evf_owner *evf; /* event flags, image lifetime */
+	struct sce_sema_owner *sema; /* semaphore handles, image lifetime */
 	struct sce_ipmi_owner *ipmi; /* independent image owner; detach before release */
 	struct sce_namedobj_table namedobjs; /* process-local; sp->lock */
 	u_int		refs;		/* the process's own, plus sce_proc_hold() */

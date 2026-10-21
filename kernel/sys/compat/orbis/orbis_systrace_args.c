@@ -1346,6 +1346,71 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* orbis_osem_create */
+	case 549: {
+		struct orbis_osem_create_args *p = params;
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		uarg[a++] = p->attr; /* uint32_t */
+		iarg[a++] = p->init; /* int */
+		iarg[a++] = p->max; /* int */
+		*n_args = 4;
+		break;
+	}
+	/* orbis_osem_delete */
+	case 550: {
+		struct orbis_osem_delete_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_osem_open */
+	case 551: {
+		struct orbis_osem_open_args *p = params;
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_osem_close */
+	case 552: {
+		struct orbis_osem_close_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_osem_wait */
+	case 553: {
+		struct orbis_osem_wait_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		iarg[a++] = p->need; /* int */
+		uarg[a++] = (intptr_t)p->timeout; /* uint32_t * */
+		*n_args = 3;
+		break;
+	}
+	/* orbis_osem_trywait */
+	case 554: {
+		struct orbis_osem_trywait_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		iarg[a++] = p->need; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* orbis_osem_post */
+	case 555: {
+		struct orbis_osem_post_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		iarg[a++] = p->count; /* int */
+		*n_args = 2;
+		break;
+	}
+	/* orbis_osem_cancel */
+	case 556: {
+		struct orbis_osem_cancel_args *p = params;
+		uarg[a++] = p->id; /* uint32_t */
+		iarg[a++] = p->count; /* int */
+		uarg[a++] = (intptr_t)p->waiters; /* int * */
+		*n_args = 3;
+		break;
+	}
 	/* orbis_namedobj_create */
 	case 557: {
 		struct orbis_namedobj_create_args *p = params;
@@ -3801,6 +3866,113 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_osem_create */
+	case 549:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "uint32_t";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_osem_delete */
+	case 550:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_osem_open */
+	case 551:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_osem_close */
+	case 552:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_osem_wait */
+	case 553:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "userland uint32_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_osem_trywait */
+	case 554:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_osem_post */
+	case 555:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_osem_cancel */
+	case 556:
+		switch (ndx) {
+		case 0:
+			p = "uint32_t";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "userland int *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_namedobj_create */
 	case 557:
 		switch (ndx) {
@@ -4929,6 +5101,46 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_evf_cancel */
 	case 546:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_osem_create */
+	case 549:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_osem_delete */
+	case 550:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_osem_open */
+	case 551:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_osem_close */
+	case 552:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_osem_wait */
+	case 553:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_osem_trywait */
+	case 554:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_osem_post */
+	case 555:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_osem_cancel */
+	case 556:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

@@ -59,6 +59,18 @@ Services communicate through their transports, which the kernel handles natively
   Host state-machine tests and the guest runner group `evf` cover the implementation.
   Evidence, ABI register layouts, limits and next console questions:
   [m3-evf.md](../research/m3-evf.md).
+- **Semaphores 549–556 (op-gf6.18, partial).** `sce_sema.c` uses the event-flag domain, ID,
+  lock and lifetime model, with per-image handles over shared objects. Create with attr `1`
+  (init 2, max 3), named open ESRCH for that private object and delete are measured on PS4 11.00.
+  A census of the 11.00 callers (attrs `0/1/2/0x100/0x101/0x102` only) shows `0x100` on every
+  semaphore another module opens by name — SceSysCore opens its own `SceSysCoreProcSpawnSema` —
+  so, unlike event flags, open of a `0x100` object returns a new handle in the caller's image
+  (READ inference, provisional). Close releases a handle, the last handle or delete ends the
+  object; image exit releases its handles. Counts and max, microsecond timeouts with remaining
+  time, EINTR, cancel (ECANCELED, −1 = initial count), EACCES for waiters of a deleted object,
+  FIFO/priority queues without barging are provisional. Tests: host state machine and the guest
+  group `sema` with two Sony processes sharing a semaphore. Evidence, ABI and console questions:
+  [t2-sema.md](../research/t2-sema.md).
 - **Original services first (owner, 2026-10-20).** The title gets its services from the original
   SceSysCore and SceShellCore, not from replacements, although starting the whole chain is more
   expensive (budgets, authinfo, `/user/data`, `mbus` devices, `sbl_srv`, `authmgr`; S22 §6). Open

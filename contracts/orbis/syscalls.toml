@@ -2077,56 +2077,93 @@ nr = 549
 name = "osem_create"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x19f0]"   # stub @0x19f0 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_osem_create(const char *name, uint32_t attr, int init, int max);"
+test = "tests/orbis/images/sema.c#sema create returns a signed positive KID"
 
 [[syscall]]
 nr = 550
 name = "osem_delete"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a10]"   # stub @0x1a10 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_osem_delete(uint32_t id);"
+test = "tests/orbis/images/sema.c#sema delete invalidates handle"
+
+overrides_freebsd = true
+override_reason = "Sony semaphores reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 551
 name = "osem_open"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a30]"   # stub @0x1a30 (export kPGXeSQeoWc)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_osem_open(const char *name);"
+test = "tests/orbis/images/sema.c#sema attr 1 named open returns measured ESRCH"
+
+overrides_freebsd = true
+override_reason = "Sony semaphores reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 552
 name = "osem_close"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a50]"   # stub @0x1a50 (export raO+bB7q2cY)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_osem_close(uint32_t id);"
+test = "tests/orbis/images/sema.c#sema close of an opened handle keeps the object (provisional)"
+
+overrides_freebsd = true
+override_reason = "Sony semaphores reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 553
 name = "osem_wait"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a70]"   # stub @0x1a70 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_osem_wait(uint32_t id, int need, uint32_t *timeout);"
+test = "tests/orbis/images/sema.c#sema timeout updates microseconds (provisional)"
+
+overrides_freebsd = true
+override_reason = "Sony semaphores reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 554
 name = "osem_trywait"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a90]"   # stub @0x1a90 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_osem_trywait(uint32_t id, int need);"
+test = "tests/orbis/images/sema.c#sema empty poll returns EBUSY (provisional)"
+
+overrides_freebsd = true
+override_reason = "Sony semaphores reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 555
 name = "osem_post"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ab0]"   # stub @0x1ab0 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_osem_post(uint32_t id, int count);"
+test = "tests/orbis/images/sema.c#sema post above max returns EINVAL (provisional)"
+
+overrides_freebsd = true
+override_reason = "Sony semaphores reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 556
 name = "osem_cancel"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ad0]"   # stub @0x1ad0 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_osem_cancel(uint32_t id, int count, int *waiters);"
+test = "tests/orbis/images/sema.c#sema cancel sets count and reports waiter count (provisional)"
+
+overrides_freebsd = true
+override_reason = "Sony semaphores reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
 nr = 557

@@ -177,6 +177,14 @@
 #define	ORBIS_SYS_orbis_evf_set	544
 #define	ORBIS_SYS_orbis_evf_clear	545
 #define	ORBIS_SYS_orbis_evf_cancel	546
+#define	ORBIS_SYS_orbis_osem_create	549
+#define	ORBIS_SYS_orbis_osem_delete	550
+#define	ORBIS_SYS_orbis_osem_open	551
+#define	ORBIS_SYS_orbis_osem_close	552
+#define	ORBIS_SYS_orbis_osem_wait	553
+#define	ORBIS_SYS_orbis_osem_trywait	554
+#define	ORBIS_SYS_orbis_osem_post	555
+#define	ORBIS_SYS_orbis_osem_cancel	556
 #define	ORBIS_SYS_orbis_namedobj_create	557
 #define	ORBIS_SYS_orbis_namedobj_delete	558
 #define	ORBIS_SYS_orbis_is_in_sandbox	585

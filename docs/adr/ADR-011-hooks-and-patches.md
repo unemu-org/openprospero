@@ -46,6 +46,7 @@ With every new hook and with every rebase onto a subsequent 15.x release.
   | Sony IPMI (op-gf6.16, step 1; dependency without patches) | `osd_jail_register`/`osd_jail_deregister`, `osd_jail_get`, `osd_jail_set_reserved`, `osd_reserve`/`osd_free_reserved`, `PR_METHOD_ATTACH`, `prison0`, `pr_parent`/`pr_mtx`, `cv_wait_sig`, `cv_timedwait_sig_sbt` (`C_ABSOLUTE`), `sbinuptime`/`SBT_1US`, `refcount_*`; existing hooks `sce_proc_hold`/detach | `sce_ipmi.c`, `sce_dynlib.c`; policy and tests: `docs/research/m3-ipmi-step1.md` |
   | Sony processes only in a jail (op-gf6.24; no patch) | `jailed()`, `td_ucred->cr_prison`, `imgp->execpath`, `ppsratecheck`; sysctl flag `CTLFLAG_PRISON` (its write rule in `sysctl_root`) | `imgact_sce.c`, `sce_event.c`; reasons: `docs/research/m3-sony-jail.md` |
   | Orbis event flags (op-gf6.17; no FreeBSD patch, 2026-10-21) | Existing jail OSD/attach, mutex/CV, refcount and monotonic SBT interfaces as IPMI, plus `ustosbt`/`sbttous` for microsecond conversion; new use of `thread_lock`/`thread_unlock` and `td_priority` for an enqueue-time priority snapshot | `sce_evf.c`; provisional queue policy and lifetime in [m3-evf.md](../research/m3-evf.md) |
+  | Orbis semaphores (op-gf6.18; no FreeBSD patch, 2026-10-21) | The same interfaces as event flags (jail OSD/attach, mutex/CV, refcount, `ustosbt`/`sbttous`, `thread_lock` + `td_priority`); no new KPI | `sce_sema.c`, `sce_dynlib.c` detach hook; provisional handle and queue policy in [t2-sema.md](../research/t2-sema.md) |
 
 ## Sources
 

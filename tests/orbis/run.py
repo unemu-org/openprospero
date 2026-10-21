@@ -48,6 +48,7 @@ sys.path.insert(0, HERE)
 from smoke import Channel, Console  # noqa: E402
 import klog  # noqa: E402
 import evf_guest
+import sema_guest
 import ipmi_guest  # noqa: E402
 import title_guest  # noqa: E402
 
@@ -781,6 +782,8 @@ def guest_checks(r, manifest):
         check_dmem(r)
     if r.group("evf"):
         evf_guest.check_evf(r, rc_of, J)
+    if r.group("sema"):
+        sema_guest.check_sema(r, rc_of, J)
 
     if r.group("ipmi"):
         ipmi_guest.check_ipmi(r, rc_of, J)

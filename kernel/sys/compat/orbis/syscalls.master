@@ -1354,7 +1354,64 @@
 		    int *count
 		);
 	}
-547-556	AUE_NULL	UNIMPL	nosys
+547-548	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x19f0]
+549	AUE_NULL	STD {
+		int orbis_osem_create(
+		    const char *name,
+		    uint32_t attr,
+		    int init,
+		    int max
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a10]
+550	AUE_NULL	STD {
+		int orbis_osem_delete(
+		    uint32_t id
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a30]
+551	AUE_NULL	STD {
+		int orbis_osem_open(
+		    const char *name
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a50]
+552	AUE_NULL	STD {
+		int orbis_osem_close(
+		    uint32_t id
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a70]
+553	AUE_NULL	STD {
+		int orbis_osem_wait(
+		    uint32_t id,
+		    int need,
+		    uint32_t *timeout
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1a90]
+554	AUE_NULL	STD {
+		int orbis_osem_trywait(
+		    uint32_t id,
+		    int need
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ab0]
+555	AUE_NULL	STD {
+		int orbis_osem_post(
+		    uint32_t id,
+		    int count
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ad0]
+556	AUE_NULL	STD {
+		int orbis_osem_cancel(
+		    uint32_t id,
+		    int count,
+		    int *waiters
+		);
+	}
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1af0]
 557	AUE_NULL	STD {
 		int orbis_namedobj_create(
