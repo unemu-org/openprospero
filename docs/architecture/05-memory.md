@@ -76,7 +76,11 @@ accounting laid over its objects, not a second memory subsystem.
   memory; an unknown ioctl gives `ENOTTY`. Mapping goes through adapter 477 and `d_mmap_single`, and the
   metadata is in the same ranges as op-gf6.14/.15. A native process is rejected on `open`, `ioctl` and
   `mmap`. The Orbis table adds 5 (`open`), 54 (`ioctl` through the adapter) and 586. Not included:
-  flexible memory budget, 572 and fork (next steps of the project).
+  flexible memory budget and 572 (next steps of the project). Fork: ADR-013 — the dmem domain and
+  the memory pool live in `sce_aspace`; an `RFMEM` child shares them, and a copying fork from a
+  process with live direct memory or a pool reservation fails with `EBUSY` (ASSUMED policy: Sony's
+  accounting after a copying fork is unknown). The copy child inherits the parent's `vm_ssize` for
+  the fixed 2 MiB Sony stack (`sce_fork.c`).
 - **GPU protection bits, 379 and the memory pool (op-gf6.8, `docs/research/t1-memory.md`,
   `sce_vm.c`, `sce_blockpool.c`):** 74 `mprotect` accepts the Sony GPU bits 0x10/0x20. The CPU part
   (bits 0-2) is applied exactly, so 0x10 alone leaves the CPU no access (libSceGnmDriver toggles a

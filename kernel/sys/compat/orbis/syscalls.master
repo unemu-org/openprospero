@@ -21,7 +21,10 @@
 		    int rval
 		);
 	}
-2	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a10]
+2	AUE_FORK	STD {
+		int orbis_fork(void);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x27d0]
 3	AUE_READ	NOPROTO {
 		ssize_t read(
@@ -52,7 +55,16 @@
 		    int fd
 		);
 	}
-7-8	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x28f0]
+7	AUE_WAIT4	NOPROTO {
+		int wait4(
+		    int pid,
+		    _Out_opt_ int *status,
+		    int options,
+		    _Out_opt_ _Contains_long_timet_ struct rusage *rusage
+		);
+	}
+8	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Pd7KtJ1gybk
 9	AUE_LINK	NOPROTO {
 		int link(
@@ -253,14 +265,26 @@
 		    size_t count
 		);
 	}
-59	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x9b0]
+59	AUE_EXECVE	NOPROTO {
+		int execve(
+		    _In_z_ const char *fname,
+		    _In_z_ char **argv,
+		    _In_z_ char **envv
+		);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Rb6ziJKvCCQ
 60	AUE_UMASK	NOPROTO {
 		mode_t umask(
 		    mode_t newmask
 		);
 	}
-61-72	AUE_NULL	UNIMPL	nosys
+61-65	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.9jJTRrWCWK0
+66	AUE_VFORK	STD {
+		int orbis_vfork(void);
+	}
+67-72	AUE_NULL	UNIMPL	nosys
 ; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x9f0]
 73	AUE_MUNMAP	STD {
 		int orbis_munmap(
@@ -694,7 +718,14 @@
 		    _Out_opt_ _Contains_long_timet_ struct timespec *rmtp
 		);
 	}
-241-252	AUE_NULL	UNIMPL	nosys
+241-250	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.bSDxEpGzmUE
+251	AUE_RFORK	STD {
+		int orbis_rfork(
+		    int flags
+		);
+	}
+252	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1190]
 253	AUE_ISSETUGID	NOPROTO {
 		int issetugid(void);

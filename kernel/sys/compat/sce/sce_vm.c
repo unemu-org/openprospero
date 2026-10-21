@@ -396,7 +396,11 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 		attr->kind = (flags & MAP_GUARD) != 0 ? SCE_MMAP_RESERVATION :
 		    (flags & MAP_ANON) != 0 ? SCE_MMAP_FLEXIBLE : SCE_MMAP_OTHER;
 	}
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0) {
+		free(attr, M_SCE_DYNLIB);
+		return (error);
+	}
 	sp->aspace->dmem_mapper = td;
 	sp->aspace->dmem_map_len = uap->len;
 	sp->aspace->dmem_map_offset = uap->pos;
@@ -482,7 +486,9 @@ sys_orbis_mname(struct thread *td, struct orbis_mname_args *uap)
 	end = addr + size;
 	sp = sce_proc_get(td->td_proc);
 	map = &td->td_proc->p_vmspace->vm_map;
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0)
+		return (error);
 	vm_map_lock_read(map);
 	/* PROT_NONE/guard entries count as mapped; no access permission needed. */
 	if (!vm_map_range_valid(map, addr, end) ||
@@ -523,7 +529,9 @@ sys_orbis_munmap(struct thread *td, struct orbis_munmap_args *uap)
 	if (error != 0)
 		return (error);
 	sp = sce_proc_get(td->td_proc);
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0)
+		return (error);
 	error = kern_munmap(td, addr, size);
 	if (error == 0)
 		sce_mmap_metadata_remove(sp, addr, addr + size);
@@ -598,7 +606,9 @@ sce_protect(struct thread *td, void *uaddr, size_t len, int prot, int mtype)
 	if (error != 0)
 		return (error);
 	sp = sce_proc_get(td->td_proc);
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0)
+		return (error);
 	if (!sce_protect_pool_ok(sp, addr, addr + size)) {
 		sx_xunlock(&sp->aspace->lock);
 		return (EACCES);

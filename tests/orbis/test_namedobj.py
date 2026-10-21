@@ -260,7 +260,7 @@ class NamedObjects(unittest.TestCase):
         header = (SCE / "sce_dynlib.h").read_text()
         state = header[header.index("struct sce_mmap_attr {"):header.index("struct sce_proc\t*")]
         dynlib = (SCE / "sce_dynlib.c").read_text()
-        lifecycle = dynlib[dynlib.index("static struct sce_aspace *\nsce_aspace_alloc("):
+        lifecycle = dynlib[dynlib.index("struct sce_aspace *\nsce_aspace_alloc("):
                            dynlib.index("struct sce_obj *\nsce_dynlib_find_handle(")]
         handlers = re.sub(r"^#include[^\n]*\n", "",
                           (SCE / "sce_namedobj.c").read_text(), flags=re.M)

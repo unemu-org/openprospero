@@ -389,9 +389,13 @@ sce_modevent(module_t mod __unused, int type, void *data __unused)
 
 	switch (type) {
 	case MOD_LOAD:
+		error = sce_fork_load();
+		if (error != 0)
+			return (error);
 		error = exec_register(&sce_execsw);
 		if (error != 0) {
 			printf("sce: exec_register failed (%d)\n", error);
+			sce_fork_unload();
 			return (error);
 		}
 		error = sce_dmem_load();
@@ -400,8 +404,10 @@ sce_modevent(module_t mod __unused, int type, void *data __unused)
 			if (error != 0)
 				sce_dmem_unload();
 		}
-		if (error != 0)
+		if (error != 0) {
 			exec_unregister(&sce_execsw);
+			sce_fork_unload();
+		}
 		return (error);
 	case MOD_QUIESCE:
 		return (sce_inuse() ? EBUSY : 0);
@@ -415,6 +421,7 @@ sce_modevent(module_t mod __unused, int type, void *data __unused)
 		if (error != 0)
 			printf("sce: exec_unregister failed (%d)\n", error);
 		else {
+			sce_fork_unload();
 			sce_dipsw_unload();
 			sce_dmem_unload();
 		}

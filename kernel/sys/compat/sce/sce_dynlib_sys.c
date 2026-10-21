@@ -197,7 +197,9 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 	struct sce_obj *exec;
 	int error;
 
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0)
+		return (error);
 	exec = sce_dynlib_find_handle(sp, SCE_DYNLIB_HANDLE_EXEC);
 	if (sp->aspace->startup_done) {
 		error = sp->aspace->startup_error;
@@ -244,7 +246,9 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 	error = copyinstr(uap->path, path, MAXPATHLEN, NULL);
 	if (error != 0)
 		goto out;
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0)
+		goto out;
 	obj = sce_find_path(sp, path);
 	if (obj != NULL && !obj->relocated) {
 		error = ENOEXEC;	/* left unrelocated by a failed 599 */
@@ -289,7 +293,9 @@ sys_dynlib_unload_prx(struct thread *td, struct dynlib_unload_prx_args *uap)
 	struct sce_obj *obj;
 	int error = 0;
 
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0)
+		return (error);
 	obj = sce_dynlib_find_handle(sp, uap->handle);
 	if (obj == NULL || obj->is_exec)
 		error = ESRCH;

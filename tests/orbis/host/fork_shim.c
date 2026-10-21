@@ -1,0 +1,72 @@
+/* Kernel primitives only; production fork code follows this shim. */
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#define MALLOC_DECLARE(x)
+#define KASSERT(c, m) assert(c)
+#define RFPROC 0x10
+#define RFMEM 0x20
+#define RFFDG 4
+#define RFCFDG 0x1000
+#define RFPPWAIT 0x80000000
+#define PCATCH 1
+#define SA_SLOCKED 1
+#define sx_assert(s, mode) do { (void)(s); (void)(mode); assert(sce_locked); } while (0)
+#define sx_slock sx_xlock
+#define sx_sunlock sx_xunlock
+#ifndef ERESTART
+#define ERESTART 85
+#endif
+static void *sce_exec_sysvec = (void *)1;
+static _Atomic int sleeping, interrupt_wait, interrupt_lock;
+static int sx_xlock_sig(struct sx *s) {
+ int error=atomic_exchange(&interrupt_lock, 0); /* the errno to return */
+ if (error) return error;
+ sx_xlock(s); return 0;
+}
+static int sx_sleep(void *chan, struct sx *s, int flags, const char *name, int ticks) {
+ (void)chan; (void)flags; (void)name; (void)ticks;
+ assert(sce_locked == 1); sce_locked--; sleeping++;
+ int error=0;
+ if ((error=atomic_exchange(&interrupt_wait, 0)) != 0) {}
+ else assert(!pthread_cond_wait(&s->cv, &s->mutex));
+ sleeping--; sce_locked++; return error;
+}
+static void wakeup(void *chan) {
+ struct sce_aspace *sa=(void *)((char *)chan - offsetof(struct sce_aspace,fork_copies));
+ assert(!pthread_cond_broadcast(&sa->lock.cv));
+}
+struct fork_req { int fr_flags; int *fr_pidp; };
+struct orbis_fork_args { int dummy; };
+struct orbis_vfork_args { int dummy; };
+struct orbis_rfork_args { int flags; };
+typedef void *eventhandler_tag;
+#define EVENTHANDLER_PRI_ANY 0
+static void (*handler)(void *, struct proc *, struct proc *, int);
+#define EVENTHANDLER_REGISTER(event, fn, arg, pri) (handler=(fn), (void *)1)
+#define EVENTHANDLER_DEREGISTER(event, tag) do { (void)(tag); handler=NULL; } while (0)
+static int logs;
+static void sce_unsupported(struct thread *td, const char *name, const char *fmt, ...) {
+ (void)td; (void)name; (void)fmt; logs++;
+}
+static void vm_map_lock_read(struct vm_map *m) { assert(!m->readers); m->readers++; }
+static void vm_map_unlock_read(struct vm_map *m) { assert(m->readers==1); m->readers--; }
+static struct vmspace parent_vm={.vm_ssize=512, .snapshot=1234}, child_vm;
+static struct proc parent={.mutex=PTHREAD_MUTEX_INITIALIZER,.p_sysent=(void *)1,.p_vmspace=&parent_vm};
+static struct proc child={.mutex=PTHREAD_MUTEX_INITIALIZER,.p_sysent=(void *)1,.p_vmspace=&child_vm};
+static struct thread parent_td={.td_proc=&parent};
+static int fork_error, calls;
+static void (*during_fork)(void);
+static int fork1(struct thread *td, struct fork_req *fr) {
+ assert(!sce_locked); calls++;
+ if(during_fork) during_fork();
+ if(fork_error) return fork_error;
+ child.p_sysent=td->td_proc->p_sysent;
+ child_vm.vm_ssize=0; /* native vmspace_fork loses fixed stack accounting */
+ child_vm.snapshot=td->td_proc->p_vmspace->snapshot;
+ child.p_vmspace=(fr->fr_flags & RFMEM) ? td->td_proc->p_vmspace : &child_vm;
+ assert(!child.p_emuldata);
+ handler(NULL,td->td_proc,&child,fr->fr_flags);
+ *fr->fr_pidp=42;
+ return 0;
+}

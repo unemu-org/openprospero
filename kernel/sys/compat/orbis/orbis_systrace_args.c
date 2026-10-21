@@ -19,6 +19,11 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* orbis_fork */
+	case 2: {
+		*n_args = 0;
+		break;
+	}
 	/* read */
 	case 3: {
 		struct read_args *p = params;
@@ -51,6 +56,16 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		struct close_args *p = params;
 		iarg[a++] = p->fd; /* int */
 		*n_args = 1;
+		break;
+	}
+	/* wait4 */
+	case 7: {
+		struct wait4_args *p = params;
+		iarg[a++] = p->pid; /* int */
+		uarg[a++] = (intptr_t)p->status; /* int * */
+		iarg[a++] = p->options; /* int */
+		uarg[a++] = (intptr_t)p->rusage; /* struct rusage * */
+		*n_args = 4;
 		break;
 	}
 	/* link */
@@ -266,11 +281,25 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* execve */
+	case 59: {
+		struct execve_args *p = params;
+		uarg[a++] = (intptr_t)p->fname; /* const char * */
+		uarg[a++] = (intptr_t)p->argv; /* char ** */
+		uarg[a++] = (intptr_t)p->envv; /* char ** */
+		*n_args = 3;
+		break;
+	}
 	/* umask */
 	case 60: {
 		struct umask_args *p = params;
 		iarg[a++] = p->newmask; /* mode_t */
 		*n_args = 1;
+		break;
+	}
+	/* orbis_vfork */
+	case 66: {
+		*n_args = 0;
 		break;
 	}
 	/* orbis_munmap */
@@ -692,6 +721,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = (intptr_t)p->rqtp; /* const struct timespec * */
 		uarg[a++] = (intptr_t)p->rmtp; /* struct timespec * */
 		*n_args = 2;
+		break;
+	}
+	/* orbis_rfork */
+	case 251: {
+		struct orbis_rfork_args *p = params;
+		iarg[a++] = p->flags; /* int */
+		*n_args = 1;
 		break;
 	}
 	/* issetugid */
@@ -1679,6 +1715,9 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_fork */
+	case 2:
+		break;
 	/* read */
 	case 3:
 		switch (ndx) {
@@ -1732,6 +1771,25 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		switch (ndx) {
 		case 0:
 			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* wait4 */
+	case 7:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland int *";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "userland struct rusage *";
 			break;
 		default:
 			break;
@@ -2062,6 +2120,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* execve */
+	case 59:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "userland char **";
+			break;
+		case 2:
+			p = "userland char **";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* umask */
 	case 60:
 		switch (ndx) {
@@ -2071,6 +2145,9 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		default:
 			break;
 		};
+		break;
+	/* orbis_vfork */
+	case 66:
 		break;
 	/* orbis_munmap */
 	case 73:
@@ -2778,6 +2855,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 1:
 			p = "userland struct timespec *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_rfork */
+	case 251:
+		switch (ndx) {
+		case 0:
+			p = "int";
 			break;
 		default:
 			break;
@@ -4434,6 +4521,8 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "void";
 		break;
+	/* orbis_fork */
+	case 2:
 	/* read */
 	case 3:
 		if (ndx == 0 || ndx == 1)
@@ -4451,6 +4540,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* close */
 	case 6:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* wait4 */
+	case 7:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
@@ -4576,11 +4670,18 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "ssize_t";
 		break;
+	/* execve */
+	case 59:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* umask */
 	case 60:
 		if (ndx == 0 || ndx == 1)
 			p = "mode_t";
 		break;
+	/* orbis_vfork */
+	case 66:
 	/* orbis_munmap */
 	case 73:
 		if (ndx == 0 || ndx == 1)
@@ -4822,6 +4923,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* nanosleep */
 	case 240:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_rfork */
+	case 251:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

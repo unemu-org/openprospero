@@ -102,7 +102,9 @@ sce_bpool_ioctl(struct file *fp __unused, u_long com, void *data,
 	if (!sce_bpool_orbis(td))
 		return (EPERM);
 	sp = sce_proc_get(td->td_proc);
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0)
+		return (error);
 	switch ((uint32_t)com) {
 	case SCE_BPOOL_EXPAND:
 		error = sce_bpool_expand(sp, data);
@@ -287,7 +289,9 @@ sys_orbis_blockpool_map(struct thread *td,
 		sce_unsupported(td, "blockpool_map", "flags %#x ignored",
 		    uap->flags);
 	sp = sce_proc_get(td->td_proc);
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0)
+		return (error);
 	if (!sce_bpool_covered(sp, start, end, false)) {
 		error = EINVAL;
 	} else if (sp->aspace->bpool.total - sp->aspace->bpool.committed <
@@ -360,7 +364,9 @@ sys_orbis_blockpool_unmap(struct thread *td,
 		sce_unsupported(td, "blockpool_unmap", "flags %#x ignored",
 		    uap->flags);
 	sp = sce_proc_get(td->td_proc);
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0)
+		return (error);
 	if (!sce_bpool_covered(sp, start, end, true))
 		error = EINVAL;
 	else

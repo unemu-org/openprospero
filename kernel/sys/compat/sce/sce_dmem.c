@@ -339,7 +339,9 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		return (EPERM);
 	sp = sce_proc_get(td->td_proc);
 	pool = &sp->aspace->dmem[dev2unit(dev)];
-	sx_xlock(&sp->aspace->lock);
+	error = sce_aspace_xlock(sp->aspace);
+	if (error != 0)
+		return (error);
 	switch (cmd) {
 	case SCE_DMEM_SIZE:
 		*(uint64_t *)data = pool->capacity;

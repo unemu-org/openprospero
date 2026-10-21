@@ -37,6 +37,7 @@ Scope: **large** — changes the boundary between parts of the system or adds a 
 
 | Decision (chapter) | Spike | If the hypothesis fails | Plan B | Scope |
 |---|---|---|---|---|
+| Sony state across fork (03, ADR-013) | op-s98.9 | A spawned child needs Sony handle tables from the parent, or Sony accounts direct memory differently after a copying fork | Copy the handle tables selected by a console measurement; replace the `EBUSY` rule by the measured accounting | medium |
 | Kernel does not interpret PM4; one GPU protocol (09) | S01 | **Confirmed with a refinement:** the kernel decodes only IB packets from the ioctl and masks their garbage bits; a `dce` driver and a doorbell side for compute are added | The `gc` driver emulates this part; the protocol carries ready packets | large |
 | Dynlib in the kernel (04) | S04 | **Confirmed:** libkernel has no relocation code; the Sony kernel does it in 599; prototype ~1.2 thousand lines | Helper in userspace behind the same syscall contract | large |
 | Sony IPMI on FreeBSD mechanisms; services for the title (08) | S22 (`op-5ry.57`) | IPMI requires kernel behavior outside `sys/compat`, or the title needs the whole SysCore/ShellCore chain | Hook in the kernel (ADR-011) or a full start of Sony services | large |

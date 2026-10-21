@@ -67,3 +67,25 @@ This replaces the M1 D2 rule "`rfork(RFMEM)` is a named error".
 - `docs/research/s23-syscore-boot.md` section 3, `docs/research/t1-memory.md` (fork gap),
   `docs/research/s07-16k-boundaries.md` (`vm_ssize`).
 - [03 Personality](../architecture/03-personality.md).
+
+## Amendments
+
+- **Fork gate (2026-10-21, op-s98.9.2).** The `process_fork` handler runs after `vmspace_fork`
+  and cannot fail (`kern_fork.c`, `do_fork`), so it cannot raise point 4's named error, and a
+  copy taken there can differ from the copied VM if another thread (or an `RFMEM` peer sharing
+  the same `sce_aspace`) changes the address space in between. Holding the aspace lock across
+  `fork1` is not allowed: `fork1` may call `thread_single(SINGLE_BOUNDARY)`, which cannot stop a
+  sibling sleeping uninterruptibly on that lock. Decision, inside `sys/compat` (no FreeBSD hook):
+  - `sce_aspace` gets a fork gate, a counter of copying forks in progress, under its lock.
+  - Every path that changes address-space state takes the exclusive lock through one helper that
+    waits while the gate is closed, in an interruptible sleep (`PCATCH`); an interrupted wait
+    returns the error so the syscall restarts. Such a path keeps the lock for the whole change,
+    the VM change included.
+  - The Orbis adapters for 2 `fork`, 66 `vfork` and 251 `rfork` handle a copying fork (no
+    `RFMEM`): take the lock, check point 4 and return its named error, close the gate, drop the
+    lock, call `fork1`, then reopen the gate and wake the waiters. With `RFMEM` they call `fork1`
+    directly.
+  - The `process_fork` handler stays the one place that builds the child's state: identity under
+    the process lock, then the copy under the aspace lock in shared mode (or the new reference for
+    `RFMEM`). The gate guarantees that the copy matches the state at `vmspace_fork`.
+

@@ -33,10 +33,16 @@ struct thread;
 #define	PADR_(t)	0
 #endif
 
+struct orbis_fork_args {
+	syscallarg_t dummy;
+};
 struct orbis_ioctl_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
 	char com_l_[PADL_(u_long)]; u_long com; char com_r_[PADR_(u_long)];
 	char data_l_[PADL_(char *)]; char * data; char data_r_[PADR_(char *)];
+};
+struct orbis_vfork_args {
+	syscallarg_t dummy;
 };
 struct orbis_munmap_args {
 	char addr_l_[PADL_(void *)]; void * addr; char addr_r_[PADR_(void *)];
@@ -84,6 +90,9 @@ struct orbis_clock_gettime_args {
 struct orbis_clock_getres_args {
 	char clock_id_l_[PADL_(clockid_t)]; clockid_t clock_id; char clock_id_r_[PADR_(clockid_t)];
 	char tp_l_[PADL_(struct timespec *)]; struct timespec * tp; char tp_r_[PADR_(struct timespec *)];
+};
+struct orbis_rfork_args {
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
 };
 struct orbis_kevent_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
@@ -311,7 +320,9 @@ struct dynlib_get_list2_args {
 	char max_l_[PADL_(size_t)]; size_t max; char max_r_[PADR_(size_t)];
 	char count_l_[PADL_(size_t *)]; size_t * count; char count_r_[PADR_(size_t *)];
 };
+int	sys_orbis_fork(struct thread *, struct orbis_fork_args *);
 int	sys_orbis_ioctl(struct thread *, struct orbis_ioctl_args *);
+int	sys_orbis_vfork(struct thread *, struct orbis_vfork_args *);
 int	sys_orbis_munmap(struct thread *, struct orbis_munmap_args *);
 int	sys_orbis_mprotect(struct thread *, struct orbis_mprotect_args *);
 int	sys_orbis_netcontrol(struct thread *, struct orbis_netcontrol_args *);
@@ -322,6 +333,7 @@ int	sys_orbis_sysarch(struct thread *, struct orbis_sysarch_args *);
 int	sys_orbis_sysctl(struct thread *, struct orbis_sysctl_args *);
 int	sys_orbis_clock_gettime(struct thread *, struct orbis_clock_gettime_args *);
 int	sys_orbis_clock_getres(struct thread *, struct orbis_clock_getres_args *);
+int	sys_orbis_rfork(struct thread *, struct orbis_rfork_args *);
 int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
 int	sys_orbis_mtypeprotect(struct thread *, struct orbis_mtypeprotect_args *);
 int	sys_orbis_thr_kill(struct thread *, struct orbis_thr_kill_args *);
@@ -425,7 +437,9 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 
 #endif /* COMPAT_FREEBSD14 */
 
+#define	ORBIS_SYS_AUE_orbis_fork	AUE_FORK
 #define	ORBIS_SYS_AUE_orbis_ioctl	AUE_IOCTL
+#define	ORBIS_SYS_AUE_orbis_vfork	AUE_VFORK
 #define	ORBIS_SYS_AUE_orbis_munmap	AUE_MUNMAP
 #define	ORBIS_SYS_AUE_orbis_mprotect	AUE_MPROTECT
 #define	ORBIS_SYS_AUE_orbis_netcontrol	AUE_NULL
@@ -436,6 +450,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_sysctl	AUE_SYSCTL
 #define	ORBIS_SYS_AUE_orbis_clock_gettime	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_clock_getres	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_rfork	AUE_RFORK
 #define	ORBIS_SYS_AUE_orbis_kevent	AUE_KEVENT
 #define	ORBIS_SYS_AUE_orbis_mtypeprotect	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_kill	AUE_THR_KILL

@@ -74,6 +74,13 @@ checks only the records of the selected groups, writes the lists `evaluated`, `n
 unrunnable selection is an error. Groups and dependencies: `tests/orbis/run.py`; measurements:
 [gate-speed](../research/gate-speed.md).
 
+The `fork` group (op-s98.9, ADR-013) covers P4b (copying fork and `rfork` `0x1030`, inherited
+dynlib state, exec of a native ELF), P5 (references and leaks across share, copy, exec, exit and
+signal death), P6b (wait status, signals and `EVFILT_PROC` across ABIs), the shared-module and
+named-error cases, and a stress step. The stress step forks until DTrace has seen both a gate
+sleep and `fork1`'s `SINGLE_BOUNDARY` single-threading, bounded in time; neither can be forced
+deterministically, so a run that does not see both fails with the missing event named.
+
 Commands and their frames go into the image through `IMAGE_EXTRA` before its only build. The host
 types a short `f3 <nr>`; the commands run in the same login shell on the pty, with a new nonce for
 the session. COM2 stays the only source of results, the console still detects panics, and the

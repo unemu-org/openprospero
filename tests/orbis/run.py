@@ -49,6 +49,7 @@ from smoke import Channel, Console  # noqa: E402
 import klog  # noqa: E402
 import evf_guest
 import sema_guest
+import fork_guest
 import ipmi_guest  # noqa: E402
 import title_guest  # noqa: E402
 
@@ -255,9 +256,8 @@ def freebsd_class_ok(out, image):
 
 
 def check_dmem(r):
-    # Orbis 59 is nosys. Each lifetime is a fresh shell exec, followed by
-    # a separate native invocation. Do not claim an Orbis->native exec or
-    # inherited-fd guest check until op-s98.9 admits that transition.
+    # These dmem checks use fresh shell execs; the fork group separately
+    # covers Sony-to-native exec and refuses copying a live direct domain.
     before = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
     dmem_results = []
     for attempt in range(4):
@@ -784,6 +784,9 @@ def guest_checks(r, manifest):
         evf_guest.check_evf(r, rc_of, J)
     if r.group("sema"):
         sema_guest.check_sema(r, rc_of, J)
+
+    if r.group("fork"):
+        fork_guest.check_fork(r, rc_of, J)
 
     if r.group("ipmi"):
         ipmi_guest.check_ipmi(r, rc_of, J)

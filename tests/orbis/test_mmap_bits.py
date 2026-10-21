@@ -76,6 +76,9 @@ static void sx_xlock(struct sx *s) { if(s->locked) abort(); s->locked=1; }
 #define SA_XLOCKED 1
 #define sx_assert(s,a) do { (void)(a); if(!(s)->locked) abort(); } while(0)
 static void sx_xunlock(struct sx *s) { if(!s->locked) abort(); s->locked=0; }
+struct sce_aspace;
+static int sce_aspace_xlock(struct sce_aspace *);
+
 static int copyinstr(const char *src, char *dst, size_t cap, size_t *done) {
  if((uintptr_t)src <= 0x1000 || (uintptr_t)src == UINTPTR_MAX) return EFAULT;
  for(size_t i=0; i<cap; i++) {
@@ -116,6 +119,8 @@ struct orbis_mname_args { void *addr; size_t len; const char *name; };
 struct orbis_mtypeprotect_args { void *addr; size_t len; int type, prot; };
 struct mmap_req { uintptr_t mr_hint; size_t mr_len; int mr_prot, mr_flags, mr_fd; off_t mr_pos; };
 static struct sce_aspace aspace;
+static int gate_error;
+static int sce_aspace_xlock(struct sce_aspace *sa) { if(gate_error) return gate_error; sx_xlock(&sa->lock); return 0; }
 static struct sce_proc state = { .aspace=&aspace };
 static struct vmspace space;
 static struct proc process = { &state, &space };
@@ -209,7 +214,9 @@ static int kern_mprotect(struct thread *t, uintptr_t addr, size_t len, int prot,
 }
 """
 API = r"""
+void gate_fault(int error) { gate_error=error; }
 void reset(void) {
+ gate_error=0;
  struct sce_mmap_attr *a;
  while((a=TAILQ_FIRST(&state.aspace->mmap_attrs)) != NULL) {
   TAILQ_REMOVE(&state.aspace->mmap_attrs,a,link); free(a,M_SCE_DYNLIB);
@@ -352,6 +359,21 @@ class MmapAdapter(unittest.TestCase):
     @property
     def req(self):
         return self.lib.request().contents
+
+    def test_interrupted_gate_never_changes_vm_or_metadata(self):
+        self.assertEqual(self.mmap(prot=0x33), 0)
+        base = 0x880000000
+        count = self.lib.attr_count()
+        self.lib.gate_fault(85)  # FreeBSD ERESTART
+        self.assertEqual(self.mmap(addr=base, prot=0x13, flags=0x1012), 85)
+        self.assertEqual(self.lib.unmap_probe(base, 0x4000, 0), 85)
+        self.assertEqual(self.lib.protect_probe(base, 0x4000, 1, 0), 85)
+        self.assertEqual(self.lib.mtype_probe(base, 0x4000, 3, 0x10, 0), 85)
+        self.assertEqual(self.lib.name_probe(base, 0x4000, b'interrupted'), 85)
+        self.assertEqual(self.lib.count_calls(), 0)
+        self.assertEqual(self.lib.attr_count(), count)
+        self.assertEqual(self.lib.attrs(base), 0x30)
+        self.lib.gate_fault(0)
 
     def test_libc_system_heap(self):
         self.assertEqual(self.mmap(0x3000, addr=0x880000000, length=0x1000000), 0)

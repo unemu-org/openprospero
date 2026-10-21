@@ -45,8 +45,13 @@ test = "tests/orbis/images/syscalls.c"
 nr = 2
 name = "fork"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a10]"   # stub @0x2a10 (no export)
-class = "freebsd"
-status = "missing"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "ADR-013 fork gate and Sony child state"
+proto = "int orbis_fork(void);"
+status = "partial"
+
+test = "tests/orbis/images/fork_orbis.c#2 copying fork inherits dynlib and executes native ELF"
 
 [[syscall]]
 nr = 3
@@ -85,7 +90,9 @@ nr = 7
 name = "wait4"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x28f0]"   # stub @0x28f0 (export RFlsu7nfopM)
 class = "freebsd"
-status = "missing"
+status = "partial"
+
+test = "tests/orbis/images/fork_orbis.c#7 wait4 returns native child status and signal death"
 
 [[syscall]]
 nr = 9
@@ -406,7 +413,9 @@ nr = 59
 name = "execve"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x9b0]"   # stub @0x9b0 (export -3nj+K1elI0, kdguLiAheLI)
 class = "freebsd"
-status = "missing"
+status = "partial"
+
+test = "tests/orbis/images/fork_orbis.c#59 execve reaches native FreeBSD ELF and preserves parent state"
 
 [[syscall]]
 nr = 60
@@ -435,8 +444,13 @@ status = "missing"
 nr = 66
 name = "vfork"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.9jJTRrWCWK0"   # no stub; export 9jJTRrWCWK0 reaches only syscall 66
-class = "freebsd"
-status = "missing"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "ADR-013 fork gate and Sony child state"
+proto = "int orbis_vfork(void);"
+status = "partial"
+
+test = "tests/orbis/images/fork_orbis.c#66 vfork child uses its own stack and executes native ELF"
 
 [[syscall]]
 nr = 73
@@ -1047,8 +1061,13 @@ test = "tests/orbis/images/start_syscalls.c#240 nanosleep accepts zero time and 
 nr = 251
 name = "rfork"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.bSDxEpGzmUE"   # no stub; export bSDxEpGzmUE reaches only syscall 251
-class = "freebsd"
-status = "missing"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "ADR-013 fork gate and Sony child state"
+proto = "int orbis_rfork(int flags);"
+status = "partial"
+
+test = "tests/orbis/images/fork_orbis.c#251 rfork 0x1030 shares modules until native exec"
 
 [[syscall]]
 nr = 253

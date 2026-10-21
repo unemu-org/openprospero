@@ -1,0 +1,123 @@
+/* Synthetic state; calls the production adapters/handler/cleanup/gate. */
+#include <sched.h>
+#include <stdio.h>
+static struct sce_proc *ps(void) { return sce_proc_get(&parent); }
+static struct sce_proc *cs(void) { return sce_proc_get(&child); }
+static void seed(void) {
+ struct sce_proc *sp=ps(); struct sce_aspace *sa=sp->aspace;
+ memset(&sp->authinfo,0xa7,sizeof(sp->authinfo));
+ memset(sp->appinfo,0x32,sizeof(sp->appinfo));
+ parent_vm.snapshot=90;
+ sp->ptype=5; sp->proc_type_flags=0x1234; sp->title=true;
+ memset(sp->net_p2p_seed,1,sizeof(sp->net_p2p_seed)); sp->net_p2p_seed_set=true;
+ sa->next_handle=90; sa->next_tls_index=6; sa->static_tls_size=123;
+ sa->static_tls_align=64; sa->startup_done=true; sa->startup_error=7;
+ struct sce_obj *o=malloc(sizeof(*o),2,M_WAITOK|M_ZERO);
+ o->handle=34; o->refs=3; o->relocated=true; o->tls_index=5;
+ o->dynlib_size=512; o->dynlib=malloc(512,2,M_WAITOK|M_ZERO);
+ strcpy(o->dynlib+8,"own-module"); o->strtab=o->dynlib;
+ o->symtab=(void *)(o->dynlib+32); o->rela=(void *)(o->dynlib+64);
+ o->jmprel=(void *)(o->dynlib+96); o->module.name=o->dynlib+8;
+ o->nneeded=o->nexports=o->nimports=1;
+ o->needed[0].name=o->exports[0].name=o->imports[0].name=o->dynlib+8;
+ TAILQ_INSERT_TAIL(&sa->objs,o,link);
+ struct sce_obj *stat=malloc(sizeof(*stat),2,M_WAITOK|M_ZERO);
+ stat->module.name=""; stat->unloaded=true; TAILQ_INSERT_TAIL(&sa->objs,stat,link);
+ struct sce_mmap_attr *a=malloc(sizeof(*a),2,M_WAITOK|M_ZERO);
+ a->start=0x8000; a->end=0xc000; a->gpu_prot=0x30; strcpy(a->name,"own-heap");
+ TAILQ_INSERT_TAIL(&sa->mmap_attrs,a,link);
+ struct thread td={.td_proc=&parent};
+ struct orbis_namedobj_create_args named={"own-handle",123,1};
+ assert(!sys_orbis_namedobj_create(&td,&named));
+}
+static void identity(void) {
+ assert(cs()!=ps() && cs()->ptype==5 && cs()->proc_type_flags==0x1234 && cs()->title);
+ assert(!memcmp(&cs()->authinfo,&ps()->authinfo,sizeof(ps()->authinfo)));
+ assert(!memcmp(cs()->appinfo,ps()->appinfo,sizeof(ps()->appinfo)));
+ assert(!cs()->ipmi && !cs()->evf && !cs()->sema && !cs()->net_p2p_seed_set);
+ assert(TAILQ_EMPTY(&cs()->namedobjs.objects));
+ cs()->appinfo[0]=0x77; assert(ps()->appinfo[0]==0x32);
+}
+static void copied(void) {
+ struct sce_aspace *a=ps()->aspace,*b=cs()->aspace;
+ assert(a!=b && a->refs==1 && b->refs==1 && !b->fork_copies);
+ assert(b->next_handle==90 && b->next_tls_index==6 && b->static_tls_size==123);
+ assert(b->static_tls_align==64 && b->startup_done && b->startup_error==7);
+ struct sce_obj *o=TAILQ_FIRST(&a->objs),*n=TAILQ_FIRST(&b->objs);
+ assert(n!=o && n->dynlib!=o->dynlib && n->handle==34 && n->refs==3 && n->relocated);
+ assert(n->strtab==n->dynlib && (char *)n->symtab==n->dynlib+32);
+ assert((char *)n->rela==n->dynlib+64 && (char *)n->jmprel==n->dynlib+96);
+ assert(n->module.name==n->dynlib+8 && !strcmp(n->module.name,"own-module"));
+ assert(n->needed[0].name==n->module.name && n->exports[0].name==n->module.name);
+ assert(n->imports[0].name==n->module.name);
+ assert(TAILQ_NEXT(n,link)->unloaded && !strcmp(TAILQ_NEXT(n,link)->module.name,""));
+ n->dynlib[8]='X'; assert(o->dynlib[8]=='o');
+ assert(TAILQ_FIRST(&a->mmap_attrs)!=TAILQ_FIRST(&b->mmap_attrs));
+ assert(!strcmp(TAILQ_FIRST(&b->mmap_attrs)->name,"own-heap"));
+ assert(child.p_vmspace->vm_ssize==512 && child_vm.snapshot==parent_vm.snapshot);
+}
+static void *mutator(void *unused) {
+ (void)unused;
+ int error=sce_aspace_xlock(ps()->aspace); assert(!error);
+ ps()->aspace->next_handle++; parent_vm.snapshot=ps()->aspace->next_handle;
+ sx_xunlock(&ps()->aspace->lock); return NULL;
+}
+static int calls_since(int before) { return calls-before; }
+static pthread_t waiter;
+static void wait_for_blocked_mutator(void) {
+ assert(!pthread_create(&waiter,NULL,mutator,NULL));
+ while(!sleeping) sched_yield();
+ /* Gate wait dropped sx: fork1 can reach the eventhandler. */
+ assert(ps()->aspace->next_handle==90);
+}
+int main(void) {
+ assert(!sce_fork_load());
+ for(int cycle=0;cycle<100;cycle++) {
+  seed();
+  assert(!sys_orbis_fork(&parent_td,NULL)); identity(); copied();
+  assert(!ps()->aspace->fork_copies); sce_proc_free(&child);
+  struct orbis_rfork_args rf={RFPROC|RFMEM|RFCFDG};
+  assert(!sys_orbis_rfork(&parent_td,&rf)); identity();
+  assert(cs()->aspace==ps()->aspace && ps()->aspace->refs==2);
+  PROC_LOCK(&child); struct sce_proc *old=sce_proc_hold(&child); PROC_UNLOCK(&child);
+  sce_proc_free(&child); assert(ps()->aspace->refs==2);
+  assert(sce_proc_get(&child)->aspace!=ps()->aspace); /* exec new image */
+  sce_proc_release(old); assert(ps()->aspace->refs==1); sce_proc_free(&child);
+  fork_error=ENOMEM; assert(sys_orbis_fork(&parent_td,NULL)==ENOMEM);
+  assert(!ps()->aspace->fork_copies && !child.p_emuldata); fork_error=0;
+  int before=calls;
+  int bad[]={0,RFPROC,RFMEM,RFPROC|0x4000,RFPROC|RFFDG|RFCFDG};
+  for(unsigned i=0;i<sizeof(bad)/sizeof(*bad);i++) {
+   rf.flags=bad[i]; assert(sys_orbis_rfork(&parent_td,&rf)==EINVAL);
+  }
+  struct sce_dmem_allocation d={0};
+  TAILQ_INSERT_TAIL(&ps()->aspace->dmem[0].allocations,&d,link);
+  assert(sys_orbis_fork(&parent_td,NULL)==EBUSY);
+  TAILQ_REMOVE(&ps()->aspace->dmem[0].allocations,&d,link);
+  TAILQ_FIRST(&ps()->aspace->mmap_attrs)->kind=SCE_MMAP_POOL;
+  assert(sys_orbis_fork(&parent_td,NULL)==EBUSY);
+  TAILQ_FIRST(&ps()->aspace->mmap_attrs)->kind=SCE_MMAP_OTHER;
+  assert(calls==before && !child.p_emuldata && !ps()->aspace->fork_copies);
+  /* Interrupted waits return the sleep's own errno: EINTR without
+   * SA_RESTART, ERESTART with it; never a converted value. */
+  interrupt_lock=EINTR; assert(sys_orbis_fork(&parent_td,NULL)==EINTR);
+  interrupt_lock=ERESTART; assert(sys_orbis_fork(&parent_td,NULL)==ERESTART);
+  assert(!calls_since(before) && !ps()->aspace->fork_copies);
+  interrupt_lock=EINTR; assert(sce_aspace_xlock(ps()->aspace)==EINTR && !sce_locked);
+  ps()->aspace->fork_copies=1; interrupt_wait=EINTR;
+  assert(sce_aspace_xlock(ps()->aspace)==EINTR && !sce_locked);
+  interrupt_wait=ERESTART;
+  assert(sce_aspace_xlock(ps()->aspace)==ERESTART && !sce_locked);
+  ps()->aspace->fork_copies=0;
+  during_fork=wait_for_blocked_mutator;
+  assert(!sys_orbis_fork(&parent_td,NULL));
+  during_fork=NULL; assert(!pthread_join(waiter,NULL));
+  assert(ps()->aspace->next_handle==91 && cs()->aspace->next_handle==90);
+  assert(parent_vm.snapshot==91 && child_vm.snapshot==90);
+  sce_proc_free(&child); sce_proc_free(&parent);
+  assert(!live[0] && !live[1] && !live[2]);
+ }
+ sce_fork_unload(); assert(!handler);
+ assert(logs && !evf_detaches && !sema_detaches && !ipmi_detaches);
+ puts("fork host: copy share identity errors gate lifetime PASS"); return 0;
+}

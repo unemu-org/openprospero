@@ -5,10 +5,12 @@
  */
 
 #define	ORBIS_SYS__exit	1
+#define	ORBIS_SYS_orbis_fork	2
 #define	ORBIS_SYS_read	3
 #define	ORBIS_SYS_write	4
 #define	ORBIS_SYS_open	5
 #define	ORBIS_SYS_close	6
+#define	ORBIS_SYS_wait4	7
 #define	ORBIS_SYS_link	9
 #define	ORBIS_SYS_unlink	10
 #define	ORBIS_SYS_chdir	12
@@ -38,7 +40,9 @@
 #define	ORBIS_SYS_orbis_ioctl	54
 #define	ORBIS_SYS_symlink	57
 #define	ORBIS_SYS_readlink	58
+#define	ORBIS_SYS_execve	59
 #define	ORBIS_SYS_umask	60
+#define	ORBIS_SYS_orbis_vfork	66
 #define	ORBIS_SYS_orbis_munmap	73
 #define	ORBIS_SYS_orbis_mprotect	74
 #define	ORBIS_SYS_freebsd14_getgroups	79
@@ -94,6 +98,7 @@
 #define	ORBIS_SYS_orbis_clock_gettime	232
 #define	ORBIS_SYS_orbis_clock_getres	234
 #define	ORBIS_SYS_nanosleep	240
+#define	ORBIS_SYS_orbis_rfork	251
 #define	ORBIS_SYS_issetugid	253
 #define	ORBIS_SYS_lchown	254
 #define	ORBIS_SYS_freebsd11_getdents	272

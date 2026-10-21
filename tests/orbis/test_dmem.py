@@ -312,6 +312,14 @@ class DirectMemory(unittest.TestCase):
     def mmap(self,base=0x880000000,length=0x4000,pos=0,flags=1,unit=0,error=0):
         return self.lib.probe(base,length,0x33,flags,10+unit,pos,base,error)
 
+    def test_interrupted_gate_does_not_carve_direct_memory(self):
+        self.lib.gate_fault(85)
+        error, _ = self.alloc()
+        self.assertEqual(error, 85)
+        self.assertEqual(self.lib.live_objects(), 0)
+        self.lib.gate_fault(0)
+        self.assertEqual(self.available()[1].size, 0x30000000)
+
     def test_device_contract_layout_commands_and_runner_anchor(self):
         sys.path.insert(0,str(REPO/'tools/contracts'))
         import contracts

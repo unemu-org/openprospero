@@ -111,7 +111,7 @@ sce_dynlib_refused(struct thread *td, const char *path, const char *why)
 
 /* --- process and address-space state ----------------------------------- */
 
-static struct sce_aspace *
+struct sce_aspace *
 sce_aspace_alloc(void)
 {
 	struct sce_aspace *sa;
@@ -158,6 +158,20 @@ sce_aspace_release(struct sce_aspace *sa)
 }
 
 struct sce_proc *
+sce_proc_alloc(struct sce_aspace *sa)
+{
+	struct sce_proc *sp;
+
+	sp = malloc(sizeof(*sp), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+	sx_init(&sp->lock, "sce_dynlib");
+	sp->aspace = sa;
+	knlist_init_mtx(&sp->events, NULL);
+	sce_namedobj_init(&sp->namedobjs);
+	refcount_init(&sp->refs, 1);
+	return (sp);
+}
+
+struct sce_proc *
 sce_proc_get(struct proc *p)
 {
 	struct sce_proc *sp, *old;
@@ -167,12 +181,7 @@ sce_proc_get(struct proc *p)
 		return (sp);
 	/* A fresh exec starts with a zero appinfo blob (op-gf6.5 READ: the
 	 * launcher writes it with sceKernelSetAppInfo); imgact_sce sets authinfo. */
-	sp = malloc(sizeof(*sp), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
-	sx_init(&sp->lock, "sce_dynlib");
-	sp->aspace = sce_aspace_alloc();
-	knlist_init_mtx(&sp->events, NULL);
-	sce_namedobj_init(&sp->namedobjs);
-	refcount_init(&sp->refs, 1);
+	sp = sce_proc_alloc(sce_aspace_alloc());
 	PROC_LOCK(p);
 	old = p->p_emuldata;
 	if (old == NULL)

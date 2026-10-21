@@ -242,10 +242,13 @@ struct sce_sema_owner;
  * while holding sa->lock. Both precede vnode/VM/object locks on paths using
  * them. Final release requires neither object's sx to be held and exclusive
  * ownership (the last reference); it destroys state without locking.
- * Fork does not yet copy or share either object (step 2).
+ * A copying fork closes fork_copies without holding either sx across fork1.
+ * Mutators use sce_aspace_xlock(), including the entire associated VM change.
+ * Its interruptible gate wait returns ERESTART without owning the lock.
  */
 struct sce_aspace {
 	struct sx	lock;
+	u_int		fork_copies;	/* copying forks; lock protects gate */
 	u_int		refs;		/* refcount(9), owning sce_procs + holds */
 	TAILQ_HEAD(sce_obj_list, sce_obj) objs;
 	int		next_handle;
@@ -285,6 +288,13 @@ struct sce_proc {
 	u_int		refs;		/* the process's own, plus sce_proc_hold() */
 };
 
+/* Allocation transfers the supplied owning aspace reference to the new proc.
+ * The fork handler alone may pass NULL, then set the pointer before publication. */
+struct sce_aspace *sce_aspace_alloc(void);
+struct sce_proc *sce_proc_alloc(struct sce_aspace *sa);
+int	sce_aspace_xlock(struct sce_aspace *sa);
+int	sce_fork_load(void);
+void	sce_fork_unload(void);
 struct sce_proc	*sce_proc_get(struct proc *p);
 void	sce_proc_free(struct proc *p);
 /* With the proc lock held: process state with a reference, or NULL. */

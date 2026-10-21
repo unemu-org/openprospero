@@ -147,6 +147,10 @@ userspace.
 - Implementation risks: kernel writes to user mappings (TEXTREL only on private copies),
   relocations crossing a page boundary, late binding in RELRO while threads run,
   lock order (sx, vnode, map) during unload and fork, hostile images (parser to fuzz).
+- **Fork (ADR-013, op-s98.9):** the dynlib objects, handles and TLS layout live in the
+  reference-counted `sce_aspace`. A fork with `RFMEM` shares it (a module loaded by the parent is
+  visible to the child until its `exec`); a copying fork deep-copies it under the fork gate, so the
+  child's table matches its copied mappings. `exec` and exit drop the reference.
 
 ## What we do not do
 
