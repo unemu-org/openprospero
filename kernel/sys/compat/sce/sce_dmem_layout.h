@@ -93,4 +93,25 @@ _Static_assert(sizeof(struct sce_bpool_stats) == 0x10,
 _Static_assert(_Alignof(struct sce_bpool_stats) == 4,
     "sce_bpool_stats: alignment 4 (read:libkernel.sprx@11.00#0x19e80)");
 
+_Static_assert(sizeof(struct sce_dmem_protect_args) == 0x18,
+    "sce_dmem_protect_args: size 0x18 (read:libkernel.sprx@11.00#0x18930)");
+_Static_assert(_Alignof(struct sce_dmem_protect_args) == 8,
+    "sce_dmem_protect_args: alignment 8 (read:libkernel.sprx@11.00#0x18930)");
+_Static_assert(__offsetof(struct sce_dmem_protect_args, start) == 0x0,
+    "sce_dmem_protect_args.start: offset 0x0 (read:libkernel.sprx@11.00#0x18930)");
+_Static_assert(sizeof(((struct sce_dmem_protect_args *)0)->start) == 0x8,
+    "sce_dmem_protect_args.start: size 0x8 (read:libkernel.sprx@11.00#0x18930)");
+_Static_assert(__offsetof(struct sce_dmem_protect_args, len) == 0x8,
+    "sce_dmem_protect_args.len: offset 0x8 (read:libkernel.sprx@11.00#0x18930)");
+_Static_assert(sizeof(((struct sce_dmem_protect_args *)0)->len) == 0x8,
+    "sce_dmem_protect_args.len: size 0x8 (read:libkernel.sprx@11.00#0x18930)");
+_Static_assert(__offsetof(struct sce_dmem_protect_args, pid) == 0x10,
+    "sce_dmem_protect_args.pid: offset 0x10 (read:libkernel.sprx@11.00#0x18930)");
+_Static_assert(sizeof(((struct sce_dmem_protect_args *)0)->pid) == 0x4,
+    "sce_dmem_protect_args.pid: size 0x4 (read:libkernel.sprx@11.00#0x18930)");
+_Static_assert(__offsetof(struct sce_dmem_protect_args, prot) == 0x14,
+    "sce_dmem_protect_args.prot: offset 0x14 (read:libkernel.sprx@11.00#0x18930)");
+_Static_assert(sizeof(((struct sce_dmem_protect_args *)0)->prot) == 0x4,
+    "sce_dmem_protect_args.prot: size 0x4 (read:libkernel.sprx@11.00#0x18930)");
+
 #endif /* _COMPAT_SCE_SCE_DMEM_H_LAYOUT_ */

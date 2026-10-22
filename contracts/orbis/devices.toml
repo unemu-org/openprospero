@@ -43,6 +43,14 @@ size = 32
 payload = "sce_dmem_available_args"
 fact = "read:libkernel.sprx@11.00#0x18fa0"
 
+[[device.ioctl]]
+name = "protect"
+command = 0xc018800f
+direction = "inout"
+size = 24
+payload = "sce_dmem_protect_args"
+fact = "read:libkernel.sprx@11.00#0x18930"
+
 # /dev/dipsw (op-gf6.12): reads a title's start path issues; retail values ASSUMED.
 # Evidence and the SysCore-only commands left out: docs/research/t1-dipsw.md.
 [[device]]
@@ -162,3 +170,112 @@ direction = "out"
 size = 16
 payload = "sce_bpool_stats"
 fact = "read:libkernel.sprx@11.00#0x19e80"
+
+# READ requests; HDMI no-sink replies MEASURED unplugged 2026-10-22.
+# docs/research/t2-av-devices.md; scanin initialization remains ASSUMED.
+
+[[device]]
+name = "hdmi"
+paths = ["/dev/hdmi"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis headless AV queries events and isolation"
+open_mode = "O_RDONLY or O_RDWR"
+isolation = "Orbis sysvec checked at open and operations; 0600 root:wheel; open-file references prevent unload"
+unknown_ioctl = "ENOTTY"
+
+[[device.ioctl]]
+name = "get_state"
+command = 0xc0088d0c
+direction = "inout"
+size = 8
+payload = "sce_av_pointer"
+fact = "read:SceSysAvControl.elf@11.00#0x413045"
+
+[[device.ioctl]]
+name = "get_config"
+command = 0xc0108d10
+direction = "inout"
+size = 16
+payload = "sce_av_pair"
+fact = "read:SceSysAvControl.elf@11.00#0x4237a6"
+
+[[device.ioctl]]
+name = "get_edid"
+command = 0xc0108d1b
+direction = "inout"
+size = 16
+payload = "sce_av_pair"
+fact = "read:SceSysAvControl.elf@11.00#0x4135d6"
+
+[[device.ioctl]]
+name = "get_dp_state"
+command = 0xc0108d1a
+direction = "inout"
+size = 16
+payload = "sce_av_pair"
+fact = "read:SceSysAvControl.elf@11.00#0x42397b"
+
+[[device]]
+name = "av_control"
+paths = ["/dev/av_control"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis headless AV queries events and isolation"
+open_mode = "O_RDWR"
+isolation = "Orbis sysvec checked at open and operations; 0600 root:wheel; open-file references prevent unload"
+unknown_ioctl = "ENOTTY"
+
+[[device]]
+name = "mbus_av"
+paths = ["/dev/mbus_av"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis headless AV queries events and isolation"
+open_mode = "O_RDONLY"
+isolation = "Orbis sysvec checked at open and operations; 0600 root:wheel; open-file references prevent unload"
+unknown_ioctl = "ENOTTY"
+
+# Option A: READ registration/control ABI, ASSUMED inert initialization/stop
+# and direct-range device access policy; docs/research/t2-av-devices.md.
+[[device]]
+name = "scanin"
+paths = ["/dev/scanin"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis headless scanin backing lifetime and isolation"
+open_mode = "O_RDWR"
+isolation = "Orbis sysvec and opening image owner on operations; 0600 root:wheel; held dmem range; exit detaches passed fds"
+unknown_ioctl = "ENOTTY"
+
+[[device.ioctl]]
+name = "register"
+command = 0x80a89e04
+direction = "in"
+size = 168
+payload = "sce_scanin_buffers"
+fact = "read:SceSysAvControl.elf@11.00#0x40e760"
+
+[[device.ioctl]]
+name = "unregister"
+command = 0x80049e05
+direction = "in"
+size = 4
+payload = "uint32_t"
+fact = "read:SceSysAvControl.elf@11.00#0x40e858"
+
+[[device.ioctl]]
+name = "initialize"
+command = 0xc0209e06
+direction = "inout"
+size = 32
+payload = "sce_scanin_control"
+fact = "read:SceSysAvControl.elf@11.00#0x40e78e"
+
+[[device.ioctl]]
+name = "control"
+command = 0xc0209e07
+direction = "inout"
+size = 32
+payload = "sce_scanin_control"
+fact = "read:SceSysAvControl.elf@11.00#0x40f317"

@@ -866,3 +866,159 @@ size = 8
 name = "size"
 offset = 8
 size = 8
+
+# Headless AV request envelopes and MBUS disconnected snapshot (READ).
+[[struct]]
+name = "sce_av_pointer"
+header = "compat/sce/sce_av.h"
+size = 8
+align = 8
+fact = "read:SceSysAvControl.elf@11.00#0x413045"
+
+[[struct.field]]
+name = "address"
+offset = 0
+size = 8
+[[struct]]
+name = "sce_av_pair"
+header = "compat/sce/sce_av.h"
+size = 16
+align = 8
+fact = "read:SceSysAvControl.elf@11.00#0x4237a6"
+
+[[struct.field]]
+name = "first"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "second"
+offset = 8
+size = 8
+[[struct]]
+name = "sce_av_event"
+header = "compat/sce/sce_av.h"
+size = 48
+align = 8
+fact = "read:SceSysAvControl.elf@11.00#0x41275b"
+
+[[struct.field]]
+name = "system"
+offset = 0
+size = 4
+
+[[struct.field]]
+name = "event"
+offset = 4
+size = 4
+
+[[struct.field]]
+name = "payload"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "reserved"
+offset = 16
+size = 32
+
+[[struct]]
+name = "sce_dmem_protect_args"
+header = "compat/sce/sce_dmem.h"
+size = 24
+align = 8
+fact = "read:libkernel.sprx@11.00#0x18930"
+
+[[struct.field]]
+name = "start"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "len"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "pid"
+offset = 16
+size = 4
+
+[[struct.field]]
+name = "prot"
+offset = 20
+size = 4
+
+[[struct]]
+name = "sce_scanin_buffers"
+header = "compat/sce/sce_scanin.h"
+size = 168
+align = 8
+fact = "read:SceSysAvControl.elf@11.00#0x40e760"
+
+[[struct.field]]
+name = "primary"
+offset = 0
+size = 64
+
+[[struct.field]]
+name = "secondary"
+offset = 64
+size = 64
+
+[[struct.field]]
+name = "token"
+offset = 128
+size = 8
+
+[[struct.field]]
+name = "len"
+offset = 136
+size = 4
+
+[[struct.field]]
+name = "align"
+offset = 140
+size = 4
+
+[[struct.field]]
+name = "width"
+offset = 144
+size = 4
+
+[[struct.field]]
+name = "height"
+offset = 148
+size = 4
+
+[[struct.field]]
+name = "pitch"
+offset = 152
+size = 4
+
+[[struct.field]]
+name = "width_duplicate"
+offset = 156
+size = 4
+
+[[struct.field]]
+name = "zero"
+offset = 160
+size = 4
+
+[[struct.field]]
+name = "checksum"
+offset = 164
+size = 4
+
+[[struct]]
+name = "sce_scanin_control"
+header = "compat/sce/sce_scanin.h"
+size = 32
+align = 4
+fact = "read:SceSysAvControl.elf@11.00#0x40e78e"
+
+[[struct.field]]
+name = "word"
+offset = 0
+size = 32

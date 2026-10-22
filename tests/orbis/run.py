@@ -1175,6 +1175,41 @@ def guest_checks(r, manifest):
                 dmem_ok(o, "dipsw.c", "dipsw-rc") and rc_of(o).get("native-dipsw-eperm") == 0
                 and rc_of(o).get("dipsw-devfs-rc") == 0, o)
 
+    if r.group("av_devices"):
+        o = r.sh(f"timeout -k 2 15 {J} sh ./av_devices_guest.sh; echo av-rc=$?;"
+                 " ./av_devices_native; echo av-host-rc=$?;"
+                 f" {J} ./av_devices_native; echo av-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/hdmi /dev/av_control /dev/mbus_av /dev/scanin;"
+                 " ( trap 'for n in hdmi av_control mbus_av scanin; do"
+                 " devfs -m /jails/sony/dev rule apply path $n unhide; done' EXIT;"
+                 " for n in hdmi av_control mbus_av scanin; do"
+                 " devfs -m /jails/sony/dev rule apply path $n hide || exit 1; done;"
+                 f" {J} ./av_devices_native hidden; echo av-hidden-rc=$?;"
+                 " ./av_devices_native; echo av-host-still-rc=$? );"
+                 " echo av-visibility-rc=$?;"
+                 f" {J} sh -c 'test -c /dev/hdmi && test -c /dev/av_control && test -c /dev/mbus_av && test -c /dev/scanin';"
+                 " echo av-restored-rc=$?", 30)
+        r.image("tests/orbis/images/av_devices.c", o)
+        r.image("tests/orbis/images/av_devices_native.c", o)
+        r.check("Orbis headless AV queries events and isolation",
+                dmem_ok(o, "av_devices.c", "av-rc")
+                and "ok   av_devices read sleeps in sce_av wait channel and is not stopped" in o
+                and "ok   av_devices killed sleeping reader exits and is reaped" in o
+                and o.splitlines().count("600:0:0") == 4
+                and all(rc_of(o).get(k) == 0 for k in
+                    ("av-host-rc", "av-native-rc", "av-hidden-rc", "av-host-still-rc",
+                     "av-visibility-rc", "av-restored-rc")), o)
+
+    if r.group("scanin"):
+        o = r.sh(f"timeout -k 2 20 {J} ./scanin; echo scanin-rc=$?;"
+                 " ./av_devices_native; echo scanin-host-rc=$?;"
+                 f" {J} ./av_devices_native; echo scanin-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/scanin", 25)
+        r.image("tests/orbis/images/scanin.c", o)
+        r.check("Orbis headless scanin backing lifetime and isolation",
+                dmem_ok(o, "scanin.c", "scanin-rc") and "600:0:0" in o
+                and all(rc_of(o).get(k) == 0 for k in ("scanin-host-rc", "scanin-native-rc")), o)
+
     if r.group("metadbg"):
         o = r.sh(f"timeout -k 2 15 {J} sh ./metadbg_guest.sh; echo metadbg-rc=$?;"
                  " ./metadbg_native; echo metadbg-host-rc=$?;"

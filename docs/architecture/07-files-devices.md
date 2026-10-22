@@ -30,6 +30,17 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
   a jailed process can name a prison0 process in that session as SIGIO owner (`fsetown` checks
   only the session, `pgsigio` has no prison check; fcntl, ioctl and accept inheritance). Tracked
   as P4 bead op-gf6.29; details in `docs/research/m3-sony-jail.md` section 9.
+- **Headless AV devices (op-mol.32, 2026-10-22, `docs/research/t2-av-devices.md`).** Ruleset 100
+  also exposes the Sony-only nodes `hdmi`, `av_control`, `mbus_av` and `scanin` (0600 root:wheel).
+  Headless means an unplugged retail console, as measured on 11.00: HDMI state 0, the measured
+  topology and DisplayPort answers, and EDID failing with `0x80370009`. `mbus_av` gives one ASSUMED
+  disconnected snapshot, then an empty, interruptible queue with consistent poll/kqueue readiness.
+  Direct-range protect #15 on dmem records an ASSUMED device-read grant on owned memory; scanin
+  validates the registration and holds the allocation, object and domain until unregister, close,
+  owner exit or exec. scanin is inert: the observed zero initializer request is accepted, idle stops
+  succeed, capture start gives `ENODEV`, no frames or completion events exist, and unknown commands
+  give `ENOTTY` with a diagnostic. T5 must supply real permissions, a producer and quiescence before
+  capture can succeed. S24: SceSysAvControl runs and publishes `SceAvSettingIpc` (r35–r39).
 - **No working directory for a process** is console semantics (orbis-compat). The personality does not have to remove it; this behavior follows from how Sony's init starts processes. We measure before we enforce anything.
 - **Known `stat` differences:** on `/data` the console returns `st_dev`, `st_ino` and `st_nlink` equal to 0 (orbsdk doc-5). We reproduce this only if the behavior of Sony code depends on it.
 - **Sony devices are `cdev` in `sys/compat/*`.** Each device has its own file, a measured set of ioctls and error semantics. ATL-88 measurements: 31 ioctl commands on PS4 11.00 and 34 on PS5 7.00, in the groups `'E'`, `'f'`, `'t'`, 0x80, 0x81, 0x8e, 0xa5 (shared) and `'H'`, 0xac, 0xae, 0xaf (PS5 only). The mapping of groups to devices is set by spikes S01 and S02. Known from S01: `/dev/gc` (GPU, group 0x81, doorbell page), `/dev/dce` (VideoOut, group 0x82), `/dev/dmem%d` (direct memory, ioctl 0xc0288001), `/dev/dipsw` (configuration). ATL-88 stage 1 does not assign ioctls called through PLT, so some commands we know from reading the libraries (READ).

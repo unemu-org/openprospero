@@ -19,6 +19,9 @@ import test_mmap_bits as vm
 REPO = vm.REPO
 PREFIX = r'''
 #include <stdarg.h>
+#include <assert.h>
+#include <limits.h>
+#define KASSERT(c,m) assert(c)
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -75,6 +78,10 @@ EXTRA = r'''
 static struct thread *curthread=&td;
 static void *sce_exec_sysvec=(void *)42;
 static int objects, removes, fail_pager, fail_attr;
+static int domain_holds;
+static void sce_aspace_hold(struct sce_aspace *sa) { assert(sa==state.aspace); domain_holds++; }
+static void sce_aspace_release(struct sce_aspace *sa) { assert(sa==state.aspace && domain_holds>0); domain_holds--; }
+static struct sce_dmem_registration *registrations[4];
 static vm_object_t pending_object;
 static uint64_t pending_offset;
 static int fail_copyin, fail_copyout, fail_ioctl, copyouts, ioctl_calls, native_calls;
@@ -154,6 +161,8 @@ static int sys_ioctl(struct thread *t, struct ioctl_args *a) {
 }
 void dreset(void) {
  result=0; pending_object=NULL; pending_offset=0;
+ for (int i=0;i<4;i++) { sce_dmem_unregister(registrations[i]); registrations[i]=NULL; }
+ assert(domain_holds==0);
  reset();
  sce_dmem_destroy(state.aspace); memset(state.aspace->dmem,0,sizeof(state.aspace->dmem)); sce_dmem_init(state.aspace);
  process.p_sysent=sce_exec_sysvec;
@@ -197,6 +206,18 @@ int attr_kind(uintptr_t addr) {
  return -1;
 }
 void fail_object(int pager, int attr) { fail_pager=pager; fail_attr=attr; }
+int pin(int slot, uintptr_t base, uint64_t len, uint64_t token, int type, int unit) {
+ assert(!registrations[slot]);
+ return sce_dmem_register(&td,unit,token,len,base,type,&registrations[slot]);
+}
+void unpin(int slot) { sce_dmem_unregister(registrations[slot]); registrations[slot]=NULL; }
+int domain_refs(void) { return domain_holds; }
+int device_prot(uint64_t at) {
+ struct sce_dmem_allocation *a;
+ TAILQ_FOREACH(a,&state.aspace->dmem[0].allocations,link)
+  if(a->start<=at && at<a->end) return a->device_prot;
+ return -1;
+}
 void drop_domain(void) { sce_dmem_destroy(state.aspace); memset(state.aspace->dmem,0,sizeof(state.aspace->dmem)); sce_dmem_init(state.aspace); }
 int registration(int fail) { fail_node=fail; return sce_dmem_load(); }
 /* The blockpool's expand (sce_blockpool.c) carves pooled direct memory under sp->aspace->lock. */
@@ -220,7 +241,7 @@ def program():
     after = vm.AFTER_ATTR.replace('struct sce_bpool { uint64_t total, committed; };\n', '')
     after = after.replace('struct sce_aspace { struct sx lock;',
                           'struct sce_aspace { struct sce_dmem_pool dmem[3]; struct sx lock;')
-    after = after.replace('struct vmspace *p_vmspace;','struct vmspace *p_vmspace; void *p_sysent;')
+    after = after.replace('struct vmspace *p_vmspace;','struct vmspace *p_vmspace; void *p_sysent; int p_pid;')
     after = after.replace('long td_retval[2];','long td_retval[2]; void *td_ucred;')
     after = after.replace('static struct proc process = { &state, &space };',
                           'static struct proc process = { .sp=&state, .p_vmspace=&space };')
@@ -276,6 +297,10 @@ class Available(C.Structure):
     _fields_=[('start',C.c_uint64),('end',C.c_uint64),('align',C.c_uint64),('size',C.c_uint64)]
 
 
+class Protect(C.Structure):
+    _fields_=[('start',C.c_uint64),('length',C.c_uint64),('pid',C.c_int32),('prot',C.c_uint32)]
+
+
 class DirectMemory(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -288,6 +313,8 @@ class DirectMemory(unittest.TestCase):
                          capture_output=True,text=True)
         if p.returncode: raise RuntimeError(p.stderr)
         cls.lib=C.CDLL(str(lib))
+        cls.lib.pin.argtypes=[C.c_int,C.c_ulong,C.c_uint64,C.c_uint64,C.c_int,C.c_int]
+        cls.lib.device_prot.argtypes=[C.c_uint64]
         cls.lib.dio.argtypes=[C.c_int,C.c_ulong,C.c_void_p]
         cls.lib.native_dio.argtypes=[C.c_int,C.c_ulong,C.c_void_p]
         cls.lib.probe.argtypes=[C.c_ulong,C.c_ulong,C.c_int,C.c_int,C.c_int,C.c_long,C.c_ulong,C.c_int]
@@ -329,7 +356,7 @@ class DirectMemory(unittest.TestCase):
         sizes={s['name']:s['size'] for s in layouts}
         sizes['uint64_t']=8
         header=(REPO/'kernel/sys/compat/sce/sce_dmem.h').read_text()
-        self.assertEqual(len(record['ioctl']),4)
+        self.assertEqual(len(record['ioctl']),5)
         for command in record['ioctl']:
             self.assertEqual(command['size'],sizes[command['payload']])
             self.assertEqual((command['command']>>16)&0x1fff,command['size'])
@@ -405,6 +432,80 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual((error,a.start),(0,0x1234))
         self.assertEqual(self.lib.copyout_count(),before+1)
         self.assertEqual(self.lib.allocation_count(),0)
+
+    def test_direct_range_protection_and_scanin_registration_lifetime(self):
+        base,length=0x880000000,0x600000
+        error,a=self.alloc(length=length,align=0x200000,type=3)
+        self.assertEqual(error,0)
+        self.assertEqual(self.lib.probe(base,length,1,1|(21<<24),10,a.start,base,0),0)
+        self.assertEqual(self.lib.name_probe(base,length,b'scanin-test'),0)
+        self.assertEqual(self.lib.pin(0,base,length,a.start,3,0),errno.EACCES)
+        arg=Protect(a.start,length,0,0x10)
+        self.assertEqual(C.sizeof(arg),24)
+        before=bytes(arg)
+        self.assertEqual(self.io(0xc018800f,arg),0)
+        self.assertEqual(bytes(arg),before)
+        self.assertEqual(self.lib.attrs(base),0)  # distinct from GPU VA metadata
+        self.assertEqual(self.lib.stored_name(base),b'scanin-test')
+        self.assertEqual(self.lib.pin(0,base,length,a.start,3,0),0)
+        self.assertEqual((self.lib.domain_refs(),self.lib.object_refs(3)),(1,3))
+        self.assertEqual(self.release(a.start,length),errno.EBUSY)
+        self.assertEqual(self.io(0xc018800f,Protect(a.start,length,0,0)),errno.EBUSY)
+        self.assertEqual(self.io(0xc018800f,arg),0)  # same grant remains valid
+        self.assertEqual(self.lib.unmap_probe(base,length,0),0)
+        self.assertEqual(self.lib.object_refs(3),2)  # allocation still registered
+        self.assertEqual(self.release(a.start,length),errno.EBUSY)
+        self.lib.unpin(0)
+        self.assertEqual((self.lib.domain_refs(),self.lib.object_refs(3)),(0,1))
+        self.assertEqual(self.release(a.start,length),0)
+        self.assertEqual(self.lib.allocation_count(),0)
+
+    def test_protection_validation_partial_ranges_and_owner_policy(self):
+        self.assertEqual(self.alloc(length=0x10000,type=3)[0],0)
+        for arg,code in [(Protect(1,0x4000,0,0x10),errno.EINVAL),
+                         (Protect(0,0,0,0x10),errno.EINVAL),
+                         (Protect(0,0x1000,0,0x10),errno.EINVAL),
+                         (Protect(2**64-0x4000,0x8000,0,0x10),errno.EINVAL),
+                         (Protect(0,0x14000,0,0x10),errno.EACCES),
+                         (Protect(0,0x4000,1234,0x10),errno.EPERM),
+                         (Protect(0,0x4000,-1,0x10),errno.EPERM),
+                         (Protect(0,0x4000,0,0x20),errno.EOPNOTSUPP)]:
+            self.assertEqual(self.io(0xc018800f,arg),code)
+            self.assertEqual(self.lib.device_prot(0),0)
+            self.assertEqual(self.lib.allocation_count(),1)
+        self.assertEqual(self.io(0xc018800f,Protect(0x4000,0x8000,0,0x10)),0)
+        self.assertEqual([self.lib.device_prot(i) for i in (0,0x4000,0xc000)], [0,0x10,0])
+        self.assertEqual(self.io(0xc018800f,Protect(0x8000,0x4000,0,0)),0)
+        self.assertEqual([self.lib.device_prot(i) for i in (0x4000,0x8000,0xc000)],[0x10,0,0])
+        self.assertEqual(self.release(0,0x10000),0)
+        self.assertEqual(self.alloc(length=0x10000)[0],0)
+        self.assertEqual(self.lib.device_prot(0),0)  # no permissions on reuse
+
+    def test_registration_validates_backing_offsets_coverage_and_type(self):
+        base,alias=0x880000000,0x990000000
+        self.assertEqual(self.alloc(length=0x10000,type=3)[0],0)
+        self.assertEqual(self.io(0xc018800f,Protect(0,0x10000,0,0x10)),0)
+        self.assertEqual(self.mmap(base,length=0x10000),0)
+        for args,code in [((0,base,0x10000,0,0,0),errno.EACCES),
+                          ((0,base,0x10000,0,3,1),errno.EINVAL),
+                          ((0,base,0x10000,0,3,3),errno.EINVAL),
+                          ((0,base+1,0x4000,0,3,0),errno.EINVAL),
+                          ((0,base,0x14000,0,3,0),errno.EACCES),
+                          ((0,alias,0x10000,0,3,0),errno.EFAULT),
+                          ((0,base,0x4000,0x4000,3,0),errno.EFAULT)]:
+            self.assertEqual(self.lib.pin(*args),code)
+            self.assertEqual(self.lib.domain_refs(),0)
+            self.assertEqual(self.lib.object_refs(3),2)
+        self.assertEqual(self.lib.pin(0,base+0x4000,0x8000,0x4000,3,0),0)
+        self.assertEqual(self.lib.pin(1,base+0x8000,0x4000,0x8000,3,0),0)
+        self.assertEqual(self.release(0,0x4000),0)
+        self.assertEqual(self.release(0xc000,0x4000),0)
+        self.lib.unpin(0)
+        self.assertEqual(self.release(0x4000,0x4000),0)
+        self.assertEqual(self.release(0x8000,0x4000),errno.EBUSY)
+        self.lib.unpin(1)
+        self.assertEqual(self.release(0x8000,0x4000),0)
+        self.assertEqual(self.lib.domain_refs(),0)
 
     def test_init_units_open_mode_and_pool_policy(self):
         for unit in range(3):

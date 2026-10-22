@@ -1,0 +1,6 @@
+# MEASURED PS4 11.00, HDMI display CONNECTED, 2026-10-22.
+# Sanitized structure only; no EDID content or TV identity.
+# Source: logs/console-2026-10-22/2026-10-22-t2_hdmi_get_edid.log
+block_count 2
+block 0 checksum_valid 1
+block 1 checksum_valid 1

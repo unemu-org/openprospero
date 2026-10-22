@@ -1,0 +1,7 @@
+# MEASURED PS4 11.00, HDMI cable UNPLUGGED, 2026-10-22.
+# Source: logs/console-2026-10-22/2026-10-22-t2_hdmi_get_dp_state-unplugged.log
+open O_RDONLY rc 7 failed 0
+GET 0xc0108d1a rc 0 failed 0
+first value 0xff guards 0x5a 0x3c
+second value 0x1b guards 0x5a 0x3c
+close rc 0 failed 0

@@ -1,0 +1,7 @@
+# MEASURED PS4 11.00, HDMI cable UNPLUGGED, 2026-10-22.
+# Source: logs/console-2026-10-22/2026-10-22-t2_hdmi_get_edid-unplugged.log
+# Structure/status only. No EDID bytes or display identity.
+GET 0xc0108d1b rc -2143879159 failed 1
+block_count untouched 1
+buffer_guards_intact 1
+blocks_unchanged 4

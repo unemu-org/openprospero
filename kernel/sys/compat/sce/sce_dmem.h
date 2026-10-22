@@ -9,6 +9,8 @@
 #define SCE_DMEM_ALLOCATE   0xc0288001UL
 #define SCE_DMEM_RELEASE    0x80108002UL
 #define SCE_DMEM_AVAILABLE  0xc0208016UL
+#define SCE_DMEM_PROTECT    0xc018800fUL
+#define SCE_DMEM_DEVICE_READ 0x10U
 #define SCE_DMEM_UNITS      3
 #define SCE_DMEM_TYPES      11
 /* Measured homebrew profile, not a universal title limit. No eager pages. */
@@ -23,6 +25,12 @@ struct sce_dmem_release_args {
 };
 struct sce_dmem_available_args {
 	uint64_t start, end, align, size;
+};
+/* READ libkernel 11.00 0x188d0 / 0x18970; ordinary wrapper writes pid zero. */
+struct sce_dmem_protect_args {
+	uint64_t start, len;
+	int32_t pid;
+	uint32_t prot;
 };
 
 /*
@@ -51,6 +59,8 @@ struct sce_dmem_allocation {
 	TAILQ_ENTRY(sce_dmem_allocation) link;
 	uint64_t start, end;
 	uint32_t type;
+	uint32_t device_prot;       /* direct-range access, separate from CPU VA */
+	u_int holds;               /* registered devices prevent reclaim/reuse */
 	bool pooled;                /* given to the blockpool by its expand */
 };
 struct sce_dmem_pool {
@@ -66,6 +76,12 @@ struct sce_bpool {
 struct sce_proc;
 struct sce_aspace;
 struct thread;
+struct sce_dmem_registration;
+/* Register one contiguous direct alias; retains domain, allocation and object.
+ * Call without the aspace lock. Unregister cannot fail (also used at exit). */
+int sce_dmem_register(struct thread *td, int unit, uint64_t token, uint64_t len,
+    uintptr_t address, uint32_t type, struct sce_dmem_registration **out);
+void sce_dmem_unregister(struct sce_dmem_registration *registration);
 void sce_dmem_init(struct sce_aspace *sa);
 /* Caller holds the aspace lock. Pool memory is never mappable as dmem. */
 int sce_dmem_carve(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,

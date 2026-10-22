@@ -21,6 +21,7 @@
 #include <vm/vm.h>
 #include <vm/pmap.h>
 #include <vm/vm_object.h>
+#include <vm/vm_map.h>
 #include <vm/vm_page.h>
 #include <vm/vm_pager.h>
 #include <compat/sce/sce.h>
@@ -64,6 +65,7 @@ sce_dmem_destroy(struct sce_aspace *sa)
 
 	for (i = 0; i < SCE_DMEM_UNITS; i++) {
 		while ((a = TAILQ_FIRST(&sa->dmem[i].allocations)) != NULL) {
+			KASSERT(a->holds == 0, ("destroy registered dmem"));
 			TAILQ_REMOVE(&sa->dmem[i].allocations, a, link);
 			free(a, M_SCE_DYNLIB);
 		}
@@ -257,6 +259,223 @@ sys_orbis_ioctl(struct thread *td, struct orbis_ioctl_args *uap)
 	return (error);
 }
 
+/* Direct-range protection is independent of CPU VA permissions. READ fixes
+ * the ABI and the 0x10 use in AvSetting/VideoOutSecondary. ASSUMED headless
+ * policy: 0x10 grants device-read access, zero revokes it; other modes remain
+ * unsupported. No CPU/GPU page-table or hardware-engine success is promised.
+ * This state is enforced by the registration API below, not an ioctl no-op. */
+static int
+sce_dmem_range(struct sce_dmem_pool *pool, uint64_t token, uint64_t len,
+    uint64_t *start, uint64_t *end)
+{
+	int error;
+
+	error = sce_dmem_offset(token, start);
+	if (error != 0 || (*start & SCE_PAGE_MASK) != 0 || len == 0 ||
+	    (len & SCE_PAGE_MASK) != 0 || *start > pool->capacity ||
+	    len > pool->capacity - *start)
+		return (EINVAL);
+	*end = *start + len;
+	return (0);
+}
+
+/* Check the entire range before splitting or changing anything. */
+static int
+sce_dmem_coverage(struct sce_dmem_pool *pool, uint64_t start, uint64_t end)
+{
+	struct sce_dmem_allocation *a;
+	uint64_t cursor = start;
+
+	TAILQ_FOREACH(a, &pool->allocations, link) {
+		if (a->end <= cursor)
+			continue;
+		if (a->start > cursor || a->pooled)
+			return (EACCES);
+		cursor = MIN(end, a->end);
+		if (cursor == end)
+			return (0);
+	}
+	return (EACCES);
+}
+
+static void
+sce_dmem_split(struct sce_dmem_pool *pool, uint64_t at)
+{
+	struct sce_dmem_allocation *a, *n;
+
+	TAILQ_FOREACH(a, &pool->allocations, link) {
+		if (a->start < at && at < a->end) {
+			n = malloc(sizeof(*n), M_SCE_DYNLIB, M_WAITOK);
+			*n = *a;
+			n->start = at;
+			a->end = at;
+			TAILQ_INSERT_AFTER(&pool->allocations, a, n, link);
+			break;
+		}
+	}
+}
+
+static int
+sce_dmem_protect(struct thread *td, struct sce_dmem_pool *pool,
+    const struct sce_dmem_protect_args *arg)
+{
+	struct sce_dmem_allocation *a;
+	uint64_t start, end;
+	int error;
+
+	/* Never inspect a foreign process/domain through a caller's descriptor. */
+	if (arg->pid != 0 && arg->pid != td->td_proc->p_pid)
+		return (EPERM);
+	if (arg->prot != 0 && arg->prot != SCE_DMEM_DEVICE_READ) {
+		sce_unsupported(td, "dmem", "protect mode %#x: unsupported",
+		    arg->prot);
+		return (EOPNOTSUPP);
+	}
+	error = sce_dmem_range(pool, arg->start, arg->len, &start, &end);
+	if (error != 0)
+		return (error);
+	error = sce_dmem_coverage(pool, start, end);
+	if (error != 0)
+		return (error);
+	TAILQ_FOREACH(a, &pool->allocations, link) {
+		if (a->start < end && a->end > start && a->holds != 0 &&
+		    a->device_prot != arg->prot)
+			return (EBUSY);
+	}
+	sce_dmem_split(pool, start);
+	sce_dmem_split(pool, end);
+	TAILQ_FOREACH(a, &pool->allocations, link)
+		if (a->start >= start && a->end <= end)
+			a->device_prot = arg->prot;
+	return (0);
+}
+
+struct sce_dmem_registration {
+	struct sce_aspace *aspace;
+	struct sce_dmem_pool *pool;
+	vm_object_t object;
+	uint64_t start, end;
+};
+
+/* Lock order: device sx -> aspace sx -> map -> object. Validate live backing,
+ * not merely advisory VA metadata or user accessibility. No VA is dereferenced
+ * or retained: CPU unmap/replacement is safe while the object/range is held. */
+int
+sce_dmem_register(struct thread *td, int unit, uint64_t token, uint64_t len,
+    uintptr_t address, uint32_t type, struct sce_dmem_registration **out)
+{
+	struct sce_dmem_registration *registration;
+	struct sce_dmem_allocation *a;
+	struct sce_dmem_pool *pool;
+	struct sce_aspace *sa;
+	vm_map_entry_t entry;
+	vm_map_t map;
+	vm_object_t object;
+	uint64_t start, end;
+	uintptr_t cursor, vend;
+	int error;
+
+	*out = NULL;
+	if (!sce_dmem_orbis(td))
+		return (EPERM);
+	if (unit < 0 || unit >= SCE_DMEM_UNITS || type >= SCE_DMEM_TYPES ||
+	    (address & SCE_PAGE_MASK) != 0 || address == 0 ||
+	    len > UINTPTR_MAX - address)
+		return (EINVAL);
+	sa = sce_proc_get(td->td_proc)->aspace;
+	pool = &sa->dmem[unit];
+	registration = malloc(sizeof(*registration), M_SCE_DYNLIB,
+	    M_WAITOK | M_ZERO);
+	error = sce_aspace_xlock(sa);
+	if (error != 0)
+		goto free_registration;
+	error = sce_dmem_range(pool, token, len, &start, &end);
+	if (error == 0)
+		error = sce_dmem_coverage(pool, start, end);
+	if (error != 0)
+		goto unlock;
+	TAILQ_FOREACH(a, &pool->allocations, link) {
+		if (a->end <= start || a->start >= end)
+			continue;
+		if (a->type != type || a->device_prot != SCE_DMEM_DEVICE_READ) {
+			error = EACCES;
+			goto unlock;
+		}
+		if (a->holds == UINT_MAX) {
+			error = EBUSY;
+			goto unlock;
+		}
+	}
+	object = pool->objects[type];
+	map = &td->td_proc->p_vmspace->vm_map;
+	cursor = address;
+	vend = address + len;
+	vm_map_lock_read(map);
+	if (object == NULL || !vm_map_range_valid(map, address, vend) ||
+	    !vm_map_lookup_entry(map, address, &entry))
+		error = EFAULT;
+	while (error == 0 && cursor < vend) {
+		if (entry == &map->header || entry->start > cursor ||
+		    (entry->eflags & MAP_ENTRY_IS_SUB_MAP) != 0 ||
+		    entry->object.vm_object != object ||
+		    entry->offset + cursor - entry->start != start + cursor - address) {
+			error = EFAULT;
+			break;
+		}
+		cursor = MIN(vend, entry->end);
+		entry = vm_map_entry_succ(entry);
+	}
+	vm_map_unlock_read(map);
+	if (error != 0)
+		goto unlock;
+	sce_dmem_split(pool, start);
+	sce_dmem_split(pool, end);
+	TAILQ_FOREACH(a, &pool->allocations, link)
+		if (a->start >= start && a->end <= end)
+			a->holds++;
+	vm_object_reference(object);
+	sce_aspace_hold(sa);
+	registration->aspace = sa;
+	registration->pool = pool;
+	registration->object = object;
+	registration->start = start;
+	registration->end = end;
+	*out = registration;
+	sx_xunlock(&sa->lock);
+	return (0);
+
+unlock:
+	sx_xunlock(&sa->lock);
+free_registration:
+	free(registration, M_SCE_DYNLIB);
+	return (error);
+}
+
+void
+sce_dmem_unregister(struct sce_dmem_registration *registration)
+{
+	struct sce_dmem_allocation *a;
+	struct sce_aspace *sa;
+
+	if (registration == NULL)
+		return;
+	sa = registration->aspace;
+	/* Cleanup must not be interrupted by a signal or fork-gate wait. No
+	 * mappings change; removing holds cannot invalidate a copying snapshot
+	 * (copying fork is already refused while any dmem allocation exists). */
+	sx_xlock(&sa->lock);
+	TAILQ_FOREACH(a, &registration->pool->allocations, link) {
+		if (a->start >= registration->start && a->end <= registration->end) {
+			KASSERT(a->holds != 0, ("dmem registration lost hold"));
+			a->holds--;
+		}
+	}
+	sx_xunlock(&sa->lock);
+	vm_object_deallocate(registration->object);
+	sce_aspace_release(sa);
+	free(registration, M_SCE_DYNLIB);
+}
+
 /* No allocator mutation until all aliases have been revoked successfully. */
 static int
 sce_dmem_release(struct thread *td, struct sce_proc *sp,
@@ -275,8 +494,12 @@ sce_dmem_release(struct thread *td, struct sce_proc *sp,
 	end = start + arg->len;
 	/* Pool memory goes back only with the pool (ASSUMED, t1-memory.md). */
 	TAILQ_FOREACH(a, &pool->allocations, link) {
-		if (a->pooled && a->start < end && a->end > start)
-			return (EINVAL);
+		if (a->start < end && a->end > start) {
+			if (a->holds != 0)
+				return (EBUSY);
+			if (a->pooled)
+				return (EINVAL);
+		}
 	}
 	/* At most one middle split in a disjoint allocation list. */
 	split = malloc(sizeof(*split), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
@@ -350,6 +573,9 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		io = (void *)data;
 		error = sce_dmem_allocate(td, pool, &io->arg, io->user_arg);
 		io->delivered = error == 0;
+		break;
+	case SCE_DMEM_PROTECT:
+		error = sce_dmem_protect(td, pool, (const void *)data);
 		break;
 	case SCE_DMEM_RELEASE:
 		error = sce_dmem_release(td, sp, pool, (void *)data);

@@ -94,7 +94,8 @@ Also R, deferred (unknown commands return ENOTTY, not success), each 24 B:
 `0xc018800d` (`0x18710`): `u64 arg0@0,arg1@8; u32 arg2@16,pad@20` (meanings unknown);
 `0xc018800e` suspend/resume (`0x187b0/0x18840`): `u64 start@0,len@8; u32 mode@16,pad@20`,
 mode 0/1; variants `0x19470/0x19520` need separate policy reads;
-`0xc018800f` protect/PID (`0x188d0/0x18970`): `u64 start@0,len@8; u32 pid@16,prot@20`,
+`0xc018800f` protect/PID (now implemented with the restricted policy below;
+`0x188d0/0x18970`): `u64 start@0,len@8; u32 pid@16,prot@20`,
 ordinary protect writes pid=0. Field roles beyond the caller's writes remain unmeasured.
 ReserveSystem `0xc010801a`, ClearGame `0x2000800b`, batch `0xc0408013/0xc0388014/0x80108017`,
 trace policy, 379, 628 and blockpool 653–657/673 are separate work, not demo success stubs.
@@ -332,3 +333,54 @@ GPU-74 translation, 572/588 readback and fork stay in their later slices. Open q
 actual console token translation/cache equivalence and the already-listed edge semantics;
 next authorized guest run must establish the original eboot's next blocker. Beads claim/close
 remain unavailable: shared Dolt `openat LOCK: operation not permitted`; neither skill path exists.
+
+## T2 scanin follow-up: direct-range protection and registrations (2026-10-22)
+
+The owner selected inert headless option A after the research in
+[t2-av-devices.md](t2-av-devices.md). READ fixes protect #15's 24-byte layout:
+`u64 start,len; i32 pid; u32 prot`. Ordinary ProtectDirectMemory writes pid 0;
+ForPID forwards its fourth argument. Both the static SceSysAvControl wrapper
+and orbdata's `libkernel/core.json` caller for VideoOutSecondary (`0x24c0`)
+pass protection `0x10`. These reads do **not** recover retail page-table,
+PID-access, alias or engine semantics. Nothing here labels them MEASURED.
+
+`sce_dmem.c` now supports #15 as direct-allocation access policy, separate from
+CPU mmap/mprotect and VA GPU metadata. ASSUMED headless policy accepts mode
+`0x10` as a device-readable grant and zero as revocation; other modes return
+EOPNOTSUPP with a diagnostic. Only pid zero or the current PID is supported
+(EPERM for any other PID, including negative IDs). A nonempty, signed,
+16 KiB-aligned range must be completely covered by the caller's non-pooled
+allocations. Gaps/pooled memory fail EACCES; arithmetic/alignment failures give
+EINVAL. All coverage/hold checks precede mutation. Allocator records split at
+range boundaries; protection affects only the requested range. It never
+silently grants CPU access, removes CPU read permissions for mode `0x10`,
+changes names, or claims to program an absent GPU/DCE page table.
+
+This is enforced state: the new `sce_dmem_register` API requires type-compatible
+allocation coverage with the device-read grant and a live contiguous VA alias
+to the matching pool/type VM object at exactly the supplied token offsets.
+Anonymous lookalikes, stale/replaced mappings, wrong offsets/types/units and
+foreign domains cannot register. CPU protections are independent; no user VA
+is dereferenced or retained after validation. Range registration splits records,
+increments interval holds and retains the VM object **and address-space domain**.
+Release overlapping any hold returns EBUSY before revoking aliases/removing
+pages; changing its grant also returns EBUSY. Reapplying the same grant is
+idempotent. Multiple/overlapping registrations count independently; unheld
+subranges remain releasable. Reused allocations start without a device grant.
+A VM-object reference by itself would not provide these reclaim guarantees.
+
+`sce_dmem_unregister` cannot be interrupted: under the domain sx it drops
+interval holds, then drops object/domain references outside that sx. It does
+not free the caller-owned allocation. Scanin invokes it on unregister, last
+close, owner exec and exit, including when a passed/inherited file remains open.
+Lock order is scanin sx -> aspace sx -> VM map -> object. Registration/protect
+honor the copying-fork gate; unregister changes no VM and cannot fail cleanup.
+Copying fork remains refused with live dmem, while RFMEM shares the domain;
+registration ownership remains the opening image, not every RFMEM child.
+
+The policy is deliberately bounded by the available READ evidence and the
+owner's option A decision. Hardware permissions, cross-PID protection and
+additional modes require further evidence and a backend; T5 must replace this
+inert device-access layer when it creates a real producer. Tests exercise
+production dmem/VM plus scanin code under host doubles/sanitizers and provide a
+raw-syscall guest image, including RFMEM owner exit/exec with retained fds.

@@ -80,6 +80,8 @@ static void sce_ipmi_detach(struct sce_ipmi_owner *ipmi) {
  assert(!sce_locked);
  if(ipmi) { ipmi_detaches++;free(ipmi,0); }
 }
+struct sce_proc;
+static void sce_scanin_detach(struct sce_proc *sp) { (void)sp; assert(!sce_locked); }
 /* Kernel budget primitives doubled in the general lifetime harness. */
 struct sce_budget { unsigned int refs; };
 static void __attribute__((unused)) sce_budget_hold(struct sce_budget *b) { if(b) b->refs++; }

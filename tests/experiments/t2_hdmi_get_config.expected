@@ -1,0 +1,7 @@
+# MEASURED PS4 11.00, HDMI display CONNECTED, 2026-10-22.
+# Source: logs/console-2026-10-22/2026-10-22-t2_hdmi_get_config.log
+open O_RDONLY rc 7 failed 0
+GET 0xc0108d10 rc 0 failed 0
+device_output value 0x1 guards 0x5a 0x3c
+transmitter_type value 0x2 guards 0x5a 0x3c
+close rc 0 failed 0
