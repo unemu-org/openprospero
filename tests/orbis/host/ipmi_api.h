@@ -83,6 +83,12 @@ int probe_dispatcher(int actor,uint32_t kid,void *arg,int32_t *result) {
  current=&td;
  return sys_orbis_ipmimgr_call(&td,&u);
 }
+int probe_thread(int actor,int tid,uint32_t op,uint32_t kid,void *arg,size_t n,int32_t *result) {
+ struct thread td={.td_proc=&actors[actor].p,.td_ucred=&actors[actor].cred,.td_tid=tid};
+ struct orbis_ipmimgr_call_args u={op,kid,result,arg,n,0x1234};
+ current=&td;
+ return sys_orbis_ipmimgr_call(&td,&u);
+}
 unsigned waiters(int actor) {
  struct sce_ipmi_domain *d=actors[actor].sp.ipmi->domain;
  mtx_lock(&d->lock);unsigned n=d->changed.waiters;mtx_unlock(&d->lock);return n;

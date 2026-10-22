@@ -8,6 +8,7 @@ typedef unsigned long uint64_t;
 #define COOKIE 0xdeadbadecafebeafUL
 #define PTR(x) ((u64)(x))
 #define ENOENT 2
+#define ESRCH 3
 #define EINTR 4
 #define EBUSY 16
 #define EAGAIN 35
@@ -31,6 +32,10 @@ static inline int is(const char *a, const char *b)
 {
     while(*a && *a==*b) { a++; b++; } return *a==*b;
 }
+static inline int step2(const char *mode)
+{
+    return is(mode,"step2-zero") || is(mode,"step2-null") || is(mode,"step2-finite");
+}
 static inline void put32(void *p, uint32_t v) { __builtin_memcpy(p,&v,4); }
 static inline void put64(void *p, u64 v) { __builtin_memcpy(p,&v,8); }
 static inline int call(unsigned op, int kid, void *args, u64 size, int *result)
@@ -53,6 +58,14 @@ static inline int make_client(const char *name)
 {
     struct sce_ipmi_client_config c=client_config();
     struct sce_ipmi_create a={0xffff100000000002UL,PTR(name),PTR(&c)};
+    int kid=-1;
+    return call(2,-1,&a,24,&kid) ? -1 : kid;
+}
+static inline int make_step2_client(void)
+{
+    struct sce_ipmi_client_config c=client_config();
+    c.parameter=8;c.flags=1;
+    struct sce_ipmi_create a={0xffff100000000002UL,PTR("SceOpStep2IPMI"),PTR(&c)};
     int kid=-1;
     return call(2,-1,&a,24,&kid) ? -1 : kid;
 }

@@ -1,5 +1,9 @@
 """Host checks of the two-process guest runner's fail-closed oracles."""
+import os
+from pathlib import Path
 import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import Mock
 
@@ -55,9 +59,27 @@ class IPMIGuest(unittest.TestCase):
         self.assertLess(cmd.index('waitline IPMI-INTERRUPTED'),cmd.index('printf G >&3'))
         self.assertLess(cmd.index('printf G >&3'),cmd.index('wait "$c"; echo client-rc'))
 
+    def test_step2_requires_callbacks_packing_and_pending_destroy(self):
+        names=['ipmi connect session config slot is zero',
+               'ipmi server-local callbacks connect sync disconnect',
+               'ipmi zero discovery ESRCH and result channels',
+               'ipmi failed discovery releases client busy state']
+        for mode in ('step2-zero','step2-null','step2-finite'):
+            required=names+(['ipmi pending discovery destroy EBUSY without cancellation']
+                            if mode=='step2-null' else [])
+            out=normal_output()+''.join('ok   '+n+'\n' for n in required)+'IPMI-CONNECT-RETURNED\n'
+            self.assertTrue(guest.pair_ok(out,mode,run.rc_of))
+            self.assertFalse(guest.pair_ok(out.replace('IPMI-CONNECT-RETURNED\n',''),mode,run.rc_of))
+            for n in required:
+                self.assertFalse(guest.pair_ok(out.replace('ok   '+n+'\n',''),mode,run.rc_of))
+        cmd=guest.pair_command('step2-null')
+        self.assertIn('ps -H -o wchan=',cmd)
+        self.assertLess(cmd.index('waitline IPMI-DESTROY-CHECKED'),cmd.index('printf G >&3'))
+        self.assertLess(cmd.index('waitline IPMI-CONNECT-DELIVERED'),cmd.rindex('printf G >&3'))
+
     def test_shell_commands_parse_without_running_images(self):
         commands=[guest.pair_command(mode) for mode in ('normal','reject','terminate',
-                  'serverdeath','clientdeath','signal-invoke')]
+                  'serverdeath','clientdeath','signal-invoke','step2-zero','step2-null','step2-finite')]
         commands += [guest.signal_command('ipmi_server','signal-receive'),
                      guest.signal_command('ipmi_client','signal-connect')]
         for cmd in commands:
@@ -66,12 +88,42 @@ class IPMIGuest(unittest.TestCase):
             self.assertIn('waitline',cmd)
             self.assertNotIn('fork',cmd)
 
+    def test_step2_refuses_early_connect_return_even_with_sleeping_thread(self):
+        with tempfile.TemporaryDirectory(prefix='ipmi-early-return-') as tmp:
+            path=Path(tmp)
+            # Model a client that already returned from connect while another
+            # thread still sleeps in ipmi. Acceptance must remain gated.
+            programs={
+                'ipmi_server': f'#!{sys.executable}\nimport sys\nfrom pathlib import Path\n'
+                    'print("IPMI-PUBLISH-GATED", flush=True)\n'
+                    'print("IPMI-READY", flush=True)\n'
+                    'sys.stdin.read(1)\nprint("IPMI-CONNECT-DELIVERED", flush=True)\n'
+                    'sys.stdin.read(1)\nPath("accepted").touch()\n',
+                'ipmi_client': f'#!{sys.executable}\nimport time\n'
+                    'print("IPMI-CONNECTING", flush=True)\n'
+                    'print("IPMI-CONNECT-RETURNED", flush=True)\n'
+                    'print("IPMI-DESTROY-CHECKED", flush=True)\ntime.sleep(10)\n',
+                'ps': '#!/bin/sh\necho ipmi\n',
+            }
+            for name,source in programs.items():
+                program=path/name
+                program.write_text(source)
+                program.chmod(0o755)
+            for mode in ('step2-zero','step2-null','step2-finite'):
+                with self.subTest(mode=mode):
+                    result=subprocess.run(['sh','-c',guest.pair_command(mode)],cwd=path,
+                        env={**os.environ,'PATH':tmp+os.pathsep+os.environ['PATH']},
+                        capture_output=True,text=True,timeout=5)
+                    self.assertNotEqual(result.returncode,0,result.stdout)
+                    self.assertIn('FAIL-ipmi-connect-returned-before-accept',result.stdout)
+                    self.assertFalse((path/'accepted').exists())
+
     def test_runner_launches_both_images_and_never_accepts_empty_output(self):
         r=Mock();r.sh.return_value=''
         guest.check_ipmi(r,run.rc_of)
-        self.assertEqual(r.check.call_count,9)
+        self.assertEqual(r.check.call_count,12)
         self.assertTrue(all(not call.args[1] for call in r.check.call_args_list))
-        pair_commands=[call.args[0] for call in r.sh.call_args_list[:6]]
+        pair_commands=[call.args[0] for call in r.sh.call_args_list[:9]]
         self.assertTrue(all('./ipmi_server' in cmd and './ipmi_client' in cmd for cmd in pair_commands))
         self.assertTrue(all('timeout -k 2 20' in cmd for cmd in pair_commands))
 

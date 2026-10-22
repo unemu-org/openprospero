@@ -1,5 +1,9 @@
 /* Own dispatcher fixture. It interprets only our test methods. */
 #include "ipmi_test.h"
+/* A server-local callback object distinct from the server/session objects. */
+static unsigned callback_count;
+static void callback(void) { callback_count++; }
+static void (*const handler)(void)=callback;
 int main(u64 *stack)
 {
     const char *mode=stack[0]>1 ? (const char *)stack[2] : "normal";
@@ -8,6 +12,12 @@ int main(u64 *stack)
     const u64 object=0xffff100000000001UL,session_object=0xffff100000000003UL;
     struct sce_ipmi_create create={object,PTR("OpStep1IPMI"),PTR(&config)};
     int server=-1,session=-1,r,error,done=0;
+    if(step2(mode)) {
+        config.handler=PTR(&handler);create.name=PTR("SceOpStep2IPMI");
+        if(is(mode,"step2-null")) {
+            out("IPMI-PUBLISH-GATED\n");if(!input_byte())return 79;
+        }
+    }
     /* Measured outer size 23 accepted with a full pointer block underneath. */
     if(call(0,-1,&create,23,&server))return 70;
     if(is(mode,"normal")) {
@@ -20,6 +30,9 @@ int main(u64 *stack)
     }
     if(is(mode,"signal-receive"))enable_signal();
     out("IPMI-READY\n");
+    if(step2(mode) && !is(mode,"step2-null")) {
+        if(!input_byte())return 79;
+    }
     unsigned matrix=0;
     while(!done) {
         unsigned char payload[1024],expected[1024],ctrl[256],expected_ctrl[256];
@@ -36,6 +49,7 @@ int main(u64 *stack)
             /* PID is kernel-origin identity, opaque across invocations. */
             __builtin_memcpy(expected,payload,4);
             __builtin_memcpy(expected+8,(char *)&cc+8,0x30);
+            if(step2(mode)){put32(expected+0x38,8);put32(expected+0x3c,1);}
             put32(expected+0x40,1);put64(expected+0x48,64);
             len=0x154;
         } else if(c.kind==0x8041) {
@@ -68,11 +82,20 @@ int main(u64 *stack)
             }
         } else if(c.kind==3 || c.kind==0xa0) {put64(expected,session_object);len=8;}
         else if(c.kind!=0xb0)return 72;
-        struct sce_ipmi_control ec={len,c.kind,c.kid,0};
+        struct sce_ipmi_control ec={len,c.kind,c.kid,c.kind==0xb0 ? 0 : config.handler};
         __builtin_memcpy(expected_ctrl,&ec,sizeof(ec));
         check(equal(payload,expected,sizeof(payload)) && equal(ctrl,expected_ctrl,sizeof(ctrl)),
             "ipmi 201 record and untouched tails");
+        if(step2(mode) && c.kind!=0xb0) {
+            /* Match identity before following the server's own object. */
+            if(c.object!=PTR(&handler))return 91;
+            (*(void (*const *)(void))c.object)();
+        }
         if(c.kind==1) {
+            if(step2(mode)) {
+                check(*(u64 *)(payload+0x148)==0,"ipmi connect session config slot is zero");
+                out("IPMI-CONNECT-DELIVERED\n");if(!input_byte())return 79;
+            }
             int hs=is(mode,"reject") ? -7 : 0;
             if(!hs) {
                 struct sce_ipmi_session_config sc={16,0x22553355};
@@ -100,6 +123,7 @@ int main(u64 *stack)
             check(simple(1,server)==EBUSY,"ipmi A0 does not complete disconnect");out("IPMI-A0\n");
         }
     }
+    if(step2(mode))check(callback_count==13,"ipmi server-local callbacks connect sync disconnect");
     if(session>=0)check(!simple(5,session),"ipmi destroy session");
     /* Persisted wake before 201, then a second receive proves loop continuation. */
     u64 wake[3]={1,0,0}; unsigned char payload[32],control[32];

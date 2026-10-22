@@ -32,6 +32,15 @@ def pair_ok(out, mode, rc_of):
                 'ipmi stale KID returns ENOENT', 'ipmi missing name timeout EAGAIN'}
     if mode == 'normal' and 'ipmi 0x10 diagnostic event' not in got:
         return False
+    if mode.startswith('step2-'):
+        if out.splitlines().count('IPMI-CONNECT-RETURNED') != 1:
+            return False
+        required |= {'ipmi connect session config slot is zero',
+                     'ipmi server-local callbacks connect sync disconnect',
+                     'ipmi zero discovery ESRCH and result channels',
+                     'ipmi failed discovery releases client busy state'}
+        if mode == 'step2-null':
+            required.add('ipmi pending discovery destroy EBUSY without cancellation')
     return (required <= set(got) and got.count('ipmi two-process sync') == 10
             and got.count('ipmi 201 record and untouched tails') == (14 if mode == 'terminate' else 13)
             and (mode != 'terminate' or {'ipmi terminateConnection',
@@ -48,9 +57,14 @@ s= c=
 cleanup() {
     [ -z "$s" ] || { kill -KILL "$s" 2>/dev/null || :; wait "$s" 2>/dev/null || :; }
     [ -z "$c" ] || { kill -KILL "$c" 2>/dev/null || :; wait "$c" 2>/dev/null || :; }
+    if [ -n "$s$c" ]; then
+        echo FAIL-ipmi-incomplete
+        cat "$p.s" "$p.c" 2>/dev/null || :
+    fi
     rm -f "$p.s" "$p.c" "$p.go" "$p.client"
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 waitline() {
     i=0
     until grep -q "$1" "$2" 2>/dev/null; do
@@ -60,7 +74,7 @@ waitline() {
 }
 waitblocked() {
     i=0
-    until ps -o wchan= -p "$1" | grep -q '^ *ipmi *$'; do
+    until ps -H -o wchan= -p "$1" | grep -q '^ *ipmi *$'; do
         i=$((i+1)); [ "$i" -lt 100 ] || { echo FAIL-ipmi-block; exit 1; }
         sleep .05
     done
@@ -72,20 +86,30 @@ def pair_command(mode):
     # FIFO RDWR opens never wait for a counterpart. Child processes inherit
     # only their intended read side; parent holds the write descriptors.
     cmd = PRELUDE + '\n'
-    if mode in ('clientdeath', 'signal-invoke', 'serverdeath'):
+    if mode in ('clientdeath', 'signal-invoke', 'serverdeath') or mode.startswith('step2-'):
         cmd += 'mkfifo "$p.go"; exec 3<>"$p.go"\n'
         server_in = '<&3 3<&-'
     else:
         server_in = '</dev/null'
-    if mode == 'terminate':
+    if mode in ('terminate', 'step2-null'):
         cmd += 'mkfifo "$p.client"; exec 4<>"$p.client"\n'
         client_in = '<&4 4<&-'
     else:
         client_in = '</dev/null'
     cmd += f'./ipmi_server {mode} {server_in} >"$p.s" 2>&1 & s=$!\n'
-    cmd += 'waitline IPMI-READY "$p.s"\n'
+    cmd += ('waitline IPMI-PUBLISH-GATED "$p.s"\n' if mode == 'step2-null'
+            else 'waitline IPMI-READY "$p.s"\n')
     cmd += f'./ipmi_client {mode} {client_in} >"$p.c" 2>&1 & c=$!\n'
-    if mode in ('clientdeath', 'signal-invoke', 'serverdeath'):
+    if mode.startswith('step2-'):
+        cmd += 'waitline IPMI-CONNECTING "$p.c"\nwaitblocked "$c"\nsleep .12\n'
+        if mode == 'step2-null':
+            cmd += 'printf G >&4\nwaitline IPMI-DESTROY-CHECKED "$p.c"\n'
+        cmd += ('printf G >&3\nwaitline IPMI-CONNECT-DELIVERED "$p.s"\n'
+                'waitblocked "$c"\nsleep .12\n'
+                'if grep -q IPMI-CONNECT-RETURNED "$p.c"; then\n'
+                '    echo FAIL-ipmi-connect-returned-before-accept; exit 1\n'
+                'fi\nprintf G >&3\n')
+    elif mode in ('clientdeath', 'signal-invoke', 'serverdeath'):
         cmd += 'waitline IPMI-DELIVERED "$p.s"\n'
         if mode == 'serverdeath':
             cmd += 'kill -KILL "$s"; wait "$s"; echo killed-server-rc=$?; s=\n'
@@ -116,7 +140,8 @@ def check_ipmi(r, rc_of, jail=''):
     """jail: the command prefix that runs the two-image shells in the Sony jail (run.py J,
     op-gf6.24); ipmi_native stays in prison0."""
     pre = jail + ' ' if jail else ''
-    for mode in ('normal', 'reject', 'terminate', 'serverdeath', 'clientdeath', 'signal-invoke'):
+    for mode in ('normal', 'reject', 'terminate', 'serverdeath', 'clientdeath', 'signal-invoke',
+                 'step2-zero', 'step2-null', 'step2-finite'):
         out = r.sh(pre + 'timeout -k 2 20 sh -c ' + shell_quote(pair_command(mode)), timeout=40)
         r.image('tests/orbis/images/ipmi_client.c', out)
         r.image('tests/orbis/images/ipmi_server.c', out)

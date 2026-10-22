@@ -47,6 +47,15 @@ Services communicate through their transports, which the kernel handles natively
   waits for the late reply (the server executes the call once); a completed reply belongs to the
   client and closing it does not change that. The other operations return `ENOSYS`. Tests: host
   (`tests/orbis/test_ipmi.py`) and two Orbis processes in the VM (`tests/orbis/test_ipmi_guest.py`).
+  **Step 2 (2026-10-22, op-gf6.16, `docs/research/t2-ipmi-plan.md` section 10):** connect
+  follows the original library: absent name with a zero timeout gives the measured `ESRCH`, a finite
+  timeout `EAGAIN` with the remaining time zeroed, a NULL timeout stays pending (destroying the
+  client meanwhile gives the measured `EBUSY`); a published name waits for the server's real 212
+  acceptance, never a fabricated one. One connect per client is in flight. The callback identity
+  passed to connect, descriptor sync, disconnect and A0 is the receiving server's own receiver
+  (READ); the 8/1 session parameters are packed by an explicit ASSUMED layout. S24 (r35–r39): SysCore,
+  SceSysAvControl and audiod publish their servers, and ShellCore's App/App2 sessions and the App2
+  method succeed once the measured authinfo is in place. Other operations remain `ENOSYS` (steps 3–8).
   **Diagnostic operations (2026-10-21, op-mol.10, `docs/research/t2-ipmi-op10.md`):** op `0x10` is
   a diagnostic event with the event identifier in `kid` (not an object KID) and an optional 64-byte
   record; SysCore's dispatchers send it right after server create. The kernel accepts size 0 or 64,

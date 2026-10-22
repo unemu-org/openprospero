@@ -100,6 +100,8 @@ class IPMI(unittest.TestCase):
         cls.lib.gate_at.argtypes = [U64]
         cls.lib.fault_at.argtypes = [U64]
         cls.lib.probe_dispatcher.argtypes = [C.c_int, U32, C.c_void_p, C.POINTER(C.c_int32)]
+        cls.lib.probe_thread.argtypes = [C.c_int, C.c_int, U32, U32, C.c_void_p,
+                                       C.c_size_t, C.POINTER(C.c_int32)]
 
     def setUp(self):
         self.lib.setup()
@@ -120,12 +122,14 @@ class IPMI(unittest.TestCase):
                              C.sizeof(args) if size is None and args is not None else size or 0, result_ptr)
         self.assertEqual(got, error, (who, hex(op), kid, got, error))
         if got:
-            self.assertEqual(result.value, 0x76543210, 'errno must preserve operation result')
+            expected = -1 if ((op == 0x400 and got in (errno.ESRCH, errno.EAGAIN))
+                              or (op == 3 and got == errno.EBUSY)) else 0x76543210
+            self.assertEqual(result.value, expected, 'operation result error channel')
         return result.value
 
     def create(self, who=0, server=True, name=b'OpStep1IPMI', size=24, identity=None,
-               capacity=768, client_config=None):
-        cfg = ((U64*7)(0x38,capacity,capacity,1<<32,0,0x22554455,0)
+               capacity=768, client_config=None, handler=0):
+        cfg = ((U64*7)(0x38,capacity,capacity,1<<32,0,0x22554455,handler)
                if server else client_config or config())
         text = C.create_string_buffer(name)
         a = (U64*3)(identity or (0xFFFF100000000001 if server else 0xFFFF100000000002), addr(text), addr(cfg))
@@ -143,10 +147,10 @@ class IPMI(unittest.TestCase):
         args = (U64*2)(0xffff100000000003, addr(cfg))
         return self.call(who,4,args=args)
 
-    def start_connect(self, client, who=1, timeout_us=1000000):
-        hs, timeout = C.c_int32(0x76543210), U32(timeout_us)
+    def start_connect(self, client, who=1, timeout_us=1000000, error=0):
+        hs, timeout = C.c_int32(0x76543210), U32(timeout_us or 0)
         args = (U64*4)(0,0,addr(hs),addr(timeout) if timeout_us is not None else 0)
-        future = self.pool.submit(self.call,who,0x400,client,args)
+        future = self.pool.submit(self.call,who,0x400,client,args,error=error)
         return future,hs,timeout
 
     def connected(self, client_config=None):
@@ -255,6 +259,186 @@ class IPMI(unittest.TestCase):
         self.lib.native(2);self.call(2,0,args=(U64*3)(),error=errno.ENOSYS)
         for op in (0x241,0x242,0x243,0x444,0x490,0x251,0x11,0x12d,0xdead):
             self.call(0,op,error=errno.ENOSYS)
+
+    def test_zero_discovery_and_finite_error_channels(self):
+        client=self.create(1,False,name=b'missing')
+        hs=C.c_int32(123);timeout=U32(0)
+        a=(U64*4)(0,0,addr(hs),addr(timeout))
+        self.assertEqual(self.call(1,0x400,client,a,error=errno.ESRCH),-1)
+        self.assertEqual((hs.value,timeout.value),(123,0))
+        for budget in (20000,200000):
+            timeout.value=budget
+            self.assertEqual(self.call(1,0x400,client,a,error=errno.EAGAIN),-1)
+            self.assertEqual((hs.value,timeout.value),(123,0))
+        self.call(1,3,client)
+
+    def test_pending_null_discovery_destroy_busy_then_real_accept(self):
+        client=self.create(1,False)
+        f,hs,_=self.start_connect(client,timeout_us=None)
+        # No server/connection/request exists yet. Destroy must still be busy.
+        end=time.monotonic()+2
+        while not self.lib.waiters(1) and time.monotonic()<end:
+            time.sleep(.001)
+        self.assertGreater(self.lib.waiters(1),0)
+        self.assertEqual(self.call(1,3,client,error=errno.EBUSY),-1)
+        self.assertFalse(f.done());self.assertEqual(hs.value,0x76543210)
+        self.call(1,0x400,client,(U64*4)(0,0,addr(hs),0),error=errno.EBUSY)
+        server=self.create()
+        self.receive(server);session=self.session()
+        self.assertFalse(f.done())
+        self.call(0,0x212,client,C.c_int32(0))
+        self.assertEqual(f.result(2),0);self.assertEqual(hs.value,0)
+        self.call(0,5,session);self.call(1,3,client);self.call(0,1,server)
+
+    def test_zero_published_waits_for_delayed_accept_or_rejection(self):
+        server=self.create()
+        for answer in (0,-7):
+            client=self.create(1,False)
+            f,hs,timeout=self.start_connect(client,timeout_us=0)
+            self.wait_state(0,0)
+            time.sleep(.12)  # ASSUMED zero acceptance wait, unlike zero discovery.
+            self.assertFalse(f.done())
+            self.receive(server)
+            session=self.session() if answer==0 else None
+            self.assertEqual(self.call(1,3,client,error=errno.EBUSY),-1)
+            self.call(0,0x212,client,C.c_int32(answer))
+            self.assertEqual(f.result(2),0)
+            self.assertEqual((hs.value,timeout.value),(answer,0))
+            if session is not None:self.call(0,5,session)
+            self.call(1,3,client)
+        self.call(0,1,server)
+
+    def test_finite_connect_expiry_removes_delivery_and_busy_state(self):
+        server=self.create();client=self.create(1,False)
+        f,hs,timeout=self.start_connect(client,timeout_us=50000,error=errno.EAGAIN)
+        received=self.pool.submit(self.receive,server)
+        try:
+            received.result(2)
+        except concurrent.futures.TimeoutError:
+            # Expiry can remove the record before the dispatcher runs.
+            # Detach wakes that receive so executor teardown can finish.
+            self.lib.detach(0)
+            concurrent.futures.wait((received,),timeout=2)
+            self.fail('connect record was not delivered before expiry')
+        session=self.session()
+        # ASSUMED finite deadline covers acceptance too; late reply is stale.
+        self.assertEqual(f.result(2),-1)
+        self.assertEqual((hs.value,timeout.value),(0x76543210,0))
+        self.call(0,0x212,client,C.c_int32(0),error=errno.ENOENT)
+        self.call(0,5,session);self.call(1,3,client);self.call(0,1,server)
+
+    def test_connect_expiry_timeout_copyout_fault(self):
+        for published in (False,True):
+            with self.subTest(published=published):
+                server=self.create(name=b'OpStep1IPMI' if published else b'other')
+                client=self.create(1,False)
+                f,hs,timeout=self.start_connect(client,timeout_us=200000,error=errno.EFAULT)
+                self.wait_waiters(1)  # timeout was read; discovery/acceptance now sleeps
+                self.lib.fault_at(addr(timeout))  # writable mapping disappears
+                try:
+                    f.result(2)
+                    self.assertEqual((hs.value,timeout.value),(0x76543210,200000))
+                    self.assertEqual(self.lib.requests(0),0)
+                    self.call(1,3,client)  # copy fault releases the connect reservation
+                    self.call(0,1,server)
+                finally:
+                    self.lib.fault_at(0)
+
+    def test_nonzero_connect_packing_and_owner_local_handler(self):
+        handler=0xffff200000001234
+        cfg=config();cfg.parameter=8;cfg.flags=1
+        cfg.queues=2;cfg.queue_size[1]=128
+        server=self.create(handler=handler)
+        client=self.create(1,False,client_config=cfg)
+        f,hs,_=self.start_connect(client,timeout_us=0)
+        control,payload=self.receive(server)
+        expected=bytearray(0x154)
+        struct.pack_into('<I',expected,0,101)
+        expected[8:0x38]=bytes(cfg)[8:0x38]
+        struct.pack_into('<III',expected,0x38,8,1,2)
+        expected[0x48:0x148]=bytes(cfg)[0x40:0x140]
+        self.assertEqual(payload,expected+b'\xa5'*(1024-len(expected)))
+        self.assertEqual(struct.unpack('<QIIQ',control[:24]),(0x154,1,client,handler))
+        session=self.session();self.call(0,0x212,client,C.c_int32(0));f.result(2)
+        f,keep=self.start_invoke(client,(),(),method=0xaa120012)
+        control,payload=self.receive(server)
+        self.assertEqual(struct.unpack('<QIIQ',control[:24]),(24,0x8041,session,handler))
+        self.assertEqual(struct.unpack_from('<Q',payload)[0],0xffff100000000003)
+        self.reply(session,(),method=-9);f.result(2)
+        self.assertEqual(keep[4].value,-9)
+        self.call(1,0x520,client)
+        control,_=self.receive(server)
+        self.assertEqual(struct.unpack('<QIIQ',control[:24]),(8,0xa0,session,handler))
+        timeout=U32(1000000)
+        f=self.pool.submit(self.call,1,0x310,client,U64(addr(timeout)))
+        control,_=self.receive(server)
+        self.assertEqual(struct.unpack('<QIIQ',control[:24]),(8,3,client,handler))
+        self.call(0,0x222,client,C.c_int32(0));f.result(2)
+
+    def test_connect_busy_through_handshake_copyout(self):
+        server=self.create();client=self.create(1,False)
+        f,hs,_=self.start_connect(client,timeout_us=0)
+        self.receive(server);session=self.session()
+        self.lib.gate_at(addr(hs))
+        self.call(0,0x212,client,C.c_int32(0));self.wait_gate()
+        self.assertEqual(self.call(1,3,client,error=errno.EBUSY),-1)
+        self.assertFalse(f.done())
+        self.lib.release_gate();f.result(2)
+        self.call(0,5,session);self.call(1,3,client);self.call(0,1,server)
+
+    def test_two_endpoints_eight_dispatchers_keep_callback_and_session_identity(self):
+        servers=[self.create(name=name,handler=0xffff200000000000+i)
+                 for i,name in enumerate((b'SceOwnApp',b'SceOwnApp2'))]
+        cfg=config();cfg.parameter=8;cfg.flags=1
+        clients=[self.create(i+1,False,name=name,client_config=cfg)
+                 for i,name in enumerate((b'SceOwnApp',b'SceOwnApp2'))]
+
+        def dispatch(index):
+            payload=(C.c_ubyte*1024)();control=(C.c_ubyte*256)();r=C.c_int32(123)
+            a=(U64*4)(addr(payload),1024,addr(control),0)
+            e=self.lib.probe_thread(0,3000+index,0x201,servers[index//4],
+                                    C.byref(a),32,C.byref(r))
+            self.assertEqual((e,r.value),(0,0))
+            return bytes(control),bytes(payload)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as workers:
+            receives=[workers.submit(dispatch,i) for i in range(8)]
+            try:
+                self.wait_waiters(8)
+                connects=[self.start_connect(client,who=i+1,timeout_us=0)
+                          for i,client in enumerate(clients)]
+                completed=set();sessions=[]
+                end=time.monotonic()+2
+                while len(completed)<2 and time.monotonic()<end:
+                    for index,f in enumerate(receives):
+                        if index in completed or not f.done():continue
+                        c,p=f.result();endpoint=index//4
+                        self.assertEqual(struct.unpack('<QIIQ',c[:24]),
+                            (0x154,1,clients[endpoint],0xffff200000000000+endpoint))
+                        self.assertEqual(struct.unpack_from('<Q',p,0x148)[0],0)
+                        sc=(U64*2)(16,0x22553355)
+                        a=(U64*2)(0xffff100000000100+endpoint,addr(sc));r=C.c_int32(-1)
+                        self.assertEqual(self.lib.probe_thread(0,3000+index,4,U32(-1),
+                            C.byref(a),16,C.byref(r)),0)
+                        self.call(0,0x212,clients[endpoint],C.c_int32(0))
+                        sessions.append(r.value)
+                        completed.add(index)
+                    time.sleep(.001)
+                self.assertEqual(len(completed),2)
+                for f,hs,_ in connects:
+                    self.assertEqual(f.result(2),0);self.assertEqual(hs.value,0)
+                for session in sessions:self.call(0,5,session)
+            finally:
+                # Wake and drain each remaining receiver, without coalescing wakes.
+                for server in servers:
+                    for _ in range(3):
+                        before=sum(f.done() for f in receives)
+                        self.call(0,0x202,server,(U64*3)(1,0,0))
+                        end=time.monotonic()+2
+                        while sum(f.done() for f in receives)==before and time.monotonic()<end:
+                            time.sleep(.001)
+                if not all(f.done() for f in receives):self.lib.detach(0)
+                for f in receives:f.result(2)
 
     def diag(self):
         pid, kid, size, record = C.c_int(), U32(), C.c_size_t(), (U64*8)()

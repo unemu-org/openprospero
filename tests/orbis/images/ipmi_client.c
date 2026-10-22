@@ -1,5 +1,19 @@
 /* Own Orbis client, launched independently from ipmi_server by run.py. */
 #include "ipmi_test.h"
+static unsigned char destroy_stack[32768] __attribute__((aligned(16384)));
+static volatile i64 destroy_ctid,destroy_ptid;
+static unsigned destroy_done;
+static void pending_destroy(void *arg)
+{
+    int r=SENTINEL,f;
+    if(!input_byte())sys_exit(92);
+    int error=call(3,(int)(u64)arg,0,0,&r);
+    check(error==EBUSY && r==-1,"ipmi pending discovery destroy EBUSY without cancellation");
+    out("IPMI-DESTROY-CHECKED\n");
+    __atomic_store_n(&destroy_done,1,__ATOMIC_RELEASE);
+    sc6(431,0,0,0,0,0,0,&f);
+    __builtin_unreachable();
+}
 int main(u64 *stack)
 {
     const char *mode=stack[0]>1 ? (const char *)stack[2] : "normal";
@@ -12,9 +26,29 @@ int main(u64 *stack)
         error=call(0x400,kid,&connect,32,&r);
         check(error==EINTR,"ipmi connect interrupted"); return fails;
     }
-    kid=make_client("OpStep1IPMI");
+    kid=step2(mode) ? make_step2_client() : make_client("OpStep1IPMI");
     if(kid<0)return 80;
+    if(step2(mode)) {
+        timeout=is(mode,"step2-finite") ? 2000000 : 0;
+        if(is(mode,"step2-null")) {
+            connect.timeout=0;
+            struct {
+                void (*entry)(void *);void *arg,*stack;u64 stack_size;void *tls;u64 tls_size;
+                volatile i64 *child_tid,*parent_tid;int flags;void *rtp,*spare[3];
+            } param={.entry=pending_destroy,.arg=(void *)(u64)kid,
+                .stack=destroy_stack,.stack_size=sizeof(destroy_stack),
+                .child_tid=&destroy_ctid,.parent_tid=&destroy_ptid};
+            int f;sc6(455,PTR(&param),sizeof(param),0,0,0,0,&f);
+            if(f)return 93;
+        }
+        out("IPMI-CONNECTING\n");
+    }
     error=call(0x400,kid,&connect,32,&r);
+    if(step2(mode))out("IPMI-CONNECT-RETURNED\n");
+    if(is(mode,"step2-null")) {
+        for(unsigned i=0;i<100 && !__atomic_load_n(&destroy_done,__ATOMIC_ACQUIRE);i++)pause_ms(10);
+        if(!__atomic_load_n(&destroy_done,__ATOMIC_ACQUIRE))return 94;
+    }
     check(!error && !r && hs==(is(mode,"reject") ? -7 : 0),"ipmi handshake has separate result");
     if(error || fails)return 81;
     if(is(mode,"reject")) { simple(3,kid); return fails; }
@@ -33,7 +67,7 @@ int main(u64 *stack)
         }
         struct sce_ipmi_invoke a={.method=0x22550001,.inputs=count,.outputs=count,
             .in=PTR(data),.out=PTR(bufs),.result=PTR(&method),.mode=1};
-        if(!is(mode,"normal") && !is(mode,"terminate") && !is(mode,"signal-invoke")) {
+        if(!is(mode,"normal") && !is(mode,"terminate") && !is(mode,"signal-invoke") && !step2(mode)) {
             out("IPMI-WAITING\n"); error=call(0x320,kid,&a,48,&r);
             check(is(mode,"serverdeath") && error==ECONNRESET && method==SENTINEL,
                 "ipmi server death wakes sync client");
@@ -77,8 +111,17 @@ int main(u64 *stack)
     error=call(0x467,kid,&ptr,8,&r);
     check(error==ENOENT && r==SENTINEL,"ipmi stale KID returns ENOENT");
     kid=make_client("OpMissingIPMI"); hs=SENTINEL; timeout=10000;
+    connect.timeout=PTR(&timeout);
     error=call(0x400,kid,&connect,32,&r);
-    check(error==EAGAIN && hs==SENTINEL && timeout==0,"ipmi missing name timeout EAGAIN");
+    check(error==EAGAIN && r==-1 && hs==SENTINEL && timeout==0,"ipmi missing name timeout EAGAIN");
     simple(3,kid);
+    if(step2(mode)) {
+        kid=make_client("SceOpStep2Absent");hs=SENTINEL;timeout=0;
+        connect.timeout=PTR(&timeout);r=SENTINEL;
+        error=call(0x400,kid,&connect,32,&r);
+        check(error==ESRCH && r==-1 && hs==SENTINEL && timeout==0,
+            "ipmi zero discovery ESRCH and result channels");
+        check(!simple(3,kid),"ipmi failed discovery releases client busy state");
+    }
     return fails;
 }

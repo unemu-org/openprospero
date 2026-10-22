@@ -1,6 +1,6 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * Sony IPMI transport, step 1. No service methods live here.
+ * Sony IPMI transport, steps 1–2. No service methods live here.
  * One mutex per jail-tree domain; copyin/out and M_WAITOK outside it.
  * Registry/publication, syscall waiter and copy reservations own references.
  * Connections own endpoints; endpoint backlinks do not own connections.
@@ -67,7 +67,7 @@ struct ipmi_object {
 	u_int refs;
 	uint32_t kid;
 	enum ipmi_type type;
-	bool live, wake_pending, wake_busy;
+	bool live, wake_pending, wake_busy, connecting;
 	uint64_t wake_sequence;
 	uint64_t object, user_data;
 	char name[256];
@@ -729,19 +729,35 @@ ipmi_connect(struct sce_ipmi_owner *o, struct ipmi_object *client,
 	struct ipmi_connection *c;
 	struct ipmi_request *r;
 	sbintime_t deadline;
-	int error, hs, zero = 0;
-	if ((error = ipmi_in(arg, &a, sizeof(a))) != 0 ||
-	    (error = ipmi_deadline(a.timeout, &deadline)) != 0)
+	uint32_t budget = 0;
+	int error, hs, zero = 0, minus_one = -1;
+	bool reserved = false;
+	if ((error = ipmi_in(arg, &a, sizeof(a))) != 0)
 		return (error);
+	if (a.timeout != 0 &&
+	    (error = ipmi_in(a.timeout, &budget, sizeof(budget))) != 0)
+		return (error);
+	/* MEASURED: zero fails absent discovery with ESRCH; NULL waits.
+	 * ASSUMED: after discovery zero waits for the real 212, as required
+	 * by the default library overload. Finite budgets span both stages. */
+	deadline = budget == 0 ? 0 : sbinuptime() + (sbintime_t)budget * SBT_1US;
 	if (a.size > IPMI_PAYLOAD - 0x154)
 		return (EINVAL);
 	mtx_lock(&d->lock);
+	if (client->connecting || client->connection != NULL) {
+		error = EBUSY; goto fail;
+	}
+	client->connecting = true; /* includes discovery and unlocked copying */
+	reserved = true;
 	for (;;) {
 		if (!client->live || o->dead) { error = ECONNRESET; goto fail; }
 		if (client->connection != NULL) { error = EBUSY; goto fail; }
 		server = ipmi_name(d, client->name);
 		if (server != NULL)
 			break;
+		if (a.timeout != 0 && budget == 0) {
+			error = ESRCH; goto fail;
+		}
 		if ((error = ipmi_wait(d, deadline)) != 0)
 			goto fail;
 	}
@@ -765,15 +781,17 @@ ipmi_connect(struct sce_ipmi_owner *o, struct ipmi_object *client,
 		mtx_lock(&d->lock);
 		goto drop_connection;
 	}
-	/* Measured connect record is NOT a raw config memcpy. Size and
-	 * userData are absent; queue fields move by 8, followed by u32 data
-	 * length. Unknown words are zero. No client address crosses the ABI. */
+	/* S22 MEASURED zero-config framing, with READ dispatcher constraints.
+	 * ASSUMED nonzero parameter/flags placement: the unused 0x38/0x3c
+	 * words preserve both values without corrupting session-config size
+	 * at 0x148 (must enter the dispatcher as u64 zero). See T2 plan §10.
+	 * Size/userData are absent; no client address crosses the ABI. */
 	ipmi_put32(r->wire, o->pid);
 	memcpy(r->wire + 8, (char *)&client->config.client + 8, 0x30);
 	ipmi_put32(r->wire + 0x40, client->config.client.queues);
 	memcpy(r->wire + 0x48, client->config.client.queue_size, 0x100);
-	ipmi_put32(r->wire + 0x148, client->config.client.parameter);
-	ipmi_put32(r->wire + 0x14c, client->config.client.flags);
+	ipmi_put32(r->wire + 0x38, client->config.client.parameter);
+	ipmi_put32(r->wire + 0x3c, client->config.client.flags);
 	ipmi_put32(r->wire + 0x150, a.size);
 	error = ipmi_in(a.data, r->wire + 0x154, a.size);
 	mtx_lock(&d->lock);
@@ -808,8 +826,24 @@ drop_connection:
 fail:
 	mtx_unlock(&d->lock);
 	/* Missing-name deadline still updates the explicit timeout. */
-	if (error == EAGAIN)
-		(void)ipmi_remaining(a.timeout, deadline);
+	if (error == EAGAIN) {
+		int copy_error = ipmi_remaining(a.timeout, deadline);
+		if (copy_error != 0)
+			error = copy_error;
+	}
+	/* C1 raw zero/finite failures write -1, leaving handshake untouched.
+	 * Other unmeasured errors keep the step-1 result channel policy. */
+	if (error == ESRCH || error == EAGAIN) {
+		int copy_error = ipmi_out(&minus_one, result, 4);
+		if (copy_error != 0)
+			error = copy_error;
+	}
+	mtx_lock(&d->lock);
+	if (reserved) {
+		client->connecting = false;
+		cv_broadcast(&d->changed);
+	}
+	mtx_unlock(&d->lock);
 	return (error);
 }
 
@@ -866,7 +900,8 @@ ipmi_receive(struct thread *td, struct ipmi_object *server, uint64_t arg,
 	}
 	control = (struct sce_ipmi_control){ .size = ipmi_receive_size(r), .kind = r->kind,
 	    .kid = r->connection == NULL ? UINT32_MAX : r->kind == 1 ||
-	    r->kind == 3 ? r->connection->client->kid : r->connection->session->kid };
+	    r->kind == 3 ? r->connection->client->kid : r->connection->session->kid,
+	    .object = server->config.server.handler };
 	if (a.capacity < control.size) { error = EMSGSIZE; goto out; }
 	r->refs++;
 	r->state = IPMI_DELIVERING;
@@ -1379,6 +1414,8 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 			if (c != NULL)
 				error = EBUSY;
 		}
+		if (op == 3 && v->connecting)
+			error = EBUSY;
 		mtx_unlock(&d->lock);
 		if (error == 0)
 			error = ipmi_out(&zero, result, 4);
@@ -1391,9 +1428,18 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 			if (c != NULL)
 				error = EBUSY;
 		}
+		if (error == 0 && op == 3 && v->connecting)
+			error = EBUSY;
 		if (error == 0)
 			ipmi_remove(v);
+		bool pending_client = op == 3 && error == EBUSY;
 		mtx_unlock(&d->lock);
+		if (pending_client) {
+			int minus_one = -1;
+			int copy_error = ipmi_out(&minus_one, result, 4);
+			if (copy_error != 0)
+				error = copy_error;
+		}
 		break;
 	case 0x400: error = ipmi_connect(o, v, arg, result); break;
 	case 0x201: error = ipmi_receive(td, v, arg, result); break;
