@@ -244,7 +244,7 @@ echo "started pid $P at $(date +%T)"
 # rc.d/jail retains both base cat drains for the whole jail lifetime.
 jpids() {
 	# DRAIN_PIDS may hold one pid per line; awk -v rejects a newline in a value.
-	ps -ax -o jid=,pid= | awk -v j=$JID -v d="$(printf '%s ' $DRAIN_PIDS)" '
+	ps -ax -o jid= -o pid= | awk -v j=$JID -v d="$(printf '%s ' $DRAIN_PIDS)" '
 	    BEGIN { n=split(d,a); for(i=1;i<=n;i++) drain[a[i]]=1 }
 	    $1 == j && !($2 in drain) { print $2 }'
 }
@@ -279,7 +279,13 @@ done
 # Keep the jail-owned drain until clients' final output has been collected.
 # Signal from inside the jail so a recycled pid cannot select a host process.
 for p in $(jpids); do jexec sony kill -KILL "$p" 2>/dev/null; done
-sleep 1
+# Backstop independent of jpids: never wait unbounded on a live program.
+i=0
+while kill -0 $P 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
+if kill -0 $P 2>/dev/null; then
+	echo "S24-WARN: program still alive after kill; jpids returned '$(jpids | tr '\n' ' ')'"
+	kill -KILL $P 2>/dev/null
+fi
 wait $P; echo "prog-status=$?"
 echo "left=$(jpids | wc -l | tr -d ' ')"
 
