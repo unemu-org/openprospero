@@ -48,6 +48,12 @@ With every new hook and with every rebase onto a subsequent 15.x release.
   | Orbis event flags (op-gf6.17; no FreeBSD patch, 2026-10-21) | Existing jail OSD/attach, mutex/CV, refcount and monotonic SBT interfaces as IPMI, plus `ustosbt`/`sbttous` for microsecond conversion; new use of `thread_lock`/`thread_unlock` and `td_priority` for an enqueue-time priority snapshot | `sce_evf.c`; provisional queue policy and lifetime in [m3-evf.md](../research/m3-evf.md) |
   | Orbis semaphores (op-gf6.18; no FreeBSD patch, 2026-10-21) | The same interfaces as event flags (jail OSD/attach, mutex/CV, refcount, `ustosbt`/`sbttous`, `thread_lock` + `td_priority`); no new KPI | `sce_sema.c`, `sce_dynlib.c` detach hook; provisional handle and queue policy in [t2-sema.md](../research/t2-sema.md) |
 
+- 2026-10-22 (owner decision, op-mol.15): Orbis `_umtx_op` (454) gets an **accepted hook** in `sys/kern/kern_umtx.c`, to be added to the register when implemented.
+  - **Why.** Sony's libkernel selects operations 2–23. Operations 22 and 23 conflict with native numbering, and Sony extension flags and priority ceilings need translation (READ, `docs/research/t2-umtx.md`). S24 r19 measured SysCore using operation 17 on contended mutexes.
+  - **Hook.** One exported entry into the existing operation dispatch with a caller-supplied `struct umtx_copyops` (the mechanism `freebsd32__umtx_op` already uses), plus profile flags if Sony extensions need them. The patch has no OpenProspero names and can be proposed upstream.
+  - **Adapter.** Sony numbering, flags and layouts are translated in `sys/compat/sce`.
+  - **Rejected.** A separate FreeBSD-9-derived umtx engine in `sys/compat`. It would avoid the patch, but it doubles the synchronization machinery, and every upstream fix to `kern_umtx.c` would have to be ported by hand.
+
 ## Sources
 
 - [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
