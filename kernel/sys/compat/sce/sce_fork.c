@@ -81,6 +81,11 @@ sce_aspace_copy(struct sce_aspace *old)
 	sa->next_tls_index = old->next_tls_index;
 	sa->static_tls_size = old->static_tls_size;
 	sa->static_tls_align = old->static_tls_align;
+	if (old->static_exec != NULL) {
+		sa->static_exec = malloc(sizeof(*sa->static_exec), M_SCE_DYNLIB,
+		    M_WAITOK);
+		*sa->static_exec = *old->static_exec;
+	}
 	/* Admission (sce_fork_memory_busy) forbids allocations/reservations;
 	 * a pool expand is a dmem allocation, so the pool is empty too.
 	 * Transient mapper fields and the gate start empty. Empty domains

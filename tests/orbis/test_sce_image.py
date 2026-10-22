@@ -40,9 +40,12 @@ def compile_reader(out, cc, image_source=None):
                       dynlib.index("\tif (obj->is_libkernel && strcmp")]
     reads = dynlib[dynlib.index("\t\tcase PT_DYNAMIC:"):
                    dynlib.index("\t\tcase PT_TLS:")]
+    publication = dynlib[dynlib.index("\tobj->pending = !obj->relocated;"):
+                         dynlib.index("\tsce_dbg_mapped(td->td_proc, obj);")]
     types = r"""
 struct sce_libref { const char *name; uint16_t id, version; };
 struct sce_obj {
+ TAILQ_ENTRY(sce_obj) link;
  uint64_t base, init, fini;
  char *dynlib; size_t dynlib_size;
  const char *strtab; size_t strsz;
@@ -51,9 +54,12 @@ struct sce_obj {
  struct sce_libref module, needed[64], exports[64], imports[64];
  const char *needed_files[SCE_DYNLIB_MAX_LIBS];
  int nneeded_files;
- int nneeded, nexports, nimports; bool relocated;
+ int nneeded, nexports, nimports; bool relocated, pending;
  uint8_t fingerprint[20];
 };
+TAILQ_HEAD(sce_obj_list, sce_obj);
+struct sce_aspace { struct sce_obj *static_exec; struct sce_obj_list objs; };
+struct sce_proc { struct sce_aspace *aspace; };
 """
     api = r"""
 const char *reason(void) { return last_reason; }
@@ -67,6 +73,12 @@ int probe(const char *path, int type) {
  struct vnode vp={.v_type=type,.fp=fopen(path,"rb")}; struct thread td={0}; struct sce_image im;
  reset_logs(); if(!vp.fp) return errno;
  int e=sce_image_open(&td,&vp,&im); fclose(vp.fp); return e;
+}
+int exec_marker(const char *path, int sony_jail) {
+ struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread td={0}; Elf64_Ehdr eh;
+ if(!vp.fp) return errno;
+ if(fread(&eh,1,sizeof(eh),vp.fp)!=sizeof(eh)) { fclose(vp.fp); return -1; }
+ int e=sce_image_probe_exec(&td,&vp,&eh,sony_jail); fclose(vp.fp); return e;
 }
 int layout(const char *path, uint32_t *types, int *nranges) {
  struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread td={0}; struct sce_image im;
@@ -96,13 +108,17 @@ int read_image(const char *path, uint64_t off, void *buf, size_t len, int short_
  }
  fault(-1,0,0); fclose(vp.fp); return e;
 }
-static int last_static;
+static int last_static, last_separate, last_listed;
 static uint8_t last_fingerprint[20];
 void fingerprint(void *out) { memcpy(out,last_fingerprint,sizeof(last_fingerprint)); }
 int is_static(void) { return last_static; }
+int separate_exec(void) { return last_separate; }
+int listed_exec(void) { return last_listed; }
 int classify(const char *path) {
  struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread thread={0}, *td=&thread;
  struct sce_image im; struct sce_obj storage={0}, *obj=&storage;
+ struct sce_aspace sa={0}; struct sce_proc proc={.aspace=&sa}, *sp=&proc;
+ TAILQ_INIT(&sa.objs); last_separate=-1;
  struct sce_image *image=&im; Elf64_Ehdr ehdr; Elf64_Phdr *phdr;
  Elf64_Dyn *dyn=NULL; size_t ndyn=0; const char *why=NULL;
  bool is_exec=true; reset_logs(); last_static=-1; if(!vp.fp) return errno;
@@ -116,13 +132,16 @@ int classify(const char *path) {
   if(error) goto out_unmap;
  }
 @DECISION@
+@PUBLICATION@
+ last_separate=sa.static_exec != NULL;
+ last_listed=TAILQ_FIRST(&sa.objs) == obj;
  last_static=obj->relocated;
  memcpy(last_fingerprint,obj->fingerprint,sizeof(last_fingerprint));
 out_unmap:
  if(error==ENOEXEC && why) sce_dynlib_refused(td,"dynamic",why);
  free(dyn,M_TEMP); free(obj->dynlib,M_TEMP); fclose(vp.fp); return error;
 }
-""".replace("@DECISION@", decision).replace("@READS@", reads)
+""".replace("@DECISION@", decision).replace("@READS@", reads).replace("@PUBLICATION@", publication)
     text = ((HERE / "host/sce_image_shim.h").read_text()
             + (SCE / "sce.h").read_text()
             + no_includes((SCE / "sce_dynlib.h").read_text().split("#ifdef _KERNEL")[0])
@@ -137,6 +156,7 @@ out_unmap:
                     "-Wno-macro-redefined", str(source), "-o", str(library)], check=True)
     lib = ctypes.CDLL(str(library))
     lib.probe.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    lib.exec_marker.argtypes = [ctypes.c_char_p, ctypes.c_int]
     lib.layout.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32),
                            ctypes.POINTER(ctypes.c_int)]
     lib.text_index.argtypes = [ctypes.c_char_p]
@@ -257,6 +277,7 @@ class ImageReader(unittest.TestCase):
         cls.static = Path(exe).read_bytes()
         cls.dynamic = dynamic_fixture(cls.static)
         cls.wrapped = build.fake_self(cls.dynamic)
+        cls.exec_twins = [Path(p).read_bytes() for p in build.build_static_exec(cc, lld, str(cls.out))]
 
     @classmethod
     def tearDownClass(cls):
@@ -285,6 +306,122 @@ class ImageReader(unittest.TestCase):
                         self.assertEqual(self.lib.classify(self.save(data)), 0)
                         self.assertEqual(self.lib.is_static(), expected)
                         self.assertEqual(self.lib.logs(), 0)
+
+    def test_only_plain_static_exec_is_removed_from_the_dynamic_module_list(self):
+        # Sony-typed no-dynlib executables have always supported runtime 594
+        # (fork_orbis uses it), so their handle-0 descriptor must stay listed.
+        for typ in (2, 0xFE00, 0xFE10):
+            plain = bytearray(self.static)
+            struct.pack_into("<H", plain, 16, typ)
+            for image in (plain, build.fake_self(plain)):
+                with self.subTest(type=typ, wrapped=image is not plain):
+                    self.assertEqual(self.lib.classify(self.save(image)), 0)
+                    self.assertEqual(self.lib.is_static(), 1)
+                    self.assertEqual(self.lib.separate_exec(), int(typ == 2))
+                    self.assertEqual(self.lib.listed_exec(), int(typ != 2))
+        self.assertEqual(self.lib.classify(self.save(self.dynamic)), 0)
+        self.assertEqual(self.lib.separate_exec(), 0)
+        self.assertEqual(self.lib.listed_exec(), 1)
+
+    def test_plain_static_exec_and_native_twin(self):
+        for data, marker in zip(self.exec_twins, (0, -1)):
+            path = self.save(data)
+            self.assertEqual(self.lib.exec_marker(path, 1), marker)
+            self.assertEqual(self.lib.classify(path), 0)
+            self.assertEqual(self.lib.is_static(), 1)
+            self.assertEqual(struct.unpack_from("<H", data, 16)[0], 2)
+            self.assertIn(7, [h[0] for _, _, h in build.phdrs(data)])
+
+    def test_claim_requires_context_and_process_parameter_contents(self):
+        plain = self.exec_twins[0]
+        param = next(ph for _, _, ph in build.phdrs(plain)
+                     if ph[0] == build.PT_SCE_PROCPARAM)
+        for context in (0, 1):
+            self.assertEqual(self.lib.exec_marker(self.save(plain), context),
+                             0 if context else -1)
+        for osabi in (0, 3, 9, 255):
+            data = bytearray(plain)
+            data[7] = osabi
+            self.assertEqual(self.lib.exec_marker(self.save(data), 1), 0)
+        for offset, fmt, value, valid in (
+                (0, "<Q", 0x13, False), (0, "<Q", 0x14, True),
+                (0, "<Q", param[5] + 1, False),
+                (8, "<I", 0, False), (12, "<I", 0, False),
+                (12, "<I", 5, True), (12, "<I", 0xffffffff, True)):
+            data = bytearray(plain)
+            struct.pack_into(fmt, data, param[2] + offset, value)
+            with self.subTest(offset=offset, value=value):
+                path = self.save(data)
+                self.assertEqual(self.lib.exec_marker(path, 0), -1)
+                self.assertEqual(self.lib.exec_marker(path, 1), 0 if valid else -1)
+                self.assertEqual(self.lib.probe(path, 1), 0 if valid else errno.ENOEXEC)
+
+    def test_native_static_and_rtld_collisions_are_not_claimed(self):
+        cc = os.environ.get("CC") or shutil.which("clang")
+        lld = os.environ.get("LLD") or shutil.which("ld.lld")
+        for path, dynamic in zip(build.build_native_collisions(cc, lld, str(self.out)),
+                                 (False, True)):
+            data = Path(path).read_bytes()
+            headers = [ph[0] for _, _, ph in build.phdrs(data)]
+            self.assertIn(build.PT_SCE_PROCPARAM, headers)
+            self.assertEqual(3 in headers, dynamic)
+            self.assertEqual(2 in headers, dynamic)
+            for context in (0, 1):
+                self.assertEqual(self.lib.exec_marker(os.fsencode(path), context), -1)
+
+    def test_tls_is_rejected_by_preflight_for_plain_and_wrapped_images(self):
+        for plain in (self.exec_twins[0], self.dynamic):
+            tls = next(i for i, _, ph in build.phdrs(plain) if ph[0] == 7)
+            for index, field, value in ((tls, "align", 3), (tls, "align", 32768),
+                                         (tls, "memsz", 0), (8 if plain is self.dynamic else 2, "type", 7),
+                                         (tls, "vaddr", 0xffffffffffffffff)):
+                data = bytearray(plain)
+                build.set_ph(data, index, field, value)
+                if field == "memsz":
+                    build.set_ph(data, tls, "filesz", 1)
+                for image in (data, build.fake_self(data)):
+                    with self.subTest(index=index, field=field, wrapped=image is not data):
+                        # Production sce_image_open returns to this same host caller.
+                        self.refused(image, "a second or malformed PT_TLS")
+
+    def test_static_exec_rejects_invalid_marked_images_before_mapping(self):
+        original = self.exec_twins[0]
+        headers = build.phdrs(original)
+        param = next(i for i, _, h in headers if h[0] == build.PT_SCE_PROCPARAM)
+        for field, value, reason in (
+                ("filesz", 0, "duplicate, empty or malformed process parameters"),
+                ("vaddr", 0x600000, "process parameters outside a file-backed LOAD")):
+            data = bytearray(original)
+            build.set_ph(data, param, field, value)
+            self.refused(data, reason)
+        data = bytearray(original)
+        build.set_ph(data, 0, "type", 3)
+        self.refused(data, "static ET_EXEC has an interpreter or dynamic tables")
+        data = bytearray(original)
+        struct.pack_into("<Q", data, 24, 0)
+        self.refused(data, "entry is outside the text segment")
+
+    def test_marker_probe_leaves_native_alignment_to_native_elf(self):
+        data = bytearray(self.exec_twins[1])
+        build.set_ph(data, 0, "vaddr", 0x401000)
+        path = self.save(data)
+        self.assertEqual(self.lib.exec_marker(path, 1), -1)
+        self.refused(data, "a segment not on a 16 KiB page")
+
+    def test_marker_in_oversized_table_is_not_native_fallback(self):
+        data = bytearray(self.exec_twins[1])
+        struct.pack_into("<H", data, 0x38, 65)
+        data[64 + 56 * 64:64 + 56 * 65] = self.exec_twins[0][64 + 56 * 2:64 + 56 * 3]
+        self.assertEqual(self.lib.exec_marker(self.save(data), 1), 0)
+        self.refused(data, "invalid ELF header")
+
+    def test_marker_probe_reads_phdrs_beyond_initial_header_page(self):
+        data = bytearray(self.exec_twins[0])
+        table = bytes(data[64:64 + 56 * len(build.phdrs(data))])
+        struct.pack_into("<Q", data, 32, len(data))
+        data.extend(table)
+        self.assertEqual(self.lib.exec_marker(self.save(data), 1), 0)
+        self.assertEqual(self.lib.classify(self.save(data)), 0)
 
     def test_every_phdr_read_equals_our_elf(self):
         path = self.save(self.wrapped)

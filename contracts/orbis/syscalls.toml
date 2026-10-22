@@ -2414,6 +2414,9 @@ test = "tests/orbis/run.py#Orbis mname ranges and native 588 isolation"
 # as libkernel 11.00 uses them, READ from its disassembly (docs/research/s04-dynlib.md). 596 and
 # 599 have no export that reaches them; until the orbdata lock moved to f35563c their facts were
 # readings (read:libkernel.sprx@11.00#<addr>), now they are the stubs ATL-88 measured.
+# Static exec (op-mol.28): empty module enumeration, procparam from separate
+# executable metadata, and 594 ENOEXEC are compatibility policies, not new
+# Sony measurements. See docs/research/t2-static-exec.md#implementation.
 
 [[syscall]]
 nr = 591

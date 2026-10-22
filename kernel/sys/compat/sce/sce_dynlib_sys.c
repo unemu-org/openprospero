@@ -293,6 +293,13 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
 		goto out;
+	/* No dynamic runtime in a static process. Refuse before the rollback
+	 * boundary: its empty module list is not an exec rollback request. */
+	if (sp->aspace->static_exec != NULL) {
+		sx_xunlock(&sp->aspace->lock);
+		error = ENOEXEC;
+		goto out;
+	}
 	obj = sce_find_path(sp, path);
 	if (obj != NULL && !obj->relocated) {
 		error = ENOEXEC;	/* left unrelocated by a failed 599 */
@@ -564,7 +571,9 @@ sys_dynlib_get_proc_param(struct thread *td,
 	int error;
 
 	sx_slock(&sp->aspace->lock);
-	obj = sce_dynlib_find_handle(sp, SCE_DYNLIB_HANDLE_EXEC);
+	obj = sp->aspace->static_exec;
+	if (obj == NULL)
+		obj = sce_dynlib_find_handle(sp, SCE_DYNLIB_HANDLE_EXEC);
 	if (obj != NULL) {
 		param = obj->procparam;
 		size = obj->procparam_size;

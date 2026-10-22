@@ -1,0 +1,67 @@
+"""Run the real module event handler with registration side effects observed."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+SCE = Path(__file__).resolve().parents[2] / "kernel/sys/compat/sce"
+
+
+class Preload(unittest.TestCase):
+    def test_late_load_fails_before_any_registration(self):
+        source = (SCE / "imgact_sce.c").read_text()
+        handler = source[source.index("static int\nsce_modevent("):
+                         source.index("static moduledata_t sce_mod")]
+        harness = r'''
+#include <stdbool.h>
+#include <stdio.h>
+#include <errno.h>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#define MOD_LOAD 1
+#define MOD_QUIESCE 2
+#define MOD_UNLOAD 3
+typedef void *module_t;
+static int events;
+#define LINKER_FILE_MODULES 2
+static struct { int flags; } file;
+#define module_file(mod) ((void)(mod), &file)
+static bool sce_inuse(void) { return false; }
+#define sce_fork_load() (++events, 0)
+#define sce_fork_unload() (++events)
+#define exec_register(p) (++events, 0)
+#define exec_unregister(p) (++events, 0)
+#define sce_dmem_load() (++events, 0)
+#define sce_dmem_unload() (++events)
+#define sce_dipsw_load() (++events, 0)
+#define sce_dipsw_unload() (++events)
+#define sce_metadbg_load() (++events, 0)
+#define sce_metadbg_unload() (++events)
+#define sce_event_unload() (++events, 0)
+@HANDLER@
+int main(void) {
+ /* Not enrolled for preload, including loads before cold is cleared. */
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 1;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 0) return 2;
+ file.flags = LINKER_FILE_MODULES;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 5) return 3;
+ events = 0;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 6) return 4;
+ /* preload_finish clears this flag before userspace can kldload/reload. */
+ file.flags = 0; events = 0;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 5;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 0) return 6;
+ return 0;
+}
+'''.replace("@HANDLER@", handler)
+        with tempfile.TemporaryDirectory(prefix="sce-preload-") as temp:
+            c = Path(temp, "preload.c")
+            c.write_text(harness)
+            exe = Path(temp, "preload")
+            subprocess.run([os.environ.get("CC") or shutil.which("clang"),
+                            "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)], check=True)
+            result = subprocess.run([str(exe)], text=True, capture_output=True, check=True)
+            self.assertEqual(result.stdout.count("late loading refused"), 2)

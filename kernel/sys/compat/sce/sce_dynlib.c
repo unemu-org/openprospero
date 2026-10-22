@@ -172,6 +172,7 @@ sce_aspace_release(struct sce_aspace *sa)
 		return;
 	sce_dmem_destroy(sa);
 	/* No VM unmapping here: the vmspace has its own lifetime. */
+	free(sa->static_exec, M_SCE_DYNLIB);
 	while ((obj = TAILQ_FIRST(&sa->objs)) != NULL) {
 		TAILQ_REMOVE(&sa->objs, obj, link);
 		free(obj->dynlib, M_SCE_DYNLIB);
@@ -604,7 +605,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	size_t ndyn = 0;
 	const char *why = NULL;
 	int error, i, j, rv, nobjs;
-	bool exec_type, have_tls;
+	bool have_tls;
 	bool is_exec = role == SCE_ROLE_EXEC;
 
 	image = malloc(sizeof(*image), M_TEMP, M_WAITOK);
@@ -614,10 +615,15 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	ehdr = image->ehdr;
 	phdr = image->phdr;
 	text = sce_image_text(image);
-	exec_type = ehdr.e_type == ET_SCE_EXEC ||
-	    ehdr.e_type == ET_SCE_EXEC_ASLR;
-	if (is_exec ? !exec_type : ehdr.e_type != ET_SCE_DYNAMIC) {
+	if (is_exec ? !sce_image_exec(image) : ehdr.e_type != ET_SCE_DYNAMIC) {
 		why = is_exec ? "not a Sony executable" : "not a Sony module";
+		error = ENOEXEC;
+		goto out;
+	}
+	/* Static startup has no runtime loader. Do not turn a later 594 into
+	 * an implicit dynamic exec or destroy its separate mapping on rollback. */
+	if (sp->aspace->static_exec != NULL) {
+		why = "static executable has no dynamic loader";
 		error = ENOEXEC;
 		goto out;
 	}
@@ -712,7 +718,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 
 	/* Reserve the span: the executable at a fixed base, modules anywhere. */
 	if (is_exec) {
-		obj->base = lo == 0 ? SCE_EXEC_BASE : 0;
+		obj->base = ehdr.e_type != ET_EXEC && lo == 0 ? SCE_EXEC_BASE : 0;
 		addr = obj->base + lo;
 		rv = vm_map_fixed(map, NULL, 0, addr, hi - lo,
 		    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, MAP_CHECK_EXCL);
@@ -790,22 +796,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			    obj->dynlib_size, UIO_SYSSPACE);
 			break;
 		case PT_TLS:
-			/*
-			 * One block, its init image inside the mapped span,
-			 * an alignment that is a power of 2 (roundup2 below
-			 * and libkernel's round_up need one) and sizes that
-			 * fit 608's u32 fields.
-			 */
-			if (have_tls || phdr[i].p_filesz > phdr[i].p_memsz ||
-			    phdr[i].p_memsz > SCE_DYNLIB_MAX_TLS ||
-			    phdr[i].p_align > SCE_DYNLIB_MAX_TLS_ALIGN ||
-			    !powerof2(MAX(phdr[i].p_align, 1)) ||
-			    !sce_in_span(lo, hi, phdr[i].p_vaddr,
-			    phdr[i].p_filesz)) {
-				why = "a second or malformed PT_TLS";
-				error = ENOEXEC;
-				goto out_unmap;
-			}
+			/* Validated by sce_image_open, before exec replaces VM. */
 			have_tls = true;
 			obj->tls_init = obj->base + phdr[i].p_vaddr;
 			obj->tls_init_size = phdr[i].p_filesz;
@@ -960,7 +951,13 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	}
 	/* Relocated by the call that loaded it (sce_dynlib_relocate_pending). */
 	obj->pending = !obj->relocated;
-	TAILQ_INSERT_TAIL(&sp->aspace->objs, obj, link);
+	/* Only plain static ET_EXEC uses the separate, runtime-loader-free
+	 * descriptor. Existing Sony-typed static executables retain handle 0
+	 * in the module list and may load PRXs through 594. */
+	if (is_exec && ehdr.e_type == ET_EXEC && obj->dynlib == NULL)
+		sp->aspace->static_exec = obj;
+	else
+		TAILQ_INSERT_TAIL(&sp->aspace->objs, obj, link);
 	sce_dbg_mapped(td->td_proc, obj);
 	*objp = obj;
 	obj = NULL;
@@ -1311,6 +1308,11 @@ sce_dynlib_unload_after(struct thread *td, struct sce_proc *sp,
 	struct sce_obj *obj;
 
 	sx_assert(&sp->aspace->lock, SA_XLOCKED);
+	if (last == NULL && (obj = sp->aspace->static_exec) != NULL) {
+		sp->aspace->static_exec = NULL;
+		(void)vm_map_remove(map, obj->map_start, obj->map_end);
+		free(obj, M_SCE_DYNLIB);
+	}
 	while ((obj = TAILQ_LAST(&sp->aspace->objs, sce_obj_list)) != NULL &&
 	    obj != last) {
 		TAILQ_REMOVE(&sp->aspace->objs, obj, link);

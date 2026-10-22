@@ -8,6 +8,7 @@
 #include <string.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/queue.h>
 #include <sys/types.h>
 #define OFF_MAX INT64_MAX
 #define M_TEMP 0
@@ -29,8 +30,11 @@
 #define EV_CURRENT 1
 #define EM_X86_64 62
 #define PF_X 1
+#define PF_R 4
+#define ET_EXEC 2
 #define IS_ELF(e) (memcmp((e).e_ident,"\177ELF",4)==0)
 #define CTASSERT(e) _Static_assert(e, #e)
+#define powerof2(x) ((((x)-1)&(x))==0)
 #define roundup2(x,y) (((x)+((y)-1))&~((y)-1))
 #define howmany(x,y) (((x)+((y)-1))/(y))
 #define MIN(a,b) ((a)<(b)?(a):(b))

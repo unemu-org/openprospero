@@ -193,6 +193,15 @@ userspace.
   - **Not measured yet.** Sony's exact error selectivity, and whether modules are deduplicated by identity across paths (a T6 bead).
   - Research: `docs/research/t2-shellcore-deps.md`.
 
+- **2026-10-22, static Sony executables (op-mol.28).**
+  - **Which images.** `/mini-syscore.elf` and `/SceSysAvControl.elf` are plain static ET_EXEC images with a PT_SCE_PROCPARAM segment (MEASURED on the decrypted dump).
+  - **When we claim them.** The Orbis activator claims a plain ET_EXEC only inside the `sony` jail, and only when its process parameters pass structural checks: size, Sony magic and version. PT_SCE_PROCPARAM alone is not enough. Everywhere else the native ELF activator gets first refusal, so a native binary with a stray header still runs natively.
+  - **Unchanged.** SCE executable types still get EPERM in prison0.
+  - **Load order.** `orbis.ko` must be preloaded at boot. A late `kldload` fails before any activator is registered.
+  - **Checks.** Process-parameter and TLS checks run before the caller's VM is replaced.
+  - **Start path.** Static images use the shared Sony mapping and start path, enter their own entry with AT_BASE=0 and set up their own TLS. Process parameters stay available through 598, and the dynlib list is empty.
+  - Research: `docs/research/t2-static-exec.md`.
+
 ## Process start (op-s98.1)
 
 A dynamic Orbis exec maps the executable and the profile-selected `libkernel` from

@@ -424,6 +424,30 @@ class ConsoleWrites(unittest.TestCase):
 
 
 class Results(unittest.TestCase):
+    def test_static_exec_checks_require_native_collisions_and_tls_caller_survival(self):
+        complete = ("static-orbis: Orbis sysvec, raw 610, procparam, empty dynlib, stack and TLS PASS\n"
+                    "static-orbis-rc=0\n")
+        complete += "static-native: FreeBSD sysvec, stack and TLS PASS\n" * 3
+        complete += "static-native-jail-rc=0\nstatic-native-rc=0\nstatic-marked-native-rc=0\n"
+        for kind in ("static", "dynamic"):
+            for context in ("host", "sony", "other"):
+                complete += ("native-collision: FreeBSD sysvec PASS\n"
+                             f"collision-{kind}-{context}-rc=0\n")
+        complete += "self-refused=32 ENOEXEC, own vmmap unchanged, no Sony data, in-use unchanged\n"
+        complete += "static-alignment-rc=0\nstatic-size-rc=0\nstatic-duplicate-rc=0\n"
+        cases = [complete, complete.replace("raw 610", "wrong ABI"),
+                 complete.replace("static-native-rc=0", "static-native-rc=1"),
+                 complete.replace("32 ENOEXEC", "wrong refusal"),
+                 complete.replace("static-marked-native-rc=0", "static-marked-native-rc=1"),
+                 complete.replace("collision-dynamic-host-rc=0", "collision-dynamic-host-rc=1")]
+        for i, output in enumerate(cases):
+            runner = run.Run(None, selected={"static-exec"})
+            with patch.object(runner, "sh", return_value=output), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                run.guest_checks(runner, {})
+            self.assertEqual(len(runner.results), 7)
+            self.assertEqual(all(ok for _, ok, _ in runner.results), i == 0)
+
     def test_dynlib_guest_checks_pass_with_successful_outputs_from_each_command(self):
         path = Path(run.HERE, "dynlib/main.c")
         names = sorted(run.contracts.check_names(str(path), path.read_text()))
@@ -495,6 +519,22 @@ class Results(unittest.TestCase):
         shadow = next(result for result in runner.results
                       if result[0] == "M2 DT_NEEDED: common shadows a different priv copy")
         self.assertEqual(shadow[2], dyn_out)
+
+    def test_missing_module_diagnostic_counts_emissions_without_syslog_mirrors(self):
+        raw = "sce: pid 2494: dynlib missing-module: unresolved needs op-absent.prx\n"
+        mirror = "Oct 22 17:45:58 openprospero kernel: " + raw
+        name = "T2 missing module diagnostic is delivered once despite repeated 599"
+        for log, expected in ((raw, True), (raw + mirror, True),
+                              (raw * 2, False), (raw * 2 + mirror, False),
+                              (mirror, False), ("", False)):
+            with self.subTest(log=log):
+                runner = run.Run(None, selected={"dynlib"})
+                with patch.object(runner, "sh", side_effect=lambda cmd, *args, **kwargs:
+                                  log if "./needed_test" in cmd else ""), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    run.guest_checks(runner, {})
+                self.assertEqual([ok for label, ok, _ in runner.results if label == name],
+                                 [expected])
 
     def test_namedobj_expected_markers_match_guest_checks(self):
         source = Path(run.HERE, "images/namedobj.c").read_text()

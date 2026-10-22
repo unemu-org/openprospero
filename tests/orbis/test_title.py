@@ -151,7 +151,12 @@ class Step(unittest.TestCase):
         absent = run.make_plan(dict(manifest, title={"staged": False, "reason": "x"}))
         self.assertEqual([c[3] for c in staged.commands].count("title"),
                          len(title_guest.EXPERIMENTS))
-        self.assertEqual(staged.commands[-1][3], "title")
+        # Title is the final Sony client; terminal module checks then unload
+        # orbis and verify that late loading cannot bypass activator order.
+        groups = [c[3] for c in staged.commands]
+        last_title = max(i for i, group in enumerate(groups) if group == "title")
+        self.assertTrue(groups[last_title + 1:])
+        self.assertEqual(set(groups[last_title + 1:]), {"modules"})
         self.assertNotIn("title", [c[3] for c in absent.commands])
         self.assertNotEqual(staged.digest, absent.digest)
         for plan in (staged, absent):

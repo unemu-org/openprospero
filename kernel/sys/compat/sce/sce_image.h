@@ -34,6 +34,10 @@ struct sce_image {
 };
 
 int	sce_image_open(struct thread *, struct vnode *, struct sce_image *);
+/* ET_EXEC: valid procparam in the Sony jail only; otherwise native ELF. */
+int	sce_image_probe_exec(struct thread *, struct vnode *, const Elf64_Ehdr *,
+    bool);
+bool	sce_image_exec(const struct sce_image *);
 const Elf64_Phdr *sce_image_text(const struct sce_image *);
 int	sce_image_read(struct thread *, const struct sce_image *, uint64_t,
     void *, size_t, enum uio_seg);

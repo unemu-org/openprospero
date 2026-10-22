@@ -270,6 +270,7 @@ struct sce_aspace {
 	u_int		fork_copies;	/* copying forks; lock protects gate */
 	u_int		refs;		/* refcount(9), owning sce_procs + holds */
 	TAILQ_HEAD(sce_obj_list, sce_obj) objs;
+	struct sce_obj *static_exec;	/* mapping/params only; not a dynlib handle */
 	int		next_handle;
 	int		startup_error;	/* persistent 599 failure: no retry */
 	bool		startup_done;

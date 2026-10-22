@@ -163,6 +163,82 @@ def build_image(cc, lld, name, sources, out, defines=()):
 ELFOSABI_FREEBSD = 9
 
 
+def build_static_exec(cc, lld, out):
+    """Own Sony/native ET_EXEC fixtures with static TLS and matched layouts."""
+    paths = []
+    for name, defines in (("static_orbis", []), ("static_native", ["-DNATIVE"]),
+                          ("static_native_marked", ["-DNATIVE"])):
+        objs = []
+        for source in ("static_exec.S", "static_exec.c"):
+            obj = os.path.join(out, f"{name}.{source}.o")
+            run([cc, *IMAGE_CFLAGS, "-ftls-model=local-exec", *defines,
+                 "-c", os.path.join(IMAGES, source), "-o", obj])
+            objs.append(obj)
+        exe = os.path.join(out, name)
+        run([lld, "-static", "-nostdlib", "--no-dynamic-linker", "--build-id=none",
+             "-z", "max-page-size=0x4000", "-T", os.path.join(IMAGES, "static_exec.ld"),
+             *objs, "-o", exe])
+        with open(exe, "rb") as f:
+            data = bytearray(f.read())
+        if data[7] != 9 or struct.unpack_from("<H", data, 16)[0] != 2:
+            sys.exit(f"build.py: {exe}: expected FreeBSD ET_EXEC")
+        headers = phdrs(data)
+        marker = [off for _, off, h in headers if h[0] == PT_SCE_PROCPARAM]
+        if len(marker) != 1 or any(h[0] in (2, 3, 0x61000000) for _, _, h in headers):
+            sys.exit(f"build.py: {exe}: invalid static fixture PHDRs")
+        if name == "static_native":
+            struct.pack_into("<I", data, marker[0], 0)  # PT_NULL: native twin
+            with open(exe, "wb") as f:
+                f.write(data)
+        os.chmod(exe, 0o755)
+        paths.append(exe)
+    return paths
+
+
+def build_native_collisions(cc, lld, out):
+    """Link native static and rtld ET_EXECs with fake process-parameter PHDRs."""
+    objs = []
+    for source in ("native_crt.S", "native_collision.c"):
+        obj = os.path.join(out, f"collision.{source}.o")
+        run([cc, *IMAGE_CFLAGS, "-c", os.path.join(IMAGES, source), "-o", obj])
+        objs.append(obj)
+    paths = []
+    for dynamic in (False, True):
+        name = "collision_dynamic" if dynamic else "collision_static"
+        script = os.path.join(out, name + ".ld")
+        text = run([cc, "-E", "-P", "-x", "c", *(["-DDYNAMIC"] if dynamic else []),
+                    os.path.join(IMAGES, "native_collision.ld")])
+        with open(script, "w") as f:
+            f.write(text)
+        exe = os.path.join(out, name)
+        flags = (["--export-dynamic", "--dynamic-linker", "/libexec/ld-elf.so.1"]
+                 if dynamic else ["-static", "--no-dynamic-linker"])
+        run([lld, "-nostdlib", "--build-id=none", "-z", "max-page-size=0x1000",
+             *flags, "-T", script, *objs, "-o", exe])
+        os.chmod(exe, 0o755)
+        paths.append(exe)
+    return paths
+
+
+def build_static_tls_bad(original, out):
+    """Mutate only our TLS PHDR; procparam evidence remains valid."""
+    with open(original, "rb") as f:
+        plain = f.read()
+    tls = next(i for i, _, ph in phdrs(plain) if ph[0] == 7)
+    paths = []
+    for name, field, value in (("tlsalign", "align", 3),
+                               ("tlssize", "memsz", 0),
+                               ("tls2", "type", 7)):
+        data = bytearray(plain)
+        set_ph(data, 0 if name == "tls2" else tls, field, value)
+        path = os.path.join(out, "static_bad_" + name)
+        with open(path, "wb") as f:
+            f.write(data)
+        os.chmod(path, 0o755)
+        paths.append(path)
+    return paths
+
+
 def build_native(cc, lld, name, sources, out):
     """A FreeBSD executable in the images' freestanding style (op-5xv.4): the same clang flags
     and lld, no libc, lld's default static layout, entry _start (images/native_crt.S). Nothing
@@ -665,7 +741,8 @@ def phdrs(data):
 
 def set_ph(data, i, field, value):
     """Patch one program header field (by name) in place."""
-    fields = {"type": (0, "<I"), "offset": (8, "<Q"), "vaddr": (16, "<Q"), "memsz": (40, "<Q"), "align": (48, "<Q")}
+    fields = {"type": (0, "<I"), "offset": (8, "<Q"), "vaddr": (16, "<Q"),
+              "filesz": (32, "<Q"), "memsz": (40, "<Q"), "align": (48, "<Q")}
     at, fmt = fields[field]
     struct.pack_into(fmt, data, phdrs(data)[i][1] + at, value)
 
@@ -845,6 +922,11 @@ def main():
                                                      os.path.join(IMAGES, "exec_errno_native.c")],
                        objdir)
     os.replace(exe, os.path.join(dest, "exec_errno_native"))
+    static_execs = build_static_exec(cc, lld, objdir)
+    fixtures = (static_execs + build_static_tls_bad(static_execs[0], objdir)
+                + build_native_collisions(cc, lld, objdir))
+    for exe in fixtures:
+        os.replace(exe, os.path.join(dest, os.path.basename(exe)))
     shutil.copy2(os.path.join(HERE, "parallel.sh"), os.path.join(dest, "parallel.sh"))
     shutil.copy2(os.path.join(HERE, "metadbg_guest.sh"), os.path.join(dest, "metadbg_guest.sh"))
 

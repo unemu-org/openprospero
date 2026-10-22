@@ -3,10 +3,10 @@
  *
  * imgact_sce: the image activator for Sony executables (chapter 04).
  *
- * Recognises an ELF64 x86-64 image with e_type ET_SCE_EXEC or
- * ET_SCE_EXEC_ASLR and a PT_SCE_PROCPARAM header, replaces the address
- * space, and loads the image through the in-kernel dynamic linker
- * (sce_dynlib.c), which enters the image's sce_aspace object table (handle 0).
+ * Recognises ELF64 x86-64 SCE executable types and marked static ET_EXEC.
+ * Valid process parameters in the Sony jail select the latter class.
+ * Both use the shared Sony mapper/start path. Static exec retains mapping
+ * metadata separately from the empty dynamic module table.
  * imgact_elf cannot be used because it rejects any e_type other than
  * ET_EXEC and ET_DYN before it consults brands (S17).
  *
@@ -22,6 +22,7 @@
 #include <sys/imgact_elf.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
+#include <sys/linker.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
@@ -181,7 +182,6 @@ static int
 imgact_sce(struct image_params *imgp)
 {
 	const Elf64_Ehdr *hdr;
-	const Elf64_Phdr *phdr;
 	Elf64_Ehdr ehdr;
 	struct sce_image *image;
 	uint32_t magic;
@@ -192,18 +192,30 @@ imgact_sce(struct image_params *imgp)
 	vm_offset_t entry;
 	struct thread *td = curthread;
 	Elf64_Auxargs *aa;
-	bool procparam;
-	int error, i;
+	bool sony_jail;
+	int error;
 
 	hdr = (const Elf64_Ehdr *)imgp->image_header;
 	memcpy(&magic, imgp->image_header, sizeof(magic));
-	/* Do not claim or inspect native ELF images. */
+	/* Native ELF gets first refusal only after the Sony marker probe. */
 	if (magic != SCE_SELF_MAGIC && (!IS_ELF(*hdr) ||
 	    hdr->e_ident[EI_CLASS] != ELFCLASS64 ||
 	    hdr->e_ident[EI_DATA] != ELFDATA2LSB ||
 	    hdr->e_machine != EM_X86_64 ||
-	    (hdr->e_type != ET_SCE_EXEC && hdr->e_type != ET_SCE_EXEC_ASLR)))
+	    (hdr->e_type != ET_EXEC && hdr->e_type != ET_SCE_EXEC &&
+	    hdr->e_type != ET_SCE_EXEC_ASLR)))
 		return (-1);
+	if (magic != SCE_SELF_MAGIC && hdr->e_type == ET_EXEC) {
+		/* The jail name is administrator-selected, never image metadata.
+		 * pr_mtx protects it against a concurrent jail rename. */
+		prison_lock(td->td_ucred->cr_prison);
+		sony_jail = jailed(td->td_ucred) &&
+		    strcmp(td->td_ucred->cr_prison->pr_name, "sony") == 0;
+		prison_unlock(td->td_ucred->cr_prison);
+		error = sce_image_probe_exec(td, imgp->vp, hdr, sony_jail);
+		if (error != 0)
+			return (error);
+	}
 	/* kern_exec owns this reference, including all error-path releases. */
 	KASSERT(imgp->textset, ("sce exec without a text reference"));
 	image = malloc(sizeof(*image), M_TEMP, M_WAITOK);
@@ -214,15 +226,10 @@ imgact_sce(struct image_params *imgp)
 		return (error);
 	}
 	ehdr = image->ehdr;
-	phdr = image->phdr;
-	procparam = false;
-	for (i = 0; i < ehdr.e_phnum; i++)
-		if (phdr[i].p_type == PT_SCE_PROCPARAM)
-			procparam = true;
+	error = sce_image_exec(image) ? 0 : ENOEXEC;
 	free(image, M_TEMP);
-	if (!procparam || (ehdr.e_type != ET_SCE_EXEC &&
-	    ehdr.e_type != ET_SCE_EXEC_ASLR))
-		return (ENOEXEC);
+	if (error != 0)
+		return (error);
 	hdr = &ehdr;
 
 	/* A Sony image from here on: errors are errno values, not -1. */
@@ -423,12 +430,20 @@ sce_inuse(void)
  * free of knotes (sce_event.c).
  */
 static int
-sce_modevent(module_t mod __unused, int type, void *data __unused)
+sce_modevent(module_t mod, int type, void *data __unused)
 {
+	static bool loaded;
 	int error;
 
 	switch (type) {
 	case MOD_LOAD:
+		/* exec_register appends. After boot, native ELF would consume
+		 * marked ET_EXEC first, bypassing Sony preflight in the jail. */
+		if ((module_file(mod)->flags & LINKER_FILE_MODULES) == 0) {
+			printf("sce: orbis.ko requires boot preload before native ELF; "
+			    "late loading refused\n");
+			return (EOPNOTSUPP);
+		}
 		error = sce_fork_load();
 		if (error != 0)
 			return (error);
@@ -452,11 +467,15 @@ sce_modevent(module_t mod __unused, int type, void *data __unused)
 		if (error != 0) {
 			exec_unregister(&sce_execsw);
 			sce_fork_unload();
-		}
+		} else
+			loaded = true;
 		return (error);
 	case MOD_QUIESCE:
 		return (sce_inuse() ? EBUSY : 0);
 	case MOD_UNLOAD:
+		/* module_register_init calls UNLOAD even after a failed LOAD. */
+		if (!loaded)
+			return (0);
 		if (sce_inuse())
 			return (EBUSY);
 		error = sce_event_unload();
@@ -470,6 +489,7 @@ sce_modevent(module_t mod __unused, int type, void *data __unused)
 			sce_metadbg_unload();
 			sce_dipsw_unload();
 			sce_dmem_unload();
+			loaded = false;
 		}
 		return (error);
 	default:
@@ -482,4 +502,7 @@ static moduledata_t sce_mod = {
 	sce_modevent,
 	NULL
 };
-DECLARE_MODULE(sce, sce_mod, SI_SUB_EXEC, SI_ORDER_ANY);
+/* Preloaded module SYSINITs join the boot ordering. Native ELF registers
+ * at SI_ORDER_ANY; ET_EXEC needs our marker probe before native branding.
+ * A late kldload cannot reorder the append-only exec handler list. */
+DECLARE_MODULE(sce, sce_mod, SI_SUB_EXEC, SI_ORDER_FIRST);

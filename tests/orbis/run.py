@@ -955,6 +955,42 @@ def guest_checks(r, manifest):
         r.image("tests/orbis/images/privileged.c", o)
         r.check("privileged image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("static-exec"):
+        o = r.sh(f"cd /root/orbis; STATIC_EXEC_TEST=present {J} ./static_orbis fixture; echo static-orbis-rc=$?;"
+                 f" STATIC_EXEC_TEST=present {J} ./static_native fixture; echo static-native-jail-rc=$?;"
+                 " STATIC_EXEC_TEST=present ./static_native fixture; echo static-native-rc=$?;"
+                 " STATIC_EXEC_TEST=present ./static_native_marked fixture; echo static-marked-native-rc=$?", kernel=True)
+        status = rc_of(o)
+        r.check("op-mol.28: marked ET_EXEC uses Orbis raw 610, own TLS, procparam and empty dynlib",
+                status.get("static-orbis-rc") == 0 and line_in(o,
+                "static-orbis: Orbis sysvec, raw 610, procparam, empty dynlib, stack and TLS PASS"), o)
+        r.check("op-mol.28: unmarked static FreeBSD twin stays native inside and outside the jail",
+                status.get("static-native-jail-rc") == 0 and status.get("static-native-rc") == 0
+                and o.count("static-native: FreeBSD sysvec, stack and TLS PASS") >= 2, o)
+        r.check("op-mol.28: valid procparam ET_EXEC retains native branding in prison0",
+                status.get("static-marked-native-rc") == 0
+                and o.count("static-native: FreeBSD sysvec, stack and TLS PASS") >= 3, o)
+        collision_commands = []
+        collision_labels = []
+        for kind in ("static", "dynamic"):
+            for context, prefix in (("host", ""), ("sony", J + " "),
+                                    ("other", "jail -c name=native_collision path=/ command=")):
+                label = f"collision-{kind}-{context}-rc"
+                collision_labels.append(label)
+                collision_commands.append(
+                    f"{prefix}/root/orbis/collision_{kind}; echo {label}=$?")
+        o = r.sh("; ".join(collision_commands))
+        r.check("native static and dynamic fake-PHDR collisions retain FreeBSD branding in all contexts",
+                all(rc_of(o).get(label) == 0 for label in collision_labels)
+                and o.count("native-collision: FreeBSD sysvec PASS") == 6, o)
+        for suffix, label in (("tlsalign", "alignment"), ("tlssize", "size"),
+                              ("tls2", "duplicate")):
+            o = r.sh(f"cd /root/orbis; {J} ./exec_errno_native ./static_bad_{suffix};"
+                     f" echo static-{label}-rc=$?", kernel=True)
+            r.check(f"malformed TLS {label} returns ENOEXEC and the caller survives",
+                    rc_of(o).get(f"static-{label}-rc") == 0 and line_in(o,
+                    "self-refused=32 ENOEXEC, own vmmap unchanged, no Sony data, in-use unchanged"), o)
+
     if r.group("jail"):
         # op-gf6.24: the jail denies the Sony process each live path to a privilege and the sight
         # of prison0 processes; the same probes in a native root process in prison0 succeed. The
@@ -1375,8 +1411,10 @@ def guest_checks(r, manifest):
                     "needed: DT_NEEDED testmod2.prx selected and bound module testmod",
                     "needed: unreadable dependency fails EACCES and rolls back")), o)
         r.check("T2 missing module diagnostic is delivered once despite repeated 599",
-                len(re.findall(r"dynlib missing-module: unresolved needs op-absent\.prx",
-                               o)) == 1, o)
+                # Count kernel emissions, not syslogd's timestamped console
+                # mirrors, which may arrive inside the same dmesg slice.
+                len(re.findall(r"^sce: pid [0-9]+: dynlib missing-module: "
+                               r"unresolved needs op-absent\.prx$", o, re.M)) == 1, o)
         o = r.sh(f"cd /root/orbis/dynlib; M2_ENTRY=ok {J} ./dynlib_test.self m2 self;"
                  " echo wrapped-dynlib-rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("M2 dynamic fake SELF runs through libkernel and passes every dynlib check",
@@ -1547,41 +1585,6 @@ def guest_checks(r, manifest):
         v = rc_of(o)
         r.check("kern.sce.dynlib_maps while Sony processes come and go",
                 v.get("sysctl-fails") == 0 and v.get("syscalls-fails") == 0, o)
-    if r.group("modules"):
-        # Unload and reload orbis.ko, which the loader loaded at boot. The block ends with the
-        # module state it started with (orbis, systrace_orbis and sdt loaded), so later steps
-        # keep the DTrace provider. Every result is read from a `name=value` line of its own
-        # (rc_of), never from text that also appears in the typed command. The polls are capped
-        # at 100 x 0.1 s; a cap that expires prints `ps` and fails its check.
-        poll = ("w=0; while {cond}; do w=$((w+1)); if [ $w -ge 100 ]; then ps ax; break; fi;"
-                " sleep 0.1; done; echo {name}=$w;")
-        # Without orbis.ko no activator claims the image, so the shell's own ENOEXEC message is
-        # the same in prison0 as in the jail; the check keeps the prison0 shell.
-        o = r.sh(f"kldunload systrace_orbis; echo dtrace-unload-rc=$?; ({J} ./spin > /dev/null &); "
-                 + poll.format(cond="! pgrep -x spin > /dev/null", name="spin-up-polls") +
-                 " kldunload orbis 2>&1; echo unload-busy-rc=$?; pkill -x spin; "
-                 + poll.format(cond="pgrep -x spin > /dev/null", name="spin-gone-polls") +
-                 " kldunload orbis 2>&1; echo unload-rc=$?; echo orbis-left=$(kldstat | grep -c orbis);"
-                 " ./syscalls; echo noorbis-rc=$?; kldload orbis; echo reload-rc=$?;"
-                 f" {J} ./syscalls > /dev/null; echo reload-syscalls-rc=$?;"
-                 " kldload -n systrace_orbis sdt; echo dtrace-reload-rc=$?")
-        v = rc_of(o)
-        r.check("systrace_orbis unloads, so only a Sony process can hold orbis",
-                v.get("dtrace-unload-rc") == 0, o)
-        r.check("spin is running before the unload (bounded poll)", v.get("spin-up-polls", 100) < 100, o)
-        r.check("kldunload orbis refused while a Sony process runs", v.get("unload-busy-rc") == 1
-                and line_in(o, "kldunload: can't unload file: Device busy"), o)
-        r.check("spin is gone before the second unload (bounded poll)",
-                v.get("spin-gone-polls", 100) < 100, o)
-        r.check("kldunload of the boot-loaded orbis succeeds once no Sony process is left",
-                v.get("unload-rc") == 0 and v.get("orbis-left") == 0, o)
-        r.check("without orbis.ko a Sony image does not run", v.get("noorbis-rc", 0) != 0
-                and line_in(o, "-sh: ./syscalls: Exec format error"), o)
-        r.check("orbis loads again and runs the syscalls image",
-                v.get("reload-rc") == 0 and v.get("reload-syscalls-rc") == 0, o)
-        r.check("systrace_orbis and sdt are loaded again (module state restored)",
-                v.get("dtrace-reload-rc") == 0, o)
-
     if r.group("dynlib"):
         # Last guest step, inside the planned traversal: remove the runner's extra mount
         # before rc.d/jail unmounts the jail root at shutdown.
@@ -1640,8 +1643,42 @@ def guest_checks(r, manifest):
 
 
     if r.group("title"):
-        # op-gf6.31: the T1 demo. Last: it swaps /system for the firmware for its own run.
+        # op-gf6.31: final Sony client, before terminal module unload checks.
         title_guest.check_title(r, manifest.get("title"), rc_of, J)
+
+    if r.group("modules"):
+        # Terminal step: runtime reload is forbidden because exec_register appends.
+        # Run after every Sony client and title check; leave the module unloaded.
+        # Every result is read from a `name=value` line of its own
+        # (rc_of), never from text that also appears in the typed command. The polls are capped
+        # at 100 x 0.1 s; a cap that expires prints `ps` and fails its check.
+        poll = ("w=0; while {cond}; do w=$((w+1)); if [ $w -ge 100 ]; then ps ax; break; fi;"
+                " sleep 0.1; done; echo {name}=$w;")
+        # Without orbis.ko no activator claims the image, so the shell's own ENOEXEC message is
+        # the same in prison0 as in the jail; the check keeps the prison0 shell.
+        o = r.sh(f"kldunload systrace_orbis; echo dtrace-unload-rc=$?; ({J} ./spin > /dev/null &); "
+                 + poll.format(cond="! pgrep -x spin > /dev/null", name="spin-up-polls") +
+                 " kldunload orbis 2>&1; echo unload-busy-rc=$?; pkill -x spin; "
+                 + poll.format(cond="pgrep -x spin > /dev/null", name="spin-gone-polls") +
+                 " kldunload orbis 2>&1; echo unload-rc=$?; echo orbis-left=$(kldstat | grep -c orbis);"
+                 " ./syscalls; echo noorbis-rc=$?; kldload orbis 2>&1; echo reload-rc=$?;"
+                 " echo late-orbis-left=$(kldstat | grep -c orbis)", kernel=True)
+        v = rc_of(o)
+        r.check("systrace_orbis unloads, so only a Sony process can hold orbis",
+                v.get("dtrace-unload-rc") == 0, o)
+        r.check("spin is running before the unload (bounded poll)", v.get("spin-up-polls", 100) < 100, o)
+        r.check("kldunload orbis refused while a Sony process runs", v.get("unload-busy-rc") == 1
+                and line_in(o, "kldunload: can't unload file: Device busy"), o)
+        r.check("spin is gone before the second unload (bounded poll)",
+                v.get("spin-gone-polls", 100) < 100, o)
+        r.check("kldunload of the boot-loaded orbis succeeds once no Sony process is left",
+                v.get("unload-rc") == 0 and v.get("orbis-left") == 0, o)
+        r.check("without orbis.ko a Sony image does not run", v.get("noorbis-rc", 0) != 0
+                and line_in(o, "-sh: ./syscalls: Exec format error"), o)
+        r.check("late orbis load fails closed without registering behind native ELF",
+                v.get("reload-rc", 0) != 0 and v.get("late-orbis-left") == 0
+                and "late loading refused" in o, o)
+
 
 
 

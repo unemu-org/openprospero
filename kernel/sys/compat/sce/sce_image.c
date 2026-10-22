@@ -37,10 +37,96 @@ struct sce_self_entry {
 CTASSERT(sizeof(struct sce_self_header) == 0x20);
 CTASSERT(sizeof(struct sce_self_entry) == 0x20);
 
+/*
+ * READ: libkernel_sys 11.00, sceKernelGetCompiledSdkVersion at 0x1b4d3:
+ * size >= 0x14, ORBI at +8, nonzero version at +0xc; SDK is at +0x10.
+ * Also bound the advertised size by the file-backed PHDR, before use.
+ */
+struct sce_procparam_header {
+	uint64_t size;
+	uint32_t magic, version;
+};
+
+static bool
+sce_procparam_valid(const struct sce_procparam_header *pp, const Elf64_Phdr *ph)
+{
+	return (ph->p_filesz >= 0x14 && ph->p_filesz <= ph->p_memsz &&
+	    pp->size >= 0x14 && pp->size <= ph->p_filesz &&
+	    pp->magic == 0x4942524f && pp->version != 0);
+}
+
 static bool
 sce_range(uint64_t size, uint64_t off, uint64_t len)
 {
 	return (off <= size && len <= size - off);
+}
+
+/*
+ * Do not subject unmarked native ELF to Sony's alignment/format checks.
+ * Scan the complete, file-bounded PHDR table, including tables too large
+ * for our loader: a marked image must fail here rather than run natively.
+ * e_phnum bounds this allocation to less than 4 MiB. No VM changes.
+ */
+int
+sce_image_probe_exec(struct thread *td, struct vnode *vp,
+    const Elf64_Ehdr *eh, bool sony_jail)
+{
+	Elf64_Phdr *ph;
+	struct sce_procparam_header pp;
+	struct vattr va;
+	ssize_t resid;
+	size_t len;
+	int error, i, match;
+
+	/* ET_EXEC is ambiguous outside the explicitly selected Sony jail. */
+	if (!sony_jail || eh->e_phentsize != sizeof(*ph) || eh->e_phnum == 0 ||
+	    eh->e_phoff < sizeof(*eh))
+		return (-1);
+	error = VOP_GETATTR(vp, &va, td->td_ucred);
+	if (error != 0)
+		return (error);
+	len = (size_t)eh->e_phnum * sizeof(*ph);
+	if (va.va_size < 0 || !sce_range(va.va_size, eh->e_phoff, len) ||
+	    eh->e_phoff > OFF_MAX)
+		return (-1);
+	ph = malloc(len, M_TEMP, M_WAITOK);
+	error = vn_rdwr(UIO_READ, vp, ph, len, (off_t)eh->e_phoff,
+	    UIO_SYSSPACE, IO_NODELOCKED, td->td_ucred, NOCRED, &resid, td);
+	match = -1;
+	if (error == 0 && resid == 0) {
+		for (i = 0; i < eh->e_phnum; i++) {
+			if (ph[i].p_type != PT_SCE_PROCPARAM ||
+			    ph[i].p_filesz < 0x14 || ph[i].p_offset > OFF_MAX ||
+			    !sce_range(va.va_size, ph[i].p_offset, ph[i].p_filesz))
+				continue;
+			error = vn_rdwr(UIO_READ, vp, &pp, sizeof(pp),
+			    (off_t)ph[i].p_offset, UIO_SYSSPACE, IO_NODELOCKED,
+			    td->td_ucred, NOCRED, &resid, td);
+			if (error != 0)
+				break;
+			if (resid == 0 && sce_procparam_valid(&pp, &ph[i])) {
+				match = 0;
+				break;
+			}
+		}
+	}
+	free(ph, M_TEMP);
+	return (error != 0 ? error : match);
+}
+
+/* Shared exec-role classification after sce_image_open validates the view. */
+bool
+sce_image_exec(const struct sce_image *im)
+{
+	int i;
+
+	if (im->ehdr.e_type != ET_EXEC && im->ehdr.e_type != ET_SCE_EXEC &&
+	    im->ehdr.e_type != ET_SCE_EXEC_ASLR)
+		return (false);
+	for (i = 0; i < im->ehdr.e_phnum; i++)
+		if (im->phdr[i].p_type == PT_SCE_PROCPARAM)
+			return (true);
+	return (false);
 }
 
 /* vp is locked. A short read is a format error, never zero-filled data. */
@@ -160,10 +246,39 @@ sce_image_structure(const struct sce_image *im)
 {
 	const Elf64_Phdr *ph, *other, *text;
 	uint64_t lo = UINT64_MAX, hi = 0, end;
-	int dynamic = 0, dynlibdata = 0, i, j;
+	int dynamic = 0, dynlibdata = 0, procparam = 0, tls = 0, i, j;
 
 	for (i = 0; i < im->ehdr.e_phnum; i++) {
 		ph = &im->phdr[i];
+		if (ph->p_type == PT_TLS &&
+		    (++tls != 1 || ph->p_filesz > ph->p_memsz ||
+		    ph->p_memsz > SCE_DYNLIB_MAX_TLS ||
+		    ph->p_align > SCE_DYNLIB_MAX_TLS_ALIGN ||
+		    !powerof2(MAX(ph->p_align, 1))))
+			return ("a second or malformed PT_TLS");
+		if (im->ehdr.e_type == ET_EXEC &&
+		    (ph->p_type == PT_INTERP || ph->p_type == PT_DYNAMIC ||
+		    ph->p_type == PT_SCE_DYNLIBDATA))
+			return ("static ET_EXEC has an interpreter or dynamic tables");
+		if (ph->p_type == PT_SCE_PROCPARAM) {
+			if (++procparam != 1 || ph->p_filesz == 0 ||
+			    ph->p_filesz > ph->p_memsz)
+				return ("duplicate, empty or malformed process parameters");
+			for (j = 0; j < im->ehdr.e_phnum; j++) {
+				other = &im->phdr[j];
+				if (other->p_type == PT_LOAD &&
+				    (other->p_flags & PF_R) != 0 &&
+				    ph->p_vaddr >= other->p_vaddr &&
+				    sce_range(other->p_filesz,
+				    ph->p_vaddr - other->p_vaddr, ph->p_filesz) &&
+				    ph->p_offset >= other->p_offset &&
+				    ph->p_offset - other->p_offset ==
+				    ph->p_vaddr - other->p_vaddr)
+					break;
+			}
+			if (j == im->ehdr.e_phnum)
+				return ("process parameters outside a file-backed LOAD");
+		}
 		if (ph->p_type == PT_DYNAMIC) {
 			if (++dynamic != 1 || ph->p_filesz == 0 ||
 			    ph->p_filesz % sizeof(Elf64_Dyn) != 0)
@@ -200,8 +315,14 @@ sce_image_structure(const struct sce_image *im)
 		return ("PT_DYNAMIC or PT_SCE_DYNLIBDATA missing");
 	if (hi <= lo || hi - lo > SCE_IMAGE_MAX_OFFSET)
 		return ("no mapped segment, or a span above 1 GiB");
+	for (i = 0; i < im->ehdr.e_phnum; i++) {
+		ph = &im->phdr[i];
+		if (ph->p_type == PT_TLS && (ph->p_vaddr < lo ||
+		    ph->p_vaddr > hi || ph->p_filesz > hi - ph->p_vaddr))
+			return ("a second or malformed PT_TLS");
+	}
 	text = sce_image_text(im);
-	if ((im->ehdr.e_type == ET_SCE_EXEC ||
+	if ((im->ehdr.e_type == ET_EXEC || im->ehdr.e_type == ET_SCE_EXEC ||
 	    im->ehdr.e_type == ET_SCE_EXEC_ASLR) &&
 	    (text == NULL || im->ehdr.e_entry < text->p_vaddr ||
 	    im->ehdr.e_entry - text->p_vaddr >= text->p_memsz))
@@ -215,6 +336,7 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 {
 	struct sce_self_header sh;
 	struct sce_self_entry *se = NULL;
+	struct sce_procparam_header pp;
 	struct vattr va;
 	Elf64_Ehdr *eh = &im->ehdr;
 	Elf64_Phdr *ph;
@@ -449,13 +571,30 @@ structure:
 	why = sce_image_structure(im);
 	if (why != NULL)
 		goto bad;
+	for (i = 0; i < eh->e_phnum; i++) {
+		ph = &im->phdr[i];
+		if (ph->p_type != PT_SCE_PROCPARAM)
+			continue;
+		why = "invalid process parameter size, magic or version";
+		if (ph->p_filesz < 0x14)
+			goto bad;
+		error = sce_image_read(td, im, ph->p_offset, &pp, sizeof(pp),
+		    UIO_SYSSPACE);
+		if (error != 0) {
+			/* sce_image_read already records format refusals. */
+			why = NULL;
+			goto out;
+		}
+		if (!sce_procparam_valid(&pp, ph))
+			goto bad;
+	}
 	error = 0;
 	goto out;
 bad:
 	error = ENOEXEC;
 out:
 	/* Includes short physical reads and ENOEXEC propagated by VFS. */
-	if (error == ENOEXEC)
+	if (error == ENOEXEC && why != NULL)
 		sce_dynlib_refused(td, kind, why);
 	free(se, M_TEMP);
 	return (error);
