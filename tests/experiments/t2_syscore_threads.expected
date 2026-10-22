@@ -1,0 +1,104 @@
+self pid 198 structsize 1096 pid@0x48 198 comm SceSpZeroConf
+proc 202 orbis-jsc-compiler.
+proc 201 SecureWebProcess.se
+proc 200 SecureUIProcess.sel
+proc 199 SceMusicCoreServer
+proc 198 SceSpZeroConf
+proc 197 SceSocialScreenMgr
+proc 196 SceRemotePlay
+proc 195 SceShellUI
+proc 66 SceCdlgApp
+proc 65 eboot.bin
+proc 64 ScePfs
+proc 63 ScePfs
+proc 62 ScePfs
+proc 61 ScePfs
+proc 60 SceSpkService
+proc 56 SceVencProxy.elf
+proc 55 SceVdecProxy.elf
+proc 54 fs_cleaner.elf
+proc 53 SceVoiceAndAgent
+proc 50 webrtc_daemon.self
+proc 48 SceCloudClientDaemo
+proc 46 SceVideoCoreServer
+proc 45 x
+proc 44 SceGameLiveStreamin
+proc 43 SceAvCapture
+proc 41 SceShellCore
+proc 40 GnmCompositor.elf
+proc 39 orbis_audiod.elf
+proc 38 SceSysCore.elf
+proc 36 SceSysAvControl.elf
+proc 35 usb
+proc 34 SceSwd
+proc 33 SceVnlru
+proc 32 SceSyncer
+proc 31 SceBufdaemon2
+proc 30 SceBufdaemon1
+proc 29 SceBufdaemon0
+proc 28 SceVmdaemon
+proc 27 ScePagedaemonX
+proc 26 ScePagedaemonX
+proc 25 SceBtDriver
+proc 24 SceTrswCtrl
+proc 23 SceTrswReq
+proc 22 SceTrswIntr
+proc 21 SceSbram
+proc 20 SceDaAtcev
+proc 19 SceDaThrd
+proc 18 SceIccThermal
+proc 17 SceMd0
+proc 16 SceIccnvs
+proc 15 SceXptThrd
+proc 9 SceGbeMskCtrl
+proc 8 SceSflash
+proc 7 SceIccNotification
+proc 6 SceHdmiEvent
+proc 5 SceCameraSdma
+proc 4 SceCameraDriverMain
+proc 3 SceHidMain
+proc 2 SceHidAuth
+proc 14 SceYarrow
+proc 13 geom
+proc 12 intr
+proc 11 idle
+proc 1 mini-syscore.elf
+proc 10 SceAudit
+proc 0 kernel
+syscore pid 38
+threads node 17 errno 2
+threads node 24 errno 2
+threads node 16 errno 2
+fd -5 type 1 path /system/sys/SceSysCore.elf
+fd -1 type 1 path /
+fd -2 type 1 path /
+fd 0 type 1 path /dev/console
+fd 1 type 1 path /dev/console
+fd 2 type 1 path /dev/console
+fd 3 type 14 path 
+fd 4 type 1 path /dev/console
+fd 5 type 1 path /dev/sbl_srv
+fd 6 type 1 path /dev/notification2
+fd 7 type 1 path /user/data/sce_logs/log.bin
+fd 8 type 1 path /dev/camera
+fd 9 type 5 path 
+fd 10 type 5 path 
+fd 11 type 1 path /dev/hmd_cmd
+fd 12 type 1 path /dev/hmd_snsr
+fd 13 type 1 path /dev/hmd_3da
+fd 14 type 1 path /dev/hmd_dist
+fd 15 type 5 path 
+fd 16 type 1 path /dev/mbus
+fd 17 type 5 path 
+fd 18 type 14 path 
+fd 19 type 14 path 
+fd 20 type 5 path 
+fd 21 type 1 path /dev/notification4
+fd 22 type 14 path 
+fd 23 type 1 path /dev/hid
+fd 24 type 1 path /dev/metadbg
+fd 25 type 14 path 
+fd 26 type 1 path /dev/hid
+fd 27 type 3 path 
+fd 28 type 3 path 
+fd 29 type 14 path 

@@ -1063,6 +1063,28 @@ def guest_checks(r, manifest):
                 dmem_ok(o, "dipsw.c", "dipsw-rc") and rc_of(o).get("native-dipsw-eperm") == 0
                 and rc_of(o).get("dipsw-devfs-rc") == 0, o)
 
+    if r.group("metadbg"):
+        o = r.sh(f"timeout -k 2 15 {J} sh ./metadbg_guest.sh; echo metadbg-rc=$?;"
+                 " ./metadbg_native; echo metadbg-host-rc=$?;"
+                 f" {J} ./metadbg_native; echo metadbg-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/metadbg;"
+                 " ( trap 'devfs -m /jails/sony/dev rule apply path metadbg unhide' EXIT;"
+                 " devfs -m /jails/sony/dev rule apply path metadbg hide &&"
+                 f" {J} ./metadbg_native hidden; echo metadbg-hidden-rc=$?;"
+                 " ./metadbg_native; echo metadbg-host-still-rc=$? );"
+                 " echo metadbg-visibility-rc=$?;"
+                 f" {J} test -c /dev/metadbg; echo metadbg-restored-rc=$?", 30)
+        r.image("tests/orbis/images/metadbg.c", o)
+        r.image("tests/orbis/images/metadbg_native.c", o)
+        r.check("Orbis metadbg empty queue, signals and isolation",
+                dmem_ok(o, "metadbg.c", "metadbg-rc")
+                and "ok   metadbg read sleeps in metadbg wait channel and is not stopped" in o
+                and "ok   metadbg blocked read interrupted with EINTR and unchanged buffer" in o
+                and "ok   metadbg killed sleeping reader exits and is reaped" in o
+                and line_in(o, "600:0:0") and all(rc_of(o).get(k) == 0 for k in
+                    ("metadbg-host-rc", "metadbg-native-rc", "metadbg-hidden-rc", "metadbg-host-still-rc",
+                     "metadbg-visibility-rc", "metadbg-restored-rc")), o)
+
     if r.group("console"):
         o = r.sh(f"timeout -k 2 15 {J} ./console_native; echo console-rc=$?;"
                  f" timeout -k 2 15 {J} ./console_native read; echo console-read-rc=$?;"

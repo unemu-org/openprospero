@@ -52,6 +52,7 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 |---|---|
 | Jail layout and mount points | `runtime/supervisor/layout.toml` |
 | `cdev` of Sony devices (dmem, dipsw; later gc, VideoOut, …) | `kernel/sys/compat/sce/sce_dmem.c`, `sce_dipsw.c` (records: `contracts/orbis/devices.toml`) |
+| MetaDebugger event device (op-mol.20) | `kernel/sys/compat/sce/sce_metadbg.c` (record: `contracts/orbis/devices.toml`) |
 | Jail devfs rules (step 1b, op-gf6.27) | `config/devfs.orbis.rules` (installed as `/etc/devfs.rules`) |
 | Jail steps 1/1b (op-gf6.24, op-gf6.27): parameters and mounts | `tools/build/jail.conf` (installed as `/etc/jail.conf`) |
 | Jail-local console and deci terminals (op-mol.17) | `tools/build/orbis-console.sh` (installed as `/etc/orbis-console`, run by `jail.conf` hooks) |
@@ -103,6 +104,16 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 
   Research and tests: `docs/research/t2-spawn-console.md`, the console group in
   `tests/orbis/run.py`.
+
+- **2026-10-22, MetaDebugger event device (op-mol.20).**
+  - **What SysCore does with it.** SysCore opens `/dev/metadbg` read-write at start. Its event thread then loops reading a header and an optional payload. If the open fails, the thread executes a deliberate trap.
+  - **Measured on a retail PS4 11.00.** The device is a 0600 root:wheel cdev, and SysCore keeps it open during normal operation (`tests/experiments/t2_syscore_threads.expected`).
+  - **`kernel/sys/compat/sce/sce_metadbg.c`** implements the device. Only Sony processes may open it; others get EPERM. Its mode is 0600, and `config/devfs.orbis.rules` unhides it.
+    - Reads that block sleep interruptibly on an empty queue. Non-blocking reads return EAGAIN. There is no event producer yet and no fabricated data.
+    - FIONBIO and FIOASYNC are accepted. Any other ioctl returns ENOTTY and is logged once.
+    - Write and kqueue return ENODEV, mmap returns EINVAL, and poll reports no events.
+    - More than one opener is allowed, because exclusivity has not been measured.
+  - **Not yet known:** which events retail delivers, and the read and subscription semantics. Research: `docs/research/t2-metadbg.md`.
 
 ## Sources
 

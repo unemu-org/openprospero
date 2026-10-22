@@ -18,6 +18,9 @@ add path 'dmem[0-2]' unhide
 # Sysmodule, VideoOut and others read them on every title start (tests/orbis/images/dipsw.c).
 # Read-only answers, no state; sce_dipsw also checks personality.
 add path dipsw unhide
+# SysCore's measured retail event descriptor, 0600 root:wheel (op-mol.20).
+# Empty interruptible read queue; no events or ioctl commands implemented.
+add path metadbg unhide
 # Separate console and deci terminals: console ctty revocation must not revoke
 # children's deci stdio. Each base cat retains A and B, avoiding last close
 # during setup. Console ctty revocation still resets termios on its next open;

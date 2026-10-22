@@ -116,6 +116,24 @@ isolation = "separate jail-owned console/deci nmdm pairs via devfs symlinks; hos
 # READ spawn contract, assumed transport/input policy: docs/research/t2-spawn-console.md.
 # Native tty ioctl semantics apply; no claim of a measured deci ioctl ABI.
 
+[[device]]
+name = "metadbg"
+paths = ["/dev/metadbg"]
+class = "sony"
+status = "partial"
+# No event producers; retail read/framing/subscription semantics unmeasured.
+# Poll reports no events; write/kqueue ENODEV; mmap EINVAL via device pager.
+# FIONBIO/FIOASYNC acknowledge file-layer flags, not a Sony ioctl ABI.
+# Wake-before-drain is defensive: sce_inuse() rejects unload with Orbis readers.
+# READ consumer: read:SceSysCore.elf@11.00#0x38ce0 and #0x38bc0.
+# MEASURED open holder: tests/experiments/t2_syscore_threads.expected.
+# MEASURED permissions: tests/experiments/t2_dev_list.expected.
+# Policy and limitations: docs/research/t2-metadbg.md, Step 2.
+test = "tests/orbis/run.py#Orbis metadbg empty queue, signals and isolation"
+open_mode = "O_RDONLY, O_WRONLY or O_RDWR; multiple opens allowed (ASSUMED)"
+isolation = "Orbis caller at open, read and ioctl; 0600 root:wheel; no events"
+unknown_ioctl = "ENOTTY"
+
 # The memory pool: no device node, 653 blockpool_open returns the descriptor (a file object of
 # the personality). Its mmap is the pool reserve (sceKernelMemoryPoolReserve 0x19f30: prot 0x33,
 # MAP_SHARED, offset 0). Evidence and policy: docs/research/t1-memory.md.
