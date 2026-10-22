@@ -1,4 +1,15 @@
 #!/usr/bin/env sh
+# Local push guard (not managed by beads): if this clone has an executable
+# $GIT_COMMON_DIR/embargo-check, it sees the pushed refs first and can refuse
+# the push. Stdin is replayed for the beads section below.
+_op_common=$(git rev-parse --git-common-dir 2>/dev/null)
+if [ -n "$_op_common" ] && [ -x "$_op_common/embargo-check" ]; then
+  _op_refs=$(mktemp) || exit 1
+  cat > "$_op_refs"
+  "$_op_common/embargo-check" "$@" < "$_op_refs" || { rm -f "$_op_refs"; exit 1; }
+  exec < "$_op_refs"
+  rm -f "$_op_refs"
+fi
 # --- BEGIN BEADS INTEGRATION v1.3.1 ---
 # This section is managed by beads. Do not remove these markers.
 if command -v bd >/dev/null 2>&1; then
