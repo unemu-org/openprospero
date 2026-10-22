@@ -1,0 +1,36 @@
+Convert the pre-10.x OSIOCAIFADDR_IN6 request in a local copy.
+
+struct oin6_aliasreq lacks the trailing ifra_vhid of struct in6_aliasreq,
+and sys_ioctl() hands the protocol a buffer of IOCPARM_LEN(cmd) bytes.
+Setting ifra_vhid through data therefore stores four bytes past that buffer
+(for this 128-byte request, past sys_ioctl's on-stack smalldata).  Copy the
+old request into a local struct in6_aliasreq and clear ifra_vhid there,
+as the IPv4 path derives vhid from the command without writing data.
+
+--- a/sys/netinet6/in6.c
++++ b/sys/netinet6/in6.c
+@@ -268,16 +268,22 @@
+ 	struct	in6_ifreq *ifr = (struct in6_ifreq *)data;
+ 	struct	in6_ifaddr *ia = NULL;
+ 	struct	in6_aliasreq *ifra = (struct in6_aliasreq *)data;
++	struct	in6_aliasreq oifra;
+ 	struct sockaddr_in6 *sa6;
+ 	int error;
+ 	bool control_locked = false;
+ 
+ 	/*
+-	 * Compat to make pre-10.x ifconfig(8) operable.
++	 * Compat to make pre-10.x ifconfig(8) operable.  The old request is
++	 * shorter than struct in6_aliasreq and data holds only
++	 * IOCPARM_LEN(cmd) bytes, so convert it in a local copy instead of
++	 * writing ifra_vhid past the end of the caller's buffer.
+ 	 */
+ 	if (cmd == OSIOCAIFADDR_IN6) {
+ 		cmd = SIOCAIFADDR_IN6;
+-		ifra->ifra_vhid = 0;
++		memcpy(&oifra, data, sizeof(struct oin6_aliasreq));
++		oifra.ifra_vhid = 0;
++		ifra = &oifra;
+ 	}
+ 
+ 	switch (cmd) {
