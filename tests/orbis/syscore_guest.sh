@@ -28,20 +28,23 @@ sysctl kern.corefile="$W/%N.%P.core" kern.coredump=1 kern.logsigexit=1
 for w in $WORKAROUNDS; do
 	echo "workaround: $w"
 	case $w in
-	console)    # the jail's devfs ruleset hides /dev/console; expose it (and deci_* do not exist)
-		devfs -m $J/dev rule apply path console unhide ;;
 	userdirs)   # writable trees SysCore/ShellCore use (s23 section 3)
 		mkdir -p /user/data /user/home /user/system /system_data/settings /system_data/priv \
 		    /system_tmp /data ;;
 	kernelsys)  # the loader always maps /system/common/lib/libkernel.sprx (SCE_LIBKERNEL_PATH);
 		    # put the system variant there (the image runs in snapshot mode)
-		cp /system/common/lib/libkernel_sys.sprx /system/common/lib/libkernel.sprx ;;
-	ttydev)     # map the jail's console onto a pty-less null (diagnostic only)
-		devfs -m $J/dev rule apply path 'tty*' unhide ;;
+		cp -f /system/common/lib/libkernel_sys.sprx /system/common/lib/libkernel.sprx ;;
 	*)	echo "unknown workaround $w"; exit 2 ;;
 	esac
 done
 ls -la $J/dev | head -40
+JID=$(jls -j sony jid)
+DRAIN_PIDS=$(pgrep -j sony -f -x '/bin/cat -u')
+set -- $DRAIN_PIDS
+if [ "$#" -ne 2 ]; then echo "missing or ambiguous jail terminal drains"; exit 1; fi
+for d in $DRAIN_PIDS; do
+	case "$d" in ''|*[!0-9]*) echo "invalid terminal drain pid"; exit 1 ;; esac
+done
 
 cat > $R/trace.d <<'EOF'
 #pragma D option quiet
@@ -208,8 +211,12 @@ cd $W
 jexec -d $W sony $PROG > $R/out.txt 2>&1 < /dev/null & P=$!
 echo "started pid $P at $(date +%T)"
 
-JID=$(jls -j sony jid)
-jpids() { ps -ax -o jid=,pid= | awk -v j=$JID '$1 == j { print $2 }'; }
+# rc.d/jail retains both base cat drains for the whole jail lifetime.
+jpids() {
+	ps -ax -o jid=,pid= | awk -v j=$JID -v d="$DRAIN_PIDS" '
+	    BEGIN { n=split(d,a); for(i=1;i<=n;i++) drain[a[i]]=1 }
+	    $1 == j && !($2 in drain) { print $2 }'
+}
 snap() {
 	echo "--- snapshot $1 at $(date +%T)"
 	ps -axww -o jid,pid,ppid,pgid,stat,wchan,nlwp,time,comm,args | awk -v j=$JID 'NR == 1 || $1 == j'
@@ -237,13 +244,20 @@ for p in $(jpids); do
 	procstat -t $p 2>&1
 	procstat -v $p 2>&1 | head -150
 done
-pkill -KILL -j sony 2>/dev/null; sleep 1
+# Keep the jail-owned drain until clients' final output has been collected.
+# Signal from inside the jail so a recycled pid cannot select a host process.
+for p in $(jpids); do jexec sony kill -KILL "$p" 2>/dev/null; done
+sleep 1
 wait $P; echo "prog-status=$?"
 echo "left=$(jpids | wc -l | tr -d ' ')"
 
 kill $D; wait $D
 echo "=== stdout ==="
 cat $R/out.txt
+echo "=== terminal ==="
+cat /var/log/orbis-sony-console.log
+echo "=== deci ==="
+cat /var/log/orbis-sony-deci.log
 echo "=== klog ==="
 dmesg
 echo "=== trace ==="

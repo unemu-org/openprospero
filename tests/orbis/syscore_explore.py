@@ -6,7 +6,7 @@ It shows how far the original firmware gets and records what it hits
 (docs/research/s24-syscore-blockers.md). Stdlib only.
 
   tests/orbis/syscore_explore.py image [--kernel]   stage the firmware, build the image
-  tests/orbis/syscore_explore.py run --label r1 [--wait 60] [--workaround console ...]
+  tests/orbis/syscore_explore.py run --label r1 [--wait 60] [--workaround userdirs ...]
                                                     boot it, start SysCore once, collect
 
 image: hard-links the whole decrypted firmware (OP_PS4_FW, default
@@ -19,7 +19,8 @@ format of tools/check.sh and wait while a live owner holds it; a stale lock stop
 run: puts tests/orbis/syscore_guest.sh and its configuration on a small ISO (a second virtio
 disk), boots <out>/image (snapshot mode: the image is never changed), runs the script as root in
 prison0 with its output on the result port, and splits the result into
-<out>/runs/<label>/{setup,final,stdout,klog,trace,cores,files}.txt. The boot does NOT hold the
+<out>/runs/<label>/{setup,final,stdout,terminal,deci,klog,trace,cores,files}.txt.
+terminal.txt and deci.txt contain the separate jail-owned nmdm drain logs. The boot does NOT hold the
 image lock: it reads only <out>/image (never $MAKEOBJDIRPREFIX/image or the obj tree, and the
 check's QEMU test does not match its path), so it cannot corrupt a check. It waits for a free
 lock before it starts, only to avoid two TCG VMs at once; a check started during the run is
@@ -147,7 +148,7 @@ def image(a):
     print(f"image: {a.out}/image (source {head}{' dirty kernel' if dirty else ''})")
 
 
-SECTIONS = ("setup", "final", "stdout", "klog", "trace", "cores", "files")
+SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files")
 
 
 def run(a):

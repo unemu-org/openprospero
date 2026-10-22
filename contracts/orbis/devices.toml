@@ -103,6 +103,19 @@ size = 16
 payload = "sce_dipsw_switches_args"
 fact = "read:libSceDipsw.sprx@11.00#0x75c"
 
+[[device]]
+name = "jail_terminal"
+paths = ["/dev/console", "/dev/deci_stdin", "/dev/deci_stdout", "/dev/deci_stderr"]
+class = "freebsd"
+status = "partial"
+test = "tests/orbis/run.py#Orbis jail terminal opens, drains output and accepts TIOCSCTTY"
+open_mode = "console O_RDWR; deci_stdin O_RDONLY; deci_stdout and deci_stderr O_WRONLY"
+isolation = "separate jail-owned console/deci nmdm pairs via devfs symlinks; host console hidden"
+# Supervisor review of b170067: separate console/deci ctty lifetimes, no Sony driver.
+# A-side modes follow tests/experiments/t2_dev_list.expected (MEASURED).
+# READ spawn contract, assumed transport/input policy: docs/research/t2-spawn-console.md.
+# Native tty ioctl semantics apply; no claim of a measured deci ioctl ABI.
+
 # The memory pool: no device node, 653 blockpool_open returns the descriptor (a file object of
 # the personality). Its mmap is the pool reserve (sceKernelMemoryPoolReserve 0x19f30: prot 0x33,
 # MAP_SHARED, offset 0). Evidence and policy: docs/research/t1-memory.md.

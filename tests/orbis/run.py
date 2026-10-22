@@ -710,16 +710,16 @@ def guest_checks(r, manifest):
         r.check("op-gf6.27: the Sony root is nullfs with a separate devfs; host /dev stays mounted",
                 {("/", "/jails/sony", "nullfs"), ("devfs", "/jails/sony/dev", "devfs"),
                  ("devfs", "/dev", "devfs")} <= mounts, o)
-        o = r.sh(f"{J} sh -c 'for p in /dev/mem /dev/kmem /dev/io /dev/console /dev/vtbd0 /dev/gpt/rootfs"
+        o = r.sh(f"{J} sh -c 'for p in /dev/mem /dev/kmem /dev/io /dev/vtbd0 /dev/gpt/rootfs"
                  " /jails/sony/dev/mem /jails/sony/dev/kmem /jails/sony/dev/io"
                  " /jails/sony/dev/vtbd0 /jails/sony/dev/gpt/rootfs; do"
                  " test ! -e \"$p\" || exit 1; done;"
-                 " for p in null zero random urandom dmem0 dmem1 dmem2 dipsw; do"
+                 " for p in null zero random urandom dmem0 dmem1 dmem2 dipsw console deci_stdin deci_stdout deci_stderr; do"
                  " test -c /dev/$p || exit 1; done'; echo devfs-rc=$?;"
                  " disks=$(sysctl -n kern.disks) && test -n \"$disks\" &&"
                  f" {J} sh -c 'for d; do test ! -e /dev/$d || exit 1; done' sh $disks;"
                  " echo disks-hidden-rc=$?")
-        r.check("op-gf6.27: devfs hides host memory, I/O, console and every VM disk, keeps basic I/O, dmem and dipsw",
+        r.check("op-gf6.27: devfs hides host memory, I/O and every VM disk, keeps jail terminals, basic I/O, dmem and dipsw",
                 rc_of(o).get("devfs-rc") == 0 and rc_of(o).get("disks-hidden-rc") == 0, o)
 
         o = r.sh(DTRACE, 300)
@@ -1052,16 +1052,66 @@ def guest_checks(r, manifest):
 
     if r.group("dipsw"):
         # op-gf6.12: /dev/dipsw in the jail as a title reads it; native processes are refused
-        # (EPERM at open) and the host console stays out of the jail.
+        # (EPERM at open); console is now a jail-local terminal alias.
         o = r.sh(f"{J} ./dipsw; echo dipsw-rc=$?;"
                  " sh -c ': < /dev/dipsw' 2>&1 | grep -q 'Operation not permitted';"
                  " echo native-dipsw-eperm=$?;"
-                 f" {J} sh -c 'test -c /dev/dipsw && test ! -e /dev/console';"
+                 f" {J} sh -c 'test -c /dev/dipsw && test -L /dev/console';"
                  " echo dipsw-devfs-rc=$?")
         r.image("tests/orbis/images/dipsw.c", o)
         r.check("Orbis /dev/dipsw retail reads and native isolation",
                 dmem_ok(o, "dipsw.c", "dipsw-rc") and rc_of(o).get("native-dipsw-eperm") == 0
                 and rc_of(o).get("dipsw-devfs-rc") == 0, o)
+
+    if r.group("console"):
+        o = r.sh(f"timeout -k 2 15 {J} ./console_native; echo console-rc=$?;"
+                 f" timeout -k 2 15 {J} ./console_native read; echo console-read-rc=$?;"
+                 f" timeout -k 2 15 {J} ./console_native survive; echo console-survive-rc=$?;"
+                 " i=0; while [ $i -lt 50 ]; do"
+                 " cat /var/log/orbis-sony-console.log /var/log/orbis-sony-deci.log |"
+                 " tr -d '\\r' > /tmp/orbis-console-log;"
+                 " grep -qx OP-CONSOLE-OUT /tmp/orbis-console-log &&"
+                 " grep -qx OP-CONSOLE-ERR /tmp/orbis-console-log &&"
+                 " grep -qx OP-CONSOLE-TTY /tmp/orbis-console-log &&"
+                 " grep -qx OP-DECI-BEFORE-LEADER-EXIT /tmp/orbis-console-log &&"
+                 " grep -qx OP-DECI-AFTER-LEADER-EXIT /tmp/orbis-console-log &&"
+                 " grep -qx OP-DECI-ERR-AFTER-LEADER-EXIT /tmp/orbis-console-log && break;"
+                 " sleep 0.1; i=$((i+1)); done; echo console-log-polls=$i;"
+                 " cat /tmp/orbis-console-log", 60)
+        r.check("Orbis jail terminal opens, drains output and accepts TIOCSCTTY",
+                rc_of(o).get("console-rc") == 0
+                and rc_of(o).get("console-log-polls", 50) < 50
+                and all(line_in(o, marker) for marker in
+                        ("OP-CONSOLE-OUT", "OP-CONSOLE-ERR", "OP-CONSOLE-TTY"))
+                and line_in(o, "console opens, writes and TIOCSCTTY: ok"), o)
+        r.check("Orbis jail terminal stdin blocks without supplied input (bounded read)",
+                rc_of(o).get("console-read-rc") == 0
+                and line_in(o, "deci read blocked without job-control stop: ok"), o)
+        r.check("Orbis deci stdio remains usable after the console session leader exits",
+                rc_of(o).get("console-survive-rc") == 0
+                and line_in(o, "deci stdio survives console leader exit: ok")
+                and line_in(o, "OP-DECI-BEFORE-LEADER-EXIT")
+                and line_in(o, "OP-DECI-AFTER-LEADER-EXIT")
+                and line_in(o, "OP-DECI-ERR-AFTER-LEADER-EXIT"), o)
+        o = r.sh(f"host=$(stat -L -f %r /dev/console); jailed=$({J} stat -L -f %r /dev/console);"
+                 f" deci=$({J} stat -L -f %r /dev/deci_stdout);"
+                 ' test -n "$host" && test -n "$jailed" && test -n "$deci" &&'
+                 ' test "$host" != "$jailed" && test "$jailed" != "$deci";'
+                 " echo console-distinct-rc=$?;"
+                 " devfs -m /jails/sony/dev rule applyset; echo console-applyset-rc=$?;"
+                 f" {J} sh -c 'test \"$(readlink /dev/console)\" = nmdm-orbis-sony-consoleA &&"
+                 ' test "$(stat -L -f %Lp /dev/console)" = 600 || exit 1;'
+                 " for p in deci_stdin deci_stdout deci_stderr; do"
+                 ' test "$(readlink /dev/$p)" = nmdm-orbis-sony-deciA &&'
+                 ' test "$(stat -L -f %Lp /dev/$p)" = 666 || exit 1; done;'
+                 " test ! -e /dev/nmdm-orbis-sony-consoleB &&"
+                 " test ! -e /dev/nmdm-orbis-sony-deciB'; echo console-links-rc=$?;"
+                 f" {J} rm -f /dev/console; {J} test ! -e /dev/console;"
+                 " echo console-covered-host-hidden-rc=$?;"
+                 " ln -s nmdm-orbis-sony-consoleA /jails/sony/dev/console; echo console-restore-rc=$?")
+        r.check("Orbis jail console is distinct from host console, whose covered node stays hidden",
+                all(rc_of(o).get(k) == 0 for k in ("console-distinct-rc", "console-applyset-rc", "console-links-rc",
+                    "console-covered-host-hidden-rc", "console-restore-rc")), o)
 
     if r.group("mempool"):
         # op-gf6.8: 653-655 memory pool, GPU bits of 74 and 379 mtypeprotect, inside the jail.
@@ -1428,6 +1478,56 @@ def guest_checks(r, manifest):
         o = r.sh("umount /jails/sony/tmp/nx; echo noexec-unmount-rc=$?")
         r.check("dynlib hardening: jail noexec fixture unmounted",
                 rc_of(o).get("noexec-unmount-rc") == 0, o)
+
+    if r.group("console"):
+        # Fixture clients and temporary jail submounts are finished. Exercise
+        # rc.d ownership, then leave the restored jail for the final title run.
+        o = r.sh("jls -j sony jid; echo console-before-restart-rc=$?;"
+                 " service jail restart sony; echo console-restart-rc=$?;"
+                 f" {J} test -c /dev/console; echo console-restarted-node-rc=$?;"
+                 " test \"$(ls -1 /dev | grep -Ec '^nmdm-orbis-sony-(console|deci)[AB]$')\" -eq 4;"
+                 " echo console-before-stop-pairs-rc=$?;"
+                 " mount -p > /tmp/orbis-console-mounts &&"
+                 " awk '$2 == \"/jails/sony\" || $2 == \"/jails/sony/dev\" { n++ }"
+                 " END { exit n != 2 }' /tmp/orbis-console-mounts; echo console-before-stop-mounts-rc=$?;"
+                 " rm -f /tmp/orbis-console-shutdown-ready;"
+                 " jexec sony /bin/sh -c '"
+                 'exec > /dev/deci_stdout; trap "echo OP-CONSOLE-LAST-OUTPUT; exit 0" TERM; '
+                 ': > /tmp/orbis-console-shutdown-ready; while :; do sleep 1; done'
+                 "' > /tmp/orbis-console-shutdown-writer.log 2>&1 < /dev/null & writer=$!;"
+                 " i=0; while [ ! -f /tmp/orbis-console-shutdown-ready ] && [ $i -lt 50 ]; do"
+                 " sleep 0.1; i=$((i+1)); done; echo console-shutdown-ready-polls=$i;"
+                 " service jail stop sony; echo console-stop-rc=$?;"
+                 " i=0; while ls -1 /dev | grep -Eq '^nmdm-orbis-sony-(console|deci)[AB]$'; do"
+                 " test $i -lt 100 || break; sleep 0.1; i=$((i+1)); done;"
+                 " echo console-release-polls=$i;"
+                 " test $i -lt 100 && ! jls -d -j sony jid > /dev/null 2>&1;"
+                 " echo console-release-rc=$?;"
+                 " mount -p > /tmp/orbis-console-mounts &&"
+                 " awk '$2 == \"/jails/sony\" || $2 == \"/jails/sony/dev\" { n++ }"
+                 " END { exit n != 0 }' /tmp/orbis-console-mounts; echo console-unmount-rc=$?;"
+                 " grep -qx OP-CONSOLE-LAST-OUTPUT /var/log/orbis-sony-deci.log;"
+                 " echo console-shutdown-output-rc=$?;"
+                 " if ! jls -d -j sony jid > /dev/null 2>&1; then wait $writer; else false; fi;"
+                 " echo console-shutdown-writer-rc=$?;"
+                 " service jail start sony; echo console-start-rc=$?;"
+                 f" {J} test -c /dev/deci_stdout; echo console-restored-node-rc=$?", 120)
+        r.check("Orbis jail terminal drain and devices are released at jail stop and recreated",
+                rc_of(o).get("console-stop-rc") == 0
+                and rc_of(o).get("console-before-restart-rc") == 0
+                and rc_of(o).get("console-before-stop-pairs-rc") == 0
+                and rc_of(o).get("console-before-stop-mounts-rc") == 0
+                and rc_of(o).get("console-shutdown-ready-polls", 50) < 50
+                and rc_of(o).get("console-release-polls", 100) < 100
+                and rc_of(o).get("console-release-rc") == 0
+                and rc_of(o).get("console-unmount-rc") == 0
+                and rc_of(o).get("console-shutdown-output-rc") == 0
+                and rc_of(o).get("console-shutdown-writer-rc") == 0
+                and rc_of(o).get("console-restart-rc") == 0
+                and rc_of(o).get("console-restarted-node-rc") == 0
+                and rc_of(o).get("console-start-rc") == 0
+                and rc_of(o).get("console-restored-node-rc") == 0, o)
+
 
     if r.group("title"):
         # op-gf6.31: the T1 demo. Last: it swaps /system for the firmware for its own run.

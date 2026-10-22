@@ -168,10 +168,12 @@ class Contract(unittest.TestCase):
                              {"out": 2, "in": 4, "inout": 6}[command["direction"]])
             self.assertEqual(defines["SCE_DIPSW_" + command["name"].upper()], command["command"])
 
-    def test_jail_ruleset_unhides_dipsw_and_not_the_console(self):
+    def test_jail_ruleset_unhides_dipsw_and_keeps_host_console_hidden(self):
         rules = (REPO / "config/devfs.orbis.rules").read_text()
         self.assertRegex(rules, r"(?m)^add path dipsw unhide$")
-        self.assertNotRegex(rules, r"(?m)^add path '?console")
+        self.assertRegex(rules, r"(?m)^add path console type tty hide$")
+        self.assertLess(rules.index("add path console unhide"),
+                        rules.index("add path console type tty hide"))
 
 
 class FreeBSDCompilation(unittest.TestCase):

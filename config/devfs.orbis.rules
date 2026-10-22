@@ -16,6 +16,19 @@ add path zfs unhide
 add path 'dmem[0-2]' unhide
 # Sony configuration switches (op-gf6.12): libkernel, libSceDipsw and the private copies in
 # Sysmodule, VideoOut and others read them on every title start (tests/orbis/images/dipsw.c).
-# Read-only answers, no state; sce_dipsw also checks personality. The host console stays hidden:
-# only libc's DebugOut stream opens it, and a jailed reader could take the root console's input.
+# Read-only answers, no state; sce_dipsw also checks personality.
 add path dipsw unhide
+# Separate console and deci terminals: console ctty revocation must not revoke
+# children's deci stdio. Each base cat retains A and B, avoiding last close
+# during setup. Console ctty revocation still resets termios on its next open;
+# the independent deci pair retains its settings.
+# B has no unhide rule: setup temporarily unhides it, and applyset hides it.
+add path nmdm-orbis-sony-consoleA mode 0600 unhide
+add path nmdm-orbis-sony-deciA mode 0666 unhide
+add path deci_stdin unhide
+add path deci_stdout unhide
+add path deci_stderr unhide
+# Match the user symlink, but ALWAYS hide the host tty underneath it, even
+# when the symlink is removed. D_TTY matches cdevs, not devfs user symlinks.
+add path console unhide
+add path console type tty hide

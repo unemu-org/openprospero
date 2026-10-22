@@ -39,9 +39,10 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
   a title issues (0xc0088803, 0x40048806-0x40088809, 0x8010880a) as a retail console: development
   mode 0, every switch off (ASSUMED until measured); the commands only SysCore issues fail `ENOTTY`
   and log once. Both refuse non-Sony callers with `EPERM` and are unhidden by
-  `config/devfs.orbis.rules`. **`/dev/console` is not exposed:** a title reaches it only through
-  libc's `DebugOut` stream, whose open may fail, and the host console is the VM's root terminal,
-  whose input a jailed reader could take. Still missing on the start path: `/dev/gc` (M5),
+  `config/devfs.orbis.rules`. **The host `/dev/console` is not exposed:** it is the VM's root
+  terminal, whose input a jailed reader could take. The jail's `/dev/console` and
+  `/dev/deci_stdin`, `deci_stdout`, `deci_stderr` are jail-local terminals instead (amendment
+  2026-10-22). Still missing on the start path: `/dev/gc` (M5),
   `/dev/notification0/1`, `/dev/camera`, `/dev/rng`; their absence does not stop the start.
 - **Unknown device or ioctl** gives `ENODEV`/`ENOTTY` and a diagnostic entry with the path name, command and argument size (chapter 10). There is no generic stub returning 0.
 
@@ -53,6 +54,7 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 | `cdev` of Sony devices (dmem, dipsw; later gc, VideoOut, …) | `kernel/sys/compat/sce/sce_dmem.c`, `sce_dipsw.c` (records: `contracts/orbis/devices.toml`) |
 | Jail devfs rules (step 1b, op-gf6.27) | `config/devfs.orbis.rules` (installed as `/etc/devfs.rules`) |
 | Jail steps 1/1b (op-gf6.24, op-gf6.27): parameters and mounts | `tools/build/jail.conf` (installed as `/etc/jail.conf`) |
+| Jail-local console and deci terminals (op-mol.17) | `tools/build/orbis-console.sh` (installed as `/etc/orbis-console`, run by `jail.conf` hooks) |
 
 ## Interfaces
 
@@ -70,6 +72,37 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 - The console file tree and what requires writes: S18 (`op-5ry.22`).
 - GPU and VideoOut devices: S01 (`op-5ry.5`).
 - Direct memory device: S02 (`op-5ry.6`).
+
+## Amendments
+
+- **2026-10-22, jail-local console and deci terminals (op-mol.17, owner decision).** SysCore opens
+  `/dev/console` for itself (read-write, `setsid`, `TIOCSCTTY`, `dup2`). Every child it spawns opens
+  `deci_stdin` (read-only), `deci_stdout` and `deci_stderr` (write-only) as fds 0-2 before `execve`.
+  A retail PS4 11.00 has all of these as character devices: `console` 0600, `deci_*` 0666
+  (MEASURED, `tests/experiments/t2_dev_list.expected`). We back them with two FreeBSD `nmdm(4)`
+  pairs per jail, one for `console` and one for the three deci names, so a session leader's exit
+  (SIGHUP and revoke of its controlling terminal) never takes the children's stdio with it.
+  The jail's `rc.d/jail` hooks own the pairs:
+  - `exec.created` clones them with jail credentials and sets the modes to match retail.
+  - `exec.created` also exposes the A sides under the Sony names as devfs symlinks and hides the
+    B sides. The host console cdev under the `console` symlink stays hidden even if the symlink
+    is removed.
+  - A base `cat` per pair holds both ends and drains B into a host log. stdin gets no input and
+    blocks.
+  - The drains run through the SIGTERM grace period. `exec.poststop` runs after `jail_remove` and
+    before the unmounts. It waits, with a bound, for the pairs and the dying jail to go.
+
+  The hooks never look up a pair name by `stat`, because a lookup clones it. They list the host
+  `/dev` instead. No new driver or daemon is added (ADR-010).
+
+  Accepted gaps:
+  - A SysCore restarted within one jail lifetime gets default termios on `console`.
+  - The logs have no rotation.
+  - Deci ioctls and transport are not reproduced.
+  - Jailed root can clone unlimited hidden nmdm pairs (P4).
+
+  Research and tests: `docs/research/t2-spawn-console.md`, the console group in
+  `tests/orbis/run.py`.
 
 ## Sources
 
