@@ -17,14 +17,16 @@
 #   source = "store:<path under the ps4-abi store>"  a <module>.authinfo.json written by the dump
 #            tool (S16 format); contracts.py check compares the values. Not for the default.
 #   source = "fixture:<tests/experiments/*.expected>#<record>[+<record>...][; note]"  console
-#            records of tests/experiments/m3_authinfo.c; contracts.py compares the values.
+#            records of m3_authinfo.c or t2_authinfo_services.c; contracts.py compares the values.
 #   source = "assumed: <why>"                       no measurement yet; the reason says what the
 #            values rest on. Never invent caps or attrs bits: unmeasured bits are zero.
 #
 # Fields: authid (u64, authinfo +0x00), caps (4 x u64, +0x08), attrs (4 x u64, +0x28), ptype
 # (the value 610 budget_get_ptype returns for the process), and for [[binary]] only the optional
 # proc_type_flags (u32, the word 612 get_proc_type_info returns at +0xc; default 0, the title
-# answer; non-zero only with an assumed: source). Integers are written in hex strings.
+# answer; non-zero needs an assumed: source or a fixture note
+# "assumed: proc_type_flags=0x<value> <reason>"). A fixture note may also retain an unmeasured
+# type with "assumed: ptype=<value> <reason>". Integers are written in hex strings.
 
 [default]
 authid = "0x0"
@@ -35,84 +37,84 @@ source = "fixture:tests/experiments/m3_authinfo.app.expected#A1 587 getpid+A1 58
 
 [[binary]]
 path = "/system/sys/SceSysCore.elf"
-authid = "0x0"
-caps = ["0x0", "0x0", "0x0", "0x0"]
-attrs = ["0x0", "0x0", "0x0", "0x0"]
+authid = "0x3800000000000007"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000000", "0xf0000000ffff4000"]
 ptype = 2
 proc_type_flags = "0x20"
-source = "assumed: system process type 2 (SysCore 11.00 compares 610 with 2 at +0x17c06; public budget type names, unverified); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md"
+source = "fixture:tests/experiments/t2_authinfo_services.expected#SceSysCore.elf pid 38 587+SceSysCore.elf pid 38 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
 
 [[binary]]
 path = "/system/vsh/SceShellCore.elf"
-authid = "0x0"
-caps = ["0x0", "0x0", "0x0", "0x0"]
-attrs = ["0x0", "0x0", "0x0", "0x0"]
+authid = "0x3800000000000010"
+caps = ["0x40001c0000000000", "0x900000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000000", "0xf0000000ffff4000"]
 ptype = 2
 proc_type_flags = "0x20"
-source = "assumed: system process type 2 as SceSysCore (spawned by SysCore, S23); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md"
+source = "fixture:tests/experiments/t2_authinfo_services.expected#SceShellCore pid 41 587+SceShellCore pid 41 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
 
-# Known system services use the same assumed identity boundary as SysCore/ShellCore.
+# System identities measured on retail PS4 11.00: docs/research/t2-authinfo-measured.md.
 # Exact vnode paths only; root-level executables also require a supervisor-controlled tree.
 
 [[binary]]
 path = "/system/sys/fs_cleaner.elf"
-authid = "0x0"
-caps = ["0x0", "0x0", "0x0", "0x0"]
-attrs = ["0x0", "0x0", "0x0", "0x0"]
+authid = "0x380000000000001d"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000000", "0xf0000000ffff4000"]
 ptype = 2
 proc_type_flags = "0x20"
-source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+source = "fixture:tests/experiments/t2_authinfo_services.expected#fs_cleaner.elf pid 54 587+fs_cleaner.elf pid 54 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
 
 [[binary]]
 path = "/system/sys/orbis_audiod.elf"
-authid = "0x0"
-caps = ["0x0", "0x0", "0x0", "0x0"]
-attrs = ["0x0", "0x0", "0x0", "0x0"]
+authid = "0x3800000000000005"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000000", "0xf0000000ffff4000"]
 ptype = 2
 proc_type_flags = "0x20"
-source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+source = "fixture:tests/experiments/t2_authinfo_services.expected#orbis_audiod.elf pid 39 587+orbis_audiod.elf pid 39 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
 
 [[binary]]
 path = "/system/sys/GnmCompositor.elf"
-authid = "0x0"
-caps = ["0x0", "0x0", "0x0", "0x0"]
-attrs = ["0x0", "0x0", "0x0", "0x0"]
+authid = "0x3800000000000009"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000000", "0xf0000000ffff4000"]
 ptype = 2
 proc_type_flags = "0x20"
-source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+source = "fixture:tests/experiments/t2_authinfo_services.expected#GnmCompositor.elf pid 40 587+GnmCompositor.elf pid 40 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
 
 [[binary]]
 path = "/system/sys/SceVdecProxy.elf"
-authid = "0x0"
-caps = ["0x0", "0x0", "0x0", "0x0"]
-attrs = ["0x0", "0x0", "0x0", "0x0"]
+authid = "0x3800000000000003"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000000", "0xf0000000ffff4000"]
 ptype = 2
 proc_type_flags = "0x20"
-source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+source = "fixture:tests/experiments/t2_authinfo_services.expected#SceVdecProxy.elf pid 55 587+SceVdecProxy.elf pid 55 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
 
 [[binary]]
 path = "/system/sys/SceVencProxy.elf"
-authid = "0x0"
-caps = ["0x0", "0x0", "0x0", "0x0"]
-attrs = ["0x0", "0x0", "0x0", "0x0"]
+authid = "0x3800000000000004"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000000", "0xf0000000ffff4000"]
 ptype = 2
 proc_type_flags = "0x20"
-source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+source = "fixture:tests/experiments/t2_authinfo_services.expected#SceVencProxy.elf pid 56 587+SceVencProxy.elf pid 56 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
 
 [[binary]]
 path = "/SceSysAvControl.elf"
-authid = "0x0"
-caps = ["0x0", "0x0", "0x0", "0x0"]
-attrs = ["0x0", "0x0", "0x0", "0x0"]
+authid = "0x380000000000001f"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x10000000000000", "0xf0000000ffff4000"]
 ptype = 2
 proc_type_flags = "0x20"
-source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+source = "fixture:tests/experiments/t2_authinfo_services.expected#SceSysAvControl.elf pid 36 587+SceSysAvControl.elf pid 36 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
 
 [[binary]]
 path = "/mini-syscore.elf"
-authid = "0x0"
-caps = ["0x0", "0x0", "0x0", "0x0"]
-attrs = ["0x0", "0x0", "0x0", "0x0"]
+authid = "0x3800000000000022"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x10000000000000", "0xf0000000ffff4000"]
 ptype = 2
 proc_type_flags = "0x20"
-source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+source = "fixture:tests/experiments/t2_authinfo_services.expected#mini-syscore.elf pid 1 587; assumed: ptype=2 retained compatibility value; mini-syscore.elf pid 1 610 rc 2 failed 1 is an error, not a type measurement; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"

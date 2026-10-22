@@ -47,7 +47,7 @@ class Load(unittest.TestCase):
         with open(os.path.join(C.REPO, A.HEADER), encoding="utf-8") as f:
             self.assertEqual(f.read(), A.gen(policy))
         for path, e in policy["binaries"]:
-            self.assertTrue(e[4].startswith(("store:", "assumed: ")), path)
+            self.assertTrue(e[4].startswith(("store:", "fixture:", "assumed: ")), path)
 
     def test_values_sorted_and_parsed(self):
         p = A.load(DEFAULT + binary("/system/vsh/B.elf") + binary("/system/sys/A.elf", ptype=7))
@@ -197,6 +197,120 @@ class Fixture(unittest.TestCase):
                    {"records": "A2 607 x"}):
             with self.subTest(**kw), self.assertRaises(ContractError):
                 self.run_check(**kw)
+
+
+class ServiceFixture(unittest.TestCase):
+    """Exercise raw-word parsing and mixed measured/assumed fields, including errno 2."""
+    SOURCE = ("fixture:tests/experiments/f.expected#SceSysCore.elf pid 38 587+"
+              "SceSysCore.elf pid 38 610; assumed: proc_type_flags=0x20 VM preload choice")
+    WORDS = [0x3800000000000007, 0x40001c0000000000, 0x800000000000ff00, 0, 0,
+             0x4000400080000000, 0x8000000000000000, 0x0800000000000000,
+             0xf0000000ffff4000] + [0] * 8
+    LINES = (["SceSysCore.elf pid 38 587 rc 0 failed 0"] +
+             [f"SceSysCore.elf +0x{i * 8:x} {word:#x}" for i, word in enumerate(WORDS)] +
+             ["SceSysCore.elf pid 38 610 rc 2 failed 0"])
+
+    def run_check(self, lines=None, source=None, path="/system/sys/SceSysCore.elf", **over):
+        args = dict(authid="0x3800000000000007",
+                    caps='["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]',
+                    attrs='["0x4000400080000000", "0x8000000000000000", '
+                          '"0x800000000000000", "0xf0000000ffff4000"]',
+                    source=self.SOURCE if source is None else source,
+                    extra='proc_type_flags = "0x20"')
+        args.update(over)
+        policy = A.load(DEFAULT + binary(path, **args))
+        with tempfile.TemporaryDirectory() as repo:
+            os.makedirs(os.path.join(repo, "tests", "experiments"))
+            with open(os.path.join(repo, "tests", "experiments", "f.expected"), "w") as f:
+                f.write("\n".join(self.LINES if lines is None else lines) + "\n")
+            return A.check_fixtures(policy, repo)
+
+    def test_match(self):
+        self.assertEqual(self.run_check(), 1)
+
+    def test_rejects_mismatched_process_or_pid(self):
+        for other in ("SceSysCore.elf pid 39 610", "mini-syscore.elf pid 38 610"):
+            with self.subTest(other=other):
+                source = self.SOURCE.replace("SceSysCore.elf pid 38 610", other)
+                lines = self.LINES + [f"{other} rc 2 failed 0"]
+                with self.assertRaisesRegex(ContractError, "same process and pid"):
+                    self.run_check(lines=lines, source=source)
+
+    def test_service_process_must_match_binary_path(self):
+        with self.assertRaisesRegex(ContractError, "does not match the binary path"):
+            self.run_check(path="/mini-syscore.elf")
+
+    def test_shellcore_comm_alias(self):
+        lines = [ln.replace("SceSysCore.elf", "SceShellCore") for ln in self.LINES]
+        source = self.SOURCE.replace("SceSysCore.elf", "SceShellCore")
+        self.assertEqual(self.run_check(lines=lines, source=source,
+                                       path="/system/vsh/SceShellCore.elf"), 1)
+
+    def test_service_citation_order(self):
+        source = self.SOURCE.replace("SceSysCore.elf pid 38 587+SceSysCore.elf pid 38 610",
+                                     "SceSysCore.elf pid 38 610+SceSysCore.elf pid 38 587")
+        self.assertEqual(self.run_check(source=source), 1)
+
+    def test_failed_610_citation_is_rejected_even_with_assumption(self):
+        lines = [ln.replace("rc 2 failed 0", "rc 2 failed 1") for ln in self.LINES]
+        for note in ("", "; assumed: ptype=2 retained compatibility value"):
+            with self.subTest(note=note):
+                with self.assertRaisesRegex(ContractError, "no successful.*610"):
+                    self.run_check(lines=lines, source=self.SOURCE + note)
+
+    def test_mini_syscore_cannot_borrow_syscore_ptype(self):
+        with open(os.path.join(C.REPO, A.POLICY), encoding="utf-8") as f:
+            policy = A.load(f.read())
+        for i, (path, entry) in enumerate(policy["binaries"]):
+            if path == "/mini-syscore.elf":
+                source = ("fixture:tests/experiments/t2_authinfo_services.expected#"
+                          "mini-syscore.elf pid 1 587+SceSysCore.elf pid 38 610; "
+                          "assumed: proc_type_flags=0x20 retained VM preload choice")
+                policy["binaries"][i] = (path, (*entry[:4], source, entry[5]))
+                break
+        else:
+            self.fail("repository policy has no mini-syscore entry")
+        with self.assertRaisesRegex(ContractError, "same process and pid"):
+            A.check_fixtures(policy, C.REPO)
+
+    def test_rejects_corrupt_or_incomplete_measurements(self):
+        for lines in (
+                self.LINES[1:], self.LINES[:-1], self.LINES + self.LINES[:1],
+                self.LINES + self.LINES[1:2], self.LINES[:4] + self.LINES[5:],
+                [ln.replace("+0x48 0x0", "+0x48 0x1") for ln in self.LINES],
+                [ln.replace("+0x28 0x4000400080000000", "+0x28 0x0") for ln in self.LINES],
+                [ln.replace("rc 0 failed 0", "rc 0 failed 1") for ln in self.LINES],
+                [ln.replace("rc 2 failed 0", "rc 2 failed 1") for ln in self.LINES],
+                [ln.replace("+0x8 0x40001c0000000000", "+0x8 0x10000000000000000")
+                 for ln in self.LINES],
+                self.LINES + ["SceSysCore.elf +0x88 0x0"]):
+            with self.subTest(lines=lines), self.assertRaises(ContractError):
+                self.run_check(lines=lines)
+        for over in ({"authid": "0x0"}, {"caps": ZERO4}, {"attrs": ZERO4}, {"ptype": 0}):
+            with self.subTest(over=over), self.assertRaises(ContractError):
+                self.run_check(**over)
+
+    def test_assumptions_must_name_field_value_and_reason(self):
+        for note in ("assumed: flags from VM", "assumed: proc_type_flags=0x10 VM preload",
+                     "assumed: proc_type_flags=0x20", "assumed: proc_type_flags=0x20 ; note"):
+            with self.subTest(note=note), self.assertRaises(ContractError):
+                self.run_check(source=self.SOURCE.split("; ")[0] + "; " + note)
+
+    def test_unmeasured_ptype_requires_explicit_assumption(self):
+        source = self.SOURCE.replace("+SceSysCore.elf pid 38 610", "")
+        # mini-syscore's actual error case: rc=2 with carry set must not certify ptype=2.
+        lines = [ln.replace("rc 2 failed 0", "rc 2 failed 1") for ln in self.LINES]
+        with self.assertRaises(ContractError):
+            self.run_check(lines=lines, source=source)
+        self.assertEqual(self.run_check(lines=lines, source=source +
+                                       "; assumed: ptype=2 retained compatibility value"), 1)
+        for note in ("; assumed: ptype=0 retained", "; assumed: ptype=2",
+                     "; assumed: ptype=2 ; note"):
+            with self.subTest(note=note), self.assertRaises(ContractError):
+                self.run_check(lines=lines, source=source + note)
+        # Even an assumption does not turn a cited failed record into a measurement.
+        with self.assertRaises(ContractError):
+            self.run_check(lines=lines, source=self.SOURCE + "; assumed: ptype=2 retained")
 
 
 class Store(unittest.TestCase):

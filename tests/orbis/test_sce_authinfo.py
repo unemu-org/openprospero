@@ -453,16 +453,31 @@ class SystemServiceIdentity(AuthinfoHarness, unittest.TestCase):
     policy_text = (REPO / 'runtime/policies/authinfo.toml').read_text()
 
     def test_service_exec_then_unknown_child_resets_identity(self):
-        system = (0, [0] * 4, [0] * 4, 2, 0x20)
+        # Independent expectations from t2_authinfo_services.expected (+0x00..+0x40),
+        # including ShellCore's caps[1] and the two root services' distinct attrs[2].
+        def measured(authid, shell=False, root=False):
+            return (0x3800000000000000 | authid,
+                    [0x40001c0000000000, 0x900000000000ff00 if shell else 0x800000000000ff00,
+                     0, 0],
+                    [0x4000400080000000, 0x8000000000000000,
+                     0x0010000000000000 if root else 0x0800000000000000, 0xf0000000ffff4000],
+                    2, 0x20)
+
         self.lib.exec_path(b'/system/sys/SceSysCore.elf')
-        self.assert_profile(system)
-        for path in (b'/system/sys/fs_cleaner.elf', b'/system/sys/orbis_audiod.elf',
-                     b'/system/sys/GnmCompositor.elf', b'/system/sys/SceVdecProxy.elf',
-                     b'/system/sys/SceVencProxy.elf', b'/SceSysAvControl.elf',
-                     b'/mini-syscore.elf'):
+        self.assert_profile(measured(7))
+        for path, profile in (
+                (b'/system/sys/SceSysCore.elf', measured(7)),
+                (b'/system/vsh/SceShellCore.elf', measured(0x10, shell=True)),
+                (b'/system/sys/fs_cleaner.elf', measured(0x1d)),
+                (b'/system/sys/orbis_audiod.elf', measured(5)),
+                (b'/system/sys/GnmCompositor.elf', measured(9)),
+                (b'/system/sys/SceVdecProxy.elf', measured(3)),
+                (b'/system/sys/SceVencProxy.elf', measured(4)),
+                (b'/SceSysAvControl.elf', measured(0x1f, root=True)),
+                (b'/mini-syscore.elf', measured(0x22, root=True))):
             with self.subTest(path=path):
                 self.lib.exec_path(path)
-                self.assert_profile(system)
+                self.assert_profile(profile)
                 self.assertFalse(self.lib.title())
                 # Same process executes an unknown child: even a system directory or basename
                 # cannot preserve the service's caps/flags/title boundary.

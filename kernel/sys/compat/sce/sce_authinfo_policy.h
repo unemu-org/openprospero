@@ -12,33 +12,33 @@ static const struct sce_authinfo_policy sce_authinfo_default =
 
 #define	SCE_AUTHINFO_NPOLICIES	9
 static const struct sce_authinfo_policy sce_authinfo_policies[SCE_AUTHINFO_NPOLICIES] = {
-	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
-	{ "/SceSysAvControl.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
-	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
-	{ "/mini-syscore.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
-	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
-	{ "/system/sys/GnmCompositor.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
-	/* assumed: system process type 2 (SysCore 11.00 compares 610 with 2 at +0x17c06; public budget type names, unverified); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md */
-	{ "/system/sys/SceSysCore.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
-	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
-	{ "/system/sys/SceVdecProxy.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
-	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
-	{ "/system/sys/SceVencProxy.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
-	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
-	{ "/system/sys/fs_cleaner.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
-	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
-	{ "/system/sys/orbis_audiod.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
-	/* assumed: system process type 2 as SceSysCore (spawned by SysCore, S23); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md */
-	{ "/system/vsh/SceShellCore.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
-	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
+	/* fixture:tests/experiments/t2_authinfo_services.expected#SceSysAvControl.elf pid 36 587+SceSysAvControl.elf pid 36 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/SceSysAvControl.elf", 0x380000000000001f, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x10000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* fixture:tests/experiments/t2_authinfo_services.expected#mini-syscore.elf pid 1 587; assumed: ptype=2 retained compatibility value; mini-syscore.elf pid 1 610 rc 2 failed 1 is an error, not a type measurement; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/mini-syscore.elf", 0x3800000000000022, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x10000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* fixture:tests/experiments/t2_authinfo_services.expected#GnmCompositor.elf pid 40 587+GnmCompositor.elf pid 40 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/GnmCompositor.elf", 0x3800000000000009, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* fixture:tests/experiments/t2_authinfo_services.expected#SceSysCore.elf pid 38 587+SceSysCore.elf pid 38 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/SceSysCore.elf", 0x3800000000000007, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* fixture:tests/experiments/t2_authinfo_services.expected#SceVdecProxy.elf pid 55 587+SceVdecProxy.elf pid 55 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/SceVdecProxy.elf", 0x3800000000000003, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* fixture:tests/experiments/t2_authinfo_services.expected#SceVencProxy.elf pid 56 587+SceVencProxy.elf pid 56 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/SceVencProxy.elf", 0x3800000000000004, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* fixture:tests/experiments/t2_authinfo_services.expected#fs_cleaner.elf pid 54 587+fs_cleaner.elf pid 54 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/fs_cleaner.elf", 0x380000000000001d, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* fixture:tests/experiments/t2_authinfo_services.expected#orbis_audiod.elf pid 39 587+orbis_audiod.elf pid 39 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/orbis_audiod.elf", 0x3800000000000005, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* fixture:tests/experiments/t2_authinfo_services.expected#SceShellCore pid 41 587+SceShellCore pid 41 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/SceShellCore.elf", 0x3800000000000010, { 0x40001c0000000000, 0x900000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
 };
 
 #endif /* !_COMPAT_SCE_SCE_AUTHINFO_POLICY_H_ */

@@ -13,13 +13,17 @@ cannot come from the store (it describes no one file).
 
 A [[binary]] entry may set `proc_type_flags` (u32 hex string, default "0x0"): the flag word 612
 get_proc_type_info answers the process with (op-mol.8). [default] cannot set it (a title has no
-flags, ASSUMED in sce_start.c), and a non-zero value needs an `assumed:` source, because neither
-the store nor the console fixtures vouch for it.
+flags, ASSUMED in sce_start.c). A non-zero value needs an `assumed:` source or a fixture note
+`assumed: proc_type_flags=0x<value> <reason>`: neither fixture format measures 612.
 
 `source = "fixture:<tests/experiments/….expected>#<record>[+<record>…][; <note>]"` names console
 records of tests/experiments/m3_authinfo.c in the repository; check_fixtures compares them: an
 `A1 587 …` record gives authid, caps and attrs (rc 0, the tail zero), an `A3 610 …` record the
-process type. A fixture source must cover every field (at least one record of each kind).
+process type. t2_authinfo_services.c records use `<comm> pid <pid> 587` (17 offset words) and
+`<comm> pid <pid> 610`. Service citations must share a process name and pid, and the name must
+match the binary's filename (SceShellCore.elf is recorded as SceShellCore).
+A fixture source must cover every identity field; an unmeasured ptype
+may be retained with a note `assumed: ptype=<value> <reason>` and no successful 610 citation.
 """
 import json
 import os
@@ -39,10 +43,19 @@ PATH = re.compile(r"(/[!#-.0-\[\]-~]+)+")
 PATH_MAX = 1023
 SOURCE = re.compile(r"(store:(?P<store>[A-Za-z0-9_./+-]+)|assumed: (?P<why>\S.*)|"
                     r"fixture:(?P<fixture>tests/experiments/[A-Za-z0-9_.-]+\.expected)"
-                    r"#(?P<records>[A-Za-z0-9 -]+(\+[A-Za-z0-9 -]+)*)(; (?P<note>\S.*))?)")
+                    r"#(?P<records>[A-Za-z0-9_. -]+(\+[A-Za-z0-9_. -]+)*)(; (?P<note>\S.*))?)")
 ENTRY_KEYS = {"authid", "caps", "attrs", "ptype", "source"}
 BINARY_KEYS = ENTRY_KEYS | {"path"}
 OPTIONAL_KEYS = {"proc_type_flags"}  # [[binary]] only
+
+
+def fixture_assumption(match, field, value):
+    """A field-specific, value-bound assumption with a reason, separate from measured fields."""
+    if match.group("fixture") is None:
+        return False
+    literal = f"{value:#x}" if field == "proc_type_flags" else str(value)
+    return re.search(r"(?:^|; )assumed: " + re.escape(f"{field}={literal}") + r" [^\s;][^;]*",
+                     match.group("note") or "") is not None
 
 
 def u64(value, what):
@@ -83,9 +96,10 @@ def entry(rec, what, keys, optional=frozenset()):
     if flags > U32:
         raise ContractError("authinfo", f"{what}.proc_type_flags: {flags:#x} is wider than "
                                         "32 bits")
-    if flags and m.group("why") is None:
+    if flags and m.group("why") is None and not fixture_assumption(m, "proc_type_flags", flags):
         raise ContractError("authinfo", f"{what}.proc_type_flags: a non-zero value is not "
-                                        "covered by a store or fixture source; use assumed:")
+                                        "covered by a store or fixture source; use assumed: "
+                                        "or an assumed: proc_type_flags=<value> <reason> note")
     return authid, words["caps"], words["attrs"], ptype, source, flags
 
 
@@ -214,6 +228,24 @@ A1 = re.compile(r"rc 0 failed 0 authid ([0-9a-f]+) caps ([0-9a-f]+) ([0-9a-f]+) 
                 r"([0-9a-f]+) attrs ([0-9a-f]+) ([0-9a-f]+) ([0-9a-f]+) ([0-9a-f]+) "
                 r"rest-zero 1 canary a5$")
 A3 = re.compile(r"rc (\d+) failed 0$")
+SERVICE = re.compile(r"(?P<comm>[A-Za-z0-9_.-]+) pid (?P<pid>[1-9][0-9]*) (?P<nr>587|610)")
+# The retail fixture reports this executable's comm without its .elf suffix.
+SERVICE_COMM = {"SceShellCore.elf": "SceShellCore"}
+
+
+def service_words(lines, comm, record):
+    """Raw host-endian u64s at +0x00..+0x80, not bytes or a SELF header."""
+    words = {}
+    for line in lines:
+        if not line.startswith(f"{comm} +"):
+            continue
+        m = re.fullmatch(re.escape(comm) + r" \+0x([0-9a-f]+) (0x[0-9a-f]{1,16})", line)
+        if not m or int(m.group(1), 16) in words:
+            raise ContractError("authinfo", f"{record!r}: malformed or duplicate word {line!r}")
+        words[int(m.group(1), 16)] = int(m.group(2), 16)
+    if set(words) != set(range(0, 0x88, 8)) or any(words[o] for o in range(0x48, 0x88, 8)):
+        raise ContractError("authinfo", f"{record!r}: need 17 words and a zero +0x48..+0x80 tail")
+    return [words[o] for o in range(0, 0x48, 8)]
 
 
 def check_fixtures(policy, repo):
@@ -231,37 +263,56 @@ def check_fixtures(policy, repo):
         except OSError as e:
             raise ContractError("authinfo", f"{who}: {source}: {e}")
         covered = set()
+        service_identity = None
         for record in m.group("records").split("+"):
-            head = f"sce.authinfo {record} "
-            found = [ln.split(head, 1)[1] for ln in lines if head in ln]
+            service = SERVICE.fullmatch(record)
+            if service:
+                identity = (service.group("comm"), service.group("pid"))
+                if service_identity is not None and identity != service_identity:
+                    raise ContractError("authinfo", f"{who}: service citations must name the "
+                                                    f"same process and pid; {record!r} differs "
+                                                    f"from {service_identity[0]} pid "
+                                                    f"{service_identity[1]}")
+                service_identity = identity
+                if who != "default":
+                    name = os.path.basename(who)
+                    if identity[0] not in {name, SERVICE_COMM.get(name, name)}:
+                        raise ContractError("authinfo", f"{who}: service process "
+                                                        f"{identity[0]!r} does not match "
+                                                        "the binary path")
+            head = f"{record} " if service else f"sce.authinfo {record} "
+            found = ([ln[len(head):] for ln in lines if ln.startswith(head)] if service else
+                     [ln.split(head, 1)[1] for ln in lines if head in ln])
             if len(found) != 1:
                 raise ContractError("authinfo", f"{who}: {m.group('fixture')} has "
                                                 f"{len(found)} records {record!r}, not one")
             rest = found[0]
-            if record.startswith("A1 587 "):
-                w = A1.fullmatch(rest)
-                if not w:
+            if record.startswith("A1 587 ") or (service and service.group("nr") == "587"):
+                w = A1.fullmatch(rest) if not service else re.fullmatch(r"rc 0 failed 0", rest)
+                if w is None:
                     raise ContractError("authinfo", f"{who}: {record!r} is not a successful "
                                                     "0x88-byte 587 record")
-                got = [int(x, 16) for x in w.groups()]
+                got = (service_words(lines, service.group("comm"), record) if service else
+                       [int(x, 16) for x in w.groups()])
                 if got != [authid, *caps, *attrs]:
                     raise ContractError("authinfo", f"{who}: authid/caps/attrs differ from "
                                                     f"{m.group('fixture')} {record!r}")
                 covered |= {"authid", "caps", "attrs"}
-            elif record.startswith("A3 610 "):
+            elif record.startswith("A3 610 ") or (service and service.group("nr") == "610"):
                 w = A3.fullmatch(rest)
                 if not w or int(w.group(1)) != ptype:
                     raise ContractError("authinfo", f"{who}: ptype differs from (or no "
                                                     f"successful) {record!r}")
                 covered.add("ptype")
             else:
-                raise ContractError("authinfo", f"{who}: {record!r} is neither an A1 587 nor "
-                                                "an A3 610 record")
-        # A fixture source vouches for every field: an A1 record for authid, caps, attrs and
-        # the zero tail, an A3 record for ptype. Unmeasured fields need an assumed: entry.
+                raise ContractError("authinfo", f"{who}: {record!r} is not a 587 or 610 record")
+        # Only ptype may be retained by an explicit field assumption. Failed 610 records
+        # never count as evidence, even when their errno happens to equal the desired type.
+        if fixture_assumption(m, "ptype", ptype):
+            covered.add("ptype")
         missing = {"authid", "caps", "attrs", "ptype"} - covered
         if missing:
             raise ContractError("authinfo", f"{who}: {source!r} does not cover "
-                                            f"{sorted(missing)}; cite an A1 587 and an A3 610 "
-                                            "record or use assumed:")
+                                            f"{sorted(missing)}; cite successful 587 and 610 "
+                                            "records or explicitly mark unmeasured ptype assumed:")
     return n
