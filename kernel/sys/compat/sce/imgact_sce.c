@@ -16,6 +16,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/cpuset.h>
 #include <sys/exec.h>
 #include <sys/imgact.h>
 #include <sys/imgact_elf.h>
@@ -46,6 +47,7 @@
 #include <compat/sce/sce_dynlib.h>
 #include <compat/sce/sce_image.h>
 #include <compat/sce/sce_event.h>
+#include <compat/sce/sce_cpuset.h>
 
 struct sysentvec *sce_exec_sysvec;
 
@@ -329,6 +331,16 @@ imgact_sce(struct image_params *imgp)
 		if (error != 0)
 			uprintf("imgact_sce: the main stack cannot be mapped "
 			    "(error %d)\n", error);
+	}
+	if (error == 0) {
+		/* cpuset(2)'s output uses the newly mapped stack before exec
+		 * copies arguments there. Only the dedicated jail root requires
+		 * detachment; retain an administrator's named child and any
+		 * explicit cpuset_setid assignment across exec. */
+		VOP_UNLOCK(imgp->vp);
+		error = sce_cpuset_exec(td,
+		    imgp->proc->p_vmspace->vm_stacktop - sizeof(cpusetid_t));
+		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	}
 	if (error != 0) {
 		/*

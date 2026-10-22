@@ -25,6 +25,8 @@ class Selection(unittest.TestCase):
         for selector in ("ipmi", "ipmi_client", "ipmi_client.c", "tests/orbis/images/ipmi_client.c"):
             self.assertEqual(run.select_groups([selector], self.plan, self.records), {"setup", "ipmi"})
         self.assertEqual(run.select_groups(["594"], self.plan, self.records), {"setup", "dynlib"})
+        for selector in ("cpusets", "cpusets_native", "484", "485", "488"):
+            self.assertEqual(run.select_groups([selector], self.plan, self.records), {"setup", "cpusets"})
         groups = run.select_groups(["trace"], self.plan, self.records)
         self.assertTrue({"setup", "syscalls", "events", "parallel", "dynlib", "experiments", "trace"} <= groups)
         self.assertEqual(run.select_groups(["hardening"], self.plan, self.records),

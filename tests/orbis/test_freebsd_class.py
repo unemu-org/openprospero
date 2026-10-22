@@ -48,7 +48,7 @@ class GuestEvidence(unittest.TestCase):
         records = tomllib.loads((REPO / "contracts/orbis/syscalls.toml").read_text())["syscall"]
         for selector in ("freebsd", *IMAGES, *(x + ".c" for x in IMAGES),
                          "tests/orbis/images/freebsd_files.c", "freebsd_cleanup.c",
-                         "freebsd_cleanup_guest.c", "346", "429", "488"):
+                         "freebsd_cleanup_guest.c", "346", "429"):
             with self.subTest(selector=selector):
                 groups = run.select_groups([selector], full, records)
                 self.assertIn("freebsd", groups)
@@ -137,7 +137,7 @@ raise SystemExit(23)
     def test_live_jail_probes_require_exact_denials(self):
         records = tomllib.loads((REPO / "contracts/orbis/syscalls.toml").read_text())["syscall"]
         expected = run.jail_expected(records)
-        for key, err in {"cpuset-irq": run.EPERM, "cpuset-base": run.EPERM,
+        for key, err in {"cpuset-irq": run.EPERM, "cpuset-base": 0,
                          "sched-init": run.EPERM, "nice-lower": run.EACCES,
                          "nice-other": run.ESRCH, "route-delete": run.EPERM,
                          "raw-socket": run.EPERM, "bind-80": run.EACCES}.items():

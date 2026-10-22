@@ -11,6 +11,20 @@
 #
 # Output sections start with "=== <name> ===" lines; syscore_explore.py splits them into files.
 set -u
+echo "=== setup ==="
+ncpu=$(sysctl -n hw.ncpu) || ncpu=
+echo "hw.ncpu=$ncpu"
+case $ncpu in
+''|*[!0-9]*)
+	echo 'ERROR: Sony guests require at least 8 CPUs; hw.ncpu could not be read'
+	echo "=== end ==="
+	exit 1 ;;
+esac
+if [ "$ncpu" -lt 8 ]; then
+	echo "ERROR: Sony guests require at least 8 CPUs; hw.ncpu=$ncpu. Boot with SMP=8; logical-core remapping is not implemented."
+	echo "=== end ==="
+	exit 1
+fi
 PROG=/system/sys/SceSysCore.elf
 WAIT=60
 WORKAROUNDS=
@@ -20,7 +34,6 @@ R=/tmp/s24          # host-side results
 W=/tmp/s24w         # the process's cwd and core directory (same path in the jail: nullfs of /)
 rm -rf $R $W; mkdir -p $R $W
 
-echo "=== setup ==="
 uname -v
 echo "prog=$PROG wait=$WAIT workarounds=$WORKAROUNDS"
 kldload -n systrace_orbis sdt dtraceall; echo kldload-rc=$?

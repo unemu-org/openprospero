@@ -218,8 +218,8 @@ static i64 probe_cpuset_irq(void)
 }
 
 /* 488: the cpuset this process belongs to, set to what it is (CPU_LEVEL_CPUSET). In prison0
- * that is the system-wide default set 1 (PRIV_SCHED_CPUSET); in a jail it is the jail's own root
- * set, which cpuset_modify refuses to a jailed caller (EPERM). CPU_LEVEL_ROOT is no test of the
+ * that is the system-wide default set 1 (PRIV_SCHED_CPUSET); an Orbis exec now gets a jail child
+ * set, which cpuset_modify permits with the ordinary scheduling privilege. CPU_LEVEL_ROOT is no test of the
  * jail: natively it reaches set 0, which is read-only even for root (MEASURED: EPERM). */
 static i64 probe_cpuset_base(void)
 {

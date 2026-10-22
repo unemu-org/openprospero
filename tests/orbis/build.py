@@ -782,7 +782,7 @@ def main():
                  "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "sandbox_path",
                  "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
-                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "start_stubs", "dipsw", "metadbg", "mempool", "fpu"):
+                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "start_stubs", "dipsw", "metadbg", "mempool", "fpu", "cpusets"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
@@ -828,7 +828,7 @@ def main():
     os.replace(exe, os.path.join(dest, "authinfo_native"))
     for name in ("dmem_native", "dmem_driver", "ipmi_native", "jail_priv_native",
                  "freebsd_cleanup", "freebsd_signal", "freebsd_state_driver", "fpu_native",
-                 "console_native", "metadbg_native"):
+                 "console_native", "metadbg_native", "cpusets_native"):
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                                          os.path.join(IMAGES, name + ".c")], objdir)
         os.replace(exe, os.path.join(dest, name))

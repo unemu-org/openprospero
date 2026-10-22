@@ -10,7 +10,7 @@
 #   ACCEL   tcg (default on macOS) or kvm (default on Linux when /dev/kvm exists)
 #   CPU     CPU model (default: EPYC-Rome)
 #   MEM     guest memory (default: 4G)
-#   SMP     guest CPUs (default: 4)
+#   SMP     guest CPUs (default: 8, like PS4; Sony harnesses require at least 8)
 #   QEMU    QEMU binary (default: qemu-system-x86_64 from PATH; S09 needs a vhost-user build)
 #   QEMU_VHOST=1  use the vhost-user build from tools/qemu/build-qemu-macos.sh
 #           ($QEMU_PREFIX/bin, default ~/src/orbkit-dev/qemu-vhost) unless QEMU is set
@@ -29,7 +29,7 @@ if [ -z "${ACCEL:-}" ]; then
 fi
 CPU=${CPU:-EPYC-Rome}
 MEM=${MEM:-4G}
-SMP=${SMP:-4}
+SMP=${SMP:-8}
 
 case "$IMAGE" in
 *.qcow2) FMT=qcow2 ;;

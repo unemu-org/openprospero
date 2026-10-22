@@ -163,9 +163,11 @@
 #define	ORBIS_SYS_ftruncate	480
 #define	ORBIS_SYS_freebsd12_shm_open	482
 #define	ORBIS_SYS_shm_unlink	483
+#define	ORBIS_SYS_cpuset	484
+#define	ORBIS_SYS_cpuset_setid	485
 #define	ORBIS_SYS_cpuset_getid	486
 #define	ORBIS_SYS_cpuset_getaffinity	487
-#define	ORBIS_SYS_cpuset_setaffinity	488
+#define	ORBIS_SYS_orbis_cpuset_setaffinity	488
 #define	ORBIS_SYS_fchmodat	490
 #define	ORBIS_SYS_fchownat	491
 #define	ORBIS_SYS_freebsd11_fstatat	493

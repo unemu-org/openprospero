@@ -1818,14 +1818,16 @@ nr = 484
 name = "cpuset"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.itioQwmJGys"   # no stub; export itioQwmJGys reaches only syscall 484
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/cpusets.c#484 creates and attaches a distinct jail child"
 
 [[syscall]]
 nr = 485
 name = "cpuset_setid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.BiHHifIvX88"   # no stub; export BiHHifIvX88 reaches only syscall 485
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/cpusets.c#485 restores an inherited base held by a child"
 
 [[syscall]]
 nr = 486
@@ -1847,9 +1849,12 @@ test = "tests/orbis/images/start_syscalls.c#487 cpuset_getaffinity returns CPUs 
 nr = 488
 name = "cpuset_setaffinity"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17d0]"   # stub @0x17d0 (export 0Ma-LQjv6So)
-class = "freebsd"
+class = "adapter"
+proto = "int orbis_cpuset_setaffinity(cpulevel_t level, cpuwhich_t which, id_t id, size_t cpusetsize, const cpuset_t *mask);"
+overrides_freebsd = true
+override_reason = "Orbis masks are intersected with the jail's available CPUs before native cpuset mutation; no privilege or jail-root exception (op-mol.15)"
 status = "partial"
-test = "tests/orbis/images/freebsd_state.c#488 cpuset_setaffinity reads back a one CPU subset then restores the old ABI mask"
+test = "tests/orbis/images/cpusets.c#488 updates the returned base with clipped system and expansion masks"
 
 [[syscall]]
 nr = 490

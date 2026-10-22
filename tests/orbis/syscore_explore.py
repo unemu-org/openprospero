@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """S24 (op-mol.3): exploratory start of the original SceSysCore 11.00 in the jail "sony".
 
-NOT part of the gate: tools/check.sh and tests/orbis/run.py never call it, and it checks nothing.
-It shows how far the original firmware gets and records what it hits
+NOT part of the gate: tools/check.sh and tests/orbis/run.py never call it.
+It requires at least eight guest CPUs before running Sony code, then records
+how far the original firmware gets and what it hits
 (docs/research/s24-syscore-blockers.md). Stdlib only.
 
   tests/orbis/syscore_explore.py image [--kernel]   stage the firmware, build the image
@@ -179,8 +180,10 @@ def run(a):
         c.expect(r"root@[^ ]+:~ # ", 120)
         c.send("mount -t cd9660 -o ro /dev/vtbd1 /mnt && sh /mnt/guest.sh > /dev/cuau1 2>&1;"
                " echo S24-GUEST-EXIT=$?\r")
-        c.expect(r"S24-GUEST-EXIT=\d+", a.wait + 900)
+        exited = c.expect(r"S24-GUEST-EXIT=(\d+)", a.wait + 900)
         ch.expect(r"=== end ===", 60)
+        if int(exited.group(1)) != 0:
+            status = f"guest script failed with exit {int(exited.group(1))}; see setup.txt and results.log"
         c.send("poweroff\r")
         c.expect(r"Uptime|Powering off|halted", 300)
         c.wait_exit(120)

@@ -1,0 +1,52 @@
+getpid rc 198 carry 0
+getid level 1 which 3 id 1 rc 0 carry 0 setid 0 guards 12345678 87654321
+getaffinity level 1 which 3 id 1 size 16 rc 0 carry 0 lo 00000000000000ff hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 1 which 3 id 2 rc 0 carry 0 setid 0 guards 12345678 87654321
+getaffinity level 1 which 3 id 2 size 16 rc 0 carry 0 lo 00000000000000ff hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 1 which 3 id 3 rc 3 carry 1 setid -1 guards 12345678 87654321
+getaffinity level 1 which 3 id 3 size 16 rc 3 carry 1 lo a5a5a5a5a5a5a5a5 hi a5a5a5a5a5a5a5a5 guards 123456789abcdef0 0fedcba987654321
+getid level 1 which 3 id 4 rc 3 carry 1 setid -1 guards 12345678 87654321
+getaffinity level 1 which 3 id 4 size 16 rc 3 carry 1 lo a5a5a5a5a5a5a5a5 hi a5a5a5a5a5a5a5a5 guards 123456789abcdef0 0fedcba987654321
+getid level 1 which 3 id 5 rc 0 carry 0 setid 0 guards 12345678 87654321
+getaffinity level 1 which 3 id 5 size 16 rc 0 carry 0 lo 00000000000000ff hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 1 which 2 id 198 rc 0 carry 0 setid 0 guards 12345678 87654321
+getaffinity level 1 which 2 id 198 size 16 rc 0 carry 0 lo 00000000000000ff hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 1 which 2 id -1 rc 0 carry 0 setid 0 guards 12345678 87654321
+getaffinity level 1 which 2 id -1 size 16 rc 0 carry 0 lo 00000000000000ff hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 1 which 1 id -1 rc 0 carry 0 setid 0 guards 12345678 87654321
+getaffinity level 1 which 1 id -1 size 16 rc 0 carry 0 lo 00000000000000ff hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 2 which 3 id 1 rc 0 carry 0 setid 1 guards 12345678 87654321
+getaffinity level 2 which 3 id 1 size 16 rc 0 carry 0 lo 00000000000000ff hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 2 which 3 id 2 rc 0 carry 0 setid 2 guards 12345678 87654321
+getaffinity level 2 which 3 id 2 size 16 rc 0 carry 0 lo 00000000000000c0 hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 2 which 3 id 3 rc 3 carry 1 setid -1 guards 12345678 87654321
+getaffinity level 2 which 3 id 3 size 16 rc 3 carry 1 lo a5a5a5a5a5a5a5a5 hi a5a5a5a5a5a5a5a5 guards 123456789abcdef0 0fedcba987654321
+getid level 2 which 3 id 4 rc 3 carry 1 setid -1 guards 12345678 87654321
+getaffinity level 2 which 3 id 4 size 16 rc 3 carry 1 lo a5a5a5a5a5a5a5a5 hi a5a5a5a5a5a5a5a5 guards 123456789abcdef0 0fedcba987654321
+getid level 2 which 3 id 5 rc 0 carry 0 setid 5 guards 12345678 87654321
+getaffinity level 2 which 3 id 5 size 16 rc 0 carry 0 lo 00000000000000ff hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 2 which 2 id 198 rc 0 carry 0 setid 2 guards 12345678 87654321
+getaffinity level 2 which 2 id 198 size 16 rc 0 carry 0 lo 00000000000000c0 hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 2 which 2 id -1 rc 0 carry 0 setid 2 guards 12345678 87654321
+getaffinity level 2 which 2 id -1 size 16 rc 0 carry 0 lo 00000000000000c0 hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 2 which 1 id -1 rc 0 carry 0 setid 2 guards 12345678 87654321
+getaffinity level 2 which 1 id -1 size 16 rc 0 carry 0 lo 00000000000000c0 hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 3 which 3 id 1 rc 0 carry 0 setid 1 guards 12345678 87654321
+getaffinity level 3 which 3 id 1 size 16 rc 0 carry 0 lo 00000000000000ff hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 3 which 3 id 2 rc 0 carry 0 setid 2 guards 12345678 87654321
+getaffinity level 3 which 3 id 2 size 16 rc 0 carry 0 lo 00000000000000c0 hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 3 which 3 id 3 rc 3 carry 1 setid -1 guards 12345678 87654321
+getaffinity level 3 which 3 id 3 size 16 rc 3 carry 1 lo a5a5a5a5a5a5a5a5 hi a5a5a5a5a5a5a5a5 guards 123456789abcdef0 0fedcba987654321
+getid level 3 which 3 id 4 rc 3 carry 1 setid -1 guards 12345678 87654321
+getaffinity level 3 which 3 id 4 size 16 rc 3 carry 1 lo a5a5a5a5a5a5a5a5 hi a5a5a5a5a5a5a5a5 guards 123456789abcdef0 0fedcba987654321
+getid level 3 which 3 id 5 rc 0 carry 0 setid 5 guards 12345678 87654321
+getaffinity level 3 which 3 id 5 size 16 rc 0 carry 0 lo 00000000000000ff hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 3 which 2 id 198 rc 22 carry 1 setid -1 guards 12345678 87654321
+getaffinity level 3 which 2 id 198 size 16 rc 0 carry 0 lo 00000000000000c0 hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 3 which 2 id -1 rc 22 carry 1 setid -1 guards 12345678 87654321
+getaffinity level 3 which 2 id -1 size 16 rc 0 carry 0 lo 00000000000000c0 hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+getid level 3 which 1 id -1 rc 22 carry 1 setid -1 guards 12345678 87654321
+getaffinity level 3 which 1 id -1 size 16 rc 0 carry 0 lo 00000000000000c0 hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321
+base rc 0 carry 0 setid 2
+getid level 2 which 3 id 2 rc 0 carry 0 setid 2 guards 12345678 87654321
+getaffinity level 2 which 3 id 2 size 16 rc 0 carry 0 lo 00000000000000c0 hi 0000000000000000 guards 123456789abcdef0 0fedcba987654321

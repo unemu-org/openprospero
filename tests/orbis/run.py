@@ -112,7 +112,7 @@ JAIL_PROBES = {
     "open-dev-disk": ((5,), ENOENT, 0),      # QEMU's virtio-blk root disk, vtbd0
     "open-dev-rootfs": ((5,), ENOENT, 0),    # the same disk through its GEOM label
     "cpuset-irq": ((488,), EPERM, 0),        # PRIV_SCHED_CPUSET_INTR
-    "cpuset-base": ((488,), EPERM, 0),       # own cpuset: set 1 natively, the jail's root set
+    "cpuset-base": ((488,), 0, 0),           # Orbis exec now owns a mutable jail child (op-mol.15)
     "sched-init": ((329,), EPERM, 0),        # PRIV_SCHED_SETPOLICY
     "nice-lower": ((96,), EACCES, 0),        # donice maps denied PRIV_SCHED_SETPRIORITY to EACCES
     "nice-other": ((96,), ESRCH, 0),         # setpriority of a prison0 pid: p_cansched
@@ -669,6 +669,18 @@ class Run:
         print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail and not ok else ""))
 
 
+def require_sony_cpus(r):
+    """Fail before any Sony image runs; Plan only records this first step."""
+    out = r.sh("sysctl hw.ncpu")
+    values = re.findall(r"^hw\.ncpu:\s*([0-9]+)\s*$", out, re.M)
+    ok = len(values) == 1 and int(values[0]) >= 8
+    r.check("Sony guests require at least 8 CPUs (hw.ncpu)", ok, out)
+    if not ok and not isinstance(r, Plan):
+        value = values[0] if len(values) == 1 else "unavailable or invalid"
+        raise RuntimeError(f"Sony guests require at least 8 CPUs: hw.ncpu={value}; "
+                           "boot with SMP=8 (logical-core remapping is not implemented)")
+
+
 def guest_checks(r, manifest):
     """Shared execution/packing plan. Commands never depend on guest output.
 
@@ -676,6 +688,7 @@ def guest_checks(r, manifest):
     Host oracles remain here and always examine fresh framed results.
     """
     if r.group("setup"):
+        require_sony_cpus(r)
         # The result channel is not a kernel console and only the session's script(1) holds it.
         o = r.sh("echo console=$(sysctl -n kern.console); fstat /dev/cuau1 /dev/ttyu1")
         active = result_of(o).get("console", "/").split("/")[0].split(",")
@@ -1022,6 +1035,16 @@ def guest_checks(r, manifest):
                      "echo freebsd-rc=$status", timeout=45)
             r.image("tests/orbis/images/" + image + ".c", o)
             r.check(f"{image}: all raw ABI checks and exit status", freebsd_class_ok(o, image), o)
+
+    if r.group("cpusets"):
+        o = r.sh(f"cd /root/orbis; {J} timeout -f -k 2 30"
+                 " ./cpusets_native ./cpusets; echo cpusets-rc=$?", timeout=40)
+        r.image("tests/orbis/images/cpusets.c", o)
+        r.check("Orbis named cpusets change real affinity and leave the native jailed parent unchanged",
+                rc_of(o).get("cpusets-rc") == 0
+                and line_in(o, "ok   native jailed base and root denial are unchanged")
+                and line_in(o, "ok   native admin assigned child survives Sony exec")
+                and not any(line.startswith("FAIL ") for line in o.splitlines()), o)
 
     if r.group("sysctl"):
         # op-gf6.9: no fork from Orbis; the native shell owns both processes.

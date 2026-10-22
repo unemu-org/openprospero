@@ -83,6 +83,21 @@ the pthreads extensions that libkernel expects.
 - Equeue and Sony filters: S03 (`op-5ry.7`).
 - Thread syscalls and umtx: S06 (`op-5ry.10`).
 
+
+## Amendments
+
+- **2026-10-22, CPU sets (op-mol.15, owner decision).**
+  - **What SysCore does.** It calls `cpuset_getid` on its own set, then `cpuset_setaffinity` with the system mask `0xc0` (`0xe0` in expand mode). It aborts if that fails.
+  - **Retail (MEASURED, `tests/experiments/t2_cpusets.expected`).** The root set is `0xff`. System processes live in set 2, which is `0xc0`. Budget kind 4 gives game processes `0x3f`.
+  - **Our implementation.**
+    - Each Orbis exec moves the process from the jail's root set into a jail-local child set, using native `cpuset(2)` semantics. Administrator-assigned children and 485 assignments are kept across exec.
+    - Set ids are the native ids visible in the jail, so `getid` output can be passed straight to `setaffinity`.
+    - Orbis `setaffinity` intersects the mask with the jail's CPUs and performs a native update. Empty intersections, protected roots and missing privileges keep their native errors.
+    - No privilege is relaxed and no FreeBSD patch is needed.
+  - **8 vCPUs.** Every VM that runs Sony code has 8 vCPUs, like the PS4, and the gate and S24 refuse fewer.
+  - **Not yet done.** Remapping the PS4's 8 logical cores onto hosts with fewer CPUs is a separate bead.
+  - Research: `docs/research/t2-cpuset.md`.
+
 ## Sources
 
 - orbsdk `abi/orbis_abi.h`; orbis-compat README §2 (Sony pthreads: attributes as 8-byte pointers).

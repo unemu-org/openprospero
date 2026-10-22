@@ -1208,6 +1208,22 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* cpuset */
+	case 484: {
+		struct cpuset_args *p = params;
+		uarg[a++] = (intptr_t)p->setid; /* cpusetid_t * */
+		*n_args = 1;
+		break;
+	}
+	/* cpuset_setid */
+	case 485: {
+		struct cpuset_setid_args *p = params;
+		iarg[a++] = p->which; /* cpuwhich_t */
+		iarg[a++] = p->id; /* id_t */
+		iarg[a++] = p->setid; /* cpusetid_t */
+		*n_args = 3;
+		break;
+	}
 	/* cpuset_getid */
 	case 486: {
 		struct cpuset_getid_args *p = params;
@@ -1229,9 +1245,9 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 5;
 		break;
 	}
-	/* cpuset_setaffinity */
+	/* orbis_cpuset_setaffinity */
 	case 488: {
-		struct cpuset_setaffinity_args *p = params;
+		struct orbis_cpuset_setaffinity_args *p = params;
 		iarg[a++] = p->level; /* cpulevel_t */
 		iarg[a++] = p->which; /* cpuwhich_t */
 		iarg[a++] = p->id; /* id_t */
@@ -3674,6 +3690,32 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* cpuset */
+	case 484:
+		switch (ndx) {
+		case 0:
+			p = "userland cpusetid_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* cpuset_setid */
+	case 485:
+		switch (ndx) {
+		case 0:
+			p = "cpuwhich_t";
+			break;
+		case 1:
+			p = "id_t";
+			break;
+		case 2:
+			p = "cpusetid_t";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* cpuset_getid */
 	case 486:
 		switch (ndx) {
@@ -3715,7 +3757,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* cpuset_setaffinity */
+	/* orbis_cpuset_setaffinity */
 	case 488:
 		switch (ndx) {
 		case 0:
@@ -5245,6 +5287,16 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* cpuset */
+	case 484:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* cpuset_setid */
+	case 485:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* cpuset_getid */
 	case 486:
 		if (ndx == 0 || ndx == 1)
@@ -5255,7 +5307,7 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
-	/* cpuset_setaffinity */
+	/* orbis_cpuset_setaffinity */
 	case 488:
 		if (ndx == 0 || ndx == 1)
 			p = "int";

@@ -1213,7 +1213,20 @@
 		    _In_z_ const char *path
 		);
 	}
-484-485	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.itioQwmJGys
+484	AUE_NULL	NOPROTO {
+		int cpuset(
+		    _Out_ cpusetid_t *setid
+		);
+	}
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.BiHHifIvX88
+485	AUE_NULL	NOPROTO {
+		int cpuset_setid(
+		    cpuwhich_t which,
+		    id_t id,
+		    cpusetid_t setid
+		);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1790]
 486	AUE_NULL	NOPROTO {
 		int cpuset_getid(
@@ -1233,14 +1246,14 @@
 		    _Out_ cpuset_t *mask
 		);
 	}
-; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17d0]
-488	AUE_NULL	NOPROTO {
-		int cpuset_setaffinity(
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17d0]
+488	AUE_NULL	STD {
+		int orbis_cpuset_setaffinity(
 		    cpulevel_t level,
 		    cpuwhich_t which,
 		    id_t id,
 		    size_t cpusetsize,
-		    _Out_ const cpuset_t *mask
+		    const cpuset_t *mask
 		);
 	}
 489	AUE_NULL	UNIMPL	nosys
