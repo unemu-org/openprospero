@@ -2301,28 +2301,48 @@ nr = 568
 name = "budget_create"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.BVafm-M0GNw"   # no stub; export BVafm-M0GNw reaches only syscall 568
 class = "sony"
-status = "missing"
+overrides_freebsd = true
+override_reason = "Sony budget ABI replaces FreeBSD funlinkat only in the Orbis table (t2-budgets.md)."
+# READ create is T3; T2 returns EOPNOTSUPP with a one-shot diagnostic. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+status = "partial"
+proto = "int orbis_budget_create(_In_z_ const char *name, int ptype, _In_ const void *entries, int count, _Out_ void *granted);"
+test = "tests/orbis/images/budget.c#568 create returns EOPNOTSUPP"
 
 [[syscall]]
 nr = 569
 name = "budget_delete"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.vs+KPSoE7AM"   # no stub; export vs+KPSoE7AM reaches only syscall 569
 class = "sony"
-status = "missing"
+overrides_freebsd = true
+override_reason = "Sony budget ABI replaces FreeBSD copy_file_range only in the Orbis table (t2-budgets.md)."
+# READ delete is T3; T2 returns EOPNOTSUPP with a one-shot diagnostic. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+status = "partial"
+proto = "int orbis_budget_delete(int id);"
+test = "tests/orbis/images/budget.c#569 delete returns EOPNOTSUPP"
 
 [[syscall]]
 nr = 570
 name = "budget_get"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.85QMKsnns2o"   # no stub; export 85QMKsnns2o reaches only syscall 570 (also TQxbrxPdIxU)
 class = "sony"
-status = "missing"
+overrides_freebsd = true
+override_reason = "Sony budget ABI replaces FreeBSD __sysctlbyname only in the Orbis table (t2-budgets.md)."
+# MEASURED 24-byte kind/flag,limit,used entries; truncation; -1 ESRCH. Used snapshots ASSUMED; reporting only. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+status = "partial"
+proto = "int orbis_budget_get(int id, _Out_ void *entries, _Inout_ int *count);"
+test = "tests/orbis/images/budget.c#570 returns every measured system and limit table word"
 
 [[syscall]]
 nr = 571
 name = "budget_set"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.nzuKTmqQFXY"   # no stub; export nzuKTmqQFXY reaches only syscall 571
 class = "sony"
-status = "missing"
+overrides_freebsd = true
+override_reason = "Sony budget ABI replaces FreeBSD shm_open2 only in the Orbis table (t2-budgets.md)."
+# READ SysCore joins inherited budget before exec. T2 own membership only; foreign existing EPERM and absent ESRCH ASSUMED. ADR-013 amendment. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+status = "partial"
+proto = "int orbis_budget_set(int id);"
+test = "tests/orbis/images/budget.c#571 assignment in child survives exec"
 
 [[syscall]]
 nr = 572
@@ -2569,7 +2589,10 @@ nr = 609
 name = "budget_getid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.OX9wtyjVAJY"   # no stub; export OX9wtyjVAJY reaches only syscall 609
 class = "sony"
-status = "missing"
+# MEASURED PS4 11.00: no arguments, id in rax, rdi untouched. Delivered with 571. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+status = "partial"
+proto = "int orbis_budget_getid(void);"
+test = "tests/orbis/images/budget.c#609 ignores rdi and returns system budget zero"
 
 [[syscall]]
 nr = 610
@@ -2578,8 +2601,9 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.fou
 class = "sony"
 # READ: sceKernelGetProcessType (0x233e0) returns rax of 610(pid); libc 11.00 passes getpid()
 # and -1. MEASURED on a PS4 11.00 title (m3_authinfo.app.expected): getpid() and -1 give 0, 0
-# fails ENOSYS. Type from the policy until budgets exist. docs/research/m3-authinfo.md.
-status = "partial"  # process type from the authinfo policy, not from a budget
+# fails ENOSYS. Effective budget type; unassigned images use the authinfo policy default.
+# MEASURED 610(-1)=650(0)=2 in the elevated system host (t2_budget.expected).
+status = "partial"  # default/title budgets and permissions remain ASSUMED
 proto = "int orbis_budget_get_ptype(int pid);"
 test = "tests/orbis/images/authinfo.c#610 returns the process type for getpid and -1, ENOSYS for 0"
 
@@ -2858,7 +2882,10 @@ nr = 650
 name = "budget_get_ptype_of_budget"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.4P1e01mbenA"   # no stub; export 4P1e01mbenA reaches only syscall 650
 class = "sony"
-status = "missing"
+# MEASURED 650(0)=2; jail-tree table. Other defaults and absent-id ESRCH ASSUMED. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+status = "partial"
+proto = "int orbis_budget_get_ptype_of_budget(int id);"
+test = "tests/orbis/images/budget.c#650 returns system budget type two"
 
 [[syscall]]
 nr = 651

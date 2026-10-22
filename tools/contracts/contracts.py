@@ -5,7 +5,8 @@ Reads contracts/<personality>/*.toml, orbdata at the commit in contracts/orbdata
 abi/orbis_abi.h at the commit in contracts/orbsdk.lock and FreeBSD at the commit in tools/pins,
 all only through git (never a working copy). Generates kernel/sys/compat/<personality>/
 syscalls.master, kernel/sys/compat/sce/sce_authinfo_policy.h from runtime/policies/authinfo.toml
-(authinfo.py, op-gf6.5), for every header named in types.toml a <header>_layout.h of _Static_assert
+(authinfo.py, op-gf6.5), sce_budget_policy.h from runtime/policies/budgets.toml
+(budgets.py, op-mol.13; checked against the console fixture), for every header named in types.toml a <header>_layout.h of _Static_assert
 lines, and compat/<personality>/<personality>_freebsd_layout.h for FreeBSD's own types
 (docs/research/m1-struct-layouts.md); checks that every fact holds and that the committed files
 are what the contracts generate; prints a coverage report.
@@ -37,6 +38,7 @@ CLASSES = ("freebsd", "adapter", "sony")
 STATUSES = ("missing", "partial", "implemented")
 
 
+import budgets  # runtime/policies/budgets.toml, op-mol.13
 import authinfo  # noqa: E402  (runtime/policies/authinfo.toml, op-gf6.5)
 import source  # noqa: E402  (the package's C and Python source reader)
 from facts import (  # noqa: E402,F401  (the package's facts module, re-exported)
@@ -977,6 +979,8 @@ class Inputs:
         self.structs = load_toml(types, "struct") if os.path.exists(types) else []
         with open(os.path.join(repo, authinfo.POLICY), encoding="utf-8") as f:
             self.authinfo = f.read()
+        with open(os.path.join(repo, budgets.POLICY), encoding="utf-8") as f:
+            self.budgets = f.read()
 
     def freebsd_master(self):
         return parse_master(self.freebsd.read("sys/kern/syscalls.master").decode())
@@ -1041,7 +1045,11 @@ def generate(inp):
         files[layout_path(header)] = gen_layout(header, structs)
     policy = authinfo.load(inp.authinfo)
     authinfo.check_fixtures(policy, inp.repo)
+    if any(e[3] not in range(4) for e in [policy["default"],
+                                          *(e for _, e in policy["binaries"])]):
+        raise ContractError("budgets", "authinfo policy type must have a budget limit table (0..3)")
     files[authinfo.HEADER] = authinfo.gen(policy)
+    files[budgets.HEADER] = budgets.gen(budgets.load(inp.budgets, inp.repo))
     return files
 
 

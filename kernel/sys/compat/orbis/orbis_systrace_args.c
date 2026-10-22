@@ -1525,6 +1525,40 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
+	/* orbis_budget_create */
+	case 568: {
+		struct orbis_budget_create_args *p = params;
+		uarg[a++] = (intptr_t)p->name; /* const char * */
+		iarg[a++] = p->ptype; /* int */
+		uarg[a++] = (intptr_t)p->entries; /* const void * */
+		iarg[a++] = p->count; /* int */
+		uarg[a++] = (intptr_t)p->granted; /* void * */
+		*n_args = 5;
+		break;
+	}
+	/* orbis_budget_delete */
+	case 569: {
+		struct orbis_budget_delete_args *p = params;
+		iarg[a++] = p->id; /* int */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_budget_get */
+	case 570: {
+		struct orbis_budget_get_args *p = params;
+		iarg[a++] = p->id; /* int */
+		uarg[a++] = (intptr_t)p->entries; /* void * */
+		uarg[a++] = (intptr_t)p->count; /* int * */
+		*n_args = 3;
+		break;
+	}
+	/* orbis_budget_set */
+	case 571: {
+		struct orbis_budget_set_args *p = params;
+		iarg[a++] = p->id; /* int */
+		*n_args = 1;
+		break;
+	}
 	/* orbis_is_in_sandbox */
 	case 585: {
 		*n_args = 0;
@@ -1651,6 +1685,11 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* orbis_budget_getid */
+	case 609: {
+		*n_args = 0;
+		break;
+	}
 	/* orbis_budget_get_ptype */
 	case 610: {
 		struct orbis_budget_get_ptype_args *p = params;
@@ -1684,6 +1723,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		iarg[a++] = p->index; /* int */
 		uarg[a++] = (intptr_t)p->out; /* void ** */
 		*n_args = 3;
+		break;
+	}
+	/* orbis_budget_get_ptype_of_budget */
+	case 650: {
+		struct orbis_budget_get_ptype_of_budget_args *p = params;
+		iarg[a++] = p->id; /* int */
+		*n_args = 1;
 		break;
 	}
 	/* orbis_blockpool_open */
@@ -4256,6 +4302,64 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_budget_create */
+	case 568:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "userland const void *";
+			break;
+		case 3:
+			p = "int";
+			break;
+		case 4:
+			p = "userland void *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_budget_delete */
+	case 569:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_budget_get */
+	case 570:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland void *";
+			break;
+		case 2:
+			p = "userland int *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_budget_set */
+	case 571:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_is_in_sandbox */
 	case 585:
 		break;
@@ -4455,6 +4559,9 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_budget_getid */
+	case 609:
+		break;
 	/* orbis_budget_get_ptype */
 	case 610:
 		switch (ndx) {
@@ -4511,6 +4618,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "userland void **";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_budget_get_ptype_of_budget */
+	case 650:
+		switch (ndx) {
+		case 0:
+			p = "int";
 			break;
 		default:
 			break;
@@ -5462,6 +5579,26 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_budget_create */
+	case 568:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_budget_delete */
+	case 569:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_budget_get */
+	case 570:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_budget_set */
+	case 571:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_is_in_sandbox */
 	case 585:
 	/* orbis_dmem_container */
@@ -5533,6 +5670,8 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_budget_getid */
+	case 609:
 	/* orbis_budget_get_ptype */
 	case 610:
 		if (ndx == 0 || ndx == 1)
@@ -5550,6 +5689,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* dynlib_get_obj_member */
 	case 649:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_budget_get_ptype_of_budget */
+	case 650:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

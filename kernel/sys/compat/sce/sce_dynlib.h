@@ -296,7 +296,10 @@ struct sce_proc {
 	u_int		umtx_logged[2];	/* atomic one-shot ABI diagnostics */
 	uint8_t		appinfo[SCE_APPINFO_SIZE]; /* opaque, zero at exec; sp->lock */
 	struct sce_authinfo authinfo;	/* from the policy at exec; sp->lock */
-	int		ptype;		/* 610 process type, policy; sp->lock */
+	int		ptype;		/* 610 effective budget/policy type; sp->lock */
+	struct sce_budget *budget; /* owns domain reference; sp->lock */
+	bool		budget_set;	/* explicit 571: preserve across exec */
+	u_int		budget_logged; /* atomic one-shot diagnostics */
 	uint32_t	proc_type_flags; /* 612 flag word, policy; sp->lock */
 	bool		title;		/* default (title) profile; sp->lock */
 	struct sce_evf_owner *evf; /* event flags, image lifetime */

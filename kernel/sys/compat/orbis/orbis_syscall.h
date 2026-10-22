@@ -199,6 +199,10 @@
 #define	ORBIS_SYS_orbis_osem_cancel	556
 #define	ORBIS_SYS_orbis_namedobj_create	557
 #define	ORBIS_SYS_orbis_namedobj_delete	558
+#define	ORBIS_SYS_orbis_budget_create	568
+#define	ORBIS_SYS_orbis_budget_delete	569
+#define	ORBIS_SYS_orbis_budget_get	570
+#define	ORBIS_SYS_orbis_budget_set	571
 #define	ORBIS_SYS_orbis_is_in_sandbox	585
 #define	ORBIS_SYS_orbis_dmem_container	586
 #define	ORBIS_SYS_orbis_get_authinfo	587
@@ -215,10 +219,12 @@
 #define	ORBIS_SYS_orbis_randomized_path	602
 #define	ORBIS_SYS_orbis_workaround8849	605
 #define	ORBIS_SYS_dynlib_get_info_ex	608
+#define	ORBIS_SYS_orbis_budget_getid	609
 #define	ORBIS_SYS_orbis_budget_get_ptype	610
 #define	ORBIS_SYS_orbis_get_proc_type_info	612
 #define	ORBIS_SYS_orbis_ipmimgr_call	622
 #define	ORBIS_SYS_dynlib_get_obj_member	649
+#define	ORBIS_SYS_orbis_budget_get_ptype_of_budget	650
 #define	ORBIS_SYS_orbis_blockpool_open	653
 #define	ORBIS_SYS_orbis_blockpool_map	654
 #define	ORBIS_SYS_orbis_blockpool_unmap	655

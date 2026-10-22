@@ -29,7 +29,11 @@ def source():
     dmem = (SCE / 'sce_dmem.c').read_text()
     pool = dmem[dmem.index('void\nsce_dmem_init('):dmem.index('/* No fd owns a domain:')]
     named = re.sub(r'^#include[^\n]*\n', '', (SCE / 'sce_namedobj.c').read_text(), flags=re.M)
-    return (test_namedobj.SHIM + state + pool + lifecycle + named +
+    budget = (SCE / 'sce_budget.c').read_text()
+    transfer = budget[budget.index('struct sce_budget *\nsce_budget_exec_hold('):
+                      budget.index('/* As with EVF/IPMI')]
+    return (test_namedobj.SHIM + state + pool + lifecycle +
+            '#define sx_slock sx_xlock\n#define sx_sunlock sx_xunlock\n' + transfer + named +
             'int allocations(int kind) { return live[kind]; }\n' +
             (REPO / 'tests/orbis/host/emuldata.c').read_text())
 
@@ -55,6 +59,10 @@ class EmulDataOwnership(unittest.TestCase):
         imgact = (SCE / 'imgact_sce.c').read_text()
         self.assertIn('sp = sce_proc_exec(imgp->proc);', imgact)
         self.assertNotIn('sce_proc_get(imgp->proc)', imgact)
+        self.assertLess(imgact.index('budget = sce_budget_exec_hold(imgp->proc);'),
+                        imgact.index('exec_new_vmspace(imgp, sv)'))
+        self.assertIn('sp->budget = budget;', imgact)
+        self.assertIn('sce_budget_drop(budget);', imgact)
         refusal = imgact.index('SV_PROC_ABI(imgp->proc) != SV_ABI_FREEBSD')
         self.assertLess(refusal, imgact.index('exec_new_vmspace(imgp, sv)'))
 

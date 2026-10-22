@@ -80,6 +80,10 @@ static void sce_ipmi_detach(struct sce_ipmi_owner *ipmi) {
  assert(!sce_locked);
  if(ipmi) { ipmi_detaches++;free(ipmi,0); }
 }
+/* Kernel budget primitives doubled in the general lifetime harness. */
+struct sce_budget { unsigned int refs; };
+static void __attribute__((unused)) sce_budget_hold(struct sce_budget *b) { if(b) b->refs++; }
+static void sce_budget_drop(struct sce_budget *b) { if(b && --b->refs==0) free(b,0); }
 struct vm_object { int refs; };
 static void vm_object_deallocate(struct vm_object *o) {
  if(o && --o->refs == 0) free(o,0);

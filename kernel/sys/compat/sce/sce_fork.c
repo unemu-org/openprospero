@@ -17,6 +17,7 @@
 #include <vm/vm_map.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_budget.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 
@@ -137,6 +138,9 @@ sce_process_fork(void *arg __unused, struct proc *parent, struct proc *child,
 	sx_slock(&sp->lock);
 	copy->authinfo = sp->authinfo;
 	copy->ptype = sp->ptype;
+	copy->budget = sp->budget;
+	copy->budget_set = sp->budget_set;
+	sce_budget_hold(copy->budget);
 	copy->proc_type_flags = sp->proc_type_flags;
 	copy->title = sp->title;
 	memcpy(copy->appinfo, sp->appinfo, sizeof(copy->appinfo));
@@ -159,8 +163,7 @@ sce_process_fork(void *arg __unused, struct proc *parent, struct proc *child,
 		vm_map_unlock_read(&pvm->vm_map);
 		child->p_vmspace->vm_ssize = ssize;
 	}
-	/* Handle tables, event knlist and P2P seed were initialized empty. No
-	 * separate budget identity field exists in sce_proc today. */
+	/* Handle tables, event knlist and P2P seed were initialized empty. */
 	/* p_emuldata lies outside fork1's zero and copy ranges of struct proc,
 	 * so the child's field still holds what the proc_zone item last held.
 	 * Exit hooks detach and clear it (sce_proc_free, other ABIs alike) and

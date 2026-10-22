@@ -42,6 +42,7 @@
 #include <vm/vm_extern.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_budget.h>
 #include <compat/sce/sce_dipsw.h>
 #include <compat/sce/sce_metadbg.h>
 #include <compat/sce/sce_dynlib.h>
@@ -186,6 +187,7 @@ imgact_sce(struct image_params *imgp)
 	uint32_t magic;
 	struct sysentvec *sv;
 	struct sce_proc *sp;
+	struct sce_budget *budget;
 	struct sce_obj *obj, *libkernel = NULL;
 	vm_offset_t entry;
 	struct thread *td = curthread;
@@ -255,8 +257,12 @@ imgact_sce(struct image_params *imgp)
 	}
 
 	VOP_UNLOCK(imgp->vp);
+	/* ADR-013 amendment: retain only explicit 571 identity across the
+	 * old sysvec hook; it frees every other field of the old sce_proc. */
+	budget = sce_budget_exec_hold(imgp->proc);
 	error = exec_new_vmspace(imgp, sv);
 	if (error != 0) {
+		sce_budget_drop(budget);
 		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 		return (error);
 	}
@@ -272,6 +278,8 @@ imgact_sce(struct image_params *imgp)
 	 */
 	sp = sce_proc_exec(imgp->proc);
 	sx_xlock(&sp->lock);
+	sp->budget = budget; /* transfer the temporary exec reference */
+	sp->budget_set = budget != NULL;
 	sx_xlock(&sp->aspace->lock);
 	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	error = sce_dynlib_load(td, sp, imgp->vp,
@@ -315,6 +323,8 @@ imgact_sce(struct image_params *imgp)
 		sce_dynlib_unload_after(td, sp, NULL);
 	sx_xunlock(&sp->aspace->lock);
 	sx_xunlock(&sp->lock);
+	if (error == 0 && budget == NULL)
+		sce_budget_default(td, sp);
 	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	/*
 	 * exec_map_stack() places the stack and the shared page by

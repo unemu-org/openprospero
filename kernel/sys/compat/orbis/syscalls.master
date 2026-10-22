@@ -1512,7 +1512,38 @@
 		    int type
 		);
 	}
-559-584	AUE_NULL	UNIMPL	nosys
+559-567	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.BVafm-M0GNw
+568	AUE_NULL	STD {
+		int orbis_budget_create(
+		    _In_z_ const char *name,
+		    int ptype,
+		    _In_ const void *entries,
+		    int count,
+		    _Out_ void *granted
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.vs+KPSoE7AM
+569	AUE_NULL	STD {
+		int orbis_budget_delete(
+		    int id
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.85QMKsnns2o
+570	AUE_NULL	STD {
+		int orbis_budget_get(
+		    int id,
+		    _Out_ void *entries,
+		    _Inout_ int *count
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.nzuKTmqQFXY
+571	AUE_NULL	STD {
+		int orbis_budget_set(
+		    int id
+		);
+	}
+572-584	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c30]
 585	AUE_NULL	STD {
 		int orbis_is_in_sandbox(void);
@@ -1628,7 +1659,10 @@
 		    _Out_ void *info
 		);
 	}
-609	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.OX9wtyjVAJY
+609	AUE_NULL	STD {
+		int orbis_budget_getid(void);
+	}
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1ed0]
 610	AUE_NULL	STD {
 		int orbis_budget_get_ptype(
@@ -1663,7 +1697,13 @@
 		    _Out_ void **out
 		);
 	}
-650-652	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.4P1e01mbenA
+650	AUE_NULL	STD {
+		int orbis_budget_get_ptype_of_budget(
+		    int id
+		);
+	}
+651-652	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2350]
 653	AUE_NULL	STD {
 		int orbis_blockpool_open(

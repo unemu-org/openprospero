@@ -167,6 +167,19 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
 
 - Which numbers have FreeBSD semantics and which have their own: S06 (`op-5ry.10`).
 
+- **2026-10-22, Sony budgets (op-mol.13).**
+  - **Where they live.** Budget objects live in a jail-tree OSD domain. Descendant jails share it, and separate jail trees are independent.
+  - **What T2 reports.** The system budget 0 and the four process-type limit tables measured on a PS4 11.00 (`tests/experiments/t2_budget.expected`). They are seeded from `runtime/policies/budgets.toml`, and the contracts check them against that console fixture.
+  - **Not yet implemented.** Resource enforcement and live usage accounting. Reported system usage is an assumed snapshot.
+  - **Membership.** It is process identity in `sce_proc`: fork copies it, and membership set by 571 survives Sony exec (ADR-013 amendment, 2026-10-22). An exec with no assignment takes the authinfo policy default.
+  - **Syscalls.**
+    - 609 returns the budget id in `rax`.
+    - 570 returns the tables, truncated to the requested count. Id -1 gives ESRCH, and ids -2..-5 give the limit tables.
+    - 610 and 650 report process types.
+    - 571 may only join the inherited budget; other moves get named errors.
+    - 568 and 569 (create and delete) return a named EOPNOTSUPP until T3.
+  - Research: `docs/research/t2-budgets.md`.
+
 ## Sources
 
 - orbatlas ATL-88, `.research/kernel-interfaces-survey.md`.

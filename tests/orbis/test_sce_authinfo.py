@@ -66,9 +66,11 @@ SHIM = r"""
 #define FOLLOW 0
 #define UIO_USERSPACE 0
 struct sx { int locked; };
+struct sce_budget { int ptype; };
+static int sce_budget_ptype(const struct sce_budget *b) { return b->ptype; }
 struct sce_proc {
  struct sx lock; struct sce_authinfo authinfo; int ptype; uint32_t proc_type_flags; bool title;
- int refs;
+ int refs; struct sce_budget *budget;
 };
 struct mount;
 struct vnode {
@@ -226,6 +228,10 @@ int get(int pid, void *buf) {
  td.td_retval[0] = -7; return settle(sys_orbis_get_authinfo(&td, &a));
 }
 int title(void) { return self_state.title; }
+void assigned_budget(int ptype) {
+ static struct sce_budget b;
+ b.ptype=ptype; self_state.budget=ptype<0?NULL:&b;
+}
 int ptype(int pid, long *out) {
  struct orbis_budget_get_ptype_args a = { pid };
  int r = settle(sys_orbis_budget_get_ptype(&td, &a)); *out = td.td_retval[0]; return r;
@@ -317,6 +323,16 @@ class Authinfo(unittest.TestCase):
                 self.assertEqual(self.lib.title(), profile is DEFAULT)
                 self.assertEqual(self.lib.held(), 0)
         self.assertEqual(self.lib.logged(), 0)
+
+    def test_assigned_membership_changes_ptype_without_changing_image_profile(self):
+        self.lib.assigned_budget(2)
+        self.lib.exec_path(b'/app0/eboot.bin')
+        expected = (*DEFAULT[:3], 2, DEFAULT[4])
+        self.assert_profile(expected)
+        self.assertTrue(self.lib.title())
+        self.lib.assigned_budget(-1)
+        self.lib.exec_path(b'/app0/eboot.bin')
+        self.assert_profile(DEFAULT)
 
     def test_walk_stops_at_the_jail_root_vnode(self):
         for root, path, profile in (

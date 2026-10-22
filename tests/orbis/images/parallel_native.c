@@ -13,7 +13,7 @@
 #define NR_SIGACTION 416
 #define NR_SETCRED 591
 #define NR_PDWAIT 601
-#define NR_PAST_FREEBSD 650
+#define NR_PAST_FREEBSD 1023
 #define SIGSYS 12
 #define SIG_IGN 1
 #define WEXITED 16
@@ -119,7 +119,7 @@ int main(long *ap)
         number(f ? "native: kldload(\"\") errno " : "native: kldload(\"\") returned ", r);
         check(f && r == KLDLOAD_EMPTY_ERRNO, "parallel: 304 is kldload: an empty name fails as FreeBSD says");
         r = sc6(NR_PAST_FREEBSD, 0, 0, 0, 0, 0, 0, &f);
-        check(f && r == ENOSYS, "parallel: 650 fails ENOSYS, SIGSYS ignored");
+        check(f && r == ENOSYS, "parallel: 1023 fails ENOSYS, SIGSYS ignored");
     }
     return fails;
 }

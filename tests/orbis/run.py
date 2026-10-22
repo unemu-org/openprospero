@@ -49,6 +49,7 @@ from smoke import Channel, Console  # noqa: E402
 import klog  # noqa: E402
 import evf_guest
 import sema_guest
+import budget_guest
 import fork_guest
 import ipmi_guest  # noqa: E402
 import title_guest  # noqa: E402
@@ -797,6 +798,9 @@ def guest_checks(r, manifest):
         evf_guest.check_evf(r, rc_of, J)
     if r.group("sema"):
         sema_guest.check_sema(r, rc_of, J)
+
+    if r.group("budget"):
+        budget_guest.check_budget(r, rc_of, J)
 
     if r.group("fork"):
         fork_guest.check_fork(r, rc_of, J)

@@ -16,7 +16,7 @@
 /* kldload: FreeBSD's, withheld from Sony processes (op-5xv.8); never live for Orbis. */
 #define ENOSYS_PROBE_KLDLOAD 304
 /* Past the end of FreeBSD's table; Sony's budget_get_ptype_of_budget, not live. */
-#define NR_PAST_FREEBSD 650
+#define NR_PAST_FREEBSD 1023
 #define ESRCH 3
 #define EVFILT_READ (-1)
 #define EV_ADD 0x0001
@@ -91,7 +91,7 @@ int main(long *ap)
         r = sc6(ENOSYS_PROBE_KLDLOAD, (i64)"", 0, 0, 0, 0, 0, &f);
         check(f && r == ENOSYS, "parallel: 304 kldload fails ENOSYS, no signal");
         r = sc6(NR_PAST_FREEBSD, 0, 0, 0, 0, 0, 0, &f);
-        check(f && r == ENOSYS, "parallel: 650 fails ENOSYS, no signal");
+        check(f && r == ENOSYS, "parallel: 1023 fails ENOSYS, no signal");
     }
     return fails;
 }

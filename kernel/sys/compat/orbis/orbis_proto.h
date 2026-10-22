@@ -236,6 +236,24 @@ struct orbis_namedobj_delete_args {
 	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
 	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
 };
+struct orbis_budget_create_args {
+	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
+	char ptype_l_[PADL_(int)]; int ptype; char ptype_r_[PADR_(int)];
+	char entries_l_[PADL_(const void *)]; const void * entries; char entries_r_[PADR_(const void *)];
+	char count_l_[PADL_(int)]; int count; char count_r_[PADR_(int)];
+	char granted_l_[PADL_(void *)]; void * granted; char granted_r_[PADR_(void *)];
+};
+struct orbis_budget_delete_args {
+	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
+};
+struct orbis_budget_get_args {
+	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
+	char entries_l_[PADL_(void *)]; void * entries; char entries_r_[PADR_(void *)];
+	char count_l_[PADL_(int *)]; int * count; char count_r_[PADR_(int *)];
+};
+struct orbis_budget_set_args {
+	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
+};
 struct orbis_is_in_sandbox_args {
 	syscallarg_t dummy;
 };
@@ -304,6 +322,9 @@ struct dynlib_get_info_ex_args {
 	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
 	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
 };
+struct orbis_budget_getid_args {
+	syscallarg_t dummy;
+};
 struct orbis_budget_get_ptype_args {
 	char pid_l_[PADL_(int)]; int pid; char pid_r_[PADR_(int)];
 };
@@ -322,6 +343,9 @@ struct dynlib_get_obj_member_args {
 	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
 	char index_l_[PADL_(int)]; int index; char index_r_[PADR_(int)];
 	char out_l_[PADL_(void **)]; void ** out; char out_r_[PADR_(void **)];
+};
+struct orbis_budget_get_ptype_of_budget_args {
+	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
 };
 struct orbis_blockpool_open_args {
 	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
@@ -386,6 +410,10 @@ int	sys_orbis_osem_post(struct thread *, struct orbis_osem_post_args *);
 int	sys_orbis_osem_cancel(struct thread *, struct orbis_osem_cancel_args *);
 int	sys_orbis_namedobj_create(struct thread *, struct orbis_namedobj_create_args *);
 int	sys_orbis_namedobj_delete(struct thread *, struct orbis_namedobj_delete_args *);
+int	sys_orbis_budget_create(struct thread *, struct orbis_budget_create_args *);
+int	sys_orbis_budget_delete(struct thread *, struct orbis_budget_delete_args *);
+int	sys_orbis_budget_get(struct thread *, struct orbis_budget_get_args *);
+int	sys_orbis_budget_set(struct thread *, struct orbis_budget_set_args *);
 int	sys_orbis_is_in_sandbox(struct thread *, struct orbis_is_in_sandbox_args *);
 int	sys_orbis_dmem_container(struct thread *, struct orbis_dmem_container_args *);
 int	sys_orbis_get_authinfo(struct thread *, struct orbis_get_authinfo_args *);
@@ -402,10 +430,12 @@ int	sys_orbis_mdbg_service(struct thread *, struct orbis_mdbg_service_args *);
 int	sys_orbis_randomized_path(struct thread *, struct orbis_randomized_path_args *);
 int	sys_orbis_workaround8849(struct thread *, struct orbis_workaround8849_args *);
 int	sys_dynlib_get_info_ex(struct thread *, struct dynlib_get_info_ex_args *);
+int	sys_orbis_budget_getid(struct thread *, struct orbis_budget_getid_args *);
 int	sys_orbis_budget_get_ptype(struct thread *, struct orbis_budget_get_ptype_args *);
 int	sys_orbis_get_proc_type_info(struct thread *, struct orbis_get_proc_type_info_args *);
 int	sys_orbis_ipmimgr_call(struct thread *, struct orbis_ipmimgr_call_args *);
 int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args *);
+int	sys_orbis_budget_get_ptype_of_budget(struct thread *, struct orbis_budget_get_ptype_of_budget_args *);
 int	sys_orbis_blockpool_open(struct thread *, struct orbis_blockpool_open_args *);
 int	sys_orbis_blockpool_map(struct thread *, struct orbis_blockpool_map_args *);
 int	sys_orbis_blockpool_unmap(struct thread *, struct orbis_blockpool_unmap_args *);
@@ -507,6 +537,10 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_osem_cancel	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_namedobj_create	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_namedobj_delete	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_budget_create	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_budget_delete	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_budget_get	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_budget_set	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_is_in_sandbox	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_dmem_container	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_get_authinfo	AUE_NULL
@@ -523,10 +557,12 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_randomized_path	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_workaround8849	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_info_ex	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_budget_getid	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get_ptype	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_get_proc_type_info	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_ipmimgr_call	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_obj_member	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_budget_get_ptype_of_budget	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_blockpool_open	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_blockpool_map	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_blockpool_unmap	AUE_NULL

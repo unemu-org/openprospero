@@ -71,11 +71,14 @@ static struct sce_proc *
 exec_sony(int onexec_old)
 {
 	struct sce_proc *sp;
+	struct sce_budget *budget = sce_budget_exec_hold(&proc);
 
 	if (proc.p_sysent == SONY && onexec_old)
 		sce_proc_free(&proc);		/* orbis_onexec_old */
 	sp = sce_proc_exec(&proc);
 	assert(proc.p_emuldata == sp && fresh(sp));
+	sp->budget = budget;
+	sp->budget_set = budget != NULL;
 	proc.p_sysent = SONY;
 	return (sp);
 }
@@ -158,6 +161,32 @@ sony_to_sony(int onexec_old)
 	    !allocations(2));
 }
 
+/* The production capture runs before the old sysvec frees state. Both
+ * the old reader and new image can outlive one another independently. */
+static void
+explicit_budget_exec(void)
+{
+	struct sce_proc *old, *reader, *sp;
+	struct sce_budget *b;
+
+	proc.p_sysent = SONY;
+	proc.p_emuldata = NULL;
+	populate();
+	old = sce_proc_get(&proc);
+	b = malloc(sizeof(*b), 0, M_WAITOK | M_ZERO);
+	b->refs = 1;
+	old->budget = b;
+	assert(sce_budget_exec_hold(&proc) == NULL); /* unassigned */
+	old->budget_set = true;
+	reader = hold();
+	sp = exec_sony(1);
+	assert(sp != old && sp->budget == b && sp->budget_set && b->refs == 2);
+	sce_proc_release(reader);
+	assert(b->refs == 1);
+	sce_proc_free(&proc);
+	assert(!allocations(0) && !allocations(1) && !allocations(2));
+}
+
 static void
 sony_without_state(void)
 {
@@ -200,6 +229,7 @@ main(void)
 		sony_to_sony(1);
 		sony_to_sony(0);	/* sce_proc_exec frees if onexec_old did not */
 		sony_without_state();
+		explicit_budget_exec();
 	}
 	assert(get_on_native_aborts());
 	assert(!evf_detaches && !sema_detaches && !ipmi_detaches);

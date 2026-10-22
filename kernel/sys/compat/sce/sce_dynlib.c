@@ -45,6 +45,7 @@
 #include <crypto/sha1.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_budget.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/sce/sce_ipmi.h>
 #include <compat/sce/sce_evf.h>
@@ -283,6 +284,7 @@ sce_proc_release(struct sce_proc *sp)
 {
 	if (!refcount_release(&sp->refs))
 		return;
+	sce_budget_drop(sp->budget);
 	sce_aspace_release(sp->aspace);
 	sce_namedobj_destroy(&sp->namedobjs);
 	knlist_destroy(&sp->events);

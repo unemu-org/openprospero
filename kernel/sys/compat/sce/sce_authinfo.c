@@ -33,6 +33,7 @@
 #include <sys/vnode.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_budget.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/sce/sce_authinfo.h>
 #include <compat/sce/sce_authinfo_policy.h>
@@ -155,7 +156,7 @@ sce_authinfo_exec(struct thread *td, struct sce_proc *sp, struct vnode *vp)
 	sx_assert(&sp->lock, SA_XLOCKED);
 	pol = sce_authinfo_policy(td, vp);
 	sce_authinfo_fill(&sp->authinfo, pol);
-	sp->ptype = pol->ptype;
+	sp->ptype = sp->budget != NULL ? sce_budget_ptype(sp->budget) : pol->ptype;
 	sp->proc_type_flags = pol->proc_type_flags;
 	sp->title = pol == &sce_authinfo_default;
 }
@@ -236,7 +237,7 @@ sce_authinfo_proc_type_flags(struct thread *td, uint32_t *flagsp)
 	return (0);
 }
 
-/* 610 budget_get_ptype(pid): the process type in rax (from the policy). */
+/* 610 budget_get_ptype(pid): the effective budget type in rax; policy default until assigned. */
 int
 sys_orbis_budget_get_ptype(struct thread *td,
     struct orbis_budget_get_ptype_args *uap)

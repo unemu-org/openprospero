@@ -8,6 +8,8 @@ static void seed(void) {
  memset(&sp->authinfo,0xa7,sizeof(sp->authinfo));
  memset(sp->appinfo,0x32,sizeof(sp->appinfo));
  parent_vm.snapshot=90;
+ sp->budget=malloc(sizeof(*sp->budget),0,M_WAITOK|M_ZERO);
+ sp->budget->refs=1; sp->budget_set=true;
  sp->ptype=5; sp->proc_type_flags=0x1234; sp->title=true;
  memset(sp->net_p2p_seed,1,sizeof(sp->net_p2p_seed)); sp->net_p2p_seed_set=true;
  sa->next_handle=90; sa->next_tls_index=6; sa->static_tls_size=123;
@@ -32,6 +34,8 @@ static void seed(void) {
 }
 static void identity(void) {
  assert(cs()!=ps() && cs()->ptype==5 && cs()->proc_type_flags==0x1234 && cs()->title);
+ assert(cs()->budget==ps()->budget && cs()->budget_set && cs()->budget->refs==2);
+ cs()->budget_set=false; assert(ps()->budget_set);
  assert(!memcmp(&cs()->authinfo,&ps()->authinfo,sizeof(ps()->authinfo)));
  assert(!memcmp(cs()->appinfo,ps()->appinfo,sizeof(ps()->appinfo)));
  assert(!cs()->ipmi && !cs()->evf && !cs()->sema && !cs()->net_p2p_seed_set);

@@ -7,7 +7,7 @@
 /* ENOSYS probes: numbers with no live record, called to see ENOSYS, the orbis_nosys log line
  * and orbis:::nosys. tools/contracts/contracts.py check refuses a live record on any
  * ENOSYS_PROBE_* number, and tests/orbis/run.py reads these lines for its nosys checks. */
-#define ENOSYS_PROBE_INSIDE 650
+#define ENOSYS_PROBE_INSIDE 1023
 #define ENOSYS_PROBE_BEYOND 5000
 #define STR_(x) #x
 #define STR(x) STR_(x)
