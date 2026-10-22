@@ -1643,7 +1643,14 @@
 		    _Inout_ size_t *len
 		);
 	}
-603-604	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e10]
+603	AUE_NULL	STD {
+		int orbis_rdup(
+		    int pid,
+		    int fd
+		);
+	}
+604	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e50]
 605	AUE_NULL	STD {
 		int orbis_workaround8849(

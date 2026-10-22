@@ -805,6 +805,15 @@ def guest_checks(r, manifest):
     if r.group("fork"):
         fork_guest.check_fork(r, rc_of, J)
 
+    if r.group("rdup"):
+        o = r.sh(f"{J} timeout -k 2 20 ./rdup; echo rdup-rc=$?; "
+                 "timeout -k 2 10 ./rdup_native; echo rdup-native-rc=$?", timeout=40)
+        r.image("tests/orbis/images/rdup.c", o)
+        r.image("tests/orbis/images/rdup_native.c", o)
+        r.check("remote descriptor handover, errors, exec survival and native 603 isolation",
+                rc_of(o).get("rdup-rc") == 0 and rc_of(o).get("rdup-native-rc") == 0
+                and "FAIL" not in o, o)
+
     if r.group("ipmi"):
         ipmi_guest.check_ipmi(r, rc_of, J)
     if r.group("mname"):

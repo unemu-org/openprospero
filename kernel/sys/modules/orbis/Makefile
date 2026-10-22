@@ -14,6 +14,7 @@ SRCS+=	sce_event.c sce_priv.c sce_clock.c sce_image.c sce_sysctl.c
 SRCS+=	sce_namedobj.c sce_dmem.c sce_authinfo.c sce_ipmi.c sce_evf.c sce_sema.c
 SRCS+=	sce_start.c sce_dipsw.c sce_metadbg.c sce_blockpool.c
 SRCS+=	sce_net.c sce_fork.c sce_umtx.c sce_cpuset.c sce_thread.c sce_budget.c
+SRCS+=	sce_rdup.c
 SRCS+=	opt_kdtrace.h vnode_if.h
 
 # <compat/orbis/...> and <compat/sce/...> resolve to this repository.

@@ -217,6 +217,7 @@
 #define	ORBIS_SYS_dynlib_process_needed_and_relocate	599
 #define	ORBIS_SYS_orbis_mdbg_service	601
 #define	ORBIS_SYS_orbis_randomized_path	602
+#define	ORBIS_SYS_orbis_rdup	603
 #define	ORBIS_SYS_orbis_workaround8849	605
 #define	ORBIS_SYS_dynlib_get_info_ex	608
 #define	ORBIS_SYS_orbis_budget_getid	609

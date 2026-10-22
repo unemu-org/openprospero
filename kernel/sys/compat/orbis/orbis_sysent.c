@@ -670,7 +670,7 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 600 = nosys */
 	{ .sy_narg = AS(orbis_mdbg_service_args), .sy_call = (sy_call_t *)sys_orbis_mdbg_service, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 601 = orbis_mdbg_service */
 	{ .sy_narg = AS(orbis_randomized_path_args), .sy_call = (sy_call_t *)sys_orbis_randomized_path, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 602 = orbis_randomized_path */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 603 = nosys */
+	{ .sy_narg = AS(orbis_rdup_args), .sy_call = (sy_call_t *)sys_orbis_rdup, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 603 = orbis_rdup */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 604 = nosys */
 	{ .sy_narg = AS(orbis_workaround8849_args), .sy_call = (sy_call_t *)sys_orbis_workaround8849, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 605 = orbis_workaround8849 */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 606 = nosys */

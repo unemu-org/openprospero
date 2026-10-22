@@ -2535,7 +2535,11 @@ nr = 603
 name = "rdup"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e10]"   # stub @0x1e10 (export 9Iem9Wk07xU)
 class = "sony"
-status = "missing"
+proto = "int orbis_rdup(int pid, int fd);"
+overrides_freebsd = true
+override_reason = "Sony remote dup; stable/15 gives 603 to pdopenpid; only the Orbis table changes"
+status = "partial"  # READ: spawn callers pull parent fd into child; ASSUMED permissions/errors/flags, docs/research/t2-rdup.md
+test = "tests/orbis/images/rdup.c#603 rfork child pulls parent pipe and socket into its cleared table"
 
 [[syscall]]
 nr = 604

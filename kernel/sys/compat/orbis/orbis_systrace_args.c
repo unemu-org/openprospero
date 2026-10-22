@@ -1669,6 +1669,14 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* orbis_rdup */
+	case 603: {
+		struct orbis_rdup_args *p = params;
+		iarg[a++] = p->pid; /* int */
+		iarg[a++] = p->fd; /* int */
+		*n_args = 2;
+		break;
+	}
 	/* orbis_workaround8849 */
 	case 605: {
 		struct orbis_workaround8849_args *p = params;
@@ -4533,6 +4541,19 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_rdup */
+	case 603:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_workaround8849 */
 	case 605:
 		switch (ndx) {
@@ -5657,6 +5678,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_randomized_path */
 	case 602:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_rdup */
+	case 603:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

@@ -314,6 +314,10 @@ struct orbis_randomized_path_args {
 	char buf_l_[PADL_(char *)]; char * buf; char buf_r_[PADR_(char *)];
 	char len_l_[PADL_(size_t *)]; size_t * len; char len_r_[PADR_(size_t *)];
 };
+struct orbis_rdup_args {
+	char pid_l_[PADL_(int)]; int pid; char pid_r_[PADR_(int)];
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+};
 struct orbis_workaround8849_args {
 	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
 };
@@ -428,6 +432,7 @@ int	sys_dynlib_get_proc_param(struct thread *, struct dynlib_get_proc_param_args
 int	sys_dynlib_process_needed_and_relocate(struct thread *, struct dynlib_process_needed_and_relocate_args *);
 int	sys_orbis_mdbg_service(struct thread *, struct orbis_mdbg_service_args *);
 int	sys_orbis_randomized_path(struct thread *, struct orbis_randomized_path_args *);
+int	sys_orbis_rdup(struct thread *, struct orbis_rdup_args *);
 int	sys_orbis_workaround8849(struct thread *, struct orbis_workaround8849_args *);
 int	sys_dynlib_get_info_ex(struct thread *, struct dynlib_get_info_ex_args *);
 int	sys_orbis_budget_getid(struct thread *, struct orbis_budget_getid_args *);
@@ -555,6 +560,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_dynlib_process_needed_and_relocate	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_mdbg_service	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_randomized_path	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_rdup	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_workaround8849	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_info_ex	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_getid	AUE_NULL

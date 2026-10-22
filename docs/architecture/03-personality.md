@@ -180,6 +180,12 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
     - 568 and 569 (create and delete) return a named EOPNOTSUPP until T3.
   - Research: `docs/research/t2-budgets.md`.
 
+- **2026-10-22, syscall 603 `rdup` (op-mol.29).**
+  - **What it does.** `rdup(source_pid, source_fd)` copies an open file from the source process into the caller's lowest free descriptor slot and returns the new descriptor. SysCore and mini-syscore children use it after a shared-VM `rfork` with an empty descriptor table, to get back transports their parent owns before `execve`.
+  - **Our rules (provisional, not measured retail policy).** The two processes must be in the same jail and pass `p_candebug`. Capability and resolve-beneath restrictions are kept, CLOEXEC and CLOFORK are cleared, and native errors are passed through.
+  - Native FreeBSD 603 stays `pdopenpid`.
+  - Research: `docs/research/t2-rdup.md`.
+
 ## Sources
 
 - orbatlas ATL-88, `.research/kernel-interfaces-survey.md`.
