@@ -243,7 +243,8 @@ echo "started pid $P at $(date +%T)"
 
 # rc.d/jail retains both base cat drains for the whole jail lifetime.
 jpids() {
-	ps -ax -o jid=,pid= | awk -v j=$JID -v d="$DRAIN_PIDS" '
+	# DRAIN_PIDS may hold one pid per line; awk -v rejects a newline in a value.
+	ps -ax -o jid=,pid= | awk -v j=$JID -v d="$(printf '%s ' $DRAIN_PIDS)" '
 	    BEGIN { n=split(d,a); for(i=1;i<=n;i++) drain[a[i]]=1 }
 	    $1 == j && !($2 in drain) { print $2 }'
 }
