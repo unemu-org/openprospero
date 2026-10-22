@@ -50,3 +50,69 @@ attrs = ["0x0", "0x0", "0x0", "0x0"]
 ptype = 2
 proc_type_flags = "0x20"
 source = "assumed: system process type 2 as SceSysCore (spawned by SysCore, S23); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md"
+
+# Known system services use the same assumed identity boundary as SysCore/ShellCore.
+# Exact vnode paths only; root-level executables also require a supervisor-controlled tree.
+
+[[binary]]
+path = "/system/sys/fs_cleaner.elf"
+authid = "0x0"
+caps = ["0x0", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 2
+proc_type_flags = "0x20"
+source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/sys/orbis_audiod.elf"
+authid = "0x0"
+caps = ["0x0", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 2
+proc_type_flags = "0x20"
+source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/sys/GnmCompositor.elf"
+authid = "0x0"
+caps = ["0x0", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 2
+proc_type_flags = "0x20"
+source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/sys/SceVdecProxy.elf"
+authid = "0x0"
+caps = ["0x0", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 2
+proc_type_flags = "0x20"
+source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/sys/SceVencProxy.elf"
+authid = "0x0"
+caps = ["0x0", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 2
+proc_type_flags = "0x20"
+source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/SceSysAvControl.elf"
+authid = "0x0"
+caps = ["0x0", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 2
+proc_type_flags = "0x20"
+source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/mini-syscore.elf"
+authid = "0x0"
+caps = ["0x0", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 2
+proc_type_flags = "0x20"
+source = "assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md"

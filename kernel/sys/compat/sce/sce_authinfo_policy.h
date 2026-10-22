@@ -10,10 +10,31 @@ static const struct sce_authinfo_policy sce_authinfo_default =
 	{ NULL, 0x0, { 0x2000000000000000, 0x0, 0x0, 0x0 },
 	    { 0x0, 0x0, 0x0, 0x0 }, 0, 0x0 };
 
-#define	SCE_AUTHINFO_NPOLICIES	2
+#define	SCE_AUTHINFO_NPOLICIES	9
 static const struct sce_authinfo_policy sce_authinfo_policies[SCE_AUTHINFO_NPOLICIES] = {
+	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
+	{ "/SceSysAvControl.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
+	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
+	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
+	{ "/mini-syscore.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
+	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
+	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/GnmCompositor.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
+	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
 	/* assumed: system process type 2 (SysCore 11.00 compares 610 with 2 at +0x17c06; public budget type names, unverified); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md */
 	{ "/system/sys/SceSysCore.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
+	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
+	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/SceVdecProxy.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
+	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
+	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/SceVencProxy.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
+	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
+	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/fs_cleaner.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
+	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
+	/* assumed: same system-service identity as SysCore/ShellCore; authid, caps and attrs unmeasured and zero; ptype 2 and 612 flags 0x20 are compatibility placeholders, chosen from the VM system-preload experiment, not console evidence; docs/research/t2-sysmodule-list.md section 5 and docs/research/t2-proc-type-flags.md */
+	{ "/system/sys/orbis_audiod.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },
 	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x20 },
 	/* assumed: system process type 2 as SceSysCore (spawned by SysCore, S23); authid, caps and attrs unmeasured (a title cannot read them: 607 gives ENOENT) and zero, no bit invented; 612 flags 0x20 chosen by VM experiment (Sysmodule takes the system preload), not measured on a console, docs/research/t2-proc-type-flags.md */
 	{ "/system/vsh/SceShellCore.elf", 0x0, { 0x0, 0x0, 0x0, 0x0 },

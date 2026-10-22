@@ -50,13 +50,15 @@ int role(void) { return load_role; }
 """
 
 
-class ExecLibkernel(unittest.TestCase):
+class LibkernelHarness:
+    policy_text = A.POLICY
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="orbis-libkernel-")
         cls.addClassCleanup(cls.tmp.cleanup)
         directory = Path(cls.tmp.name)
-        (directory / "policy.h").write_text(A.A.gen(A.A.load(A.POLICY)))
+        (directory / "policy.h").write_text(A.A.gen(A.A.load(cls.policy_text)))
         auth = re.sub(r"^#include .*$", "", (SCE / "sce_authinfo.c").read_text(), flags=re.M)
         imgact = (SCE / "imgact_sce.c").read_text()
         start = imgact.index("\t/* Dynamic format,")
@@ -81,6 +83,8 @@ class ExecLibkernel(unittest.TestCase):
         self.lib.reset(b"/")
         self.lib.exec_path(path)
 
+
+class ExecLibkernel(LibkernelHarness, unittest.TestCase):
     def test_profile_selects_exec_root_independent_of_needed_and_budget_type(self):
         # The test policy deliberately gives ShellCore type 3, not 2.
         for path, name in ((b"/app0/eboot.bin", "libkernel"),
@@ -109,6 +113,22 @@ class ExecLibkernel(unittest.TestCase):
             for dynamic, error in ((0, 0), (1, errno.ENOEXEC)):
                 self.assertEqual(self.lib.load(dynamic, error, 0, 0), error)
                 self.assertEqual(self.lib.attempts(), 0)
+
+
+class SystemServiceLibkernel(LibkernelHarness, unittest.TestCase):
+    policy_text = (SCE.parents[3] / 'runtime/policies/authinfo.toml').read_text()
+
+    def test_service_then_unknown_child_uses_its_own_exec_profile(self):
+        self.profile(b'/system/sys/SceSysCore.elf')
+        for path, runtime in ((b'/system/sys/fs_cleaner.elf', b'libkernel_sys'),
+                              (b'/system/sys/unknown-child.elf', b'libkernel'),
+                              (b'/system/sys/fs_cleaner.elf.unknown', b'libkernel'),
+                              (b'/app0/fs_cleaner.elf', b'libkernel')):
+            with self.subTest(path=path):
+                self.lib.exec_path(path)
+                self.assertEqual(self.lib.load(1, 0, 0, 0), 0)
+                self.assertEqual(self.lib.chosen(), b'/system/common/lib/' + runtime + b'.sprx')
+                self.assertEqual(self.lib.attempts(), 1)
 
 
 if __name__ == "__main__":

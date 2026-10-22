@@ -258,13 +258,15 @@ def words(t):
     return b''.join(w.to_bytes(8, 'little') for w in [authid, *caps, *attrs]) + bytes(0x40)
 
 
-class Authinfo(unittest.TestCase):
+class AuthinfoHarness:
+    policy_text = POLICY
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix='orbis-authinfo-')
         cls.addClassCleanup(cls.tmp.cleanup)
         path = Path(cls.tmp.name)
-        (path / 'policy.h').write_text(A.gen(A.load(POLICY)))
+        (path / 'policy.h').write_text(A.gen(A.load(cls.policy_text)))
         src = (REPO / 'kernel/sys/compat/sce/sce_authinfo.c').read_text()
         src = re.sub(r'^#include .*$', '', src, flags=re.M)
         (path / 'test.c').write_text(SHIM + ARGS + src + API)
@@ -309,6 +311,8 @@ class Authinfo(unittest.TestCase):
             self.assertEqual(self.lib.ptflags(C.byref(flags)), 0)
             self.assertEqual(flags.value, profile[4])
 
+
+class Authinfo(AuthinfoHarness, unittest.TestCase):
     def test_exec_matches_listed_paths_exactly(self):
         for path, profile in ((b'/system/sys/SceSysCore.elf', SYSCORE),
                               (b'/system/vsh/SceShellCore.elf', SHELLCORE),
@@ -442,6 +446,32 @@ class Authinfo(unittest.TestCase):
         flags = C.c_uint32()
         self.assertEqual(self.lib.ptflags(C.byref(flags)), errno.ESRCH)
         self.assertEqual(flags.value, 0xa5a5a5a5)
+
+
+class SystemServiceIdentity(AuthinfoHarness, unittest.TestCase):
+    """Production policy, including exec after a system parent: no prefix/inheritance rule."""
+    policy_text = (REPO / 'runtime/policies/authinfo.toml').read_text()
+
+    def test_service_exec_then_unknown_child_resets_identity(self):
+        system = (0, [0] * 4, [0] * 4, 2, 0x20)
+        self.lib.exec_path(b'/system/sys/SceSysCore.elf')
+        self.assert_profile(system)
+        for path in (b'/system/sys/fs_cleaner.elf', b'/system/sys/orbis_audiod.elf',
+                     b'/system/sys/GnmCompositor.elf', b'/system/sys/SceVdecProxy.elf',
+                     b'/system/sys/SceVencProxy.elf', b'/SceSysAvControl.elf',
+                     b'/mini-syscore.elf'):
+            with self.subTest(path=path):
+                self.lib.exec_path(path)
+                self.assert_profile(system)
+                self.assertFalse(self.lib.title())
+                # Same process executes an unknown child: even a system directory or basename
+                # cannot preserve the service's caps/flags/title boundary.
+                for unknown in (path + b'.unknown', b'/system/sys/unknown-child.elf',
+                                b'/app0/fs_cleaner.elf'):
+                    self.lib.exec_path(unknown)
+                    self.assert_profile(DEFAULT)
+                    self.assertTrue(self.lib.title())
+                self.assertEqual(self.lib.held(), 0)
 
 
 class FreeBSDCompilation(unittest.TestCase):
