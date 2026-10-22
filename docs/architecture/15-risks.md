@@ -65,7 +65,7 @@ Scope: **large** — changes the boundary between parts of the system or adds a 
 | ABI tests in TCG are reliable (12, 13) | S19 | **Confirmed** except in MXCSR.MM mode (real hardware only) | These tests on the BC-250 only | small |
 | Classes of syscall numbers (03) | S06, S13 | More numbers have Sony semantics | More adapters; the boundary does not change | small |
 | Initialization list (03, 04) | S05 | **Confirmed in VM:** the real libkernel 11.00 reaches `main` (30 steps, 43 numbers); open import policy without export | More work in M3; architecture unchanged | small |
-| Policies from authinfo (08) | S16 | **Partly:** only authid on disk; full authinfo requires a change to the dump tool (syscall 607) | Policies from explicit assumptions in `runtime/policies/authinfo.toml` | small |
+| Policies from authinfo (08) | S16 | **Partly:** only authid on disk; full authinfo requires a change to the dump tool (syscall 607). **2026-10-22 (op-mol.33):** authid, caps, attrs and ptype of SysCore, ShellCore and the system services measured on a retail console (587/610); 612 flags still assumed | Policies from explicit assumptions in `runtime/policies/authinfo.toml` | small |
 | PS5 harness (12) | S14 | No payload loader on 7.00 | PS5 reference tests static only | small |
 
 ## Waves
