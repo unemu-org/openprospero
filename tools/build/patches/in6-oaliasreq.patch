@@ -1,36 +1,48 @@
-Convert the pre-10.x OSIOCAIFADDR_IN6 request in a local copy.
+From c109a681456d03fc0737ca83487995e28b759e3b Mon Sep 17 00:00:00 2001
+From: Mark Johnston <markj@FreeBSD.org>
+Date: Mon, 5 Oct 2026 13:13:47 +0000
+Subject: netinet6: Fix the OSIOCAIFADDR_IN6 handler
 
-struct oin6_aliasreq lacks the trailing ifra_vhid of struct in6_aliasreq,
-and sys_ioctl() hands the protocol a buffer of IOCPARM_LEN(cmd) bytes.
-Setting ifra_vhid through data therefore stores four bytes past that buffer
-(for this 128-byte request, past sys_ioctl's on-stack smalldata).  Copy the
-old request into a local struct in6_aliasreq and clear ifra_vhid there,
-as the IPv4 path derives vhid from the command without writing data.
+We cannot simply treat a pointer to struct oin6_aliasreq as a pointer to
+struct in6_aliasreq: the latter is larger.  In particular, the store to
+ifra->ifra_vhid is out of bounds.
 
+Since OSIOCAIFADDR_IN6 does not need to copy data back out, it can
+simply use a struct in6_ifaliasreq on the stack.
+
+Reported by:	Andrew <xxx.sys@protonmail.com>
+Reviewed by:	pouria
+MFC after:	1 week
+Sponsored by:	The FreeBSD Foundation
+Differential Revision:	https://reviews.freebsd.org/D60184
+---
+ sys/netinet6/in6.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/sys/netinet6/in6.c b/sys/netinet6/in6.c
+index 2c4dd09a28db..aa0528552163 100644
 --- a/sys/netinet6/in6.c
 +++ b/sys/netinet6/in6.c
-@@ -268,16 +268,22 @@
+@@ -266,7 +266,7 @@ in6_control_ioctl(u_long cmd, void *data,
+ {
  	struct	in6_ifreq *ifr = (struct in6_ifreq *)data;
  	struct	in6_ifaddr *ia = NULL;
- 	struct	in6_aliasreq *ifra = (struct in6_aliasreq *)data;
-+	struct	in6_aliasreq oifra;
+-	struct	in6_aliasreq *ifra = (struct in6_aliasreq *)data;
++	struct in6_aliasreq tmpifra, *ifra = (struct in6_aliasreq *)data;
  	struct sockaddr_in6 *sa6;
  	int error;
  	bool control_locked = false;
- 
- 	/*
--	 * Compat to make pre-10.x ifconfig(8) operable.
-+	 * Compat to make pre-10.x ifconfig(8) operable.  The old request is
-+	 * shorter than struct in6_aliasreq and data holds only
-+	 * IOCPARM_LEN(cmd) bytes, so convert it in a local copy instead of
-+	 * writing ifra_vhid past the end of the caller's buffer.
+@@ -276,7 +276,9 @@ in6_control_ioctl(u_long cmd, void *data,
  	 */
  	if (cmd == OSIOCAIFADDR_IN6) {
  		cmd = SIOCAIFADDR_IN6;
 -		ifra->ifra_vhid = 0;
-+		memcpy(&oifra, data, sizeof(struct oin6_aliasreq));
-+		oifra.ifra_vhid = 0;
-+		ifra = &oifra;
++		ifra = &tmpifra;
++		memset(ifra, 0, sizeof(*ifra));
++		memcpy(ifra, data, sizeof(struct oin6_aliasreq));
  	}
  
  	switch (cmd) {
+-- 
+cgit v1.3
+

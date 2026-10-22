@@ -31,10 +31,10 @@ umtx-copyops.patch (all hosts; kernel hook, op-mol.21)
     checks stay in compat code; native operation handlers are unchanged.
     See docs/research/t2-umtx.md, Step 2.
 
-in6-oaliasreq.patch (all hosts; upstream bug fix, op-ddb.3)
-    sys/netinet6/in6.c converts the pre-10.x OSIOCAIFADDR_IN6 request by
-    writing ifra_vhid through data, four bytes past the 128-byte request
-    that sys_ioctl copied in (its on-stack buffer). The kernel panics on the
-    stack-protector canary; SceShellCore issues this command at start (S24
-    r36/r38). The patch converts the request in a local copy. Remove it once
-    the fix is in stable/15.
+in6-oaliasreq.patch (all hosts; upstream fix, op-ddb.3)
+    Verbatim FreeBSD main commit c109a681456d ("netinet6: Fix the
+    OSIOCAIFADDR_IN6 handler", 2026-10-05, MFC after 1 week). Before it,
+    sys/netinet6/in6.c stored ifra_vhid four bytes past the 128-byte pre-10.x
+    request that sys_ioctl copied onto its stack, and the kernel panicked on
+    the stack-protector canary when SceShellCore issued the command (S24
+    r36/r38). Remove this patch once the MFC reaches the pinned stable/15.
