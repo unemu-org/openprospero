@@ -89,3 +89,9 @@ This replaces the M1 D2 rule "`rfork(RFMEM)` is a named error".
     the process lock, then the copy under the aspace lock in shared mode (or the new reference for
     `RFMEM`). The gate guarantees that the copy matches the state at `vmspace_fork`.
 
+
+- **2026-10-22 (owner decision, op-mol.13): budget membership set before `exec` survives `exec`.**
+  - **Evidence (READ, `docs/research/t2-budgets.md`).** SysCore's spawn path calls budget set (571) in the child between `rfork` and `execve`. The launched service is meant to run in that budget.
+  - **Measured on a retail PS4 11.00.** 609 returns the caller's budget id in `rax`, and the budget tables (570) are per budget, not per image.
+  - **What changes.** Point 2 said `exec` recomputes budget membership from the policy. That stays the default only for a process that has never been assigned a budget. Membership set explicitly through 571 is identity, not address-space state: it is kept across `exec` like appinfo's owner, and it is copied on fork like the rest of identity.
+  - **What does not change.** A child's other pre-`exec` writes stay local to it. The rest of the identity recomputation at `exec` is unchanged.
