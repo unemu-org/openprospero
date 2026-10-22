@@ -30,7 +30,7 @@
 # orbis:::nosys.
 
 # Numbers S06 left undecided (E1/E2): no record until a spike decides them.
-undecided = [417, 421, 422, 423, 454]
+undecided = [417, 421, 422, 423]
 
 [[syscall]]
 nr = 1
@@ -3069,3 +3069,16 @@ name = "unnamed_679"   # S06 has no name for it
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.iWe19fLnD0Y"   # no stub; export iWe19fLnD0Y reaches only syscall 679
 class = "sony"
 status = "missing"
+
+# op-mol.21: partial family adapter; PP/ceiling and ROBUST refused.
+# docs/research/t2-umtx.md, Step 2 records remaining semantic assumptions.
+[[syscall]]
+nr = 454
+name = "_umtx_op"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1690]"
+class = "adapter"
+status = "partial"
+proto = "int orbis_umtx_op(void *obj, int op, unsigned long val, void *uaddr1, void *uaddr2);"
+overrides_freebsd = true
+override_reason = "Sony 18/23 use native MUTEX_WAKE2; Sony 22 and legacy timeout ABI differ. Boundary checks refuse ROBUST, PP and unknown flags; ceilings remain unsupported. PI retains an upstream op-ddb.1 dependency."
+test = "tests/orbis/images/umtx.c#Orbis umtx operation family"

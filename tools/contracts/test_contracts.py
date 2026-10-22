@@ -890,10 +890,10 @@ class Anchors(unittest.TestCase):
 class Probes(unittest.TestCase):
     def test_probes_come_from_the_tests(self):
         probes = C.enosys_probes(C.REPO)
-        self.assertEqual(sorted(probes), [304, 417, 421, 422, 423, 454, 607, 650, 5000])
+        self.assertEqual(sorted(probes), [304, 417, 421, 422, 423, 607, 650, 5000])
         self.assertEqual(probes[304], "tests/orbis/images/parallel_orbis.c")
         self.assertEqual(probes[650], "tests/orbis/images/syscalls.c")
-        for nr in (417, 421, 422, 423, 454):
+        for nr in (417, 421, 422, 423):
             self.assertEqual(probes[nr], "tests/orbis/images/start_syscalls.c")
 
     def test_live_record_on_a_probe(self):
@@ -1225,11 +1225,12 @@ class Repo(unittest.TestCase):
         self.assertIn("| 400 | ksem_close | 0 | freebsd | partial | yes | stub | NOSTD | "
                       "tests/orbis/images/freebsd_ipc.c#400 ksem_close closes a named semaphore descriptor |", text)
         self.assertIn("| 417 |  | 0 | undecided (S06) |  | no |  | STD |  |", text)
-        self.assertIn("| 454 |  | 1 | undecided (S06) |  | no |  | STD |  |", text)
+        self.assertIn("| 454 | _umtx_op | 1 | adapter | partial | yes | stub | STD | "
+                      "tests/orbis/images/umtx.c#Orbis umtx operation family |", text)
         self.assertIn("- reached, no class (no record, not undecided): 0 (none)", text)
-        self.assertIn("- undecided (S06), no record: 5 (417, 421, 422, 423, 454)", text)
+        self.assertIn("- undecided (S06), no record: 4 (417, 421, 422, 423)", text)
         self.assertIn("- freebsd records over a NOSTD entry, not live yet: 1 (461)", text)
-        inp.undecided = [417, 421, 422, 423]
+        inp.records = [r for r in inp.records if r["nr"] != 454]
         text = C.report(inp, ["libkernel"])
         self.assertIn("| 454 |  | 1 | no class |  | no |  | STD |  |", text)
         self.assertIn("- reached, no class (no record, not undecided): 1 (454)", text)

@@ -976,6 +976,16 @@ def guest_checks(r, manifest):
         r.image("tests/orbis/images/clocks.c", o)
         r.check("clocks image: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("umtx"):
+        for image, where in (("umtx", J + " "), ("umtx_native", "")):
+            o = r.sh(f"{where}timeout -k 2 45 /root/orbis/{image}; echo umtx-rc=$?",
+                     timeout=55, kernel=True)
+            r.image(f"tests/orbis/images/{image}.c", o)
+            completion = "native umtx operation family" if image == "umtx_native" else "Orbis umtx operation family"
+            r.check(f"{image}: all queue checks and normal exit",
+                    rc_of(o).get("umtx-rc") == 0 and "FAIL" not in o and
+                    line_in(o, "ok   " + completion), o)
+
     if r.group("start_syscalls"):
         # op-gf6.10: a regular stdin tests read/lseek without enabling open(5).
         # exec preserves the shell PID, giving getpid an independent oracle.

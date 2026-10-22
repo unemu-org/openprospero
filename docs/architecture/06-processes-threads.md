@@ -10,9 +10,10 @@ the pthreads extensions that libkernel expects.
 
 - **Threads are FreeBSD kernel threads** (`thr_new`), with no scheduler of their own. Sony priorities
   and affinity map to `rtprio`/`cpuset` where the semantics match.
-- **umtx:** the raw syscall 454 returns `ENOSYS` on the console, and libkernel uses another path
-  (orbsdk). The personality exposes what libkernel uses and nothing more
-  (S06 (`op-5ry.10`)).
+- **umtx:** syscall 454 adapts libkernel's operation family 2–23 through FreeBSD's own umtx
+  dispatcher, with a small exported entry hook (ADR-011). Priority-protect mutexes, SET_CEILING and
+  ROBUST stay unsupported. Counted condition signalling and the Sony extension flags are ASSUMED until
+  measured on the console (op-mol.21, `docs/research/t2-umtx.md`).
 - **Event queues (equeue) are kqueue** (S03 (`op-5ry.7`), confirmed by reading libkernel 11.00).
   `sceKernelCreateEqueue` = `kqueue` (362) + `namedobj_create` (557); the equeue handle is a u64: the
   kqueue fd in the lower 32 bits, the named object id in the upper ones. `DeleteEqueue` = 558 +

@@ -146,6 +146,7 @@
 #define	ORBIS_SYS_ksem_timedwait	441
 #define	ORBIS_SYS_thr_suspend	442
 #define	ORBIS_SYS_thr_wake	443
+#define	ORBIS_SYS_orbis_umtx_op	454
 #define	ORBIS_SYS_thr_new	455
 #define	ORBIS_SYS_kmq_open	457
 #define	ORBIS_SYS_kmq_setattr	458

@@ -24,3 +24,9 @@ systrace-abi-header.patch  (all hosts; kernel hook, S17)
     systrace_linux and systrace_freebsd32 lack this dependency and panic
     (NULL call) when loaded without dtraceall (S17). Upstreamable; no
     OpenProspero names in the FreeBSD tree.
+
+umtx-copyops.patch (all hosts; kernel hook, op-mol.21)
+    Exports the existing dispatcher and unchanged copyops definition, using
+    the freebsd32 timeout-copy mechanism. Selector translation and boundary
+    checks stay in compat code; native operation handlers are unchanged.
+    See docs/research/t2-umtx.md, Step 2.

@@ -71,6 +71,36 @@ syscall:orbis::entry
 	    uregs[R_RDI], uregs[R_RSI], uregs[R_RDX], uregs[R_R10], uregs[R_R8], uregs[R_R9],
 	    uregs[R_RIP]);
 }
+/* op-mol.15: UNIMPL slots have no argument decoder. Capture raw registers
+ * and pair selectors with results; keep these probes when adapters become live.
+ * r9 is intentional state in Sony's umtx wrappers; its meaning is unverified.
+ */
+syscall:orbis::entry
+/probefunc == "#454" || probefunc == "_umtx_op" || probefunc == "orbis_umtx_op"/ {
+	self->umtx = 1;
+	self->umtx_op = (int)uregs[R_RSI];
+	printf("%6d %d %s umtx tid %d op %d obj 0x%x val 0x%x uaddr1 0x%x uaddr2 0x%x r9 0x%x rip 0x%x\n",
+	    (timestamp - t0) / 1000000, pid, execname, tid, self->umtx_op,
+	    uregs[R_RDI], uregs[R_RDX], uregs[R_R10], uregs[R_R8], uregs[R_R9], uregs[R_RIP]);
+}
+syscall:orbis::return /self->umtx/ {
+	printf("%6d %d %s umtx tid %d op %d = %d errno %d\n",
+	    (timestamp - t0) / 1000000, pid, execname, tid, self->umtx_op, (int)arg0, errno);
+	self->umtx = 0; self->umtx_op = 0;
+}
+syscall:orbis::entry
+/probefunc == "#609" || probefunc == "budget_getid" || probefunc == "orbis_budget_getid"/ {
+	self->budget_getid = 1;
+	printf("%6d %d %s budget_getid tid %d regs(0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x) rip 0x%x\n",
+	    (timestamp - t0) / 1000000, pid, execname, tid,
+	    uregs[R_RDI], uregs[R_RSI], uregs[R_RDX], uregs[R_R10], uregs[R_R8], uregs[R_R9],
+	    uregs[R_RIP]);
+}
+syscall:orbis::return /self->budget_getid/ {
+	printf("%6d %d %s budget_getid tid %d = %d errno %d\n",
+	    (timestamp - t0) / 1000000, pid, execname, tid, (int)arg0, errno);
+	self->budget_getid = 0;
+}
 /* Observe exec attempts even before 59 is live, including their path. */
 syscall:orbis::entry
 /probefunc == "#59" || probefunc == "execve" || probefunc == "orbis_execve"/ {

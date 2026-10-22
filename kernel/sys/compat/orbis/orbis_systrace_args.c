@@ -1060,6 +1060,17 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* orbis_umtx_op */
+	case 454: {
+		struct orbis_umtx_op_args *p = params;
+		uarg[a++] = (intptr_t)p->obj; /* void * */
+		iarg[a++] = p->op; /* int */
+		uarg[a++] = p->val; /* unsigned long */
+		uarg[a++] = (intptr_t)p->uaddr1; /* void * */
+		uarg[a++] = (intptr_t)p->uaddr2; /* void * */
+		*n_args = 5;
+		break;
+	}
 	/* thr_new */
 	case 455: {
 		struct thr_new_args *p = params;
@@ -3395,6 +3406,28 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_umtx_op */
+	case 454:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "unsigned long";
+			break;
+		case 3:
+			p = "userland void *";
+			break;
+		case 4:
+			p = "userland void *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* thr_new */
 	case 455:
 		switch (ndx) {
@@ -5129,6 +5162,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* thr_wake */
 	case 443:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_umtx_op */
+	case 454:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

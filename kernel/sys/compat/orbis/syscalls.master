@@ -1066,7 +1066,17 @@
 		    long id
 		);
 	}
-444-454	AUE_NULL	UNIMPL	nosys
+444-453	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1690]
+454	AUE_NULL	STD {
+		int orbis_umtx_op(
+		    void *obj,
+		    int op,
+		    unsigned long val,
+		    void *uaddr1,
+		    void *uaddr2
+		);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16b0]
 455	AUE_THR_NEW	NOPROTO {
 		int thr_new(

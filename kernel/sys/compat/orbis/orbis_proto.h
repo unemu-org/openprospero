@@ -112,6 +112,13 @@ struct orbis_thr_kill_args {
 	char id_l_[PADL_(long)]; long id; char id_r_[PADR_(long)];
 	char sig_l_[PADL_(int)]; int sig; char sig_r_[PADR_(int)];
 };
+struct orbis_umtx_op_args {
+	char obj_l_[PADL_(void *)]; void * obj; char obj_r_[PADR_(void *)];
+	char op_l_[PADL_(int)]; int op; char op_r_[PADR_(int)];
+	char val_l_[PADL_(unsigned long)]; unsigned long val; char val_r_[PADR_(unsigned long)];
+	char uaddr1_l_[PADL_(void *)]; void * uaddr1; char uaddr1_r_[PADR_(void *)];
+	char uaddr2_l_[PADL_(void *)]; void * uaddr2; char uaddr2_r_[PADR_(void *)];
+};
 struct orbis_thr_set_name_args {
 	char id_l_[PADL_(long)]; long id; char id_r_[PADR_(long)];
 	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
@@ -337,6 +344,7 @@ int	sys_orbis_rfork(struct thread *, struct orbis_rfork_args *);
 int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
 int	sys_orbis_mtypeprotect(struct thread *, struct orbis_mtypeprotect_args *);
 int	sys_orbis_thr_kill(struct thread *, struct orbis_thr_kill_args *);
+int	sys_orbis_umtx_op(struct thread *, struct orbis_umtx_op_args *);
 int	sys_orbis_thr_set_name(struct thread *, struct orbis_thr_set_name_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
 int	sys_orbis_regmgr_call(struct thread *, struct orbis_regmgr_call_args *);
@@ -454,6 +462,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_kevent	AUE_KEVENT
 #define	ORBIS_SYS_AUE_orbis_mtypeprotect	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_kill	AUE_THR_KILL
+#define	ORBIS_SYS_AUE_orbis_umtx_op	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_set_name	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
 #define	ORBIS_SYS_AUE_orbis_regmgr_call	AUE_NULL

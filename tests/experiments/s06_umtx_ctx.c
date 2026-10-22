@@ -1,68 +1,121 @@
 /* Copyright (c) 2026 Mikołaj Mikołajczyk
  * SPDX-License-Identifier: BSD-2-Clause
+ * exp-host budget-us 5000000
  *
- * S06 console experiment E2 (op-5ry.10): the two undecided groups of the classification.
- *   U1 _umtx_op (454) through libkernel's own export (orbsdk doc-8: the raw call from outside
- *      libkernel's text could not be issued). Only ops that cannot block, on a word that holds 1:
- *      FreeBSD 11.4 numbering 0/1 (obsolete), 2 WAIT with expected 0 (returns at once), 3 WAKE,
- *      11 WAIT_UINT and 15 WAIT_UINT_PRIVATE with expected 0, 16 WAKE_PRIVATE, and 27, 40, 100
- *      (unknown: EINVAL). Mutex, rwlock, cv and semaphore ops are not tried: on a word that is not
- *      their structure they may sleep forever. Then a raw 454 from the payload for op 3.
- *   U2 getcontext through libkernel's export: mc_len, mc_fpformat, mc_ownedfp, mc_flags and the
- *      words after mc_fsbase/mc_gsbase, to see which mcontext layout Sony fills (FreeBSD 9:
- *      mc_spare[6]; 11: mc_flags at +0x80, mc_xfpustate after the bases; 15: mc_tlsbase).
- * Expected output: tests/experiments/s06_umtx_ctx.expected (blank until run on the console).
+ * S06 E2 / op-mol.15. Supervisor only: use the bounded exp-host through ps4-abi.
+ * The old first call, LOCK(0) on owner=1, could wait forever. Never do that.
+ * Each call now has a BEFORE record; all objects are disposable stack storage.
+ * Unknown selectors use NULL and an invalid timeout, rather than a live object.
+ * Their semantics remain unknown: the host budget bounds the whole process.
+ * No relocations, writable globals or pointer tables. Expected stays empty until
+ * a complete console run. See docs/research/t2-umtx.md for interpretation.
+ *
+ * ps4abi table
+ * call umtx _umtx_op
+ * call ctx getcontext
+ * call err __error
  */
 #include "ps4abi.h"
 
-typedef int (*s06_umtx)(void *obj, int op, unsigned long val, void *uaddr, void *uaddr2);
-typedef int (*s06_getctx)(void *ucp);
+/* The public arity is five in orbdata (FreeBSD-derived kernel table). Sony's
+ * internal callers deliberately set r9 too. Supply -1 rather than stack garbage;
+ * this is an experimental claim, not proof of a sixth kernel argument.
+ */
+typedef int (*s06_umtx)(void *, int, unsigned long, void *, void *, unsigned long);
+typedef int (*s06_getctx)(void *);
 typedef int *(*s06_errno)(void);
 
 static long s06_sys5(long nr, long a, long b, long c, long d, long e, int *failed)
 {
     register long r10 __asm__("r10") = d;
     register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = 0xffffffffUL;
     unsigned char carry;
     __asm__ volatile("syscall\n\tsetc %1"
-                     : "+a"(nr), "=r"(carry), "+r"(r10), "+r"(r8)
+                     : "+a"(nr), "=qm"(carry), "+r"(r10), "+r"(r8), "+r"(r9)
                      : "D"(a), "S"(b), "d"(c)
-                     : "rcx", "r11", "r9", "memory", "cc");
+                     : "rcx", "r11", "memory", "cc");
     *failed = carry != 0;
     return nr;
 }
 
+static int probe(s06_umtx umtx, int *ep, const char *label, void *obj, int op,
+                 unsigned long val, unsigned long size, void *timeout)
+{
+    int rc;
+
+    ps4abi_record("umtx", "BEFORE %s op %d obj %p val %lu uaddr1 %lu uaddr2 %p r9 ffffffff",
+                  label, op, obj, val, size, timeout);
+    *ep = 0;
+    rc = umtx(obj, op, val, (void *)size, timeout, 0xffffffffUL);
+    ps4abi_record("umtx", "AFTER %s op %d rc %d errno %d", label, op, rc, *ep);
+    return rc;
+}
+
 void ps4abi_main(void)
 {
-    s06_umtx umtx = (s06_umtx)ps4abi_call("s06", "_umtx_op");
-    s06_getctx getctx = (s06_getctx)ps4abi_call("s06", "getcontext");
-    s06_errno err = (s06_errno)ps4abi_call("s06", "__error");
-    unsigned long word, ctx[160];
+    s06_umtx umtx = (s06_umtx)ps4abi_call("umtx", "_umtx_op");
+    s06_errno err = (s06_errno)ps4abi_call("err", "__error");
+    unsigned long word, ctx[160], mutex[4];
+    /* timespec prefix, flags=0, clockid=0 (CLOCK_REALTIME). */
+    struct { long sec, nsec; unsigned flags, clockid; } timeout = { 0, 0, 0, 0 };
+    long invalid[2] = { 0, 1000000000L };
     long rc;
-    int op, r, f, i;
+    int *ep, op, r, f, i;
 
     if (umtx && err) {
-        int ops[10] = { 0, 1, 2, 3, 11, 15, 16, 27, 40, 100 };
-        for (i = 0; i < 10; i++) {
-            op = ops[i];
+        ps4abi_record("err", "BEFORE __error");
+        ep = err();
+        ps4abi_record("err", "AFTER __error ptr %p", ep);
+        if (!ep) {
+            ps4abi_record("umtx", "__error returned NULL; no export probes");
+            return;
+        }
+        /* Compare mismatch and immediate expiry, including the size convention.
+         * WAIT uses an unsigned long; WAIT_UINT variants use its low uint32_t.
+         */
+        for (i = 0; i < 3; i++) {
+            op = i == 0 ? 2 : i == 1 ? 11 : 15;
             word = 1;
-            *err() = 0;
-            r = umtx(&word, op, 0, 0, 0);
-            ps4abi_record("umtx", "U1 op %d rc %d errno %d word %lu", op, r, *err(), word);
+            probe(umtx, ep, "mismatch", &word, op, 0, 0, 0);
+            probe(umtx, ep, "timespec-expired", &word, op, 1, 0, &timeout);
+            probe(umtx, ep, "timespec-size16", &word, op, 1, 16, &timeout);
+            probe(umtx, ep, "umtx-time-size24", &word, op, 1, sizeof(timeout), &timeout);
+        }
+        word = 1;
+        probe(umtx, ep, "wake", &word, 3, 1, 0, 0);
+        probe(umtx, ep, "wake-private", &word, 16, 1, 0, 0);
+        /* TRYLOCK is nonblocking. Only unlock a mutex we acquired ourselves. */
+        for (i = 0; i < 4; i++)
+            mutex[i] = 0;
+        r = probe(umtx, ep, "mutex-trylock", mutex, 4, 0, 0, 0);
+        ps4abi_record("umtx", "mutex owner-flags %lx", mutex[0]);
+        if (r == 0)
+            probe(umtx, ep, "mutex-unlock", mutex, 6, 0, 0, 0);
+        /* NULL cannot name a lock owned by another thread. Invalid nsec also
+         * makes a FreeBSD-style blocking timeout fail before queue insertion.
+         * In particular Sony 23 must not become a native SEM2_WAIT on count=0.
+         */
+        for (i = 0; i < 7; i++) {
+            op = i < 2 ? i : i == 2 ? 22 : i == 3 ? 23 : i == 4 ? 27 : i == 5 ? 40 : 100;
+            probe(umtx, ep, "null-invalid-timeout", 0, op, 0, 0, invalid);
         }
     }
     word = 1;
+    ps4abi_record("umtx", "BEFORE raw 454 op 3");
     rc = s06_sys5(454, (long)&word, 3, 1, 0, 0, &f);
-    ps4abi_record("umtx", "U1 raw 454 op 3 rc %ld failed %d", rc, f);
+    ps4abi_record("umtx", "AFTER raw 454 op 3 rc %ld failed %d", rc, f);
 
+    /* Keep U2, but resolve it after U1 so a context failure cannot hide umtx. */
+    s06_getctx getctx = (s06_getctx)ps4abi_call("ctx", "getcontext");
     if (getctx) {
         for (i = 0; i < 160; i++)
             ctx[i] = 0xa5a5a5a5a5a5a5a5UL;
+        ps4abi_record("ctx", "BEFORE getcontext");
         r = getctx(ctx);
-        ps4abi_record("umtx", "U2 getcontext rc %d", r);
-        /* ucontext: uc_sigmask (16 B) then mcontext at +0x10. */
+        ps4abi_record("ctx", "AFTER getcontext rc %d", r);
         for (i = 0; i < 100; i += 4)
-            ps4abi_record("umtx", "U2 mc+0x%x %lx %lx %lx %lx", i * 8, ctx[2 + i], ctx[3 + i], ctx[4 + i],
-                          ctx[5 + i]);
+            ps4abi_record("ctx", "mc+0x%x %lx %lx %lx %lx", i * 8, ctx[2 + i], ctx[3 + i],
+                          ctx[4 + i], ctx[5 + i]);
     }
 }

@@ -1,7 +1,7 @@
 /* op-gf6.10: FreeBSD-numbered calls used by libkernel's start sequence.
  * Freestanding, raw calls only; no Sony code or library. The runner supplies
  * a regular stdin containing "start\n" and execs us with our PID as argv[1].
- * No signal delivery: sigreturn/ucontext and 454 remain undecided.
+ * No signal delivery: sigreturn/ucontext remain undecided.
  */
 #include "sce_test.h"
 
@@ -19,7 +19,6 @@
 #define ENOSYS_PROBE_GETCONTEXT 421
 #define ENOSYS_PROBE_SETCONTEXT 422
 #define ENOSYS_PROBE_SWAPCONTEXT 423
-#define ENOSYS_PROBE_UMTX_OP 454
 #endif
 
 struct timespec { i64 sec, nsec; };
@@ -283,14 +282,13 @@ int main(long *ap)
 
 #ifndef NATIVE
     static const int undecided[] = { ENOSYS_PROBE_SIGRETURN, ENOSYS_PROBE_GETCONTEXT,
-                                   ENOSYS_PROBE_SETCONTEXT, ENOSYS_PROBE_SWAPCONTEXT,
-                                   ENOSYS_PROBE_UMTX_OP };
+                                   ENOSYS_PROBE_SETCONTEXT, ENOSYS_PROBE_SWAPCONTEXT };
     ok = 1;
-    for (i = 0; i < 5; i++) {
+    for (i = 0; i < 4; i++) {
         r = sc6(undecided[i], 0, 0, 0, 0, 0, 0, &f);
         ok &= f && r == ENOSYS;
     }
-    check(ok, "undecided 417, 421-423 and 454 remain ENOSYS");
+    check(ok, "undecided 417 and 421-423 remain ENOSYS");
 #endif
     return fails;
 }

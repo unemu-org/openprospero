@@ -713,7 +713,7 @@ def main():
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
 
-    for name in ("fork_orbis", "appinfo_write"):
+    for name in ("fork_orbis", "appinfo_write", "umtx"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                           os.path.join(IMAGES, "fork_child.S"),
                           os.path.join(IMAGES, name + ".c")], objdir)
@@ -728,6 +728,10 @@ def main():
                                                     os.path.join(IMAGES, "parallel_native.c")],
                        objdir)
     os.replace(exe, os.path.join(dest, "parallel_native"))
+    exe = build_native(cc, lld, "umtx_native",
+                       [os.path.join(IMAGES, x) for x in
+                        ("native_crt.S", "fork_child.S", "umtx_native.c")], objdir)
+    os.replace(exe, os.path.join(dest, "umtx_native"))
     exe = build_native(cc, lld, "start_syscalls_native",
                        [os.path.join(IMAGES, "native_crt.S"),
                         os.path.join(IMAGES, "start_syscalls_native.c")], objdir)

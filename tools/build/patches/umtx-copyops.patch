@@ -1,0 +1,66 @@
+Export the existing umtx copyops dispatcher for foreign syscall ABIs.
+
+Foreign ABIs can reuse the existing freebsd32 timeout-copy mechanism while
+keeping selector translation and boundary checks in their compatibility layer.
+Move the unchanged copyops definition to the kernel header and expose the
+existing dispatcher; no native operation, queue, or locking behavior changes.
+This avoids maintaining a second dispatcher in out-of-tree compatibility code.
+
+--- a/sys/kern/kern_umtx.c
++++ b/sys/kern/kern_umtx.c
+@@ -123,19 +123,6 @@
+     (((flags) & USYNC_PROCESS_SHARED) == 0 ? THREAD_SHARE : PROCESS_SHARE)
+ 
+ #define BUSY_SPINS		200
+-
+-struct umtx_copyops {
+-	int	(*copyin_timeout)(const void *uaddr, struct timespec *tsp);
+-	int	(*copyin_umtx_time)(const void *uaddr, size_t size,
+-	    struct _umtx_time *tp);
+-	int	(*copyin_robust_lists)(const void *uaddr, size_t size,
+-	    struct umtx_robust_lists_params *rbp);
+-	int	(*copyout_timeout)(void *uaddr, size_t size,
+-	    struct timespec *tsp);
+-	const size_t	timespec_sz;
+-	const size_t	umtx_time_sz;
+-	const bool	compat32;
+-};
+ 
+ _Static_assert(sizeof(struct umutex) == sizeof(struct umutex32), "umutex32");
+ _Static_assert(__offsetof(struct umutex, m_spare[0]) ==
+@@ -5001,7 +4988,7 @@
+ 
+ #define	UMTX_OP__FLAGS	(UMTX_OP__32BIT | UMTX_OP__I386)
+ 
+-static int
++int
+ kern__umtx_op(struct thread *td, void *obj, int op, unsigned long val,
+     void *uaddr1, void *uaddr2, const struct umtx_copyops *ops)
+ {
+--- a/sys/sys/umtx.h
++++ b/sys/sys/umtx.h
+@@ -140,4 +140,24 @@
+ 
+ __END_DECLS
+ 
++#ifdef _KERNEL
++struct thread;
++
++struct umtx_copyops {
++	int	(*copyin_timeout)(const void *uaddr, struct timespec *tsp);
++	int	(*copyin_umtx_time)(const void *uaddr, size_t size,
++	    struct _umtx_time *tp);
++	int	(*copyin_robust_lists)(const void *uaddr, size_t size,
++	    struct umtx_robust_lists_params *rbp);
++	int	(*copyout_timeout)(void *uaddr, size_t size,
++	    struct timespec *tsp);
++	const size_t	timespec_sz;
++	const size_t	umtx_time_sz;
++	const bool	compat32;
++};
++
++int kern__umtx_op(struct thread *, void *, int, u_long, void *, void *,
++    const struct umtx_copyops *);
++#endif
++
+ #endif /* !_SYS_UMTX_H_ */

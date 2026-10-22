@@ -39,9 +39,9 @@ code.
   464, 466, 478, 482, 487) are live: native `sys_*`, 434/435 through COMPAT10, 482 through COMPAT12,
   and 433 and 464 through adapters only for Sony processes in cases where the PS4 measurement
   differs from FreeBSD. The layout of the structures these calls take is checked by assertions in
-  `orbis_start_layout.h`. 454 (`_umtx_op`) and 417, 421–423 stay `UNIMPL`: 454 gets an adapter
-  limited to a specific operation only after the operation numbering and the object layout are
-  established.
+  `orbis_start_layout.h`. 454 (`_umtx_op`) has a partial Orbis adapter for libkernel's operation
+  family 2–23. It refuses priority-protect mutexes, SET_CEILING and ROBUST (op-mol.21,
+  `docs/research/t2-umtx.md`). 417 and 421–423 stay `UNIMPL`.
 - **Signal limitation (op-gf6.22):** a signal handler that returns cannot resume an Orbis process
   until the Orbis signal frame and 417 `sigreturn` exist. This is a gap of the whole process with no
   effect on the kernel or other processes, so syscalls that can generate signals are not gated one
