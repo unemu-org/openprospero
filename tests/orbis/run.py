@@ -1299,6 +1299,18 @@ def guest_checks(r, manifest):
                 and len(re.findall(r"^unresolved: later 594 provider and repeated 599 preserve sentinels$", o, re.M)) == 3
                 and len(re.findall(r"^unresolved: strong DATA and weak imports still refused ENOENT$", o, re.M)) == 3,
                 o)
+        o = r.sh("chmod 000 /tmp/needed-denied/op-unreadable.prx && "
+                 f"(cd /root/orbis/dynlib; {J} ./needed_test); echo needed-rc=$?",
+                 kernel=True)
+        r.check("T2 needed modules: missing sentinel, filename selection and EACCES rollback",
+                rc_of(o).get("needed-rc") == 0
+                and all(line_in(o, line) for line in (
+                    "needed: missing startup module skipped, exact sentinels stable",
+                    "needed: DT_NEEDED testmod2.prx selected and bound module testmod",
+                    "needed: unreadable dependency fails EACCES and rolls back")), o)
+        r.check("T2 missing module diagnostic is delivered once despite repeated 599",
+                len(re.findall(r"dynlib missing-module: unresolved needs op-absent\.prx",
+                               o)) == 1, o)
         o = r.sh(f"cd /root/orbis/dynlib; M2_ENTRY=ok {J} ./dynlib_test.self m2 self;"
                  " echo wrapped-dynlib-rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("M2 dynamic fake SELF runs through libkernel and passes every dynlib check",

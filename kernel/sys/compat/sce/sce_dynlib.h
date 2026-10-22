@@ -197,6 +197,12 @@ struct sce_obj {
 	struct sce_libref module;	/* DT_SCE_MODULE_INFO */
 	struct sce_libref needed[SCE_DYNLIB_MAX_LIBS];
 	int		nneeded;
+	/* DT_NEEDED filenames, in tag order; not indexed by needed module id. */
+	const char	*needed_files[SCE_DYNLIB_MAX_LIBS];
+	int		nneeded_files;
+	/* Indexed by needed[]; scalars copied with the object at fork. */
+	bool		needed_skipped[SCE_DYNLIB_MAX_LIBS];
+	bool		provider_logged[SCE_DYNLIB_MAX_LIBS];
 	struct sce_libref exports[SCE_DYNLIB_MAX_LIBS];
 	int		nexports;
 	struct sce_libref imports[SCE_DYNLIB_MAX_LIBS];
@@ -332,6 +338,9 @@ void	sce_dynlib_unload_after(struct thread *td, struct sce_proc *sp,
 	    struct sce_obj *last);
 void	sce_dynlib_settle(struct sce_proc *sp);
 void	sce_dynlib_refused(struct thread *td, const char *path, const char *why);
+void	sce_dynlib_missing(struct thread *td, const char *module, const char *file);
+void	sce_dynlib_unresolved_provider(struct thread *td, const char *module,
+	    const char *provider);
 struct sce_obj *sce_dynlib_find_handle(struct sce_proc *sp, int handle);
 int	sce_dynlib_dlsym(struct sce_obj *obj, const char *name, vm_offset_t *addrp);
 void	sce_nid(const char *name, char out[12]);

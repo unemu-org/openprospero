@@ -452,6 +452,11 @@ class Results(unittest.TestCase):
                 "unresolved: wrapper PLT bindings match real exports\n"
                 "unresolved: later 594 provider and repeated 599 preserve sentinels\n"
                 "unresolved: strong DATA and weak imports still refused ENOENT\n") * 3),
+            ("./needed_test", "needed-rc=0\n"
+             "needed: missing startup module skipped, exact sentinels stable\n"
+             "needed: DT_NEEDED testmod2.prx selected and bound module testmod\n"
+             "needed: unreadable dependency fails EACCES and rolls back\n"
+             "sce: pid 123: dynlib missing-module: unresolved needs op-absent.prx\n"),
             ("./dynlib_test.self m2 self", dyn_out.replace("dynlib_test]", "dynlib_test.self]")
              .replace("rc=0\n", "wrapped-dynlib-rc=0\n")),
             ("echo root-probe-rc=$?", "outside-probe-rc=0\nroot-probe-rc=42\n"

@@ -49,6 +49,8 @@ struct sce_obj {
  const Elf64_Sym *symtab; size_t nsyms;
  const Elf64_Rela *rela, *jmprel; size_t nrela, njmprel;
  struct sce_libref module, needed[64], exports[64], imports[64];
+ const char *needed_files[SCE_DYNLIB_MAX_LIBS];
+ int nneeded_files;
  int nneeded, nexports, nimports; bool relocated;
  uint8_t fingerprint[20];
 };

@@ -371,10 +371,84 @@ def build_dynlib(orbsdk, out, dest, objdir):
          os.path.join(dest, "dynlib", "unresolved_test"), "--eboot",
          os.path.join(work, "unresolved-eboot.bin"), "--nids", db], stdin=subprocess.DEVNULL)
     os.chmod(os.path.join(dest, "dynlib", "unresolved_test"), 0o755)
+    # op-mol.18: all fixtures derive exclusively from our own images.
+    dyn_dest = os.path.join(dest, "dynlib")
+    rewrite_needed(unresolved_oelf, os.path.join(dyn_dest, "missing-parent.prx"),
+                   {"testmod.prx": "op-absent.prx"}, {"testmod": "op-absent"})
+    # Keep the original imports here, so successful binding proves that the
+    # DT_NEEDED filename (not the module identity "testmod") selected the file.
+    alias = os.path.join(dyn_dest, "alias-parent.prx")
+    run([sys.executable, elf_py, "build", unresolved_elf, "--oelf", alias,
+         "--prx", os.path.join(work, "alias-parent.self"), "--module-name", "unresolved",
+         "--export", "unresolved_value", "--export", "unresolved_call", "--nids", db],
+        stdin=subprocess.DEVNULL)
+    rewrite_needed(alias, alias, {"testmod.prx": "testmod2.prx"})
+    shutil.copy2(os.path.join(dyn_dest, "testmod.prx"), os.path.join(dyn_dest, "testmod2.prx"))
+    denied = os.path.join(out, "extra", "tmp", "needed-denied")
+    os.makedirs(denied, mode=0o755, exist_ok=True)
+    rewrite_needed(alias, os.path.join(denied, "parent.prx"),
+                   {"testmod2.prx": "op-unreadable.prx"})
+    shutil.copy2(os.path.join(dyn_dest, "testmod.prx"), os.path.join(denied, "op-unreadable.prx"))
+    # mkimage normalises data files to 0644; run.py sets mode 000 in the guest.
+    # A readable fallback must not hide EACCES in the first search location.
+    shutil.copy2(os.path.join(dyn_dest, "testmod.prx"),
+                 os.path.join(system_lib, "op-unreadable.sprx"))
+    needed_elf = os.path.join(work, "needed-main.elf")
+    run([cc, *common, "-I", work, "-fPIE", "-pie",
+         "-Wl,--dynamic-linker=/libexec/ld-elf.so.1", *link,
+         os.path.join(src, "unresolved_start.S"), os.path.join(src, "needed_main.c"),
+         os.path.join(stubs, "unresolved.so"), "-o", needed_elf])
+    needed_exe = os.path.join(dyn_dest, "needed_test")
+    run([sys.executable, elf_py, "build", needed_elf, "--oelf", needed_exe,
+         "--eboot", os.path.join(work, "needed-eboot.bin"), "--nids", db],
+        stdin=subprocess.DEVNULL)
+    rewrite_needed(needed_exe, needed_exe, {"unresolved.prx": "missing-parent.prx"})
+    os.chmod(needed_exe, 0o755)
     return {n: sha256(os.path.join(dest, "dynlib", n)) for n in
             ("testmod.prx", "dynlib_test", "priv_needed_test", "unresolved.prx", "unresolved_test",
              "unresolved-data.prx", "unresolved-r64.prx", "unresolved-weak.prx",
-             "unresolved-provider.prx")}
+             "unresolved-provider.prx", "needed_test", "missing-parent.prx",
+             "alias-parent.prx", "testmod2.prx")}
+
+
+def rewrite_needed(source, target, replacements, modules=None):
+    """Change DT_NEEDED filenames in our own ELF; leave module ids untouched.
+
+    Append a copy of STRTAB with the new names to DYNLIBDATA, preserving every
+    old offset. An optional module-name map changes only names, preserving ids
+    and versions. No mapped bytes, symbol names or Sony inputs are involved.
+    """
+    data = bytearray(open(source, "rb").read())
+    _, dl_offset, dl = next(p for p in phdrs(data) if p[2][0] == PT_SCE_DYNLIBDATA)
+    strings = struct.unpack_from("<Q", data, dyn_entry(data, DT_SCE_STRTAB))[0] + dl[2]
+    strsz = struct.unpack_from("<Q", data, dyn_entry(data, 0x61000037))[0]
+    table = bytearray(data[strings:strings + strsz])
+    dynamic = next(h for _, _, h in phdrs(data) if h[0] == PT_DYNAMIC)
+    found = set()
+    modules = modules or {}
+    found_modules = set()
+    for off in range(dynamic[2], dynamic[2] + dynamic[5], 16):
+        tag, value = struct.unpack_from("<qQ", data, off)
+        if tag == 0:
+            break
+        if tag not in (1, 0x6100000f):
+            continue
+        names = replacements if tag == 1 else modules
+        nameoff = value if tag == 1 else value & 0xffffffff
+        name = table[nameoff:].split(b"\0", 1)[0].decode()
+        if name in names:
+            (found if tag == 1 else found_modules).add(name)
+            high = 0 if tag == 1 else value & 0xffffffff00000000
+            struct.pack_into("<Q", data, off + 8, high | len(table))
+            table.extend(names[name].encode() + b"\0")
+    assert found == set(replacements), (source, found, replacements)
+    assert found_modules == set(modules), (source, found_modules, modules)
+    struct.pack_into("<Q", data, dyn_entry(data, DT_SCE_STRTAB), len(data) - dl[2])
+    struct.pack_into("<Q", data, dyn_entry(data, 0x61000037), len(table))
+    data.extend(table)
+    struct.pack_into("<QQ", data, dl_offset + 32, len(data) - dl[2], len(data) - dl[2])
+    with open(target, "wb") as f:
+        f.write(data)
 
 
 def prepare_unresolved(path, work):

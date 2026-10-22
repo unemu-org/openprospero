@@ -56,8 +56,8 @@ userspace.
   - TLS, process or module parameters, or dynamic tables lie outside the image;
   - the number of symbols or relocations exceeds four times the largest 11.00 module.
   Relocations write only to writable segments and to RELRO, never to code. 594 loads only regular
-  files from filesystems without `noexec` and checks this before opening the file. Names of
-  `DT_SCE_NEEDED_MODULE` must not contain a path. A failed 594 rolls back everything it loaded. The last 595
+  files from filesystems without `noexec` and checks this before opening the file. Names in
+  `DT_NEEDED` must not contain a path. A failed 594 rolls back everything it loaded. The last 595
   rolls back the handle for good, and the mapping stays until M2.
 - **Module format (S04):** `PT_DYNAMIC` and `PT_SCE_DYNLIBDATA` do not lie in any mapped segment,
   so the kernel reads them from the file; `PT_SCE_RELRO` is mapped, although it is not `PT_LOAD`; the absence of
@@ -175,6 +175,23 @@ userspace.
 - ps4-abi `measured/libkernel.json`; ps4-abi-console-run `abi-core/runtime/ps4abi.c`.
 - orbsdk `tools/orbis-elf.py`, `runtime/crt/crt1.c`, `runtime/crt/crtlib.c`, `.backlog/docs/toolchain/doc-22`.
 - unemups4 `crates/loader` (`dynamic.rs`, `linker.rs`, `image.rs`, `nid.rs`), `crates/kernel/src/thread.rs`.
+
+## Amendments
+
+- **2026-10-22, needed modules (op-mol.18).**
+  - **File lookup.** Dependency discovery follows the `DT_NEEDED` filenames in tag order. The separate `DT_SCE_NEEDED_MODULE` table only gives module ids for import resolution; it does not give file paths. The two tables need not have the same count or order. For each filename, the loader searches, with the exact filename and case:
+    1. the requesting object's directory;
+    2. its `sce_module/`;
+    3. common and priv, with a final `.prx` changed to `.sprx`.
+  - **Reuse.** A path that is already loaded is reused. Module identity is reused only for the libkernel variant chosen at exec.
+  - **A missing file is skipped, not an error.**
+    - **When.** Every location returns ENOENT or ENOTDIR.
+    - **What happens.** The file is logged once as `missing-module`, and loading continues.
+    - **The fallback.** Only that importer, and only for the module named by the missing file, may receive the unresolved-import sentinel. It logs `unresolved-provider` once per object and module.
+    - **Still errors.** Any other absent provider, DATA and WEAK imports, and any other file error. A failed 594 rolls back its new objects.
+  - **Why.** Retail 11.00 ShellCore needs `libScePlayGoDev`, `libScePerf` and `libSceAppChecker`, and `libSceAbstractStorage` needs `libSceAbstractTwitch`. None of these exist on a retail console (MEASURED, `tests/experiments/t2_shellcore_libs.expected`), so the Sony loader must skip them.
+  - **Not measured yet.** Sony's exact error selectivity, and whether modules are deduplicated by identity across paths (a T6 bead).
+  - Research: `docs/research/t2-shellcore-deps.md`.
 
 ## Process start (op-s98.1)
 

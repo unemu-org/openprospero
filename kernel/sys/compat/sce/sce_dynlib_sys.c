@@ -126,43 +126,87 @@ static int
 sce_load_needed(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 {
 	struct sce_obj *dep;
-	char *path, *slash;
-	size_t dirlen;
+	const char *file, *slash;
+	char *path;
+	size_t dirlen, stemlen, modlen;
 	u_int d;
-	int error, i;
+	int error, i, j, len;
 
 	path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 	slash = strrchr(obj->path, '/');
 	dirlen = slash != NULL ? slash - obj->path + 1 : 0;
 	error = 0;
-	for (i = 0; i < obj->nneeded && error == 0; i++) {
+	for (i = 0; i < obj->nneeded_files && error == 0; i++) {
+		file = obj->needed_files[i];
 		/*
-		 * A name is looked up inside the search directories only, as
-		 * the console resolves it: no path in it.
+		 * DT_NEEDED selects the file; DT_SCE_NEEDED_MODULE supplies
+		 * ids for symbol lookup. These lists can have different lengths
+		 * (ShellCore's NpSns has no separate needed-module entry).
+		 * Preserve the filename's case on UFS; never derive it from an id.
 		 */
-		if (strchr(obj->needed[i].name, '/') != NULL ||
-		    strstr(obj->needed[i].name, "..") != NULL) {
+		if (file[0] == '\0' || strchr(file, '/') != NULL ||
+		    strstr(file, "..") != NULL) {
 			sce_dynlib_refused(td, obj->path,
-			    "a DT_SCE_NEEDED_MODULE name with / or ..");
-			error = ENOENT;
+			    "an empty DT_NEEDED filename or one with / or ..");
+			error = ENOEXEC;
 			break;
 		}
-		if (sce_find_module(sp, obj->needed[i].name) != NULL)
+		stemlen = strlen(file);
+		if (stemlen >= SCE_DYNLIB_NAME_MAX) {
+			sce_dynlib_refused(td, file, "DT_NEEDED filename too long");
+			error = ENAMETOOLONG;
+			break;
+		}
+		/* Exec already chose the runtime variant, including libkernel_sys. */
+		if ((strcmp(file, "libkernel.prx") == 0 ||
+		    strcmp(file, "libkernel.sprx") == 0) &&
+		    sce_find_module(sp, "libkernel") != NULL)
 			continue;
+		/* Only the system directories translate the .prx suffix to .sprx. */
+		if (stemlen >= 4 && strcmp(file + stemlen - 4, ".prx") == 0)
+			stemlen -= 4;
+		modlen = stemlen;
+		if (modlen >= 5 && strcmp(file + modlen - 5, ".sprx") == 0)
+			modlen -= 5;
 		error = ENOENT;
 		for (d = 0; d < nitems(sce_module_dirs) && error == ENOENT; d++) {
-			if (sce_module_dirs[d][0] == '/')
-				snprintf(path, MAXPATHLEN, "%s%s.sprx",
-				    sce_module_dirs[d], obj->needed[i].name);
+			if (sce_module_dirs[d][0] == '/' && file[stemlen] != '\0')
+				len = snprintf(path, MAXPATHLEN, "%s%.*s.sprx",
+				    sce_module_dirs[d], (int)stemlen, file);
 			else
-				snprintf(path, MAXPATHLEN, "%.*s%s%s.prx",
+				len = snprintf(path, MAXPATHLEN, "%.*s%s%s",
+				    sce_module_dirs[d][0] == '/' ? 0 :
 				    (int)dirlen, obj->path, sce_module_dirs[d],
-				    obj->needed[i].name);
+				    file);
+			if (len < 0 || len >= MAXPATHLEN) {
+				sce_dynlib_refused(td, file, "DT_NEEDED search path too long");
+				error = ENAMETOOLONG;
+				break;
+			}
+			if (sce_find_path(sp, path) != NULL) {
+				error = 0;
+				break;
+			}
 			error = sce_dynlib_load_path(td, sp, path, SCE_ROLE_MODULE, &dep);
+			/* A non-directory search component cannot contain this file. */
+			if (error == ENOTDIR)
+				error = ENOENT;
 		}
-		if (error != 0)
+		if (error == ENOENT) {
+			/*
+			 * A missing file cannot reveal an alias's module identity.
+			 * Authorise only an exact module-name / filename-stem match;
+			 * never associate the independent tables by ordinal.
+			 */
+			for (j = 0; j < obj->nneeded; j++)
+				if (strncmp(obj->needed[j].name, file, modlen) == 0 &&
+				    obj->needed[j].name[modlen] == '\0')
+					obj->needed_skipped[j] = true;
+			sce_dynlib_missing(td, obj->module.name, file);
+			error = 0;
+		} else if (error != 0)
 			sce_unsupported(td, "dynlib", "%s needs %s: error %d",
-			    obj->module.name, obj->needed[i].name, error);
+			    obj->module.name, file, error);
 	}
 	free(path, M_TEMP);
 	if (error == 0)

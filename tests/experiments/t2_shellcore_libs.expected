@@ -1,0 +1,11 @@
+/system/priv/lib/libScePlayGoDev.sprx errno 2
+/system/common/lib/libScePlayGoDev.sprx errno 2
+/system/common/lib/libScePerf.sprx errno 2
+/system/common/lib/libSceAppChecker.sprx errno 2
+/system/common/lib/libSceAbstractTwitch.sprx errno 2
+/system/vsh/sce_module/libScePlayGoDev.prx errno 2
+/system/priv/lib entries 25
+/system/common/lib/libScePlayGo.sprx
+/system/common/lib/libScePlayGoDialog.sprx
+/system/common/lib entries 440
+open /system/vsh/sce_module errno 2

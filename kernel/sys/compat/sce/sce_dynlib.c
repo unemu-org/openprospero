@@ -103,6 +103,33 @@ sce_dynlib_refused(struct thread *td, const char *path, const char *why)
 	    td->td_proc->p_pid, comm, name, reason);
 }
 
+/* Per discovery attempt; a rolled-back 594 may log again when retried. */
+void
+sce_dynlib_missing(struct thread *td, const char *module, const char *file)
+{
+	char importer[128], name[4 * SCE_DYNLIB_NAME_MAX + 1];
+
+	sce_dynlib_log_escape(importer, sizeof(importer), module,
+	    SCE_DYNLIB_NAME_MAX);
+	sce_dynlib_log_escape(name, sizeof(name), file, SCE_DYNLIB_NAME_MAX);
+	log(LOG_WARNING, "sce: pid %d: dynlib missing-module: %s needs %s\n",
+	    td->td_proc->p_pid, importer, name);
+}
+
+/* The caller records delivery under the address-space lock. */
+void
+sce_dynlib_unresolved_provider(struct thread *td, const char *module,
+    const char *provider)
+{
+	char importer[128], name[4 * SCE_DYNLIB_NAME_MAX + 1];
+
+	sce_dynlib_log_escape(importer, sizeof(importer), module,
+	    SCE_DYNLIB_NAME_MAX);
+	sce_dynlib_log_escape(name, sizeof(name), provider, SCE_DYNLIB_NAME_MAX);
+	log(LOG_WARNING, "sce: pid %d: dynlib unresolved-provider: %s needs %s\n",
+	    td->td_proc->p_pid, importer, name);
+}
+
 /* Load address of a position-independent executable (assumed: the
  * console's ASLR-off base for eboots is not measured here). */
 #define	SCE_EXEC_BASE		0x400000UL
@@ -472,6 +499,15 @@ sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 		const void *fingerprint;
 
 		switch (dyn[i].d_tag) {
+		case DT_NEEDED:
+			if (obj->nneeded_files == SCE_DYNLIB_MAX_LIBS)
+				return ("too many DT_NEEDED filenames");
+			obj->needed_files[obj->nneeded_files] =
+			    sce_str(obj, dyn[i].d_un.d_val);
+			if (obj->needed_files[obj->nneeded_files] == NULL)
+				return ("a DT_NEEDED filename outside the string table");
+			obj->nneeded_files++;
+			break;
 		case DT_SCE_FINGERPRINT:
 			/*
 			 * ASSUMED mapping to 593; m2-module-info.md. Bound the
@@ -488,16 +524,19 @@ sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 			ref = &obj->module;
 			break;
 		case DT_SCE_NEEDED_MODULE:
-			if (obj->nneeded < SCE_DYNLIB_MAX_LIBS)
-				ref = &obj->needed[obj->nneeded++];
+			if (obj->nneeded == SCE_DYNLIB_MAX_LIBS)
+				return ("too many needed module names");
+			ref = &obj->needed[obj->nneeded++];
 			break;
 		case DT_SCE_EXPORT_LIB:
-			if (obj->nexports < SCE_DYNLIB_MAX_LIBS)
-				ref = &obj->exports[obj->nexports++];
+			if (obj->nexports == SCE_DYNLIB_MAX_LIBS)
+				return ("too many export library names");
+			ref = &obj->exports[obj->nexports++];
 			break;
 		case DT_SCE_IMPORT_LIB:
-			if (obj->nimports < SCE_DYNLIB_MAX_LIBS)
-				ref = &obj->imports[obj->nimports++];
+			if (obj->nimports == SCE_DYNLIB_MAX_LIBS)
+				return ("too many import library names");
+			ref = &obj->imports[obj->nimports++];
 			break;
 		}
 		if (ref == NULL)
@@ -996,19 +1035,21 @@ sce_find_export(struct sce_obj *obj, const char *nid, const char *lib)
  * looked up by NID in the import library its name names, in the loaded
  * object whose module the name's module id names.
  * Success with *defsym == NULL means a valid import with a loaded provider
- * but no export. ENOENT means the provider is absent; ENOEXEC bad metadata.
+ * but no export, or a provider recorded as skipped by this importer.
+ * ENOENT means any other absence; ENOEXEC bad metadata.
  */
 static int
 sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
-    struct sce_obj **defobj, const Elf64_Sym **defsym)
+    struct sce_obj **defobj, const Elf64_Sym **defsym, int *skipped)
 {
 	const Elf64_Sym *sym;
 	const char *name, *lib, *mod;
 	struct sce_obj *o;
 	char nid[12];
-	int libid, modid, i;
-	bool provider_found = false;
+	int libid, modid, i, needidx = -1;
+	bool provider_found = false, provider_failed = false;
 
+	*skipped = -1;
 	if (symidx >= obj->nsyms)
 		return (ENOEXEC);
 	sym = &obj->symtab[symidx];
@@ -1038,8 +1079,10 @@ sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
 		if (obj->imports[i].id == libid)
 			lib = obj->imports[i].name;
 	for (i = 0; i < obj->nneeded; i++)
-		if (obj->needed[i].id == modid)
+		if (obj->needed[i].id == modid) {
 			mod = obj->needed[i].name;
+			needidx = i;
+		}
 	if (lib == NULL || mod == NULL)
 		return (ENOEXEC);
 	TAILQ_FOREACH(o, &sp->aspace->objs, link) {
@@ -1049,16 +1092,27 @@ sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
 		 * imports were never bound. Objects of the running call are
 		 * still pending and relocated by it.
 		 */
-		if (o == obj || o->unloaded || (!o->relocated && !o->pending) ||
+		if (o == obj || o->unloaded ||
 		    strcmp(o->module.name, mod) != 0)
 			continue;
+		if (!o->relocated && !o->pending) {
+			provider_failed = true;
+			continue;
+		}
 		*defsym = sce_find_export(o, nid, lib);
 		*defobj = o;
 		provider_found = true;
 		if (*defsym != NULL)
 			return (0);
 	}
-	return (provider_found ? 0 : ENOENT);
+	if (provider_found)
+		return (0);
+	if (!provider_failed && needidx >= 0 && obj->needed_skipped[needidx]) {
+		*defsym = NULL;
+		*skipped = needidx;
+		return (0);
+	}
+	return (ENOENT);
 }
 
 int
@@ -1114,7 +1168,7 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 	uint32_t symidx = ELF64_R_SYM(r->r_info);
 	vm_offset_t where = obj->base + r->r_offset;
 	uint64_t val;
-	int error;
+	int error, i, skipped;
 
 	/*
 	 * The 8 bytes written lie in one writable segment or RELRO of this
@@ -1129,7 +1183,7 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 		return (ENOEXEC);
 	}
 	if (symidx != 0 && type != R_X86_64_RELATIVE) {
-		error = sce_resolve(sp, obj, symidx, &dobj, &dsym);
+		error = sce_resolve(sp, obj, symidx, &dobj, &dsym, &skipped);
 		if (error != 0) {
 			const char *n = symidx < obj->nsyms ?
 			    sce_sym_name(obj, &obj->symtab[symidx]) : NULL;
@@ -1161,8 +1215,17 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 			/* No JMPREL index exists for a JMP_SLOT placed in RELA. */
 			if (pltidx == SIZE_MAX)
 				return (ENOEXEC);
-			return (sce_write64(td, where,
-			    SCE_UNRESOLVED_JUMP_BASE | (uint64_t)pltidx));
+			error = sce_write64(td, where,
+			    SCE_UNRESOLVED_JUMP_BASE | (uint64_t)pltidx);
+			if (error == 0 && skipped >= 0 && !obj->provider_logged[skipped]) {
+				sce_dynlib_unresolved_provider(td, obj->module.name,
+				    obj->needed[skipped].name);
+				for (i = 0; i < obj->nneeded; i++)
+					if (strcmp(obj->needed[i].name,
+					    obj->needed[skipped].name) == 0)
+						obj->provider_logged[i] = true;
+			}
+			return (error);
 		}
 	}
 	switch (type) {
@@ -1233,7 +1296,7 @@ sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 
 /*
  * Take out every object loaded after `last` (NULL: all of them): a 594 that
- * failed part-way (a needed module missing, a relocation refused) leaves
+ * failed part-way (a dependency unreadable, a relocation refused) leaves
  * nothing behind, so the next 594 neither finds a half-bound object by its
  * path nor fails again on it in sce_dynlib_relocate_pending(). Only objects
  * of that one call are after `last`, and nothing else is bound to them yet.

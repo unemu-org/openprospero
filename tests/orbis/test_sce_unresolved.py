@@ -53,7 +53,7 @@ struct sx { int unused; };
 struct knlist { int unused; };
 struct proc { int unused; };
 struct thread { struct proc *td_proc; };
-static int writes;
+static int writes, provider_logs;
 static char event[64];
 static char message[256];
 static int proc_writemem(struct thread *td, struct proc *p, vm_offset_t va,
@@ -63,6 +63,11 @@ static void sce_unsupported(struct thread *td, const char *area, const char *fmt
  va_list ap;
  snprintf(event,sizeof(event),"%s",area);
  va_start(ap,fmt); vsnprintf(message,sizeof(message),fmt,ap); va_end(ap);
+}
+void sce_dynlib_unresolved_provider(struct thread *td, const char *module, const char *provider) {
+ provider_logs++;
+ snprintf(event,sizeof(event),"unresolved-provider");
+ snprintf(message,sizeof(message),"%s needs %s",module,provider);
 }
 static const char sce_nid_alphabet[] =
  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
@@ -82,11 +87,13 @@ int run_case(int which) {
  Elf64_Rela jumps[3]={{0,(UINT64_C(3)<<32)|7,0},
   {8,(UINT64_C(2)<<32)|7,0},{16,(UINT64_C(1)<<32)|7,0}};
  Elf64_Rela rela={24,8,0x4321}; uint64_t slots[4]={0}; int error;
- writes=0; event[0]=0;
+ writes=0; provider_logs=0; event[0]=0;
  obj.base=(uintptr_t)slots; obj.nwsegs=1;
  obj.wsegs[0].start=obj.base; obj.wsegs[0].end=obj.base+sizeof(slots);
  obj.module=(struct sce_libref){.id=0,.name="importer"};
  obj.imports[0]=(struct sce_libref){.id=0,.name="library"}; obj.nimports=1;
+ obj.needed_files[0]="provider.prx"; obj.nneeded_files=1;
+ strcpy(provider.path,"/app0/provider.prx");
  obj.needed[0]=(struct sce_libref){.id=1,.name="provider"}; obj.nneeded=1;
  obj.strtab=names; obj.strsz=sizeof(names); obj.symtab=syms; obj.nsyms=4;
  obj.jmprel=jumps; obj.njmprel=3; obj.rela=&rela; obj.nrela=1;
@@ -107,7 +114,10 @@ int run_case(int which) {
  if (which==10) { provider.base=0; exp.st_value=0; } /* real address zero */
  if (which==11) provider.exports[0].name="wrong-library";
  if (which==12) jumps[0].r_info=(UINT64_C(3)<<32)|16; /* missing TLS */
- if (which==13) { provider.relocated=false; provider.pending=false; }
+ if (which==13) { /* Later 594 sees the path left by failed startup. */
+  provider.relocated=false; provider.pending=false;
+  CHECK(sce_find_path(&sp,"/app0/provider.prx")==&provider);
+ }
  if (which==14) { provider.relocated=false; provider.pending=true; }
  if (which==15) { jumps[1].r_info=(UINT64_C(2)<<32)|1; jumps[1].r_addend=19; }
  if (which>=16 && which<=28) syms[3].st_info=((which-13)<<4)|2; /* bindings 3..15 */
@@ -116,9 +126,25 @@ int run_case(int which) {
   if (which==29) { obj.module.name="imp\n\033\177"; names[33]='\n'; }
   else { memset(long_module,'Q',sizeof(long_module)); obj.module.name=long_module; }
  }
+ if (which>=31 && which<=34) {
+  provider.module.name="other"; obj.needed_skipped[0]=true;
+  if (which==31) syms[3].st_info=0x22;
+  else jumps[0].r_info=(UINT64_C(3)<<32)|(which==32 ? 6 : which==33 ? 1 : 16);
+ }
+ if (which==35) { /* module metadata alone, with no DT_NEEDED file */
+  provider.module.name="other"; obj.nneeded_files=0;
+ }
+ if (which==36 || which==37 || which==39) {
+  obj.needed_skipped[0]=true; provider.module.name="other";
+  if (which==37) { provider.module.name="provider"; provider.relocated=false; }
+  if (which==39) { obj.needed[1]=obj.needed[0]; obj.needed[1].id=2; obj.nneeded=2; }
+ }
+ if (which==38) { provider.module.name="other"; obj.needed_skipped[1]=true; }
  error=sce_dynlib_relocate(&td,&sp,&obj);
- if (which==1 || which==2 || which==3 || which==4 || which==12 || which==13 || which>=16) {
+ if (which==1 || which==2 || which==3 || which==12 || which==4 || which==13 ||
+     (which>=16 && which<=35) || which==37 || which==38) {
   CHECK(error==ENOENT && slots[0]==0 && !obj.relocated);
+  CHECK(provider_logs==0);
   if (which==2 || which==3 || which==12) CHECK(!strcmp(event,"unresolved-data"));
   if (which>=16 && which<=28) CHECK(writes==1); /* only the preceding RELATIVE */
   if (which==29) CHECK(!strcmp(message,
@@ -135,10 +161,16 @@ int run_case(int which) {
   CHECK(slots[0]==UINT64_C(0xeffffffe00000000));
   CHECK(slots[2]==UINT64_C(0xeffffffe00000002));
   CHECK(slots[3]==obj.base+0x4321);
-  CHECK(slots[1]==(which==10 ? 0 : which==11 ? UINT64_C(0xeffffffe00000001) :
+  CHECK(slots[1]==(which==10 ? 0 : which==11 || which==36 || which==39 ? UINT64_C(0xeffffffe00000001) :
    which==15 ? 0x11234+19 : 0x11234));
   CHECK(writes==4);
+  CHECK(provider_logs==((which==36 || which==39) ? 1 : 0));
+  if (which==36 || which==39) {
+   CHECK(!strcmp(message,"importer needs provider") && obj.provider_logged[0]);
+   if (which==39) CHECK(obj.provider_logged[1]);
+  }
   CHECK(sce_dynlib_relocate(&td,&sp,&obj)==0 && writes==4);
+  CHECK(provider_logs==((which==36 || which==39) ? 1 : 0));
   if (which==0) {
    exp.st_name=33; /* provider now has the export for slot 0 */
    CHECK(sce_dynlib_relocate(&td,&sp,&obj)==0 && writes==4);
@@ -173,7 +205,10 @@ class ProductionRelocations(unittest.TestCase):
         escape = source[source.index("/* Bound both input reads"):
                         source.index("static struct mtx sce_refused_mtx")]
         c = Path(cls.tmp.name) / "reloc.c"
-        c.write_text(SHIM + defines + "\n" + structures + helpers + symbols + escape + relocate + API)
+        sys_source = (SCE / "sce_dynlib_sys.c").read_text()
+        find_path = sys_source[sys_source.index("static struct sce_obj *\nsce_find_path"):
+                               sys_source.index("static struct sce_obj *\nsce_find_module")]
+        c.write_text(SHIM + defines + "\n" + structures + helpers + symbols + escape + relocate + find_path + API)
         lib = c.with_suffix(".so")
         subprocess.run([cc, "-shared", "-fPIC", "-O2", "-Wall", "-Werror",
                         "-I", str(ROOT / "kernel/sys"), str(c),
@@ -193,10 +228,24 @@ class ProductionRelocations(unittest.TestCase):
                  "pending provider included", "resolved R64 addend",
                  *[f"unresolved binding {b} refused" for b in range(3, 16)],
                  "unresolved DATA diagnostic escapes controls",
-                 "unresolved DATA diagnostic bounds module text"]
+                 "unresolved DATA diagnostic bounds module text",
+                 "absent provider weak refusal", "absent provider DATA refusal",
+                 "absent provider R64 refusal", "absent provider TLS refusal",
+                 "module with no DT_NEEDED fails", "recorded skipped provider succeeds once",
+                 "failed provider overrides skipped marker", "unrelated skip cannot authorise import",
+                 "duplicate module names log only once"]
         for i, name in enumerate(cases):
             with self.subTest(name=name):
                 self.assertEqual(self.lib.run_case(i), 0, "C harness failure line")
+
+    def test_declared_provider_with_wrong_loaded_identity_fails(self):
+        self.assertEqual(self.lib.run_case(4), 0)
+
+    def test_import_without_dt_needed_fails(self):
+        self.assertEqual(self.lib.run_case(35), 0)
+
+    def test_failed_startup_provider_reused_by_path_fails(self):
+        self.assertEqual(self.lib.run_case(13), 0)
 
 
 @unittest.skipUnless(os.environ.get("M2_FIXTURE_DIR"), "set M2_FIXTURE_DIR after build_dynlib")

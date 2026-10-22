@@ -21,6 +21,7 @@ SHIM = r"""
 #include <string.h>
 #include <sys/time.h>
 #define MAXCOMLEN 19
+#define SCE_DYNLIB_NAME_MAX 256
 #define LOG_WARNING 4
 #define MTX_DEF 0
 struct proc { int p_pid; char p_comm[MAXCOMLEN + 1]; };
@@ -69,6 +70,14 @@ void emit_many(const char *comm, const char *path, const char *why, int n) {
  if (strlen(comm) < MAXCOMLEN) p.p_comm[strlen(comm)]='\0';
  for (int i=0; i<n; i++) sce_dynlib_refused(&td, path, why);
 }
+void emit_missing(const char *module, const char *file) {
+ struct proc p={.p_pid=42}; struct thread td={.td_proc=&p};
+ sce_dynlib_missing(&td, module, file);
+}
+void emit_provider(const char *module, const char *provider) {
+ struct proc p={.p_pid=42}; struct thread td={.td_proc=&p};
+ sce_dynlib_unresolved_provider(&td, module, provider);
+}
 const char *message(void) { return line; }
 int messages(void) { return count; }
 int unlocked_checks(void) { return unsafe_checks; }
@@ -94,6 +103,8 @@ class RefusalLog(unittest.TestCase):
                         "-pthread", str(cfile), "-o", str(library)], check=True)
         cls.lib = ctypes.CDLL(str(library))
         cls.lib.emit_many.argtypes = [ctypes.c_char_p] * 3 + [ctypes.c_int]
+        cls.lib.emit_missing.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        cls.lib.emit_provider.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
         cls.lib.message.restype = ctypes.c_char_p
 
     @classmethod
@@ -133,6 +144,20 @@ class RefusalLog(unittest.TestCase):
                 self.assertEqual(self.lib.message(),
                                  b"sce: pid 1 (fixture): dynlib: refused "
                                  + expected + b": reason\n")
+
+    def test_missing_module_has_escaped_name_and_independent_delivery(self):
+        self.lib.emit_many(b"fixture", b"path", b"reason", 51)
+        self.lib.emit_missing(b"importer\n", b"libOpMissing\t.prx")
+        self.assertEqual(self.lib.messages(), 51)
+        self.assertEqual(self.lib.message(),
+                         b"sce: pid 42: dynlib missing-module: importer\\x0a needs "
+                         b"libOpMissing\\x09.prx\n")
+
+    def test_unresolved_provider_diagnostic_escapes_both_names(self):
+        self.lib.emit_provider(b"importer\n", b"provider\t")
+        self.assertEqual(self.lib.message(),
+                         b"sce: pid 42: dynlib unresolved-provider: importer\\x0a needs "
+                         b"provider\\x09\n")
 
     def test_parallel_refusals_share_fifty_per_second(self):
         workers = 16

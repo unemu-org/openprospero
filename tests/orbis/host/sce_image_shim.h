@@ -41,6 +41,7 @@ typedef struct { uint32_t p_type,p_flags; uint64_t p_offset,p_vaddr,p_paddr,p_fi
 typedef struct { int64_t d_tag; union { uint64_t d_val, d_ptr; } d_un; } Elf64_Dyn;
 typedef struct { uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx; uint64_t st_value, st_size; } Elf64_Sym;
 typedef struct { uint64_t r_offset, r_info; int64_t r_addend; } Elf64_Rela;
+#define DT_NEEDED 1
 #define DT_NULL 0
 #define DT_INIT 12
 #define DT_FINI 13

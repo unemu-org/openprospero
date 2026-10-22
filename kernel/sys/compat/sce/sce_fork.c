@@ -102,6 +102,8 @@ sce_aspace_copy(struct sce_aspace *old)
 		n->module.name = sce_obj_rebase(o, n, o->module.name);
 		for (i = 0; i < o->nneeded; i++)
 			n->needed[i].name = sce_obj_rebase(o, n, o->needed[i].name);
+		for (i = 0; i < o->nneeded_files; i++)
+			n->needed_files[i] = sce_obj_rebase(o, n, o->needed_files[i]);
 		for (i = 0; i < o->nexports; i++)
 			n->exports[i].name = sce_obj_rebase(o, n, o->exports[i].name);
 		for (i = 0; i < o->nimports; i++)
