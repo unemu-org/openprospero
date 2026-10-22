@@ -271,9 +271,10 @@ snap final
 sysctl -n kern.sce.dynlib_maps
 for p in $(jpids); do
 	echo "--- procstat -f/-v/-t $p"
-	procstat -f $p 2>&1
-	procstat -t $p 2>&1
-	procstat -v $p 2>&1 | head -150
+	# Bounded: a kernel bug in a descriptor or thread walk must not wedge the run.
+	timeout -k 2 10 procstat -f $p 2>&1; echo "procstat-f-rc=$?"
+	timeout -k 2 10 procstat -t $p 2>&1; echo "procstat-t-rc=$?"
+	timeout -k 2 10 procstat -v $p 2>&1 | head -150
 done
 # Keep the jail-owned drain until clients' final output has been collected.
 # Signal from inside the jail so a recycled pid cannot select a host process.
