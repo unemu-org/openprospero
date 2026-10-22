@@ -147,14 +147,14 @@
 #define	ORBIS_SYS_thr_suspend	442
 #define	ORBIS_SYS_thr_wake	443
 #define	ORBIS_SYS_orbis_umtx_op	454
-#define	ORBIS_SYS_thr_new	455
+#define	ORBIS_SYS_orbis_thr_new	455
 #define	ORBIS_SYS_kmq_open	457
 #define	ORBIS_SYS_kmq_setattr	458
 #define	ORBIS_SYS_kmq_timedreceive	459
 #define	ORBIS_SYS_kmq_timedsend	460
 #define	ORBIS_SYS_kmq_unlink	462
 #define	ORBIS_SYS_orbis_thr_set_name	464
-#define	ORBIS_SYS_rtprio_thread	466
+#define	ORBIS_SYS_orbis_rtprio_thread	466
 #define	ORBIS_SYS_pread	475
 #define	ORBIS_SYS_pwrite	476
 #define	ORBIS_SYS_orbis_mmap	477

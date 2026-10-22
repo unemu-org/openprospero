@@ -119,9 +119,18 @@ struct orbis_umtx_op_args {
 	char uaddr1_l_[PADL_(void *)]; void * uaddr1; char uaddr1_r_[PADR_(void *)];
 	char uaddr2_l_[PADL_(void *)]; void * uaddr2; char uaddr2_r_[PADR_(void *)];
 };
+struct orbis_thr_new_args {
+	char param_l_[PADL_(struct thr_param *)]; struct thr_param * param; char param_r_[PADR_(struct thr_param *)];
+	char param_size_l_[PADL_(int)]; int param_size; char param_size_r_[PADR_(int)];
+};
 struct orbis_thr_set_name_args {
 	char id_l_[PADL_(long)]; long id; char id_r_[PADR_(long)];
 	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
+};
+struct orbis_rtprio_thread_args {
+	char function_l_[PADL_(int)]; int function; char function_r_[PADR_(int)];
+	char lwpid_l_[PADL_(lwpid_t)]; lwpid_t lwpid; char lwpid_r_[PADR_(lwpid_t)];
+	char rtp_l_[PADL_(struct rtprio *)]; struct rtprio * rtp; char rtp_r_[PADR_(struct rtprio *)];
 };
 struct orbis_mmap_args {
 	char addr_l_[PADL_(void *)]; void * addr; char addr_r_[PADR_(void *)];
@@ -352,7 +361,9 @@ int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
 int	sys_orbis_mtypeprotect(struct thread *, struct orbis_mtypeprotect_args *);
 int	sys_orbis_thr_kill(struct thread *, struct orbis_thr_kill_args *);
 int	sys_orbis_umtx_op(struct thread *, struct orbis_umtx_op_args *);
+int	sys_orbis_thr_new(struct thread *, struct orbis_thr_new_args *);
 int	sys_orbis_thr_set_name(struct thread *, struct orbis_thr_set_name_args *);
+int	sys_orbis_rtprio_thread(struct thread *, struct orbis_rtprio_thread_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
 int	sys_orbis_cpuset_setaffinity(struct thread *, struct orbis_cpuset_setaffinity_args *);
 int	sys_orbis_regmgr_call(struct thread *, struct orbis_regmgr_call_args *);
@@ -471,7 +482,9 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_mtypeprotect	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_kill	AUE_THR_KILL
 #define	ORBIS_SYS_AUE_orbis_umtx_op	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_thr_new	AUE_THR_NEW
 #define	ORBIS_SYS_AUE_orbis_thr_set_name	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_rtprio_thread	AUE_RTPRIO
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
 #define	ORBIS_SYS_AUE_orbis_cpuset_setaffinity	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_regmgr_call	AUE_NULL

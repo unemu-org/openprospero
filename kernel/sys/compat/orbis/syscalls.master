@@ -1077,10 +1077,10 @@
 		    void *uaddr2
 		);
 	}
-; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16b0]
-455	AUE_THR_NEW	NOPROTO {
-		int thr_new(
-		    _In_ _Contains_long_ptr_ struct thr_param *param,
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16b0]
+455	AUE_THR_NEW	STD {
+		int orbis_thr_new(
+		    _In_reads_bytes_(param_size) struct thr_param *param,
 		    int param_size
 		);
 	}
@@ -1138,9 +1138,9 @@
 		);
 	}
 465	AUE_NULL	UNIMPL	nosys
-; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1710]
-466	AUE_RTPRIO	NOPROTO {
-		int rtprio_thread(
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1710]
+466	AUE_RTPRIO	STD {
+		int orbis_rtprio_thread(
 		    int function,
 		    lwpid_t lwpid,
 		    _Inout_ struct rtprio *rtp

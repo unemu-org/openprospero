@@ -1071,9 +1071,9 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 5;
 		break;
 	}
-	/* thr_new */
+	/* orbis_thr_new */
 	case 455: {
-		struct thr_new_args *p = params;
+		struct orbis_thr_new_args *p = params;
 		uarg[a++] = (intptr_t)p->param; /* struct thr_param * */
 		iarg[a++] = p->param_size; /* int */
 		*n_args = 2;
@@ -1135,9 +1135,9 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
-	/* rtprio_thread */
+	/* orbis_rtprio_thread */
 	case 466: {
-		struct rtprio_thread_args *p = params;
+		struct orbis_rtprio_thread_args *p = params;
 		iarg[a++] = p->function; /* int */
 		iarg[a++] = p->lwpid; /* lwpid_t */
 		uarg[a++] = (intptr_t)p->rtp; /* struct rtprio * */
@@ -3444,7 +3444,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* thr_new */
+	/* orbis_thr_new */
 	case 455:
 		switch (ndx) {
 		case 0:
@@ -3559,7 +3559,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* rtprio_thread */
+	/* orbis_rtprio_thread */
 	case 466:
 		switch (ndx) {
 		case 0:
@@ -5212,7 +5212,7 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
-	/* thr_new */
+	/* orbis_thr_new */
 	case 455:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
@@ -5247,7 +5247,7 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
-	/* rtprio_thread */
+	/* orbis_rtprio_thread */
 	case 466:
 		if (ndx == 0 || ndx == 1)
 			p = "int";

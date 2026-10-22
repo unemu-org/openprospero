@@ -1645,9 +1645,12 @@ withheld = "kernel modules (op-5xv.8)"
 nr = 455
 name = "thr_new"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x16b0]"   # stub @0x16b0 (no export)
-class = "freebsd"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "op-mol.12 option B: Sony FIFO/RR 256-767 run as timeshare; class/priority recorded, not enforced; spare[0] names the thread"
+proto = "int orbis_thr_new(_In_reads_bytes_(param_size) struct thr_param *param, int param_size);"
 status = "partial"
-test = "tests/orbis/images/start_syscalls.c#455 thr_new starts a thread with matching TIDs and validates pointer and size"
+test = "tests/orbis/images/thr_prio.c#455 Sony FIFO and RR threads run at all requested priorities"
 
 [[syscall]]
 nr = 456
@@ -1735,9 +1738,12 @@ status = "missing"
 nr = 466
 name = "rtprio_thread"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1710]"   # stub @0x1710 (export 2I2RV6LyNng)
-class = "freebsd"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "op-mol.12 option B: Sony FIFO/RR 256-767 run as timeshare; class/priority recorded and returned, not enforced; other requests retain native errors"
+proto = "int orbis_rtprio_thread(int function, lwpid_t lwpid, _Inout_ struct rtprio *rtp);"
 status = "partial"
-test = "tests/orbis/images/start_syscalls.c#466 rtprio_thread reads normal priority and rejects function 99"
+test = "tests/orbis/images/thr_prio.c#466 set and lookup round trip Sony class and priority"
 
 [[syscall]]
 nr = 475

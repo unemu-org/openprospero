@@ -158,6 +158,7 @@ orbis_onexit(struct proc *p)
 static void
 orbis_onexec_old(struct thread *td)
 {
+	sce_thread_exec(td);
 	sce_proc_free(td->td_proc);
 	exec_onexec_old(td);
 }
@@ -260,6 +261,7 @@ orbis_sysvec_init(void *arg __unused)
 	orbis_sysvec.sv_copyout_auxargs = orbis_copyout_auxargs;
 	orbis_sysvec.sv_onexit = orbis_onexit;
 	orbis_sysvec.sv_onexec_old = orbis_onexec_old;
+	orbis_sysvec.sv_schedtail = sce_thread_schedtail;
 	orbis_sysvec.sv_fixlimit = orbis_fixlimit;
 	orbis_sysvec.sv_setregs = orbis_exec_setregs;
 	orbis_sysvec.sv_sendsig = orbis_sendsig;

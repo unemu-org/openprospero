@@ -98,6 +98,13 @@ the pthreads extensions that libkernel expects.
   - **Not yet done.** Remapping the PS4's 8 logical cores onto hosts with fewer CPUs is a separate bead.
   - Research: `docs/research/t2-cpuset.md`.
 
+- **2026-10-22, Sony thread priorities (op-mol.12, owner decision: option B).**
+  - **The problem.** SysCore creates threads with Sony FIFO or RR classes at priorities 256–767. In a jail, native `thr_new` refuses them, because `PRIV_SCHED_SETPOLICY` is denied to every jailed process.
+  - **The adapter.** Syscalls 455 (`thr_new`) and 466 (`rtprio_thread`) run these threads as normal timeshare threads. The Sony class and priority are recorded per thread for readback, and the thread name passed in `thr_param.spare[0]` is applied before userspace starts.
+  - **This is an approximation.** Sony priorities are recorded, not enforced. A native process that changes the scheduling of a Sony thread can leave a stale readback; that limitation is documented.
+  - **Not done here.** Real FIFO/RR would need an `allow.sched_rt` hook (ADR-011). It is a separate bead, prioritised by whether this approximation is enough.
+  - Research: `docs/research/t2-thr-new.md`.
+
 ## Sources
 
 - orbsdk `abi/orbis_abi.h`; orbis-compat README §2 (Sony pthreads: attributes as 8-byte pointers).

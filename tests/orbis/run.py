@@ -999,6 +999,36 @@ def guest_checks(r, manifest):
                     rc_of(o).get("umtx-rc") == 0 and "FAIL" not in o and
                     line_in(o, "ok   " + completion), o)
 
+    if r.group("thr_prio"):
+        # All children remain blocked while procstat reads the real kernel
+        # names. A FIFO on stdin releases the same process after the snapshot.
+        o = r.sh(f"cd /root/orbis; {J} sh -c " + shlex.quote(
+            'work=$(mktemp -d /tmp/thr-prio.XXXXXX) || exit 1; '
+            'mkfifo "$work/go" || exit 1; '
+            'exec 3<>"$work/go"; '
+            './thr_prio <"$work/go" >"$work/out" 2>&1 & p=$!; '
+            'i=0; while ! grep -q "^thr-prio: ready$" "$work/out" && '
+            'kill -0 "$p" 2>/dev/null && [ "$i" -lt 15 ]; do sleep 1; i=$((i+1)); done; '
+            'procstat -t "$p" >"$work/threads"; '
+            'printf G >&3; '
+            'i=0; while kill -0 "$p" 2>/dev/null && [ "$i" -lt 20 ]; '
+            'do sleep 1; i=$((i+1)); done; '
+            'kill -KILL "$p" 2>/dev/null; wait "$p"; status=$?; '
+            'cat "$work/out"; cat "$work/threads"; '
+            'echo thr-prio-rc=$status; exec 3>&-; rm -rf "$work"'), timeout=45)
+        r.image("tests/orbis/images/thr_prio.c", o)
+        r.check("Sony thread priorities: all checks complete in the jail",
+                rc_of(o).get("thr-prio-rc") == 0 and "FAIL" not in o and
+                line_in(o, "thr-prio: done"), o)
+        expected_names = {f"Op{kind}{prio}" for kind in ("FIFO", "RR")
+                          for prio in (256, 500, 680, 700, 767)} | {"OpInherit", "OpNoTID"}
+        r.check("Sony thr_new names appear in procstat -t",
+                expected_names <= set(o.split()), o)
+        o = r.sh(f"{J} /root/orbis/thr_prio_native; echo thr-prio-native-rc=$?")
+        r.check("native jailed FIFO retains EPERM for thr_new and rtprio_thread",
+                rc_of(o).get("thr-prio-native-rc") == 0 and
+                line_in(o, "ok   native jailed FIFO still returns EPERM") and "FAIL" not in o, o)
+
     if r.group("start_syscalls"):
         # op-gf6.10: a regular stdin tests read/lseek without enabling open(5).
         # exec preserves the shell PID, giving getpid an independent oracle.

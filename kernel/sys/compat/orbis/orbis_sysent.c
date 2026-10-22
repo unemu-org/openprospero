@@ -522,7 +522,7 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 452 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 453 = nosys */
 	{ .sy_narg = AS(orbis_umtx_op_args), .sy_call = (sy_call_t *)sys_orbis_umtx_op, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 454 = orbis_umtx_op */
-	{ .sy_narg = AS(thr_new_args), .sy_call = (sy_call_t *)sys_thr_new, .sy_auevent = AUE_THR_NEW, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 455 = thr_new */
+	{ .sy_narg = AS(orbis_thr_new_args), .sy_call = (sy_call_t *)sys_orbis_thr_new, .sy_auevent = AUE_THR_NEW, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 455 = orbis_thr_new */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 456 = nosys */
 	{ .sy_narg = AS(kmq_open_args), .sy_call = (sy_call_t *)sys_kmq_open, .sy_auevent = AUE_MQ_OPEN, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 457 = kmq_open */
 	{ .sy_narg = AS(kmq_setattr_args), .sy_call = (sy_call_t *)sys_kmq_setattr, .sy_auevent = AUE_MQ_SETATTR, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 458 = kmq_setattr */
@@ -533,7 +533,7 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 463 = nosys */
 	{ .sy_narg = AS(orbis_thr_set_name_args), .sy_call = (sy_call_t *)sys_orbis_thr_set_name, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 464 = orbis_thr_set_name */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 465 = nosys */
-	{ .sy_narg = AS(rtprio_thread_args), .sy_call = (sy_call_t *)sys_rtprio_thread, .sy_auevent = AUE_RTPRIO, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 466 = rtprio_thread */
+	{ .sy_narg = AS(orbis_rtprio_thread_args), .sy_call = (sy_call_t *)sys_orbis_rtprio_thread, .sy_auevent = AUE_RTPRIO, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 466 = orbis_rtprio_thread */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 467 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 468 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 469 = nosys */

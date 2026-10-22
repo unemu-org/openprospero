@@ -53,6 +53,17 @@ static struct vmspace parent_vm={.vm_ssize=512, .snapshot=1234}, child_vm;
 static struct proc parent={.mutex=PTHREAD_MUTEX_INITIALIZER,.p_sysent=(void *)1,.p_vmspace=&parent_vm};
 static struct proc child={.mutex=PTHREAD_MUTEX_INITIALIZER,.p_sysent=(void *)1,.p_vmspace=&child_vm};
 static struct thread parent_td={.td_proc=&parent};
+static struct thread child_td={.td_proc=&child};
+static _Thread_local struct thread *active_fork_td;
+#define curthread active_fork_td
+#define FIRST_THREAD_IN_PROC(p) ((void)(p), &child_td)
+/* Scheduling records have their own production-adapter harness. Here check
+ * that process fork invokes their copy after publishing child process state. */
+static int thread_copies;
+static void sce_thread_fork(struct thread *td, struct thread *newtd) {
+ assert(td==active_fork_td && newtd==&child_td && child.p_emuldata);
+ thread_copies++;
+}
 static int fork_error, calls;
 static void (*during_fork)(void);
 static int fork1(struct thread *td, struct fork_req *fr) {
@@ -64,7 +75,11 @@ static int fork1(struct thread *td, struct fork_req *fr) {
  child_vm.snapshot=td->td_proc->p_vmspace->snapshot;
  child.p_vmspace=(fr->fr_flags & RFMEM) ? td->td_proc->p_vmspace : &child_vm;
  assert(!child.p_emuldata);
+ active_fork_td=td;
+ int before=thread_copies;
  handler(NULL,td->td_proc,&child,fr->fr_flags);
+ assert(thread_copies==before+1);
+ active_fork_td=NULL;
  *fr->fr_pidp=42;
  return 0;
 }

@@ -170,6 +170,7 @@ sce_process_fork(void *arg __unused, struct proc *parent, struct proc *child,
 	PROC_LOCK(child);
 	child->p_emuldata = copy;
 	PROC_UNLOCK(child);
+	sce_thread_fork(curthread, FIRST_THREAD_IN_PROC(child));
 }
 
 int
