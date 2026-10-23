@@ -573,3 +573,34 @@ host checks and contract checks were rerun; no new guest run is claimed.
 Pending: image/commit, module-start arguments, init/term/state sequence,
 backing map/unmap, cache allocation handle/result, cache-mutex creation,
 PsnCore continuation, unwind assertion and downstream blockers.
+
+## Who hosts SceNpMgrIpc on retail (passive census inconclusive)
+
+See [the passive NP-host probe and STOP boundary](t2-np-host.md) for
+op-mol.42's process census, inspected userspace ABI, unknown retail owner/
+creation-time fields, conditional outcome table, exact supervisor commands,
+and the historical unimplemented handshake variant declined by the owner.
+The supervisor subsequently ran the passive probe: `layout_unrecognized`,
+all endpoints unknown, `stop_no_passive_owner_query`. No usable owner or
+creation order was obtained. The owner declined the intrusive connection.
+This worker did not contact a console. Process start order alone does not
+establish IPMI publication order or endpoint ownership.
+
+## Loader/preload hypothesis follow-up
+
+The [startup investigation, N33–N37](t2-dynlib-startup.md#n33--read-599-precedes-the-cache-dependency-init-and-sysmodule-preload)
+now establishes the original userspace order: 599 → initial 592/608 cache →
+zero/null dependency initializers → 596 → Sysmodule load/preload callback.
+Ordinary-table preload applies process filters; with the current assumed
+system flag it skips NP. A first explicit manager load could therefore
+receive ShellCore's original mode-1 request **if** the initial mapping/cache
+omitted it. Our focused firmware VM instead maps NP within 599, reproduces
+the early failed client, later explicit request and genuine server, and
+still fails the title-data cache allocation.
+
+The retail crash excerpt's complete object order is consistent with the
+Sysmodule preload tables. Its timestamp groups are diagnostic output after
+the fatal signal, not measured load phases. The generic retail exec/599
+selection predicate, actual ShellCore profile and handling of imports whose
+providers arrive later remain unestablished. No speculative kernel policy,
+contract semantics or guest expectation was added; N37 records the STOP.

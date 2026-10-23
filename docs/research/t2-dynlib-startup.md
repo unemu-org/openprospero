@@ -15,6 +15,12 @@ NP in both APIs. Startup consumes 592, so these are distinct findings. The
 generic 659 selector and genuine ShellCore startup remain open; no kernel
 or ABI contract semantic change is made.
 
+The [preload follow-up](#n33--read-599-precedes-the-cache-dependency-init-and-sysmodule-preload)
+establishes that Sysmodule preload follows the initial dependency loop and
+explains the retail census order. A new original-firmware VM trace confirms
+our 599 maps NP before that loop. The retail initial-mapping selector and
+deferred-binding behavior remain missing; N37 records the resulting STOP.
+
 ## N14 — READ: documented model and its limits
 
 Read chapter [04](../architecture/04-loader-dynlib.md),
@@ -785,3 +791,270 @@ whitespace **PASS**. Commands are those in N22; private check outputs are
 No new guest regression is claimed: no generic kernel rule was implemented.
 Only the two research notes changed, uncommitted. No console connection,
 architecture/ADR edit, retail-kernel READ or new retail-log search occurred.
+
+## N33 — READ: 599 precedes the cache, dependency init and Sysmodule preload
+
+2026-10-23, supervisor-authorized follow-up on `t2/np-host`, after main
+`deb5a1d`. The [passive retail census](t2-np-host.md) was inconclusive; the
+owner declined an intrusive IPMI connect. This investigation uses only the
+permitted own-title crash excerpt, original **userspace**, our sources and
+focused firmware VM runs. No retail kernel or other retail capture was read.
+
+**READ:** title libkernel SHA-256 is
+`b3e13917da667d01a353ccf49025d6b1308a32cf86f3f351f96b3a13cd5c7c2f`.
+System libkernel and Sysmodule identities remain allocator N1/N10; pinned
+orbdata remains `f35563c2bf5ff4bf8baf0e474a01c445674bab7f`. Kt/Ks/S below
+mean these title/system libkernel and libSceSysmodule images, with
+image-relative virtual offsets. Only behavior and metadata are recorded.
+
+| Phase | Title libkernel | System libkernel | Established behavior |
+|---|---|---|---|
+| Entry / 599 | Kt+0x286c8; call +0x286d2 → stub +0x1d90 | Ks+0x29238; call +0x29242 → stub +0x2800 | Execute 599 before the C startup helper, with no explicit selection-mask/list construction. Save the initial stack pointer and test the syscall result. |
+| Initial module cache | Kt+0x298c8 → +0x2afc0 | Ks+0x2a438 → +0x2bb30 | Build from raw/internal 592 and 608 flags 1. This is before Sysmodule's preload hook. |
+| Dependency initializers | Kt+0x29e77 → +0x2a440; call +0x2a4b3 | Ks+0x2a9e7 → +0x2afb0; call +0x2b023 | Initialize cached uninitialized dependency records with size zero/null arguments. N16's result/initialized-bit behavior is unchanged. |
+| Copy relocations | Kt+0x29ea1 | Ks+0x2aa11 | Raw 596, after that dependency loop. |
+| Load/start Sysmodule | Kt+0x2a0da → +0x2c370 | Ks+0x2ac4a → +0x2cee0 | LoadStartModuleForSysmodule of the built system path; size zero/null arguments. Its 594 flag gains 0x10000. |
+| Preload callback | Kt+0x2a215 / +0x2a22a | Ks+0x2af5d / +0x2af72 | Resolve `sceSysmodulePreloadModuleForLibkernel` by dlsym, then invoke it; require success. S+0xc30 jumps to S+0x2c70. |
+
+For SDK at least 2.00, an intervening camera-preload query can precede the
+callback; it does not move it before the dependency loop. The Sysmodule path
+and symbol strings were checked in the images, not inferred from call names.
+
+**Libkernel does not choose which modules 599 maps.** At its 599 call there
+is no userspace fixed module list, DT_NEEDED/attribute traversal, SDK test or
+610/612 classification selecting a subset. The current partial contract
+declares 599 as `(void)`; the unprepared live register contents do not
+independently prove kernel arity. No caller-supplied selection mask was
+identified on this path. This does not exclude policy using executable
+metadata, authenticated identity or other state **inside** the retail loader.
+It also does not establish
+which bootstrap objects retail exec mapped before the call. Neither hidden
+rule can be recovered merely by reading the no-argument wrapper.
+
+This establishes the hypothesis's phase separation: objects first loaded
+by the later preload hook cannot have been in the earlier initial cache.
+It does **not** establish that retail NpManager was first loaded by that
+hook, or that the retail ShellCore cache excludes it.
+
+## N34 — READ: SDK tables, process filters and original start arguments
+
+The two tables at S+0x89c0 and S+0x8a60 each contain 38 module indices and
+two terminal zeros. They are **SDK-order variants, not distinct title and
+system lists**. Entries refer to 64-byte rows at S+0x107d0; the row's name
+pointer is at +0x10. The complete +0x89c0 order is:
+
+| Table positions | Module names, in order |
+|---|---|
+| 1–2, not walked by this routine | libkernel, libSceLibcInternal |
+| 3–6, first loop | libSceMat, libSceDiscMap, libSceFios2, libc |
+| 7–11 | libSceNet, libSceIpmi, libSceMbus, libSceRegMgr, libSceRtc |
+| 12–18 | libSceAvSetting, libSceVideoOut, libSceGnmDriver, libSceAudioOut, libSceAudioIn, libSceAjm, libScePad |
+| 19–25 | libSceCamera, libSceDbg, libSceDbgAssist, libSceNetCtl, libSceHttp, libSceSsl2, libSceHttp2 |
+| 26–31 | libSceNpCommon, libSceNpManager, libSceNpGameIntent, libSceNpWebApi, libSceNpWebApi2, libSceSaveData |
+| 32–38 | libSceSystemService, libSceUserService, libSceCommonDialog, libSceSysUtil, libSceRazorCpu, libSceRazorCpu_debug, libScePerf |
+
+The +0x8a60 variant moves **only libSceRazorCpu** immediately after Rtc.
+S+0x2f80 selects it for SDK above 0x04ffffff or development mode; otherwise
+it selects +0x89c0. The ordinary first and second loops call S+0x1530 at
++0x3126 and +0x3384 with size zero, null argument pointer and null result
+pointer. S+0x1630…+0x1697 forwards that pair to the genuine libkernel loader.
+No preload-table mode-1 NP argument was found.
+
+The table is filtered rather than blindly loaded. SDK and runtime/debug
+conditions suppress DiscMap on newer SDKs, Mat/debug/profiler entries,
+Http2, and newer NP APIs. Application Fios2/libc selection also depends on
+authinfo capabilities; see [the detailed predicates](t2-sysmodule-list.md).
+An additional path at S+0x26d0 / +0x2ca5 uses an explicit appinfo mask when
+SDK is at least 0x02500000 and appinfo+0x20 has bit 63 set. That path must
+not be conflated with ordinary-table filtering.
+
+**For the ordinary-table path, 612 bit 0x20 suppresses every walked entry**
+when the corresponding initialized process flag is set. The first-loop
+Fios2/libc/DiscMap tests are at +0x303a, and Mat has its own +0x30a0 test.
+Every one of the 32 second-loop indices belongs to the mask
+`0x7e8ffdfffe0` tested at +0x3219; each then reaches the +0x3239 suppression
+test. This includes NpCommon and NpManager. Other capability/name/ProcParam
+filters remain independent; setting this bit does not establish the
+actual retail process word or select the explicit-mask path.
+
+Consequently, the older **13-library "system preload"** wording in the
+[612 note](t2-proc-type-flags.md) is a historical census of 594 calls across
+process startup, not evidence of a separate 13-entry table at S+0x2c70.
+The source contains the two 38-entry SDK variants above. Explicit SysCore
+module loads in its own main, documented in [S23](s23-syscore-boot.md), are
+a separate source of 594 calls. The original VM counts are retained; this
+clarifies the attribution that cannot be made from counts alone.
+
+**Explicit ShellCore load:** allocator N10/N11 establish H+0x609e59's
+`sceSysmoduleLoadModuleInternalWithArg(0x8000000d, 4, &mode_one, …)`.
+S+0x10a0 looks up the internal-ID row. Its dependency-index array at row+0x20
+is walked backwards by +0x1130…+0x119a: Net → Rtc → NetCtl → Ssl2 → Http →
+NpCommon → NpManager. Earlier dependencies receive zero/null arguments;
++0x1180…+0x118c forwards the caller's size/pointer only to the final manager.
+This is distinct from the row+0x30 prerequisite check in S+0x1530. The
+mode-1 request is original userspace behavior, not a value for 599 or 594
+to synthesize.
+
+## N35 — MEASURED retail report order; no measured two-phase load clock
+
+The only newly reread retail file was the permitted own-process
+`/private/tmp/op-np-alloc-retail/crash-excerpt2.txt`. Its 31-object census is
+already transcribed in N26. The report timestamps split its first six
+objects from the remaining 25; the latter continue through the final
+printed millisecond, including the last system-service libraries.
+
+**Those are diagnostic-line timestamps, not per-object load timestamps.**
+The same timestamped stream starts with the fatal signal, registers and
+backtrace, then prints the complete dynamic-library report, and finishes
+with the unresolved own observer import. No record labels a module-load
+event or supplies a module creation timestamp. The pause in output cannot
+be assigned to 599 or preload. In particular, it cannot establish that the
+first six objects were the early bootstrap set. No randomized mount prefix,
+address, fingerprint, PID or raw crash text is reproduced here.
+
+**READ + MEASURED, consistency check:** after eboot/libkernel/LibcInternal/
+Sysmodule, the remaining reported order is exactly an ordered subsequence
+of the ordinary preload tables: DiscMap → Fios2 → libc → Net → Ipmi → Mbus →
+RegMgr → Rtc → AvSetting → VideoOut → GnmDriver → AudioOut → AudioIn → Ajm →
+Pad → Camera → NetCtl → Http → Ssl2 → NpCommon → NpManager → NpWebApi →
+SaveData → SystemService → UserService → CommonDialog → SysUtil.
+
+Relative to the table, the absent candidates are Mat, Dbg, DbgAssist, Http2,
+NpGameIntent, NpWebApi2, RazorCpu, RazorCpu_debug and Perf. The archived own
+observer fixture's ELF ProcParam SDK is 0x01000051, compatible with the
+older ordinary list and several SDK exclusions. Neither the report's
+timestamps nor this archived fixture independently attest a pre-599 list
+or all live profile/filter inputs. Removing the absent candidates gives
+the same reported order from **either** SDK table because RazorCpu is
+absent. This is an order-consistency check, not a measured selector or
+independent proof of why each candidate was omitted.
+
+The absent app-local observer remains N26's real discovery difference.
+Taken with the original preload code, the census supports deferred preload
+as a plausible explanation for title system-library presence. It does not
+measure an early list, initializer arguments or ShellCore's own profile.
+
+## N36 — MEASURED VM firmware path and the conditional ShellCore explanation
+
+Two focused runs used the existing r42 image, source stamp **14e7255**,
+QEMU snapshot mode, eight CPUs/4 GiB, and the isolated Sony jail/VNET.
+No kernel, image or Sony userspace file was rebuilt or patched. The two
+dynlib implementation files are byte-identical between that image's source
+commit and this worktree. This is a focused loader baseline, not a claim
+that the whole old image equals current main or that T2 acceptance passes.
+
+Artifacts: `/private/tmp/op-np-host/preload-vm{,2}/`. The first attempt used
+the current guest helper, which does not execute the historical configured
+AV prelaunch function: it stopped in SysCore's IPMI wait before spawning
+ShellCore and supplies no ShellCore observation. The second used the r42
+guest helper with original AV prelaunch and a three-second lead, followed
+by original SysCore, which spawned original ShellCore. A replacement
+observation-only DTrace script recorded 599 entry/return, maps, 592 entries,
+594 paths/flags/stacks, and NP heap/endpoint operations. No stop probe,
+debugger, user-state write, selection override or synthetic service was used.
+
+Second-run `trace.txt` references are physical line / milliseconds:
+
+| Location | Observation |
+|---|---|
+| 34 / 6436; 35–90 | ShellCore enters 599. **56 dependency maps** occur inside it, including NpCommon at line 47 and NpManager at line 48. Eboot and system libkernel were already mapped. |
+| 91–97 / 9563–9564 | 599 succeeds; the first startup 592 follows. Its stack reaches Ks+0x2bb5c / +0x2a43d. Combined with our unfiltered `sce_get_list`, these mapped NP objects are available to the initial cache. No 592 output array was captured by this trace. |
+| 98–119 / 9585–9590 | NP heap creation and the NpMgr client create have Ks+0x2b025 / +0x2a9ec in their stacks. The early client connect fails ESRCH. This agrees with N11's measured zero/null initializer and failed-cleanup sequence. |
+| 138–142 / 9634 | Libkernel's later Sysmodule load uses 594 flag 0x10000, with Ks+0x2ac4f in its stack, after the failed client. |
+| 312–319 / 9685 | Later NpManager 594 uses flag 0x10000; its stack reaches S+0x169c / +0x1191 / +0x766 and H+0x609e5e, the return from the explicit WithArg call. |
+| 403–411 / 9932 | ShellCore creates the genuine NpMgr server; the stack reaches H+0x6a06c7. |
+| `terminal.txt`:102–103 | Title-cache allocation still fails; PsnCore does not complete. This run is not a fix or acceptance success. |
+
+The guest orchestration exits zero, its completion marker is present, and
+QEMU shuts down. The collected startup DTrace diagnostic reports automatic
+buffer-size reduction. Runtime stderr was not dumped after teardown, so
+this run does not establish a drop/error-free complete trace; the table
+uses positive observations. Existing source and N11 supply the initializer
+arguments; the new trace does not pretend to
+have captured those registers or an allocator-state snapshot itself.
+
+The hypothesis can now be evaluated without calling it a measured repair:
+
+| Phase | Current VM | Conditional reduced-startup hypothesis |
+|---|---|---|
+| Before initial 592 | NP is mapped by 599 and returned by our list. | If NP is absent from the retail initial mapping/cache, the early loop cannot call it. The actual inclusion predicate is unknown. |
+| Dependency init | Zero/null NP start enters the client path before its server exists. | No early NP start occurs if that record is absent. |
+| Ordinary Sysmodule preload | Later than that loop. | Under the current assumed 612 0x20 profile and ordinary-table path, it skips NP; actual retail profile/mask inputs remain unknown. |
+| Explicit ShellCore request | The already-known handle is reused, so mode 1 is not delivered to a fresh initializer. | If this is the first tracked manager load, the original size-4/mode-1 arguments can reach it and skip the ordinary client path. Binding/refcount prerequisites must also hold. |
+
+The right column is a **READ-derived counterfactual**, not execution of an
+invented whitelist in the VM. No modified-loader success, retained heap or
+cache allocation is claimed. The real firmware path remains the acceptance;
+the ordinary title is calibration only, as ADR-014 requires.
+
+## N37 — STOP: the generic loader rule is not established
+
+The startup/preload **sequence and arguments** are established. The retail
+599 **inclusion rule** is not. Neither a report-output pause nor the
+preloader's later table supplies it. N17's uniform import attributes do not
+distinguish NP from bootstrap imports. A fixed bootstrap whitelist, ignoring
+all executable DT_NEEDED, filtering by filenames/process type, or reusing
+Sysmodule's table inside 599 would each assert an unmeasured rule.
+
+Our current `sce_load_graph` traverses DT_NEEDED for all pending roots on
+599 and 594; `sce_load_needed` searches requester/sce_module/system paths.
+It does not use a generic retail startup selector. There is another
+necessary boundary: `sce_resolve` generally refuses an absent provider
+unless its need was recorded as skipped; `sce_dynlib_relocate` marks even
+supported unresolved sentinels finished; later 594 relocates **pending new
+objects only**, with no rebinding of earlier import sites. Thus simply
+reducing discovery would either fail initial relocation or leave imports
+unbound when original preload/explicit loading should make them usable.
+Existing sentinel stability is explicitly ASSUMED; late binding must not be
+invented as a side effect of this hypothesis either.
+
+Missing evidence needed for a generic implementation is:
+
+1. The actual bootstrap/initial mapping and first 592/608 sets around 599,
+   including positive and excluded classes of imports, on the original
+   firmware path. Distinguish exec mapping from 599 mapping, relocation
+   visibility from start eligibility, and title from system profile.
+2. The input selecting those classes: executable/module attributes,
+   authenticated process state, another explicit mechanism, or an evidenced
+   fixed ABI rule. No explicit libkernel selector argument was found; its
+   callers cannot reveal hidden kernel policy. Retail-kernel inspection is
+   excluded.
+3. Initial unresolved import behavior and how a later original 594 load
+   makes such imports callable, including supported rebinding/provenance,
+   references, repeated loads, failure/unload and rollback. Keep this
+   separate from the already measured sentinel for a missing export.
+4. Actual ShellCore profile/preload-mask inputs and its first manager-start
+   eligibility/arguments, or equally discriminating permitted userspace
+   evidence. A running title's healthy heap and the failed passive owner
+   probe do not establish those facts.
+
+**STOP before a kernel/contract semantic change.** No speculative selector,
+loader mode injection, test of an invented predicate, or Sony patch was
+added. Consequently there is no new implementation or guest regression to
+claim. Existing host checks and the real ShellCore VM trace validate this
+investigation's current-path findings; they cannot turn its right-column
+counterfactual into a retail rule. No new console action is requested.
+
+Follow-up validation:
+
+```sh
+PYTHONPATH=tests/orbis python3 -m unittest test_np_startup test_sce_dynlib_paths test_sce_image test_sce_module_info test_sce_unresolved test_sce_needed
+python3 tools/contracts/contracts.py check
+python3 -m unittest discover -s tools/contracts -p 'test_*.py'
+git diff --check
+```
+
+Results: **70 focused host tests, four skipped, passed**; **112 contract
+tests passed**; contracts check **365 syscalls / 34 structs, passed**;
+whitespace and local note links passed. The focused command uses Python
+3.14 from the repository root: an initial invocation inside `tests/orbis`
+selected the system Python 3.9, which cannot import `tomllib`; rerunning
+with the repository interpreter corrected that environment failure without
+changing code. Existing ResourceWarnings remain nonfatal. The 31-name
+retail/table alignment, both SDK table orders, the system-filter mask and
+the VM's positive phase markers were checked independently with local
+scripts. Private analysis/validation artifacts are under
+`/private/tmp/op-np-host/preload-read/`. The two completed VM runs and their
+limitations are recorded in N36. Only these research notes changed;
+uncommitted, no Beads, console contact, retail-kernel inspection, private-log
+search, architecture/ADR edit or speculative contract change.
