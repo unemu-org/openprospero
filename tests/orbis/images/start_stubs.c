@@ -1,6 +1,6 @@
 /* op-gf6.11: 532 regmgr_call, 605 workaround8849 and 612 get_proc_type_info,
- * the Sony calls a title's start path issues that have no kernel state behind
- * them yet. Raw calls only, no Sony code. Arguments as the 11.00 callers pass
+ * the Sony calls a title's start path issues. 532's read-only policy is tested
+ * separately in regmgr.c. Raw calls only, no Sony code. Arguments as the 11.00 callers pass
  * them (READ); measured and assumed results: docs/research/t1-start-stubs.md.
  */
 #include "sce_test.h"
@@ -57,7 +57,8 @@ int main(void)
     *(u64 *)value = 0x1be26343c3d71f40UL;
     r = sc6(532, 0x19, 0, (i64)word, (i64)value, 0x10, 0, &f);
     out("start_stubs raw 532: rax="); hex(r); out(" carry="); hex(f); out("\n");
-    ok = f && r == ENOENT && poisoned(word, sizeof(word)) && poisoned(value + 8, 24);
+    ok = !f && r == 0 && word[0] == 3 && word[1] == 2 && word[2] == 0x0d && word[3] == 0x80 && poisoned(value + 8, 24);
+    poison(word, sizeof(word));
     /* libkernel 0x34e50 (sceKernelSetBackupRestoreMode): op 1, id 0x20c0000, 4 bytes. */
     poison(value, sizeof(value));
     r = sc6(532, 1, 0x20c0000, (i64)word, (i64)value, 4, 0, &f);
@@ -65,9 +66,9 @@ int main(void)
     /* libkernel 0x34d80: op 0 with no buffer. */
     r = sc6(532, 0, 0, (i64)word, 0, 0, 0, &f);
     ok &= f && r == ENOENT && poisoned(word, sizeof(word));
-    check(ok, "532 reports a missing entry with ENOENT and writes nothing (ASSUMED)");
+    check(ok, "532 startup token returns PRM_REGID; unsupported start ops retain ENOENT");
     r = sc6(532, 0x19, 0, 0, 1, 0x10, 0, &f);
-    check(f && r == ENOENT, "532 does not fault on invalid pointers and returns ENOENT (ASSUMED)");
+    check(f && r == EFAULT, "532 invalid result pointer fails EFAULT (ASSUMED)");
 
     r = sc6(605, 0, 0, 0, 0, 0, 0, &f);
     ok = f && r == EINVAL;

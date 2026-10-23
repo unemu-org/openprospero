@@ -211,6 +211,20 @@ class Step(unittest.TestCase):
             self.assertIn(title_guest.run_check(name), names)
             self.assertIn(title_guest.log_check(name), names)
 
+    def test_regmgr_policy_oracle_requires_complete_unique_success(self):
+        good = ["<118>run.begin regmgr_library",
+                "<118>sce.regpolicy_summary completed 1256 edges 7 failures 0 ok 1",
+                title_guest.DONE, "<118>run.end regmgr_library"]
+        for log, want in ((good, True), (good[1:], False), (good[:-1], False),
+                          (good[:2] + good[1:], False),
+                          ([x.replace("1256", "1255") for x in good], False),
+                          ([x.replace("ok 1", "ok 0") for x in good], False)):
+            r = run.Run(None)
+            r.sh = lambda cmd, timeout=600: self.guest(log)
+            with contextlib.redirect_stdout(io.StringIO()):
+                title_guest.check_experiment(r, {"staged": True}, run.rc_of, run.J, "regmgr_library")
+            self.assertEqual(r.results[1][1], want)
+
     def test_missing_console_record_is_a_skip_and_keeps_the_vm_log(self):
         log = [x.replace("hello601", "t1_nothing") for x in RUN16]
         r = run.Run(None)

@@ -1,0 +1,5053 @@
+# RegMgr initial values per key (op-mol.26). Firmware-specific: one table per firmware;
+# other firmware versions are op-mol.39.
+#
+# Source: read-only console survey with the original libSceRegMgr getters (GetInt/Str/Bin and
+# their InitVal variants), owner's PS4 11.00, 2026-10-23; method and value-free result in
+# docs/research/t2-regmgr.md ("Wide survey result"). Key ids, types and sizes come from the
+# userspace Sce.Vsh.Registry.dll metadata (tests/experiments/host/regmgr_keys.py). Clean room
+# (ADR-000 amendment 2026-10-23): nothing here comes from the retail kernel.
+#
+# Per key:
+#   initial  the value the initial-value getter returns. "marker" = the recurring answer for
+#            keys without an initial value (int 0x01100001, string "\x01", binary the same
+#            word followed by zeros); reproduce it for initial-value reads, never as a value.
+#   current  only when an ordinary read must return something other than the default rule.
+#            Keys with a real initial value read their initial value. Marker keys read the
+#            current value measured on the surveyed console: zero/empty for 329 of 332; the
+#            three exceptions carry `current` with the measured value.
+#   source   "measured" (survey), "assumed: <why>", "synthetic: <why>" or "excluded: <why>".
+# Integers are hex strings (little-endian u32 as the getter returns them); strings are the
+# bytes up to NUL; binaries are hex, trailing zeros omitted and implied up to size.
+
+firmware = "ps4-11.00"
+source_module = "libSceRegMgr metadata: Sce.Vsh.Registry.dll.sprx sha256 36a4528fdec0649a7be20d6c96187fc31296b716e58f52b75c1e29bb49654e0e"
+
+[[key]]
+id = "0x01010000"
+name = "REGISTRY_version"
+type = "int"
+size = 4
+initial = "marker"
+current = "0x00501001"
+# current measured on the surveyed console; the value a fresh 11.00 install writes is unknown
+source = "measured"
+
+[[key]]
+id = "0x01020000"
+name = "REGISTRY_install"
+type = "int"
+size = 4
+initial = "marker"
+current = "0x00501001"
+# current measured on the surveyed console; the value a fresh 11.00 install writes is unknown
+source = "measured"
+
+[[key]]
+id = "0x01030000"
+name = "REGISTRY_update"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x01040000"
+name = "REGISTRY_not_save"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x01050000"
+name = "REGISTRY_recover"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x01060000"
+name = "REGISTRY_downgrade"
+type = "int"
+size = 4
+initial = "0x01100000"
+source = "measured"
+
+[[key]]
+id = "0x01070000"
+name = "REGISTRY_bootcount"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x01080000"
+name = "REGISTRY_lastver"
+type = "int"
+size = 4
+initial = "0x01100000"
+source = "measured"
+
+[[key]]
+id = "0x01400000"
+name = "REGISTRY_init_flag"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02010000"
+name = "SYSTEM_update_mode"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02020000"
+name = "SYSTEM_language"
+type = "int"
+size = 4
+initial = "0x00000012"
+source = "measured"
+
+[[key]]
+id = "0x02040000"
+name = "SYSTEM_initialize"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02050000"
+name = "SYSTEM_nickname"
+type = "str"
+size = 65
+initial = "PS4-000"
+source = "synthetic: measured initial has a console-specific suffix"
+
+[[key]]
+id = "0x02060000"
+name = "SYSTEM_dimmer_interval"
+type = "int"
+size = 4
+initial = "0x00000384"
+source = "measured"
+
+[[key]]
+id = "0x02070000"
+name = "SYSTEM_eapfunction"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02080000"
+name = "SYSTEM_enable_voicercg"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x020a0000"
+name = "SYSTEM_profilech_ver"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x020b0000"
+name = "SYSTEM_button_assign"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x020c0000"
+name = "SYSTEM_backup_mode"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x020d0000"
+name = "SYSTEM_pon_memory_test"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x020e0000"
+name = "SYSTEM_game_rec_mode"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x020f0000"
+name = "SYSTEM_shell_function"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02100000"
+name = "SYSTEM_pad_connection"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02110000"
+name = "SYSTEM_data_transfer"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02120000"
+name = "SYSTEM_base_mode_clkup"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02130000"
+name = "SYSTEM_safe_mode_action"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02400000"
+name = "SYSTEM_neo_vddnb_vid_offset"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02410000"
+name = "SYSTEM_testbutton_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02420000"
+name = "SYSTEM_testbutton_param"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02780100"
+name = "SYSTEM_ACTIVATION_mpeg2"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02780200"
+name = "SYSTEM_ACTIVATION_vc1"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02780300"
+name = "SYSTEM_ACTIVATION_hevc"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02780400"
+name = "SYSTEM_ACTIVATION_hevc_soft"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x027c0100"
+name = "SYSTEM_PLATFORMPRIVACY_eu_ws1"
+type = "int"
+size = 4
+initial = "0xffffffff"
+source = "measured"
+
+[[key]]
+id = "0x02800100"
+name = "SYSTEM_UPDATE_server_url"
+type = "str"
+size = 512
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02800200"
+name = "SYSTEM_UPDATE_eula_version"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02800300"
+name = "SYSTEM_UPDATE_pscode"
+type = "int"
+size = 4
+initial = "0x00000187"
+source = "measured"
+
+[[key]]
+id = "0x02800400"
+name = "SYSTEM_UPDATE_reboot_flag"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02800500"
+name = "SYSTEM_UPDATE_auto_download"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x02800600"
+name = "SYSTEM_UPDATE_idu_version"
+type = "int"
+size = 4
+initial = "0x01501000"
+source = "measured"
+
+[[key]]
+id = "0x02800700"
+name = "SYSTEM_UPDATE_next_check"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02800800"
+name = "SYSTEM_UPDATE_auto_update"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02800900"
+name = "SYSTEM_UPDATE_last_version"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02800a00"
+name = "SYSTEM_UPDATE_last_updversion"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02800b00"
+name = "SYSTEM_UPDATE_config_last_modified"
+type = "str"
+size = 30
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02800c00"
+name = "SYSTEM_UPDATE_verify_retry_count"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02800d00"
+name = "SYSTEM_UPDATE_last_releasetype"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02804000"
+name = "SYSTEM_UPDATE_build_number"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02808000"
+name = "SYSTEM_UPDATE_auto_update_int"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02808100"
+name = "SYSTEM_UPDATE_tool_update_chk"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02808200"
+name = "SYSTEM_UPDATE_server_url_beta"
+type = "str"
+size = 512
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02808300"
+name = "SYSTEM_UPDATE_check_limit"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02808400"
+name = "SYSTEM_UPDATE_ignore_entcheck"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02808500"
+name = "SYSTEM_UPDATE_strict_verchk"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02808600"
+name = "SYSTEM_UPDATE_server_url_exp_beta"
+type = "str"
+size = 512
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02808700"
+name = "SYSTEM_UPDATE_config_server_url"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02820100"
+name = "SYSTEM_POWER_charge"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02820200"
+name = "SYSTEM_POWER_signin"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02820300"
+name = "SYSTEM_POWER_remote"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02820400"
+name = "SYSTEM_POWER_controller_off"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02820500"
+name = "SYSTEM_POWER_auto_off_media"
+type = "int"
+size = 4
+initial = "0x000000f0"
+source = "measured"
+
+[[key]]
+id = "0x02820600"
+name = "SYSTEM_POWER_auto_off_other"
+type = "int"
+size = 4
+initial = "0x00000014"
+source = "measured"
+
+[[key]]
+id = "0x02820700"
+name = "SYSTEM_POWER_auto_power_down"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02820800"
+name = "SYSTEM_POWER_suspend_to_ram"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02820900"
+name = "SYSTEM_POWER_standby_start"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02820b00"
+name = "SYSTEM_POWER_power_history"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02820c00"
+name = "SYSTEM_POWER_spwakeup"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02820e00"
+name = "SYSTEM_POWER_shutdown_status"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02828000"
+name = "SYSTEM_POWER_charge_minutes"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02840100"
+name = "SYSTEM_NOTIFICATION_invisible_items"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02860100"
+name = "SYSTEM_SPECIFIC_idu_mode"
+type = "int"
+size = 4
+initial = "0xffffffff"
+source = "measured"
+
+[[key]]
+id = "0x02860200"
+name = "SYSTEM_SPECIFIC_show_mode"
+type = "int"
+size = 4
+initial = "marker"
+current = "0xffffffff"
+# current measured on the surveyed console; the value a fresh 11.00 install writes is unknown
+source = "measured"
+
+[[key]]
+id = "0x02860300"
+name = "SYSTEM_SPECIFIC_arcade_mode"
+type = "int"
+size = 4
+initial = "0xffffffff"
+source = "measured"
+
+[[key]]
+id = "0x02860500"
+name = "SYSTEM_SPECIFIC_arcade_id"
+type = "str"
+size = 40
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02880100"
+name = "SYSTEM_DOWNLOAD_autodl_featured"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02880200"
+name = "SYSTEM_DOWNLOAD_default_hdd"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02888000"
+name = "SYSTEM_DOWNLOAD_bgft_env_slot"
+type = "str"
+size = 8
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02888100"
+name = "SYSTEM_DOWNLOAD_bgft_debug_log"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02888200"
+name = "SYSTEM_DOWNLOAD_bgft_debug_ntf"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02888300"
+name = "SYSTEM_DOWNLOAD_bgft_debug_bwct"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02900100"
+name = "SYSTEM_DB_default_player"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02908000"
+name = "SYSTEM_DB_manifest_usb"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02a00100"
+name = "SYSTEM_BGDC_last_modified"
+type = "str"
+size = 30
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02a08000"
+name = "SYSTEM_BGDC_server_url"
+type = "str"
+size = 512
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02b00100"
+name = "SYSTEM_SELF_verr_count"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02b00200"
+name = "SYSTEM_SELF_ierr_count"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02b40100"
+name = "SYSTEM_WCTL_server_env"
+type = "str"
+size = 17
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02b80100"
+name = "SYSTEM_AUTO_MOUNTER_previous_hdd_id"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0100"
+name = "SYSTEM_HDD_WRITE_STATS_last_report"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0200"
+name = "SYSTEM_HDD_WRITE_STATS_process_time"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0300"
+name = "SYSTEM_HDD_WRITE_STATS_real_time_dur"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0400"
+name = "SYSTEM_HDD_WRITE_STATS_sys_int_hdd_r"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0500"
+name = "SYSTEM_HDD_WRITE_STATS_sys_int_hdd_w"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0600"
+name = "SYSTEM_HDD_WRITE_STATS_sys_ext_hdd_r"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0700"
+name = "SYSTEM_HDD_WRITE_STATS_sys_ext_hdd_w"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0800"
+name = "SYSTEM_HDD_WRITE_STATS_game_int_hdd_r"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0900"
+name = "SYSTEM_HDD_WRITE_STATS_game_int_hdd_w"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0a00"
+name = "SYSTEM_HDD_WRITE_STATS_game_ext_hdd_r"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02bc0b00"
+name = "SYSTEM_HDD_WRITE_STATS_game_ext_hdd_w"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x02be0100"
+name = "SYSTEM_SMR_HDD_eap_boot_from_mos"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02be0200"
+name = "SYSTEM_SMR_HDD_mc_below_thr_cnt"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02be8000"
+name = "SYSTEM_SMR_HDD_statechange_ntf"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x02c30100"
+name = "SYSTEM_LIBC_intmem_peak_size"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x02c30200"
+name = "SYSTEM_LIBC_intmem_shortage_count"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x03800100"
+name = "SECURITY_PARENTAL_game"
+type = "int"
+size = 4
+initial = "0x00000009"
+source = "measured"
+
+[[key]]
+id = "0x03800200"
+name = "SECURITY_PARENTAL_bd"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x03800300"
+name = "SECURITY_PARENTAL_bd_age"
+type = "int"
+size = 4
+initial = "0x000000ff"
+source = "measured"
+
+[[key]]
+id = "0x03800400"
+name = "SECURITY_PARENTAL_dvd_region"
+type = "int"
+size = 4
+initial = "0x00005553"
+source = "measured"
+
+[[key]]
+id = "0x03800500"
+name = "SECURITY_PARENTAL_dvd"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x03800600"
+name = "SECURITY_PARENTAL_browser"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x03800700"
+name = "SECURITY_PARENTAL_create_account"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x03800800"
+name = "SECURITY_PARENTAL_passcode"
+type = "str"
+size = 16
+initial = "0000"
+source = "measured"
+
+[[key]]
+id = "0x03800900"
+name = "SECURITY_PARENTAL_morpheus"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x03800a00"
+name = "SECURITY_PARENTAL_papc_all_ok"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x05010000"
+name = "DATE_time_zone"
+type = "int"
+size = 4
+initial = "0x00000025"
+source = "measured"
+
+[[key]]
+id = "0x05020000"
+name = "DATE_date_format"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x05030000"
+name = "DATE_time_format"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x05040000"
+name = "DATE_summer_time"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x05050000"
+name = "DATE_set_auto"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x05060000"
+name = "DATE_is_summer_time"
+type = "int"
+size = 4
+initial = "0xffffffff"
+source = "measured"
+
+[[key]]
+id = "0x05070000"
+name = "DATE_utc_offset"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x05080000"
+name = "DATE_timezone_offset"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x05090000"
+name = "DATE_tzdata_update"
+type = "str"
+size = 30
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x050a0000"
+name = "DATE_is_tz_adjusted"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x05140000"
+name = "DATE_rtc_offset"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x05150000"
+name = "DATE_rtc_net"
+type = "bin"
+size = 8
+initial = "ffffffffffffff7f"
+source = "measured"
+
+[[key]]
+id = "0x05160000"
+name = "DATE_rtc_net_dbg"
+type = "bin"
+size = 8
+initial = "ffffffffffffff7f"
+source = "measured"
+
+[[key]]
+id = "0x05170000"
+name = "DATE_rtc_net_ad"
+type = "bin"
+size = 8
+initial = "ffffffffffffff7f"
+source = "measured"
+
+[[key]]
+id = "0x05180000"
+name = "DATE_rtc_counter_adjust"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x05800000"
+name = "DATE_fake_geoip"
+type = "str"
+size = 16
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x05810000"
+name = "DATE_use_test_cdn"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x05820000"
+name = "DATE_testserver_slot"
+type = "str"
+size = 8
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x07010000"
+name = "USER_auto_login_user"
+type = "int"
+size = 4
+initial = "0xffffffff"
+source = "measured"
+
+[[key]]
+id = "0x07020000"
+name = "USER_max_used_home_u"
+type = "int"
+size = 4
+initial = "0xffffffff"
+source = "measured"
+
+[[key]]
+id = "0x07030000"
+name = "USER_init_user"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x07040000"
+name = "USER_enable_facercg"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x07050000"
+name = "USER_max_used_guest_"
+type = "int"
+size = 4
+initial = "0xffffffff"
+source = "measured"
+
+[[key]]
+id = "0x07060000"
+name = "USER_max_used_sharep"
+type = "int"
+size = 4
+initial = "0xffffffff"
+source = "measured"
+
+[[key]]
+id = "0x07070000"
+name = "USER_cumulative_user"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x07400000"
+name = "USER_disp_acc_info"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x07410000"
+name = "USER_new_user_group"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x09010000"
+name = "ACCESSIBILITY_invert_color"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x09020000"
+name = "ACCESSIBILITY_large_text"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x09030000"
+name = "ACCESSIBILITY_bold_text"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x09040000"
+name = "ACCESSIBILITY_contrast"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x09050000"
+name = "ACCESSIBILITY_shortcut"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x09060000"
+name = "ACCESSIBILITY_marquee_speed"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x09070000"
+name = "ACCESSIBILITY_long_press_time"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x09400100"
+name = "ACCESSIBILITY_TTS_enable"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x09400200"
+name = "ACCESSIBILITY_TTS_speed"
+type = "int"
+size = 4
+initial = "0x00000003"
+source = "measured"
+
+[[key]]
+id = "0x09400300"
+name = "ACCESSIBILITY_TTS_volume"
+type = "int"
+size = 4
+initial = "0x0000000c"
+source = "measured"
+
+[[key]]
+id = "0x09400400"
+name = "ACCESSIBILITY_TTS_readout"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x09c00100"
+name = "ACCESSIBILITY_DEBUG_text_to_speech"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x09c00200"
+name = "ACCESSIBILITY_DEBUG_large_text"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x09c00300"
+name = "ACCESSIBILITY_DEBUG_bold_text"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x09c04000"
+name = "ACCESSIBILITY_DEBUG_speech_tag"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x09c04100"
+name = "ACCESSIBILITY_DEBUG_use_ext_tts_dic"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x09c04200"
+name = "ACCESSIBILITY_DEBUG_tts_debug_log"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x0a030000"
+name = "VIDEOOUT_mode"
+type = "int"
+size = 4
+initial = "0x00000013"
+source = "measured"
+
+[[key]]
+id = "0x0a040000"
+name = "VIDEOOUT_color_depth"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x0a060000"
+name = "VIDEOOUT_signal_range"
+type = "int"
+size = 4
+initial = "0x00000002"
+source = "measured"
+
+[[key]]
+id = "0x0a070000"
+name = "VIDEOOUT_screen_size"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a080000"
+name = "VIDEOOUT_enable_cec"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a0a0000"
+name = "VIDEOOUT_yuv_range"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a0d0000"
+name = "VIDEOOUT_display_area"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a0f0000"
+name = "VIDEOOUT_hdmi_history"
+type = "bin"
+size = 128
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x0a100000"
+name = "VIDEOOUT_screen_size_uns"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a110000"
+name = "VIDEOOUT_hdcp_off_mode"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a120000"
+name = "VIDEOOUT_setting_options"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a130000"
+name = "VIDEOOUT_reset_reso_flag"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a140000"
+name = "VIDEOOUT_hdcp_version"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a150000"
+name = "VIDEOOUT_hdr"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a160000"
+name = "VIDEOOUT_hdr_confirmed"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a170000"
+name = "VIDEOOUT_enable_supersampling_mode"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0a180000"
+name = "VIDEOOUT_hdr_max_ff_tml"
+type = "bin"
+size = 4
+initial = "ffffffff"
+source = "measured"
+
+[[key]]
+id = "0x0a190000"
+name = "VIDEOOUT_hdr_max_tml"
+type = "bin"
+size = 4
+initial = "ffffffff"
+source = "measured"
+
+[[key]]
+id = "0x0a1a0000"
+name = "VIDEOOUT_hdr_min_tml"
+type = "bin"
+size = 4
+initial = "ffffffff"
+source = "measured"
+
+[[key]]
+id = "0x0a1b0000"
+name = "VIDEOOUT_hdr_tv_category"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x0a1c0000"
+name = "VIDEOOUT_hdmi_history_on_storage"
+type = "bin"
+size = 1024
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x0a320000"
+name = "VIDEOOUT_disable_hdcp"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x0a330000"
+name = "VIDEOOUT_force_hdr_cap"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x0a710000"
+name = "VIDEOOUT_fake_monitor_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x0b010000"
+name = "AUDIOOUT_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x0b030000"
+name = "AUDIOOUT_headphone_out"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0b040000"
+name = "AUDIOOUT_keytone"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0b050000"
+name = "AUDIOOUT_system_bgm"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0b060000"
+name = "AUDIOOUT_connector_type"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0b070000"
+name = "AUDIOOUT_codec"
+type = "int"
+size = 4
+initial = "0x00000018"
+source = "measured"
+
+[[key]]
+id = "0x0b080000"
+name = "AUDIOOUT_sound_format"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0b090000"
+name = "AUDIOOUT_config_options"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x0b800000"
+name = "AUDIOOUT_measure_enable"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x0b810000"
+name = "AUDIOOUT_run_options"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x0c010000"
+name = "AUDIOIN_asyncsrc_val0"
+type = "bin"
+size = 8
+initial = "00000001"
+source = "measured"
+
+[[key]]
+id = "0x0c020000"
+name = "AUDIOIN_global_mute"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x14140100"
+name = "NET_IP_ip_address"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14140200"
+name = "NET_IP_netmask"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14140300"
+name = "NET_IP_default_route"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14140400"
+name = "NET_IP_dns_flag"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x14140500"
+name = "NET_IP_primary_dns"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14140600"
+name = "NET_IP_secondary_dns"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14140700"
+name = "NET_IP_ip_config"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x14140800"
+name = "NET_IP_dhcp_hostname"
+type = "str"
+size = 256
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14140c00"
+name = "NET_IP_auth_name"
+type = "str"
+size = 128
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14140d00"
+name = "NET_IP_auth_key"
+type = "str"
+size = 128
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14140e00"
+name = "NET_IP_leased_ip"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14140f00"
+name = "NET_IP_leased_exp_tick"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14190100"
+name = "NET_COMMON_device"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x14190600"
+name = "NET_COMMON_net_flag"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x14190700"
+name = "NET_COMMON_conf_type"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x14190800"
+name = "NET_COMMON_mtu"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x14190900"
+name = "NET_COMMON_ether_mode"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x14190a00"
+name = "NET_COMMON_ap_auto_config"
+type = "int"
+size = 4
+initial = "0x00000002"
+source = "measured"
+
+[[key]]
+id = "0x141e0100"
+name = "NET_WIFI_ssid"
+type = "str"
+size = 33
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e0200"
+name = "NET_WIFI_wifi_security"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x141e0300"
+name = "NET_WIFI_wep_key"
+type = "str"
+size = 27
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e0400"
+name = "NET_WIFI_wpa_key"
+type = "str"
+size = 65
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e0500"
+name = "NET_WIFI_freq_band"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x141e4001"
+name = "NET_WIFI_COMMON_mtu"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x141e6001"
+name = "NET_WIFI_IP_ip_config"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x141e6002"
+name = "NET_WIFI_IP_dhcp_hostname"
+type = "str"
+size = 256
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e6003"
+name = "NET_WIFI_IP_auth_name"
+type = "str"
+size = 128
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e6004"
+name = "NET_WIFI_IP_auth_key"
+type = "str"
+size = 128
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e6005"
+name = "NET_WIFI_IP_ip_address"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e6006"
+name = "NET_WIFI_IP_netmask"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e6007"
+name = "NET_WIFI_IP_default_route"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e6008"
+name = "NET_WIFI_IP_dns_flag"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x141e6009"
+name = "NET_WIFI_IP_primary_dns"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e600a"
+name = "NET_WIFI_IP_secondary_dns"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e600b"
+name = "NET_WIFI_IP_leased_ip"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e600c"
+name = "NET_WIFI_IP_leased_exp_tick"
+type = "bin"
+size = 8
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e8001"
+name = "NET_WIFI_APP_http_proxy_flag"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x141e8002"
+name = "NET_WIFI_APP_http_proxy_svr"
+type = "str"
+size = 256
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x141e8003"
+name = "NET_WIFI_APP_http_proxy_port"
+type = "int"
+size = 4
+initial = "0x00001f90"
+source = "measured"
+
+[[key]]
+id = "0x14230100"
+name = "NET_AOSS_wpa_aes_ssid"
+type = "str"
+size = 33
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14230200"
+name = "NET_AOSS_wpa_tkip_ssid"
+type = "str"
+size = 33
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14230300"
+name = "NET_AOSS_wep128_ssid"
+type = "str"
+size = 33
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14230400"
+name = "NET_AOSS_wep64_ssid"
+type = "str"
+size = 33
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14230500"
+name = "NET_AOSS_wpa_aes_key"
+type = "str"
+size = 65
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14230600"
+name = "NET_AOSS_wpa_tkip_key"
+type = "str"
+size = 65
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14230700"
+name = "NET_AOSS_wep128_key"
+type = "str"
+size = 27
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14230800"
+name = "NET_AOSS_wep64_key"
+type = "str"
+size = 27
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14234001"
+name = "NET_AOSS_5G_wep64_ssid"
+type = "str"
+size = 33
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14234002"
+name = "NET_AOSS_5G_wep64_key"
+type = "str"
+size = 27
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14234003"
+name = "NET_AOSS_5G_wep128_ssid"
+type = "str"
+size = 33
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14234004"
+name = "NET_AOSS_5G_wep128_key"
+type = "str"
+size = 27
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14234005"
+name = "NET_AOSS_5G_wpa_tkip_ssid"
+type = "str"
+size = 33
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14234006"
+name = "NET_AOSS_5G_wpa_tkip_key"
+type = "str"
+size = 65
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14234007"
+name = "NET_AOSS_5G_wpa_aes_ssid"
+type = "str"
+size = 33
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14234008"
+name = "NET_AOSS_5G_wpa_aes_key"
+type = "str"
+size = 65
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14280100"
+name = "NET_APP_http_proxy_flag"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x14280200"
+name = "NET_APP_http_proxy_svr"
+type = "str"
+size = 256
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14280300"
+name = "NET_APP_http_proxy_port"
+type = "int"
+size = 4
+initial = "0x00001f90"
+source = "measured"
+
+[[key]]
+id = "0x14288000"
+name = "NET_APP_ssl_cert_ignore"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x14288100"
+name = "NET_APP_ssl_psn_trace"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x142d0100"
+name = "NET_AP_ap_flag"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x142d0200"
+name = "NET_AP_ssid"
+type = "str"
+size = 33
+initial = "PlayStation4"
+source = "measured"
+
+[[key]]
+id = "0x142d0300"
+name = "NET_AP_wpa_key"
+type = "str"
+size = 65
+initial = ""
+source = "excluded: console-specific secret (Remote Play access point key); never recorded"
+
+[[key]]
+id = "0x142d0400"
+name = "NET_AP_channel"
+type = "int"
+size = 4
+initial = "0x00000006"
+source = "measured"
+
+[[key]]
+id = "0x142e0100"
+name = "NET_GAME_AP_wpa_key"
+type = "str"
+size = 65
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x142e0200"
+name = "NET_GAME_AP_wpa_key_for_qa"
+type = "str"
+size = 65
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x14700000"
+name = "NET_dbg_ip_address"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14710000"
+name = "NET_dbg_netmask"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14740000"
+name = "NET_dbg_route"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14750000"
+name = "NET_dbg_route_mask"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14760000"
+name = "NET_dbg_gateway"
+type = "str"
+size = 16
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14770000"
+name = "NET_dbg_ip_config"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x14780000"
+name = "NET_dbg_dhcp_hname"
+type = "str"
+size = 256
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x14790000"
+name = "NET_emulation_type"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x147a0000"
+name = "NET_always_lan"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19010000"
+name = "NP_patch_auto_dl"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x19020000"
+name = "NP_cache_pssdc"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19600000"
+name = "NP_b194260_mode"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x19800000"
+name = "NP_env"
+type = "str"
+size = 17
+initial = "np"
+source = "measured"
+
+[[key]]
+id = "0x19810000"
+name = "NP_debug"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x19820000"
+name = "NP_test_patch"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19830000"
+name = "NP_tpps_proxy_flag"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19840000"
+name = "NP_tpps_proxy_svr"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19850000"
+name = "NP_tpps_proxy_port"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19860000"
+name = "NP_tpps_proxy_user"
+type = "str"
+size = 65
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19870000"
+name = "NP_tpps_proxy_pwd"
+type = "str"
+size = 65
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19880000"
+name = "NP_dbg_upgradable"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19890000"
+name = "NP_fake_plus"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x198a0000"
+name = "NP_dbg_commerce"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x198b0000"
+name = "NP_quick_signup_pw"
+type = "str"
+size = 31
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x198c0000"
+name = "NP_geo_filtering"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x198d0000"
+name = "NP_trophy_debug"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x198e0000"
+name = "NP_ignore_fakerif"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x198f0000"
+name = "NP_patch_check"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19900000"
+name = "NP_dbg_videosrv"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19910000"
+name = "NP_sf_debug"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19930000"
+name = "NP_fake_ratelimit"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19940000"
+name = "NP_ignore_titleid"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19950000"
+name = "NP_npdrm_debug_log"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19960000"
+name = "NP_npdrm_debug_ntf"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19970000"
+name = "NP_sslchk_secure"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19980000"
+name = "NP_sslchk_liveitem"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19990000"
+name = "NP_plus_recheck"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x199a0000"
+name = "NP_regicam_url"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x199b0000"
+name = "NP_manifest_url"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x199c0000"
+name = "NP_per_act_sync"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x199d0000"
+name = "NP_geo_location"
+type = "str"
+size = 3
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x199e0000"
+name = "NP_ev_fake_clock"
+type = "bin"
+size = 8
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x199f0000"
+name = "NP_dailymotion_lng"
+type = "str"
+size = 6
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19a00000"
+name = "NP_diskcache_quota"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19a10000"
+name = "NP_fake_dispname"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19a30000"
+name = "NP_deathstar_url"
+type = "str"
+size = 1024
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19a40000"
+name = "NP_ds_family_url"
+type = "str"
+size = 1024
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19a50000"
+name = "NP_fake_version"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19a60000"
+name = "NP_pbtc_debug_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19aa0000"
+name = "NP_webapi_logging_setting"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19ab0000"
+name = "NP_webapi2_fake_rate_limit"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19ac0000"
+name = "NP_webapi2_fake_rate_limit_target"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x19b10000"
+name = "NP_fake_partner_subs_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x1e010000"
+name = "CAMERA_camera_hw_info"
+type = "bin"
+size = 1024
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x1e020000"
+name = "CAMERA_mute_mic"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x20010000"
+name = "VRTRACKER_vrtracker_info"
+type = "bin"
+size = 1024
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x20400000"
+name = "VRTRACKER_telemetry"
+type = "bin"
+size = 1024
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x20410000"
+name = "VRTRACKER_vision_mgr_if"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x20800000"
+name = "VRTRACKER_green_ds4_track"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x23010000"
+name = "BDDVD_bd_menu_lang"
+type = "int"
+size = 4
+initial = "0x00656e67"
+source = "measured"
+
+[[key]]
+id = "0x23020000"
+name = "BDDVD_bd_sound_lang"
+type = "int"
+size = 4
+initial = "0x00656e67"
+source = "measured"
+
+[[key]]
+id = "0x23030000"
+name = "BDDVD_bd_cap_lang"
+type = "int"
+size = 4
+initial = "0x00656e67"
+source = "measured"
+
+[[key]]
+id = "0x23040000"
+name = "BDDVD_nr"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x23050000"
+name = "BDDVD_display_mode"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x23060000"
+name = "BDDVD_hd50hz_output"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x23070000"
+name = "BDDVD_drc"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x23080000"
+name = "BDDVD_bd_audio_mix"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x23090000"
+name = "BDDVD_network_connect"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x230a0000"
+name = "BDDVD_dvd_menu_lang"
+type = "int"
+size = 4
+initial = "0x0000656e"
+source = "measured"
+
+[[key]]
+id = "0x230b0000"
+name = "BDDVD_dvd_sound_lang"
+type = "int"
+size = 4
+initial = "0x0000656e"
+source = "measured"
+
+[[key]]
+id = "0x230c0000"
+name = "BDDVD_dvd_cap_lang"
+type = "int"
+size = 4
+initial = "0x0000656e"
+source = "measured"
+
+[[key]]
+id = "0x230d0000"
+name = "BDDVD_sound_format"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x230e0000"
+name = "BDDVD_s3d_on_hmd"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x230f0000"
+name = "BDDVD_flag"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x2a010000"
+name = "EVENT_auto_boot_tick"
+type = "bin"
+size = 32
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x32010000"
+name = "GLS_bc_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x32020000"
+name = "GLS_social_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x32030000"
+name = "GLS_broadcast_url"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x320c0000"
+name = "GLS_rpin"
+type = "str"
+size = 43
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x32810000"
+name = "GLS_irc_url"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x32820000"
+name = "GLS_irc_channel"
+type = "str"
+size = 64
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x32830000"
+name = "GLS_irc_user"
+type = "str"
+size = 64
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x32840000"
+name = "GLS_irc_passwd"
+type = "str"
+size = 64
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x32850000"
+name = "GLS_sf_latency"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x32870000"
+name = "GLS_debug_info_url"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x32880000"
+name = "GLS_emb_svr_ur"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x32890000"
+name = "GLS_live_quality_d"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x37050000"
+name = "SHARE_sound_mix"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x37060000"
+name = "SHARE_rec_prohibit"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x37070000"
+name = "SHARE_ctr_share_test"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x37080000"
+name = "SHARE_cpy_share_item"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x37090000"
+name = "SHARE_rec_time"
+type = "int"
+size = 4
+initial = "0x00000384"
+source = "measured"
+
+[[key]]
+id = "0x370a0000"
+name = "SHARE_status"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x37800000"
+name = "SHARE_ctr_share_range"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x37810000"
+name = "SHARE_title_check"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x37820000"
+name = "SHARE_ctr_share_save"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x39010000"
+name = "SHAREFACTORY_direct_boot_id"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x3c020000"
+name = "BROWSER_enable_cookie"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x3c030000"
+name = "BROWSER_enable_js"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x3c040000"
+name = "BROWSER_check_signup"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x3cc80100"
+name = "BROWSER_DEBUG_calist_loadmode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x3cc80200"
+name = "BROWSER_DEBUG_verify_ssl"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x3cc80300"
+name = "BROWSER_DEBUG_dfg_jit_enabled"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x3cc80400"
+name = "BROWSER_DEBUG_net_dbg_config"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x3cc80500"
+name = "BROWSER_DEBUG_check_iframe"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x3cc80600"
+name = "BROWSER_DEBUG_enable_jslog"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x3cc80700"
+name = "BROWSER_DEBUG_notification"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x41810000"
+name = "REMOTEPLAY_rp_enable"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x41820000"
+name = "REMOTEPLAY_ap_flag"
+type = "int"
+size = 4
+initial = "0x000000cc"
+source = "measured"
+
+[[key]]
+id = "0x41c00000"
+name = "REMOTEPLAY_log_enable"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x41c30000"
+name = "REMOTEPLAY_server_version"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x44800000"
+name = "SHAREPLAY_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x44810000"
+name = "SHAREPLAY_ip_direct"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x44820000"
+name = "SHAREPLAY_resolution"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x44830000"
+name = "SHAREPLAY_bitrate"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x44840000"
+name = "SHAREPLAY_framerate"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x44850000"
+name = "SHAREPLAY_quality_graph"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x44860000"
+name = "SHAREPLAY_ephemeral_port"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x44870000"
+name = "SHAREPLAY_pcl_check"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x44880000"
+name = "SHAREPLAY_store_check"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x44890000"
+name = "SHAREPLAY_age_check"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x448a0000"
+name = "SHAREPLAY_gav_check"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x448b0000"
+name = "SHAREPLAY_fake_time_limit"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x45010000"
+name = "PARTY_volume_down"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x45020000"
+name = "PARTY_voice_priority"
+type = "int"
+size = 4
+initial = "0x00000002"
+source = "measured"
+
+[[key]]
+id = "0x45030000"
+name = "PARTY_upstream_bandw"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x45050000"
+name = "PARTY_party_daemon_for_booting"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x45060000"
+name = "PARTY_running_party_daemon"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x45400000"
+name = "PARTY_mute_in_game_chat"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x45800100"
+name = "PARTY_DEBUG_debug_message"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x45804000"
+name = "PARTY_DEBUG_display_debug_info"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x45804100"
+name = "PARTY_DEBUG_max_p2p_connections"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x45804200"
+name = "PARTY_DEBUG_wav_file_dump"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x45804300"
+name = "PARTY_DEBUG_grief_report_debug"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x45804400"
+name = "PARTY_DEBUG_p2p_timeout_sec"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x45804500"
+name = "PARTY_DEBUG_bridge_timeout_sec"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x45804600"
+name = "PARTY_DEBUG_fake_push_drop_rate_fraction"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x45804800"
+name = "PARTY_DEBUG_debug_log_level"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x45804900"
+name = "PARTY_DEBUG_debug_log_filter"
+type = "str"
+size = 512
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x46010100"
+name = "MUSIC_MUSIC_APP_repeat_mode"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x46010200"
+name = "MUSIC_MUSIC_APP_shuffle_mode"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x46010300"
+name = "MUSIC_MUSIC_APP_audio_balance"
+type = "int"
+size = 4
+initial = "0x00002027"
+source = "measured"
+
+[[key]]
+id = "0x49010000"
+name = "VIDEOPLAYER_1080_24p"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x49020100"
+name = "VIDEOPLAYER_CC_enable_cc"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x49020200"
+name = "VIDEOPLAYER_CC_content_specifi"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x49020300"
+name = "VIDEOPLAYER_CC_char_color"
+type = "int"
+size = 4
+initial = "0x00020202"
+source = "measured"
+
+[[key]]
+id = "0x49020400"
+name = "VIDEOPLAYER_CC_char_opacity"
+type = "int"
+size = 4
+initial = "0x00000064"
+source = "measured"
+
+[[key]]
+id = "0x49020500"
+name = "VIDEOPLAYER_CC_char_size"
+type = "int"
+size = 4
+initial = "0x00000064"
+source = "measured"
+
+[[key]]
+id = "0x49020600"
+name = "VIDEOPLAYER_CC_font_type"
+type = "int"
+size = 4
+initial = "0x00000002"
+source = "measured"
+
+[[key]]
+id = "0x49020700"
+name = "VIDEOPLAYER_CC_char_edge"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x49020800"
+name = "VIDEOPLAYER_CC_char_edge_color"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x49020900"
+name = "VIDEOPLAYER_CC_char_bg_color"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x49020a00"
+name = "VIDEOPLAYER_CC_char_bg_opacity"
+type = "int"
+size = 4
+initial = "0x00000064"
+source = "measured"
+
+[[key]]
+id = "0x49020b00"
+name = "VIDEOPLAYER_CC_window_color"
+type = "int"
+size = 4
+initial = "0x00020202"
+source = "measured"
+
+[[key]]
+id = "0x49020c00"
+name = "VIDEOPLAYER_CC_window_opacity"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x4b010000"
+name = "VIDEOEDIT_first_time_act"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x4e800000"
+name = "MUSICUNLIMITED_debug_url"
+type = "str"
+size = 512
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x4f010000"
+name = "PRJSP_app_installed"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x4f800000"
+name = "PRJSP_enable_zeroconf"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x50010000"
+name = "PLAYGO_content_id"
+type = "str"
+size = 36
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x50020000"
+name = "PLAYGO_package_url"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x50030000"
+name = "PLAYGO_scenario_id"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x50040000"
+name = "PLAYGO_dl_content_id"
+type = "str"
+size = 64
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x50050000"
+name = "PLAYGO_auto_download"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x50060000"
+name = "PLAYGO_json_url"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x50070000"
+name = "PLAYGO_package_ex_url"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x50400100"
+name = "MORPHEUS_VR2D_gyro_bias"
+type = "bin"
+size = 48
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x55010000"
+name = "PLAYTOGETHER_game_played"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x56010000"
+name = "VOICE_RECOG_client_id"
+type = "str"
+size = 33
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x56800000"
+name = "VOICE_RECOG_vender"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58600100"
+name = "MORPHEUS_UPDATE_server_url"
+type = "str"
+size = 512
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58600200"
+name = "MORPHEUS_UPDATE_enable_upd_chk"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800100"
+name = "MORPHEUS_DEBUG_demo_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800200"
+name = "MORPHEUS_DEBUG_debug_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800300"
+name = "MORPHEUS_DEBUG_social_screen"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800400"
+name = "MORPHEUS_DEBUG_debug_text"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800500"
+name = "MORPHEUS_DEBUG_ex_mode_chat"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800600"
+name = "MORPHEUS_DEBUG_show_tutorials"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800700"
+name = "MORPHEUS_DEBUG_hmu_auto_detect"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800800"
+name = "MORPHEUS_DEBUG_show_safe_area"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800900"
+name = "MORPHEUS_DEBUG_play_area_warn"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800a00"
+name = "MORPHEUS_DEBUG_ignore_separate"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800b00"
+name = "MORPHEUS_DEBUG_dbg_launch_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800c00"
+name = "MORPHEUS_DEBUG_vr_capture"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800d00"
+name = "MORPHEUS_DEBUG_notification"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800e00"
+name = "MORPHEUS_DEBUG_show_mincolor_value"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58800f00"
+name = "MORPHEUS_DEBUG_override_mincolor_value"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58801000"
+name = "MORPHEUS_DEBUG_mincolor_r"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58801100"
+name = "MORPHEUS_DEBUG_mincolor_g"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x58801200"
+name = "MORPHEUS_DEBUG_mincolor_b"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x5a020000"
+name = "SYSCORE_shell_watch_dog"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x64010000"
+name = "COMPANION_dbg_launch_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x64020000"
+name = "COMPANION_dbg_ip_chk_flg"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x64030000"
+name = "COMPANION_user_bind_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e010000"
+name = "COREDUMP_dump_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e020000"
+name = "COREDUMP_internal_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e030000"
+name = "COREDUMP_always_enc_dump"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e040000"
+name = "COREDUMP_dump_level"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e060000"
+name = "COREDUMP_video_duration"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e070000"
+name = "COREDUMP_video_bitrate"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e080000"
+name = "COREDUMP_sys_dump_level"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e090000"
+name = "COREDUMP_gpudump"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e0a0000"
+name = "COREDUMP_screenshot"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e0b0000"
+name = "COREDUMP_skip_error_screen"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e800100"
+name = "COREDUMP_UPLOADER_enable_uploader"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e800200"
+name = "COREDUMP_UPLOADER_uploader_url"
+type = "str"
+size = 255
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x6e800300"
+name = "COREDUMP_UPLOADER_auto_upload"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x70010000"
+name = "CRASHREPORTING_enable_report"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x70020000"
+name = "CRASHREPORTING_keep_corefiles"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x70030000"
+name = "CRASHREPORTING_autosending"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x70040000"
+name = "CRASHREPORTING_operatestatus"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x70050000"
+name = "CRASHREPORTING_attachvideoclip"
+type = "int"
+size = 4
+initial = "0x00000000"
+source = "measured"
+
+[[key]]
+id = "0x70060000"
+name = "CRASHREPORTING_qa_auto_send"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x70070000"
+name = "CRASHREPORTING_fake_optload"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x70080000"
+name = "CRASHREPORTING_fake_cfss"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x700a0000"
+name = "CRASHREPORTING_set_task_title"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x700b0000"
+name = "CRASHREPORTING_server_env"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73010100"
+name = "SYSTEMLOGGER_PLATFORMPRIVACY_last_mod_bi"
+type = "str"
+size = 32
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x73010200"
+name = "SYSTEMLOGGER_PLATFORMPRIVACY_last_mod_tel"
+type = "str"
+size = 32
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x73010300"
+name = "SYSTEMLOGGER_PLATFORMPRIVACY_last_mod_kmg"
+type = "str"
+size = 32
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x73010400"
+name = "SYSTEMLOGGER_PLATFORMPRIVACY_last_cfm_bi"
+type = "str"
+size = 32
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x73010500"
+name = "SYSTEMLOGGER_PLATFORMPRIVACY_last_cfm_tel"
+type = "str"
+size = 32
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x73010600"
+name = "SYSTEMLOGGER_PLATFORMPRIVACY_last_cfm_kmg"
+type = "str"
+size = 32
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x73010700"
+name = "SYSTEMLOGGER_PLATFORMPRIVACY_short_term_id"
+type = "str"
+size = 256
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x73010800"
+name = "SYSTEMLOGGER_PLATFORMPRIVACY_last_update_short_term_id"
+type = "str"
+size = 32
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x73800100"
+name = "SYSTEMLOGGER_DEBUG_config_dir"
+type = "str"
+size = 9
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800200"
+name = "SYSTEMLOGGER_DEBUG_user_time"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800300"
+name = "SYSTEMLOGGER_DEBUG_click_through"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800400"
+name = "SYSTEMLOGGER_DEBUG_dummy_aws"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800500"
+name = "SYSTEMLOGGER_DEBUG_debug_message"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800600"
+name = "SYSTEMLOGGER_DEBUG_config_dir2"
+type = "str"
+size = 9
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800800"
+name = "SYSTEMLOGGER_DEBUG_config_dir3"
+type = "str"
+size = 9
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800900"
+name = "SYSTEMLOGGER_DEBUG_delivery_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800a00"
+name = "SYSTEMLOGGER_DEBUG_delivery_url"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800b00"
+name = "SYSTEMLOGGER_DEBUG_pri_def_dir"
+type = "str"
+size = 9
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800c00"
+name = "SYSTEMLOGGER_DEBUG_pri_def_dir2"
+type = "str"
+size = 9
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800d00"
+name = "SYSTEMLOGGER_DEBUG_pri_def_dir3"
+type = "str"
+size = 9
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x73800e00"
+name = "SYSTEMLOGGER_DEBUG_is_skip_rootca"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x76010000"
+name = "PSCLOUD_gf_version"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x76020000"
+name = "PSCLOUD_gko_sdk_version"
+type = "str"
+size = 16
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x76800000"
+name = "PSCLOUD_max_streaming_resolution"
+type = "int"
+size = 4
+initial = "0xffffffff"
+source = "measured"
+
+[[key]]
+id = "0x77010000"
+name = "RNPS_update_check"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78010100"
+name = "DEVENV_HOST_devkitname"
+type = "str"
+size = 128
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78010200"
+name = "DEVENV_HOST_host_internal"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78020100"
+name = "DEVENV_TOOL_dl_debug_flags"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78020200"
+name = "DEVENV_TOOL_region_masq"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78020300"
+name = "DEVENV_TOOL_boot_param"
+type = "bin"
+size = 32
+initial = "010010010000020100000400000001020110500000000009"
+source = "measured"
+
+[[key]]
+id = "0x78020400"
+name = "DEVENV_TOOL_gpi00"
+type = "bin"
+size = 8
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78020500"
+name = "DEVENV_TOOL_preload_chk_off"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78020600"
+name = "DEVENV_TOOL_webcore_module_type"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78020700"
+name = "DEVENV_TOOL_useragent_type"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78020900"
+name = "DEVENV_TOOL_fake_pft_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78020a00"
+name = "DEVENV_TOOL_fake_eaa_subs_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78020b00"
+name = "DEVENV_TOOL_disable_sce_module_ver_chk"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78022400"
+name = "DEVENV_TOOL_hdr_scopes"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78023a00"
+name = "DEVENV_TOOL_fake_game_trials_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78026400"
+name = "DEVENV_TOOL_trc_notify"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028100"
+name = "DEVENV_TOOL_sysdl_from_host"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028200"
+name = "DEVENV_TOOL_preserve_dmem"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028300"
+name = "DEVENV_TOOL_use_default_lib"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028400"
+name = "DEVENV_TOOL_dev_auto_assign"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028600"
+name = "DEVENV_TOOL_razor_gpu"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028800"
+name = "DEVENV_TOOL_reg_not_save"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028900"
+name = "DEVENV_TOOL_use_dev_login"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028a00"
+name = "DEVENV_TOOL_sys_prx_preload"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028b00"
+name = "DEVENV_TOOL_pa_debug"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028c00"
+name = "DEVENV_TOOL_gpu_validate"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78028d00"
+name = "DEVENV_TOOL_system_load"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802a000"
+name = "DEVENV_TOOL_appsuspend_test"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802a100"
+name = "DEVENV_TOOL_pad_connection"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802a200"
+name = "DEVENV_TOOL_mbus_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802a300"
+name = "DEVENV_TOOL_force_use_cam"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802a400"
+name = "DEVENV_TOOL_host_overlay"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802a500"
+name = "DEVENV_TOOL_pscode_masq"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802a600"
+name = "DEVENV_TOOL_submit_done_exc"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802a700"
+name = "DEVENV_TOOL_shutdown_debug"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802a900"
+name = "DEVENV_TOOL_shell_debug"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802aa00"
+name = "DEVENV_TOOL_postmortem"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802ab00"
+name = "DEVENV_TOOL_pad_auto_detect"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802ac00"
+name = "DEVENV_TOOL_use_host_theme"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802ad00"
+name = "DEVENV_TOOL_compositor_dbg"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802ae00"
+name = "DEVENV_TOOL_vsh4k_rendering"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802af00"
+name = "DEVENV_TOOL_theme_preview"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802b000"
+name = "DEVENV_TOOL_submit_done"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802b100"
+name = "DEVENV_TOOL_force_gpu_idle"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802b200"
+name = "DEVENV_TOOL_qaflag_masq"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802b400"
+name = "DEVENV_TOOL_vsh_gpu_control"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802b500"
+name = "DEVENV_TOOL_multi_install"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802b700"
+name = "DEVENV_TOOL_game_heap_trace"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802b900"
+name = "DEVENV_TOOL_expose_under_2k"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802ba00"
+name = "DEVENV_TOOL_fake_neo4k_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802bb00"
+name = "DEVENV_TOOL_friendprof_f"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802bc00"
+name = "DEVENV_TOOL_ipmi_dbg_flags"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802bd00"
+name = "DEVENV_TOOL_loginmgr_debug"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802be00"
+name = "DEVENV_TOOL_sys_heap_trace"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802bf00"
+name = "DEVENV_TOOL_game_intmem_dbg"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c000"
+name = "DEVENV_TOOL_sce_module_dbg"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c100"
+name = "DEVENV_TOOL_piglet_rt_shdrc"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c200"
+name = "DEVENV_TOOL_gc_halt"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c300"
+name = "DEVENV_TOOL_asan_prog"
+type = "str"
+size = 64
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c400"
+name = "DEVENV_TOOL_asan_option"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c500"
+name = "DEVENV_TOOL_skip_modal_msg"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c600"
+name = "DEVENV_TOOL_video_core_dbg"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c700"
+name = "DEVENV_TOOL_dd_fake_trans"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c801"
+name = "DEVENV_TOOL_SHELLCORE_boot_disable"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c802"
+name = "DEVENV_TOOL_SHELLCORE_pathname"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c804"
+name = "DEVENV_TOOL_SHELLCORE_load_config"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c805"
+name = "DEVENV_TOOL_SHELLCORE_host_standby_rq"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c901"
+name = "DEVENV_TOOL_SHELLUI_debug_menu"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c914"
+name = "DEVENV_TOOL_SHELLUI_screenshot"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c915"
+name = "DEVENV_TOOL_SHELLUI_shell_crash"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c916"
+name = "DEVENV_TOOL_SHELLUI_disp_titleid"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c9c8"
+name = "DEVENV_TOOL_SHELLUI_content_info"
+type = "int"
+size = 4
+initial = "0x00000001"
+source = "measured"
+
+[[key]]
+id = "0x7802c9c9"
+name = "DEVENV_TOOL_SHELLUI_webinspector"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c9ca"
+name = "DEVENV_TOOL_SHELLUI_webprofile"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c9cb"
+name = "DEVENV_TOOL_SHELLUI_webproxy"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c9cc"
+name = "DEVENV_TOOL_SHELLUI_webpreference"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802c9cd"
+name = "DEVENV_TOOL_SHELLUI_fake_beta"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802cd01"
+name = "DEVENV_TOOL_COMMONDIALOG_watch_dog"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802cd02"
+name = "DEVENV_TOOL_COMMONDIALOG_crash_test"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802cd03"
+name = "DEVENV_TOOL_COMMONDIALOG_suspendmode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802d201"
+name = "DEVENV_TOOL_KEYBOARD_enable_pause"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802d202"
+name = "DEVENV_TOOL_KEYBOARD_enable_printsc"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802dc01"
+name = "DEVENV_TOOL_VOICE_RECOG_auto_start"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802dc02"
+name = "DEVENV_TOOL_VOICE_RECOG_term_of_command"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802dc03"
+name = "DEVENV_TOOL_VOICE_RECOG_transition"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802dc04"
+name = "DEVENV_TOOL_VOICE_RECOG_recording_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802e601"
+name = "DEVENV_TOOL_MONO_DEBUG_profiling"
+type = "str"
+size = 256
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802e602"
+name = "DEVENV_TOOL_MONO_DEBUG_trace"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802e603"
+name = "DEVENV_TOOL_MONO_DEBUG_trace_mask"
+type = "str"
+size = 50
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802e604"
+name = "DEVENV_TOOL_MONO_DEBUG_debug_option"
+type = "str"
+size = 400
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802e605"
+name = "DEVENV_TOOL_MONO_DEBUG_use_new_gc"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7802e606"
+name = "DEVENV_TOOL_MONO_DEBUG_enable_full_aot"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78030100"
+name = "DEVENV_ACTIVATE_auto_renewal"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78030200"
+name = "DEVENV_ACTIVATE_prev_date"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78030300"
+name = "DEVENV_ACTIVATE_prev_result"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400101"
+name = "DEVENV_QA_GAME_sd_fake_space"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400102"
+name = "DEVENV_QA_GAME_sd_fake_owner"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400103"
+name = "DEVENV_QA_GAME_fake_finalized"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400104"
+name = "DEVENV_QA_GAME_bdcopy"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400105"
+name = "DEVENV_QA_GAME_ac_fake_space"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400106"
+name = "DEVENV_QA_GAME_sd_rebuild"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400107"
+name = "DEVENV_QA_GAME_vr_fake_space"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400108"
+name = "DEVENV_QA_GAME_store_country"
+type = "str"
+size = 3
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7840010a"
+name = "DEVENV_QA_GAME_sd_format"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7840010b"
+name = "DEVENV_QA_GAME_skip_asm_for_ac"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7840010c"
+name = "DEVENV_QA_GAME_game_rec_target"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7840010d"
+name = "DEVENV_QA_GAME_game_rec_area"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7840010e"
+name = "DEVENV_QA_GAME_game_rec_force"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x7840010f"
+name = "DEVENV_QA_GAME_dd_boot_block"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400140"
+name = "DEVENV_QA_GAME_av_content_db_debug_error"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400201"
+name = "DEVENV_QA_STANDBY_actest_pattern"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400202"
+name = "DEVENV_QA_STANDBY_actest_interval"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400301"
+name = "DEVENV_QA_POWERTEST_navigation"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400302"
+name = "DEVENV_QA_POWERTEST_shell_mediaplay"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400303"
+name = "DEVENV_QA_POWERTEST_disc_player"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78400304"
+name = "DEVENV_QA_POWERTEST_psvideo"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78408000"
+name = "DEVENV_QA_eapcrash"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78408100"
+name = "DEVENV_QA_auto_test_type"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78408200"
+name = "DEVENV_QA_error_masq"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78408300"
+name = "DEVENV_QA_disable_bg_wave"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78408400"
+name = "DEVENV_QA_enable_exthdd"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78408600"
+name = "DEVENV_QA_intro_video_url"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78408700"
+name = "DEVENV_QA_fake_exthddspec"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0x78408800"
+name = "DEVENV_QA_enable_eu_ws1"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0xc0808000"
+name = "FS_UFS_compat_pkg"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0xc0808100"
+name = "FS_UFS_compat_pkg_mode"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"
+
+[[key]]
+id = "0xc0888000"
+name = "FS_GAME_PROC_nolmt_pe_sldata"
+type = "int"
+size = 4
+initial = "marker"
+source = "measured"

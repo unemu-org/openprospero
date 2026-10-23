@@ -1174,6 +1174,11 @@ def guest_checks(r, manifest):
         r.check("Orbis network init and epoll socket readiness",
                 dmem_ok(o, "net_init.c", "net-init-rc"), o)
 
+    if r.group("regmgr"):
+        o = r.sh(f"{J} ./regmgr; echo rc=$?")
+        r.image("tests/orbis/images/regmgr.c", o)
+        r.check("Orbis read-only registry policy", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+
     if r.group("start_stubs"):
         # op-gf6.11: 532, 605 and 612 as a title's start path calls them, inside the jail.
         o = r.sh(f"{J} ./start_stubs; echo rc=$?")

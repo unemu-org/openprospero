@@ -33,7 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 EXPERIMENT = "hello601"
 # Run in this order, each in its own process; hello601 first, as before.
-EXPERIMENTS = (EXPERIMENT, "t1_sonylib", "t1_mxcsr")
+EXPERIMENTS = (EXPERIMENT, "t1_sonylib", "t1_mxcsr", "regmgr_library")
 
 
 def expected_path(experiment):
@@ -45,6 +45,8 @@ def run_check(experiment):
 
 
 def log_check(experiment):
+    if experiment == "regmgr_library":
+        return "T2 registry: original libSceRegMgr matches the read-only policy"
     return f"T1 title: /data/opexp.log equals {expected_path(experiment)}"
 
 
@@ -92,7 +94,8 @@ def build_app(out, env, ps4abi):
     env.setdefault("OO_PS4_TOOLCHAIN", os.path.expanduser("~/.local/opt/openorbis"))
     script = ('set -e; . "$ORBIS_KIT_DIR/scripts/ps4/orbis-env.sh";'
               ' cmake -S "$1" -B "$2" -DCMAKE_TOOLCHAIN_FILE="$ORBIS_CMAKE_TOOLCHAIN"'
-              ' -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN" -DPS4_BUILD_PKG=ON;'
+              ' -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN" -DPS4_BUILD_PKG=ON'
+              ' -DREGMGR_POLICY_GUEST=ON;'
               ' cmake --build "$2"')
     with open(os.path.join(out, "title-build.log"), "w") as log:
         rc = subprocess.run(["bash", "-c", script, "bash",
@@ -249,7 +252,14 @@ def check_experiment(r, title, rc_of, jexec, experiment):
     log = lines(o, "log")
     expected = Path(REPO, expected_path(experiment))
     commit = None
-    if expected.is_file():
+    if experiment == "regmgr_library":
+        # This is a test of OpenProspero's policy, not a console-output fixture.
+        summary = "<118>sce.regpolicy_summary completed 1256 edges 7 failures 0 ok 1"
+        r.check(log_check(experiment), log.count(summary) == 1 and
+                log.count("<118>run.begin regmgr_library") == 1 and
+                log.count(end_line(experiment)) == 1 and log.count(DONE) == 1 and DONE in log[-2:] and
+                not any("regpolicy_failure" in line for line in log), "\n".join(log))
+    elif expected.is_file():
         problems, commit = log_problems(log, expected.read_text(), experiment)
         r.check(log_check(experiment), not problems, "; ".join(problems))
     else:

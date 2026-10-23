@@ -1,9 +1,9 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Three Sony calls on a title's start path that the kernel answers without
+ * Sony calls on a title's start path that the kernel answers without
  * the state the console has (op-gf6.11, docs/research/t1-start-stubs.md):
- * 532 regmgr_call, 605 workaround8849 and 612 get_proc_type_info. Each one
+ * 605 workaround8849 and 612 get_proc_type_info. Each one
  * gives the answer that sends its 11.00 caller down the path a title without
  * that state takes on the console; none of them keeps state.
  * Records: contracts/orbis/syscalls.toml.
@@ -18,34 +18,6 @@
 #include <compat/orbis/orbis_proto.h>
 
 /* Start of the handlers (tests/orbis/test_start_stubs.py compiles from here). */
-
-/*
- * 532 regmgr_call(op, id, result, value, len): the registry manager.
- * READ (11.00): libSceRegMgr, libSceSysmodule, libSceLibcInternal and
- * libkernel issue it directly, with no IPC, so the registry is a kernel
- * function on the PS4. Every wrapper takes the status from *result when the
- * call returns 0 and an SCE code made from errno otherwise, and every caller
- * on a title's start path (libc, Sysmodule, CommonDialog) treats a failure
- * like value 0 or its preset default.
- * OpenProspero has no registry contents (none measured), so every operation
- * reports a missing entry: ENOENT, nothing read or written. Which status the
- * console gives for a missing key (errno or a 0x800d02xx word in *result) is
- * not measured.
- */
-int
-sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
-{
-	uint64_t name;
-
-	/* The by-name operations carry a 64-bit name hash in the value buffer. */
-	name = 0;
-	if (uap->value != NULL && uap->len >= sizeof(name))
-		(void)copyin(uap->value, &name, sizeof(name));
-	sce_unsupported(td, "regmgr_call",
-	    "op %#x id %#x len %zu name %#jx: no registry, ENOENT",
-	    uap->op, uap->id, uap->len, (uintmax_t)name);
-	return (ENOENT);
-}
 
 /*
  * 605 workaround8849(id). READ (11.00): libkernel's start calls it once with

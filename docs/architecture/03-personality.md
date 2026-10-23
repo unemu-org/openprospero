@@ -125,8 +125,9 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
   `regmgr_call`, 605 `workaround8849` and 612 `get_proc_type_info` are live for Sony processes
   (`sce_start.c`) and give the answer that sends the 11.00 caller down the path a title without
   that state takes. 532 is the kernel registry (libSceRegMgr, Sysmodule, libc and libkernel call it
-  directly), but no registry contents are measured: every operation fails `ENOENT` with a log line
-  naming op, id and name hash; callers treat any failure as "use the default". 605 fails `EINVAL`
+  directly). Since op-mol.26 (2026-10-23) its reads answer from the measured registry policy
+  (chapter 08); a few unimplemented operations still fail `ENOENT`, every other unsupported one
+  fails with an explicit `NOTSUPPORTED` status (`docs/research/t2-regmgr.md`). 605 fails `EINVAL`
   (measured for id 0), which leaves libkernel's workaround flag clear. 612 answers its 16-byte
   `{size 0x10, u32, u32 flags}` with the profile's `proc_type_flags` from the authinfo policy (0
   for titles; `0x20` for the listed system processes, chosen by experiment in op-mol.8) and rejects

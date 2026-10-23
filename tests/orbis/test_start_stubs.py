@@ -1,7 +1,7 @@
-"""Host execution of the production 532/605/612 handlers (op-gf6.11).
+"""Host execution of the production 605/612 handlers (op-gf6.11).
 
 Only copyin/copyout and sce_unsupported are replaced. No VM, Sony image or console is needed.
-Evidence and assumptions: docs/research/t1-start-stubs.md.
+Evidence and assumptions: docs/research/t1-start-stubs.md. Registry tests: test_sce_regmgr.py.
 """
 import ctypes as C
 import errno
@@ -49,7 +49,7 @@ static int accessible(const void *ptr, size_t n, int write) {
       n<=regions[i].n-(p-regions[i].p) && (!write || regions[i].write)) return 1;
  return 0;
 }
-static int copyin(const void *p, void *d, size_t n) {
+static int __attribute__((unused)) copyin(const void *p, void *d, size_t n) {
  if (!accessible(p,n,0)) return EFAULT;
  memcpy(d,p,n); return 0;
 }
@@ -57,17 +57,13 @@ static int copyout(const void *p, void *d, size_t n) {
  if (!accessible(d,n,1)) return EFAULT;
  writes++; memcpy(d,p,n); return 0;
 }
-static void sce_unsupported(struct thread *t __unused, const char *what, const char *fmt, ...) {
+static void __attribute__((unused)) sce_unsupported(struct thread *t __unused, const char *what, const char *fmt, ...) {
  va_list ap; int n;
  logs++; n=snprintf(last_log, sizeof(last_log), "%s: ", what);
  va_start(ap, fmt); vsnprintf(last_log+n, sizeof(last_log)-n, fmt, ap); va_end(ap);
 }
 """
 API = r"""
-int regmgr(int op, int id, int *result, void *value, size_t len) {
- struct orbis_regmgr_call_args a={op,id,result,value,len};
- return sys_orbis_regmgr_call(&td,&a);
-}
 int workaround(int id) { struct orbis_workaround8849_args a={id}; return sys_orbis_workaround8849(&td,&a); }
 int proc_type_info(void *info) {
  struct orbis_get_proc_type_info_args a={info}; return sys_orbis_get_proc_type_info(&td,&a);
@@ -97,7 +93,6 @@ class StartStubs(unittest.TestCase):
             raise RuntimeError(result.stderr)
         cls.k = C.CDLL(str(lib))
         cls.k.allow.argtypes = [C.c_void_p, C.c_size_t, C.c_int]
-        cls.k.regmgr.argtypes = [C.c_int, C.c_int, C.c_void_p, C.c_void_p, C.c_size_t]
         cls.k.proc_type_info.argtypes = [C.c_void_p]
         cls.k.profile.argtypes = [C.c_uint32, C.c_int]
         cls.k.retval.restype = C.c_long
@@ -105,36 +100,6 @@ class StartStubs(unittest.TestCase):
 
     def setUp(self):
         self.k.reset()
-
-    def test_regmgr_reports_missing_entry_for_every_op_and_writes_nothing(self):
-        result = C.c_int(0x5a5a5a5a)
-        value = (C.c_ubyte * 32)(*([0xa5] * 32))
-        self.k.allow(C.byref(result), 4, 1)
-        self.k.allow(value, 32, 1)
-        for op in (0, 1, 2, 0x18, 0x19, 0x1e, 0x30, 0x3a, 0x3b, -1):
-            with self.subTest(op=op):
-                self.assertEqual(self.k.regmgr(op, 0x20c0000, C.byref(result), value, 4),
-                                 errno.ENOENT)
-        self.assertEqual(result.value, 0x5a5a5a5a)
-        self.assertEqual(bytes(value), b"\xa5" * 32)
-        self.assertEqual(self.k.copyouts(), 0)
-
-    def test_regmgr_logs_op_id_and_name_hash(self):
-        value = (C.c_ulonglong * 2)(0x1be26343c3d71f40, 0)
-        self.k.allow(value, 16, 0)
-        self.assertEqual(self.k.regmgr(0x19, 0, None, value, 16), errno.ENOENT)
-        self.assertEqual(self.k.log_count(), 1)
-        self.assertEqual(self.k.log_text(),
-                         b"regmgr_call: op 0x19 id 0 len 16 name 0x1be26343c3d71f40: "
-                         b"no registry, ENOENT")
-
-    def test_regmgr_bad_or_short_value_is_not_a_fault(self):
-        for value, length in ((None, 16), (C.c_void_p(1), 16), (C.c_void_p(-1), 8)):
-            self.assertEqual(self.k.regmgr(0x19, 0, None, value, length), errno.ENOENT)
-        short = (C.c_ubyte * 4)()
-        self.k.allow(short, 4, 1)
-        self.assertEqual(self.k.regmgr(1, 0x2110000, None, short, 4), errno.ENOENT)
-        self.assertIn(b"name 0:", self.k.log_text())
 
     def test_workaround8849_is_einval_for_every_id(self):
         for ident in (0, 0x78028a00, 1, -1):

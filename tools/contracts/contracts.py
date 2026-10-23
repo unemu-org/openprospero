@@ -39,6 +39,7 @@ STATUSES = ("missing", "partial", "implemented")
 
 
 import budgets  # runtime/policies/budgets.toml, op-mol.13
+import regmgr  # runtime/policies/regmgr.toml, op-mol.26
 import authinfo  # noqa: E402  (runtime/policies/authinfo.toml, op-gf6.5)
 import source  # noqa: E402  (the package's C and Python source reader)
 from facts import (  # noqa: E402,F401  (the package's facts module, re-exported)
@@ -1050,6 +1051,7 @@ def generate(inp):
         raise ContractError("budgets", "authinfo policy type must have a budget limit table (0..3)")
     files[authinfo.HEADER] = authinfo.gen(policy)
     files[budgets.HEADER] = budgets.gen(budgets.load(inp.budgets, inp.repo))
+    files[regmgr.HEADER] = regmgr.gen(regmgr.from_repo(inp.repo))
     return files
 
 

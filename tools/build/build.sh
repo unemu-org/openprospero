@@ -23,6 +23,8 @@
 set -eu
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
+# Refuse a stale policy header or a policy for another firmware before building.
+python3 "$REPO/tools/contracts/regmgr.py" check
 FREEBSD_SRC=${FREEBSD_SRC:-$HOME/src/orbkit-dev/freebsd-src}
 . "$REPO/tools/pins"
 pin_check FreeBSD "$FREEBSD_SRC" "$FREEBSD_COMMIT"

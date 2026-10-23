@@ -1956,13 +1956,15 @@ name = "regmgr_call"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17f0]"   # stub @0x17f0 (export 7NwggrWJ5cA)
 class = "sony"
 # READ: (op, id, int *result, value, len); libSceRegMgr, Sysmodule, libc and libkernel call it
-# directly. No registry contents are measured: every op fails ENOENT (provisional; the console's
-# missing-key status is a console question). docs/research/t1-start-stubs.md.
-status = "partial"  # no registry: every operation reports a missing entry
+# directly. MEASURED-CONSOLE: result-word channel, integer copy size, NP_env capacity,
+# initial reads and NonSys NP token equality. Owner-reviewed immutable fresh-boot policy:
+# runtime/policies/regmgr.toml. ASSUMED missing-ID/type errors and unsupported ops;
+# no writes, persistence or per-jail state. docs/research/t2-regmgr.md, Kernel step 1.
+status = "partial"
 proto = "int orbis_regmgr_call(int op, int id, _Out_opt_ int *result, _Inout_opt_ void *value, size_t len);"
 overrides_freebsd = true
 override_reason = "Sony's regmgr_call; stable/15 gives 532 to wait6 (Sony range from 532, chapter 03)"
-test = "tests/orbis/images/start_stubs.c#532 reports a missing entry with ENOENT and writes nothing (ASSUMED)"
+test = "tests/orbis/images/regmgr.c#Orbis read-only registry policy"
 
 [[syscall]]
 nr = 533

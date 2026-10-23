@@ -17,9 +17,23 @@ Services communicate through their transports, which the kernel handles natively
 - **The system registry (regmgr) is kernel state, not a service.** Every 11.00 library that reads
   or writes registry entries (libSceRegMgr, Sysmodule, libc, libkernel) issues syscall 532 directly,
   with no IPC (READ, `docs/research/t1-start-stubs.md`), so no original service answers it and no
-  open service replaces it. Until the values are measured or the original registry files are
-  available, 532 reports every entry as missing (`ENOENT`, chapter 03); a kernel-side registry
-  store is future work that needs that evidence first.
+  open service replaces it. **Amended 2026-10-23 (op-mol.26, owner decision):** the kernel
+  answers registry reads from a firmware-pinned, immutable policy, `runtime/policies/regmgr.toml`,
+  which the contract generator compiles into `sce_regmgr_policy.h`. The build's firmware is set
+  once in `contracts/orbis/firmware.toml`; a policy for another firmware is refused (op-mol.39).
+  - The values come from a read-only console survey with the original libSceRegMgr getters
+    (628 keys). Nothing comes from the retail kernel (ADR-000, amendment 2026-10-23).
+  - Initial-value reads return the measured initial value, or the measured marker for keys
+    without one. Ordinary reads return what a fresh console returns: the initial value, or the
+    measured current value for marker keys. One console secret is excluded and the nickname is
+    synthetic.
+  - Reads by numeric id and the measured NP environment token alias (op `0x1b`) use the
+    registry's result-word channel, as measured. Writes and lifecycle operations fail
+    explicitly; none fakes success.
+  - The table is shared by all jails. There is no daemon and no file I/O. Writable per-jail
+    state and persistence are future work.
+
+  Evidence, statuses and what stays OPEN: `docs/research/t2-regmgr.md`.
 - **Sony IPC on FreeBSD mechanisms.** First we measure the transports: Unix sockets, shared memory,
   named semaphores and event flags, character devices, Sony's own mechanisms (S15 (`op-5ry.19`)).
   Every transport that is a FreeBSD mechanism works without changes; Sony's own mechanisms get an

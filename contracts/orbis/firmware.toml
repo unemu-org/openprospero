@@ -1,0 +1,2 @@
+# Firmware targeted by the Orbis build. Policy generators must match this pin.
+firmware = "ps4-11.00"
