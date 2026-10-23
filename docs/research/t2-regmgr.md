@@ -467,6 +467,140 @@ complete DAT/IDX/NVS/REC layouts and redundant-file policy; current versus initi
 permissions; event notification; and the persistence/flush contract. None is settled by making
 the current `ENOENT` log disappear.
 
+## Plan A: original initial-value getters
+
+**PROPOSED:** [`t2_regmgr_initval.c`](../../tests/experiments/t2_regmgr_initval.c) loads
+`/system/common/lib/libSceRegMgr.sprx` with `sceKernelLoadStartModule`, finds that exact
+module in the process's module list, and resolves its six current/initial integer, string,
+and binary getters with `sceKernelDlsym` (computed NID first, symbol name fallback).
+The export names/NIDs are referenced from orbdata's RegMgr external-symbol and measured
+identity records above; only the call prototypes needed by the experiment are declared.
+A failed path load can still use that exact module if already present; an unavailable
+getter is reported as unattempted. No guessed Sysmodule ID or access escalation is used.
+
+For the earlier probe's 22 integer IDs, pathname (256 bytes), NP_env (17 bytes), and
+standby_start (8 bytes), it calls original current, original initial, then the earlier raw
+initial read: op 7 for integers, op 8 for strings, op 9 for binary. There are 75 getter/read
+calls when all exports resolve. Buffers start with `0xa5`; the raw result word starts with
+`0x5a5aa55a`. All buffers and dumps are bounded and guards are checked. Only RegMgr read
+operations are issued; the probe never invokes RegMgr initialization or lifecycle controls.
+It reads its own PID, authinfo (587), and ptype (610), preserving failures and guards.
+The intended run is a **GoldHEN payload host, not a system process**; record the GoldHEN
+version externally. Running the same source in the experiment host app is a separate identity.
+
+`reginit` lines describe loading/resolution and each call. Library calls report public return
+and libkernel `__error` after clearing errno; `errno=-1` means unavailable. Their internal
+syscall carry and result-word slot are **unobserved**, printed `na`, not inferred from flags
+after a C call. Raw calls report rax, carry, syscall errno (rax only when carry is set),
+result word, result guards and changed bytes outside capacity. `ok=1` requires successful
+return/status and intact guards. `reginit_private` lines contain all output bytes in address
+order as hex, even on failure; they are private evidence, not automatically valid values.
+`reginit_identity` contains the process identity, including the opaque authinfo tail.
+The library's complete syscall packet is **not captured**: its stack/result slot cannot be
+read back through the getter API; an inline syscall trace/hook would be needed and is skipped.
+
+`reginit_summary` is the value-free record suitable for a reviewed research summary: key ID,
+kind (0/1/2 = integer/string/binary), three success flags, initial/current and initial/raw
+byte equality, and whether each integer initial value equals the recurring `0x01100001`.
+Equality is over the entire capacity, including string padding; `-1` means unavailable or
+inapplicable. Success and equality alone do not prove every sentinel byte was overwritten.
+No `.expected` file or measured values are added. Keep both the klog and full capture private
+under `~/src/orbkit-dev/logs`; do not ingest private byte records into an ABI/default catalog.
+
+Interpret the pending result as follows:
+
+- Original getters returning sensible per-key initial values support a kernel-provided table
+  readable without reset. A difference from the raw read supports the packet/call-path
+  hypothesis, but the uncaptured packet and sequential reads leave the cause open. Returned
+  values alone do not locate the table's storage or prove universal factory defaults.
+- Original getters also returning the recurring `0x01100001` for unrelated integer keys mean
+  op 7 is not exposing the sought per-key table from this identity; a hand-built packet alone
+  does not explain the anomaly. Do not seed the recurring word or pathname marker as defaults.
+- Unresolved exports, denied loads/reads, failed guards, partial output, or otherwise ambiguous
+  results require comparison from an already-authorized system-authinfo identity. This probe
+  never changes identity, patches access checks, or performs a reset.
+
+Owner-only command, from this worktree's root, using the existing configured `ps4-abi`
+console settings. The temporary root supplies the harness's expected source/runtime paths;
+its stamp may say `unknown` because the root is not a git checkout. Preserve the source hash
+and the run's binary SHA-256 with the private capture. **This worker does not run this command.**
+
+```bash
+umask 077
+ABI="$HOME/src/orbis-ports/ps4-abi-console-run"
+RUNROOT="$(mktemp -d /tmp/t2-regmgr-initval.XXXXXX)"
+LOG="$HOME/src/orbkit-dev/logs/console-$(date +%Y-%m-%d)/t2_regmgr_initval"
+mkdir -p "$RUNROOT/hardware" "$LOG"
+ln -s "$PWD/tests/experiments" "$RUNROOT/hardware/experiments"
+ln -s "$ABI/abi-core" "$RUNROOT/abi-core"
+ln -s "$ABI/pins.toml" "$RUNROOT/pins.toml"
+shasum -a 256 tests/experiments/t2_regmgr_initval.c > "$LOG/source.sha256"
+ps4-abi run t2_regmgr_initval --root "$RUNROOT" --out "$RUNROOT/build" \
+    --hardware "$LOG/hardware" --captures "$LOG/captures"
+```
+
+The host build discovers this source automatically through its existing CMake glob; no host
+registration change is needed. Local build commands (bash; outputs outside the repository):
+
+```bash
+export ORBIS_KIT_DIR="$HOME/src/orbis-ports/orbis-porting-kit"
+export ORBIS_COMPAT_DIR="$HOME/src/orbis-ports/orbis-compat"
+export OO_PS4_TOOLCHAIN="$HOME/.local/opt/openorbis"
+export PS4ABI_CONSOLE_RUN="$HOME/src/orbis-ports/ps4-abi-console-run"
+source "$ORBIS_KIT_DIR/scripts/ps4/orbis-env.sh"
+cmake -S tests/experiments/host -B /private/tmp/op-regmgr-initval-host \
+    -DCMAKE_TOOLCHAIN_FILE="$ORBIS_CMAKE_TOOLCHAIN" \
+    -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN" -DPS4_BUILD_PKG=OFF
+cmake --build /private/tmp/op-regmgr-initval-host -j 4
+```
+
+**MEASURED-LOCAL:** this build passed with `-Wall -Wextra -Werror`, producing the host ELF,
+OELF and `eboot.bin`. An initial attempt with `PS4_BUILD_PKG=ON` reached packaging but failed
+in PkgTool's AppleCrypto license-signing path (`The add-in load operation has failed`);
+no successful PKG build is claimed. The payload also passed `ps4-abi run ... --no-send`,
+including the harness's no-relocation/no-writable-data checks; `llvm-readelf` independently
+reported no relocations and an empty `.data`. All six computed NIDs match orbdata, and the
+22 integer IDs match the earlier probe. A prose-only change in `s06_umtx_ctx.c` removes a
+second `exp-host` mention that the host's strict budget-marker parser otherwise rejects.
+No console connection, Beads operation, commit or push was made.
+
+### Plan A result (2026-10-23)
+
+**MEASURED-CONSOLE**, supervisor run through `ps4-abi run` on the owner's PS4 11.00
+(firmware stamp `0x11008001`), binary SHA-256 `eb300296…be04d2f`; GoldHEN payload host,
+ptype 2. The klog with values stays private under
+`~/src/orbkit-dev/logs/console-2026-10-23/t2_regmgr_initval/`. Value-free summary:
+
+- `libSceRegMgr.sprx` was already loaded. All six getters resolved by symbol name; resolution
+  by computed NID returned `0x80020003` in this harness, so the name path was used.
+- All 75 calls succeeded with intact guards (25 current, 25 initial, 25 raw).
+- **The original initial getter equals the raw syscall read for all 25 keys.** The earlier
+  hand-built op 7/8/9 packets were not the cause of the anomaly.
+- 11 of the 22 integer keys return `0x01100001` as their initial value through both paths:
+  `0x7802a200`, `0x7802c801`, `0x02410000`, `0x7802c804`, `0x14790000`, `0x02828000`,
+  `0x5a020000`, `0x6e010000`, `0x6e040000`, `0x6e080000`, `0x7802ba00`.
+- The other 11 return a distinct initial value: six equal their current value
+  (`0x0b030000`, `0x02020000`, `0x02860100`, `0x02820200`, `0x02820100`, `0x0a080000`) and five
+  differ from it (`0x05070000`, `0x02820800`, `0x02820500`, `0x02820600`, `0x02040000`), which
+  is what a user-changed setting with a factory default looks like.
+- Strings: the pathname override's initial differs from its current value; NP_env's initial
+  equals its current value. The binary `standby_start` initial equals its current value.
+
+**INFERRED:** the kernel answers initial-value reads with real per-key values for ordinary
+settings, readable from a non-system process without any reset. For a set of system/boot
+keys it returns the recurring `0x01100001` instead; that word also leads `system.nvs` and
+appears in the DAT header, so it most likely marks "no initial value for this key" rather
+than a default. This stays an inference: the probe cannot tell a marker from a coincident
+value, and a system-authinfo identity might see different answers. Do not seed
+`0x01100001` as a default.
+
+**Consequence for the design:** initial values for ordinary settings can be measured from
+outside the kernel, key by key, with the original getters. A wider read-only run over the
+known key IDs (Sce.Vsh.Registry constants) would give the table this note's design needs,
+subject to the privacy split between factory defaults and console state. The r40 blocker is
+a different path: the NonSys token lookup (op `0x1b`), whose token-to-ID mapping is still
+OPEN (the earlier probe got `COPYIN` for it).
+
 ## Read-only probes and remaining measurements
 
 [`t2_regmgr_read.c`](../../tests/experiments/t2_regmgr_read.c) uses raw syscall 532 with an

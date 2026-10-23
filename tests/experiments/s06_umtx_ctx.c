@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * exp-host budget-us 5000000
  *
- * S06 E2 / op-mol.15. Supervisor only: use the bounded exp-host through ps4-abi.
+ * S06 E2 / op-mol.15. Supervisor only: use the bounded experiment host through ps4-abi.
  * The old first call, LOCK(0) on owner=1, could wait forever. Never do that.
  * Each call now has a BEFORE record; all objects are disposable stack storage.
  * Unknown selectors use NULL and an invalid timeout, rather than a live object.
