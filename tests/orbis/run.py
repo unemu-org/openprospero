@@ -1225,6 +1225,17 @@ def guest_checks(r, manifest):
                     ("av-host-rc", "av-native-rc", "av-hidden-rc", "av-host-still-rc",
                      "av-visibility-rc", "av-restored-rc")), o)
 
+    if r.group("npdrm"):
+        o = r.sh(f"timeout -k 2 10 {J} ./npdrm; echo npdrm-rc=$?;"
+                 " ./npdrm_native; echo npdrm-host-rc=$?;"
+                 f" {J} ./npdrm_native; echo npdrm-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/npdrm", 20)
+        r.image("tests/orbis/images/npdrm.c", o)
+        r.image("tests/orbis/images/npdrm_native.c", o)
+        r.check("Orbis NPDRM empty query and native isolation",
+                dmem_ok(o, "npdrm.c", "npdrm-rc") and line_in(o, "600:0:0")
+                and all(rc_of(o).get(k) == 0 for k in ("npdrm-host-rc", "npdrm-native-rc")), o)
+
     if r.group("scanin"):
         o = r.sh(f"timeout -k 2 20 {J} ./scanin; echo scanin-rc=$?;"
                  " ./av_devices_native; echo scanin-host-rc=$?;"

@@ -25,7 +25,7 @@ class Preload(unittest.TestCase):
 #define MOD_QUIESCE 2
 #define MOD_UNLOAD 3
 typedef void *module_t;
-static int events, fail_av, fail_scanin;
+static int events, fail_av, fail_scanin, fail_npdrm;
 #define LINKER_FILE_MODULES 2
 static struct { int flags; } file;
 #define module_file(mod) ((void)(mod), &file)
@@ -44,6 +44,8 @@ static bool sce_inuse(void) { return false; }
 #define sce_av_unload() (++events)
 #define sce_scanin_load() (++events, fail_scanin ? EEXIST : 0)
 #define sce_scanin_unload() (++events)
+#define sce_npdrm_load() (++events, fail_npdrm ? EEXIST : 0)
+#define sce_npdrm_unload() (++events)
 #define sce_event_unload() (++events, 0)
 @HANDLER@
 int main(void) {
@@ -51,9 +53,9 @@ int main(void) {
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 1;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 0) return 2;
  file.flags = LINKER_FILE_MODULES;
- if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 7) return 3;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 8) return 3;
  events = 0;
- if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 8) return 4;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 9) return 4;
  /* A failed AV load unwinds metadbg, dipsw, dmem, exec and fork hooks. */
  events = 0; fail_av = 1;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 11) return 7;
@@ -61,6 +63,10 @@ int main(void) {
  events=0; fail_av=0; fail_scanin=1;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 13) return 9;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 13) return 10;
+ /* NPDRM failure must also destroy the successfully loaded scanin node. */
+ events=0; fail_scanin=0; fail_npdrm=1;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 15) return 11;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 15) return 12;
  /* preload_finish clears this flag before userspace can kldload/reload. */
  file.flags = 0; events = 0;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 5;

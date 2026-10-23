@@ -1,5 +1,35 @@
 # Device ABI record v1: syscalls.toml owns transport 5/54/477, types.toml
 # owns generated payload layout assertions. No pre-existing device schema.
+[[device]]
+name = "npdrm"
+paths = ["/dev/npdrm"]
+class = "sony"
+status = "partial"
+# READ single operation result, not activation/license flags. ASSUMED empty
+# interface: no keys, licenses, RIF processing or decryption. t2-npdrm.md.
+test = "tests/orbis/run.py#Orbis NPDRM empty query and native isolation"
+open_mode = "O_RDONLY, O_WRONLY or O_RDWR (READ consumer uses O_RDWR)"
+isolation = "Orbis sysvec at open and driver operations; generic FreeBSD ioctls bypass the driver; 0600 root:wheel; open-file references prevent unload"
+unknown_ioctl = "ENOTTY for commands reaching the driver; generic FreeBSD exceptions below"
+# kern_ioctl: FIOCLEX/FIONCLEX set/clear FD_CLOEXEC; FIONBIO/FIOASYNC
+# succeed without the driver when the requested boolean already matches the
+# file flag (zero on a fresh open). Enabling either reaches NPDRM and fails
+# ENOTTY, leaving the flag clear. devfs: FIODTYPE returns D_OTHER (0),
+# FIODGNAME returns npdrm plus NUL (EINVAL for short length, EFAULT for bad
+# destination). FIODGNAME_32 uses the same devfs path when COMPAT_FREEBSD32
+# is enabled. Normal ioctl copyin/copyout/fd validation errors still apply.
+# These generic paths do not execute the driver's personality check.
+# Diagnostic state: 16 full command values, no allocation; insert only after
+# shared logger emission, retry after rate limiting; one saturation warning.
+
+[[device.ioctl]]
+name = "empty_query"
+command = 0xc0044e05
+direction = "inout"
+size = 4
+payload = "int32_t"
+fact = "read:SceShellCore.elf@11.00#0xd15830"
+
 # M/R/A evidence and policy boundaries: docs/research/m3-dmem-design.md.
 [[device]]
 name = "dmem"

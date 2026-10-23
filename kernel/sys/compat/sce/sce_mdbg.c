@@ -41,7 +41,7 @@ SDT_PROBE_DEFINE2(sce, , , mdbg__out__text, "pid_t", "char *");
 int	sce_mdbg_service(struct thread *td, int op, const void *arg1,
 	    const void *arg2);
 
-void
+bool
 sce_unsupported(struct thread *td, const char *what, const char *fmt, ...)
 {
 	static struct timeval last;
@@ -50,12 +50,13 @@ sce_unsupported(struct thread *td, const char *what, const char *fmt, ...)
 	va_list ap;
 
 	if (!ppsratecheck(&last, &curpps, 10))
-		return;
+		return (false);
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 	log(LOG_WARNING, "sce: pid %d (%s): unsupported %s: %s\n",
 	    td->td_proc->p_pid, td->td_proc->p_comm, what, buf);
+	return (true);
 }
 
 int

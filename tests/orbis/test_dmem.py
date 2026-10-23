@@ -350,7 +350,8 @@ class DirectMemory(unittest.TestCase):
     def test_device_contract_layout_commands_and_runner_anchor(self):
         sys.path.insert(0,str(REPO/'tools/contracts'))
         import contracts
-        record=tomllib.loads((REPO/'contracts/orbis/devices.toml').read_text())['device'][0]
+        record=next(d for d in tomllib.loads((REPO/'contracts/orbis/devices.toml').read_text())['device']
+                    if d['name']=='dmem')
         contracts.check_test('dmem',record['test'],str(REPO))
         layouts=tomllib.loads((REPO/'contracts/orbis/types.toml').read_text())['struct']
         sizes={s['name']:s['size'] for s in layouts}

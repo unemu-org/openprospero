@@ -21,6 +21,8 @@ add path dipsw unhide
 # SysCore's measured retail event descriptor, 0600 root:wheel (op-mol.20).
 # Empty interruptible read queue; no events or ioctl commands implemented.
 add path metadbg unhide
+# Empty NPDRM query only; Sony personality gate, retail 0600 root:wheel.
+add path npdrm unhide
 # Headless Sony AV control and disconnected-state event stream (0600).
 add path hdmi unhide
 add path av_control unhide

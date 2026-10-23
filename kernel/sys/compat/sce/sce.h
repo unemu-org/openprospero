@@ -44,8 +44,8 @@ void	sce_thread_schedtail(struct thread *td);
 void	sce_thread_exec(struct thread *td);
 void	sce_thread_fork(struct thread *td, struct thread *child);
 
-/* One rate-limited "this is not implemented" kernel log line (chapter 10). */
-void	sce_unsupported(struct thread *td, const char *what, const char *fmt, ...)
+/* One rate-limited line; true only when emitted (chapter 10). */
+bool	sce_unsupported(struct thread *td, const char *what, const char *fmt, ...)
 	    __printflike(3, 4);
 #endif
 

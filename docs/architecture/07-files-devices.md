@@ -158,6 +158,16 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
   Research and tests: `docs/research/t2-vnet.md`, `docs/research/t2-diag-r40.md`, the VNET
   group in `tests/orbis/run.py`.
 
+- **2026-10-23, empty NPDRM interface (op-mol.43, owner decision).**
+  - **Device:** `/dev/npdrm` is a 0600 root:wheel cdev that only Sony processes may use. devfs ruleset 100 exposes it.
+  - **What ShellCore does with it:** the original ShellCore opens it read-write during RifManager initialization. It uses `0xc0044e05`, which carries one signed four-byte operation result (READ).
+  - **Our answer:** zero transport and a zero result for this command only. This "empty, no licenses" answer is ASSUMED policy, not a measured license state.
+  - **What it does not do:** it holds no keys or licenses and performs no activation, RIF processing or decryption.
+  - **Everything else:** other driver ioctls return ENOTTY, with diagnostics bounded to 16 commands and a saturation counter. FreeBSD's generic flag and devfs metadata ioctls behave as usual. Read, write and mmap are refused.
+  - **S24 r44:** RifManager and PsnCore initialise (PsnCore 613 ms).
+
+  Research and tests: `docs/research/t2-npdrm.md`, the `npdrm` group in `tests/orbis/run.py`.
+
 ## Sources
 
 - `.research/kernel-interfaces-survey.md`, orbatlas ATL-88.
