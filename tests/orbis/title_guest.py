@@ -45,6 +45,8 @@ def run_check(experiment):
 
 
 def log_check(experiment):
+    if experiment == "t2_np_startup":
+        return "NP title calibration: complete bounded main-entry/before/after phases"
     if experiment == "regmgr_library":
         return "T2 registry: original libSceRegMgr matches the read-only policy"
     return f"T1 title: /data/opexp.log equals {expected_path(experiment)}"
@@ -92,14 +94,17 @@ def build_app(out, env, ps4abi):
     env = dict(env, PS4ABI_CONSOLE_RUN=ps4abi)
     env.setdefault("ORBIS_COMPAT_DIR", os.path.expanduser("~/src/orbis-ports/orbis-compat"))
     env.setdefault("OO_PS4_TOOLCHAIN", os.path.expanduser("~/.local/opt/openorbis"))
+    calibration = env.get("OP_NP_STARTUP_TITLE") == "1"
+    source = "np-startup" if calibration else "host"
     script = ('set -e; . "$ORBIS_KIT_DIR/scripts/ps4/orbis-env.sh";'
               ' cmake -S "$1" -B "$2" -DCMAKE_TOOLCHAIN_FILE="$ORBIS_CMAKE_TOOLCHAIN"'
-              ' -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN" -DPS4_BUILD_PKG=ON'
-              ' -DREGMGR_POLICY_GUEST=ON;'
+              ' -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN"'
+              + (' -DPS4_BUILD_PKG=OFF' if calibration else ' -DPS4_BUILD_PKG=ON')
+              + ('' if calibration else ' -DREGMGR_POLICY_GUEST=ON') + ';'
               ' cmake --build "$2"')
     with open(os.path.join(out, "title-build.log"), "w") as log:
         rc = subprocess.run(["bash", "-c", script, "bash",
-                             os.path.join(REPO, "tests", "experiments", "host"), str(obj)],
+                             os.path.join(REPO, "tests", "experiments", source), str(obj)],
                             env=env, stdout=log, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL).returncode
     if rc != 0:
@@ -128,6 +133,15 @@ def stage(out, env, ps4abi):
         return {"staged": False, "reason": "neither OP_TITLE_APP nor ORBIS_KIT_DIR is set"}
     if not (app / "eboot.bin").is_file() or not (app / "sce_module").is_dir():
         raise SystemExit(f"run.py: {app}: no eboot.bin and sce_module/ (a host app pkg-stage)")
+    calibration = (app / "np-startup.json").is_file()
+    if env.get("OP_NP_STARTUP_TITLE") == "1" and not calibration:
+        raise SystemExit("run.py: NP startup title requested but np-startup.json is missing")
+    if calibration:
+        import np_startup_guest
+        try:
+            np_startup_guest.validate(app)
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"run.py: NP startup title manifest/image mismatch: {e}") from e
     # The whole common/lib and priv/lib: which modules a title loads grows with every service
     # that comes up, and a list derived from one run would change the environment silently.
     for sub in ("common/lib", "priv/lib"):
@@ -137,8 +151,12 @@ def stage(out, env, ps4abi):
     shutil.copy2(app / "eboot.bin", extra / "app0/eboot.bin")
     (extra / "app0/eboot.bin").chmod(0o755)  # mkimage.sh keeps the x bit; the kit leaves it 0644
     (extra / "data").mkdir(parents=True)
-    (extra / "data/opexp.cfg").write_text(EXPERIMENT + "\n")
-    return {"staged": True, "firmware": str(system.parent), "app": str(app), "source": source}
+    (extra / "data/opexp.cfg").write_text(("t2_np_startup" if calibration else EXPERIMENT) + "\n")
+    result = {"staged": True, "firmware": str(system.parent), "app": str(app), "source": source}
+    if calibration:
+        shutil.copy2(app / "np-startup.json", extra / "app0/np-startup.json")
+        result["calibration"] = "t2_np_startup"
+    return result
 
 
 # One step in a subshell whose EXIT trap stops the app and DTrace and restores the test /system,
@@ -150,13 +168,10 @@ P= D=
 restore() {
     [ -z "$P" ] || { kill -KILL "$P" 2>/dev/null; wait "$P" 2>/dev/null; }
     [ -z "$D" ] || { kill "$D" 2>/dev/null; wait "$D" 2>/dev/null; }
-    if [ -d /root/title/test-system ]; then
-        { [ ! -e /system ] || mv /system /root/title/system; } &&
-            mv /root/title/test-system /system; echo title-restore-rc=$?
-    fi
+    TITLE_RESTORE
 }
 trap restore EXIT
-mv /system /root/title/test-system && mv /root/title/system /system; echo title-swap-rc=$?
+TITLE_SETUP
 [ -f /system/common/lib/libkernel.sprx ] || exit 1
 rm -f /data/opexp.log /tmp/title-dt.txt /tmp/title-eboot.out
 printf '%s\n' 'EXPERIMENT' > /data/opexp.cfg
@@ -190,10 +205,17 @@ sed 's/^/title-out: /' /tmp/title-eboot.out
 )'''
 
 
-def command(jexec, experiment=EXPERIMENT):
+def command(jexec, experiment=EXPERIMENT, system_ready=False):
     """The step for one experiment: it writes /data/opexp.cfg itself, so the experiments of one
     traversal share the staged image and differ only in their command."""
-    return (COMMAND.replace("JEXEC", jexec.replace('"$PWD"', "/app0"))
+    setup = ('echo title-swap-rc=0' if system_ready else
+             'mv /system /root/title/test-system && mv /root/title/system /system; echo title-swap-rc=$?')
+    restore = ('echo title-restore-rc=0' if system_ready else
+               'if [ -d /root/title/test-system ]; then\n'
+               '        { [ ! -e /system ] || mv /system /root/title/system; } &&\n'
+               '            mv /root/title/test-system /system; echo title-restore-rc=$?\n    fi')
+    return (COMMAND.replace("TITLE_SETUP", setup).replace("TITLE_RESTORE", restore)
+            .replace("JEXEC", jexec.replace('"$PWD"', "/app0"))
             .replace("WAIT", str(WAIT_S)).replace("'EXPERIMENT'", f"'{experiment}'")
             .replace("'END'", f"'{end_line(experiment)}'").replace("'DONE'", f"'{DONE}'"))
 
@@ -235,6 +257,8 @@ def log_problems(log, expected, experiment=EXPERIMENT):
 
 
 def check_title(r, title, rc_of, jexec, experiments=EXPERIMENTS):
+    if title and title.get("calibration") == "t2_np_startup":
+        experiments = ("t2_np_startup",)
     for experiment in experiments:
         check_experiment(r, title, rc_of, jexec, experiment)
 
@@ -252,7 +276,15 @@ def check_experiment(r, title, rc_of, jexec, experiment):
     log = lines(o, "log")
     expected = Path(REPO, expected_path(experiment))
     commit = None
-    if experiment == "regmgr_library":
+    if experiment == "t2_np_startup":
+        import np_startup_guest
+        try:
+            summary = np_startup_guest.extract_summary(log)
+            valid = np_startup_guest.completed(log)
+        except ValueError:
+            summary, valid = [], False
+        r.check(log_check(experiment), valid, "\n".join(summary))
+    elif experiment == "regmgr_library":
         # This is a test of OpenProspero's policy, not a console-output fixture.
         summary = "<118>sce.regpolicy_summary completed 1256 edges 7 failures 0 ok 1"
         r.check(log_check(experiment), log.count(summary) == 1 and
@@ -273,5 +305,7 @@ def check_experiment(r, title, rc_of, jexec, experiment):
         (d / "failures.txt").write_text("".join(x + "\n" for x in lines(o, "dt")))
         (d / "klog.txt").write_text("".join(x + "\n" for x in lines(o, "klog")))
         (d / "step.txt").write_text(o)
+        if experiment == "t2_np_startup":
+            (d / "summary.txt").write_text("\n".join(summary) + "\n")
         print(f"INFO  title {experiment}: stamp commit {commit}, {v.get('title-waited')} s to the done line,"
               f" {len(lines(o, 'dt'))} failed orbis calls traced ({d})")
