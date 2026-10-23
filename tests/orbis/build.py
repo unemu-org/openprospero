@@ -163,6 +163,31 @@ def build_image(cc, lld, name, sources, out, defines=()):
 ELFOSABI_FREEBSD = 9
 
 
+def build_ipmi_public(cc, lld, orbsdk, out):
+    """Real libkernel entry initializes pthread/TLS before the public IPMI API.
+    The freestanding raw fixture deliberately has no such runtime dependency.
+    """
+    sdk = os.path.join(orbsdk, "build", "sysroot", "usr", "lib")
+    objs = [os.path.join(sdk, "crt1.o")]
+    for source in ("ipmi_step3.c",):
+        obj = os.path.join(out, "public." + source + ".o")
+        run([cc, *IMAGE_CFLAGS, "-fPIC", "-DIPMI_PUBLIC_ENTRY", "-c",
+             os.path.join(IMAGES, source), "-o", obj])
+        objs.append(obj)
+    elf = os.path.join(out, "ipmi_step3_public.elf")
+    run([lld, "-pie", "--dynamic-linker=/libexec/ld-elf.so.1", "-nostdlib",
+         "-z", "max-page-size=0x4000", "-z", "noexecstack", "--eh-frame-hdr",
+         "--no-rosegment", "--script=" + os.path.join(sdk, "ldscripts", "orbis.ld"),
+         *objs, os.path.join(sdk, "libSceLibcInternal.so"),
+         os.path.join(sdk, "libkernel.so"), "-o", elf])
+    exe = os.path.join(out, "ipmi_step3_public")
+    run([sys.executable, os.path.join(orbsdk, "tools", "orbis-elf.py"), "build", elf,
+         "--oelf", exe, "--eboot", os.path.join(out, "ipmi_step3_public.self"),
+         "--nids", os.path.join(orbsdk, "nids")], stdin=subprocess.DEVNULL)
+    os.chmod(exe, 0o755)
+    return exe
+
+
 def build_static_exec(cc, lld, out):
     """Own Sony/native ET_EXEC fixtures with static TLS and matched layouts."""
     paths = []
@@ -857,12 +882,15 @@ def main():
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
                  "parallel_orbis", "privileged", "clocks", "boundaries", "start_syscalls", "thr_prio",
                  "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "sandbox_path",
-                 "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "jail_priv",
+                 "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
                  "freebsd_cleanup_guest", "evf", "sema", "net_init", "regmgr", "start_stubs", "dipsw", "metadbg", "av_devices", "mempool", "fpu", "cpusets", "vnet"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
+
+    public = build_ipmi_public(cc, lld, a.orbsdk, objdir)
+    os.replace(public, os.path.join(dest, "ipmi_step3_public"))
 
     for name in ("scanin", "fork_orbis", "appinfo_write", "umtx", "budget", "rdup"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),

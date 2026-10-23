@@ -167,3 +167,63 @@ def check_ipmi(r, rc_of, jail=''):
 def shell_quote(text):
     import shlex
     return shlex.quote(text)
+
+
+def step3_command(public=False):
+    kind = 'public' if public else 'raw'
+    binary = 'ipmi_step3_public' if public else 'ipmi_step3'
+    return (PRELUDE + f'\n./{binary} server {kind} >"$p.s" 2>&1 & s=$!\n'
+            'waitline IPMI-READY "$p.s"\n'
+            f'./{binary} client {kind} >"$p.c" 2>&1 & c=$!\n'
+            'wait "$c"; echo client-rc=$?; c=\n'
+            'wait "$s"; echo server-rc=$?; s=\ncat "$p.s" "$p.c"\n)')
+
+
+def step3_ok(out, rc_of, public=False):
+    got = markers(out)
+    return ('FAIL' not in out and rc_of(out).get('client-rc') == 0
+            and rc_of(out).get('server-rc') == 0
+            and got.count('ipmi step3 mixed mode matrix') == 20
+            and got.count('ipmi step3 own computed status') == 2
+            and got.count('ipmi step3 client EFAULT retains result') == 2
+            and got.count('ipmi step3 retry consumes retained result') == 2
+            and got.count('ipmi step3 session usable after fault') == 2
+            and got.count('ipmi step3 excess response retained') == 2
+            and got.count('ipmi step3 faulting reply retained') == 2
+            and got.count('ipmi step3 r41 shape gets own reply') == 1
+            and {'ipmi step3 exactly once callbacks', 'ipmi step3 disconnect',
+                 'ipmi step3 destroy client', 'ipmi step3 destroy session',
+                 'ipmi step3 destroy server'} <= set(got)
+            and (not public or {'ipmi step3 original dispatcher',
+                 'ipmi step3 dispatcher shutdown', 'ipmi step3 session identity'} <= set(got)))
+
+
+def public_step3_command(jail):
+    # Same firmware staging as title_guest, restored even on watchdog failure.
+    # This native shell swaps /system in prison0, before starting the Sony pair.
+    return ('''(
+set -eu
+test -d /root/title/system && test ! -e /root/title/ipmi-test-system
+mv -f /system /root/title/ipmi-test-system
+restore() {
+    [ ! -e /system ] || mv -f /system /root/title/system
+    mv -f /root/title/ipmi-test-system /system
+}
+trap restore EXIT
+mv -f /root/title/system /system
+''' + jail + ' timeout -k 2 30 sh -c ' + shell_quote(step3_command(True)) + '\n)')
+
+
+def check_step3(r, rc_of, jail='', title=None):
+    pre = jail + ' ' if jail else ''
+    out = r.sh(pre + 'timeout -k 2 20 sh -c ' + shell_quote(step3_command()), timeout=40)
+    r.image('tests/orbis/images/ipmi_step3.c', out)
+    r.check('IPMI step3: mixed raw modes, faults and own callback', step3_ok(out, rc_of), out)
+    name = 'IPMI step3: original public overloads and dispatcher'
+    # Plan records the check even without firmware. A runtime SKIP is explicit.
+    if not title or not title.get('staged'):
+        r.skip(name, 'Sony firmware/title inputs absent; set OP_PS4_FW and ORBIS_KIT_DIR')
+        return
+    out = r.sh(public_step3_command(jail), timeout=50)
+    r.image('tests/orbis/images/ipmi_step3.c', out)
+    r.check(name, step3_ok(out, rc_of, public=True), out)

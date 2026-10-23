@@ -1,6 +1,6 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * Sony 11.00 IPMI 622. Wire facts: S22; policy: m3-ipmi-step1.md.
+ * Sony 11.00 IPMI 622. Wire facts: S22; simple mode: t2-ipmi-step3.md.
  * Pointers here are integer ABI values, never kernel or peer VM pointers.
  */
 #ifndef _COMPAT_SCE_IPMI_H_
@@ -13,7 +13,7 @@ struct sce_ipmi_receive { uint64_t data, capacity, control, optional; };
 struct sce_ipmi_invoke {
 	uint32_t method, inputs, outputs, reserved;
 	uint64_t in, out, result;
-	uint32_t mode, pad;
+	uint32_t mode, pad; /* 0: one simple input/output; 1: descriptor arrays */
 };
 struct sce_ipmi_reply {
 	int32_t result;

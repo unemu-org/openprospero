@@ -70,6 +70,16 @@ Services communicate through their transports, which the kernel handles natively
   (READ); the 8/1 session parameters are packed by an explicit ASSUMED layout. S24 (r35–r39): SysCore,
   SceSysAvControl and audiod publish their servers, and ShellCore's App/App2 sessions and the App2
   method succeed once the measured authinfo is in place. Other operations remain `ENOSYS` (steps 3–8).
+  **Step 3 (2026-10-23, op-gf6.16, `docs/research/t2-ipmi-step3.md`):** synchronous simple mode 0
+  joins descriptor mode 1. Simple mode uses one input and one output descriptor, even for empty
+  buffers, and dispatches receive kind `8051`; descriptor mode keeps the measured `8041`. The
+  simple framing and reply behaviour are READ from the original 11.00 userspace parser and
+  wrappers, not from a new console capture. Both modes carry the real userspace reply, a separate
+  signed method result and the actual output length, use bounded copies and interruptible waits,
+  and keep a reply after a delivered interruption or a client copy fault. `EMSGSIZE` for a short
+  receive buffer or an oversized reply, one synchronous request in flight, and retry matching
+  are provisional; nothing is truncated into a success and there is no hidden `0x320` deadline.
+  S24 r42: ShellCore's `0x320` requests to its own `SceNpService` succeed and NpIdMapper starts.
   **Diagnostic operations (2026-10-21, op-mol.10, `docs/research/t2-ipmi-op10.md`):** op `0x10` is
   a diagnostic event with the event identifier in `kid` (not an object KID) and an optional 64-byte
   record; SysCore's dispatchers send it right after server create. The kernel accepts size 0 or 64,

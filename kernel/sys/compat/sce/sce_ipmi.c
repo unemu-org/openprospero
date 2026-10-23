@@ -1,6 +1,6 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * Sony IPMI transport, steps 1–2. No service methods live here.
+ * Sony IPMI transport, steps 1–3. No service methods live here.
  * One mutex per jail-tree domain; copyin/out and M_WAITOK outside it.
  * Registry/publication, syscall waiter and copy reservations own references.
  * Connections own endpoints; endpoint backlinks do not own connections.
@@ -678,6 +678,12 @@ out:
 	return (error);
 }
 
+static bool
+ipmi_sync_kind(uint32_t kind)
+{
+	return (kind == 0x8041 || kind == 0x8051);
+}
+
 static int
 ipmi_await(struct ipmi_request *r, sbintime_t deadline)
 {
@@ -691,7 +697,7 @@ ipmi_await(struct ipmi_request *r, sbintime_t deadline)
 			/* Once delivery starts, retain the immutable call and any late
 			 * reply for an explicit matching retry. Never save client VM
 			 * addresses, cancel execution, or enqueue a second copy. */
-			if (r->kind == 0x8041 &&
+			if (ipmi_sync_kind(r->kind) &&
 			    (r->state != IPMI_QUEUED || r->resumable)) {
 				r->resumable = true;
 				return (error);
@@ -710,7 +716,7 @@ ipmi_await(struct ipmi_request *r, sbintime_t deadline)
 static size_t
 ipmi_receive_size(struct ipmi_request *r)
 {
-	return (r->length + (r->kind == 0x8041 ? r->reply_capacity : 0));
+	return (r->length + (ipmi_sync_kind(r->kind) ? r->reply_capacity : 0));
 }
 static bool
 ipmi_fits(struct ipmi_object *server, size_t length, size_t output)
@@ -985,16 +991,22 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 	struct ipmi_request *r, *pending, *resume = NULL;
 	size_t input = 0, output = 0, pos;
 	bool claimed = false;
-	uint32_t i;
+	uint32_t i, kind;
 	int error, method_result, zero = 0;
 	if ((error = ipmi_in(arg, &a, sizeof(a))) != 0)
 		return (error);
-	if (a.mode != 1) {
+	if (a.mode > 1) {
 		sce_unsupported(td, "ipmi invoke", "mode %u", a.mode);
 		return (ENOSYS);
 	}
 	if (a.inputs > IPMI_DESCS || a.outputs > IPMI_DESCS)
 		return (EINVAL);
+	/* READ I+0x8d0/0x2de0: simple overload always supplies one of each,
+	 * including empty input/output. Its parser requires both counts == 1.
+	 * The framing is the measured descriptor framing, without alignment. */
+	if (a.mode == 0 && (a.inputs != 1 || a.outputs != 1))
+		return (EINVAL);
+	kind = a.mode == 0 ? 0x8051 : 0x8041;
 	if ((error = ipmi_in(a.in, in, a.inputs * sizeof(*in))) != 0 ||
 	    (error = ipmi_in(a.out, out, a.outputs * sizeof(*out))) != 0)
 		return (error);
@@ -1025,7 +1037,7 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 		if (pending->connection == c)
 			break;
 	if (pending != NULL) {
-		if (pending->kind != 0x8041 || !pending->resumable ||
+		if (pending->kind != kind || !pending->resumable ||
 		    pending->invoke_busy) { error = EBUSY; goto fail; }
 		resume = pending;
 		resume->refs++;
@@ -1036,7 +1048,7 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 	/* A retry needs only a comparison snapshot, not a second reply budget. */
 	r = ipmi_request_alloc(o, c->server, c,
 	    24 + 4 * (a.inputs + a.outputs) + input,
-	    resume == NULL ? output : 0, 0x8041);
+	    resume == NULL ? output : 0, kind);
 	if (r == NULL) { error = ENOSPC; mtx_lock(&d->lock); goto drop_c; }
 	r->outputs = a.outputs;
 	ipmi_put64(r->wire, c->session->object);
@@ -1144,18 +1156,20 @@ ipmi_reply(struct thread *td, struct ipmi_object *session, uint64_t arg,
 	int error, zero = 0;
 	if ((error = ipmi_in(arg, &a, sizeof(a))) != 0)
 		return (error);
-	if (a.mode != 1) {
+	if (a.mode > 1) {
 		sce_unsupported(td, "ipmi reply", "mode %u", a.mode);
 		return (ENOSYS);
 	}
 	if (a.count > IPMI_DESCS)
+		return (EINVAL);
+	if (a.mode == 0 && a.count != 1)
 		return (EINVAL);
 	if ((error = ipmi_in(a.buffers, bufs, a.count * sizeof(*bufs))) != 0)
 		return (error);
 	mtx_lock(&d->lock);
 	TAILQ_FOREACH(r, &d->requests, link)
 		if (r->connection != NULL && r->connection == session->connection &&
-		    r->kind == 0x8041 && (r->state == IPMI_DELIVERED ||
+		    ipmi_sync_kind(r->kind) && (r->state == IPMI_DELIVERED ||
 		    r->state == IPMI_CANCELLED))
 			break;
 	if (r == NULL) { error = ENOENT; goto out; }
@@ -1164,6 +1178,9 @@ ipmi_reply(struct thread *td, struct ipmi_object *session, uint64_t arg,
 		error = ENOENT; goto out;
 	}
 	if (r->reply_busy) { error = EBUSY; goto out; }
+	if (r->kind != (a.mode == 0 ? 0x8051 : 0x8041)) {
+		error = EINVAL; goto out;
+	}
 	if (a.count != r->outputs) { error = EINVAL; goto out; }
 	for (i = 0; i < a.count; i++) {
 		if (bufs[i].actual > bufs[i].capacity || bufs[i].actual > r->capacity[i]) {
@@ -1293,7 +1310,7 @@ ipmi_control(struct ipmi_object *v, uint32_t kind, uint64_t result)
 		error = ECONNRESET;
 	else {
 		TAILQ_FOREACH_SAFE(p, &d->requests, link, next) {
-			if (p->connection == c && p->kind == 0x8041) {
+			if (p->connection == c && ipmi_sync_kind(p->kind)) {
 				ipmi_finish(p, ECONNRESET, 0);
 				ipmi_unpublish_request(p);
 			}

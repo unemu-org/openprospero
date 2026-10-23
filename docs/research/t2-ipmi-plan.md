@@ -6,6 +6,15 @@ and experiment history; §9 exhausts the supplied captures, §10 finalizes the
 bounded implementation design, and Implementation records validation.
 Historical requests to rerun C1/C2 are superseded by that decision.
 
+**Step 3:**
+
+Mode-0 synchronous invoke/reply alongside descriptor mode 1 is implemented in
+[Step 3 — simple synchronous overload](t2-ipmi-step3.md). That note derives
+the simple framing from existing userspace READ evidence, preserves C3's
+capture gaps, records the provisional policies and validation, and contains
+the proposed chapter 08 amendment and supervisor-owned S24 re-run placeholder.
+No further console measurement has been performed or authorized.
+
 **Result:** fix server-local callback identity, preserve the dispatcher's zero
 session-config slot for nonzero clients, and separate connect discovery from
 acceptance. Retail establishes absent-name zero/finite errors and pending

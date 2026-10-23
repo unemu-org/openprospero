@@ -26,6 +26,42 @@ def normal_output(mode='normal'):
 
 
 class IPMIGuest(unittest.TestCase):
+    def test_step3_requires_every_transaction_and_both_process_statuses(self):
+        counts={'ipmi step3 mixed mode matrix':20,'ipmi step3 own computed status':2,
+                'ipmi step3 client EFAULT retains result':2,
+                'ipmi step3 retry consumes retained result':2,
+                'ipmi step3 session usable after fault':2,
+                'ipmi step3 excess response retained':2,
+                'ipmi step3 faulting reply retained':2,
+                'ipmi step3 r41 shape gets own reply':1,
+                'ipmi step3 exactly once callbacks':1,'ipmi step3 disconnect':1,
+                'ipmi step3 destroy client':1,'ipmi step3 destroy session':1,
+                'ipmi step3 destroy server':1,'ipmi step3 original dispatcher':1,
+                'ipmi step3 dispatcher shutdown':1,'ipmi step3 session identity':1}
+        out=''.join(('ok   '+name+'\n')*n for name,n in counts.items())+'client-rc=0\nserver-rc=0\n'
+        for public in (False,True):
+            self.assertTrue(guest.step3_ok(out,run.rc_of,public))
+            for name in counts:
+                if not public and name in ('ipmi step3 original dispatcher',
+                        'ipmi step3 dispatcher shutdown','ipmi step3 session identity'):
+                    continue
+                self.assertFalse(guest.step3_ok(out.replace('ok   '+name+'\n','',1),run.rc_of,public))
+            self.assertFalse(guest.step3_ok(out.replace('server-rc=0','server-rc=124'),run.rc_of,public))
+            self.assertFalse(guest.step3_ok(out+'FAIL broken\n',run.rc_of,public))
+        for cmd in (guest.step3_command(),guest.public_step3_command('jexec sony')):
+            subprocess.run(['sh','-n'],input=cmd,text=True,check=True)
+        self.assertIn('trap restore EXIT',guest.public_step3_command('jexec sony'))
+
+    def test_public_step3_missing_firmware_is_visible_skip(self):
+        r=Mock();r.sh.return_value=''
+        guest.check_step3(r,run.rc_of,'jexec sony')
+        self.assertEqual(r.sh.call_count,1)
+        self.assertFalse(r.check.call_args.args[1])
+        self.assertIn('ORBIS_KIT_DIR',r.skip.call_args.args[1])
+        guest.check_step3(r,run.rc_of,'jexec sony',{'staged':True})
+        self.assertIn('ipmi-test-system',r.sh.call_args.args[0])
+        self.assertFalse(r.check.call_args.args[1])
+
     def test_normal_and_terminate_need_all_records_and_actual_status(self):
         for mode in ('normal','terminate'):
             out=normal_output(mode)

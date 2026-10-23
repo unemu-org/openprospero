@@ -172,21 +172,21 @@ class IPMI(unittest.TestCase):
         self.assertEqual(hs.value,0)
         return server,client,session
 
-    def start_invoke(self, client, inputs=(b'hello',), outputs=(10,), method=0x22550001, error=0):
+    def start_invoke(self, client, inputs=(b'hello',), outputs=(10,), method=0x22550001, error=0, mode=1):
         data = [C.create_string_buffer(x) for x in inputs]
         bufs = [C.create_string_buffer(n or 1) for n in outputs]
         ins = (Data*len(data))(*(Data(addr(b),len(x)) for b,x in zip(data,inputs)))
         outs = (Buffer*len(bufs))(*(Buffer(addr(b),n,0xffffffffffffffff) for b,n in zip(bufs,outputs)))
         result = C.c_int32(0x76543210)
-        args = Invoke(method,len(ins),len(outs),0,addr(ins),addr(outs),addr(result),1,0)
+        args = Invoke(method,len(ins),len(outs),0,addr(ins),addr(outs),addr(result),mode,0)
         future = self.pool.submit(self.call,1,0x320,client,args,error=error)
         # Keep snapshots alive until syscall return, including on failure.
         return future,(data,bufs,ins,outs,result,args)
 
-    def reply(self, session, values, method=0x2255, error=0):
+    def reply(self, session, values, method=0x2255, error=0, mode=1):
         data = [C.create_string_buffer(x) for x in values]
         bufs = (Buffer*len(data))(*(Buffer(addr(b),len(x),len(x)) for b,x in zip(data,values)))
-        a = Reply(method,len(data),addr(bufs),1,0)
+        a = Reply(method,len(data),addr(bufs),mode,0)
         return self.call(0,0x232,session,a,error=error)
 
     def wait_state(self, who, state):
@@ -196,6 +196,98 @@ class IPMI(unittest.TestCase):
                 return
             time.sleep(.001)
         self.fail(f'request did not reach {state}')
+
+    def test_simple_and_descriptor_share_session_without_padding(self):
+        server,client,session = self.connected()
+        for n in (0,1,15,16,17):
+            for capacity in (0,23):
+                for mode in (0,1):
+                    data=bytes(range(n))
+                    f,keep=self.start_invoke(client,(data,),(capacity,),mode=mode)
+                    control,payload=self.receive(server)
+                    wire=struct.pack('<QIIIII',0xffff100000000003,101,0x22550001,1,1,n)
+                    wire+=data+struct.pack('<I',capacity)
+                    self.assertEqual(struct.unpack('<QIIQ',control[:24]),
+                                     (len(wire)+capacity,0x8051 if mode==0 else 0x8041,session,0))
+                    self.assertEqual(payload,wire+b'\xa5'*(1024-len(wire)))
+                    answer=bytes(x^0x5a for x in data) if capacity else b''
+                    self.reply(session,(answer,),method=-37,mode=mode)
+                    self.assertEqual(f.result(2),0)
+                    self.assertEqual(keep[4].value,-37)
+                    self.assertEqual(keep[3][0].actual,len(answer))
+                    self.assertEqual(keep[1][0].raw[:len(answer)],answer)
+
+    def test_simple_fault_short_receive_excess_reply_and_retry(self):
+        server,client,session=self.connected()
+        f,keep=self.start_invoke(client,(b'abc',),(7,),mode=0,error=errno.EFAULT)
+        self.wait_state(1,0)
+        # Header + length + abc + capacity + reserved output = 42 bytes.
+        self.receive(server,capacity=41,error=errno.EMSGSIZE)
+        self.receive(server,control_ptr=1,error=errno.EFAULT)
+        control,_=self.receive(server,capacity=42)
+        self.assertEqual(struct.unpack_from('<Q',control)[0],42)
+        self.reply(session,(b'12345678',),mode=0,error=errno.EMSGSIZE)
+        self.reply(session,(b'123',),mode=1,error=errno.EINVAL)
+        bad=(Buffer*1)(Buffer(1,7,3))
+        self.call(0,0x232,session,Reply(-37,1,addr(bad),0,0),error=errno.EFAULT)
+        self.lib.fault_at(keep[3][0].data)
+        self.reply(session,(b'answer',),method=-37,mode=0)
+        f.result(2)
+        self.lib.fault_at(0)
+        # Changing only mode must not consume the retained simple reply.
+        keep[5].mode=1
+        self.call(1,0x320,client,keep[5],error=errno.EBUSY)
+        keep[5].mode=0
+        self.assertEqual(self.call(1,0x320,client,keep[5]),0)
+        self.assertEqual(keep[4].value,-37)
+        self.assertEqual(keep[3][0].actual,6)
+        self.assertEqual(keep[1][0].raw[:6],b'answer')
+        # A new descriptor call works, with no phantom second delivery.
+        f,keep=self.start_invoke(client,(),(),mode=1)
+        self.receive(server)
+        self.reply(session,())
+        self.assertEqual(f.result(2),0)
+
+    def test_simple_rejects_bad_counts_and_unknown_modes(self):
+        server,client,session=self.connected()
+        for inputs,outputs,mode,error in (((),(0,),0,errno.EINVAL),
+                ((b'',),(),0,errno.EINVAL),((b'',b''),(0,),0,errno.EINVAL),
+                ((b'',),(0,),2,errno.ENOSYS)):
+            f,_=self.start_invoke(client,inputs,outputs,mode=mode,error=error)
+            f.result(2)
+        self.call(0,0x232,session,Reply(0,0,0,0,0),error=errno.EINVAL)
+        self.assertEqual(self.lib.requests(1),0)
+
+    def test_simple_delivered_interrupt_retry_and_peer_teardown(self):
+        server,client,session=self.connected()
+        f,keep=self.start_invoke(client,(b'x',),(1,),mode=0,error=errno.EINTR)
+        self.receive(server)
+        self.lib.interrupt(1,errno.EINTR)
+        f.result(2)
+        self.reply(session,(b'y',),method=-5,mode=0)
+        self.assertEqual(self.call(1,0x320,client,keep[5]),0)
+        self.assertEqual(keep[4].value,-5)
+        f,_=self.start_invoke(client,(b'x',),(1,),mode=0,error=errno.ECONNRESET)
+        self.receive(server)
+        self.lib.detach(0)
+        f.result(2)
+
+    def test_simple_r41_shape_and_termination(self):
+        server,client,session=self.connected()
+        f,keep=self.start_invoke(client,(struct.pack('<I',11),),(0,),method=0,mode=0)
+        control,payload=self.receive(server)
+        self.assertEqual(struct.unpack('<QIIQ',control[:24]),(36,0x8051,session,0))
+        self.assertEqual(payload[12:36],struct.pack('<IIIIII',0,1,1,4,11,0))
+        self.reply(session,(b'',),method=-7,mode=0)
+        self.assertEqual(f.result(2),0)
+        self.assertEqual(keep[4].value,-7)
+        self.assertEqual(keep[3][0].actual,0)
+        f,_=self.start_invoke(client,(b'x',),(1,),mode=0,error=errno.ECONNRESET)
+        self.receive(server)
+        self.call(1,0x520,client)
+        f.result(2)
+        self.assertEqual(struct.unpack_from('<I',self.receive(server)[0],8)[0],0xa0)
+        self.reply(session,(b'y',),mode=0,error=errno.ENOENT)
 
     def test_two_process_sync_matrix_and_disconnect(self):
         server,client,session=self.connected()

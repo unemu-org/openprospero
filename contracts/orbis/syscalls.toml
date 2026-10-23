@@ -2707,7 +2707,10 @@ class = "sony"
 proto = "int orbis_ipmimgr_call(uint32_t op, uint32_t kid, _Out_ int32_t *result, _In_ const void *args, size_t args_size, uint64_t cookie);"
 status = "partial"
 test = "tests/orbis/images/ipmi_client.c#ipmi two-process sync"
-# S22 READ + console fixtures; unmeasured policy and missing ops: m3-ipmi-step1.md.
+# S22 fixtures: mode 1 / receive 8041. Step 3 adds READ-derived mode 0 / 8051,
+# one input/output descriptor each (including zero lengths); separate method result.
+# No layout/arity change. Evidence, provisional EMSGSIZE and retry policy:
+# docs/research/t2-ipmi-step3.md; remaining ops: docs/research/t2-ipmi-plan.md.
 
 [[syscall]]
 nr = 623
