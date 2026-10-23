@@ -18,6 +18,7 @@ The ADRs were originally settled in the document [“OpenProspero — technical 
 | 011 | Hooks and patches outside our code | accepted | Changes to FreeBSD outside `sys/compat` only as named hooks from the register | [ADR-011](ADR-011-hooks-and-patches.md) |
 | 012 | How Sony firmware enters a system | accepted | One zip/tar.gz archive with the console tree, checked against a hash manifest; below 11.00 refused, above 11.00 accepted with warnings and binary-free reports; firmware on its own read-only disk | [ADR-012](ADR-012-sony-firmware-intake.md) |
 | 013 | Sony process state across fork and exec | accepted 2026-10-21 | Address-space state is a shared or copied object that follows the `vmspace`; identity is copied; handle tables start empty; `rfork(RFMEM)` spawn supported | [ADR-013](ADR-013-sony-state-across-fork.md) |
+| 014 | Titles start only through the original firmware | accepted 2026-10-23 | The firmware launcher starts titles; direct `jexec` of a title is a kernel test tool, not evidence of retail behaviour; titles without the firmware are deferred | [ADR-014](ADR-014-titles-through-firmware-launcher.md) |
 
 ## Decisions without a separate ADR
 
