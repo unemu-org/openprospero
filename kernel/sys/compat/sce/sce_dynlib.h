@@ -54,7 +54,8 @@
 #define	SCE_DYNLIB_MAX_RELA	(1024 * 1024)
 #define	SCE_DYNLIB_MAX_JMPREL	8192
 
-/* PS4 11.00 game process (MEASURED): low word is the zero-based JMPREL index. */
+/* Historical retail M2 marker (MEASURED): low word is the JMPREL index.
+ * Our resolver uses validated PLT continuations/owned RX thunks instead. */
 #define	SCE_UNRESOLVED_JUMP_BASE	UINT64_C(0xeffffffe00000000)
 
 /* Handle of the executable (console: dlsym handle 0 is the executable). */
@@ -192,6 +193,14 @@ struct sce_obj {
 	size_t		nrela;
 	const Elf64_Rela *jmprel;
 	size_t		njmprel;
+	/* Private PLT ordinals append RELA JMP_SLOTs after native JMPREL. */
+	uint32_t	plt_rela[SCE_DYNLIB_MAX_JMPREL];
+	size_t		nplt_rela;
+	vm_offset_t	pltgot;
+	bool		plt_ready;
+	vm_offset_t	plt_cont[SCE_DYNLIB_MAX_JMPREL];
+	bool		plt_compact[SCE_DYNLIB_MAX_JMPREL];
+	vm_offset_t	plt_thunks, plt_thunks_end;
 
 	/* Names. */
 	struct sce_libref module;	/* DT_SCE_MODULE_INFO */
@@ -203,6 +212,8 @@ struct sce_obj {
 	/* Indexed by needed[]; scalars copied with the object at fork. */
 	bool		needed_skipped[SCE_DYNLIB_MAX_LIBS];
 	bool		provider_logged[SCE_DYNLIB_MAX_LIBS];
+	/* Once per import, shared with the aspace and copied at copying fork. */
+	uint64_t	lazy_miss_logged[SCE_DYNLIB_MAX_JMPREL / 64];
 	struct sce_libref exports[SCE_DYNLIB_MAX_LIBS];
 	int		nexports;
 	struct sce_libref imports[SCE_DYNLIB_MAX_LIBS];
@@ -274,6 +285,7 @@ struct sce_aspace {
 	int		next_handle;
 	int		startup_error;	/* persistent 599 failure: no retry */
 	bool		startup_done;
+	uintptr_t	resolver_stub;
 	int		next_tls_index;
 	size_t		static_tls_size;	/* bytes below tp, all static blocks */
 	size_t		static_tls_align;
@@ -338,6 +350,15 @@ int	sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 int	sce_dynlib_relocate(struct thread *td, struct sce_proc *sp,
 	    struct sce_obj *obj);
 int	sce_dynlib_relocate_pending(struct thread *td, struct sce_proc *sp);
+int	sce_dynlib_binding(struct sce_proc *, struct sce_obj *, uint32_t,
+	    struct sce_obj **, vm_offset_t *);
+int	sce_dynlib_bind_pending(struct thread *, struct sce_proc *, struct sce_obj *);
+int	sce_dynlib_data_need(struct sce_proc *, struct sce_obj *, const char **);
+int	sce_dynlib_lazy_miss(struct thread *, uint64_t, uint64_t);
+void	sce_dynlib_plt_record(struct thread *, struct sce_obj *, const Elf64_Rela *, size_t);
+int	sce_dynlib_plt_setup(struct thread *, struct sce_proc *, struct sce_obj *);
+int	sce_dynlib_import_name(struct sce_obj *, const char *, char[12], int *, int *);
+void	sce_dynlib_escape(char *, size_t, const char *, size_t);
 void	sce_dynlib_unload_after(struct thread *td, struct sce_proc *sp,
 	    struct sce_obj *last);
 void	sce_dynlib_settle(struct sce_proc *sp);
@@ -352,6 +373,7 @@ void	sce_nid(const char *name, char out[12]);
 /* sce_dbg.c: module map for debugging tools (S20). */
 void	sce_dbg_mapped(struct proc *p, struct sce_obj *obj);
 
+int	sce_dynlib_vnode_matches(struct thread *, struct vnode *, const char *);
 int	sce_dynlib_load_path(struct thread *td, struct sce_proc *sp,
 	    const char *path, enum sce_exec_role role, struct sce_obj **objp);
 #endif /* _KERNEL */

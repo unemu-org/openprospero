@@ -345,6 +345,13 @@ def build_dynlib(orbsdk, out, dest, objdir):
     os.makedirs(system_lib, exist_ok=True)
     for name in ("libkernel", "bootdep"):
         shutil.copy2(os.path.join(work, name + ".oelf"), os.path.join(system_lib, name + ".sprx"))
+    # Own inert implementations of the policy BOOT entries. Never Sony bytes.
+    for bootstrap in ("libSceLibcInternal", "libSceSysmodule"):
+        run([sys.executable, elf_py, "build", boot_elf, "--oelf",
+             os.path.join(system_lib, bootstrap + ".sprx"), "--prx",
+             os.path.join(work, bootstrap + ".self"), "--module-name", bootstrap,
+             "--export", "bootdep_cookie", "--export", "bootdep_value"],
+            stdin=subprocess.DEVNULL)
     # Same module/library identity, different cookie: exec must select by
     # profile before DT_NEEDED/599 reuses the pinned libkernel (op-mol.6).
     system_kernel_elf = os.path.join(work, "libkernel_sys.elf")
@@ -472,6 +479,22 @@ def build_dynlib(orbsdk, out, dest, objdir):
          os.path.join(dest, "dynlib", "unresolved_test"), "--eboot",
          os.path.join(work, "unresolved-eboot.bin"), "--nids", db], stdin=subprocess.DEVNULL)
     os.chmod(os.path.join(dest, "dynlib", "unresolved_test"), 0o755)
+    rewrite_needed(os.path.join(dest, "dynlib", "unresolved-data.prx"),
+                   os.path.join(dest, "dynlib", "lazy-data.prx"),
+                   {"testmod.prx": "op-absent.prx"}, {"testmod": "op-absent"})
+    data_auto = os.path.join(out, "extra", "tmp", "data-auto")
+    os.makedirs(data_auto, exist_ok=True)
+    shutil.copy2(os.path.join(dest, "dynlib", "unresolved-provider.prx"),
+                 os.path.join(data_auto, "provider-alias.prx"))
+    rewrite_needed(os.path.join(dest, "dynlib", "unresolved-data.prx"),
+                   os.path.join(data_auto, "unresolved-data.prx"),
+                   {"testmod.prx": "provider-alias.prx"})
+    prepend_needed(os.path.join(data_auto, "unresolved-data.prx"),
+                   ["unreadable.prx", "malformed.prx"])
+    shutil.copy2(os.path.join(dest, "dynlib", "testmod.prx"),
+                 os.path.join(data_auto, "unreadable.prx"))
+    with open(os.path.join(data_auto, "malformed.prx"), "wb") as f:
+        f.write(b"own malformed alias candidate\n")
     # op-mol.18: all fixtures derive exclusively from our own images.
     dyn_dest = os.path.join(dest, "dynlib")
     rewrite_needed(unresolved_oelf, os.path.join(dyn_dest, "missing-parent.prx"),
@@ -484,6 +507,7 @@ def build_dynlib(orbsdk, out, dest, objdir):
          "--export", "unresolved_value", "--export", "unresolved_call", "--nids", db],
         stdin=subprocess.DEVNULL)
     rewrite_needed(alias, alias, {"testmod.prx": "testmod2.prx"})
+    rela_jump_variant(alias, os.path.join(dyn_dest, "rela-parent.prx"))
     shutil.copy2(os.path.join(dyn_dest, "testmod.prx"), os.path.join(dyn_dest, "testmod2.prx"))
     denied = os.path.join(out, "extra", "tmp", "needed-denied")
     os.makedirs(denied, mode=0o755, exist_ok=True)
@@ -508,8 +532,60 @@ def build_dynlib(orbsdk, out, dest, objdir):
     return {n: sha256(os.path.join(dest, "dynlib", n)) for n in
             ("testmod.prx", "dynlib_test", "priv_needed_test", "unresolved.prx", "unresolved_test",
              "unresolved-data.prx", "unresolved-r64.prx", "unresolved-weak.prx",
-             "unresolved-provider.prx", "needed_test", "missing-parent.prx",
-             "alias-parent.prx", "testmod2.prx")}
+             "unresolved-provider.prx", "lazy-data.prx", "needed_test", "missing-parent.prx",
+             "alias-parent.prx", "rela-parent.prx", "testmod2.prx")}
+
+
+def rela_jump_variant(source, target):
+    """Move testmod_add's own JMP_SLOT to RELA, preserving native PLT ordinals."""
+    from dynlib_oracle import Image, nid
+    image = Image(source)
+    data = bytearray(image.d)
+    _, dl_offset, dl = next(p for p in phdrs(data) if p[2][0] == PT_SCE_DYNLIBDATA)
+    tags = dict(image.tags)
+    start, size = tags[DT_SCE_RELA], tags[0x61000031]
+    relas = data[dl[2] + start:dl[2] + start + size]
+    for off in range(dl[2] + tags[0x61000029],
+                     dl[2] + tags[0x61000029] + tags[0x6100002d], 24):
+        _, info, _ = struct.unpack_from("<QQq", data, off)
+        if image.syms[info >> 32][0].startswith(nid("testmod_add") + "#"):
+            assert info & 0xffffffff == 7
+            relas.extend(data[off:off + 24])
+            # NONE still needs an in-range target in our relocation validator.
+            struct.pack_into("<Q", data, off + 8, 0)
+            break
+    else:
+        raise AssertionError("own testmod_add JMP_SLOT missing")
+    struct.pack_into("<Q", data, dyn_entry(data, DT_SCE_RELA), len(data) - dl[2])
+    struct.pack_into("<Q", data, dyn_entry(data, 0x61000031), len(relas))
+    data.extend(relas)
+    struct.pack_into("<QQ", data, dl_offset + 32, len(data) - dl[2], len(data) - dl[2])
+    with open(target, "wb") as f:
+        f.write(data)
+
+
+def prepend_needed(path, names):
+    """Add unrelated lazy candidates before the valid DATA alias (own images only)."""
+    data = bytearray(open(path, "rb").read())
+    _, dl_offset, dl = next(p for p in phdrs(data) if p[2][0] == PT_SCE_DYNLIBDATA)
+    _, dyn_offset, dynamic = next(p for p in phdrs(data) if p[2][0] == PT_DYNAMIC)
+    strings = dl[2] + struct.unpack_from("<Q", data, dyn_entry(data, DT_SCE_STRTAB))[0]
+    strsz = struct.unpack_from("<Q", data, dyn_entry(data, 0x61000037))[0]
+    table = bytearray(data[strings:strings + strsz])
+    tags = bytearray()
+    for name in names:
+        tags.extend(struct.pack("<qQ", 1, len(table)))
+        table.extend(name.encode() + b"\0")
+    struct.pack_into("<Q", data, dyn_entry(data, DT_SCE_STRTAB), len(data) - dl[2])
+    struct.pack_into("<Q", data, dyn_entry(data, 0x61000037), len(table))
+    tags.extend(data[dynamic[2]:dynamic[2] + dynamic[5]])
+    data.extend(table)
+    struct.pack_into("<Q", data, dyn_offset + 8, len(data))
+    struct.pack_into("<QQ", data, dyn_offset + 32, len(tags), len(tags))
+    data.extend(tags)
+    struct.pack_into("<QQ", data, dl_offset + 32, len(data) - dl[2], len(data) - dl[2])
+    with open(path, "wb") as f:
+        f.write(data)
 
 
 def rewrite_needed(source, target, replacements, modules=None):

@@ -78,6 +78,7 @@ sce_aspace_copy(struct sce_aspace *old)
 	sa->next_handle = old->next_handle;
 	sa->startup_error = old->startup_error;
 	sa->startup_done = old->startup_done;
+	sa->resolver_stub = old->resolver_stub;
 	sa->next_tls_index = old->next_tls_index;
 	sa->static_tls_size = old->static_tls_size;
 	sa->static_tls_align = old->static_tls_align;

@@ -11,7 +11,7 @@
  * doc-22) and the facts in
  * docs/architecture/04-loader-dynlib.md; no Sony code.
  *
- * Not done (sized in docs/research/s04-*.md): unload and reference counts,
+ * Not done (sized in docs/research/s04-*.md): physical unload/quiescence,
  * DT_SCE_HASH lookups (linear scan here), dynamic TLS for later modules,
  * mapping file pages copy-on-write instead of copying, RELRO re-protection
  * after late binding, every relocation type a real module carries.
@@ -79,6 +79,12 @@ sce_dynlib_log_escape(char *dst, size_t size, const char *src, size_t limit)
 		}
 	}
 	dst[n] = '\0';
+}
+
+void
+sce_dynlib_escape(char *dst, size_t size, const char *src, size_t limit)
+{
+ sce_dynlib_log_escape(dst, size, src, limit);
 }
 
 static struct mtx sce_refused_mtx;
@@ -464,6 +470,11 @@ sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 		case DT_SCE_RELASZ: relasz = dyn[i].d_un.d_val; break;
 		case DT_SCE_JMPREL: jmprel = dyn[i].d_un.d_val; break;
 		case DT_SCE_PLTRELSZ: jmprelsz = dyn[i].d_un.d_val; break;
+		case DT_SCE_PLTGOT:
+			if (dyn[i].d_un.d_val > VM_MAXUSER_ADDRESS - obj->base)
+				return ("PLTGOT address overflow");
+			obj->pltgot = obj->base + dyn[i].d_un.d_val;
+			break;
 		case DT_INIT: have_init = true; init = dyn[i].d_un.d_ptr; break;
 		case DT_FINI: have_fini = true; fini = dyn[i].d_un.d_ptr; break;
 		case DT_SCE_SYMENT:
@@ -580,6 +591,51 @@ static bool
 sce_in_span(vm_offset_t lo, vm_offset_t hi, uint64_t vaddr, uint64_t len)
 {
 	return (vaddr >= lo && vaddr <= hi && len <= hi - vaddr);
+}
+
+/* Metadata-only identity check for DATA-provider aliases. Reuse the same
+ * bounded image view and dynamic parser as mapping; no guest VM reservation,
+ * module-list publication or initializer is performed by this preview. The
+ * caller retains the vnode lock/text reference through the eventual load. */
+int
+sce_dynlib_vnode_matches(struct thread *td, struct vnode *vp, const char *name)
+{
+ struct sce_image *image;
+ struct sce_obj *obj;
+ Elf64_Dyn *dyn = NULL;
+ const Elf64_Phdr *ph;
+ size_t ndyn = 0;
+ int i, error;
+ image = malloc(sizeof(*image), M_TEMP, M_WAITOK);
+ obj = malloc(sizeof(*obj), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+ error = sce_image_open(td, vp, image);
+ if (error != 0) goto out;
+ if (image->ehdr.e_type != ET_SCE_DYNAMIC) { error = ENOEXEC; goto out; }
+ for (i = 0; i < image->ehdr.e_phnum; i++) {
+  ph = &image->phdr[i];
+  if (ph->p_type == PT_DYNAMIC) {
+   if (dyn != NULL || ph->p_filesz > 64 * 1024) { error = ENOEXEC; goto out; }
+   ndyn = ph->p_filesz / sizeof(*dyn);
+   dyn = malloc(ph->p_filesz, M_SCE_DYNLIB, M_WAITOK);
+   error = sce_image_read(td, image, ph->p_offset, dyn, ph->p_filesz, UIO_SYSSPACE);
+  } else if (ph->p_type == PT_SCE_DYNLIBDATA) {
+   if (obj->dynlib != NULL || ph->p_filesz > SCE_DYNLIB_MAX_DYNDATA) { error = ENOEXEC; goto out; }
+   obj->dynlib_size = ph->p_filesz;
+   obj->dynlib = malloc(ph->p_filesz, M_SCE_DYNLIB, M_WAITOK);
+   error = sce_image_read(td, image, ph->p_offset, obj->dynlib, ph->p_filesz, UIO_SYSSPACE);
+  }
+  if (error != 0) goto out;
+ }
+ if (dyn == NULL || obj->dynlib == NULL || sce_parse_dynamic(obj, dyn, ndyn) != NULL)
+  error = ENOEXEC;
+ else
+  error = strcmp(obj->module.name, name) == 0 ? 0 : ENOENT;
+out:
+ free(dyn, M_SCE_DYNLIB);
+ free(obj->dynlib, M_SCE_DYNLIB);
+ free(obj, M_SCE_DYNLIB);
+ free(image, M_TEMP);
+ return (error);
 }
 
 /*
@@ -1036,8 +1092,8 @@ sce_find_export(struct sce_obj *obj, const char *nid, const char *lib)
  * looked up by NID in the import library its name names, in the loaded
  * object whose module the name's module id names.
  * Success with *defsym == NULL means a valid import with a loaded provider
- * but no export, or a provider recorded as skipped by this importer.
- * ENOENT means any other absence; ENOEXEC bad metadata.
+ * but no export, or a declared provider which has not arrived yet.
+ * ENOENT excludes failed startup providers; ENOEXEC means bad metadata.
  */
 static int
 sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
@@ -1108,12 +1164,70 @@ sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
 	}
 	if (provider_found)
 		return (0);
-	if (!provider_failed && needidx >= 0 && obj->needed_skipped[needidx]) {
+	if (!provider_failed && needidx >= 0) {
 		*defsym = NULL;
 		*skipped = needidx;
 		return (0);
 	}
 	return (ENOENT);
+}
+
+int
+sce_dynlib_import_name(struct sce_obj *obj, const char *encoded,
+    char nid[12], int *libid, int *modid)
+{
+ if (encoded < obj->strtab || encoded >= obj->strtab + obj->strsz ||
+     memchr(encoded, '\0', obj->strsz - (encoded - obj->strtab)) == NULL)
+  return (ENOEXEC);
+ return (sce_parse_symname(encoded, nid, libid, modid));
+}
+
+/* Shared with late binding; caller holds the address-space lock. */
+int
+sce_dynlib_binding(struct sce_proc *sp, struct sce_obj *obj, uint32_t index,
+    struct sce_obj **provider, vm_offset_t *value)
+{
+ const Elf64_Sym *sym = NULL;
+ int skipped, error;
+ *provider = NULL;
+ error = sce_resolve(sp, obj, index, provider, &sym, &skipped);
+ if (error != 0)
+  return (error);
+ if (sym == NULL)
+  return (ENOENT);
+ *value = (*provider)->base + sym->st_value;
+ return (0);
+}
+
+/* Find the first non-callable import requiring a provider. No metadata
+ * order association: return the validated needed-module identity. The
+ * syscall layer maps it and repeats until every DATA/TLS provider exists. */
+int
+sce_dynlib_data_need(struct sce_proc *sp, struct sce_obj *obj, const char **name)
+{
+ const Elf64_Rela *r;
+ const Elf64_Sym *sym;
+ struct sce_obj *provider;
+ size_t i;
+ int error, skipped;
+ uint32_t type, index;
+ for (i = 0; i < obj->nrela + obj->njmprel; i++) {
+  r = i < obj->nrela ? &obj->rela[i] : &obj->jmprel[i - obj->nrela];
+  type = ELF64_R_TYPE(r->r_info);
+  index = ELF64_R_SYM(r->r_info);
+  if (index == 0 || type == R_X86_64_JMP_SLOT ||
+      type == R_X86_64_RELATIVE || type == R_X86_64_NONE)
+   continue;
+  sym = NULL;
+  error = sce_resolve(sp, obj, index, &provider, &sym, &skipped);
+  if (error != 0)
+   return (error);
+  if (sym == NULL && skipped >= 0) {
+   *name = obj->needed[skipped].name;
+   return (0);
+  }
+ }
+ return (ENOENT);
 }
 
 int
@@ -1169,7 +1283,7 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 	uint32_t symidx = ELF64_R_SYM(r->r_info);
 	vm_offset_t where = obj->base + r->r_offset;
 	uint64_t val;
-	int error, i, skipped;
+	int error, skipped;
 
 	/*
 	 * The 8 bytes written lie in one writable segment or RELRO of this
@@ -1183,6 +1297,10 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 		    (uintmax_t)r->r_offset);
 		return (ENOEXEC);
 	}
+	if (type == R_X86_64_JMP_SLOT && (where & 7) != 0)
+		return (ENOEXEC);
+	if (type == R_X86_64_JMP_SLOT && pltidx != SIZE_MAX)
+		sce_dynlib_plt_record(td, obj, r, pltidx);
 	if (symidx != 0 && type != R_X86_64_RELATIVE) {
 		error = sce_resolve(sp, obj, symidx, &dobj, &dsym, &skipped);
 		if (error != 0) {
@@ -1213,20 +1331,18 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 				    "relocation type %u", module, symbol, type);
 				return (ENOENT);
 			}
-			/* No JMPREL index exists for a JMP_SLOT placed in RELA. */
-			if (pltidx == SIZE_MAX)
+			/* All callable slots have a bounded private PLT ordinal. */
+			if (pltidx == SIZE_MAX || (where & 7) != 0)
 				return (ENOEXEC);
-			error = sce_write64(td, where,
-			    SCE_UNRESOLVED_JUMP_BASE | (uint64_t)pltidx);
-			if (error == 0 && skipped >= 0 && !obj->provider_logged[skipped]) {
-				sce_dynlib_unresolved_provider(td, obj->module.name,
-				    obj->needed[skipped].name);
-				for (i = 0; i < obj->nneeded; i++)
-					if (strcmp(obj->needed[i].name,
-					    obj->needed[skipped].name) == 0)
-						obj->provider_logged[i] = true;
+			/* Every supported unresolved function retains PLT0 context. */
+			if (obj->plt_cont[pltidx] != 0 || obj->plt_compact[pltidx]) {
+				error = sce_dynlib_plt_setup(td, sp, obj);
+				if (error != 0)
+					return (error);
+				return (sce_write64(td, where, obj->plt_cont[pltidx]));
 			}
-			return (error);
+			/* Nonstandard PLT cannot safely identify an import on call. */
+			return (ENOEXEC);
 		}
 	}
 	switch (type) {
@@ -1265,18 +1381,45 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 	return (sce_write64(td, where, val));
 }
 
-/* All relocations of `obj`; missing strong PLT exports get JMPREL sentinels.
- * Missing providers, DATA and weak imports remain errors. */
+/* Relocate once; missing strong function imports retain PLT continuations.
+ * DATA providers have been discovered before this pass; missing exports and
+ * unresolved weak imports remain errors. */
 int
 sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 {
-	size_t i;
+	size_t i, extra;
 	int error;
 
 	if (obj->relocated)
 		return (0);
+	/* RELA JMP_SLOTs need the same unload/arrival lifecycle as JMPREL.
+	 * Their original word need not describe a native PLT; use owned thunks
+	 * with private ordinals instead of trusting a native push immediate. */
+	obj->nplt_rela = 0;
 	for (i = 0; i < obj->nrela; i++) {
-		if ((error = sce_apply(td, sp, obj, &obj->rela[i], SIZE_MAX)) != 0)
+		if (ELF64_R_TYPE(obj->rela[i].r_info) != R_X86_64_JMP_SLOT)
+			continue;
+		if (obj->njmprel + obj->nplt_rela == SCE_DYNLIB_MAX_JMPREL ||
+		    !sce_reloc_target_ok(obj, obj->rela[i].r_offset) ||
+		    ((obj->base + obj->rela[i].r_offset) & 7) != 0)
+			return (ENOEXEC);
+		obj->plt_compact[obj->njmprel + obj->nplt_rela] = true;
+		obj->plt_rela[obj->nplt_rela++] = i;
+	}
+	/* Record all layouts before any resolver setup creates compact thunks. */
+	for (i = 0; i < obj->njmprel; i++) {
+		if (ELF64_R_TYPE(obj->jmprel[i].r_info) != R_X86_64_JMP_SLOT)
+			continue;
+		if (!sce_reloc_target_ok(obj, obj->jmprel[i].r_offset) ||
+		    ((obj->base + obj->jmprel[i].r_offset) & 7) != 0)
+			return (ENOEXEC);
+		sce_dynlib_plt_record(td, obj, &obj->jmprel[i], i);
+	}
+	extra = obj->njmprel;
+	for (i = 0; i < obj->nrela; i++) {
+		if ((error = sce_apply(td, sp, obj, &obj->rela[i],
+		    ELF64_R_TYPE(obj->rela[i].r_info) == R_X86_64_JMP_SLOT ?
+		    extra++ : SIZE_MAX)) != 0)
 			return (error);
 		if ((i & 1023) == 1023)
 			maybe_yield();
@@ -1288,8 +1431,8 @@ sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 			maybe_yield();
 	}
 	/*
-	 * ASSUMED (unverified on console): sentinels finish relocation too.
-	 * Repeated 599 or a later 594 provider load will not rebind them.
+	 * Base relocations complete; unresolved PLT sites remain eligible for
+	 * late binding by sce_dynlib_bind_pending (retail Random, N41).
 	 */
 	obj->relocated = true;
 	return (0);
@@ -1318,6 +1461,8 @@ sce_dynlib_unload_after(struct thread *td, struct sce_proc *sp,
 	while ((obj = TAILQ_LAST(&sp->aspace->objs, sce_obj_list)) != NULL &&
 	    obj != last) {
 		TAILQ_REMOVE(&sp->aspace->objs, obj, link);
+		if (obj->plt_thunks != 0)
+			(void)vm_map_remove(map, obj->plt_thunks, obj->plt_thunks_end);
 		(void)vm_map_remove(map, obj->map_start, obj->map_end);
 		free(obj->dynlib, M_SCE_DYNLIB);
 		free(obj, M_SCE_DYNLIB);

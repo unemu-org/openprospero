@@ -49,10 +49,10 @@ int main(long *ap)
 	wrapper_h = h;
 	out("unresolved: wrapper PLT bindings match real exports\n");
 	r = sc6(599, 0, 0, 0, 0, 0, 0, &f);
-	if (f || r != 0 || unresolved_value(0) != M2_EXPECTED_FIRST ||
-	    unresolved_value(1) != M2_EXPECTED_SECOND)
+	if (f || r != 0 || unresolved_value(0) != unresolved_value(2) ||
+	    unresolved_value(1) != unresolved_value(3))
 		return (1);
-	out("unresolved: 599 success, both JMPREL sentinels exact\n");
+	out("unresolved: 599 success, both JMPREL slots at PLT continuation\n");
 	/* 594 uses the same relocation policy and rolls back real failures. */
 	for (i = 0; i < 3; i++) {
 		h = -1;
@@ -73,14 +73,18 @@ int main(long *ap)
 		if (f || r != 0 || addr == 0 || addr >= 0x800000000000UL)
 			return (7);
 	}
-	if (unresolved_value(0) != M2_EXPECTED_FIRST ||
-	    unresolved_value(1) != M2_EXPECTED_SECOND)
-		return (8);
+	if (unresolved_value(0) == unresolved_value(2) ||
+            unresolved_value(1) == unresolved_value(3))
+                return (8);
+        r = sc6(595, h, 0, 0, 0, 0, 0, &f);
+        if (f || r != 0 || unresolved_value(0) != unresolved_value(2) ||
+            unresolved_value(1) != unresolved_value(3))
+                return (10);
 	r = sc6(599, 0, 0, 0, 0, 0, 0, &f);
-	if (f || r != 0 || unresolved_value(0) != M2_EXPECTED_FIRST ||
-	    unresolved_value(1) != M2_EXPECTED_SECOND)
+	if (f || r != 0 || unresolved_value(0) != unresolved_value(2) ||
+	    unresolved_value(1) != unresolved_value(3))
 		return (9);
-	out("unresolved: later 594 provider and repeated 599 preserve sentinels\n");
+	out("unresolved: later 594 binds old imports; unload restores resolver\n");
 	if (mode[0] == 'o')
 		return (0);
 	if (mode[0] != 'c' || mode[1] != 'a' || mode[2] != 'l' ||

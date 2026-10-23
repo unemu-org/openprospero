@@ -1,0 +1,236 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Deferred PLT binding. Owner policy N46; retail arrival transition N41.
+ * Never rerun completed RELATIVE, DATA or TLS relocations. Only exact
+ * unresolved slots are rebound, and all targets are pinned before publishing
+ * any pointer into new objects. No failure is possible after publication.
+ */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/elf64.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/sx.h>
+#include <sys/syslog.h>
+#include <sys/signalvar.h>
+#include <machine/atomic.h>
+#include <machine/frame.h>
+#include <machine/trap.h>
+#include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/pmap.h>
+#include <vm/vm_map.h>
+#include <vm/vm_page.h>
+#include <vm/vm_extern.h>
+#include <compat/sce/sce_dynlib.h>
+
+MALLOC_DECLARE(M_SCE_DYNLIB);
+
+struct sce_bind_write {
+ vm_offset_t at;
+ uint64_t before, after;
+ vm_page_t page;
+};
+
+/* Indices, rather than pointers, survive the metadata copy at fork. */
+static const Elf64_Rela *
+sce_dynlib_plt_reloc(struct sce_obj *obj, size_t index)
+{
+ if (index < obj->njmprel)
+  return (&obj->jmprel[index]);
+ index -= obj->njmprel;
+ if (index >= obj->nplt_rela || obj->plt_rela[index] >= obj->nrela)
+  return (NULL);
+ return (&obj->rela[obj->plt_rela[index]]);
+}
+
+static bool
+sce_bind_target(struct sce_obj *obj, uint64_t off)
+{
+ vm_offset_t at;
+ int i;
+ if (off > VM_MAXUSER_ADDRESS || obj->base > VM_MAXUSER_ADDRESS - off)
+  return (false);
+ at = obj->base + off;
+ if ((at & 7) != 0)
+  return (false);
+ for (i = 0; i < obj->nwsegs; i++)
+  if (at >= obj->wsegs[i].start && at <= obj->wsegs[i].end &&
+      obj->wsegs[i].end - at >= 8)
+   return (true);
+ return (false);
+}
+
+int
+sce_dynlib_bind_pending(struct thread *td, struct sce_proc *sp,
+    struct sce_obj *unload)
+{
+ struct sce_bind_write *writes;
+ struct sce_obj *obj, *provider;
+ const Elf64_Rela *r;
+ vm_offset_t value, alias;
+ uint64_t before, after;
+ size_t i, n, capacity;
+ int error;
+
+ sx_assert(&sp->aspace->lock, SA_XLOCKED);
+ capacity = 0;
+ TAILQ_FOREACH(obj, &sp->aspace->objs, link) {
+  if (obj->unloaded || !obj->relocated || obj == unload)
+   continue;
+  /* A data/TLS reference cannot be replaced with a callable resolver.
+   * Refuse last unload while any live importer retains one. */
+  if (unload != NULL)
+   for (i = 0; i < obj->nrela + obj->njmprel; i++) {
+    r = i < obj->nrela ? &obj->rela[i] : &obj->jmprel[i - obj->nrela];
+    if (ELF64_R_TYPE(r->r_info) == R_X86_64_JMP_SLOT ||
+        ELF64_R_SYM(r->r_info) == 0 ||
+        ELF64_R_TYPE(r->r_info) == R_X86_64_RELATIVE ||
+        ELF64_R_TYPE(r->r_info) == R_X86_64_NONE)
+     continue;
+    error = sce_dynlib_binding(sp, obj, ELF64_R_SYM(r->r_info),
+        &provider, &value);
+    if (error == 0 && provider == unload)
+     return (EBUSY);
+   }
+  capacity += obj->njmprel + obj->nplt_rela;
+ }
+ if (capacity == 0)
+  return (0);
+ writes = mallocarray(capacity, sizeof(*writes), M_SCE_DYNLIB,
+     M_WAITOK | M_ZERO);
+ n = 0;
+ error = 0;
+ TAILQ_FOREACH(obj, &sp->aspace->objs, link) {
+  if (obj->unloaded || !obj->relocated || obj == unload)
+   continue;
+  for (i = 0; i < obj->njmprel + obj->nplt_rela; i++) {
+   r = sce_dynlib_plt_reloc(obj, i);
+   if (r == NULL) { error = ENOEXEC; goto out; }
+   if (ELF64_R_TYPE(r->r_info) != R_X86_64_JMP_SLOT)
+    continue;
+   if (!sce_bind_target(obj, r->r_offset)) {
+    error = ENOEXEC;
+    goto out;
+   }
+   writes[n].at = obj->base + r->r_offset;
+   if (copyin((void *)writes[n].at, &before, sizeof(before)) != 0) {
+    error = EFAULT;
+    goto out;
+   }
+   /* Only pending slots need symbol lookup on provider arrival. Besides
+    * preserving caller changes, this avoids rescanning large export tables
+    * for thousands of imports which are already bound. */
+   if (unload == NULL &&
+       (obj->plt_cont[i] == 0 || before != obj->plt_cont[i]))
+    continue;
+   error = sce_dynlib_binding(sp, obj, ELF64_R_SYM(r->r_info),
+       &provider, &value);
+   if (error == ENOENT) { error = 0; continue; }
+   if (error != 0)
+    goto out;
+   if (unload != NULL && provider != unload)
+    continue;
+   if (unload != NULL) {
+    if (before != value) continue;
+    error = sce_dynlib_plt_setup(td, sp, obj);
+    if (error != 0) goto out;
+    if (obj->plt_cont[i] == 0) { error = ENOEXEC; goto out; }
+    after = obj->plt_cont[i];
+   } else {
+    after = value;
+   }
+   writes[n].before = before;
+   writes[n].after = after;
+   /* Same private-copy/dirty semantics as FreeBSD proc_writemem, but
+    * retain every page and use a single aligned atomic 64-bit store. */
+   error = vm_fault(&td->td_proc->p_vmspace->vm_map,
+       trunc_page(writes[n].at), VM_PROT_COPY | VM_PROT_READ,
+       VM_FAULT_DIRTY, &writes[n].page);
+   if (error != KERN_SUCCESS) {
+    error = error == KERN_RESOURCE_SHORTAGE ? ENOMEM : EFAULT;
+    goto out;
+   }
+   n++;
+  }
+ }
+ for (i = 0; i < n; i++) {
+  alias = pmap_quick_enter_page(writes[i].page);
+  (void)atomic_cmpset_rel_64((volatile uint64_t *)(alias +
+      (writes[i].at & PAGE_MASK)), writes[i].before, writes[i].after);
+  pmap_quick_remove_page(alias);
+ }
+out:
+ for (i = 0; i < n; i++)
+  vm_page_unwire(writes[i].page, PQ_ACTIVE);
+ free(writes, M_SCE_DYNLIB);
+ return (error);
+}
+
+/* Private diagnostic reached only through our RX PLT0 stub. This uses
+ * stock trapsignal(), matching Orbis's inherited #GP SIGBUS/BUS_OBJERR
+ * convention; Sony's exact PRX exception record is not measured. */
+int
+sce_dynlib_lazy_miss(struct thread *td, uint64_t handle, uint64_t index)
+{
+ struct sce_proc *sp = sce_proc_get(td->td_proc);
+ struct sce_obj *obj;
+ const Elf64_Rela *r;
+ const char *encoded, *module = NULL, *library = NULL;
+ char nid[12], nid_log[45], mod[256], lib[256], comm[4 * MAXCOMLEN + 1];
+ ksiginfo_t ksi;
+ size_t k;
+ int libid, modid, j, error = EINVAL;
+
+ sx_xlock(&sp->aspace->lock);
+ if (sp->aspace->resolver_stub == 0 ||
+     td->td_frame->tf_rip != sp->aspace->resolver_stub + 21 ||
+     handle > INT_MAX || index >= SCE_DYNLIB_MAX_JMPREL)
+  goto out;
+ obj = sce_dynlib_find_handle(sp, (int)handle);
+ if (obj == NULL || !obj->relocated || !obj->plt_ready ||
+     index >= obj->njmprel + obj->nplt_rela || obj->plt_cont[index] == 0)
+  goto out;
+ r = sce_dynlib_plt_reloc(obj, index);
+ if (r == NULL)
+  goto out;
+ k = ELF64_R_SYM(r->r_info);
+ if (ELF64_R_TYPE(r->r_info) != R_X86_64_JMP_SLOT || k >= obj->nsyms ||
+     obj->symtab[k].st_name >= obj->strsz)
+  goto out;
+ encoded = obj->strtab + obj->symtab[k].st_name;
+ if (sce_dynlib_import_name(obj, encoded, nid, &libid, &modid) != 0)
+  goto out;
+ module = modid == obj->module.id ? obj->module.name : NULL;
+ for (j = 0; j < obj->nneeded; j++)
+  if (obj->needed[j].id == modid) module = obj->needed[j].name;
+ for (j = 0; j < obj->nimports; j++)
+  if (obj->imports[j].id == libid) library = obj->imports[j].name;
+ if (library == NULL && modid == obj->module.id)
+  for (j = 0; j < obj->nexports; j++)
+   if (obj->exports[j].id == libid) library = obj->exports[j].name;
+ if (module == NULL || library == NULL)
+  goto out;
+ if ((obj->lazy_miss_logged[index / 64] & (UINT64_C(1) << (index % 64))) == 0) {
+  sce_dynlib_escape(nid_log, sizeof(nid_log), nid, 11);
+  sce_dynlib_escape(mod, sizeof(mod), module, SCE_DYNLIB_NAME_MAX);
+  sce_dynlib_escape(lib, sizeof(lib), library, SCE_DYNLIB_NAME_MAX);
+  sce_dynlib_escape(comm, sizeof(comm), td->td_proc->p_comm, MAXCOMLEN);
+  obj->lazy_miss_logged[index / 64] |= UINT64_C(1) << (index % 64);
+  log(LOG_WARNING, "dynlib lazy-miss %s %s %s pid %d comm %s\n",
+      mod, lib, nid_log, td->td_proc->p_pid, comm);
+ }
+ error = 0;
+out:
+ sx_xunlock(&sp->aspace->lock);
+ if (error != 0)
+  return (error);
+ ksiginfo_init_trap(&ksi);
+ ksi.ksi_signo = SIGBUS;
+ ksi.ksi_code = BUS_OBJERR;
+ ksi.ksi_trapno = T_PROTFLT;
+ ksi.ksi_addr = (void *)(sp->aspace->resolver_stub + 19);
+ trapsignal(td, &ksi);
+ return (0);
+}

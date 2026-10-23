@@ -1,0 +1,16 @@
+/* SPDX-License-Identifier: BSD-2-Clause
+ * ONE eager-library policy, op-mol.42, owner decision 2026-10-23.
+ * MEASURED: TMPS10058, empty original Sysmodule preload, main-entry 592:
+ * only the executable and these three libraries. See startup note N48 and
+ * t2/preload-param:docs/research/t2-preload-param.md (owner retail result).
+ * The executable is the inherent exec root, not an optional library row.
+ * ROOT retains exec's selected runtime variant; BOOT is initial-599 policy.
+ * App libc.prx and libSceFios2.prx arrive solely via original preload/594.
+ * EXEC_NEEDED promotions apply only when the executable declares that
+ * provider in DT_NEEDED, the observed scope written in each row.
+ * Additions need one row and evidence; never infer eager from DT_NEEDED.
+ */
+SCE_EAGER(ROOT, "libkernel", "", "MEASURED: TMPS10058 empty-preload census; existing runtime variant selection")
+SCE_EAGER(BOOT, "libSceLibcInternal", "/system/common/lib/libSceLibcInternal.sprx", "MEASURED: TMPS10058 empty-preload census; READ: runtime DATA imports")
+SCE_EAGER(BOOT, "libSceSysmodule", "/system/common/lib/libSceSysmodule.sprx", "MEASURED: TMPS10058 empty-preload census; READ: original runtime bootstrap")
+SCE_EAGER(EXEC_NEEDED, "libSceHmd", "/system/common/lib/libSceHmd.sprx", "scope: executable DT_NEEDED; promoted: lazy-miss SysCore S24 p0-hmd-proof (preload ran, system 612 flag 0x20 filters ordinary walk; Hmd absent both 38-entry tables)")

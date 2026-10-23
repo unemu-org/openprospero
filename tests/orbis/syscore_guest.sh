@@ -28,6 +28,9 @@ fi
 PROG=/system/sys/SceSysCore.elf
 WAIT=60
 WORKAROUNDS=
+PRE=
+PRE_FILES=
+NP_SNAPSHOT=0
 . /mnt/s24.conf
 J=/jails/sony
 R=/tmp/s24          # host-side results
@@ -35,6 +38,7 @@ W=/tmp/s24w         # the process's cwd and core directory (same path in the jai
 rm -rf $R $W; mkdir -p $R $W
 
 uname -v
+sha256 /boot/kernel/orbis.ko
 echo "prog=$PROG wait=$WAIT workarounds=$WORKAROUNDS"
 # op-mol.34: record the actual network namespace before Sony startup. S24
 # must use the rebuilt image; inherited host networking cannot exercise r39's fix.
@@ -77,6 +81,37 @@ cat > $R/trace.d <<'EOF'
 #pragma D option dynvarsize=32m
 #pragma D option strsize=256
 BEGIN { t0 = timestamp; printf("S24-DT-READY\n"); }
+syscall:orbis:dynlib_process_needed_and_relocate:entry /execname == "SceShellCore"/ {
+	printf("%6d %d %s startup-599\n", (timestamp-t0)/1000000, pid, execname);
+}
+syscall:orbis:dynlib_get_list:entry /execname == "SceShellCore"/ {
+	printf("%6d %d %s list-592\n", (timestamp-t0)/1000000, pid, execname);
+	ustack(8);
+}
+syscall:orbis:orbis_mname:entry /execname == "SceShellCore" && arg2 != 0/ {
+	printf("%6d %d %s heap-name %s\n", (timestamp-t0)/1000000, pid, execname, copyinstr(arg2));
+	ustack(10);
+}
+/* Startup provenance for eager promotion: callback resolution, original
+ * preload/profile queries and explicit provider arrival, without executing
+ * imported Sony functions on the observer's behalf. */
+syscall:orbis:dynlib_dlsym:entry
+/execname == "SceSysCore.elf" || execname == "SceShellCore"/ {
+ printf("%6d %d %s lookup %s\n", (timestamp-t0)/1000000, pid, execname, copyinstr(arg1));
+ ustack(6);
+}
+syscall:orbis:dynlib_load_prx:entry
+/execname == "SceSysCore.elf" || execname == "SceShellCore"/ {
+ printf("%6d %d %s load-source %s\n", (timestamp-t0)/1000000, pid, execname, copyinstr(arg0));
+ ustack(8);
+}
+syscall:orbis:orbis_get_proc_type_info:return
+/execname == "SceSysCore.elf" || execname == "SceShellCore"/ { ustack(8); }
+syscall:orbis:orbis_mdbg_service:entry
+/arg0 == 0x4f504c54/ {
+ printf("%6d %d %s lazy-call-source\n", (timestamp-t0)/1000000, pid, execname);
+ ustack(12);
+}
 syscall:orbis::entry {
 	self->a0 = arg0; self->a1 = arg1; self->a2 = arg2; self->a3 = arg3; self->a4 = arg4;
 	self->a5 = arg5;
@@ -261,6 +296,19 @@ cat $R/dt.err
 
 dmesg -c > /dev/null
 cd $W
+for pre_file in $PRE_FILES; do
+	cp -f "${pre_file%:*}" "${pre_file##*:}" || exit 1
+	chmod 755 "${pre_file##*:}"
+done
+# Original firmware prelaunch, explicit in the run config and trace. No
+# synthetic endpoint or Sony state mutation; all jail processes are cleaned.
+pre_n=0
+for pre in $PRE; do
+	pre_n=$((pre_n+1)); pre_path=${pre%:*}; pre_lead=${pre##*:}
+	jexec -d $W sony "$pre_path" > "$R/pre-$pre_n.txt" 2>&1 < /dev/null &
+	echo "prelaunch=$pre_path pid=$! lead=$pre_lead"
+	sleep "$pre_lead"
+done
 # jexec execs the command: $! is the Sony process.
 jexec -d $W sony $PROG > $R/out.txt 2>&1 < /dev/null & P=$!
 echo "started pid $P at $(date +%T)"
@@ -279,9 +327,44 @@ snap() {
 		procstat -kk $p 2>&1 | head -60
 	done
 }
+np_snapshot() {
+if [ "$NP_SNAPSHOT" = 1 ]; then
+	# READ offsets for the pinned 11.00 userspace image (allocator N1/N4).
+	# Refuse another image; memory-read failure is unavailable, never zero.
+	if [ "$(sha256 -q /system/common/lib/libSceNpCommon.sprx)" = e287986bcbd019553f913215d8ffb1f5bc05b2113e5c6326ac688745a4b509f3 ]; then
+		sysctl -n kern.sce.dynlib_maps > "$R/maps.txt"
+		ps -ax -o jid= -o pid= -o comm= | awk -v j=$JID '$1==j && $3 ~ /ShellCore/ {print $2}' > "$R/shell-pids"
+		while read shellpid; do
+			# The diagnostic map reader intentionally skips an aspace whose
+			# loader lock is busy. Retry briefly instead of calling that absence.
+			nptry=0; npbase=
+			while [ "$nptry" -lt 20 ]; do
+				sysctl -n kern.sce.dynlib_maps > "$R/maps.txt"
+				npbase=$(awk -v p="$shellpid" '$1==p && $7=="/system/common/lib/libSceNpCommon.sprx" {print $3}' "$R/maps.txt")
+				[ -n "$npbase" ] && break
+				nptry=$((nptry+1)); sleep 0.1
+			done
+			case "$npbase" in
+			''|*[!0-9a-fA-Fx]*) echo "np-snapshot pid=$shellpid unavailable-provider-absent-or-ambiguous" ;;
+			0x[0-9a-fA-F]*)
+				npword=$((npbase+0x480ac)); npptrs=$((npbase+0x480c0))
+				echo "np-snapshot pid=$shellpid base=$npbase"
+				timeout -k 2 20 lldb --batch -p "$shellpid" \
+				    -o "memory read -f x -s 4 -c 1 $npword" \
+				    -o "memory read -f x -s 8 -c 2 $npptrs" -o detach
+				echo "np-snapshot-rc=$?" ;;
+			*) echo "np-snapshot pid=$shellpid unavailable-provider-absent" ;;
+			esac
+		done < "$R/shell-pids"
+	else echo 'np-snapshot unavailable-image-mismatch'; fi
+fi
+}
 t=0
 while [ $t -lt $WAIT ]; do
 	case $t in 3|10|30) snap $t ;; esac
+	if [ "$NP_SNAPSHOT" = 1 ] && [ "$t" -eq 12 ]; then
+		echo "np-snapshot-phase=early"; np_snapshot
+	fi
 	if ! kill -0 $P 2>/dev/null && [ -z "$(jpids)" ]; then
 		echo "jail empty after ${t}s"; break
 	fi
@@ -293,6 +376,8 @@ echo "waited=$t prog-alive=$alive"
 echo "=== final ==="
 snap final
 sysctl -n kern.sce.dynlib_maps
+echo "np-snapshot-phase=final"
+np_snapshot
 for p in $(jpids); do
 	echo "--- procstat -f/-v/-t $p"
 	# Bounded: a kernel bug in a descriptor or thread walk must not wedge the run.
@@ -316,6 +401,9 @@ echo "left=$(jpids | wc -l | tr -d ' ')"
 kill $D; wait $D
 echo "=== stdout ==="
 cat $R/out.txt
+for pre_out in "$R"/pre-*.txt; do
+	[ ! -f "$pre_out" ] || { echo "--- $pre_out"; cat "$pre_out"; }
+done
 echo "=== terminal ==="
 cat /var/log/orbis-sony-console.log
 echo "=== deci ==="
@@ -330,6 +418,22 @@ for c in $W/*.core; do
 	echo "--- core $c"
 	procstat -v $c 2>&1 | head -200
 	lldb --batch -c $c -o 'register read' -o 'thread list' -o 'bt' 2>&1 | head -80
+	# The load trace survives process exit. Read the same allocator scalars
+	# from its core if the live diagnostic missed the process/lock window.
+	case "$c" in */SceShellCore.elf.*.core) shellcore=1 ;; *) shellcore=0 ;; esac
+	if [ "$NP_SNAPSHOT" = 1 ] && [ "$shellcore" = 1 ] &&
+	    [ "$(sha256 -q /system/common/lib/libSceNpCommon.sprx)" = e287986bcbd019553f913215d8ffb1f5bc05b2113e5c6326ac688745a4b509f3 ]; then
+		npbase=$(awk '/SceShellCore.elf map handle .*\/system\/common\/lib\/libSceNpCommon.sprx base / { for (i=1;i<NF;i++) if ($i=="base") print $(i+1) }' "$R/dt.txt" | sort -u)
+		case "$npbase" in
+		''|*[!0-9a-fA-Fx]*) echo 'np-snapshot-phase=core unavailable-provider-absent-or-ambiguous' ;;
+		0x[0-9a-fA-F]*)
+			echo "np-snapshot-phase=core base=$npbase"
+			timeout -k 2 20 lldb --batch -c "$c" \
+			    -o "memory read -f x -s 4 -c 1 $((npbase+0x480ac))" \
+			    -o "memory read -f x -s 8 -c 2 $((npbase+0x480c0))"
+			echo "np-core-snapshot-rc=$?" ;;
+		esac
+	fi
 done
 echo "=== files ==="
 for d in /user /system_data /data /system_tmp; do

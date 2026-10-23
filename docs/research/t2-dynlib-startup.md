@@ -2,7 +2,14 @@
 
 2026-10-23; op-mol.42; follow-up to [N13](t2-np-alloc.md).
 Supervisor authorized investigation and an evidenced generic fix.
-**Disposition: measured title discovery difference; no generic kernel fix.**
+**Current disposition (N46–N50): owner-selected eager/lazy loader implemented;
+measured title controls match retail; S24 reaches ShellCore startup.**
+The earlier STOPs below are historical and superseded by the owner's explicit
+policy decision in N46 and subsequent evidence-scoped promotion in N49.
+The original retail kernel's exhaustive selector remains unestablished;
+our explicit policy is not a claim to have reconstructed it.
+
+**Historical disposition before the owner decision:**
 The userspace consumer rule is established. Two own-observer title runs on
 retail and the same binaries in the VM establish the app-local dependency
 discovery difference in N26. The exact retail system/SDK eligibility predicate
@@ -13,13 +20,22 @@ VM control are compared in N29–N32: the retail title retains NP heap storage
 and excludes preloaded NP from 659, while the VM destroys the heap and lists
 NP in both APIs. Startup consumes 592, so these are distinct findings. The
 generic 659 selector and genuine ShellCore startup remain open; no kernel
-or ABI contract semantic change is made.
+or ABI contract semantic change had been made at that point.
 
 The [preload follow-up](#n33--read-599-precedes-the-cache-dependency-init-and-sysmodule-preload)
 establishes that Sysmodule preload follows the initial dependency loop and
 explains the retail census order. A new original-firmware VM trace confirms
 our 599 maps NP before that loop. The retail initial-mapping selector and
 deferred-binding behavior remain missing; N37 records the resulting STOP.
+The owner-authorized main-entry system-import probe in N38–N40 prepares
+the next retail discriminator. Its same-binary VM calibration completes;
+retail inclusion and late-provider binding remain pending, with no loader fix.
+**Update N41–N45:** the owner supplied the successful TMPS10056 retail
+transition. An absent system provider's existing uncalled slot binds by
+return from the public Sysmodule load. Unconditional DT_NEEDED inclusion
+and universally permanent unresolved slots are refuted; a complete exec-set
+predicate is still unavailable. The owner's conditional STOP is taken
+before kernel implementation, with explicit options below.
 
 ## N14 — READ: documented model and its limits
 
@@ -1058,3 +1074,732 @@ scripts. Private analysis/validation artifacts are under
 limitations are recorded in N36. Only these research notes changed;
 uncommitted, no Beads, console contact, retail-kernel inspection, private-log
 search, architecture/ADR edit or speculative contract change.
+
+## N38 — Own title TMPS10056: outside-table dependency and uncalled slots
+
+2026-10-23; owner decision: measure the inclusion/binding boundary with an
+own title on retail. The [new sibling fixture and full runbook](../../tests/experiments/dynlib599/README.md)
+reuse np-startup's kit/CRT/logger/formatter and focused snapshot transport.
+No observer PRX, app-local probe provider, early initializer, Sony patch,
+dependency reordering, production loader or ABI contract change is involved.
+The only packaged PRXs are the usual SDK libc and Fios2. TMPS10055 and the
+ordinary gate title retain their existing selection and behavior.
+
+**READ, userspace only:** independently decoded both complete 38-index
+Sysmodule tables (+0x89c0/+0x8a60), their two terminal zeros and every name
+through +0x107d0's 64-byte rows. SHA-256 matches N34. These are SDK-order
+variants, filtered for the process, rather than separate title/system lists.
+Random is absent from both; Rtc is position 11 in both. Sysmodule row 130
+and the SDK public enum give Random ID **0x00ba**. The selected exports
+exist in the original userspace providers, and the verifier checks their
+encoded library/module import identities in our final OELF.
+
+| Role | Ordinary DT_NEEDED | Strong uncalled import |
+|---|---|---|
+| Non-table discriminator | libSceRandom.prx | sceRandomGetRandomNumber |
+| Preload-table control | libSceRtc.prx | sceRtcGetTickResolution |
+| Minimal-set control | libkernel.prx | sceKernelGetCompiledSdkVersion |
+
+Random's only declared dependencies are libkernel and LibcInternal. A
+recursive DT_NEEDED census of the available system copies of both preload
+tables' candidates plus Sysmodule found no incoming Random edge. The union
+of visited names has 43 entries; five debug/profiler candidates are absent
+from this dump (Mat, Dbg, DbgAssist, RazorCpu_debug, Perf). This reduces a
+static transitive-dependency confound; it cannot exclude dynamic loads or
+establish the runtime's exact filtered set.
+
+**Own implementation:** each probe symbol is referenced only by
+`lea name@PLT`. This forces a real strong JUMP_SLOT without the data import
+that an initialized C function-pointer array could introduce. The verifier
+requires exactly four system DT_NEEDED names (including Sysmodule), correct
+encoded providers, exactly one JUMP_SLOT and no other relocation per probe
+symbol, and a matching own PLT/GOT/index in readable LOAD/RELRO ranges.
+Disassembly of our linked binary confirms no call/jump to any tested import.
+
+The first main action captures self 592/608 flags 1/2, 649 indices 1/8 and
+our own slots into our BSS. It logs that saved snapshot, captures a fresh
+immediate baseline, conditionally makes one public
+`sceSysmoduleLoadModule(ORBIS_SYSMODULE_RANDOM)` request only if Random is
+definitely absent at both boundaries, then captures immediately afterward.
+There is no logging between the baseline, conditional call and final
+capture. The argument-free public API needs no guessed internal permission,
+WithArg payload or fallback; a rejection is a valid outcome. Random, Rtc
+and the selected libkernel import are never invoked. No service operation,
+retry, unload, Sony-state write or query-derived call is made. Original
+startup/loading still performs its normal constructors; the own logger
+writes its normal file and the title idles until closed.
+
+The slot read is bounded by hidden own-linker symbols for `.got.plt` and
+the verifier's mapped-range checks. This handles RELRO, which our current
+608 segment list omits. PLT reads require the own executable's readable
+608 range. Only our code/slot bytes and self metadata are read at runtime;
+no Sony code or state bytes are dereferenced. The optional 591 export-address
+query occurs after sampling the corresponding slot and is never invoked.
+
+Summary records are strictly categorical: loaded yes/no/unknown and slot
+provider/resolver/other/unavailable, with fixed target/phase names. Provider
+means the slot points inside the intended unique provider's executable
+segment. Resolver recognizes only the own PLT continuation or the measured
+unresolved sentinel with that exact JMPREL ordinal; the sentinel is a trap
+marker, not proof of working lazy resolution. Unknown forms remain other.
+Addresses, exact dlsym comparisons, query results, handles, references,
+TLS/init/member values and load return remain private. Failed/oversized or
+partial lists and duplicate targets cannot become an absent-provider result.
+Presence is visibility through a complete self 592 census, not independent
+proof that no hidden mapping exists. No 659 predicate is assumed.
+
+The runbook contains exact build, same-payload VM, `make-pkg` (manifest extra
+only), deploy, install/launch, `ps4-abi record` and private download/extraction
+commands, matching np-startup's workflow. None of its console commands was
+executed. Its outcome table separates main-entry inclusion from automatic
+late binding. In particular, absent→present plus slot→provider without a
+call would evidence late fixup; an unchanged resolver would measure only
+the absence of eager fixup by that sample, leaving call-time resolution
+untested. A main-entry-only result cannot separate exec from 599 or another
+earlier dynamic load, supply all authenticated process selectors, or prove
+ShellCore uses the title rule. N37's generic-implementation STOP remains.
+
+## N39 — MEASURED VM calibration; retail still pending
+
+Final artifacts are `/private/tmp/op-dynlib599/build/` and
+`/private/tmp/op-dynlib599/vm-final/`. The existing r42 image identifies
+source **14e7255**; it ran in QEMU snapshot mode with eight CPUs/4 GiB,
+original title libkernel and isolated Sony jail/VNET. This direct-jexec
+run is a **kernel ABI calibration**, not firmware-launched title acceptance
+or retail evidence, as ADR-014 requires. No kernel/image was rebuilt.
+
+| Final observation | VM result |
+|---|---|
+| First main snapshot | Random, Rtc and libkernel all uniquely present in 592; all three slots point into their intended providers. |
+| Immediate baseline / final snapshot | Same presence and slot categories; all exact private export comparisons match. |
+| Conditional public Random load | Skipped because Random was already present at main. |
+| Late-provider binding | Not exercised; no absent-to-present provider transition. |
+| Completion / cleanup | All three complete phases and nine target records, run.end/done, guest exit zero, no remaining eboot process, VM powered off. |
+
+The final eboot SHA-256 is
+`72ab5de68fd437ba1c5e016427e74b372dfb1e5a8bf65dbb230aed927baea313`.
+SDK libc/Fios2 hashes remain N28's values. The final manifest, archived
+VM tar and post-package staged runtime bytes match all three hashes.
+Packaging without relinking is required for the retail comparison; a
+supervisor rebuild with a different stamp needs its own matching VM run.
+
+The first diagnostic run (`vm1`) reached main but conservatively rejected
+all slot reads because 608 excluded RELRO. Adding own-linker GOT bounds
+corrected the probe, without changing loader semantics. `vm2` completed
+that correction; `vm-final` reran the final binary after the private
+not-queried diagnostic and final-verifier improvements. All VMs stopped.
+
+**Package limitation:** the existing local `make-pkg.sh` stages the same
+eboot, two SDK modules and manifest, and generates GP4/SFO, then exits 1
+because PkgTool.Core aborts during AppleCrypto ephemeral RSA-key import
+while signing LicenseDat. No usable signed PKG is claimed. The generated
+GP4's five payload entries contain no observer. Private error output is
+`checks/package.log` under the artifact root. The supervisor's known-working
+local signer must complete the documented command before deployment.
+No console was contacted and no new retail output or `.expected` is invented.
+
+## N40 — Validation and handoff for the prepared retail discriminator
+
+The strict `-Wall -Wextra -Werror` title build, final OELF verifier and
+focused same-binary VM completion oracle pass. Native ASan/UBSan tests run
+the actual capture logic, replacing only architecture-specific own-address
+acquisition: they cover provider/continuation/sentinel/other categories,
+wrong sentinel ordinal, out-of-range/malformed PLT slots, failed/oversized/
+partial/duplicate censuses and safe absence. Other checks reject unexpected
+summary fields, missing/duplicate phase targets, unknown observations,
+changed payload bytes and extra staged modules. Existing NP title checks
+cover the shared runner's preserved command, cleanup and default behavior.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/orbis python3 -m unittest \
+  test_dynlib599 test_np_startup test_sce_dynlib_paths test_sce_image \
+  test_sce_module_info test_sce_unresolved test_sce_needed
+git diff --check
+```
+
+Focused host checks: **73 tests, four skipped, PASS**, with existing
+ResourceWarnings. README shell blocks are syntax-checked without executing
+console commands; relative links, all new files' whitespace, private-summary
+separation and archived/staged hashes are checked. No broad host gate,
+contracts semantic change, full dynlib/S24 acceptance or retail success is
+claimed. Changes remain uncommitted; architecture/ADR files are untouched.
+
+Beads `prime`, `show op-mol.42` and `update op-mol.42 --claim` could not
+open the shared Dolt lock under the sandbox (`openat LOCK: operation not
+permitted`); the update also reported the shared workspace-gate lock was
+not writable. No issue state change or sync succeeded. Supervisor retains
+the issue update and retail run. No retail-kernel inspection or read of
+`~/src/orbkit-dev/logs` occurred.
+
+## N41 — MEASURED retail TMPS10056: excluded dependency and later slot binding
+
+Owner-supplied retail result, 2026-10-23. **Only**
+`/private/tmp/op-dynlib599-retail/summary.txt` was read from retail. It has
+14 categorical `dyn599_summary` records, without the normal logger prefix.
+Adding only that prefix passes the existing strict grammar and complete
+phase/target oracle. No private values, raw retail logs or missing fields
+were reconstructed. Same-binary retail identity is **owner-attested**;
+the summary itself contains no binary hash, firmware stamp or run.end.
+
+The corresponding supervisor VM is
+`/private/tmp/op-dynlib599/vm-supervisor`. Its manifest identifies eboot
+SHA-256 **`5ab86c42318616d4b9a20f6607d60e8473c2aebfffb1d817e728a289539b8912`**.
+Independently hashing its archived eboot and two SDK PRXs verifies all
+three manifest entries. VM status is guest-exit zero and its saved own log
+passes the completion oracle. This supervisor build differs in identity
+from N39's worker build; their hashes are not interchangeable.
+
+| Snapshot / observation | Retail, MEASURED | Matching VM, MEASURED |
+|---|---|---|
+| Main and immediate baseline: Random | Loaded no; slot resolver. | Loaded yes; slot provider. |
+| Main and baseline: Rtc / libkernel controls | Both loaded yes; both slots provider. | Same. |
+| Public Random load | Success. | Skipped because already present. |
+| After public load: Random | Loaded yes; slot provider. | Remains loaded yes; slot provider. |
+| After public load: controls | Remain loaded yes; slots provider. | Same. |
+
+**Established:** the executable's ordinary strong JUMP_SLOT import and
+DT_NEEDED do not unconditionally make this non-table system provider
+visible by main. No measured elapsed/logger transition precedes the call.
+After the public load, that same earlier import slot points into the
+intended provider without ever executing the import. Thus an already
+relocated executable can acquire a binding when a provider arrives later;
+"relocated" cannot universally mean that all import sites are final.
+
+**Not established by these value-free records:** which recognized resolver
+representation occupied the slot, the exact retail export address, the
+raw 594 entry/return boundary of the update, or resolution on first call.
+N38's classifier deliberately groups the own PLT continuation and the
+measured noncanonical sentinel under `resolver`. Do not promote this label
+to a measured numeric sentinel for an absent-provider import. This is
+automatic binding by return from the public load, not a call-time lazy
+binder measurement. N15/M2's missing-export sentinel remains a separate
+case with a provider already present.
+
+## N42 — READ requirements give a bootstrap lower bound, not an exec selector
+
+Re-read the original 11.00 title/system runtime and Sysmodule metadata;
+identities match N33/N34 and allocator N1. No retail kernel was inspected.
+
+| READ input | Consequence and limit |
+|---|---|
+| Both libkernel variants declare DT_NEEDED for **LibcInternal and GnmDriver**. | Walking all runtime dependencies is a specific policy, not equivalent to the claimed minimal bootstrap. It would include GnmDriver too. |
+| Each runtime has seven undefined R_X86_64_64 relocations and 56 JUMP_SLOT imports from LibcInternal; GnmDriver contributes two JUMP_SLOT imports. | Bootstrap data bindings and deferred function imports are distinguishable generic candidates. This inventory does not prove retail chooses by relocation class. |
+| LibcInternal declares libkernel and itself; Sysmodule declares libkernel and LibcInternal. | Their declared graphs do not specify the upper bound of retail initial inclusion. |
+| N33's startup 592/608 cache and zero/null dependency initializers precede Sysmodule's explicit 594 load and preload callback. | Libraries required for that early execution must be usable then. This is a necessity constraint, not a complete list of everything mapped. |
+| N34's two table positions for libkernel/LibcInternal are not walked by the preload loops. | This is consistent with the runtime/bootstrap already providing them; it is not a 599 whitelist or proof no additional object is initially mapped. |
+| Sysmodule is explicitly loaded through libkernel after the initial dependency loop. | No READ here requires Sysmodule itself to be mapped by 599, even though it is present at main and in the earlier crash census. |
+
+**There is no measured complete minimal exec set in these captures.**
+TMPS10056's minimal-set *control* is libkernel. It does not observe a complete
+pre-599 or post-599 list, and it does not query LibcInternal/Sysmodule as
+controls. N26's eventual LibcInternal/Sysmodule presence likewise supplies
+no earlier mapping time. Required early libc services can establish a
+lower bound through READ, but cannot establish an exhaustive kernel rule.
+No original userspace instruction or metadata field read here says
+"599 maps exactly this fixed bootstrap set".
+
+The two groups in the old crash report remain **diagnostic-output groups**
+(N35), not two measured loading phases. Combining them with Random's new
+negative observation cannot convert the first six objects into a bootstrap
+whitelist. Likewise N34's NP suppression is READ behavior *conditional on*
+process inputs; actual retail ShellCore classification/mask values have
+not been measured. Its later genuine mode-1 request does not establish
+its earlier object set.
+
+These alternatives all remain compatible with the allowed observations:
+
+1. A fixed runtime bootstrap, with other imports deferred to explicit loads.
+2. Inclusion driven by non-PLT relocation requirements, with PLT-only
+   providers deferred. Random and the old app-local observer do not supply
+   the matched DATA-versus-PLT comparison needed to distinguish this.
+3. Inclusion selected by executable/module/authenticated process metadata
+   not discriminated by the probes. N17 found no useful difference in the
+   sampled uniform import attributes; that does not eliminate all metadata.
+
+Whether any selected providers' own dependencies are recursively included
+is another unmeasured rule. Title exclusions do not determine ShellCore's
+system predicate. Selecting one alternative now would be a guess, even if
+it made our NP boot succeed. **The owner's explicit conditional STOP is
+therefore taken before kernel implementation.**
+
+## N43 — READ of our resolver/594; measured partial contract and repair boundary
+
+Our current paths were checked directly, including all references to lazy
+resolution, PLT resolution and the unresolved marker in the personality.
+There is no executable lazy-binding trampoline, resolver syscall or
+first-call trap handler that supplies a missing binding. `sce_resolve` is
+a kernel helper used during relocation, not a runtime PLT entry point.
+The noncanonical marker faults if called; it does not resolve on demand.
+
+`sce_load_graph` walks every pending root's DT_NEEDED on 599 and on fresh
+594 loads, searching requester, sce_module, common and priv. `sce_resolve`
+normally returns ENOENT for an absent provider, except an importer-specific
+skipped-file allowance. `sce_apply` emits the marker only for supported
+unresolved strong JMPREL slots. `sce_dynlib_relocate` marks such objects
+relocated; later calls immediately skip them. `sce_dynlib_relocate_pending`
+visits only pending new objects. A same-path 594 merely increments refs.
+Consequently there is no current old-import fixup path.
+
+The safe evidence-backed constraints, short of an exhaustive contract, are:
+
+- A valid executable DT_NEEDED/strong-PLT import can remain unresolved with
+  an absent provider by main; initial relocation need not fail solely on
+  that measured class of absence. No DATA/WEAK/TLS relaxation is measured.
+- Mapping, dependency discovery, relocation completion, unresolved-import
+  state and userspace initializer eligibility must remain distinct. The
+  exact initial mapping selector remains open.
+- The measured ordinary public load must be able to bind an earlier
+  executable import without calling it or rerunning ordinary initial
+  relocation. A pending-import representation/fixup mechanism is needed.
+- Module initialization and its arguments remain original userspace work.
+  No mode-1 injection, filename exclusion, 592-only hiding or Sony heap
+  patch follows from this result.
+
+The unconditional no-rebinding statement in our code and old M2 note is
+refuted **as a universal rule**. The existing own tests' more specific
+loaded-provider/missing-export cases are not individually settled by the
+new absent-provider experiment. Unload/replacement, repeated 599, multiple
+providers, failures, DATA/WEAK imports and hidden-object lifetimes remain
+unmeasured. Do not silently generalize the one new transition to all of them.
+
+**Kernel safety needed for a subsequent implementation:** validate original
+metadata and full writable/RELRO slot extents; track unresolved relocation
+sites rather than replaying RELATIVE/TLS/other completed relocations;
+preserve existing bindings; serialize object state under the shared-aspace
+lock and retain correct copying/shared-fork ownership. Plan late writes
+only after all new mappings/relocations validate. If an old-slot write
+fails, restore prior old slots before unmapping any newly bound provider,
+or otherwise retain safe ownership: today's 594 rollback assumes no older
+GOT points into its new objects and is insufficient after late writes.
+These are implementation prerequisites, not claimed retail failure semantics.
+
+Contract comments for 594/599 now cite the measurement and missing behavior;
+both remain `partial`. The stale comment naming DT_SCE_NEEDED_MODULE as
+file discovery is corrected to current DT_NEEDED behavior. No enforced
+mapping/binding policy, prototype, kernel code or guest oracle is changed.
+
+## N44 — Options and proposed documentation amendments (not applied)
+
+| Option | Concrete evidence/work and remaining limit |
+|---|---|
+| Establish a generic selector with matched own titles | Compare the same non-table provider imported as strong JUMP_SLOT versus an actual strong DATA relocation; verify final relocations before packaging. Add matched module-attribute/profile variants only for a specific candidate input. Read slots/metadata, never invoke an unresolved import. A startup rejection is an outcome, not permission to weaken data safety. More negative PLT-only libraries alone cannot prove an exhaustive whitelist. |
+| Obtain the missing early boundary | If an existing owner-approved userspace observation method can capture self 592/608 immediately around original 599, record the complete bootstrap set and later load transitions, separately for title/system contexts. No such method is invented here; the failed app-local observer cannot provide this boundary. A set measurement still needs a discriminated predicate before generalizing. |
+| Split off the measured binding defect | Implement/test explicit late importer/provider binding under the existing discovery policy in a separate task, using own modules loaded in sequence through 594. This can address N41's binding requirement independently, but cannot fix exec inclusion or establish ShellCore's NP startup eligibility. |
+| Explicitly authorize an assumed VM model | A named fixed-bootstrap or relocation-class hypothesis could be an experiment with clearly ASSUMED semantics. A passing ShellCore boot would show internal consistency, not make that selector a retail ABI measurement. This task expressly forbids guessing, so no such model is installed. |
+
+**Proposed chapter 04 wording, for later review; file not edited:**
+
+> DT_NEEDED is not an unconditional instruction to map every provider at
+> initial 599. In the measured 11.00 own title, a strong PLT import of a
+> non-preloaded system provider remains unresolved at main; the ordinary
+> public Sysmodule load later binds that existing import without invoking
+> it. Relocation completion must therefore permit deferred import sites.
+> The complete initial object-selection predicate and unresolved-slot
+> representation for this absent-provider class remain unestablished.
+> Initializers and their arguments remain original libkernel/Sysmodule work.
+
+**Proposed ADR-004 addition, for later review; file not edited:**
+
+> Kernel ownership of mapping and relocation includes support for imports
+> whose providers arrive after the executable's initial relocation. The
+> measured public-load transition requires an existing import to acquire
+> its binding without an import call. This does not establish a userspace
+> or first-call lazy binder, an exhaustive exec bootstrap list, or a
+> process/profile selector. Any implementation of initial selection must
+> state its measured/READ source separately from assumptions and preserve
+> transactional safety when binding older objects to newly loaded providers.
+
+## N45 — STOP handoff and validation
+
+No kernel implementation or own-module guest regression is asserted: its
+exec predicate could not be derived without choosing an unmeasured model.
+No new VM/kernel/image build or title/S24 run is presented as validation
+of a fix. Repeating the unchanged eager-loader baseline would not supply
+the missing retail selector. The checked supervisor VM establishes the
+same-binary title baseline only. N36's existing original-firmware VM remains
+the positive evidence that **our current eager model starts NpManager in
+ShellCore's initial dependency loop with zero/null arguments**; no new run
+shows that behavior removed. N41's ordinary title cannot substitute for
+ShellCore's earlier boundary. T1/hello601 and other guest gates have not
+been altered or claimed newly passing.
+The two kernel dynlib source files are byte-identical to N36's image source
+commit `14e7255` (`git diff 14e7255 --` those paths is empty).
+
+The retail grammar/phase comparison, VM completion and archived three-file
+identity checks pass. Validation executed in this follow-up:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tools/contracts/contracts.py check
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tools/contracts python3 -m unittest discover -s tools/contracts -p 'test_*.py'
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tests/orbis python3 -m unittest \
+  test_dynlib599 test_np_startup test_title test_sce_dynlib_paths \
+  test_sce_image test_sce_module_info test_sce_unresolved test_sce_needed
+git diff --check
+```
+
+Results: contracts **PASS, 365 syscalls / 34 structs**; contract host tests
+**112 PASS**; focused Orbis/title host tests **89 tests, four skipped,
+PASS**. Existing ResourceWarnings remain nonfatal. Documentation local
+links and final whitespace checks pass. These are unchanged-kernel host
+checks, not guest validation of a repaired ABI.
+
+Beads remains unavailable: `bd prime` and
+`bd show op-mol.42` again report `openat LOCK: operation not permitted`;
+show also reports the shared workspace-gate lock is unwritable. No issue
+state update succeeded. Changes remain uncommitted. No console contact,
+retail-kernel inspection, other retail-file read, forbidden-log read,
+architecture/ADR edit or speculative selector was performed.
+
+## N46 — Owner-selected eager policy (2026-10-23)
+
+N45's STOP is superseded by the owner's explicit implementation decision:
+**known eager, everything else lazy; additions require evidence**. This is
+initially an ASSUMED compatibility policy. N48 supersedes the library-set
+assumption with the owner's new empty-preload retail result. The sole policy table is
+[`dynlib-eager.def`](../../runtime/policies/dynlib-eager.def). Each library entry
+carries its evidence and execution phase (the executable is an inherent root):
+
+| Phase | Objects | Source and limits |
+|---|---|---|
+| ROOT, existing exec path | selected libkernel variant | MEASURED TMPS10058; variant selection retains existing policy. |
+| BOOT, initial 599 | libSceLibcInternal; libSceSysmodule | MEASURED TMPS10058 empty-preload census; READ runtime DATA imports / bootstrap requirements (N33/N34). Placement specifically within 599 is our implementation policy. |
+
+App-local libc.prx and libSceFios2.prx are **not eager-table entries**. They
+arrive through the original preload/594 path; TMPS10058 omits both.
+
+GnmDriver, DiscMap and other function-only dependencies remain lazy, except
+for separately evidenced promotions recorded in N49.
+There are no process-name or per-caller exemptions. DT_NEEDED filenames
+are validated even when unused; neither that table nor either Sysmodule
+preload table becomes a generic mapping list. The original Sysmodule
+filtering, initializers and init arguments remain Sony userspace work.
+
+Non-PLT DATA/TLS imports cannot hold a callable resolver. Before relocation,
+load only an absent provider actually needed by such an import, and log
+`eager by data import: <importer> needs <provider>`. Use the existing search
+precedence: requesting object's directory, its `sce_module/`, common,
+then priv; system directories translate `.prx` to `.sprx`. Try exact filename stems first, then preview declared candidates with the
+same bounded image/dynamic parser before mapping a matching module identity.
+This handles filename aliases without mapping unrelated lazy providers or
+associating independent tables by ordinal. Absent files, permission failures
+and invalid metadata fail loudly; no DATA/TLS pointer is left dangling.
+This is the owner-authorized eager-DATA fallback, not a new eager-table row.
+A final unload with live DATA/TLS references returns EBUSY.
+
+## N47 — Deferred PLT implementation and private resolver diagnostic
+
+MEASURED N41 supplies the transition: Random is absent/resolver before its
+public Sysmodule load and present/provider afterward, without invoking
+that import. Extending this to all load paths and resetting on unload are
+owner-directed policy. Initial relocation records each validated standard
+x86-64 PLT continuation. Unresolved JMP_SLOTs retain that continuation;
+PLT0 pushes the object handle through GOT[1] and jumps through GOT[2] to
+our per-address-space stub. The stub is our own 23-byte implementation,
+allocated RW then protected RX in the existing process VM map. Fork copies
+the mapping and its recorded address; shared-aspace processes share it.
+Jump-only Sony PLTs use the owned context thunks described in N48. Other
+unsupported PLT layouts fail ENOEXEC rather than executing an unattributable
+placeholder. Historical M2 numeric markers remain retail evidence, not the
+representation used by this owner-approved resolver implementation.
+
+No FreeBSD trap hook is used. No tools/pins, build patch or FreeBSD source
+change belongs to this implementation. Syscall 601 gains **OpenProspero-
+private** operation `0x4f504c54` (OPLT): arg1 is the integer object handle,
+arg2 the JMPREL ordinal. The contract records this extension explicitly;
+it is not a Sony opcode measurement and consumes no new syscall number.
+The handler verifies its caller PC is the owned stub's post-syscall PC,
+then checks the live object, ordinal and bounded import metadata under the
+existing dynlib lock. It emits once per import:
+
+```text
+dynlib lazy-miss <module> <library> <nid> pid <pid> comm <name>
+```
+
+It calls stock `trapsignal()` with SIGBUS, BUS_OBJERR, trapno T_PROTFLT,
+and fault address equal to our stub's syscall instruction. This follows
+the existing inherited Orbis #GP signal convention (M2); **the exact Sony
+PRX_NOT_RESOLVED_FUNCTION exception record is not measured**. Default action
+terminates the caller. If a signal handler returns to the stub it repeats
+the diagnostic syscall and fault, while the per-import bit suppresses repeat
+logging. It never calls the unresolved import or autoloads its provider.
+Malformed private requests return EINVAL without walking foreign memory.
+
+A successful 594 relocates its new objects, then resolves pending PLT
+imports of all already-relocated live objects before returning. The planner
+validates aligned writable/RELRO targets and pins every affected page before
+publishing any pointer into a new object. Aligned 64-bit atomic compare-and-
+store preserves slots concurrently modified by userspace. Preparation failure
+publishes nothing into old objects, so rollback cannot leave old imports
+pointing into rolled-back mappings. Last unload resets slots still bound to
+the retiring provider to their recorded resolver continuations before the
+handle disappears. Retired mappings remain for in-flight calls, matching our
+existing retention limitation; true unmapping/quiescence is not implemented.
+
+Own guest modules check startup membership against the policy BOOT rows,
+provider arrival binding without an import call, reset on unload, DATA
+provider discovery and EBUSY protection, unresolved-call SIGBUS and the
+exact lazy-miss diagnostic. Host checks execute production resolver and
+publication code with ASan/UBSan VM doubles, including a failed second-page
+pin proving that no first-page pointer was published.
+
+**Proposed chapter 04 amendment (review text only; chapter not edited):**
+
+> Initial 599 applies the evidence-labelled policy in dynlib-eager.def;
+> DT_NEEDED alone does not map a module. Original libkernel/Sysmodule performs
+> its own later loads and initializers. A promoted EXEC_NEEDED row applies
+> only to an executable declaring that row's dependency, as its evidence
+> states; it is not a generic dependency eligibility predicate.
+> Function imports remain on validated
+> PLT continuations until a provider arrives; every successful provider load
+> binds pending imports of already-loaded objects. Unload restores resolver
+> slots and refuses live DATA references. DATA/TLS providers are loaded on
+> demand during relocation, with explicit learning logs. Unresolved calls use
+> our private diagnostic operation and SIGBUS/BUS_OBJERR; the exact retail
+> exception record and exhaustive exec selector remain unestablished.
+
+**Proposed ADR-004 amendment (review text only; ADR not edited):**
+
+> Mapping and relocation remain kernel-owned, including transactional late
+> publication into previously relocated objects. Initial inclusion is a
+> single documented evidence-based policy, using the TMPS10058 measured
+> empty-preload library set, explicitly scoped evidence promotions, and
+> documented mapping-phase assumptions. No caller exceptions or generic DT_NEEDED
+> traversal substitute for evidence. Original userspace owns initializer
+> ordering and arguments. Resolver diagnostics use an Orbis-private operation
+> of the existing 601 path and stock signal delivery, without a FreeBSD hook.
+
+## N48 — Empty-preload retail result and Sony jump-only PLTs
+
+**MEASURED/retail, owner report 2026-10-23:** matched own titles TMPS10057
+(control) and TMPS10058 (ProcParam name `SceSpcPlayerCore`, empty original
+Sysmodule preload). TMPS10058 reaches main with exactly `eboot.bin`,
+`libkernel.sprx`, `libSceLibcInternal.sprx`, `libSceSysmodule.sprx`. Random,
+Rtc, NpManager and NpCommon are absent and their uncalled import slots are
+at the resolver. Control has 31 modules, including DiscMap and app-local
+libc/Fios2. The source fixture/READ investigation is branch
+`t2/preload-param` at `538aa7f07d742c73c45f29400e008d93838d8c1e`,
+`docs/research/t2-preload-param.md`; the new retail result is the owner's
+subsequent report, not a claim already made in that historical note.
+
+The owner defines the measured eager-library contract as libkernel,
+LibcInternal and Sysmodule. The executable is the inherent root. App-local
+libc/Fios2 have been removed from the eager table entirely; their appearance
+in control comes from original preload. The three base rows identify this
+new measurement. Main-entry presence still does not trace the hidden retail
+kernel's exact pre-exec/599 mapping phases; our ROOT/BOOT phases remain
+explicit implementation choices. GnmDriver and DiscMap remain lazy unless
+future, separately evidenced policy adds them.
+
+**READ/11.00 userspace:** SysCore and Ipmi have compact jump-only PLT entries;
+the initial GOT value names that jump itself. They have no push/PLT0
+continuation. The loader recognizes that layout only after checking the
+entry lies in the object's text and its indirect jump names this exact GOT
+slot. It allocates bounded, owned RX per-import thunks which supply ordinal
+and handle to the same private 601 diagnostic dispatcher. All layouts are
+recorded before any thunk block is published. Copy/protection failure removes
+the new block and publishes no continuation. Rollback removes these owned
+blocks together with their objects; fork retains the copied VM mappings and
+metadata. No Sony text is changed. Standard PLTs retain their own existing
+continuations and reserved GOT/PLT0 path. Unsupported layouts refuse safely.
+ASan/UBSan exercises both layouts, context bytes, RX sealing and failed-copy
+cleanup in the production helper; the firmware VM exercises compact PLTs.
+
+## N49 — Owner-authorized promotions from startup lazy misses
+
+2026-10-23: owner authorizes up to eight promotions, after checking each
+miss against original preload control flow and the VM trace. The default
+three-library set remains the TMPS10058 measurement. A promoted row is
+**VM evidence and compatibility policy**, not a new retail measurement.
+Each row records its observed eligibility scope and why preload did not
+provide that module. `EXEC_NEEDED` means only an executable declaring that
+exact dependency filename stem. It does not force an unrelated library into
+every title and does not test process names or make a caller exception.
+
+First investigation (well within the requested ten-minute READ/trace bound):
+`full/runs/p0-hmd-proof`, SHA of the new loader recorded in build artifacts.
+Original SysCore declares `libSceHmd.prx`. Independent decoding of both
+S+0x89c0 / S+0x8a60 38-entry tables finds **no Hmd entry**, under any filter.
+The trace resolves `sceSysmodulePreloadModuleForLibkernel` from Ks+0x2af62;
+READ Ks+0x2af72 calls the resolved address and checks success before main.
+Its successful main execution therefore establishes callback completion by
+READ plus trace, rather than assuming that every later 594 was preload.
+Four early 612 replies report `0x20`, which suppresses the ordinary walk
+(N34). Later loads have original SysCore call sites through Sysmodule
+S+0x62a / +0x1191 / +0x169c, distinct from table-loop call sites. Hmd is not
+loaded by that path before the call at SysCore+0xb67. The diagnostic is:
+
+```text
+dynlib lazy-miss libSceHmd libSceHmd 0z2qLqedQH0 pid 1368 comm SceSysCore.elf
+```
+
+This authorizes the first row, scoped to an executable's own DT_NEEDED:
+`promoted: lazy-miss SysCore S24 p0-hmd-proof (preload ran, system 612 flag
+0x20 filters ordinary walk; Hmd absent both 38-entry tables)`. The next VM
+boots the newly built module normally. Between runs only the private image's
+on-disk `orbis.ko` is updated by a native guest, then powered off; live
+personality vectors/modules are never replaced or unloaded.
+
+
+The first promoted run (`p1-hmd`) reaches original ShellCore exec. Its first
+new blocker was a DATA alias: ShellCore requests identity `libSceJson` from
+filename `libSceJson2.prx`. This required generic metadata-only alias discovery,
+not another eager row. Preview and mapping use the same locked vnode/text
+reference; candidates do not acquire VM mappings or module handles merely
+because their metadata is read. An own guest alias exercises successful
+DATA discovery and refusal of provider unload while that DATA reference lives.
+
+`p1-alias` then exposed address ambiguity in the large ShellCore image:
+a PLT's image-relative VA can numerically fall inside relocated text. The
+resolver now checks candidate instruction targets, rather than choosing an
+address by range alone. A sanitizer test makes the two spans overlap and
+requires the correct slot-target match. `p1-overlap` passes ShellCore's 599
+and reaches its original main/thread startup. There is no further lazy-miss
+in that run, so no further promotion is authorized by the observed failure.
+SysCore later faults after a native `kern.proc.vmmap` reply returns ENOMEM;
+ShellCore subsequently faults after its SysCore IPC connection resets.
+These are separate from the resolved Hmd import. The final VM records below
+must distinguish NP never started from a heap which was initialized then lost.
+
+
+## N50 — Final implementation validation and remaining S24 failure
+
+**MEASURED/VM, 2026-10-23:** final module SHA-256
+`aba79a6760d18c7b8e39bc169738f11426db2bbd683535ec5efb306ae77bcfd6`,
+built against the unmodified pinned FreeBSD tree plus its already-approved
+patch set. No trap hook, `sv_trap` consumer, pins change or build patch is
+part of this branch. The module is loaded normally at boot, never hot-swapped.
+Private artifacts are under `/private/tmp/op-dynlib-stock`; full firmware
+image creation used `syscore_explore.py image --kernel`. Subsequent own-module
+builds updated only the private disk's on-disk module through a native guest,
+followed by shutdown and a fresh boot. At most two persistent VM disks existed;
+obsolete disk/raw/transport images are removed after the runs, retaining
+results, identity manifests, build recipes and compiled payloads.
+
+The final arrival pass reads each aligned slot before symbol lookup and only
+resolves slots still holding their recorded continuation. It does not repeat
+completed relocations or scan export tables for already-bound imports. The
+production-helper test verifies the repeated pass makes no resolver calls for
+bound slots. This removes unnecessary lock hold time without changing the
+transactional publication/rollback contract.
+
+| Final capture / own regression | Result | Loader implication and limit |
+|---|---|---|
+| `calibration-dynlib599-completion`, TMPS10056 | Random absent/resolver at main and before load; present/provider after successful public load. Rtc and libkernel present/provider throughout. | Matches the permitted retail summary N41 with the exact same eboot (`5ab86c42318616d4b9a20f6607d60e8473c2aebfffb1d817e728a289539b8912`). Dependency declaration alone does not include Random; provider arrival binds an old import without calling it. |
+| `calibration-spc-completion`, TMPS10058 | Exactly four objects: executable, runtime, LibcInternal, Sysmodule. Random/Rtc/NpManager/NpCommon absent/resolver; bootstrap controls present/provider. | Matches owner's empty-preload retail census and categories. No SDK libc/Fios2, DiscMap or GnmDriver eager row. |
+| `calibration-control-completion`, TMPS10057 | Exactly 31 objects; original preload supplies app libc/Fios2 and DiscMap. Rtc/NP present/provider, Random absent/resolver. | Matches owner's control count and categories; the original preload, not 599, supplies the additional libraries. |
+| `calibration-np-completion`, revised own TMPS10055 | Complete; main/before/after show NP heap absent with failed-cleanup state; public/internal loads succeed without observed state transition. | Standalone title without the required services still differs from the earlier retail heap result. This is not evidence that ShellCore initialized or destroyed its heap. |
+| `gate-completion`, own modules | Startup excludes lazy provider; later 594 binds old PLT; 595 resets; DATA aliases load only the matching provider; live DATA prevents unload; missing DATA/permission errors roll back. | Exercises the chosen policy and generic arrival/unload mechanics independently of Sony code. |
+| `gate-completion`, unresolved calls | SIGBUS, exactly one diagnostic per import in its kernel message stream. | Owned PLT0/compact thunks identify the import; no stock FreeBSD modification. |
+
+Control and SPC use the owner-matched existing payloads unchanged: eboot
+SHA-256 respectively `ccfae8645a61268ef87dc0d406bfed8c7e306bd44064f42106419fb3e21cd9ac`
+and `a5e261be173ba1118b7fb1acc0b432096d5004abf871135b2145c42dbf6d4c89`.
+The revised NP probe uses PLT references after the initial capture, avoiding
+its old initialized function-address array's accidental DATA imports.
+Its new eboot SHA-256 is
+`9ec06c24daf1fdcb308a9b8b246d38c6d513b25237bce050a4a4da7dcc72ad6d`;
+it is not the binary from the earlier retail NP run. Its README retains
+build, no-observer package, supervisor deploy and record commands. The
+unchanged dynlib599 README supplies the corresponding TMPS10056 commands;
+preload-param carries the matched-pair build/package/record instructions.
+No console command was run by this worker.
+
+### S24: one promotion; NP not yet started
+
+The sole promotion remains Hmd, evidence and exact eligibility scope in N49.
+`full/runs/pending-final` (45-second observation) and
+`full/runs/np-core-final` (25-second observation plus core read) both start
+original AvControl with a three-second lead, then SysCore. Both reach original
+ShellCore main and worker threads. **Neither has a lazy-miss line.**
+There is no evidence for a second promotion. The complete observed miss set
+across the promotion sequence and final regressions is:
+
+```text
+dynlib lazy-miss libSceHmd libSceHmd 0z2qLqedQH0 pid 1368 comm SceSysCore.elf
+dynlib lazy-miss testmod testmod KB65e3RSSok pid 1416 comm unresolved_test
+dynlib lazy-miss testmod testmod PBOOmrl061g pid 1417 comm unresolved_test
+```
+
+The first line is `p0-hmd-proof`, before promotion; the other two are
+intentional own guest faults, not promotion candidates. Serial/syslog copies
+of an existing kernel line are not additional misses.
+
+The final trace maps NpCommon as an **eager-by-DATA** provider for ShellCore;
+this does not make it an eager-table library or run its initializer. No
+NpManager 594 load/start occurs before the failure. Live diagnostic snapshots
+miss the available process/loader-lock window, so the harness also reads
+only the pinned NpCommon allocator scalars from the resulting ShellCore core,
+using the same run's map trace to identify its base. The verified-image
+READ in `np-core-final/cores.txt` succeeds: architecture word zero, backing
+pointer zero, mspace pointer zero. Together with the missing manager start,
+this is **NP not initialized**, not the earlier failed-cleanup heap state.
+There is no surviving initialized NP heap to claim.
+
+The next blocker is outside this measured missing-provider transition:
+SysCore's `kern.proc.vmmap` request returns ENOMEM, then its IPC dispatcher
+SIGSEGVs in LibcInternal+0x2b358 with a null argument. ShellCore's outstanding
+SysCore IPC operation 0x320 receives ECONNRESET; operation 0x310 then receives
+ENOTCONN and ShellCore deliberately SIGBUSes in LibcInternal+0x35954.
+The exact upstream ABI repair is not established here. GnmCompositor also
+fails its unsupported mmap protection 0x30 path, and Vdec/Venc abort. None
+of these failures emitted a lazy miss. Do not promote a library to mask them.
+
+### Reproduction and completed checks
+
+Run from this worktree with an existing private world/kernel object tree;
+all paths below are worker-owned scratch, not the shared logs directory.
+The full image preparation command executed was:
+
+```bash
+export MAKEOBJDIRPREFIX=/private/tmp/op-dynlib-stock/obj
+export GIT_OBJECT_DIRECTORY=/private/tmp/op-dynlib-stock/git-objects
+export GIT_ALTERNATE_OBJECT_DIRECTORIES="$HOME/src/orbkit-dev/freebsd-src/.git/objects:$HOME/src/orbkit-dev/openprospero/.git/objects"
+MEM=4G SMP=8 PYTHONDONTWRITEBYTECODE=1 python3 tests/orbis/syscore_explore.py \
+  --private-lock --out /private/tmp/op-dynlib-stock/full image --kernel
+MEM=4G SMP=8 PYTHONDONTWRITEBYTECODE=1 python3 tests/orbis/syscore_explore.py \
+  --private-lock --out /private/tmp/op-dynlib-stock/full run \
+  --label np-core-final --wait 25 --pre /SceSysAvControl.elf:3 --np-snapshot
+```
+
+Use a fresh label/output directory for a new run. The private-object lock
+avoids the unwritable shared lock and refuses an object directory outside
+`/private/tmp`. The final focused guest invocation was:
+
+```bash
+IMAGE=/private/tmp/op-dynlib-stock/gate-image.raw OP_TITLE_REQUIRED=1 \
+MEM=4G SMP=8 PYTHONDONTWRITEBYTECODE=1 python3 tests/orbis/run.py \
+  --out /private/tmp/op-dynlib-stock/gate-completion --no-build --no-image \
+  --only dynlib --only title --only experiments
+```
+
+The image contains freshly built own fixtures and the same final module.
+**76/76 selected checks PASS**, including all four T1 title checks and
+hello601. Exit 5 is the harness's successful **PARTIAL** selection status;
+this does not claim the full merge gate. Production-host Orbis tests:
+**516 tests PASS, four skipped**; contract unit tests **112 PASS**;
+contracts check **365 syscalls, 34 structs PASS**. Standard/compact PLT,
+rollback, page pinning and publication helpers run with ASan/UBSan. Shell
+syntax and `git diff --check` pass. Logs are `checks/completion-*.log`.
+
+Each calibration uses the final disk and its own actual package stage:
+
+```bash
+export D599_IMAGE=/private/tmp/op-dynlib-stock/full/image/openprospero.qcow2
+python3 tests/orbis/dynlib599_guest.py --image "$D599_IMAGE" \
+  --app /private/tmp/op-dynlib-lazy/apps/dynlib599 \
+  --out /private/tmp/op-dynlib-stock/calibration-dynlib599-completion
+python3 tests/orbis/np_startup_guest.py --image "$D599_IMAGE" \
+  --app /private/tmp/op-dynlib-lazy/np-plt/pkg-stage \
+  --out /private/tmp/op-dynlib-stock/calibration-np-completion
+for variant in control spc; do
+  python3 tests/orbis/preload_param_guest.py --image "$D599_IMAGE" \
+    --app "/private/tmp/op-preload-calibration/build-release/$variant/pkg-stage" \
+    --out "/private/tmp/op-dynlib-stock/calibration-$variant-completion"
+done
+```
+
+All four observations complete with guest exit zero. They are captures,
+not a claim that every NP service behavior matches retail. Changes remain
+uncommitted. Beads update is blocked by the shared workspace-gate/Dolt LOCK
+sandbox error (`operation not permitted`); no tracker mutation succeeded.
+Chapter 04 and ADR-004 remain untouched; proposed amendments are in N47.

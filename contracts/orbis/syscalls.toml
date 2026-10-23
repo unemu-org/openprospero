@@ -2461,7 +2461,10 @@ class = "sony"
 overrides_freebsd = true
 override_reason = "Sony's dynlib_load_prx; stable/15 gives 594 to inotify_rm_watch (Sony range from 532, chapter 03)"
 proto = "int dynlib_load_prx(_In_z_ const char *path, int flags, _Out_ int *handle, int unused);"
-status = "partial"   # flags ignored; maps by copying, no sandbox paths
+status = "partial"   # flags ignored; pending old PLT imports rebound transactionally (owner policy N46, retail transition N41)
+# MEASURED N41: a public Sysmodule load makes a previously absent provider
+# visible and binds an existing title JUMP_SLOT by return. The raw-594-only
+# boundary and missing-export/replacement/unload semantics are not isolated.
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
@@ -2472,7 +2475,7 @@ class = "sony"
 overrides_freebsd = true
 override_reason = "Sony's dynlib_unload_prx; stable/15 gives 595 to getgroups (Sony range from 532, chapter 03)"
 proto = "int dynlib_unload_prx(int handle, int flags, int unused);"
-status = "partial"   # reference count only; the last unload does not unmap
+status = "partial"   # last unload resets bound PLT; DATA references EBUSY; mappings retained for in-flight calls
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
@@ -2503,7 +2506,10 @@ name = "dynlib_process_needed_and_relocate"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1d90]"   # stub; the first call of libkernel's entry (0x286d2)
 class = "sony"
 proto = "int dynlib_process_needed_and_relocate(void);"
-status = "partial"   # loads DT_SCE_NEEDED_MODULE from the executable's directory, sce_module/, /system/common/lib (search order assumed)
+status = "partial"   # TMPS10058 measured eager libraries in runtime/policies/dynlib-eager.def; DATA providers discovered, other DT_NEEDED lazy
+# MEASURED N41: DT_NEEDED alone does not include the tested system provider
+# by main. READ: userspace startup/preload consumers do not supply a complete
+# generic mapping selector. Do not turn the later preload table into one.
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
@@ -2521,7 +2527,15 @@ class = "sony"
 overrides_freebsd = true
 override_reason = "Sony's mdbg_service; stable/15 gives 601 to pdwait (Sony range from 532, chapter 03)"
 proto = "int orbis_mdbg_service(int op, _In_opt_ const void *arg1, _In_opt_ const void *arg2);"
-status = "partial"  # op 7 (text in rsi, console-settled 2026-09-26) only; every other op is logged and fails ENOSYS
+status = "partial"  # op 7 (retail text); OpenProspero-private op 0x4f504c54 (OPLT) below; all others ENOSYS
+# OpenProspero-private ABI, NOT a measured Sony opcode: op=0x4f504c54,
+# arg1=integer object handle, arg2=private PLT ordinal (JMPREL entries, then
+# RELA JMP_SLOTs in table order), caller RIP must be our
+# per-aspace RX stub's post-syscall PC. Invalid context EINVAL. Valid context
+# logs once per import and delivers SIGBUS/BUS_OBJERR, trapno T_PROTFLT,
+# fault address the stub syscall instruction. No new syscall number or
+# FreeBSD hook. A returning handler repeats the fault through the stub.
+# See t2-dynlib-startup N47 and tests/orbis/test_sce_lazy.py.
 test = "tests/orbis/run.py#parallel: 601 in the Orbis process prints its klog line (mdbg_service)"
 
 [[syscall]]

@@ -10,7 +10,9 @@
  * docs/console-experiments.md, 2026-09-26): with op 7 the text is in rsi;
  * rdx (channel) decides nothing visible.
  *
- * Only op 7 is implemented. The text goes to the kernel message buffer and
+ * Op 7 prints text. OpenProspero-private OPLT routes the owned resolver
+ * through stock signal delivery; see sce_dynlib_bind.c and the 601 contract.
+ * The text goes to the kernel message buffer and
  * the console as one line per call, "[pid comm] " + text, the text byte for
  * byte (the console's klog lines carry no prefix; the VM capture cuts it at
  * the payload's own "<118>", tests/orbis/klog.py). Any other op is reported
@@ -30,6 +32,7 @@
 #include <sys/syslog.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_dynlib.h>
 
 SDT_PROVIDER_DEFINE(sce);
 /* sce:::mdbg-out-text(pid, text) */
@@ -57,12 +60,14 @@ sce_unsupported(struct thread *td, const char *what, const char *fmt, ...)
 
 int
 sce_mdbg_service(struct thread *td, int op, const void *arg1,
-    const void *arg2 __unused)
+    const void *arg2)
 {
 	char *line;
 	size_t len;
 	int error;
 
+	if (op == SCE_MDBG_LAZY_MISS)
+		return (sce_dynlib_lazy_miss(td, (uintptr_t)arg1, (uintptr_t)arg2));
 	if (op != SCE_MDBG_OUT_TEXT) {
 		sce_unsupported(td, "mdbg_service", "op %d", op);
 		return (ENOSYS);

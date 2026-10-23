@@ -34,6 +34,7 @@ with procstat -v and lldb. Workarounds are named in the configuration and in the
 Firmware and results stay outside the repository (ADR-000).
 """
 import argparse
+import fcntl
 import os
 import re
 import shutil
@@ -51,6 +52,7 @@ from title_guest import _link_tree  # noqa: E402
 
 OBJ = os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj"))
 LOCK = os.path.join(OBJ, "image.lock")
+PRIVATE_LOCK = False
 
 
 def lstart(pid):
@@ -80,6 +82,8 @@ def wait_free(what):
     lock (dead owner, or a reused pid) is not taken over: like tools/check.sh, the driver names
     it and stops, and a person removes it.
     """
+    if PRIVATE_LOCK:
+        return
     t0 = time.monotonic()
     while True:
         try:
@@ -105,6 +109,10 @@ def wait_free(what):
 class Lock:
     """$MAKEOBJDIRPREFIX/image.lock, owned by this process, as tools/check.sh takes it."""
     def __enter__(self):
+        if PRIVATE_LOCK:
+            self.private = open(os.path.join(OBJ, "image.flock"), "a+")
+            fcntl.flock(self.private, fcntl.LOCK_EX)
+            return self
         me = f"{os.getpid()} {lstart(os.getpid())}"
         while True:
             wait_free("lock")
@@ -116,6 +124,9 @@ class Lock:
                 continue
 
     def __exit__(self, *exc):
+        if PRIVATE_LOCK:
+            self.private.close()
+            return
         try:
             if os.readlink(LOCK) == self.me:
                 os.unlink(LOCK)
@@ -153,7 +164,7 @@ SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "co
 
 
 def run(a):
-    img = Path(a.out, "image", "openprospero.qcow2")
+    img = Path(getattr(a, "image", None) or Path(a.out, "image", "openprospero.qcow2"))
     if not img.exists():
         raise SystemExit(f"syscore_explore: no {img}; run the image step first")
     d = Path(a.out, "runs", a.label)
@@ -161,8 +172,22 @@ def run(a):
     iso_dir = d / "iso"
     iso_dir.mkdir(parents=True)
     shutil.copy2(os.path.join(HERE, "syscore_guest.sh"), iso_dir / "guest.sh")
+    # Root firmware programs were absent from older image staging. Carry
+    # requested original prelaunch files on the private read-only ISO too.
+    fw = Path(os.environ.get("OP_PS4_FW", os.path.expanduser("~/src/orbkit-dev/obj/ps4fw-11.00/11.00")))
+    pre_files = []
+    for index, item in enumerate(getattr(a, "pre", [])):
+        guest_path = item.rsplit(":", 1)[0]
+        local = fw / guest_path.lstrip("/")
+        if local.is_file():
+            name = f"pre-{index}.elf"
+            shutil.copy2(local, iso_dir / name)
+            pre_files.append(f"/mnt/{name}:{guest_path}")
     (iso_dir / "s24.conf").write_text(
-        f"PROG='{a.prog}'\nWAIT={a.wait}\nWORKAROUNDS='{' '.join(a.workaround)}'\n")
+        f"PROG='{a.prog}'\nWAIT={a.wait}\nWORKAROUNDS='{' '.join(a.workaround)}'\n"
+        f"PRE='{' '.join(getattr(a, 'pre', []))}'\nNP_SNAPSHOT={int(getattr(a, 'np_snapshot', False))}\n")
+    with (iso_dir / "s24.conf").open("a") as config:
+        config.write(f"PRE_FILES='{' '.join(pre_files)}'\n")
     iso = d / "guest.iso"
     subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(iso), str(iso_dir)],
                    check=True)
@@ -204,8 +229,11 @@ def run(a):
 
 
 def main():
+    global PRIVATE_LOCK
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", default=os.path.join(OBJ, "s24"))
+    ap.add_argument("--private-lock", action="store_true",
+                    help="file lock for private /tmp object directories; source remains read-only")
     sub = ap.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("image")
     i.add_argument("--kernel", action="store_true", help="build.sh kernel first")
@@ -214,11 +242,27 @@ def main():
     i.add_argument("--size", default="8g")
     r = sub.add_parser("run")
     r.add_argument("--label", required=True)
+    r.add_argument("--image", type=Path, help="explicit existing private disk image (raw or qcow2)")
     r.add_argument("--prog", default="/system/sys/SceSysCore.elf")
     r.add_argument("--wait", type=int, default=60)
+    def prelaunch(value):
+        if (not re.fullmatch(r"/[A-Za-z0-9_./-]+:[0-9]+", value) or
+                any(part in (".", "..") for part in value.rsplit(':', 1)[0].split('/')) or
+                not 0 <= int(value.rsplit(':', 1)[1]) <= 30):
+            raise argparse.ArgumentTypeError("use /absolute/own-or-firmware-path:seconds (0..30)")
+        return value
+    r.add_argument("--pre", action="append", default=[], type=prelaunch,
+                   help="start an original program before SysCore, with a bounded lead")
+    r.add_argument("--np-snapshot", action="store_true", help="read 11.00 ShellCore NP heap scalars at final snapshot")
     r.add_argument("--workaround", action="append", default=[],
                    help="a workaround name from syscore_guest.sh (repeatable)")
     a = ap.parse_args()
+    if a.private_lock:
+        private = Path("/private/tmp").resolve()
+        if not Path(OBJ).resolve().is_relative_to(private):
+            ap.error("--private-lock requires MAKEOBJDIRPREFIX under /private/tmp")
+        PRIVATE_LOCK = True
+        os.makedirs(OBJ, exist_ok=True)
     os.makedirs(a.out, exist_ok=True)
     return image(a) if a.cmd == "image" else run(a)
 

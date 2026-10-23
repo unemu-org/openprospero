@@ -464,6 +464,7 @@ class Results(unittest.TestCase):
                 f"sce: pid {pid} (exec_errno_native): dynlib: refused {path}: {reason}\n"
                 for pid in range(100, 116))
 
+        from dynlib_oracle import nid as run_nid
         replies = [
             ("echo dynlib-fixtures-rc=$?", "dynlib-fixtures-rc=0\n"),
             ("./dynlib_test m2 self", dyn_out),
@@ -472,15 +473,22 @@ class Results(unittest.TestCase):
              "priv-needed: common libkernel resolved private bootdep\n"),
             ("echo unresolved-rc=$?", "unresolved-rc=0\n"
              "unresolved-result=observe exit 0, two SIGBUS, native parent alive, no sce_dynlib leak\n"
-             + ("unresolved: 599 success, both JMPREL sentinels exact\n"
+             + ("unresolved: 599 success, both JMPREL slots at PLT continuation\n"
                 "unresolved: wrapper PLT bindings match real exports\n"
-                "unresolved: later 594 provider and repeated 599 preserve sentinels\n"
-                "unresolved: strong DATA and weak imports still refused ENOENT\n") * 3),
+                "unresolved: later 594 binds old imports; unload restores resolver\n"
+                "unresolved: strong DATA and weak imports still refused ENOENT\n") * 3 +
+             "dynlib lazy-miss testmod testmod " + run_nid("m2_missing_first") + " pid 123 comm unresolved_test\n" +
+             "dynlib lazy-miss testmod testmod " + run_nid("m2_missing_second") + " pid 124 comm unresolved_test\n"),
             ("./needed_test", "needed-rc=0\n"
-             "needed: missing startup module skipped, exact sentinels stable\n"
-             "needed: DT_NEEDED testmod2.prx selected and bound module testmod\n"
-             "needed: unreadable dependency fails EACCES and rolls back\n"
-             "sce: pid 123: dynlib missing-module: unresolved needs op-absent.prx\n"),
+             "needed: provider absent at main, import unresolved\n"
+             "needed: absent DATA provider refused and rolled back\n"
+             "needed: unload resets executable PLT to resolver\n"
+             "needed: explicit provider load binds existing executable PLT\n"
+             "needed: initially resolved RELA JMP_SLOT resets and rebinds replacement provider\n"
+             "needed: DATA provider eagerly loaded; live DATA prevents unload\n"
+             "needed: DATA alias found after unreadable and malformed unrelated candidates\n"
+             "needed: explicit unreadable provider fails EACCES\n"
+             "sce: pid 123: dynlib: eager by data import: unresolved needs op-absent\n"),
             ("./dynlib_test.self m2 self", dyn_out.replace("dynlib_test]", "dynlib_test.self]")
              .replace("rc=0\n", "wrapped-dynlib-rc=0\n")),
             ("echo root-probe-rc=$?", "outside-probe-rc=0\nroot-probe-rc=42\n"
@@ -520,10 +528,10 @@ class Results(unittest.TestCase):
                       if result[0] == "M2 DT_NEEDED: common shadows a different priv copy")
         self.assertEqual(shadow[2], dyn_out)
 
-    def test_missing_module_diagnostic_counts_emissions_without_syslog_mirrors(self):
-        raw = "sce: pid 2494: dynlib missing-module: unresolved needs op-absent.prx\n"
+    def test_data_refusal_counts_emissions_without_syslog_mirrors(self):
+        raw = "sce: pid 2494: dynlib: eager by data import: unresolved needs op-absent\n"
         mirror = "Oct 22 17:45:58 openprospero kernel: " + raw
-        name = "T2 missing module diagnostic is delivered once despite repeated 599"
+        name = "T2 DATA refusal supplies eager-learning evidence"
         for log, expected in ((raw, True), (raw + mirror, True),
                               (raw * 2, False), (raw * 2 + mirror, False),
                               (mirror, False), ("", False)):

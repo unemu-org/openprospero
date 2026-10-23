@@ -53,6 +53,10 @@ def main():
     a = p.parse_args()
     if a.out.resolve().is_relative_to(REPO): p.error("keep private artifacts outside the repository")
     meta = validate(a.app)
+    return run(a, meta)
+
+def run(a, meta, *, experiment="t2_np_startup", extract=extract_summary, complete=completed, label="NP"):
+    """Shared focused snapshot transport/cleanup for own main-entry titles."""
     a.out.mkdir(parents=True, exist_ok=False)
     iso = a.out / "iso"; iso.mkdir()
     # ISO9660 folds mixed-case SDK module names. A tar keeps their exact case.
@@ -64,7 +68,7 @@ def main():
               'mkdir -p /app0 /data\ntar -xpf /mnt/title.tar -C /app0 || exit 1\nchmod 755 /app0/eboot.bin\n'
               'ls -l /app0/sce_module\nsha256 /app0/eboot.bin /app0/sce_module/libc.prx /app0/sce_module/libSceFios2.prx\n'
               'echo "=== capture ==="\n' +
-              title_guest.command("jexec -d /app0 sony", "t2_np_startup", system_ready=True) +
+              title_guest.command("jexec -d /app0 sony", experiment, system_ready=True) +
               '\necho "=== end ==="\n')
     (iso / "guest.sh").write_text(script)
     subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(a.out / "guest.iso"), str(iso)], check=True)
@@ -90,10 +94,10 @@ def main():
     data = ch.buf.decode(errors="replace").replace("\r", "")
     lines = title_guest.lines(data, "log")
     (a.out / "opexp.log").write_text("\n".join(lines) + "\n")
-    summary = extract_summary(lines)
+    summary = extract(lines)
     (a.out / "summary.txt").write_text("\n".join(summary) + "\n")
-    ok = (status == "guest-exit=0" and "title-done=1" in data and "title-left=0" in data and completed(lines))
-    print("NP title observation:", "COMPLETE" if ok else "INCOMPLETE", a.out)
+    ok = (status == "guest-exit=0" and "title-done=1" in data and "title-left=0" in data and complete(lines))
+    print(label + " title observation:", "COMPLETE" if ok else "INCOMPLETE", a.out)
     return 0 if ok else 1
 
 if __name__ == "__main__":

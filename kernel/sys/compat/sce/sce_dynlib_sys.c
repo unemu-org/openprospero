@@ -25,6 +25,7 @@
 #include <sys/sx.h>
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
+#include <sys/syslog.h>
 #include <sys/vnode.h>
 #include <sys/elf64.h>
 
@@ -38,22 +39,21 @@
 #include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 
-/*
- * 11.00 common modules need priv libraries (NpCommon -> Dipsw). There are
- * no common/priv filename collisions in that firmware; append priv to keep
- * existing precedence. Console DT_NEEDED order remains unmeasured; see
- * docs/research/m2-priv-lib-path.md for the inventory and path-string evidence.
- */
-static const char *const sce_module_dirs[] = {
-	"",				/* the requesting object's directory */
-	"sce_module/",			/* <object dir>/sce_module */
-	"/system/common/lib/",
-	"/system/priv/lib/",
+/* The sole eager-set policy; ROOT documents the existing exec runtime path; app SDK PRXs remain
+ * solely on the original userspace preload path. No caller/module-name exceptions. */
+enum sce_eager_stage { ROOT, BOOT, EXEC_NEEDED };
+static const struct {
+ enum sce_eager_stage stage;
+ const char *name, *path, *evidence;
+} sce_eager[] = {
+#define SCE_EAGER(stage, name, path, evidence) { stage, name, path, evidence },
+#include "../../../../runtime/policies/dynlib-eager.def"
+#undef SCE_EAGER
 };
 
-int
-sce_dynlib_load_path(struct thread *td, struct sce_proc *sp, const char *path,
-    enum sce_exec_role role, struct sce_obj **objp)
+static int
+sce_load_candidate(struct thread *td, struct sce_proc *sp, const char *path,
+    enum sce_exec_role role, const char *provider, struct sce_obj **objp)
 {
 	struct nameidata nd;
 	struct vnode *vp;
@@ -91,12 +91,22 @@ sce_dynlib_load_path(struct thread *td, struct sce_proc *sp, const char *path,
 	 */
 	error = VOP_SET_TEXT(vp);
 	if (error == 0) {
-		error = sce_dynlib_load(td, sp, vp, path, role, objp);
+		if (provider != NULL)
+			error = sce_dynlib_vnode_matches(td, vp, provider);
+		if (error == 0)
+			error = sce_dynlib_load(td, sp, vp, path, role, objp);
 		VOP_UNSET_TEXT_CHECKED(vp);
 	}
 	VOP_UNLOCK(vp);
 	vn_close(vp, FREAD, td->td_ucred, td);
 	return (error);
+}
+
+int
+sce_dynlib_load_path(struct thread *td, struct sce_proc *sp, const char *path,
+    enum sce_exec_role role, struct sce_obj **objp)
+{
+ return (sce_load_candidate(td, sp, path, role, NULL, objp));
 }
 
 static struct sce_obj *
@@ -121,114 +131,144 @@ sce_find_module(struct sce_proc *sp, const char *name)
 	return (NULL);
 }
 
-/* Discover one object's direct dependencies; the caller walks the table. */
+/* DATA cannot hold a callable resolver. Try exact filename stems first,
+ * then preview the declared aliases' bounded metadata without mapping them.
+ * Filename and needed-module tables are never associated by ordinal. */
 static int
-sce_load_needed(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
+sce_load_data_provider(struct thread *td, struct sce_proc *sp,
+    struct sce_obj *obj, const char *name)
 {
-	struct sce_obj *dep;
-	const char *file, *slash;
-	char *path;
-	size_t dirlen, stemlen, modlen;
-	u_int d;
-	int error, i, j, len;
-
-	path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
-	slash = strrchr(obj->path, '/');
-	dirlen = slash != NULL ? slash - obj->path + 1 : 0;
-	error = 0;
-	for (i = 0; i < obj->nneeded_files && error == 0; i++) {
-		file = obj->needed_files[i];
-		/*
-		 * DT_NEEDED selects the file; DT_SCE_NEEDED_MODULE supplies
-		 * ids for symbol lookup. These lists can have different lengths
-		 * (ShellCore's NpSns has no separate needed-module entry).
-		 * Preserve the filename's case on UFS; never derive it from an id.
-		 */
-		if (file[0] == '\0' || strchr(file, '/') != NULL ||
-		    strstr(file, "..") != NULL) {
-			sce_dynlib_refused(td, obj->path,
-			    "an empty DT_NEEDED filename or one with / or ..");
-			error = ENOEXEC;
-			break;
-		}
-		stemlen = strlen(file);
-		if (stemlen >= SCE_DYNLIB_NAME_MAX) {
-			sce_dynlib_refused(td, file, "DT_NEEDED filename too long");
-			error = ENAMETOOLONG;
-			break;
-		}
-		/* Exec already chose the runtime variant, including libkernel_sys. */
-		if ((strcmp(file, "libkernel.prx") == 0 ||
-		    strcmp(file, "libkernel.sprx") == 0) &&
-		    sce_find_module(sp, "libkernel") != NULL)
-			continue;
-		/* Only the system directories translate the .prx suffix to .sprx. */
-		if (stemlen >= 4 && strcmp(file + stemlen - 4, ".prx") == 0)
-			stemlen -= 4;
-		modlen = stemlen;
-		if (modlen >= 5 && strcmp(file + modlen - 5, ".sprx") == 0)
-			modlen -= 5;
-		error = ENOENT;
-		for (d = 0; d < nitems(sce_module_dirs) && error == ENOENT; d++) {
-			if (sce_module_dirs[d][0] == '/' && file[stemlen] != '\0')
-				len = snprintf(path, MAXPATHLEN, "%s%.*s.sprx",
-				    sce_module_dirs[d], (int)stemlen, file);
-			else
-				len = snprintf(path, MAXPATHLEN, "%.*s%s%s",
-				    sce_module_dirs[d][0] == '/' ? 0 :
-				    (int)dirlen, obj->path, sce_module_dirs[d],
-				    file);
-			if (len < 0 || len >= MAXPATHLEN) {
-				sce_dynlib_refused(td, file, "DT_NEEDED search path too long");
-				error = ENAMETOOLONG;
-				break;
-			}
-			if (sce_find_path(sp, path) != NULL) {
-				error = 0;
-				break;
-			}
-			error = sce_dynlib_load_path(td, sp, path, SCE_ROLE_MODULE, &dep);
-			/* A non-directory search component cannot contain this file. */
-			if (error == ENOTDIR)
-				error = ENOENT;
-		}
-		if (error == ENOENT) {
-			/*
-			 * A missing file cannot reveal an alias's module identity.
-			 * Authorise only an exact module-name / filename-stem match;
-			 * never associate the independent tables by ordinal.
-			 */
-			for (j = 0; j < obj->nneeded; j++)
-				if (strncmp(obj->needed[j].name, file, modlen) == 0 &&
-				    obj->needed[j].name[modlen] == '\0')
-					obj->needed_skipped[j] = true;
-			sce_dynlib_missing(td, obj->module.name, file);
-			error = 0;
-		} else if (error != 0)
-			sce_unsupported(td, "dynlib", "%s needs %s: error %d",
-			    obj->module.name, file, error);
-	}
-	free(path, M_TEMP);
-	if (error == 0)
-		obj->needed_done = true;
-	return (error);
+ static const char *const dirs[] = {
+  "", "sce_module/", "/system/common/lib/", "/system/priv/lib/"
+ };
+ struct sce_obj *dep;
+ const char *file, *slash;
+ char *path, from[256], to[256];
+ size_t stem, module_stem, dirlen;
+ int i, d, pass, len, error = ENOENT, first_error = 0;
+ sce_dynlib_escape(from, sizeof(from), obj->module.name, SCE_DYNLIB_NAME_MAX);
+ sce_dynlib_escape(to, sizeof(to), name, SCE_DYNLIB_NAME_MAX);
+ log(LOG_WARNING, "sce: pid %d: dynlib: eager by data import: %s needs %s\n",
+     td->td_proc->p_pid, from, to);
+ slash = strrchr(obj->path, '/');
+ dirlen = slash != NULL ? slash - obj->path + 1 : 0;
+ path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+ for (pass = 0; pass < 2; pass++) {
+  for (i = 0; i < obj->nneeded_files; i++) {
+   file = obj->needed_files[i];
+   module_stem = strlen(file);
+   if (module_stem >= 5 && strcmp(file + module_stem - 5, ".sprx") == 0) module_stem -= 5;
+   else if (module_stem >= 4 && strcmp(file + module_stem - 4, ".prx") == 0) module_stem -= 4;
+   bool exact = strlen(name) == module_stem && strncmp(file, name, module_stem) == 0;
+   if (exact != (pass == 0)) continue;
+   stem = strlen(file);
+   if (stem >= 4 && strcmp(file + stem - 4, ".prx") == 0) stem -= 4;
+   for (d = 0; d < (int)nitems(dirs); d++) {
+    if (dirs[d][0] == '/' && file[stem] != '\0')
+     len = snprintf(path, MAXPATHLEN, "%s%.*s.sprx", dirs[d], (int)stem, file);
+    else
+     len = snprintf(path, MAXPATHLEN, "%.*s%s%s", dirs[d][0] == '/' ? 0 :
+         (int)dirlen, obj->path, dirs[d], file);
+    if (len < 0 || len >= MAXPATHLEN) {
+     if (first_error == 0) first_error = ENAMETOOLONG;
+     continue;
+    }
+    dep = sce_find_path(sp, path);
+    if (dep != NULL) continue;
+    error = sce_load_candidate(td, sp, path, SCE_ROLE_MODULE, name, &dep);
+    if (error == 0) goto out;
+    /* A broken unrelated function-only candidate cannot decide whether
+     * another declared filename provides this DATA identity. */
+    if (error != ENOTDIR && error != ENOENT && first_error == 0)
+     first_error = error;
+   }
+  }
+ }
+ error = first_error != 0 ? first_error : ENOENT;
+out:
+ free(path, M_TEMP);
+ return (error);
 }
 
-/* Newly appended objects are visited too; loaded cycles need no recursion. */
+/* Evidence-promoted libraries are eager only when actually declared by
+ * the executable. Each row records this evidence-supported scope; no
+ * process-name exception is used. The
+ * mandatory BOOT set remains separate from optional dependency eligibility. */
+static int
+sce_load_eager_needed(struct thread *td, struct sce_proc *sp,
+    struct sce_obj *obj)
+{
+ struct sce_obj *dep;
+ const char *file;
+ size_t stem;
+ u_int k;
+ int i, error;
+ if (!obj->is_exec) return (0);
+ for (i = 0; i < obj->nneeded_files; i++) {
+  file = obj->needed_files[i];
+  stem = strlen(file);
+  if (stem >= 5 && strcmp(file + stem - 5, ".sprx") == 0) stem -= 5;
+  else if (stem >= 4 && strcmp(file + stem - 4, ".prx") == 0) stem -= 4;
+  for (k = 0; k < nitems(sce_eager); k++) {
+   if (sce_eager[k].stage != EXEC_NEEDED || strlen(sce_eager[k].name) != stem ||
+       strncmp(file, sce_eager[k].name, stem) != 0 ||
+       sce_find_module(sp, sce_eager[k].name) != NULL)
+    continue;
+   error = sce_dynlib_load_path(td, sp, sce_eager[k].path, SCE_ROLE_MODULE, &dep);
+   if (error != 0) return (error);
+   if (strcmp(dep->module.name, sce_eager[k].name) != 0) return (ENOEXEC);
+  }
+ }
+ return (0);
+}
+
+/* DT_NEEDED is metadata, not a discovery request. Validate even unused
+ * filenames, so hostile metadata never becomes an implicit path escape. */
 static int
 sce_load_graph(struct thread *td, struct sce_proc *sp)
 {
-	struct sce_obj *obj;
-	int error;
+ struct sce_obj *obj;
+ const char *file, *provider;
+ int i, error;
+ TAILQ_FOREACH(obj, &sp->aspace->objs, link) {
+  if (obj->unloaded || obj->needed_done || !obj->pending)
+   continue;
+  for (i = 0; i < obj->nneeded_files; i++) {
+   file = obj->needed_files[i];
+   if (file[0] == '\0' || strchr(file, '/') != NULL ||
+       strstr(file, "..") != NULL || strlen(file) >= SCE_DYNLIB_NAME_MAX) {
+    sce_dynlib_refused(td, obj->path, "invalid lazy DT_NEEDED filename");
+    return (ENOEXEC);
+   }
+  }
+  error = sce_load_eager_needed(td, sp, obj);
+  if (error != 0) return (error);
+  while ((error = sce_dynlib_data_need(sp, obj, &provider)) == 0) {
+   error = sce_load_data_provider(td, sp, obj, provider);
+   if (error != 0) return (error);
+  }
+  if (error != ENOENT) return (error);
+  obj->needed_done = true;
+ }
+ return (0);
+}
 
-	TAILQ_FOREACH(obj, &sp->aspace->objs, link) {
-		if (obj->unloaded || obj->needed_done || !obj->pending)
-			continue;
-		error = sce_load_needed(td, sp, obj);
-		if (error != 0)
-			return (error);
-	}
-	return (0);
+static int
+sce_load_bootstrap(struct thread *td, struct sce_proc *sp)
+{
+ struct sce_obj *obj;
+ u_int i;
+ int error;
+ for (i = 0; i < nitems(sce_eager); i++) {
+  if (sce_eager[i].stage != BOOT ||
+      sce_find_module(sp, sce_eager[i].name) != NULL)
+   continue;
+  error = sce_dynlib_load_path(td, sp, sce_eager[i].path,
+      SCE_ROLE_MODULE, &obj);
+  if (error != 0)
+   return (error);
+ }
+ return (sce_load_graph(td, sp));
 }
 
 /* 599 dynlib_process_needed_and_relocate(void): the first thing libkernel's
@@ -249,7 +289,7 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 		error = sp->aspace->startup_error;
 		goto out;
 	}
-	error = exec == NULL ? ENOEXEC : sce_load_graph(td, sp);
+	error = exec == NULL ? ENOEXEC : sce_load_bootstrap(td, sp);
 	if (error == 0)
 		error = sce_dynlib_relocate_pending(td, sp);
 	/*
@@ -312,10 +352,12 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 			error = sce_load_graph(td, sp);
 		if (error == 0)
 			error = sce_dynlib_relocate_pending(td, sp);
+		if (error == 0)
+			error = sce_dynlib_bind_pending(td, sp, NULL);
 		/*
-		 * All or nothing: what this call loaded goes again. Only its
-		 * own objects were relocated, and only into each other or
-		 * into settled objects, so no older GOT points into them.
+		 * Late publication pins every old slot before any write and
+		 * cannot fail after its first store. On failure no older slot
+		 * points into these new objects, so rollback is safe.
 		 */
 		if (error != 0)
 			sce_dynlib_unload_after(td, sp, last);
@@ -334,8 +376,9 @@ out:
  * 595 dynlib_unload_prx(handle, flags, 0). The last reference retires the
  * handle: it is never handed out again (handles only grow), 591/592/608/649
  * and lookups by path or module name no longer see the object, and a later
- * 594 of the same file loads a fresh copy. The mapping stays (M2: real
- * unmapping), so code already bound to it keeps working.
+ * 594 of the same file loads a fresh copy. Bound PLT slots reset before
+ * retirement; live data references refuse last unload. Mappings remain
+ * retained for in-flight calls (actual unmapping/quiescence is future work).
  */
 int
 sys_dynlib_unload_prx(struct thread *td, struct dynlib_unload_prx_args *uap)
@@ -352,8 +395,15 @@ sys_dynlib_unload_prx(struct thread *td, struct dynlib_unload_prx_args *uap)
 		error = ESRCH;
 	else if (obj->is_libkernel && obj->refs == 1)
 		error = EBUSY;
-	else if (--obj->refs == 0)
-		obj->unloaded = true;
+	else if (obj->refs > 1)
+  obj->refs--;
+ else {
+  error = sce_dynlib_bind_pending(td, sp, obj);
+  if (error == 0) {
+   obj->refs = 0;
+   obj->unloaded = true;
+  }
+ }
 	sx_xunlock(&sp->aspace->lock);
 	return (error);
 }

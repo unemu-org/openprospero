@@ -1420,8 +1420,8 @@ def guest_checks(r, manifest):
             "594 of a device fails EACCES",
             "594 from a noexec mount fails EACCES",
             "594 of a directory fails EACCES",
-            "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 3)",
-            "594 again loads a fresh copy with a new handle; code bound to the old one still runs",
+            "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 5)",
+            "594 again loads a fresh copy with a new handle; PLT binds to the new uninitialized copy",
         ]:
             r.check(f"dynlib hardening: {what}", what in dynlib_checks(dyn_out, "dynlib_test"), "")
 
@@ -1430,7 +1430,7 @@ def guest_checks(r, manifest):
             "exec entered libkernel, relocated its private dependency and reached AT_ENTRY",
             "libkernel preserves argc, argv and their terminator",
             "libkernel preserves envp, AT_ENTRY, AT_BASE and 16 KiB auxv",
-            "592 get_list: exec, libkernel, testmod and libkernel-only bootdep",
+            "592 get_list: exec, libkernel, two bootstrap objects and two explicit loads",
             "repeated 599 preserves objects, refs and relocated imports",
             "595 refuses the last exec libkernel reference with EBUSY",
             "594 of a libkernel alias reuses handle 8193",
@@ -1451,30 +1451,38 @@ def guest_checks(r, manifest):
         # op-s98.6: our own missing imports; the native observer waits for
         # exact child statuses and checks its personality/allocation count.
         o = r.sh(f"cd /root/orbis; {J} ./exec_errno_native unresolved /root/orbis/dynlib/unresolved_test;"
-                 " echo unresolved-rc=$?")
-        r.check("M2 unresolved JMP_SLOT: 599 succeeds, exact sentinels, only callers die SIGBUS",
+                 " echo unresolved-rc=$?", kernel=True)
+        r.check("M2 unresolved JMP_SLOT: 599 succeeds, PLT continuations, only callers die SIGBUS",
                 rc_of(o).get("unresolved-rc") == 0
                 and result_of(o).get("unresolved-result") ==
                 "observe exit 0, two SIGBUS, native parent alive, no sce_dynlib leak"
-                and len(re.findall(r"^unresolved: 599 success, both JMPREL sentinels exact$", o, re.M)) == 3
+                and len(re.findall(r"^unresolved: 599 success, both JMPREL slots at PLT continuation$", o, re.M)) == 3
                 and len(re.findall(r"^unresolved: wrapper PLT bindings match real exports$", o, re.M)) == 3
-                and len(re.findall(r"^unresolved: later 594 provider and repeated 599 preserve sentinels$", o, re.M)) == 3
+                and len(re.findall(r"^unresolved: later 594 binds old imports; unload restores resolver$", o, re.M)) == 3
                 and len(re.findall(r"^unresolved: strong DATA and weak imports still refused ENOENT$", o, re.M)) == 3,
                 o)
-        o = r.sh("chmod 000 /tmp/needed-denied/op-unreadable.prx && "
+        from dynlib_oracle import nid
+        r.check("T2 lazy-miss: one diagnostic per called import before SIGBUS",
+                all(len(re.findall(r"^dynlib lazy-miss testmod testmod " + re.escape(nid(name)) +
+                    r" pid [0-9]+ comm unresolved_test$", o, re.M)) == 1
+                    for name in ("m2_missing_first", "m2_missing_second")), o)
+        o = r.sh("chmod 000 /tmp/needed-denied/op-unreadable.prx /tmp/data-auto/unreadable.prx && "
                  f"(cd /root/orbis/dynlib; {J} ./needed_test); echo needed-rc=$?",
                  kernel=True)
-        r.check("T2 needed modules: missing sentinel, filename selection and EACCES rollback",
+        r.check("T2 lazy modules: arrival binding, unload reset, DATA alias/eager/refusal and EACCES",
                 rc_of(o).get("needed-rc") == 0
                 and all(line_in(o, line) for line in (
-                    "needed: missing startup module skipped, exact sentinels stable",
-                    "needed: DT_NEEDED testmod2.prx selected and bound module testmod",
-                    "needed: unreadable dependency fails EACCES and rolls back")), o)
-        r.check("T2 missing module diagnostic is delivered once despite repeated 599",
-                # Count kernel emissions, not syslogd's timestamped console
-                # mirrors, which may arrive inside the same dmesg slice.
-                len(re.findall(r"^sce: pid [0-9]+: dynlib missing-module: "
-                               r"unresolved needs op-absent\.prx$", o, re.M)) == 1, o)
+                    "needed: provider absent at main, import unresolved",
+                    "needed: absent DATA provider refused and rolled back",
+                    "needed: explicit provider load binds existing executable PLT",
+                    "needed: unload resets executable PLT to resolver",
+                    "needed: initially resolved RELA JMP_SLOT resets and rebinds replacement provider",
+                    "needed: DATA provider eagerly loaded; live DATA prevents unload",
+                    "needed: DATA alias found after unreadable and malformed unrelated candidates",
+                    "needed: explicit unreadable provider fails EACCES")), o)
+        r.check("T2 DATA refusal supplies eager-learning evidence",
+                len(re.findall(r"^sce: pid [0-9]+: dynlib: eager by data import: "
+                               r"unresolved needs op-absent$", o, re.M)) == 1, o)
         o = r.sh(f"cd /root/orbis/dynlib; M2_ENTRY=ok {J} ./dynlib_test.self m2 self;"
                  " echo wrapped-dynlib-rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("M2 dynamic fake SELF runs through libkernel and passes every dynlib check",

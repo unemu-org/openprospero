@@ -15,15 +15,15 @@ static struct {
 
 int main(void)
 {
-	int handles[3], f;
+	int handles[8], f;
 	u64 count = 0;
 	int (*cookie)(void) = 0;
 	i64 r;
 
-	r = sc6(592, (i64)handles, 3, (i64)&count, 0, 0, 0, &f);
-	if (f || r != 0 || count != 3 || handles[0] != 0 || handles[1] != 8193)
+	r = sc6(592, (i64)handles, 8, (i64)&count, 0, 0, 0, &f);
+	if (f || r != 0 || count != 6 || handles[0] != 0 || handles[1] != 8193)
 		return (1);
-	r = sc6(591, handles[2], (i64)"bootdep_cookie", (i64)&cookie, 0, 0, 0, &f);
+	r = sc6(591, handles[4], (i64)"bootdep_cookie", (i64)&cookie, 0, 0, 0, &f);
 	if (f || r != 0 || cookie == 0 || cookie() != 0x53454c46 ||
 	    testkernel_cookie() != 0x53454c46)
 		return (2);

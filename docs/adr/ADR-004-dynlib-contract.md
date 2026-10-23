@@ -35,3 +35,7 @@ If experiments on the console contradict this reading.
 - [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
 - [04 Loader and dynlib](../architecture/04-loader-dynlib.md).
 - Spike S04 (`op-5ry.8`): [s04-dynlib.md](../research/s04-dynlib.md).
+
+## Amendment 2026-10-23 (owner decision, op-mol.42)
+
+Mapping and relocation stay kernel-owned, now including late binding: a provider loaded later is published into objects that were relocated earlier. Which modules exec maps is one documented, evidence-based policy (`runtime/policies/dynlib-eager.def`). It starts from the library set measured on retail with an empty preload (libkernel, libSceLibcInternal, libSceSysmodule). Further rows are added only on `lazy-miss` evidence, each with an explicit scope. No caller exception and no generic DT_NEEDED traversal replaces evidence. Original userspace owns initializer ordering and arguments. Resolver diagnostics use an Orbis-private operation of the existing 601 path and ordinary signal delivery, with no FreeBSD hook. Details: chapter 04, amendment 2026-10-23.

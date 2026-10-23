@@ -28,6 +28,8 @@
 
 /* mdbg_service (601) operation that prints text (ps4-abi-console-run ps4abi.c). */
 #define	SCE_MDBG_OUT_TEXT	7
+/* OpenProspero-private resolver diagnostic; never claimed as a Sony opcode. */
+#define	SCE_MDBG_LAZY_MISS	0x4f504c54
 /* Longest line copied in from user space, terminating NUL included. */
 #define	SCE_MDBG_LINE_MAX	1024
 

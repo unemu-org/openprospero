@@ -11,10 +11,14 @@
 extern int sceSysmoduleLoadModuleInternal(unsigned int);
 extern int sceNpArchInit(void);
 extern int sceNpCheckNpAvailability(void);
-/* Import references only: these functions are NEVER called by our title. */
-__attribute__((used)) static int (*volatile np_imports[])(void) = {
-    sceNpCheckNpAvailability, sceNpArchInit
-};
+/* PLT references only: never call these, and do not introduce an eager DATA
+ * import by putting function addresses in an initialized pointer array. */
+static void np_import_references(void)
+{
+    unsigned long address;
+    __asm__ volatile("lea sceNpCheckNpAvailability@PLT(%%rip), %0" : "=r"(address));
+    __asm__ volatile("lea sceNpArchInit@PLT(%%rip), %0" : "=r"(address));
+}
 static struct np_snapshot at_main, before_load, after_load;
 
 static const char *name(unsigned k)
@@ -109,6 +113,7 @@ int main(void)
 {
     /* First main action: capture before logger setup or a Sysmodule call. */
     np_capture(&at_main, 2);
+    np_import_references();
     const struct experiment e = { "t2_np_startup", experiment, 0 };
     int publish = 0;
     if (ps4abi_host_open() && ps4abi_host_log_ok()) publish = ps4abi_host_run(&e);

@@ -140,9 +140,10 @@ int run_case(int which) {
   if (which==39) { obj.needed[1]=obj.needed[0]; obj.needed[1].id=2; obj.nneeded=2; }
  }
  if (which==38) { provider.module.name="other"; obj.needed_skipped[1]=true; }
+ if (which==40) { obj.rela=&jumps[0]; obj.njmprel=SCE_DYNLIB_MAX_JMPREL; }
  error=sce_dynlib_relocate(&td,&sp,&obj);
- if (which==1 || which==2 || which==3 || which==12 || which==4 || which==13 ||
-     (which>=16 && which<=35) || which==37 || which==38) {
+ if (which==1 || which==2 || which==3 || which==12 || which==13 ||
+     (which>=16 && which<=34) || which==37) {
   CHECK(error==ENOENT && slots[0]==0 && !obj.relocated);
   CHECK(provider_logs==0);
   if (which==2 || which==3 || which==12) CHECK(!strcmp(event,"unresolved-data"));
@@ -154,27 +155,26 @@ int run_case(int which) {
    CHECK(!strncmp(message,long_module,63));
    CHECK(!strcmp(message+63,": CCCCCCCCCCC#A#B relocation type 6"));
   }
- } else if (which>=5 && which<=8) {
+ } else if ((which>=5 && which<=7) || which==40) {
   CHECK(error==ENOEXEC && slots[0]==0 && !obj.relocated);
+ } else if (which==8) {
+  CHECK(error==0 && obj.relocated && obj.nplt_rela==1);
+  CHECK(obj.plt_rela[0]==0 && obj.plt_compact[0] && slots[0]==0x20000);
  } else {
   CHECK(error==0 && obj.relocated);
-  CHECK(slots[0]==UINT64_C(0xeffffffe00000000));
-  CHECK(slots[2]==UINT64_C(0xeffffffe00000002));
+  CHECK(slots[0]==UINT64_C(0x20000));
+  CHECK(slots[2]==UINT64_C(0x20020));
   CHECK(slots[3]==obj.base+0x4321);
-  CHECK(slots[1]==(which==10 ? 0 : which==11 || which==36 || which==39 ? UINT64_C(0xeffffffe00000001) :
+  CHECK(slots[1]==(which==10 ? 0 : which==11 || which==4 || which==35 || which==36 || which==38 || which==39 ? UINT64_C(0x20010) :
    which==15 ? 0x11234+19 : 0x11234));
   CHECK(writes==4);
-  CHECK(provider_logs==((which==36 || which==39) ? 1 : 0));
-  if (which==36 || which==39) {
-   CHECK(!strcmp(message,"importer needs provider") && obj.provider_logged[0]);
-   if (which==39) CHECK(obj.provider_logged[1]);
-  }
+  CHECK(provider_logs==0);
   CHECK(sce_dynlib_relocate(&td,&sp,&obj)==0 && writes==4);
-  CHECK(provider_logs==((which==36 || which==39) ? 1 : 0));
+  CHECK(provider_logs==0);
   if (which==0) {
    exp.st_name=33; /* provider now has the export for slot 0 */
    CHECK(sce_dynlib_relocate(&td,&sp,&obj)==0 && writes==4);
-   CHECK(slots[0]==UINT64_C(0xeffffffe00000000));
+   CHECK(slots[0]==UINT64_C(0x20000));
   }
  }
  return 0;
@@ -208,7 +208,11 @@ class ProductionRelocations(unittest.TestCase):
         sys_source = (SCE / "sce_dynlib_sys.c").read_text()
         find_path = sys_source[sys_source.index("static struct sce_obj *\nsce_find_path"):
                                sys_source.index("static struct sce_obj *\nsce_find_module")]
-        c.write_text(SHIM + defines + "\n" + structures + helpers + symbols + escape + relocate + find_path + API)
+        plt = """
+static void sce_dynlib_plt_record(struct thread *t,struct sce_obj *o,const Elf64_Rela *r,size_t i) { o->plt_cont[i]=0x20000+i*16; }
+static int sce_dynlib_plt_setup(struct thread *t,struct sce_proc *s,struct sce_obj *o) { return 0; }
+"""
+        c.write_text(SHIM + defines + "\n" + structures + plt + helpers + symbols + escape + relocate + find_path + API)
         lib = c.with_suffix(".so")
         subprocess.run([cc, "-shared", "-fPIC", "-O2", "-Wall", "-Werror",
                         "-I", str(ROOT / "kernel/sys"), str(c),
@@ -223,7 +227,7 @@ class ProductionRelocations(unittest.TestCase):
         cases = ["JMPREL index not symbol or unresolved ordinal", "weak unresolved refusal",
                  "strong GLOB_DAT refusal", "strong R64 refusal", "absent provider",
                  "invalid string", "invalid symbol index", "invalid writable target",
-                 "JMP_SLOT outside JMPREL", "resolved weak", "resolved address zero",
+                 "JMP_SLOT in RELA gets private ordinal", "resolved weak", "resolved address zero",
                  "wrong export library", "missing TLS", "failed provider excluded",
                  "pending provider included", "resolved R64 addend",
                  *[f"unresolved binding {b} refused" for b in range(3, 16)],
@@ -233,15 +237,15 @@ class ProductionRelocations(unittest.TestCase):
                  "absent provider R64 refusal", "absent provider TLS refusal",
                  "module with no DT_NEEDED fails", "recorded skipped provider succeeds once",
                  "failed provider overrides skipped marker", "unrelated skip cannot authorise import",
-                 "duplicate module names log only once"]
+                 "duplicate module names log only once", "combined PLT ordinal limit"]
         for i, name in enumerate(cases):
             with self.subTest(name=name):
                 self.assertEqual(self.lib.run_case(i), 0, "C harness failure line")
 
-    def test_declared_provider_with_wrong_loaded_identity_fails(self):
+    def test_declared_absent_provider_defers(self):
         self.assertEqual(self.lib.run_case(4), 0)
 
-    def test_import_without_dt_needed_fails(self):
+    def test_import_metadata_defers_without_filename(self):
         self.assertEqual(self.lib.run_case(35), 0)
 
     def test_failed_startup_provider_reused_by_path_fails(self):
@@ -250,6 +254,19 @@ class ProductionRelocations(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("M2_FIXTURE_DIR"), "set M2_FIXTURE_DIR after build_dynlib")
 class OwnFixture(unittest.TestCase):
+    def test_rela_jump_fixture_preserves_target_and_native_ordinals(self):
+        root = Path(os.environ["M2_FIXTURE_DIR"])
+        module = Image(root / "rela-parent.prx")
+        tags = dict(module.tags)
+        relas = [struct.unpack_from("<QQq", module.dynlib, off) for off in
+                 range(tags[0x6100002f], tags[0x6100002f] + tags[0x61000031], 24)]
+        jumps = [struct.unpack_from("<QQq", module.dynlib, off) for off in
+                 range(tags[0x61000029], tags[0x61000029] + tags[0x6100002d], 24)]
+        moved, = [r for r in relas if r[1] & 0xffffffff == 7]
+        self.assertTrue(module.syms[moved[1] >> 32][0].startswith(nid("testmod_add") + "#"))
+        self.assertIn((moved[0], 0, moved[2]), jumps)
+        self.assertNotEqual(moved[0], 0)
+
     def test_late_provider_matches_import_identity_and_exports(self):
         root = Path(os.environ["M2_FIXTURE_DIR"])
         module = Image(root / "unresolved.prx")

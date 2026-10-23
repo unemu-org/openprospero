@@ -148,7 +148,54 @@ _start:
 	syscall
 	jc	.Lfail
 #endif
-	/* Only libkernel needs bootdep: 599 must visit both exec roots. */
+	movq $592, %rax
+	movq %rsp, %rdi
+	movq $4, %rsi
+	leaq 16(%rsp), %rdx
+	syscall
+	jc .Lfail
+	cmpq $4, 16(%rsp)
+	jne .Lfail
+	cmpl $0, (%rsp)
+	jne .Lfail
+	cmpl $8193, 4(%rsp)
+	jne .Lfail
+	cmpl $1, 8(%rsp)
+	jne .Lfail
+	cmpl $2, 12(%rsp)
+	jne .Lfail
+	movq $4, %rax
+	movq $1, %rdi
+	leaq .Lbootstrap(%rip), %rsi
+	movq $.Lbootstrap_end-.Lbootstrap, %rdx
+	syscall
+	/* Own runtime follows the new ABI: non-bootstrap modules are explicit
+	 * loads, never an implicit traversal of our DT_NEEDED graph. */
+	movq $594, %rax
+	leaq .Lbootpath(%rip), %rdi
+	xorq %rsi, %rsi
+	leaq 24(%rsp), %rdx
+	xorq %r10, %r10
+	syscall
+	jnc .Lbootloaded
+	cmpq $2, %rax
+	jne .Lfail
+	movq $594, %rax
+	leaq .Lprivbootpath(%rip), %rdi
+	xorq %rsi, %rsi
+	leaq 24(%rsp), %rdx
+	xorq %r10, %r10
+	syscall
+	jc .Lfail
+.Lbootloaded:
+	movq $594, %rax
+	leaq .Ltestpath(%rip), %rdi
+	xorq %rsi, %rsi
+	leaq 24(%rsp), %rdx
+	xorq %r10, %r10
+	syscall
+	jc .Lfail
+
 	call	bootdep_cookie@PLT
 	cmpl	$0x53454c46, %eax
 	jne	.Lfail
@@ -173,6 +220,15 @@ testkernel_cookie:
 	ret
 	.size	testkernel_cookie,.-testkernel_cookie
 	.section .rodata
+.Lbootpath:
+	.asciz "/system/common/lib/bootdep.sprx"
+.Lprivbootpath:
+	.asciz "/system/priv/lib/bootdep.sprx"
+.Ltestpath:
+	.asciz "/root/orbis/dynlib/testmod.prx"
+.Lbootstrap:
+	.ascii "self-entry: 599 bootstrap exactly policy, other dependencies absent\n"
+.Lbootstrap_end:
 .Lbefore:
 	.ascii	"self-entry: libkernel before 599\n"
 .Lbefore_end:

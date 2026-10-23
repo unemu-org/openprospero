@@ -15,6 +15,11 @@ The old observer source/build/order machinery is removed. No kernel fix is made.
 
 The eboot keeps real, uncalled import references to `sceNpCheckNpAvailability`
 from NpManager and `sceNpArchInit` from NpCommon. **Neither is called.** Only
+PLT address references (`lea name@PLT`) are retained: the old function-pointer
+array introduced DATA relocations and therefore exercised the owner's
+eager-DATA refusal instead of ordinary preload. The verifier now requires
+exact JUMP_SLOT imports. This source revision needs a new binary/VM identity;
+earlier retail run hashes remain historical. Only
 ordinary system-library dependencies remain; no own PRX, observer import or
 post-link dependency reordering is used. The standard kit eboot helper builds
 it, and the verifier checks the exact dependency set and encoded import identities.

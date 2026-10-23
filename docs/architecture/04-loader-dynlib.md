@@ -213,3 +213,15 @@ dynamic tables keeps the direct entry. Structural image errors give `ENOEXEC` be
 address space is destroyed (a shared choice of the code segment for the preflight and the loader);
 the remaining PHDR-only checks still to be moved: `op-s98.18`. Setting `p_sysent` precedes
 `exec_map_stack`, and the fixed 2 MiB stack is created before the arguments and auxv are copied (op-s98.14).
+
+- **2026-10-23, eager and lazy modules (op-mol.42, owner decision).** DT_NEEDED alone no longer maps a module at exec. Initial 599 maps the executable plus the rows of one evidence-labelled table, `runtime/policies/dynlib-eager.def`:
+  - `libkernel`, `libSceLibcInternal` and `libSceSysmodule`, measured on retail. An own title whose ProcParam name empties the Sysmodule preload (TMPS10058) reaches `main` with exactly these three libraries and the executable.
+  - `libSceHmd`, promoted from a `lazy-miss` in SysCore and scoped to executables that declare it. Every later promotion is one row that names its evidence and scope.
+
+  Original libkernel and Sysmodule perform every other load themselves (the Sysmodule preload and explicit loads), with their own initializers and arguments. This is why ShellCore no longer starts libSceNpManager in mode 0 at startup: the system preload filters NP out, and ShellCore loads it itself in mode 1, as on retail.
+  - Function imports stay on validated PLT continuations until their provider arrives. Every successful provider load binds the pending imports of already-loaded objects, as measured on retail (TMPS10056). Unload puts the slots back on the resolver, including JMP_SLOT relocations found in RELA.
+  - DATA and TLS imports cannot wait: their provider is loaded during relocation and logged.
+  - An unresolved call goes through our own resolver stub, a sealed RX page, and the Orbis-private 601 operation `OPLT`. The call logs `dynlib lazy-miss <module> <library> <nid> pid <pid> comm <name>` once, then delivers SIGBUS/BUS_OBJERR. That log line is the evidence for promoting a module to the eager table.
+  - No FreeBSD change is involved. The exact retail exception record and the complete exec selector remain unestablished.
+
+  Research: `docs/research/t2-dynlib-startup.md`, `t2-preload-param.md`, `t2-np-alloc.md`.

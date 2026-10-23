@@ -46,7 +46,7 @@ def compile_reader(out, cc, image_source=None):
 struct sce_libref { const char *name; uint16_t id, version; };
 struct sce_obj {
  TAILQ_ENTRY(sce_obj) link;
- uint64_t base, init, fini;
+ uint64_t base, init, fini, pltgot;
  char *dynlib; size_t dynlib_size;
  const char *strtab; size_t strsz;
  const Elf64_Sym *symtab; size_t nsyms;

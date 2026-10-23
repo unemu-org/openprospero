@@ -129,7 +129,7 @@ class ModuleInfo(unittest.TestCase):
         handlers = source[source.index("static const char *\nsce_module_filename("):
                           source.index("/* 649 dynlib_get_obj_member")]
         module_lookup = source[source.index("static struct sce_obj *\nsce_find_module("):
-                               source.index("/* Discover one object's direct dependencies")]
+                               source.index("/* DATA cannot hold")]
         source = (SCE / "sce_dynlib.c").read_text()
         lookup = source[source.index("struct sce_obj *\nsce_dynlib_find_handle("):
                         source.index("/* --- NID")]

@@ -17,10 +17,12 @@ uint64_t unresolved_value(int second)
 {
 	const unsigned char *plt;
 
-	if (second)
+	if (second & 1)
 		__asm__("leaq testmod_name_ok@PLT(%%rip), %0" : "=r"(plt));
 	else
 		__asm__("leaq testmod_add@PLT(%%rip), %0" : "=r"(plt));
+	if (second & 2)
+		return ((uint64_t)(plt + 6));
 	/* x86-64 PLT: jmp *disp32(%rip). Check before interpreting it. */
 	if (plt[0] != 0xff || plt[1] != 0x25)
 		return (0);

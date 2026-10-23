@@ -15,7 +15,7 @@ static struct {
 
 int main(void)
 {
-	int f, handles[4];
+	int f, handles[8];
 	u64 count = 0;
 	i64 type;
 
@@ -25,8 +25,8 @@ int main(void)
 	if (testkernel_cookie() != (type == 0 ? 0x53454c46 : 0x5359534b))
 		return (2);
 	/* Only one libkernel, still pinned at 8193, plus its bootdep. */
-	if (sc6(592, (i64)handles, 4, (i64)&count, 0, 0, 0, &f) != 0 ||
-	    f || count != 3 || handles[0] != 0 || handles[1] != 8193)
+	if (sc6(592, (i64)handles, 8, (i64)&count, 0, 0, 0, &f) != 0 ||
+	    f || count != 6 || handles[0] != 0 || handles[1] != 8193)
 		return (3);
 	out(type == 0 ? "kernel-profile: title libkernel\n" :
 	    "kernel-profile: system libkernel_sys\n");

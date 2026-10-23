@@ -101,8 +101,10 @@ def expected(directory):
     return [
         obj(0, exe, 1, off),
         obj(8193, libkernel, 0, 0),
-        obj(1, mod, 0, 0),
-        obj(2, bootdep, 0, 0),
+        obj(1, Image(os.path.join(system_lib, "libSceLibcInternal.sprx")), 0, 0),
+        obj(2, Image(os.path.join(system_lib, "libSceSysmodule.sprx")), 0, 0),
+        obj(3, bootdep, 0, 0),
+        obj(4, mod, 0, 0),
         f"<118>sce.dynlib bind testmod_add testmod+{hex(mod.export('testmod_add'))} "
         f"testmod_name_ok testmod+{hex(mod.export('testmod_name_ok'))}",
         f"<118>sce.dynlib tls tls_value tp-{hex(off - exe.elf_symbol('tls_value'))} "

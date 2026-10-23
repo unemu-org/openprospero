@@ -7,6 +7,7 @@ or Sony code is executed. See also the bootdep variants in build_dynlib.
 import ctypes as C
 import errno
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -28,11 +29,14 @@ SHIM = r"""
 #define MAXPATHLEN 1024
 #define SCE_DYNLIB_NAME_MAX 256
 #define M_TEMP 0
+#define LOG_WARNING 1
+#define log(...) ((void)0)
+struct proc { int p_pid; };
 #define M_WAITOK 0
 #define nitems(a) (sizeof(a) / sizeof((a)[0]))
 #define malloc(n, type, flags) malloc(n)
 #define free(p, type) free(p)
-struct thread { int unused; };
+struct thread { struct proc *td_proc; };
 struct sce_libref { const char *name; };
 struct sce_obj {
  TAILQ_ENTRY(sce_obj) link;
@@ -42,7 +46,7 @@ struct sce_obj {
  bool needed_skipped[8];
  const char *needed_files[8];
  int nneeded_files;
- bool unloaded, pending, needed_done;
+ bool unloaded, pending, needed_done, is_exec;
 };
 struct sce_aspace { TAILQ_HEAD(, sce_obj) objs; };
 struct sce_proc { struct sce_aspace *aspace; };
@@ -57,12 +61,19 @@ static struct {
  int error;
 } files[16];
 static int nfiles, nprobes, nloaded, refused, missing;
+static bool require_data;
 static char probes[32][MAXPATHLEN], loaded[16][MAXPATHLEN];
 static void sce_dynlib_refused(struct thread *td, const char *path, const char *why) {
  refused++; snprintf(refusal_name, sizeof(refusal_name), "%s", path);
 }
 static void sce_dynlib_missing(struct thread *td, const char *module, const char *file) { missing++; }
 static void sce_unsupported(struct thread *td, const char *area, const char *fmt, ...) {}
+static void sce_dynlib_escape(char *d,size_t n,const char *s,size_t l) { snprintf(d,n,"%s",s); }
+static int sce_dynlib_data_need(struct sce_proc *s,struct sce_obj *o,const char **n) {
+ if(!require_data)return ENOENT;struct sce_obj *p;
+ TAILQ_FOREACH(p,&s->aspace->objs,link) if(!strcmp(p->module.name,needed_module))return ENOENT;
+ *n=needed_module;return 0;
+}
 static int sce_dynlib_load_path(struct thread *td, struct sce_proc *proc,
  const char *path, enum sce_exec_role role, struct sce_obj **objp) {
  if (nprobes >= 32 || role != SCE_ROLE_MODULE) abort();
@@ -81,19 +92,30 @@ static int sce_dynlib_load_path(struct thread *td, struct sce_proc *proc,
  }
  return ENOENT;
 }
+static int sce_load_candidate(struct thread *t,struct sce_proc *s,const char *p,enum sce_exec_role r,const char *n,struct sce_obj **o) {
+ for(int i=0;i<nfiles;i++) if(!strcmp(files[i].path,p)) {
+  if(files[i].error)return files[i].error;
+  if(strcmp(files[i].name,n))return ENOENT;
+  return sce_dynlib_load_path(t,s,p,r,o);
+ }
+ return ENOENT;
+}
 """
 
 API = r"""
 void reset(const char *path, const char *need) {
  memset(files, 0, sizeof(files)); memset(&root, 0, sizeof(root));
- nfiles=0; nprobes=0; nloaded=0; refused=0; missing=0;
+ nfiles=0; nprobes=0; nloaded=0; refused=0; missing=0; require_data=false;
  /* Python holds these strings until run_graph returns. */
  root.path=path; root.module.name="root"; root.needed_files[0]=need;
- root.nneeded_files=1; root.pending=true;
+ root.nneeded_files=1; root.pending=true; root.is_exec=true;
  strcpy(needed_module,"dep"); root.needed[0].name=needed_module; root.nneeded=1;
  TAILQ_INIT(&sp.aspace->objs); TAILQ_INSERT_TAIL(&sp.aspace->objs, &root, link);
 }
+void root_is_module(void) { root.is_exec=false; }
+void data_need(void) { require_data=true; }
 void second_need(const char *need) { root.needed_files[1]=need; root.nneeded_files=2; }
+void third_need(const char *need) { root.needed_files[2]=need; root.nneeded_files=3; }
 void add_file(const char *path, const char *name, const char *need, int error) {
  if (nfiles >= 16) abort();
  snprintf(files[nfiles].path, MAXPATHLEN, "%s", path);
@@ -101,6 +123,7 @@ void add_file(const char *path, const char *name, const char *need, int error) {
  snprintf(files[nfiles].needed, 256, "%s", need);
  files[nfiles++].error=error;
 }
+int run_bootstrap(void) { struct thread td={0}; return sce_load_bootstrap(&td,&sp); }
 int run_graph(void) { struct thread td={0}; return sce_load_graph(&td, &sp); }
 int probe_count(void) { return nprobes; }
 const char *probe_path(int i) { return probes[i]; }
@@ -130,20 +153,22 @@ class NeededPaths(unittest.TestCase):
         if not cc:
             raise RuntimeError("host clang required (CC)")
         source = (SCE / "sce_dynlib_sys.c").read_text()
-        dirs = source[source.index("static const char *const sce_module_dirs[]"):
-                      source.index("\nint\nsce_dynlib_load_path")]
+        dirs = source[source.index("enum sce_eager_stage"):source.index("\nstatic int\nsce_load_candidate")]
+        policy = (SCE.parents[3] / "runtime/policies/dynlib-eager.def").read_text()
+        dirs = dirs.replace('#include "../../../../runtime/policies/dynlib-eager.def"', policy)
         helpers = source[source.index("static struct sce_obj *\nsce_find_path"):
                          source.index("/* 599 dynlib_process_needed_and_relocate")]
         cfile = Path(cls.tmp.name) / "paths.c"
         cfile.write_text(SHIM + dirs + helpers + API)
         library = cfile.with_suffix(".so")
         subprocess.run([cc, "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-Wcast-qual", "-Wno-unused-parameter", str(cfile), "-o", str(library)], check=True)
+                        "-Wcast-qual", "-Wno-unused-parameter", "-Wno-unused-function", str(cfile), "-o", str(library)], check=True)
         cls.lib = C.CDLL(str(library))
         cls.lib.reset.argtypes = [C.c_char_p, C.c_char_p]
         cls.lib.need_module.argtypes = [C.c_char_p]
         cls.lib.refused_name.restype = C.c_char_p
         cls.lib.second_need.argtypes = [C.c_char_p]
+        cls.lib.third_need.argtypes = [C.c_char_p]
         cls.lib.add_file.argtypes = [C.c_char_p, C.c_char_p, C.c_char_p, C.c_int]
         for name in ("probe_path", "loaded_path"):
             getattr(cls.lib, name).argtypes = [C.c_int]
@@ -162,158 +187,93 @@ class NeededPaths(unittest.TestCase):
     def loaded(self):
         return [self.lib.loaded_path(i).decode() for i in range(self.lib.loaded_count())]
 
-    def test_each_directory_and_shadowing(self):
-        paths = ["/app0/dep.prx", "/app0/sce_module/dep.prx",
-                 "/system/common/lib/dep.sprx", "/system/priv/lib/dep.sprx"]
-        # Leave a different fixture at every later path. The first one must win;
-        # this includes common shadowing priv and a dependency present only in priv.
-        for first in range(len(paths)):
-            with self.subTest(first=paths[first]):
-                self.reset()
-                for path in paths[first:]:
-                    self.add(path)
-                self.assertEqual(self.lib.run_graph(), 0)
-                self.assertEqual(self.probes(), paths[:first + 1])
-                self.assertEqual(self.loaded(), [paths[first]])
-                self.assertEqual(self.lib.root_done(), 1)
-
-    def test_common_module_discovers_priv_only_dependency(self):
-        self.reset(need=b"parent.prx")
-        self.add("/system/common/lib/parent.sprx", b"parent", b"private_only.prx")
-        self.add("/system/priv/lib/private_only.sprx", b"private_only")
-        self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.loaded(), ["/system/common/lib/parent.sprx",
-                                        "/system/priv/lib/private_only.sprx"])
-        self.assertEqual(self.probes()[-4:], [
-            "/system/common/lib/private_only.prx",
-            "/system/common/lib/sce_module/private_only.prx",
-            "/system/common/lib/private_only.sprx",
-            "/system/priv/lib/private_only.sprx"])
-        # Completed graph discovery must not look up or load the files again.
-        count = self.lib.probe_count()
-        self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.lib.probe_count(), count)
-
-    def test_non_enoent_common_error_does_not_fall_through_to_priv(self):
-        for error in (errno.EACCES, errno.EIO, errno.ENOEXEC):
-            with self.subTest(error=error):
-                self.reset()
-                self.add("/system/common/lib/dep.sprx", error=error)
-                self.add("/system/priv/lib/dep.sprx")
-                self.assertEqual(self.lib.run_graph(), error)
-                self.assertEqual(self.probes()[-1], "/system/common/lib/dep.sprx")
-                self.assertEqual(self.loaded(), [])
-                self.assertEqual(self.lib.root_done(), 0)
-
-    def test_missing_dependency_exhausts_search(self):
-        self.reset()
-        self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.probes(), ["/app0/dep.prx", "/app0/sce_module/dep.prx",
-                                        "/system/common/lib/dep.sprx",
-                                        "/system/priv/lib/dep.sprx"])
-        self.assertEqual(self.lib.root_done(), 1)
-        self.assertEqual(self.lib.skipped(), 1)
-        self.assertEqual(self.lib.misses(), 1)
-        count = self.lib.probe_count()
-        self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.lib.probe_count(), count)
-        self.assertEqual(self.lib.misses(), 1)
-
-    def test_enotdir_falls_through_and_can_be_skipped(self):
-        self.reset()
-        self.add("/app0/dep.prx", error=errno.ENOTDIR)
-        self.add("/system/common/lib/dep.sprx")
-        self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.loaded(), ["/system/common/lib/dep.sprx"])
-        self.assertEqual(self.lib.skipped(), 0)
-        self.reset()
-        for path in ("/app0/dep.prx", "/app0/sce_module/dep.prx",
-                     "/system/common/lib/dep.sprx", "/system/priv/lib/dep.sprx"):
-            self.add(path, error=errno.ENOTDIR)
-        self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.lib.skipped(), 1)
-
-    def test_unmatched_module_name_is_not_recorded_as_skipped(self):
-        self.reset()
-        self.lib.need_module(b"different_identity")
-        self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.lib.skipped(), 0)
-
-    def test_unrelocated_provider_reused_by_path_is_not_a_skipped_need(self):
-        self.reset()
-        self.add("/app0/dep.prx")
-        self.assertEqual(self.lib.failed_path_reused(), 0)
-        self.assertEqual(self.lib.skipped(), 0)
-        self.assertEqual(self.loaded(), [])
-        self.assertEqual(self.probes(), [])
-
-    def test_missing_need_does_not_hide_later_file_or_error(self):
+    def test_dt_needed_never_discovers_even_existing_or_unreadable_files(self):
         for error in (0, errno.EACCES, errno.EIO, errno.ENOEXEC):
-            with self.subTest(error=error):
-                self.reset(need=b"absent.prx")
-                self.lib.second_need(b"present.prx")
-                self.add("/app0/present.prx", b"present", error=error)
-                self.assertEqual(self.lib.run_graph(), error)
-                self.assertEqual(self.lib.misses(), 1)
-                self.assertEqual(self.probes()[-1], "/app0/present.prx")
-                self.assertEqual(self.lib.root_done(), error == 0)
+            self.reset()
+            self.add("/app0/dep.prx", error=error)
+            self.assertEqual(self.lib.run_graph(), 0)
+            self.assertEqual(self.probes(), [])
+            self.assertEqual(self.loaded(), [])
+            self.assertEqual(self.lib.root_done(), 1)
 
-    def test_long_filename_and_truncated_path_are_errors(self):
-        self.reset(need=b"x" * 256)
-        self.assertEqual(self.lib.run_graph(), errno.ENAMETOOLONG)
-        self.assertEqual(self.lib.misses(), 0)
-        self.assertEqual(self.lib.refusals(), 1)
-        self.assertEqual(self.lib.refused_name(), b"x" * 256)
-        self.reset(path=b"/" + b"x" * 1018 + b"/exec")
-        self.assertEqual(self.lib.run_graph(), errno.ENAMETOOLONG)
-        self.assertEqual(self.probes(), [])
-        self.assertEqual(self.lib.refusals(), 1)
-        self.assertEqual(self.lib.refused_name(), b"dep.prx")
+    def test_bootstrap_matches_the_single_policy_table_and_does_not_walk_dependencies(self):
+        self.reset()
+        self.add("/system/common/lib/libSceLibcInternal.sprx", b"libSceLibcInternal", b"lazy-child.prx")
+        self.add("/system/common/lib/libSceSysmodule.sprx", b"libSceSysmodule")
+        self.add("/system/common/lib/lazy-child.sprx", b"lazy-child")
+        self.assertEqual(self.lib.run_bootstrap(), 0)
+        self.assertEqual(self.loaded(), ["/system/common/lib/libSceLibcInternal.sprx",
+                                        "/system/common/lib/libSceSysmodule.sprx"])
+        self.assertEqual(self.lib.run_bootstrap(), 0)
+        self.assertEqual(self.lib.loaded_count(), 2)
 
-    def test_filename_case_and_version_are_preserved(self):
-        for filename, identity in ((b"libSceSsl2", b"libSceSsl"),
-                                   (b"libSceJson2", b"libSceJson"),
-                                   (b"libSceLibreSsl", b"libSceLibreSSL")):
-            with self.subTest(filename=filename):
-                self.reset(need=filename + b".prx")
-                right = "/system/common/lib/" + filename.decode() + ".sprx"
-                self.add(right, identity)
-                self.add("/app0/" + identity.decode() + ".prx", identity)
-                self.assertEqual(self.lib.run_graph(), 0)
-                self.assertEqual(self.loaded(), [right])
-
-    def test_two_files_with_same_module_identity_both_load(self):
-        self.reset(need=b"manager.prx")
-        self.add("/app0/manager.prx", b"manager", b"sns.prx")
-        self.add("/app0/sns.prx", b"manager")
+    def test_data_alias_preview_does_not_map_unrelated_lazy_provider(self):
+        self.reset(need=b"unrelated.prx")
+        self.lib.second_need(b"alias.prx")
+        self.add("/app0/unrelated.prx", b"different-provider")
+        self.add("/app0/alias.prx", b"dep")
+        self.lib.data_need()
         self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.loaded(), ["/app0/manager.prx", "/app0/sns.prx"])
+        self.assertEqual(self.loaded(), ["/app0/alias.prx"])
 
-    def test_cycle_reuses_path(self):
-        self.reset(need=b"dep.prx")
-        self.add("/app0/dep.prx", b"dep", b"dep.prx")
+    def test_data_candidate_access_error_is_not_hidden(self):
+        self.reset()
+        self.add("/app0/dep.prx", b"dep", error=errno.EACCES)
+        self.lib.data_need()
+        self.assertEqual(self.lib.run_graph(), errno.EACCES)
+        self.assertEqual(self.loaded(), [])
+
+    def test_alias_search_keeps_errors_but_accepts_later_provider(self):
+        for valid in (False, True):
+            self.reset(need=b"unreadable.prx")
+            self.lib.second_need(b"malformed.prx")
+            self.lib.third_need(b"alias.prx")
+            self.add("/app0/unreadable.prx", error=errno.EACCES)
+            self.add("/app0/malformed.prx", error=errno.ENOEXEC)
+            if valid:
+                self.add("/app0/alias.prx", b"dep")
+            self.lib.data_need()
+            self.assertEqual(self.lib.run_graph(), 0 if valid else errno.EACCES)
+            self.assertEqual(self.loaded(), ["/app0/alias.prx"] if valid else [])
+
+    def test_promoted_policy_is_generic_and_requires_declared_dependency(self):
+        policy = (SCE.parents[3] / "runtime/policies/dynlib-eager.def").read_text()
+        rows = re.findall(r'SCE_EAGER\(EXEC_NEEDED, "([^"]+)", "([^"]+)", "([^"]+)"\)', policy)
+        self.assertLessEqual(len(rows), 8)
+        for name, path, evidence in rows:
+            self.assertIn("promoted: lazy-miss", evidence)
+            self.reset(need=(name+".prx").encode())
+            self.add(path, name.encode())
+            self.assertEqual(self.lib.run_graph(), 0)
+            self.assertEqual(self.loaded(), [path])
+            self.reset(need=(name+".prx").encode())
+            self.lib.root_is_module()
+            self.add(path, name.encode())
+            self.assertEqual(self.lib.run_graph(), 0)
+            self.assertEqual(self.loaded(), [])
+            self.reset(need=b"unrelated.prx")
+            self.add(path, name.encode())
+            self.assertEqual(self.lib.run_graph(), 0)
+            self.assertEqual(self.loaded(), [])
+
+    def test_bootstrap_error_is_not_silently_skipped(self):
+        self.reset()
+        self.add("/system/common/lib/libSceLibcInternal.sprx", b"libSceLibcInternal", error=errno.EACCES)
+        self.assertEqual(self.lib.run_bootstrap(), errno.EACCES)
+        self.assertEqual(self.loaded(), [])
+
+    def test_filename_validation_even_when_not_discovered(self):
+        for name in (b"", b"../dep", b"/system/priv/lib/dep", b"has..dots", b"x"*256):
+            self.reset(need=name)
+            self.assertEqual(self.lib.run_graph(), errno.ENOEXEC)
+            self.assertEqual(self.lib.refusals(), 1)
+            self.assertEqual(self.probes(), [])
+
+    def test_repeated_validation_does_not_change_membership(self):
+        self.reset(need=b"libkernel.prx")
         self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.loaded(), ["/app0/dep.prx"])
-
-    def test_libkernel_variant_reused_by_identity(self):
-        self.reset(need=b"runtime.prx")
-        self.add("/app0/runtime.prx", b"libkernel", b"libkernel.prx")
         self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.loaded(), ["/app0/runtime.prx"])
-
-    def test_sprx_suffix_is_not_duplicated(self):
-        self.reset(need=b"dep.sprx")
-        self.add("/system/priv/lib/dep.sprx")
-        self.assertEqual(self.lib.run_graph(), 0)
-        self.assertEqual(self.loaded(), ["/system/priv/lib/dep.sprx"])
-
-    def test_path_names_remain_refused(self):
-        for name in (b"", b"../dep", b"/system/priv/lib/dep", b"has..dots"):
-            with self.subTest(name=name):
-                self.reset(need=name)
-                self.assertEqual(self.lib.run_graph(), errno.ENOEXEC)
-                self.assertEqual(self.lib.refusals(), 1)
-                self.assertEqual(self.probes(), [])
+        self.assertEqual(self.loaded(), [])
 
 
 @unittest.skipUnless(os.environ.get("M2_FIXTURE_DIR"), "set M2_FIXTURE_DIR after build_dynlib")

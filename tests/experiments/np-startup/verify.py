@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "orbis"))
@@ -46,6 +47,22 @@ def inspect(elf):
         binding(e, name, provider, provider)
     return needed
 
+def inspect_plt(elf):
+    """Probe imports must not force eager DATA dependency handling."""
+    e = Image(elf)
+    tags = dict(e.tags)
+    for name in ("sceNpArchInit", "sceNpCheckNpAvailability"):
+        index = next(i for i, (s, sh, _) in enumerate(e.syms)
+                     if not sh and s.startswith(nid(name) + "#"))
+        uses = []
+        for ptr, size, jump in ((0x61000029, 0x6100002d, True), (0x6100002f, 0x61000031, False)):
+            for at in range(tags.get(ptr, 0), tags.get(ptr, 0) + tags.get(size, 0), 24):
+                _, info, _ = struct.unpack_from("<QQq", e.dynlib, at)
+                if info >> 32 == index:
+                    uses.append((jump, info & 0xffffffff))
+        if uses != [(True, 7)]:
+            raise ValueError("NP probe reference must be one JUMP_SLOT, never DATA: " + name)
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     for name in ("elf", "eboot", "out"):
@@ -53,6 +70,7 @@ if __name__ == "__main__":
     p.add_argument("--sdk", required=True, type=Path)
     a = p.parse_args()
     needed = inspect(a.elf)
+    inspect_plt(a.elf)
     module_hashes = {n + ".prx": hashlib.sha256((a.sdk / "src/modules" / (n + ".prx")).read_bytes()).hexdigest()
                      for n in ("libc", "libSceFios2")}
     a.out.write_text(json.dumps({"schema": 2, "experiment": "t2_np_startup", "title_id": "TMPS10055",

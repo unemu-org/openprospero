@@ -152,6 +152,19 @@ static void check(int bit, int ok, const char *what)
 /* --- the libkernel stand-in --------------------------------------------------------------- */
 
 #define AMD64_SET_FSBASE 129
+/* Own relative relocations retained to exercise partial-relocation failure
+ * without creating any provider DATA import. */
+__attribute__((used)) static const void *const relative_controls[] = {
+ &relative_controls[0], &relative_controls[1]
+};
+/* Observe the PLT's current binding without introducing DATA imports. */
+static u64 testmod_export(int second)
+{
+ const unsigned char *p;
+ if (second) __asm__("lea testmod_name_ok@PLT(%%rip), %0" : "=r"(p));
+ else __asm__("lea testmod_add@PLT(%%rip), %0" : "=r"(p));
+ return (*(const u64 *)(p + 6 + *(const int32_t *)(p + 2)));
+}
 static int handles[16];
 static u64 nhandles;
 static int testmod_handle = -1;
@@ -359,9 +372,9 @@ void s04_rtld(void)
 	tls_setup();
 
 	r = sc(592, (long)handles, 16, (long)&nhandles, 0, 0, 0, &f);
-	check(18, !f && nhandles == 4 && handles[0] == 0 && handles[1] == 8193 &&
-	    handles[2] == 1 && handles[3] == 2,
-	    "592 get_list: exec, libkernel, testmod and libkernel-only bootdep\n");
+	check(18, !f && nhandles == 6 && handles[0] == 0 && handles[1] == 8193 &&
+	    handles[2] == 1 && handles[3] == 2 && handles[4] == 3 && handles[5] == 4,
+	    "592 get_list: exec, libkernel, two bootstrap objects and two explicit loads\n");
 	/* A third 599 cannot change list order, references or relocated values. */
 	{
 		int again[16];
@@ -423,7 +436,7 @@ int main(void)
 	{
 		struct info_ex ie;
 		int h = testkernel_load_system_module();
-		int ok = h == 2 && info(h, &ie) == 0 && ie.ref_count == 2;
+		int ok = h == 3 && info(h, &ie) == 0 && ie.ref_count == 2;
 		if (h >= 0) {
 			r = sc(595, h, 0, 0, 0, 0, 0, &f);
 			ok &= !f && r == 0 && info(h, &ie) == 0 && ie.ref_count == 1;
@@ -460,7 +473,7 @@ int main(void)
 	module_info_tests((const char *)entry_ap[1]);
 
 	r = sc(591, testmod_handle, (long)"testmod_add", (long)&sym, 0, 0, 0, &f);
-	check(5, !f && r == 0 && sym != 0 && sym == (void *)testmod_add &&
+	check(5, !f && r == 0 && sym != 0 && sym == (void *)testmod_export(0) &&
 	      ((int (*)(int, int))sym)(2, 3) == 1005, "591 dlsym by name returns the bound import\n");
 	sym = 0;
 	r = sc(591, testmod_handle, (long)"ZZeejhEpSsc", (long)&sym, 0, 0, 0, &f);
@@ -572,7 +585,7 @@ int main(void)
 		e1 = sc(608, old, 1, (long)&ie, 0, 0, 0, &f) == 3 && f;
 		e2 = sc(595, old, 0, 0, 0, 0, 0, &f) == 3 && f;
 		sc(592, (long)handles, 16, (long)&n, 0, 0, 0, &f);
-		check(29, e1 && e2 && n == 3, "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 3)\n");
+		check(29, e1 && e2 && n == 5, "the last 595 retires the handle (608 and 595 ESRCH, 592 lists 5)\n");
 		{
 			struct module_info mi;
 			mi.size = sizeof(mi);
@@ -583,8 +596,9 @@ int main(void)
 		sc(594, (long)"/root/orbis/dynlib/testmod.prx", 0, (long)&h, 0, 0, 0, &f);
 		check(30, !f && h > old && info(h, &ie) == 0 && ie.ref_count == 1 &&
 		      sc(591, h, (long)"testmod_add", (long)&sym2, 0, 0, 0, &f) == 0 && !f &&
-		      sym2 != (void *)testmod_add && testmod_add(2, 3) == 1005,
-		      "594 again loads a fresh copy with a new handle; code bound to the old one still runs\n");
+		      sym2 == (void *)testmod_export(0) && testmod_add(2, 3) == 5,
+		      "594 again loads a fresh copy with a new handle; PLT binds to the new uninitialized copy\n");
+		testmod_handle = h;
 	}
 	{
 		struct info_ex ie;
@@ -607,10 +621,12 @@ int main(void)
 	}
 
 	/* Differential evidence: addresses relative to each object's base. */
+	struct info_ex final_info;
+	info(testmod_handle, &final_info);
 	put(&l, "<118>sce.dynlib bind testmod_add testmod+");
-	hex(&l, (u64)testmod_add - testmod_base);
+	hex(&l, testmod_export(0) - final_info.segments[0].addr);
 	put(&l, " testmod_name_ok testmod+");
-	hex(&l, (u64)testmod_name_ok - testmod_base);
+	hex(&l, testmod_export(1) - final_info.segments[0].addr);
 	end(&l);
 	put(&l, "<118>sce.dynlib tls tls_value tp-");
 	{
