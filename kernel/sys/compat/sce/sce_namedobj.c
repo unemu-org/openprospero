@@ -27,6 +27,7 @@ sce_namedobj_init(struct sce_namedobj_table *table)
 
 	TAILQ_INIT(&table->objects);
 	table->count = 0;
+	table->pending = 0;
 }
 
 /* The last sce_proc reference is gone: no lock or user access is needed. */
@@ -35,6 +36,7 @@ sce_namedobj_destroy(struct sce_namedobj_table *table)
 {
 	struct sce_namedobj *obj;
 
+	KASSERT(table->pending == 0, ("namedobj allocation still pending"));
 	while ((obj = TAILQ_FIRST(&table->objects)) != NULL) {
 		TAILQ_REMOVE(&table->objects, obj, link);
 		free(obj, M_SCE_NAMEDOBJ);
@@ -59,25 +61,35 @@ sys_orbis_namedobj_create(struct thread *td,
 		return (error);
 	sp = sce_proc_get(td->td_proc);
 	table = &sp->namedobjs;
+	/* Reserve before allocating: even unpublished entries fit under the cap. */
+	sx_xlock(&sp->lock);
+	if (table->count + table->pending >= SCE_NAMEDOBJ_MAX) {
+		sx_xunlock(&sp->lock);
+		return (EAGAIN);
+	}
+	table->pending++;
+	sx_xunlock(&sp->lock);
 	/* M_WAITOK must not stall deletes on sp->lock. */
 	obj = malloc(sizeof(*obj), M_SCE_NAMEDOBJ, M_WAITOK | M_ZERO);
 	strcpy(obj->name, name);
 	obj->object = uap->object;
 	obj->type = uap->type;
 	sx_xlock(&sp->lock);
-	/* Recheck capacity after allocation; another creator may have won. */
-	if (table->count >= SCE_NAMEDOBJ_MAX) {
-		sx_xunlock(&sp->lock);
-		free(obj, M_SCE_NAMEDOBJ);
-		return (EMFILE);
-	}
+	table->pending--;
 	/* Lowest free positive ID: deterministic reuse, bounded by count + 1.
+	 * A dense table can append in O(1), avoiding quadratic initial fill.
 	 * The sorted list and live limit keep IDs within the 16-bit ABI. */
-	id = 1;
-	TAILQ_FOREACH(next, &table->objects, link) {
-		if (next->id != id)
-			break;
-		id++;
+	next = TAILQ_LAST(&table->objects, sce_namedobj_head);
+	if (next == NULL || next->id == (int)table->count) {
+		id = table->count + 1;
+		next = NULL;
+	} else {
+		id = 1;
+		TAILQ_FOREACH(next, &table->objects, link) {
+			if (next->id != id)
+				break;
+			id++;
+		}
 	}
 	obj->id = id;
 	if (next != NULL)

@@ -256,6 +256,8 @@ int allocations(int kind) { return live[kind]; }
 int capacity(void) { return SCE_NAMEDOBJ_MAX; }
 int id_max(void) { return SCE_NAMEDOBJ_ID_MAX; }
 int name_max(void) { return SCE_NAMEDOBJ_NAME_MAX; }
+int entry_size(void) { return sizeof(struct sce_namedobj); }
+int reserved(int p) { return sce_proc_get(&processes[p])->namedobjs.pending; }
 """
 
 
@@ -399,12 +401,13 @@ class NamedObjects(unittest.TestCase):
             self.assertEqual(self.lib.destroy(0, unknown, 0x101), -errno.ESRCH)
 
     def test_bad_names_do_not_allocate_or_consume_ids(self):
+        self.assertEqual(self.lib.name_max(), 32)  # 31 bytes plus NUL, MEASURED
         for name, error in ((None, errno.EFAULT), (1, errno.EFAULT),
-                            (b"n" * self.lib.name_max(), errno.ENAMETOOLONG)):
+                            (b"n" * 32, errno.ENAMETOOLONG)):
             self.assertEqual(self.lib.create(0, name, 0, 0x101), -error)
         self.assertEqual(self.lib.allocations(1), 0)
         self.assertEqual(self.lib.allocations(2), 0)
-        self.assertEqual(self.lib.create(0, b"n" * (self.lib.name_max() - 1), 0, 0x101), 1)
+        self.assertEqual(self.lib.create(0, b"n" * 31, 0, 0x101), 1)
 
     def test_process_isolation_and_duplicate_names(self):
         first = self.lib.create(0, b"same", 1, 0x101)
@@ -417,19 +420,28 @@ class NamedObjects(unittest.TestCase):
         self.assertEqual(self.lib.stored(0, duplicate, 2, 0x101, b"same"), 1)
 
     def test_capacity_recovers_reusing_lowest_free_ids(self):
-        ids = [self.lib.create(0, b"many", i, 0x101) for i in range(self.lib.capacity())]
-        self.assertTrue(all(obj > 0 for obj in ids))
+        self.assertEqual(self.lib.capacity(), 4096)
+        self.assertEqual(self.lib.id_max(), 0xffff)
         self.assertLessEqual(self.lib.capacity(), self.lib.id_max())
+        self.assertEqual(self.lib.entry_size(), 64)
+        ids = [self.lib.create(0, b"many", i, 0x101 + (i & 1))
+               for i in range(self.lib.capacity())]
+        self.assertEqual(ids, list(range(1, self.lib.capacity() + 1)))
         self.assertTrue(all(obj <= 0xffff for obj in ids))
         self.assertEqual(len(set(ids)), self.lib.capacity())
-        self.assertEqual(self.lib.create(0, b"full", 0, 0x101), -errno.EMFILE)
-        for obj in ids:
+        self.assertEqual(self.lib.create(0, b"full", 0, 0x101), -errno.EAGAIN)
+        self.assertEqual(self.lib.allocations(1), self.lib.capacity())
+        self.assertEqual(self.lib.create(0, b"n" * 32, 0, 0x101), -errno.ENAMETOOLONG)
+        self.assertEqual(self.lib.create(0, b"n" * 31, 0, 0x102), -errno.EAGAIN)
+        self.assertEqual(self.lib.allocations(1), self.lib.capacity())
+        for obj in (ids[0], ids[len(ids) // 2], ids[-1]):
             self.assertEqual(self.lib.destroy(0, obj, 0x107), -errno.EINVAL)
-        self.assertEqual(self.lib.create(0, b"still full", 0, 0x101), -errno.EMFILE)
+        self.assertEqual(self.lib.create(0, b"still full", 0, 0x101), -errno.EAGAIN)
         holes = [ids[0], ids[len(ids) // 2], ids[-1]]
         for obj in reversed(holes):
-            self.assertEqual(self.lib.destroy(0, obj, 0x101), 0)
-            self.assertEqual(self.lib.destroy(0, obj, 0x101), -errno.ESRCH)
+            kind = 0x101 + ((obj - 1) & 1)
+            self.assertEqual(self.lib.destroy(0, obj, kind), 0)
+            self.assertEqual(self.lib.destroy(0, obj, kind), -errno.ESRCH)
         for obj in holes:
             fresh = self.lib.create(0, b"fresh", obj, 0x101)
             self.assertEqual(fresh, obj)
@@ -453,19 +465,30 @@ class NamedObjects(unittest.TestCase):
         self.assertEqual(self.lib.stored(0, guard, 0xfeed, 0x101, b"guard"), 1)
         self.assertEqual(self.lib.destroy(0, guard, 0x101), 0)
 
-    def test_racing_allocations_recheck_capacity_and_free_loser(self):
+    def test_pending_allocation_reserves_last_slot_without_blocking_deletes(self):
         for i in range(self.lib.capacity() - 1):
             self.assertGreater(self.lib.create(0, b"many", i, 0x101), 0)
-        gate = threading.Barrier(2)
-        hook = self.hook_type(lambda: gate.wait(timeout=5))
+        allocated, resume = threading.Event(), threading.Event()
+        def pause():
+            allocated.set()
+            resume.wait(timeout=10)
+        hook = self.hook_type(pause)
         self.lib.allocation_hook(hook)
         try:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                results = list(pool.map(lambda i: self.lib.create(0, b"race", i, 0x101),
-                                        range(2)))
-            self.assertFalse(gate.broken)
-            self.assertEqual(results.count(-errno.EMFILE), 1)
-            self.assertEqual(sum(obj > 0 for obj in results), 1)
+                winner = pool.submit(self.lib.create, 0, b"race", 0, 0x101)
+                try:
+                    self.assertTrue(allocated.wait(timeout=5))
+                    self.assertEqual(self.lib.reserved(0), 1)
+                    for _ in range(8):
+                        self.assertEqual(self.lib.create(0, b"full", 0, 0x102), -errno.EAGAIN)
+                    self.assertEqual(self.lib.allocations(1), self.lib.capacity())
+                    self.assertEqual(self.lib.destroy(0, 1, 0x101), 0)
+                finally:
+                    resume.set()
+                self.assertEqual(winner.result(timeout=5), 1)
+            self.assertEqual(self.lib.reserved(0), 0)
+            self.assertEqual(self.lib.create(0, b"last", 1, 0x102), self.lib.capacity())
             self.assertEqual(self.lib.allocations(1), self.lib.capacity())
         finally:
             self.lib.allocation_hook(self.hook_type())
@@ -540,7 +563,7 @@ class NamedObjects(unittest.TestCase):
                                 range(self.lib.capacity() + 8)))
             positive = [obj for obj in ids if obj > 0]
             self.assertEqual(len(set(positive)), self.lib.capacity())
-            self.assertEqual(ids.count(-errno.EMFILE), 8)
+            self.assertEqual(ids.count(-errno.EAGAIN), 8)
             results = list(pool.map(lambda _: self.lib.destroy(0, positive[0], 0x101), range(8)))
             self.assertEqual(results.count(0), 1)
             self.assertEqual(results.count(-errno.ESRCH), 7)

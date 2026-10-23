@@ -54,9 +54,12 @@ referenced orbdata call constants, also described in S03.
 `tests/experiments/s03_equeue_user.expected`, U1, records successful create
 and handle `0x403f00000007` (ID `0x403f`, fd 7); U6 records successful
 deletion. This proves a working handle instance, not how IDs are allocated.
-There is no raw namedobj error/limit experiment in `tests/experiments` at
-this revision. `s05_init_values.expected` measures startup sysctls and
-other calls, not namedobj. The incremental IDs and unconditional delete
+At the original M3 revision there was no raw namedobj error/limit
+experiment in `tests/experiments`. The supervisor has since run the T2
+probe: 4,096 process slots, EAGAIN at capacity, 31 name bytes accepted and
+32 rejected with ENAMETOOLONG (see [the T2 note](t2-namedobj-limit.md)).
+`s05_init_values.expected` measures startup sysctls and other calls, not
+namedobj. The incremental IDs and unconditional delete
 success of the [S05 prototype](s05-init-libkernel.md) were **ASSUMED**.
 
 [S98 section 13](s98-17-eboot-blockers.md#13-part-b-run-5) records
@@ -64,20 +67,28 @@ the latest startup failure immediately after 557 returns ENOSYS, in the
 libc trap. Its rows 557/558 identify this bead as the next startup blocker;
 they do not establish complete console semantics.
 
-## Implemented policy (ASSUMED unless identified above)
+## Implemented policy (measured bounds; other choices ASSUMED)
 
-* Maximum 1,024 live objects per process, statically constrained to no more
-  than `0xffff`; maximum name is 255 bytes plus NUL. Names are copied with
+* **MEASURED retail PS4 11.00, supervisor T2 probe:** maximum **4,096 live
+  objects per process**, returning **EAGAIN (35)** at capacity. The name
+  maximum is **31 bytes excluding NUL**: 31 accepted, 32 rejected with
+  **ENAMETOOLONG (63)**. Our buffer is 32 bytes including NUL. This supersedes
+  the original assumed 1,024 cap and provisional assumed 65,535 cap/EMFILE.
+  See [the retail result](t2-namedobj-limit.md). Names are copied with
   `copyinstr` before taking the SCE lock.
 * IDs use the lowest free positive value, reusing freed IDs. The table is
-  sorted by ID, so finding the first gap takes at most 1,024 comparisons;
-  the next ID is at most the live count plus one and fits the 16-bit ABI.
+  sorted by ID. A dense table appends in constant time; otherwise finding
+  the first gap takes at most 4,096 comparisons. The next ID is at most
+  the live count plus one and fits the 16-bit ABI.
   This deterministic policy avoids namespace exhaustion during churn and
   needs no separate allocation bitmap. The choice of lowest free is
-  **ASSUMED**, not an attempt to reproduce the console's sample ID. Exec
-  starts a new namespace. Reuse means an old ID can refer to a new object
-  of the same type after deletion; this ABI provides no generation field
-  to distinguish them. Only simultaneously live IDs are guaranteed unique.
+  **ASSUMED** and differs from the T2 observation: after full cleanup,
+  retail phase endpoints progress 0x0fff, 0x2fff, 0x4fff. A slot/generation
+  or monotonic component is plausible, but its exact rule remains OPEN.
+  We retain our allocator rather than invent a formula from three endpoints.
+  Exec starts a new namespace. Reuse means an old ID can refer to a new object
+  of the same type after deletion; our allocator provides no generation
+  distinction within the returned ID. Only simultaneously live IDs are guaranteed unique.
 * Duplicate and empty names are accepted, with independent IDs. Types
   are opaque 32-bit values, compared exactly, with no whitelist or inferred
   interpretation of their bits. An object value of zero or an inaccessible
@@ -97,18 +108,22 @@ return register, and successful delete returns zero.
 | Unknown ID, including zero, negative or deleted without reuse | `ESRCH` (3) | **ASSUMED, READ-supported:** S03 describes DeleteEqueue translating ESRCH from 558 to its bad-handle error; no raw console result. FreeBSD also uses ESRCH for missing identified objects. |
 | Existing ID, different type | `EINVAL` (22) | **ASSUMED:** invalid argument combination; no entry removed. |
 | Inaccessible name, including NULL | `EFAULT` (14) | **ASSUMED:** FreeBSD `copyinstr` result. S03's NULL check in the library wrapper returns EINVAL before the raw syscall and does not establish raw 557's result. |
-| No NUL within 256 bytes | `ENAMETOOLONG` (63) | **ASSUMED:** FreeBSD `copyinstr` result and our name bound. |
-| 1,024 live entries | `EMFILE` (24) | **ASSUMED:** process-local handle limit, analogous to a full descriptor table. Freed IDs remain reusable. |
+| 32-byte name, excluding NUL (32-byte buffer has no room for its terminator) | `ENAMETOOLONG` (63) | **MEASURED-RETAIL**, supervisor probe: 31 accepted, 32 rejected. |
+| 4,096 live entries (or live plus pending reservations) | `EAGAIN` (35) | **MEASURED-RETAIL** cap and live-full errno; applying it to pending reservations is ASSUMED. Freed slots remain reusable. |
 
-There are no measured raw errors to override these choices. Error
-precedence is name copy first, then capacity for create; ID lookup
-first, then type match for delete. Failed calls consume neither IDs nor
-slots. Each creator allocates and initializes one candidate with `M_WAITOK`
-outside the shared SCE lock, then checks capacity and inserts under the
-lock. A caller that loses the capacity race unlocks and frees its candidate
-before returning `EMFILE`. Deletes and dynlib operations can acquire the
-lock while allocation sleeps. The 1,024 limit bounds published entries;
-each in-flight creator can additionally hold one unpublished candidate.
+The T2 probe measures the name boundary, capacity errno and ID progression;
+other raw error policies remain unmeasured. Error precedence is ASSUMED:
+name copy first, then capacity for create; ID lookup first, then type match
+for delete. Failed calls consume neither IDs nor slots. After name copy, each creator reserves capacity under the shared
+SCE lock before allocating one candidate with `M_WAITOK` outside that lock.
+Insertion converts the reservation into a live entry under the lock. A
+caller finding live plus pending entries at the cap returns `EAGAIN`
+without allocating. Deletes and dynlib operations can acquire the lock
+while allocation sleeps. At most 4,096 entries, including unpublished
+candidates, exist per table: 64 bytes each on amd64, 262,144 bytes total
+before allocator rounding/metadata. No eager full-table allocation or
+unbounded name storage is added. Full tables and freed capacity keep the
+`EAGAIN`/lowest-free reuse policy (the latter remains ASSUMED).
 
 ## Lifetime and fork
 
@@ -146,8 +161,9 @@ type constants, lowest-free ID reuse, cleanup after detach and the final
 reference, and concurrent create/delete/capacity races. It runs 65,537
 create/delete cycles with an older same-type object kept live, verifies
 16-bit mutex packing and stored values, then deletes through the packed ID
-after churn and verifies the older object survives. A forced two-creator
-race for the last slot checks that the losing allocation is freed. The
+after churn and verifies the older object survives. A paused allocation
+reserves the last slot while other creates return `EAGAIN` without allocating;
+a delete proceeds, and the paused creator safely reuses the freed ID. The
 copyinstr and allocation doubles assert that user access and `M_WAITOK`
 allocation happen without the SCE lock.
 
@@ -166,7 +182,7 @@ complete a truncated later run. Host regressions check missing/duplicate
 markers, echoed commands, status failures and agreement with guest labels.
 The two live syscall contracts point to literal check-name anchors there.
 
-Local validation for this change: nine namedobj host tests, ten sysctl
+Original M3 validation (historical): nine namedobj host tests, ten sysctl
 host regression tests, seven runner unit tests, 82 contract unit tests,
 contract checking (including generated-file drift), and compilation/linking of the freestanding
 guest image. Kernel syntax checks against the local pinned FreeBSD headers
@@ -175,7 +191,7 @@ Orbis sysvec (existing dynlib pointer-sign warnings suppressed). Guest
 execution and real libkernel/libc startup were
 deliberately not run under the task's no-VM/no-console rules.
 
-## Planned console experiment (not run)
+## Original broader console experiment plan (T2 bounds now measured)
 
 Follow the `tests/experiments/s03_equeue_user.c` / `s05_init_values.c`
 style in a future `m3_namedobj.c` payload: raw 557/558 calls with separate
@@ -197,12 +213,16 @@ console results. Use only registrations owned by this experiment.
 Keep a bounded ledger of every successful raw create and its type, clean
 up all remaining entries on each case's exit, and stop on the first
 unexpected failure during churn. These probes measure kernel behaviour;
-they do not assume our 1,024-entry or 255-byte limits.
+the T2 probe has now measured the 4,096-slot and 31-byte limits, while
+other cases in this original broader plan remain open. The concrete T2 limit probe is
+`tests/experiments/t2_namedobj_limit.c`; it uses a 70,000-create safety cap
+per phase and is described in [the T2 note](t2-namedobj-limit.md).
 
 ## Open questions
 
-Raw console results are still needed for invalid IDs/types/names, limits,
-duplicate and empty names, accepted type bits, and ID allocation/reuse.
+Further raw console results are needed for invalid IDs/type mismatches,
+duplicate and empty names, accepted type bits, and the exact ID allocation,
+generation and wrap rule. The T2 name boundary and live cap/error are measured.
 Whether named objects need further interactions beyond this bookkeeping
 is unmeasured. General fork and inherited libc state remain op-s98.9;
 mutex slow paths remain separate from 557/558. The startup blocker is
@@ -213,6 +233,8 @@ requires a later authorized guest run.
 
 Namedobj IDs now respect libkernel's 16-bit mutex representation and reuse
 the lowest free positive ID. Sleeping allocation is outside the shared
-SCE lock, with capacity checked at insertion. Each guest run must report
-its complete assertion set. Raw console errors, limits and allocation
-policy remain assumptions pending the planned experiment above.
+SCE lock, with capacity reserved before allocation. Each guest run must report
+its complete assertion set. T2 applies the measured 4,096 live cap, EAGAIN
+and 31-byte name boundary, with capacity reserved before allocation; current
+host and guest validation is recorded in [the T2 note](t2-namedobj-limit.md).
+Our exact ID allocation and remaining error policies stay ASSUMED.

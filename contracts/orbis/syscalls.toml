@@ -2220,7 +2220,11 @@ override_reason = "Orbis namedobj_create, not stable/15 getfsstat (S03/S06)"
 # The raw stub's kernel_arity is unknown. This proto is our convention for
 # the S03 call path, not a copied orbdata type definition. See m3-namedobj.md.
 proto = "int orbis_namedobj_create(_In_z_ const char *name, uintptr_t object, int type);"
-status = "partial"  # bounded bookkeeping; IDs/limits/errors partly ASSUMED
+# Retail 11.00 (supervisor probe): EAGAIN (35) at capacity MEASURED; 4096 live slots INFERRED (4031 new plus the host process's existing objects);
+# 31 name bytes accepted, 32 rejected with ENAMETOOLONG (63); NUL is extra.
+# Pending allocations reserve slots (ASSUMED). Exact ID generation/reuse OPEN;
+# our lowest-free ID policy remains ASSUMED. docs/research/t2-namedobj-limit.md.
+status = "partial"  # measured bounds/errors; ID allocation and other errors ASSUMED
 test = "tests/orbis/images/namedobj.c#namedobj create/delete round-trip"
 
 [[syscall]]

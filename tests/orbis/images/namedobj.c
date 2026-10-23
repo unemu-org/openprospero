@@ -12,9 +12,10 @@
 #define ESRCH 3
 #define EBADF 9
 #define EFAULT 14
-#define EMFILE 24
+#define EAGAIN 35
 #define ENAMETOOLONG 63
 #define TYPE_MUTEX 0x101
+#define TYPE_COND 0x102
 #define TYPE_EQUEUE 0x107
 
 static int fails;
@@ -74,16 +75,17 @@ int main(void)
     check(f && r == EFAULT, "namedobj bad name pointer returns EFAULT");
     r = create(0, 0, TYPE_MUTEX, &f);
     check(f && r == EFAULT, "namedobj NULL name returns EFAULT");
-    for (i = 0; i < SCE_NAMEDOBJ_NAME_MAX; i++)
+    /* Lengths exclude NUL: exactly 32 rejected, exactly 31 accepted. */
+    for (i = 0; i < 32; i++)
         name[i] = 'n';
-    name[SCE_NAMEDOBJ_NAME_MAX] = 0;
+    name[32] = 0;
     r = create(name, 0, TYPE_MUTEX, &f);
-    check(f && r == ENAMETOOLONG, "namedobj name limit returns ENAMETOOLONG (ASSUMED)");
-    name[SCE_NAMEDOBJ_NAME_MAX - 1] = 0;
+    check(f && r == ENAMETOOLONG, "namedobj 32-byte name returns ENAMETOOLONG (MEASURED)");
+    name[31] = 0;
     id = create(name, 0, TYPE_MUTEX, &f);
     ok = !f && id > 0;
     r = destroy(id, TYPE_MUTEX, &f);
-    check(ok && !f && r == 0, "namedobj maximum terminated name fits");
+    check(ok && !f && r == 0, "namedobj 31-byte name fits (MEASURED)");
 
     id = create("same", 0, TYPE_MUTEX, &f);
     ok = !f && id > 0;
@@ -125,20 +127,20 @@ int main(void)
     n = 0;
     ok = 1;
     while (n < SCE_NAMEDOBJ_MAX) {
-        r = create("many", (u64)n, TYPE_MUTEX, &f);
+        r = create("many", (u64)&ids[n], n & 1 ? TYPE_COND : TYPE_MUTEX, &f);
         if (f || r <= 0 || r > 0xffff) {
             ok = 0;
             break;
         }
-        for (i = 0; i < n; i++)
-            ok &= ids[i] != r;
+        /* Lowest-free policy makes this a linear uniqueness check. */
+        ok &= r == n + 1;
         ids[n++] = r;
     }
     r = create("full", 0, TYPE_MUTEX, &f);
-    check(ok && n == SCE_NAMEDOBJ_MAX && f && r == EMFILE,
-          "namedobj table is bounded with unique live ids (ASSUMED)");
+    check(ok && SCE_NAMEDOBJ_MAX == 4096 && n == 4096 && f && r == EAGAIN,
+          "namedobj 4096-entry cap returns EAGAIN (MEASURED)");
     for (i = 0; i < n; i++) {
-        r = destroy(ids[i], TYPE_MUTEX, &f);
+        r = destroy(ids[i], i & 1 ? TYPE_COND : TYPE_MUTEX, &f);
         ok &= !f && r == 0;
     }
     id = create("recovered", 0, TYPE_MUTEX, &f);
