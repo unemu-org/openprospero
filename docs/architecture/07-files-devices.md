@@ -12,10 +12,11 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
   Every Sony process already runs in a jail: `imgact_sce` refuses to exec a Sony image in prison0
   (`EPERM`), and the VM image creates the jail `sony` at boot from `/etc/jail.conf`
   (`tools/build/jail.conf`, `rc.d/jail`); Sony images start with `jexec sony`. The jail is what
-  limits the privileges of the root they run as (no hostname, routing, raw sockets, reserved ports,
-  mounts, mlock, time, nested jails, vnet or SysV IPC; securelevel 3; only its own processes
-  visible). **Step 1b (op-gf6.27)** gives it a distinct root: a read-write nullfs view of `/` at
-  `/jails/sony`, with `mount.devfs` and ruleset 100. `mkimage.sh` installs
+  limits the privileges of the root they run as (no hostname, reserved ports, mounts, mlock, time,
+  nested jails or SysV IPC; securelevel 3; only its own processes visible). Since op-mol.34 it
+  owns a private VNET, so routing and raw sockets act only on its own stack (amendment
+  2026-10-23). **Step 1b (op-gf6.27)** gives it a distinct root: a read-write nullfs view of `/` at
+  `/jails/sony`, with a devfs that uses ruleset 100 (mounted by the lifecycle wrapper since op-mol.34). `mkimage.sh` installs
   `config/devfs.orbis.rules` as `/etc/devfs.rules` and loads the rules at boot. The rules copy
   FreeBSD's `devfsrules_jail` (4) baseline, then add only `dmem[0-2]` for Sony direct memory and
   its existing ioctl/mmap tests. The baseline is flattened because the default devfs include depth of 1 would
@@ -125,6 +126,37 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
     - Write and kqueue return ENODEV, mmap returns EINVAL, and poll reports no events.
     - More than one opener is allowed, because exclusivity has not been measured.
   - **Not yet known:** which events retail delivers, and the read and subscription semantics. Research: `docs/research/t2-metadbg.md`.
+
+- **2026-10-23, Sony VNET (op-mol.34, owner decision).** ShellCore configures IPv6 on loopback
+  at start, and in the host's shared stack the jail gets EPERM, which aborts NetCtl (S24 r39).
+  The jail `sony` therefore owns a FreeBSD VNET with its own interfaces, addresses and routing
+  tables. OPENPROSPERO inherits VIMAGE from stable/15 GENERIC; no new code.
+  - `exec.start` runs inside the new jail and brings its private lo0 up with 127.0.0.1/8 and
+    ::1/128. ShellCore's legacy IPv6 add-address ioctl then performs a real update of ::1/128.
+  - There is no epair, bridge or external interface yet. Host localhost and jail localhost are
+    different stacks; a host listener is not reachable from the jail.
+  - VNET root administers its private network, including raw sockets and routing. The legacy
+    `allow.raw_sockets`, `allow.routing` and `allow.socket_af` settings do not restrict a VNET
+    owner. Reserved-port binding stays denied (`allow.reserved_ports=false`). The other jail
+    restrictions, securelevel 3 and the filtered devfs stay in force.
+  - A lifecycle wrapper owns the mounts: `tools/build/orbis-jail.sh`, installed as
+    `/etc/orbis-jail` and set as rc.conf's `jail_program`, so `rc.d/jail` runs jail(8) through
+    it. Direct creation and removal of `sony` must use it too.
+    - Before creation it mounts the nullfs root and the devfs with ruleset 100.
+    - After removal, and after jail(8) rolls back a failed creation (which runs neither
+      `exec.prepare` nor `exec.release`), it unmounts devfs and then the root. A lifecycle lock
+      serialises it, the unmount has a 90 s elapsed deadline with a 2 s kill grace, and its
+      descendants are reaped before the lock is dropped.
+    - On stable/15 the prison leaves `jls` before `vnet_destroy()` drops its root vnode, so
+      jail(8)'s one-shot unmount races VNET teardown; the wrapper retries ordinary unmounts
+      instead and never forces one.
+    - The wrapper then waits for the console amendment's terminal pairs, after the unmounts,
+      instead of `exec.poststop`.
+  - S24 r40: the IPv6 EPERM is gone and NetCtl publishes its IPMI server. The next ShellCore
+    failure is the RegMgr NP environment lookup (op-mol.26).
+
+  Research and tests: `docs/research/t2-vnet.md`, `docs/research/t2-diag-r40.md`, the VNET
+  group in `tests/orbis/run.py`.
 
 ## Sources
 

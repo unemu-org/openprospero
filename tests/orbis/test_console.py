@@ -250,7 +250,7 @@ class Hook(unittest.TestCase):
                 self.assertEqual(os.readlink(alias), "missing-target")
                 alias.unlink()
 
-    def test_poststop_waits_for_devices_and_dying_jail_and_purges_entries(self):
+    def test_release_waits_for_devices_and_dying_jail_and_purges_entries(self):
         (self.base / "dying").touch()
         for kind in ("console", "deci"):
             for side in "AB": (self.host_dev / f"{PREFIX}-{kind}{side}").touch()
@@ -262,38 +262,24 @@ class Hook(unittest.TestCase):
         # Every attempt refreshes devfs before observing host devices/jail.
         attempt = [["ls", "-1", str(self.root / "dev")],
                    ["ls", "-1", "/dev"], ["jls", "-d", "-j", "sony", "jid"]]
-        self.assertEqual(self.events(), [["sysctl", "-n", "net.inet.tcp.msl"]]
-                         + (attempt + [["sleep", "1"]]) * 4 + attempt)
+        self.assertEqual(self.events(), (attempt + [["sleep", "1"]]) * 4 + attempt)
 
-    def test_poststop_timeout_tracks_msl_and_rounds_up(self):
+    def test_release_timeout_is_fixed_after_mount_teardown(self):
         (self.base / "dying").touch()
-        result = self.invoke("release", CONSOLE_MSL="1250")
+        result = self.invoke("release")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("jail terminal release timed out", result.stderr)
-        # 2 * 1250ms + 15s = 17.5s, rounded up to 18 one-second polls.
-        self.assertEqual((self.base / "sleeps").read_text(), "18")
-        self.assertEqual(self.events()[0], ["sysctl", "-n", "net.inet.tcp.msl"])
-        self.assertEqual([x for x in self.events() if x[0] == "sleep"], [["sleep", "1"]] * 18)
+        self.assertEqual((self.base / "sleeps").read_text(), "15")
+        self.assertFalse(any(x[0] == "sysctl" for x in self.events()))
 
-    def test_poststop_msl_fallback_is_30000_milliseconds(self):
-        (self.base / "dying").touch()
-        for env in ({"FAIL_SYSCTL": "1"}, {"CONSOLE_MSL": "invalid"}):
-            with self.subTest(env=env):
-                (self.base / "sleeps").unlink(missing_ok=True)
-                result = self.invoke("release", **env)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("jail terminal release timed out", result.stderr)
-                self.assertEqual((self.base / "sleeps").read_text(), "75")
-
-    def test_poststop_cleanup_proceeds_when_devfs_refresh_fails(self):
+    def test_release_cleanup_proceeds_when_devfs_refresh_fails(self):
         (self.root / "dev").rmdir()  # jail -C can run after the mount is gone.
         (self.base / "dying").touch()
         result = self.invoke("release", FAIL_REFRESH="1", DYING_RELEASE_AFTER="2")
         self.assertEqual(result.returncode, 0, result.stderr)
         attempt = [["ls", "-1", str(self.root / "dev")],
                    ["ls", "-1", "/dev"], ["jls", "-d", "-j", "sony", "jid"]]
-        self.assertEqual(self.events(), [["sysctl", "-n", "net.inet.tcp.msl"]]
-                         + (attempt + [["sleep", "1"]]) * 2 + attempt)
+        self.assertEqual(self.events(), (attempt + [["sleep", "1"]]) * 2 + attempt)
 
 
 class Integration(unittest.TestCase):
@@ -313,7 +299,15 @@ class Integration(unittest.TestCase):
         conf = (REPO / "tools/build/jail.conf").read_text()
         self.assertIn('exec.created = "/bin/sh /etc/orbis-console start sony /jails/sony"', conf)
         self.assertIn('exec.prestop = "/bin/sh /etc/orbis-console stop sony /jails/sony"', conf)
-        self.assertIn('exec.poststop = "/bin/sh /etc/orbis-console release sony /jails/sony"', conf)
+        self.assertNotIn("exec.prepare =", conf)
+        self.assertNotIn("exec.release =", conf)
+        image = (REPO / "tools/build/mkimage.sh").read_text()
+        self.assertIn('jail_program="/etc/orbis-jail"', image)
+        self.assertIn('add etc/orbis-jail 0755', image)
+        self.assertNotIn("exec.poststop =", conf)
+        self.assertNotIn("mount.devfs;", conf)
+        self.assertIn('"$REPO/tools/build/orbis-jail.sh"',
+                      (REPO / "tools/build/mkimage.sh").read_text())
         self.assertIn("exec.timeout = 120;", conf)
         self.assertIn('"$REPO/tools/build/orbis-console.sh"',
                       (REPO / "tools/build/mkimage.sh").read_text())

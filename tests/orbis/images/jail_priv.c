@@ -302,7 +302,7 @@ static i64 probe_route(void)
     return probe_err(r, f);
 }
 
-/* 97: a raw IP socket (PRIV_NETINET_RAW; allow.raw_sockets). */
+/* 97: VNET grants PRIV_NETINET_RAW even with allow.raw_sockets=false. */
 static i64 probe_raw(void)
 {
     int f, g;

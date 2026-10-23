@@ -36,6 +36,17 @@ rm -rf $R $W; mkdir -p $R $W
 
 uname -v
 echo "prog=$PROG wait=$WAIT workarounds=$WORKAROUNDS"
+# op-mol.34: record the actual network namespace before Sony startup. S24
+# must use the rebuilt image; inherited host networking cannot exercise r39's fix.
+jls -n -j sony vnet
+if [ "$(jexec sony sysctl -n security.jail.vnet)" != 1 ]; then
+	echo 'ERROR: sony must own a VNET; rebuild the VM image'
+	exit 1
+fi
+echo '--- host interfaces before Sony startup'
+ifconfig -a
+echo '--- sony interfaces before Sony startup'
+jexec sony ifconfig -a
 kldload -n systrace_orbis sdt dtraceall; echo kldload-rc=$?
 sysctl kern.corefile="$W/%N.%P.core" kern.coredump=1 kern.logsigexit=1
 for w in $WORKAROUNDS; do

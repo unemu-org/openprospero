@@ -139,8 +139,8 @@ raise SystemExit(23)
         expected = run.jail_expected(records)
         for key, err in {"cpuset-irq": run.EPERM, "cpuset-base": 0,
                          "sched-init": run.EPERM, "nice-lower": run.EACCES,
-                         "nice-other": run.ESRCH, "route-delete": run.EPERM,
-                         "raw-socket": run.EPERM, "bind-80": run.EACCES}.items():
+                         "nice-other": run.ESRCH, "route-delete": run.ESRCH,
+                         "raw-socket": 0, "bind-80": run.EACCES}.items():
             self.assertEqual(expected[key], (err, run.ESRCH if key == "route-delete" else 0))
         # These probes must switch back to ENOSYS if a dependency becomes missing.
         for nr in (96, 97, 104, 329, 488):

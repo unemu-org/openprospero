@@ -117,8 +117,8 @@ JAIL_PROBES = {
     "sched-init": ((329,), EPERM, 0),        # PRIV_SCHED_SETPOLICY
     "nice-lower": ((96,), EACCES, 0),        # donice maps denied PRIV_SCHED_SETPRIORITY to EACCES
     "nice-other": ((96,), ESRCH, 0),         # setpriority of a prison0 pid: p_cansched
-    "route-delete": ((97, 4), EPERM, ESRCH),  # PRIV_NET_ROUTE, allow.routing = false
-    "raw-socket": ((97,), EPERM, 0),         # PRIV_NETINET_RAW, allow.raw_sockets = false
+    "route-delete": ((97, 4), ESRCH, ESRCH),  # VNET routing is local: absent test route
+    "raw-socket": ((97,), 0, 0),             # VNET grants PRIV_NETINET_RAW in its own stack
     "bind-80": ((97, 104), EACCES, 0),       # PRIV_NETINET_RESERVEDPORT, allow.reserved_ports
 }
 
@@ -139,7 +139,7 @@ def probe_results(out):
 # The parameters run.py checks on the running jail (jls -n prints booleans as name or noname).
 JAIL_PARAMS = ("path=/jails/sony", "devfs_ruleset=100", "persist", "securelevel=3",
                "children.max=0", "enforce_statfs=2",
-               "vnet=inherit", "allow.noset_hostname", "allow.noreserved_ports",
+               "vnet=new", "allow.noset_hostname", "allow.noreserved_ports",
                "allow.noraw_sockets", "allow.norouting", "allow.nomount", "allow.nomlock",
                "allow.nosocket_af", "sysvmsg=disable", "sysvsem=disable", "sysvshm=disable")
 
@@ -239,6 +239,25 @@ def dmem_ok(out, image="dmem.c", status="dmem-rc"):
         expected = set(contracts.check_names(path, f.read()))
     got = set(re.findall(r"^ok   (.+?)\s*$", out, re.M))
     return bool(expected) and expected <= got
+
+
+def vnet_ok(out):
+    """Require four independent, complete probe transcripts and exit statuses."""
+    if rc_of(out).get("vnet-rc") != 0 or "FAIL" in out:
+        return False
+    labels = [f"vnet-{phase}-{personality}" for phase in ("before", "after")
+              for personality in ("native", "orbis")]
+    blocks = re.findall(r"^(vnet-(?:before|after)-(?:native|orbis))-begin\n(.*?)^\1-end$",
+                        out, re.M | re.S)
+    if [label for label, _ in blocks] != labels:
+        return False
+    for label, body in blocks:
+        if re.findall(rf"^{re.escape(label)}-rc=([^\n]*)$", body, re.M) != ["0"]:
+            return False
+        if not dmem_ok(body, "vnet.c", label + "-rc"):
+            return False
+    return (line_in(out, "vnet: stopped jail has no remaining mounts")
+            and line_in(out, "vnet: isolated loopback restored; host unchanged"))
 
 
 def freebsd_class_ok(out, image):
@@ -1627,6 +1646,13 @@ def guest_checks(r, manifest):
         r.check("dynlib hardening: jail noexec fixture unmounted",
                 rc_of(o).get("noexec-unmount-rc") == 0, o)
 
+    if r.group("vnet"):
+        # All temporary submounts/clients above are finished before jail teardown.
+        o = r.sh("sh /root/orbis/vnet_guest.sh; echo vnet-rc=$?", timeout=300)
+        r.image("tests/orbis/images/vnet.c", o)
+        r.check("Sony VNET: both IPv6 ioctl layouts, loopback, isolation and jail lifecycle",
+                vnet_ok(o), o)
+
     if r.group("console"):
         # Fixture clients and temporary jail submounts are finished. Exercise
         # rc.d ownership, then leave the restored jail for the final title run.
@@ -1659,7 +1685,7 @@ def guest_checks(r, manifest):
                  " if ! jls -d -j sony jid > /dev/null 2>&1; then wait $writer; else false; fi;"
                  " echo console-shutdown-writer-rc=$?;"
                  " service jail start sony; echo console-start-rc=$?;"
-                 f" {J} test -c /dev/deci_stdout; echo console-restored-node-rc=$?", 120)
+                 f" {J} test -c /dev/deci_stdout; echo console-restored-node-rc=$?", 300)
         r.check("Orbis jail terminal drain and devices are released at jail stop and recreated",
                 rc_of(o).get("console-stop-rc") == 0
                 and rc_of(o).get("console-before-restart-rc") == 0

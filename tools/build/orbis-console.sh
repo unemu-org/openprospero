@@ -70,7 +70,7 @@ start)
 			stty -f "/dev/$1"A raw -echo clocal || exit 1
 			stty -f "/dev/$1"B raw -echo clocal || exit 1
 			# Keep draining during stop.timeout SIGTERM to the clients.
-			# Jail removal SIGKILLs it; poststop waits before managed unmounts.
+			# Jail removal SIGKILLs it; the lifecycle wrapper waits for destruction.
 			trap "" TERM
 			: > "$2"
 			# Read the retained fd; cat needs no further open of B.
@@ -100,17 +100,15 @@ start)
 	;;
 stop)
 	# Leave both drains running through client shutdown. Jail removal kills
-	# them asynchronously; release waits before jail(8) unmounts the filesystems.
+	# them asynchronously; the wrapper waits after the filesystems unmount.
 	remove_links
 	;;
 release)
-	# jail.c:stopcommands runs poststop AFTER jail_remove, BEFORE unmounts.
-	# Kill delivery, device destruction and prison references drain asynchronously.
-	# TCP TIME_WAIT holds the prison via inp_cred for 2*MSL (milliseconds).
-	# Round up to seconds, add 15s for teardown, and poll once per second.
-	msl=$(sysctl -n net.inet.tcp.msl 2>/dev/null) || msl=30000
-	case $msl in ''|*[!0-9]*) msl=30000 ;; esac
-	limit=$(( (2 * msl + 999) / 1000 + 15 ))
+	# The lifecycle wrapper calls release after unmounting devfs and the root.
+	# Do not use prison0's MSL as a deadline for a private VNET's sockets.
+	# The mount hook has already waited for the root vnode; allow 15s for
+	# asynchronous device destruction and prison delisting to finish.
+	limit=15
 	i=0
 	while :; do
 		# Readdir populates devfs and purges dead cdev entries/credentials.

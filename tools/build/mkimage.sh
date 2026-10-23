@@ -85,11 +85,13 @@ sendmail_enable="NONE"
 cron_enable="NO"
 jail_enable="YES"
 jail_list="sony"
+jail_program="/etc/orbis-jail"
 devfs_load_rulesets="YES"
 EOT
 # The jail every Sony process runs in (op-gf6.24): rc.d/jail creates it at boot from this file.
 add etc/jail.conf 0644 < "$REPO/tools/build/jail.conf"
 add etc/orbis-console 0644 < "$REPO/tools/build/orbis-console.sh"
+add etc/orbis-jail 0755 < "$REPO/tools/build/orbis-jail.sh"
 # Load the named include after /etc/defaults/devfs.rules, before rc.d/jail mounts devfs.
 add etc/devfs.rules 0644 < "$REPO/config/devfs.orbis.rules"
 # Separate root mountpoint. Both directories must precede their contents in METALOG.
