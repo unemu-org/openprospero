@@ -1,0 +1,509 @@
+# T2 registry research — op-mol.26
+
+2026-10-22; branch `t2/regmgr`, PS4 11.00, target T2. Research only. No kernel changes,
+console connection, registry writes, Beads operations, commits, or remote operations.
+
+## Result and evidence boundaries
+
+The syscall ABI and its userspace operation inventory are recoverable. Owner-supplied console
+captures now establish read results in a GoldHEN host process and five readable registry files
+under `/system_data/settings`. Their headers expose a structured binary format, but not a
+complete decoder or authoritative default table. The name-token-to-ID mapping remains open.
+The captures support a measured read profile; they do not yet justify treating every returned
+initial-value byte as a Sony default. A caller's fallback is also not a measured initial value.
+
+There are three distinct sources of values: current registry values, kernel-provided initial
+values, and caller-local error fallbacks. Initial-value getters are separate syscall operations;
+they are not a table in libSceRegMgr. Mini-syscore also migrates registry files. That migration
+is not evidence that it authors the default database at first boot.
+
+Evidence labels:
+
+- **READ**: local static inspection of decrypted 11.00 ELF segments, imports, wrapper arguments,
+  and managed metadata. References `read:<module>@11.00#0x...` are ELF virtual addresses at the
+  image's linked base; mini-syscore uses its linked `0x400000` base. No Sony bytes, disassembly,
+  or decompiled code are included here.
+- **MEASURED-VM**: existing S24 logs; these measure OpenProspero, not retail behavior.
+- **MEASURED-CONSOLE**: the owner's PS4 11.00, GoldHEN host process, supplied captures from
+  2026-10-22. This identifies the measured environment; effects of host identity or GoldHEN
+  are not separated from stock behavior. This worker did not contact the console.
+- **MEASURED-LOCAL**: file inventory, compilation, and ELF inspection on the research host.
+- **INFERRED**: interpretation supported by the preceding observations, with its limit stated.
+- **PROPOSED**: implementation or future measurement; not a retail fact.
+- **OPEN**: cannot be settled by the available evidence.
+
+Reference sources are `~/src/orbkit-dev/orbdata` at `194369bc600a` and the read-only
+`~/ps4-abi-store/ps4/firmware/11.00` tree. Existing ABI facts remain in orbdata:
+
+- `measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x17f0]` for syscall 532;
+- `measured/ps4/libkernel/core.json#functions[7NwggrWJ5cA]`, particularly `call_constants`
+  and its source-site records, for operation constants and callers;
+- `measured/ps4/images/libSceRegMgr.sprx/kernel.json#kernel.imports` for the direct syscall
+  import and its 55 calls; `external/ps4libdoc/system/common/lib/libSceRegMgr.sprx.json` for
+  external symbol names, corroborated against the actual 11.00 wrappers here.
+
+The metadata findings below are new READ evidence, not a second copy of orbdata's catalog.
+The managed assembly in `Sce.Vsh.Registry.dll.sprx` contains an ECMA-335 metadata root at
+`read:Sce.Vsh.Registry.dll.sprx@11.00#0x5c98`, with 2,839 constant fields. Its type/key/size
+and error constants identify semantics; they do not supply per-key default values.
+Image identities: RegMgr `ef1b035c…f6d298`, ShellCore `5f8e606d…df4a4b`,
+mini-syscore `2e30b6f0…acea39`, managed Registry `36a4528f…54e0e` (SHA-256).
+
+## Existing implementation and observed calls
+
+**READ, repository:** the handler is
+[`sys_orbis_regmgr_call`](../../kernel/sys/compat/sce/sce_start.c), with the contract at
+[`contracts/orbis/syscalls.toml`](../../contracts/orbis/syscalls.toml), `[[syscall]] nr=532`,
+status `partial`. The generated argument record is `struct orbis_regmgr_call_args` in
+`kernel/sys/compat/orbis/orbis_proto.h`; its source is `syscalls.master`.
+The handler logs, attempts to copy the first eight value bytes for diagnostics, and returns
+`ENOENT`. It does not populate either output. The diagnostic's `name` field is meaningful
+only for by-token operations: for a normal string/binary read it is merely the caller buffer's
+first eight bytes. It is not evidence that op 4 takes a hash.
+
+**MEASURED-VM:** `obj/s24/runs/` in the parent development checkout:
+
+| Artifact | Observation |
+|---|---|
+| `r27-thr-evf/console.log:317–329` | SysCore's three op `0x19` startup tokens, then op 2 keys `0x7802a200` and `0x0b030000`, all `ENOENT`. |
+| `r26-cpuset/console.log:325–331` | SysCore op 2 `0x05070000`, op 2 `0x7802c801`, op 4 `0x7802c802` with capacity 256, op 2 `0x02410000`. |
+| `r26-cpuset/console.log:345–349` | ShellCore's three startup tokens and op `0x1b`, token `0x6b976df7f847ea43`, total length 41. |
+| `r22-loader/console.log:285–302` | Independent earlier occurrence of the start keys and ShellCore's op `0x1b`. |
+
+The accompanying `trace.txt` files corroborate syscall 532 failures; the console diagnostics
+provide the decoded operation/ID/length/token. Log throttling and an incomplete boot mean this
+is a lower bound, not a complete registry access trace. See also
+[S23 step 6](s23-syscore-boot.md) and [the earlier start-path investigation](t1-start-stubs.md).
+
+## Syscall contract and operation coverage
+
+**READ:** the meaningful userspace arguments are `(int op, uint32_t id, int32_t *result,
+void *value, size_t length)`. SysV calls put these in `edi`, `esi`, `rdx`, `rcx`, `r8`;
+the syscall stub transfers the fourth argument to `r10`. No observed wrapper prepares a sixth
+argument. Orbdata's arity floor inherited from FreeBSD `wait6` is not evidence of a sixth Sony
+argument: consult the actual caller/site records rather than that table-derived floor.
+
+There are **two result channels**. A syscall error follows carry/errno and the library translates
+errno using `sceKernelError`. On normal syscall completion, the library reads the four-byte
+`*result`. That word can hold a RegMgr error **or a scalar query result** (version, count,
+region, etc.); it must not universally be interpreted as a Boolean status. Most wrappers test
+syscall return against zero; the event wrappers at `0x6f0/0x750` test for a negative return.
+See `read:libSceRegMgr.sprx@11.00#0x140`, `#0x280`, `#0x6f0`, `#0x14a0`.
+
+The following is a semantic index into orbdata's source-site records, supplemented by READ
+of packet construction. It covers all **55** syscall calls in libSceRegMgr, including private
+functions and the four variable-size wrappers omitted by the simple constant-call analysis.
+Names below omit `sceRegMgr`. `argN` means the wrapper's Nth argument, not a syscall argument.
+Every row also passes a local four-byte result word.
+
+| Op | Wrapper / meaning | Syscall `id`; `value`; `length` | READ anchor in libSceRegMgr@11.00 |
+|---|---|---|---|
+| `00` | GetVersion | 0; NULL; 0; scalar in result | `read:libSceRegMgr.sprx@11.00#0x140` |
+| `01/02` | SetInt / GetInt | key; pointer to input/output int32; 4 | `read:libSceRegMgr.sprx@11.00#0x210`, `#0x280` |
+| `03/04` | SetStr / GetStr | key; caller bytes; caller length/capacity | `read:libSceRegMgr.sprx@11.00#0x2f0`, `#0x350` |
+| `05/06` | SetBin / GetBin | key; caller bytes; caller length/capacity | `read:libSceRegMgr.sprx@11.00#0x3b0`, `#0x410` |
+| `07/08/09` | GetInt/Str/BinInitVal | as reads above, but initial value | `read:libSceRegMgr.sprx@11.00#0x470`, `#0x4e0`, `#0x540` |
+| `0a` | SetInitLevel | 0; pointer to arg1 int32; **0** | `read:libSceRegMgr.sprx@11.00#0x5a0` |
+| `0b` | ResetVal | key; pointer to arg2 int32; **0** | `read:libSceRegMgr.sprx@11.00#0x610` |
+| `0c` | CheckError | 0; pointer to arg1 int32; **0** | `read:libSceRegMgr.sprx@11.00#0x680` |
+| `0d` | CntSetInitReinst | 0; NULL; 0 | `read:libSceRegMgr.sprx@11.00#0xd30` |
+| `0e` | CntlGetFilesCount | 0; NULL; 0; count in result | `read:libSceRegMgr.sprx@11.00#0xc70` |
+| `0f` | CntlGetFileName | file index; output bytes; capacity | `read:libSceRegMgr.sprx@11.00#0xcd0` |
+| `10/11` | CntlStopHdd / IsInitOK | 0; NULL; 0 | `read:libSceRegMgr.sprx@11.00#0x1370`, `#0xd90` |
+| `12/13` | SrvGetRegion / SrvGetRegionStr | 0; NULL/arg1; 0/arg2; integer region in result | `read:libSceRegMgr.sprx@11.00#0x7c0`, `#0x820` |
+| `14` | SrvCnvRegionStr | arg1 region; arg2 output bytes; arg3 capacity | `read:libSceRegMgr.sprx@11.00#0x880` |
+| `15` | SrvCnvRegionInt | 0; arg1 string pointer; **0**; region in result | `read:libSceRegMgr.sprx@11.00#0x8e0` |
+| `16/17` | SrvGetMachineType / SrvGetQAFforReg | 0; NULL; 0; scalar in result | `read:libSceRegMgr.sprx@11.00#0x940`, `#0x9a0` |
+| `18/19` | NonSysSetInt / NonSysGetInt | 0; token/int packet below; 16 | `read:libSceRegMgr.sprx@11.00#0x1430`, `#0x14a0` |
+| `1a/1b` | NonSysSetStr / NonSysGetStr | 0; token/bytes packet below; 24 + byte length | `read:libSceRegMgr.sprx@11.00#0x1540`, `#0x1640` |
+| `1c/1d` | NonSysSetBin / NonSysGetBin | same envelope as string operations | `read:libSceRegMgr.sprx@11.00#0x1740`, `#0x1840` |
+| `1e` | NonSysCheckError | 0; pointer to arg1 int32; **0** | `read:libSceRegMgr.sprx@11.00#0x1940` |
+| `1f/20` | private fixed-record query / scalar query; names not established | arg1/0; arg2/NULL; `0x818`/0 | `read:libSceRegMgr.sprx@11.00#0xfe0`, `#0xf80` |
+| `24` | SrvGetRealMachineType | 0; NULL; 0; scalar in result | `read:libSceRegMgr.sprx@11.00#0xa00` |
+| `25/26` | ToolGetUpdateCnt / ToolGetEntryCnt | 0; NULL; 0 | `read:libSceRegMgr.sprx@11.00#0xeb0`, `#0xe50` |
+| `28` | ToolDataCheckGet | arg1; arg2 opaque record; `0x818` | `read:libSceRegMgr.sprx@11.00#0xf10` |
+| `29/2a/2b` | DrvGetUpdateCnt / DrvGetEntCnt / DrvDataOpen | 0; NULL; 0 | `read:libSceRegMgr.sprx@11.00#0x10b0`, `#0x1050`, `#0x1110` |
+| `2c/2d` | DrvDataCheckGet / DrvDataClose | arg1/0; arg2/NULL; `0x818`/0 | `read:libSceRegMgr.sprx@11.00#0x1170`, `#0x11e0` |
+| `2e/2f` | LogStart / LogPull | 0; NULL/arg1; arg1/arg2 | `read:libSceRegMgr.sprx@11.00#0x12b0`, `#0x1310` |
+| `30` | IsChange | arg1; pointer to arg2 int32; 4 | `read:libSceRegMgr.sprx@11.00#0x1a0` |
+| `31/32` | EvtGetCnt / EvtGetRegId | arg1; NULL/pointer to arg2 int32; **0** | `read:libSceRegMgr.sprx@11.00#0x6f0`, `#0x750` |
+| `33` | BackupNeedMem | arg1; NULL; 0; signed scalar result widened to long | `read:libSceRegMgr.sprx@11.00#0xa60` |
+| `34/35` | BackupPullData / BackupPushData | 0; backup envelope below; 24 | `read:libSceRegMgr.sprx@11.00#0xad0`, `#0xb40` |
+| `36` | ToolGetInfo | 0; arg1 opaque record; `0x818` | `read:libSceRegMgr.sprx@11.00#0x1240` |
+| `37/38/39/3a` | CntlStart / CntlDeleteReg / RecoverRegNvs / PrintInfo | 0; NULL; 0 | `read:libSceRegMgr.sprx@11.00#0xbb0`, `#0xc10`, `#0xdf0`, `#0x13d0` |
+
+There is no call for `0x21`, `0x22`, `0x23`, or `0x27` in this library. That is absence of a
+wrapper, not proof the retail kernel rejects those numbers. The orbdata callers include a much
+larger private wrapper set in Sysmodule than the early note's shorthand suggests; libc has the
+integer NonSys helpers, and libkernel has its own subset. Do not infer that all wrappers execute
+during boot. The complete firmware set was not exhaustively audited for hand-coded syscall
+sites outside the orbdata/library coverage.
+
+### Packet layouts, types, and names
+
+**READ:** little-endian LP64 packet layouts (offsets and meanings, not Sony struct declarations):
+
+| Packet | Offset | Field |
+|---|---|---|
+| NonSys integer, 16 bytes | `+0` u64 | opaque name token, supplied by the caller |
+| | `+8` u32 | second wrapper argument: index/selector, usually 0 in observed calls |
+| | `+12` int32 | input/output value; getter initializes it to zero and copies it to the caller only on success |
+| NonSys string/binary, `24+n` bytes | `+0` u64; `+8` u32 | same token and selector |
+| | `+12..15` | padding, not initialized by these wrappers |
+| | `+16` u64 | requested byte count/capacity `n` |
+| | `+24..24+n-1` | inline bytes, **not a pointer**; setters copy in, getters copy out only on success |
+| Backup, 24 bytes | `+0` u64; `+8` u64; `+16` u32 | copies of wrapper arg1, arg2, arg3; final four bytes padding. Pointer/length semantics inside the kernel remain OPEN. |
+
+The NonSys variable wrappers allocate `0x818` bytes and reject `n > 0x800` before the syscall.
+NULL output/input pointers return `PARAM`; oversize and allocation failure both use `PRM_SIZE`
+in these wrappers. They copy exactly the requested `n` on success, rather than returning an
+actual-length pointer. This does **not** establish general retail string truncation, NUL
+termination, short-buffer errors, or the maximum size of ID-based values. The console results
+below settle a short-buffer case for one numeric string key, not the general contract.
+The `0x818` tool/driver records have the same size as the maximum envelope, but their field
+layouts are **OPEN**; size equality alone does not prove they share that layout.
+
+Type tags are integer/string/binary = 0/1/2, from
+`read:Sce.Vsh.Registry.dll.sprx@11.00#0x32ab2`, `#0x32ab7`, `#0x32abc`.
+Integers occupy four bytes; 64-bit quantities can be binary values, e.g. ShellCore's eight-byte
+`SYSTEM_POWER_standby_start` read at `read:SceShellCore.elf@11.00#0x57f97f`.
+The pathname capacity is 256, and NP environment capacity is 17, corroborated by metadata size
+constants at `read:Sce.Vsh.Registry.dll.sprx@11.00#0x32fee`, `#0x330de` and their callers.
+
+**OPEN — name mapping:** a numeric `SCE_REGMGR_ENT_KEY_*` is a 32-bit ID; a NonSys token is
+64 bits **plus its selector**. The wrappers pass tokens unchanged. They neither hash textual
+paths nor convert a token to a numeric ID, and no conversion wrapper was found. Metadata
+names bind symbolic key constants to IDs; they do not provide a token/ID crosswalk. A hash
+algorithm, collision policy, and the significance of nonzero selectors cannot be recovered
+from these thin wrappers. Keep the two namespaces distinct until a crosswalk is established.
+In particular, do not truncate tokens to 32 bits or treat `id=0` as the sought key.
+
+**INFERRED:** token `0x6b976df7f847ea43` is an NP environment selector: ShellCore's 17-byte
+wrapper at `read:SceShellCore.elf@11.00#0x2cc270` and the NpCommon environment reader at
+`read:libSceNpCommon.sprx@11.00#0x26740` agree with that role. Mapping it specifically to
+numeric `NP_env=0x19800000` is a hypothesis to test with paired reads, not a proven alias.
+
+### Error evidence
+
+**READ:** the managed assembly names distinct RegMgr domain errors. Useful discriminators:
+
+| Name (prefix `SCE_REGMGR_ERROR_`) | Value | READ constant anchor in Sce.Vsh.Registry.dll.sprx@11.00 |
+|---|---|---|
+| `NODATA`, `REGIDERR`, `TYPEERR`, `SIZEERR` | `0x800d0102`, `0105`, `0107`, `0108` within the same family | `read:Sce.Vsh.Registry.dll.sprx@11.00#0x32b20`, `#0x32b2f`, `#0x32b39`, `#0x32b3e` |
+| `UNINITIALIZED`, `PARAM`, `PRM_REGID`, `PRM_HASH` | `0x800d0201` through `0204` | `read:Sce.Vsh.Registry.dll.sprx@11.00#0x32b9d` through `#0x32bac` |
+| `PRM_TYPE`, `PRM_SIZE`, `NOTHING` | `0x800d0207`, `0208`, `020e` | `read:Sce.Vsh.Registry.dll.sprx@11.00#0x32bbb`, `#0x32bc0`, `#0x32bde` |
+| `COPYIN`, `COPYOUT`, `NOMEMORY` | `0x800d020f`, `0210`, `0211` | `read:Sce.Vsh.Registry.dll.sprx@11.00#0x32be3`, `#0x32be8`, `#0x32bed` |
+| process/access classes; `NOTSUPPORTED` | named process errors at `0x800d0214–0218`, plus `021e/021f`; unsupported `0219` | `read:Sce.Vsh.Registry.dll.sprx@11.00#0x32bfc` through `#0x32c33` |
+| driver `NOENT`, `ERRIO`, `FORMAT` | `0x800d0403`, `0404`, `0609` | `read:Sce.Vsh.Registry.dll.sprx@11.00#0x32c60`, `#0x32c65`, `#0x32cdd` |
+
+Additional families name NVS/EAP corruption, initialization, persistence, backup, and driver
+failures (`read:Sce.Vsh.Registry.dll.sprx@11.00#0x32ae9` through `#0x32ec2`), including
+initialization-masked variants. The names come from READ evidence; the following section
+adds measured mappings for specific probe inputs. The response for an absent ID may differ
+from an invalid ID, an unavailable database, or an inaccessible key. `ENOENT` in the current
+handler does not settle any of those distinctions.
+
+## Owner's read-only console results
+
+**MEASURED-CONSOLE**, sources outside the repository, relative to
+`~/src/orbkit-dev/logs/console-2026-10-22/`:
+
+- `2026-10-22-t2_regmgr_read/run.klog`, 170 lines, contains both `run.begin` and `run.end`.
+  The stamp reports firmware `11.008.001 (0x11008001)`, commit `unknown`; source/build identity
+  is therefore the supervisor's attribution, not an independently verified commit stamp.
+- `2026-10-22-t2_regmgr_files.log`, the full retained capture, contains `run.end` but no
+  `run.begin`. Its `sce.regfiles` records cover five file reads and directory EOF. The count
+  and filename-query records from ops `0x0e/0x0f` are absent: no result for those queries can
+  be recovered from this capture. The file observations below stand independently of them.
+
+The read probe made **67 calls: all returned carry=0 and rax=0**. Of these, 55 returned
+result-word zero and 12 returned RegMgr errors. Result-word guards remained intact throughout.
+Thus syscall success does not mean registry-operation success. None of these cases returned
+syscall-level `ENOENT`; these observations supersede that provisional choice for the tested
+cases only, without establishing a stock-retail missing-key policy.
+
+| Input / read operation | MEASURED-CONSOLE result and output |
+|---|---|
+| Op 2, all 22 ordinary integer IDs, length 4 | Result 0; four output bytes. Current boot controls `0x7802a200`, `0x7802c801`, `0x02410000`, `0x7802c804`, and watchdog `0x5a020000` returned 0. Other returned settings include console-specific preferences, which are not reproduced. |
+| Op 7, the same 22 IDs | Result 0, but values are heterogeneous: some match current values, some differ, and many unrelated IDs return the same `0x01100001`. This is also the leading 32-bit NVS word and a DAT header word; it is not an established per-key default. |
+| Op 4, pathname key, capacity 256 | Result 0; the first 64 bytes are zero and the checksum matches a 256-byte zero buffer. This supports an empty override on this console. |
+| Op 8, pathname key, capacity 256 | Result 0; first byte 1, remaining sampled bytes zero; checksum matches a one-byte marker followed by zeros for the whole buffer. Do not seed that control byte as a default pathname. |
+| Ops 4/8, NP_env, capacity 17 | Both result 0; identical short NUL-terminated environment strings with zero padding. The environment value and checksums stay outside the repository as network configuration. |
+| Ops 6/9, standby_start, length 8 | Both result 0; eight zero bytes in this run. This is a snapshot of runtime state, not proof of a universal factory default. |
+| Op `0x19`, seven known startup tokens, selector 0 | Syscall success, result `0x800d0203` (`PRM_REGID`); packet unchanged. No value or token/ID mapping was obtained. |
+| Op `0x19`, all-ones token, selector 0 | Result `0x800d0204` (`PRM_HASH`); packet unchanged. This is a measured invalid-token case, not a measured absent valid key. |
+| Op `0x1b`, NP environment token, selector 0, total length 41 | Result `0x800d020f` (`COPYIN`); packet and output sentinel unchanged. Does not demonstrate a valid alias to the numeric NP key, nor establish why the packet was rejected. |
+| Ops 2/7, ID `0xffffffff`, length 4 | Both result 0: op 2 returns 0; op 7 returns the recurring header-like word. The intended invalid-ID control did **not** establish an invalid/missing-ID error. Special-ID semantics or an environment/implementation effect remain hypotheses. |
+| Op 2, boot_disable, length 0 or 3 | Result 0; writes **four bytes**, changing 4 or 1 bytes beyond the advertised length respectively. The enclosing allocation is large enough, so this does not overrun the probe's actual object. |
+| Op 2, boot_disable, length 8 | Result 0; writes the low four bytes and leaves the upper four sentinel bytes unchanged. For this operation/key, length is not the output-copy bound. |
+| Op 2, boot_disable, NULL value, length 4 | Result `0x800d0202` (`PARAM`); buffer remains unchanged. |
+| Op 4, NP_env, capacity 1 or 16 | Result `0x800d0208` (`PRM_SIZE`); output unchanged. A 17-byte buffer succeeds. The shorter buffers fail even though the returned string itself would fit in 16; this supports validation against the declared field capacity for this key. |
+
+No changed bytes beyond the advertised length were observed in the other samples. A zero
+outside count is not proof that every requested byte was written: the oversized integer case
+above explicitly retains sentinel bytes inside the requested span.
+
+**INFERRED / OPEN:** the shared header-like result from many op 7 calls, the pathname marker,
+and successful all-ones ID control require a targeted read-only comparison before accepting
+these as seed data. Candidate explanations include special IDs, lookup/default representation,
+or host/environment behavior; the capture does not distinguish them. Confirm with the original
+library getter, inspect its complete packet/output, and compare with an independently decoded
+offline record under the same identity. Do not manufacture an explanation or normalize these
+observations into presumed zero/default answers. Failed NonSys reads cannot reveal boot-token
+values; repeat under a separately authorized original system identity only if available.
+
+**Privacy and expected output:** no `tests/experiments/t2_regmgr_read.expected` is added.
+The full read capture contains console-specific regional preferences and settings, plus
+network-environment bytes; derived checksums also encode those values. They remain in the
+owner's external logs. This note keeps operation/status/layout observations and safe structural
+comparisons, not a raw or selectively renamed copy of the capture. File headers likewise
+remain external; no `t2_regmgr_files.expected` or header dump is added.
+
+## Persistence and the origin of defaults
+
+**READ:** ordinary RegMgr wrappers issue 532 directly; they do not open registry files, talk
+IPMI, or connect a socket. The userspace ABI boundary is therefore a kernel operation, not
+a registry daemon protocol. **INFERRED:** the kernel owns the public registry lookup/state
+boundary. Without the retail kernel, a deeper internal worker/cache arrangement remains OPEN.
+
+Mini-syscore provides stronger storage evidence than path-name guesses:
+
+| READ location | Behavior and implication |
+|---|---|
+| `read:mini-syscore.elf@11.00#0x4013d0` → `#0x44ef60` | Calls the linked RegMgr `CntlStart` wrapper, op `0x37`, and logs failure. Startup control exists before full SysCore. |
+| `read:mini-syscore.elf@11.00#0x402645` | Conditional migration path; mounts `/dev/da0x9.crypt` on `/mnt`, creates `/system_data/settings`. The condition's complete provenance was not resolved. |
+| `read:mini-syscore.elf@11.00#0x4026c1` → `#0x44f020` | Obtains file count via op `0x0e`. |
+| `read:mini-syscore.elf@11.00#0x402728` → `#0x44f080` | Enumerates names via op `0x0f` into 64-byte buffers; ignores failures and paths outside `/system_data`. |
+| `read:mini-syscore.elf@11.00#0x402754` through `#0x4027a1` | Forms the source as `/mnt` plus the enumerated path's suffix after `/system_data`, and copies to the enumerated destination path. This restores/migrates existing files. |
+
+This proves persistent registry files are enumerated by the kernel ABI and that a migration
+path places system-data files on the jail-relevant tree. The console capture below now
+establishes actual basenames through filesystem reads; it does not recover the missing
+filename-query results or prove every registry partition lives under settings.
+ShellCore also uses temporary backup containers `/user/tmpBackupReg.dat` and
+`/user/tmpDataTransferReg.dat` (string references near
+`read:SceShellCore.elf@11.00#0xed65ba`, `#0xee5af5`); these are not demonstrated live stores.
+
+### Measured settings files and header structure
+
+**MEASURED-CONSOLE:** the file probe saw exactly these five non-dot entries before directory
+EOF: `system.nvs`, `system.dat`, `system2.dat`, `system.idx`, and **`system.rec`**. Each was a
+regular file, mode `0666`, uid/gid 0, and each supplied a successful 64-byte read. This is
+the GoldHEN host's visible tree and permissions; it is not an attestation of unmodified stock
+permissions. The probe did not measure full file sizes or read beyond the prefixes.
+
+| File under `/system_data/settings/` | Header observation, without copying the captured bytes | Interpretation and limit |
+|---|---|---|
+| `system.nvs` | Sparse 64-byte binary prefix: a leading 32-bit format/version-like word, nonzero fields at offsets `+4`, `+8`, and `+20`, and zeros in the other sampled aligned words. Its leading word matches the recurring op 7 result and DAT's `+12` word. | A structured binary store, with a shared format/version candidate. Field meanings, record locations, checksums, and ownership of current versus initial data remain OPEN. |
+| `system.dat` | A 16-byte header: a count/length-like word at `+0`, four equal printable delimiter bytes at `+4`, an opaque word at `+8`, and the shared format/version candidate at `+12`. The next 48 bytes split into four consistent 12-byte record candidates. | **INFERRED** record shape: u32 key ID, u16 length (4 in all four), u16 opaque metadata/check candidate, then four value bytes. The first fields match registry IDs `0x01010000`, `0x01020000`, `0x01030000`, `0x01070000`. This is readable registry-shaped data rather than evidence that the entire file is an opaque encrypted blob. Count/checksum/type semantics and the rest of the format are not decoded. |
+| `system2.dat` | Its **entire sampled first 64 bytes equal** `system.dat`'s first 64 bytes. | Redundant-copy or alternate-generation storage is plausible, not proven. No claim of equal whole files, primary/backup roles, generation selection, or write ordering follows from a prefix match. |
+| `system.idx` | Dense binary header and two 16-byte record candidates at `+32` and `+48`: u32 opaque lookup/tag field, u32 known registry key ID, u32 length-like field (4), u32 offset-like field (0 then 12). The IDs match the first two DAT record candidates. | **INFERRED** index/lookup structure, with offsets potentially relative to DAT's record area. No complete index entry layout, hash algorithm, index-to-file mapping, or trusted offsets are established from 64 bytes. |
+| `system.rec` | Non-text binary prefix with repeated and varying machine-word patterns; it does not show DAT's delimiter/record pattern in the sample. | Format and purpose OPEN. The suffix alone does not establish a recovery journal, record log, encryption, or compression. Preserve it in offline analysis rather than discarding it as irrelevant. |
+
+The offsets and candidate layouts above are interpretations of the owner's external header
+capture, not an imported binary fixture. They establish that offline format work is feasible,
+not a safe read/write codec. A decoder should validate whole-file bounds, candidate lengths,
+cross-file relationships and integrity fields using owner-held offline copies. No serial,
+account, network, username, per-console payload, or other opaque header-word value is reproduced here.
+
+**MEASURED-LOCAL:** the supplied tree has 1,899 files across `system/`, `system_ex/`,
+`preinst/`, and the root ELFs. A filename search found no registry default `.reg`/`regdata`
+file. `system_ex/app/NPXS20001/recognition/vision/data/init_reg.dat` is in vision data; the
+name is not evidence of a system-registry seed. The dump has no `/system_data` live store
+or retail kernel image. Filename and string searches cannot exclude embedded/compressed
+default data in another image.
+
+**READ:** initial-value getters at `read:libSceRegMgr.sprx@11.00#0x470` through `#0x540`
+are syscall wrappers. ShellCore explicitly uses them, for example language current → initial
+at `read:SceShellCore.elf@11.00#0xa06aa7` → `#0xa06ab9`, and NP environment current → initial
+at `#0xa06b17` → `#0xa06b2e`. A large per-user initial-value loader at `#0x5ef290` requests
+defaults from the kernel rather than carrying all values locally. This establishes where
+clients **ask** for defaults, not where the kernel originally acquired them.
+
+**OPEN:** whether the authoritative initial-value table is compiled into the kernel, stored
+in NVS/EAP data, built from a firmware resource, or varies by hardware/region/init level.
+RegMgr names involving NVS, EAP, initialization, reset, and recovery support those as leads,
+now supplemented by structured file prefixes, not a complete file format. Mini-syscore control
+and SysCore/ShellCore setters show lifecycle
+activity, but no reviewed path proves that first boot constructs the entire default database.
+
+## Boot keys and caller fallbacks
+
+The tables distinguish **MEASURED-VM** boot reads from **READ** boot/helper candidates. Console
+snapshot reads and their privacy limits are recorded separately above; they do not establish
+that an original process takes the same path during boot. Failure
+behavior is call-site-specific. Symbolic names below are interpretations of the new managed
+metadata constants, cross-checked with callers; they are not guessed names for hashes.
+
+### SysCore
+
+| Key and type | Name / metadata anchor | Caller and action on failure |
+|---|---|---|
+| `0x7802a200`, int | `DEVENV_TOOL_mbus_mode`; `read:Sce.Vsh.Registry.dll.sprx@11.00#0x33b3b` | **MEASURED-VM**; `read:SceSysCore.elf@11.00#0x465f5`: retains cached BSS value (initially 0 at `#0x5e72d4`), replaces it only for nonnegative result. Later state may differ from initial BSS. |
+| `0x0b030000`, int | `AUDIOOUT_headphone_out`; `read:Sce.Vsh.Registry.dll.sprx@11.00#0x33340` | **MEASURED-VM**; `read:SceSysCore.elf@11.00#0x46610`: logs and retains cached BSS value (initially 0 at `#0x5e72d8`). Event handler `#0x6f66f` presets its local value to 0 and continues after logging failure. |
+| `0x05070000`, int | `DATE_utc_offset`; `read:Sce.Vsh.Registry.dll.sprx@11.00#0x331ab` | **MEASURED-VM**; `read:SceSysCore.elf@11.00#0xb79`: presets local 0, ignores getter result, converts and applies that offset. |
+| `0x7802c801`, int | `DEVENV_TOOL_SHELLCORE_boot_disable`; `read:Sce.Vsh.Registry.dll.sprx@11.00#0x33bea` | **MEASURED-VM**; `read:SceSysCore.elf@11.00#0xc33`: failure explicitly selects 0; 1 skips ShellCore; other nonzero values affect the boot flag path before continuing. |
+| `0x7802c802`, string, 256 | `DEVENV_TOOL_SHELLCORE_pathname`; `read:Sce.Vsh.Registry.dll.sprx@11.00#0x33bef` | **MEASURED-VM**; `read:SceSysCore.elf@11.00#0xc5a`: failure or empty string selects the normal `/system/vsh/SceShellCore.elf` spawn path, with no override argument. |
+| `0x02410000`, int | `SYSTEM_testbutton_mode`; `read:Sce.Vsh.Registry.dll.sprx@11.00#0x32f62` | **MEASURED-VM**; `read:SceSysCore.elf@11.00#0x327f0`: failure skips the setting-application call at `#0x32804`; no replacement numeric value is applied. |
+| `0x5a020000`, int | `SYSCORE_shell_watch_dog`; `read:Sce.Vsh.Registry.dll.sprx@11.00#0x33836` | **READ** at `read:SceSysCore.elf@11.00#0x5a49`, `#0x18eca`, `#0x18f1f`, `#0x18f60`, `#0x19060`: local 0; only successful value 1 takes the opt-in branch, subject to the separate machine-mode predicate. |
+| `0x7802ba00`, int | `DEVENV_TOOL_fake_neo4k_mode`; `read:Sce.Vsh.Registry.dll.sprx@11.00#0x33b9f` | **READ** at `read:SceSysCore.elf@11.00#0x1f66a`: presets 0; failure takes an error/reporting branch. Full downstream recovery **OPEN**. |
+| `0x0a080000`, int | `VIDEOOUT_enable_cec`; `read:Sce.Vsh.Registry.dll.sprx@11.00#0x332cd` | **READ** at `read:SceSysCore.elf@11.00#0x4625d`: failed read skips registry update, rather than inventing a CEC setting. |
+
+**READ, network candidates:** `NET_IP_ip_config=0x14140700` / `NET_dbg_ip_config=0x14770000`
+select network setup at `read:SceSysCore.elf@11.00#0x272b`; a failed read skips that setup block.
+The leased/debug address read at `#0x27b5` falls back to numeric 0 on failure; debug hostname
+`0x14780000` at `#0x2834` becomes empty. At `#0x3254` through `#0x34e7`, failed/empty
+`0x14140100/0200/0300` and `0x14700000/710000/740000/750000/760000` address strings clear the
+corresponding cached address. These are conditional debug/IP initialization and management
+paths, not observed retail boot values. The network getter at `#0x41da3` through `#0x41f05`
+instead propagates a failed read; there is no single fallback per ID valid for all callers.
+
+**READ, diagnostic candidates:** coredump keys `0x6e010000`, `0x6e030000`, `0x6e040000`,
+`0x6e080000` occur at `read:SceSysCore.elf@11.00#0x2ffb7`, `#0x30688`, `#0x306e2`, `#0x30708`,
+`#0x30e8f`, `#0x30ea4`, `#0x31306`, `#0x3137d`; key `0x7802a900` at `#0x31765` is another
+diagnostic read. Their complete fallback flow and boot reachability are **OPEN**. They must
+not enter a seed as zero merely because many other callers initialize their buffers.
+
+### Shared constructors and ShellCore
+
+**MEASURED-VM / READ:** both executables run Sysmodule's startup reads before their own main
+work. The three tokens and fallbacks are already sourced in [t1-start-stubs](t1-start-stubs.md):
+`0x1ac46343411b3f40` selects no special flags on failure;
+`0x503f69bde385a6ac` and `0x2d946f62aef8f878` enable flags only for successful value 1.
+Their textual names, numeric IDs, and retail values are **OPEN**. The same note records libc,
+libkernel, and CommonDialog startup tokens, with their individual fallback behavior.
+
+| Key/read | READ caller | Failure behavior; reachability |
+|---|---|---|
+| token `0x6b976df7f847ea43`, selector 0, string 17 | `read:libSceNpCommon.sprx@11.00#0x26740` | **MEASURED-VM** op `0x1b` during ShellCore startup; failed getter returns the error at `#0x267c6`. No local `sp-int` success is substituted here. Attribution of the logged invocation to this call site rather than another token user needs a caller PC trace. |
+| `0x7802c804`, int, ShellCore load_config | `read:SceShellCore.elf@11.00#0x60c0a1` | True only for successful value 1; failure = false. Conditional startup configuration helper, not a measured read in r26. |
+| `0x14790000`, int, NET emulation_type | `read:SceShellCore.elf@11.00#0x6093f7` | Logs and explicitly uses 0 at `#0x609476`; startup/network initialization candidate. |
+| `0x19800000`, string 17, NP_env | `read:SceShellCore.elf@11.00#0x60952b` | On failure copies local `sp-int`; separate from the NonSys/NpCommon path. Another helper at `#0xa06b17` asks GetStrInitVal on failure, then retains an empty local string if neither supplies data. |
+| `0x02020000`, int, SYSTEM language | `read:SceShellCore.elf@11.00#0xa06aa7`, `#0xdf53ce` | First helper tries GetIntInitVal; if that also fails it returns its error. The resource-language path at `#0xdf540c` falls back to 1 when the initial-value getter fails. These are different behaviors for the same key. |
+| `0x02860100`, int, SYSTEM_SPECIFIC idu_mode | `read:SceShellCore.elf@11.00#0x57f527`, `#0x57f633` | Successful 1 enables the predicate; failure leaves it false. Device-mode checks also influence the larger caller. |
+| `0x02820200`, int, POWER signin | `read:SceShellCore.elf@11.00#0x57f67c`, `#0x57fedf` | Failed read becomes local 0. |
+| `0x02820100`, int, POWER charge | `read:SceShellCore.elf@11.00#0x57f91a`, `#0x57fec6` | Failed read becomes local 0. |
+| `0x02820800`, int, POWER suspend_to_ram | `read:SceShellCore.elf@11.00#0x57f584`, `#0x57fef8` | Failure disables predicate; the two callers test successful 1 / successful nonzero respectively. |
+| `0x02828000`, int, POWER charge_minutes | `read:SceShellCore.elf@11.00#0x57f8f2` | Failed or out-of-range read becomes 0; one output translates 0 to 180 minutes. This is a caller policy, not a registry default of 180. |
+| `0x02820900`, binary 8, POWER standby_start | `read:SceShellCore.elf@11.00#0x57f97f` | Failure takes a different scheduling path; complete downstream fallback **OPEN**. |
+| `0x02820500/0600`, int, POWER auto_off_media/other | `read:SceShellCore.elf@11.00#0x585fe7`, `#0x586075` | Failed read retains the cached timeout. Successful positive value becomes seconds; nonpositive becomes -1. Initial cache provenance **OPEN**. |
+| `0x02040000`, int, SYSTEM initialize | `read:SceShellCore.elf@11.00#0x57fe89` | Part of a multi-key/machine predicate; a failed read proceeds to further checks, not an unconditional zero answer. |
+| per-user current values | `read:SceShellCore.elf@11.00#0x5e61b0` onward | For valid user slot `u<16`, first read is `0x07800100 + (u<<16)`; failure returns the error. Later fields are selected by a field selector; do not copy every field into an unconditional boot list. |
+| per-user initial values | `read:SceShellCore.elf@11.00#0x5ef290` onward | Separate loader calls ops 7/8/9 using template IDs. Failed selected-field reads return errors; bulk mode can continue. The initial values themselves are supplied through the syscall, not embedded here. |
+
+Power/key names are anchored at `read:Sce.Vsh.Registry.dll.sprx@11.00#0x32ff8` through
+`#0x33034`; IDU at `#0x3306b`; load_config at `#0x33bf4`; emulation_type at `#0x33534`;
+NP_env at `#0x33552`; language at `#0x32f08`.
+
+**Inventory completeness limit:** a linear census of direct calls/tail calls to known RegMgr
+read imports found 45 sites in SysCore and 938 candidates in ShellCore. ShellCore candidates
+include 535 current integer, 118 string, 46 binary, 12 NonSys integer, four NonSys string,
+three NonSys binary, and 220 initial-value reads. These counts include runtime/event/diagnostic
+paths and may include code/data decoding false positives; they are not a boot trace. In
+particular the per-user loaders account for many sites. The tables above inventory measured
+early boot and reviewed dependency candidates, **not every retail boot read and fallback**.
+An exhaustive inventory still requires caller-PC tracing through a completed boot, followed by
+review of the remaining reached callers. Marking hundreds of unreviewed static sites as
+boot reads with default zero would conceal that open work.
+
+## Proposed jail-tree design
+
+**PROPOSED, not an architecture decision:** implement the syscall boundary in the personality
+kernel, with state scoped to the Sony jail. Do not add a registry daemon merely to answer a
+syscall that the existing libraries issue directly.
+
+| Option | Advantages | Limitation |
+|---|---|---|
+| Native in-memory typed table | Simple locking/copyin/copyout; good for explicit, measured immutable T2 keys | Loses successful writes on jail recreation; compiling Sony-derived defaults into the repository duplicates ABI data and does not reproduce persistent registry behavior. |
+| Jail-tree-backed typed store with kernel cache | Reproducible seed plus persistent overlay; uses existing jail/VFS mechanisms; preserves syscall ownership | Needs a specified loading/update path, bounded parser and crash-safe commits. Retail files and initial structural leads are measured; the complete format and write semantics remain unknown. |
+
+Prefer the second option for persistent T2 state; an explicitly read-only table can be an
+honest intermediate mode. Keep implementation format separate from any claim to decode retail
+NVS/EAP. Analyze the five owner-held files offline, with copies kept outside the repository;
+do not modify or regenerate retail files until integrity and recovery semantics are known.
+Do not make the kernel parse an unbounded text database on every syscall.
+
+1. Prepare a versioned seed outside the source repository from owner-held evidence. Each entry
+   must record firmware/profile, key ID or token/selector, type, capacity, initial value,
+   permissions, persistence class, and evidence locator. Keep device/user/network/account
+   state distinct from factory defaults. Pair current and initial-value measurements, and
+   validate apparent defaults against decoded records and library behavior: syscall/result
+   success alone is insufficient given the observed recurring header word and pathname marker.
+   An explicit measured-current T2 profile may record boot controls, but must not be labeled
+   a factory-default table. No wholesale Sony table/blob or personal console state is checked in.
+2. Load bounded, validated records into per-jail state before SysCore runs, through an explicit
+   privileged configuration mechanism. Use a jail-root-relative backing path, reject symlinks
+   and escape components, and retain the opened vnode. The exact path/format remains a design
+   choice; `/system_data/settings` is now a measured retail directory with five files. Use a
+   separate native overlay rather than assuming DAT/IDX/NVS/REC can already be rewritten.
+3. Reads return the stored typed value; initial-value reads return the immutable seed value
+   even after writes. Alias ID/token views only after the mapping is proven. Preserve both
+   syscall and result-word channels. Measured errors in the tested cases go in the result
+   word with carry clear/rax zero. For op 2, validate/copy a full four-byte value even when
+   length is 0 or 3, and leave bytes beyond four unchanged for length 8; do not use the length
+   as that operation's copy bound. For the measured NP string key, enforce declared capacity
+   17 and leave output unchanged on `PRM_SIZE`. Other types/keys need their own validation.
+   Never generalize the all-ones ID's zero answer into success for every unknown key.
+4. Writes require a known writable entry, the caller's verified access class, matching type,
+   and validated size/value. Serialize updates. An implementation with synchronous persistence
+   must finish a durable same-directory temporary-file/fsync/rename/directory-fsync commit
+   before acknowledging durability; alternatively reproduce a measured delayed-flush contract.
+   Do not report a persistent write as successful after merely changing a volatile cache.
+5. Keep unknown ID, unknown token, unavailable registry, access denial, unsupported operation,
+   type mismatch, and capacity mismatch as separately named internal failures. Use the measured
+   domain statuses for the exact tested token/NULL/size cases; missing valid IDs and access
+   denial remain unresolved. Retain explicit provisional errors and diagnostics elsewhere.
+   `ENOENT` remains the current documented missing-registry behavior, not a measured per-key code.
+   A read-only backend returns a named write error. No setter/control/reset succeeds without
+   its actual effect; file/backup/event operations remain unsupported until implemented.
+6. Validate jail separation, concurrent readers/writers, reboot/reload, schema version changes,
+   and interrupted commits using native disposable fixtures. Do not test recovery by writing
+   the console registry. T2 success requires the observed Sony boot behavior, not only passing
+   a synthetic read test.
+
+**OPEN design gates:** authoritative seed provenance and anomalous initial reads; the missing/
+access/type status mappings and generalization of the measured size cases; the hash/ID crosswalk;
+complete DAT/IDX/NVS/REC layouts and redundant-file policy; current versus initial storage; reset/init-level rules;
+permissions; event notification; and the persistence/flush contract. None is settled by making
+the current `ENOENT` log disappear.
+
+## Read-only probes and remaining measurements
+
+[`t2_regmgr_read.c`](../../tests/experiments/t2_regmgr_read.c) uses raw syscall 532 with an
+allowlist of read operations only. It compares current/initial integers, the pathname and NP
+environment strings, and the eight-byte standby timestamp; probes the known startup tokens;
+then issues invalid-ID/token, short/oversize integer, NULL-output, and short-string reads.
+Every sample prints carry, raw rax, sentinel-initialized result, output checksum, bounded byte
+samples, and output/status guards. These distinguish syscall errors from domain errors,
+unchanged output from zeroed output, and writes beyond the requested capacity. It deliberately
+does not sweep arbitrary operations or assume query-like names imply no side effects.
+
+[`t2_regmgr_files.c`](../../tests/experiments/t2_regmgr_files.c) calls only filename/count
+queries `0x0e/0x0f`, then lists `/system_data/settings` with raw getdirentries/lstat. It opens
+only entries identified as regular files with `O_RDONLY|O_NOFOLLOW`, rechecks with fstat, and
+reads at most 64 header bytes. It does not open names returned by RegMgr elsewhere, traverse
+subdirectories, follow symlinks, initialize RegMgr, or touch devices. Directory entries and
+files are capped; the FreeBSD 9 stat/dirent assumption is explicit. Header captures must stay
+in private console artifacts; do not add Sony file bytes or `.expected` data dumps to this repo.
+
+The owner ran both probes; the retained results and capture limits are above. The following
+are **PROPOSED remaining measurements**, not requests to repeat the already-completed run:
+
+| Question | Read-only observation / acceptance criterion |
+|---|---|
+| Are reads permitted to the measurement process? | Run the same read probe under already-authorized title and system identities, recording authid/type/firmware/jail root externally. Distinguish access denial from missing keys; do not change identity or patch access in the probe. |
+| What are the default values? | The first current/initial comparison is captured. Explain the recurring header-like op 7 value and op 8 pathname marker through the original library getters and offline record decoding before admitting them to a seed. A successful read establishes returned bytes in this environment, not their factory-default meaning. |
+| Does the NP token alias NP_env? | Compare token read against numeric current and initial reads. Equality on one machine is corroboration, not proof of aliasing; settle with kernel lookup/table evidence or multiple distinct already-existing states. No write-to-differentiate test. |
+| Where are the files and what format? | Five readable files and their 64-byte prefixes are captured. Recover any retained query prelude separately; do not infer ops 0xe/0xf from filesystem success. Analyze full owner-held offline copies privately, including system.rec, candidate record/index layouts, integrity fields, and the relationship of the two DAT files. |
+| Who owns persistence and when is it initialized? | Passive boot syscall/VFS traces under an existing tracing facility: PID, caller PC, op, ID/token/selector, length, carry/rax, result word; file opens/reads and already-occurring writes. Observe mini-syscore before SysCore and compare later snapshots. No injected setters, reset, recovery, or control operations. |
+| Which reads really occur during boot? | Trace through the completed SysCore/ShellCore initialization table, including worker threads and library constructors. Resolve PCs to these 11.00 modules; review failure branches only for reached callers and extend the inventory. Buffer reads must follow pointers without modifying the traced process. |
+| Does state survive restart? | Compare snapshots across owner-initiated normal boots and ordinary existing settings changes, without inducing registry writes from an experiment. Read-only probes cannot establish all write atomicity/flush semantics. |
+
+**MEASURED-LOCAL validation:** both C files compiled with Clang for
+`x86_64-unknown-freebsd`, C11, freestanding/PIC/hidden visibility, no builtins, stack protector,
+or unwind tables, with `-Wall -Wextra -Werror`. Each linked with the existing `ps4abi` runtime
+and `payload.ld` using LLD. `llvm-readelf -r` reported no relocations in either final ELF;
+both have a zero-byte `.data` section. Build products are outside the repository under
+`/private/tmp/op-regmgr-probes/`. This checks payload construction, not retail syscall behavior.
+This worker made no console connection or VM/full-kernel-gate run. The supervisor subsequently
+supplied the owner's completed console runs, whose retained evidence is integrated above.
