@@ -601,6 +601,177 @@ subject to the privacy split between factory defaults and console state. The r40
 a different path: the NonSys token lookup (op `0x1b`), whose token-to-ID mapping is still
 OPEN (the earlier probe got `COPYIN` for it).
 
+## NonSys token path
+
+**PROPOSED, op-mol.26:**
+[`t2_regmgr_nonsys.c`](../../tests/experiments/t2_regmgr_nonsys.c) compares four read paths
+in order: original `sceNpUtilGetEnv`, original `sceRegMgrNonSysGetStr`, raw syscall 532 op
+`0x1b`, then raw op 4 on `NP_env=0x19800000`. This targets the required NP-environment
+lookup in [r40 E4](t2-diag-r40.md), whose failure prevents Web API service initialization
+and global Push2 setup. No console result for this new probe is claimed.
+
+**READ, argument derivation:** `read:libSceNpCommon.sprx@11.00#0x26700` consumes an output
+pointer and a byte capacity; `#0x26740` through `#0x26755` passes token
+`0x6b976df7f847ea43`, selector `0`, a local buffer, and capacity `17` to NonSysGetStr.
+The experiment therefore calls `sceNpUtilGetEnv(buffer, 17)` as a consumer, and separately
+calls `sceRegMgrNonSysGetStr(token, 0, buffer, 17)`. Export identities are corroborated by
+orbdata at `contracts/orbdata.lock`'s `f35563c2bf5ff4bf8baf0e474a01c445674bab7f`:
+`external/ps4libdoc/system/common/lib/libSceNpCommon.sprx.json` (`kBON3bAtfGs`) and
+`external/ps4libdoc/system/common/lib/libSceRegMgr.sprx.json` (`DKWSr89zMsI`), also named in
+r40 E10. These catalogs identify symbols; the call signatures and constants come from the
+userspace READ sites. The numeric key/capacity are anchored above at
+`read:Sce.Vsh.Registry.dll.sprx@11.00#0x33552` / `#0x330de` and ShellCore `#0x60952b`.
+The token-to-ID alias is still a hypothesis.
+
+The library envelope at `read:libSceRegMgr.sprx@11.00#0x1640` has token at `+0`, selector
+at `+8`, capacity at `+16`, and inline output at `+24`; syscall arguments are
+`(0x1b, 0, &result, packet, 41)`. The raw token call repeats the earlier
+`t2_regmgr_read.c` case exactly at this boundary: zero `+12..15` padding, 17 sentinel bytes
+at `+24`, the same 280-byte backing span and enclosing guards, and the same result sentinel.
+The original wrapper allocates `0x818` bytes and leaves padding/output uninitialized; its
+actual allocation contents, internal result slot and syscall carry remain unobserved.
+A wrapper/raw difference would therefore identify a call-path discrepancy without proving
+which packet detail caused it. The numeric comparison uses `(4, 0x19800000, &result, buffer, 17)`.
+
+The probe uses an already-present exact module first, loading
+`/system/common/lib/libSceRegMgr.sprx` and `/system/common/lib/libSceNpCommon.sprx` only if
+needed with the same normal loader as Plan A. It resolves both exports **by symbol name**
+with `sceKernelDlsym`, the form that worked in Plan A. Unavailable getters are unattempted;
+the raw calls still run. There are at most four explicit getter/read calls. Module loading
+may execute normal constructors; no RegMgr lifecycle/control operation is explicitly invoked.
+No setter, reset, cache manipulation, unload, access patch or identity change is attempted.
+NpCommon may already have cached its environment: its getter can then succeed without a new
+registry read. This probe cannot establish cache state and does not invalidate it.
+
+`regnonsys_summary` contains only call/identity metadata, library return and cleared libkernel
+errno (`-1` if unavailable), raw carry/rax/result, guard checks, unchanged-packet/header flags,
+and comparisons. `ok=1` requires zero return (and zero raw result) with intact guards.
+Library carry/result are `na`; API errno alone is not an authoritative domain status.
+PID (20) and ptype (610) are recorded; authinfo (587) is bounded to `0x88` bytes with guards
+on both sides and dumped only in `regnonsys_private`. Output bytes, including failure sentinels,
+also appear **only** in `regnonsys_private`; raw-token offsets `24..40` are its output.
+Keep the entire capture private under `~/src/orbkit-dev/logs`; no `.expected` or value checksum
+is added. Review only value-free summary records for inclusion here.
+
+Comparisons report `string_equal` through the first bounded NUL, and `bytes_equal` over all
+17 bytes, including padding. `-1` means unavailable (failed call/guards, or no NUL for string
+comparison). Padding differences can coexist with equal strings. A successful call alone
+does not establish that every sentinel byte was overwritten. Intended identity is the
+**GoldHEN payload host, not a system process**; record firmware and GoldHEN version externally,
+and review the measured ptype/authinfo before interpreting access behavior. The experiment
+host title is a separate identity even when running the same source.
+
+Expected controls are the earlier raw-token `COPYIN` (`0x800d020f`, unchanged packet) and a
+successful numeric read, if the host/state are comparable. Original-library behavior is OPEN:
+the point is to distinguish a hand-built-packet problem from the same failure through the
+real consumer. Interpret the pending run without publishing values:
+
+| Observation (all successful comparisons require intact guards) | Kernel-design implication and limit |
+|---|---|
+| Original consumer, original NonSys and raw token succeed; token/ID strings equal | Supports a token-to-ID alias for this token/selector on this console. One snapshot cannot prove a shared store, universal alias policy or hash algorithm. |
+| Both token getters succeed but token/ID strings differ | Separate NonSys state or view is a candidate; cache, sequential reads and identity-dependent policy remain alternatives. Keep token/selector and numeric namespaces distinct. |
+| Original NonSys succeeds; raw token still returns `COPYIN` | The earlier raw packet/allocation path is not equivalent in practice. Do not model valid library calls as universally failing `COPYIN`; the exact cause remains OPEN without further userspace evidence. |
+| Original consumer and NonSys both return `COPYIN`, numeric succeeds | Failure is reproduced through original wrappers in this host. A guessed packet alone does not explain it; it neither establishes an alias nor proves access denial or a separate store. |
+| NonSys reports a process/access-class error while numeric succeeds | Supports an access-class restriction for this host/path. Establish successful behavior with an independently authorized system identity; do not bypass access in this probe. |
+| Consumer succeeds while direct NonSys fails or differs | An existing NpCommon cache is a candidate. Consumer success alone does not prove a successful token syscall in this run. |
+| Unresolved/denied module load, failed guards, missing NUL, or numeric read failure | Incomplete or incomparable evidence; retain the exact failure and leave mapping/store choice OPEN. |
+
+An access denial may appear in the RegMgr result channel with carry clear/rax zero and a
+process/access-class domain error (named family `0x800d0214..0218`, `021e/021f` above), propagated
+as the library's error return. A syscall-level `EPERM`/`EACCES` would instead appear as
+carry set/errno and be translated by the library. Neither form is yet measured here;
+`COPYIN`, `PRM_REGID`, an unchanged output, or `ENOENT` alone does **not** establish access denial.
+
+**PROPOSED ShellCore acceptance:** implement the allowed system caller's typed token/selector
+read, validate the 41-byte envelope and capacity, and copy an evidence-backed NP environment
+into the inline 17-byte output with the expected NUL/padding contract. Successful completion
+must be carry clear, rax zero, result word zero so the original NonSys getter copies out and
+`sceNpUtilGetEnv` returns success instead of propagating `ENOENT`. Use a numeric alias only
+when supported; otherwise represent the measured NonSys view/access policy explicitly.
+Do not invent an environment string or make unknown reads succeed. This removes the diagnosed
+lookup failure; a later VM run must still show Web API service initialization, global Push2
+setup and survival past the assertion, since other prerequisites may fail next.
+Retail-kernel storage/lookup internals remain **OPEN**; no retail kernel was read or searched.
+
+Exact **supervisor-only** run, starting in this worktree (not executed by this worker):
+
+```bash
+umask 077
+WORKTREE="$HOME/src/orbkit-dev/.worktrees/openprospero-regmgr-nonsys"
+ABI="$HOME/src/orbis-ports/ps4-abi-console-run"
+RUNROOT="$(mktemp -d /tmp/t2-regmgr-nonsys.XXXXXX)"
+LOG="$HOME/src/orbkit-dev/logs/console-$(date +%Y-%m-%d)/t2_regmgr_nonsys"
+mkdir -p "$RUNROOT/hardware" "$LOG"
+ln -s "$WORKTREE/tests/experiments" "$RUNROOT/hardware/experiments"
+ln -s "$ABI/abi-core" "$RUNROOT/abi-core"
+ln -s "$ABI/pins.toml" "$RUNROOT/pins.toml"
+shasum -a 256 "$WORKTREE/tests/experiments/t2_regmgr_nonsys.c" > "$LOG/source.sha256"
+cd "$ABI"
+./target/release/ps4-abi run t2_regmgr_nonsys --root "$RUNROOT" --out "$RUNROOT/build" \
+    --hardware "$LOG/hardware" --captures "$LOG/captures"
+```
+
+The working directory is deliberate: the harness reads `ps4-abi.local.toml` there. RUNROOT
+provides source/runtime/pins symlinks only; preserve the printed binary hash because its stamp
+may be `unknown`. The existing experiment-host CMake glob registers the source automatically.
+Local-only build/check commands, from this worktree, with products outside the repository:
+
+```bash
+# bash, same environment as Plan A above
+export ORBIS_KIT_DIR="$HOME/src/orbis-ports/orbis-porting-kit"
+export ORBIS_COMPAT_DIR="$HOME/src/orbis-ports/orbis-compat"
+export OO_PS4_TOOLCHAIN="$HOME/.local/opt/openorbis"
+export PS4ABI_CONSOLE_RUN="$HOME/src/orbis-ports/ps4-abi-console-run"
+source "$ORBIS_KIT_DIR/scripts/ps4/orbis-env.sh"
+cmake -S tests/experiments/host -B /private/tmp/op-regmgr-nonsys-host \
+    -DCMAKE_TOOLCHAIN_FILE="$ORBIS_CMAKE_TOOLCHAIN" \
+    -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN" -DPS4_BUILD_PKG=OFF
+cmake --build /private/tmp/op-regmgr-nonsys-host -j 4
+# With RUNROOT/ABI symlinks prepared as above; build only, no console contact:
+"$ABI/target/release/ps4-abi" run t2_regmgr_nonsys --no-send \
+    --root "$RUNROOT" --out "$RUNROOT/build"
+python3 tests/experiments/host/test_host.py
+python3 tests/experiments/host/test_s22.py
+git diff --check
+```
+
+**MEASURED-LOCAL (2026-10-23):** the experiment-host build passed with
+`-Wall -Wextra -Werror`, producing ELF/OELF/`eboot.bin` under
+`/private/tmp/op-regmgr-nonsys-host` (PKG disabled). The harness's `--no-send` build produced
+a 14,848-byte payload, SHA-256 `d26f3459804c288191643137efb02d8b4263f940d29188c34389b67e19654ee3`,
+under `/private/tmp/t2-regmgr-nonsys-build.us3bcN/build`, stamp `unknown`.
+Its relocation/writable-data checks passed; `llvm-readelf` independently showed no relocations
+and a zero-byte `.data`. Host tests passed: 41 in `test_host.py`, 10 in `test_s22.py`.
+`git diff --check` passed. These checks validate construction and the harness, not retail
+behavior. Only this note and the new probe were changed; no console contact, retail-kernel
+inspection, Beads operation, commit, push or sync was performed.
+
+### NonSys result (2026-10-23)
+
+**MEASURED-CONSOLE**, supervisor run through `ps4-abi run`, binary SHA-256 `d26f3459…`;
+GoldHEN payload host, ptype 2. Values stay private under
+`~/src/orbkit-dev/logs/console-2026-10-23/t2_regmgr_nonsys/`. Value-free summary:
+
+- `libSceNpCommon.sprx` was not loaded in the host; it loaded and started normally.
+- The original `sceNpUtilGetEnv` succeeded (rc 0) and filled its 17-byte buffer.
+- The original `sceRegMgrNonSysGetStr` with token `0x6b976df7f847ea43`, selector 0,
+  capacity 17 succeeded (rc 0) **from this non-system identity**.
+- Both strings equal, byte for byte over the whole capacity, the numeric-ID read of
+  `0x19800000` (op 4).
+- The raw op `0x1b` with the earlier hand-built 41-byte envelope still returned
+  `0x800d020f` (`COPYIN`) with the packet unchanged.
+
+**INFERRED, high confidence:** the NonSys token is an alias of the numeric NP_env key
+`0x19800000`; the token path is open to an ordinary process; and our hand-built packet, not
+an access restriction, causes `COPYIN`. **OPEN:** the exact packet layout the library builds.
+It does not need the retail kernel: our own VM sees ShellCore's real op `0x1b` request in
+S24 (the klog decodes its name token), so the layout can be measured from that request.
+
+**Consequence for ShellCore (S24 r40):** our kernel must accept the library's op `0x1b`
+packet, map this token to `0x19800000`, and return that key's string in the measured
+capacity. That alone answers `sceNpUtilGetEnv`; whether Push2 setup then completes is
+the next S24 run's question.
+
 ## Read-only probes and remaining measurements
 
 [`t2_regmgr_read.c`](../../tests/experiments/t2_regmgr_read.c) uses raw syscall 532 with an
