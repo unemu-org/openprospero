@@ -772,6 +772,265 @@ packet, map this token to `0x19800000`, and return that key's string in the meas
 capacity. That alone answers `sceNpUtilGetEnv`; whether Push2 setup then completes is
 the next S24 run's question.
 
+## Wide initial-value survey
+
+**PROPOSED / MEASURED-LOCAL, op-mol.26:**
+[`t2_regmgr_wide.c`](../../tests/experiments/t2_regmgr_wide.c) reads current and initial
+values through the six original `libSceRegMgr` getters. No console run has been made by
+this worker. Plan A's measured symbol-name resolution is used directly. The exact module
+must already be loaded in the process: this probe does not call LoadStartModule or any
+RegMgr lifecycle, set, control, reset, init, backup, event, or log operation. Its only
+other syscalls are read-only module/PID/authinfo/ptype queries, plus harness output.
+It never changes identity or accesses a kernel image. Run in the same GoldHEN payload
+host as Plan A; a title/system-identity run is distinct evidence.
+
+### Key source and build-time extraction
+
+[`host/regmgr_keys.py`](../../tests/experiments/host/regmgr_keys.py) reads only the local
+**userspace** `system/common/lib/Sce.Vsh.Registry.dll.sprx`, from either
+`~/src/orbkit-dev/obj/ps4fw-11.00/11.00` or
+`~/ps4-abi-store/ps4/firmware/11.00` (in that order), or an explicit `--firmware` root/module.
+The input basename is restricted to this managed module. A bounded ECMA-335 table/heap
+reader joins `SCE_REGMGR_ENT_KEY_*`, `TYP_*`, and `SIZ_*` by suffix. It requires every
+key to have a supported type and positive bounded size, requires integer size four,
+rejects conflicting aliases, deduplicates identical ID/type/size aliases, and sorts by
+unsigned ID. It never infers adjacent IDs or expands category/range constants into keys.
+Malformed/missing triples fail the build; no key silently falls back to an integer read.
+
+The source's 2,839 constant fields are **not 2,839 keys**. Local extraction finds 2,817
+`SCE_REGMGR_*` I4/U4 constants and **628 unique complete key triples: 474 integer,
+119 string, 35 binary**, maximum declared size **1,024 bytes**. Module SHA-256 is
+`36a4528fdec0649a7be20d6c96187fc31296b716e58f52b75c1e29bb49654e0e`.
+A search of orbdata found the API/export catalog but no key/type/size table; direct local
+metadata extraction avoids inventing another maintained catalog or copying a large
+Sony-derived list into source. No Sony bytes, code, names table, generated key header,
+measured values, or `.expected` fixture are checked in. The generator rejects output
+inside this source repository. Its header contains just one selected batch, source hash,
+total count, start index and maximum size; keep it with the private run artifacts.
+Coverage is the known metadata IDs, not all possible retail keys, dynamic user slots,
+NonSys tokens or hidden firmware entries. Their existence/expansion remains OPEN.
+
+### Calls, bounds, privacy and classification
+
+`--start N --count C` selects a zero-based half-open range in the sorted unique list;
+`1 <= C <= 128`, clipped at the list end. Each key gets its declared type's current getter
+then InitVal getter, with exactly four bytes for integers and declared capacity for
+strings/binaries. Buffers begin with `0xa5`, with 16-byte guards and checks across the
+unused buffer tail. A guard failure stops further getter calls immediately. Public return
+codes, saved libkernel errno (`-1` if unavailable), guard counts and an initial-attempted
+flag are reported. `ok=1` requires return zero and intact guards; internal syscall
+carry/result are unobserved. Setup failure produces an explicit incomplete done record.
+
+`regwide_summary` is value-free: index, ID, type, size, both success flags/return codes/
+errno/guard counts, `initial_attempted`, `initial_eq_current`, and
+`initial_eq_01100001`. Equality compares all declared bytes, including string padding;
+`-1` means unavailable/inapplicable. The marker comparison applies only to successful
+integer initials. It does not reinterpret arbitrary string/binary prefixes as that word.
+Sentinel bytes may legitimately occur, and success alone cannot establish that every
+byte was written. Current and initial reads are sequential, not an atomic snapshot.
+
+`regwide_private` contains full bounded output in 64-byte hex chunks, including failed
+or unattempted sentinel output. These are evidence, not automatically usable values.
+`regwide_identity_private` contains PID/authinfo/ptype, including opaque identity fields.
+Keep **all** raw klog/captures and derived values/checksums under the owner's private
+`~/src/orbkit-dev/logs`; do not paste them into research or an ABI catalog.
+
+Classify the private evidence as follows:
+
+| Class | Criterion and seed treatment |
+|---|---|
+| Factory default available (candidate) | Successful initial getter, intact guards, complete private capture, no known marker/anomaly. A differing successful current value supports the defaults interpretation; equality alone does not prove it. Admit only after semantic/privacy review and independent corroboration of provenance/profile. |
+| No-initial marker (inferred) | Successful integer initial equals `0x01100001`. Count/exclude separately; never seed that word. Wide recurrence across unrelated keys tests the Plan A inference but cannot distinguish an actual coincident default or prove the kernel's internal representation. |
+| Error / unavailable / unresolved | Getter failure, absent module/export, invalid metadata, missing records, guard failure, or interrupted capture. Preserve exact codes and distinguish current failure from initial failure; no zero/current/fallback substitution. |
+| Ambiguous initial | Known pathname control-byte anomaly, untouched/partial/padded output, or semantically implausible string/binary initial. Review privately and leave unseeded; integer marker rules cannot classify it. |
+
+A factory seed is an owner-held, explicitly reviewed subset of **initial** outputs with
+firmware, machine/region/identity profile, ID/type/size, and evidence locator. Account,
+network, user, device identifiers and runtime state stay out even if current equals
+initial. Do not copy all successful initials indiscriminately: an initial can itself be
+profile-specific or sensitive. Keep an explicit measured-current T2 boot overlay separate
+and label it as console state, never factory defaults. Confirm ambiguous entries using
+independent userspace evidence, owner-held offline records or separately authorized
+read-only runs; do not reset or change settings to create a difference. The source and
+meaning of the authoritative initial table remain OPEN without kernel inspection.
+
+### Volume and timing estimate
+
+Five batches cover all 628 IDs once; two getter calls per key, **1,256 calls total**.
+One summary plus `2 * ceil(size / 64)` private records per key gives **2,352 key records**.
+Allow roughly 40 additional setup/identity/harness lines per run. The byte estimates
+below conservatively allow 450 bytes per summary, 250 per private record, and 6 KiB setup;
+actual raw klog can also contain unrelated system output.
+
+| Batch / `--start` | Index range | Calls | Key records | Estimated survey klog |
+|---|---|---:|---:|---:|
+| 0 / 0 | [0,128) | 256 | 448 | 140 KiB |
+| 1 / 128 | [128,256) | 256 | 458 | 143 KiB |
+| 2 / 256 | [256,384) | 256 | 598 | 177 KiB |
+| 3 / 384 | [384,512) | 256 | 470 | 146 KiB |
+| 4 / 512 | [512,628) | 232 | 378 | 121 KiB |
+
+**Estimate, not a measurement:** roughly **5–20 seconds per batch**, assuming getters
+average at most 1 ms and log output averages 10–30 ms per record; approximately 25–100
+seconds of survey work total, excluding builds and connection/startup. If batch 0 is
+slower or loses lines, reduce `--count` and advance `--start` by that count. A payload has
+no hard execution deadline; `--timeout` bounds the harness's log/network wait, not a blocked
+getter. The optional host build has its existing 60-second process budget mechanism.
+
+### Exact supervisor payload commands
+
+**Supervisor only; this worker never runs a console connection.** Use bash. The harness
+in `abi-core/src/run.rs` compiles the source with `-I <runtime>` and inherits Clang's
+`CPATH`; pointing `CPATH` at the external batch build directory supplies the generated
+header without writing beside the source or changing the harness. This path has been
+verified with `run --no-send`; it needs no PKG or signing. The configured
+`ps4-abi.local.toml` is read from the harness working directory.
+
+One-time setup (from any directory):
+
+```bash
+set -euo pipefail
+umask 077
+WORK="$HOME/src/orbkit-dev/.worktrees/openprospero-regmgr-wide"
+ABI="$HOME/src/orbis-ports/ps4-abi-console-run"
+RUNBASE="$(mktemp -d /tmp/t2-regmgr-wide.XXXXXX)"
+LOGBASE="$HOME/src/orbkit-dev/logs/console-$(date +%Y-%m-%d)/t2_regmgr_wide-$(basename "$RUNBASE")"
+mkdir -p "$LOGBASE"
+```
+
+For each batch, set `START` to **0, 128, 256, 384, 512** in turn and run this same block.
+Review completion and capture integrity after each run before proceeding. Keep these
+variables in the same shell; every batch has a separate root/build/log directory.
+
+```bash
+START=0                         # then 128, 256, 384, 512
+RUNROOT="$RUNBASE/batch-$START"
+LOG="$LOGBASE/batch-$START"
+mkdir -p "$RUNROOT/hardware" "$RUNROOT/build" "$LOG"
+ln -s "$WORK/tests/experiments" "$RUNROOT/hardware/experiments"
+ln -s "$ABI/abi-core" "$RUNROOT/abi-core"
+ln -s "$ABI/pins.toml" "$RUNROOT/pins.toml"
+python3 "$WORK/tests/experiments/host/regmgr_keys.py" \
+    --start "$START" --count 128 \
+    --out "$RUNROOT/build/t2_regmgr_keys.generated.h" > "$LOG/metadata-summary.txt"
+shasum -a 256 "$WORK/tests/experiments/t2_regmgr_wide.c" \
+    "$WORK/tests/experiments/dynlib_common.h" \
+    "$WORK/tests/experiments/host/regmgr_keys.py" \
+    "$RUNROOT/build/t2_regmgr_keys.generated.h" > "$LOG/source.sha256"
+cd "$ABI"
+CPATH="$RUNROOT/build" ./target/release/ps4-abi run t2_regmgr_wide --no-send \
+    --root "$RUNROOT" --out "$RUNROOT/build" > "$LOG/build-summary.txt"
+# Only after the build succeeds; this following command contacts the console.
+CPATH="$RUNROOT/build" ./target/release/ps4-abi run t2_regmgr_wide \
+    --root "$RUNROOT" --out "$RUNROOT/build" \
+    --hardware "$LOG/hardware" --captures "$LOG/captures"
+shasum -a 256 "$RUNROOT/build/t2_regmgr_wide.elf" > "$LOG/binary.sha256"
+```
+
+The first block's defaults locate the local userspace module; add `--firmware <root>` if
+needed. Preserve `RUNROOT/build` with the private logs after the run, or retain its header,
+ELF and hashes externally. The temporary root's stamp may say `unknown`; source/header/
+binary hashes and the embedded module hash/range bind the result instead.
+
+The supervisor reduces the private result by **allowlisting complete `sce.regwide_summary`
+records only**, never by removing a substring such as `private` from all output. For a
+retained `run.klog` (set `KLOG` to the actual batch capture path):
+
+```bash
+KLOG="$LOG/hardware/t2_regmgr_wide/run.klog"  # use the path printed by the harness
+python3 - "$KLOG" "$LOG/value-free-summary.txt" <<'PYREDUCE'
+from pathlib import Path
+import re
+import sys
+pattern = re.compile(
+    r'sce\.regwide_summary index [0-9]+ id [0-9a-f]{8} type [012] size [0-9]+ '
+    r'current_ok [01] initial_ok [01] current_rc [0-9a-f]+ initial_rc [0-9a-f]+ '
+    r'current_errno -?[0-9]+ initial_errno -?[0-9]+ '
+    r'current_outside [0-9]+ initial_outside [0-9]+ initial_attempted [01] '
+    r'initial_eq_current -?[01] initial_eq_01100001 -?[01]$')
+rows = []
+for line in Path(sys.argv[1]).read_text().splitlines():
+    match = pattern.search(line)
+    if match:
+        rows.append(match.group())
+Path(sys.argv[2]).write_text('\n'.join(rows) + '\n')
+print(f'value-free rows: {len(rows)}')
+PYREDUCE
+```
+
+Before incorporating this value-free file, check private run.begin/run.end, matching
+source hash/range/firmware, `regwide_done_summary completed` equal to expected batch count
+and guard_error zero, exactly one summary per selected index/ID/type/size, and complete
+private chunks per getter. A run.end alone does not mean the survey completed. Across
+five runs require 628 unique IDs with no gaps/duplicates; keep failures and marker counts
+separate by type/status. Add only reviewed aggregate counts or these allowlisted summary
+records to research; never the raw klog, identity lines, hex, values or value checksums.
+The value-free summary cannot reconstruct a seed; the supervisor's separate private review
+of the corresponding initial bytes performs that step.
+
+### Local verification
+
+**MEASURED-LOCAL:** batch 0 (128 keys) passed the exact `ps4-abi run --no-send` payload
+path above, including the harness's no-relocation/no-writable-data gates. Output:
+`/private/tmp/op-regmgr-wide/run/build/t2_regmgr_wide.elf`, 15,048 bytes,
+SHA-256 `8560a272d272a59e73de1a8b1a32cbebf34705527b513ca71ddf49e53ebc5bad`.
+`llvm-readelf` independently confirmed no relocations and a zero-byte `.data`. This validates build mechanics,
+not console behavior, timing, return values or seed provenance.
+
+The existing experiment host also builds successfully with `PS4_BUILD_PKG=OFF`, producing
+ELF/OELF/eboot.bin. The optional `REGMGR_WIDE` CMake switch defaults OFF so ordinary host
+builds do not require private firmware. Enable with `-DREGMGR_WIDE=ON`, select
+`-DREGMGR_WIDE_START=0 -DREGMGR_WIDE_COUNT=128`, and optionally set
+`-DREGMGR_WIDE_FIRMWARE=<root>`. Its always-run generator updates only changed content
+in the external binary directory. Use the Plan A host toolchain command above with these
+options; the payload path is the supervisor run path and avoids the earlier PKG signing issue.
+
+Host checks: `python3 tests/experiments/host/test_host.py` (41 tests),
+`python3 tests/experiments/host/test_s22.py` (10), and
+`python3 tests/experiments/host/test_regmgr_wide.py` (5) pass. New tests use synthetic managed
+metadata and getter doubles, covering ID sorting/deduplication/range selection, malformed
+triples and input bounds, output privacy separation, marker/equality classification,
+failed getter codes, complete multi-chunk output, and stopping after a guard failure.
+`git diff --check` also passes. All 25 Plan A IDs are covered by the generated list.
+No console, kernel image, Beads operation, commit or push is involved.
+
+### Wide survey result (2026-10-23)
+
+**MEASURED-CONSOLE**, supervisor runs through `ps4-abi run` on the owner's PS4 11.00
+(GoldHEN payload host). Five batches, then three reruns for ranges whose summary lines
+were lost: 628 of 628 keys have exactly one summary row, every batch reported
+`guard_error 0`, and every current and initial read succeeded. Values and per-key rows
+stay private under `~/src/orbkit-dev/logs/console-2026-10-23/t2_regmgr_wide-*`.
+
+| Type (keys) | Initial is `0x01100001` | Initial equals current | Initial differs from current |
+|---|---|---|---|
+| int (474) | 275 | 174 | 25 |
+| string (119) | not applicable | 44 | 75 |
+| binary (35) | not applicable | 22 | 13 |
+
+The `0x01100001` answers cluster by ID category: 112 of the 113 integer keys in the
+`0x78xxxxxx` category, all keys in `0x44`, `0x58`, `0x6e` and `0x73`, and 28 of the 31 in
+`0x19`. Ordinary settings categories (`0x02`, `0x03`, `0x0a`, `0x14`, `0x23`, `0x49`)
+return mostly real values.
+
+**INFERRED:** the kernel holds per-key initial values for ordinary settings and answers
+system/internal categories with the recurring word, which most likely means "no initial
+value" (it also leads `system.nvs`). An initial value equal to the current one is
+consistent with an unchanged setting; a differing one marks a setting the user changed.
+**OPEN:** whether some keys legitimately default to `0x01100001`; what a first boot stores
+for marker keys (their current values are console state, not defaults); and whether a
+system identity sees different initial values.
+
+**Harness note:** in three batches, and in the two attempts at one rerun, the first lines
+of the payload's klog stream (including `run.begin`) did not reach the host, although
+`run.end` and the completion summary did. Count summary rows against the completion
+line; a missing `run.begin` alone does not mean the payload did not run.
+
+**Consequence for the design:** a per-jail registry can be seeded from measured initial
+values of ordinary keys, with a private review of which string/binary initials are
+factory data and which are console state; marker keys need another source (their
+consumers' fallbacks or explicit T2 boot values) and must not be seeded with the marker.
+
 ## Read-only probes and remaining measurements
 
 [`t2_regmgr_read.c`](../../tests/experiments/t2_regmgr_read.c) uses raw syscall 532 with an

@@ -38,6 +38,23 @@ foreach(FILE ps4abi.h ps4abi_nid.c ps4abi_text.c)
 endforeach()
 
 file(GLOB EXPERIMENTS CONFIGURE_DEPENDS "${EXPERIMENT_DIR}/*.c")
+option(REGMGR_WIDE "Include private RegMgr survey (requires local userspace firmware)" OFF)
+set(REGMGR_WIDE_START 0 CACHE STRING "First RegMgr key index, sorted by unsigned ID")
+set(REGMGR_WIDE_COUNT 128 CACHE STRING "RegMgr keys this run (1..128)")
+set(REGMGR_WIDE_FIRMWARE "" CACHE PATH "Local 11.00 firmware root, empty for default paths")
+if(REGMGR_WIDE)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(REGMGR_KEYS "${CMAKE_CURRENT_BINARY_DIR}/t2_regmgr_keys.generated.h")
+  # Run on every build: an in-place firmware change must refresh provenance too.
+  add_custom_target(regmgr_keys
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/regmgr_keys.py"
+      --firmware "${REGMGR_WIDE_FIRMWARE}" --out "${REGMGR_KEYS}"
+      --start "${REGMGR_WIDE_START}" --count "${REGMGR_WIDE_COUNT}"
+    BYPRODUCTS "${REGMGR_KEYS}"
+    VERBATIM)
+else()
+  list(REMOVE_ITEM EXPERIMENTS "${EXPERIMENT_DIR}/t2_regmgr_wide.c")
+endif()
 list(SORT EXPERIMENTS)
 # The table reads budget markers from the sources: a changed marker must
 # re-run configure and regenerate it.
@@ -97,6 +114,9 @@ set(PACKAGE_NAME "IV0000-${TITLE_ID}_00-${CONTENT_LABEL}.pkg")
 add_executable(exp_host host_main.c ps4abi_host.c "${TABLE}" ${EXPERIMENTS}
   "${PS4ABI_RUNTIME}/ps4abi_nid.c" "${PS4ABI_RUNTIME}/ps4abi_text.c")
 add_dependencies(exp_host host_stamp)
+if(REGMGR_WIDE)
+  add_dependencies(exp_host regmgr_keys)
+endif()
 set_target_properties(exp_host PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 target_include_directories(exp_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_BINARY_DIR}" "${PS4ABI_RUNTIME}")
