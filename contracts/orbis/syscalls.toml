@@ -2625,11 +2625,12 @@ nr = 607
 name = "get_self_auth_info"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e90]"   # stub @0x1e90 (export p2xgfB-30g8)
 class = "sony"
-# READ: first argument a pointer (SceSysCore 11.00 +0x17a48, +0x8de4c). MEASURED on a PS4 11.00
-# title (tests/experiments/m3_authinfo.app.expected): ENOENT for every system path tried,
-# EPERM for /app0/eboot.bin; the ABI is not established, so 607 stays ENOSYS
-# (tests/orbis/images/authinfo.c ENOSYS_PROBE_GET_SELF_AUTH_INFO). docs/research/m3-authinfo.md.
-status = "missing"
+# READ ShellCore 11.00 +0x6825e0: (path, 0x88-byte authinfo); returns byte +0x38.
+# ASSUMED file profiles reuse exec policy/default; system callers only. Retail NPXS20001
+# type is unmeasured; see t2-fs-sandbox-type.md and the read-only console probe.
+status = "partial"
+proto = "int orbis_get_self_auth_info(_In_z_ const char *path, _Out_ void *info);"
+test = "tests/orbis/images/fs_sandbox_type.c#607 system caller receives file policy and exact 0x88-byte reply"
 
 [[syscall]]
 nr = 608

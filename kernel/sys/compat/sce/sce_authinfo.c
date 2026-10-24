@@ -3,8 +3,8 @@
  *
  * Process identity of Sony processes (op-gf6.5, chapter 08 "Permissions"):
  * 587 get_authinfo, 610 budget_get_ptype and the 612 flag word (op-mol.8).
- * 607 get_self_auth_info stays unimplemented until its ABI is established
- * (a title gets ENOENT/EPERM).
+ * 607 get_self_auth_info: read-only file profile for listed Sony callers.
+ * ABI and the unmeasured file-profile default: t2-fs-sandbox-type.md.
  * Design, evidence levels and assumptions: docs/research/m3-authinfo.md.
  *
  * The only source of values is runtime/policies/authinfo.toml, compiled by
@@ -21,15 +21,18 @@
  */
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/fcntl.h>
 #include <sys/jail.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/mutex.h>
+#include <sys/namei.h>
 #include <sys/proc.h>
 #include <sys/sx.h>
 #include <sys/sysent.h>
 #include <sys/ucred.h>
+#include <sys/uio.h>
 #include <sys/vnode.h>
 
 #include <compat/sce/sce.h>
@@ -257,4 +260,78 @@ sys_orbis_budget_get_ptype(struct thread *td,
 	sce_proc_release(sp);
 	td->td_retval[0] = ptype;
 	return (0);
+}
+
+/*
+ * READ: ShellCore 11.00 +0x6825e0 passes (path, authinfo[0x88]) to
+ * 607 and returns the unsigned byte at +0x38, attrs[2] & 0xff.
+ * ASSUMED: the exec policy also describes files, including its title
+ * default for unlisted images. This is NOT SELF authentication. ELF/SELF
+ * magic only bounds this compatibility query to image-like regular files;
+ * it supplies no authority. No caller credentials or process state change.
+ */
+int
+sys_orbis_get_self_auth_info(struct thread *td,
+    struct orbis_get_self_auth_info_args *uap)
+{
+	struct sce_authinfo ai;
+	struct sce_proc *sp;
+	struct nameidata nd;
+	struct vnode *vp;
+	char *path;
+	ssize_t resid;
+	uint32_t magic;
+	bool title;
+	int error;
+
+	error = sce_authinfo_target(td, 0, 0, &sp);
+	if (error != 0)
+		goto refused;
+	sx_slock(&sp->lock);
+	title = sp->title;
+	sx_sunlock(&sp->lock);
+	sce_proc_release(sp);
+	if (title) {
+		error = EPERM;
+		goto refused;
+	}
+	path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	error = copyinstr(uap->path, path, MAXPATHLEN, NULL);
+	if (error != 0)
+		goto free_path;
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | LOCKSHARED, UIO_SYSSPACE,
+	    path);
+	error = namei(&nd);
+	if (error != 0)
+		goto free_path;
+	NDFREE_PNBUF(&nd);
+	vp = nd.ni_vp;
+	if (vp->v_type != VREG)
+		error = EINVAL;
+	else
+		error = VOP_ACCESS(vp, VREAD, td->td_ucred, td);
+	if (error == 0) {
+		error = vn_rdwr(UIO_READ, vp, &magic, sizeof(magic), 0,
+		    UIO_SYSSPACE, IO_NODELOCKED, td->td_ucred, NOCRED,
+		    &resid, td);
+		if (error == 0 && (resid != 0 ||
+		    (magic != 0x464c457f && magic != 0x1d3d154f)))
+			error = ENOEXEC;
+	}
+	VOP_UNLOCK(vp);
+	if (error == 0)
+		sce_authinfo_fill(&ai, sce_authinfo_policy(td, vp));
+	vrele(vp);
+free_path:
+	free(path, M_TEMP);
+	if (error == 0)
+		error = copyout(&ai, uap->info, sizeof(ai));
+	if (error == 0) {
+		td->td_retval[0] = 0;
+		return (0);
+	}
+refused:
+	sce_unsupported(td, "get_self_auth_info", "607 refused: error %d",
+	    error);
+	return (error);
 }

@@ -1374,6 +1374,22 @@ def guest_checks(r, manifest):
         r.check("Orbis memory pool, GPU protection bits and mtypeprotect raw ABI",
                 rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("fs_sandbox_type"):
+        o = r.sh(f"{J} ./fs_sandbox_type; echo fs-title-rc=$?; "
+                 f"{J} sh -c " + shlex.quote(
+                     "set -e; S=/system/sys/SceSysCore.elf; A=/system_ex/app/NPXS20001; "
+                     "test ! -e $S; test ! -e $A/eboot.bin; "
+                     "mkdir -p /system/sys $A; cp -f fs_sandbox_type $S; "
+                     "cp -f fs_sandbox_type $A/eboot.bin; "
+                     "ln -sf $S /tmp/fs-sandbox-link; echo text >/tmp/fs-sandbox-text; "
+                     "set +e; $S system; R=$?; "
+                     "rm -f $S $A/eboot.bin /tmp/fs-sandbox-link /tmp/fs-sandbox-text; exit $R")
+                 + "; echo fs-system-rc=$?; ./authinfo_native; echo fs-native-rc=$?")
+        r.image("tests/orbis/images/fs_sandbox_type.c", o)
+        r.check("607 file authinfo and ShellCore sandbox byte",
+                all(rc_of(o).get(k) == 0 for k in
+                    ("fs-title-rc", "fs-system-rc", "fs-native-rc")) and "FAIL" not in o, o)
+
     if r.group("authinfo"):
         # op-gf6.5: authinfo by the executed vnode's path inside the caller's jail. The test
         # image has no /system/sys; the listed path is staged and removed here. A symlink resolves

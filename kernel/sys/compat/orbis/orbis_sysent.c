@@ -674,7 +674,7 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 604 = nosys */
 	{ .sy_narg = AS(orbis_workaround8849_args), .sy_call = (sy_call_t *)sys_orbis_workaround8849, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 605 = orbis_workaround8849 */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 606 = nosys */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 607 = nosys */
+	{ .sy_narg = AS(orbis_get_self_auth_info_args), .sy_call = (sy_call_t *)sys_orbis_get_self_auth_info, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 607 = orbis_get_self_auth_info */
 	{ .sy_narg = AS(dynlib_get_info_ex_args), .sy_call = (sy_call_t *)sys_dynlib_get_info_ex, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 608 = dynlib_get_info_ex */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)sys_orbis_budget_getid, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 609 = orbis_budget_getid */
 	{ .sy_narg = AS(orbis_budget_get_ptype_args), .sy_call = (sy_call_t *)sys_orbis_budget_get_ptype, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 610 = orbis_budget_get_ptype */

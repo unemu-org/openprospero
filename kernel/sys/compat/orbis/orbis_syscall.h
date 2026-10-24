@@ -223,6 +223,7 @@
 #define	ORBIS_SYS_orbis_randomized_path	602
 #define	ORBIS_SYS_orbis_rdup	603
 #define	ORBIS_SYS_orbis_workaround8849	605
+#define	ORBIS_SYS_orbis_get_self_auth_info	607
 #define	ORBIS_SYS_dynlib_get_info_ex	608
 #define	ORBIS_SYS_orbis_budget_getid	609
 #define	ORBIS_SYS_orbis_budget_get_ptype	610

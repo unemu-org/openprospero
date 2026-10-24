@@ -206,6 +206,15 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
 
   Research: `docs/research/t2-process-suspend.md`.
 
+- **2026-10-24, file authinfo query 607 (op-mol.51).** Syscall 607 (`get_self_auth_info`) returns the 0x88-byte authinfo of the file at a path. The values come from the existing authinfo policy for the target vnode.
+  - **Why it matters:** ShellCore reads the FS sandbox type from byte +0x38 before it launches an application (READ).
+  - **Retail (MEASURED):** a read-only run from a GoldHEN payload host got success and an all-zero reply for `/system_ex/app/NPXS20001/eboot.bin`, so the type is 0, as implemented.
+  - **OPEN:** whether a privileged ShellCore caller sees non-zero fields.
+  - **Refused:** unrelated callers and paths, with logged errors.
+  - **S24 r54:** ShellUI launch passes this step.
+
+  Research: `docs/research/t2-fs-sandbox-type.md`.
+
 ## Sources
 
 - orbatlas ATL-88, `.research/kernel-interfaces-survey.md`.

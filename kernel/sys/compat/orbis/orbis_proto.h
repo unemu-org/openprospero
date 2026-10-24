@@ -336,6 +336,10 @@ struct orbis_rdup_args {
 struct orbis_workaround8849_args {
 	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
 };
+struct orbis_get_self_auth_info_args {
+	char path_l_[PADL_(const char *)]; const char * path; char path_r_[PADR_(const char *)];
+	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
+};
 struct dynlib_get_info_ex_args {
 	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
 	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
@@ -459,6 +463,7 @@ int	sys_orbis_mdbg_service(struct thread *, struct orbis_mdbg_service_args *);
 int	sys_orbis_randomized_path(struct thread *, struct orbis_randomized_path_args *);
 int	sys_orbis_rdup(struct thread *, struct orbis_rdup_args *);
 int	sys_orbis_workaround8849(struct thread *, struct orbis_workaround8849_args *);
+int	sys_orbis_get_self_auth_info(struct thread *, struct orbis_get_self_auth_info_args *);
 int	sys_dynlib_get_info_ex(struct thread *, struct dynlib_get_info_ex_args *);
 int	sys_orbis_budget_getid(struct thread *, struct orbis_budget_getid_args *);
 int	sys_orbis_budget_get_ptype(struct thread *, struct orbis_budget_get_ptype_args *);
@@ -593,6 +598,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_randomized_path	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_rdup	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_workaround8849	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_get_self_auth_info	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_info_ex	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_getid	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get_ptype	AUE_NULL

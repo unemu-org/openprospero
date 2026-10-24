@@ -17,8 +17,8 @@ struct sce_authinfo_policy {
 };
 #include "../../../kernel/sys/compat/sce/sce_authinfo_policy.h"
 
-/* Not live: 607's ABI is not established (a title gets ENOENT/EPERM on the console). */
-#define ENOSYS_PROBE_GET_SELF_AUTH_INFO 607
+/* READ file ABI; ASSUMED caller/file profile policy, t2-fs-sandbox-type.md. */
+#define GET_SELF_AUTH_INFO 607
 #define ESRCH 3
 #define EFAULT 14
 #define AUTHINFO 0x88
@@ -154,8 +154,15 @@ int main(long *ap)
           info[1] == (u64)pol->proc_type_flags << 32 && info[2] == 0xa5a5a5a5a5a5a5a5UL,
           "612 answers this profile's flag word, nothing past 0x10");
 
-    check(refused(ENOSYS_PROBE_GET_SELF_AUTH_INFO, (i64)"/system/sys/SceSysCore.elf", ENOSYS),
-          "607 is not live and writes nothing");
+    if (pol == title) {
+        check(refused(GET_SELF_AUTH_INFO, (i64)"/system/sys/SceSysCore.elf", 1),
+              "607 title caller is refused and writes nothing");
+    } else {
+        poison(buf, sizeof(buf));
+        r = sc6(GET_SELF_AUTH_INFO, (i64)"/system/sys/SceSysCore.elf", (i64)buf, 0, 0, 0, 0, &f);
+        check(!f && r == 0 && ((u64 *)buf)[0] == pol->authid && buf[0x38] == 0 && buf[0x88] == 0xa5,
+              "607 system caller reads target file policy");
+    }
 
     /* machdep.idps: name2oid for everyone; the value only for a listed (non-title) profile,
      * a title's read is the separate authinfo_idps image (SIGSYS). */

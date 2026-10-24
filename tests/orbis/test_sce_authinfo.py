@@ -65,6 +65,13 @@ SHIM = r"""
 #define LOOKUP 0
 #define FOLLOW 0
 #define UIO_USERSPACE 0
+#define UIO_SYSSPACE 1
+#define UIO_READ 0
+#define LOCKLEAF 1
+#define LOCKSHARED 2
+#define VREAD 4
+#define IO_NODELOCKED 1
+#define NOCRED NULL
 struct sx { int locked; };
 struct sce_budget { int ptype; };
 static int sce_budget_ptype(const struct sce_budget *b) { return b->ptype; }
@@ -137,6 +144,33 @@ static struct sce_proc *sce_proc_hold(struct proc *p) {
 static void sce_proc_release(struct sce_proc *sp) { sp->refs--; }
 static void sx_slock(struct sx *sx) { sx->locked++; sce_locked++; }
 static void sx_sunlock(struct sx *sx) { sx->locked--; sce_locked--; }
+static void VOP_UNLOCK(struct vnode *vp) { (void)vp; }
+static int access_error, read_error, short_read;
+static uint32_t file_magic=0x464c457f;
+static int VOP_ACCESS(struct vnode *vp,int mode,struct ucred *c,struct thread *t) {
+ (void)vp;(void)mode;(void)c;(void)t;return access_error;
+}
+static int vn_rdwr(int rw,struct vnode *vp,void *buf,size_t n,long off,int seg,int flags,
+ struct ucred *c,void *unused,long *resid,struct thread *t) {
+ (void)rw;(void)vp;(void)off;(void)seg;(void)flags;(void)c;(void)unused;(void)t;
+ if(n!=4) return 902;
+ memcpy(buf,&file_magic,4);*resid=short_read;return read_error;
+}
+static int copyinstr(const char *src,char *dst,size_t n,void *done) {
+ (void)done;
+ if((uintptr_t)src<4096) return EFAULT;
+ if(strlen(src)>=n) return ENAMETOOLONG;
+ strcpy(dst,src);return 0;
+}
+static struct vnode *walk(const char *,int);
+struct nameidata { struct vnode *ni_vp; const char *path; };
+#define NDINIT(nd,op,flags,seg,p) ((nd)->path=(p))
+#define NDFREE_PNBUF(nd) ((void)(nd))
+static int namei(struct nameidata *nd) {
+ nd->ni_vp=walk(nd->path,0);
+ if(!nd->ni_vp) return ENOENT;
+ vref(nd->ni_vp);return 0;
+}
 static void sx_assert(struct sx *sx, int what) { (void)sx; (void)what; }
 static void sce_unsupported(struct thread *t, const char *what, const char *fmt, ...) {
  (void)t; (void)what; (void)fmt; logs++;
@@ -180,6 +214,7 @@ void reset(const char *root) {
  native_proc = (struct proc){30, NULL, 0, NULL};
  td = (struct thread){&self_proc, &cred, {0, 0}};
  proc_locked = sce_locked = visibility = logs = frees = 0;
+ access_error=read_error=short_read=0;file_magic=0x464c457f;
 }
 /* Mount a new file system root over the directory at path: the root (VV_ROOT, no parent)
  * covers it; its own children are created with mounted_child(). */
@@ -227,6 +262,13 @@ int get(int pid, void *buf) {
  struct orbis_get_authinfo_args a = { pid, buf };
  td.td_retval[0] = -7; return settle(sys_orbis_get_authinfo(&td, &a));
 }
+int file_info(const char *path,void *buf) {
+ struct orbis_get_self_auth_info_args a={path,buf};td.td_retval[0]=-7;
+ return settle(sys_orbis_get_self_auth_info(&td,&a));
+}
+void file_errors(int access,int read,int short_,uint32_t magic) {
+ access_error=access;read_error=read;short_read=short_;file_magic=magic;
+}
 int title(void) { return self_state.title; }
 void assigned_budget(int ptype) {
  static struct sce_budget b;
@@ -245,6 +287,7 @@ int freed(void) { return frees; }
 
 ARGS = r"""
 struct orbis_get_authinfo_args { int pid; void *info; };
+struct orbis_get_self_auth_info_args { const char *path; void *info; };
 struct orbis_budget_get_ptype_args { int pid; };
 """
 
@@ -284,6 +327,8 @@ class AuthinfoHarness:
         cls.lib.rename_at_step.argtypes = [C.c_int, C.c_int, C.c_char_p]
         cls.lib.other_profile.argtypes = [C.c_int, C.c_uint64]
         cls.lib.get.argtypes = [C.c_int, C.c_void_p]
+        cls.lib.file_info.argtypes = [C.c_char_p,C.c_void_p]
+        cls.lib.file_errors.argtypes = [C.c_int,C.c_int,C.c_int,C.c_uint32]
         cls.lib.ptype.argtypes = [C.c_int, C.POINTER(C.c_long)]
         cls.lib.ptflags.argtypes = [C.POINTER(C.c_uint32)]
         cls.lib.retval.restype = C.c_long
@@ -487,6 +532,51 @@ class SystemServiceIdentity(AuthinfoHarness, unittest.TestCase):
                     self.assert_profile(DEFAULT)
                     self.assertTrue(self.lib.title())
                 self.assertEqual(self.lib.held(), 0)
+
+
+class FileAuthinfo(AuthinfoHarness, unittest.TestCase):
+    def read_file(self, path):
+        buf = C.create_string_buffer(b'\xa5' * 0x98, 0x98)
+        rc = self.lib.file_info(path, C.addressof(buf))
+        self.assertEqual(self.lib.held(), 0)
+        return rc, buf.raw
+
+    def test_target_policy_not_caller_and_default(self):
+        self.lib.exec_path(b'/system/sys/SceSysCore.elf')
+        self.lib.exec_path(b'/system/vsh/SceShellCore.elf')
+        rc, raw = self.read_file(b'/system/sys/SceSysCore.elf')
+        self.assertEqual((rc, raw), (0, words(SYSCORE) + b'\xa5' * 16))
+        self.assertEqual(raw[0x38], 6)  # Not hardcoded zero or caller's attrs.
+        idx = self.lib.node(b'/system_ex/app/NPXS20001/eboot.bin')
+        self.lib.make_file(idx)
+        rc, raw = self.read_file(b'/system_ex/app/NPXS20001/eboot.bin')
+        self.assertEqual((rc, raw), (0, words(DEFAULT) + b'\xa5' * 16))
+        self.assertEqual(self.lib.retval(), 0)
+
+    def test_refusals_preserve_output_log_and_release(self):
+        self.lib.exec_path(b'/unknown')
+        self.assertEqual(self.read_file(b'/unknown'), (errno.EPERM, b'\xa5' * 0x98))
+        self.lib.exec_path(b'/system/sys/SceSysCore.elf')
+        for path, error in ((b'/missing', errno.ENOENT), (b'/system', errno.EINVAL),
+                            (None, errno.EFAULT), (b'x'*1024, 63)):
+            with self.subTest(path=path):
+                before = self.lib.logged()
+                self.assertEqual(self.read_file(path), (error, b'\xa5' * 0x98))
+                self.assertGreater(self.lib.logged(), before)
+        for access, read, short, magic, error in (
+                (errno.EACCES,0,0,0x464c457f,errno.EACCES),
+                (0,errno.EIO,0,0x464c457f,errno.EIO),
+                (0,0,1,0x464c457f,errno.ENOEXEC), (0,0,0,0,errno.ENOEXEC)):
+            self.lib.file_errors(access,read,short,magic)
+            self.assertEqual(self.read_file(b'/system/sys/SceSysCore.elf'),
+                             (error,b'\xa5'*0x98))
+        self.lib.file_errors(0,0,0,0x1d3d154f)
+        self.assertEqual(self.read_file(b'/system/sys/SceSysCore.elf')[0],0)
+        self.assertEqual(self.lib.file_info(b'/system/sys/SceSysCore.elf',1),errno.EFAULT)
+        self.assertEqual(self.lib.held(),0)
+        self.lib.native_caller()
+        self.assertEqual(self.read_file(b'/system/sys/SceSysCore.elf'),
+                         (errno.ESRCH,b'\xa5'*0x98))
 
 
 class FreeBSDCompilation(unittest.TestCase):

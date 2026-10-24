@@ -1715,6 +1715,14 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* orbis_get_self_auth_info */
+	case 607: {
+		struct orbis_get_self_auth_info_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		uarg[a++] = (intptr_t)p->info; /* void * */
+		*n_args = 2;
+		break;
+	}
 	/* dynlib_get_info_ex */
 	case 608: {
 		struct dynlib_get_info_ex_args *p = params;
@@ -4658,6 +4666,19 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_get_self_auth_info */
+	case 607:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "userland void *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* dynlib_get_info_ex */
 	case 608:
 		switch (ndx) {
@@ -5822,6 +5843,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_workaround8849 */
 	case 605:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_get_self_auth_info */
+	case 607:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

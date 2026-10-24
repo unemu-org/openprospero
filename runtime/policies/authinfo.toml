@@ -9,6 +9,9 @@
 # without an entry, or whose path does not resolve, gets the default: the title profile. Names
 # are only as trustworthy as the tree: the supervisor must mount /system read-only in the jail.
 # Only Orbis (Sony) processes have authinfo at all.
+# 607 also uses these profiles for target image vnodes, restricted to listed Sony callers.
+# ASSUMED: exec profiles describe files too; the default gives unlisted images sandbox byte
+# attrs[2] & 0xff = 0. NPXS20001 has no measured file profile: t2-fs-sandbox-type.md.
 # Dynamic exec also uses this profile boundary: default/title -> libkernel.sprx,
 # listed/system -> libkernel_sys.sprx. This is an explicit compatibility assumption,
 # not a measured Sony predicate on ptype/authinfo bits; docs/research/t2-libkernel-sys.md.

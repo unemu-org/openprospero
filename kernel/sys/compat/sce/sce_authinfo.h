@@ -13,7 +13,7 @@
 #define	SCE_IDPS_SIZE		16
 
 /*
- * What 587 copies out (S16; 607 uses the same buffer and is not implemented):
+ * What 587/607 copy out (S16; 607 file-profile policy: t2-fs-sandbox-type.md):
  * libkernel 11.00's predicates clear 0x88 bytes, read authid at +0 and
  * caps[0]/caps[1] and attrs[0]/attrs[2] in these arrays. A PS4 11.00 title
  * gets exactly 0x88 bytes with +0x48..+0x87 zero (MEASURED,

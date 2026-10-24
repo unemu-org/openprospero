@@ -1,5 +1,11 @@
 # M3: Sony process identity (authinfo, process type, IDPS)
 
+**T2 update:** the historical 607/ENOSYS conclusions below are superseded by
+[t2-fs-sandbox-type](t2-fs-sandbox-type.md): ShellCore establishes the
+(path, 0x88-byte authinfo) ABI. A scoped system-caller file-profile query is
+now live; reusing exec profiles for files remains ASSUMED, including the
+unmeasured NPXS20001 default. The original console title observations remain valid.
+
 Task `op-gf6.5`. Date: 2026-10-20. Mac, branch `m3/authinfo` from `3c0f777`. Corrections after the Sol review and after the run of `tests/experiments/m3_authinfo.c` on PS4 11.00 (game process, `tests/experiments/m3_authinfo.app.expected`, commit `084d9cf`).
 Basis: chapter 08 ("Permissions"), [S16](s16-authinfo.md), [S05](s05-init-libkernel.md), [S23](s23-syscore-boot.md), [s98-17](s98-17-eboot-blockers.md) §13–§19, [m3-sysctl-sony](m3-sysctl-sony.md).
 
