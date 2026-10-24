@@ -131,6 +131,10 @@ if [ -n "${IMAGE_EXTRA:-}" ]; then
 	done
 fi
 
+# Retail root underlay: persistent paths exist before Sony startup. Apply after
+# IMAGE_EXTRA so firmware contents survive and directory metadata stays exact.
+sh "$REPO/tools/build/sony-tree.sh" "$STAGE" "$REPO/config/sony-tree.mtree"
+
 # makefs creates directories with mode 000 if their contents come first.
 env -i LC_COLLATE=C sort -u "$STAGE/METALOG" > "$STAGE/METALOG.sorted"
 mv -f "$STAGE/METALOG.sorted" "$STAGE/METALOG"

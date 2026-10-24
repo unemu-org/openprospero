@@ -92,9 +92,8 @@ _prepare)
 	sysctl -q kern.sce.mount_lifecycle=0
 	: > "$1"
 	mount -t nullfs -o rw / "$root"
-	# Chapter 07: the supervisor supplies writable data and its user-tree
-	# mountpoint. Firmware dumps do not supply /data; syscalls never mkdir.
-	mkdir -p "$root/data" "$root/user/data"
+	# mkimage supplies the retail root directories in this persistent underlay,
+	# including /data and /user/data. Recreating the jail never resets state.
 	mount -t devfs -o ruleset=100 . "$root/dev"
 	;;
 _release)

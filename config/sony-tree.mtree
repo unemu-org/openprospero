@@ -1,0 +1,24 @@
+# Retail 11.00 root directories, MEASURED types/modes: t2_fs_inventory.expected
+# (b04a924). Ownership is ASSUMED uid/gid 0/0: that probe did not print owners.
+# All are plain persistent directories (ASSUMED); no tmpfs type was measured.
+# /dev is supplied separately by filtered devfs. No files are fabricated here.
+./adm type=dir uid=0 gid=0 mode=0777
+./app_tmp type=dir uid=0 gid=0 mode=0777
+./data type=dir uid=0 gid=0 mode=0777
+./eap_user type=dir uid=0 gid=0 mode=0777
+./eap_vsh type=dir uid=0 gid=0 mode=0777
+./hdd type=dir uid=0 gid=0 mode=0777
+./host type=dir uid=0 gid=0 mode=0777
+./hostapp type=dir uid=0 gid=0 mode=0777
+./mnt type=dir uid=0 gid=0 mode=0777
+./preinst type=dir uid=0 gid=0 mode=0777
+./preinst2 type=dir uid=0 gid=0 mode=0777
+./system type=dir uid=0 gid=0 mode=0777
+./system_data type=dir uid=0 gid=0 mode=0755
+./system_ex type=dir uid=0 gid=0 mode=0777
+./system_tmp type=dir uid=0 gid=0 mode=0755
+./update type=dir uid=0 gid=0 mode=0777
+./usb type=dir uid=0 gid=0 mode=0777
+./user type=dir uid=0 gid=0 mode=0755
+# SysCore's existing nullfs destination; nested mode/owner ASSUMED, not inventoried.
+./user/data type=dir uid=0 gid=0 mode=0755

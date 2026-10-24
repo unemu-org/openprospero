@@ -1736,6 +1736,12 @@ def guest_checks(r, manifest):
         r.check("dynlib hardening: jail noexec fixture unmounted",
                 rc_of(o).get("noexec-unmount-rc") == 0, o)
 
+    if r.group("jail_tree"):
+        o = r.sh(f"{J} sh /root/orbis/jail_tree_guest.sh; echo jail-tree-rc=$?")
+        r.check("Sony image retail root directories and modes",
+                rc_of(o).get("jail-tree-rc") == 0 and line_in(
+                    o, "jail-tree: retail directories, modes and configured owners PASS"), o)
+
     if r.group("nmount"):
         o = r.sh("sh /root/orbis/nmount_guest.sh; echo nmount-rc=$?", timeout=600, kernel=True)
         r.image("tests/orbis/images/nmount.c", o)

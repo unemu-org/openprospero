@@ -132,6 +132,11 @@ class MountLifecycle(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.root = str(self.base / "root")
+        # Model the image underlay, not runtime mkdir in the lifecycle wrapper.
+        Path(self.root).mkdir()
+        Path(self.root, "METALOG").touch()
+        subprocess.run(["sh", str(REPO / "tools/build/sony-tree.sh"), self.root,
+                        str(REPO / "config/sony-tree.mtree")], check=True)
         self.hook = self.base / "hook.sh"
         self.hook.write_text(HOOK.read_text().replace("root=/jails/sony", f"root={self.root}")
                              .replace("lock=/var/run/orbis-jail.lock", f"lock={self.base}/lock")
@@ -160,17 +165,21 @@ class MountLifecycle(unittest.TestCase):
         return subprocess.run(["/bin/sh", str(self.hook), *action.split()], capture_output=True,
                               text=True, env=dict(self.env, **env), timeout=30)
 
-    def test_prepare_provisions_writable_data_in_the_jail_tree_and_preserves_it(self):
-        self.assertFalse(Path(self.root, "data").exists())
+    def test_prepare_preserves_the_images_writable_data_and_system_data(self):
+        self.assertTrue(Path(self.root, "data").is_dir())
         result = self.invoke("-c sony")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(Path(self.root, "data").is_dir())
         self.assertTrue(Path(self.root, "user/data").is_dir())
         marker = Path(self.root, "data/persistent")
         marker.write_text("data survives jail recreation")
+        state = Path(self.root, "system_data/persistent")
+        state.write_text("system state survives jail recreation")
         self.assertEqual(self.invoke("-r sony").returncode, 0)
         self.assertEqual(self.invoke("-c sony").returncode, 0)
         self.assertEqual(marker.read_text(), "data survives jail recreation")
+        self.assertEqual(state.read_text(), "system state survives jail recreation")
+        self.assertEqual(state.parent.stat().st_mode & 0o7777, 0o755)
 
     def test_restart_retries_root_after_jail_delisting_until_vnet_releases_vnode(self):
         self.assertEqual(self.invoke("prepare").returncode, 0)

@@ -185,6 +185,7 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
   - **Unmount:** syscall 22 removes only a mount the adapter created, identified by its tracked identity.
   - **Cleanup:** at jail stop the lifecycle wrapper unmounts the tracked mounts by identity, never by parsing path text.
   - **Jail tree:** the jail now has `/data` and `/user/data`.
+  - **Retail top-level directories (op-mol.53):** the image provides the 18 retail top-level directories, `/system_tmp` and `/system_data` among them, before Sony startup. They are empty and carry the modes from the retail root inventory (MEASURED). Owner 0:0 and plain-directory backing are ASSUMED, because the inventory did not record owners or filesystem types. `/system_data` survives jail recreation. Research: `docs/research/t2-jail-tree.md`.
   - Research: `docs/research/t2-nmount.md`.
 - **2026-10-24, headless ICC (op-mol.49).**
   - **Devices:** `/dev/icc_power`, `/dev/icc_configuration`, `/dev/icc_device_power` and `/dev/icc_indicator` are 0600 Sony-only nodes. Their ioctl numbers and widths come from the 11.00 wrappers (READ).
