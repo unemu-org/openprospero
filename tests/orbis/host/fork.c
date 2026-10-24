@@ -7,6 +7,8 @@ static void seed(void) {
  struct sce_proc *sp=ps(); struct sce_aspace *sa=sp->aspace;
  memset(&sp->authinfo,0xa7,sizeof(sp->authinfo));
  memset(sp->appinfo,0x32,sizeof(sp->appinfo));
+ strcpy(sp->sandbox_word,"yqDfRmVrtg");
+ strcpy(sp->sandbox_path,"/system_ex/app/NPXS20001/eboot.bin");
  parent_vm.snapshot=90;
  sp->budget=malloc(sizeof(*sp->budget),0,M_WAITOK|M_ZERO);
  sp->budget->refs=1; sp->budget_set=true;
@@ -36,6 +38,11 @@ static void seed(void) {
  assert(!sys_orbis_namedobj_create(&td,&named));
 }
 static void identity(void) {
+ assert(!strcmp(cs()->sandbox_word,ps()->sandbox_word));
+ cs()->sandbox_word[0]='X'; assert(ps()->sandbox_word[0]=='y');
+ assert(!strcmp(cs()->sandbox_path,ps()->sandbox_path));
+ cs()->sandbox_path[1]='X';
+ assert(ps()->sandbox_path[1]=='s');
  assert(cs()!=ps() && cs()->ptype==5 && cs()->proc_type_flags==0x1234 && cs()->title);
  assert(cs()->budget==ps()->budget && cs()->budget_set && cs()->budget->refs==2);
  cs()->budget_set=false; assert(ps()->budget_set);
@@ -92,6 +99,7 @@ int main(void) {
   PROC_LOCK(&child); struct sce_proc *old=sce_proc_hold(&child); PROC_UNLOCK(&child);
   sce_proc_free(&child); assert(ps()->aspace->refs==2);
   assert(sce_proc_get(&child)->aspace!=ps()->aspace); /* exec new image */
+  assert(sce_proc_get(&child)->sandbox_path[0]==0);
   sce_proc_release(old); assert(ps()->aspace->refs==1); sce_proc_free(&child);
   fork_error=ENOMEM; assert(sys_orbis_fork(&parent_td,NULL)==ENOMEM);
   assert(!ps()->aspace->fork_copies && !child.p_emuldata); fork_error=0;

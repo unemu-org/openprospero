@@ -51,6 +51,7 @@
 #include <compat/sce/sce_npdrm.h>
 #include <compat/sce/sce_icc.h>
 #include <compat/sce/sce_devact.h>
+#include <compat/sce/sce_hid.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/sce/sce_image.h>
 #include <compat/sce/sce_event.h>
@@ -193,6 +194,7 @@ imgact_sce(struct image_params *imgp)
 	struct sysentvec *sv;
 	struct sce_proc *sp;
 	struct sce_budget *budget;
+	char sandbox_word[SCE_SANDBOX_WORD_LEN + 1];
 	struct sce_obj *obj, *libkernel = NULL;
 	vm_offset_t entry;
 	struct thread *td = curthread;
@@ -269,8 +271,9 @@ imgact_sce(struct image_params *imgp)
 	}
 
 	VOP_UNLOCK(imgp->vp);
-	/* ADR-013 amendment: retain only explicit 571 identity across the
-	 * old sysvec hook; it frees every other field of the old sce_proc. */
+	/* Explicit budget and firmware launch identity survive the old sysvec
+	 * hook. Fresh image/address-space state still follows ADR-013. */
+	sce_sandbox_exec_word(imgp->proc, sandbox_word);
 	budget = sce_budget_exec_hold(imgp->proc);
 	error = exec_new_vmspace(imgp, sv);
 	if (error != 0) {
@@ -292,6 +295,7 @@ imgact_sce(struct image_params *imgp)
 	sx_xlock(&sp->lock);
 	sp->budget = budget; /* transfer the temporary exec reference */
 	sp->budget_set = budget != NULL;
+	memcpy(sp->sandbox_word, sandbox_word, sizeof(sp->sandbox_word));
 	sx_xlock(&sp->aspace->lock);
 	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	error = sce_dynlib_load(td, sp, imgp->vp,
@@ -319,7 +323,7 @@ imgact_sce(struct image_params *imgp)
 		 * Sony authinfo predicate (docs/research/t2-libkernel-sys.md).
 		 * Never fall back: the title variant lacks system imports.
 		 */
-		error = sce_dynlib_load_path(td, sp,
+		error = sce_dynlib_load_system(td, sp, sp->sandbox_word,
 		    sp->title ? SCE_LIBKERNEL_PATH : SCE_LIBKERNEL_SYS_PATH,
 		    SCE_ROLE_LIBKERNEL, &libkernel);
 		if (error == 0 && (libkernel->entry < libkernel->text_start ||
@@ -416,7 +420,7 @@ sce_inuse(void)
 	bool busy = false;
 
 	if (sce_av_busy() || sce_scanin_busy() || sce_npdrm_busy() ||
-	    sce_icc_busy() || sce_devact_busy())
+	    sce_icc_busy() || sce_devact_busy() || sce_hid_busy())
 		return (true);
 	if (sce_exec_sysvec == NULL)
 		return (false);
@@ -476,6 +480,11 @@ sce_modevent(module_t mod, int type, void *data __unused)
 								error = sce_icc_load();
 								if (error == 0) {
 									error = sce_devact_load();
+									if (error == 0) {
+										error = sce_hid_load();
+										if (error != 0)
+											sce_devact_unload();
+									}
 									if (error != 0)
 										sce_icc_unload();
 								}
@@ -519,6 +528,7 @@ sce_modevent(module_t mod, int type, void *data __unused)
 			printf("sce: exec_unregister failed (%d)\n", error);
 		else {
 			sce_fork_unload();
+			sce_hid_unload();
 			sce_devact_unload();
 			sce_icc_unload();
 			sce_npdrm_unload();

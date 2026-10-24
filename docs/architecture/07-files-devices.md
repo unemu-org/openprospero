@@ -7,7 +7,7 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 ## Decisions
 
 - **File tree = jail + nullfs.** The supervisor creates the root directory of the jail and mounts through nullfs the directories from the dump (read-only) and the data directories (write). Zero kernel code. The alternative `kern_alternate_path` (like `/compat/linux`) is rejected, if nullfs is enough (S18 (`op-5ry.22`)).
-- **Title sandbox = this jail, without the random word (owner decision 2026-10-20).** The isolation and the title's own file view (`/app0`, `/savedata0`, `/download0`, `/temp0`) come from the jail with nullfs. The PS4 mechanism with the random library path `/<word>/common/lib` (602) is not reproduced: it serves only to obscure the location of libraries. Sony processes see 585 `is_in_sandbox` = 0, so libkernel loads modules from `/system/common/lib` (chapter 04). If a library changes anything beyond the path after 585, we handle it explicitly. Review of 29 modules (`docs/research/m3-sandbox-consumers.md`): nothing needs randomness; 585 = 0 is safe. Modules that build paths from the empty word 602 expect in the jail `/common` (certificates, fonts, dictionaries, auxiliary SELF files), a writable `/common_temp`, `/priv/home`, `/sqlite` and `/system_data` views; the DiscMap socket and paths returned by services must be consistent with this. ContentSearch, with an empty word, switches to the local recovery mode — decision at the services (chapter 08).
+- **Title sandbox = this jail, without the random word (owner decision 2026-10-20; amended 2026-10-24 for firmware-launched applications, see Amendments).** The isolation and the title's own file view (`/app0`, `/savedata0`, `/download0`, `/temp0`) come from the jail with nullfs. The PS4 mechanism with the random library path `/<word>/common/lib` (602) is not reproduced: it serves only to obscure the location of libraries. Sony processes see 585 `is_in_sandbox` = 0, so libkernel loads modules from `/system/common/lib` (chapter 04). If a library changes anything beyond the path after 585, we handle it explicitly. Review of 29 modules (`docs/research/m3-sandbox-consumers.md`): nothing needs randomness; 585 = 0 is safe. Modules that build paths from the empty word 602 expect in the jail `/common` (certificates, fonts, dictionaries, auxiliary SELF files), a writable `/common_temp`, `/priv/home`, `/sqlite` and `/system_data` views; the DiscMap socket and paths returned by services must be consistent with this. ContentSearch, with an empty word, switches to the local recovery mode — decision at the services (chapter 08).
 - **Step 1 of the sandbox (op-gf6.24, owner decision 2026-10-21, `docs/research/m3-sony-jail.md`).**
   Every Sony process already runs in a jail: `imgact_sce` refuses to exec a Sony image in prison0
   (`EPERM`), and the VM image creates the jail `sony` at boot from `/etc/jail.conf`
@@ -204,6 +204,15 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
   - **Not implemented:** activation, licence and time logic. Other commands fail with bounded diagnostics.
   - **S24 r53:** the check passes, and the launch stops at `sceSblACMgrGetFsSandboxType`.
   - Research: `docs/research/t2-devact.md`.
+
+- **2026-10-24, firmware application launch: sandbox word, inner chroot and HID (op-mol.55, op-mol.56; owner decisions).** This amends the 2026-10-20 sandbox decision for applications that the firmware launches (ADR-014). Titles started without the firmware keep the 2026-10-20 profile: 585 = 0, an empty word from 602, and libraries under `/system/common/lib`.
+  - **The random word:** LNC chooses it and mounts the application's views under `/mnt/sandbox/<app>_<nnn>/<word>/...`. The system child sets the word with syscall 602 `(word, NULL, NULL)`. The kernel keeps it as per-process launch identity: both fork types copy it, Sony exec keeps it, and native exec or exit discards it. This is an exception to ADR-013's "identity is recomputed at exec".
+  - **Reading it back:** the 602 getter returns the word, and 585 returns 1 for such processes. Libraries load through `/<word>/common/lib`. The word is a namespace component, not an authorization token: it grants no privilege and creates no mounts.
+  - **Launch steps:** syscall 600 records process-local launch preparation. A prepared Sony system process may then call 61, which is a native chroot into the sandbox root inside the jail, and exec `/app0/eboot.bin`. The jail stays the outer boundary.
+  - **`/dev/hid`:** it is headless. It keeps application focus ownership per jail for SysCore's application manager, delivers no input events, and reports physical devices as absent.
+  - **ASSUMED:** the validation and admission rules, and the HID default ownership.
+  - **S24 r59:** SysCore spawns ShellUI and the child chroots into the sandbox.
+  - Research: `docs/research/t2-sandbox-path.md`, `t2-hid.md`, `t2-app-spawn.md`.
 
 ## Sources
 

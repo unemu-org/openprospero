@@ -149,6 +149,8 @@ sce_process_fork(void *arg __unused, struct proc *parent, struct proc *child,
 	sce_budget_hold(copy->budget);
 	copy->proc_type_flags = sp->proc_type_flags;
 	copy->title = sp->title;
+	memcpy(copy->sandbox_word, sp->sandbox_word, sizeof(copy->sandbox_word));
+	memcpy(copy->sandbox_path, sp->sandbox_path, sizeof(copy->sandbox_path));
 	memcpy(copy->appinfo, sp->appinfo, sizeof(copy->appinfo));
 	sx_sunlock(&sp->lock);
 	if ((flags & RFMEM) != 0) {

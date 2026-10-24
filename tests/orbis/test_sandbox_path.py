@@ -16,17 +16,40 @@ REPO = Path(__file__).resolve().parents[2]
 KERNEL_SHIM = r"""
 #include <errno.h>
 #include <stdint.h>
+#include <stdbool.h>
+#include <assert.h>
 #include <string.h>
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
-struct thread { long td_retval[2]; };
+#define SCE_SANDBOX_WORD_LEN 10
+struct sx { int held; };
+static void sx_slock(struct sx *s) { assert(!s->held); s->held=1; }
+static void sx_sunlock(struct sx *s) { assert(s->held); s->held=0; }
+#define sx_xlock sx_slock
+#define sx_xunlock sx_sunlock
+struct sce_proc { struct sx lock; bool title; char sandbox_word[11]; };
+struct proc { struct sce_proc sp; };
+struct ucred { int cr_uid; bool jailed; };
+struct thread { long td_retval[2]; struct proc *td_proc; struct ucred *td_ucred; };
+static struct proc process;
+static struct ucred cred;
+static struct sce_proc *sce_proc_get(struct proc *p) { return &p->sp; }
+static bool jailed(struct ucred *c) { return c->jailed; }
 struct orbis_is_in_sandbox_args { long dummy; };
-struct orbis_randomized_path_args { int selector; char *buf; size_t *len; };
+struct orbis_randomized_path_args { const char *word; char *buf; size_t *len; };
 static struct thread td;
 static struct { uintptr_t p; size_t n; int write; } regions[8];
 static int count, writes;
-void reset(void) { count=0; writes=0; td.td_retval[0]=0xdead; }
+void clear_regions(void) { count=0; }
+void reset(void) {
+ count=0; writes=0; td.td_retval[0]=0xdead;
+ memset(&process,0,sizeof(process)); process.sp.title=true;
+ cred=(struct ucred){0,true}; td.td_proc=&process; td.td_ucred=&cred;
+}
+void profile(int title, int uid, int jail) {
+ process.sp.title=title; cred.cr_uid=uid; cred.jailed=jail;
+}
 void allow(void *p, size_t n, int write) {
  regions[count].p=(uintptr_t)p; regions[count].n=n;
  regions[count++].write=write;
@@ -48,10 +71,20 @@ static int copyout(const void *p, void *d, size_t n) {
  writes++; memcpy(d,p,n); return 0;
 }
 """
+KERNEL_SHIM += r"""
+static int copyinstr(const char *p, char *d, size_t n, size_t *done) {
+ for (size_t i=0; i<n; i++) {
+  if (!accessible(p+i,1,0)) return EFAULT;
+  d[i]=p[i];
+  if (!d[i]) { *done=i+1; return 0; }
+ }
+ return ENAMETOOLONG;
+}
+"""
 KERNEL_API = r"""
 int sandbox_probe(void) { return sys_orbis_is_in_sandbox(&td, (void *)1); }
-int word_probe(int selector, char *buf, size_t *len) {
- struct orbis_randomized_path_args ap={selector,buf,len};
+int word_probe(const char *word, char *buf, size_t *len) {
+ struct orbis_randomized_path_args ap={word,buf,len};
  return sys_orbis_randomized_path(&td,&ap);
 }
 long retval(void) { return td.td_retval[0]; }
@@ -100,7 +133,7 @@ class SandboxPath(unittest.TestCase):
         if not cc:
             raise RuntimeError("host clang required (CC)")
         handlers = (REPO / "kernel/sys/compat/orbis/orbis_misc.c").read_text()
-        handlers = handlers[handlers.index("/*\n * Unsandboxed"):handlers.index("/*\n * S06 E1")]
+        handlers = handlers[handlers.index("/*\n * Firmware launch word"):handlers.index("/*\n * S06 E1")]
         fixture = (REPO / "tests/orbis/dynlib/sandbox_path.c").read_text()
         fixture = fixture[fixture.index("int testkernel_load_system_module"):]
         for name, source in (("kernel", KERNEL_SHIM + handlers + KERNEL_API),
@@ -113,7 +146,7 @@ class SandboxPath(unittest.TestCase):
                 raise RuntimeError(result.stderr)
             setattr(cls, name, C.CDLL(str(lib)))
         cls.kernel.allow.argtypes = [C.c_void_p, C.c_size_t, C.c_int]
-        cls.kernel.word_probe.argtypes = [C.c_int, C.c_void_p, C.c_void_p]
+        cls.kernel.word_probe.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p]
         cls.kernel.retval.restype = C.c_long
         cls.path.load_probe.argtypes = [C.c_int, C.c_int, C.c_int, C.c_int, C.c_char_p]
         cls.path.seen_path.restype = C.c_char_p
@@ -140,7 +173,7 @@ class SandboxPath(unittest.TestCase):
                 self.assertEqual(list(self.lengths), [0xfeedface, capacity, 0xabcdef])
                 self.assertEqual(self.kernel.retval(), 0)
 
-    def test_zero_capacity_and_unknown_selector_do_not_write(self):
+    def test_zero_capacity_and_mixed_arguments_do_not_write(self):
         for selector, capacity in ((0, 0), (1, 64), (-1, 64)):
             self.lengths[1] = capacity
             self.assertEqual(self.kernel.word_probe(selector, self.buf, self.lenptr), errno.EINVAL)
@@ -169,6 +202,59 @@ class SandboxPath(unittest.TestCase):
             self.kernel.allow(self.buf, size, writable)
             self.kernel.allow(self.lenptr, 8, 1)
             self.assertEqual(self.kernel.word_probe(0, self.buf, self.lenptr), error)
+
+    def set_word(self, word):
+        data = C.create_string_buffer(word)
+        self.kernel.allow(data, len(data), 0)
+        return self.kernel.word_probe(data, None, None)
+
+    def test_system_setter_and_getter_use_full_pointer(self):
+        self.kernel.profile(0, 0, 1)
+        self.assertEqual(self.set_word(b"yqDfRmVrtg"), 0)
+        self.assertEqual(self.kernel.sandbox_probe(), 0)
+        self.assertEqual(self.kernel.retval(), 1)
+        for title in (0, 1):
+            self.kernel.profile(title, 0, 1)
+            self.assertEqual(self.kernel.word_probe(0, self.buf, self.lenptr), 0)
+            self.assertEqual(bytes(self.buf), b"yqDfRmVrtg\0" + b"\xa5" * 261)
+            self.assertEqual(self.lengths[1], 64)
+
+    def test_setter_admission_before_pointer_access(self):
+        for title, uid, jail in ((1, 0, 1), (0, 1, 1), (0, 0, 0)):
+            self.kernel.profile(title, uid, jail)
+            self.assertEqual(self.kernel.word_probe(1, None, None), errno.EPERM)
+            self.kernel.sandbox_probe()
+            self.assertEqual(self.kernel.retval(), 0)
+
+    def test_invalid_setters_preserve_word(self):
+        self.kernel.profile(0, 0, 1)
+        self.assertEqual(self.set_word(b"012345azAZ"), 0)
+        for word in (b"", b"a" * 9, b"a" * 11, b"a" * 255, b"../abcdefg",
+                     b"/123456789", b"12345/7890", b"123456789_", b"123456789-",
+                     b"123456789.", b"123456789 ", b"123456789\n", b"123456789\xff"):
+            # Reuse a region slot for this call; state stays populated.
+            data = C.create_string_buffer(word)
+            self.kernel.allow(data, len(data), 0)
+            self.assertEqual(self.kernel.word_probe(data, None, None), errno.EINVAL, word)
+            self.kernel.clear_regions()
+            self.kernel.allow(self.buf, 272, 1)
+            self.kernel.allow(self.lenptr, 8, 1)
+        self.assertEqual(self.kernel.word_probe(1, None, None), errno.EFAULT)
+        self.assertEqual(self.kernel.word_probe(0, self.buf, self.lenptr), 0)
+        self.assertEqual(bytes(self.buf)[:11], b"012345azAZ\0")
+        self.kernel.sandbox_probe()
+        self.assertEqual(self.kernel.retval(), 1)
+
+    def test_nonempty_getter_capacity_is_bounded(self):
+        self.kernel.profile(0, 0, 1)
+        self.assertEqual(self.set_word(b"012345azAZ"), 0)
+        for capacity in (0, 1, 10):
+            self.lengths[1] = capacity
+            self.assertEqual(self.kernel.word_probe(0, self.buf, self.lenptr), errno.EINVAL)
+            self.assertEqual(bytes(self.buf), b"\xa5" * 272)
+        self.lengths[1] = 11
+        self.assertEqual(self.kernel.word_probe(0, self.buf, self.lenptr), 0)
+        self.assertEqual(bytes(self.buf)[:11], b"012345azAZ\0")
 
     def test_unsandboxed_path_skips_602_and_loads_system_module(self):
         self.assertEqual(self.path.load_probe(0, 0, errno.ENOSYS, 0, b"unused"), 2)
@@ -214,7 +300,7 @@ class FreeBSDCompilation(unittest.TestCase):
 #include <compat/orbis/orbis_proto.h>
 _Static_assert(sizeof(size_t) == 8, "602 length word");
 _Static_assert(sizeof(struct orbis_randomized_path_args) == 24, "602 three register slots");
-_Static_assert(__offsetof(struct orbis_randomized_path_args, selector) == 0, "602 rdi");
+_Static_assert(__offsetof(struct orbis_randomized_path_args, word) == 0, "602 rdi pointer");
 _Static_assert(__offsetof(struct orbis_randomized_path_args, buf) == 8, "602 rsi");
 _Static_assert(__offsetof(struct orbis_randomized_path_args, len) == 16, "602 rdx");
 """

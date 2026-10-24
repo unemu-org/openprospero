@@ -286,7 +286,13 @@
 		    mode_t newmask
 		);
 	}
-61-65	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.AKknh8Cx-V8
+61	AUE_CHROOT	STD {
+		int orbis_chroot(
+		    _In_z_ char *path
+		);
+	}
+62-65	AUE_NULL	UNIMPL	nosys
 ; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.9jJTRrWCWK0
 66	AUE_VFORK	STD {
 		int orbis_vfork(void);
@@ -1654,7 +1660,12 @@
 599	AUE_NULL	STD {
 		int dynlib_process_needed_and_relocate(void);
 	}
-600	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1db0]
+600	AUE_NULL	STD {
+		int orbis_sandbox_path(
+		    _In_z_ const char *path
+		);
+	}
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1dd0]
 601	AUE_NULL	STD {
 		int orbis_mdbg_service(
@@ -1666,9 +1677,9 @@
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1df0]
 602	AUE_NULL	STD {
 		int orbis_randomized_path(
-		    int selector,
-		    _Out_ char *buf,
-		    _Inout_ size_t *len
+		    _In_opt_ const char *word,
+		    _Out_opt_ char *buf,
+		    _Inout_opt_ size_t *len
 		);
 	}
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e10]

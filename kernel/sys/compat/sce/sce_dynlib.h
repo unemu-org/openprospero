@@ -300,6 +300,8 @@ struct sce_aspace {
 	struct sce_bpool bpool;		/* 653 memory pool; sa->lock */
 };
 
+#define SCE_SANDBOX_WORD_LEN 10
+
 /* Per-process identity and kernel-object handles, in p_emuldata. */
 struct sce_proc {
 	struct sx	lock;
@@ -315,6 +317,8 @@ struct sce_proc {
 	u_int		budget_logged; /* atomic one-shot diagnostics */
 	uint32_t	proc_type_flags; /* 612 flag word, policy; sp->lock */
 	bool		title;		/* default (title) profile; sp->lock */
+	char sandbox_word[SCE_SANDBOX_WORD_LEN + 1]; /* 602 launch identity; fork/ Sony exec copy; sp->lock */
+	char sandbox_path[MAXPATHLEN]; /* 600 source name; copied on fork, fresh at exec; sp->lock */
 	/* Process lifecycle, PROC_LOCK (not the aspace/identity sx).
 	 * Fresh on fork/exec; no retained controller or native thread pointer. */
 	bool		suspended;	/* owns a native signal stop */
@@ -339,6 +343,8 @@ void	sce_fork_unload(void);
 struct sce_proc	*sce_proc_get(struct proc *p);
 /* imgact_sce only: fresh state for a Sony exec, by the previous sysvec. */
 struct sce_proc	*sce_proc_exec(struct proc *p);
+/* Capture launch identity before exec_new_vmspace frees the old Sony state. */
+void	sce_sandbox_exec_word(struct proc *p, char *word);
 void	sce_proc_free(struct proc *p);
 /* With the proc lock held: process state with a reference, or NULL (also
  * for every process that does not run the Sony sysvec). */
@@ -349,6 +355,9 @@ void	sce_aspace_hold(struct sce_aspace *sa);
 void	sce_aspace_release(struct sce_aspace *sa);
 
 /* Dynlib operations require sp->aspace->lock (exclusive for mutations). */
+int	sce_dynlib_load_system(struct thread *td, struct sce_proc *sp,
+	    const char *word, const char *path, enum sce_exec_role role,
+	    struct sce_obj **objp);
 int	sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	    const char *path, enum sce_exec_role role, struct sce_obj **objp);
 int	sce_dynlib_relocate(struct thread *td, struct sce_proc *sp,

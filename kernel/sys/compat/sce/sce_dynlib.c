@@ -267,6 +267,26 @@ sce_proc_exec(struct proc *p)
 	return (sp);
 }
 
+/* Explicit launch identity, captured before the old sysvec's exec hook.
+ * sce_proc_hold checks ownership before touching p_emuldata (ADR-013).
+ * Native exec has no transfer path and therefore drops the word. */
+void
+sce_sandbox_exec_word(struct proc *p, char *word)
+{
+	struct sce_proc *sp;
+
+	memset(word, 0, SCE_SANDBOX_WORD_LEN + 1);
+	PROC_LOCK(p);
+	sp = sce_proc_hold(p);
+	PROC_UNLOCK(p);
+	if (sp != NULL) {
+		sx_slock(&sp->lock);
+		memcpy(word, sp->sandbox_word, sizeof(sp->sandbox_word));
+		sx_sunlock(&sp->lock);
+		sce_proc_release(sp);
+	}
+}
+
 /*
  * Readers outside the process (kern.sce.dynlib_maps) take a reference under
  * the proc lock, so that exec or exit cannot free the detached sce_proc or

@@ -109,6 +109,24 @@ sce_dynlib_load_path(struct thread *td, struct sce_proc *sp, const char *path,
  return (sce_load_candidate(td, sp, path, role, NULL, objp));
 }
 
+/* Kernel-selected library roots follow the same namespace as libkernel's
+ * 585/602 branch. Explicit 594 paths still go straight to native namei.
+ * word is a snapshot taken before the aspace lock, or under sp->lock at exec. */
+int
+sce_dynlib_load_system(struct thread *td, struct sce_proc *sp, const char *word,
+    const char *path, enum sce_exec_role role, struct sce_obj **objp)
+{
+	char resolved[MAXPATHLEN];
+	int len;
+
+	if (word[0] == '\0' || strncmp(path, "/system/", 8) != 0)
+		return (sce_dynlib_load_path(td, sp, path, role, objp));
+	len = snprintf(resolved, sizeof(resolved), "/%s/%s", word, path + 8);
+	if (len < 0 || len >= (int)sizeof(resolved))
+		return (ENAMETOOLONG);
+	return (sce_dynlib_load_path(td, sp, resolved, role, objp));
+}
+
 static struct sce_obj *
 sce_find_path(struct sce_proc *sp, const char *path)
 {
@@ -136,16 +154,17 @@ sce_find_module(struct sce_proc *sp, const char *name)
  * Filename and needed-module tables are never associated by ordinal. */
 static int
 sce_load_data_provider(struct thread *td, struct sce_proc *sp,
-    struct sce_obj *obj, const char *name)
+    struct sce_obj *obj, const char *name, const char *word)
 {
- static const char *const dirs[] = {
-  "", "sce_module/", "/system/common/lib/", "/system/priv/lib/"
- };
+ char common[64], priv[64];
+ const char *dirs[] = { "", "sce_module/", common, priv };
  struct sce_obj *dep;
  const char *file, *slash;
  char *path, from[256], to[256];
  size_t stem, module_stem, dirlen;
  int i, d, pass, len, error = ENOENT, first_error = 0;
+ snprintf(common, sizeof(common), "/%s/common/lib/", word[0] ? word : "system");
+ snprintf(priv, sizeof(priv), "/%s/priv/lib/", word[0] ? word : "system");
  sce_dynlib_escape(from, sizeof(from), obj->module.name, SCE_DYNLIB_NAME_MAX);
  sce_dynlib_escape(to, sizeof(to), name, SCE_DYNLIB_NAME_MAX);
  log(LOG_WARNING, "sce: pid %d: dynlib: eager by data import: %s needs %s\n",
@@ -196,7 +215,7 @@ out:
  * mandatory BOOT set remains separate from optional dependency eligibility. */
 static int
 sce_load_eager_needed(struct thread *td, struct sce_proc *sp,
-    struct sce_obj *obj)
+    struct sce_obj *obj, const char *word)
 {
  struct sce_obj *dep;
  const char *file;
@@ -214,7 +233,7 @@ sce_load_eager_needed(struct thread *td, struct sce_proc *sp,
        strncmp(file, sce_eager[k].name, stem) != 0 ||
        sce_find_module(sp, sce_eager[k].name) != NULL)
     continue;
-   error = sce_dynlib_load_path(td, sp, sce_eager[k].path, SCE_ROLE_MODULE, &dep);
+   error = sce_dynlib_load_system(td, sp, word, sce_eager[k].path, SCE_ROLE_MODULE, &dep);
    if (error != 0) return (error);
    if (strcmp(dep->module.name, sce_eager[k].name) != 0) return (ENOEXEC);
   }
@@ -225,7 +244,7 @@ sce_load_eager_needed(struct thread *td, struct sce_proc *sp,
 /* DT_NEEDED is metadata, not a discovery request. Validate even unused
  * filenames, so hostile metadata never becomes an implicit path escape. */
 static int
-sce_load_graph(struct thread *td, struct sce_proc *sp)
+sce_load_graph(struct thread *td, struct sce_proc *sp, const char *word)
 {
  struct sce_obj *obj;
  const char *file, *provider;
@@ -241,10 +260,10 @@ sce_load_graph(struct thread *td, struct sce_proc *sp)
     return (ENOEXEC);
    }
   }
-  error = sce_load_eager_needed(td, sp, obj);
+  error = sce_load_eager_needed(td, sp, obj, word);
   if (error != 0) return (error);
   while ((error = sce_dynlib_data_need(sp, obj, &provider)) == 0) {
-   error = sce_load_data_provider(td, sp, obj, provider);
+   error = sce_load_data_provider(td, sp, obj, provider, word);
    if (error != 0) return (error);
   }
   if (error != ENOENT) return (error);
@@ -254,7 +273,7 @@ sce_load_graph(struct thread *td, struct sce_proc *sp)
 }
 
 static int
-sce_load_bootstrap(struct thread *td, struct sce_proc *sp)
+sce_load_bootstrap(struct thread *td, struct sce_proc *sp, const char *word)
 {
  struct sce_obj *obj;
  u_int i;
@@ -263,12 +282,12 @@ sce_load_bootstrap(struct thread *td, struct sce_proc *sp)
   if (sce_eager[i].stage != BOOT ||
       sce_find_module(sp, sce_eager[i].name) != NULL)
    continue;
-  error = sce_dynlib_load_path(td, sp, sce_eager[i].path,
+  error = sce_dynlib_load_system(td, sp, word, sce_eager[i].path,
       SCE_ROLE_MODULE, &obj);
   if (error != 0)
    return (error);
  }
- return (sce_load_graph(td, sp));
+ return (sce_load_graph(td, sp, word));
 }
 
 /* 599 dynlib_process_needed_and_relocate(void): the first thing libkernel's
@@ -279,7 +298,10 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 {
 	struct sce_proc *sp = sce_proc_get(td->td_proc);
 	struct sce_obj *exec;
+	char word[SCE_SANDBOX_WORD_LEN + 1];
 	int error;
+
+	sce_sandbox_exec_word(td->td_proc, word);
 
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
@@ -289,7 +311,7 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 		error = sp->aspace->startup_error;
 		goto out;
 	}
-	error = exec == NULL ? ENOEXEC : sce_load_bootstrap(td, sp);
+	error = exec == NULL ? ENOEXEC : sce_load_bootstrap(td, sp, word);
 	if (error == 0)
 		error = sce_dynlib_relocate_pending(td, sp);
 	/*
@@ -324,7 +346,10 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 	struct sce_proc *sp = sce_proc_get(td->td_proc);
 	struct sce_obj *obj, *last;
 	char *path;
+	char word[SCE_SANDBOX_WORD_LEN + 1];
 	int error, handle;
+
+	sce_sandbox_exec_word(td->td_proc, word);
 
 	path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 	error = copyinstr(uap->path, path, MAXPATHLEN, NULL);
@@ -349,7 +374,7 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 		last = TAILQ_LAST(&sp->aspace->objs, sce_obj_list);
 		error = sce_dynlib_load_path(td, sp, path, SCE_ROLE_MODULE, &obj);
 		if (error == 0)
-			error = sce_load_graph(td, sp);
+			error = sce_load_graph(td, sp, word);
 		if (error == 0)
 			error = sce_dynlib_relocate_pending(td, sp);
 		if (error == 0)

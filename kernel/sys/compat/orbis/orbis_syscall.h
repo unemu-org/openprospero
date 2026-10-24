@@ -43,6 +43,7 @@
 #define	ORBIS_SYS_readlink	58
 #define	ORBIS_SYS_execve	59
 #define	ORBIS_SYS_umask	60
+#define	ORBIS_SYS_orbis_chroot	61
 #define	ORBIS_SYS_orbis_vfork	66
 #define	ORBIS_SYS_orbis_munmap	73
 #define	ORBIS_SYS_orbis_mprotect	74
@@ -219,6 +220,7 @@
 #define	ORBIS_SYS_dynlib_do_copy_relocations	596
 #define	ORBIS_SYS_dynlib_get_proc_param	598
 #define	ORBIS_SYS_dynlib_process_needed_and_relocate	599
+#define	ORBIS_SYS_orbis_sandbox_path	600
 #define	ORBIS_SYS_orbis_mdbg_service	601
 #define	ORBIS_SYS_orbis_randomized_path	602
 #define	ORBIS_SYS_orbis_rdup	603

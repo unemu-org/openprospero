@@ -54,6 +54,7 @@ enum sce_exec_role { SCE_ROLE_MODULE };
 static struct sce_aspace aspace;
 static struct sce_proc sp = { .aspace=&aspace };
 static struct sce_obj root;
+static char word[11];
 static char needed_module[256], refusal_name[MAXPATHLEN];
 static struct {
  struct sce_obj obj;
@@ -105,6 +106,7 @@ static int sce_load_candidate(struct thread *t,struct sce_proc *s,const char *p,
 API = r"""
 void reset(const char *path, const char *need) {
  memset(files, 0, sizeof(files)); memset(&root, 0, sizeof(root));
+ word[0]=0;
  nfiles=0; nprobes=0; nloaded=0; refused=0; missing=0; require_data=false;
  /* Python holds these strings until run_graph returns. */
  root.path=path; root.module.name="root"; root.needed_files[0]=need;
@@ -123,8 +125,8 @@ void add_file(const char *path, const char *name, const char *need, int error) {
  snprintf(files[nfiles].needed, 256, "%s", need);
  files[nfiles++].error=error;
 }
-int run_bootstrap(void) { struct thread td={0}; return sce_load_bootstrap(&td,&sp); }
-int run_graph(void) { struct thread td={0}; return sce_load_graph(&td, &sp); }
+int run_bootstrap(void) { struct thread td={0}; return sce_load_bootstrap(&td,&sp,word); }
+int run_graph(void) { struct thread td={0}; return sce_load_graph(&td, &sp,word); }
 int probe_count(void) { return nprobes; }
 const char *probe_path(int i) { return probes[i]; }
 int loaded_count(void) { return nloaded; }
@@ -136,8 +138,9 @@ int failed_path_reused(void) {
  struct thread td={0}; struct sce_obj *p=&files[0].obj;
  p->path=files[0].path; p->module.name=files[0].name;
  p->pending=false; TAILQ_INSERT_TAIL(&sp.aspace->objs,p,link);
- return sce_load_graph(&td,&sp);
+ return sce_load_graph(&td,&sp,word);
 }
+void set_word(const char *w) { snprintf(word,sizeof(word),"%s",w); }
 int root_done(void) { return root.needed_done; }
 int misses(void) { return missing; }
 int refusals(void) { return refused; }
@@ -156,7 +159,7 @@ class NeededPaths(unittest.TestCase):
         dirs = source[source.index("enum sce_eager_stage"):source.index("\nstatic int\nsce_load_candidate")]
         policy = (SCE.parents[3] / "runtime/policies/dynlib-eager.def").read_text()
         dirs = dirs.replace('#include "../../../../runtime/policies/dynlib-eager.def"', policy)
-        helpers = source[source.index("static struct sce_obj *\nsce_find_path"):
+        helpers = source[source.index("/* Kernel-selected library roots"):
                          source.index("/* 599 dynlib_process_needed_and_relocate")]
         cfile = Path(cls.tmp.name) / "paths.c"
         cfile.write_text(SHIM + dirs + helpers + API)
@@ -255,6 +258,31 @@ class NeededPaths(unittest.TestCase):
             self.add(path, name.encode())
             self.assertEqual(self.lib.run_graph(), 0)
             self.assertEqual(self.loaded(), [])
+
+    def test_firmware_word_bootstrap_and_data_roots(self):
+        self.reset()
+        self.lib.set_word(b"yqDfRmVrtg")
+        for name in ("libSceLibcInternal", "libSceSysmodule"):
+            self.add("/yqDfRmVrtg/common/lib/" + name + ".sprx", name.encode())
+        self.assertEqual(self.lib.run_bootstrap(), 0)
+        self.assertTrue(all(p.startswith("/yqDfRmVrtg/common/lib/") for p in self.loaded()))
+        for directory in ("common", "priv"):
+            self.reset()
+            self.lib.set_word(b"yqDfRmVrtg")
+            self.lib.data_need()
+            self.add("/yqDfRmVrtg/" + directory + "/lib/dep.sprx")
+            self.assertEqual(self.lib.run_graph(), 0)
+            self.assertEqual(self.loaded(), ["/yqDfRmVrtg/" + directory + "/lib/dep.sprx"])
+
+    def test_firmware_word_promoted_library_uses_same_policy(self):
+        policy = (SCE.parents[3] / "runtime/policies/dynlib-eager.def").read_text()
+        for name, path in re.findall(r'SCE_EAGER\(EXEC_NEEDED, "([^"]+)", "([^"]+)"', policy):
+            self.reset(need=(name + ".prx").encode())
+            self.lib.set_word(b"yqDfRmVrtg")
+            expected = path.replace("/system/", "/yqDfRmVrtg/", 1)
+            self.add(expected, name.encode())
+            self.assertEqual(self.lib.run_graph(), 0)
+            self.assertEqual(self.loaded(), [expected])
 
     def test_bootstrap_error_is_not_silently_skipped(self):
         self.reset()

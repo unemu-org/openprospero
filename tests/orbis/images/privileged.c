@@ -39,7 +39,7 @@ int main(u64 *stack)
 {
     static const int kld[] = { 304, 305, 306, 307, 308, 309, 337, 444 };
     static const int mnt[] = { 21 };
-    static const int sys[] = { 55, 85, 61, 45 };
+    static const int sys[] = { 55, 85, 45 };
     static const int other[] = { 390, 50, 26 };
     char **argv = (char **)(stack + 1);
     int system = stack[0] > 1 && argv[1][0] == 's';
@@ -65,7 +65,19 @@ int main(u64 *stack)
         check(f && r == 14, "22 unmount system profile validates the path pointer (EFAULT)");
     else
         check(f && r == EPERM, "22 unmount title profile fails EPERM before copying path");
-    check(all_enosys(sys, 4), "withheld reboot, swapon, chroot, ktrace (55, 85, 61, 45) fail ENOSYS");
+    r = sc6(61, 0, 0, 0, 0, 0, 0, &f);
+    if (system) {
+        check(f && r == EPERM, "61 chroot system profile requires process-local 600 preparation");
+        r = sc6(600, (i64)"/system/sys/SceSysCore.elf", 0, 0, 0, 0, 0, &f);
+        check(!f && r == 0, "600 system jail root prepares its executable for chroot");
+        r = sc6(61, 0, 0, 0, 0, 0, 0, &f);
+        check(f && r == 14, "61 prepared system profile delegates path validation to native chroot (EFAULT)");
+    } else {
+        check(f && r == EPERM, "61 chroot title profile fails EPERM before copying path");
+        r = sc6(600, 1, 0, 0, 0, 0, 0, &f);
+        check(f && r == EPERM, "600 title profile cannot prepare for chroot");
+    }
+    check(all_enosys(sys, 3), "withheld reboot, swapon, ktrace (55, 85, 45) fail ENOSYS");
     check(all_enosys(other, 3), "withheld kenv, setlogin, ptrace (390, 50, 26) fail ENOSYS");
 
     r = sc6(NR_SYSARCH, I386_SET_IOPERM, (i64)&io, 0, 0, 0, 0, &f);

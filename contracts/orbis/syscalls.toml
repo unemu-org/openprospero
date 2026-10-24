@@ -432,9 +432,12 @@ test = "tests/orbis/images/freebsd_files.c#60 umask round trips old permission b
 nr = 61
 name = "chroot"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.AKknh8Cx-V8"   # no stub; export AKknh8Cx-V8 reaches only syscall 61
-class = "freebsd"
-status = "missing"
-withheld = "changing the root directory (op-5xv.8)"
+class = "adapter"
+proto = "int orbis_chroot(_In_z_ char *path);"
+overrides_freebsd = true
+override_reason = "Sony launch-preparation admission before native jailed chroot; only the Orbis table changes"
+status = "partial"  # ASSUMED prepared system-only gate, then native jailed chroot
+test = "tests/orbis/images/app_sandbox.c#61 native chroot and chdir enter the application root"
 
 [[syscall]]
 nr = 65
@@ -2398,11 +2401,11 @@ nr = 585
 name = "is_in_sandbox"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c30]"   # stub @0x1c30 (export WaThXSvAQNc)
 class = "sony"
-status = "partial"  # unsandboxed policy only; docs/research/m3-sandbox-path.md
+status = "partial"  # firmware launch identity; READ/ASSUMED limits: docs/research/t2-sandbox-path.md
 proto = "int orbis_is_in_sandbox(void);"
 overrides_freebsd = true
 override_reason = "Sony sandbox flag; stable/15 assigns 585 to timerfd_create"
-test = "tests/orbis/images/sandbox_path.c#585 returns the unsandboxed flag in rax"
+test = "tests/orbis/images/app_sandbox.c#585 and 602 retain firmware launch identity after chroot and exec"
 
 [[syscall]]
 nr = 586
@@ -2550,7 +2553,11 @@ nr = 600
 name = "sandbox_path"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1db0]"   # stub @0x1db0 (no export)
 class = "sony"
-status = "missing"
+proto = "int orbis_sandbox_path(_In_z_ const char *path);"
+status = "partial"  # READ one input path; ASSUMED launch-preparation state, t2-sandbox-path.md
+overrides_freebsd = true
+override_reason = "Sony executable sandbox preparation; stable/15 assigns 600 to pdrfork"
+test = "tests/orbis/images/app_sandbox.c#600 prepares the source executable without changing root"
 
 [[syscall]]
 nr = 601
@@ -2576,11 +2583,11 @@ nr = 602
 name = "randomized_path"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1df0]"   # stub @0x1df0 (export n0ErFZ2hmKs)
 class = "sony"
-status = "partial"  # unsandboxed policy only; docs/research/m3-sandbox-path.md
-proto = "int orbis_randomized_path(int selector, _Out_ char *buf, _Inout_ size_t *len);"
+status = "partial"  # firmware launch identity; READ/ASSUMED limits: docs/research/t2-sandbox-path.md
+proto = "int orbis_randomized_path(_In_opt_ const char *word, _Out_opt_ char *buf, _Inout_opt_ size_t *len);"
 overrides_freebsd = true
 override_reason = "Sony randomized path; stable/15 assigns 602 to renameat2"
-test = "tests/orbis/images/sandbox_path.c#602 selector zero returns an empty terminated word and preserves capacity (ASSUMED)"
+test = "tests/orbis/images/app_sandbox.c#602 system child installs the firmware word before chroot and exec"
 
 [[syscall]]
 nr = 603

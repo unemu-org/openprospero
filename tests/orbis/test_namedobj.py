@@ -20,6 +20,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 SCE = REPO / "kernel/sys/compat/sce"
 SHIM = r"""
+#define MAXPATHLEN 1024
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
@@ -97,6 +98,8 @@ static void sx_init(struct sx *s, const char *name) {
 static void sx_destroy(struct sx *s) { assert(!pthread_mutex_destroy(&s->mutex)); }
 static void sx_xlock(struct sx *s) { assert(!pthread_mutex_lock(&s->mutex)); sce_locked++; }
 static void sx_xunlock(struct sx *s) { sce_locked--; assert(!pthread_mutex_unlock(&s->mutex)); }
+#define sx_slock sx_xlock
+#define sx_sunlock sx_xunlock
 #define KASSERT(c, m) assert(c)
 /* The Sony sysvec; a process with another p_sysent owns no Sony state. */
 static void *sce_exec_sysvec = (void *)1;
@@ -116,6 +119,7 @@ static bool refcount_release(unsigned int *r) {
  unsigned n=__atomic_fetch_sub(r,1,__ATOMIC_ACQ_REL); assert(n>0); return n==1;
 }
 struct sce_proc;
+struct sce_proc *sce_proc_hold(struct proc *);
 void sce_proc_release(struct sce_proc *);
 void sce_proc_free(struct proc *);
 struct sce_obj { TAILQ_ENTRY(sce_obj) link; char *dynlib; };

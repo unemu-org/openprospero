@@ -1,0 +1,154 @@
+/* Own kernel fixture, not a title environment (ADR-014). */
+#include "freebsd_test.h"
+#include "../dynlib/sandbox_path.c"
+
+#ifdef APP_SANDBOX_DYNAMIC
+extern int bootdep_value(void);
+__attribute__((section(".data.sce_process_param"), aligned(16), used))
+static struct { u64 size; unsigned magic, entries; u64 sdk, rest[7]; }
+process_param = { 0x50, 0x4942524f, 1, 0x01000051, {0} };
+#endif
+
+static const char source[] = "/system_ex/app/NPXS20001/eboot.bin";
+static const char root[] = "/mnt/sandbox/NPXS20001_000";
+static int equal(const char *a, const char *b)
+{ while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static u64 length(const char *s) { u64 n=0; while (s[n]) n++; return n; }
+static int mount_view(const char *from, const char *to)
+{
+    const char *v[] = {"fstype","nullfs","target",from,"fspath",to};
+    struct fb_iovec iov[6];
+    for (int i=0; i<6; i++) iov[i]=(struct fb_iovec){(void *)v[i],length(v[i])+1};
+    int ok=success(S(378,iov,6,0));
+    if (ok) {
+        /* Journal each successful mount, including partial setup failures. */
+        out("sandbox-owned-mount: "); out(to); out("\n");
+    }
+    return ok;
+}
+static int exists(const char *name)
+{
+    i64 fd=S(5,name,0,0);
+    int ok=success(fd);
+    if (ok) close_fd(fd);
+    return ok;
+}
+int main(u64 *stack)
+{
+    char **argv=(char **)(stack+1);
+    const char *mode=stack[0]>1 ? argv[1] : "title";
+    if (equal(mode,"after")) {
+#ifdef APP_SANDBOX_DYNAMIC
+        check(bootdep_value()==0x53454c46,
+              "sandbox dynamic runtime bootstrap and executable import binding succeed");
+#endif
+        check(exists("/app0/eboot.bin") && !exists(source) &&
+              !exists("/../../tmp/app-sandbox-outside"),
+              "59 synthetic Sony ELF runs with confined application paths");
+        char word[16]={'x','x'}; u64 capacity=16;
+        check(S(585,0,0,0)==1 && !failed &&
+              success(S(602,0,word,&capacity)) && same(word,"yqDfRmVrtg",11) &&
+              capacity==16 && exists("/yqDfRmVrtg/common/lib/sandbox-marker"),
+              "585 and 602 retain firmware launch identity after chroot and exec");
+        check(error(S(602,"012345azAZ",0,0),1),
+              "602 execed title can query but cannot replace launch identity");
+        int handle=testkernel_load_system_module();
+        check(handle>0 && success(S(595,handle,0,0)),
+              "594 loads and unloads a module through the queried word common lib view");
+        check(error(S(600,source,0,0),1) && error(S(61,"/",0,0),1),
+              "sandbox exec recomputes title identity and refuses further preparation");
+        return failures;
+    }
+    if (equal(mode,"title")) {
+        char word[2]={'x','x'}; u64 capacity=2;
+        check(S(585,0,0,0)==0 && !failed && success(S(602,0,word,&capacity)) &&
+              same(word,"\0x",2) && error(S(602,(void *)1,0,0),1),
+              "585 and 602 direct title keeps empty word and refuses setter");
+        check(error(S(600,1,0,0),1) && error(S(61,1,0,0),1),
+              "600 and 61 refuse title callers before accessing paths");
+        return failures;
+    }
+    check(mount_view("/system_ex/app/NPXS20001",
+                    "/mnt/sandbox/NPXS20001_000/app0") &&
+          mount_view("/system/common/sandbox-fixture-lib",
+                    "/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common/lib"),
+          "sandbox fixture publishes app0 and system libraries through nmount");
+    check(error(S(61,root,0,0),1),"61 requires process-local 600 preparation");
+    i64 pid=S(2,0,0,0);
+    check(success(pid),"sandbox Sony copying fork succeeds");
+    if (failed || pid<0) return 1;
+    if (pid==0) {
+        check(success(S(602,"yqDfRmVrtg",0,0)) && S(585,0,0,0)==1 && !failed,
+              "602 system child installs the firmware word before chroot and exec");
+        const char *badwords[]={"", "short", "12345678901", "../abcdefg",
+            "12345/7890", "123456789_", "123456789-", "123456789 ", "123456789\n"};
+        int valid=1;
+        for (unsigned i=0; i<sizeof(badwords)/sizeof(*badwords); i++)
+            valid &= error(S(602,badwords[i],0,0),22);
+        check(valid && error(S(602,(void *)1,0,0),14),
+              "602 refuses invalid word length charset and pointer");
+        char word[16]; u64 capacity=10;
+        check(error(S(602,0,word,&capacity),22) && capacity==10,
+              "602 short getter capacity fails without changing capacity");
+        capacity=16;
+        check(success(S(602,0,word,&capacity)) && same(word,"yqDfRmVrtg",11),
+              "602 failed setters preserve the installed word");
+        i64 grandchild=S(2,0,0,0);
+        if (!failed && grandchild==0) {
+            capacity=16;
+            return !(success(S(602,0,word,&capacity)) && same(word,"yqDfRmVrtg",11) &&
+                success(S(602,"012345azAZ",0,0)));
+        }
+        int grandstatus=-1;
+        check(grandchild>0 && S(7,grandchild,&grandstatus,0)==grandchild && !failed &&
+              grandstatus==0 && success(S(602,0,word,&capacity)) &&
+              same(word,"yqDfRmVrtg",11),
+              "602 copying fork inherits word and child replacement leaves parent unchanged");
+        char *missing[]={"/no-sandbox-exec",0};
+        check(error(S(59,missing[0],missing,0),2) &&
+              success(S(602,0,word,&capacity)) && same(word,"yqDfRmVrtg",11),
+              "602 failed exec preserves firmware launch identity");
+        check(error(S(600,1,0,0),14) && error(S(600,0,0,0),14),
+              "600 invalid input pointers are EFAULT");
+        const char *bad[]={"relative","/","/system_ex//app/eboot.bin",
+            "/system_ex/../system/sys/SceSysCore.elf","/jails/sony/file",
+            "/system_ex/app/NPXS20001/eboot.bin/","/tmp/white space"};
+        int ok=1;
+        for (unsigned i=0; i<sizeof(bad)/sizeof(*bad); i++)
+            ok &= error(S(600,bad[i],0,0),22);
+        check(ok,"600 refuses ambiguous and unsafe source paths");
+        check(error(S(600,"/no-sandbox-source",0,0),2) &&
+              error(S(600,"/system_ex",0,0),22) &&
+              error(S(600,"/dev/null",0,0),22) &&
+              error(S(600,"/tmp/app-sandbox-outside",0,0),8),
+              "600 refuses missing nonregular and nonimage sources");
+        static char too_long[1025];
+        for (unsigned i=0; i<sizeof(too_long)-1; i++) too_long[i]='a';
+        check(error(S(600,too_long,0,0),63),"600 bounded copy rejects an overlong source");
+        check(success(S(600,source,0,0)) && exists(source) &&
+              exists("/tmp/app-sandbox-outside"),
+              "600 prepares the source executable without changing root");
+        check(error(S(600,1,0,0),14),"600 failed replacement preserves preparation");
+        check(error(S(61,1,0,0),14) &&
+              error(S(61,"/no-sandbox-root",0,0),2) &&
+              error(S(61,source,0,0),20),
+              "61 native lookup refuses invalid missing and nondirectory roots");
+        check(success(S(61,root,0,0)) && success(S(12,"/",0,0)),
+              "61 native chroot and chdir enter the application root");
+        if (failures) return 1;
+        char *args[]={"/app0/eboot.bin","after",0};
+        S(59,args[0],args,0);
+        out("FAIL 59 sandbox exec returned\n");
+        return 1;
+    }
+    int status=-1;
+    check(S(7,pid,&status,0)==pid && !failed && status==0,
+          "sandbox child exec exits successfully and is reaped");
+    check(error(S(61,root,0,0),1) && exists(source) &&
+          exists("/tmp/app-sandbox-outside"),
+          "child preparation and chroot leave parent state and root unchanged");
+    check(success(S(22,"/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common/lib",0,0)) &&
+          success(S(22,"/mnt/sandbox/NPXS20001_000/app0",0,0)),
+          "sandbox fixture unmounts adapter-owned views after child exit");
+    return failures;
+}

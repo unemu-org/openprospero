@@ -1,0 +1,78 @@
+/* Headless policy tests, not retail measurements. READ SysCore focus call. */
+#include "freebsd_test.h"
+typedef __UINT8_TYPE__ uint8_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __INT32_TYPE__ int32_t;
+#include <compat/sce/sce_hid.h>
+struct action { void (*handler)(int, void *, void *); int flags; unsigned mask[4]; };
+/* READ native signal frame currently used by orbis_sendsig. Exit in handler:
+ * Orbis sigreturn is unavailable, so never return to the trampoline. */
+struct native_context { unsigned mask[4]; u64 mc[26]; };
+static unsigned char blocked[32], unchanged[32];
+static void interrupted(int sig, void *info, void *context)
+{
+    struct native_context *uc=context;
+    (void)info;
+    check(sig==30 && uc->mc[7]==4 && (uc->mc[22]&1) &&
+        same(blocked,unchanged,sizeof(blocked)), "HID blocked read EINTR without input");
+    sys_exit(failures);
+}
+int main(void)
+{
+    i64 fd=S(5,"/dev/hid",0,0);
+    check(success(fd), "HID Sony O_RDONLY initialization succeeds");
+    if(failures) return 1;
+    struct sce_hid_focus f={1,{1079,0,0,0}};
+    struct sce_hid_focus_request r={3,0xa5a5a5a5,(u64)&f,1,{0xa5}};
+    struct sce_hid_focus_request original=r;
+    check(success(S(54,fd,SCE_HID_FOCUS,&r)) && same(&r,&original,sizeof(r)), "HID READ SysCore application focus call succeeds");
+    int ok=1;
+    for(unsigned app=0;app<2;app++) for(unsigned sel=0;sel<4;sel++) {
+        if(sel==2) continue;
+        r.selector=sel;r.application=app;
+        f.count=4;for(unsigned i=0;i<4;i++) f.pids[i]=100+i;
+        ok &= success(S(54,fd,SCE_HID_FOCUS,&r));
+        f.count=0;ok &= success(S(54,fd,SCE_HID_FOCUS,&r));
+    }
+    check(ok,"HID process and application ownership lists replace and clear");
+    r.selector=3;r.application=1;f.count=5;
+    check(error(S(54,fd,SCE_HID_FOCUS,&r),22),"HID oversized count refused");
+    f.count=1;f.pids[0]=-1;
+    check(error(S(54,fd,SCE_HID_FOCUS,&r),22),"HID invalid owner refused");
+    r.address=1;
+    check(error(S(54,fd,SCE_HID_FOCUS,&r),14) && error(S(54,fd,SCE_HID_FOCUS,1),14),
+        "HID nested and outer bad pointers return EFAULT");
+    r.address=(u64)&f;r.selector=2;
+    check(error(S(54,fd,SCE_HID_FOCUS,&r),22),"HID unknown selector refused");
+    unsigned char output[64];for(unsigned i=0;i<64;i++) output[i]=0xa5;
+    struct { unsigned id,pad; u64 address; } q={0,0,(u64)output};
+    const u64 queries[]={SCE_HID_DEVICE_INFO,SCE_HID_BATTERY,SCE_HID_SPARK,SCE_HID_NAME};
+    ok=1;
+    for(unsigned i=0;i<4;i++) ok &= error(S(54,fd,queries[i],&q),19);
+    for(unsigned i=0;i<64;i++) ok &= output[i]==0xa5;
+    check(ok,"HID no physical devices and no invented query output");
+    ok=1;
+    const u64 refused[]={0xc0184808,0x80104808,0x80184809,0x80084805,0x80084806};
+    for(unsigned i=0;i<5;i++) ok &= error(S(54,fd,refused[i],&r),25);
+    for(unsigned i=0;i<4096;i++) ok &= error(S(54,fd,0x20004000+i,0),25);
+    check(ok,"HID unknown hardware controls and command variants refuse");
+    int nb=1;check(success(S(54,fd,0x8004667e,&nb)),"HID nonblocking flag accepted");
+    check(error(S(3,fd,output,64),35),"HID empty nonblocking read EAGAIN");
+    check(success(S(3,fd,output,0)),"HID zero byte read succeeds");
+    struct { int fd; short events,revents; } p={(int)fd,5,0};
+    check(S(209,&p,1,10)==0 && !failed && !p.revents,"HID poll has no readiness");
+    check(error(C(477,0,0x4000,1,1,fd,0),22),"HID mmap refuses");
+    i64 fd2=S(5,"/dev/hid",0,0);close_fd(fd);
+    r.selector=3;r.application=1;f.count=1;f.pids[0]=1079;
+    check(success(fd2) && success(S(54,fd2,SCE_HID_FOCUS,&r)),"HID reopen focus remains usable");
+    close_fd(fd2);
+    fd=S(5,"/dev/hid",0,0);
+    check(success(fd),"HID blocking reader opens");
+    for(unsigned i=0;i<sizeof(blocked);i++) blocked[i]=unchanged[i]=0xa5;
+    struct action sa={interrupted,0x40,{0,0,0,0}};
+    check(success(S(416,30,&sa,0)),"HID installs nonrestarting signal handler");
+    if(failures) return 1;
+    out("hid READY\n");S(3,fd,blocked,sizeof(blocked));
+    out("FAIL HID blocking read returned before signal\n");return 1;
+}

@@ -619,3 +619,61 @@ size = 16
 payload = "uint32_t[4]"
 fact = "read:SceShellCore.elf@11.00#0xb288b8"
 # READ predicate: nonzero +0, status 0 at +12; +0 = 1 is ASSUMED (retail word not replayed), status MEASURED.
+
+[[device]]
+name = "hid"
+paths = ["/dev/hid"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis HID focus and headless input isolation"
+open_mode = "READ HidControl O_RDONLY; access modes accepted"
+isolation = "Orbis sysvec at every operation; exact-jail OSD; cross-jail descriptor EXDEV; 0600 root:wheel ASSUMED"
+unknown_ioctl = "ENOTTY; at most 16 full command identities and one saturation log, shared rate limiter"
+# READ transport, ASSUMED headless model: no physical device ids or events.
+# Focus lists last until replacement/clear/jail destruction/module unload.
+# No retail permission, PID exit cleanup or arbitration semantics claimed.
+# Nonblocking read EAGAIN, blocking read signal-interruptible, poll empty.
+# No focus getter established; device-id getters return ENODEV untouched.
+# FreeBSD generic metadata ioctls precede the driver. FIONBIO/FIOASYNC accepted.
+
+[[device.ioctl]]
+name = "set_focus"
+command = 0x80184808
+direction = "in"
+size = 24
+payload = "selector:u32@0 pointer:u64@8 application:u8@16; nested count:i32 pids:i32[4]"
+fact = "read:libSceHidControl.sprx@11.00#0x3eb"
+# READ selectors 0/1/3; application 0=process, 1=application; padding ignored.
+# ASSUMED exact-jail independent last-writer lists, count 0..4, positive pids.
+
+[[device.ioctl]]
+name = "device_info_absent"
+command = 0x80104801
+direction = "in"
+size = 16
+payload = "device_id:u32@0 pointer:u64@8"
+fact = "read:libSceHidControl.sprx@11.00#0x37b"
+
+[[device.ioctl]]
+name = "battery_absent"
+command = 0x8010480c
+direction = "in"
+size = 16
+payload = "device_id:u32@0 subtype:u32@4 pointer:u64@8"
+fact = "read:libSceHidControl.sprx@11.00#0x4d2"
+
+[[device.ioctl]]
+name = "spark_absent"
+command = 0x8010481c
+direction = "in"
+size = 16
+payload = "device_id:u32@0 pointer:u64@8"
+fact = "read:libSceHidControl.sprx@11.00#0x75b"
+
+[[device.ioctl]]
+name = "device_name_absent"
+command = 0x8010484b
+direction = "in"
+size = 16
+payload = "device_id:u32@0 pointer:u64@8"
+fact = "read:libSceHidControl.sprx@11.00#0x53b"

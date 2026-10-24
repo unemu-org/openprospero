@@ -24,9 +24,9 @@ static void hex(u64 value)
     out(text);
 }
 
-static i64 word(int selector, void *buf, u64 *len, int *f)
+static i64 word(i64 input, void *buf, u64 *len, int *f)
 {
-    return sc6(602, selector, (i64)buf, (i64)len, 0, 0, 0, f);
+    return sc6(602, input, (i64)buf, (i64)len, 0, 0, 0, f);
 }
 
 static int filled(const unsigned char *buf, u64 begin, u64 end)
@@ -61,7 +61,7 @@ int main(void)
     for (i = 0; i < 8; i++) hex(buf[i]);
     out("\n");
     check(!f && r == 0 && lengths[1] == 64 && buf[0] == 0,
-          "602 selector zero returns an empty terminated word and preserves capacity (ASSUMED)");
+          "602 NULL word returns an empty terminated word and preserves capacity (ASSUMED)");
     check(filled(buf, 1, sizeof(buf)) && lengths[0] == 0xfeedface12345678UL &&
           lengths[2] == 0xabcdef9876543210UL,
           "602 writes one NUL and leaves buffer tail and size_t guards untouched (ASSUMED)");
@@ -86,7 +86,7 @@ int main(void)
     ok = f && r == EINVAL;
     r = word(-1, buf, &lengths[1], &f);
     check(ok && f && r == EINVAL && lengths[1] == 64 && filled(buf, 0, sizeof(buf)),
-          "602 unknown selectors return EINVAL without output (ASSUMED)");
+          "602 mixed setter and getter arguments return EINVAL without output (ASSUMED)");
 
     ok = 1;
     for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {

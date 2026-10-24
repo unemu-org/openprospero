@@ -32,6 +32,7 @@ static int sce_dynlib_load_path(struct thread *t, struct sce_proc *s,
  if (!load_error) *out=&kernel;
  return load_error;
 }
+SYSTEM_LOADER
 int load(int dynamic, int error, int fail, int bad_entry) {
  struct sce_proc *sp=&self_state;
  struct thread *td=exec_thread;
@@ -44,6 +45,7 @@ int load(int dynamic, int error, int fail, int bad_entry) {
  sp->lock.locked=0;
  return error;
 }
+void launch_word(const char *w) { strcpy(self_state.sandbox_word,w); }
 const char *chosen(void) { return path; }
 int attempts(void) { return calls; }
 int role(void) { return load_role; }
@@ -66,9 +68,14 @@ class LibkernelHarness:
         block = imgact[start:end]
         constants = "\n".join(re.findall(r"^#define\s+SCE_LIBKERNEL(?:_SYS)?_PATH\s+.*$",
                                          (SCE / "sce_dynlib.h").read_text(), flags=re.M))
-        source = A.SHIM + A.ARGS + auth + A.API
-        (directory / "test.c").write_text(source + constants + "\n" +
-                                          LOADER.replace("EXEC_BLOCK", block))
+        source = "#include <stdio.h>\n" + A.SHIM.replace(
+            "struct sce_proc {", "struct sce_proc { char sandbox_word[11];") + A.ARGS + auth + A.API
+        loader = (SCE / "sce_dynlib_sys.c").read_text()
+        loader = loader[loader.index("int\nsce_dynlib_load_system("):
+                        loader.index("static struct sce_obj *\nsce_find_path")]
+
+        (directory / "test.c").write_text(source + constants + "\n#define MAXPATHLEN 1024\n" +
+                                          LOADER.replace("EXEC_BLOCK", block).replace("SYSTEM_LOADER", loader))
         cc = os.environ.get("CC") or shutil.which("clang")
         subprocess.run([cc, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", "-I", str(SCE.parents[1]), "-I", str(directory),
@@ -98,6 +105,14 @@ class ExecLibkernel(LibkernelHarness, unittest.TestCase):
                 self.assertEqual(self.lib.chosen().decode(), f"/system/common/lib/{name}.sprx")
                 self.assertEqual(self.lib.attempts(), 1)
                 self.assertEqual(self.lib.role(), 2)
+
+    def test_firmware_word_selects_the_runtime_inside_the_sandbox_view(self):
+        for path, runtime in ((b"/app0/eboot.bin", b"libkernel"),
+                              (b"/system/sys/SceSysCore.elf", b"libkernel_sys")):
+            self.profile(path)
+            self.lib.launch_word(b"yqDfRmVrtg")
+            self.assertEqual(self.lib.load(1, 0, 0, 0), 0)
+            self.assertEqual(self.lib.chosen(), b"/yqDfRmVrtg/common/lib/" + runtime + b".sprx")
 
     def test_system_load_errors_do_not_fall_back_to_title(self):
         self.profile(b"/system/sys/SceSysCore.elf")

@@ -9,12 +9,17 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/mman.h>
+#include <sys/jail.h>
+#include <sys/lock.h>
+#include <sys/sx.h>
+#include <sys/ucred.h>
 #include <sys/proc.h>
 #include <sys/syscallsubr.h>
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 #include <compat/orbis/orbis_start_layout.h>
 
@@ -29,17 +34,19 @@ sys_orbis_mdbg_service(struct thread *td, struct orbis_mdbg_service_args *uap)
 }
 
 /*
- * Unsandboxed personality policy (op-gf6.11). 585 returns the flag itself,
- * not a status plus an output pointer. Zero makes libkernel use
- * /system/common/lib. No randomized alias exists yet.
- * ABI/evidence and unmeasured error/length policy: m3-sandbox-path.md.
+ * Firmware launch word, op-mol.56. READ ABI and ASSUMED admission/length
+ * policy: docs/research/t2-sandbox-path.md. A non-NULL first argument is a
+ * user string pointer, never an integer selector or a target pid.
  */
 int
 sys_orbis_is_in_sandbox(struct thread *td,
     struct orbis_is_in_sandbox_args *uap __unused)
 {
+	struct sce_proc *sp = sce_proc_get(td->td_proc);
 
-	td->td_retval[0] = 0;
+	sx_slock(&sp->lock);
+	td->td_retval[0] = sp->sandbox_word[0] != '\0';
+	sx_sunlock(&sp->lock);
 	return (0);
 }
 
@@ -47,22 +54,55 @@ int
 sys_orbis_randomized_path(struct thread *td,
     struct orbis_randomized_path_args *uap)
 {
-	size_t len;
+	struct sce_proc *sp = sce_proc_get(td->td_proc);
+	char word[SCE_SANDBOX_WORD_LEN + 1] = { 0 };
+	size_t len, needed;
+	bool allowed;
 	int error;
 
-	/* Only selector 0 is established by the 11.00 random-word wrapper. */
-	if (uap->selector != 0)
-		return (EINVAL);
+	if (uap->word != NULL) {
+		if (uap->buf != NULL || uap->len != NULL)
+			return (EINVAL);
+		sx_slock(&sp->lock);
+		allowed = !sp->title;
+		sx_sunlock(&sp->lock);
+		/* The observed setter runs in SysCore's child before chroot/exec.
+		 * Never grant a title the system caller's state-setting authority. */
+		if (!allowed || !jailed(td->td_ucred) ||
+		    td->td_ucred->cr_uid != 0)
+			return (EPERM);
+		error = copyinstr(uap->word, word, sizeof(word), &needed);
+		if (error != 0)
+			return (error == ENAMETOOLONG ? EINVAL : error);
+		if (needed != sizeof(word))
+			return (EINVAL);
+		/* LNC generates ten ASCII alphanumeric characters. It supplies
+		 * entropy and mounts the views; the kernel stores only the word. */
+		for (len = 0; len < SCE_SANDBOX_WORD_LEN; len++)
+			if (!((word[len] >= 'a' && word[len] <= 'z') ||
+			    (word[len] >= 'A' && word[len] <= 'Z') ||
+			    (word[len] >= '0' && word[len] <= '9')))
+				return (EINVAL);
+		sx_xlock(&sp->lock);
+		memcpy(sp->sandbox_word, word, sizeof(word));
+		sx_xunlock(&sp->lock);
+		td->td_retval[0] = 0;
+		return (0);
+	}
 	error = copyin(uap->len, &len, sizeof(len));
 	if (error != 0)
 		return (error);
-	if (len < 1)
+	sx_slock(&sp->lock);
+	memcpy(word, sp->sandbox_word, sizeof(word));
+	sx_sunlock(&sp->lock);
+	needed = strlen(word) + 1;
+	if (len < needed)
 		return (EINVAL);
-	/* Empty, terminated string; never clear the caller's unused capacity. */
-	error = copyout("", uap->buf, 1);
+	/* Preserve the previous empty-word capacity convention for both
+	 * profiles. Exact retail writeback/error ordering remains unmeasured. */
+	error = copyout(word, uap->buf, needed);
 	if (error != 0)
 		return (error);
-	/* Provisional policy: keep capacity unchanged; require writable size_t. */
 	error = copyout(&len, uap->len, sizeof(len));
 	if (error != 0)
 		return (error);

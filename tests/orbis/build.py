@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import platform
+from pathlib import Path
 import struct
 import shutil
 import subprocess
@@ -283,6 +284,45 @@ def build_native(cc, lld, name, sources, out):
             or data[16:18] != b"\x02\x00":
         sys.exit(f"build.py: {exe}: not a 64-bit little-endian ET_EXEC with EI_OSABI FreeBSD")
     return exe
+
+
+def build_sandbox_dynamic(orbsdk, dest, objdir):
+    """Own dynamic executable/runtime: bootstrap and 594 inside a word-only view."""
+    sdk = Path(orbsdk) / "build"
+    cc = str(sdk / "bin/llvm/bin/clang")
+    elf_py = str(Path(orbsdk) / "tools/orbis-elf.py")
+    work = Path(objdir) / "sandbox-dynamic"
+    libs = Path(dest) / "dynlib/sandbox-lib"
+    work.mkdir(parents=True, exist_ok=True)
+    libs.mkdir(parents=True, exist_ok=True)
+    common = [cc, "--target=x86_64-unknown-freebsd11", "-O2", "-ffreestanding",
+              "-fno-stack-protector", "-fsemantic-interposition", "-Wall", "-Werror", "-fuse-ld=lld", "-nostdlib",
+              "-Wl,-m,elf_x86_64", "-Wl,--script=" + str(sdk / "sysroot/usr/lib/ldscripts/orbis.ld"),
+              "-Wl,-z,max-page-size=0x4000", "-Wl,--eh-frame-hdr", "-Wl,--no-rosegment"]
+    src = Path(HERE) / "dynlib"
+    module = work / "module.elf"
+    run([*common, "-fPIC", "-shared", str(src / "bootdep.c"), "-o", str(module)])
+    for name in ("bootdep", "libSceLibcInternal", "libSceSysmodule"):
+        run([sys.executable, elf_py, "build", str(module), "--oelf", str(libs / (name + ".sprx")),
+             "--prx", str(work / (name + ".self")), "--module-name", name,
+             "--export", "bootdep_value"])
+    runtime = work / "runtime.elf"
+    run([*common, "-fPIC", "-shared", str(src / "sandbox_kernel.S"), str(src / "bootdep.c"),
+         "-o", str(runtime)])
+    run([sys.executable, elf_py, "build", str(runtime), "--oelf", str(libs / "libkernel.sprx"),
+         "--prx", str(work / "runtime.self"), "--module-name", "libkernel",
+         "--export", "bootdep_value", "--emit-import-db", str(work / "db")])
+    run([sys.executable, str(Path(orbsdk) / "tools/orbis-nids.py"), "stubs",
+         "--db", str(work / "db"), "--out", str(work / "stubs"),
+         "--llvm-bin", str(sdk / "bin/llvm/bin")])
+    executable = work / "exec.elf"
+    run([*common, "-fPIE", "-pie", "-DAPP_SANDBOX_DYNAMIC",
+         str(Path(IMAGES) / "sce_crt.S"), str(Path(IMAGES) / "app_sandbox.c"),
+         str(work / "stubs/libkernel.so"), "-o", str(executable)])
+    run([sys.executable, elf_py, "build", str(executable), "--oelf",
+         str(Path(dest) / "app_sandbox_exec"), "--eboot", str(work / "eboot.bin"),
+         "--nids", str(work / "db")])
+    os.chmod(Path(dest) / "app_sandbox_exec", 0o755)
 
 
 def build_dynlib(orbsdk, out, dest, objdir):
@@ -960,7 +1000,7 @@ def main():
                  "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "sandbox_path",
                  "fs_sandbox_type", "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "ipmi_step46", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
-                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "regmgr", "start_stubs", "dipsw", "metadbg", "av_devices", "npdrm", "icc", "devact", "devctl", "nmount", "mempool", "fpu", "cpusets", "vnet"):
+                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "regmgr", "start_stubs", "dipsw", "metadbg", "av_devices", "npdrm", "icc", "devact", "hid", "devctl", "nmount", "app_sandbox", "mempool", "fpu", "cpusets", "vnet"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
@@ -1010,7 +1050,7 @@ def main():
     os.replace(exe, os.path.join(dest, "authinfo_native"))
     for name in ("dmem_native", "dmem_driver", "ipmi_native", "jail_priv_native",
                  "freebsd_cleanup", "freebsd_signal", "freebsd_state_driver", "process_signal_native", "fpu_native",
-                 "console_native", "metadbg_native", "av_devices_native", "npdrm_native", "icc_native", "devact_native", "devctl_native", "cpusets_native", "budget_native", "vnet_native"):
+                 "console_native", "metadbg_native", "av_devices_native", "npdrm_native", "icc_native", "devact_native", "hid_native", "devctl_native", "cpusets_native", "budget_native", "vnet_native"):
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                                          os.path.join(IMAGES, name + ".c")], objdir)
         os.replace(exe, os.path.join(dest, name))
@@ -1035,9 +1075,11 @@ def main():
     shutil.copy2(os.path.join(HERE, "parallel.sh"), os.path.join(dest, "parallel.sh"))
     shutil.copy2(os.path.join(HERE, "devctl_guest.sh"), os.path.join(dest, "devctl_guest.sh"))
     shutil.copy2(os.path.join(HERE, "metadbg_guest.sh"), os.path.join(dest, "metadbg_guest.sh"))
+    shutil.copy2(os.path.join(HERE, "hid_guest.sh"), os.path.join(dest, "hid_guest.sh"))
     shutil.copy2(os.path.join(HERE, "av_devices_guest.sh"), os.path.join(dest, "av_devices_guest.sh"))
     shutil.copy2(os.path.join(HERE, "vnet_guest.sh"), os.path.join(dest, "vnet_guest.sh"))
     shutil.copy2(os.path.join(HERE, "nmount_guest.sh"), os.path.join(dest, "nmount_guest.sh"))
+    shutil.copy2(os.path.join(HERE, "app_sandbox_guest.sh"), os.path.join(dest, "app_sandbox_guest.sh"))
     shutil.copy2(os.path.join(HERE, "nmount_views.csv"), os.path.join(dest, "nmount_views.csv"))
     shutil.copy2(os.path.join(HERE, "jail_tree_guest.sh"), os.path.join(dest, "jail_tree_guest.sh"))
 
@@ -1048,6 +1090,7 @@ def main():
     os.chmod(os.path.join(dest, "badentry"), 0o755)
 
     manifest["dynlib"] = build_dynlib(a.orbsdk, a.out, dest, objdir)
+    build_sandbox_dynamic(a.orbsdk, dest, objdir)
     build_hostile(dest)
     manifest["self"] = build_self_fixtures(dest)
 

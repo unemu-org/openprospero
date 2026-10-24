@@ -1181,6 +1181,13 @@ def guest_checks(r, manifest):
         r.check("Orbis sandbox path raw ABI and pointer validation",
                 rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
+    if r.group("app_sandbox"):
+        o = r.sh("sh /root/orbis/app_sandbox_guest.sh; echo app-sandbox-rc=$?", timeout=120, kernel=True)
+        r.image("tests/orbis/images/app_sandbox.c", o)
+        r.check("Orbis application sandbox preparation and native confinement",
+                rc_of(o).get("app-sandbox-rc") == 0 and "FAIL " not in o and
+                line_in(o, "sandbox: source preparation, native chroot and synthetic exec PASS"), o)
+
     if r.group("net_init"):
         o = r.sh(f"{J} ./net_init; echo net-init-rc=$?")
         r.image("tests/orbis/images/net_init.c", o)
@@ -1258,6 +1265,17 @@ def guest_checks(r, manifest):
         r.check("Orbis NPDRM empty query and native isolation",
                 dmem_ok(o, "npdrm.c", "npdrm-rc") and line_in(o, "600:0:0")
                 and all(rc_of(o).get(k) == 0 for k in ("npdrm-host-rc", "npdrm-native-rc")), o)
+
+    if r.group("hid"):
+        o = r.sh(f"timeout -k 2 30 {J} sh ./hid_guest.sh; echo hid-rc=$?;"
+                 " ./hid_native; echo hid-host-rc=$?;"
+                 f" {J} ./hid_native; echo hid-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/hid", 40)
+        r.image("tests/orbis/images/hid.c", o)
+        r.image("tests/orbis/images/hid_native.c", o)
+        r.check("Orbis HID focus and headless input isolation",
+                dmem_ok(o, "hid.c", "hid-rc") and line_in(o, "600:0:0")
+                and all(rc_of(o).get(k) == 0 for k in ("hid-host-rc", "hid-native-rc")), o)
 
     if r.group("devact"):
         o = r.sh(f"timeout -k 2 10 {J} ./devact; echo devact-rc=$?;"

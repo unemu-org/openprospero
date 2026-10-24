@@ -305,6 +305,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* orbis_chroot */
+	case 61: {
+		struct orbis_chroot_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* char * */
+		*n_args = 1;
+		break;
+	}
 	/* orbis_vfork */
 	case 66: {
 		*n_args = 0;
@@ -1682,6 +1689,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 0;
 		break;
 	}
+	/* orbis_sandbox_path */
+	case 600: {
+		struct orbis_sandbox_path_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		*n_args = 1;
+		break;
+	}
 	/* orbis_mdbg_service */
 	case 601: {
 		struct orbis_mdbg_service_args *p = params;
@@ -1694,7 +1708,7 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 	/* orbis_randomized_path */
 	case 602: {
 		struct orbis_randomized_path_args *p = params;
-		iarg[a++] = p->selector; /* int */
+		uarg[a++] = (intptr_t)p->word; /* const char * */
 		uarg[a++] = (intptr_t)p->buf; /* char * */
 		uarg[a++] = (intptr_t)p->len; /* size_t * */
 		*n_args = 3;
@@ -2288,6 +2302,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		switch (ndx) {
 		case 0:
 			p = "mode_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_chroot */
+	case 61:
+		switch (ndx) {
+		case 0:
+			p = "userland char *";
 			break;
 		default:
 			break;
@@ -4611,6 +4635,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	/* dynlib_process_needed_and_relocate */
 	case 599:
 		break;
+	/* orbis_sandbox_path */
+	case 600:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_mdbg_service */
 	case 601:
 		switch (ndx) {
@@ -4631,7 +4665,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	case 602:
 		switch (ndx) {
 		case 0:
-			p = "int";
+			p = "userland const char *";
 			break;
 		case 1:
 			p = "userland char *";
@@ -5032,6 +5066,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	case 60:
 		if (ndx == 0 || ndx == 1)
 			p = "mode_t";
+		break;
+	/* orbis_chroot */
+	case 61:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
 		break;
 	/* orbis_vfork */
 	case 66:
@@ -5826,6 +5865,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* dynlib_process_needed_and_relocate */
 	case 599:
+	/* orbis_sandbox_path */
+	case 600:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_mdbg_service */
 	case 601:
 		if (ndx == 0 || ndx == 1)

@@ -95,3 +95,7 @@ This replaces the M1 D2 rule "`rfork(RFMEM)` is a named error".
   - **Measured on a retail PS4 11.00.** 609 returns the caller's budget id in `rax`, and the budget tables (570) are per budget, not per image.
   - **What changes.** Point 2 said `exec` recomputes budget membership from the policy. That stays the default only for a process that has never been assigned a budget. Membership set explicitly through 571 is identity, not address-space state: it is kept across `exec` like appinfo's owner, and it is copied on fork like the rest of identity.
   - **What does not change.** A child's other pre-`exec` writes stay local to it. The rest of the identity recomputation at `exec` is unchanged.
+
+## Amendment 2026-10-24 (owner decision, op-mol.56)
+
+The firmware launch identity, meaning the sandbox word set through syscall 602 by a system child before chroot and exec, is the one identity field that is not recomputed at Sony exec. Both fork types copy it independently, Sony exec keeps it, and native exec or exit discards it. The image's authinfo and profile are still recomputed at exec, and the syscall-600 preparation is cleared. Details: chapter 07, amendment 2026-10-24 (firmware application launch).

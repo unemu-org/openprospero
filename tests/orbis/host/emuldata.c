@@ -37,7 +37,8 @@ fresh(struct sce_proc *sp)
 	return (sp->refs == 1 && sa->refs == 1 && TAILQ_EMPTY(&sa->objs) &&
 	    TAILQ_EMPTY(&sa->mmap_attrs) && sa->next_handle == 1 &&
 	    !sa->startup_done && TAILQ_EMPTY(&sp->namedobjs.objects) &&
-	    !sp->title && !sp->ptype && !sp->appinfo[0]);
+	    !sp->title && !sp->ptype && !sp->appinfo[0] &&
+	    !sp->sandbox_word[0] && !sp->sandbox_path[0]);
 }
 
 /* Give the running image state that a later exec must drop exactly once. */
@@ -50,6 +51,8 @@ populate(void)
 	struct sce_mmap_attr *a;
 	struct sce_obj *obj;
 
+	strcpy(sp->sandbox_word, "yqDfRmVrtg");
+	strcpy(sp->sandbox_path, "/source");
 	sp->title = true;
 	sp->ptype = 3;
 	sp->appinfo[0] = 0x5a;
@@ -72,11 +75,14 @@ exec_sony(int onexec_old)
 {
 	struct sce_proc *sp;
 	struct sce_budget *budget = sce_budget_exec_hold(&proc);
+	char word[SCE_SANDBOX_WORD_LEN + 1];
+	sce_sandbox_exec_word(&proc, word);
 
 	if (proc.p_sysent == SONY && onexec_old)
 		sce_proc_free(&proc);		/* orbis_onexec_old */
 	sp = sce_proc_exec(&proc);
 	assert(proc.p_emuldata == sp && fresh(sp));
+	memcpy(sp->sandbox_word, word, sizeof(word));
 	sp->budget = budget;
 	sp->budget_set = budget != NULL;
 	proc.p_sysent = SONY;
@@ -151,6 +157,9 @@ sony_to_sony(int onexec_old)
 	/* The old image's state is detached exactly once: only the reader's
 	 * reference keeps it, with its aspace, alive. */
 	assert(sp != old && sp->aspace != old_sa && old->refs == 1);
+	assert(!strcmp(sp->sandbox_word, "yqDfRmVrtg"));
+	sp->sandbox_word[0] = 'Z';
+	assert(old->sandbox_word[0] == 'y');
 	assert(!strcmp(TAILQ_FIRST(&old_sa->mmap_attrs)->name, "old heap"));
 	assert(allocations(1) == 1);		/* old table, reader-pinned */
 	sce_proc_release(reader);
@@ -159,6 +168,14 @@ sony_to_sony(int onexec_old)
 	sce_proc_free(&proc);
 	assert(!proc.p_emuldata && !allocations(0) && !allocations(1) &&
 	    !allocations(2));
+	/* Native exec discards the Sony word. A later Sony activation must not
+	 * resurrect it from stale/foreign p_emuldata on the native sysvec. */
+	proc.p_sysent = NATIVE;
+	proc.p_emuldata = (void *)(uintptr_t)0xdeadbeef0;
+	sp = exec_sony(1);
+	assert(sp->sandbox_word[0] == 0);
+	sce_proc_free(&proc);
+	assert(!allocations(2));
 }
 
 /* The production capture runs before the old sysvec frees state. Both
