@@ -193,6 +193,15 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
   - **S24 r51/r52:** about 8,500 thermal-alert errors disappear.
   - Research: `docs/research/t2-icc.md`.
 
+- **2026-10-24, development-expiry query (op-mol.50).** ShellCore checks `sceSblDevActIsExpired2(path)` before it mounts an application, and launching ShellUI needs that check to pass.
+  - **Device:** `/dev/devact` is a 0600 Sony-only node that implements only query `0x40105303`, 16 bytes OUT.
+  - **What ShellCore tests (READ):** transport success, a nonzero word at +0 and status 0 at +12.
+  - **What retail returns (MEASURED, read-only run):** a nonzero +0 and status 0.
+  - **Our reply:** +0 = 1 (ASSUMED), the rest zero. The retail +0 has no known meaning and might be console-specific, so it is not replayed.
+  - **Not implemented:** activation, licence and time logic. Other commands fail with bounded diagnostics.
+  - **S24 r53:** the check passes, and the launch stops at `sceSblACMgrGetFsSandboxType`.
+  - Research: `docs/research/t2-devact.md`.
+
 ## Sources
 
 - `.research/kernel-interfaces-survey.md`, orbatlas ATL-88.

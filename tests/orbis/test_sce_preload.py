@@ -25,7 +25,7 @@ class Preload(unittest.TestCase):
 #define MOD_QUIESCE 2
 #define MOD_UNLOAD 3
 typedef void *module_t;
-static int events, fail_av, fail_scanin, fail_npdrm, fail_icc;
+static int events, fail_av, fail_scanin, fail_npdrm, fail_icc, fail_devact;
 #define LINKER_FILE_MODULES 2
 static struct { int flags; } file;
 #define module_file(mod) ((void)(mod), &file)
@@ -48,6 +48,8 @@ static bool sce_inuse(void) { return false; }
 #define sce_npdrm_unload() (++events)
 #define sce_icc_load() (++events, fail_icc ? EEXIST : 0)
 #define sce_icc_unload() (++events)
+#define sce_devact_load() (++events, fail_devact ? EEXIST : 0)
+#define sce_devact_unload() (++events)
 #define sce_event_unload() (++events, 0)
 @HANDLER@
 int main(void) {
@@ -55,9 +57,9 @@ int main(void) {
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 1;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 0) return 2;
  file.flags = LINKER_FILE_MODULES;
- if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 9) return 3;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 10) return 3;
  events = 0;
- if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 10) return 4;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 11) return 4;
  /* A failed AV load unwinds metadbg, dipsw, dmem, exec and fork hooks. */
  events = 0; fail_av = 1;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 11) return 7;
@@ -73,6 +75,10 @@ int main(void) {
  events=0; fail_npdrm=0; fail_icc=1;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 17) return 13;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 17) return 14;
+ /* DevAct failure must unwind ICC and every earlier device. */
+ events=0; fail_icc=0; fail_devact=1;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 19) return 15;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 19) return 16;
  /* preload_finish clears this flag before userspace can kldload/reload. */
  file.flags = 0; events = 0;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 5;

@@ -588,3 +588,34 @@ size = 0
 payload = "none"
 fact = "read:libkernel_sys.sprx@11.00#0x20af4"
 # ENOTTY: hardware control
+
+[[device]]
+name = "devact"
+paths = ["/dev/devact"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis DevAct not expired query and native isolation"
+open_mode = "READ ShellCore O_RDWR (2); any access mode accepted"
+isolation = "Orbis sysvec at open and driver operations; 0600 root:wheel; descriptor references prevent unload across native exec"
+unknown_ioctl = "Logged ENOTTY; generic FreeBSD metadata and file-flag ioctls precede the driver"
+# READ: ShellCore statically links IsExpired2 at +0xb28870; no exported
+# function of that name found in the supplied 11.00 modules. Path never
+# reaches the ioctl. Transport 0, status +12 zero and +0 nonzero return 0
+# before inspecting ELF/SELF bytes. Full u32 zero comparisons, no bit mask
+# or sign test. MEASURED supervisor retail 11.00: consumed +0/+12 words
+# retained exactly; unused +4/+8 zeroed. The first pair is copied as a u64
+# by another wrapper; no generic flag or time/identity meaning established.
+# This remains global, including arbitrary paths, not a path allowlist.
+# No license, activation, remaining-time or unknown-field meaning asserted.
+# Unknown words +4/+8 zero; their getters and all controls remain refused.
+# Native generic ioctl behavior as for npdrm above. Logs retain 16 full
+# request identities plus one saturation warning; shared rate limiter.
+
+[[device.ioctl]]
+name = "not_expired"
+command = 0x40105303
+direction = "out"
+size = 16
+payload = "uint32_t[4]"
+fact = "read:SceShellCore.elf@11.00#0xb288b8"
+# READ predicate: nonzero +0, status 0 at +12; +0 = 1 is ASSUMED (retail word not replayed), status MEASURED.

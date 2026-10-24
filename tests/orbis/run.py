@@ -1259,6 +1259,17 @@ def guest_checks(r, manifest):
                 dmem_ok(o, "npdrm.c", "npdrm-rc") and line_in(o, "600:0:0")
                 and all(rc_of(o).get(k) == 0 for k in ("npdrm-host-rc", "npdrm-native-rc")), o)
 
+    if r.group("devact"):
+        o = r.sh(f"timeout -k 2 10 {J} ./devact; echo devact-rc=$?;"
+                 " ./devact_native; echo devact-host-rc=$?;"
+                 f" {J} ./devact_native; echo devact-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/devact", 20)
+        r.image("tests/orbis/images/devact.c", o)
+        r.image("tests/orbis/images/devact_native.c", o)
+        r.check("Orbis DevAct not expired query and native isolation",
+                dmem_ok(o, "devact.c", "devact-rc") and line_in(o, "600:0:0")
+                and all(rc_of(o).get(k) == 0 for k in ("devact-host-rc", "devact-native-rc")), o)
+
     if r.group("icc"):
         # Assert refusal results in the guest. The shared diagnostic rate limiter
         # and dmesg ring can be exhausted by earlier groups; bounded logging is

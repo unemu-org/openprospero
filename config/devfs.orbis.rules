@@ -52,3 +52,5 @@ add path icc_power unhide
 add path icc_configuration unhide
 add path icc_device_power unhide
 add path icc_indicator unhide
+# Development-expiry predicate only; activation and other commands refused.
+add path devact unhide
