@@ -956,7 +956,7 @@ def main():
         os.replace(exe, os.path.join(dest, os.path.basename(exe)))
 
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
-                 "parallel_orbis", "privileged", "clocks", "boundaries", "start_syscalls", "thr_prio",
+                 "parallel_orbis", "process_suspend", "privileged", "clocks", "boundaries", "start_syscalls", "thr_prio",
                  "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "sandbox_path",
                  "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
@@ -1008,7 +1008,7 @@ def main():
                         os.path.join(IMAGES, "authinfo_native.c")], objdir)
     os.replace(exe, os.path.join(dest, "authinfo_native"))
     for name in ("dmem_native", "dmem_driver", "ipmi_native", "jail_priv_native",
-                 "freebsd_cleanup", "freebsd_signal", "freebsd_state_driver", "fpu_native",
+                 "freebsd_cleanup", "freebsd_signal", "freebsd_state_driver", "process_signal_native", "fpu_native",
                  "console_native", "metadbg_native", "av_devices_native", "npdrm_native", "cpusets_native", "budget_native", "vnet_native"):
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                                          os.path.join(IMAGES, name + ".c")], objdir)

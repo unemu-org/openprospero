@@ -1512,7 +1512,20 @@
 		    int type
 		);
 	}
-559-567	AUE_NULL	UNIMPL	nosys
+559-560	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.-rXkJO1hOk0
+561	AUE_NULL	STD {
+		int orbis_suspend_process(
+		    int pid
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.6wXisPohifE
+562	AUE_NULL	STD {
+		int orbis_resume_process(
+		    int pid
+		);
+	}
+563-567	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.BVafm-M0GNw
 568	AUE_NULL	STD {
 		int orbis_budget_create(
@@ -1683,7 +1696,14 @@
 		    _Inout_ void *info
 		);
 	}
-613-621	AUE_NULL	UNIMPL	nosys
+613	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.5ifAYsFspMM
+614	AUE_NULL	STD {
+		int orbis_prepare_to_suspend_process(
+		    int pid
+		);
+	}
+615-621	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2010]
 622	AUE_NULL	STD {
 		int orbis_ipmimgr_call(
@@ -1710,7 +1730,13 @@
 		    int id
 		);
 	}
-651-652	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.-ajib2lKj-c
+651	AUE_NULL	STD {
+		int orbis_prepare_to_resume_process(
+		    int pid
+		);
+	}
+652	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2350]
 653	AUE_NULL	STD {
 		int orbis_blockpool_open(

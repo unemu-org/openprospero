@@ -1,0 +1,48 @@
+sce.suspend caller_ptype nr 610 pid 206 rc 2 carry 0
+sce.suspend caller_authinfo rc 0 carry 0 guards 1
+sce.suspend bad_pid nr 614 pid 2147483647 rc 3 carry 1
+sce.suspend bad_pid nr 561 pid 2147483647 rc 3 carry 1
+sce.suspend bad_pid nr 651 pid 2147483647 rc 3 carry 1
+sce.suspend bad_pid nr 562 pid 2147483647 rc 3 carry 1
+sce.suspend preflight kill_self_zero rc 0 carry 0
+sce.suspend register NOTE_EXIT rc 0 carry 0
+sce.suspend baseline heartbeat_before 2 after 32 ticks 30 guard_expired 0
+sce.suspend baseline kevent rc 0 carry 0
+sce.suspend SIGSTOP rc 0 carry 0
+sce.suspend signal_stopped heartbeat_before 33 after 33 ticks 30 guard_expired 0
+sce.suspend signal_stopped kevent rc 0 carry 0
+sce.suspend SIGCONT rc 0 carry 0
+sce.suspend signal_continued heartbeat_before 34 after 64 ticks 30 guard_expired 0
+sce.suspend signal_continued kevent rc 0 carry 0
+sce.suspend resume_running nr 562 pid 232 rc 16 carry 1
+sce.suspend after_resume_running heartbeat_before 66 after 96 ticks 30 guard_expired 0
+sce.suspend after_resume_running kevent rc 0 carry 0
+sce.suspend prepare_resume_running nr 651 pid 232 rc 0 carry 0
+sce.suspend after_prepare_resume_running heartbeat_before 98 after 128 ticks 30 guard_expired 0
+sce.suspend after_prepare_resume_running kevent rc 0 carry 0
+sce.suspend resume_after_prepare_running nr 562 pid 232 rc 16 carry 1
+sce.suspend after_resume_after_prepare_running heartbeat_before 130 after 161 ticks 30 guard_expired 0
+sce.suspend after_resume_after_prepare_running kevent rc 0 carry 0
+sce.suspend prepare_suspend nr 614 pid 232 rc 0 carry 0
+sce.suspend after_prepare_suspend heartbeat_before 164 after 194 ticks 30 guard_expired 0
+sce.suspend after_prepare_suspend kevent rc 0 carry 0
+sce.suspend prepare_suspend_again nr 614 pid 232 rc 0 carry 0
+sce.suspend suspend nr 561 pid 232 rc 0 carry 0
+sce.suspend after_suspend heartbeat_before 196 after 196 ticks 30 guard_expired 0
+sce.suspend after_suspend kevent rc 0 carry 0
+sce.suspend suspend_again nr 561 pid 232 rc 16 carry 1
+sce.suspend after_suspend_again heartbeat_before 196 after 196 ticks 30 guard_expired 0
+sce.suspend after_suspend_again kevent rc 0 carry 0
+sce.suspend prepare_resume nr 651 pid 232 rc 0 carry 0
+sce.suspend after_prepare_resume heartbeat_before 196 after 196 ticks 30 guard_expired 0
+sce.suspend after_prepare_resume kevent rc 0 carry 0
+sce.suspend prepare_resume_again nr 651 pid 232 rc 0 carry 0
+sce.suspend resume nr 562 pid 232 rc 0 carry 0
+sce.suspend after_resume heartbeat_before 197 after 227 ticks 30 guard_expired 0
+sce.suspend after_resume kevent rc 0 carry 0
+sce.suspend resume_again nr 562 pid 232 rc 16 carry 1
+sce.suspend after_resume_again heartbeat_before 229 after 258 ticks 30 guard_expired 0
+sce.suspend after_resume_again kevent rc 0 carry 0
+sce.suspend reap pid 231 rc 231 carry 0 status 0
+sce.suspend cleanup target_reaped 1 sequence_complete 1
+sce.suspend munmap rc 0 carry 0

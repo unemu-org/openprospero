@@ -1525,6 +1525,20 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
+	/* orbis_suspend_process */
+	case 561: {
+		struct orbis_suspend_process_args *p = params;
+		iarg[a++] = p->pid; /* int */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_resume_process */
+	case 562: {
+		struct orbis_resume_process_args *p = params;
+		iarg[a++] = p->pid; /* int */
+		*n_args = 1;
+		break;
+	}
 	/* orbis_budget_create */
 	case 568: {
 		struct orbis_budget_create_args *p = params;
@@ -1712,6 +1726,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* orbis_prepare_to_suspend_process */
+	case 614: {
+		struct orbis_prepare_to_suspend_process_args *p = params;
+		iarg[a++] = p->pid; /* int */
+		*n_args = 1;
+		break;
+	}
 	/* orbis_ipmimgr_call */
 	case 622: {
 		struct orbis_ipmimgr_call_args *p = params;
@@ -1737,6 +1758,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 	case 650: {
 		struct orbis_budget_get_ptype_of_budget_args *p = params;
 		iarg[a++] = p->id; /* int */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_prepare_to_resume_process */
+	case 651: {
+		struct orbis_prepare_to_resume_process_args *p = params;
+		iarg[a++] = p->pid; /* int */
 		*n_args = 1;
 		break;
 	}
@@ -4310,6 +4338,26 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_suspend_process */
+	case 561:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_resume_process */
+	case 562:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_budget_create */
 	case 568:
 		switch (ndx) {
@@ -4603,6 +4651,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_prepare_to_suspend_process */
+	case 614:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_ipmimgr_call */
 	case 622:
 		switch (ndx) {
@@ -4646,6 +4704,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_budget_get_ptype_of_budget */
 	case 650:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_prepare_to_resume_process */
+	case 651:
 		switch (ndx) {
 		case 0:
 			p = "int";
@@ -5600,6 +5668,16 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_suspend_process */
+	case 561:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_resume_process */
+	case 562:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_budget_create */
 	case 568:
 		if (ndx == 0 || ndx == 1)
@@ -5708,6 +5786,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_prepare_to_suspend_process */
+	case 614:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_ipmimgr_call */
 	case 622:
 		if (ndx == 0 || ndx == 1)
@@ -5720,6 +5803,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_budget_get_ptype_of_budget */
 	case 650:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_prepare_to_resume_process */
+	case 651:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

@@ -199,6 +199,8 @@
 #define	ORBIS_SYS_orbis_osem_cancel	556
 #define	ORBIS_SYS_orbis_namedobj_create	557
 #define	ORBIS_SYS_orbis_namedobj_delete	558
+#define	ORBIS_SYS_orbis_suspend_process	561
+#define	ORBIS_SYS_orbis_resume_process	562
 #define	ORBIS_SYS_orbis_budget_create	568
 #define	ORBIS_SYS_orbis_budget_delete	569
 #define	ORBIS_SYS_orbis_budget_get	570
@@ -223,9 +225,11 @@
 #define	ORBIS_SYS_orbis_budget_getid	609
 #define	ORBIS_SYS_orbis_budget_get_ptype	610
 #define	ORBIS_SYS_orbis_get_proc_type_info	612
+#define	ORBIS_SYS_orbis_prepare_to_suspend_process	614
 #define	ORBIS_SYS_orbis_ipmimgr_call	622
 #define	ORBIS_SYS_dynlib_get_obj_member	649
 #define	ORBIS_SYS_orbis_budget_get_ptype_of_budget	650
+#define	ORBIS_SYS_orbis_prepare_to_resume_process	651
 #define	ORBIS_SYS_orbis_blockpool_open	653
 #define	ORBIS_SYS_orbis_blockpool_map	654
 #define	ORBIS_SYS_orbis_blockpool_unmap	655

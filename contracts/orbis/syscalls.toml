@@ -2258,14 +2258,28 @@ nr = 561
 name = "suspend_process"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.-rXkJO1hOk0"   # no stub; export -rXkJO1hOk0 reaches only syscall 561 (also NvRYDns8Ydc)
 class = "sony"
-status = "missing"
+status = "partial"
+# MEASURED retail 11.00: owned-child sequence; full-caps GoldHEN ptype 2.
+# ESRCH bad positive pid; EBUSY duplicate suspend/running resume; prepares 0.
+# ASSUMED system-only gate and unmeasured signal overlap/race policy.
+overrides_freebsd = true
+override_reason = "PS4 process lifecycle occupies the native cpuset domain number"
+proto = "int orbis_suspend_process(int pid);"
+test = "tests/orbis/images/process_suspend.c#561 freezes both target threads and duplicate suspend returns EBUSY"
 
 [[syscall]]
 nr = 562
 name = "resume_process"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.6wXisPohifE"   # no stub; export 6wXisPohifE reaches only syscall 562 (also iZ5it+3LGQM)
 class = "sony"
-status = "missing"
+status = "partial"
+# MEASURED retail 11.00: owned-child sequence; full-caps GoldHEN ptype 2.
+# ESRCH bad positive pid; EBUSY duplicate suspend/running resume; prepares 0.
+# ASSUMED system-only gate and unmeasured signal overlap/race policy.
+overrides_freebsd = true
+override_reason = "PS4 process lifecycle occupies the native cpuset domain number"
+proto = "int orbis_resume_process(int pid);"
+test = "tests/orbis/images/process_suspend.c#562 continues both target threads and running resume returns EBUSY"
 
 [[syscall]]
 nr = 563
@@ -2666,7 +2680,12 @@ nr = 614
 name = "prepare_to_suspend_process"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.5ifAYsFspMM"   # no stub; export 5ifAYsFspMM reaches only syscall 614
 class = "sony"
-status = "missing"
+status = "partial"
+# MEASURED retail 11.00: owned-child sequence; full-caps GoldHEN ptype 2.
+# ESRCH bad positive pid; EBUSY duplicate suspend/running resume; prepares 0.
+# ASSUMED system-only gate and unmeasured signal overlap/race policy.
+proto = "int orbis_prepare_to_suspend_process(int pid);"
+test = "tests/orbis/images/process_suspend.c#614 preparation is repeatable and leaves the target running"
 
 [[syscall]]
 nr = 615
@@ -2922,7 +2941,12 @@ nr = 651
 name = "prepare_to_resume_process"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.-ajib2lKj-c"   # no stub; export -ajib2lKj-c reaches only syscall 651
 class = "sony"
-status = "missing"
+status = "partial"
+# MEASURED retail 11.00: owned-child sequence; full-caps GoldHEN ptype 2.
+# ESRCH bad positive pid; EBUSY duplicate suspend/running resume; prepares 0.
+# ASSUMED system-only gate and unmeasured signal overlap/race policy.
+proto = "int orbis_prepare_to_resume_process(int pid);"
+test = "tests/orbis/images/process_suspend.c#651 preparation is repeatable in running and suspended states"
 
 [[syscall]]
 nr = 652

@@ -198,6 +198,14 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
 
   Research: `docs/research/t2-bootmode.md`.
 
+- **2026-10-24, process suspend and resume (op-mol.47).** These calls let SysCore suspend an application, for example during the reboot ShellCore requests.
+  - **Behaviour measured on a retail 11.00 console** (an owned child): 614 and 651 (prepare) validate the target and leave it running. 561 stops all of its threads and 562 continues them. A duplicate suspend, or a resume of a running target, fails with EBUSY. A missing target gives ESRCH.
+  - **Implementation:** native all-thread signal stops, without a FreeBSD change. Real process exit events are preserved.
+  - **Stop ownership:** each process tracks who owns a stop, under its native process lock, with a generation that survives exec. Native continue, kill and ptrace attach revoke ownership. Cleanup releases only a stop it still owns.
+  - **ASSUMED:** authorization (listed system processes, ptype 2) and the overlap policy with native stops. Retail only showed a full-caps caller succeed.
+
+  Research: `docs/research/t2-process-suspend.md`.
+
 ## Sources
 
 - orbatlas ATL-88, `.research/kernel-interfaces-survey.md`.

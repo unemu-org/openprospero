@@ -628,8 +628,8 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = AS(orbis_namedobj_delete_args), .sy_call = (sy_call_t *)sys_orbis_namedobj_delete, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 558 = orbis_namedobj_delete */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 559 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 560 = nosys */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 561 = nosys */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 562 = nosys */
+	{ .sy_narg = AS(orbis_suspend_process_args), .sy_call = (sy_call_t *)sys_orbis_suspend_process, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 561 = orbis_suspend_process */
+	{ .sy_narg = AS(orbis_resume_process_args), .sy_call = (sy_call_t *)sys_orbis_resume_process, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 562 = orbis_resume_process */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 563 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 564 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 565 = nosys */
@@ -681,7 +681,7 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 611 = nosys */
 	{ .sy_narg = AS(orbis_get_proc_type_info_args), .sy_call = (sy_call_t *)sys_orbis_get_proc_type_info, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 612 = orbis_get_proc_type_info */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 613 = nosys */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 614 = nosys */
+	{ .sy_narg = AS(orbis_prepare_to_suspend_process_args), .sy_call = (sy_call_t *)sys_orbis_prepare_to_suspend_process, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 614 = orbis_prepare_to_suspend_process */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 615 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 616 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 617 = nosys */
@@ -718,7 +718,7 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 648 = nosys */
 	{ .sy_narg = AS(dynlib_get_obj_member_args), .sy_call = (sy_call_t *)sys_dynlib_get_obj_member, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 649 = dynlib_get_obj_member */
 	{ .sy_narg = AS(orbis_budget_get_ptype_of_budget_args), .sy_call = (sy_call_t *)sys_orbis_budget_get_ptype_of_budget, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 650 = orbis_budget_get_ptype_of_budget */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 651 = nosys */
+	{ .sy_narg = AS(orbis_prepare_to_resume_process_args), .sy_call = (sy_call_t *)sys_orbis_prepare_to_resume_process, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 651 = orbis_prepare_to_resume_process */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 652 = nosys */
 	{ .sy_narg = AS(orbis_blockpool_open_args), .sy_call = (sy_call_t *)sys_orbis_blockpool_open, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 653 = orbis_blockpool_open */
 	{ .sy_narg = AS(orbis_blockpool_map_args), .sy_call = (sy_call_t *)sys_orbis_blockpool_map, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 654 = orbis_blockpool_map */

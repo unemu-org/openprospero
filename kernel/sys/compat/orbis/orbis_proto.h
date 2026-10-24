@@ -236,6 +236,12 @@ struct orbis_namedobj_delete_args {
 	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
 	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
 };
+struct orbis_suspend_process_args {
+	char pid_l_[PADL_(int)]; int pid; char pid_r_[PADR_(int)];
+};
+struct orbis_resume_process_args {
+	char pid_l_[PADL_(int)]; int pid; char pid_r_[PADR_(int)];
+};
 struct orbis_budget_create_args {
 	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
 	char ptype_l_[PADL_(int)]; int ptype; char ptype_r_[PADR_(int)];
@@ -335,6 +341,9 @@ struct orbis_budget_get_ptype_args {
 struct orbis_get_proc_type_info_args {
 	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
 };
+struct orbis_prepare_to_suspend_process_args {
+	char pid_l_[PADL_(int)]; int pid; char pid_r_[PADR_(int)];
+};
 struct orbis_ipmimgr_call_args {
 	char op_l_[PADL_(uint32_t)]; uint32_t op; char op_r_[PADR_(uint32_t)];
 	char kid_l_[PADL_(uint32_t)]; uint32_t kid; char kid_r_[PADR_(uint32_t)];
@@ -350,6 +359,9 @@ struct dynlib_get_obj_member_args {
 };
 struct orbis_budget_get_ptype_of_budget_args {
 	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
+};
+struct orbis_prepare_to_resume_process_args {
+	char pid_l_[PADL_(int)]; int pid; char pid_r_[PADR_(int)];
 };
 struct orbis_blockpool_open_args {
 	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
@@ -414,6 +426,8 @@ int	sys_orbis_osem_post(struct thread *, struct orbis_osem_post_args *);
 int	sys_orbis_osem_cancel(struct thread *, struct orbis_osem_cancel_args *);
 int	sys_orbis_namedobj_create(struct thread *, struct orbis_namedobj_create_args *);
 int	sys_orbis_namedobj_delete(struct thread *, struct orbis_namedobj_delete_args *);
+int	sys_orbis_suspend_process(struct thread *, struct orbis_suspend_process_args *);
+int	sys_orbis_resume_process(struct thread *, struct orbis_resume_process_args *);
 int	sys_orbis_budget_create(struct thread *, struct orbis_budget_create_args *);
 int	sys_orbis_budget_delete(struct thread *, struct orbis_budget_delete_args *);
 int	sys_orbis_budget_get(struct thread *, struct orbis_budget_get_args *);
@@ -438,9 +452,11 @@ int	sys_dynlib_get_info_ex(struct thread *, struct dynlib_get_info_ex_args *);
 int	sys_orbis_budget_getid(struct thread *, struct orbis_budget_getid_args *);
 int	sys_orbis_budget_get_ptype(struct thread *, struct orbis_budget_get_ptype_args *);
 int	sys_orbis_get_proc_type_info(struct thread *, struct orbis_get_proc_type_info_args *);
+int	sys_orbis_prepare_to_suspend_process(struct thread *, struct orbis_prepare_to_suspend_process_args *);
 int	sys_orbis_ipmimgr_call(struct thread *, struct orbis_ipmimgr_call_args *);
 int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args *);
 int	sys_orbis_budget_get_ptype_of_budget(struct thread *, struct orbis_budget_get_ptype_of_budget_args *);
+int	sys_orbis_prepare_to_resume_process(struct thread *, struct orbis_prepare_to_resume_process_args *);
 int	sys_orbis_blockpool_open(struct thread *, struct orbis_blockpool_open_args *);
 int	sys_orbis_blockpool_map(struct thread *, struct orbis_blockpool_map_args *);
 int	sys_orbis_blockpool_unmap(struct thread *, struct orbis_blockpool_unmap_args *);
@@ -542,6 +558,8 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_osem_cancel	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_namedobj_create	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_namedobj_delete	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_suspend_process	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_resume_process	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_create	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_delete	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get	AUE_NULL
@@ -566,9 +584,11 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_budget_getid	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get_ptype	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_get_proc_type_info	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_prepare_to_suspend_process	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_ipmimgr_call	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_obj_member	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get_ptype_of_budget	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_prepare_to_resume_process	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_blockpool_open	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_blockpool_map	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_blockpool_unmap	AUE_NULL

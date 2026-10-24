@@ -50,6 +50,7 @@ import klog  # noqa: E402
 import evf_guest
 import sema_guest
 import budget_guest
+import process_suspend_guest
 import fork_guest
 import ipmi_guest  # noqa: E402
 import title_guest  # noqa: E402
@@ -1135,6 +1136,8 @@ def guest_checks(r, manifest):
             r.image("tests/orbis/images/" + image + ".c", o)
             r.check(f"{image}: all raw ABI checks and exit status", freebsd_class_ok(o, image), o)
 
+    if r.group("process_suspend"):
+        process_suspend_guest.check_process_suspend(r, rc_of, J)
     if r.group("cpusets"):
         o = r.sh(f"cd /root/orbis; {J} timeout -f -k 2 30"
                  " ./cpusets_native ./cpusets; echo cpusets-rc=$?", timeout=40)

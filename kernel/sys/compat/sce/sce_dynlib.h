@@ -315,6 +315,10 @@ struct sce_proc {
 	u_int		budget_logged; /* atomic one-shot diagnostics */
 	uint32_t	proc_type_flags; /* 612 flag word, policy; sp->lock */
 	bool		title;		/* default (title) profile; sp->lock */
+	/* Process lifecycle, PROC_LOCK (not the aspace/identity sx).
+	 * Fresh on fork/exec; no retained controller or native thread pointer. */
+	bool		suspended;	/* owns a native signal stop */
+	bool		suspend_busy;	/* synchronous stop in progress */
 	struct sce_evf_owner *evf; /* event flags, image lifetime */
 	struct sce_sema_owner *sema; /* semaphore handles, image lifetime */
 	struct sce_ipmi_owner *ipmi; /* independent image owner; detach before release */
