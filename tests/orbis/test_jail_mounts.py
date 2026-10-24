@@ -21,6 +21,28 @@ with (base / "events").open("a") as f: f.write(json.dumps([cmd, *args]) + "\n")
 state = base / "mounts"
 mounts = json.loads(state.read_text())
 def save(): state.write_text(json.dumps(mounts))
+def unmount_target(target):
+    assert target == root or target.startswith(root + "/"), "unsafe unmount"
+    with (base / "events").open("a") as f: f.write(json.dumps(["umount", target]) + "\n")
+    if os.environ.get("STUCK_RETRY") and (base / "prior-failure").exists():
+        time.sleep(3)
+    if os.environ.get("STUCK_UMOUNT"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        (base / "umount-pid").write_text(str(os.getpid()))
+        # A late mutation would expose a worker surviving its lifecycle call.
+        time.sleep(3)
+        (base / "late-unmount").touch()
+    if os.environ.get("SLOW_UMOUNT"): time.sleep(.3)
+    assert not any(p.startswith(target + "/") for p in mounts), "parent before child"
+    count = base / "sleeps"
+    n = int(count.read_text()) if count.exists() else 0
+    deadline = int(os.environ.get("DEV_BUSY" if target.endswith("/dev") else "ROOT_BUSY", "0"))
+    if n < deadline:
+        (base / "prior-failure").touch()
+        print("umount: Resource busy", file=sys.stderr)
+        sys.exit(1)
+    del mounts[target]
+    save()
 if cmd == "mount":
     if args == ["-p"]:
         if os.environ.get("FAIL_SNAPSHOT"): sys.exit(1)
@@ -33,25 +55,19 @@ if cmd == "mount":
         assert args[-1] not in mounts
         mounts[args[-1]] = args[1]
         save()
+elif cmd == "sysctl":
+    assert args in (["-q", "kern.sce.mount_lifecycle=0"], ["-q", "kern.sce.mount_lifecycle=1"])
+    if os.environ.get("FAIL_SNAPSHOT"): sys.exit(1)
+    release = args[-1].endswith("=1")
+    for p, kind in mounts.items():
+        expected = "devfs" if p == root + "/dev" else "nullfs"
+        if not release or kind != expected: sys.exit(1)
+    # Model the kernel's structured selection and held mount reference. The
+    # separate C test executes the production implementation with hostile names.
+    for target in sorted(mounts, key=len, reverse=True):
+        unmount_target(target)
 elif cmd == "umount":
-    assert len(args) == 1 and args[0] in (root, root + "/dev"), "unsafe unmount"
-    target = args[0]
-    if os.environ.get("STUCK_UMOUNT"):
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        (base / "umount-pid").write_text(str(os.getpid()))
-        # A late mutation would expose a worker surviving its lifecycle call.
-        time.sleep(3)
-        (base / "late-unmount").touch()
-    if os.environ.get("SLOW_UMOUNT"): time.sleep(.3)
-    if target == root: assert root + "/dev" not in mounts, "root before devfs"
-    count = base / "sleeps"
-    n = int(count.read_text()) if count.exists() else 0
-    deadline = int(os.environ.get("DEV_BUSY" if target.endswith("/dev") else "ROOT_BUSY", "0"))
-    if n < deadline:
-        print("umount: Resource busy", file=sys.stderr)
-        sys.exit(1)
-    del mounts[target]
-    save()
+    unmount_target(args[0])
 elif cmd == "ls":
     assert args == ["-1", root + "/dev"]
 elif cmd == "sleep":
@@ -91,6 +107,8 @@ elif cmd == "jail":
     stage = os.environ.get("FAIL_STAGE")
     if "-c" in args:
         assert mounts == {root: "nullfs", root + "/dev": "devfs"}
+        assert (pathlib.Path(root) / "data").is_dir()
+        assert (pathlib.Path(root) / "user/data").is_dir()
         # Model pinned jail's backward startcommands walk on each failure.
         if stage != "create": (base / "live").touch()
         for name in ("created", "start4", "start6"):
@@ -121,7 +139,7 @@ class MountLifecycle(unittest.TestCase):
         (self.base / "console.sh").write_text('#!/bin/sh\ntest "$1" = release\n')
         binpath = self.base / "bin"
         binpath.mkdir()
-        for name in ("mount", "umount", "sleep", "ls", "timeout", "lockf", "jail", "jls"):
+        for name in ("mount", "umount", "sysctl", "sleep", "ls", "timeout", "lockf", "jail", "jls"):
             command = binpath / name
             command.write_text(DOUBLE.replace("#!/usr/bin/env python3", "#!" + sys.executable))
             command.chmod(0o755)
@@ -142,6 +160,18 @@ class MountLifecycle(unittest.TestCase):
         return subprocess.run(["/bin/sh", str(self.hook), *action.split()], capture_output=True,
                               text=True, env=dict(self.env, **env), timeout=30)
 
+    def test_prepare_provisions_writable_data_in_the_jail_tree_and_preserves_it(self):
+        self.assertFalse(Path(self.root, "data").exists())
+        result = self.invoke("-c sony")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(Path(self.root, "data").is_dir())
+        self.assertTrue(Path(self.root, "user/data").is_dir())
+        marker = Path(self.root, "data/persistent")
+        marker.write_text("data survives jail recreation")
+        self.assertEqual(self.invoke("-r sony").returncode, 0)
+        self.assertEqual(self.invoke("-c sony").returncode, 0)
+        self.assertEqual(marker.read_text(), "data survives jail recreation")
+
     def test_restart_retries_root_after_jail_delisting_until_vnet_releases_vnode(self):
         self.assertEqual(self.invoke("prepare").returncode, 0)
         self.assertEqual(self.mounts(), {self.root: "nullfs", self.root + "/dev": "devfs"})
@@ -157,8 +187,9 @@ class MountLifecycle(unittest.TestCase):
         for target in ("ROOT_BUSY", "DEV_BUSY"):
             with self.subTest(target=target):
                 (self.base / "sleeps").unlink(missing_ok=True)
+                (self.base / "prior-failure").unlink(missing_ok=True)
                 self.set_mounts({self.root: "nullfs", self.root + "/dev": "devfs"})
-                result = self.invoke("release", **{target: "999"})
+                result = self.invoke("release", STUCK_RETRY="1", **{target: "999"})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("sony unmount timed out", result.stderr)
                 self.assertIn("Resource busy", result.stderr)
@@ -186,6 +217,20 @@ class MountLifecycle(unittest.TestCase):
                 self.assertNotEqual(self.invoke("release").returncode, 0)
                 self.assertEqual(self.mounts(), mounts)
         self.assertFalse(any(event[0] == "umount" for event in self.events()))
+
+    def test_nmount_aliases_are_removed_children_first_before_devfs_and_restart(self):
+        mounts = {self.root: "nullfs", self.root + "/dev": "devfs",
+                  self.root + "/user/data": "nullfs",
+                  self.root + "/mnt/sandbox/NPXS20001_000/app0": "nullfs",
+                  self.root + "/user/data/child": "nullfs"}
+        self.set_mounts(mounts)
+        self.assertNotEqual(self.invoke("prepare").returncode, 0)
+        self.assertEqual(self.mounts(), mounts)
+        stopped = self.invoke("release", ROOT_BUSY="2")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(self.mounts(), {})
+        self.assertEqual(self.invoke("prepare").returncode, 0)
+        self.assertEqual(self.mounts(), {self.root: "nullfs", self.root + "/dev": "devfs"})
 
     def test_failed_mount_snapshot_cannot_prove_cleanup(self):
         self.set_mounts({self.root: "nullfs"})

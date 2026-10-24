@@ -15,18 +15,6 @@ finish() {
 }
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
-snapshot() {
-	mount -p > "$work/mounts"
-	# Unexpected fixture submounts must be cleaned up by their owner.
-	awk -v root="$root" '$2 ~ ("^" root "/") && $2 != root "/dev" { bad=1 }
-	    $2 == root && $3 != "nullfs" { bad=1 }
-	    $2 == root "/dev" && $3 != "devfs" { bad=1 }
-	    END { exit bad }' "$work/mounts"
-}
-mounted() {
-	awk -v path="$1" '$2 == path { found=1 } END { exit !found }' "$work/mounts"
-}
-
 # Internal workers run only below the locked, supervising invocation.
 case ${1:-} in
 _prepare|_release) action=$1; shift ;;
@@ -101,33 +89,27 @@ esac
 
 case $action in
 _prepare)
-	snapshot
-	if mounted "$root" || mounted "$root/dev"; then
-		echo 'sony mounts survived previous stop' >&2; exit 1
-	fi
+	sysctl -q kern.sce.mount_lifecycle=0
 	: > "$1"
 	mount -t nullfs -o rw / "$root"
+	# Chapter 07: the supervisor supplies writable data and its user-tree
+	# mountpoint. Firmware dumps do not supply /data; syscalls never mkdir.
+	mkdir -p "$root/data" "$root/user/data"
 	mount -t devfs -o ruleset=100 . "$root/dev"
 	;;
 _release)
-	# prison_deref delists BEFORE vnet_destroy and vrele(pr_root). Drop devfs
-	# credentials first, then retry the root. The parent supplies the elapsed
-	# 90s deadline and TERM/KILL/reap; iteration count is not a clock.
+	# The kernel validates structured records and removes only adapter-owned
+	# aliases and our fixed root/devfs by held mount identity. No text paths.
+	# prison_deref delists before vnet_destroy/vrele; retry ordinary busy mounts
+	# within the parent's elapsed deadline. Preserve the last completed error.
 	trap 'echo "sony unmount timed out" >&2
-	    cat "$work/error" "$work/mounts" >&2 2>/dev/null || :; exit 1' TERM
+	    cat "$work/error" >&2 2>/dev/null || :; exit 1' TERM
 	: > "$work/error"
 	while :; do
-		snapshot
-		if mounted "$root/dev"; then
-			ls -1 "$root/dev" > /dev/null 2>&1 || :
-			umount "$root/dev" > "$work/error" 2>&1 || :
-		fi
-		snapshot
-		if ! mounted "$root/dev" && mounted "$root"; then
-			umount "$root" > "$work/error" 2>&1 || :
-		fi
-		snapshot
-		if ! mounted "$root" && ! mounted "$root/dev"; then break; fi
+		# Populate devfs to release credentials held by stale device entries.
+		ls -1 "$root/dev" > /dev/null 2>&1 || :
+		if sysctl -q kern.sce.mount_lifecycle=1 > "$work/attempt" 2>&1; then break; fi
+		mv -f "$work/attempt" "$work/error"
 		sleep 1
 	done
 	;;

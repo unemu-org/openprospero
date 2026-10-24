@@ -1259,6 +1259,21 @@ def guest_checks(r, manifest):
                 dmem_ok(o, "npdrm.c", "npdrm-rc") and line_in(o, "600:0:0")
                 and all(rc_of(o).get(k) == 0 for k in ("npdrm-host-rc", "npdrm-native-rc")), o)
 
+    if r.group("icc"):
+        # Assert refusal results in the guest. The shared diagnostic rate limiter
+        # and dmesg ring can be exhausted by earlier groups; bounded logging is
+        # exercised directly by test_icc.py with the production handlers/logger.
+        o = r.sh(f"timeout -k 2 40 {J} ./icc; echo icc-rc=$?;"
+                 " ./icc_native; echo icc-host-rc=$?;"
+                 f" {J} ./icc_native; echo icc-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/icc_power /dev/icc_configuration"
+                 " /dev/icc_device_power /dev/icc_indicator", 60)
+        r.image("tests/orbis/images/icc.c", o)
+        r.image("tests/orbis/images/icc_native.c", o)
+        r.check("Orbis ICC idle queries thermal polling and native isolation",
+                dmem_ok(o, "icc.c", "icc-rc") and o.splitlines().count("600:0:0") == 4
+                and all(rc_of(o).get(k) == 0 for k in ("icc-host-rc", "icc-native-rc")), o)
+
     if r.group("scanin"):
         o = r.sh(f"timeout -k 2 20 {J} ./scanin; echo scanin-rc=$?;"
                  " ./av_devices_native; echo scanin-host-rc=$?;"
@@ -1693,6 +1708,18 @@ def guest_checks(r, manifest):
         o = r.sh("umount /jails/sony/tmp/nx; echo noexec-unmount-rc=$?")
         r.check("dynlib hardening: jail noexec fixture unmounted",
                 rc_of(o).get("noexec-unmount-rc") == 0, o)
+
+    if r.group("nmount"):
+        o = r.sh("sh /root/orbis/nmount_guest.sh; echo nmount-rc=$?", timeout=600, kernel=True)
+        r.image("tests/orbis/images/nmount.c", o)
+        r.image("tests/orbis/images/privileged.c", o)
+        r.check("nmount confined aliases, refusal and lifecycle",
+                rc_of(o).get("nmount-rc") == 0 and "FAIL " not in o
+                and line_in(o, "nmount: measured aliases, refusal and lifecycle PASS")
+                and line_in(o, "nmount: lifecycle supplied data source and target")
+                and line_in(o, "nmount: hostile names removed; symlink-redirection host mount untouched")
+                and "unsupported nmount: unmeasuredfs /data -> /tmp/nmount-target" in o
+                and "unsupported nmount: nullfs /../../tmp/orbis-nmount-outside" in o, o)
 
     if r.group("vnet"):
         # All temporary submounts/clients above are finished before jail teardown.

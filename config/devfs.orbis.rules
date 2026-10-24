@@ -47,3 +47,8 @@ add path deci_stderr unhide
 # when the symlink is removed. D_TTY matches cdevs, not devfs user symlinks.
 add path console unhide
 add path console type tty hide
+# Immutable ICC queries and refused controls; thermal uses Sony sysctl.
+add path icc_power unhide
+add path icc_configuration unhide
+add path icc_device_power unhide
+add path icc_indicator unhide

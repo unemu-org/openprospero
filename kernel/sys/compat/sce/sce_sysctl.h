@@ -25,4 +25,8 @@
 #define	SCE_KERN_INIT_SAFE_MODE		0x53434505
 #define	SCE_MACHDEP_CURR_MANUMODE	0x53434506
 
+/* ICC adapter-private OIDs: READ thermal wrapper requires four components. */
+#define SCE_MACHDEP_ICC_THERMAL 0x53434507
+#define SCE_MACHDEP_ICC_ERR_LOG 0x53434508
+
 #endif /* !_COMPAT_SCE_SCE_SYSCTL_H_ */

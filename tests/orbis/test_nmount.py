@@ -1,0 +1,286 @@
+"""Compile against native kernel headers and verify the runnable contract group."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import unittest
+
+import build
+import run
+from test_metadbg import KERNEL_WARNINGS
+
+REPO = Path(__file__).resolve().parents[2]
+FREEBSD = Path(os.environ.get("FREEBSD_SRC", "~/src/orbkit-dev/freebsd-src")).expanduser()
+
+
+class Nmount(unittest.TestCase):
+    def test_production_string_validation_keeps_error_diagnostics_terminated(self):
+        production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
+        helpers = production[production.index("static int\nsce_mount_string"):production.index(
+            "\nint\nsys_orbis_nmount")]
+        shim = r'''#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/uio.h>
+static int fault;
+static int copyin(const void *src, void *dst, size_t n)
+{
+    if (fault) { memset(dst, 'x', n); return EFAULT; }
+    memcpy(dst, src, n); return 0;
+}
+static char *host_strchrnul(const char *p, int c)
+{ while (*p && *p != c) p++; return (char *)p; }
+#define strchrnul host_strchrnul
+'''
+        exercise = r'''
+int main(void)
+{
+    char out[16], input[16];
+    memset(input, 'x', sizeof(input));
+    struct iovec iov = {input, sizeof(input)};
+    assert(sce_mount_string(&iov, out, sizeof(out)) == EINVAL);
+    assert(strlen(out) == 0);
+    input[15] = 0;
+    assert(sce_mount_string(&iov, out, sizeof(out)) == 0 && strlen(out) == 15);
+    input[3] = 0;
+    assert(sce_mount_string(&iov, out, sizeof(out)) == EINVAL && strlen(out) == 0);
+    fault = 1;
+    assert(sce_mount_string(&iov, out, sizeof(out)) == EFAULT && strlen(out) == 0);
+    fault = 0;
+    iov.iov_len = 0;
+    assert(sce_mount_string(&iov, out, sizeof(out)) == EINVAL);
+    iov.iov_len = sizeof(out) + 1;
+    assert(sce_mount_string(&iov, out, sizeof(out)) == EINVAL);
+    assert(sce_mount_path("/user/data") && sce_mount_path("/device/data"));
+    assert(!sce_mount_path("/../outside") && !sce_mount_path("relative"));
+    assert(!sce_mount_path("/") && !sce_mount_path("/dev/fd"));
+    assert(!sce_mount_path("/tmp/alias\\057"));
+    assert(!sce_mount_path("/tmp/white space") && !sce_mount_path("/tmp/line\nname"));
+    assert(!sce_mount_path("/tmp/tab\tname"));
+    assert(!sce_mount_path("/jails/sony/data") && !sce_mount_path("/a/./b"));
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="orbis-nmount-strings-") as tmp:
+            source, exe = Path(tmp, "test.c"), Path(tmp, "test")
+            source.write_text(shim + helpers + exercise)
+            subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
+                            "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            str(source), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_kernel_cleanup_uses_owned_mount_identity_with_hostile_paths(self):
+        production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
+        helpers = production[production.index("struct sce_mount_record {"):production.index(
+            "static int\nsce_mount_lifecycle")]
+        shim = r'''#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/queue.h>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#define fsid_t test_fsid_t
+typedef struct { int val[2]; } fsid_t;
+static int fsidcmp(const fsid_t *a, const fsid_t *b)
+{ return memcmp(a, b, sizeof(*a)); }
+struct thread { int id; };
+#define VV_ROOT 1
+struct mount;
+struct vnode { int v_vflag; struct mount *v_mount; };
+struct mtx { int locked; };
+static struct mtx mountlist_mtx;
+static void mtx_lock(struct mtx *m) { assert(!m->locked); m->locked = 1; }
+static void mtx_unlock(struct mtx *m) { assert(m->locked); m->locked = 0; }
+#define MA_OWNED 1
+#define mtx_assert(m, mode) assert((m)->locked)
+#define MTX_SYSINIT(...)
+#define EVENTHANDLER_DEFINE(name, ...) enum { name ## _tag = 0 }
+#define EVENTHANDLER_DEREGISTER(...)
+#define SYSUNINIT(...)
+#define M_TEMP 0
+#define free(p, pool) (free)(p)
+struct mount {
+    TAILQ_ENTRY(mount) mnt_list;
+    struct { char f_mntonname[256], f_fstypename[16]; fsid_t f_fsid; } mnt_stat;
+    int refs;
+};
+static TAILQ_HEAD(, mount) mountlist = TAILQ_HEAD_INITIALIZER(mountlist);
+static void vfs_ref(struct mount *mp) { mp->refs++; }
+static int dounmount(struct mount *, unsigned long, struct thread *);
+'''
+        exercise = r'''
+static struct mount mounts[10];
+static struct thread td;
+static int removed, busy;
+static int dounmount(struct mount *mp, unsigned long flags, struct thread *thread)
+{
+    assert(!flags && thread == &td && mp->refs == 1);
+    assert(mp != &mounts[0]); /* The host sentinel must never be touched. */
+    mp->refs--;
+    if (busy) return EBUSY;
+    if (mp == &mounts[1] || mp == &mounts[2])
+        for (int i = 3; i < 9; i++) assert(mounts[i].mnt_list.tqe_prev == NULL);
+    if (mp == &mounts[1]) assert(mounts[2].mnt_list.tqe_prev == NULL);
+    TAILQ_REMOVE(&mountlist, mp, mnt_list);
+    mp->mnt_list.tqe_prev = NULL;
+    sce_mount_unpublished(NULL, mp, thread);
+    removed++;
+    return 0;
+}
+static void add(int i, const char *path, const char *type, bool owned)
+{
+    struct mount *mp = &mounts[i];
+    strcpy(mp->mnt_stat.f_mntonname, path);
+    strcpy(mp->mnt_stat.f_fstypename, type);
+    mp->mnt_stat.f_fsid.val[0] = i + 100;
+    TAILQ_INSERT_TAIL(&mountlist, mp, mnt_list);
+    if (owned) {
+        struct sce_mount_record *r = calloc(1, sizeof(*r));
+        r->pending = &td;
+        LIST_INSERT_HEAD(&sce_mounts, r, link);
+        sce_mount_published(NULL, mp, NULL, &td);
+        assert(r->mp == mp && r->pending == NULL);
+    }
+}
+int main(void)
+{
+    add(0, "/host/sentinel", "nullfs", false);
+    add(1, "/jails/sony", "nullfs", false);
+    add(2, "/jails/sony/dev", "devfs", false);
+    add(3, "/jails/sony/tmp/alias\\057", "nullfs", true);
+    add(4, "/jails/sony/tmp/white space", "nullfs", true);
+    add(5, "/jails/sony/tmp/tab\tname", "nullfs", true);
+    add(6, "/jails/sony/tmp/line\nname", "nullfs", true);
+    add(7, "/jails/sony/tmp/alias\\057/child", "nullfs", true);
+    add(8, "/jails/sony/a", "nullfs", true);
+    assert(sce_mount_release(false, &td) == EBUSY && removed == 0);
+    /* Foreign nullfs is not owned merely because it lies under the root. */
+    add(9, "/jails/sony/foreign\nname", "nullfs", false);
+    assert(sce_mount_release(true, &td) == EBUSY && removed == 0);
+    TAILQ_REMOVE(&mountlist, &mounts[9], mnt_list);
+    struct vnode root = {VV_ROOT, &mounts[1]};
+    struct vnode leaf = {VV_ROOT, &mounts[3]};
+    assert(sce_mount_unmount_ref(&root, &root) == NULL);
+    assert(sce_mount_unmount_ref(&root, &leaf) == NULL); /* Foreign root mount. */
+    leaf.v_vflag = 0;
+    assert(sce_mount_unmount_ref(&leaf, &root) == NULL);
+    leaf.v_vflag = VV_ROOT;
+    mounts[3].mnt_stat.f_fsid.val[0]++;
+    assert(sce_mount_unmount_ref(&leaf, &root) == NULL); /* Reused object, new ID. */
+    mounts[3].mnt_stat.f_fsid.val[0]--;
+    assert(sce_mount_unmount_ref(&leaf, &root) == &mounts[3]);
+    assert(mounts[3].refs == 1);
+    mounts[3].refs--; /* Model dropping the selected reference. */
+    busy = 1;
+    assert(sce_mount_release(true, &td) == EBUSY && removed == 0);
+    busy = 0;
+    assert(sce_mount_release(true, &td) == 0 && removed == 8);
+    assert(TAILQ_FIRST(&mountlist) == &mounts[0] && LIST_EMPTY(&sce_mounts));
+    assert(sce_mount_release(true, &td) == 0 && removed == 8);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="orbis-nmount-identity-") as tmp:
+            source, exe = Path(tmp, "test.c"), Path(tmp, "test")
+            source.write_text(shim + helpers + exercise)
+            subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
+                            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                            "-fsanitize=address,undefined", str(source), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_probe_install_failures_restore_only_completed_backups(self):
+        script = (REPO / "tests/orbis/nmount_guest.sh").read_text()
+        script = script[:script.index("# These must come from jail preparation")]
+        for absent in (False, True):
+            # Two backups, privileged system probe, then two installs.
+            for fail_at in range(1, 6 if not absent else 5):
+                with self.subTest(absent=absent, fail_at=fail_at), tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp)
+                    initial = {"system/sys/SceSysCore.elf": b"original syscore"}
+                    if not absent:
+                        initial["system/vsh/SceShellCore.elf"] = b"original shellcore"
+                    for name, data in initial.items():
+                        dest = base / "root" / name
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(data)
+                    probe = base / "probe"
+                    probe.write_bytes(b"probe")
+                    bindir = base / "bin"
+                    bindir.mkdir()
+                    (bindir / "cp").write_text('''#!/bin/sh
+n=0; [ ! -f "$COUNT" ] || n=$(cat "$COUNT")
+n=$((n+1)); echo "$n" > "$COUNT"
+if [ "$n" = "$FAIL_AT" ]; then
+    # Simulate a failed, partially written destination.
+    for dest do :; done
+    printf partial > "$dest"
+    exit 1
+fi
+exec /bin/cp "$@"
+''')
+                    for cmd in ("jail", "mount", "timeout"):
+                        (bindir / cmd).write_text("#!/bin/sh\nexit 0\n")
+                    for cmd in bindir.iterdir():
+                        cmd.chmod(0o755)
+                    adjusted = script.replace('"/$name"', '"' + str(base / "root") + '/$name"')
+                    adjusted = adjusted.replace("/root/orbis/nmount", str(probe))
+                    adjusted = adjusted.replace("/root/orbis/privileged", str(probe))
+                    adjusted = adjusted.replace("/tmp/orbis-nmount.", str(base / "work."))
+                    adjusted = adjusted.replace("/tmp/orbis-nmount-outside", str(base / "outside"))
+                    hook = base / "install.sh"
+                    hook.write_text(adjusted)
+                    result = subprocess.run(["sh", str(hook)], env=dict(
+                        os.environ, PATH=f"{bindir}:{os.environ['PATH']}",
+                        COUNT=str(base / "count"), FAIL_AT=str(fail_at)), capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    for name in ("system/sys/SceSysCore.elf", "system/vsh/SceShellCore.elf"):
+                        dest = base / "root" / name
+                        if name in initial:
+                            self.assertEqual(dest.read_bytes(), initial[name])
+                        else:
+                            self.assertFalse(dest.exists())
+
+    def test_real_kernel_headers(self):
+        with tempfile.TemporaryDirectory(prefix="orbis-nmount-headers-") as tmp:
+            Path(tmp, "machine").symlink_to(FREEBSD / "sys/amd64/include")
+            Path(tmp, "x86").symlink_to(FREEBSD / "sys/x86/include")
+            subprocess.run(["awk", "-f", str(FREEBSD / "sys/tools/vnode_if.awk"),
+                            str(FREEBSD / "sys/kern/vnode_if.src"), "-h", "-p", "-q"],
+                           cwd=tmp, check=True)
+            result = subprocess.run([
+                os.environ.get("CC") or shutil.which("clang"), "-target", "x86_64-unknown-freebsd15",
+                "-ffreestanding", "-fsyntax-only", "-std=gnu17", "-nostdinc", *KERNEL_WARNINGS,
+                "-I", tmp, "-I", str(FREEBSD / "sys"), "-I", str(FREEBSD / "include"),
+                "-I", str(REPO / "kernel/sys"), "-D_KERNEL", "-DKLD_MODULE", "-DWITNESS", "-DINVARIANTS",
+                "-D__printf__=__freebsd_kprintf__", str(REPO / "kernel/sys/compat/sce/sce_mount.c")],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_guest_probe_compiles(self):
+        cc = os.environ.get("CC") or shutil.which("clang")
+        lld = shutil.which("ld.lld") or "/opt/homebrew/opt/lld/bin/ld.lld"
+        with tempfile.TemporaryDirectory(prefix="orbis-nmount-image-") as tmp:
+            build.build_image(cc, lld, "nmount", [str(Path(build.IMAGES, name)) for name in
+                              ("sce_crt.S", "nmount.c")], tmp)
+
+    def test_contract_group_is_runnable(self):
+        records = tomllib.loads((REPO / "contracts/orbis/syscalls.toml").read_text())["syscall"]
+        record = next(r for r in records if r["nr"] == 378)
+        plan = run.make_plan({"self": {"refused": {}}})
+        self.assertIn(tuple(record["test"].split("#")), plan.anchors)
+        self.assertEqual(run.select_groups(["378"], plan, records), {"setup", "nmount"})
+        unmount = next(r for r in records if r["nr"] == 22)
+        self.assertIn(tuple(unmount["test"].split("#")), plan.anchors)
+        self.assertEqual(run.select_groups(["22"], plan, records), {"setup", "nmount"})
+        subprocess.run(["sh", "-n", str(REPO / "tests/orbis/nmount_guest.sh")], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,6 +18,7 @@
 #define	ORBIS_SYS_chmod	15
 #define	ORBIS_SYS_chown	16
 #define	ORBIS_SYS_getpid	20
+#define	ORBIS_SYS_orbis_unmount	22
 #define	ORBIS_SYS_setuid	23
 #define	ORBIS_SYS_getuid	24
 #define	ORBIS_SYS_geteuid	25
@@ -122,6 +123,7 @@
 #define	ORBIS_SYS_sigwaitinfo	346
 #define	ORBIS_SYS_kqueue	362
 #define	ORBIS_SYS_orbis_kevent	363
+#define	ORBIS_SYS_orbis_nmount	378
 #define	ORBIS_SYS_orbis_mtypeprotect	379
 #define	ORBIS_SYS_lchflags	391
 #define	ORBIS_SYS_uuidgen	392

@@ -112,7 +112,14 @@
 20	AUE_GETPID	NOPROTO {
 		pid_t getpid(void);
 	}
-21-22	AUE_NULL	UNIMPL	nosys
+21	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.tpThrBsInto
+22	AUE_UMOUNT	STD {
+		int orbis_unmount(
+		    _In_z_ const char *path,
+		    int flags
+		);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x710]
 23	AUE_SETUID	NOPROTO {
 		int setuid(
@@ -896,7 +903,15 @@
 		    _In_opt_ const struct timespec *timeout
 		);
 	}
-364-378	AUE_NULL	UNIMPL	nosys
+364-377	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3YnXspQNyw8
+378	AUE_NMOUNT	STD {
+		int orbis_nmount(
+		    _In_ struct iovec *iovp,
+		    unsigned int iovcnt,
+		    int flags
+		);
+	}
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x13d0]
 379	AUE_NULL	STD {
 		int orbis_mtypeprotect(

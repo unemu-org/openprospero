@@ -119,6 +119,14 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 0;
 		break;
 	}
+	/* orbis_unmount */
+	case 22: {
+		struct orbis_unmount_args *p = params;
+		uarg[a++] = (intptr_t)p->path; /* const char * */
+		iarg[a++] = p->flags; /* int */
+		*n_args = 2;
+		break;
+	}
 	/* setuid */
 	case 23: {
 		struct setuid_args *p = params;
@@ -902,6 +910,15 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		iarg[a++] = p->nevents; /* int */
 		uarg[a++] = (intptr_t)p->timeout; /* const struct timespec * */
 		*n_args = 6;
+		break;
+	}
+	/* orbis_nmount */
+	case 378: {
+		struct orbis_nmount_args *p = params;
+		uarg[a++] = (intptr_t)p->iovp; /* struct iovec * */
+		uarg[a++] = p->iovcnt; /* unsigned int */
+		iarg[a++] = p->flags; /* int */
+		*n_args = 3;
 		break;
 	}
 	/* orbis_mtypeprotect */
@@ -1978,6 +1995,19 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* getpid */
 	case 20:
+		break;
+	/* orbis_unmount */
+	case 22:
+		switch (ndx) {
+		case 0:
+			p = "userland const char *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
 		break;
 	/* setuid */
 	case 23:
@@ -3251,6 +3281,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 5:
 			p = "userland const struct timespec *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_nmount */
+	case 378:
+		switch (ndx) {
+		case 0:
+			p = "userland struct iovec *";
+			break;
+		case 1:
+			p = "unsigned int";
+			break;
+		case 2:
+			p = "int";
 			break;
 		default:
 			break;
@@ -4861,6 +4907,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* getpid */
 	case 20:
+	/* orbis_unmount */
+	case 22:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* setuid */
 	case 23:
 		if (ndx == 0 || ndx == 1)
@@ -5310,6 +5361,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	case 362:
 	/* orbis_kevent */
 	case 363:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_nmount */
+	case 378:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

@@ -162,9 +162,12 @@ withheld = "mounting file systems (op-5xv.8)"
 nr = 22
 name = "unmount"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.tpThrBsInto"   # no stub; export tpThrBsInto reaches only syscall 22
-class = "freebsd"
-status = "missing"
-withheld = "mounting file systems (op-5xv.8)"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "Sony system-only unmount of adapter-owned identities within the caller's jail"
+proto = "int orbis_unmount(_In_z_ const char *path, int flags);"
+status = "partial" # ASSUMED zero flags, tracked nullfs only; READ/MEASURED S24 r51 LNC cleanup. docs/research/t2-nmount.md
+test = "tests/orbis/images/nmount.c#unmount system Sony removes its tracked alias"
 
 [[syscall]]
 nr = 23
@@ -948,7 +951,7 @@ test = "tests/orbis/images/freebsd_files.c#196 COMPAT11 getdirentries returns ol
 nr = 202
 name = "__sysctl"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1010]"   # stub 0x1010 (not exported, the sysctl wrapper); READ (S07): libkernel getpagesize 0xfbd0 calls the sysctl wrapper 0x111f0 (202) with {CTL_HW, HW_PAGESIZE}; console printed 16384 (orbis-porting-kit klog)
-class = "adapter"   # Sony MIBs/name2oid and hw.pagesize; see m3-sysctl-sony.md, t2-appinfo-write.md, t2-bootmode.md
+class = "adapter"   # Sony MIBs/name2oid and hw.pagesize; see m3-sysctl-sony.md, t2-appinfo-write.md, t2-bootmode.md, t2-icc.md (thermal0..2: 4-byte one, MEASURED no alert; err_log: 0x404 empty, ASSUMED: fresh console)
 overrides_freebsd = true
 override_reason = "adapter over FreeBSD's __sysctl: Sony names and hw.pagesize (S05, S07)"
 proto = "int orbis_sysctl(_In_reads_(namelen) const int *name, u_int namelen, _Out_writes_bytes_opt_(*oldlenp) void *old, _Inout_opt_ size_t *oldlenp, _In_reads_bytes_opt_(newlen) const void *new, size_t newlen);"
@@ -1391,9 +1394,12 @@ test = "tests/orbis/images/events.c#363 kevent: two events in a 160-byte buffer,
 nr = 378
 name = "nmount"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3YnXspQNyw8"   # no stub; export 3YnXspQNyw8 reaches only syscall 378
-class = "freebsd"
-status = "missing"
-withheld = "mounting file systems (op-5xv.8)"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "Sony system-only confined nullfs aliases; no general jail mount privilege"
+proto = "int orbis_nmount(_In_ struct iovec *iovp, unsigned int iovcnt, int flags);"
+status = "partial" # READ SysCore target=/data; ProcessStarter target=app directory; nullfs only, system jail root only. docs/research/t2-nmount.md
+test = "tests/orbis/images/nmount.c#nmount system Sony measured aliases expose content"
 
 [[syscall]]
 nr = 379

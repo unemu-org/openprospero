@@ -177,6 +177,22 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 
   Research and tests: `docs/research/t2-devctl.md`, the `devctl` group in `tests/orbis/run.py`.
 
+- **2026-10-24, Sony mounts through nmount and unmount (op-mol.48).**
+  - **What is mounted:** Orbis syscall 378 accepts bounded, validated nullfs aliases from Sony system processes in the jail. SysCore aliases `/data` at `/user/data`, and ShellCore's ProcessStarter aliases `/system_ex/app/NPXS20001` at `/mnt/sandbox/NPXS20001_000/app0` for ShellUI (READ, S24 r50).
+  - **Who may mount:** titles cannot mount. The jail keeps `allow.mount=false`: only this adapter borrows mount credentials for its native mount, with jailed source and destination lookup.
+  - **Options:** nosuid and nocover are mandatory. Unknown filesystem types and options, unsafe names and remount flags are refused with diagnostics.
+  - **Unmount:** syscall 22 removes only a mount the adapter created, identified by its tracked identity.
+  - **Cleanup:** at jail stop the lifecycle wrapper unmounts the tracked mounts by identity, never by parsing path text.
+  - **Jail tree:** the jail now has `/data` and `/user/data`.
+  - Research: `docs/research/t2-nmount.md`.
+- **2026-10-24, headless ICC (op-mol.49).**
+  - **Devices:** `/dev/icc_power`, `/dev/icc_configuration`, `/dev/icc_device_power` and `/dev/icc_indicator` are 0600 Sony-only nodes. Their ioctl numbers and widths come from the 11.00 wrappers (READ).
+  - **Replies:** power and shutdown cause, the boot message, the CPU-info selectors and USB state follow a read-only retail run (MEASURED). Thermal alerts are syscall-202 leaves that read 1, meaning no alert, also measured.
+  - **Fresh-console values (ASSUMED):** boot counts, operating time and the error log are zero. No console-specific history is copied.
+  - **Refused:** hardware controls and writes fail with a logged ENOTTY or EPERM.
+  - **S24 r51/r52:** about 8,500 thermal-alert errors disappear.
+  - Research: `docs/research/t2-icc.md`.
+
 ## Sources
 
 - `.research/kernel-interfaces-survey.md`, orbatlas ATL-88.

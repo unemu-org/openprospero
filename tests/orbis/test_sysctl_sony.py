@@ -375,7 +375,9 @@ class SonySysctl(unittest.TestCase):
                                                               [1, 0x53434504],
                                                               [1, 0x53434505], [6, 7],
                                                               [7, 0x53434502],
-                                                              [7, 0x53434506]]
+                                                              [7, 0x53434506],
+                                                              *[[7, 0x53434507, 0, i] for i in range(3)],
+                                                              [7, 0x53434508]]
         for op in (2, 7):
             expected = ([[1], [1, 14]] if op == 7 else []) + leaves
             cursor = []
@@ -401,7 +403,7 @@ class SonySysctl(unittest.TestCase):
                                          data=bytes.fromhex('0700000002454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 7, 0x53434502],
                                          data=bytes.fromhex('0700000006454353'))[0], 0)
-            self.assertEqual(self.invoke([0, op, 7, 0x53434506])[0], errno.ENOENT)
+            self.assertEqual(self.invoke([0, op, 7, 0x53434508])[0], errno.ENOENT)
             self.lib.next_policy(errno.EACCES)
             self.assertEqual(self.invoke([0, op, 1, 20])[0], errno.EACCES)
             self.lib.next_policy(0)
@@ -427,6 +429,44 @@ class SonySysctl(unittest.TestCase):
         for mib in ([1, 14, 41], [1, 0x53434501]):
             self.assertEqual(self.invoke(mib, new=b'', newlen=0)[0], 1234)
             self.assertEqual(self.invoke(mib, newlen=1)[0], 1234)
+
+    def test_icc_thermal_measured_values_metadata_and_refused_writes(self):
+        for i in range(3):
+            mib = [7, 0x53434507, 0, i]
+            name = f'machdep.aeolia.alert.thermal{i}'.encode()
+            self.assertEqual(self.invoke([0, 3], new=name, data=bytes((C.c_int*4)(*mib)))[:2], (0, 16))
+            self.assert_output([0, 1]+mib, name+b'\0')
+            self.assert_output([0, 4]+mib, bytes.fromhex('020004804900'))
+            self.assert_output(mib, b'\1\0\0\0')
+            for _ in range(100):
+                self.assertEqual(self.invoke(mib, data=b'\1\0\0\0')[:2], (0, 4))
+            for new, size in ((b'X'*4, 4), (b'', 0), (None, 4)):
+                self.assertEqual(self.invoke(mib, new=new, newlen=size)[0], errno.EPERM)
+            self.assertEqual(self.invoke(mib, data=b'\1\0\0\0')[:2], (0, 4))
+        for mib in ([7, 0x53434507], [7, 0x53434507, 0], [7, 0x53434507, 0, 3],
+                    [7, 0x53434507, 1, 0], [7, 0x53434507, 0, -1], [7, 0x53434508, 0]):
+            self.assertEqual(self.invoke(mib)[0], errno.EINVAL)
+            self.assertEqual(self.invoke(mib, new=b'X')[0], errno.EPERM)
+        for mib in ([7, 0x53434507, 0, 0], [7, 0x53434508]):
+            oid = (C.c_int*len(mib))(*mib)
+            n = C.c_size_t(4)
+            self.assertEqual(self.lib.call(C.byref(Args(oid, len(mib), 1, C.pointer(n), None, 0))), errno.EFAULT)
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_icc_error_log_assumed_fresh_console_is_0x404_zero_bytes(self):
+        mib = [7, 0x53434508]
+        self.assertEqual(self.invoke([0, 3], new=b'machdep.icc.err_log',
+                                    data=bytes((C.c_int*2)(*mib)))[:2], (0, 8))
+        self.assertEqual(self.invoke(mib, old=False)[:2], (0, 0x404))
+        name = (C.c_int*2)(*mib)
+        buf = C.create_string_buffer(b'\xa5'*0x405)
+        n = C.c_size_t(0x404)
+        self.assertEqual(self.lib.call(C.byref(Args(name, 2, C.addressof(buf), C.pointer(n), None, 0))), 0)
+        self.assertEqual((n.value, buf.raw[:0x405]), (0x404, bytes(0x404)+b'\xa5'))
+        rc, n, buf = self.invoke(mib, size=1)
+        self.assertEqual((rc,n,buf[:2]), (errno.ENOMEM,1,b'\0\xa5'))
+        self.assertEqual(self.invoke(mib, new=b'X')[0], errno.EPERM)
+        self.assertEqual(self.lib.delegated(), 0)
 
     def test_bootmode_writes_are_rejected_logged_and_never_delegated(self):
         # The recovery setter's persistence/reboot effects are OPEN. Do not

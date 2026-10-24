@@ -64,7 +64,7 @@ sce_sysctl_out(struct orbis_sysctl_args *uap, const void *data, size_t size)
  * "S" denotes an uninterpreted opaque blob; size queries give its 72 bytes.
  * The scalar "I" values are sizeof(int), not native sigtramp structures. */
 static const struct sce_sysctl_oid {
-	int mib[3];
+	int mib[4];
 	u_int len;
 	const char *name;
 	u_int kind;
@@ -95,6 +95,18 @@ static const struct sce_sysctl_oid {
 	{ { CTL_MACHDEP, SCE_MACHDEP_CURR_MANUMODE }, 2,
 	    "machdep.curr_manumode", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "I", "Orbis retail boot: no manufacturing mode (ASSUMED; 4 bytes)" },
+	{ { CTL_MACHDEP, SCE_MACHDEP_ICC_THERMAL, 0, 0 }, 4,
+	    "machdep.aeolia.alert.thermal0", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "I", "Orbis no thermal alert (MEASURED; 4 bytes)" },
+	{ { CTL_MACHDEP, SCE_MACHDEP_ICC_THERMAL, 0, 1 }, 4,
+	    "machdep.aeolia.alert.thermal1", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "I", "Orbis no thermal alert (MEASURED; 4 bytes)" },
+	{ { CTL_MACHDEP, SCE_MACHDEP_ICC_THERMAL, 0, 2 }, 4,
+	    "machdep.aeolia.alert.thermal2", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "I", "Orbis no thermal alert (MEASURED; 4 bytes)" },
+	{ { CTL_MACHDEP, SCE_MACHDEP_ICC_ERR_LOG }, 2,
+	    "machdep.icc.err_log", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "S", "Orbis empty ICC log (ASSUMED: fresh console; 0x404 bytes)" },
 };
 
 /*
@@ -391,6 +403,31 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 			return (EINVAL);
 		val = 0;
 		return (sce_sysctl_out(uap, &val, sizeof(val)));
+	}
+	/* READ: thermal0..2 use four OID ints and return an int whose low byte
+	 * reaches the caller. MEASURED one=cool; READ zero starts the alert.
+	 * Empty error history is ASSUMED: fresh console.
+	 * Shadow descendants and reject writes before native dispatch. */
+	if (name[0] == CTL_MACHDEP &&
+	    (name[1] == SCE_MACHDEP_ICC_THERMAL ||
+	    name[1] == SCE_MACHDEP_ICC_ERR_LOG)) {
+		if (uap->new != NULL || uap->newlen != 0) {
+			sce_unsupported(td, "icc", "sysctl write refused, EPERM");
+			return (EPERM);
+		}
+		if (name[1] == SCE_MACHDEP_ICC_THERMAL) {
+			if (uap->namelen != 4 || name[2] != 0 ||
+			    name[3] < 0 || name[3] > 2)
+				return (EINVAL);
+			val = 1; /* MEASURED retail probe; READ confirms no-alert polarity. */
+			return (sce_sysctl_out(uap, &val, sizeof(val)));
+		} else {
+			static const uint8_t empty[0x404];
+
+			if (uap->namelen != 2)
+				return (EINVAL);
+			return (sce_sysctl_out(uap, empty, sizeof(empty)));
+		}
 	}
 	/* Other writes retain native jail/privilege checks. */
 	if (uap->new != NULL || uap->newlen != 0)

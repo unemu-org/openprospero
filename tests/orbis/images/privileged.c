@@ -2,7 +2,8 @@
  * The withheld numbers fail ENOSYS (they are UNIMPL, so nothing reaches FreeBSD's code, which
  * makes even reboot safe to call here); sysarch passes only the fsbase operations. One line per
  * check. Sysctl writes through 202 are limited by the jail (op-gf6.24, jail_priv.c). Records:
- * contracts/orbis/syscalls.toml (withheld, 165).
+ * contracts/orbis/syscalls.toml (withheld, 165, 22, 378). System mode runs at
+ * the SysCore policy path in nmount_guest.sh; the privileged group runs title mode.
  */
 #include "sce_test.h"
 
@@ -34,19 +35,36 @@ static int all_enosys(const int *nrs, int n)
     return ok;
 }
 
-int main(void)
+int main(u64 *stack)
 {
     static const int kld[] = { 304, 305, 306, 307, 308, 309, 337, 444 };
-    static const int mnt[] = { 21, 22, 378 };
+    static const int mnt[] = { 21 };
     static const int sys[] = { 55, 85, 61, 45 };
     static const int other[] = { 390, 50, 26 };
+    char **argv = (char **)(stack + 1);
+    int system = stack[0] > 1 && argv[1][0] == 's';
     int f;
     u64 fsbase = 0;
     struct { unsigned int start, length; int enable; } io = { 0x80, 1, 1 };
     i64 r;
 
     check(all_enosys(kld, 8), "withheld kld* (304-309, 337, 444) fail ENOSYS");
-    check(all_enosys(mnt, 3), "withheld mount, unmount, nmount (21, 22, 378) fail ENOSYS");
+    check(all_enosys(mnt, 1), "withheld mount (21) fails ENOSYS");
+    r = sc6(378, 0, 6, 0, 0, 0, 0, &f);
+    if (system)
+        check(f && r == 14, "378 nmount system profile validates the iovec pointer (EFAULT)");
+    else
+        check(f && r == EPERM, "378 nmount title profile fails EPERM before copying options");
+    r = sc6(378, 0, 0, 0, 0, 0, 0, &f);
+    if (system)
+        check(f && r == EINVAL, "378 nmount system profile validates the iovec count (EINVAL)");
+    else
+        check(f && r == EPERM, "378 nmount title profile fails EPERM before validating count");
+    r = sc6(22, 0, 0, 0, 0, 0, 0, &f);
+    if (system)
+        check(f && r == 14, "22 unmount system profile validates the path pointer (EFAULT)");
+    else
+        check(f && r == EPERM, "22 unmount title profile fails EPERM before copying path");
     check(all_enosys(sys, 4), "withheld reboot, swapon, chroot, ktrace (55, 85, 61, 45) fail ENOSYS");
     check(all_enosys(other, 3), "withheld kenv, setlogin, ptrace (390, 50, 26) fail ENOSYS");
 

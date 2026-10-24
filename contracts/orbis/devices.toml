@@ -326,3 +326,265 @@ direction = "inout"
 size = 32
 payload = "sce_scanin_control"
 fact = "read:SceSysAvControl.elf@11.00#0x40f317"
+
+# ICC READ layouts, MEASURED replies, ASSUMED: fresh console history: docs/research/t2-icc.md.
+# Thermal alerts are __sysctl leaves, not /dev/icc_thermal ioctls.
+
+[[device]]
+name = "icc_power"
+paths = ["/dev/icc_power"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis ICC idle queries thermal polling and native isolation"
+open_mode = "READ wrappers use O_RDWR|O_CLOEXEC (0x10002); any access mode accepted"
+isolation = "Orbis sysvec at open and driver operations; 0600 root:wheel; descriptor holds prevent unload across native exec"
+unknown_ioctl = "ENOTTY with bounded diagnostics; native generic flag/metadata ioctl behavior applies before driver dispatch"
+# No hardware state or setter success. Native generic FIOCLEX/FIONCLEX,
+# FIODTYPE/FIODGNAME bypass the driver as for NPDRM. Enabling FIONBIO/FIOASYNC
+# reaches the driver and fails; a flag already clear may succeed generically.
+# 16 full command values plus one saturation warning per device/load;
+# shared rate limiter, suppressed commands remain eligible for later retry.
+
+[[device.ioctl]]
+name = "power_cause"
+command = 0xc0099902
+direction = "inout"
+size = 9
+payload = "uint8_t[9]"
+fact = "read:libkernel_sys.sprx@11.00#0x207ff"
+# MEASURED supervisor retail probe: 00 00 02 00 00 00 01 00 00
+
+[[device.ioctl]]
+name = "boot_message"
+command = 0xc1009903
+direction = "inout"
+size = 256
+payload = "uint8_t[256]"
+fact = "read:libkernel_sys.sprx@11.00#0x208bc"
+# MEASURED supervisor retail probe: 00 01 followed by zeros (256 bytes)
+
+[[device.ioctl]]
+name = "boot_counts"
+command = 0xc00c9904
+direction = "inout"
+size = 12
+payload = "uint8_t[12]"
+fact = "read:libkernel_sys.sprx@11.00#0x20d8c"
+# ASSUMED: fresh console; zero counts, preserve selector at byte 0
+
+[[device.ioctl]]
+name = "operating_time"
+command = 0xc0109905
+direction = "inout"
+size = 16
+payload = "uint8_t[16]"
+fact = "read:libkernel_sys.sprx@11.00#0x20e0c"
+# ASSUMED: fresh console; zero time, preserve selector at byte 0
+
+[[device.ioctl]]
+name = "shutdown_cause"
+command = 0x40019907
+direction = "out"
+size = 1
+payload = "uint8_t[1]"
+fact = "read:libkernel_sys.sprx@11.00#0x20820"
+# MEASURED supervisor retail probe: 00
+
+[[device.ioctl]]
+name = "notify_boot_status_refused"
+command = 0xc0019901
+direction = "inout"
+size = 1
+payload = "uint8_t[1]"
+fact = "read:libkernel_sys.sprx@11.00#0x20ea0"
+# ENOTTY: hardware control, even though INOUT
+
+[[device.ioctl]]
+name = "shutdown_refused"
+command = 0x20009908
+direction = "void"
+size = 0
+payload = "none"
+fact = "read:libkernel_sys.sprx@11.00#0x20f21"
+# ENOTTY: hardware control
+
+[[device.ioctl]]
+name = "power_control_refused"
+command = 0x80019909
+direction = "in"
+size = 1
+payload = "uint8_t[1]"
+fact = "read:libkernel_sys.sprx@11.00#0x20fb0"
+# ENOTTY: hardware control
+
+[[device.ioctl]]
+name = "power_control_void_refused"
+command = 0x2000990a
+direction = "void"
+size = 0
+payload = "none"
+fact = "read:libkernel_sys.sprx@11.00#0x21034"
+# ENOTTY: hardware control
+
+[[device]]
+name = "icc_configuration"
+paths = ["/dev/icc_configuration"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis ICC idle queries thermal polling and native isolation"
+open_mode = "READ wrappers use O_RDWR|O_CLOEXEC (0x10002); any access mode accepted"
+isolation = "Orbis sysvec at open and driver operations; 0600 root:wheel; descriptor holds prevent unload across native exec"
+unknown_ioctl = "ENOTTY with bounded diagnostics; native generic flag/metadata ioctl behavior applies before driver dispatch"
+# No hardware state or setter success. Native generic FIOCLEX/FIONCLEX,
+# FIODTYPE/FIODGNAME bypass the driver as for NPDRM. Enabling FIONBIO/FIOASYNC
+# reaches the driver and fails; a flag already clear may succeed generically.
+# 16 full command values plus one saturation warning per device/load;
+# shared rate limiter, suppressed commands remain eligible for later retry.
+
+[[device.ioctl]]
+name = "cpu_info"
+command = 0xc0029203
+direction = "inout"
+size = 2
+payload = "uint8_t[2]"
+fact = "read:libkernel_sys.sprx@11.00#0x20599"
+# MEASURED supervisor retail probe: selector 0 -> 01 00; selector 1 -> 00 01
+# Other selectors return logged ENOTTY; their values are not measured.
+
+[[device.ioctl]]
+name = "set_cpu_info_refused"
+command = 0x80029204
+direction = "in"
+size = 2
+payload = "uint8_t[2]"
+fact = "read:libkernel_sys.sprx@11.00#0x204e4"
+# ENOTTY: hardware control, byte 0 value and byte 1 selector
+
+[[device.ioctl]]
+name = "download_mode_refused"
+command = 0x80019206
+direction = "in"
+size = 1
+payload = "uint8_t[1]"
+fact = "read:libkernel_sys.sprx@11.00#0x20650"
+# ENOTTY: hardware control
+
+[[device.ioctl]]
+name = "cp_mode_refused"
+command = 0x80019208
+direction = "in"
+size = 1
+payload = "uint8_t[1]"
+fact = "read:libkernel_sys.sprx@11.00#0x214f0"
+# ENOTTY: hardware control
+
+[[device]]
+name = "icc_device_power"
+paths = ["/dev/icc_device_power"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis ICC idle queries thermal polling and native isolation"
+open_mode = "READ wrappers use O_RDWR|O_CLOEXEC (0x10002); any access mode accepted"
+isolation = "Orbis sysvec at open and driver operations; 0600 root:wheel; descriptor holds prevent unload across native exec"
+unknown_ioctl = "ENOTTY with bounded diagnostics; native generic flag/metadata ioctl behavior applies before driver dispatch"
+# No hardware state or setter success. Native generic FIOCLEX/FIONCLEX,
+# FIODTYPE/FIODGNAME bypass the driver as for NPDRM. Enabling FIONBIO/FIOASYNC
+# reaches the driver and fails; a flag already clear may succeed generically.
+# 16 full command values plus one saturation warning per device/load;
+# shared rate limiter, suppressed commands remain eligible for later retry.
+
+[[device.ioctl]]
+name = "usb_state"
+command = 0x40019c04
+direction = "out"
+size = 1
+payload = "uint8_t[1]"
+fact = "read:libkernel_sys.sprx@11.00#0x21216"
+# MEASURED supervisor retail probe: 01
+
+[[device.ioctl]]
+name = "usb_control_refused"
+command = 0x80019c03
+direction = "in"
+size = 1
+payload = "uint8_t[1]"
+fact = "read:libkernel_sys.sprx@11.00#0x21170"
+# ENOTTY: hardware control
+
+[[device.ioctl]]
+name = "bd_control_refused"
+command = 0x80019c07
+direction = "in"
+size = 1
+payload = "uint8_t[1]"
+fact = "read:libkernel_sys.sprx@11.00#0x212d0"
+# ENOTTY: hardware control
+
+[[device]]
+name = "icc_indicator"
+paths = ["/dev/icc_indicator"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis ICC idle queries thermal polling and native isolation"
+open_mode = "READ wrappers use O_RDWR|O_CLOEXEC (0x10002); any access mode accepted"
+isolation = "Orbis sysvec at open and driver operations; 0600 root:wheel; descriptor holds prevent unload across native exec"
+unknown_ioctl = "ENOTTY with bounded diagnostics; native generic flag/metadata ioctl behavior applies before driver dispatch"
+# No hardware state or setter success. Native generic FIOCLEX/FIONCLEX,
+# FIODTYPE/FIODGNAME bypass the driver as for NPDRM. Enabling FIONBIO/FIOASYNC
+# reaches the driver and fails; a flag already clear may succeed generically.
+# 16 full command values plus one saturation warning per device/load;
+# shared rate limiter, suppressed commands remain eligible for later retry.
+
+[[device.ioctl]]
+name = "buzzer_refused"
+command = 0x80019501
+direction = "in"
+size = 1
+payload = "uint8_t[1]"
+fact = "read:libkernel_sys.sprx@11.00#0x206f0"
+# ENOTTY: hardware control
+
+[[device.ioctl]]
+name = "boot_done_refused"
+command = 0x20009506
+direction = "void"
+size = 0
+payload = "none"
+fact = "read:libkernel_sys.sprx@11.00#0x20934"
+# ENOTTY: hardware control
+
+[[device.ioctl]]
+name = "shutdown_refused"
+command = 0x20009507
+direction = "void"
+size = 0
+payload = "none"
+fact = "read:libkernel_sys.sprx@11.00#0x209a4"
+# ENOTTY: hardware control
+
+[[device.ioctl]]
+name = "standby_refused"
+command = 0x20009508
+direction = "void"
+size = 0
+payload = "none"
+fact = "read:libkernel_sys.sprx@11.00#0x20a14"
+# ENOTTY: hardware control
+
+[[device.ioctl]]
+name = "standby_shutdown_refused"
+command = 0x20009509
+direction = "void"
+size = 0
+payload = "none"
+fact = "read:libkernel_sys.sprx@11.00#0x20a84"
+# ENOTTY: hardware control
+
+[[device.ioctl]]
+name = "standby_boot_refused"
+command = 0x2000950a
+direction = "void"
+size = 0
+payload = "none"
+fact = "read:libkernel_sys.sprx@11.00#0x20af4"
+# ENOTTY: hardware control

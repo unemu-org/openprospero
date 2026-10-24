@@ -49,6 +49,7 @@
 #include <compat/sce/sce_av.h>
 #include <compat/sce/sce_scanin.h>
 #include <compat/sce/sce_npdrm.h>
+#include <compat/sce/sce_icc.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/sce/sce_image.h>
 #include <compat/sce/sce_event.h>
@@ -413,7 +414,8 @@ sce_inuse(void)
 	struct proc *p;
 	bool busy = false;
 
-	if (sce_av_busy() || sce_scanin_busy() || sce_npdrm_busy())
+	if (sce_av_busy() || sce_scanin_busy() || sce_npdrm_busy() ||
+	    sce_icc_busy())
 		return (true);
 	if (sce_exec_sysvec == NULL)
 		return (false);
@@ -469,6 +471,11 @@ sce_modevent(module_t mod, int type, void *data __unused)
 						error = sce_scanin_load();
 						if (error == 0) {
 							error = sce_npdrm_load();
+							if (error == 0) {
+								error = sce_icc_load();
+								if (error != 0)
+									sce_npdrm_unload();
+							}
 							if (error != 0)
 								sce_scanin_unload();
 						}
@@ -506,6 +513,7 @@ sce_modevent(module_t mod, int type, void *data __unused)
 			printf("sce: exec_unregister failed (%d)\n", error);
 		else {
 			sce_fork_unload();
+			sce_icc_unload();
 			sce_npdrm_unload();
 			sce_scanin_unload();
 			sce_av_unload();
