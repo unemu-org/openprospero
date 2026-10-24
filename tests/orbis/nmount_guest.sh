@@ -39,10 +39,14 @@ done
 test -d /jails/sony/data && test -d /jails/sony/user/data
 echo 'nmount: lifecycle supplied data source and target'
 mkdir -p /system_ex/app/NPXS20001 /mnt/sandbox/NPXS20001_000/app0 \
+    /mnt/sandbox/NPXS20001_000/dev \
     /tmp/nmount-target /tmp/nmount-readonly /tmp/orbis-nmount-outside
 printf 'nmount\n' > /data/marker
 printf 'nmount\n' > /system_ex/app/NPXS20001/marker
 printf 'nmount\n' > /tmp/orbis-nmount-outside/marker
+printf 'nmount\n' > /mnt/sandbox/NPXS20001_000/dev/underlay
+# These really exist on the host; the sandbox alias must keep them hidden.
+test -c /dev/mem && test -c /dev/vtbd0
 probes() {
     # sce_unsupported has a shared 10/s budget. Preserve the runner's existing
     # diagnostic checks independently of the growing refusal-test burst.
@@ -52,19 +56,26 @@ probes() {
     timeout -k 2 15 jexec sony /system/sys/SceSysCore.elf syscore
     # The RO fixture is separate from the measured aliases; recreate it for ShellCore.
     umount /jails/sony/tmp/nmount-readonly
+    timeout -k 2 15 jexec sony /system/vsh/SceShellCore.elf devfs
     timeout -k 2 15 jexec sony /system/vsh/SceShellCore.elf shellcore
     jls -j sony -n allow.mount | grep -qw allow.nomount
     status=0
     jexec sony mount -t nullfs /data /tmp/nmount-target || status=$?
     test "$status" -ne 0
     status=0
+    jexec sony mount -t devfs devfs /tmp/nmount-target || status=$?
+    test "$status" -ne 0
+    status=0
     jexec sony umount /user/data || status=$?
     test "$status" -ne 0
     echo 'nmount: native jailed mount and unmount remain refused'
     mount -p > "$work/mounts"
+    # Native devfs_statfs reports only MNT_IGNORE, hiding even nosuid.
     awk '$2 == "/jails/sony/user/data" || $2 == "/jails/sony/mnt/sandbox/NPXS20001_000/app0" {
         if ($3 != "nullfs" || $4 !~ /nosuid/) exit 1; n++ }
-        END { if (n != 2) exit 1 }' "$work/mounts"
+        $2 == "/jails/sony/mnt/sandbox/NPXS20001_000/dev" {
+        if ($3 != "devfs") exit 1; n++ }
+        END { if (n != 3) exit 1 }' "$work/mounts"
 }
 probes
 timeout -k 2 15 jexec sony /system/sys/SceSysCore.elf nonroot
@@ -78,6 +89,7 @@ umount /jails/sony/tmp/nmount-readonly
 timeout -k 2 15 jexec sony /system/sys/SceSysCore.elf syscore
 # A smaller jail proves that borrowing mount credentials does not change namei's root.
 mkdir -p "$work/source/system/sys" "$work/source/data" "$work/source/user/data" "$work/root"
+mkdir -p "$work/source/mnt/sandbox/NPXS20001_000/dev"
 cp -f /root/orbis/nmount "$work/source/system/sys/SceSysCore.elf"
 ln -s /tmp/orbis-nmount-outside "$work/source/escape"
 ln -s / "$work/source/root-alias"
@@ -87,6 +99,12 @@ jail -r nmount-confined
 mount -t nullfs "$work/source" "$work/root"
 jail -c name=nmount-confined path="$work/root" persist allow.mount=0
 jexec nmount-confined /system/sys/SceSysCore.elf confined
+jail -r nmount-confined
+mkdir -p "$work/source/mnt/sandbox/escape" "$work/source/mnt/sandbox/root"
+ln -s /tmp/orbis-nmount-outside "$work/source/mnt/sandbox/escape/dev"
+ln -s / "$work/source/mnt/sandbox/root/dev"
+jail -c name=nmount-confined path="$work/root" persist allow.mount=0 devfs_ruleset=100
+jexec nmount-confined /system/sys/SceSysCore.elf confined-devfs
 jail -r nmount-confined
 # Exercise canonical mount names that the textual adapter input rejects:
 # benign input symlinks resolve to backslash, whitespace and newline names.
@@ -111,6 +129,8 @@ mount -p | awk -v p="$work/host" '$2 == p { n++ } END { exit n != 1 }'
 test "$(cat "$work/host/marker")" = 'host sentinel'
 echo 'nmount: hostile names removed; symlink-redirection host mount untouched'
 echo 'nmount: jail stop removed all descendant mounts'
+test "$(cat /mnt/sandbox/NPXS20001_000/dev/underlay)" = nmount
+echo 'nmount: sandbox devfs removed with device filter preserved'
 timeout -f -k 2 240 /etc/orbis-jail -c sony
 mount -p > "$work/mounts"
 awk '$2 ~ /^\/jails\/sony\// && $2 != "/jails/sony/dev" { bad=1 } END { exit bad }' "$work/mounts"
@@ -121,5 +141,6 @@ timeout -k 2 120 /etc/orbis-jail -r sony
 sysctl -q kern.sce.mount_lifecycle=0
 timeout -f -k 2 240 /etc/orbis-jail -c sony
 rm -f /data/marker /system_ex/app/NPXS20001/marker
+rm -f /mnt/sandbox/NPXS20001_000/dev/underlay
 rmdir /tmp/nmount-target /tmp/nmount-readonly
 printf 'nmount: measured aliases, refusal and lifecycle PASS\n'

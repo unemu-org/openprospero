@@ -25,7 +25,9 @@ class Nmount(unittest.TestCase):
 #include <errno.h>
 #include <stddef.h>
 #include <string.h>
+#include <sys/types.h>
 #include <sys/uio.h>
+struct sce_mount_options { char type[16], path[1024], from[1024]; };
 static int fault;
 static int copyin(const void *src, void *dst, size_t n)
 {
@@ -62,6 +64,26 @@ int main(void)
     assert(!sce_mount_path("/tmp/white space") && !sce_mount_path("/tmp/line\nname"));
     assert(!sce_mount_path("/tmp/tab\tname"));
     assert(!sce_mount_path("/jails/sony/data") && !sce_mount_path("/a/./b"));
+    struct sce_mount_options opts = {"devfs", "/mnt/sandbox/NPXS20001_000/dev", ""};
+    assert(sce_mount_shape(&opts, 3, 0) == 0 && !opts.from[0]);
+    for (int flags = 1; flags <= 8; flags <<= 1)
+        assert(sce_mount_shape(&opts, 3, flags) == EINVAL);
+    assert(sce_mount_shape(&opts, 7, 0) == EINVAL);
+    assert(sce_mount_shape(&opts, 1, 0) == EINVAL);
+    const char *bad[] = {"/dev", "/", "/tmp/dev", "/mnt/sandbox/dev",
+        "/mnt/sandbox//dev", "/mnt/sandbox/a/b/dev", "/mnt/sandbox/a/dev/",
+        "/mnt/sandbox/../dev", "/mnt/sandbox/jails/dev", "/mnt/sandbox/a/app0"};
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(*bad); i++) {
+        strcpy(opts.path, bad[i]);
+        assert(sce_mount_shape(&opts, 3, 0) == EPERM);
+    }
+    strcpy(opts.type, "nullfs"); strcpy(opts.path, "/user/data");
+    strcpy(opts.from, "/data");
+    assert(sce_mount_shape(&opts, 3, 0) == EINVAL);
+    assert(sce_mount_shape(&opts, 7, 0) == 0);
+    strcpy(opts.type, "tmpfs");
+    assert(sce_mount_shape(&opts, 3, 0) == EINVAL);
+    assert(sce_mount_shape(&opts, 7, 0) == EOPNOTSUPP);
     return 0;
 }
 '''
@@ -158,13 +180,16 @@ int main(void)
     add(4, "/jails/sony/tmp/white space", "nullfs", true);
     add(5, "/jails/sony/tmp/tab\tname", "nullfs", true);
     add(6, "/jails/sony/tmp/line\nname", "nullfs", true);
-    add(7, "/jails/sony/tmp/alias\\057/child", "nullfs", true);
+    add(7, "/jails/sony/tmp/alias\\057/child", "devfs", true);
     add(8, "/jails/sony/a", "nullfs", true);
     assert(sce_mount_release(false, &td) == EBUSY && removed == 0);
-    /* Foreign nullfs is not owned merely because it lies under the root. */
-    add(9, "/jails/sony/foreign\nname", "nullfs", false);
-    assert(sce_mount_release(true, &td) == EBUSY && removed == 0);
-    TAILQ_REMOVE(&mountlist, &mounts[9], mnt_list);
+    /* Neither filesystem is owned merely because it lies under the root. */
+    const char *types[] = {"nullfs", "devfs"};
+    for (int i = 0; i < 2; i++) {
+        add(9, "/jails/sony/foreign\nname", types[i], false);
+        assert(sce_mount_release(true, &td) == EBUSY && removed == 0);
+        TAILQ_REMOVE(&mountlist, &mounts[9], mnt_list);
+    }
     struct vnode root = {VV_ROOT, &mounts[1]};
     struct vnode leaf = {VV_ROOT, &mounts[3]};
     assert(sce_mount_unmount_ref(&root, &root) == NULL);

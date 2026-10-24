@@ -166,7 +166,7 @@ class = "adapter"
 overrides_freebsd = true
 override_reason = "Sony system-only unmount of adapter-owned identities within the caller's jail"
 proto = "int orbis_unmount(_In_z_ const char *path, int flags);"
-status = "partial" # ASSUMED zero flags, tracked nullfs only; READ/MEASURED S24 r51 LNC cleanup. docs/research/t2-nmount.md
+status = "partial" # ASSUMED zero flags, tracked nullfs/devfs only; READ/MEASURED S24 r51/r54 LNC cleanup/setup. docs/research/t2-nmount.md
 test = "tests/orbis/images/nmount.c#unmount system Sony removes its tracked alias"
 
 [[syscall]]
@@ -1396,9 +1396,9 @@ name = "nmount"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.3YnXspQNyw8"   # no stub; export 3YnXspQNyw8 reaches only syscall 378
 class = "adapter"
 overrides_freebsd = true
-override_reason = "Sony system-only confined nullfs aliases; no general jail mount privilege"
+override_reason = "Sony system-only confined nullfs and filtered devfs mounts; no general jail mount privilege"
 proto = "int orbis_nmount(_In_ struct iovec *iovp, unsigned int iovcnt, int flags);"
-status = "partial" # READ SysCore target=/data; ProcessStarter target=app directory; nullfs only, system jail root only. docs/research/t2-nmount.md
+status = "partial" # READ nullfs aliases and LNC four-iovec devfs request; native devfs with jail ruleset, zero flags only; system jail root only. docs/research/t2-nmount.md
 test = "tests/orbis/images/nmount.c#nmount system Sony measured aliases expose content"
 
 [[syscall]]

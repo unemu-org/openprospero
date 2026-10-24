@@ -1,12 +1,13 @@
 # T2 — confined Orbis nmount (378) and unmount (22)
 
-2026-10-24; PS4 11.00; branch `t2/nmount`. No retail kernel code was read.
+2026-10-24; PS4 11.00; branches `t2/nmount`, extended by `t2/nmount2`.
+No retail kernel code was read.
 **READ** means original Sony userspace under
 `~/src/orbkit-dev/obj/ps4fw-11.00/11.00`, described below in our own words.
 **MEASURED** means the supplied S24 records or explicitly identified FreeBSD
 VM results. **ASSUMED** marks compatibility policy, rather than retail semantics.
 
-## Complete S24 call census
+## Complete S24 r50 call census
 
 Capture: `~/src/orbkit-dev/obj/s24/runs/r50-ipmi46/{trace,terminal}.txt`.
 There are **285** individual `nosys 378` events: **1** from SysCore (PID 1050)
@@ -35,6 +36,69 @@ The key lengths in both arrays are seven bytes including NUL. Values include
 NUL too: SysCore's type/source/destination lengths are 7/6/11; ShellUI's are
 7/25/32. Each amd64 iovec occupies 16 bytes. No tmpfs request is established
 by this capture.
+
+## S24 r54: application sandbox devices
+
+**MEASURED OpenProspero:** `obj/s24/runs/r54-sbx/trace.txt:5623,7473,8674`
+shows ShellCore pid 1057 calling 378 with four iovecs and flags zero, returning
+EINVAL. `klog.txt:1` reports the old minimum-count rejection.
+`terminal.txt:168–172` identifies `fstype=devfs`, `target=(null)`,
+`fspath=/mnt/sandbox/NPXS20001_000/dev`, then processMount/mount error
+`0x80020016` and initializeMountRoot error `0x80940006`. The destination
+is created immediately before the call and removed after failure.
+
+| Option pairs, in order (READ) | Source | Destination (MEASURED) | Flags/count (READ and MEASURED) |
+|---|---|---|---|
+| `fstype=devfs`, `fspath=/mnt/sandbox/NPXS20001_000/dev` | **None**: neither `target` nor `from` exists | `/mnt/sandbox/NPXS20001_000/dev` | `0`, **4** |
+
+**READ Sony userspace, in our own words:** in the same 11.00 ShellCore image
+fingerprinted below, initializeMountRoot calls its sandbox-type query at
++0x31ef60, then supplies the `devfs` and `/dev` strings (+0xf0dfea,
++0xf0dff0), a NULL source and zero flags to +0x3169b0 at +0x31efd0.
+That helper appends `/dev` to its application's sandbox root and calls
+processMount at +0x316ad8. ProcessMount (+0x316d00) creates the destination,
+adds the terminated `fstype` name/value, then `fspath` name/value. The NULL
+source skips its `target` pair; the non-union branch, unset budget selector
+(-1) and false role flag add no other pairs. +0x317245 sends the vector to
+the nmount import (+0xe1e420). The key lengths are 7/7 and value lengths
+6/31 bytes including NUL, respectively; amd64 iovecs are 16 bytes.
+No original code listings or bytes are reproduced here.
+
+**READ conclusion:** the requested retail filesystem here is **devfs**,
+the application's device namespace. This request neither mounts the sandbox
+root itself nor requests tmpfs, a source-backed nullfs root, PFS or a package
+filesystem. The root directory was already prepared. Devfs setup precedes
+the type-dependent root-table mounts. **MEASURED-CONSOLE** in
+[t2-fs-sandbox-type.md](t2-fs-sandbox-type.md#retail-probe-result-2026-10-24):
+the owner's 607 probe returned sandbox byte zero for NPXS20001; that probe
+does not measure retail devfs contents or privileged ShellCore's full reply.
+
+**ASSUMED compatibility policy / ADR-010:** use native **devfs**, with
+its `ruleset` option supplied internally from a locked snapshot of the original jail's
+`pr_devfs_rsnum` before borrowing mount credentials. Zero (unfiltered) is
+refused with EPERM. Host-configured ruleset 100 is the existing Sony device
+policy; native devfs also applies per-prison device visibility on lookup.
+No userspace ruleset/source controls or general jail mount permission are
+added. This uses the existing FreeBSD filesystem, with no new service.
+Retail device contents are not claimed equivalent to the implemented subset.
+
+Only exactly `fstype=devfs` plus `fspath`, with flags zero, is admitted.
+The destination must pass the existing path validator and have the form
+`/mnt/sandbox/<one nonempty component>/dev`; this component is not a new
+title-identity claim. Extra/duplicate fields, source aliases and all flags
+are refused, as are other destination shapes. Namei remains jailed even
+through symlinks. Nosuid/nocover, mount publication identity tracking and
+busy-unmount behavior are the same as for directory aliases. Lifecycle
+cleanup admits owned devfs in addition to owned nullfs, removes children
+before fixed devfs/root, and still refuses either filesystem when foreign.
+All other filesystem requests retain their prior refusals.
+
+**MEASURED FreeBSD candidate check:** the initial nullfs-over-jailed-`/dev`
+candidate passed mount, filtering and open checks, but `/dev/null` writes
+failed. Native device file operations consult the opened vnode's device
+identity; this revision's nullfs upper vnode does not supply it. That
+candidate was discarded. Native devfs is required for functional device I/O;
+the final VM validation below includes an actual null-device write.
 
 ## Userspace reading and conditional callers
 
@@ -116,12 +180,14 @@ The existing path-based authinfo trust model remains: a supervisor must
 protect system executables from replacement. This change does not establish
 cryptographic identity or repair the current shared writable root layout.
 
-The adapter copies a bounded even vector (6–8 entries) and every name/value
-before mounting. It accepts exactly `fstype`, `fspath`, and one of
+The adapter copies a bounded even vector (4–8 entries) and every name/value
+before mounting. Directory aliases accept exactly `fstype`, `fspath`, and one of
 `target`/`from`; duplicate names, duplicate source aliases, missing fields,
 embedded NULs, unterminated or overlong strings, extra options and unsupported
-flags give EINVAL. Bad pointers give EFAULT. Only `nullfs` is supported;
-other valid type strings give EOPNOTSUPP. Absolute non-root paths are required;
+flags give EINVAL. Bad pointers give EFAULT. Directory aliases require
+`nullfs`; other complete source-bearing type requests give EOPNOTSUPP.
+The source-less devfs exception and stricter shape are described above.
+Absolute non-root paths are required;
 explicit dot components, recursive `jails` components, the literal `/dev`
 namespace, backslashes, whitespace and control bytes give EPERM. Remaining
 name lookup and mount errors propagate.
@@ -145,7 +211,8 @@ and drops the duplicate on both success and failure. The filesystem name,
 paths and flags have all been validated before that scope. The process
 credential, all other threads, jail parameters, jailed lookup roots and
 native syscall dispatch are untouched. Native jailed mount/unmount remain
-refused. No general `allow.mount` or `allow.mount.nullfs` is granted.
+refused. No general `allow.mount`, `allow.mount.nullfs` or `allow.mount.devfs`
+is granted.
 
 ## S24 r51 cleanup and data-tree correction
 
@@ -179,7 +246,7 @@ get EPERM before any user-memory access. Only zero flags are accepted
 (EINVAL for force, by-fsid, recursive, deferred or other flags). The path
 uses the same bounded absolute-path validation as nmount and native jailed
 namei, including absolute symlink confinement. Bad pointers give EFAULT;
-lookup errors propagate. A non-mount-root leaf, jail root, devfs, or any
+lookup errors propagate. A non-mount-root leaf, jail root, the fixed `/dev`, or any
 foreign mount is refused with EPERM. Mount 21 remains withheld/ENOSYS.
 
 The locked resolved vnode must name an adapter-owned mount object **and**
@@ -332,18 +399,75 @@ separate integration capture.
 Successful mount fixtures do not establish ShellUI launch, graphics or T2
 acceptance. New request shapes need their own userspace evidence and tests.
 
+## nmount2 validation (2026-10-24)
+
+**MEASURED FreeBSD / host**, scratch `/private/tmp/op-nmount2`:
+
+- `TMPDIR=/private/tmp python3 -m unittest discover -s tests/orbis`:
+  **580 tests, OK, five skips**. The six nmount host tests are not skipped.
+  Production shape/string helpers run under ASan/UBSan; production cleanup
+  checks owned devfs, foreign devfs/nullfs, identity reuse and child ordering.
+- `python3 -m unittest discover -s tools/contracts`: **112 tests, OK**.
+  `python3 tools/contracts/contracts.py check`: **365 syscalls, 34 structs,
+  OK**. `git diff --check`: passed.
+- All **42** module translation units compile and link with the existing
+  OPENPROSPERO kernel flags, using read-only FreeBSD source/build inputs.
+- Focused command:
+
+  ```sh
+  TMPDIR=/private/tmp IMAGE=/private/tmp/op-nmount2/openprospero.qcow2 \
+    QEMU=/private/tmp/op-fs-sandbox/qemu-offline.py PERSIST=1 \
+    python3 tests/orbis/run.py --out /private/tmp/op-nmount2 \
+      --no-build --no-image --only nmount
+  ```
+
+  **10/10 checks, 243 guest assertions, zero failures**; exit **5** is the
+  expected passing partial run, not a full merge gate. The fixture checks
+  device I/O, hidden host memory/I/O/disk nodes, Sony devices, zero-ruleset
+  refusal, extra/source/ruleset/duplicate/malformed options, flags and path
+  restrictions. Smaller-jail native devfs and absolute destination symlink
+  tests pass, including refusal to cover the jail root. Busy removal retains
+  ownership; successful unmount restores the underlying directory. Native
+  jailed mounts/unmounts remain refused and thread privileges are restored.
+  Stop removes every owned descendant, restart has no stale mounts, and all
+  three request shapes succeed again. Existing nullfs tests remain enabled.
+  Native devfs statfs masks flags other than MNT_IGNORE, so the mount-table
+  check verifies its type; the adapter still supplies mandatory nosuid/nocover.
+- Clean shutdown, uptime **one minute**. The QEMU wrapper removes network
+  devices/backends and adds `-nic none`. Scratch payload UFS and writable
+  qcow2 overlay, plus private payload staging, were deleted. The backing
+  image and normal build outputs were not changed. Logs remain in the scratch
+  directory: `host-tests.log`, `contract-tests.log`, `contracts-check.log`,
+  `module-build.log`, `vm-run.log`, `results.log`, `console.log`, `cleanup.log`.
+
+Final module SHA-256:
+`55d9788103d53ad86dd668ef597c51066a9e7c350609966d78d189ec831e7f63`.
+Sony-typed nmount fixture SHA-256:
+`3e70c0aaf36773afd557e78017b31f2b57397db79469e98d25b465a725a7fe15`.
+
+## S24 re-run — supervisor to fill
+
+No original Sony S24 re-run was performed for `t2/nmount2`. Record the run
+directory, ShellCore pid, four-iovec devfs result, subsequent processMount
+requests, cleanup results and next launch boundary here. In particular, do
+not infer successful initializeMountRoot or ShellUI launch from our synthetic
+FreeBSD fixture. Root-table nullfs requests reached after this devfs mount
+may require separate evidence and policy review.
+
 ## Proposed chapter 07 amendment (not applied)
 
 > Orbis syscall 378 admits bounded, validated nullfs directory aliases from
 > Sony system profiles running as root in the personality jail. Titles cannot
 > mount. The jail retains `allow.mount=false`: only this adapter borrows mount
 > credentials for its native kernel mount, with jailed source and destination
-> lookup roots preserved. Both observed 11.00 requests use `target`: SysCore
+> lookup roots preserved. Both r50 directory-alias requests use `target`: SysCore
 > aliases `/data` at `/user/data`, and ShellCore's ProcessStarter aliases
 > `/system_ex/app/NPXS20001` at `/mnt/sandbox/NPXS20001_000/app0` for ShellUI.
+> LNC also requests a source-less devfs at its application's sandbox `/dev`;
+> that exact zero-flag shape mounts native devfs with the jail's nonzero ruleset.
 > Native nullfs supplies the content view and requested read-only/no-exec
 > semantics; nosuid and nocover are mandatory. Unknown types/options, unsafe
-> paths and remount flags are refused with diagnostics. No tmpfs, device,
+> paths and remount flags are refused with diagnostics. No tmpfs, unfiltered-device,
 > unionfs or package-filesystem fallback is implied.
 >
 > Orbis syscall 22 permits system Sony jail root to remove only an adapter-
@@ -352,7 +476,7 @@ acceptance. New request shapes need their own userspace evidence and tests.
 > provisions persistent `/data` and the `/user/data` mountpoint before launch.
 >
 > The jail root is itself a mount point. Its lifecycle wrapper owns all
-> adapter-created descendant nullfs aliases by mount identity, removes them
+> adapter-created descendant nullfs/devfs mounts by mount identity, removes them
 > before devfs/root at stop, retries ordinary busy unmounts under its existing deadline, and refuses stale
 > mounts at restart. The current shared host-file layout and system-identity
 > provisioning remain separate supervisor responsibilities.
@@ -361,6 +485,9 @@ acceptance. New request shapes need their own userspace evidence and tests.
 
 | Input | SHA-256 |
 |---|---|
+| S24 r54 trace.txt | `a615acfcbcc2983480910ea4016a95ec78c0285fa44504a209fe0433c227688b` |
+| S24 r54 terminal.txt | `b87fab62af2ffce7c57d6960d93b466749896b0dd0b4f32231028ae9d957bd29` |
+| S24 r54 klog.txt | `65ee8ced1b21e421820d6d212680a1fdde798f27a522933497cb0c51516557f8` |
 | S24 r51 trace.txt | `d8fe806d29ff600bcf0fc4aae4238f753d4dc7313864089b4b870fdf2fdb5d8d` |
 | S24 r51 terminal.txt | `5cb8a459598bf7e5f5182ab9937f2b0e4981414f8b287d37bc3e9c8eb1e80448` |
 | S24 r50 trace.txt | `b0829d6093c24f5329ffbd6acd31459a7410533de8f28f771932ea3e187a2158` |

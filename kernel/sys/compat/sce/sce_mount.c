@@ -1,6 +1,6 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * 22/378: the directory aliases requested by SysCore and SceLncService.
+ * 22/378: confined nullfs and devfs mounts for SysCore and SceLncService.
  * Evidence, supported subset and privilege scope: docs/research/t2-nmount.md.
  */
 #include <sys/param.h>
@@ -160,8 +160,11 @@ sce_mount_release(bool release, struct thread *td)
 				continue;
 			type = mp->mnt_stat.f_fstypename;
 			dev = strcmp(path, "/jails/sony/dev") == 0;
-			if (!release || strcmp(type, dev ? "devfs" : "nullfs") != 0 ||
-			    (!base && !dev && !sce_mount_owned(mp))) {
+			if (!release ||
+			    (base && strcmp(type, "nullfs") != 0) ||
+			    (dev && strcmp(type, "devfs") != 0) ||
+			    (!base && !dev && (!sce_mount_owned(mp) ||
+			    (strcmp(type, "nullfs") != 0 && strcmp(type, "devfs") != 0)))) {
 				error = EBUSY;
 				break;
 			}
@@ -235,7 +238,7 @@ sce_mount_path(const char *path)
 	const char *p, *end;
 	size_t len;
 
-	/* Neither measured caller needs control bytes, whitespace or backslashes. */
+	/* No supported request needs control bytes, whitespace or backslashes. */
 	for (p = path; *p != '\0'; p++) {
 		if ((unsigned char)*p <= ' ' || *p == '\\' ||
 		    (unsigned char)*p == 0x7f)
@@ -260,6 +263,34 @@ sce_mount_path(const char *path)
 	return (true);
 }
 
+/* LNC's source-less devfs request has no ruleset/source controls.
+ * Only a direct application's dev leaf is admitted, with no extra options. */
+static int
+sce_mount_shape(struct sce_mount_options *opts, u_int seen, int flags)
+{
+	const char *leaf;
+	static const char prefix[] = "/mnt/sandbox/";
+
+	if (strcmp(opts->type, "devfs") == 0) {
+		if (seen != 3 || flags != 0)
+			return (EINVAL);
+		if (!sce_mount_path(opts->path) ||
+		    strncmp(opts->path, prefix, sizeof(prefix) - 1) != 0)
+			return (EPERM);
+		leaf = strchr(opts->path + sizeof(prefix) - 1, '/');
+		if (leaf == NULL || strcmp(leaf, "/dev") != 0)
+			return (EPERM);
+		return (0);
+	}
+	if (seen != 7)
+		return (EINVAL);
+	if (strcmp(opts->type, "nullfs") != 0)
+		return (EOPNOTSUPP);
+	if (!sce_mount_path(opts->path) || !sce_mount_path(opts->from))
+		return (EPERM);
+	return (0);
+}
+
 int
 sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 {
@@ -271,6 +302,7 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	struct ucred *saved, *mountcred;
 	struct pwd *pwd;
 	char name[16], *value;
+	char ruleset[6];
 	size_t size;
 	u_int i, bit, seen;
 	int error;
@@ -284,7 +316,7 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 		sce_unsupported(td, "nmount", "system jail root required: EPERM");
 		return (EPERM);
 	}
-	if (uap->iovcnt < 6 || uap->iovcnt > SCE_MOUNT_IOVS ||
+	if (uap->iovcnt < 4 || uap->iovcnt > SCE_MOUNT_IOVS ||
 	    (uap->iovcnt & 1) != 0 ||
 	    (uap->flags & ~(MNT_RDONLY | MNT_NOSUID | MNT_NOEXEC)) != 0) {
 		sce_unsupported(td, "nmount", "iovcnt %u flags %#x: EINVAL",
@@ -322,13 +354,19 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 		seen |= bit;
 		error = sce_mount_string(&iov[i + 1], value, size);
 	}
-	if (error == 0 && seen != 7)
-		error = EINVAL;
-	if (error == 0 && strcmp(opts->type, "nullfs") != 0)
-		error = EOPNOTSUPP;
-	if (error == 0 && (!sce_mount_path(opts->path) ||
-	    !sce_mount_path(opts->from)))
-		error = EPERM;
+	if (error == 0)
+		error = sce_mount_shape(opts, seen, uap->flags);
+	/* Borrowing prison0 must not discard the jail's device filtering.
+	 * Zero means no filtering: refuse it rather than creating a host view.
+	 * Only the host controls this jail parameter and its ruleset contents. */
+	if (error == 0 && strcmp(opts->type, "devfs") == 0) {
+		prison_lock(td->td_ucred->cr_prison);
+		if (td->td_ucred->cr_prison->pr_devfs_rsnum == 0)
+			error = EPERM;
+		snprintf(ruleset, sizeof(ruleset), "%u",
+		    (u_int)td->td_ucred->cr_prison->pr_devfs_rsnum);
+		prison_unlock(td->td_ucred->cr_prison);
+	}
 	if (error != 0)
 		goto out;
 
@@ -345,9 +383,13 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 		error = EPERM;
 		goto out;
 	}
-	ma = mount_arg(NULL, "fstype", "nullfs", -1);
+	ma = mount_arg(NULL, "fstype", opts->type, -1);
 	ma = mount_arg(ma, "fspath", opts->path, -1);
-	ma = mount_arg(ma, "from", opts->from, -1);
+	if (strcmp(opts->type, "devfs") == 0) {
+		ma = mount_arg(ma, "ruleset", ruleset, -1);
+	} else {
+		ma = mount_arg(ma, "from", opts->from, -1);
+	}
 	/* All options are now private kernel strings. Borrow only this thread's
 	 * mount credentials; neither p_ucred nor prison allow flags change.
 	 * The root must itself be a mount root, as in the sony lifecycle.

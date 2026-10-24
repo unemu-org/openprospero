@@ -12,6 +12,9 @@ static void pair(int i, const char *key, const char *value)
 }
 static void options(const char *type, const char *dest, const char *key, const char *source)
 { pair(0,"fstype",type); pair(2,"fspath",dest); pair(4,key,source); }
+static const char *devpath = "/mnt/sandbox/NPXS20001_000/dev";
+static void devices(const char *dest)
+{ pair(0,"fstype","devfs"); pair(2,"fspath",dest); }
 static int content(const char *path)
 {
     char buf[8] = {0};
@@ -31,6 +34,8 @@ int main(u64 *stack)
         check(error(S(378,opts,6,0),1), "nmount title Sony process is refused with EPERM");
         check(error(S(378,1,6,0),1), "nmount title is refused before copying options");
         check(error(S(22,1,0,0),1), "unmount title is refused before copying path");
+        devices(devpath);
+        check(error(S(378,opts,4,0),1), "nmount title cannot publish sandbox devices");
         return failures;
     }
     if (equal(mode,"ordinary-root")) {
@@ -51,6 +56,72 @@ int main(u64 *stack)
         check(error(S(22,"/escape",0,0),2), "unmount absolute symlink stays inside the smaller jail");
         check(error(S(22,"/root-alias",0,0),1), "unmount symlink cannot remove the jail root");
         check(!content("/tmp/orbis-nmount-outside/marker"), "nmount outside sentinel remains invisible");
+        devices(devpath);
+        check(error(S(378,opts,4,0),1), "nmount devfs refuses jail without a filtering ruleset");
+        return failures;
+    }
+    if (equal(mode,"confined-devfs")) {
+        devices(devpath);
+        check(success(S(378,opts,4,0)), "nmount native devfs stays inside smaller jail");
+        i64 fd = S(5,"/mnt/sandbox/NPXS20001_000/dev/null",2,0);
+        check(success(fd) && success(S(4,fd,"x",1)), "nmount confined devfs device I/O works");
+        close_fd(fd);
+        check(success(S(22,devpath,0,0)), "unmount confined native devfs succeeds");
+        devices("/mnt/sandbox/escape/dev");
+        check(error(S(378,opts,4,0),2), "nmount native devfs destination symlink stays jailed");
+        devices("/mnt/sandbox/root/dev");
+        check(error(S(378,opts,4,0),16), "nmount native devfs symlink cannot cover jail root");
+        return failures;
+    }
+    if (equal(mode,"devfs")) {
+        const char *underlay = "/mnt/sandbox/NPXS20001_000/dev/underlay";
+        devices(devpath);
+        check(success(S(378,opts,4,0)) && !content(underlay),
+              "nmount LNC devfs request publishes jailed devices");
+        check(error(S(378,opts,4,0),16), "nmount devfs refuses stacking");
+        i64 fd = S(5,"/mnt/sandbox/NPXS20001_000/dev/null",2,0);
+        check(success(fd) && success(S(4,fd,"x",1)), "nmount devfs null device works");
+        check(error(S(22,devpath,0,0),16), "unmount busy devfs stays tracked");
+        close_fd(fd);
+        fd = S(5,"/mnt/sandbox/NPXS20001_000/dev/dipsw",0,0);
+        check(success(fd), "nmount devfs retains Sony device visibility");
+        close_fd(fd);
+        const char *hidden[] = {"/mnt/sandbox/NPXS20001_000/dev/mem",
+            "/mnt/sandbox/NPXS20001_000/dev/kmem", "/mnt/sandbox/NPXS20001_000/dev/io",
+            "/mnt/sandbox/NPXS20001_000/dev/vtbd0"};
+        for (int i = 0; i < 4; i++)
+            check(error(S(5,hidden[i],0,0),2), "nmount devfs preserves hidden host devices");
+        check(success(S(22,devpath,0,0)) && content(underlay),
+              "unmount devfs restores underlying directory");
+        check(error(S(22,devpath,0,0),1), "unmount devfs identity cannot be reused");
+        check(success(S(378,opts,4,0)), "nmount devfs remount is tracked for lifecycle cleanup");
+        int hostname[] = {1,10};
+        check(error(C(202,hostname,2,0,0,"openprospero",12),1),
+              "nmount devfs restores calling thread jail privileges");
+        check(error(S(378,opts,4,1),22) && error(S(378,opts,4,8),22),
+              "nmount devfs refuses flags");
+        pair(4,"target","/dev");
+        check(error(S(378,opts,6,0),22), "nmount devfs refuses source options");
+        pair(4,"ruleset","0");
+        check(error(S(378,opts,6,0),22), "nmount devfs refuses ruleset control");
+        pair(4,"export","host");
+        check(error(S(378,opts,6,0),22), "nmount devfs refuses extra options");
+        devices(devpath); pair(2,"fstype","devfs");
+        check(error(S(378,opts,4,0),22), "nmount devfs refuses duplicate fields");
+        devices(devpath); opts[3].len--;
+        check(error(S(378,opts,4,0),22), "nmount devfs refuses unterminated path");
+        devices(devpath);
+        check(error(S(378,1,4,0),14), "nmount devfs bad iov pointer gives EFAULT");
+        const char *bad[] = {"/dev", "/tmp/nmount-target", "/mnt/sandbox/a/b/dev",
+            "/mnt/sandbox/../dev", "/jails/sony/mnt/sandbox/a/dev"};
+        for (int i = 0; i < 5; i++) {
+            devices(bad[i]);
+            check(error(S(378,opts,4,0),1), "nmount devfs refuses other destinations");
+        }
+        pair(0,"fstype","nullfs");
+        check(error(S(378,opts,4,0),22), "nmount four iovecs do not relax nullfs requirements");
+        pair(0,"fstype","tmpfs");
+        check(error(S(378,opts,4,0),22), "nmount source-less tmpfs remains refused");
         return failures;
     }
     if (equal(mode,"diagnostics")) {
