@@ -303,7 +303,7 @@ int main(void)
     def test_destination_symlinks_and_ancestor_rename(self):
         production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
         helpers = production[production.index("static int\nsce_mount_walk"):production.index(
-            "#include <compat/sce/sce_mount_vfs.h>")]
+            "/* Match orbis-console.sh")]
         double = (REPO / "tests/orbis/host/nmount_destination.c").read_text()
         with tempfile.TemporaryDirectory(prefix="orbis-nmount-destination-") as tmp:
             source, exe = Path(tmp, "test.c"), Path(tmp, "test")

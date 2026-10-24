@@ -1187,6 +1187,10 @@ def guest_checks(r, manifest):
         r.check("Orbis application sandbox preparation and native confinement",
                 rc_of(o).get("app-sandbox-rc") == 0 and "FAIL " not in o and
                 line_in(o, "sandbox: source preparation, native chroot and synthetic exec PASS"), o)
+        r.check("Orbis sandbox console and deci share jail terminals and drained output",
+                rc_of(o).get("app-sandbox-rc") == 0 and "FAIL " not in o and
+                line_in(o, "sandbox: terminal identities, modes and hidden host console PASS") and
+                line_in(o, "sandbox: Sony console and deci markers reached jail drains PASS"), o)
 
     if r.group("net_init"):
         o = r.sh(f"{J} ./net_init; echo net-init-rc=$?")

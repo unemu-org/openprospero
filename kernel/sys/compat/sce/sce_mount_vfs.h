@@ -188,9 +188,18 @@ sce_mount_vnode(
 	 */
 	error1 = 0;
 	unmounted = true;
-	if ((error = VFS_MOUNT(mp)) != 0 ||
-	    (error1 = VFS_STATFS(mp, &mp->mnt_stat)) != 0 ||
-	    (error1 = VFS_ROOT(mp, LK_EXCLUSIVE, &newdp)) != 0) {
+	error = VFS_MOUNT(mp);
+	if (error == 0)
+		error1 = VFS_STATFS(mp, &mp->mnt_stat);
+	if (error == 0 && error1 == 0)
+		error1 = VFS_ROOT(mp, LK_EXCLUSIVE, &newdp);
+	if (error == 0 && error1 == 0 &&
+	    strcmp(vfsp->vfc_name, "devfs") == 0) {
+		error1 = sce_mount_devfs_links(newdp, td);
+		if (error1 != 0)
+			vput(newdp);
+	}
+	if (error != 0 || error1 != 0) {
 		rootvp = NULL;
 		if (error1 != 0) {
 			MPASS(error == 0);

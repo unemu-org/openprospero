@@ -18,6 +18,7 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/sx.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/ucred.h>
 #include <sys/uio.h>
@@ -459,6 +460,45 @@ sce_mount_beneath(struct vnode *vp, struct vnode *root)
 	error = vp == root ? 0 : EPERM;
 	vrele(vp);
 	return (error);
+}
+
+/* Match orbis-console.sh and devfs.orbis.rules: these are relative links to
+ * the existing jail-owned A sides, never aliases of the host console or B.
+ * Rules set the target modes (0600/0666) on every devfs instance. Native
+ * devfs_symlink covers the hidden console cdev without unhiding it.
+ * Called on the locked, unpublished devfs root with mount credentials;
+ * failure tears down the whole new mount through native rollback. */
+static int
+sce_mount_devfs_links(struct vnode *root, struct thread *td)
+{
+	static const char * const names[] = {
+		"console", "deci_stdin", "deci_stdout", "deci_stderr"
+	};
+	struct componentname cn;
+	struct vattr va;
+	struct vnode *link;
+	const char *target;
+	u_int i;
+	int error;
+
+	bzero(&cn, sizeof(cn));
+	cn.cn_nameiop = CREATE;
+	cn.cn_flags = ISLASTCN;
+	cn.cn_cred = td->td_ucred;
+	VATTR_NULL(&va);
+	va.va_type = VLNK;
+	va.va_mode = ACCESSPERMS;
+	for (i = 0; i < nitems(names); i++) {
+		cn.cn_nameptr = __DECONST(char *, names[i]);
+		cn.cn_namelen = strlen(names[i]);
+		target = i == 0 ? "nmdm-orbis-sony-consoleA" :
+		    "nmdm-orbis-sony-deciA";
+		error = VOP_SYMLINK(root, &link, &cn, &va, target);
+		if (error != 0)
+			return (error);
+		vput(link);
+	}
+	return (0);
 }
 
 #include <compat/sce/sce_mount_vfs.h>

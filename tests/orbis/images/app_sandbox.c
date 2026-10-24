@@ -16,10 +16,11 @@ static int equal(const char *a, const char *b)
 static u64 length(const char *s) { u64 n=0; while (s[n]) n++; return n; }
 static int mount_view(const char *from, const char *to)
 {
-    const char *v[] = {"fstype","nullfs","target",from,"fspath",to};
+    const char *v[] = {"fstype",from ? "nullfs" : "devfs","fspath",to,"target",from};
+    int count=from ? 6 : 4;
     struct fb_iovec iov[6];
-    for (int i=0; i<6; i++) iov[i]=(struct fb_iovec){(void *)v[i],length(v[i])+1};
-    int ok=success(S(378,iov,6,0));
+    for (int i=0; i<count; i++) iov[i]=(struct fb_iovec){(void *)v[i],length(v[i])+1};
+    int ok=success(S(378,iov,count,0));
     if (ok) {
         /* Journal each successful mount, including partial setup failures. */
         out("sandbox-owned-mount: "); out(to); out("\n");
@@ -33,11 +34,34 @@ static int exists(const char *name)
     if (ok) close_fd(fd);
     return ok;
 }
+static void terminals(void)
+{
+    const char *paths[]={"/dev/console","/dev/deci_stdin",
+                         "/dev/deci_stdout","/dev/deci_stderr"};
+    const char *markers[]={"OP-SANDBOX-CONSOLE\n",0,
+                          "OP-SANDBOX-STDOUT\n","OP-SANDBOX-STDERR\n"};
+    int modes[]={2,0,1,1}, ok=1;
+    for (unsigned i=0; i<4; i++) {
+        i64 fd=S(5,paths[i],modes[i],0);
+        if (!success(fd)) { ok=0; continue; }
+        if (markers[i]) {
+            i64 n=S(4,fd,markers[i],length(markers[i]));
+            ok &= success(n) && n==(i64)length(markers[i]);
+        }
+        close_fd(fd);
+    }
+    check(ok,"sandbox Sony process opens console and deci nodes and writes markers");
+    check(error(S(5,"/dev/nmdm-orbis-sony-consoleB",0,0),2) &&
+          error(S(5,"/dev/nmdm-orbis-sony-deciB",0,0),2) &&
+          error(S(5,"/dev/mem",0,0),2) && error(S(5,"/dev/vtbd0",0,0),2),
+          "sandbox devfs keeps B sides and host memory and disk hidden");
+}
 int main(u64 *stack)
 {
     char **argv=(char **)(stack+1);
     const char *mode=stack[0]>1 ? argv[1] : "title";
     if (equal(mode,"after")) {
+        terminals();
 #ifdef APP_SANDBOX_DYNAMIC
         check(bootdep_value()==0x53454c46,
               "sandbox dynamic runtime bootstrap and executable import binding succeed");
@@ -71,8 +95,9 @@ int main(u64 *stack)
     check(mount_view("/system_ex/app/NPXS20001",
                     "/mnt/sandbox/NPXS20001_000/app0") &&
           mount_view("/system/common/sandbox-fixture-lib",
-                    "/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common/lib"),
-          "sandbox fixture publishes app0 and system libraries through nmount");
+                    "/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common/lib") &&
+          mount_view(0,"/mnt/sandbox/NPXS20001_000/dev"),
+          "sandbox fixture publishes app0 and system libraries and devfs through nmount");
     check(error(S(61,root,0,0),1),"61 requires process-local 600 preparation");
     i64 pid=S(2,0,0,0);
     check(success(pid),"sandbox Sony copying fork succeeds");
@@ -135,6 +160,8 @@ int main(u64 *stack)
               "61 native lookup refuses invalid missing and nondirectory roots");
         check(success(S(61,root,0,0)) && success(S(12,"/",0,0)),
               "61 native chroot and chdir enter the application root");
+        if (failures) return 1;
+        terminals();
         if (failures) return 1;
         char *args[]={"/app0/eboot.bin","after",0};
         S(59,args[0],args,0);

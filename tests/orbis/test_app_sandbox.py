@@ -144,14 +144,14 @@ class AppSandbox(unittest.TestCase):
     def test_guest_refuses_existing_mounts_and_cleans_only_journaled_mounts(self):
         script = (REPO / "tests/orbis/app_sandbox_guest.sh").read_text()
         # Run the real shell fixture with a mount table and Sony probe double.
-        cases = [(dest, 0, 0) for dest in ("app0", "yqDfRmVrtg/common/lib")]
+        cases = [(dest, 0, 0) for dest in ("app0", "yqDfRmVrtg/common/lib", "dev")]
         cases += [(None, count, status) for count, status in
-                  ((0, 1), (1, 1), (2, 1), (2, 0))]
+                  ((0, 1), (1, 1), (2, 1), (3, 1), (2, 0))]
         for occupied, created, status in cases:
             with self.subTest(occupied=occupied, created=created, status=status), \
                     tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
-                adjusted = re.sub(r'(?<![\w$/])/(?:system_ex|system|tmp|mnt/sandbox|jails/sony|root/orbis)(?=[/" $])',
+                adjusted = re.sub(r'(?<![\w$/])/(?:system_ex|system|tmp|mnt/sandbox|jails/sony|root/orbis|var/log)(?=[/" $])',
                                   lambda m: str(base) + m[0], script)
                 hook = base / "fixture.sh"
                 hook.write_text(adjusted)
@@ -165,8 +165,11 @@ class AppSandbox(unittest.TestCase):
                 bindir = base / "bin"
                 bindir.mkdir()
                 (base / "tmp").mkdir()
+                (base / "var/log").mkdir(parents=True)
+                for kind in ("console", "deci"):
+                    (base / f"var/log/orbis-sony-{kind}.log").touch()
                 root = str(base / "mnt/sandbox/NPXS20001_000")
-                destinations = [root + "/app0", root + "/yqDfRmVrtg/common/lib"]
+                destinations = [root + "/app0", root + "/yqDfRmVrtg/common/lib", root + "/dev"]
                 table = base / "table"
                 sentinel = (f"foreign /jails/sony{root}/{occupied} nullfs rw 0 0\n"
                             if occupied else "")
@@ -180,6 +183,7 @@ for arg do :; done
 [ "$arg" = system ] || exit 0
 if [ "$CREATED" -ge 1 ]; then echo "sandbox-owned-mount: $APP0"; fi
 if [ "$CREATED" -ge 2 ]; then echo "sandbox-owned-mount: $LIB"; fi
+if [ "$CREATED" -ge 3 ]; then echo "sandbox-owned-mount: $DEV"; fi
 exit "$STATUS"
 ''')
                 for cmd in bindir.iterdir():
@@ -188,19 +192,38 @@ exit "$STATUS"
                 result = subprocess.run(["sh", str(hook)], env=dict(
                     os.environ, PATH=f"{bindir}:{os.environ['PATH']}", TABLE=str(table),
                     UNMOUNTS=str(unmounts), CREATED=str(created), STATUS=str(status),
-                    APP0=destinations[0], LIB=destinations[1]), capture_output=True, text=True)
+                    APP0=destinations[0], LIB=destinations[1], DEV=destinations[2]),
+                    capture_output=True, text=True)
                 self.assertEqual(table.read_text(), sentinel)
                 seen = unmounts.read_text().splitlines() if unmounts.exists() else []
                 expected = [str(base / "jails/sony") + d
                             for d in reversed(destinations[:created])]
                 self.assertEqual(seen, expected, result.stdout + result.stderr)
-                self.assertEqual(result.returncode, 1 if occupied else status,
+                # A successful probe double without a devfs journal must fail
+                # the integration check, while still cleaning its own mounts.
+                self.assertEqual(result.returncode, 1,
                                  result.stdout + result.stderr)
                 if occupied:
                     self.assertIn("refuses existing mount:", result.stdout)
                     self.assertFalse((base / "system/sys").exists())
                 self.assertFalse((base / "system/sys/SceSysCore.elf").exists())
                 self.assertFalse(list((base / "tmp").glob("orbis-app-sandbox.*")))
+
+    def test_runner_requires_sandbox_terminal_evidence(self):
+        from unittest.mock import Mock
+        lines = ["app-sandbox-rc=0",
+                 "sandbox: source preparation, native chroot and synthetic exec PASS",
+                 "sandbox: terminal identities, modes and hidden host console PASS",
+                 "sandbox: Sony console and deci markers reached jail drains PASS"]
+        for missing in (None, *range(len(lines))):
+            r = Mock()
+            r.selected = None
+            r.group.side_effect = lambda name: name == "app_sandbox"
+            r.sh.return_value = "\n".join(s for i, s in enumerate(lines) if i != missing)
+            run.guest_checks(r, {"self": {"refused": {}}})
+            checks = {c.args[0]: c.args[1] for c in r.check.call_args_list}
+            self.assertEqual(checks["Orbis sandbox console and deci share jail terminals and drained output"],
+                             missing is None or missing == 1)
 
     def test_production_state_admission_errors_and_native_delegation(self):
         production = (REPO / "kernel/sys/compat/sce/sce_sandbox.c").read_text()
