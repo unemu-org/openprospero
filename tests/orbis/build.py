@@ -1038,6 +1038,7 @@ def main():
     shutil.copy2(os.path.join(HERE, "av_devices_guest.sh"), os.path.join(dest, "av_devices_guest.sh"))
     shutil.copy2(os.path.join(HERE, "vnet_guest.sh"), os.path.join(dest, "vnet_guest.sh"))
     shutil.copy2(os.path.join(HERE, "nmount_guest.sh"), os.path.join(dest, "nmount_guest.sh"))
+    shutil.copy2(os.path.join(HERE, "nmount_views.csv"), os.path.join(dest, "nmount_views.csv"))
     shutil.copy2(os.path.join(HERE, "jail_tree_guest.sh"), os.path.join(dest, "jail_tree_guest.sh"))
 
     # Hardening: invalid entry is now refused in structural preflight, before changing VM.

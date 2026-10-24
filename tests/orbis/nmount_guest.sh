@@ -40,13 +40,47 @@ test -d /jails/sony/data && test -d /jails/sony/user/data
 echo 'nmount: lifecycle supplied data source and target'
 mkdir -p /system_ex/app/NPXS20001 /mnt/sandbox/NPXS20001_000/app0 \
     /mnt/sandbox/NPXS20001_000/dev \
-    /tmp/nmount-target /tmp/nmount-readonly /tmp/orbis-nmount-outside
+    /tmp/nmount-target /mnt/sandbox/NPXS20001_000/readonly /tmp/orbis-nmount-outside
 printf 'nmount\n' > /data/marker
 printf 'nmount\n' > /system_ex/app/NPXS20001/marker
 printf 'nmount\n' > /tmp/orbis-nmount-outside/marker
 printf 'nmount\n' > /mnt/sandbox/NPXS20001_000/dev/underlay
 # These really exist on the host; the sandbox alias must keep them hidden.
 test -c /dev/mem && test -c /dev/vtbd0
+# The replay must never pass vacuously with a missing or empty payload.
+test -r /root/orbis/nmount_views.csv
+test "$(grep -c '^nullfs,' /root/orbis/nmount_views.csv)" -eq 43
+# Replay every reached type-0 view and the READ continuation. All mountpoints
+# are prepared before the first mount, as LNC does on retail.
+while IFS=, read -r type source dest mode flags evidence; do
+    [ "$type" = nullfs ] || continue
+    mkdir -p "$source" "$dest"
+    printf 'nmount\n' > "$source/view-marker"
+done < /root/orbis/nmount_views.csv
+views() {
+    # READ continuations are checked independently: some destinations lie
+    # inside the later /user or /system_ex view of that very same source.
+    for phase in READ MEASURED; do
+        while IFS=, read -r type source dest mode flags evidence; do
+            [ "$type" = nullfs ] || continue
+            case "$evidence" in "$phase"*) ;; *) continue ;; esac
+            keep=keep; [ "$phase" != READ ] || keep=remove
+            timeout -k 2 15 jexec sony /system/vsh/SceShellCore.elf view "$source" "$dest" "$mode" "$keep" "$flags"
+        done < /root/orbis/nmount_views.csv
+    done
+    # Do not traverse mount -p escaped paths to select cleanup targets.
+    mount -p > "$work/views"
+    while IFS=, read -r type source dest mode flags evidence; do
+        [ "$type" = nullfs ] || continue
+        case "$evidence" in MEASURED*) ;; *) continue ;; esac
+        awk -v dest="/jails/sony$dest" -v mode="$mode" '
+            $2 == dest { if ($3 != "nullfs" || $4 !~ /nosuid/ ||
+                (mode == "ro" && $4 !~ /(^|,)ro(,|$)/) ||
+                (mode == "rw" && $4 !~ /(^|,)rw(,|$)/)) exit 1; n++ }
+            END { if (n != 1) exit 1 }' "$work/views"
+    done < /root/orbis/nmount_views.csv
+    echo 'nmount: complete LNC type-0 views and options PASS'
+}
 probes() {
     # sce_unsupported has a shared 10/s budget. Preserve the runner's existing
     # diagnostic checks independently of the growing refusal-test burst.
@@ -55,7 +89,7 @@ probes() {
     timeout -k 2 15 jexec sony /root/orbis/nmount title
     timeout -k 2 15 jexec sony /system/sys/SceSysCore.elf syscore
     # The RO fixture is separate from the measured aliases; recreate it for ShellCore.
-    umount /jails/sony/tmp/nmount-readonly
+    umount /jails/sony/mnt/sandbox/NPXS20001_000/readonly
     timeout -k 2 15 jexec sony /system/vsh/SceShellCore.elf devfs
     timeout -k 2 15 jexec sony /system/vsh/SceShellCore.elf shellcore
     jls -j sony -n allow.mount | grep -qw allow.nomount
@@ -78,6 +112,8 @@ probes() {
         END { if (n != 3) exit 1 }' "$work/mounts"
 }
 probes
+timeout -k 2 15 jexec sony /system/vsh/SceShellCore.elf view-refusals
+views
 timeout -k 2 15 jexec sony /system/sys/SceSysCore.elf nonroot
 # A host-created replacement at the same path must never inherit ownership.
 umount /jails/sony/user/data
@@ -85,14 +121,16 @@ mount -t nullfs /data /jails/sony/user/data
 timeout -k 2 15 jexec sony /system/sys/SceSysCore.elf foreign
 umount /jails/sony/user/data
 # Restore the measured alias (and recreate the separate read-only fixture).
-umount /jails/sony/tmp/nmount-readonly
+umount /jails/sony/mnt/sandbox/NPXS20001_000/readonly
 timeout -k 2 15 jexec sony /system/sys/SceSysCore.elf syscore
 # A smaller jail proves that borrowing mount credentials does not change namei's root.
 mkdir -p "$work/source/system/sys" "$work/source/data" "$work/source/user/data" "$work/root"
-mkdir -p "$work/source/mnt/sandbox/NPXS20001_000/dev"
+mkdir -p "$work/source/mnt/sandbox/NPXS20001_000/dev" \
+    "$work/source/mnt/sandbox/NPXS20001_000/view"
+printf 'nmount\n' > "$work/source/mnt/sandbox/NPXS20001_000/view/underlay"
 cp -f /root/orbis/nmount "$work/source/system/sys/SceSysCore.elf"
 ln -s /tmp/orbis-nmount-outside "$work/source/escape"
-ln -s / "$work/source/root-alias"
+ln -s / "$work/source/mnt/sandbox/NPXS20001_000/root-alias"
 jail -c name=nmount-confined path="$work/source" persist allow.mount=0
 jexec nmount-confined /system/sys/SceSysCore.elf ordinary-root
 jail -r nmount-confined
@@ -106,8 +144,8 @@ ln -s / "$work/source/mnt/sandbox/root/dev"
 jail -c name=nmount-confined path="$work/root" persist allow.mount=0 devfs_ruleset=100
 jexec nmount-confined /system/sys/SceSysCore.elf confined-devfs
 jail -r nmount-confined
-# Exercise canonical mount names that the textual adapter input rejects:
-# benign input symlinks resolve to backslash, whitespace and newline names.
+# Refuse symlink components even when their spelling is admitted.
+# Targets include backslash, whitespace and newline names.
 # Decoding alias\057 would follow its sibling alias into this HOST mount.
 mkdir -p "$work/host-source" "$work/host"
 printf 'host sentinel\n' > "$work/host-source/marker"
@@ -117,8 +155,8 @@ ln -s "$work/host" "$work/alias"
 i=0
 for name in 'alias\057' 'white space' "$(printf 'line\nname')" "$(printf 'tab\tname')"; do
     mkdir "$work/$name"
-    ln -s "$work/$name" "$work/via-$i"
-    timeout -k 2 15 jexec sony /system/sys/SceSysCore.elf hostile-alias "$work/via-$i"
+    ln -s "$work/$name" "/mnt/sandbox/NPXS20001_000/via-$i"
+    timeout -k 2 15 jexec sony /system/sys/SceSysCore.elf hostile-alias "/mnt/sandbox/NPXS20001_000/via-$i"
     i=$((i+1))
 done
 # Use the real lifecycle wrapper; service jail can hide stop errors after delisting.
@@ -127,7 +165,7 @@ sysctl -q kern.sce.mount_lifecycle=0
 # The host mount and its contents survived cleanup, including redirection.
 mount -p | awk -v p="$work/host" '$2 == p { n++ } END { exit n != 1 }'
 test "$(cat "$work/host/marker")" = 'host sentinel'
-echo 'nmount: hostile names removed; symlink-redirection host mount untouched'
+echo 'nmount: symlink destinations refused; host mount untouched'
 echo 'nmount: jail stop removed all descendant mounts'
 test "$(cat /mnt/sandbox/NPXS20001_000/dev/underlay)" = nmount
 echo 'nmount: sandbox devfs removed with device filter preserved'
@@ -137,10 +175,11 @@ awk '$2 ~ /^\/jails\/sony\// && $2 != "/jails/sony/dev" { bad=1 } END { exit bad
 echo 'nmount: jail restart has no stale aliases'
 # No mounts survive stop; both measured requests must work again after recreation.
 probes
+views
 timeout -k 2 120 /etc/orbis-jail -r sony
 sysctl -q kern.sce.mount_lifecycle=0
 timeout -f -k 2 240 /etc/orbis-jail -c sony
 rm -f /data/marker /system_ex/app/NPXS20001/marker
 rm -f /mnt/sandbox/NPXS20001_000/dev/underlay
-rmdir /tmp/nmount-target /tmp/nmount-readonly
+rmdir /tmp/nmount-target /mnt/sandbox/NPXS20001_000/readonly
 printf 'nmount: measured aliases, refusal and lifecycle PASS\n'

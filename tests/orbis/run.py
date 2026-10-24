@@ -1750,8 +1750,9 @@ def guest_checks(r, manifest):
                 rc_of(o).get("nmount-rc") == 0 and "FAIL " not in o
                 and line_in(o, "nmount: measured aliases, refusal and lifecycle PASS")
                 and line_in(o, "nmount: lifecycle supplied data source and target")
+                and line_in(o, "nmount: complete LNC type-0 views and options PASS")
                 and line_in(o, "nmount: sandbox devfs removed with device filter preserved")
-                and line_in(o, "nmount: hostile names removed; symlink-redirection host mount untouched")
+                and line_in(o, "nmount: symlink destinations refused; host mount untouched")
                 and "unsupported nmount: unmeasuredfs /data -> /tmp/nmount-target" in o
                 and "unsupported nmount: nullfs /../../tmp/orbis-nmount-outside" in o, o)
 

@@ -19,7 +19,7 @@ class Nmount(unittest.TestCase):
     def test_production_string_validation_keeps_error_diagnostics_terminated(self):
         production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
         helpers = production[production.index("static int\nsce_mount_string"):production.index(
-            "\nint\nsys_orbis_nmount")]
+            "/* LNC creates the mountpoint beforehand")]
         shim = r'''#include <assert.h>
 #include <stdbool.h>
 #include <errno.h>
@@ -81,6 +81,19 @@ int main(void)
     strcpy(opts.from, "/data");
     assert(sce_mount_shape(&opts, 3, 0) == EINVAL);
     assert(sce_mount_shape(&opts, 7, 0) == 0);
+    assert(sce_mount_shape(&opts, 15, 0) == 0);
+    strcpy(opts.from, "/system/common/cert");
+    strcpy(opts.path, "/mnt/sandbox/ANY_name_123/random/deeper/cert");
+    assert(sce_mount_shape(&opts, 15, 0) == 0);
+    const char *outside[] = {"/tmp/view", "/mnt/sandbox", "/mnt/sandbox/",
+        "/mnt/sandbox/a_000", "/mnt/sandbox/a_000/", "/mnt/sandbox/_000/x",
+        "/mnt/sandbox/a_00/x", "/mnt/sandbox/a_0000/x", "/mnt/sandbox/a_00a/x",
+        "/mnt/sandbox-other/a_000/x", "/mnt/sandbox/a_000/../x",
+        "/mnt/sandbox/a_000/jails/x", "/user/data", "/user/data/child"};
+    for (unsigned i = 0; i < sizeof(outside)/sizeof(*outside); i++) {
+        strcpy(opts.path, outside[i]);
+        assert(sce_mount_shape(&opts, 7, 0) == EPERM);
+    }
     strcpy(opts.type, "tmpfs");
     assert(sce_mount_shape(&opts, 3, 0) == EINVAL);
     assert(sce_mount_shape(&opts, 7, 0) == EOPNOTSUPP);
@@ -97,7 +110,7 @@ int main(void)
 
     def test_kernel_cleanup_uses_owned_mount_identity_with_hostile_paths(self):
         production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
-        helpers = production[production.index("struct sce_mount_record {"):production.index(
+        helpers = production[production.index("#define SCE_MOUNT_LIMIT"):production.index(
             "static int\nsce_mount_lifecycle")]
         shim = r'''#include <assert.h>
 #include <stdbool.h>
@@ -105,6 +118,10 @@ int main(void)
 #include <stdlib.h>
 #include <string.h>
 #include <sys/queue.h>
+#include <sys/types.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sched.h>
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -112,21 +129,30 @@ int main(void)
 typedef struct { int val[2]; } fsid_t;
 static int fsidcmp(const fsid_t *a, const fsid_t *b)
 { return memcmp(a, b, sizeof(*a)); }
-struct thread { int id; };
+struct prison { atomic_int refs; };
+static void prison_hold(struct prison *p) { atomic_fetch_add(&p->refs, 1); }
+static void prison_free(struct prison *p) { assert(atomic_fetch_sub(&p->refs, 1) > 0); }
+struct ucred { struct prison *cr_prison; };
+struct thread { struct ucred *td_ucred; };
 #define VV_ROOT 1
 struct mount;
 struct vnode { int v_vflag; struct mount *v_mount; };
-struct mtx { int locked; };
-static struct mtx mountlist_mtx;
-static void mtx_lock(struct mtx *m) { assert(!m->locked); m->locked = 1; }
-static void mtx_unlock(struct mtx *m) { assert(m->locked); m->locked = 0; }
+struct mtx { pthread_mutex_t lock; };
+static struct mtx mountlist_mtx = {PTHREAD_MUTEX_INITIALIZER};
+static void mtx_lock(struct mtx *m) { assert(pthread_mutex_lock(&m->lock) == 0); }
+static void mtx_unlock(struct mtx *m) { assert(pthread_mutex_unlock(&m->lock) == 0); }
 #define MA_OWNED 1
-#define mtx_assert(m, mode) assert((m)->locked)
-#define MTX_SYSINIT(...)
+#define mtx_assert(m, mode) ((void)(m))
+#define MTX_SYSINIT(name, var, ...) \
+    static void __attribute__((constructor)) init_##name(void) \
+    { assert(pthread_mutex_init(&(var)->lock, NULL) == 0); }
 #define EVENTHANDLER_DEFINE(name, ...) enum { name ## _tag = 0 }
 #define EVENTHANDLER_DEREGISTER(...)
 #define SYSUNINIT(...)
 #define M_TEMP 0
+#define M_WAITOK 0
+#define M_ZERO 0
+#define malloc(n, pool, flags) calloc(1, n)
 #define free(p, pool) (free)(p)
 struct mount {
     TAILQ_ENTRY(mount) mnt_list;
@@ -139,7 +165,9 @@ static int dounmount(struct mount *, unsigned long, struct thread *);
 '''
         exercise = r'''
 static struct mount mounts[10];
-static struct thread td;
+static struct prison prison, other_prison;
+static struct ucred cred = {&prison}, other_cred = {&other_prison};
+static struct thread td = {&cred};
 static int removed, busy;
 static int dounmount(struct mount *mp, unsigned long flags, struct thread *thread)
 {
@@ -164,12 +192,63 @@ static void add(int i, const char *path, const char *type, bool owned)
     mp->mnt_stat.f_fsid.val[0] = i + 100;
     TAILQ_INSERT_TAIL(&mountlist, mp, mnt_list);
     if (owned) {
-        struct sce_mount_record *r = calloc(1, sizeof(*r));
-        r->pending = &td;
-        LIST_INSERT_HEAD(&sce_mounts, r, link);
+        assert(sce_mount_reserve(&td) == 0);
+        struct sce_mount_record *r = LIST_FIRST(&sce_mounts);
         sce_mount_published(NULL, mp, NULL, &td);
         assert(r->mp == mp && r->pending == NULL);
     }
+}
+#define WORKERS 32
+static atomic_int start;
+static struct thread workers[WORKERS];
+static int results[WORKERS];
+static void *reserve_worker(void *arg)
+{
+    int i = *(int *)arg;
+    while (!atomic_load(&start)) sched_yield();
+    results[i] = sce_mount_reserve(&workers[i]);
+    return NULL;
+}
+static void quota(void)
+{
+    struct thread pending[SCE_MOUNT_LIMIT];
+    struct thread other = {&other_cred};
+    pthread_t threads[WORKERS];
+    int indices[WORKERS], admitted = 0;
+    for (int i = 0; i < SCE_MOUNT_LIMIT - 1; i++) {
+        pending[i].td_ucred = &cred;
+        assert(sce_mount_reserve(&pending[i]) == 0);
+    }
+    for (int i = 0; i < WORKERS; i++) {
+        indices[i] = i; workers[i].td_ucred = &cred;
+        assert(pthread_create(&threads[i], NULL, reserve_worker, &indices[i]) == 0);
+    }
+    atomic_store(&start, 1);
+    for (int i = 0; i < WORKERS; i++) {
+        assert(pthread_join(threads[i], NULL) == 0);
+        assert(results[i] == 0 || results[i] == ENOSPC);
+        admitted += results[i] == 0;
+    }
+    assert(admitted == 1 && atomic_load(&prison.refs) == SCE_MOUNT_LIMIT);
+    assert(sce_mount_reserve(&td) == ENOSPC);
+    /* A different jail has its own budget, and cancellation returns a slot. */
+    assert(sce_mount_reserve(&other) == 0);
+    sce_mount_cancel(&other);
+    assert(atomic_load(&other_prison.refs) == 0);
+    sce_mount_cancel(&pending[0]);
+    assert(sce_mount_reserve(&td) == 0);
+    sce_mount_cancel(&td); /* Native mount or lookup failure. */
+    assert(sce_mount_reserve(&td) == 0);
+    struct mount mp = {0};
+    sce_mount_published(NULL, &mp, NULL, &td);
+    sce_mount_cancel(&td); /* Publication retains budget. */
+    assert(sce_mount_reserve(&td) == ENOSPC);
+    sce_mount_unpublished(NULL, &mp, &td);
+    assert(sce_mount_reserve(&td) == 0);
+    sce_mount_cancel(&td);
+    for (int i = 1; i < SCE_MOUNT_LIMIT - 1; i++) sce_mount_cancel(&pending[i]);
+    for (int i = 0; i < WORKERS; i++) sce_mount_cancel(&workers[i]);
+    assert(LIST_EMPTY(&sce_mounts) && atomic_load(&prison.refs) == 0);
 }
 int main(void)
 {
@@ -209,6 +288,7 @@ int main(void)
     assert(sce_mount_release(true, &td) == 0 && removed == 8);
     assert(TAILQ_FIRST(&mountlist) == &mounts[0] && LIST_EMPTY(&sce_mounts));
     assert(sce_mount_release(true, &td) == 0 && removed == 8);
+    quota();
     return 0;
 }
 '''
@@ -217,7 +297,20 @@ int main(void)
             source.write_text(shim + helpers + exercise)
             subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
                             "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-                            "-fsanitize=address,undefined", str(source), "-o", str(exe)], check=True)
+                            "-pthread", "-fsanitize=address,undefined", str(source), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_destination_symlinks_and_ancestor_rename(self):
+        production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
+        helpers = production[production.index("static int\nsce_mount_walk"):production.index(
+            "#include <compat/sce/sce_mount_vfs.h>")]
+        double = (REPO / "tests/orbis/host/nmount_destination.c").read_text()
+        with tempfile.TemporaryDirectory(prefix="orbis-nmount-destination-") as tmp:
+            source, exe = Path(tmp, "test.c"), Path(tmp, "test")
+            source.write_text(double.replace("/* PRODUCTION */", helpers))
+            subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
+                            "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            str(source), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
     def test_probe_install_failures_restore_only_completed_backups(self):

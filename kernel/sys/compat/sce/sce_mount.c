@@ -36,10 +36,15 @@ struct sce_mount_options {
 };
 
 /* Track the actual mount object at publication, never by a second namei.
- * Pending records are allocated before kernel_mount; event callbacks cannot
+ * Pending records are allocated before mounting; event callbacks cannot
  * fail allocation. Unmount removes the record before an fsid can be reused. */
+/* ASSUMED: 512 covers 38 views + earlier mounts per launch, for several
+ * concurrent applications. ENOSPC uses the measured callers' mount-error path;
+ * EMFILE would incorrectly describe a process file-descriptor limit. */
+#define SCE_MOUNT_LIMIT 512
 struct sce_mount_record {
 	LIST_ENTRY(sce_mount_record) link;
+	struct prison *prison;
 	struct thread *pending;
 	struct mount *mp;
 	fsid_t fsid;
@@ -47,6 +52,58 @@ struct sce_mount_record {
 static LIST_HEAD(, sce_mount_record) sce_mounts = LIST_HEAD_INITIALIZER(sce_mounts);
 static struct mtx sce_mount_mtx;
 MTX_SYSINIT(sce_mount_mtx, &sce_mount_mtx, "sce mounts", MTX_DEF);
+
+static void
+sce_mount_record_free(struct sce_mount_record *r)
+{
+	if (r != NULL) {
+		prison_free(r->prison);
+		free(r, M_TEMP);
+	}
+}
+
+/* Count and insert under one lock: pending requests consume budget too. */
+static int
+sce_mount_reserve(struct thread *td)
+{
+	struct sce_mount_record *r, *it;
+	u_int count = 0;
+
+	r = malloc(sizeof(*r), M_TEMP, M_WAITOK | M_ZERO);
+	r->prison = td->td_ucred->cr_prison;
+	prison_hold(r->prison);
+	r->pending = td;
+	mtx_lock(&sce_mount_mtx);
+	LIST_FOREACH(it, &sce_mounts, link) {
+		if (it->prison == r->prison)
+			count++;
+	}
+	if (count < SCE_MOUNT_LIMIT)
+		LIST_INSERT_HEAD(&sce_mounts, r, link);
+	mtx_unlock(&sce_mount_mtx);
+	if (count >= SCE_MOUNT_LIMIT) {
+		sce_mount_record_free(r);
+		return (ENOSPC);
+	}
+	return (0);
+}
+
+/* Publication transfers ownership to the unmount event, possibly already run. */
+static void
+sce_mount_cancel(struct thread *td)
+{
+	struct sce_mount_record *r;
+
+	mtx_lock(&sce_mount_mtx);
+	LIST_FOREACH(r, &sce_mounts, link) {
+		if (r->pending == td) {
+			LIST_REMOVE(r, link);
+			break;
+		}
+	}
+	mtx_unlock(&sce_mount_mtx);
+	sce_mount_record_free(r);
+}
 
 static void
 sce_mount_published(void *arg __unused, struct mount *mp,
@@ -80,7 +137,7 @@ sce_mount_unpublished(void *arg __unused, struct mount *mp,
 		}
 	}
 	mtx_unlock(&sce_mount_mtx);
-	free(r, M_TEMP);
+	sce_mount_record_free(r);
 }
 EVENTHANDLER_DEFINE(vfs_mounted, sce_mount_published, NULL, EVENTHANDLER_PRI_ANY);
 EVENTHANDLER_DEFINE(vfs_unmounted, sce_mount_unpublished, NULL, EVENTHANDLER_PRI_ANY);
@@ -94,7 +151,7 @@ sce_mount_uninit(void *arg __unused)
 	EVENTHANDLER_DEREGISTER(vfs_unmounted, vfs_unmounted_tag);
 	while ((r = LIST_FIRST(&sce_mounts)) != NULL) {
 		LIST_REMOVE(r, link);
-		free(r, M_TEMP);
+		sce_mount_record_free(r);
 	}
 }
 SYSUNINIT(sce_mount, SI_SUB_CONFIGURE, SI_ORDER_ANY, sce_mount_uninit, NULL);
@@ -263,6 +320,24 @@ sce_mount_path(const char *path)
 	return (true);
 }
 
+/* A launch root is one component ending in '_' and exactly three digits.
+ * Do not bind policy to a title ID, random word, source or view-table entry. */
+static bool
+sce_mount_sandbox(const char *path)
+{
+	static const char prefix[] = "/mnt/sandbox/";
+	const char *name, *end;
+
+	if (strncmp(path, prefix, sizeof(prefix) - 1) != 0)
+		return (false);
+	name = path + sizeof(prefix) - 1;
+	end = strchr(name, '/');
+	return (end != NULL && end - name > 4 && end[-4] == '_' &&
+	    end[-3] >= '0' && end[-3] <= '9' &&
+	    end[-2] >= '0' && end[-2] <= '9' &&
+	    end[-1] >= '0' && end[-1] <= '9' && end[1] != '\0');
+}
+
 /* LNC's source-less devfs request has no ruleset/source controls.
  * Only a direct application's dev leaf is admitted, with no extra options. */
 static int
@@ -282,30 +357,130 @@ sce_mount_shape(struct sce_mount_options *opts, u_int seen, int flags)
 			return (EPERM);
 		return (0);
 	}
-	if (seen != 7)
+	if (seen != 7 && seen != 15)
 		return (EINVAL);
 	if (strcmp(opts->type, "nullfs") != 0)
 		return (EOPNOTSUPP);
 	if (!sce_mount_path(opts->path) || !sce_mount_path(opts->from))
 		return (EPERM);
+	if (!sce_mount_sandbox(opts->path) &&
+	    !(strcmp(opts->path, "/user/data") == 0 &&
+	    strcmp(opts->from, "/data") == 0))
+		return (EPERM);
 	return (0);
 }
+
+/* LNC creates the mountpoint beforehand. Source lookup remains jailed. */
+static int
+sce_mount_directory(const char *path)
+{
+	struct nameidata nd;
+	int error;
+
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF, UIO_SYSSPACE, path);
+	error = namei(&nd);
+	if (error != 0)
+		return (error);
+	NDFREE_PNBUF(&nd);
+	error = nd.ni_vp->v_type == VDIR ? 0 : ENOTDIR;
+	vput(nd.ni_vp);
+	return (error);
+}
+
+/* One component per namei: NOFOLLOW alone only protects the final component.
+ * Keep vnode references, never turn a checked destination back into a lookup. */
+static int
+sce_mount_walk(struct vnode *root, const char *path, struct vnode **result)
+{
+	struct nameidata nd;
+	struct vnode *vp;
+	char *copy, *rest, *component;
+	int error = 0;
+
+	copy = strdup(path, M_TEMP);
+	rest = copy;
+	vp = root;
+	vref(vp);
+	while ((component = strsep(&rest, "/")) != NULL) {
+		if (*component == '\0')
+			continue;
+		NDINIT_ATVP(&nd, LOOKUP, NOFOLLOW | LOCKLEAF, UIO_SYSSPACE,
+		    component, vp);
+		error = namei(&nd); /* Consumes the start vnode reference. */
+		vp = NULL;
+		if (error != 0)
+			break;
+		NDFREE_PNBUF(&nd);
+		vp = nd.ni_vp;
+		if (vp->v_type != VDIR) {
+			error = vp->v_type == VLNK ? ELOOP : ENOTDIR;
+			vput(vp);
+			vp = NULL;
+			break;
+		}
+		VOP_UNLOCK(vp);
+	}
+	free(copy, M_TEMP);
+	*result = vp;
+	return (error);
+}
+
+/* Walk parent identities (including mount crossings), not path prefixes.
+ * vn_vptocnp consumes its input reference, including on failure. A rename
+ * outside the held root during the forward walk fails this check. */
+static int
+sce_mount_beneath(struct vnode *vp, struct vnode *root)
+{
+	struct vnode *covered;
+	char component[MAXPATHLEN];
+	size_t len;
+	int error, depth;
+
+	vref(vp);
+	for (depth = 0; vp != root && depth < MAXPATHLEN; depth++) {
+		if ((vp->v_vflag & VV_ROOT) != 0) {
+			vn_lock(vp, LK_SHARED | LK_RETRY);
+			covered = vp->v_mount->mnt_vnodecovered;
+			if (VN_IS_DOOMED(vp) || covered == NULL ||
+			    covered->v_mountedhere != vp->v_mount) {
+				vput(vp);
+				return (EPERM);
+			}
+			vref(covered);
+			vput(vp);
+			vp = covered;
+		} else {
+			len = sizeof(component);
+			error = vn_vptocnp(&vp, component, &len);
+			if (error != 0)
+				return (error);
+		}
+	}
+	error = vp == root ? 0 : EPERM;
+	vrele(vp);
+	return (error);
+}
+
+#include <compat/sce/sce_mount_vfs.h>
 
 int
 sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 {
 	struct sce_mount_options *opts;
-	struct sce_mount_record *record, *pending;
 	struct sce_proc *sp;
 	struct iovec iov[SCE_MOUNT_IOVS];
-	struct mntarg *ma;
+	struct vfsconf *vfsp;
+	struct vfsoptlist *optlist;
+	struct vnode *sandbox, *destination;
+	struct uio auio;
+	char *global, *globalbuf;
 	struct ucred *saved, *mountcred;
 	struct pwd *pwd;
 	char name[16], *value;
 	char ruleset[6];
 	size_t size;
 	u_int i, bit, seen;
-	int error;
+	int error, flags;
 	bool system;
 
 	sp = sce_proc_get(td->td_proc);
@@ -330,6 +505,16 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 		error = sce_mount_string(&iov[i], name, sizeof(name));
 		if (error != 0)
 			break;
+		/* READ LNC processMount: ro is a flag pair, value {NULL, 0}.
+		 * Never copy or interpret an arbitrary value as a boolean. */
+		if (strcmp(name, "ro") == 0) {
+			if ((seen & 8) != 0 || iov[i + 1].iov_len != 0) {
+				error = EINVAL;
+				break;
+			}
+			seen |= 8;
+			continue;
+		}
 		if (strcmp(name, "fstype") == 0) {
 			bit = 1;
 			value = opts->type;
@@ -383,47 +568,92 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 		error = EPERM;
 		goto out;
 	}
-	ma = mount_arg(NULL, "fstype", opts->type, -1);
-	ma = mount_arg(ma, "fspath", opts->path, -1);
-	if (strcmp(opts->type, "devfs") == 0) {
-		ma = mount_arg(ma, "ruleset", ruleset, -1);
-	} else {
-		ma = mount_arg(ma, "from", opts->from, -1);
+	/* Reserve before lookup/allocation; every failure returns the slot. */
+	error = sce_mount_reserve(td);
+	if (error != 0) {
+		pwd_drop(pwd);
+		goto out;
 	}
-	/* All options are now private kernel strings. Borrow only this thread's
-	 * mount credentials; neither p_ucred nor prison allow flags change.
-	 * The root must itself be a mount root, as in the sony lifecycle.
-	 * NOCOVER then refuses even raced symlink aliases of that root/devfs and stops
-	 * repeated launch attempts from stacking mounts. Native unmount remains
-	 * denied; Orbis unmount and host cleanup require recorded identities. */
-	record = malloc(sizeof(*record), M_TEMP, M_WAITOK | M_ZERO);
-	record->pending = td;
-	mtx_lock(&sce_mount_mtx);
-	LIST_INSERT_HEAD(&sce_mounts, record, link);
-	mtx_unlock(&sce_mount_mtx);
+	sandbox = destination = NULL;
+	optlist = NULL;
+	globalbuf = NULL;
+	vfsp = vfs_byname_kld(opts->type, td, &error);
+	if (vfsp == NULL)
+		goto finish;
+	if (strcmp(opts->type, "nullfs") == 0) {
+		error = sce_mount_directory(opts->from);
+		if (error != 0)
+			goto finish;
+	}
+	if (strcmp(opts->path, "/user/data") == 0) {
+		error = sce_mount_walk(pwd->pwd_rdir, "user/data", &destination);
+	} else {
+		error = sce_mount_walk(pwd->pwd_rdir, "mnt/sandbox", &sandbox);
+		if (error == 0)
+			error = sce_mount_walk(sandbox,
+			    opts->path + strlen("/mnt/sandbox/"), &destination);
+	}
+	if (error != 0)
+		goto finish;
+	/* Only a label for statfs: this string is never used for mount lookup. */
+	error = vn_fullpath_global(destination, &global, &globalbuf);
+	if (error != 0)
+		goto finish;
+	if (strlen(global) >= MNAMELEN) {
+		error = ENAMETOOLONG;
+		goto finish;
+	}
+	/* Build only private, validated filesystem options. */
+	iov[0] = (struct iovec){ __DECONST(char *, "fstype"), 7 };
+	iov[1] = (struct iovec){ opts->type, strlen(opts->type) + 1 };
+	iov[2] = (struct iovec){ __DECONST(char *, "fspath"), 7 };
+	iov[3] = (struct iovec){ global, strlen(global) + 1 };
+	if (strcmp(opts->type, "devfs") == 0) {
+		iov[4] = (struct iovec){ __DECONST(char *, "ruleset"), 8 };
+		iov[5] = (struct iovec){ ruleset, strlen(ruleset) + 1 };
+	} else {
+		iov[4] = (struct iovec){ __DECONST(char *, "from"), 5 };
+		iov[5] = (struct iovec){ opts->from, strlen(opts->from) + 1 };
+	}
+	bzero(&auio, sizeof(auio));
+	auio.uio_iov = iov;
+	auio.uio_iovcnt = 6;
+	auio.uio_segflg = UIO_SYSSPACE;
+	error = vfs_buildopts(&auio, &optlist);
+	if (error != 0)
+		goto finish;
+	error = sce_mount_beneath(destination,
+	    sandbox != NULL ? sandbox : pwd->pwd_rdir);
+	if (error != 0)
+		goto finish;
+	vn_lock(destination, LK_EXCLUSIVE | LK_RETRY);
 	saved = td->td_ucred;
 	mountcred = crdup(saved);
 	prison_free(mountcred->cr_prison);
 	mountcred->cr_prison = &prison0;
 	prison_hold(&prison0);
 	td->td_ucred = mountcred;
-	error = kernel_mount(ma, (u_int)uap->flags | MNT_NOSUID | MNT_NOCOVER);
+	flags = uap->flags | ((seen & 8) != 0 ? MNT_RDONLY : 0);
+	/* Consumes this exact locked vnode and the vfsconf reference. */
+	error = sce_mount_vnode(td, vfsp, global, destination,
+	    (u_int)flags | MNT_NOSUID | MNT_NOCOVER, &optlist);
+	destination = NULL;
+	vfsp = NULL;
 	td->td_ucred = saved;
 	crfree(mountcred);
+finish:
+	if (destination != NULL)
+		vrele(destination);
+	if (sandbox != NULL)
+		vrele(sandbox);
+	if (vfsp != NULL)
+		vfs_unref_vfsconf(vfsp);
+	if (optlist != NULL)
+		vfs_freeopts(optlist);
+	free(globalbuf, M_TEMP);
 	pwd_drop(pwd);
-	/* A successful publication belongs to the unmount event now (and may
-	 * already have been removed). Only an unpublished pending record is ours. */
-	pending = NULL;
-	mtx_lock(&sce_mount_mtx);
-	LIST_FOREACH(record, &sce_mounts, link) {
-		if (record->pending == td) {
-			LIST_REMOVE(record, link);
-			pending = record;
-			break;
-		}
-	}
-	mtx_unlock(&sce_mount_mtx);
-	free(pending, M_TEMP);
+	sce_mount_cancel(td);
+
 out:
 	if (error != 0)
 		sce_unsupported(td, "nmount", "%s %s -> %s flags %#x: error %d",

@@ -166,7 +166,7 @@ class = "adapter"
 overrides_freebsd = true
 override_reason = "Sony system-only unmount of adapter-owned identities within the caller's jail"
 proto = "int orbis_unmount(_In_z_ const char *path, int flags);"
-status = "partial" # ASSUMED zero flags, tracked nullfs/devfs only; READ/MEASURED S24 r51/r54 LNC cleanup/setup. docs/research/t2-nmount.md
+status = "partial" # ASSUMED zero flags, tracked nullfs/devfs only; READ/MEASURED S24 r51/r54/r56 LNC cleanup/setup including nested sandbox views. docs/research/t2-nmount.md
 test = "tests/orbis/images/nmount.c#unmount system Sony removes its tracked alias"
 
 [[syscall]]
@@ -1398,7 +1398,7 @@ class = "adapter"
 overrides_freebsd = true
 override_reason = "Sony system-only confined nullfs and filtered devfs mounts; no general jail mount privilege"
 proto = "int orbis_nmount(_In_ struct iovec *iovp, unsigned int iovcnt, int flags);"
-status = "partial" # READ nullfs aliases and LNC four-iovec devfs request; native devfs with jail ruleset, zero flags only; system jail root only. docs/research/t2-nmount.md
+status = "partial" # READ/MEASURED r56 LNC type-0 sandbox views and empty ro flag; nullfs below /mnt/sandbox/<name>_<3 digits>/ plus /data -> /user/data; filtered four-iovec devfs; system jail root only. docs/research/t2-nmount.md
 test = "tests/orbis/images/nmount.c#nmount system Sony measured aliases expose content"
 
 [[syscall]]

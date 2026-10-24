@@ -1,6 +1,6 @@
 # T2 — confined Orbis nmount (378) and unmount (22)
 
-2026-10-24; PS4 11.00; branches `t2/nmount`, extended by `t2/nmount2`.
+2026-10-24; PS4 11.00; branches `t2/nmount`, extended by `t2/nmount2` and `t2/sandboxview`.
 No retail kernel code was read.
 **READ** means original Sony userspace under
 `~/src/orbkit-dev/obj/ps4fw-11.00/11.00`, described below in our own words.
@@ -86,8 +86,8 @@ Only exactly `fstype=devfs` plus `fspath`, with flags zero, is admitted.
 The destination must pass the existing path validator and have the form
 `/mnt/sandbox/<one nonempty component>/dev`; this component is not a new
 title-identity claim. Extra/duplicate fields, source aliases and all flags
-are refused, as are other destination shapes. Namei remains jailed even
-through symlinks. Nosuid/nocover, mount publication identity tracking and
+are refused, as are other destination shapes. Source lookups remain jailed; destination components refuse
+symlinks. Nosuid/nocover, mount publication identity tracking and
 busy-unmount behavior are the same as for directory aliases. Lifecycle
 cleanup admits owned devfs in addition to owned nullfs, removes children
 before fixed devfs/root, and still refuses either filesystem when foreign.
@@ -99,6 +99,152 @@ failed. Native device file operations consult the opened vnode's device
 identity; this revision's nullfs upper vnode does not supply it. That
 candidate was discarded. Native devfs is required for functional device I/O;
 the final VM validation below includes an actual null-device write.
+
+## S24 r56: type-0 application views
+
+**MEASURED OpenProspero:** `obj/s24/runs/r56-jailtree/terminal.txt:154–178`
+reaches NPXS20001 initialization with sandbox type zero. The first launch uses
+`B=/mnt/sandbox/NPXS20001_000` and `R=yqDfRmVrtg`; the destination is
+`B/R/...`, not a fixed title-wide common/priv path. Later attempts have other
+10-character random components (for example `lxWbi7OZt1` and `GaxDu0hRYD`).
+Neither that random word nor `NPXS20001` is a kernel authorization token.
+The trace summary counts **11,480** ShellCore nmount requests, with **861**
+EINVAL failures: 287 launches × 40 requests, of which three fail per launch.
+Terminal reports and klog identify the three as `/system/common/cert`,
+`/system/priv/bgdc_ro`, and `/system_ex`; klog names rejected option `ro`.
+The other 37 requests include app0 and devfs plus 35 successful directory views.
+
+**READ Sony userspace, in our own words:** ShellCore initializeMountRoot at
++0x31f2c5 walks ten 16-byte entries at +0x139a5b0: common and priv roots
+under `/preinst`, `/preinst2`, `/system`, `/system_data`, and `/user`.
+Type zero includes both common and private entries (private entries are
+skipped for sandbox types greater than one). +0x3198a0 enumerates actual
+child directories, skips dot entries/non-directories, and supplies each
+source and `/<random>/common/<child>` or `/<random>/priv/<child>` to the
+mount helper. This is a directory-dependent table, not a hardcoded list of
+certificate/bgdc aliases. Empty or absent roots add no mounts. The supplied
+run reaches `/system/common`, `/system/priv`, `/system_data/common`,
+`/system_data/priv`, `/user/common`, and `/user/priv`; the preinst roots add
+no reached child views. The 18-entry table at +0x139a490 is separate root
+layout/filtering data, not eighteen unconditional nullfs requests.
+
++0x316d00 creates the destination recursively (mode 0775) before building
+`fstype`, `fspath`, `target`. For source prefixes `/system/`, `/system_ex`,
+and `/preinst`, +0x316ee7…+0x317030 adds key `ro` (length 3 including NUL)
+with a **NULL pointer, zero-length value**. It is not the string `"true"`.
+The syscall flag argument remains zero. No `nosuid`, budget or role option
+is supplied on these reached type-0 routes. The requested flags are therefore
+RW by default, or RO through this extra iovec pair; mandatory adapter nosuid
+is additional policy. ProcessStarter's earlier app0 route still uses six
+entries and flags zero, without `ro`, despite its `/system_ex/app/...` source.
+Devfs still uses four entries, flags zero and no source. The trace records
+counts/flags for failures, paths through mkdir and terminal reports, and
+aggregate nmount totals; it **does not dump every successful request's iovecs**.
+Options for those requests are READ reconstructions, not measured iovec bytes.
+
+The following is the complete **38-view reached set** for the first r56
+launch. All are nullfs with `target=<source>`, flags zero; RO rows add the
+empty `ro` pair (eight iovecs), RW rows have six. Destinations are relative
+to `B` defined above. The accompanying [replay table](../../tests/orbis/nmount_views.csv)
+records each mkdir's physical trace line and five separately labeled static
+continuations. In addition, app0 is `/system_ex/app/NPXS20001 -> B/app0`
+(RW, six iovecs, flags zero), and the source-less devfs is at `B/dev`.
+
+| Source | Destination below B | Requested mode |
+|---|---|---|
+| `/system_tmp` | `system_tmp` | RW |
+| `/system/common/cert` | `R/common/cert` | RO |
+| `/system/priv/bgdc_ro` | `R/priv/bgdc_ro` | RO |
+| `/system_data/common/mms` | `R/common/mms` | RW |
+| `/system_data/priv/becore` | `R/priv/becore` | RW |
+| `/system_data/priv/bgdc` | `R/priv/bgdc` | RW |
+| `/system_data/priv/cache` | `R/priv/cache` | RW |
+| `/system_data/priv/event` | `R/priv/event` | RW |
+| `/system_data/priv/home` | `R/priv/home` | RW |
+| `/system_data/priv/nui_data` | `R/priv/nui_data` | RW |
+| `/system_data/priv/messages` | `R/priv/messages` | RW |
+| `/system_data/priv/team_chat` | `R/priv/team_chat` | RW |
+| `/system_data/priv/mms` | `R/priv/mms` | RW |
+| `/system_data/priv/error` | `R/priv/error` | RW |
+| `/system_data/priv/drm` | `R/priv/drm` | RW |
+| `/system_data/priv/party` | `R/priv/party` | RW |
+| `/system_data/priv/settings_app` | `R/priv/settings_app` | RW |
+| `/system_data/priv/system_log` | `R/priv/system_log` | RW |
+| `/system_data/priv/ime_data` | `R/priv/ime_data` | RW |
+| `/system_data/priv/vshlog` | `R/priv/vshlog` | RW |
+| `/system_data/priv/remoteplay` | `R/priv/remoteplay` | RW |
+| `/system_data/priv/music_player` | `R/priv/music_player` | RW |
+| `/system_data/priv/gls` | `R/priv/gls` | RW |
+| `/system_data/priv/workaround_ctl` | `R/priv/workaround_ctl` | RW |
+| `/system_data/priv/hid_config_service` | `R/priv/hid_config_service` | RW |
+| `/system_data/priv/netev` | `R/priv/netev` | RW |
+| `/system_data/priv/voice_and_agent` | `R/priv/voice_and_agent` | RW |
+| `/system_data/priv/license` | `R/priv/license` | RW |
+| `/system_data/priv/pbtc` | `R/priv/pbtc` | RW |
+| `/system_data/priv/appmeta` | `R/priv/appmeta` | RW |
+| `/user/common/playready` | `R/common/playready` | RW |
+| `/user/temp/common_temp` | `R/common_temp` | RW |
+| `/system_data/nobackup/temp/sqlite/system` | `R/sqlite` | RW |
+| `/system_data/nobackup/temp/becore` | `R/becore` | RW |
+| `/user/av_contents` | `av_contents` | RW |
+| `/user/bgft` | `bgft` | RW |
+| `/user` | `user` | RW |
+| `/system_ex` | `system_ex` | RO |
+
+**READ continuations, not reached in r56:** after successful `/system_ex`,
+NPXS20001's type-0 ShellUI route constructs the following normal views. The VM
+checks these independently before replaying the reached set: some are nested
+inside an alias of their own source, which native nullfs can reject as a
+self-cover (EDEADLK). The general authorization rule does not bypass native
+filesystem safety checks or turn redundant mounts into success.
+
+| Source | Destination below B | Requested mode |
+|---|---|---|
+| `/system_ex/common_ex/lib` | `R/common_ex/lib` | RO |
+| `/system_data/settings` | `system_data/settings` | RW |
+| `/system_ex/vsh_asset` | `system_ex/vsh_asset` | RO |
+| `/user/temp/fsroot_temp/NPXS20001_000` | `Temp` | RW |
+| `/mnt/rnps` | `mnt/rnps` | RO (MNT_RDONLY=1, six iovecs, no `ro` pair) |
+
+**READ detail:** +0x2e6870 indexes the application-type name table after
+adding one; ShellUI is application type **1**, distinct from sandbox type **0**.
+Consequently its normal Temp and read-only RNPS branches are relevant.
++0x315ec0 constructs Temp's source using `/user/temp/fsroot_temp/` and the
+sandbox-root basename; +0x321ea6 mounts it at `B/Temp` after creating it.
++0x321f9e requests `/mnt/rnps` with syscall flags 1. `/user/appmeta` belongs
+to a different application-type branch and is not a ShellUI view.
+
+The same function conditionally supplies `/update -> B/update` when its
+platform-mode checks permit it (RW, six entries, flags zero). Removable
+storage entries depend on attached devices; none is established by r56.
+Developer/host, parent application, other-title special cases and other
+sandbox types in this function are not NPXS20001's measured view inventory.
+They must not be counted as successful or reached r56 mounts. No absent
+runtime device paths or optional mode values are invented here.
+
+**ASSUMED compatibility policy, implemented:** a non-title Sony system
+profile, effective uid zero, mounted jail root and matching process/jail/ABI
+lookup roots are still required. Nullfs destinations must have the spelling
+`/mnt/sandbox/<nonempty name>_<exactly three decimal digits>/<nonempty suffix>`;
+the suffix can have any depth. Sources can be any existing jailed directory
+that passes the existing hostile-name validator. The earlier `/data ->
+/user/data` pair remains the sole nullfs exception outside that destination
+shape. The direct sandbox devfs rule remains as documented above. Input
+strings, including both nullfs paths, retain all prior hostile-name refusals.
+Destination spelling is checked before component-by-component NOFOLLOW
+resolution and vnode ancestry validation against the held sandbox root.
+The checked destination vnode is mounted directly. Source symlinks remain
+jailed, and stop uses mount identities.
+
+Only an empty `ro` value is newly accepted, for nullfs; a nonempty value,
+duplicate key, `rw`, `budgetid`, `role`, export and other unknown fields are
+refused. RO from either that option or MNT_RDONLY is preserved; existing
+MNT_NOEXEC/MNT_NOSUID input bits remain supported, and nosuid/nocover are
+always supplied. The caller creates **all destination directories beforehand**,
+as LNC does; missing source/destination yields native lookup failure, a
+non-directory yields ENOTDIR. The syscall creates no directories. Tracking,
+explicit unmount identity checks and child-before-parent jail-stop cleanup
+are unchanged. Native jailed mount privileges remain disabled.
 
 ## Userspace reading and conditional callers
 
@@ -122,8 +268,8 @@ load bias must be added when debugging the running process.
   also construct mount vectors. The former selects `target` for non-union
   aliases and `from` for unionfs. The latter may additionally attach `ro`,
   `budgetid=bigapp/miniapp`, or `role=data`, depending on its arguments.
-  These are separate conditional routes, not additional observed S24
-  requests. Unknown options are refused rather than silently discarded.
+  The r56 section above establishes the reached empty-`ro` route; budget
+  and role branches are still separate conditional routes. Unknown options are refused rather than silently discarded.
 - **READ original libkernel_sys +0x18a0:** its exported NID
   `3YnXspQNyw8` makes syscall **378** with the three incoming arguments;
   the failure branch enters its common errno path. It supplies no fstype,
@@ -182,37 +328,51 @@ cryptographic identity or repair the current shared writable root layout.
 
 The adapter copies a bounded even vector (4–8 entries) and every name/value
 before mounting. Directory aliases accept exactly `fstype`, `fspath`, and one of
-`target`/`from`; duplicate names, duplicate source aliases, missing fields,
+`target`/`from`, optionally the zero-length `ro` flag; duplicate names, duplicate source aliases, missing fields,
 embedded NULs, unterminated or overlong strings, extra options and unsupported
 flags give EINVAL. Bad pointers give EFAULT. Directory aliases require
 `nullfs`; other complete source-bearing type requests give EOPNOTSUPP.
 The source-less devfs exception and stricter shape are described above.
+The r56 destination-shape restriction above also applies to directory aliases.
 Absolute non-root paths are required;
 explicit dot components, recursive `jails` components, the literal `/dev`
 namespace, backslashes, whitespace and control bytes give EPERM. Remaining
 name lookup and mount errors propagate.
 
-The native mount receives kernel-owned strings and only the validated flags
-(read-only, no-exec, nosuid), plus mandatory **nosuid and nocover**. Both source
-and destination lookups use the process's jailed `p_pd` directories. Absolute
-symlinks and parent traversal inside symlink targets still resolve against
-that root. Paths are never prefixed with a host string and re-resolved in
-the host namespace. `nocover` prevents mount stacking and covering the root
-or devfs, including through changed symlinks: requiring a mounted jail root
-is what makes that protection apply to the jail root itself.
+The filesystem receives kernel-owned options and only validated flags
+(read-only, no-exec, nosuid), plus mandatory **nosuid and nocover**. Source
+lookup uses the process's jailed `p_pd` directories, including absolute
+symlink targets. Destination lookup walks one component at a time with
+**NOFOLLOW**, starting at the held jail root and then the held
+`/mnt/sandbox` vnode. Symlink components return ELOOP. The `/user/data`
+exception also refuses destination symlinks. After resolution, an ancestry
+walk through parent vnodes and `mnt_vnodecovered` must reach the held root;
+an ancestor moved outside it during lookup is refused. The exact referenced
+vnode is passed to the mount adapter; its global pathname is only a statfs
+label and is never resolved again. `nocover` refuses mount roots and stacking.
 
-**READ native FreeBSD mechanism:** `vfs_domount()` normally checks
-`PRIV_VFS_MOUNT`, and `vfs_domount_first()` checks the jail's filesystem allow
-flag. A MAC grant alone cannot bypass the earlier prison denial.
-`sys_orbis_nmount()` instead duplicates the current credential, changes only
-that duplicate's prison reference to prison0, borrows it in **the calling
-thread only** for `kernel_mount()`, then restores the original credential
-and drops the duplicate on both success and failure. The filesystem name,
-paths and flags have all been validated before that scope. The process
-credential, all other threads, jail parameters, jailed lookup roots and
-native syscall dispatch are untouched. Native jailed mount/unmount remain
-refused. No general `allow.mount`, `allow.mount.nullfs` or `allow.mount.devfs`
-is granted.
+**READ native FreeBSD mechanism:** `vfs_domount()` checks `PRIV_VFS_MOUNT`,
+and `vfs_domount_first()` checks the jail's filesystem allow flag. A MAC
+grant alone cannot bypass the prison denial. `sys_orbis_nmount()` duplicates
+the current credential, changes only that duplicate's prison reference to
+prison0, and borrows it in **the calling thread only** for `sce_mount_vnode()`.
+This narrow adaptation of native `vfs_domount_first()` retains the VFS
+publication, rollback, sequence-counter and event protocols while accepting
+the checked vnode directly. The original credential is restored on return.
+Process credentials, other threads, jail parameters, jailed source lookup
+roots and native syscall dispatch are untouched. Native jailed mount/unmount
+remain refused; no general jail mount permission is granted.
+
+**ASSUMED resource policy:** at most **512 pending or published mounts per
+jail**, comfortably above the measured 38 views plus earlier mounts per
+launch for several concurrent applications. Reservation and counting share
+one mutex. A record holds a prison reference so jail identity cannot be
+reused; failure and successful unmount return the slot. Exhaustion returns
+**ENOSPC**, using the measured callers' existing mount-error propagation
+path. EMFILE would misdescribe a per-process descriptor limit; this bound
+and error choice are compatibility policy, not measured retail limits.
+Host tests race 32 requests for the last slot, check independent jail budgets,
+and exercise cancellation, publication and unmount recovery.
 
 ## S24 r51 cleanup and data-tree correction
 
@@ -289,8 +449,8 @@ completed error remains available if the next retry is interrupted. The lock,
 timeout, descendant reaping and prohibition on forced unmounts remain.
 Foreign fixtures must be removed by their owner before jail stop. The adapter
 also refuses backslashes, whitespace and control bytes in input paths: neither
-measured caller requires them. Structured cleanup remains safe when benign
-input symlinks resolve to such names.
+measured caller requires them. Structured cleanup is tested independently
+with hostile mount names; destination symlinks are now refused.
 
 ## Validation
 
@@ -315,9 +475,10 @@ creation rollback, query failures, deadlines, worker reaping and restart.
 including full-buffer unterminated values and copy faults whose diagnostics
 must stay terminated. Injected backup and partial-install failures check that
 only completed backup decisions are restored, including absent originals. The
-guest additionally mounts through benign symlinks onto hostile names and checks
-that stop removes every jail mount while a symlink-directed host sentinel mount
-survives. It compiles the production adapter against generated native
+guest additionally refuses benignly spelled symlinks onto hostile names and
+checks that stop removes every jail mount while the external host sentinel
+mount survives. The smaller jail creates its source-confinement destination
+and checks its underlay and unmounted state after each refused source. It compiles the production adapter against generated native
 vnode headers, compiles the Sony probe and verifies that contract 378 selects
 this runnable group. The full module is compiled and linked with the existing
 OPENPROSPERO kernel build flags entirely in `/private/tmp`.
@@ -445,14 +606,79 @@ Final module SHA-256:
 Sony-typed nmount fixture SHA-256:
 `3e70c0aaf36773afd557e78017b31f2b57397db79469e98d25b465a725a7fe15`.
 
+## Sandbox-view validation (2026-10-24)
+
+**MEASURED FreeBSD, our Sony-typed fixture:**
+
+- `TMPDIR=/private/tmp python3 -m unittest discover -s tests/orbis`:
+  **582 tests, OK, 5 skipped**. Final fixture refinements also passed all
+  **6 focused nmount host tests**, including ASan/UBSan production helper
+  checks, native kernel-header compilation and guest probe compilation.
+- `python3 -m unittest discover -s tools/contracts`: **112 tests, OK**.
+  `python3 tools/contracts/contracts.py check`: **365 syscalls, 34 structs, OK**.
+  `git diff --check`: passed.
+- **42 module translation units compiled and linked**, using the existing
+  real OPENPROSPERO kernel flags with all outputs under `/private/tmp`.
+  No upstream FreeBSD, build patches or pins were changed.
+- `TMPDIR=/private/tmp PERSIST=1
+  IMAGE=/private/tmp/op-sandboxview/openprospero.qcow2
+  QEMU=/private/tmp/op-fs-sandbox/qemu-offline.py python3 tests/orbis/run.py
+  --out /private/tmp/op-sandboxview --no-build --no-image --only nmount`:
+  **10/10 runner checks, 681 guest assertions, zero failures**. Exit **5**
+  means passing partial coverage, not the full merge gate. Clean shutdown
+  completed with uptime **1m1s** and no panic.
+- All **38 reached views** mounted, exposed their source content, rejected
+  stacking, enforced requested RO/RW behavior, explicitly unmounted, then
+  remounted for stop cleanup. The **5 READ continuations** were tested
+  independently, including the six-iovec MNT_RDONLY RNPS request. Host mount
+  records confirmed nosuid and requested modes for every reached view.
+  Both earlier aliases, filtered devfs/device I/O, title/non-root refusal,
+  outside-jail and absolute-symlink source confinement, outside-sandbox
+  destination refusal, malformed names/options, unknown options, and
+  missing/non-directory inputs passed. Native jail mount privileges stayed
+  disabled. Stop removed every owned descendant, preserved the foreign host
+  sentinel, and restart/replay/second stop had no stale mounts.
+- The scratch installer supplied `/data` and `/user/data` in the underlay,
+  matching current mkimage's layout responsibility; the lifecycle no longer
+  provisions them dynamically. The CSV is installed by the normal payload
+  builder, and the guest refuses a missing/incomplete inventory.
+- The QEMU wrapper removed networking. The scratch payload UFS, writable
+  qcow2 overlay and payload staging were deleted after shutdown. The backing
+  image was read-only and unchanged. Logs remain in `/private/tmp/op-sandboxview/`.
+
+Final module SHA-256:
+`85780f827a4d373491bdcfe8c813b2e40af91b8b7debcd7d1afd7f4196c8a009`.
+Final nmount probe SHA-256:
+`caa30fbc09e3b6c75e3cf907e70c0df23ebd4994c62c8ce284c3e5b8c631fb4e`.
+
 ## S24 re-run — supervisor to fill
 
-No original Sony S24 re-run was performed for `t2/nmount2`. Record the run
-directory, ShellCore pid, four-iovec devfs result, subsequent processMount
-requests, cleanup results and next launch boundary here. In particular, do
-not infer successful initializeMountRoot or ShellUI launch from our synthetic
-FreeBSD fixture. Root-table nullfs requests reached after this devfs mount
-may require separate evidence and policy review.
+No original Sony S24 re-run was performed for `t2/sandboxview`. The supplied
+r56 run is input evidence from before this change. Supervisor: record the
+new run directory, ShellCore pid, cert/bgdc_ro/system_ex results and RO flags,
+post-system_ex continuation results (including native self-cover errors),
+cleanup, and next launch boundary here. The focused synthetic FreeBSD fixture
+does not establish successful original initializeMountRoot or ShellUI launch.
+
+## Sandbox review hardening validation (2026-10-24)
+
+- Host suites: **583 Orbis tests** (five pre-existing skips), **71 experiment
+  tests**, **112 contract-tool tests**; focused nmount tests rerun after the
+  final VFS adapter change. ASan/UBSan traversal doubles deterministically move
+  an ancestor outside the sandbox during lookup and require refusal. Quota
+  doubles race 32 requests for the last slot and verify exhaustion, independent
+  jails, cancellation and unmount recovery.
+- All **42 module translation units** compiled and linked using the real kernel
+  flags. Native VFS publication, rollback, devctl and mount events are retained
+  in the vnode-taking adapter without changing FreeBSD sources or patches.
+- `python3 tools/contracts/contracts.py check` and `git diff --check`: passed.
+- Focused VM: **10/10 runner checks, 684 guest assertions, zero failures**;
+  exit 5 denotes passing partial coverage. The complete view replay, source
+  confinement with an existing destination, symlink refusals, filtered devfs,
+  stop/restart and second replay passed. Clean shutdown; no panic.
+- Scratch was confined to `/private/tmp/op-sandbox-review`; disk images and
+  payload staging were deleted after shutdown. Logs remain there. No original
+  Sony launch was rerun and the changes remain uncommitted.
 
 ## Proposed chapter 07 amendment (not applied)
 
@@ -465,6 +691,15 @@ may require separate evidence and policy review.
 > `/system_ex/app/NPXS20001` at `/mnt/sandbox/NPXS20001_000/app0` for ShellUI.
 > LNC also requests a source-less devfs at its application's sandbox `/dev`;
 > that exact zero-flag shape mounts native devfs with the jail's nonzero ruleset.
+> For application views, nullfs accepts any existing directory inside the jail
+> at a caller-created destination spelled `/mnt/sandbox/<name>_<3 digits>/...`,
+> at any depth; the rule does not enumerate source paths, titles or random words.
+> LNC's ten common/private enumeration roots and fixed views remain userspace
+> policy. Its zero-length `ro` option becomes MNT_RDONLY, alongside the syscall
+> read-only bit. Unknown or valued flag options fail closed. The only nullfs
+> exception outside the sandbox shape is `/data -> /user/data`. Source symlinks
+> remain rooted in the jail. Destination components refuse symlinks, ancestry
+> is checked against a held sandbox root, and the checked vnode is mounted.
 > Native nullfs supplies the content view and requested read-only/no-exec
 > semantics; nosuid and nocover are mandatory. Unknown types/options, unsafe
 > paths and remount flags are refused with diagnostics. No tmpfs, unfiltered-device,
@@ -472,8 +707,9 @@ may require separate evidence and policy review.
 >
 > Orbis syscall 22 permits system Sony jail root to remove only an adapter-
 > tracked mount identity reached through jailed namei, using zero flags.
-> Titles, foreign mounts and force/by-fsid requests are refused. The lifecycle
-> provisions persistent `/data` and the `/user/data` mountpoint before launch.
+> Titles, foreign mounts and force/by-fsid requests are refused. The image
+> underlay supplies persistent `/data` and the `/user/data` mountpoint before
+> launch; LNC creates its application view mountpoints before each nmount.
 >
 > The jail root is itself a mount point. Its lifecycle wrapper owns all
 > adapter-created descendant nullfs/devfs mounts by mount identity, removes them
@@ -485,6 +721,9 @@ may require separate evidence and policy review.
 
 | Input | SHA-256 |
 |---|---|
+| S24 r56 trace.txt | `39bdb1bf50a78fb8d67f7936fc29d5705e8bf18aa4f318879e24f7eaf1092cc3` |
+| S24 r56 terminal.txt | `ae4c21cfbb567ad659f84dfea56a4549aaa5ce3658e4c08aebbc2930fc748068` |
+| S24 r56 klog.txt | `cb200d35d63ccf7e75638dac22db6a0fcd79538ba03693804f098c06cfab6c80` |
 | S24 r54 trace.txt | `a615acfcbcc2983480910ea4016a95ec78c0285fa44504a209fe0433c227688b` |
 | S24 r54 terminal.txt | `b87fab62af2ffce7c57d6960d93b466749896b0dd0b4f32231028ae9d957bd29` |
 | S24 r54 klog.txt | `65ee8ced1b21e421820d6d212680a1fdde798f27a522933497cb0c51516557f8` |

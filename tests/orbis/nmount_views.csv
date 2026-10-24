@@ -1,0 +1,44 @@
+fstype,source,destination,mode,flags,evidence
+nullfs,/system_tmp,/mnt/sandbox/NPXS20001_000/system_tmp,rw,0,MEASURED-path trace:5663; READ-options
+nullfs,/system/common/cert,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common/cert,ro,0,MEASURED-path trace:5684; READ-options
+nullfs,/system/priv/bgdc_ro,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/bgdc_ro,ro,0,MEASURED-path trace:5698; READ-options
+nullfs,/system_data/common/mms,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common/mms,rw,0,MEASURED-path trace:5716; READ-options
+nullfs,/system_data/priv/becore,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/becore,rw,0,MEASURED-path trace:5729; READ-options
+nullfs,/system_data/priv/bgdc,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/bgdc,rw,0,MEASURED-path trace:5740; READ-options
+nullfs,/system_data/priv/cache,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/cache,rw,0,MEASURED-path trace:5751; READ-options
+nullfs,/system_data/priv/event,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/event,rw,0,MEASURED-path trace:5762; READ-options
+nullfs,/system_data/priv/home,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/home,rw,0,MEASURED-path trace:5773; READ-options
+nullfs,/system_data/priv/nui_data,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/nui_data,rw,0,MEASURED-path trace:5787; READ-options
+nullfs,/system_data/priv/messages,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/messages,rw,0,MEASURED-path trace:5798; READ-options
+nullfs,/system_data/priv/team_chat,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/team_chat,rw,0,MEASURED-path trace:5809; READ-options
+nullfs,/system_data/priv/mms,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/mms,rw,0,MEASURED-path trace:5820; READ-options
+nullfs,/system_data/priv/error,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/error,rw,0,MEASURED-path trace:5831; READ-options
+nullfs,/system_data/priv/drm,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/drm,rw,0,MEASURED-path trace:5842; READ-options
+nullfs,/system_data/priv/party,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/party,rw,0,MEASURED-path trace:5853; READ-options
+nullfs,/system_data/priv/settings_app,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/settings_app,rw,0,MEASURED-path trace:5864; READ-options
+nullfs,/system_data/priv/system_log,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/system_log,rw,0,MEASURED-path trace:5875; READ-options
+nullfs,/system_data/priv/ime_data,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/ime_data,rw,0,MEASURED-path trace:5886; READ-options
+nullfs,/system_data/priv/vshlog,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/vshlog,rw,0,MEASURED-path trace:5897; READ-options
+nullfs,/system_data/priv/remoteplay,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/remoteplay,rw,0,MEASURED-path trace:5908; READ-options
+nullfs,/system_data/priv/music_player,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/music_player,rw,0,MEASURED-path trace:5919; READ-options
+nullfs,/system_data/priv/gls,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/gls,rw,0,MEASURED-path trace:5930; READ-options
+nullfs,/system_data/priv/workaround_ctl,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/workaround_ctl,rw,0,MEASURED-path trace:5941; READ-options
+nullfs,/system_data/priv/hid_config_service,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/hid_config_service,rw,0,MEASURED-path trace:5952; READ-options
+nullfs,/system_data/priv/netev,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/netev,rw,0,MEASURED-path trace:5963; READ-options
+nullfs,/system_data/priv/voice_and_agent,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/voice_and_agent,rw,0,MEASURED-path trace:5977; READ-options
+nullfs,/system_data/priv/license,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/license,rw,0,MEASURED-path trace:5988; READ-options
+nullfs,/system_data/priv/pbtc,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/pbtc,rw,0,MEASURED-path trace:5999; READ-options
+nullfs,/system_data/priv/appmeta,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/priv/appmeta,rw,0,MEASURED-path trace:6010; READ-options
+nullfs,/user/common/playready,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common/playready,rw,0,MEASURED-path trace:6023; READ-options
+nullfs,/user/temp/common_temp,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common_temp,rw,0,MEASURED-path trace:6034; READ-options
+nullfs,/system_data/nobackup/temp/sqlite/system,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/sqlite,rw,0,MEASURED-path trace:6043; READ-options
+nullfs,/system_data/nobackup/temp/becore,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/becore,rw,0,MEASURED-path trace:6052; READ-options
+nullfs,/user/av_contents,/mnt/sandbox/NPXS20001_000/av_contents,rw,0,MEASURED-path trace:6060; READ-options
+nullfs,/user/bgft,/mnt/sandbox/NPXS20001_000/bgft,rw,0,MEASURED-path trace:6067; READ-options
+nullfs,/user,/mnt/sandbox/NPXS20001_000/user,rw,0,MEASURED-path trace:6074; READ-options
+nullfs,/system_ex,/mnt/sandbox/NPXS20001_000/system_ex,ro,0,MEASURED-path trace:6081; READ-options
+nullfs,/system_ex/common_ex/lib,/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common_ex/lib,ro,0,READ-continuation; not reached in r56
+nullfs,/system_data/settings,/mnt/sandbox/NPXS20001_000/system_data/settings,rw,0,READ-continuation; not reached in r56
+nullfs,/system_ex/vsh_asset,/mnt/sandbox/NPXS20001_000/system_ex/vsh_asset,ro,0,READ-continuation; not reached in r56
+nullfs,/user/temp/fsroot_temp/NPXS20001_000,/mnt/sandbox/NPXS20001_000/Temp,rw,0,READ-continuation; not reached in r56
+nullfs,/mnt/rnps,/mnt/sandbox/NPXS20001_000/mnt/rnps,ro,1,READ-continuation; not reached in r56

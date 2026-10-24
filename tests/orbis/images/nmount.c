@@ -36,6 +36,10 @@ int main(u64 *stack)
         check(error(S(22,1,0,0),1), "unmount title is refused before copying path");
         devices(devpath);
         check(error(S(378,opts,4,0),1), "nmount title cannot publish sandbox devices");
+        options("nullfs","/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common/cert",
+                "target","/system/common/cert");
+        pair(6,"ro",""); opts[7] = (struct fb_iovec){0,0};
+        check(error(S(378,opts,8,0),1), "nmount title cannot publish LNC views");
         return failures;
     }
     if (equal(mode,"ordinary-root")) {
@@ -45,16 +49,24 @@ int main(u64 *stack)
         return failures;
     }
     if (equal(mode,"confined")) {
-        options("nullfs","/user/data","from","/tmp/orbis-nmount-outside");
+        const char *view = "/mnt/sandbox/NPXS20001_000/view";
+        i64 dir = S(5,view,0x20000,0); /* O_DIRECTORY: fixture must exist. */
+        check(success(dir), "nmount source-confinement destination exists");
+        close_fd(dir);
+        options("nullfs","/mnt/sandbox/NPXS20001_000/view","from","/tmp/orbis-nmount-outside");
         check(error(S(378,opts,6,0),2), "nmount host absolute source stays inside the smaller jail");
+        check(content("/mnt/sandbox/NPXS20001_000/view/underlay") &&
+              error(S(22,view,0,0),1), "nmount refused absolute source leaves destination unmounted");
         options("nullfs","/tmp/orbis-nmount-outside","from","/data");
-        check(error(S(378,opts,6,0),2), "nmount host absolute destination stays inside the smaller jail");
-        options("nullfs","/user/data","from","/escape");
+        check(error(S(378,opts,6,0),1), "nmount host absolute destination stays inside the smaller jail");
+        options("nullfs","/mnt/sandbox/NPXS20001_000/view","from","/escape");
         check(error(S(378,opts,6,0),2), "nmount absolute symlink cannot escape the smaller jail");
-        options("nullfs","/root-alias","from","/data");
-        check(error(S(378,opts,6,0),16), "nmount symlink to jail root cannot cover it");
+        check(content("/mnt/sandbox/NPXS20001_000/view/underlay") &&
+              error(S(22,view,0,0),1), "nmount refused symlink source leaves destination unmounted");
+        options("nullfs","/mnt/sandbox/NPXS20001_000/root-alias","from","/data");
+        check(error(S(378,opts,6,0),62), "nmount symlink to jail root cannot cover it");
         check(error(S(22,"/escape",0,0),2), "unmount absolute symlink stays inside the smaller jail");
-        check(error(S(22,"/root-alias",0,0),1), "unmount symlink cannot remove the jail root");
+        check(error(S(22,"/mnt/sandbox/NPXS20001_000/root-alias",0,0),1), "unmount symlink cannot remove the jail root");
         check(!content("/tmp/orbis-nmount-outside/marker"), "nmount outside sentinel remains invisible");
         devices(devpath);
         check(error(S(378,opts,4,0),1), "nmount devfs refuses jail without a filtering ruleset");
@@ -68,9 +80,9 @@ int main(u64 *stack)
         close_fd(fd);
         check(success(S(22,devpath,0,0)), "unmount confined native devfs succeeds");
         devices("/mnt/sandbox/escape/dev");
-        check(error(S(378,opts,4,0),2), "nmount native devfs destination symlink stays jailed");
+        check(error(S(378,opts,4,0),62), "nmount native devfs destination symlink stays jailed");
         devices("/mnt/sandbox/root/dev");
-        check(error(S(378,opts,4,0),16), "nmount native devfs symlink cannot cover jail root");
+        check(error(S(378,opts,4,0),62), "nmount native devfs symlink cannot cover jail root");
         return failures;
     }
     if (equal(mode,"devfs")) {
@@ -104,6 +116,8 @@ int main(u64 *stack)
         check(error(S(378,opts,6,0),22), "nmount devfs refuses source options");
         pair(4,"ruleset","0");
         check(error(S(378,opts,6,0),22), "nmount devfs refuses ruleset control");
+        pair(4,"ro",""); opts[5] = (struct fb_iovec){0,0};
+        check(error(S(378,opts,6,0),22), "nmount devfs refuses nullfs ro option");
         pair(4,"export","host");
         check(error(S(378,opts,6,0),22), "nmount devfs refuses extra options");
         devices(devpath); pair(2,"fstype","devfs");
@@ -122,6 +136,54 @@ int main(u64 *stack)
         check(error(S(378,opts,4,0),22), "nmount four iovecs do not relax nullfs requirements");
         pair(0,"fstype","tmpfs");
         check(error(S(378,opts,4,0),22), "nmount source-less tmpfs remains refused");
+        return failures;
+    }
+    if (equal(mode,"view")) {
+        const char *source = argv[2], *dest = argv[3];
+        int ro = equal(argv[4],"ro");
+        int flags = stack[0] > 6 && equal(argv[6],"1") ? 1 : 0;
+        int ro_option = ro && !flags;
+        char marker[1024], created[1024];
+        u64 n = length(dest);
+        for (u64 i = 0; i < n; i++) marker[i] = created[i] = dest[i];
+        const char *tail = "/view-marker";
+        for (u64 i = 0; i <= length(tail); i++) marker[n+i] = tail[i];
+        tail = "/view-created";
+        for (u64 i = 0; i <= length(tail); i++) created[n+i] = tail[i];
+        options("nullfs",dest,"target",source);
+        if (ro_option) { pair(6,"ro",""); opts[7] = (struct fb_iovec){0,0}; }
+        int count = ro_option ? 8 : 6;
+        check(success(S(378,opts,count,flags)) && content(marker),
+              "nmount LNC view exposes its jailed source");
+        check(error(S(378,opts,count,flags),16), "nmount LNC view cannot cover an existing mount");
+        i64 fd = S(5,created,0x601,0600);
+        check(ro ? error(fd,30) : success(fd), "nmount LNC view honours requested read-only option");
+        if (!ro && !failed) { close_fd(fd); S(10,created,0,0); }
+        check(success(S(22,dest,0,0)), "unmount LNC view removes tracked mount");
+        if (stack[0] < 6 || !equal(argv[5],"remove"))
+            check(success(S(378,opts,count,flags)), "nmount LNC view remains tracked for jail stop");
+        return failures;
+    }
+    if (equal(mode,"view-refusals")) {
+        const char *dest = "/mnt/sandbox/NPXS20001_000/yqDfRmVrtg/common/cert";
+        const char *bad[] = {"/tmp/nmount-target", "/mnt/sandbox", "/mnt/sandbox/a_00/x",
+            "/mnt/sandbox/a_0000/x", "/mnt/sandbox/a_00x/x", "/mnt/sandbox/_000/x",
+            "/mnt/sandbox/a_000", "/mnt/sandbox/NPXS20001_000/../x", "/user/data"};
+        for (int i = 0; i < 9; i++) {
+            options("nullfs",bad[i],"target","/system/common/cert");
+            check(error(S(378,opts,6,0),1), "nmount view refuses destinations outside launch subtree");
+        }
+        options("nullfs",dest,"target","/system/common/cert");
+        pair(6,"rw",""); opts[7] = (struct fb_iovec){0,0};
+        check(error(S(378,opts,8,0),22), "nmount view refuses unknown flag option");
+        pair(6,"ro","1");
+        check(error(S(378,opts,8,0),22), "nmount view refuses valued ro option");
+        pair(6,"budgetid","bigapp");
+        check(error(S(378,opts,8,0),22), "nmount view refuses budget controls");
+        options("nullfs",dest,"target","/data/marker");
+        check(error(S(378,opts,6,0),20), "nmount view requires an existing source directory");
+        options("nullfs","/mnt/sandbox/NPXS20001_000/no-mkdir","target","/data");
+        check(error(S(378,opts,6,0),2), "nmount view requires caller-created destination");
         return failures;
     }
     if (equal(mode,"diagnostics")) {
@@ -143,7 +205,7 @@ int main(u64 *stack)
     }
     if (equal(mode,"hostile-alias")) {
         options("nullfs",argv[2],"from","/data");
-        check(success(S(378,opts,6,0)), "nmount safe symlink to hostile destination succeeds");
+        check(error(S(378,opts,6,0),62), "nmount refuses symlinked destination component");
         return failures;
     }
     int shell = equal(mode,"shellcore");
@@ -204,12 +266,12 @@ int main(u64 *stack)
         options("nullfs",hostile[i],"from","/data");
         check(error(S(378,opts,6,0),1), "nmount hostile destination spelling is refused");
     }
-    options("nullfs","/tmp/nmount-missing","from","/data");
+    options("nullfs","/mnt/sandbox/NPXS20001_000/missing","from","/data");
     check(error(S(378,opts,6,0),2), "nmount native lookup errors propagate");
-    options("nullfs","/tmp/nmount-readonly","from","/data");
+    options("nullfs","/mnt/sandbox/NPXS20001_000/readonly","from","/data");
     result = S(378,opts,6,1);
     int ok = !failed && result == 0;
-    check(ok && error(S(5,"/tmp/nmount-readonly/new",0x601,0600),30),
+    check(ok && error(S(5,"/mnt/sandbox/NPXS20001_000/readonly/new",0x601,0600),30),
           "nmount read-only flag reaches native nullfs");
     return failures;
 }
