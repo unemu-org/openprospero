@@ -34,6 +34,7 @@ class IPMIGuest(unittest.TestCase):
                 'ipmi step3 excess response retained':2,
                 'ipmi step3 faulting reply retained':2,
                 'ipmi step3 r41 shape gets own reply':1,
+                'ipmi step46 raw unresolved preserves outputs':5,
                 'ipmi step3 exactly once callbacks':1,'ipmi step3 disconnect':1,
                 'ipmi step3 destroy client':1,'ipmi step3 destroy session':1,
                 'ipmi step3 destroy server':1,'ipmi step3 original dispatcher':1,
@@ -43,7 +44,9 @@ class IPMIGuest(unittest.TestCase):
             self.assertTrue(guest.step3_ok(out,run.rc_of,public))
             for name in counts:
                 if not public and name in ('ipmi step3 original dispatcher',
-                        'ipmi step3 dispatcher shutdown','ipmi step3 session identity'):
+                        'ipmi step3 dispatcher shutdown','ipmi step3 session identity',
+                        'ipmi step46 public unresolved is ENOSYS',
+                        'ipmi step46 public preserves outputs'):
                     continue
                 self.assertFalse(guest.step3_ok(out.replace('ok   '+name+'\n','',1),run.rc_of,public))
             self.assertFalse(guest.step3_ok(out.replace('server-rc=0','server-rc=124'),run.rc_of,public))
@@ -61,6 +64,31 @@ class IPMIGuest(unittest.TestCase):
         guest.check_step3(r,run.rc_of,'jexec sony',{'staged':True})
         self.assertIn('ipmi-test-system',r.sh.call_args.args[0])
         self.assertFalse(r.check.call_args.args[1])
+
+    def test_c46_requires_all_87_observations_and_both_exits(self):
+        out=''.join(f'ok   ipmi c46 seq {i}\n' for i in range(1,88))
+        out+='ok   ipmi c46 client teardown\nok   ipmi c46 server teardown\nclient-rc=0\nserver-rc=0\n'
+        extra={'ipmi c46 zero wait poll preserves canaries':8,
+               'ipmi c46 zero set preserves canaries':1,'ipmi c46 zero masks preserve state':1}
+        out+=''.join(('ok   '+name+'\n')*n for name,n in extra.items())
+        self.assertTrue(guest.step46_ok(out,run.rc_of))
+        for name in extra:
+            self.assertFalse(guest.step46_ok(out.replace('ok   '+name+'\n','',1),run.rc_of))
+        for i in range(1,88):
+            self.assertFalse(guest.step46_ok(out.replace(f'ok   ipmi c46 seq {i}\n',''),run.rc_of))
+        for bad in (out+'ok   ipmi c46 seq 87\n',out+'FAIL broken\n',
+                    out.replace('client-rc=0','client-rc=124'),out.replace('server-rc=0','server-rc=1'),
+                    out.replace('ok   ipmi c46 server teardown\n','')):
+            self.assertFalse(guest.step46_ok(bad,run.rc_of))
+        for cmd in (guest.step46_command(),guest.public_step46_command('jexec sony')):
+            subprocess.run(['sh','-n'],input=cmd,text=True,check=True)
+            self.assertIn('exec 3<>',cmd);self.assertIn('exec 4<>',cmd)
+        r=Mock();r.sh.return_value=''
+        guest.check_step46(r,run.rc_of,'jexec sony')
+        self.assertEqual(r.sh.call_count,1);self.assertFalse(r.check.call_args.args[1])
+        self.assertTrue(r.skip.called)
+        guest.check_step46(r,run.rc_of,'jexec sony',{'staged':True})
+        self.assertIn('ipmi_step46_public',r.sh.call_args.args[0])
 
     def test_normal_and_terminate_need_all_records_and_actual_status(self):
         for mode in ('normal','terminate'):
@@ -115,7 +143,8 @@ class IPMIGuest(unittest.TestCase):
 
     def test_shell_commands_parse_without_running_images(self):
         commands=[guest.pair_command(mode) for mode in ('normal','reject','terminate',
-                  'serverdeath','clientdeath','signal-invoke','step2-zero','step2-null','step2-finite')]
+                  'serverdeath','clientdeath','signal-invoke','step2-zero','step2-null','step2-finite',
+                  'flag-signal','flag-clientdeath','flag-serverdeath')]
         commands += [guest.signal_command('ipmi_server','signal-receive'),
                      guest.signal_command('ipmi_client','signal-connect')]
         for cmd in commands:
@@ -123,6 +152,33 @@ class IPMIGuest(unittest.TestCase):
             self.assertIn('trap cleanup',cmd)
             self.assertIn('waitline',cmd)
             self.assertNotIn('fork',cmd)
+
+    def test_flag_lifecycle_requires_peer_errors_signal_and_real_process_exits(self):
+        base={'ipmi handshake has separate result','ipmi flag lifecycle message queued'}
+        client={'ipmi flag wait interrupted preserves canaries',
+                'ipmi queued message after signal or peer exit','ipmi flag lifecycle destroy client'}
+        server={'ipmi exited flag client rejects set','ipmi exited flag client rejects send',
+                'ipmi destroy session','ipmi 202 B0 record stops dispatcher','ipmi destroy server'}
+        for mode in ('flag-signal','flag-clientdeath','flag-serverdeath'):
+            names=base | (client if mode=='flag-serverdeath' else server)
+            codes='client-rc=0\nserver-rc=0\n'
+            if mode=='flag-signal':
+                names |= client | {'ipmi EINTR in signal mcontext','ipmi flag usable after signal',
+                                   'ipmi flag lifecycle set after signal'}
+            else:
+                codes+=('killed-client-rc=137\n' if mode=='flag-clientdeath' else 'killed-server-rc=137\n')
+            out=''.join('ok   '+n+'\n' for n in names)+codes
+            self.assertTrue(guest.pair_ok(out,mode,run.rc_of))
+            for n in names:
+                self.assertFalse(guest.pair_ok(out.replace('ok   '+n+'\n',''),mode,run.rc_of))
+            for bad in (out+'FAIL broken\n',out.replace('client-rc=0','client-rc=1'),
+                        out.replace('server-rc=0','server-rc=1'),out.replace('=137','=0')):
+                if bad!=out:self.assertFalse(guest.pair_ok(bad,mode,run.rc_of))
+            cmd=guest.pair_command(mode)
+            action='kill -USR1' if mode=='flag-signal' else 'kill -KILL'
+            # Ignore cleanup's kill; the scenario action follows kernel sleep observation.
+            self.assertLess(cmd.index('waitblocked "$c"',cmd.index('IPMI-FLAG-QUEUED')),
+                            cmd.index(action,cmd.index('IPMI-FLAG-QUEUED')))
 
     def test_step2_refuses_early_connect_return_even_with_sleeping_thread(self):
         with tempfile.TemporaryDirectory(prefix='ipmi-early-return-') as tmp:
@@ -157,7 +213,7 @@ class IPMIGuest(unittest.TestCase):
     def test_runner_launches_both_images_and_never_accepts_empty_output(self):
         r=Mock();r.sh.return_value=''
         guest.check_ipmi(r,run.rc_of)
-        self.assertEqual(r.check.call_count,12)
+        self.assertEqual(r.check.call_count,15)
         self.assertTrue(all(not call.args[1] for call in r.check.call_args_list))
         pair_commands=[call.args[0] for call in r.sh.call_args_list[:9]]
         self.assertTrue(all('./ipmi_server' in cmd and './ipmi_client' in cmd for cmd in pair_commands))

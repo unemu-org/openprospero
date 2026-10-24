@@ -45,10 +45,12 @@ int main(u64 *stack)
         u64 len=0;
         if(c.kind==1) {
             struct sce_ipmi_client_config cc=client_config();
+            if(flag_lifecycle(mode))cc.parameter=1;
             fill(expected,0,0x154);
             /* PID is kernel-origin identity, opaque across invocations. */
             __builtin_memcpy(expected,payload,4);
             __builtin_memcpy(expected+8,(char *)&cc+8,0x30);
+            if(flag_lifecycle(mode))put32(expected+0x38,1);
             if(step2(mode)){put32(expected+0x38,8);put32(expected+0x3c,1);}
             put32(expected+0x40,1);put64(expected+0x48,64);
             len=0x154;
@@ -105,6 +107,21 @@ int main(u64 *stack)
             if(call(0x212,c.kid,&hs,4,&r))return 74;
             if(hs)done=1;
             else check(simple(1,server)==EBUSY,"ipmi live connection keeps server EBUSY");
+            if(flag_lifecycle(mode)) {
+                u64 tx[3]={0,PTR("queued46"),8};r=SENTINEL;
+                check(!call(0x254,session,tx,24,&r) && !r,"ipmi flag lifecycle message queued");
+                out("IPMI-FLAG-QUEUED\n");if(!input_byte())return 79;
+                if(is(mode,"flag-signal")) {
+                    u64 bits[2]={0,8};r=SENTINEL;
+                    check(!call(0x493,session,bits,16,&r) && !r,"ipmi flag lifecycle set after signal");
+                    if(!input_byte())return 79;
+                }
+                u64 bits[2]={0,8};r=SENTINEL;
+                int e=call(0x493,session,bits,16,&r);
+                check(e==57 && r==SENTINEL,"ipmi exited flag client rejects set");r=SENTINEL;
+                e=call(0x254,session,tx,24,&r);
+                check(e==57 && r==SENTINEL,"ipmi exited flag client rejects send");done=1;
+            }
         } else if(c.kind==0x8041) {
             unsigned sizes[]={0,1,15,16,17},n=matrix%5,bytes=sizes[n],count=matrix<5 ? 1 : 2;
             unsigned char data[2][17]; struct sce_ipmi_buffer bufs[2];

@@ -2752,11 +2752,16 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.fou
 class = "sony"
 proto = "int orbis_ipmimgr_call(uint32_t op, uint32_t kid, _Out_ int32_t *result, _In_ const void *args, size_t args_size, uint64_t cookie);"
 status = "partial"
-test = "tests/orbis/images/ipmi_client.c#ipmi two-process sync"
+test = "tests/orbis/images/ipmi_step46.c#ipmi c46 client teardown"
 # S22 fixtures: mode 1 / receive 8041. Step 3 adds READ-derived mode 0 / 8051,
 # one input/output descriptor each (including zero lengths); separate method result.
 # No layout/arity change. Evidence, provisional EMSGSIZE and retry policy:
 # docs/research/t2-ipmi-step3.md; remaining ops: docs/research/t2-ipmi-plan.md.
+# C46 retail seq 1–87: 490/491/493 modes 1/2/21/22, finite flag waits;
+# 252/253/254 nonempty FIFO records, empty EAGAIN, short EBADMSG with retention.
+# Replay: tests/orbis/images/ipmi_step46.c (raw + original public methods).
+# 251/492/255/456/457, zero lengths and full admission remain ENOSYS; bounds,
+# copy-fault rollback and teardown are DESIGN. See t2-ipmi-step46.md reference table.
 
 [[syscall]]
 nr = 623

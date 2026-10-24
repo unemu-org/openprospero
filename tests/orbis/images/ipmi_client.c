@@ -26,7 +26,11 @@ int main(u64 *stack)
         error=call(0x400,kid,&connect,32,&r);
         check(error==EINTR,"ipmi connect interrupted"); return fails;
     }
-    kid=step2(mode) ? make_step2_client() : make_client("OpStep1IPMI");
+    if(flag_lifecycle(mode)) {
+        struct sce_ipmi_client_config cfg=client_config();cfg.parameter=1;
+        struct sce_ipmi_create create={0xffff100000000002UL,PTR("OpStep1IPMI"),PTR(&cfg)};
+        kid=-1;if(call(2,-1,&create,24,&kid))return 80;
+    } else kid=step2(mode) ? make_step2_client() : make_client("OpStep1IPMI");
     if(kid<0)return 80;
     if(step2(mode)) {
         timeout=is(mode,"step2-finite") ? 2000000 : 0;
@@ -52,6 +56,34 @@ int main(u64 *stack)
     check(!error && !r && hs==(is(mode,"reject") ? -7 : 0),"ipmi handshake has separate result");
     if(error || fails)return 81;
     if(is(mode,"reject")) { simple(3,kid); return fails; }
+    if(flag_lifecycle(mode)) {
+        struct { u64 pre,bits,post; } b={0x11223344,~0UL,0x55667788};
+        struct { unsigned pre,value,post; } t={0x11223344,5000000,0x55667788};
+        struct { int pre,value,post; } result={0x11223344,SENTINEL,0x55667788};
+        u64 a[5]={0,8,0x21,PTR(&b.bits),PTR(&t.value)};
+        if(is(mode,"flag-signal"))enable_signal();
+        out("IPMI-FLAG-WAITING\n");
+        error=is(mode,"flag-signal") ? call_with_signal(0x490,kid,a,40,&result.value) :
+            call(0x490,kid,a,40,&result.value);
+        check(error==(is(mode,"flag-signal")?EINTR:ECONNRESET) && b.bits==0 &&
+            b.pre==0x11223344 && b.post==0x55667788 && t.pre==0x11223344 &&
+            t.post==0x55667788 && t.value>0 && t.value<5000000 &&
+            result.pre==0x11223344 && result.post==0x55667788 && result.value==SENTINEL,
+            "ipmi flag wait interrupted preserves canaries");
+        if(is(mode,"flag-signal")) {
+            out("IPMI-FLAG-INTERRUPTED\n");t.value=2000000;
+            error=call(0x490,kid,a,40,&r);
+            check(!error && !r && b.bits==8,"ipmi flag usable after signal");
+        }
+        unsigned char data[16];fill(data,0xa5,sizeof(data));u64 actual=~0UL;
+        u64 rx[4]={0,PTR(data),PTR(&actual),sizeof(data)};r=SENTINEL;
+        error=call(0x252,kid,rx,32,&r);
+        int ok=is(mode,"flag-signal") ? !error && !r && actual==8 &&
+            equal(data,"queued46",8) : error==57 && r==SENTINEL && actual==~0UL;
+        for(unsigned i=is(mode,"flag-signal")?8:0;i<sizeof(data);i++)ok &= data[i]==0xa5;
+        check(ok,"ipmi queued message after signal or peer exit");
+        check(!simple(3,kid),"ipmi flag lifecycle destroy client");return fails;
+    }
     if(is(mode,"signal-invoke")) enable_signal();
     unsigned sizes[5]={0,1,15,16,17};
     for(unsigned count=1;count<=2;count++) for(unsigned n=0;n<5;n++) {

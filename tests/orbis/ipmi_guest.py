@@ -12,6 +12,21 @@ def pair_ok(out, mode, rc_of):
     if 'FAIL' in out or codes.get('client-rc') != 0 or codes.get('server-rc') != 0:
         return False
     got = markers(out)
+    if mode.startswith('flag-'):
+        required = {'ipmi handshake has separate result', 'ipmi flag lifecycle message queued'}
+        if mode == 'flag-serverdeath':
+            required |= {'ipmi flag wait interrupted preserves canaries',
+                         'ipmi queued message after signal or peer exit',
+                         'ipmi flag lifecycle destroy client'}
+            return required <= set(got) and codes.get('killed-server-rc') == 137
+        required |= {'ipmi exited flag client rejects set', 'ipmi exited flag client rejects send',
+                     'ipmi destroy session', 'ipmi 202 B0 record stops dispatcher', 'ipmi destroy server'}
+        if mode == 'flag-clientdeath':
+            return required <= set(got) and codes.get('killed-client-rc') == 137
+        required |= {'ipmi EINTR in signal mcontext', 'ipmi flag wait interrupted preserves canaries',
+                     'ipmi flag usable after signal', 'ipmi queued message after signal or peer exit',
+                     'ipmi flag lifecycle set after signal', 'ipmi flag lifecycle destroy client'}
+        return required <= set(got)
     if mode == 'reject':
         return (got.count('ipmi handshake has separate result') == 1
                 and got.count('ipmi 201 record and untouched tails') == 1
@@ -86,7 +101,7 @@ def pair_command(mode):
     # FIFO RDWR opens never wait for a counterpart. Child processes inherit
     # only their intended read side; parent holds the write descriptors.
     cmd = PRELUDE + '\n'
-    if mode in ('clientdeath', 'signal-invoke', 'serverdeath') or mode.startswith('step2-'):
+    if mode in ('clientdeath', 'signal-invoke', 'serverdeath') or mode.startswith(('step2-', 'flag-')):
         cmd += 'mkfifo "$p.go"; exec 3<>"$p.go"\n'
         server_in = '<&3 3<&-'
     else:
@@ -100,7 +115,16 @@ def pair_command(mode):
     cmd += ('waitline IPMI-PUBLISH-GATED "$p.s"\n' if mode == 'step2-null'
             else 'waitline IPMI-READY "$p.s"\n')
     cmd += f'./ipmi_client {mode} {client_in} >"$p.c" 2>&1 & c=$!\n'
-    if mode.startswith('step2-'):
+    if mode.startswith('flag-'):
+        cmd += 'waitline IPMI-FLAG-QUEUED "$p.s"\nwaitline IPMI-FLAG-WAITING "$p.c"\nwaitblocked "$c"\n'
+        if mode == 'flag-serverdeath':
+            cmd += 'kill -KILL "$s"; wait "$s"; echo killed-server-rc=$?; s=\necho server-rc=0\n'
+        elif mode == 'flag-clientdeath':
+            cmd += 'kill -KILL "$c"; wait "$c"; echo killed-client-rc=$?; c=\necho client-rc=0\nprintf G >&3\n'
+        else:
+            cmd += 'kill -USR1 "$c"\nwaitline IPMI-FLAG-INTERRUPTED "$p.c"\nprintf G >&3\n'
+            cmd += 'wait "$c"; echo client-rc=$?; c=\nprintf G >&3\n'
+    elif mode.startswith('step2-'):
         cmd += 'waitline IPMI-CONNECTING "$p.c"\nwaitblocked "$c"\nsleep .12\n'
         if mode == 'step2-null':
             cmd += 'printf G >&4\nwaitline IPMI-DESTROY-CHECKED "$p.c"\n'
@@ -124,7 +148,7 @@ def pair_command(mode):
     if mode == 'serverdeath':
         cmd += 'echo server-rc=0\n'
     else:
-        cmd += 'wait "$s"; echo server-rc=$?; s=\n'
+        cmd += '[ -z "$s" ] || { wait "$s"; echo server-rc=$?; s=; }\n'
     cmd += 'cat "$p.s" "$p.c"\n)'
     return cmd
 
@@ -162,6 +186,18 @@ def check_ipmi(r, rc_of, jail=''):
     r.image('tests/orbis/images/ipmi_native.c', out)
     r.check('IPMI native ABI rejection', rc_of(out).get('native-ipmi-rc') == 0
             and 'ipmi native process rejected' in markers(out) and 'FAIL' not in out, out)
+    # Measure live malloc allocations in prison0, after the domain is warmed.
+    # The Sony jail shell cannot inspect the host allocator. Require an actual
+    # sce_ipmi row so a missing counter cannot masquerade as zero usage.
+    counter = "vmstat -m | awk '$1 == \"sce_ipmi\" { print \"ipmi-inuse=\" $2 }'"
+    before = rc_of(r.sh(counter)).get('ipmi-inuse')
+    for mode in ('flag-signal', 'flag-clientdeath', 'flag-serverdeath'):
+        out = r.sh(pre + 'timeout -k 2 20 sh -c ' + shell_quote(pair_command(mode)), timeout=40)
+        r.image('tests/orbis/images/ipmi_client.c', out)
+        r.image('tests/orbis/images/ipmi_server.c', out)
+        after = rc_of(r.sh(counter)).get('ipmi-inuse')
+        r.check('IPMI flags signal/exit with queued message: ' + mode,
+                pair_ok(out, mode, rc_of) and before is not None and after == before, out)
 
 
 def shell_quote(text):
@@ -191,6 +227,7 @@ def step3_ok(out, rc_of, public=False):
             and got.count('ipmi step3 excess response retained') == 2
             and got.count('ipmi step3 faulting reply retained') == 2
             and got.count('ipmi step3 r41 shape gets own reply') == 1
+            and got.count('ipmi step46 raw unresolved preserves outputs') == 5
             and {'ipmi step3 exactly once callbacks', 'ipmi step3 disconnect',
                  'ipmi step3 destroy client', 'ipmi step3 destroy session',
                  'ipmi step3 destroy server'} <= set(got)
@@ -198,7 +235,7 @@ def step3_ok(out, rc_of, public=False):
                  'ipmi step3 dispatcher shutdown', 'ipmi step3 session identity'} <= set(got)))
 
 
-def public_step3_command(jail):
+def public_command(jail, command):
     # Same firmware staging as title_guest, restored even on watchdog failure.
     # This native shell swaps /system in prison0, before starting the Sony pair.
     return ('''(
@@ -211,7 +248,11 @@ restore() {
 }
 trap restore EXIT
 mv -f /root/title/system /system
-''' + jail + ' timeout -k 2 30 sh -c ' + shell_quote(step3_command(True)) + '\n)')
+''' + jail + ' timeout -k 2 30 sh -c ' + shell_quote(command) + '\n)')
+
+
+def public_step3_command(jail):
+    return public_command(jail, step3_command(True))
 
 
 def check_step3(r, rc_of, jail='', title=None):
@@ -227,3 +268,46 @@ def check_step3(r, rc_of, jail='', title=None):
     out = r.sh(public_step3_command(jail), timeout=50)
     r.image('tests/orbis/images/ipmi_step3.c', out)
     r.check(name, step3_ok(out, rc_of, public=True), out)
+
+
+def step46_command(public=False):
+    image = './ipmi_step46_public' if public else './ipmi_step46'
+    suffix = ' public' if public else ''
+    return (PRELUDE + '\nmkfifo "$p.go" "$p.client"; exec 3<>"$p.go"; exec 4<>"$p.client"\n'
+            + f'{image} server{suffix} >"$p.s" 2>&1 & s=$!\n'
+            + 'waitline IPMI-C46-READY "$p.s"\n'
+            + f'{image} client{suffix} >"$p.c" 2>&1 & c=$!\n'
+            + 'wait "$c"; echo client-rc=$?; c=\nwait "$s"; echo server-rc=$?; s=\n'
+            + 'cat "$p.s" "$p.c"\n)')
+
+
+def step46_ok(out, rc_of):
+    got = markers(out)
+    expected = {f'ipmi c46 seq {i}' for i in range(1, 88)}
+    seqs = [m for m in got if m.startswith('ipmi c46 seq ')]
+    return ('FAIL' not in out and rc_of(out).get('client-rc') == 0
+            and rc_of(out).get('server-rc') == 0 and len(seqs) == 87
+            and set(seqs) == expected
+            and got.count('ipmi c46 client teardown') == 1
+            and got.count('ipmi c46 server teardown') == 1
+            and got.count('ipmi c46 zero wait poll preserves canaries') == 8
+            and got.count('ipmi c46 zero set preserves canaries') == 1
+            and got.count('ipmi c46 zero masks preserve state') == 1)
+
+
+def public_step46_command(jail):
+    return public_command(jail, step46_command(True))
+
+
+def check_step46(r, rc_of, jail='', title=None):
+    pre = jail + ' ' if jail else ''
+    out = r.sh(pre + 'timeout -k 2 20 sh -c ' + shell_quote(step46_command()), timeout=40)
+    r.image('tests/orbis/images/ipmi_step46.c', out)
+    r.check('IPMI C46: retail seq 1–87 raw replay', step46_ok(out, rc_of), out)
+    name = 'IPMI C46: retail seq 1–87 original public replay'
+    if not title or not title.get('staged'):
+        r.skip(name, 'Sony firmware/title inputs absent; set OP_PS4_FW and ORBIS_KIT_DIR')
+        return
+    out = r.sh(public_step46_command(jail), timeout=50)
+    r.image('tests/orbis/images/ipmi_step46.c', out)
+    r.check(name, step46_ok(out, rc_of), out)

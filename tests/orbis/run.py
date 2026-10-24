@@ -837,6 +837,7 @@ def guest_checks(r, manifest):
     if r.group("ipmi"):
         ipmi_guest.check_ipmi(r, rc_of, J)
         ipmi_guest.check_step3(r, rc_of, J, manifest.get("title"))
+        ipmi_guest.check_step46(r, rc_of, J, manifest.get("title"))
     if r.group("mname"):
         o = r.sh(f"{J} ./mname; echo mname-rc=$?; ./mname_native; echo native-mname-rc=$?")
         r.image("tests/orbis/images/mname.c", o)

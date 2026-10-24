@@ -7,6 +7,7 @@
 #define EFAULT 14
 #define EMSGSIZE 40
 static int public_mode, server_kid, session_kid=-1;
+static int library_handle;
 static unsigned deliveries;
 static unsigned char server_memory[256] __attribute__((aligned(32)));
 static unsigned char session_memory[256] __attribute__((aligned(32)));
@@ -30,6 +31,7 @@ static void *symbol(int handle,const char *name)
     if(f || !p){out("FAIL ipmi public export unavailable\n");sys_exit(95);}
     return p;
 }
+#include "ipmi_step46_boundary.h"
 /* The callback computes an independent answer from the delivered bytes.
  * 0x30013 has the Lnc shape (empty input, 12-byte output), with our own answer.
  * No Sony response fixture is used in this test. */
@@ -45,6 +47,9 @@ static u64 compute(unsigned method,const unsigned char *in,u64 n,u64 capacity)
 }
 static int respond(void *session,unsigned method,const void *in,u64 n,u64 capacity,int mode)
 {
+    if(deliveries==0)
+        step46_boundary(public_mode ? *(int *)((unsigned char *)session+8) : session_kid,
+            session,library_handle,1);
     deliveries++;
     u64 length=compute(method,in,n,capacity);
     int result=method==0x30013 ? 0 : -37;
@@ -111,6 +116,7 @@ static const void *handler=callbacks;
 
 static int server(int handle)
 {
+    library_handle=handle;
     if(public_mode) {
         unsigned char config[64]={0},scratch[1024];
         void (*config_ctor)(void *)=symbol(handle,"_ZN4IPMI6Server6ConfigC1Ev");
@@ -191,6 +197,7 @@ static int client(int handle)
     int hs=SENTINEL;uint32_t timeout=2000000;
     struct sce_ipmi_connect conn={0,0,PTR(&hs),PTR(&timeout)};
     if(call(0x400,kid,&conn,sizeof(conn),&r) || hs)return 90;
+    step46_boundary(kid,object,handle,0);
     unsigned sizes[]={0,1,15,16,17};
     for(unsigned n=0;n<5;n++)for(unsigned output=0;output<2;output++)for(unsigned mode=0;mode<2;mode++) {
         unsigned char in[17],outbuf[49];u64 actual=~0UL,capacity=output ? 23 : 0;

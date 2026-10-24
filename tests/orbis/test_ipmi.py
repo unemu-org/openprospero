@@ -162,8 +162,10 @@ class IPMI(unittest.TestCase):
         struct.pack_into('<I', expected, 0, 101)
         cfg = bytes(client_config or config())
         expected[8:0x38] = cfg[8:0x38]
-        struct.pack_into('<I',expected,0x40,1)
-        struct.pack_into('<Q',expected,0x48,64)
+        struct.pack_into('<I',expected,0x40,(client_config or config()).queues)
+        expected[0x48:0x148]=bytes((client_config or config()).queue_size)
+        struct.pack_into('<I',expected,0x38,(client_config or config()).parameter)
+        struct.pack_into('<I',expected,0x3c,(client_config or config()).flags)
         self.assertEqual(payload, bytes(expected)+b'\xa5'*(1024-len(expected)))
         self.assertEqual(control[24:],b'\xa5'*232)
         session = self.session()
@@ -349,8 +351,236 @@ class IPMI(unittest.TestCase):
         self.call(1,3,client);self.call(1,3,client,error=errno.ENOENT)
         self.call(1,0x467,client,U64(0),error=errno.ENOENT)
         self.lib.native(2);self.call(2,0,args=(U64*3)(),error=errno.ENOSYS)
-        for op in (0x241,0x242,0x243,0x444,0x490,0x251,0x11,0x12d,0xdead):
+        for op in (0x241,0x242,0x243,0x444,0x251,0x11,0x12d,0xdead):
             self.call(0,op,error=errno.ENOSYS)
+
+    def test_step46_remaining_unresolved_preserves_live_connection(self):
+        # Uncaptured operations retain ENOSYS and cannot disturb a real reply.
+        server,client,session=self.connected()
+        baseline=self.lib.bytes(0)
+        data=C.create_string_buffer(b'\xa5'*64)
+        actual,bits,timeout=U64(0xabcdef0123456789),U64(0xabcdef0123456789),U32(200000)
+        cases=[(1,client,0x492,24),(1,client,0x251,40),
+               (0,session,0x255,4),(0,session,0x456,40),(0,session,0x457,32)]
+        for who,kid,op,size in cases:
+            for index in (0,1,31,32,0xffffffff):
+                args=(U64*5)(index,addr(data),addr(actual),8,addr(timeout))
+                if op in (0x490,0x491):
+                    args[1:4]=3,0x22,addr(bits)
+                elif op==0x492:
+                    args[1:3]=3,addr(bits)
+                elif op==0x493:
+                    args[1]=3
+                elif op in (0x253,0x254):
+                    args[2:4]=8,addr(timeout)
+                with self.subTest(op=hex(op),index=index):
+                    before=bytes(args)
+                    self.call(who,op,kid,args,size=size,error=errno.ENOSYS)
+                    self.assertEqual(bytes(args),before)
+                    self.assertEqual(data.raw,b'\xa5'*64+b'\0')
+                    self.assertEqual((actual.value,bits.value,timeout.value),
+                                     (0xabcdef0123456789,0xabcdef0123456789,200000))
+                    self.assertEqual(self.lib.bytes(0),baseline)
+                    self.assertEqual(self.lib.requests(0),0)
+        f,keep=self.start_invoke(client,(b'peer',),(8,))
+        self.receive(server)
+        self.reply(session,(b'real',),method=-37)
+        f.result(2)
+        self.assertEqual(keep[1][0].raw[:4],b'real')
+        self.assertEqual(keep[4].value,-37)
+        self.call(1,3,client)
+        self.call(0,5,session)
+        self.call(0,1,server)
+
+    def c46_pair(self):
+        cfg=config();cfg.queues=2;cfg.queue_size[0]=cfg.queue_size[1]=16384
+        cfg.parameter=7;cfg.async_count=cfg.async_input=cfg.async_output=0
+        server,client,session=self.connected(cfg)
+        other=self.create(1,False,client_config=cfg)
+        future,hs,_=self.start_connect(other)
+        self.receive(server);second=self.session();self.call(0,0x212,other,C.c_int32(0))
+        future.result(2);self.assertEqual(hs.value,0)
+        return server,(client,other),(session,second)
+
+    def c46_flag(self,clients,sessions,k,index,mask,mode,op=0x491,error=0,budget=0):
+        bits,timeout=U64(0xa5a5a5a5a5a5a5a5),U32(budget)
+        a=(U64*5)(index,mask,mode,addr(bits),addr(timeout))
+        self.call(0 if op==0x493 else 1,op,sessions[k] if op==0x493 else clients[k],a,
+                  size=16 if op==0x493 else 32 if op==0x491 else 40,error=error)
+        self.assertLessEqual(timeout.value,budget)
+        return bits.value,timeout.value
+
+    def test_c46_reference_sequence_1_through_87(self):
+        # Same lifecycle, config, operation order, modes, sizes and sentinels.
+        # Public wrapper translation is independently checked by the VM replay.
+        server,clients,sessions=self.c46_pair()  # seq 1–11
+        sent=0xa5a5a5a5a5a5a5a5
+        def flag(k,index,mask,mode,expected,error=0,op=0x491,budget=0):
+            bits,left=self.c46_flag(clients,sessions,k,index,mask,mode,op,error,budget)
+            self.assertEqual(bits,expected)
+            return left
+        for i,mode in enumerate((1,2,0x21,0x22)):  # seq 12–35
+            flag(0,i,3,mode,0,errno.EBUSY)
+            flag(0,i,3,0,sent,op=0x493)
+            flag(0,i,1,mode,3)
+            flag(0,i,1,mode,3 if i<2 else 2,0 if i<2 else errno.EBUSY)
+            flag(0,i,2,1,3 if i<2 else 2)
+            flag(1,i,3,2,0,errno.EBUSY)
+        for i,mode in enumerate((1,2,0x21,0x22)):  # seq 36–47
+            k=1 if i==1 else 0;index=4 if i<2 else i+3
+            flag(k,index,1,0,sent,op=0x493)
+            flag(k,index,3,mode,1,0 if i&1 else errno.EBUSY)
+            flag(k,index,3,mode,0 if i==3 else 1,0 if i==1 else errno.EBUSY)
+        flag(1,5,8,2,0,errno.EBUSY)  # seq 48
+        for index,mode in ((5,0x21),(6,0x22)):  # seq 49–50
+            self.assertLessEqual(flag(1,index,0x100,mode,0,errno.EAGAIN,0x490,100000),1000)
+        flag(1,1,0x200,0,sent,op=0x493)  # seq 51
+        self.assertGreater(flag(1,1,0x200,0x21,0x200,op=0x490,budget=200000),0)
+        flag(1,1,0x200,1,0,errno.EBUSY)  # seq 53
+        for index,mode in ((5,0x21),(6,0x22)):  # seq 54–59
+            f=self.pool.submit(self.c46_flag,clients,sessions,1,index,0x100,mode,0x490,0,200000)
+            self.wait_for_waiters(1)
+            flag(1,index,0x100,0,sent,op=0x493)
+            bits,left=f.result(1);self.assertEqual(bits,0x100);self.assertGreater(left,0)
+            flag(1,index,0x100,1,0,errno.EBUSY)
+        # seq 60–62: host CV wait enrollment, no assumed winning thread.
+        outputs=[U64(sent),U64(sent)];timeouts=[U32(200000),U32(200000)]
+        args=[(U64*5)(0,8,0x21,addr(outputs[i]),addr(timeouts[i])) for i in range(2)]
+        results=[C.c_int32(0x76543210),C.c_int32(0x76543210)]
+        fs=[self.pool.submit(self.lib.probe_thread,1,3000+i,0x490,clients[1],C.byref(args[i]),40,C.byref(results[i])) for i in range(2)]
+        self.wait_for_waiters(2);flag(1,0,8,0,sent,op=0x493)
+        errors=[f.result(1) for f in fs];self.assertEqual(sorted(errors),[0,errno.EAGAIN])
+        for i,e in enumerate(errors):
+            self.assertEqual(outputs[i].value,0 if e else 8)
+            self.assertEqual(results[i].value,0x76543210 if e else 0)
+        def payload(n,sequence):
+            return bytes((sequence>>(8*i) if n>=4 and i<4 else sequence+17*i)&255 for i in range(n))
+        def send(n,sequence,op=0x254):
+            data=C.create_string_buffer(payload(n,sequence));timeout=U32(100000 if op==0x253 else 0)
+            a=(U64*4)(0,addr(data),n,addr(timeout))
+            self.call(0,op,sessions[0],a,size=24 if op==0x254 else 32)
+            self.assertEqual(timeout.value,100000 if op==0x253 else 0)
+        def receive(n,sequence=0,k=0,index=0,error=0):
+            data=(C.c_ubyte*1280)(*([0xa5]*1280));actual=U64(sent)
+            a=(U64*4)(index,addr(data),addr(actual),n)
+            self.call(1,0x252,clients[k],a,error=error)
+            self.assertEqual(actual.value,sent if error else n)
+            if not error:self.assertEqual(bytes(data[:n]),payload(n,sequence))
+            self.assertEqual(bytes(data[n:]),b'\xa5'*(1280-n))
+        receive(8,error=errno.EAGAIN)  # seq 63
+        sizes=(8,20,32,48,1,15,16,17)
+        for i,n in enumerate(sizes):send(n,i+1,0x253 if i>=6 else 0x254)  # 64–71
+        receive(48,index=1,error=errno.EAGAIN);receive(48,k=1,error=errno.EAGAIN)  # 72–73
+        for i,n in enumerate(sizes):receive(n,i+1)  # 74–81
+        send(17,0x60);receive(16,error=errno.EBADMSG);receive(17,0x60)  # 82–84
+        receive(128,error=errno.EAGAIN)  # 85/86: one call, duplicated report
+        send(17,0x61)  # 87; teardown must free a retained message
+        for c in clients:self.call(1,3,c)
+        for s in sessions:self.call(0,5,s)
+        self.call(0,1,server)
+        self.assertEqual(self.lib.bytes(0),0)
+
+    def wait_for_waiters(self,n):
+        end=time.monotonic()+1
+        while self.lib.waiters(1)<n and time.monotonic()<end:time.sleep(.001)
+        self.assertGreaterEqual(self.lib.waiters(1),n)
+
+    def test_c46_design_copy_reservations_bounds_and_teardown(self):
+        # DESIGN, not retail evidence: fault rollback, quota/copy bounds,
+        # zero/full unsupported behavior, and closing during an unlocked copy.
+        server,clients,sessions=self.c46_pair();baseline=self.lib.bytes(0)
+        data=C.create_string_buffer(b'owned-17-bytes!!!?');actual=U64(123)
+        tx=(U64*3)(0,addr(data),17);rx=(U64*4)(0,addr(data),addr(actual),17)
+        self.call(0,0x254,sessions[0],tx)
+        stored=self.lib.bytes(0);self.assertGreater(stored,baseline)
+        rx[1]=1;self.call(1,0x252,clients[0],rx,error=errno.EFAULT)
+        rx[1]=addr(data);rx[2]=1;self.call(1,0x252,clients[0],rx,error=errno.EFAULT)
+        rx[2]=addr(actual);self.call(1,0x252,clients[0],rx,result_ptr=C.cast(1,C.POINTER(C.c_int32)),error=errno.EFAULT)
+        self.assertEqual(self.lib.bytes(0),stored)
+        self.call(1,0x252,clients[0],rx);self.assertEqual(actual.value,17)
+        self.assertEqual(self.lib.bytes(0),baseline)
+        for n,error in ((0,errno.ENOSYS),(1024*1024+1,errno.EINVAL),(16384,errno.ENOSYS)):
+            self.call(0,0x254,sessions[0],(U64*3)(0,1,n),error=error)
+            self.assertEqual(self.lib.bytes(0),baseline)
+        self.call(0,0x254,sessions[0],(U64*3)(0,1,17),error=errno.EFAULT)
+        self.assertEqual(self.lib.bytes(0),baseline)
+        self.c46_flag(clients,sessions,0,0,3,0,0x493)
+        bits=U64(0);a=(U64*4)(0,1,0x21,1)
+        self.call(1,0x491,clients[0],a,error=errno.EFAULT)
+        self.assertEqual(self.c46_flag(clients,sessions,0,0,1,1)[0],3)
+        self.c46_flag(clients,sessions,0,7,1,1,error=errno.EINVAL)
+        self.c46_flag(clients,sessions,0,0,1,0x11,error=errno.ENOSYS)
+        self.call(1,0x490,clients[0],(U64*5)(0,1,1,addr(bits),0),error=errno.ENOSYS)
+        self.call(0,0x254,sessions[0],tx)
+        self.lib.gate_at(addr(data))
+        f=self.pool.submit(self.call,1,0x252,clients[0],rx)
+        end=time.monotonic()+1
+        while not self.lib.gate_waiting() and time.monotonic()<end:time.sleep(.001)
+        self.assertTrue(self.lib.gate_waiting())
+        self.call(1,0x252,clients[0],rx,error=errno.EBUSY)
+        self.call(1,3,clients[0]);self.lib.release_gate();f.result(1)
+        # The in-flight copy pins storage, then releases it after close.
+        self.call(0,5,sessions[0]);self.call(1,3,clients[1]);self.call(0,5,sessions[1]);self.call(0,1,server)
+        self.assertEqual(self.lib.bytes(0),0)
+
+    def test_c46_design_wait_deadline_and_disconnect(self):
+        server,clients,sessions=self.c46_pair()
+        f=self.pool.submit(self.c46_flag,clients,sessions,1,0,8,0x21,0x490,errno.ECONNRESET,200000)
+        self.wait_for_waiters(1)
+        # Complete the existing 310/201/222 disconnect while flag wait sleeps.
+        timeout=U32(200000);disc=U64(addr(timeout))
+        closing=self.pool.submit(self.call,1,0x310,clients[1],disc)
+        control,_=self.receive(server);self.assertEqual(struct.unpack_from('<I',control,8)[0],3)
+        self.call(0,0x222,clients[1],C.c_int32(0));closing.result(1);f.result(1)
+        # Spurious wakeups cannot restart the absolute timeout.
+        f=self.pool.submit(self.c46_flag,clients,sessions,0,6,0x800,0x21,0x490,errno.EAGAIN,40000)
+        self.wait_for_waiters(1)
+        for _ in range(15):time.sleep(.005);self.lib.spurious(1)
+        self.assertTrue(f.done());self.assertEqual(f.result(1)[0],0)
+
+    def test_c46_zero_masks_preserve_canaries_and_flag_state(self):
+        server,clients,sessions=self.c46_pair()
+        self.c46_flag(clients,sessions,0,0,3,0,0x493)
+        for op in (0x490,0x491,0x493):
+            for mode in ((1,2,0x21,0x22) if op!=0x493 else (0,)):
+                with self.subTest(op=hex(op),mode=mode):
+                    bits=(U64*3)(0x11223344,0xa5a5a5a5a5a5a5a5,0x55667788)
+                    timeout=(U32*3)(0x11223344,200000,0x55667788)
+                    result=(C.c_int32*3)(0x11223344,0x76543210,0x55667788)
+                    a=(U64*5)(0,0,mode,addr(bits)+8,addr(timeout)+4)
+                    snapshots=[bytes(x) for x in (bits,timeout,result,a)]
+                    self.call(0 if op==0x493 else 1,op,
+                              sessions[0] if op==0x493 else clients[0],a,
+                              size=16 if op==0x493 else 32 if op==0x491 else 40,
+                              error=errno.ENOSYS,
+                              result_ptr=C.cast(addr(result)+4,C.POINTER(C.c_int32)))
+                    self.assertEqual([bytes(x) for x in (bits,timeout,result,a)],snapshots)
+                    self.assertEqual(self.c46_flag(clients,sessions,0,0,3,1)[0],3)
+        # Rejection precedes reading even a faulting timeout/output pointer.
+        self.call(1,0x490,clients[0],(U64*5)(0,0,0x21,1,1),error=errno.ENOSYS)
+
+    def test_c46_signal_and_exit_with_wait_and_queued_messages_release_storage(self):
+        for exiting in (0,1):
+            with self.subTest(exiting=exiting):
+                server,clients,sessions=self.c46_pair()
+                data=C.create_string_buffer(b'queued')
+                self.call(0,0x254,sessions[0],(U64*3)(0,addr(data),6))
+                pending=self.pool.submit(self.c46_flag,clients,sessions,0,0,8,0x21,
+                                         0x490,errno.EINTR,1000000)
+                self.wait_for_waiters(1);self.lib.interrupt(1,errno.EINTR)
+                self.assertEqual(pending.result(1)[0],0)
+                pending=self.pool.submit(self.c46_flag,clients,sessions,0,0,8,0x21,
+                                         0x490,errno.ECONNRESET,1000000)
+                self.wait_for_waiters(1);self.lib.detach(exiting);pending.result(1)
+                if exiting==0:
+                    self.call(1,0x252,clients[0],(U64*4)(0,addr(data),1,6),error=errno.ENOTCONN)
+                    for kid in clients:self.call(1,3,kid)
+                else:
+                    self.call(0,0x493,sessions[0],(U64*2)(0,8),error=errno.ENOTCONN)
+                    self.call(0,0x254,sessions[0],(U64*3)(0,addr(data),6),error=errno.ENOTCONN)
+                    for kid in sessions:self.call(0,5,kid)
+                    self.call(0,1,server)
+                self.assertEqual(self.lib.bytes(1-exiting),0)
 
     def test_zero_discovery_and_finite_error_channels(self):
         client=self.create(1,False,name=b'missing')

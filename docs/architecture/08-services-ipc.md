@@ -80,6 +80,12 @@ Services communicate through their transports, which the kernel handles natively
   receive buffer or an oversized reply, one synchronous request in flight, and retry matching
   are provisional; nothing is truncated into a success and there is no hidden `0x320` deadline.
   S24 r42: ShellCore's `0x320` requests to its own `SceNpService` succeed and NpIdMapper starts.
+  **Steps 4 and 6 (2026-10-24, op-gf6.16, `docs/research/t2-ipmi-step46.md`).** Connection event flags (`0x490`/`0x491`/`0x493`) and message queues (`0x252`–`0x254`) follow an owner-approved retail run that used only the payload's own server and clients (steps 1–87 recorded).
+  - **Flags:** each connection has its own flag word. Predicates are AND or OR. Modes `0x21`/`0x22` consume the requested bits, while modes `1`/`2` leave them. A missed poll returns EBUSY, and waits are finite.
+  - **Queues:** FIFO records of exact size. An empty try-receive returns EAGAIN. A short receive returns EBADMSG and keeps the record. Queue memory is bounded, and disconnect or exit releases flags and queues.
+  - **Still ENOSYS (OPEN):** a zero mask, `0x251`, a full queue and queue timeouts, a zero-length message, and `0x492`/`0x255`/`0x456`/`0x457`.
+  - **Measured but not emulated:** on retail, the receive call that followed step 87 killed the calling process with exception `0xa002031f`. That case is recorded as MEASURED and is not emulated.
+  - **S24 r50:** Mbus and AvSetting `tryGetMsg` failures fall from 17,166 to 3 over 300 s.
   **Diagnostic operations (2026-10-21, op-mol.10, `docs/research/t2-ipmi-op10.md`):** op `0x10` is
   a diagnostic event with the event identifier in `kid` (not an object KID) and an optional 64-byte
   record; SysCore's dispatchers send it right after server create. The kernel accepts size 0 or 64,

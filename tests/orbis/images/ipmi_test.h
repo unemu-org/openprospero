@@ -36,6 +36,10 @@ static inline int step2(const char *mode)
 {
     return is(mode,"step2-zero") || is(mode,"step2-null") || is(mode,"step2-finite");
 }
+static inline int flag_lifecycle(const char *mode)
+{
+    return is(mode,"flag-signal") || is(mode,"flag-clientdeath") || is(mode,"flag-serverdeath");
+}
 static inline void put32(void *p, uint32_t v) { __builtin_memcpy(p,&v,4); }
 static inline void put64(void *p, u64 v) { __builtin_memcpy(p,&v,8); }
 static inline int call(unsigned op, int kid, void *args, u64 size, int *result)
@@ -94,16 +98,20 @@ static inline void interrupted(int sig, void *info, void *context)
     if(signal_continue) __builtin_longjmp(signal_resume,1);
     sys_exit(fails);
 }
-static __attribute__((noinline,unused)) int invoke_with_signal(int kid, void *a, int *r)
+static __attribute__((noinline,unused)) int call_with_signal(unsigned op, int kid, void *a, u64 size, int *r)
 {
     if(__builtin_setjmp(signal_resume)) {
         signal_continue=0;
         return EINTR;
     }
     signal_continue=1;
-    int error=call(0x320,kid,a,48,r);
+    int error=call(op,kid,a,size,r);
     signal_continue=0;
     return error;
+}
+static inline int invoke_with_signal(int kid, void *a, int *r)
+{
+    return call_with_signal(0x320,kid,a,48,r);
 }
 static inline void enable_signal(void)
 {
