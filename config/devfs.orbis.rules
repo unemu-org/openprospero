@@ -11,6 +11,10 @@ add include $devfsrules_unhide_basic
 add include $devfsrules_unhide_login
 add path fuse unhide
 add path zfs unhide
+# op-mol.46 owner decision 2026-10-24: AutoMount reads native devctl.
+# Host events are intentionally visible; its single reader belongs to Sony,
+# so the image explicitly disables host devd. No devctl2 or disk access.
+add path devctl unhide
 # Sony direct-memory ioctl/mmap interface (libkernel and tests/orbis/images/dmem.c).
 # All three implemented banks are required; sce_dmem also checks personality.
 add path 'dmem[0-2]' unhide

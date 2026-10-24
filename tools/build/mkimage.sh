@@ -83,10 +83,20 @@ hostname="openprospero"
 dumpdev="NO"
 sendmail_enable="NONE"
 cron_enable="NO"
+# op-mol.46: native devctl has one reader, reserved for Sony AutoMount.
+# Host device events are intentionally shared with the jail (owner decision).
+devd_enable="NO"
 jail_enable="YES"
 jail_list="sony"
 jail_program="/etc/orbis-jail"
 devfs_load_rulesets="YES"
+EOT
+# The disabled service's default off hook destroys the queue Sony needs.
+# Service config is loaded after rc.d/devd defines its hook, including at
+# boot when global rc.conf has already been loaded (rc.subr caches it).
+add etc/rc.conf.d/devd 0644 <<'EOT'
+# Keep native devctl available to Sony without starting host devd (op-mol.46).
+devd_offcmd=":"
 EOT
 # The jail every Sony process runs in (op-gf6.24): rc.d/jail creates it at boot from this file.
 add etc/jail.conf 0644 < "$REPO/tools/build/jail.conf"

@@ -960,7 +960,7 @@ def main():
                  "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "sandbox_path",
                  "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
-                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "regmgr", "start_stubs", "dipsw", "metadbg", "av_devices", "npdrm", "mempool", "fpu", "cpusets", "vnet"):
+                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "regmgr", "start_stubs", "dipsw", "metadbg", "av_devices", "npdrm", "devctl", "mempool", "fpu", "cpusets", "vnet"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir)
         os.replace(exe, os.path.join(dest, name))
@@ -1009,7 +1009,7 @@ def main():
     os.replace(exe, os.path.join(dest, "authinfo_native"))
     for name in ("dmem_native", "dmem_driver", "ipmi_native", "jail_priv_native",
                  "freebsd_cleanup", "freebsd_signal", "freebsd_state_driver", "process_signal_native", "fpu_native",
-                 "console_native", "metadbg_native", "av_devices_native", "npdrm_native", "cpusets_native", "budget_native", "vnet_native"):
+                 "console_native", "metadbg_native", "av_devices_native", "npdrm_native", "devctl_native", "cpusets_native", "budget_native", "vnet_native"):
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                                          os.path.join(IMAGES, name + ".c")], objdir)
         os.replace(exe, os.path.join(dest, name))
@@ -1032,6 +1032,7 @@ def main():
     for exe in fixtures:
         os.replace(exe, os.path.join(dest, os.path.basename(exe)))
     shutil.copy2(os.path.join(HERE, "parallel.sh"), os.path.join(dest, "parallel.sh"))
+    shutil.copy2(os.path.join(HERE, "devctl_guest.sh"), os.path.join(dest, "devctl_guest.sh"))
     shutil.copy2(os.path.join(HERE, "metadbg_guest.sh"), os.path.join(dest, "metadbg_guest.sh"))
     shutil.copy2(os.path.join(HERE, "av_devices_guest.sh"), os.path.join(dest, "av_devices_guest.sh"))
     shutil.copy2(os.path.join(HERE, "vnet_guest.sh"), os.path.join(dest, "vnet_guest.sh"))

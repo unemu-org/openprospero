@@ -1,6 +1,23 @@
 # Device ABI record v1: syscalls.toml owns transport 5/54/477, types.toml
 # owns generated payload layout assertions. No pre-existing device schema.
 [[device]]
+name = "devctl"
+paths = ["/dev/devctl"]
+class = "freebsd"
+status = "partial"
+test = "tests/orbis/run.py#Orbis native devctl quiet reads and host events"
+open_mode = "READ ShellCore 11.00 H+0x176d5f: O_RDONLY|O_NONBLOCK (4)"
+isolation = "Owner decision 2026-10-24: native global host event stream visible in Sony; 0600 root:wheel; one reader shared with host; devd explicitly disabled in VM image"
+unknown_ioctl = "Native FreeBSD behavior (ENOTTY for unsupported commands)"
+# READ H+0x17745a: read(1023), parses textual !system= notifications;
+# EAGAIN sleeps one second before retry. No stream event gates sorter creation.
+# Native devctl's nonblock field is set by FIONBIO, not its initial open flags:
+# quiet EAGAIN is tested after explicit FIONBIO; raw flags-4 reads are tested
+# separately, without claiming that ShellCore issues this additional ioctl.
+# Native poll/kqueue, single-reader EBUSY and text events remain unchanged.
+# No Sony-only device, alias, queue, ioctl emulation or event producer added.
+
+[[device]]
 name = "npdrm"
 paths = ["/dev/npdrm"]
 class = "sony"

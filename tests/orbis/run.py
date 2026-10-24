@@ -1236,6 +1236,17 @@ def guest_checks(r, manifest):
                     ("av-host-rc", "av-native-rc", "av-hidden-rc", "av-host-still-rc",
                      "av-visibility-rc", "av-restored-rc")), o)
 
+    if r.group("devctl"):
+        o = r.sh("timeout -k 2 45 sh ./devctl_guest.sh; echo devctl-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/devctl", 50)
+        r.image("tests/orbis/images/devctl.c", o)
+        r.image("tests/orbis/images/devctl_native.c", o)
+        r.check("Orbis native devctl quiet reads and host events",
+                dmem_ok(o, "devctl.c", "devctl-rc") and line_in(o, "600:0:0")
+                and "ok   devctl sony reader received a host md event; disk stays hidden" in o
+                and "ok   devctl native reader received a host md event; disk stays hidden" in o
+                and "ok   devctl host and Sony share native semantics; no reader left open" in o, o)
+
     if r.group("npdrm"):
         o = r.sh(f"timeout -k 2 10 {J} ./npdrm; echo npdrm-rc=$?;"
                  " ./npdrm_native; echo npdrm-host-rc=$?;"

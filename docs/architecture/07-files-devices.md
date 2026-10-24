@@ -168,6 +168,15 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 
   Research and tests: `docs/research/t2-npdrm.md`, the `npdrm` group in `tests/orbis/run.py`.
 
+- **2026-10-24, native devctl in the Sony jail (op-mol.46, owner decision).** This is an exception to "host devices are hidden".
+  - **Why:** ShellCore's AutoMount opens `/dev/devctl` with `O_RDONLY|O_NONBLOCK` and parses textual `!system=` records (READ). Without it, AutoMount and MediaEventListener fail and ShellCore latches a safe-mode reboot (S24 r45).
+  - **Mechanism:** devfs ruleset 100 unhides the native FreeBSD devctl; there is no new device. The jail therefore sees host device events. Security is not a goal (P4), and on hardware this later carries real hotplug events.
+  - **Single reader:** devctl allows only one reader, so the VM image disables host devd. `devd_offcmd=":"` keeps the queue that devd's off hook would otherwise destroy.
+  - **Measured on FreeBSD:** a quiet `read` blocks despite `O_NONBLOCK` until `FIONBIO` is set. ShellCore reads it from its own thread.
+  - **S24 r48:** SysCore, ShellCore and the services run with no critical initializer failure and no reboot request.
+
+  Research and tests: `docs/research/t2-devctl.md`, the `devctl` group in `tests/orbis/run.py`.
+
 ## Sources
 
 - `.research/kernel-interfaces-survey.md`, orbatlas ATL-88.
