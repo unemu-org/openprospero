@@ -5,13 +5,15 @@
 # drift). Design, evidence and the default profile: docs/research/m3-authinfo.md.
 #
 # Matching: `path` is the executable's path inside the caller's jail, taken from the executed
-# vnode by walking up to the prison's root vnode (chroot and symlinks do not change it). A binary
+# backing vnode by walking up to the backing prison root (nullfs views, chroot and symlinks
+# do not change it; docs/research/t2-shellui-authinfo.md). A binary
 # without an entry, or whose path does not resolve, gets the default: the title profile. Names
-# are only as trustworthy as the tree: the supervisor must mount /system read-only in the jail.
+# are only as trustworthy as the tree: the supervisor must protect /system and /system_ex.
 # Only Orbis (Sony) processes have authinfo at all.
 # 607 also uses these profiles for target image vnodes, restricted to listed Sony callers.
 # ASSUMED: exec profiles describe files too; the default gives unlisted images sandbox byte
-# attrs[2] & 0xff = 0. NPXS20001 has no measured file profile: t2-fs-sandbox-type.md.
+# attrs[2] & 0xff = 0. NPXS20001's measured process profile is also used for files
+# (still ASSUMED, not a 607 measurement): docs/research/t2-shellui-authinfo.md.
 # Dynamic exec also uses this profile boundary: default/title -> libkernel.sprx,
 # listed/system -> libkernel_sys.sprx. This is an explicit compatibility assumption,
 # not a measured Sony predicate on ptype/authinfo bits; docs/research/t2-libkernel-sys.md.
@@ -20,7 +22,8 @@
 #   source = "store:<path under the ps4-abi store>"  a <module>.authinfo.json written by the dump
 #            tool (S16 format); contracts.py check compares the values. Not for the default.
 #   source = "fixture:<tests/experiments/*.expected>#<record>[+<record>...][; note]"  console
-#            records of m3_authinfo.c or t2_authinfo_services.c; contracts.py compares the values.
+#            records of m3_authinfo.c, t2_authinfo_services.c or t2_authinfo_shellui.c;
+#            contracts.py compares the policy words, never the opaque 587 tail.
 #   source = "assumed: <why>"                       no measurement yet; the reason says what the
 #            values rest on. Never invent caps or attrs bits: unmeasured bits are zero.
 #
@@ -37,6 +40,16 @@ caps = ["0x2000000000000000", "0x0", "0x0", "0x0"]
 attrs = ["0x0", "0x0", "0x0", "0x0"]
 ptype = 0
 source = "fixture:tests/experiments/m3_authinfo.app.expected#A1 587 getpid+A1 587 pid0+A3 610 getpid+A3 610 pid-1; a PS4 11.00 title (TMPS10054) measured with 587 and 610"
+
+# MEASURED retail ShellUI; exact backing path survives the firmware app0 nullfs + chroot.
+# 612 is unmeasured: leave proc_type_flags at its default zero.
+[[binary]]
+path = "/system_ex/app/NPXS20001/eboot.bin"
+authid = "0x380000000000000f"
+caps = ["0x40001c0000000000", "0x850000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x400000000000001", "0xf0000000ffff4000"]
+ptype = 2
+source = "fixture:tests/experiments/t2_authinfo_shellui.expected#sce.uiauth SceShellUI pid 195 587+sce.uiauth SceShellUI pid 195 610"
 
 [[binary]]
 path = "/system/sys/SceSysCore.elf"

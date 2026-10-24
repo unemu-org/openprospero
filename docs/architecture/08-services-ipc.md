@@ -188,6 +188,13 @@ Services communicate through their transports, which the kernel handles natively
     SysCore gets the title list (Np\*, Http2) and dies in NpManager's start; with `0x20` it gets
     a 13-library system list and reaches its `main` (MEASURED in the VM). The value is chosen by
     experiment, not read from Sony code or a console, so it is an `assumed:` entry.
+  - **Amendment 2026-10-25 (op-mol.59, `docs/research/t2-shellui-authinfo.md`):** the walk starts
+    from the backing vnode (`VOP_GETLOWVNODE`) and ends at the backing vnode of `pr_root`, so a
+    firmware application started through its nullfs `app0` view and inner chroot is still recognized
+    by its real path. ShellUI is matched as `/system_ex/app/NPXS20001/eboot.bin` with its MEASURED
+    retail 587 identity and 610 type 2, which selects `libkernel_sys`. The 587 words after +0x40 are
+    not part of the policy; the fixture redacts the nonzero ones. `/system_ex` needs the same
+    protection as `/system`.
   - **What the kernel must answer:** 587, 607, 610 (`sceKernelGetProcessType`), 612, the sysctl
     `kern.proc.appinfo` (MIB {1,14,35,pid}, 0x48 B) and `machdep.idps`. The libraries check mainly bits
     62, 61 and 60 in `caps[0]` and the range of the authid; e.g. libkernel with bit 62 gives threads a

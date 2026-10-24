@@ -83,6 +83,7 @@ struct mount;
 struct vnode {
  int v_type; int v_vflag; char name[64]; struct vnode *parent; int refs; int fail; int doomed;
  struct mount *v_mount; struct mount *v_mountedhere;
+ struct vnode *lower; int lower_error;
 };
 struct mount { struct vnode *mnt_vnodecovered; };
 struct prison { struct vnode *pr_root; };
@@ -110,6 +111,15 @@ static struct vnode *rename_vp;
 static char rename_to[64];
 static struct vnode *rootvnode = &vnodes[0];
 static void vref(struct vnode *vp) { vp->refs++; }
+/* Native GETLOWVNODE returns a referenced, unlocked backing vnode. */
+#define FREAD 1
+static int VOP_GETLOWVNODE(struct vnode *vp, struct vnode **out, int flags) {
+ (void)flags;
+ if (vp->lower_error == -1) { *out=NULL; return 0; }
+ if (vp->lower_error) return vp->lower_error;
+ while (vp->lower) vp=vp->lower;
+ vref(vp); *out=vp; return 0;
+}
 static void vrele(struct vnode *vp) { vp->refs--; }
 static void vput(struct vnode *vp) { vp->refs--; }
 static int vn_lock(struct vnode *vp, int flags) { (void)vp; (void)flags; return 0; }
@@ -234,6 +244,9 @@ int child(int dir, const char *name, int type) {
 int node(const char *path) { struct vnode *v = walk(path, 1); return (int)(v - vnodes); }
 void set_root(int idx) { prison.pr_root = &vnodes[idx]; }
 void make_file(int idx) { vnodes[idx].v_type = VREG; }
+void lower(int idx, int backing) { vnodes[idx].lower = &vnodes[backing]; }
+void lower_fail(int idx) { vnodes[idx].lower_error = EBADF; }
+void lower_missing(int idx) { vnodes[idx].lower_error = -1; }
 void fail_at(int idx) { vnodes[idx].fail = 1; }
 void doom(int idx) { vnodes[idx].doomed = 1; }
 void unmounted(int mnt_root) { vnodes[mnt_root].v_mount->mnt_vnodecovered->v_mountedhere = NULL; }
@@ -496,6 +509,46 @@ class Authinfo(AuthinfoHarness, unittest.TestCase):
 class SystemServiceIdentity(AuthinfoHarness, unittest.TestCase):
     """Production policy, including exec after a system parent: no prefix/inheritance rule."""
     policy_text = (REPO / 'runtime/policies/authinfo.toml').read_text()
+
+    def test_shellui_backing_identity_through_nested_nullfs_and_inner_chroot(self):
+        measured = (0x380000000000000f,
+                    [0x40001c0000000000, 0x850000000000ff00, 0, 0],
+                    [0x4000400080000000, 0x8000000000000000,
+                     0x0400000000000001, 0xf0000000ffff4000], 2, 0)
+        for source, profile in (
+                (b'/tree/system_ex/app/NPXS20001/eboot.bin', measured),
+                (b'/tree/system_ex/app/NPXS20002/eboot.bin', DEFAULT),
+                (b'/tree/tmp/eboot.bin', DEFAULT),
+                (b'/outside/system_ex/app/NPXS20001/eboot.bin', DEFAULT)):
+            with self.subTest(source=source):
+                self.lib.reset(b'/jails/sony')
+                self.lib.lower(self.lib.node(b'/jails/sony'), self.lib.node(b'/tree'))
+                exe = self.lib.node(b'/jails/sony/mnt/sandbox/NPXS20001_999/app0/eboot.bin')
+                middle = self.lib.node(b'/views/eboot.bin')
+                backing = self.lib.node(source)
+                for idx in (exe, middle, backing):
+                    self.lib.make_file(idx)
+                self.lib.lower(exe, middle)
+                self.lib.lower(middle, backing)
+                # Process chroot is deliberately not a policy input: pr_root stays /jails/sony.
+                self.lib.exec_vnode(exe)
+                self.assert_profile(profile)
+                self.assertEqual(bool(self.lib.title()), profile is DEFAULT)
+                self.assertEqual(self.lib.held(), 0)
+
+    def test_backing_resolution_failures_default_and_release_references(self):
+        for failing, missing in (('file', False), ('root', False),
+                                 ('file', True), ('root', True)):
+            with self.subTest(failing=failing, missing=missing):
+                self.lib.reset(b'/jails/sony')
+                root = self.lib.node(b'/jails/sony')
+                exe = self.lib.node(b'/jails/sony/system_ex/app/NPXS20001/eboot.bin')
+                self.lib.make_file(exe)
+                fail = self.lib.lower_missing if missing else self.lib.lower_fail
+                fail(exe if failing == 'file' else root)
+                self.lib.exec_vnode(exe)
+                self.assert_profile(DEFAULT)
+                self.assertEqual((self.lib.held(), self.lib.logged()), (0, 1))
 
     def test_service_exec_then_unknown_child_resets_identity(self):
         # Independent expectations from t2_authinfo_services.expected (+0x00..+0x40),

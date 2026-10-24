@@ -9,9 +9,10 @@
  *
  * The only source of values is runtime/policies/authinfo.toml, compiled by
  * tools/contracts into sce_authinfo_policy.h. A binary is identified by the
- * path of its vnode inside the caller's jail (walked up to the prison's
- * root vnode, see sce_authinfo_relpath). chroot and symlinks do not change it; a
- * binary without an entry, or whose path cannot be resolved, gets the
+ * path of its backing vnode inside the caller's jail (walked up to the
+ * backing prison root, see sce_authinfo_relpath). nullfs views, chroot and
+ * symlinks do not change it; a binary without an entry, or whose path
+ * cannot be resolved, gets the
  * default (title) profile.
  *
  * authinfo confers no FreeBSD privilege: no priv(9), MAC or ucred field
@@ -106,25 +107,48 @@ sce_authinfo_relpath(struct vnode *vp, struct vnode *root, char *buf,
 
 /*
  * The policy entry for vp, which is referenced and unlocked: its path
- * relative to the caller's prison root vnode (pr_root; rootvnode for
- * prison0), matched exactly. Anything that does not resolve, or lies
+ * relative to the caller's backing prison root vnode (pr_root; rootvnode
+ * for prison0), matched exactly. Anything that does not resolve, or lies
  * outside the jail, gets the default (title) profile and one log line: the
  * measured, least-privileged identity, so a failure can never raise a
  * process to a listed system identity. A match is only as trustworthy as
- * the file tree: the supervisor must give the jail /system read-only
+ * the file tree: the supervisor must protect /system and /system_ex
  * (docs/research/m3-authinfo.md section 2).
  */
 static const struct sce_authinfo_policy *
 sce_authinfo_policy(struct thread *td, struct vnode *vp)
 {
 	const struct sce_authinfo_policy *pol;
+	struct vnode *lower, *root;
 	char *buf, *path;
 	int error, i;
 
 	buf = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
-	/* (c): pr_root is set at jail creation and never changes. */
-	error = sce_authinfo_relpath(vp, td->td_ucred->cr_prison->pr_root,
-	    buf, MAXPATHLEN, &path);
+	/*
+	 * Native nullfs vptocnp follows the view's parents, so app0 would
+	 * otherwise identify ShellUI by its transient sandbox path. Resolve
+	 * both ends to their backing vnodes (the jail root may itself be a
+	 * nullfs view). GETLOWVNODE returns an unlocked reference, including
+	 * for an ordinary vnode. The walk must still reach this prison root;
+	 * a backing file outside it never acquires a system identity.
+	 * pr_root, unlike the process's inner chroot, is stable for the jail.
+	 */
+	lower = root = NULL;
+	error = VOP_GETLOWVNODE(vp, &lower, FREAD);
+	if (error == 0 && lower == NULL)
+		error = ENOENT;
+	if (error == 0) {
+		error = VOP_GETLOWVNODE(td->td_ucred->cr_prison->pr_root,
+		    &root, FREAD);
+		if (error == 0 && root == NULL)
+			error = ENOENT;
+		if (error == 0) {
+			error = sce_authinfo_relpath(lower, root, buf,
+			    MAXPATHLEN, &path);
+			vrele(root);
+		}
+		vrele(lower);
+	}
 	pol = &sce_authinfo_default;
 	if (error != 0)
 		sce_unsupported(td, "authinfo",

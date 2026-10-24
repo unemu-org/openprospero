@@ -10,7 +10,7 @@ static const struct sce_authinfo_policy sce_authinfo_default =
 	{ NULL, 0x0, { 0x2000000000000000, 0x0, 0x0, 0x0 },
 	    { 0x0, 0x0, 0x0, 0x0 }, 0, 0x0 };
 
-#define	SCE_AUTHINFO_NPOLICIES	9
+#define	SCE_AUTHINFO_NPOLICIES	10
 static const struct sce_authinfo_policy sce_authinfo_policies[SCE_AUTHINFO_NPOLICIES] = {
 	/* fixture:tests/experiments/t2_authinfo_services.expected#SceSysAvControl.elf pid 36 587+SceSysAvControl.elf pid 36 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
 	{ "/SceSysAvControl.elf", 0x380000000000001f, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
@@ -39,6 +39,9 @@ static const struct sce_authinfo_policy sce_authinfo_policies[SCE_AUTHINFO_NPOLI
 	/* fixture:tests/experiments/t2_authinfo_services.expected#SceShellCore pid 41 587+SceShellCore pid 41 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
 	{ "/system/vsh/SceShellCore.elf", 0x3800000000000010, { 0x40001c0000000000, 0x900000000000ff00, 0x0, 0x0 },
 	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* fixture:tests/experiments/t2_authinfo_shellui.expected#sce.uiauth SceShellUI pid 195 587+sce.uiauth SceShellUI pid 195 610 */
+	{ "/system_ex/app/NPXS20001/eboot.bin", 0x380000000000000f, { 0x40001c0000000000, 0x850000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x400000000000001, 0xf0000000ffff4000 }, 2, 0x0 },
 };
 
 #endif /* !_COMPAT_SCE_SCE_AUTHINFO_POLICY_H_ */

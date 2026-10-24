@@ -209,12 +209,14 @@ exit "$STATUS"
                 self.assertFalse((base / "system/sys/SceSysCore.elf").exists())
                 self.assertFalse(list((base / "tmp").glob("orbis-app-sandbox.*")))
 
-    def test_runner_requires_sandbox_terminal_evidence(self):
+    def test_runner_requires_sandbox_terminal_and_identity_evidence(self):
         from unittest.mock import Mock
         lines = ["app-sandbox-rc=0",
                  "sandbox: source preparation, native chroot and synthetic exec PASS",
                  "sandbox: terminal identities, modes and hidden host console PASS",
-                 "sandbox: Sony console and deci markers reached jail drains PASS"]
+                 "sandbox: Sony console and deci markers reached jail drains PASS",
+                 "sandbox: ShellUI backing identity and libkernel_sys PASS",
+                 "sandbox: other eboot backing identity and libkernel PASS"]
         for missing in (None, *range(len(lines))):
             r = Mock()
             r.selected = None
@@ -223,7 +225,9 @@ exit "$STATUS"
             run.guest_checks(r, {"self": {"refused": {}}})
             checks = {c.args[0]: c.args[1] for c in r.check.call_args_list}
             self.assertEqual(checks["Orbis sandbox console and deci share jail terminals and drained output"],
-                             missing is None or missing == 1)
+                             missing is None or missing in (1, 4, 5))
+            self.assertEqual(checks["Orbis ShellUI backing identity and runtime through nullfs and chroot"],
+                             missing is None or missing in (1, 2, 3))
 
     def test_production_state_admission_errors_and_native_delegation(self):
         production = (REPO / "kernel/sys/compat/sce/sce_sandbox.c").read_text()

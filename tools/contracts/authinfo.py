@@ -20,8 +20,10 @@ flags, ASSUMED in sce_start.c). A non-zero value needs an `assumed:` source or a
 records of tests/experiments/m3_authinfo.c in the repository; check_fixtures compares them: an
 `A1 587 …` record gives authid, caps and attrs (rc 0, the tail zero), an `A3 610 …` record the
 process type. t2_authinfo_services.c records use `<comm> pid <pid> 587` (17 offset words) and
-`<comm> pid <pid> 610`. Service citations must share a process name and pid, and the name must
-match the binary's filename (SceShellCore.elf is recorded as SceShellCore).
+`<comm> pid <pid> 610`. t2_authinfo_shellui.c uses the same records prefixed `sce.uiauth `.
+Only +0x00..+0x40 enters policy; the remaining offset words are opaque, possibly nonzero.
+Service citations must share a process name and pid, and the name must match the binary's
+filename or an explicit full-path comm alias (ShellCore and ShellUI).
 A fixture source must cover every identity field; an unmeasured ptype
 may be retained with a note `assumed: ptype=<value> <reason>` and no successful 610 citation.
 """
@@ -228,24 +230,32 @@ A1 = re.compile(r"rc 0 failed 0 authid ([0-9a-f]+) caps ([0-9a-f]+) ([0-9a-f]+) 
                 r"([0-9a-f]+) attrs ([0-9a-f]+) ([0-9a-f]+) ([0-9a-f]+) ([0-9a-f]+) "
                 r"rest-zero 1 canary a5$")
 A3 = re.compile(r"rc (\d+) failed 0$")
-SERVICE = re.compile(r"(?P<comm>[A-Za-z0-9_.-]+) pid (?P<pid>[1-9][0-9]*) (?P<nr>587|610)")
-# The retail fixture reports this executable's comm without its .elf suffix.
-SERVICE_COMM = {"SceShellCore.elf": "SceShellCore"}
+SERVICE = re.compile(r"(?P<prefix>sce\.uiauth )?(?P<comm>[A-Za-z0-9_.-]+) "
+                     r"pid (?P<pid>[1-9][0-9]*) (?P<nr>587|610)")
+# Reported comm aliases are explicitly tied to complete policy paths.
+SERVICE_COMM = {"/system/vsh/SceShellCore.elf": "SceShellCore",
+                "/system_ex/app/NPXS20001/eboot.bin": "SceShellUI"}
 
 
-def service_words(lines, comm, record):
+def service_words(lines, comm, record, prefix=""):
     """Raw host-endian u64s at +0x00..+0x80, not bytes or a SELF header."""
     words = {}
+    comm = prefix + comm
     for line in lines:
         if not line.startswith(f"{comm} +"):
             continue
-        m = re.fullmatch(re.escape(comm) + r" \+0x([0-9a-f]+) (0x[0-9a-f]{1,16})", line)
+        m = re.fullmatch(re.escape(comm) + r" \+0x([0-9a-f]+) (0x[0-9a-f]{1,16}|redacted)", line)
         if not m or int(m.group(1), 16) in words:
             raise ContractError("authinfo", f"{record!r}: malformed or duplicate word {line!r}")
-        words[int(m.group(1), 16)] = int(m.group(2), 16)
-    if set(words) != set(range(0, 0x88, 8)) or any(words[o] for o in range(0x48, 0x88, 8)):
-        raise ContractError("authinfo", f"{record!r}: need 17 words and a zero +0x48..+0x80 tail")
-    return [words[o] for o in range(0, 0x48, 8)]
+        # A possibly console-specific tail word is kept out of the repository.
+        if m.group(2) == "redacted" and int(m.group(1), 16) < 0x48:
+            raise ContractError("authinfo", f"{record!r}: policy word redacted {line!r}")
+        words[int(m.group(1), 16)] = m.group(2)
+    if set(words) != set(range(0, 0x88, 8)):
+        raise ContractError("authinfo", f"{record!r}: need 17 words at +0x00..+0x80")
+    # +0x48..+0x80 is outside this policy. ShellUI's measured tail is nonzero;
+    # validate the record shape but never import or compare those opaque words.
+    return [int(words[o], 16) for o in range(0, 0x48, 8)]
 
 
 def check_fixtures(policy, repo):
@@ -276,7 +286,7 @@ def check_fixtures(policy, repo):
                 service_identity = identity
                 if who != "default":
                     name = os.path.basename(who)
-                    if identity[0] not in {name, SERVICE_COMM.get(name, name)}:
+                    if identity[0] not in {name, SERVICE_COMM.get(who, name)}:
                         raise ContractError("authinfo", f"{who}: service process "
                                                         f"{identity[0]!r} does not match "
                                                         "the binary path")
@@ -292,7 +302,8 @@ def check_fixtures(policy, repo):
                 if w is None:
                     raise ContractError("authinfo", f"{who}: {record!r} is not a successful "
                                                     "0x88-byte 587 record")
-                got = (service_words(lines, service.group("comm"), record) if service else
+                got = (service_words(lines, service.group("comm"), record,
+                                     service.group("prefix") or "") if service else
                        [int(x, 16) for x in w.groups()])
                 if got != [authid, *caps, *attrs]:
                     raise ContractError("authinfo", f"{who}: authid/caps/attrs differ from "

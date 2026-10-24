@@ -136,6 +136,8 @@ class SystemServiceLibkernel(LibkernelHarness, unittest.TestCase):
     def test_service_then_unknown_child_uses_its_own_exec_profile(self):
         self.profile(b'/system/sys/SceSysCore.elf')
         for path, runtime in ((b'/system/sys/fs_cleaner.elf', b'libkernel_sys'),
+                              (b'/system_ex/app/NPXS20001/eboot.bin', b'libkernel_sys'),
+                              (b'/system_ex/app/NPXS20002/eboot.bin', b'libkernel'),
                               (b'/system/sys/unknown-child.elf', b'libkernel'),
                               (b'/system/sys/fs_cleaner.elf.unknown', b'libkernel'),
                               (b'/app0/fs_cleaner.elf', b'libkernel')):

@@ -1191,6 +1191,10 @@ def guest_checks(r, manifest):
                 rc_of(o).get("app-sandbox-rc") == 0 and "FAIL " not in o and
                 line_in(o, "sandbox: terminal identities, modes and hidden host console PASS") and
                 line_in(o, "sandbox: Sony console and deci markers reached jail drains PASS"), o)
+        r.check("Orbis ShellUI backing identity and runtime through nullfs and chroot",
+                rc_of(o).get("app-sandbox-rc") == 0 and "FAIL " not in o and
+                line_in(o, "sandbox: ShellUI backing identity and libkernel_sys PASS") and
+                line_in(o, "sandbox: other eboot backing identity and libkernel PASS"), o)
 
     if r.group("net_init"):
         o = r.sh(f"{J} ./net_init; echo net-init-rc=$?")

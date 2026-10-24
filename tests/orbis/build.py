@@ -312,6 +312,13 @@ def build_sandbox_dynamic(orbsdk, dest, objdir):
     run([sys.executable, elf_py, "build", str(runtime), "--oelf", str(libs / "libkernel.sprx"),
          "--prx", str(work / "runtime.self"), "--module-name", "libkernel",
          "--export", "bootdep_value", "--emit-import-db", str(work / "db")])
+    # Same module/export identity, distinct value proves which exec runtime was mapped.
+    system_runtime = work / "runtime-system.elf"
+    run([*common, "-fPIC", "-shared", "-DM2_BOOTDEP_VALUE=0x53595354",
+         str(src / "sandbox_kernel.S"), str(src / "bootdep.c"), "-o", str(system_runtime)])
+    run([sys.executable, elf_py, "build", str(system_runtime), "--oelf",
+         str(libs / "libkernel_sys.sprx"), "--prx", str(work / "runtime-system.self"),
+         "--module-name", "libkernel", "--export", "bootdep_value"])
     run([sys.executable, str(Path(orbsdk) / "tools/orbis-nids.py"), "stubs",
          "--db", str(work / "db"), "--out", str(work / "stubs"),
          "--llvm-bin", str(sdk / "bin/llvm/bin")])

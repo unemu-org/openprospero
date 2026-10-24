@@ -33,9 +33,12 @@ int main(long *ap) {
     for (unsigned i=0;i<17;i++) ok &= ((u64 *)b)[i]==expected[i];
     check(ok,"607 system caller receives file policy and exact 0x88-byte reply");
     poison();r=query("/system_ex/app/NPXS20001/eboot.bin",b);
-    ok=!r && guard(0x88) && ((u64 *)b)[0]==0 && ((u64 *)b)[1]==(1UL<<61);
-    for (unsigned i=0x10;i<0x88;i++) ok &= b[i]==0;
-    check(ok,"607 unlisted app uses ASSUMED default and sandbox byte zero");
+    const u64 shellui[17]={0x380000000000000fUL,0x40001c0000000000UL,
+        0x850000000000ff00UL,0,0,0x4000400080000000UL,
+        0x8000000000000000UL,0x0400000000000001UL,0xf0000000ffff4000UL};
+    ok=!r && guard(0x88);
+    for (unsigned i=0;i<17;i++) ok &= ((u64 *)b)[i]==shellui[i];
+    check(ok,"607 ShellUI uses ASSUMED exec file profile with measured sandbox byte one");
     poison();r=query("/tmp/fs-sandbox-link",b);
     check(!r && b[0x38]==0 && guard(0x88),"607 symlink resolves to target policy");
     check(denied("/no-fs-sandbox-file",2),"607 missing path fails without output");

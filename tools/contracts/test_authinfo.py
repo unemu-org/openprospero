@@ -277,7 +277,6 @@ class ServiceFixture(unittest.TestCase):
         for lines in (
                 self.LINES[1:], self.LINES[:-1], self.LINES + self.LINES[:1],
                 self.LINES + self.LINES[1:2], self.LINES[:4] + self.LINES[5:],
-                [ln.replace("+0x48 0x0", "+0x48 0x1") for ln in self.LINES],
                 [ln.replace("+0x28 0x4000400080000000", "+0x28 0x0") for ln in self.LINES],
                 [ln.replace("rc 0 failed 0", "rc 0 failed 1") for ln in self.LINES],
                 [ln.replace("rc 2 failed 0", "rc 2 failed 1") for ln in self.LINES],
@@ -289,6 +288,10 @@ class ServiceFixture(unittest.TestCase):
         for over in ({"authid": "0x0"}, {"caps": ZERO4}, {"attrs": ZERO4}, {"ptype": 0}):
             with self.subTest(over=over), self.assertRaises(ContractError):
                 self.run_check(**over)
+
+    def test_opaque_tail_is_not_policy(self):
+        lines = [ln.replace('+0x48 0x0', '+0x48 0x1234') for ln in self.LINES]
+        self.assertEqual(self.run_check(lines=lines), 1)
 
     def test_assumptions_must_name_field_value_and_reason(self):
         for note in ("assumed: flags from VM", "assumed: proc_type_flags=0x10 VM preload",
@@ -311,6 +314,50 @@ class ServiceFixture(unittest.TestCase):
         # Even an assumption does not turn a cited failed record into a measurement.
         with self.assertRaises(ContractError):
             self.run_check(lines=lines, source=self.SOURCE + "; assumed: ptype=2 retained")
+
+
+class ShellUIFixture(unittest.TestCase):
+    def setUp(self):
+        with open(os.path.join(C.REPO, A.POLICY), encoding='utf-8') as f:
+            self.policy = A.load(f.read())
+        self.path = '/system_ex/app/NPXS20001/eboot.bin'
+        self.entry = dict(self.policy['binaries'])[self.path]
+
+    def test_measured_words_ptype_and_generated_entry(self):
+        self.assertEqual(self.entry[:4], (
+            0x380000000000000f, [0x40001c0000000000, 0x850000000000ff00, 0, 0],
+            [0x4000400080000000, 0x8000000000000000, 0x0400000000000001,
+             0xf0000000ffff4000], 2))
+        self.assertEqual(self.entry[5], 0)  # No invented 612 flags.
+        self.assertEqual(A.check_fixtures({'default': A.load(DEFAULT)['default'],
+                                         'binaries': [(self.path, self.entry)]}, C.REPO), 1)
+        # The fixture keeps no nonzero opaque tail word: each is zero or redacted.
+        with open(os.path.join(C.REPO, 'tests/experiments/t2_authinfo_shellui.expected')) as f:
+            tail = [line.split()[3] for line in f
+                    if len(line.split()) == 4 and int(line.split()[2][1:], 16) >= 0x48]
+        self.assertEqual(len(tail), 8)
+        self.assertEqual(tail.count('redacted'), 2)
+        self.assertTrue(all(w in ('0x0', 'redacted') for w in tail))
+
+    def test_redacted_policy_word_is_rejected(self):
+        lines = ['x +0x%x %s' % (o, 'redacted' if o == 0x40 else '0x0') for o in range(0, 0x88, 8)]
+        with self.assertRaisesRegex(ContractError, 'policy word redacted'):
+            A.service_words(lines, 'x', 'r')
+
+    def test_shellui_comm_alias_is_bound_to_full_path(self):
+        for path in ('/app0/eboot.bin', '/system_ex/app/NPXS20002/eboot.bin'):
+            with self.subTest(path=path), self.assertRaisesRegex(
+                    ContractError, 'does not match the binary path'):
+                A.check_fixtures({'default': A.load(DEFAULT)['default'],
+                                  'binaries': [(path, self.entry)]}, C.REPO)
+
+    def test_shellui_measurement_rejects_policy_drift(self):
+        for i, value in ((0, 0), (1, [0]*4), (2, [0]*4), (3, 0)):
+            entry = list(self.entry)
+            entry[i] = value
+            with self.subTest(field=i), self.assertRaises(ContractError):
+                A.check_fixtures({'default': A.load(DEFAULT)['default'],
+                                  'binaries': [(self.path, tuple(entry))]}, C.REPO)
 
 
 class Store(unittest.TestCase):

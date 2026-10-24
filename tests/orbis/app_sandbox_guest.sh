@@ -3,9 +3,10 @@
 set -eu
 launcher=/system/sys/SceSysCore.elf
 source=/system_ex/app/NPXS20001/eboot.bin
+other=/system_ex/app/NPXS20002/eboot.bin
 root=/mnt/sandbox/NPXS20001_000
 lib=/system/common/sandbox-fixture-lib
-for path in "$launcher" "$source" "$lib" /tmp/app-sandbox-outside; do
+for path in "$launcher" "$source" "$other" "$lib" /tmp/app-sandbox-outside; do
     if [ -e "$path" ] || [ -L "$path" ]; then
         echo "sandbox fixture refuses existing input: $path"; exit 1
     fi
@@ -28,16 +29,17 @@ cleanup() {
             umount "/jails/sony$dest" 2>/dev/null || :
         fi
     done
-    rm -f "$launcher" "$source" /tmp/app-sandbox-outside
+    rm -f "$launcher" "$source" "$other" /tmp/app-sandbox-outside
     rm -rf "$lib"
     rm -rf "$work"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-mkdir -p /system/sys /system_ex/app/NPXS20001 "$lib" \
+mkdir -p /system/sys /system_ex/app/NPXS20001 /system_ex/app/NPXS20002 "$lib" \
     "$root/app0" "$root/yqDfRmVrtg/common/lib" "$root/dev"
 cp -f /root/orbis/app_sandbox "$launcher"
 cp -f /root/orbis/app_sandbox_exec "$source"
+cp -f /root/orbis/app_sandbox_exec "$other"
 chmod 755 "$source"
 cp -f /root/orbis/dynlib/sandbox-lib/*.sprx "$lib/"
 printf 'fixture\n' > "$lib/sandbox-marker"
@@ -79,9 +81,9 @@ i=0
 while :; do
     tail -c "+$((console_offset + 1))" /var/log/orbis-sony-console.log > "$work/console"
     tail -c "+$((deci_offset + 1))" /var/log/orbis-sony-deci.log > "$work/deci"
-    if [ "$(grep -cxF OP-SANDBOX-CONSOLE "$work/console")" -eq 2 ] && \
-       [ "$(grep -cxF OP-SANDBOX-STDOUT "$work/deci")" -eq 2 ] && \
-       [ "$(grep -cxF OP-SANDBOX-STDERR "$work/deci")" -eq 2 ]; then
+    if [ "$(grep -cxF OP-SANDBOX-CONSOLE "$work/console")" -eq 4 ] && \
+       [ "$(grep -cxF OP-SANDBOX-STDOUT "$work/deci")" -eq 4 ] && \
+       [ "$(grep -cxF OP-SANDBOX-STDERR "$work/deci")" -eq 4 ]; then
         break
     fi
     test "$i" -lt 50
