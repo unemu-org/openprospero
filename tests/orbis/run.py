@@ -1154,13 +1154,21 @@ def guest_checks(r, manifest):
                  "trap 'kill $P 2>/dev/null; wait $P 2>/dev/null' EXIT; "
                  "i=0; until grep -q 'spin: running' /tmp/sysctl-spin.out || [ $i -ge 20 ]; "
                  "do sleep 1; i=$((i+1)); done; "
-                 "./sysctl_sony $P $$ $(sysctl -n machdep.tsc_freq); echo sony-rc=$?; "
+                 "F=$(sysctl -n machdep.tsc_freq); "
+                 "./sysctl_sony $P $$ $F; echo sony-rc=$?; "
+                 # Own fixture only: refuse to replace a staged original image.
+                 "S=/system/sys/SceSysCore.elf; "
+                 "if [ -e $S ] || [ -L $S ]; then echo sony-system-rc=99; else "
+                 "mkdir -p /system/sys && cp -f sysctl_sony $S && "
+                 "timeout -k 2 30 $S $P $$ $F system; echo sony-system-rc=$?; rm -f $S; fi; "
+                 "SYSCTL_SONY_NATIVE=freebsd-env-proof ./sysctl_sony_native; echo jailed-native-rc=$?; "
                  "kill $P; wait $P 2>/dev/null; trap - EXIT") + "; "
                  "SYSCTL_SONY_NATIVE=freebsd-env-proof ./sysctl_sony_native; echo native-rc=$?")
         r.image("tests/orbis/images/sysctl_sony.c", o)
         r.image("tests/orbis/images/sysctl_sony_native.c", o)
         r.check("Sony and native sysctl namespaces",
-                rc_of(o).get("sony-rc") == 0 and rc_of(o).get("native-rc") == 0
+                all(rc_of(o).get(k) == 0 for k in
+                    ("sony-rc", "sony-system-rc", "jailed-native-rc", "native-rc"))
                 and "FAIL" not in o, o)
 
     if r.group("sandbox"):

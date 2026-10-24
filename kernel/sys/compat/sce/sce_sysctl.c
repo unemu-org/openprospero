@@ -3,7 +3,8 @@
  *
  * Orbis 202 adapter. Never registers native sysctl nodes. In particular
  * Sony 1.14.35.pid must not reach FreeBSD's KERN_PROC_ENV. Appinfo writes
- * affect only visible Sony process state (t2-appinfo-write.md). Other writes
+ * affect only visible Sony process state (t2-appinfo-write.md). Boot-mode
+ * writes are rejected and logged (t2-bootmode.md). Other writes
  * pass through to FreeBSD; a Sony process runs only in a jail (op-gf6.24),
  * so FreeBSD itself refuses a write unless the OID is CTLFLAG_PRISON or
  * CTLFLAG_ANYBODY (this closed op-s98.11). name2oid is a meta operation.
@@ -85,6 +86,15 @@ static const struct sce_sysctl_oid {
 	{ { CTL_KERN, SCE_KERN_RNG_PSEUDO }, 2,
 	    "kern.rng_pseudo", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "S", "Orbis pseudo-random bytes (up to 64 per read)" },
+	{ { CTL_KERN, SCE_KERN_BACKUP_RESTORE_MODE }, 2,
+	    "kern.backup_restore_mode", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "I", "Orbis normal boot: no backup/restore (ASSUMED; 4 bytes)" },
+	{ { CTL_KERN, SCE_KERN_INIT_SAFE_MODE }, 2,
+	    "kern.init_safe_mode", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "I", "Orbis normal boot: no safe mode (ASSUMED; 4 bytes)" },
+	{ { CTL_MACHDEP, SCE_MACHDEP_CURR_MANUMODE }, 2,
+	    "machdep.curr_manumode", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "I", "Orbis retail boot: no manufacturing mode (ASSUMED; 4 bytes)" },
 };
 
 /*
@@ -358,6 +368,29 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 		if (uap->namelen != 4)
 			return (EINVAL);
 		return (sce_sysctl_appinfo(td, name[3], uap));
+	}
+	/* READ: libkernel_sys 11.00 getters read four bytes; ShellCore writes
+	 * init_safe_mode before requesting a recovery reboot. ASSUMED: a normal
+	 * boot reads zero for both; manufacturing mode is also zero (ASSUMED,
+	 * four-byte sysKernelGetManufacturingMode at 0x1ca90). Setter effects are
+	 * OPEN: do not claim success or mutate a host/global boot latch. Shadow
+	 * malformed descendants too, before native write dispatch. */
+	if ((name[0] == CTL_KERN &&
+	    (name[1] == SCE_KERN_BACKUP_RESTORE_MODE ||
+	    name[1] == SCE_KERN_INIT_SAFE_MODE)) ||
+	    (name[0] == CTL_MACHDEP && name[1] == SCE_MACHDEP_CURR_MANUMODE)) {
+		if (uap->new != NULL || uap->newlen != 0) {
+			sce_unsupported(td, "sysctl", "%s: boot-mode write unsupported",
+			    name[1] == SCE_KERN_BACKUP_RESTORE_MODE ?
+			    "kern.backup_restore_mode" :
+			    name[1] == SCE_KERN_INIT_SAFE_MODE ?
+			    "kern.init_safe_mode" : "machdep.curr_manumode");
+			return (EOPNOTSUPP);
+		}
+		if (uap->namelen != 2)
+			return (EINVAL);
+		val = 0;
+		return (sce_sysctl_out(uap, &val, sizeof(val)));
 	}
 	/* Other writes retain native jail/privilege checks. */
 	if (uap->new != NULL || uap->newlen != 0)

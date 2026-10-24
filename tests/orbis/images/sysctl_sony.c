@@ -1,5 +1,6 @@
 /* op-gf6.9 / appinfo READ of op-gf6.5. No Sony runtime required.
- * argv: other Orbis pid, native pid, expected native TSC frequency.
+ * argv: other Orbis pid, native pid, expected native TSC frequency,
+ * optional system marker when executed at the listed SysCore path.
  * Unknown ptc/trcmem values must fail visibly, never read a fabricated zero. */
 #include "sce_test.h"
 
@@ -161,6 +162,52 @@ static int rng_pseudo(void)
     return ok;
 }
 
+/* op-mol.45: these are OpenProspero normal-boot assumptions, not retail
+ * measurements. Guest writes exercise rejection only; this is not the
+ * console experiment t2_bootmode_sysctl.c, which never attempts a write. */
+static void bootmode(void)
+{
+    const int backup[] = {1, 0x53434504}, safe[] = {1, 0x53434505};
+    const int manu[] = {7, 0x53434506}, idps[] = {7, 0x53434502};
+    const unsigned char zero[4] = {0};
+    int f, ok = 1, malformed[3], one = 1;
+    u64 len;
+    i64 rc;
+    check(round_trip("kern.backup_restore_mode", backup, 2, zero, 4, 0x80040002, 'I', 0),
+          "backup_restore_mode normal boot zero (ASSUMED), size/fault/metadata round trip");
+    check(round_trip("kern.init_safe_mode", safe, 2, zero, 4, 0x80040002, 'I', 0),
+          "init_safe_mode normal boot zero (ASSUMED), size/fault/metadata round trip");
+    check(round_trip("machdep.curr_manumode", manu, 2, zero, 4, 0x80040002, 'I', 0),
+          "curr_manumode retail boot zero (ASSUMED), size/fault/metadata round trip");
+    for (int op = 2; op <= 7; op += 5) {
+        int before[] = {1, 0x53434503};
+        ok &= next_oid(op, before, 2, backup, 2) && next_oid(op, backup, 2, safe, 2);
+        ok &= next_oid(op, idps, 2, manu, 2);
+    }
+    check(ok, "boot-mode next/nextnoskip includes all three private leaves");
+    ok = 1;
+    for (int i = 0; i < 3; i++) {
+        const int *mib = i == 0 ? backup : i == 1 ? safe : manu;
+        unsigned char old[4] = {0xa5, 0xa5, 0xa5, 0xa5};
+        len = 4;
+        rc = sc6(202, (i64)mib, 2, (i64)old, (i64)&len, (i64)&one, 4, &f);
+        ok &= f && rc == 45 && len == 4 && old[0] == 0xa5;
+        rc = sc6(202, (i64)mib, 2, 0, 0, 1, 4, &f);
+        ok &= f && rc == 45; /* reject before touching invalid new memory */
+        rc = sc6(202, (i64)mib, 2, 0, 0, (i64)&one, 0, &f);
+        ok &= f && rc == 45;
+        rc = sc6(202, (i64)mib, 2, 0, 0, 0, 4, &f);
+        ok &= f && rc == 45;
+        malformed[0] = mib[0]; malformed[1] = mib[1]; malformed[2] = 0;
+        rc = read_mib(malformed, 3, 0, &len, &f);
+        ok &= f && rc == EINVAL;
+        rc = sc6(202, (i64)malformed, 3, 0, 0, (i64)&one, 4, &f);
+        ok &= f && rc == 45;
+        ok &= value(mib, 2, zero, 4);
+    }
+    check(ok, "boot-mode writes reject EOPNOTSUPP and preserve normal reads; malformed reads reject EINVAL");
+}
+
 int main(long *ap)
 {
     const char **argv = (const char **)(ap + 1);
@@ -168,9 +215,11 @@ int main(long *ap)
     int f, pid, oid[24], mib[5] = {1, 14, 35, 0, 0}, sdk = 0x11008001;
     u64 len, freq;
     i64 rc;
-    if (ap[0] != 4) return 1;
+    if (ap[0] != 4 && ap[0] != 5) return 1;
     pid = sc6(20, 0, 0, 0, 0, 0, 0, &f);
     check(!f && pid > 0, "sysctl fixture getpid");
+    rc = sc6(610, pid, 0, 0, 0, 0, 0, &f);
+    check(!f && rc == (ap[0] == 5 ? 2 : 0), "sysctl fixture expected title/system identity");
     mib[3] = pid;
     check(value(mib, 4, zero, 72), "appinfo self is exactly 72 zero bytes; sizes and faults");
     mib[3] = number(argv[1]);
@@ -224,6 +273,7 @@ int main(long *ap)
     rc = byname("kern.sdk_version", 0, &len, 0, &f);
     check(!f && rc == 0 && len == 8, "name2oid size query");
     check(rng_pseudo(), "kern.rng_pseudo name2oid, name/oidfmt/next, 64-byte reads differ");
+    bootmode();
     const char *unknown[] = {"kern.proc.ptc", "vm.ps4dev.trcmem_total", "vm.ps4dev.trcmem_avail"};
     for (int i = 0; i < 3; i++) {
         len = sizeof(oid);

@@ -212,6 +212,9 @@ class SonySysctl(unittest.TestCase):
         for mib, data in (([1, 14, 35, 10], bytes(72)), ([1, 14, 41], bytes(4)),
                           ([1, 0x53434501], bytes.fromhex('01800011')),
                           ([7, 0x53434502], IDPS),
+                          ([1, 0x53434504], bytes(4)),
+                          ([1, 0x53434505], bytes(4)),
+                          ([7, 0x53434506], bytes(4)),
                           ([6, 7], bytes.fromhex('00400000'))):
             with self.subTest(mib=mib):
                 self.assertEqual(self.invoke(mib, data=data)[:2], (0, len(data)))
@@ -288,7 +291,10 @@ class SonySysctl(unittest.TestCase):
                            (b'kern.proc.41', bytes.fromhex('010000000e00000029000000')),
                            (b'kern.sdk_version', bytes.fromhex('0100000001454353')),
                            (b'machdep.idps', bytes.fromhex('0700000002454353')),
-                           (b'kern.rng_pseudo', bytes.fromhex('0100000003454353'))):
+                           (b'kern.rng_pseudo', bytes.fromhex('0100000003454353')),
+                           (b'kern.backup_restore_mode', bytes.fromhex('0100000004454353')),
+                           (b'kern.init_safe_mode', bytes.fromhex('0100000005454353')),
+                           (b'machdep.curr_manumode', bytes.fromhex('0700000006454353'))):
             for suffix in (b'', b'\0', b'.', b'.\0'):
                 self.assertEqual(self.invoke([0, 3], new=name+suffix, data=data)[:2], (0, len(data)))
             self.assertEqual(self.invoke([0, 3], new=name, old=False)[:2], (0, len(data)))
@@ -324,7 +330,13 @@ class SonySysctl(unittest.TestCase):
                 (b'machdep.idps', [7, 0x53434502], 5, b'S', 16,
                  b'Orbis console IDPS (16 bytes; retail CEX product code)'),
                 (b'kern.rng_pseudo', [1, 0x53434503], 5, b'S', 64,
-                 b'Orbis pseudo-random bytes (up to 64 per read)')):
+                 b'Orbis pseudo-random bytes (up to 64 per read)'),
+                (b'kern.backup_restore_mode', [1, 0x53434504], 2, b'I', 4,
+                 b'Orbis normal boot: no backup/restore (ASSUMED; 4 bytes)'),
+                (b'kern.init_safe_mode', [1, 0x53434505], 2, b'I', 4,
+                 b'Orbis normal boot: no safe mode (ASSUMED; 4 bytes)'),
+                (b'machdep.curr_manumode', [7, 0x53434506], 2, b'I', 4,
+                 b'Orbis retail boot: no manufacturing mode (ASSUMED; 4 bytes)')):
             with self.subTest(name=name):
                 rc, n, buf = self.invoke([0, 3], new=name)
                 self.assertEqual(rc, 0)
@@ -351,15 +363,19 @@ class SonySysctl(unittest.TestCase):
     def test_metadata_shapes_and_passthrough(self):
         for op in (1, 4, 5, 6):
             for mib in ([1, 14, 35, 10, 0], [1, 14, 41, 10], [1, 0x53434501, 0],
-                        [7, 0x53434502, 0], [1, 0x53434503, 0]):
+                        [7, 0x53434502, 0], [1, 0x53434503, 0],
+                        [1, 0x53434504, 0], [1, 0x53434505, 0], [7, 0x53434506, 0]):
                 self.assertEqual(self.invoke([0, op]+mib)[0], errno.EINVAL)
             for mib in ([], [1], [1, 14], [1, 14, 36], [6, 7]):
                 self.assertEqual(self.invoke([0, op]+mib)[0], 1234)
 
     def test_next_merges_native_tree_and_sony_leaves(self):
         leaves = [[1, 14, n] for n in (34, 35, 36, 41, 42)] + [[1, 20], [1, 0x53434501],
-                                                              [1, 0x53434503], [6, 7],
-                                                              [7, 0x53434502]]
+                                                              [1, 0x53434503],
+                                                              [1, 0x53434504],
+                                                              [1, 0x53434505], [6, 7],
+                                                              [7, 0x53434502],
+                                                              [7, 0x53434506]]
         for op in (2, 7):
             expected = ([[1], [1, 14]] if op == 7 else []) + leaves
             cursor = []
@@ -378,8 +394,14 @@ class SonySysctl(unittest.TestCase):
             self.assertEqual(self.invoke([0, op, 1, 0x53434501],
                                          data=bytes.fromhex('0100000003454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 1, 0x53434503],
+                                         data=bytes.fromhex('0100000004454353'))[0], 0)
+            self.assertEqual(self.invoke([0, op, 1, 0x53434504],
+                                         data=bytes.fromhex('0100000005454353'))[0], 0)
+            self.assertEqual(self.invoke([0, op, 1, 0x53434505],
                                          data=bytes.fromhex('0700000002454353'))[0], 0)
-            self.assertEqual(self.invoke([0, op, 7, 0x53434502])[0], errno.ENOENT)
+            self.assertEqual(self.invoke([0, op, 7, 0x53434502],
+                                         data=bytes.fromhex('0700000006454353'))[0], 0)
+            self.assertEqual(self.invoke([0, op, 7, 0x53434506])[0], errno.ENOENT)
             self.lib.next_policy(errno.EACCES)
             self.assertEqual(self.invoke([0, op, 1, 20])[0], errno.EACCES)
             self.lib.next_policy(0)
@@ -405,6 +427,41 @@ class SonySysctl(unittest.TestCase):
         for mib in ([1, 14, 41], [1, 0x53434501]):
             self.assertEqual(self.invoke(mib, new=b'', newlen=0)[0], 1234)
             self.assertEqual(self.invoke(mib, newlen=1)[0], 1234)
+
+    def test_bootmode_writes_are_rejected_logged_and_never_delegated(self):
+        # The recovery setter's persistence/reboot effects are OPEN. Do not
+        # accept even zero, a malformed shape, a bad pointer, or a system caller.
+        attempts = 0
+        for title in (0, 1):
+            self.lib.set_title(title)
+            for root, oid in ((1, 0x53434504), (1, 0x53434505), (7, 0x53434506)):
+                for mib in ([root, oid], [root, oid, 0]):
+                    for new, size in ((b'\0'*4, 4), (b'\1\0\0\0', 4),
+                                      (b'', 0), (b'x', 1), (None, 4)):
+                        rc, n, buf = self.invoke(mib, new=new, newlen=size)
+                        self.assertEqual((rc, n, buf[:4]),
+                                         (errno.EOPNOTSUPP, 80, b'\xa5'*4))
+                        attempts += 1
+                name = (C.c_int*2)(root, oid)
+                self.assertEqual(self.lib.call(C.byref(Args(name, 2, None, None, 1, 4))),
+                                 errno.EOPNOTSUPP)
+                attempts += 1
+                self.assertEqual(self.invoke([root, oid], data=bytes(4))[:2], (0, 4))
+        self.assertEqual(self.lib.logged(), attempts)
+        self.assertEqual(self.lib.delegated(), 0)
+        self.assertEqual(self.lib.replacements(), 0)
+
+    def test_bootmode_read_faults_and_descendants_do_not_fall_through(self):
+        for root, oid in ((1, 0x53434504), (1, 0x53434505), (7, 0x53434506)):
+            self.assertEqual(self.invoke([root, oid, 0])[0], errno.EINVAL)
+            name = (C.c_int*2)(root, oid)
+            buf, n = C.create_string_buffer(4), C.c_size_t(4)
+            for old, length in ((1, C.pointer(n)),
+                                (C.addressof(buf), C.cast(1, C.POINTER(C.c_size_t)))):
+                self.assertEqual(self.lib.call(C.byref(Args(name, 2, old, length, None, 0))),
+                                 errno.EFAULT)
+        self.assertEqual(self.lib.logged(), 0)
+        self.assertEqual(self.lib.delegated(), 0)
 
     def test_appinfo_system_writes_self_and_child(self):
         # ASSUMED policy: reset's listed/system caller may set either pid.

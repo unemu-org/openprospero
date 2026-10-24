@@ -187,6 +187,17 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
   - Native FreeBSD 603 stays `pdopenpid`.
   - Research: `docs/research/t2-rdup.md`.
 
+## Amendments
+
+- **2026-10-23, boot-mode sysctls (op-mol.45).** Orbis syscall 202 also supplies `kern.backup_restore_mode`, `kern.init_safe_mode` and `machdep.curr_manumode`.
+  - **Reads:** each returns a four-byte integer 0, the normal retail boot. The width and value were measured read-only on a retail 11.00 console (2026-10-24).
+  - **MIB numbers:** private to the adapter. Metadata and iteration use the same table.
+  - **Writes:** they fail with a logged EOPNOTSUPP until authorization, state ownership, persistence and reboot effects have a clean-room contract.
+  - **No new privilege:** no native sysctl and no jail privilege are added.
+  - **Why:** ShellCore's DataTransfer initializer needs these names. Without them it latches a safe-mode reboot (S24 r45).
+
+  Research: `docs/research/t2-bootmode.md`.
+
 ## Sources
 
 - orbatlas ATL-88, `.research/kernel-interfaces-survey.md`.

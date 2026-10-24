@@ -19,5 +19,10 @@
  * 11.00 caller READ asks for 64 bytes; a read returns at most this many. */
 #define	SCE_KERN_RNG_PSEUDO	0x53434503
 #define	SCE_KERN_RNG_PSEUDO_SIZE	64
+/* op-mol.45: adapter-private numbers, NOT measured Sony MIBs. Four-byte
+ * normal-boot zero values are ASSUMED until the read-only probe runs. */
+#define	SCE_KERN_BACKUP_RESTORE_MODE	0x53434504
+#define	SCE_KERN_INIT_SAFE_MODE		0x53434505
+#define	SCE_MACHDEP_CURR_MANUMODE	0x53434506
 
 #endif /* !_COMPAT_SCE_SCE_SYSCTL_H_ */
