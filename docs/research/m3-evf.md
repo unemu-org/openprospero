@@ -1,5 +1,12 @@
 # M3 event flags 538–546 (`op-gf6.17`)
 
+**Historical implementation note.** Named-open/lifetime/name-length policies
+below describe the pre-`op-gf6.30` implementation. The 2026-10-22 retail results
+and current implementation in [t2-evf-named.md](t2-evf-named.md#implementation-op-gf630-2026-10-22)
+supersede them. In particular, attr `0x100` now publishes names through distinct
+handles, creator close/opener delete return EPERM, and the name limit is 31 bytes.
+
+
 Implementation on `m3/evf`, 2026-10-21. All nine records are **partial**.
 The immediate blocker is libSceNpManager's create returning ENOSYS in the VM
 ([eboot blockers §20](s98-17-eboot-blockers.md#20-part-b-runs-12-and-13)).

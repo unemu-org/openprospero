@@ -1,6 +1,5 @@
-"""EVF guest orchestration. The public-name sharing condition remains unknown.
-Two independent Sony processes check the measured ESRCH, without inventing an
-attribute that publishes names. Worker controls use FIFOs and a kernel wchan.
+"""EVF guest orchestration: measured named rules in two Orbis processes.
+Worker controls use FIFOs and an observed kernel wchan, without Orbis fork.
 """
 import re
 import shlex
@@ -67,8 +66,13 @@ def ok(out, mode, rc_of):
         return False
     if mode == 'owner':
         return (rc_of(out).get('peer-rc') == 0 and {
-            'evf second Sony process named open returns measured ESRCH',
-            'evf owner deletes private named object'} <= got)
+            'evf second Sony process opens distinct shared handles',
+            'evf peer reads creator bits and sets shared bits',
+            'evf peer delete returns measured EPERM',
+            'evf peer close preserves other handles and shared object',
+            'evf peer leaves a distinct opener for exit cleanup',
+            'evf owner observes peer bits after peer exit',
+            'evf owner deletes shared named object'} <= got)
     required = {'evf waiter exits with output guards intact'}
     if mode == 'signal':
         required.add('evf EINTR preserves result and remaining time')
@@ -85,7 +89,7 @@ def ok(out, mode, rc_of):
 def check_evf(r, rc_of, jail):
     source = 'tests/orbis/images/evf.c'
     # vmstat omits never-used malloc types. Prime it using the existing owner
-    # scenario; the baseline must then contain only the persistent jail domain.
+    # scenario; the baseline must contain just the domain and its boot object.
     out = r.sh(jail + ' timeout -k 2 10 sh -c ' + shlex.quote(command('owner')), timeout=20)
     r.image(source, out)
     r.check('EVF guest owner', ok(out, 'owner', rc_of), out)
@@ -98,7 +102,7 @@ def check_evf(r, rc_of, jail):
     checks = contracts.check_names(source, Path(__file__).with_name('images').joinpath('evf.c').read_text())
     worker_checks = {name for name in checks if name.startswith(('evf waiter ', 'evf EINTR ',
                     'evf deleted waiter ', 'evf set wakes ', 'evf cancel reports one ',
-                    'evf cancel wakes ', 'evf owner deletes ', 'evf second Sony '))}
+                    'evf cancel wakes ', 'evf owner ', 'evf peer ', 'evf second Sony '))}
     local = checks - worker_checks
     got = {line[5:] for line in out.splitlines() if line.startswith('ok   ')}
     r.image(source, out)
@@ -108,8 +112,18 @@ def check_evf(r, rc_of, jail):
         out = r.sh(jail + ' timeout -k 2 10 sh -c ' + shlex.quote(command(mode)), timeout=20)
         r.image(source, out)
         r.check('EVF guest ' + mode, ok(out, mode, rc_of), out)
+    native_source = 'tests/orbis/images/evf_native.c'
+    native_checks = contracts.check_names(native_source,
+        Path(__file__).with_name('images').joinpath('evf_native.c').read_text())
+    for where in ('', jail + ' '):
+        out = r.sh(where + './evf_native; echo native-evf-rc=$?')
+        r.image(native_source, out)
+        got = {line[5:] for line in out.splitlines() if line.startswith('ok   ')}
+        r.check('EVF native syscall isolation ' + ('jail' if where else 'host'),
+                rc_of(out).get('native-evf-rc') == 0 and 'FAIL' not in out
+                and native_checks <= got, out)
     after = r.sh(MALLOC_COUNTS)
-    # One OSD domain persists with the jail. Every image owner/object must be gone.
+    # The OSD domain and boot object persist. Image owners/objects must be gone.
     counts = [live_count(x, rc_of) for x in (before, after)]
-    r.check('EVF process exit releases all objects and owners', counts == [1, 1],
+    r.check('EVF process exit releases all objects and owners', counts == [2, 2],
             'before:\n' + before + '\nafter:\n' + after)

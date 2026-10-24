@@ -1,5 +1,5 @@
 """Execute production EVF syscalls with checked FreeBSD KPI doubles.
-These tests verify our provisional policy, not uncollected PS4 measurements.
+Measured named-handle rules and explicitly provisional wait/lifetime policies.
 """
 import concurrent.futures
 import ctypes as C
@@ -31,7 +31,7 @@ class Evf(unittest.TestCase):
                             'return atomic_exchange(&host_interrupt,0);')
         shim = shim.replace('int sig=atomic_exchange(&current->interrupt,0);',
                             'int sig=atomic_exchange(&host_interrupt,0);')
-        shim += '\n#define thread_lock(td) ((void)(td))\n#define thread_unlock(td) ((void)(td))\n'
+        shim += '\n#define nitems(a) (sizeof(a)/sizeof((a)[0]))\n#define thread_lock(td) ((void)(td))\n#define thread_unlock(td) ((void)(td))\n'
         args = '''
 struct orbis_evf_create_args {const char *name;uint32_t attr;uint64_t bits;};
 struct orbis_evf_delete_args {uint32_t id;};
@@ -77,8 +77,8 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
     def call(self, op, id=0, bits=0, mode=0, p=None, q=None, who=0):
         return self.lib.probe(who,op,id,bits,mode,p,q)
 
-    def create(self, attr=0x21, bits=0, who=0):
-        r = self.call(538,bits=bits,mode=attr,p=C.c_char_p(b'OpEvf'),who=who)
+    def create(self, attr=0x21, bits=0, who=0, name=b'OpEvf'):
+        r = self.call(538,bits=bits,mode=attr,p=C.c_char_p(name),who=who)
         self.assertGreater(r,0)
         return r
 
@@ -100,7 +100,7 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         id = self.create(bits=0x800000000000000d)
         self.assertEqual(self.wait(id,5,1,poll=True)[:2],(0,0x800000000000000d))
         self.assertEqual(self.wait(id,6,2,poll=True)[0],0)
-        self.assertEqual(self.wait(id,6,1,poll=True)[:2],(-errno.EBUSY,0xa5a5))
+        self.assertEqual(self.wait(id,6,1,poll=True)[:2],(-errno.EBUSY,0x800000000000000d))
         self.assertEqual(self.call(545,id,5),0)
         self.assertEqual(self.wait(id,5,0x21)[:2],(0,5))
         self.assertEqual(self.wait(id,poll=True)[0],-errno.EBUSY)
@@ -117,7 +117,7 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         for _ in range(5):
             self.lib.spurious(0)
             time.sleep(.002)
-        self.assertEqual(future.result(2),(-errno.ETIMEDOUT,0xa5a5,0))
+        self.assertEqual(future.result(2),(-errno.ETIMEDOUT,0,0))
         future = self.pool.submit(self.wait,id)
         self.blocked();self.call(544,id,1)
         rc,out,left = future.result(2)
@@ -180,7 +180,7 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
 
     def test_cancel_broadcast_delete_close_and_detach(self):
         for action,err in ((546,errno.ECANCELED),(539,errno.EIDRM),
-                           (541,errno.EIDRM),('detach',errno.EIDRM)):
+                           ('detach',errno.EIDRM)):
             id = self.create()
             futures = [self.pool.submit(self.wait,id,1,2,None) for _ in range(2)]
             self.blocked(2)
@@ -212,7 +212,7 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
 
     def test_private_named_open_owner_jail_tree_and_native(self):
         self.lib.jail(0,0);self.lib.jail(1,1);self.lib.jail(2,2)
-        id = self.create()
+        id = self.create(name=b'OpEvf')
         self.create(who=1);self.create(who=2)
         self.assertTrue(self.lib.same_domain(0,1));self.assertFalse(self.lib.same_domain(0,2))
         for who in (0,1,2):
@@ -228,7 +228,7 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         self.assertEqual(self.call(538,p=1),-errno.EFAULT)
         self.assertEqual(self.call(538,p=C.c_char_p(b'x'*256)),-errno.ENAMETOOLONG)
         # Only bits read in 11.00 Sony callers are accepted (m3-evf.md).
-        for attr in (3,0x30,0x40,0x80,0x103,0x130,0x200,0x1000,0x80000000):
+        for attr in (3,0x30,0x40,0x80,0x103,0x130,0x200,0x400,0x1000,0x80000000):
             self.assertEqual(self.call(538,mode=attr,p=C.c_char_p(b'OpEvf')),-errno.EINVAL)
         id = self.create()
         for mode in (0,3,0x31,4):
@@ -300,11 +300,240 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         self.blocked()
         self.assertEqual(self.wait(id,mode=2,us=0)[0],-errno.EPERM)
         self.call(544,id,1);self.assertEqual(future.result(2)[0],0)
+        self.call(539,id)
         id = self.create(0x120)
         a = self.pool.submit(self.wait,id)
         b = self.pool.submit(self.wait,id)
         self.blocked(2);self.call(544,id,1)
         self.assertEqual((a.result(2)[0],b.result(2)[0]),(0,0))
-        # Publication is not implemented: no open oracle for 0x100 is asserted
-        # beyond the current ESRCH placeholder, which the console must settle.
-        self.assertEqual(self.call(540,p=C.c_char_p(b'OpEvf')),-errno.ESRCH)
+
+
+    def opened(self, name=b'OpEvfNamed', who=0):
+        return self.call(540,p=C.c_char_p(name),who=who)
+
+    def test_measured_publication_attributes(self):
+        for attr in (0,1,2,0x10,0x20,0x21,0x100,0x120,0x121):
+            id = self.create(attr,name=b'OpEvfNamed')
+            h = self.opened(who=1)
+            if attr & 0x100:
+                self.assertGreater(h,0)
+                self.assertNotEqual(h,id)
+                self.assertEqual(self.call(541,h,who=1),0)
+            else:
+                self.assertEqual(h,-errno.ESRCH)
+            self.assertEqual(self.call(539,id),0)
+
+    def test_measured_distinct_handles_sharing_permissions_and_duplicate(self):
+        id = self.create(0x120,bits=5,name=b'OpEvfNamed')
+        a, b = self.opened(who=1), self.opened(who=1)
+        self.assertEqual(len({id,a,b}),3)
+        self.assertGreater(min(a,b),0)
+        self.assertEqual(self.call(538,mode=0x120,p=C.c_char_p(b'OpEvfNamed'),who=1),-errno.EPERM)
+        self.assertEqual(self.call(541,id),-errno.EPERM)
+        self.assertEqual(self.call(539,a,who=1),-errno.EPERM)
+        self.assertEqual(self.call(544,a,8,who=1),0)
+        self.assertEqual(self.wait(id,1,poll=True)[:2],(0,13))
+        self.assertEqual(self.call(541,a,who=1),0)
+        self.assertEqual(self.call(544,a,1,who=1),-errno.ESRCH)
+        out=U64(0)
+        self.assertEqual(self.call(543,b,1,2,C.byref(out),who=1),0)
+        self.assertEqual(out.value,13)
+        self.assertEqual(self.call(539,id),0)
+        self.assertEqual(self.opened(who=2),-errno.ESRCH)
+        self.assertEqual(self.call(544,b,1,who=1),-errno.ESRCH)
+        self.assertEqual(self.call(541,b,who=1),0)  # ASSUMED stale-close rule
+
+    def test_measured_names_no_truncation_and_zero_poll(self):
+        for n in (1,30,31):
+            name=b'x'*n
+            id=self.create(0x120,name=name)
+            h=self.opened(name,who=1)
+            self.assertGreater(h,0)
+            self.assertEqual(self.call(543,h,0,2,who=1),-errno.EINVAL)
+            self.call(541,h,who=1);self.call(539,id)
+        for n in (32,33,64,256):
+            name=C.c_char_p(b'x'*n)
+            self.assertEqual(self.call(538,mode=0x120,p=name),-errno.ENAMETOOLONG)
+            self.assertEqual(self.call(540,p=name),-errno.ENAMETOOLONG)
+        self.assertEqual(self.opened(b''),-errno.ESRCH)
+        for op in (538,540):
+            self.assertEqual(self.call(op,p=1),-errno.EFAULT)
+
+    def test_boot_flag_fresh_domain_zero_bits_protected_and_persistent(self):
+        for who, jail in ((0,0),(1,1),(2,2)):
+            self.lib.jail(who,jail)
+        a=self.opened(b'SceBootStatusFlags')
+        b=self.opened(b'SceBootStatusFlags',who=1)
+        c=self.opened(b'SceBootStatusFlags',who=2)
+        self.assertGreater(min(a,b,c),0)
+        for who,h in ((0,a),(1,b),(2,c)):
+            out=U64(0xa5a5)
+            self.assertEqual(self.call(543,h,0xffffffffffffffff,2,C.byref(out),who=who),-errno.EBUSY)
+            self.assertEqual(out.value,0)
+            self.assertEqual(self.call(539,h,who=who),-errno.EPERM)
+        self.assertEqual(self.call(544,a,8),0)
+        out=U64(0)
+        self.assertEqual(self.call(543,b,8,2,C.byref(out),who=1),0)
+        self.assertEqual(out.value,8)
+        self.assertEqual(self.call(543,c,8,2,who=2),-errno.EBUSY)
+        self.lib.detach(0);self.lib.detach(1)
+        h=self.opened(b'SceBootStatusFlags')
+        self.assertEqual(self.wait(h,8,poll=True)[:2],(0,8))
+        self.assertEqual(self.call(538,mode=0x120,p=C.c_char_p(b'SceBootStatusFlags')),-errno.EPERM)
+
+    def test_assumed_creator_exit_invalidates_live_openers_and_unpublishes(self):
+        self.create(0x120,name=b'OpEvfNamed')
+        a=self.opened(who=1)
+        self.lib.detach(0)
+        self.assertEqual(self.opened(who=2),-errno.ESRCH)
+        self.assertEqual(self.call(544,a,1,who=1),-errno.ESRCH)
+        fresh=self.create(0x120,name=b'OpEvfNamed',who=2)
+        self.assertNotEqual(a,fresh)
+        self.assertEqual(self.call(541,a,who=1),0)
+
+    def test_opener_exit_preserves_creator_and_other_openers(self):
+        id=self.create(0x120,name=b'OpEvfNamed')
+        self.opened(who=1)
+        b=self.opened(who=2)
+        self.lib.detach(1)
+        self.assertEqual(self.call(544,b,1,who=2),0)
+        self.assertEqual(self.wait(id,poll=True)[:2],(0,1))
+
+    def test_handle_limits_and_id_exhaustion_include_openers(self):
+        self.create(0x120,name=b'OpEvfNamed')
+        ids=[self.opened(who=1) for _ in range(1024)]
+        self.assertGreater(min(ids),0)
+        self.assertEqual(len(set(ids)),1024)
+        self.assertEqual(self.opened(who=1),-errno.ENOSPC)
+        self.call(541,ids[0],who=1)
+        self.assertNotIn(self.opened(who=1),ids)
+        self.lib.next_id(0,0x80000000)
+        self.assertEqual(self.opened(who=2),-errno.ENOSPC)
+
+    def test_concurrent_duplicate_publication_has_one_winner(self):
+        def create(who):
+            return self.call(538,mode=0x120,p=C.c_char_p(b'OpRace'),who=who)
+        results=list(self.pool.map(create,range(8)))
+        self.assertEqual(sum(r>0 for r in results),1)
+        self.assertEqual(results.count(-errno.EPERM),7)
+
+    def test_shared_name_jail_tree_and_owner_isolation(self):
+        self.lib.jail(0,0);self.lib.jail(1,1);self.lib.jail(2,2)
+        id=self.create(0x120,name=b'OpEvfNamed')
+        h=self.opened(who=1)
+        self.assertGreater(h,0)
+        self.assertEqual(self.opened(who=2),-errno.ESRCH)
+        self.assertEqual(self.call(544,h,1),-errno.ESRCH)
+        self.assertEqual(self.call(544,id,1,who=1),-errno.ESRCH)
+        self.create(0x120,name=b'OpEvfNamed',who=2)
+
+    def test_closing_opener_aborts_only_its_wait_and_preserves_object(self):
+        id=self.create(0x120,name=b'OpEvfNamed')
+        h=self.opened()
+        a=self.pool.submit(self.wait,h,1,2,None)
+        self.blocked()
+        b=self.pool.submit(self.wait,id,1,2,None)
+        self.blocked(2)
+        self.assertEqual(self.call(541,h),0)
+        self.assertEqual(a.result(2)[0],-errno.EIDRM)
+        self.blocked()
+        self.assertEqual(self.call(544,id,1),0)
+        self.assertEqual(b.result(2)[0],0)
+
+    def test_domain_quota_counts_objects_handles_and_boot_object(self):
+        ids=[]
+        for who in range(4):
+            for _ in range(1024 if who<3 else 1023):
+                ids.append((who,self.create(who=who)))
+        # 4095 objects + 4095 handles + one boot object = 8191 credits.
+        boot=self.opened(b'SceBootStatusFlags',who=4)
+        self.assertGreater(boot,0)
+        self.assertEqual(self.opened(b'SceBootStatusFlags',who=5),-errno.ENOSPC)
+        self.assertEqual(self.call(538,p=C.c_char_p(b'OverQuota'),who=5),-errno.ENOSPC)
+        self.assertEqual(self.call(539,ids[0][1],who=ids[0][0]),0)
+        self.assertGreater(self.create(who=5),0)
+
+    def test_boot_object_with_waiter_survives_jail_osd_release(self):
+        self.lib.jail(0,0)
+        h=self.opened(b'SceBootStatusFlags')
+        f=self.pool.submit(self.wait,h,8,2,None)
+        self.blocked()
+        self.lib.remove_jail(0)
+        self.assertEqual(self.call(544,h,8),0)
+        self.assertEqual(f.result(2)[:2],(0,8))
+        self.assertEqual(self.call(541,h),0)
+        self.lib.detach(0)  # final domain drop also frees its boot object
+
+    def test_creator_exit_wakes_opener_waiter_with_assumed_eidrm(self):
+        self.create(0x120,name=b'OpEvfNamed',who=1)
+        h=self.opened()
+        f=self.pool.submit(self.wait,h,1,2,None)
+        self.blocked()
+        self.lib.detach(1)
+        self.assertEqual(f.result(2)[0],-errno.EIDRM)
+        self.assertEqual(self.call(541,h),0)
+
+    def test_measured_private_names_never_collide_with_private_or_shared(self):
+        for attrs in ((0x21,0x21),(0x21,0x121),(0x121,0x21)):
+            with self.subTest(attrs=attrs):
+                a=self.create(attrs[0],bits=1)
+                b=self.create(attrs[1],bits=2)
+                self.assertNotEqual(a,b)
+                self.assertEqual(self.wait(a,1,poll=True)[:2],(0,1))
+                self.assertEqual(self.wait(b,2,poll=True)[:2],(0,2))
+                h=self.opened(b'OpEvf',who=1)
+                if 0x121 in attrs:
+                    self.assertGreater(h,0)
+                    out=U64(0)
+                    shared_bits=1 if attrs[0]&0x100 else 2
+                    self.assertEqual(self.call(543,h,shared_bits,2,C.byref(out),who=1),0)
+                    self.assertEqual(out.value,shared_bits)
+                    self.call(541,h,who=1)
+                    self.assertEqual(self.call(538,mode=0x121,p=C.c_char_p(b'OpEvf')),-errno.EPERM)
+                else:
+                    self.assertEqual(h,-errno.ESRCH)
+                self.assertEqual(self.call(541,a),-errno.EPERM)
+                self.assertEqual(self.call(541,b),-errno.EPERM)
+                self.call(539,a);self.call(539,b)
+
+    def test_measured_private_empty_name_creates_and_requires_delete(self):
+        a=self.create(name=b'')
+        b=self.create(name=b'')
+        self.assertNotEqual(a,b)
+        self.assertEqual(self.opened(b''),-errno.ESRCH)
+        self.assertEqual(self.call(541,a),-errno.EPERM)
+        self.assertEqual(self.call(539,a),0)
+        self.assertEqual(self.call(539,b),0)
+
+    def test_measured_failed_poll_and_wait_write_current_bits_without_consuming(self):
+        id=self.create(bits=0x15)
+        for mode in (1,2,0x11,0x22):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.wait(id,0x100,mode,poll=True)[:2],(-errno.EBUSY,0x15))
+                self.assertEqual(self.wait(id,0x100,mode,us=0),(-errno.ETIMEDOUT,0x15,0))
+                self.assertEqual(self.wait(id,0x100,mode,us=1000),(-errno.ETIMEDOUT,0x15,0))
+                self.assertEqual(self.wait(id,1,poll=True)[:2],(0,0x15))
+        for poll in (False,True):
+            self.assertEqual(self.wait(id,0,2,poll=poll)[:2],(-errno.EINVAL,0xa5a5))
+        self.assertEqual(self.call(543,id,0x100,2),-errno.EBUSY)  # NULL result
+        for op in (542,543):
+            us=U32(0)
+            self.assertEqual(self.call(op,id,0x100,2,p=1,q=C.byref(us) if op==542 else None),-errno.EFAULT)
+        # A queued timeout must observe changes since enqueue, without a match.
+        future=self.pool.submit(self.wait,id,0x100,2,40000)
+        self.blocked();self.call(544,id,0x40)
+        self.assertEqual(future.result(2),(-errno.ETIMEDOUT,0x55,0))
+
+    def test_failed_poll_snapshot_survives_delete_before_copyout(self):
+        id=self.create(bits=0x15)
+        out=U64(0xa5a5)
+        self.lib.gate_at(C.addressof(out))
+        future=self.pool.submit(self.call,543,id,0x100,2,C.byref(out))
+        end=time.monotonic()+2
+        while not self.lib.gate_waiting() and time.monotonic()<end:
+            time.sleep(.001)
+        self.assertTrue(self.lib.gate_waiting())
+        self.call(544,id,0x40);self.call(539,id)
+        self.lib.release_gate()
+        self.assertEqual(future.result(2),-errno.EBUSY)
+        self.assertEqual(out.value,0x15)

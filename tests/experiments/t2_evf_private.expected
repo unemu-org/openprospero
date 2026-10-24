@@ -1,0 +1,17 @@
+P1.first create 'OpEvfPrivA' attr 0x21 -> ok 0x203f
+P1.dup-private create 'OpEvfPrivA' attr 0x21 -> ok 0xc042
+P1 delete 0xc042 -> ok 0
+P1 delete 0x203f -> ok 0
+P2.first-private create 'OpEvfPrivB' attr 0x21 -> ok 0x403f
+P2.dup-shared create 'OpEvfPrivB' attr 0x121 -> ok 0xe042
+P2 delete 0xe042 -> ok 0
+P2 delete 0x403f -> ok 0
+P3.first-shared create 'OpEvfPrivC' attr 0x121 -> ok 0x603f
+P3.dup-private create 'OpEvfPrivC' attr 0x21 -> ok 0x42
+P3 delete 0x42 -> ok 0
+P3 delete 0x603f -> ok 0
+P4.private create 'OpEvfPrivD' attr 0x21 -> ok 0x803f
+P4.creator close 0x803f -> errno 1
+P4.after-close delete 0x803f -> ok 0
+P5.empty create '' attr 0x21 -> ok 0xa03f
+P5 delete 0xa03f -> ok 0

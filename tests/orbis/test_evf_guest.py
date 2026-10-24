@@ -1,4 +1,5 @@
 """Runner evidence must identify each guest operation and survive selection."""
+import re
 import subprocess
 import unittest
 from unittest.mock import Mock
@@ -9,7 +10,7 @@ import run
 
 class EVFGuest(unittest.TestCase):
     @staticmethod
-    def counters(count='1', status=0):
+    def counters(count='2', status=0):
         return ('            Type  Use Memory  Req Size(s)\n'
                 f'         sce_evf {count} 512 1234 64,512\n'
                 f'evf-vmstat-rc={status}\n')
@@ -22,7 +23,7 @@ class EVFGuest(unittest.TestCase):
                     good.replace('evf-vmstat-rc=0\n',''), self.counters(status=1),
                     self.counters('1K'), self.counters('-1'), self.counters('1.5'),
                     self.counters('bogus'), good.replace('512 1234','512K 1234'),
-                    good.replace('512 1234','512 1.2K'), good.replace('1 512 1234 64,512','1'),
+                    good.replace('512 1234','512 1.2K'), good.replace('2 512 1234 64,512','2'),
                     good+'sce_evf 1 512 1234 64,512\n'):
             with self.subTest(output=bad):
                 self.assertIsNone(guest.live_count(bad,run.rc_of))
@@ -33,7 +34,7 @@ class EVFGuest(unittest.TestCase):
                 (good,good,True), ('',good,False), (good,'',False),
                 (self.counters(status=1),good,False), (good,self.counters(status=1),False),
                 (self.counters('bad'),good,False), (good,self.counters('1K'),False),
-                (self.counters('2'),good,False), (good,self.counters('2'),False)):
+                (self.counters('3'),good,False), (good,self.counters('3'),False)):
             with self.subTest(before=before,after=after):
                 samples = iter((before,after))
                 r = Mock()
@@ -60,8 +61,13 @@ class EVFGuest(unittest.TestCase):
         guest.check_evf(r, run.rc_of, 'jexec sony')
         self.assertTrue(all(not x.args[1] for x in r.check.call_args_list))
         for mode, names in (
-            ('owner', ['evf second Sony process named open returns measured ESRCH',
-                       'evf owner deletes private named object']),
+            ('owner', ['evf second Sony process opens distinct shared handles',
+                       'evf peer reads creator bits and sets shared bits',
+                       'evf peer delete returns measured EPERM',
+                       'evf peer close preserves other handles and shared object',
+                       'evf peer leaves a distinct opener for exit cleanup',
+                       'evf owner observes peer bits after peer exit',
+                       'evf owner deletes shared named object']),
             ('set', ['evf waiter exits with output guards intact',
                      'evf set wakes blocked waiter (provisional)']),
             ('cancel', ['evf waiter exits with output guards intact',
@@ -101,5 +107,5 @@ class EVFGuest(unittest.TestCase):
         selected.bind(plan)
         self.assertTrue(all(plan.packed_commands[i]==cmd for i,cmd in zip(selected.ids,selected.commands)))
         for cmd,_,_,group in selected.commands:
-            if group == 'evf' and './evf' in cmd:
+            if group == 'evf' and re.search(r'\./evf(?: |$)',cmd):
                 self.assertIn(run.J,cmd)

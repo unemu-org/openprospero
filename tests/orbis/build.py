@@ -973,7 +973,7 @@ def main():
                           os.path.join(IMAGES, "fork_child.S"),
                           os.path.join(IMAGES, name + ".c")], objdir)
         os.replace(exe, os.path.join(dest, name))
-    for name in ("fork_native", "fork_driver", "thr_prio_native", "rdup_native"):
+    for name in ("fork_native", "fork_driver", "thr_prio_native", "rdup_native", "evf_native"):
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                            os.path.join(IMAGES, name + ".c")], objdir)
         os.replace(exe, os.path.join(dest, name))

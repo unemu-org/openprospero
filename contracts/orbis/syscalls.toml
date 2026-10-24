@@ -1995,90 +1995,98 @@ class = "sony"
 status = "missing"
 
 [[syscall]]
+# Measured named validation; queue policy, quotas and authinfo remain provisional.
 nr = 538
 name = "evf_create"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1890]"   # stub @0x1890 (no export)
 class = "sony"
 status = "partial"
 proto = "int orbis_evf_create(const char *name, uint32_t attr, uint64_t bits);"
-test = "tests/orbis/images/evf.c#evf create returns a signed positive KID"
+test = "tests/orbis/images/evf.c#evf measured invalid create attributes return EINVAL"
 
 overrides_freebsd = true
 override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
+# Measured creator-only delete; queued-waiter and exit behavior remain assumed.
 nr = 539
 name = "evf_delete"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18b0]"   # stub @0x18b0 (no export)
 class = "sony"
 status = "partial"
 proto = "int orbis_evf_delete(uint32_t id);"
-test = "tests/orbis/images/evf.c#evf delete invalidates handle"
+test = "tests/orbis/images/evf.c#evf creator close and opener delete return measured EPERM"
 
 overrides_freebsd = true
 override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
+# Measured publication and distinct handles; jail/authinfo policy remains assumed.
 nr = 540
 name = "evf_open"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18d0]"   # stub @0x18d0 (no export)
 class = "sony"
 status = "partial"
 proto = "int orbis_evf_open(const char *name);"
-test = "tests/orbis/images/evf.c#evf attr 0x21 named open returns measured ESRCH"
+test = "tests/orbis/images/evf.c#evf second Sony process opens distinct shared handles"
 
 overrides_freebsd = true
 override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
+# Measured opener-only close; closing queued/stale handles remains assumed.
 nr = 541
 name = "evf_close"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x18f0]"   # stub @0x18f0 (no export)
 class = "sony"
 status = "partial"
 proto = "int orbis_evf_close(uint32_t id);"
-test = "tests/orbis/images/evf.c#evf close releases private handle (provisional)"
+test = "tests/orbis/images/evf.c#evf opener close releases only its handle"
 
 overrides_freebsd = true
 override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
+# Measured timeout and failure snapshot; queue, interruption and copy faults remain provisional.
 nr = 542
 name = "evf_wait"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1910]"   # stub @0x1910 (no export)
 class = "sony"
 status = "partial"
 proto = "int orbis_evf_wait(uint32_t id, uint64_t bits, uint32_t mode, uint64_t *result, uint32_t *timeout);"
-test = "tests/orbis/images/evf.c#evf timeout updates microseconds and preserves result (provisional)"
+test = "tests/orbis/images/evf.c#evf timeout writes measured current bits and zero remaining time"
 
 overrides_freebsd = true
 override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
+# Measured EBUSY snapshot and untouched zero-mask EINVAL; consumption remains provisional.
 nr = 543
 name = "evf_trywait"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1930]"   # stub @0x1930 (no export)
 class = "sony"
 status = "partial"
 proto = "int orbis_evf_trywait(uint32_t id, uint64_t bits, uint32_t mode, uint64_t *result);"
-test = "tests/orbis/images/evf.c#evf empty poll returns EBUSY (provisional)"
+test = "tests/orbis/images/evf.c#evf zero mask poll returns measured EINVAL"
 
 overrides_freebsd = true
 override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
+# Measured shared bits through opener handles; waiter ordering remains provisional.
 nr = 544
 name = "evf_set"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1950]"   # stub @0x1950 (no export)
 class = "sony"
 status = "partial"
 proto = "int orbis_evf_set(uint32_t id, uint64_t bits);"
-test = "tests/orbis/images/evf.c#evf set accepts 64 bits"
+test = "tests/orbis/images/evf.c#evf opener and creator share bits"
 
 overrides_freebsd = true
 override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
+# Keep-mask and wait interaction await console measurement.
 nr = 545
 name = "evf_clear"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1970]"   # stub @0x1970 (no export)
@@ -2091,6 +2099,7 @@ overrides_freebsd = true
 override_reason = "Sony event flags reuse native FreeBSD syscall numbers; Orbis table only."
 
 [[syscall]]
+# Cancel count, wake errno and output faults await console measurement.
 nr = 546
 name = "evf_cancel"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1990]"   # stub @0x1990 (no export)

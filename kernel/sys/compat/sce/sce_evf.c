@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  * Orbis 538-546. See docs/research/m3-evf.md for evidence vs provisional
- * policy. Only create/delete and private-name open ESRCH were measured.
+ * policy and t2-evf-named.md for measured named-handle semantics.
  * One jail-tree mutex protects registry, credits and waiter transitions.
  * No allocation, user access or final destructor runs under that mutex.
  */
@@ -24,23 +24,25 @@
 #include <compat/orbis/orbis_proto.h>
 
 static MALLOC_DEFINE(M_EVF, "sce_evf", "Sony event flags");
-#define EVF_OWNER_MAX 1024
-#define EVF_DOMAIN_MAX 8192
+#define EVF_OWNER_MAX 1024 /* handles per image */
+#define EVF_DOMAIN_MAX 8192 /* handles + objects per jail tree */
 #define EVF_WAITERS_MAX 1024
-/* Attr bits read in 11.00 Sony callers (m3-evf.md): 1/2 queue, 0x10/0x20
- * waiters; 0x100 is set on every flag whose name another module opens, so
- * it is inferred (not measured) to mean a shared, openable flag. */
+/* MEASURED: 0x100 publishes names; low selectors retain their old policy. */
 #define EVF_ATTR_SHARED 0x100U
 #define EVF_ATTR_MASK (EVF_ATTR_SHARED | 0x33U)
+#define EVF_NAME_MAX 32 /* includes NUL, MEASURED */
 
 struct evf_object;
+struct evf_handle;
 TAILQ_HEAD(evf_objects, evf_object);
+TAILQ_HEAD(evf_handles, evf_handle);
 struct evf_domain {
 	struct mtx lock;
 	struct cv changed;
 	u_int refs, count;
 	uint32_t next_id;
 	struct evf_objects objects, garbage;
+	struct evf_handles handles, dead_handles;
 };
 struct sce_evf_owner {
 	struct evf_domain *domain;
@@ -50,19 +52,35 @@ struct sce_evf_owner {
 struct evf_waiter {
 	TAILQ_ENTRY(evf_waiter) link;
 	uint64_t bits, result;
-	uint32_t mode;
+	uint32_t mode, handle_id;
 	int priority, error;
 	bool done;
 };
 struct evf_object {
 	TAILQ_ENTRY(evf_object) link;
-	struct sce_evf_owner *owner;
-	u_int refs, nwaiters;
-	uint32_t id, attr;
+	struct evf_domain *domain;
+	u_int refs, nwaiters, handles;
+	uint32_t attr;
 	uint64_t bits;
-	bool live;
-	char name[256];
+	bool live, boot;
+	char name[EVF_NAME_MAX];
 	TAILQ_HEAD(, evf_waiter) waiters;
+};
+struct evf_handle {
+	TAILQ_ENTRY(evf_handle) link;
+	struct sce_evf_owner *owner;
+	struct evf_object *object;
+	uint32_t id;
+	bool creator;
+};
+/* READ: exists before Sony services. ASSUMED: domain-owned, undeletable,
+ * FIFO/multiple. No readiness bits are invented; ShellCore sets them. */
+static const struct {
+	const char *name;
+	uint32_t attr;
+	uint64_t bits;
+} evf_boot[] = {
+	{ "SceBootStatusFlags", 0x120, 0 }
 };
 static int evf_slot;
 
@@ -70,8 +88,20 @@ static void
 evf_domain_drop(void *arg)
 {
 	struct evf_domain *d = arg;
+	struct evf_object *v;
 	if (!refcount_release(&d->refs))
 		return;
+	/* Only domain-owned boot registry references can remain. No owner or
+	 * syscall pins d now, so final destruction needs no mutex. */
+	while ((v = TAILQ_FIRST(&d->objects)) != NULL) {
+		KASSERT(v->boot && v->refs == 1 && v->handles == 0 &&
+		    v->nwaiters == 0, ("EVF boot object leak"));
+		TAILQ_REMOVE(&d->objects, v, link);
+		free(v, M_EVF);
+		d->count--;
+	}
+	KASSERT(TAILQ_EMPTY(&d->handles) && TAILQ_EMPTY(&d->dead_handles),
+	    ("EVF handle leak"));
 	KASSERT(d->count == 0 && TAILQ_EMPTY(&d->objects) &&
 	    TAILQ_EMPTY(&d->garbage), ("EVF domain leak"));
 	cv_destroy(&d->changed);
@@ -92,6 +122,8 @@ evf_domain(struct thread *td)
 {
 	struct prison *pr = evf_root(td->td_ucred->cr_prison);
 	struct evf_domain *d, *fresh;
+	struct evf_object *v;
+	u_int i;
 	void **rsv;
 
 	fresh = malloc(sizeof(*fresh), M_EVF, M_WAITOK | M_ZERO);
@@ -101,6 +133,20 @@ evf_domain(struct thread *td)
 	fresh->next_id = 1;
 	TAILQ_INIT(&fresh->objects);
 	TAILQ_INIT(&fresh->garbage);
+	TAILQ_INIT(&fresh->handles);
+	TAILQ_INIT(&fresh->dead_handles);
+	for (i = 0; i < nitems(evf_boot); i++) {
+		v = malloc(sizeof(*v), M_EVF, M_WAITOK | M_ZERO);
+		v->domain = fresh;
+		v->refs = 1; /* boot registry; no domain ref cycle */
+		v->attr = evf_boot[i].attr;
+		v->bits = evf_boot[i].bits;
+		v->live = v->boot = true;
+		strcpy(v->name, evf_boot[i].name);
+		TAILQ_INIT(&v->waiters);
+		TAILQ_INSERT_TAIL(&fresh->objects, v, link);
+		fresh->count++;
+	}
 	rsv = osd_reserve(evf_slot);
 	mtx_lock(&pr->pr_mtx);
 	d = osd_jail_get(pr, evf_slot);
@@ -161,38 +207,64 @@ static void
 evf_drop(struct evf_object *v)
 {
 	if (--v->refs == 0)
-		TAILQ_INSERT_TAIL(&v->owner->domain->garbage, v, link);
+		TAILQ_INSERT_TAIL(&v->domain->garbage, v, link);
 }
 
+/* The caller pins d. Objects borrow that lifetime through handles and
+ * sleeping syscalls; boot objects borrow the OSD lifetime. No ref cycles. */
 static void
 evf_gc(struct evf_domain *d)
 {
 	struct evf_objects garbage;
+	struct evf_handles handles;
 	struct evf_object *v;
+	struct evf_handle *h;
 	struct sce_evf_owner *o;
 
 	TAILQ_INIT(&garbage);
+	TAILQ_INIT(&handles);
 	mtx_lock(&d->lock);
 	TAILQ_CONCAT(&garbage, &d->garbage, link);
+	TAILQ_CONCAT(&handles, &d->dead_handles, link);
 	mtx_unlock(&d->lock);
-	while ((v = TAILQ_FIRST(&garbage)) != NULL) {
-		TAILQ_REMOVE(&garbage, v, link);
-		o = v->owner;
-		free(v, M_EVF);
+	while ((h = TAILQ_FIRST(&handles)) != NULL) {
+		TAILQ_REMOVE(&handles, h, link);
+		o = h->owner;
+		free(h, M_EVF);
 		mtx_lock(&d->lock);
 		o->count--;
 		d->count--;
 		mtx_unlock(&d->lock);
 		evf_owner_drop(o);
 	}
+	while ((v = TAILQ_FIRST(&garbage)) != NULL) {
+		TAILQ_REMOVE(&garbage, v, link);
+		free(v, M_EVF);
+		mtx_lock(&d->lock);
+		d->count--;
+		mtx_unlock(&d->lock);
+	}
+}
+
+static struct evf_handle *
+evf_find(struct sce_evf_owner *o, uint32_t id)
+{
+	struct evf_handle *h;
+	if (o->dead)
+		return (NULL);
+	TAILQ_FOREACH(h, &o->domain->handles, link)
+		if (h->id == id && h->owner == o)
+			return (h);
+	return (NULL);
 }
 
 static struct evf_object *
-evf_find(struct sce_evf_owner *o, uint32_t id)
+evf_named(struct evf_domain *d, const char *name)
 {
 	struct evf_object *v;
-	TAILQ_FOREACH(v, &o->domain->objects, link)
-		if (v->id == id && v->owner == o && !o->dead)
+	TAILQ_FOREACH(v, &d->objects, link)
+		if ((v->attr & EVF_ATTR_SHARED) != 0 &&
+		    strcmp(v->name, name) == 0)
 			return (v);
 	return (NULL);
 }
@@ -208,31 +280,57 @@ evf_abort(struct evf_object *v, int error)
 			w->error = error;
 		}
 	}
-	cv_broadcast(&v->owner->domain->changed);
+	cv_broadcast(&v->domain->changed);
 }
 
 static void
-evf_remove(struct evf_object *v)
+evf_kill(struct evf_object *v)
 {
+	if (!v->live)
+		return;
 	v->live = false;
-	TAILQ_REMOVE(&v->owner->domain->objects, v, link);
-	evf_abort(v, EIDRM); /* provisional; console delete-waiter test did not run */
+	TAILQ_REMOVE(&v->domain->objects, v, link);
+	evf_abort(v, EIDRM); /* ASSUMED: delete/exit with pending waiters */
+}
+
+static void
+evf_remove_handle(struct evf_handle *h)
+{
+	struct evf_object *v = h->object;
+	struct evf_domain *d = v->domain;
+	struct evf_waiter *w;
+
+	/* ASSUMED: closing a handle aborts only its uncommitted waits. */
+	TAILQ_FOREACH(w, &v->waiters, link)
+		if (!w->done && w->handle_id == h->id) {
+			w->done = true;
+			w->error = EIDRM;
+		}
+	cv_broadcast(&d->changed);
+	TAILQ_REMOVE(&d->handles, h, link);
+	v->handles--;
 	evf_drop(v);
+	TAILQ_INSERT_TAIL(&d->dead_handles, h, link);
 }
 
 void
 sce_evf_detach(struct sce_evf_owner *o)
 {
-	struct evf_object *v, *next;
+	struct evf_handle *h, *next;
 	struct evf_domain *d;
 	if (o == NULL)
 		return;
 	d = o->domain;
 	mtx_lock(&d->lock);
 	o->dead = true;
-	TAILQ_FOREACH_SAFE(v, &d->objects, link, next)
-		if (v->owner == o)
-			evf_remove(v);
+	TAILQ_FOREACH_SAFE(h, &d->handles, link, next)
+		if (h->owner == o) {
+			/* ASSUMED: creator exit/exec unpublishes and invalidates
+			 * openers. They can still close their stale handles. */
+			if (h->creator)
+				evf_kill(h->object);
+			evf_remove_handle(h);
+		}
 	mtx_unlock(&d->lock);
 	evf_gc(d);
 	evf_owner_drop(o);
@@ -276,19 +374,51 @@ evf_uninit(void *arg __unused)
 }
 SYSUNINIT(sce_evf, SI_SUB_EXEC, SI_ORDER_FIRST, evf_uninit, NULL);
 
+/* Credits include pending allocations and garbage until its final free. */
+static int
+evf_reserve(struct sce_evf_owner *o, u_int n)
+{
+	struct evf_domain *d = o->domain;
+	int error;
+	mtx_lock(&d->lock);
+	error = o->dead ? ESRCH : (o->count >= EVF_OWNER_MAX ||
+	    d->count + n > EVF_DOMAIN_MAX || d->next_id > INT_MAX) ?
+	    ENOSPC : 0;
+	if (error == 0) {
+		o->count++;
+		d->count += n;
+	}
+	mtx_unlock(&d->lock);
+	return (error);
+}
+
+/* Transfer the syscall owner reference to the new handle under d->lock. */
+static void
+evf_publish(struct thread *td, struct evf_handle *h, struct sce_evf_owner *o,
+    struct evf_object *v, bool creator)
+{
+	h->owner = o;
+	h->object = v;
+	h->creator = creator;
+	h->id = o->domain->next_id++;
+	v->handles++;
+	v->refs++;
+	TAILQ_INSERT_TAIL(&o->domain->handles, h, link);
+	td->td_retval[0] = h->id;
+}
+
 int
 sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 {
 	struct sce_evf_owner *o;
 	struct evf_domain *d;
 	struct evf_object *v;
-	char name[256];
+	struct evf_handle *h;
+	char name[EVF_NAME_MAX];
 	int error;
 
 	if (td->td_proc->p_sysent != sce_exec_sysvec)
 		return (ENOSYS);
-	/* 0 defaults to FIFO/single. Other policies are provisional. 0x100 is
-	 * stored only: publication by name is not implemented (open is ESRCH). */
 	if ((uap->attr & ~EVF_ATTR_MASK) != 0 || (uap->attr & 3) == 3 ||
 	    (uap->attr & 0x30) == 0x30)
 		return (EINVAL);
@@ -297,41 +427,36 @@ sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 		return (error);
 	o = evf_owner(td);
 	d = o->domain;
-	/* Credit before allocation bounds concurrent creators as well as live IDs. */
-	mtx_lock(&d->lock);
-	error = o->dead ? ESRCH : (o->count >= EVF_OWNER_MAX ||
-	    d->count >= EVF_DOMAIN_MAX || d->next_id > INT_MAX) ? ENOSPC : 0;
-	if (error == 0) {
-		o->count++;
-		d->count++;
-	}
-	mtx_unlock(&d->lock);
+	error = evf_reserve(o, 2);
 	if (error != 0) {
 		evf_owner_drop(o);
 		return (error);
 	}
 	v = malloc(sizeof(*v), M_EVF, M_WAITOK | M_ZERO);
-	v->owner = o;
+	h = malloc(sizeof(*h), M_EVF, M_WAITOK | M_ZERO);
+	v->domain = d;
 	v->attr = uap->attr;
 	v->bits = uap->bits;
 	strcpy(v->name, name);
 	TAILQ_INIT(&v->waiters);
 	mtx_lock(&d->lock);
-	/* Another creator can exhaust the ID space while allocation sleeps. */
-	if (o->dead || d->next_id > INT_MAX) {
-		o->count--;
-		d->count--;
-		error = o->dead ? ESRCH : ENOSPC;
-	} else {
-		v->id = d->next_id++;
-		v->refs = 1; /* registry; transfer syscall owner ref to object */
+	/* Revalidate after sleeping, serialize duplicate-name publication. */
+	error = o->dead ? ESRCH :
+	    (uap->attr & EVF_ATTR_SHARED) != 0 && evf_named(d, name) != NULL ?
+	    EPERM : d->next_id > INT_MAX ? ENOSPC : 0;
+	if (error == 0) {
 		v->live = true;
 		TAILQ_INSERT_TAIL(&d->objects, v, link);
-		td->td_retval[0] = v->id;
+		evf_publish(td, h, o, v, true);
 	}
 	mtx_unlock(&d->lock);
 	if (error != 0) {
+		free(h, M_EVF);
 		free(v, M_EVF);
+		mtx_lock(&d->lock);
+		o->count--;
+		d->count -= 2;
+		mtx_unlock(&d->lock);
 		evf_owner_drop(o);
 	}
 	return (error);
@@ -340,14 +465,44 @@ sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 int
 sys_orbis_evf_open(struct thread *td, struct orbis_evf_open_args *uap)
 {
-	char name[256];
+	struct sce_evf_owner *o;
+	struct evf_domain *d;
+	struct evf_object *v;
+	struct evf_handle *h;
+	char name[EVF_NAME_MAX];
 	int error;
+
 	if (td->td_proc->p_sysent != sce_exec_sysvec)
 		return (ENOSYS);
 	error = copyinstr(uap->name, name, sizeof(name), NULL);
-	/* 0x100 marks the flags Sony opens by name, but the open handle model
-	 * (ownership, close/delete, duplicates) is unmeasured. See m3-evf.md. */
-	return (error != 0 ? error : ESRCH);
+	if (error != 0)
+		return (error);
+	if (name[0] == '\0')
+		return (ESRCH);
+	o = evf_owner(td);
+	d = o->domain;
+	error = evf_reserve(o, 1);
+	if (error != 0) {
+		evf_owner_drop(o);
+		return (error);
+	}
+	h = malloc(sizeof(*h), M_EVF, M_WAITOK | M_ZERO);
+	mtx_lock(&d->lock);
+	v = evf_named(d, name);
+	error = o->dead || v == NULL || !(v->attr & EVF_ATTR_SHARED) ?
+	    ESRCH : d->next_id > INT_MAX ? ENOSPC : 0;
+	if (error == 0)
+		evf_publish(td, h, o, v, false);
+	mtx_unlock(&d->lock);
+	if (error != 0) {
+		free(h, M_EVF);
+		mtx_lock(&d->lock);
+		o->count--;
+		d->count--;
+		mtx_unlock(&d->lock);
+		evf_owner_drop(o);
+	}
+	return (error);
 }
 
 /* Set evaluates and consumes in queue order under the mutex, so scheduling
@@ -374,6 +529,7 @@ evf_operation(struct thread *td, uint32_t id, int op, uint64_t bits,
 	struct sce_evf_owner *o;
 	struct evf_domain *d;
 	struct evf_object *v;
+	struct evf_handle *h;
 	struct evf_waiter *w;
 	int error = 0;
 
@@ -382,12 +538,25 @@ evf_operation(struct thread *td, uint32_t id, int op, uint64_t bits,
 	o = evf_owner(td);
 	d = o->domain;
 	mtx_lock(&d->lock);
-	v = evf_find(o, id);
-	if (v == NULL)
+	h = evf_find(o, id);
+	v = h != NULL ? h->object : NULL;
+	if (h == NULL)
 		error = ESRCH;
-	else if (op == 539 || op == 541)
-		evf_remove(v); /* private object's last handle */
-	else if (op == 545)
+	else if (op == 541) {
+		if (h->creator)
+			error = EPERM;
+		else
+			evf_remove_handle(h); /* also releases a stale opener */
+	} else if (!v->live)
+		error = ESRCH;
+	else if (op == 539) {
+		if (!h->creator || v->boot)
+			error = EPERM;
+		else {
+			evf_kill(v);
+			evf_remove_handle(h);
+		}
+	} else if (op == 545)
 		v->bits &= bits; /* clear takes a KEEP mask */
 	else if (op == 546) {
 		*count = 0;
@@ -448,7 +617,9 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
 	struct sce_evf_owner *o;
 	struct evf_domain *d;
 	struct evf_object *v;
-	struct evf_waiter w = { .bits = bits, .mode = mode }, *next;
+	struct evf_handle *h;
+	struct evf_waiter w = { .bits = bits, .mode = mode,
+	    .handle_id = id }, *next;
 	sbintime_t deadline = 0, left;
 	uint32_t us;
 	int error, copy_error;
@@ -471,11 +642,12 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
 	o = evf_owner(td);
 	d = o->domain;
 	mtx_lock(&d->lock);
-	v = evf_find(o, id);
-	if (v == NULL) {
+	h = evf_find(o, id);
+	if (h == NULL || !h->object->live) {
 		error = ESRCH;
 		goto unlock;
 	}
+	v = h->object;
 	if (v->nwaiters >= EVF_WAITERS_MAX) {
 		error = ENOSPC;
 		goto unlock;
@@ -500,7 +672,7 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
 		error = ETIMEDOUT;
 		goto unlock;
 	}
-	v->refs++; /* sleeper: registry may disappear while CV drops the lock */
+	v->refs++; /* sleeper: handles may disappear while CV drops the lock */
 	v->nwaiters++;
 	next = NULL;
 	if ((v->attr & 3) == 2)
@@ -536,6 +708,10 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
 	v->nwaiters--;
 	evf_drop(v);
 unlock:
+	/* MEASURED: unsatisfied poll/wait returns the current snapshot too.
+	 * Even a last sleeper's drop only queues GC until this lock is released. */
+	if (error == ETIMEDOUT || error == EBUSY)
+		w.result = v->bits;
 	mtx_unlock(&d->lock);
 	/* Timeout is updated on success and every terminal wait outcome, including
 	 * EINTR: libkernel retries with this remaining budget, not a fresh one. */
@@ -546,8 +722,12 @@ unlock:
 		if (copy_error != 0)
 			error = copy_error;
 	}
-	if (error == 0 && result != NULL)
-		error = copyout(&w.result, result, sizeof(w.result));
+	if ((error == 0 || error == ETIMEDOUT || error == EBUSY) &&
+	    result != NULL) {
+		copy_error = copyout(&w.result, result, sizeof(w.result));
+		if (copy_error != 0)
+			error = copy_error;
+	}
 	evf_gc(d);
 	evf_owner_drop(o);
 	if (error == 0)

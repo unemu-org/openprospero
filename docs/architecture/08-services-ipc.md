@@ -99,6 +99,14 @@ Services communicate through their transports, which the kernel handles natively
   Host state-machine tests and the guest runner group `evf` cover the implementation.
   Evidence, ABI register layouts, limits and next console questions:
   [m3-evf.md](../research/m3-evf.md).
+  **Named open (2026-10-24, op-gf6.30, `docs/research/t2-evf-named.md`).**
+  - **Publishing and opening:** attr `0x100` publishes a name. Each open returns a new handle to the same object's bits.
+  - **Close and delete:** an opener's close releases its handle and an opener's delete returns EPERM. A creator's close returns EPERM, for private flags too: the creator must delete.
+  - **Names:** only two shared names collide (EPERM). Private labels can repeat. An empty private name is accepted, and opening an empty name returns ESRCH. Names are limited to 31 bytes.
+  - **Wait and poll results:** EBUSY polls and ETIMEDOUT waits write the current bits. A zero mask gives EINVAL and leaves the result untouched.
+  - **SceBootStatusFlags:** the kernel creates it with attr `0x120` and bits 0 before its first userspace open. ShellCore supplies the readiness bits, and the kernel never invents service readiness.
+
+  All of the above was measured on PS4 11.00. ASSUMED: what happens to surviving openers when the creator exits, and the boot object's lifetime.
 - **Semaphores 549–556 (op-gf6.18, partial).** `sce_sema.c` uses the event-flag domain, ID,
   lock and lifetime model, with per-image handles over shared objects. Create with attr `1`
   (init 2, max 3), named open ESRCH for that private object and delete are measured on PS4 11.00.
