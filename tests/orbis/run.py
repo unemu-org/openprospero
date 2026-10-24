@@ -1571,6 +1571,7 @@ def guest_checks(r, manifest):
                 rc_of(o).get("needed-rc") == 0
                 and all(line_in(o, line) for line in (
                     "needed: provider absent at main, import unresolved",
+                    "needed: module with 89 DT_NEEDED filenames loads and unloads",
                     "needed: absent DATA provider refused and rolled back",
                     "needed: explicit provider load binds existing executable PLT",
                     "needed: unload resets executable PLT to resolver",

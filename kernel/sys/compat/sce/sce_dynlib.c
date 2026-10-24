@@ -146,6 +146,20 @@ sce_dynlib_unresolved_provider(struct thread *td, const char *module,
 
 /* --- process and address-space state ----------------------------------- */
 
+/* One owner for image metadata on preview, rollback, exec and final exit. */
+void
+sce_dynlib_obj_free(struct sce_obj *obj)
+{
+	if (obj == NULL)
+		return;
+	free(obj->plt_rela, M_SCE_DYNLIB);
+	free(obj->plt_cont, M_SCE_DYNLIB);
+	free(obj->plt_compact, M_SCE_DYNLIB);
+	free(obj->lazy_miss_logged, M_SCE_DYNLIB);
+	free(obj->dynlib, M_SCE_DYNLIB);
+	free(obj, M_SCE_DYNLIB);
+}
+
 struct sce_aspace *
 sce_aspace_alloc(void)
 {
@@ -179,11 +193,10 @@ sce_aspace_release(struct sce_aspace *sa)
 		return;
 	sce_dmem_destroy(sa);
 	/* No VM unmapping here: the vmspace has its own lifetime. */
-	free(sa->static_exec, M_SCE_DYNLIB);
+	sce_dynlib_obj_free(sa->static_exec);
 	while ((obj = TAILQ_FIRST(&sa->objs)) != NULL) {
 		TAILQ_REMOVE(&sa->objs, obj, link);
-		free(obj->dynlib, M_SCE_DYNLIB);
-		free(obj, M_SCE_DYNLIB);
+		sce_dynlib_obj_free(obj);
 	}
 	while ((attr = TAILQ_FIRST(&sa->mmap_attrs)) != NULL) {
 		TAILQ_REMOVE(&sa->mmap_attrs, attr, link);
@@ -634,7 +647,7 @@ sce_dynlib_vnode_matches(struct thread *td, struct vnode *vp, const char *name)
  for (i = 0; i < image->ehdr.e_phnum; i++) {
   ph = &image->phdr[i];
   if (ph->p_type == PT_DYNAMIC) {
-   if (dyn != NULL || ph->p_filesz > 64 * 1024) { error = ENOEXEC; goto out; }
+   if (dyn != NULL || ph->p_filesz > SCE_DYNLIB_MAX_DYNAMIC) { error = ENOEXEC; goto out; }
    ndyn = ph->p_filesz / sizeof(*dyn);
    dyn = malloc(ph->p_filesz, M_SCE_DYNLIB, M_WAITOK);
    error = sce_image_read(td, image, ph->p_offset, dyn, ph->p_filesz, UIO_SYSSPACE);
@@ -652,8 +665,7 @@ sce_dynlib_vnode_matches(struct thread *td, struct vnode *vp, const char *name)
   error = strcmp(obj->module.name, name) == 0 ? 0 : ENOENT;
 out:
  free(dyn, M_SCE_DYNLIB);
- free(obj->dynlib, M_SCE_DYNLIB);
- free(obj, M_SCE_DYNLIB);
+ sce_dynlib_obj_free(obj);
  free(image, M_TEMP);
  return (error);
 }
@@ -850,8 +862,8 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	for (i = 0; i < ehdr.e_phnum; i++) {
 		switch (phdr[i].p_type) {
 		case PT_DYNAMIC:
-			if (dyn != NULL || phdr[i].p_filesz > 64 * 1024) {
-				why = "a second PT_DYNAMIC, or one above 64 KiB";
+			if (dyn != NULL || phdr[i].p_filesz > SCE_DYNLIB_MAX_DYNAMIC) {
+				why = "a second PT_DYNAMIC, or one above 16 KiB";
 				error = ENOEXEC;
 				goto out_unmap;
 			}
@@ -1045,8 +1057,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 out_unmap:
 	(void)vm_map_remove(map, obj->map_start, obj->map_end);
 out_free:
-	free(obj->dynlib, M_SCE_DYNLIB);
-	free(obj, M_SCE_DYNLIB);
+	sce_dynlib_obj_free(obj);
 out:
 	if (error == ENOEXEC && why != NULL)
 		sce_dynlib_refused(td, path, why);
@@ -1407,7 +1418,7 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 int
 sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 {
-	size_t i, extra;
+	size_t i, extra, slots;
 	int error;
 
 	if (obj->relocated)
@@ -1415,6 +1426,27 @@ sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 	/* RELA JMP_SLOTs need the same unload/arrival lifecycle as JMPREL.
 	 * Their original word need not describe a native PLT; use owned thunks
 	 * with private ordinals instead of trusting a native push immediate. */
+	/* Count before allocating or touching slot metadata. Reject the combined
+	 * JMPREL + RELA JMP_SLOT budget, including a hostile RELA-only image. */
+	slots = obj->njmprel;
+	if (slots > SCE_DYNLIB_MAX_JMPREL)
+		return (ENOEXEC);
+	for (i = 0; i < obj->nrela; i++) {
+		if (ELF64_R_TYPE(obj->rela[i].r_info) == R_X86_64_JMP_SLOT &&
+		    ++slots > SCE_DYNLIB_MAX_JMPREL)
+			return (ENOEXEC);
+	}
+	if (slots != 0 && obj->nplt_slots == 0) {
+		obj->plt_rela = mallocarray(slots, sizeof(*obj->plt_rela),
+		    M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+		obj->plt_cont = mallocarray(slots, sizeof(*obj->plt_cont),
+		    M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+		obj->plt_compact = mallocarray(slots, sizeof(*obj->plt_compact),
+		    M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+		obj->lazy_miss_logged = mallocarray((slots + 63) / 64,
+		    sizeof(*obj->lazy_miss_logged), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
+		obj->nplt_slots = slots;
+	}
 	obj->nplt_rela = 0;
 	for (i = 0; i < obj->nrela; i++) {
 		if (ELF64_R_TYPE(obj->rela[i].r_info) != R_X86_64_JMP_SLOT)
@@ -1476,7 +1508,7 @@ sce_dynlib_unload_after(struct thread *td, struct sce_proc *sp,
 	if (last == NULL && (obj = sp->aspace->static_exec) != NULL) {
 		sp->aspace->static_exec = NULL;
 		(void)vm_map_remove(map, obj->map_start, obj->map_end);
-		free(obj, M_SCE_DYNLIB);
+		sce_dynlib_obj_free(obj);
 	}
 	while ((obj = TAILQ_LAST(&sp->aspace->objs, sce_obj_list)) != NULL &&
 	    obj != last) {
@@ -1484,8 +1516,7 @@ sce_dynlib_unload_after(struct thread *td, struct sce_proc *sp,
 		if (obj->plt_thunks != 0)
 			(void)vm_map_remove(map, obj->plt_thunks, obj->plt_thunks_end);
 		(void)vm_map_remove(map, obj->map_start, obj->map_end);
-		free(obj->dynlib, M_SCE_DYNLIB);
-		free(obj, M_SCE_DYNLIB);
+		sce_dynlib_obj_free(obj);
 	}
 }
 

@@ -481,6 +481,7 @@ class Results(unittest.TestCase):
              "dynlib lazy-miss testmod testmod " + run_nid("m2_missing_second") + " pid 124 comm unresolved_test\n"),
             ("./needed_test", "needed-rc=0\n"
              "needed: provider absent at main, import unresolved\n"
+             "needed: module with 89 DT_NEEDED filenames loads and unloads\n"
              "needed: absent DATA provider refused and rolled back\n"
              "needed: unload resets executable PLT to resolver\n"
              "needed: explicit provider load binds existing executable PLT\n"

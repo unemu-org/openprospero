@@ -62,6 +62,7 @@ static void host_free(void *p, int kind) {
  if(p) { live[kind]--; free(p); }
 }
 #define malloc(n, kind, flags) host_malloc(n, kind, flags)
+#define mallocarray(n, s, kind, flags) host_malloc((n)*(s), kind, flags)
 #define free(p, kind) host_free(p, kind)
 struct sce_evf_owner { int unused; };
 static int evf_detaches;
@@ -122,7 +123,7 @@ struct sce_proc;
 struct sce_proc *sce_proc_hold(struct proc *);
 void sce_proc_release(struct sce_proc *);
 void sce_proc_free(struct proc *);
-struct sce_obj { TAILQ_ENTRY(sce_obj) link; char *dynlib; };
+struct sce_obj { TAILQ_ENTRY(sce_obj) link; char *dynlib; void *plt_rela, *plt_cont, *plt_compact, *lazy_miss_logged; };
 static int copyinstr(const void *src, void *dst, size_t n, size_t *done) {
  assert(!sce_locked);
  if((uintptr_t)src < 4096) return EFAULT;
@@ -276,7 +277,7 @@ class NamedObjects(unittest.TestCase):
         header = (SCE / "sce_dynlib.h").read_text()
         state = header[header.index("struct sce_mmap_attr {"):header.index("struct sce_proc\t*")]
         dynlib = (SCE / "sce_dynlib.c").read_text()
-        lifecycle = dynlib[dynlib.index("struct sce_aspace *\nsce_aspace_alloc("):
+        lifecycle = dynlib[dynlib.index("void\nsce_dynlib_obj_free("):
                            dynlib.index("struct sce_obj *\nsce_dynlib_find_handle(")]
         handlers = re.sub(r"^#include[^\n]*\n", "",
                           (SCE / "sce_namedobj.c").read_text(), flags=re.M)

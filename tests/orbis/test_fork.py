@@ -19,7 +19,7 @@ SCE = REPO / 'kernel/sys/compat/sce'
 def source():
     header = (SCE / 'sce_dynlib.h').read_text()
     shim = test_namedobj.SHIM.replace('assert(!(flags & M_WAITOK) || !sce_locked);', '')
-    shim = shim.replace('struct sce_obj { TAILQ_ENTRY(sce_obj) link; char *dynlib; };',
+    shim = shim.replace('struct sce_obj { TAILQ_ENTRY(sce_obj) link; char *dynlib; void *plt_rela, *plt_cont, *plt_compact, *lazy_miss_logged; };',
                         'typedef uintptr_t vm_offset_t; typedef size_t vm_size_t;\n'
                         'typedef struct { uint64_t w[3]; } Elf64_Sym;\n'
                         'typedef struct { uint64_t w[3]; } Elf64_Rela;\n' +
@@ -40,7 +40,7 @@ def source():
     # The state slice now includes allocator/helper declarations; keep definitions only.
     state = state[:state.index('/* Allocation transfers')]
     dynlib = (SCE / 'sce_dynlib.c').read_text()
-    lifecycle = dynlib[dynlib.index('struct sce_aspace *\nsce_aspace_alloc('):
+    lifecycle = dynlib[dynlib.index('void\nsce_dynlib_obj_free('):
                        dynlib.index('struct sce_obj *\nsce_dynlib_find_handle(')]
     dmem = (SCE / 'sce_dmem.c').read_text()
     pool = dmem[dmem.index('void\nsce_dmem_init('):dmem.index('/* No fd owns a domain:')]

@@ -549,6 +549,11 @@ def build_dynlib(orbsdk, out, dest, objdir):
     rewrite_needed(alias, alias, {"testmod.prx": "testmod2.prx"})
     rela_jump_variant(alias, os.path.join(dyn_dest, "rela-parent.prx"))
     shutil.copy2(os.path.join(dyn_dest, "testmod.prx"), os.path.join(dyn_dest, "testmod2.prx"))
+    # A real 594 must accept more than the historical 64 DT_NEEDED tags.
+    # These unique absent filenames stay lazy; no Sony fixture is involved.
+    many = os.path.join(dyn_dest, "many-needed.prx")
+    shutil.copy2(os.path.join(dyn_dest, "testmod.prx"), many)
+    prepend_needed(many, [f"op-lazy-{i:03}.prx" for i in range(89)])
     denied = os.path.join(out, "extra", "tmp", "needed-denied")
     os.makedirs(denied, mode=0o755, exist_ok=True)
     rewrite_needed(alias, os.path.join(denied, "parent.prx"),
@@ -573,7 +578,7 @@ def build_dynlib(orbsdk, out, dest, objdir):
             ("testmod.prx", "dynlib_test", "priv_needed_test", "unresolved.prx", "unresolved_test",
              "unresolved-data.prx", "unresolved-r64.prx", "unresolved-weak.prx",
              "unresolved-provider.prx", "lazy-data.prx", "needed_test", "missing-parent.prx",
-             "alias-parent.prx", "rela-parent.prx", "testmod2.prx")}
+             "alias-parent.prx", "rela-parent.prx", "testmod2.prx", "many-needed.prx")}
 
 
 def rela_jump_variant(source, target):

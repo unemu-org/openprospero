@@ -34,24 +34,22 @@
 #define	DT_SCE_HASHSZ		0x6100003d
 #define	DT_SCE_SYMTABSZ		0x6100003f
 
-/* Limits that keep a hostile image from making the kernel allocate much. */
-#define	SCE_DYNLIB_MAX_OBJS	256
-#define	SCE_DYNLIB_MAX_LIBS	64
-#define	SCE_DYNLIB_MAX_DYNDATA	(16 * 1024 * 1024)
-#define	SCE_DYNLIB_NAME_MAX	256
-/* Writable mapped segments (PT_LOAD with PF_W, PT_SCE_RELRO) relocations may target. */
-#define	SCE_DYNLIB_MAX_WSEGS	8
-/* PT_TLS: the largest block and alignment accepted (ASSUMED; 608 reports them in u32). */
-#define	SCE_DYNLIB_MAX_TLS	(1024 * 1024 * 1024)
-#define	SCE_DYNLIB_MAX_TLS_ALIGN 16384
-/*
- * Symbols and relocations per object: the largest of the 413 modules of
- * /system/common/lib 11.00 (READ) times 4, rounded up to a power of 2.
- * 28269 symbols (System.Reactive.Linq.dll), 219265 RELA and 1273 JMPREL
- * entries (libSceNKWebKit).
+/* READ/11.00: all 544 ELF images, including system_ex applications.
+ * Twice each census maximum, rounded up to a power of two. Shared LIBS
+ * covers filenames, module identities and both library tables (max 103).
+ * Object count is a dependency-closure estimate, not a runtime measurement.
+ * See docs/research/t2-dynlib-limits.md for maxima and memory accounting.
  */
+#define	SCE_DYNLIB_MAX_OBJS	256
+#define	SCE_DYNLIB_MAX_LIBS	256
+#define	SCE_DYNLIB_MAX_DYNDATA	(16 * 1024 * 1024)
+#define	SCE_DYNLIB_MAX_DYNAMIC	16384
+#define	SCE_DYNLIB_NAME_MAX	128
+#define	SCE_DYNLIB_MAX_WSEGS	4
+#define	SCE_DYNLIB_MAX_TLS	32768
+#define	SCE_DYNLIB_MAX_TLS_ALIGN 32
 #define	SCE_DYNLIB_MAX_SYMS	(128 * 1024)
-#define	SCE_DYNLIB_MAX_RELA	(1024 * 1024)
+#define	SCE_DYNLIB_MAX_RELA	(512 * 1024)
 #define	SCE_DYNLIB_MAX_JMPREL	8192
 
 /* Historical retail M2 marker (MEASURED): low word is the JMPREL index.
@@ -193,13 +191,14 @@ struct sce_obj {
 	size_t		nrela;
 	const Elf64_Rela *jmprel;
 	size_t		njmprel;
-	/* Private PLT ordinals append RELA JMP_SLOTs after native JMPREL. */
-	uint32_t	plt_rela[SCE_DYNLIB_MAX_JMPREL];
-	size_t		nplt_rela;
+	/* Bounded, allocated to actual slot count; deep-copied at fork.
+	 * Private PLT ordinals append RELA JMP_SLOTs after native JMPREL. */
+	uint32_t	*plt_rela;
+	size_t		nplt_rela, nplt_slots;
 	vm_offset_t	pltgot;
 	bool		plt_ready;
-	vm_offset_t	plt_cont[SCE_DYNLIB_MAX_JMPREL];
-	bool		plt_compact[SCE_DYNLIB_MAX_JMPREL];
+	vm_offset_t	*plt_cont;
+	bool		*plt_compact;
 	vm_offset_t	plt_thunks, plt_thunks_end;
 
 	/* Names. */
@@ -213,7 +212,7 @@ struct sce_obj {
 	bool		needed_skipped[SCE_DYNLIB_MAX_LIBS];
 	bool		provider_logged[SCE_DYNLIB_MAX_LIBS];
 	/* Once per import, shared with the aspace and copied at copying fork. */
-	uint64_t	lazy_miss_logged[SCE_DYNLIB_MAX_JMPREL / 64];
+	uint64_t	*lazy_miss_logged;
 	struct sce_libref exports[SCE_DYNLIB_MAX_LIBS];
 	int		nexports;
 	struct sce_libref imports[SCE_DYNLIB_MAX_LIBS];
@@ -346,6 +345,7 @@ struct sce_proc	*sce_proc_exec(struct proc *p);
 /* Capture launch identity before exec_new_vmspace frees the old Sony state. */
 void	sce_sandbox_exec_word(struct proc *p, char *word);
 void	sce_proc_free(struct proc *p);
+void	sce_dynlib_obj_free(struct sce_obj *);
 /* With the proc lock held: process state with a reference, or NULL (also
  * for every process that does not run the Sony sysvec). */
 struct sce_proc	*sce_proc_hold(struct proc *p);

@@ -25,6 +25,9 @@ const char *parse(char *strings, size_t size, const Elf64_Dyn *dyn, size_t count
 }
 int file_count(void) { return obj.nneeded_files; }
 int module_count(void) { return obj.nneeded; }
+int export_count(void) { return obj.nexports; }
+int import_count(void) { return obj.nimports; }
+int table_limit(void) { return SCE_DYNLIB_MAX_LIBS; }
 const char *file_name(int i) { return obj.needed_files[i]; }
 const char *module_name(int i) { return obj.needed[i].name; }
 int module_id(int i) { return obj.needed[i].id; }
@@ -59,7 +62,7 @@ class NeededTables(unittest.TestCase):
         for name in ("file_name", "module_name"):
             getattr(cls.lib, name).restype = C.c_char_p
 
-    def parse(self, files, modules, reverse=False):
+    def parse(self, files, modules, reverse=False, exports=(), imports=()):
         strings = bytearray(b"root\0")
         def string(s):
             off = len(strings)
@@ -68,6 +71,8 @@ class NeededTables(unittest.TestCase):
         tags = [(1, string(f)) for f in files]
         refs = [(0x6100000f, (i << 48) | (0x201 << 32) | string(n)) for i, n in modules]
         tags = refs + tags if reverse else tags + refs
+        tags += [(0x61000013, (i << 48) | string(n)) for i, n in enumerate(exports)]
+        tags += [(0x61000015, (i << 48) | string(n)) for i, n in enumerate(imports)]
         self.strings = C.create_string_buffer(bytes(strings))
         tags += [(0x6100000d, 0), (0x61000035, 0), (0x61000037, len(strings)), (0, 0)]
         self.tags = (C.c_uint64 * (2 * len(tags)))(*(v for tag in tags for v in tag))
@@ -97,9 +102,25 @@ class NeededTables(unittest.TestCase):
                                            len(self.tags) // 2))
 
     def test_limits_fail_instead_of_dropping_names(self):
-        self.assertIsNone(self.parse(["dep.prx"] * 64, [(i, "module") for i in range(64)]))
-        self.assertIsNotNone(self.parse(["dep.prx"] * 65, []))
-        self.assertIsNotNone(self.parse([], [(i, "module") for i in range(65)]))
+        limit = self.lib.table_limit()
+        self.assertIsNone(self.parse(["dep.prx"] * limit, [(i, "module") for i in range(limit)]))
+        self.assertIsNotNone(self.parse(["dep.prx"] * (limit + 1), []))
+        self.assertIsNotNone(self.parse([], [(i, "module") for i in range(limit + 1)]))
+
+    def test_census_sized_independent_tables_and_import_export_bounds(self):
+        # Numeric census dimensions, all names/content from our own fixture.
+        self.assertIsNone(self.parse([f"own-{i}.prx" for i in range(89)],
+                                     [(i, f"own-module-{i}") for i in range(88)],
+                                     exports=["own-export"] * 33, imports=["own-import"] * 103))
+        self.assertEqual(self.lib.file_count(), 89)
+        self.assertEqual(self.lib.module_count(), 88)
+        self.assertEqual(self.lib.export_count(), 33)
+        self.assertEqual(self.lib.import_count(), 103)
+        limit = self.lib.table_limit()
+        for table in ("exports", "imports"):
+            with self.subTest(table=table):
+                self.assertIsNone(self.parse([], [], **{table: ["own"] * limit}))
+                self.assertIsNotNone(self.parse([], [], **{table: ["own"] * (limit + 1)}))
 
 
 @unittest.skipUnless(os.environ.get("M2_FIXTURE_DIR"), "set M2_FIXTURE_DIR after build_dynlib")
@@ -121,6 +142,8 @@ class OwnNeededFixtures(unittest.TestCase):
         self.assertEqual(provider.name, "testmod")
         self.assertIn("missing-parent.prx", names(executable, 1))
         self.assertFalse((root / "op-absent.prx").exists())
+        many = Image(root / "many-needed.prx")
+        self.assertEqual(names(many, 1), [f"op-lazy-{i:03}.prx" for i in range(89)])
         tags = dict(missing.tags)
         for o in range(tags[0x61000029], tags[0x61000029] + tags[0x6100002d], 24):
             _, info, _ = struct.unpack_from("<QQq", missing.dynlib, o)

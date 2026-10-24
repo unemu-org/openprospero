@@ -24,6 +24,12 @@ int main(void)
  __asm__("lea unresolved_value@PLT(%%rip), %0" : "=r"(plt));
  if (initial != (u64)(plt+6) || !list(handles,&before)) return (1);
  out("needed: provider absent at main, import unresolved\n");
+ r=sc6(594,(i64)"/root/orbis/dynlib/many-needed.prx",0,(i64)&h,0,0,0,&f);
+ if(f || r || h<0 || !list(handles,&count) || count!=before+1) return (25);
+ r=sc6(595,h,0,0,0,0,0,&f);
+ if(f || r || !list(handles,&count) || count!=before) return (26);
+ h=-1;
+ out("needed: module with 89 DT_NEEDED filenames loads and unloads\n");
  r=sc6(594,(i64)"/root/orbis/dynlib/lazy-data.prx",0,(i64)&h,0,0,0,&f);
  if (!f || r!=2 || h!=-1 || !list(handles,&count) || count!=before) return (2);
  out("needed: absent DATA provider refused and rolled back\n");

@@ -225,3 +225,4 @@ the remaining PHDR-only checks still to be moved: `op-s98.18`. Setting `p_sysent
   - No FreeBSD change is involved. The exact retail exception record and the complete exec selector remain unestablished.
 
   Research: `docs/research/t2-dynlib-startup.md`, `t2-preload-param.md`, `t2-np-alloc.md`.
+- **2026-10-25, loader limits from a firmware census (op-mol.58).** The loader limits in `sce_dynlib.h` are set from a census of all 544 ELF files of the 11.00 firmware, with about 2x headroom: DT_NEEDED filenames, needed modules and libraries, symbols, relocations, TLS and objects. ShellUI holds the maxima, with 89 DT_NEEDED filenames and 103 imported libraries. PLT tables are bounded dynamic allocations instead of fixed arrays. The worst-case object and PLT payload is about 30 MiB per address space. With this, S24 r61 loads and runs ShellUI. Census table: `docs/research/t2-dynlib-limits.md`.

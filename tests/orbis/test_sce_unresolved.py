@@ -27,6 +27,11 @@ SHIM = r"""
 #include <stdio.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <stdlib.h>
+#define M_SCE_DYNLIB 0
+#define M_WAITOK 0
+#define M_ZERO 0
+#define mallocarray(n,s,t,f) calloc(n,s)
 #define MAXPATHLEN 1024
 #define VM_MAXUSER_ADDRESS UINT64_C(0x0000800000000000)
 #define STB_LOCAL 0
@@ -74,7 +79,7 @@ static const char sce_nid_alphabet[] =
 """
 
 API = r"""
-#define CHECK(c) do { if (!(c)) return __LINE__; } while (0)
+#define CHECK(c) do { if (!(c)) { result=__LINE__; goto out; } } while (0)
 int run_case(int which) {
  struct sce_obj obj={0}, provider={0};
  struct sce_aspace aspace={0}; struct sce_proc sp={.aspace=&aspace};
@@ -86,7 +91,7 @@ int run_case(int which) {
  Elf64_Sym exp={.st_name=17,.st_info=0x12,.st_shndx=1,.st_value=0x1234};
  Elf64_Rela jumps[3]={{0,(UINT64_C(3)<<32)|7,0},
   {8,(UINT64_C(2)<<32)|7,0},{16,(UINT64_C(1)<<32)|7,0}};
- Elf64_Rela rela={24,8,0x4321}; uint64_t slots[4]={0}; int error;
+ Elf64_Rela rela={24,8,0x4321}; uint64_t slots[4]={0}; int error, result=0;
  writes=0; provider_logs=0; event[0]=0;
  obj.base=(uintptr_t)slots; obj.nwsegs=1;
  obj.wsegs[0].start=obj.base; obj.wsegs[0].end=obj.base+sizeof(slots);
@@ -177,7 +182,9 @@ int run_case(int which) {
    CHECK(slots[0]==UINT64_C(0x20000));
   }
  }
- return 0;
+out:
+ free(obj.plt_rela); free(obj.plt_cont); free(obj.plt_compact); free(obj.lazy_miss_logged);
+ return result;
 }
 """
 

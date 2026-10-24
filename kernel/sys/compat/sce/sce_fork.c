@@ -102,6 +102,19 @@ sce_aspace_copy(struct sce_aspace *old)
 			n->dynlib = malloc(o->dynlib_size, M_SCE_DYNLIB, M_WAITOK);
 			memcpy(n->dynlib, o->dynlib, o->dynlib_size);
 		}
+		/* PLT state is private to a copying fork, including once-only logs. */
+#define COPY_PLT(field, count) do { \
+		if ((count) != 0) { \
+			n->field = mallocarray((count), sizeof(*n->field), \
+			    M_SCE_DYNLIB, M_WAITOK); \
+			memcpy(n->field, o->field, (count) * sizeof(*n->field)); \
+		} \
+} while (0)
+		COPY_PLT(plt_rela, o->nplt_slots);
+		COPY_PLT(plt_cont, o->nplt_slots);
+		COPY_PLT(plt_compact, o->nplt_slots);
+		COPY_PLT(lazy_miss_logged, (o->nplt_slots + 63) / 64);
+#undef COPY_PLT
 		n->strtab = sce_obj_rebase(o, n, o->strtab);
 		n->symtab = sce_obj_rebase(o, n, o->symtab);
 		n->rela = sce_obj_rebase(o, n, o->rela);

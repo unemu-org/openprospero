@@ -51,7 +51,7 @@ struct sce_obj {
  const char *strtab; size_t strsz;
  const Elf64_Sym *symtab; size_t nsyms;
  const Elf64_Rela *rela, *jmprel; size_t nrela, njmprel;
- struct sce_libref module, needed[64], exports[64], imports[64];
+ struct sce_libref module, needed[SCE_DYNLIB_MAX_LIBS], exports[SCE_DYNLIB_MAX_LIBS], imports[SCE_DYNLIB_MAX_LIBS];
  const char *needed_files[SCE_DYNLIB_MAX_LIBS];
  int nneeded_files;
  int nneeded, nexports, nimports; bool relocated, pending;
@@ -613,7 +613,7 @@ class ImageReader(unittest.TestCase):
 
     def test_production_dynamic_read_limits(self):
         for index, limit, step, reason in (
-            (4, 64 * 1024, 16, "a second PT_DYNAMIC, or one above 64 KiB"),
+            (4, 16 * 1024, 16, "a second PT_DYNAMIC, or one above 16 KiB"),
             (9, 16 * 1024 * 1024, 1,
              "a second PT_SCE_DYNLIBDATA, or one above 16 MiB"),
         ):
