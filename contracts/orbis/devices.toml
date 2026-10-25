@@ -273,6 +273,211 @@ open_mode = "O_RDWR"
 isolation = "Orbis sysvec checked at open and operations; 0600 root:wheel; open-file references prevent unload"
 unknown_ioctl = "ENOTTY"
 
+# READ boot queue; replies/state are ASSUMED, docs/research/t2-av-control.md.
+
+[[device.ioctl]]
+name = "enable_crtc"
+command = 0xc0089a01
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x488a80"
+
+[[device.ioctl]]
+name = "blank"
+command = 0xc0089a02
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x488b20"
+
+[[device.ioctl]]
+name = "enable_data_req"
+command = 0xc0089a03
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x4890d0"
+
+[[device.ioctl]]
+name = "set_dbuff"
+command = 0xc0089a04
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x488e20"
+
+[[device.ioctl]]
+name = "master_update_lock"
+command = 0xc0089a05
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x488ec0"
+
+[[device.ioctl]]
+name = "enable_dcfe_clock"
+command = 0xc0089a06
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x489170"
+
+[[device.ioctl]]
+name = "set_timing"
+command = 0xc0189a07
+direction = "inout"
+size = 24
+fact = "read:SceSysAvControl.elf@11.00#0x488d00"
+
+[[device.ioctl]]
+name = "enable_prefetch"
+command = 0xc0089a08
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x488f60"
+
+[[device.ioctl]]
+name = "cancel_vga"
+command = 0x20009a0a
+direction = "void"
+size = 0
+fact = "read:SceSysAvControl.elf@11.00#0x489210"
+
+[[device.ioctl]]
+name = "pll_set_apll"
+command = 0xc0049a0c
+direction = "inout"
+size = 4
+fact = "read:SceSysAvControl.elf@11.00#0x48a950"
+
+[[device.ioctl]]
+name = "pll_set_ppll"
+command = 0xc0109a0d
+direction = "inout"
+size = 16
+fact = "read:SceSysAvControl.elf@11.00#0x48a840"
+
+[[device.ioctl]]
+name = "pll_set_dispclk"
+command = 0xc0109a0e
+direction = "inout"
+size = 16
+fact = "read:SceSysAvControl.elf@11.00#0x48aa20"
+
+[[device.ioctl]]
+name = "dp_on"
+command = 0xc0189a0f
+direction = "inout"
+size = 24
+fact = "read:SceSysAvControl.elf@11.00#0x4895f0"
+
+[[device.ioctl]]
+name = "dp_off"
+command = 0xc0189a10
+direction = "inout"
+size = 24
+fact = "read:SceSysAvControl.elf@11.00#0x4896c0"
+
+[[device.ioctl]]
+name = "dp_set_msa"
+command = 0xc0109a11
+direction = "inout"
+size = 16
+fact = "read:SceSysAvControl.elf@11.00#0x489790"
+
+[[device.ioctl]]
+name = "mpct_setup"
+command = 0x20009a12
+direction = "void"
+size = 0
+fact = "read:SceSysAvControl.elf@11.00#0x48ac80"
+
+[[device.ioctl]]
+name = "fmt_pixel_encoding"
+command = 0xc0089a13
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x48a260"
+
+[[device.ioctl]]
+name = "fmt_spatial_dither"
+command = 0xc0109a16
+direction = "inout"
+size = 16
+fact = "read:SceSysAvControl.elf@11.00#0x489f80"
+
+[[device.ioctl]]
+name = "fmt_clamp"
+command = 0xc0109a19
+direction = "inout"
+size = 16
+fact = "read:SceSysAvControl.elf@11.00#0x48a530"
+
+[[device.ioctl]]
+name = "fmt_enable_trunc"
+command = 0xc0089a1a
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x489dd0"
+
+[[device.ioctl]]
+name = "fmt_disable_trunc"
+command = 0xc0049a1b
+direction = "inout"
+size = 4
+fact = "read:SceSysAvControl.elf@11.00#0x489ec0"
+
+[[device.ioctl]]
+name = "fmt_set_src"
+command = 0xc0089a1c
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x48a440"
+
+[[device.ioctl]]
+name = "blnd_enable_pti"
+command = 0xc0089a1e
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x48aaf0"
+
+[[device.ioctl]]
+name = "update_vmode_params"
+command = 0xc0609a23
+direction = "inout"
+size = 96
+fact = "read:SceSysAvControl.elf@11.00#0x489400"
+
+[[device.ioctl]]
+name = "notify_hdmi_connect_state"
+command = 0xc0049a24
+direction = "inout"
+size = 4
+fact = "read:SceSysAvControl.elf@11.00#0x489270"
+
+[[device.ioctl]]
+name = "update_hdmi_connect_state_by_setmode"
+command = 0x20009a25
+direction = "void"
+size = 0
+fact = "read:SceSysAvControl.elf@11.00#0x489340"
+
+[[device.ioctl]]
+name = "blnd_dmif_clear_uf_int"
+command = 0xc0049a27
+direction = "inout"
+size = 4
+fact = "read:SceSysAvControl.elf@11.00#0x48abc0"
+
+[[device.ioctl]]
+name = "pre_blank"
+command = 0xc0089a28
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x488bc0"
+
+[[device.ioctl]]
+name = "check_ready_flag"
+command = 0xc0089a29
+direction = "inout"
+size = 8
+fact = "read:SceSysAvControl.elf@11.00#0x488c60"
+
 [[device]]
 name = "mbus_av"
 paths = ["/dev/mbus_av"]

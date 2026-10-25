@@ -14,6 +14,7 @@
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
+#define nitems(a) (sizeof(a) / sizeof((a)[0]))
 #define M_SCEAV 0
 #define M_WAITOK 1
 #define M_ZERO 2
@@ -41,7 +42,10 @@ typedef uint64_t vm_ooffset_t;
 typedef size_t vm_size_t;
 typedef void *vm_object_t;
 struct mtx { pthread_mutex_t m; pthread_cond_t cv; int injected; };
+struct sce_proc { u_int av_fail_cmd; };
 struct proc { void *p_sysent; };
+static struct sce_proc test_sp;
+static struct sce_proc *sce_proc_get(struct proc *p) { (void)p; return &test_sp; }
 struct thread { struct proc *td_proc; };
 struct uio { struct thread *uio_td; long uio_resid; unsigned char *buf; };
 struct knote;
@@ -123,6 +127,18 @@ static void atomic_add_acq_int(u_int *p, u_int n) { __atomic_fetch_add(p,n,__ATO
 static void atomic_subtract_rel_int(u_int *p, u_int n) { __atomic_fetch_sub(p,n,__ATOMIC_RELEASE); }
 static int atomic_testandset_int(volatile u_int *p, u_int bit) {
  return (__atomic_fetch_or(p,1u<<bit,__ATOMIC_RELAXED)&(1u<<bit))!=0;
+}
+static u_int atomic_fetchadd_int(u_int *p, u_int n) { return __atomic_fetch_add(p,n,__ATOMIC_RELAXED); }
+static int atomic_cmpset_int(u_int *p, u_int old, u_int value) {
+ return __atomic_compare_exchange_n(p,&old,value,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
+}
+static int copyin(const void *from, void *to, size_t n) {
+ uintptr_t a=(uintptr_t)from;
+ for (int i=0;i<2;i++)
+  if (a>=regions[i] && a-regions[i]<=lengths[i] && n<=lengths[i]-(a-regions[i])) {
+   memcpy(to,from,n);return 0;
+  }
+ return EFAULT;
 }
 static int copyout(const void *from, void *to, size_t n) {
  uintptr_t a=(uintptr_t)to;

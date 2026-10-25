@@ -6,6 +6,7 @@ struct action { void (*handler)(int, void *, void *); int flags; unsigned mask[4
 /* Native frame currently used by orbis_sendsig, as in metadbg.c. */
 struct native_context { unsigned mask[4]; u64 mc[26]; };
 static unsigned char blocked[48], untouched[48];
+#include "av_control_test.h"
 
 static void interrupted(int sig, void *info, void *context)
 {
@@ -17,8 +18,14 @@ static void interrupted(int sig, void *info, void *context)
     sys_exit(failures);
 }
 
-int main(void)
+int main(long *ap)
 {
+    if (ap[0]==4) {
+        int fd=av_fd_number((const char *)ap[3]);
+        check(fd>=0 && av_ready(fd,0),"AV inherited Sony exec keeps control state");
+        close_fd(fd);
+        return failures;
+    }
     const char *paths[]={"/dev/hdmi","/dev/av_control","/dev/mbus_av"};
     for (unsigned node=0;node<3;node++) {
         for (unsigned mode=0;mode<3;mode++) {
@@ -61,12 +68,13 @@ int main(void)
     unsigned arg = 0xa5a5a5a5;
     ok = error(S(54,hdmi,0x40088d0c,&arg),25) && arg == 0xa5a5a5a5;
     ok &= error(S(54,hdmi,0x40108d1a,pair),25);
-    ok &= error(S(54,control,0x20009a12,0),25);
+    ok &= success(S(54,control,0x20009a12,0));
     ok &= error(S(54,bus,0x4004ff01,&arg),25);
-    check(ok, "AV wrong direction DP MPCT and unknown ioctls give ENOTTY");
+    check(ok, "AV HDMI wrong direction unknown ioctls refused and MPCT succeeds");
     check(error(S(3,hdmi,a,1),19) && error(S(4,control,a,1),19),
           "AV control nodes have no data stream");
     check(error(C(477,0,0x4000,1,1,hdmi,0),22), "AV refuses device mappings");
+    av_control_checks(control);
     i64 queue = S(362,0,0,0);
     struct kev change = {(u64)bus,-1,1,0,0,0}, event;
     struct fb_time zero = {0,0};
@@ -100,6 +108,8 @@ int main(void)
     check(success(flags) && success(S(92,bus,4,flags|4)) &&
           error(S(3,bus,bytes,48),35) && success(S(92,bus,4,flags)),
           "AV mbus F_SETFL toggles nonblocking without synthesizing data");
+    av_event_checks(control,bus);
+    av_lifetime_checks(control);
     close_fd(queue); close_fd(second); close_fd(control); close_fd(hdmi);
     for (unsigned i = 0; i < sizeof(blocked); i++) blocked[i] = untouched[i] = 0xa5;
     struct action sa = {interrupted,0x40,{0,0,0,0}};

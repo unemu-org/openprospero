@@ -303,6 +303,7 @@ struct sce_aspace {
 
 /* Per-process identity and kernel-object handles, in p_emuldata. */
 struct sce_proc {
+	u_int		av_fail_cmd; /* atomic, self-only debug.sce_av_fail; fresh at exec */
 	struct sx	lock;
 	struct sce_aspace *aspace;	/* immutable; owns one reference */
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */

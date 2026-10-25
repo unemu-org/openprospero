@@ -2,6 +2,26 @@
 #include "sce_test.h"
 int main(long *ap)
 {
+    if (ap[0]==4) {
+        const char *text=(const char *)ap[3];int fd=0,f,ok=1;
+        if (!*text) return 1;
+        for (;*text;text++) {
+            if (*text<'0' || *text>'9' || fd>(0x7fffffff-(*text-'0'))/10) return 1;
+            fd=fd*10+*text-'0';
+        }
+        unsigned result=0xa5a5a5a5;unsigned long ptr=(unsigned long)&result;
+        i64 r=sc6(54,fd,0xc0089a29,(i64)&ptr,0,0,0,&f);ok &= f && r==1 && result==0xa5a5a5a5;
+        char byte;r=sc6(3,fd,(i64)&byte,1,0,0,0,&f);ok &= f && r==1;
+        r=sc6(4,fd,(i64)&byte,1,0,0,0,&f);ok &= f && r==1;
+        r=sc6(477,0,4096,1,1,fd,0,&f);ok &= f && r==1;
+        i64 q=sc6(362,0,0,0,0,0,0,&f);
+        struct {unsigned long ident;short filter;unsigned short flags;unsigned fflags;i64 data;unsigned long udata;unsigned long ext[4];}
+            change={(unsigned long)fd,-1,1,0,0,0,{0}};
+        r=sc6(363,q,(i64)&change,1,0,0,0,&f);ok &= f && r==1;
+        sc6(6,q,0,0,0,0,0,&f);sc6(6,fd,0,0,0,0,0,&f);
+        out(ok?"ok   AV native exec refuses inherited control operations\n":"FAIL AV native inherited fd\n");
+        return !ok;
+    }
     const char *paths[] = {"/dev/hdmi","/dev/av_control","/dev/mbus_av","/dev/scanin"};
     int f, ok = 1, expected = ap[0] == 2 ? 2 : 1;
     for (unsigned i = 0; i < 4; i++) {

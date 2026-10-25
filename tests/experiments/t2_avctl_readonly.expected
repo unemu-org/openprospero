@@ -1,0 +1,17 @@
+# run 1 (2026-10-25): monitor powered off
+sce.avctl stat /dev/av_control rc 0 cf 0 errno 0 mode 0x2180 uid 0 gid 0 valid 1
+sce.avctl open /dev/av_control O_RDONLY rc 7 cf 0 errno 0
+sce.avctl ioctl CHECK_READY_FLAG 0xc0089a29 rc 0 cf 0 errno 0 word 00000000 guards a5a5a5a5 5a5a5a5a outer <own-stack>
+sce.avctl close av_control rc 0 cf 0 errno 0
+# run 2 (2026-10-25): monitor powered on, same results
+sce.avctl stat /dev/av_control rc 0 cf 0 errno 0 mode 0x2180 uid 0 gid 0 valid 1
+sce.avctl open /dev/av_control O_RDONLY rc 7 cf 0 errno 0
+sce.avctl ioctl CHECK_READY_FLAG 0xc0089a29 rc 0 cf 0 errno 0 word 00000000 guards a5a5a5a5 5a5a5a5a outer <own-stack>
+sce.avctl close av_control rc 0 cf 0 errno 0
+# run 3 (2026-10-25): HDMI cable unplugged, same results
+sce.avctl stat /dev/av_control rc 0 cf 0 errno 0 mode 0x2180 uid 0 gid 0 valid 1
+sce.avctl open /dev/av_control O_RDONLY rc 7 cf 0 errno 0
+sce.avctl ioctl CHECK_READY_FLAG 0xc0089a29 rc 0 cf 0 errno 0 word 00000000 guards a5a5a5a5 5a5a5a5a outer <own-stack>
+sce.avctl close av_control rc 0 cf 0 errno 0
+# run 3 console log at unplug: '[avs] hdmi event: disconnected(0)', '[av control] : hdmi event disconnected(0)',
+# mbus SCE_MBUS_EVENT_DEVICE_REMOVED deviceId 0x9000000000900 SubType 10, then SCE_MBUS_EVENT_VIDEO_OUT_EVENT eventType 0x0
