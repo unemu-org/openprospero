@@ -1098,7 +1098,7 @@ def main():
 
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
                  "parallel_orbis", "process_suspend", "privileged", "clocks", "boundaries", "start_syscalls", "thr_prio",
-                 "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "sandbox_path",
+                 "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "dmem_gpu", "sandbox_path",
                  "fs_sandbox_type", "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "ipmi_step46", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
                  "freebsd_cleanup_guest", "evf", "sema", "net_init", "regmgr", "start_stubs", "dipsw", "metadbg", "av_devices", "npdrm", "icc", "devact", "hid", "devctl", "nmount", "app_sandbox", "mempool", "fpu", "cpusets", "vnet"):

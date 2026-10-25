@@ -90,6 +90,8 @@ static int copyinstr(const char *src, char *dst, size_t cap, size_t *done) {
 """
 AFTER_ATTR = r"""
 struct thread;
+struct file { int f_type; struct vnode *f_vnode; };
+int sce_dmem_mmap_check(struct file *, int, int, int);
 #define SCE_MTYPE_NONE (-1)
 #define SCE_DMEM_TYPES 11
 struct sce_bpool { uint64_t total, committed; };
@@ -117,7 +119,9 @@ struct orbis_munmap_args { void *addr; size_t len; };
 struct orbis_mprotect_args { void *addr; size_t len; int prot; };
 struct orbis_mname_args { void *addr; size_t len; const char *name; };
 struct orbis_mtypeprotect_args { void *addr; size_t len; int type, prot; };
-struct mmap_req { uintptr_t mr_hint; size_t mr_len; int mr_prot, mr_flags, mr_fd; off_t mr_pos; };
+struct mmap_req { uintptr_t mr_hint; size_t mr_len; int mr_prot, mr_flags, mr_fd; off_t mr_pos;
+ int (*mr_check_fp_fn)(struct file *, int, int, int);
+};
 static struct sce_aspace aspace;
 static int gate_error;
 static int sce_aspace_xlock(struct sce_aspace *sa) { if(gate_error) return gate_error; sx_xlock(&sa->lock); return 0; }
@@ -191,6 +195,11 @@ static void sce_unsupported(struct thread *t, const char *name, const char *fmt,
 static int kern_mmap(struct thread *t, const struct mmap_req *mr) {
  if(!state.aspace->lock.locked) abort();
  calls++; seen=*mr;
+ if(mr->mr_check_fp_fn) {
+  struct file fp={0};
+  int error=mr->mr_check_fp_fn(&fp,mr->mr_prot,7,mr->mr_flags);
+  if(error) return error;
+ }
  /* Early errors preserve the map. vm_map_fixed otherwise deletes first,
   * unless EXCL was requested, then vm_map_insert can fail (e.g. swap_reserve).
   * Failure must not use td_retval as the affected address. */
@@ -324,7 +333,10 @@ class MmapAdapter(unittest.TestCase):
         header = (REPO / "kernel/sys/compat/sce/sce_dynlib.h").read_text()
         attr = header[header.index("struct sce_mmap_attr {"):header.index("/*\n * Sony state lifetime")]
         cfile, lib = Path(cls.tmp.name) / "vm.c", Path(cls.tmp.name) / "vm.so"
-        cfile.write_text(SHIM + attr + AFTER_ATTR + src + API)
+        check_stub = '''int sce_dmem_mmap_check(struct file *fp, int p, int m, int f) {
+ (void)fp; (void)p; (void)m; (void)f; return EINVAL;
+}\n'''
+        cfile.write_text(SHIM + attr + AFTER_ATTR + src + API + check_stub)
         cc = os.environ.get("CC") or shutil.which("clang")
         if not cc:
             raise RuntimeError("host clang required")

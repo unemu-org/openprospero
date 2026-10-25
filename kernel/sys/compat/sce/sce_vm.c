@@ -59,6 +59,9 @@ MALLOC_DECLARE(M_SCE_DYNLIB);
 #define	SCE_MAP_NO_OVERWRITE	0x80
 #define	SCE_MAP_RESERVE		0x100
 #define	SCE_MAP_SYSTEM		0x2000
+/* ASSUMED private dmem mode; retail meaning unknown. The libkernel_sys
+ * qtHOLtFWq7Y wrapper always injects it. See t2-dmem-gpu-map.md. */
+#define	SCE_MAP_DMEM_PRIVATE	0x800000
 
 static const struct {
 	uint32_t sony;
@@ -303,7 +306,12 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	int flags, prot, align, error;
 
 	prot = uap->prot & ~SCE_PROT_GPU;
-	error = sce_mmap_translate(uap->flags, &flags);
+	error = sce_mmap_translate(uap->flags & ~SCE_MAP_DMEM_PRIVATE, &flags);
+	/* The file check below runs on kern_mmap's held file, before fo_mmap
+	 * can replace a FIXED range. Anonymous/guard/stack paths skip it. */
+	if (error == 0 && (uap->flags & SCE_MAP_DMEM_PRIVATE) != 0 &&
+	    (uap->fd < 0 || (flags & (MAP_ANON | MAP_GUARD | MAP_STACK)) != 0))
+		error = EINVAL;
 	if ((prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 || error != 0) {
 		sce_unsupported(td, "mmap", "prot %#x flags %#x",
 		    uap->prot, uap->flags);
@@ -384,6 +392,8 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 		.mr_flags = flags,
 		.mr_fd = uap->fd,
 		.mr_pos = pos,
+		.mr_check_fp_fn = (uap->flags & SCE_MAP_DMEM_PRIVATE) != 0 ?
+		    sce_dmem_mmap_check : NULL,
 	};
 	sp = sce_proc_get(td->td_proc);
 	attr = NULL;

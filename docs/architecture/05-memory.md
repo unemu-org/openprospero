@@ -144,3 +144,9 @@ accounting laid over its objects, not a second memory subsystem.
 - orbsdk `abi/orbis_abi.h`, `runtime/liborbis/src/orbis_jit.c`, `.backlog/docs` doc-8, doc-25.
 - mesa-ps4 `src/amd/common/ac_orbis_drm.c` (arena, protection 0x33, WB_ONION).
 - ps4-abi `measured/libkernel.json`; unemups4 `crates/libs/src/libkernel/mman.rs`.
+
+**Amendment 2026-10-25 (op-mol.66, `docs/research/t2-dmem-gpu-map.md`):** the Orbis `mmap` flag
+`0x800000` is admitted only when the file is a `/dev/dmem*` device. libkernel_sys's private
+direct-memory mapping wrapper (NID `qtHOLtFWq7Y`) always adds it; its retail meaning is unknown
+(ASSUMED: no semantics beyond admission). GnmCompositor maps 16 MiB of direct memory with GPU-only
+protection (0x30) through it; the CPU sees `PROT_NONE`, and the GPU protection is recorded as before.

@@ -38,6 +38,11 @@ typedef uint64_t vm_ooffset_t;
 typedef size_t vm_size_t;
 struct vm_object { int refs, attr, locked; uint64_t size; };
 struct cdev { int unit; };
+struct vnode { int v_type; int unit; };
+#define DTYPE_VNODE 1
+#define VCHR 2
+static struct cdevsw *devvn_refthread(struct vnode *, struct cdev **, int *);
+static void dev_relthread(struct cdev *, int);
 #define dev2unit(d) ((d)->unit)
 struct make_dev_args { int mda_flags, mda_unit, mda_uid, mda_gid, mda_mode; void *mda_devsw; };
 struct thread;
@@ -134,6 +139,21 @@ static void vm_object_page_remove(vm_object_t o, uint64_t lo, uint64_t hi, int o
 
 API = r'''
 static struct cdev devices[3]={{0},{1},{2}};
+static int dev_refs;
+static struct cdevsw *devvn_refthread(struct vnode *vn, struct cdev **out, int *ref) {
+ static struct cdevsw other;
+ if(vn->unit==-2) return NULL; /* revoked device */
+ *ref=1; dev_refs++;
+ *out=&devices[vn->unit>=0 && vn->unit<3 ? vn->unit : 0];
+ return vn->unit>=0 && vn->unit<3 ? &sce_dmem_cdevsw : &other;
+}
+static void dev_relthread(struct cdev *dev, int ref) { (void)dev; assert(ref==1 && dev_refs==1); dev_refs--; }
+int check_file(int type, int vnode_type, int unit, int null_vnode) {
+ struct vnode vn={vnode_type,unit};
+ struct file fp={type,null_vnode ? NULL : &vn};
+ int error=sce_dmem_mmap_check(&fp,0,7,1);
+ assert(dev_refs==0); return error;
+}
 static int kern_ioctl(struct thread *t, int fd, unsigned long cmd, char *data) {
  ioctl_calls++;
  if(fail_ioctl) return fail_ioctl; /* fd/capability rejection before dispatch */
@@ -273,6 +293,9 @@ def program():
   int err=sce_dmem_mmap_single(&dev,&pending_offset,mr->mr_len,&pending_object,mr->mr_prot);
   if(err) return err;
  }''')
+    after=after.replace('struct file fp={0};', '''
+  struct vnode vn={VCHR,mr->mr_fd-10};
+  struct file fp={DTYPE_VNODE,&vn};''')
     after=after.replace('if(result) { t->td_retval[0]',
                         'if(result) { vm_object_deallocate(pending_object); t->td_retval[0]')
     api=vm.API.replace('free(e,0); e=next;',
@@ -324,6 +347,7 @@ class DirectMemory(unittest.TestCase):
         cls.lib.attr_kind.argtypes=[C.c_ulong]
         cls.lib.mapped.argtypes=[C.c_ulong]
         cls.lib.attrs.argtypes=[C.c_ulong]
+        cls.lib.request.restype=C.POINTER(vm.Request)
         cls.lib.pool_carve.argtypes=[C.c_uint64,C.c_uint64]; cls.lib.pool_carve.restype=C.c_long
 
     def setUp(self): self.lib.dreset()
@@ -564,6 +588,61 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.lib.object_attr(0),0)
         self.assertEqual(self.mmap(base=0x990000000,pos=0x8000),0)
         self.assertEqual(self.lib.object_attr(3),1)
+
+    def test_private_gpu_only_mapping_and_allocation_lifetime(self):
+        base,length,flags=0xffc000000,0x1000000,0x15800011
+        error,a=self.alloc(end=0x500000000,length=length,align=0x200000,type=10)
+        self.assertEqual((error,a.start),(0,0))
+        self.assertEqual(self.lib.probe(base,length,0x30,flags,10,a.start,base,0),0)
+        request=self.lib.request().contents
+        self.assertEqual((request.hint,request.length,request.prot,request.flags,request.pos),
+                         (base,length,0,0x15000011,a.start))
+        self.assertEqual((self.lib.attr_kind(base),self.lib.attrs(base)),(1,0x30))
+        self.assertEqual((self.lib.allocation_count(),self.lib.object_refs(10)),(1,2))
+        self.assertEqual(self.lib.unmap_probe(base,length,0),0)
+        self.assertEqual((self.lib.attr_kind(base),self.lib.object_refs(10)),(-1,1))
+        self.assertEqual(self.available()[1].size,0x30000000-length)
+        # Release with a live GPU-only alias must revoke it and its metadata.
+        self.assertEqual(self.lib.probe(base,length,0x30,flags,10,a.start,base,0),0)
+        self.assertEqual(self.release(a.start,length),0)
+        self.assertEqual((self.lib.mapped(base),self.lib.attr_kind(base)),(0,-1))
+        self.assertEqual(self.available()[1].size,0x30000000)
+
+    def test_private_mode_file_admission_and_failed_fixed_replacement(self):
+        base,length=0xffc000000,0x1000000
+        self.assertEqual(self.alloc(length=length,type=10)[0],0)
+        self.assertEqual(self.lib.probe(base,length,0x33,0x11,10,0,base,0),0)
+        for fd,flags in ((-1,0x15801012),(7,0x15800011),(-1,0x15800111),
+                         (-1,0x15800400),(10,0x15801011)):
+            self.assertEqual(self.lib.probe(base,length,0x30,flags,fd,0,base,0),errno.EINVAL)
+            self.assertEqual((self.lib.mapped(base),self.lib.attrs(base),self.lib.object_refs(10)),
+                             (1,0x30,2))
+        # kern_mmap's held file check: regular files, other devices, revoked
+        # devices, non-vnodes and absent vnodes all fail closed without refs.
+        for args in ((1,1,0,0),(1,2,-1,0),(1,2,-2,0),(0,2,0,0),(1,2,0,1)):
+            self.assertEqual(self.lib.check_file(*args),errno.EINVAL)
+        for unit in range(3):
+            self.assertEqual(self.lib.check_file(1,2,unit,0),0)
+        # Valid dmem still has its normal allocation, class and offset checks.
+        for flags,pos in ((0x15800012,0),(0x15800011,1),(0x15800011,length)):
+            self.assertEqual(self.lib.probe(base,length,0x30,flags,10,pos,base,0),errno.EINVAL)
+            self.assertEqual(self.lib.object_refs(10),2)
+        self.assertEqual(self.lib.probe(base,length,0x10,0x15800011,10,0,base,0),0)
+        self.assertEqual((self.lib.attrs(base),self.lib.object_refs(10)),(0x10,2))
+        self.assertEqual(self.lib.probe(base,length,3,0x1012,-1,0,base,0),0)
+        self.assertEqual((self.lib.attr_kind(base),self.lib.object_refs(10)),(-1,1))
+        self.assertEqual(self.release(0,length),0)
+        self.assertEqual(self.lib.mapped(base),1)  # replaced anonymous range survives release
+
+    def test_private_mode_alignment_field_is_forwarded_unsigned(self):
+        self.assertEqual(self.alloc()[0],0)
+        for exponent in (21,64,128,255):
+            flags=(exponent<<24)|0x800001
+            self.assertEqual(self.lib.probe(0,0x4000,0x30,C.c_int(flags).value,10,0,
+                                           0x880000000,errno.EINVAL if exponent>=64 else 0),
+                             errno.EINVAL if exponent>=64 else 0)
+            self.assertEqual(C.c_uint(self.lib.request().contents.flags).value,
+                             (exponent<<24)|1)
 
     def test_alias_refcounts_unmap_and_final_domain_drop(self):
         self.alloc(length=0xc000)

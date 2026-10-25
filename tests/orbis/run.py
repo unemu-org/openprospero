@@ -242,6 +242,11 @@ def dmem_ok(out, image="dmem.c", status="dmem-rc"):
     return bool(expected) and expected <= got
 
 
+def dmem_gpu_fault_ok(out, access):
+    return (rc_of(out).get("gpu-fault-rc") in (138, 139)
+            and line_in(out, f"dmem-gpu: CPU {access} probe armed"))
+
+
 def vnet_ok(out):
     """Require four independent, complete probe transcripts and exit statuses."""
     if rc_of(out).get("vnet-rc") != 0 or "FAIL" in out:
@@ -279,8 +284,21 @@ def freebsd_class_ok(out, image):
 def check_dmem(r):
     # These dmem checks use fresh shell execs; the fork group separately
     # covers Sony-to-native exec and refuses copying a live direct domain.
-    before = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
+    # A focused run may not have allocated this malloc type yet. A valid
+    # vmstat table with no row means zero; missing output still fails.
+    leak_command = "vmstat -m | awk '$1==\"sce_dynlib\" {n=$2} END {if (NR) print \"leak=\" (n+0)}'"
+    before = r.sh(leak_command)
     dmem_results = []
+    o = r.sh(f"{J} ./dmem_gpu; echo gpu-dmem-rc=$?")
+    r.image("tests/orbis/images/dmem_gpu.c", o)
+    dmem_results.append(dmem_ok(o, "dmem_gpu.c", "gpu-dmem-rc"))
+    r.check("private GPU-only direct mapping: exact wrapper inputs and lifecycle",
+            dmem_results[-1], o)
+    for access in ("read", "write"):
+        o = r.sh(f"{J} sh -c 'ulimit -c 0; exec ./dmem_gpu {access}'; echo gpu-fault-rc=$?")
+        ok = dmem_gpu_fault_ok(o, access)
+        dmem_results.append(ok)
+        r.check(f"private GPU-only direct mapping: CPU {access} faults SIGBUS or SIGSEGV", ok, o)
     for attempt in range(4):
         o = r.sh(f"{J} ./dmem; echo dmem-rc=$?")
         r.image("tests/orbis/images/dmem.c", o)
@@ -293,7 +311,7 @@ def check_dmem(r):
         r.image("tests/orbis/images/" + image + ".c", o)
         dmem_results.append(dmem_ok(o, image + ".c", status))
         r.check(f"direct memory {image} after repeated Orbis exit", dmem_results[-1], o)
-    after = r.sh("vmstat -m | awk '$1==\"sce_dynlib\" {print \"leak=\" $2}'")
+    after = r.sh(leak_command)
     inuse = [rc_of(x).get("leak") for x in (before, after)]
     r.check("Orbis direct memory slice 1 and native device isolation",
             all(dmem_results) and inuse[0] is not None and inuse[0] == inuse[1],

@@ -7,6 +7,7 @@
 #include <sys/systm.h>
 #include <sys/conf.h>
 #include <sys/fcntl.h>
+#include <sys/file.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -18,6 +19,7 @@
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
 #include <sys/ucred.h>
+#include <sys/vnode.h>
 #include <vm/vm.h>
 #include <vm/pmap.h>
 #include <vm/vm_object.h>
@@ -691,6 +693,27 @@ static struct cdevsw sce_dmem_cdevsw = {
 	.d_mmap_single = sce_dmem_mmap_single,
 };
 static struct cdev *sce_dmem_devs[SCE_DMEM_UNITS];
+
+/* Validate the actual held file, not a pathname or a second fd lookup.
+ * No meaning beyond admission is assigned to the private Sony flag. */
+int
+sce_dmem_mmap_check(struct file *fp, int prot __unused, int maxprot __unused,
+    int flags __unused)
+{
+	struct cdevsw *dsw;
+	struct cdev *dev;
+	int ref, error;
+
+	if (fp->f_type != DTYPE_VNODE || fp->f_vnode == NULL ||
+	    fp->f_vnode->v_type != VCHR)
+		return (EINVAL);
+	dsw = devvn_refthread(fp->f_vnode, &dev, &ref);
+	if (dsw == NULL)
+		return (EINVAL);
+	error = dsw == &sce_dmem_cdevsw ? 0 : EINVAL;
+	dev_relthread(dev, ref);
+	return (error);
+}
 
 void
 sce_dmem_unload(void)

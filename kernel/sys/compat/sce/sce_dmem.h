@@ -76,6 +76,9 @@ struct sce_bpool {
 struct sce_proc;
 struct sce_aspace;
 struct thread;
+struct file;
+/* kern_mmap file admission for the ASSUMED private dmem mapping mode. */
+int sce_dmem_mmap_check(struct file *fp, int prot, int maxprot, int flags);
 struct sce_dmem_registration;
 /* Register one contiguous direct alias; retains domain, allocation and object.
  * Call without the aspace lock. Unregister cannot fail (also used at exit). */

@@ -618,7 +618,8 @@ class Results(unittest.TestCase):
         self.assertFalse(run.mmap_bits_ok(complete + "FAIL extra\n"))
 
     def test_dmem_requires_every_anchor_and_exit_code_in_each_invocation(self):
-        for name, status in (("dmem.c", "dmem-rc"), ("dmem_native.c", "native-dmem-rc"),
+        for name, status in (("dmem.c", "dmem-rc"), ("dmem_gpu.c", "gpu-dmem-rc"),
+                             ("dmem_native.c", "native-dmem-rc"),
                              ("dmem_driver.c", "isolation-rc")):
             path = Path(run.HERE, "images", name)
             names = set(run.contracts.check_names(str(path), path.read_text()))
@@ -630,6 +631,15 @@ class Results(unittest.TestCase):
                 self.assertFalse(run.dmem_ok(complete.replace(f"{status}=0", f"{status}=124"), name, status))
                 self.assertFalse(run.dmem_ok(complete+"FAIL extra\n", name, status))
 
+    def test_gpu_only_dmem_fault_requires_successful_mapping_marker_and_signal(self):
+        for access in ("read", "write"):
+            marker = f"dmem-gpu: CPU {access} probe armed\n"
+            for status in (138, 139):
+                self.assertTrue(run.dmem_gpu_fault_ok(marker + f"gpu-fault-rc={status}\n", access))
+                self.assertFalse(run.dmem_gpu_fault_ok(f"gpu-fault-rc={status}\n", access))
+            for status in (0, 1, 3, 124):
+                self.assertFalse(run.dmem_gpu_fault_ok(marker + f"gpu-fault-rc={status}\n", access))
+
     def test_dmem_shell_lifetimes_fail_independently_and_require_no_leak(self):
         class Recorder:
             def __init__(self, bad=None):
@@ -640,8 +650,13 @@ class Results(unittest.TestCase):
                 step = len(self.commands)
                 if "vmstat" in cmd:
                     return "leak=13\n" if self.bad == step else "leak=12\n"
-                image, status = (("dmem.c", "dmem-rc") if step <= 5 else
-                                 ("dmem_native.c", "native-dmem-rc") if step == 6 else
+                if "gpu-fault-rc" in cmd:
+                    access = "read" if "read'" in cmd else "write"
+                    marker = "" if self.bad == step else f"dmem-gpu: CPU {access} probe armed\n"
+                    return marker + "gpu-fault-rc=139\n"
+                image, status = (("dmem_gpu.c", "gpu-dmem-rc") if "./dmem_gpu;" in cmd else
+                                 ("dmem.c", "dmem-rc") if "./dmem;" in cmd else
+                                 ("dmem_native.c", "native-dmem-rc") if "./dmem_native;" in cmd else
                                  ("dmem_driver.c", "isolation-rc"))
                 path = Path(run.HERE, "images", image)
                 names = sorted(run.contracts.check_names(str(path), path.read_text()))
@@ -654,13 +669,14 @@ class Results(unittest.TestCase):
 
         good = Recorder()
         run.check_dmem(good)
-        self.assertEqual(good.commands[1:5], [f"{run.J} ./dmem; echo dmem-rc=$?"] * 4)
-        self.assertIn("./dmem_native;", good.commands[5])
-        self.assertFalse(good.commands[5].startswith("jexec"))  # native stays in prison0
-        self.assertTrue(good.commands[6].startswith(run.J))  # drives Sony images: in the jail
-        self.assertIn("./dmem_driver;", good.commands[6])
+        self.assertIn("./dmem_gpu;", good.commands[1])
+        self.assertEqual(good.commands[4:8], [f"{run.J} ./dmem; echo dmem-rc=$?"] * 4)
+        self.assertIn("./dmem_native;", good.commands[8])
+        self.assertFalse(good.commands[8].startswith("jexec"))  # native stays in prison0
+        self.assertTrue(good.commands[9].startswith(run.J))  # drives Sony images: in the jail
+        self.assertIn("./dmem_driver;", good.commands[9])
         self.assertTrue(all(ok for _, ok in good.results))
-        for step in range(2,9):
+        for step in range(2,12):
             with self.subTest(step=step):
                 bad = Recorder(step)
                 run.check_dmem(bad)
