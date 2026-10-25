@@ -12,7 +12,7 @@
  *    convert the 32-byte layout and translate Sony's filters: FreeBSD's own
  *    numbers (-1 to -11) pass unchanged; -15 (high-resolution timer)
  *    becomes EVFILT_TIMER in nanoseconds; the kernel-raised filters
- *    (display, graphics, GPU exception, CPU mode) all go to one filter of
+ *    (display, graphics, UVD, VCE, GPU exception, CPU mode) all go to one filter of
  *    ours. On the way out the Sony filter and ident come back.
  *  - That filter of ours occupies the slot of EVFILT_SENDFILE (-12), the one
  *    slot of FreeBSD 15's static table no code registers. kern_event.c has
@@ -79,7 +79,8 @@ static bool
 sce_kernel_raised(int filter)
 {
 	return (filter == SCE_EVFILT_DISPLAY || filter == SCE_EVFILT_GRAPHICS ||
-	    filter == SCE_EVFILT_GPU_EXCEPTION || filter == SCE_EVFILT_CPUMODE);
+	    filter == SCE_EVFILT_GPU_EXCEPTION || filter == SCE_EVFILT_CPUMODE ||
+	    filter == SCE_EVFILT_UVD || filter == SCE_EVFILT_VCE);
 }
 
 /* --- the filter of ours ------------------------------------------------- */

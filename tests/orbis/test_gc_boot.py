@@ -35,8 +35,10 @@ def program():
                             'return vn->unit>=3 && vn->unit<6 ? &graphics_cdevsw : '
                             'vn->unit>=0 && vn->unit<3 ? &sce_dmem_cdevsw : &other;')
     source += (REPO / 'tests/orbis/host/gc_boot_shim.h').read_text()
+    source += '\n#include <compat/orbis/dev/uvd/codec.h>\n#define M_ORBIS_CODEC 0\n'
     for name in ('orbis/dev/gc/graphics.c', 'orbis/dev/gc/gc.c', 'orbis/dev/gc/gbase.c',
-                 'orbis/dev/dce/dce.c', 'sce/sce_vm_query.c'):
+                 'orbis/dev/dce/dce.c', 'sce/sce_vm_query.c',
+                 'orbis/dev/uvd/codec.c', 'orbis/dev/uvd/uvd.c', 'orbis/dev/vce/vce.c'):
         text = (REPO / 'kernel/sys/compat' / name).read_text()
         text = re.sub(r'^#include .*\n', '', text, flags=re.M)
         text = re.sub(r'^static MALLOC_DEFINE.*\n', '', text, flags=re.M)

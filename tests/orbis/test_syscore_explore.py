@@ -137,3 +137,11 @@ class MiniSyscoreLaunch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetailCpu(unittest.TestCase):
+    def test_retail_cpuid_leaf1(self):
+        family, model, stepping = 22, 19, 1
+        eax = ((family - 0xf) << 20) | ((model >> 4) << 16) | (0xf << 8) | ((model & 0xf) << 4) | stepping
+        self.assertEqual(eax, 0x00710f31)
+        self.assertEqual(s24.RETAIL_CPU, f"EPYC-Rome,family={family},model={model},stepping={stepping}")

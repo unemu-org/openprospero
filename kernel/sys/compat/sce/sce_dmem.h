@@ -61,6 +61,7 @@ struct sce_dmem_allocation {
 	uint32_t type;
 	uint32_t device_prot;       /* direct-range access, separate from CPU VA */
 	u_int holds;               /* registered devices prevent reclaim/reuse */
+	bool boot_scanin;           /* inert codec page, owned until domain exit */
 	bool pooled;                /* given to the blockpool by its expand */
 };
 struct sce_dmem_pool {

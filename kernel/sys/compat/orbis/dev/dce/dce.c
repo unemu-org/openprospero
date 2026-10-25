@@ -8,6 +8,7 @@
 #include <sys/proc.h>
 #include <vm/vm.h>
 #include <compat/orbis/dev/gc/graphics.h>
+#include <compat/orbis/dev/uvd/codec.h>
 
 static int
 dce_out(uint64_t address, const void *value, size_t size)
@@ -29,6 +30,8 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 	unsigned index, slot;
 	int error;
 
+	if (command == ORBIS_DCE_SCANIN)
+		return (orbis_codec_scanin(td, data));
 	if (command == ORBIS_DCE_EVENT_PAGE) {
 		/* READ conditional external provider, required RAM contract.
 		 * ASSUMED page assignment; no events or event-data operations. */

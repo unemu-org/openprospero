@@ -74,6 +74,11 @@ static int sys_ioctl(struct thread *, struct ioctl_args *);
 /* The dispatcher also routes the independent net-init transport. Its real
  * handler is exercised by test_net_init; it must not fall into dmem here. */
 #define SCE_NET_P2P_INIT 0x802450c9U
+#define SCE_LOCAL_PEER_ENABLE 0x80049301UL
+#define SCE_LOCAL_PEER_PID 0x40049303UL
+static int sce_net_local_ioctl(struct thread *td, int fd, unsigned long c, void *data) {
+ (void)td;(void)fd;(void)c;(void)data;return EOPNOTSUPP;
+}
 static int sce_net_ioctl(struct thread *td, int fd, const void *data) {
  (void)td; (void)fd; (void)data; return EOPNOTSUPP;
 }

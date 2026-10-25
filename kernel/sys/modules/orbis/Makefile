@@ -9,20 +9,22 @@
 
 .PATH:	${.CURDIR}/../../compat/orbis/dev/gc ${.CURDIR}/../../compat/orbis/dev/dce
 
+.PATH:	${.CURDIR}/../../compat/orbis/dev/uvd ${.CURDIR}/../../compat/orbis/dev/vce
+
 KMOD=	orbis
 SRCS=	orbis_sysvec.c orbis_misc.c orbis_sysent.c orbis_syscalls.c
 SRCS+=	imgact_sce.c sce_mdbg.c sce_dynlib.c sce_dynlib_sys.c sce_vm.c sce_dbg.c
 SRCS+=	sce_event.c sce_priv.c sce_clock.c sce_image.c sce_sysctl.c
 SRCS+=	sce_namedobj.c sce_dmem.c sce_authinfo.c sce_ipmi.c sce_evf.c sce_sema.c
 SRCS+=	sce_start.c sce_dipsw.c sce_metadbg.c sce_av.c sce_scanin.c sce_blockpool.c
-SRCS+=	sce_net.c sce_fork.c sce_umtx.c sce_cpuset.c sce_thread.c sce_budget.c
+SRCS+=	sce_net.c sce_socket.c sce_fork.c sce_umtx.c sce_cpuset.c sce_thread.c sce_budget.c
 SRCS+=	sce_rdup.c
 SRCS+=	sce_fs.c
 SRCS+=	sce_mount.c
 SRCS+=	sce_sandbox.c
 SRCS+=	sce_process.c
 SRCS+=	sce_npdrm.c sce_icc.c sce_devact.c sce_hid.c
-SRCS+=	graphics.c gc.c gbase.c dce.c sce_vm_query.c
+SRCS+=	graphics.c gc.c gbase.c dce.c sce_vm_query.c codec.c uvd.c vce.c
 SRCS+=	sce_regmgr.c
 SRCS+=	sce_dynlib_bind.c
 SRCS+=	sce_dynlib_plt.c

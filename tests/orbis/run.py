@@ -1303,6 +1303,17 @@ def guest_checks(r, manifest):
                 dmem_ok(o, "hid.c", "hid-rc") and line_in(o, "600:0:0")
                 and all(rc_of(o).get(k) == 0 for k in ("hid-host-rc", "hid-native-rc")), o)
 
+    if r.group("codec_boot"):
+        o = r.sh(f"timeout -k 2 30 {J} ./codec_boot; echo codec-boot-rc=$?;"
+                 " ./codec_boot_native; echo codec-host-rc=$?;"
+                 f" {J} ./codec_boot_native; echo codec-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/uvd /dev/vce", 40)
+        r.image("tests/orbis/images/codec_boot.c", o)
+        r.image("tests/orbis/images/codec_boot_native.c", o)
+        r.check("Orbis codec boot contract and isolation",
+                dmem_ok(o, "codec_boot.c", "codec-boot-rc") and o.count("600:0:0") == 2
+                and all(rc_of(o).get(k) == 0 for k in ("codec-host-rc", "codec-native-rc")), o)
+
     if r.group("gc_boot"):
         o = r.sh(f"timeout -k 2 30 {J} ./gc_boot; echo gc-boot-rc=$?;"
                  " ./gc_boot_native; echo gc-host-rc=$?;"

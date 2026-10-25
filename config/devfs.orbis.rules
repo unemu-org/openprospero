@@ -85,3 +85,6 @@ add path label/da0x8 mode 0600 unhide
 add path da0x8 unhide
 add path label/da0x15 mode 0600 unhide
 add path da0x15 unhide
+# Inert codec boot interfaces, retail modes and Sony/aspace admission.
+add path uvd unhide
+add path vce unhide

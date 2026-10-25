@@ -253,6 +253,10 @@ Strategy: S10 (`op-5ry.14`).
   in T5. The prototype stays on `spike/s26-gc-dce` as reference.
   Implemented in op-mol.68 (`docs/research/t2-gc-dce-boot.md`) at `kernel/sys/compat/orbis/dev/`;
   graphics mappings carry a non-executable maximum protection.
+  The same boot contract covers the codec devices `uvd` and `vce` (op-mol.30,
+  `docs/research/t2-uvd-vce-boot.md`): they open and answer VdecProxy's and VencProxy's start-up
+  requests; decode and encode submissions are rejected. S24 gives QEMU the retail CPUID leaf 1
+  (family 22, model 19, stepping 1), which libSceVencCore's SoC check reads.
 
 ## Elements
 

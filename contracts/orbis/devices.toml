@@ -998,3 +998,102 @@ direction = "inout"
 size = 88
 payload = "op/port u32; offset/size u64; reserved 64 bytes; shared zero RAM"
 fact = "read:libSceVideoOut.sprx@11.00#0xae13..0xae70 conditional external provider"
+
+[[device.ioctl]]
+name = "codec_scanin_memory"
+command = 0xc020820e
+direction = "inout"
+size = 32
+payload = "ASSUMED per-aspace reserved direct bank-0 token u64 +0, 16KiB length u32 +24, remainder zero"
+fact = "read:SceVencProxy.elf@11.00#0x9168; domain-owned RAM outlives DCE close"
+
+# READ 11.00 proxy startup, ASSUMED inert replies: t2-uvd-vce-boot.md.
+[[device]]
+name = "uvd"
+paths = ["/dev/uvd"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis codec boot contract and isolation"
+open_mode = "Sony O_RDWR boot caller; 0600 root:wheel"
+isolation = "Sony sysvec and held opening aspace; cdevpriv/module lifetime; ruleset 100"
+unknown_ioctl = "ENOTTY including submissions; 16 full identities and saturation counter; native devfs metadata unchanged"
+[[device.ioctl]]
+name = "version"
+command = 0x4004830b
+direction = "out"
+size = 4
+payload = "u32 = 0x20000, READ required version"
+fact = "read:SceVdecProxy.elf@11.00#0x10afa"
+[[device.ioctl]]
+name = "heap_hint"
+command = 0x4008830c
+direction = "out"
+size = 8
+payload = "ASSUMED u64 preferred direct-map VA 0x1000000000"
+fact = "read:SceVdecProxy.elf@11.00#0x10b1f"
+[[device.ioctl]]
+name = "start_idle"
+command = 0x20008301
+direction = "void"
+size = 0
+payload = "per-open idempotent idle admission"
+fact = "read:SceVdecProxy.elf@11.00#0x10b41"
+[[device.ioctl]]
+name = "stop_idle"
+command = 0x20008302
+direction = "void"
+size = 0
+payload = "per-open idle stop"
+fact = "read:SceVdecProxy.elf@11.00#0x1101b"
+
+[[device]]
+name = "vce"
+paths = ["/dev/vce"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis codec boot contract and isolation"
+open_mode = "Sony O_RDWR boot caller; 0600 root:wheel"
+isolation = "Sony sysvec and held opening aspace; cdevpriv/module lifetime; ruleset 100"
+unknown_ioctl = "ENOTTY including c0308403; bounded diagnostics; generic devfs behavior unchanged"
+[[device.ioctl]]
+name = "version"
+command = 0xc0048406
+direction = "inout"
+size = 4
+payload = "u32 = 0x700, READ required version"
+fact = "read:SceVencProxy.elf@11.00#0x8535..0x854a"
+[[device.ioctl]]
+name = "configure_idle"
+command = 0x80488401
+direction = "in"
+size = 72
+payload = "RAM VA +0; control +20; offsets +24/+28; firmware length +40; mode +64; no firmware access"
+fact = "read:SceVencProxy.elf@11.00#0x8626"
+[[device.ioctl]]
+name = "event"
+command = 0xc0188402
+direction = "inout"
+size = 24
+payload = "u64 zero +0; u32 zero +8; ASSUMED local i32 handle 0 +16"
+fact = "read:SceVencProxy.elf@11.00#0x8a6d"
+[[device.ioctl]]
+name = "release_event"
+command = 0x80048404
+direction = "in"
+size = 4
+payload = "u32 local handle 0"
+fact = "read:SceVencProxy.elf@11.00#0x8ba1"
+[[device.ioctl]]
+name = "stop_idle"
+command = 0x80048405
+direction = "in"
+size = 4
+payload = "u32 selector 0"
+fact = "read:SceVencProxy.elf@11.00#0x87ad"
+[[device.ioctl]]
+name = "empty_scanin"
+command = 0xc0608407
+direction = "inout"
+size = 96
+payload = "ASSUMED zero empty-region descriptors"
+fact = "read:SceVencProxy.elf@11.00#0x92d7"

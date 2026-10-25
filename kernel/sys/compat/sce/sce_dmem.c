@@ -246,6 +246,9 @@ sys_orbis_ioctl(struct thread *td, struct orbis_ioctl_args *uap)
 	int error;
 
 	/* Match native ioctl's truncation, including sign-extended commands. */
+	if ((uint32_t)uap->com == SCE_LOCAL_PEER_ENABLE ||
+	    (uint32_t)uap->com == SCE_LOCAL_PEER_PID)
+		return (sce_net_local_ioctl(td, uap->fd, (uint32_t)uap->com, uap->data));
 	if ((uint32_t)uap->com == SCE_NET_P2P_INIT)
 		return (sce_net_ioctl(td, uap->fd, uap->data));
 	if ((uint32_t)uap->com != SCE_DMEM_ALLOCATE)
@@ -497,7 +500,7 @@ sce_dmem_release(struct thread *td, struct sce_proc *sp,
 	/* Pool memory goes back only with the pool (ASSUMED, t1-memory.md). */
 	TAILQ_FOREACH(a, &pool->allocations, link) {
 		if (a->start < end && a->end > start) {
-			if (a->holds != 0)
+			if (a->holds != 0 || a->boot_scanin)
 				return (EBUSY);
 			if (a->pooled)
 				return (EINVAL);

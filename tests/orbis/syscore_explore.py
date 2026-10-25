@@ -168,6 +168,7 @@ def image(a):
     print(f"image: {a.out}/image (source {head}{' dirty kernel' if dirty else ''})")
 
 
+RETAIL_CPU = "EPYC-Rome,family=22,model=19,stepping=1"
 SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files")
 
 
@@ -305,6 +306,9 @@ def run(a):
     results = d / "results.log"
     log = open(d / "console.log", "wb")
     env = dict(os.environ, RESULTS=str(results), IMAGE=str(img), PERSIST="0")
+    # CPUID leaf 1 as measured on retail 11.00 (tests/experiments/t2_cpuid.expected: eax 0x00710f31,
+    # family 22, model 19, stepping 1); libSceVencCore's SoC check reads it (op-mol.30).
+    env.setdefault("CPU", RETAIL_CPU)
     c = Console([os.path.join(REPO, "tools", "qemu", "run.sh"),
                  *iso_args(iso), *storage], log, env=env)
     ch = Channel(str(results), c)
