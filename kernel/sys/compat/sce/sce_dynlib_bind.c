@@ -1,6 +1,6 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * Deferred PLT binding. Owner policy N46; retail arrival transition N41.
+ * Deferred function binding. Owner policy N46; retail arrival transition N41.
  * Never rerun completed RELATIVE, DATA or TLS relocations. Only exact
  * unresolved slots are rebound, and all targets are pinned before publishing
  * any pointer into new objects. No failure is possible after publication.
@@ -30,8 +30,41 @@ MALLOC_DECLARE(M_SCE_DYNLIB);
 struct sce_bind_write {
  vm_offset_t at;
  uint64_t before, after;
- vm_page_t page;
+ vm_page_t page[2];
 };
+
+/* Packed absolute pointers can cross a page boundary. All pages have already
+ * been faulted privately and pinned, so these copies cannot fail. Loader
+ * operations are serialized by the aspace lock. Unlike aligned slots, an
+ * unaligned slot has no atomic publication guarantee against user accesses;
+ * callers must synchronize their accesses with load/unload (as with an
+ * initial proc_writemem relocation). Preserve a changed value when observed. */
+static void
+sce_bind_unaligned(struct sce_bind_write *w)
+{
+ vm_offset_t alias;
+ uint64_t current;
+ size_t first = MIN(sizeof(current), PAGE_SIZE - (w->at & PAGE_MASK));
+
+ alias = pmap_quick_enter_page(w->page[0]);
+ memcpy(&current, (void *)(alias + (w->at & PAGE_MASK)), first);
+ pmap_quick_remove_page(alias);
+ if (first < sizeof(current)) {
+  alias = pmap_quick_enter_page(w->page[1]);
+  memcpy((char *)&current + first, (void *)alias, sizeof(current) - first);
+  pmap_quick_remove_page(alias);
+ }
+ if (current != w->before)
+  return;
+ alias = pmap_quick_enter_page(w->page[0]);
+ memcpy((void *)(alias + (w->at & PAGE_MASK)), &w->after, first);
+ pmap_quick_remove_page(alias);
+ if (first < sizeof(current)) {
+  alias = pmap_quick_enter_page(w->page[1]);
+  memcpy((void *)alias, (char *)&w->after + first, sizeof(current) - first);
+  pmap_quick_remove_page(alias);
+ }
+}
 
 /* Indices, rather than pointers, survive the metadata copy at fork. */
 static const Elf64_Rela *
@@ -53,8 +86,6 @@ sce_bind_target(struct sce_obj *obj, uint64_t off)
  if (off > VM_MAXUSER_ADDRESS || obj->base > VM_MAXUSER_ADDRESS - off)
   return (false);
  at = obj->base + off;
- if ((at & 7) != 0)
-  return (false);
  for (i = 0; i < obj->nwsegs; i++)
   if (at >= obj->wsegs[i].start && at <= obj->wsegs[i].end &&
       obj->wsegs[i].end - at >= 8)
@@ -84,7 +115,7 @@ sce_dynlib_bind_pending(struct thread *td, struct sce_proc *sp,
   if (unload != NULL)
    for (i = 0; i < obj->nrela + obj->njmprel; i++) {
     r = i < obj->nrela ? &obj->rela[i] : &obj->jmprel[i - obj->nrela];
-    if (ELF64_R_TYPE(r->r_info) == R_X86_64_JMP_SLOT ||
+    if (sce_dynlib_function_reloc(sp, obj, r) ||
         ELF64_R_SYM(r->r_info) == 0 ||
         ELF64_R_TYPE(r->r_info) == R_X86_64_RELATIVE ||
         ELF64_R_TYPE(r->r_info) == R_X86_64_NONE)
@@ -108,9 +139,12 @@ sce_dynlib_bind_pending(struct thread *td, struct sce_proc *sp,
   for (i = 0; i < obj->njmprel + obj->nplt_rela; i++) {
    r = sce_dynlib_plt_reloc(obj, i);
    if (r == NULL) { error = ENOEXEC; goto out; }
-   if (ELF64_R_TYPE(r->r_info) != R_X86_64_JMP_SLOT)
+   if (ELF64_R_TYPE(r->r_info) != R_X86_64_JMP_SLOT &&
+       !obj->plt_compact[i])
     continue;
-   if (!sce_bind_target(obj, r->r_offset)) {
+   if (!sce_bind_target(obj, r->r_offset) ||
+       (ELF64_R_TYPE(r->r_info) == R_X86_64_JMP_SLOT &&
+       ((obj->base + r->r_offset) & 7) != 0)) {
     error = ENOEXEC;
     goto out;
    }
@@ -132,6 +166,10 @@ sce_dynlib_bind_pending(struct thread *td, struct sce_proc *sp,
     goto out;
    if (unload != NULL && provider != unload)
     continue;
+   /* Absolute addresses retain the ELF addend when bound, but pending
+    * values point directly at the diagnostic thunk (retail value OPEN). */
+   if (ELF64_R_TYPE(r->r_info) == R_X86_64_64)
+    value += r->r_addend;
    if (unload != NULL) {
     if (before != value) continue;
     error = sce_dynlib_plt_setup(td, sp, obj);
@@ -143,27 +181,43 @@ sce_dynlib_bind_pending(struct thread *td, struct sce_proc *sp,
    }
    writes[n].before = before;
    writes[n].after = after;
-   /* Same private-copy/dirty semantics as FreeBSD proc_writemem, but
-    * retain every page and use a single aligned atomic 64-bit store. */
+   /* Retain every private, dirty page before publishing any slot. */
    error = vm_fault(&td->td_proc->p_vmspace->vm_map,
        trunc_page(writes[n].at), VM_PROT_COPY | VM_PROT_READ,
-       VM_FAULT_DIRTY, &writes[n].page);
+       VM_FAULT_DIRTY, &writes[n].page[0]);
    if (error != KERN_SUCCESS) {
     error = error == KERN_RESOURCE_SHORTAGE ? ENOMEM : EFAULT;
     goto out;
    }
    n++;
+   if ((writes[n - 1].at & PAGE_MASK) > PAGE_SIZE - sizeof(uint64_t)) {
+    error = vm_fault(&td->td_proc->p_vmspace->vm_map,
+        trunc_page(writes[n - 1].at) + PAGE_SIZE,
+        VM_PROT_COPY | VM_PROT_READ, VM_FAULT_DIRTY,
+        &writes[n - 1].page[1]);
+    if (error != KERN_SUCCESS) {
+     error = error == KERN_RESOURCE_SHORTAGE ? ENOMEM : EFAULT;
+     goto out;
+    }
+   }
   }
  }
  for (i = 0; i < n; i++) {
-  alias = pmap_quick_enter_page(writes[i].page);
+  if ((writes[i].at & 7) != 0) {
+   sce_bind_unaligned(&writes[i]);
+   continue;
+  }
+  alias = pmap_quick_enter_page(writes[i].page[0]);
   (void)atomic_cmpset_rel_64((volatile uint64_t *)(alias +
       (writes[i].at & PAGE_MASK)), writes[i].before, writes[i].after);
   pmap_quick_remove_page(alias);
  }
 out:
- for (i = 0; i < n; i++)
-  vm_page_unwire(writes[i].page, PQ_ACTIVE);
+ for (i = 0; i < n; i++) {
+  vm_page_unwire(writes[i].page[0], PQ_ACTIVE);
+  if (writes[i].page[1] != 0)
+   vm_page_unwire(writes[i].page[1], PQ_ACTIVE);
+ }
  free(writes, M_SCE_DYNLIB);
  return (error);
 }
@@ -196,7 +250,8 @@ sce_dynlib_lazy_miss(struct thread *td, uint64_t handle, uint64_t index)
  if (r == NULL)
   goto out;
  k = ELF64_R_SYM(r->r_info);
- if (ELF64_R_TYPE(r->r_info) != R_X86_64_JMP_SLOT || k >= obj->nsyms ||
+ if ((ELF64_R_TYPE(r->r_info) != R_X86_64_JMP_SLOT &&
+     !obj->plt_compact[index]) || k >= obj->nsyms ||
      obj->symtab[k].st_name >= obj->strsz)
   goto out;
  encoded = obj->strtab + obj->symtab[k].st_name;

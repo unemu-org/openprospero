@@ -1574,6 +1574,23 @@ def guest_checks(r, manifest):
                 all(len(re.findall(r"^dynlib lazy-miss testmod testmod " + re.escape(nid(name)) +
                     r" pid [0-9]+ comm unresolved_test$", o, re.M)) == 1
                     for name in ("m2_missing_first", "m2_missing_second")), o)
+        o = r.sh(f"cd /root/orbis; {J} ./exec_errno_native unresolved /root/orbis/dynlib/absfunc_test;"
+                 " echo absfunc-rc=$?", kernel=True)
+        r.check("S25 absolute FUNC: pending at main, arrival/reload binding, unload reset and eager OBJECT",
+                rc_of(o).get("absfunc-rc") == 0 and
+                all(line_in(o, line) for line in (
+                    "absfunc: main reached, provider absent, R64/GLOB_DAT/addend slots pending",
+                    "absfunc: explicit provider arrival binds executable and already-loaded module",
+                    "absfunc: copying fork inherits pending slots; child arrival/reset leaves parent pending",
+                    "absfunc: packed unaligned R64 binds with provider present and on arrival",
+                    "absfunc: unload resets all function address slots to diagnostic thunks",
+                    "absfunc: reload rebinds R64 with addend and GLOB_DAT without addend",
+                    "absfunc: STT_OBJECT eagerly discovers provider and prevents live-data unload")), o)
+        r.check("S25 absolute FUNC: early R64 and GLOB_DAT calls log lazy-miss and die SIGBUS",
+                len(re.findall(r"^dynlib lazy-miss abs-provider abs-provider " +
+                    re.escape(nid("absfunc_target")) + r" pid [0-9]+ comm absfunc_test$", o, re.M)) == 2 and
+                result_of(o).get("unresolved-result") ==
+                "observe exit 0, two SIGBUS, native parent alive, no sce_dynlib leak", o)
         # unresolved_test can use nine diagnostic slots; lazy-data consumes
         # another before the sibling probe. Do not inherit that spent budget.
         o = r.sh("sleep 1; chmod 000 /tmp/needed-denied/op-unreadable.prx /tmp/data-auto/unreadable.prx && "

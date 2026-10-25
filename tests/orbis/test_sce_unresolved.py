@@ -39,6 +39,11 @@ SHIM = r"""
 #define STB_WEAK 2
 #define SHN_UNDEF 0
 #define ELF64_ST_BIND(i) ((i) >> 4)
+#define ELF64_ST_TYPE(i) ((i) & 15)
+#define STT_NOTYPE 0
+#define STT_OBJECT 1
+#define STT_FUNC 2
+#define STT_TLS 6
 #define ELF64_R_TYPE(i) ((uint32_t)(i))
 #define ELF64_R_SYM(i) ((i) >> 32)
 #define R_X86_64_NONE 0
@@ -117,6 +122,10 @@ int run_sibling_case(int which) {
  if(which==2) { CHECK(found==NULL && skipped==-1); goto out; }
  if(which!=4) {
   CHECK(found==NULL && skipped==0);
+  CHECK(sce_dynlib_data_need(&sp,&obj,&need)==ENOENT); /* FUNC never discovers */
+  sym[1].st_info=0x10;
+  CHECK(sce_dynlib_data_need(&sp,&obj,&need)==0); /* NOTYPE without provider stays eager */
+  sym[1].st_info=0x11; /* explicit object retains eager discovery */
   CHECK(sce_dynlib_data_need(&sp,&obj,&need)==0 && !strcmp(need,"shared"));
   rela.r_info=(UINT64_C(1)<<32)|7;
   CHECK(sce_dynlib_data_need(&sp,&obj,&need)==ENOENT); /* calls stay lazy */
@@ -124,6 +133,15 @@ int run_sibling_case(int which) {
  }
  CHECK(sce_resolve(&sp,&obj,1,&provider,&found,&skipped)==0);
  CHECK(found==&exp && provider==&b && skipped==-1);
+ rela.r_info=(UINT64_C(1)<<32)|1;
+ sym[1].st_info=0x10;
+ CHECK(sce_dynlib_function_reloc(&sp,&obj,&rela)); /* loaded export fallback */
+ sym[1].st_info=0x11;
+ CHECK(!sce_dynlib_function_reloc(&sp,&obj,&rela)); /* OBJECT beats export FUNC */
+ sym[1].st_info=0x16;
+ CHECK(!sce_dynlib_function_reloc(&sp,&obj,&rela));
+ sym[1].st_info=0x12;rela.r_info=(UINT64_C(1)<<32)|16;
+ CHECK(!sce_dynlib_function_reloc(&sp,&obj,&rela)); /* TLS relocation stays eager */
 out:
  return result;
 }
@@ -155,8 +173,8 @@ int run_case(int which) {
  TAILQ_INIT(&sp.aspace->objs); TAILQ_INSERT_TAIL(&sp.aspace->objs,&obj,link);
  TAILQ_INSERT_TAIL(&sp.aspace->objs,&provider,link);
  if (which==1) syms[3].st_info=0x22;             /* weak missing */
- if (which==2) jumps[0].r_info=(UINT64_C(3)<<32)|6;
- if (which==3) jumps[0].r_info=(UINT64_C(3)<<32)|1;
+ if (which==2) { jumps[0].r_info=(UINT64_C(3)<<32)|6; syms[3].st_info=0x11; }
+ if (which==3) { jumps[0].r_info=(UINT64_C(3)<<32)|1; syms[3].st_info=0x11; }
  if (which==4) provider.module.name="other";     /* missing provider */
  if (which==5) syms[3].st_name=sizeof(names);    /* invalid string */
  if (which==6) jumps[0].r_info=(UINT64_C(99)<<32)|7;
@@ -174,6 +192,7 @@ int run_case(int which) {
  if (which==15) { jumps[1].r_info=(UINT64_C(2)<<32)|1; jumps[1].r_addend=19; }
  if (which>=16 && which<=28) syms[3].st_info=((which-13)<<4)|2; /* bindings 3..15 */
  if (which==29 || which==30) {
+  syms[3].st_info=0x11;
   jumps[0].r_info=(UINT64_C(3)<<32)|6;
   if (which==29) { obj.module.name="imp\n\033\177"; names[33]='\n'; }
   else { memset(long_module,'Q',sizeof(long_module)); obj.module.name=long_module; }
@@ -181,7 +200,7 @@ int run_case(int which) {
  if (which>=31 && which<=34) {
   provider.module.name="other"; obj.needed_skipped[0]=true;
   if (which==31) syms[3].st_info=0x22;
-  else jumps[0].r_info=(UINT64_C(3)<<32)|(which==32 ? 6 : which==33 ? 1 : 16);
+  else { syms[3].st_info=0x11; jumps[0].r_info=(UINT64_C(3)<<32)|(which==32 ? 6 : which==33 ? 1 : 16); }
  }
  if (which==35) { /* module metadata alone, with no DT_NEEDED file */
   provider.module.name="other"; obj.nneeded_files=0;
@@ -193,8 +212,27 @@ int run_case(int which) {
  }
  if (which==38) { provider.module.name="other"; obj.needed_skipped[1]=true; }
  if (which==40) { obj.rela=&jumps[0]; obj.njmprel=SCE_DYNLIB_MAX_JMPREL; }
+ if (which>=41 && which<=44) {
+  jumps[0].r_info=(UINT64_C(3)<<32)|(which==42 ? 6 : 1);
+  jumps[0].r_addend=19;
+  if (which==43) syms[3].st_info=0x10; /* untyped absent import stays eager */
+  if (which==44) { syms[3].st_info=0x16; } /* TLS symbol in absolute form */
+  const char *need=NULL;
+  CHECK(sce_dynlib_data_need(&sp,&obj,&need)==ENOENT); /* loaded library lacks NID */
+ }
+ if(which>=45 && which<=48) {
+  obj.nrela=0;obj.njmprel=1;jumps[0].r_offset=1;
+  jumps[0].r_info=(UINT64_C(3)<<32)|(which>=47 ? 6 : 1);
+  jumps[0].r_addend=19;
+  if(which==46 || which==48) exp.st_name=33;
+ }
  error=sce_dynlib_relocate(&td,&sp,&obj);
- if (which==1 || which==2 || which==3 || which==12 || which==13 ||
+ if(which>=45 && which<=48) {
+  uint64_t value;memcpy(&value,(char *)slots+1,sizeof(value));
+  CHECK(error==0 && obj.relocated);
+  CHECK(value==(which==46 ? 0x11234+19 : which==48 ? 0x11234 : 0x20000));
+  CHECK(((unsigned char *)slots)[0]==0 && ((unsigned char *)slots)[9]==0);
+ } else if (which==43 || which==44 || which==1 || which==2 || which==3 || which==12 || which==13 ||
      (which>=16 && which<=34) || which==37) {
   CHECK(error==ENOENT && slots[0]==0 && !obj.relocated);
   CHECK(provider_logs==0);
@@ -264,7 +302,7 @@ class ProductionRelocations(unittest.TestCase):
                                sys_source.index("static struct sce_obj *\nsce_find_module")]
         plt = """
 static void sce_dynlib_plt_record(struct thread *t,struct sce_obj *o,const Elf64_Rela *r,size_t i) { o->plt_cont[i]=0x20000+i*16; }
-static int sce_dynlib_plt_setup(struct thread *t,struct sce_proc *s,struct sce_obj *o) { return 0; }
+static int sce_dynlib_plt_setup(struct thread *t,struct sce_proc *s,struct sce_obj *o) { for(size_t i=0;i<o->nplt_slots;i++) if(o->plt_compact[i]) o->plt_cont[i]=0x20000+i*16; return 0; }
 """
         c.write_text(SHIM + defines + "\n" + structures + plt + helpers + symbols + escape + relocate + find_path + API)
         lib = c.with_suffix(".so")
@@ -291,7 +329,11 @@ static int sce_dynlib_plt_setup(struct thread *t,struct sce_proc *s,struct sce_o
                  "absent provider R64 refusal", "absent provider TLS refusal",
                  "module with no DT_NEEDED fails", "recorded skipped provider succeeds once",
                  "failed provider overrides skipped marker", "unrelated skip cannot authorise import",
-                 "duplicate module names log only once", "combined PLT ordinal limit"]
+                 "duplicate module names log only once", "combined PLT ordinal limit",
+                 "pending absolute FUNC", "pending GLOB_DAT FUNC",
+                 "untyped missing export refusal", "absolute TLS symbol refusal",
+                 "packed R64 pending", "packed R64 resolved",
+                 "packed GLOB_DAT pending", "packed GLOB_DAT resolved"]
         for i, name in enumerate(cases):
             with self.subTest(name=name):
                 self.assertEqual(self.lib.run_case(i), 0, "C harness failure line")
@@ -313,6 +355,29 @@ static int sce_dynlib_plt_setup(struct thread *t,struct sce_proc *s,struct sce_o
 
 @unittest.skipUnless(os.environ.get("M2_FIXTURE_DIR"), "set M2_FIXTURE_DIR after build_dynlib")
 class OwnFixture(unittest.TestCase):
+    def test_absolute_function_and_real_object_fixture_types(self):
+        root = Path(os.environ["M2_FIXTURE_DIR"])
+        for name in ("absfunc_test", "absfunc-import.prx", "absfunc-data.prx"):
+            image = Image(root/name)
+            tags = dict(image.tags)
+            imports = []
+            packed = []
+            packed_at = None if name == "absfunc-data.prx" else image.elf_symbol("absfunc_packed")+1
+            for off in range(tags[0x6100002f], tags[0x6100002f]+tags[0x61000031], 24):
+                at, info, addend = struct.unpack_from("<QQq", image.dynlib, off)
+                index = info >> 32
+                if index and not image.syms[index][1]:
+                    imports.append((info & 0xffffffff, addend,
+                                    image.dynlib[tags[0x61000039]+24*index+4]))
+                    if at == packed_at:
+                        packed.append((at & 7, info & 0xffffffff, addend,
+                                       image.dynlib[tags[0x61000039]+24*index+4]))
+            with self.subTest(image=name):
+                self.assertEqual(sorted(imports), [(1,0,0x11)] if name=="absfunc-data.prx" else
+                                 [(1,0,0x12),(1,0,0x12),(1,19,0x12),(6,87,0x12)])
+                if name != "absfunc-data.prx":
+                    self.assertEqual(packed, [(1, 1, 0, 0x12)])
+
     def test_rela_jump_fixture_preserves_target_and_native_ordinals(self):
         root = Path(os.environ["M2_FIXTURE_DIR"])
         module = Image(root / "rela-parent.prx")

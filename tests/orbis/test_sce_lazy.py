@@ -24,6 +24,8 @@ class LazyBinding(unittest.TestCase):
 #include <errno.h>
 #define VM_MAXUSER_ADDRESS UINTPTR_MAX
 #define PAGE_MASK 4095
+#define PAGE_SIZE 4096
+#define MIN(a,b) ((a)<(b)?(a):(b))
 #define trunc_page(x) ((x)&~(uintptr_t)PAGE_MASK)
 #define VM_PROT_COPY 16
 #define VM_PROT_READ 1
@@ -61,7 +63,7 @@ typedef struct {uint32_t st_name;} Elf64_Sym;
 struct ref {int id;const char *name;};
 struct sce_obj {
  TAILQ_ENTRY(sce_obj) link;
- bool unloaded,relocated,plt_ready;int handle;
+ bool unloaded,relocated,plt_ready,plt_compact[8192];int handle;
  uintptr_t plt_cont[8192];
  vm_offset_t base,text_start,text_end;
  struct {vm_offset_t start,end;} wsegs[2]; int nwsegs;
@@ -92,6 +94,7 @@ static struct sce_obj *sce_dynlib_find_handle(struct sce_proc *s,int h) {
 static int sce_dynlib_plt_setup(struct thread *t,struct sce_proc *s,struct sce_obj *o) {(void)t;(void)s;o->plt_ready=true;return 0;}
 static struct sce_proc *sce_proc_get(struct proc *p) {(void)p;return &sp;}
 static int copyin(const void *p,void *q,size_t n) {memcpy(q,p,n);return 0;}
+static bool sce_dynlib_function_reloc(struct sce_proc *s,struct sce_obj *o,const Elf64_Rela *r) { (void)s;return ELF64_R_TYPE(r->r_info)==7 || (o->nplt_rela && r==o->rela); }
 static int sce_dynlib_binding(struct sce_proc *s,struct sce_obj *o,uint32_t idx,struct sce_obj **d,vm_offset_t *v) {
  resolutions++;(void)s;(void)o;if(idx!=1)return ENOEXEC;
  if(provider.unloaded)return ENOENT;
@@ -120,7 +123,7 @@ static void test_log(int level,const char *f,...) {
 #define free(p,t) free(p)
 '''
         adapter = r'''
-static unsigned char mem[4096] __attribute__((aligned(4096)));
+static unsigned char mem[8192] __attribute__((aligned(4096)));
 int main(void) {
  struct sce_obj obj={.relocated=true,.base=(uintptr_t)mem,.nwsegs=1};
  Elf64_Rela jumps[2]={{128,((uint64_t)1<<32)|7,0},{136,((uint64_t)1<<32)|7,0}};
@@ -159,6 +162,39 @@ int main(void) {
  provider.base=0x30000;
  assert(sce_dynlib_bind_pending(&td,&sp,NULL)==0);
  assert(slots[0]==0x30040 && slots[1]==0x30040);
+ /* Absolute FUNC uses the same transaction, with addend only when bound. */
+ extra.r_info=((uint64_t)1<<32)|1;extra.r_addend=19;obj.plt_compact[1]=true;
+ slots[1]=obj.plt_cont[1];
+ assert(sce_dynlib_bind_pending(&td,&sp,NULL)==0 && slots[1]==0x30040+19);
+ assert(sce_dynlib_bind_pending(&td,&sp,&provider)==0 && slots[1]==obj.plt_cont[1]);
+ extra.r_info=((uint64_t)1<<32)|6;extra.r_addend=87;
+ assert(sce_dynlib_bind_pending(&td,&sp,NULL)==0 && slots[1]==0x30040);
+ assert(sce_dynlib_bind_pending(&td,&sp,&provider)==0 && slots[1]==obj.plt_cont[1]);
+ /* Packed absolute slots, including a split-page pointer. A failure on the
+  * second page must leave every slot untouched and release earlier pins. */
+ extra.r_info=((uint64_t)1<<32)|1;extra.r_addend=19;
+ obj.wsegs[0].end=(uintptr_t)mem+sizeof(mem);
+ for(unsigned off=137;off<=4093;off+=3956) {
+  extra.r_offset=off;uint64_t value=obj.plt_cont[1];
+  memset(mem+off-1,0x5a,10);memcpy(mem+off,&value,8);
+  if(off==4093) {
+   pins=unpins=0;fail_pin=2;
+   assert(sce_dynlib_bind_pending(&td,&sp,NULL)==ENOMEM);
+   memcpy(&value,mem+off,8);
+   assert(value==obj.plt_cont[1] && pins==2 && unpins==1);
+   fail_pin=0;
+  }
+  pins=unpins=0;
+  assert(sce_dynlib_bind_pending(&td,&sp,NULL)==0 && pins==unpins);
+  memcpy(&value,mem+off,8);assert(value==0x30040+19);
+  assert(mem[off-1]==0x5a && mem[off+8]==0x5a);
+  assert(sce_dynlib_bind_pending(&td,&sp,&provider)==0);
+  memcpy(&value,mem+off,8);assert(value==obj.plt_cont[1]);
+  value=0xabc;memcpy(mem+off,&value,8);
+  assert(sce_dynlib_bind_pending(&td,&sp,NULL)==0);
+  memcpy(&value,mem+off,8);assert(value==0xabc);
+ }
+ extra.r_offset=136;
  obj.plt_cont[0]=(uintptr_t)mem+6;obj.plt_ready=true;obj.handle=3;
  sa.resolver_stub=(uintptr_t)mem+256;frame.tf_rip=sa.resolver_stub+21;
  slots[0]=obj.plt_cont[0];sa.lock.held=0;

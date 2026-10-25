@@ -34,7 +34,8 @@ static void release(void *p) { if(p)live--;free(p); }
 #define free(p,t) release(p)
 '''
         code = shim+defines+'\n'+structures+destructor
-        code += 'static int budget(struct sce_obj *obj) { size_t slots, i;\n'+allocation+'return 0; }\n'
+        code += 'static bool sce_dynlib_function_reloc(void *sp,struct sce_obj *obj,const Elf64_Rela *r) { (void)sp;(void)obj;return ELF64_R_TYPE(r->r_info)==R_X86_64_JMP_SLOT; }\n'
+        code += 'static int budget(struct sce_obj *obj) { void *sp=NULL; size_t slots, i;\n'+allocation+'return 0; }\n'
         code += 'static struct sce_obj *clone(struct sce_obj *o) { struct sce_obj *n=alloc(1,sizeof(*n)); *n=*o;\n'+copy+'\nreturn n; }\n'
         code += r'''
 int main(void) {

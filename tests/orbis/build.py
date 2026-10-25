@@ -581,18 +581,47 @@ def build_dynlib(orbsdk, out, dest, objdir):
         stdin=subprocess.DEVNULL)
     rewrite_needed(needed_exe, needed_exe, {"unresolved.prx": "missing-parent.prx"})
     os.chmod(needed_exe, 0o755)
+    # S25: executable and already-loaded module with callable absolute slots.
+    obj = os.path.join(work, "abs-provider.elf")
+    run([cc, *common, "-fPIC", "-fsemantic-interposition", "-shared", *link,
+         os.path.join(src, "absfunc_provider.c"), "-o", obj])
+    run([sys.executable, elf_py, "build", obj, "--oelf",
+         os.path.join(dyn_dest, "abs-provider.prx"), "--prx",
+         os.path.join(work, "abs-provider.self"), "--module-name", "abs-provider",
+         "--export", "absfunc_target", "--export", "absfunc_data", "--emit-import-db", db],
+        stdin=subprocess.DEVNULL)
+    run([sys.executable, nids_py, "stubs", "--db", db, "--out", stubs,
+         "--llvm-bin", llvm_bin], stdin=subprocess.DEVNULL)
+    for name, sources, flags, exports in (
+            ("absfunc_test", ["unresolved_start.S", "absfunc_main.c", "absfunc_slots.c"],
+             ["-fPIE", "-pie", "-Wl,--dynamic-linker=/libexec/ld-elf.so.1"], []),
+            ("absfunc-import.prx", ["absfunc_slots.c"],
+             ["-fPIC", "-shared", "-DABSFUNC_MODULE"], ["--export", "absfunc_slot"]),
+            ("absfunc-data.prx", ["absfunc_data.c"],
+             ["-fPIC", "-shared"], ["--export", "absfunc_data_read"])):
+        obj = os.path.join(work, name+".elf")
+        run([cc, *common, *flags, *link, *[os.path.join(src, n) for n in sources],
+             os.path.join(stubs, "abs-provider.so"), "-o", obj])
+        target = os.path.join(dyn_dest, name)
+        run([sys.executable, elf_py, "build", obj, "--oelf", target,
+             "--prx" if name.endswith(".prx") else "--eboot",
+             os.path.join(work, name+".self"), "--module-name", name.split(".")[0],
+             *exports, "--nids", db], stdin=subprocess.DEVNULL)
+        if name != "absfunc-data.prx":
+            absolute_glob_variant(target)
+        os.chmod(target, 0o755)
     # Two physical files, one module identity, distinct export libraries.
     sibling_libraries = []
     for suffix, value in (("a", 41), ("b", 73)):
         obj = os.path.join(work, f"sibling-{suffix}.elf")
         run([cc, *common, "-fPIC", "-fsemantic-interposition", "-shared", "-Wl,--no-undefined", *link,
-             f"-DSIBLING_FUNCTION=sibling_{suffix}", f"-DSIBLING_VALUE={value}",
+             f"-DSIBLING_FUNCTION=sibling_{suffix}", f"-DSIBLING_DATA=sibling_{suffix}_data", f"-DSIBLING_VALUE={value}",
              os.path.join(src, "sibling_provider.c"), "-o", obj])
         run([sys.executable, elf_py, "build", obj, "--oelf",
              os.path.join(dyn_dest, f"sibling-{suffix}.prx"), "--prx",
              os.path.join(work, f"sibling-{suffix}.self"), "--module-name", "sibling",
              "--lib-name", f"sibling-{suffix}", "--export", f"sibling_{suffix}",
-             "--export", "sibling_cookie", "--emit-import-db", db], stdin=subprocess.DEVNULL)
+             "--export", "sibling_cookie", "--export", f"sibling_{suffix}_data", "--emit-import-db", db], stdin=subprocess.DEVNULL)
         # The emitter writes one file per module. Preserve both generated
         # library blocks in that module's import database for this link.
         sibling_db = Path(db, "sibling.yaml")
@@ -619,7 +648,29 @@ def build_dynlib(orbsdk, out, dest, objdir):
              "unresolved-data.prx", "unresolved-r64.prx", "unresolved-weak.prx",
              "unresolved-provider.prx", "lazy-data.prx", "needed_test", "missing-parent.prx",
              "alias-parent.prx", "rela-parent.prx", "testmod2.prx", "many-needed.prx",
-             "sibling-a.prx", "sibling-b.prx", "sibling-import.prx", "sibling-missing.prx")}
+             "sibling-a.prx", "sibling-b.prx", "sibling-import.prx", "sibling-missing.prx",
+             "abs-provider.prx", "absfunc_test", "absfunc-import.prx", "absfunc-data.prx")}
+
+
+def absolute_glob_variant(path):
+    """Own R64 address slots: exercise GLOB_DAT and its ignored addend too."""
+    from dynlib_oracle import Image, nid
+    image = Image(path)
+    data = bytearray(image.d)
+    tags = dict(image.tags)
+    dl = next(h for _, _, h in phdrs(data) if h[0] == PT_SCE_DYNLIBDATA)[2]
+    target = image.elf_symbol("absfunc_glob")
+    for off in range(dl+tags[DT_SCE_RELA], dl+tags[DT_SCE_RELA]+tags[0x61000031], 24):
+        at, info, addend = struct.unpack_from("<QQq", data, off)
+        if at != target:
+            continue
+        assert info & 0xffffffff == 1 and addend == 0
+        assert image.syms[info >> 32][0].startswith(nid("absfunc_target")+"#")
+        assert image.dynlib[tags[0x61000039]+24*(info >> 32)+4] == 0x12
+        struct.pack_into("<Qq", data, off+8, (info & ~0xffffffff)|6, 87)
+        Path(path).write_bytes(data)
+        return
+    raise AssertionError("own absolute function slot missing")
 
 
 def rela_jump_variant(source, target):

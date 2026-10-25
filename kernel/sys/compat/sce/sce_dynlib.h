@@ -192,7 +192,7 @@ struct sce_obj {
 	const Elf64_Rela *jmprel;
 	size_t		njmprel;
 	/* Bounded, allocated to actual slot count; deep-copied at fork.
-	 * Private PLT ordinals append RELA JMP_SLOTs after native JMPREL. */
+	 * Private PLT ordinals append RELA function slots after native JMPREL. */
 	uint32_t	*plt_rela;
 	size_t		nplt_rela, nplt_slots;
 	vm_offset_t	pltgot;
@@ -367,6 +367,8 @@ int	sce_dynlib_binding(struct sce_proc *, struct sce_obj *, uint32_t,
 	    struct sce_obj **, vm_offset_t *);
 int	sce_dynlib_bind_pending(struct thread *, struct sce_proc *, struct sce_obj *);
 int	sce_dynlib_data_need(struct sce_proc *, struct sce_obj *, const char **);
+bool	sce_dynlib_function_reloc(struct sce_proc *, struct sce_obj *,
+	    const Elf64_Rela *);
 int	sce_dynlib_lazy_miss(struct thread *, uint64_t, uint64_t);
 void	sce_dynlib_plt_record(struct thread *, struct sce_obj *, const Elf64_Rela *, size_t);
 int	sce_dynlib_plt_setup(struct thread *, struct sce_proc *, struct sce_obj *);

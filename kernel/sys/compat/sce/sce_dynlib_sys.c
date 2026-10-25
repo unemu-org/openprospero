@@ -149,7 +149,8 @@ sce_find_module(struct sce_proc *sp, const char *name)
 	return (NULL);
 }
 
-/* DATA cannot hold a callable resolver. Try exact filename stems first,
+/* DATA cannot hold a callable resolver: this path is for object/TLS targets,
+ * with absolute function addresses excluded (S25). Try exact filename stems first,
  * then preview the declared aliases' bounded metadata without mapping them.
  * Filename and needed-module tables are never associated by ordinal. */
 static int

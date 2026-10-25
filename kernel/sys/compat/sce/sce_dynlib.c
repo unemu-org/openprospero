@@ -1239,6 +1239,33 @@ sce_dynlib_binding(struct sce_proc *sp, struct sce_obj *obj, uint32_t index,
  return (0);
 }
 
+/* S25: relocation form alone does not say whether the target is callable.
+ * Trust an explicit import type; only NOTYPE falls back to a matching NID's
+ * export in an already loaded provider. Never discover a file to classify it.
+ * Local/defined symbols and TLS relocations do not enter this lifecycle. */
+bool
+sce_dynlib_function_reloc(struct sce_proc *sp, struct sce_obj *obj,
+    const Elf64_Rela *r)
+{
+ const Elf64_Sym *sym, *def = NULL;
+ struct sce_obj *provider;
+ uint32_t index = ELF64_R_SYM(r->r_info), type = ELF64_R_TYPE(r->r_info);
+ int skipped;
+
+ if (type == R_X86_64_JMP_SLOT)
+  return (true);
+ if ((type != R_X86_64_64 && type != R_X86_64_GLOB_DAT) ||
+     index == 0 || index >= obj->nsyms)
+  return (false);
+ sym = &obj->symtab[index];
+ if (sym->st_shndx != SHN_UNDEF || ELF64_ST_BIND(sym->st_info) == STB_LOCAL)
+  return (false);
+ if (ELF64_ST_TYPE(sym->st_info) != STT_NOTYPE)
+  return (ELF64_ST_TYPE(sym->st_info) == STT_FUNC);
+ return (sce_resolve(sp, obj, index, &provider, &def, &skipped) == 0 &&
+     def != NULL && ELF64_ST_TYPE(def->st_info) == STT_FUNC);
+}
+
 /* Find the first non-callable import requiring a provider. No metadata
  * order association: return the validated needed-module identity. The
  * syscall layer maps it and repeats until every DATA/TLS provider exists. */
@@ -1255,7 +1282,7 @@ sce_dynlib_data_need(struct sce_proc *sp, struct sce_obj *obj, const char **name
   r = i < obj->nrela ? &obj->rela[i] : &obj->jmprel[i - obj->nrela];
   type = ELF64_R_TYPE(r->r_info);
   index = ELF64_R_SYM(r->r_info);
-  if (index == 0 || type == R_X86_64_JMP_SLOT ||
+  if (index == 0 || sce_dynlib_function_reloc(sp, obj, r) ||
       type == R_X86_64_RELATIVE || type == R_X86_64_NONE)
    continue;
   sym = NULL;
@@ -1353,14 +1380,14 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 		if (dsym == NULL) {
 			const char *n = sce_sym_name(obj, &obj->symtab[symidx]);
 
-			/* Only GLOBAL imports have measured sentinel semantics. */
+			/* Only strong imports may wait; keep weak-import refusal. */
 			if (ELF64_ST_BIND(obj->symtab[symidx].st_info) != STB_GLOBAL) {
 				sce_unsupported(td, "dynlib", "%s: cannot bind %s "
 				    "(unresolved binding %u)", obj->module.name, n,
 				    ELF64_ST_BIND(obj->symtab[symidx].st_info));
 				return (ENOENT);
 			}
-			if (type != R_X86_64_JMP_SLOT) {
+			if (pltidx == SIZE_MAX) {
 				char module[64], symbol[64];
 
 				sce_dynlib_log_escape(module, sizeof(module),
@@ -1371,10 +1398,10 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 				    "relocation type %u", module, symbol, type);
 				return (ENOENT);
 			}
-			/* All callable slots have a bounded private PLT ordinal. */
-			if (pltidx == SIZE_MAX || (where & 7) != 0)
-				return (ENOEXEC);
-			/* Every supported unresolved function retains PLT0 context. */
+			/* Absolute slots may be packed; sce_write64 handles bytes. */
+			/* ASSUMED for absolute FUNC (S25 pending value OPEN): an
+			 * owned RX thunk diagnoses early calls through OPLT/lazy-miss.
+			 * Do not add R64's addend until a real provider arrives. */
 			if (obj->plt_cont[pltidx] != 0 || obj->plt_compact[pltidx]) {
 				error = sce_dynlib_plt_setup(td, sp, obj);
 				if (error != 0)
@@ -1422,7 +1449,7 @@ sce_apply(struct thread *td, struct sce_proc *sp, struct sce_obj *obj,
 }
 
 /* Relocate once; missing strong function imports retain PLT continuations.
- * DATA providers have been discovered before this pass; missing exports and
+ * DATA providers have been discovered before this pass; missing DATA exports and
  * unresolved weak imports remain errors. */
 int
 sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
@@ -1432,16 +1459,16 @@ sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 
 	if (obj->relocated)
 		return (0);
-	/* RELA JMP_SLOTs need the same unload/arrival lifecycle as JMPREL.
+	/* RELA function slots need the same unload/arrival lifecycle as JMPREL.
 	 * Their original word need not describe a native PLT; use owned thunks
 	 * with private ordinals instead of trusting a native push immediate. */
 	/* Count before allocating or touching slot metadata. Reject the combined
-	 * JMPREL + RELA JMP_SLOT budget, including a hostile RELA-only image. */
+	 * JMPREL + RELA function-slot budget, including a hostile RELA-only image. */
 	slots = obj->njmprel;
 	if (slots > SCE_DYNLIB_MAX_JMPREL)
 		return (ENOEXEC);
 	for (i = 0; i < obj->nrela; i++) {
-		if (ELF64_R_TYPE(obj->rela[i].r_info) == R_X86_64_JMP_SLOT &&
+		if (sce_dynlib_function_reloc(sp, obj, &obj->rela[i]) &&
 		    ++slots > SCE_DYNLIB_MAX_JMPREL)
 			return (ENOEXEC);
 	}
@@ -1458,35 +1485,43 @@ sce_dynlib_relocate(struct thread *td, struct sce_proc *sp, struct sce_obj *obj)
 	}
 	obj->nplt_rela = 0;
 	for (i = 0; i < obj->nrela; i++) {
-		if (ELF64_R_TYPE(obj->rela[i].r_info) != R_X86_64_JMP_SLOT)
+		if (!sce_dynlib_function_reloc(sp, obj, &obj->rela[i]))
 			continue;
 		if (obj->njmprel + obj->nplt_rela == SCE_DYNLIB_MAX_JMPREL ||
 		    !sce_reloc_target_ok(obj, obj->rela[i].r_offset) ||
-		    ((obj->base + obj->rela[i].r_offset) & 7) != 0)
+		    (ELF64_R_TYPE(obj->rela[i].r_info) == R_X86_64_JMP_SLOT &&
+		    ((obj->base + obj->rela[i].r_offset) & 7) != 0))
 			return (ENOEXEC);
 		obj->plt_compact[obj->njmprel + obj->nplt_rela] = true;
 		obj->plt_rela[obj->nplt_rela++] = i;
 	}
 	/* Record all layouts before any resolver setup creates compact thunks. */
 	for (i = 0; i < obj->njmprel; i++) {
-		if (ELF64_R_TYPE(obj->jmprel[i].r_info) != R_X86_64_JMP_SLOT)
+		if (!sce_dynlib_function_reloc(sp, obj, &obj->jmprel[i]))
 			continue;
 		if (!sce_reloc_target_ok(obj, obj->jmprel[i].r_offset) ||
-		    ((obj->base + obj->jmprel[i].r_offset) & 7) != 0)
+		    (ELF64_R_TYPE(obj->jmprel[i].r_info) == R_X86_64_JMP_SLOT &&
+		    ((obj->base + obj->jmprel[i].r_offset) & 7) != 0))
 			return (ENOEXEC);
-		sce_dynlib_plt_record(td, obj, &obj->jmprel[i], i);
+		if (ELF64_R_TYPE(obj->jmprel[i].r_info) == R_X86_64_JMP_SLOT)
+			sce_dynlib_plt_record(td, obj, &obj->jmprel[i], i);
+		else
+			obj->plt_compact[i] = true;
 	}
 	extra = obj->njmprel;
 	for (i = 0; i < obj->nrela; i++) {
 		if ((error = sce_apply(td, sp, obj, &obj->rela[i],
-		    ELF64_R_TYPE(obj->rela[i].r_info) == R_X86_64_JMP_SLOT ?
+		    extra < obj->njmprel + obj->nplt_rela &&
+		    obj->plt_rela[extra - obj->njmprel] == i ?
 		    extra++ : SIZE_MAX)) != 0)
 			return (error);
 		if ((i & 1023) == 1023)
 			maybe_yield();
 	}
 	for (i = 0; i < obj->njmprel; i++) {
-		if ((error = sce_apply(td, sp, obj, &obj->jmprel[i], i)) != 0)
+		if ((error = sce_apply(td, sp, obj, &obj->jmprel[i],
+		    sce_dynlib_function_reloc(sp, obj, &obj->jmprel[i]) ?
+		    i : SIZE_MAX)) != 0)
 			return (error);
 		if ((i & 1023) == 1023)
 			maybe_yield();

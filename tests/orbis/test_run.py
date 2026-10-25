@@ -482,6 +482,17 @@ class Results(unittest.TestCase):
                 "unresolved: strong DATA and weak imports still refused ENOENT\n") * 3 +
              "dynlib lazy-miss testmod testmod " + run_nid("m2_missing_first") + " pid 123 comm unresolved_test\n" +
              "dynlib lazy-miss testmod testmod " + run_nid("m2_missing_second") + " pid 124 comm unresolved_test\n"),
+            ("echo absfunc-rc=$?", "absfunc-rc=0\n"
+             "unresolved-result=observe exit 0, two SIGBUS, native parent alive, no sce_dynlib leak\n"
+             "absfunc: main reached, provider absent, R64/GLOB_DAT/addend slots pending\n"
+             "absfunc: explicit provider arrival binds executable and already-loaded module\n"
+             "absfunc: copying fork inherits pending slots; child arrival/reset leaves parent pending\n"
+             "absfunc: packed unaligned R64 binds with provider present and on arrival\n"
+             "absfunc: unload resets all function address slots to diagnostic thunks\n"
+             "absfunc: reload rebinds R64 with addend and GLOB_DAT without addend\n"
+             "absfunc: STT_OBJECT eagerly discovers provider and prevents live-data unload\n" +
+             "dynlib lazy-miss abs-provider abs-provider " + run_nid("absfunc_target") + " pid 125 comm absfunc_test\n" +
+             "dynlib lazy-miss abs-provider abs-provider " + run_nid("absfunc_target") + " pid 126 comm absfunc_test\n"),
             ("./needed_test", "needed-rc=0\n"
              "needed: provider absent at main, import unresolved\n"
              "needed: module with 89 DT_NEEDED filenames loads and unloads\n"
