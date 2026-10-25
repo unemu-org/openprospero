@@ -28,7 +28,7 @@ typedef size_t vm_size_t;
 typedef void *vm_object_t;
 struct proc { void *p_sysent; int p_pid; const char *p_comm; };
 struct thread { struct proc *td_proc; };
-struct uio { struct thread *uio_td; long uio_resid; };
+struct uio { struct thread *uio_td; long uio_resid; long uio_offset; unsigned char *buffer; };
 struct mtx { pthread_mutex_t m; };
 struct cdev { int si_drv0; };
 struct cdevsw {
@@ -47,7 +47,7 @@ static struct proc sony = { &vector, 1, "icc" }, native, prospero = { &other_vec
 static struct thread td = { &sony }, native_td = { &native }, prospero_td = { &prospero };
 static _Thread_local struct thread *curthread;
 static _Thread_local struct handle *current_file;
-static struct cdev nodes[4];
+static struct cdev nodes[5];
 static int mutexes, destroyed, fail_make, fail_priv, logs;
 static int ticks = 1;
 static u_int hz = 1000;
@@ -79,14 +79,19 @@ static int devfs_set_cdevpriv(void *data,void (*dtor)(void *)) {
 }
 static void make_dev_args_init(struct make_dev_args *args) { memset(args,0,sizeof(*args)); }
 static int make_dev_s(struct make_dev_args *args,struct cdev **dev,const char *fmt,const char *name) {
- static const char *const names[]={"icc_power","icc_configuration","icc_device_power","icc_indicator"};
- assert(args->mda_unit>=0 && args->mda_unit<4 && !strcmp(fmt,"%s") && !strcmp(name,names[args->mda_unit]));
+ static const char *const names[]={"icc_power","icc_configuration","icc_device_power","icc_indicator","iccnvs4"};
+ assert(args->mda_unit>=0 && args->mda_unit<5 && !strcmp(fmt,"%s") && !strcmp(name,names[args->mda_unit]));
  assert(args->mda_mode==0600 && !args->mda_uid && !args->mda_gid);
  assert(args->mda_flags==(MAKEDEV_CHECKNAME|MAKEDEV_WAITOK) && args->mda_devsw);
  if (fail_make==args->mda_unit+1) return EEXIST;
  *dev=&nodes[args->mda_unit];(*dev)->si_drv0=args->mda_unit;return 0;
 }
-static void destroy_dev(struct cdev *dev) { assert(dev>=nodes && dev<nodes+4);destroyed++; }
+static void destroy_dev(struct cdev *dev) { assert(dev>=nodes && dev<nodes+5);destroyed++; }
 int sce_icc_load(void);
 void sce_icc_unload(void);
 bool sce_icc_busy(void);
+
+static int uiomove(void *src, int n, struct uio *uio) {
+ if (n > uio->uio_resid) n = (int)uio->uio_resid;
+ memcpy(uio->buffer,src,n);uio->buffer+=n;uio->uio_resid-=n;uio->uio_offset+=n;return 0;
+}

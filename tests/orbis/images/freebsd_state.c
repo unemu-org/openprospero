@@ -35,6 +35,10 @@ int main(long *ap)
     i64 target=decimal((const char *)ap[4]);
     if (target<=0) return 1;
     int ok; i64 pid=S(20,0,0,0);
+    /* READ mini-syscore +0x1705 uses MCL_CURRENT|MCL_FUTURE. Native jail
+     * PRIV_VM_MLOCK denial is deliberate, not a fabricated successful wire. */
+    check(error(S(324,3,0,0),1), "324 mlockall retains native jail denial");
+    check(error(S(325,0,0,0),1), "325 munlockall retains native jail denial");
     check(S(24,0,0,0)==uid && !failed, "24 getuid matches the native shell uid");
     check(S(25,0,0,0)==uid && !failed, "25 geteuid matches the native shell uid");
     check(S(47,0,0,0)==gid && !failed, "47 getgid matches the native shell gid");

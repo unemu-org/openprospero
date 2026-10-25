@@ -231,3 +231,10 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 **Amendment 2026-10-25 (op-mol.73, `docs/research/t2-sdkver-fscleaner.md`):** Orbis `getfsstat` (395)
 returns the jail-visible mounts as 472-byte Orbis `statfs` records; the original fs_cleaner uses it
 and then stays resident as SysCore's daemon expects.
+
+**Amendment 2026-10-25 (ADR-015, op-mol.72, `docs/research/t2-retail-storage.md`):** the VM presents
+retail-named partition providers (`da0x0`, `da0x1`, `da0x4`, `da0x5`, `da0x9`, `da0x12`–`da0x14` as
+`.crypt` names, raw `da0x8` and `da0x15`) and the original mini-syscore mounts them itself. nmount
+accepts mini's `exfatfs` request as a read-only UFS mount and Sony's UFS options; firmware partitions
+are always read-only, whatever the request says. `/dev/iccnvs4` byte 0x22 reads as initialised.
+The identity walk of authinfo ends at the jail root also across a UFS-to-nullfs crossing.

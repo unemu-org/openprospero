@@ -4,7 +4,7 @@
 static u64 length(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static int equal(const char *a, const char *b)
 { while (*a && *a == *b) { a++; b++; } return *a == *b; }
-static struct fb_iovec opts[8];
+static struct fb_iovec opts[18];
 static void pair(int i, const char *key, const char *value)
 {
     opts[i] = (struct fb_iovec){(void *)key,length(key)+1};
@@ -29,6 +29,52 @@ int main(u64 *stack)
 {
     char **argv = (char **)(stack+1);
     const char *mode = stack[0] > 1 ? argv[1] : "title";
+    if (equal(mode,"firmware")) {
+        /* Run from /mini-syscore.elf: /system is mounted and removed here.
+         * Private clean providers only; no original firmware is launched. */
+        const char *dest = argv[2], *source = argv[3];
+        char created[1024];
+        u64 n = length(dest);
+        for (u64 i=0; i<n; i++) created[i]=dest[i];
+        const char *tail="/firmware-write-probe";
+        for (u64 i=0; i<=length(tail); i++) created[n+i]=tail[i];
+        for (int flags=0; flags<=0x10000000; flags+=0x10000000) {
+            options("ufs",dest,"from",source);
+            check(success(S(378,opts,6,flags)), "nmount UFS firmware request without dry_run succeeds read-only");
+            i64 fd=S(5,created,0x601,0600);
+            check(error(fd,30), "nmount UFS cannot produce a writable firmware mount");
+            close_fd(failed ? -1 : fd);
+            if (equal(dest,"/system")) {
+                fd=S(5,"/system/sys/SceSysCore.elf",0x401,0);
+                check(error(fd,30), "nmount firmware refuses replacing trusted SysCore executable");
+                close_fd(failed ? -1 : fd);
+            }
+            check(error(S(378,opts,6,flags|0x10000),22), "nmount firmware refuses MNT_UPDATE to rw");
+            pair(6,"rw",""); opts[7]=(struct fb_iovec){0,0};
+            check(error(S(378,opts,8,flags),22), "nmount firmware refuses explicit rw option");
+            check(success(S(22,dest,0,0)), "unmount read-only firmware succeeds");
+            check(error(S(378,opts,6,flags|0x10000),22), "nmount firmware refuses rw update after unmount");
+        }
+        /* Mini's P request still validates UFS and unmounts before F. */
+        options("ufs",dest,"from",source);
+        pair(6,"alloc_policy","zone");
+        pair(8,"nocrypt","yes"); pair(10,"compressedfile","yes");
+        pair(12,"inhibit_rebuild",""); opts[13]=(struct fb_iovec){0,0};
+        pair(14,"dry_run",""); opts[15]=(struct fb_iovec){0,0};
+        check(success(S(378,opts,16,0x10000000)), "nmount mini UFS dry_run request still succeeds");
+        check(error(S(5,created,0x601,0600),30), "nmount mini UFS validation mount stays read-only");
+        check(success(S(22,dest,0,0)), "unmount mini UFS validation succeeds");
+        for (int count=14; count<=18; count+=4) {
+            options("exfatfs",dest,"from",source);
+            pair(6,"large","yes"); pair(8,"timezone","static");
+            pair(10,"async",""); pair(12,"ignoreacl","");
+            pair(14,"dirmask","511"); pair(16,"mask","511");
+            check(success(S(378,opts,count,count==18 ? 1 : 0)), "nmount mini exfatfs firmware request still succeeds");
+            check(error(S(5,created,0x601,0600),30), "nmount mini exfatfs firmware mount stays read-only");
+            check(success(S(22,dest,0,0)), "unmount mini exfatfs firmware succeeds");
+        }
+        return failures;
+    }
     if (equal(mode,"title")) {
         options("nullfs","/tmp/nmount-target","from","/data");
         check(error(S(378,opts,6,0),1), "nmount title Sony process is refused with EPERM");

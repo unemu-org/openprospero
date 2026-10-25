@@ -1236,14 +1236,16 @@ nr = 324
 name = "mlockall"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1230]"   # stub @0x1230 (export x7g7Ebeo8-U)
 class = "freebsd"
-status = "missing"
+status = "partial" # READ mini-syscore +0x1705; native jail limits retained
+test = "tests/orbis/images/freebsd_state.c#324 mlockall retains native jail denial"
 
 [[syscall]]
 nr = 325
 name = "munlockall"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1250]"   # stub @0x1250 (export NpLBpgVV7PU)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#325 munlockall retains native jail denial"
 
 [[syscall]]
 nr = 326

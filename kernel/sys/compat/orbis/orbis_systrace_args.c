@@ -802,6 +802,18 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* mlockall */
+	case 324: {
+		struct mlockall_args *p = params;
+		iarg[a++] = p->how; /* int */
+		*n_args = 1;
+		break;
+	}
+	/* munlockall */
+	case 325: {
+		*n_args = 0;
+		break;
+	}
 	/* __getcwd */
 	case 326: {
 		struct __getcwd_args *p = params;
@@ -3153,6 +3165,19 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* mlockall */
+	case 324:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* munlockall */
+	case 325:
+		break;
 	/* __getcwd */
 	case 326:
 		switch (ndx) {
@@ -5409,6 +5434,13 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* mlockall */
+	case 324:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* munlockall */
+	case 325:
 	/* __getcwd */
 	case 326:
 		if (ndx == 0 || ndx == 1)

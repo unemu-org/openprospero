@@ -11,7 +11,8 @@
 #
 # Environment: FREEBSD_SRC, MAKEOBJDIRPREFIX, JOBS, LLVM_VERSION, LLVM_BINDIR
 # as in build.sh; IMAGE_SIZE (UFS size, default 6g); IMAGE_EXTRA (directory
-# copied to / of the image).
+# copied to / of the image). RETAIL_FIRMWARE optionally produces ADR-015
+# per-provider images in output-dir/retail (RETAIL_SIZE_DA0Xn overrides).
 #
 set -eu
 
@@ -61,6 +62,9 @@ mk() {
 }
 
 t0=$(date +%s)
+if [ -n "${RETAIL_FIRMWARE:-}" ]; then
+	python3 "$REPO/tools/build/retail-storage.py" "$RETAIL_FIRMWARE" "$OUT/retail"
+fi
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 for target in installworld installkernel distribution; do

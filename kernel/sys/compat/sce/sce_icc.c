@@ -22,9 +22,9 @@
 
 /* Start of the handlers (host tests compile production code below). */
 enum sce_icc_kind { ICC_POWER, ICC_CONFIGURATION, ICC_DEVICE_POWER,
-    ICC_INDICATOR, ICC_COUNT };
+    ICC_INDICATOR, ICC_NVS4, ICC_COUNT };
 static const char *const sce_icc_names[] = { "icc_power", "icc_configuration",
-    "icc_device_power", "icc_indicator" };
+    "icc_device_power", "icc_indicator", "iccnvs4" };
 static struct cdev *sce_icc_devs[ICC_COUNT];
 static u_int sce_icc_refs;
 static struct mtx sce_icc_lock;
@@ -165,11 +165,22 @@ sce_icc_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 }
 
 static int
-sce_icc_stream(struct cdev *dev __unused, struct uio *uio,
+sce_icc_stream(struct cdev *dev, struct uio *uio,
     int flags __unused)
 {
 	if (!sce_icc_orbis(uio->uio_td))
 		return (EPERM);
+	if (dev->si_drv0 == ICC_NVS4) {
+		/* READ mini +0x27e5: zero at 0x22 selects initialized UFS.
+		 * Only this byte is established; do not invent diagnostic NVS. */
+		uint8_t initialized = 0;
+
+		if (uio->uio_offset == 0x23 || uio->uio_resid == 0)
+			return (0);
+		if (uio->uio_offset != 0x22)
+			return (ENXIO);
+		return (uiomove(&initialized, 1, uio));
+	}
 	return (ENODEV);
 }
 

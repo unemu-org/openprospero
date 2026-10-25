@@ -57,7 +57,7 @@ static int
 sce_authinfo_relpath(struct vnode *vp, struct vnode *root, char *buf,
     size_t size, char **pathp)
 {
-	struct vnode *up;
+	struct vnode *up, *lower;
 	size_t len;
 	int error;
 
@@ -88,7 +88,18 @@ sce_authinfo_relpath(struct vnode *vp, struct vnode *root, char *buf,
 			}
 			vref(up);
 			vput(vp);
-			vp = up;
+			/* A native filesystem can cover a nullfs jail directory.
+			 * Its covered vnode belongs to the view, while root is a
+			 * backing vnode. Rejoin the backing tree at every crossing,
+			 * as we do for both endpoints below. Otherwise the walk
+			 * includes /jails/<name> and silently selects a title profile.
+			 * This also preserves app0's source identity after chroot. */
+			lower = NULL;
+			error = VOP_GETLOWVNODE(up, &lower, FREAD);
+			vrele(up);
+			if (error != 0 || lower == NULL)
+				return (error != 0 ? error : ENOENT);
+			vp = lower;
 		}
 		if (vp == root)
 			break;

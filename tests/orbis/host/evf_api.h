@@ -10,6 +10,7 @@ void setup(void) {
  prisons[1].pr_parent=&prisons[0];
  for(int i=0;i<8;i++) {
   struct actor *a=&actors[i];pthread_mutex_init(&a->sp.lock.m,0);
+  a->sp.title=true;
   a->p=(struct proc){sce_exec_sysvec,&a->sp,100+i};
   a->cred.cr_prison=&prison0;
   a->td.td_proc=&a->p;a->td.td_ucred=&a->cred;a->td.td_priority=100;
@@ -64,6 +65,8 @@ void spurious(int who) {
  mtx_lock(&d->lock);cv_broadcast(&d->changed);mtx_unlock(&d->lock);
 }
 void native(int who) { actors[who].p.p_sysent=0; }
+void system_profile(int who,int ptype) { actors[who].sp.title=false;actors[who].sp.ptype=ptype; }
+void title_profile(int who,int ptype) { actors[who].sp.title=true;actors[who].sp.ptype=ptype; }
 void jail(int who,int n) { actors[who].cred.cr_prison=&prisons[n]; }
 int attach_to(int who,int n) { return evf_attach(&prisons[n],&actors[who].td); }
 int same_domain(int a,int b) { return actors[a].sp.evf->domain==actors[b].sp.evf->domain; }

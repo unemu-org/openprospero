@@ -1,0 +1,46 @@
+#!/bin/sh
+# ADR-015, prison0 only: discover private providers by exact QEMU serial.
+# No provider is selected by disk number, and no filesystem is mounted here.
+set -eu
+kldload -n geom_label
+jroot=/jails/sony
+for name in da0x4.crypt da0x5.crypt da0x0.crypt da0x1.crypt da0x9.crypt \
+    da0x13.crypt da0x14.crypt da0x12.crypt da0x8 da0x15; do
+    found=
+    for disk in $(sysctl -n kern.disks); do
+        case "$disk" in vtbd[0-9]*) ;; *) continue ;; esac
+        serial=$(diskinfo -s "/dev/$disk")
+        [ "$serial" = "op-$name" ] || continue
+        [ -z "$found" ] || { echo "duplicate serial op-$name" >&2; exit 1; }
+        found=$disk
+    done
+    [ -n "$found" ] || { echo "missing private disk op-$name" >&2; exit 1; }
+    # Per-partition images have no partition table. In particular, reject
+    # the GPT root disk even when mount -p names it via /dev/gpt/rootfs.
+    if gpart show "$found" >/dev/null 2>&1; then
+        echo "refusing partitioned provider $found" >&2; exit 1
+    fi
+    # Reject any already mounted provider (including the VM root) as well.
+    if mount -p | awk -v d="/dev/$found" '$1 == d || index($1,d "p") == 1 {found=1} END {exit !found}'; then
+        echo "refusing mounted provider $found" >&2; exit 1
+    fi
+    [ ! -e "/dev/label/$name" ] || { echo "label already exists: $name" >&2; exit 1; }
+    glabel create "$name" "/dev/$found"
+    # devfs links resolve to only the fixed, explicitly unhidden label cdevs.
+    devfs rule -s 100 add path label unhide
+    devfs rule -s 100 add path "label/$name" mode 0600 unhide
+    devfs rule -s 100 add path "$name" unhide
+    devfs -m "$jroot/dev" rule -s 100 applyset
+    [ ! -e "$jroot/dev/$name" ] && [ ! -L "$jroot/dev/$name" ]
+    ln -s "label/$name" "$jroot/dev/$name"
+    jexec sony test -c "/dev/$name"
+    diskinfo "/dev/label/$name"
+    echo "retail-provider $name serial=op-$name provider=$found"
+done
+devfs rule -s 100 add path iccnvs4 unhide
+devfs -m "$jroot/dev" rule -s 100 applyset
+for dir in system system_ex preinst preinst2 system_data user eap_user update system_tmp; do
+    mkdir -p "$jroot/$dir"
+done
+# /mnt in the jail is distinct from the host's ISO mount through nullfs.
+# Sony must mount it itself; no mount permission or jail parameter changes.

@@ -1,6 +1,6 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * 22/378: confined nullfs and devfs mounts for SysCore and SceLncService.
+ * 22/378: confined retail UFS/tmpfs and SysCore/LNC nullfs/devfs mounts.
  * Evidence, supported subset and privilege scope: docs/research/t2-nmount.md.
  */
 #include <sys/param.h>
@@ -29,11 +29,17 @@
 #include <compat/orbis/orbis_proto.h>
 
 /* No unbounded allocation or user pointer is passed to the native mount. */
-#define SCE_MOUNT_IOVS 8
+#define SCE_MOUNT_IOVS 18
+#define SCE_MNT_VENDOR 0x10000000
+#define SCE_EXFAT_OPTS 0x3f0
+#define SCE_UFS_OPTS 0x7c00
+#define SCE_TMPFS_OPTS 0x38000
 struct sce_mount_options {
 	char type[MFSNAMELEN];
 	char path[MAXPATHLEN];
 	char from[MAXPATHLEN];
+	char mode[8], size[16], inodes[16];
+	bool disk, readonly;
 };
 
 /* Track the actual mount object at publication, never by a second namei.
@@ -222,7 +228,8 @@ sce_mount_release(bool release, struct thread *td)
 			    (base && strcmp(type, "nullfs") != 0) ||
 			    (dev && strcmp(type, "devfs") != 0) ||
 			    (!base && !dev && (!sce_mount_owned(mp) ||
-			    (strcmp(type, "nullfs") != 0 && strcmp(type, "devfs") != 0)))) {
+			    (strcmp(type, "nullfs") != 0 && strcmp(type, "devfs") != 0 &&
+		    strcmp(type, "ufs") != 0 && strcmp(type, "tmpfs") != 0)))) {
 				error = EBUSY;
 				break;
 			}
@@ -339,6 +346,134 @@ sce_mount_sandbox(const char *path)
 	    end[-1] >= '0' && end[-1] <= '9' && end[1] != '\0');
 }
 
+/* Firmware content must remain immutable for the executable identity walk. */
+static bool
+sce_mount_firmware(const struct sce_mount_options *opts)
+{
+	static const struct { const char *path, *from; } firmware[] = {
+		{ "/system", "/dev/da0x4.crypt" },
+		{ "/system_ex", "/dev/da0x5.crypt" },
+		{ "/preinst", "/dev/da0x0.crypt" },
+		{ "/preinst2", "/dev/da0x1.crypt" }
+	};
+	u_int i;
+
+	/* Either identity protects firmware, independently of type and flags.
+	 * Keep preinst2 immutable too, including when populated in later images. */
+	for (i = 0; i < nitems(firmware); i++)
+		if (strcmp(opts->path, firmware[i].path) == 0 ||
+		    strcmp(opts->from, firmware[i].from) == 0)
+			return (true);
+	return (false);
+}
+
+/* Fixed retail source/destination pairs, never a host disk or arbitrary /dev.
+ * All source lookups still use the jail's filtered devfs and pwd root. */
+static bool
+sce_mount_retail(const struct sce_mount_options *opts)
+{
+	static const struct { const char *path, *from; } disks[] = {
+		{ "/system", "/dev/da0x4.crypt" },
+		{ "/system_ex", "/dev/da0x5.crypt" },
+		{ "/preinst", "/dev/da0x0.crypt" },
+		{ "/preinst2", "/dev/da0x1.crypt" },
+		{ "/system_data", "/dev/da0x9.crypt" },
+		{ "/user", "/dev/da0x13.crypt" },
+		{ "/eap_user", "/dev/da0x14.crypt" },
+		{ "/update", "/dev/da0x12.crypt" }
+	};
+	u_int i;
+
+	for (i = 0; i < nitems(disks); i++)
+		if (strcmp(opts->path, disks[i].path) == 0 &&
+		    strcmp(opts->from, disks[i].from) == 0)
+			return (true);
+	return (false);
+}
+
+/* Sony options are bounded and consumed here, never passed to native UFS.
+ * NULL flags and exfat empty strings intentionally have distinct encodings. */
+static int
+sce_mount_parse(const struct iovec *iov, u_int count,
+    struct sce_mount_options *opts, u_int *seenp)
+{
+	static const struct {
+		const char *name, *value;
+		u_int bit;
+		bool nullok;
+	} extra[] = {
+		{ "large", "yes", 0x10, false },
+		{ "timezone", "static", 0x20, false },
+		{ "async", "", 0x40, false },
+		{ "ignoreacl", "", 0x80, false },
+		{ "dirmask", "511", 0x100, false },
+		{ "mask", "511", 0x200, false },
+		{ "alloc_policy", "zone", 0x400, false },
+		{ "nocrypt", "yes", 0x800, true },
+		{ "compressedfile", "yes", 0x1000, true },
+		{ "inhibit_rebuild", NULL, 0x2000, true },
+		{ "dry_run", NULL, 0x4000, true }
+	};
+	char name[24], buf[16], *value;
+	size_t size;
+	u_int i, j, bit, seen = 0;
+	int error;
+
+	for (i = 0; i < count; i += 2) {
+		error = sce_mount_string(&iov[i], name, sizeof(name));
+		if (error != 0)
+			return (error);
+		value = NULL;
+		size = 0;
+		if (strcmp(name, "fstype") == 0) {
+			bit = 1; value = opts->type; size = sizeof(opts->type);
+		} else if (strcmp(name, "fspath") == 0) {
+			bit = 2; value = opts->path; size = sizeof(opts->path);
+		} else if (strcmp(name, "from") == 0 || strcmp(name, "target") == 0) {
+			bit = 4; value = opts->from; size = sizeof(opts->from);
+		} else if (strcmp(name, "ro") == 0) {
+			bit = 8;
+			if (iov[i + 1].iov_len != 0)
+				return (EINVAL);
+		} else if (strcmp(name, "mode") == 0) {
+			bit = 0x8000; value = opts->mode; size = sizeof(opts->mode);
+		} else if (strcmp(name, "size") == 0) {
+			bit = 0x10000; value = opts->size; size = sizeof(opts->size);
+		} else if (strcmp(name, "inodes") == 0) {
+			bit = 0x20000; value = opts->inodes; size = sizeof(opts->inodes);
+		} else {
+			for (j = 0; j < nitems(extra); j++)
+				if (strcmp(name, extra[j].name) == 0)
+					break;
+			if (j == nitems(extra))
+				return (EINVAL);
+			bit = extra[j].bit;
+			if (extra[j].nullok && iov[i + 1].iov_base == NULL &&
+			    iov[i + 1].iov_len == 0) {
+				/* Accepted NULL flag. */
+			} else {
+				if (extra[j].value == NULL)
+					return (EINVAL);
+				error = sce_mount_string(&iov[i + 1], buf, sizeof(buf));
+				if (error != 0)
+					return (error);
+				if (strcmp(buf, extra[j].value) != 0)
+					return (EINVAL);
+			}
+		}
+		if ((seen & bit) != 0)
+			return (EINVAL);
+		seen |= bit;
+		if (value != NULL) {
+			error = sce_mount_string(&iov[i + 1], value, size);
+			if (error != 0)
+				return (error);
+		}
+	}
+	*seenp = seen;
+	return (0);
+}
+
 /* LNC's source-less devfs request has no ruleset/source controls.
  * Only a direct application's dev leaf is admitted, with no extra options. */
 static int
@@ -346,6 +481,48 @@ sce_mount_shape(struct sce_mount_options *opts, u_int seen, int flags)
 {
 	const char *leaf;
 	static const char prefix[] = "/mnt/sandbox/";
+
+	opts->readonly = sce_mount_firmware(opts);
+	/* Updates (including rw remounts) are never part of this adapter. */
+	if ((flags & MNT_UPDATE) != 0)
+		return (EINVAL);
+	if (strcmp(opts->type, "exfatfs") == 0 ||
+	    strcmp(opts->type, "ufs") == 0) {
+		if (!sce_mount_retail(opts))
+			return (EPERM);
+		if (strcmp(opts->type, "exfatfs") == 0) {
+			if ((flags & SCE_MNT_VENDOR) != 0 ||
+			    (seen != (7 | 0xf0) && seen != (7 | SCE_EXFAT_OPTS)))
+				return (EINVAL);
+			/* ADR-015: even E(update, flags=0) is read-only. */
+			opts->readonly = true;
+		} else {
+			if ((seen & 7) != 7 || (seen & ~(15 | SCE_UFS_OPTS)) != 0)
+				return (EINVAL);
+			/* P really mounts: mini explicitly unmounts before F. The
+			 * read-only native mount validates UFS without writing it. */
+			opts->readonly |= (seen & (8 | 0x4000)) != 0;
+		}
+		opts->disk = true;
+		return (0);
+	}
+	if ((flags & SCE_MNT_VENDOR) != 0)
+		return (EINVAL);
+	if (strcmp(opts->type, "tmpfs") == 0) {
+		if (flags != 0)
+			return (EINVAL);
+		if (seen == (3 | SCE_TMPFS_OPTS) &&
+		    strcmp(opts->path, "/system_tmp") == 0 &&
+		    strcmp(opts->mode, "755") == 0 &&
+		    strcmp(opts->size, "262144") == 0 &&
+		    strcmp(opts->inodes, "512") == 0)
+			return (0);
+		if (seen == (3 | 0x30000) && strcmp(opts->path, "/mnt") == 0 &&
+		    strcmp(opts->size, "524288") == 0 &&
+		    strcmp(opts->inodes, "2048") == 0)
+			return (0);
+		return (EINVAL);
+	}
 
 	if (strcmp(opts->type, "devfs") == 0) {
 		if (seen != 3 || flags != 0)
@@ -516,10 +693,8 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	char *global, *globalbuf;
 	struct ucred *saved, *mountcred;
 	struct pwd *pwd;
-	char name[16], *value;
 	char ruleset[6];
-	size_t size;
-	u_int i, bit, seen;
+	u_int seen;
 	int error, flags;
 	bool system;
 
@@ -533,7 +708,7 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	}
 	if (uap->iovcnt < 4 || uap->iovcnt > SCE_MOUNT_IOVS ||
 	    (uap->iovcnt & 1) != 0 ||
-	    (uap->flags & ~(MNT_RDONLY | MNT_NOSUID | MNT_NOEXEC)) != 0) {
+	    (uap->flags & ~(MNT_RDONLY | MNT_NOSUID | MNT_NOEXEC | SCE_MNT_VENDOR)) != 0) {
 		sce_unsupported(td, "nmount", "iovcnt %u flags %#x: EINVAL",
 		    uap->iovcnt, uap->flags);
 		return (EINVAL);
@@ -541,44 +716,8 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	opts = malloc(sizeof(*opts), M_TEMP, M_WAITOK | M_ZERO);
 	error = copyin(uap->iovp, iov, uap->iovcnt * sizeof(*iov));
 	seen = 0;
-	for (i = 0; error == 0 && i < uap->iovcnt; i += 2) {
-		error = sce_mount_string(&iov[i], name, sizeof(name));
-		if (error != 0)
-			break;
-		/* READ LNC processMount: ro is a flag pair, value {NULL, 0}.
-		 * Never copy or interpret an arbitrary value as a boolean. */
-		if (strcmp(name, "ro") == 0) {
-			if ((seen & 8) != 0 || iov[i + 1].iov_len != 0) {
-				error = EINVAL;
-				break;
-			}
-			seen |= 8;
-			continue;
-		}
-		if (strcmp(name, "fstype") == 0) {
-			bit = 1;
-			value = opts->type;
-			size = sizeof(opts->type);
-		} else if (strcmp(name, "fspath") == 0) {
-			bit = 2;
-			value = opts->path;
-			size = sizeof(opts->path);
-		} else if (strcmp(name, "from") == 0 || strcmp(name, "target") == 0) {
-			bit = 4;
-			value = opts->from;
-			size = sizeof(opts->from);
-		} else {
-			sce_unsupported(td, "nmount", "unknown option %s: EINVAL", name);
-			error = EINVAL;
-			break;
-		}
-		if ((seen & bit) != 0) {
-			error = EINVAL;
-			break;
-		}
-		seen |= bit;
-		error = sce_mount_string(&iov[i + 1], value, size);
-	}
+	if (error == 0)
+		error = sce_mount_parse(iov, uap->iovcnt, opts, &seen);
 	if (error == 0)
 		error = sce_mount_shape(opts, seen, uap->flags);
 	/* Borrowing prison0 must not discard the jail's device filtering.
@@ -617,7 +756,7 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	sandbox = destination = NULL;
 	optlist = NULL;
 	globalbuf = NULL;
-	vfsp = vfs_byname_kld(opts->type, td, &error);
+	vfsp = vfs_byname_kld(opts->disk ? "ufs" : opts->type, td, &error);
 	if (vfsp == NULL)
 		goto finish;
 	if (strcmp(opts->type, "nullfs") == 0) {
@@ -625,8 +764,9 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 		if (error != 0)
 			goto finish;
 	}
-	if (strcmp(opts->path, "/user/data") == 0) {
-		error = sce_mount_walk(pwd->pwd_rdir, "user/data", &destination);
+	if (opts->disk || strcmp(opts->type, "tmpfs") == 0 ||
+	    strcmp(opts->path, "/user/data") == 0) {
+		error = sce_mount_walk(pwd->pwd_rdir, opts->path + 1, &destination);
 	} else {
 		error = sce_mount_walk(pwd->pwd_rdir, "mnt/sandbox", &sandbox);
 		if (error == 0)
@@ -645,7 +785,8 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	}
 	/* Build only private, validated filesystem options. */
 	iov[0] = (struct iovec){ __DECONST(char *, "fstype"), 7 };
-	iov[1] = (struct iovec){ opts->type, strlen(opts->type) + 1 };
+	iov[1] = (struct iovec){ opts->disk ? "ufs" : opts->type,
+	    opts->disk ? 4 : strlen(opts->type) + 1 };
 	iov[2] = (struct iovec){ __DECONST(char *, "fspath"), 7 };
 	iov[3] = (struct iovec){ global, strlen(global) + 1 };
 	if (strcmp(opts->type, "devfs") == 0) {
@@ -658,6 +799,18 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	bzero(&auio, sizeof(auio));
 	auio.uio_iov = iov;
 	auio.uio_iovcnt = 6;
+	if (strcmp(opts->type, "tmpfs") == 0) {
+		iov[4] = (struct iovec){ "size", 5 };
+		iov[5] = (struct iovec){ opts->size, strlen(opts->size) + 1 };
+		iov[6] = (struct iovec){ "inodes", 7 };
+		iov[7] = (struct iovec){ opts->inodes, strlen(opts->inodes) + 1 };
+		auio.uio_iovcnt = 8;
+		if (opts->mode[0] != '\0') {
+			iov[8] = (struct iovec){ "mode", 5 };
+			iov[9] = (struct iovec){ opts->mode, strlen(opts->mode) + 1 };
+			auio.uio_iovcnt = 10;
+		}
+	}
 	auio.uio_segflg = UIO_SYSSPACE;
 	error = vfs_buildopts(&auio, &optlist);
 	if (error != 0)
@@ -673,7 +826,8 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	mountcred->cr_prison = &prison0;
 	prison_hold(&prison0);
 	td->td_ucred = mountcred;
-	flags = uap->flags | ((seen & 8) != 0 ? MNT_RDONLY : 0);
+	flags = (uap->flags & ~SCE_MNT_VENDOR) |
+	    ((opts->readonly || (seen & 8) != 0) ? MNT_RDONLY : 0);
 	/* Consumes this exact locked vnode and the vfsconf reference. */
 	error = sce_mount_vnode(td, vfsp, global, destination,
 	    (u_int)flags | MNT_NOSUID | MNT_NOCOVER, &optlist);

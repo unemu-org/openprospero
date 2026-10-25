@@ -75,7 +75,7 @@ class CpuPolicy(unittest.TestCase):
                 self.assertNotIn("s24.conf", result.stderr)
             # Stop immediately after the production guard on success: the
             # remaining script is for a real guest, not this host process.
-            guard = source.split("PROG=/system/sys/SceSysCore.elf", 1)[0]
+            guard = source.split("LAUNCH=direct", 1)[0]
             env = dict(env, CPU_TEST_VALUE="8", CPU_TEST_STATUS="0")
             result = subprocess.run(["sh"], input=guard + "echo GUARD-PASSED\n", env=env,
                                     capture_output=True, text=True, check=True)
@@ -87,6 +87,7 @@ class CpuPolicy(unittest.TestCase):
             image = Path(tmp, "image/openprospero.qcow2")
             image.parent.mkdir(); image.touch()
             args = SimpleNamespace(out=tmp, label="small", prog="/system/sys/SceSysCore.elf",
+                                   launch="direct", pre=[], firmware=tmp, module=None,
                                    wait=0, workaround=[])
             console = Mock()
             console.elapsed.return_value = 0.1

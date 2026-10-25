@@ -84,6 +84,9 @@ class LibkernelHarness:
         cls.lib = C.CDLL(str(directory / "test.so"))
         cls.lib.reset.argtypes = [C.c_char_p]
         cls.lib.exec_path.argtypes = [C.c_char_p]
+        cls.lib.node.argtypes = [C.c_char_p]
+        cls.lib.mount_over.argtypes = [C.c_char_p]
+        cls.lib.child.argtypes = [C.c_int, C.c_char_p, C.c_int]
         cls.lib.chosen.restype = C.c_char_p
 
     def profile(self, path):
@@ -132,6 +135,23 @@ class ExecLibkernel(LibkernelHarness, unittest.TestCase):
 
 class SystemServiceLibkernel(LibkernelHarness, unittest.TestCase):
     policy_text = (SCE.parents[3] / 'runtime/policies/authinfo.toml').read_text()
+
+    def test_runtime_selection_after_mount_crosses_nullfs_view(self):
+        for name, filename, runtime in ((b'system', b'SceSysCore.elf', b'libkernel_sys'),
+                                        (b'system', b'unknown.elf', b'libkernel')):
+            with self.subTest(filename=filename):
+                self.lib.reset(b'/')
+                jail = self.lib.mount_over(b'/jails/sony')
+                self.lib.lower(jail, self.lib.node(b'/'))
+                self.lib.set_root(jail)
+                covered = self.lib.child(jail, name, 2)
+                self.lib.lower(covered, self.lib.node(b'/' + name))
+                filesystem = self.lib.mount_vnode(covered)
+                exe = self.lib.child(self.lib.child(filesystem, b'sys', 2), filename, 1)
+                self.lib.exec_vnode(exe)
+                self.assertEqual(self.lib.load(1, 0, 0, 0), 0)
+                self.assertEqual(self.lib.chosen(), b'/system/common/lib/' + runtime + b'.sprx')
+                self.assertEqual(self.lib.held(), 0)
 
     def test_service_then_unknown_child_uses_its_own_exec_profile(self):
         self.profile(b'/system/sys/SceSysCore.elf')

@@ -18,7 +18,7 @@ FREEBSD = Path(os.environ.get("FREEBSD_SRC", "~/src/orbkit-dev/freebsd-src")).ex
 class Nmount(unittest.TestCase):
     def test_production_string_validation_keeps_error_diagnostics_terminated(self):
         production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
-        helpers = production[production.index("static int\nsce_mount_string"):production.index(
+        helpers = production[production.index("#define SCE_MOUNT_IOVS"):production.index("/* Track")] + production[production.index("static int\nsce_mount_string"):production.index(
             "/* LNC creates the mountpoint beforehand")]
         shim = r'''#include <assert.h>
 #include <stdbool.h>
@@ -27,7 +27,10 @@ class Nmount(unittest.TestCase):
 #include <string.h>
 #include <sys/types.h>
 #include <sys/uio.h>
-struct sce_mount_options { char type[16], path[1024], from[1024]; };
+#define MFSNAMELEN 16
+#define MAXPATHLEN 1024
+#define MNT_UPDATE 0x10000
+#define nitems(a) (sizeof(a)/sizeof((a)[0]))
 static int fault;
 static int copyin(const void *src, void *dst, size_t n)
 {
@@ -64,7 +67,7 @@ int main(void)
     assert(!sce_mount_path("/tmp/white space") && !sce_mount_path("/tmp/line\nname"));
     assert(!sce_mount_path("/tmp/tab\tname"));
     assert(!sce_mount_path("/jails/sony/data") && !sce_mount_path("/a/./b"));
-    struct sce_mount_options opts = {"devfs", "/mnt/sandbox/NPXS20001_000/dev", ""};
+    struct sce_mount_options opts = {.type="devfs", .path="/mnt/sandbox/NPXS20001_000/dev"};
     assert(sce_mount_shape(&opts, 3, 0) == 0 && !opts.from[0]);
     for (int flags = 1; flags <= 8; flags <<= 1)
         assert(sce_mount_shape(&opts, 3, flags) == EINVAL);
@@ -96,7 +99,70 @@ int main(void)
     }
     strcpy(opts.type, "tmpfs");
     assert(sce_mount_shape(&opts, 3, 0) == EINVAL);
-    assert(sce_mount_shape(&opts, 7, 0) == EOPNOTSUPP);
+    assert(sce_mount_shape(&opts, 7, 0) == EINVAL);
+    const char *e[] = {"fstype","exfatfs","fspath","/system","from","/dev/da0x4.crypt",
+        "large","yes","timezone","static","async","","ignoreacl","","dirmask","511","mask","511"};
+    struct iovec ev[18]; unsigned seen;
+    for (unsigned i=0;i<18;i++) ev[i]=(struct iovec){(void *)e[i],strlen(e[i])+1};
+    memset(&opts,0,sizeof(opts));
+    assert(!sce_mount_parse(ev,18,&opts,&seen));
+    assert(!sce_mount_shape(&opts,seen,1) && opts.disk && opts.readonly);
+    assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR)==EINVAL);
+    assert(!sce_mount_parse(ev,14,&opts,&seen) && !sce_mount_shape(&opts,seen,0));
+    ev[11]=(struct iovec){NULL,0};
+    assert(sce_mount_parse(ev,18,&opts,&seen)==EINVAL); /* NULL != empty */
+    ev[11]=(struct iovec){(void *)"",1};
+    ev[17]=(struct iovec){(void *)"755",4};
+    assert(sce_mount_parse(ev,18,&opts,&seen)==EINVAL);
+    ev[17]=(struct iovec){(void *)"511",4};
+    ev[16]=ev[14]; assert(sce_mount_parse(ev,18,&opts,&seen)==EINVAL); /* duplicate */
+    const char *p[] = {"fstype","ufs","fspath","/user","from","/dev/da0x13.crypt",
+        "alloc_policy","zone","nocrypt",NULL,"compressedfile",NULL,
+        "inhibit_rebuild",NULL,"dry_run",NULL};
+    for (unsigned i=0;i<16;i++) ev[i]=(struct iovec){(void *)p[i],p[i]?strlen(p[i])+1:0};
+    memset(&opts,0,sizeof(opts));
+    assert(!sce_mount_parse(ev,16,&opts,&seen));
+    assert(!sce_mount_shape(&opts,seen,SCE_MNT_VENDOR) && opts.disk && opts.readonly);
+    ev[15]=(struct iovec){(void *)"",1};
+    assert(sce_mount_parse(ev,16,&opts,&seen)==EINVAL); /* dry_run must be NULL */
+    ev[9]=ev[11]=(struct iovec){(void *)"yes",4};
+    for (unsigned count=12; count>=6; count-=2) {
+        memset(&opts,0,sizeof(opts));
+        assert(!sce_mount_parse(ev,count,&opts,&seen));
+        assert(!sce_mount_shape(&opts,seen,SCE_MNT_VENDOR) && opts.disk && !opts.readonly);
+    }
+    strcpy(opts.from,"/dev/vtbd0");
+    assert(sce_mount_shape(&opts,7,SCE_MNT_VENDOR)==EPERM);
+    strcpy(opts.from,"/dev/da0x9.crypt"); /* wrong retail pair */
+    assert(sce_mount_shape(&opts,7,SCE_MNT_VENDOR)==EPERM);
+    strcpy(opts.from,"/dev/da0x13.crypt"); strcpy(opts.path,"/user/../system");
+    assert(sce_mount_shape(&opts,7,SCE_MNT_VENDOR)==EPERM);
+    const char *firmware[][2] = {{"/system", "/dev/da0x4.crypt"},
+        {"/system_ex", "/dev/da0x5.crypt"}, {"/preinst", "/dev/da0x0.crypt"},
+        {"/preinst2", "/dev/da0x1.crypt"}};
+    for (unsigned i=0; i<nitems(firmware); i++) {
+        strcpy(opts.type,"ufs"); strcpy(opts.path,firmware[i][0]);
+        strcpy(opts.from,firmware[i][1]);
+        for (unsigned flags=0; flags<=SCE_MNT_VENDOR; flags+=SCE_MNT_VENDOR) {
+            assert(!sce_mount_shape(&opts,7,flags) && opts.readonly);
+            assert(!sce_mount_shape(&opts,15,flags) && opts.readonly);
+            assert(sce_mount_shape(&opts,7,flags|MNT_UPDATE)==EINVAL);
+        }
+        /* Protect either identity even if pair admission changes later. */
+        strcpy(opts.path,"/user");
+        assert(sce_mount_firmware(&opts));
+        assert(sce_mount_shape(&opts,7,0)==EPERM);
+        strcpy(opts.path,firmware[i][0]); strcpy(opts.from,"/dev/da0x13.crypt");
+        assert(sce_mount_firmware(&opts));
+        assert(sce_mount_shape(&opts,7,0)==EPERM);
+    }
+    const char *t[] = {"fstype","tmpfs","fspath","/system_tmp","mode","755",
+        "size","262144","inodes","512"};
+    for (unsigned i=0;i<10;i++) ev[i]=(struct iovec){(void *)t[i],strlen(t[i])+1};
+    memset(&opts,0,sizeof(opts));
+    assert(!sce_mount_parse(ev,10,&opts,&seen) && !sce_mount_shape(&opts,seen,0));
+    assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR)==EINVAL);
+    strcpy(opts.size,"999999999"); assert(sce_mount_shape(&opts,seen,0)==EINVAL);
     return 0;
 }
 '''
@@ -398,6 +464,7 @@ exec /bin/cp "$@"
         self.assertIn(tuple(unmount["test"].split("#")), plan.anchors)
         self.assertEqual(run.select_groups(["22"], plan, records), {"setup", "nmount"})
         subprocess.run(["sh", "-n", str(REPO / "tests/orbis/nmount_guest.sh")], check=True)
+        subprocess.run(["sh", "-n", str(REPO / "tests/orbis/firmware_mount_guest.sh")], check=True)
 
 
 if __name__ == "__main__":

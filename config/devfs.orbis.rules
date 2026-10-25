@@ -61,3 +61,27 @@ add path hid unhide
 add path gc unhide
 add path gbase unhide
 add path dce unhide
+
+# ADR-015: only private, serial-verified GEOM labels; never vtbd*/da*/gpt/*.
+add path iccnvs4 unhide
+add path label unhide
+add path label/da0x0.crypt mode 0600 unhide
+add path da0x0.crypt unhide
+add path label/da0x1.crypt mode 0600 unhide
+add path da0x1.crypt unhide
+add path label/da0x4.crypt mode 0600 unhide
+add path da0x4.crypt unhide
+add path label/da0x5.crypt mode 0600 unhide
+add path da0x5.crypt unhide
+add path label/da0x9.crypt mode 0600 unhide
+add path da0x9.crypt unhide
+add path label/da0x12.crypt mode 0600 unhide
+add path da0x12.crypt unhide
+add path label/da0x13.crypt mode 0600 unhide
+add path da0x13.crypt unhide
+add path label/da0x14.crypt mode 0600 unhide
+add path da0x14.crypt unhide
+add path label/da0x8 mode 0600 unhide
+add path da0x8 unhide
+add path label/da0x15 mode 0600 unhide
+add path da0x15 unhide

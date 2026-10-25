@@ -82,7 +82,7 @@ struct evf_object {
 	u_int refs, nwaiters, handles;
 	uint32_t attr;
 	uint64_t bits;
-	bool live, boot;
+	bool live, boot, observed;
 	char name[EVF_NAME_MAX];
 	TAILQ_HEAD(, evf_waiter) waiters;
 };
@@ -93,8 +93,9 @@ struct evf_handle {
 	uint32_t id;
 	bool creator;
 };
-/* READ: exists before Sony services. ASSUMED: domain-owned, undeletable,
- * FIFO/multiple. No readiness bits are invented; ShellCore sets them. */
+/* ASSUMED fallback for direct service launches: domain-owned, undeletable,
+ * FIFO/multiple. READ mini-syscore +0x1365 creates the real flag (0x121, 0).
+ * A system creator may replace an unused fallback below. No preset bits. */
 static const struct {
 	const char *name;
 	uint32_t attr;
@@ -423,6 +424,7 @@ evf_publish(struct thread *td, struct evf_handle *h, struct sce_evf_owner *o,
 	h->id = o->domain->next_id++;
 	v->handles++;
 	v->refs++;
+	v->observed = true;
 	TAILQ_INSERT_TAIL(&o->domain->handles, h, link);
 	td->td_retval[0] = h->id;
 }
@@ -430,11 +432,13 @@ evf_publish(struct thread *td, struct evf_handle *h, struct sce_evf_owner *o,
 int
 sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 {
+	struct sce_proc *sp;
 	struct sce_evf_owner *o;
 	struct evf_domain *d;
-	struct evf_object *v;
+	struct evf_object *v, *fallback;
 	struct evf_handle *h;
 	char name[EVF_NAME_MAX];
+	bool system;
 	int error;
 
 	if (td->td_proc->p_sysent != sce_exec_sysvec)
@@ -445,6 +449,10 @@ sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 	error = copyinstr(uap->name, name, sizeof(name), NULL);
 	if (error != 0)
 		return (error);
+	sp = sce_proc_get(td->td_proc);
+	sx_slock(&sp->lock);
+	system = !sp->title && sp->ptype == 2;
+	sx_sunlock(&sp->lock);
 	o = evf_owner(td);
 	d = o->domain;
 	error = evf_reserve(o, 2);
@@ -460,6 +468,22 @@ sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 	strcpy(v->name, name);
 	TAILQ_INIT(&v->waiters);
 	mtx_lock(&d->lock);
+	/* READ: the original launcher creates, rather than opens, the boot
+	 * flag. ASSUMED bridge for the older direct-launch fallback: only a
+	 * listed system image can replace a never-used, zero-bit placeholder.
+	 * Never reset an observed flag or steal a creator; normal duplicate
+	 * create still fails. Both publication and credit transfer are atomic.
+	 * Keep the new object's real creator/delete/exit semantics. */
+	fallback = (uap->attr & EVF_ATTR_SHARED) != 0 ?
+	    evf_named(d, name) : NULL;
+	if (!o->dead && d->next_id <= INT_MAX && system &&
+	    uap->bits == 0 && fallback != NULL && fallback->boot &&
+	    !fallback->observed &&
+	    fallback->refs == 1 && fallback->handles == 0 &&
+	    fallback->nwaiters == 0 && fallback->bits == 0) {
+		evf_kill(fallback);
+		evf_drop(fallback);
+	}
 	/* Revalidate after sleeping, serialize duplicate-name publication. */
 	error = o->dead ? ESRCH :
 	    (uap->attr & EVF_ATTR_SHARED) != 0 && evf_named(d, name) != NULL ?
@@ -469,7 +493,11 @@ sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 		TAILQ_INSERT_TAIL(&d->objects, v, link);
 		evf_publish(td, h, o, v, true);
 	}
+	/* Success transferred o to h; concurrent exec can retire it as soon as
+	 * we unlock. Pin the domain independently through garbage collection. */
+	refcount_acquire(&d->refs);
 	mtx_unlock(&d->lock);
+	evf_gc(d);
 	if (error != 0) {
 		free(h, M_EVF);
 		free(v, M_EVF);
@@ -479,6 +507,7 @@ sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 		mtx_unlock(&d->lock);
 		evf_owner_drop(o);
 	}
+	evf_domain_drop(d);
 	return (error);
 }
 

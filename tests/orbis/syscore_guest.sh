@@ -1,10 +1,11 @@
 #!/bin/sh
-# S24 (op-mol.3): one exploratory start of the original SceSysCore in the jail "sony".
+# S24: direct SysCore launch, or opt-in original mini-syscore boot in "sony".
 # Run by tests/orbis/syscore_explore.py from a read-only ISO mounted at /mnt, as root in prison0,
 # with stdout on the result port (/dev/cuau1). NOT part of the gate (tests/orbis/run.py).
 #
 # /mnt/s24.conf sets:
-#   PROG         the Sony executable to start in the jail (default /system/sys/SceSysCore.elf)
+#   LAUNCH       direct (default) or mini (original supervisor, storage required)
+#   PROG         the Sony executable to start (default /system/sys/SceSysCore.elf)
 #   WAIT         seconds to let it run (bounded; it is killed afterwards)
 #   WORKAROUNDS  space-separated names of environment workarounds (case below); each one is
 #                recorded in the output, because it changes what the run shows
@@ -27,6 +28,7 @@ if [ "$ncpu" -lt 8 ]; then
 	echo "=== end ==="
 	exit 1
 fi
+LAUNCH=direct
 PROG=/system/sys/SceSysCore.elf
 WAIT=60
 WORKAROUNDS=
@@ -36,6 +38,14 @@ NP_SNAPSHOT=0
 EVF_NAMES=SceBootStatusFlags,SceAvSettingEvf
 EVF_ALL_OPS=0
 . /mnt/s24.conf
+case $LAUNCH in
+mini)
+    if [ "$PROG" != /mini-syscore.elf ] || [ -n "$PRE" ]; then
+        echo 'ERROR: mini-syscore must own SysAvControl and SysCore launches'; exit 2
+    fi ;;
+direct) ;;
+*) echo "ERROR: unknown launch mode $LAUNCH"; exit 2 ;;
+esac
 J=/jails/sony
 R=/tmp/s24          # host-side results
 W=/tmp/s24w         # the process's cwd and core directory (same path in the jail: nullfs of /)
@@ -43,7 +53,7 @@ rm -rf $R $W; mkdir -p $R $W
 
 uname -v
 sha256 /boot/kernel/orbis.ko
-echo "prog=$PROG wait=$WAIT workarounds=$WORKAROUNDS"
+echo "launch=$LAUNCH prog=$PROG wait=$WAIT workarounds=$WORKAROUNDS"
 echo "evf-names=$EVF_NAMES evf-all-ops=$EVF_ALL_OPS"
 # op-mol.34: record the actual network namespace before Sony startup. S24
 # must use the rebuilt image; inherited host networking cannot exercise r39's fix.
@@ -70,6 +80,9 @@ for w in $WORKAROUNDS; do
 	*)	echo "unknown workaround $w"; exit 2 ;;
 	esac
 done
+if [ "$LAUNCH" = mini ]; then
+    sh /mnt/retail-storage.sh || exit 1
+fi
 ls -la $J/dev | head -40
 JID=$(jls -j sony jid)
 DRAIN_PIDS=$(pgrep -j sony -f -x '/bin/cat -u')
@@ -121,7 +134,24 @@ syscall:orbis::entry {
 	self->a0 = arg0; self->a1 = arg1; self->a2 = arg2; self->a3 = arg3; self->a4 = arg4;
 	self->a5 = arg5;
 }
+/* The old stat decoder elides arguments; use the actual userspace register. */
+syscall:orbis::entry /probefunc == "compat11.stat"/ { self->a0 = uregs[R_RDI]; }
 syscall:orbis::entry { @calls[execname, probefunc] = count(); }
+/* READ mini-syscore spawn provenance. Record successful calls as well as
+ * failures; fd inventory alone cannot prove who installed the AV channel. */
+syscall:orbis::return
+/probefunc == "socketpair" && errno == 0/ {
+ this->fds = (int *)copyin(self->a3, 8);
+ printf("%6d %d %s socketpair domain %d type %d protocol %d -> %d %d\n",
+     (timestamp-t0)/1000000, pid, execname, self->a0, self->a1, self->a2,
+     this->fds[0], this->fds[1]);
+}
+syscall:orbis::return
+/probefunc == "orbis_rdup" || probefunc == "dup2" || probefunc == "wait4"/ {
+ printf("%6d %d %s handoff %s(0x%x, 0x%x) = %d errno %d\n",
+     (timestamp-t0)/1000000, pid, execname, probefunc,
+     self->a0, self->a1, (int)arg0, errno);
+}
 /* Missing slots have no systrace argument decoder. Read the amd64 syscall
  * registers so #251's zero argN values cannot be mistaken for rfork flags.
  * Keep the live names too, for the implementation re-run. RIP identifies the
@@ -203,6 +233,13 @@ syscall:orbis::return
     probefunc == "compat11.fstatat" || probefunc == "unlinkat")/ {
 	printf("%6d %d %s path %s(%d, \"%s\") = %d errno %d\n", (timestamp - t0) / 1000000, pid,
 	    execname, probefunc, (int)self->a0, copyinstr(self->a1), (int)arg0, errno);
+}
+syscall:orbis::return
+/probefunc == "orbis_nmount" || probefunc == "nmount" ||
+ probefunc == "orbis_unmount" || probefunc == "unmount"/ {
+ printf("%6d %d %s storage %s iov/path 0x%x count/flags 0x%x flags 0x%x = %d errno %d\n",
+     (timestamp-t0)/1000000, pid, execname, probefunc,
+     self->a0, self->a1, self->a2, (int)arg0, errno);
 }
 /* Sony semaphores (549-556): args from registers, systrace has no layout for them */
 syscall:orbis::entry /probefunc == "#549" || probefunc == "#550" || probefunc == "#551" ||
@@ -306,6 +343,9 @@ for pre_file in $PRE_FILES; do
 	cp -f "${pre_file%:*}" "${pre_file##*:}" || exit 1
 	chmod 755 "${pre_file##*:}"
 done
+if [ "$LAUNCH" = mini ]; then
+	sha256 /mini-syscore.elf /SceSysAvControl.elf /system/sys/SceSysCore.elf
+fi
 # Original firmware prelaunch, explicit in the run config and trace. No
 # synthetic endpoint or Sony state mutation; all jail processes are cleaned.
 pre_n=0
@@ -381,6 +421,12 @@ echo "waited=$t prog-alive=$alive"
 
 echo "=== final ==="
 snap final
+if [ "$LAUNCH" = mini ]; then
+    echo '--- retail mounts (host paths, native flags)'
+    mount -p | awk '$2 ~ /^\/jails\/sony(\/|$)/'
+    echo '--- retail statfs from Sony jail'
+    jexec sony df -k /system /system_ex /preinst /preinst2 /system_data /user /eap_user /update
+fi
 sysctl -n kern.sce.dynlib_maps
 echo "np-snapshot-phase=final"
 np_snapshot
@@ -445,6 +491,6 @@ for c in $W/*.core; do
 done
 echo "=== files ==="
 for d in /user /system_data /data /system_tmp; do
-	[ -e $d ] && find $d -ls 2>&1 | head -40
+	[ -e "$J$d" ] && find "$J$d" -ls 2>&1 | head -40
 done
 echo "=== end ==="

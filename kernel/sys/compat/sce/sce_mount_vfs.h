@@ -38,7 +38,7 @@
 
 /* Narrow adaptation of FreeBSD kern/vfs_mount.c:vfs_domount_first.
  * kernel_mount() re-resolves fspath with FOLLOW; this entry consumes an already
- * confined, referenced, locked vnode. Only the validated nullfs/devfs subset
+ * confined, referenced, locked vnode. Only the validated Sony mount subset
  * calls it. Keep native rollback, mount busy/seqc protocol and VFS events.
  */
 #include <sys/devctl.h>

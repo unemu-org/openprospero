@@ -802,7 +802,17 @@
 		    pid_t pid
 		);
 	}
-311-325	AUE_NULL	UNIMPL	nosys
+311-323	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1230]
+324	AUE_MLOCKALL	NOPROTO {
+		int mlockall(
+		    int how
+		);
+	}
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1250]
+325	AUE_MUNLOCKALL	NOPROTO {
+		int munlockall(void);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.Qsxbb+aty0U
 326	AUE_GETCWD	NOPROTO {
 		int __getcwd(

@@ -228,12 +228,15 @@ void reset(const char *root) {
 }
 /* Mount a new file system root over the directory at path: the root (VV_ROOT, no parent)
  * covers it; its own children are created with mounted_child(). */
-int mount_over(const char *path) {
- struct vnode *covered = walk(path, 1), *r = &vnodes[nv++];
+int mount_vnode(int idx) {
+ struct vnode *covered = &vnodes[idx], *r = &vnodes[nv++];
  struct mount *m = &mounts[nmounts++];
  memset(r, 0, sizeof(*r)); r->v_type = VDIR; r->v_vflag = VV_ROOT; r->v_mount = m;
  m->mnt_vnodecovered = covered; covered->v_mountedhere = m;
  return (int)(r - vnodes);
+}
+int mount_over(const char *path) {
+ return mount_vnode((int)(walk(path, 1) - vnodes));
 }
 int child(int dir, const char *name, int type) {
  struct vnode *c = &vnodes[nv++];
@@ -535,6 +538,53 @@ class SystemServiceIdentity(AuthinfoHarness, unittest.TestCase):
                 self.assert_profile(profile)
                 self.assertEqual(bool(self.lib.title()), profile is DEFAULT)
                 self.assertEqual(self.lib.held(), 0)
+
+    def test_native_filesystem_above_nullfs_jail_keeps_backing_identity(self):
+        # ADR-015: UFS /system covers a nullfs vnode. Its view parents lead
+        # to /jails/sony, whereas its backing parent is the policy's /system.
+        for backing_root in (b'/', b'/tree'):
+            for filename, expected in ((b'SceSysCore.elf', 0x3800000000000007),
+                                       (b'unknown.elf', 0)):
+                with self.subTest(root=backing_root, filename=filename):
+                    self.lib.reset(b'/')
+                    jail = self.lib.mount_over(b'/jails/sony')
+                    self.lib.lower(jail, self.lib.node(backing_root))
+                    self.lib.set_root(jail)
+                    covered = self.lib.child(jail, b'system', 2)
+                    source = backing_root.rstrip(b'/') + b'/system'
+                    self.lib.lower(covered, self.lib.node(source))
+                    filesystem = self.lib.mount_vnode(covered)
+                    exe = self.lib.child(self.lib.child(filesystem, b'sys', 2), filename, 1)
+                    self.lib.exec_vnode(exe)
+                    rc, raw = self.read(0)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(int.from_bytes(raw[:8], 'little'), expected)
+                    self.assertEqual(bool(self.lib.title()), expected == 0)
+                    flags = C.c_uint32()
+                    self.assertEqual(self.lib.ptflags(C.byref(flags)), 0)
+                    self.assertEqual(flags.value, 0x20 if expected else 0)
+                    self.assertEqual((self.lib.held(), self.lib.logged()), (0, 0))
+
+    def test_mount_crossing_backing_failures_do_not_grant_system_identity(self):
+        for failure in ('error', 'missing', 'outside'):
+            with self.subTest(failure=failure):
+                self.lib.reset(b'/')
+                jail = self.lib.mount_over(b'/jails/sony')
+                self.lib.lower(jail, self.lib.node(b'/tree'))
+                self.lib.set_root(jail)
+                covered = self.lib.child(jail, b'system', 2)
+                self.lib.lower(covered, self.lib.node(b'/tree/system'))
+                if failure == 'error':
+                    self.lib.lower_fail(covered)
+                elif failure == 'missing':
+                    self.lib.lower_missing(covered)
+                else:
+                    self.lib.lower(covered, self.lib.node(b'/outside/system'))
+                filesystem = self.lib.mount_vnode(covered)
+                exe = self.lib.child(self.lib.child(filesystem, b'sys', 2), b'SceSysCore.elf', 1)
+                self.lib.exec_vnode(exe)
+                self.assert_profile(DEFAULT)
+                self.assertEqual((self.lib.held(), self.lib.logged()), (0, 1))
 
     def test_backing_resolution_failures_default_and_release_references(self):
         for failing, missing in (('file', False), ('root', False),

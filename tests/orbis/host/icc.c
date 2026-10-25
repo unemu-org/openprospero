@@ -17,10 +17,10 @@ int main(void)
     const uint8_t boot[256]={[1]=1}, zero=0, usb=1;
     uint8_t history[16]={0};
     struct handle handle={0};current_file=&handle;curthread=&td;
-    for (int i=1;i<=4;i++) {
+    for (int i=1;i<=5;i++) {
         int old=destroyed;fail_make=i;
         assert(sce_icc_load()==EEXIST && mutexes==0 && destroyed==old+i-1);
-        for (unsigned j=0;j<4;j++) assert(!sce_icc_devs[j]);
+        for (unsigned j=0;j<5;j++) assert(!sce_icc_devs[j]);
     }
     fail_make=0;assert(!sce_icc_load() && mutexes==1);
     for (unsigned kind=0;kind<4;kind++) {
@@ -46,6 +46,13 @@ int main(void)
             assert(b[0]==0x12 && b[1]==(selector==0 ? 1 : 0) && b[2]==selector && b[3]==0x34);
         }
     }
+    uint8_t nvs = 0xa5;
+    struct uio nu = {.uio_td=&td,.uio_resid=1,.uio_offset=0x22,.buffer=&nvs};
+    assert(!sce_icc_stream(&nodes[ICC_NVS4],&nu,0) && nvs==0 && nu.uio_resid==0);
+    nu.uio_resid=1; assert(!sce_icc_stream(&nodes[ICC_NVS4],&nu,0) && nu.uio_resid==1);
+    nu.uio_offset=0; assert(sce_icc_stream(&nodes[ICC_NVS4],&nu,0)==ENXIO);
+    nu.uio_offset=0x22; nu.uio_td=&native_td;
+    assert(sce_icc_stream(&nodes[ICC_NVS4],&nu,0)==EPERM);
     assert(logs==0);
     const u_long commands[]={0xc0019901,0x80029204,0x80019c03,0x80019c07,
         0x80019501,0x20009506,0x20009507,0x20009508,0x20009509,0x2000950a,
@@ -87,7 +94,7 @@ int main(void)
     assert(sce_icc_ioctl(&nodes[1],0xc0029204,(char *)bytes,0,&td)==ENOTTY && logs==before+1);
     assert(strstr(last_log,"0xc0029204") && strstr(last_log,"size 2") && strstr(last_log,"ENOTTY"));
     assert(!memcmp(bytes,saved,sizeof(bytes)));
-    struct uio uio={&td,4};
+    struct uio uio={.uio_td=&td,.uio_resid=4};
     for (unsigned kind=0;kind<4;kind++) {
         assert(sce_icc_stream(&nodes[kind],&uio,0)==ENODEV && uio.uio_resid==4);
         assert(sce_icc_write(&nodes[kind],&uio,0)==ENOTTY);

@@ -1,0 +1,139 @@
+"""S24 defaults to the original mini-syscore boot and keeps direct launch for comparison."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import syscore_explore as s24
+
+subprocess_run = subprocess.run
+
+
+class MiniSyscoreLaunch(unittest.TestCase):
+    def args(self, **kwargs):
+        return argparse.Namespace(**dict(dict(launch="direct", prog=None, pre=[]), **kwargs))
+
+    def test_direct_explicit_and_mini_without_launch_attribute(self):
+        self.assertEqual(s24.launch_config(self.args()),
+                         ("direct", "/system/sys/SceSysCore.elf", ()))
+        args=self.args()
+        del args.launch
+        self.assertEqual(s24.launch_config(args),
+                         ("mini", "/mini-syscore.elf", ("/mini-syscore.elf", "/SceSysAvControl.elf")))
+
+    def test_cli_defaults_to_mini_and_accepts_explicit_direct(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for option, expected in (([], "mini"), (["--launch", "direct"], "direct")):
+                argv = ["syscore_explore.py", "--out", tmp, "run", "--label", "test"] + option
+                with patch.object(s24.sys, "argv", argv), patch.object(s24, "run", return_value=0) as run:
+                    self.assertEqual(s24.main(), 0)
+                self.assertEqual(run.call_args.args[0].launch, expected)
+
+    def test_original_supervisor_is_opt_in_and_owns_both_services(self):
+        self.assertEqual(s24.launch_config(self.args(launch="mini")), (
+            "mini", "/mini-syscore.elf", ("/mini-syscore.elf", "/SceSysAvControl.elf")))
+        for args in (self.args(launch="mini", pre=["/SceSysAvControl.elf:3"]),
+                     self.args(launch="mini", prog="/system/sys/SceSysCore.elf")):
+            with self.assertRaisesRegex(ValueError, "require --launch direct"):
+                s24.launch_config(args)
+
+    def test_direct_comparison_retains_prelaunch_and_custom_program(self):
+        self.assertEqual(s24.launch_config(self.args(launch="direct", pre=["/SceSysAvControl.elf:3"])),
+                         ("direct", "/system/sys/SceSysCore.elf", ("/SceSysAvControl.elf",)))
+        self.assertEqual(s24.launch_config(self.args(launch="direct", prog="/own.elf"))[1], "/own.elf")
+
+    def test_staging_preserves_original_bytes_and_requires_mini_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fw, iso = Path(tmp, "fw"), Path(tmp, "iso")
+            fw.mkdir(); iso.mkdir()
+            for name in ("mini-syscore.elf", "SceSysAvControl.elf"):
+                (fw / name).write_bytes(b"original-" + name.encode())
+            paths=s24.launch_config(self.args(launch="mini"))[2]
+            files=s24.stage_launch_files(fw,iso,paths+paths)
+            self.assertEqual(files,["/mnt/launch-0.elf:/mini-syscore.elf",
+                                    "/mnt/launch-1.elf:/SceSysAvControl.elf"])
+            for index,path in enumerate(paths):
+                self.assertEqual((iso/f"launch-{index}.elf").read_bytes(),
+                                 (fw/path.lstrip("/")).read_bytes())
+            with self.assertRaisesRegex(ValueError,"missing original firmware"):
+                s24.stage_launch_files(fw,iso,("/absent.elf",))
+            self.assertEqual(s24.stage_launch_files(fw,iso,("/in-image.elf",),required=False),[])
+
+    def test_guest_shell_syntax(self):
+        subprocess.run(["sh","-n",str(Path(s24.HERE,"syscore_guest.sh"))],check=True)
+
+    def test_module_is_installed_in_a_private_overlay_before_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp)
+            img=d/"source.raw"
+            module=d/"orbis.ko"
+            module.write_bytes(b"new built module")
+            digest=hashlib.sha256(module.read_bytes()).hexdigest()
+            with patch.object(s24.subprocess,"run") as run, patch.object(s24,"Console") as console:
+                console.return_value.expect.return_value = re.search(
+                    rb"([0-9a-f]{64})", digest.encode())
+                result=s24.prepare_module(img,d/"guest.iso",d,module)
+            self.assertEqual(result,d/"boot.qcow2")
+            self.assertEqual(run.call_args.args[0], ["qemu-img","create","-f","qcow2","-F",
+                             "raw","-b",str(img.resolve()),str(result)])
+            env=console.call_args.kwargs["env"]
+            self.assertEqual(env["IMAGE"],str(result))
+            self.assertEqual(env["PERSIST"],"1")
+            sent="".join(call.args[0] for call in console.return_value.send.call_args_list)
+            self.assertIn("cp -f /mnt/orbis.ko /boot/kernel/orbis.ko",sent)
+            self.assertIn("poweroff",sent)
+            console.return_value.quit.assert_called_once()
+
+    def test_module_install_rejects_echo_failures_and_stale_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            module = d / "orbis.ko"
+            module.write_bytes(b"built module")
+            digest = hashlib.sha256(module.read_bytes()).hexdigest()
+            bindir = d / "bin"
+            bindir.mkdir()
+            for name in ("mount", "cp", "umount", "sync", "sha256"):
+                script = bindir / name
+                script.write_text('#!/bin/sh\n[ "$FAIL" != "' + name + '" ] || exit 1\n' +
+                                  ('printf "%s\\n" "$DIGEST"\n' if name == "sha256" else 'exit 0\n'))
+                script.chmod(0o755)
+            for fail, actual in (("mount", digest), ("cp", digest), ("umount", digest),
+                                 ("sync", digest), ("sha256", digest), ("", "0" * 64), ("", digest)):
+                with self.subTest(fail=fail, actual=actual), patch.object(
+                        s24.subprocess, "run"), patch.object(s24, "Console") as console, patch.object(
+                        s24, "ISO_MOUNT", "mount /config /mnt"):
+                    c = console.return_value
+                    def expect(pattern, timeout):
+                        if "MODULE-INSTALLED" not in pattern:
+                            return None
+                        command = c.send.call_args.args[0].rstrip("\r")
+                        # Run the actual install chain with harmless host commands.
+                        result = subprocess_run(["/bin/sh", "-c", command], capture_output=True, env=dict(
+                            os.environ, PATH=str(bindir), FAIL=fail, DIGEST=actual))
+                        transcript = command.encode() + b"\r\n" + result.stdout
+                        match = re.search(pattern.encode(), transcript)
+                        if match is None:
+                            raise TimeoutError("no successful module installation output")
+                        return match
+                    c.expect.side_effect = expect
+                    if fail:
+                        with self.assertRaises(TimeoutError):
+                            s24.prepare_module(d/"base.raw", d/"guest.iso", d, module)
+                    elif actual != digest:
+                        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                            s24.prepare_module(d/"base.raw", d/"guest.iso", d, module)
+                    else:
+                        self.assertEqual(s24.prepare_module(d/"base.raw", d/"guest.iso", d, module),
+                                         d/"boot.qcow2")
+                    sent = "".join(call.args[0] for call in c.send.call_args_list)
+                    self.assertEqual("poweroff" in sent, not fail and actual == digest)
+                    c.quit.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

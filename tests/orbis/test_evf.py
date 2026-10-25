@@ -23,7 +23,7 @@ class Evf(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(prefix='op-evf-')
         p = Path(cls.tmp.name)
         shim = (REPO/'tests/orbis/host/ipmi_shim.h').read_text()
-        shim = shim.replace('struct sce_ipmi_owner *ipmi;', 'struct sce_ipmi_owner *ipmi;struct sce_evf_owner *evf;')
+        shim = shim.replace('struct sce_ipmi_owner *ipmi;', 'struct sce_ipmi_owner *ipmi;struct sce_evf_owner *evf;bool title;int ptype;')
         shim = shim.replace('int td_tid;', 'int td_tid;int td_priority;')
         shim = shim.replace('static _Thread_local struct thread *current;',
                             'static _Thread_local struct thread *current;static _Atomic int host_interrupt;')
@@ -473,6 +473,44 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         h=self.opened(b'SceBootStatusFlags')
         self.assertEqual(self.wait(h,8,poll=True)[:2],(0,8))
         self.assertEqual(self.call(538,mode=0x120,p=C.c_char_p(b'SceBootStatusFlags')),-errno.EPERM)
+
+    def test_original_launcher_creates_boot_flag_once_with_real_creator_lifetime(self):
+        name=b'SceBootStatusFlags'
+        self.lib.system_profile(0,2)
+        h=self.create(0x121,name=name)
+        other=self.opened(name,who=1)
+        self.assertEqual(self.call(538,mode=0x121,p=C.c_char_p(name)),-errno.EPERM)
+        self.assertEqual(self.call(544,h,0x40),0)
+        out=U64(0)
+        self.assertEqual(self.call(543,other,0x40,1,C.byref(out),who=1),0)
+        self.assertEqual(out.value,0x40)
+        self.lib.detach(0)
+        self.assertEqual(self.opened(name,who=2),-errno.ESRCH)
+        self.assertEqual(self.call(544,other,1,who=1),-errno.ESRCH)
+        self.assertEqual(self.call(541,other,who=1),0)
+
+    def test_boot_fallback_replacement_refuses_titles_wrong_type_bits_or_openers(self):
+        name=b'SceBootStatusFlags'
+        self.lib.title_profile(0,2)
+        self.assertEqual(self.call(538,mode=0x121,p=C.c_char_p(name)),-errno.EPERM)
+        self.lib.system_profile(0,1)
+        self.assertEqual(self.call(538,mode=0x121,p=C.c_char_p(name)),-errno.EPERM)
+        self.lib.system_profile(0,2)
+        self.assertEqual(self.call(538,bits=1,mode=0x121,p=C.c_char_p(name)),-errno.EPERM)
+        h=self.opened(name,who=1)
+        self.assertEqual(self.call(538,mode=0x121,p=C.c_char_p(name)),-errno.EPERM)
+        self.assertEqual(self.call(541,h,who=1),0)
+        self.assertEqual(self.call(538,mode=0x121,p=C.c_char_p(name)),-errno.EPERM)
+
+    def test_two_system_creators_publish_exactly_one_real_boot_flag(self):
+        name=b'SceBootStatusFlags'
+        for who in (0,1):
+            self.lib.system_profile(who,2)
+        def create(who):
+            return self.call(538,mode=0x121,p=C.c_char_p(name),who=who)
+        results=list(self.pool.map(create,(0,1)))
+        self.assertEqual(sum(x>0 for x in results),1)
+        self.assertIn(-errno.EPERM,results)
 
     def test_assumed_creator_exit_invalidates_live_openers_and_unpublishes(self):
         self.create(0x120,name=b'OpEvfNamed')

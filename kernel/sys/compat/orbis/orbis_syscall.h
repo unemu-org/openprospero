@@ -109,6 +109,8 @@
 #define	ORBIS_SYS_preadv	289
 #define	ORBIS_SYS_pwritev	290
 #define	ORBIS_SYS_getsid	310
+#define	ORBIS_SYS_mlockall	324
+#define	ORBIS_SYS_munlockall	325
 #define	ORBIS_SYS___getcwd	326
 #define	ORBIS_SYS_sched_setparam	327
 #define	ORBIS_SYS_sched_getparam	328

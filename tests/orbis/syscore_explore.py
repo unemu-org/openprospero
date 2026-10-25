@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S24 (op-mol.3): exploratory start of the original SceSysCore 11.00 in the jail "sony".
+"""S24: explore original SysCore 11.00 in the jail "sony"; mini boot is opt-in.
 
 NOT part of the gate: tools/check.sh and tests/orbis/run.py never call it.
 It requires at least eight guest CPUs before running Sony code, then records
@@ -8,9 +8,10 @@ how far the original firmware gets and what it hits
 
   tests/orbis/syscore_explore.py image [--kernel]   stage the firmware, build the image
   tests/orbis/syscore_explore.py run --label r1 [--wait 60] [--workaround userdirs ...]
-                                                    boot it, start SysCore once, collect
+                                                    start SysCore once, collect
 
-image: hard-links the whole decrypted firmware (OP_PS4_FW, default
+image: copies the original mini-syscore and SysAvControl root executables and
+hard-links the whole decrypted firmware (OP_PS4_FW, default
 ~/src/orbkit-dev/obj/ps4fw-11.00/11.00) system/ and system_ex/ into <out>/extra as /system and
 /system_ex of the image (no test /system: this image is not the gate's), then runs
 tools/build/mkimage.sh into <out>/image. --kernel first runs tools/build/build.sh kernel from this
@@ -35,6 +36,8 @@ Firmware and results stay outside the repository (ADR-000).
 """
 import argparse
 import fcntl
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -51,6 +54,7 @@ sys.path.insert(0, HERE)
 from smoke import Channel, Console  # noqa: E402
 from title_guest import _link_tree  # noqa: E402
 import evf_trace  # noqa: E402
+import exec_snapshot  # noqa: E402
 
 OBJ = os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj"))
 LOCK = os.path.join(OBJ, "image.lock")
@@ -140,16 +144,18 @@ def image(a):
     fw = Path(a.firmware).expanduser()
     extra = Path(a.out, "extra")
     shutil.rmtree(extra, ignore_errors=True)
-    for sub in ("system", "system_ex"):
+    for sub in ("system", "system_ex", "preinst"):
         if not (fw / sub).is_dir():
             raise SystemExit(f"syscore_explore: no {fw / sub}")
         _link_tree(fw / sub, extra / sub)
+    for name in ("mini-syscore.elf", "SceSysAvControl.elf"):
+        shutil.copy2(fw / name, extra / name)
     with Lock():
         if a.kernel:
             with open(Path(a.out, "build.log"), "w") as f:
                 subprocess.run([os.path.join(REPO, "tools", "build", "build.sh"), "kernel"],
                                check=True, stdout=f, stderr=subprocess.STDOUT)
-        env = dict(os.environ, IMAGE_EXTRA=str(extra), IMAGE_SIZE=a.size)
+        env = dict(os.environ, IMAGE_EXTRA=str(extra), IMAGE_SIZE=a.size, RETAIL_FIRMWARE=str(fw.resolve()))
         with open(Path(a.out, "mkimage.log"), "w") as f:
             subprocess.run([os.path.join(REPO, "tools", "build", "mkimage.sh"),
                             str(Path(a.out, "image"))], env=env, check=True,
@@ -165,7 +171,99 @@ def image(a):
 SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files")
 
 
+def launch_config(a):
+    """Default to the original mini-syscore boot (ADR-015); direct launch is for comparison."""
+    mode = getattr(a, "launch", "mini")
+    if mode == "mini":
+        if a.pre or a.prog:
+            raise ValueError("--pre/--prog require --launch direct; mini-syscore owns its children")
+        return mode, "/mini-syscore.elf", ("/mini-syscore.elf", "/SceSysAvControl.elf")
+    return mode, a.prog or "/system/sys/SceSysCore.elf", tuple(
+        item.rsplit(":", 1)[0] for item in a.pre)
+
+
+def stage_launch_files(fw, iso_dir, paths, *, required=True):
+    files = []
+    for index, guest_path in enumerate(dict.fromkeys(paths)):
+        local = fw / guest_path.lstrip("/")
+        if not local.is_file():
+            if required:
+                raise ValueError(f"missing original firmware executable: {local}")
+            continue  # direct mode can name a program already in the image
+        name = f"launch-{index}.elf"
+        shutil.copy2(local, iso_dir / name)
+        files.append(f"/mnt/{name}:{guest_path}")
+    return files
+
+
+RETAIL_NAMES = ("da0x4.crypt", "da0x5.crypt", "da0x0.crypt", "da0x1.crypt",
+                "da0x9.crypt", "da0x13.crypt", "da0x14.crypt", "da0x12.crypt",
+                "da0x8", "da0x15")
+
+
+def retail_drives(directory):
+    """Explicit serials and per-run snapshots; never mutate clean base images."""
+    directory = Path(directory).resolve()
+    records = json.loads((directory / "manifest.json").read_text())
+    if len(records) != len(RETAIL_NAMES) or {r["name"] for r in records} != set(RETAIL_NAMES):
+        raise ValueError("retail manifest must contain exactly the ADR-015 providers")
+    args = []
+    for index, name in enumerate(RETAIL_NAMES):
+        record = next(r for r in records if r["name"] == name)
+        path = directory / (name + ".img")
+        if (record["file"] != path.name or record["serial"] != "op-" + name or
+                record["bytes"] != path.stat().st_size or "," in str(path)):
+            raise ValueError(f"invalid private retail provider: {name}")
+        args.extend(["-drive", f"file={path},format=raw,if=none,id=retail{index},snapshot=on",
+                     "-device", f"virtio-blk-pci,drive=retail{index},serial=op-{name}"])
+    return args
+
+
+def iso_args(iso):
+    return ["-drive", f"file={iso},format=raw,if=none,id=s24config,readonly=on",
+            "-device", "virtio-blk-pci,drive=s24config,serial=op-s24-config"]
+
+
+# The configuration disk can enumerate after explicit storage devices.
+# Select by serial here too; never rely on /dev/vtbd1 for the ISO.
+ISO_MOUNT = ('s24iso=; for disk in $(sysctl -n kern.disks); do '
+             '[ "$(diskinfo -s /dev/$disk 2>/dev/null)" != op-s24-config ] || s24iso=/dev/$disk; '
+             'done; [ -n "$s24iso" ] && mount -t cd9660 -o ro "$s24iso" /mnt')
+
+
+def prepare_module(img, iso, d, module):
+    """Sony's loader requires boot preload: install only in a private overlay."""
+    expected = hashlib.sha256(module.read_bytes()).hexdigest()
+    overlay = d / "boot.qcow2"
+    subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F",
+                    "qcow2" if img.suffix == ".qcow2" else "raw",
+                    "-b", str(img.resolve()), str(overlay)], check=True)
+    with (d / "prepare-console.log").open("wb") as log:
+        c = Console([os.path.join(REPO, "tools", "qemu", "run.sh"),
+                     *iso_args(iso)], log,
+                    env=dict(os.environ, IMAGE=str(overlay), PERSIST="1"))
+        try:
+            c.expect(r"login: ", 900)
+            c.send("root\r")
+            c.expect(r"root@[^ ]+:~ # ", 120)
+            c.send(ISO_MOUNT + " && "
+                   "cp -f /mnt/orbis.ko /boot/kernel/orbis.ko && umount /mnt && "
+                   "sync && installed=$(sha256 -q /boot/kernel/orbis.ko) && "
+                   "printf '\\nS24-MODULE-INSTALLED %s\\n' \"$installed\"\r")
+            installed = c.expect(r"(?m)^S24-MODULE-INSTALLED ([0-9a-f]{64})\r?\n", 120)
+            if installed.group(1).decode() != expected:
+                raise RuntimeError("installed orbis.ko SHA-256 differs from the built module")
+            c.expect(r"root@[^ ]+:~ # ", 120)
+            c.send("poweroff\r")
+            c.expect(r"Uptime|Powering off|halted", 300)
+            c.wait_exit(120)
+        finally:
+            c.quit()
+    return overlay
+
+
 def run(a):
+    mode, prog, launch_paths = launch_config(a)
     img = Path(getattr(a, "image", None) or Path(a.out, "image", "openprospero.qcow2"))
     if not img.exists():
         raise SystemExit(f"syscore_explore: no {img}; run the image step first")
@@ -174,22 +272,22 @@ def run(a):
     iso_dir = d / "iso"
     iso_dir.mkdir(parents=True)
     shutil.copy2(os.path.join(HERE, "syscore_guest.sh"), iso_dir / "guest.sh")
+    shutil.copy2(os.path.join(REPO, "tools/build/retail-storage-guest.sh"), iso_dir / "retail-storage.sh")
+    if a.module:
+        shutil.copy2(a.module, iso_dir / "orbis.ko")
     evf_names = getattr(a, "evf_name", None) or evf_trace.DEFAULT_NAMES
     evf_all_ops = getattr(a, "evf_all_ops", False)
-    (iso_dir / "evf_trace.d").write_text(evf_trace.script(evf_names, evf_all_ops))
+    (iso_dir / "evf_trace.d").write_text(evf_trace.script(evf_names, evf_all_ops) +
+        (exec_snapshot.script() if getattr(a, "exec_snapshot", False) else ""))
     # Root firmware programs were absent from older image staging. Carry
-    # requested original prelaunch files on the private read-only ISO too.
-    fw = Path(os.environ.get("OP_PS4_FW", os.path.expanduser("~/src/orbkit-dev/obj/ps4fw-11.00/11.00")))
-    pre_files = []
-    for index, item in enumerate(getattr(a, "pre", [])):
-        guest_path = item.rsplit(":", 1)[0]
-        local = fw / guest_path.lstrip("/")
-        if local.is_file():
-            name = f"pre-{index}.elf"
-            shutil.copy2(local, iso_dir / name)
-            pre_files.append(f"/mnt/{name}:{guest_path}")
+    # the original supervisor and AV service on the private read-only ISO too.
+    fw = Path(a.firmware).expanduser()
+    try:
+        pre_files = stage_launch_files(fw, iso_dir, launch_paths, required=mode == "mini")
+    except ValueError as error:
+        raise SystemExit(f"syscore_explore: {error}") from error
     (iso_dir / "s24.conf").write_text(
-        f"PROG='{a.prog}'\nWAIT={a.wait}\nWORKAROUNDS='{' '.join(a.workaround)}'\n"
+        f"LAUNCH={mode}\nPROG={shlex.quote(prog)}\nWAIT={a.wait}\nWORKAROUNDS='{' '.join(a.workaround)}'\n"
         f"PRE='{' '.join(getattr(a, 'pre', []))}'\nNP_SNAPSHOT={int(getattr(a, 'np_snapshot', False))}\n")
     with (iso_dir / "s24.conf").open("a") as config:
         config.write(f"PRE_FILES='{' '.join(pre_files)}'\n")
@@ -198,19 +296,24 @@ def run(a):
     iso = d / "guest.iso"
     subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(iso), str(iso_dir)],
                    check=True)
+    storage = []
+    if mode == "mini":
+        storage = retail_drives(getattr(a, "retail_dir", None) or Path(a.out, "image", "retail"))
     wait_free("boot")
+    if a.module:
+        img = prepare_module(img, iso, d, a.module)
     results = d / "results.log"
     log = open(d / "console.log", "wb")
-    env = dict(os.environ, RESULTS=str(results), IMAGE=str(img))
+    env = dict(os.environ, RESULTS=str(results), IMAGE=str(img), PERSIST="0")
     c = Console([os.path.join(REPO, "tools", "qemu", "run.sh"),
-                 "-drive", f"file={iso},format=raw,if=virtio,readonly=on"], log, env=env)
+                 *iso_args(iso), *storage], log, env=env)
     ch = Channel(str(results), c)
     status = "ok"
     try:
         c.expect(r"login: ", 900)
         c.send("root\r")
         c.expect(r"root@[^ ]+:~ # ", 120)
-        c.send("mount -t cd9660 -o ro /dev/vtbd1 /mnt && sh /mnt/guest.sh > /dev/cuau1 2>&1;"
+        c.send(ISO_MOUNT + " && sh /mnt/guest.sh > /dev/cuau1 2>&1;"
                " echo S24-GUEST-EXIT=$?\r")
         exited = c.expect(r"S24-GUEST-EXIT=(\d+)", a.wait + 900)
         ch.expect(r"=== end ===", 60)
@@ -250,7 +353,13 @@ def main():
     r = sub.add_parser("run")
     r.add_argument("--label", required=True)
     r.add_argument("--image", type=Path, help="explicit existing private disk image (raw or qcow2)")
-    r.add_argument("--prog", default="/system/sys/SceSysCore.elf")
+    r.add_argument("--retail-dir", type=Path, help="ADR-015 provider directory (default: <out>/image/retail)")
+    r.add_argument("--module", type=Path, help="boot a replacement orbis.ko using a private disk overlay")
+    r.add_argument("--launch", choices=("mini", "direct"), default="mini",
+                   help="original mini-syscore boot (default, ADR-015), or direct SysCore launch for comparison")
+    r.add_argument("--prog", help="main program in --launch direct (default: SceSysCore)")
+    r.add_argument("--firmware", default=os.environ.get(
+        "OP_PS4_FW", os.path.expanduser("~/src/orbkit-dev/obj/ps4fw-11.00/11.00")))
     r.add_argument("--wait", type=int, default=60)
     def evf_name(value):
         try:
@@ -269,11 +378,17 @@ def main():
             raise argparse.ArgumentTypeError("use /absolute/own-or-firmware-path:seconds (0..30)")
         return value
     r.add_argument("--pre", action="append", default=[], type=prelaunch,
-                   help="start an original program before SysCore, with a bounded lead")
+                   help="--launch direct only: start an original program before SysCore, with a bounded lead")
+    r.add_argument("--exec-snapshot", action="store_true", help="record bounded exec argv/envp/auxv, fds and Sony identity")
     r.add_argument("--np-snapshot", action="store_true", help="read 11.00 ShellCore NP heap scalars at final snapshot")
     r.add_argument("--workaround", action="append", default=[],
                    help="a workaround name from syscore_guest.sh (repeatable)")
     a = ap.parse_args()
+    if a.cmd == "run":
+        try:
+            launch_config(a)
+        except ValueError as error:
+            ap.error(str(error))
     if a.private_lock:
         private = Path("/private/tmp").resolve()
         if not Path(OBJ).resolve().is_relative_to(private):
