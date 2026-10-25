@@ -1,0 +1,180 @@
+sce.dmem_share begin version 1 bytes 2097152 record_cap 191 clock_ok 1
+sce.dmem_share call stage identity op budget_id rc 0 cf 0 guards 1
+sce.dmem_share call stage identity op ptype rc 2 cf 0 guards 1
+sce.dmem_share call stage identity op budget_type rc 2 cf 0 guards 1
+sce.dmem_share budget stage baseline rc 0 cf 0 guards 1 count 11 valid 1
+sce.dmem_share charge stage baseline index 0 kind 100000001 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage baseline index 1 kind 100000002 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage baseline index 2 kind 100000003 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage baseline index 3 kind 600000004 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage baseline index 4 kind 100000005 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage baseline index 5 kind 100000006 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage baseline index 6 kind 100000007 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage baseline index 7 kind 100000008 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage baseline index 8 kind 100000009 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage baseline index 9 kind 10000000a comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage baseline index 10 kind 10000000b comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share call stage setup op kill_self_zero rc 0 cf 0 guards 1
+sce.dmem_share call stage setup op sigchld rc 0 cf 0 guards 1
+sce.dmem_share call stage setup op sigpipe rc 0 cf 0 guards 1
+sce.dmem_share call stage setup op pipe_to rc 0 cf 0 guards 1
+sce.dmem_share call stage setup op pipe_from rc 0 cf 0 guards 1
+sce.dmem_share nonblock complete 1
+sce.dmem_share fork rc 0 cf 0 created 1
+sce.dmem_share channel phase 0 complete 1
+sce.dmem_share call stage setup op child_signal rc 0 cf 0 guards 1
+sce.dmem_share call stage setup op child_open rc 6 cf 0 guards 1
+sce.dmem_share call stage setup op container rc 0 cf 0 guards 1
+sce.dmem_share call stage setup op owner_open rc 7 cf 0 guards 1
+sce.dmem_share call stage setup op size rc 0 cf 0 guards 1
+sce.dmem_share armed stage owner op allocate
+sce.dmem_share call stage owner op allocate rc 0 cf 0 guards 1
+sce.dmem_share allocation token 200ea00000 length 200000
+sce.dmem_share armed stage owner op map
+sce.dmem_share call stage owner op map rc 8592031744 cf 0 guards 1
+sce.dmem_share vq stage allocated rc 0 cf 0 guards 1 valid 1 start 200200000 end 200400000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage allocated rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage allocated rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share budget stage allocated rc 0 cf 0 guards 1 count 11 valid 1
+sce.dmem_share charge stage allocated index 0 kind 100000001 comparable 1 limit_same 1 direction 1 delta 200000
+sce.dmem_share charge stage allocated index 1 kind 100000002 comparable 1 limit_same 1 direction 1 delta 1d54000
+sce.dmem_share charge stage allocated index 2 kind 100000003 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage allocated index 3 kind 600000004 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage allocated index 4 kind 100000005 comparable 1 limit_same 1 direction 1 delta 1
+sce.dmem_share charge stage allocated index 5 kind 100000006 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage allocated index 6 kind 100000007 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage allocated index 7 kind 100000008 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage allocated index 8 kind 100000009 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage allocated index 9 kind 10000000a comparable 1 limit_same 1 direction -1 delta 1
+sce.dmem_share charge stage allocated index 10 kind 10000000b comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share sentinel stage owner_initialized checked 1 matched 1
+sce.dmem_share armed stage transfer1 op transfer
+sce.dmem_share call stage transfer1 op transfer rc 0 cf 0 guards 1
+sce.dmem_share transfer stage transfer1 selector 2 echo_same 1
+sce.dmem_share vq stage transfer1 rc 0 cf 0 guards 1 valid 1 start 200200000 end 200400000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage transfer1 rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage transfer1 rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share budget stage transfer1 rc 0 cf 0 guards 1 count 11 valid 1
+sce.dmem_share charge stage transfer1 index 0 kind 100000001 comparable 1 limit_same 1 direction 1 delta 200000
+sce.dmem_share charge stage transfer1 index 1 kind 100000002 comparable 1 limit_same 1 direction 1 delta 1d54000
+sce.dmem_share charge stage transfer1 index 2 kind 100000003 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer1 index 3 kind 600000004 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer1 index 4 kind 100000005 comparable 1 limit_same 1 direction 1 delta 1
+sce.dmem_share charge stage transfer1 index 5 kind 100000006 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer1 index 6 kind 100000007 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer1 index 7 kind 100000008 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer1 index 8 kind 100000009 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer1 index 9 kind 10000000a comparable 1 limit_same 1 direction -1 delta 1
+sce.dmem_share charge stage transfer1 index 10 kind 10000000b comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share armed stage transfer2 op transfer
+sce.dmem_share call stage transfer2 op transfer rc 0 cf 0 guards 1
+sce.dmem_share transfer stage transfer2 selector 2 echo_same 1
+sce.dmem_share vq stage transfer2 rc 0 cf 0 guards 1 valid 1 start 200200000 end 200400000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage transfer2 rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage transfer2 rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share budget stage transfer2 rc 0 cf 0 guards 1 count 11 valid 1
+sce.dmem_share charge stage transfer2 index 0 kind 100000001 comparable 1 limit_same 1 direction 1 delta 200000
+sce.dmem_share charge stage transfer2 index 1 kind 100000002 comparable 1 limit_same 1 direction 1 delta 1d54000
+sce.dmem_share charge stage transfer2 index 2 kind 100000003 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer2 index 3 kind 600000004 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer2 index 4 kind 100000005 comparable 1 limit_same 1 direction 1 delta 1
+sce.dmem_share charge stage transfer2 index 5 kind 100000006 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer2 index 6 kind 100000007 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer2 index 7 kind 100000008 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer2 index 8 kind 100000009 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage transfer2 index 9 kind 10000000a comparable 1 limit_same 1 direction -1 delta 1
+sce.dmem_share charge stage transfer2 index 10 kind 10000000b comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share armed stage deny op protect
+sce.dmem_share call stage deny op protect rc 0 cf 0 guards 1
+sce.dmem_share vq stage denied rc 0 cf 0 guards 1 valid 1 start 200200000 end 200400000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage denied rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage denied rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share armed phase 1
+sce.dmem_share child phase 1 fatal 0 done 0 done_guard 1 checked 0 matched 0 ack 0
+sce.dmem_share call stage pregrant op reserve rc 8590540800 cf 0 guards 1
+sce.dmem_share call stage pregrant op batch rc 13 cf 1 guards 1
+sce.dmem_share vq stage pregrant rc 0 cf 0 guards 1 valid 1 start 200094000 end 200294000 offset 0 prot 0 type 0 flags 6f6e6101 rw 0
+sce.dmem_share type stage pregrant rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage pregrant rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share call stage pregrant op child_unmap rc 0 cf 0 guards 1
+sce.dmem_share armed stage grant op protect_child
+sce.dmem_share call stage grant op protect_child rc 0 cf 0 guards 1
+sce.dmem_share vq stage owner_granted rc 0 cf 0 guards 1 valid 1 start 200200000 end 200400000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage owner_granted rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage owner_granted rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share budget stage granted rc 0 cf 0 guards 1 count 11 valid 1
+sce.dmem_share charge stage granted index 0 kind 100000001 comparable 1 limit_same 1 direction 1 delta 200000
+sce.dmem_share charge stage granted index 1 kind 100000002 comparable 1 limit_same 1 direction 1 delta 1d54000
+sce.dmem_share charge stage granted index 2 kind 100000003 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage granted index 3 kind 600000004 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage granted index 4 kind 100000005 comparable 1 limit_same 1 direction 1 delta 1
+sce.dmem_share charge stage granted index 5 kind 100000006 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage granted index 6 kind 100000007 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage granted index 7 kind 100000008 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage granted index 8 kind 100000009 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage granted index 9 kind 10000000a comparable 1 limit_same 1 direction -1 delta 1
+sce.dmem_share charge stage granted index 10 kind 10000000b comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share armed phase 2
+sce.dmem_share child phase 2 fatal 0 done 1 done_guard 1 checked 0 matched 0 ack 0
+sce.dmem_share call stage granted op reserve rc 8590540800 cf 0 guards 1
+sce.dmem_share call stage granted op batch rc 8590540800 cf 0 guards 1
+sce.dmem_share vq stage granted rc 0 cf 0 guards 1 valid 1 start 200094000 end 200294000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage granted rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage granted rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share vq stage owner_ack rc 0 cf 0 guards 1 valid 1 start 200200000 end 200400000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage owner_ack rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage owner_ack rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share sentinel stage owner_ack checked 0 matched 0
+sce.dmem_share armed stage downgrade op protect_child
+sce.dmem_share call stage downgrade op protect_child rc 0 cf 0 guards 1
+sce.dmem_share vq stage owner_downgraded rc 0 cf 0 guards 1 valid 1 start 200200000 end 200400000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage owner_downgraded rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage owner_downgraded rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share armed phase 3
+sce.dmem_share child phase 3 fatal 0 done 0 done_guard 0 checked 0 matched 0 ack 0
+sce.dmem_share call stage downgrade op before_vq rc 0 cf 0 guards 1
+sce.dmem_share before phase 3 prot 33
+sce.dmem_share call stage downgrade op promote rc 0 cf 0 guards 1
+sce.dmem_share vq stage downgrade rc 0 cf 0 guards 1 valid 1 start 200094000 end 200294000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage downgrade rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage downgrade rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share armed stage revoke op protect_child
+sce.dmem_share call stage revoke op protect_child rc 0 cf 0 guards 1
+sce.dmem_share vq stage owner_revoked rc 0 cf 0 guards 1 valid 1 start 200200000 end 200400000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage owner_revoked rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage owner_revoked rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share armed phase 4
+sce.dmem_share child phase 4 fatal 0 done 0 done_guard 1 checked 0 matched 0 ack 0
+sce.dmem_share call stage revoke op batch rc 13 cf 1 guards 1
+sce.dmem_share call stage revoke op before_vq rc 0 cf 0 guards 1
+sce.dmem_share before phase 4 prot 33
+sce.dmem_share vq stage revoke rc 0 cf 0 guards 1 valid 1 start 200094000 end 200294000 offset 200ea00000 prot 33 type 3 flags 6f6e6112 rw 1
+sce.dmem_share type stage revoke rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share direct stage revoke rc 0 cf 0 guards 1 start 200ea00000 end 200ec00000 type 3
+sce.dmem_share armed phase 5
+sce.dmem_share child phase 5 fatal 0 done 0 done_guard 0 checked 0 matched 0 ack 0
+sce.dmem_share call stage finish op child_unmap rc 0 cf 0 guards 1
+sce.dmem_share call stage finish op child_close rc 0 cf 0 guards 1
+sce.dmem_share reap rc 0 cf 0 guards 1 reaped 1 status 0 killed 0
+sce.dmem_share armed stage cleanup op release
+sce.dmem_share call stage cleanup op release rc 0 cf 0 guards 1
+sce.dmem_share vq stage released rc 13 cf 1 guards 1 valid 0 start 0 end 0 offset 0 prot 0 type 0 flags 0 rw 0
+sce.dmem_share type stage released rc 2 cf 1 guards 1 start 0 end 0 type 0
+sce.dmem_share direct stage released rc 13 cf 1 guards 1 start 0 end 0 type 0
+sce.dmem_share budget stage released rc 0 cf 0 guards 1 count 11 valid 1
+sce.dmem_share charge stage released index 0 kind 100000001 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage released index 1 kind 100000002 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage released index 2 kind 100000003 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage released index 3 kind 600000004 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage released index 4 kind 100000005 comparable 1 limit_same 1 direction 1 delta 1
+sce.dmem_share charge stage released index 5 kind 100000006 comparable 1 limit_same 1 direction 1 delta 2
+sce.dmem_share charge stage released index 6 kind 100000007 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage released index 7 kind 100000008 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage released index 8 kind 100000009 comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share charge stage released index 9 kind 10000000a comparable 1 limit_same 1 direction -1 delta 2
+sce.dmem_share charge stage released index 10 kind 10000000b comparable 1 limit_same 1 direction 0 delta 0
+sce.dmem_share call stage cleanup op owner_unmap rc 0 cf 0 guards 1
+sce.dmem_share call stage cleanup op owner_close rc 0 cf 0 guards 1
+sce.dmem_share call stage cleanup op restore_sigpipe rc 0 cf 0 guards 1
+sce.dmem_share call stage cleanup op restore_sigchld rc 0 cf 0 guards 1
+sce.dmem_share done sequence_complete 1 reaped 1 allocation_retained 0 allocation_unknown 0 cleanup_ok 1 cut 0 records 180

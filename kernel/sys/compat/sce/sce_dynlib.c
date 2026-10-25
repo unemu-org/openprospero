@@ -214,6 +214,10 @@ sce_proc_alloc(struct sce_aspace *sa)
 	sp = malloc(sizeof(*sp), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 	sx_init(&sp->lock, "sce_dynlib");
 	sp->aspace = sa;
+	sp->dmem_identity = sce_dmem_identity();
+	if (sa != NULL)
+		sce_dmem_attach(sp);
+	sp->title = true; /* No broker authority before trusted exec policy. */
 	knlist_init_mtx(&sp->events, NULL);
 	sce_namedobj_init(&sp->namedobjs);
 	refcount_init(&sp->refs, 1);
@@ -346,6 +350,8 @@ sce_proc_release(struct sce_proc *sp)
 	if (!refcount_release(&sp->refs))
 		return;
 	sce_budget_drop(sp->budget);
+	/* Also covers unpublished state discarded by lazy initialization. */
+	sce_dmem_detach(sp);
 	sce_aspace_release(sp->aspace);
 	sce_namedobj_destroy(&sp->namedobjs);
 	knlist_destroy(&sp->events);
@@ -372,6 +378,8 @@ sce_proc_free(struct proc *p)
 	PROC_UNLOCK(p);
 	if (sp == NULL)
 		return;
+	/* Process authority ends now, even while readers/devices retain state. */
+	sce_dmem_detach(sp);
 	sx_xlock(&sp->lock);
 	evf = sp->evf;
 	sp->evf = NULL;

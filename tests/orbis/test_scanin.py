@@ -34,7 +34,7 @@ def program():
 #define FIONBIO 0x8004667eUL
 #define FIOASYNC 0x8004667dUL
 #define IOCPARM_LEN(c) (((c)>>16)&0x1fff)
-#define SX_SYSINIT(name,lock,label)
+#define SX_SYSINIT(n,l,s)
 struct uio { struct thread *uio_td; };
 struct knote { int unused; };
 struct scan_handle { void *data; void (*destroy)(void *); };

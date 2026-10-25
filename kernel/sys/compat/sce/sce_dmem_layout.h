@@ -114,4 +114,133 @@ _Static_assert(__offsetof(struct sce_dmem_protect_args, prot) == 0x14,
 _Static_assert(sizeof(((struct sce_dmem_protect_args *)0)->prot) == 0x4,
     "sce_dmem_protect_args.prot: size 0x4 (read:libkernel.sprx@11.00#0x18930)");
 
+_Static_assert(sizeof(struct sce_dmem_transfer_args) == 0x18,
+    "sce_dmem_transfer_args: size 0x18 (read:libkernel.sprx@11.00#0x18710)");
+_Static_assert(_Alignof(struct sce_dmem_transfer_args) == 8,
+    "sce_dmem_transfer_args: alignment 8 (read:libkernel.sprx@11.00#0x18710)");
+_Static_assert(__offsetof(struct sce_dmem_transfer_args, token) == 0x0,
+    "sce_dmem_transfer_args.token: offset 0x0 (read:libkernel.sprx@11.00#0x18710)");
+_Static_assert(sizeof(((struct sce_dmem_transfer_args *)0)->token) == 0x8,
+    "sce_dmem_transfer_args.token: size 0x8 (read:libkernel.sprx@11.00#0x18710)");
+_Static_assert(__offsetof(struct sce_dmem_transfer_args, len) == 0x8,
+    "sce_dmem_transfer_args.len: offset 0x8 (read:libkernel.sprx@11.00#0x18710)");
+_Static_assert(sizeof(((struct sce_dmem_transfer_args *)0)->len) == 0x8,
+    "sce_dmem_transfer_args.len: size 0x8 (read:libkernel.sprx@11.00#0x18710)");
+_Static_assert(__offsetof(struct sce_dmem_transfer_args, selector) == 0x10,
+    "sce_dmem_transfer_args.selector: offset 0x10 (read:libkernel.sprx@11.00#0x18710)");
+_Static_assert(sizeof(((struct sce_dmem_transfer_args *)0)->selector) == 0x4,
+    "sce_dmem_transfer_args.selector: size 0x4 (read:libkernel.sprx@11.00#0x18710)");
+_Static_assert(__offsetof(struct sce_dmem_transfer_args, pad) == 0x14,
+    "sce_dmem_transfer_args.pad: offset 0x14 (read:libkernel.sprx@11.00#0x18710)");
+_Static_assert(sizeof(((struct sce_dmem_transfer_args *)0)->pad) == 0x4,
+    "sce_dmem_transfer_args.pad: size 0x4 (read:libkernel.sprx@11.00#0x18710)");
+
+_Static_assert(sizeof(struct sce_dmem_type_args) == 0x20,
+    "sce_dmem_type_args: size 0x20 (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(_Alignof(struct sce_dmem_type_args) == 8,
+    "sce_dmem_type_args: alignment 8 (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(__offsetof(struct sce_dmem_type_args, token) == 0x0,
+    "sce_dmem_type_args.token: offset 0x0 (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(sizeof(((struct sce_dmem_type_args *)0)->token) == 0x8,
+    "sce_dmem_type_args.token: size 0x8 (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(__offsetof(struct sce_dmem_type_args, start) == 0x8,
+    "sce_dmem_type_args.start: offset 0x8 (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(sizeof(((struct sce_dmem_type_args *)0)->start) == 0x8,
+    "sce_dmem_type_args.start: size 0x8 (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(__offsetof(struct sce_dmem_type_args, end) == 0x10,
+    "sce_dmem_type_args.end: offset 0x10 (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(sizeof(((struct sce_dmem_type_args *)0)->end) == 0x8,
+    "sce_dmem_type_args.end: size 0x8 (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(__offsetof(struct sce_dmem_type_args, type) == 0x18,
+    "sce_dmem_type_args.type: offset 0x18 (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(sizeof(((struct sce_dmem_type_args *)0)->type) == 0x4,
+    "sce_dmem_type_args.type: size 0x4 (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(__offsetof(struct sce_dmem_type_args, pad) == 0x1c,
+    "sce_dmem_type_args.pad: offset 0x1c (read:libkernel.sprx@11.00#0x17c50)");
+_Static_assert(sizeof(((struct sce_dmem_type_args *)0)->pad) == 0x4,
+    "sce_dmem_type_args.pad: size 0x4 (read:libkernel.sprx@11.00#0x17c50)");
+
+_Static_assert(sizeof(struct sce_dmem_query_args) == 0x28,
+    "sce_dmem_query_args: size 0x28 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(_Alignof(struct sce_dmem_query_args) == 8,
+    "sce_dmem_query_args: alignment 8 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_query_args, container) == 0x0,
+    "sce_dmem_query_args.container: offset 0x0 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_query_args *)0)->container) == 0x4,
+    "sce_dmem_query_args.container: size 0x4 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_query_args, flags) == 0x4,
+    "sce_dmem_query_args.flags: offset 0x4 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_query_args *)0)->flags) == 0x4,
+    "sce_dmem_query_args.flags: size 0x4 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_query_args, zero) == 0x8,
+    "sce_dmem_query_args.zero: offset 0x8 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_query_args *)0)->zero) == 0x4,
+    "sce_dmem_query_args.zero: size 0x4 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_query_args, pad) == 0xc,
+    "sce_dmem_query_args.pad: offset 0xc (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_query_args *)0)->pad) == 0x4,
+    "sce_dmem_query_args.pad: size 0x4 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_query_args, token) == 0x10,
+    "sce_dmem_query_args.token: offset 0x10 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_query_args *)0)->token) == 0x8,
+    "sce_dmem_query_args.token: size 0x8 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_query_args, info) == 0x18,
+    "sce_dmem_query_args.info: offset 0x18 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_query_args *)0)->info) == 0x8,
+    "sce_dmem_query_args.info: size 0x8 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_query_args, size) == 0x20,
+    "sce_dmem_query_args.size: offset 0x20 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_query_args *)0)->size) == 0x8,
+    "sce_dmem_query_args.size: size 0x8 (read:libkernel.sprx@11.00#0x18b20)");
+
+_Static_assert(sizeof(struct sce_dmem_info) == 0x18,
+    "sce_dmem_info: size 0x18 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(_Alignof(struct sce_dmem_info) == 8,
+    "sce_dmem_info: alignment 8 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_info, start) == 0x0,
+    "sce_dmem_info.start: offset 0x0 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_info *)0)->start) == 0x8,
+    "sce_dmem_info.start: size 0x8 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_info, end) == 0x8,
+    "sce_dmem_info.end: offset 0x8 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_info *)0)->end) == 0x8,
+    "sce_dmem_info.end: size 0x8 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_info, type) == 0x10,
+    "sce_dmem_info.type: offset 0x10 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_info *)0)->type) == 0x4,
+    "sce_dmem_info.type: size 0x4 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(__offsetof(struct sce_dmem_info, pad) == 0x14,
+    "sce_dmem_info.pad: offset 0x14 (read:libkernel.sprx@11.00#0x18b20)");
+_Static_assert(sizeof(((struct sce_dmem_info *)0)->pad) == 0x4,
+    "sce_dmem_info.pad: size 0x4 (read:libkernel.sprx@11.00#0x18b20)");
+
+_Static_assert(sizeof(struct sce_dmem_batch_entry) == 0x20,
+    "sce_dmem_batch_entry: size 0x20 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(_Alignof(struct sce_dmem_batch_entry) == 8,
+    "sce_dmem_batch_entry: alignment 8 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(__offsetof(struct sce_dmem_batch_entry, address) == 0x0,
+    "sce_dmem_batch_entry.address: offset 0x0 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(sizeof(((struct sce_dmem_batch_entry *)0)->address) == 0x8,
+    "sce_dmem_batch_entry.address: size 0x8 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(__offsetof(struct sce_dmem_batch_entry, token) == 0x8,
+    "sce_dmem_batch_entry.token: offset 0x8 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(sizeof(((struct sce_dmem_batch_entry *)0)->token) == 0x8,
+    "sce_dmem_batch_entry.token: size 0x8 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(__offsetof(struct sce_dmem_batch_entry, len) == 0x10,
+    "sce_dmem_batch_entry.len: offset 0x10 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(sizeof(((struct sce_dmem_batch_entry *)0)->len) == 0x8,
+    "sce_dmem_batch_entry.len: size 0x8 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(__offsetof(struct sce_dmem_batch_entry, prot) == 0x18,
+    "sce_dmem_batch_entry.prot: offset 0x18 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(sizeof(((struct sce_dmem_batch_entry *)0)->prot) == 0x1,
+    "sce_dmem_batch_entry.prot: size 0x1 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(__offsetof(struct sce_dmem_batch_entry, opaque) == 0x19,
+    "sce_dmem_batch_entry.opaque: offset 0x19 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(sizeof(((struct sce_dmem_batch_entry *)0)->opaque) == 0x3,
+    "sce_dmem_batch_entry.opaque: size 0x3 (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(__offsetof(struct sce_dmem_batch_entry, operation) == 0x1c,
+    "sce_dmem_batch_entry.operation: offset 0x1c (read:libSceComposite.sprx@11.00#0x45f3)");
+_Static_assert(sizeof(((struct sce_dmem_batch_entry *)0)->operation) == 0x4,
+    "sce_dmem_batch_entry.operation: size 0x4 (read:libSceComposite.sprx@11.00#0x45f3)");
+
 #endif /* _COMPAT_SCE_SCE_DMEM_H_LAYOUT_ */

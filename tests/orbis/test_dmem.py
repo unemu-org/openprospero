@@ -33,10 +33,23 @@ PREFIX = r'''
 #define VM_MEMATTR_WRITE_COMBINING 1
 #define VM_MEMATTR_WRITE_BACK 0
 #define OFF_TO_IDX(x) ((x)>>12)
+#define SX_SYSINIT(n,l,s)
+#define panic(...) abort()
+#define sx_slock(s) sx_xlock(s)
+#define sx_sunlock(s) sx_xunlock(s)
+static struct sx proctree_lock;
+struct prison { int unused; };
+struct ucred { struct prison *cr_prison; };
+static struct prison host_prison;
+static struct ucred host_cred={&host_prison};
+static void prison_hold(struct prison *p) { (void)p; }
+static void prison_free(struct prison *p) { (void)p; }
+#define PROC_UNLOCK(p) ((void)(p))
+#define P_WEXIT 1
 #define sx_xlocked(s) ((s)->locked)
 typedef uint64_t vm_ooffset_t;
 typedef size_t vm_size_t;
-struct vm_object { int refs, attr, locked; uint64_t size; };
+struct vm_object { union { int refs; int ref_count; }; int attr, locked; uint64_t size; };
 struct cdev { int unit; };
 struct vnode { int v_type; int unit; };
 #define DTYPE_VNODE 1
@@ -64,6 +77,7 @@ static int make_dev_s(struct make_dev_args *a, struct cdev **d, const char *fmt,
  *d=malloc(sizeof(**d),0,M_WAITOK); (*d)->unit=a->mda_unit; nodes++; return 0;
 }
 static void destroy_dev(struct cdev *d) { nodes--; free(d,0); }
+struct orbis_batch_map_args { int fd,flags;void *entries;int count;int *done; };
 struct orbis_dmem_container_args { int container; };
 struct orbis_ioctl_args { int fd; unsigned long com; char *data; };
 struct ioctl_args { int fd; unsigned long com; char *data; };
@@ -86,6 +100,11 @@ static int sce_net_ioctl(struct thread *td, int fd, const void *data) {
 
 EXTRA = r'''
 static struct thread *curthread=&td;
+static struct proc *host_target;
+static struct proc *pfind(int pid) { return host_target && host_target->p_pid==pid ? host_target : NULL; }
+static int p_cansee(struct thread *t, struct proc *p) { (void)t;(void)p;return 0; }
+static struct sce_proc *sce_proc_hold(struct proc *p) { return p->sp; }
+static void sce_proc_release(struct sce_proc *p) { (void)p; }
 static void *sce_exec_sysvec=(void *)42;
 static int objects, removes, fail_pager, fail_attr;
 static int domain_holds;
@@ -191,7 +210,10 @@ void dreset(void) {
  reset();
  sce_dmem_destroy(state.aspace); memset(state.aspace->dmem,0,sizeof(state.aspace->dmem)); sce_dmem_init(state.aspace);
  process.p_sysent=sce_exec_sysvec;
- td.td_ucred=NULL;
+ td.td_ucred=&host_cred;
+ state.title=true; state.ptype=2; state.dmem_identity=sce_dmem_identity();
+ state.dmem_live=false; sce_dmem_attach(&state);
+ host_target=NULL;
  fail_pager=fail_attr=removes=0;
  fail_copyin=fail_copyout=fail_ioctl=copyouts=ioctl_calls=native_calls=0;
 }
@@ -237,19 +259,24 @@ int pin(int slot, uintptr_t base, uint64_t len, uint64_t token, int type, int un
 }
 void unpin(int slot) { sce_dmem_unregister(registrations[slot]); registrations[slot]=NULL; }
 int domain_refs(void) { return domain_holds; }
+long local_offset(uint64_t token) {
+ uint64_t off;
+ return sce_dmem_offset(&state.aspace->dmem[0],token,&off) ? -1 : (long)off;
+}
 int device_prot(uint64_t at) {
  struct sce_dmem_allocation *a;
  TAILQ_FOREACH(a,&state.aspace->dmem[0].allocations,link)
   if(a->start<=at && at<a->end) return a->device_prot;
  return -1;
 }
-void drop_domain(void) { sce_dmem_destroy(state.aspace); memset(state.aspace->dmem,0,sizeof(state.aspace->dmem)); sce_dmem_init(state.aspace); }
+void drop_domain(void) { sce_dmem_destroy(state.aspace); memset(state.aspace->dmem,0,sizeof(state.aspace->dmem)); sce_dmem_init(state.aspace); state.dmem_live=false; sce_dmem_attach(&state); }
 int registration(int fail) { fail_node=fail; return sce_dmem_load(); }
 /* The blockpool's expand (sce_blockpool.c) carves pooled direct memory under sp->aspace->lock. */
 long pool_carve(uint64_t len, uint64_t align) {
  uint64_t out; int e;
  sx_xlock(&state.aspace->lock);
  e=sce_dmem_carve(&state.aspace->dmem[0],0,0x30000000,align,len,0,true,&out);
+ if(!e) out=sce_dmem_token(&state.aspace->dmem[0],out);
  sx_xunlock(&state.aspace->lock);
  return e ? -e : (long)out;
 }
@@ -266,8 +293,9 @@ def program():
     after = vm.AFTER_ATTR.replace('struct sce_bpool { uint64_t total, committed; };\n', '')
     after = after.replace('struct sce_aspace { struct sx lock;',
                           'struct sce_aspace { struct sce_dmem_pool dmem[3]; struct sx lock;')
-    after = after.replace('struct vmspace *p_vmspace;','struct vmspace *p_vmspace; void *p_sysent; int p_pid;')
-    after = after.replace('long td_retval[2];','long td_retval[2]; void *td_ucred;')
+    after = after.replace('struct vmspace *p_vmspace;', 'struct vmspace *p_vmspace; void *p_sysent; int p_pid, p_flag; struct proc *p_pptr; struct ucred *p_ucred;')
+    after = after.replace('struct sce_proc { struct sce_aspace *aspace; };', 'struct sce_proc { struct sce_aspace *aspace; struct sx lock; bool title, dmem_live; int ptype; uint64_t dmem_identity; };')
+    after = after.replace('long td_retval[2];','long td_retval[2]; struct ucred *td_ucred;')
     after = after.replace('static struct proc process = { &state, &space };',
                           'static struct proc process = { .sp=&state, .p_vmspace=&space };')
     after = after.replace('static struct thread td = { &process, {0,0} };',
@@ -343,6 +371,7 @@ class DirectMemory(unittest.TestCase):
         cls.lib=C.CDLL(str(lib))
         cls.lib.pin.argtypes=[C.c_int,C.c_ulong,C.c_uint64,C.c_uint64,C.c_int,C.c_int]
         cls.lib.device_prot.argtypes=[C.c_uint64]
+        cls.lib.local_offset.argtypes=[C.c_uint64]; cls.lib.local_offset.restype=C.c_long
         cls.lib.dio.argtypes=[C.c_int,C.c_ulong,C.c_void_p]
         cls.lib.native_dio.argtypes=[C.c_int,C.c_ulong,C.c_void_p]
         cls.lib.probe.argtypes=[C.c_ulong,C.c_ulong,C.c_int,C.c_int,C.c_int,C.c_long,C.c_ulong,C.c_int]
@@ -386,7 +415,7 @@ class DirectMemory(unittest.TestCase):
         sizes={s['name']:s['size'] for s in layouts}
         sizes['uint64_t']=8
         header=(REPO/'kernel/sys/compat/sce/sce_dmem.h').read_text()
-        self.assertEqual(len(record['ioctl']),5)
+        self.assertEqual(len(record['ioctl']),8)
         for command in record['ioctl']:
             self.assertEqual(command['size'],sizes[command['payload']])
             self.assertEqual((command['command']>>16)&0x1fff,command['size'])
@@ -438,7 +467,8 @@ class DirectMemory(unittest.TestCase):
         self.lib.copy_faults(0,0)
         before=self.lib.copyout_count()
         error,a=self.alloc(length=0x30000000-0x4000)
-        self.assertEqual((error,a.start,a.pad),(0,0x4000,0))
+        self.assertEqual((error,self.lib.local_offset(a.start),a.pad),(0,0x4000,0))
+        self.assertEqual(a.start,0x4000)  # failed delivery returns the token range too
         self.assertEqual(self.lib.copyout_count(),before+1)  # no trailing sys_ioctl copyout
         self.assertEqual(self.available()[1].size,0)
 
@@ -497,9 +527,9 @@ class DirectMemory(unittest.TestCase):
                          (Protect(0,0x1000,0,0x10),errno.EINVAL),
                          (Protect(2**64-0x4000,0x8000,0,0x10),errno.EINVAL),
                          (Protect(0,0x14000,0,0x10),errno.EACCES),
-                         (Protect(0,0x4000,1234,0x10),errno.EPERM),
-                         (Protect(0,0x4000,-1,0x10),errno.EPERM),
-                         (Protect(0,0x4000,0,0x20),errno.EOPNOTSUPP)]:
+                         (Protect(0,0x4000,1234,0x10),errno.ESRCH),
+                         (Protect(0,0x4000,-1,0x10),errno.EINVAL),
+                         (Protect(0,0x4000,0,0x40),errno.EOPNOTSUPP)]:
             self.assertEqual(self.io(0xc018800f,arg),code)
             self.assertEqual(self.lib.device_prot(0),0)
             self.assertEqual(self.lib.allocation_count(),1)
@@ -554,16 +584,17 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.io(0x80108015,Release()),errno.ENOTTY)
 
     def test_gap_first_fit_largest_ties_and_unaligned_search_start(self):
-        self.assertEqual(self.alloc(start=0x1000)[1].start,0x4000)
-        self.assertEqual(self.alloc(start=0x10000)[1].start,0x10000)
+        self.assertEqual(self.lib.local_offset(self.alloc(start=0x1000)[1].start),0x4000)
+        self.assertEqual(self.lib.local_offset(self.alloc(start=0x10000)[1].start),0x10000)
         error,av=self.available(end=0x20000)
         self.assertEqual((error,av.start,av.size),(0,0x14000,0xc000))
-        self.assertEqual(self.alloc(end=0x20000,length=0x8000)[1].start,0x8000)
+        middle=self.alloc(end=0x20000,length=0x8000)[1].start
+        self.assertEqual(self.lib.local_offset(middle),0x8000)
         # [0,0x4000) and [0x14000,0x18000) tie; select the lowest.
         error,av=self.available(end=0x18000)
         self.assertEqual((error,av.start,av.size),(0,0,0x4000))
-        self.assertEqual(self.release(start=0x8000,length=0x8000),0)
-        self.assertEqual(self.alloc(start=1,align=0x10000)[1].start,0x20000)
+        self.assertEqual(self.release(start=middle,length=0x8000),0)
+        self.assertEqual(self.lib.local_offset(self.alloc(start=1,align=0x10000)[1].start),0x20000)
 
     def test_arithmetic_and_rejections_do_not_mutate_allocations(self):
         for args in (dict(length=0),dict(length=0x1000),dict(align=0x1000),dict(align=0xc000),
@@ -575,17 +606,17 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.lib.allocation_count(),0)
         for start,length in ((0,0),(1,0x4000),(0,0x1000),(2**64-0x4000,0x8000),
                              (0x30000000,0x4000),(0,2**64-0x4000)):
-            self.assertEqual(self.release(start,length),errno.EINVAL)
-        self.assertEqual(self.release(),0) # ordinary holes, assumed policy
+            self.assertEqual(self.release(start,length),errno.EACCES if (start,length)==(0x30000000,0x4000) else errno.EINVAL)
+        self.assertEqual(self.release(),errno.EACCES) # unknown/stale token has no owner
 
     def test_mapping_coverage_original_alignment_and_types(self):
-        self.assertEqual(self.mmap(),errno.EINVAL)
+        self.assertEqual(self.mmap(),errno.EACCES)
         self.assertEqual(self.alloc(length=0x8000)[0],0)
         self.assertEqual(self.alloc(start=0x8000,length=0x4000,type=3)[0],0)
         for params in (dict(length=1),dict(pos=1),dict(pos=-0x4000),dict(flags=0),
                        dict(flags=2),dict(flags=3),dict(length=0x10000),dict(length=0xc000),
                        dict(unit=1)):
-            self.assertEqual(self.mmap(**params),errno.EINVAL)
+            self.assertEqual(self.mmap(**params),errno.EACCES if params in (dict(pos=-0x4000),dict(length=0x10000),dict(length=0xc000),dict(unit=1)) else errno.EINVAL)
         self.assertEqual(self.mmap(length=0x8000,flags=1|(21<<24)),0)
         self.assertEqual(self.lib.attr_kind(0x880000000),1)
         self.assertEqual(self.lib.raw_callback(),errno.EPERM) # no transaction admission
@@ -630,7 +661,7 @@ class DirectMemory(unittest.TestCase):
             self.assertEqual(self.lib.check_file(1,2,unit,0),0)
         # Valid dmem still has its normal allocation, class and offset checks.
         for flags,pos in ((0x15800012,0),(0x15800011,1),(0x15800011,length)):
-            self.assertEqual(self.lib.probe(base,length,0x30,flags,10,pos,base,0),errno.EINVAL)
+            self.assertEqual(self.lib.probe(base,length,0x30,flags,10,pos,base,0),errno.EACCES if pos==length else errno.EINVAL)
             self.assertEqual(self.lib.object_refs(10),2)
         self.assertEqual(self.lib.probe(base,length,0x10,0x15800011,10,0,base,0),0)
         self.assertEqual((self.lib.attrs(base),self.lib.object_refs(10)),(0x10,2))
@@ -660,7 +691,7 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.lib.live_objects(),1) # VM still owns three refs
         self.assertEqual(self.available()[1].size,0x30000000)
         # The same unit fd resolves the new domain, not the retained VM object.
-        self.assertEqual(self.mmap(base=0xaa0000000),errno.EINVAL)
+        self.assertEqual(self.mmap(base=0xaa0000000),errno.EACCES)
         self.assertEqual(self.lib.unmap_probe(0x880000000,0xc000,0),0)
         self.assertEqual(self.lib.unmap_probe(0x990000000,0xc000,0),0)
         self.assertEqual(self.lib.live_objects(),0)
@@ -681,7 +712,7 @@ class DirectMemory(unittest.TestCase):
             self.assertEqual(self.lib.attrs(va),0x30)
         self.assertEqual(self.lib.allocation_count(),2)
         self.assertEqual(self.lib.removal_count(),1)
-        self.assertEqual(self.alloc(length=0x8000)[1].start,0x4000)
+        self.assertEqual(self.lib.local_offset(self.alloc(length=0x8000)[1].start),0x4000)
 
     def test_mmap_rollback_and_revoke_failure_never_reuses_live_allocations(self):
         base=0x880000000
@@ -738,14 +769,26 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.lib.pool_carve(0x10000,0x10000),0x10000)
         self.assertEqual(self.lib.pool_carve(0x4000,0x4000+1),-errno.EINVAL)
         self.assertEqual(self.mmap(pos=0x10000,length=0x10000),errno.EINVAL)
-        self.assertEqual(self.mmap(pos=0,length=0x14000),errno.EINVAL)
+        self.assertEqual(self.mmap(pos=0,length=0x14000),errno.EACCES)
         self.assertEqual(self.release(0x10000,0x4000),errno.EINVAL)
-        self.assertEqual(self.release(0,0x14000),errno.EINVAL)
+        self.assertEqual(self.release(0,0x14000),errno.EACCES)
         self.assertEqual(self.lib.allocation_count(),2)
         err,av=self.available(start=0x10000)
         self.assertEqual((err,av.start),(0,0x20000))
         self.assertEqual(self.release(0,0x4000),0)
         self.assertEqual(self.lib.allocation_count(),1)
+
+    def test_released_tokens_stay_bounded_across_images_and_pool_expansion(self):
+        for _ in range(4):
+            error,a=self.alloc(length=0x30000000)
+            self.assertEqual((error,a.start),(0,0))
+            self.assertEqual(self.release(a.start,a.length),0)
+            self.lib.drop_domain()
+        error,a=self.alloc(length=0x100000,align=0x100000)
+        self.assertEqual((error,a.start),(0,0))
+        self.assertEqual(self.lib.pool_carve(0x100000,0x100000),0x100000)
+        self.assertEqual(self.mmap(pos=0x100000,length=0x10000),errno.EINVAL)
+        self.assertEqual(self.release(0x100000,0x10000),errno.EINVAL)
 
     def test_native_entry_rejection_with_inherited_fd(self):
         self.alloc(); self.mmap()

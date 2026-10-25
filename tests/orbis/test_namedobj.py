@@ -266,6 +266,22 @@ int reserved(int p) { return sce_proc_get(&processes[p])->namedobjs.pending; }
 """
 
 
+DMEM_REGISTRY = r"""
+static pthread_mutex_t registry_mutex=PTHREAD_MUTEX_INITIALIZER;
+static struct sx sce_dmem_lock;
+static TAILQ_HEAD(, sce_dmem_pool) sce_dmem_pools = TAILQ_HEAD_INITIALIZER(sce_dmem_pools);
+static uint64_t sce_dmem_next_image;
+static void prison_free(struct prison *p) { (void)p; }
+#define registry_xlock(s) ((s)==&sce_dmem_lock ? (void)pthread_mutex_lock(&registry_mutex) : sx_xlock(s))
+#define registry_xunlock(s) ((s)==&sce_dmem_lock ? (void)pthread_mutex_unlock(&registry_mutex) : sx_xunlock(s))
+"""
+
+
+def dmem_lifetime(dmem):
+    pool = dmem[dmem.index("uint64_t\nsce_dmem_identity("):dmem.index("/* No fd owns a domain:")]
+    return DMEM_REGISTRY + pool.replace("sx_xlock(","registry_xlock(").replace("sx_xunlock(","registry_xunlock(")
+
+
 class NamedObjects(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -284,8 +300,7 @@ class NamedObjects(unittest.TestCase):
         cfile = Path(cls.tmp.name) / "namedobj.c"
         library = Path(cls.tmp.name) / "namedobj.so"
         dmem = (SCE / "sce_dmem.c").read_text()
-        pool_lifetime = dmem[dmem.index("void\nsce_dmem_init("):
-                             dmem.index("/* No fd owns a domain:")]
+        pool_lifetime = dmem_lifetime(dmem)
         cls.source = SHIM + state + pool_lifetime + lifecycle + handlers + API
         cls.cc = cc
         cfile.write_text(cls.source)

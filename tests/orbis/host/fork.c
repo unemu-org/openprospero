@@ -5,6 +5,7 @@ static struct sce_proc *ps(void) { return sce_proc_get(&parent); }
 static struct sce_proc *cs(void) { return sce_proc_get(&child); }
 static void seed(void) {
  struct sce_proc *sp=ps(); struct sce_aspace *sa=sp->aspace;
+ assert(sp->title && sp->dmem_identity); /* lazy state has no broker privilege */
  memset(&sp->authinfo,0xa7,sizeof(sp->authinfo));
  memset(sp->appinfo,0x32,sizeof(sp->appinfo));
  strcpy(sp->sandbox_word,"yqDfRmVrtg");

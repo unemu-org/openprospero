@@ -615,7 +615,7 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = AS(orbis_evf_clear_args), .sy_call = (sy_call_t *)sys_orbis_evf_clear, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 545 = orbis_evf_clear */
 	{ .sy_narg = AS(orbis_evf_cancel_args), .sy_call = (sy_call_t *)sys_orbis_evf_cancel, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 546 = orbis_evf_cancel */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 547 = nosys */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 548 = nosys */
+	{ .sy_narg = AS(orbis_batch_map_args), .sy_call = (sy_call_t *)sys_orbis_batch_map, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 548 = orbis_batch_map */
 	{ .sy_narg = AS(orbis_osem_create_args), .sy_call = (sy_call_t *)sys_orbis_osem_create, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 549 = orbis_osem_create */
 	{ .sy_narg = AS(orbis_osem_delete_args), .sy_call = (sy_call_t *)sys_orbis_osem_delete, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 550 = orbis_osem_delete */
 	{ .sy_narg = AS(orbis_osem_open_args), .sy_call = (sy_call_t *)sys_orbis_osem_open, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 551 = orbis_osem_open */

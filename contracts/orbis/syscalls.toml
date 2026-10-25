@@ -2136,9 +2136,11 @@ status = "missing"
 [[syscall]]
 nr = 548
 name = "batch_map"
-fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x19d0]"   # stub @0x19d0 (no export)
+fact = "read:libkernel_sys.sprx@11.00#0x18b90"
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_batch_map(int fd, int flags, void *entries, int count, int *done);"
+test = "tests/orbis/images/dmem_share.c#dmem_share map-time grants across processes"
 
 [[syscall]]
 nr = 549

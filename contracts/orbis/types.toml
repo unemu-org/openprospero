@@ -1022,3 +1022,168 @@ fact = "read:SceSysAvControl.elf@11.00#0x40e78e"
 name = "word"
 offset = 0
 size = 32
+
+[[struct]]
+name = "sce_dmem_transfer_args"
+header = "compat/sce/sce_dmem.h"
+size = 24
+align = 8
+fact = "read:libkernel.sprx@11.00#0x18710"
+
+[[struct.field]]
+name = "token"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "len"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "selector"
+offset = 16
+size = 4
+
+[[struct.field]]
+name = "pad"
+offset = 20
+size = 4
+
+[[struct]]
+name = "sce_dmem_type_args"
+header = "compat/sce/sce_dmem.h"
+size = 32
+align = 8
+fact = "read:libkernel.sprx@11.00#0x17c50"
+
+[[struct.field]]
+name = "token"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "start"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "end"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "type"
+offset = 24
+size = 4
+
+[[struct.field]]
+name = "pad"
+offset = 28
+size = 4
+
+[[struct]]
+name = "sce_dmem_query_args"
+header = "compat/sce/sce_dmem.h"
+size = 40
+align = 8
+fact = "read:libkernel.sprx@11.00#0x18b20"
+
+[[struct.field]]
+name = "container"
+offset = 0
+size = 4
+
+[[struct.field]]
+name = "flags"
+offset = 4
+size = 4
+
+[[struct.field]]
+name = "zero"
+offset = 8
+size = 4
+
+[[struct.field]]
+name = "pad"
+offset = 12
+size = 4
+
+[[struct.field]]
+name = "token"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "info"
+offset = 24
+size = 8
+
+[[struct.field]]
+name = "size"
+offset = 32
+size = 8
+
+[[struct]]
+name = "sce_dmem_info"
+header = "compat/sce/sce_dmem.h"
+size = 24
+align = 8
+fact = "read:libkernel.sprx@11.00#0x18b20"
+
+[[struct.field]]
+name = "start"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "end"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "type"
+offset = 16
+size = 4
+
+[[struct.field]]
+name = "pad"
+offset = 20
+size = 4
+
+[[struct]]
+name = "sce_dmem_batch_entry"
+header = "compat/sce/sce_dmem.h"
+size = 32
+align = 8
+fact = "read:libSceComposite.sprx@11.00#0x45f3"
+
+[[struct.field]]
+name = "address"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "token"
+offset = 8
+size = 8
+
+[[struct.field]]
+name = "len"
+offset = 16
+size = 8
+
+[[struct.field]]
+name = "prot"
+offset = 24
+size = 1
+
+[[struct.field]]
+name = "opaque"
+offset = 25
+size = 3
+
+[[struct.field]]
+name = "operation"
+offset = 28
+size = 4

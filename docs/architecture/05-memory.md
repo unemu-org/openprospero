@@ -150,3 +150,15 @@ accounting laid over its objects, not a second memory subsystem.
 direct-memory mapping wrapper (NID `qtHOLtFWq7Y`) always adds it; its retail meaning is unknown
 (ASSUMED: no semantics beyond admission). GnmCompositor maps 16 MiB of direct memory with GPU-only
 protection (0x30) through it; the CPU sees `PROT_NONE`, and the GPU protection is recorded as before.
+
+**Amendment 2026-10-25 (op-mol.75, `docs/research/t2-dmem-sharing.md`, retail experiment
+`tests/experiments/t2_dmem_share.expected`): direct memory is shareable between processes.**
+Allocation tokens are stable across processes. An owner grants another process a maximum protection
+for a range (dmem ioctl `0xc018800f`; pid 0 with prot 0 denies everyone else); the grant is checked
+only when the other process maps the range (477 or batch map 548), so a later downgrade or revoke
+leaves existing mappings (MEASURED). The owner is never restricted by its own grants. Budget
+transfer `0xc018800d` within the caller's own class is accepted without changing the counters
+(MEASURED); other classes return `EOPNOTSUPP` (ASSUMED). Owners may grant to their children; other
+targets need a trusted system profile in the same jail (ASSUMED). Owner exit or exec withdraws the
+authority to create new mappings; existing grantee mappings keep their backing until unmapped
+(ASSUMED).

@@ -10,6 +10,10 @@
 #define SCE_DMEM_RELEASE    0x80108002UL
 #define SCE_DMEM_AVAILABLE  0xc0208016UL
 #define SCE_DMEM_PROTECT    0xc018800fUL
+#define SCE_DMEM_TRANSFER   0xc018800dUL
+#define SCE_DMEM_GET_TYPE   0xc0208004UL
+#define SCE_DMEM_QUERY      0x80288012UL
+#define SCE_DMEM_GRANTS     64 /* ASSUMED bounded per-range table */
 #define SCE_DMEM_DEVICE_READ 0x10U
 #define SCE_DMEM_UNITS      3
 #define SCE_DMEM_TYPES      11
@@ -31,6 +35,19 @@ struct sce_dmem_protect_args {
 	uint64_t start, len;
 	int32_t pid;
 	uint32_t prot;
+};
+
+struct sce_dmem_transfer_args { uint64_t token, len; uint32_t selector, pad; };
+struct sce_dmem_type_args { uint64_t token, start, end; uint32_t type, pad; };
+struct sce_dmem_query_args {
+	uint32_t container, flags, zero, pad;
+	uint64_t token, info, size;
+};
+struct sce_dmem_info { uint64_t start, end; int32_t type, pad; };
+struct sce_dmem_batch_entry {
+	uint64_t address, token, len;
+	unsigned char prot, opaque[3];
+	uint32_t operation;
 };
 
 /*
@@ -55,9 +72,12 @@ struct sce_bpool_stats {
 #include <compat/sce/sce_dmem_layout.h>
 
 #ifdef _KERNEL
+struct sce_dmem_grant { int32_t pid; uint32_t prot; uint64_t image; };
 struct sce_dmem_allocation {
 	TAILQ_ENTRY(sce_dmem_allocation) link;
-	uint64_t start, end;
+	uint64_t start, end, token;
+	struct sce_dmem_grant grants[SCE_DMEM_GRANTS];
+	bool shared, retired;       /* shared slices are quarantined on release */
 	uint32_t type;
 	uint32_t device_prot;       /* direct-range access, separate from CPU VA */
 	u_int holds;               /* registered devices prevent reclaim/reuse */
@@ -65,6 +85,12 @@ struct sce_dmem_allocation {
 	bool pooled;                /* given to the blockpool by its expand */
 };
 struct sce_dmem_pool {
+	TAILQ_ENTRY(sce_dmem_pool) registry;
+	struct prison *prison;      /* owning jail reference, fixed on first carve */
+	uint64_t image;             /* never reused, including across exec */
+	unsigned unit;
+	bool registered;
+	u_int owners;              /* live process images, excludes device holds */
 	uint64_t capacity;
 	TAILQ_HEAD(, sce_dmem_allocation) allocations;
 	struct vm_object *objects[SCE_DMEM_TYPES]; /* pool's owning refs */
@@ -86,13 +112,17 @@ struct sce_dmem_registration;
 int sce_dmem_register(struct thread *td, int unit, uint64_t token, uint64_t len,
     uintptr_t address, uint32_t type, struct sce_dmem_registration **out);
 void sce_dmem_unregister(struct sce_dmem_registration *registration);
+uint64_t sce_dmem_identity(void);
+void sce_dmem_forget(uint64_t identity);
+void sce_dmem_attach(struct sce_proc *sp);
+void sce_dmem_detach(struct sce_proc *sp);
 void sce_dmem_init(struct sce_aspace *sa);
 /* Caller holds the aspace lock. Pool memory is never mappable as dmem. */
 int sce_dmem_carve(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
     uint64_t align, uint64_t len, uint32_t type, bool pooled, uint64_t *out);
 void sce_dmem_uncarve(struct sce_dmem_pool *pool, uint64_t start);
 /* The token user space sees for a direct-memory offset (sce_dmem.c). */
-uint64_t sce_dmem_token(uint64_t offset);
+uint64_t sce_dmem_token(struct sce_dmem_pool *, uint64_t offset);
 void sce_dmem_destroy(struct sce_aspace *sa);
 int sce_dmem_load(void);
 void sce_dmem_unload(void);

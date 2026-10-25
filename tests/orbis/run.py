@@ -832,6 +832,11 @@ def guest_checks(r, manifest):
                 mmap_bits_ok(o), o)
     if r.group("dmem"):
         check_dmem(r)
+    if r.group("dmem_share"):
+        o = r.sh(f"{J} ./dmem_share; echo dmem-share-rc=$?")
+        r.image("tests/orbis/images/dmem_share.c", o)
+        r.check("Orbis dmem sharing map-time grants, lifetime and negative cases",
+                dmem_ok(o, "dmem_share.c", "dmem-share-rc"), o)
     if r.group("evf"):
         evf_guest.check_evf(r, rc_of, J)
     if r.group("sema"):

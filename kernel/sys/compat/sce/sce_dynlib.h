@@ -232,6 +232,9 @@ struct sce_mmap_attr {
 	uintptr_t start, end;
 	enum { SCE_MMAP_OTHER, SCE_MMAP_DIRECT, SCE_MMAP_FLEXIBLE,
 	    SCE_MMAP_RESERVATION, SCE_MMAP_POOL } kind;
+	struct vm_object *direct_object; /* weak: validated against live VM entry */
+	uint64_t direct_delta;      /* token - backing offset, survives owner exit */
+	int direct_type;
 	int gpu_prot;                /* Sony 0x10 GPU read, 0x20 GPU write */
 	int mtype;                   /* 379/654 memory type, SCE_MTYPE_NONE */
 	bool committed;              /* SCE_MMAP_POOL: blocks backed (654) */
@@ -294,7 +297,10 @@ struct sce_aspace {
 	/* Synchronous 477 admission context, valid only while sa->lock is held. */
 	struct thread *dmem_mapper;
 	uint64_t dmem_map_len, dmem_map_offset;
-	int dmem_map_flags;
+	int dmem_map_flags, dmem_map_prot;
+	struct vm_object *dmem_map_object;
+	uint64_t dmem_map_delta;
+	int dmem_map_type;
 	bool dmem_map_direct;
 	bool dmem_map_pool;		/* 477 reached the blockpool's fo_mmap */
 	struct sce_bpool bpool;		/* 653 memory pool; sa->lock */
@@ -304,6 +310,8 @@ struct sce_aspace {
 
 /* Per-process identity and kernel-object handles, in p_emuldata. */
 struct sce_proc {
+	uint64_t	dmem_identity; /* unique process-image epoch, even for RFMEM */
+	bool		dmem_live; /* registry lock; process owner, independent of refs */
 	u_int		av_fail_cmd; /* atomic, self-only debug.sce_av_fail; fresh at exec */
 	struct sx	lock;
 	struct sce_aspace *aspace;	/* immutable; owns one reference */

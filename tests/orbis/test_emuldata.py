@@ -27,7 +27,7 @@ def source():
     lifecycle = dynlib[dynlib.index('void\nsce_dynlib_obj_free('):
                        dynlib.index('struct sce_obj *\nsce_dynlib_find_handle(')]
     dmem = (SCE / 'sce_dmem.c').read_text()
-    pool = dmem[dmem.index('void\nsce_dmem_init('):dmem.index('/* No fd owns a domain:')]
+    pool = test_namedobj.dmem_lifetime(dmem)
     named = re.sub(r'^#include[^\n]*\n', '', (SCE / 'sce_namedobj.c').read_text(), flags=re.M)
     budget = (SCE / 'sce_budget.c').read_text()
     transfer = budget[budget.index('struct sce_budget *\nsce_budget_exec_hold('):

@@ -1488,6 +1488,17 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* orbis_batch_map */
+	case 548: {
+		struct orbis_batch_map_args *p = params;
+		iarg[a++] = p->fd; /* int */
+		iarg[a++] = p->flags; /* int */
+		uarg[a++] = (intptr_t)p->entries; /* void * */
+		iarg[a++] = p->count; /* int */
+		uarg[a++] = (intptr_t)p->done; /* int * */
+		*n_args = 5;
+		break;
+	}
 	/* orbis_osem_create */
 	case 549: {
 		struct orbis_osem_create_args *p = params;
@@ -4340,6 +4351,28 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_batch_map */
+	case 548:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "userland void *";
+			break;
+		case 3:
+			p = "int";
+			break;
+		case 4:
+			p = "userland int *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_osem_create */
 	case 549:
 		switch (ndx) {
@@ -5822,6 +5855,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_evf_cancel */
 	case 546:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_batch_map */
+	case 548:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

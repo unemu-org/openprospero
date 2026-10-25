@@ -195,6 +195,7 @@
 #define	ORBIS_SYS_orbis_evf_set	544
 #define	ORBIS_SYS_orbis_evf_clear	545
 #define	ORBIS_SYS_orbis_evf_cancel	546
+#define	ORBIS_SYS_orbis_batch_map	548
 #define	ORBIS_SYS_orbis_osem_create	549
 #define	ORBIS_SYS_orbis_osem_delete	550
 #define	ORBIS_SYS_orbis_osem_open	551

@@ -55,7 +55,7 @@ class = "sony"
 status = "partial"
 test = "tests/orbis/run.py#Orbis direct memory slice 1 and native device isolation"
 open_mode = "O_RDWR"
-isolation = "Orbis caller at open, ioctl and mmap; process-owned domain"
+isolation = "Orbis-only; owner domain, jail-scoped stable tokens and image-bound map-time grants"
 unknown_ioctl = "ENOTTY"
 
 [[device.ioctl]]
@@ -97,6 +97,30 @@ direction = "inout"
 size = 24
 payload = "sce_dmem_protect_args"
 fact = "read:libkernel.sprx@11.00#0x18930"
+
+[[device.ioctl]]
+name = "transfer"
+command = 0xc018800d
+direction = "inout"
+size = 24
+payload = "sce_dmem_transfer_args"
+fact = "read:libkernel.sprx@11.00#0x18710"
+
+[[device.ioctl]]
+name = "get_type"
+command = 0xc0208004
+direction = "inout"
+size = 32
+payload = "sce_dmem_type_args"
+fact = "read:libkernel.sprx@11.00#0x17c50"
+
+[[device.ioctl]]
+name = "query"
+command = 0x80288012
+direction = "in"
+size = 40
+payload = "sce_dmem_query_args"
+fact = "read:libkernel.sprx@11.00#0x18b20"
 
 # /dev/dipsw (op-gf6.12): reads a title's start path issues; retail values ASSUMED.
 # Evidence and the SysCore-only commands left out: docs/research/t1-dipsw.md.

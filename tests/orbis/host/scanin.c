@@ -162,6 +162,13 @@ int main(void) {
  assert(dio(0,SCE_DMEM_RELEASE,&release)==0);
  assert(!allocation_count() && object_refs(3)==1 && domain_refs()==0);
  assert(scan_handles[1].data==retained && sce_scanin_busy());
+ struct sce_dmem_alloc_args reused={release.start,release.start+b.len,b.len,b.align,3,0};
+ assert(!dio(0,SCE_DMEM_ALLOCATE,&reused) && reused.start==release.start);
+ assert(!device_prot(0));
+ assert(!probe(b.primary[0],b.len,1,1|(21<<24),10,reused.start,b.primary[0],0));
+ assert(scan_ioctl(SCE_SCANIN_REGISTER,&b)==EPERM); /* detached fd stays detached */
+ assert(!unmap_probe(b.primary[0],b.len,0));
+ assert(!dio(0,SCE_DMEM_RELEASE,&release));
  sce_scanin_detach(&state); /* repeated exit/exec cleanup remains harmless */
  assert(domain_refs()==0 && object_refs(3)==1);
  assert(scan_ioctl(SCE_SCANIN_INITIALIZE,&ctl)==EPERM);

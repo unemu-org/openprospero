@@ -448,6 +448,7 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	sp->aspace->dmem_map_len = uap->len;
 	sp->aspace->dmem_map_offset = uap->pos;
 	sp->aspace->dmem_map_flags = flags;
+	sp->aspace->dmem_map_prot = uap->prot;
 	sp->aspace->dmem_map_direct = false;
 	sp->aspace->dmem_map_pool = false;
 	error = kern_mmap(td, &mr);
@@ -463,8 +464,12 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 		}
 		if (attr != NULL && (sp->aspace->dmem_map_direct ||
 		    sp->aspace->dmem_map_pool || attr->gpu_prot != 0 || attr->system)) {
-			if (sp->aspace->dmem_map_direct)
+			if (sp->aspace->dmem_map_direct) {
 				attr->kind = SCE_MMAP_DIRECT;
+				attr->direct_object = sp->aspace->dmem_map_object;
+				attr->direct_delta = sp->aspace->dmem_map_delta;
+				attr->direct_type = sp->aspace->dmem_map_type;
+			}
 			attr->start = addr;
 			attr->end = addr + size;
 			sce_mmap_metadata_insert(sp, attr);

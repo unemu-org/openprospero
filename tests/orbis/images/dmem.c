@@ -51,7 +51,7 @@ static int isolate(int id)
     struct allocation a = {0, CAPACITY, CARVE, 1UL<<21, 0, 0};
     if (f) return 1;
     ioctl(fd, ALLOC, &a, &f);
-    if (f || a.start != 0) return 2;
+    if (f || (a.start & (PAGE16-1)) != 0) return 2;
     va = map(fd, CARVE, a.start, &f);
     if (f || ((volatile char *)va)[0] != 0) return 3;
     ((volatile char *)va)[0] = id;
@@ -113,7 +113,7 @@ int main(long *ap)
     check(!f && av.start == 0 && av.size == CAPACITY,
           "new image starts with a fresh full direct domain");
     ioctl(fd[0], ALLOC, &a, &f);
-    check(!f && a.start == 0 && a.pad == 0,
+    check(!f && (a.start & ((1UL<<21)-1)) == 0 && a.pad == 0,
           "direct 128 MiB type zero allocation at 2 MiB alignment");
     if (f) return 1;
     va = map(fd[0], CARVE, a.start, &f);

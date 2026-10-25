@@ -96,8 +96,10 @@ int main(void)
     struct sce_dmem_protect_args p={a.start,a.len,0,0x10};
     check(success(call(memory,SCE_DMEM_PROTECT,&p)) && *(volatile unsigned char *)va==0,
           "dmem grants device read without changing CPU read mapping");
-    p.pid=(int)S(20,0,0,0)+1;
-    check(error(call(memory,SCE_DMEM_PROTECT,&p),1),"dmem refuses foreign PID protection");
+    p.pid=(int)S(20,0,0,0);
+    check(success(call(memory,SCE_DMEM_PROTECT,&p)),"dmem self PID uses default protection (ASSUMED)");
+    p.pid=(int)S(39,0,0,0); /* The harness parent is a native shell. */
+    check(error(call(memory,SCE_DMEM_PROTECT,&p),3),"dmem refuses native grant target (ASSUMED)");
     p.pid=0;
     buffers.checksum++;
     check(error(call(fd,SCE_SCANIN_REGISTER,&buffers),22),"scanin rejects wrong checksum without registration");

@@ -1478,7 +1478,17 @@
 		    int *count
 		);
 	}
-547-548	AUE_NULL	UNIMPL	nosys
+547	AUE_NULL	UNIMPL	nosys
+; sony read:libkernel_sys.sprx@11.00#0x18b90
+548	AUE_NULL	STD {
+		int orbis_batch_map(
+		    int fd,
+		    int flags,
+		    void *entries,
+		    int count,
+		    int *done
+		);
+	}
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x19f0]
 549	AUE_NULL	STD {
 		int orbis_osem_create(

@@ -211,6 +211,13 @@ struct orbis_evf_cancel_args {
 	char bits_l_[PADL_(uint64_t)]; uint64_t bits; char bits_r_[PADR_(uint64_t)];
 	char count_l_[PADL_(int *)]; int * count; char count_r_[PADR_(int *)];
 };
+struct orbis_batch_map_args {
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
+	char entries_l_[PADL_(void *)]; void * entries; char entries_r_[PADR_(void *)];
+	char count_l_[PADL_(int)]; int count; char count_r_[PADR_(int)];
+	char done_l_[PADL_(int *)]; int * done; char done_r_[PADR_(int *)];
+};
 struct orbis_osem_create_args {
 	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
 	char attr_l_[PADL_(uint32_t)]; uint32_t attr; char attr_r_[PADR_(uint32_t)];
@@ -450,6 +457,7 @@ int	sys_orbis_evf_trywait(struct thread *, struct orbis_evf_trywait_args *);
 int	sys_orbis_evf_set(struct thread *, struct orbis_evf_set_args *);
 int	sys_orbis_evf_clear(struct thread *, struct orbis_evf_clear_args *);
 int	sys_orbis_evf_cancel(struct thread *, struct orbis_evf_cancel_args *);
+int	sys_orbis_batch_map(struct thread *, struct orbis_batch_map_args *);
 int	sys_orbis_osem_create(struct thread *, struct orbis_osem_create_args *);
 int	sys_orbis_osem_delete(struct thread *, struct orbis_osem_delete_args *);
 int	sys_orbis_osem_open(struct thread *, struct orbis_osem_open_args *);
@@ -589,6 +597,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_evf_set	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_evf_clear	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_evf_cancel	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_batch_map	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_osem_create	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_osem_delete	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_osem_open	AUE_NULL

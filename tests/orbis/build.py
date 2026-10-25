@@ -1112,7 +1112,7 @@ def main():
         public = build_ipmi_public(cc, lld, a.orbsdk, objdir, name)
         os.replace(public, os.path.join(dest, name + "_public"))
 
-    for name in ("codec_boot", "gc_boot", "scanin", "fork_orbis", "appinfo_write", "umtx", "budget", "rdup"):
+    for name in ("dmem_share", "codec_boot", "gc_boot", "scanin", "fork_orbis", "appinfo_write", "umtx", "budget", "rdup"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                           os.path.join(IMAGES, "fork_child.S"),
                           os.path.join(IMAGES, name + ".c")], objdir)

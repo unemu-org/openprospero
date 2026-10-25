@@ -185,6 +185,7 @@ sce_process_fork(void *arg __unused, struct proc *parent, struct proc *child,
 		child->p_vmspace->vm_ssize = ssize;
 	}
 	/* Handle tables, event knlist and P2P seed were initialized empty. */
+	sce_dmem_attach(copy);
 	/* p_emuldata lies outside fork1's zero and copy ranges of struct proc,
 	 * so the child's field still holds what the proc_zone item last held.
 	 * Exit hooks detach and clear it (sce_proc_free, other ABIs alike) and
@@ -225,7 +226,7 @@ sce_fork_memory_busy(struct sce_aspace *sa)
 		if (!TAILQ_EMPTY(&sa->dmem[i].allocations))
 			return (true);
 	TAILQ_FOREACH(a, &sa->mmap_attrs, link)
-		if (a->kind == SCE_MMAP_POOL)
+		if (a->kind == SCE_MMAP_POOL || a->kind == SCE_MMAP_DIRECT)
 			return (true);
 	return (false);
 }
