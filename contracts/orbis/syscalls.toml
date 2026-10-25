@@ -2385,9 +2385,13 @@ test = "tests/orbis/images/budget.c#571 assignment in child survives exec"
 [[syscall]]
 nr = 572
 name = "virtual_query"
+overrides_freebsd = true
+override_reason = "Sony VirtualQuery replaces native shm_rename only in the Orbis table."
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c10]"   # stub @0x1c10 (no export)
 class = "sony"
-status = "missing"
+status = "partial"
+proto = "int orbis_virtual_query(const void *addr, int flags, void *info, size_t size);"
+test = "tests/orbis/images/gc_boot.c#572 direct query follows live mapping"
 
 [[syscall]]
 nr = 573

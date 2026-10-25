@@ -29,6 +29,9 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/capsicum.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mman.h>
@@ -46,6 +49,7 @@
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
+#include <compat/orbis/dev/gc/graphics.h>
 
 MALLOC_DECLARE(M_SCE_DYNLIB);
 
@@ -293,11 +297,24 @@ sce_mmap_revoke(struct thread *td, struct sce_proc *sp, vm_object_t object,
 	}
 }
 
+/* kern_mmap holds this actual file through fo_mmap. A concurrent fd reuse
+ * after the preflight must not admit graphics RAM with an executable ceiling.
+ * Other files keep their native maximum protections. */
+static int
+sce_mmap_check(struct file *fp, int prot __unused, int maxprot,
+    int flags __unused)
+{
+
+	return (orbis_graphics_device(fp) && (maxprot & PROT_EXEC) != 0 ?
+	    EACCES : 0);
+}
+
 /* 477: only the Orbis syscall table reaches this adapter. */
 int
 sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 {
 	struct mmap_req mr;
+	struct file *fp;
 	struct sce_proc *sp;
 	struct sce_mmap_attr *attr;
 	vm_offset_t addr = (uintptr_t)uap->addr;
@@ -393,8 +410,24 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 		.mr_fd = uap->fd,
 		.mr_pos = pos,
 		.mr_check_fp_fn = (uap->flags & SCE_MAP_DMEM_PRIVATE) != 0 ?
-		    sce_dmem_mmap_check : NULL,
+		    sce_dmem_mmap_check : sce_mmap_check,
 	};
+	if ((flags & (MAP_ANON | MAP_GUARD)) == 0 &&
+	    (uap->flags & SCE_MAP_DMEM_PRIVATE) == 0) {
+		error = fget(td, uap->fd, &cap_mmap_rights, &fp);
+		if (error != 0)
+			return (error);
+		if (orbis_graphics_device(fp)) {
+			if ((prot & PROT_EXEC) != 0)
+				error = EINVAL;
+			/* devfs intersects this with fd/capability rights before
+			 * inserting the VM entry; later 74 cannot add execute. */
+			mr.mr_prot |= PROT_MAX(PROT_READ | PROT_WRITE);
+		}
+		fdrop(fp, td);
+		if (error != 0)
+			return (error);
+	}
 	sp = sce_proc_get(td->td_proc);
 	attr = NULL;
 	if ((uap->prot & SCE_PROT_GPU) != 0 ||

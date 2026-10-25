@@ -1303,6 +1303,17 @@ def guest_checks(r, manifest):
                 dmem_ok(o, "hid.c", "hid-rc") and line_in(o, "600:0:0")
                 and all(rc_of(o).get(k) == 0 for k in ("hid-host-rc", "hid-native-rc")), o)
 
+    if r.group("gc_boot"):
+        o = r.sh(f"timeout -k 2 30 {J} ./gc_boot; echo gc-boot-rc=$?;"
+                 " ./gc_boot_native; echo gc-host-rc=$?;"
+                 f" {J} ./gc_boot_native; echo gc-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/gc /dev/gbase /dev/dce", 40)
+        r.image("tests/orbis/images/gc_boot.c", o)
+        r.image("tests/orbis/images/gc_boot_native.c", o)
+        r.check("Orbis S26 graphics boot contract and isolation",
+                dmem_ok(o, "gc_boot.c", "gc-boot-rc") and o.count("600:0:0") == 3
+                and all(rc_of(o).get(k) == 0 for k in ("gc-host-rc", "gc-native-rc")), o)
+
     if r.group("devact"):
         o = r.sh(f"timeout -k 2 10 {J} ./devact; echo devact-rc=$?;"
                  " ./devact_native; echo devact-host-rc=$?;"

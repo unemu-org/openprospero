@@ -56,3 +56,8 @@ add path icc_indicator unhide
 add path devact unhide
 # Headless Sony HID: per-jail focus lists; no input producer.
 add path hid unhide
+
+# S26 Sony boot graphics (0600, sysvec checked by the devices).
+add path gc unhide
+add path gbase unhide
+add path dce unhide

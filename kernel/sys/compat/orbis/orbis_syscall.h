@@ -208,6 +208,7 @@
 #define	ORBIS_SYS_orbis_budget_delete	569
 #define	ORBIS_SYS_orbis_budget_get	570
 #define	ORBIS_SYS_orbis_budget_set	571
+#define	ORBIS_SYS_orbis_virtual_query	572
 #define	ORBIS_SYS_orbis_is_in_sandbox	585
 #define	ORBIS_SYS_orbis_dmem_container	586
 #define	ORBIS_SYS_orbis_get_authinfo	587

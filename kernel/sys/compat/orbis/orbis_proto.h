@@ -272,6 +272,12 @@ struct orbis_budget_get_args {
 struct orbis_budget_set_args {
 	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
 };
+struct orbis_virtual_query_args {
+	char addr_l_[PADL_(const void *)]; const void * addr; char addr_r_[PADR_(const void *)];
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
+	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
+	char size_l_[PADL_(size_t)]; size_t size; char size_r_[PADR_(size_t)];
+};
 struct orbis_is_in_sandbox_args {
 	syscallarg_t dummy;
 };
@@ -454,6 +460,7 @@ int	sys_orbis_budget_create(struct thread *, struct orbis_budget_create_args *);
 int	sys_orbis_budget_delete(struct thread *, struct orbis_budget_delete_args *);
 int	sys_orbis_budget_get(struct thread *, struct orbis_budget_get_args *);
 int	sys_orbis_budget_set(struct thread *, struct orbis_budget_set_args *);
+int	sys_orbis_virtual_query(struct thread *, struct orbis_virtual_query_args *);
 int	sys_orbis_is_in_sandbox(struct thread *, struct orbis_is_in_sandbox_args *);
 int	sys_orbis_dmem_container(struct thread *, struct orbis_dmem_container_args *);
 int	sys_orbis_get_authinfo(struct thread *, struct orbis_get_authinfo_args *);
@@ -591,6 +598,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_budget_delete	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_set	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_virtual_query	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_is_in_sandbox	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_dmem_container	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_get_authinfo	AUE_NULL

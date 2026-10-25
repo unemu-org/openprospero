@@ -41,6 +41,7 @@ SHIM = r"""
 #define PROT_READ 1
 #define PROT_WRITE 2
 #define PROT_EXEC 4
+#define PROT_MAX(p) ((p) << 16)
 /* FreeBSD stable/15 values, not the host platform's sys/mman.h. */
 #define MAP_SHARED 1
 #define MAP_PRIVATE 2
@@ -91,6 +92,7 @@ static int copyinstr(const char *src, char *dst, size_t cap, size_t *done) {
 AFTER_ATTR = r"""
 struct thread;
 struct file { int f_type; struct vnode *f_vnode; };
+bool orbis_graphics_device(struct file *fp) { (void)fp; return false; }
 int sce_dmem_mmap_check(struct file *, int, int, int);
 #define SCE_MTYPE_NONE (-1)
 #define SCE_DMEM_TYPES 11
@@ -114,6 +116,14 @@ typedef struct vm_map *vm_map_t;
 struct vmspace { struct vm_map vm_map; };
 struct proc { struct sce_proc *sp; struct vmspace *p_vmspace; };
 struct thread { struct proc *td_proc; long td_retval[2]; };
+static int cap_mmap_rights, mmap_file_refs;
+static struct file mmap_file;
+static int fget(struct thread *t, int fd, const int *rights, struct file **fp) {
+ (void)t; (void)fd; (void)rights; mmap_file_refs++; *fp=&mmap_file; return 0;
+}
+static void fdrop(struct file *fp, struct thread *t) {
+ (void)fp; (void)t; if(mmap_file_refs!=1) abort(); mmap_file_refs--;
+}
 struct orbis_mmap_args { void *addr; size_t len; int prot, flags, fd; off_t pos; };
 struct orbis_munmap_args { void *addr; size_t len; };
 struct orbis_mprotect_args { void *addr; size_t len; int prot; };
@@ -197,7 +207,8 @@ static int kern_mmap(struct thread *t, const struct mmap_req *mr) {
  calls++; seen=*mr;
  if(mr->mr_check_fp_fn) {
   struct file fp={0};
-  int error=mr->mr_check_fp_fn(&fp,mr->mr_prot,7,mr->mr_flags);
+  int ceiling=(mr->mr_prot >> 16) & 7;
+  int error=mr->mr_check_fp_fn(&fp,mr->mr_prot & 7,ceiling ? ceiling : 7,mr->mr_flags);
   if(error) return error;
  }
  /* Early errors preserve the map. vm_map_fixed otherwise deletes first,

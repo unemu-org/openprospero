@@ -882,3 +882,119 @@ direction = "in"
 size = 16
 payload = "device_id:u32@0 pointer:u64@8"
 fact = "read:libSceHidControl.sprx@11.00#0x53b"
+
+# S26 target boot contract. Evidence, ASSUMED reply/state policy and refused
+# r71/r72 identities: docs/research/t2-gc-dce-boot.md. No executor.
+[[device]]
+name = "gc"
+paths = ["/dev/gc"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis S26 graphics boot contract and isolation"
+open_mode = "Sony O_RDONLY/O_WRONLY/O_RDWR; boot callers O_RDWR"
+isolation = "Sony sysvec plus opening aspace at ioctl/mmap; cdevpriv pins owner and module until last close; 0600 root:wheel; ruleset 100"
+unknown_ioctl = "ENOTTY; 16 full identities per node plus saturating counter; generic FreeBSD file/devfs ioctls retain native behavior"
+[[device.ioctl]]
+name = "prepare"
+command = 0xc0088101
+direction = "inout"
+size = 8
+payload = "opaque preserved"
+fact = "read:GnmCompositor.elf@11.00#r71/r72 queue 3 pre-submit"
+[[device.ioctl]]
+name = "submit"
+command = 0xc0108102
+direction = "inout"
+size = 16
+payload = "queue u32, count u32, descriptor pointer u64"
+fact = "read:libSceGnmDriver_sys.sprx@11.00#S01 IB envelope; r71/r72 queue 3"
+[[device.ioctl]]
+name = "client"
+command = 0xc0048113
+direction = "inout"
+size = 4
+payload = "ASSUMED client u32 = 1"
+fact = "read:libSceGnmDriver_sys.sprx@11.00#sceGnmSysGetClientNumber"
+[[device.ioctl]]
+name = "exception_admission"
+command = 0xc0048118
+direction = "inout"
+size = 4
+payload = "opaque preserved; no event producer"
+fact = "read:GnmCompositor.elf@11.00#r71/r72 recovery"
+
+[[device]]
+name = "gbase"
+paths = ["/dev/gbase"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis S26 graphics boot contract and isolation"
+open_mode = "Sony; GET works with O_RDONLY including fd 0; SET caller O_RDWR"
+isolation = "Sony sysvec and opening aspace; cdevpriv/module lifetime; 0600 root:wheel; ruleset 100"
+unknown_ioctl = "ENOTTY, including clock controls; bounded diagnostics; native generic file/devfs ioctls unchanged"
+[[device.ioctl]]
+name = "clock_configuration"
+command = 0xc0304510
+direction = "inout"
+size = 48
+payload = "ASSUMED u32 +16 = 27000000, remaining bytes zero"
+fact = "read:GnmCompositor.elf@11.00#0xad33..0xad75"
+[[device.ioctl]]
+name = "get_memory_pstate"
+command = 0x40084516
+direction = "out"
+size = 8
+payload = "persistent virtual u32 state, ASSUMED reserved u32 zero"
+fact = "read:libkernel_sys.sprx@11.00#0x1e5d0; r71 SysCore failure"
+[[device.ioctl]]
+name = "set_memory_pstate"
+command = 0xc0044511
+direction = "inout"
+size = 4
+payload = "u32 0..255 preserved; virtual platform state initially zero"
+fact = "read:libkernel_sys.sprx@11.00#0x1e520; SysCore 0x560a"
+
+[[device]]
+name = "dce"
+paths = ["/dev/dce"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis S26 graphics boot contract and isolation"
+open_mode = "Sony; boot caller O_RDWR"
+isolation = "Sony sysvec and opening aspace; cdevpriv/module lifetime; 0600 root:wheel; ruleset 100"
+unknown_ioctl = "ENOTTY including unknown multiplexed ops/selectors, EOP tokens; generic native file/devfs ioctls unchanged"
+[[device.ioctl]]
+name = "configuration_request"
+command = 0xc0308203
+direction = "inout"
+size = 48
+payload = "op u32, pad u32, handle/a/b/c/d u64; bounded nested outputs"
+fact = "read:libSceVideoOut.sprx@11.00#ops 0/1/6/9/a/c/13/1f selectors 2/9/12"
+[[device.ioctl]]
+name = "attribute"
+command = 0xc0308207
+direction = "inout"
+size = 48
+payload = "handle u64, slot byte +8, opaque attributes"
+fact = "read:libSceVideoOut.sprx@11.00#r71/r72 slots 0 and 1"
+[[device.ioctl]]
+name = "buffer"
+command = 0xc0308206
+direction = "inout"
+size = 48
+payload = "handle u64, index/attribute u32, address/right/stereo/reserved u64"
+fact = "read:libSceVideoOut.sprx@11.00#0x7420/0x7599/0x72b3"
+[[device.ioctl]]
+name = "ordinary_flip"
+command = 0xc0488204
+direction = "inout"
+size = 72
+payload = "ordinary flip, nested 16-byte pending status; no completion"
+fact = "read:libSceVideoOut.sprx@11.00#r71/r72 recovery ordinary flip"
+[[device.ioctl]]
+name = "event_page"
+command = 0xc0588212
+direction = "inout"
+size = 88
+payload = "op/port u32; offset/size u64; reserved 64 bytes; shared zero RAM"
+fact = "read:libSceVideoOut.sprx@11.00#0xae13..0xae70 conditional external provider"

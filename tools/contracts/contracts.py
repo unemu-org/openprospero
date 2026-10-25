@@ -1126,6 +1126,8 @@ def check_sysent(repo, master_text):
         fresh_set = {n for n in os.listdir(tmp) if not n.startswith("syscalls.")}
         committed_set = set()
         for n in os.listdir(cdir):
+            if not os.path.isfile(os.path.join(cdir, n)):
+                continue
             with open(os.path.join(cdir, n), "rb") as f:
                 if b"automatically @generated" in f.read(512):
                     committed_set.add(n)

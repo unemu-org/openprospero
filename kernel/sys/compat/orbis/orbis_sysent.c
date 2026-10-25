@@ -639,7 +639,7 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = AS(orbis_budget_delete_args), .sy_call = (sy_call_t *)sys_orbis_budget_delete, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 569 = orbis_budget_delete */
 	{ .sy_narg = AS(orbis_budget_get_args), .sy_call = (sy_call_t *)sys_orbis_budget_get, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 570 = orbis_budget_get */
 	{ .sy_narg = AS(orbis_budget_set_args), .sy_call = (sy_call_t *)sys_orbis_budget_set, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 571 = orbis_budget_set */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 572 = nosys */
+	{ .sy_narg = AS(orbis_virtual_query_args), .sy_call = (sy_call_t *)sys_orbis_virtual_query, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 572 = orbis_virtual_query */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 573 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 574 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 575 = nosys */

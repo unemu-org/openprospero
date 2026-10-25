@@ -1577,7 +1577,16 @@
 		    int id
 		);
 	}
-572-584	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c10]
+572	AUE_NULL	STD {
+		int orbis_virtual_query(
+		    const void *addr,
+		    int flags,
+		    void *info,
+		    size_t size
+		);
+	}
+573-584	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c30]
 585	AUE_NULL	STD {
 		int orbis_is_in_sandbox(void);

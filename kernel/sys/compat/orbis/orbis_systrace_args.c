@@ -1597,6 +1597,16 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* orbis_virtual_query */
+	case 572: {
+		struct orbis_virtual_query_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* const void * */
+		iarg[a++] = p->flags; /* int */
+		uarg[a++] = (intptr_t)p->info; /* void * */
+		uarg[a++] = p->size; /* size_t */
+		*n_args = 4;
+		break;
+	}
 	/* orbis_is_in_sandbox */
 	case 585: {
 		*n_args = 0;
@@ -4494,6 +4504,25 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_virtual_query */
+	case 572:
+		switch (ndx) {
+		case 0:
+			p = "userland const void *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "userland void *";
+			break;
+		case 3:
+			p = "size_t";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_is_in_sandbox */
 	case 585:
 		break;
@@ -5811,6 +5840,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_budget_set */
 	case 571:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_virtual_query */
+	case 572:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

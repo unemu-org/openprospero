@@ -1149,7 +1149,9 @@ def sysent_repo(d):
     shutil.copy(os.path.join(C.REPO, "tools/pins"), os.path.join(d, "tools"))
     src = os.path.join(C.REPO, "kernel/sys/compat/orbis")
     for n in os.listdir(src):
-        shutil.copy(os.path.join(src, n), os.path.join(d, "kernel/sys/compat/orbis"))
+        # sysent reads files in this directory, not driver subdirectories.
+        if os.path.isfile(os.path.join(src, n)):
+            shutil.copy(os.path.join(src, n), os.path.join(d, "kernel/sys/compat/orbis"))
     with open(os.path.join(src, "syscalls.master")) as f:
         return f.read()
 

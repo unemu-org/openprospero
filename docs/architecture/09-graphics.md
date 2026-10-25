@@ -251,6 +251,8 @@ Strategy: S10 (`op-5ry.14`).
   initialisation (S24 r72, MEASURED). T2 therefore takes target-code `gc`/`gbase`/`dce` drivers
   with this boot contract and no executor; the executor (labels, EOP, flips through `opgpu`) stays
   in T5. The prototype stays on `spike/s26-gc-dce` as reference.
+  Implemented in op-mol.68 (`docs/research/t2-gc-dce-boot.md`) at `kernel/sys/compat/orbis/dev/`;
+  graphics mappings carry a non-executable maximum protection.
 
 ## Elements
 

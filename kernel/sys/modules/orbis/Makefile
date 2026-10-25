@@ -7,6 +7,8 @@
 
 .PATH:	${.CURDIR}/../../compat/orbis ${.CURDIR}/../../compat/sce
 
+.PATH:	${.CURDIR}/../../compat/orbis/dev/gc ${.CURDIR}/../../compat/orbis/dev/dce
+
 KMOD=	orbis
 SRCS=	orbis_sysvec.c orbis_misc.c orbis_sysent.c orbis_syscalls.c
 SRCS+=	imgact_sce.c sce_mdbg.c sce_dynlib.c sce_dynlib_sys.c sce_vm.c sce_dbg.c
@@ -19,6 +21,7 @@ SRCS+=	sce_mount.c
 SRCS+=	sce_sandbox.c
 SRCS+=	sce_process.c
 SRCS+=	sce_npdrm.c sce_icc.c sce_devact.c sce_hid.c
+SRCS+=	graphics.c gc.c gbase.c dce.c sce_vm_query.c
 SRCS+=	sce_regmgr.c
 SRCS+=	sce_dynlib_bind.c
 SRCS+=	sce_dynlib_plt.c
