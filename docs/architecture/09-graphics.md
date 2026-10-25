@@ -243,6 +243,15 @@ fence. Copies can be avoided through `VK_EXT_external_memory_host`: RADV has it,
 Mac too, with `minImportedHostPointerAlignment` 16384, which is exactly the Sony page (S11, measurement).
 Strategy: S10 (`op-5ry.14`).
 
+- **Amendment 2026-10-25 (S26 `op-mol.67`, `docs/research/t2-compositor-gpu.md`): boot needs the
+  devices, not execution.** With prototype `gc`, `gbase` and `dce` devices that open, answer their
+  configuration requests (including gbase's memory power-state get/set, which SysCore uses) and
+  record submits without executing them, the original GnmCompositor publishes
+  `SCE_BOOT_STAT_GNM_COMPOSITOR` (0x4), SysCore stays alive and ShellUI passes PSM and graphics
+  initialisation (S24 r72, MEASURED). T2 therefore takes target-code `gc`/`gbase`/`dce` drivers
+  with this boot contract and no executor; the executor (labels, EOP, flips through `opgpu`) stays
+  in T5. The prototype stays on `spike/s26-gc-dce` as reference.
+
 ## Elements
 
 | Element | Location |
