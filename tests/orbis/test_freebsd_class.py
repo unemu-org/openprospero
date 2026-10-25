@@ -154,7 +154,7 @@ class MissingForwarders(unittest.TestCase):
     def test_unsafe_forwarders_remain_missing(self):
         records = tomllib.loads((REPO / "contracts/orbis/syscalls.toml").read_text())["syscall"]
         records = {r["nr"]: r for r in records}
-        for nr in (36, 37, 80, 395, 456, 461):
+        for nr in (36, 37, 80, 456, 461):
             self.assertEqual(records[nr]["status"], "missing", nr)
 
 

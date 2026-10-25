@@ -35,6 +35,10 @@ int main(long *ap)
         named &= i == len - 1 && buf[i] == 0 && named_pid == (unsigned int)mib[3];
     }
     out(named ? "ok   native sysctl name remains kern.proc.env.pid\n" : "FAIL native sysctl name\n");
+    mib[2] = 36; len = sizeof(buf);
+    rc = sc6(202, (i64)mib, 4, (i64)buf, (i64)&len, 0, 0, &f);
+    int auxv = !f && rc == 0 && len > 4 && len % 16 == 0;
+    out(auxv ? "ok   native 1.14.36.pid remains KERN_PROC_AUXV\n" : "FAIL native AUXV\n");
     /* No native nodes are registered by the Orbis boot-mode adapter. */
     const char *names[] = {"kern.backup_restore_mode", "kern.init_safe_mode", "machdep.curr_manumode"};
     int isolated = 1;
@@ -48,5 +52,5 @@ int main(long *ap)
         isolated &= f && rc == 2;
     }
     out(isolated ? "ok   native boot-mode names and private OIDs remain absent\n" : "FAIL native boot-mode isolation\n");
-    return !found || !named || !isolated;
+    return !found || !named || !isolated || !auxv;
 }

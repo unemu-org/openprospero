@@ -128,6 +128,7 @@
 #define	ORBIS_SYS_orbis_mtypeprotect	379
 #define	ORBIS_SYS_lchflags	391
 #define	ORBIS_SYS_uuidgen	392
+#define	ORBIS_SYS_orbis_getfsstat	395
 #define	ORBIS_SYS_freebsd11_statfs	396
 #define	ORBIS_SYS_freebsd11_fstatfs	397
 #define	ORBIS_SYS_ksem_close	400

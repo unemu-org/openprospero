@@ -171,7 +171,21 @@ int main(long *ap)
           && error(S(396,"absent",&fs,0),2), "396 COMPAT11 statfs returns the old filesystem layout");
     check(success(S(397,fd,&fs,0)) && fs.version == 0x20030518 && error(S(397,-1,&fs,0),9),
           "397 COMPAT11 fstatfs returns the old filesystem layout");
-    check(error(S(395,0,0,2),78), "395 getfsstat stays unavailable pending a bounded adapter");
+    struct { struct oldstatfs fs; unsigned char guard[472]; } mounts;
+    for (u64 i = 0; i < sizeof(mounts); i++) ((unsigned char *)&mounts)[i] = 0xa5;
+    i64 mountcount = S(395,0,0,2);
+    ok = success(mountcount) && mountcount > 0;
+    ok &= S(395,&mounts,0,2) == 0 && !failed;
+    ok &= S(395,&mounts,471,2) == 0 && !failed && ((unsigned char *)&mounts)[0] == 0xa5;
+    ok &= S(395,&mounts,943,1) == 1 && !failed && mounts.fs.version == 0x20030518
+        && mounts.fs.bsize > 0;
+    for (u64 i = 0; i < sizeof(mounts.guard); i++) ok &= mounts.guard[i] == 0xa5;
+    /* enforce_statfs=2: only the jail root, with its path rewritten to '/'. */
+    ok &= mountcount == 1;
+    ok &= mounts.fs.mnton[0] == '/' && mounts.fs.mnton[1] == 0;
+    ok &= error(S(395,1,472,2),14) && error(S(395,0,-1,2),22)
+        && error(S(395,0,0,99),22);
+    check(ok, "395 getfsstat bounds old records and preserves jail visibility");
     struct rlimit9 limits, saved_limits, bounded, observed;
     check(success(S(194,8,&limits,0)) && limits.cur > 2 && limits.cur <= limits.max
           && error(S(194,999,&limits,0),22), "194 getrlimit reads old RLIMIT_NOFILE");

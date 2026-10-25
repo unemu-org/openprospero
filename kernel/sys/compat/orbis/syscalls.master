@@ -942,7 +942,15 @@
 		    int count
 		);
 	}
-393-395	AUE_NULL	UNIMPL	nosys
+393-394	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.EARPL-r8jf0
+395	AUE_GETFSSTAT	STD {
+		int orbis_getfsstat(
+		    _Out_writes_bytes_opt_(bufsize) struct freebsd11_statfs *buf,
+		    long bufsize,
+		    int mode
+		);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.ngZnQWyUvGI
 396	AUE_STATFS	COMPAT11|NOPROTO {
 		int statfs(

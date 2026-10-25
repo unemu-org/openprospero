@@ -215,11 +215,31 @@ int main(long *ap)
     int f, pid, oid[24], mib[5] = {1, 14, 35, 0, 0}, sdk = 0x11008001;
     u64 len, freq;
     i64 rc;
-    if (ap[0] != 4 && ap[0] != 5) return 1;
+    if (ap[0] != 5 && ap[0] != 6) return 1;
     pid = sc6(20, 0, 0, 0, 0, 0, 0, &f);
     check(!f && pid > 0, "sysctl fixture getpid");
     rc = sc6(610, pid, 0, 0, 0, 0, 0, &f);
-    check(!f && rc == (ap[0] == 5 ? 2 : 0), "sysctl fixture expected title/system identity");
+    check(!f && rc == (ap[0] == 6 ? 2 : 0), "sysctl fixture expected title/system identity");
+    int compiled = 0x01000051;
+    mib[2] = 36; mib[3] = pid;
+    check(value(mib, 4, (unsigned char *)&compiled, 4),
+          "compiled SDK self is four ProcParam bytes with guarded short buffers");
+    compiled = 0x07508001; mib[3] = number(argv[1]);
+    check(value(mib, 4, (unsigned char *)&compiled, 4),
+          "compiled SDK other Sony image differs from self and firmware");
+    mib[3] = number(argv[4]); len = 4;
+    rc = read_mib(mib, 4, zero, &len, &f);
+    check(f && rc == ESRCH, "compiled SDK invisible host process is ESRCH");
+    mib[3] = number(argv[2]);
+    rc = read_mib(mib, 4, zero, &len, &f);
+    check(f && rc == ESRCH, "compiled SDK visible native process is ESRCH");
+    mib[3] = 0x7fffffff;
+    rc = read_mib(mib, 4, zero, &len, &f);
+    check(f && rc == ESRCH, "compiled SDK missing process is ESRCH");
+    mib[3] = pid;
+    rc = sc6(202, (i64)mib, 4, 0, 0, (i64)&compiled, 4, &f);
+    check(f && rc == 1, "compiled SDK writes reject EPERM before native AUXV dispatch");
+    mib[2] = 35;
     mib[3] = pid;
     check(value(mib, 4, zero, 72), "appinfo self is exactly 72 zero bytes; sizes and faults");
     mib[3] = number(argv[1]);

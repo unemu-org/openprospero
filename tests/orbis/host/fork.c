@@ -19,6 +19,7 @@ static void seed(void) {
  sa->static_exec=malloc(sizeof(*sa->static_exec),2,M_WAITOK|M_ZERO);
  sa->static_exec->entry=0x400080; sa->static_exec->procparam=0x490000;
  sa->static_exec->procparam_size=0x60; sa->static_exec->module.name="";
+ sa->static_exec->compiled_sdk_version=0x01000051;
  struct sce_obj *o=malloc(sizeof(*o),2,M_WAITOK|M_ZERO);
  o->handle=34; o->refs=3; o->relocated=true; o->tls_index=5;
  o->dynlib_size=512; o->dynlib=malloc(512,2,M_WAITOK|M_ZERO);
@@ -59,6 +60,9 @@ static void copied(void) {
  assert(b->static_tls_align==64 && b->startup_done && b->startup_error==7);
  assert(b->static_exec && b->static_exec!=a->static_exec && !b->static_exec->dynlib);
  assert(b->static_exec->entry==0x400080 && b->static_exec->procparam==0x490000);
+ assert(b->static_exec->compiled_sdk_version==0x01000051);
+ b->static_exec->compiled_sdk_version=0x07508001;
+ assert(a->static_exec->compiled_sdk_version==0x01000051);
  b->static_exec->procparam=0x4c4000; assert(a->static_exec->procparam==0x490000);
  struct sce_obj *o=TAILQ_FIRST(&a->objs),*n=TAILQ_FIRST(&b->objs);
  assert(n!=o && n->dynlib!=o->dynlib && n->handle==34 && n->refs==3 && n->relocated);

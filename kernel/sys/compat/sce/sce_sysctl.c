@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Orbis 202 adapter. Never registers native sysctl nodes. In particular
- * Sony 1.14.35.pid must not reach FreeBSD's KERN_PROC_ENV. Appinfo writes
+ * Sony 1.14.35/36.pid must not reach FreeBSD's KERN_PROC_ENV/AUXV. Appinfo writes
  * affect only visible Sony process state (t2-appinfo-write.md). Boot-mode
  * writes are rejected and logged (t2-bootmode.md). Other writes
  * pass through to FreeBSD; a Sony process runs only in a jail (op-gf6.24),
@@ -78,6 +78,9 @@ static const struct sce_sysctl_oid {
 	{ { CTL_KERN, KERN_PROC, SCE_KERN_PROC_41 }, 3,
 	    "kern.proc.41", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "I", "Orbis PS4 11.00 game-process value (4 bytes; meaning unknown)" },
+	{ { CTL_KERN, KERN_PROC, SCE_KERN_PROC_SDK_VERSION }, 3,
+	    "kern.proc.sdk_version", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "I", "Orbis compiled SDK version (4 bytes; append pid; adapter name)" },
 	{ { CTL_KERN, SCE_KERN_SDK_VERSION }, 2,
 	    "kern.sdk_version", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "I", "Orbis personality firmware SDK version (4 bytes)" },
@@ -178,9 +181,11 @@ sce_sysctl_metadata(const struct sce_sysctl_oid *oid, int op,
 	char name[64];
 	uint8_t fmt[sizeof(oid->kind) + 2];
 
-	/* Accept the appinfo handler prefix and one pid, including for oidfmt.
+	/* Accept process handler prefixes and one pid, including for oidfmt.
 	 * Never let malformed shadowed OIDs fall back to native metadata. */
-	if (len != oid->len && !(oid == &sce_sysctl_oids[0] &&
+	if (len != oid->len && !((oid->mib[1] == KERN_PROC &&
+	    (oid->mib[2] == SCE_KERN_PROC_APPINFO ||
+	    oid->mib[2] == SCE_KERN_PROC_SDK_VERSION)) &&
 	    len == oid->len + 1))
 		return (EINVAL);
 	switch (op) {
@@ -288,6 +293,44 @@ sce_appinfo_trace(struct thread *td, struct sce_proc *sp, int pid,
 }
 
 static int
+sce_sysctl_compiled_sdk(struct thread *td, int pid,
+    struct orbis_sysctl_args *uap)
+{
+	struct sce_proc *sp;
+	struct sce_obj *obj;
+	struct proc *p;
+	uint32_t sdk;
+	int error;
+
+	if (uap->new != NULL || uap->newlen != 0)
+		return (EPERM);
+	if (pid <= 0 || (p = pfind(pid)) == NULL)
+		return (ESRCH);
+	if (sce_exec_sysvec == NULL || p->p_sysent != sce_exec_sysvec ||
+	    (p->p_flag & P_WEXIT) != 0) {
+		PROC_UNLOCK(p);
+		return (ESRCH);
+	}
+	error = p_cansee(td, p);
+	sp = error == 0 ? sce_proc_hold(p) : NULL;
+	PROC_UNLOCK(p);
+	if (error != 0)
+		return (error);
+	if (sp == NULL)
+		return (ESRCH);
+	sx_slock(&sp->aspace->lock);
+	obj = sp->aspace->static_exec;
+	if (obj == NULL)
+		obj = sce_dynlib_find_handle(sp, SCE_DYNLIB_HANDLE_EXEC);
+	/* ASSUMED: no ProcParam => 0 (unknown), not the firmware SDK.
+	 * The snapshot is reset on exec and copied/shared at fork with obj. */
+	sdk = obj != NULL ? obj->compiled_sdk_version : 0;
+	sx_sunlock(&sp->aspace->lock);
+	sce_proc_release(sp);
+	return (sce_sysctl_out(uap, &sdk, sizeof(sdk)));
+}
+
+static int
 sce_sysctl_appinfo(struct thread *td, int pid, struct orbis_sysctl_args *uap)
 {
 	uint8_t info[SCE_APPINFO_SIZE], newinfo[SCE_APPINFO_SIZE];
@@ -381,6 +424,7 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 		}
 		/* These native names are shadowed by Sony leaves in Orbis. */
 		if (strcmp(lookup, "kern.proc.env") == 0 ||
+		    strcmp(lookup, "kern.proc.auxv") == 0 ||
 		    strcmp(lookup, "kern.proc.sigtramp") == 0)
 			return (ENOENT);
 		if (strcmp(lookup, "kern.proc.ptc") == 0 ||
@@ -404,6 +448,13 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 		if (uap->namelen != 4)
 			return (EINVAL);
 		return (sce_sysctl_appinfo(td, name[3], uap));
+	}
+	/* Sony 36 collides with native AUXV. Shadow all shapes and writes. */
+	if (uap->namelen >= 3 && name[0] == CTL_KERN &&
+	    name[1] == KERN_PROC && name[2] == SCE_KERN_PROC_SDK_VERSION) {
+		if (uap->namelen != 4)
+			return (EINVAL);
+		return (sce_sysctl_compiled_sdk(td, name[3], uap));
 	}
 	/* READ: libkernel_sys 11.00 getters read four bytes; ShellCore writes
 	 * init_safe_mode before requesting a recovery reboot. ASSUMED: a normal

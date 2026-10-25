@@ -1171,20 +1171,20 @@ def guest_checks(r, manifest):
         # op-gf6.9: no fork from Orbis; the native shell owns both processes.
         # The whole step runs in the jail: the native target ($$, the jailed sh) must be a process
         # the Sony one can see, so ESRCH for it is the personality's answer, not the jail's.
-        o = r.sh(f"{J} sh -c " + shlex.quote(
+        o = r.sh(f"B=$$; {J} sh -c " + shlex.quote(
                  "./spin >/tmp/sysctl-spin.out 2>&1 & P=$!; "
                  "trap 'kill $P 2>/dev/null; wait $P 2>/dev/null' EXIT; "
                  "i=0; until grep -q 'spin: running' /tmp/sysctl-spin.out || [ $i -ge 20 ]; "
                  "do sleep 1; i=$((i+1)); done; "
                  "F=$(sysctl -n machdep.tsc_freq); "
-                 "./sysctl_sony $P $$ $F; echo sony-rc=$?; "
+                 "./sysctl_sony $P $$ $F $1; echo sony-rc=$?; "
                  # Own fixture only: refuse to replace a staged original image.
                  "S=/system/sys/SceSysCore.elf; "
                  "if [ -e $S ] || [ -L $S ]; then echo sony-system-rc=99; else "
                  "mkdir -p /system/sys && cp -f sysctl_sony $S && "
-                 "timeout -k 2 30 $S $P $$ $F system; echo sony-system-rc=$?; rm -f $S; fi; "
+                 "timeout -k 2 30 $S $P $$ $F $1 system; echo sony-system-rc=$?; rm -f $S; fi; "
                  "SYSCTL_SONY_NATIVE=freebsd-env-proof ./sysctl_sony_native; echo jailed-native-rc=$?; "
-                 "kill $P; wait $P 2>/dev/null; trap - EXIT") + "; "
+                 "kill $P; wait $P 2>/dev/null; trap - EXIT") + " sysctl-driver $B; "
                  "SYSCTL_SONY_NATIVE=freebsd-env-proof ./sysctl_sony_native; echo native-rc=$?")
         r.image("tests/orbis/images/sysctl_sony.c", o)
         r.image("tests/orbis/images/sysctl_sony_native.c", o)

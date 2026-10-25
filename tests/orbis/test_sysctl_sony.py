@@ -47,7 +47,13 @@ SHIM = r"""
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define nitems(a) (sizeof(a)/sizeof((a)[0]))
 struct sx { int locked; };
-struct sce_proc { struct sx lock; unsigned char appinfo[SCE_APPINFO_SIZE]; bool title; int refs; unsigned int appinfo_logged[2]; };
+struct sce_obj { uint32_t compiled_sdk_version; };
+struct sce_aspace { struct sx lock; struct sce_obj *static_exec, *exec; };
+struct sce_proc { struct sx lock; unsigned char appinfo[SCE_APPINFO_SIZE]; bool title; int refs; unsigned int appinfo_logged[2]; struct sce_aspace *aspace; };
+#define SCE_DYNLIB_HANDLE_EXEC 0
+static struct sce_obj *sce_dynlib_find_handle(struct sce_proc *sp, int handle) {
+ assert(handle == 0 && sp->aspace->lock.locked); return sp->aspace->exec;
+}
 struct proc { void *p_sysent; int p_flag; struct sce_proc *state; int p_pid; };
 static unsigned int atomic_load_acq_int(volatile unsigned int *p) { return *p; }
 static int atomic_cmpset_int(volatile unsigned int *p, unsigned int old, unsigned int val) {
@@ -62,6 +68,8 @@ struct __sysctl_args { struct orbis_sysctl_args a; };
 static int sysvec;
 static void *sce_exec_sysvec = &sysvec;
 static struct sce_proc self_state, other_state;
+static struct sce_aspace self_aspace, other_aspace;
+static struct sce_obj self_exec, other_exec;
 static struct proc self_proc, other_proc, native_proc;
 static int proc_locked, sce_locked, visibility, native_calls, logs;
 static int trace_logs;
@@ -154,6 +162,10 @@ static int kernel_sysctl(struct thread *td, int *name, unsigned int namelen,
 API = r"""
 void reset(void) {
  memset(&self_state,0,sizeof(self_state)); memset(&other_state,0,sizeof(other_state));
+ self_exec.compiled_sdk_version=0x01000051; other_exec.compiled_sdk_version=0x07508001;
+ self_aspace=(struct sce_aspace){.exec=&self_exec};
+ other_aspace=(struct sce_aspace){.static_exec=&other_exec};
+ self_state.aspace=&self_aspace; other_state.aspace=&other_aspace;
  self_proc=(struct proc){sce_exec_sysvec,0,&self_state,10};
  other_proc=(struct proc){sce_exec_sysvec,0,&other_state,20};
  /* Native emuldata may be stale or belong to a different ABI. */
@@ -167,6 +179,7 @@ void policy(int err, int dying, int absent) {
  visibility=err; other_proc.p_flag=dying; if (absent) other_proc.state=NULL;
 }
 void pattern(int val) { memset(other_state.appinfo,val,sizeof(other_state.appinfo)); }
+void no_param(void) { other_exec.compiled_sdk_version=0; }
 int call(struct orbis_sysctl_args *ap) {
  struct thread td={&self_proc}; int r=sys_orbis_sysctl(&td,ap);
  if (proc_locked || sce_locked || self_state.refs || other_state.refs) return 901;
@@ -243,6 +256,33 @@ class SonySysctl(unittest.TestCase):
                     self.assertEqual(buf[size], 0xa5)
                 self.assertEqual(self.invoke(mib, length=False)[0], errno.ENOMEM)
                 self.assertEqual(self.invoke(mib, old=False, length=False)[0], 0)
+
+    def test_compiled_sdk_target_and_bounds(self):
+        for pid, expected in ((10, bytes.fromhex('51000001')),
+                              (20, bytes.fromhex('01805007'))):
+            mib = [1, 14, 36, pid]
+            self.assertEqual(self.invoke(mib, size=4, data=expected)[:2], (0, 4))
+            self.assertEqual(self.invoke(mib, old=False)[:2], (0, 4))
+            for size in (0, 1, 3):
+                rc, n, buf = self.invoke(mib, size=size)
+                self.assertEqual((rc, n, buf[:size], buf[size]),
+                                 (errno.ENOMEM, size, expected[:size], 0xa5))
+            self.assertEqual(self.invoke(mib, new=b'abcd')[0], errno.EPERM)
+        for pid in (0, -1, 30, 2147483647):
+            self.assertEqual(self.invoke([1, 14, 36, pid])[0], errno.ESRCH)
+        for mib in ([1, 14, 36], [1, 14, 36, 10, 0]):
+            self.assertEqual(self.invoke(mib)[0], errno.EINVAL)
+            self.assertEqual(self.invoke(mib, new=b'abcd')[0], errno.EINVAL)
+        for visible, dying, absent, err in ((errno.ESRCH, 0, 0, errno.ESRCH),
+                                            (0, 1, 0, errno.ESRCH),
+                                            (0, 0, 1, errno.ESRCH)):
+            self.lib.policy(visible, dying, absent)
+            self.assertEqual(self.invoke([1, 14, 36, 20])[0], err)
+        self.lib.reset()
+        self.lib.no_param()
+        self.assertEqual(self.invoke([1, 14, 36, 20], data=bytes(4))[0], 0)
+        self.assertEqual(self.invoke([0, 3], new=b'kern.proc.auxv')[0], errno.ENOENT)
+        self.assertEqual(self.lib.delegated(), 0)
 
     def test_rng_pseudo_reads(self):
         # READ: 11.00 callers pass a 64-byte buffer and oldlen 64 (op-mol.4).
@@ -383,7 +423,7 @@ class SonySysctl(unittest.TestCase):
                         [7, 0x53434502, 0], [1, 0x53434503, 0],
                         [1, 0x53434504, 0], [1, 0x53434505, 0], [7, 0x53434506, 0]):
                 self.assertEqual(self.invoke([0, op]+mib)[0], errno.EINVAL)
-            for mib in ([], [1], [1, 14], [1, 14, 36], [6, 7]):
+            for mib in ([], [1], [1, 14], [6, 7]):
                 self.assertEqual(self.invoke([0, op]+mib)[0], 1234)
 
     def test_next_merges_native_tree_and_sony_leaves(self):

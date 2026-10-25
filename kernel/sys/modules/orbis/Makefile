@@ -17,6 +17,7 @@ SRCS+=	sce_namedobj.c sce_dmem.c sce_authinfo.c sce_ipmi.c sce_evf.c sce_sema.c
 SRCS+=	sce_start.c sce_dipsw.c sce_metadbg.c sce_av.c sce_scanin.c sce_blockpool.c
 SRCS+=	sce_net.c sce_fork.c sce_umtx.c sce_cpuset.c sce_thread.c sce_budget.c
 SRCS+=	sce_rdup.c
+SRCS+=	sce_fs.c
 SRCS+=	sce_mount.c
 SRCS+=	sce_sandbox.c
 SRCS+=	sce_process.c

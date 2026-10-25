@@ -160,6 +160,7 @@ struct sce_obj {
 	vm_offset_t	fini;		/* base + DT_FINI, 0 if none */
 	vm_offset_t	procparam;	/* PT_SCE_PROCPARAM / MODULEPARAM */
 	size_t		procparam_size;
+	uint32_t	compiled_sdk_version; /* exec ProcParam snapshot; copied at fork */
 	vm_offset_t	eh_frame_hdr;	/* PT_GNU_EH_FRAME */
 	size_t		eh_frame_hdr_size;
 	struct sce_module_segment segs[4];

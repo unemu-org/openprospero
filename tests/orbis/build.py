@@ -1103,7 +1103,9 @@ def main():
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
                  "freebsd_cleanup_guest", "evf", "sema", "net_init", "regmgr", "start_stubs", "dipsw", "metadbg", "av_devices", "npdrm", "icc", "devact", "hid", "devctl", "nmount", "app_sandbox", "mempool", "fpu", "cpusets", "vnet"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
-                                          os.path.join(IMAGES, f"{name}.c")], objdir)
+                                          os.path.join(IMAGES, f"{name}.c")], objdir,
+                          ["-DTEST_COMPILED_SDK=0x07508001"] if name == "spin" else
+                          ["-DTEST_COMPILED_SDK=0x01000051"] if name == "sysctl_sony" else [])
         os.replace(exe, os.path.join(dest, name))
 
     for name in ("ipmi_step3", "ipmi_step46"):

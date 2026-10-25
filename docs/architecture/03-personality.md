@@ -115,7 +115,7 @@ code.
   blob per process, initially zero and copied across Sony exec (op-mol.70;
   `docs/research/t2-appinfo-id.md`; appId is the first u32),
   read for a visible Sony process (`p_cansee`, otherwise `ESRCH`); `{1,14,41}` gives 4 B of zeros
-  (measured); `kern.sdk_version` gives `0x11008001`; `kern.proc.ptc` and `vm.ps4dev.trcmem_*` give
+  (measured); `{1,14,36,pid}` gives the target's 4-byte ProcParam SDK version (op-mol.73, never FreeBSD's AUXV leaf; `docs/research/t2-sdkver-fscleaner.md`); `kern.sdk_version` gives `0x11008001`; `kern.proc.ptc` and `vm.ps4dev.trcmem_*` give
   `ENOENT` with an entry in the log, because their values are not measured; `kern.rng_pseudo`
 (op-mol.4; READ: every 11.00 `sceRandomGetRandomNumber` copy, including libSceSsl2's start,
 reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The metadata of these

@@ -80,6 +80,13 @@ int exec_marker(const char *path, int sony_jail) {
  if(fread(&eh,1,sizeof(eh),vp.fp)!=sizeof(eh)) { fclose(vp.fp); return -1; }
  int e=sce_image_probe_exec(&td,&vp,&eh,sony_jail); fclose(vp.fp); return e;
 }
+int compiled_sdk(const char *path, uint32_t *sdk) {
+ struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread td={0}; struct sce_image im;
+ if(!vp.fp) return errno;
+ int e=sce_image_open(&td,&vp,&im); fclose(vp.fp);
+ if(!e) *sdk=im.compiled_sdk_version;
+ return e;
+}
 int layout(const char *path, uint32_t *types, int *nranges) {
  struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread td={0}; struct sce_image im;
  reset_logs(); if(!vp.fp) return errno;
@@ -331,6 +338,19 @@ class ImageReader(unittest.TestCase):
             self.assertEqual(self.lib.is_static(), 1)
             self.assertEqual(struct.unpack_from("<H", data, 16)[0], 2)
             self.assertIn(7, [h[0] for _, _, h in build.phdrs(data)])
+
+    def test_compiled_sdk_snapshot_and_absent_fallback(self):
+        data = bytearray(self.static)  # Sony-typed executable
+        index, _, param = next(row for row in build.phdrs(data)
+                               if row[2][0] == build.PT_SCE_PROCPARAM)
+        for sdk in (0, 0x01000051, 0x11008001, 0xffffffff):
+            struct.pack_into('<I', data, param[2] + 0x10, sdk)
+            observed = ctypes.c_uint32()
+            self.assertEqual(self.lib.compiled_sdk(self.save(data), ctypes.byref(observed)), 0)
+            self.assertEqual(observed.value, sdk)
+        build.set_ph(data, index, 'type', 0)
+        self.assertEqual(self.lib.compiled_sdk(self.save(data), ctypes.byref(observed)), 0)
+        self.assertEqual(observed.value, 0)  # ASSUMED unknown SDK without ProcParam
 
     def test_claim_requires_context_and_process_parameter_contents(self):
         plain = self.exec_twins[0]

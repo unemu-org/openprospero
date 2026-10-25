@@ -120,6 +120,11 @@ struct orbis_mtypeprotect_args {
 	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
 	char prot_l_[PADL_(int)]; int prot; char prot_r_[PADR_(int)];
 };
+struct orbis_getfsstat_args {
+	char buf_l_[PADL_(struct freebsd11_statfs *)]; struct freebsd11_statfs * buf; char buf_r_[PADR_(struct freebsd11_statfs *)];
+	char bufsize_l_[PADL_(long)]; long bufsize; char bufsize_r_[PADR_(long)];
+	char mode_l_[PADL_(int)]; int mode; char mode_r_[PADR_(int)];
+};
 struct orbis_thr_kill_args {
 	char id_l_[PADL_(long)]; long id; char id_r_[PADR_(long)];
 	char sig_l_[PADL_(int)]; int sig; char sig_r_[PADR_(int)];
@@ -427,6 +432,7 @@ int	sys_orbis_rfork(struct thread *, struct orbis_rfork_args *);
 int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
 int	sys_orbis_nmount(struct thread *, struct orbis_nmount_args *);
 int	sys_orbis_mtypeprotect(struct thread *, struct orbis_mtypeprotect_args *);
+int	sys_orbis_getfsstat(struct thread *, struct orbis_getfsstat_args *);
 int	sys_orbis_thr_kill(struct thread *, struct orbis_thr_kill_args *);
 int	sys_orbis_umtx_op(struct thread *, struct orbis_umtx_op_args *);
 int	sys_orbis_thr_new(struct thread *, struct orbis_thr_new_args *);
@@ -565,6 +571,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_kevent	AUE_KEVENT
 #define	ORBIS_SYS_AUE_orbis_nmount	AUE_NMOUNT
 #define	ORBIS_SYS_AUE_orbis_mtypeprotect	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_getfsstat	AUE_GETFSSTAT
 #define	ORBIS_SYS_AUE_orbis_thr_kill	AUE_THR_KILL
 #define	ORBIS_SYS_AUE_orbis_umtx_op	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_new	AUE_THR_NEW

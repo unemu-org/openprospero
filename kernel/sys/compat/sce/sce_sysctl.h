@@ -8,6 +8,7 @@
 
 #define	SCE_APPINFO_SIZE		0x48
 #define	SCE_KERN_PROC_APPINFO	35
+#define	SCE_KERN_PROC_SDK_VERSION 36
 #define	SCE_KERN_PROC_41		41
 #define	SCE_SDK_VERSION		0x11008001
 /* Adapter-private name2oid result, NOT a measured Sony MIB number. */

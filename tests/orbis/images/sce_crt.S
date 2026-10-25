@@ -21,4 +21,8 @@ _start:
 	.quad	0x40			/* size */
 	.long	0x4942524f		/* "ORBI" */
 	.long	1
-	.fill	0x30, 1, 0
+#ifndef TEST_COMPILED_SDK
+#define TEST_COMPILED_SDK 0
+#endif
+	.long	TEST_COMPILED_SDK
+	.fill	0x2c, 1, 0

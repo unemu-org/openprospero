@@ -227,3 +227,7 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 
 - `.research/kernel-interfaces-survey.md`, orbatlas ATL-88.
 - orbis-compat README §2; orbsdk `.backlog/docs` doc-5.
+
+**Amendment 2026-10-25 (op-mol.73, `docs/research/t2-sdkver-fscleaner.md`):** Orbis `getfsstat` (395)
+returns the jail-visible mounts as 472-byte Orbis `statfs` records; the original fs_cleaner uses it
+and then stays resident as SysCore's daemon expects.

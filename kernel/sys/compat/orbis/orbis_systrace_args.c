@@ -954,6 +954,15 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
+	/* orbis_getfsstat */
+	case 395: {
+		struct orbis_getfsstat_args *p = params;
+		uarg[a++] = (intptr_t)p->buf; /* struct freebsd11_statfs * */
+		iarg[a++] = p->bufsize; /* long */
+		iarg[a++] = p->mode; /* int */
+		*n_args = 3;
+		break;
+	}
 	/* ksem_close */
 	case 400: {
 		struct ksem_close_args *p = params;
@@ -3389,6 +3398,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_getfsstat */
+	case 395:
+		switch (ndx) {
+		case 0:
+			p = "userland struct freebsd11_statfs *";
+			break;
+		case 1:
+			p = "long";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* ksem_close */
 	case 400:
 		switch (ndx) {
@@ -5470,6 +5495,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* uuidgen */
 	case 392:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_getfsstat */
+	case 395:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

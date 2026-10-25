@@ -587,6 +587,13 @@ structure:
 		}
 		if (!sce_procparam_valid(&pp, ph))
 			goto bad;
+		/* Same word read by libkernel's sceKernelGetCompiledSdkVersion.
+		 * Snapshot the executable, never a target's mutable user mapping. */
+		error = sce_image_read(td, im, ph->p_offset + 0x10,
+		    &im->compiled_sdk_version, sizeof(im->compiled_sdk_version),
+		    UIO_SYSSPACE);
+		if (error != 0)
+			goto out;
 	}
 	error = 0;
 	goto out;

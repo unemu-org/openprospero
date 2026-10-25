@@ -814,6 +814,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	obj = malloc(sizeof(*obj), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 	strlcpy(obj->path, path, sizeof(obj->path));
 	obj->is_exec = is_exec;
+	obj->compiled_sdk_version = image->compiled_sdk_version;
 	obj->is_libkernel = role == SCE_ROLE_LIBKERNEL;
 	obj->refs = 1;
 
