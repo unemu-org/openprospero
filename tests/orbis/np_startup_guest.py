@@ -55,7 +55,7 @@ def main():
     meta = validate(a.app)
     return run(a, meta)
 
-def run(a, meta, *, experiment="t2_np_startup", extract=extract_summary, complete=completed, label="NP"):
+def run(a, meta, *, experiment="t2_np_startup", extract=extract_summary, complete=completed, label="NP", guest_command=None):
     """Shared focused snapshot transport/cleanup for own main-entry titles."""
     a.out.mkdir(parents=True, exist_ok=False)
     iso = a.out / "iso"; iso.mkdir()
@@ -68,7 +68,8 @@ def run(a, meta, *, experiment="t2_np_startup", extract=extract_summary, complet
               'mkdir -p /app0 /data\ntar -xpf /mnt/title.tar -C /app0 || exit 1\nchmod 755 /app0/eboot.bin\n'
               'ls -l /app0/sce_module\nsha256 /app0/eboot.bin /app0/sce_module/libc.prx /app0/sce_module/libSceFios2.prx\n'
               'echo "=== capture ==="\n' +
-              title_guest.command("jexec -d /app0 sony", experiment, system_ready=True) +
+              (guest_command if guest_command is not None else
+               title_guest.command("jexec -d /app0 sony", experiment, system_ready=True)) +
               '\necho "=== end ==="\n')
     (iso / "guest.sh").write_text(script)
     subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(a.out / "guest.iso"), str(iso)], check=True)
