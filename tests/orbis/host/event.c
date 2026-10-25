@@ -41,6 +41,16 @@ int main(void) {
     curproc->p_sysent = sce_exec_sysvec;
     sce_filtops.f_detach(&kn);
     assert(sce_event_post(curproc, SCE_EVFILT_19, 1, payload) == 0);
+    /* Asynchronous DCE uses the retained table, with a saturated count;
+     * ordinary sce_event_post retains its byte-for-byte payload contract. */
+    for (int i=0; i<20; i++)
+        assert(sce_event_post_table(&state,SCE_EVFILT_DISPLAY,1,((uint64_t)-7<<16)|0x1000)==1);
+    sce_filtops.f_touch(&other,&delivered,EVENT_PROCESS);
+    assert((uint64_t)delivered.data==((uint64_t)-7<<16|0xf000));
+    assert(delivered.udata==(void *)123 && !other.kn_hookid);
+    assert(sce_event_post_table(&state,SCE_EVFILT_DISPLAY,1,(42LL<<16)|0x1000)==1);
+    sce_filtops.f_touch(&other,&delivered,EVENT_PROCESS);
+    assert(delivered.data==((42LL<<16)|0x1000));
     sce_filtops.f_detach(&other);
     assert(!state.events.n);
     s.filter = SCE_EVFILT_19; s.ident = 1ULL << 56;

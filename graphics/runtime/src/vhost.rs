@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Bounded command/event framing on the existing single virtqueue.
+//! Commands are readable-only; event receives are writable-only. PING/SUM keep
+//! their paired request/reply chains. A used command is not a SUBMIT_ACK.
+use crate::{
+    clock::{Clock, HostClock},
+    dump, Backing, Event, Fault, Log, Runtime, Sink,
+};
+use opgpu_vhost::{
+    mem::GuestRam,
+    proto::{self, Header},
+    virtq::{Buf, Queue},
+    Backend,
+};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{fence, Ordering},
+        Mutex,
+    },
+};
+
+pub const MAX_EVENTS: usize = 16_384;
+pub const MAX_COMMAND: usize = 16 + 32 + 128 * 16;
+
+/// Logical guest-RAM aperture (backing 0). Every access revalidates the current
+/// SET_MEM_TABLE; the worker holds its read lock for this entire borrowed call.
+pub struct RamBacking<'a>(pub &'a GuestRam);
+impl Backing for RamBacking<'_> {
+    fn check(&self, id: u32, off: u64, n: usize, _: bool) -> Result<(), String> {
+        if id != 0 {
+            return Err("only logical RAM backing 0 is supported".into());
+        }
+        self.0.check(off, n)
+    }
+    fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+        self.check(id, off, out.len(), false)?;
+        self.0.read(off, out)
+    }
+    fn write(&mut self, id: u32, off: u64, data: &[u8]) -> Result<(), String> {
+        self.check(id, off, data.len(), true)?;
+        self.0.write(off, data)
+    }
+    fn publish(&mut self) -> Result<(), String> {
+        fence(Ordering::Release);
+        Ok(())
+    }
+}
+struct Executed {
+    seq: u32,
+    command: Vec<u8>,
+    frames: Vec<Vec<u8>>,
+}
+struct Events {
+    events: Vec<Event>,
+}
+impl Sink for Events {
+    fn event(&mut self, event: Event) {
+        self.events.push(event);
+    }
+    fn log(&mut self, log: Log) {
+        if matches!(
+            log.action,
+            "skipped_no_draw" | "fault" | "cpu_shared_memory_barrier"
+        ) {
+            println!("opgpu: {log:?}");
+        }
+    }
+}
+
+pub struct Session<C = HostClock> {
+    pub runtime: Runtime,
+    clock: C,
+    event_seq: u32,
+    admission: Mutex<proto::Dedup>,
+    history: VecDeque<Executed>,
+    pending: VecDeque<Vec<u8>>,
+    receives: VecDeque<(u16, Vec<Buf>)>,
+    commands: VecDeque<(u16, Vec<u8>)>,
+}
+impl<C: Clock> Session<C> {
+    pub fn new(clock: C) -> Self {
+        let mut runtime = Runtime::default();
+        // At most one LABEL per executed dword, plus completion/error. This
+        // reserves the entire output bound *before* any side effect. Cache 64
+        // such results with original event sequences; never truncate events.
+        runtime.limits.max_dwords = MAX_EVENTS as u64 - 1;
+        Self {
+            runtime,
+            clock,
+            event_seq: 0,
+            admission: Mutex::new(proto::Dedup::default()),
+            history: VecDeque::new(),
+            pending: VecDeque::new(),
+            receives: VecDeque::new(),
+            commands: VecDeque::new(),
+        }
+    }
+    pub fn pending_events(&self) -> usize {
+        self.pending.len()
+    }
+    pub fn event_sequence(&self) -> u32 {
+        self.event_seq
+    }
+    fn error(seq: u32, ctx: u32, submit_id: u64, code: u32) -> Vec<Vec<u8>> {
+        vec![proto::error(seq, ctx, submit_id, code).to_vec()]
+    }
+    /// Reserve/remember before execution. Synchronous core execution under the
+    /// session lock is its in-flight state: duplicates cannot enter it twice.
+    pub fn command(&mut self, ram: &GuestRam, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let h = match Header::parse(bytes) {
+            Ok(h) => h,
+            Err(_) => {
+                if bytes.len() >= 16 && bytes[..4] == proto::MAGIC.to_le_bytes() {
+                    return Self::error(
+                        u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+                        0,
+                        0,
+                        1,
+                    );
+                }
+                return Vec::new();
+            }
+        };
+        let ctx = bytes
+            .get(16..20)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(0);
+        let submit_id = if h.ty == 0x30 {
+            bytes
+                .get(24..32)
+                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if h.version != 1
+            || bytes.len() != 16 + h.length as usize
+            || bytes.len() > MAX_COMMAND
+            || !self.admission.lock().unwrap().admit(h.seq)
+        {
+            return Self::error(h.seq, ctx, submit_id, 1);
+        }
+        if let Some(old) = self.history.iter().find(|old| old.seq == h.seq) {
+            return if old.command == bytes {
+                old.frames.clone()
+            } else {
+                Self::error(h.seq, ctx, submit_id, 1)
+            };
+        }
+        if self
+            .history
+            .back()
+            .is_some_and(|old| h.seq.wrapping_sub(old.seq) as i32 <= 0)
+        {
+            return Self::error(h.seq, ctx, submit_id, 3);
+        }
+        self.history.push_back(Executed {
+            seq: h.seq,
+            command: bytes.to_vec(),
+            frames: Vec::new(),
+        });
+        if matches!(h.ty, 0x31 | 0x40) {
+            println!(
+                "opgpu: request_seq={} display_command={:#x} ctx={ctx} body={:02x?}",
+                h.seq,
+                h.ty,
+                &bytes[20..]
+            );
+        }
+        let mut events = Events { events: Vec::new() };
+        let result = if matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40) {
+            dump::execute_message(
+                &mut self.runtime,
+                &mut RamBacking(ram),
+                bytes,
+                &mut self.clock,
+                &mut events,
+            )
+        } else {
+            Err(Fault::BadMessage("unsupported live command".into()))
+        };
+        let mut frames = Vec::new();
+        let has_error = events
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Error { .. }));
+        for e in events.events {
+            let seq = if matches!(e, Event::Error { .. }) {
+                h.seq
+            } else {
+                self.event_seq = self.event_seq.wrapping_add(1);
+                self.event_seq
+            };
+            println!("opgpu: request_seq={} event_seq={seq} {e:?}", h.seq);
+            frames.push(dump::event_message(&e, seq));
+        }
+        if let Err(fault) = result {
+            if !has_error {
+                let code = if matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40)
+                {
+                    fault.code()
+                } else {
+                    2
+                };
+                frames.extend(Self::error(h.seq, ctx, submit_id, code));
+            }
+            // Malformed commands never reached execution, so they do not evict
+            // a valid side-effect request from the replay window.
+            if matches!(fault, Fault::BadMessage(_))
+                && matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40)
+            {
+                self.history.pop_back();
+                return frames;
+            }
+        }
+        assert!(
+            frames.len() <= MAX_EVENTS,
+            "executor exceeded its reserved event bound"
+        );
+        self.history.back_mut().unwrap().frames = frames.clone();
+        while self.history.len() > 64 {
+            self.history.pop_front();
+        }
+        frames
+    }
+    fn deliver(&mut self, ram: &GuestRam, q: &mut Queue) -> u64 {
+        let mut completed = 0;
+        while let (Some(frame), Some(_)) = (self.pending.front(), self.receives.front()) {
+            let (head, bufs) = self.receives.pop_front().unwrap();
+            let capacity: usize = bufs.iter().map(|b| b.len as usize).sum();
+            let valid = bufs
+                .iter()
+                .all(|b| ram.check(b.gpa, b.len as usize).is_ok());
+            if capacity < frame.len() || !valid {
+                // A short receive loses neither the frame nor its event seq.
+                q.push(head, 0);
+                completed += 1;
+                continue;
+            }
+            let mut at = 0;
+            for b in bufs {
+                let n = (frame.len() - at).min(b.len as usize);
+                ram.write(b.gpa, &frame[at..at + n])
+                    .expect("prevalidated RAM under memory-table lock");
+                at += n;
+                if at == frame.len() {
+                    break;
+                }
+            }
+            fence(Ordering::Release);
+            q.push(head, frame.len() as u32);
+            self.pending.pop_front();
+            completed += 1;
+        }
+        completed
+    }
+}
+impl<C: Clock + Send> Backend for Session<C> {
+    fn process(&mut self, ram: &GuestRam, q: &mut Queue) -> u64 {
+        let mut completed = self.deliver(ram, q);
+        // One valid split ring can own at most num outstanding heads. Consuming
+        // RX even behind commands prevents command traffic starving completions.
+        for _ in 0..q.num {
+            if self.receives.len() + self.commands.len() >= q.num as usize {
+                break;
+            }
+            let Some(chain) = q.pop() else { break };
+            let (head, bufs) = match chain {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("opgpu: bad chain {e}");
+                    break;
+                }
+            };
+            // A stopped ring may be replayed from used. An RX/command head we
+            // still own must not be queued twice on that resume.
+            if self.receives.iter().any(|(h, _)| *h == head)
+                || self.commands.iter().any(|(h, _)| *h == head)
+            {
+                continue;
+            }
+            if bufs.iter().all(|b| b.write) {
+                self.receives.push_back((head, bufs));
+            } else if bufs.iter().any(|b| b.write) {
+                let n = opgpu_vhost::test_request(ram, &self.admission, &bufs);
+                q.push(head, n);
+                completed += 1;
+            } else {
+                let n: usize = bufs.iter().map(|b| b.len as usize).sum();
+                if !(16..=MAX_COMMAND).contains(&n) {
+                    q.push(head, 0);
+                    completed += 1;
+                    continue;
+                }
+                let mut bytes = vec![0; n];
+                let mut at = 0;
+                let mut valid = true;
+                for b in bufs {
+                    let n = b.len as usize;
+                    if ram.read(b.gpa, &mut bytes[at..at + n]).is_err() {
+                        valid = false;
+                        break;
+                    }
+                    at += n;
+                }
+                if valid {
+                    self.commands.push_back((head, bytes));
+                } else {
+                    q.push(head, 0);
+                    completed += 1;
+                }
+            }
+        }
+        completed += self.deliver(ram, q);
+        while self.pending.is_empty() {
+            let Some((head, bytes)) = self.commands.pop_front() else {
+                break;
+            };
+            self.pending = self.command(ram, &bytes).into();
+            completed += self.deliver(ram, q);
+            // Consumed means transport acceptance, never a synthesized success ACK.
+            q.push(head, 0);
+            completed += 1;
+        }
+        completed
+    }
+    fn reset(&mut self) {
+        self.runtime = Runtime::default();
+        self.runtime.limits.max_dwords = MAX_EVENTS as u64 - 1;
+        self.event_seq = 0;
+        self.admission.get_mut().unwrap().clear();
+        self.history.clear();
+        self.pending.clear();
+        self.receives.clear();
+        self.commands.clear();
+    }
+    fn stopped(&mut self) {
+        // GPAs and heads remain valid on an ordinary stop/resume. Keep pending
+        // events even when the command has already reached used. Only reset
+        // (a fresh ring/connection epoch) can discard them.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dump::Record, fixture};
+    use std::{fs::OpenOptions, os::fd::IntoRawFd};
+    struct Time;
+    impl Clock for Time {
+        fn elapsed_ns(&mut self) -> u128 {
+            1_000_000
+        }
+    }
+    fn ram() -> GuestRam {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "opgpu-ram-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(0x100000).unwrap();
+        let mut ram = GuestRam::default();
+        ram.add(file.into_raw_fd(), 0, 0x100000, 0x100000, 0)
+            .unwrap();
+        ram
+    }
+    fn prepared() -> (GuestRam, Session<Time>, Vec<u8>) {
+        let r = ram();
+        let mut s = Session::new(Time);
+        let mut submit = Vec::new();
+        for record in fixture::synthetic().records {
+            match record {
+                Record::Page { offset, bytes, .. } => r.write(offset, &bytes).unwrap(),
+                Record::Message(b) => {
+                    if Header::parse(&b).unwrap().ty == 0x30 {
+                        submit = b;
+                    } else {
+                        assert!(s.command(&r, &b).is_empty());
+                    }
+                }
+                _ => {}
+            }
+        }
+        (r, s, submit)
+    }
+    fn u32at(r: &GuestRam, at: u64) -> u32 {
+        let mut b = [0; 4];
+        r.read(at, &mut b).unwrap();
+        u32::from_le_bytes(b)
+    }
+    fn u16at(r: &GuestRam, at: u64) -> u16 {
+        let mut b = [0; 2];
+        r.read(at, &mut b).unwrap();
+        u16::from_le_bytes(b)
+    }
+    fn post(r: &GuestRam, head: u16, gpa: u64, len: u32, write: bool) {
+        let mut desc = gpa.to_le_bytes().to_vec();
+        desc.extend(len.to_le_bytes());
+        desc.extend((if write { 2u16 } else { 0 }).to_le_bytes());
+        desc.extend(0u16.to_le_bytes());
+        r.write(0x1000 + head as u64 * 16, &desc).unwrap();
+        let idx = u16at(r, 0x2002);
+        r.write(0x2004 + (idx % 8) as u64 * 2, &head.to_le_bytes())
+            .unwrap();
+        r.write(0x2002, &idx.wrapping_add(1).to_le_bytes()).unwrap();
+    }
+    fn queue(r: &GuestRam) -> Queue {
+        Queue::new(
+            r,
+            8,
+            opgpu_vhost::virtq::VringAddr {
+                desc: 0x101000,
+                avail: 0x102000,
+                used: 0x103000,
+            },
+            0,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn flip_done_is_36_bytes_cached_once_wrapping_and_survives_short_receive() {
+        let (r, mut s, submit) = prepared();
+        let ctx = u32::from_le_bytes(submit[16..20].try_into().unwrap());
+        let seq = Header::parse(&submit).unwrap().seq + 1;
+        let mut b = ctx.to_le_bytes().to_vec();
+        b.extend(1u32.to_le_bytes());
+        b.extend(u32::MAX.to_le_bytes());
+        b.extend(3u32.to_le_bytes());
+        b.extend(u64::MAX.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        let flip = dump::message(0x31, seq, &b);
+        s.event_seq = u32::MAX;
+        let frames = s.command(&r, &flip);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 36);
+        assert_eq!(Header::parse(&frames[0]).unwrap().ty, 0x52);
+        assert_eq!(Header::parse(&frames[0]).unwrap().seq, 0);
+        assert_eq!(s.command(&r, &flip), frames);
+        assert_eq!(s.event_seq, 0, "duplicate does not schedule another flip");
+        s.pending.extend(frames.clone());
+        let mut q = queue(&r);
+        post(&r, 0, 0x8000, 35, true);
+        s.process(&r, &mut q);
+        assert_eq!(s.pending_events(), 1);
+        assert_eq!(u32at(&r, 0x3008), 0);
+        post(&r, 1, 0x9000, 36, true);
+        s.process(&r, &mut q);
+        assert_eq!(s.pending_events(), 0);
+        assert_eq!(u32at(&r, 0x3010), 36);
+        let mut output = vec![0; 36];
+        r.read(0x9000, &mut output).unwrap();
+        assert_eq!(output, frames[0]);
+    }
+    #[test]
+    fn labels_are_44_byte_events_multiple_per_submit_and_duplicates_keep_sequences() {
+        let (r, mut s, submit) = prepared();
+        let frames = s.command(&r, &submit);
+        assert_eq!(frames.len(), 7);
+        for (i, frame) in frames[..6].iter().enumerate() {
+            assert_eq!(frame.len(), 44);
+            assert_eq!(Header::parse(frame).unwrap().seq, i as u32 + 1);
+        }
+        assert_eq!(frames[6].len(), 28);
+        r.write(0x5500, &0u64.to_le_bytes()).unwrap();
+        assert_eq!(s.command(&r, &submit), frames);
+        assert_eq!(
+            u32at(&r, 0x5500),
+            0,
+            "a replay must not execute its writes again"
+        );
+        let mut changed = submit.clone();
+        changed[32] = 1;
+        assert_eq!(
+            u32::from_le_bytes(s.command(&r, &changed)[0][28..32].try_into().unwrap()),
+            1
+        );
+    }
+    #[test]
+    fn request_and_event_sequence_wrap_and_stale_window() {
+        let (r, _, mut submit) = prepared();
+        let mut s = Session::new(Time);
+        let mut seq = u32::MAX - 3;
+        for rec in fixture::synthetic().records {
+            if let Record::Message(mut b) = rec {
+                b[12..16].copy_from_slice(&seq.to_le_bytes());
+                if Header::parse(&b).unwrap().ty == 0x30 {
+                    submit = b;
+                } else {
+                    assert!(s.command(&r, &b).is_empty());
+                }
+                seq = seq.wrapping_add(1);
+            }
+        }
+        s.event_seq = u32::MAX - 2;
+        let frames = s.command(&r, &submit);
+        assert_eq!(
+            frames
+                .iter()
+                .map(|b| Header::parse(b).unwrap().seq)
+                .collect::<Vec<_>>(),
+            [u32::MAX - 1, u32::MAX, 0, 1, 2, 3, 4]
+        );
+        assert_eq!(s.command(&r, &submit), frames);
+        for i in 0..65 {
+            let b = dump::create_message(100 + i, 1, seq);
+            assert!(s.command(&r, &b).is_empty());
+            seq = seq.wrapping_add(1);
+        }
+        assert_eq!(
+            u32::from_le_bytes(s.command(&r, &submit)[0][28..32].try_into().unwrap()),
+            3
+        );
+    }
+    #[test]
+    fn backpressure_short_receives_and_receive_starvation_keep_every_event() {
+        let (r, mut s, submit) = prepared();
+        let mut q = queue(&r);
+        r.write(0x20000, &submit).unwrap();
+        post(&r, 0, 0x20000, submit.len() as u32, false);
+        assert_eq!(s.process(&r, &mut q), 1);
+        assert_eq!(s.pending_events(), 7);
+        // A command behind a blocked submit cannot destroy its context early.
+        let destroy = dump::message(0x11, 6, &1u32.to_le_bytes());
+        r.write(0x21000, &destroy).unwrap();
+        post(&r, 1, 0x21000, destroy.len() as u32, false);
+        post(&r, 2, 0x30000, 32, true);
+        s.process(&r, &mut q);
+        assert_eq!(s.pending_events(), 7);
+        assert!(s.runtime.state(1).is_some());
+        assert_eq!(u32at(&r, 0x3004 + 8 + 4), 0, "short RX returned empty");
+        for _ in 0..7 {
+            post(&r, 2, 0x30000, 44, true);
+            s.process(&r, &mut q);
+        }
+        assert_eq!(s.pending_events(), 0);
+        assert!(s.runtime.state(1).is_none());
+        assert_eq!(s.event_sequence(), 7);
+    }
+
+    #[test]
+    fn replay_while_events_are_in_flight_preserves_frames_without_reexecuting() {
+        let (r, mut s, submit) = prepared();
+        let mut q = queue(&r);
+        r.write(0x20000, &submit).unwrap();
+        post(&r, 0, 0x20000, submit.len() as u32, false);
+        s.process(&r, &mut q);
+        assert_eq!(s.pending_events(), 7);
+        r.write(0x5500, &0u64.to_le_bytes()).unwrap();
+        post(&r, 1, 0x20000, submit.len() as u32, false);
+        s.process(&r, &mut q);
+        assert_eq!(s.commands.len(), 1);
+        let mut received = Vec::new();
+        for _ in 0..14 {
+            post(&r, 2, 0x30000, 44, true);
+            s.process(&r, &mut q);
+            let mut header = [0; 16];
+            r.read(0x30000, &mut header).unwrap();
+            let n = 16 + Header::parse(&header).unwrap().length as usize;
+            let mut frame = vec![0; n];
+            r.read(0x30000, &mut frame).unwrap();
+            received.push(frame);
+        }
+        assert_eq!(received[..7], received[7..]);
+        assert_eq!(s.pending_events(), 0);
+        assert_eq!(u32at(&r, 0x5500), 0);
+        assert_eq!(s.event_sequence(), 7);
+    }
+
+    #[test]
+    fn malformed_headers_and_far_ahead_sequences_do_not_execute_or_poison() {
+        let (r, mut s, submit) = prepared();
+        let mut bad = submit.clone();
+        bad[4] = 2;
+        assert_eq!(
+            u32::from_le_bytes(s.command(&r, &bad)[0][28..32].try_into().unwrap()),
+            1
+        );
+        bad = submit.clone();
+        bad[12..16].copy_from_slice(&1000u32.to_le_bytes());
+        assert_eq!(
+            u32::from_le_bytes(s.command(&r, &bad)[0][28..32].try_into().unwrap()),
+            1
+        );
+        assert_eq!(s.command(&r, &submit).len(), 7);
+    }
+    #[test]
+    fn remapped_memory_tables_are_revalidated_and_pending_events_survive_stop() {
+        let (old, mut s, submit) = prepared();
+        let new = ram();
+        for record in fixture::synthetic().records {
+            if let Record::Page { offset, bytes, .. } = record {
+                new.write(offset, &bytes).unwrap();
+            }
+        }
+        s.command(&new, &submit);
+        assert_eq!(u32at(&new, 0x5500), 27001);
+        assert_eq!(u32at(&old, 0x5500), 0);
+        let empty = GuestRam::default();
+        let mut next = submit;
+        next[12..16].copy_from_slice(&6u32.to_le_bytes());
+        let frames = s.command(&empty, &next);
+        assert_eq!(u32::from_le_bytes(frames[0][28..32].try_into().unwrap()), 4);
+        s.pending.push_back(vec![0; 44]);
+        s.stopped();
+        assert_eq!(s.pending_events(), 1);
+        s.reset();
+        assert!(s.runtime.state(1).is_none());
+        assert_eq!(s.pending_events(), 0);
+    }
+}

@@ -1,0 +1,74 @@
+// Copyright (c) 2026 Mikołaj Mikołajczyk
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! The shared execution boundary for replay and future live transports.
+//! Guest addresses are translated through per-context v1 MAPs, never host pointers.
+//!
+//! Like the other graphics crates, this is an independent Cargo workspace:
+//! ```text
+//! cd graphics/runtime
+//! cargo test --offline
+//! cargo run --offline --bin opgpu -- replay --no-draw
+//! cargo run --offline --bin opgpu -- replay --no-draw tests/data/synthetic-r86.opgpdump
+//! R86_GPU_IBS="$HOME/src/orbkit-dev/obj/s24/runs/r86/gpu-ibs" \
+//!   cargo test --offline --test private_r86 -- --ignored
+//! ```
+//! The ignored test requires its explicit external path and fails when data is
+//! missing. Default tests and the binary never search for private capture files.
+//! Live mode: `opgpu vhost --no-draw --socket PATH` (or `--fd FD` for an
+//! inherited connected socket). The vhost library also serves opgpu-vhost's
+//! independent transport checks. Display completion is synthetic and pixel-less.
+#![forbid(unsafe_code)]
+
+pub mod clock;
+pub mod display;
+pub mod dump;
+pub mod executor;
+pub mod fixture;
+pub mod memory;
+pub mod vhost;
+
+pub use executor::{Event, Ib, Limits, Log, Runtime, Sink, Submit, Summary};
+pub use memory::{Backing, Map, Mappings, PageImages, GPU_READ, GPU_WRITE};
+
+/// Protocol-v1 execution errors. Already published labels survive a submit fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    BadMessage(String),
+    BadAddress { va: u64, len: u64, reason: String },
+    BadPacket { va: u64, reason: String },
+    NoContext(u32),
+}
+
+impl Fault {
+    pub fn code(&self) -> u32 {
+        match self {
+            Self::BadMessage(_) => 1,
+            Self::BadAddress { .. } => 4,
+            Self::BadPacket { .. } => 5,
+            Self::NoContext(_) => 6,
+        }
+    }
+
+    pub(crate) fn packet(va: u64, reason: impl Into<String>) -> Self {
+        Self::BadPacket {
+            va,
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn address(va: u64, len: u64, reason: impl Into<String>) -> Self {
+        Self::BadAddress {
+            va,
+            len,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Fault {}

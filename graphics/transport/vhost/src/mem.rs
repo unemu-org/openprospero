@@ -35,24 +35,88 @@ pub struct GuestRam {
 }
 
 impl GuestRam {
-    pub fn add(&mut self, fd: RawFd, gpa: u64, size: u64, uaddr: u64, mmap_offset: u64) -> Result<(), String> {
+    /// Revalidate the logical GPA aperture on every access, including adjacent
+    /// SET_MEM_TABLE regions. No caller can keep an fd index or transient pointer.
+    fn spans(&self, gpa: u64, len: usize) -> Result<Vec<(*mut u8, usize)>, String> {
+        let end = gpa.checked_add(len as u64).ok_or("GPA overflow")?;
+        let mut at = gpa;
+        let mut out = Vec::new();
+        while at < end {
+            let r = self
+                .regions
+                .iter()
+                .find(|r| r.gpa <= at && at < r.gpa + r.size)
+                .ok_or("GPA hole")?;
+            let n = (end.min(r.gpa + r.size) - at) as usize;
+            out.push((unsafe { r.host.add((at - r.gpa) as usize) }, n));
+            at += n as u64;
+        }
+        Ok(out)
+    }
+    pub fn check(&self, gpa: u64, len: usize) -> Result<(), String> {
+        self.spans(gpa, len).map(|_| ())
+    }
+    pub fn read(&self, gpa: u64, out: &mut [u8]) -> Result<(), String> {
+        let mut at = 0;
+        for (p, n) in self.spans(gpa, out.len())? {
+            for i in 0..n {
+                out[at + i] = unsafe { std::ptr::read_volatile(p.add(i)) };
+            }
+            at += n;
+        }
+        Ok(())
+    }
+    pub fn write(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+        let mut at = 0;
+        for (p, n) in self.spans(gpa, data.len())? {
+            for i in 0..n {
+                unsafe {
+                    std::ptr::write_volatile(p.add(i), data[at + i]);
+                }
+            }
+            at += n;
+        }
+        Ok(())
+    }
+    pub fn add(
+        &mut self,
+        fd: RawFd,
+        gpa: u64,
+        size: u64,
+        uaddr: u64,
+        mmap_offset: u64,
+    ) -> Result<(), String> {
         let bad = size == 0
             || gpa.checked_add(size).is_none()
             || uaddr.checked_add(size).is_none()
-            || size.checked_add(mmap_offset).is_none_or(|l| usize::try_from(l).is_err());
+            || size
+                .checked_add(mmap_offset)
+                .is_none_or(|l| usize::try_from(l).is_err());
         if bad {
             // SAFETY: the fd is ours (SCM_RIGHTS) and not used again.
             unsafe { libc::close(fd) };
-            return Err(format!("region gpa {gpa:#x} size {size:#x} offset {mmap_offset:#x} overflows"));
+            return Err(format!(
+                "region gpa {gpa:#x} size {size:#x} offset {mmap_offset:#x} overflows"
+            ));
         }
         let len = (size + mmap_offset) as usize;
         // SAFETY: mapping a region the front end handed us; checked below.
         let p = unsafe {
-            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
         };
         unsafe { libc::close(fd) };
         if p == libc::MAP_FAILED {
-            return Err(format!("mmap region gpa {gpa:#x} size {size:#x}: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "mmap region gpa {gpa:#x} size {size:#x}: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         self.regions.push(Region {
             gpa,
@@ -70,7 +134,9 @@ impl GuestRam {
     /// range that wraps around 2^64 is refused instead of passing the bound check.
     pub fn gpa(&self, gpa: u64, len: u64) -> Option<*mut u8> {
         let end = gpa.checked_add(len)?;
-        self.regions.iter().find(|r| gpa >= r.gpa && end <= r.gpa + r.size)
+        self.regions
+            .iter()
+            .find(|r| gpa >= r.gpa && end <= r.gpa + r.size)
             // SAFETY: [gpa, end) lies inside the region's mapping (checked above; add() refused
             // regions whose end overflows).
             .map(|r| unsafe { r.host.add((gpa - r.gpa) as usize) })
@@ -79,7 +145,9 @@ impl GuestRam {
     /// Host pointer for a front-end virtual address (ring addresses), checked like gpa().
     pub fn uva(&self, uva: u64, len: u64) -> Option<*mut u8> {
         let end = uva.checked_add(len)?;
-        self.regions.iter().find(|r| uva >= r.uaddr && end <= r.uaddr + r.size)
+        self.regions
+            .iter()
+            .find(|r| uva >= r.uaddr && end <= r.uaddr + r.size)
             // SAFETY: as in gpa().
             .map(|r| unsafe { r.host.add((uva - r.uaddr) as usize) })
     }
@@ -87,7 +155,14 @@ impl GuestRam {
     /// A region over memory the caller owns (tests): no fd, nothing unmapped on drop.
     #[cfg(test)]
     pub fn add_raw(&mut self, gpa: u64, uaddr: u64, host: *mut u8, size: u64) {
-        self.regions.push(Region { gpa, size, uaddr, host, map_len: 0, map_base: std::ptr::null_mut() });
+        self.regions.push(Region {
+            gpa,
+            size,
+            uaddr,
+            host,
+            map_len: 0,
+            map_base: std::ptr::null_mut(),
+        });
     }
 
     pub fn total(&self) -> u64 {

@@ -41,23 +41,50 @@ impl Queue {
         // The size comes from the guest (through SET_VRING_NUM): 0 would divide by zero in pop()
         // and push(), a size that is not a power of 2 breaks the wrapping arithmetic of the indices.
         if num == 0 || num > MAX_QUEUE || !num.is_power_of_two() {
-            return Err(format!("queue size {num} is not a power of 2 in 1..={MAX_QUEUE}"));
+            return Err(format!(
+                "queue size {num} is not a power of 2 in 1..={MAX_QUEUE}"
+            ));
         }
         // virtio 1.x §2.7: the descriptor table is 16-byte aligned, the available ring 2-byte, the
         // used ring 4-byte. Every u16/u32/u64 access below relies on it (an unaligned one is UB).
-        if !addr.desc.is_multiple_of(16) || !addr.avail.is_multiple_of(2) || !addr.used.is_multiple_of(4) {
-            return Err(format!("ring addresses {:#x}/{:#x}/{:#x} are not aligned 16/2/4", addr.desc, addr.avail, addr.used));
+        if !addr.desc.is_multiple_of(16)
+            || !addr.avail.is_multiple_of(2)
+            || !addr.used.is_multiple_of(4)
+        {
+            return Err(format!(
+                "ring addresses {:#x}/{:#x}/{:#x} are not aligned 16/2/4",
+                addr.desc, addr.avail, addr.used
+            ));
         }
         let n = num as u64;
-        let desc = ram.uva(addr.desc, 16 * n).ok_or("desc ring not in guest RAM")?;
+        let desc = ram
+            .uva(addr.desc, 16 * n)
+            .ok_or("desc ring not in guest RAM")?;
         // The lengths include used_event / avail_event after the rings (VIRTIO_RING_F_EVENT_IDX).
-        let avail = ram.uva(addr.avail, 6 + 2 * n).ok_or("avail ring not in guest RAM")?;
-        let used = ram.uva(addr.used, 6 + 8 * n).ok_or("used ring not in guest RAM")?;
+        let avail = ram
+            .uva(addr.avail, 6 + 2 * n)
+            .ok_or("avail ring not in guest RAM")?;
+        let used = ram
+            .uva(addr.used, 6 + 8 * n)
+            .ok_or("used ring not in guest RAM")?;
         // The host mapping keeps the alignment only when regions start on aligned addresses.
-        if !(desc as usize).is_multiple_of(16) || !(avail as usize).is_multiple_of(2) || !(used as usize).is_multiple_of(4) {
+        if !(desc as usize).is_multiple_of(16)
+            || !(avail as usize).is_multiple_of(2)
+            || !(used as usize).is_multiple_of(4)
+        {
             return Err("ring mapping is not aligned in the back end".into());
         }
-        Ok(Queue { num, last_avail: base, used_idx: base, desc, avail, used })
+        // Preposted event receives can leave last_avail ahead of used. Preserve
+        // the published used position when rebinding after SET_MEM_TABLE.
+        let used_idx = u16::from_le(unsafe { std::ptr::read_volatile(used.add(2) as *const u16) });
+        Ok(Queue {
+            num,
+            last_avail: base,
+            used_idx,
+            desc,
+            avail,
+            used,
+        })
     }
 
     /// The driver's avail->flags (bit 0: VRING_AVAIL_F_NO_INTERRUPT).
@@ -67,12 +94,19 @@ impl Queue {
 
     /// used_event (EVENT_IDX): the driver wants an interrupt once used idx passes it.
     pub fn used_event(&self) -> u16 {
-        u16::from_le(unsafe { std::ptr::read_volatile(self.avail.add(4 + 2 * self.num as usize) as *const u16) })
+        u16::from_le(unsafe {
+            std::ptr::read_volatile(self.avail.add(4 + 2 * self.num as usize) as *const u16)
+        })
     }
 
     /// avail_event (EVENT_IDX): ask for a kick once the driver's avail idx passes this value.
     pub fn set_avail_event(&self, v: u16) {
-        unsafe { std::ptr::write_volatile(self.used.add(4 + 8 * self.num as usize) as *mut u16, v.to_le()) };
+        unsafe {
+            std::ptr::write_volatile(
+                self.used.add(4 + 8 * self.num as usize) as *mut u16,
+                v.to_le(),
+            )
+        };
         fence(Ordering::SeqCst);
     }
 
@@ -109,7 +143,9 @@ impl Queue {
             return None;
         }
         let slot = (self.last_avail % self.num) as usize;
-        let head = u16::from_le(unsafe { std::ptr::read_volatile(self.avail.add(4 + 2 * slot) as *const u16) });
+        let head = u16::from_le(unsafe {
+            std::ptr::read_volatile(self.avail.add(4 + 2 * slot) as *const u16)
+        });
         self.last_avail = self.last_avail.wrapping_add(1);
         let mut bufs = Vec::new();
         let mut i = head;
@@ -119,15 +155,21 @@ impl Queue {
             }
             let d = unsafe { self.desc.add(16 * i as usize) };
             let (addr, len, flags, next) = unsafe {
-                (u64::from_le(std::ptr::read_volatile(d as *const u64)),
-                 u32::from_le(std::ptr::read_volatile(d.add(8) as *const u32)),
-                 u16::from_le(std::ptr::read_volatile(d.add(12) as *const u16)),
-                 u16::from_le(std::ptr::read_volatile(d.add(14) as *const u16)))
+                (
+                    u64::from_le(std::ptr::read_volatile(d as *const u64)),
+                    u32::from_le(std::ptr::read_volatile(d.add(8) as *const u32)),
+                    u16::from_le(std::ptr::read_volatile(d.add(12) as *const u16)),
+                    u16::from_le(std::ptr::read_volatile(d.add(14) as *const u16)),
+                )
             };
             if flags & DESC_F_INDIRECT != 0 {
                 return Some(Err(format!("descriptor {i} is indirect (not offered)")));
             }
-            bufs.push(Buf { gpa: addr, len, write: flags & DESC_F_WRITE != 0 });
+            bufs.push(Buf {
+                gpa: addr,
+                len,
+                write: flags & DESC_F_WRITE != 0,
+            });
             if flags & DESC_F_NEXT == 0 {
                 return Some(Ok((head, bufs)));
             }
@@ -162,7 +204,15 @@ mod tests {
         let mut buf = Box::new(Mem([0u8; 0x4000]));
         let mut ram = GuestRam::default();
         ram.add_raw(0, 0x10_0000, buf.0.as_mut_ptr(), 0x4000);
-        (buf, ram, VringAddr { desc: 0x10_0000, avail: 0x10_1000, used: 0x10_2000 })
+        (
+            buf,
+            ram,
+            VringAddr {
+                desc: 0x10_0000,
+                avail: 0x10_1000,
+                used: 0x10_2000,
+            },
+        )
     }
 
     fn put_desc(buf: &mut [u8], i: usize, addr: u64, len: u32, flags: u16, next: u16) {
@@ -188,13 +238,46 @@ mod tests {
     }
 
     #[test]
+    fn resume_preserves_used_index_with_preposted_receives_in_flight() {
+        let (mut b, ram, addr) = ring();
+        b.0[0x2002..0x2004].copy_from_slice(&3u16.to_le_bytes());
+        let mut q=Queue::new(&ram,8,addr,7).unwrap();
+        assert_eq!(q.last_avail,7);
+        assert_eq!(q.used_idx,3);
+        q.push(6,44);
+        assert_eq!(u16::from_le_bytes(b.0[0x2002..0x2004].try_into().unwrap()),4);
+    }
+
+    #[test]
     fn unaligned_rings_are_refused() {
         let (_b, ram, addr) = ring();
-        for bad in [VringAddr { desc: addr.desc + 8, ..addr }, VringAddr { avail: addr.avail + 1, ..addr },
-                    VringAddr { used: addr.used + 2, ..addr }] {
+        for bad in [
+            VringAddr {
+                desc: addr.desc + 8,
+                ..addr
+            },
+            VringAddr {
+                avail: addr.avail + 1,
+                ..addr
+            },
+            VringAddr {
+                used: addr.used + 2,
+                ..addr
+            },
+        ] {
             assert!(Queue::new(&ram, 8, bad, 0).is_err(), "{bad:?}");
         }
-        assert!(Queue::new(&ram, 8, VringAddr { avail: addr.avail + 2, used: addr.used + 4, ..addr }, 0).is_ok());
+        assert!(Queue::new(
+            &ram,
+            8,
+            VringAddr {
+                avail: addr.avail + 2,
+                used: addr.used + 4,
+                ..addr
+            },
+            0
+        )
+        .is_ok());
     }
 
     #[test]

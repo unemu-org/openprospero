@@ -258,6 +258,15 @@ Strategy: S10 (`op-5ry.14`).
   requests; decode and encode submissions are rejected. S24 gives QEMU the retail CPUID leaf 1
   (family 22, model 19, stepping 1), which libSceVencCore's SoC check reads.
 
+- **Amendment 2026-10-25 (op-xe1.1, owner decisions, `docs/research/t5-nodraw-executor.md`): the first
+  executor is no-draw, inside the runtime.** The kernel `gc`/`dce` drivers forward SUBMIT/FLIP over the
+  existing vhost-user transport (custom QEMU, virtio type 6) to a new host runtime binary `opgpu`. It decodes
+  PM4 with `graphics/pm4` and executes only synchronisation (EOP/`RELEASE_MEM`, `WRITE_DATA`, label writes,
+  flip completion); draws and dispatches are skipped and logged. The kernel still never interprets PM4 or
+  writes labels. The full renderer later replaces the skip path inside the same runtime. Initial bindings
+  (ASSUMED until measured): ioctl queue 3 → protocol queue 0, EOP as Sony kevent -14/0x41, one active
+  graphics submit per context, a synthetic 27 MHz timestamp clock, a pixel-less 59.94 Hz display.
+
 ## Elements
 
 | Element | Location |

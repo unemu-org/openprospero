@@ -40,6 +40,7 @@ struct sce_kevent {
 
 #ifdef _KERNEL
 struct proc;
+struct sce_proc;
 
 /*
  * Raise every knote of process `p` registered with Sony filter `filter`
@@ -54,6 +55,10 @@ struct proc;
  */
 int	sce_event_post(struct proc *p, int filter, uint64_t ident,
 	    int64_t data);
+/* Retained image table: asynchronous producers must stop before image detach.
+ * Display events coalesce with a saturated four-bit count at bits 15:12.
+ * Delivers only to this table, never a replacement image at the same PID. */
+int sce_event_post_table(struct sce_proc *, int, uint64_t, int64_t);
 /* Module unload: give the kqueue slot back; EBUSY while knotes use it. */
 int	sce_event_unload(void);
 #endif

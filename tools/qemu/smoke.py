@@ -21,10 +21,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 class Console:
-    def __init__(self, cmd, log, env=None):
+    def __init__(self, cmd, log, env=None, pass_fds=()):
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, bufsize=0, env=env)
+                                  stderr=subprocess.STDOUT, bufsize=0, env=env, pass_fds=pass_fds)
         os.set_blocking(self.p.stdin.fileno(), False)
         self.buf = b""
         self.pos = 0

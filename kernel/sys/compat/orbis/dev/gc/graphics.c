@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  * Sony-only boot graphics devices: lifetime, RAM, admission and diagnostics.
- * No callbacks from their VM objects into this module, no completion producer.
+ * No callbacks from their VM objects; optional runtime completion is in gc/dce_exec.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -58,7 +58,7 @@ graphics_sony(struct thread *td)
 bool
 orbis_graphics_busy(void)
 {
-	return (atomic_load_acq_int(&graphics_refs) != 0);
+	return (atomic_load_acq_int(&graphics_refs) != 0 || orbis_gc_pinned());
 }
 
 static void
@@ -66,6 +66,9 @@ graphics_destroy(void *data)
 {
 	struct orbis_graphics_file *file = data;
 
+	sx_xlock(&graphics_lock);
+	orbis_dce_destroy(file);
+	sx_xunlock(&graphics_lock);
 	vm_object_deallocate(file->ram);
 	sce_aspace_release(file->owner);
 	free(file, M_ORBIS_GRAPHICS);

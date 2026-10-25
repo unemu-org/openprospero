@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Pixel-less display. No surface fetches or label stores occur here.
+use crate::{clock::Clock, Event, Fault, Runtime, Sink};
+use std::collections::BTreeMap;
+
+pub const POLICY: &str = "synthetic display: 60000/1001 Hz (59.94), no pixels; mode 3 immediate; modes 1/2/4/5/6 next ordered display tick (ASSUMED); vblank is a separate guest DCE timer";
+const TICK_NUM: u128 = 1_001_000_000_000;
+const TICK_DEN: u128 = 60_000;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Registration {
+    pub videoout: u32,
+    pub index: u32,
+    pub va: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub format: u32,
+    pub tiling: u32,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Flip {
+    pub videoout: u32,
+    pub index: u32,
+    pub mode: u32,
+    pub argument: u64,
+    pub submit_id: u64,
+}
+#[derive(Default)]
+pub(crate) struct Display {
+    surfaces: BTreeMap<(u32, u32, u32), Registration>,
+    completed: BTreeMap<u32, u64>,
+    ticks: BTreeMap<(u32, u32), u128>,
+}
+impl Display {
+    pub(crate) fn destroy(&mut self, ctx: u32) {
+        self.surfaces.retain(|key, _| key.0 != ctx);
+        self.ticks.retain(|key, _| key.0 != ctx);
+        self.completed.remove(&ctx);
+    }
+    pub(crate) fn failed_or_started(&mut self, ctx: u32) {
+        self.completed.remove(&ctx);
+    }
+    pub(crate) fn completed(&mut self, ctx: u32, id: u64) {
+        self.completed.insert(ctx, id);
+    }
+}
+impl Runtime {
+    pub fn register(&mut self, ctx: u32, r: Registration) -> Result<(), Fault> {
+        if self.state(ctx).is_none() {
+            return Err(Fault::NoContext(ctx));
+        }
+        // Metadata is retained verbatim. Geometry interpretation in the DCE
+        // adapter remains provisional; no pixel access depends on it.
+        if r.videoout > 3 || r.index >= 16 || r.va == 0 || r.va & 3 != 0 {
+            return Err(Fault::BadMessage(
+                "VIDEOOUT_REGISTER port/index/address".into(),
+            ));
+        }
+        self.display.surfaces.insert((ctx, r.videoout, r.index), r);
+        Ok(())
+    }
+    pub fn flip(
+        &mut self,
+        ctx: u32,
+        f: Flip,
+        clock: &mut impl Clock,
+        sink: &mut impl Sink,
+    ) -> Result<(), Fault> {
+        if self.state(ctx).is_none() {
+            return Err(Fault::NoContext(ctx));
+        }
+        if f.videoout > 3
+            || !(1..=6).contains(&f.mode)
+            || (f.index != u32::MAX
+                && !self
+                    .display
+                    .surfaces
+                    .contains_key(&(ctx, f.videoout, f.index)))
+        {
+            return Err(Fault::BadMessage(
+                "FLIP mode/port/unregistered buffer".into(),
+            ));
+        }
+        // The synchronous adapter sends a dependent FLIP only after successful
+        // SUBMIT_COMPLETE. Reject early/stale dependencies, including faults.
+        if f.submit_id != 0 && self.display.completed.get(&ctx) != Some(&f.submit_id) {
+            return Err(Fault::BadMessage(
+                "FLIP dependency has not completed".into(),
+            ));
+        }
+        if f.mode != 3 {
+            let now = clock.elapsed_ns();
+            let tick = now
+                .checked_mul(TICK_DEN)
+                .map(|n| n / TICK_NUM + 1)
+                .ok_or_else(|| Fault::BadMessage("display clock overflow".into()))?;
+            let last = self.display.ticks.entry((ctx, f.videoout)).or_default();
+            let tick = tick.max(*last + 1);
+            let deadline = tick
+                .checked_mul(TICK_NUM)
+                .map(|n| n.div_ceil(TICK_DEN))
+                .ok_or_else(|| Fault::BadMessage("display clock overflow".into()))?;
+            clock.wait_until_ns(deadline)?;
+            *last = tick;
+        }
+        sink.event(Event::FlipDone {
+            ctx,
+            videoout: f.videoout,
+            buffer_index: f.index,
+            flip_arg: f.argument,
+        });
+        Ok(())
+    }
+}

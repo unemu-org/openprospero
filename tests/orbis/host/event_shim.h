@@ -42,7 +42,9 @@ struct knote {
 #define kn_data kn_kevent.data
 #define kn_fflags kn_kevent.fflags
 struct knlist { struct knote *notes[8]; unsigned n; };
-struct sce_proc { struct knlist events; };
+struct sce_proc { struct knlist events; unsigned refs; };
+static void refcount_acquire(unsigned *r) {(*r)++;}
+static void sce_proc_release(struct sce_proc *s) {assert(s->refs>0);s->refs--;}
 struct proc { void *p_sysent; struct sce_proc *p_emuldata; };
 static int sony_sysvec;
 static void *sce_exec_sysvec = &sony_sysvec;
@@ -73,3 +75,7 @@ static int copyin(const void *s, void *d, size_t n) {
     if ((uintptr_t)s < 4096) return EFAULT;
     memcpy(d, s, n); return 0;
 }
+
+#ifndef MIN
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#endif

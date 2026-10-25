@@ -20,6 +20,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 SCE = REPO / "kernel/sys/compat/sce"
 SHIM = r"""
+#define orbis_gc_detach(sp) ((void)(sp)) /* transport absent in lifetime harness */
 #define MAXPATHLEN 1024
 #include <assert.h>
 #include <errno.h>

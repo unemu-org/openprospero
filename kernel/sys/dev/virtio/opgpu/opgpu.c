@@ -55,6 +55,7 @@
 #include <dev/pci/pcireg.h>
 #include <dev/virtio/virtio.h>
 #include <dev/virtio/virtqueue.h>
+#include <dev/virtio/opgpu/opgpu.h>
 
 /*
  * Device type 6 ("ioMemory"). It has to be a type QEMU knows by name: virtio_init() asserts that
@@ -91,6 +92,7 @@ CTASSERT(sizeof(struct opgpu_msg) == 32);
 
 /* One in-flight slot: the cookie the ring hands back. */
 struct opgpu_req {
+	uint32_t cookie_kind;
 	struct opgpu_msg	req;
 	uint64_t		gap;	/* sglist_append() merges adjacent ranges into one segment */
 	struct opgpu_msg	rsp;
@@ -99,8 +101,23 @@ struct opgpu_req {
 };
 
 #define	OPGPU_NREQ	8
+#define OPGPU_NRX 64
+struct opgpu_live_slot {
+	uint32_t cookie_kind;
+	void *buffer;
+	struct sglist *sg;
+	bool busy;
+};
 
 struct opgpu_softc {
+	eventhandler_tag transport_tag;
+	uint64_t epoch;
+	struct opgpu_live_slot command, rx[OPGPU_NRX];
+	unsigned nrx;
+	struct opgpu_transfer *active;
+	bool completed, event_seen;
+	uint32_t event_seq;
+	uint32_t active_seq;
 	device_t		 dev;
 	struct mtx		 mtx;		/* virtqueue and wakeups */
 	struct sx		 run;		/* one run at a time */
@@ -195,15 +212,90 @@ opgpu_set_dead(struct opgpu_softc *sc, const char *why)
 	sc->dead = 1;
 }
 
+static void
+opgpu_receive(struct opgpu_softc *sc, const void *buffer, uint32_t size)
+{
+	struct opgpu_header h;
+	struct opgpu_transfer *x = sc->active;
+	uint64_t id;
+	uint32_t ctx, code;
+
+	if (size < sizeof(h) || size > OPGPU_FRAME_MAX)
+		return;
+	memcpy(&h, buffer, sizeof(h));
+	if (h.magic != OPGPU_MAGIC || h.version != 1 || h.length != size - sizeof(h))
+		return;
+	if (h.type != 0x50 && h.type != 0x51 && h.type != 0x52 && h.type != 0x5f)
+		return;
+	if ((h.type == 0x50 && size != 44) || (h.type == 0x51 && size != 28) ||
+	    (h.type == 0x52 && size != 36) || (h.type == 0x5f && size < 32))
+		return;
+	/* ERROR echoes the command seq, not the runtime event sequence. */
+	if (h.type != 0x5f) {
+		if (sc->event_seen && (int32_t)(h.seq - sc->event_seq) <= 0) {
+			sc->stale++;
+			return;
+		}
+		if (sc->event_seen && h.seq - sc->event_seq > 64)
+			return;
+		sc->event_seen = true;
+		sc->event_seq = h.seq;
+	}
+	memcpy(&ctx, (const char *)buffer + 16, 4);
+	if (x == NULL || ctx != x->ctx || sc->epoch != x->epoch) {
+		sc->stale++;
+		return;
+	}
+	if (h.type == 0x5f && h.seq != sc->active_seq) {
+		sc->stale++;
+		return;
+	}
+	atomic_thread_fence_acq();
+	if (h.type == 0x51) {
+		memcpy(&id, (const char *)buffer + 20, 8);
+		if (x->submit_id != 0 && id == x->submit_id)
+			sc->completed = true;
+	} else if (h.type == 0x52) {
+		uint32_t port, index;
+		memcpy(&port, (const char *)buffer + 20, 4);
+		memcpy(&index, (const char *)buffer + 24, 4);
+		memcpy(&id, (const char *)buffer + 28, 8);
+		if (x->wait_flip && !sc->completed && port == x->videoout && index == x->buffer_index && id == x->flip_arg) {
+			if (x->receive != NULL) x->receive(x->arg, buffer, size);
+			sc->completed = true;
+		}
+	} else if (h.type == 0x5f) {
+		memcpy(&id, (const char *)buffer + 20, 8);
+		memcpy(&code, (const char *)buffer + 28, 4);
+		if (id == 0 || id == x->submit_id) {
+			x->error = code == 4 ? EFAULT : code == 5 ? EINVAL : EIO;
+			sc->completed = true;
+		}
+	} else if (x->submit_id != 0 && x->receive != NULL)
+		x->receive(x->arg, buffer, size);
+}
+
 /* Take every reply that is already in the used ring; mark its slot free. */
 static struct opgpu_req *
 opgpu_reap(struct opgpu_softc *sc, struct opgpu_req *want)
 {
 	struct opgpu_req *r, *got;
+	struct opgpu_live_slot *slot;
 	uint32_t len;
 
 	got = NULL;
 	while ((r = virtqueue_dequeue(sc->vq, &len)) != NULL) {
+		if (r->cookie_kind != 0) {
+			slot = (struct opgpu_live_slot *)r;
+			slot->busy = false;
+			if (slot->cookie_kind == 1) {
+				opgpu_receive(sc, slot->buffer, len);
+				memset(slot->buffer, 0, OPGPU_FRAME_MAX);
+				if (virtqueue_enqueue(sc->vq, slot, slot->sg, 0, 1) == 0)
+					slot->busy = true;
+			}
+			continue;
+		}
 		r->busy = 0;
 		/* A reply shorter than a message cannot be checked: treat it as none. */
 		if (r == want && len >= sizeof(r->rsp))
@@ -212,6 +304,108 @@ opgpu_reap(struct opgpu_softc *sc, struct opgpu_req *want)
 			sc->stale++;
 	}
 	return (got);
+}
+
+static int
+opgpu_live_prepare(struct opgpu_softc *sc)
+{
+	struct opgpu_live_slot *slot;
+	unsigned i;
+	int error;
+
+	for (i = 0; i <= sc->nrx; i++) {
+		slot = i == sc->nrx ? &sc->command : &sc->rx[i];
+		if (slot->buffer == NULL) {
+			/* One physical page/descriptor each, including the 2096-byte SUBMIT. */
+			slot->buffer = contigmalloc(PAGE_SIZE, M_OPGPU, M_WAITOK | M_ZERO,
+			    0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+			slot->sg = sglist_alloc(1, M_WAITOK);
+			error = sglist_append(slot->sg, slot->buffer, OPGPU_FRAME_MAX);
+			if (error != 0)
+				return (error);
+			slot->cookie_kind = i == sc->nrx ? 2 : 1;
+		}
+		if (i < sc->nrx && !slot->busy) {
+			error = virtqueue_enqueue(sc->vq, slot, slot->sg, 0, 1);
+			if (error != 0)
+				return (error);
+			slot->busy = true;
+		}
+	}
+	return (0);
+}
+
+static void
+opgpu_transport_call(void *arg, struct opgpu_transfer *x)
+{
+	struct opgpu_softc *sc = arg;
+	struct opgpu_header *h;
+	struct sglist *sg;
+	uint64_t deadline;
+	int error;
+
+	x->present = true;
+	if (x->frame == NULL) {
+		mtx_lock(&sc->mtx);
+		x->epoch = sc->epoch;
+		x->error = sc->dead || sc->detaching ? ENXIO : 0;
+		mtx_unlock(&sc->mtx);
+		return;
+	}
+	error = sx_xlock_sig(&sc->run);
+	if (error != 0) { x->error = error; return; }
+	/* Allocations may sleep, so prepare the page-backed buffers outside mtx. */
+	mtx_lock(&sc->mtx);
+	if (sc->dead || sc->detaching || sc->epoch != x->epoch) {
+		error = ENXIO;
+		goto out;
+	}
+	mtx_unlock(&sc->mtx);
+	error = opgpu_live_prepare(sc);
+	mtx_lock(&sc->mtx);
+	if (error != 0) goto out;
+	(void)opgpu_reap(sc, NULL);
+	if (x->size < sizeof(*h) || x->size > OPGPU_FRAME_MAX || sc->command.busy) {
+		error = EINVAL;
+		goto out;
+	}
+	memcpy(sc->command.buffer, x->frame, x->size);
+	h = sc->command.buffer;
+	h->magic = OPGPU_MAGIC; h->version = 1; h->length = x->size - sizeof(*h);
+	h->seq = ++sc->seq;
+	sc->active_seq = h->seq;
+	sg = sc->command.sg;
+	sglist_reset(sg);
+	error = sglist_append(sg, sc->command.buffer, x->size);
+	if (error != 0) goto out;
+	x->error = 0;
+	sc->active = x; sc->completed = false;
+	error = virtqueue_enqueue(sc->vq, &sc->command, sg, 1, 0);
+	if (error != 0) goto inactive;
+	sc->command.busy = true;
+	virtqueue_notify(sc->vq);
+	deadline = rdtsc() + tsc_freq / 1000 * (uint64_t)sc->timeout_ms;
+	for (;;) {
+		(void)opgpu_reap(sc, NULL);
+		virtqueue_notify(sc->vq); /* replenish receive capacity */
+		if (!sc->command.busy && ((x->submit_id == 0 && !x->wait_flip) || sc->completed)) {
+			error = x->error;
+			break;
+		}
+		if (sc->detaching || rdtsc() > deadline) {
+			error = ETIMEDOUT;
+			opgpu_set_dead(sc, "runtime completion timeout");
+			break;
+		}
+		if (virtqueue_enable_intr(sc->vq) != 0) continue;
+		(void)msleep(sc, &sc->mtx, 0, "opgexec", MAX(1, hz / 100));
+	}
+inactive:
+	sc->active = NULL;
+out:
+	mtx_unlock(&sc->mtx);
+	sx_xunlock(&sc->run);
+	x->error = error;
 }
 
 /*
@@ -368,6 +562,10 @@ opgpu_reinit(struct opgpu_softc *sc)
 		;
 	for (i = 0; i < OPGPU_NREQ; i++)
 		sc->reqs[i].busy = 0;
+	for (i = 0; i < OPGPU_NRX; i++) sc->rx[i].busy = false;
+	sc->command.busy = false;
+	sc->event_seen = false;
+	sc->epoch = sbinuptime();
 	error = virtio_reinit(sc->dev, sc->features);
 	if (error == 0) {
 		virtio_reinit_complete(sc->dev);
@@ -561,6 +759,12 @@ static void
 opgpu_free(struct opgpu_softc *sc)
 {
 	int i;
+	struct opgpu_live_slot *slot;
+	for (i = 0; i <= OPGPU_NRX; i++) {
+		slot = i == OPGPU_NRX ? &sc->command : &sc->rx[i];
+		if (slot->sg != NULL) sglist_free(slot->sg);
+		if (slot->buffer != NULL) contigfree(slot->buffer, PAGE_SIZE, M_OPGPU);
+	}
 
 	if (sc->reqs != NULL) {
 		for (i = 0; i < OPGPU_NREQ; i++)
@@ -670,6 +874,10 @@ opgpu_attach(device_t dev)
 	strlcpy(sc->bench_result, "no run yet", sizeof(sc->bench_result));
 	device_printf(dev, "virtio id %d, queue size %d, event_idx %d\n", opgpu_virtio_id,
 	    virtqueue_size(sc->vq), sc->event_idx);
+	sc->nrx = MIN(OPGPU_NRX, virtqueue_size(sc->vq) / 2);
+	sc->epoch = sbinuptime();
+	sc->transport_tag = EVENTHANDLER_REGISTER(opgpu_transport, opgpu_transport_call, sc,
+	    EVENTHANDLER_PRI_ANY);
 	return (0);
 
 fail:
@@ -696,11 +904,14 @@ opgpu_detach(device_t dev)
 	sc->detaching = 1;
 	wakeup(sc);
 	mtx_unlock(&sc->mtx);
+	EVENTHANDLER_DEREGISTER(opgpu_transport, sc->transport_tag);
 	error = sysctl_ctx_free(&sc->sysctl);
 	if (error != 0) {
 		mtx_lock(&sc->mtx);
 		sc->detaching = 0;
 		mtx_unlock(&sc->mtx);
+		sc->transport_tag = EVENTHANDLER_REGISTER(opgpu_transport, opgpu_transport_call,
+		    sc, EVENTHANDLER_PRI_ANY);
 		return (error);
 	}
 	sx_xlock(&sc->run);

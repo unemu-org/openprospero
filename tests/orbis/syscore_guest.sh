@@ -39,7 +39,26 @@ NP_SNAPSHOT=0
 EVF_NAMES=SceBootStatusFlags,SceAvSettingEvf
 EVF_ALL_OPS=0
 GNM_PAYLOAD=0
+OPGPU_NO_DRAW=0
 . /mnt/s24.conf
+# Fail closed before any Sony prelaunch/supervisor process. Result text lives
+# in setup.txt; host labels/events/skipped packets/flips in opgpu-backend.log.
+if [ "$OPGPU_NO_DRAW" = 1 ]; then
+    echo 'opgpu-mode=no-draw (synthetic 27 MHz clock, pixel-less 59.94 Hz display)'
+    if ! kldload /mnt/opgpu.ko || ! sysctl dev.opgpu.0.ping=8; then
+        echo 'ERROR: opgpu load/PING failed before Sony startup'; echo '=== end ==='; exit 1
+    fi
+    opgpu_result=$(sysctl -n dev.opgpu.0.result) || exit 1
+    echo "opgpu-ping: $opgpu_result"
+    case $opgpu_result in
+    'n=8 err=0 timeouts=0 '*) ;;
+    *) echo 'ERROR: opgpu PING did not complete cleanly'; echo '=== end ==='; exit 1 ;;
+    esac
+    [ "$(sysctl -n dev.opgpu.0.dead)" = 0 ] || {
+        echo 'ERROR: opgpu device is dead'; echo '=== end ==='; exit 1;
+    }
+    echo 'OPGPU-PING-VERIFIED before Sony startup'
+fi
 case $LAUNCH in
 mini)
     if [ "$PROG" != /mini-syscore.elf ] || [ -n "$PRE" ]; then

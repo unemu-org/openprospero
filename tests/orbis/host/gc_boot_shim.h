@@ -3,6 +3,10 @@
 #include <compat/sce/sce_vm_query.h>
 #define M_ORBIS_GRAPHICS 0
 #define M_ORBIS_GC 0
+bool orbis_gc_pinned(void) { return false; }
+int orbis_gc_forward(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count) {
+ (void)td; (void)ibs; (void)count; return 0; /* no attached device in inert boot harness */
+}
 #define VM_PROT_DEFAULT 3
 #define VM_PROT_EXECUTE 4
 #define MAP_ENTRY_GUARD 0x10000
@@ -37,3 +41,17 @@ static int devfs_get_cdevpriv(void **data) {
 static u_int atomic_load_acq_int(u_int *p) { return *p; }
 static void atomic_add_acq_int(u_int *p,u_int n) { *p+=n; }
 static void atomic_subtract_rel_int(u_int *p,u_int n) { assert(*p>=n);*p-=n; }
+
+int orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ib, unsigned n, uint64_t t) {
+ (void)td; (void)ib; (void)n; (void)t; return ENOTTY;
+}
+int orbis_dce_live_open(struct orbis_graphics_file *f,struct thread *t,unsigned n) {(void)f;(void)t;(void)n;return 0;}
+void orbis_dce_live_close(struct orbis_graphics_port *p) {(void)p;}
+void orbis_dce_destroy(struct orbis_graphics_file *f) {(void)f;}
+void orbis_dce_status(struct orbis_graphics_port *p,uint8_t *s) {(void)p;(void)s;}
+int orbis_dce_register(struct orbis_graphics_port *p,struct thread *t,const struct orbis_dce_buffer *b) {(void)p;(void)t;(void)b;return 0;}
+int orbis_dce_flip(struct orbis_graphics_port *p,struct thread *t,const struct orbis_dce_flip *f) {(void)p;(void)t;(void)f;return ENXIO;}
+
+bool orbis_gpu_attached(void) {return false;}
+
+int orbis_dce_access(struct orbis_graphics_port *p,struct thread *t) {(void)p;(void)t;return 0;}

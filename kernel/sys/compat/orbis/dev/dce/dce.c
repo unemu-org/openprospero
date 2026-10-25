@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * Virtual VideoOut configuration only. Labels and event pages remain RAM;
- * pending flips never complete, and no userspace pointer is retained.
+ * Virtual VideoOut admission. An attached runtime owns display completion;
+ * without one, preserve the inert boot contract. Label/event pages remain RAM.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -77,8 +77,8 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 			return (EBUSY);
 		handle = request->a + 1; /* ASSUMED per-file handles 1..4. */
 		error = dce_out(request->c, &handle, sizeof(handle));
-		if (error == 0)
-			port->open = true;
+		if (error == 0) error = orbis_dce_live_open(file, td, request->a);
+		if (error == 0) port->open = true;
 		return (error);
 	}
 	handle = command == ORBIS_DCE_REQUEST ? request->handle : *(uint64_t *)data;
@@ -88,11 +88,14 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 	port = &file->port[index];
 	if (!port->open)
 		return (EINVAL);
+	error = orbis_dce_access(port, td);
+	if (error != 0) return (error);
 	if (command == ORBIS_DCE_REQUEST) {
 		switch (request->op) {
 		case 1:
 			if (port->pending != 0)
 				return (EBUSY);
+			orbis_dce_live_close(port);
 			bzero(port, sizeof(*port));
 			return (0);
 		case 6:
@@ -110,6 +113,7 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 				return (EINVAL);
 			memset(status + 40, 0xff, 4); /* ASSUMED current buffer -1. */
 			memcpy(status + 44, &port->pending, 4);
+			orbis_dce_status(port, status);
 			return (dce_out(request->a, status, sizeof(status)));
 		}
 		case 0xc: {
@@ -144,8 +148,9 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 				/* Full-width CPU VA, not a 40-bit IB. Validate 12 labels,
 				 * then retain admission only, never a writable pointer. */
 				error = orbis_graphics_range(td, request->b, 12 * 8, 0x30, false);
-				if (error == 0)
-					port->labels = true;
+				if (error == 0) {
+					port->labels = true; port->label_base = request->b;
+				}
 				return (error);
 			}
 		}
@@ -157,6 +162,7 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 		slot = ((const uint8_t *)data)[8];
 		if (slot > 3)
 			return (EINVAL);
+		memcpy(port->attribute_data[slot], data, 48);
 		port->attributes |= 1U << slot;
 		return (0);
 	}
@@ -169,18 +175,21 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 		error = orbis_graphics_range(td, buffer->address, 4, 0x10, false);
 		if (error == 0 && buffer->stereo)
 			error = orbis_graphics_range(td, buffer->right, 4, 0x10, false);
-		if (error == 0)
+		if (error == 0) error = orbis_dce_register(port, td, buffer);
+		if (error == 0) {
+			port->buffer_data[buffer->index] = *buffer;
 			port->buffers |= 1U << buffer->index;
+		}
 		return (error);
 	}
-	/* READ r71/r72 recovery uses ordinary flip only. EOP/token paths are
-	 * outside boot and remain unsupported until the execution contract. */
-	if (flip->eop != 0)
+	/* The historical device-absent contract admits ordinary flips only. */
+	if (flip->eop != 0 && port->live == NULL)
 		return (ENOTTY);
 	if (flip->mode < 1 || flip->mode > 6 ||
 	    (flip->index != UINT64_MAX && (flip->index >= 16 ||
 	    !(port->buffers & (1U << flip->index)))))
 		return (EINVAL);
+	if (port->live != NULL) return (orbis_dce_flip(port, td, flip));
 	if (port->pending == UINT32_MAX)
 		return (EAGAIN);
 	error = dce_out(flip->status_out, accepted, sizeof(accepted));

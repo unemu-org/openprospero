@@ -47,12 +47,14 @@ disables it. gpu-ipc-summary.json summarizes emitted records and trace diagnosti
 Firmware and results stay outside the repository (ADR-000).
 """
 import argparse
+from contextlib import nullcontext
 import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -288,7 +290,78 @@ def guest_status(exit_code, transcript):
     return "ok"
 
 
+class NoDrawBackend:
+    """Per-run vhost connection and shared RAM; never touches the base image."""
+    def __init__(self, directory, executable, memory):
+        self.directory, self.executable, self.memory = Path(directory), Path(executable), memory
+        self.process = None
+        self.pair = None
+        self.log = None
+
+    def __enter__(self):
+        ram = self.directory / "opgpu-ram"
+        if any("," in str(v) for v in (ram, self.memory)):
+            raise ValueError("opgpu shared RAM path and MEM cannot contain commas")
+        try:
+            self.log = (self.directory / "opgpu-backend.log").open("wb")
+            self.pair = socket.socketpair()
+            command = [str(self.executable), "vhost", "--no-draw", "--fd", str(self.pair[0].fileno())]
+            self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT,
+                                            pass_fds=(self.pair[0].fileno(),))
+            self.pair[0].close()
+            if self.process.poll() is not None:
+                raise RuntimeError("opgpu backend exited before QEMU startup; see opgpu-backend.log")
+            self.args = ["-object", f"memory-backend-file,id=opgpu_ram,size={self.memory},mem-path={ram},share=on",
+                         "-machine", "memory-backend=opgpu_ram", "-chardev",
+                         f"socket,id=opgpu_vhost,fd={self.pair[1].fileno()}", "-device",
+                         "vhost-user-test-device-pci,chardev=opgpu_vhost,virtio-id=6,num_vqs=1,config_size=8"]
+            (self.directory / "opgpu-launch.json").write_text(json.dumps(dict(
+                backend=command, qemu_args=self.args, clock="27000000 Hz, offset=1",
+                display="60000/1001 Hz, pixel-less", module_sha256=hashlib.sha256(
+                    (self.directory / "iso/opgpu.ko").read_bytes()).hexdigest()), indent=2) + "\n")
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    @property
+    def pass_fds(self):
+        return (self.pair[1].fileno(),)
+
+    def __exit__(self, *_):
+        if self.process is not None:
+            if self.process.poll() is None:
+                self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=10)
+        if self.pair:
+            for endpoint in self.pair:
+                endpoint.close()
+        if self.log:
+            self.log.close()
+        (self.directory / "opgpu-ram").unlink(missing_ok=True)
+
+
+def nodraw_config(a):
+    enabled = getattr(a, "opgpu_no_draw", False)
+    if not enabled:
+        if getattr(a, "opgpu_module", None) or getattr(a, "opgpu_backend", None):
+            raise ValueError("--opgpu-module/--opgpu-backend require --opgpu-no-draw")
+        return False
+    module = getattr(a, "opgpu_module", None)
+    if module is None or not Path(module).is_file():
+        raise ValueError("--opgpu-no-draw requires --opgpu-module pointing to the built opgpu.ko")
+    backend = getattr(a, "opgpu_backend", None) or Path(REPO, "graphics/runtime/target/debug/opgpu")
+    if not Path(backend).is_file() or not os.access(backend, os.X_OK):
+        raise ValueError(f"build the opgpu backend first: {backend}")
+    return True
+
+
 def run(a):
+    no_draw = nodraw_config(a)
     mode, prog, launch_paths = launch_config(a)
     img = Path(getattr(a, "image", None) or Path(a.out, "image", "openprospero.qcow2"))
     if not img.exists():
@@ -302,6 +375,8 @@ def run(a):
     shutil.copy2(os.path.join(REPO, "tools/build/retail-storage-guest.sh"), iso_dir / "retail-storage.sh")
     if a.module:
         shutil.copy2(a.module, iso_dir / "orbis.ko")
+    if no_draw:
+        shutil.copy2(a.opgpu_module, iso_dir / "opgpu.ko")
     evf_names = getattr(a, "evf_name", None) or evf_trace.DEFAULT_NAMES
     evf_all_ops = getattr(a, "evf_all_ops", False)
     syscore_trace.write_fragments(iso_dir, evf_names, evf_all_ops,
@@ -320,6 +395,8 @@ def run(a):
         config.write(f"PRE_FILES='{' '.join(pre_files)}'\n")
         config.write(f"EVF_NAMES={shlex.quote(','.join(evf_names))}\n"
                      f"EVF_ALL_OPS={int(evf_all_ops)}\n")
+        if no_draw:
+            config.write("OPGPU_NO_DRAW=1\n")
         config.write(f"GNM_PAYLOAD={int(getattr(a, 'gnm_payload', True))}\n")
     iso = d / "guest.iso"
     subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(iso), str(iso_dir)],
@@ -331,34 +408,54 @@ def run(a):
     if a.module:
         img = prepare_module(img, iso, d, a.module)
     results = d / "results.log"
-    log = open(d / "console.log", "wb")
     env = dict(os.environ, RESULTS=str(results), IMAGE=str(img), PERSIST="0")
     # CPUID leaf 1 as measured on retail 11.00 (tests/experiments/t2_cpuid.expected: eax 0x00710f31,
     # family 22, model 19, stepping 1); libSceVencCore's SoC check reads it (op-mol.30).
     env.setdefault("CPU", RETAIL_CPU)
-    c = Console([os.path.join(REPO, "tools", "qemu", "run.sh"),
-                 *iso_args(iso), *storage], log, env=env)
-    ch = Channel(str(results), c)
-    status = "ok"
-    try:
-        c.expect(r"login: ", 900)
-        c.send("root\r")
-        c.expect(r"root@[^ ]+:~ # ", 120)
-        c.send(ISO_MOUNT + " && sh /mnt/guest.sh > /dev/cuau1 2>&1;"
-               " echo S24-GUEST-EXIT=$?\r")
-        exited = c.expect(r"S24-GUEST-EXIT=(\d+)", a.wait + 900)
-        ch.expect(r"=== end ===", 60)
-        status = guest_status(int(exited.group(1)), ch.buf.decode("utf-8", "replace").replace("\r", ""))
-        c.send("poweroff\r")
-        c.expect(r"Uptime|Powering off|halted", 300)
-        c.wait_exit(120)
-    except (TimeoutError, EOFError, RuntimeError, OSError) as e:
-        status = f"{e!r} after {c.elapsed():.1f}s"
-    finally:
-        c.quit()
-        ch._read()
-        ch.close()
-        log.close()
+    manager = NoDrawBackend(d, getattr(a, "opgpu_backend", None) or Path(
+        REPO, "graphics/runtime/target/debug/opgpu"), env.get("MEM", "4G")) if no_draw else nullcontext()
+    with manager as backend, open(d / "console.log", "wb") as log:
+        extras, kwargs = [], {}
+        if backend:
+            env["QEMU_VHOST"] = "1"
+            extras, kwargs = backend.args, dict(pass_fds=backend.pass_fds)
+        command = [os.path.join(REPO, "tools", "qemu", "run.sh"), *iso_args(iso), *storage, *extras]
+        if backend:
+            metadata = d / "opgpu-launch.json"
+            record = json.loads(metadata.read_text())
+            record.update(launcher=command, QEMU_VHOST=env["QEMU_VHOST"],
+                          qemu=env.get("QEMU") or str(Path(env.get("QEMU_PREFIX", str(
+                              Path.home() / "src/orbkit-dev/qemu-vhost")), "bin/qemu-system-x86_64")),
+                          cpu=env["CPU"], memory=env.get("MEM", "4G"), smp=env.get("SMP", "8"))
+            metadata.write_text(json.dumps(record, indent=2) + "\n")
+        c = Console(command, log, env=env, **kwargs)
+        try:
+            ch = Channel(str(results), c)
+        except BaseException:
+            c.quit()
+            raise
+        status = "ok"
+        try:
+            c.expect(r"login: ", 900)
+            c.send("root\r")
+            c.expect(r"root@[^ ]+:~ # ", 120)
+            c.send(ISO_MOUNT + " && sh /mnt/guest.sh > /dev/cuau1 2>&1;"
+                   " echo S24-GUEST-EXIT=$?\r")
+            exited = c.expect(r"S24-GUEST-EXIT=(\d+)", a.wait + 900)
+            ch.expect(r"=== end ===", 60)
+            status = guest_status(int(exited.group(1)), ch.buf.decode("utf-8", "replace").replace("\r", ""))
+            if backend and backend.process.poll() is not None:
+                status = "opgpu backend exited during observation; see opgpu-backend.log"
+            c.send("poweroff\r")
+            c.expect(r"Uptime|Powering off|halted", 300)
+            c.wait_exit(120)
+        except (TimeoutError, EOFError, RuntimeError, OSError) as e:
+            status = f"{e!r} after {c.elapsed():.1f}s"
+        finally:
+            c.quit()
+            ch._read()
+            ch.close()
+            log.close()
     text = ch.buf.decode("utf-8", "replace").replace("\r", "")
     parts = re.split(r"^=== (\w+) ===$", text, flags=re.M)
     for name, body in zip(parts[1::2], parts[2::2]):
@@ -389,6 +486,10 @@ def main():
     r.add_argument("--image", type=Path, help="explicit existing private disk image (raw or qcow2)")
     r.add_argument("--retail-dir", type=Path, help="ADR-015 provider directory (default: <out>/image/retail)")
     r.add_argument("--module", type=Path, help="boot a replacement orbis.ko using a private disk overlay")
+    r.add_argument("--opgpu-no-draw", action="store_true",
+                   help="opt-in real vhost runtime, shared RAM, synthetic display; default S24 stays inert")
+    r.add_argument("--opgpu-module", type=Path, help="built opgpu.ko (required with --opgpu-no-draw)")
+    r.add_argument("--opgpu-backend", type=Path, help="opgpu executable (default: graphics/runtime/target/debug/opgpu)")
     r.add_argument("--launch", choices=("mini", "direct"), default="mini",
                    help="original mini-syscore boot (default, ADR-015), or direct SysCore launch for comparison")
     r.add_argument("--prog", help="main program in --launch direct (default: SceSysCore)")
@@ -425,6 +526,7 @@ def main():
     if a.cmd == "run":
         try:
             launch_config(a)
+            nodraw_config(a)
         except ValueError as error:
             ap.error(str(error))
     if a.private_lock:

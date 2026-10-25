@@ -310,6 +310,9 @@ struct sce_aspace {
 
 /* Per-process identity and kernel-object handles, in p_emuldata. */
 struct sce_proc {
+	/* Optional runtime context, fresh on fork/exec; graphics/aspace locks. */
+	uint32_t gpu_context;
+	uint64_t gpu_epoch, gpu_submit;
 	uint64_t	dmem_identity; /* unique process-image epoch, even for RFMEM */
 	bool		dmem_live; /* registry lock; process owner, independent of refs */
 	u_int		av_fail_cmd; /* atomic, self-only debug.sce_av_fail; fresh at exec */
@@ -339,7 +342,7 @@ struct sce_proc {
 	struct sce_namedobj_table namedobjs; /* process-local; sp->lock */
 	uint8_t net_p2p_seed[16]; /* 54 P2P init, provisional; image lifetime, sp->lock */
 	bool net_p2p_seed_set;
-	u_int		refs;		/* the process's own, plus sce_proc_hold() */
+	u_int		refs;		/* process owner, sce_proc_hold(), Sony knotes */
 };
 
 /* Allocation transfers the supplied owning aspace reference to the new proc.

@@ -1,0 +1,17 @@
+[package]
+name = "opgpu-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+description = "Transport-independent mapped PM4 executor and opgpu replay frontend"
+publish = false
+
+[dependencies]
+opgpu-pm4 = { path = "../pm4" }
+opgpu-vhost = { path = "../transport/vhost" }
+
+[[bin]]
+name = "opgpu"
+path = "src/main.rs"
+
+[workspace]

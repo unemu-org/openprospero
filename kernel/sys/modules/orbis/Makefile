@@ -25,6 +25,7 @@ SRCS+=	sce_sandbox.c
 SRCS+=	sce_process.c
 SRCS+=	sce_npdrm.c sce_icc.c sce_devact.c sce_hid.c
 SRCS+=	graphics.c gc.c gbase.c dce.c sce_vm_query.c codec.c uvd.c vce.c
+SRCS+=	gc_exec.c dce_exec.c
 SRCS+=	sce_regmgr.c
 SRCS+=	sce_dynlib_bind.c
 SRCS+=	sce_dynlib_plt.c

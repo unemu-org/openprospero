@@ -8,6 +8,7 @@
 #define ORBIS_GPU_IB_MAX 256
 #define ORBIS_GC_PREPARE 0xc0088101UL
 #define ORBIS_GC_SUBMIT 0xc0108102UL
+#define ORBIS_GC_SUBMIT_FLIP 0xc020810cUL
 #define ORBIS_GC_CLIENT 0xc0048113UL
 #define ORBIS_GC_EXCEPTION 0xc0048118UL
 #define ORBIS_GBASE_CLOCK 0xc0304510UL
@@ -20,6 +21,11 @@
 #define ORBIS_DCE_EVENT_PAGE 0xc0588212UL
 struct orbis_gc_ib { uint32_t header, low, high, words; };
 struct orbis_gc_submit { uint32_t queue, count; uint64_t descriptors; };
+struct orbis_gc_submit_flip {
+	uint32_t queue, count;
+	uint64_t descriptors, token;
+	uint32_t zero, pad;
+};
 struct orbis_dce_request { uint32_t op, pad; uint64_t handle, a, b, c, d; };
 struct orbis_dce_buffer {
 	uint64_t handle;
@@ -39,6 +45,7 @@ struct orbis_dce_event_page {
 };
 _Static_assert(sizeof(struct orbis_gc_ib) == 16, "IB");
 _Static_assert(sizeof(struct orbis_gc_submit) == 16, "submit");
+_Static_assert(sizeof(struct orbis_gc_submit_flip) == 32, "submit flip");
 _Static_assert(sizeof(struct orbis_dce_request) == 48, "request");
 _Static_assert(sizeof(struct orbis_dce_buffer) == 48, "buffer");
 _Static_assert(sizeof(struct orbis_dce_flip) == 72, "flip");
@@ -49,11 +56,17 @@ _Static_assert(sizeof(struct orbis_dce_event_page) == 88, "event page");
  * interruptible for fork1's SINGLE_BOUNDARY. mmap reads immutable fields. */
 enum orbis_graphics_kind { ORBIS_GC, ORBIS_GBASE, ORBIS_DCE };
 struct file;
+struct sce_proc;
+struct orbis_dce_live;
 struct orbis_graphics_port {
 	bool open, labels, blank;
 	unsigned attributes, buffers, pipe;
 	int rate;
 	uint32_t pending;
+	uint64_t attribute_data[4][6];
+	struct orbis_dce_buffer buffer_data[16];
+	uint64_t label_base;
+	struct orbis_dce_live *live;
 };
 struct orbis_graphics_file {
 	struct sce_aspace *owner;
@@ -72,6 +85,25 @@ bool orbis_graphics_device(struct file *);
 int orbis_graphics_range(struct thread *, uint64_t, uint64_t, int, bool);
 void orbis_graphics_trace(enum orbis_graphics_kind, const char *, uint64_t, uint64_t *);
 int orbis_gc_ioctl(struct orbis_graphics_file *, u_long, void *, struct thread *);
+int orbis_gc_forward(struct thread *, const struct orbis_gc_ib *, unsigned);
+int orbis_gc_forward_flip(struct thread *, const struct orbis_gc_ib *, unsigned, uint64_t);
+bool orbis_gpu_attached(void);
+int orbis_gpu_context(struct thread *);
+int orbis_gpu_send(uint64_t, uint32_t, uint16_t, const void *, size_t, uint64_t,
+    void (*)(void *, const void *, size_t), void *);
+int orbis_dce_live_open(struct orbis_graphics_file *, struct thread *, unsigned);
+void orbis_dce_live_close(struct orbis_graphics_port *);
+void orbis_dce_destroy(struct orbis_graphics_file *);
+void orbis_dce_detach(struct sce_proc *);
+int orbis_dce_access(struct orbis_graphics_port *, struct thread *);
+uint32_t orbis_dce_label_map(struct sce_proc *, uint64_t, uint64_t);
+int orbis_dce_register(struct orbis_graphics_port *, struct thread *, const struct orbis_dce_buffer *);
+int orbis_dce_flip(struct orbis_graphics_port *, struct thread *, const struct orbis_dce_flip *);
+int orbis_dce_take(struct thread *, uint64_t);
+int orbis_dce_finish(struct thread *, uint64_t, uint64_t, bool);
+void orbis_dce_status(struct orbis_graphics_port *, uint8_t *);
+void orbis_gc_detach(struct sce_proc *);
+bool orbis_gc_pinned(void);
 int orbis_gbase_ioctl(u_long, void *);
 void orbis_gbase_reset(void);
 int orbis_dce_ioctl(struct orbis_graphics_file *, u_long, void *, struct thread *);

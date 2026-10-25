@@ -47,6 +47,7 @@
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_budget.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/orbis/dev/gc/graphics.h>
 #include <compat/sce/sce_scanin.h>
 #include <compat/sce/sce_ipmi.h>
 #include <compat/sce/sce_evf.h>
@@ -379,6 +380,7 @@ sce_proc_free(struct proc *p)
 	if (sp == NULL)
 		return;
 	/* Process authority ends now, even while readers/devices retain state. */
+	orbis_gc_detach(sp);
 	sce_dmem_detach(sp);
 	sx_xlock(&sp->lock);
 	evf = sp->evf;

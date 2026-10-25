@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Fallible, ordered no-draw execution using the shared PM4 decoder and shadow.
+use crate::{
+    clock::{self, Clock},
+    memory::{Backing, Mappings},
+    Fault,
+};
+use opgpu_pm4::{
+    opcode,
+    packet::{Engine, Op},
+    Applied, Item, ShadowRegs, Walker,
+};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{fence, Ordering},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ib {
+    pub va: u64,
+    pub dwords: u32,
+    pub kind: u32,
+}
+#[derive(Debug, Clone)]
+pub struct Submit {
+    pub ctx: u32,
+    pub queue: u32,
+    pub submit_id: u64,
+    pub flip_token: u64,
+    pub flags: u32,
+    pub ibs: Vec<Ib>,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_depth: u8,
+    pub max_dwords: u64,
+    pub wait_polls: u32,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_depth: 1,
+            max_dwords: 1 << 22,
+            wait_polls: 1024,
+        }
+    }
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    pub packets: u64,
+    pub state: u64,
+    pub barriers: u64,
+    pub labels: u64,
+    pub skipped_draws: u64,
+    pub skipped_dispatches: u64,
+    pub nops: u64,
+    pub faults: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Label {
+        ctx: u32,
+        va: u64,
+        value: u64,
+        width: u32,
+        int_sel: u32,
+    },
+    SubmitComplete {
+        ctx: u32,
+        submit_id: u64,
+    },
+    FlipDone {
+        ctx: u32,
+        videoout: u32,
+        buffer_index: u32,
+        flip_arg: u64,
+    },
+    Error {
+        ctx: u32,
+        submit_id: u64,
+        fault: Fault,
+    },
+}
+/// One structured packet record. LABEL and ERROR carry the write/fault details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Log {
+    pub ctx: u32,
+    pub submit_id: u64,
+    pub ib_index: usize,
+    pub kind: u32,
+    pub depth: u8,
+    pub packet_va: u64,
+    pub opcode: Option<u8>,
+    pub action: &'static str,
+    pub selectors: Option<(u8, u8)>,
+}
+/// Completion delivery is synchronous and follows backing publication and a release
+/// fence. A future transport sink must reserve capacity before executing work.
+pub trait Sink {
+    fn event(&mut self, event: Event);
+    fn log(&mut self, record: Log);
+}
+
+/// State retained for future drawing backends even while drawing is omitted.
+#[derive(Debug, Default)]
+pub struct State {
+    pub regs: ShadowRegs,
+    pub context_control: Option<(u32, u32)>,
+    pub index_type: Option<u32>,
+    pub index_base: Option<u64>,
+    pub index_buffer_size: Option<u32>,
+    pub instances: Option<u32>,
+    pub bases: BTreeMap<u32, u64>,
+}
+
+#[derive(Default)]
+pub struct Runtime {
+    pub mappings: Mappings,
+    pub(crate) display: crate::display::Display,
+    states: BTreeMap<u32, State>,
+    last_ns: Option<u128>,
+    pub limits: Limits,
+    pub last_summary: Summary,
+}
+impl Runtime {
+    pub fn create(&mut self, ctx: u32) -> Result<(), Fault> {
+        self.mappings.create(ctx)?;
+        self.states.insert(ctx, State::default());
+        Ok(())
+    }
+    pub fn destroy(&mut self, ctx: u32) -> Result<(), Fault> {
+        self.mappings.destroy(ctx)?;
+        self.states.remove(&ctx);
+        self.display.destroy(ctx);
+        Ok(())
+    }
+    pub fn state(&self, ctx: u32) -> Option<&State> {
+        self.states.get(&ctx)
+    }
+
+    /// Synchronous borrowing serializes submits, mapping mutations and revocation.
+    /// No successful completion is emitted on any decode/execution/memory fault.
+    pub fn submit(
+        &mut self,
+        submit: &Submit,
+        backing: &mut impl Backing,
+        clock: &mut impl Clock,
+        sink: &mut impl Sink,
+    ) -> Result<Summary, Fault> {
+        self.display.failed_or_started(submit.ctx);
+        let mut sum = Summary::default();
+        let result = (|| {
+            let state = self
+                .states
+                .get_mut(&submit.ctx)
+                .ok_or(Fault::NoContext(submit.ctx))?;
+            if submit.queue != 0
+                || submit.flags != 0
+                || submit.ibs.is_empty()
+                || submit.ibs.len() > 128
+            {
+                return Err(Fault::BadMessage("SUBMIT queue/flags/count".into()));
+            }
+            for ib in &submit.ibs {
+                validate_ib(*ib)?;
+            }
+            let mut run = Run {
+                maps: &self.mappings,
+                state,
+                backing,
+                clock,
+                sink,
+                submit,
+                sum: &mut sum,
+                limits: self.limits,
+                budget: 0,
+                last_ns: &mut self.last_ns,
+            };
+            for (index, &ib) in submit.ibs.iter().enumerate() {
+                run.ib(index, ib)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.last_summary = sum;
+                fence(Ordering::Release);
+                sink.event(Event::SubmitComplete {
+                    ctx: submit.ctx,
+                    submit_id: submit.submit_id,
+                });
+                self.display.completed(submit.ctx, submit.submit_id);
+                Ok(sum)
+            }
+            Err(fault) => {
+                sum.faults += 1;
+                self.last_summary = sum;
+                sink.event(Event::Error {
+                    ctx: submit.ctx,
+                    submit_id: submit.submit_id,
+                    fault: fault.clone(),
+                });
+                Err(fault)
+            }
+        }
+    }
+}
+
+fn validate_ib(ib: Ib) -> Result<(), Fault> {
+    if ib.kind > 1 || ib.dwords == 0 || ib.dwords > 0xf_ffff || ib.va & 3 != 0 {
+        return Err(Fault::BadMessage("IB kind/size/alignment".into()));
+    }
+    Ok(())
+}
+struct Frame {
+    bytes: Vec<u8>,
+    ib: Ib,
+    depth: u8,
+    resume: usize,
+}
+struct Run<'a, B, C, S> {
+    maps: &'a Mappings,
+    state: &'a mut State,
+    backing: &'a mut B,
+    clock: &'a mut C,
+    sink: &'a mut S,
+    submit: &'a Submit,
+    sum: &'a mut Summary,
+    limits: Limits,
+    budget: u64,
+    last_ns: &'a mut Option<u128>,
+}
+impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
+    fn load(&mut self, ib: Ib, depth: u8) -> Result<Frame, Fault> {
+        validate_ib(ib).map_err(|_| Fault::packet(ib.va, "invalid indirect buffer"))?;
+        self.budget = self
+            .budget
+            .checked_add(ib.dwords as u64)
+            .filter(|&n| n <= self.limits.max_dwords)
+            .ok_or_else(|| Fault::packet(ib.va, "IB dword budget exhausted (possible loop)"))?;
+        let mut bytes = vec![0; ib.dwords as usize * 4];
+        self.maps
+            .read(self.backing, self.submit.ctx, ib.va, &mut bytes)?;
+        Ok(Frame {
+            bytes,
+            ib,
+            depth,
+            resume: 0,
+        })
+    }
+    fn ib(&mut self, index: usize, root: Ib) -> Result<(), Fault> {
+        let mut stack = vec![self.load(root, 0)?];
+        while let Some(top) = stack.last_mut() {
+            let mut walker = Walker::at(&top.bytes, top.ib.va, top.resume);
+            let mut jump = None;
+            for item in walker.by_ref() {
+                self.sum.packets += 1;
+                let mut log = Log {
+                    ctx: self.submit.ctx,
+                    submit_id: self.submit.submit_id,
+                    ib_index: index,
+                    kind: top.ib.kind,
+                    depth: top.depth,
+                    packet_va: item.va(),
+                    opcode: None,
+                    action: "state",
+                    selectors: None,
+                };
+                let result = self.packet(&item, top.ib.kind, &mut log);
+                if result.is_err() {
+                    log.action = "fault";
+                }
+                self.sink.log(log);
+                result?;
+                if let Some(j) = item.jump() {
+                    jump = Some(*j);
+                    break;
+                }
+            }
+            top.resume = walker.offset() / 4;
+            let Some(j) = jump else {
+                stack.pop();
+                continue;
+            };
+            let at = top.ib.va + (top.resume * 4) as u64 - 16;
+            if j.swap() != 0
+                || j.pre_ena()
+                || j.control & !0x009f_ffff != 0
+                || j.base_hi & !0xff != 0
+            {
+                return Err(Fault::packet(
+                    at,
+                    "unsupported IB swap/preemption/control/address",
+                ));
+            }
+            let depth = if j.chain() {
+                top.depth
+            } else {
+                top.depth
+                    .checked_add(1)
+                    .filter(|&d| d <= self.limits.max_depth)
+                    .ok_or_else(|| Fault::packet(at, "IB call depth exhausted"))?
+            };
+            let target = Ib {
+                va: j.target(),
+                dwords: j.size_dw(),
+                kind: if j.engine == Engine::Constant { 1 } else { 0 },
+            };
+            if j.chain() {
+                stack.pop();
+            }
+            stack.push(self.load(target, depth)?);
+        }
+        Ok(())
+    }
+    fn barrier(&mut self) -> Result<(), Fault> {
+        self.backing
+            .publish()
+            .map_err(|s| Fault::address(0, 0, s))?;
+        fence(Ordering::SeqCst);
+        self.sum.barriers += 1;
+        Ok(())
+    }
+    fn label(
+        &mut self,
+        at: u64,
+        va: u64,
+        value: u64,
+        width: u32,
+        int_sel: u32,
+    ) -> Result<(), Fault> {
+        if va & (width as u64 - 1) != 0 {
+            return Err(Fault::packet(at, "unaligned label"));
+        }
+        self.maps.write(
+            self.backing,
+            self.submit.ctx,
+            va,
+            &value.to_le_bytes()[..width as usize],
+        )?;
+        self.backing
+            .publish()
+            .map_err(|s| Fault::address(va, width as u64, s))?;
+        fence(Ordering::Release);
+        self.sum.labels += 1;
+        self.sink.event(Event::Label {
+            ctx: self.submit.ctx,
+            va,
+            value,
+            width,
+            int_sel,
+        });
+        Ok(())
+    }
+    fn packet(&mut self, item: &Item<'_>, kind: u32, log: &mut Log) -> Result<(), Fault> {
+        let at = item.va();
+        let (header, op) = match *item {
+            Item::Type0 { .. } => {
+                let applied = self
+                    .state
+                    .regs
+                    .apply(item)
+                    .map_err(|e| Fault::packet(at, e.to_string()))?;
+                if let Applied::Wrote(n) = applied {
+                    self.sum.state += n as u64;
+                }
+                return Ok(());
+            }
+            Item::Type2 { .. } | Item::NopPad { .. } => {
+                self.sum.nops += 1;
+                log.action = "nop";
+                return Ok(());
+            }
+            Item::Type3 { header, op, .. } => (header, op),
+            _ => return Err(Fault::packet(at, format!("malformed PM4: {item:?}"))),
+        };
+        let code = header.opcode();
+        log.opcode = Some(code);
+        if header.predicate() || header.reserved_bits() != 0 || header.reset_filter_cam() {
+            return Err(Fault::packet(at, "predicated/reserved packet header"));
+        }
+        let expected = match code {
+            opcode::EVENT_WRITE_EOP => Some(5),
+            opcode::RELEASE_MEM | opcode::WAIT_REG_MEM | opcode::ACQUIRE_MEM => Some(6),
+            opcode::INDIRECT_BUFFER | opcode::INDIRECT_BUFFER_CONST | opcode::SET_BASE => Some(3),
+            opcode::DRAW_INDEX_2 => Some(5),
+            opcode::DRAW_INDEX_OFFSET_2
+            | opcode::DRAW_INDIRECT
+            | opcode::DRAW_INDEX_INDIRECT
+            | opcode::DISPATCH_DIRECT
+            | opcode::SURFACE_SYNC => Some(4),
+            opcode::CONTEXT_CONTROL | opcode::INDEX_BASE | opcode::DRAW_INDEX_AUTO => Some(2),
+            opcode::DISPATCH_INDIRECT => {
+                Some(if header.shader_type() == opgpu_pm4::ShaderType::Compute {
+                    3
+                } else {
+                    2
+                })
+            }
+            opcode::INDEX_TYPE
+            | opcode::INDEX_BUFFER_SIZE
+            | opcode::NUM_INSTANCES
+            | opcode::CLEAR_STATE
+            | opcode::PFP_SYNC_ME => Some(1),
+            _ => None,
+        };
+        if expected.is_some_and(|n| n != header.body_len()) {
+            return Err(Fault::packet(at, "incorrect PM4 body length"));
+        }
+        match op {
+            Op::Nop { .. } => {
+                self.sum.nops += 1;
+                log.action = "nop";
+            }
+            Op::SetReg(s) => {
+                // GFX7's indexed SET_UCONFIG_REG VGT_PRIMITIVE_TYPE form is
+                // present in r86. Other indexed register banks are not modeled.
+                if s.reserved != 0
+                    || (s.index != 0
+                        && !(s.window == opgpu_pm4::Window::Uconfig
+                            && s.offset == 0x242
+                            && s.index == 1))
+                {
+                    return Err(Fault::packet(at, "unsupported indexed register write"));
+                }
+                let applied = self
+                    .state
+                    .regs
+                    .apply(item)
+                    .map_err(|e| Fault::packet(at, e.to_string()))?;
+                if let Applied::Wrote(n) = applied {
+                    self.sum.state += n as u64;
+                }
+            }
+            Op::ClearState => {
+                self.state.regs.clear_state();
+                self.sum.state += 1;
+            }
+            Op::ContextControl { load, shadow } => {
+                self.state.context_control = Some((load, shadow));
+                self.sum.state += 1;
+            }
+            Op::IndexType { value } => {
+                self.state.index_type = Some(value);
+                self.sum.state += 1;
+            }
+            Op::IndexBase { addr } => {
+                self.state.index_base = Some(addr);
+                self.sum.state += 1;
+            }
+            Op::IndexBufferSize { count } => {
+                self.state.index_buffer_size = Some(count);
+                self.sum.state += 1;
+            }
+            Op::NumInstances { count } => {
+                self.state.instances = Some(count);
+                self.sum.state += 1;
+            }
+            Op::SetBase { index, addr } => {
+                self.state.bases.insert(index, addr);
+                self.sum.state += 1;
+            }
+            Op::Jump(_) => {
+                log.action = "ib";
+            }
+            Op::EndOfPipe(e) => {
+                log.selectors = Some((e.data_sel(), e.int_sel()));
+                log.action = "eop";
+                if kind == 1
+                    || e.sel & !0xe303_0000 != 0
+                    || e.dst_sel() > 1
+                    || !matches!(e.int_sel(), 0 | 2)
+                    || !matches!(e.data_sel(), 0 | 1 | 2 | 4)
+                    || (e.data_sel() == 0 && e.int_sel() != 0)
+                {
+                    return Err(Fault::packet(
+                        at,
+                        format!(
+                            "unsupported EOP dst_sel={} data_sel={} int_sel={} kind={kind}",
+                            e.dst_sel(),
+                            e.data_sel(),
+                            e.int_sel()
+                        ),
+                    ));
+                }
+                if e.data_sel() == 0 {
+                    self.barrier()?;
+                    return Ok(());
+                }
+                let (value, width) = match e.data_sel() {
+                    1 => (e.data as u32 as u64, 4),
+                    2 => (e.data, 8),
+                    4 => {
+                        let ns = self.clock.elapsed_ns();
+                        if self.last_ns.is_some_and(|last| ns < last) {
+                            return Err(Fault::packet(at, "clock moved backwards"));
+                        }
+                        *self.last_ns = Some(ns);
+                        (
+                            clock::ticks(ns).map_err(|e| Fault::packet(at, e.to_string()))?,
+                            8,
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                self.label(at, e.addr, value, width, e.int_sel() as u32)?;
+            }
+            Op::WriteData(w) => {
+                log.action = if w.wr_confirm() {
+                    "write_data_confirmed"
+                } else {
+                    "write_data"
+                };
+                if !matches!(w.dst_sel(), 1 | 2 | 5)
+                    || w.data.is_empty()
+                    || w.engine_sel() > 2
+                    || (w.engine_sel() == 2 && kind != 1)
+                    || w.control & !0xc611_0f00 != 0
+                {
+                    return Err(Fault::packet(
+                        at,
+                        "unsupported WRITE_DATA destination/engine/control",
+                    ));
+                }
+                // WR_ONE_ADDR is independent of WR_CONFIRM; CPU stores are always
+                // confirmed before publication, including the async-memory form.
+                for (i, word) in w.data.iter().enumerate() {
+                    let va = w
+                        .addr()
+                        .checked_add(if w.wr_one_addr() { 0 } else { i as u64 * 4 })
+                        .ok_or_else(|| Fault::packet(at, "WRITE_DATA address overflow"))?;
+                    self.label(at, va, word as u64, 4, 0)?;
+                }
+            }
+            Op::AcquireMem(_) | Op::SurfaceSync { .. } | Op::PfpSyncMe => {
+                log.action = "cpu_shared_memory_barrier";
+                self.barrier()?;
+            }
+            Op::WaitRegMem(w) => {
+                log.action = "wait_reg_mem";
+                if w.mem_space() != 1
+                    || w.operation() != 0
+                    || w.control & !0x137 != 0
+                    || w.function() == opgpu_pm4::packet::Compare::Reserved
+                {
+                    return Err(Fault::packet(at, "unsupported WAIT_REG_MEM control"));
+                }
+                let mut ready = false;
+                for _ in 0..self.limits.wait_polls {
+                    let mut bytes = [0; 4];
+                    self.maps
+                        .read(self.backing, self.submit.ctx, w.addr(), &mut bytes)?;
+                    fence(Ordering::Acquire);
+                    if w.function()
+                        .holds(u32::from_le_bytes(bytes), w.mask, w.reference)
+                        == Some(true)
+                    {
+                        ready = true;
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                if !ready {
+                    return Err(Fault::packet(
+                        at,
+                        "WAIT_REG_MEM poll budget exhausted; skipped shader output is unavailable",
+                    ));
+                }
+            }
+            Op::DrawIndex2 { .. }
+            | Op::DrawIndexOffset2 { .. }
+            | Op::DrawIndexAuto { .. }
+            | Op::DrawIndirect { .. }
+            | Op::DispatchDirect { .. }
+            | Op::DispatchIndirect { .. } => {
+                if kind == 1 {
+                    return Err(Fault::packet(at, "draw/dispatch on constant engine"));
+                }
+                log.action = "skipped_no_draw";
+                if matches!(op, Op::DispatchDirect { .. } | Op::DispatchIndirect { .. }) {
+                    self.sum.skipped_dispatches += 1;
+                } else {
+                    self.sum.skipped_draws += 1;
+                }
+            }
+            _ => {
+                return Err(Fault::packet(
+                    at,
+                    format!(
+                        "unsupported {}: {op:?}",
+                        opcode::name(code).unwrap_or("unknown opcode")
+                    ),
+                ))
+            }
+        }
+        Ok(())
+    }
+}

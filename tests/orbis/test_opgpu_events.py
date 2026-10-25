@@ -1,0 +1,126 @@
+"""Execute production transport RX and GC event callback with host primitives.
+
+This supplements the real-vhost guest probe with deterministic duplicate,
+late-frame, reset-epoch, context-owner and completion/error ordering cases.
+"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def function(path, name, next_marker):
+    source = path.read_text()
+    start = source.index('static void\n' + name)
+    return source[start:source.index(next_marker, start)]
+
+
+def program():
+    header = (REPO / 'kernel/sys/dev/virtio/opgpu/opgpu.h').read_text()
+    wire = header[header.index('struct opgpu_header {'):header.index('/* Optional-device')]
+    transfer = header[header.index('struct opgpu_transfer {'):header.index('typedef void')]
+    rx = function(REPO / 'kernel/sys/dev/virtio/opgpu/opgpu.c', 'opgpu_receive(',
+                  '/* Take every reply')
+    callback = function(REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c', 'gc_event(', 'static int\ngc_send(')
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <errno.h>
+#include <stdio.h>
+#include <sys/time.h>
+#define __packed __attribute__((packed))
+#define OPGPU_FRAME_MAX 4096
+#define OPGPU_MAGIC 0x5047504f
+#define atomic_thread_fence_acq() ((void)0)
+struct sce_proc {int image;};
+struct proc {void *p_sysent;struct sce_proc *p_emuldata;};
+struct gc_target {struct proc *process;struct sce_proc *state;};
+static int sysvec;
+static void *sce_exec_sysvec=&sysvec;
+static struct proc *posted;
+static uint64_t posted_data;
+static int posts, flips;
+static void flip_callback(void *arg,const void *frame,size_t size) {
+ (void)arg;(void)frame;assert(size==36);flips++;
+}
+static void microuptime(struct timeval *tv){tv->tv_sec=123;tv->tv_usec=456;}
+static int sce_event_post(struct proc *p,int filter,uint64_t ident,int64_t data){
+ assert(filter==-14&&ident==0x41);posted=p;posted_data=data;posts++;return 1;
+}
+''' + wire + transfer + r'''
+struct opgpu_softc {
+ struct opgpu_transfer *active;uint64_t epoch,stale;
+ bool completed,event_seen;uint32_t event_seq,active_seq;
+};
+''' + callback + rx + r'''
+static void frame(unsigned char *b,uint16_t type,uint32_t seq,uint32_t ctx,uint64_t id){
+ memset(b,0,44);struct opgpu_header h={OPGPU_MAGIC,1,type,type==0x50?28u:type==0x51?12u:16u,seq};
+ memcpy(b,&h,16);memcpy(b+16,&ctx,4);memcpy(b+20,&id,8);
+ uint32_t width=8,sel=2;memcpy(b+36,&width,4);memcpy(b+40,&sel,4);
+}
+int main(void){
+ struct sce_proc a={1},replacement={2};struct proc owner={sce_exec_sysvec,&a};
+ struct gc_target target={&owner,&a};
+ struct opgpu_transfer x={.ctx=17,.submit_id=91,.epoch=5,.receive=gc_event,.arg=&target};
+ struct opgpu_softc sc={.active=&x,.epoch=5,.active_seq=50};unsigned char b[44];
+ frame(b,0x50,1,17,0);opgpu_receive(&sc,b,43);assert(posts==0);
+ opgpu_receive(&sc,b,44);assert(posts==1&&posted==&owner);
+ assert(posted_data==((123000456ULL<<16)|0x41));
+ opgpu_receive(&sc,b,44);assert(posts==1&&sc.stale==1); /* duplicate */
+ frame(b,0x50,2,99,0);opgpu_receive(&sc,b,44);assert(posts==1); /* other context */
+ frame(b,0x50,3,17,0);uint32_t silent=0;memcpy(b+40,&silent,4);
+ opgpu_receive(&sc,b,44);assert(posts==1); /* no interrupt requested */
+ frame(b,0x50,4,17,0);owner.p_emuldata=&replacement;
+ opgpu_receive(&sc,b,44);assert(posts==1); /* exec changed image */
+ owner.p_emuldata=&a;sc.epoch=6;frame(b,0x50,5,17,0);
+ opgpu_receive(&sc,b,44);assert(posts==1); /* old connection */
+ sc.epoch=5;sc.active=NULL;frame(b,0x50,6,17,0);
+ opgpu_receive(&sc,b,44);assert(posts==1); /* retired/exit */
+ sc.active=&x;frame(b,0x51,7,17,90);opgpu_receive(&sc,b,28);assert(!sc.completed);
+ frame(b,0x51,8,17,91);opgpu_receive(&sc,b,28);assert(sc.completed&&posts==1);
+ sc.completed=false;frame(b,0x5f,49,17,91);uint32_t code=4;memcpy(b+28,&code,4);
+ opgpu_receive(&sc,b,32);assert(!sc.completed); /* old request error */
+ frame(b,0x5f,50,17,91);memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
+ assert(sc.completed&&x.error==EFAULT&&posts==1);
+ sc.completed=false;sc.event_seen=true;sc.event_seq=UINT32_MAX;
+ frame(b,0x50,0,17,0);opgpu_receive(&sc,b,44);assert(posts==2);
+ frame(b,0x50,UINT32_MAX,17,0);opgpu_receive(&sc,b,44);assert(posts==2);
+ /* FLIP_DONE is exactly 36 bytes; match tuple and complete once. */
+ x.submit_id=0;x.wait_flip=true;x.videoout=1;x.buffer_index=UINT32_MAX;x.flip_arg=UINT64_MAX;
+ x.receive=flip_callback;sc.completed=false;sc.event_seen=false;
+ frame(b,0x52,10,17,0);struct opgpu_header *h=(void *)b;h->length=20;
+ uint32_t port=2,index=UINT32_MAX;uint64_t argument=UINT64_MAX;
+ memcpy(b+20,&port,4);memcpy(b+24,&index,4);memcpy(b+28,&argument,8);
+ opgpu_receive(&sc,b,35);assert(!sc.completed&&flips==0);
+ opgpu_receive(&sc,b,36);assert(!sc.completed&&flips==0); /* other port */
+ h->seq=11;port=1;memcpy(b+20,&port,4);argument=0;memcpy(b+28,&argument,8);
+ opgpu_receive(&sc,b,36);assert(!sc.completed&&flips==0); /* wrong argument */
+ h->seq=12;argument=UINT64_MAX;memcpy(b+28,&argument,8);
+ opgpu_receive(&sc,b,36);assert(sc.completed&&flips==1);
+ opgpu_receive(&sc,b,36);assert(flips==1);h->seq=13;opgpu_receive(&sc,b,36);assert(flips==1);
+ puts("opgpu RX duplicate late epoch context callback PASS");return 0;
+}
+'''
+
+
+class OpgpuEvents(unittest.TestCase):
+    def test_production_rx_and_owner_callback_with_sanitizers(self):
+        with tempfile.TemporaryDirectory(prefix='opgpu-rx-') as directory:
+            source, exe = Path(directory) / 'test.c', Path(directory) / 'test'
+            source.write_text(program())
+            subprocess.run([os.environ.get('CC') or shutil.which('clang'), '-std=c11', '-Wall', '-Wextra',
+                            '-Werror', '-fsanitize=address,undefined', str(source), '-o', str(exe)], check=True)
+            result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('callback PASS', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

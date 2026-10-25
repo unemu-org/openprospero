@@ -24,6 +24,7 @@ import glob
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -52,6 +53,7 @@ class Boot:
         os.makedirs(out, exist_ok=True)
         self.sock = os.path.join(out, "v.sock")
         self.backend_args = list(backend_args)
+        self.pair = socket.socketpair() if a.socketpair else None
         self.nbe = 0
         self.be = self.start_backend()
         data = open(a.ko, "rb").read()
@@ -62,15 +64,21 @@ class Boot:
             f.truncate((len(data) + 511) // 512 * 512)
         os.environ.update(QEMU=qemu, MEM=a.mem)
         extra = [
-            "-object", f"memory-backend-shm,id=mem0,size={a.mem},share=on",
+            "-object", (f"memory-backend-file,id=mem0,size={a.mem},mem-path={out}/ram,share=on" if self.pair
+                        else f"memory-backend-shm,id=mem0,size={a.mem},share=on"),
             "-machine", "memory-backend=mem0",
-            "-chardev", f"socket,id=vhu0,path={self.sock}{chardev_extra}",
+            "-chardev", (f"socket,id=vhu0,fd={self.pair[1].fileno()}" if self.pair
+                          else f"socket,id=vhu0,path={self.sock}{chardev_extra}"),
             "-device", f"vhost-user-test-device-pci,chardev=vhu0,virtio-id={OPGPU_ID},num_vqs=1,config_size=8",
             "-drive", f"file={disk},format=raw,if=none,id=ko,readonly=on",
             "-device", "virtio-blk-pci,drive=ko",
         ]
         self.c = Console([os.path.join(REPO, "tools", "qemu", "run.sh")] + extra,
-                         open(os.path.join(out, "console.log"), "wb"))
+                         open(os.path.join(out, "console.log"), "wb"),
+                         pass_fds=(self.pair[1].fileno(),) if self.pair else ())
+        if self.pair:
+            self.pair[0].close()
+            self.pair[1].close()
         self.n = 0
 
     def start_backend(self):
@@ -78,8 +86,12 @@ class Boot:
         if os.path.exists(self.sock):
             os.unlink(self.sock)
         log = open(os.path.join(self.out, f"backend-{self.nbe}.log"), "w")
-        p = subprocess.Popen([self.a.backend, "--socket", self.sock, "--opgpu"] + self.backend_args,
-                             stdout=log, stderr=subprocess.STDOUT)
+        endpoint = ["--fd", str(self.pair[0].fileno())] if self.pair else ["--socket", self.sock]
+        p = subprocess.Popen([self.a.backend, *endpoint, "--opgpu"] + self.backend_args,
+                             stdout=log, stderr=subprocess.STDOUT,
+                             pass_fds=(self.pair[0].fileno(),) if self.pair else ())
+        if self.pair:
+            return p
         for _ in range(50):
             if os.path.exists(self.sock):
                 break
@@ -281,7 +293,10 @@ def main():
     ap.add_argument("--recover", action="store_true",
                     help="harden: also restart the back end and reset (QEMU must survive it)")
     ap.add_argument("--out", default=os.path.join(OBJ, "rb"))
+    ap.add_argument("--socketpair", action="store_true", help="inherited connected sockets; shm/fds/harden only")
     a = ap.parse_args()
+    if a.socketpair and (a.recover or any(s not in ('shm','fds','harden') for s in a.scenarios.split(','))):
+        ap.error("--socketpair supports shm,fds,harden without reconnect")
     a.ko = a.ko or find_ko()
     os.makedirs(a.out, exist_ok=True)
     failed = []

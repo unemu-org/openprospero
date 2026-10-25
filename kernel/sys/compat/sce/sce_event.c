@@ -37,6 +37,7 @@
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
+#include <sys/refcount.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/syscallsubr.h>
@@ -65,6 +66,7 @@ struct sce_event_hint {
 	uint64_t	ident;
 	int64_t		data;
 	int		raised;
+	bool		display_count;
 };
 
 static bool sce_event_registered;
@@ -105,6 +107,8 @@ filt_sceattach(struct knote *kn)
 	    (kn->kn_kevent.ext[0] >> 16) != SCE_EXT_MAGIC)
 		return (EINVAL);
 	sp = sce_proc_get(curproc);
+	/* An inherited kqueue can outlive this image across exec. */
+	refcount_acquire(&sp->refs);
 	kn->kn_hook = sp;
 	kn->kn_hookid = 0;
 	kn->kn_flags |= EV_CLEAR;
@@ -118,6 +122,7 @@ filt_scedetach(struct knote *kn)
 	struct sce_proc *sp = kn->kn_hook;
 
 	knlist_remove(&sp->events, kn, 0);
+	sce_proc_release(sp);
 }
 
 static int
@@ -127,7 +132,12 @@ filt_sceevent(struct knote *kn, long hint)
 
 	if (h != NULL && (short)kn->kn_kevent.ext[0] == h->filter &&
 	    kn->kn_kevent.ext[1] == h->ident) {
-		kn->kn_data = h->data;
+		if (h->display_count && kn->kn_hookid != 0) {
+			uint64_t count = ((uint64_t)kn->kn_data >> 12) & 15;
+			kn->kn_data = ((uint64_t)h->data & ~0xf000ULL) |
+			    (MIN(count + 1, 15) << 12);
+		} else
+			kn->kn_data = h->data;
 		kn->kn_hookid = 1;
 		h->raised++;
 	}
@@ -166,7 +176,7 @@ static const struct filterops sce_filtops = {
 int
 sce_event_post(struct proc *p, int filter, uint64_t ident, int64_t data)
 {
-	struct sce_event_hint h = { filter, ident, data, 0 };
+	struct sce_event_hint h = { filter, ident, data, 0, false };
 	struct sce_proc *sp;
 
 	if (!sce_kernel_raised(filter))
@@ -179,6 +189,15 @@ sce_event_post(struct proc *p, int filter, uint64_t ident, int64_t data)
 	sp = p->p_emuldata;
 	if (sp == NULL)
 		return (0);
+	KNOTE_UNLOCKED(&sp->events, (long)&h);
+	return (h.raised);
+}
+
+int
+sce_event_post_table(struct sce_proc *sp, int filter, uint64_t ident, int64_t data)
+{
+	struct sce_event_hint h = { filter, ident, data, 0, filter == SCE_EVFILT_DISPLAY };
+	if (sp == NULL || !sce_kernel_raised(filter)) return (0);
 	KNOTE_UNLOCKED(&sp->events, (long)&h);
 	return (h.raised);
 }

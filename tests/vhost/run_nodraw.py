@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Focused real-vhost no-draw test, without changing the gate or S24.
+
+Build current modules with existing pinned headers, create a scratch qcow2
+overlay, install own probes/modules via a read-only payload disk, then boot
+custom QEMU through tools/qemu/run.sh (QEMU_VHOST=1). The test starts opgpu.
+No source tree, shared image, shared obj or pin is written.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import re
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+from build_nodraw import build as build_modules
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'tests/orbis'))
+import build
+from run import Console
+
+
+def verify_display_order(path):
+    """Check the actual vhost event stream, independently of guest kevent checks."""
+    streams, checked = {}, 0
+    for line in Path(path).read_text().splitlines():
+        match = re.search(r'event_seq=\d+ (Label|SubmitComplete|FlipDone) \{ ctx: (\d+),', line)
+        if not match:
+            continue
+        kind, ctx = match.groups()
+        history = streams.setdefault(ctx, [])
+        if kind == 'FlipDone' and 'flip_arg: 123 }' in line:
+            if (len(history) < 3 or 'value: 1, width: 4, int_sel: 0' not in history[-3]
+                    or 'width: 8, int_sel: 2' not in history[-2]
+                    or 'SubmitComplete' not in history[-1]):
+                raise RuntimeError(f'vhost display completion order violated: {history[-3:]} {line}')
+            checked += 1
+        history.append(line)
+    if checked != 2:
+        raise RuntimeError(f'expected two independent LABEL/COMPLETE/FLIP_DONE sequences, got {checked}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--image', type=Path, default=Path.home() / 'src/orbkit-dev/obj/image/openprospero.raw')
+    parser.add_argument('--qemu', type=Path, default=Path.home() / 'src/orbkit-dev/qemu-vhost/bin/qemu-system-x86_64')
+    parser.add_argument('--backend', type=Path, default=REPO / 'graphics/runtime/target/debug/opgpu')
+    parser.add_argument('--skip-build', action='store_true')
+    parser.add_argument('--poll', action='store_true')
+    parser.add_argument('--socketpair', action='store_true', help='pass inherited connected sockets instead of binding a listener')
+    parser.add_argument('--execute-only', action='store_true', help='reuse this test directory\'s already installed scratch overlay')
+    a = parser.parse_args()
+    a.out = a.out.resolve()
+    a.out.mkdir(parents=True, exist_ok=True)
+    if not a.skip_build:
+        build_modules(a.out / 'modules')
+        env = dict(os.environ, RUSTC_WRAPPER='')
+        subprocess.run(['cargo', 'build', '--offline', '--manifest-path',
+                        str(REPO / 'graphics/runtime/Cargo.toml')], env=env, check=True)
+    guest = a.out / 'guest'
+    guest.mkdir(exist_ok=True)
+    llvm = Path(build.llvm_bin())
+    for name, sources in [('gc_exec', ['sce_crt.S', 'fork_child.S', 'gc_exec.c']),
+                          ('dce_exec', ['sce_crt.S', 'fork_child.S', 'dce_exec.c']),
+                          ('gc_boot', ['sce_crt.S', 'fork_child.S', 'gc_boot.c']),
+                          ('events', ['sce_crt.S', 'events.c'])]:
+        build.build_image(str(llvm / 'clang'), str(llvm / 'ld.lld'), name,
+                          [str(Path(build.IMAGES) / n) for n in sources], str(guest))
+    build.build_native(str(llvm / 'clang'), str(llvm / 'ld.lld'), 'gc_boot_native',
+                       [str(Path(build.IMAGES) / n) for n in ['native_crt.S', 'gc_boot_native.c']], str(guest))
+    stage = a.out / 'payload'
+    (stage / 'boot/kernel').mkdir(parents=True, exist_ok=True)
+    (stage / 'root/orbis').mkdir(parents=True, exist_ok=True)
+    for name in ('orbis', 'opgpu'):
+        shutil.copyfile(a.out / f'modules/{name}/{name}.ko', stage / f'boot/kernel/{name}.ko')
+    for name in ('gc_exec', 'gc_boot', 'gc_boot_native', 'events', 'dce_exec'):
+        shutil.copyfile(guest / name, stage / 'root/orbis' / name)
+    obj = Path.home() / 'src/orbkit-dev/obj' / Path.home().relative_to('/') / 'src/orbkit-dev/freebsd-src/amd64.amd64'
+    makefs = obj / 'tmp/legacy/bin/makefs'
+    subprocess.run([str(makefs), '-Z', '-t', 'ffs', '-B', 'little', '-s', '128m', '-o', 'version=2',
+                    str(a.out / 'payload.ufs'), str(stage)], check=True)
+    overlay = a.out / 'test.qcow2'
+    if not overlay.exists():
+        subprocess.run(['qemu-img', 'create', '-f', 'qcow2', '-F',
+                        'qcow2' if a.image.suffix == '.qcow2' else 'raw', '-b', str(a.image.resolve()), str(overlay)], check=True)
+    # run.sh's default user network needs host sockets, unnecessary for this
+    # offline probe. Keep run.sh and the selected *custom* QEMU, remove network
+    # arguments in a scratch wrapper; never modify the repository launcher.
+    wrapper = a.out / 'qemu-offline.py'
+    wrapper.write_text('#!/usr/bin/env python3\nimport os,sys\na=[];i=1\n'
+        'while i<len(sys.argv):\n'
+        ' if sys.argv[i]=="-netdev" or (sys.argv[i]=="-device" and sys.argv[i+1].startswith("virtio-net")):i+=2\n'
+        ' else:a.append(sys.argv[i]);i+=1\n'
+        f'os.execv({str(a.qemu)!r},[{str(a.qemu)!r},*a,"-nic","none"])\n')
+    wrapper.chmod(0o755)
+    env = dict(os.environ, IMAGE=str(overlay), QEMU=str(wrapper), QEMU_VHOST='1', PERSIST='1', MEM='2G')
+    rows = []
+
+    def boot(tag, extras, pass_fds=()):
+        log = (a.out / f'{tag}.log').open('wb')
+        console = Console([str(REPO / 'tools/qemu/run.sh'), *extras], log, env=env, pass_fds=pass_fds)
+        console.expect(r'login: ', 900)
+        console.send('root\r')
+        console.expect(r'root@[^ ]+:~ # ', 120)
+        return console, log
+
+    def shell(c, command, timeout=180):
+        marker = f'NODRAW-{len(rows)}'
+        start = len(c.buf)
+        c.send(command + f'; echo {marker}-$?\r')
+        c.expect(rf'\n{marker}-(\d+)\r?\n', timeout)
+        text = c.buf[start:].decode('utf-8', 'replace').replace('\r', '')
+        rows.append(dict(command=command, output=text))
+        if f'\n{marker}-0\n' not in text:
+            raise RuntimeError(text)
+        return text
+
+    if not a.execute_only:
+        c, log = boot('install', ['-drive', f'file={a.out}/payload.ufs,format=raw,if=virtio,readonly=on'])
+        try:
+            shell(c, 'mount -r /dev/vtbd1 /mnt && cp -f /mnt/boot/kernel/*.ko /boot/kernel/ && '
+                  'mkdir -p /root/orbis && cp -f /mnt/root/orbis/* /root/orbis/ && chmod 755 /root/orbis/gc* /root/orbis/events /root/orbis/dce_exec && umount /mnt')
+            c.send('sync; poweroff\r')
+            c.expect(r'Powering system off', 180)
+            c.p.wait(timeout=120)
+        finally:
+            c.quit()
+            log.close()
+    sock = a.out / 'v.sock'
+    if sock.exists():
+        sock.unlink()
+    blog = (a.out / 'backend.log').open('w')
+    pair = socket.socketpair() if a.socketpair else None
+    endpoint = ['--fd', str(pair[0].fileno())] if pair else ['--socket', str(sock)]
+    command = [str(a.backend), 'vhost', '--no-draw', *endpoint] + (['--poll'] if a.poll else [])
+    backend = subprocess.Popen(command, stdout=blog, stderr=subprocess.STDOUT,
+                               pass_fds=(pair[0].fileno(),) if pair else ())
+    try:
+        for _ in range(0 if pair else 100):
+            if sock.exists():
+                break
+            if backend.poll() is not None:
+                raise RuntimeError('opgpu backend exited before listening')
+            time.sleep(0.05)
+        # A regular MAP_SHARED file exposes the identical guest-RAM aperture;
+        # unlike POSIX shm_open it also works in restricted host environments.
+        ram_file = a.out / 'guest-ram'
+        extras = ['-object', f'memory-backend-file,id=mem0,size=2G,mem-path={ram_file},share=on', '-machine', 'memory-backend=mem0',
+                  '-chardev', f'socket,id=vhu0,fd={pair[1].fileno()}' if pair else f'socket,id=vhu0,path={sock}', '-device',
+                  'vhost-user-test-device-pci,chardev=vhu0,virtio-id=6,num_vqs=1,config_size=8']
+        c, log = boot('execute', extras, pass_fds=(pair[1].fileno(),) if pair else ())
+        try:
+            shell(c, 'jexec sony /root/orbis/gc_boot')
+            shell(c, 'jexec sony /root/orbis/events')
+            shell(c, 'kldload /boot/kernel/opgpu.ko && sysctl dev.opgpu.0.ping=8 && sysctl -n dev.opgpu.0.result')
+            shell(c, 'jexec sony /root/orbis/gc_exec', 240)
+            shell(c, 'jexec sony /root/orbis/gc_exec', 240)  # fresh process/context, old events cannot leak
+            shell(c, 'jexec sony /root/orbis/dce_exec', 240)
+            shell(c, 'jexec sony /root/orbis/dce_exec', 240)
+            shell(c, 'sysctl dev.opgpu.0.ping=8 && sysctl -n dev.opgpu.0.dead dev.opgpu.0.result')
+            c.send('poweroff\r')
+            c.expect(r'Powering system off', 180)
+            c.p.wait(timeout=120)
+        finally:
+            c.quit()
+            log.close()
+    finally:
+        backend.terminate()
+        backend.wait(timeout=10)
+        blog.close()
+        if pair:
+            pair[0].close()
+            pair[1].close()
+        (a.out / 'results.json').write_text(json.dumps(dict(qemu=str(a.qemu), backend=command, rows=rows), indent=2))
+    verify_display_order(a.out / 'backend.log')
+    print('no-draw vhost guest PASS')
+
+
+if __name__ == '__main__':
+    main()

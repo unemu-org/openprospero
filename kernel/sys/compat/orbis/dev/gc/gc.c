@@ -33,6 +33,11 @@ orbis_gc_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 	case ORBIS_GC_EXCEPTION:
 		/* ASSUMED inert admission; input unchanged, no fence/event. */
 		return (0);
+	case ORBIS_GC_SUBMIT_FLIP:
+		if (!orbis_gpu_attached()) return (ENOTTY);
+		if (((const struct orbis_gc_submit_flip *)data)->zero != 0) return (EINVAL);
+		/* S01 accepts token zero: ordinary submit, no display association. */
+		/* FALLTHROUGH */
 	case ORBIS_GC_SUBMIT:
 		break;
 	default:
@@ -66,6 +71,13 @@ orbis_gc_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 			goto out;
 		bytes += (uint64_t)snapshot[i].words * 4;
 	}
+	if (command == ORBIS_GC_SUBMIT_FLIP)
+		error = orbis_gc_forward_flip(td, snapshot, submit->count,
+		    ((const struct orbis_gc_submit_flip *)data)->token);
+	else
+		error = orbis_gc_forward(td, snapshot, submit->count);
+	if (error != 0)
+		goto out;
 	/* Latest sanitized snapshot plus saturating totals; failed batches change
 	 * nothing. No pointers or DCB/CCB content are retained or dereferenced. */
 	memcpy(file->last, snapshot, submit->count * sizeof(snapshot[0]));
