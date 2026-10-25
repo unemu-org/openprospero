@@ -34,7 +34,7 @@ class IPMIGuest(unittest.TestCase):
                 'ipmi step3 excess response retained':2,
                 'ipmi step3 faulting reply retained':2,
                 'ipmi step3 r41 shape gets own reply':1,
-                'ipmi step46 raw unresolved preserves outputs':5,
+                'ipmi step46 raw unresolved preserves outputs':4,
                 'ipmi step3 exactly once callbacks':1,'ipmi step3 disconnect':1,
                 'ipmi step3 destroy client':1,'ipmi step3 destroy session':1,
                 'ipmi step3 destroy server':1,'ipmi step3 original dispatcher':1,
@@ -89,6 +89,34 @@ class IPMIGuest(unittest.TestCase):
         self.assertTrue(r.skip.called)
         guest.check_step46(r,run.rc_of,'jexec sony',{'staged':True})
         self.assertIn('ipmi_step46_public',r.sh.call_args.args[0])
+
+    def test_step57_requires_both_exits_every_result_and_death_status(self):
+        required = ['ipmi step57 mode12 null wait', 'ipmi step57 mode12 clears word',
+                    'ipmi step57 queue timeout', 'ipmi step57 blocking queue wake',
+                    'ipmi step57 short queue retains head', 'ipmi step57 queue fault retains head',
+                    'ipmi step57 128 delete before reply', 'ipmi step57 128 disconnects complete',
+                    'ipmi step57 destroy client', 'ipmi step57 destroy server']
+        for public in (False,True):
+            names=required+['ipmi step57 async framing']*(2 if public else 4)
+            names+=['ipmi step57 async computed result']*(2 if public else 4)
+            names+=['ipmi step57 async fault retained']*(1 if public else 2)
+            out=''.join('ok   '+n+'\n' for n in names)+'client-rc=0\nserver-rc=0\n'
+            self.assertTrue(guest.step57_ok(out,run.rc_of,public=public))
+            for name in set(names):
+                self.assertFalse(guest.step57_ok(out.replace('ok   '+name+'\n','',1),run.rc_of,public=public))
+            self.assertFalse(guest.step57_ok(out+'FAIL broken\n',run.rc_of,public=public))
+            self.assertFalse(guest.step57_ok(out.replace('client-rc=0','client-rc=124'),run.rc_of,public=public))
+        for mode in ('queue-signal','queue-clientdeath','queue-serverdeath',
+                     'flag-clientdeath','flag-serverdeath'):
+            cmd=guest.step57_command(mode)
+            subprocess.run(['sh','-n'],input=cmd,text=True,check=True)
+            self.assertIn('waitblocked "$c"',cmd)
+            self.assertFalse(guest.step57_ok('client-rc=0\nserver-rc=0\n',run.rc_of,mode))
+        r=Mock();r.sh.return_value=''
+        guest.check_step57(r,run.rc_of,'jexec sony')
+        self.assertTrue(r.skip.called)
+        self.assertEqual(r.check.call_count,6)
+        self.assertTrue(all(not call.args[1] for call in r.check.call_args_list))
 
     def test_normal_and_terminate_need_all_records_and_actual_status(self):
         for mode in ('normal','terminate'):

@@ -238,3 +238,9 @@ Services communicate through their transports, which the kernel handles natively
 ## Sources
 
 - Technical plan v3, M4.3–M4.7, M6.
+
+**Amendment 2026-10-25 (op-gf6.16, `docs/research/t2-ipmi-step57.md`):** IPMI step 5 (asynchronous
+invoke `241/242/243/444` with notification and retained results) and the blocking receive of step 6
+(`251`, interruptible, with deadlines) are implemented; event-flag waits accept mode `0x12` and infinite
+waits; a server that deletes a session while a disconnect reply is pending lets the reply complete,
+and dead sessions are reclaimed.

@@ -32,6 +32,16 @@ class Buffer(C.Structure):
 class Invoke(C.Structure):
     _fields_ = [('method', U32), ('inputs', U32), ('outputs', U32), ('reserved', U32),
                 ('in_', U64), ('out', U64), ('result', U64), ('mode', U32), ('pad', U32)]
+class Async(C.Structure):
+    _fields_ = [('method', U32), ('event_index', U32), ('event_bits', U64),
+                ('inputs', U32), ('reserved', U32), ('in_', U64), ('context', U64),
+                ('mode', U32), ('pad', U32)]
+class AsyncReply(C.Structure):
+    _fields_ = [('method', U32), ('context', U32), ('result', C.c_int32), ('count', U32),
+                ('data', U64), ('mode', U32), ('pad', U32)]
+class AsyncGet(C.Structure):
+    _fields_ = [('method', U32), ('context', U32), ('result', U64), ('count', U32),
+                ('reserved', U32), ('buffers', U64), ('mode', U32), ('pad', U32)]
 class Reply(C.Structure):
     _fields_ = [('result', C.c_int32), ('count', U32), ('buffers', U64), ('mode', U32), ('pad', U32)]
 
@@ -96,6 +106,7 @@ class IPMI(unittest.TestCase):
                         '-I', str(KERNEL), str(p/'test.c'), '-o', str(p/'ipmi.so')], check=True)
         cls.lib = C.CDLL(str(p/'ipmi.so'))
         cls.lib.probe.argtypes = [C.c_int, U32, U32, C.c_void_p, C.c_size_t, C.POINTER(C.c_int32)]
+        cls.lib.probe_cookie.argtypes = cls.lib.probe.argtypes + [U64]
         cls.lib.bytes.restype = U64
         cls.lib.gate_at.argtypes = [U64]
         cls.lib.fault_at.argtypes = [U64]
@@ -114,12 +125,14 @@ class IPMI(unittest.TestCase):
         self.pool.shutdown(wait=True)
         self.assertEqual(self.lib.teardown(), 0, 'all allocations and reserved credits must return')
 
-    def call(self, who, op, kid=-1, args=None, size=None, error=0, result_ptr=None):
+    def call(self, who, op, kid=-1, args=None, size=None, error=0, result_ptr=None, cookie=None):
         result = C.c_int32(0x76543210)
         if result_ptr is None:
             result_ptr = C.byref(result)
-        got = self.lib.probe(who, op, kid, C.byref(args) if args is not None else None,
-                             C.sizeof(args) if size is None and args is not None else size or 0, result_ptr)
+        fn = self.lib.probe if cookie is None else self.lib.probe_cookie
+        argv = [who, op, kid, C.byref(args) if args is not None else None,
+                C.sizeof(args) if size is None and args is not None else size or 0, result_ptr]
+        got = fn(*argv) if cookie is None else fn(*argv, cookie)
         self.assertEqual(got, error, (who, hex(op), kid, got, error))
         if got:
             expected = -1 if ((op == 0x400 and got in (errno.ESRCH, errno.EAGAIN))
@@ -198,6 +211,237 @@ class IPMI(unittest.TestCase):
                 return
             time.sleep(.001)
         self.fail(f'request did not reach {state}')
+
+    def async_submit(self, client, method=160009, values=(b'input',), mode=1,
+                     index=0xffffffff, bits=0, error=0, context_ptr=None):
+        data=[C.create_string_buffer(v) for v in values]
+        ins=(Data*len(data))(*(Data(addr(b),len(v)) for b,v in zip(data,values)))
+        context=U32(0xdeadbeef)
+        a=Async(method,index,bits,len(ins),0,addr(ins),addr(context) if context_ptr is None else context_ptr,mode,0)
+        self.call(1,0x241,client,a,error=error)
+        return context.value
+
+    def async_reply(self, session, method, context, values=(b'answer',), mode=1, error=0):
+        data=[C.create_string_buffer(v) for v in values]
+        ins=(Data*len(data))(*(Data(addr(b),len(v)) for b,v in zip(data,values)))
+        self.call(0,0x242,session,AsyncReply(method if mode else 0,context,-37,len(ins),addr(ins),mode,0),error=error)
+
+    def async_get(self, client, method, context, capacities=(16,), mode=1, error=0, bad=False):
+        data=[C.create_string_buffer(n or 1) for n in capacities]
+        bufs=(Buffer*len(data))(*(Buffer(1 if bad else addr(b),n,0xdeadbeef) for b,n in zip(data,capacities)))
+        result=C.c_int32(0x12345678)
+        a=AsyncGet(method if mode else 0,context,addr(result),len(bufs),0,addr(bufs),mode,0)
+        self.call(1,0x243,client,a,error=error)
+        if error:
+            self.assertEqual(result.value,0x12345678)
+        return tuple(b.raw[:v.actual] for b,v in zip(data,bufs)) if not error else (), result.value
+
+    def async_ack(self, server, method, context, error=0):
+        self.call(0,0x444,server,U32(context),cookie=method,error=error)
+
+    def test_step57_async_reverse_completion_modes_notifications_and_retention(self):
+        cfg=config();cfg.async_count=2;cfg.parameter=1
+        server,client,session=self.connected(cfg);baseline=self.lib.bytes(0)
+        for mode in (0,1):
+            contexts=[self.async_submit(client,method,values=(b'a\0b',),mode=mode,
+                      index=0 if method==24 else 0xffffffff,bits=8 if method==24 else 0)
+                      for method in (160009,24)]
+            self.assertNotEqual(*contexts)
+            self.async_submit(client,error=errno.ENOSPC)
+            for method,context in zip((160009,24),contexts):
+                control,payload=self.receive(server)
+                wire=struct.pack('<QIIII',0xffff100000000003,method,context,1,3)+b'a\0b'
+                self.assertEqual(struct.unpack('<QIIQ',control[:24]),(len(wire),0x53 if mode==0 else 0x43,session,0))
+                self.assertEqual(payload,wire+b'\xa5'*(1024-len(wire)))
+                self.async_get(client,method,context,mode=mode,error=errno.EAGAIN)
+            bits=U64(99)
+            self.call(1,0x491,client,(U64*4)(0,8,2,addr(bits)),error=errno.EBUSY)
+            self.assertEqual(bits.value,0)
+            # Wrong identifier, wrong server and wrong session cannot complete/ack.
+            if mode:self.async_reply(session,25,contexts[1],mode=mode,error=errno.ENOENT)
+            other_server=self.create(2,name=b'OtherAsync')
+            self.call(2,0x444,other_server,U32(contexts[1]),cookie=24,error=errno.ENOENT)
+            self.call(2,1,other_server)
+            self.async_ack(server,160009,contexts[0])  # reply after callback return
+            self.async_reply(session,24,contexts[1],mode=mode)
+            self.call(1,0x491,client,(U64*4)(0,8,0x22,addr(bits)))
+            self.assertEqual(bits.value,8)  # visible only after 242, before 444
+            self.async_get(client,24,contexts[1],mode=mode,capacities=(5,),error=errno.EBADMSG)
+            self.async_get(client,24,contexts[1],mode=mode,bad=True,error=errno.EFAULT)
+            got,result=self.async_get(client,24,contexts[1],mode=mode)
+            self.assertEqual((got,result),((b'answer',),-37))
+            self.async_get(client,24,contexts[1],mode=mode,error=errno.ENOENT)
+            self.async_ack(server,24,contexts[1])  # result retrieved inside callback
+            self.async_reply(session,160009,contexts[0],values=(b'late',),mode=mode)
+            self.assertEqual(self.async_get(client,160009,contexts[0],mode=mode),((b'late',),-37))
+            self.assertEqual(self.lib.bytes(0),baseline)
+            self.assertEqual(self.lib.requests(0),0)
+        # Async does not block an independent sync round trip.
+        context=self.async_submit(client)
+        f,keep=self.start_invoke(client);self.receive(server);self.receive(server)
+        self.reply(session,(b'ok',));f.result(1)
+        self.async_ack(server,160009,context);self.async_reply(session,160009,context)
+        self.async_get(client,160009,context)
+        self.assertEqual(self.lib.bytes(0),baseline)
+
+    def test_step57_async_faults_slots_wrong_session_and_peer_cleanup(self):
+        cfg=config();cfg.async_count=2
+        server,client,session=self.connected(cfg);baseline=self.lib.bytes(0)
+        self.call(0,0x242,session,AsyncReply(0,0,0,0xffffffff,1,2,0),error=errno.ENOSYS)
+        self.call(1,0x243,client,AsyncGet(0,0,1,0xffffffff,0,1,2,0),error=errno.ENOSYS)
+        self.async_submit(client,context_ptr=1,error=errno.EFAULT)
+        self.assertEqual(self.lib.bytes(0),baseline)
+        self.async_submit(client,values=(b'x'*257,),error=errno.EMSGSIZE)
+        self.async_submit(client,index=0,bits=1,error=errno.EINVAL)
+        context=self.async_submit(client);self.receive(server)
+        other=self.create(1,False);f,_,_=self.start_connect(other)
+        self.receive(server);other_session=self.session();self.call(0,0x212,other,C.c_int32(0));f.result(1)
+        self.async_reply(other_session,160009,context,error=errno.ENOENT)
+        self.async_get(other,160009,context,error=errno.ENOENT)
+        bad=(Data*1)(Data(1,4))
+        self.call(0,0x242,session,AsyncReply(160009,context,-37,1,addr(bad),1,0),error=errno.EFAULT)
+        self.async_reply(session,160009,context,values=(b'x'*257,),error=errno.EMSGSIZE)
+        self.async_reply(session,160009,context)
+        self.async_reply(session,160009,context,error=errno.ENOENT)
+        # Disconnect cancels queued, delivered and completed contexts, even
+        # when clients never retrieve or dispatchers never send 444.
+        self.async_submit(client,24)
+        timeout=U32(200000);closing=self.pool.submit(self.call,1,0x310,client,U64(addr(timeout)))
+        self.receive(server);self.receive(server)
+        self.call(0,5,session);self.call(0,0x222,client,C.c_int32(0));closing.result(1)
+        self.async_ack(server,160009,context,error=errno.ENOENT)
+        self.async_get(client,160009,context,error=errno.ENOENT)
+        self.call(1,3,other);self.call(1,3,client);self.call(0,1,server)
+        self.assertEqual(self.lib.bytes(0),0)
+        for exiting in (0,1):
+            for phase in ('queued','delivered','ready'):
+                server,client,session=self.connected(cfg)
+                context=self.async_submit(client)
+                if phase!='queued':self.receive(server)
+                if phase=='ready':self.async_reply(session,160009,context)
+                self.lib.detach(exiting)
+                if exiting==0:self.call(1,3,client)
+                else:
+                    self.async_ack(server,160009,context,error=errno.ENOENT)
+                    self.call(0,5,session,error=errno.ENOENT);self.call(0,1,server)
+                self.assertEqual(self.lib.bytes(1-exiting),0)
+
+    def test_step57_async_ack_races_response_copy_and_completed_copy_survives_exit(self):
+        server,client,session=self.connected();baseline=self.lib.bytes(0)
+        context=self.async_submit(client);self.receive(server)
+        payload=C.create_string_buffer(b'worker')
+        data=(Data*1)(Data(addr(payload),6))
+        a=AsyncReply(160009,context,-37,1,addr(data),1,0)
+        self.lib.gate_at(addr(payload))
+        f=self.pool.submit(self.call,0,0x242,session,a)
+        self.wait_gate()
+        self.async_ack(server,160009,context)  # cannot return copy EBUSY
+        self.async_get(client,160009,context,error=errno.EAGAIN)
+        self.lib.release_gate();f.result(1)
+        self.assertEqual(self.async_get(client,160009,context),((b'worker',),-37))
+        self.assertEqual(self.lib.bytes(0),baseline)
+        context=self.async_submit(client);self.receive(server)
+        self.async_reply(session,160009,context);self.async_ack(server,160009,context)
+        output=C.create_string_buffer(32);buffers=(Buffer*1)(Buffer(addr(output),32,99))
+        result=C.c_int32(0x76543210)
+        g=AsyncGet(160009,context,addr(result),1,0,addr(buffers),1,0)
+        self.lib.gate_at(addr(output))
+        f=self.pool.submit(self.call,1,0x243,client,g)
+        self.wait_gate();self.lib.detach(0);self.lib.release_gate();f.result(1)
+        self.assertEqual((output.raw[:6],buffers[0].actual,result.value),(b'answer',6,-37))
+        self.call(1,3,client);self.assertEqual(self.lib.bytes(1),0)
+
+    def test_step57_mode12_clears_whole_word_null_wait_signal_and_death(self):
+        cfg=config();cfg.parameter=1
+        server,client,session=self.connected(cfg)
+        bits=U64(0xa5)
+        a=(U64*5)(0,1,0x12,addr(bits),0)
+        f=self.pool.submit(self.call,1,0x490,client,a)
+        self.wait_for_waiters(1);self.assertFalse(f.done())
+        self.call(0,0x493,session,(U64*2)(0,3));f.result(1)
+        self.assertEqual(bits.value,3)
+        self.call(1,0x491,client,(U64*4)(0,2,2,addr(bits)),error=errno.EBUSY)
+        self.assertEqual(bits.value,0)
+        # Snapshot/output fault rolls back all consumed bits.
+        self.call(0,0x493,session,(U64*2)(0,7))
+        self.call(1,0x491,client,(U64*4)(0,1,0x12,1),error=errno.EFAULT)
+        self.call(1,0x491,client,(U64*4)(0,7,1,addr(bits)))
+        self.assertEqual(bits.value,7)
+        self.call(1,0x491,client,(U64*4)(0,7,0x12,addr(bits)))
+        f=self.pool.submit(self.call,1,0x490,client,a,error=errno.EINTR)
+        self.wait_for_waiters(1);self.lib.interrupt(1,errno.EINTR);f.result(1)
+        f=self.pool.submit(self.call,1,0x490,client,a,error=errno.ECONNRESET)
+        self.wait_for_waiters(1);self.lib.detach(0);f.result(1)
+        self.call(1,3,client);self.assertEqual(self.lib.bytes(1),0)
+
+    def test_step57_blocking_message_timeout_signal_fault_retention_and_peer_death(self):
+        cfg=config();cfg.queue_size[0]=1024
+        server,client,session=self.connected(cfg)
+        data=C.create_string_buffer(64);actual=U64(0xdeadbeef);timeout=U32(30000)
+        a=(U64*5)(0,addr(data),addr(actual),64,addr(timeout))
+        f=self.pool.submit(self.call,1,0x251,client,a,error=errno.EAGAIN)
+        self.wait_for_waiters(1)
+        for _ in range(10):self.lib.spurious(1);time.sleep(.005)
+        f.result(1);self.assertEqual((actual.value,timeout.value),(0xdeadbeef,0))
+        a[4]=0
+        f=self.pool.submit(self.call,1,0x251,client,a)
+        self.wait_for_waiters(1);send=C.create_string_buffer(b'queued-data')
+        self.call(0,0x254,session,(U64*3)(0,addr(send),11));f.result(1)
+        self.assertEqual((actual.value,data.raw[:11]),(11,b'queued-data'))
+        self.call(0,0x254,session,(U64*3)(0,addr(send),11))
+        a[3]=10;self.call(1,0x251,client,a,error=errno.EBADMSG)
+        a[3]=64;a[1]=1;self.call(1,0x251,client,a,error=errno.EFAULT)
+        a[1]=addr(data);self.call(1,0x251,client,a)
+        f=self.pool.submit(self.call,1,0x251,client,a,error=errno.EINTR)
+        self.wait_for_waiters(1);self.lib.interrupt(1,errno.EINTR);f.result(1)
+        # A timeout-copy fault must retain an otherwise valid FIFO head.
+        self.call(0,0x254,session,(U64*3)(0,addr(send),11));a[4]=addr(timeout)
+        self.lib.fault_at(addr(timeout))
+        self.call(1,0x251,client,a,error=errno.EFAULT)
+        self.lib.fault_at(0);a[4]=0;self.call(1,0x251,client,a)
+        f=self.pool.submit(self.call,1,0x251,client,a,error=errno.ECONNRESET)
+        self.wait_for_waiters(1);self.lib.detach(0);f.result(1)
+        self.call(1,3,client);self.assertEqual(self.lib.bytes(1),0)
+        # Client death also releases a blocked receive and queued storage.
+        server,client,session=self.connected(cfg)
+        f=self.pool.submit(self.call,1,0x251,client,a,error=errno.ECONNRESET)
+        self.wait_for_waiters(1);self.lib.detach(1);f.result(1)
+        self.call(0,5,session,error=errno.ENOENT);self.call(0,1,server)
+        self.assertEqual(self.lib.bytes(0),0)
+
+    def test_step57_disconnect_delete_before_reply_and_reconnect_beyond_object_cap(self):
+        # Same long-lived owners, >4096 sessions. No process exit may hide a
+        # leak; both the ID namespace and charged bytes must return each time.
+        server=self.create();client=self.create(1,False);baseline=self.lib.bytes(0)
+        for n in range(4100):
+            f,_,_=self.start_connect(client);self.receive(server);session=self.session()
+            self.call(0,0x212,client,C.c_int32(0));f.result(1)
+            timeout=U32(200000)
+            f=self.pool.submit(self.call,1,0x310,client,U64(addr(timeout)))
+            self.receive(server);self.call(0,5,session)
+            self.assertFalse(f.done())
+            self.call(0,0x222,client,C.c_int32(0));f.result(1)
+            self.assertEqual(timeout.value,0)
+            self.assertEqual((self.lib.objects(0),self.lib.objects(1)),(1,1))
+            self.assertEqual(self.lib.bytes(0),baseline)
+        # Deleted-session disconnects still close and release everything when
+        # no 222 arrives: timeout, server exit, or client exit.
+        for ending in ('timeout','server_exit','client_exit'):
+            f,_,_=self.start_connect(client);self.receive(server);session=self.session()
+            self.call(0,0x212,client,C.c_int32(0));f.result(1)
+            timeout=U32(30000 if ending=='timeout' else 2000000)
+            f=self.pool.submit(self.call,1,0x310,client,U64(addr(timeout)),
+                               error=errno.EAGAIN if ending=='timeout' else errno.ECONNRESET)
+            self.receive(server);self.call(0,5,session)
+            if ending!='timeout':self.lib.detach(0 if ending=='server_exit' else 1)
+            f.result(1)
+            if ending=='timeout':
+                self.call(0,0x222,client,C.c_int32(0),error=errno.ENOENT)
+                self.assertEqual(self.lib.bytes(0),baseline)
+            elif ending=='server_exit':
+                self.call(1,3,client);self.assertEqual(self.lib.bytes(1),0)
+                server=self.create();client=self.create(1,False);baseline=self.lib.bytes(0)
+        self.call(0,1,server);self.assertEqual(self.lib.bytes(0),0)
 
     def test_simple_and_descriptor_share_session_without_padding(self):
         server,client,session = self.connected()
@@ -317,7 +561,7 @@ class IPMI(unittest.TestCase):
         self.assertEqual(payload,struct.pack('<Q',0xffff100000000003)+b'\xa5'*1016)
         self.call(0,0x222,client,C.c_int32(0));self.assertEqual(future.result(2),0)
         self.assertEqual(timeout.value,0)
-        self.call(0,5,session);self.call(1,3,client);self.call(0,1,server)
+        self.call(0,5,session,error=errno.ENOENT);self.call(1,3,client);self.call(0,1,server)
 
     def test_console_record_windows_byte_for_byte(self):
         fixtures=console_records('s22_ipmi_all.app.expected')
@@ -351,7 +595,7 @@ class IPMI(unittest.TestCase):
         self.call(1,3,client);self.call(1,3,client,error=errno.ENOENT)
         self.call(1,0x467,client,U64(0),error=errno.ENOENT)
         self.lib.native(2);self.call(2,0,args=(U64*3)(),error=errno.ENOSYS)
-        for op in (0x241,0x242,0x243,0x444,0x251,0x11,0x12d,0xdead):
+        for op in (0x11,0x12d,0xdead):
             self.call(0,op,error=errno.ENOSYS)
 
     def test_step46_remaining_unresolved_preserves_live_connection(self):
@@ -360,7 +604,7 @@ class IPMI(unittest.TestCase):
         baseline=self.lib.bytes(0)
         data=C.create_string_buffer(b'\xa5'*64)
         actual,bits,timeout=U64(0xabcdef0123456789),U64(0xabcdef0123456789),U32(200000)
-        cases=[(1,client,0x492,24),(1,client,0x251,40),
+        cases=[(1,client,0x492,24),
                (0,session,0x255,4),(0,session,0x456,40),(0,session,0x457,32)]
         for who,kid,op,size in cases:
             for index in (0,1,31,32,0xffffffff):
@@ -389,7 +633,7 @@ class IPMI(unittest.TestCase):
         self.assertEqual(keep[1][0].raw[:4],b'real')
         self.assertEqual(keep[4].value,-37)
         self.call(1,3,client)
-        self.call(0,5,session)
+        self.call(0,5,session,error=errno.ENOENT)
         self.call(0,1,server)
 
     def c46_pair(self):
@@ -476,7 +720,7 @@ class IPMI(unittest.TestCase):
         receive(128,error=errno.EAGAIN)  # 85/86: one call, duplicated report
         send(17,0x61)  # 87; teardown must free a retained message
         for c in clients:self.call(1,3,c)
-        for s in sessions:self.call(0,5,s)
+        for s in sessions:self.call(0,5,s,error=errno.ENOENT)
         self.call(0,1,server)
         self.assertEqual(self.lib.bytes(0),0)
 
@@ -509,8 +753,8 @@ class IPMI(unittest.TestCase):
         self.call(1,0x491,clients[0],a,error=errno.EFAULT)
         self.assertEqual(self.c46_flag(clients,sessions,0,0,1,1)[0],3)
         self.c46_flag(clients,sessions,0,7,1,1,error=errno.EINVAL)
-        self.c46_flag(clients,sessions,0,0,1,0x11,error=errno.ENOSYS)
-        self.call(1,0x490,clients[0],(U64*5)(0,1,1,addr(bits),0),error=errno.ENOSYS)
+        self.c46_flag(clients,sessions,0,0,1,0x31,error=errno.ENOSYS)
+        self.call(1,0x490,clients[0],(U64*5)(0,1,1,addr(bits),0))
         self.call(0,0x254,sessions[0],tx)
         self.lib.gate_at(addr(data))
         f=self.pool.submit(self.call,1,0x252,clients[0],rx)
@@ -520,7 +764,7 @@ class IPMI(unittest.TestCase):
         self.call(1,0x252,clients[0],rx,error=errno.EBUSY)
         self.call(1,3,clients[0]);self.lib.release_gate();f.result(1)
         # The in-flight copy pins storage, then releases it after close.
-        self.call(0,5,sessions[0]);self.call(1,3,clients[1]);self.call(0,5,sessions[1]);self.call(0,1,server)
+        self.call(0,5,sessions[0],error=errno.ENOENT);self.call(1,3,clients[1]);self.call(0,5,sessions[1],error=errno.ENOENT);self.call(0,1,server)
         self.assertEqual(self.lib.bytes(0),0)
 
     def test_c46_design_wait_deadline_and_disconnect(self):
@@ -576,9 +820,9 @@ class IPMI(unittest.TestCase):
                     self.call(1,0x252,clients[0],(U64*4)(0,addr(data),1,6),error=errno.ENOTCONN)
                     for kid in clients:self.call(1,3,kid)
                 else:
-                    self.call(0,0x493,sessions[0],(U64*2)(0,8),error=errno.ENOTCONN)
-                    self.call(0,0x254,sessions[0],(U64*3)(0,addr(data),6),error=errno.ENOTCONN)
-                    for kid in sessions:self.call(0,5,kid)
+                    self.call(0,0x493,sessions[0],(U64*2)(0,8),error=errno.ENOENT)
+                    self.call(0,0x254,sessions[0],(U64*3)(0,addr(data),6),error=errno.ENOENT)
+                    for kid in sessions:self.call(0,5,kid,error=errno.ENOENT)
                     self.call(0,1,server)
                 self.assertEqual(self.lib.bytes(1-exiting),0)
 
@@ -647,7 +891,7 @@ class IPMI(unittest.TestCase):
         self.assertEqual(f.result(2),-1)
         self.assertEqual((hs.value,timeout.value),(0x76543210,0))
         self.call(0,0x212,client,C.c_int32(0),error=errno.ENOENT)
-        self.call(0,5,session);self.call(1,3,client);self.call(0,1,server)
+        self.call(0,5,session,error=errno.ENOENT);self.call(1,3,client);self.call(0,1,server)
 
     def test_connect_expiry_timeout_copyout_fault(self):
         for published in (False,True):

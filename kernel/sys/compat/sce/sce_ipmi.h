@@ -21,6 +21,39 @@ struct sce_ipmi_reply {
 	uint64_t buffers;
 	uint32_t mode, pad;
 };
+/* READ 11.00 wrappers I+4850/4920/4a60; no retail C5 capture.
+ * The first two reply/get words are method, context (not vice versa);
+ * legacy simple mode uses zero for method (I+3bb0). */
+struct sce_ipmi_async {
+	uint32_t method, event_index;
+	uint64_t event_bits;
+	uint32_t inputs, reserved;
+	uint64_t in, context;
+	uint32_t mode, pad;
+};
+struct sce_ipmi_async_reply {
+	uint32_t method, context;
+	int32_t result;
+	uint32_t count;
+	uint64_t data;
+	uint32_t mode, pad;
+};
+struct sce_ipmi_async_get {
+	uint32_t method, context;
+	uint64_t result;
+	uint32_t count, reserved;
+	uint64_t buffers;
+	uint32_t mode, pad;
+};
+_Static_assert(sizeof(struct sce_ipmi_async) == 48 &&
+    __offsetof(struct sce_ipmi_async, context) == 32 &&
+    __offsetof(struct sce_ipmi_async, mode) == 40, "async submit READ layout");
+_Static_assert(sizeof(struct sce_ipmi_async_reply) == 32 &&
+    __offsetof(struct sce_ipmi_async_reply, data) == 16 &&
+    __offsetof(struct sce_ipmi_async_reply, mode) == 24, "async reply READ layout");
+_Static_assert(sizeof(struct sce_ipmi_async_get) == 40 &&
+    __offsetof(struct sce_ipmi_async_get, buffers) == 24 &&
+    __offsetof(struct sce_ipmi_async_get, mode) == 32, "async get READ layout");
 struct sce_ipmi_data { uint64_t data, size; };
 struct sce_ipmi_buffer { uint64_t data, capacity, actual; };
 struct sce_ipmi_control { uint64_t size; uint32_t kind, kid; uint64_t object; };

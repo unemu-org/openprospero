@@ -1,6 +1,6 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * Sony IPMI transport, steps 1–4 and measured step-6 subset.
+ * Sony IPMI transport, steps 1–7 (evidence boundaries: t2-ipmi-step57.md).
  * No service methods live here.
  * One mutex per jail-tree domain; copyin/out and M_WAITOK outside it.
  * Registry/publication, syscall waiter and copy reservations own references.
@@ -48,7 +48,7 @@ struct sce_ipmi_domain {
 	struct mtx lock;
 	struct cv changed;
 	u_int refs;
-	uint32_t next_kid, objects;
+	uint32_t next_kid, next_context, objects;
 	size_t bytes;
 	uint64_t sequence;
 	struct ipmi_objects ids, garbage_objects;
@@ -97,7 +97,8 @@ struct ipmi_connection {
 	struct ipmi_object *server, *client, *session;
 	struct sce_ipmi_owner *payer;
 	u_int refs;
-	bool live, established, terminated;
+	bool live, established, terminated, disconnecting;
+	uint32_t async_slots;
 	uint64_t flags[IPMI_FLAGS];
 	struct ipmi_queue queues[IPMI_QUEUES];
 };
@@ -108,6 +109,9 @@ struct ipmi_request {
 	struct sce_ipmi_owner *payer;
 	u_int refs;
 	bool registered, reply_busy, invoke_busy, resumable;
+	bool async_slot, callback_done, callback_busy, consumed;
+	uint32_t context, method, event_index;
+	uint64_t event_bits;
 	enum ipmi_state state;
 	uint32_t kind;
 	lwpid_t receiver;
@@ -154,6 +158,7 @@ ipmi_domain(struct thread *td)
 	cv_init(&fresh->changed, "ipmi");
 	refcount_init(&fresh->refs, 1); /* OSD */
 	fresh->next_kid = 1;
+	fresh->next_context = 1;
 	TAILQ_INIT(&fresh->ids);
 	TAILQ_INIT(&fresh->garbage_objects);
 	TAILQ_INIT(&fresh->garbage_connections);
@@ -277,6 +282,8 @@ ipmi_request_drop(struct ipmi_request *r)
 {
 	if (--r->refs != 0)
 		return;
+	if (r->async_slot)
+		r->connection->async_slots--;
 	if (r->connection != NULL)
 		ipmi_connection_drop(r->connection);
 	ipmi_object_drop(r->server);
@@ -316,6 +323,13 @@ ipmi_close(struct ipmi_connection *c, int error)
 	c->client->connection = NULL;
 	if (c->session != NULL)
 		c->session->connection = NULL;
+	/* Session KIDs belong to this connection generation. Peer death and
+	 * abandoned callbacks must not leave published server-owned objects. */
+	if (c->session != NULL && c->session->live) {
+		c->session->live = false;
+		TAILQ_REMOVE(&d->ids, c->session, link);
+		ipmi_object_drop(c->session);
+	}
 	TAILQ_FOREACH_SAFE(r, &d->requests, link, next) {
 		if (r->connection == c) {
 			ipmi_finish(r, error, 0);
@@ -336,9 +350,22 @@ ipmi_remove(struct ipmi_object *v)
 		return;
 	v->live = false;
 	TAILQ_REMOVE(&d->ids, v, link);
-	TAILQ_FOREACH_SAFE(c, &d->connections, link, next)
-		if (c->server == v || c->client == v || c->session == v)
-			ipmi_close(c, ECONNRESET);
+	TAILQ_FOREACH_SAFE(c, &d->connections, link, next) {
+		if (c->server != v && c->client != v && c->session != v)
+			continue;
+		/* READ/DESIGN: the original disconnect callback deletes its session
+		 * before 222. Unpublish now, retain the connection through that reply.
+		 * Client/server death still closes it immediately. */
+		if (c->session == v) {
+			TAILQ_FOREACH(r, &d->requests, link)
+				if (r->connection == c && r->kind == 3 &&
+				    r->state == IPMI_DELIVERED)
+					break;
+			if (r != NULL)
+				continue;
+		}
+		ipmi_close(c, ECONNRESET);
+	}
 	TAILQ_FOREACH_SAFE(r, &d->requests, link, rn)
 		if (r->server == v) {
 			ipmi_finish(r, ECONNRESET, 0);
@@ -418,16 +445,22 @@ ipmi_gc(struct sce_ipmi_domain *d)
 void
 sce_ipmi_detach(struct sce_ipmi_owner *o)
 {
-	struct ipmi_object *v, *next;
+	struct ipmi_object *v;
 	struct sce_ipmi_domain *d;
 	if (o == NULL)
 		return;
 	d = o->domain;
 	mtx_lock(&d->lock);
 	o->dead = true;
-	TAILQ_FOREACH_SAFE(v, &d->ids, link, next)
-		if (v->owner == o)
-			ipmi_remove(v);
+	/* Closing one object can also unpublish its peer-owned session. */
+	for (;;) {
+		TAILQ_FOREACH(v, &d->ids, link)
+			if (v->owner == o)
+				break;
+		if (v == NULL)
+			break;
+		ipmi_remove(v);
+	}
 	cv_broadcast(&d->changed);
 	mtx_unlock(&d->lock);
 	ipmi_gc(d);
@@ -586,7 +619,7 @@ ipmi_busy(struct ipmi_connection *c)
 {
 	struct ipmi_request *r;
 	TAILQ_FOREACH(r, &c->server->owner->domain->requests, link)
-		if (r->connection == c)
+		if (r->connection == c && !r->async_slot)
 			return (true);
 	return (false);
 }
@@ -644,6 +677,9 @@ ipmi_create(struct thread *td, struct sce_ipmi_owner *o, uint32_t op,
 		    v->config.client.sync_count > 1024 ||
 		    v->config.client.sync_input > IPMI_PAYLOAD ||
 		    v->config.client.sync_output > IPMI_PAYLOAD ||
+		    v->config.client.async_count > 1024 ||
+		    v->config.client.async_input > IPMI_PAYLOAD ||
+		    v->config.client.async_output > IPMI_PAYLOAD ||
 		    v->config.client.queues > IPMI_QUEUES ||
 		    v->config.client.parameter > IPMI_FLAGS))
 			error = EINVAL;
@@ -1057,7 +1093,7 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 		return (EMSGSIZE);
 	mtx_lock(&d->lock);
 	c = client->connection;
-	if (c == NULL || !c->established || c->terminated) {
+	if (c == NULL || !c->established || c->terminated || c->disconnecting) {
 		error = ENOTCONN; goto fail;
 	}
 	if (!ipmi_fits(c->server,
@@ -1065,7 +1101,7 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 		error = EMSGSIZE; goto fail;
 	}
 	TAILQ_FOREACH(pending, &d->requests, link)
-		if (pending->connection == c)
+		if (pending->connection == c && !pending->async_slot)
 			break;
 	if (pending != NULL) {
 		if (pending->kind != kind || !pending->resumable ||
@@ -1102,7 +1138,7 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 		r->capacity[i] = out[i].capacity;
 	}
 	mtx_lock(&d->lock);
-	if (!c->live || !client->live || c->terminated)
+	if (!c->live || !client->live || c->terminated || c->disconnecting)
 		error = ECONNRESET;
 	else {
 		if (resume != NULL) {
@@ -1249,6 +1285,245 @@ out:
 	return (error);
 }
 
+/* Step 5 READ framing, ASSUMED correlation/lifetime/error policy (step57).
+ * Contexts are domain-unique, connection-scoped and never contain VM pointers.
+ * 242 commits the result/notification; 444 only releases callback ownership.
+ * Both callback return and successful retrieval are required for reclamation. */
+static bool
+ipmi_async_kind(uint32_t kind)
+{
+	return (kind == 0x43 || kind == 0x53);
+}
+
+static int
+ipmi_async_submit(struct thread *td, struct sce_ipmi_owner *o,
+    struct ipmi_object *client, uint64_t arg, uint64_t result)
+{
+	struct sce_ipmi_async a;
+	struct sce_ipmi_data in[IPMI_DESCS];
+	struct sce_ipmi_domain *d = o->domain;
+	struct ipmi_connection *c;
+	struct ipmi_request *r;
+	size_t input = 0, pos;
+	uint32_t i, context;
+	int error, zero = 0;
+	if ((error = ipmi_in(arg, &a, sizeof(a))) != 0)
+		return (error);
+	if (a.mode > 1) {
+		sce_unsupported(td, "ipmi async", "mode %u", a.mode);
+		return (ENOSYS);
+	}
+	/* READ: original descriptor dispatcher has ten DataInfo slots. */
+	if (a.inputs > 10 || (a.mode == 0 && a.inputs != 1))
+		return (EINVAL);
+	if ((error = ipmi_in(a.in, in, a.inputs * sizeof(*in))) != 0)
+		return (error);
+	for (i = 0; i < a.inputs; i++) {
+		if (in[i].size > IPMI_PAYLOAD - input)
+			return (EINVAL);
+		input += in[i].size;
+	}
+	if (input > client->config.client.async_input)
+		return (EMSGSIZE);
+	mtx_lock(&d->lock);
+	c = client->connection;
+	if (c == NULL || !c->established || c->terminated || c->disconnecting) {
+		error = ENOTCONN; goto out;
+	}
+	if (a.event_index != UINT32_MAX &&
+	    (a.event_index >= client->config.client.parameter || a.event_bits == 0)) {
+		error = EINVAL; goto out;
+	}
+	if (c->async_slots >= client->config.client.async_count ||
+	    d->next_context == UINT32_MAX) { error = ENOSPC; goto out; }
+	if (!ipmi_fits(c->server, 20 + 4 * a.inputs + input, 0)) {
+		error = EMSGSIZE; goto out;
+	}
+	context = d->next_context++;
+	c->async_slots++; /* includes unlocked allocation/copy reservations */
+	c->refs++;
+	mtx_unlock(&d->lock);
+	r = ipmi_request_alloc(o, c->server, c, 20 + 4 * a.inputs + input,
+	    client->config.client.async_output, a.mode == 0 ? 0x53 : 0x43);
+	if (r == NULL) {
+		mtx_lock(&d->lock);
+		c->async_slots--;
+		error = ENOSPC; goto drop_c;
+	}
+	r->async_slot = true;
+	r->context = context;
+	r->method = a.method;
+	r->event_index = a.event_index;
+	r->event_bits = a.event_bits;
+	ipmi_put64(r->wire, c->session->object);
+	ipmi_put32(r->wire + 8, a.method);
+	ipmi_put32(r->wire + 12, context);
+	ipmi_put32(r->wire + 16, a.inputs);
+	pos = 20;
+	error = 0;
+	for (i = 0; i < a.inputs; i++) {
+		ipmi_put32(r->wire + pos, in[i].size);
+		pos += 4;
+		error = ipmi_in(in[i].data, r->wire + pos, in[i].size);
+		if (error != 0)
+			break;
+		pos += in[i].size;
+	}
+	if (error == 0)
+		error = ipmi_out(&context, a.context, 4);
+	if (error == 0)
+		error = ipmi_out(&zero, result, 4);
+	mtx_lock(&d->lock);
+	if (error == 0 && (!c->live || c->terminated || c->disconnecting))
+		error = ECONNRESET;
+	if (error == 0)
+		ipmi_enqueue(r);
+	ipmi_request_drop(r);
+drop_c:
+	ipmi_connection_drop(c);
+out:
+	mtx_unlock(&d->lock);
+	return (error);
+}
+
+static int
+ipmi_async_result(struct thread *td, struct ipmi_object *v, uint32_t op,
+    uint64_t arg, uint64_t result, uint64_t cookie)
+{
+	struct sce_ipmi_async_reply a = {0};
+	struct sce_ipmi_async_get g = {0};
+	struct sce_ipmi_data data[IPMI_DESCS];
+	struct sce_ipmi_buffer buffers[IPMI_DESCS];
+	struct sce_ipmi_domain *d = v->owner->domain;
+	struct ipmi_request *r;
+	uint32_t context, method, mode, i;
+	size_t length = 0, pos;
+	int error, zero = 0;
+	if (op == 0x444) {
+		if ((error = ipmi_in(arg, &context, 4)) != 0)
+			return (error);
+		method = (uint32_t)cookie;
+		mode = 0;
+	} else if (op == 0x242) {
+		if ((error = ipmi_in(arg, &a, sizeof(a))) != 0)
+			return (error);
+		context = a.context; method = a.method; mode = a.mode;
+		if (mode > 1)
+			goto unsupported;
+		if (a.count > IPMI_DESCS || (mode == 0 && a.count != 1))
+			return (EINVAL);
+		if ((error = ipmi_in(a.data, data, a.count * sizeof(*data))) != 0)
+			return (error);
+		for (i = 0; i < a.count; i++) {
+			if (data[i].size > IPMI_PAYLOAD - length)
+				return (EINVAL);
+			length += data[i].size;
+		}
+	} else {
+		if ((error = ipmi_in(arg, &g, sizeof(g))) != 0)
+			return (error);
+		context = g.context; method = g.method; mode = g.mode;
+		if (mode > 1)
+			goto unsupported;
+		if (g.count > IPMI_DESCS || (mode == 0 && g.count != 1))
+			return (EINVAL);
+		if ((error = ipmi_in(g.buffers, buffers, g.count * sizeof(*buffers))) != 0)
+			return (error);
+	}
+	mtx_lock(&d->lock);
+	TAILQ_FOREACH(r, &d->requests, link) {
+		if (!ipmi_async_kind(r->kind) || r->context != context)
+			continue;
+		/* READ I+3bb0: legacy simple response supplies method zero.
+		 * Its unique context is sufficient; descriptor and 444 carry method. */
+		if (op != 0x444 && mode == 0 ? method != 0 : r->method != method)
+			continue;
+		if (op == 0x444 ? r->server == v : r->connection == v->connection)
+			break;
+	}
+	if (r == NULL) { error = ENOENT; goto out; }
+	if (op == 0x444) {
+		if (r->callback_done || r->state == IPMI_QUEUED ||
+		    r->state == IPMI_DELIVERING) { error = ENOENT; goto out; }
+	} else {
+		if (r->kind != (mode == 0 ? 0x53U : 0x43U)) { error = EINVAL; goto out; }
+		if (op == 0x242) {
+			if (r->state != IPMI_DELIVERED) { error = ENOENT; goto out; }
+			if (length > r->reply_capacity) { error = EMSGSIZE; goto out; }
+		} else {
+			if (r->consumed) { error = ENOENT; goto out; }
+			if (r->state != IPMI_DONE) { error = EAGAIN; goto out; }
+			if (g.count != r->outputs) { error = EINVAL; goto out; }
+			for (i = 0; i < g.count; i++)
+				if (buffers[i].capacity < r->actual[i]) {
+					error = EBADMSG; goto out;
+				}
+		}
+	}
+	/* Callback return may race a worker's response copy. It has separate
+	 * ownership so the dispatcher's one 444 cannot be lost to copy EBUSY. */
+	if (op == 0x444) {
+		if (r->callback_busy) { error = EBUSY; goto out; }
+		r->callback_busy = true;
+	} else {
+		if (r->reply_busy) { error = EBUSY; goto out; }
+		r->reply_busy = true;
+	}
+	r->refs++;
+	mtx_unlock(&d->lock);
+	error = 0;
+	pos = 0;
+	if (op == 0x242) {
+		for (i = 0; i < a.count && error == 0; i++) {
+			error = ipmi_in(data[i].data, r->scratch + pos, data[i].size);
+			pos += data[i].size;
+		}
+	} else if (op == 0x243) {
+		for (i = 0; i < g.count && error == 0; i++) {
+			error = ipmi_out(r->reply + pos, buffers[i].data, r->actual[i]);
+			pos += r->actual[i];
+			if (error == 0)
+				error = ipmi_out(&r->actual[i], g.buffers + i * sizeof(*buffers) +
+				    offsetof(struct sce_ipmi_buffer, actual), 8);
+		}
+		if (error == 0)
+			error = ipmi_out(&r->result, g.result, 4);
+	}
+	if (error == 0)
+		error = ipmi_out(&zero, result, 4);
+	mtx_lock(&d->lock);
+	if (op == 0x444)
+		r->callback_busy = false;
+	else
+		r->reply_busy = false;
+	if (error == 0 && op != 0x243 && !r->connection->live)
+		error = ECONNRESET;
+	if (error == 0) {
+		if (op == 0x444)
+			r->callback_done = true;
+		else if (op == 0x242) {
+			memcpy(r->reply, r->scratch, length);
+			r->outputs = a.count;
+			for (i = 0; i < a.count; i++)
+				r->actual[i] = data[i].size;
+			ipmi_finish(r, 0, a.result);
+			if (r->event_index != UINT32_MAX)
+				r->connection->flags[r->event_index] |= r->event_bits;
+		} else
+			r->consumed = true;
+		if (r->callback_done && r->consumed)
+			ipmi_unpublish_request(r);
+	}
+	cv_broadcast(&d->changed);
+	ipmi_request_drop(r);
+out:
+	mtx_unlock(&d->lock);
+	return (error);
+unsupported:
+	sce_unsupported(td, "ipmi async result", "mode %u", mode);
+	return (ENOSYS);
+}
+
 static int
 ipmi_disconnect(struct sce_ipmi_owner *o, struct ipmi_object *client,
     uint64_t arg, uint64_t result)
@@ -1278,6 +1553,7 @@ ipmi_disconnect(struct sce_ipmi_owner *o, struct ipmi_object *client,
 	else if (ipmi_busy(c))
 		error = EBUSY;
 	else {
+		c->disconnecting = true;
 		ipmi_enqueue(r);
 		started = true;
 		error = ipmi_await(r, deadline);
@@ -1367,7 +1643,8 @@ fail:
 /* C46 seq 12–62: 1/21 AND, 2/22 OR; 0x20 consumes requested
  * bits only on satisfaction. Both success and failure expose the whole word.
  * Copy failure rollback and disconnect ECONNRESET are DESIGN, not retail facts.
- * NULL/infinite waits and unmeasured modes remain unsupported. */
+ * ASSUMED: 0x10 clears the whole word, matching ordinary userspace EVF
+ * conventions; NULL is an interruptible infinite wait. See step57. */
 static int
 ipmi_flags(struct thread *td, struct ipmi_object *v, uint32_t op,
     uint64_t arg, uint64_t result)
@@ -1379,7 +1656,7 @@ ipmi_flags(struct thread *td, struct ipmi_object *v, uint32_t op,
 	bool ready = false;
 	int error, copy_error, zero = 0;
 
-	if ((error = ipmi_in(arg, a, op == 0x493 ? 16 :
+	if ((error = ipmi_in(arg, a, op == 0x242 ? 32 : op == 0x493 ? 16 :
 	    op == 0x491 ? 32 : 40)) != 0)
 		return (error);
 	/* Index/mode are u32 followed by ABI padding (S22 READ). */
@@ -1390,15 +1667,11 @@ ipmi_flags(struct thread *td, struct ipmi_object *v, uint32_t op,
 		return (ENOSYS);
 	}
 	if (op != 0x493 && a[2] != 1 && a[2] != 2 &&
-	    a[2] != 0x21 && a[2] != 0x22) {
+	    a[2] != 0x11 && a[2] != 0x12 && a[2] != 0x21 && a[2] != 0x22) {
 		sce_unsupported(td, "ipmi flags", "mode %#jx", (uintmax_t)a[2]);
 		return (ENOSYS);
 	}
 	if (op == 0x490) {
-		if (a[4] == 0) {
-			sce_unsupported(td, "ipmi flags", "unmeasured infinite wait");
-			return (ENOSYS);
-		}
 		if ((error = ipmi_deadline(a[4], &deadline)) != 0)
 			return (error);
 	}
@@ -1420,7 +1693,10 @@ ipmi_flags(struct thread *td, struct ipmi_object *v, uint32_t op,
 			ready = (a[2] & 0xf) == 1 ?
 			    (bits & a[1]) == a[1] : (bits & a[1]) != 0;
 			if (ready) {
-				if ((a[2] & 0x20) != 0) {
+				if ((a[2] & 0x10) != 0) {
+					consumed = bits;
+					c->flags[a[0]] = 0;
+				} else if ((a[2] & 0x20) != 0) {
 					consumed = bits & a[1];
 					c->flags[a[0]] &= ~consumed;
 				}
@@ -1462,7 +1738,8 @@ out:
  * Empty EAGAIN and short-buffer EBADMSG leave result/actual untouched;
  * short-buffer preserves the head. 253's immediate success leaves timeout
  * unchanged. No captured 251, full-queue, zero-length or EFAULT policy exists.
- * Keep 251 ENOSYS; use bounded accounting and transactional copies as DESIGN. */
+ * ASSUMED 251: interruptible wait, absolute deadline, remaining microseconds;
+ * retain the measured 252 FIFO/short-buffer behavior. */
 static int
 ipmi_message(struct thread *td, struct ipmi_object *v, uint32_t op,
     uint64_t arg, uint64_t result)
@@ -1471,12 +1748,13 @@ ipmi_message(struct thread *td, struct ipmi_object *v, uint32_t op,
 	struct ipmi_connection *c;
 	struct ipmi_queue *q;
 	struct ipmi_message *m = NULL;
-	uint64_t a[4] = {0}, length;
+	uint64_t a[5] = {0}, length;
+	sbintime_t deadline = 0;
 	size_t charge = 0;
-	bool send = op != 0x252, reserved = false;
-	int error, zero = 0;
+	bool send = op == 0x253 || op == 0x254, reserved = false;
+	int error, copy_error, zero = 0;
 
-	if ((error = ipmi_in(arg, a, op == 0x254 ? 24 : 32)) != 0)
+	if ((error = ipmi_in(arg, a, op == 0x251 ? 40 : op == 0x254 ? 24 : 32)) != 0)
 		return (error);
 	a[0] = (uint32_t)a[0]; /* u32 index; ignore ABI padding */
 	length = send ? a[2] : a[3];
@@ -1486,6 +1764,8 @@ ipmi_message(struct thread *td, struct ipmi_object *v, uint32_t op,
 	}
 	if (length > IPMI_PAYLOAD)
 		return (EINVAL);
+	if (op == 0x251 && (error = ipmi_deadline(a[4], &deadline)) != 0)
+		return (error);
 	mtx_lock(&d->lock);
 	c = v->connection;
 	if (c == NULL || !c->established) { error = ENOTCONN; goto out; }
@@ -1520,6 +1800,18 @@ ipmi_message(struct thread *td, struct ipmi_object *v, uint32_t op,
 			cv_broadcast(&d->changed);
 		}
 	} else {
+		for (;;) {
+			if (!c->live) { error = ECONNRESET; goto receive_error; }
+			if (!STAILQ_EMPTY(&q->messages) && !q->busy)
+				break;
+			if (op == 0x252) {
+				error = q->busy ? EBUSY : EAGAIN;
+				goto drop;
+			}
+			error = ipmi_wait(d, deadline);
+			if (error != 0)
+				goto receive_error;
+		}
 		m = STAILQ_FIRST(&q->messages);
 		if (m == NULL) { error = EAGAIN; goto drop; }
 		if (length < m->length) { error = EBADMSG; m = NULL; goto drop; }
@@ -1531,6 +1823,8 @@ ipmi_message(struct thread *td, struct ipmi_object *v, uint32_t op,
 		error = ipmi_out(m->data, a[1], length);
 		if (error == 0)
 			error = ipmi_out(&length, a[2], sizeof(length));
+		if (error == 0 && op == 0x251)
+			error = ipmi_remaining(a[4], deadline);
 		if (error == 0)
 			error = ipmi_out(&zero, result, 4);
 		mtx_lock(&d->lock);
@@ -1543,6 +1837,14 @@ ipmi_message(struct thread *td, struct ipmi_object *v, uint32_t op,
 			m = NULL; /* DESIGN: failed copies retain the head */
 		cv_broadcast(&d->changed);
 	}
+	goto release_message;
+receive_error:
+	mtx_unlock(&d->lock);
+	copy_error = ipmi_remaining(a[4], deadline);
+	mtx_lock(&d->lock);
+	if (copy_error != 0)
+		error = copy_error;
+release_message:
 	/* Free outside the mutex while our connection ref pins the payer. */
 	mtx_unlock(&d->lock);
 	free(m, M_IPMI);
@@ -1609,8 +1911,9 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 	case 0: case 1: case 2: case 3: case 4: case 5:
 	case 0x201: case 0x202: case 0x212: case 0x222:
 	case 0x400: case 0x310: case 0x320: case 0x232: case 0x520:
+	case 0x241: case 0x242: case 0x243: case 0x444:
 	case 0x490: case 0x491: case 0x493:
-	case 0x252: case 0x253: case 0x254:
+	case 0x251: case 0x252: case 0x253: case 0x254:
 	case 0x302: case 0x465: case 0x466: case 0x467: case 0x468:
 		break;
 	default:
@@ -1621,9 +1924,9 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 	 * pointer block. Other short blocks are rejected, never overread. */
 	size_t needed = op == 0 || op == 2 || op == 0x202 || op == 0x232 ? 24 :
 	    op == 4 ? 16 : op == 0x201 || op == 0x400 ? 32 :
-	    op == 0x490 ? 40 : op == 0x491 || op == 0x252 || op == 0x253 ? 32 :
-	    op == 0x493 ? 16 : op == 0x254 ? 24 : op == 0x320 ? 48 :
-	    op == 0x212 || op == 0x222 ? 4 :
+	    op == 0x490 || op == 0x251 || op == 0x243 ? 40 : op == 0x491 || op == 0x252 || op == 0x253 ? 32 :
+	    op == 0x242 ? 32 : op == 0x493 ? 16 : op == 0x254 ? 24 : op == 0x320 || op == 0x241 ? 48 :
+	    op == 0x212 || op == 0x222 || op == 0x444 ? 4 :
 	    op == 0x310 || op == 0x302 || (op >= 0x465 && op <= 0x468) ? 8 : 0;
 	if (uap->args_size < needed && !((op == 0 || op == 2) && uap->args_size == 23))
 		return (EINVAL);
@@ -1644,9 +1947,9 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 	}
 	/* Reply-to-connect uses a CLIENT KID belonging to the peer; the
 	 * handshake path separately verifies the owning server relationship. */
-	enum ipmi_type type = op == 1 || op == 0x201 || op == 0x202 || op == 0x466 ?
+	enum ipmi_type type = op == 1 || op == 0x201 || op == 0x202 || op == 0x466 || op == 0x444 ?
 	    IPMI_SERVER : op == 5 || op == 0x232 || op == 0x302 || op == 0x465 ||
-	    op == 0x468 || op == 0x493 || op == 0x253 || op == 0x254 ?
+	    op == 0x468 || op == 0x242 || op == 0x493 || op == 0x253 || op == 0x254 ?
 	    IPMI_SESSION : IPMI_CLIENT;
 	if (v->type != type) { error = EINVAL; goto unlock; }
 	v->refs++;
@@ -1694,6 +1997,9 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 		error = ipmi_handshake(o, v, op, arg, result); break;
 	case 0x320: error = ipmi_invoke(td, o, v, arg, result); break;
 	case 0x232: error = ipmi_reply(td, v, arg, result); break;
+	case 0x241: error = ipmi_async_submit(td, o, v, arg, result); break;
+	case 0x242: case 0x243: case 0x444:
+		error = ipmi_async_result(td, v, op, arg, result, uap->cookie); break;
 	case 0x310: error = ipmi_disconnect(o, v, arg, result); break;
 	case 0x202:
 		error = ipmi_in(arg, wake, sizeof(wake));
@@ -1706,7 +2012,7 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 		break;
 	case 0x490: case 0x491: case 0x493:
 		error = ipmi_flags(td, v, op, arg, result); break;
-	case 0x252: case 0x253: case 0x254:
+	case 0x251: case 0x252: case 0x253: case 0x254:
 		error = ipmi_message(td, v, op, arg, result); break;
 	case 0x520: error = ipmi_control(v, 0xa0, result); break;
 	default: /* Small metadata getters needed by the dispatcher. */

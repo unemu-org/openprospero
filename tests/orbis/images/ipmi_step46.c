@@ -212,7 +212,7 @@ static int server(void)
     }
     int ok=1;
     for(unsigned k=0;k<2;k++) {
-        ok &= !simple(5,kids[k]);put32(objects[k]+8,(unsigned)-1);
+        ok &= simple(5,kids[k])==ENOENT;put32(objects[k]+8,(unsigned)-1);
         if(public_mode)api.session_dtor(objects[k]);
     }
     ok &= !simple(1,server);check(ok,"ipmi c46 server teardown");return fails;

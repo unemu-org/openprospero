@@ -101,3 +101,12 @@ int diag(int *pid,uint32_t *kid,size_t *size,uint64_t *record) {
  return diag_fired;
 }
 int owner(int actor) { return actors[actor].sp.ipmi!=0; }
+int probe_cookie(int actor,uint32_t op,uint32_t kid,void *arg,size_t n,int32_t *result,uint64_t cookie) {
+ struct orbis_ipmimgr_call_args u={op,kid,result,arg,n,cookie};
+ current=&actors[actor].td;
+ return sys_orbis_ipmimgr_call(current,&u);
+}
+unsigned objects(int actor) {
+ struct sce_ipmi_owner *o=actors[actor].sp.ipmi;struct sce_ipmi_domain *d=o->domain;
+ mtx_lock(&d->lock);unsigned n=o->objects;mtx_unlock(&d->lock);return n;
+}

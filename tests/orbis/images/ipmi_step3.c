@@ -133,7 +133,7 @@ static int server(int handle)
         if(error){note("public create",(unsigned)error);return 81;}
         out("IPMI-READY\n");
         check(!dispatch(server_object,scratch,sizeof(scratch)),"ipmi step3 original dispatcher");
-        check(!simple(5,*(int *)(session_memory+8)),"ipmi step3 destroy session");
+        check(simple(5,*(int *)(session_memory+8))==ENOENT,"ipmi step3 destroy session");
         *(int *)(session_memory+8)=-1;
         int (*destroy)(void *)=symbol(handle,"_ZN4IPMI4impl10ServerImpl7destroyEv");
         check(!destroy(server_object),"ipmi step3 destroy server");
@@ -173,7 +173,7 @@ static int server(int handle)
                 int zero=0;check(!call(0x222,c.kid,&zero,4,&r),"ipmi step3 disconnect reply");break;
             } else return 88;
         }
-        check(!simple(5,session_kid),"ipmi step3 destroy session");
+        check(simple(5,session_kid)==ENOENT,"ipmi step3 destroy session");
         check(!simple(1,server_kid),"ipmi step3 destroy server");
     }
     check(deliveries==27,"ipmi step3 exactly once callbacks");

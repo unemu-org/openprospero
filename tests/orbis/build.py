@@ -1099,7 +1099,7 @@ def main():
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
                  "parallel_orbis", "process_suspend", "privileged", "clocks", "boundaries", "start_syscalls", "thr_prio",
                  "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "dmem_gpu", "sandbox_path",
-                 "fs_sandbox_type", "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "ipmi_step46", "jail_priv",
+                 "fs_sandbox_type", "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "ipmi_step46", "ipmi_step57", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
                  "freebsd_cleanup_guest", "evf", "sema", "net_init", "regmgr", "start_stubs", "dipsw", "metadbg", "av_devices", "npdrm", "icc", "devact", "hid", "devctl", "nmount", "app_sandbox", "mempool", "fpu", "cpusets", "vnet"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
@@ -1108,7 +1108,7 @@ def main():
                           ["-DTEST_COMPILED_SDK=0x01000051"] if name == "sysctl_sony" else [])
         os.replace(exe, os.path.join(dest, name))
 
-    for name in ("ipmi_step3", "ipmi_step46"):
+    for name in ("ipmi_step3", "ipmi_step46", "ipmi_step57"):
         public = build_ipmi_public(cc, lld, a.orbsdk, objdir, name)
         os.replace(public, os.path.join(dest, name + "_public"))
 

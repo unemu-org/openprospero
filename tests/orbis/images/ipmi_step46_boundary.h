@@ -1,7 +1,7 @@
 /* Uncaptured operations retain ENOSYS after the C46 seq 1–87 replay. */
 static void step46_boundary(int kid,void *object,int handle,int session)
 {
-    static const unsigned client_ops[]={0x492,0x251};
+    static const unsigned client_ops[]={0x492};
     static const unsigned session_ops[]={0x255,0x456,0x457};
     const unsigned *ops=session ? session_ops : client_ops;
     unsigned count=session ? sizeof(session_ops)/sizeof(*ops) : sizeof(client_ops)/sizeof(*ops);

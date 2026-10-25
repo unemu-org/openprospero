@@ -227,7 +227,7 @@ def step3_ok(out, rc_of, public=False):
             and got.count('ipmi step3 excess response retained') == 2
             and got.count('ipmi step3 faulting reply retained') == 2
             and got.count('ipmi step3 r41 shape gets own reply') == 1
-            and got.count('ipmi step46 raw unresolved preserves outputs') == 5
+            and got.count('ipmi step46 raw unresolved preserves outputs') == 4
             and {'ipmi step3 exactly once callbacks', 'ipmi step3 disconnect',
                  'ipmi step3 destroy client', 'ipmi step3 destroy session',
                  'ipmi step3 destroy server'} <= set(got)
@@ -311,3 +311,73 @@ def check_step46(r, rc_of, jail='', title=None):
     out = r.sh(public_step46_command(jail), timeout=50)
     r.image('tests/orbis/images/ipmi_step46.c', out)
     r.check(name, step46_ok(out, rc_of), out)
+
+
+def step57_command(scenario='normal', public=False):
+    image = './ipmi_step57_public' if public else './ipmi_step57'
+    suffix = ' public' if public else ''
+    cmd = (PRELUDE + '\nmkfifo "$p.go" "$p.client"; exec 3<>"$p.go"; exec 4<>"$p.client"\n'
+           + f'{image} server {scenario}{suffix} >"$p.s" 2>&1 & s=$!\n'
+           + 'waitline IPMI-57-READY "$p.s"\n'
+           + f'{image} client {scenario}{suffix} >"$p.c" 2>&1 & c=$!\n')
+    if scenario != 'normal':
+        cmd += 'waitline IPMI-57-DELIVERED "$p.s"\nwaitline IPMI-57-WAITING "$p.c"\nwaitblocked "$c"\n'
+        if scenario.endswith('serverdeath'):
+            cmd += 'kill -KILL "$s"; wait "$s"; echo killed-server-rc=$?; s=\necho server-rc=0\n'
+        elif scenario.endswith('clientdeath'):
+            cmd += ('kill -KILL "$c"; wait "$c"; echo killed-client-rc=$?; c=\necho client-rc=0\n'
+                    "printf '\\001\\000\\000\\000' >&3\n")
+        else:
+            cmd += ('kill -USR1 "$c"\nwaitline IPMI-57-INTERRUPTED "$p.c"\n'
+                    'wait "$c"; echo client-rc=$?; c=\n'
+                    "printf '\\001\\000\\000\\000' >&3\n")
+    return (cmd + '[ -z "$c" ] || { wait "$c"; echo client-rc=$?; c=; }\n'
+            '[ -z "$s" ] || { wait "$s"; echo server-rc=$?; s=; }\ncat "$p.s" "$p.c"\n)')
+
+
+def step57_ok(out, rc_of, scenario='normal', public=False):
+    got = markers(out)
+    if ('FAIL' in out or rc_of(out).get('client-rc') != 0
+            or rc_of(out).get('server-rc') != 0):
+        return False
+    if scenario == 'normal':
+        counts = {'ipmi step57 async framing': 2 if public else 4,
+                  'ipmi step57 async fault retained': 1 if public else 2,
+                  'ipmi step57 async computed result': 2 if public else 4}
+        required = {'ipmi step57 mode12 null wait', 'ipmi step57 mode12 clears word',
+                    'ipmi step57 queue timeout', 'ipmi step57 blocking queue wake',
+                    'ipmi step57 short queue retains head', 'ipmi step57 queue fault retains head',
+                    'ipmi step57 128 delete before reply', 'ipmi step57 128 disconnects complete',
+                    'ipmi step57 destroy client', 'ipmi step57 destroy server'}
+        return required <= set(got) and all(got.count(k) == n for k, n in counts.items())
+    if scenario.endswith('serverdeath'):
+        return (rc_of(out).get('killed-server-rc') == 137
+                and {'ipmi step57 queue death wakes', 'ipmi step57 destroy client'} <= set(got))
+    required = {'ipmi step57 peer death reclaimed session', 'ipmi step57 destroy server'}
+    if scenario.endswith('clientdeath'):
+        return rc_of(out).get('killed-client-rc') == 137 and required <= set(got)
+    required |= {'ipmi EINTR in signal mcontext', 'ipmi step57 queue signal preserves outputs',
+                 'ipmi step57 destroy client'}
+    return required <= set(got)
+
+
+def check_step57(r, rc_of, jail='', title=None):
+    pre = jail + ' ' if jail else ''
+    counter = "vmstat -m | awk '$1 == \"sce_ipmi\" { print \"ipmi-inuse=\" $2 }'"
+    for scenario in ('normal', 'queue-signal', 'queue-clientdeath', 'queue-serverdeath',
+                     'flag-clientdeath', 'flag-serverdeath'):
+        before = rc_of(r.sh(counter)).get('ipmi-inuse')
+        out = r.sh(pre + 'timeout -k 2 40 sh -c ' + shell_quote(step57_command(scenario)), timeout=55)
+        after = rc_of(r.sh(counter)).get('ipmi-inuse')
+        r.image('tests/orbis/images/ipmi_step57.c', out)
+        r.check('IPMI step57: ' + scenario, step57_ok(out, rc_of, scenario)
+                and before is not None and after == before, out)
+    name = 'IPMI step57: original async, flag and blocking get wrappers'
+    if not title or not title.get('staged'):
+        r.skip(name, 'Sony firmware/title inputs absent; set OP_PS4_FW and ORBIS_KIT_DIR')
+        return
+    before = rc_of(r.sh(counter)).get('ipmi-inuse')
+    out = r.sh(public_command(jail, step57_command(public=True)), timeout=50)
+    after = rc_of(r.sh(counter)).get('ipmi-inuse')
+    r.check(name, step57_ok(out, rc_of, public=True)
+            and before is not None and after == before, out)
