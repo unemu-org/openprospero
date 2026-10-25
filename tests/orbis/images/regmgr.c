@@ -55,7 +55,7 @@ int main(void)
             ok &= untouched(buf, 16) && untouched(buf + 16 + p->size, sizeof buf - 16 - p->size);
         }
     }
-    check(ok, "532 policy current and initial bytes for all 628 keys with guards");
+    check(ok, "532 policy current and initial bytes for every admitted key with guards");
     ok = 1;
     const unsigned lengths[] = {0, 3, 8};
     for (unsigned i = 0; i < 3; i++) {

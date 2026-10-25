@@ -121,7 +121,7 @@ def gen(policy):
              f"#define SCE_REGMGR_NPOLICIES {len(policy['keys'])}",
              f'#define SCE_REGMGR_FIRMWARE "{policy["firmware"]}"']
     # Share identical byte arrays (including their zero padding), rather than
-    # reserving two maximum-sized buffers for each of the 628 keys.
+    # reserving two maximum-sized buffers for every policy key.
     arrays = {}
     for k in policy["keys"]:
         for field in ("initial", "current"):

@@ -5,7 +5,7 @@
 #ifndef _SCE_REGMGR_POLICY_H_
 #define _SCE_REGMGR_POLICY_H_
 #define SCE_REGMGR_MAX_SIZE 1024
-#define SCE_REGMGR_NPOLICIES 628
+#define SCE_REGMGR_NPOLICIES 676
 #define SCE_REGMGR_FIRMWARE "ps4-11.00"
 static const unsigned char sce_regmgr_bytes_0[4] = { 0x01, 0x00, 0x10, 0x01 };
 static const unsigned char sce_regmgr_bytes_1[4] = { 0x01, 0x10, 0x50 };
@@ -1448,6 +1448,150 @@ static const struct sce_regmgr_policy sce_regmgr_policies[] = {
 	/* measured */
 	{ 0x64030000U, 0, 4, 1,
 	    sce_regmgr_bytes_0, sce_regmgr_bytes_2 },
+	/* measured */
+	{ 0x64800100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64800200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64800300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x64810100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64810200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64810300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x64820100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64820200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64820300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x64830100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64830200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64830300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x64840100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64840200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64840300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x64850100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64850200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64850300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x64860100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64860200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64860300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x64870100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64870200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64870300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x64880100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64880200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64880300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x64890100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64890200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x64890300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x648a0100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648a0200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648a0300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x648b0100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648b0200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648b0300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x648c0100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648c0200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648c0300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x648d0100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648d0200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648d0300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x648e0100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648e0200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648e0300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
+	/* measured */
+	{ 0x648f0100U, 1, 17, 0,
+	    sce_regmgr_bytes_22, sce_regmgr_bytes_22 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648f0200U, 2, 6, 0,
+	    sce_regmgr_bytes_53, sce_regmgr_bytes_53 },
+	/* assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console */
+	{ 0x648f0300U, 2, 8, 0,
+	    sce_regmgr_bytes_13, sce_regmgr_bytes_13 },
 	/* measured */
 	{ 0x6e010000U, 0, 4, 1,
 	    sce_regmgr_bytes_0, sce_regmgr_bytes_2 },

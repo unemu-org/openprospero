@@ -26,11 +26,24 @@ source = "measured"
 class Policy(unittest.TestCase):
     def test_repository_and_markers(self):
         p = R.from_repo(REPO)
-        self.assertEqual(len(p["keys"]), 628)
+        # The original constant-only survey plus the explicitly admitted 16 slots.
+        companion = {0x64800100 + slot * 0x10000 + field * 0x100: (kind, size)
+                     for slot in range(16)
+                     for field, kind, size in ((0, 1, 17), (1, 2, 6), (2, 2, 8))}
+        self.assertEqual(len(p["keys"]), 628 + len(companion))
+        self.assertEqual({k["id"]: (k["type"], k["size"]) for k in p["keys"]
+                          if k["id"] in companion}, companion)
         self.assertEqual((REPO / R.HEADER).read_text(), R.gen(p))
         for k in p["keys"]:
             self.assertEqual(len(k["initial"]), k["size"])
             self.assertEqual(len(k["current"]), k["size"])
+            if k["id"] in companion:
+                self.assertFalse(k["marker"])
+                self.assertEqual(k["initial"], bytes(k["size"]))
+                self.assertEqual(k["current"], bytes(k["size"]))
+                self.assertEqual(k["source"] == "measured", k["type"] == 1)
+                if k["type"] == 2:
+                    self.assertTrue(k["source"].startswith("assumed: "))
         # Independent of the policy file: an ordinary read never returns a marker, and only
         # the three measured exceptions of the survey have a non-zero current marker key.
         marker = {0: b"\x01\0\x10\x01", 1: b"\x01", 2: b"\x01\0\x10\x01\0\0\x02\x01"}

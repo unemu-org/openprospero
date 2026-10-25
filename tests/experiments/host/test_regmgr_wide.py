@@ -17,7 +17,7 @@ import regmgr_keys as keys
 HERE = Path(__file__).resolve().parent
 
 
-def fixture(fields):
+def fixture(fields, methods=()):
     """Minimal ECMA-335 streams, with integer constants belonging to Field rows."""
     strings, blobs, fieldrows, constrows = bytearray(b'\0'), bytearray(b'\0'), b'', b''
     for row, (name, value) in enumerate(fields, 1):
@@ -25,8 +25,16 @@ def fixture(fields):
         strings += name.encode() + b'\0'
         constrows += struct.pack('<HHH', 0x09, row << 2, len(blobs))
         blobs += b'\x04' + struct.pack('<I', value)
-    table = struct.pack('<IBBBBQQII', 0, 2, 0, 0, 1, (1 << 4) | (1 << 11), 0,
-                        len(fields), len(fields)) + fieldrows + constrows
+    methodrows = b''
+    for name, signature in methods:
+        methodrows += struct.pack('<IHHHHH', 0x2050, 0, 0x86, len(strings), len(blobs), 1)
+        strings += name.encode() + b'\0'
+        blobs += bytes([len(signature)]) + signature
+    counts = [(4, len(fields)), (6, len(methods)), (11, len(fields))]
+    counts = [(t, n) for t, n in counts if n]
+    table = struct.pack('<IBBBBQQ', 0, 2, 0, 0, 1, sum(1 << t for t, _ in counts), 0)
+    table += b''.join(struct.pack('<I', n) for _, n in counts)
+    table += fieldrows + methodrows + constrows
     streams = [('#~', table), ('#Strings', strings), ('#Blob', blobs)]
     root = b'BSJB' + struct.pack('<HHII', 1, 1, 0, 4) + b'v1\0\0' + struct.pack('<HH', 0, 3)
     offset = len(root) + sum(8 + ((len(name) + 4) & ~3) for name, _ in streams)

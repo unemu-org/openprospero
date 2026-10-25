@@ -23,6 +23,12 @@ Services communicate through their transports, which the kernel handles natively
   once in `contracts/orbis/firmware.toml`; a policy for another firmware is refused (op-mol.39).
   - The values come from a read-only console survey with the original libSceRegMgr getters
     (628 keys). Nothing comes from the retail kernel (ADR-000, amendment 2026-10-23).
+  - **Amendment 2026-10-25 (op-mol.69, `docs/research/t2-regmgr.md`):** the survey covered only
+    constant keys; 41 slot-indexed families (4,234 keys) were missing. ShellUI needs
+    `COMPANION_01..16` (model, mac_address, reg_date): 48 keys added, models measured empty,
+    binaries ASSUMED zero (their bytes are not recorded). Other indexed families are added only
+    when the firmware path needs them, each survey approved by the owner; personal families such
+    as `USER_01_16` are never surveyed for values.
   - Initial-value reads return the measured initial value, or the measured marker for keys
     without one. Ordinary reads return what a fresh console returns: the initial value, or the
     measured current value for marker keys. One console secret is excluded and the nickname is

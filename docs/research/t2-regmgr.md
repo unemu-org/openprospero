@@ -1032,6 +1032,124 @@ values of ordinary keys, with a private review of which string/binary initials a
 factory data and which are console state; marker keys need another source (their
 consumers' fallbacks or explicit T2 boot values) and must not be seeded with the marker.
 
+### Indexed-family omission and COMPANION follow-up (2026-10-25)
+
+**READ / MEASURED-LOCAL, op-mol.69 part 1:** the 628-key survey above covered
+constant-field keys only. Indexed keys are **MethodDef accessors**, not Field/Constant
+rows, so the old `constants()` → `triples()` join never saw their `ENT_KEY_*` names.
+Their `ENT_TYP_*`, `ENT_SIZ_*`, and family `ENT_MIN_*`/`ENT_MAX_*` are constants;
+the orphaned types/sizes were silently ignored. The embedded managed PE bodies are
+stubs, so reading their MethodDef RVA does not recover the IDs. The ELF contains the
+native AOT implementations. This explains the missing COMPANION policy keys behind
+ShellUI's `init_system.cpp(692)` failure (`0x800d0203`, S24 r72-s26); it does not
+establish any current or initial retail values for them.
+
+The same userspace module/hash as above has **266 missing field templates in 41
+indexed families**, expanding to **4,234 omitted keys** (3,294 int, 512 string,
+428 binary). Including the original constants gives **4,862 keys** (3,768 int,
+631 string, 463 binary), maximum size **2,000**. The inventory treats each nested
+USER category as a family, matching its own MIN/MAX pair. It includes REGISTRY,
+HDD write statistics, USER and its 23 subcategories, audio levels, Bluetooth,
+Wi-Fi cache, VR tracker/sensor, GLS dummy SF, all four REMOTEPLAY families,
+COMPANION, PRJSP wakeup auth, unlicensed pads, and development savedata.
+
+The generator keeps the **default constant-only list and its historical batch indices**.
+`--indexed` explicitly includes every supported indexed accessor; `--family NAME`
+selects only that family's slots. It joins MethodDef order to the unique Mono AOT
+rel32-call address table, then validates the complete affine leaf implementation,
+unsigned slot bounds, matching category accessor, MIN/MAX, signature, type and size.
+Both `0x100` and `0x10000` slot strides occur; neither is assumed from family names.
+An unsupported body or unmatched type metadata fails indexed extraction. No firmware
+is executed and no category or neighbouring ID is promoted to a key. Local anchors:
+`read:Sce.Vsh.Registry.dll.sprx@11.00#0x74e8` (method-address table),
+`#0x6760/#0x6780/#0x67a0` (COMPANION field accessors; ELF VAs
+`0x2760/0x2780/0x27a0`).
+
+Generate the **complete field-by-field missing-family list**, with first/last IDs,
+stride, slot count, type and size, outside the source repository:
+
+```bash
+python3 tests/experiments/host/regmgr_keys.py --family COMPANION_01_16 \
+  --out /private/tmp/op-companion-keys/t2_regmgr_keys.generated.h \
+  --inventory /private/tmp/op-companion-keys/indexed-families.tsv
+```
+
+The TSV contains all 266 omitted field templates, regardless of `--family`; for each
+row its exact IDs are `first_id + slot * stride`, `0 <= slot < slots`. The TSV and
+generated headers are local metadata artifacts, never checked in. This command emits
+48 COMPANION triples (16 strings and 32 binary keys); it makes no console connection.
+
+[`t2_regmgr_companion.c`](../../tests/experiments/t2_regmgr_companion.c) reads exactly:
+
+| Names (every slot `01` through `16`) | Exact ID (`slot = 0..15`) | Type / capacity |
+|---|---|---|
+| `COMPANION_01..16_model` | `0x64800100 + slot * 0x10000` | string / 17 |
+| `COMPANION_01..16_mac_address` | `0x64800200 + slot * 0x10000` | binary / 6 |
+| `COMPANION_01..16_reg_date` | `0x64800300 + slot * 0x10000` | binary / 8 |
+
+For each key it calls the original type-specific getter and InitVal getter, resolved
+by symbol name on the already-loaded `libSceRegMgr.sprx` handle. There are **no integer
+fields**. Each read records only ID/current-or-initial selector, rc and saved errno;
+strings also record bounded length, exact equality to `"\x01"`, and emptiness. A length
+of 17 means no NUL in capacity; `-1` classifications mean failure or damaged guards.
+Empty/marker checks ignore bytes after NUL. No string content, binary bytes, hashes,
+or current/initial binary comparisons are logged, even when a failed getter writes
+output. Errno is cleared immediately before each call and captured immediately after.
+
+The probe has 16-byte guards, checks the unused buffer tail, and stops before another
+getter on any guard change. Output is bounded to **96 read records plus setup/done**;
+the title host enforces its 60-second budget. The only raw syscalls are read-only
+module queries 592/608. There are no identity queries, module loads, lifecycle calls,
+raw RegMgr calls, setters, or policy changes. The probe needs no generated header and
+is registered automatically by the existing host CMake glob.
+
+**MEASURED-LOCAL:** `test_regmgr_companion.py` uses synthetic metadata/AOT fixtures and
+getter doubles to check both strides, table-driven method association, fail-closed
+validation, all 96 exact calls/capacities, error handling, marker/empty/nonterminated
+strings, redaction, guard stops and setup failures. `test_regmgr_wide.py` retains
+coverage of the original constant-only mode. Both the payload build via
+`ps4-abi run t2_regmgr_companion --no-send` (including no relocations/writable-data
+checks) and the host CMake build with `-Wall -Wextra -Werror` passed. Build outputs
+are under `/private/tmp/op-companion-payload/build` and `/private/tmp/op-companion-host`.
+Part 1 made no console run or value claims; the supervisor's subsequent measurement
+and policy admission are recorded below.
+
+### COMPANION survey (2026-10-25)
+
+**MEASURED-CONSOLE, supervisor report; record private:** all **96** original current
+and initial getter calls over the 48 COMPANION slot keys returned **rc 0**. Every
+`COMPANION_01..16_model` current and initial string had length **0**, was empty, and
+was **not** the `"\x01"` marker. The `mac_address` and `reg_date` getters succeeded;
+their bytes were deliberately not recorded. Success does not establish binary values.
+
+The owner's policy admits precisely these **48 indexed keys**, in addition to the
+628 constant-only keys: **676 keys / 1,352 current-and-initial reads**. Empty model
+initials are measured. Zero-filled MAC/date initials remain explicitly **assumed**
+for an unpaired console; they are not inferred measurements. Generation preserves
+these source labels and uses the same exact-match lookup for indexed and constant
+IDs. Metadata cross-checks must include the expanded COMPANION triples, rather than
+requiring every admitted ID to be a constant field.
+
+The metadata-only inventory found **41 omitted families, 266 field templates and
+4,234 indexed keys**; it is an inventory, not authorization to read their values.
+`USER_01_16`, all its subcategories, and other personal families (including account,
+network credential and pairing records) are explicitly **out of any future value
+survey**. Only a family required by an observed firmware path may be proposed for
+measurement, and **each family requires the owner's explicit approval** before any
+console read. `--indexed` supports metadata enumeration only; do not feed its full
+output to the value-dumping wide probe. COMPANION approval does not authorize another
+family or recording the paired-device binary contents.
+
+**MEASURED-LOCAL / VM:** policy and syscall outputs were regenerated; `syscalls.master`
+and its derivatives needed no content changes. The metadata check admitted exactly
+628 constant triples plus the 48 expanded COMPANION triples. Contracts check passed;
+host suites passed **117 contract tests, 78 experiment-host tests, and 630 Orbis tests
+(8 skips)**. A fresh module and fixtures in an isolated copy of the staged base image
+passed the focused `regmgr` group: **10/10 checks**, covering all **1,352** policy reads,
+expected partial-run exit **5**. Artifacts: `/private/tmp/op-companion-vm/run.log` and
+`/private/tmp/op-companion-guest-build/{checks.txt,results.log}`. Shared source, object
+and base-image paths were read only; this is not the full merge gate or S24 boot.
+
 ## Read-only probes and remaining measurements
 
 [`t2_regmgr_read.c`](../../tests/experiments/t2_regmgr_read.c) uses raw syscall 532 with an
@@ -1155,7 +1273,7 @@ black-box discrepancy. A later VM capture can record bounded header fields if ne
 `tools/contracts/test_regmgr.py` covers valid policy/marker/value encoding, sorting,
 current overrides, rejected encodings/types/sizes, firmware mismatch and CLI drift.
 `tests/orbis/test_sce_regmgr.py` executes the production C with copyin/copyout doubles:
-all 1,256 policy reads, guards, special ID, measured integer/NULL/capacity cases,
+all 1,352 policy reads, guards, special ID, measured integer/NULL/capacity cases,
 NonSys alias and malformed packets, missing IDs/types, faults, explicit failures and
 atomic log suppression. It also compiles the actual source against pinned FreeBSD headers.
 
@@ -1166,8 +1284,10 @@ original NonSys-to-numeric equality, short-string/NULL failures, refused origina
 setters and unchanged value. Its VM-only source is outside console-probe discovery;
 the experiment title includes it with `-DREGMGR_POLICY_GUEST=ON` (the gate's title
 builder sets this). It logs only counts and failure IDs/status, no values. Its oracle
-requires `completed 1256 edges 7 failures 0 ok 1`; no fabricated console `.expected`
-is used. A prebuilt `OP_TITLE_APP` must include this new fixture.
+requires `completed 1352 edges 7 failures 0 ok 1` for the current 676-key policy;
+the oracle derives the expected count from the policy so stale prebuilt titles fail.
+No fabricated console `.expected` is used. A prebuilt `OP_TITLE_APP` must include
+this fixture and the current generated policy.
 
 **MEASURED-LOCAL:** generator tests (4), authinfo regression tests (25), contract tests
 (83), production registry handler tests including pinned-header compilation (10), start

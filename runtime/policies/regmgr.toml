@@ -3661,6 +3661,390 @@ initial = "marker"
 source = "measured"
 
 [[key]]
+id = "0x64800100"
+name = "COMPANION_01_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x64800200"
+name = "COMPANION_01_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64800300"
+name = "COMPANION_01_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64810100"
+name = "COMPANION_02_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x64810200"
+name = "COMPANION_02_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64810300"
+name = "COMPANION_02_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64820100"
+name = "COMPANION_03_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x64820200"
+name = "COMPANION_03_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64820300"
+name = "COMPANION_03_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64830100"
+name = "COMPANION_04_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x64830200"
+name = "COMPANION_04_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64830300"
+name = "COMPANION_04_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64840100"
+name = "COMPANION_05_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x64840200"
+name = "COMPANION_05_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64840300"
+name = "COMPANION_05_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64850100"
+name = "COMPANION_06_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x64850200"
+name = "COMPANION_06_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64850300"
+name = "COMPANION_06_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64860100"
+name = "COMPANION_07_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x64860200"
+name = "COMPANION_07_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64860300"
+name = "COMPANION_07_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64870100"
+name = "COMPANION_08_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x64870200"
+name = "COMPANION_08_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64870300"
+name = "COMPANION_08_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64880100"
+name = "COMPANION_09_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x64880200"
+name = "COMPANION_09_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64880300"
+name = "COMPANION_09_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64890100"
+name = "COMPANION_10_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x64890200"
+name = "COMPANION_10_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x64890300"
+name = "COMPANION_10_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648a0100"
+name = "COMPANION_11_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x648a0200"
+name = "COMPANION_11_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648a0300"
+name = "COMPANION_11_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648b0100"
+name = "COMPANION_12_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x648b0200"
+name = "COMPANION_12_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648b0300"
+name = "COMPANION_12_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648c0100"
+name = "COMPANION_13_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x648c0200"
+name = "COMPANION_13_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648c0300"
+name = "COMPANION_13_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648d0100"
+name = "COMPANION_14_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x648d0200"
+name = "COMPANION_14_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648d0300"
+name = "COMPANION_14_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648e0100"
+name = "COMPANION_15_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x648e0200"
+name = "COMPANION_15_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648e0300"
+name = "COMPANION_15_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648f0100"
+name = "COMPANION_16_model"
+type = "str"
+size = 17
+initial = ""
+source = "measured"
+
+[[key]]
+id = "0x648f0200"
+name = "COMPANION_16_mac_address"
+type = "bin"
+size = 6
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
+id = "0x648f0300"
+name = "COMPANION_16_reg_date"
+type = "bin"
+size = 8
+initial = ""
+source = "assumed: getters measured rc 0; bytes deliberately not recorded (may identify a paired device); zero for an unpaired console"
+
+[[key]]
 id = "0x6e010000"
 name = "COREDUMP_dump_mode"
 type = "int"
