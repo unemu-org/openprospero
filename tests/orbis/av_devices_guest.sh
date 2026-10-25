@@ -31,7 +31,14 @@ for mode in interrupt exit; do
     done
     if [ "$observed" != 1 ]; then
         cat "$log"
-        echo 'FAIL av_devices read did not enter an interruptible sleep'
+        if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid"
+            rc=$?
+            pid=
+            echo "FAIL av_devices exited before read readiness (status $rc)"
+        else
+            echo 'FAIL av_devices read did not enter an interruptible sleep'
+        fi
         exit 1
     fi
     echo 'ok   av_devices read sleeps in sce_av wait channel and is not stopped'

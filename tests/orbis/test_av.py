@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -55,6 +56,48 @@ class AV(unittest.TestCase):
             build.build_native(cc, lld, "av_devices_native", [str(Path(build.IMAGES, name)) for name in
                                ("native_crt.S", "av_devices_native.c")], tmp)
         subprocess.run(["sh", "-n", str(REPO / "tests/orbis/av_devices_guest.sh")], check=True)
+
+    def test_read_harness_distinguishes_preflight_exit_and_requires_a_real_wait(self):
+        # Exercise real child lifetimes/signals; only ps's kernel wait channel
+        # is doubled, since the host has no sce_av device.
+        with tempfile.TemporaryDirectory(prefix="av-read-harness-") as tmp:
+            child, ps = Path(tmp, "av_devices"), Path(tmp, "ps")
+            child.write_text(f"#!{sys.executable}\n" + r'''import os, signal, sys, time
+with open('pids', 'a') as f: f.write(str(os.getpid()) + '\n')
+if os.environ['AV_TEST_MODE'] == 'preflight':
+    print('FAIL AV preflight fixture', flush=True)
+    sys.exit(1)
+def caught(sig, frame):
+    print('ok   AV interrupted fixture', flush=True)
+    sys.exit(0)
+signal.signal(signal.SIGUSR1, caught)
+if os.environ['AV_TEST_MODE'] != 'no-ready':
+    print('av_devices READY', flush=True)
+while True: time.sleep(10)
+''')
+            ps.write_text('#!/bin/sh\nprintf "%s\\n" "$AV_TEST_STATE"\n')
+            child.chmod(0o755)
+            ps.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'])
+            for mode, state, message in (
+                    ('normal', 'S sce_av', 'killed sleeping reader exits and is reaped'),
+                    ('preflight', 'S sce_av', 'exited before read readiness (status 1)'),
+                    ('normal', 'T sce_av', 'read did not enter an interruptible sleep'),
+                    ('normal', 'S other', 'read did not enter an interruptible sleep'),
+                    ('no-ready', 'S sce_av', 'read did not enter an interruptible sleep')):
+                with self.subTest(mode=mode, state=state):
+                    result = subprocess.run(['sh', str(REPO / 'tests/orbis/av_devices_guest.sh')],
+                                            cwd=tmp, env=dict(env, AV_TEST_MODE=mode, AV_TEST_STATE=state),
+                                            capture_output=True, text=True, timeout=12)
+                    self.assertEqual(result.returncode, int(mode != 'normal' or state != 'S sce_av'),
+                                     result.stdout + result.stderr)
+                    self.assertIn(message, result.stdout)
+                    if mode == 'preflight':
+                        self.assertIn('FAIL AV preflight fixture', result.stdout)
+                        self.assertNotIn('read did not enter an interruptible sleep', result.stdout)
+                    for pid in Path(tmp, 'pids').read_text().splitlines():
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(pid), 0)
 
     def test_signed_sony_error_through_native_ioctl_and_amd64_retval(self):
         freebsd = Path(os.environ.get("FREEBSD_SRC", "~/src/orbkit-dev/freebsd-src")).expanduser()

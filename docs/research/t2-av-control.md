@@ -373,3 +373,7 @@ the ready query); the driver never sets DISPLAY itself. Failures that the queue 
 GnmCompositor's wait for 0xa returns. It then opens `/dev/dmem0-2` and fails
 `mmap(0xffc000000, 0x1000000, prot 0x30, flags 0x15800011)` with `EINVAL`, reports through
 mdbg_service and dies with SIGILL. ShellUI still waits for 0x4. Next: op-mol.66.
+
+**Update 2026-10-25 (op-mol.74):** the r67 conclusion that filter -19 must stay EINVAL was drawn from a
+direct launch without mini-syscore's UMD socket. With mini-syscore, -19 is admitted as an idle
+subscription and the whole batch registers (`t2-kq-filter19.md`, S24 r80).

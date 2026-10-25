@@ -135,6 +135,69 @@ class MiniSyscoreLaunch(unittest.TestCase):
                     c.quit.assert_called_once()
 
 
+class Teardown(unittest.TestCase):
+    def test_observation_precedes_cleanup_and_supervisor_cannot_restart_clients(self):
+        guest = Path(s24.HERE, "syscore_guest.sh").read_text()
+        begin = guest.index('# Begin bounded teardown.')
+        end = guest.index('# End bounded teardown.')
+        self.assertLess(guest.index('snap final'), guest.index('kill $D; wait $D'))
+        self.assertLess(guest.index('kill $D; wait $D'), guest.index('echo "=== trace ==="'))
+        self.assertLess(guest.index('echo "=== files ==="'), begin)
+        block = guest[begin:end]
+        fake = r'''P=1001
+supervisor=1
+child=1
+frozen=0
+jpids() {
+    [ "$child" = 0 ] || echo 1002
+    [ "$supervisor" = 0 ] || echo 1001
+    return 0
+}
+jexec() {
+    echo "signal $3 $4"
+    if [ "$3:$4" = -STOP:1001 ]; then frozen=1; fi
+    if [ "$3" = -KILL ] && [ "$STUCK" = 0 ]; then
+        case "$4" in
+        1001) supervisor=0 ;;
+        1002) child=0; [ "$frozen" = 1 ] || { echo RESTART; child=1; } ;;
+        *) echo WRONG-PID; exit 2 ;;
+        esac
+    fi
+}
+kill() { [ "$supervisor" = 1 ]; }
+wait() { echo REAP; return 137; }
+sleep() { :; }
+'''
+        for stuck in (0, 1):
+            with self.subTest(stuck=stuck):
+                result = subprocess_run(['sh', '-c', fake + block], capture_output=True, text=True,
+                                        env=dict(os.environ, STUCK=str(stuck)), timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('RESTART', result.stdout)
+                self.assertNotIn('WRONG-PID', result.stdout)
+                self.assertLess(result.stdout.index('signal -STOP 1001'),
+                                result.stdout.index('signal -KILL'))
+                self.assertLess(result.stdout.index('signal -STOP 1002'),
+                                result.stdout.index('signal -KILL'))
+                self.assertIn(f'teardown-status={stuck}', result.stdout)
+                self.assertEqual('REAP' in result.stdout, not stuck)
+                if stuck:
+                    self.assertEqual(result.stdout.count('signal -KILL 1002'), 10)
+                else:
+                    self.assertIn('teardown-left=0', result.stdout)
+
+    def test_driver_requires_successful_teardown(self):
+        observed = '=== trace ===\nteardown-status=0\n=== files ===\n'
+        self.assertNotEqual(s24.guest_status(0, observed), 'ok')
+        for left, status in ((1, 0), (0, 1), (1, 1)):
+            text = observed + f'=== teardown ===\nteardown-left={left}\nteardown-status={status}\n'
+            self.assertNotEqual(s24.guest_status(0, text), 'ok')
+        text = observed + '=== teardown ===\nteardown-left=0\nteardown-status=0\n=== end ===\n'
+        self.assertEqual(s24.guest_status(0, text), 'ok')
+        self.assertIn('exit 1', s24.guest_status(1, text))
+        self.assertIn('teardown', s24.SECTIONS)
+
+
 if __name__ == "__main__":
     unittest.main()
 

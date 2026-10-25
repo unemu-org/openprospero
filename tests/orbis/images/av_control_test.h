@@ -157,23 +157,24 @@ static void av_event_checks(i64 control, i64 bus)
 {
     i64 mainq=S(362,0,0,0), setting=S(362,0,0,0);
     struct kev changes[5]={
-        {1,-19,1,0x10,123,0}, {1,-11,0x21,77,88,0},
+        {1,-19,1,0,16,123}, {1,-11,0x21,0,77,88},
         {(u64)control,-1,1,0,0,0}, {(u64)mainq,-1,1,0,0,0}, {(u64)bus,-1,1,0,0,0}
     }, events[5];
     struct fb_time zero={0,0};
-    /* OBSERVED r67: admitting an idle -19 stalls AvSetting startup.
-     * Keep its original EINVAL path until the event's meaning is understood. */
-    check(error(C(363,setting,changes,5,0,0,0),22),
-          "AV AvSetting five-entry batch rejects unresolved filter -19 with EINVAL");
-    check(C(363,setting,changes,1,events,1,&zero)==1 && !failed &&
-          events[0].ident==1 && events[0].filter==-19 &&
-          (events[0].flags&0x4000) && events[0].data==22 && events[0].fflags==22,
-          "AV unresolved filter -19 reports EV_ERROR EINVAL with Sony identity");
+    /* READ: corrected Sony layout; op-mol.74 admits -19 without an initial
+     * notification. Later control/kqueue/mbus registrations must all install. */
+    check(success(C(363,setting,changes,5,0,0,0)),
+          "AV AvSetting five-entry batch including filter -19 succeeds");
+    struct kev untouched={~0UL,0x1234,0xa55a,0x5a5a5a5a,-1,~0UL};
+    events[0]=untouched;
+    check(C(363,setting,changes,1,events,1,&zero)==0 && !failed &&
+          same(&events[0],&untouched,sizeof(untouched)),
+          "AV admitted filter -19 stays idle without writing an event");
     check(success(C(363,setting,changes+1,4,0,0,0)),
           "AV supported USER control kqueue and mbus subscriptions register independently");
     int ok=1;
     for (unsigned i=0;i<8;i++) ok &= C(363,setting,0,0,events,5,&zero)==0 && !failed;
-    check(ok,"AV control and drained mbus subscriptions stay idle without wake storm");
+    check(ok,"AV filter -19 control and drained mbus subscriptions stay idle without wake storm");
     struct kev users[2]={{0xc9,-11,0x21,0,0,0},{0x12d,-11,0x21,0,0,0}};
     ok=success(C(363,setting,users,2,0,0,0));
     users[0].flags=users[1].flags=0;users[0].fflags=users[1].fflags=0x01000000;

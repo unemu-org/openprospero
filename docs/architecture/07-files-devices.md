@@ -48,8 +48,10 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
   results, and ASSUMED `UPDATE_VMODE_PARAMS` outputs for a disconnected sink. The original
   SysAvControl then completes mode setting and sets DISPLAY (0x8) itself. A fresh descriptor's
   `CHECK_READY_FLAG` is 0, as measured on retail from root with the monitor off, on and unplugged.
-  CRC and other unused requests stay `ENOTTY`. Filter -19 stays unsupported (`EINVAL`): admitting
-  it as an idle subscription made AvSetting wait for an HDMI event forever (S24 r67).
+  CRC and other unused requests stay `ENOTTY`. **Amended 2026-10-25 (op-mol.74):** kqueue filter -19
+  is admitted as an idle Sony subscription (no notification is generated); AvSetting's five-entry batch
+  then registers its UMD socket reads (`docs/research/t2-kq-filter19.md`, S24 r80). The r67 hang came
+  from a launch without mini-syscore's socket pair.
 - **No working directory for a process** is console semantics (orbis-compat). The personality does not have to remove it; this behavior follows from how Sony's init starts processes. We measure before we enforce anything.
 - **Known `stat` differences:** on `/data` the console returns `st_dev`, `st_ino` and `st_nlink` equal to 0 (orbsdk doc-5). We reproduce this only if the behavior of Sony code depends on it.
 - **Sony devices are `cdev` in `sys/compat/*`.** Each device has its own file, a measured set of ioctls and error semantics. ATL-88 measurements: 31 ioctl commands on PS4 11.00 and 34 on PS5 7.00, in the groups `'E'`, `'f'`, `'t'`, 0x80, 0x81, 0x8e, 0xa5 (shared) and `'H'`, 0xac, 0xae, 0xaf (PS5 only). The mapping of groups to devices is set by spikes S01 and S02. Known from S01: `/dev/gc` (GPU, group 0x81, doorbell page), `/dev/dce` (VideoOut, group 0x82), `/dev/dmem%d` (direct memory, ioctl 0xc0288001), `/dev/dipsw` (configuration). ATL-88 stage 1 does not assign ioctls called through PLT, so some commands we know from reading the libraries (READ).

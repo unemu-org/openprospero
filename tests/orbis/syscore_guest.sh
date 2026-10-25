@@ -437,19 +437,7 @@ for p in $(jpids); do
 	timeout -k 2 10 procstat -t $p 2>&1; echo "procstat-t-rc=$?"
 	timeout -k 2 10 procstat -v $p 2>&1 | head -150
 done
-# Keep the jail-owned drain until clients' final output has been collected.
-# Signal from inside the jail so a recycled pid cannot select a host process.
-for p in $(jpids); do jexec sony kill -KILL "$p" 2>/dev/null; done
-# Backstop independent of jpids: never wait unbounded on a live program.
-i=0
-while kill -0 $P 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
-if kill -0 $P 2>/dev/null; then
-	echo "S24-WARN: program still alive after kill; jpids returned '$(jpids | tr '\n' ' ')'"
-	kill -KILL $P 2>/dev/null
-fi
-wait $P; echo "prog-status=$?"
-echo "left=$(jpids | wc -l | tr -d ' ')"
-
+# End the observation before cleanup can wake supervisors or close AV sockets.
 kill $D; wait $D
 echo "=== stdout ==="
 cat $R/out.txt
@@ -493,4 +481,30 @@ echo "=== files ==="
 for d in /user /system_data /data /system_tmp; do
 	[ -e "$J$d" ] && find "$J$d" -ls 2>&1 | head -40
 done
+echo "=== teardown ==="
+# Begin bounded teardown. Freeze the launch supervisor first, then all clients,
+# before killing any child: otherwise wait4/socket EOF can trigger restarts.
+# Keep the jail-owned terminal drains; all signals are scoped to the jail.
+jexec sony kill -STOP "$P" 2>/dev/null
+i=0
+while [ $i -lt 10 ]; do
+	clients=$(jpids)
+	[ -n "$clients" ] || break
+	for p in $clients; do jexec sony kill -STOP "$p" 2>/dev/null; done
+	for p in $clients; do jexec sony kill -KILL "$p" 2>/dev/null; done
+	sleep 1; i=$((i+1))
+done
+left=$(jpids | wc -l | tr -d ' ')
+echo "teardown-left=$left"
+teardown_status=0
+if kill -0 "$P" 2>/dev/null; then
+	echo 'S24-WARN: program still alive after bounded jail cleanup'
+	teardown_status=1
+else
+	wait "$P"; echo "prog-status=$?"
+fi
+[ "$left" -eq 0 ] || teardown_status=1
+echo "teardown-status=$teardown_status"
+# End bounded teardown.
 echo "=== end ==="
+exit "$teardown_status"

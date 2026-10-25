@@ -86,6 +86,85 @@ static i64 post(short filter, u64 ident, i64 data, int *f)
     return sc6(NR_SYSCTL, (i64)oid, (i64)(oidlen / sizeof(int)), 0, 0, (i64)&r, sizeof(r), f);
 }
 
+/* op-mol.74: real socket readiness behind the AvSetting five-change batch.
+ * -19's input is data=16/udata=123, not fflags=16/data=123.
+ * Its notification source is intentionally absent in this headless model. */
+static void filter19(int kq)
+{
+    struct kev changes[5], e[5], k;
+    struct ts zero = { 0, 0 };
+    unsigned char bytes[108] = { 0 }, record[48];
+    int pair[2] = { -1, -1 }, f, mbus;
+    i64 r;
+
+    r = sc6(135, 1, 1, 0, (i64)pair, 0, 0, &f);
+    check(!f && r == 0, "filter19 socketpair (UMD readiness stand-in)");
+    mbus = (int)sc6(5, (i64)"/dev/mbus_av", 0, 0, 0, 0, 0, &f);
+    check(!f && mbus >= 0, "filter19 open disconnected mbus");
+    set(&changes[0], 1, -19, EV_ADD, 0, 16, 123);
+    set(&changes[1], 1, F_USER, EV_ADD | EV_CLEAR, 0, 77, 88);
+    set(&changes[2], pair[0], -1, EV_ADD, 0, 0, 0);
+    set(&changes[3], pair[1], -1, EV_ADD, 0, 0, 0);
+    set(&changes[4], mbus, -1, EV_ADD, 0, 0, 0);
+    r = sc6(NR_KEVENT, kq, (i64)changes, 5, 0, 0, 0, &f);
+    check(!f && r == 0, "filter19 AvSetting five-change batch installs completely");
+    r = wait(kq, e, 5, 0, &f);
+    check(!f && r == 1 && e[0].filter == -1 && e[0].ident == (u64)mbus,
+          "filter19 initial mbus readiness without synthetic -19 notification");
+    r = sc6(3, mbus, (i64)record, sizeof(record), 0, 0, 0, &f);
+    check(!f && r == 48, "filter19 drain initial disconnected mbus record");
+    r = sc6(4, pair[1], (i64)bytes, sizeof(bytes), 0, 0, 0, &f);
+    check(!f && r == 108, "filter19 queue 108 socket bytes like r79 unread fd");
+    r = wait(kq, e, 5, 0, &f);
+    check(!f && r == 1 && e[0].filter == -1 && e[0].ident == (u64)pair[0] && e[0].data == 108,
+          "filter19 later batch socket subscription reports queued bytes");
+    r = sc6(3, pair[0], (i64)bytes, sizeof(bytes), 0, 0, 0, &f);
+    check(!f && r == 108, "filter19 drain socket");
+    r = sc6(4, pair[0], (i64)bytes, 36, 0, 0, 0, &f);
+    check(!f && r == 36, "filter19 queue opposite socket");
+    r = wait(kq, e, 5, 0, &f);
+    check(!f && r == 1 && e[0].filter == -1 && e[0].ident == (u64)pair[1],
+          "filter19 both socket read subscriptions installed");
+    sc6(3, pair[1], (i64)bytes, 36, 0, 0, 0, &f);
+    set(&k, 1, F_USER, 0, NOTE_TRIGGER, 0, 88);
+    r = change(kq, &k, &f);
+    check(!f && r == 0, "filter19 trigger USER sharing ident 1");
+    r = wait(kq, e, 5, 0, &f);
+    check(!f && r == 1 && e[0].filter == F_USER && e[0].ident == 1,
+          "filter19 USER identity does not collide");
+    for (int i = 0; i < 100; i++) {
+        r = wait(kq, e, 5, 0, &f);
+        if (f || r != 0) break;
+    }
+    check(!f && r == 0, "filter19 idle polls have no wake storm");
+    set(&k, 1, -19, 8, 0, 16, 123); /* EV_DISABLE, original 0x48cf20 */
+    r = change(kq, &k, &f);
+    check(!f && r == 0, "filter19 disable existing subscription");
+    r = post(-19, 1, (7LL << 49) | (1LL << 48) | 16, &f);
+    check(!f && r == 0, "filter19 explicit test post while disabled");
+    r = wait(kq, e, 5, 0, &f);
+    check(!f && r == 0, "filter19 disabled post is not delivered");
+    set(&k, 1, -19, 4, 0, 16, 123); /* EV_ENABLE */
+    r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 5, (i64)&zero, &f);
+    check(!f && r == 1 && e[0].filter == -19 && e[0].ident == 1 && e[0].fflags == 0 &&
+              e[0].data == ((7LL << 49) | (1LL << 48) | 16) && e[0].udata == 123,
+          "filter19 enable delivers exact posted data and original udata");
+    r = wait(kq, e, 5, 0, &f);
+    check(!f && r == 0, "filter19 posted event clears after delivery");
+    for (int i = 0; i < 5; i++) changes[i].flags = EV_DELETE;
+    r = sc6(NR_KEVENT, kq, (i64)changes, 5, 0, 0, 0, &f);
+    check(!f && r == 0, "filter19 delete all five subscriptions");
+    r = post(-19, 1, 16, &f);
+    check(f && r == ENOENT, "filter19 no post after detach");
+    set(&k, 1ULL << 56, -19, EV_ADD, 0, 16, 123);
+    r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 1, (i64)&zero, &f);
+    check(!f && r == 1 && (e[0].flags & EV_ERROR) && e[0].filter == -19 &&
+              e[0].ident == (1ULL << 56) && e[0].data == EINVAL && e[0].fflags == EINVAL,
+          "filter19 rejects folded-ident collision with Sony error identity");
+    for (int i = 0; i < 2; i++) sc6(NR_CLOSE, pair[i], 0, 0, 0, 0, 0, &f);
+    sc6(NR_CLOSE, mbus, 0, 0, 0, 0, 0, &f);
+}
+
 int main(void)
 {
     static const char name[] = "debug.sce_event_post";
@@ -102,6 +181,8 @@ int main(void)
     r = sc6(NR_KQUEUE, 0, 0, 0, 0, 0, 0, &f);
     kq = (int)r;
     check(!f && r >= 0, "362 kqueue (sceKernelCreateEqueue)");
+
+    filter19(kq);
 
     /* User events: FreeBSD's EVFILT_USER, the changes of libkernel 0x1b470 / 0x1b5f0. */
     set(&k, 7, F_USER, EV_ADD, 0, 0, 0);
@@ -234,6 +315,9 @@ int main(void)
           "high-resolution timer of 2^63-1 seconds: EV_ERROR EINVAL, not a wrapped value");
     bt.sec = 0;
 
+    set(&k, 1, -19, EV_ADD, 0, 16, 123);
+    r = change(kq, &k, &f);
+    check(!f && r == 0, "filter19 leave a subscription for queue-close cleanup");
     r = sc6(NR_CLOSE, kq, 0, 0, 0, 0, 0, &f);
     check(!f && r == 0, "6 close (sceKernelDeleteEqueue) with knotes still on it");
 
@@ -242,5 +326,8 @@ int main(void)
     set(&k, 0x40, F_GRAPHICS, EV_ADD, 0, 0x40, 0);
     r = change(kq, &k, &f);
     check(!f && r == 0, "a second queue; its knote is left for exit to clear");
-    return fails;
+    set(&k, 1, -19, EV_ADD, 0, 16, 123);
+    r = change(kq, &k, &f);
+    check(!f && r == 0, "filter19 leave a subscription for process-exit cleanup");
+    return fails != 0;
 }

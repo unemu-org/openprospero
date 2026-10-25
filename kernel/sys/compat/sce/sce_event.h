@@ -19,6 +19,7 @@
 #define	SCE_EVFILT_HRTIMER	(-15)	/* sceKernelAddHRTimerEvent */
 #define SCE_EVFILT_UVD		(-16) /* SceVdecProxy idle completion */
 #define SCE_EVFILT_VCE		(-17) /* SceVencProxy idle completion */
+#define	SCE_EVFILT_19		(-19) /* SysAvControl subscription; see t2-kq-filter19.md */
 #define	SCE_EVFILT_GPU_EXCEPTION (-20) /* sceKernelAddGpuExceptionEvent */
 #define	SCE_EVFILT_CPUMODE	(-23)	/* sceKernelAddCpumodeEvent */
 

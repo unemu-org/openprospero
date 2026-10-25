@@ -169,7 +169,7 @@ def image(a):
 
 
 RETAIL_CPU = "EPYC-Rome,family=22,model=19,stepping=1"
-SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files")
+SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files", "teardown")
 
 
 def launch_config(a):
@@ -263,6 +263,17 @@ def prepare_module(img, iso, d, module):
     return overlay
 
 
+def guest_status(exit_code, transcript):
+    """A successful observation must also finish bounded jail cleanup."""
+    if exit_code:
+        return f"guest script failed with exit {exit_code}; see setup.txt and results.log"
+    cleanup = transcript.rsplit("=== teardown ===\n", 1)[-1] if "=== teardown ===\n" in transcript else ""
+    if not re.search(r"^teardown-left=0$", cleanup, re.M) or not re.search(
+            r"^teardown-status=0$", cleanup, re.M):
+        return "guest teardown incomplete; see teardown.txt and results.log"
+    return "ok"
+
+
 def run(a):
     mode, prog, launch_paths = launch_config(a)
     img = Path(getattr(a, "image", None) or Path(a.out, "image", "openprospero.qcow2"))
@@ -321,8 +332,7 @@ def run(a):
                " echo S24-GUEST-EXIT=$?\r")
         exited = c.expect(r"S24-GUEST-EXIT=(\d+)", a.wait + 900)
         ch.expect(r"=== end ===", 60)
-        if int(exited.group(1)) != 0:
-            status = f"guest script failed with exit {int(exited.group(1))}; see setup.txt and results.log"
+        status = guest_status(int(exited.group(1)), ch.buf.decode("utf-8", "replace").replace("\r", ""))
         c.send("poweroff\r")
         c.expect(r"Uptime|Powering off|halted", 300)
         c.wait_exit(120)

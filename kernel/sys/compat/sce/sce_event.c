@@ -12,7 +12,7 @@
  *    convert the 32-byte layout and translate Sony's filters: FreeBSD's own
  *    numbers (-1 to -11) pass unchanged; -15 (high-resolution timer)
  *    becomes EVFILT_TIMER in nanoseconds; the kernel-raised filters
- *    (display, graphics, UVD, VCE, GPU exception, CPU mode) all go to one filter of
+ *    (display, graphics, UVD, VCE, -19, GPU exception, CPU mode) go to one filter of
  *    ours. On the way out the Sony filter and ident come back.
  *  - That filter of ours occupies the slot of EVFILT_SENDFILE (-12), the one
  *    slot of FreeBSD 15's static table no code registers. kern_event.c has
@@ -80,8 +80,18 @@ sce_kernel_raised(int filter)
 {
 	return (filter == SCE_EVFILT_DISPLAY || filter == SCE_EVFILT_GRAPHICS ||
 	    filter == SCE_EVFILT_GPU_EXCEPTION || filter == SCE_EVFILT_CPUMODE ||
-	    filter == SCE_EVFILT_UVD || filter == SCE_EVFILT_VCE);
+	    filter == SCE_EVFILT_UVD || filter == SCE_EVFILT_VCE ||
+	    filter == SCE_EVFILT_19);
 }
+
+/*
+ * -19 is a non-fd subscription. SysAvControl uses ident=1, data=0x10,
+ * udata=123 (not fflags=0x10); returned data carries bit 48 and a counter
+ * above it. Accept it here so the rest of its five-change batch installs.
+ * No initial notification or hardware transition is inferred from EV_ADD.
+ * Like the other unbacked Sony sources it stays idle until explicitly posted.
+ * Evidence and limits: docs/research/t2-kq-filter19.md (op-mol.74).
+ */
 
 /* --- the filter of ours ------------------------------------------------- */
 
