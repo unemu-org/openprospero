@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import time
+import shlex
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,6 +50,7 @@ sys.path.insert(0, os.path.join(REPO, "tools", "qemu"))
 sys.path.insert(0, HERE)
 from smoke import Channel, Console  # noqa: E402
 from title_guest import _link_tree  # noqa: E402
+import evf_trace  # noqa: E402
 
 OBJ = os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj"))
 LOCK = os.path.join(OBJ, "image.lock")
@@ -172,6 +174,9 @@ def run(a):
     iso_dir = d / "iso"
     iso_dir.mkdir(parents=True)
     shutil.copy2(os.path.join(HERE, "syscore_guest.sh"), iso_dir / "guest.sh")
+    evf_names = getattr(a, "evf_name", None) or evf_trace.DEFAULT_NAMES
+    evf_all_ops = getattr(a, "evf_all_ops", False)
+    (iso_dir / "evf_trace.d").write_text(evf_trace.script(evf_names, evf_all_ops))
     # Root firmware programs were absent from older image staging. Carry
     # requested original prelaunch files on the private read-only ISO too.
     fw = Path(os.environ.get("OP_PS4_FW", os.path.expanduser("~/src/orbkit-dev/obj/ps4fw-11.00/11.00")))
@@ -188,6 +193,8 @@ def run(a):
         f"PRE='{' '.join(getattr(a, 'pre', []))}'\nNP_SNAPSHOT={int(getattr(a, 'np_snapshot', False))}\n")
     with (iso_dir / "s24.conf").open("a") as config:
         config.write(f"PRE_FILES='{' '.join(pre_files)}'\n")
+        config.write(f"EVF_NAMES={shlex.quote(','.join(evf_names))}\n"
+                     f"EVF_ALL_OPS={int(evf_all_ops)}\n")
     iso = d / "guest.iso"
     subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(iso), str(iso_dir)],
                    check=True)
@@ -245,6 +252,16 @@ def main():
     r.add_argument("--image", type=Path, help="explicit existing private disk image (raw or qcow2)")
     r.add_argument("--prog", default="/system/sys/SceSysCore.elf")
     r.add_argument("--wait", type=int, default=60)
+    def evf_name(value):
+        try:
+            return evf_trace.name_arg(value)
+        except ValueError as error:
+            raise argparse.ArgumentTypeError(str(error)) from error
+    r.add_argument("--evf-name", action="append", type=evf_name,
+                   help="trace exact EVF name (repeatable; * for all); defaults to "
+                        + ', '.join(evf_trace.DEFAULT_NAMES))
+    r.add_argument("--evf-all-ops", action="store_true",
+                   help="include unchanged EVF sets/clears; waits/polls always included")
     def prelaunch(value):
         if (not re.fullmatch(r"/[A-Za-z0-9_./-]+:[0-9]+", value) or
                 any(part in (".", "..") for part in value.rsplit(':', 1)[0].split('/')) or

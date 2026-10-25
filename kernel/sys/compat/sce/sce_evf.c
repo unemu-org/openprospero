@@ -16,6 +16,7 @@
 #include <sys/osd.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
+#include <sys/sdt.h>
 #include <sys/sx.h>
 #include <sys/ucred.h>
 #include <compat/sce/sce.h>
@@ -31,6 +32,25 @@ static MALLOC_DEFINE(M_EVF, "sce_evf", "Sony event flags");
 #define EVF_ATTR_SHARED 0x100U
 #define EVF_ATTR_MASK (EVF_ATTR_SHARED | 0x33U)
 #define EVF_NAME_MAX 32 /* includes NUL, MEASURED */
+
+/* Private SDT payload, all words uint64_t so readers need no kernel CTF.
+ * Keep in sync with tests/orbis/evf_trace.py. No user pointers are traced.
+ * state_valid distinguishes an unresolved handle from an actual zero flag;
+ * result_valid means the result was successfully copied to the caller.
+ */
+struct evf_trace {
+	uint64_t op, id, pattern, mode, timeout, before, after, result, error;
+	uint64_t state_valid, result_valid;
+	char name[EVF_NAME_MAX];
+};
+SDT_PROVIDER_DECLARE(sce);
+SDT_PROBE_DEFINE3(sce, , , evf__state, "char *", "char *", "uint64_t *");
+
+static void
+evf_trace(const char *phase, struct evf_trace *t)
+{
+	SDT_PROBE3(sce, , , evf__state, phase, t->name, &t->op);
+}
 
 struct evf_object;
 struct evf_handle;
@@ -51,7 +71,7 @@ struct sce_evf_owner {
 };
 struct evf_waiter {
 	TAILQ_ENTRY(evf_waiter) link;
-	uint64_t bits, result;
+	uint64_t bits, result, before, after;
 	uint32_t mode, handle_id;
 	int priority, error;
 	bool done;
@@ -514,11 +534,13 @@ evf_satisfy(struct evf_object *v, struct evf_waiter *w)
 	if ((w->mode & 3) == 1 ? matched != w->bits : matched == 0)
 		return (false);
 	w->result = v->bits;
+	w->before = v->bits;
 	w->done = true;
 	if (w->mode & 0x10)
 		v->bits = 0;
 	else if (w->mode & 0x20)
 		v->bits &= ~w->bits;
+	w->after = v->bits;
 	return (true);
 }
 
@@ -531,6 +553,8 @@ evf_operation(struct thread *td, uint32_t id, int op, uint64_t bits,
 	struct evf_object *v;
 	struct evf_handle *h;
 	struct evf_waiter *w;
+	struct evf_trace trace = { .op = op, .id = id, .pattern = bits,
+	    .state_valid = 1 };
 	int error = 0;
 
 	if (td->td_proc->p_sysent != sce_exec_sysvec)
@@ -556,9 +580,13 @@ evf_operation(struct thread *td, uint32_t id, int op, uint64_t bits,
 			evf_kill(v);
 			evf_remove_handle(h);
 		}
-	} else if (op == 545)
+	} else if (op == 545) {
+		trace.before = v->bits;
 		v->bits &= bits; /* clear takes a KEEP mask */
-	else if (op == 546) {
+		trace.after = v->bits;
+		strcpy(trace.name, v->name);
+		evf_trace("change", &trace);
+	} else if (op == 546) {
 		*count = 0;
 		TAILQ_FOREACH(w, &v->waiters, link)
 			if (!w->done)
@@ -566,7 +594,12 @@ evf_operation(struct thread *td, uint32_t id, int op, uint64_t bits,
 		v->bits = bits;
 		evf_abort(v, ECANCELED);
 	} else {
+		trace.before = v->bits;
 		v->bits |= bits;
+		trace.after = v->bits;
+		strcpy(trace.name, v->name);
+		/* Trace the set itself before any waiter consumes its bits. */
+		evf_trace("change", &trace);
 		TAILQ_FOREACH(w, &v->waiters, link)
 			if (!w->done)
 				(void)evf_satisfy(v, w);
@@ -620,19 +653,24 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
 	struct evf_handle *h;
 	struct evf_waiter w = { .bits = bits, .mode = mode,
 	    .handle_id = id }, *next;
+	struct evf_trace trace = { .op = poll ? 543 : 542, .id = id,
+	    .pattern = bits, .mode = mode, .timeout = timeout != NULL };
 	sbintime_t deadline = 0, left;
 	uint32_t us;
 	int error, copy_error;
+	bool entered = false;
 
 	if (td->td_proc->p_sysent != sce_exec_sysvec)
 		return (ENOSYS);
 	if (bits == 0 || ((mode & 3) != 1 && (mode & 3) != 2) ||
-	    (mode & ~0x33U) != 0 || (mode & 0x30) == 0x30)
-		return (EINVAL);
+	    (mode & ~0x33U) != 0 || (mode & 0x30) == 0x30) {
+		error = EINVAL;
+		goto done;
+	}
 	if (timeout != NULL) {
 		error = copyin(timeout, &us, sizeof(us));
 		if (error != 0)
-			return (error);
+			goto done;
 		deadline = sbinuptime() + ustosbt(us);
 	}
 	/* Access to td_priority is synchronized by the thread lock. */
@@ -648,6 +686,11 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
 		goto unlock;
 	}
 	v = h->object;
+	strcpy(trace.name, v->name);
+	trace.before = trace.after = v->bits;
+	trace.state_valid = 1;
+	evf_trace("enter", &trace);
+	entered = true;
 	if (v->nwaiters >= EVF_WAITERS_MAX) {
 		error = ENOSPC;
 		goto unlock;
@@ -712,6 +755,12 @@ unlock:
 	 * Even a last sleeper's drop only queues GC until this lock is released. */
 	if (error == ETIMEDOUT || error == EBUSY)
 		w.result = v->bits;
+	if (trace.state_valid) {
+		/* Satisfaction can run in the setter, long before this thread
+		 * resumes. Preserve that exact consumption, not the resume state. */
+		trace.before = w.done && w.error == 0 ? w.before : v->bits;
+		trace.after = w.done && w.error == 0 ? w.after : v->bits;
+	}
 	mtx_unlock(&d->lock);
 	/* Timeout is updated on success and every terminal wait outcome, including
 	 * EINTR: libkernel retries with this remaining budget, not a fresh one. */
@@ -727,9 +776,17 @@ unlock:
 		copy_error = copyout(&w.result, result, sizeof(w.result));
 		if (copy_error != 0)
 			error = copy_error;
+		else
+			trace.result_valid = 1;
 	}
 	evf_gc(d);
 	evf_owner_drop(o);
+done:
+	if (!entered)
+		evf_trace("enter", &trace);
+	trace.result = w.result;
+	trace.error = error;
+	evf_trace("return", &trace);
 	if (error == 0)
 		td->td_retval[0] = 0;
 	return (error);

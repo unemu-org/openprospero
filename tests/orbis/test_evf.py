@@ -32,6 +32,26 @@ class Evf(unittest.TestCase):
         shim = shim.replace('int sig=atomic_exchange(&current->interrupt,0);',
                             'int sig=atomic_exchange(&host_interrupt,0);')
         shim += '\n#define nitems(a) (sizeof(a)/sizeof((a)[0]))\n#define thread_lock(td) ((void)(td))\n#define thread_unlock(td) ((void)(td))\n'
+        shim += '''
+static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { char phase[8], name[32]; uint64_t words[11]; } traces[128];
+static int trace_count;
+static void host_evf_trace(const char *phase,const char *name,const uint64_t *words) {
+ pthread_mutex_lock(&trace_lock);
+ if(trace_count<128) {
+  strcpy(traces[trace_count].phase,phase);strcpy(traces[trace_count].name,name);
+  memcpy(traces[trace_count++].words,words,11*sizeof(uint64_t));
+ }
+ pthread_mutex_unlock(&trace_lock);
+}
+#define SDT_PROBE_DEFINE3(p,m,f,n,...)
+#define SDT_PROBE3(p,m,f,n,phase,name,words) host_evf_trace(phase,name,words)
+void trace_reset(void) {trace_count=0;}
+int trace_size(void) {return trace_count;}
+const char *trace_phase(int i) {return traces[i].phase;}
+const char *trace_name(int i) {return traces[i].name;}
+uint64_t trace_word(int i,int j) {return traces[i].words[j];}
+'''
         args = '''
 struct orbis_evf_create_args {const char *name;uint32_t attr;uint64_t bits;};
 struct orbis_evf_delete_args {uint32_t id;};
@@ -58,6 +78,9 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         cls.lib.next_id.argtypes = [C.c_int,U32]
         cls.lib.clock_at_us.argtypes = [C.c_int64]
         cls.lib.deadline_sbt.restype = C.c_int64
+        cls.lib.trace_phase.restype = C.c_char_p
+        cls.lib.trace_name.restype = C.c_char_p
+        cls.lib.trace_word.restype = U64
 
     @classmethod
     def tearDownClass(cls):
@@ -65,6 +88,7 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
 
     def setUp(self):
         self.lib.setup()
+        self.lib.trace_reset()
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 
     def tearDown(self):
@@ -81,6 +105,75 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         r = self.call(538,bits=bits,mode=attr,p=C.c_char_p(name),who=who)
         self.assertGreater(r,0)
         return r
+
+    def traces(self):
+        keys = ('op', 'id', 'pattern', 'mode', 'timeout', 'before', 'after',
+                'result', 'error', 'state_valid', 'result_valid')
+        return [dict(zip(keys, (self.lib.trace_word(i, j) for j in range(11))),
+                     phase=self.lib.trace_phase(i).decode(),
+                     name=self.lib.trace_name(i).decode())
+                for i in range(self.lib.trace_size())]
+
+    def test_trace_locked_transitions_poll_timeout_and_copyout_error(self):
+        id = self.create(bits=0x8000000000000000)
+        self.assertEqual(self.call(544, id, 5), 0)
+        self.assertEqual(self.call(545, id, 0xfffffffffffffffe), 0)
+        self.assertEqual(self.wait(id, 4, 0x21, us=None)[:2], (0, 0x8000000000000004))
+        self.assertEqual(self.wait(id, 1, poll=True)[:2], (-errno.EBUSY, 0x8000000000000000))
+        self.assertEqual(self.wait(id, 1, us=0)[:2], (-errno.ETIMEDOUT, 0x8000000000000000))
+        out = U64(123)
+        self.lib.fault_at(C.addressof(out))
+        self.assertEqual(self.call(543, id, 0x8000000000000000, 2, C.byref(out)), -errno.EFAULT)
+        rows = self.traces()
+        self.assertEqual([(r['phase'], r['op']) for r in rows],
+                         [('change', 544), ('change', 545)] +
+                         [(phase, op) for op in (542, 543, 542, 543)
+                          for phase in ('enter', 'return')])
+        self.assertEqual(len(rows), 10)
+        self.assertTrue(all(r['name'] == 'OpEvf' and r['id'] == id and r['state_valid'] for r in rows))
+        self.assertEqual([(r['before'], r['after']) for r in rows[:2]],
+                         [(0x8000000000000000, 0x8000000000000005),
+                          (0x8000000000000005, 0x8000000000000004)])
+        returns = [r for r in rows if r['phase'] == 'return']
+        self.assertEqual([(r['op'], r['mode'], r['timeout'], r['error'], r['result_valid'])
+                          for r in returns], [(542, 0x21, 0, 0, 1), (543, 2, 0, errno.EBUSY, 1),
+                                              (542, 2, 1, errno.ETIMEDOUT, 1),
+                                              (543, 2, 0, errno.EFAULT, 0)])
+        self.assertEqual((returns[0]['before'], returns[0]['after'], returns[0]['result']),
+                         (0x8000000000000004, 0x8000000000000000, 0x8000000000000004))
+
+    def test_trace_blocked_consuming_wait_survives_later_mutation_and_delete(self):
+        id = self.create()
+        out = U64(0)
+        self.lib.gate_at(C.addressof(out))
+        pending = self.pool.submit(self.call, 542, id, 8, 0x22, C.byref(out))
+        self.blocked()
+        self.assertEqual(self.call(544, id, 8), 0)
+        end = time.monotonic() + 2
+        while not self.lib.gate_waiting() and time.monotonic() < end:
+            time.sleep(.001)
+        self.assertTrue(self.lib.gate_waiting())
+        self.assertEqual(self.call(544, id, 16), 0)
+        self.assertEqual(self.call(539, id), 0)
+        self.lib.release_gate()
+        self.assertEqual(pending.result(2), 0)
+        row = self.traces()[-1]
+        self.assertEqual((row['name'], row['before'], row['after'], row['result'], row['error']),
+                         ('OpEvf', 8, 0, 8, 0))
+
+    def test_trace_unknown_handle_invalid_mode_and_unwritten_result(self):
+        self.assertEqual(self.wait(999, us=None)[0], -errno.ESRCH)
+        rows = self.traces()
+        self.assertEqual([r['phase'] for r in rows], ['enter', 'return'])
+        self.assertEqual((rows[-1]['id'], rows[-1]['name'], rows[-1]['state_valid'],
+                          rows[-1]['result_valid'], rows[-1]['error']),
+                         (999, '', 0, 0, errno.ESRCH))
+        id = self.create(bits=1)
+        self.assertEqual(self.call(542, id, 1, 0), -errno.EINVAL)
+        self.assertEqual(self.traces()[-1]['error'], errno.EINVAL)
+        self.assertEqual(self.call(543, id, 1, 2), 0)
+        row = self.traces()[-1]
+        self.assertEqual((row['result'], row['result_valid'], row['error']), (1, 0, 0))
 
     def blocked(self, n=1):
         end = time.monotonic()+2

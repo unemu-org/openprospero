@@ -40,7 +40,9 @@ class EVFGuest(unittest.TestCase):
                 r = Mock()
                 r.sh.side_effect = lambda cmd, **kw: next(samples) if cmd == guest.MALLOC_COUNTS else ''
                 guest.check_evf(r,run.rc_of,'jexec sony')
-                self.assertEqual(r.check.call_args_list[-1].args[1],expected)
+                check = next(c for c in r.check.call_args_list
+                             if c.args[0] == 'EVF process exit releases all objects and owners')
+                self.assertEqual(check.args[1],expected)
                 commands = [call.args[0] for call in r.sh.call_args_list]
                 self.assertIn('./evf owner',commands[0])
                 self.assertEqual(commands[1],guest.MALLOC_COUNTS)

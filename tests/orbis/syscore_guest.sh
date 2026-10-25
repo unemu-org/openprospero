@@ -8,6 +8,8 @@
 #   WAIT         seconds to let it run (bounded; it is killed afterwards)
 #   WORKAROUNDS  space-separated names of environment workarounds (case below); each one is
 #                recorded in the output, because it changes what the run shows
+#   EVF_NAMES    observer allowlist, recorded below; driver writes /mnt/evf_trace.d
+#   EVF_ALL_OPS  include unchanged sets/clears (0 by default)
 #
 # Output sections start with "=== <name> ===" lines; syscore_explore.py splits them into files.
 set -u
@@ -31,6 +33,8 @@ WORKAROUNDS=
 PRE=
 PRE_FILES=
 NP_SNAPSHOT=0
+EVF_NAMES=SceBootStatusFlags,SceAvSettingEvf
+EVF_ALL_OPS=0
 . /mnt/s24.conf
 J=/jails/sony
 R=/tmp/s24          # host-side results
@@ -40,6 +44,7 @@ rm -rf $R $W; mkdir -p $R $W
 uname -v
 sha256 /boot/kernel/orbis.ko
 echo "prog=$PROG wait=$WAIT workarounds=$WORKAROUNDS"
+echo "evf-names=$EVF_NAMES evf-all-ops=$EVF_ALL_OPS"
 # op-mol.34: record the actual network namespace before Sony startup. S24
 # must use the rebuilt image; inherited host networking cannot exercise r39's fix.
 jls -n -j sony vnet
@@ -288,6 +293,7 @@ sce:::mdbg-out-text { printf("%6d %d %s mdbg %s\n", (timestamp - t0) / 1000000, 
 	    stringof(arg1)); }
 END { printa("count %s %s %@d\n", @calls); printa("failcount %s %s errno %d: %@d\n", @fail); }
 EOF
+cat /mnt/evf_trace.d >> $R/trace.d || exit 1
 dtrace -Z -s $R/trace.d -o $R/dt.txt 2> $R/dt.err & D=$!
 i=0; until grep -q S24-DT-READY $R/dt.txt 2>/dev/null || [ $i -ge 120 ] || ! kill -0 $D 2>/dev/null
 do sleep 1; i=$((i+1)); done
@@ -412,6 +418,8 @@ echo "=== klog ==="
 dmesg
 echo "=== trace ==="
 grep -v S24-DT-READY $R/dt.txt
+# Drops and runtime faults can arrive after the startup stderr snapshot.
+cat $R/dt.err
 echo "=== cores ==="
 for c in $W/*.core; do
 	[ -e "$c" ] || continue

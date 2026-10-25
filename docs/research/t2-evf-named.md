@@ -393,6 +393,38 @@ run; compilation is not a WITNESS runtime check.
 6. The earlier wait/queue/priority/cancel/copy-fault/limit questions in m3-evf.md
    remain open, except the measured zero-mask poll and finite timeout results.
 
+### EVF state tracing
+
+`sce:::evf-state` supplies kernel snapshots to S24's existing DTrace stream.
+`evf change 544/545` records the caller's set/KEEP mask and the bits immediately
+before/after that operation under the domain mutex. A set is recorded before
+queued waiters consume its bits. `evf enter 542/543` records the requested
+pattern, mode, timeout-pointer presence and initial bits. `evf return` includes
+the final errno (including copyout faults), result snapshot and bit transition.
+For a satisfied wait that transition is captured at satisfaction, possibly in
+the setter, rather than when the waiter next runs. Other terminal outcomes
+capture current bits at dequeue. `state_valid=0` means no object snapshot was
+available; `result_valid=1` means the result was copied successfully. A null
+result pointer or an error can leave this zero despite a computed snapshot.
+Names are copied before releasing the mutex, so deletion during copyout is safe.
+PID, TID and handle distinguish callers; handles are scoped to the jail domain.
+
+The explorer defaults to exact names `SceBootStatusFlags` and `SceAvSettingEvf`,
+and omits unchanged sets/clears. This preserves boot transitions without the
+thousands of repeated ShellCore no-ops; all selected wait entries/completions
+remain visible. Existing syscall count aggregates still include every call.
+Use repeatable `--evf-name NAME` to replace the allowlist, `--evf-name '*'` for
+all names, and `--evf-all-ops` to include unchanged sets/clears. These are observer
+filters, recorded in setup.txt; there is no kernel policy or readiness change,
+and no rate cap silently dropping transitions. Example:
+
+```sh
+tests/orbis/syscore_explore.py run --label evf --evf-name SceBootStatusFlags --evf-name SceAvSettingEvf
+```
+
+The `evf` guest group checks these same formatted lines for 64-bit set, KEEP
+clear, consuming waits, failed poll, timeout and a genuinely blocked wait.
+
 ### S24 re-run — supervisor to fill
 
 Pending. Record VM build, run directory, trace and terminal evidence here.
