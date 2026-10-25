@@ -80,6 +80,53 @@ static const char sce_nid_alphabet[] =
 
 API = r"""
 #define CHECK(c) do { if (!(c)) { result=__LINE__; goto out; } } while (0)
+int run_sibling_case(int which) {
+ struct sce_obj obj={0}, a={0}, b={0}, *provider=NULL;
+ struct sce_aspace aspace={0}; struct sce_proc sp={.aspace=&aspace};
+ const Elf64_Sym *found=NULL;
+ const char *need=NULL;
+ char names[]="\0AAAAAAAAAAA#A#B\0AAAAAAAAAAA#A#A\0";
+ Elf64_Sym sym[2]={{0},{.st_name=1,.st_info=0x12}};
+ Elf64_Sym exp={.st_name=17,.st_info=0x12,.st_shndx=1,.st_value=0x40};
+ Elf64_Rela rela={0,(UINT64_C(1)<<32)|1,0};
+ int skipped, result=0;
+ obj.module=(struct sce_libref){.id=0,.name="importer"};
+ obj.imports[0]=(struct sce_libref){.id=0,.name="wanted"};obj.nimports=1;
+ obj.needed[0]=(struct sce_libref){.id=1,.name="shared"};obj.nneeded=1;
+ obj.needed_files[0]="a.prx";obj.needed_files[1]="b.prx";obj.nneeded_files=2;
+ obj.strtab=names;obj.strsz=sizeof(names);obj.symtab=sym;obj.nsyms=2;
+ obj.rela=&rela;obj.nrela=1;
+ a.module.name=b.module.name="shared";a.relocated=b.relocated=true;
+ a.exports[0]=(struct sce_libref){.id=0,.name="other"};a.nexports=1;
+ b.exports[0]=(struct sce_libref){.id=0,.name="wanted"};b.nexports=1;
+ a.strtab=b.strtab=names;a.strsz=b.strsz=sizeof(names);
+ a.symtab=b.symtab=&exp;a.nsyms=b.nsyms=1;
+ TAILQ_INIT(&aspace.objs);TAILQ_INSERT_TAIL(&aspace.objs,&obj,link);
+ TAILQ_INSERT_TAIL(&aspace.objs,&a,link);
+ if(which==1) a.relocated=false; /* failed unrelated library cannot hide sibling */
+ if(which==2) a.exports[0].name="wanted"; /* library present, NID absent */
+ if(which==3) { a.exports[0].name="wanted";a.relocated=false; }
+ if(which==4) { /* Valid sibling after an earlier matching library lacks NID. */
+  a.exports[0].name="wanted";a.nsyms=0;
+  TAILQ_INSERT_TAIL(&aspace.objs,&b,link);
+ }
+ if(which==2 || which==3) a.nsyms=0;
+ int error=sce_resolve(&sp,&obj,1,&provider,&found,&skipped);
+ if(which==3) { CHECK(error==ENOENT); goto out; }
+ CHECK(error==0);
+ if(which==2) { CHECK(found==NULL && skipped==-1); goto out; }
+ if(which!=4) {
+  CHECK(found==NULL && skipped==0);
+  CHECK(sce_dynlib_data_need(&sp,&obj,&need)==0 && !strcmp(need,"shared"));
+  rela.r_info=(UINT64_C(1)<<32)|7;
+  CHECK(sce_dynlib_data_need(&sp,&obj,&need)==ENOENT); /* calls stay lazy */
+  TAILQ_INSERT_TAIL(&aspace.objs,&b,link);
+ }
+ CHECK(sce_resolve(&sp,&obj,1,&provider,&found,&skipped)==0);
+ CHECK(found==&exp && provider==&b && skipped==-1);
+out:
+ return result;
+}
 int run_case(int which) {
  struct sce_obj obj={0}, provider={0};
  struct sce_aspace aspace={0}; struct sce_proc sp={.aspace=&aspace};
@@ -251,6 +298,11 @@ static int sce_dynlib_plt_setup(struct thread *t,struct sce_proc *s,struct sce_o
 
     def test_declared_absent_provider_defers(self):
         self.assertEqual(self.lib.run_case(4), 0)
+
+    def test_sibling_library_discovery_and_missing_export_distinction(self):
+        for case in range(5):
+            with self.subTest(case=case):
+                self.assertEqual(self.lib.run_sibling_case(case), 0, "C harness failure line")
 
     def test_import_metadata_defers_without_filename(self):
         self.assertEqual(self.lib.run_case(35), 0)

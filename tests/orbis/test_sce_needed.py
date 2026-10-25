@@ -125,6 +125,29 @@ class NeededTables(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("M2_FIXTURE_DIR"), "set M2_FIXTURE_DIR after build_dynlib")
 class OwnNeededFixtures(unittest.TestCase):
+    def test_sibling_fixtures_share_module_but_have_independent_libraries(self):
+        from dynlib_oracle import Image
+        root = Path(os.environ["M2_FIXTURE_DIR"])
+        a, b, importer, missing = [Image(root / name) for name in
+            ("sibling-a.prx", "sibling-b.prx", "sibling-import.prx", "sibling-missing.prx")]
+        def names(image, tag):
+            return [image.cstr(v if tag == 1 else v & 0xffffffff)
+                    for t, v in image.tags if t == tag]
+        self.assertEqual(a.name, b.name)
+        self.assertEqual(names(a, 0x61000013), ["sibling-a"])
+        self.assertEqual(names(b, 0x61000013), ["sibling-b"])
+        self.assertEqual(names(importer, 1), ["sibling-b.prx", "sibling-a.prx"])
+        self.assertEqual(names(importer, 0x6100000f), [a.name])
+        self.assertEqual(names(missing, 0x61000015), ["sibling-a", "sibling-absent"])
+        tags = dict(importer.tags)
+        for tag, size, kind in ((0x6100002f, 0x61000031, 1), (0x61000029, 0x6100002d, 7)):
+            referenced = set()
+            for off in range(tags[tag], tags[tag] + tags[size], 24):
+                _, info, _ = struct.unpack_from("<QQq", importer.dynlib, off)
+                if info & 0xffffffff == kind:
+                    referenced.add(importer.syms[info >> 32][0])
+            self.assertEqual({name.split("#")[1] for name in referenced}, {"B", "C"})
+
     def test_finished_images_separate_filenames_from_module_ids(self):
         from dynlib_oracle import Image
         root = Path(os.environ["M2_FIXTURE_DIR"])

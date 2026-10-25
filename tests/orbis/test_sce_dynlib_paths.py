@@ -42,7 +42,7 @@ struct sce_obj {
  TAILQ_ENTRY(sce_obj) link;
  const char *path;
  struct sce_libref module, needed[8];
- int nneeded;
+ int nneeded, refs;
  bool needed_skipped[8];
  const char *needed_files[8];
  int nneeded_files;
@@ -63,6 +63,7 @@ static struct {
 } files[16];
 static int nfiles, nprobes, nloaded, refused, missing;
 static bool require_data;
+static bool reuse_runtime;
 static char probes[32][MAXPATHLEN], loaded[16][MAXPATHLEN];
 static void sce_dynlib_refused(struct thread *td, const char *path, const char *why) {
  refused++; snprintf(refusal_name, sizeof(refusal_name), "%s", path);
@@ -97,6 +98,7 @@ static int sce_load_candidate(struct thread *t,struct sce_proc *s,const char *p,
  for(int i=0;i<nfiles;i++) if(!strcmp(files[i].path,p)) {
   if(files[i].error)return files[i].error;
   if(strcmp(files[i].name,n))return ENOENT;
+  if(reuse_runtime) { root.refs++;*o=&root;return 0; }
   return sce_dynlib_load_path(t,s,p,r,o);
  }
  return ENOENT;
@@ -107,7 +109,7 @@ API = r"""
 void reset(const char *path, const char *need) {
  memset(files, 0, sizeof(files)); memset(&root, 0, sizeof(root));
  word[0]=0;
- nfiles=0; nprobes=0; nloaded=0; refused=0; missing=0; require_data=false;
+ nfiles=0; nprobes=0; nloaded=0; refused=0; missing=0; require_data=false; reuse_runtime=false;
  /* Python holds these strings until run_graph returns. */
  root.path=path; root.module.name="root"; root.needed_files[0]=need;
  root.nneeded_files=1; root.pending=true; root.is_exec=true;
@@ -116,6 +118,8 @@ void reset(const char *path, const char *need) {
 }
 void root_is_module(void) { root.is_exec=false; }
 void data_need(void) { require_data=true; }
+void runtime_alias(void) { reuse_runtime=true; }
+int root_refs(void) { return root.refs; }
 void second_need(const char *need) { root.needed_files[1]=need; root.nneeded_files=2; }
 void third_need(const char *need) { root.needed_files[2]=need; root.nneeded_files=3; }
 void add_file(const char *path, const char *name, const char *need, int error) {
@@ -198,6 +202,16 @@ class NeededPaths(unittest.TestCase):
             self.assertEqual(self.probes(), [])
             self.assertEqual(self.loaded(), [])
             self.assertEqual(self.lib.root_done(), 1)
+
+    def test_reused_runtime_alias_does_not_loop_or_retain_extra_reference(self):
+        self.reset()
+        self.lib.data_need()
+        self.lib.runtime_alias()
+        self.add("/app0/dep.prx")
+        self.assertEqual(self.lib.run_graph(), 0)  # relocation will diagnose the missing DATA
+        self.assertEqual(self.loaded(), [])
+        self.assertEqual(self.lib.root_refs(), 0)
+        self.assertEqual(self.lib.root_done(), 1)
 
     def test_bootstrap_matches_the_single_policy_table_and_does_not_walk_dependencies(self):
         self.reset()

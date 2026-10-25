@@ -1121,7 +1121,8 @@ sce_find_export(struct sce_obj *obj, const char *nid, const char *lib)
  * symbol there. A defined symbol resolves to itself (a module's own
  * exports bind locally, as -Bsymbolic links them); an undefined one is
  * looked up by NID in the import library its name names, in the loaded
- * object whose module the name's module id names.
+ * objects whose module the name's module id names. Several files may share
+ * that identity while exporting different libraries.
  * Success with *defsym == NULL means a valid import with a loaded provider
  * but no export, or a declared provider which has not arrived yet.
  * ENOENT excludes failed startup providers; ENOEXEC means bad metadata.
@@ -1134,7 +1135,7 @@ sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
 	const char *name, *lib, *mod;
 	struct sce_obj *o;
 	char nid[12];
-	int libid, modid, i, needidx = -1;
+	int libid, modid, i, j, needidx = -1;
 	bool provider_found = false, provider_failed = false;
 
 	*skipped = -1;
@@ -1182,6 +1183,14 @@ sce_resolve(struct sce_proc *sp, struct sce_obj *obj, uint32_t symidx,
 		 */
 		if (o == obj || o->unloaded ||
 		    strcmp(o->module.name, mod) != 0)
+			continue;
+		/* A module identity alone does not supply every import library.
+		 * Leave discovery open for a not-yet-loaded sibling filename.
+		 * A missing NID in an exported library does not trigger discovery. */
+		for (j = 0; j < o->nexports; j++)
+			if (strcmp(o->exports[j].name, lib) == 0)
+				break;
+		if (j == o->nexports)
 			continue;
 		if (!o->relocated && !o->pending) {
 			provider_failed = true;

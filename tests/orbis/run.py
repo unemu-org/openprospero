@@ -1477,10 +1477,16 @@ def guest_checks(r, manifest):
                  " rm -f /tmp/fifo.prx && mkfifo /tmp/fifo.prx; echo dynlib-fixtures-rc=$?")
         r.check("dynlib hardening: FIFO and jail-visible noexec fixture created",
                 rc_of(o).get("dynlib-fixtures-rc") == 0, o)
-        o = r.sh(f"cd /root/orbis/dynlib && M2_ENTRY=ok {J} ./dynlib_test m2 self;"
+        # sce_unsupported shares a ten-per-second budget across all groups.
+        # Give this diagnostic producer a fresh window, even in the full gate.
+        o = r.sh(f"cd /root/orbis/dynlib && sleep 1 && M2_ENTRY=ok {J} ./dynlib_test m2 self;"
                  " echo rc=$?; cd /root/orbis", 300, kernel=True)
         r.check("S04 dynlib_test: every check passes", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
         dyn_out = o
+        r.check("dynlib hardening: the refused text relocation is logged",
+                kernel_in(dyn_out,
+                    r"unsupported dynlib: testmod: relocation at 0x100 outside its writable segments",
+                    "dynlib_test"), dyn_out)
         # One image, identical needed list: only its exec profile changes.
         # Refuse occupied firmware paths and clean up only our staged files.
         o = r.sh("(set -e; S=/system/sys/SceSysCore.elf; H=/system/vsh/SceShellCore.elf;"
@@ -1568,7 +1574,9 @@ def guest_checks(r, manifest):
                 all(len(re.findall(r"^dynlib lazy-miss testmod testmod " + re.escape(nid(name)) +
                     r" pid [0-9]+ comm unresolved_test$", o, re.M)) == 1
                     for name in ("m2_missing_first", "m2_missing_second")), o)
-        o = r.sh("chmod 000 /tmp/needed-denied/op-unreadable.prx /tmp/data-auto/unreadable.prx && "
+        # unresolved_test can use nine diagnostic slots; lazy-data consumes
+        # another before the sibling probe. Do not inherit that spent budget.
+        o = r.sh("sleep 1; chmod 000 /tmp/needed-denied/op-unreadable.prx /tmp/data-auto/unreadable.prx && "
                  f"(cd /root/orbis/dynlib; {J} ./needed_test); echo needed-rc=$?",
                  kernel=True)
         r.check("T2 lazy modules: arrival binding, unload reset, DATA alias/eager/refusal and EACCES",
@@ -1580,9 +1588,14 @@ def guest_checks(r, manifest):
                     "needed: explicit provider load binds existing executable PLT",
                     "needed: unload resets executable PLT to resolver",
                     "needed: initially resolved RELA JMP_SLOT resets and rebinds replacement provider",
+                    "needed: absent sibling library logs unresolved-data and rolls back",
+                    "needed: same-module sibling libraries resolve R64 and JUMP_SLOT; DATA pins both",
                     "needed: DATA provider eagerly loaded; live DATA prevents unload",
                     "needed: DATA alias found after unreadable and malformed unrelated candidates",
                     "needed: explicit unreadable provider fails EACCES")), o)
+        r.check("T2 sibling library absent: unresolved-data R64 diagnostic",
+                kernel_in(o, r"unsupported unresolved-data: sibling-import: [^ ]+ relocation type 1",
+                    "needed_test"), o)
         r.check("T2 DATA refusal supplies eager-learning evidence",
                 len(re.findall(r"^sce: pid [0-9]+: dynlib: eager by data import: "
                                r"unresolved needs op-absent$", o, re.M)) == 1, o)
@@ -1743,9 +1756,6 @@ def guest_checks(r, manifest):
         inuse = [rc_of(x).get("leak") for x in (before, after)]
         r.check("dynlib hardening: refused executables free their table",
                 inuse[0] is not None and inuse[0] == inuse[1], f"{before} {after}")
-        o = r.sh("echo reloc-log=$(dmesg | grep -c 'relocation at 0x100 outside its writable segments')")
-        r.check("dynlib hardening: the refused text relocation is logged",
-                rc_of(o).get("reloc-log", 0) > 0, o)
         # Counts, not marker text: the shell's "[1] Done (...)" notice repeats the background
         # command, so any text in it can show up in the output (rc_of).
         o = r.sh("rm -f /tmp/dm.fails; (f=0; i=0; while [ $i -lt 200 ]; do"

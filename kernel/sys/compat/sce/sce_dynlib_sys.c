@@ -195,6 +195,13 @@ sce_load_data_provider(struct thread *td, struct sce_proc *sp,
     dep = sce_find_path(sp, path);
     if (dep != NULL) continue;
     error = sce_load_candidate(td, sp, path, SCE_ROLE_MODULE, name, &dep);
+    /* Runtime identity reuse can return an existing object under another
+     * path. It cannot supply the missing library or advance discovery;
+     * release that extra reference and keep the filename walk bounded. */
+    if (error == 0 && strcmp(dep->path, path) != 0) {
+     dep->refs--;
+     error = ENOENT;
+    }
     if (error == 0) goto out;
     /* A broken unrelated function-only candidate cannot decide whether
      * another declared filename provides this DATA identity. */
@@ -264,6 +271,9 @@ sce_load_graph(struct thread *td, struct sce_proc *sp, const char *word)
   if (error != 0) return (error);
   while ((error = sce_dynlib_data_need(sp, obj, &provider)) == 0) {
    error = sce_load_data_provider(td, sp, obj, provider, word);
+   /* Exhausted declared files: relocation reports the unresolved DATA
+    * import and refuses it. Never turn missing DATA into a lazy slot. */
+   if (error == ENOENT) break;
    if (error != 0) return (error);
   }
   if (error != ENOENT) return (error);

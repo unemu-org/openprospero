@@ -581,11 +581,45 @@ def build_dynlib(orbsdk, out, dest, objdir):
         stdin=subprocess.DEVNULL)
     rewrite_needed(needed_exe, needed_exe, {"unresolved.prx": "missing-parent.prx"})
     os.chmod(needed_exe, 0o755)
+    # Two physical files, one module identity, distinct export libraries.
+    sibling_libraries = []
+    for suffix, value in (("a", 41), ("b", 73)):
+        obj = os.path.join(work, f"sibling-{suffix}.elf")
+        run([cc, *common, "-fPIC", "-fsemantic-interposition", "-shared", "-Wl,--no-undefined", *link,
+             f"-DSIBLING_FUNCTION=sibling_{suffix}", f"-DSIBLING_VALUE={value}",
+             os.path.join(src, "sibling_provider.c"), "-o", obj])
+        run([sys.executable, elf_py, "build", obj, "--oelf",
+             os.path.join(dyn_dest, f"sibling-{suffix}.prx"), "--prx",
+             os.path.join(work, f"sibling-{suffix}.self"), "--module-name", "sibling",
+             "--lib-name", f"sibling-{suffix}", "--export", f"sibling_{suffix}",
+             "--export", "sibling_cookie", "--emit-import-db", db], stdin=subprocess.DEVNULL)
+        # The emitter writes one file per module. Preserve both generated
+        # library blocks in that module's import database for this link.
+        sibling_db = Path(db, "sibling.yaml")
+        prefix, libraries = sibling_db.read_text().split("libraries:\n", 1)
+        sibling_libraries.append(libraries)
+    sibling_db.write_text(prefix + "libraries:\n" + "".join(sibling_libraries))
+    run([sys.executable, nids_py, "stubs", "--db", db, "--out", stubs,
+         "--llvm-bin", llvm_bin], stdin=subprocess.DEVNULL)
+    obj = os.path.join(work, "sibling-import.elf")
+    run([cc, *common, "-fPIC", "-shared", "-Wl,--no-undefined", *link,
+         os.path.join(src, "sibling_import.c"), os.path.join(stubs, "sibling-a.so"),
+         os.path.join(stubs, "sibling-b.so"), "-o", obj])
+    importer = os.path.join(dyn_dest, "sibling-import.prx")
+    run([sys.executable, elf_py, "build", obj, "--oelf", importer, "--prx",
+         os.path.join(work, "sibling-import.self"), "--module-name", "sibling-import",
+         "--export", "sibling_check", "--export", "sibling_a_ptr",
+         "--export", "sibling_b_ptr", "--nids", db], stdin=subprocess.DEVNULL)
+    rewrite_needed(importer, importer, {"sibling.prx": "sibling-a.prx"})
+    prepend_needed(importer, ["sibling-b.prx"])
+    rewrite_needed(importer, os.path.join(dyn_dest, "sibling-missing.prx"), {},
+                   libraries={"sibling-b": "sibling-absent"})
     return {n: sha256(os.path.join(dest, "dynlib", n)) for n in
             ("testmod.prx", "dynlib_test", "priv_needed_test", "unresolved.prx", "unresolved_test",
              "unresolved-data.prx", "unresolved-r64.prx", "unresolved-weak.prx",
              "unresolved-provider.prx", "lazy-data.prx", "needed_test", "missing-parent.prx",
-             "alias-parent.prx", "rela-parent.prx", "testmod2.prx", "many-needed.prx")}
+             "alias-parent.prx", "rela-parent.prx", "testmod2.prx", "many-needed.prx",
+             "sibling-a.prx", "sibling-b.prx", "sibling-import.prx", "sibling-missing.prx")}
 
 
 def rela_jump_variant(source, target):
@@ -640,12 +674,13 @@ def prepend_needed(path, names):
         f.write(data)
 
 
-def rewrite_needed(source, target, replacements, modules=None):
+def rewrite_needed(source, target, replacements, modules=None, libraries=None):
     """Change DT_NEEDED filenames in our own ELF; leave module ids untouched.
 
     Append a copy of STRTAB with the new names to DYNLIBDATA, preserving every
     old offset. An optional module-name map changes only names, preserving ids
-    and versions. No mapped bytes, symbol names or Sony inputs are involved.
+    and versions; libraries optionally renames import libraries. No mapped
+    bytes, symbol names or Sony inputs are involved.
     """
     data = bytearray(open(source, "rb").read())
     _, dl_offset, dl = next(p for p in phdrs(data) if p[2][0] == PT_SCE_DYNLIBDATA)
@@ -655,23 +690,26 @@ def rewrite_needed(source, target, replacements, modules=None):
     dynamic = next(h for _, _, h in phdrs(data) if h[0] == PT_DYNAMIC)
     found = set()
     modules = modules or {}
+    libraries = libraries or {}
     found_modules = set()
+    found_libraries = set()
     for off in range(dynamic[2], dynamic[2] + dynamic[5], 16):
         tag, value = struct.unpack_from("<qQ", data, off)
         if tag == 0:
             break
-        if tag not in (1, 0x6100000f):
+        if tag not in (1, 0x6100000f, 0x61000015):
             continue
-        names = replacements if tag == 1 else modules
+        names = replacements if tag == 1 else modules if tag == 0x6100000f else libraries
         nameoff = value if tag == 1 else value & 0xffffffff
         name = table[nameoff:].split(b"\0", 1)[0].decode()
         if name in names:
-            (found if tag == 1 else found_modules).add(name)
+            (found if tag == 1 else found_modules if tag == 0x6100000f else found_libraries).add(name)
             high = 0 if tag == 1 else value & 0xffffffff00000000
             struct.pack_into("<Q", data, off + 8, high | len(table))
             table.extend(names[name].encode() + b"\0")
     assert found == set(replacements), (source, found, replacements)
     assert found_modules == set(modules), (source, found_modules, modules)
+    assert found_libraries == set(libraries), (source, found_libraries, libraries)
     struct.pack_into("<Q", data, dyn_entry(data, DT_SCE_STRTAB), len(data) - dl[2])
     struct.pack_into("<Q", data, dyn_entry(data, 0x61000037), len(table))
     data.extend(table)

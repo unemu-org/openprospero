@@ -453,6 +453,9 @@ class Results(unittest.TestCase):
         names = sorted(run.contracts.check_names(str(path), path.read_text()))
         dyn_out = "".join(f"[123 dynlib_test] dynlib: ok   {name}\n" for name in names)
         dyn_out += "self-entry: libkernel before 599\nrc=0\n"
+        text_refusal = ("sce: pid 123 (dynlib_test): unsupported dynlib: testmod: "
+                        "relocation at 0x100 outside its writable segments\n")
+        dyn_out += text_refusal
         profile_out = ("kernel-profile: title libkernel\n"
                        + "kernel-profile: system libkernel_sys\n" * 2 + "profile-rc=0\n")
         fatal = "self-fatal=16 SIGABRT, no sce_dynlib leak, native parent alive\n"
@@ -486,6 +489,9 @@ class Results(unittest.TestCase):
              "needed: unload resets executable PLT to resolver\n"
              "needed: explicit provider load binds existing executable PLT\n"
              "needed: initially resolved RELA JMP_SLOT resets and rebinds replacement provider\n"
+             "needed: absent sibling library logs unresolved-data and rolls back\n"
+             "needed: same-module sibling libraries resolve R64 and JUMP_SLOT; DATA pins both\n"
+             "sce: pid 123 (needed_test): unsupported unresolved-data: sibling-import: AAAAAAAAAAA#C#B relocation type 1\n"
              "needed: DATA provider eagerly loaded; live DATA prevents unload\n"
              "needed: DATA alias found after unreadable and malformed unrelated candidates\n"
              "needed: explicit unreadable provider fails EACCES\n"
@@ -511,23 +517,38 @@ class Results(unittest.TestCase):
             ("kill %1; wait", ""),
             ("echo noexec-unmount-rc=$?", "noexec-unmount-rc=0\n"),
         ]
-        outputs = iter(replies)
+        for missing in (None, "text", "sibling"):
+            with self.subTest(missing=missing):
+                outputs = iter(replies)
 
-        def sh(command, *args, **kwargs):
-            expected, output = next(outputs)
-            self.assertIn(expected, command)
-            return output
+                def sh(command, *args, **kwargs):
+                    expected, output = next(outputs)
+                    self.assertIn(expected, command)
+                    if expected in ("./dynlib_test m2 self", "./needed_test"):
+                        self.assertIn("sleep 1", command)
+                        self.assertTrue(kwargs.get("kernel"))
+                    if missing == "text" and expected == "./dynlib_test m2 self":
+                        output = output.replace(text_refusal, "")
+                    if missing == "sibling" and expected == "./needed_test":
+                        output = output.replace("(needed_test): unsupported unresolved-data:",
+                                                "(unrelated): unsupported unresolved-data:")
+                    return output
 
-        runner = run.Run(None, selected={"dynlib"})
-        with patch.object(runner, "sh", side_effect=sh) as shell, \
-                contextlib.redirect_stdout(io.StringIO()):
-            run.guest_checks(runner, {})
-        self.assertEqual(shell.call_count, len(replies))
-        self.assertTrue(runner.results)
-        self.assertEqual([(name, detail) for name, ok, detail in runner.results if not ok], [])
-        shadow = next(result for result in runner.results
-                      if result[0] == "M2 DT_NEEDED: common shadows a different priv copy")
-        self.assertEqual(shadow[2], dyn_out)
+                runner = run.Run(None, selected={"dynlib"})
+                with patch.object(runner, "sh", side_effect=sh) as shell, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    run.guest_checks(runner, {})
+                self.assertEqual(shell.call_count, len(replies))
+                self.assertTrue(runner.results)
+                failed = [name for name, ok, _ in runner.results if not ok]
+                expected_failures = {None: [],
+                    "text": ["dynlib hardening: the refused text relocation is logged"],
+                    "sibling": ["T2 sibling library absent: unresolved-data R64 diagnostic"]}
+                self.assertEqual(failed, expected_failures[missing])
+                shadow = next(result for result in runner.results
+                              if result[0] == "M2 DT_NEEDED: common shadows a different priv copy")
+                self.assertEqual(shadow[2], dyn_out if missing != "text" else
+                                 dyn_out.replace(text_refusal, ""))
 
     def test_data_refusal_counts_emissions_without_syslog_mirrors(self):
         raw = "sce: pid 2494: dynlib: eager by data import: unresolved needs op-absent\n"

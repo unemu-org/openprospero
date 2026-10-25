@@ -15,6 +15,37 @@ static int list(int *h, u64 *n)
  int f;
  return (sc6(592, (i64)h, 16, (i64)n, 0, 0, 0, &f) == 0 && !f && *n <= 16);
 }
+static int siblings(void)
+{
+ int handles[16], a=-1, b=-1, importer=-1, f;
+ u64 before=0, count=0, addr=0;
+ i64 r;
+ if(!list(handles,&before)) return (30);
+ r=sc6(594,(i64)"/root/orbis/dynlib/sibling-a.prx",0,(i64)&a,0,0,0,&f);
+ if(f || r || a<0 || !list(handles,&count) || count!=before+1) return (31);
+ /* A matching module is loaded, but no file exports this library. Any
+  * sibling temporarily discovered during the failed call must roll back. */
+ r=sc6(594,(i64)"/root/orbis/dynlib/sibling-missing.prx",0,(i64)&importer,0,0,0,&f);
+ if(!f || r!=2 || importer!=-1 || !list(handles,&count) || count!=before+1) return (32);
+ out("needed: absent sibling library logs unresolved-data and rolls back\n");
+ r=sc6(594,(i64)"/root/orbis/dynlib/sibling-import.prx",0,(i64)&importer,0,0,0,&f);
+ if(f || r || importer<0 || !list(handles,&count) || count!=before+3) return (33);
+ r=sc6(591,importer,(i64)"sibling_check",(i64)&addr,0,0,0,&f);
+ if(f || r || !addr || !((int (*)(void))addr)()) return (34);
+ for(u64 i=0;i<count;i++) {
+  addr=0;r=sc6(591,handles[i],(i64)"sibling_b",(i64)&addr,0,0,0,&f);
+  if(!f && !r && addr) b=handles[i];
+ }
+ if(b<0 || b==a || b==importer || a==importer) return (35);
+ r=sc6(595,a,0,0,0,0,0,&f);if(!f || r!=16) return (36);
+ r=sc6(595,b,0,0,0,0,0,&f);if(!f || r!=16) return (37);
+ out("needed: same-module sibling libraries resolve R64 and JUMP_SLOT; DATA pins both\n");
+ r=sc6(595,importer,0,0,0,0,0,&f);if(f || r) return (38);
+ r=sc6(595,b,0,0,0,0,0,&f);if(f || r) return (39);
+ r=sc6(595,a,0,0,0,0,0,&f);if(f || r) return (40);
+ if(!list(handles,&count) || count!=before) return (41);
+ return (0);
+}
 int main(void)
 {
  u64 initial=slot(), count=0, before=0, addr=0;
@@ -74,6 +105,8 @@ int main(void)
  r=sc6(595,provider,0,0,0,0,0,&f);if(f || r) return (24);
  provider=-1;
  out("needed: initially resolved RELA JMP_SLOT resets and rebinds replacement provider\n");
+ int sibling_error=siblings();
+ if(sibling_error) return (sibling_error);
  /* Alias preview must encounter a real EACCES as an unprivileged process. */
  r=sc6(23,65534,0,0,0,0,0,&f);if(f || r) return (6);
  if(!list(handles,&before)) return (10);

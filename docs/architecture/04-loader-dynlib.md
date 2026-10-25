@@ -222,6 +222,7 @@ the remaining PHDR-only checks still to be moved: `op-s98.18`. Setting `p_sysent
   - Function imports stay on validated PLT continuations until their provider arrives. Every successful provider load binds the pending imports of already-loaded objects, as measured on retail (TMPS10056). Unload puts the slots back on the resolver, including JMP_SLOT relocations found in RELA.
   - DATA and TLS imports cannot wait: their provider is loaded during relocation and logged.
   - An unresolved call goes through our own resolver stub, a sealed RX page, and the Orbis-private 601 operation `OPLT`. The call logs `dynlib lazy-miss <module> <library> <nid> pid <pid> comm <name>` once, then delivers SIGBUS/BUS_OBJERR. That log line is the evidence for promoting a module to the eager table.
+  - **Amendment 2026-10-25 (op-mol.60, `docs/research/t2-npsns-sibling.md`):** several files can declare the same module identity and export different libraries (`libSceNpSns.sprx` and `libSceNpManager.sprx` both declare `libSceNpManager`). A loaded object counts as the provider of an import only if it exports the import's library. Otherwise discovery continues through the importer's declared filenames. If no file exports the library, the absolute relocation is refused with `unresolved-data`, as before.
   - No FreeBSD change is involved. The exact retail exception record and the complete exec selector remain unestablished.
 
   Research: `docs/research/t2-dynlib-startup.md`, `t2-preload-param.md`, `t2-np-alloc.md`.
