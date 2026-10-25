@@ -192,6 +192,7 @@ imgact_sce(struct image_params *imgp)
 	Elf64_Ehdr ehdr;
 	struct sce_image *image;
 	uint32_t magic;
+	uint8_t appinfo[SCE_APPINFO_SIZE];
 	struct sysentvec *sv;
 	struct sce_proc *sp;
 	struct sce_budget *budget;
@@ -275,6 +276,7 @@ imgact_sce(struct image_params *imgp)
 	/* Explicit budget and firmware launch identity survive the old sysvec
 	 * hook. Fresh image/address-space state still follows ADR-013. */
 	sce_sandbox_exec_word(imgp->proc, sandbox_word);
+	sce_appinfo_exec_copy(imgp->proc, appinfo);
 	budget = sce_budget_exec_hold(imgp->proc);
 	error = exec_new_vmspace(imgp, sv);
 	if (error != 0) {
@@ -297,6 +299,7 @@ imgact_sce(struct image_params *imgp)
 	sp->budget = budget; /* transfer the temporary exec reference */
 	sp->budget_set = budget != NULL;
 	memcpy(sp->sandbox_word, sandbox_word, sizeof(sp->sandbox_word));
+	memcpy(sp->appinfo, appinfo, sizeof(sp->appinfo));
 	sx_xlock(&sp->aspace->lock);
 	vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	error = sce_dynlib_load(td, sp, imgp->vp,

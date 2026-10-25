@@ -20,6 +20,7 @@
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
+#include <machine/atomic.h>
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
@@ -266,6 +267,26 @@ sce_sysctl_title(struct thread *td)
 	return (title);
 }
 
+/* Keep S24 evidence bounded per target/image, separately for reads and
+ * writes. Log kernel snapshots only, with no locks held across printf. */
+static void
+sce_appinfo_trace(struct thread *td, struct sce_proc *sp, int pid,
+    bool write, const uint8_t *info, int error)
+{
+	uint32_t words[2];
+	u_int count;
+
+	do {
+		count = atomic_load_acq_int(&sp->appinfo_logged[write]);
+		if (count >= 64)
+			return;
+	} while (!atomic_cmpset_int(&sp->appinfo_logged[write], count, count + 1));
+	memcpy(words, info, sizeof(words));
+	printf("sce: appinfo %s caller %d target %d appId %#x flags %#x error %d\n",
+	    write ? "write" : "read", td->td_proc->p_pid, pid, words[0],
+	    words[1], error);
+}
+
 static int
 sce_sysctl_appinfo(struct thread *td, int pid, struct orbis_sysctl_args *uap)
 {
@@ -307,8 +328,10 @@ sce_sysctl_appinfo(struct thread *td, int pid, struct orbis_sysctl_args *uap)
 	memcpy(info, sp->appinfo, sizeof(info));
 	sx_sunlock(&sp->lock);
 	if (!write) {
+		error = sce_sysctl_out(uap, info, sizeof(info));
+		sce_appinfo_trace(td, sp, pid, false, info, error);
 		sce_proc_release(sp);
-		return (sce_sysctl_out(uap, info, sizeof(info)));
+		return (error);
 	}
 	/* As for a native sysctl, return the old value before accepting a new
 	 * one. User faults/short old buffers leave the record untouched. The
@@ -320,6 +343,7 @@ sce_sysctl_appinfo(struct thread *td, int pid, struct orbis_sysctl_args *uap)
 		memcpy(sp->appinfo, newinfo, sizeof(newinfo));
 		sx_xunlock(&sp->lock);
 	}
+	sce_appinfo_trace(td, sp, pid, true, newinfo, error);
 	sce_proc_release(sp);
 	return (error);
 }

@@ -309,7 +309,8 @@ struct sce_proc {
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
 	u_int		umtx_logged[2];	/* atomic one-shot ABI diagnostics */
-	uint8_t		appinfo[SCE_APPINFO_SIZE]; /* opaque, zero at exec; sp->lock */
+	uint8_t		appinfo[SCE_APPINFO_SIZE]; /* opaque launch identity; Sony exec copy; sp->lock */
+	u_int		appinfo_logged[2]; /* atomic bounded read/write diagnostics */
 	struct sce_authinfo authinfo;	/* from the policy at exec; sp->lock */
 	int		ptype;		/* 610 effective budget/policy type; sp->lock */
 	struct sce_budget *budget; /* owns domain reference; sp->lock */
@@ -345,6 +346,7 @@ struct sce_proc	*sce_proc_get(struct proc *p);
 struct sce_proc	*sce_proc_exec(struct proc *p);
 /* Capture launch identity before exec_new_vmspace frees the old Sony state. */
 void	sce_sandbox_exec_word(struct proc *p, char *word);
+void	sce_appinfo_exec_copy(struct proc *p, uint8_t *info);
 void	sce_proc_free(struct proc *p);
 void	sce_dynlib_obj_free(struct sce_obj *);
 /* With the proc lock held: process state with a reference, or NULL (also

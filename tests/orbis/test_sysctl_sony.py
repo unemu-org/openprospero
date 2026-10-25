@@ -47,8 +47,12 @@ SHIM = r"""
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define nitems(a) (sizeof(a)/sizeof((a)[0]))
 struct sx { int locked; };
-struct sce_proc { struct sx lock; unsigned char appinfo[SCE_APPINFO_SIZE]; bool title; int refs; };
-struct proc { void *p_sysent; int p_flag; struct sce_proc *state; };
+struct sce_proc { struct sx lock; unsigned char appinfo[SCE_APPINFO_SIZE]; bool title; int refs; unsigned int appinfo_logged[2]; };
+struct proc { void *p_sysent; int p_flag; struct sce_proc *state; int p_pid; };
+static unsigned int atomic_load_acq_int(volatile unsigned int *p) { return *p; }
+static int atomic_cmpset_int(volatile unsigned int *p, unsigned int old, unsigned int val) {
+ if (*p != old) return 0; *p=val; return 1;
+}
 struct thread { struct proc *td_proc; };
 struct orbis_sysctl_args {
  const int *name; unsigned int namelen; void *old; size_t *oldlenp;
@@ -60,6 +64,15 @@ static void *sce_exec_sysvec = &sysvec;
 static struct sce_proc self_state, other_state;
 static struct proc self_proc, other_proc, native_proc;
 static int proc_locked, sce_locked, visibility, native_calls, logs;
+static int trace_logs;
+static char trace_line[256];
+static int trace_printf(const char *fmt, ...) {
+ assert(!proc_locked && !sce_locked);
+ va_list ap; va_start(ap,fmt);
+ int n=vsnprintf(trace_line,sizeof(trace_line),fmt,ap);
+ va_end(ap); trace_logs++; return n;
+}
+#define printf trace_printf
 static int next_error, next_calls;
 static unsigned char rng_counter;
 static size_t rng_bytes;
@@ -141,13 +154,14 @@ static int kernel_sysctl(struct thread *td, int *name, unsigned int namelen,
 API = r"""
 void reset(void) {
  memset(&self_state,0,sizeof(self_state)); memset(&other_state,0,sizeof(other_state));
- self_proc=(struct proc){sce_exec_sysvec,0,&self_state};
- other_proc=(struct proc){sce_exec_sysvec,0,&other_state};
+ self_proc=(struct proc){sce_exec_sysvec,0,&self_state,10};
+ other_proc=(struct proc){sce_exec_sysvec,0,&other_state,20};
  /* Native emuldata may be stale or belong to a different ABI. */
- native_proc=(struct proc){NULL,0,&other_state};
+ native_proc=(struct proc){NULL,0,&other_state,30};
  proc_locked=sce_locked=visibility=native_calls=logs=next_error=next_calls=signals=0;
  rng_counter=0; rng_bytes=0;
  write_locks=0;
+ trace_logs=0; trace_line[0]=0;
 }
 void policy(int err, int dying, int absent) {
  visibility=err; other_proc.p_flag=dying; if (absent) other_proc.state=NULL;
@@ -163,6 +177,8 @@ int replacements(void) { return write_locks; }
 void set_title(int t) { self_state.title = t; }
 int signalled(void) { return signals; }
 int logged(void) { return logs; }
+int traces(void) { return trace_logs; }
+const char *last_trace(void) { return trace_line; }
 void next_policy(int error) { next_error=error; }
 int walked(void) { return next_calls; }
 size_t rng_drawn(void) { return rng_bytes; }
@@ -190,6 +206,7 @@ class SonySysctl(unittest.TestCase):
                         '-o', str(path / 'test.so')], check=True, capture_output=True)
         cls.lib = C.CDLL(str(path / 'test.so'))
         cls.lib.call.argtypes = [C.POINTER(Args)]
+        cls.lib.last_trace.restype = C.c_char_p
 
     def setUp(self):
         self.lib.reset()
@@ -512,6 +529,21 @@ class SonySysctl(unittest.TestCase):
             self.assertEqual(self.invoke([1, 14, 35, pid], data=data)[:2], (0, 72))
         self.assertEqual(self.lib.replacements(), 2)
         self.assertEqual(self.lib.delegated(), 0)
+
+    def test_appinfo_trace_values_and_per_target_direction_bound(self):
+        data = bytes.fromhex('0102006002000000') + bytes(64)
+        for _ in range(70):
+            self.assertEqual(self.invoke([1, 14, 35, 20], old=False,
+                                         length=False, new=data)[0], 0)
+        self.assertEqual(self.lib.traces(), 64)
+        self.assertIn(b'write caller 10 target 20 appId 0x60000201 flags 0x2 error 0',
+                      self.lib.last_trace())
+        for _ in range(70):
+            self.assertEqual(self.invoke([1, 14, 35, 20], data=data)[0], 0)
+        self.assertEqual(self.lib.traces(), 128)
+        self.assertIn(b'read caller 10 target 20 appId 0x60000201', self.lib.last_trace())
+        self.assertEqual(self.invoke([1, 14, 35, 10])[0], 0)
+        self.assertEqual(self.lib.traces(), 129)
 
     def test_appinfo_title_cannot_write_even_self(self):
         self.lib.set_title(1)

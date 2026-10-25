@@ -99,3 +99,11 @@ This replaces the M1 D2 rule "`rfork(RFMEM)` is a named error".
 ## Amendment 2026-10-24 (owner decision, op-mol.56)
 
 The firmware launch identity, meaning the sandbox word set through syscall 602 by a system child before chroot and exec, is the one identity field that is not recomputed at Sony exec. Both fork types copy it independently, Sony exec keeps it, and native exec or exit discards it. The image's authinfo and profile are still recomputed at exec, and the syscall-600 preparation is cleared. Details: chapter 07, amendment 2026-10-24 (firmware application launch).
+
+## Amendment 2026-10-25 (userspace evidence, op-mol.70)
+
+Appinfo is also launch identity: SysCore writes the child's 72-byte record before Sony exec,
+and ShellCore subsequently reads its first u32 as the application's id. Preserve the opaque
+record across Sony-to-Sony exec, independently of image state; native activation starts empty.
+Authinfo/profile recomputation and native exec/exit cleanup remain as above. Evidence and
+validation: [t2-appinfo-id](../research/t2-appinfo-id.md).

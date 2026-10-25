@@ -62,6 +62,9 @@ class EmulDataOwnership(unittest.TestCase):
         self.assertLess(imgact.index('budget = sce_budget_exec_hold(imgp->proc);'),
                         imgact.index('exec_new_vmspace(imgp, sv)'))
         self.assertIn('sp->budget = budget;', imgact)
+        self.assertLess(imgact.index('sce_appinfo_exec_copy(imgp->proc, appinfo);'),
+                        imgact.index('exec_new_vmspace(imgp, sv)'))
+        self.assertIn('memcpy(sp->appinfo, appinfo, sizeof(sp->appinfo));', imgact)
         self.assertIn('sce_budget_drop(budget);', imgact)
         refusal = imgact.index('SV_PROC_ABI(imgp->proc) != SV_ABI_FREEBSD')
         self.assertLess(refusal, imgact.index('exec_new_vmspace(imgp, sv)'))

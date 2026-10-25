@@ -235,8 +235,8 @@ sce_proc_get(struct proc *p)
 	sp = p->p_emuldata;
 	if (sp != NULL)
 		return (sp);
-	/* A fresh exec starts with a zero appinfo blob (op-gf6.5 READ: the
-	 * launcher writes it with sceKernelSetAppInfo); imgact_sce sets authinfo. */
+	/* Lazy state starts empty. imgact_sce transfers launch appinfo across
+	 * Sony exec separately; it also sets the new image's authinfo. */
 	sp = sce_proc_alloc(sce_aspace_alloc());
 	PROC_LOCK(p);
 	old = p->p_emuldata;
@@ -295,6 +295,26 @@ sce_sandbox_exec_word(struct proc *p, char *word)
 	if (sp != NULL) {
 		sx_slock(&sp->lock);
 		memcpy(word, sp->sandbox_word, sizeof(sp->sandbox_word));
+		sx_sunlock(&sp->lock);
+		sce_proc_release(sp);
+	}
+}
+
+/* SysCore sets the child's record before releasing it to exec (11.00
+ * +0x17234). Capture before sv_onexec_old detaches the old image. Native
+ * or foreign p_emuldata is never inspected; a native launch starts empty. */
+void
+sce_appinfo_exec_copy(struct proc *p, uint8_t *info)
+{
+	struct sce_proc *sp;
+
+	memset(info, 0, SCE_APPINFO_SIZE);
+	PROC_LOCK(p);
+	sp = sce_proc_hold(p);
+	PROC_UNLOCK(p);
+	if (sp != NULL) {
+		sx_slock(&sp->lock);
+		memcpy(info, sp->appinfo, SCE_APPINFO_SIZE);
 		sx_sunlock(&sp->lock);
 		sce_proc_release(sp);
 	}

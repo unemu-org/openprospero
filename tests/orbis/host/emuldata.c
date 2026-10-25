@@ -55,7 +55,8 @@ populate(void)
 	strcpy(sp->sandbox_path, "/source");
 	sp->title = true;
 	sp->ptype = 3;
-	sp->appinfo[0] = 0x5a;
+	for (size_t i = 0; i < sizeof(sp->appinfo); i++)
+		sp->appinfo[i] = 0x5a + i;
 	assert(!sys_orbis_namedobj_create(&td, &named));
 	obj = malloc(sizeof(*obj), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 	obj->dynlib = malloc(32, M_SCE_DYNLIB, M_WAITOK | M_ZERO);
@@ -76,13 +77,16 @@ exec_sony(int onexec_old)
 	struct sce_proc *sp;
 	struct sce_budget *budget = sce_budget_exec_hold(&proc);
 	char word[SCE_SANDBOX_WORD_LEN + 1];
+	uint8_t appinfo[SCE_APPINFO_SIZE];
 	sce_sandbox_exec_word(&proc, word);
+	sce_appinfo_exec_copy(&proc, appinfo);
 
 	if (proc.p_sysent == SONY && onexec_old)
 		sce_proc_free(&proc);		/* orbis_onexec_old */
 	sp = sce_proc_exec(&proc);
 	assert(proc.p_emuldata == sp && fresh(sp));
 	memcpy(sp->sandbox_word, word, sizeof(word));
+	memcpy(sp->appinfo, appinfo, sizeof(appinfo));
 	sp->budget = budget;
 	sp->budget_set = budget != NULL;
 	proc.p_sysent = SONY;
@@ -157,6 +161,10 @@ sony_to_sony(int onexec_old)
 	/* The old image's state is detached exactly once: only the reader's
 	 * reference keeps it, with its aspace, alive. */
 	assert(sp != old && sp->aspace != old_sa && old->refs == 1);
+	for (size_t i = 0; i < sizeof(sp->appinfo); i++)
+		assert(sp->appinfo[i] == (uint8_t)(0x5a + i));
+	sp->appinfo[0] = 0xab;
+	assert(old->appinfo[0] == 0x5a);
 	assert(!strcmp(sp->sandbox_word, "yqDfRmVrtg"));
 	sp->sandbox_word[0] = 'Z';
 	assert(old->sandbox_word[0] == 'y');

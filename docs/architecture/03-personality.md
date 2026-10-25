@@ -112,14 +112,15 @@ code.
   meaning. Start also calls by name `kern.proc.ptc`, `vm.ps4dev.trcmem_total` and `machdep.tsc_freq`.
   Adapter 202 translates these names and numbers before the sysctl reaches FreeBSD. State (op-gf6.9,
   `docs/research/m3-sysctl-sony.md`, `sce_sysctl.c`): only for Sony processes, appinfo is a 0x48 B
-  blob per process, zeroed at `exec` (the field values are an assumption; op-gf6.5 will fill them),
+  blob per process, initially zero and copied across Sony exec (op-mol.70;
+  `docs/research/t2-appinfo-id.md`; appId is the first u32),
   read for a visible Sony process (`p_cansee`, otherwise `ESRCH`); `{1,14,41}` gives 4 B of zeros
   (measured); `kern.sdk_version` gives `0x11008001`; `kern.proc.ptc` and `vm.ps4dev.trcmem_*` give
   `ENOENT` with an entry in the log, because their values are not measured; `kern.rng_pseudo`
 (op-mol.4; READ: every 11.00 `sceRandomGetRandomNumber` copy, including libSceSsl2's start,
 reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The metadata of these
-  OIDs (`{0,1}`, `{0,2}`, `{0,4}`, description) is consistent with the adapter. Writes through 202
-  do not touch the blob. Writes through 202 reach FreeBSD's sysctl, which a jailed Sony process may
+  OIDs (`{0,1}`, `{0,2}`, `{0,4}`, description) is consistent with the adapter. Appinfo writes follow
+  the system-profile rule below. Other writes through 202 reach FreeBSD's sysctl, which a jailed Sony process may
   use only for `CTLFLAG_PRISON` and `CTLFLAG_ANYBODY` OIDs (op-gf6.24; op-s98.11 closed).
 - **Start-path calls without kernel state (op-gf6.11, `docs/research/t1-start-stubs.md`):** 532
   `regmgr_call`, 605 `workaround8849` and 612 `get_proc_type_info` are live for Sony processes

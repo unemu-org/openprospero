@@ -5,7 +5,7 @@
 static int fails;
 static unsigned char child_stack[65536] __attribute__((aligned(16384)));
 static volatile int go;
-struct child_args { int shared, pipefd; };
+struct child_args { int shared, pipefd, exec; };
 extern i64 fork_child(i64, i64, void *, int (*)(void *), void *);
 
 static void check(int ok, const char *what)
@@ -20,21 +20,38 @@ static i64 setinfo(int pid, const void *info, u64 size, int *f)
     return sc6(202, (i64)mib, 4, 0, 0, (i64)info, size, f);
 }
 
+static void fill(unsigned char *info, unsigned char seed)
+{
+    for (int i = 0; i < 72; i++) info[i] = seed + i;
+    /* Synthetic launcher ids with the same shape as LNC's ShellUI ids. */
+    info[0] = 1;
+    info[1] = seed == 0x20 ? 1 : seed == 0x60 ? 2 : seed == 0x90 ? 3 : 4;
+    info[2] = 0;
+    info[3] = 0x60;
+}
+
 static int matches(int pid, unsigned char seed)
 {
     int mib[4] = {1, 14, 35, pid}, f;
-    unsigned char info[73];
+    unsigned char info[73], expected[72];
     u64 len = sizeof(info);
     info[72] = 0xa5;
     i64 rc = sc6(202, (i64)mib, 4, (i64)info, (i64)&len, 0, 0, &f);
     if (f || rc || len != 72 || info[72] != 0xa5) return 0;
-    for (int i = 0; i < 72; i++) if (info[i] != (unsigned char)(seed + i)) return 0;
+    fill(expected, seed);
+    for (int i = 0; i < 72; i++) if (info[i] != expected[i]) return 0;
     return 1;
 }
 
-static void fill(unsigned char *info, unsigned char seed)
+static int await_info(int pid, unsigned char seed)
 {
-    for (int i = 0; i < 72; i++) info[i] = seed + i;
+    for (int i = 0; i < 500; i++) {
+        if (matches(pid, seed)) return 1;
+        i64 ts[2] = {0, 10000000};
+        int f;
+        sc6(240, (i64)ts, 0, 0, 0, 0, 0, &f);
+    }
+    return 0;
 }
 
 static int child(void *arg)
@@ -51,6 +68,12 @@ static int child(void *arg)
     }
     int pid = sc6(20, 0, 0, 0, 0, 0, 0, &f);
     if (f || !matches(pid, 0x60)) return 71;
+    if (a->exec) {
+        char *argv[] = {"appinfo_write", "after-exec", 0};
+        char *env[] = {0};
+        sc6(59, (i64)"/system/sys/SceSysCore.elf", (i64)argv, (i64)env, 0, 0, 0, &f);
+        return 73;
+    }
     /* rfork 0x1030 has no descriptors; only wait4 reports this result. */
     unsigned char info[72];
     fill(info, 0x90);
@@ -70,11 +93,11 @@ static int pipe_pair(int fds[2])
     return 1;
 }
 
-static int spawn(int self, int shared)
+static int spawn(int self, int shared, int exec)
 {
     int f, fds[2] = {-1, -1}, status = -1;
     if (!shared && !pipe_pair(fds)) return 0;
-    struct child_args a = {shared, fds[0]};
+    struct child_args a = {shared, fds[0], exec};
     __atomic_store_n(&go, 0, __ATOMIC_RELEASE);
     i64 pid = fork_child(shared ? 251 : 2, shared ? 0x1030 : 0,
                         child_stack + sizeof(child_stack), child, &a);
@@ -91,6 +114,17 @@ static int spawn(int self, int shared)
             sc6(4, fds[1], (i64)&token, 1, 0, 0, 0, &f);
             ok &= !f;
         }
+        if (exec) {
+            /* The new image verifies the launch bytes, then publishes a
+             * different record and waits for this independent reader. */
+            int ready = await_info(pid, 0x90);
+            ok &= ready && matches(self, 0x20);
+            if (ready) {
+                fill(info, 0xa0);
+                rc = setinfo(pid, info, sizeof(info), &f);
+                ok &= !f && rc == 0;
+            }
+        }
         i64 reaped = sc6(7, pid, (i64)&status, 0, 0, 0, 0, &f);
         ok &= !f && reaped == pid && status == 0 && matches(self, 0x20);
     }
@@ -100,9 +134,17 @@ static int spawn(int self, int shared)
 
 int main(long *ap)
 {
+    char **argv = (char **)(ap + 1);
     int f, system = ap[0] == 2;
     int pid = sc6(20, 0, 0, 0, 0, 0, 0, &f);
     if (f || pid <= 0) return 1;
+    if (ap[0] == 2 && argv[1][0] == 'a') {
+        if (!matches(pid, 0x60)) return 74;
+        unsigned char info[72];
+        fill(info, 0x90);
+        i64 rc = setinfo(pid, info, sizeof(info), &f);
+        return f || rc || !await_info(pid, 0xa0);
+    }
     i64 ptype = sc6(610, pid, 0, 0, 0, 0, 0, &f);
     if (f || ptype != (system ? 2 : 0)) return 2;
     unsigned char info[73];
@@ -120,7 +162,9 @@ int main(long *ap)
         ok &= f && rc == EINVAL && matches(pid, 0x20);
     }
     check(ok, "appinfo invalid write sizes are EINVAL without mutation");
-    check(spawn(pid, 0), "system parent writes fork child appinfo and child reads and writes independently");
-    check(spawn(pid, 1), "system parent writes rfork 0x1030 child appinfo and child reads and writes independently");
+    check(spawn(pid, 0, 0), "system parent writes fork child appinfo and child reads and writes independently");
+    check(spawn(pid, 1, 0), "system parent writes rfork 0x1030 child appinfo and child reads and writes independently");
+    check(spawn(pid, 0, 1), "launcher appinfo survives fork and Sony exec with child and parent readback");
+    check(spawn(pid, 1, 1), "launcher appinfo survives rfork 0x1030 and Sony exec with independent records");
     return fails != 0;
 }
