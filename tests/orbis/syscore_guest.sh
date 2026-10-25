@@ -11,6 +11,7 @@
 #                recorded in the output, because it changes what the run shows
 #   EVF_NAMES    observer allowlist, recorded below; driver writes /mnt/evf_trace.d
 #   EVF_ALL_OPS  include unchanged sets/clears (0 by default)
+#   GNM_PAYLOAD opt-in Unix stream payload observer (driver default 1)
 #
 # Output sections start with "=== <name> ===" lines; syscore_explore.py splits them into files.
 set -u
@@ -37,6 +38,7 @@ PRE_FILES=
 NP_SNAPSHOT=0
 EVF_NAMES=SceBootStatusFlags,SceAvSettingEvf
 EVF_ALL_OPS=0
+GNM_PAYLOAD=0
 . /mnt/s24.conf
 case $LAUNCH in
 mini)
@@ -55,6 +57,7 @@ uname -v
 sha256 /boot/kernel/orbis.ko
 echo "launch=$LAUNCH prog=$PROG wait=$WAIT workarounds=$WORKAROUNDS"
 echo "evf-names=$EVF_NAMES evf-all-ops=$EVF_ALL_OPS"
+echo "gnm-payload=$GNM_PAYLOAD"
 # op-mol.34: record the actual network namespace before Sony startup. S24
 # must use the rebuilt image; inherited host networking cannot exercise r39's fix.
 jls -n -j sony vnet
@@ -331,11 +334,24 @@ sce:::mdbg-out-text { printf("%6d %d %s mdbg %s\n", (timestamp - t0) / 1000000, 
 END { printa("count %s %s %@d\n", @calls); printa("failcount %s %s errno %d: %@d\n", @fail); }
 EOF
 cat /mnt/evf_trace.d >> $R/trace.d || exit 1
-dtrace -Z -s $R/trace.d -o $R/dt.txt 2> $R/dt.err & D=$!
+cat /mnt/gpu_trace.d >> $R/trace.d || exit 1
+# Fail on missing required observer probes instead of accepting an empty trace
+# under -Z (the older, unrelated fragments intentionally tolerate absent SDT).
+dtrace -l -n 'sce:::gpu-op' -n 'fbt::graphics_ioctl:' \
+    -n 'fbt::codec_ioctl:' -n 'fbt::orbis_dce_ioctl:' -n 'fbt::sys_ioctl:' || exit 1
+if [ "$GNM_PAYLOAD" = 1 ]; then
+    cat /mnt/gnm_trace.d >> $R/trace.d || exit 1
+    dtrace -l -n 'fbt::soreceive:' -n 'fbt::sousrsend:' || exit 1
+fi
+# $1 in the IPC fragment is the running guest's CPU count (per-CPU budgets).
+dtrace -Z -s $R/trace.d -o $R/dt.txt "$ncpu" 2> $R/dt.err & D=$!
 i=0; until grep -q S24-DT-READY $R/dt.txt 2>/dev/null || [ $i -ge 120 ] || ! kill -0 $D 2>/dev/null
 do sleep 1; i=$((i+1)); done
 echo dtrace-waited=$i
 cat $R/dt.err
+if ! grep -q S24-DT-READY $R/dt.txt 2>/dev/null || ! kill -0 $D 2>/dev/null; then
+    echo 'ERROR: S24 observer did not start'; exit 1
+fi
 
 dmesg -c > /dev/null
 cd $W
@@ -437,6 +453,8 @@ for p in $(jpids); do
 	timeout -k 2 10 procstat -t $p 2>&1; echo "procstat-t-rc=$?"
 	timeout -k 2 10 procstat -v $p 2>&1 | head -150
 done
+echo "=== stacks ==="
+. /mnt/stacks.sh
 # End the observation before cleanup can wake supervisors or close AV sockets.
 kill $D; wait $D
 echo "=== stdout ==="

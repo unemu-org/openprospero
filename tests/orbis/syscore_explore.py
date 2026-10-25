@@ -21,7 +21,7 @@ format of tools/check.sh and wait while a live owner holds it; a stale lock stop
 run: puts tests/orbis/syscore_guest.sh and its configuration on a small ISO (a second virtio
 disk), boots <out>/image (snapshot mode: the image is never changed), runs the script as root in
 prison0 with its output on the result port, and splits the result into
-<out>/runs/<label>/{setup,final,stdout,terminal,deci,klog,trace,cores,files}.txt.
+<out>/runs/<label>/{setup,final,stdout,terminal,deci,klog,trace,cores,files,stacks,kevents}.txt.
 terminal.txt and deci.txt contain the separate jail-owned nmdm drain logs. The boot does NOT hold the
 image lock: it reads only <out>/image (never $MAKEOBJDIRPREFIX/image or the obj tree, and the
 check's QEMU test does not match its path), so it cannot corrupt a check. It waits for a free
@@ -31,6 +31,18 @@ program with jexec in the jail, traces every Orbis call that fails (with its ent
 missing syscalls, path and name arguments, dynlib loads, process creation/exec/exit, signals
 and mdbg text with DTrace, snapshots the jail's processes with kernel stacks, and reads cores
 with procstat -v and lldb. Workarounds are named in the configuration and in the output.
+GPU device requests (including success), submits, IB sizes and flips are always recorded.
+IB bytes are copied at admission (64 KiB/IB, 512 KiB/run, 4096 records), saved
+under gpu-ibs/ with gpu-captures.json metadata and gpu-ib-decoded.txt PM4 listings.
+DCE input prefixes (64 bytes, 4096 records) include user PCs in that manifest.
+Flip tokens are associated with the latest DCE flip in the submitting pid;
+unsupported EOP tokens are explicitly unavailable, never fabricated.
+kevents.txt records bounded compositor registration attempts (4096 records
+split across CPUs); stacks.txt takes a final all-thread core snapshot of
+GnmCompositor, ShellUI/eboot.bin and ShellCore. Core/debugger failure falls back
+to a DTrace ustack snapshot, with an inventory to identify unscheduled sleepers.
+Bounded GnmCompositor Unix stream hex capture is enabled by default; --no-gnm-payload
+disables it. gpu-ipc-summary.json summarizes emitted records and trace diagnostics.
 
 Firmware and results stay outside the repository (ADR-000).
 """
@@ -54,7 +66,9 @@ sys.path.insert(0, HERE)
 from smoke import Channel, Console  # noqa: E402
 from title_guest import _link_tree  # noqa: E402
 import evf_trace  # noqa: E402
-import exec_snapshot  # noqa: E402
+import gpu_capture  # noqa: E402
+import gpu_ipc_trace  # noqa: E402
+import syscore_trace  # noqa: E402
 
 OBJ = os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj"))
 LOCK = os.path.join(OBJ, "image.lock")
@@ -169,7 +183,7 @@ def image(a):
 
 
 RETAIL_CPU = "EPYC-Rome,family=22,model=19,stepping=1"
-SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files", "teardown")
+SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files", "stacks", "teardown")
 
 
 def launch_config(a):
@@ -284,13 +298,14 @@ def run(a):
     iso_dir = d / "iso"
     iso_dir.mkdir(parents=True)
     shutil.copy2(os.path.join(HERE, "syscore_guest.sh"), iso_dir / "guest.sh")
+    shutil.copy2(os.path.join(HERE, "syscore_stacks.sh"), iso_dir / "stacks.sh")
     shutil.copy2(os.path.join(REPO, "tools/build/retail-storage-guest.sh"), iso_dir / "retail-storage.sh")
     if a.module:
         shutil.copy2(a.module, iso_dir / "orbis.ko")
     evf_names = getattr(a, "evf_name", None) or evf_trace.DEFAULT_NAMES
     evf_all_ops = getattr(a, "evf_all_ops", False)
-    (iso_dir / "evf_trace.d").write_text(evf_trace.script(evf_names, evf_all_ops) +
-        (exec_snapshot.script() if getattr(a, "exec_snapshot", False) else ""))
+    syscore_trace.write_fragments(iso_dir, evf_names, evf_all_ops,
+                                 snapshot=getattr(a, "exec_snapshot", False))
     # Root firmware programs were absent from older image staging. Carry
     # the original supervisor and AV service on the private read-only ISO too.
     fw = Path(a.firmware).expanduser()
@@ -305,6 +320,7 @@ def run(a):
         config.write(f"PRE_FILES='{' '.join(pre_files)}'\n")
         config.write(f"EVF_NAMES={shlex.quote(','.join(evf_names))}\n"
                      f"EVF_ALL_OPS={int(evf_all_ops)}\n")
+        config.write(f"GNM_PAYLOAD={int(getattr(a, 'gnm_payload', True))}\n")
     iso = d / "guest.iso"
     subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(iso), str(iso_dir)],
                    check=True)
@@ -347,6 +363,10 @@ def run(a):
     parts = re.split(r"^=== (\w+) ===$", text, flags=re.M)
     for name, body in zip(parts[1::2], parts[2::2]):
         (d / f"{name}.txt").write_text(body.lstrip("\n"))
+    trace_path = d / "trace.txt"
+    (d / "gpu-ipc-summary.json").write_text(json.dumps(gpu_ipc_trace.summarize(
+        trace_path.read_text() if trace_path.exists() else ""), indent=2) + "\n")
+    gpu_capture.write_artifacts(trace_path.read_text() if trace_path.exists() else "", d, REPO)
     (d / "status.txt").write_text(status + "\n")
     print(f"run {a.label}: {status}; results in {d}")
     return 0 if status == "ok" else 1
@@ -375,6 +395,10 @@ def main():
     r.add_argument("--firmware", default=os.environ.get(
         "OP_PS4_FW", os.path.expanduser("~/src/orbkit-dev/obj/ps4fw-11.00/11.00")))
     r.add_argument("--wait", type=int, default=60)
+    r.add_argument("--gnm-payload", action=argparse.BooleanOptionalAction, default=True,
+                   help="bounded GnmCompositor Unix stream hex capture (default on; "
+                        "--no-gnm-payload disables it; 64 bytes/op, 16 KiB/connection, "
+                        "64 KiB total, 2048 operations; budgets split across CPUs)")
     def evf_name(value):
         try:
             return evf_trace.name_arg(value)

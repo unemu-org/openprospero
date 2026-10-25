@@ -1,0 +1,95 @@
+"""Host parser bounds and preservation checks for S24 binary artifacts."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import gpu_capture as capture
+import gpu_ipc_trace as trace
+import syscore_explore as s24
+
+
+def ib(n=4, size=4, seq=123):
+    return (f' 1 90 Shell UI ib-capture tid 100 seq {seq} queue 3 index 0 '
+            f'address 0x200000000 size {size} captured {n} flip-seq 5 '
+            'flip-token-out 0x1234 flip-token-known 0 flip-token 0x0\n')
+
+
+class GPUCapture(unittest.TestCase):
+    def test_tracemem_header_ascii_and_crlf(self):
+        text = ib() + '\n             0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f  0123456789abcdef\n'
+        text += '         0: 00 01 ff 02                                      deadbeef\n'
+        records, errors = capture.parse(text.replace('\n', '\r\n'))
+        self.assertEqual(records[0]['data'], bytes([0, 1, 255, 2]))
+        self.assertTrue(records[0]['complete'])
+        self.assertEqual(records[0]['queue'], 3)
+        self.assertEqual(records[0]['address'], 0x200000000)
+        self.assertEqual(errors, [])
+
+    def test_missing_suffix_wrong_offsets_and_unrelated_dumps(self):
+        text = ib(8, 8) + ' 0: 01 02 03 04  ....\n 8: 05 06 07 08  ....\n'
+        text += ' 1 10 Other gnm-data hex\n 0: aa bb cc dd\n'
+        records, errors = capture.parse(text)
+        self.assertEqual(records[0]['data'], bytes([1, 2, 3, 4]))
+        self.assertFalse(records[0]['complete'])
+        self.assertEqual(len(errors), 2)
+        records, errors = capture.parse(ib() + 'dtrace: error invalid address\n 0: aa bb cc dd\n')
+        self.assertEqual(records[0]['data'], b'')
+        self.assertEqual(len(errors), 2)
+
+    def test_per_ib_run_and_event_limits_including_fault_reservations(self):
+        records, errors = capture.parse(ib(65537, 65537))
+        self.assertEqual(records, [])
+        self.assertEqual(len(errors), 1)
+        records, errors = capture.parse(''.join(ib(65536, 65536, i) for i in range(9)))
+        self.assertEqual(len(records), 8)
+        self.assertTrue(any('over-budget' in e for e in errors))
+        records, errors = capture.parse(ib(0, 4) * 4097)
+        self.assertEqual(len(records), 4096)
+        self.assertEqual(len(errors), 1)
+
+    def test_dce_payload_pc_short_input_and_oversized_rejection(self):
+        header = ' 1 2 GnmCompositor dce-payload tid 3 seq 4 request 0xc0308203 pc 0xabc captured '
+        records, errors = capture.parse(header + '4\n 0: 00 ff aa 12  ....\n' + header + '65\n')
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['pc'], 0xabc)
+        self.assertEqual(records[0]['data'], b'\x00\xff\xaa\x12')
+        self.assertEqual(len(errors), 1)
+
+    def test_artifacts_metadata_raw_bytes_kevents_and_decoder_failure(self):
+        text = ib() + ' 0: 01 02 03 04  ....\n'
+        text += ' 2 3 GnmCompositor kevent-register tid 4 queue 0x1 filter -14 ident 0x41 flags 0x1 udata 0xa\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(capture.subprocess, 'run', side_effect=OSError('decoder missing')):
+                capture.write_artifacts(text, tmp, s24.REPO, decoder='/missing')
+            directory = Path(tmp)
+            self.assertEqual((directory / 'gpu-ibs/ib-0000.bin').read_bytes(), b'\x01\x02\x03\x04')
+            meta = json.loads((directory / 'gpu-captures.json').read_text())['records'][0]
+            self.assertIsNone(meta['flip_token'])
+            self.assertEqual(meta['flip_token_out'], 0x1234)
+            self.assertIn('filter -14 ident 0x41 flags 0x1 udata 0xa', (directory / 'kevents.txt').read_text())
+            self.assertIn('decoder missing', (directory / 'gpu-ib-decoded.txt').read_text())
+
+    def test_probe_reserves_before_read_and_wires_pre_teardown_stacks(self):
+        self.assertLess(trace.CAPTURE.index('ib_bytes += this->n'), trace.CAPTURE.index('copyin(self->ib_address'))
+        self.assertIn('65536', trace.CAPTURE)
+        self.assertIn('524288 - ib_bytes', trace.CAPTURE)
+        self.assertIn('uregs[R_RIP]', trace.CAPTURE)
+        self.assertIn('flip_seq[0] = (uint64_t)0', trace.CAPTURE)
+        self.assertIn('flip_out[0] = (uint64_t)0', trace.CAPTURE)
+        self.assertIn('flip_token[0] = (uint64_t)0', trace.CAPTURE)
+        self.assertIn('(uint64_t *)copyin((uintptr_t)arg1 + 32, 32)', trace.CAPTURE)
+        self.assertNotIn('struct kevent', trace.CAPTURE)
+        guest = Path(s24.HERE, 'syscore_guest.sh').read_text()
+        self.assertLess(guest.index('. /mnt/stacks.sh'), guest.index('kill $D; wait $D'))
+        stacks = Path(s24.HERE, 'syscore_stacks.sh').read_text()
+        self.assertIn('thread backtrace all -c 64', stacks)
+        self.assertIn('thread apply all bt 64', stacks)
+        self.assertIn('ustack(64)', stacks)
+        self.assertIn('"eboot.bin"', stacks)
+        self.assertIn('stacks', s24.SECTIONS)
+
+
+if __name__ == '__main__':
+    unittest.main()
