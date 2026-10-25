@@ -113,7 +113,7 @@ static int server(const char *scenario)
         struct sce_ipmi_control ctl=receive(data);require(ctl.kind==0x43);
         out("IPMI-57-DELIVERED\n");
         unsigned n;transfer(3,&n,4,0);
-        check(simple(5,session_kid)==ENOENT,"ipmi step57 peer death reclaimed session");
+        check(simple(5,session_kid)==(is(scenario,"queue-signal")?ENOENT:0),"ipmi step57 peer death reclaimed session");
         check(!simple(1,server_kid),"ipmi step57 destroy server");return fails;
     }
     for(;;) {
@@ -172,7 +172,7 @@ static int client(const char *scenario)
             check(e==EINTR && result==SENTINEL && actual==0xdeadbeef && data[0]==0xa5,
                 "ipmi step57 queue signal preserves outputs");
             out("IPMI-57-INTERRUPTED\n");
-        } else check(e==ECONNRESET && (is_flag || actual==0xdeadbeef) && data[0]==0xa5,
+        } else check(e==ESRCH && (is_flag || actual==0xdeadbeef) && data[0]==0xa5,
             "ipmi step57 queue death wakes");
         check(!simple(3,client_kid),"ipmi step57 destroy client");return fails;
     }

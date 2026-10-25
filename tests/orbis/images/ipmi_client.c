@@ -65,7 +65,7 @@ int main(u64 *stack)
         out("IPMI-FLAG-WAITING\n");
         error=is(mode,"flag-signal") ? call_with_signal(0x490,kid,a,40,&result.value) :
             call(0x490,kid,a,40,&result.value);
-        check(error==(is(mode,"flag-signal")?EINTR:ECONNRESET) && b.bits==0 &&
+        check(error==(is(mode,"flag-signal")?EINTR:ESRCH) && b.bits==0 &&
             b.pre==0x11223344 && b.post==0x55667788 && t.pre==0x11223344 &&
             t.post==0x55667788 && t.value>0 && t.value<5000000 &&
             result.pre==0x11223344 && result.post==0x55667788 && result.value==SENTINEL,
@@ -101,7 +101,7 @@ int main(u64 *stack)
             .in=PTR(data),.out=PTR(bufs),.result=PTR(&method),.mode=1};
         if(!is(mode,"normal") && !is(mode,"terminate") && !is(mode,"signal-invoke") && !step2(mode)) {
             out("IPMI-WAITING\n"); error=call(0x320,kid,&a,48,&r);
-            check(is(mode,"serverdeath") && error==ECONNRESET && method==SENTINEL,
+            check(is(mode,"serverdeath") && error==ESRCH && method==SENTINEL,
                 "ipmi server death wakes sync client");
             return fails;
         }

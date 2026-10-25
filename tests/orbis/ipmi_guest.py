@@ -19,7 +19,7 @@ def pair_ok(out, mode, rc_of):
                          'ipmi queued message after signal or peer exit',
                          'ipmi flag lifecycle destroy client'}
             return required <= set(got) and codes.get('killed-server-rc') == 137
-        required |= {'ipmi exited flag client rejects set', 'ipmi exited flag client rejects send',
+        required |= {'ipmi exited flag client retains flag set', 'ipmi exited flag client rejects send',
                      'ipmi destroy session', 'ipmi 202 B0 record stops dispatcher', 'ipmi destroy server'}
         if mode == 'flag-clientdeath':
             return required <= set(got) and codes.get('killed-client-rc') == 137
@@ -381,3 +381,141 @@ def check_step57(r, rc_of, jail='', title=None):
     after = rc_of(r.sh(counter)).get('ipmi-inuse')
     r.check(name, step57_ok(out, rc_of, public=True)
             and before is not None and after == before, out)
+
+
+def step78_command(case):
+    cmd = (PRELUDE + '\nmkfifo "$p.go" "$p.client"; exec 3<>"$p.go"; exec 4<>"$p.client"\n'
+           + f'./ipmi_step78 server {case} <&3 3<&- 4<&- >"$p.s" 2>&1 & s=$!\n'
+           + 'waitline IPMI78-READY "$p.s"\n'
+           + f'./ipmi_step78 client {case} <&4 3<&- 4<&- >"$p.c" 2>&1 & c=$!\n')
+    if case <= 7:
+        marker = 'CONNECT' if case == 1 else 'DELIVERED' if case in (3, 5) else 'GATED'
+        cmd += f'waitline IPMI78-{marker} "$p.s"\nwaitline IPMI78-WAITING "$p.c"\n'
+        if case not in (4, 5):
+            cmd += 'waitblocked "$c"\n'
+        cmd += 'printf G >&3\nwait "$s"; echo server-rc=$?; s=\n'
+        if case in (4, 5):
+            cmd += 'printf G >&4\n'
+    elif case <= 14:
+        marker = 'CONNECT' if case == 8 else 'DELIVERED' if case in (10, 12) else 'GATED'
+        cmd += f'waitline IPMI78-{marker} "$p.s"\n'
+        if case != 8:
+            cmd += 'waitline IPMI78-WAITING "$p.c"\n'
+        if case not in (11, 12):
+            cmd += 'waitblocked "$c"\n'
+        cmd += ('kill -KILL "$c"; wait "$c"; echo killed-client-rc=$?; c=\n'
+                'printf G >&3\n')
+    elif case == 15:
+        cmd += ('waitline IPMI78-DELIVERED "$p.s"\nwaitblocked "$c"\nkill -USR1 "$c"\n'
+                'waitline IPMI78-INTERRUPTED "$p.c"\nprintf G >&3\n'
+                'waitline IPMI78-REPLIED "$p.s"\nprintf G >&4\n'
+                'wait "$c"; echo client-rc=$?; c=\nprintf G >&3\n')
+    elif case == 16:
+        cmd += ('waitline IPMI78-DELIVERED "$p.s"\nwaitblocked "$c"\nprintf G >&4\n'
+                'waitline IPMI78-BUSY "$p.c"\nprintf G >&3\n'
+                'wait "$s"; echo server-rc=$?; s=\n')
+    else:
+        cmd += ('waitline IPMI78-DELIVERED "$p.s"\nprintf G >&3\n'
+                'wait "$s"; echo old-server-rc=$?; s=\nprintf G >&4\n'
+                'waitline IPMI78-OLD-DEAD "$p.c"\ncat "$p.s"; : >"$p.s"\n'
+                './ipmi_step78 server 17 restarted <&3 3<&- 4<&- >"$p.s" 2>&1 & s=$!\n'
+                'waitline IPMI78-READY "$p.s"\nprintf G >&4\n'
+                'waitline IPMI78-DELIVERED "$p.s"\nprintf G >&3\n')
+    return (cmd + '[ -z "$c" ] || { wait "$c"; echo client-rc=$?; c=; }\n'
+            '[ -z "$s" ] || { wait "$s"; echo server-rc=$?; s=; }\ncat "$p.s" "$p.c"\n)')
+
+
+def step78_ok(out, rc_of, case):
+    codes, got = rc_of(out), markers(out)
+    if 'FAIL' in out or codes.get('server-rc') != (134 if case in (12, 16) else 0):
+        return False
+    if 8 <= case <= 14:
+        if codes.get('killed-client-rc') != 137 or 'client-rc' in codes:
+            return False
+    elif codes.get('client-rc') != 0:
+        return False
+    required = set()
+    if case not in (12, 16) and case >= 8:
+        required.add('ipmi78 server cleanup')
+    if case <= 7 or case in (16, 17):
+        required.add('ipmi78 client cleanup')
+    if case in (3, 5, 10, 12, 15, 16, 17):
+        required.add('ipmi78 validated delivery')
+    if case == 1:
+        required.add('ipmi78 connect death writeback')
+    if case in (2, 3, 16):
+        required.add('ipmi78 sync error preserves outputs')
+    if case in (4, 5, 11, 12, 17):
+        if got.count('ipmi78 async error preserves outputs') != (3 if case == 17 else 1 if case in (11, 12) else 2):
+            return False
+    if case in (6, 7):
+        required.add('ipmi78 wait death writeback')
+    if case in (9, 10, 11, 13, 14):
+        required.add('ipmi78 A0 and B0 drain')
+    if case == 12 and out.splitlines().count('IPMI78-REPLIED') != 1:
+        return False
+    if case == 16 and out.splitlines().count('IPMI78-WOKE') != 1:
+        return False
+    if case in (15, 16):
+        required.add('ipmi78 disconnect EBUSY unchanged')
+    if case == 15:
+        required |= {'ipmi EINTR in signal mcontext', 'ipmi78 late reply never writes old outputs'}
+    if case == 17:
+        if codes.get('old-server-rc') != 0 or got.count('ipmi78 validated delivery') != 2:
+            return False
+        required |= {'ipmi78 real new generation reply', 'ipmi78 clean disconnect',
+                     'ipmi78 real disconnect reply'}
+    return required <= set(got)
+
+
+def check_step78(r, rc_of, jail=''):
+    pre = jail + ' ' if jail else ''
+    counter = "vmstat -m | awk '$1 == \"sce_ipmi\" { print \"ipmi-inuse=\" $2 }'"
+    for case in range(1, 18):
+        before = rc_of(r.sh(counter)).get('ipmi-inuse')
+        out = r.sh(pre + 'timeout -k 2 20 sh -c ' + shell_quote(step78_command(case)), timeout=35)
+        after = rc_of(r.sh(counter)).get('ipmi-inuse')
+        r.image('tests/orbis/images/ipmi_step78.c', out)
+        fatal_ok = True
+        if case in (12, 16):
+            diagnostic = r.sh("dmesg | sed -n '/^_ipmimgrRaiseException()/p' | tail -1")
+            option = '04440000' if case == 12 else '02010006'
+            fatal_ok = (f'_ipmimgrRaiseException(), signo=0xa0020320, opt32=0x{option}'
+                        in diagnostic.splitlines())
+            out += diagnostic
+        r.check(f'IPMI C7 lifecycle case {case}', step78_ok(out, rc_of, case)
+                and fatal_ok and before is not None and after == before, out)
+
+
+def step8_command():
+    return (PRELUDE + '\nmkfifo "$p.go" "$p.client"; exec 3<>"$p.go"; exec 4<>"$p.client"\n'
+            './ipmi_step8 server <&3 3<&- 4<&- >"$p.s" 2>&1 & s=$!\n'
+            'waitline IPMI8-READY "$p.s"\n'
+            './ipmi_step8 client <&4 3<&- 4<&- >"$p.c" 2>&1 & c=$!\n'
+            'waitline IPMI8-COLLECTED "$p.s"\nwaitline IPMI8-WAITING "$p.c"\nprintf G >&3\n'
+            'waitline IPMI8-REPLIED "$p.s"\nprintf G >&4\n'
+            'waitline IPMI8-RESUBMITTED "$p.c"\nprintf G >&3\n'
+            'waitline IPMI8-RECOVERED "$p.s"\nprintf G >&4\n'
+            'wait "$c"; echo client-rc=$?; c=\nprintf G >&3\n'
+            'wait "$s"; echo server-rc=$?; s=\ncat "$p.s" "$p.c"\n)')
+
+
+def step8_ok(out, rc_of):
+    required = {'ipmi8 eight sessions four dispatchers', 'ipmi8 reversed sync replies',
+                'ipmi8 reversed async and isolated flags queues', 'ipmi8 teardown under load',
+                'ipmi8 sync session isolation', 'ipmi8 exhaustion preserves outputs',
+                'ipmi8 recovery and traffic isolation'}
+    return ('FAIL' not in out and rc_of(out).get('client-rc') == 0
+            and rc_of(out).get('server-rc') == 0
+            and all(markers(out).count(marker) == 1 for marker in required))
+
+
+def check_step8(r, rc_of, jail=''):
+    pre = jail + ' ' if jail else ''
+    counter = "vmstat -m | awk '$1 == \"sce_ipmi\" { print \"ipmi-inuse=\" $2 }'"
+    before = rc_of(r.sh(counter)).get('ipmi-inuse')
+    out = r.sh(pre + 'timeout -k 2 30 sh -c ' + shell_quote(step8_command()), timeout=45)
+    after = rc_of(r.sh(counter)).get('ipmi-inuse')
+    r.image('tests/orbis/images/ipmi_step8.c', out)
+    r.check('IPMI step8: eight sessions, four dispatchers, reversal, exhaustion, recovery',
+            step8_ok(out, rc_of) and before is not None and after == before, out)

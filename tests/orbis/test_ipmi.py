@@ -132,11 +132,16 @@ class IPMI(unittest.TestCase):
         fn = self.lib.probe if cookie is None else self.lib.probe_cookie
         argv = [who, op, kid, C.byref(args) if args is not None else None,
                 C.sizeof(args) if size is None and args is not None else size or 0, result_ptr]
-        got = fn(*argv) if cookie is None else fn(*argv, cookie)
+        if getattr(self,'host_peers',None) is not None and who in (0,1):
+            got = self.host_peers.call(who,op,U32(kid).value,
+                addr(args) if args is not None else 0,argv[4],
+                C.cast(result_ptr,C.c_void_p).value,0x1234 if cookie is None else cookie,error)
+        else:
+            got = fn(*argv) if cookie is None else fn(*argv, cookie)
         self.assertEqual(got, error, (who, hex(op), kid, got, error))
         if got:
             expected = -1 if ((op == 0x400 and got in (errno.ESRCH, errno.EAGAIN))
-                              or (op == 3 and got == errno.EBUSY)) else 0x76543210
+                              or (op == 3 and got == errno.EBUSY and self.lib.connecting(who, kid))) else 0x76543210
             self.assertEqual(result.value, expected, 'operation result error channel')
         return result.value
 
@@ -239,6 +244,181 @@ class IPMI(unittest.TestCase):
     def async_ack(self, server, method, context, error=0):
         self.call(0,0x444,server,U32(context),cookie=method,error=error)
 
+    def test_c7_all_17_lifecycle_cases(self):
+        """C7 errno/result/writeback matrix, driven by two host peer processes.
+        Actual exec/death and fatal process status are also checked in the VM.
+        """
+        spec=importlib.util.spec_from_file_location('ipmi_process',REPO/'tests/orbis/host/ipmi_process.py')
+        bridge=importlib.util.module_from_spec(spec);spec.loader.exec_module(bridge)
+        self.host_peers=bridge.Peers(self.lib)
+        self.addCleanup(self.host_peers.close)
+        self.assertNotEqual(self.host_peers.processes[0].pid,self.host_peers.processes[1].pid)
+        for case in range(1,18):
+            with self.subTest(case=case):
+                cfg=config();cfg.parameter=1;cfg.queue_size[0]=1024
+                if case in (1,8):
+                    server,client=self.create(),self.create(1,False,client_config=cfg)
+                    f,hs,timeout=self.start_connect(client,error=errno.EALREADY if case==1 else errno.ECONNRESET)
+                    self.receive(server)
+                    self.lib.detach(0 if case==1 else 1);f.result(1)
+                    if case==1:
+                        self.assertEqual(hs.value,0x76543210)
+                        self.assertLess(timeout.value,1000000);self.call(1,3,client)
+                    else:
+                        self.call(0,0x212,client,C.c_int32(0),error=errno.ENOENT)
+                        self.call(0,1,server)
+                else:
+                    server,client,session=self.connected(cfg)
+                    delivered=case in (3,5,10,12,15,16,17)
+                    async_case=case in (4,5,11,12,17)
+                    keep=None;f=None
+                    timeout=U32(800000);bits=U64(0xa5a5a5a5a5a5a5a5)
+                    actual=U64(0xa5a5a5a5a5a5a5a5);data=(C.c_ubyte*48)(*([0xa5]*48))
+                    if async_case:
+                        context=self.async_submit(client,values=())
+                        self.async_get(client,160009,context,error=errno.EWOULDBLOCK)
+                    elif case in (6,7,13,14):
+                        a=(U64*5)(0,1,0x21,addr(bits),addr(timeout)) if case in (7,14) else (U64*5)(0,addr(data)+16,addr(actual),16,addr(timeout))
+                        f=self.pool.submit(self.call,1,0x490 if case in (7,14) else 0x251,client,a,
+                                           error=errno.ESRCH if case<8 else errno.ECONNRESET)
+                        self.wait_for_waiters(1)
+                    else:
+                        f,keep=self.start_invoke(client,inputs=(),outputs=(16,),error=errno.EINTR if case==15 else errno.ESRCH if case in (2,3,16) else errno.ECONNRESET)
+                    if case in (2,9):self.wait_state(1,0)
+                    if delivered:
+                        control,payload=self.receive(server)
+                        self.assertEqual(struct.unpack_from('<II',control,8),(0x43 if async_case else 0x8041,session))
+                        self.assertEqual(struct.unpack_from('<I',payload,8 if async_case else 12)[0],160009 if async_case else 0x22550001)
+                    if case==15:
+                        self.lib.interrupt(1,errno.EINTR);f.result(1)
+                        snapshot=[bytes(x) for x in (keep[1][0],keep[3],keep[4])]
+                        self.reply(session,(b'late',))
+                        self.call(1,0x310,client,U64(addr(timeout)),error=errno.EBUSY)
+                        self.call(1,3,client,error=errno.EBUSY)
+                        self.assertEqual(timeout.value,800000)
+                        self.assertEqual([bytes(x) for x in (keep[1][0],keep[3],keep[4])],snapshot)
+                        self.call(0,0x202,server,(U64*3)(1,0,0))
+                        self.assertEqual(struct.unpack_from('<I',self.receive(server)[0],8)[0],0xb0)
+                    elif case==16:
+                        self.call(1,0x310,client,U64(addr(timeout)),error=errno.EBUSY)
+                        self.assertEqual(timeout.value,800000)
+                        self.call(0,0x202,server,(U64*3)(1,0,0))
+                        self.receive(server,error=-6)
+                        self.assertEqual(self.lib.exception_option(),0x02010006)
+                        self.lib.detach(0);f.result(1);self.call(1,3,client)
+                    elif case in (2,3,4,5,6,7,17):
+                        self.lib.detach(0)
+                        if f:f.result(1)
+                        if keep:
+                            self.assertEqual((keep[4].value,keep[3][0].actual),(0x76543210,0xffffffffffffffff))
+                            self.assertEqual(keep[1][0].raw,b'\0'*16)
+                        if async_case:self.async_get(client,160009,context,error=errno.ESRCH)
+                        if case in (6,7):
+                            self.assertLess(timeout.value,800000)
+                            self.assertEqual(bits.value,0 if case==7 else 0xa5a5a5a5a5a5a5a5)
+                            self.assertEqual(actual.value,0xa5a5a5a5a5a5a5a5)
+                            self.assertEqual(bytes(data),b'\xa5'*48)
+                        if case==17:
+                            server=self.create();f,_,_=self.start_connect(client)
+                            self.receive(server);session=self.session();self.call(0,0x212,client,C.c_int32(0));f.result(1)
+                            self.async_get(client,160009,context,error=errno.EINVAL)
+                            f,keep=self.start_invoke(client,inputs=(),outputs=(16,))
+                            self.receive(server);self.reply(session,(b'new generation!!',),method=-37);f.result(1)
+                            self.assertEqual(keep[1][0].raw,b'new generation!!')
+                            f=self.pool.submit(self.call,1,0x310,client,U64(addr(timeout)))
+                            self.receive(server);self.call(0,0x222,client,C.c_int32(0));f.result(1)
+                            self.assertEqual(timeout.value,0)
+                            self.call(0,1,server)
+                        self.call(1,3,client)
+                    else:
+                        self.lib.detach(1)
+                        if f:f.result(1)
+                        if case==12:
+                            self.async_reply(session,160009,context)
+                            self.async_ack(server,160009,context,error=-6)
+                            self.assertEqual(self.lib.exception_option(),0x04440000)
+                        else:
+                            if case==13:
+                                self.call(0,0x254,session,(U64*3)(0,addr(data),8),error=errno.EINVAL)
+                            if case==14:self.call(0,0x493,session,(U64*2)(0,1))
+                            for i in range(4):
+                                self.call(0,0x202,server,(U64*3)(1,0,0))
+                                control,_=self.receive(server)
+                                self.assertEqual(struct.unpack_from('<I',control,8)[0],0xa0 if i==0 else 0xb0)
+                        self.call(0,5,session);self.call(0,1,server)
+                self.lib.detach(0);self.lib.detach(1)
+                # A new owner in the same domain verifies exact recovery.
+                probe=self.create();self.call(0,1,probe)
+                self.assertEqual(self.lib.bytes(0),0)
+
+    def test_c7_fatal_scope_excludes_simple_async_and_completed_pending_disconnect(self):
+        server,client,session=self.connected()
+        context=self.async_submit(client,mode=0,values=(b'x',))
+        self.receive(server);self.lib.detach(1)
+        self.async_reply(session,160009,context,mode=0)
+        self.async_ack(server,160009,context)
+        self.assertEqual(self.lib.exception_option(),0)
+        self.call(0,5,session);self.call(0,1,server)
+        server,client,session=self.connected()
+        f,_=self.start_invoke(client,inputs=(),outputs=(4,))
+        self.receive(server)
+        self.call(1,0x310,client,U64(0),error=errno.EBUSY)
+        self.reply(session,(b'done',));f.result(1)
+        self.call(0,0x202,server,(U64*3)(1,0,0))
+        self.assertEqual(struct.unpack_from('<I',self.receive(server)[0],8)[0],0xb0)
+        self.assertEqual(self.lib.exception_option(),0)
+        self.call(1,3,client);self.call(0,1,server)
+
+    def test_step8_many_sessions_reverse_replies_exhaustion_recovery_isolation(self):
+        cfg=config();cfg.async_count=2;cfg.parameter=1;cfg.queue_size[0]=1024
+        server=self.create();clients=[];sessions=[]
+        for i in range(8):
+            client=self.create(1,False,client_config=cfg);clients.append(client)
+            f,_,_=self.start_connect(client);self.receive(server)
+            sessions.append(self.session());self.call(0,0x212,client,C.c_int32(0));f.result(1)
+        baseline=self.lib.bytes(0)
+        futures=[self.start_invoke(client,inputs=(),outputs=(4,),method=0x810000+i) for i,client in enumerate(clients)]
+        seen=set()
+        for _ in clients:
+            control,payload=self.receive(server)
+            i=sessions.index(struct.unpack_from('<I',control,12)[0]);seen.add(i)
+            self.assertEqual(struct.unpack_from('<I',payload,12)[0],0x810000+i)
+        self.assertEqual(seen,set(range(8)))
+        for i in reversed(range(8)):self.reply(sessions[i],(struct.pack('<I',i+100),),method=-i-1)
+        for i,(f,keep) in enumerate(futures):
+            f.result(1);self.assertEqual((keep[1][0].raw,keep[4].value),(struct.pack('<I',i+100),-i-1))
+        for round in range(2):
+            contexts=[]
+            for i,client in enumerate(clients):
+                contexts.append([self.async_submit(client,method=0x820000+i*2+k,values=(),index=0,bits=1) for k in range(2)])
+                self.async_submit(client,error=errno.ENOSPC)
+            for _ in range(16):self.receive(server)
+            self.async_reply(sessions[1],0x820000,contexts[0][0],error=errno.ENOENT)
+            self.async_get(clients[1],0x820000,contexts[0][0],error=errno.ENOENT)
+            for n in reversed(range(16)):
+                i,k=divmod(n,2)
+                self.async_reply(sessions[i],0x820000+n,contexts[i][k],values=(struct.pack('<I',n+round*100),))
+                self.async_ack(server,0x820000+n,contexts[i][k])
+            for n in reversed(range(16)):
+                i,k=divmod(n,2)
+                self.assertEqual(self.async_get(clients[i],0x820000+n,contexts[i][k]),((struct.pack('<I',n+round*100),),-37))
+            for i in range(8):
+                data=C.create_string_buffer(struct.pack('<I',i+555));bits=U64(0);actual=U64(99);out=C.create_string_buffer(4)
+                self.call(0,0x254,sessions[i],(U64*3)(0,addr(data),4))
+                self.call(0,0x493,sessions[i],(U64*2)(0,2))
+                self.call(1,0x491,clients[i],(U64*4)(0,3,0x21,addr(bits)))
+                self.assertEqual(bits.value,3)
+                self.call(1,0x252,clients[i],(U64*4)(0,addr(out),addr(actual),4))
+                self.assertEqual((out.raw,actual.value),(struct.pack('<I',i+555),4))
+            self.assertEqual(self.lib.bytes(0),baseline)
+        # One unrelated session progresses after another client's exit.
+        extra=self.create(2,False);f,_,_=self.start_connect(extra,who=2)
+        self.receive(server);extra_session=self.session();self.call(0,0x212,extra,C.c_int32(0));f.result(1)
+        self.lib.detach(1)
+        self.call(0,0x493,extra_session,(U64*2)(0,1),error=errno.EINVAL) # extra config has no flags
+        for session in sessions:self.call(0,5,session)
+        self.call(2,3,extra);self.call(0,1,server);self.assertEqual(self.lib.bytes(0),0)
+
     def test_step57_async_reverse_completion_modes_notifications_and_retention(self):
         cfg=config();cfg.async_count=2;cfg.parameter=1
         server,client,session=self.connected(cfg);baseline=self.lib.bytes(0)
@@ -322,8 +502,11 @@ class IPMI(unittest.TestCase):
                 self.lib.detach(exiting)
                 if exiting==0:self.call(1,3,client)
                 else:
-                    self.async_ack(server,160009,context,error=errno.ENOENT)
-                    self.call(0,5,session,error=errno.ENOENT);self.call(0,1,server)
+                    if phase=='delivered':
+                        self.async_reply(session,160009,context)
+                        self.async_ack(server,160009,context,error=-6)
+                    else:self.async_ack(server,160009,context,error=errno.ENOENT)
+                    self.call(0,5,session);self.call(0,1,server)
                 self.assertEqual(self.lib.bytes(1-exiting),0)
 
     def test_step57_async_ack_races_response_copy_and_completed_copy_survives_exit(self):
@@ -370,7 +553,7 @@ class IPMI(unittest.TestCase):
         self.call(1,0x491,client,(U64*4)(0,7,0x12,addr(bits)))
         f=self.pool.submit(self.call,1,0x490,client,a,error=errno.EINTR)
         self.wait_for_waiters(1);self.lib.interrupt(1,errno.EINTR);f.result(1)
-        f=self.pool.submit(self.call,1,0x490,client,a,error=errno.ECONNRESET)
+        f=self.pool.submit(self.call,1,0x490,client,a,error=errno.ESRCH)
         self.wait_for_waiters(1);self.lib.detach(0);f.result(1)
         self.call(1,3,client);self.assertEqual(self.lib.bytes(1),0)
 
@@ -399,14 +582,14 @@ class IPMI(unittest.TestCase):
         self.lib.fault_at(addr(timeout))
         self.call(1,0x251,client,a,error=errno.EFAULT)
         self.lib.fault_at(0);a[4]=0;self.call(1,0x251,client,a)
-        f=self.pool.submit(self.call,1,0x251,client,a,error=errno.ECONNRESET)
+        f=self.pool.submit(self.call,1,0x251,client,a,error=errno.ESRCH)
         self.wait_for_waiters(1);self.lib.detach(0);f.result(1)
         self.call(1,3,client);self.assertEqual(self.lib.bytes(1),0)
         # Client death also releases a blocked receive and queued storage.
         server,client,session=self.connected(cfg)
         f=self.pool.submit(self.call,1,0x251,client,a,error=errno.ECONNRESET)
         self.wait_for_waiters(1);self.lib.detach(1);f.result(1)
-        self.call(0,5,session,error=errno.ENOENT);self.call(0,1,server)
+        self.call(0,5,session);self.call(0,1,server)
         self.assertEqual(self.lib.bytes(0),0)
 
     def test_step57_disconnect_delete_before_reply_and_reconnect_beyond_object_cap(self):
@@ -431,7 +614,7 @@ class IPMI(unittest.TestCase):
             self.call(0,0x212,client,C.c_int32(0));f.result(1)
             timeout=U32(30000 if ending=='timeout' else 2000000)
             f=self.pool.submit(self.call,1,0x310,client,U64(addr(timeout)),
-                               error=errno.EAGAIN if ending=='timeout' else errno.ECONNRESET)
+                               error=errno.EAGAIN if ending=='timeout' else errno.ESRCH if ending=='server_exit' else errno.ECONNRESET)
             self.receive(server);self.call(0,5,session)
             if ending!='timeout':self.lib.detach(0 if ending=='server_exit' else 1)
             f.result(1)
@@ -513,7 +696,7 @@ class IPMI(unittest.TestCase):
         self.reply(session,(b'y',),method=-5,mode=0)
         self.assertEqual(self.call(1,0x320,client,keep[5]),0)
         self.assertEqual(keep[4].value,-5)
-        f,_=self.start_invoke(client,(b'x',),(1,),mode=0,error=errno.ECONNRESET)
+        f,_=self.start_invoke(client,(b'x',),(1,),mode=0,error=errno.ESRCH)
         self.receive(server)
         self.lib.detach(0)
         f.result(2)
@@ -814,15 +997,15 @@ class IPMI(unittest.TestCase):
                 self.wait_for_waiters(1);self.lib.interrupt(1,errno.EINTR)
                 self.assertEqual(pending.result(1)[0],0)
                 pending=self.pool.submit(self.c46_flag,clients,sessions,0,0,8,0x21,
-                                         0x490,errno.ECONNRESET,1000000)
+                                         0x490,errno.ESRCH if exiting==0 else errno.ECONNRESET,1000000)
                 self.wait_for_waiters(1);self.lib.detach(exiting);pending.result(1)
                 if exiting==0:
                     self.call(1,0x252,clients[0],(U64*4)(0,addr(data),1,6),error=errno.ENOTCONN)
                     for kid in clients:self.call(1,3,kid)
                 else:
-                    self.call(0,0x493,sessions[0],(U64*2)(0,8),error=errno.ENOENT)
-                    self.call(0,0x254,sessions[0],(U64*3)(0,addr(data),6),error=errno.ENOENT)
-                    for kid in sessions:self.call(0,5,kid,error=errno.ENOENT)
+                    self.call(0,0x493,sessions[0],(U64*2)(0,8))
+                    self.call(0,0x254,sessions[0],(U64*3)(0,addr(data),6),error=errno.EINVAL)
+                    for kid in sessions:self.call(0,5,kid)
                     self.call(0,1,server)
                 self.assertEqual(self.lib.bytes(1-exiting),0)
 
@@ -1044,7 +1227,7 @@ class IPMI(unittest.TestCase):
 
     def test_server_death_while_client_in_320(self):
         server,client,session=self.connected()
-        future,keep=self.start_invoke(client,error=errno.ECONNRESET)
+        future,keep=self.start_invoke(client,error=errno.ESRCH)
         self.receive(server);self.lib.detach(0)
         future.result(2);self.assertEqual(keep[4].value,0x76543210)
         self.call(1,3,client)
@@ -1054,7 +1237,7 @@ class IPMI(unittest.TestCase):
         future,keep=self.start_invoke(client,error=errno.ECONNRESET)
         self.receive(server);self.lib.detach(1);future.result(2)
         self.reply(session,(b'late',),error=errno.ENOENT)
-        self.call(0,1,server)
+        self.call(0,5,session);self.call(0,1,server)
 
     def test_receive_fault_rolls_back_and_small_capacity(self):
         server,client=self.create(),self.create(1,False)

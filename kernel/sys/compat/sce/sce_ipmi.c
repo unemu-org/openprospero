@@ -1,6 +1,6 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * Sony IPMI transport, steps 1–7 (evidence boundaries: t2-ipmi-step57.md).
+ * Sony IPMI transport, steps 1–8 (evidence: t2-ipmi-step7.md/step57.md).
  * No service methods live here.
  * One mutex per jail-tree domain; copyin/out and M_WAITOK outside it.
  * Registry/publication, syscall waiter and copy reservations own references.
@@ -18,6 +18,7 @@
 #include <sys/proc.h>
 #include <sys/refcount.h>
 #include <sys/sdt.h>
+#include <sys/signalvar.h>
 #include <sys/sx.h>
 #include <sys/ucred.h>
 #include <compat/sce/sce.h>
@@ -68,9 +69,9 @@ struct ipmi_object {
 	struct sce_ipmi_owner *owner;
 	struct ipmi_connection *connection; /* weak */
 	u_int refs;
-	uint32_t kid;
+	uint32_t kid, lost_context_limit;
 	enum ipmi_type type;
-	bool live, wake_pending, wake_busy, connecting;
+	bool live, wake_pending, wake_busy, connecting, peer_lost;
 	uint64_t wake_sequence;
 	uint64_t object, user_data;
 	char name[256];
@@ -98,6 +99,7 @@ struct ipmi_connection {
 	struct sce_ipmi_owner *payer;
 	u_int refs;
 	bool live, established, terminated, disconnecting;
+	bool client_dead, death_pending, busy_disconnect;
 	uint32_t async_slots;
 	uint64_t flags[IPMI_FLAGS];
 	struct ipmi_queue queues[IPMI_QUEUES];
@@ -108,7 +110,7 @@ struct ipmi_request {
 	struct ipmi_object *server;
 	struct sce_ipmi_owner *payer;
 	u_int refs;
-	bool registered, reply_busy, invoke_busy, resumable;
+	bool registered, reply_busy, invoke_busy, resumable, interrupted;
 	bool async_slot, callback_done, callback_busy, consumed;
 	uint32_t context, method, event_index;
 	uint64_t event_bits;
@@ -123,6 +125,21 @@ struct ipmi_request {
 	unsigned char *wire, *reply, *scratch;
 };
 static int ipmi_slot;
+#define IPMI_FATAL_ACK (-444)
+#define IPMI_FATAL_RECEIVE (-201)
+
+/* C7/C7d owner decision: an internal service exception kills its caller,
+ * never the kernel. FreeBSD has no Sony exception namespace; retain the
+ * measured exception/option in the diagnostic and use its fatal SIGABRT
+ * process path, after all syscall references and locks have been released. */
+static void
+ipmi_fatal(struct thread *td, uint32_t option)
+{
+	printf("_ipmimgrRaiseException(), signo=0xa0020320, opt32=0x%08x\n",
+	    option);
+	PROC_LOCK(td->td_proc);
+	sigexit(td, SIGABRT);
+}
 
 static void
 ipmi_domain_drop(void *arg)
@@ -321,6 +338,10 @@ ipmi_close(struct ipmi_connection *c, int error)
 		return;
 	c->live = false;
 	c->client->connection = NULL;
+	if (c->server->owner->dead) {
+		c->client->peer_lost = true;
+		c->client->lost_context_limit = d->next_context;
+	}
 	if (c->session != NULL)
 		c->session->connection = NULL;
 	/* Session KIDs belong to this connection generation. Peer death and
@@ -332,7 +353,8 @@ ipmi_close(struct ipmi_connection *c, int error)
 	}
 	TAILQ_FOREACH_SAFE(r, &d->requests, link, next) {
 		if (r->connection == c) {
-			ipmi_finish(r, error, 0);
+			ipmi_finish(r, c->server->owner->dead ?
+			    (r->kind == 1 ? EALREADY : ESRCH) : error, 0);
 			ipmi_unpublish_request(r);
 		}
 	}
@@ -363,6 +385,23 @@ ipmi_remove(struct ipmi_object *v)
 					break;
 			if (r != NULL)
 				continue;
+		}
+		/* C7: client exit leaves a server-owned session for A0 and
+		 * survivor operations. Only delivered async callbacks survive;
+		 * no dead client VM address is retained anywhere. */
+		if (c->client == v && v->owner->dead && c->established) {
+			c->client_dead = c->death_pending = true;
+			c->client->connection = NULL;
+			TAILQ_FOREACH_SAFE(r, &d->requests, link, rn) {
+				if (r->connection != c)
+					continue;
+				if ((r->kind == 0x43 || r->kind == 0x53) &&
+				    r->state == IPMI_DELIVERED)
+					continue;
+				ipmi_finish(r, ECONNRESET, 0);
+				ipmi_unpublish_request(r);
+			}
+			continue;
 		}
 		ipmi_close(c, ECONNRESET);
 	}
@@ -624,6 +663,16 @@ ipmi_busy(struct ipmi_connection *c)
 	return (false);
 }
 
+static bool
+ipmi_destroy_busy(struct ipmi_connection *c)
+{
+	struct ipmi_request *r;
+	TAILQ_FOREACH(r, &c->server->owner->domain->requests, link)
+		if (r->connection == c && r->interrupted && !r->invoke_busy)
+			return (true);
+	return (false);
+}
+
 static int
 ipmi_create(struct thread *td, struct sce_ipmi_owner *o, uint32_t op,
     uint64_t arg, uint64_t result)
@@ -765,6 +814,7 @@ ipmi_await(struct ipmi_request *r, sbintime_t deadline)
 			if (ipmi_sync_kind(r->kind) &&
 			    (r->state != IPMI_QUEUED || r->resumable)) {
 				r->resumable = true;
+				r->interrupted |= error == EINTR;
 				return (error);
 			}
 			ipmi_finish(r, error, 0);
@@ -899,7 +949,7 @@ drop_connection:
 fail:
 	mtx_unlock(&d->lock);
 	/* Missing-name deadline still updates the explicit timeout. */
-	if (error == EAGAIN) {
+	if (error == EAGAIN || error == EALREADY) {
 		int copy_error = ipmi_remaining(a.timeout, deadline);
 		if (copy_error != 0)
 			error = copy_error;
@@ -928,6 +978,8 @@ ipmi_receive(struct thread *td, struct ipmi_object *server, uint64_t arg,
 	struct sce_ipmi_control control;
 	struct sce_ipmi_domain *d = server->owner->domain;
 	struct ipmi_request *r;
+	struct ipmi_connection *c;
+	uint64_t death_object;
 	int error, zero = 0;
 	bool too_small;
 	if ((error = ipmi_in(arg, &a, sizeof(a))) != 0)
@@ -939,6 +991,43 @@ ipmi_receive(struct thread *td, struct ipmi_object *server, uint64_t arg,
 	mtx_lock(&d->lock);
 	for (;;) {
 		if (!server->live) { error = ECONNRESET; goto out; }
+		/* C7d: only the server receive following busy disconnect of a
+		 * delivered, still-running sync is caller-fatal. A resumable
+		 * interrupted invoke (C7c) does not arm this condition. */
+		TAILQ_FOREACH(r, &d->requests, link)
+			if (r->server == server && r->kind == 0x8041 &&
+			    r->state == IPMI_DELIVERED && r->invoke_busy &&
+			    !r->resumable && r->connection->busy_disconnect &&
+			    !r->connection->client_dead && server->wake_pending) {
+				error = IPMI_FATAL_RECEIVE;
+				goto out;
+			}
+		TAILQ_FOREACH(c, &d->connections, link)
+			if (c->server == server && c->death_pending &&
+			    !server->wake_busy)
+				break;
+		if (c != NULL) {
+			if (a.capacity < 8) { error = EMSGSIZE; goto out; }
+			c->refs++;
+			server->wake_busy = true;
+			death_object = c->session->object;
+			control = (struct sce_ipmi_control){ .size = 8,
+			    .kind = 0xa0, .kid = c->session->kid,
+			    .object = server->config.server.handler };
+			mtx_unlock(&d->lock);
+			error = ipmi_out(&death_object, a.data, 8);
+			if (error == 0)
+				error = ipmi_out(&control, a.control, sizeof(control));
+			if (error == 0)
+				error = ipmi_out(&zero, result, 4);
+			mtx_lock(&d->lock);
+			server->wake_busy = false;
+			if (error == 0)
+				c->death_pending = false;
+			ipmi_connection_drop(c);
+			cv_broadcast(&d->changed);
+			goto out;
+		}
 		too_small = false;
 		TAILQ_FOREACH(r, &d->requests, link) {
 			if (r->server != server || r->state != IPMI_QUEUED)
@@ -1034,6 +1123,8 @@ ipmi_handshake(struct sce_ipmi_owner *o, struct ipmi_object *client,
 	if (error == 0 && r->state == IPMI_DELIVERED) {
 		if (op == 0x212)
 			c->established = answer == 0;
+		if (op == 0x212 && answer == 0)
+			client->peer_lost = false;
 		ipmi_finish(r, 0, answer);
 		ipmi_unpublish_request(r);
 		if (op == 0x222)
@@ -1273,6 +1364,7 @@ ipmi_reply(struct thread *td, struct ipmi_object *session, uint64_t arg,
 		memcpy(r->reply, r->scratch, pos);
 		memcpy(r->actual, actual, a.count * sizeof(*actual));
 		ipmi_finish(r, 0, a.result);
+		r->connection->busy_disconnect = false;
 		/* Immutable reply: registry retains it for consumption/retry, and
 		 * an active client reference keeps it stable across teardown. */
 	} else if (error == 0) {
@@ -1441,7 +1533,16 @@ ipmi_async_result(struct thread *td, struct ipmi_object *v, uint32_t op,
 		if (op == 0x444 ? r->server == v : r->connection == v->connection)
 			break;
 	}
-	if (r == NULL) { error = ENOENT; goto out; }
+	if (r == NULL) {
+		error = op == 0x243 ? (v->peer_lost ? ESRCH :
+		    context < v->lost_context_limit ? EINVAL : ENOENT) : ENOENT;
+		goto out;
+	}
+	if (op == 0x444 && r->kind == 0x43 && r->connection->client_dead &&
+	    r->state == IPMI_DONE && !r->callback_done) {
+		error = IPMI_FATAL_ACK;
+		goto out;
+	}
 	if (op == 0x444) {
 		if (r->callback_done || r->state == IPMI_QUEUED ||
 		    r->state == IPMI_DELIVERING) { error = ENOENT; goto out; }
@@ -1452,7 +1553,7 @@ ipmi_async_result(struct thread *td, struct ipmi_object *v, uint32_t op,
 			if (length > r->reply_capacity) { error = EMSGSIZE; goto out; }
 		} else {
 			if (r->consumed) { error = ENOENT; goto out; }
-			if (r->state != IPMI_DONE) { error = EAGAIN; goto out; }
+			if (r->state != IPMI_DONE) { error = EWOULDBLOCK; goto out; }
 			if (g.count != r->outputs) { error = EINVAL; goto out; }
 			for (i = 0; i < g.count; i++)
 				if (buffers[i].capacity < r->actual[i]) {
@@ -1541,7 +1642,14 @@ ipmi_disconnect(struct sce_ipmi_owner *o, struct ipmi_object *client,
 	mtx_lock(&d->lock);
 	c = client->connection;
 	if (c == NULL || !c->established) { error = ENOTCONN; goto fail; }
-	if (ipmi_busy(c)) { error = EBUSY; goto fail; }
+	if (ipmi_busy(c)) {
+		TAILQ_FOREACH(r, &d->requests, link)
+			if (r->connection == c && ipmi_sync_kind(r->kind) &&
+			    r->state == IPMI_DELIVERED && r->invoke_busy &&
+			    !r->resumable)
+				c->busy_disconnect = true;
+		error = EBUSY; goto fail;
+	}
 	c->refs++;
 	mtx_unlock(&d->lock);
 	r = ipmi_request_alloc(o, c->server, c, 8, 0, 3);
@@ -1688,7 +1796,10 @@ ipmi_flags(struct thread *td, struct ipmi_object *v, uint32_t op,
 		error = 0;
 	} else {
 		for (;;) {
-			if (!c->live) { error = ECONNRESET; break; }
+			if (!c->live || c->client_dead) {
+				error = c->server->owner->dead ? ESRCH : ECONNRESET;
+				break;
+			}
 			bits = c->flags[a[0]];
 			ready = (a[2] & 0xf) == 1 ?
 			    (bits & a[1]) == a[1] : (bits & a[1]) != 0;
@@ -1770,6 +1881,7 @@ ipmi_message(struct thread *td, struct ipmi_object *v, uint32_t op,
 	c = v->connection;
 	if (c == NULL || !c->established) { error = ENOTCONN; goto out; }
 	if (a[0] >= c->client->config.client.queues) { error = EINVAL; goto out; }
+	if (send && c->client_dead) { error = EINVAL; goto out; }
 	q = &c->queues[a[0]];
 	c->refs++;
 	if (send) {
@@ -1801,7 +1913,10 @@ ipmi_message(struct thread *td, struct ipmi_object *v, uint32_t op,
 		}
 	} else {
 		for (;;) {
-			if (!c->live) { error = ECONNRESET; goto receive_error; }
+			if (!c->live || c->client_dead) {
+				error = c->server->owner->dead ? ESRCH : ECONNRESET;
+				goto receive_error;
+			}
 			if (!STAILQ_EMPTY(&q->messages) && !q->busy)
 				break;
 			if (op == 0x252) {
@@ -1964,7 +2079,8 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 			if (c != NULL)
 				error = EBUSY;
 		}
-		if (op == 3 && v->connecting)
+		if (op == 3 && (v->connecting ||
+		    (v->connection != NULL && ipmi_destroy_busy(v->connection))))
 			error = EBUSY;
 		mtx_unlock(&d->lock);
 		if (error == 0)
@@ -1978,11 +2094,12 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 			if (c != NULL)
 				error = EBUSY;
 		}
-		if (error == 0 && op == 3 && v->connecting)
+		if (error == 0 && op == 3 && (v->connecting ||
+		    (v->connection != NULL && ipmi_destroy_busy(v->connection))))
 			error = EBUSY;
 		if (error == 0)
 			ipmi_remove(v);
-		bool pending_client = op == 3 && error == EBUSY;
+		bool pending_client = op == 3 && error == EBUSY && v->connecting;
 		mtx_unlock(&d->lock);
 		if (pending_client) {
 			int minus_one = -1;
@@ -2043,6 +2160,8 @@ unlock:
 release_owner:
 	ipmi_gc(d);
 	ipmi_owner_drop(o);
+	if (error == IPMI_FATAL_ACK || error == IPMI_FATAL_RECEIVE)
+		ipmi_fatal(td, error == IPMI_FATAL_ACK ? 0x04440000 : 0x02010006);
 	if (error == 0)
 		td->td_retval[0] = 0;
 	return (error);

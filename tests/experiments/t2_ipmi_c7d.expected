@@ -1,0 +1,21 @@
+sce.ipmic7 firmware rc 0 version 11008001
+sce.ipmic7 matrix.begin raw-only fresh own peers; result/method/context sentinel a5a5a5a5 actual/bits sentinel a5a5a5a5a5a5a5a5; outputs 16; timeouts 800000 us; cases 16-16
+sce.ipmic7 scope C7; no exec or C8/original-service acceptance; results are observations; bits_class 0 unchanged 1 zero 2 requested-bit 3 other
+sce.ipmic7 case.begin 16 special pending-disconnect
+sce.ipmic7 case 16 child 1 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 38
+sce.ipmic7 case 16 child 0 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 22
+sce.ipmic7 case 16 child 0 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 22199
+sce.ipmic7 case 16 child 0 writeback connect method 0 timeout_before 800000 timeout_after 777808 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 16 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 18
+sce.ipmic7 case 16 child 1 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 16 child 1 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 35
+sce.ipmic7 case 16 child 1 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 10
+sce.ipmic7 case 16 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 14
+sce.ipmic7 case 16 child 1 record kind 8041 size 44 identity_match 1
+sce.ipmic7 case 16 entry_observed 1 returned_before_action 0 delivery_gate 201 kernel_wait_order unproven
+sce.ipmic7 case 16 child 0 call disconnect op 310 rax 16 carry 1 errno 16 result32 a5a5a5a5 guards 1 us 7
+sce.ipmic7 case 16 child 1 call wake op 202 rax 0 carry 0 errno 0 result32 0 guards 1 us 5
+sce.ipmic7 case 16 child 0 writeback disconnect method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 16 child.kill rax 0 carry 0
+# _ipmimgrRaiseException(), signo=0xa0020320, opt32=0x02010006, opt64=0x1963700019637
+# run c7d (2026-10-25): during case 16 the server process received exception 0xa0020320 SYSTEM_INTERNAL_SERVICE_CALL_FATAL (opt32 0x02010006) right after the client's disconnect returned EBUSY; the payload host process ended

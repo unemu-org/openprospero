@@ -1,5 +1,8 @@
 /* Checked FreeBSD KPI doubles for executing sce_ipmi.c on the host. */
 #include <assert.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <signal.h>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -139,8 +142,9 @@ static int copyinstr(const void *p,void *d,size_t n,size_t *done) {
  assert(!locks);if((uintptr_t)p<4096)return EFAULT;size_t len=strnlen(p,n);if(len==n)return ENAMETOOLONG;memcpy(d,p,len+1);if(done)*done=len+1;return 0;
 }
 static void *sce_exec_sysvec=(void *)42;
-#define PROC_LOCK(p) ((void)(p))
-#define PROC_UNLOCK(p) ((void)(p))
+static _Thread_local bool proc_locked;
+#define PROC_LOCK(p) do { (void)(p);assert(!proc_locked);proc_locked=true; } while (0)
+#define PROC_UNLOCK(p) do { (void)(p);assert(proc_locked);proc_locked=false; } while (0)
 static struct sce_proc *sce_proc_get(struct proc *p) { return p->p_emuldata; }
 static struct sce_proc *sce_proc_hold(struct proc *p) { return p->p_emuldata; }
 static void sce_proc_release(struct sce_proc *p) { (void)p; }
@@ -168,3 +172,13 @@ static void host_diag(int pid,uint32_t kid,size_t size,const uint64_t *record) {
 #define SDT_PROBE_DEFINE6(p,m,f,n,...)
 #define SDT_PROBE6(p,m,f,n,a0,a1,a2,a3,a4,a5) host_diag(a0,a1,a2,a5)
 struct orbis_ipmimgr_call_args { uint32_t op,kid;int32_t *result;const void *args;size_t args_size;uint64_t cookie; };
+
+static _Thread_local jmp_buf fatal_jump;
+static _Atomic unsigned fatal_option __unused;
+static void sigexit(struct thread *td, int sig) {
+ (void)td;assert(sig==SIGABRT && proc_locked && !locks);proc_locked=false;longjmp(fatal_jump,1);
+}
+static int host_exception(const char *format, unsigned option) {
+ (void)format;fatal_option=option;return 0;
+}
+#define printf host_exception

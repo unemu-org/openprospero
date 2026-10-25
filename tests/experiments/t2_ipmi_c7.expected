@@ -1,0 +1,224 @@
+sce.ipmic7 firmware rc 0 version 11008001
+sce.ipmic7 matrix.begin raw-only fresh own peers; result/method/context sentinel a5a5a5a5 actual/bits sentinel a5a5a5a5a5a5a5a5; outputs 16; timeouts 800000 us
+sce.ipmic7 scope C7; no exec or C8/original-service acceptance; results are observations; bits_class 0 unchanged 1 zero 2 requested-bit 3 other
+sce.ipmic7 case.begin 1 death server-child scenario connect-held-before-accept op 400
+sce.ipmic7 case 1 child 1 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 36
+sce.ipmic7 case 1 child 0 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 18
+sce.ipmic7 case 1 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 15
+sce.ipmic7 case 1 child 1 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 1 entry_observed 1 returned_before_action 0 delivery_gate 201 kernel_wait_order unproven
+sce.ipmic7 case 1 child 0 call connect op 400 rax 37 carry 1 errno 37 result32 a5a5a5a5 guards 1 us 73800
+sce.ipmic7 case 1 child.reaped 1 status 0 cleanup_kill 0
+sce.ipmic7 case 1 child 0 writeback connect method a5a5a5a5 timeout_before 800000 timeout_after 726207 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 1 child 0 call destroy op 3 rax 0 carry 0 errno 0 result32 0 guards 1 us 16
+sce.ipmic7 case.end 1 observed 1 anomalies 0 cleanup 1
+sce.ipmic7 case.begin 2 death server-child scenario sync-receive-gated op 320
+sce.ipmic7 case 2 child 1 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 48
+sce.ipmic7 case 2 child 0 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 16
+sce.ipmic7 case 2 child 0 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 25091
+sce.ipmic7 case 2 child 0 writeback connect method 0 timeout_before 800000 timeout_after 774916 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 2 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 13
+sce.ipmic7 case 2 child 1 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 2 child 1 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 42
+sce.ipmic7 case 2 child 1 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 7
+sce.ipmic7 case 2 entry_observed 1 returned_before_action 0 delivery_gate closed kernel_wait_order unproven
+sce.ipmic7 case 2 child.reaped 1 status 0 cleanup_kill 0
+sce.ipmic7 case 2 child 0 call sync op 320 rax 3 carry 1 errno 3 result32 a5a5a5a5 guards 1 us 54207
+sce.ipmic7 case 2 child 0 writeback sync method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 2 child 0 call destroy op 3 rax 0 carry 0 errno 0 result32 0 guards 1 us 13
+sce.ipmic7 case.end 2 observed 1 anomalies 0 cleanup 1
+sce.ipmic7 case.begin 3 death server-child scenario sync-delivered op 320
+sce.ipmic7 case 3 child 1 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 57
+sce.ipmic7 case 3 child 0 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 16
+sce.ipmic7 case 3 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 14
+sce.ipmic7 case 3 child 1 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 3 child 0 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 22756
+sce.ipmic7 case 3 child 1 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 26
+sce.ipmic7 case 3 child 1 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 8
+sce.ipmic7 case 3 child 0 writeback connect method 0 timeout_before 800000 timeout_after 777250 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 3 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 23
+sce.ipmic7 case 3 child 1 record kind 8041 size 44 identity_match 0
+sce.ipmic7 case 3 child.kill rax 0 carry 0
+sce.ipmic7 case 3 child 0 call sync op 320 rax 3 carry 1 errno 3 result32 a5a5a5a5 guards 1 us 43737
+sce.ipmic7 case 3 child.reaped 1 status 9 cleanup_kill 0
+sce.ipmic7 case 3 child 0 writeback sync method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 3 child 0 call destroy op 3 rax 0 carry 0 errno 0 result32 0 guards 1 us 18
+sce.ipmic7 case.end 3 observed 0 anomalies 0 cleanup 1
+sce.ipmic7 case.begin 4 death server-child scenario async-receive-gated op 241
+sce.ipmic7 case 4 child 1 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 36
+sce.ipmic7 case 4 child 0 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 26
+sce.ipmic7 case 4 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 20
+sce.ipmic7 case 4 child 0 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 23058
+sce.ipmic7 case 4 child 0 writeback connect method 0 timeout_before 800000 timeout_after 776949 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 4 child 1 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 4 child 1 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 35
+sce.ipmic7 case 4 child 1 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 9
+sce.ipmic7 case 4 child 0 call async-submit op 241 rax 0 carry 0 errno 0 result32 0 guards 1 us 17
+sce.ipmic7 case 4 child 0 writeback async-submit method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 1 bits_class 0
+sce.ipmic7 case 4 entry_observed 1 returned_before_action 1 delivery_gate closed kernel_wait_order unproven
+sce.ipmic7 case 4 child 0 call async-get op 243 rax 35 carry 1 errno 35 result32 a5a5a5a5 guards 1 us 9
+sce.ipmic7 case 4 child 0 writeback async-get method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 4 child.reaped 1 status 0 cleanup_kill 0
+sce.ipmic7 case 4 child 0 call async-get op 243 rax 3 carry 1 errno 3 result32 a5a5a5a5 guards 1 us 7
+sce.ipmic7 case 4 child 0 writeback async-get method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 4 child 0 call destroy op 3 rax 0 carry 0 errno 0 result32 0 guards 1 us 15
+sce.ipmic7 case.end 4 observed 1 anomalies 0 cleanup 1
+sce.ipmic7 case.begin 5 death server-child scenario async-delivered op 241
+sce.ipmic7 case 5 child 1 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 43
+sce.ipmic7 case 5 child 0 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 23
+sce.ipmic7 case 5 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 19
+sce.ipmic7 case 5 child 1 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 5 child 0 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 23725
+sce.ipmic7 case 5 child 1 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 161
+sce.ipmic7 case 5 child 1 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 11
+sce.ipmic7 case 5 child 0 writeback connect method 0 timeout_before 800000 timeout_after 776283 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 5 child 0 call async-submit op 241 rax 0 carry 0 errno 0 result32 0 guards 1 us 25
+sce.ipmic7 case 5 child 0 writeback async-submit method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 1 bits_class 0
+sce.ipmic7 case 5 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 24
+sce.ipmic7 case 5 child 1 record kind 43 size 20 identity_match 1
+sce.ipmic7 case 5 entry_observed 1 returned_before_action 1 delivery_gate 201 kernel_wait_order unproven
+sce.ipmic7 case 5 child 0 call async-get op 243 rax 35 carry 1 errno 35 result32 a5a5a5a5 guards 1 us 11
+sce.ipmic7 case 5 child 0 writeback async-get method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 5 child.reaped 1 status 0 cleanup_kill 0
+sce.ipmic7 case 5 child 0 call async-get op 243 rax 3 carry 1 errno 3 result32 a5a5a5a5 guards 1 us 8
+sce.ipmic7 case 5 child 0 writeback async-get method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 5 child 0 call destroy op 3 rax 0 carry 0 errno 0 result32 0 guards 1 us 16
+sce.ipmic7 case.end 5 observed 1 anomalies 0 cleanup 1
+sce.ipmic7 case.begin 6 death server-child scenario queue-wait op 251
+sce.ipmic7 case 6 child 1 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 53
+sce.ipmic7 case 6 child 0 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 22
+sce.ipmic7 case 6 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 20
+sce.ipmic7 case 6 child 0 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 22711
+sce.ipmic7 case 6 child 1 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 6 child 1 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 35
+sce.ipmic7 case 6 child 0 writeback connect method 0 timeout_before 800000 timeout_after 777297 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 6 child 1 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 5246
+sce.ipmic7 case 6 entry_observed 1 returned_before_action 0 delivery_gate closed kernel_wait_order unproven
+sce.ipmic7 case 6 child 0 call queue-wait op 251 rax 3 carry 1 errno 3 result32 a5a5a5a5 guards 1 us 34090
+sce.ipmic7 case 6 child.reaped 1 status 0 cleanup_kill 0
+sce.ipmic7 case 6 child 0 writeback queue-wait method a5a5a5a5 timeout_before 800000 timeout_after 765939 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 6 child 0 call destroy op 3 rax 0 carry 0 errno 0 result32 0 guards 1 us 20
+sce.ipmic7 case.end 6 observed 1 anomalies 0 cleanup 1
+sce.ipmic7 case.begin 7 death server-child scenario flag-wait op 490
+sce.ipmic7 case 7 child 1 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 50
+sce.ipmic7 case 7 child 0 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 16
+sce.ipmic7 case 7 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 10
+sce.ipmic7 case 7 child 1 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 7 child 1 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 28
+sce.ipmic7 case 7 child 1 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 7
+sce.ipmic7 case 7 child 0 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 24246
+sce.ipmic7 case 7 child 0 writeback connect method 0 timeout_before 800000 timeout_after 775762 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 7 entry_observed 1 returned_before_action 0 delivery_gate closed kernel_wait_order unproven
+sce.ipmic7 case 7 child 0 call flag-wait op 490 rax 3 carry 1 errno 3 result32 a5a5a5a5 guards 1 us 33501
+sce.ipmic7 case 7 child.reaped 1 status 0 cleanup_kill 0
+sce.ipmic7 case 7 child 0 writeback flag-wait method a5a5a5a5 timeout_before 800000 timeout_after 766506 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 1
+sce.ipmic7 case 7 child 0 call destroy op 3 rax 0 carry 0 errno 0 result32 0 guards 1 us 16
+sce.ipmic7 case.end 7 observed 1 anomalies 0 cleanup 1
+sce.ipmic7 case.begin 8 death client-child scenario connect-held-before-accept op 400
+sce.ipmic7 case 8 child 0 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 50
+sce.ipmic7 case 8 child 1 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 18
+sce.ipmic7 case 8 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 15
+sce.ipmic7 case 8 child 0 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 8 entry_observed 1 returned_before_action 0 delivery_gate 201 kernel_wait_order unproven
+sce.ipmic7 case 8 child.kill rax 0 carry 0
+sce.ipmic7 case 8 child.reaped 1 status 9 cleanup_kill 0
+sce.ipmic7 case 8 child 0 call accept op 212 rax 2 carry 1 errno 2 result32 a5a5a5a5 guards 1 us 7
+sce.ipmic7 case 8 child 0 call destroy op 1 rax 0 carry 0 errno 0 result32 0 guards 1 us 18
+sce.ipmic7 case.end 8 observed 1 anomalies 0 cleanup 1
+sce.ipmic7 case.begin 9 death client-child scenario sync-receive-gated op 320
+sce.ipmic7 case 9 child 0 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 36
+sce.ipmic7 case 9 child 1 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 23
+sce.ipmic7 case 9 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 20
+sce.ipmic7 case 9 child 0 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 9 child 0 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 39
+sce.ipmic7 case 9 child 0 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 13
+sce.ipmic7 case 9 child 1 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 60074
+sce.ipmic7 case 9 child 1 writeback connect method 0 timeout_before 800000 timeout_after 739933 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 9 entry_observed 1 returned_before_action 0 delivery_gate closed kernel_wait_order unproven
+sce.ipmic7 case 9 child.kill rax 0 carry 0
+sce.ipmic7 case 9 child.reaped 1 status 9 cleanup_kill 0
+sce.ipmic7 case 9 dying_call_return unobservable dying_writeback unobservable
+sce.ipmic7 case 9 child 0 call wake op 202 rax 0 carry 0 errno 0 result32 0 guards 1 us 7
+sce.ipmic7 case 9 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 11
+sce.ipmic7 case 9 child 0 record kind a0 size 8 identity_match 0
+sce.ipmic7 case 9 child 0 call wake op 202 rax 0 carry 0 errno 0 result32 0 guards 1 us 6
+sce.ipmic7 case 9 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 13
+sce.ipmic7 case 9 child 0 record kind b0 size 0 identity_match 1
+sce.ipmic7 case 9 child 0 call wake op 202 rax 0 carry 0 errno 0 result32 0 guards 1 us 7
+sce.ipmic7 case 9 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 10
+sce.ipmic7 case 9 child 0 record kind b0 size 0 identity_match 1
+sce.ipmic7 case 9 child 0 call wake op 202 rax 0 carry 0 errno 0 result32 0 guards 1 us 6
+sce.ipmic7 case 9 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 9
+sce.ipmic7 case 9 child 0 record kind b0 size 0 identity_match 1
+sce.ipmic7 case 9 child 0 call destroy op 5 rax 0 carry 0 errno 0 result32 0 guards 1 us 22
+sce.ipmic7 case 9 child 0 call destroy op 1 rax 0 carry 0 errno 0 result32 0 guards 1 us 17
+sce.ipmic7 case.end 9 observed 1 anomalies 1 cleanup 1
+sce.ipmic7 case.begin 10 death client-child scenario sync-delivered op 320
+sce.ipmic7 case 10 child 0 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 93
+sce.ipmic7 case 10 child 1 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 18
+sce.ipmic7 case 10 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 10
+sce.ipmic7 case 10 child 0 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 10 child 0 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 28
+sce.ipmic7 case 10 child 0 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 10
+sce.ipmic7 case 10 child 1 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 58361
+sce.ipmic7 case 10 child 1 writeback connect method 0 timeout_before 800000 timeout_after 741647 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 10 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 17
+sce.ipmic7 case 10 child 0 record kind 8041 size 44 identity_match 0
+sce.ipmic7 case 10 child.kill rax 0 carry 0
+sce.ipmic7 case 10 child.reaped 1 status 9 cleanup_kill 0
+sce.ipmic7 case 10 child 0 call destroy op 5 rax 0 carry 0 errno 0 result32 0 guards 1 us 27
+sce.ipmic7 case 10 child 0 call destroy op 1 rax 0 carry 0 errno 0 result32 0 guards 1 us 16
+sce.ipmic7 case.end 10 observed 0 anomalies 1 cleanup 1
+sce.ipmic7 case.begin 11 death client-child scenario async-receive-gated op 241
+sce.ipmic7 case 11 child 0 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 35
+sce.ipmic7 case 11 child 1 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 25
+sce.ipmic7 case 11 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 17
+sce.ipmic7 case 11 child 0 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 11 child 0 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 33
+sce.ipmic7 case 11 child 0 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 9
+sce.ipmic7 case 11 child 1 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 59459
+sce.ipmic7 case 11 child 1 writeback connect method 0 timeout_before 800000 timeout_after 740550 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 11 child 1 call async-submit op 241 rax 0 carry 0 errno 0 result32 0 guards 1 us 14
+sce.ipmic7 case 11 child 1 writeback async-submit method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 1 bits_class 0
+sce.ipmic7 case 11 child 1 call async-get op 243 rax 35 carry 1 errno 35 result32 a5a5a5a5 guards 1 us 9
+sce.ipmic7 case 11 child 1 writeback async-get method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 11 entry_observed 1 returned_before_action 1 delivery_gate closed kernel_wait_order unproven
+sce.ipmic7 case 11 child.kill rax 0 carry 0
+sce.ipmic7 case 11 child.reaped 1 status 9 cleanup_kill 0
+sce.ipmic7 case 11 dying_call_return already-recorded dying_writeback already-recorded
+sce.ipmic7 case 11 child 0 call wake op 202 rax 0 carry 0 errno 0 result32 0 guards 1 us 6
+sce.ipmic7 case 11 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 18
+sce.ipmic7 case 11 child 0 record kind a0 size 8 identity_match 0
+sce.ipmic7 case 11 child 0 call wake op 202 rax 0 carry 0 errno 0 result32 0 guards 1 us 6
+sce.ipmic7 case 11 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 9
+sce.ipmic7 case 11 child 0 record kind b0 size 0 identity_match 1
+sce.ipmic7 case 11 child 0 call wake op 202 rax 0 carry 0 errno 0 result32 0 guards 1 us 6
+sce.ipmic7 case 11 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 17
+sce.ipmic7 case 11 child 0 record kind b0 size 0 identity_match 1
+sce.ipmic7 case 11 child 0 call wake op 202 rax 0 carry 0 errno 0 result32 0 guards 1 us 5
+sce.ipmic7 case 11 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 7
+sce.ipmic7 case 11 child 0 record kind b0 size 0 identity_match 1
+sce.ipmic7 case 11 child 0 call destroy op 5 rax 0 carry 0 errno 0 result32 0 guards 1 us 23
+sce.ipmic7 case 11 child 0 call destroy op 1 rax 0 carry 0 errno 0 result32 0 guards 1 us 20
+sce.ipmic7 case.end 11 observed 1 anomalies 1 cleanup 1
+sce.ipmic7 case.begin 12 death client-child scenario async-delivered op 241
+sce.ipmic7 case 12 child 0 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 36
+sce.ipmic7 case 12 child 1 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 17
+sce.ipmic7 case 12 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 13
+sce.ipmic7 case 12 child 0 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 12 child 0 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 37
+sce.ipmic7 case 12 child 0 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 11
+sce.ipmic7 case 12 child 1 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 58863
+sce.ipmic7 case 12 child 1 writeback connect method 0 timeout_before 800000 timeout_after 741148 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 12 child 1 call async-submit op 241 rax 0 carry 0 errno 0 result32 0 guards 1 us 20
+sce.ipmic7 case 12 child 1 writeback async-submit method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 1 bits_class 0
+sce.ipmic7 case 12 child 0 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 85
+sce.ipmic7 case 12 child 0 record kind 43 size 20 identity_match 1
+sce.ipmic7 case 12 child 1 call async-get op 243 rax 35 carry 1 errno 35 result32 a5a5a5a5 guards 1 us 10
+sce.ipmic7 case 12 child 1 writeback async-get method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 12 entry_observed 1 returned_before_action 1 delivery_gate 201 kernel_wait_order unproven
+sce.ipmic7 case 12 child.kill rax 0 carry 0
+sce.ipmic7 case 12 child.reaped 1 status 9 cleanup_kill 0
+sce.ipmic7 case 12 dying_call_return already-recorded dying_writeback already-recorded
+sce.ipmic7 case 12 child 0 call reply op 242 rax 0 carry 0 errno 0 result32 0 guards 1 us 10
+# run 1 (2026-10-25): case 12 (client death, async delivered) ended the payload host process: after reply op 242 rc 0, the next IPMI call (opt32 0x04440000, op 0x444) raised exception 0xa0020320 SYSTEM_INTERNAL_SERVICE_CALL_FATAL in the caller; cases 13-17 not reached

@@ -2,7 +2,7 @@ struct actor { struct proc p;struct sce_proc sp;struct thread td;struct ucred cr
 static struct actor actors[8];
 static struct prison prisons[4];
 void setup(void) {
- copy_fault_address=0;diag_fired=0;diag_pid=0;diag_kid=0;diag_size=0;
+ fatal_option=0;copy_fault_address=0;diag_fired=0;diag_pid=0;diag_kid=0;diag_size=0;
  memset(diag_record,0,sizeof(diag_record));
  memset(actors,0,sizeof(actors));memset(prisons,0,sizeof(prisons));memset(&prison0,0,sizeof(prison0));
  mtx_init(&prison0.pr_mtx,"",0,0);
@@ -19,6 +19,7 @@ void setup(void) {
 int probe(int actor,uint32_t op,uint32_t kid,void *arg,size_t n,int32_t *result) {
  struct orbis_ipmimgr_call_args u={op,kid,result,arg,n,0x1234};
  current=&actors[actor].td;
+ if(setjmp(fatal_jump))return -SIGABRT;
  int e=sys_orbis_ipmimgr_call(current,&u);
  if(consumed){osd_free_reserved(consumed);consumed=0;}
  return e;
@@ -104,9 +105,20 @@ int owner(int actor) { return actors[actor].sp.ipmi!=0; }
 int probe_cookie(int actor,uint32_t op,uint32_t kid,void *arg,size_t n,int32_t *result,uint64_t cookie) {
  struct orbis_ipmimgr_call_args u={op,kid,result,arg,n,cookie};
  current=&actors[actor].td;
- return sys_orbis_ipmimgr_call(current,&u);
+ if(setjmp(fatal_jump))return -SIGABRT;
+ int e=sys_orbis_ipmimgr_call(current,&u);
+ if(consumed){osd_free_reserved(consumed);consumed=0;}
+ return e;
 }
 unsigned objects(int actor) {
  struct sce_ipmi_owner *o=actors[actor].sp.ipmi;struct sce_ipmi_domain *d=o->domain;
  mtx_lock(&d->lock);unsigned n=o->objects;mtx_unlock(&d->lock);return n;
+}
+
+unsigned exception_option(void) { return fatal_option; }
+
+int connecting(int actor, uint32_t kid) {
+ struct sce_ipmi_domain *d=actors[actor].sp.ipmi->domain;
+ mtx_lock(&d->lock);struct ipmi_object *v=ipmi_find(d,kid);
+ int busy=v && v->connecting;mtx_unlock(&d->lock);return busy;
 }

@@ -118,9 +118,9 @@ int main(u64 *stack)
                 }
                 u64 bits[2]={0,8};r=SENTINEL;
                 int e=call(0x493,session,bits,16,&r);
-                check(e==ENOENT && r==SENTINEL,"ipmi exited flag client rejects set");r=SENTINEL;
+                check(is(mode,"flag-clientdeath")?!e && !r:e==ENOENT && r==SENTINEL,"ipmi exited flag client retains flag set");r=SENTINEL;
                 e=call(0x254,session,tx,24,&r);
-                check(e==ENOENT && r==SENTINEL,"ipmi exited flag client rejects send");done=1;
+                check(e==(is(mode,"flag-clientdeath")?EINVAL:ENOENT) && r==SENTINEL,"ipmi exited flag client rejects send");done=1;
             }
         } else if(c.kind==0x8041) {
             unsigned sizes[]={0,1,15,16,17},n=matrix%5,bytes=sizes[n],count=matrix<5 ? 1 : 2;
@@ -141,7 +141,7 @@ int main(u64 *stack)
         }
     }
     if(step2(mode))check(callback_count==13,"ipmi server-local callbacks connect sync disconnect");
-    if(session>=0)check(simple(5,session)==ENOENT,"ipmi destroy session");
+    if(session>=0)check(simple(5,session)==(is(mode,"clientdeath") || is(mode,"flag-clientdeath")?0:ENOENT),"ipmi destroy session");
     /* Persisted wake before 201, then a second receive proves loop continuation. */
     u64 wake[3]={1,0,0}; unsigned char payload[32],control[32];
     fill(payload,0xa5,sizeof(payload));fill(control,0xa5,sizeof(control));

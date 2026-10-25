@@ -244,3 +244,10 @@ invoke `241/242/243/444` with notification and retained results) and the blockin
 (`251`, interruptible, with deadlines) are implemented; event-flag waits accept mode `0x12` and infinite
 waits; a server that deletes a session while a disconnect reply is pending lets the reply complete,
 and dead sessions are reclaimed.
+
+**Amendment 2026-10-26 (op-gf6.16 steps 7 and 8, `docs/research/t2-ipmi-step7.md`):** lifecycle results
+(peer death, EINTR, pending disconnect, same-name restart) follow 17 cases measured on retail with the
+experiment's own objects. Where retail ends the server process (an acknowledgement after the client
+died, a receive during a pending disconnect), our kernel ends it too (owner decision 2026-10-25),
+with Sony's diagnostic and SIGABRT in place of exception 0xa0020320. Several clients, sessions and
+dispatchers per server are supported.

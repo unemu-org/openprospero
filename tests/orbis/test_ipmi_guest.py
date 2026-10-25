@@ -26,6 +26,38 @@ def normal_output(mode='normal'):
 
 
 class IPMIGuest(unittest.TestCase):
+    def test_c7_fatal_cases_require_real_process_status_and_preceding_success(self):
+        for case,marker in ((12,'IPMI78-REPLIED'),(16,'IPMI78-WOKE')):
+            names=['ipmi78 validated delivery']
+            if case==12:names+=['ipmi78 async error preserves outputs']
+            else:names+=['ipmi78 disconnect EBUSY unchanged','ipmi78 sync error preserves outputs','ipmi78 client cleanup']
+            codes='killed-client-rc=137\n' if case==12 else 'client-rc=0\n'
+            out=''.join('ok   '+n+'\n' for n in names)+marker+'\n'+codes+'server-rc=134\n'
+            self.assertTrue(guest.step78_ok(out,run.rc_of,case))
+            for bad in (out.replace('server-rc=134','server-rc=0'),
+                        out.replace(marker+'\n',''),out+'FAIL fatal returned\n',
+                        out.replace('ipmi78 validated delivery','unvalidated')):
+                self.assertFalse(guest.step78_ok(bad,run.rc_of,case))
+        for case in range(1,18):
+            self.assertFalse(guest.step78_ok('',run.rc_of,case))
+            cmd=guest.step78_command(case)
+            subprocess.run(['sh','-n'],input=cmd,text=True,check=True)
+            self.assertIn('trap cleanup',cmd)
+            self.assertIn(f'./ipmi_step78 server {case}',cmd)
+            self.assertIn(f'./ipmi_step78 client {case}',cmd)
+
+    def test_step8_needs_every_isolation_and_recovery_check(self):
+        names=['ipmi8 eight sessions four dispatchers','ipmi8 reversed sync replies',
+               'ipmi8 reversed async and isolated flags queues','ipmi8 teardown under load',
+               'ipmi8 sync session isolation','ipmi8 exhaustion preserves outputs',
+               'ipmi8 recovery and traffic isolation']
+        out=''.join('ok   '+n+'\n' for n in names)+'client-rc=0\nserver-rc=0\n'
+        self.assertTrue(guest.step8_ok(out,run.rc_of))
+        for name in names:
+            self.assertFalse(guest.step8_ok(out.replace('ok   '+name+'\n',''),run.rc_of))
+        self.assertFalse(guest.step8_ok(out.replace('client-rc=0','client-rc=124'),run.rc_of))
+        subprocess.run(['sh','-n'],input=guest.step8_command(),text=True,check=True)
+
     def test_step3_requires_every_transaction_and_both_process_statuses(self):
         counts={'ipmi step3 mixed mode matrix':20,'ipmi step3 own computed status':2,
                 'ipmi step3 client EFAULT retains result':2,
@@ -185,7 +217,7 @@ class IPMIGuest(unittest.TestCase):
         base={'ipmi handshake has separate result','ipmi flag lifecycle message queued'}
         client={'ipmi flag wait interrupted preserves canaries',
                 'ipmi queued message after signal or peer exit','ipmi flag lifecycle destroy client'}
-        server={'ipmi exited flag client rejects set','ipmi exited flag client rejects send',
+        server={'ipmi exited flag client retains flag set','ipmi exited flag client rejects send',
                 'ipmi destroy session','ipmi 202 B0 record stops dispatcher','ipmi destroy server'}
         for mode in ('flag-signal','flag-clientdeath','flag-serverdeath'):
             names=base | (client if mode=='flag-serverdeath' else server)

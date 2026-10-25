@@ -1,0 +1,28 @@
+sce.ipmic7 firmware rc 0 version 11008001
+sce.ipmic7 matrix.begin raw-only fresh own peers; result/method/context sentinel a5a5a5a5 actual/bits sentinel a5a5a5a5a5a5a5a5; outputs 16; timeouts 800000 us; cases 15-17
+sce.ipmic7 scope C7; no exec or C8/original-service acceptance; results are observations; bits_class 0 unchanged 1 zero 2 requested-bit 3 other
+sce.ipmic7 case.begin 15 special delivered-EINTR-late-reply
+sce.ipmic7 case 15 child 1 call create op 0 rax 0 carry 0 errno 0 created 1 guards 1 us 37
+sce.ipmic7 case 15 child 0 call create op 2 rax 0 carry 0 errno 0 created 1 guards 1 us 18
+sce.ipmic7 case 15 child 0 call connect op 400 rax 0 carry 0 errno 0 result32 0 guards 1 us 23341
+sce.ipmic7 case 15 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 12
+sce.ipmic7 case 15 child 0 writeback connect method 0 timeout_before 800000 timeout_after 776667 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 15 child 1 record kind 1 size 340 identity_match 1
+sce.ipmic7 case 15 child 1 call create op 4 rax 0 carry 0 errno 0 created 1 guards 1 us 27
+sce.ipmic7 case 15 child 1 call accept op 212 rax 0 carry 0 errno 0 result32 0 guards 1 us 8
+sce.ipmic7 case 15 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 13
+sce.ipmic7 case 15 child 1 record kind 8041 size 44 identity_match 1
+sce.ipmic7 case 15 entry_observed 1 returned_before_action 0 delivery_gate 201 kernel_wait_order unproven
+sce.ipmic7 case 15 signal.after_delivery rc 0
+sce.ipmic7 case 15 child 0 call sync op 320 rax 4 carry 1 errno 4 result32 a5a5a5a5 guards 1 us 72601
+sce.ipmic7 case 15 child 0 writeback sync method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 15 signal.returned_before_late_reply 1
+sce.ipmic7 case 15 child 1 call reply op 232 rax 0 carry 0 errno 0 result32 0 guards 1 us 12
+sce.ipmic7 case 15 late_reply old_outputs_unchanged 1 returned_early 1 eintr 1 guards 1 no_invoke_replay 1
+sce.ipmic7 case 15 child 1 call wake op 202 rax 0 carry 0 errno 0 result32 0 guards 1 us 4
+sce.ipmic7 case 15 child 0 call disconnect op 310 rax 16 carry 1 errno 16 result32 a5a5a5a5 guards 1 us 8
+sce.ipmic7 case 15 child 1 call receive op 201 rax 0 carry 0 errno 0 result32 0 guards 1 us 7
+sce.ipmic7 case 15 child 0 writeback disconnect method a5a5a5a5 timeout_before 800000 timeout_after 800000 actual a5a5a5a5a5a5a5a5 data_changed 0 context_changed 0 bits_class 0
+sce.ipmic7 case 15 child 1 record kind b0 size 0 identity_match 1
+sce.ipmic7 case 15 child 0 call destroy op 3 rax 16 carry 1 errno 16 result32 a5a5a5a5 guards 1 us 9749
+# run c7c (2026-10-25): after case 15's destroy (EBUSY) the payload host thread GoldHENLoader received SIGSYS (payload environment, see probe header), cases 16-17 not reached
