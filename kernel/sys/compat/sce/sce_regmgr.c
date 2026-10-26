@@ -141,6 +141,16 @@ sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
 	if (error != 0)
 		return (error);
 	switch (uap->op) {
+	case 0x11:
+		/* READ libSceRegMgr@11.00#0xd90: IsInitOK returns the
+		 * result word, with no value buffer. The immutable policy is
+		 * already available when this module admits syscalls. Report
+		 * that readiness; this does not initialize or mutate a registry.
+		 * Zero is our ready status (READ ShellUI accepts nonnegative).
+		 * Malformed query rejection is provisional. op-hdt.1. */
+		status = (uap->id == 0 && uap->value == NULL &&
+		    uap->len == 0) ? 0 : SCE_REGMGR_PARAM;
+		break;
 	case 2:
 	case 4:
 	case 6:

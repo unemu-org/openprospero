@@ -1982,6 +1982,8 @@ class = "sony"
 # initial reads and NonSys NP token equality. Owner-reviewed immutable fresh-boot policy:
 # runtime/policies/regmgr.toml. ASSUMED missing-ID/type errors and unsupported ops;
 # no writes, persistence or per-jail state. docs/research/t2-regmgr.md, Kernel step 1.
+# READ op 0x11 IsInitOK: result-word readiness of the available immutable policy;
+# zero ready status is our policy. docs/research/t3-system-error-dialog.md.
 status = "partial"
 proto = "int orbis_regmgr_call(int op, int id, _Out_opt_ int *result, _Inout_opt_ void *value, size_t len);"
 overrides_freebsd = true

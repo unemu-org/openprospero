@@ -214,6 +214,12 @@ Services communicate through their transports, which the kernel handles natively
   r103). Remaining service gaps (syscalls 573, 615, 616, 627, 638, 671; RegMgr writes; signal return;
   HMD control ioctls; cold-start heartbeat delays) are tracked under T3 (op-hdt) or the quality epic
   (op-c1b), not as T2 blockers.
+- **Amendment 2026-10-27 (op-hdt.1, `docs/research/t3-system-error-dialog.md`).** RegMgr's
+  read-only readiness query 532/0x11 (`sceRegMgrIsInitOK`) returns the availability of the compiled
+  immutable registry policy in its result word (zero = ready; the exact retail value is unmeasured).
+  While it answered NOTSUPPORTED (`0x800d0219`), the original ShellUI's BootManager opened the
+  "A serious error has occurred in the system software" dialog; with the answer, S24 reaches the
+  firmware's first-boot `controller_setup` page. No registry writes or persistence are simulated.
 
 ## Elements
 

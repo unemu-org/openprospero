@@ -190,6 +190,17 @@ syscall:orbis::entry {
 /* The old stat decoder elides arguments; use the actual userspace register. */
 syscall:orbis::entry /probefunc == "compat11.stat"/ { self->a0 = uregs[R_RDI]; }
 syscall:orbis::entry { @calls[execname, probefunc] = count(); }
+/* IsInitOK's status travels in user memory even on syscall success.
+ * Bound the observer and retain its caller to distinguish boot policy
+ * from IPC-delivered errors. Output stays in the private run artifacts. */
+syscall:orbis:orbis_regmgr_call:return
+/self->a0 == 0x11 && errno == 0 && self->a2 != 0 && regmgr_init_records[pid] < 8/ {
+ regmgr_init_records[pid]++;
+ this->regmgr_init_status = *(uint32_t *)copyin(self->a2, 4);
+ printf("%6d %d %s regmgr-init tid %d status 0x%x\n",
+     (timestamp-t0)/1000000, pid, execname, tid, this->regmgr_init_status);
+ ustack(12);
+}
 /* Heartbeat diagnosis: process totals merge the collector with its workers.
  * Keep exhaustive per-thread counts/results and sampled on-CPU PCs. Avoid
  * hot-path ustack symbolization of the large anonymous Mono module set. */

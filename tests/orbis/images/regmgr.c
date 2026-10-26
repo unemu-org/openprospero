@@ -44,6 +44,8 @@ static int call(int op, uint32_t id, void *buf, u64 len, uint32_t want)
 int main(void)
 {
     unsigned char buf[SCE_REGMGR_MAX_SIZE + 32];
+    check(call(0x11, 0, 0, 0, 0) && call(0x11, 0, 0, 0, 0),
+          "532 IsInitOK reports available immutable policy through result word");
     int ok = 1;
     for (unsigned i = 0; i < SCE_REGMGR_NPOLICIES; i++) {
         const struct sce_regmgr_policy *p = &sce_regmgr_policies[i];

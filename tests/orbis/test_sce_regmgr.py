@@ -116,6 +116,20 @@ class Handler(unittest.TestCase):
                     self.call(op, key["id"], buf, key["size"])
                     self.assertEqual(bytes(buf), key["initial" if initial else "current"] + b"\xa5" * 16)
 
+    def test_readiness_uses_result_word_and_requires_no_value_buffer(self):
+        for _ in range(2):
+            self.call(0x11, 0, None, 0)
+        self.assertEqual(self.k.log_count(), 0)
+        for ident, value, size in ((1, None, 0), (0, C.c_void_p(1), 0),
+                                   (0, None, 4)):
+            self.call(0x11, ident, value, size, 0x800d0202)
+        for ptr in (None, C.c_void_p(1)):
+            self.assertEqual(self.k.call(0x11, 0, ptr, None, 0), errno.EFAULT)
+        self.k.reset()
+        self.k.allow(self.statusp, 4, 0)
+        self.assertEqual(self.k.call(0x11, 0, self.statusp, None, 0), errno.EFAULT)
+        self.assertEqual(self.result[1], 0x800d0202)
+
     def test_measured_int_lengths_and_null(self):
         for length in (0, 3, 4, 8, 2**64 - 1):
             self.setUp()
@@ -207,7 +221,7 @@ class Handler(unittest.TestCase):
         self.k.clear_logs()
         legacy = (0, 1, 5, 11, 18, 22, 23, 36)
         for op in range(0x3b):
-            if op in (2, 4, 6, 7, 8, 9, 0x19, 0x1b):
+            if op in (2, 4, 6, 7, 8, 9, 0x11, 0x19, 0x1b):
                 continue
             self.setUp()
             buf = self.buffer(32)

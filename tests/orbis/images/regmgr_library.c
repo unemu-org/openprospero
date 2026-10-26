@@ -56,9 +56,10 @@ void ps4abi_main(void)
     static const char *const names[] = {
         "sceRegMgrGetInt", "sceRegMgrGetStr", "sceRegMgrGetBin",
         "sceRegMgrGetIntInitVal", "sceRegMgrGetStrInitVal", "sceRegMgrGetBinInitVal",
-        "sceRegMgrNonSysGetStr", "sceRegMgrSetInt", "sceRegMgrSetStr"
+        "sceRegMgrNonSysGetStr", "sceRegMgrSetInt", "sceRegMgrSetStr",
+        "sceRegMgrIsInitOK"
     };
-    void *getter[9] = {0};
+    void *getter[10] = {0};
     _Alignas(8) unsigned char buf[SCE_REGMGR_MAX_SIZE + 32];
     unsigned char numeric[17];
     static const char rejected[17] = "invalid";
@@ -71,8 +72,10 @@ void ps4abi_main(void)
     if (handle < 0)
         handle = load("/system/common/lib/libSceRegMgr.sprx", 0, 0, 0, 0, &start);
     if (handle < 0) goto done;
-    for (unsigned i = 0; i < 9; i++)
+    for (unsigned i = 0; i < 10; i++)
         if (sym(handle, names[i], &getter[i]) != 0 || !getter[i]) goto done;
+    if (((int (*)(void))getter[9])() != 0) goto done;
+    edges++;
     for (unsigned i = 0; i < SCE_REGMGR_NPOLICIES; i++) {
         const struct sce_regmgr_policy *p = &sce_regmgr_policies[i];
         for (unsigned initial = 0; initial < 2; initial++) {
@@ -117,5 +120,5 @@ void ps4abi_main(void)
 done:
     ps4abi_record("regpolicy_summary", "completed %u edges %u failures %u ok %d",
         completed, edges, failures,
-        completed == 2 * SCE_REGMGR_NPOLICIES && edges == 7 && failures == 0);
+        completed == 2 * SCE_REGMGR_NPOLICIES && edges == 8 && failures == 0);
 }
