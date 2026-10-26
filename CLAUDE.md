@@ -101,10 +101,11 @@ never go there. Before adding one, check `bd memories <keyword>` and update inst
   host app starts like a title (no services), `op-mol` T2 original Sony services boot, `op-hdt` T3
   title talks to the services, `op-gjz` T4 game loop without graphics, `op-xe1` T5 graphics (M5;
   holds `op-3yj`, the GPU runtime port from unemups4), `op-q8o` T6 commercial game to the title
-  screen, `op-3p0` T7 Prospero. Each target is blocked by the previous one (T7 by T1); its
-  description says when it is done. A new task goes under the target it brings closer.
-- Hardware track: `op-49p` H1 OpenProspero on the BC-250 board (bare metal, CI; replaces KVM on the
-  Legion), `op-8ii` H2 the BC-250's GPU role. Cross-cutting: `op-ddb` upstream submissions,
+  screen, `op-3p0` T7 Prospero. Each target is blocked by the previous one (T7 by T1), except that T5 runs in parallel
+  with T3/T4 (owner decision 2026-10-26); its description says when it is done. T2 closed
+  2026-10-26. A new task goes under the target it brings closer.
+- Hardware track: `op-49p` H1 OpenProspero on the BC-250 board (bare metal, CI; until then the Legion with
+  Proxmox/KVM is a bridge test host), `op-8ii` H2 the BC-250's GPU role. Cross-cutting: `op-ddb` upstream submissions,
   `op-c1b` quality, hardening and accepted gaps (jail escapes are P4 there). None of these gate a
   target.
 - The old milestone epics `op-bmr` (M0), `op-5xv` (M1), `op-s98` (M2) and `op-gf6` (M3) are closed;
@@ -158,8 +159,12 @@ unemups4 checkout from a merged build; `graphics/third_party/` links are for spi
 
 - Work happens on task branches (`spike/<key>`, `port/<piece>`) in their own worktrees; commit
   there freely. Only the supervisor moves `main`, by a squash merge after review (`git merge
-  --squash`, one commit per task with a message that describes the whole change), and only the
-  owner pushes. Never push or merge from a task branch yourself.
+  --squash`, one commit per task with a message that describes the whole change). The upstream is
+  the owner's private Forgejo (remote `origin`, owner decision 2026-10-26); the supervisor pushes
+  `main` there after merges and the beads data with `bd dolt push` (`refs/dolt/data` on the same
+  remote). No other remote: a public mirror is the owner's step, and `.git/embargo-check` blocks
+  material under a security embargo everywhere except the allowed `origin`. Never push or merge
+  from a task branch yourself.
 - Everything in the repository is English: code, comments, identifiers, commit messages,
   documentation, file names and beads text (owner decision 2026-10-21), whatever language the user
   speaks to the agent.

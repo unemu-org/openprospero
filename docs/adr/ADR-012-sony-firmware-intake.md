@@ -58,3 +58,11 @@ example `kern.sdk_version`) are made for PS4 11.00.
 - [ADR-000](ADR-000-sony-binary-provenance.md) (no Sony binaries in the repository).
 - [ADR-010](ADR-010-minimum-moving-parts.md) (no separate import tool).
 - [07 Files and devices](../architecture/07-files-devices.md), [12 Tests](../architecture/12-tests.md).
+
+## Amendments
+
+- **2026-10-26, mounting is ADR-015's.** The statement that the supervisor mounts the firmware
+  read-only as `/system` is superseded: the firmware trees become the UFS images behind the
+  retail-named `/system` and `/system_ex` providers, and the original mini-syscore mounts them
+  itself; our `nmount` always mounts firmware partitions read-only (ADR-015, chapter 07). The
+  archive intake and manifest check of this ADR are still to be built (op-mol.1).

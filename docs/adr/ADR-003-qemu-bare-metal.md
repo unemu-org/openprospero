@@ -19,6 +19,10 @@ On Linux we use stock QEMU. On macOS Homebrew has no vhost-user, so the GPU tran
   bare-metal, instead of KVM on the Legion. Integration tests and CI run on it; the Mac QEMU TCG VM
   stays the development platform and runs the daily gate. The rule that no component may depend on
   QEMU is unchanged. Open: the GPU role of the BC-250 (S08b `op-5ry.23`).
+- 2026-10-26 (owner decision): the Legion (Ryzen, Proxmox/KVM) returns as a bridge test host for
+  faster gate and S24 runs under KVM until the BC-250 is ready; the BC-250 stays the target test
+  machine. The T2/T5 boot needs our vhost-user QEMU build (`tools/qemu/build-qemu-macos.sh`; a Linux
+  build follows with the Legion setup).
 
 ## Sources
 

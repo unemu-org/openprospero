@@ -33,7 +33,7 @@ has a reference test on the console. Tests check compatibility of behavior, not 
 |---|---|---|
 | Unit | Conversions, decoders, contract generator | Host |
 | ABI | Syscalls, TLS, signals, loader, dynlib | VM image: TCG on the Mac; BC-250 bare metal in CI |
-| Integration | Processes, IPC, services, GPU | BC-250 bare metal for processes, IPC and services; GPU stays on the Mac; BC-250 GPU role open (S08b `op-5ry.23`) |
+| Integration | Processes, IPC, services, GPU | S24 in the VM today (Mac TCG; Legion KVM bridge host since 2026-10-26); later BC-250 bare metal for processes, IPC and services; GPU on the Mac (window) or headless files; BC-250 GPU role open (S08b `op-5ry.23`) |
 | Reference | Compatibility with the console | PS4 11.00 (harness exists), PS5 7.00 (S14) |
 
 ## Full gate and test selection
@@ -47,6 +47,7 @@ before a merge follows from what the change touches (owner decision 2026-10-21):
 | Documentation only (`*.md`), no code, tools or tests | Review and a link check; no gate |
 | Documentation plus comments or file paths in code, tools or tests | `python3 tools/contracts/contracts.py check` and the host unit tests; no VM |
 | Any change to code, tests, tools or the build | Full `tools/check.sh all` |
+| Change to `graphics/*` crates | `RUSTC_WRAPPER= cargo test --offline` and `cargo clippy --offline` in each touched crate, plus the full gate when `graphics/runtime` or the transport changes; a change to runtime behaviour also needs an S24 run with `--opgpu-no-draw` (below) |
 
 `tests/orbis/run.py --only ipmi`, `--only ipmi_client.c`, `--only 594` or `--only dynlib_load_prx`
 select a group, an image or a contract record (number or name). The flag can be repeated; the
@@ -87,6 +88,39 @@ the session. COM2 stays the only source of results, the console still detects pa
 boundaries and integrity of the dmesg slices are checked as before. `profile.json` records the
 phases, each step and the moment each check is judged; `check.sh` records the stage times in
 `timings.tsv`.
+
+## Host unit tests
+
+`tools/check.sh` does not run the host unit tests; run them before a merge when the table above asks
+for them (all pass on `main`, 2026-10-26):
+
+```
+(cd tests/orbis && python3 -m unittest discover -p 'test_*.py')            # ~730 tests, ~2 min
+(cd tools/contracts && python3 -m unittest discover -p 'test_*.py')        # contracts generator
+(cd tests/experiments/host && python3 -m unittest discover -p 'test_*.py') # console experiment host
+(cd graphics/<crate> && RUSTC_WRAPPER= cargo test --offline)               # each graphics crate
+```
+
+## S24: the original firmware in the VM
+
+S24 (`tests/orbis/syscore_explore.py`, not part of the gate) boots the original PS4 11.00 stack and
+records how far it gets. `image [--kernel]` stages the firmware and builds a private image under
+`$MAKEOBJDIRPREFIX/s24/image`; `run --label L` boots it in snapshot mode and splits the results into
+`$MAKEOBJDIRPREFIX/s24/runs/L/` (`final.txt` processes and kernel stacks, `terminal.txt` Sony
+stdout, `trace.txt` DTrace, `console.log`, GPU captures). Main options:
+
+| Option | Meaning |
+|---|---|
+| `--launch mini` (default) / `direct` | original `mini-syscore.elf` boot on the ADR-015 storage, or SysCore started directly for comparison |
+| `--wait N` | seconds to observe after start (300 for a merge check) |
+| `--module PATH` | boot a replacement `orbis.ko` (and its devfs rules) through a private overlay |
+| `--opgpu-no-draw --opgpu-module PATH [--opgpu-backend PATH]` | attach the `opgpu` runtime over vhost-user (our QEMU build, chapter 13); draws and dispatches skipped |
+| `--opgpu-frames DIR`, `--opgpu-window` | scanout presenter: PPM files outside the repository, or a MoltenVK window (chapter 09) |
+| `--retail-dir`, `--image`, `--firmware` | explicit inputs instead of the defaults |
+| `--evf-name`, `--exec-snapshot`, `--np-snapshot`, `--gnm-payload` | extra bounded observers |
+
+A run that drops DTrace records is reported as incomplete, not `ok`. `tests/orbis/test_s24_nodraw.py`
+is an opt-in host test of the no-draw path.
 
 ## The title check (T1)
 

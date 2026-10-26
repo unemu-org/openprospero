@@ -67,7 +67,8 @@ Vulkan: MoltenVK on Mac · Linux without a display in CI · RADV + drm-kmod amdg
 - **The Mac is the M5 host.** GNM needs only an Orbis process, so TCG is enough for functional tests, and
   the image goes to a window. The headless variant (rendering to a file and image comparison) was
   planned for KVM on the Legion; with the BC-250 as the test machine its GPU role is open (S08b
-  `op-5ry.23`).
+  `op-5ry.23`). Since 2026-10-26 the scanout presenter writes headless image files on any host and
+  the Legion is back as a KVM bridge host (ADR-003 amendment).
 - **Native does not mean without translation.** On bare metal the CPU runs natively, but PS4 is gfx7
   (Liverpool), and current AMD cards are RDNA. Passthrough with a matching GPU generation (a gfx7 card for
   GNM, RDNA2 for AGC) is an option after M8, outside the plan.
@@ -283,10 +284,10 @@ Strategy: S10 (`op-5ry.14`).
 
 | Element | Location |
 |---|---|
-| `gc` and `dce` drivers | `sys/compat/orbis/dev/gc` (submit, compute queues, doorbell page), `sys/compat/orbis/dev/dce` (VideoOut: port, buffers, flip, label area shared with the process); a flip from EOP links the `dce` token with the `gc` submit (S01) |
+| `gc` and `dce` drivers | `kernel/sys/compat/orbis/dev/gc` (submit, compute queues, doorbell page), `kernel/sys/compat/orbis/dev/dce` (VideoOut: port, buffers, flip, label area shared with the process); a flip from EOP links the `dce` token with the `gc` submit (S01) |
 | Virtio driver (guest) | `kernel/sys/dev/virtio/opgpu` (module `opgpu.ko`, LOCAL_MODULES). Virtio device type 6 ("ioMemory"): stock QEMU accepts only types known by name (1–13, 16–41, 45; a free ID ends with an assertion), and 6 has no specification, no FreeBSD driver and no device in QEMU. The type is the tunable `hw.opgpu.virtio_id`; fallback 10 (opgpu-ping) |
 | Protocol specification | `graphics/protocol/SPEC.md` |
-| `opgpu` | `graphics/` (crates from unemups4) |
+| `opgpu` | `graphics/runtime` (binary `opgpu`: vhost backend, executor, MAP memory, display timing, scanout presenter and window) using the crates in `graphics/` ported from unemups4 |
 | GFX7 tiling | `graphics/tiling` (`opgpu-tiling`): driven by the Liverpool `GB_TILE_MODE`/`GB_MACROTILE_MODE` table, addresses as in AddrLib (182 surfaces checked bit by bit against AddrLib from Mesa); the pitch is taken from the descriptor; pipe/bank swizzle, PRT and mips open (port 1) |
 | PM4 decoder and shadow registers | `graphics/pm4` (`opgpu-pm4`): bytes + VA, memory through a trait, IB jumps returned to the caller; 0 unknown packets in 2.6 million packets from the console (Celeste, Little Nightmares); after `CLEAR_STATE` the context registers are "unwritten" until we have a PS4 state image (port 2) |
 | Draw state | `graphics/drawstate` (`opgpu-drawstate`): a typed `DrawState` from the shadow registers and the draw packet, independent of the backend; a catalogue of 1,330 registers generated from Mesa `gfx7.json` (AMD/MIT notice); a missing register goes to an explicit `missing` list and never receives a silent default value; the mapping to host formats and topologies belongs to the backend (port 3). `drawstate::launch` decodes from the `*_PGM_RSRC*`, `COMPUTE_NUM_THREAD_*`, `SPI_PS_INPUT_*` and `VGT_PRIMITIVEID_EN` registers with which a wave starts (system SGPRs and VGPRs, workgroup, LDS); an input that cannot be decided goes to the `ambiguous` list instead of being guessed (port 8-0) |
@@ -296,8 +297,8 @@ Strategy: S10 (`op-5ry.14`).
 | GCN interpreter | `graphics/gcn::interp`: a 64-line wave on `cfg::Program`, whole-wave conditions, MODE (denormals, IEEE, DX10_CLAMP), memory through a trait, images through an `Images` trait (texel addressing and filtering belong to the texture unit, outside the guide); 591 opcodes with a page citation of the guide; test cases in `tests/data/interp_cases.txt` to be reproduced on PS4; 35 open semantic questions (port 7) |
 | GCN → SPIR-V recompiler | `graphics/gcn-spirv` (`opgpu-gcn-spirv`, `rspirv`): one call per line, registers without default values, a narrow `HostAbi` belonging to the executor; 8a: SALU, `exp`, `v_interp`; 8b: VALU with per-line masks (`Spread`: Wave/Lane/Any; a line mask read as a value is a named error), the float policy from S21, a static check of register indexes against the allocation, an operand type table shared with the interpreter; 8c: control flow from the region tree, whole-wave jumps, VCC uniformity analysis, the per-line "narrowing only" model, an inlined fetch-shader call; 8d: SMRD and buffers by VA with the page table in the shader, formats, memory rules R-M1–R-M7, the wave error flag; the rest is a named `CompileError`; tests on MoltenVK (`spirv-val`, differential test with the interpreter) |
 | Transport vhost-user (host) | `graphics/transport/vhost` (`opgpu-vhost`, Rust, libc only); on the QEMU side the device `vhost-user-test-device-pci` with our ID, guest memory `memory-backend-shm,share=on` (S09) |
-| Local transport (bare metal) | `graphics/transport/local` |
-| AGC (M7) | `graphics/agc/` |
+| Local transport (bare metal) | `graphics/transport/local` (future) |
+| AGC (M7) | `graphics/agc/` (future) |
 
 ## Tests
 
@@ -316,12 +317,11 @@ Strategy: S10 (`op-5ry.14`).
 
 ## Unknowns
 
-- GPU ioctl, submit and flip: S01 (`op-5ry.5`).
-- Direct memory and export of mappings: S02 (`op-5ry.6`).
-- EOP and flip events in equeue: S03 (`op-5ry.7`).
-- vhost-user on macOS: S09 (`op-5ry.13`).
-- Memory coherence: S10 (`op-5ry.14`).
-- Separation of the runtime from unemups4: S11 (`op-5ry.15`).
+- Closed: GPU ioctl, submit and flip S01 (`op-5ry.5`); direct memory and export of mappings S02
+  (`op-5ry.6`); EOP and flip events in equeue S03 (`op-5ry.7`); vhost-user on macOS S09 (`op-5ry.13`);
+  separation of the runtime from unemups4 S11 (`op-5ry.15`).
+- Memory coherence: S10 (`op-5ry.14`), open.
+- Draw execution, images (8e) and LDS (8f): op-xe1.6 and the `op-3yj` port beads.
 
 ## Sources
 

@@ -3,7 +3,10 @@
 This directory describes the target shape of the system, chapter by chapter. The technical plan
 (milestones, ADRs, backlog) lives in the document "OpenProspero — technical plan v3"; here is
 **what we are aiming for** and **why**. Every unknown that could change the shape of a chapter has its
-own spike in beads (epic `op-5ry`), and the risk map is in [15-risks.md](15-risks.md).
+own spike in beads under the target epic it serves (T1–T7, H1/H2, quality; see CLAUDE.md "Beads
+layout"; the old spike epic `op-5ry` is closed), and the risk map is in [15-risks.md](15-risks.md).
+Status 2026-10-26: T1 and T2 are reached (the original SysCore, ShellCore, services and ShellUI run
+in the VM, chapter 08); T5 graphics runs in parallel with T3/T4 (chapter 09).
 
 ## Guiding principle: as few moving parts as possible (ADR-010)
 
@@ -31,8 +34,8 @@ needs tests, versioning and diagnostics. Therefore:
 |---|---|---|
 | Kernel OPENPROSPERO (fork of FreeBSD stable/15) | binary | Foundation; the personality lives in `sys/compat/*` |
 | `sys/compat/orbis`, `sys/compat/prospero` | kernel code | Sony ABI contracts |
-| Supervisor (`opsupervisor`) | process | Starts Sony's init in a jail and holds the process tree |
-| GPU runtime (`opgpu`) | process | Translation of PM4/GCN to Vulkan; outside the kernel because of its complexity |
+| Supervisor (`opsupervisor`) | process (not built) | Planned for on-demand Sony sessions (op-mol.2). Today prison0 scripts prepare the jail and partitions and the original `mini-syscore.elf` starts the Sony stack (ADR-010 amendment, ADR-015) |
+| GPU runtime (`opgpu`, `graphics/runtime`) | process | Translation of PM4/GCN to Vulkan and scanout presentation; outside the kernel because of its complexity |
 | GPU device protocol | specification | The only boundary between the kernel and the GPU runtime |
 | `contracts/` | data in the repo | `implemented` status of the contracts (ADR-009) |
 | VM image (QCOW2) | artifact | One environment for the Mac; the same kernel boots bare-metal on the BC-250 for CI |
@@ -55,18 +58,24 @@ Since S02 (owner decision 2026-10-17), spike code is **not merged** into `main`:
 | Directory | State | Hardening |
 |---|---|---|
 | `graphics/{tiling,pm4,drawstate,surface,gcn}` | target (port of ADR-008, two reviews, oracles AddrLib/Mesa/LLVM) | — |
+| `graphics/gcn-spirv` | target (ports 8a–8d with review; 8e images, 8f LDS open) | — |
+| `graphics/runtime` (`opgpu` binary) | target (op-xe1.1–.3 no-draw executor, op-xe1.5 scanout presenter, reviewed) | draw execution op-xe1.6 in progress |
 | `kernel/sys/compat/{orbis,sce}`: sysvec, syscalls, `imgact_sce`, 601, `sce_vm`, `sce_event` | target (hardened `op-5xv.6`, log `docs/research/harden-personality.md`) | — |
 | `kernel/sys/compat/sce/sce_dynlib*` | target (hardened `op-s98.7`, two reviews, log `docs/research/harden-dynlib.md`) | second-round tests of `op-s98.8` before the M2 DoD; M2 functions in `op-s98.1`, `op-s98.2`, `op-s98.6` |
 | `kernel/sys/compat/sce/sce_dbg.c` | target (hardened `op-5xv.6`) | — |
+| other `kernel/sys/compat/sce/*` and `kernel/sys/compat/orbis/dev/{gc,dce,uvd,vce,ajm}` (T2 services, IPMI, evf/sema, devices, thread suspend) | target (milestone tasks with review and gate; research notes per task) | — |
+| `kernel/sys/modules/{orbis,opgpu,systrace_orbis}` | target (build glue) | — |
 | `kernel/sys/dev/virtio/opgpu`, `graphics/transport/vhost` | target (hardened `op-bmr.25`, two reviews, log `docs/research/harden-opgpu.md`) | — |
 | `graphics/protocol/SPEC.md` | version 1 (`op-bmr.25`) | `HELLO` and the GPU exception in M5 |
 | `graphics/tools/replay`, `graphics/third_party`, `graphics/tools/link-unemups4.sh` | to be removed (S11; depends on the unemups4 checkout) | remove after the executor and backend ports are complete |
-| `kernel/conf`, `tools/`, `tests/` (runners, experiments, diagnostics) | infrastructure | review at the first change that touches them |
+| `kernel/conf`, `config/` (devfs rules, Sony tree mtree), `tools/`, `tests/` (runners incl. `tests/orbis`, `tests/vhost`, `tests/cpu`, experiments, diagnostics) | infrastructure | review at the first change that touches them |
 | `runtime/policies` | data in the repo (`op-gf6.5`, review by Sol, code by Claude Opus) | authinfo policy compiled into the kernel by `tools/contracts`; `fixture:`/`assumed:` entries |
 | `contracts/`, `tools/contracts` | target (`op-5xv.1`, three review rounds, log `docs/research/m1-contracts.md`) | — |
 | `tests/experiments/host` | test infrastructure (`op-5ry.55`, review by Claude, code by GPT-6.1-Sol) | a PS4 application (TMPS10054) that runs the experiments as an ordinary game process; built by the owner's set outside the repository |
 
 ## Chapters
+
+Milestones M0–M8 are the old plan's numbering; work is now organised by target epics (CLAUDE.md).
 
 | # | Chapter | Milestone |
 |---|---|---|

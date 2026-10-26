@@ -40,17 +40,17 @@ Scope: **large** — changes the boundary between parts of the system or adds a 
 | Sony state across fork (03, ADR-013) | op-s98.9 | A spawned child needs Sony handle tables from the parent, or Sony accounts direct memory differently after a copying fork | Copy the handle tables selected by a console measurement; replace the `EBUSY` rule by the measured accounting | medium |
 | Kernel does not interpret PM4; one GPU protocol (09) | S01 | **Confirmed with a refinement:** the kernel decodes only IB packets from the ioctl and masks their garbage bits; a `dce` driver and a doorbell side for compute are added | The `gc` driver emulates this part; the protocol carries ready packets | large |
 | Dynlib in the kernel (04) | S04 | **Confirmed:** libkernel has no relocation code; the Sony kernel does it in 599; prototype ~1.2 thousand lines | Helper in userspace behind the same syscall contract | large |
-| Sony IPMI on FreeBSD mechanisms; services for the title (08) | S22 (`op-5ry.57`) | IPMI requires kernel behavior outside `sys/compat`, or the title needs the whole SysCore/ShellCore chain | Hook in the kernel (ADR-011) or a full start of Sony services | large |
-| Sony init without PID 1, under the supervisor (08) | S15 | Init requires PID 1 or features the jail does not give | Init as PID 1 in a separate instance (VM or jail with Sony `init`) | large |
+| Sony IPMI on FreeBSD mechanisms; services for the title (08) | S22 (`op-5ry.57`) | **Resolved (T2, 2026-10-26):** IPMI steps 1–8 run in `sys/compat/sce` with retail-measured semantics, and the whole original SysCore/ShellCore chain starts (chapter 08 "T2 reached"). Original question: IPMI requires kernel behavior outside `sys/compat`, or the title needs the whole SysCore/ShellCore chain | Hook in the kernel (ADR-011) or a full start of Sony services | large |
+| Sony init without PID 1, under the supervisor (08) | S15 | **Resolved (ADR-015, 2026-10-26):** the original `mini-syscore.elf` runs in the jail without being PID 1 and starts SysCore; no supervisor needed for the boot. Original question: init requires PID 1 or features the jail does not give | Init as PID 1 in a separate instance (VM or jail with Sony `init`) | large |
 | GPU runtime from unemups4 (09) | S11 | **Confirmed with a refactor** (2–3 thousand lines in unemups4); the triangle renders outside the emulator on MoltenVK | New input layer; decoder and recompiler from unemups4 stay | medium |
 | Direct memory on `vm` objects (05) | S02 | Semantics require changes in `vm` | Named hook in `vm` with an ADR | medium |
 | 16 KiB page in `sys/compat` (05) | S07 | **Confirmed:** adapters 477, 73, 74, 202 and auxv, without changes in `vm` | Named hook in `vm` with an ADR | medium |
 | Equeue = kqueue (06) | S03 | **Confirmed:** kqueue + namedobj; Sony filters in the free slot −12 without changes in the tree (to be confirmed in M3) | Own event object in `sys/compat/sce`, or a hook in `kern_event.c` (ADR-011) | medium |
-| File tree = jail + nullfs (07) | S18 | Sony code depends on behavior that nullfs does not give | Path layer in the personality (pattern `kern_alternate_path`) | medium |
+| File tree = jail + nullfs (07) | S18 | **Closed (ADR-015):** the Sony tree is retail-named partition images mounted by mini-syscore; nullfs remains for the jail root. Original question: Sony code depends on behavior that nullfs does not give | Path layer in the personality (pattern `kern_alternate_path`) | medium |
 | Memory coherence at runtime (09) | S10 | The cost of hashing and copying is too high | Write protection of pages exported by the kernel | medium |
 | PS5 loader as a branch of `imgact_sce` (14) | S12 | **Confirmed:** 12 differences, all in the parser of one image; format per image | Separate `imgact_prospero` | medium |
 | DTrace as the only tracing (10) | S17 | **Confirmed** with the `SYSTRACE_ABI_HEADER` hook (ADR-011) | SDT probes added by hand in the adapters | small |
-| Mac as M5 host (13) | S09 | **Confirmed with a caveat:** own QEMU build with vhost-user and a 3-line patch (ADR-011) | M5 main loop on another host without a window | small |
+| Mac as M5 host (13) | S09 | **Confirmed with a caveat:** own QEMU build with vhost-user and a small patch (ADR-011, `tools/qemu/patches/`) | M5 main loop on another host without a window | small |
 | Build via `make.py` on the host (13) | S08 | **Confirmed on macOS** (one host patch); bare-metal boot on the BC-250: S08b | FreeBSD build VM | small |
 | Same CPUID in TCG and on the BC-250 (13) | S08b | The pinned `-cpu` string does not align CPUID | Extended list of disabled features | small |
 | GCN instruction semantics in the interpreter and the recompiler (09, 12) | F1 compute on PS4 | The interpreter and the recompiler agree with each other, but not with the hardware | Console cases as the only source of truth; until then, results from the ISA guide are marked as unconfirmed | medium |
@@ -60,7 +60,7 @@ Scope: **large** — changes the boundary between parts of the system or adds a 
 | Wave lines without a race on the same bytes (09) | port 8d (R-M5, R-M6) | **Accepted (ASSUMED):** on the host, wave calls have no order between each other; in hardware each line reads before any write; a shader with such a race would give a different result | Strict version of the rule (write-after-write and write-after-read of another line is a named error); cost today: 0 programs; question to the console (F1) | medium |
 | Compute work group is one wave (09) | port 8d (R-M7) | **Executor contract:** a barrier over the wave requires a work group of exactly 64 calls; a game with a larger group does not fit | A scalar read in a program with a write in a larger group is a named error; relaxing R-M7: op-3yj.6 | small |
 | A Sony process writes any sysctl through 202 (03) | op-5xv.8 (review), op-gf6.24 | **Closed by the jail (2026-10-21):** a Sony image runs only in a jail (exec in prison0 refused), where a write needs `CTLFLAG_PRISON` or `CTLFLAG_ANYBODY`; probes `sysctl-write`/`sysctl-hostname` give `EPERM` (`docs/research/m3-sony-jail.md`) | — | medium |
-| Jail shares host file contents; host devices must be hidden (07) | op-gf6.24, op-gf6.27 | **Device exposure addressed by step 1b:** distinct nullfs root `/jails/sony`, separate devfs, ruleset 100 (base jail ruleset 4 plus only `dmem[0-2]`). Probes require `ENOENT` for read-only opens of `mem`, `kmem`, `io`, `vtbd0` and `gpt/rootfs` in Sony, successful native opens, and absence of every VM disk. Securelevel alone cannot block reads. **Still accepted until op-gf6.20:** host file contents remain shared and writable (`PRIV_VFS_*`) | op-gf6.20: supervisor's full tree, `/system` read-only; op-gf6.25: title uid. Step 1b gate evidence: `docs/research/m3-sony-jail.md` | medium |
+| Jail shares host file contents; host devices must be hidden (07) | op-gf6.24, op-gf6.27 | **Device exposure addressed by step 1b:** distinct nullfs root `/jails/sony`, separate devfs, ruleset 100 (base jail ruleset 4 plus only `dmem[0-2]`). Probes require `ENOENT` for read-only opens of `mem`, `kmem`, `io`, `vtbd0` and `gpt/rootfs` in Sony, successful native opens, and absence of every VM disk. Securelevel alone cannot block reads. **Still accepted:** host file contents of the jail root remain shared and writable (`PRIV_VFS_*`); since ADR-015 the firmware partitions are always mounted read-only | op-gf6.20 (now under op-c1b): a test that a title cannot create or replace a policy path; op-gf6.25: title uid. Step 1b gate evidence: `docs/research/m3-sony-jail.md` | medium |
 | Sony libraries need a privilege the jail denies (03, 07) | op-gf6.24, op-gf6.21 | A live call fails `EPERM` where the console succeeds (candidates: mlock in libSceFont/libSceAvcap/libScePsm, settime in libSceRtc) | One `allow.*` parameter in `tools/build/jail.conf` with the measurement as reason | small |
 | ABI tests in TCG are reliable (12, 13) | S19 | **Confirmed** except in MXCSR.MM mode (real hardware only) | These tests on the BC-250 only | small |
 | Classes of syscall numbers (03) | S06, S13 | More numbers have Sony semantics | More adapters; the boundary does not change | small |
@@ -68,6 +68,9 @@ Scope: **large** — changes the boundary between parts of the system or adds a 
 | Policies from authinfo (08) | S16 | **Partly:** only authid on disk; full authinfo requires a change to the dump tool (syscall 607). **2026-10-22 (op-mol.33):** authid, caps, attrs and ptype of SysCore, ShellCore and the system services measured on a retail console (587/610); 612 flags still assumed | Policies from explicit assumptions in `runtime/policies/authinfo.toml` | small |
 | Absolute relocations to functions load their provider at exec (04) | S25 (`op-mol.62`) | **Failed (2026-10-25, MEASURED TMPS10059):** retail leaves an `R_X86_64_64` function provider and its DT_NEEDED unloaded at `main`; the VM's eager load ran libSceNpUtility's initializer too early in ShellUI | Plan B `op-mol.63`: such relocations wait for their provider and bind on arrival | small |
 | PS5 harness (12) | S14 | No payload loader on 7.00 | PS5 reference tests static only | small |
+| Original SysCore starts with our kernel (08) | S23 (`op-5ry.59`), S24 (`op-mol.3`) | **Resolved (T2):** each blocker was found by S24 runs and fixed as a task; the stack runs with ShellUI's event loop alive (chapter 08 "T2 reached") | — | large |
+| Boot without a GPU executor (09) | S26 (`op-mol.67`) | **Resolved:** inert gc/dce were enough to boot; the compositor then needed EOP, done by the no-draw executor (op-xe1.1) | — | medium |
+| `exfatfs` as a UFS alias (07, ADR-015) | op-mol.71/72 | A program checks the filesystem type of `/system` and sees UFS | Report exFAT in `statfs` for those mounts | small |
 
 ## Waves
 
@@ -82,8 +85,8 @@ S15 needs the PS5 harness only in the dynamic part; the static part (from F2) go
 
 ## Rules
 
-- State, dependencies and spike notes are in beads (epic `op-5ry`); `bd ready` shows which spikes can
-  start. The waves above are an overview.
+- State, dependencies and spike notes are in beads (spikes S01–S23 in the closed epic `op-5ry`, later
+  spikes under the target epics); `bd ready` shows which spikes can start. The waves above are an overview.
 - Closing a spike: a change in an architecture chapter or ADR, then `bd close <id> --reason "<what changed>"`.
 - Hypothesis failed: plan B as a new bead with `--deps discovered-from:<id>` and an update of the
   table in this chapter.
@@ -126,4 +129,11 @@ S15 needs the PS5 harness only in the dynamic part; the static part (from F2) go
 | S15 | `op-5ry.19` |
 | S16 | `op-5ry.20` |
 | S17 | `op-5ry.21` |
-| S18 | `op-5ry.22` |
+| S18 | `op-5ry.22` (closed) |
+| S20 | `op-5ry.25` (closed) |
+| S21 | `op-5ry.53` (closed) |
+| S22 | `op-5ry.57` (closed) |
+| S23 | `op-5ry.59` (closed) |
+| S24 | `op-mol.3` (closed) |
+| S25 | `op-mol.62` (closed) |
+| S26 | `op-mol.67` (closed) |

@@ -10,7 +10,8 @@ Services communicate through their transports, which the kernel handles natively
 
 - **One supervisor, `opsupervisor`.** It creates the jail and the file tree, becomes a subreaper
   (`procctl(PROC_REAP_ACQUIRE)`), starts Sony's init, collects exit codes and can stop and restart the
-  whole tree. It is not PID 1.
+  whole tree. It is not PID 1. *(Not built; the T2 boot uses the original mini-syscore instead, ADR-015
+  and the "T2 reached" amendment below. The supervisor remains planned for on-demand sessions, op-mol.2.)*
 - **The choice of a service implementation is a profile file**, read by the supervisor: for each
   service, "original" or "open". Strongly coupled services are swapped as a group. There is no service
   registry in the kernel and no own bus.
@@ -75,7 +76,7 @@ Services communicate through their transports, which the kernel handles natively
   passed to connect, descriptor sync, disconnect and A0 is the receiving server's own receiver
   (READ); the 8/1 session parameters are packed by an explicit ASSUMED layout. S24 (r35–r39): SysCore,
   SceSysAvControl and audiod publish their servers, and ShellCore's App/App2 sessions and the App2
-  method succeed once the measured authinfo is in place. Other operations remain `ENOSYS` (steps 3–8).
+  method succeed once the measured authinfo is in place. Other operations remained `ENOSYS` at that point; steps 3–8 followed (amendments below).
   **Step 3 (2026-10-23, op-gf6.16, `docs/research/t2-ipmi-step3.md`):** synchronous simple mode 0
   joins descriptor mode 1. Simple mode uses one input and one output descriptor, even for empty
   buffers, and dispatches receive kind `8051`; descriptor mode keeps the measured `8041`. The
@@ -89,7 +90,7 @@ Services communicate through their transports, which the kernel handles natively
   **Steps 4 and 6 (2026-10-24, op-gf6.16, `docs/research/t2-ipmi-step46.md`).** Connection event flags (`0x490`/`0x491`/`0x493`) and message queues (`0x252`–`0x254`) follow an owner-approved retail run that used only the payload's own server and clients (steps 1–87 recorded).
   - **Flags:** each connection has its own flag word. Predicates are AND or OR. Modes `0x21`/`0x22` consume the requested bits, while modes `1`/`2` leave them. A missed poll returns EBUSY, and waits are finite.
   - **Queues:** FIFO records of exact size. An empty try-receive returns EAGAIN. A short receive returns EBADMSG and keeps the record. Queue memory is bounded, and disconnect or exit releases flags and queues.
-  - **Still ENOSYS (OPEN):** a zero mask, `0x251`, a full queue and queue timeouts, a zero-length message, and `0x492`/`0x255`/`0x456`/`0x457`.
+  - **Still ENOSYS (OPEN at step 3; see the later step 5–8 amendments for what was added):** a zero mask, `0x251`, a full queue and queue timeouts, a zero-length message, and `0x492`/`0x255`/`0x456`/`0x457`.
   - **Measured but not emulated:** on retail, the receive call that followed step 87 killed the calling process with exception `0xa002031f`. That case is recorded as MEASURED and is not emulated.
   - **S24 r50:** Mbus and AvSetting `tryGetMsg` failures fall from 17,166 to 3 over 300 s.
   **Diagnostic operations (2026-10-21, op-mol.10, `docs/research/t2-ipmi-op10.md`):** op `0x10` is
@@ -139,7 +140,7 @@ Services communicate through their transports, which the kernel handles natively
 - **Start SceSysCore → SceShellCore (S23 (`op-5ry.59`), `docs/research/s23-syscore-boot.md`).**
   SysCore 11.00 on the statically checked path does not require PID 1 (no `getpid()==1` test, no
   `getppid`, `wait4(-1)` works for an ordinary process), so, provisionally, it starts as a child of
-  `opsupervisor`. Before it, a boot state must exist that an earlier init creates on the console: the
+  `opsupervisor` *(superseded: the original mini-syscore starts it, ADR-015)*. Before it, a boot state must exist that an earlier init creates on the console: the
   `SceBootStatusFlags` flag, budgets, `/user/data`, authinfo and the process type. SysCore starts
   ShellCore through rfork+exec and waits on kqueue. Auxiliary processes (audiod, compositor, video
   proxy, decid) can be skipped only on a working base, one at a time. The nine-step plan and the
@@ -153,7 +154,7 @@ Services communicate through their transports, which the kernel handles natively
   `kern.rng_pseudo` (libSceSsl2, `op-mol.4`), Sony semaphores 549–556 (libSceHttp2, `op-gf6.18`),
   libSceNet init through 113 `socketex` / 99 `netcontrol` (`op-mol.5`), and `libkernel_sys.sprx`
   for system processes (`op-mol.6`). Error branches can only be skipped after `main`. The PID 1
-  question stays open. Exploration driver: `tests/orbis/syscore_explore.py` (not part of the gate).
+  question stayed open then; it is settled by the mini-syscore boot (ADR-015, "T2 reached"). Exploration driver: `tests/orbis/syscore_explore.py` (not part of the gate).
 - **Network initialization (op-mol.5, partial).** READ of 11.00 libSceNet identifies
   `socketex(name, domain, type, protocol)` (113), the four-argument
   `netcontrol(fd, op, buffer, size)` (99), `socketclose(fd)` (114), and
@@ -218,11 +219,11 @@ Services communicate through their transports, which the kernel handles natively
 
 | Element | Location |
 |---|---|
-| `opsupervisor` | `runtime/supervisor` |
-| Service profile | `runtime/supervisor/profiles/*.toml` |
-| Sony's own IPC mechanisms | `sys/compat/sce/ipc_*` |
+| `opsupervisor` | not built (planned, op-mol.2); boot: `tools/build/jail.conf`, `orbis-jail.sh`, `retail-storage-guest.sh` + original `mini-syscore.elf` |
+| Service profile | not built (planned with the supervisor) |
+| Sony's own IPC mechanisms | `kernel/sys/compat/sce/sce_ipmi.c`, `sce_evf.c`, `sce_sema.c`, `sce_namedobj.c`, `sce_regmgr.c` |
 | Fake SBL | `sys/compat/prospero/sbl` or a userspace service (decision after S15) |
-| Open services (M6) | `services/<name>` |
+| Open services (M6) | `services/<name>` (future) |
 
 ## Interfaces
 
@@ -239,8 +240,8 @@ Services communicate through their transports, which the kernel handles natively
 
 ## Unknowns
 
-- IPC transports and the service start order: S15 (`op-5ry.19`).
-- authinfo: S16 (`op-5ry.20`).
+- ~~IPC transports and the service start order: S15 (`op-5ry.19`).~~ Closed (IPMI steps 1–8, T2).
+- ~~authinfo: S16 (`op-5ry.20`).~~ Closed (op-gf6.5, `runtime/policies`).
 - PS5 harness for observing services: S14 (`op-5ry.18`).
 
 ## Sources

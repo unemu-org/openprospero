@@ -1,5 +1,14 @@
 # Agent Instructions
 
+**Project rules first.** Read `CLAUDE.md` (architecture in one line, conventions, spike workflow,
+code quality states, Git) and `docs/architecture/README.md`; they apply to every agent, including
+Codex workers. In short: the repository is English only; work on a task branch in its own worktree;
+only the supervisor merges to `main` and pushes; workers never edit `docs/architecture/` or
+`docs/adr/` (they propose amendment text in a research note), never close beads, and never touch
+`tools/pins`, `tools/build/patches` or `freebsd-src`; no Sony binaries, bytes or disassembly in the
+repository (ADR-000); clean room: never read or analyse the retail Sony kernel.
+
+
 This project uses **bd** (beads) for issue tracking. Run `bd prime` for full workflow context.
 
 > **Architecture in one line:** Issues live in a local Dolt database

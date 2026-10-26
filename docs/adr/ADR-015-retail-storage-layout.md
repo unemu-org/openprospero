@@ -63,6 +63,10 @@ builder must follow.
   partition; a fresh data partition gives a new identity, as on a fresh console. A corrupt file is an
   error, never a reason to regenerate. Chapter 07 describes the Orbis sysctls that return it.
 
+- **2026-10-26, mini-syscore is the S24 default.** Decision 5 is fulfilled: since op-mol.71/72
+  (`b9d044e`) `tests/orbis/syscore_explore.py run` uses `--launch mini` by default; `--launch direct`
+  remains for kernel experiments only.
+
 ## Sources
 
 - `docs/research/t2-syscore-av-socket.md` (mini-syscore boot), `docs/research/t2-retail-storage.md`.

@@ -9,7 +9,8 @@ the pthreads extensions that libkernel expects.
 ## Decisions
 
 - **Threads are FreeBSD kernel threads** (`thr_new`), with no scheduler of their own. Sony priorities
-  and affinity map to `rtprio`/`cpuset` where the semantics match.
+  and affinity map to `rtprio`/`cpuset` where the semantics match *(priorities: recorded, not enforced;
+  see the 2026-10-22 amendment)*.
 - **umtx:** syscall 454 adapts libkernel's operation family 2–23 through FreeBSD's own umtx
   dispatcher, with a small exported entry hook (ADR-011). Priority-protect mutexes, SET_CEILING and
   ROBUST stay unsupported. Counted condition signalling and the Sony extension flags are ASSUMED until
@@ -66,12 +67,14 @@ the pthreads extensions that libkernel expects.
 | `sce_event.c`: Sony kqueue filters | `sys/compat/sce` |
 | `sce_thread.c`: thread extensions | `sys/compat/sce` |
 | `sce_mdbg.c`: syscall 601 | `sys/compat/sce` |
+| `sce_umtx.c`, `sce_evf.c`, `sce_sema.c`: Sony umtx, event flags, semaphores | `kernel/sys/compat/sce` |
+| `sce_thread_suspend.c`: syscalls 632/633/634 | `kernel/sys/compat/sce` |
 
 ## Interfaces
 
 - To the GPU and VideoOut runtime: triggering kqueue events (EOP, flip) from the kernel after a
   completion message (chapter 09).
-- To the supervisor: plain `procctl`, `wait6`, kqueue `EVFILT_PROC`.
+- To the supervisor (planned, ADR-010 amendment): plain `procctl`, `wait6`, kqueue `EVFILT_PROC`.
 
 ## What we do not do
 

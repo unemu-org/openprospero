@@ -60,7 +60,18 @@ Target system image after M8:
 
 ## Unknowns
 
-- Whether Sony init can run without PID 1: S15 (`op-5ry.19`).
+- ~~Whether Sony init can run without PID 1: S15 (`op-5ry.19`).~~ Closed: the original
+  `mini-syscore.elf` runs in the jail and starts SysCore (ADR-015; amendment below).
+
+## Amendments
+
+- **2026-10-26 (T2 reached, ADR-010 and ADR-015 amendments).** `opsupervisor` (`runtime/supervisor`)
+  has not been built. The Sony stack starts as on the console: prison0 prepares the jail
+  (`tools/build/jail.conf`, `orbis-jail.sh`) and the retail-named partitions
+  (`retail-storage-guest.sh`), then the original `mini-syscore.elf` mounts them and starts SysCore,
+  ShellCore, the services and ShellUI (chapter 08). The supervisor in the diagram and the tables above
+  is the planned holder of on-demand sessions (op-mol.2), not part of today's boot. The GPU runtime is
+  `graphics/runtime` (binary `opgpu`, chapter 09).
 
 ## Sources
 

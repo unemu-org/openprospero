@@ -47,3 +47,15 @@ When a spike of „large” scope overturns its hypothesis.
 - Spike S18 (`op-5ry.22`): open, without a research note.
 - [ADR-004](ADR-004-dynlib-contract.md).
 - `op-gf6.24`: [m3-sony-jail.md](../research/m3-sony-jail.md).
+
+## Amendments
+
+- **2026-10-26, status of `opsupervisor` (facts after ADR-015 and T2).** `opsupervisor` has not been
+  built. The Sony stack starts the way the console starts it: prison0 prepares the jail
+  (`tools/build/jail.conf`, `orbis-jail.sh`) and the retail-named partitions
+  (`retail-storage-guest.sh`, ADR-015), then runs the original `mini-syscore.elf`, which mounts the
+  partitions and starts SysCore, which starts ShellCore and the services. This boot needs no own
+  process. Starting and stopping a Sony session on demand (op-mol.2) is the remaining reason for a
+  supervisor; it stays the only other own process this ADR admits, to be justified when that work
+  starts. Spikes now live under the target epics (CLAUDE.md), not under the closed `op-5ry`; S18 is
+  closed (answered by ADR-015).

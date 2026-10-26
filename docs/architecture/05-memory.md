@@ -118,7 +118,7 @@ accounting laid over its objects, not a second memory subsystem.
 | `sce_dmem.c`: pool, allocations, direct memory mappings | `sys/compat/sce` |
 | `sce_vm.c`: 16 KiB, flexible budget, memory types, JIT | `sys/compat/sce` |
 | `sce_blockpool.c`: memory pool 653-655 | `sys/compat/sce` |
-| Export of GPU mappings | `sys/compat/orbis/gc` (chapter 09) |
+| Export of GPU mappings | `kernel/sys/compat/orbis/dev/gc` (chapter 09) |
 
 ## Interfaces
 
