@@ -266,6 +266,8 @@ Strategy: S10 (`op-5ry.14`).
   writes labels. The full renderer later replaces the skip path inside the same runtime. Initial bindings
   (ASSUMED until measured): ioctl queue 3 → protocol queue 0, EOP as Sony kevent -14/0x41, one active
   graphics submit per context, a synthetic 27 MHz timestamp clock, a pixel-less 59.94 Hz display.
+  `dce` answers the current video-out mode query (selector 0x1e) with the same virtual 1080p 59.94 Hz
+  mode (op-mol.79, `docs/research/t2-dce-vomode.md`).
 
 ## Elements
 

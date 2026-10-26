@@ -115,6 +115,30 @@ int main(void) {
  query.flags=1;assert(sys_orbis_virtual_query(&td,&query)==EINVAL);query.flags=0;
  query.size=71;assert(sys_orbis_virtual_query(&td,&query)==EINVAL);query.size=72;
  fail_copyout=1;assert(sys_orbis_virtual_query(&td,&query)==EFAULT);fail_copyout=0;
+ /* Global bus mode queries work before any per-file port is open. */
+ uint32_t mode[23];memset(mode,0xa5,sizeof(mode));
+ struct orbis_dce_request global={.op=0x1e,.pad=0xa5a5a5a5,
+  .a=(uintptr_t)&mode[1],.b=84,.d=UINT64_MAX}, saved=global;
+ assert(!gfx_request(2,ORBIS_DCE_REQUEST,&global));
+ assert(!memcmp(&global,&saved,sizeof(global)) && mode[0]==0xa5a5a5a5 && mode[22]==0xa5a5a5a5);
+ assert(mode[1]==0 && mode[4]==8 && mode[8]==1920 && mode[9]==1080 &&
+  mode[10]==0 && mode[12]==0 && mode[13]==0 && mode[15]==0x426fc28f &&
+  mode[18]==((2997U<<16)|41) && mode[19]==0 && mode[20]==0 && mode[21]==0);
+ uint32_t first[21];memcpy(first,&mode[1],84);global.c=1;
+ assert(!gfx_request(2,ORBIS_DCE_REQUEST,&global) && !memcmp(first,&mode[1],84));
+ global.c=2;assert(gfx_request(2,ORBIS_DCE_REQUEST,&global)==EINVAL);global.c=0;
+ global.handle=1;assert(gfx_request(2,ORBIS_DCE_REQUEST,&global)==EINVAL);global.handle=0;
+ global.b=83;assert(gfx_request(2,ORBIS_DCE_REQUEST,&global)==EINVAL);global.b=85;
+ assert(gfx_request(2,ORBIS_DCE_REQUEST,&global)==EINVAL);global.b=84;
+ fail_copyout=1;assert(gfx_request(2,ORBIS_DCE_REQUEST,&global)==EFAULT);fail_copyout=0;
+ process.p_sysent=NULL;assert(gfx_request(2,ORBIS_DCE_REQUEST,&global)==EPERM);process.p_sysent=sce_exec_sysvec;
+ state.aspace=&other;assert(gfx_request(2,ORBIS_DCE_REQUEST,&global)==EPERM);state.aspace=owner;
+ global=(struct orbis_dce_request){.op=0x10};
+ assert(!gfx_request(2,ORBIS_DCE_REQUEST,&global) && !gfx_request(2,ORBIS_DCE_REQUEST,&global));
+ for(unsigned i=0;i<4;i++) {
+  global=(struct orbis_dce_request){.op=0x10,.handle=i==0,.a=i==1,.b=i==2,.c=i==3};
+  assert(gfx_request(2,ORBIS_DCE_REQUEST,&global)==EINVAL);
+ }
  uint64_t handle=0;
  struct orbis_dce_request r={.op=0,.a=1,.c=(uintptr_t)&handle};
  fail_copyout=1;assert(gfx_request(2,ORBIS_DCE_REQUEST,&r)==EFAULT);fail_copyout=0;
@@ -129,7 +153,15 @@ int main(void) {
  fail_copyout=1;assert(gfx_request(2,ORBIS_DCE_FLIP,&flip)==EFAULT && dce->port[1].pending==0);fail_copyout=0;
  assert(!gfx_request(2,ORBIS_DCE_FLIP,&flip) && flipstatus[0]==0x58 && flipstatus[1]==0 && flipstatus[2]==0x1234 && dce->port[1].pending==1);
  flip.eop=1;assert(gfx_request(2,ORBIS_DCE_FLIP,&flip)==ENOTTY && dce->port[1].pending==1);
- r.op=0x1e;r.handle=0;assert(gfx_request(2,ORBIS_DCE_REQUEST,&r)==ENOTTY);
+ global=(struct orbis_dce_request){.op=0x10};
+ assert(!gfx_request(2,ORBIS_DCE_REQUEST,&global) && dce->port[1].pending==1);
+ global=(struct orbis_dce_request){.op=0x1e,.a=(uintptr_t)&mode[1],.b=84};
+ assert(!gfx_request(2,ORBIS_DCE_REQUEST,&global) && !memcmp(first,&mode[1],84) && dce->port[1].pending==1);
+ const unsigned refused[]={0xf,0x14,0x15,0x24,0x25,0xff};
+ for(unsigned i=0;i<nitems(refused);i++) {
+  r.op=refused[i];r.handle=UINT64_MAX;
+  assert(gfx_request(2,ORBIS_DCE_REQUEST,&r)==ENOTTY);
+ }
  struct orbis_dce_event_page event={.port=1};
  assert(!gfx_request(2,ORBIS_DCE_EVENT_PAGE,&event) && event.offset==0x14000 && event.size==0x4000);
  assert(gfx_request(2,ORBIS_DCE_EVENT_PAGE,&event)==EBUSY);

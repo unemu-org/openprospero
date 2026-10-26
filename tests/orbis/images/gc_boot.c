@@ -15,6 +15,48 @@ static i64 io(i64 fd,u64 cmd,void *p) { return S(54,fd,cmd,p); }
 static int zero(const void *p,u64 size) {
     const unsigned char *b=p;for(u64 i=0;i<size;i++) if(b[i]) return 0;return 1;
 }
+static void dce_mode_checks(i64 fd)
+{
+    unsigned mode[23],first[21];
+    for(unsigned i=0;i<23;i++) mode[i]=0xa5a5a5a5;
+    struct orbis_dce_request r={.op=0x1e,.pad=0xa5a5a5a5,
+        .a=(u64)&mode[1],.b=84,.d=~0UL},saved=r;
+    check(success(io(fd,ORBIS_DCE_REQUEST,&r)) && same(&r,&saved,sizeof(r)) &&
+          mode[0]==0xa5a5a5a5 && mode[22]==0xa5a5a5a5,
+          "gc_boot DCE global mode before port open writes exactly 84 bytes and preserves envelope");
+    check(mode[1]==0 && mode[4]==8 && mode[5]==14836 && mode[6]==2199 &&
+          mode[7]==1124 && mode[8]==1920 && mode[9]==1080 && mode[10]==0 &&
+          mode[12]==0 && mode[13]==0 && mode[15]==0x426fc28f &&
+          mode[18]==((2997U<<16)|41) && mode[19]==0 && mode[20]==0 && mode[21]==0,
+          "gc_boot DCE disconnected progressive 1080P5994 RGB444 24bpp timing and PSM flags");
+    for(unsigned i=0;i<21;i++) first[i]=mode[i+1];
+    r.c=1;
+    check(success(io(fd,ORBIS_DCE_REQUEST,&r)) && same(first,&mode[1],84),
+          "gc_boot DCE bus indices zero and one share virtual mode without a handle");
+    r.c=2;int ok=error(io(fd,ORBIS_DCE_REQUEST,&r),22);r.c=~0UL;
+    ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r.c=0;
+    r.handle=1;ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r.handle=0;
+    r.b=83;ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r.b=85;
+    ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r.b=84;
+    r.a=1;ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),14);r.a=0;
+    ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),14);
+    check(ok,"gc_boot DCE bus handle sizes and nested output faults rejected");
+    r=(struct orbis_dce_request){.op=0x10,.pad=0xa5a5a5a5,.d=~0UL};
+    check(success(io(fd,ORBIS_DCE_REQUEST,&r)) && success(io(fd,ORBIS_DCE_REQUEST,&r)),
+          "gc_boot DCE global flip-control finish admits repeated empty calls");
+    ok=1;
+    for(unsigned i=0;i<4;i++) {
+        r=(struct orbis_dce_request){.op=0x10,.handle=i==0,.a=i==1,.b=i==2,.c=i==3};
+        ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);
+    }
+    check(ok,"gc_boot DCE flip-control finish refuses payloads and port handles");
+    static const unsigned refused[]={0xf,0x14,0x15,0x24,0x25,0xff};ok=1;
+    for(unsigned i=0;i<sizeof(refused)/sizeof(refused[0]);i++) {
+        r=(struct orbis_dce_request){.op=refused[i],.handle=~0UL};
+        ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),25);
+    }
+    check(ok,"gc_boot DCE unestablished mode publication recovery and other selectors stay ENOTTY");
+}
 static int wait_child(i64 pid) {
     int status=-1;return pid>0 && C(7,pid,&status,0,0,0,0)==pid && !failed && status==0;
 }
@@ -122,6 +164,7 @@ int main(long *ap) {
     event.op=1;check(success(io(files[2],ORBIS_DCE_EVENT_PAGE,&event)),"gc_boot event area release");
     event.op=2;check(error(io(files[2],ORBIS_DCE_EVENT_PAGE,&event),25),"gc_boot event data unsupported");
     u64 handle=0,off=~0UL,len=0;
+    dce_mode_checks(files[2]);
     struct orbis_dce_request r={.op=0,.a=1,.c=1};
     check(error(io(files[2],ORBIS_DCE_REQUEST,&r),14),"gc_boot nested port copy fault rolls back");
     r.c=(u64)&handle;
@@ -205,7 +248,15 @@ int main(long *ap) {
         0xc004450b,0xc004450c,0xc004450d,0xc004450e,0xc0044514};
     for(unsigned i=0;i<sizeof(controls)/sizeof(controls[0]);i++)
         check(error(io(files[1],controls[i],state),25),"gc_boot observed unimplemented clock controls ENOTTY");
-    r.op=0x1e;r.handle=0;check(error(io(files[2],ORBIS_DCE_REQUEST,&r),25),"gc_boot unsupported global DCE request ENOTTY");
+    unsigned current[21];
+    r=(struct orbis_dce_request){.op=0x10};
+    int mode_ok=success(io(files[2],ORBIS_DCE_REQUEST,&r));
+    r=(struct orbis_dce_request){.op=0x1e,.a=(u64)current,.b=84};
+    mode_ok &= success(io(files[2],ORBIS_DCE_REQUEST,&r)) && current[7]==1920 && current[18]==0;
+    r=(struct orbis_dce_request){.op=0xa,.handle=handle,.a=(u64)reply,.b=72};
+    mode_ok &= success(io(files[2],ORBIS_DCE_REQUEST,&r)) && *(unsigned *)(reply+44)==1 &&
+        zero((void *)pages[2],0x4000) && zero((void *)eventva,0x4000);
+    check(mode_ok,"gc_boot DCE mode query and finish preserve pending flips labels and event pages");
     check(success(S(73,direct,0x8000,0)) && error(C(572,direct,0,&q,72,0,0),14),"gc_boot stale direct query refused");
     close_fd(dmem);
     for(unsigned i=0;i<3;i++) {

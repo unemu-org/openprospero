@@ -10,6 +10,37 @@
 #include <compat/orbis/dev/gc/graphics.h>
 #include <compat/orbis/dev/uvd/codec.h>
 
+/* READ: 11.00 VideoOut +4ca0 and SysAvControl +423327..42341e.
+ * The latter constructs the same record for FLIP_CONTROL start (op 0xf).
+ * ASSUMED values: disconnected 1080P_5994 RGB444, matching av_control's
+ * supported timing row. AV state is private to its opening fd; there is no
+ * published display snapshot to read. See t2-dce-vomode.md for opaque fields.
+ * Every designated index is a byte offset / 4, NOT a public VideoOut enum. */
+static const uint32_t dce_current_mode[0x54 / 4] = {
+	[0x00 / 4] = 0,          /* display selector: SysAvControl state & 7 */
+	[0x04 / 4] = 0,          /* opaque mode parameter */
+	[0x08 / 4] = 0,          /* opaque timing byte, widened to u32 */
+	[0x0c / 4] = 8,          /* READ timing table index: 1080P_5994 */
+	[0x10 / 4] = 14836,      /* pixel PLL in 10 kHz units */
+	[0x14 / 4] = 2199,       /* horizontal total minus one */
+	[0x18 / 4] = 1124,       /* vertical total minus one */
+	[0x1c / 4] = 1920,       /* active width: timing[2] - timing[3] */
+	[0x20 / 4] = 1080,       /* active height: timing[7] - timing[8] */
+	[0x24 / 4] = 0,          /* progressive (interlace/stereo selector) */
+	[0x28 / 4] = 0,          /* opaque boolean mode parameter */
+	[0x2c / 4] = 0,          /* RGB444 encoding; public encoding byte = 1 */
+	[0x30 / 4] = 0,          /* 24bpp depth selector */
+	[0x34 / 4] = 0,          /* READ caller writes zero */
+	[0x38 / 4] = 0x426fc28f, /* refresh IEEE754 float 59.94 */
+	[0x3c / 4] = 0,          /* opaque boolean colour parameter */
+	[0x40 / 4] = 0,          /* opaque mode parameter */
+	[0x44 / 4] = (2997U << 16) | 41, /* u16 v-active start, rounded Hz * 50 */
+	[0x48 / 4] = 0,          /* mode flags; PSM computes mode value 1 */
+	[0x4c / 4] = 0,          /* READ caller writes zero */
+	[0x50 / 4] = 0,          /* READ caller writes zero */
+};
+_Static_assert(sizeof(dce_current_mode) == 0x54, "current mode reply");
+
 static int
 dce_out(uint64_t address, const void *value, size_t size)
 {
@@ -32,6 +63,27 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 
 	if (command == ORBIS_DCE_SCANIN)
 		return (orbis_codec_scanin(td, data));
+	/* Global requests precede per-file port-handle lookup. The shared cdev
+	 * has already checked Sony personality and opening-aspace ownership. */
+	if (command == ORBIS_DCE_REQUEST && request->op == 0x1e) {
+		/* READ +4cb7..4cdf: handle=0, a=out, b=0x54, c=bus index.
+		 * Public bus 0/2 maps to index 0/1; neither is a DCE handle.
+		 * ASSUMED both virtual buses expose the same disconnected mode. */
+		if (request->handle != 0 || request->b != sizeof(dce_current_mode) ||
+		    request->c > 1)
+			return (EINVAL);
+		return (dce_out(request->a, dce_current_mode, sizeof(dce_current_mode)));
+	}
+	if (command == ORBIS_DCE_REQUEST && request->op == 0x10) {
+		/* READ SysAvControl +4221c9..4221eb: global FLIP_CONTROL
+		 * finish, all arguments zero. ASSUMED idempotent admission for
+		 * the virtual display; no flip completion, event or mode change.
+		 * Start (0xf) remains ENOTTY: mode publication is not established. */
+		if (request->handle != 0 || request->a != 0 || request->b != 0 ||
+		    request->c != 0)
+			return (EINVAL);
+		return (0);
+	}
 	if (command == ORBIS_DCE_EVENT_PAGE) {
 		/* READ conditional external provider, required RAM contract.
 		 * ASSUMED page assignment; no events or event-data operations. */
