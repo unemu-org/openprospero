@@ -33,6 +33,12 @@
 #include <sys/sx.h>
 #include <sys/event.h>
 #include <sys/syslog.h>
+#include <sys/kernel.h>
+#include <sys/lock.h>
+#include <sys/mutex.h>
+#include <sys/jail.h>
+#include <sys/osd.h>
+#include <sys/malloc.h>
 #include <machine/atomic.h>
 #include <sys/resourcevar.h>
 #include <sys/syscallsubr.h>
@@ -41,6 +47,7 @@
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_timezone.h>
 #include <compat/orbis/orbis_proto.h>
 
 #define	SCE_CLOCK_PROCESS_TIME	15
@@ -128,4 +135,120 @@ sys_orbis_clock_getres(struct thread *td, struct orbis_clock_getres_args *uap)
 		return (EINVAL);
 	}
 	return (copyout(&ts, uap->tp, sizeof(ts)));
+}
+
+/* Start timezone handlers. The credential pins the caller's jail throughout
+ * each syscall. pr_mtx protects the table pointer and all kernel readers;
+ * no user copy, allocation or file access occurs under that mutex. A process
+ * chroot or exec cannot affect this state. Distinct jails have distinct tables.
+ */
+static int sce_timezone_slot;
+static u_int sce_timezone_missing_logged;
+
+static void
+sce_timezone_drop(void *value)
+{
+	free(value, M_TEMP);
+}
+
+static void
+sce_timezone_init(void *arg __unused)
+{
+	sce_timezone_slot = osd_jail_register(sce_timezone_drop, NULL);
+}
+SYSINIT(sce_timezone, SI_SUB_EXEC, SI_ORDER_FIRST, sce_timezone_init, NULL);
+
+static void
+sce_timezone_uninit(void *arg __unused)
+{
+	osd_jail_deregister(sce_timezone_slot);
+}
+SYSUNINIT(sce_timezone, SI_SUB_EXEC, SI_ORDER_FIRST, sce_timezone_uninit, NULL);
+
+int
+sys_orbis_set_timezone_info(struct thread *td,
+    struct orbis_set_timezone_info_args *uap)
+{
+	struct prison *pr = td->td_ucred->cr_prison;
+	struct sce_timezone *fresh, *old;
+	void **rsv;
+	size_t bytes;
+	int error;
+
+	/* READ: count is a 32-bit record count, not a byte length. */
+	if (uap->count == 0 || uap->count > SCE_TIMEZONE_MAX_RECORDS)
+		return (EINVAL);
+	bytes = (size_t)uap->count * sizeof(struct sce_time_info);
+	fresh = malloc(sizeof(*fresh) + bytes, M_TEMP, M_WAITOK);
+	fresh->count = uap->count;
+	error = copyin(uap->records, fresh->records, bytes);
+	if (error == 0)
+		error = sce_timezone_validate(fresh);
+	if (error != 0) {
+		free(fresh, M_TEMP);
+		return (error);
+	}
+	/* Reserve before pr_mtx; replace only the fully validated snapshot.
+	 * Readers finish under pr_mtx before the displaced table is freed. */
+	rsv = osd_reserve(sce_timezone_slot);
+	mtx_lock(&pr->pr_mtx);
+	old = osd_jail_get(pr, sce_timezone_slot);
+	error = osd_jail_set_reserved(pr, sce_timezone_slot, rsv, fresh);
+	mtx_unlock(&pr->pr_mtx);
+	if (error != 0)
+		free(fresh, M_TEMP);
+	else {
+		free(old, M_TEMP);
+		td->td_retval[0] = 0;
+	}
+	return (error);
+}
+
+static int
+sce_time_convert(struct thread *td, int64_t seconds, bool reverse, int hint,
+    int64_t *converted, void *info, int32_t *offset)
+{
+	struct prison *pr = td->td_ucred->cr_prison;
+	const struct sce_timezone *zone;
+	struct sce_time_info reply;
+	int64_t result;
+	int32_t correction;
+	int error;
+
+	mtx_lock(&pr->pr_mtx);
+	zone = osd_jail_get(pr, sce_timezone_slot);
+	error = zone == NULL ? ENXIO : sce_timezone_convert(zone, time_second,
+	    seconds, reverse, hint, &result, &reply, &correction);
+	mtx_unlock(&pr->pr_mtx);
+	if (error == ENXIO &&
+	    atomic_testandset_int(&sce_timezone_missing_logged, reverse) == 0)
+		log(LOG_WARNING, "sce: %s before timezone installation: "
+		    "ENXIO (ASSUMED; retail initial state unmeasured)\n",
+		    reverse ? "localtime_to_utc" : "utc_to_localtime");
+	/* MEASURED nullable outputs; unmeasured fault ordering is sequential. */
+	if (error == 0 && converted != NULL)
+		error = copyout(&result, converted, sizeof(result));
+	if (error == 0 && info != NULL)
+		error = copyout(&reply, info, sizeof(reply));
+	if (error == 0 && offset != NULL)
+		error = copyout(&correction, offset, sizeof(correction));
+	if (error == 0)
+		td->td_retval[0] = 0;
+	return (error);
+}
+
+int
+sys_orbis_utc_to_localtime(struct thread *td,
+    struct orbis_utc_to_localtime_args *uap)
+{
+	return (sce_time_convert(td, uap->seconds, false, -1,
+	    uap->converted, uap->info, uap->offset));
+}
+
+int
+sys_orbis_localtime_to_utc(struct thread *td,
+    struct orbis_localtime_to_utc_args *uap)
+{
+	return (sce_time_convert(td, uap->seconds, true, uap->hint,
+	    uap->converted, uap->info, uap->offset));
 }

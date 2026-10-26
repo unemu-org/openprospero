@@ -1,0 +1,44 @@
+sce.svc 638 seconds 0 isdst -1 mode 5 rc 0 carry -1 guards 1 converted e10 dst a5a5a5a500000e10
+sce.svc 638 info words fffffffffdc7bb70 e10 tail a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 639 seconds 0 isdst -1 mode 0 rc 0 carry 0 guards 1 converted fffffffffffff1f0 dst a5a5a5a500000000
+sce.svc 639 info words fffffffffdc7bb70 e10 tail a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 639 seconds 0 isdst -1 mode 5 rc 0 carry -1 guards 1 converted fffffffffffff1f0 dst a5a5a5a500000000
+sce.svc 638 seconds 1 isdst -1 mode 0 rc 0 carry 0 guards 1 converted e11 dst a5a5a5a500000e10
+sce.svc 638 seconds 1 isdst -1 mode 5 rc 0 carry -1 guards 1 converted e11 dst a5a5a5a500000e10
+sce.svc 639 seconds 1 isdst -1 mode 0 rc 0 carry 0 guards 1 converted fffffffffffff1f1 dst a5a5a5a500000000
+sce.svc 639 seconds 1 isdst -1 mode 5 rc 0 carry -1 guards 1 converted fffffffffffff1f1 dst a5a5a5a500000000
+sce.svc 638 seconds -1 isdst -1 mode 0 rc 0 carry 0 guards 1 converted e0f dst a5a5a5a500000e10
+sce.svc 638 seconds -1 isdst -1 mode 5 rc 0 carry -1 guards 1 converted e0f dst a5a5a5a500000e10
+sce.svc 639 seconds -1 isdst -1 mode 0 rc 0 carry 0 guards 1 converted fffffffffffff1ef dst a5a5a5a500000000
+sce.svc 639 seconds -1 isdst -1 mode 5 rc 0 carry -1 guards 1 converted fffffffffffff1ef dst a5a5a5a500000000
+sce.svc 638 seconds 1704067200 isdst -1 mode 0 rc 0 carry 0 guards 1 converted 65920080 dst a5a5a5a500000e10
+sce.svc 638 info words 653dae90 0 tail a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 638 seconds 1704067200 isdst -1 mode 5 rc 0 carry -1 guards 1 converted 65920080 dst a5a5a5a500000e10
+sce.svc 639 seconds 1704067200 isdst -1 mode 0 rc 0 carry 0 guards 1 converted 65920080 dst a5a5a5a500000e10
+sce.svc 639 info words 653dae90 0 tail a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 639 seconds 1704067200 isdst -1 mode 5 rc 0 carry -1 guards 1 converted 65920080 dst a5a5a5a500000e10
+sce.svc 638 seconds 1711846800 isdst -1 mode 0 rc 0 carry 0 guards 1 converted 6608c3a0 dst a5a5a5a500000e10
+sce.svc 638 info words 6608b590 e1000000000 tail a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 638 seconds 1711846800 isdst -1 mode 5 rc 0 carry -1 guards 1 converted 6608c3a0 dst a5a5a5a500000e10
+sce.svc 639 seconds 1711846800 isdst -1 mode 0 rc 0 carry 0 guards 1 converted 6608b590 dst a5a5a5a500000e10
+sce.svc 639 seconds 1711846800 isdst -1 mode 5 rc 0 carry -1 guards 1 converted 6608b590 dst a5a5a5a500000e10
+sce.svc 638 seconds 1720051200 isdst -1 mode 0 rc 0 carry 0 guards 1 converted 6685f410 dst a5a5a5a500000e10
+sce.svc 638 seconds 1720051200 isdst -1 mode 5 rc 0 carry -1 guards 1 converted 6685f410 dst a5a5a5a500000e10
+sce.svc 639 seconds 1720051200 isdst -1 mode 0 rc 0 carry 0 guards 1 converted 6685d7f0 dst a5a5a5a500000e10
+sce.svc 639 info words 6608b590 e1000000000 tail a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 639 seconds 1720051200 isdst -1 mode 5 rc 0 carry -1 guards 1 converted 6685d7f0 dst a5a5a5a500000e10
+sce.svc 638 seconds 0 isdst -1 mode 1 rc 0 carry 0 guards 1 converted a5a5a5a5a5a5a5a5 dst a5a5a5a500000e10
+sce.svc 639 seconds 0 isdst -1 mode 1 rc 0 carry 0 guards 1 converted a5a5a5a5a5a5a5a5 dst a5a5a5a500000000
+sce.svc 638 seconds 0 isdst -1 mode 2 rc 0 carry 0 guards 1 converted e10 dst a5a5a5a500000e10
+sce.svc 638 info words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 tail a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 639 seconds 0 isdst -1 mode 2 rc 0 carry 0 guards 1 converted fffffffffffff1f0 dst a5a5a5a500000000
+sce.svc 639 info words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 tail a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 638 seconds 0 isdst -1 mode 3 rc 0 carry 0 guards 1 converted e10 dst a5a5a5a5a5a5a5a5
+sce.svc 639 seconds 0 isdst -1 mode 3 rc 0 carry 0 guards 1 converted fffffffffffff1f0 dst a5a5a5a5a5a5a5a5
+sce.svc 638 seconds 0 isdst -1 mode 4 rc 0 carry 0 guards 1 converted a5a5a5a5a5a5a5a5 dst a5a5a5a5a5a5a5a5
+sce.svc 639 seconds 0 isdst -1 mode 4 rc 0 carry 0 guards 1 converted a5a5a5a5a5a5a5a5 dst a5a5a5a5a5a5a5a5
+sce.svc 639 seconds 1704067200 isdst 0 mode 0 rc 0 carry 0 guards 1 converted 65920080 dst a5a5a5a500000e10
+sce.svc 639 seconds 1720051200 isdst 0 mode 0 rc 0 carry 0 guards 1 converted 6685d7f0 dst a5a5a5a500000e10
+sce.svc 639 seconds 1704067200 isdst 1 mode 0 rc 0 carry 0 guards 1 converted 65920080 dst a5a5a5a500000e10
+sce.svc 639 seconds 1720051200 isdst 1 mode 0 rc 0 carry 0 guards 1 converted 6685d7f0 dst a5a5a5a500000e10
+sce.svc 638/639 complete

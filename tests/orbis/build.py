@@ -1097,7 +1097,7 @@ def main():
         os.replace(exe, os.path.join(dest, os.path.basename(exe)))
 
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
-                 "parallel_orbis", "process_suspend", "thread_suspend", "privileged", "clocks", "boundaries", "start_syscalls", "thr_prio",
+                 "parallel_orbis", "process_suspend", "thread_suspend", "privileged", "clocks", "service_syscalls", "boundaries", "start_syscalls", "thr_prio",
                  "sysctl_sony", "openpsid", "namedobj", "mmap_bits", "mname", "dmem", "dmem_gpu", "sandbox_path",
                  "fs_sandbox_type", "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "ipmi_step46", "ipmi_step57", "ipmi_step78", "ipmi_step8", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",

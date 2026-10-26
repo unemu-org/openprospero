@@ -1,0 +1,23 @@
+sce.svc getpid rc 46 carry 0
+sce.svc 616 thread 0 mode 0 rc 0 carry 0 guards 1 nul 14 changed-end 15
+sce.svc 616 off 0 words 7974726150656353 a5006e6f6d656144
+sce.svc 616 off 16 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 616 off 32 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 616 off 48 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 616 off 64 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 616 off 80 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 616 off 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 616 off 112 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 616 thread 0 mode 1 rc 0 carry 0 guards 1 nul 14 changed-end 15
+sce.svc 616 thread 0 mode 2 rc 0 carry 0 guards 1 nul 14 changed-end 15
+sce.svc 616 thread 0 mode 3 rc 14 carry 1 guards 1 nul 128 changed-end 0
+sce.svc 616 off 0 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 616 thread 0 mode 4 rc 0 carry -1 guards 1 nul 14 changed-end 15
+sce.svc thr_self rc 0 carry 0 guards 1 tid 101297
+sce.svc 616 thread 1 mode 0 rc 0 carry 0 guards 1 nul 13 changed-end 14
+sce.svc 616 off 0 words 4c4e4548646c6f47 a5a500726564616f
+sce.svc 616 thread 1 mode 1 rc 0 carry 0 guards 1 nul 13 changed-end 14
+sce.svc 616 thread 1 mode 2 rc 0 carry 0 guards 1 nul 13 changed-end 14
+sce.svc 616 thread 1 mode 3 rc 14 carry 1 guards 1 nul 128 changed-end 0
+sce.svc 616 thread 1 mode 4 rc 0 carry -1 guards 1 nul 13 changed-end 14
+sce.svc 616 complete

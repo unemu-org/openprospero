@@ -1,0 +1,7 @@
+sce.svc getpid rc 46 carry 0
+sce.svc 615 mode 0 rc 0 carry 0 guards 1 a 39d a5a5a5a5a5a5a5a5 b 13ad a5a5a5a5a5a5a5a5
+sce.svc 615 mode 1 rc 14 carry 1 guards 1 a a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 b a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 615 mode 2 rc 14 carry 1 guards 1 a 39d a5a5a5a5a5a5a5a5 b a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 615 mode 3 rc 14 carry 1 guards 1 a a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 b a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+sce.svc 615 mode 4 rc 0 carry -1 guards 1 a 39d a5a5a5a5a5a5a5a5 b 13ad a5a5a5a5a5a5a5a5
+sce.svc 615 complete

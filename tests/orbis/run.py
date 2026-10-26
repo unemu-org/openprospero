@@ -1080,6 +1080,23 @@ def guest_checks(r, manifest):
                 and line_in(o, "imgact_sce: a Sony image runs only inside a jail")
                 and line_in(o, "-sh: ./syscalls: Operation not permitted"), o)
 
+    if r.group("service_syscalls"):
+        script = """s=/system/sys/SceSysCore.elf
+if [ -e "$s" ] || [ -L "$s" ]; then echo FAIL-service-fixture-path-exists; exit 1; fi
+trap 'rm -f "$s"' EXIT HUP INT TERM
+mkdir -p /system/sys /tmp && cp -f /root/orbis/service_syscalls "$s" || exit 1
+timeout -k 2 30 /root/orbis/service_syscalls; echo service-syscalls-rc=$?
+timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
+"""
+        o = r.sh(f"{J} sh -c " + shlex.quote(script), timeout=50, kernel=True)
+        r.image("tests/orbis/images/service_syscalls.c", o)
+        with open(os.path.join(HERE, "images/service_syscalls.c")) as source:
+            expected = contracts.check_names("service_syscalls.c", source.read())
+        r.check("service syscall names accounting and time outputs",
+                rc_of(o).get("service-syscalls-rc") == 0 and
+                rc_of(o).get("service-lifetime-rc") == 0 and "FAIL" not in o and
+                expected <= set(re.findall(r"^ok   (.+?)\s*$", o, re.M)), o)
+
     if r.group("clocks"):
         # op-5xv.7: Sony clock ids.
         o = r.sh(f"cd /root/orbis; {J} ./clocks; echo rc=$?")

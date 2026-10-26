@@ -682,8 +682,8 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = AS(orbis_get_proc_type_info_args), .sy_call = (sy_call_t *)sys_orbis_get_proc_type_info, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 612 = orbis_get_proc_type_info */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 613 = nosys */
 	{ .sy_narg = AS(orbis_prepare_to_suspend_process_args), .sy_call = (sy_call_t *)sys_orbis_prepare_to_suspend_process, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 614 = orbis_prepare_to_suspend_process */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 615 = nosys */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 616 = nosys */
+	{ .sy_narg = AS(orbis_get_resident_fmem_count_args), .sy_call = (sy_call_t *)sys_orbis_get_resident_fmem_count, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 615 = orbis_get_resident_fmem_count */
+	{ .sy_narg = AS(orbis_thr_get_name_args), .sy_call = (sy_call_t *)sys_orbis_thr_get_name, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 616 = orbis_thr_get_name */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 617 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 618 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 619 = nosys */
@@ -703,10 +703,10 @@ struct sysent orbis_sysent[] = {
 	{ .sy_narg = AS(orbis_thr_resume_ucontext_args), .sy_call = (sy_call_t *)sys_orbis_thr_resume_ucontext, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 633 = orbis_thr_resume_ucontext */
 	{ .sy_narg = AS(orbis_thr_get_ucontext_args), .sy_call = (sy_call_t *)sys_orbis_thr_get_ucontext, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 634 = orbis_thr_get_ucontext */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 635 = nosys */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 636 = nosys */
+	{ .sy_narg = AS(orbis_set_timezone_info_args), .sy_call = (sy_call_t *)sys_orbis_set_timezone_info, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 636 = orbis_set_timezone_info */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 637 = nosys */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 638 = nosys */
-	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 639 = nosys */
+	{ .sy_narg = AS(orbis_utc_to_localtime_args), .sy_call = (sy_call_t *)sys_orbis_utc_to_localtime, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 638 = orbis_utc_to_localtime */
+	{ .sy_narg = AS(orbis_localtime_to_utc_args), .sy_call = (sy_call_t *)sys_orbis_localtime_to_utc, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_STATIC },	/* 639 = orbis_localtime_to_utc */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 640 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 641 = nosys */
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 642 = nosys */

@@ -243,3 +243,14 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
   SceSysCore imports `sceKernelSetAppInfo`; console question open). SysCore's spawn children
   inherit the system profile through fork (ADR-013).
 
+
+- **Amendment 2026-10-27 (T3 service syscalls, `docs/research/t3-service-syscalls.md`).** Syscalls
+  615 (resident fmem counts; native RSS/mapped size in 16 KiB frames, an approximation), 616
+  (process and thread names) and 638/639 (UTC/local time conversion) answer with the semantics of
+  read-only retail probes on the payload's own objects (`tests/experiments/t3_service_*.expected`).
+  Time zones follow the console's existing boundary: ShellCore selects the zone (registry key
+  `0x05010000`), expands the firmware data in userspace and installs transition records through
+  636; the kernel keeps them as bounded state of the caller's jail (survives chroot, exec and
+  installer exit) and never parses time-zone files (ADR-010). Before installation 638/639 return
+  ENXIO (ASSUMED). 573 (debugger transport), 627 (system-wide thread census) and 671 stay
+  unimplemented pending an owner decision.

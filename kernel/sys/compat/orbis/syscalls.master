@@ -1773,7 +1773,22 @@
 		    int pid
 		);
 	}
-615-621	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f50]
+615	AUE_NULL	STD {
+		int orbis_get_resident_fmem_count(
+		    int pid,
+		    _Out_ uint64_t *resident,
+		    _Out_ uint64_t *total
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f70]
+616	AUE_NULL	STD {
+		int orbis_thr_get_name(
+		    int id,
+		    _Out_z_ char *name
+		);
+	}
+617-621	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2010]
 622	AUE_NULL	STD {
 		int orbis_ipmimgr_call(
@@ -1805,7 +1820,35 @@
 		    _Out_ void *context
 		);
 	}
-635-648	AUE_NULL	UNIMPL	nosys
+635	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x21b0]
+636	AUE_NULL	STD {
+		int orbis_set_timezone_info(
+		    _In_ const void *records,
+		    uint32_t count
+		);
+	}
+637	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x21f0]
+638	AUE_NULL	STD {
+		int orbis_utc_to_localtime(
+		    int64_t seconds,
+		    _Out_opt_ int64_t *converted,
+		    _Out_opt_ void *info,
+		    _Out_opt_ int32_t *offset
+		);
+	}
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2210]
+639	AUE_NULL	STD {
+		int orbis_localtime_to_utc(
+		    int64_t seconds,
+		    int hint,
+		    _Out_opt_ int64_t *converted,
+		    _Out_opt_ void *info,
+		    _Out_opt_ int32_t *offset
+		);
+	}
+640-648	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2310]
 649	AUE_NULL	STD {
 		int dynlib_get_obj_member(

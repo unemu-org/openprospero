@@ -2736,14 +2736,20 @@ nr = 615
 name = "get_resident_fmem_count"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f50]"   # stub @0x1f50 (no export)
 class = "sony"
-status = "missing"
+# MEASURED retail boundaries; ASSUMED accounting/visibility/time-policy limits: t3-service-syscalls.md.
+status = "partial"
+proto = "int orbis_get_resident_fmem_count(int pid, _Out_ uint64_t *resident, _Out_ uint64_t *total);"
+test = "tests/orbis/images/service_syscalls.c#615 counts use sequential 64-bit outputs in Sony frames"
 
 [[syscall]]
 nr = 616
 name = "thr_get_name"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1f70]"   # stub @0x1f70 (no export)
 class = "sony"
-status = "missing"
+# MEASURED retail boundaries; ASSUMED accounting/visibility/time-policy limits: t3-service-syscalls.md.
+status = "partial"
+proto = "int orbis_thr_get_name(int id, _Out_z_ char *name);"
+test = "tests/orbis/images/service_syscalls.c#616 names copy only the string and NUL and ignore the third register"
 
 [[syscall]]
 nr = 617
@@ -2900,7 +2906,10 @@ nr = 636
 name = "set_timezone_info"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x21b0]"   # stub @0x21b0 (no export)
 class = "sony"
-status = "missing"
+# READ ShellCore pointer/count boundary; ASSUMED bounds/errors: t3-service-syscalls.md.
+status = "implemented"
+proto = "int orbis_set_timezone_info(_In_ const void *records, uint32_t count);"
+test = "tests/orbis/images/service_syscalls.c#636 installs validated jail timezone state atomically"
 
 [[syscall]]
 nr = 637
@@ -2914,14 +2923,20 @@ nr = 638
 name = "utc_to_localtime"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x21f0]"   # stub @0x21f0 (no export)
 class = "sony"
-status = "missing"
+# MEASURED retail boundaries; ASSUMED accounting/visibility/time-policy limits: t3-service-syscalls.md.
+status = "partial"
+proto = "int orbis_utc_to_localtime(int64_t seconds, _Out_opt_ int64_t *converted, _Out_opt_ void *info, _Out_opt_ int32_t *offset);"
+test = "tests/orbis/images/service_syscalls.c#638 converts UTC using installed records and preserves output tails"
 
 [[syscall]]
 nr = 639
 name = "localtime_to_utc"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2210]"   # stub @0x2210 (no export)
 class = "sony"
-status = "missing"
+# MEASURED retail boundaries; ASSUMED accounting/visibility/time-policy limits: t3-service-syscalls.md.
+status = "partial"
+proto = "int orbis_localtime_to_utc(int64_t seconds, int hint, _Out_opt_ int64_t *converted, _Out_opt_ void *info, _Out_opt_ int32_t *offset);"
+test = "tests/orbis/images/service_syscalls.c#639 converts local seconds with optional outputs and DST transitions"
 
 [[syscall]]
 nr = 640

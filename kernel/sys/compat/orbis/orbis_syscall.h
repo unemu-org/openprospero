@@ -236,10 +236,15 @@
 #define	ORBIS_SYS_orbis_budget_get_ptype	610
 #define	ORBIS_SYS_orbis_get_proc_type_info	612
 #define	ORBIS_SYS_orbis_prepare_to_suspend_process	614
+#define	ORBIS_SYS_orbis_get_resident_fmem_count	615
+#define	ORBIS_SYS_orbis_thr_get_name	616
 #define	ORBIS_SYS_orbis_ipmimgr_call	622
 #define	ORBIS_SYS_orbis_thr_suspend_ucontext	632
 #define	ORBIS_SYS_orbis_thr_resume_ucontext	633
 #define	ORBIS_SYS_orbis_thr_get_ucontext	634
+#define	ORBIS_SYS_orbis_set_timezone_info	636
+#define	ORBIS_SYS_orbis_utc_to_localtime	638
+#define	ORBIS_SYS_orbis_localtime_to_utc	639
 #define	ORBIS_SYS_dynlib_get_obj_member	649
 #define	ORBIS_SYS_orbis_budget_get_ptype_of_budget	650
 #define	ORBIS_SYS_orbis_prepare_to_resume_process	651

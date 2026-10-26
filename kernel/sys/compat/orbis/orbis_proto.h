@@ -385,6 +385,15 @@ struct orbis_get_proc_type_info_args {
 struct orbis_prepare_to_suspend_process_args {
 	char pid_l_[PADL_(int)]; int pid; char pid_r_[PADR_(int)];
 };
+struct orbis_get_resident_fmem_count_args {
+	char pid_l_[PADL_(int)]; int pid; char pid_r_[PADR_(int)];
+	char resident_l_[PADL_(uint64_t *)]; uint64_t * resident; char resident_r_[PADR_(uint64_t *)];
+	char total_l_[PADL_(uint64_t *)]; uint64_t * total; char total_r_[PADR_(uint64_t *)];
+};
+struct orbis_thr_get_name_args {
+	char id_l_[PADL_(int)]; int id; char id_r_[PADR_(int)];
+	char name_l_[PADL_(char *)]; char * name; char name_r_[PADR_(char *)];
+};
 struct orbis_ipmimgr_call_args {
 	char op_l_[PADL_(uint32_t)]; uint32_t op; char op_r_[PADR_(uint32_t)];
 	char kid_l_[PADL_(uint32_t)]; uint32_t kid; char kid_r_[PADR_(uint32_t)];
@@ -402,6 +411,23 @@ struct orbis_thr_resume_ucontext_args {
 struct orbis_thr_get_ucontext_args {
 	char tid_l_[PADL_(long)]; long tid; char tid_r_[PADR_(long)];
 	char context_l_[PADL_(void *)]; void * context; char context_r_[PADR_(void *)];
+};
+struct orbis_set_timezone_info_args {
+	char records_l_[PADL_(const void *)]; const void * records; char records_r_[PADR_(const void *)];
+	char count_l_[PADL_(uint32_t)]; uint32_t count; char count_r_[PADR_(uint32_t)];
+};
+struct orbis_utc_to_localtime_args {
+	char seconds_l_[PADL_(int64_t)]; int64_t seconds; char seconds_r_[PADR_(int64_t)];
+	char converted_l_[PADL_(int64_t *)]; int64_t * converted; char converted_r_[PADR_(int64_t *)];
+	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
+	char offset_l_[PADL_(int32_t *)]; int32_t * offset; char offset_r_[PADR_(int32_t *)];
+};
+struct orbis_localtime_to_utc_args {
+	char seconds_l_[PADL_(int64_t)]; int64_t seconds; char seconds_r_[PADR_(int64_t)];
+	char hint_l_[PADL_(int)]; int hint; char hint_r_[PADR_(int)];
+	char converted_l_[PADL_(int64_t *)]; int64_t * converted; char converted_r_[PADR_(int64_t *)];
+	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
+	char offset_l_[PADL_(int32_t *)]; int32_t * offset; char offset_r_[PADR_(int32_t *)];
 };
 struct dynlib_get_obj_member_args {
 	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
@@ -513,10 +539,15 @@ int	sys_orbis_budget_getid(struct thread *, struct orbis_budget_getid_args *);
 int	sys_orbis_budget_get_ptype(struct thread *, struct orbis_budget_get_ptype_args *);
 int	sys_orbis_get_proc_type_info(struct thread *, struct orbis_get_proc_type_info_args *);
 int	sys_orbis_prepare_to_suspend_process(struct thread *, struct orbis_prepare_to_suspend_process_args *);
+int	sys_orbis_get_resident_fmem_count(struct thread *, struct orbis_get_resident_fmem_count_args *);
+int	sys_orbis_thr_get_name(struct thread *, struct orbis_thr_get_name_args *);
 int	sys_orbis_ipmimgr_call(struct thread *, struct orbis_ipmimgr_call_args *);
 int	sys_orbis_thr_suspend_ucontext(struct thread *, struct orbis_thr_suspend_ucontext_args *);
 int	sys_orbis_thr_resume_ucontext(struct thread *, struct orbis_thr_resume_ucontext_args *);
 int	sys_orbis_thr_get_ucontext(struct thread *, struct orbis_thr_get_ucontext_args *);
+int	sys_orbis_set_timezone_info(struct thread *, struct orbis_set_timezone_info_args *);
+int	sys_orbis_utc_to_localtime(struct thread *, struct orbis_utc_to_localtime_args *);
+int	sys_orbis_localtime_to_utc(struct thread *, struct orbis_localtime_to_utc_args *);
 int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args *);
 int	sys_orbis_budget_get_ptype_of_budget(struct thread *, struct orbis_budget_get_ptype_of_budget_args *);
 int	sys_orbis_prepare_to_resume_process(struct thread *, struct orbis_prepare_to_resume_process_args *);
@@ -657,10 +688,15 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_budget_get_ptype	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_get_proc_type_info	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_prepare_to_suspend_process	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_get_resident_fmem_count	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_thr_get_name	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_ipmimgr_call	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_suspend_ucontext	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_resume_ucontext	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_get_ucontext	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_set_timezone_info	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_utc_to_localtime	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_localtime_to_utc	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_obj_member	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get_ptype_of_budget	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_prepare_to_resume_process	AUE_NULL

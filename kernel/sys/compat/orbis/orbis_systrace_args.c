@@ -1814,6 +1814,23 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 1;
 		break;
 	}
+	/* orbis_get_resident_fmem_count */
+	case 615: {
+		struct orbis_get_resident_fmem_count_args *p = params;
+		iarg[a++] = p->pid; /* int */
+		uarg[a++] = (intptr_t)p->resident; /* uint64_t * */
+		uarg[a++] = (intptr_t)p->total; /* uint64_t * */
+		*n_args = 3;
+		break;
+	}
+	/* orbis_thr_get_name */
+	case 616: {
+		struct orbis_thr_get_name_args *p = params;
+		iarg[a++] = p->id; /* int */
+		uarg[a++] = (intptr_t)p->name; /* char * */
+		*n_args = 2;
+		break;
+	}
 	/* orbis_ipmimgr_call */
 	case 622: {
 		struct orbis_ipmimgr_call_args *p = params;
@@ -1846,6 +1863,35 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		iarg[a++] = p->tid; /* long */
 		uarg[a++] = (intptr_t)p->context; /* void * */
 		*n_args = 2;
+		break;
+	}
+	/* orbis_set_timezone_info */
+	case 636: {
+		struct orbis_set_timezone_info_args *p = params;
+		uarg[a++] = (intptr_t)p->records; /* const void * */
+		uarg[a++] = p->count; /* uint32_t */
+		*n_args = 2;
+		break;
+	}
+	/* orbis_utc_to_localtime */
+	case 638: {
+		struct orbis_utc_to_localtime_args *p = params;
+		iarg[a++] = p->seconds; /* int64_t */
+		uarg[a++] = (intptr_t)p->converted; /* int64_t * */
+		uarg[a++] = (intptr_t)p->info; /* void * */
+		uarg[a++] = (intptr_t)p->offset; /* int32_t * */
+		*n_args = 4;
+		break;
+	}
+	/* orbis_localtime_to_utc */
+	case 639: {
+		struct orbis_localtime_to_utc_args *p = params;
+		iarg[a++] = p->seconds; /* int64_t */
+		iarg[a++] = p->hint; /* int */
+		uarg[a++] = (intptr_t)p->converted; /* int64_t * */
+		uarg[a++] = (intptr_t)p->info; /* void * */
+		uarg[a++] = (intptr_t)p->offset; /* int32_t * */
+		*n_args = 5;
 		break;
 	}
 	/* dynlib_get_obj_member */
@@ -4896,6 +4942,35 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_get_resident_fmem_count */
+	case 615:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland uint64_t *";
+			break;
+		case 2:
+			p = "userland uint64_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_thr_get_name */
+	case 616:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "userland char *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_ipmimgr_call */
 	case 622:
 		switch (ndx) {
@@ -4949,6 +5024,60 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 1:
 			p = "userland void *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_set_timezone_info */
+	case 636:
+		switch (ndx) {
+		case 0:
+			p = "userland const void *";
+			break;
+		case 1:
+			p = "uint32_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_utc_to_localtime */
+	case 638:
+		switch (ndx) {
+		case 0:
+			p = "int64_t";
+			break;
+		case 1:
+			p = "userland int64_t *";
+			break;
+		case 2:
+			p = "userland void *";
+			break;
+		case 3:
+			p = "userland int32_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_localtime_to_utc */
+	case 639:
+		switch (ndx) {
+		case 0:
+			p = "int64_t";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "userland int64_t *";
+			break;
+		case 3:
+			p = "userland void *";
+			break;
+		case 4:
+			p = "userland int32_t *";
 			break;
 		default:
 			break;
@@ -6106,6 +6235,16 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_get_resident_fmem_count */
+	case 615:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_thr_get_name */
+	case 616:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* orbis_ipmimgr_call */
 	case 622:
 		if (ndx == 0 || ndx == 1)
@@ -6123,6 +6262,21 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_thr_get_ucontext */
 	case 634:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_set_timezone_info */
+	case 636:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_utc_to_localtime */
+	case 638:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_localtime_to_utc */
+	case 639:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
