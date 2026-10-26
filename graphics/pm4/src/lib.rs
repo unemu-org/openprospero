@@ -22,6 +22,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod clear_state_ci;
+pub mod clear_state_ps4;
 pub mod header;
 pub mod opcode;
 pub mod packet;

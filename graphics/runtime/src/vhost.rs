@@ -253,6 +253,34 @@ impl<C: Clock> Session<C> {
         if h.ty == 0x30 {
             self.diagnostics.execution(execute_us);
         }
+        // Bounded startup proof at normal verbosity. These events were produced
+        // in packet order after their fenced work; frame delivery is still done
+        // by the ordinary pending/receive path below, never a draw-specific ACK.
+        if h.ty == 0x30 && self.diagnostics.submits <= 8 {
+            let labels: Vec<_> = events
+                .events
+                .iter()
+                .filter_map(|event| {
+                    if let Event::Label {
+                        va,
+                        value,
+                        width,
+                        int_sel,
+                        ..
+                    } = event
+                    {
+                        Some((*va, *value, *width, *int_sel))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let complete = events
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::SubmitComplete { .. }));
+            println!("opgpu: submit events ctx={ctx} submit={submit_id} us={execute_us} labels(va,value,width,int_sel)={labels:x?} submit_complete={complete} result={}", if result.is_ok() { "ok" } else { "error" });
+        }
         if self.verbose && h.ty == 0x30 {
             println!(
                 "opgpu: phase=execute ctx={ctx} submit={submit_id} us={} result={}",
@@ -331,6 +359,12 @@ impl<C: Clock> Session<C> {
         }
         if self.diagnostics.summary_due() {
             println!("opgpu: summary {:?}", self.diagnostics);
+            if let Some(draws) = &self.runtime.draws {
+                println!(
+                    "opgpu: draws executed={} refusals={:?} shader_refusals={:?}",
+                    draws.executed, draws.refusals, draws.shader_refusals
+                );
+            }
         }
         assert!(
             frames.len() <= MAX_EVENTS,
@@ -455,7 +489,11 @@ impl<C: Clock + Send> Backend for Session<C> {
         if let Some(capture) = &mut self.capture {
             capture.reset_contexts();
         }
+        let draws_enabled = self.runtime.draws.is_some();
         self.runtime = Runtime::default();
+        if draws_enabled {
+            self.runtime.draws = Some(Default::default());
+        }
         self.runtime.limits.max_dwords = MAX_EVENTS as u64 - 1;
         self.event_seq = 0;
         self.admission.get_mut().unwrap().clear();
@@ -470,6 +508,29 @@ impl<C: Clock + Send> Backend for Session<C> {
             println!("opgpu: scanout dropped={}", presenter.dropped);
         }
         println!("opgpu: stopped summary {:?}", self.diagnostics);
+        if let Some(draws) = &self.runtime.draws {
+            println!(
+                "opgpu: draws executed={} refusals={:?} shader_refusals={:?}",
+                draws.executed, draws.refusals, draws.shader_refusals
+            );
+            println!("opgpu: draw packets {:?}", draws.draws_by_packet);
+            println!(
+                "opgpu: packet counts {:?}",
+                draws
+                    .packets
+                    .iter()
+                    .map(|((ctx, op), n)| (
+                        *ctx,
+                        opgpu_pm4::opcode::name(*op).unwrap_or("unknown"),
+                        *n
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            for (class, count) in draws.inventory_counts() {
+                println!("opgpu: draw class count={count} {class}");
+            }
+            println!("opgpu: draw inventory uncatalogued={}", draws.uncatalogued);
+        }
         // GPAs and heads remain valid on an ordinary stop/resume. Keep pending
         // events even when the command has already reached used. Only reset
         // (a fresh ring/connection epoch) can discard them.
@@ -484,6 +545,18 @@ impl<C: Clock + Send> Backend for Session<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn graphics_mode_survives_transport_reset() {
+        use opgpu_vhost::Backend;
+        let mut session = Session::new(crate::clock::HostClock::default());
+        session.runtime.draws = Some(Default::default());
+        session.reset();
+        assert!(session.runtime.draws.is_some());
+        session.runtime.draws = None;
+        session.reset();
+        assert!(session.runtime.draws.is_none());
+    }
+
     #[test]
     fn completed_flip_writes_ppm_once_and_missing_scanout_never_faults_guest() {
         use crate::scanout::{Presenter, BGRA8_SRGB};

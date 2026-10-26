@@ -113,6 +113,7 @@ pub fn compile_full(
         vgprs: host.vgpr_allocation().map_err(abi(None))?.min(256),
         mode: host.initial_mode().map_err(abi(None))?,
         nan: opts.nan,
+        initially_active: host.initially_active(),
     };
     let vskip = launch.mode >> 28 & 1 == 1
         || std::iter::once(p)

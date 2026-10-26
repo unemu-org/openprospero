@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-//! Fallible, ordered no-draw execution using the shared PM4 decoder and shadow.
+//! Fallible, ordered PM4 execution using the shared PM4 decoder and shadow.
 use crate::{
     clock::{self, Clock},
     memory::{Backing, Mappings},
@@ -51,6 +51,7 @@ pub struct Summary {
     pub state: u64,
     pub barriers: u64,
     pub labels: u64,
+    pub executed_draws: u64,
     pub skipped_draws: u64,
     pub skipped_dispatches: u64,
     pub nops: u64,
@@ -101,7 +102,7 @@ pub trait Sink {
     fn log(&mut self, record: Log);
 }
 
-/// State retained for future drawing backends even while drawing is omitted.
+/// Register and packet state shared by draw and synchronization execution.
 #[derive(Debug, Default)]
 pub struct State {
     pub regs: ShadowRegs,
@@ -121,11 +122,22 @@ pub struct Runtime {
     last_ns: Option<u128>,
     pub limits: Limits,
     pub last_summary: Summary,
+    /// None is the synchronization-only mode; Some enables faithful draw admission.
+    pub draws: Option<crate::draw::DrawEngine>,
 }
 impl Runtime {
     pub fn create(&mut self, ctx: u32) -> Result<(), Fault> {
         self.mappings.create(ctx)?;
-        self.states.insert(ctx, State::default());
+        self.states.insert(
+            ctx,
+            State {
+                // READ (amdgpu CI) / ASSUMED (PS4), plus the MEASURED PS4
+                // PA_CL_NANINF_CNTL override: owner decision 2026-10-26.
+                // Apply only when PM4 executes CLEAR_STATE, not at context creation.
+                regs: ShadowRegs::with_ps4_clear_state(),
+                ..State::default()
+            },
+        );
         Ok(())
     }
     pub fn destroy(&mut self, ctx: u32) -> Result<(), Fault> {
@@ -133,6 +145,15 @@ impl Runtime {
         self.states.remove(&ctx);
         self.display.destroy(ctx);
         Ok(())
+    }
+    /// Install a caller-supplied CP image; never synthesize firmware defaults.
+    pub fn install_clear_state(&mut self, ctx: u32, image: &[(u32, u32)]) -> Result<(), Fault> {
+        self.states
+            .get_mut(&ctx)
+            .ok_or(Fault::NoContext(ctx))?
+            .regs
+            .set_clear_state(image)
+            .map_err(|e| Fault::BadMessage(e.to_string()))
     }
     pub fn state(&self, ctx: u32) -> Option<&State> {
         self.states.get(&ctx)
@@ -175,6 +196,7 @@ impl Runtime {
                 limits: self.limits,
                 budget: 0,
                 last_ns: &mut self.last_ns,
+                draws: &mut self.draws,
             };
             for (index, &ib) in submit.ibs.iter().enumerate() {
                 run.ib(index, ib)?;
@@ -229,6 +251,7 @@ struct Run<'a, B, C, S> {
     limits: Limits,
     budget: u64,
     last_ns: &'a mut Option<u128>,
+    draws: &'a mut Option<crate::draw::DrawEngine>,
 }
 impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
     fn load(&mut self, ib: Ib, depth: u8) -> Result<Frame, Fault> {
@@ -376,6 +399,9 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         };
         let code = header.opcode();
         log.opcode = Some(code);
+        if let Some(engine) = self.draws.as_mut() {
+            *engine.packets.entry((self.submit.ctx, code)).or_default() += 1;
+        }
         if header.predicate() || header.reserved_bits() != 0 || header.reset_filter_cam() {
             return Err(Fault::packet(at, "predicated/reserved packet header"));
         }
@@ -577,6 +603,32 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     return Err(Fault::packet(at, "draw/dispatch on constant engine"));
                 }
                 log.action = "skipped_no_draw";
+                if let Some(engine) = self.draws.as_mut() {
+                    if let Some(draw) = opgpu_drawstate::state::DrawPacket::from_op(header, &op) {
+                        let packets = opgpu_drawstate::state::PacketState {
+                            index_type: self.state.index_type,
+                            index_base: self.state.index_base,
+                            index_buffer_size: self.state.index_buffer_size,
+                            num_instances: self.state.instances,
+                            indirect_base: self.state.bases.get(&1).copied(),
+                        };
+                        log.action = engine.execute(
+                            self.maps,
+                            self.backing,
+                            self.submit.ctx,
+                            &self.state.regs,
+                            &packets,
+                            draw,
+                        )?;
+                        if log.action == "draw_executed" {
+                            self.sum.executed_draws += 1;
+                        } else {
+                            self.sum.skipped_draws += 1;
+                        }
+                        return Ok(());
+                    }
+                    log.action = "skipped_compute_executor";
+                }
                 if matches!(op, Op::DispatchDirect { .. } | Op::DispatchIndirect { .. }) {
                     self.sum.skipped_dispatches += 1;
                 } else {

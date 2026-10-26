@@ -11,7 +11,10 @@
 //! loaded into the CP (radeon `cik_get_csb_buffer` loads only `SECT_CONTEXT` extents).
 //! The image the PS4 kernel loads is not known yet, so by default `CLEAR_STATE` marks the
 //! whole context window unwritten; [`ShadowRegs::set_clear_state`] installs an image when
-//! one is known. SH, config and uconfig registers are left as they are.
+//! one is known. Production uses [`ShadowRegs::with_ps4_clear_state`]: READ from
+//! amdgpu CI, ASSUMED for PS4, with the MEASURED PA_CL_NANINF_CNTL override
+//! (owner decision 2026-10-26). SH, config and
+//! uconfig registers are left as they are.
 
 use crate::packet::Op;
 use crate::walk::Item;
@@ -124,6 +127,26 @@ impl ShadowRegs {
         Self {
             banks: Window::ALL.map(Bank::new),
             clear_state: Vec::new(),
+        }
+    }
+
+    /// Unwritten registers with the CI image installed for future CLEAR_STATE packets.
+    /// READ: amdgpu GFX7 CI; ASSUMED for PS4 (owner decision 2026-10-26).
+    /// This does not apply the image at creation, widen its extents, or touch SH/
+    /// config/uconfig registers. The PS4 console verification is a separate task.
+    pub fn with_ci_clear_state() -> Self {
+        Self {
+            clear_state: crate::clear_state_ci::image().collect(),
+            ..Self::new()
+        }
+    }
+
+    /// CI image plus the MEASURED PS4 PA_CL_NANINF_CNTL override. The image is
+    /// installed, not applied; all uncovered context registers remain unknown.
+    pub fn with_ps4_clear_state() -> Self {
+        Self {
+            clear_state: crate::clear_state_ps4::image().collect(),
+            ..Self::new()
         }
     }
 

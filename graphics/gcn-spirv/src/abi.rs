@@ -254,6 +254,14 @@ pub trait State {
 /// the block the recompiler has selected in [`Spv::b`]; `begin` and `entry` run outside
 /// any function.
 pub trait HostAbi {
+    /// Whether every emitted invocation starts in EXEC. This is an explicit launch
+    /// guarantee, not a default register value. It permits removing the old VGPR
+    /// value of a predicated write until the first EXEC write. Sparse-wave ABIs
+    /// keep the default false. No subgroup-size guarantee is implied.
+    fn initially_active(&self) -> bool {
+        false
+    }
+
     /// Before anything else: declare the interface the ABI needs (buffers, builtins).
     ///
     /// It runs once per translation attempt, each with a new module (a loop whose header
@@ -266,6 +274,18 @@ pub trait HostAbi {
     /// This invocation's lane in its wave (u32). The contract is 0-63, each lane of a wave
     /// once; the recompiler masks the value with 63 where it shifts by it.
     fn lane(&mut self, spv: &mut Spv) -> Result<Word, AbiError>;
+    /// Admit a runtime vector buffer descriptor before any resource access.
+    /// Returns the effective live predicate. An executor with a restricted lane
+    /// model may record a refusal and return false; it must withhold the draw's
+    /// results. Real-wave ABIs keep the instruction's original live predicate.
+    fn buffer_live(
+        &mut self,
+        _spv: &mut Spv,
+        _descriptor: [Word; 4],
+        live: Word,
+    ) -> Result<Word, AbiError> {
+        Ok(live)
+    }
     /// The wave's SGPR allocation, one number (`PGM_RSRC1.SGPRS`: `(SGPRS + 1) * 8`;
     /// `opgpu_drawstate::launch::Rsrc1::sgprs`). An indexed SGPR (`s_movrel*`) at or past it
     /// is out of range (guide 3.6.1); at most the 104 architectural SGPRs count.

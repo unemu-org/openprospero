@@ -42,6 +42,14 @@ fn end(va: u64, size: u64) -> Result<u64, Fault> {
 }
 
 impl Mappings {
+    /// Immutable MAPs for constructing an executor-owned device-address mirror.
+    pub fn entries(&self, ctx: u32) -> Result<&[Map], Fault> {
+        self.contexts
+            .get(&ctx)
+            .map(|v| v.as_slice())
+            .ok_or(Fault::NoContext(ctx))
+    }
+
     /// Owned per-context MAP snapshot for a cancellable, read-only scanout job.
     pub fn snapshot(&self, ctx: u32) -> Self {
         Self {
@@ -171,6 +179,22 @@ impl Mappings {
         }
         Ok(())
     }
+    /// Validate a complete destination without modifying guest memory.
+    pub fn check_write(
+        &self,
+        backing: &impl Backing,
+        ctx: u32,
+        va: u64,
+        len: usize,
+    ) -> Result<(), Fault> {
+        for (id, off, n) in self.spans(ctx, va, len as u64, GPU_WRITE)? {
+            backing
+                .check(id, off, n, true)
+                .map_err(|s| Fault::address(va, len as u64, s))?;
+        }
+        Ok(())
+    }
+
     pub fn write(
         &self,
         backing: &mut impl Backing,

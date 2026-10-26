@@ -298,6 +298,8 @@ pub(crate) struct Launch {
     pub mode: u32,
     /// The NaN policy.
     pub nan: crate::NanMode,
+    /// Every emitted invocation starts in EXEC, supplied explicitly by the ABI.
+    pub initially_active: bool,
 }
 
 /// The translation state of one program.
@@ -833,9 +835,15 @@ impl<'a> Ctx<'a> {
         Ok(v)
     }
 
-    /// Whether this lane is in EXEC (bool). The lane is masked to 0-63, so a value
-    /// outside the [`HostAbi::lane`] contract cannot make the shift undefined.
+    /// Whether the entry EXEC guarantee still holds (no EXEC write on this path).
+    pub fn active_from_launch(&self) -> bool {
+        self.launch.initially_active && self.flow.epoch == 0
+    }
+    /// Whether this lane is in EXEC (bool); the lane is masked to 0-63.
     pub fn live(&mut self, o: usize) -> CResult<Word> {
+        if self.active_from_launch() {
+            return Ok(self.s.boolc(true));
+        }
         self.exec_live = true;
         let b = self.lane_bit(o, StateReg::Exec(Half::Lo), StateReg::Exec(Half::Hi));
         self.exec_live = false;

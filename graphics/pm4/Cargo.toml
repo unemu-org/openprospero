@@ -2,7 +2,7 @@
 name = "opgpu-pm4"
 version = "0.1.0"
 edition = "2021"
-license = "BSD-2-Clause"
+license = "BSD-2-Clause AND MIT"
 description = "GFX7 (Liverpool) PM4 command-buffer decoder and shadow register file"
 publish = false
 

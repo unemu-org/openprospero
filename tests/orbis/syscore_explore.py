@@ -319,9 +319,10 @@ def guest_status(exit_code, transcript):
 
 class NoDrawBackend:
     """Per-run vhost connection and shared RAM; never touches the base image."""
-    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False):
+    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False, draws=False):
         self.directory, self.executable, self.memory = Path(directory), Path(executable), memory
         self.frames, self.frame_interval_ms, self.window = frames, frame_interval_ms, window
+        self.draws = draws
         self.process = None
         self.pair = None
         self.log = None
@@ -333,7 +334,7 @@ class NoDrawBackend:
         try:
             self.log = (self.directory / "opgpu-backend.log").open("wb")
             self.pair = socket.socketpair()
-            command = [str(self.executable), "vhost", "--no-draw", "--fd", str(self.pair[0].fileno()),
+            command = [str(self.executable), "vhost", "--draws" if self.draws else "--no-draw", "--fd", str(self.pair[0].fileno()),
                        "--capture", str(self.directory / "opgpu-ibs")]
             if self.frames:
                 command.extend(["--frames", str(Path(self.frames).resolve())])
@@ -381,10 +382,13 @@ class NoDrawBackend:
 
 
 def nodraw_config(a):
-    enabled = getattr(a, "opgpu_no_draw", False)
+    draws = getattr(a, "opgpu_draws", False)
+    if draws and getattr(a, "opgpu_no_draw", False):
+        raise ValueError("choose --opgpu-draws or --opgpu-no-draw")
+    enabled = draws or getattr(a, "opgpu_no_draw", False)
     if not enabled:
         if any(getattr(a, name, None) for name in ("opgpu_module", "opgpu_backend", "opgpu_frames", "opgpu_window")) or getattr(a, "opgpu_frame_interval_ms", None) is not None:
-            raise ValueError("--opgpu-module/--opgpu-backend/--opgpu-frames/--opgpu-window require --opgpu-no-draw")
+            raise ValueError("--opgpu-module/--opgpu-backend/--opgpu-frames/--opgpu-window require --opgpu-no-draw or --opgpu-draws")
         return False
     interval = getattr(a, "opgpu_frame_interval_ms", None)
     if interval is not None and interval <= 0:
@@ -393,7 +397,7 @@ def nodraw_config(a):
         raise ValueError("--opgpu-frame-interval-ms requires --opgpu-frames or --opgpu-window")
     module = getattr(a, "opgpu_module", None)
     if module is None or not Path(module).is_file():
-        raise ValueError("--opgpu-no-draw requires --opgpu-module pointing to the built opgpu.ko")
+        raise ValueError("--opgpu-no-draw/--opgpu-draws requires --opgpu-module pointing to the built opgpu.ko")
     backend = getattr(a, "opgpu_backend", None) or Path(REPO, "graphics/runtime/target/debug/opgpu")
     if not Path(backend).is_file() or not os.access(backend, os.X_OK):
         raise ValueError(f"build the opgpu backend first: {backend}")
@@ -458,7 +462,7 @@ def run(a):
         REPO, "graphics/runtime/target/debug/opgpu"), env.get("MEM", "4G"),
         frames=getattr(a, "opgpu_frames", None),
         frame_interval_ms=getattr(a, "opgpu_frame_interval_ms", None),
-        window=getattr(a, "opgpu_window", False)) if no_draw else nullcontext()
+        window=getattr(a, "opgpu_window", False), draws=getattr(a, "opgpu_draws", False)) if no_draw else nullcontext()
     with manager as backend, open(d / "console.log", "wb") as log:
         extras, kwargs = [], {}
         if backend:
@@ -535,6 +539,7 @@ def main():
     r.add_argument("--image", type=Path, help="explicit existing private disk image (raw or qcow2)")
     r.add_argument("--retail-dir", type=Path, help="ADR-015 provider directory (default: <out>/image/retail)")
     r.add_argument("--module", type=Path, help="boot a replacement orbis.ko using a private disk overlay")
+    r.add_argument("--opgpu-draws", action="store_true", help="execute supported Vulkan draws; unsupported features are named refusals")
     r.add_argument("--opgpu-no-draw", action="store_true",
                    help="opt-in real vhost runtime, shared RAM, synthetic display; default S24 stays inert")
     r.add_argument("--opgpu-module", type=Path, help="built opgpu.ko (required with --opgpu-no-draw)")

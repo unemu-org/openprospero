@@ -33,13 +33,16 @@ class MapBatch(unittest.TestCase):
         source = (REPO / 'kernel/sys/dev/virtio/opgpu/opgpu.c').read_text()
         start = source.index('static void\nopgpu_transport_call(')
         call = source[start:source.index('/*\n * One request/response', start)]
+        start = source.index('static void\nopgpu_receive(')
+        rx = source[start:source.index('/* Take every reply', start)]
         header = (REPO / 'kernel/sys/dev/virtio/opgpu/opgpu.h').read_text()
         wire = header[header.index('#define OPGPU_FRAME_MAX'):header.index('/* Optional-device')]
         transfer = header[header.index('struct opgpu_transfer {'):header.index('typedef void')]
         shim = (REPO / 'tests/orbis/host/opgpu_batch.c').read_text()
         with tempfile.TemporaryDirectory(prefix='opgpu-batch-') as tmp:
             path, exe = Path(tmp, 'test.c'), Path(tmp, 'test')
-            path.write_text(shim.replace('/* WIRE */', wire + transfer).replace('/* CALL */', call))
+            path.write_text(shim.replace('/* WIRE */', wire + transfer)
+                           .replace('/* RX */', rx).replace('/* CALL */', call))
             subprocess.run([os.environ.get('CC') or shutil.which('clang'), '-std=c11',
                             '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                             str(path), '-o', str(exe)], check=True)

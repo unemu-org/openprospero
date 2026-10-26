@@ -7,9 +7,14 @@ description = "Transport-independent mapped PM4 executor and opgpu replay fronte
 publish = false
 
 [dependencies]
+opgpu-vulkan = { path = "../vulkan" }
 opgpu-pm4 = { path = "../pm4" }
 opgpu-vhost = { path = "../transport/vhost" }
 opgpu-tiling = { path = "../tiling" }
+opgpu-drawstate = { path = "../drawstate" }
+opgpu-surface = { path = "../surface" }
+opgpu-gcn = { path = "../gcn" }
+opgpu-gcn-spirv = { path = "../gcn-spirv" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "debug"] }

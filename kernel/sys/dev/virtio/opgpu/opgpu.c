@@ -12,7 +12,8 @@
  * SUM_RAM (the back end sums a range of the shared-memory BAR or of guest RAM).
  *
  *   sysctl dev.opgpu.0.wait=0|1          0: sleep until the interrupt, 1: spin on the used ring
- *   sysctl dev.opgpu.0.timeout_ms=1000   per-request timeout (both waits)
+ *   sysctl dev.opgpu.0.timeout_ms=1000   control/benchmark/flip timeout
+ *   sysctl dev.opgpu.0.submit_timeout_ms=60000   bounded GPU execution/completion wait
  *   sysctl dev.opgpu.0.ping=10000        runs 10000 pings, returns when done
  *   sysctl dev.opgpu.0.result            "n=… err=… timeouts=… min=… median=… p99=… max=… mean=… ns"
  *   sysctl dev.opgpu.0.reset=1           re-initialise the device (virtio reset, fresh rings)
@@ -127,6 +128,7 @@ struct opgpu_softc {
 	struct opgpu_req	*reqs;		/* OPGPU_NREQ slots */
 	int			 wait_poll;
 	int			 timeout_ms;
+	int			 submit_timeout_ms;
 	int			 event_idx;
 	uint32_t		 seq;
 	uint64_t		 intrs;
@@ -414,7 +416,12 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 	sc->live_batches++;
 	sc->live_max_batch = MAX(sc->live_max_batch, count);
 	virtqueue_notify(sc->vq);
-	deadline = rdtsc() + tsc_freq / 1000 * (uint64_t)sc->timeout_ms;
+	/* SUBMIT retires only after GPU work, retile/writeback and all EOP events.
+	 * A cold host pipeline/device can exceed the short control deadline. Keep
+	 * the synchronous owner/callback alive for the execution budget; never ACK
+	 * early or synthesize labels to satisfy the control-traffic timeout. */
+	deadline = rdtsc() + tsc_freq / 1000 * (uint64_t)(x->submit_id != 0 ?
+	    sc->submit_timeout_ms : sc->timeout_ms);
 	for (;;) {
 		(void)opgpu_reap(sc, NULL);
 		virtqueue_notify(sc->vq); /* replenish receive capacity */
@@ -614,9 +621,10 @@ static int
 opgpu_sysctl_timeout(SYSCTL_HANDLER_ARGS)
 {
 	struct opgpu_softc *sc = arg1;
+	int *timeout = arg2 != 0 ? &sc->submit_timeout_ms : &sc->timeout_ms;
 	int v, error;
 
-	v = sc->timeout_ms;
+	v = *timeout;
 	error = sysctl_handle_int(oidp, &v, 0, req);
 	if (error != 0 || req->newptr == NULL)
 		return (error);
@@ -624,7 +632,7 @@ opgpu_sysctl_timeout(SYSCTL_HANDLER_ARGS)
 	if (v < 1 || v > OPGPU_TIMEOUT_MAX_MS)
 		return (EINVAL);
 	sx_xlock(&sc->run);
-	sc->timeout_ms = v;
+	*timeout = v;
 	sx_xunlock(&sc->run);
 	return (0);
 }
@@ -817,7 +825,8 @@ opgpu_attach(device_t dev)
 	int error, i;
 
 	sc->dev = dev;
-	sc->timeout_ms = 1000;
+	sc->timeout_ms = OPGPU_CONTROL_TIMEOUT_DEFAULT_MS;
+	sc->submit_timeout_ms = OPGPU_SUBMIT_TIMEOUT_DEFAULT_MS;
 	mtx_init(&sc->mtx, device_get_nameunit(dev), NULL, MTX_DEF);
 	sx_init(&sc->run, "opgpu run");
 	virtio_set_feature_desc(dev, opgpu_feature_desc);
@@ -882,7 +891,10 @@ opgpu_attach(device_t dev)
 	    "0: sleep until the interrupt, 1: spin on the used ring");
 	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "timeout_ms",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, opgpu_sysctl_timeout, "I",
-	    "per-request timeout, 1-60000 ms");
+	    "control/benchmark/flip timeout, 1-60000 ms");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "submit_timeout_ms",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 1, opgpu_sysctl_timeout, "I",
+	    "GPU SUBMIT execution/completion timeout, 1-60000 ms (host compilation included)");
 	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "dead", CTLFLAG_RD, &sc->dead, 0,
 	    "transport dead (SPEC v1): requests fail ENXIO until reset");
 	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "bench_leaked", CTLFLAG_RD,

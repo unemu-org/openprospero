@@ -6,6 +6,10 @@
 
 #define OPGPU_FRAME_MAX 4096
 #define OPGPU_MAP_BATCH 16
+/* Host-runtime deadlines, not emulated hardware timing. Cold shader/device
+ * compilation may outlast control traffic; both waits remain bounded. */
+#define OPGPU_CONTROL_TIMEOUT_DEFAULT_MS 1000
+#define OPGPU_SUBMIT_TIMEOUT_DEFAULT_MS 60000
 struct opgpu_header {
 	uint32_t magic;
 	uint16_t version, type;

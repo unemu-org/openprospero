@@ -109,21 +109,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "--frame-interval-ms must be positive and requires --frames or --window".into(),
             );
         }
-        if args.get(1).map(String::as_str) != Some("--no-draw")
-            || !matches!(args.get(2).map(String::as_str), Some("--socket" | "--fd"))
+        if !matches!(
+            args.get(1).map(String::as_str),
+            Some("--no-draw" | "--draws")
+        ) || !matches!(args.get(2).map(String::as_str), Some("--socket" | "--fd"))
             || !(args.len() == 4 || (args.len() == 5 && args[4] == "--poll"))
         {
             return Err(
-                "usage: opgpu vhost --no-draw (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--frames DIR] [--frame-interval-ms N] [--window]"
+                "usage: opgpu vhost (--no-draw | --draws) (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--frames DIR] [--frame-interval-ms N] [--window]"
                     .into(),
             );
         }
         println!(
-            "opgpu protocol=1 mode=no-draw transport=vhost; {POLICY}; event bound={}",
+            "opgpu protocol=1 mode={} transport=vhost; {POLICY}; event bound={} nan=gcn",
+            args[1].trim_start_matches("--"),
             opgpu_runtime::vhost::MAX_EVENTS
         );
         println!("{}", opgpu_runtime::display::POLICY);
         let mut backend = opgpu_runtime::vhost::Session::new(HostClock::default());
+        if args[1] == "--draws" {
+            backend.runtime.draws = Some(Default::default());
+        }
         backend.capture = capture;
         backend.verbose = verbose;
         let interval = std::time::Duration::from_millis(interval.unwrap_or(if frames.is_some() {
@@ -164,8 +170,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    if !(args.len() == 2 || args.len() == 3) || args[0] != "replay" || args[1] != "--no-draw" {
-        return Err("usage: opgpu replay --no-draw [synthetic-r86 | fixture.opgpdump]".into());
+    if !(args.len() == 2 || args.len() == 3)
+        || args[0] != "replay"
+        || !matches!(args[1].as_str(), "--no-draw" | "--draws")
+    {
+        return Err(
+            "usage: opgpu replay (--no-draw | --draws) [synthetic-r86 | fixture.opgpdump]".into(),
+        );
     }
     let mut clock = HostClock::default();
     let name = args.get(2).map(String::as_str).unwrap_or("synthetic-r86");
@@ -174,9 +185,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Dump::decode(&std::fs::read(name)?)?
     };
-    println!("opgpu protocol=1 mode=no-draw transport=offline-replay fixture={name}");
+    println!(
+        "opgpu protocol=1 mode={} transport=offline-replay fixture={name}",
+        args[1].trim_start_matches("--")
+    );
     println!("{POLICY}; original_queue=3 protocol_queue=0; EOP route=-14/0x41 (future adapter)");
     let mut runtime = Runtime::default();
+    if args[1] == "--draws" {
+        runtime.draws = Some(Default::default());
+    }
     let result = dump.replay(
         &mut runtime,
         &mut PageImages::default(),

@@ -116,6 +116,17 @@ int main(void){
  h->seq=12;argument=UINT64_MAX;memcpy(b+28,&argument,8);
  opgpu_receive(&sc,b,36);assert(sc.completed&&flips==1);
  opgpu_receive(&sc,b,36);assert(flips==1);h->seq=13;opgpu_receive(&sc,b,36);assert(flips==1);
+ /* All six EOP frames reach the production GC callback, but only the last
+  * selector 2 posts the owning process's 0x41 kevent, before completion. */
+ x.submit_id=91;x.wait_flip=false;x.receive=gc_event;x.arg=&target;
+ sc.completed=false;sc.event_seen=false;int before=posts;
+ for(unsigned i=0;i<6;i++) {
+  frame(b,0x50,100+i,17,0);uint32_t selector=i==5?2:0;
+  memcpy(b+40,&selector,4);opgpu_receive(&sc,b,44);
+  assert(!sc.completed&&posts==before+(i==5));
+ }
+ frame(b,0x51,106,17,91);opgpu_receive(&sc,b,28);
+ assert(sc.completed&&posts==before+1&&posted==&owner);
  puts("opgpu RX duplicate late epoch context callback PASS");return 0;
 }
 '''

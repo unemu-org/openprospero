@@ -279,6 +279,19 @@ Strategy: S10 (`op-5ry.14`).
   59.94 Hz flip timing is unchanged. An unsupported format or layout, or memory without a mapping, is a
   named presenter error, never invented pixels. With draws still skipped, GnmCompositor's 1920x1080
   buffers show only its uniform clear (MEASURED, S24).
+- **Amendment 2026-10-26 (op-xe1.6, op-bmr.13, `docs/research/t5-draws.md`): the first draws execute.**
+  `opgpu --draws` runs admitted draws through Vulkan (`graphics/vulkan`, the only unsafe Vulkan code):
+  GCN VS/PS compiled by `gcn-spirv` with the graphics ABI, every guest access through a per-draw
+  mirror of the context's readable MAPs (16 KiB pages, fragmented entries copied exactly, 128 MiB
+  budget, permissions never widened), rendering into a Vulkan image and retiled write-back through the
+  writable MAPs before the submit's EOP labels. Unsupported state is a named refusal that never skips
+  labels; a real GPU or memory fault aborts the packet walk and withholds later labels; a stuck fence
+  quarantines resources and ends the runtime with `_exit(70)`. The CLEAR_STATE image is the Linux
+  amdgpu GFX7 table (MIT; ASSUMED for PS4) with the mesa-ps4 measured `PA_CL_NANINF_CNTL = 0x8b47008d`;
+  console verification is op-xe1.7. The guest transport gives SUBMIT a 60 s completion budget (control
+  requests keep 1 s). Rasterisation precision and UNORM rounding follow the host Vulkan driver
+  (accepted deviation, chapter 15). S24: the compositor's clear executes on the GPU and the scanout is
+  GPU-written; UI rectangles still need fetch calls, strips, interpolation and blend, and images (8e).
 
 ## Elements
 

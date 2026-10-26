@@ -23,11 +23,15 @@
 pub mod capture;
 pub mod clock;
 pub mod display;
+pub mod draw;
 pub mod dump;
 pub mod executor;
 pub mod fixture;
 pub mod memory;
+mod mirror;
 pub mod scanout;
+pub mod shader;
+pub mod spill;
 pub mod vhost;
 
 pub use executor::{Event, Ib, Limits, Log, Runtime, Sink, Submit, Summary};

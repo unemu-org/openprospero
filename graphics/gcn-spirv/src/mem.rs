@@ -1048,6 +1048,10 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     };
     let v = VSharp::read(c, srsrc)?;
     let live = c.live(o)?;
+    let live = c
+        .abi
+        .buffer_live(&mut c.s, v.words, live)
+        .map_err(abi(Some(o)))?;
     // Every buffer access may stop some lanes (rule R-M7).
     c.flow.lane_fault = true;
     let soff = c.src(o, i, soffset)?;
@@ -1188,8 +1192,12 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                 .checked_add(k as u8)
                 .ok_or_else(|| unsupported(o, i, "VGPR outside the wave's allocation"))?,
         );
-        let old = c.get(r)?;
-        let nv = c.s.select(u32, live, x, old)?;
+        let nv = if c.active_from_launch() {
+            x
+        } else {
+            let old = c.get(r)?;
+            c.s.select(u32, live, x, old)?
+        };
         c.set(r, nv)?;
     }
     Ok(())

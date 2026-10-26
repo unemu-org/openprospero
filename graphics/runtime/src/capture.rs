@@ -11,6 +11,7 @@ pub struct Capture {
     pids: BTreeMap<u32, u32>,
     reserved: usize,
     records: usize,
+    frame_saved: bool,
 }
 impl Capture {
     pub fn new(directory: PathBuf) -> std::io::Result<Self> {
@@ -25,6 +26,7 @@ impl Capture {
             pids: BTreeMap::new(),
             reserved: 0,
             records: 0,
+            frame_saved: false,
         })
     }
     pub fn reset_contexts(&mut self) {
@@ -63,6 +65,31 @@ impl Capture {
         else {
             return Ok(());
         };
+        if !self.frame_saved {
+            let submit = crate::Submit {
+                ctx,
+                queue,
+                submit_id,
+                flip_token,
+                flags: 0,
+                ibs: packets
+                    .iter()
+                    .map(|ib| crate::Ib {
+                        va: ib.va,
+                        dwords: ib.dwords,
+                        kind: ib.kind,
+                    })
+                    .collect(),
+            };
+            if let Some(dump) = draw_frame(runtime, backing, &submit) {
+                let mut file = File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(self.directory.join("draw-frame.opgpdump"))?;
+                file.write_all(&dump.encode())?;
+                self.frame_saved = true;
+            }
+        }
         for (index, ib) in packets.iter().enumerate() {
             if self.records == 4096 {
                 break;
@@ -96,6 +123,127 @@ impl Capture {
         }
         Ok(())
     }
+}
+
+/// A bounded private replay of the first direct draw submit. This deliberately captures
+/// dependencies, not just IB bytes: code, embedded constants, labels and colour surfaces.
+/// It is not a general resource tracker (indirect IBs, image/LDS and fetch calls need one).
+fn draw_frame(
+    runtime: &Runtime,
+    backing: &impl Backing,
+    submit: &crate::Submit,
+) -> Option<crate::dump::Dump> {
+    use crate::{
+        dump::{self, Dump, Record},
+        Map,
+    };
+    use opgpu_drawstate::state::{self, DrawPacket, PacketState};
+    use opgpu_pm4::{packet::Op, Item, Walker};
+    use std::collections::BTreeSet;
+    let mut pages = BTreeSet::new();
+    let mut add = |va: u64, size: u64| -> Option<()> {
+        if size == 0 || size > 48 * 1024 * 1024 {
+            return None;
+        }
+        let end = va.checked_add(size)?;
+        if end > 1 << 40 {
+            return None;
+        }
+        for page in (va & !16383..end).step_by(16384) {
+            pages.insert(page);
+        }
+        (pages.len() < 3072).then_some(())
+    };
+    // Use the same installed CP image and pre-submit shadow as execution.
+    let mut regs = runtime.state(submit.ctx)?.regs.clone();
+    let mut packets = PacketState::default();
+    let mut found = false;
+    for ib in &submit.ibs {
+        add(ib.va, u64::from(ib.dwords) * 4)?;
+        if ib.dwords > 16384 {
+            return None;
+        }
+        let mut bytes = vec![0; ib.dwords as usize * 4];
+        runtime
+            .mappings
+            .read(backing, submit.ctx, ib.va, &mut bytes)
+            .ok()?;
+        for item in Walker::new(&bytes, ib.va) {
+            regs.apply(&item).ok()?;
+            if let Item::Type3 { op, .. } = item {
+                match op {
+                    Op::NumInstances { count } => packets.num_instances = Some(count),
+                    Op::IndexType { value } => packets.index_type = Some(value),
+                    Op::EndOfPipe(e) => add(e.addr, 8)?,
+                    Op::WriteData(w) => add(w.addr(), w.data.len() as u64 * 4)?,
+                    Op::Jump(_) => return None,
+                    _ => (),
+                }
+            }
+            let draw = match item {
+                Item::Type3 { header, ref op, .. } => DrawPacket::from_op(header, op),
+                _ => None,
+            };
+            if let Some(draw) = draw {
+                let d = state::derive(&regs, &packets, draw);
+                found = true;
+                for s in &d.shaders {
+                    add(s.addr, 256)?;
+                    // User pointer / inline V# base candidates: capture only readable
+                    // pages. Absent candidates are not substituted into replay memory.
+                    for pair in s.user_data.windows(2) {
+                        let va = u64::from(pair[0]) | (u64::from(pair[1] & 0xffff) << 32);
+                        if va != 0 && va < 1 << 40 {
+                            add(va, 4)?;
+                        }
+                    }
+                }
+                for t in &d.targets {
+                    let r = opgpu_surface::resolve::color_target(
+                        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+                        t,
+                    )
+                    .ok()?;
+                    add(r.base, r.bytes)?;
+                }
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut records = vec![Record::Message(dump::create_message(submit.ctx, 0, 1))];
+    for (id, va) in pages.into_iter().enumerate() {
+        let mut bytes = vec![0; 16384];
+        if runtime
+            .mappings
+            .read(backing, submit.ctx, va, &mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        let original = runtime
+            .mappings
+            .entries(submit.ctx)
+            .ok()?
+            .iter()
+            .find(|m| m.va <= va && va + 16384 <= m.va + m.size)?;
+        let map = Map {
+            va,
+            size: 16384,
+            attr: original.attr,
+            backing: id as u32,
+            backing_offset: 0,
+        };
+        records.push(Record::Message(dump::map_message(submit.ctx, &map, 1)));
+        records.push(Record::Page {
+            id: id as u32,
+            offset: 0,
+            bytes,
+        });
+    }
+    records.push(Record::Message(dump::submit_message(submit, 2)));
+    Some(Dump { records })
 }
 
 #[cfg(test)]
