@@ -49,6 +49,7 @@ int orbis_dce_live_open(struct orbis_graphics_file *f,struct thread *t,unsigned 
 void orbis_dce_live_close(struct orbis_graphics_port *p) {(void)p;}
 void orbis_dce_destroy(struct orbis_graphics_file *f) {(void)f;}
 void orbis_dce_status(struct orbis_graphics_port *p,uint8_t *s) {(void)p;(void)s;}
+void orbis_dce_vblank_status(struct orbis_graphics_port *p,uint8_t *s) {(void)p;(void)s;}
 int orbis_dce_register(struct orbis_graphics_port *p,struct thread *t,const struct orbis_dce_buffer *b) {(void)p;(void)t;(void)b;return 0;}
 int orbis_dce_flip(struct orbis_graphics_port *p,struct thread *t,const struct orbis_dce_flip *f) {(void)p;(void)t;(void)f;return ENXIO;}
 

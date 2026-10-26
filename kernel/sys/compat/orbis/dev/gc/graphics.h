@@ -107,6 +107,7 @@ int orbis_dce_flip(struct orbis_graphics_port *, struct thread *, const struct o
 int orbis_dce_take(struct thread *, uint64_t);
 int orbis_dce_finish(struct thread *, uint64_t, uint64_t, bool);
 void orbis_dce_status(struct orbis_graphics_port *, uint8_t *);
+void orbis_dce_vblank_status(struct orbis_graphics_port *, uint8_t *);
 void orbis_gc_detach(struct sce_proc *);
 bool orbis_gc_pinned(void);
 int orbis_gbase_ioctl(u_long, void *);

@@ -38,6 +38,7 @@ struct orbis_dce_live {
 	struct callout timer;
 	sbintime_t next;
 	uint64_t count, completed_us, completed_tsc, argument, submitted_tsc;
+	uint64_t vblank_count, vblank_us, vblank_tsc;
 	uint32_t ctx, number, current;
 	uint64_t epoch;
 	bool active;
@@ -55,6 +56,8 @@ dce_vblank(void *arg)
 	mtx_lock(&display_mtx);
 	if (live->active) {
 		microuptime(&tv); us = (uint64_t)tv.tv_sec * 1000000 + tv.tv_usec;
+		if (live->vblank_count != UINT64_MAX) live->vblank_count++;
+		live->vblank_us = us; live->vblank_tsc = cpu_ticks();
 		/* Provisional S03 payload: time above bit 15, one occurrence below.
 		 * This is a distinct event, never a side effect of FLIP_DONE. */
 		(void)sce_event_post_table(live->image, -13,
@@ -299,6 +302,21 @@ orbis_dce_finish(struct thread *td, uint64_t token, uint64_t submit, bool succes
 		TAILQ_REMOVE(&live->pending, p, link); free(p, M_DCE_EXEC); break;
 	}
 	return (error);
+}
+
+void
+orbis_dce_vblank_status(struct orbis_graphics_port *port, uint8_t *status)
+{
+	struct orbis_dce_live *live = port->live;
+	if (live == NULL) return;
+	mtx_lock(&display_mtx);
+	/* READ VideoOut +18e6..18ff / +9437..9463: three u64 words and
+	 * flags byte +24. ASSUMED reserved/flags zero, count only actual timer
+	 * callbacks; querying neither advances time nor posts an event. */
+	memcpy(status, &live->vblank_count, 8);
+	memcpy(status + 8, &live->vblank_us, 8);
+	memcpy(status + 16, &live->vblank_tsc, 8);
+	mtx_unlock(&display_mtx);
 }
 
 void

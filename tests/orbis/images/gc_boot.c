@@ -15,6 +15,55 @@ static i64 io(i64 fd,u64 cmd,void *p) { return S(54,fd,cmd,p); }
 static int zero(const void *p,u64 size) {
     const unsigned char *b=p;for(u64 i=0;i<size;i++) if(b[i]) return 0;return 1;
 }
+static void dce_status_checks(i64 fd)
+{
+    unsigned resolution[13],first[11];
+    unsigned char status[80];
+    for(unsigned bus=0;bus<2;bus++) {
+        for(unsigned i=0;i<13;i++) resolution[i]=0xa5a5a5a5;
+        struct orbis_dce_request r={.op=0x13,.pad=0xa5a5a5a5,
+            .a=(u64)&resolution[1],.b=44,.c=bus,.d=~0UL},saved=r;
+        check(success(io(fd,ORBIS_DCE_REQUEST,&r)) && same(&r,&saved,sizeof(r)) &&
+            resolution[0]==0xa5a5a5a5 && resolution[12]==0xa5a5a5a5 &&
+            resolution[1]==1920 && resolution[2]==1080 && resolution[3]==1920 &&
+            resolution[4]==1080 && resolution[5]==0x426fc28f && zero(&resolution[6],24),
+            "gc_boot DCE Sys resolution before open exact 44 byte 1080P5994 reply both buses");
+        if(bus==0) for(unsigned i=0;i<11;i++) first[i]=resolution[i+1];
+        else check(same(first,&resolution[1],44),"gc_boot DCE Sys resolution bus values agree");
+        int ok=1;
+        r.b=43;ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r.b=45;
+        ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r=saved;
+        r.c=2;ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r.c=~0UL;
+        ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r=saved;
+        r.handle=2;ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r=saved;
+        r.a=0;ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),14);r.a=1;
+        ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),14);
+        check(ok,"gc_boot DCE Sys resolution invalid bus sizes unopened handle and pointers");
+        for(unsigned kind=0;kind<2;kind++) {
+            unsigned size=kind?40:72;
+            for(unsigned i=0;i<80;i++) status[i]=0xa5;
+            r=(struct orbis_dce_request){.op=kind?0x12:0xa,.pad=0xa5a5a5a5,
+                .a=kind?bus:(u64)&status[4],.b=kind?(u64)&status[4]:size,
+                .c=kind?size:bus,.d=~0UL};saved=r;
+            ok=success(io(fd,ORBIS_DCE_REQUEST,&r)) && same(&r,&saved,sizeof(r));
+            for(unsigned i=0;i<80;i++) ok &= status[i]==
+                (i<4 || i>=size+4?0xa5:!kind && i>=44 && i<48?0xff:0);
+            check(ok,"gc_boot DCE Sys flip vblank before open exact inert output and preserved envelope");
+            if(kind) r.c--;else r.b--;
+            ok=error(io(fd,ORBIS_DCE_REQUEST,&r),22);
+            if(kind) r.c+=2;else r.b+=2;
+            ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r=saved;
+            if(kind) r.a=2;else r.c=2;
+            ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r=saved;
+            r.handle=~0UL;ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),22);r=saved;
+            if(kind) r.b=0;else r.a=0;
+            ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),14);
+            if(kind) r.b=1;else r.a=1;
+            ok &= error(io(fd,ORBIS_DCE_REQUEST,&r),14);
+            check(ok,"gc_boot DCE Sys status layout-specific size bus handle and copyout validation");
+        }
+    }
+}
 static void dce_mode_checks(i64 fd)
 {
     unsigned mode[23],first[21];
@@ -165,10 +214,21 @@ int main(long *ap) {
     event.op=2;check(error(io(files[2],ORBIS_DCE_EVENT_PAGE,&event),25),"gc_boot event data unsupported");
     u64 handle=0,off=~0UL,len=0;
     dce_mode_checks(files[2]);
+    dce_status_checks(files[2]);
     struct orbis_dce_request r={.op=0,.a=1,.c=1};
     check(error(io(files[2],ORBIS_DCE_REQUEST,&r),14),"gc_boot nested port copy fault rolls back");
     r.c=(u64)&handle;
     check(success(io(files[2],ORBIS_DCE_REQUEST,&r)) && handle==2,"gc_boot port one handle");
+    unsigned char vblank[48];for(unsigned i=0;i<48;i++) vblank[i]=0xa5;
+    r=(struct orbis_dce_request){.op=0xb,.handle=handle,.a=(u64)&vblank[4],.b=40};
+    check(success(io(files[2],ORBIS_DCE_REQUEST,&r)) && zero(&vblank[4],40) &&
+        vblank[0]==0xa5 && vblank[3]==0xa5 && vblank[44]==0xa5 && vblank[47]==0xa5,
+        "gc_boot DCE port vblank exact inert 40 bytes without runtime");
+    r.b=39;int valid=error(io(files[2],ORBIS_DCE_REQUEST,&r),22);r.b=41;
+    valid &= error(io(files[2],ORBIS_DCE_REQUEST,&r),22);r.b=40;r.a=1;
+    valid &= error(io(files[2],ORBIS_DCE_REQUEST,&r),14);r.handle=0;
+    valid &= error(io(files[2],ORBIS_DCE_REQUEST,&r),22);
+    check(valid,"gc_boot DCE port vblank size pointer and handle validation");
     r=(struct orbis_dce_request){.op=9,.handle=handle,.a=(u64)&off,.b=(u64)&len};
     check(success(io(files[2],ORBIS_DCE_REQUEST,&r)) && off==0x4000 && len==0x4000,"gc_boot label page query");
     r=(struct orbis_dce_request){.op=0x1f,.handle=handle,.a=12,.b=pages[2]+0xa0};
@@ -240,6 +300,15 @@ int main(long *ap) {
     r=(struct orbis_dce_request){.op=0xa,.handle=handle,.a=(u64)reply,.b=72};
     check(success(io(files[2],ORBIS_DCE_REQUEST,&r)) && *(uint32_t *)(reply+44)==1 &&
           zero((void *)pages[2],0x4000) && zero((void *)eventva,0x4000),"gc_boot flip remains pending labels events unchanged");
+    r.handle=0;r.c=1;
+    check(success(io(files[2],ORBIS_DCE_REQUEST,&r)) && *(uint32_t *)(reply+44)==1,
+        "gc_boot DCE Sys flip shares real pending count with bus matching port");
+    r.c=0;
+    check(success(io(files[2],ORBIS_DCE_REQUEST,&r)) && *(uint32_t *)(reply+44)==0,
+        "gc_boot DCE Sys flip other bus has no pending flips");
+    r=(struct orbis_dce_request){.op=0x12,.a=1,.b=(u64)reply,.c=40};
+    check(success(io(files[2],ORBIS_DCE_REQUEST,&r)) && zero(reply,40),
+        "gc_boot DCE Sys vblank query does not complete pending flip");
     struct fb_time immediate={0};
     check(C(363,equeue,0,0,changes,4,&immediate)==0 && !failed,"gc_boot accepted submits and flips post no completion events");
     close_fd(equeue);

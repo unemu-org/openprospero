@@ -41,6 +41,13 @@ static const uint32_t dce_current_mode[0x54 / 4] = {
 };
 _Static_assert(sizeof(dce_current_mode) == 0x54, "current mode reply");
 
+/* READ VideoOut +19e5..1a0a (port), +92d4..9302 (Sys/bus):
+ * identical 0x2c-byte record. ASSUMED same virtual timing as current mode,
+ * progressive, no sink dimensions or additional capabilities. */
+static const uint32_t dce_resolution[0x2c / 4] = {
+	1920, 1080, 1920, 1080, 0x426fc28f
+};
+
 static int
 dce_out(uint64_t address, const void *value, size_t size)
 {
@@ -65,6 +72,40 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 		return (orbis_codec_scanin(td, data));
 	/* Global requests precede per-file port-handle lookup. The shared cdev
 	 * has already checked Sony personality and opening-aspace ownership. */
+	if (command == ORBIS_DCE_REQUEST && request->handle == 0 &&
+	    (request->op == 0x13 || request->op == 0xa || request->op == 0x12)) {
+		/* READ Sys resolution/flip: a=out, b=size, c=bus index.
+		 * Sys vblank +93e7..942e instead uses a=index, b=out, c=0x28.
+		 * These are bus queries, legal before opening any port. */
+		uint8_t status[72] = {0};
+		uint64_t bus = request->op == 0x12 ? request->a : request->c;
+		if (bus > 1)
+			return (EINVAL);
+		if (request->op == 0x13) {
+			if (request->b != sizeof(dce_resolution))
+				return (EINVAL);
+			return (dce_out(request->a, dce_resolution, sizeof(dce_resolution)));
+		}
+		/* ASSUMED global status observes this fd's bus-matching port,
+		 * never another process's display. Closed ports have no activity.
+		 * Reuse live snapshots so queries cannot invent completions. */
+		port = &file->port[bus];
+		error = orbis_dce_access(port, td);
+		if (error != 0)
+			return (error);
+		if (request->op == 0x12) {
+			if (request->c != 40)
+				return (EINVAL);
+			orbis_dce_vblank_status(port, status);
+			return (dce_out(request->b, status, 40));
+		}
+		if (request->b != sizeof(status))
+			return (EINVAL);
+		memset(status + 40, 0xff, 4);
+		memcpy(status + 44, &port->pending, 4);
+		orbis_dce_status(port, status);
+		return (dce_out(request->a, status, sizeof(status)));
+	}
 	if (command == ORBIS_DCE_REQUEST && request->op == 0x1e) {
 		/* READ +4cb7..4cdf: handle=0, a=out, b=0x54, c=bus index.
 		 * Public bus 0/2 maps to index 0/1; neither is a DCE handle.
@@ -109,8 +150,10 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 	/* Refuse unknown identities and suboperations before handle validation. */
 	if (command == ORBIS_DCE_REQUEST) {
 		switch (request->op) {
-		case 0: case 1: case 6: case 9: case 0xa: case 0xc: case 0x13:
+		case 0: case 1: case 6: case 9: case 0xa: case 0xb: case 0xc: case 0x13:
 			break;
+		case 0x12:
+			return (EINVAL); /* READ Sys-only; handle must be zero. */
 		case 0x1f:
 			if (request->a != 2 && request->a != 9 && request->a != 12)
 				return (ENOTTY);
@@ -174,13 +217,19 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 				return (EINVAL);
 			return (dce_out(request->a, configuration, sizeof(configuration)));
 		}
-		case 0x13: {
-			/* ASSUMED progressive 1080p, refresh float 59.94, no sink size.
-			 * READ exact 44-byte output; no hardware/sink claim. */
-			uint32_t resolution[11] = {1920, 1080, 1920, 1080, 0x426fc28f};
-			if (request->b != sizeof(resolution))
+		case 0xb: {
+			/* READ +18bc..18dd: count, process time, TSC (u64),
+			 * flags byte +24, then reserved through +39. */
+			uint8_t status[40] = {0};
+			if (request->b != sizeof(status))
 				return (EINVAL);
-			return (dce_out(request->a, resolution, sizeof(resolution)));
+			orbis_dce_vblank_status(port, status);
+			return (dce_out(request->a, status, sizeof(status)));
+		}
+		case 0x13: {
+			if (request->b != sizeof(dce_resolution))
+				return (EINVAL);
+			return (dce_out(request->a, dce_resolution, sizeof(dce_resolution)));
 		}
 		case 0x1f:
 			switch (request->a) {

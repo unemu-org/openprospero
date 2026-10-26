@@ -15,6 +15,8 @@ def program():
     source=(REPO/'kernel/sys/compat/orbis/dev/dce/dce_exec.c').read_text()
     source=re.sub(r'^#include .*\n','',source,flags=re.M)
     source=re.sub(r'^static MALLOC_DEFINE.*\n','',source,flags=re.M)
+    source+=re.sub(r'^#include .*\n','',
+        (REPO/'kernel/sys/compat/orbis/dev/dce/dce.c').read_text(),flags=re.M)
     return r'''
 #include <assert.h>
 #include <errno.h>
@@ -32,6 +34,7 @@ typedef void *vm_object_t;
 typedef int64_t sbintime_t;
 #define _KERNEL
 #include <compat/orbis/dev/gc/graphics.h>
+#include <compat/orbis/dev/uvd/codec.h>
 #define __packed __attribute__((packed))
 #define SBT_1S (1LL<<32)
 #define C_ABSOLUTE 1
@@ -75,6 +78,10 @@ struct opgpu_transfer {bool present;};
 static bool attached=true;
 static int opgpu_transfer(struct opgpu_transfer *x) {x->present=attached;return attached?0:ENXIO;}
 int orbis_gpu_context(struct thread *td) {(void)td;return 0;}
+int orbis_codec_scanin(struct thread *td,struct orbis_codec_scanin *p) {(void)td;(void)p;return ENOTTY;}
+int orbis_graphics_range(struct thread *td,uint64_t a,uint64_t n,int prot,bool mask) {
+ (void)td;(void)a;(void)n;(void)prot;(void)mask;return 0;
+}
 static void host_free(void *p) {free(p);}
 #define malloc(n,t,f) calloc(1,n)
 #define free(p,t) host_free(p)
@@ -105,6 +112,7 @@ int main(void) {
  struct orbis_graphics_file file={0};struct orbis_graphics_port *p=&file.port[1];
  attached=false;assert(!orbis_dce_live_open(&file,&ta,1)&&p->live==NULL&&posts==0);attached=true;
  assert(!orbis_dce_live_open(&file,&ta,1)&&a.refs==2&&schedules==1);
+ p->open=true;
  uint32_t attr[12]={2,0,0,0x80000000,2,2048,1920,1080,0,0,0,0};
  memcpy(p->attribute_data[0],attr,48);
  struct orbis_dce_buffer buffer={.index=0,.attribute=0,.address=0x200000000ULL};
@@ -131,7 +139,27 @@ int main(void) {
  reply=false;assert(orbis_dce_flip(p,&ta,&f)==EIO&&p->pending==0&&posts==before);reply=true;
  copy_fault=1;assert(orbis_dce_flip(p,&ta,&f)==EFAULT&&p->pending==0);copy_fault=0;
  now=p->live->next;dce_vblank(p->live);assert(posts==before+1&&filter==-13&&ident==((7ULL<<48)|(1ULL<<40)));
+ /* Both ioctl status namespaces snapshot the actual timer/completion state. */
+ struct {uint64_t guard,count,us,tsc,flags,reserved,tail;} vb;
+ memset(&vb,0xa5,sizeof(vb));
+ struct orbis_dce_request q={.op=0xb,.handle=2,.a=(uint64_t)&vb.count,.b=40};
+ int posted_before=posts;uint32_t pending_before=p->pending;
+ assert(!orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta));
+ assert(vb.guard==0xa5a5a5a5a5a5a5a5ULL&&vb.tail==vb.guard&&vb.count==1&&vb.us==20000100&&vb.tsc&&vb.flags==0&&vb.reserved==0);
+ q=(struct orbis_dce_request){.op=0x12,.a=1,.b=(uint64_t)&vb.count,.c=40};
+ assert(!orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)&&vb.count==1);
+ assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&tb)==EPERM);
+ q=(struct orbis_dce_request){.op=0xa,.a=(uint64_t)status,.b=72,.c=1};
+ assert(!orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta));memcpy(&count,status+16,8);
+ assert(count==p->live->count&&posts==posted_before&&p->pending==pending_before);
+ assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&tb)==EPERM);
+ q=(struct orbis_dce_request){.op=0x12,.a=1,.b=(uint64_t)&vb.count,.c=40};
+ copy_fault=1;assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)==EFAULT);copy_fault=0;
+ p->live->vblank_count=UINT64_MAX;now=p->live->next;dce_vblank(p->live);
+ assert(!orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)&&vb.count==UINT64_MAX);
+ before++; /* the explicit saturation timer tick above */
  int scheduled=schedules;orbis_dce_detach(&a);now+=DCE_PERIOD;dce_vblank(p->live);
+ assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)==ENXIO);
  assert(posts==before+1&&schedules==scheduled&&orbis_dce_flip(p,&ta,&f)==ENXIO);
  orbis_dce_destroy(&file);assert(p->live==NULL&&a.refs==1&&drains==1);
  assert(!orbis_dce_live_open(&file,&tb,1));f.index=UINT32_MAX;f.argument=5;

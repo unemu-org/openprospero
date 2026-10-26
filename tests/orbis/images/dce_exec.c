@@ -125,6 +125,20 @@ int main(long *ap) {
         "dce_exec blank minus one requires no registered surface");
     check(wait_event(vkq,&e,100000000)==1&&!failed&&e.ident==((7UL<<48)|(1UL<<40))&&e.udata==0x5678&&
         wait_event(vkq,&e,100000000)==1&&!failed,"dce_exec separate paced vblank preserves port and udata");
+    struct {u64 count,time,tsc,flags,reserved,guard;} vs={0,0,0,0,0,0xa5a5a5a5a5a5a5a5UL};
+    struct orbis_dce_request query={.op=0xb,.handle=handle,.a=(u64)&vs,.b=40};
+    check(success(S(54,dce,ORBIS_DCE_REQUEST,&query)) && vs.count>=2 && vs.time && vs.tsc &&
+        !vs.flags && !vs.reserved && vs.guard==0xa5a5a5a5a5a5a5a5UL,
+        "dce_exec vblank status reports actual timer callbacks with exact extent");
+    u64 count=vs.count;
+    query=(struct orbis_dce_request){.op=0x12,.a=1,.b=(u64)&vs,.c=40};
+    check(success(S(54,dce,ORBIS_DCE_REQUEST,&query)) && vs.count>=count &&
+        getstatus(&s) && s.count==4 && !s.pending,
+        "dce_exec Sys vblank snapshot shares bus port timer without completing flips");
+    struct status sys;
+    query=(struct orbis_dce_request){.op=0xa,.a=(u64)&sys,.b=72,.c=1};
+    check(success(S(54,dce,ORBIS_DCE_REQUEST,&query)) && same(&sys,&s,72),
+        "dce_exec Sys flip snapshot equals completed port state");
     check(wait_event(kq,&e,0)==0&&!failed,"dce_exec EV_CLEAR duplicate flip and other port silent");
     packets(2);labels[0]=0xaaaaaaaa;labels[1]=0;
     check(doflip(0,1,123,1)&&token&&getstatus(&s)&&s.pending==1&&s.count==4&&wait_event(kq,&e,1000000)==0,
