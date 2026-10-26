@@ -91,9 +91,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(None)
             }
         };
+        let selector = option("--capture-draw-class")?;
+        if selector
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "rectangles" | "textures"))
+        {
+            return Err("--capture-draw-class requires rectangles or textures".into());
+        }
         let capture = option("--capture")?
             .map(|directory| opgpu_runtime::capture::Capture::new(directory.into()))
             .transpose()?;
+        if selector.is_some() && capture.is_none() {
+            return Err("--capture-draw-class requires --capture DIR".into());
+        }
+        let capture = capture.map(|c| {
+            if selector.as_deref() == Some("textures") {
+                c.select_textures()
+            } else if selector.is_some() {
+                c.select_rectangles()
+            } else {
+                c
+            }
+        });
         let frames = option("--frames")?.map(std::path::PathBuf::from);
         let interval = option("--frame-interval-ms")?
             .map(|s| s.parse::<u64>())
@@ -116,7 +135,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             || !(args.len() == 4 || (args.len() == 5 && args[4] == "--poll"))
         {
             return Err(
-                "usage: opgpu vhost (--no-draw | --draws) (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--frames DIR] [--frame-interval-ms N] [--window]"
+                "usage: opgpu vhost (--no-draw | --draws) (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--capture-draw-class rectangles|textures] [--frames DIR] [--frame-interval-ms N] [--window]"
                     .into(),
             );
         }

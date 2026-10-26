@@ -13,6 +13,7 @@ pub(crate) const ROOT_BYTES: usize = 131072;
 // to 2048-byte read-coverage bitmaps; zero means a fully readable page.
 pub(crate) const COVERAGE_OFFSET: usize = 32768;
 const L2_BYTES: usize = 65536;
+pub(crate) const MIRROR_BUDGET: usize = 256 * 1024 * 1024;
 const MASK_BYTES: usize = PAGE / 8;
 
 pub(crate) struct Mirror {
@@ -33,7 +34,7 @@ impl Mirror {
                     (m.va.max(page) - page) as usize,
                     (end.min(page + PAGE as u64) - page) as usize,
                 ));
-                if pages.len() > 32768 {
+                if pages.len() > MIRROR_BUDGET / PAGE {
                     return skip("skipped_shader_mirror_budget");
                 }
                 page += PAGE as u64;
@@ -53,9 +54,8 @@ impl Mirror {
         let partial = pages.values().filter(|spans| !full(spans)).count();
         let data_start = ROOT_BYTES + roots.len() * L2_BYTES;
         let mask_start = data_start + pages.len() * PAGE;
-        let tail = (mask_start + partial * MASK_BYTES).next_multiple_of(PAGE);
-        let size = tail + PAGE; // fault flag and launch data; kept last for the caller.
-        if size > 128 * 1024 * 1024 {
+        let size = mirror_size(pages.len(), roots.len(), partial);
+        if size > MIRROR_BUDGET {
             return skip("skipped_shader_mirror_budget");
         }
         let mut bytes = vec![0; size];
@@ -94,6 +94,13 @@ impl Mirror {
         }
         Ok(Self { bytes, addresses })
     }
+}
+
+/// Count all metadata, byte-coverage masks and the fault/launch tail before
+/// allocation. The caller also accounts for its bounded expanded index stream.
+fn mirror_size(pages: usize, roots: usize, partial: usize) -> usize {
+    (ROOT_BYTES + roots * L2_BYTES + pages * PAGE + partial * MASK_BYTES).next_multiple_of(PAGE)
+        + PAGE
 }
 
 fn set_coverage(mask: &mut [u8], mut lo: usize, hi: usize) {
@@ -190,6 +197,65 @@ mod tests {
         let c = Mirror::build(&maps, &backing, 1).unwrap_or_else(|_| panic!("mirror"));
         assert_eq!(word(&c, 0x4004, false), None);
         assert_eq!(word(&c, 0x4014, false), None);
+    }
+    #[test]
+    fn measured_s24_layouts_fit_the_new_bound_including_all_partial_masks() {
+        for (pages, roots) in [(11906, 8), (11650, 8), (11394, 8), (11266, 7)] {
+            assert!(mirror_size(pages, roots, 0) > 128 * 1024 * 1024);
+            // Even one mask on every page, plus maximum admitted index data,
+            // fits. The measured maps coalesce to mostly full pages.
+            assert!(mirror_size(pages, roots, pages) + 65536 * 3 * 4 < MIRROR_BUDGET);
+        }
+        assert_eq!(mirror_size(11906, 8, 0), 195739648);
+        assert!(mirror_size(16384, 1, 0) > MIRROR_BUDGET);
+    }
+    #[test]
+    #[ignore = "requires OPGPU_RECT_FRAME; CPU MAP/mirror timing, no GPU"]
+    fn private_rectangle_mirror_profile() {
+        struct Clock;
+        impl crate::clock::Clock for Clock {
+            fn elapsed_ns(&mut self) -> u128 {
+                1000000
+            }
+        }
+        struct Sink;
+        impl crate::Sink for Sink {
+            fn event(&mut self, _: crate::Event) {}
+            fn log(&mut self, _: crate::Log) {}
+        }
+        let file = std::env::var_os("OPGPU_RECT_FRAME").expect("OPGPU_RECT_FRAME");
+        let dump = crate::dump::Dump::decode(&std::fs::read(file).unwrap()).unwrap();
+        let mut runtime = crate::Runtime::default();
+        let mut backing = crate::PageImages::default();
+        let begin = std::time::Instant::now();
+        dump.replay(&mut runtime, &mut backing, &mut Clock, &mut Sink)
+            .unwrap();
+        let setup = begin.elapsed();
+        let start = std::time::Instant::now();
+        let mirror =
+            Mirror::build(&runtime.mappings, &backing, 2).unwrap_or_else(|_| panic!("mirror"));
+        let elapsed = start.elapsed();
+        let readable: Vec<_> = runtime
+            .mappings
+            .entries(2)
+            .unwrap()
+            .iter()
+            .filter(|m| m.attr & GPU_READ != 0)
+            .collect();
+        let page_set: BTreeSet<_> = readable
+            .iter()
+            .flat_map(|m| (m.va / PAGE as u64)..((m.va + m.size - 1) / PAGE as u64 + 1))
+            .collect();
+        eprintln!(
+            "private capture: setup_us={} mirror_us={} bytes={} readable_maps={} readable_bytes={} mirrored_pages={} roots={}",
+            setup.as_micros(),
+            elapsed.as_micros(),
+            mirror.bytes.len(),
+            readable.len(),
+            readable.iter().map(|m| m.size).sum::<u64>(),
+            page_set.len(),
+            page_set.iter().map(|page| page >> 12).collect::<BTreeSet<_>>().len()
+        );
     }
     #[test]
     fn mirror_checks_budget_before_reading_backing() {

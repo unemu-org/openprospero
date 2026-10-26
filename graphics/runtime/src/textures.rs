@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Exact, bounded scalar descriptor discovery. Unknown values remain unknown;
+//! GPU MIMG still compares the actual descriptor words with this catalogue.
+use crate::{Backing, Fault, Mappings};
+use opgpu_drawstate::state::Shader;
+use opgpu_gcn::{
+    cfg::Program,
+    decode::{Body, SmrdOffset},
+    operand::Operand,
+};
+use opgpu_gcn_spirv::image::{AdmissionError, Bindings, Resource, Sampler};
+use std::collections::BTreeMap;
+
+#[derive(Debug)]
+pub enum Error {
+    Memory(Fault),
+    Admission(AdmissionError),
+    Unresolved(&'static str),
+    Resident,
+}
+impl From<Fault> for Error {
+    fn from(e: Fault) -> Self {
+        Self::Memory(e)
+    }
+}
+impl From<AdmissionError> for Error {
+    fn from(e: AdmissionError) -> Self {
+        Self::Admission(e)
+    }
+}
+type Registers = [Option<u32>; 104];
+fn value(r: &Registers, o: Operand) -> Option<u32> {
+    match o {
+        Operand::Sgpr(n) => r.get(n as usize).copied().flatten(),
+        Operand::Int(v) => Some(v as i32 as u32),
+        Operand::Literal(v) => Some(v),
+        Operand::Float(v) => Some((v.value() as f32).to_bits()),
+        _ => None,
+    }
+}
+fn set(r: &mut Registers, d: Operand, v: Option<u32>) {
+    if let Operand::Sgpr(n) = d {
+        if let Some(dst) = r.get_mut(n as usize) {
+            *dst = v;
+        }
+    }
+}
+fn span(r: &Registers, n: u8, count: usize) -> Option<Vec<u32>> {
+    r.get(n as usize..n as usize + count)?
+        .iter()
+        .copied()
+        .collect()
+}
+
+/// Forward CFG joins retain only equal known words. No branch predicate or
+/// varying coordinate is guessed. Unsupported scalar construction is a named
+/// refusal when it reaches an image descriptor, never a substituted binding.
+pub fn discover(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &Program,
+    dirty_aliases: &[(u64, u64)],
+) -> Result<BTreeMap<usize, Bindings>, Error> {
+    if p.insts.iter().any(|(_, i)| i.name().contains("movrel")) {
+        return Err(Error::Unresolved(
+            "skipped_image_descriptor_relative_register",
+        ));
+    }
+    let mut initial = [None; 104];
+    if shader.user_sgprs() > 16 {
+        return Err(Error::Unresolved("skipped_image_descriptor_launch"));
+    }
+    if p.blocks
+        .iter()
+        .any(|b| matches!(b.term, opgpu_gcn::cfg::Terminator::Call { .. }))
+    {
+        return Err(Error::Unresolved("skipped_image_descriptor_call"));
+    }
+    for (dst, word) in initial
+        .iter_mut()
+        .zip(shader.user_data.iter())
+        .take(shader.user_sgprs() as usize)
+    {
+        *dst = Some(*word);
+    }
+    let mut incoming: Vec<Option<Registers>> = vec![None; p.blocks.len()];
+    incoming[0] = Some(initial);
+    let mut bindings = BTreeMap::new();
+    let mut unconditional = vec![false; p.blocks.len()];
+    unconditional[0] = true;
+    for (block_index, block) in p.blocks.iter().enumerate() {
+        let Some(mut r) = incoming[block_index] else {
+            continue;
+        };
+        for (offset, i) in p
+            .insts
+            .iter()
+            .filter(|(o, _)| *o >= block.start && *o < block.end)
+        {
+            match i.body {
+                Body::Mimg {
+                    srsrc, ssamp, r128, ..
+                } => {
+                    let raw = span(&r, srsrc, if r128 { 4 } else { 8 })
+                        .ok_or(Error::Unresolved("skipped_image_resource_unresolved"))?;
+                    let resource = Resource::new(&raw)?;
+                    let samplers = if i.name().starts_with("image_load") {
+                        vec![]
+                    } else {
+                        let raw = span(&r, ssamp, 4)
+                            .ok_or(Error::Unresolved("skipped_image_sampler_unresolved"))?;
+                        vec![Sampler::new(raw.try_into().unwrap())?]
+                    };
+                    bindings.insert(
+                        *offset,
+                        Bindings {
+                            resources: vec![resource],
+                            samplers,
+                        },
+                    );
+                }
+                Body::Smrd {
+                    sdst,
+                    sbase,
+                    offset,
+                } => {
+                    let count = opgpu_gcn::disasm::widths::mem_data(i.name()) as usize;
+                    if !i.name().starts_with("s_load_dword")
+                        && !i.name().starts_with("s_buffer_load_dword")
+                    {
+                        invalidate(&mut r, sdst, count.max(1));
+                        continue;
+                    }
+                    let buffer = i.name().starts_with("s_buffer");
+                    let base = span(&r, sbase, if buffer { 4 } else { 2 });
+                    let off = match offset {
+                        SmrdOffset::Imm(v) => Some(u64::from(v) * 4),
+                        SmrdOffset::Literal(v) => Some(u64::from(v) * 4),
+                        SmrdOffset::Sgpr(v) => value(&r, v).map(u64::from),
+                    };
+                    if let (Some(base), Some(off)) = (base, off) {
+                        let address = u64::from(base[0])
+                            | (u64::from(if buffer { base[1] & 65535 } else { base[1] }) << 32);
+                        let start = address.checked_add(off).ok_or(Error::Unresolved(
+                            "skipped_image_descriptor_address_overflow",
+                        ))? & !3;
+                        let limit = if buffer {
+                            let stride = (base[1] >> 16) & 16383;
+                            Some(address + u64::from(base[2]) * u64::from(stride.max(1)))
+                        } else {
+                            None
+                        };
+                        for n in 0..count {
+                            let Operand::Sgpr(d) = sdst else { break };
+                            let dest = d as usize + n;
+                            if dest >= 104 {
+                                return Err(Error::Unresolved(
+                                    "skipped_image_descriptor_register_span",
+                                ));
+                            }
+                            let at = start + n as u64 * 4;
+                            if limit.is_none_or(|end| at + 4 <= end) {
+                                if dirty_aliases.iter().any(|&(lo, hi)| at < hi && at + 4 > lo) {
+                                    return Err(Error::Resident);
+                                }
+                                let mut word = [0; 4];
+                                maps.read(backing, ctx, at, &mut word).map_err(|e| {
+                                    if unconditional[block_index] {
+                                        Error::Memory(e)
+                                    } else {
+                                        Error::Unresolved(
+                                            "skipped_image_descriptor_conditional_memory",
+                                        )
+                                    }
+                                })?;
+                                r[dest] = Some(u32::from_le_bytes(word));
+                            }
+                        }
+                    } else {
+                        invalidate(&mut r, sdst, count);
+                    }
+                }
+                Body::Sop1 { sdst, ssrc0 } => {
+                    let count = opgpu_gcn::disasm::widths::alu(i.name())[0] as usize;
+                    let wide = count == 2;
+                    let a = value(&r, ssrc0);
+                    let high = if wide {
+                        match ssrc0 {
+                            Operand::Sgpr(n) => r.get(n as usize + 1).copied().flatten(),
+                            Operand::Int(v) => Some(if v < 0 { u32::MAX } else { 0 }),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let out = match i.name() {
+                        "s_mov_b32" | "s_mov_b64" => a,
+                        "s_not_b32" => a.map(|x| !x),
+                        _ => None,
+                    };
+                    invalidate(&mut r, sdst, count);
+                    set(&mut r, sdst, out);
+                    if wide {
+                        if let Operand::Sgpr(n) = sdst {
+                            set(
+                                &mut r,
+                                Operand::Sgpr(n + 1),
+                                if i.name() == "s_mov_b64" { high } else { None },
+                            );
+                        }
+                    }
+                }
+                Body::Sop2 { sdst, ssrc0, ssrc1 } => {
+                    let out = value(&r, ssrc0).zip(value(&r, ssrc1)).and_then(|(a, b)| {
+                        Some(match i.name() {
+                            "s_add_u32" | "s_add_i32" => a.wrapping_add(b),
+                            "s_sub_u32" | "s_sub_i32" => a.wrapping_sub(b),
+                            "s_mul_i32" => a.wrapping_mul(b),
+                            "s_and_b32" => a & b,
+                            "s_or_b32" => a | b,
+                            "s_xor_b32" => a ^ b,
+                            "s_lshl_b32" => a.wrapping_shl(b & 31),
+                            "s_lshr_b32" => a.wrapping_shr(b & 31),
+                            _ => return None,
+                        })
+                    });
+                    // Destination width differs from both the type spelling
+                    // and source width (e.g. s_bfe_u64, s_bcnt1_i32_b64).
+                    invalidate(
+                        &mut r,
+                        sdst,
+                        opgpu_gcn::disasm::widths::alu(i.name())[0] as usize,
+                    );
+                    set(&mut r, sdst, out);
+                }
+                Body::Sopk { sdst, simm16, .. } => {
+                    let out = if i.name() == "s_movk_i32" {
+                        Some(simm16 as i16 as i32 as u32)
+                    } else {
+                        None
+                    };
+                    invalidate(
+                        &mut r,
+                        sdst,
+                        opgpu_gcn::disasm::widths::alu(i.name())[0] as usize,
+                    );
+                    set(&mut r, sdst, out);
+                }
+                Body::Vop1 { vdst, .. } | Body::Vop2 { vdst, .. } => invalidate(
+                    &mut r,
+                    vdst,
+                    opgpu_gcn::disasm::widths::alu(i.name())[0] as usize,
+                ),
+                Body::Vop3 { vdst, sdst, .. } => {
+                    invalidate(
+                        &mut r,
+                        vdst,
+                        opgpu_gcn::disasm::widths::alu(i.name())[0] as usize,
+                    );
+                    if let Some(d) = sdst {
+                        invalidate(&mut r, d, 2);
+                    }
+                }
+                _ => (),
+            }
+        }
+        for next in block.term.successors() {
+            unconditional[next] |= unconditional[block_index] && block.term.successors().len() == 1;
+            if p.blocks[next].start <= block.start {
+                return Err(Error::Unresolved("skipped_image_descriptor_loop"));
+            }
+            match &mut incoming[next] {
+                None => incoming[next] = Some(r),
+                Some(old) => {
+                    for (a, b) in old.iter_mut().zip(r) {
+                        if *a != b {
+                            *a = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(bindings)
+}
+fn invalidate(r: &mut Registers, d: Operand, count: usize) {
+    if let Operand::Sgpr(n) = d {
+        for item in r.iter_mut().skip(n as usize).take(count) {
+            *item = None;
+        }
+    }
+}
+
+/// Permit masks built from EXEC/VCC and saved masks, not literal lane numbers,
+/// user SGPR masks or wave-mask observations. The recompiler independently proves
+/// narrowing/parking and refuses reductions of per-lane VCC/EXEC. This needs no
+/// wave64 subgroup: only each invocation's predicate and its raster quad matter.
+pub(crate) fn validate_masks(p: &Program) -> Result<(), &'static str> {
+    let mut incoming: Vec<Option<[bool; 108]>> = vec![None; p.blocks.len()];
+    incoming[0] = Some([false; 108]);
+    for (index, block) in p.blocks.iter().enumerate() {
+        let Some(mut masks) = incoming[index] else {
+            continue;
+        };
+        for (_, i) in &p.insts[block.insts.clone()] {
+            if crate::draw::explicit_exec(i.body)
+                && !matches!(i.body, Body::Sop1 { .. } | Body::Sop2 { .. })
+            {
+                return Err("skipped_image_exec_observation");
+            }
+            let is_mask = |o: Operand| match o {
+                Operand::ExecLo | Operand::Int(0) | Operand::Int(-1) => true,
+                Operand::VccLo => masks[106] && masks[107],
+                Operand::Sgpr(n) => {
+                    masks.get(n as usize).copied().unwrap_or(false)
+                        && masks.get(n as usize + 1).copied().unwrap_or(false)
+                }
+                _ => false,
+            };
+            let mut dest = None;
+            let mut tag = false;
+            match i.body {
+                Body::Sop1 { sdst, ssrc0 } => {
+                    dest = Some((sdst, if i.name().ends_with("b64") { 2 } else { 1 }));
+                    tag = is_mask(ssrc0)
+                        && matches!(i.name(), "s_mov_b64" | "s_wqm_b64" | "s_and_saveexec_b64");
+                    if (matches!(sdst, Operand::ExecLo | Operand::ExecHi | Operand::Execz)
+                        || matches!(ssrc0, Operand::ExecLo | Operand::ExecHi | Operand::Execz)
+                        || i.name().contains("saveexec")
+                        || i.name().contains("wqm"))
+                        && !tag
+                    {
+                        return Err("skipped_image_exec_mask");
+                    }
+                }
+                Body::Sop2 { sdst, ssrc0, ssrc1 } => {
+                    dest = Some((sdst, if i.name().ends_with("b64") { 2 } else { 1 }));
+                    tag = is_mask(ssrc0)
+                        && is_mask(ssrc1)
+                        && matches!(
+                            i.name(),
+                            "s_and_b64" | "s_andn2_b64" | "s_or_b64" | "s_xor_b64"
+                        );
+                    if [sdst, ssrc0, ssrc1]
+                        .into_iter()
+                        .any(|o| matches!(o, Operand::ExecLo | Operand::ExecHi | Operand::Execz))
+                        && !tag
+                    {
+                        return Err("skipped_image_exec_mask");
+                    }
+                }
+                Body::Sopk { sdst, .. } => dest = Some((sdst, 1)),
+                Body::Smrd { sdst, .. } => {
+                    dest = Some((sdst, opgpu_gcn::disasm::widths::mem_data(i.name()) as usize))
+                }
+                Body::Vop1 { vdst, .. } | Body::Vop2 { vdst, .. } => dest = Some((vdst, 1)),
+                Body::Vopc { .. } => {
+                    dest = Some((Operand::VccLo, 2));
+                    tag = true;
+                }
+                Body::Vop3 { sdst: Some(d), .. } => {
+                    dest = Some((d, 2));
+                    tag = true;
+                }
+                Body::Vop3 {
+                    vdst: Operand::VccLo,
+                    ..
+                } => {
+                    dest = Some((Operand::VccLo, 2));
+                    tag = true;
+                }
+                Body::Sopc { ssrc0, ssrc1 }
+                    if [ssrc0, ssrc1].into_iter().any(|o| {
+                        matches!(o, Operand::ExecLo | Operand::ExecHi | Operand::Execz)
+                    }) =>
+                {
+                    return Err("skipped_image_exec_observation")
+                }
+                _ => (),
+            }
+            if let Some((dest, count)) = dest {
+                let index = match dest {
+                    Operand::Sgpr(n) => Some(n as usize),
+                    Operand::VccLo => Some(106),
+                    Operand::VccHi => Some(107),
+                    _ => None,
+                };
+                if let Some(index) = index {
+                    for item in masks.iter_mut().skip(index).take(count) {
+                        *item = tag;
+                    }
+                }
+            }
+        }
+        for next in block.term.successors() {
+            if next <= index {
+                return Err("skipped_graphics_loop");
+            }
+            if let Some(old) = &mut incoming[next] {
+                for (a, b) in old.iter_mut().zip(masks) {
+                    *a &= b;
+                }
+            } else {
+                incoming[next] = Some(masks);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opgpu_gcn::cfg::Kind;
+    #[test]
+    fn predicate_masks_admit_saved_exec_but_refuse_literal_lane_selection() {
+        let saved = Program::build(&[0xbe8c047e, 0x87fe0c7e, 0xbf810000], Kind::Shader).unwrap();
+        assert!(validate_masks(&saved).is_ok());
+        let literal = Program::build(&[0xbefe0481, 0xbf810000], Kind::Shader).unwrap();
+        assert_eq!(validate_masks(&literal), Err("skipped_image_exec_mask"));
+        let user = Program::build(&[0x87fe007e, 0xbf810000], Kind::Shader).unwrap();
+        assert_eq!(validate_masks(&user), Err("skipped_image_exec_mask"));
+        let half_overwrite = Program::build(
+            &[0xbe8c047e, 0xbe8d0381, 0x87fe0c7e, 0xbf810000],
+            Kind::Shader,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_masks(&half_overwrite),
+            Err("skipped_image_exec_mask")
+        );
+        let vcc_literal = Program::build(
+            &[0xbeea047e, 0xbeeb0381, 0xbefe046a, 0xbf810000],
+            Kind::Shader,
+        )
+        .unwrap();
+        assert_eq!(validate_masks(&vcc_literal), Err("skipped_image_exec_mask"));
+    }
+}

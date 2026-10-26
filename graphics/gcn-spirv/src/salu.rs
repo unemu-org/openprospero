@@ -36,6 +36,44 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     let before = c.flow.within.get(&StateReg::Exec(Half::Lo)).copied();
     // From the operands before the instruction overwrites any of them.
     let visit = in_visit_of(c, i);
+    let active = |op: Operand| match op {
+        Operand::ExecLo => c.proven_active(),
+        Operand::Int(-1) => c.launch.initially_active,
+        op => pair_of(op).is_some_and(|lo| c.flow.active_masks.contains(&lo)),
+    };
+    let mut active_outputs = Vec::new();
+    match i.body {
+        opgpu_gcn::decode::Body::Sop1 { sdst, ssrc0 } => {
+            if matches!(i.name(), "s_mov_b64" | "s_wqm_b64") && active(ssrc0) {
+                if let Some(lo) = pair_of(sdst) {
+                    active_outputs.push(lo);
+                }
+            }
+            if i.name() == "s_and_saveexec_b64" {
+                if c.proven_active() {
+                    if let Some(lo) = pair_of(sdst) {
+                        active_outputs.push(lo);
+                    }
+                }
+                if c.proven_active() && active(ssrc0) {
+                    active_outputs.push(StateReg::Exec(Half::Lo));
+                }
+            }
+        }
+        opgpu_gcn::decode::Body::Sop2 { sdst, ssrc0, ssrc1 } => {
+            let yes = match i.name() {
+                "s_and_b64" => active(ssrc0) && active(ssrc1),
+                "s_or_b64" => active(ssrc0) || active(ssrc1),
+                _ => false,
+            };
+            if yes {
+                if let Some(lo) = pair_of(sdst) {
+                    active_outputs.push(lo);
+                }
+            }
+        }
+        _ => (),
+    }
     let r = scalar(c, o, i);
     if r.is_ok() {
         mask::track_full(c, i);
@@ -43,6 +81,12 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         track_within(c, i, before);
         if let Some((d, t)) = visit {
             c.flow.in_visit.insert(d, t);
+        }
+        for lo in active_outputs {
+            c.flow.active_masks.insert(lo);
+            if lo == StateReg::Exec(Half::Lo) {
+                c.flow.all_active = true;
+            }
         }
     }
     mask::salu_end(c);

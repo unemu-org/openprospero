@@ -941,3 +941,362 @@ fn bad_ib_controls_permissions_and_unaligned_labels_fault() {
     assert!(r.submit(&s, &mut p, &mut Time(0), &mut c).is_err());
     assert_failed(&c, 4);
 }
+
+#[test]
+fn fault_evidence_keeps_consumed_bytes_and_exact_fragment_layout() {
+    #[derive(Default)]
+    struct Evidence {
+        events: Vec<Event>,
+        faults: Vec<opgpu_runtime::executor::IbFault>,
+    }
+    impl Sink for Evidence {
+        fn event(&mut self, event: Event) {
+            self.events.push(event);
+        }
+        fn log(&mut self, _: Log) {}
+        fn observe_ib_faults(&self) -> bool {
+            true
+        }
+        fn ib_fault(&mut self, fault: opgpu_runtime::executor::IbFault) {
+            self.faults.push(fault);
+        }
+    }
+    // A packet body crosses a 16-KiB boundary between unrelated backing
+    // fragments. The first valid packet must parse exactly; the final packet
+    // really is truncated and must remain an ERROR without a completion.
+    let words = [
+        pkt3(op::NOP, 0, false),
+        42,
+        pkt3(op::SET_CONTEXT_REG, 2, false),
+        0,
+        0,
+    ];
+    let data = to_bytes(&words);
+    let va = 0x8_003ffc;
+    let mut r = Runtime::default();
+    r.create(1).unwrap();
+    let mut p = PageImages::default();
+    p.insert(9, 0x100, data[..4].to_vec()).unwrap();
+    p.insert(9, 0x900, data[4..].to_vec()).unwrap();
+    r.mappings.map(1, map(va, 4, GPU_READ, 0x100)).unwrap();
+    r.mappings
+        .map(1, map(va + 4, (data.len() - 4) as u64, GPU_READ, 0x900))
+        .unwrap();
+    let submit = Submit {
+        ctx: 1,
+        queue: 0,
+        submit_id: 88,
+        flip_token: 0,
+        flags: 0,
+        ibs: vec![Ib {
+            va,
+            dwords: words.len() as u32,
+            kind: 0,
+        }],
+    };
+    let mut sink = Evidence::default();
+    let error = r
+        .submit(&submit, &mut p, &mut Time(0), &mut sink)
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::BadPacket { ref reason, .. } if reason.contains("need: 3, have: 2"))
+    );
+    assert_eq!(sink.faults.len(), 1);
+    let fault = &sink.faults[0];
+    assert_eq!(fault.packet_offset, 8);
+    assert_eq!(fault.consumed, data);
+    assert_eq!(fault.reread.as_ref().unwrap(), &data);
+    assert_eq!(fault.segments, [(9, 0x100, 4), (9, 0x900, 16)]);
+    assert_eq!(r.last_summary.nops, 1);
+    assert!(matches!(sink.events.as_slice(), [Event::Error { .. }]));
+}
+
+struct Recycling {
+    pages: PageImages,
+    replacement: Vec<u8>,
+    reads: RefCell<Vec<(u32, u64, usize)>>,
+    segments: Vec<(u32, u64, usize)>,
+    recycled: bool,
+    acquired_before_release: bool,
+}
+impl Backing for Recycling {
+    fn check(&self, id: u32, off: u64, n: usize, write: bool) -> Result<(), String> {
+        self.pages.check(id, off, n, write)
+    }
+    fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+        self.reads.borrow_mut().push((id, off, out.len()));
+        self.pages.read(id, off, out)
+    }
+    fn write(&mut self, id: u32, off: u64, data: &[u8]) -> Result<(), String> {
+        self.pages.write(id, off, data)?;
+        if !self.recycled && off == 0x5000 {
+            self.acquired_before_release = self
+                .segments
+                .iter()
+                .all(|segment| self.reads.borrow().contains(segment));
+            // Guest CPU recycling triggered by the visible release label:
+            // bypass the GPU write path, exactly as shared guest RAM does.
+            let mut at = 0;
+            for &(id, off, len) in &self.segments {
+                self.pages.write(id, off, &self.replacement[at..at + len])?;
+                at += len;
+            }
+            self.recycled = true;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn root_commands_are_owned_before_labels_release_the_guest_producer() {
+    let later = 0x8_000900;
+    let mut words = vec![PKT2_NOP_PAD; 1314];
+    // A packet crosses the same 1,792/3,464-byte split as the captured fault.
+    words[446..450].copy_from_slice(&packet(op::NOP, &[1, 2, 3]));
+    words[10..16].copy_from_slice(&eop(later + 32, 4, 0, 0, false));
+    words[1308..].copy_from_slice(&eop(LABEL + 8, 2, 2, 0xaa, false));
+    let original = to_bytes(&words);
+    let mut replacement = original.clone();
+    replacement[5232..].copy_from_slice(&to_bytes(&[PKT2_NOP_PAD; 6]));
+    replacement[5244..5248].copy_from_slice(&pkt3(op::SET_CONTEXT_REG, 2, false).to_le_bytes());
+    let (mut r, mut pages, mut submit) = setup(&eop(LABEL, 1, 0, 1, false));
+    pages.insert(9, 0x10000, original[..1792].to_vec()).unwrap();
+    pages.insert(9, 0xe700, original[1792..].to_vec()).unwrap();
+    r.mappings
+        .map(1, map(later, 1792, GPU_READ | GPU_WRITE, 0x10000))
+        .unwrap();
+    r.mappings
+        .map(1, map(later + 1792, 3464, GPU_READ | GPU_WRITE, 0xe700))
+        .unwrap();
+    submit.ibs.push(Ib {
+        va: later,
+        dwords: 1314,
+        kind: 0,
+    });
+    let mut backing = Recycling {
+        pages,
+        replacement,
+        segments: vec![(9, 0x10000, 1792), (9, 0xe700, 3464)],
+        reads: RefCell::new(Vec::new()),
+        recycled: false,
+        acquired_before_release: false,
+    };
+    let mut out = Capture::default();
+    let summary = r
+        .submit(&submit, &mut backing, &mut Time(1000), &mut out)
+        .unwrap();
+    assert!(backing.recycled && backing.acquired_before_release);
+    assert_eq!(summary.labels, 3);
+    assert_eq!(
+        labels(&out).iter().map(|l| l.0).collect::<Vec<_>>(),
+        [LABEL, later + 32, LABEL + 8]
+    );
+    assert_eq!(labels(&out).last().unwrap().1, 0xaa);
+    assert!(matches!(
+        out.events.last(),
+        Some(Event::SubmitComplete { .. })
+    ));
+    let current = read(&r, &backing, 1, later, original.len());
+    assert_ne!(current, original);
+    assert!(opgpu_pm4::Walker::new(&current, later).any(|i| i.is_terminal()));
+}
+
+#[test]
+fn ordered_gpu_writes_patch_future_root_commands_through_physical_aliases() {
+    let later = IB + 0x1000;
+    let alias = later + 0x1000;
+    let first = write(alias + 16, 0x500, &[0xaa, 0xbb]);
+    let second = write(LABEL, 0x500, &[1, 2]);
+    let (mut r, mut pages, mut submit) = setup(&first);
+    let bytes = to_bytes(&second);
+    pages.insert(9, 0x10000, bytes[..20].to_vec()).unwrap();
+    pages.insert(9, 0xe700, bytes[20..].to_vec()).unwrap();
+    for va in [later, alias] {
+        r.mappings
+            .map(1, map(va, 20, GPU_READ | GPU_WRITE, 0x10000))
+            .unwrap();
+        r.mappings
+            .map(1, map(va + 20, 4, GPU_READ | GPU_WRITE, 0xe700))
+            .unwrap();
+    }
+    submit.ibs.push(Ib {
+        va: later,
+        dwords: second.len() as u32,
+        kind: 0,
+    });
+    let mut out = Capture::default();
+    r.submit(&submit, &mut pages, &mut Time(0), &mut out)
+        .unwrap();
+    assert_eq!(
+        labels(&out).iter().map(|l| (l.0, l.1)).collect::<Vec<_>>(),
+        [
+            (alias + 16, 0xaa),
+            (alias + 20, 0xbb),
+            (LABEL, 0xaa),
+            (LABEL + 4, 0xbb)
+        ]
+    );
+}
+
+#[test]
+fn root_acquisition_faults_keep_the_ordered_completed_prefix() {
+    for budget in [false, true] {
+        let (mut r, mut pages, mut submit) = setup(&write(LABEL, 0x500, &[7]));
+        if budget {
+            r.limits.max_dwords = 5;
+        }
+        submit.ibs.push(Ib {
+            va: IB + 0x10000,
+            dwords: 1,
+            kind: 0,
+        });
+        let mut out = Capture::default();
+        let error = r
+            .submit(&submit, &mut pages, &mut Time(0), &mut out)
+            .unwrap_err();
+        assert_eq!(error.code(), if budget { 5 } else { 4 });
+        assert_eq!(labels(&out), [(LABEL, 7, 4, 0)]);
+        assert!(matches!(out.events.last(), Some(Event::Error { .. })));
+        assert!(!out
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::SubmitComplete { .. })));
+    }
+}
+
+#[test]
+#[ignore = "requires OPGPU_IB_FAULT_DIR; actual captured recycling regression, no GPU"]
+fn private_fault_copies_reproduce_recycling_without_segment_reordering() {
+    use opgpu_pm4::{packet::Op, Item, Walker};
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("OPGPU_IB_FAULT_DIR")
+            .expect("OPGPU_IB_FAULT_DIR must name private captured fault copies"),
+    );
+    let manifest = std::fs::read_to_string(directory.join("ib-faults.jsonl")).unwrap();
+    let first = manifest.lines().next().unwrap();
+    let number = |key: &str| {
+        first
+            .split(&format!("\"{key}\":"))
+            .nth(1)
+            .unwrap()
+            .trim_start()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let va = number("va");
+    let count = number("dwords") as usize;
+    let admission = std::fs::read(directory.join("fault-00-admission.bin")).unwrap();
+    let consumed = std::fs::read(directory.join("fault-00-consumed.bin")).unwrap();
+    let reread = std::fs::read(directory.join("fault-00-reread.bin")).unwrap();
+    assert_eq!(admission.len(), count * 4);
+    assert_eq!(consumed.len(), admission.len());
+    assert_eq!(reread.len(), admission.len());
+    assert!(!Walker::new(&admission, va).any(|i| i.is_terminal()));
+    assert!(Walker::new(&consumed, va).any(|i| i.is_terminal()));
+    // The fault-time delta must be explained by the runtime's own executed
+    // timestamp EOP, rather than treating a different hash as a CPU write.
+    let timestamp_ranges: Vec<_> = Walker::new(&consumed, va)
+        .filter_map(|i| match i {
+            Item::Type3 {
+                op: Op::EndOfPipe(e),
+                ..
+            } if e.data_sel() == 4 => Some(e.addr..e.addr + 8),
+            _ => None,
+        })
+        .collect();
+    let changes: Vec<_> = consumed
+        .iter()
+        .zip(&reread)
+        .enumerate()
+        .filter_map(|(i, (a, b))| (a != b).then_some(va + i as u64))
+        .collect();
+    assert!(!changes.is_empty());
+    assert!(changes
+        .iter()
+        .all(|at| timestamp_ranges.iter().any(|range| range.contains(at))));
+    let values: Vec<u64> = first
+        .split("\"segments\":")
+        .nth(1)
+        .unwrap()
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(values.len() % 3, 0);
+    let segments: Vec<_> = values
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|v| (v[0] as u32, v[1], v[2] as usize))
+        .collect();
+    assert_eq!(segments.iter().map(|s| s.2).sum::<usize>(), admission.len());
+    let (mut runtime, mut pages, mut submit) = setup(&eop(LABEL, 1, 0, 1, false));
+    let mut at = 0;
+    for &(id, off, len) in &segments {
+        pages
+            .insert(id, off, admission[at..at + len].to_vec())
+            .unwrap();
+        runtime
+            .mappings
+            .map(
+                1,
+                Map {
+                    va: va + at as u64,
+                    size: len as u64,
+                    attr: GPU_READ | GPU_WRITE,
+                    backing: id,
+                    backing_offset: off,
+                },
+            )
+            .unwrap();
+        at += len;
+    }
+    submit.ibs.push(Ib {
+        va,
+        dwords: count as u32,
+        kind: 0,
+    });
+    let mut backing = Recycling {
+        pages,
+        replacement: consumed,
+        segments,
+        reads: RefCell::new(Vec::new()),
+        recycled: false,
+        acquired_before_release: false,
+    };
+    let mut out = Capture::default();
+    let summary = runtime
+        .submit(&submit, &mut backing, &mut Time(1000), &mut out)
+        .unwrap();
+    assert!(backing.acquired_before_release && backing.recycled);
+    assert!(summary.skipped_draws > 0);
+    assert!(matches!(
+        out.events.last(),
+        Some(Event::SubmitComplete { .. })
+    ));
+    // Admitting the already recycled bytes must still produce the original
+    // fault, rather than being padded, retried or reported as completed.
+    // Reset them first: the successful old stream's final timestamp also wrote
+    // into this shared command allocation, after the synthetic CPU recycle.
+    let mut at = 0;
+    for &(id, off, len) in &backing.segments {
+        backing
+            .pages
+            .write(id, off, &backing.replacement[at..at + len])
+            .unwrap();
+        at += len;
+    }
+    let mut bad_output = Capture::default();
+    let bad = runtime
+        .submit(&submit, &mut backing, &mut Time(1000), &mut bad_output)
+        .unwrap_err();
+    assert!(matches!(bad,Fault::BadPacket {va:at,..} if at==va+number("packet_offset")));
+    assert!(!bad_output
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::SubmitComplete { .. })));
+    eprintln!("private root recycling: admission_bytes={} timestamp_changed_bytes={} completed_labels={} skipped_draws={}",admission.len(),changes.len(),summary.labels,summary.skipped_draws);
+}

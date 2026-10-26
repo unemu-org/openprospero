@@ -88,8 +88,16 @@ struct Events {
     events: Vec<Event>,
     verbose: bool,
     packets: u64,
+    capture_ib_faults: bool,
+    ib_faults: Vec<crate::executor::IbFault>,
 }
 impl Sink for Events {
+    fn observe_ib_faults(&self) -> bool {
+        self.capture_ib_faults
+    }
+    fn ib_fault(&mut self, fault: crate::executor::IbFault) {
+        self.ib_faults.push(fault);
+    }
     fn event(&mut self, event: Event) {
         self.events.push(event);
     }
@@ -228,6 +236,8 @@ impl<C: Clock> Session<C> {
             events: Vec::new(),
             verbose: self.verbose,
             packets: 0,
+            capture_ib_faults: self.capture.is_some(),
+            ib_faults: Vec::new(),
         };
         // Read-only presentation has its own RAM snapshot. Retiring mappings
         // must drain just the memory read, never disk I/O or window work.
@@ -249,6 +259,13 @@ impl<C: Clock> Session<C> {
             Err(Fault::BadMessage("unsupported live command".into()))
         };
         let execute_us = execute_start.elapsed().as_micros();
+        if let Some(capture) = &mut self.capture {
+            for fault in &events.ib_faults {
+                if let Err(error) = capture.fault(fault) {
+                    eprintln!("opgpu: consumed IB capture failed: {error}");
+                }
+            }
+        }
         self.diagnostics.packets += events.packets;
         if h.ty == 0x30 {
             self.diagnostics.execution(execute_us);
@@ -361,9 +378,10 @@ impl<C: Clock> Session<C> {
             println!("opgpu: summary {:?}", self.diagnostics);
             if let Some(draws) = &self.runtime.draws {
                 println!(
-                    "opgpu: draws executed={} refusals={:?} shader_refusals={:?}",
-                    draws.executed, draws.refusals, draws.shader_refusals
+                    "opgpu: draws executed={} refusals={:?} shader_refusals={:?} textured_executed={}",
+                    draws.executed, draws.refusals, draws.shader_refusals, draws.textured_executed
                 );
+                println!("opgpu: draw transfers target_loads={} target_readbacks={} mirror_uploaded_bytes={} feedback_retries={}", draws.target_loads, draws.target_readbacks, draws.mirror_uploaded_bytes, draws.feedback_retries);
             }
         }
         assert!(
@@ -510,9 +528,10 @@ impl<C: Clock + Send> Backend for Session<C> {
         println!("opgpu: stopped summary {:?}", self.diagnostics);
         if let Some(draws) = &self.runtime.draws {
             println!(
-                "opgpu: draws executed={} refusals={:?} shader_refusals={:?}",
-                draws.executed, draws.refusals, draws.shader_refusals
+                "opgpu: draws executed={} refusals={:?} shader_refusals={:?} textured_executed={}",
+                draws.executed, draws.refusals, draws.shader_refusals, draws.textured_executed
             );
+            println!("opgpu: draw transfers target_loads={} target_readbacks={} mirror_uploaded_bytes={} feedback_retries={}", draws.target_loads, draws.target_readbacks, draws.mirror_uploaded_bytes, draws.feedback_retries);
             println!("opgpu: draw packets {:?}", draws.draws_by_packet);
             println!(
                 "opgpu: packet counts {:?}",

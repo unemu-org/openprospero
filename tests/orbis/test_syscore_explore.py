@@ -36,6 +36,22 @@ class MiniSyscoreLaunch(unittest.TestCase):
                     self.assertEqual(s24.main(), 0)
                 self.assertEqual(run.call_args.args[0].launch, expected)
 
+    def test_rectangle_capture_selector_reaches_run_configuration(self):
+        argv = ["syscore_explore.py", "run", "--label", "rectangles",
+                "--opgpu-draws", "--opgpu-capture-draw-class", "rectangles"]
+        with patch.object(s24.sys, "argv", argv), patch.object(s24, "run", return_value=0) as run, patch.object(s24, "nodraw_config", return_value=True):
+            self.assertEqual(s24.main(), 0)
+        self.assertEqual(run.call_args.args[0].opgpu_capture_draw_class, "rectangles")
+        self.assertTrue(run.call_args.args[0].opgpu_draws)
+
+    def test_texture_capture_selector_reaches_run_configuration(self):
+        argv = ["syscore_explore.py", "run", "--label", "textures",
+                "--opgpu-draws", "--opgpu-capture-draw-class", "textures"]
+        with patch.object(s24.sys, "argv", argv), patch.object(s24, "run", return_value=0) as run, patch.object(s24, "nodraw_config", return_value=True):
+            self.assertEqual(s24.main(), 0)
+        self.assertEqual(run.call_args.args[0].opgpu_capture_draw_class, "textures")
+        self.assertTrue(run.call_args.args[0].opgpu_draws)
+
     def test_original_supervisor_is_opt_in_and_owns_both_services(self):
         self.assertEqual(s24.launch_config(self.args(launch="mini")), (
             "mini", "/mini-syscore.elf", ("/mini-syscore.elf", "/SceSysAvControl.elf")))

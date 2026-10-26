@@ -708,11 +708,13 @@ impl Exec<'_, '_, '_> {
         };
         let name = i.name();
         // Guide 10.3.2 and table 10.1: "Attribute number: 0 to 32"; "VSRC must not be the
-        // same register as VDST" (v_interp_mov's VSRC is a selector, not a register).
+        // same register as VDST". AMD's GPUOpen GDC 2019 RE ENGINE listing uses
+        // in-place P1: sample S before writing D. P2 retains the restriction;
+        // v_interp_mov's VSRC is a selector, not a register.
         if attr > 32 {
             return Err(unsupported(o, i, "v_interp attribute above 32"));
         }
-        if name != "v_interp_mov_f32" && vsrc == vdst {
+        if name == "v_interp_p2_f32" && vsrc == vdst {
             return Err(unsupported(o, i, "v_interp with VSRC = VDST"));
         }
         self.vgpr_ok(o, i, vdst as usize)?;

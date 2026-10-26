@@ -6,7 +6,8 @@ use crate::{
 };
 
 const MAGIC: u32 = 0x5047_504f;
-const MAX_DUMP: usize = 64 * 1024 * 1024;
+// 256 MiB MAP payload plus bounded MAP/page records and the state seed.
+const MAX_DUMP: usize = 272 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub enum Record {
     Message(Vec<u8>),

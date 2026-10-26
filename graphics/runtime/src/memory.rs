@@ -41,7 +41,29 @@ fn end(va: u64, size: u64) -> Result<u64, Fault> {
         .ok_or_else(|| Fault::address(va, size, "empty, overflowing or non-40-bit GPU range"))
 }
 
+fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    let mut output: Vec<(u64, u64)> = Vec::new();
+    for &(lo, hi) in ranges.iter() {
+        if let Some(last) = output.last_mut().filter(|last| lo <= last.1) {
+            last.1 = last.1.max(hi);
+        } else {
+            output.push((lo, hi));
+        }
+    }
+    *ranges = output;
+}
 impl Mappings {
+    /// Checked physical read layout for IB diagnostics. Uses exactly the same
+    /// translation and fragment boundaries as `read`; contains no host pointers.
+    pub fn read_segments(
+        &self,
+        ctx: u32,
+        va: u64,
+        len: usize,
+    ) -> Result<Vec<(u32, u64, usize)>, Fault> {
+        self.spans(ctx, va, len as u64, GPU_READ)
+    }
     /// Immutable MAPs for constructing an executor-owned device-address mirror.
     pub fn entries(&self, ctx: u32) -> Result<&[Map], Fault> {
         self.contexts
@@ -78,12 +100,15 @@ impl Mappings {
         map.backing_offset
             .checked_add(map.size)
             .ok_or_else(|| Fault::address(map.va, map.size, "backing offset overflow"))?;
-        if maps.iter().any(|m| map.va < m.va + m.size && m.va < stop) {
+        let index = maps.partition_point(|m| m.va < map.va);
+        if index
+            .checked_sub(1)
+            .is_some_and(|i| maps[i].va + maps[i].size > map.va)
+            || maps.get(index).is_some_and(|m| m.va < stop)
+        {
             return Err(Fault::address(map.va, map.size, "overlapping MAP"));
         }
-        let maps = Arc::make_mut(maps);
-        maps.push(map);
-        maps.sort_by_key(|m| m.va);
+        Arc::make_mut(maps).insert(index, map);
         Ok(())
     }
 
@@ -101,9 +126,14 @@ impl Mappings {
         let mut pos = va;
         let mut spans = Vec::new();
         while pos < stop {
-            let m = maps
-                .iter()
-                .find(|m| m.va <= pos && pos < m.va + m.size)
+            // MAPs are sorted and non-overlapping. A binary search avoids
+            // quadratic scans for the compositor's tens of thousands of 4-KiB
+            // fragments; every adjacent span is still checked before access.
+            let index = maps.partition_point(|m| m.va <= pos);
+            let m = index
+                .checked_sub(1)
+                .and_then(|i| maps.get(i))
+                .filter(|m| pos < m.va + m.size)
                 .ok_or_else(|| Fault::address(pos, stop - pos, "unmapped"))?;
             if m.attr & permission != permission {
                 return Err(Fault::address(pos, stop - pos, "GPU permission denied"));
@@ -156,6 +186,43 @@ impl Mappings {
         self.change(ctx, va, size, None)
     }
 
+    /// All readable VA intervals aliasing any backing byte in this range.
+    /// Used to detect shader feedback from a resident colour target, including
+    /// aliases at another VA and partially overlapping MAP fragments.
+    pub(crate) fn read_aliases(
+        &self,
+        ctx: u32,
+        va: u64,
+        len: usize,
+    ) -> Result<Vec<(u64, u64)>, Fault> {
+        let mut by_backing: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
+        for (id, off, n) in self.spans(ctx, va, len as u64, 0)? {
+            by_backing
+                .entry(id)
+                .or_default()
+                .push((off, off + n as u64));
+        }
+        for ranges in by_backing.values_mut() {
+            merge_ranges(ranges);
+        }
+        let mut result = Vec::new();
+        for m in self.entries(ctx)?.iter().filter(|m| m.attr & GPU_READ != 0) {
+            if let Some(ranges) = by_backing.get(&m.backing) {
+                let end = m.backing_offset + m.size;
+                for &(lo, hi) in ranges
+                    .iter()
+                    .skip(ranges.partition_point(|r| r.1 <= m.backing_offset))
+                    .take_while(|r| r.0 < end)
+                {
+                    let lo = lo.max(m.backing_offset);
+                    let hi = hi.min(end);
+                    result.push((m.va + lo - m.backing_offset, m.va + hi - m.backing_offset));
+                }
+            }
+        }
+        merge_ranges(&mut result);
+        Ok(result)
+    }
     pub fn read(
         &self,
         backing: &impl Backing,
@@ -230,8 +297,10 @@ impl PageImages {
         let pages = self.0.entry(id).or_default();
         if bytes.is_empty()
             || pages
-                .iter()
-                .any(|(&a, b)| offset < a + b.len() as u64 && a < stop)
+                .range(..=offset)
+                .next_back()
+                .is_some_and(|(&a, b)| a + b.len() as u64 > offset)
+            || pages.range(offset..).next().is_some_and(|(&a, _)| a < stop)
         {
             return Err(Fault::BadMessage("empty or overlapping page image".into()));
         }
@@ -280,5 +349,42 @@ impl Backing for PageImages {
             at += n;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resident_aliases_include_partial_overlap_but_never_unreadable_maps() {
+        let mut maps = Mappings::default();
+        maps.create(2).unwrap();
+        for (va, size, offset, attr) in [
+            (0x4000, 32, 100, GPU_READ | GPU_WRITE),
+            (0x5003, 16, 110, GPU_READ),
+            (0x6000, 16, 90, GPU_READ),
+            (0x7000, 32, 100, GPU_WRITE),
+        ] {
+            maps.map(
+                2,
+                Map {
+                    va,
+                    size,
+                    attr,
+                    backing: 0,
+                    backing_offset: offset,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            maps.read_aliases(2, 0x4004, 16).unwrap(),
+            [(0x4004, 0x4014), (0x5003, 0x500d), (0x600e, 0x6010)]
+        );
+        maps.attr(2, 0x5003, 16, GPU_WRITE).unwrap();
+        assert_eq!(
+            maps.read_aliases(2, 0x4004, 16).unwrap(),
+            [(0x4004, 0x4014), (0x600e, 0x6010)]
+        );
     }
 }

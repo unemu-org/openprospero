@@ -351,6 +351,68 @@ impl Layout {
         if (tiled_len as u64) < self.size_bytes(slices) || linear_len < need_linear {
             return Err(Error::OutOfBounds);
         }
+        if self.kind == Kind::Linear {
+            let row = width as usize * n;
+            for z in 0..slices {
+                for y in 0..height {
+                    let tiled =
+                        ((z as usize * s.height as usize + y as usize) * s.pitch as usize) * n;
+                    let linear = ((z as usize * height as usize + y as usize) * width as usize) * n;
+                    f(tiled, linear, row);
+                }
+            }
+            return Ok(());
+        }
+        // Within an unsplit 8x8 tile, local element bits occupy disjoint
+        // address bits from the tile base (including pipe/bank insertion).
+        // Precompute contiguous row runs once, then one address calculation per
+        // tile. memcpy handles 16/32-byte display runs instead of per-pixel math.
+        let unsplit = match self.kind {
+            Kind::Macro(g) => 64 * s.element_bytes <= g.tile_split_bytes,
+            Kind::Micro => true,
+            Kind::Linear => unreachable!(),
+        };
+        if unsplit {
+            let origin = self.offset(0, 0, 0) as usize;
+            let local: [[usize; 8]; 8] = std::array::from_fn(|y| {
+                std::array::from_fn(|x| self.offset(x as u32, y as u32, 0) as usize ^ origin)
+            });
+            let runs: [Vec<(usize, usize, usize)>; 8] = std::array::from_fn(|y| {
+                let mut runs = Vec::new();
+                let mut x = 0;
+                while x < 8 {
+                    let start = x;
+                    x += 1;
+                    while x < 8 && local[y][x] == local[y][start] + (x - start) * n {
+                        x += 1;
+                    }
+                    runs.push((start, x - start, local[y][start]));
+                }
+                runs
+            });
+            for z in 0..slices {
+                for ty in (0..height).step_by(8) {
+                    for tx in (0..width).step_by(8) {
+                        let base = self.offset(tx, ty, z) as usize;
+                        for y in 0..8.min(height - ty) as usize {
+                            let linear = ((z as usize * height as usize + ty as usize + y)
+                                * width as usize
+                                + tx as usize)
+                                * n;
+                            for &(x, len, delta) in &runs[y] {
+                                if x >= (width - tx) as usize {
+                                    break;
+                                }
+                                let len = len.min((width - tx) as usize - x);
+                                f(base ^ delta, linear + x * n, len * n);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // Tile-split layouts retain the general AddrLib-checked path.
         let mut l = 0;
         for z in 0..slices {
             for y in 0..height {
@@ -434,6 +496,55 @@ mod tests {
     use super::*;
     use crate::table::{RowSize, LIVERPOOL_MACROTILE_MODE};
 
+    #[test]
+    fn bulk_copy_matches_scalar_offsets_for_tiles_slices_and_cropped_rows() {
+        let tables = Tables::liverpool(RowSize::Kib2);
+        let mut checked = 0;
+        for tile_index in 0..32 {
+            for element_bytes in [1, 2, 4, 8, 16] {
+                let Ok(layout) = Layout::new(
+                    &tables,
+                    Surface {
+                        tile_index,
+                        element_bytes,
+                        pitch: 256,
+                        height: 256,
+                    },
+                ) else {
+                    continue;
+                };
+                for (width, height, slices) in [(15, 11, 2), (253, 251, 2)] {
+                    let n = element_bytes as usize;
+                    let linear: Vec<_> =
+                        (0..width as usize * height as usize * slices as usize * n)
+                            .map(|i| (i.wrapping_mul(37) ^ (i >> 7)) as u8)
+                            .collect();
+                    let mut scalar = vec![0xa5; layout.size_bytes(slices) as usize];
+                    for z in 0..slices {
+                        for y in 0..height {
+                            for x in 0..width {
+                                let t = layout.offset(x, y, z) as usize;
+                                let l = ((z * height + y) * width + x) as usize * n;
+                                scalar[t..t + n].copy_from_slice(&linear[l..l + n]);
+                            }
+                        }
+                    }
+                    let mut bulk = vec![0xa5; scalar.len()];
+                    layout
+                        .tile(&linear, width, height, slices, &mut bulk)
+                        .unwrap();
+                    assert_eq!(bulk, scalar, "tile {tile_index} bytes {n}");
+                    let mut out = vec![0; linear.len()];
+                    layout
+                        .detile(&scalar, width, height, slices, &mut out)
+                        .unwrap();
+                    assert_eq!(out, linear, "detile {tile_index} bytes {n}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 50);
+    }
     /// A macro row the table lacks is refused by name (second review, S-1). Liverpool's table has
     /// every row the formula can select (0..=4), so the path is reached with a cut-down table.
     #[test]

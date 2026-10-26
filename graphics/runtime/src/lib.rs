@@ -32,6 +32,7 @@ mod mirror;
 pub mod scanout;
 pub mod shader;
 pub mod spill;
+pub mod textures;
 pub mod vhost;
 
 pub use executor::{Event, Ib, Limits, Log, Runtime, Sink, Submit, Summary};

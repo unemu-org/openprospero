@@ -100,6 +100,27 @@ pub struct Log {
 pub trait Sink {
     fn event(&mut self, event: Event);
     fn log(&mut self, record: Log);
+    /// Opt-in diagnostics only: never retry or replace malformed command bytes.
+    fn observe_ib_faults(&self) -> bool {
+        false
+    }
+    fn ib_fault(&mut self, _fault: IbFault) {}
+}
+
+/// Exact bytes the walker consumed, and a second read at the fault boundary.
+/// Unlike a dependency capture, this includes the faulting nested IB and its
+/// actual descriptor size. The second read is evidence, never execution input.
+#[derive(Debug)]
+pub struct IbFault {
+    pub ctx: u32,
+    pub submit_id: u64,
+    pub root_index: usize,
+    pub depth: u8,
+    pub ib: Ib,
+    pub packet_offset: u64,
+    pub consumed: Vec<u8>,
+    pub reread: Result<Vec<u8>, Fault>,
+    pub segments: Vec<(u32, u64, usize)>,
 }
 
 /// Register and packet state shared by draw and synchronization execution.
@@ -185,10 +206,14 @@ impl Runtime {
             for ib in &submit.ibs {
                 validate_ib(*ib)?;
             }
+            // Acquire the submitted command streams before the first observable
+            // EOP/WRITE_DATA can release their producer's command-ring storage.
+            // Shader/resource memory is still read at its ordered use point.
+            let mut commands = CommandBacking::new(&self.mappings, backing, submit, self.limits);
             let mut run = Run {
                 maps: &self.mappings,
                 state,
-                backing,
+                backing: &mut commands,
                 clock,
                 sink,
                 submit,
@@ -199,8 +224,13 @@ impl Runtime {
                 draws: &mut self.draws,
             };
             for (index, &ib) in submit.ibs.iter().enumerate() {
-                run.ib(index, ib)?;
+                // Publication can itself write a future IB through an alias.
+                // Keep its snapshot enrolled until that publication completes.
+                run.flush_draws()?;
+                let bytes = run.backing.roots[index].bytes.take().unwrap();
+                run.ib(index, ib, bytes)?;
             }
+            run.flush_draws()?;
             Ok(())
         })();
         match result {
@@ -215,6 +245,15 @@ impl Runtime {
                 Ok(sum)
             }
             Err(fault) => {
+                if let Some(engine) = self.draws.as_mut() {
+                    // ERROR is also a CPU-visible boundary. Preserve the
+                    // completed prefix, just as immediate per-draw publication
+                    // did; the faulting draw never committed its scratch image.
+                    if let Err(publication) = engine.flush(&self.mappings, backing) {
+                        eprintln!("opgpu: completed draw publication before submit error failed: {publication}");
+                    }
+                    engine.discard_pending();
+                }
                 sum.faults += 1;
                 self.last_summary = sum;
                 sink.event(Event::Error {
@@ -240,6 +279,90 @@ struct Frame {
     depth: u8,
     resume: usize,
 }
+
+struct RootCommands {
+    segments: Vec<(u32, u64, usize)>,
+    bytes: Option<Result<Vec<u8>, Fault>>,
+}
+
+/// Own root command bytes for one submit, while preserving ordered GPU writes
+/// to future commands, including physical aliases and cross-fragment writes.
+/// CPU recycling after a published label cannot change the admitted stream.
+/// This wrapper also sees DrawEngine writeback; resource reads remain live.
+struct CommandBacking<'a, B> {
+    inner: &'a mut B,
+    roots: Vec<RootCommands>,
+}
+impl<'a, B: Backing> CommandBacking<'a, B> {
+    fn new(maps: &Mappings, inner: &'a mut B, submit: &Submit, limits: Limits) -> Self {
+        let mut budget = 0u64;
+        let roots = submit
+            .ibs
+            .iter()
+            .map(|ib| {
+                budget = budget.saturating_add(u64::from(ib.dwords));
+                let mut segments = Vec::new();
+                let bytes = if budget > limits.max_dwords {
+                    Err(Fault::packet(
+                        ib.va,
+                        "IB dword budget exhausted (root acquisition)",
+                    ))
+                } else {
+                    (|| {
+                        let mut bytes = vec![0; ib.dwords as usize * 4];
+                        segments = maps.read_segments(submit.ctx, ib.va, bytes.len())?;
+                        maps.read(inner, submit.ctx, ib.va, &mut bytes)?;
+                        Ok(bytes)
+                    })()
+                };
+                // Defer a later root's acquisition fault to its execution position:
+                // completed prefix labels must retain their ordinary semantics.
+                RootCommands {
+                    segments,
+                    bytes: Some(bytes),
+                }
+            })
+            .collect();
+        Self { inner, roots }
+    }
+}
+impl<B: Backing> Backing for CommandBacking<'_, B> {
+    fn check(&self, id: u32, offset: u64, len: usize, write: bool) -> Result<(), String> {
+        self.inner.check(id, offset, len, write)
+    }
+    fn read(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        self.inner.read(id, offset, out)
+    }
+    fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), String> {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or("backing write overflow")?;
+        self.inner.write(id, offset, data)?;
+        for root in &mut self.roots {
+            let Some(Ok(bytes)) = root.bytes.as_mut() else {
+                continue;
+            };
+            let mut at = 0;
+            for &(backing, off, n) in &root.segments {
+                if backing == id {
+                    let lo = off.max(offset);
+                    let hi = (off + n as u64).min(end);
+                    if lo < hi {
+                        let dst = at + (lo - off) as usize;
+                        let src = (lo - offset) as usize;
+                        let count = (hi - lo) as usize;
+                        bytes[dst..dst + count].copy_from_slice(&data[src..src + count]);
+                    }
+                }
+                at += n;
+            }
+        }
+        Ok(())
+    }
+    fn publish(&mut self) -> Result<(), String> {
+        self.inner.publish()
+    }
+}
 struct Run<'a, B, C, S> {
     maps: &'a Mappings,
     state: &'a mut State,
@@ -254,16 +377,33 @@ struct Run<'a, B, C, S> {
     draws: &'a mut Option<crate::draw::DrawEngine>,
 }
 impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
-    fn load(&mut self, ib: Ib, depth: u8) -> Result<Frame, Fault> {
+    fn flush_draws(&mut self) -> Result<(), Fault> {
+        if let Some(engine) = self.draws.as_mut() {
+            engine.flush(self.maps, self.backing)?;
+        }
+        Ok(())
+    }
+    fn load(
+        &mut self,
+        ib: Ib,
+        depth: u8,
+        prepared: Option<Result<Vec<u8>, Fault>>,
+    ) -> Result<Frame, Fault> {
+        self.flush_draws()?;
         validate_ib(ib).map_err(|_| Fault::packet(ib.va, "invalid indirect buffer"))?;
         self.budget = self
             .budget
             .checked_add(ib.dwords as u64)
             .filter(|&n| n <= self.limits.max_dwords)
             .ok_or_else(|| Fault::packet(ib.va, "IB dword budget exhausted (possible loop)"))?;
-        let mut bytes = vec![0; ib.dwords as usize * 4];
-        self.maps
-            .read(self.backing, self.submit.ctx, ib.va, &mut bytes)?;
+        let bytes = if let Some(bytes) = prepared {
+            bytes?
+        } else {
+            let mut bytes = vec![0; ib.dwords as usize * 4];
+            self.maps
+                .read(self.backing, self.submit.ctx, ib.va, &mut bytes)?;
+            bytes
+        };
         Ok(Frame {
             bytes,
             ib,
@@ -271,8 +411,8 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             resume: 0,
         })
     }
-    fn ib(&mut self, index: usize, root: Ib) -> Result<(), Fault> {
-        let mut stack = vec![self.load(root, 0)?];
+    fn ib(&mut self, index: usize, root: Ib, bytes: Result<Vec<u8>, Fault>) -> Result<(), Fault> {
+        let mut stack = vec![self.load(root, 0, Some(bytes))?];
         while let Some(top) = stack.last_mut() {
             let mut walker = Walker::at(&top.bytes, top.ib.va, top.resume);
             let mut jump = None;
@@ -292,6 +432,31 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 let result = self.packet(&item, top.ib.kind, &mut log);
                 if result.is_err() {
                     log.action = "fault";
+                    let hash = top.bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
+                        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+                    });
+                    eprintln!("opgpu: fault IB ctx={} submit={} ib={} va={:#x} dwords={} packet_offset={} fnv1a64={hash:016x}", self.submit.ctx,self.submit.submit_id,index,top.ib.va,top.ib.dwords,item.va()-top.ib.va);
+                    if self.sink.observe_ib_faults() {
+                        let mut current = vec![0; top.bytes.len()];
+                        let reread = self
+                            .maps
+                            .read(self.backing, self.submit.ctx, top.ib.va, &mut current)
+                            .map(|()| current);
+                        self.sink.ib_fault(IbFault {
+                            ctx: self.submit.ctx,
+                            submit_id: self.submit.submit_id,
+                            root_index: index,
+                            depth: top.depth,
+                            ib: top.ib,
+                            packet_offset: item.va() - top.ib.va,
+                            consumed: top.bytes.clone(),
+                            reread,
+                            segments: self
+                                .maps
+                                .read_segments(self.submit.ctx, top.ib.va, top.bytes.len())
+                                .unwrap_or_default(),
+                        });
+                    }
                 }
                 self.sink.log(log);
                 result?;
@@ -332,11 +497,12 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             if j.chain() {
                 stack.pop();
             }
-            stack.push(self.load(target, depth)?);
+            stack.push(self.load(target, depth, None)?);
         }
         Ok(())
     }
     fn barrier(&mut self) -> Result<(), Fault> {
+        self.flush_draws()?;
         self.backing
             .publish()
             .map_err(|s| Fault::address(0, 0, s))?;
@@ -355,6 +521,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         if va & (width as u64 - 1) != 0 {
             return Err(Fault::packet(at, "unaligned label"));
         }
+        self.flush_draws()?;
         self.maps.write(
             self.backing,
             self.submit.ctx,
@@ -563,6 +730,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 self.barrier()?;
             }
             Op::WaitRegMem(w) => {
+                self.flush_draws()?;
                 log.action = "wait_reg_mem";
                 if w.mem_space() != 1
                     || w.operation() != 0

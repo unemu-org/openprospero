@@ -525,9 +525,11 @@ impl ColorTarget {
     pub fn tile_mode_index(&self) -> u32 {
         f::cb_color0_attrib::TILE_MODE_INDEX.get(self.attrib)
     }
-    /// `CB_BLEND<n>_CONTROL.ENABLE`.
+    /// Effective blending: `CB_BLEND<n>_CONTROL.ENABLE`, unless
+    /// `CB_COLOR<n>_INFO.BLEND_BYPASS` disables it.
     pub fn blend_enabled(&self) -> bool {
         f::cb_blend0_control::ENABLE.is_set(self.blend)
+            && !f::cb_color0_info::BLEND_BYPASS.is_set(self.info)
     }
 }
 

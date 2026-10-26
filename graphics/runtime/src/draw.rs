@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
-//! First graphics slice: direct triangle lists, read-only VA buffers, no PS parameters,
-//! one uncompressed BGRA8 target. Unsupported state is refused before GPU work.
+//! Triangle lists/strips, MAP-backed fetch calls, VINTRP and guest-VA textures,
+//! with one BGRA8 target. Unsupported state is refused before GPU work.
 use crate::{mirror::Mirror, Backing, Fault, Mappings};
 use opgpu_drawstate::{
     regs::reg,
@@ -11,7 +11,7 @@ use opgpu_gcn::{
     decode::{Body, Format},
     operand::Operand,
 };
-use opgpu_gcn_spirv::compile;
+use opgpu_gcn_spirv::{compile_full, Options};
 use opgpu_tiling::{RowSize, Tables};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,18 +19,72 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct DrawEngine {
     gpu: Option<opgpu_vulkan::Vk>,
     pub executed: u64,
+    pub textured_executed: u64,
     pub native_attempts: u64,
     pub spill_attempts: u64,
     pub refusals: BTreeMap<&'static str, u64>,
     pub shader_refusals: BTreeMap<&'static str, u64>,
+    resident: Option<Resident>,
+    uploaded: Option<(u32, u64, Vec<u8>)>,
+    pub target_loads: u64,
+    pub target_readbacks: u64,
+    pub mirror_uploaded_bytes: u64,
+    pub feedback_retries: u64,
     inventory: BTreeMap<String, (bool, bool, u64)>,
     pub uncatalogued: u64,
     pub packets: BTreeMap<(u32, u8), u64>,
+    pub executed_by_packet: BTreeMap<(u32, &'static str, u32, u32, u32), u64>,
     pub draws_by_packet: BTreeMap<(u32, &'static str, u32, u32, u32), u64>,
     reported: BTreeSet<String>,
     reported_maps: BTreeSet<String>,
 }
+struct Resident {
+    ctx: u32,
+    surface: opgpu_surface::resolve::Resolved,
+    baseline: Vec<u8>,
+    aliases: Vec<(u64, u64)>,
+    dirty: bool,
+}
 impl DrawEngine {
+    /// Publish all completed colour writes before a guest-visible dependency.
+    /// Guest CPU writes synchronized through EOP see this publication. For
+    /// unsynchronized writes, preserve changed bytes observed since target LOAD;
+    /// equal-value racing writes cannot be detected without guest DIRTY events.
+    pub fn flush(&mut self, maps: &Mappings, backing: &mut impl Backing) -> Result<(), Fault> {
+        let Some(target) = self.resident.take() else {
+            return Ok(());
+        };
+        if !target.dirty {
+            return Ok(());
+        }
+        let level = &target.surface.levels[0];
+        let mut current = vec![0; target.baseline.len()];
+        maps.read(backing, target.ctx, target.surface.base, &mut current)?;
+        maps.check_write(backing, target.ctx, target.surface.base, current.len())?;
+        let mut pixels = vec![0; level.pitch as usize * level.height as usize * 4];
+        self.gpu
+            .as_ref()
+            .unwrap()
+            .read_target(&mut pixels)
+            .map_err(|e| Fault::packet(0, e))?;
+        let mut tiled = target.baseline.clone();
+        level
+            .layout
+            .tile(&pixels, level.pitch, level.height, 1, &mut tiled)
+            .map_err(|e| Fault::packet(0, format!("resident target tile: {e:?}")))?;
+        for ((byte, now), old) in tiled.iter_mut().zip(current).zip(&target.baseline) {
+            if now != *old {
+                *byte = now;
+            }
+        }
+        maps.write(backing, target.ctx, target.surface.base, &tiled)?;
+        backing.publish().map_err(|e| Fault::packet(0, e))?;
+        self.target_readbacks += 1;
+        Ok(())
+    }
+    pub fn discard_pending(&mut self) {
+        self.resident = None;
+    }
     /// Check effective fixed-function state without creating a Vulkan device.
     /// This does not compile shaders or admit unsupported draw packet classes.
     pub fn state_refusal(
@@ -45,6 +99,14 @@ impl DrawEngine {
             Err(DrawError::Fault(_)) => {
                 unreachable!("fixed-function gate performs no memory or GPU operations")
             }
+        }
+    }
+    /// Instruction/EXEC gate shared by private CPU audits and device execution.
+    pub fn program_refusal(program: &Program) -> Option<&'static str> {
+        match validate_program(program) {
+            Ok(()) => None,
+            Err(DrawError::Skip(why)) => Some(why),
+            Err(DrawError::Fault(_)) => unreachable!("program gate performs no memory operations"),
         }
     }
 
@@ -68,10 +130,19 @@ impl DrawEngine {
         if self.draws_by_packet.len() < 256 || self.draws_by_packet.contains_key(&key) {
             *self.draws_by_packet.entry(key).or_default() += 1;
         }
-        let outcome = self.run(maps, backing, ctx, regs, &d);
+        let mut outcome = self.run(maps, backing, ctx, regs, &d);
+        if matches!(outcome, Err(DrawError::Skip("retry_resident_feedback"))) {
+            self.feedback_retries += 1;
+            self.flush(maps, backing)?;
+            outcome = self.run(maps, backing, ctx, regs, &d);
+        }
         match outcome {
             Ok(()) => {
                 self.executed += 1;
+                if self.executed_by_packet.len() < 256 || self.executed_by_packet.contains_key(&key)
+                {
+                    *self.executed_by_packet.entry(key).or_default() += 1;
+                }
                 Ok("draw_executed")
             }
             Err(DrawError::Skip(reason)) => {
@@ -230,15 +301,42 @@ impl DrawEngine {
         if d.stages_en.0 != 0 {
             return skip("skipped_graphics_stage");
         }
-        let draw_class = matches!(d.draw.kind, DrawKind::Auto)
-            && d.draw.initiator == 2
+        let draw_class = (matches!(d.draw.kind, DrawKind::Auto) && d.draw.initiator == 2
+            || matches!(d.draw.kind, DrawKind::IndexOffset2 { .. }) && d.draw.initiator == 0)
             && d.draw.count <= 65536
             && d.draw.instances == 1
-            && d.primitive_type == 4;
+            && matches!(d.primitive_type, 4 | 6)
+            && !d.draw.predicate;
         if !draw_class {
             return skip("skipped_draw_class");
         }
         validate_state(regs, d)?;
+        // Host-side shader/IB/index fetches must also observe resident writes.
+        // Conservatively cover the bounded program extent and user pointers;
+        // dynamically addressed buffer feedback is handled by the shader hook.
+        if self.resident.as_ref().is_some_and(|r| {
+            r.dirty && {
+                let overlaps = |va: u64, size: u64| {
+                    r.aliases
+                        .iter()
+                        .any(|&(lo, hi)| va < hi && va.saturating_add(size) > lo)
+                };
+                d.shaders.iter().any(|s| {
+                    overlaps(s.addr, 16384)
+                        || s.user_data.windows(2).any(|pair| {
+                            pair[1] < 256
+                                && overlaps(u64::from(pair[0]) | (u64::from(pair[1]) << 32), 16384)
+                        })
+                }) || d.draw.first_index_addr().is_some_and(|va| {
+                    overlaps(
+                        va,
+                        u64::from(d.draw.count) * u64::from(d.draw.index_bytes()),
+                    )
+                })
+            }
+        }) {
+            self.flush(maps, backing)?;
+        }
         self.inventory(maps, backing, ctx, d);
         let mut programs = Vec::new();
         for shader in &d.shaders {
@@ -258,9 +356,6 @@ impl DrawEngine {
                 }
                 _ => DrawError::Fault(e),
             })?;
-            if p.insts.iter().any(|(_, i)| i.format == Format::Mimg) {
-                return skip("skipped_images_8e");
-            }
             if p.insts.iter().any(|(_, i)| {
                 i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. })
             }) {
@@ -268,39 +363,58 @@ impl DrawEngine {
             }
             programs.push(p);
         }
-        for p in &programs {
-            // The first slice has no lane-dependent state, calls, loops or divergent
-            // control. A virtual lane 0 is exact for these lane-invariant programs.
-            if p.blocks
-                .iter()
-                .any(|b| !matches!(b.term, Terminator::End | Terminator::Fall(_)))
+        let mut subroutines = Vec::new();
+        for (shader, p) in d.shaders.iter().zip(&programs) {
+            let mut subs = BTreeMap::new();
+            for block in &p.blocks {
+                if let Terminator::Call { target, .. } = block.term {
+                    let va = shader
+                        .user_pointer(target as usize)
+                        .ok_or(DrawError::Skip("skipped_fetch_target_not_user_pointer"))?;
+                    let sub = read_program_kind(maps, backing, ctx, va, Kind::Subroutine).map_err(
+                        |e| match e {
+                            Fault::BadPacket { .. } => DrawError::Skip("skipped_fetch_shader_cfg"),
+                            _ => DrawError::Fault(e),
+                        },
+                    )?;
+                    subs.insert(va, sub);
+                }
+            }
+            for (code_va, q) in
+                std::iter::once((shader.addr, p)).chain(subs.iter().map(|(&va, p)| (va, p)))
             {
-                return skip("skipped_graphics_control_flow_slice");
+                if let Err(error) = validate_program(q) {
+                    if let DrawError::Skip(reason) = &error {
+                        if let Some((offset, instruction)) = q
+                            .insts
+                            .iter()
+                            .find(|(_, i)| buffer_exec_refusal(i) == Some(*reason))
+                        {
+                            self.report_class(
+                                format!("exec ctx={ctx} {:?} {code_va:#x} {offset} {reason}", shader.stage),
+                                format!("shader EXEC refusal ctx={ctx} stage={:?} code_va={code_va:#x} offset_dw={offset} opcode={} reason={reason}; buffer-only graphics requires lane-invariant EXEC",shader.stage,instruction.name()),
+                            );
+                        }
+                    }
+                    return Err(error);
+                }
             }
-            if p.insts.iter().any(|(_, i)| {
-                i.name().contains("store")
-                    || i.name().contains("atomic")
-                    || i.name().contains("mbcnt")
-                    || i.name().contains("readlane")
-                    || i.name().contains("readfirstlane")
-                    || i.name().contains("writelane")
-                    || i.name().contains("cmp")
-                    || i.name().contains("saveexec")
-                    || i.name().contains("wqm")
-            }) {
-                return skip("skipped_graphics_lane_or_write_slice");
-            }
-            if p.insts.iter().any(|(_, i)| explicit_exec(i.body)) {
-                return skip("skipped_graphics_exec_slice");
-            }
-            if p.insts
-                .iter()
-                .any(|(_, i)| matches!(i.body, Body::Buffer { lds: true, .. }))
-            {
-                return skip("skipped_lds_8f");
-            }
+            subroutines.push(subs);
         }
         for (shader, p) in d.shaders.iter().zip(&programs) {
+            if shader.stage == Stage::Vs && d.io.ps_inputs() != 0 {
+                if p.blocks
+                    .iter()
+                    .any(|b| matches!(b.term, Terminator::Branch { .. }))
+                {
+                    return skip("skipped_conditional_parameter_exports");
+                }
+                for param in 0..d.io.vs_exports() {
+                    if p.insts.iter().filter(|(_, i)| matches!(i.body, Body::Exp { target: opgpu_gcn::decode::ExportTarget::Param(n), en: 15, compr: false, .. } if u32::from(n) == param)).count() != 1 {
+                        return skip("skipped_parameter_export_sequence");
+                    }
+                }
+            }
             let target = if shader.stage == Stage::Vs {
                 opgpu_gcn::decode::ExportTarget::Pos(0)
             } else {
@@ -323,6 +437,7 @@ impl DrawEngine {
         }
         // Compile first; unsupported instructions never allocate a device or change pixels.
         let mut shaders = Vec::new();
+        let mut has_images = false;
         for (shader, p) in d.shaders.iter().zip(&programs) {
             let launch = d.launch(shader.stage).map_err(|e| {
                 self.report_class(
@@ -337,9 +452,54 @@ impl DrawEngine {
                 );
                 DrawError::Skip("skipped_shader_launch")
             })?;
+            let image_bindings = if p.insts.iter().any(|(_, i)| i.format == Format::Mimg) {
+                has_images = true;
+                if shader.stage != Stage::Ps {
+                    return skip("skipped_images_vertex_stage");
+                }
+                let aliases = self
+                    .resident
+                    .as_ref()
+                    .filter(|r| r.dirty)
+                    .map(|r| r.aliases.as_slice())
+                    .unwrap_or_default();
+                crate::textures::discover(maps, backing, ctx, shader, p, aliases).map_err(|e| {
+                    match e {
+                        crate::textures::Error::Memory(e) => DrawError::Fault(e),
+                        crate::textures::Error::Resident => {
+                            DrawError::Skip("retry_resident_feedback")
+                        }
+                        crate::textures::Error::Unresolved(why) => DrawError::Skip(why),
+                        crate::textures::Error::Admission(e) => {
+                            self.report_class(
+                                format!(
+                                    "image ctx={ctx} stage={:?} va={:#x} {e}",
+                                    shader.stage, shader.addr
+                                ),
+                                format!(
+                                    "image admission ctx={ctx} stage={:?} va={:#x} reason={e}",
+                                    shader.stage, shader.addr
+                                ),
+                            );
+                            DrawError::Skip(e.reason())
+                        }
+                    }
+                })?
+            } else {
+                Default::default()
+            };
             let mut abi =
-                crate::shader::GraphicsAbi::new(shader.clone(), launch, d.io.col_format, true);
-            let words = compile(p, &mut abi).map_err(|e| {
+                crate::shader::GraphicsAbi::new(shader.clone(), launch, d.io.col_format, true)
+                    .with_io(d.io)
+                    .with_dx_clip(d.viewport.clip_cntl & (1 << 19) != 0)
+                    .with_images(image_bindings);
+            let words = compile_full(
+                p,
+                &subroutines[shaders.len()],
+                &mut abi,
+                &Options::default(),
+            )
+            .map_err(|e| {
                 let n = self.shader_refusals.entry(e.reason()).or_default();
                 *n += 1;
                 self.report_class(
@@ -361,14 +521,62 @@ impl DrawEngine {
                 self.report_map(format!("shader mirror subpage ctx={ctx}{}", map_detail(m)));
             }
         }
+        if self
+            .resident
+            .as_ref()
+            .is_some_and(|old| old.ctx != ctx || old.surface != surface)
+        {
+            self.flush(maps, backing)?;
+        }
+        if self
+            .resident
+            .as_ref()
+            .is_some_and(|old| old.dirty && old.aliases.len() > 256)
+        {
+            self.flush(maps, backing)?;
+        }
+        if let Some(old) = &self.resident {
+            let mut current = vec![0; old.baseline.len()];
+            maps.read(backing, ctx, surface.base, &mut current)?;
+            if current != old.baseline {
+                self.flush(maps, backing)?;
+            }
+        }
         let translated = std::time::Instant::now();
-        let mirror = Mirror::build(maps, backing, ctx)?;
+        let vertices = triangle_vertices(maps, backing, ctx, d)?;
+        let mut mirror = Mirror::build(maps, backing, ctx)?;
+        if mirror.bytes.len() + vertices.len() * 4 > crate::mirror::MIRROR_BUDGET {
+            return skip("skipped_shader_mirror_budget");
+        }
+        let fault_offset = mirror.bytes.len() - 16384;
+        let indices_offset = mirror.bytes.len();
+        mirror
+            .bytes
+            .extend(vertices.iter().flat_map(|v| v.to_le_bytes()));
+        let aliases = self
+            .resident
+            .as_ref()
+            .filter(|r| r.dirty)
+            .map(|r| r.aliases.clone())
+            .unwrap_or_default();
+        let alias_offset = fault_offset + 256;
+        for (n, &(lo, hi)) in aliases.iter().enumerate() {
+            let at = alias_offset + n * 16;
+            mirror.bytes[at..at + 8].copy_from_slice(&lo.to_le_bytes());
+            mirror.bytes[at + 8..at + 16].copy_from_slice(&hi.to_le_bytes());
+        }
+        if mirror.bytes.len() > crate::mirror::MIRROR_BUDGET {
+            return skip("skipped_shader_mirror_budget");
+        }
         let mirrored = std::time::Instant::now();
         let cold_device = self.gpu.is_none();
         if self.gpu.is_none() {
             self.gpu = Some(opgpu_vulkan::Vk::new().map_err(gpu_fault)?);
         }
         let gpu = self.gpu.as_ref().unwrap();
+        if has_images && !gpu.fragment_quads {
+            return skip("skipped_images_fragment_quads_unavailable");
+        }
         let device_ready = std::time::Instant::now();
         let mut heap = gpu.heap(mirror.bytes.len()).map_err(gpu_fault)?;
         let aligned = heap.aligned_offset();
@@ -377,9 +585,33 @@ impl DrawEngine {
         for (offset, value) in mirror.addresses {
             data[offset..offset + 8].copy_from_slice(&(base + value as u64).to_le_bytes());
         }
-        heap.write(aligned, &data).map_err(gpu_fault)?;
-        let fault_offset = data.len() - 16384;
+        let copied = if let Some((old_ctx, generation, old)) = &self.uploaded {
+            if *old_ctx == ctx && *generation == heap.generation() {
+                heap.write_changes(aligned, &data, old).map_err(gpu_fault)?
+            } else {
+                heap.write(aligned, &data).map_err(gpu_fault)?;
+                data.len()
+            }
+        } else {
+            heap.write(aligned, &data).map_err(gpu_fault)?;
+            data.len()
+        };
+        self.mirror_uploaded_bytes += copied as u64;
+        // Only the immutable mirror prefix is valid comparison data. Launch
+        // writes below and GPU status writes mutate the tail after this upload.
+        // A shrinking MAP set can put that tail where a guest page used to be;
+        // exclude it so a later remap uploads the page even if its bytes match
+        // the old zero-filled CPU snapshot. Indices share the uncached suffix.
+        data.truncate(fault_offset);
+        self.uploaded = Some((ctx, heap.generation(), data));
+        // Reset status for this draw, independently of the cached mirror prefix.
+        heap.write(aligned + fault_offset, &[0; 4])
+            .map_err(gpu_fault)?;
+
         let mut push = vec![0; 96];
+        push[48..56].copy_from_slice(&(base + alias_offset as u64).to_le_bytes());
+        push[56..60].copy_from_slice(&(aliases.len() as u32).to_le_bytes());
+        push[40..48].copy_from_slice(&(base + indices_offset as u64).to_le_bytes());
         push[0..8].copy_from_slice(&base.to_le_bytes());
         push[8..16].copy_from_slice(&(base + fault_offset as u64).to_le_bytes());
         for (i, stage) in [Stage::Vs, Stage::Ps].into_iter().enumerate() {
@@ -393,15 +625,25 @@ impl DrawEngine {
         let level = &surface.levels[0];
         let width = level.pitch;
         let height = level.height;
-        let mut tiled = vec![0; surface.bytes as usize];
-        maps.read(backing, ctx, surface.base, &mut tiled)?;
-        // Validate write access before submission, including the entire destination.
-        maps.check_write(backing, ctx, surface.base, tiled.len())?;
-        let mut pixels = vec![0; width as usize * height as usize * 4];
-        level
-            .layout
-            .detile(&tiled, width, height, 1, &mut pixels)
-            .map_err(|_| DrawError::Skip("skipped_target_detile"))?;
+        if self.resident.is_none() {
+            let mut tiled = vec![0; surface.bytes as usize];
+            maps.read(backing, ctx, surface.base, &mut tiled)?;
+            maps.check_write(backing, ctx, surface.base, tiled.len())?;
+            let mut pixels = vec![0; width as usize * height as usize * 4];
+            level
+                .layout
+                .detile(&tiled, width, height, 1, &mut pixels)
+                .map_err(|_| DrawError::Skip("skipped_target_detile"))?;
+            gpu.load_target(width, height, &pixels).map_err(gpu_fault)?;
+            self.resident = Some(Resident {
+                ctx,
+                surface: surface.clone(),
+                aliases: maps.read_aliases(ctx, surface.base, tiled.len())?,
+                baseline: tiled,
+                dirty: false,
+            });
+            self.target_loads += 1;
+        }
         let (x, y, w, h) = d.viewport.rect();
         let (near, far) = d.viewport.depth_range();
         let scissor = effective_scissor(d);
@@ -418,11 +660,12 @@ impl DrawEngine {
             cull: (d.raster.su_sc_mode_cntl & 3),
             clockwise: d.raster.su_sc_mode_cntl & 4 != 0,
             write_mask: u32::from(t.write_mask) & d.blend.shader_mask & 15,
-            count: d.draw.count,
+            count: vertices.len() as u32,
             instances: 1,
+            blend: t.blend_enabled(),
         };
         self.native_attempts += 1;
-        if let Err(e) = gpu.draw(&info, &mut pixels) {
+        if let Err(e) = gpu.draw_resident(&info) {
             // A pipeline compiler failure is retried once using dynamic register
             // indexing. There is no interpreter fallback in normal execution.
             if !e.starts_with("graphics pipeline: ERROR_INITIALIZATION_FAILED") {
@@ -436,18 +679,35 @@ impl DrawEngine {
                 ps: &ps,
                 ..info
             };
-            gpu.draw(&retry, &mut pixels)
+            gpu.draw_resident(&retry)
                 .map_err(|e| gpu_fault(format!("graphics pipeline spill failed: {e}")))?;
         }
         let mut fault = [0; 4];
         heap.read(aligned + fault_offset, &mut fault)
             .map_err(gpu_fault)?;
         let flags = u32::from_le_bytes(fault);
+        if flags & crate::shader::RESIDENT_FEEDBACK != 0 {
+            return skip("retry_resident_feedback");
+        }
         if flags & !crate::shader::REFUSALS != 0 {
+            use opgpu_gcn_spirv::abi::Fault as ShaderFault;
+            let images = [
+                ("ImageDescriptor", ShaderFault::ImageDescriptor),
+                ("ImageQuad", ShaderFault::ImageQuad),
+                ("ImageCoordinate", ShaderFault::ImageCoordinate),
+                ("ImageLod", ShaderFault::ImageLod),
+                ("Memory", ShaderFault::Memory),
+            ];
+            let names: Vec<_> = images
+                .into_iter()
+                .filter_map(|(name, f)| (flags & f.bit() != 0).then_some(name))
+                .collect();
             return Err(gpu_fault(format!(
-                "graphics shader fault mask {:#x}",
-                u32::from_le_bytes(fault)
+                "graphics shader fault mask {flags:#x} {names:?}"
             )));
+        }
+        if flags & crate::shader::UNDEFINED_SCALAR_OOB != 0 {
+            return skip("skipped_undefined_scalar_buffer_oob");
         }
         if flags & crate::shader::LANE_DESCRIPTOR != 0 {
             return skip("skipped_graphics_ADD_TID_ENABLE");
@@ -456,14 +716,11 @@ impl DrawEngine {
             return skip("skipped_PA_CL_NANINF_CNTL_nonfinite_position");
         }
         let rendered = std::time::Instant::now();
-        level
-            .layout
-            .tile(&pixels, width, height, 1, &mut tiled)
-            .map_err(|_| DrawError::Skip("skipped_target_tile"))?;
-        maps.write(backing, ctx, surface.base, &tiled)?;
-        backing.publish().map_err(gpu_fault)?;
+        gpu.commit_target().map_err(gpu_fault)?;
+        self.textured_executed += u64::from(has_images);
+        self.resident.as_mut().unwrap().dirty = true;
         if self.executed < 4 {
-            eprintln!("opgpu: draw phases ctx={ctx} cold_device={cold_device} translate_us={} mirror_us={} device_us={} upload_us={} target_read_detile_us={} vk_draw_us={} retile_writeback_us={}",
+            eprintln!("opgpu: draw phases ctx={ctx} cold_device={cold_device} translate_us={} mirror_us={} device_us={} upload_us={} target_read_detile_us={} vk_draw_us={} resident_commit_us={}",
                 (translated - started).as_micros(), (mirrored - translated).as_micros(),
                 (device_ready - mirrored).as_micros(), (uploaded - device_ready).as_micros(),
                 (target_ready - uploaded).as_micros(), (rendered - target_ready).as_micros(),
@@ -471,6 +728,110 @@ impl DrawEngine {
         }
         Ok(())
     }
+}
+
+/// Read indices through MAPs, apply OFFSET_2's element offset and INDX_OFFSET,
+/// then expand strips preserving winding and the selected provoking vertex.
+fn triangle_vertices(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    d: &DrawState,
+) -> Result<Vec<u32>, DrawError> {
+    let mut input = match d.draw.kind {
+        DrawKind::Auto => (0..d.draw.count).collect::<Vec<_>>(),
+        DrawKind::IndexOffset2 { offset, max_size } => {
+            if d.draw.index_type & !1 != 0 || d.restart_index.is_some() {
+                return skip("skipped_index_type_or_restart");
+            }
+            if offset
+                .checked_add(d.draw.count)
+                .is_none_or(|n| n > max_size)
+            {
+                return skip("skipped_index_extent");
+            }
+            let size = d.draw.index_bytes() as usize;
+            let mut bytes = vec![0; d.draw.count as usize * size];
+            maps.read(backing, ctx, d.draw.first_index_addr().unwrap(), &mut bytes)?;
+            bytes
+                .chunks_exact(size)
+                .map(|b| {
+                    if size == 2 {
+                        u32::from(u16::from_le_bytes(b.try_into().unwrap()))
+                    } else {
+                        u32::from_le_bytes(b.try_into().unwrap())
+                    }
+                })
+                .collect()
+        }
+        _ => return skip("skipped_draw_class"),
+    };
+    for index in &mut input {
+        *index = index.wrapping_add(d.index_offset);
+    }
+    let mut output = Vec::new();
+    let last = d.raster.su_sc_mode_cntl & (1 << 19) != 0;
+    let mut emit = |mut tri: [u32; 3], provoking: u32| {
+        while tri[0] != provoking {
+            tri.rotate_left(1);
+        }
+        output.extend(tri);
+    };
+    if d.primitive_type == 6 {
+        for (n, v) in input.windows(3).enumerate() {
+            let mut tri = [v[0], v[1], v[2]];
+            if n % 2 != 0 {
+                tri.swap(0, 1);
+            }
+            emit(tri, v[if last { 2 } else { 0 }]);
+        }
+    } else {
+        for v in input.as_chunks::<3>().0 {
+            emit([v[0], v[1], v[2]], v[if last { 2 } else { 0 }]);
+        }
+    }
+    Ok(output)
+}
+fn validate_program(p: &Program) -> Result<(), DrawError> {
+    let images = p.insts.iter().any(|(_, i)| i.format == Format::Mimg);
+    if images {
+        crate::textures::validate_masks(p).map_err(DrawError::Skip)?;
+    }
+    // Back edges require the separately owned dispatch timeout work. Forward,
+    // whole-wave SCC/VCC branches retain the recompiler's uniformity proof.
+    for b in &p.blocks {
+        if b.term
+            .successors()
+            .iter()
+            .any(|&to| p.blocks[to].start <= b.start)
+        {
+            return skip("skipped_graphics_loop");
+        }
+    }
+    for (_, i) in &p.insts {
+        if i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. }) {
+            return skip("skipped_lds_8f");
+        }
+        if [
+            "store",
+            "atomic",
+            "mbcnt",
+            "readlane",
+            "readfirstlane",
+            "writelane",
+        ]
+        .iter()
+        .any(|n| i.name().contains(n))
+        {
+            return skip("skipped_graphics_lane_or_write_slice");
+        }
+        if !images {
+            if let Some(reason) = buffer_exec_refusal(i) {
+                return skip(reason);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn refusal_class(
@@ -547,6 +908,15 @@ fn refusal_detail(
     for r in [0xa2f9, 0xa2fe, 0xa302, 0xa306, 0xa30a, 0xa30e, 0xa30f] {
         detail.push_str(&format!(" {}={:x?}", Missing::Reg(r).name(), regs.get(r)));
     }
+    if matches!(
+        reason,
+        "skipped_no_colour_target" | "skipped_multiple_colour_targets"
+    ) {
+        for slot in 0..8 {
+            let info = opgpu_drawstate::catalog::cb_color(reg::CB_COLOR0_INFO, slot);
+            detail.push_str(&format!(" CB_COLOR{slot}_INFO={:x?}", regs.get(info)));
+        }
+    }
     if reason.contains("shader_page") || reason.contains("mirror") {
         if let Ok(entries) = maps.entries(ctx) {
             for m in entries {
@@ -602,11 +972,24 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
     if !d.unknown.is_empty() {
         return skip("skipped_unknown_draw_state");
     }
-    if d.depth.depth_control != 0 || regs.get(reg::DB_RENDER_CONTROL).is_some_and(|x| x != 0) {
+    if d.depth.depth_control != 0
+        && [reg::DB_Z_INFO, reg::DB_STENCIL_INFO]
+            .iter()
+            .any(|r| regs.get(*r).is_none())
+    {
+        return skip("skipped_missing_depth_target_state");
+    }
+    if !(d.depth.depth_control == 0
+        || d.depth.depth_control == 0x700794 && d.depth.target.is_none())
+        || regs.get(reg::DB_RENDER_CONTROL).is_some_and(|x| x != 0)
+    {
         return skip("skipped_depth_stencil");
     }
-    if d.targets.len() != 1 {
-        return skip("skipped_target_count");
+    if d.targets.is_empty() {
+        return skip("skipped_no_colour_target");
+    }
+    if d.targets.len() > 1 {
+        return skip("skipped_multiple_colour_targets");
     }
     let t = &d.targets[0];
     if t.info & 3 != 0 {
@@ -622,17 +1005,33 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
         || t.number_type() != 0
         || t.comp_swap() != 1
         || t.slices() != (0, 1)
-        || t.blend_enabled()
+        || (t.blend_enabled() && t.blend != 0x65010504)
         || d.blend.color_control != 0xcc0010
     {
         return skip("skipped_target_format_or_blend");
     }
-    if d.io.ps_inputs() != 0
+    if d.io.ps_inputs() > 2
         || d.io.pos_format != 4
         || d.io.z_format != 0
         || !matches!(d.io.col_format, 4 | 9)
     {
         return skip("skipped_graphics_io");
+    }
+    if d.io.ps_inputs() != 0 {
+        if d.io.vs_out_config & !0x3e != 0
+            || (d.io.vs_out_config >> 1) & 31 > 1
+            || d.io.ps_in_control & !0x403f != 0
+            || d.io.baryc_cntl != 0
+            || d.raster.su_sc_mode_cntl & (1 << 20) != 0
+        {
+            return skip("skipped_interpolation_state");
+        }
+        let count = ((d.io.vs_out_config >> 1) & 31) + 1;
+        for &ctl in &d.io.ps_input_cntl[..d.io.ps_inputs() as usize] {
+            if ctl & !(31 | (1 << 10)) != 0 || ctl & 31 >= count {
+                return skip("skipped_SPI_PS_INPUT_CNTL");
+            }
+        }
     }
     if regs.get(0xa083) != Some(0xffff) {
         return skip("skipped_cliprect_rule");
@@ -673,7 +1072,7 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
             }
         }
     }
-    if d.viewport.vte_cntl != 0x43f || d.viewport.clip_cntl != 0 {
+    if d.viewport.vte_cntl != 0x43f || d.viewport.clip_cntl & !(1 << 19) != 0 {
         return skip("skipped_viewport_clip");
     }
     let (x, y, w, h) = d.viewport.rect();
@@ -769,6 +1168,15 @@ pub fn read_program(
 ) -> Result<Program, Fault> {
     read_program_kind(maps, backing, ctx, va, Kind::Shader)
 }
+/// Read a fetch subroutine's reachable extent through the same MAP boundary.
+pub fn read_subroutine(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    va: u64,
+) -> Result<Program, Fault> {
+    read_program_kind(maps, backing, ctx, va, Kind::Subroutine)
+}
 fn read_program_kind(
     maps: &Mappings,
     backing: &impl Backing,
@@ -834,22 +1242,48 @@ pub(crate) fn skip<T>(s: &'static str) -> Result<T, DrawError> {
     Err(DrawError::Skip(s))
 }
 
-fn explicit_exec(body: Body) -> bool {
+fn buffer_exec_refusal(i: &opgpu_gcn::decode::Instruction) -> Option<&'static str> {
+    if i.name().starts_with("v_cmpx") {
+        return Some("skipped_graphics_exec_cmpx");
+    }
+    if i.name().contains("saveexec") {
+        return Some("skipped_graphics_exec_saveexec");
+    }
+    if i.name().contains("wqm") {
+        return Some("skipped_graphics_exec_wqm");
+    }
+    match exec_access(i.body) {
+        (true, true) => Some("skipped_graphics_exec_read_write"),
+        (true, false) => Some("skipped_graphics_exec_read"),
+        (false, true) => Some("skipped_graphics_exec_write"),
+        _ => None,
+    }
+}
+
+pub(crate) fn explicit_exec(body: Body) -> bool {
+    let (read, write) = exec_access(body);
+    read || write
+}
+
+fn exec_access(body: Body) -> (bool, bool) {
     let is_exec = |o: Operand| matches!(o, Operand::ExecLo | Operand::ExecHi | Operand::Execz);
     match body {
-        Body::Sop1 { sdst, ssrc0 } => is_exec(sdst) || is_exec(ssrc0),
-        Body::Sop2 { sdst, ssrc0, ssrc1 } => [sdst, ssrc0, ssrc1].into_iter().any(is_exec),
-        Body::Sopc { ssrc0, ssrc1 } => is_exec(ssrc0) || is_exec(ssrc1),
-        Body::Sopk { sdst, .. } | Body::Smrd { sdst, .. } => is_exec(sdst),
-        Body::Vop1 { vdst, src0 } => is_exec(vdst) || is_exec(src0),
+        Body::Sop1 { sdst, ssrc0 } => (is_exec(ssrc0), is_exec(sdst)),
+        Body::Sop2 { sdst, ssrc0, ssrc1 } => (is_exec(ssrc0) || is_exec(ssrc1), is_exec(sdst)),
+        Body::Sopc { ssrc0, ssrc1 } => (is_exec(ssrc0) || is_exec(ssrc1), false),
+        Body::Sopk { sdst, .. } | Body::Smrd { sdst, .. } => (false, is_exec(sdst)),
+        Body::Vop1 { vdst, src0 } => (is_exec(src0), is_exec(vdst)),
         Body::Vop2 {
             vdst, src0, vsrc1, ..
-        } => [vdst, src0, vsrc1].into_iter().any(is_exec),
+        } => (is_exec(src0) || is_exec(vsrc1), is_exec(vdst)),
         Body::Vop3 {
             vdst, sdst, src, ..
-        } => is_exec(vdst) || sdst.is_some_and(is_exec) || src.into_iter().any(is_exec),
-        Body::Buffer { soffset, .. } => is_exec(soffset),
-        _ => false,
+        } => (
+            src.into_iter().any(is_exec),
+            is_exec(vdst) || sdst.is_some_and(is_exec),
+        ),
+        Body::Buffer { soffset, .. } => (is_exec(soffset), false),
+        _ => (false, false),
     }
 }
 
@@ -909,6 +1343,83 @@ mod tests {
             text,
         );
         assert_eq!(engine.reported.len(), 2);
+    }
+    #[test]
+    fn offset2_indices_are_elements_and_strips_preserve_winding_and_provoking_vertex() {
+        let mut regs = opgpu_pm4::ShadowRegs::new();
+        regs.write(reg::VGT_PRIMITIVE_TYPE, [6]).unwrap();
+        let mut d = state::derive(
+            &regs,
+            &PacketState::default(),
+            DrawPacket {
+                kind: DrawKind::Auto,
+                count: 4,
+                initiator: 2,
+                predicate: false,
+            },
+        );
+        let mut maps = Mappings::default();
+        maps.create(2).unwrap();
+        let mut pages = crate::PageImages::default();
+        for index_type in [0, 1] {
+            let values = [99u32, 98, 3, 5, 7, 9];
+            let bytes: Vec<_> = values
+                .into_iter()
+                .flat_map(|n| {
+                    if index_type == 0 {
+                        (n as u16).to_le_bytes().to_vec()
+                    } else {
+                        n.to_le_bytes().to_vec()
+                    }
+                })
+                .collect();
+            let va = 0x4000 + u64::from(index_type) * 0x4000;
+            maps.map(
+                2,
+                crate::Map {
+                    va,
+                    size: bytes.len() as u64,
+                    attr: crate::GPU_READ,
+                    backing: index_type,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+            pages.insert(index_type, 0, bytes).unwrap();
+            d.draw.kind = DrawKind::IndexOffset2 {
+                offset: 2,
+                max_size: 6,
+            };
+            d.draw.index_base = va;
+            d.draw.index_type = index_type;
+            d.index_offset = 10;
+            d.raster.su_sc_mode_cntl = 0;
+            let indices =
+                triangle_vertices(&maps, &pages, 2, &d).unwrap_or_else(|_| panic!("indices"));
+            assert_eq!(indices, [13, 15, 17, 15, 19, 17]);
+            d.raster.su_sc_mode_cntl = 1 << 19;
+            let indices =
+                triangle_vertices(&maps, &pages, 2, &d).unwrap_or_else(|_| panic!("indices"));
+            assert_eq!(indices, [17, 13, 15, 19, 17, 15]);
+            d.draw.kind = DrawKind::IndexOffset2 {
+                offset: 3,
+                max_size: 6,
+            };
+            assert!(matches!(
+                triangle_vertices(&maps, &pages, 2, &d),
+                Err(DrawError::Skip("skipped_index_extent"))
+            ));
+            d.draw.kind = DrawKind::IndexOffset2 {
+                offset: 2,
+                max_size: 6,
+            };
+            d.restart_index = Some(65535);
+            assert!(matches!(
+                triangle_vertices(&maps, &pages, 2, &d),
+                Err(DrawError::Skip("skipped_index_type_or_restart"))
+            ));
+            d.restart_index = None;
+        }
     }
     fn raster(su: u32, aa: u32, sc: u32, vs: u32) -> state::Raster {
         state::Raster {
@@ -972,18 +1483,43 @@ mod tests {
         }
     }
     #[test]
+    fn buffer_exec_refusals_distinguish_each_predicate_operation() {
+        // Authored LLVM gfx701 instructions, one operation plus s_endpgm.
+        for (word, name) in [
+            (0xbe80047e, "read"),
+            (0xbefe0400, "write"),
+            (0x87fe007e, "read_write"),
+            (0xbe80246a, "saveexec"),
+            (0xbefe0a7e, "wqm"),
+            (0x7c220300, "cmpx"),
+        ] {
+            let p = Program::build(&[word, 0xbf810000], Kind::Shader).unwrap();
+            let expected = format!("skipped_graphics_exec_{name}");
+            assert_eq!(DrawEngine::program_refusal(&p), Some(expected.as_str()));
+        }
+    }
+    #[test]
     fn explicit_exec_reads_and_writes_are_outside_virtual_lane_slice() {
-        assert!(explicit_exec(Body::Sop1 {
-            sdst: Operand::Sgpr(0),
-            ssrc0: Operand::ExecLo
-        }));
-        assert!(explicit_exec(Body::Sop1 {
-            sdst: Operand::ExecLo,
-            ssrc0: Operand::Sgpr(0)
-        }));
-        assert!(!explicit_exec(Body::Sop1 {
-            sdst: Operand::VccHi,
-            ssrc0: Operand::Sgpr(0)
-        }));
+        assert_eq!(
+            exec_access(Body::Sop1 {
+                sdst: Operand::Sgpr(0),
+                ssrc0: Operand::ExecLo
+            }),
+            (true, false)
+        );
+        assert_eq!(
+            exec_access(Body::Sop1 {
+                sdst: Operand::ExecLo,
+                ssrc0: Operand::Sgpr(0)
+            }),
+            (false, true)
+        );
+        assert_eq!(
+            exec_access(Body::Sop1 {
+                sdst: Operand::VccHi,
+                ssrc0: Operand::Sgpr(0)
+            }),
+            (false, false)
+        );
     }
 }

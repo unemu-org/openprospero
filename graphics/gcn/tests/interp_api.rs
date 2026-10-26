@@ -293,7 +293,6 @@ fn v_interp_attribute_and_register_limits() {
     for (code, why) in [
         (vintrp(1, 0, 33, 0), "v_interp attribute above 32"),
         (vintrp(1, 2, 63, 2), "v_interp attribute above 32"),
-        (vintrp(3, 0, 0, 3), "v_interp with VSRC = VDST"),
         (vintrp(3, 1, 0, 3), "v_interp with VSRC = VDST"),
     ] {
         match run1(&[code, 0xbf81_0000], &mut w.clone()) {
@@ -301,6 +300,11 @@ fn v_interp_attribute_and_register_limits() {
             r => panic!("{code:#x}: {r:?}"),
         }
     }
+    w.lds[0..4].copy_from_slice(&0.25f32.to_le_bytes());
+    w.lds[16..20].copy_from_slice(&2f32.to_le_bytes());
+    w.vgpr[3].fill(0.5f32.to_bits());
+    assert!(run1(&[vintrp(3, 0, 0, 3), 0xbf81_0000], &mut w).is_ok());
+    assert!(w.vgpr[3].iter().all(|v| *v == 1.25f32.to_bits()));
     // v_interp_mov_f32: VSRC is a selector, so VSRC = VDST is allowed.
     assert!(run1(&[vintrp(2, 2, 0, 2), 0xbf81_0000], &mut w).is_ok());
 }

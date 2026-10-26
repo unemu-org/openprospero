@@ -260,7 +260,7 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     c.fault_stop(Fault::ImageDescriptor, o, bad)?;
     for (dst, k) in (0..4).filter(|k| dmask >> k & 1 != 0).enumerate() {
         let r = StateReg::Vgpr(register(vdata, dst, o, i)?);
-        let val = if c.active_from_launch() && !c.vskip_possible {
+        let val = if c.proven_active() && !c.vskip_possible {
             result[k]
         } else {
             let old = c.get(r)?;

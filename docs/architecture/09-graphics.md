@@ -302,6 +302,17 @@ Strategy: S10 (`op-5ry.14`).
   errors. Derivatives come from quad broadcasts outside divergent control flow. Interpreter and GPU
   agree exactly in the differential tests (MEASURED on MoltenVK). Binding real compositor textures
   in the runtime is op-xe1.9.
+- **Amendment 2026-10-27 (op-xe1.8, op-xe1.9, `docs/research/t5-rects.md`, `t5-textures.md`): the
+  compositor's UI draws execute.** The DrawEngine admits fetch-shader calls, triangle strips and
+  `DRAW_INDEX_OFFSET_2`, VINTRP interpolation (P1/P2, flat/linear as set by `SPI_PS_INPUT_*`),
+  blending (with `BLEND_BYPASS`) and textures through the 8e software texture unit, with descriptors
+  discovered from SGPRs and guest memory. Render targets stay resident in a Vulkan image across the
+  draws of a submit and are written back through the MAPs before any label, EOP, flip or other point
+  the guest can observe; the MAP mirror is incremental (256 MiB bound) and keeps launch storage
+  separate from mirrored guest pages; root IBs are taken before visible labels let the guest recycle
+  them. Selectable dependency captures (`--opgpu-capture-draw-class`) feed headless replay tests that
+  keep only hashes and statistics in git. S24 with `--opgpu-draws` renders the original ShellUI: the
+  boot SONY logo and dialogs with correct text (MEASURED, frames kept outside the repository).
 
 ## Elements
 

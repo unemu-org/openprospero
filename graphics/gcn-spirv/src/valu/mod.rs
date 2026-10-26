@@ -624,7 +624,7 @@ fn write(
         .checked_add(k)
         .ok_or_else(|| unsupported(o, i, "VGPR outside the wave's allocation"))?;
     let r = StateReg::Vgpr(n);
-    let nv = if c.active_from_launch() && !c.vskip_possible {
+    let nv = if c.proven_active() && !c.vskip_possible {
         x
     } else {
         let old = c.get(r)?;

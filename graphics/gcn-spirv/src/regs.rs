@@ -132,6 +132,12 @@ pub(crate) struct Flow {
     /// Bumped at every write of EXEC: a uniform VGPR is uniform over the lanes of its
     /// epoch only.
     pub epoch: u32,
+    /// Every emitted invocation is still active. Unlike the uniform-value
+    /// epoch, this proof survives an identity/full-EXEC WQM write.
+    pub all_active: bool,
+    /// Mask pairs whose bit for every invocation at this point is set.
+    /// Saved full EXEC can restore the active proof without restoring epochs.
+    pub active_masks: BTreeSet<StateReg>,
     /// The float fields of MODE (bits 9:0) as far as they are known statically.
     pub mode: Option<u32>,
     /// Registers written on every path here.
@@ -237,6 +243,12 @@ impl Flow {
             } else {
                 self.epoch.max(o.epoch) + 1
             },
+            all_active: self.all_active && o.all_active,
+            active_masks: self
+                .active_masks
+                .intersection(&o.active_masks)
+                .copied()
+                .collect(),
             mode: if self.mode == o.mode { self.mode } else { None },
             definite: self.definite.intersection(&o.definite).copied().collect(),
             exec_and: self.exec_and.intersection(&o.exec_and).copied().collect(),
@@ -274,6 +286,8 @@ impl Flow {
     pub fn covers(&self, o: &Flow) -> bool {
         let j = self.join(o);
         j.spread == self.spread
+            && j.all_active == self.all_active
+            && j.active_masks == self.active_masks
             && j.diverged == self.diverged
             && j.mode == self.mode
             && j.exec_and == self.exec_and
@@ -373,6 +387,7 @@ impl<'a> Ctx<'a> {
             messages: 0,
             flow: Flow {
                 mode: Some(launch.mode & 0x3ff),
+                all_active: launch.initially_active,
                 ..Flow::default()
             },
             launch,
@@ -685,6 +700,7 @@ impl<'a> Ctx<'a> {
         if let Some(lo) = pair_lo(r) {
             self.flow.exec_and.remove(&lo);
             self.flow.full.remove(&lo);
+            self.flow.active_masks.remove(&lo);
             self.flow.within.remove(&lo);
             self.flow.within.retain(|_, b| *b != lo);
             self.flow.in_visit.remove(&lo);
@@ -694,7 +710,10 @@ impl<'a> Ctx<'a> {
         }
         self.flow.consts.remove(&r);
         match r {
-            StateReg::Exec(_) => self.flow.epoch += 1,
+            StateReg::Exec(_) => {
+                self.flow.epoch += 1;
+                self.flow.all_active = false;
+            }
             StateReg::Vgpr(n) => {
                 self.flow.uniform.remove(&n);
             }
@@ -835,13 +854,15 @@ impl<'a> Ctx<'a> {
         Ok(v)
     }
 
-    /// Whether the entry EXEC guarantee still holds (no EXEC write on this path).
-    pub fn active_from_launch(&self) -> bool {
-        self.launch.initially_active && self.flow.epoch == 0
+    /// Every invocation executing this point is in EXEC, either by the launch
+    /// proof or the active arm of an unchanged EXEC test. Parked invocations do
+    /// not execute that SPIR-V arm, so a write there needs no old destination.
+    pub fn proven_active(&self) -> bool {
+        self.flow.all_active || self.exec_nonzero()
     }
     /// Whether this lane is in EXEC (bool); the lane is masked to 0-63.
     pub fn live(&mut self, o: usize) -> CResult<Word> {
-        if self.active_from_launch() {
+        if self.proven_active() {
             return Ok(self.s.boolc(true));
         }
         self.exec_live = true;

@@ -939,7 +939,18 @@ fn smrd_load(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         let nv = if limit.is_some() {
             // The old value is read as any scalar source: a per-lane or diverged one is
             // refused there (design notes W2, W3), so the result is the wave's.
-            let old = c.get(r)?;
+            let supplied = if !c.regs.definite.contains(&r) {
+                c.abi
+                    .scalar_load_old(&mut c.s, r, inr)
+                    .map_err(abi(Some(o)))?
+            } else {
+                None
+            };
+            let old = if let Some(old) = supplied {
+                old
+            } else {
+                c.get(r)?
+            };
             let u32 = c.s.t.u32;
             c.s.select(u32, inr, w, old)?
         } else {
@@ -1192,7 +1203,7 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                 .checked_add(k as u8)
                 .ok_or_else(|| unsupported(o, i, "VGPR outside the wave's allocation"))?,
         );
-        let nv = if c.active_from_launch() {
+        let nv = if c.proven_active() {
             x
         } else {
             let old = c.get(r)?;

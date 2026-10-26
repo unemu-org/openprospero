@@ -231,8 +231,8 @@ fn abi_refusals_are_named() {
     assert!(compile(&p, &mut NoLane(StateAbi::default())).is_ok());
 }
 
-/// Guide 10.3.2, table 10.1 (as `gcn::interp`): ATTR 0 to 32, VSRC not VDST except for
-/// `v_interp_mov_f32`, whose VSRC is a selector.
+/// ATTR 0 to 32; P1 may overwrite its source (AMD GPUOpen compiler listing),
+/// P2 keeps the guide's alias restriction, and MOV's VSRC is a selector.
 #[test]
 fn v_interp_limits_are_named() {
     let vintrp = |vdst: u32, op: u32, attr: u32, vsrc: u32| {
@@ -244,9 +244,8 @@ fn v_interp_limits_are_named() {
     };
     assert_eq!(why(vintrp(1, 0, 33, 0)), "v_interp attribute above 32");
     assert_eq!(why(vintrp(1, 2, 63, 0)), "v_interp attribute above 32");
-    assert_eq!(why(vintrp(3, 0, 0, 3)), "v_interp with VSRC = VDST");
     assert_eq!(why(vintrp(3, 1, 0, 3)), "v_interp with VSRC = VDST");
-    for ok in [vintrp(1, 0, 32, 0), vintrp(2, 2, 0, 2)] {
+    for ok in [vintrp(3, 0, 0, 3), vintrp(1, 0, 32, 0), vintrp(2, 2, 0, 2)] {
         assert!(compile(&program(&[ok, 0xbf81_0000]), &mut StateAbi::default()).is_ok());
     }
 }

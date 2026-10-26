@@ -550,6 +550,7 @@ impl<'p> Emitter<'p> {
         // fact of the entry survives).
         assume.uniform.clear();
         assume.epoch += 1;
+        assume.all_active = false;
         // Nor are constants (review C2): a call target rewritten in the body would
         // otherwise keep its entry value on the next iteration.
         assume.consts.clear();
@@ -848,7 +849,10 @@ impl<'p> Emitter<'p> {
             c.s.b.branch(m)?;
             c.s.b.begin_block(Some(m))?;
         }
-        let joined = outs.iter().fold(not_called, |a, b| a.join(b));
+        // The no-match arm unconditionally faults and returns. It cannot
+        // contribute register facts to the continuation: doing so makes a
+        // fetch subroutine's newly initialized VGPRs appear undefined.
+        let joined = join_all(&outs).unwrap_or(not_called);
         c.restore(joined);
         Ok(())
     }

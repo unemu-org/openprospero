@@ -14,8 +14,11 @@ pub struct Vk {
     memory: vk::PhysicalDeviceMemoryProperties,
     limits: vk::PhysicalDeviceLimits,
     submission: std::sync::Mutex<()>,
+    heap_cache: std::sync::Mutex<Option<CachedBuffer>>,
+    target_cache: std::sync::Mutex<Option<CachedTarget>>,
     bda: ash::khr::buffer_device_address::Device,
     pub name: String,
+    pub fragment_quads: bool,
 }
 
 fn err(what: &str) -> impl Fn(vk::Result) -> String + '_ {
@@ -110,6 +113,15 @@ impl Vk {
                 .first()
                 .ok_or("no Vulkan device")?;
             let props = instance.get_physical_device_properties(pd);
+            let mut subgroups = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroups);
+            instance.get_physical_device_properties2(pd, &mut properties);
+            let fragment_quads = subgroups
+                .supported_stages
+                .contains(vk::ShaderStageFlags::FRAGMENT)
+                && subgroups
+                    .supported_operations
+                    .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::QUAD);
             let name = CStr::from_ptr(props.device_name.as_ptr())
                 .to_string_lossy()
                 .into_owned();
@@ -186,8 +198,11 @@ impl Vk {
                 memory,
                 limits: props.limits,
                 submission: std::sync::Mutex::new(()),
+                heap_cache: Default::default(),
+                target_cache: Default::default(),
                 bda,
                 name,
+                fragment_quads,
             })
         }
     }
@@ -195,16 +210,48 @@ impl Vk {
     /// A per-submit device-address heap; ownership keeps every address alive until
     /// the synchronous draw completes. The allocation's usable base is 16 KiB aligned.
     pub fn heap(&self, size: usize) -> Result<Buffer<'_>, String> {
-        Buffer::new(
+        let cached = self
+            .heap_cache
+            .lock()
+            .map_err(|_| "heap cache poisoned")?
+            .take();
+        if let Some(raw) = cached {
+            if raw.size >= size + 16384 {
+                return Ok(Buffer {
+                    vk: self,
+                    buffer: raw.buffer,
+                    memory: raw.memory,
+                    size: raw.size,
+                    address: raw.address,
+                    generation: raw.generation,
+                    recycle: true,
+                });
+            }
+            // SAFETY: a returned heap lease has no in-flight users.
+            unsafe {
+                raw.destroy(&self.device);
+            }
+        }
+        let mut heap = Buffer::new(
             self,
             size + 16384,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-        )
+        )?;
+        heap.recycle = true;
+        Ok(heap)
     }
 
     /// Render to an optimal image with LOAD semantics, then wait and read it back.
     /// `push` is the executor's 96-byte ABI; no vertex input is bound.
     pub fn draw(&self, info: &Draw<'_>, pixels: &mut [u8]) -> Result<(), String> {
+        self.load_target(info.width, info.height, pixels)?;
+        self.draw_resident(info)?;
+        self.commit_target()?;
+        self.read_target(pixels)
+    }
+    /// Render into the scratch image. The caller inspects its shader status
+    /// before commit_target; refusals/faults leave the committed image intact.
+    pub fn draw_resident(&self, info: &Draw<'_>) -> Result<(), String> {
         let _queue_guard = self
             .submission
             .lock()
@@ -240,105 +287,21 @@ impl Vk {
             return Err("draw exceeds Vulkan device raster limits".into());
         }
         let d = &self.device;
-        let bytes = usize::try_from(u64::from(info.width) * u64::from(info.height) * 4)
-            .map_err(|_| "draw byte extent overflow")?;
-        if bytes != pixels.len() || info.push.len() != 96 {
+        if info.push.len() != 96 {
             return Err("draw ABI extent".into());
         }
-        let mut upload = Buffer::new(
-            self,
-            bytes,
-            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-        )?;
-        upload.write(0, pixels)?;
+        let target_guard = self
+            .target_cache
+            .lock()
+            .map_err(|_| "target cache poisoned")?;
+        let target = target_guard.as_ref().ok_or("no resident target")?;
+        if (target.width, target.height) != (info.width, info.height) {
+            return Err("resident target extent".into());
+        }
         let mut objects = Objects::new(self);
         // SAFETY: all create infos refer to live local data; Objects owns handles in
         // reverse dependency order. Commands complete before any resource is retired.
         unsafe {
-            objects.image = d
-                .create_image(
-                    &vk::ImageCreateInfo::default()
-                        .image_type(vk::ImageType::TYPE_2D)
-                        .format(vk::Format::B8G8R8A8_UNORM)
-                        .extent(vk::Extent3D {
-                            width: info.width,
-                            height: info.height,
-                            depth: 1,
-                        })
-                        .mip_levels(1)
-                        .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
-                        .tiling(vk::ImageTiling::OPTIMAL)
-                        .usage(
-                            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                                | vk::ImageUsageFlags::TRANSFER_SRC
-                                | vk::ImageUsageFlags::TRANSFER_DST,
-                        )
-                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                    None,
-                )
-                .map_err(err("draw image"))?;
-            let req = d.get_image_memory_requirements(objects.image);
-            let ty = (0..self.memory.memory_type_count)
-                .find(|i| req.memory_type_bits & (1 << i) != 0)
-                .ok_or("image memory type")?;
-            objects.memory = d
-                .allocate_memory(
-                    &vk::MemoryAllocateInfo::default()
-                        .allocation_size(req.size)
-                        .memory_type_index(ty),
-                    None,
-                )
-                .map_err(err("image memory"))?;
-            d.bind_image_memory(objects.image, objects.memory, 0)
-                .map_err(err("bind image"))?;
-            let range = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .level_count(1)
-                .layer_count(1);
-            objects.view = d
-                .create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(objects.image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::B8G8R8A8_UNORM)
-                        .subresource_range(range),
-                    None,
-                )
-                .map_err(err("draw view"))?;
-            let att = [vk::AttachmentDescription::default()
-                .format(vk::Format::B8G8R8A8_UNORM)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let reference = [vk::AttachmentReference::default()
-                .attachment(0)
-                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let sub = [vk::SubpassDescription::default()
-                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                .color_attachments(&reference)];
-            objects.renderpass = d
-                .create_render_pass(
-                    &vk::RenderPassCreateInfo::default()
-                        .attachments(&att)
-                        .subpasses(&sub),
-                    None,
-                )
-                .map_err(err("render pass"))?;
-            let views = [objects.view];
-            objects.framebuffer = d
-                .create_framebuffer(
-                    &vk::FramebufferCreateInfo::default()
-                        .render_pass(objects.renderpass)
-                        .attachments(&views)
-                        .width(info.width)
-                        .height(info.height)
-                        .layers(1),
-                    None,
-                )
-                .map_err(err("framebuffer"))?;
             let push = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
                 .size(96)];
@@ -403,7 +366,13 @@ impl Vk {
             let ms = vk::PipelineMultisampleStateCreateInfo::default()
                 .rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let blend = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(false)
+                .blend_enable(info.blend)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
                 .color_write_mask(vk::ColorComponentFlags::from_raw(info.write_mask))];
             let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
             let pci = [vk::GraphicsPipelineCreateInfo::default()
@@ -415,7 +384,7 @@ impl Vk {
                 .multisample_state(&ms)
                 .color_blend_state(&cb)
                 .layout(objects.layout)
-                .render_pass(objects.renderpass)
+                .render_pass(target.scratch.renderpass)
                 .subpass(0)];
             match d.create_graphics_pipelines(vk::PipelineCache::null(), &pci, None) {
                 Ok(p) => objects.pipeline = p[0],
@@ -446,33 +415,54 @@ impl Vk {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(err("begin draw"))?;
-            let transition = |old, new, src, dst, ss, ds| {
-                let barrier = [vk::ImageMemoryBarrier::default()
-                    .image(objects.image)
-                    .subresource_range(range)
-                    .old_layout(old)
-                    .new_layout(new)
-                    .src_access_mask(src)
-                    .dst_access_mask(dst)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    ss,
-                    ds,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &barrier,
-                );
-            };
+            // Completed earlier draws can still have attachment writes in
+            // caches. GENERAL keeps both images usable for transfers and LOAD.
+            image_barrier(
+                d,
+                cmd,
+                target.front.image,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::MEMORY_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+            );
+            image_barrier(
+                d,
+                cmd,
+                target.scratch.image,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
+            let sub = vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1);
+            let region = [vk::ImageCopy::default()
+                .src_subresource(sub)
+                .dst_subresource(sub)
+                .extent(vk::Extent3D {
+                    width: info.width,
+                    height: info.height,
+                    depth: 1,
+                })];
+            d.cmd_copy_image(
+                cmd,
+                target.front.image,
+                vk::ImageLayout::GENERAL,
+                target.scratch.image,
+                vk::ImageLayout::GENERAL,
+                &region,
+            );
+            image_barrier(
+                d,
+                cmd,
+                target.scratch.image,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            );
             let host = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                .dst_access_mask(
-                    vk::AccessFlags::SHADER_READ
-                        | vk::AccessFlags::SHADER_WRITE
-                        | vk::AccessFlags::TRANSFER_READ,
-                )];
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
             d.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::HOST,
@@ -481,40 +471,6 @@ impl Vk {
                 &host,
                 &[],
                 &[],
-            );
-            transition(
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::AccessFlags::empty(),
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-            );
-            let region = [vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D {
-                    width: info.width,
-                    height: info.height,
-                    depth: 1,
-                })];
-            d.cmd_copy_buffer_to_image(
-                cmd,
-                upload.buffer,
-                objects.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &region,
-            );
-            transition(
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             );
             let area = vk::Rect2D {
                 offset: vk::Offset2D::default(),
@@ -526,8 +482,8 @@ impl Vk {
             d.cmd_begin_render_pass(
                 cmd,
                 &vk::RenderPassBeginInfo::default()
-                    .render_pass(objects.renderpass)
-                    .framebuffer(objects.framebuffer)
+                    .render_pass(target.scratch.renderpass)
+                    .framebuffer(target.scratch.framebuffer)
                     .render_area(area),
                 vk::SubpassContents::INLINE,
             );
@@ -541,38 +497,6 @@ impl Vk {
             );
             d.cmd_draw(cmd, info.count, info.instances, 0, 0);
             d.cmd_end_render_pass(cmd);
-            transition(
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::TRANSFER,
-            );
-            // Upload/readback reuse the same buffer; its earlier transfer read precedes this write.
-            let reuse = [vk::BufferMemoryBarrier::default()
-                .buffer(upload.buffer)
-                .size(vk::WHOLE_SIZE)
-                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &reuse,
-                &[],
-            );
-            d.cmd_copy_image_to_buffer(
-                cmd,
-                objects.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                upload.buffer,
-                &region,
-            );
             let host = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ)];
@@ -596,14 +520,281 @@ impl Vk {
             objects.in_flight = true;
             // Move every local submission owner into the completion boundary.
             // The caller retains the device-address heap throughout this call.
-            let (mut objects, mut upload) = finish_submission((objects, upload), |(objects, _)| {
+            let mut objects = finish_submission(objects, |objects| {
                 d.queue_submit(self.queue, &submit, objects.fence)?;
                 d.wait_for_fences(&[objects.fence], true, 5_000_000_000)
             });
             objects.in_flight = false;
-            upload.read(0, pixels)?;
         }
         Ok(())
+    }
+    /// Synchronous target upload. Call only on first use or after a CPU-visible
+    /// boundary; the committed image is otherwise retained between draws.
+    pub fn load_target(&self, width: u32, height: u32, pixels: &[u8]) -> Result<(), String> {
+        let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
+        if width == 0
+            || height == 0
+            || width > self.limits.max_image_dimension2_d
+            || height > self.limits.max_image_dimension2_d
+            || pixels.len() as u64 != u64::from(width) * u64::from(height) * 4
+        {
+            return Err("target upload extent".into());
+        }
+        let mut cache = self
+            .target_cache
+            .lock()
+            .map_err(|_| "target cache poisoned")?;
+        if cache
+            .as_ref()
+            .is_some_and(|t| (t.width, t.height) != (width, height))
+        {
+            if let Some(old) = cache.take() {
+                unsafe {
+                    old.destroy(&self.device);
+                }
+            }
+        }
+        if cache.is_none() {
+            let mut front = self.target_objects(width, height)?;
+            let mut scratch = self.target_objects(width, height)?;
+            *cache = Some(CachedTarget {
+                front: CachedImage::take(&mut front),
+                scratch: CachedImage::take(&mut scratch),
+                width,
+                height,
+                initialized: false,
+            });
+        }
+        let target = cache.as_mut().unwrap();
+        let mut upload = Buffer::new(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_SRC)?;
+        upload.write(0, pixels)?;
+        self.commands(|d, cmd| unsafe {
+            let old = if target.initialized {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::UNDEFINED
+            };
+            image_barrier(
+                d,
+                cmd,
+                target.front.image,
+                old,
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
+            if !target.initialized {
+                image_barrier(
+                    d,
+                    cmd,
+                    target.scratch.image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::MEMORY_WRITE,
+                );
+            }
+            let host = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &host,
+                &[],
+                &[],
+            );
+            d.cmd_copy_buffer_to_image(
+                cmd,
+                upload.buffer,
+                target.front.image,
+                vk::ImageLayout::GENERAL,
+                &copy_region(width, height),
+            );
+        })?;
+        target.initialized = true;
+        Ok(())
+    }
+    pub fn commit_target(&self) -> Result<(), String> {
+        let mut guard = self
+            .target_cache
+            .lock()
+            .map_err(|_| "target cache poisoned")?;
+        let target = guard.as_mut().ok_or("no resident target")?;
+        std::mem::swap(&mut target.front, &mut target.scratch);
+        Ok(())
+    }
+    pub fn read_target(&self, pixels: &mut [u8]) -> Result<(), String> {
+        let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
+        let guard = self
+            .target_cache
+            .lock()
+            .map_err(|_| "target cache poisoned")?;
+        let target = guard.as_ref().ok_or("no resident target")?;
+        if pixels.len() as u64 != u64::from(target.width) * u64::from(target.height) * 4 {
+            return Err("target readback extent".into());
+        }
+        let mut readback = Buffer::new(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_DST)?;
+        self.commands(|d, cmd| unsafe {
+            image_barrier(
+                d,
+                cmd,
+                target.front.image,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::MEMORY_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+            );
+            d.cmd_copy_image_to_buffer(
+                cmd,
+                target.front.image,
+                vk::ImageLayout::GENERAL,
+                readback.buffer,
+                &copy_region(target.width, target.height),
+            );
+            let host = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &host,
+                &[],
+                &[],
+            );
+        })?;
+        readback.read(0, pixels)
+    }
+    fn commands(&self, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), String> {
+        let d = &self.device;
+        let mut objects = Objects::new(self);
+        // SAFETY: every recorded resource is owned by a caller above this frame;
+        // fatal completion exits without unwinding any of those owners.
+        unsafe {
+            objects.pool = d
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.family),
+                    None,
+                )
+                .map_err(err("transfer pool"))?;
+            let cmd = d
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(objects.pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(err("transfer command"))?[0];
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+                .map_err(err("begin transfer"))?;
+            record(d, cmd);
+            d.end_command_buffer(cmd).map_err(err("end transfer"))?;
+            objects.fence = d
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(err("transfer fence"))?;
+            let commands = [cmd];
+            let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
+            objects.in_flight = true;
+            let mut objects = finish_submission(objects, |objects| {
+                d.queue_submit(self.queue, &submit, objects.fence)?;
+                d.wait_for_fences(&[objects.fence], true, 5_000_000_000)
+            });
+            objects.in_flight = false;
+        }
+        Ok(())
+    }
+    fn target_objects(&self, width: u32, height: u32) -> Result<Objects<'_>, String> {
+        let d = &self.device;
+        let mut objects = Objects::new(self);
+        // SAFETY: checked device extents; Objects owns every partially created handle.
+        unsafe {
+            objects.image = d
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(vk::Format::B8G8R8A8_UNORM)
+                        .extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::TRANSFER_DST,
+                        )
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .map_err(err("draw image"))?;
+            let req = d.get_image_memory_requirements(objects.image);
+            let ty = (0..self.memory.memory_type_count)
+                .find(|i| req.memory_type_bits & (1 << i) != 0)
+                .ok_or("image memory type")?;
+            objects.memory = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )
+                .map_err(err("image memory"))?;
+            d.bind_image_memory(objects.image, objects.memory, 0)
+                .map_err(err("bind image"))?;
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            objects.view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(objects.image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(vk::Format::B8G8R8A8_UNORM)
+                        .subresource_range(range),
+                    None,
+                )
+                .map_err(err("draw view"))?;
+            let att = [vk::AttachmentDescription::default()
+                .format(vk::Format::B8G8R8A8_UNORM)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .initial_layout(vk::ImageLayout::GENERAL)
+                .final_layout(vk::ImageLayout::GENERAL)];
+            let reference = [vk::AttachmentReference::default()
+                .attachment(0)
+                .layout(vk::ImageLayout::GENERAL)];
+            let sub = [vk::SubpassDescription::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .color_attachments(&reference)];
+            objects.renderpass = d
+                .create_render_pass(
+                    &vk::RenderPassCreateInfo::default()
+                        .attachments(&att)
+                        .subpasses(&sub),
+                    None,
+                )
+                .map_err(err("render pass"))?;
+            let views = [objects.view];
+            objects.framebuffer = d
+                .create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(objects.renderpass)
+                        .attachments(&views)
+                        .width(width)
+                        .height(height)
+                        .layers(1),
+                    None,
+                )
+                .map_err(err("framebuffer"))?;
+        }
+        Ok(objects)
     }
 }
 
@@ -621,6 +812,7 @@ pub struct Draw<'a> {
     pub write_mask: u32,
     pub count: u32,
     pub instances: u32,
+    pub blend: bool,
 }
 
 /// A coherent host-visible buffer. Only checked copies expose mapped memory.
@@ -630,6 +822,8 @@ pub struct Buffer<'a> {
     memory: vk::DeviceMemory,
     size: usize,
     address: u64,
+    generation: u64,
+    recycle: bool,
 }
 impl<'a> Buffer<'a> {
     fn new(gpu: &'a Vk, size: usize, usage: vk::BufferUsageFlags) -> Result<Self, String> {
@@ -691,8 +885,13 @@ impl<'a> Buffer<'a> {
                 memory,
                 size,
                 address,
+                generation: NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                recycle: false,
             })
         }
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
     pub fn address(&self) -> u64 {
         self.address
@@ -718,6 +917,50 @@ impl<'a> Buffer<'a> {
             self.vk.device.unmap_memory(self.memory);
         }
         Ok(())
+    }
+    /// Compare exact page bytes, then map once and upload only changed pages.
+    /// No hash collision or unreported guest write can make a page look clean.
+    pub fn write_changes(
+        &mut self,
+        offset: usize,
+        bytes: &[u8],
+        previous: &[u8],
+    ) -> Result<usize, String> {
+        if offset
+            .checked_add(bytes.len())
+            .is_none_or(|end| end > self.size)
+        {
+            return Err("buffer diff extent".into());
+        }
+        let changed: Vec<_> = bytes
+            .chunks(16384)
+            .enumerate()
+            .filter_map(|(i, new)| {
+                (previous.get(i * 16384..i * 16384 + new.len()) != Some(new))
+                    .then_some((i * 16384, new))
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        let copied = changed.iter().map(|(_, b)| b.len()).sum();
+        // SAFETY: all ranges are bounded above and caller has completed GPU work.
+        unsafe {
+            let p = self
+                .vk
+                .device
+                .map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                .map_err(err("map diff"))?;
+            for (at, data) in changed {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    p.cast::<u8>().add(offset + at),
+                    data.len(),
+                );
+            }
+            self.vk.device.unmap_memory(self.memory);
+        }
+        Ok(copied)
     }
     pub fn read(&mut self, offset: usize, bytes: &mut [u8]) -> Result<(), String> {
         if offset
@@ -745,6 +988,23 @@ impl<'a> Buffer<'a> {
 }
 impl Drop for Buffer<'_> {
     fn drop(&mut self) {
+        if self.recycle {
+            if let Ok(mut cache) = self.vk.heap_cache.lock() {
+                let raw = CachedBuffer {
+                    buffer: self.buffer,
+                    memory: self.memory,
+                    size: self.size,
+                    address: self.address,
+                    generation: self.generation,
+                };
+                if let Some(old) = cache.replace(raw) {
+                    unsafe {
+                        old.destroy(&self.vk.device);
+                    }
+                }
+                return;
+            }
+        }
         unsafe {
             self.vk.device.destroy_buffer(self.buffer, None);
             self.vk.device.free_memory(self.memory, None);
@@ -756,6 +1016,12 @@ impl Drop for Vk {
         unsafe {
             // Every submitted draw completed synchronously, or the process
             // exited with retained ownership at the completion boundary.
+            if let Some(heap) = self.heap_cache.get_mut().ok().and_then(Option::take) {
+                heap.destroy(&self.device);
+            }
+            if let Some(target) = self.target_cache.get_mut().ok().and_then(Option::take) {
+                target.destroy(&self.device);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -817,6 +1083,115 @@ impl Drop for Objects<'_> {
     }
 }
 
+static NEXT_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+struct CachedBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: usize,
+    address: u64,
+    generation: u64,
+}
+impl CachedBuffer {
+    unsafe fn destroy(self, d: &ash::Device) {
+        unsafe {
+            d.destroy_buffer(self.buffer, None);
+            d.free_memory(self.memory, None);
+        }
+    }
+}
+struct CachedImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    renderpass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+}
+impl CachedImage {
+    fn take(o: &mut Objects<'_>) -> Self {
+        Self {
+            image: std::mem::replace(&mut o.image, vk::Image::null()),
+            memory: std::mem::replace(&mut o.memory, vk::DeviceMemory::null()),
+            view: std::mem::replace(&mut o.view, vk::ImageView::null()),
+            renderpass: std::mem::replace(&mut o.renderpass, vk::RenderPass::null()),
+            framebuffer: std::mem::replace(&mut o.framebuffer, vk::Framebuffer::null()),
+        }
+    }
+    unsafe fn destroy(self, d: &ash::Device) {
+        unsafe {
+            d.destroy_framebuffer(self.framebuffer, None);
+            d.destroy_render_pass(self.renderpass, None);
+            d.destroy_image_view(self.view, None);
+            d.destroy_image(self.image, None);
+            d.free_memory(self.memory, None);
+        }
+    }
+}
+struct CachedTarget {
+    front: CachedImage,
+    scratch: CachedImage,
+    width: u32,
+    height: u32,
+    initialized: bool,
+}
+impl CachedTarget {
+    unsafe fn destroy(self, d: &ash::Device) {
+        unsafe {
+            self.front.destroy(d);
+            self.scratch.destroy(d);
+        }
+    }
+}
+fn copy_region(width: u32, height: u32) -> [vk::BufferImageCopy; 1] {
+    [vk::BufferImageCopy::default()
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1),
+        )
+        .image_extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })]
+}
+unsafe fn image_barrier(
+    d: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    old: vk::ImageLayout,
+    src: vk::AccessFlags,
+    dst: vk::AccessFlags,
+) {
+    let range = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+    let barriers = [vk::ImageMemoryBarrier::default()
+        .image(image)
+        .subresource_range(range)
+        .old_layout(old)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_access_mask(if old == vk::ImageLayout::UNDEFINED {
+            vk::AccessFlags::empty()
+        } else {
+            src
+        })
+        .dst_access_mask(dst)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barriers,
+        );
+    }
+}
+
 struct InstanceGuard(Option<ash::Instance>);
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
@@ -861,6 +1236,8 @@ mod tests {
                 memory: vk::DeviceMemory::null(),
                 size: 16384,
                 address: 16384,
+                generation: 0,
+                recycle: false,
             };
             let mut objects = Objects::new(&gpu);
             objects.in_flight = true;
@@ -1009,8 +1386,11 @@ mod tests {
                 memory: Default::default(),
                 limits: Default::default(),
                 submission: Default::default(),
+                heap_cache: Default::default(),
+                target_cache: Default::default(),
                 bda,
                 name: String::new(),
+                fragment_quads: false,
             }
         }
     }

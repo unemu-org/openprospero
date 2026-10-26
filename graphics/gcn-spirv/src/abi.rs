@@ -311,6 +311,17 @@ pub trait HostAbi {
     /// This invocation's lane in its wave (u32). The contract is 0-63, each lane of a wave
     /// once; the recompiler masks the value with 63 where it shifts by it.
     fn lane(&mut self, spv: &mut Spv) -> Result<Word, AbiError>;
+    /// Optional old value for a scalar buffer load whose destination is not
+    /// definitely written. A runtime may terminate/refuse the OOB path before
+    /// supplying a dead value; returning None retains the strict launch read.
+    fn scalar_load_old(
+        &mut self,
+        _spv: &mut Spv,
+        _reg: StateReg,
+        _in_range: Word,
+    ) -> Result<Option<Word>, AbiError> {
+        Ok(None)
+    }
     /// Admit a runtime vector buffer descriptor before any resource access.
     /// Returns the effective live predicate. An executor with a restricted lane
     /// model may record a refusal and return false; it must withhold the draw's

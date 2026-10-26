@@ -61,11 +61,13 @@ pub(crate) fn vintrp(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         return Err(unsupported(o, i, "not a VINTRP body"));
     };
     // Guide 10.3.2, table 10.1: "Attribute number: 0 to 32"; "VSRC must not be the same
-    // register as VDST" (v_interp_mov's VSRC is a selector). As `gcn::interp`.
+    // register as VDST". P1 in-place is nevertheless emitted by AMD's compiler
+    // (GPUOpen GDC 2019 RE ENGINE listing); sample S before writing D. Keep
+    // P2's restriction until that form has an independent oracle.
     if attr > 32 {
         return Err(unsupported(o, i, "v_interp attribute above 32"));
     }
-    if i.name() != "v_interp_mov_f32" && vsrc == vdst {
+    if i.name() == "v_interp_p2_f32" && vsrc == vdst {
         return Err(unsupported(o, i, "v_interp with VSRC = VDST"));
     }
     let op = match i.name() {
@@ -93,7 +95,14 @@ pub(crate) fn vintrp(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         InterpOp::Mov(_) => c.s.u32c(0),
         _ => c.get(StateReg::Vgpr(vsrc))?,
     };
-    let d = c.get(StateReg::Vgpr(vdst))?;
+    // P1 and MOV overwrite D under full EXEC. P2 alone consumes its old D.
+    // Keep the ordinary undefined-source check whenever inactive lanes or VSKIP
+    // can preserve the destination.
+    let d = if c.proven_active() && !c.vskip_possible && !matches!(op, InterpOp::P2) {
+        c.s.u32c(0)
+    } else {
+        c.get(StateReg::Vgpr(vdst))?
+    };
     let live = c.live(o)?;
     let req = Interp {
         offset: o,
