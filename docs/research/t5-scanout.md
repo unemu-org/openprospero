@@ -263,3 +263,10 @@ FreeBSD-source write, or physical-console experiment was performed.
 > mode; sampled cleared/unchanged surfaces do not establish rendering.
 > Unsupported format/layout or unavailable memory is a named presenter
 > error, without suppressing faithful labels or inventing pixels.
+
+## Window validation (2026-10-26, owner)
+
+**MEASURED:** `opgpu window-test` built from main `ad73453` on the owner's
+Mac (normal GUI session): the window opens through Vulkan/MoltenVK
+(`B8G8R8A8_UNORM` swapchain, 73 frames presented in the 3-second test) and
+the owner confirmed the red, green, blue and gray test bars on screen.
