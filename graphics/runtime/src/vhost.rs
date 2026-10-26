@@ -13,7 +13,7 @@ use opgpu_vhost::{
     Backend,
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{fence, Ordering},
         Mutex,
@@ -110,6 +110,8 @@ pub struct Session<C = HostClock> {
     pub runtime: Runtime,
     pub capture: Option<crate::capture::Capture>,
     pub verbose: bool,
+    pub presenter: Option<crate::scanout::Presenter>,
+    pids: BTreeMap<u32, u32>,
     diagnostics: Diagnostics,
     clock: C,
     event_seq: u32,
@@ -130,6 +132,8 @@ impl<C: Clock> Session<C> {
             runtime,
             capture: None,
             verbose: false,
+            presenter: None,
+            pids: BTreeMap::new(),
             diagnostics: Diagnostics::default(),
             clock,
             event_seq: 0,
@@ -225,6 +229,13 @@ impl<C: Clock> Session<C> {
             verbose: self.verbose,
             packets: 0,
         };
+        // Read-only presentation has its own RAM snapshot. Retiring mappings
+        // must drain just the memory read, never disk I/O or window work.
+        if matches!(h.ty, 0x11 | 0x21 | 0x22 | 0x40) {
+            if let Some(presenter) = &mut self.presenter {
+                presenter.invalidate();
+            }
+        }
         let execute_start = std::time::Instant::now();
         let result = if matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40) {
             dump::execute_message(
@@ -250,6 +261,34 @@ impl<C: Clock> Session<C> {
             );
         }
         let mut frames = Vec::new();
+        if result.is_ok() {
+            if h.ty == 0x10 && bytes.len() == 28 {
+                self.pids
+                    .insert(ctx, u32::from_le_bytes(bytes[20..24].try_into().unwrap()));
+            } else if h.ty == 0x11 {
+                self.pids.remove(&ctx);
+            }
+            if let Some(presenter) = &mut self.presenter {
+                if h.ty == 0x40 {
+                    let port = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+                    let index = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+                    if let Some(r) = self.runtime.registration(ctx, port, index) {
+                        presenter.register(ctx, self.pids.get(&ctx).copied().unwrap_or(0), r);
+                    }
+                }
+                for event in &events.events {
+                    if let Event::FlipDone {
+                        ctx,
+                        videoout,
+                        buffer_index,
+                        ..
+                    } = event
+                    {
+                        presenter.flip(&self.runtime, ram, *ctx, *videoout, *buffer_index);
+                    }
+                }
+            }
+        }
         let has_error = events
             .events
             .iter()
@@ -409,6 +448,10 @@ impl<C: Clock + Send> Backend for Session<C> {
     }
     fn reset(&mut self) {
         println!("opgpu: reset summary {:?}", self.diagnostics);
+        if let Some(presenter) = &mut self.presenter {
+            presenter.invalidate();
+        }
+        self.pids.clear();
         if let Some(capture) = &mut self.capture {
             capture.reset_contexts();
         }
@@ -422,16 +465,103 @@ impl<C: Clock + Send> Backend for Session<C> {
         self.commands.clear();
     }
     fn stopped(&mut self) {
+        if let Some(presenter) = &mut self.presenter {
+            presenter.invalidate();
+            println!("opgpu: scanout dropped={}", presenter.dropped);
+        }
         println!("opgpu: stopped summary {:?}", self.diagnostics);
         // GPAs and heads remain valid on an ordinary stop/resume. Keep pending
         // events even when the command has already reached used. Only reset
         // (a fresh ring/connection epoch) can discard them.
+    }
+    fn memory_changed(&mut self) {
+        if let Some(presenter) = &mut self.presenter {
+            presenter.invalidate();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completed_flip_writes_ppm_once_and_missing_scanout_never_faults_guest() {
+        use crate::scanout::{Presenter, BGRA8_SRGB};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "opgpu-frames-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let r = ram();
+        let mut s = Session::new(Time);
+        let (window_tx, window_rx) = std::sync::mpsc::sync_channel(1);
+        s.presenter = Some(
+            Presenter::new(
+                Some(directory.clone()),
+                std::time::Duration::ZERO,
+                Some(window_tx),
+            )
+            .unwrap(),
+        );
+        let mut create = Vec::new();
+        create.extend(7u32.to_le_bytes());
+        create.extend(123u32.to_le_bytes());
+        create.extend(0u32.to_le_bytes());
+        assert!(s.command(&r, &dump::message(0x10, 1, &create)).is_empty());
+        s.runtime
+            .mappings
+            .map(
+                7,
+                crate::Map {
+                    va: 0x900000000,
+                    size: 8,
+                    attr: crate::GPU_READ,
+                    backing: 0,
+                    backing_offset: 0x20000,
+                },
+            )
+            .unwrap();
+        r.write(0x20000, &[10, 20, 30, 40, 50, 60, 70, 80]).unwrap();
+        let mut reg = Vec::new();
+        for word in [7u32, 1, 0] {
+            reg.extend(word.to_le_bytes());
+        }
+        reg.extend(0x900000000u64.to_le_bytes());
+        for word in [2u32, 1, 2, BGRA8_SRGB, 0] {
+            reg.extend(word.to_le_bytes());
+        }
+        assert!(s.command(&r, &dump::message(0x40, 2, &reg)).is_empty());
+        let mut flip = Vec::new();
+        for word in [7u32, 1, 0, 3] {
+            flip.extend(word.to_le_bytes());
+        }
+        flip.extend(99u64.to_le_bytes());
+        flip.extend(0u64.to_le_bytes());
+        let message = dump::message(0x31, 3, &flip);
+        let events = s.command(&r, &message);
+        assert_eq!(events.len(), 1);
+        assert_eq!(Header::parse(&events[0]).unwrap().ty, 0x52);
+        assert_eq!(s.command(&r, &message), events); // dedup must not capture again
+        let frame = window_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(frame.rgba, [30, 20, 10, 40, 70, 60, 50, 80]);
+        assert_eq!(
+            std::fs::read(directory.join("frame-000001.ppm")).unwrap(),
+            [b"P6\n2 1\n255\n".as_slice(), &[30, 20, 10, 70, 60, 50]].concat()
+        );
+        let manifest = std::fs::read_to_string(directory.join("frames.jsonl")).unwrap();
+        assert!(manifest.contains("\"pid\":123"));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+        // Unmapped pixels remain a presenter error, never a guest flip failure.
+        s.runtime.mappings.unmap(7, 0x900000000, 8).unwrap();
+        let events = s.command(&r, &dump::message(0x31, 4, &flip));
+        assert_eq!(Header::parse(&events[0]).unwrap().ty, 0x52);
+        s.presenter.take().unwrap().invalidate();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[test]
     fn diagnostics_have_bounded_output_and_keep_execution_distribution() {
         let mut d = Diagnostics::default();

@@ -5,6 +5,7 @@
 //! process VA → guest-physical comes from the kernel, guest-physical → host pointer from here.
 
 use std::os::fd::RawFd;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct Region {
@@ -29,9 +30,11 @@ impl Drop for Region {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct GuestRam {
-    pub regions: Vec<Region>,
+    // A read-only scanout job may outlive the borrowed transport callback.
+    // Clones retain the mmap, never a pointer into a replaced memory table.
+    pub regions: Vec<Arc<Region>>,
 }
 
 impl GuestRam {
@@ -118,14 +121,14 @@ impl GuestRam {
                 std::io::Error::last_os_error()
             ));
         }
-        self.regions.push(Region {
+        self.regions.push(Arc::new(Region {
             gpa,
             size,
             uaddr,
             host: unsafe { (p as *mut u8).add(mmap_offset as usize) },
             map_len: len,
             map_base: p,
-        });
+        }));
         Ok(())
     }
 
@@ -155,14 +158,14 @@ impl GuestRam {
     /// A region over memory the caller owns (tests): no fd, nothing unmapped on drop.
     #[cfg(test)]
     pub fn add_raw(&mut self, gpa: u64, uaddr: u64, host: *mut u8, size: u64) {
-        self.regions.push(Region {
+        self.regions.push(Arc::new(Region {
             gpa,
             size,
             uaddr,
             host,
             map_len: 0,
             map_base: std::ptr::null_mut(),
-        });
+        }));
     }
 
     pub fn total(&self) -> u64 {
@@ -173,6 +176,26 @@ impl GuestRam {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_snapshot_keeps_mmap_alive_after_table_replacement() {
+        use std::{fs::OpenOptions, os::fd::IntoRawFd};
+        let path = std::env::temp_dir().join(format!("opgpu-ram-clone-{}", std::process::id()));
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(4096).unwrap();
+        let mut table = GuestRam::default();
+        table.add(file.into_raw_fd(), 0x10000, 4096, 0x7000000000, 0).unwrap();
+        table.write(0x10000, &[17, 29, 41]).unwrap();
+        let snapshot = table.clone();
+        assert_eq!(Arc::strong_count(&snapshot.regions[0]), 2);
+        drop(table);
+        assert_eq!(Arc::strong_count(&snapshot.regions[0]), 1);
+        let mut pixels = [0; 3];
+        snapshot.read(0x10000, &mut pixels).unwrap();
+        assert_eq!(pixels, [17, 29, 41]);
+        assert!(snapshot.read(0x10fff, &mut pixels).is_err());
+    }
 
     #[test]
     fn ranges_that_wrap_are_refused() {

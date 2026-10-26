@@ -9,6 +9,13 @@ publish = false
 [dependencies]
 opgpu-pm4 = { path = "../pm4" }
 opgpu-vhost = { path = "../transport/vhost" }
+opgpu-tiling = { path = "../tiling" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ash = { version = "=0.38.0", default-features = false, features = ["loaded", "debug"] }
+ash-window = "=0.13.0"
+raw-window-handle = "=0.6.2"
+winit = "=0.30.13"
 
 [[bin]]
 name = "opgpu"

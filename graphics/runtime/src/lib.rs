@@ -17,7 +17,7 @@
 //! missing. Default tests and the binary never search for private capture files.
 //! Live mode: `opgpu vhost --no-draw --socket PATH` (or `--fd FD` for an
 //! inherited connected socket). The vhost library also serves opgpu-vhost's
-//! independent transport checks. Display completion is synthetic and pixel-less.
+//! independent transport checks. Display completion has optional async scanout.
 #![forbid(unsafe_code)]
 
 pub mod capture;
@@ -27,6 +27,7 @@ pub mod dump;
 pub mod executor;
 pub mod fixture;
 pub mod memory;
+pub mod scanout;
 pub mod vhost;
 
 pub use executor::{Event, Ib, Limits, Log, Runtime, Sink, Submit, Summary};

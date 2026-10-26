@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause
-//! Pixel-less display. No surface fetches or label stores occur here.
+//! Ordered display completion; pixel observation is handed off by the adapter.
 use crate::{clock::Clock, Event, Fault, Runtime, Sink};
 use std::collections::BTreeMap;
 
-pub const POLICY: &str = "synthetic display: 60000/1001 Hz (59.94), no pixels; mode 3 immediate; modes 1/2/4/5/6 next ordered display tick (ASSUMED); vblank is a separate guest DCE timer";
+pub const POLICY: &str = "synthetic display: 60000/1001 Hz (59.94); optional asynchronous scanout; mode 3 immediate; modes 1/2/4/5/6 next ordered display tick (ASSUMED); vblank is a separate guest DCE timer";
 const TICK_NUM: u128 = 1_001_000_000_000;
 const TICK_DEN: u128 = 60_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,12 +45,15 @@ impl Display {
     }
 }
 impl Runtime {
+    pub fn registration(&self, ctx: u32, videoout: u32, index: u32) -> Option<Registration> {
+        self.display.surfaces.get(&(ctx, videoout, index)).copied()
+    }
     pub fn register(&mut self, ctx: u32, r: Registration) -> Result<(), Fault> {
         if self.state(ctx).is_none() {
             return Err(Fault::NoContext(ctx));
         }
-        // Metadata is retained verbatim. Geometry interpretation in the DCE
-        // adapter remains provisional; no pixel access depends on it.
+        // Retain verbatim. The optional presenter validates geometry separately;
+        // an unsupported scanout must not turn successful flips into faults.
         if r.videoout > 3 || r.index >= 16 || r.va == 0 || r.va & 3 != 0 {
             return Err(Fault::BadMessage(
                 "VIDEOOUT_REGISTER port/index/address".into(),

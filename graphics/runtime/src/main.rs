@@ -5,6 +5,9 @@ use opgpu_runtime::{
     fixture, Event, Log, PageImages, Runtime, Sink,
 };
 
+#[cfg(target_os = "macos")]
+mod window;
+
 #[derive(Default)]
 struct Output {
     seq: u32,
@@ -30,6 +33,46 @@ impl Sink for Output {
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if args == ["window-test"] {
+        return window::run(|tx| {
+            let tx = tx.unwrap();
+            let r = opgpu_runtime::display::Registration {
+                videoout: 0,
+                index: 0,
+                va: 0,
+                width: 320,
+                height: 180,
+                pitch: 320,
+                format: opgpu_runtime::scanout::RGBA8_SRGB,
+                tiling: 0,
+            };
+            for _ in 0..90 {
+                let rgba = (0..r.width * r.height)
+                    .flat_map(|i| match i % r.width / 80 {
+                        0 => [255, 0, 0, 255],
+                        1 => [0, 255, 0, 255],
+                        2 => [0, 0, 255, 255],
+                        _ => [128, 128, 128, 255],
+                    })
+                    .collect();
+                let _ = tx.try_send(opgpu_runtime::scanout::Frame {
+                    ctx: 0,
+                    registration: r,
+                    rgba,
+                });
+                std::thread::sleep(std::time::Duration::from_millis(33));
+            }
+            Ok(())
+        })
+        .and_then(|presented| {
+            if presented == 0 {
+                Err("window-test presented no frames".into())
+            } else {
+                Ok(())
+            }
+        });
+    }
     if args.first().is_some_and(|a| a == "vhost") {
         let verbose = if let Some(index) = args.iter().position(|arg| arg == "--verbose") {
             args.remove(index);
@@ -37,22 +80,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             false
         };
-        let capture = if let Some(index) = args.iter().position(|arg| arg == "--capture") {
-            if index < 4 || index + 2 != args.len() {
-                return Err("--capture DIR must be the last vhost option".into());
+        let mut option = |name: &str| -> Result<Option<String>, Box<dyn std::error::Error>> {
+            if let Some(index) = args.iter().position(|arg| arg == name) {
+                if index < 4 || index + 1 >= args.len() {
+                    return Err(format!("{name} requires a value").into());
+                }
+                args.remove(index);
+                Ok(Some(args.remove(index)))
+            } else {
+                Ok(None)
             }
-            let directory = args[index + 1].clone();
-            args.truncate(index);
-            Some(opgpu_runtime::capture::Capture::new(directory.into())?)
-        } else {
-            None
         };
+        let capture = option("--capture")?
+            .map(|directory| opgpu_runtime::capture::Capture::new(directory.into()))
+            .transpose()?;
+        let frames = option("--frames")?.map(std::path::PathBuf::from);
+        let interval = option("--frame-interval-ms")?
+            .map(|s| s.parse::<u64>())
+            .transpose()?;
+        let window = if let Some(index) = args.iter().position(|arg| arg == "--window") {
+            args.remove(index);
+            true
+        } else {
+            false
+        };
+        if interval == Some(0) || (interval.is_some() && frames.is_none() && !window) {
+            return Err(
+                "--frame-interval-ms must be positive and requires --frames or --window".into(),
+            );
+        }
         if args.get(1).map(String::as_str) != Some("--no-draw")
             || !matches!(args.get(2).map(String::as_str), Some("--socket" | "--fd"))
             || !(args.len() == 4 || (args.len() == 5 && args[4] == "--poll"))
         {
             return Err(
-                "usage: opgpu vhost --no-draw (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR]"
+                "usage: opgpu vhost --no-draw (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--frames DIR] [--frame-interval-ms N] [--window]"
                     .into(),
             );
         }
@@ -64,11 +126,42 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut backend = opgpu_runtime::vhost::Session::new(HostClock::default());
         backend.capture = capture;
         backend.verbose = verbose;
-        if args[2] == "--fd" {
-            opgpu_vhost::run_backend_fd(args[3].parse()?, args.len() == 5, backend)?
+        let interval = std::time::Duration::from_millis(interval.unwrap_or(if frames.is_some() {
+            1000
         } else {
-            opgpu_vhost::run_backend(&args[3], args.len() == 5, backend)?
+            16
+        }));
+        let launch = move |window_tx| -> Result<(), String> {
+            if frames.is_some() || window {
+                backend.presenter = Some(
+                    opgpu_runtime::scanout::Presenter::new(frames, interval, window_tx)
+                        .map_err(|e| e.to_string())?,
+                );
+                println!(
+                    "opgpu: scanout enabled interval_ms={} worker=async queue=bounded drop=busy",
+                    interval.as_millis()
+                );
+            }
+            if args[2] == "--fd" {
+                opgpu_vhost::run_backend_fd(
+                    args[3].parse().map_err(|e| format!("fd: {e}"))?,
+                    args.len() == 5,
+                    backend,
+                )
+                .map_err(|e| e.to_string())
+            } else {
+                opgpu_vhost::run_backend(&args[3], args.len() == 5, backend)
+                    .map_err(|e| e.to_string())
+            }
         };
+        if window {
+            #[cfg(target_os = "macos")]
+            window::run(launch)?;
+            #[cfg(not(target_os = "macos"))]
+            return Err("--window requires macOS (Vulkan/MoltenVK)".into());
+        } else {
+            launch(None).map_err(std::io::Error::other)?;
+        }
         return Ok(());
     }
     if !(args.len() == 2 || args.len() == 3) || args[0] != "replay" || args[1] != "--no-draw" {

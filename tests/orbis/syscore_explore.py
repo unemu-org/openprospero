@@ -319,8 +319,9 @@ def guest_status(exit_code, transcript):
 
 class NoDrawBackend:
     """Per-run vhost connection and shared RAM; never touches the base image."""
-    def __init__(self, directory, executable, memory):
+    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False):
         self.directory, self.executable, self.memory = Path(directory), Path(executable), memory
+        self.frames, self.frame_interval_ms, self.window = frames, frame_interval_ms, window
         self.process = None
         self.pair = None
         self.log = None
@@ -334,6 +335,12 @@ class NoDrawBackend:
             self.pair = socket.socketpair()
             command = [str(self.executable), "vhost", "--no-draw", "--fd", str(self.pair[0].fileno()),
                        "--capture", str(self.directory / "opgpu-ibs")]
+            if self.frames:
+                command.extend(["--frames", str(Path(self.frames).resolve())])
+            if self.frame_interval_ms is not None:
+                command.extend(["--frame-interval-ms", str(self.frame_interval_ms)])
+            if self.window:
+                command.append("--window")
             self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT,
                                             pass_fds=(self.pair[0].fileno(),))
             self.pair[0].close()
@@ -345,7 +352,7 @@ class NoDrawBackend:
                          "vhost-user-test-device-pci,chardev=opgpu_vhost,virtio-id=6,num_vqs=1,config_size=8"]
             (self.directory / "opgpu-launch.json").write_text(json.dumps(dict(
                 backend=command, qemu_args=self.args, clock="27000000 Hz, offset=1",
-                display="60000/1001 Hz, pixel-less", module_sha256=hashlib.sha256(
+                display="60000/1001 Hz, asynchronous scanout" if self.frames or self.window else "60000/1001 Hz, sink disabled", module_sha256=hashlib.sha256(
                     (self.directory / "iso/opgpu.ko").read_bytes()).hexdigest()), indent=2) + "\n")
             return self
         except BaseException:
@@ -376,9 +383,14 @@ class NoDrawBackend:
 def nodraw_config(a):
     enabled = getattr(a, "opgpu_no_draw", False)
     if not enabled:
-        if getattr(a, "opgpu_module", None) or getattr(a, "opgpu_backend", None):
-            raise ValueError("--opgpu-module/--opgpu-backend require --opgpu-no-draw")
+        if any(getattr(a, name, None) for name in ("opgpu_module", "opgpu_backend", "opgpu_frames", "opgpu_window")) or getattr(a, "opgpu_frame_interval_ms", None) is not None:
+            raise ValueError("--opgpu-module/--opgpu-backend/--opgpu-frames/--opgpu-window require --opgpu-no-draw")
         return False
+    interval = getattr(a, "opgpu_frame_interval_ms", None)
+    if interval is not None and interval <= 0:
+        raise ValueError("--opgpu-frame-interval-ms must be positive")
+    if interval is not None and not (getattr(a, "opgpu_frames", None) or getattr(a, "opgpu_window", False)):
+        raise ValueError("--opgpu-frame-interval-ms requires --opgpu-frames or --opgpu-window")
     module = getattr(a, "opgpu_module", None)
     if module is None or not Path(module).is_file():
         raise ValueError("--opgpu-no-draw requires --opgpu-module pointing to the built opgpu.ko")
@@ -443,7 +455,10 @@ def run(a):
     # family 22, model 19, stepping 1); libSceVencCore's SoC check reads it (op-mol.30).
     env.setdefault("CPU", RETAIL_CPU)
     manager = NoDrawBackend(d, getattr(a, "opgpu_backend", None) or Path(
-        REPO, "graphics/runtime/target/debug/opgpu"), env.get("MEM", "4G")) if no_draw else nullcontext()
+        REPO, "graphics/runtime/target/debug/opgpu"), env.get("MEM", "4G"),
+        frames=getattr(a, "opgpu_frames", None),
+        frame_interval_ms=getattr(a, "opgpu_frame_interval_ms", None),
+        window=getattr(a, "opgpu_window", False)) if no_draw else nullcontext()
     with manager as backend, open(d / "console.log", "wb") as log:
         extras, kwargs = [], {}
         if backend:
@@ -524,6 +539,9 @@ def main():
                    help="opt-in real vhost runtime, shared RAM, synthetic display; default S24 stays inert")
     r.add_argument("--opgpu-module", type=Path, help="built opgpu.ko (required with --opgpu-no-draw)")
     r.add_argument("--opgpu-backend", type=Path, help="opgpu executable (default: graphics/runtime/target/debug/opgpu)")
+    r.add_argument("--opgpu-frames", type=Path, help="write numbered PPM scanouts and metadata outside the repository")
+    r.add_argument("--opgpu-frame-interval-ms", type=int, help="minimum milliseconds between samples per output (default: 1000 with files, 16 for window only)")
+    r.add_argument("--opgpu-window", action="store_true", help="present scanout in a Vulkan/MoltenVK window on macOS")
     r.add_argument("--launch", choices=("mini", "direct"), default="mini",
                    help="original mini-syscore boot (default, ADR-015), or direct SysCore launch for comparison")
     r.add_argument("--prog", help="main program in --launch direct (default: SceSysCore)")

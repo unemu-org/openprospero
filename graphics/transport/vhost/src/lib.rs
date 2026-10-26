@@ -124,11 +124,14 @@ enum Device {
 }
 
 /// The common one-virtqueue framing is owned by the transport. An executing
-/// backend borrows RAM only for this poll; it must never retain host pointers.
+/// backend borrows RAM for this poll. Read-only asynchronous jobs may retain an
+/// owned GuestRam clone, and must drain reads at memory_changed/reset/stopped.
 pub trait Backend: Send {
     fn process(&mut self, ram: &GuestRam, queue: &mut Queue) -> u64;
     fn reset(&mut self);
     fn stopped(&mut self);
+    /// Called with queue workers stopped, before replacing SET_MEM_TABLE.
+    fn memory_changed(&mut self) {}
 }
 
 /// Preserve the existing paired PING/SUM protocol alongside separate event RX.
@@ -781,6 +784,9 @@ fn handle_request(
                         v.base = last;
                         running.push(i);
                     }
+                }
+                if let Device::Runtime(backend) = dev {
+                    backend.lock().unwrap().memory_changed();
                 }
                 *ram.write().unwrap() = r;
                 // A table update while running (the guest's memory layout changed): restart the

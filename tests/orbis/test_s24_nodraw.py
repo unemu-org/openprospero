@@ -37,6 +37,30 @@ class NoDrawS24(unittest.TestCase):
             self.assertTrue((d/'opgpu-launch.json').exists())
             self.assertFalse((d/'opgpu-ram').exists())
 
+    def test_scanout_options_reach_backend_and_launch_record(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp); (d / 'iso').mkdir(); (d / 'iso/opgpu.ko').write_bytes(b'module')
+            process = Mock(); process.poll.return_value = None
+            with patch.object(s24.subprocess, 'Popen', return_value=process) as popen:
+                with s24.NoDrawBackend(d, '/built/opgpu', '4G', frames=d / 'frames',
+                                      frame_interval_ms=500, window=True):
+                    argv = popen.call_args.args[0]
+                    self.assertEqual(argv[-5:], ['--frames', str((d / 'frames').resolve()),
+                                                '--frame-interval-ms', '500', '--window'])
+                    record = json.loads((d / 'opgpu-launch.json').read_text())
+                    self.assertEqual(record['backend'], argv)
+                    self.assertIn('asynchronous scanout', record['display'])
+            with patch.object(s24.subprocess, 'Popen', return_value=process) as popen:
+                with s24.NoDrawBackend(d, '/built/opgpu', '4G', window=True):
+                    argv = popen.call_args.args[0]
+                    self.assertEqual(argv[-1], '--window')
+                    self.assertNotIn('--frame-interval-ms', argv)
+            with self.assertRaisesRegex(ValueError, 'require --opgpu-no-draw'):
+                s24.nodraw_config(Namespace(opgpu_frames=d / 'frames'))
+            with self.assertRaisesRegex(ValueError, 'must be positive'):
+                s24.nodraw_config(Namespace(opgpu_no_draw=True, opgpu_frame_interval_ms=0))
+
     def test_backend_failure_reaps_process_and_closes_log(self):
         with tempfile.TemporaryDirectory() as tmp:
             process=Mock();process.poll.return_value=2

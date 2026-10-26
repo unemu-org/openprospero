@@ -268,6 +268,16 @@ Strategy: S10 (`op-5ry.14`).
   graphics submit per context, a synthetic 27 MHz timestamp clock, a pixel-less 59.94 Hz display.
   `dce` answers the current video-out mode query (selector 0x1e) with the same virtual 1080p 59.94 Hz
   mode (op-mol.79, `docs/research/t2-dce-vomode.md`).
+- **Amendment 2026-10-26 (op-xe1.5, owner decision: graphics now, `docs/research/t5-scanout.md`): the
+  display shows pixels.** This replaces the pixel-less display of 2026-10-25. On each completed flip the
+  runtime reads the registered VideoOut surface through the per-process `MAP` table, detiles it with
+  `opgpu-tiling` (DCE tiling 0 linear, 1 the display layout; 2 is a named error) and converts BGRA8/RGBA8
+  sRGB to RGBA8. Sinks are optional: numbered headless image files (`--opgpu-frames`) and a macOS window
+  through Vulkan/MoltenVK. A bounded asynchronous hand-off drops frames when busy; memory reads,
+  conversion, file I/O and presentation never run on the EOP/flip completion worker, so the guest's
+  59.94 Hz flip timing is unchanged. An unsupported format or layout, or memory without a mapping, is a
+  named presenter error, never invented pixels. With draws still skipped, GnmCompositor's 1920x1080
+  buffers show only its uniform clear (MEASURED, S24).
 
 ## Elements
 

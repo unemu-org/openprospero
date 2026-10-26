@@ -2,6 +2,7 @@
 //! Checked v1 MAP translation with adjacent ranges, aliases and partial ATTR/UNMAP.
 use crate::Fault;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const GPU_READ: u32 = 0x10;
 pub const GPU_WRITE: u32 = 0x20;
@@ -31,7 +32,7 @@ pub struct Map {
 
 #[derive(Default)]
 pub struct Mappings {
-    contexts: BTreeMap<u32, Vec<Map>>,
+    contexts: BTreeMap<u32, Arc<Vec<Map>>>,
 }
 
 fn end(va: u64, size: u64) -> Result<u64, Fault> {
@@ -41,11 +42,22 @@ fn end(va: u64, size: u64) -> Result<u64, Fault> {
 }
 
 impl Mappings {
+    /// Owned per-context MAP snapshot for a cancellable, read-only scanout job.
+    pub fn snapshot(&self, ctx: u32) -> Self {
+        Self {
+            contexts: self
+                .contexts
+                .get(&ctx)
+                .map(|maps| (ctx, maps.clone()))
+                .into_iter()
+                .collect(),
+        }
+    }
     pub fn create(&mut self, ctx: u32) -> Result<(), Fault> {
         if self.contexts.contains_key(&ctx) {
             return Err(Fault::BadMessage("context already exists".into()));
         }
-        self.contexts.insert(ctx, Vec::new());
+        self.contexts.insert(ctx, Arc::new(Vec::new()));
         Ok(())
     }
     pub fn destroy(&mut self, ctx: u32) -> Result<(), Fault> {
@@ -61,6 +73,7 @@ impl Mappings {
         if maps.iter().any(|m| map.va < m.va + m.size && m.va < stop) {
             return Err(Fault::address(map.va, map.size, "overlapping MAP"));
         }
+        let maps = Arc::make_mut(maps);
         maps.push(map);
         maps.sort_by_key(|m| m.va);
         Ok(())
@@ -125,7 +138,7 @@ impl Mappings {
                 changed.push(slice(hi, m.va + m.size, m.attr));
             }
         }
-        *maps = changed;
+        *maps = Arc::new(changed);
         Ok(())
     }
     pub fn attr(&mut self, ctx: u32, va: u64, size: u64, attr: u32) -> Result<(), Fault> {
