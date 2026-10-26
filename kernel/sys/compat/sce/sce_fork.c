@@ -42,7 +42,7 @@ sce_aspace_xlock(struct sce_aspace *sa)
 	if (error != 0)
 		return (error);
 	while (sa->fork_copies != 0) {
-		error = sx_sleep(&sa->fork_copies, &sa->lock, PCATCH,
+		error = sx_sleep(sa, &sa->lock, PCATCH,
 		    "scefork", 0);
 		if (error != 0) {
 			sx_xunlock(&sa->lock);
@@ -248,6 +248,8 @@ sce_fork(struct thread *td, int flags)
 			sce_unsupported(td, "fork", "copy with live dmem or pool reservation");
 			return (EBUSY);
 		}
+		error = sce_gpu_revoke(sa, 0, UINT64_MAX);
+		if (error != 0) { sx_xunlock(&sa->lock); return (error); }
 		sa->fork_copies++;
 		sx_xunlock(&sa->lock);
 	}
@@ -258,7 +260,7 @@ sce_fork(struct thread *td, int flags)
 		/* Cleanup cannot fail or leave mutators asleep after an error. */
 		sx_xlock(&sa->lock);
 		if (--sa->fork_copies == 0)
-			wakeup(&sa->fork_copies);
+			wakeup(sa);
 		sx_xunlock(&sa->lock);
 	}
 	if (error == 0) {

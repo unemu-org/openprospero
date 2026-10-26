@@ -1,9 +1,7 @@
 /*- SPDX-License-Identifier: BSD-2-Clause */
-/* Runtime admission/export only. This file never fetches PM4 or stores labels.
- * A synchronous, bounded single submit keeps aspace mutation/fork serialized.
- * Export all GPU-visible mappings, wire their physical pages, then revoke every
- * MAP before dropping a page/object reference. CPU PROT_NONE is not GPU denial.
- */
+/* Runtime admission/export only; no PM4 fetching or label stores.
+ * Cache held MAPs per context. GPU mutations revoke before changing the VM;
+ * their waits and every transport call run without the aspace sx. */
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
@@ -12,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/proc.h>
 #include <sys/sx.h>
+#include <sys/sdt.h>
 #include <sys/time.h>
 #include <sys/ucred.h>
 #include <vm/vm.h>
@@ -36,15 +35,28 @@ struct gc_export {
 	vm_object_t object;
 	vm_page_t *pages;
 	unsigned count;
-	uint64_t va, size, exported;
-	uint32_t attr;
+	uint64_t va, size, exported, offset;
+	uint32_t attr, ctx;
+	uint64_t epoch;
 };
-static struct gc_export *quarantine;
-static u_int quarantined;
+SDT_PROVIDER_DECLARE(sce);
+SDT_PROBE_DEFINE3(sce, , , gpu__wire, "uint32_t", "uint16_t", "uint64_t");
+SDT_PROBE_DEFINE3(sce, , , gpu__phase, "char *", "uint64_t", "uint64_t");
+
+static void
+gc_phase(const char *phase, uint64_t id, sbintime_t start)
+{
+	SDT_PROBE3(sce, , , gpu__phase, phase, id,
+	    (uint64_t)((sbinuptime() - start) * 1000000 / SBT_1S));
+}
+
+/* Quarantine is a terminal failure: held pages are deliberately never freed. */
+static u_int quarantined, held_exports;
 bool
 orbis_gc_pinned(void)
 {
-	return (atomic_load_acq_int(&quarantined) != 0);
+	return (atomic_load_acq_int(&quarantined) != 0 ||
+	    atomic_load_acq_int(&held_exports) != 0);
 }
 struct gc_target { struct proc *process; struct sce_proc *state; };
 
@@ -79,6 +91,7 @@ static int
 gc_send(uint64_t epoch, uint32_t ctx, uint16_t type, const void *body, size_t size,
     uint64_t submit_id, struct gc_target *target)
 {
+	SDT_PROBE3(sce, , , gpu__wire, ctx, type, submit_id);
 	return (orbis_gpu_send(epoch, ctx, type, body, size, submit_id,
 	    target != NULL ? gc_event : NULL, target));
 }
@@ -111,7 +124,8 @@ orbis_gpu_send(uint64_t epoch, uint32_t ctx, uint16_t type, const void *body,
 	return (error);
 }
 
-/* A GPU-W alias must fault the same private object that the CPU will see.
+/* GPU-W and CPU-writable GPU-R aliases must fault the same private pages
+ * that later CPU writes will see, including private mappings after fork.
  * Mirror vm_map_lookup's NEEDS_COPY/object materialization under the map lock,
  * without broadening the user's CPU protection (not even transiently). */
 static int
@@ -129,7 +143,8 @@ gc_object(vm_map_t map, uint64_t va, uint64_t *end, bool write,
 		vm_map_unlock(map); return (EFAULT);
 	}
 	size = entry->end - entry->start;
-	if (write && (entry->eflags & MAP_ENTRY_NEEDS_COPY) != 0) {
+	if ((write || (entry->protection & VM_PROT_WRITE) != 0) &&
+	    (entry->eflags & MAP_ENTRY_NEEDS_COPY) != 0) {
 		if (entry->cred == NULL) {
 			cred = curthread->td_ucred; crhold(cred);
 			if (!swap_reserve_by_cred(size, cred)) {
@@ -164,6 +179,7 @@ gc_unpin(struct gc_export *list)
 	struct gc_export *next;
 	while (list != NULL) {
 		next = list->next;
+		atomic_subtract_int(&held_exports, 1);
 		vm_page_unhold_pages(list->pages, list->count);
 		vm_object_deallocate(list->object);
 		free(list->pages, M_GC_EXEC); free(list, M_GC_EXEC);
@@ -176,14 +192,19 @@ gc_pin(struct thread *td, struct gc_export **list)
 {
 	struct sce_aspace *sa = sce_proc_get(td->td_proc)->aspace;
 	struct sce_mmap_attr *attr;
-	struct gc_export *r;
+	struct gc_export *r, *cached;
+	struct sce_proc *sp = sce_proc_get(td->td_proc);
 	vm_map_t map = &td->td_proc->p_vmspace->vm_map;
 	vm_offset_t alias;
 	vm_ooffset_t offset;
 	uint64_t va, end;
 	uint32_t cpu;
+	vm_prot_t fault_prot;
 	unsigned pages = 0;
 	int error, n;
+
+	for (cached = *list; cached != NULL; cached = cached->next)
+		if (cached->ctx == sp->gpu_context) pages += cached->count;
 
 	TAILQ_FOREACH(attr, &sa->mmap_attrs, link) {
 		if ((attr->gpu_prot & 0x30) == 0 || attr->kind == SCE_MMAP_RESERVATION ||
@@ -191,10 +212,20 @@ gc_pin(struct thread *td, struct gc_export **list)
 		if (attr->start >= (1ULL << 40) || attr->end > (1ULL << 40)) return (EFAULT);
 		for (va = attr->start; va < attr->end; va = end) {
 			end = attr->end;
+			for (cached = *list; cached != NULL; cached = cached->next)
+				if (cached->ctx == sp->gpu_context && cached->va <= va &&
+				    va < cached->va + cached->size) break;
+			if (cached != NULL) { end = MIN(end, cached->va + cached->size); continue; }
+			/* Stop a new extent before an existing export (metadata may split). */
+			for (cached = *list; cached != NULL; cached = cached->next)
+				if (cached->ctx == sp->gpu_context && cached->va > va)
+					end = MIN(end, cached->va);
 			r = malloc(sizeof(*r), M_GC_EXEC, M_WAITOK | M_ZERO);
 			error = gc_object(map, va, &end, (attr->gpu_prot & 0x20) != 0,
 			    &r->object, &offset, &cpu);
 			if (error != 0) { free(r, M_GC_EXEC); return (error); }
+			r->offset = offset;
+			r->ctx = sp->gpu_context; r->epoch = sp->gpu_epoch;
 			r->va = va; r->size = end - va; r->attr = (cpu & 7) | (attr->gpu_prot & 0x30) |
 			    orbis_dce_label_map(sce_proc_get(td->td_proc), va, end - va);
 			n = atop(r->size);
@@ -205,14 +236,17 @@ gc_pin(struct thread *td, struct gc_export **list)
 			r->pages = malloc(sizeof(vm_page_t) * n, M_GC_EXEC, M_WAITOK | M_ZERO);
 			/* The kernel alias has GPU rights independently of CPU PROT_NONE.
 			 * Faults traverse the object's backing chain and resolve COW. */
+			/* Resolve private CPU COW now even for a GPU-read-only MAP.
+			 * Otherwise its cached GPA could precede a later CPU write fault. */
+			fault_prot = VM_PROT_READ | ((r->attr & (0x20 | VM_PROT_WRITE)) ? VM_PROT_WRITE : 0);
 			alias = 0;
 			vm_object_reference(r->object);
 			error = vm_map_find(kernel_map, r->object, offset, &alias, r->size, 0,
-			    VMFS_ANY_SPACE, VM_PROT_READ | ((r->attr & 0x20) ? VM_PROT_WRITE : 0),
+			    VMFS_ANY_SPACE, fault_prot,
 			    VM_PROT_ALL, 0);
 			if (error == KERN_SUCCESS) {
 				n = vm_fault_quick_hold_pages(kernel_map, alias, r->size,
-				    VM_PROT_READ | ((r->attr & 0x20) ? VM_PROT_WRITE : 0), r->pages, n);
+				    fault_prot, r->pages, n);
 				vm_map_remove(kernel_map, alias, alias + r->size);
 			} else { vm_object_deallocate(r->object); n = -1; }
 			if (n < 0) {
@@ -220,7 +254,8 @@ gc_pin(struct thread *td, struct gc_export **list)
 				free(r, M_GC_EXEC); return (EFAULT);
 			}
 			r->count = n;
-			if ((r->attr & 0x20) != 0) pmap_remove(map->pmap, va, end);
+			if ((fault_prot & VM_PROT_WRITE) != 0) pmap_remove(map->pmap, va, end);
+			atomic_add_int(&held_exports, 1);
 			r->next = *list; *list = r;
 		}
 	}
@@ -243,7 +278,8 @@ orbis_gpu_context(struct thread *td)
 	struct { uint32_t ctx, pid, platform; } create;
 	int error = opgpu_transfer(&probe);
 	if (error != 0) return (error);
-	if (sp->gpu_context != 0 && sp->gpu_epoch == probe.epoch) return (0);
+	if (sp->gpu_context != 0)
+		return (sp->gpu_epoch == probe.epoch ? 0 : ENXIO);
 	if (++next_context > UINT32_MAX) return (EOVERFLOW);
 	create.ctx = next_context; create.pid = td->td_proc->p_pid; create.platform = 0;
 	error = gc_send(probe.epoch, create.ctx, 0x10, &create, sizeof(create), 0, NULL);
@@ -259,51 +295,196 @@ orbis_gc_forward(struct thread *td, const struct orbis_gc_ib *ibs, unsigned coun
 	return (orbis_gc_forward_flip(td, ibs, count, 0));
 }
 
+/* Split ownership of existing page holds, without refaulting/rewiring them.
+ * A partial munmap/protect must leave the unchanged prefix/suffix exported. */
+static struct gc_export *
+gc_split(struct gc_export *r, uint64_t at)
+{
+	struct gc_export *tail;
+	unsigned n;
+	uint64_t size;
+
+	KASSERT(at > r->va && at < r->va + r->size && (at & PAGE_MASK) == 0,
+	    ("unaligned GPU export split"));
+	n = atop(at - r->va); size = r->size - (at - r->va);
+	tail = malloc(sizeof(*tail), M_GC_EXEC, M_WAITOK);
+	*tail = *r;
+	tail->va = at; tail->offset += at - r->va; tail->size = size;
+	tail->count = r->count - n;
+	tail->exported = r->exported > at - r->va ? r->exported - (at - r->va) : 0;
+	tail->pages = malloc(sizeof(vm_page_t) * tail->count, M_GC_EXEC, M_WAITOK);
+	memcpy(tail->pages, r->pages + n, sizeof(vm_page_t) * tail->count);
+	vm_object_reference(tail->object);
+	r->size = at - r->va; r->count = n;
+	r->exported = MIN(r->exported, r->size); r->next = tail;
+	atomic_add_int(&held_exports, 1);
+	return (tail);
+}
+
+static bool
+gc_matches(struct gc_export *r, uint64_t start, uint64_t end,
+    uint32_t ctx, vm_object_t object)
+{
+	if (ctx != 0 && r->ctx != ctx) return (false);
+	if (object != NULL)
+		return (r->object == object && start < r->offset + r->size && r->offset < end);
+	return (start < r->va + r->size && r->va < end);
+}
+
+/* All callers enter with sa xlocked. gpu_changing closes admission while the
+ * lock is dropped, and waiters recheck under that lock. Unrelated CPU mmap
+ * need not wait for gpu_busy. A changed subrange invalidates its cached extent.
+ * On any unconfirmed revoke keep the pages and fail closed for this aspace. */
+static int
+gc_revoke(struct sce_aspace *sa, uint64_t start, uint64_t end, uint32_t ctx,
+    vm_object_t object)
+{
+	struct gc_export **link, *r, *list = NULL;
+	struct { uint32_t ctx; uint64_t va, size; } __packed u;
+	int error = 0, e;
+	uint64_t lo, hi, base;
+
+	sx_assert(&sa->lock, SA_XLOCKED);
+retry:
+	if (sa->gpu_failed) return (EIO);
+	for (r = sa->gpu_exports; r != NULL; r = r->next)
+		if (gc_matches(r, start, end, ctx, object)) break;
+	if (r == NULL) {
+		for (r = sa->gpu_revoking; r != NULL; r = r->next)
+			if (gc_matches(r, start, end, ctx, object)) break;
+	}
+	if (r == NULL && !(start == 0 && end == UINT64_MAX && sa->gpu_busy))
+		return (0); /* unrelated mmap/protect can pass an in-flight revoke */
+	if (sa->gpu_changing != NULL) {
+		(void)sx_sleep(sa, &sa->lock, 0, "gcchange", 0);
+		goto retry;
+	}
+	sa->gpu_changing = curthread;
+	while (sa->gpu_busy)
+		(void)sx_sleep(sa, &sa->lock, 0, "gcrevoke", 0);
+	for (link = &sa->gpu_exports; (r = *link) != NULL;) {
+		if (!gc_matches(r, start, end, ctx, object)) {
+			link = &r->next; continue;
+		}
+		base = object != NULL ? r->offset : r->va;
+		lo = r->va + MAX(start, base) - base;
+		hi = r->va + MIN(end, base + r->size) - base;
+		if (lo > r->va) {
+			link = &r->next;
+			r = gc_split(r, lo);
+		}
+		if (hi < r->va + r->size) (void)gc_split(r, hi);
+		*link = r->next; r->next = list; list = r;
+	}
+	sa->gpu_revoking = list;
+	sx_xunlock(&sa->lock);
+	for (r = list; r != NULL; r = r->next) if (r->exported != 0) {
+		u.ctx = r->ctx; u.va = r->va; u.size = r->exported;
+		e = gc_send(r->epoch, r->ctx, 0x21, &u, sizeof(u), 0, NULL);
+		if (e != 0) error = e;
+	}
+	sx_xlock(&sa->lock);
+	sa->gpu_revoking = NULL;
+	if (error == 0) gc_unpin(list);
+	/* Otherwise deliberately retain every page, including uncertain MAPs. */
+	if (error != 0) {
+		sa->gpu_failed = true;
+		atomic_store_rel_int(&quarantined, 1);
+		printf("opgpu: quarantined GPU pages after unconfirmed revocation\n");
+	}
+	sa->gpu_changing = NULL; wakeup(sa);
+	return (error);
+}
+
+int
+sce_gpu_revoke(struct sce_aspace *sa, uint64_t start, uint64_t end)
+{
+	return (gc_revoke(sa, start, end, 0, NULL));
+}
+
+int
+sce_gpu_revoke_object(struct sce_aspace *sa, vm_object_t object,
+    uint64_t start, uint64_t end)
+{
+	return (gc_revoke(sa, start, end, 0, object));
+}
+
 int
 orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count,
     uint64_t token)
 {
 	struct opgpu_transfer probe = {0};
 	struct sce_proc *sp = sce_proc_get(td->td_proc);
+	struct sce_aspace *sa = sp->aspace;
 	struct gc_target target = { td->td_proc, sp };
-	struct gc_export *list = NULL, *r, *last;
+	struct gc_export *r;
 	struct { uint32_t ctx; uint64_t va, size; uint32_t attr, backing; uint64_t offset; } __packed m;
-	struct { uint32_t ctx; uint64_t va, size; } __packed u;
 	struct { uint32_t ctx, queue; uint64_t id, flip; uint32_t flags, count;
 	    struct { uint64_t va; uint32_t words, kind; } ib[128]; } *submit;
-	uint64_t gpa;
+	uint64_t gpa, id;
+	sbintime_t start;
 	unsigned i, j;
 	int error, cleanup;
-	bool unconfirmed = false;
 
 	error = opgpu_transfer(&probe);
-	if (!probe.present) return (token != 0 ? ENXIO : 0); /* Exact historical inert contract. */
+	if (!probe.present) return (token != 0 ? ENXIO : 0);
 	if (error != 0) return (error);
-	if (count == 0) return (token != 0 ? EINVAL : 0); /* Never emit a malformed zero-count SUBMIT. */
+	if (count == 0) return (token != 0 ? EINVAL : 0);
 	if (count > 128) return (E2BIG);
-	if (token != 0 && (error = orbis_dce_take(td, token)) != 0) return (error);
-	error = sce_aspace_xlock(sp->aspace);
-	if (error != 0) {
-		if (token != 0) (void)orbis_dce_finish(td, token, 0, false);
-		return (error);
+	/* Drop the global graphics lock before waiting on another submit/revoke.
+	 * No mutable graphics file state is used until it is reacquired. */
+	orbis_graphics_leave();
+	error = sce_aspace_xlock(sa);
+	if (error != 0) { orbis_graphics_enter(); return (error); }
+	while (sa->gpu_busy || sa->gpu_changing != NULL) {
+		error = sx_sleep(sa, &sa->lock, PCATCH, "gcsubmit", 0);
+		if (error != 0) { sx_xunlock(&sa->lock); orbis_graphics_enter(); return (error); }
 	}
+	if (sa->gpu_failed) { sx_xunlock(&sa->lock); orbis_graphics_enter(); return (EIO); }
+	sa->gpu_busy = true;
+	sx_xunlock(&sa->lock);
+	orbis_graphics_enter();
+	if (token != 0 && (error = orbis_dce_take(td, token)) != 0) goto finish;
+	/* Context creation also runs outside the aspace lock. */
 	error = orbis_gpu_context(td);
-	if (error != 0) goto out;
-	error = gc_pin(td, &list);
-	if (error != 0) goto revoke;
-	for (r = list; r != NULL; r = r->next) {
-		for (i = 0; i < r->count; i = j) {
+	if (error != 0) goto finish;
+	id = sp->gpu_submit + 1;
+	start = sbinuptime();
+	sx_xlock(&sa->lock);
+	error = gc_pin(td, &sa->gpu_exports);
+	sx_xunlock(&sa->lock);
+	gc_phase("export", id, start);
+	orbis_graphics_leave();
+	if (error != 0) goto done;
+	start = sbinuptime();
+	/* gpu_busy prevents mutations of these ranges until confirmed completion.
+	 * New/unrelated mappings can proceed; they are exported next submit. */
+	for (r = sa->gpu_exports; r != NULL; r = r->next) {
+		if (r->ctx != sp->gpu_context) continue;
+		for (i = atop(r->exported); i < r->count; i = j) {
 			gpa = VM_PAGE_TO_PHYS(r->pages[i]);
 			for (j = i + 1; j < r->count && VM_PAGE_TO_PHYS(r->pages[j]) ==
 			    gpa + (uint64_t)(j-i) * PAGE_SIZE; j++) ;
-			m.ctx = sp->gpu_context; m.va = r->va + (uint64_t)i * PAGE_SIZE;
+			m.ctx = r->ctx; m.va = r->va + (uint64_t)i * PAGE_SIZE;
 			m.size = (uint64_t)(j-i) * PAGE_SIZE; m.attr = r->attr;
 			m.backing = 0; m.offset = gpa;
-			error = gc_send(probe.epoch, m.ctx, 0x20, &m, sizeof(m), 0, &target);
-			if (error != 0) goto revoke;
+			/* Include the attempted MAP in revocation even on a lost reply. */
 			r->exported += m.size;
+			error = gc_send(r->epoch, m.ctx, 0x20, &m, sizeof(m), 0, &target);
+			if (error != 0) goto done;
 		}
 	}
+	gc_phase("transport", id, start);
+	/* Revalidate the confirmed snapshot under the same gate used by VM
+	 * mutations. gpu_busy reserves exported ranges until this submit retires;
+	 * unrelated new mappings will be considered on the next snapshot. */
+	sx_xlock(&sa->lock);
+	KASSERT(sa->gpu_busy, ("GPU snapshot lost its reservation"));
+	if (sa->gpu_failed || sp->gpu_epoch != probe.epoch) error = EIO;
+	for (r = sa->gpu_exports; error == 0 && r != NULL; r = r->next)
+		if (r->ctx == sp->gpu_context && r->exported != r->size) error = EFAULT;
+	sx_xunlock(&sa->lock);
+	if (error != 0) goto done;
 	submit = malloc(sizeof(*submit), M_GC_EXEC, M_WAITOK | M_ZERO);
 	submit->ctx = sp->gpu_context; submit->id = ++sp->gpu_submit; submit->count = count;
 	submit->flip = token;
@@ -312,35 +493,33 @@ orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ibs, unsigned
 		submit->ib[i].words = ibs[i].words;
 		submit->ib[i].kind = ibs[i].header == 0xc0023300;
 	}
+	start = sbinuptime();
 	error = gc_send(probe.epoch, submit->ctx, 0x30, submit, 32 + count * 16,
 	    submit->id, &target);
+	gc_phase("execute", id, start); /* guest-observed execute/completion RTT */
 	free(submit, M_GC_EXEC);
-revoke:
-	unconfirmed = error == ETIMEDOUT || error == ENXIO;
-	/* No unmap/protect can pass the aspace sx until revocation completes. */
-	for (r = list; r != NULL; r = r->next) if (r->exported != 0) {
-		u.ctx = sp->gpu_context; u.va = r->va; u.size = r->exported;
-		cleanup = gc_send(probe.epoch, u.ctx, 0x21, &u, sizeof(u), 0, &target);
-		if (cleanup != 0) { error = cleanup; unconfirmed = true; }
-	}
-	if (unconfirmed) {
-		/* Unconfirmed revocation: never recycle pages a backend might access.
-		 * A dead transport requires VM restart, per the v1 failure contract. */
-		if (list != NULL) {
-			for (last = list; last->next != NULL; last = last->next) ;
-			last->next = quarantine; quarantine = list; list = NULL;
-			atomic_store_rel_int(&quarantined, 1);
-			printf("opgpu: quarantined GPU pages after unconfirmed revocation\n");
-		}
-		(void)sce_event_post(td->td_proc, -20, 0, 0);
-	}
-	gc_unpin(list);
-out:
+done:
+	orbis_graphics_enter();
+finish:
+	start = sbinuptime();
 	if (token != 0) {
 		cleanup = orbis_dce_finish(td, token, sp->gpu_submit, error == 0);
 		if (error == 0) error = cleanup;
 	}
-	sx_xunlock(&sp->aspace->lock);
+	sx_xlock(&sa->lock);
+	sa->gpu_busy = false; wakeup(sa);
+	/* Revalidation: pending mutations have not passed gpu_busy. On failure,
+	 * revoke before any waiter may alter/recycle the exported VM backing. */
+	if (error != 0 && sa->gpu_changing == NULL) {
+		orbis_graphics_leave();
+		(void)gc_revoke(sa, 0, UINT64_MAX, sp->gpu_context, NULL);
+		sx_xunlock(&sa->lock);
+		orbis_graphics_enter();
+	} else {
+		/* A pending revoker still excludes admission while it retires. */
+		sx_xunlock(&sa->lock);
+	}
+	gc_phase("complete", sp->gpu_submit, start);
 	return (error);
 }
 
@@ -348,9 +527,17 @@ void
 orbis_gc_detach(struct sce_proc *sp)
 {
 	struct opgpu_transfer probe = {0};
+	struct sce_aspace *sa = sp->aspace;
 	uint32_t ctx = sp->gpu_context;
+
 	orbis_dce_detach(sp);
-	if (ctx != 0 && opgpu_transfer(&probe) == 0 && probe.epoch == sp->gpu_epoch)
+	if (ctx == 0) return;
+	sx_xlock(&sa->lock);
+	while (sa->gpu_changing != NULL)
+		(void)sx_sleep(sa, &sa->lock, 0, "gcdetach", 0);
+	(void)gc_revoke(sa, 0, UINT64_MAX, ctx, NULL);
+	sx_xunlock(&sa->lock);
+	if (opgpu_transfer(&probe) == 0 && probe.epoch == sp->gpu_epoch)
 		(void)gc_send(probe.epoch, ctx, 0x11, &ctx, sizeof(ctx), 0, NULL);
 	sp->gpu_context = 0;
 }

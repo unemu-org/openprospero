@@ -292,6 +292,8 @@ sys_orbis_blockpool_map(struct thread *td,
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
 		return (error);
+	error = sce_gpu_revoke(sp->aspace, start, end);
+	if (error != 0) { sx_xunlock(&sp->aspace->lock); return (error); }
 	if (!sce_bpool_covered(sp, start, end, false)) {
 		error = EINVAL;
 	} else if (sp->aspace->bpool.total - sp->aspace->bpool.committed <
@@ -367,6 +369,8 @@ sys_orbis_blockpool_unmap(struct thread *td,
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
 		return (error);
+	error = sce_gpu_revoke(sp->aspace, start, end);
+	if (error != 0) { sx_xunlock(&sp->aspace->lock); return (error); }
 	if (!sce_bpool_covered(sp, start, end, true))
 		error = EINVAL;
 	else

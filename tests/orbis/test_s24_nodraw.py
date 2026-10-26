@@ -24,6 +24,7 @@ class NoDrawS24(unittest.TestCase):
             with patch.object(s24.subprocess, 'Popen', return_value=process) as popen:
                 with s24.NoDrawBackend(d, '/built/opgpu', '4G') as backend:
                     self.assertEqual(popen.call_args.args[0][:4], ['/built/opgpu','vhost','--no-draw','--fd'])
+                    self.assertEqual(popen.call_args.args[0][-2:], ['--capture', str(d/'opgpu-ibs')])
                     self.assertEqual(len(popen.call_args.kwargs['pass_fds']), 1)
                     self.assertEqual(len(backend.pass_fds), 1)
                     self.assertIn('memory-backend=opgpu_ram', backend.args)

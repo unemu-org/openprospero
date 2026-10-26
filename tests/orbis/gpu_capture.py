@@ -77,29 +77,71 @@ def parse(text):
     return records, diagnostics
 
 
+def runtime_records(directory):
+    """Import bounded runtime MAP reads into the usual S24 artifact schema."""
+    root = Path(directory) / 'opgpu-ibs'
+    manifest = root / 'captures.jsonl'
+    if not manifest.exists():
+        return [], []
+    records, diagnostics, reserved = [], [], 0
+    for index, line in enumerate(manifest.read_text().splitlines()):
+        try:
+            meta = json.loads(line)
+            n, size = meta['captured'], meta['size']
+            if index >= RECORD_LIMIT or not 0 <= n <= min(size, IB_LIMIT) or reserved + n > RUN_LIMIT:
+                raise ValueError('capture exceeds budget')
+            reserved += n
+            name = meta['file']
+            if name is not None and not re.fullmatch(r'ib-\d{4}\.bin', name):
+                raise ValueError('invalid binary name')
+            data = (root / name).read_bytes() if name else b''
+            if len(data) != meta['recovered'] or len(data) > n:
+                raise ValueError('binary length disagrees with manifest')
+            records.append(dict(meta, kind='ib', ib_kind=meta['kind'], data=data,
+                                seq=meta['request_seq'], tid=None, capture_source='opgpu-maps',
+                                complete=bool(data) and len(data) == n,
+                                truncated=n < size, flip_token_known=True))
+            if len(data) != n:
+                diagnostics.append(f'incomplete runtime IB record {index}: {len(data)}/{n} bytes')
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            diagnostics.append(f'invalid runtime IB record {index}: {error}')
+    return records, diagnostics
+
+
 def write_artifacts(text, directory, repo, decoder=None):
     """Save raw IBs plus metadata; decode only bytes actually recovered."""
     directory = Path(directory)
     records, diagnostics = parse(text)
+    mapped, errors = runtime_records(directory)
+    records.extend(mapped)
+    diagnostics.extend(errors)
     ibs = directory / 'gpu-ibs'
     ibs.mkdir(exist_ok=True)
     manifest = []
     for index, record in enumerate(records):
         meta = {k: v for k, v in record.items() if k != 'data'}
         if record['kind'] == 'ib':
-            meta['flip_relation'] = 'latest observed DCE flip in submitting pid; absent from GC ABI'
+            meta['flip_relation'] = ('protocol SUBMIT flip_token; 0 means no association'
+                                     if record.get('capture_source') == 'opgpu-maps' else
+                                     'latest observed DCE flip in submitting pid; absent from GC ABI')
             if not meta['flip_token_known']:
                 meta['flip_token'] = None
             name = f'gpu-ibs/ib-{index:04d}.bin'
-            (directory / name).write_bytes(record['data'])
-            meta['file'] = name
+            if record['data']:
+                (directory / name).write_bytes(record['data'])
+                meta['file'] = name
+            else:
+                meta['file'] = None
         else:
             meta['hex'] = record['data'].hex()
         manifest.append(meta)
     (directory / 'gpu-captures.json').write_text(json.dumps(
         dict(records=manifest, diagnostics=diagnostics), indent=2) + '\n')
     (directory / 'kevents.txt').write_text('\n'.join(line for line in text.splitlines()
-        if re.match(r'^\s*\d+ \d+ .+? kevent-register ', line)) + '\n')
+        if re.match(r'^\s*\d+ \d+ .+? kevent-(?:register|deliver) ', line)) + '\n')
+    (directory / 'gpu-phases.txt').write_text('\n'.join(line for line in text.splitlines()
+        if re.match(r'^\s*\d+ \d+ .+? gpu-phase ', line) or
+        re.match(r'^gpu-phase-(?:count|us|max-us) ', line)) + '\n')
     with (directory / 'gpu-ib-decoded.txt').open('w') as output:
         if not any(r['kind'] == 'ib' for r in records):
             output.write('No IB capture records. Inspect trace.txt and gpu-captures.json for faults/drops.\n')
@@ -124,6 +166,9 @@ def write_artifacts(text, directory, repo, decoder=None):
                 continue
             output.write(json.dumps(record, sort_keys=True) + '\n')
             output.flush()
+            if not record['file']:
+                output.write('No recovered bytes; capture unavailable.\n')
+                continue
             try:
                 result = subprocess.run([str(decoder), str(directory / record['file']),
                                          hex(record['address'])], stdout=output,

@@ -53,7 +53,16 @@ static int isolated(void *unused) {
     close_fd(gc);gc=S(5,"/dev/gc",2,0);kq=S(362,0,0,0);
     /* Do not touch the inherited GPU pages: export must break private COW
      * itself and must never write the parent's physical label allocation. */
-    if(gc<0||kq<0||!register_event(0x41)||!submit_unchanged()||!visible_event()) return 2;
+    if(gc<0||kq<0||!register_event(0x41)||
+       !success(S(74,commands,0x4000,0x13))||!submit_unchanged()||!visible_event()) return 2;
+    /* GPU-R/CPU-W must materialize COW before caching the first export.
+     * Only write the IB after that first submit, then reuse its MAP. */
+    commands[4]=0x87654321;
+    struct kev event={0};
+    if(!submit_unchanged()||wait_event(&event,1000000000)!=1||failed||
+       event.ident!=0x41||labels[0]!=0x87654321) return 3;
+    commands[4]=0x12345678;
+    if(!submit_unchanged()||!visible_event()) return 4;
     return 0;
 }
 static int do_exec(void *unused) {
@@ -99,8 +108,108 @@ static int concurrent_unmap(void) {
     if(wait_event(&event,1000000)!=0||failed||labels[0]!=0xa5a5a5a5) return 0;
     return submit(2)&&visible_event();
 }
+/* True thr_new siblings, with a GPU-written marker proving that SUBMIT is
+ * executing before either mmap or munmap begins. No shared syscall errno. */
+struct thr_param {
+    void (*entry)(void *); void *arg, *stack; u64 stack_size;
+    void *tls; u64 tls_size; volatile i64 *child_tid, *parent_tid;
+    int flags; void *rtp, *spare[3];
+};
+static unsigned char worker_stack[2][65536] __attribute__((aligned(16384)));
+static volatile i64 worker_tid[2], worker_done[2];
+static volatile int entered, returned, worker_bad;
+static void pause_ms(int ms) {
+    struct ts t={0,(i64)ms*1000000};int f;
+    sc6(240,(i64)&t,0,0,0,0,0,&f);
+}
+static int await_flag(volatile int *flag) {
+    for(int i=0;i<5000;i++) { if(*flag) return 1; pause_ms(1); }
+    return 0;
+}
+static void mapping_worker(void *arg) {
+    int f=0, op=(int)(u64)arg, slot=op==3; i64 r;
+    if(op==3) {
+        if(!await_flag(&entered)) worker_bad=1;
+        pause_ms(50);
+        if(returned) worker_bad=1; /* revoke must still wait for completion */
+    } else {
+        int seen=0;
+        for(int i=0;i<5000;i++) { if(labels[2]==1) {seen=1;break;} pause_ms(1); }
+        if(!seen) worker_bad=1;
+    }
+    if(!worker_bad && op==2) {
+        entered=1;
+        r=sc6(73,(i64)labels,0x4000,0,0,0,0,&f);
+        if(f||r!=0) worker_bad=1;
+        returned=1;
+    } else if(!worker_bad) {
+        r=sc6(477,0x300000000UL,0x4000,3,0x1012,-1,0,&f);
+        if(f||r!=0x300000000UL) worker_bad=1;
+        if(!f) {
+            *(volatile u64 *)r=0xabc;
+            sc6(73,r,0x4000,0,0,0,0,&f);
+            if(f) worker_bad=1;
+        }
+        labels[3]=1; /* executor cannot retire before mmap returned */
+    }
+    sc6(431,(i64)&worker_done[slot],0,0,0,0,0,&f);
+    for(;;) __asm__ volatile("pause");
+}
+static int start_worker(int op) {
+    unsigned slot=op==3; int f;
+    worker_done[slot]=0;
+    struct thr_param param={.entry=mapping_worker,.arg=(void *)(u64)op,
+        .stack=worker_stack[slot],.stack_size=sizeof(worker_stack[slot]),
+        .child_tid=&worker_tid[slot],.parent_tid=&worker_tid[slot]};
+    sc6(455,(i64)&param,sizeof(param),0,0,0,0,&f);
+    return !f;
+}
+static int join_worker(unsigned slot) {
+    int f;
+    for(int i=0;i<10000;i++) {
+        sc6(433,worker_tid[slot],0,0,0,0,0,&f);
+        if(f) return worker_done[slot]!=0;
+        pause_ms(1);
+    }
+    return 0;
+}
+static void lifetime_commands(void) {
+    labels[2]=labels[3]=0;
+    uint32_t w[]={0xc0033700,0x500,(uint32_t)((u64)labels+16),(uint32_t)((u64)labels>>32),1,
+        0xc0053c00,0x13,(uint32_t)((u64)labels+24),(uint32_t)((u64)labels>>32),1,0xffffffff,10,
+        0xc0044700,0x514,(uint32_t)((u64)labels+8),
+        (uint32_t)(((u64)labels+8)>>32)|(4U<<29)|(2U<<24),0,0};
+    for(unsigned i=0;i<18;i++) commands[i]=w[i];
+    ib.words=18;
+}
+static int lifetime_probe(void) {
+    check(setup(),"lifetime setup");if(failures)return 1;
+    /* Identical exports survive distinct submits; the host trace checks that
+     * no MAP/UNMAP appears between them. */
+    check(submit(2)&&visible_event()&&submit(2)&&visible_event(),"lifetime unchanged submits reuse exports");
+    lifetime_commands();worker_bad=entered=returned=0;
+    check(start_worker(1)&&submit_unchanged()&&join_worker(0)&&!worker_bad,
+        "lifetime another thread mmap completes while GPU submit is in flight");
+    struct kev e={0};
+    check(wait_event(&e,1000000000)==1&&!failed&&e.ident==0x41,"lifetime mmap submit EOP delivered");
+    lifetime_commands();worker_bad=entered=returned=0;
+    int started=start_worker(2)&&start_worker(3);
+    int submitted=started&&submit_unchanged();
+    check(submitted&&join_worker(0)&&join_worker(1)&&!worker_bad&&returned,
+        "lifetime unmap waits for confirmation while sibling mmap proceeds");
+    check(wait_event(&e,1000000000)==1&&!failed&&e.ident==0x41,"lifetime unmap-in-flight EOP delivered once");
+    i64 replacement=C(477,(u64)labels,0x4000,0x33,0x1012,-1,0);
+    check(success(replacement)&&replacement==(i64)labels,"lifetime replacement admitted after revoke");
+    if(!failures) {
+        labels[0]=0x5555;labels[1]=0xaaaa;pause_ms(20);
+        check(labels[0]==0x5555&&labels[1]==0xaaaa&&wait_event(&e,0)==0&&!failed,
+            "lifetime replacement has no late GPU write or event");
+    }
+    out(failures?"lifetime FAIL\n":"lifetime PASS\n");return failures;
+}
 int main(long *ap) {
     (void)same;
+    if(ap[0]>1&&((char *)ap[2])[0]=='l') return lifetime_probe();
     if(ap[0]>1) {
         const char *arg=(const char *)ap[2];int inherited=0;
         while(*arg) inherited=inherited*10+*arg++-'0';
@@ -121,7 +230,7 @@ int main(long *ap) {
         "gc_exec CPU PROT_NONE retains Sony GPU permissions");
     u64 before=labels[1];
     check(child_ok(isolated)&&labels[1]==before&&wait_event(&e,0)==0&&!failed,
-        "gc_exec child COW mapping event isolation and exit retirement");
+        "gc_exec child GPU-R CPU-W cached COW coherence event isolation and exit retirement");
     check(child_ok(do_exec)&&labels[1]==before&&wait_event(&e,0)==0&&!failed,
         "gc_exec Sony exec retires old context without parent notification");
     check(concurrent_unmap(),"gc_exec concurrent unmap revokes safely and replacement gets no late writes/events");

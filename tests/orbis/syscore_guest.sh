@@ -358,6 +358,10 @@ cat /mnt/gpu_trace.d >> $R/trace.d || exit 1
 # under -Z (the older, unrelated fragments intentionally tolerate absent SDT).
 dtrace -l -n 'sce:::gpu-op' -n 'fbt::graphics_ioctl:' \
     -n 'fbt::codec_ioctl:' -n 'fbt::orbis_dce_ioctl:' -n 'fbt::sys_ioctl:' || exit 1
+if [ "$OPGPU_NO_DRAW" = 1 ]; then
+    echo 'BEGIN { runtime_capture = 1; }' >> $R/trace.d
+    dtrace -l -n 'sce:::gpu-phase' -n 'sce:::kevent-deliver' || exit 1
+fi
 if [ "$GNM_PAYLOAD" = 1 ]; then
     cat /mnt/gnm_trace.d >> $R/trace.d || exit 1
     dtrace -l -n 'fbt::soreceive:' -n 'fbt::sousrsend:' || exit 1

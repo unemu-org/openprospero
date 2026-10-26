@@ -32,6 +32,9 @@
 static MALLOC_DEFINE(M_ORBIS_GRAPHICS, "orbis graphics", "boot graphics files");
 static struct sx graphics_lock;
 SX_SYSINIT(orbis_graphics, &graphics_lock, "orbis graphics");
+
+void orbis_graphics_enter(void) { sx_xlock(&graphics_lock); }
+void orbis_graphics_leave(void) { sx_xunlock(&graphics_lock); }
 static struct cdev *graphics_nodes[3];
 static const char *const graphics_names[] = {"gc", "gbase", "dce"};
 static u_int graphics_refs;

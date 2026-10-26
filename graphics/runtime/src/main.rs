@@ -29,20 +29,34 @@ impl Sink for Output {
     }
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "vhost") {
+        let capture = if let Some(index) = args.iter().position(|arg| arg == "--capture") {
+            if index < 4 || index + 2 != args.len() {
+                return Err("--capture DIR must be the last vhost option".into());
+            }
+            let directory = args[index + 1].clone();
+            args.truncate(index);
+            Some(opgpu_runtime::capture::Capture::new(directory.into())?)
+        } else {
+            None
+        };
         if args.get(1).map(String::as_str) != Some("--no-draw")
             || !matches!(args.get(2).map(String::as_str), Some("--socket" | "--fd"))
             || !(args.len() == 4 || (args.len() == 5 && args[4] == "--poll"))
         {
-            return Err("usage: opgpu vhost --no-draw (--socket PATH | --fd FD) [--poll]".into());
+            return Err(
+                "usage: opgpu vhost --no-draw (--socket PATH | --fd FD) [--poll] [--capture DIR]"
+                    .into(),
+            );
         }
         println!(
             "opgpu protocol=1 mode=no-draw transport=vhost; {POLICY}; event bound={}",
             opgpu_runtime::vhost::MAX_EVENTS
         );
         println!("{}", opgpu_runtime::display::POLICY);
-        let backend = opgpu_runtime::vhost::Session::new(HostClock::default());
+        let mut backend = opgpu_runtime::vhost::Session::new(HostClock::default());
+        backend.capture = capture;
         if args[2] == "--fd" {
             opgpu_vhost::run_backend_fd(args[3].parse()?, args.len() == 5, backend)?
         } else {

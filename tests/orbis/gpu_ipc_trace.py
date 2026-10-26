@@ -150,6 +150,30 @@ END {
 }
 '''
 
+GPU += r'''
+/* Kernel timings are microseconds: export=pin snapshot, transport=MAP delta,
+ * execute=SUBMIT through completion round trip, complete=display/retirement.
+ * The backend records its own CPU execute time separately. */
+sce:::gpu-phase {
+ printf("%6d %d %s gpu-phase phase %s submit %d us %d tid %d\n",
+     (timestamp-t0)/1000000, pid, execname, stringof(arg0), arg1, arg2, tid);
+ @gpu_phase_count[pid, stringof(arg0)] = count();
+ @gpu_phase_us[pid, stringof(arg0)] = sum(arg2);
+ @gpu_phase_max_us[pid, stringof(arg0)] = max(arg2);
+}
+sce:::kevent-deliver /arg1 == -14 && arg2 == 0x41/ {
+ printf("%6d %d %s kevent-deliver tid %d filter %d ident 0x%x\n",
+     (timestamp-t0)/1000000, arg0, execname, tid, (int)arg1, arg2);
+ @gpu_eop_delivery[arg0, (int)arg1, arg2] = count();
+}
+END {
+ printa("gpu-phase-count pid %d phase %s count %@d\n", @gpu_phase_count);
+ printa("gpu-phase-us pid %d phase %s us %@d\n", @gpu_phase_us);
+ printa("gpu-phase-max-us pid %d phase %s us %@d\n", @gpu_phase_max_us);
+ printa("kevent-delivery-count pid %d filter %d ident 0x%x count %@d\n", @gpu_eop_delivery);
+}
+'''
+
 IOV_MAX = 16
 
 
@@ -261,12 +285,12 @@ BEGIN {{
 # reduces the IB cap and no concurrent submit can overspend the run budget.
 CAPTURE = r'''
 BEGIN {
- ib_bytes = 0; ib_records = 0; dce_records = 0;
+ ib_bytes = 0; ib_records = 0; dce_records = 0; runtime_capture = 0;
  flip_seq[0] = (uint64_t)0; flip_out[0] = (uint64_t)0;
  flip_known[0] = 0; flip_token[0] = (uint64_t)0;
  kevent_records[0] = 0;
 }
-sce:::gpu-op /stringof(arg1) == "ib" && ib_records < 4096/ {
+sce:::gpu-op /stringof(arg1) == "ib-admit" && !runtime_capture && ib_records < 4096/ {
  this->g = (uint64_t *)arg3;
  this->n = this->g[3] < 65536 ? this->g[3] : 65536;
  this->n = this->n < 524288 - ib_bytes ? this->n : 524288 - ib_bytes;
@@ -274,14 +298,14 @@ sce:::gpu-op /stringof(arg1) == "ib" && ib_records < 4096/ {
  ib_bytes += this->n;
  printf("%6d %d %s ib-capture tid %d seq %d queue %d index %d address 0x%x size %d captured %d flip-seq %d flip-token-out 0x%x flip-token-known %d flip-token 0x%x\n",
      (timestamp-t0)/1000000, pid, execname, tid, timestamp,
-     self->ib_queue, this->g[0], this->g[2], this->g[3], this->n,
+     this->g[5], this->g[0], this->g[2], this->g[3], this->n,
      flip_seq[pid], flip_out[pid], flip_known[pid], flip_token[pid]);
  self->ib_n = this->n; self->ib_address = this->g[2];
 }
-sce:::gpu-op /stringof(arg1) == "ib" && self->ib_n > 0/ {
+sce:::gpu-op /stringof(arg1) == "ib-admit" && self->ib_n > 0/ {
  tracemem(copyin(self->ib_address, self->ib_n), 65536, self->ib_n);
 }
-sce:::gpu-op /stringof(arg1) == "ib"/ { self->ib_n = 0; self->ib_address = 0; }
+sce:::gpu-op /stringof(arg1) == "ib-admit"/ { self->ib_n = 0; self->ib_address = 0; }
 fbt::orbis_dce_ioctl:entry /dce_records < 4096/ {
  this->n = (arg1 >> 16) & 0x1fff;
  this->n = this->n < 64 ? this->n : 64;

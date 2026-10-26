@@ -71,6 +71,13 @@ orbis_gc_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 			goto out;
 		bytes += (uint64_t)snapshot[i].words * 4;
 	}
+	for (i = 0; i < submit->count; i++) {
+		words[0] = i; words[1] = snapshot[i].header;
+		words[2] = ((uint64_t)snapshot[i].high << 32) | snapshot[i].low;
+		words[3] = (uint64_t)snapshot[i].words * 4;
+		words[4] = file->submits + 1; words[5] = submit->queue;
+		orbis_graphics_trace(ORBIS_GC, "ib-admit", command, words);
+	}
 	if (command == ORBIS_GC_SUBMIT_FLIP)
 		error = orbis_gc_forward_flip(td, snapshot, submit->count,
 		    ((const struct orbis_gc_submit_flip *)data)->token);

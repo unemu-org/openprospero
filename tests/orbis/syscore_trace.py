@@ -39,7 +39,7 @@ def compose(gnm_payload=True, snapshot=False):
         write_fragments(tmp, snapshot=snapshot)
         appends = re.sub(r'/mnt/(\w+\.d)',
                          lambda m: shlex.quote(str(Path(tmp) / m[1])), appends)
-        shell = (f'R={shlex.quote(tmp)}\nGNM_PAYLOAD={int(gnm_payload)}\n'
+        shell = (f'R={shlex.quote(tmp)}\nGNM_PAYLOAD={int(gnm_payload)}\nOPGPU_NO_DRAW=0\n'
                  'dtrace() { test "$1" = -l; }\n' + base + '\nEOF\n' + appends)
         subprocess.run(['sh', '-eu'], input=shell, text=True, check=True,
                        capture_output=True)

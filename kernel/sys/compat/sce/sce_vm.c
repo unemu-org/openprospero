@@ -444,6 +444,13 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 		free(attr, M_SCE_DYNLIB);
 		return (error);
 	}
+	/* MAP_FIXED can replace exported pages, including with CPU-only memory. */
+	if ((flags & (MAP_FIXED | MAP_EXCL)) == MAP_FIXED) {
+		error = sce_gpu_revoke(sp->aspace, addr, addr + size);
+		if (error != 0) {
+			sx_xunlock(&sp->aspace->lock); free(attr, M_SCE_DYNLIB); return (error);
+		}
+	}
 	sp->aspace->dmem_mapper = td;
 	sp->aspace->dmem_map_len = uap->len;
 	sp->aspace->dmem_map_offset = uap->pos;
@@ -580,7 +587,8 @@ sys_orbis_munmap(struct thread *td, struct orbis_munmap_args *uap)
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
 		return (error);
-	error = kern_munmap(td, addr, size);
+	error = sce_gpu_revoke(sp->aspace, addr, addr + size);
+	if (error == 0) error = kern_munmap(td, addr, size);
 	if (error == 0)
 		sce_mmap_metadata_remove(sp, addr, addr + size);
 	sx_xunlock(&sp->aspace->lock);
@@ -657,6 +665,8 @@ sce_protect(struct thread *td, void *uaddr, size_t len, int prot, int mtype)
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
 		return (error);
+	error = sce_gpu_revoke(sp->aspace, addr, addr + size);
+	if (error != 0) { sx_xunlock(&sp->aspace->lock); return (error); }
 	if (!sce_protect_pool_ok(sp, addr, addr + size)) {
 		sx_xunlock(&sp->aspace->lock);
 		return (EACCES);

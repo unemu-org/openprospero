@@ -79,3 +79,6 @@ static int copyin(const void *s, void *d, size_t n) {
 #ifndef MIN
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #endif
+
+#define SDT_PROVIDER_DECLARE(...)
+#define SDT_PROBE_DEFINE3(...)

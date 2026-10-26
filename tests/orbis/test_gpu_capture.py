@@ -71,8 +71,46 @@ class GPUCapture(unittest.TestCase):
             self.assertIn('filter -14 ident 0x41 flags 0x1 udata 0xa', (directory / 'kevents.txt').read_text())
             self.assertIn('decoder missing', (directory / 'gpu-ib-decoded.txt').read_text())
 
+    def test_missing_ib_creates_diagnostic_without_empty_binary(self):
+        text = ib() + 'dtrace: error invalid address\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            capture.write_artifacts(text, tmp, s24.REPO, decoder='/missing')
+            self.assertEqual(list(Path(tmp, 'gpu-ibs').glob('*.bin')), [])
+            meta = json.loads(Path(tmp, 'gpu-captures.json').read_text())
+            self.assertIsNone(meta['records'][0]['file'])
+            self.assertTrue(meta['diagnostics'])
+
+    def test_runtime_map_capture_merges_with_trace_and_decodes_actual_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, 'opgpu-ibs'); root.mkdir()
+            (root / 'ib-0000.bin').write_bytes(b'\x00\x37\x03\xc0')
+            meta = dict(pid=3, ctx=1, request_seq=4, submit_id=5, queue=0,
+                        index=0, address=0x200000000, kind=0, size=4, captured=4,
+                        recovered=4, complete=True, truncated=False, flip_token=0, file='ib-0000.bin')
+            (root / 'captures.jsonl').write_text(json.dumps(meta) + '\n')
+            with patch.object(capture.subprocess, 'run') as decode:
+                decode.return_value.returncode = 0
+                capture.write_artifacts('', tmp, s24.REPO, decoder='/decoder')
+            record = json.loads(Path(tmp, 'gpu-captures.json').read_text())['records'][0]
+            self.assertEqual(record['capture_source'], 'opgpu-maps')
+            self.assertEqual(record['ib_kind'], 0)
+            self.assertEqual(record['flip_token'], 0)
+            self.assertEqual(Path(tmp, record['file']).read_bytes(), b'\x00\x37\x03\xc0')
+            self.assertEqual(decode.call_args.args[0][-1], '0x200000000')
+
+    def test_phase_and_eop_delivery_artifacts(self):
+        text = (' 2 3 gc_exec gpu-phase phase export submit 1 us 123 tid 4\n'
+                ' 3 3 gc_exec kevent-deliver tid 4 filter -14 ident 0x41\n'
+                'gpu-phase-count pid 3 phase export count 1\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            capture.write_artifacts(text, tmp, s24.REPO)
+            self.assertIn('filter -14 ident 0x41', Path(tmp, 'kevents.txt').read_text())
+            self.assertIn('us 123', Path(tmp, 'gpu-phases.txt').read_text())
+            self.assertIn('count 1', Path(tmp, 'gpu-phases.txt').read_text())
+
     def test_probe_reserves_before_read_and_wires_pre_teardown_stacks(self):
         self.assertLess(trace.CAPTURE.index('ib_bytes += this->n'), trace.CAPTURE.index('copyin(self->ib_address'))
+        self.assertIn('ib-admit', trace.CAPTURE)
         self.assertIn('65536', trace.CAPTURE)
         self.assertIn('524288 - ib_bytes', trace.CAPTURE)
         self.assertIn('uregs[R_RIP]', trace.CAPTURE)

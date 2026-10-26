@@ -860,7 +860,7 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 	struct sce_dmem_query_args *qa;
 	struct sce_dmem_transfer_args *tr;
 	struct sce_dmem_info info = {0};
-	int error = 0, ptype;
+	int error = 0, ptype, t;
 
 	if (!sce_dmem_orbis(td))
 		return (EPERM);
@@ -879,6 +879,19 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		if (target != NULL)
 			sce_proc_release(target);
 		return (error);
+	}
+	if (cmd == SCE_DMEM_RELEASE) {
+		const struct sce_dmem_release_args *release = (const void *)data;
+		sx_xlock(&sce_dmem_lock);
+		error = sce_dmem_range(pool, release->start, release->len, &start, &end);
+		sx_xunlock(&sce_dmem_lock);
+		/* Pool objects remain owned by the aspace; revalidate tokens below
+		 * after every dropped-lock wait. Foreign shared aliases retain their
+		 * allocation under the existing retired-allocation policy. */
+		for (t = 0; error == 0 && t < SCE_DMEM_TYPES; t++)
+			if (pool->objects[t] != NULL)
+				error = sce_gpu_revoke_object(sp->aspace, pool->objects[t], start, end);
+		if (error != 0) { sx_xunlock(&sp->aspace->lock); return (error); }
 	}
 	sx_xlock(&sce_dmem_lock);
 	if (target != NULL) {

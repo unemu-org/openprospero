@@ -20,6 +20,7 @@
 //! independent transport checks. Display completion is synthetic and pixel-less.
 #![forbid(unsafe_code)]
 
+pub mod capture;
 pub mod clock;
 pub mod display;
 pub mod dump;

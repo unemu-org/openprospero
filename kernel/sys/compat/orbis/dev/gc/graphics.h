@@ -53,7 +53,10 @@ _Static_assert(sizeof(struct orbis_dce_event_page) == 88, "event page");
 #ifdef _KERNEL
 /* All mutable file/platform state is protected by graphics sx. Lock order:
  * graphics sx -> aspace sx -> VM map. Both sx acquisitions must be
- * interruptible for fork1's SINGLE_BOUNDARY. mmap reads immutable fields. */
+ * interruptible for fork1's SINGLE_BOUNDARY. mmap reads immutable fields.
+ * GC reserves its export snapshot with aspace.gpu_busy, then releases both
+ * sx locks across MAP/SUBMIT transport. It restores graphics sx for file state
+ * and display retirement; GPU mutators wait without retaining aspace sx. */
 enum orbis_graphics_kind { ORBIS_GC, ORBIS_GBASE, ORBIS_DCE };
 struct file;
 struct sce_proc;
@@ -78,6 +81,8 @@ struct orbis_graphics_file {
 	unsigned last_count;
 	struct orbis_gc_ib last[ORBIS_GPU_IB_MAX];
 };
+void orbis_graphics_enter(void);
+void orbis_graphics_leave(void);
 int orbis_graphics_load(void);
 void orbis_graphics_unload(void);
 bool orbis_graphics_busy(void);

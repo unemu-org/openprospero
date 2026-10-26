@@ -305,7 +305,8 @@ class NoDrawBackend:
         try:
             self.log = (self.directory / "opgpu-backend.log").open("wb")
             self.pair = socket.socketpair()
-            command = [str(self.executable), "vhost", "--no-draw", "--fd", str(self.pair[0].fileno())]
+            command = [str(self.executable), "vhost", "--no-draw", "--fd", str(self.pair[0].fileno()),
+                       "--capture", str(self.directory / "opgpu-ibs")]
             self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT,
                                             pass_fds=(self.pair[0].fileno(),))
             self.pair[0].close()

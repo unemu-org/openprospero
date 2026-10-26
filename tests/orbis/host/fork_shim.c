@@ -31,7 +31,7 @@ static int sx_sleep(void *chan, struct sx *s, int flags, const char *name, int t
  sleeping--; sce_locked++; return error;
 }
 static void wakeup(void *chan) {
- struct sce_aspace *sa=(void *)((char *)chan - offsetof(struct sce_aspace,fork_copies));
+ struct sce_aspace *sa=chan;
  assert(!pthread_cond_broadcast(&sa->lock.cv));
 }
 struct fork_req { int fr_flags; int *fr_pidp; };
@@ -82,4 +82,8 @@ static int fork1(struct thread *td, struct fork_req *fr) {
  active_fork_td=NULL;
  *fr->fr_pidp=42;
  return 0;
+}
+
+static int sce_gpu_revoke(struct sce_aspace *sa, uint64_t start, uint64_t end) {
+ (void)sa;(void)start;(void)end;assert(sce_locked);return 0;
 }

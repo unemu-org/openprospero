@@ -281,6 +281,9 @@ struct sce_sema_owner;
  */
 struct sce_aspace {
 	struct sx	lock;
+	struct gc_export *gpu_exports, *gpu_revoking; /* confirmed per-context exports; lock */
+	bool gpu_busy, gpu_failed;
+	struct thread *gpu_changing; /* excludes admission across revoke RTT */
 	u_int		fork_copies;	/* copying forks; lock protects gate */
 	u_int		refs;		/* refcount(9), owning sce_procs + holds */
 	TAILQ_HEAD(sce_obj_list, sce_obj) objs;
@@ -352,6 +355,9 @@ struct sce_proc *sce_proc_alloc(struct sce_aspace *sa);
 int	sce_aspace_xlock(struct sce_aspace *sa);
 int	sce_fork_load(void);
 void	sce_fork_unload(void);
+/* Called with aspace xlocked; returns xlocked, including on error. */
+int sce_gpu_revoke(struct sce_aspace *, uint64_t, uint64_t);
+int sce_gpu_revoke_object(struct sce_aspace *, struct vm_object *, uint64_t, uint64_t);
 /* The current Sony process's state; asserts the Sony sysvec. */
 struct sce_proc	*sce_proc_get(struct proc *p);
 /* imgact_sce only: fresh state for a Sony exec, by the previous sysvec. */

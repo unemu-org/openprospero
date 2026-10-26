@@ -70,6 +70,7 @@ impl Sink for Events {
 
 pub struct Session<C = HostClock> {
     pub runtime: Runtime,
+    pub capture: Option<crate::capture::Capture>,
     clock: C,
     event_seq: u32,
     admission: Mutex<proto::Dedup>,
@@ -87,6 +88,7 @@ impl<C: Clock> Session<C> {
         runtime.limits.max_dwords = MAX_EVENTS as u64 - 1;
         Self {
             runtime,
+            capture: None,
             clock,
             event_seq: 0,
             admission: Mutex::new(proto::Dedup::default()),
@@ -168,7 +170,13 @@ impl<C: Clock> Session<C> {
                 &bytes[20..]
             );
         }
+        if let Some(capture) = &mut self.capture {
+            if let Err(error) = capture.observe(&self.runtime, &RamBacking(ram), bytes) {
+                eprintln!("opgpu: IB capture failed: {error}");
+            }
+        }
         let mut events = Events { events: Vec::new() };
+        let execute_start = std::time::Instant::now();
         let result = if matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40) {
             dump::execute_message(
                 &mut self.runtime,
@@ -180,6 +188,13 @@ impl<C: Clock> Session<C> {
         } else {
             Err(Fault::BadMessage("unsupported live command".into()))
         };
+        if h.ty == 0x30 {
+            println!(
+                "opgpu: phase=execute ctx={ctx} submit={submit_id} us={} result={}",
+                execute_start.elapsed().as_micros(),
+                if result.is_ok() { "ok" } else { "error" }
+            );
+        }
         let mut frames = Vec::new();
         let has_error = events
             .events
@@ -326,6 +341,9 @@ impl<C: Clock + Send> Backend for Session<C> {
         completed
     }
     fn reset(&mut self) {
+        if let Some(capture) = &mut self.capture {
+            capture.reset_contexts();
+        }
         self.runtime = Runtime::default();
         self.runtime.limits.max_dwords = MAX_EVENTS as u64 - 1;
         self.event_seq = 0;
@@ -427,6 +445,70 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn distinct_submits_reuse_maps_and_revocation_cannot_touch_replacement() {
+        let (r, mut s, mut submit) = prepared();
+        let mut seq = Header::parse(&submit).unwrap().seq;
+        let mut run = |s: &mut Session<Time>, seq: u32, id: u64| {
+            submit[12..16].copy_from_slice(&seq.to_le_bytes());
+            submit[24..32].copy_from_slice(&id.to_le_bytes());
+            s.command(&r, &submit)
+        };
+        for id in 1..=3 {
+            let events = run(&mut s, seq, id);
+            assert_eq!(events.len(), 7, "six labels and one completion, no re-MAP");
+            assert_eq!(Header::parse(events.last().unwrap()).unwrap().ty, 0x51);
+            seq += 1;
+        }
+        let va = fixture::IB_VAS[1];
+        let mut body = 1u32.to_le_bytes().to_vec();
+        body.extend(va.to_le_bytes());
+        body.extend(4096u64.to_le_bytes());
+        assert!(s.command(&r, &dump::message(0x21, seq, &body)).is_empty());
+        seq += 1;
+        let sentinel = [0xa5; 8];
+        r.write(0x5600, &sentinel).unwrap();
+        let errors = run(&mut s, seq, 4);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(Header::parse(&errors[0]).unwrap().ty, 0x5f);
+        seq += 1;
+        let mut replacement = vec![0; 4096];
+        r.read(0x5000, &mut replacement).unwrap();
+        r.write(0x9000, &replacement).unwrap();
+        assert!(s
+            .command(
+                &r,
+                &dump::map_message(
+                    1,
+                    &crate::Map {
+                        va,
+                        size: 4096,
+                        attr: crate::GPU_READ,
+                        backing: 0,
+                        backing_offset: 0x9000,
+                    },
+                    seq
+                )
+            )
+            .is_empty());
+        seq += 1;
+        let errors = run(&mut s, seq, 5);
+        assert_eq!(Header::parse(&errors[0]).unwrap().ty, 0x5f);
+        seq += 1;
+        body.extend((crate::GPU_READ | crate::GPU_WRITE).to_le_bytes());
+        assert!(s.command(&r, &dump::message(0x22, seq, &body)).is_empty());
+        seq += 1;
+        assert_eq!(run(&mut s, seq, 6).len(), 7);
+        let mut old = [0; 8];
+        r.read(0x5600, &mut old).unwrap();
+        assert_eq!(old, sentinel, "revoked backing never receives new writes");
+        r.read(0x9600, &mut old).unwrap();
+        assert_ne!(
+            old, sentinel,
+            "replacement is used only after MAP permission grant"
+        );
+    }
+
     #[test]
     fn flip_done_is_36_bytes_cached_once_wrapping_and_survives_short_receive() {
         let (r, mut s, submit) = prepared();

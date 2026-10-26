@@ -581,3 +581,10 @@ relaunched: its main thread waits in `mmap` on the address-space lock, then ~40 
 process's GPU mappings while holding the address-space and graphics locks; ASSUMED cause of the
 starvation. Also, the IB capture writes empty files in this mode. Next: incremental export of mappings
 and a fixed capture (follow-up bead).
+
+## S24 r89-nodraw (2026-10-26, incremental export)
+
+MEASURED: GnmCompositor completes 51,812 submits in 300 s; ShellUI creates its PGraphicsDevice but still
+misses heartbeats and is relaunched (22 deletions). Per-phase maxima for the compositor: execute 6.6 ms,
+export 11.9 s, transport 32.4 s; the backend log is 85 MB. The bottleneck is now the transport path and
+per-packet logging, not execution (follow-up bead).

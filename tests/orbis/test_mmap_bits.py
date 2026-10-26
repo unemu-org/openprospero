@@ -137,6 +137,14 @@ struct mmap_req { uintptr_t mr_hint; size_t mr_len; int mr_prot, mr_flags, mr_fd
 static struct sce_aspace aspace;
 static int gate_error;
 static int sce_aspace_xlock(struct sce_aspace *sa) { if(gate_error) return gate_error; sx_xlock(&sa->lock); return 0; }
+/* These VM-only harnesses model an unattached GPU. The real pinned-export
+ * lifetime and dropped-lock waits run in the focused custom-QEMU fixture. */
+static int sce_gpu_revoke(struct sce_aspace *sa, uint64_t start, uint64_t end) {
+ sx_assert(&sa->lock,SA_XLOCKED); (void)start;(void)end;return 0;
+}
+static int __attribute__((unused)) sce_gpu_revoke_object(struct sce_aspace *sa, struct vm_object *obj,
+ uint64_t start, uint64_t end) { (void)obj;return sce_gpu_revoke(sa,start,end); }
+
 static struct sce_proc state = { .aspace=&aspace };
 static struct vmspace space;
 static struct proc process = { &state, &space };

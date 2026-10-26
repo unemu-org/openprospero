@@ -23,6 +23,9 @@ from build_nodraw import build as build_modules
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tests/orbis'))
 import build
+import gpu_capture
+import gpu_ipc_trace
+import syscore_trace
 from run import Console
 
 
@@ -46,6 +49,40 @@ def verify_display_order(path):
         raise RuntimeError(f'expected two independent LABEL/COMPLETE/FLIP_DONE sequences, got {checked}')
 
 
+def validate_lifetimes(text, directory):
+    if re.search(r'dtrace:.*(error|drop|fault|failed|invalid)', text, re.I):
+        raise RuntimeError('observer diagnostics: ' + text[-6000:])
+    ibs = [json.loads(line) for line in (directory / 'opgpu-ibs/captures.jsonl').read_text().splitlines()]
+    errors = []
+    if errors or not ibs or any(not r['complete'] or not r['file'] for r in ibs):
+        raise RuntimeError(f'IB capture failed: {errors}, records={len(ibs)}')
+    if (directory / 'opgpu-ibs' / ibs[0]['file']).read_bytes()[:4] != bytes.fromhex('003703c0'):
+        raise RuntimeError('IB capture does not contain the submitted WRITE_DATA')
+    streams = {}
+    for line in text.splitlines():
+        match = re.match(r'wire pid (\d+) ctx (\d+) type (0x[0-9a-f]+)$', line)
+        if match:
+            streams.setdefault((match[1], match[2]), []).append(int(match[3], 16))
+    # The 18-dword marker/WAIT/EOP IB identifies the lifetime fixture even if
+    # the separate unmap race admits a varying number of ordinary submits.
+    contexts = {(str(r['pid']), str(r['ctx'])) for r in ibs if r['size'] == 72}
+    if len(contexts) != 1:
+        raise RuntimeError(f'expected one marker/WAIT context: {contexts}')
+    stream = streams.get(contexts.pop(), [])
+    submits = [i for i, ty in enumerate(stream) if ty == 0x30]
+    if len(submits) != 4 or stream.count(0x20) != 1:
+        raise RuntimeError(f'expected one initial MAP and four submits: {stream}')
+    between = stream[submits[0]+1:submits[-1]]
+    if 0x20 in between or 0x21 in between:
+        raise RuntimeError(f'unchanged mapping re-exported: {stream}')
+    for phase in ('export', 'transport', 'execute', 'complete'):
+        if f'gpu-phase phase {phase} ' not in text:
+            raise RuntimeError(f'missing phase {phase}')
+    if not re.search(r'\d+ gc_exec kevent-deliver tid \d+ filter -14 ident 0x41', text):
+        raise RuntimeError('missing real EOP kevent copyout')
+    gpu_capture.write_artifacts(text, directory, REPO)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', required=True, type=Path)
@@ -56,14 +93,17 @@ def main():
     parser.add_argument('--poll', action='store_true')
     parser.add_argument('--socketpair', action='store_true', help='pass inherited connected sockets instead of binding a listener')
     parser.add_argument('--execute-only', action='store_true', help='reuse this test directory\'s already installed scratch overlay')
+    parser.add_argument('--lifetime-tests', action='store_true', help='test-only extended WAIT budget, real threads and S24 observers')
     a = parser.parse_args()
     a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=True)
     if not a.skip_build:
         build_modules(a.out / 'modules')
         env = dict(os.environ, RUSTC_WRAPPER='')
-        subprocess.run(['cargo', 'build', '--offline', '--manifest-path',
+        subprocess.run(['cargo', 'build', '--offline', '--examples', '--bins', '--manifest-path',
                         str(REPO / 'graphics/runtime/Cargo.toml')], env=env, check=True)
+    if a.lifetime_tests:
+        a.backend = REPO / 'graphics/runtime/target/debug/examples/lifetime_probe'
     guest = a.out / 'guest'
     guest.mkdir(exist_ok=True)
     llvm = Path(build.llvm_bin())
@@ -82,6 +122,19 @@ def main():
         shutil.copyfile(a.out / f'modules/{name}/{name}.ko', stage / f'boot/kernel/{name}.ko')
     for name in ('gc_exec', 'gc_boot', 'gc_boot_native', 'events', 'dce_exec'):
         shutil.copyfile(guest / name, stage / 'root/orbis' / name)
+    if a.lifetime_tests:
+        root = stage / 'root/orbis'
+        for enabled in (False, True):
+            (root / f'full-trace-{int(enabled)}.d').write_text(syscore_trace.compose(enabled))
+        (root / 'lifetime.d').write_text(
+            '#pragma D option quiet\n#pragma D option bufsize=32m\n' +
+            'BEGIN { t0=timestamp; printf("LIFETIME-READY\\n"); }\n' +
+            gpu_ipc_trace.GPU + gpu_ipc_trace.CAPTURE + r'''
+BEGIN { runtime_capture = 1; }
+sce:::gpu-wire {
+ printf("wire pid %d ctx %d type 0x%x\n", pid, arg0, arg1);
+}
+''')
     obj = Path.home() / 'src/orbkit-dev/obj' / Path.home().relative_to('/') / 'src/orbkit-dev/freebsd-src/amd64.amd64'
     makefs = obj / 'tmp/legacy/bin/makefs'
     subprocess.run([str(makefs), '-Z', '-t', 'ffs', '-B', 'little', '-s', '128m', '-o', 'version=2',
@@ -140,6 +193,7 @@ def main():
     pair = socket.socketpair() if a.socketpair else None
     endpoint = ['--fd', str(pair[0].fileno())] if pair else ['--socket', str(sock)]
     command = [str(a.backend), 'vhost', '--no-draw', *endpoint] + (['--poll'] if a.poll else [])
+    command += ['--capture', str(a.out / 'opgpu-ibs')]
     backend = subprocess.Popen(command, stdout=blog, stderr=subprocess.STDOUT,
                                pass_fds=(pair[0].fileno(),) if pair else ())
     try:
@@ -160,11 +214,26 @@ def main():
             shell(c, 'jexec sony /root/orbis/gc_boot')
             shell(c, 'jexec sony /root/orbis/events')
             shell(c, 'kldload /boot/kernel/opgpu.ko && sysctl dev.opgpu.0.ping=8 && sysctl -n dev.opgpu.0.result')
+            if a.lifetime_tests:
+                shell(c, 'sysctl dev.opgpu.0.timeout_ms=30000 && kldload -n sdt dtraceall && '
+                      'dtrace -e -Z -s /root/orbis/full-trace-0.d $(sysctl -n hw.ncpu) && '
+                      'dtrace -e -Z -s /root/orbis/full-trace-1.d $(sysctl -n hw.ncpu)')
+                shell(c, 'dtrace -Z -s /root/orbis/lifetime.d -o /tmp/lifetime.trace $(sysctl -n hw.ncpu) '
+                      '2>/tmp/lifetime.err & echo $! >/tmp/lifetime.pid; '
+                      'i=0; until grep -q LIFETIME-READY /tmp/lifetime.trace; do '
+                      'sleep 1; i=$((i+1)); test $i -lt 30 || exit 1; done')
             shell(c, 'jexec sony /root/orbis/gc_exec', 240)
             shell(c, 'jexec sony /root/orbis/gc_exec', 240)  # fresh process/context, old events cannot leak
+            if a.lifetime_tests:
+                shell(c, 'jexec sony /root/orbis/gc_exec lifetime', 240)
             shell(c, 'jexec sony /root/orbis/dce_exec', 240)
             shell(c, 'jexec sony /root/orbis/dce_exec', 240)
             shell(c, 'sysctl dev.opgpu.0.ping=8 && sysctl -n dev.opgpu.0.dead dev.opgpu.0.result')
+            if a.lifetime_tests:
+                observed = shell(c, 'kill $(cat /tmp/lifetime.pid); sleep 2; '
+                                 'cat /tmp/lifetime.trace /tmp/lifetime.err')
+                (a.out / 'lifetime-trace.txt').write_text(observed)
+                validate_lifetimes(observed, a.out)
             c.send('poweroff\r')
             c.expect(r'Powering system off', 180)
             c.p.wait(timeout=120)

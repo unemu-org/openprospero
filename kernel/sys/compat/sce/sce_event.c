@@ -39,6 +39,7 @@
 #include <sys/proc.h>
 #include <sys/refcount.h>
 #include <sys/sx.h>
+#include <sys/sdt.h>
 #include <sys/sysctl.h>
 #include <sys/syscallsubr.h>
 #include <sys/sysent.h>
@@ -68,6 +69,9 @@ struct sce_event_hint {
 	int		raised;
 	bool		display_count;
 };
+
+SDT_PROVIDER_DECLARE(sce);
+SDT_PROBE_DEFINE3(sce, , , kevent__deliver, "int", "int", "uint64_t");
 
 static bool sce_event_registered;
 
@@ -319,6 +323,8 @@ sce_kevent_copyout(void *arg, struct kevent *kevp, int count)
 		error = copyout(&s, a->eventlist, sizeof(s));
 		if (error != 0)
 			return (error);
+		if ((s.flags & EV_ERROR) == 0)
+			SDT_PROBE3(sce, , , kevent__deliver, curproc->p_pid, s.filter, s.ident);
 		a->eventlist++;
 	}
 	return (0);
