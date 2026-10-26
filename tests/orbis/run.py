@@ -1310,6 +1310,17 @@ def guest_checks(r, manifest):
                 and "ok   devctl native reader received a host md event; disk stays hidden" in o
                 and "ok   devctl host and Sony share native semantics; no reader left open" in o, o)
 
+    if r.group("hmd"):
+        o = r.sh(f"timeout -k 2 15 {J} ./hmd; echo hmd-rc=$?;"
+                 " ./hmd_native; echo hmd-host-rc=$?;"
+                 f" {J} ./hmd_native; echo hmd-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/hmd_cmd /dev/hmd_snsr /dev/hmd_3da /dev/hmd_dist", 25)
+        r.image("tests/orbis/images/hmd.c", o)
+        r.image("tests/orbis/images/hmd_native.c", o)
+        r.check("Orbis disconnected HMD status page and native isolation",
+                dmem_ok(o, "hmd.c", "hmd-rc") and o.splitlines().count("666:0:0") == 4
+                and all(rc_of(o).get(k) == 0 for k in ("hmd-host-rc", "hmd-native-rc")), o)
+
     if r.group("sshot"):
         o = r.sh(f"timeout -k 2 10 {J} ./sshot; echo sshot-rc=$?;"
                  " ./sshot_native; echo sshot-host-rc=$?;"

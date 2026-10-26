@@ -48,6 +48,7 @@
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_hmd.h>
 #include <compat/orbis/orbis_proto.h>
 #include <compat/orbis/dev/gc/graphics.h>
 
@@ -305,8 +306,9 @@ sce_mmap_check(struct file *fp, int prot __unused, int maxprot,
     int flags __unused)
 {
 
-	return (orbis_graphics_device(fp) && (maxprot & PROT_EXEC) != 0 ?
-	    EACCES : 0);
+	if (sce_hmd_device(fp) && (maxprot & ~PROT_READ) != 0)
+		return (EACCES);
+	return (orbis_graphics_device(fp) && (maxprot & PROT_EXEC) != 0 ? EACCES : 0);
 }
 
 /* 477: only the Orbis syscall table reaches this adapter. */
@@ -423,6 +425,11 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 			/* devfs intersects this with fd/capability rights before
 			 * inserting the VM entry; later 74 cannot add execute. */
 			mr.mr_prot |= PROT_MAX(PROT_READ | PROT_WRITE);
+		}
+		if (sce_hmd_device(fp)) {
+			if ((prot & ~PROT_READ) != 0)
+				error = EACCES;
+			mr.mr_prot |= PROT_MAX(PROT_READ);
 		}
 		fdrop(fp, td);
 		if (error != 0)

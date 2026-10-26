@@ -92,6 +92,8 @@ static int copyinstr(const char *src, char *dst, size_t cap, size_t *done) {
 AFTER_ATTR = r"""
 struct thread;
 struct file { int f_type; struct vnode *f_vnode; };
+static bool hmd_file;
+bool sce_hmd_device(struct file *fp) { (void)fp; return hmd_file; }
 bool orbis_graphics_device(struct file *fp) { (void)fp; return false; }
 int sce_dmem_mmap_check(struct file *, int, int, int);
 #define SCE_MTYPE_NONE (-1)
@@ -244,9 +246,10 @@ static int kern_mprotect(struct thread *t, uintptr_t addr, size_t len, int prot,
 }
 """
 API = r"""
+void set_hmd_file(int value) { hmd_file = value; }
 void gate_fault(int error) { gate_error=error; }
 void reset(void) {
- gate_error=0;
+ gate_error=0; hmd_file=false;
  struct sce_mmap_attr *a;
  while((a=TAILQ_FIRST(&state.aspace->mmap_attrs)) != NULL) {
   TAILQ_REMOVE(&state.aspace->mmap_attrs,a,link); free(a,M_SCE_DYNLIB);
@@ -392,6 +395,13 @@ class MmapAdapter(unittest.TestCase):
     @property
     def req(self):
         return self.lib.request().contents
+
+    def test_hmd_maps_have_read_only_ceiling_and_refuse_write_execute(self):
+        self.lib.set_hmd_file(1)
+        self.assertEqual(self.mmap(prot=1, flags=1, fd=3), 0)
+        self.assertEqual(self.req.prot, 1 | (1 << 16))
+        for prot in (2, 3, 4, 5, 7):
+            self.assertEqual(self.mmap(prot=prot, flags=1, fd=3), errno.EACCES)
 
     def test_interrupted_gate_never_changes_vm_or_metadata(self):
         self.assertEqual(self.mmap(prot=0x33), 0)

@@ -9,14 +9,15 @@ analysed; no Sony bytes or disassembly are included here.
 
 ## Diagnosis
 
-**Current outcome (r102):** the measured OpenPSID interface is implemented
-and the fatal GUID exception / persistent Mono shutdown retry is removed.
-Heartbeat still fails: **45 SHELL UI FREEZE** lines. A further diagnostic
-run locates the new fatal SIGSEGV in `libSceHmd`'s
-`sceHmdInternalMmapIsConnect`, reading an uninitialized shared-status pointer
-after `/dev/hmd_cmd` failed ENOENT. The later SIGILL is the Mono fatal-report
-path. See the final sections for the measured fault and its userspace cause.
-
+**Current outcome (r103-hmd):** the measured HMD boot devices and shared
+read-only disconnected status page remove the subsequent HMD native crash.
+The original ShellUI survives the 300-second no-draw window, with continuing
+event-loop work and no normal managed-main return into Mono shutdown.
+There are **10 startup SHELL UI FREEZE** reports, all before XfGraphics
+initialization in terminal order, and none afterward. Intermittent one-second
+heartbeat warnings remain. No new native/managed fatal is observed in this
+window; unsupported HMD ioctls still return ENOTTY. The r98/r102 diagnoses
+below describe the earlier failures resolved by the successive changes.
 
 **MEASURED, r98:** `SceShellUIMain` is repeatedly suspending another thread,
 getting its user context and resuming it. All these syscalls succeed.
@@ -785,3 +786,195 @@ or its globals. The requested OpenPSID implementation is validated; the
 next boot blocker is now localized to the HMD device contract. No further
 retail experiment was run, and the new cross-name identity probe remains
 supervisor-selectable and unrun.
+
+
+## Disconnected HMD target implementation after retail measurement
+
+**MEASURED, retail, supervisor:** commit `417986a` records
+`t2_hmd_readonly.expected` with PS VR disconnected. All four O_RDWR opens
+succeed; a simultaneous second hmd_cmd open succeeds; hmd_dist maps 0x4000
+bytes read-only/shared at offset zero. The connection word **+4 is zero**.
+Only +0x17c=1 and +0x19c=0xffff have disclosed nonzero values. The four
+other nonzero words (+0x198/+0x1a4/+0x1a8/+0x1ac) were redacted by the
+probe; their values and semantics remain unknown.
+
+**READ, target:** `sce_hmd.c` provides `/dev/hmd_cmd`, `/dev/hmd_snsr`,
+`/dev/hmd_3da`, `/dev/hmd_dist`, all mode **0666 root:wheel** (the earlier
+retail dev-list record), unhidden in the Sony devfs rules. Only the Orbis
+sysvec is admitted at open/driver operations; native callers get EPERM.
+Opens are non-exclusive. Per-descriptor references pin the module after
+native exec or descriptor passing, following sshot's lifecycle pattern.
+Module registration unwinds every created node and the status object on
+failure; unload checks outstanding descriptor references.
+
+**READ:** a single kernel-owned **0x4000-byte OBJT_PHYS** VM object is
+populated before publishing the devices and shared by every status mapper.
+It contains zeroes except the two disclosed measured words. **ASSUMED,
+owner policy:** the four redacted retail words are zero; no console bytes
+or inferred identity/calibration values are substituted. VM mappings own
+references independently of descriptors; the page survives close or module
+unload without a callback into module text. No driver updates or headset
+connection events are invented for this disconnected snapshot.
+
+**READ:** only hmd_dist's exact 0x4000-byte, offset-zero MAP_SHARED mapping
+is admitted. Unsupported ranges, private mappings and other HMD nodes
+return EINVAL; write/execute requests return EACCES. These rejection codes
+are **ASSUMED** policy, not retail measurements. Orbis mmap sets a
+**PROT_MAX(PROT_READ)** ceiling and checks the actual held file again at
+kern_mmap admission, protecting against fd replacement during preflight.
+Native mprotect therefore refuses later write or execute promotion, including
+after the original descriptors have closed. This uses the existing graphics
+mmap protection mechanism; no native VM implementation is edited.
+
+**READ, status consumers:** the formerly crashing export
+`sceHmdInternalMmapIsConnect` (libSceHmd +0x4210, fault +0x421d) reads the
+32-bit connection word at +4. The library also has byte getters at
++0x22a0/+0x22d0 reading +0x17c. A review of its 27 direct references to the
+status-pointer global found no direct scalar reads of the four redacted
+word offsets; this is not proof that no other/bulk-copy path can consume
+them. Their boot relevance is unmeasured, and the zero policy remains
+explicitly ASSUMED.
+
+**READ, ioctls:** the retail probe measured no ioctl result. All requests
+reaching these drivers therefore return **ENOTTY without modifying the
+payload**, with bounded per-node command/size diagnostics (16 distinct
+commands and a saturation notice; rate-limited requests remain eligible
+for logging). Ordinary native devfs ioctl exceptions remain as with sshot.
+Read/write streams return ENODEV; no sensor samples, controller commands,
+menu-state persistence or successful control replies are fabricated.
+
+**MEASURED, validation:** the full Orbis host suite ran **730 tests, 8
+prerequisite skips, no failures**. New sanitizer checks execute production
+handlers with VM/descriptor doubles: failed allocation and each partial
+node-creation rollback, native denial, simultaneous opens, shared-object
+identity, exact complete page contents, map restrictions, diagnostic
+retry/deduplication, native inherited-operation refusal and mapping refs
+surviving descriptor/module release. The mmap adapter's production check
+is covered for the read-only ceiling and write/execute denial; loader
+rollback includes HMD registration failure. Contract validation passes
+**365 syscalls / 39 structs**.
+
+**MEASURED, focused guest:** `/private/tmp/op77-hmd/vm` boots the replacement
+module and private devfs rules. Sony fixture checks pass for all four
+opens, repeated cmd opens, unknown ioctl/stream refusal, exact mapping
+shape, full status contents, independent maps, failed write/execute mmap,
+failed write/execute mprotect and readable maps after every fd closes.
+Native host and jailed native opens fail EPERM. Mode 0666, observer
+compilation, module hash and clean shutdown pass. The first host harness
+attempt lost a native-result marker during asynchronous console logging;
+the repeat separated those commands and completed. No target change was
+needed for that transport issue.
+
+**MEASURED:** the module cross-compiles and links against target FreeBSD
+headers. Its SHA-256 is
+`b9c8b8ea07954ecec91cbc44919db7ce8f3610b73dd101ba8a3654182e42a3fe`.
+Artifacts and userspace READ working files stay in `/private/tmp/op77-hmd`;
+no retail kernel was read, no Sony bytes/disassembly were put in the repo,
+and no architecture/ADR, bead, pin, build patch or FreeBSD source was edited.
+
+
+### r103-hmd: original ShellUI survives; startup freezes remain
+
+**MEASURED:** `/private/tmp/op77-hmd/s24/runs/r103-hmd`, **300-second**
+requested observation, mini-syscore, opgpu no-draw, same existing opgpu
+module/backend as r102. The validated private boot overlay contains the
+module hash above and new devfs rules. `status.txt` is **ok**; bounded
+teardown and shutdown complete. Trace size **173,302,379 bytes**; DTrace
+reports only normal buffer/aggregation size notices, with no errors/drops.
+The actual command was:
+
+```sh
+QEMU=/private/tmp/op77-s24/qemu-offline.py python3 tests/orbis/syscore_explore.py \
+  --out /private/tmp/op77-hmd/s24 run --label r103-hmd --wait 300 \
+  --image /private/tmp/op77-hmd/vm/boot.qcow2 \
+  --retail-dir /Volumes/Dane/orbkit-dev/obj/s24/image/retail \
+  --opgpu-no-draw \
+  --opgpu-module /Volumes/Dane/orbkit-dev/obj/s24/image/stage/boot/kernel/opgpu.ko \
+  --opgpu-backend graphics/runtime/target/debug/opgpu
+```
+
+**MEASURED:** original ShellUI **pid 1398, main TID 100195** remains the
+same process throughout the observation. It opens hmd_cmd/snsr/3da/dist
+successfully at observer **20,796–20,797 ms**, fds 4/5/6/7. SysCore,
+ShellCore, GnmCompositor and audiod also open all four nodes successfully.
+No HMD SIGSEGV, secondary Mono fatal SIGILL, unhandled GUID exception or
+ShellUI restart occurs. The trace's eventual process exit at **339,162 ms**
+is in the harness teardown, not an observed boot crash.
+
+**MEASURED:** main logs further BGScene at **73,003 ms**, XfGraphics at
+**73,023 / 73,670 ms**, BGLayerPlugin at **73,793 ms**, FirstClear at
+**74,159 ms**, and further theme/game/quick-menu/notification scenes through
+**81,737 ms**. Bounded original stdout records are decoded externally in
+`ui-startup.json`; they are not Sony code/disassembly. Final kernel stacks
+place main in an interruptible `evf_wait`; another inventory catches it
+running. Its per-thread syscall totals over the trace are:
+
+| Main-thread operation | Entries / outcome |
+| --- | --- |
+| suspend/get/resume user context | **56 each**, finite initialization |
+| event-flag wait | **9,704**, 9,703 successful returns; one EINTR at teardown |
+| semaphore trywait | **38,797**, 2,100 successes / 36,697 EBUSY |
+| ioctl | **9,717** |
+| IPMI call | **19,445** |
+
+**Interpretation:** this is continuing event-loop work, not the old Mono
+shutdown suspension retry. A successful event-flag wait snapshot alone
+would not prove progress; the returning waits, ongoing other calls and
+later scene logs supply that evidence. We do not identify every semaphore
+trywait with the keepalive object: the observer's legacy name tracing only
+matches missing-slot names, not the implemented osem call names.
+
+**MEASURED, heartbeat:** terminal.txt contains **10 SHELL UI FREEZE** lines,
+all before its first XfGraphics marker (last freeze line 1989, first marker
+2064). There are **no further freeze reports** through the remaining
+observation/collection. Later `No heart beat ...` messages do still report
+roughly one-second delays (one reaches 2,083 ms); they do not grow into the
+previous sustained freeze/restart behavior. Thus freeze reporting does
+**not disappear from the complete cold-start log**. The persistent missing
+heartbeat caused by managed shutdown/native HMD failure is removed in this
+run; perfect latency or a direct per-object heartbeat count is not claimed.
+
+**MEASURED, stack limitation:** ShellUI's final gcore exceeds the existing
+256 MiB bound (`gcore-rc=153`). Its scheduled-thread fallback completes but
+provides no user frames in that sample. The main's event-flag kernel stack,
+thread inventory, syscall totals, scene log and fault probe remain available.
+No missing final user stack is treated as evidence that main returned.
+
+### Actual HMD ioctls and the remaining boundary
+
+**MEASURED:** matching group 0xa0 ioctl failures to each process's successful
+open records yields the following requests. All return **ENOTTY (25)**:
+
+| Caller | HMD cmd fd | Command | Calls in trace |
+| --- | ---: | --- | ---: |
+| SysAvControl 1355 | 16 | **0x8008a018** | 82 |
+| SysAvControl 1355 | 16 | **0x8010a019** | 82 |
+| SysCore 1387 | 5 | **0x8001a029** | 1 |
+| ShellUI 1398, main | 4 | **0x8008a02e** | 1 |
+
+**MEASURED:** no failed group-0xa0 ioctl from ShellCore's own HMD fds is
+observed. Its successful opens are fds 4/5/6/7 at **16,521 ms**. This does
+not claim absence of generic devfs controls that bypass the driver.
+
+**READ:** the terminal labels `SCE_HMD_CMD_IOCTL_GET_MENU_SETTING` and
+`...SET_MENU_SETTING` belong here to **SysAvControl**, not proof of
+ShellUI issuing both commands. SysAvControl's original userspace call
+sites **+0x13750 / +0x1380a** pair those labels with **0x8008a018 /
+0x8010a019** respectively (the latter is constructed from the former plus
+0x80001). GET passes an inline pointer to its own result buffer; SET passes
+16 inline bytes. The failure path logs errno and continues. That READ
+identifies the calls, not valid contents for a successful reply.
+The terminal now reports errno **0x19 (ENOTTY)** instead of the former
+**0x9 (EBADF)** because a real descriptor reaches our refusing driver.
+The native Hmd library also has a request **0x8008a02e** at +0x327a; it is
+the one observed from ShellUI. No menu/state reply is inferred from the
+read-only status-page measurement.
+
+**Remaining outcome:** there is **no newly observed fatal boot blocker**
+in this no-draw run. HMD menu/control ioctls and the screenshot mapping
+ioctl remain unsupported; AvSetting still logs its pre-existing ENOTCONN
+errors. These are explicit remaining ABI gaps, not demonstrated causes of
+a new crash or steady-state freeze here. No pixels/rendering correctness
+or real headset operation is established by no-draw survival. The requested
+boot status contract is implemented and tested without adding guessed
+control success, hardware activity, a userspace daemon or Sony patches.

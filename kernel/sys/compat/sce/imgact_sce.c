@@ -53,6 +53,7 @@
 #include <compat/sce/sce_devact.h>
 #include <compat/sce/sce_hid.h>
 #include <compat/sce/sce_sshot.h>
+#include <compat/sce/sce_hmd.h>
 #include <compat/orbis/dev/gc/graphics.h>
 #include <compat/orbis/dev/uvd/codec.h>
 #include <compat/sce/sce_dynlib.h>
@@ -427,7 +428,7 @@ sce_inuse(void)
 
 	if (sce_av_busy() || sce_scanin_busy() || sce_npdrm_busy() ||
 	    sce_icc_busy() || sce_devact_busy() || sce_hid_busy() ||
-	    sce_sshot_busy() || orbis_graphics_busy() || orbis_codec_busy())
+	    sce_sshot_busy() || sce_hmd_busy() || orbis_graphics_busy() || orbis_codec_busy())
 		return (true);
 	if (sce_exec_sysvec == NULL)
 		return (false);
@@ -519,6 +520,11 @@ sce_modevent(module_t mod, int type, void *data __unused)
 				error = orbis_codec_load();
 				if (error == 0) {
 					error = sce_sshot_load();
+					if (error == 0) {
+						error = sce_hmd_load();
+						if (error != 0)
+							sce_sshot_unload();
+					}
 					if (error != 0)
 						orbis_codec_unload();
 				}
@@ -559,6 +565,7 @@ sce_modevent(module_t mod, int type, void *data __unused)
 			printf("sce: exec_unregister failed (%d)\n", error);
 		else {
 			sce_fork_unload();
+			sce_hmd_unload();
 			sce_sshot_unload();
 			orbis_codec_unload();
 			orbis_graphics_unload();

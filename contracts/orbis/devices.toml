@@ -18,6 +18,23 @@ unknown_ioctl = "Native FreeBSD behavior (ENOTTY for unsupported commands)"
 # No Sony-only device, alias, queue, ioctl emulation or event producer added.
 
 [[device]]
+name = "hmd"
+paths = ["/dev/hmd_cmd", "/dev/hmd_snsr", "/dev/hmd_3da", "/dev/hmd_dist"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis disconnected HMD status page and native isolation"
+open_mode = "MEASURED O_RDWR on all four; hmd_cmd duplicate open succeeds; non-exclusive"
+isolation = "Orbis sysvec at open/driver operations; 0666 root:wheel MEASURED dev_list; descriptors pin module; native generic ioctls follow devfs"
+unknown_ioctl = "ENOTTY, bounded per-device command diagnostics; no measured ioctl replies"
+# MEASURED t2_hmd_readonly.expected, disconnected PS VR: hmd_dist offset 0,
+# length 0x4000, PROT_READ/MAP_SHARED. One kernel-owned object shared globally.
+# Zero except u32[0x17c]=1 and u32[0x19c]=0xffff. Redacted retail words
+# 0x198/0x1a4/0x1a8/0x1ac stay zero (ASSUMED owner policy); connection +4=0.
+# ASSUMED refusals: other nodes/ranges/private maps EINVAL; write/execute and
+# maximum protections beyond READ EACCES (including later mprotect); streams
+# ENODEV. Mapping refs survive descriptor close, native exec and module unload.
+
+[[device]]
 name = "sshot"
 paths = ["/dev/sshot"]
 class = "sony"

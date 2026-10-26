@@ -1,0 +1,35 @@
+sce.hmd begin disconnected-required 1 no-ioctls 1 no-fd-data-io 1 no-retries 1
+sce.hmd open-enter path /dev/hmd_cmd flags 2 duplicate 0
+sce.hmd open-return path /dev/hmd_cmd fd 23 errno 0 carry 0 duplicate 0
+sce.hmd open-enter path /dev/hmd_cmd flags 2 duplicate 1 first-fd 23
+sce.hmd open-return path /dev/hmd_cmd fd 24 errno 0 carry 0 duplicate 1
+sce.hmd close-enter path /dev/hmd_cmd fd 24 duplicate 1
+sce.hmd close-return path /dev/hmd_cmd fd 24 duplicate 1 rc 0 errno 0 carry 0
+sce.hmd open-enter path /dev/hmd_snsr flags 2 duplicate 0
+sce.hmd open-return path /dev/hmd_snsr fd 24 errno 0 carry 0 duplicate 0
+sce.hmd open-enter path /dev/hmd_3da flags 2 duplicate 0
+sce.hmd open-return path /dev/hmd_3da fd 25 errno 0 carry 0 duplicate 0
+sce.hmd open-enter path /dev/hmd_dist flags 2 duplicate 0
+sce.hmd open-return path /dev/hmd_dist fd 26 errno 0 carry 0 duplicate 0
+sce.hmd mmap-enter fd 26 length 0x4000 prot 1 flags 1 offset 0
+sce.hmd mmap-return result 0x200e8c000 errno 0 carry 0
+sce.hmd page-copy-enter bytes 0x4000 word-bytes 4
+sce.hmd page-copy-return words 4096 raw-max 0xffff text-redaction 1
+sce.hmd word offset 0x017c value 0x00000001
+sce.hmd word offset 0x0198 nonzero 1 value-redacted 1
+sce.hmd word offset 0x019c value 0x0000ffff
+sce.hmd word offset 0x01a4 nonzero 1 value-redacted 1
+sce.hmd word offset 0x01a8 nonzero 1 value-redacted 1
+sce.hmd word offset 0x01ac nonzero 1 value-redacted 1
+sce.hmd page-summary words 4096 zero 4090 nonzero 6 redacted 4
+sce.hmd munmap-enter length 0x4000
+sce.hmd munmap-return rc 0 errno 0 carry 0
+sce.hmd close-enter path /dev/hmd_dist fd 26 duplicate 0
+sce.hmd close-return path /dev/hmd_dist fd 26 duplicate 0 rc 0 errno 0 carry 0
+sce.hmd close-enter path /dev/hmd_3da fd 25 duplicate 0
+sce.hmd close-return path /dev/hmd_3da fd 25 duplicate 0 rc 0 errno 0 carry 0
+sce.hmd close-enter path /dev/hmd_snsr fd 24 duplicate 0
+sce.hmd close-return path /dev/hmd_snsr fd 24 duplicate 0 rc 0 errno 0 carry 0
+sce.hmd close-enter path /dev/hmd_cmd fd 23 duplicate 0
+sce.hmd close-return path /dev/hmd_cmd fd 23 duplicate 0 rc 0 errno 0 carry 0
+sce.hmd end opened 4 page-words 4096 cleanup-ok 1

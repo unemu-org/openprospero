@@ -256,3 +256,12 @@ gives ENOMEM with nothing written, `tests/experiments/t2_openpsid_readonly.expec
 the value is random, generated once at the installation's first boot on `system_data` (ADR-015
 amendment), never taken from a console. Title and ShellUI admission is unmeasured; every Orbis process
 may read it.
+
+**Amendment 2026-10-26 (op-mol.77, `docs/research/t2-shellui-heartbeat.md`):** `libSceHmd` opens
+`/dev/hmd_cmd`, `/dev/hmd_snsr`, `/dev/hmd_3da` and `/dev/hmd_dist` read-write and maps a 0x4000-byte
+status page from `hmd_dist`; without it ShellUI dereferences a NULL status pointer. The four HMD boot
+devices admit non-exclusive Orbis opens (retail-measured, PS VR disconnected,
+`tests/experiments/t2_hmd_readonly.expected`). `hmd_dist` maps one kernel-owned, read-only shared page
+with the measured disconnected content (zero except 0x17c = 1 and 0x19c = 0xffff; four words the probe
+redacts stay 0, ASSUMED). Every HMD ioctl returns ENOTTY. With this, ShellUI keeps its event loop
+running for the whole S24 window.

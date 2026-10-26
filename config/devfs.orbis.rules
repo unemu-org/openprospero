@@ -35,6 +35,11 @@ add path mbus_av unhide
 add path scanin unhide
 # ShellUI sshotlib open/close admission only; no capture operations.
 add path sshot unhide
+# Disconnected HMD boot status, Orbis-only at driver entry.
+add path hmd_cmd unhide
+add path hmd_snsr unhide
+add path hmd_3da unhide
+add path hmd_dist unhide
 # Separate console and deci terminals: console ctty revocation must not revoke
 # children's deci stdio. Each base cat retains A and B, avoiding last close
 # during setup. Console ctty revocation still resets termios on its next open;
