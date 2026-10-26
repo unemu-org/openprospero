@@ -25,7 +25,7 @@ status = "partial"
 test = "tests/orbis/run.py#Orbis disconnected HMD status page and native isolation"
 open_mode = "MEASURED O_RDWR on all four; hmd_cmd duplicate open succeeds; non-exclusive"
 isolation = "Orbis sysvec at open/driver operations; 0666 root:wheel MEASURED dev_list; descriptors pin module; native generic ioctls follow devfs"
-unknown_ioctl = "ENOTTY, bounded per-device command diagnostics; no measured ioctl replies"
+unknown_ioctl = "ENOTTY, bounded per-device command diagnostics; SET_MENU_SETTING, 0x8001a029 and 0x8008a02e refused pending owner decision"
 # MEASURED t2_hmd_readonly.expected, disconnected PS VR: hmd_dist offset 0,
 # length 0x4000, PROT_READ/MAP_SHARED. One kernel-owned object shared globally.
 # Zero except u32[0x17c]=1 and u32[0x19c]=0xffff. Redacted retail words
@@ -33,6 +33,20 @@ unknown_ioctl = "ENOTTY, bounded per-device command diagnostics; no measured ioc
 # ASSUMED refusals: other nodes/ranges/private maps EINVAL; write/execute and
 # maximum protections beyond READ EACCES (including later mprotect); streams
 # ENODEV. Mapping refs survive descriptor close, native exec and module unload.
+
+[[device.ioctl]]
+name = "get_menu_setting"
+command = 0x8008a018
+direction = "in"
+size = 8
+payload = "uint64_t caller pointer to 16-byte menu-settings output; hmd_cmd only"
+fact = "read:libSceHmd.sprx@11.00#0x29af"
+# MEASURED t2_hmd_ioctl_readonly.expected (86f3ba8), disconnected PS VR:
+# rc 0, nested output 40 24 19 14 00 00 00 00 00 00 20 00 00 00 00 00.
+# ASSUMED: those current owner-console settings are the immutable per-boot
+# default, shared by every opener; factory default unknown. Nested copyout
+# uses native EFAULT handling (not retail-measured); no outer IOC_OUT copyout.
+# Exact command/node match; setters and other HMD controls remain unsupported.
 
 [[device]]
 name = "sshot"

@@ -84,11 +84,79 @@ static int log_allowed=1;
 bool sce_unsupported(struct thread *t,const char *name,const char *fmt,...) {
  (void)t;(void)name;(void)fmt;if(!log_allowed)return false;logs++;return true;
 }
+/* Only a registered caller buffer is writable. Model inaccessible, read-only,
+ * kernel and short ranges without dereferencing hostile host addresses. */
+static void *user_output;
+static size_t user_output_size;
+static int user_output_writable, copyouts;
+static const void *last_copyout_source;
+static int copyout(const void *src,void *dst,size_t len) {
+ assert(len==16);copyouts++;last_copyout_source=src;
+ if(dst!=user_output || !user_output_writable)return EFAULT;
+ size_t count=user_output_size<len?user_output_size:len;
+ memcpy(dst,src,count);return count==len?0:EFAULT;
+}
 int sce_hmd_load(void);void sce_hmd_unload(void);bool sce_hmd_busy(void);
 '''
     source = (REPO/'kernel/sys/compat/sce/sce_hmd.c').read_text()
     source = source[source.index('/* Start of the handlers'):source.index('/* End of the handlers')]
+    # The supervisor's retail record is the oracle, not a copy of the driver.
+    record = (REPO/'tests/experiments/t2_hmd_ioctl_readonly.expected').read_text()
+    measured = [(int(off, 16), int(value, 16)) for off, value in
+                re.findall(r'buffer-byte offset 0x([0-9a-f]+) value 0x([0-9a-f]+)', record)]
+    assert [off for off, _ in measured] == list(range(16)), measured
+    oracle = 'static const unsigned char measured_menu[16]={' + ','.join(
+        hex(value) for _, value in measured) + '};\n'
     cases = r'''
+static void menu_checks(struct handle *a,struct handle *b) {
+ struct { unsigned char pre[16],bytes[16],post[16]; } result;
+ unsigned char argument[10],saved[10];
+ memset(&result,0xa5,sizeof(result));memset(argument,0x5a,sizeof(argument));
+ uint64_t address=(uintptr_t)result.bytes;
+ /* The driver's kernel argument buffer need not be naturally aligned. */
+ memcpy(argument+1,&address,8);memcpy(saved,argument,sizeof(argument));
+ user_output=result.bytes;user_output_size=16;user_output_writable=1;
+ int before_logs=logs;
+ current_file=a;
+ assert(!sce_hmd_ioctl(&nodes[0],0x8008a018,(char *)argument+1,0,&td));
+ assert(!memcmp(result.bytes,measured_menu,16) && !memcmp(argument,saved,10));
+ const void *shared_source=last_copyout_source;
+ memset(result.bytes,0xff,16);current_file=b;
+ struct proc other_sony={&vector,2,"hmd-other"};struct thread other_td={&other_sony};
+ assert(!sce_hmd_ioctl(&nodes[0],0x8008a018,(char *)argument+1,0,&other_td));
+ assert(last_copyout_source==shared_source && !memcmp(result.bytes,measured_menu,16));
+ assert(logs==before_logs);
+ for(unsigned i=0;i<16;i++)assert(result.pre[i]==0xa5 && result.post[i]==0xa5);
+ /* Failed nested copies must propagate EFAULT and preserve kernel settings. */
+ uint64_t bad[]={0,1,UINT64_MAX};
+ for(unsigned i=0;i<nitems(bad);i++) {
+  memcpy(argument+1,&bad[i],8);
+  assert(sce_hmd_ioctl(&nodes[0],0x8008a018,(char *)argument+1,0,&td)==EFAULT);
+  assert(!memcmp(argument+1,&bad[i],8) && !memcmp(result.bytes,measured_menu,16));
+ }
+ memcpy(argument+1,&address,8);user_output_writable=0;
+ assert(sce_hmd_ioctl(&nodes[0],0x8008a018,(char *)argument+1,0,&td)==EFAULT);
+ assert(!memcmp(result.bytes,measured_menu,16));
+ user_output_writable=1;user_output_size=15;memset(result.bytes,0xa5,16);
+ assert(sce_hmd_ioctl(&nodes[0],0x8008a018,(char *)argument+1,0,&td)==EFAULT);
+ assert(!memcmp(result.bytes,measured_menu,15) && result.bytes[15]==0xa5);
+ user_output_size=16;
+ int before_copyouts=copyouts;
+ assert(sce_hmd_ioctl(&nodes[0],0x8008a018,(char *)1,0,&native_td)==EPERM);
+ assert(sce_hmd_ioctl(&nodes[0],0x8008a018,(char *)1,0,&prospero_td)==EPERM);
+ for(unsigned i=1;i<4;i++)
+  assert(sce_hmd_ioctl(&nodes[i],0x8008a018,(char *)1,0,&td)==ENOTTY);
+ unsigned long refused[]={0x8010a019,0x8001a029,0x8008a02e,
+  0x4008a018,0xc008a018,0x8004a018,0x8010a018};
+ for(unsigned i=0;i<nitems(refused);i++)
+  assert(sce_hmd_ioctl(&nodes[0],refused[i],(char *)argument+1,0,&td)==ENOTTY);
+ assert(copyouts==before_copyouts && !memcmp(argument,saved,10));
+ assert(!sce_hmd_ioctl(&nodes[0],0x8008a018,(char *)argument+1,0,&td));
+ assert(!memcmp(result.bytes,measured_menu,16) && last_copyout_source==shared_source);
+ for(unsigned i=0;i<16;i++)assert(result.pre[i]==0xa5 && result.post[i]==0xa5);
+ assert(argument[0]==0x5a && argument[9]==0x5a);
+ user_output=NULL;user_output_size=0;
+}
 int main(void) {
  curthread=&td;
  fail_pager=1;assert(sce_hmd_load()==ENOMEM && !objects && !made && !mutexes);fail_pager=0;
@@ -110,6 +178,7 @@ int main(void) {
  assert(sce_hmd_ioctl(&nodes[0],0x8008a02e,(char *)data,0,&td)==ENOTTY && logs==1);
  assert(sce_hmd_ioctl(&nodes[1],0x8008a02e,(char *)data,0,&td)==ENOTTY && logs==2);
  assert(!memcmp(data,saved,8));
+ menu_checks(&a,&b);
  struct uio u={&td,8};assert(sce_hmd_stream(&nodes[0],&u,0)==ENODEV && u.uio_resid==8);
  uint64_t off=0;void *alias=NULL;
  space=(struct sce_aspace){&td,MAP_SHARED,0,0x4000};
@@ -134,11 +203,11 @@ int main(void) {
  assert(destroyed>0);puts("hmd production handlers PASS");return 0;
 }
 '''
-    return shim + source + cases
+    return shim + source + oracle + cases
 
 
 class HMD(unittest.TestCase):
-    def test_shared_status_admission_rollback_and_map_lifetime(self):
+    def test_shared_status_menu_admission_rollback_and_map_lifetime(self):
         with tempfile.TemporaryDirectory(prefix='orbis-hmd-') as tmp:
             src, exe = Path(tmp,'test.c'), Path(tmp,'test')
             src.write_text(program())

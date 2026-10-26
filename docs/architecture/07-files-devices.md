@@ -265,3 +265,11 @@ devices admit non-exclusive Orbis opens (retail-measured, PS VR disconnected,
 with the measured disconnected content (zero except 0x17c = 1 and 0x19c = 0xffff; four words the probe
 redacts stay 0, ASSUMED). Every HMD ioctl returns ENOTTY. With this, ShellUI keeps its event loop
 running for the whole S24 window.
+
+**Amendment 2026-10-26 (op-mol.84, `docs/research/t2-hmd-ioctl.md`):** `/dev/hmd_cmd` answers
+GET_MENU_SETTING `0x8008a018`: the IOC_IN argument is an eight-byte pointer, and the driver copies a
+16-byte menu-settings record to the caller's buffer (copyout EFAULT rules). The record is one
+immutable kernel value shared by all openers, initialised to the retail-measured bytes of the owner's
+console with PS VR disconnected (`tests/experiments/t2_hmd_ioctl_readonly.expected`), an ASSUMED boot
+default rather than a factory default. Setters (`0x8010a019` SET_MENU_SETTING, `0x8001a029`,
+`0x8008a02e`) and other HMD ioctls stay ENOTTY pending an owner decision.

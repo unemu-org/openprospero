@@ -1,0 +1,25 @@
+sce.hmdio begin disconnected-required 1 own-buffers 1 allowed-commands 1 no-retries 1
+sce.hmdio open-enter path /dev/hmd_cmd flags 2 mode 0
+sce.hmdio open-return fd 23 errno 0 carry 0
+sce.hmdio ioctl-enter cmd 0x8008a018 outer-bytes 8 nested-bytes 16 attempt 1
+sce.hmdio ioctl-return cmd 0x8008a018 rc 0 errno 0 carry 0
+sce.hmdio buffers result-guards-ok 1 argument-guards-ok 1 pointer-unchanged 1
+sce.hmdio buffer-byte offset 0x00 value 0x40 ioctl-success 1
+sce.hmdio buffer-byte offset 0x01 value 0x24 ioctl-success 1
+sce.hmdio buffer-byte offset 0x02 value 0x19 ioctl-success 1
+sce.hmdio buffer-byte offset 0x03 value 0x14 ioctl-success 1
+sce.hmdio buffer-byte offset 0x04 value 0x00 ioctl-success 1
+sce.hmdio buffer-byte offset 0x05 value 0x00 ioctl-success 1
+sce.hmdio buffer-byte offset 0x06 value 0x00 ioctl-success 1
+sce.hmdio buffer-byte offset 0x07 value 0x00 ioctl-success 1
+sce.hmdio buffer-byte offset 0x08 value 0x00 ioctl-success 1
+sce.hmdio buffer-byte offset 0x09 value 0x00 ioctl-success 1
+sce.hmdio buffer-byte offset 0x0a value 0x20 ioctl-success 1
+sce.hmdio buffer-byte offset 0x0b value 0x00 ioctl-success 1
+sce.hmdio buffer-byte offset 0x0c value 0x00 ioctl-success 1
+sce.hmdio buffer-byte offset 0x0d value 0x00 ioctl-success 1
+sce.hmdio buffer-byte offset 0x0e value 0x00 ioctl-success 1
+sce.hmdio buffer-byte offset 0x0f value 0x00 ioctl-success 1
+sce.hmdio close-enter path /dev/hmd_cmd fd 23
+sce.hmdio close-return rc 0 errno 0 carry 0
+sce.hmdio end opened 1 attempted 1 buffers-ok 1 cleanup-ok 1

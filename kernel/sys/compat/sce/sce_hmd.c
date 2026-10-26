@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  * Disconnected HMD boot devices. Retail record: t2_hmd_readonly.expected.
- * Immutable shared status, no headset, sensors, distortion or ioctl emulation.
+ * Immutable shared status/menu settings; no headset, sensors or distortion.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -38,6 +38,13 @@ static struct mtx sce_hmd_lock;
 static u_long sce_hmd_logged[4][SCE_HMD_LOG_MAX];
 static u_int sce_hmd_nlogged[4];
 static bool sce_hmd_saturated[4];
+#define SCE_HMD_GET_MENU_SETTING 0x8008a018UL
+/* MEASURED t2_hmd_ioctl_readonly.expected: the owner's current menu settings.
+ * ASSUMED boot default, not a measured factory default. One immutable
+ * kernel-held record for all openers; setters await an owner decision. */
+static const uint8_t sce_hmd_menu_setting[16] = {
+	0x40, 0x24, 0x19, 0x14, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0
+};
 
 static bool
 sce_hmd_orbis(struct thread *td)
@@ -78,14 +85,23 @@ sce_hmd_open(struct cdev *dev, int flags __unused, int fmt __unused,
 }
 
 static int
-sce_hmd_ioctl(struct cdev *dev, u_long cmd, caddr_t data __unused,
+sce_hmd_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
     int flags __unused, struct thread *td)
 {
+	uint64_t address;
 	u_int kind, i;
 
 	if (!sce_hmd_orbis(td))
 		return (EPERM);
 	kind = dev2unit(dev);
+	if (kind == 0 && cmd == SCE_HMD_GET_MENU_SETTING) {
+		/* IOC_IN: sys_ioctl already copied in the eight-byte pointer slot.
+		 * Only the nested caller buffer receives output; copyout supplies
+		 * EFAULT for an inaccessible destination, as on other Sony nodes. */
+		memcpy(&address, data, sizeof(address));
+		return (copyout(sce_hmd_menu_setting, (void *)(uintptr_t)address,
+		    sizeof(sce_hmd_menu_setting)));
+	}
 	mtx_lock(&sce_hmd_lock);
 	for (i = 0; i < sce_hmd_nlogged[kind]; i++)
 		if (sce_hmd_logged[kind][i] == cmd)
