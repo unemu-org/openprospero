@@ -354,6 +354,128 @@ class ThreadSuspend(unittest.TestCase):
         for selector in ("632", "633", "634", "thread_suspend", "thread_suspend.c"):
             self.assertEqual(run.select_groups([selector], plan, records), {"setup", "thread_suspend"})
 
+# Compile the guest's actual admission/diagnostic helpers with a controlled
+# scheduler. stage=1 can precede syscall entry; real suspension errors and
+# post-admission failures must never be converted into another attempt.
+WAIT_ADMISSION_SHIM = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "compat/sce/sce_thread_context.h"
+typedef long i64;
+typedef unsigned long u64;
+static volatile i64 wait_stage=1,done,gc_errors;
+static i64 wait_result=-999,tid=42,wait_id=17;
+static unsigned wait_word,wait_sem,gc_cond;
+static const i64 wait_timeout[2]={0,400000000};
+static int scenario,kind,suspends,resumes,snapshots,ticks,held;
+static unsigned char instruction[]={0x0f,0x05,0x90,0x90};
+static i64 load(volatile i64 *p) { return *p; }
+static void out(const char *s) { fputs(s,stdout); }
+static void tick(void) { ticks++; }
+static i64 call(i64 nr,i64 id,i64 ptr,i64 zero)
+{
+    assert(id==tid && !zero);
+    if (nr==632) {
+        assert(!held); suspends++;
+        if (scenario==1) return -22;
+        held=1;return 0;
+    }
+    assert(held);
+    if (nr==633) { resumes++;held=0;return scenario==7 ? -22 : 0; }
+    assert(nr==634); snapshots++;
+    if (scenario==5) return -14;
+    struct sce_thread_context *c=(void *)ptr;
+    *c=(struct sce_thread_context){.rip=(u64)(instruction+2)};
+    static const int numbers[]={622,542,553,454,363,240,454,454};
+    c->rax=numbers[kind];
+    switch (kind) {
+    case 0: c->rdi=0x201;c->rsi=wait_id;break;
+    case 1: c->rdi=wait_id;c->rsi=8;break;
+    case 2: c->rdi=wait_id;c->rsi=1;break;
+    case 3: c->rdi=(u64)&gc_cond;c->rsi=8;break;
+    case 4: c->rdi=wait_id;break;
+    case 5: c->rdi=(u64)wait_timeout;break;
+    case 6: c->rdi=(u64)&wait_sem;c->rsi=19;break;
+    case 7: c->rdi=(u64)&wait_word;c->rsi=15;break;
+    }
+    if (scenario==8 || (snapshots==1 && scenario!=9)) {
+        if (scenario==2) c->rsi=5; /* Same umtx syscall, wrong operation. */
+        else if (scenario==3) c->rip=(u64)(instruction+4);
+        else if (scenario==4) c->rdi=123; /* Same syscall/selector, wrong object. */
+        else c->rax=999;
+    }
+    if (scenario==6) wait_stage=2;
+    return 0;
+}
+'''
+
+WAIT_ADMISSION_CASES = r'''
+int main(int argc,char **argv)
+{
+    assert(argc==3);scenario=atoi(argv[1]);kind=atoi(argv[2]);
+    struct sce_thread_context c;
+    int ok=wait_suspend_entry(kind,23,&c);
+    if (scenario==1) assert(!ok && suspends==1 && !resumes && !snapshots);
+    else if (scenario==5 || scenario==6 || scenario==7)
+        assert(!ok && suspends==1 && snapshots==1 && resumes==1 && !held);
+    else if (scenario==8)
+        assert(!ok && suspends>1 && suspends<10000 && resumes==suspends && !held);
+    else {
+        assert(ok && held && wait_entry_context(kind,&c));
+        assert(suspends==(scenario==9 ? 1 : 2) && resumes==suspends-1);
+        struct sce_thread_context changed=c;
+        changed.fpstate[7]=1;
+        assert(!wait_same(kind,23,"held",&c,&changed));
+        assert(!wait_eq(kind,23,"duplicate","suspend rc",0,-22));
+    }
+    assert(ticks<=resumes);
+    return 0;
+}
+'''
+
+
+class ThreadSuspendWaitAdmission(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="orbis-suspend-admission-")
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.exe = Path(cls.tmp.name, "admission")
+        guest = (REPO / "tests/orbis/images/thread_suspend.c").read_text()
+        helpers = guest[guest.index("static void wait_number("):
+                        guest.index("static void syscall_wait_tests(")]
+        cfile = Path(cls.tmp.name, "admission.c")
+        cfile.write_text(WAIT_ADMISSION_SHIM + helpers + WAIT_ADMISSION_CASES)
+        subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-std=gnu17",
+                        "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                        "-I", str(REPO / "kernel/sys"), str(cfile), "-o", cls.exe], check=True)
+
+    def test_ready_before_entry_retries_only_preconditions_and_reports_failures(self):
+        cases = [(0, kind) for kind in range(8)]
+        cases += [(scenario, 7) for scenario in range(1, 10)]
+        cases += [(2, 3), (4, 5)]  # CV lock vs wait; preparatory vs actual nanosleep.
+        for scenario, kind in cases:
+            with self.subTest(scenario=scenario, kind=kind):
+                result = subprocess.run([self.exe, str(scenario), str(kind)],
+                                        capture_output=True, text=True, check=True)
+                if scenario == 1:
+                    self.assertIn("phase=entry suspend rc observed=-22 expected=0", result.stdout)
+                elif scenario == 5:
+                    self.assertIn("get rc observed=-14 expected=0", result.stdout)
+                elif scenario == 6:
+                    self.assertIn("stage observed=2 expected=1", result.stdout)
+                elif scenario == 7:
+                    self.assertIn("precondition resume rc observed=-22 expected=0", result.stdout)
+                elif scenario == 8:
+                    self.assertIn("entry timeout rax=999", result.stdout)
+                else:
+                    self.assertIn("context byte offset=295", result.stdout)
+                    self.assertIn("phase=held context byte observed=1 expected=0", result.stdout)
+                    self.assertIn("phase=duplicate suspend rc observed=0 expected=-22", result.stdout)
+                self.assertIn("stage=", result.stdout)
+                self.assertIn("result=-999 done=0 errors=0", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

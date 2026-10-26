@@ -604,6 +604,187 @@ ShellUI freeze (10 freeze, 9 heartbeat lines); with stop-the-world no longer
 blocking, that is now op-mol.77's question: what the busy main thread is
 waiting for.
 
+## 2026-10-26: op-mol.82 intermittent wait-fixture investigation
+
+**READ**, gate `obj/check/20261026-135716/orbis/results.log:6858` reports only
+`FAIL retail private umtx: 30 GC cycles reject duplicate suspend without
+interrupting the wait`; the other thread-suspend cases passed. That output
+cannot identify the historical failing assertion. The investigation uses
+owned synthetic threads and an offline QEMU overlay; no console or Sony
+kernel inputs were used. No kernel behavior or retail expected output was
+changed.
+
+**MEASURED, root cause**, a focused loop of the original private-only
+matrix with assertion diagnostics reproduces the named failure **without
+injected delays**, iteration 8, cycle 8:
+
+```text
+wait assertion kind=7 cycle=8 call(633,tid,0,0) observed=-3 expected=-22 stage=2 result=0 done=1 errors=0
+FAIL retail private umtx: 30 GC cycles reject duplicate suspend without interrupting the wait
+```
+
+The first resume correctly releases the stop and the real wait returns 0.
+The worker then calls `thr_exit` before the controller executes the second
+resume. ESRCH is correct for that departed TID; the EINVAL assertion requires
+a **live, unsuspended** target. The old fixture never established that
+lifetime precondition. A deliberate one-tick gap between the resumes also
+reproduces this at cycle 0. Both observations identify a test race, not a
+lost wake or duplicate-admission/acknowledgement kernel race. The single
+`FAIL` in the original gate still cannot identify its historical assertion,
+but this is a natural reproduction of the same case in the unchanged code.
+Sources/logs: `/private/tmp/op82-private{,-exit-race}.c`,
+`/private/tmp/op82-private-vm.py`, and
+`/private/tmp/op82-private/{results.txt,console.log}`.
+
+The matrix now holds the worker at an explicit exit gate after publishing
+stage 2. The controller still requires the second resume to return EINVAL;
+only after checking the second resume and waiting for stage 2 does it
+release the worker for normal exit/reaping and verify the wait result. It does **not** accept ESRCH as an alternative.
+The forced scheduler mode inserts five ticks between resumes, so an
+unprotected worker would reliably exit in that window.
+
+**READ**, there is a separate entry precondition: `wait_worker` publishes
+`wait_stage=1` **before** calling the wait. The old matrix sleeps five
+one-millisecond ticks and then assumes the snapshot must be syscall 454.
+The scheduler provides no such guarantee.
+`sys_orbis_thr_suspend_ucontext` may validly acknowledge either a user
+boundary or a syscall-entry snapshot. Admission, readiness and duplicate
+rejection serialize under `PROC_LOCK`; a duplicate rejects the exclusive
+request without changing its acknowledgement or ownership. The AST gates
+user return, while allowing an in-flight kernel continuation to finish.
+There is no umtx wake or syscall replay in this path.
+
+**READ**, private operation 15 passes through `sce_umtx.c` to native
+`__umtx_op_wait_uint_private` / `do_wait`, using a process-private key.
+The queue is inserted before rereading the expected word; operation 16
+removes/wakes on that same key. The fixture's release store of 1 before the
+wake also prevents a late waiter from sleeping on the original value 0.
+Suspension does not need, and must not manufacture, an interrupt to this
+wait.
+
+**MEASURED**, a controlled scheduler delay also reproduces an entry failure:
+add twenty ticks between the ready announcement and private-wait entry,
+then run the diagnostic matrix against the unchanged kernel. Cycle 0
+reports:
+
+```text
+wait assertion kind=7 cycle=0 c.rax observed=240 expected=454 stage=1 result=-999 done=0 errors=0
+FAIL retail private umtx: 30 GC cycles reject duplicate suspend without interrupting the wait
+```
+
+The captured frame is the deliberate preparatory nanosleep, not the umtx
+wait. This proves a test race without changing any suspend semantics.
+It does not reconstruct the missing assertion from the original gate.
+Logs/source: `/private/tmp/op82-delayed/{results.txt,console.log}`,
+`/private/tmp/op82/thread_suspend-delayed.c` and
+`/private/tmp/op82-delayed-vm.py`.
+
+The matrix now establishes its precondition with bounded suspend/get/resume
+attempts, recognizing the expected syscall instruction, number, object and
+selector. A pre-entry snapshot is resumed so the target can reach the wait;
+suspend/get/resume errors fail immediately. Once admitted, all thirty
+cycles still require duplicate 632 EINVAL, byte-identical contexts,
+no user progress while held, exactly one wait completion, a successful
+633 and second-633 EINVAL. Alternate cycles still resume before signaling
+and require the indefinite wait to remain blocked. Assertion diagnostics
+include kind, cycle, phase, expression, observed/expected values, stage,
+wait result, exit flag and worker errors; context mismatches identify the
+first changed byte. An admission/reap failure exits the fixture before
+reusing the live worker's stack.
+
+**MEASURED**, delaying all eight wait families additionally exposed a CV
+queue-enrollment race in the first version of this fix: a valid syscall-entry
+snapshot can precede insertion into the CV queue. Signaling at that point
+loses the signal (`kind=3 cycle=4`, stage 1, result -999, no worker error),
+since a CV signal has no stored token. `wait_complete` now waits for
+`c_has_waiters` before signaling. Native `do_cv_wait` inserts the queue before
+publishing that flag. This is fixture synchronization, not a change to the
+kernel's acknowledgement contract. Logs of the rejected intermediate fix:
+`/private/tmp/op82-fixed-delay/{results.txt,console.log}`.
+
+**MEASURED**, the baseline full-image stress also exposed a separate EVF
+fixture race. An isolated diagnostic run failed at iteration 21 only on
+`race_cycles > 0` after all 1000 suspend/resume cycles, with `done=1` and
+`race_errors=0`. Immediate repeated suspension can keep stopping the worker
+before it executes its first loop body. The race fixture now establishes
+one real worker completion before the suspend loop; its context, errors,
+held-progress and teardown assertions remain. Logs:
+`/private/tmp/op82-evf/{results.txt,console.log}` and
+`/private/tmp/op82-evf.c`.
+
+`./thread_suspend wait-entry-race` runs the full thirty-cycle matrix with
+the deliberate pre-entry and between-resume delays for every wait family.
+Host tests compile the actual guest admission/diagnostic helpers under ASan/UBSan and control
+snapshots for all eight families, wrong instructions/objects/selectors,
+bounded non-entry, real suspend/get/resume errors and a target that already
+left its wait. They also verify exact failure diagnostics and context-byte
+differences. The existing 22 adapter-state scenarios remain enabled.
+
+**MEASURED**, original-code stress:
+
+- Twenty-minute full-image loop: **42 runs**, 40 exit 0. All 42 private-umtx
+  cases pass. One run fails the EVF zero-progress assertion described above;
+  one fails `exit1 aborts pending 632 against a debugger suspended user
+  thread`. `/private/tmp/op82/{results.txt,console.log}` and
+  `/private/tmp/op82-vm.py`.
+- Additional three-minute private-only loop: **298 runs**, 297 exit 0; one
+  naturally reproduces the second-resume ESRCH race at iteration 8/cycle 8.
+  The controlled one-tick resume-gap reproduction is logged before that loop.
+  `/private/tmp/op82-private/{results.txt,console.log}`.
+
+**MEASURED**, final host validation:
+
+| Check | Result / log |
+| --- | --- |
+| Orbis host suite | **728 tests OK**, 8 prerequisite skips; `/private/tmp/op82-final2-orbis-host.log` |
+| Actual adapter and guest admission helpers under ASan/UBSan, guest/helper cross-build | **3 tests OK**, 22 adapter and 19 admission/diagnostic scenarios; `/private/tmp/op82-final2-adapter-host.log` |
+| Contract host suite | **117 tests OK**; `/private/tmp/op82-final-contract-host.log` |
+| Contracts | **365 syscalls / 39 structures OK**; `/private/tmp/op82-final-contracts.log` |
+| Complete current module compile/link, warnings as errors | **PASS**; `/private/tmp/op82-compile.log` |
+
+Every focused VM uses the same freshly built module and verifies its SHA-256:
+`9becc602ba3a4a59cd69b30851b2deeda7de30077a6ea36133cbe099914dc32b`.
+No kernel source change is required for these test races.
+
+**Separate remaining finding:** full-image loops intermittently fail the
+existing native-debugger pending-632 exit/exec/kill cases. An isolated exit-case
+loop with a diagnostic native helper reproduces at iteration 40, reporting
+`debugger failure at line 48`, status 4479 (the initial SIGSTOP status).
+That line waits for the child's `S` handshake after PT_CONTINUE and sending
+`G`; it fails **before** the child announces that it is about to call 632,
+and before the requested exit/exec action is sent. This does not establish
+whether poll interruption, tracer setup or another cause prevents that
+handshake. It is separate from the naturally reproduced private-wait
+second-resume failure and remains unchanged here. Evidence:
+`/private/tmp/op82-debugger/{results.txt,console.log}`,
+`/private/tmp/op82-debugger-native.c:48` and
+`/private/tmp/op82-debugger-vm.py`.
+Creating the follow-up Bead was blocked by the sandbox's inability to open
+the shared Beads database/gate locks (`operation not permitted`).
+
+**MEASURED**, final timed VM stress (final source, including the lifetime gate):
+
+| Run | Outcome / evidence |
+| --- | --- |
+| Twenty-minute full `thread_suspend` image loop | **41 runs**, all **9840 wait-matrix cycles PASS**, all EVF races PASS. 39 images exit 0; one debugger pending-exec case and one debugger pending-kill case fail, as the separate remaining finding above describes. `/private/tmp/op82-final2/{results.txt,console.log}`, `/private/tmp/op82-final2-vm.py` |
+| Full delayed matrix, including five ticks between resumes | All eight families / **240 cycles PASS**, `ALL-DELAY-RC=0`; prefix of `/private/tmp/op82-final2-private/results.txt` |
+| Twenty-minute delayed private-only loop | **831 runs / 24,930 cycles PASS**, every image exits 0. `/private/tmp/op82-final2-private/{results.txt,console.log}`, `/private/tmp/op82-final2-private-vm.py` |
+| Final whitespace check | `git diff --check`: **PASS** |
+
+The private-only source `/private/tmp/op82-final2-private.c` differs from the
+final guest solely by starting the matrix's family loop at kind 7 rather
+than kind 0. It runs the same thirty alternating completion-before-resume /
+resume-before-completion cycles and the same forced entry/resume gaps.
+The full guest SHA-256 is
+`4ec752f8472d8f8d34f6cbc753833802a55a674daa5aa57c7e1c11ea97c414ae`;
+the private-only variant is
+`e752fb8a13694e6ea616f6876f42186baad9008fa4f63e5c6e6272f77e407e26`.
+Both final VMs verify the module hash, report no panic, and shut down cleanly.
+This is focused VM stress, not the full merge gate; the debugger setup
+failures mean the full-image loop is **not** an unqualified pass.
+The retail oracle `tests/experiments/t2_thread_suspend.expected`, syscall
+contracts and kernel implementation are unchanged.
+
 ## FreeBSD source references (READ)
 
 Pinned stable/15 `03d26200a599`: `sys/kern/subr_trap.c` (AST registration,
