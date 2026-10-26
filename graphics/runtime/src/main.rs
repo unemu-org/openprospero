@@ -31,6 +31,12 @@ impl Sink for Output {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "vhost") {
+        let verbose = if let Some(index) = args.iter().position(|arg| arg == "--verbose") {
+            args.remove(index);
+            true
+        } else {
+            false
+        };
         let capture = if let Some(index) = args.iter().position(|arg| arg == "--capture") {
             if index < 4 || index + 2 != args.len() {
                 return Err("--capture DIR must be the last vhost option".into());
@@ -46,7 +52,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             || !(args.len() == 4 || (args.len() == 5 && args[4] == "--poll"))
         {
             return Err(
-                "usage: opgpu vhost --no-draw (--socket PATH | --fd FD) [--poll] [--capture DIR]"
+                "usage: opgpu vhost --no-draw (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR]"
                     .into(),
             );
         }
@@ -57,6 +63,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", opgpu_runtime::display::POLICY);
         let mut backend = opgpu_runtime::vhost::Session::new(HostClock::default());
         backend.capture = capture;
+        backend.verbose = verbose;
         if args[2] == "--fd" {
             opgpu_vhost::run_backend_fd(args[3].parse()?, args.len() == 5, backend)?
         } else {

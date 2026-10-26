@@ -112,7 +112,8 @@ struct opgpu_live_slot {
 struct opgpu_softc {
 	eventhandler_tag transport_tag;
 	uint64_t epoch;
-	struct opgpu_live_slot command, rx[OPGPU_NRX];
+	struct opgpu_live_slot command[OPGPU_MAP_BATCH], rx[OPGPU_NRX];
+	uint64_t live_commands, live_batches, live_max_batch;
 	unsigned nrx;
 	struct opgpu_transfer *active;
 	bool completed, event_seen;
@@ -246,7 +247,7 @@ opgpu_receive(struct opgpu_softc *sc, const void *buffer, uint32_t size)
 		sc->stale++;
 		return;
 	}
-	if (h.type == 0x5f && h.seq != sc->active_seq) {
+	if (h.type == 0x5f && (uint32_t)(h.seq - sc->active_seq) >= MAX(1U, x->count)) {
 		sc->stale++;
 		return;
 	}
@@ -313,8 +314,8 @@ opgpu_live_prepare(struct opgpu_softc *sc)
 	unsigned i;
 	int error;
 
-	for (i = 0; i <= sc->nrx; i++) {
-		slot = i == sc->nrx ? &sc->command : &sc->rx[i];
+	for (i = 0; i < sc->nrx + OPGPU_MAP_BATCH; i++) {
+		slot = i >= sc->nrx ? &sc->command[i - sc->nrx] : &sc->rx[i];
 		if (slot->buffer == NULL) {
 			/* One physical page/descriptor each, including the 2096-byte SUBMIT. */
 			slot->buffer = contigmalloc(PAGE_SIZE, M_OPGPU, M_WAITOK | M_ZERO,
@@ -323,7 +324,7 @@ opgpu_live_prepare(struct opgpu_softc *sc)
 			error = sglist_append(slot->sg, slot->buffer, OPGPU_FRAME_MAX);
 			if (error != 0)
 				return (error);
-			slot->cookie_kind = i == sc->nrx ? 2 : 1;
+			slot->cookie_kind = i >= sc->nrx ? 2 : 1;
 		}
 		if (i < sc->nrx && !slot->busy) {
 			error = virtqueue_enqueue(sc->vq, slot, slot->sg, 0, 1);
@@ -340,8 +341,9 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 {
 	struct opgpu_softc *sc = arg;
 	struct opgpu_header *h;
-	struct sglist *sg;
+	struct opgpu_live_slot *slot;
 	uint64_t deadline;
+	unsigned i, count = MAX(1U, x->count), busy, queued = 0;
 	int error;
 
 	x->present = true;
@@ -352,9 +354,24 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 		mtx_unlock(&sc->mtx);
 		return;
 	}
+	/* Validate the entire batch before publishing any descriptor. Batching is
+	 * a transport optimization for MAP only, with unchanged v1 wire frames. */
+	if (count > OPGPU_MAP_BATCH || x->size < sizeof(*h) || x->size > OPGPU_FRAME_MAX) {
+		x->error = EINVAL;
+		return;
+	}
+	if (count > 1) for (i = 0; i < count; i++) {
+		uint32_t ctx;
+		h = (struct opgpu_header *)((char *)x->frame + i * x->size);
+		if (x->size != 52 || h->type != 0x20 || x->submit_id != 0 || x->wait_flip) {
+			x->error = EINVAL;
+			return;
+		}
+		memcpy(&ctx, (char *)h + sizeof(*h), sizeof(ctx));
+		if (ctx != x->ctx) { x->error = EINVAL; return; }
+	}
 	error = sx_xlock_sig(&sc->run);
 	if (error != 0) { x->error = error; return; }
-	/* Allocations may sleep, so prepare the page-backed buffers outside mtx. */
 	mtx_lock(&sc->mtx);
 	if (sc->dead || sc->detaching || sc->epoch != x->epoch) {
 		error = ENXIO;
@@ -365,30 +382,44 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 	mtx_lock(&sc->mtx);
 	if (error != 0) goto out;
 	(void)opgpu_reap(sc, NULL);
-	if (x->size < sizeof(*h) || x->size > OPGPU_FRAME_MAX || sc->command.busy) {
-		error = EINVAL;
-		goto out;
+	/* Half the ring is reserved for receives. Never wait for capacity while
+	 * holding unpublished commands; callers use bounded chunks. */
+	if (count > virtqueue_size(sc->vq) - sc->nrx) { error = E2BIG; goto out; }
+	for (i = 0; i < count; i++) {
+		slot = &sc->command[i];
+		if (slot->busy) { error = EBUSY; goto out; }
+		memcpy(slot->buffer, (char *)x->frame + i * x->size, x->size);
+		h = slot->buffer;
+		h->magic = OPGPU_MAGIC; h->version = 1; h->length = x->size - sizeof(*h);
+		h->seq = ++sc->seq;
+		if (i == 0) sc->active_seq = h->seq;
+		sglist_reset(slot->sg);
+		error = sglist_append(slot->sg, slot->buffer, x->size);
+		if (error != 0) goto out;
 	}
-	memcpy(sc->command.buffer, x->frame, x->size);
-	h = sc->command.buffer;
-	h->magic = OPGPU_MAGIC; h->version = 1; h->length = x->size - sizeof(*h);
-	h->seq = ++sc->seq;
-	sc->active_seq = h->seq;
-	sg = sc->command.sg;
-	sglist_reset(sg);
-	error = sglist_append(sg, sc->command.buffer, x->size);
-	if (error != 0) goto out;
 	x->error = 0;
 	sc->active = x; sc->completed = false;
-	error = virtqueue_enqueue(sc->vq, &sc->command, sg, 1, 0);
-	if (error != 0) goto inactive;
-	sc->command.busy = true;
+	for (i = 0; i < count; i++) {
+		slot = &sc->command[i];
+		error = virtqueue_enqueue(sc->vq, slot, slot->sg, 1, 0);
+		if (error != 0) {
+			/* Published MAPs may still execute: fail closed until reset. */
+			if (queued != 0) opgpu_set_dead(sc, "partial MAP batch");
+			goto inactive;
+		}
+		slot->busy = true;
+		queued++;
+	}
+	sc->live_commands += count;
+	sc->live_batches++;
+	sc->live_max_batch = MAX(sc->live_max_batch, count);
 	virtqueue_notify(sc->vq);
 	deadline = rdtsc() + tsc_freq / 1000 * (uint64_t)sc->timeout_ms;
 	for (;;) {
 		(void)opgpu_reap(sc, NULL);
 		virtqueue_notify(sc->vq); /* replenish receive capacity */
-		if (!sc->command.busy && ((x->submit_id == 0 && !x->wait_flip) || sc->completed)) {
+		for (i = busy = 0; i < count; i++) busy += sc->command[i].busy;
+		if (busy == 0 && ((x->submit_id == 0 && !x->wait_flip) || sc->completed)) {
 			error = x->error;
 			break;
 		}
@@ -563,7 +594,7 @@ opgpu_reinit(struct opgpu_softc *sc)
 	for (i = 0; i < OPGPU_NREQ; i++)
 		sc->reqs[i].busy = 0;
 	for (i = 0; i < OPGPU_NRX; i++) sc->rx[i].busy = false;
-	sc->command.busy = false;
+	for (i = 0; i < OPGPU_MAP_BATCH; i++) sc->command[i].busy = false;
 	sc->event_seen = false;
 	sc->epoch = sbinuptime();
 	error = virtio_reinit(sc->dev, sc->features);
@@ -760,8 +791,8 @@ opgpu_free(struct opgpu_softc *sc)
 {
 	int i;
 	struct opgpu_live_slot *slot;
-	for (i = 0; i <= OPGPU_NRX; i++) {
-		slot = i == OPGPU_NRX ? &sc->command : &sc->rx[i];
+	for (i = 0; i < OPGPU_NRX + OPGPU_MAP_BATCH; i++) {
+		slot = i >= OPGPU_NRX ? &sc->command[i - OPGPU_NRX] : &sc->rx[i];
 		if (slot->sg != NULL) sglist_free(slot->sg);
 		if (slot->buffer != NULL) contigfree(slot->buffer, PAGE_SIZE, M_OPGPU);
 	}
@@ -870,6 +901,12 @@ opgpu_attach(device_t dev)
 	    0, "last ping run");
 	SYSCTL_ADD_STRING(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "bench_result", CTLFLAG_RD,
 	    sc->bench_result, 0, "last shm_bench or ram_bench");
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "live_commands", CTLFLAG_RD,
+	    &sc->live_commands, 0, "live command descriptors published");
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "live_batches", CTLFLAG_RD,
+	    &sc->live_batches, 0, "live publication batches");
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "live_max_batch", CTLFLAG_RD,
+	    &sc->live_max_batch, 0, "maximum commands in one publication batch");
 	strlcpy(sc->result, "no run yet", sizeof(sc->result));
 	strlcpy(sc->bench_result, "no run yet", sizeof(sc->bench_result));
 	device_printf(dev, "virtio id %d, queue size %d, event_idx %d\n", opgpu_virtio_id,

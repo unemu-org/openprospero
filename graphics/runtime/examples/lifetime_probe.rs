@@ -19,6 +19,7 @@ fn main() {
     let args: Vec<_> = std::env::args().collect();
     assert_eq!(&args[1..3], ["vhost", "--no-draw"]);
     let mut backend = Session::new(HostClock::default());
+    backend.verbose = args.iter().any(|arg| arg == "--verbose");
     backend.runtime.limits.wait_polls = 100_000_000;
     let poll = args.iter().any(|arg| arg == "--poll");
     if let Some(index) = args.iter().position(|arg| arg == "--capture") {

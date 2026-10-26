@@ -37,6 +37,7 @@ def program():
 #include <sys/time.h>
 #define __packed __attribute__((packed))
 #define OPGPU_FRAME_MAX 4096
+#define MAX(a,b) ((a)>(b)?(a):(b))
 #define OPGPU_MAGIC 0x5047504f
 #define atomic_thread_fence_acq() ((void)0)
 struct sce_proc {int image;};
@@ -89,6 +90,16 @@ int main(void){
  opgpu_receive(&sc,b,32);assert(!sc.completed); /* old request error */
  frame(b,0x5f,50,17,91);memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
  assert(sc.completed&&x.error==EFAULT&&posts==1);
+ /* Every MAP error in a batch belongs to the caller, including seq wrap. */
+ x.count=16;x.submit_id=0;sc.active_seq=UINT32_MAX-7;
+ for(unsigned i=0;i<16;i++) {
+  x.error=0;sc.completed=false;frame(b,0x5f,sc.active_seq+i,17,0);
+  memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
+  assert(sc.completed&&x.error==EFAULT);
+ }
+ x.error=0;sc.completed=false;frame(b,0x5f,sc.active_seq+16,17,0);
+ memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);assert(!sc.completed&&x.error==0);
+ x.count=0;x.submit_id=91;
  sc.completed=false;sc.event_seen=true;sc.event_seq=UINT32_MAX;
  frame(b,0x50,0,17,0);opgpu_receive(&sc,b,44);assert(posts==2);
  frame(b,0x50,UINT32_MAX,17,0);opgpu_receive(&sc,b,44);assert(posts==2);

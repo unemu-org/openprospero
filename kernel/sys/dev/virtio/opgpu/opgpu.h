@@ -5,6 +5,7 @@
 #include <sys/eventhandler.h>
 
 #define OPGPU_FRAME_MAX 4096
+#define OPGPU_MAP_BATCH 16
 struct opgpu_header {
 	uint32_t magic;
 	uint16_t version, type;
@@ -18,6 +19,9 @@ struct opgpu_header {
 struct opgpu_transfer {
 	void *frame;
 	size_t size;
+	/* Zero means one frame. Otherwise contiguous equal-sized MAP frames only.
+	 * All commands retire before return; callbacks retain synchronous ownership. */
+	unsigned count;
 	uint64_t epoch;
 	uint32_t ctx;
 	uint64_t submit_id;

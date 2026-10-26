@@ -207,8 +207,48 @@ static int lifetime_probe(void) {
     }
     out(failures?"lifetime FAIL\n":"lifetime PASS\n");return failures;
 }
+/* Small synthetic throughput probe: force independent MAPs, then exercise
+ * cached submits and real EOPs. Wall times include TCG and scheduler overhead. */
+static u64 now_us(void) {
+    struct ts t={0};
+    if(!success(S(232,4,&t,0))) { failures=1; return 0; }
+    return (u64)t.sec*1000000+(u64)t.nsec/1000;
+}
+static void decimal(u64 n) {
+    char b[24];unsigned i=0;
+    do {b[i++]=(char)('0'+n%10);n/=10;} while(n);
+    while(i) {char c[2]={b[--i],0};out(c);}
+}
+static int latency_probe(void) {
+    check(setup(),"latency setup");if(failures)return 1;
+    for(unsigned i=0;i<64;i++) {
+        u64 va=0x400000000UL+(u64)i*0x8000;
+        i64 r=C(477,va,0x4000,0x33,0x1012,-1,0);
+        if(!success(r)||r!=(i64)va)return 1;
+    }
+    u64 t=now_us();
+    check(submit(2)&&visible_event(),"latency fragmented MAPs and initial EOP");
+    u64 initial=now_us()-t, samples[256],total=0;
+    for(unsigned i=0;i<256;i++) {
+        t=now_us();
+        if(!submit(2)||!visible_event())return 1;
+        samples[i]=now_us()-t;total+=samples[i];
+        if(wait_event(&(struct kev){0},0)!=0||failed)return 1;
+    }
+    for(unsigned i=1;i<256;i++)for(unsigned j=i;j>0&&samples[j]<samples[j-1];j--) {
+        u64 v=samples[j];samples[j]=samples[j-1];samples[j-1]=v;
+    }
+    out("latency n=256 initial_us=");decimal(initial);
+    out(" p50_us=");decimal(samples[127]);out(" p99_us=");decimal(samples[253]);
+    out(" max_us=");decimal(samples[255]);out(" mean_us=");decimal(total/256);
+    out(" submits_per_s=");decimal(256000000UL/(total?total:1));out("\n");
+    check(total<5120000UL&&samples[253]<50000&&initial<2000000UL,
+        "latency warm throughput >50/s p99 <50ms initial <2s");
+    out(failures?"latency FAIL\n":"latency PASS\n");return failures;
+}
 int main(long *ap) {
     (void)same;
+    if(ap[0]>1&&((char *)ap[2])[0]=='b') return latency_probe();
     if(ap[0]>1&&((char *)ap[2])[0]=='l') return lifetime_probe();
     if(ap[0]>1) {
         const char *arg=(const char *)ap[2];int inherited=0;

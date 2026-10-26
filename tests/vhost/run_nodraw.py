@@ -49,6 +49,16 @@ def verify_display_order(path):
         raise RuntimeError(f'expected two independent LABEL/COMPLETE/FLIP_DONE sequences, got {checked}')
 
 
+def verify_quiet_log(path):
+    text = Path(path).read_text()
+    # A bounded Error detail is intentional, including when an unmap race
+    # refuses a submit. Routine successful events must stay off stdout.
+    if re.search(r'event_seq=\d+ (Label|SubmitComplete|FlipDone) ', text) or 'Log {' in text:
+        raise RuntimeError('default backend emitted verbose packet/event logs')
+    if len(text.splitlines()) > 256:
+        raise RuntimeError('default backend logging exceeded fixture budget')
+
+
 def validate_lifetimes(text, directory):
     if re.search(r'dtrace:.*(error|drop|fault|failed|invalid)', text, re.I):
         raise RuntimeError('observer diagnostics: ' + text[-6000:])
@@ -91,6 +101,9 @@ def main():
     parser.add_argument('--backend', type=Path, default=REPO / 'graphics/runtime/target/debug/opgpu')
     parser.add_argument('--skip-build', action='store_true')
     parser.add_argument('--poll', action='store_true')
+    parser.add_argument('--expect-map-batch', type=int, default=16, choices=(1, 16),
+                        help='expected publication size (1 for a baseline module comparison)')
+    parser.add_argument('--verbose', action='store_true', help='enable backend event stream checks')
     parser.add_argument('--socketpair', action='store_true', help='pass inherited connected sockets instead of binding a listener')
     parser.add_argument('--execute-only', action='store_true', help='reuse this test directory\'s already installed scratch overlay')
     parser.add_argument('--lifetime-tests', action='store_true', help='test-only extended WAIT budget, real threads and S24 observers')
@@ -128,6 +141,7 @@ def main():
             (root / f'full-trace-{int(enabled)}.d').write_text(syscore_trace.compose(enabled))
         (root / 'lifetime.d').write_text(
             '#pragma D option quiet\n#pragma D option bufsize=32m\n' +
+            '#pragma D option switchrate=100hz\n' +
             'BEGIN { t0=timestamp; printf("LIFETIME-READY\\n"); }\n' +
             gpu_ipc_trace.GPU + gpu_ipc_trace.CAPTURE + r'''
 BEGIN { runtime_capture = 1; }
@@ -193,7 +207,7 @@ sce:::gpu-wire {
     pair = socket.socketpair() if a.socketpair else None
     endpoint = ['--fd', str(pair[0].fileno())] if pair else ['--socket', str(sock)]
     command = [str(a.backend), 'vhost', '--no-draw', *endpoint] + (['--poll'] if a.poll else [])
-    command += ['--capture', str(a.out / 'opgpu-ibs')]
+    command += (['--verbose'] if a.verbose else []) + ['--capture', str(a.out / 'opgpu-ibs')]
     backend = subprocess.Popen(command, stdout=blog, stderr=subprocess.STDOUT,
                                pass_fds=(pair[0].fileno(),) if pair else ())
     try:
@@ -222,6 +236,10 @@ sce:::gpu-wire {
                       '2>/tmp/lifetime.err & echo $! >/tmp/lifetime.pid; '
                       'i=0; until grep -q LIFETIME-READY /tmp/lifetime.trace; do '
                       'sleep 1; i=$((i+1)); test $i -lt 30 || exit 1; done')
+            shell(c, 'jexec sony /root/orbis/gc_exec bench', 240)
+            batch = shell(c, 'sysctl -n dev.opgpu.0.live_max_batch')
+            if not re.search(rf'\n{a.expect_map_batch}\n', batch):
+                raise RuntimeError(f'MAP batch did not fill {a.expect_map_batch} slots: ' + batch)
             shell(c, 'jexec sony /root/orbis/gc_exec', 240)
             shell(c, 'jexec sony /root/orbis/gc_exec', 240)  # fresh process/context, old events cannot leak
             if a.lifetime_tests:
@@ -248,7 +266,10 @@ sce:::gpu-wire {
             pair[0].close()
             pair[1].close()
         (a.out / 'results.json').write_text(json.dumps(dict(qemu=str(a.qemu), backend=command, rows=rows), indent=2))
-    verify_display_order(a.out / 'backend.log')
+    if a.verbose:
+        verify_display_order(a.out / 'backend.log')
+    else:
+        verify_quiet_log(a.out / 'backend.log')
     print('no-draw vhost guest PASS')
 
 

@@ -418,12 +418,16 @@ orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ibs, unsigned
 	struct sce_aspace *sa = sp->aspace;
 	struct gc_target target = { td->td_proc, sp };
 	struct gc_export *r;
-	struct { uint32_t ctx; uint64_t va, size; uint32_t attr, backing; uint64_t offset; } __packed m;
+	struct gc_map_frame {
+		struct opgpu_header h;
+		uint32_t ctx; uint64_t va, size; uint32_t attr, backing; uint64_t offset;
+	} __packed *maps = NULL, *m;
+	struct opgpu_transfer batch = {0};
 	struct { uint32_t ctx, queue; uint64_t id, flip; uint32_t flags, count;
 	    struct { uint64_t va; uint32_t words, kind; } ib[128]; } *submit;
 	uint64_t gpa, id;
 	sbintime_t start;
-	unsigned i, j;
+	unsigned i, j, nmaps = 0;
 	int error, cleanup;
 
 	error = opgpu_transfer(&probe);
@@ -457,6 +461,8 @@ orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ibs, unsigned
 	orbis_graphics_leave();
 	if (error != 0) goto done;
 	start = sbinuptime();
+	batch.size = sizeof(*maps); batch.epoch = probe.epoch;
+	batch.ctx = sp->gpu_context;
 	/* gpu_busy prevents mutations of these ranges until confirmed completion.
 	 * New/unrelated mappings can proceed; they are exported next submit. */
 	for (r = sa->gpu_exports; r != NULL; r = r->next) {
@@ -465,16 +471,28 @@ orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ibs, unsigned
 			gpa = VM_PAGE_TO_PHYS(r->pages[i]);
 			for (j = i + 1; j < r->count && VM_PAGE_TO_PHYS(r->pages[j]) ==
 			    gpa + (uint64_t)(j-i) * PAGE_SIZE; j++) ;
-			m.ctx = r->ctx; m.va = r->va + (uint64_t)i * PAGE_SIZE;
-			m.size = (uint64_t)(j-i) * PAGE_SIZE; m.attr = r->attr;
-			m.backing = 0; m.offset = gpa;
+			if (maps == NULL) {
+				maps = malloc(sizeof(*maps) * OPGPU_MAP_BATCH, M_GC_EXEC, M_WAITOK | M_ZERO);
+				batch.frame = maps;
+			}
+			m = &maps[nmaps++]; m->h.type = 0x20;
+			m->ctx = r->ctx; m->va = r->va + (uint64_t)i * PAGE_SIZE;
+			m->size = (uint64_t)(j-i) * PAGE_SIZE; m->attr = r->attr;
+			m->backing = 0; m->offset = gpa;
 			/* Include the attempted MAP in revocation even on a lost reply. */
-			r->exported += m.size;
-			error = gc_send(r->epoch, m.ctx, 0x20, &m, sizeof(m), 0, &target);
-			if (error != 0) goto done;
+			r->exported += m->size;
+			SDT_PROBE3(sce, , , gpu__wire, m->ctx, 0x20, 0);
+			if (nmaps == OPGPU_MAP_BATCH) {
+				batch.count = nmaps; error = opgpu_transfer(&batch); nmaps = 0;
+				if (error != 0) goto mapped;
+			}
 		}
 	}
+	if (nmaps != 0) { batch.count = nmaps; error = opgpu_transfer(&batch); }
+mapped:
+	free(maps, M_GC_EXEC);
 	gc_phase("transport", id, start);
+	if (error != 0) goto done;
 	/* Revalidate the confirmed snapshot under the same gate used by VM
 	 * mutations. gpu_busy reserves exported ranges until this submit retires;
 	 * unrelated new mappings will be considered on the next snapshot. */

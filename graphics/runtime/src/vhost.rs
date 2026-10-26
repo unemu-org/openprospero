@@ -51,18 +51,56 @@ struct Executed {
     command: Vec<u8>,
     frames: Vec<Vec<u8>>,
 }
+// Counters replace per-packet I/O on the queue worker. Error details have a
+// connection-wide budget; --verbose restores the diagnostic event stream.
+#[derive(Default, Debug)]
+struct Diagnostics {
+    commands: u64,
+    submits: u64,
+    events: u64,
+    errors: u64,
+    packets: u64,
+    execute_us: u128,
+    execute_max_us: u128,
+    execute_hist: [u64; 8], // <= 50,100,250,500,1000,5000,10000 us, then overflow
+    queue_high: usize,
+}
+impl Diagnostics {
+    fn execution(&mut self, us: u128) {
+        self.submits += 1;
+        self.execute_us += us;
+        self.execute_max_us = self.execute_max_us.max(us);
+        let bucket = [50, 100, 250, 500, 1000, 5000, 10000]
+            .iter()
+            .position(|&bound| us <= bound)
+            .unwrap_or(7);
+        self.execute_hist[bucket] += 1;
+    }
+    fn error_detail(&mut self, verbose: bool) -> bool {
+        self.errors += 1;
+        verbose || self.errors <= 8
+    }
+    fn summary_due(&self) -> bool {
+        self.commands.is_multiple_of(4096)
+    }
+}
 struct Events {
     events: Vec<Event>,
+    verbose: bool,
+    packets: u64,
 }
 impl Sink for Events {
     fn event(&mut self, event: Event) {
         self.events.push(event);
     }
     fn log(&mut self, log: Log) {
-        if matches!(
-            log.action,
-            "skipped_no_draw" | "fault" | "cpu_shared_memory_barrier"
-        ) {
+        self.packets += 1;
+        if self.verbose
+            && matches!(
+                log.action,
+                "skipped_no_draw" | "fault" | "cpu_shared_memory_barrier"
+            )
+        {
             println!("opgpu: {log:?}");
         }
     }
@@ -71,6 +109,8 @@ impl Sink for Events {
 pub struct Session<C = HostClock> {
     pub runtime: Runtime,
     pub capture: Option<crate::capture::Capture>,
+    pub verbose: bool,
+    diagnostics: Diagnostics,
     clock: C,
     event_seq: u32,
     admission: Mutex<proto::Dedup>,
@@ -89,6 +129,8 @@ impl<C: Clock> Session<C> {
         Self {
             runtime,
             capture: None,
+            verbose: false,
+            diagnostics: Diagnostics::default(),
             clock,
             event_seq: 0,
             admission: Mutex::new(proto::Dedup::default()),
@@ -162,7 +204,8 @@ impl<C: Clock> Session<C> {
             command: bytes.to_vec(),
             frames: Vec::new(),
         });
-        if matches!(h.ty, 0x31 | 0x40) {
+        self.diagnostics.commands += 1;
+        if self.verbose && matches!(h.ty, 0x31 | 0x40) {
             println!(
                 "opgpu: request_seq={} display_command={:#x} ctx={ctx} body={:02x?}",
                 h.seq,
@@ -172,10 +215,16 @@ impl<C: Clock> Session<C> {
         }
         if let Some(capture) = &mut self.capture {
             if let Err(error) = capture.observe(&self.runtime, &RamBacking(ram), bytes) {
-                eprintln!("opgpu: IB capture failed: {error}");
+                if self.diagnostics.error_detail(self.verbose) {
+                    eprintln!("opgpu: IB capture failed: {error}");
+                }
             }
         }
-        let mut events = Events { events: Vec::new() };
+        let mut events = Events {
+            events: Vec::new(),
+            verbose: self.verbose,
+            packets: 0,
+        };
         let execute_start = std::time::Instant::now();
         let result = if matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40) {
             dump::execute_message(
@@ -188,10 +237,15 @@ impl<C: Clock> Session<C> {
         } else {
             Err(Fault::BadMessage("unsupported live command".into()))
         };
+        let execute_us = execute_start.elapsed().as_micros();
+        self.diagnostics.packets += events.packets;
         if h.ty == 0x30 {
+            self.diagnostics.execution(execute_us);
+        }
+        if self.verbose && h.ty == 0x30 {
             println!(
                 "opgpu: phase=execute ctx={ctx} submit={submit_id} us={} result={}",
-                execute_start.elapsed().as_micros(),
+                execute_us,
                 if result.is_ok() { "ok" } else { "error" }
             );
         }
@@ -207,11 +261,18 @@ impl<C: Clock> Session<C> {
                 self.event_seq = self.event_seq.wrapping_add(1);
                 self.event_seq
             };
-            println!("opgpu: request_seq={} event_seq={seq} {e:?}", h.seq);
+            self.diagnostics.events += 1;
+            let error = matches!(e, Event::Error { .. });
+            if (error && self.diagnostics.error_detail(self.verbose)) || self.verbose {
+                println!("opgpu: request_seq={} event_seq={seq} {e:?}", h.seq);
+            }
             frames.push(dump::event_message(&e, seq));
         }
         if let Err(fault) = result {
             if !has_error {
+                if self.diagnostics.error_detail(self.verbose) {
+                    eprintln!("opgpu: request_seq={} ctx={ctx} error={fault}", h.seq);
+                }
                 let code = if matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40)
                 {
                     fault.code()
@@ -228,6 +289,9 @@ impl<C: Clock> Session<C> {
                 self.history.pop_back();
                 return frames;
             }
+        }
+        if self.diagnostics.summary_due() {
+            println!("opgpu: summary {:?}", self.diagnostics);
         }
         assert!(
             frames.len() <= MAX_EVENTS,
@@ -284,7 +348,9 @@ impl<C: Clock + Send> Backend for Session<C> {
             let (head, bufs) = match chain {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("opgpu: bad chain {e}");
+                    if self.diagnostics.error_detail(self.verbose) {
+                        eprintln!("opgpu: bad chain {e}");
+                    }
                     break;
                 }
             };
@@ -327,6 +393,7 @@ impl<C: Clock + Send> Backend for Session<C> {
                 }
             }
         }
+        self.diagnostics.queue_high = self.diagnostics.queue_high.max(self.commands.len());
         completed += self.deliver(ram, q);
         while self.pending.is_empty() {
             let Some((head, bytes)) = self.commands.pop_front() else {
@@ -341,6 +408,7 @@ impl<C: Clock + Send> Backend for Session<C> {
         completed
     }
     fn reset(&mut self) {
+        println!("opgpu: reset summary {:?}", self.diagnostics);
         if let Some(capture) = &mut self.capture {
             capture.reset_contexts();
         }
@@ -354,6 +422,7 @@ impl<C: Clock + Send> Backend for Session<C> {
         self.commands.clear();
     }
     fn stopped(&mut self) {
+        println!("opgpu: stopped summary {:?}", self.diagnostics);
         // GPAs and heads remain valid on an ordinary stop/resume. Keep pending
         // events even when the command has already reached used. Only reset
         // (a fresh ring/connection epoch) can discard them.
@@ -363,6 +432,22 @@ impl<C: Clock + Send> Backend for Session<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostics_have_bounded_output_and_keep_execution_distribution() {
+        let mut d = Diagnostics::default();
+        let mut summaries = 0;
+        for _ in 0..51_812 {
+            d.commands += 1;
+            summaries += u64::from(d.summary_due());
+            d.execution(226);
+        }
+        assert_eq!(summaries, 12);
+        assert_eq!(d.execute_hist[2], 51_812);
+        assert_eq!(d.execute_max_us, 226);
+        assert_eq!((0..1000).filter(|_| d.error_detail(false)).count(), 8);
+        assert_eq!(d.errors, 1000);
+        assert!(d.error_detail(true));
+    }
     use crate::{dump::Record, fixture};
     use std::{fs::OpenOptions, os::fd::IntoRawFd};
     struct Time;
