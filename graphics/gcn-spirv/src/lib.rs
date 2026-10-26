@@ -10,10 +10,12 @@
 //! parameters are interpolated, what a runtime fault does) goes through the narrow
 //! [`HostAbi`]; this crate never names a binding, a push constant or a builtin.
 //!
-//! Port pieces 8a to 8c (`docs/research/port-gcn-spirv-8a.md`, `-8b.md`, `-8c.md`;
+//! Port pieces 8a to 8e (`docs/research/port-gcn-spirv-8a.md` through `-8d.md`,
+//! `port-8e-images.md`;
 //! design: `port-gcn-spirv-design.md`): scalar and vector ALU instructions, `exp`,
-//! `v_interp_*`, structured control flow and the fetch-shader call (`flow.rs`). Memory,
-//! images and LDS are named [`CompileError`]s until their piece lands. Semantics follow
+//! `v_interp_*`, structured control flow and the fetch-shader call (`flow.rs`),
+//! memory/buffers through guest VA, and an admitted software texture unit (`image`).
+//! LDS remains a named [`CompileError`]. Semantics follow
 //! `opgpu_gcn::interp` instruction by instruction; the differential test
 //! (`tests/differential.rs`) runs both on the interpreter's known-answer cases.
 //!
@@ -28,6 +30,7 @@ pub mod abi;
 mod error;
 pub mod float;
 mod flow;
+pub mod image;
 mod io;
 mod mask;
 pub mod mem;
@@ -315,7 +318,7 @@ fn instruction(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         Format::Vop1 | Format::Vop2 | Format::Vop3 | Format::Vopc => valu::emit(c, o, i),
         Format::Smrd => mem::smrd(c, o, i),
         Format::Mubuf | Format::Mtbuf => mem::buffer(c, o, i),
-        Format::Mimg => Err(unimplemented(o, i, "images (port 8e)")),
+        Format::Mimg => image::emit(c, o, i),
         Format::Ds => Err(unimplemented(o, i, "LDS (port 8f)")),
         Format::Flat => Err(unimplemented(o, i, "FLAT (no GFX7 aperture model)")),
     }

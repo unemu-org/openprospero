@@ -1112,6 +1112,7 @@ mod tests {
             vgprs: 256,
             mode: 0xc0,
             nan: crate::NanMode::Gcn,
+            initially_active: false,
         };
         let mut c = Ctx::new(Spv::new(), &mut abi, launch);
         let (lo, hi) = (StateReg::Vcc(Half::Lo), StateReg::Vcc(Half::Hi));

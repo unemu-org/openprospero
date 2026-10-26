@@ -159,6 +159,8 @@ fn image_instructions_go_to_the_texture_unit() {
         ("image_sample", 0xa, 0x1111, Some(0x2222))
     );
     assert_eq!(r.addr, vec![0x3f00_0000, 0]);
+    assert_eq!(r.quad_addr[0], [0x3f00_0000, 0, 0, 0]);
+    assert_eq!(r.quad_exec, 1);
     // dmask 0b1010: G and A, packed into v0 and v1.
     assert_eq!((w.vgpr[0][0], w.vgpr[1][0]), (20, 40));
     // without a texture unit the instruction is an error
@@ -170,6 +172,30 @@ fn image_instructions_go_to_the_texture_unit() {
         interp::run(&mut w, &p, &mut env(&subs, &mut mem, None)),
         Err(InterpError::Image { .. })
     ));
+}
+
+#[test]
+fn mimg_quad_addresses_precede_every_aliased_result_write() {
+    // image_sample v[4:5],v[4:5],s[8:15],s[16:19] dmask:9; end.
+    let p = Program::build(&[0xf080_0900, 0x0082_0404, 0xbf81_0000], Kind::Shader).unwrap();
+    let mut w = Wave {
+        exec: 3,
+        ..Wave::default()
+    };
+    for l in 0..4 {
+        w.vgpr[4][l] = ((l + 1) as f32).to_bits();
+    }
+    let expected = std::array::from_fn(|l| ((l + 1) as f32).to_bits());
+    let mut rec = Recorder(Vec::new());
+    let mut mem = Zeros;
+    let subs = BTreeMap::new();
+    interp::run(&mut w, &p, &mut env(&subs, &mut mem, Some(&mut rec))).unwrap();
+    assert_eq!(rec.0.len(), 2);
+    for req in rec.0 {
+        assert_eq!(req.quad_addr[0], expected);
+        assert_eq!(req.quad_exec, 3);
+    }
+    assert_eq!(w.vgpr[4][0], 10);
 }
 
 #[test]

@@ -72,7 +72,7 @@ fn dfmt_bits(dfmt: u8) -> Option<&'static [u32]> {
 
 /// A raw component (zero-extended) to its 32-bit register value (8.1.3: floats and normalised
 /// values as floats, integers as integers, 32-bit data unconverted).
-fn to_reg(raw: u32, bits: u32, nfmt: u8) -> Option<u32> {
+pub(super) fn to_reg(raw: u32, bits: u32, nfmt: u8) -> Option<u32> {
     if bits == 32 {
         return Some(raw);
     }
@@ -999,6 +999,9 @@ impl Exec<'_, '_, '_> {
         } else {
             (0..4).filter(|c| dmask >> c & 1 == 1).collect()
         };
+        let addresses: Vec<_> = (0..naddr)
+            .map(|k| self.w.vgpr[usize::from(vaddr) + k])
+            .collect();
         let Some(images) = self.env.images.as_deref_mut() else {
             return Err(InterpError::Image {
                 offset: o,
@@ -1009,8 +1012,10 @@ impl Exec<'_, '_, '_> {
             if self.w.exec >> l & 1 == 0 {
                 continue;
             }
-            let addr = (0..naddr)
-                .map(|k| self.w.vgpr.get(usize::from(vaddr) + k).map_or(0, |x| x[l]))
+            let addr = addresses.iter().map(|v| v[l]).collect();
+            let quad_addr = addresses
+                .iter()
+                .map(|v| std::array::from_fn(|k| v[(l & !3) + k]))
                 .collect();
             let mut data = [0u32; 4];
             if store {
@@ -1023,6 +1028,8 @@ impl Exec<'_, '_, '_> {
                 name,
                 lane: l,
                 addr,
+                quad_addr,
+                quad_exec: (self.w.exec >> (l & !3)) as u8 & 15,
                 data,
                 resource: res,
                 sampler,

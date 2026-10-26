@@ -1,0 +1,326 @@
+// Copyright (c) 2026 Mikołaj Mikołajczyk
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! MIMG software texture unit over the port-8d guest mirror. No host image or
+//! sampler silently replaces T#/S#: admitted descriptors are compared word for
+//! word with the SGPR data at each instruction. Unknown descriptors fault.
+//!
+//! The admitted profile is documented in `port-8e-images.md`: 2D unpacked
+//! point/bilinear/trilinear filtering, general quad LOD, wrap/clamp/fixed border.
+//! Precision choices not fixed by published GFX7 sources are explicitly ASSUMED.
+
+mod address;
+mod resource;
+mod sampling;
+pub use resource::{AdmissionError, Bindings, Resource, Sampler};
+
+use crate::{
+    abi::{Fault, StateReg},
+    mem,
+    regs::{abi, unsupported, CResult, Ctx},
+    spv::Spv,
+};
+use opgpu_gcn::decode::{Body, Instruction};
+use rspirv::spirv::{Op, Word};
+
+type R<T> = Result<T, rspirv::dr::Error>;
+pub(super) fn format(d: u32) -> Option<(u32, u32)> {
+    mem::dfmt_bits(d)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Operation {
+    load: bool,
+    query: bool,
+    offset: bool,
+    compare: bool,
+    bias: bool,
+    lod: bool,
+    zero: bool,
+}
+impl Operation {
+    fn parse(name: &str) -> Option<Self> {
+        let mut op = Self {
+            load: false,
+            query: false,
+            offset: false,
+            compare: false,
+            bias: false,
+            lod: false,
+            zero: false,
+        };
+        match name {
+            "image_load" | "image_load_mip" => {
+                op.load = true;
+                op.lod = name.ends_with("mip");
+            }
+            "image_get_lod" => op.query = true,
+            _ => {
+                let suffix = name.strip_prefix("image_sample")?;
+                let suffix = if let Some(s) = suffix.strip_suffix("_o") {
+                    op.offset = true;
+                    s
+                } else {
+                    suffix
+                };
+                let suffix = if let Some(s) = suffix.strip_prefix("_c") {
+                    op.compare = true;
+                    s
+                } else {
+                    suffix
+                };
+                match suffix {
+                    "" => {}
+                    "_b" => op.bias = true,
+                    "_l" => op.lod = true,
+                    "_lz" => op.zero = true,
+                    _ => return None,
+                }
+            }
+        }
+        Some(op)
+    }
+    fn addr_count(self) -> usize {
+        2 + usize::from(self.offset)
+            + usize::from(self.compare)
+            + usize::from(self.bias)
+            + usize::from(self.lod)
+    }
+    fn needs_derivatives(self, r: &Resource, s: &Sampler) -> bool {
+        self.query
+            || (!self.load
+                && !self.lod
+                && !self.zero
+                && (s.0.filters()[0] != s.0.filters()[1]
+                    || (s.0.filters()[3] != 0 && r.desc.last_level() != 0)))
+    }
+}
+
+fn and(s: &mut Spv, a: Word, b: Word) -> R<Word> {
+    s.op2(Op::LogicalAnd, s.t.bool, a, b)
+}
+fn or(s: &mut Spv, a: Word, b: Word) -> R<Word> {
+    s.op2(Op::LogicalOr, s.t.bool, a, b)
+}
+fn not(s: &mut Spv, a: Word) -> R<Word> {
+    s.op1(Op::LogicalNot, s.t.bool, a)
+}
+fn fc(s: &mut Spv, v: f32) -> Word {
+    s.f32c(v.to_bits())
+}
+fn fop(s: &mut Spv, op: Op, a: Word, b: Word) -> R<Word> {
+    let v = s.op2(op, s.t.f32, a, b)?;
+    s.b.decorate(v, rspirv::spirv::Decoration::NoContraction, []);
+    Ok(v)
+}
+fn matches(s: &mut Spv, values: &[Word], words: &[u32]) -> R<Word> {
+    let mut yes = s.boolc(values.len() == words.len());
+    for (&v, &w) in values.iter().zip(words) {
+        let k = s.u32c(w);
+        let eq = s.cmp(Op::IEqual, v, k)?;
+        yes = and(s, yes, eq)?;
+    }
+    Ok(yes)
+}
+fn register(first: u8, k: usize, o: usize, i: &Instruction) -> CResult<u8> {
+    first
+        .checked_add(k as u8)
+        .ok_or_else(|| unsupported(o, i, "MIMG register span exceeds the allocation"))
+}
+
+/// MIMG operand order (Sea Islands 8.2.4): offset, bias, compare, body (x,y,lod).
+/// All source registers are read before a destination is written, including aliases.
+pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
+    let Body::Mimg {
+        dmask,
+        unorm,
+        da,
+        r128,
+        tfe,
+        lwe,
+        vaddr,
+        vdata,
+        srsrc,
+        ssamp,
+        ..
+    } = i.body
+    else {
+        unreachable!()
+    };
+    let op = Operation::parse(i.name()).ok_or_else(|| {
+        unsupported(
+            o,
+            i,
+            "MIMG opcode (gather, derivatives, clamp, stores and atomics are not admitted)",
+        )
+    })?;
+    if tfe || lwe {
+        return Err(unsupported(o, i, "MIMG TFE/LWE"));
+    }
+    if da {
+        return Err(unsupported(o, i, "MIMG DA (array coordinates)"));
+    }
+    if dmask == 0 || (op.query && dmask & !3 != 0) || (op.compare && dmask != 1) {
+        return Err(unsupported(
+            o,
+            i,
+            "MIMG DMASK (query: XY; compare: X; nonzero)",
+        ));
+    }
+    mem::no_load_after_store(c, o, i)?;
+    if c.divergent() != 0 && op.query {
+        return Err(unsupported(
+            o,
+            i,
+            "image derivatives under per-lane control flow",
+        ));
+    }
+    let bindings = c.abi.images(o).map_err(abi(Some(o)))?;
+    if bindings.resources.is_empty() || (!op.load && bindings.samplers.is_empty()) {
+        return Err(unsupported(o, i, "empty image descriptor catalogue"));
+    }
+    if bindings.resources.len() * bindings.samplers.len().max(1) > 32 {
+        return Err(unsupported(
+            o,
+            i,
+            "image descriptor catalogue exceeds 32 combinations",
+        ));
+    }
+    let mut res = Vec::new();
+    for k in 0..if r128 { 4 } else { 8 } {
+        res.push(c.get(StateReg::Sgpr(register(srsrc, k, o, i)?))?);
+    }
+    let mut samp = Vec::new();
+    if !op.load {
+        for k in 0..4 {
+            samp.push(c.get(StateReg::Sgpr(register(ssamp, k, o, i)?))?);
+        }
+    }
+    let mut addr = Vec::new();
+    for k in 0..op.addr_count() {
+        addr.push(c.get(StateReg::Vgpr(register(vaddr, k, o, i)?))?);
+    }
+    // Check the complete destination allocation even when launch EXEC is empty.
+    for k in 0..dmask.count_ones() as usize {
+        c.check(StateReg::Vgpr(register(vdata, k, o, i)?))?;
+    }
+    let live = c.live(o)?;
+    let body = usize::from(op.offset) + usize::from(op.bias) + usize::from(op.compare);
+    let xy = [addr[body], addr[body + 1]];
+    let need_deriv = bindings.resources.iter().any(|r| {
+        r.raw.len() == res.len() && bindings.samplers.iter().any(|s| op.needs_derivatives(r, s))
+    });
+    if need_deriv && c.divergent() != 0 {
+        return Err(unsupported(
+            o,
+            i,
+            "image derivatives under per-lane control flow",
+        ));
+    }
+    // Snapshot quads before descriptor selections or fault branches. Completeness
+    // and LOD are checked only for a matched pair that needs derivatives.
+    // An ABI with no proven quad mapping refuses here.
+    let quad = if need_deriv {
+        Some(quad(c, o, xy, live)?)
+    } else {
+        None
+    };
+    let u32 = c.s.t.u32;
+    let z = c.s.u32c(0);
+    let mut result = [z; 4];
+    let mut found = c.s.boolc(false);
+    for r in &bindings.resources {
+        if r.raw.len() != res.len() {
+            continue;
+        }
+        let rm = matches(&mut c.s, &res, &r.raw)?;
+        if op.load {
+            found = or(&mut c.s, found, rm)?;
+            let go = and(&mut c.s, live, rm)?;
+            let got = sampling::evaluate(c, o, op, r, None, &addr, xy, quad, unorm, go)?;
+            for k in 0..4 {
+                result[k] = c.s.select(u32, rm, got[k], result[k])?;
+            }
+        } else {
+            for s in &bindings.samplers {
+                let sm = matches(&mut c.s, &samp, &s.words())?;
+                let both = and(&mut c.s, rm, sm)?;
+                found = or(&mut c.s, found, both)?;
+                let go = and(&mut c.s, live, both)?;
+                let q = quad.filter(|_| op.needs_derivatives(r, s));
+                let got = sampling::evaluate(c, o, op, r, Some(s), &addr, xy, q, unorm, go)?;
+                for k in 0..4 {
+                    result[k] = c.s.select(u32, both, got[k], result[k])?;
+                }
+            }
+        }
+    }
+    let missing = not(&mut c.s, found)?;
+    let bad = and(&mut c.s, live, missing)?;
+    c.fault_stop(Fault::ImageDescriptor, o, bad)?;
+    for (dst, k) in (0..4).filter(|k| dmask >> k & 1 != 0).enumerate() {
+        let r = StateReg::Vgpr(register(vdata, dst, o, i)?);
+        let val = if c.active_from_launch() && !c.vskip_possible {
+            result[k]
+        } else {
+            let old = c.get(r)?;
+            c.s.select(u32, live, result[k], old)?
+        };
+        c.set(r, val)?;
+    }
+    c.flow.lane_fault = true;
+    Ok(())
+}
+
+/// Quad address snapshot in u32 bit patterns and whether all four members execute.
+/// Sampling checks completeness when the selected descriptor pair needs gradients.
+#[derive(Clone, Copy)]
+struct Quad {
+    xy: [[Word; 4]; 2],
+    complete: Word,
+}
+
+fn quad(c: &mut Ctx, o: usize, xy: [Word; 2], live: Word) -> CResult<Quad> {
+    let mut q = [[0; 4]; 2];
+    let b = c.s.bit(live)?;
+    let mut all = c.s.boolc(true);
+    for member in 0..4 {
+        let l = c
+            .abi
+            .quad_broadcast(&mut c.s, b, member)
+            .map_err(abi(Some(o)))?;
+        let l = c.s.nz(l)?;
+        all = and(&mut c.s, all, l)?;
+        for k in 0..2 {
+            q[k][member as usize] = c
+                .abi
+                .quad_broadcast(&mut c.s, xy[k], member)
+                .map_err(abi(Some(o)))?;
+        }
+    }
+    Ok(Quad {
+        xy: q,
+        complete: all,
+    })
+}
+
+/// Refuse NaN, infinity, denormal inputs and magnitudes outside the exact small
+/// coordinate domain before any float-to-int conversion. No undefined SPIR-V casts.
+fn finite(c: &mut Ctx, o: usize, v: Word, go: Word) -> CResult<Word> {
+    let t = c.s.t.u32;
+    let mask = c.s.u32c(0x7fff_ffff);
+    let abs = c.s.and(t, v, mask)?;
+    let lo = c.s.u32c(0x0080_0000);
+    let small = c.s.cmp(Op::ULessThan, abs, lo)?;
+    let z = c.s.u32c(0);
+    let nz = c.s.cmp(Op::INotEqual, abs, z)?;
+    let denorm = and(&mut c.s, small, nz)?;
+    let hi = c.s.u32c((1_048_576f32).to_bits());
+    let big = c.s.cmp(Op::UGreaterThanEqual, abs, hi)?;
+    let bad = or(&mut c.s, denorm, big)?;
+    let bad = and(&mut c.s, bad, go)?;
+    c.fault_stop(Fault::ImageCoordinate, o, bad)?;
+    // Unselected descriptors and inactive invocations must also have defined casts.
+    let safe = c.s.select(t, go, v, z)?;
+    Ok(c.s.op1(Op::Bitcast, c.s.t.f32, safe)?)
+}

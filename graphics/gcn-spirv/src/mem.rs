@@ -14,7 +14,7 @@
 //! Rules (research note docs/research/port-gcn-spirv-8d.md, "Memory invariant"):
 //!
 //! * R-M1: a load (scalar or vector) that may run after a vector store in the same program
-//!   is a named error ([`crate::regs::Flow::stored`]): the invocations of a wave are not
+//!   is a named error (`Flow::stored`): the invocations of a wave are not
 //!   ordered, so a lane could miss another lane's store, and a scalar load could give the
 //!   invocations different values.
 //! * R-M2: a vector access happens only in a lane in EXEC (its own exact bit, port 8c).
@@ -231,7 +231,7 @@ fn eq(s: &mut Spv, a: Word, k: u32) -> R<Word> {
 }
 
 /// R-M1 (research note 8d): a load after a vector store in the same program.
-fn no_load_after_store(c: &Ctx, o: usize, i: &Instruction) -> CResult<()> {
+pub(crate) fn no_load_after_store(c: &Ctx, o: usize, i: &Instruction) -> CResult<()> {
     if c.flow.stored {
         return Err(unsupported(
             o,
@@ -398,7 +398,7 @@ fn span(s: &mut Spv, va: Word, bits: Word) -> R<Span> {
 /// `bits` is 32), when `guard` holds (else 0), for a vector load. Both words are
 /// translated and checked before either is read (review A4: all or nothing, as the
 /// interpreter).
-fn read_bits(c: &mut Ctx, o: usize, va: Word, bits: Word, guard: Word) -> CResult<Word> {
+pub(crate) fn read_bits(c: &mut Ctx, o: usize, va: Word, bits: Word, guard: Word) -> CResult<Word> {
     let sp = span(&mut c.s, va, bits)?;
     let s = &mut c.s;
     let z = s.u32c(0);
@@ -472,7 +472,7 @@ fn write_bits(c: &mut Ctx, o: usize, va: Word, raw: Word, bits: Word, guard: Wor
 
 /// Data format (table 8.2) to bits per component and component count; 0 bits for the
 /// packed and invalid formats.
-fn dfmt_bits(dfmt: u32) -> Option<(u32, u32)> {
+pub(crate) fn dfmt_bits(dfmt: u32) -> Option<(u32, u32)> {
     Some(match dfmt {
         1 => (8, 1),
         2 => (16, 1),
@@ -590,7 +590,7 @@ fn exact_quotient(s: &mut Spv, num: Word, den: Word) -> R<Word> {
 
 /// A raw component (zero-extended, `bits` 8, 16 or 32) to its register value, and
 /// whether `nfmt` can be read at that width (`to_reg` of `interp/vmem.rs`).
-fn to_reg(s: &mut Spv, raw: Word, bits: Word, nfmt: Word) -> R<(Word, Word)> {
+pub(crate) fn to_reg(s: &mut Spv, raw: Word, bits: Word, nfmt: Word) -> R<(Word, Word)> {
     let (u32, i32, f32) = (s.t.u32, s.t.i32, s.t.f32);
     let is32 = eq(s, bits, 32)?;
     let k32 = s.u32c(32);

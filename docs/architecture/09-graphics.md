@@ -292,6 +292,16 @@ Strategy: S10 (`op-5ry.14`).
   requests keep 1 s). Rasterisation precision and UNORM rounding follow the host Vulkan driver
   (accepted deviation, chapter 15). S24: the compositor's clear executes on the GPU and the scanout is
   GPU-written; UI rectangles still need fetch calls, strips, interpolation and blend, and images (8e).
+- **Amendment 2026-10-26 (port 8e, op-bmr.37, `docs/research/port-8e-images.md`): images are a
+  software texture unit.** MIMG instructions read T#/S# from SGPRs as the hardware does and sample
+  from guest memory through the same 40-bit VA page walk as buffers (8d), with tiling from
+  `opgpu-tiling`; no host VkImage or VkSampler stands in for a guest texture, so addressing, formats,
+  clamps and borders stay exact. Bilinear/trilinear filtering and implicit LOD follow published
+  GFX7 rules; their sub-texel precision is ASSUMED (accepted deviation of at most one LSB, chapter 15,
+  console measurement in its own bead). Anisotropic filtering and other undefined modes are named
+  errors. Derivatives come from quad broadcasts outside divergent control flow. Interpreter and GPU
+  agree exactly in the differential tests (MEASURED on MoltenVK). Binding real compositor textures
+  in the runtime is op-xe1.9.
 
 ## Elements
 

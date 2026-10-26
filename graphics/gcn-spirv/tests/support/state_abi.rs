@@ -109,6 +109,10 @@ pub fn target_code(t: ExportTarget) -> u32 {
 }
 
 pub struct StateAbi {
+    pub images: Option<opgpu_gcn_spirv::image::Bindings>,
+    /// Opt-in test launch premise: subgroup quads coincide with consecutive local
+    /// invocation quads. The ignored image differential checks this premise too.
+    pub image_quads: bool,
     /// The wave's SGPR allocation ([`HostAbi::sgpr_allocation`]).
     pub sgprs: u32,
     /// The wave's VGPR allocation ([`HostAbi::vgpr_allocation`]).
@@ -136,6 +140,8 @@ pub struct StateAbi {
 impl Default for StateAbi {
     fn default() -> Self {
         StateAbi {
+            images: None,
+            image_quads: false,
             sgprs: 104,
             vgprs: 256,
             mode: 0,
@@ -323,6 +329,20 @@ impl StateAbi {
 }
 
 impl HostAbi for StateAbi {
+    fn images(&mut self, _: usize) -> Result<opgpu_gcn_spirv::image::Bindings, AbiError> {
+        self.images.clone().ok_or(AbiError::Unsupported(
+            "image descriptor catalogue (port 8e)",
+        ))
+    }
+    fn quad_broadcast(&mut self, s: &mut Spv, value: Word, member: u32) -> Result<Word, AbiError> {
+        if !self.image_quads {
+            return Err(AbiError::Unsupported("GCN quad topology unavailable"));
+        }
+        s.need(opgpu_gcn_spirv::rspirv::spirv::Capability::GroupNonUniformQuad);
+        let scope = s.u32c(opgpu_gcn_spirv::rspirv::spirv::Scope::Subgroup as u32);
+        let member = s.u32c(member);
+        Ok(s.b.group_non_uniform_quad_broadcast(s.t.u32, None, scope, value, member)?)
+    }
     fn mem_word(
         &mut self,
         spv: &mut Spv,

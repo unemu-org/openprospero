@@ -34,6 +34,7 @@
 
 mod fp;
 mod salu;
+pub mod texture;
 mod valu;
 mod vmem;
 
@@ -162,6 +163,11 @@ pub struct ImageRequest {
     pub lane: usize,
     /// The address VGPRs, in order.
     pub addr: Vec<u32>,
+    /// Address-register snapshot of the four quad members, before any MIMG result
+    /// writes (including destination/source aliases). Same register order as addr.
+    pub quad_addr: Vec<[u32; 4]>,
+    /// EXEC of this quad, low four bits, in GCN quad order.
+    pub quad_exec: u8,
     /// Store data (four components, `dmask`-selected ones packed first).
     pub data: [u32; 4],
     /// The T# (eight dwords; the upper four are zero when `r128` is set).

@@ -13,7 +13,7 @@ use opgpu_gcn::decode::{Body, Instruction};
 use opgpu_gcn::Operand;
 use rspirv::spirv::{Op, Word};
 
-use crate::abi::{Half, Message, StateReg};
+use crate::abi::{Half, Message, Spread, StateReg};
 use crate::mask;
 use crate::regs::{abi, unimplemented, unsupported, CResult, Ctx, Wide};
 use crate::spv::glsl;
@@ -853,6 +853,40 @@ fn sopk(
 
 fn sop1(c: &mut Ctx, o: usize, i: &Instruction, d: Operand, s0: Operand) -> CResult<()> {
     let name = i.name();
+    if name == "s_wqm_b64" {
+        if let Some(lo) = pair_of(s0) {
+            let hi =
+                crate::regs::pair_hi(lo).ok_or_else(|| unsupported(o, i, "WQM source pair"))?;
+            if c.spread(lo) == Spread::Lane || c.spread(hi) == Spread::Lane {
+                // Quad expansion cannot be performed on a lane's isolated mask word.
+                // Never widen a parked region's visit (8c R-a/R-b).
+                if c.divergent() != 0 {
+                    return Err(unsupported(
+                        o,
+                        i,
+                        "WQM expansion under per-lane control flow",
+                    ));
+                }
+                let bit = c.lane_bit(o, lo, hi)?;
+                let bit = c.s.bit(bit)?;
+                let mut any = c.s.boolc(false);
+                for m in 0..4 {
+                    let v = c
+                        .abi
+                        .quad_broadcast(&mut c.s, bit, m)
+                        .map_err(abi(Some(o)))?;
+                    let v = c.s.nz(v)?;
+                    any = c.s.op2(Op::LogicalOr, c.s.t.bool, any, v)?;
+                }
+                let value = c.lane_mask(o, any)?;
+                c.dst64(o, i, d, value)?;
+                c.set_scc(any)?;
+                // salu_end marks the mask Lane and SCC Any; no whole-wave reduction.
+                c.lane_read = true;
+                return Ok(());
+            }
+        }
+    }
     let (u32, u64) = (c.s.t.u32, c.s.u64());
     if let Some(op) = name.strip_suffix("_saveexec_b64") {
         let s = c.src64(o, i, s0, Wide::Zero)?;

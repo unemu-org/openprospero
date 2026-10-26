@@ -581,7 +581,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// Guide 3.6.1 and `op-3yj.1`: a register outside the wave's allocation.
-    fn check(&self, r: StateReg) -> CResult<()> {
+    pub(crate) fn check(&self, r: StateReg) -> CResult<()> {
         match r {
             StateReg::Sgpr(n) if u32::from(n) >= self.launch.sgprs => {
                 Err(self.err("SGPR outside the wave's allocation"))

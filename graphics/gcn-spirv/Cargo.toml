@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 opgpu-gcn = { path = "../gcn" }
+opgpu-drawstate = { path = "../drawstate" }
+opgpu-surface = { path = "../surface" }
+opgpu-tiling = { path = "../tiling" }
 # SPIR-V builder (Apache-2.0; design decision O-4, chapter 09). Pinned: Cargo.lock is not kept.
 rspirv = "=0.13.0"
 

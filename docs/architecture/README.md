@@ -58,7 +58,7 @@ Since S02 (owner decision 2026-10-17), spike code is **not merged** into `main`:
 | Directory | State | Hardening |
 |---|---|---|
 | `graphics/{tiling,pm4,drawstate,surface,gcn}` | target (port of ADR-008, two reviews, oracles AddrLib/Mesa/LLVM) | — |
-| `graphics/gcn-spirv` | target (ports 8a–8d with review; 8e images, 8f LDS open) | — |
+| `graphics/gcn-spirv` | target (ports 8a–8e with review; 8f LDS open) | — |
 | `graphics/vulkan` | target (op-xe1.6; the only unsafe Vulkan code; two independent review rounds, `docs/research/t5-draws.md`) | — |
 | `graphics/runtime` (`opgpu` binary) | target (op-xe1.1–.3 no-draw executor, op-xe1.5 scanout presenter, op-xe1.6 first draws, reviewed) | UI draw classes and images (8e) in progress |
 | `kernel/sys/compat/{orbis,sce}`: sysvec, syscalls, `imgact_sce`, 601, `sce_vm`, `sce_event` | target (hardened `op-5xv.6`, log `docs/research/harden-personality.md`) | — |

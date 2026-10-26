@@ -171,6 +171,16 @@ pub enum Fault {
     /// this one stopped at its next loop iteration or subroutine return (port 8d review
     /// round 3, C2: the interpreter stops the whole wave at a fault).
     Wave,
+    /// T#/S# words did not match the draw's admitted catalogue. The runtime must
+    /// discard the draw and report the descriptor, never substitute a binding.
+    ImageDescriptor,
+    /// An implicit image operation needs a complete executing quad.
+    ImageQuad,
+    /// Coordinates or LOD are outside the admitted finite arithmetic domain.
+    ImageCoordinate,
+    /// Reserved ABI bit from the original strict LOD profile. General finite
+    /// quad gradients now use the documented software precision model.
+    ImageLod,
 }
 
 impl Fault {
@@ -186,6 +196,10 @@ impl Fault {
             Fault::Format => 64,
             Fault::Wave => 128,
             Fault::Interp => 256,
+            Fault::ImageDescriptor => 1 << 11,
+            Fault::ImageQuad => 1 << 12,
+            Fault::ImageCoordinate => 1 << 13,
+            Fault::ImageLod => 1 << 14,
         }
     }
 }
@@ -254,6 +268,29 @@ pub trait State {
 /// the block the recompiler has selected in [`Spv::b`]; `begin` and `entry` run outside
 /// any function.
 pub trait HostAbi {
+    /// Draw-time catalogue of admitted raw T#/S# values, copied into the compilation
+    /// key. The shader still reads and compares its SGPR words on every MIMG. Memory
+    /// remains the guest mirror accessed through `mem_word`; there are no VkImages.
+    /// See `image::Resource::new` and `image::Sampler::new` for admission errors.
+    fn images(&mut self, _offset: usize) -> Result<crate::image::Bindings, AbiError> {
+        Err(AbiError::Unsupported(
+            "image descriptor catalogue (port 8e)",
+        ))
+    }
+
+    /// Broadcast a u32 from quad member `member` (0..3). The ABI must guarantee
+    /// GCN quad order: (x,y), (x+1,y), (x,y+1), (x+1,y+1), including raster helper
+    /// invocations. It must refuse a stage/launch without this guarantee. This
+    /// is a quad operation, never a wave64 subgroup-size assumption. It may be
+    /// called after a potential lane fault: it must not use a workgroup barrier.
+    fn quad_broadcast(
+        &mut self,
+        _spv: &mut Spv,
+        _value: Word,
+        _member: u32,
+    ) -> Result<Word, AbiError> {
+        Err(AbiError::Unsupported("GCN quad topology unavailable"))
+    }
     /// Whether every emitted invocation starts in EXEC. This is an explicit launch
     /// guarantee, not a default register value. It permits removing the old VGPR
     /// value of a predicated write until the first EXEC write. Sparse-wave ABIs
