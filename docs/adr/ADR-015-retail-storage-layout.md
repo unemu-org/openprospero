@@ -54,6 +54,15 @@ When a firmware component is found that depends on exFAT semantics or on content
 partitions that the first boot does not create, or when a retail probe measures sizes that the
 builder must follow.
 
+## Amendments
+
+- **2026-10-26, installation identity (op-mol.77, owner decision).** Before mini-syscore starts,
+  prison0 mounts `system_data` (`da0x9.crypt`) once, creates `.openprospero/openpsid` (16 random bytes as hex) if it
+  does not exist, hands the value to the kernel through the write-once native sysctl
+  `kern.sce.openpsid_seed`, and unmounts. The value survives reboots like the rest of the data
+  partition; a fresh data partition gives a new identity, as on a fresh console. A corrupt file is an
+  error, never a reason to regenerate. Chapter 07 describes the Orbis sysctls that return it.
+
 ## Sources
 
 - `docs/research/t2-syscore-av-socket.md` (mini-syscore boot), `docs/research/t2-retail-storage.md`.

@@ -251,7 +251,7 @@ ISO_MOUNT = ('s24iso=; for disk in $(sysctl -n kern.disks); do '
              'done; [ -n "$s24iso" ] && mount -t cd9660 -o ro "$s24iso" /mnt')
 
 
-def prepare_module(img, iso, d, module):
+def prepare_module(img, iso, d, module, *, devfs_rules=False):
     """Sony's loader requires boot preload: install only in a private overlay."""
     expected = hashlib.sha256(module.read_bytes()).hexdigest()
     overlay = d / "boot.qcow2"
@@ -266,8 +266,9 @@ def prepare_module(img, iso, d, module):
             c.expect(r"login: ", 900)
             c.send("root\r")
             c.expect(r"root@[^ ]+:~ # ", 120)
+            rules_install = "cp -f /mnt/devfs.rules /etc/devfs.rules && " if devfs_rules else ""
             c.send(ISO_MOUNT + " && "
-                   "cp -f /mnt/orbis.ko /boot/kernel/orbis.ko && umount /mnt && "
+                   "cp -f /mnt/orbis.ko /boot/kernel/orbis.ko && " + rules_install + "umount /mnt && "
                    "sync && installed=$(sha256 -q /boot/kernel/orbis.ko) && "
                    "printf '\\nS24-MODULE-INSTALLED %s\\n' \"$installed\"\r")
             installed = c.expect(r"(?m)^S24-MODULE-INSTALLED ([0-9a-f]{64})\r?\n", 120)
@@ -300,13 +301,19 @@ def result_sections(text, *, decode_trace=True):
 
 
 def guest_status(exit_code, transcript):
-    """A successful observation must also finish bounded jail cleanup."""
+    """Success requires bounded cleanup and an intact DTrace observation."""
     if exit_code:
         return f"guest script failed with exit {exit_code}; see setup.txt and results.log"
     cleanup = transcript.rsplit("=== teardown ===\n", 1)[-1] if "=== teardown ===\n" in transcript else ""
     if not re.search(r"^teardown-left=0$", cleanup, re.M) or not re.search(
             r"^teardown-status=0$", cleanup, re.M):
         return "guest teardown incomplete; see teardown.txt and results.log"
+    # Inspect observer stderr only: firmware text can mention unrelated errors,
+    # and normal buffer-size notices do not invalidate the measurement.
+    diagnostics = result_sections(transcript, decode_trace=False).get("trace_stderr", "")
+    if re.search(r"^dtrace:.*\b(?:drops?|error|fault|aborted|failed)\b",
+                 diagnostics, re.M | re.I):
+        return "DTrace observation incomplete; see trace.txt and results.log"
     return "ok"
 
 
@@ -394,8 +401,10 @@ def run(a):
     shutil.copy2(os.path.join(HERE, "syscore_guest.sh"), iso_dir / "guest.sh")
     shutil.copy2(os.path.join(HERE, "syscore_stacks.sh"), iso_dir / "stacks.sh")
     shutil.copy2(os.path.join(REPO, "tools/build/retail-storage-guest.sh"), iso_dir / "retail-storage.sh")
+    shutil.copy2(os.path.join(REPO, "tools/build/orbis-identity.sh"), iso_dir / "identity.sh")
     if a.module:
         shutil.copy2(a.module, iso_dir / "orbis.ko")
+        shutil.copy2(os.path.join(REPO, "config/devfs.orbis.rules"), iso_dir / "devfs.rules")
     if no_draw:
         shutil.copy2(a.opgpu_module, iso_dir / "opgpu.ko")
     evf_names = getattr(a, "evf_name", None) or evf_trace.DEFAULT_NAMES
@@ -427,7 +436,7 @@ def run(a):
         storage = retail_drives(getattr(a, "retail_dir", None) or Path(a.out, "image", "retail"))
     wait_free("boot")
     if a.module:
-        img = prepare_module(img, iso, d, a.module)
+        img = prepare_module(img, iso, d, a.module, devfs_rules=True)
     results = d / "results.log"
     env = dict(os.environ, RESULTS=str(results), IMAGE=str(img), PERSIST="0")
     # CPUID leaf 1 as measured on retail 11.00 (tests/experiments/t2_cpuid.expected: eax 0x00710f31,

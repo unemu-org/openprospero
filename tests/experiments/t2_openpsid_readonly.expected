@@ -1,0 +1,70 @@
+sce.openpsid begin value-selection 0 read-only 1 identifiers-redacted 1
+sce.openpsid lookup-enter name machdep.openpsid
+sce.openpsid lookup-return name machdep.openpsid rc 0 carry 0 len 8 guards 1 oid0 7 oid1 1076
+sce.openpsid size-enter name machdep.openpsid
+sce.openpsid size-return name machdep.openpsid rc 0 carry 0 len 16
+sce.openpsid lookup-enter name machdep.openpsid_for_sys
+sce.openpsid lookup-return name machdep.openpsid_for_sys rc 0 carry 0 len 8 guards 1 oid0 7 oid1 1075
+sce.openpsid size-enter name machdep.openpsid_for_sys
+sce.openpsid size-return name machdep.openpsid_for_sys rc 0 carry 0 len 16
+sce.openpsid end sequence-complete 1 value-selection 0
+sce.openpsid begin value-selection 1 read-only 1 identifiers-redacted 1
+sce.openpsid lookup-enter name machdep.openpsid
+sce.openpsid lookup-return name machdep.openpsid rc 0 carry 0 len 8 guards 1 oid0 7 oid1 1076
+sce.openpsid size-enter name machdep.openpsid
+sce.openpsid size-return name machdep.openpsid rc 0 carry 0 len 16
+sce.openpsid value-enter name machdep.openpsid case 0 capacity 0
+sce.openpsid value-return name machdep.openpsid case 0 rc 12 carry 1 len 0 guards 1 beyond-unchanged 1 equal-baseline -1
+sce.openpsid value-enter name machdep.openpsid case 1 capacity 1
+sce.openpsid value-return name machdep.openpsid case 1 rc 12 carry 1 len 1 guards 1 beyond-unchanged 1 equal-baseline -1
+sce.openpsid value-enter name machdep.openpsid case 2 capacity 15
+sce.openpsid value-return name machdep.openpsid case 2 rc 12 carry 1 len 15 guards 1 beyond-unchanged 1 equal-baseline -1
+sce.openpsid value-enter name machdep.openpsid case 3 capacity 16
+sce.openpsid value-return name machdep.openpsid case 3 rc 0 carry 0 len 16 guards 1 beyond-unchanged 1 equal-baseline -1
+sce.openpsid value-enter name machdep.openpsid case 4 capacity 17
+sce.openpsid value-return name machdep.openpsid case 4 rc 0 carry 0 len 16 guards 1 beyond-unchanged 1 equal-baseline 1
+sce.openpsid value-enter name machdep.openpsid case 5 capacity 32
+sce.openpsid value-return name machdep.openpsid case 5 rc 0 carry 0 len 16 guards 1 beyond-unchanged 1 equal-baseline 1
+sce.openpsid value-enter name machdep.openpsid case 6 capacity 16
+sce.openpsid value-return name machdep.openpsid case 6 rc 0 carry 0 len 16 guards 1 beyond-unchanged 1 equal-baseline 1
+sce.openpsid lookup-enter name machdep.openpsid_for_sys
+sce.openpsid lookup-return name machdep.openpsid_for_sys rc 0 carry 0 len 8 guards 1 oid0 7 oid1 1075
+sce.openpsid size-enter name machdep.openpsid_for_sys
+sce.openpsid size-return name machdep.openpsid_for_sys rc 0 carry 0 len 16
+sce.openpsid end sequence-complete 1 value-selection 1
+sce.openpsid begin value-selection 2 read-only 1 identifiers-redacted 1
+sce.openpsid lookup-enter name machdep.openpsid
+sce.openpsid lookup-return name machdep.openpsid rc 0 carry 0 len 8 guards 1 oid0 7 oid1 1076
+sce.openpsid size-enter name machdep.openpsid
+sce.openpsid size-return name machdep.openpsid rc 0 carry 0 len 16
+sce.openpsid lookup-enter name machdep.openpsid_for_sys
+sce.openpsid lookup-return name machdep.openpsid_for_sys rc 0 carry 0 len 8 guards 1 oid0 7 oid1 1075
+sce.openpsid size-enter name machdep.openpsid_for_sys
+sce.openpsid size-return name machdep.openpsid_for_sys rc 0 carry 0 len 16
+sce.openpsid value-enter name machdep.openpsid_for_sys case 0 capacity 0
+sce.openpsid value-return name machdep.openpsid_for_sys case 0 rc 12 carry 1 len 0 guards 1 beyond-unchanged 1 equal-baseline -1
+sce.openpsid value-enter name machdep.openpsid_for_sys case 1 capacity 1
+sce.openpsid value-return name machdep.openpsid_for_sys case 1 rc 12 carry 1 len 1 guards 1 beyond-unchanged 1 equal-baseline -1
+sce.openpsid value-enter name machdep.openpsid_for_sys case 2 capacity 15
+sce.openpsid value-return name machdep.openpsid_for_sys case 2 rc 12 carry 1 len 15 guards 1 beyond-unchanged 1 equal-baseline -1
+sce.openpsid value-enter name machdep.openpsid_for_sys case 3 capacity 16
+sce.openpsid value-return name machdep.openpsid_for_sys case 3 rc 0 carry 0 len 16 guards 1 beyond-unchanged 1 equal-baseline -1
+sce.openpsid value-enter name machdep.openpsid_for_sys case 4 capacity 17
+sce.openpsid value-return name machdep.openpsid_for_sys case 4 rc 0 carry 0 len 16 guards 1 beyond-unchanged 1 equal-baseline 1
+sce.openpsid value-enter name machdep.openpsid_for_sys case 5 capacity 32
+sce.openpsid value-return name machdep.openpsid_for_sys case 5 rc 0 carry 0 len 16 guards 1 beyond-unchanged 1 equal-baseline 1
+sce.openpsid value-enter name machdep.openpsid_for_sys case 6 capacity 16
+sce.openpsid value-return name machdep.openpsid_for_sys case 6 rc 0 carry 0 len 16 guards 1 beyond-unchanged 1 equal-baseline 1
+sce.openpsid end sequence-complete 1 value-selection 2
+sce.openpsid begin value-selection 3 read-only 1 identifiers-redacted 1
+sce.openpsid lookup-enter name machdep.openpsid
+sce.openpsid lookup-return name machdep.openpsid rc 0 carry 0 len 8 guards 1 oid0 7 oid1 1076
+sce.openpsid size-enter name machdep.openpsid
+sce.openpsid size-return name machdep.openpsid rc 0 carry 0 len 16
+sce.openpsid lookup-enter name machdep.openpsid_for_sys
+sce.openpsid lookup-return name machdep.openpsid_for_sys rc 0 carry 0 len 8 guards 1 oid0 7 oid1 1075
+sce.openpsid size-enter name machdep.openpsid_for_sys
+sce.openpsid size-return name machdep.openpsid_for_sys rc 0 carry 0 len 16
+sce.openpsid compare-enter own-buffers 1
+sce.openpsid compare-return public-rc 0 public-carry 0 public-len 16 system-rc 0 system-carry 0 system-len 16 guards 1 equal 1
+sce.openpsid end sequence-complete 1 value-selection 3

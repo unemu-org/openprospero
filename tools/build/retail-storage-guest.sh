@@ -1,6 +1,7 @@
 #!/bin/sh
 # ADR-015, prison0 only: discover private providers by exact QEMU serial.
-# No provider is selected by disk number, and no filesystem is mounted here.
+# No provider is selected by disk number. Only our installation state is
+# prepared on system_data, then unmounted before mini-syscore takes over.
 set -eu
 kldload -n geom_label
 jroot=/jails/sony
@@ -37,6 +38,24 @@ for name in da0x4.crypt da0x5.crypt da0x0.crypt da0x1.crypt da0x9.crypt \
     diskinfo "/dev/label/$name"
     echo "retail-provider $name serial=op-$name provider=$found"
 done
+# First-boot synthetic identity lives on the actual persistent data provider,
+# not the jail's root underlay or a build-time firmware copy. Startup is still
+# single-owner here: mini-syscore has not started or mounted these filesystems.
+identity_mount=$(mktemp -d /tmp/orbis-identity.XXXXXX)
+identity_mounted=0
+identity_cleanup() {
+    if [ "$identity_mounted" = 1 ]; then umount "$identity_mount" || return 1; fi
+    rmdir "$identity_mount"
+}
+trap identity_cleanup EXIT
+trap 'exit 1' HUP INT TERM
+mount -t ufs /dev/label/da0x9.crypt "$identity_mount"
+identity_mounted=1
+sh "$(dirname "$0")/identity.sh" "$identity_mount"
+umount "$identity_mount"
+identity_mounted=0
+rmdir "$identity_mount"
+trap - EXIT HUP INT TERM
 devfs rule -s 100 add path iccnvs4 unhide
 devfs -m "$jroot/dev" rule -s 100 applyset
 for dir in system system_ex preinst preinst2 system_data user eap_user update system_tmp; do

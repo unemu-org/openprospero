@@ -59,7 +59,24 @@ static unsigned int atomic_load_acq_int(volatile unsigned int *p) { return *p; }
 static int atomic_cmpset_int(volatile unsigned int *p, unsigned int old, unsigned int val) {
  if (*p != old) return 0; *p=val; return 1;
 }
-struct thread { struct proc *td_proc; };
+static int sce_mutex_depth;
+struct thread { struct proc *td_proc; void *td_ucred; };
+struct mtx { int locked; };
+#define MTX_DEF 0
+#define MTX_SYSINIT(name, ptr, desc, flags)
+#define SYSCTL_DECL(name)
+#define SYSCTL_PROC(...)
+struct sysctl_req { struct thread *td; const void *newptr; size_t newlen; };
+#define SYSCTL_HANDLER_ARGS void *oidp, void *arg1, int arg2, struct sysctl_req *req
+static int jailed(void *cred) { return cred != NULL; }
+static void mtx_lock(struct mtx *m) { assert(!m->locked); m->locked=1; sce_mutex_depth++; }
+static void mtx_unlock(struct mtx *m) { assert(m->locked); m->locked=0; sce_mutex_depth--; }
+static int sysctl_handle_string(void *oidp, char *buf, int capacity, struct sysctl_req *req) {
+ (void)oidp;
+ if (!req->newptr || (uintptr_t)req->newptr<4096) return EFAULT;
+ if (req->newlen>=(size_t)capacity) return EINVAL;
+ memcpy(buf,req->newptr,req->newlen); buf[req->newlen]=0; return 0;
+}
 struct orbis_sysctl_args {
  const int *name; unsigned int namelen; void *old; size_t *oldlenp;
  const void *new; size_t newlen;
@@ -91,12 +108,12 @@ static void arc4random_buf(void *buf, size_t n) {
 }
 static void explicit_bzero(void *buf, size_t n) { memset(buf,0,n); }
 static int copyin(const void *src, void *dst, size_t n) {
- if (proc_locked || sce_locked) return 900;
+ if (proc_locked || sce_locked || sce_mutex_depth) return 900;
  if ((uintptr_t)src < 4096) return EFAULT;
  memcpy(dst,src,n); return 0;
 }
 static int copyout(const void *src, void *dst, size_t n) {
- if (proc_locked || sce_locked) return 900;
+ if (proc_locked || sce_locked || sce_mutex_depth) return 900;
  if ((uintptr_t)dst < 4096) return EFAULT;
  memcpy(dst,src,n); return 0;
 }
@@ -161,6 +178,7 @@ static int kernel_sysctl(struct thread *td, int *name, unsigned int namelen,
 """
 API = r"""
 void reset(void) {
+ sce_openpsid_ready=false; memset(sce_openpsid,0,sizeof(sce_openpsid));
  memset(&self_state,0,sizeof(self_state)); memset(&other_state,0,sizeof(other_state));
  self_exec.compiled_sdk_version=0x01000051; other_exec.compiled_sdk_version=0x07508001;
  self_aspace=(struct sce_aspace){.exec=&self_exec};
@@ -181,9 +199,14 @@ void policy(int err, int dying, int absent) {
 void pattern(int val) { memset(other_state.appinfo,val,sizeof(other_state.appinfo)); }
 void no_param(void) { other_exec.compiled_sdk_version=0; }
 int call(struct orbis_sysctl_args *ap) {
- struct thread td={&self_proc}; int r=sys_orbis_sysctl(&td,ap);
+ struct thread td={.td_proc=&self_proc}; int r=sys_orbis_sysctl(&td,ap);
  if (proc_locked || sce_locked || self_state.refs || other_state.refs) return 901;
  return r;
+}
+int seed(const char *hex, size_t len, int prison) {
+ struct thread td={.td_proc=&self_proc,.td_ucred=prison ? &self_proc : NULL};
+ struct sysctl_req req={.td=&td,.newptr=hex,.newlen=len};
+ return sce_openpsid_seed(NULL,NULL,0,&req);
 }
 int delegated(void) { return native_calls; }
 int replacements(void) { return write_locks; }
@@ -214,11 +237,12 @@ class SonySysctl(unittest.TestCase):
         path = Path(cls.tmp.name)
         (path / 'test.c').write_text(SHIM + src + API)
         cc = os.environ.get('CC') or shutil.which('clang')
-        subprocess.run([cc, '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
+        subprocess.run([cc, '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                         '-I', str(REPO / 'kernel/sys'), str(path / 'test.c'),
                         '-o', str(path / 'test.so')], check=True, capture_output=True)
         cls.lib = C.CDLL(str(path / 'test.so'))
         cls.lib.call.argtypes = [C.POINTER(Args)]
+        cls.lib.seed.argtypes = [C.c_char_p, C.c_size_t, C.c_int]
         cls.lib.last_trace.restype = C.c_char_p
 
     def setUp(self):
@@ -237,6 +261,54 @@ class SonySysctl(unittest.TestCase):
             self.assertEqual(buf.raw[:len(data)], data)
             self.assertEqual(buf.raw[len(data)], 0xa5)
         return rc, n.value, buf.raw
+
+    def test_openpsid_measured_sizes_and_no_partial_copy(self):
+        identity = bytes(range(16))  # own test value, never a retail ID
+        self.assertEqual(self.lib.seed(identity.hex().encode(), 32, 0), 0)
+        for title in (0, 1):
+            self.lib.set_title(title)
+            for oid, name in ((1075, b'machdep.openpsid_for_sys'),
+                              (1076, b'machdep.openpsid')):
+                mib = [7, oid]
+                self.assertEqual(self.invoke([0, 3], new=name,
+                    data=bytes((C.c_int*2)(*mib)))[:2], (0, 8))
+                for cap in (0, 1, 15, 16, 17, 32):
+                    rc, n, buf = self.invoke(mib, size=cap)
+                    if cap < 16:
+                        self.assertEqual((rc, n, buf[:80]),
+                                         (errno.ENOMEM, cap, b'\xa5'*80))
+                    else:
+                        self.assertEqual((rc, n, buf[:80]),
+                                         (0, 16, identity+b'\xa5'*64))
+                    self.assertEqual(self.invoke(mib, size=cap, old=False)[:2], (0, 16))
+                self.assertEqual(self.invoke(mib, old=False, length=False)[0], 0)
+                self.assertEqual(self.invoke(mib, length=False)[0], errno.ENOMEM)
+                self.assertEqual(self.invoke(mib+[0])[0], errno.EINVAL)
+                for shape in (mib, mib+[0]):
+                    for new, n in ((b'', 0), (b'X'*16, 16), (None, 16)):
+                        rc, size, buf = self.invoke(shape, new=new, newlen=n)
+                        self.assertEqual((rc, size, buf[:80]), (errno.EPERM, 80, b'\xa5'*80))
+                name = (C.c_int*2)(*mib)
+                length = C.c_size_t(16)
+                self.assertEqual(self.lib.call(C.byref(Args(name,2,1,C.pointer(length),None,0))), errno.EFAULT)
+                self.assertEqual(length.value, 16)
+        self.assertEqual(self.lib.signalled(), 0)
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_openpsid_handoff_fail_closed_and_write_once(self):
+        # Size metadata works before handoff, but no synthetic zeros escape.
+        self.assertEqual(self.invoke([7,1076], old=False)[:2], (0,16))
+        rc, n, buf = self.invoke([7,1076])
+        self.assertEqual((rc,n,buf[:80]), (errno.ENXIO,80,b'\xa5'*80))
+        good = b'0123456789abcdef0123456789abcdef'
+        for bad in (b'', b'0'*31, b'g'*32, b'0'*33, b'0'*31+b'G'):
+            self.assertEqual(self.lib.seed(bad,len(bad),0), errno.EINVAL)
+        self.assertEqual(self.lib.seed(good,32,1), errno.EPERM)
+        self.assertEqual(self.lib.seed(None,0,0), errno.EPERM)
+        self.assertEqual(self.lib.seed(good,32,0), 0)
+        self.assertEqual(self.lib.seed(good,32,0), 0)
+        self.assertEqual(self.lib.seed(b'0'*32,32,0), errno.EBUSY)
+        self.assertEqual(self.invoke([7,1075], data=bytes.fromhex(good.decode()))[:2], (0,16))
 
     def test_values_sizes_prefixes_and_queries(self):
         for mib, data in (([1, 14, 35, 10], bytes(72)), ([1, 14, 41], bytes(4)),
@@ -431,7 +503,7 @@ class SonySysctl(unittest.TestCase):
                                                               [1, 0x53434503],
                                                               [1, 0x53434504],
                                                               [1, 0x53434505], [6, 7],
-                                                              [7, 0x53434502],
+                                                              [7, 1075], [7, 1076], [7, 0x53434502],
                                                               [7, 0x53434506],
                                                               *[[7, 0x53434507, 0, i] for i in range(3)],
                                                               [7, 0x53434508]]
@@ -457,7 +529,7 @@ class SonySysctl(unittest.TestCase):
             self.assertEqual(self.invoke([0, op, 1, 0x53434504],
                                          data=bytes.fromhex('0100000005454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 1, 0x53434505],
-                                         data=bytes.fromhex('0700000002454353'))[0], 0)
+                                         data=bytes.fromhex('0700000033040000'))[0], 0)
             self.assertEqual(self.invoke([0, op, 7, 0x53434502],
                                          data=bytes.fromhex('0700000006454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 7, 0x53434508])[0], errno.ENOENT)
@@ -673,6 +745,7 @@ class FreeBSDCompilation(unittest.TestCase):
                      ['-D_KERNEL', '-DKLD_MODULE', '-Wno-unused-parameter']),
                     ('tests/orbis/images/sysctl_sony.c', []),
                     ('tests/orbis/images/appinfo_write.c', []),
+                    ('tests/orbis/images/openpsid.c', []),
                     ('tests/orbis/images/sysctl_sony_native.c', [])):
                 with self.subTest(source=source):
                     result = subprocess.run([*common, *flags, str(REPO / source)],

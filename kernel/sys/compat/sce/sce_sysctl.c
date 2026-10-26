@@ -1,7 +1,8 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Orbis 202 adapter. Never registers native sysctl nodes. In particular
+ * Orbis 202 adapter. Sony leaves are never registered in the native tree;
+ * kern.sce.openpsid_seed is a native-only installation-state handoff. In particular
  * Sony 1.14.35/36.pid must not reach FreeBSD's KERN_PROC_ENV/AUXV. Appinfo writes
  * affect only visible Sony process state (t2-appinfo-write.md). Boot-mode
  * writes are rejected and logged (t2-bootmode.md). Other writes
@@ -12,6 +13,8 @@
  */
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/jail.h>
+#include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
@@ -87,6 +90,12 @@ static const struct sce_sysctl_oid {
 	{ { CTL_MACHDEP, SCE_MACHDEP_IDPS }, 2,
 	    "machdep.idps", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "S", "Orbis console IDPS (16 bytes; retail CEX product code)" },
+	{ { CTL_MACHDEP, SCE_MACHDEP_OPENPSID_SYS }, 2,
+	    "machdep.openpsid_for_sys", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "S", "Synthetic installation OpenPSID (16 bytes)" },
+	{ { CTL_MACHDEP, SCE_MACHDEP_OPENPSID }, 2,
+	    "machdep.openpsid", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "S", "Synthetic installation OpenPSID (16 bytes)" },
 	{ { CTL_KERN, SCE_KERN_RNG_PSEUDO }, 2,
 	    "kern.rng_pseudo", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "S", "Orbis pseudo-random bytes (up to 64 per read)" },
@@ -128,6 +137,101 @@ static const struct sce_sysctl_oid {
 static const uint8_t sce_idps[SCE_MACHDEP_IDPS_SIZE] = {
 	[4] = 0x01, [5] = 0x83,
 };
+
+/* Owner policy 2026-10-26: generated once on persistent data, supplied by
+ * prison0 before Sony startup. No boot-random fallback or real console ID.
+ * MEASURED (t2_openpsid_readonly.expected): both names return one value.
+ * The native write-only handoff is not an Orbis setter. No PRISON/ANYBODY
+ * flags: native privilege checks apply, and jailed callers are refused even
+ * if subsequently granted other sysctl privileges. Idempotent same-value
+ * handoff permits startup retries; replacement is forbidden until reboot. */
+static struct mtx sce_openpsid_mtx;
+MTX_SYSINIT(sce_openpsid_mtx, &sce_openpsid_mtx, "sce OpenPSID", MTX_DEF);
+static uint8_t sce_openpsid[SCE_OPENPSID_SIZE];
+static bool sce_openpsid_ready;
+
+static int
+sce_openpsid_seed(SYSCTL_HANDLER_ARGS)
+{
+	char hex[SCE_OPENPSID_SIZE * 2 + 1];
+	uint8_t value[SCE_OPENPSID_SIZE];
+	int error, nibble;
+
+	if (jailed(req->td->td_ucred) || req->newptr == NULL)
+		return (EPERM);
+	memset(hex, 0, sizeof(hex));
+	error = sysctl_handle_string(oidp, hex, sizeof(hex), req);
+	if (error != 0)
+		return (error);
+	if (strlen(hex) != sizeof(hex) - 1)
+		return (EINVAL);
+	memset(value, 0, sizeof(value));
+	for (u_int i = 0; i < sizeof(hex) - 1; i++) {
+		if (hex[i] >= '0' && hex[i] <= '9')
+			nibble = hex[i] - '0';
+		else if (hex[i] >= 'a' && hex[i] <= 'f')
+			nibble = hex[i] - 'a' + 10;
+		else {
+			error = EINVAL;
+			goto out;
+		}
+		value[i / 2] |= nibble << (i % 2 == 0 ? 4 : 0);
+	}
+	mtx_lock(&sce_openpsid_mtx);
+	if (sce_openpsid_ready && memcmp(sce_openpsid, value, sizeof(value)) != 0)
+		error = EBUSY;
+	else {
+		memcpy(sce_openpsid, value, sizeof(value));
+		sce_openpsid_ready = true;
+	}
+	mtx_unlock(&sce_openpsid_mtx);
+out:
+	explicit_bzero(value, sizeof(value));
+	explicit_bzero(hex, sizeof(hex));
+	return (error);
+}
+
+SYSCTL_DECL(_kern_sce);
+SYSCTL_PROC(_kern_sce, OID_AUTO, openpsid_seed,
+    CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_MPSAFE, NULL, 0,
+    sce_openpsid_seed, "A", "Write-once synthetic installation identity handoff");
+
+/* Unlike the general sysctl prefix-copy helper, MEASURED short OpenPSID
+ * reads return ENOMEM without changing any byte or oldlen. No additional
+ * title gate is imposed: retail title/ShellUI privilege policy is unmeasured.
+ * Do not copy the measured IDPS title SIGSYS policy onto a different leaf. */
+static int
+sce_sysctl_openpsid(struct orbis_sysctl_args *uap)
+{
+	uint8_t value[SCE_OPENPSID_SIZE];
+	size_t len;
+	int error;
+
+	len = 0;
+	if (uap->oldlenp != NULL) {
+		error = copyin(uap->oldlenp, &len, sizeof(len));
+		if (error != 0)
+			return (error);
+	}
+	if (uap->old == NULL)
+		return (sce_sysctl_out(uap, NULL, sizeof(value)));
+	if (len < sizeof(value))
+		return (ENOMEM);
+	mtx_lock(&sce_openpsid_mtx);
+	if (!sce_openpsid_ready) {
+		mtx_unlock(&sce_openpsid_mtx);
+		return (ENXIO);
+	}
+	memcpy(value, sce_openpsid, sizeof(value));
+	mtx_unlock(&sce_openpsid_mtx);
+	error = copyout(value, uap->old, sizeof(value));
+	if (error == 0 && uap->oldlenp != NULL) {
+		len = sizeof(value);
+		error = copyout(&len, uap->oldlenp, sizeof(len));
+	}
+	explicit_bzero(value, sizeof(value));
+	return (error);
+}
 
 /*
  * kern.rng_pseudo (op-mol.4, docs/research/m3-sysctl-sony.md). READ: every
@@ -503,6 +607,15 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 				return (EINVAL);
 			return (sce_sysctl_out(uap, empty, sizeof(empty)));
 		}
+	}
+	/* Shadow both measured OIDs, including writes and malformed descendants. */
+	if (name[0] == CTL_MACHDEP &&
+	    (name[1] == SCE_MACHDEP_OPENPSID || name[1] == SCE_MACHDEP_OPENPSID_SYS)) {
+		if (uap->new != NULL || uap->newlen != 0)
+			return (EPERM);
+		if (uap->namelen != 2)
+			return (EINVAL);
+		return (sce_sysctl_openpsid(uap));
 	}
 	/* Other writes retain native jail/privilege checks. */
 	if (uap->new != NULL || uap->newlen != 0)

@@ -14,7 +14,7 @@ class FullTrace(unittest.TestCase):
         script = syscore_trace.compose(False, False)
         for name in ("suspend", "resume", "get"):
             self.assertEqual(script.count(f'probefunc == "orbis_thr_{name}_ucontext"'),
-                             3 if name == "get" else 2)
+                             4 if name == "get" else 2)
         self.assertIn('thread-context enter %s caller %d target %d', script)
         self.assertIn('thread-context return %s caller %d target %d result %d errno %d', script)
 

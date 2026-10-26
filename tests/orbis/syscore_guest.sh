@@ -104,6 +104,8 @@ for w in $WORKAROUNDS; do
 done
 if [ "$LAUNCH" = mini ]; then
     sh /mnt/retail-storage.sh || exit 1
+else
+    sh /mnt/identity.sh /system_data || exit 1
 fi
 ls -la $J/dev | head -40
 JID=$(jls -j sony jid)
@@ -121,6 +123,35 @@ cat > $R/trace.d <<'EOF'
 #pragma D option dynvarsize=32m
 #pragma D option strsize=256
 BEGIN { t0 = timestamp; printf("S24-DT-READY\n"); }
+/* Startup causality: only ShellUI's stdout/stderr, bounded to 256 bytes per
+ * write and 1024 records split across CPUs. Hex payload stays in run artifacts;
+ * retain original length so truncation is explicit. Never symbolize each log. */
+syscall:orbis:write:entry
+/execname == "eboot.bin" && (arg0 == 1 || arg0 == 2) && arg2 > 0 &&
+ ui_log_records[cpu] < 1024 / $1/ {
+ ui_log_records[cpu]++;
+ this->ui_log_size = arg2 < 256 ? arg2 : 256;
+ printf("%6d %d %s ui-log tid %d fd %d bytes %d captured %d\n",
+     (timestamp-t0)/1000000, pid, execname, tid, arg0, arg2, this->ui_log_size);
+ tracemem(copyin(arg1, this->ui_log_size), 256, this->ui_log_size);
+}
+syscall:orbis::entry /execname == "eboot.bin" && probefunc == "#75"/ {
+ printf("%6d %d %s madvise-source tid %d addr 0x%x len 0x%x advice %d rip 0x%x\n",
+     (timestamp-t0)/1000000, pid, execname, tid,
+     uregs[R_RDI], uregs[R_RSI], (int)uregs[R_RDX], uregs[R_RIP]);
+ ustack(12);
+}
+syscall:orbis:open:entry
+/execname == "eboot.bin" && copyinstr(arg0) == "/dev/sshot"/ {
+ printf("%6d %d %s sshot-open-source tid %d\n", (timestamp-t0)/1000000, pid, execname, tid);
+ ustack(12);
+}
+syscall:orbis:orbis_thr_suspend_ucontext:entry
+/execname == "eboot.bin" && !ui_first_suspend[pid, tid]/ {
+ ui_first_suspend[pid, tid] = 1;
+ printf("%6d %d %s first-suspend-source tid %d\n", (timestamp-t0)/1000000, pid, execname, tid);
+ ustack(12);
+}
 syscall:orbis:dynlib_process_needed_and_relocate:entry /execname == "SceShellCore"/ {
 	printf("%6d %d %s startup-599\n", (timestamp-t0)/1000000, pid, execname);
 }
@@ -159,6 +190,41 @@ syscall:orbis::entry {
 /* The old stat decoder elides arguments; use the actual userspace register. */
 syscall:orbis::entry /probefunc == "compat11.stat"/ { self->a0 = uregs[R_RDI]; }
 syscall:orbis::entry { @calls[execname, probefunc] = count(); }
+/* Heartbeat diagnosis: process totals merge the collector with its workers.
+ * Keep exhaustive per-thread counts/results and sampled on-CPU PCs. Avoid
+ * hot-path ustack symbolization of the large anonymous Mono module set. */
+syscall:orbis::entry /execname == "eboot.bin"/ {
+ @ui_calls[pid, tid, probefunc] = count();
+}
+syscall:orbis::return /execname == "eboot.bin"/ {
+ @ui_returns[pid, tid, probefunc, errno] = count();
+}
+profile-19 /execname == "eboot.bin"/ {
+ @ui_cpu[pid, tid, arg1 == 0] = count();
+}
+profile-19 /execname == "eboot.bin" && arg1 != 0 &&
+ stringof(curthread->td_name) == "SceShellUIMain"/ {
+ @ui_pcs[pid, tid, arg1] = count();
+}
+/* Successful 634 copies a stable 11.00 context. Print only scalar GPRs,
+ * at most four snapshots per caller/target. No bytes or stack symbolization.
+ * Offsets are established in t2-thread-suspend.md; no native CTF layout. */
+syscall:orbis::return
+/execname == "eboot.bin" && probefunc == "orbis_thr_get_ucontext" &&
+ errno == 0 && ui_context_seen[pid, tid, self->a0] < 4/ {
+ ui_context_seen[pid, tid, self->a0]++;
+ this->ui_context = (uint64_t *)copyin(self->a1, 0x100);
+ printf("%6d %d %s ui-context caller %d target %d rip 0x%x rsp 0x%x rbp 0x%x rax 0x%x rdi 0x%x rsi 0x%x\n",
+     (timestamp-t0)/1000000, pid, execname, tid, self->a0,
+     this->ui_context[28], this->ui_context[31], this->ui_context[17],
+     this->ui_context[15], this->ui_context[9], this->ui_context[10]);
+}
+END {
+ printa("ui-call-count pid %d tid %d syscall %s count %@d\n", @ui_calls);
+ printa("ui-return-count pid %d tid %d syscall %s errno %d count %@d\n", @ui_returns);
+ printa("ui-cpu-samples pid %d tid %d kernel %d count %@d\n", @ui_cpu);
+ printa("ui-pc pid %d tid %d pc 0x%x count %@d\n", @ui_pcs);
+}
 /* Record admissions as well as failures: a pending 632 never has a return
  * record. The caller TID must not be mistaken for the suspended target. */
 syscall:orbis::entry
@@ -295,6 +361,18 @@ syscall:orbis::return /self->sem/ {
 	printf("%6d %d %s sema %s = %d errno %d\n", (timestamp - t0) / 1000000, pid, execname,
 	    probefunc, (int)arg0, errno);
 }
+/* Identity causality: successful/failed reads and metadata only, never bytes. */
+syscall:orbis:orbis_sysctl:entry /arg1 == 2/ {
+ this->identity_mib = (int *)copyin(arg0, 8);
+ self->identity_oid = this->identity_mib[0] == 7 &&
+     (this->identity_mib[1] == 1075 || this->identity_mib[1] == 1076) ?
+     this->identity_mib[1] : 0;
+}
+syscall:orbis:orbis_sysctl:return /self->identity_oid != 0/ {
+ printf("%6d %d %s openpsid tid %d oid 7.%d result %d errno %d\n",
+     (timestamp-t0)/1000000, pid, execname, tid, self->identity_oid, (int)arg0, errno);
+ self->identity_oid = 0;
+}
 /* the MIB (first two levels) and, for name2oid, the name of a failed sysctl */
 syscall:orbis:orbis_sysctl:return /errno != 0/ {
 	this->m = (int *)copyin(self->a0, 8);
@@ -360,6 +438,20 @@ proc:::exit { printf("%6d %d %s proc exit reason %d\n", (timestamp - t0) / 10000
 proc:::signal-send /execname != "dtrace"/ {
 	printf("%6d %d %s signal-send %d to %d (%s)\n", (timestamp - t0) / 1000000, pid, execname,
 	    arg2, args[1]->p_pid, stringof(args[1]->p_comm));
+}
+/* Native FreeBSD trap admission, before Mono's handler consumes SIGSEGV.
+ * Saved user registers and stack identify the actual fault, not the later
+ * fatal-report signal. Bounded; no user code bytes are copied. */
+fbt::trapsignal:entry /execname == "eboot.bin" && ui_faults[pid] < 32/ {
+ ui_faults[pid]++;
+ this->ksi = (struct ksiginfo *)arg1;
+ printf("%6d %d %s ui-native-fault tid %d signal %d code %d address 0x%x rip 0x%x rsp 0x%x rax 0x%x rbx 0x%x rcx 0x%x rdx 0x%x rsi 0x%x rdi 0x%x\n",
+     (timestamp-t0)/1000000, pid, execname, tid,
+     this->ksi->ksi_info.si_signo, this->ksi->ksi_info.si_code,
+     (uint64_t)this->ksi->ksi_info.si_addr, uregs[R_RIP], uregs[R_RSP],
+     uregs[R_RAX], uregs[R_RBX], uregs[R_RCX], uregs[R_RDX],
+     uregs[R_RSI], uregs[R_RDI]);
+ ustack(24);
 }
 sce:::dynlib-map { printf("%6d %d %s map handle %d %s base 0x%x text 0x%x-0x%x\n",
 	    (timestamp - t0) / 1000000, arg0, execname, arg1, stringof(arg2), arg3, arg4, arg5); }

@@ -16,6 +16,10 @@
 /* machdep.idps (op-gf6.5): adapter-private MIB number as above, 16 bytes. */
 #define	SCE_MACHDEP_IDPS	0x53434502
 #define	SCE_MACHDEP_IDPS_SIZE	16
+/* MEASURED PS4 11.00, t2_openpsid_readonly.expected. */
+#define SCE_MACHDEP_OPENPSID_SYS 1075
+#define SCE_MACHDEP_OPENPSID 1076
+#define SCE_OPENPSID_SIZE 16
 /* kern.rng_pseudo (op-mol.4): adapter-private MIB number as above. Every
  * 11.00 caller READ asks for 64 bytes; a read returns at most this many. */
 #define	SCE_KERN_RNG_PSEUDO	0x53434503

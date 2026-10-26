@@ -33,6 +33,8 @@ add path av_control unhide
 add path mbus_av unhide
 # Inert scan-in registration; no capture producer.
 add path scanin unhide
+# ShellUI sshotlib open/close admission only; no capture operations.
+add path sshot unhide
 # Separate console and deci terminals: console ctty revocation must not revoke
 # children's deci stdio. Each base cat retains A and B, avoiding last close
 # during setup. Console ctty revocation still resets termios on its next open;

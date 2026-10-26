@@ -136,6 +136,18 @@ class MiniSyscoreLaunch(unittest.TestCase):
                     self.assertEqual("poweroff" in sent, not fail and actual == digest)
                     c.quit.assert_called_once()
 
+    def test_private_module_overlay_installs_matching_devfs_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            module = d / 'orbis.ko'
+            module.write_bytes(b'private module')
+            digest = hashlib.sha256(module.read_bytes()).hexdigest().encode()
+            with patch.object(s24.subprocess, 'run'), patch.object(s24, 'Console') as console:
+                console.return_value.expect.return_value = re.search(rb'([0-9a-f]{64})', digest)
+                s24.prepare_module(d/'base.raw', d/'config.iso', d, module, devfs_rules=True)
+            sent = ''.join(call.args[0] for call in console.return_value.send.call_args_list)
+            self.assertIn('cp -f /mnt/devfs.rules /etc/devfs.rules && umount /mnt', sent)
+
 
 class Teardown(unittest.TestCase):
     def test_observation_precedes_cleanup_and_supervisor_cannot_restart_clients(self):
@@ -219,6 +231,20 @@ sleep() { :; }
         self.assertEqual(s24.guest_status(0, text), 'ok')
         self.assertIn('exit 1', s24.guest_status(1, text))
         self.assertIn('teardown', s24.SECTIONS)
+
+    def test_successful_cleanup_cannot_hide_lost_or_aborted_observation(self):
+        text = ('=== terminal ===\ndtrace: error mentioned by firmware\n'
+                '=== teardown ===\nteardown-left=0\nteardown-status=0\n'
+                '=== trace_stderr ===\n')
+        self.assertEqual(s24.guest_status(0, text +
+                         'dtrace: buffer size lowered to 2m\n'), 'ok')
+        for diagnostic in ('dtrace: 1936715 drops on CPU 0',
+                           'dtrace: processing aborted: Abort due to systemic unresponsiveness',
+                           'dtrace: error on enabled probe ID 1: out of scratch space',
+                           'dtrace: failed to enable probe'):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertIn('DTrace observation incomplete',
+                              s24.guest_status(0, text + diagnostic + '\n'))
 
 
 if __name__ == "__main__":

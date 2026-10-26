@@ -960,6 +960,10 @@ override_reason = "adapter over FreeBSD's __sysctl: Sony names and hw.pagesize (
 proto = "int orbis_sysctl(_In_reads_(namelen) const int *name, u_int namelen, _Out_writes_bytes_opt_(*oldlenp) void *old, _Inout_opt_ size_t *oldlenp, _In_reads_bytes_opt_(newlen) const void *new, size_t newlen);"
 status = "partial"  # boot-mode reads are four-byte zero (MEASURED-CONSOLE 2026-10-24, op-mol.45; private MIB numbers ASSUMED), writes reject/log EOPNOTSUPP; appinfo zero default/system-only write policy ASSUMED (op-mol.16); ptc/trcmem unavailable; kern.rng_pseudo 64 B arc4random (READ, op-mol.4); native writes limited by the jail (op-gf6.24)
 test = "tests/orbis/images/sysctl_sony.c#Sony sysctl read contract"
+# op-mol.77: machdep.openpsid=7.1076 / openpsid_for_sys=7.1075: 16 bytes,
+# short reads ENOMEM/no copy/unchanged oldlen, size query 16 (MEASURED);
+# read-only; persistent random installation identity (OWNER policy). Same
+# value for both and unrestricted Orbis reads are ASSUMED pending probes.
 # op-mol.73: {1,14,36,pid} is a four-byte exec ProcParam SDK snapshot;
 # absent ProcParam => 0 (ASSUMED); see t2-sdkver-fscleaner.md.
 

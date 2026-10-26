@@ -18,6 +18,18 @@ unknown_ioctl = "Native FreeBSD behavior (ENOTTY for unsupported commands)"
 # No Sony-only device, alias, queue, ioctl emulation or event producer added.
 
 [[device]]
+name = "sshot"
+paths = ["/dev/sshot"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis screenshot descriptor admission and native isolation"
+open_mode = "READ ShellUI 11.00 sshotlib initializer opens O_RDWR; open/close only"
+isolation = "Orbis sysvec at open and driver operations; 0600 root:wheel ASSUMED policy; descriptors pin module lifetime; native generic ioctl exceptions as for NPDRM"
+unknown_ioctl = "ENOTTY for every command reaching driver; no screenshot capture, streams or mappings"
+# READ eboot module-relative +0xef490: opens /dev/sshot, no initializer ioctl.
+# First capture command +0xef59f is 0xc0709d01; intentionally unsupported.
+
+[[device]]
 name = "npdrm"
 paths = ["/dev/npdrm"]
 class = "sony"

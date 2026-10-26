@@ -1183,6 +1183,19 @@ def guest_checks(r, manifest):
                 and line_in(o, "ok   native admin assigned child survives Sony exec")
                 and not any(line.startswith("FAIL ") for line in o.splitlines()), o)
 
+    if r.group("openpsid"):
+        o = r.sh("sh /etc/identity.sh /system_data && "
+                 "sh /etc/identity.sh /system_data && "
+                 f"{J} ./openpsid; echo openpsid-rc=$?; "
+                 f"{J} sysctl -q kern.sce.openpsid_seed=00000000000000000000000000000000 "
+                 ">/dev/null 2>&1; echo openpsid-jailed-seed-rc=$?; "
+                 "sysctl -n machdep.openpsid >/dev/null 2>&1; echo openpsid-native-rc=$?")
+        r.image("tests/orbis/images/openpsid.c", o)
+        r.check("OpenPSID measured reads, persistent idempotent handoff and namespace isolation",
+                rc_of(o).get("openpsid-rc") == 0
+                and rc_of(o).get("openpsid-jailed-seed-rc") == 1
+                and rc_of(o).get("openpsid-native-rc") == 1 and "FAIL" not in o, o)
+
     if r.group("sysctl"):
         # op-gf6.9: no fork from Orbis; the native shell owns both processes.
         # The whole step runs in the jail: the native target ($$, the jailed sh) must be a process
@@ -1296,6 +1309,17 @@ def guest_checks(r, manifest):
                 and "ok   devctl sony reader received a host md event; disk stays hidden" in o
                 and "ok   devctl native reader received a host md event; disk stays hidden" in o
                 and "ok   devctl host and Sony share native semantics; no reader left open" in o, o)
+
+    if r.group("sshot"):
+        o = r.sh(f"timeout -k 2 10 {J} ./sshot; echo sshot-rc=$?;"
+                 " ./sshot_native; echo sshot-host-rc=$?;"
+                 f" {J} ./sshot_native; echo sshot-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/sshot", 20)
+        r.image("tests/orbis/images/sshot.c", o)
+        r.image("tests/orbis/images/sshot_native.c", o)
+        r.check("Orbis screenshot descriptor admission and native isolation",
+                dmem_ok(o, "sshot.c", "sshot-rc") and line_in(o, "600:0:0")
+                and all(rc_of(o).get(k) == 0 for k in ("sshot-host-rc", "sshot-native-rc")), o)
 
     if r.group("npdrm"):
         o = r.sh(f"timeout -k 2 10 {J} ./npdrm; echo npdrm-rc=$?;"

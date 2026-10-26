@@ -106,6 +106,7 @@ EOT
 add etc/jail.conf 0644 < "$REPO/tools/build/jail.conf"
 add etc/orbis-console 0644 < "$REPO/tools/build/orbis-console.sh"
 add etc/orbis-jail 0755 < "$REPO/tools/build/orbis-jail.sh"
+add etc/identity.sh 0644 < "$REPO/tools/build/orbis-identity.sh"
 # Load the named include after /etc/defaults/devfs.rules, before rc.d/jail mounts devfs.
 add etc/devfs.rules 0644 < "$REPO/config/devfs.orbis.rules"
 # Separate root mountpoint. Both directories must precede their contents in METALOG.

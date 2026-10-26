@@ -245,3 +245,14 @@ The identity walk of authinfo ends at the jail root also across a UFS-to-nullfs 
 unregisters AJM modules (0, 1, 7, 10 admitted, idle) without decoding; Sony POSIX shared memory is backed
 in 16 KiB units (audiod addresses past the first native page); Sony threads start with an initial
 FIFO/700 policy mapped onto the timeshare approximation (ASSUMED).
+
+**Amendment 2026-10-26 (op-mol.77, `docs/research/t2-shellui-heartbeat.md`):** ShellUI's static
+screenshot library opens `/dev/sshot` read-write at launch and aborts with an unhandled exception when
+the open fails. `/dev/sshot` is a boot-contract device: Orbis callers may open and close it; every
+ioctl, including the first capture command `0xc0709d01`, returns ENOTTY. Real capture is op-xe1.4.
+`machdep.openpsid` (7.1076) and `machdep.openpsid_for_sys` (7.1075) return one 16-byte synthetic
+installation identity (retail-measured: both names equal, NULL buffer gives 16, a buffer under 16 bytes
+gives ENOMEM with nothing written, `tests/experiments/t2_openpsid_readonly.expected`). Owner decision:
+the value is random, generated once at the installation's first boot on `system_data` (ADR-015
+amendment), never taken from a console. Title and ShellUI admission is unmeasured; every Orbis process
+may read it.
