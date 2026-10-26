@@ -2860,21 +2860,27 @@ nr = 632
 name = "thr_suspend_ucontext"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2130]"   # stub @0x2130 (no export)
 class = "sony"
-status = "missing"
+status = "partial"  # MEASURED t2_thread_suspend.expected: exclusive stop, duplicate EINVAL, self EDEADLK
+proto = "int orbis_thr_suspend_ucontext(long tid);"
+test = "tests/orbis/images/thread_suspend.c#632 user context suspension rejects self and missing threads"
 
 [[syscall]]
 nr = 633
 name = "thr_resume_ucontext"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2150]"   # stub @0x2150 (no export)
 class = "sony"
-status = "missing"
+status = "partial"  # MEASURED t2_thread_suspend.expected: release exclusive stop; absent/second resume EINVAL
+proto = "int orbis_thr_resume_ucontext(long tid);"
+test = "tests/orbis/images/thread_suspend.c#633 user context suspension resumes original frame and progress"
 
 [[syscall]]
 nr = 634
 name = "thr_get_ucontext"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2170]"   # stub @0x2170 (no export)
 class = "sony"
-status = "missing"
+status = "partial"  # 0x500 Sony context: READ GPR/FXSAVE; unknown bases/XSAVE tail zero
+proto = "int orbis_thr_get_ucontext(long tid, _Out_ void *context);"
+test = "tests/orbis/images/thread_suspend.c#634 user context suspension captures stable spin RIP RSP RBP all GPRs and XMM15"
 
 [[syscall]]
 nr = 635

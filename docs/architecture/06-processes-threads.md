@@ -105,6 +105,13 @@ the pthreads extensions that libkernel expects.
   - **Not done here.** Real FIFO/RR would need an `allow.sched_rt` hook (ADR-011). It is a separate bead, prioritised by whether this approximation is enough.
   - Research: `docs/research/t2-thr-new.md`.
 
+- **2026-10-26, Sony thread suspend, resume and context (op-mol.81).**
+  - **What uses it.** Mono's stop-the-world in ShellUI suspends every managed thread with syscall 632, reads its registers with 634 and resumes it with 633.
+  - **Retail (MEASURED, `tests/experiments/t2_thread_suspend.expected`).** Suspending a thread blocked in a syscall returns at once and does not interrupt its wait; a spinning thread is stopped in about 1 ms. A signalled object does not wake a suspended thread before 633. A nested suspend and a resume of a thread that is not suspended return EINVAL; suspending yourself returns EDEADLK.
+  - **Our implementation.** `kernel/sys/compat/sce/sce_thread_suspend.c` parks the target at its next return to user space through an AST. A thread asleep in a syscall counts as suspended immediately, and 634 returns the context published at syscall entry. A wait that ends while the thread is suspended does not return to user space before 633.
+  - **S24.** r98 runs to the end with no ShellUI thread left in `scesusp`.
+  - Research: `docs/research/t2-thread-suspend.md`.
+
 ## Sources
 
 - orbsdk `abi/orbis_abi.h`; orbis-compat README §2 (Sony pthreads: attributes as 8-byte pointers).

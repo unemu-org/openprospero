@@ -10,6 +10,14 @@ import syscore_trace
 
 
 class FullTrace(unittest.TestCase):
+    def test_thread_context_records_entry_return_and_caller_target_identity(self):
+        script = syscore_trace.compose(False, False)
+        for name in ("suspend", "resume", "get"):
+            self.assertEqual(script.count(f'probefunc == "orbis_thr_{name}_ucontext"'),
+                             3 if name == "get" else 2)
+        self.assertIn('thread-context enter %s caller %d target %d', script)
+        self.assertIn('thread-context return %s caller %d target %d result %d errno %d', script)
+
     def test_production_composition_and_pointer_types_all_modes(self):
         guest = (syscore_trace.HERE / 'syscore_guest.sh').read_text()
         base = guest.split("cat > $R/trace.d <<'EOF'\n", 1)[1].split('\nEOF\n', 1)[0] + '\n'

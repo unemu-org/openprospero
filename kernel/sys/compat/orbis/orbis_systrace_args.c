@@ -1826,6 +1826,28 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 6;
 		break;
 	}
+	/* orbis_thr_suspend_ucontext */
+	case 632: {
+		struct orbis_thr_suspend_ucontext_args *p = params;
+		iarg[a++] = p->tid; /* long */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_thr_resume_ucontext */
+	case 633: {
+		struct orbis_thr_resume_ucontext_args *p = params;
+		iarg[a++] = p->tid; /* long */
+		*n_args = 1;
+		break;
+	}
+	/* orbis_thr_get_ucontext */
+	case 634: {
+		struct orbis_thr_get_ucontext_args *p = params;
+		iarg[a++] = p->tid; /* long */
+		uarg[a++] = (intptr_t)p->context; /* void * */
+		*n_args = 2;
+		break;
+	}
 	/* dynlib_get_obj_member */
 	case 649: {
 		struct dynlib_get_obj_member_args *p = params;
@@ -4899,6 +4921,39 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_thr_suspend_ucontext */
+	case 632:
+		switch (ndx) {
+		case 0:
+			p = "long";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_thr_resume_ucontext */
+	case 633:
+		switch (ndx) {
+		case 0:
+			p = "long";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_thr_get_ucontext */
+	case 634:
+		switch (ndx) {
+		case 0:
+			p = "long";
+			break;
+		case 1:
+			p = "userland void *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* dynlib_get_obj_member */
 	case 649:
 		switch (ndx) {
@@ -6053,6 +6108,21 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_ipmimgr_call */
 	case 622:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_thr_suspend_ucontext */
+	case 632:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_thr_resume_ucontext */
+	case 633:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_thr_get_ucontext */
+	case 634:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

@@ -393,6 +393,16 @@ struct orbis_ipmimgr_call_args {
 	char args_size_l_[PADL_(size_t)]; size_t args_size; char args_size_r_[PADR_(size_t)];
 	char cookie_l_[PADL_(uint64_t)]; uint64_t cookie; char cookie_r_[PADR_(uint64_t)];
 };
+struct orbis_thr_suspend_ucontext_args {
+	char tid_l_[PADL_(long)]; long tid; char tid_r_[PADR_(long)];
+};
+struct orbis_thr_resume_ucontext_args {
+	char tid_l_[PADL_(long)]; long tid; char tid_r_[PADR_(long)];
+};
+struct orbis_thr_get_ucontext_args {
+	char tid_l_[PADL_(long)]; long tid; char tid_r_[PADR_(long)];
+	char context_l_[PADL_(void *)]; void * context; char context_r_[PADR_(void *)];
+};
 struct dynlib_get_obj_member_args {
 	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
 	char index_l_[PADL_(int)]; int index; char index_r_[PADR_(int)];
@@ -504,6 +514,9 @@ int	sys_orbis_budget_get_ptype(struct thread *, struct orbis_budget_get_ptype_ar
 int	sys_orbis_get_proc_type_info(struct thread *, struct orbis_get_proc_type_info_args *);
 int	sys_orbis_prepare_to_suspend_process(struct thread *, struct orbis_prepare_to_suspend_process_args *);
 int	sys_orbis_ipmimgr_call(struct thread *, struct orbis_ipmimgr_call_args *);
+int	sys_orbis_thr_suspend_ucontext(struct thread *, struct orbis_thr_suspend_ucontext_args *);
+int	sys_orbis_thr_resume_ucontext(struct thread *, struct orbis_thr_resume_ucontext_args *);
+int	sys_orbis_thr_get_ucontext(struct thread *, struct orbis_thr_get_ucontext_args *);
 int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args *);
 int	sys_orbis_budget_get_ptype_of_budget(struct thread *, struct orbis_budget_get_ptype_of_budget_args *);
 int	sys_orbis_prepare_to_resume_process(struct thread *, struct orbis_prepare_to_resume_process_args *);
@@ -645,6 +658,9 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_get_proc_type_info	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_prepare_to_suspend_process	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_ipmimgr_call	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_thr_suspend_ucontext	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_thr_resume_ucontext	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_thr_get_ucontext	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_obj_member	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get_ptype_of_budget	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_prepare_to_resume_process	AUE_NULL

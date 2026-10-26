@@ -1,0 +1,128 @@
+sce.thsusp firmware rc 0 version 11008001
+sce.thsusp begin own threads only; wrapper value is pthread rc errno snapshot; carry -1 unavailable; raw is a separate fresh trial; no enqueue proof; RIP outside labels unclassified
+sce.thsusp case.begin 1 kind user-spin backend wrapper signal_before_resume 0
+sce.thsusp case 1 stage resume-running nr 633 raw 0 value 22 carry -1 errno 22 us 5 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 1 stage suspend-first nr 632 raw 0 value 0 carry -1 errno 0 us 520 pending100ms 0 rescue 0 returned 0 heartbeat 689196
+sce.thsusp case 1 stage suspend-nested nr 632 raw 0 value 22 carry -1 errno 22 us 9 pending100ms 0 rescue 0 returned 0 heartbeat 689196
+sce.thsusp case 1 stage get nr 634 raw 0 value 0 carry -1 errno 0 us 11 pending100ms 0 rescue 0 returned 0 heartbeat 689196
+sce.thsusp case 1 context guards 1 changed_bytes 1216 rip unclassified rsp own-target-stack
+sce.thsusp case 1 hold-unsignalled returned 0 heartbeat_delta 0 entry_only 1 rescue 0
+sce.thsusp case 1 stage resume-first nr 633 raw 0 value 0 carry -1 errno 0 us 9 pending100ms 0 rescue 0 returned 0 heartbeat 2375476
+sce.thsusp case 1 stage resume-second nr 633 raw 0 value 22 carry -1 errno 22 us 7 pending100ms 0 rescue 0 returned 0 heartbeat 4634063
+sce.thsusp case 1 signal-after-resume applicable 0 value 0 carry -1 errno 0 returned_before_signal 0
+sce.thsusp case.end 1 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 2 kind user-spin backend raw signal_before_resume 1
+sce.thsusp case 2 stage resume-running nr 633 raw 1 value 22 carry 1 errno 22 us 4 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 2 stage suspend-first nr 632 raw 1 value 0 carry 0 errno 0 us 1151 pending100ms 0 rescue 0 returned 0 heartbeat 616356
+sce.thsusp case 2 stage suspend-nested nr 632 raw 1 value 22 carry 1 errno 22 us 3 pending100ms 0 rescue 0 returned 0 heartbeat 616356
+sce.thsusp case 2 stage get nr 634 raw 1 value 0 carry 0 errno 0 us 7 pending100ms 0 rescue 0 returned 0 heartbeat 616356
+sce.thsusp case 2 context guards 1 changed_bytes 1216 rip unclassified rsp own-target-stack
+sce.thsusp case 2 hold-unsignalled returned 0 heartbeat_delta 0 entry_only 1 rescue 0
+sce.thsusp case 2 signal-while-suspended applicable 0 value 0 carry -1 errno 0 returned_before_633 0 heartbeat_delta 0 natural_sleep_expiry 0
+sce.thsusp case 2 stage resume-first nr 633 raw 1 value 0 carry 0 errno 0 us 5 pending100ms 0 rescue 0 returned 0 heartbeat 2307452
+sce.thsusp case 2 stage resume-second nr 633 raw 1 value 22 carry 1 errno 22 us 3 pending100ms 0 rescue 0 returned 0 heartbeat 4482981
+sce.thsusp case.end 2 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 3 kind sema-no-timeout backend wrapper signal_before_resume 0
+sce.thsusp case 3 stage resume-running nr 633 raw 0 value 22 carry -1 errno 22 us 5 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 3 stage suspend-first nr 632 raw 0 value 0 carry -1 errno 0 us 9 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 3 stage suspend-nested nr 632 raw 0 value 22 carry -1 errno 22 us 10 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 3 stage get nr 634 raw 0 value 0 carry -1 errno 0 us 11 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 3 context guards 1 changed_bytes 1216 rip unclassified rsp own-target-stack
+sce.thsusp case 3 hold-unsignalled returned 0 heartbeat_delta 0 entry_only 1 rescue 0
+sce.thsusp case 3 stage resume-first nr 633 raw 0 value 0 carry -1 errno 0 us 7 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 3 stage resume-second nr 633 raw 0 value 22 carry -1 errno 22 us 9 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 3 signal-after-resume applicable 1 value 0 carry 0 errno 0 returned_before_signal 0
+sce.thsusp case 3 wait-result raw_value 0 carry 0 errno 0 us 278993 EINTR 0 success 1 event_guards 1
+sce.thsusp case.end 3 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 4 kind sema-no-timeout backend raw signal_before_resume 1
+sce.thsusp case 4 stage resume-running nr 633 raw 1 value 22 carry 1 errno 22 us 4 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 4 stage suspend-first nr 632 raw 1 value 0 carry 0 errno 0 us 4 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 4 stage suspend-nested nr 632 raw 1 value 22 carry 1 errno 22 us 3 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 4 stage get nr 634 raw 1 value 0 carry 0 errno 0 us 5 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 4 context guards 1 changed_bytes 1216 rip unclassified rsp own-target-stack
+sce.thsusp case 4 hold-unsignalled returned 0 heartbeat_delta 0 entry_only 1 rescue 0
+sce.thsusp case 4 signal-while-suspended applicable 1 value 0 carry 0 errno 0 returned_before_633 0 heartbeat_delta 0 natural_sleep_expiry 0
+sce.thsusp case 4 stage resume-first nr 633 raw 1 value 0 carry 0 errno 0 us 5 pending100ms 0 rescue 0 returned 1 heartbeat 1694971
+sce.thsusp case 4 stage resume-second nr 633 raw 1 value 22 carry 1 errno 22 us 3 pending100ms 0 rescue 0 returned 1 heartbeat 4040720
+sce.thsusp case 4 wait-result raw_value 0 carry 0 errno 0 us 202856 EINTR 0 success 1 event_guards 1
+sce.thsusp case.end 4 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 5 kind event-flag-no-timeout backend wrapper signal_before_resume 0
+sce.thsusp case 5 stage resume-running nr 633 raw 0 value 22 carry -1 errno 22 us 6 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 5 stage suspend-first nr 632 raw 0 value 0 carry -1 errno 0 us 8 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 5 stage suspend-nested nr 632 raw 0 value 22 carry -1 errno 22 us 726 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 5 stage get nr 634 raw 0 value 0 carry -1 errno 0 us 13 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 5 context guards 1 changed_bytes 1216 rip unclassified rsp own-target-stack
+sce.thsusp case 5 hold-unsignalled returned 0 heartbeat_delta 0 entry_only 1 rescue 0
+sce.thsusp case 5 stage resume-first nr 633 raw 0 value 0 carry -1 errno 0 us 12 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 5 stage resume-second nr 633 raw 0 value 22 carry -1 errno 22 us 9 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 5 signal-after-resume applicable 1 value 0 carry 0 errno 0 returned_before_signal 0
+sce.thsusp case 5 wait-result raw_value 0 carry 0 errno 0 us 283963 EINTR 0 success 1 event_guards 1
+sce.thsusp case.end 5 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 6 kind event-flag-no-timeout backend raw signal_before_resume 1
+sce.thsusp case 6 stage resume-running nr 633 raw 1 value 22 carry 1 errno 22 us 4 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 6 stage suspend-first nr 632 raw 1 value 0 carry 0 errno 0 us 5 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 6 stage suspend-nested nr 632 raw 1 value 22 carry 1 errno 22 us 4 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 6 stage get nr 634 raw 1 value 0 carry 0 errno 0 us 7 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 6 context guards 1 changed_bytes 1216 rip unclassified rsp own-target-stack
+sce.thsusp case 6 hold-unsignalled returned 0 heartbeat_delta 0 entry_only 1 rescue 0
+sce.thsusp case 6 signal-while-suspended applicable 1 value 0 carry 0 errno 0 returned_before_633 0 heartbeat_delta 0 natural_sleep_expiry 0
+sce.thsusp case 6 stage resume-first nr 633 raw 1 value 0 carry 0 errno 0 us 5 pending100ms 0 rescue 0 returned 1 heartbeat 1707210
+sce.thsusp case 6 stage resume-second nr 633 raw 1 value 22 carry 1 errno 22 us 4 pending100ms 0 rescue 0 returned 1 heartbeat 3895552
+sce.thsusp case 6 wait-result raw_value 0 carry 0 errno 0 us 203854 EINTR 0 success 1 event_guards 1
+sce.thsusp case.end 6 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 7 kind umtx-private-no-timeout backend wrapper signal_before_resume 0
+sce.thsusp case 7 stage resume-running nr 633 raw 0 value 22 carry -1 errno 22 us 5 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 7 stage suspend-first nr 632 raw 0 value 0 carry -1 errno 0 us 7 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 7 stage suspend-nested nr 632 raw 0 value 22 carry -1 errno 22 us 8 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 7 stage get nr 634 raw 0 value 0 carry -1 errno 0 us 11 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 7 context guards 1 changed_bytes 1216 rip unclassified rsp own-target-stack
+sce.thsusp case 7 hold-unsignalled returned 0 heartbeat_delta 0 entry_only 1 rescue 0
+sce.thsusp case 7 stage resume-first nr 633 raw 0 value 0 carry -1 errno 0 us 8 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 7 stage resume-second nr 633 raw 0 value 22 carry -1 errno 22 us 7 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 7 signal-after-resume applicable 1 value 0 carry 0 errno 0 returned_before_signal 0
+sce.thsusp case 7 wait-result raw_value 0 carry 0 errno 0 us 281688 EINTR 0 success 1 event_guards 1
+sce.thsusp case.end 7 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 8 kind umtx-private-no-timeout backend raw signal_before_resume 1
+sce.thsusp case 8 stage resume-running nr 633 raw 1 value 22 carry 1 errno 22 us 3 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 8 stage suspend-first nr 632 raw 1 value 0 carry 0 errno 0 us 12 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 8 stage suspend-nested nr 632 raw 1 value 22 carry 1 errno 22 us 4 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 8 stage get nr 634 raw 1 value 0 carry 0 errno 0 us 6 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 8 context guards 1 changed_bytes 1216 rip unclassified rsp own-target-stack
+sce.thsusp case 8 hold-unsignalled returned 0 heartbeat_delta 0 entry_only 1 rescue 0
+sce.thsusp case 8 signal-while-suspended applicable 1 value 0 carry 0 errno 0 returned_before_633 0 heartbeat_delta 0 natural_sleep_expiry 0
+sce.thsusp case 8 stage resume-first nr 633 raw 1 value 0 carry 0 errno 0 us 4 pending100ms 0 rescue 0 returned 1 heartbeat 1714275
+sce.thsusp case 8 stage resume-second nr 633 raw 1 value 22 carry 1 errno 22 us 3 pending100ms 0 rescue 0 returned 1 heartbeat 4156079
+sce.thsusp case 8 wait-result raw_value 0 carry 0 errno 0 us 208695 EINTR 0 success 1 event_guards 1
+sce.thsusp case.end 8 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 9 kind nanosleep-400ms backend wrapper signal_before_resume 0
+sce.thsusp case 9 stage resume-running nr 633 raw 0 value 22 carry -1 errno 22 us 4 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 9 stage suspend-first nr 632 raw 0 value 0 carry -1 errno 0 us 8 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 9 stage suspend-nested nr 632 raw 0 value 22 carry -1 errno 22 us 9 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 9 stage get nr 634 raw 0 value 0 carry -1 errno 0 us 10 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 9 context guards 1 changed_bytes 1216 rip unclassified rsp own-target-stack
+sce.thsusp case 9 hold-unsignalled returned 0 heartbeat_delta 0 entry_only 1 rescue 0
+sce.thsusp case 9 stage resume-first nr 633 raw 0 value 0 carry -1 errno 0 us 8 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 9 stage resume-second nr 633 raw 0 value 22 carry -1 errno 22 us 8 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 9 signal-after-resume applicable 0 value 0 carry -1 errno 0 returned_before_signal 0
+sce.thsusp case 9 wait-result raw_value 0 carry 0 errno 0 us 400325 EINTR 0 success 1 event_guards 1
+sce.thsusp case.end 9 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 10 kind nanosleep-400ms backend raw signal_before_resume 1
+sce.thsusp case 10 stage resume-running nr 633 raw 1 value 22 carry 1 errno 22 us 3 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 10 stage suspend-first nr 632 raw 1 value 0 carry 0 errno 0 us 4 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 10 stage suspend-nested nr 632 raw 1 value 22 carry 1 errno 22 us 4 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 10 stage get nr 634 raw 1 value 0 carry 0 errno 0 us 6 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case 10 context guards 1 changed_bytes 1216 rip unclassified rsp own-target-stack
+sce.thsusp case 10 hold-unsignalled returned 0 heartbeat_delta 0 entry_only 1 rescue 0
+sce.thsusp case 10 signal-while-suspended applicable 0 value 0 carry -1 errno 0 returned_before_633 0 heartbeat_delta 0 natural_sleep_expiry 1
+sce.thsusp case 10 stage resume-first nr 633 raw 1 value 0 carry 0 errno 0 us 3 pending100ms 0 rescue 0 returned 1 heartbeat 1680116
+sce.thsusp case 10 stage resume-second nr 633 raw 1 value 22 carry 1 errno 22 us 3 pending100ms 0 rescue 0 returned 1 heartbeat 3955671
+sce.thsusp case 10 wait-result raw_value 0 carry 0 errno 0 us 594969 EINTR 0 success 1 event_guards 1
+sce.thsusp case.end 10 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 11 kind self backend wrapper signal_before_resume 0
+sce.thsusp case 11 stage suspend-self-expected-error nr 632 raw 0 value 11 carry -1 errno 11 us 4 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case.end 11 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case.begin 12 kind self backend raw signal_before_resume 1
+sce.thsusp case 12 stage suspend-self-expected-error nr 632 raw 1 value 11 carry 1 errno 11 us 2 pending100ms 0 rescue 0 returned 0 heartbeat 0
+sce.thsusp case.end 12 sequence_complete 1 rescue 0 cleanup 1
+sce.thsusp case ipmi-receive SKIP own endpoint lifecycle requires C7 protocol fixture
+sce.thsusp end trials 12 sequences_completed 12 planned 12; retail errors are observations

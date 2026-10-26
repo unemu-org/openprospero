@@ -47,6 +47,9 @@ disables it. gpu-ipc-summary.json summarizes emitted records and trace diagnosti
 Firmware and results stay outside the repository (ADR-000).
 """
 import argparse
+import base64
+import gzip
+import zlib
 from contextlib import nullcontext
 import fcntl
 import hashlib
@@ -279,6 +282,23 @@ def prepare_module(img, iso, d, module):
     return overlay
 
 
+def result_sections(text, *, decode_trace=True):
+    """Decode the lossless trace transport; retain old plaintext runs too."""
+    parts = re.split(r"^=== (\w+) ===$", text, flags=re.M)
+    sections = {name: body.lstrip("\n") for name, body in zip(parts[1::2], parts[2::2])}
+    if decode_trace and "trace_gzip_base64" in sections:
+        encoded = sections.pop("trace_gzip_base64")
+        try:
+            raw = base64.b64decode("".join(encoded.split()), validate=True)
+            if not raw:
+                raise ValueError("empty compressed trace")
+            trace = gzip.decompress(raw).decode("utf-8", "replace")
+        except (ValueError, OSError, EOFError, zlib.error) as error:
+            raise ValueError("invalid compressed trace export") from error
+        sections["trace"] = trace + sections.pop("trace_stderr", "")
+    return sections
+
+
 def guest_status(exit_code, transcript):
     """A successful observation must also finish bounded jail cleanup."""
     if exit_code:
@@ -458,13 +478,17 @@ def run(a):
             ch.close()
             log.close()
     text = ch.buf.decode("utf-8", "replace").replace("\r", "")
-    parts = re.split(r"^=== (\w+) ===$", text, flags=re.M)
-    for name, body in zip(parts[1::2], parts[2::2]):
-        (d / f"{name}.txt").write_text(body.lstrip("\n"))
-    trace_path = d / "trace.txt"
+    try:
+        sections = result_sections(text)
+    except ValueError as error:
+        status = str(error) + "; see results.log"
+        sections = result_sections(text, decode_trace=False)
+    for name, body in sections.items():
+        (d / f"{name}.txt").write_text(body)
+    trace = sections.get("trace", "")
     (d / "gpu-ipc-summary.json").write_text(json.dumps(gpu_ipc_trace.summarize(
-        trace_path.read_text() if trace_path.exists() else ""), indent=2) + "\n")
-    gpu_capture.write_artifacts(trace_path.read_text() if trace_path.exists() else "", d, REPO)
+        trace), indent=2) + "\n")
+    gpu_capture.write_artifacts(trace, d, REPO)
     (d / "status.txt").write_text(status + "\n")
     print(f"run {a.label}: {status}; results in {d}")
     return 0 if status == "ok" else 1

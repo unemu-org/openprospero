@@ -1096,6 +1096,14 @@ def guest_checks(r, manifest):
                     rc_of(o).get("umtx-rc") == 0 and "FAIL" not in o and
                     line_in(o, "ok   " + completion), o)
 
+    if r.group("thread_suspend"):
+        o = r.sh(f"{J} timeout -k 2 180 /root/orbis/thread_suspend; echo thread-suspend-rc=$?",
+                 timeout=190, kernel=True)
+        r.image("tests/orbis/images/thread_suspend.c", o)
+        r.check("Sony user context stop resume and lifecycle stress",
+                rc_of(o).get("thread-suspend-rc") == 0 and "FAIL" not in o and
+                line_in(o, "ok   thread suspend complete"), o)
+
     if r.group("thr_prio"):
         # All children remain blocked while procstat reads the real kernel
         # names. A FIFO on stdin releases the same process after the snapshot.

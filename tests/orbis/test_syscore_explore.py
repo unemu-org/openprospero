@@ -1,5 +1,7 @@
 """S24 defaults to the original mini-syscore boot and keeps direct launch for comparison."""
 import argparse
+import base64
+import gzip
 import hashlib
 import os
 from pathlib import Path
@@ -141,8 +143,9 @@ class Teardown(unittest.TestCase):
         begin = guest.index('# Begin bounded teardown.')
         end = guest.index('# End bounded teardown.')
         self.assertLess(guest.index('snap final'), guest.index('kill $D; wait $D'))
-        self.assertLess(guest.index('kill $D; wait $D'), guest.index('echo "=== trace ==="'))
+        self.assertLess(guest.index('kill $D; wait $D'), guest.index('echo "=== trace_gzip_base64 ==="'))
         self.assertLess(guest.index('echo "=== files ==="'), begin)
+        self.assertLess(end, guest.index('echo "=== trace_gzip_base64 ==="'))
         block = guest[begin:end]
         fake = r'''P=1001
 supervisor=1
@@ -185,6 +188,26 @@ sleep() { :; }
                     self.assertEqual(result.stdout.count('signal -KILL 1002'), 10)
                 else:
                     self.assertIn('teardown-left=0', result.stdout)
+
+    def test_lossless_large_trace_export_and_corruption(self):
+        trace = "335954 thread-context enter caller 100189 target 100611\n" * 100000
+        wire = base64.encodebytes(gzip.compress(trace.encode())).decode()
+        text = ("=== teardown ===\nteardown-left=0\nteardown-status=0\n"
+                "=== trace_gzip_base64 ===\n" + wire +
+                "=== trace_stderr ===\nobserver-error\n=== end ===\n")
+        sections = s24.result_sections(text)
+        self.assertEqual(sections["trace"], trace + "observer-error\n")
+        self.assertEqual(s24.guest_status(0, text), "ok")
+        self.assertLess(len(wire), len(trace) // 100)
+        for broken in ("", wire[:-20], "not base64", base64.b64encode(b"not gzip").decode(),
+                       base64.b64encode(bytes.fromhex("1f8b0800000000000000") + b"\xff" * 16).decode()):
+            with self.subTest(broken=broken[:16]):
+                with self.assertRaisesRegex(ValueError, "compressed trace"):
+                    s24.result_sections("=== trace_gzip_base64 ===\n" + broken)
+                saved = s24.result_sections("=== stacks ===\nowned-thread\n=== trace_gzip_base64 ===\n" + broken,
+                                            decode_trace=False)
+                self.assertEqual(saved["stacks"], "owned-thread\n")
+        self.assertEqual(s24.result_sections("=== trace ===\nold\n"), {"trace": "old\n"})
 
     def test_driver_requires_successful_teardown(self):
         observed = '=== trace ===\nteardown-status=0\n=== files ===\n'

@@ -1097,7 +1097,7 @@ def main():
         os.replace(exe, os.path.join(dest, os.path.basename(exe)))
 
     for name in ("syscalls", "crash", "pages", "pages_mprotect", "spin", "events",
-                 "parallel_orbis", "process_suspend", "privileged", "clocks", "boundaries", "start_syscalls", "thr_prio",
+                 "parallel_orbis", "process_suspend", "thread_suspend", "privileged", "clocks", "boundaries", "start_syscalls", "thr_prio",
                  "sysctl_sony", "namedobj", "mmap_bits", "mname", "dmem", "dmem_gpu", "sandbox_path",
                  "fs_sandbox_type", "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "ipmi_step46", "ipmi_step57", "ipmi_step78", "ipmi_step8", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
@@ -1152,7 +1152,7 @@ def main():
                         os.path.join(IMAGES, "authinfo_native.c")], objdir)
     os.replace(exe, os.path.join(dest, "authinfo_native"))
     for name in ("dmem_native", "dmem_driver", "ipmi_native", "jail_priv_native",
-                 "freebsd_cleanup", "freebsd_signal", "freebsd_state_driver", "process_signal_native", "fpu_native",
+                 "freebsd_cleanup", "freebsd_signal", "freebsd_state_driver", "process_signal_native", "thread_suspend_debug_native", "fpu_native",
                  "ajm_boot_native", "codec_boot_native", "gc_boot_native", "console_native", "metadbg_native", "av_devices_native", "npdrm_native", "icc_native", "devact_native", "hid_native", "devctl_native", "cpusets_native", "budget_native", "vnet_native"):
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                                          os.path.join(IMAGES, name + ".c")], objdir)

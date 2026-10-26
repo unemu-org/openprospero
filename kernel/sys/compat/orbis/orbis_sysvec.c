@@ -32,6 +32,7 @@
 #include <machine/pcb.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_thread_context.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 #include <compat/orbis/orbis_syscall.h>
@@ -98,10 +99,22 @@ orbis_fetch_syscall_args(struct thread *td)
 {
 	int error;
 
+	/* amd64 fast entry omits these caller-clobbered slots. Normalize
+	 * them before any AST can export the frame or take a full iret path. */
+	td->td_frame->tf_r10 = td->td_frame->tf_rcx;
+	td->td_frame->tf_r11 = td->td_frame->tf_rflags;
+	sce_thread_context_syscall_enter(td);
 	error = cpu_fetch_syscall_args(td);
 	if (error == 0 && td->td_sa.callp == &nosys_sysent)
 		td->td_sa.callp = &orbis_nosys_sysent;
 	return (error);
+}
+
+static void
+orbis_set_syscall_retval(struct thread *td, int error)
+{
+	cpu_set_syscall_retval(td, error);
+	sce_thread_context_syscall_leave(td);
 }
 
 /*
@@ -159,6 +172,7 @@ orbis_onexit(struct proc *p)
 static void
 orbis_onexec_old(struct thread *td)
 {
+	sce_thread_context_exec(td);
 	sce_thread_exec(td);
 	sce_proc_free(td->td_proc);
 	exec_onexec_old(td);
@@ -256,12 +270,14 @@ orbis_sysvec_init(void *arg __unused)
 	orbis_sysvec.sv_table = orbis_sysent;
 	orbis_sysvec.sv_syscallnames = orbis_syscallnames;
 	orbis_sysvec.sv_fetch_syscall_args = orbis_fetch_syscall_args;
+	orbis_sysvec.sv_set_syscall_retval = orbis_set_syscall_retval;
 	orbis_sysvec.sv_name = "Orbis ELF64";
 	orbis_sysvec.sv_flags &= ~SV_SIGSYS;
 	orbis_native_copyout_auxargs = orbis_sysvec.sv_copyout_auxargs;
 	orbis_sysvec.sv_copyout_auxargs = orbis_copyout_auxargs;
 	orbis_sysvec.sv_onexit = orbis_onexit;
 	orbis_sysvec.sv_onexec_old = orbis_onexec_old;
+	orbis_sysvec.sv_ontdexit = sce_thread_context_exit;
 	orbis_sysvec.sv_schedtail = sce_thread_schedtail;
 	orbis_sysvec.sv_fixlimit = orbis_fixlimit;
 	orbis_sysvec.sv_setregs = orbis_exec_setregs;

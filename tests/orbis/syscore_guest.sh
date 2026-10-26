@@ -159,6 +159,21 @@ syscall:orbis::entry {
 /* The old stat decoder elides arguments; use the actual userspace register. */
 syscall:orbis::entry /probefunc == "compat11.stat"/ { self->a0 = uregs[R_RDI]; }
 syscall:orbis::entry { @calls[execname, probefunc] = count(); }
+/* Record admissions as well as failures: a pending 632 never has a return
+ * record. The caller TID must not be mistaken for the suspended target. */
+syscall:orbis::entry
+/probefunc == "orbis_thr_suspend_ucontext" || probefunc == "orbis_thr_resume_ucontext" ||
+ probefunc == "orbis_thr_get_ucontext"/ {
+ printf("%6d %d %s thread-context enter %s caller %d target %d context 0x%x\n",
+     (timestamp-t0)/1000000, pid, execname, probefunc, tid, arg0,
+     probefunc == "orbis_thr_get_ucontext" ? arg1 : 0);
+}
+syscall:orbis::return
+/probefunc == "orbis_thr_suspend_ucontext" || probefunc == "orbis_thr_resume_ucontext" ||
+ probefunc == "orbis_thr_get_ucontext"/ {
+ printf("%6d %d %s thread-context return %s caller %d target %d result %d errno %d\n",
+     (timestamp-t0)/1000000, pid, execname, probefunc, tid, self->a0, (int)arg0, errno);
+}
 /* READ mini-syscore spawn provenance. Record successful calls as well as
  * failures; fd inventory alone cannot prove who installed the AV channel. */
 syscall:orbis::return
@@ -491,10 +506,6 @@ echo "=== deci ==="
 cat /var/log/orbis-sony-deci.log
 echo "=== klog ==="
 dmesg
-echo "=== trace ==="
-grep -v S24-DT-READY $R/dt.txt
-# Drops and runtime faults can arrive after the startup stderr snapshot.
-cat $R/dt.err
 echo "=== cores ==="
 for c in $W/*.core; do
 	[ -e "$c" ] || continue
@@ -547,5 +558,13 @@ fi
 [ "$left" -eq 0 ] || teardown_status=1
 echo "teardown-status=$teardown_status"
 # End bounded teardown.
+# Export only after cleanup. A full UI run produces hundreds of MiB of
+# repetitive trace; raw UART export used to exhaust the host deadline before
+# cleanup was even attempted. The driver restores the exact trace.txt bytes.
+echo "=== trace_gzip_base64 ==="
+grep -v S24-DT-READY "$R/dt.txt" | gzip -c | b64encode -r -
+echo "=== trace_stderr ==="
+# Drops and runtime faults may arrive after the startup stderr snapshot.
+cat "$R/dt.err"
 echo "=== end ==="
 exit "$teardown_status"
