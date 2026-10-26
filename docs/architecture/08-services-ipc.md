@@ -206,6 +206,14 @@ Services communicate through their transports, which the kernel handles natively
     62, 61 and 60 in `caps[0]` and the range of the authid; e.g. libkernel with bit 62 gives threads a
     default stack of 2 MiB.
 
+- **Amendment 2026-10-26, T2 reached (op-mol closed).** In S24 the original mini-syscore mounts the
+  retail-like storage (ADR-015) and starts SceSysCore, which starts SceShellCore and the services;
+  SceLncService and the other endpoints answer over IPMI, and ShellUI runs its event loop for the
+  whole 300-second window with the opgpu no-draw executor (`docs/research/t2-shellui-heartbeat.md`,
+  r103). Remaining service gaps (syscalls 573, 615, 616, 627, 638, 671; RegMgr writes; signal return;
+  HMD control ioctls; cold-start heartbeat delays) are tracked under T3 (op-hdt) or the quality epic
+  (op-c1b), not as T2 blockers.
+
 ## Elements
 
 | Element | Location |
