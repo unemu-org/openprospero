@@ -42,6 +42,7 @@ extern struct sysentvec *sce_exec_sysvec;
 
 void	sce_thread_schedtail(struct thread *td);
 void	sce_thread_exec(struct thread *td);
+void	sce_thread_start(struct thread *td);
 void	sce_thread_fork(struct thread *td, struct thread *child);
 
 /* One rate-limited line; true only when emitted (chapter 10). */

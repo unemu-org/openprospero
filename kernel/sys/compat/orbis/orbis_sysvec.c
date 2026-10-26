@@ -134,6 +134,7 @@ orbis_exec_setregs(struct thread *td, struct image_params *imgp,
     uintptr_t stack)
 {
 	exec_setregs(td, imgp, stack);
+	sce_thread_start(td);
 	orbis_fpu_init(td);
 }
 

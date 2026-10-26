@@ -35,6 +35,7 @@ struct thread;
 struct orbis_codec_file {
 	struct sce_aspace *owner;
 	unsigned kind;
+	uint32_t ajm_modules;
 	bool active, event;
 };
 int orbis_codec_load(void);
@@ -42,6 +43,7 @@ void orbis_codec_unload(void);
 bool orbis_codec_busy(void);
 int orbis_uvd_ioctl(struct orbis_codec_file *, u_long, void *);
 int orbis_vce_ioctl(struct orbis_codec_file *, u_long, void *, struct thread *);
+int orbis_ajm_ioctl(struct orbis_codec_file *, u_long, void *);
 int orbis_codec_scanin(struct thread *, struct orbis_codec_scanin *);
 #endif
 #endif

@@ -157,6 +157,10 @@ struct orbis_mmap_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
 	char pos_l_[PADL_(off_t)]; off_t pos; char pos_r_[PADR_(off_t)];
 };
+struct orbis_ftruncate_args {
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+	char length_l_[PADL_(off_t)]; off_t length; char length_r_[PADR_(off_t)];
+};
 struct orbis_cpuset_setaffinity_args {
 	char level_l_[PADL_(cpulevel_t)]; cpulevel_t level; char level_r_[PADR_(cpulevel_t)];
 	char which_l_[PADL_(cpuwhich_t)]; cpuwhich_t which; char which_r_[PADR_(cpuwhich_t)];
@@ -446,6 +450,7 @@ int	sys_orbis_thr_new(struct thread *, struct orbis_thr_new_args *);
 int	sys_orbis_thr_set_name(struct thread *, struct orbis_thr_set_name_args *);
 int	sys_orbis_rtprio_thread(struct thread *, struct orbis_rtprio_thread_args *);
 int	sys_orbis_mmap(struct thread *, struct orbis_mmap_args *);
+int	sys_orbis_ftruncate(struct thread *, struct orbis_ftruncate_args *);
 int	sys_orbis_cpuset_setaffinity(struct thread *, struct orbis_cpuset_setaffinity_args *);
 int	sys_orbis_regmgr_call(struct thread *, struct orbis_regmgr_call_args *);
 int	sys_orbis_evf_create(struct thread *, struct orbis_evf_create_args *);
@@ -586,6 +591,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_thr_set_name	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_rtprio_thread	AUE_RTPRIO
 #define	ORBIS_SYS_AUE_orbis_mmap	AUE_MMAP
+#define	ORBIS_SYS_AUE_orbis_ftruncate	AUE_FTRUNCATE
 #define	ORBIS_SYS_AUE_orbis_cpuset_setaffinity	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_regmgr_call	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_evf_create	AUE_NULL

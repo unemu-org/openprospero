@@ -1311,6 +1311,18 @@ def guest_checks(r, manifest):
                 dmem_ok(o, "hid.c", "hid-rc") and line_in(o, "600:0:0")
                 and all(rc_of(o).get(k) == 0 for k in ("hid-host-rc", "hid-native-rc")), o)
 
+    if r.group("ajm_boot"):
+        o = r.sh(f"timeout -k 2 30 {J} ./ajm_boot; echo ajm-boot-rc=$?;"
+                 " ./ajm_boot_native; echo ajm-host-rc=$?;"
+                 f" {J} ./ajm_boot_native; echo ajm-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/ajm", 40)
+        r.image("tests/orbis/images/ajm_boot.c", o)
+        r.image("tests/orbis/images/shm_pages.h", o)
+        r.image("tests/orbis/images/ajm_boot_native.c", o)
+        r.check("Orbis AJM boot contract and isolation",
+                dmem_ok(o, "ajm_boot.c", "ajm-boot-rc") and line_in(o, "644:0:0")
+                and all(rc_of(o).get(k) == 0 for k in ("ajm-host-rc", "ajm-native-rc")), o)
+
     if r.group("codec_boot"):
         o = r.sh(f"timeout -k 2 30 {J} ./codec_boot; echo codec-boot-rc=$?;"
                  " ./codec_boot_native; echo codec-host-rc=$?;"

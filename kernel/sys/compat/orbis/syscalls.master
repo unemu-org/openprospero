@@ -1230,9 +1230,9 @@
 		    off_t length
 		);
 	}
-; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2950]
-480	AUE_FTRUNCATE	NOPROTO {
-		int ftruncate(
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2950]
+480	AUE_FTRUNCATE	STD {
+		int orbis_ftruncate(
 		    int fd,
 		    off_t length
 		);

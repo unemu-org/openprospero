@@ -229,9 +229,13 @@ int main(long *ap)
     r = sc6(464, tid, 1, 0, 0, 0, 0, &f);
     check(f && r == EFAULT, "464 thr_set_name preserves bad-pointer EFAULT");
     r = sc6(466, 0, 0, (i64)&rtp, 0, 0, 0, &f); /* RTP_LOOKUP, current thread */
-    ok = !f && r == 0 && rtp.type == 3; /* RTP_PRIO_NORMAL */
+#ifdef NATIVE
+    ok = !f && r == 0 && rtp.type == 3;
+#else
+    ok = !f && r == 0 && rtp.type == 10 && rtp.prio == 700;
+#endif
     r = sc6(466, 99, 0, 0, 0, 0, 0, &f);
-    check(ok && f && r == EINVAL, "466 rtprio_thread reads normal priority and rejects function 99");
+    check(ok && f && r == EINVAL, "466 rtprio_thread reads initial priority and rejects function 99");
 
     r = sc6(434, (i64)&owner, 0, 0, 0, 0, 0, &f);
     ok = !f && r == 0 && owner == (u64)tid;

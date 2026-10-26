@@ -240,3 +240,8 @@ retail-named partition providers (`da0x0`, `da0x1`, `da0x4`, `da0x5`, `da0x9`, `
 accepts mini's `exfatfs` request as a read-only UFS mount and Sony's UFS options; firmware partitions
 are always read-only, whatever the request says. `/dev/iccnvs4` byte 0x22 reads as initialised.
 The identity walk of authinfo ends at the jail root also across a UFS-to-nullfs crossing.
+
+**Amendment 2026-10-26 (op-mol.78, `docs/research/t2-ajm-boot.md`):** `/dev/ajm` registers and
+unregisters AJM modules (0, 1, 7, 10 admitted, idle) without decoding; Sony POSIX shared memory is backed
+in 16 KiB units (audiod addresses past the first native page); Sony threads start with an initial
+FIFO/700 policy mapped onto the timeshare approximation (ASSUMED).

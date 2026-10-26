@@ -3,8 +3,8 @@ static int codec_request(unsigned fd, u_long cmd, void *data) {
 }
 int main(void) {
  dreset();
- for(int i=0;i<2;i++) {fail_node=i;assert(orbis_codec_load()==ENOMEM && nodes==0);}
- fail_node=-1;assert(!orbis_codec_load() && nodes==2);
+ for(int i=0;i<3;i++) {fail_node=i;assert(orbis_codec_load()==ENOMEM && nodes==0);}
+ fail_node=-1;assert(!orbis_codec_load() && nodes==3);
  current_fd=0;fail_priv=1;
  assert(codec_open(codec_nodes[0],0,0,&td)==ENOMEM && !codec_refs && !domain_holds);
  fail_priv=0;

@@ -1121,3 +1121,43 @@ direction = "inout"
 size = 96
 payload = "ASSUMED zero empty-region descriptors"
 fact = "read:SceVencProxy.elf@11.00#0x92d7"
+
+# READ 11.00 libSceAjm/Psm; ASSUMED inert state: t2-ajm-boot.md.
+[[device]]
+name = "ajm"
+paths = ["/dev/ajm"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis AJM boot contract and isolation"
+open_mode = "Sony O_RDONLY context fd; retail 0644 root:wheel"
+isolation = "Sony sysvec and held opening aspace; cdevpriv/module lifetime; ruleset 100; dup shares, copying fork/exec refused"
+unknown_ioctl = "ENOTTY including all memory and batch requests; 16 identities plus bounded saturation diagnostic; no nested access or completions"
+[[device.ioctl]]
+name = "finalize_idle"
+command = 0xc0288900
+direction = "inout"
+size = 40
+payload = "ASSUMED result u32 +0 = 0; clear per-open modules, invalidate context; other bytes undefined, preserved"
+fact = "read:libSceAjm.sprx@11.00#0x238; no initialize ioctl, context created by open at +0x1be"
+[[device.ioctl]]
+name = "register_idle_module"
+command = 0xc0288903
+direction = "inout"
+size = 40
+payload = "module u32 +8 = 0, 1, 7 or 10; ASSUMED result u32 +0 = 0 or 0x80930009 already registered; other valid codecs return 0x80930008; rest undefined, preserved"
+fact = "read:libSceAjm.sprx@11.00#0x456; libScePsm@11.00#0x4088e..0x408bd tolerates already registered"
+[[device.ioctl]]
+name = "unregister_idle_module"
+command = 0xc0288904
+direction = "inout"
+size = 40
+payload = "module u32 +8 = 0, 1, 7 or 10; ASSUMED result u32 +0 = 0 or 0x8093000a absent; other valid codecs return 0x80930008; rest undefined, preserved"
+fact = "read:libSceAjm.sprx@11.00#0x4f1; libScePsm@11.00#0x408db..0x40903 tolerates absent"
+
+[[device.ioctl]]
+name = "decline_instance"
+command = 0xc0288905
+direction = "inout"
+size = 40
+payload = "flags u64 +8 ignored; codec u32 +16; ASSUMED result u32 +0 = unsupported 0x80930008 or unregistered 0x8093000a; ID u32 +20 = -1; no instance, job or batch accepted"
+fact = "read:libSceAjm.sprx@11.00#0x5cf; libSceAc3Enc@11.00#0x376 and libSceDtsEnc@11.00#0x339 propagate negative result before batch creation"

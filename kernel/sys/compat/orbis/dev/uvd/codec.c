@@ -21,13 +21,13 @@
 static MALLOC_DEFINE(M_ORBIS_CODEC, "orbis codec", "inert codec files");
 static struct sx codec_lock;
 SX_SYSINIT(orbis_codec, &codec_lock, "orbis codec");
-static struct cdev *codec_nodes[2];
-static const char *const codec_names[] = {"uvd", "vce"};
+static struct cdev *codec_nodes[3];
+static const char *const codec_names[] = {"uvd", "vce", "ajm"};
 static u_int codec_refs;
 #define CODEC_LOG_MAX 16
-static u_long codec_unknown[2][CODEC_LOG_MAX];
-static unsigned codec_nunknown[2], codec_saturated[2];
-static bool codec_warned[2];
+static u_long codec_unknown[3][CODEC_LOG_MAX];
+static unsigned codec_nunknown[3], codec_saturated[3];
+static bool codec_warned[3];
 
 static bool
 codec_sony(struct thread *td)
@@ -63,6 +63,7 @@ codec_open(struct cdev *dev, int flags __unused, int fmt __unused,
 	atomic_add_acq_int(&codec_refs, 1);
 	file = malloc(sizeof(*file), M_ORBIS_CODEC, M_WAITOK | M_ZERO);
 	file->kind = dev2unit(dev);
+	file->active = file->kind == 2; /* AJM context is the opening fd. */
 	file->owner = sce_proc_get(td->td_proc)->aspace;
 	sce_aspace_hold(file->owner);
 	error = devfs_set_cdevpriv(file, codec_destroy);
@@ -120,8 +121,17 @@ codec_ioctl(struct cdev *dev __unused, u_long command, caddr_t data,
 	error = sx_xlock_sig(&codec_lock);
 	if (error != 0)
 		return (error);
-	error = file->kind == 0 ? orbis_uvd_ioctl(file, command, data) :
-	    orbis_vce_ioctl(file, command, data, td);
+	switch (file->kind) {
+	case 0:
+		error = orbis_uvd_ioctl(file, command, data);
+		break;
+	case 1:
+		error = orbis_vce_ioctl(file, command, data, td);
+		break;
+	default:
+		error = orbis_ajm_ioctl(file, command, data);
+		break;
+	}
 	if (error == ENOTTY)
 		codec_diagnostic(td, file->kind, command);
 	sx_xunlock(&codec_lock);
@@ -213,7 +223,7 @@ orbis_codec_load(void)
 		args.mda_unit = i;
 		args.mda_uid = UID_ROOT;
 		args.mda_gid = GID_WHEEL;
-		args.mda_mode = 0600;
+		args.mda_mode = i == 2 ? 0644 : 0600; /* MEASURED retail. */
 		args.mda_flags = MAKEDEV_CHECKNAME | MAKEDEV_WAITOK;
 		error = make_dev_s(&args, &codec_nodes[i], "%s", codec_names[i]);
 		if (error != 0) {

@@ -166,7 +166,7 @@
 #define	ORBIS_SYS_orbis_mmap	477
 #define	ORBIS_SYS_lseek	478
 #define	ORBIS_SYS_truncate	479
-#define	ORBIS_SYS_ftruncate	480
+#define	ORBIS_SYS_orbis_ftruncate	480
 #define	ORBIS_SYS_freebsd12_shm_open	482
 #define	ORBIS_SYS_shm_unlink	483
 #define	ORBIS_SYS_cpuset	484

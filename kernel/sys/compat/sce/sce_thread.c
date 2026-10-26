@@ -122,6 +122,30 @@ sce_thread_exec(struct thread *td)
 	PROC_UNLOCK(td->td_proc);
 }
 
+/* ASSUMED Sony initial-thread default, matching libkernel's READ FIFO/700
+ * attribute. PSM inherits this policy and later calls pthread_setschedparam,
+ * which rejects native OTHER even though its inherited threads can run.
+ * Publish only at Sony setregs; native exec still just clears old state.
+ * Like explicit Sony requests, the actual scheduler remains timeshare. */
+void
+sce_thread_start(struct thread *td)
+{
+	struct sce_thread *st;
+	struct rtprio normal = { RTP_PRIO_NORMAL, 0 };
+	void **reserve;
+
+	st = malloc(sizeof(*st), M_SCE_THREAD, M_WAITOK | M_ZERO);
+	st->requested.type = RTP_PRIO_FIFO;
+	st->requested.prio = 700;
+	reserve = osd_reserve(sce_thread_slot);
+	PROC_LOCK(td->td_proc);
+	osd_thread_del(td, sce_thread_slot);
+	(void)rtp_to_pri(&normal, td);
+	osd_thread_set_reserved(td, sce_thread_slot, reserve, st);
+	PROC_UNLOCK(td->td_proc);
+	SDT_PROBE2(sce, thr, , prio__faked, RTP_PRIO_FIFO, 700);
+}
+
 /* Called by the Sony process_fork handler while the child is still PRS_NEW.
  * The caller is the forking thread; siblings' priorities are not inherited. */
 void

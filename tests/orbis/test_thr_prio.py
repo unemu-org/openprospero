@@ -283,6 +283,11 @@ int main(int argc,char **argv) {
         sce_thread_exec(&creator);
         assert(priority(0,0,&got)==0 && got.type==3);
         assert(priority(0,2,&got)==0 && got.type==10); /* independent allocation */
+        sce_thread_start(&creator);
+        assert(priority(0,0,&got)==0 && got.type==10 && got.prio==700);
+        assert(creator.native.type==3 && creator.native.prio==0);
+        sce_thread_exec(&creator);
+        assert(priority(0,0,&got)==0 && got.type==3); /* native exec clears */
     } else if(which==6) {
         cansee=EACCES;assert(priority(0,0,&got)==EACCES);cansee=0;
         cansched=EPERM;int calls=native_sets;
@@ -406,6 +411,12 @@ class ThreadPriorities(unittest.TestCase):
 
     def test_thread_and_fork_inheritance_and_exec_cleanup(self):
         subprocess.run([self.exe, "5"], check=True)
+
+    def test_initial_default_is_only_published_at_sony_setregs(self):
+        source = (REPO / 'kernel/sys/compat/orbis/orbis_sysvec.c').read_text()
+        setregs = source.split('orbis_exec_setregs(', 1)[1].split('\n}', 1)[0]
+        self.assertIn('sce_thread_start(td);', setregs)
+        self.assertEqual(source.count('sce_thread_start(td);'), 1)
 
     def test_visibility_native_target_and_normal_reset(self):
         subprocess.run([self.exe, "6"], check=True)

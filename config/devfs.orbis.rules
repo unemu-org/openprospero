@@ -88,3 +88,5 @@ add path da0x15 unhide
 # Inert codec boot interfaces, retail modes and Sony/aspace admission.
 add path uvd unhide
 add path vce unhide
+# Inert audio-job module registration only; retail 0644, Sony/aspace gated.
+add path ajm unhide

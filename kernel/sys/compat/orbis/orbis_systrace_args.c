@@ -1238,9 +1238,9 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
-	/* ftruncate */
+	/* orbis_ftruncate */
 	case 480: {
-		struct ftruncate_args *p = params;
+		struct orbis_ftruncate_args *p = params;
 		iarg[a++] = p->fd; /* int */
 		iarg[a++] = p->length; /* off_t */
 		*n_args = 2;
@@ -3898,7 +3898,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* ftruncate */
+	/* orbis_ftruncate */
 	case 480:
 		switch (ndx) {
 		case 0:
@@ -5723,7 +5723,7 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
-	/* ftruncate */
+	/* orbis_ftruncate */
 	case 480:
 		if (ndx == 0 || ndx == 1)
 			p = "int";

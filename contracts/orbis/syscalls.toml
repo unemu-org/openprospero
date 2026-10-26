@@ -1755,7 +1755,7 @@ name = "rtprio_thread"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1710]"   # stub @0x1710 (export 2I2RV6LyNng)
 class = "adapter"
 overrides_freebsd = true
-override_reason = "op-mol.12 option B: Sony FIFO/RR 256-767 run as timeshare; class/priority recorded and returned, not enforced; other requests retain native errors"
+override_reason = "op-mol.12 option B: Sony FIFO/RR 256-767 run as timeshare; recorded not enforced; ASSUMED initial Sony thread FIFO/700 (t2-ajm-boot.md r91); other requests retain native errors"
 proto = "int orbis_rtprio_thread(int function, lwpid_t lwpid, _Inout_ struct rtprio *rtp);"
 status = "partial"
 test = "tests/orbis/images/thr_prio.c#466 set and lookup round trip Sony class and priority"
@@ -1807,9 +1807,12 @@ test = "tests/orbis/images/freebsd_files.c#479 truncate changes size by path"
 nr = 480
 name = "ftruncate"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2950]"   # stub @0x2950 (no export)
-class = "freebsd"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "ASSUMED Sony POSIX shm extents round to 16 KiB; regular files retain byte lengths (t2-ajm-boot.md r91)"
+proto = "int orbis_ftruncate(int fd, off_t length);"
 status = "partial"
-test = "tests/orbis/images/freebsd_files.c#480 shm growth permits shared mapping writes without SIGBUS"
+test = "tests/orbis/images/shm_pages.h#ajm_boot audio control shm has one complete Sony page"
 
 [[syscall]]
 nr = 481
