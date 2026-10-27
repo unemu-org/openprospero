@@ -3,7 +3,7 @@
 //! with one BGRA8 target. Unsupported state is refused before GPU work.
 use crate::{mirror::Mirror, Backing, Fault, Mappings};
 use opgpu_drawstate::{
-    regs::reg,
+    regs::{fields, reg},
     state::{self, DrawKind, DrawPacket, DrawState, Missing, PacketState, Stage},
 };
 use opgpu_gcn::{
@@ -41,6 +41,7 @@ pub struct DrawEngine {
 struct Resident {
     ctx: u32,
     surface: opgpu_surface::resolve::Resolved,
+    comp_swap: u32,
     baseline: Vec<u8>,
     aliases: Vec<(u64, u64)>,
     dirty: bool,
@@ -67,6 +68,7 @@ impl DrawEngine {
             .unwrap()
             .read_target(&mut pixels)
             .map_err(|e| Fault::packet(0, e))?;
+        convert_component_order(&mut pixels, target.comp_swap);
         let mut tiled = target.baseline.clone();
         level
             .layout
@@ -302,7 +304,10 @@ impl DrawEngine {
             return skip("skipped_graphics_stage");
         }
         let draw_class = (matches!(d.draw.kind, DrawKind::Auto) && d.draw.initiator == 2
-            || matches!(d.draw.kind, DrawKind::IndexOffset2 { .. }) && d.draw.initiator == 0)
+            || matches!(
+                d.draw.kind,
+                DrawKind::IndexOffset2 { .. } | DrawKind::Index2 { .. }
+            ) && d.draw.initiator == 0)
             && d.draw.count <= 65536
             && d.draw.instances == 1
             && matches!(d.primitive_type, 4 | 6)
@@ -429,11 +434,36 @@ impl DrawEngine {
                 return skip("skipped_graphics_export_sequence");
             }
         }
-        let t = &d.targets[0];
-        let surface = opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), t)
-            .map_err(|_| DrawError::Skip("skipped_target_layout"))?;
+        if d.targets.is_empty() && !d.depth.depth_test() {
+            // Absence of attachments does not prove supported shaders or valid
+            // memory accesses. Until full no-effect execution is implemented,
+            // keep this an explicit refusal, including for otherwise valid code.
+            return skip("skipped_no_output_contract");
+        }
+        let t = d.targets.first();
+        let depth_surface = resolve_depth(d)?;
+        let surface = if let Some(t) = t {
+            opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), t)
+                .map_err(|_| DrawError::Skip("skipped_target_layout"))?
+        } else {
+            // Depth-only prepasses still rasterize and update DB. Their Vulkan
+            // colour attachment is private scratch with every colour write masked.
+            self.flush(maps, backing)?;
+            depth_surface.as_ref().unwrap().clone()
+        };
         if surface.metadata != Default::default() || surface.bytes > 128 * 1024 * 1024 {
             return skip("skipped_target_metadata_or_extent");
+        }
+        if let (Some(depth), Some(resident)) = (&depth_surface, &self.resident) {
+            let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
+            let aliases = maps.read_aliases(ctx, read_base, depth.bytes as usize)?;
+            if resident.dirty
+                && aliases
+                    .iter()
+                    .any(|&(a, b)| resident.aliases.iter().any(|&(lo, hi)| a < hi && lo < b))
+            {
+                self.flush(maps, backing)?;
+            }
         }
         // Compile first; unsupported instructions never allocate a device or change pixels.
         let mut shaders = Vec::new();
@@ -492,6 +522,10 @@ impl DrawEngine {
                 crate::shader::GraphicsAbi::new(shader.clone(), launch, d.io.col_format, true)
                     .with_io(d.io)
                     .with_dx_clip(d.viewport.clip_cntl & (1 << 19) != 0)
+                    .with_depth_before_shader(
+                        fields::db_shader_control::DEPTH_BEFORE_SHADER.get(d.depth.shader_control)
+                            != 0,
+                    )
                     .with_images(image_bindings);
             let words = compile_full(
                 p,
@@ -521,11 +555,11 @@ impl DrawEngine {
                 self.report_map(format!("shader mirror subpage ctx={ctx}{}", map_detail(m)));
             }
         }
-        if self
-            .resident
-            .as_ref()
-            .is_some_and(|old| old.ctx != ctx || old.surface != surface)
-        {
+        if self.resident.as_ref().is_some_and(|old| {
+            old.ctx != ctx
+                || old.surface != surface
+                || old.comp_swap != t.map_or(1, |t| t.comp_swap())
+        }) {
             self.flush(maps, backing)?;
         }
         if self
@@ -625,29 +659,43 @@ impl DrawEngine {
         let level = &surface.levels[0];
         let width = level.pitch;
         let height = level.height;
-        if self.resident.is_none() {
-            let mut tiled = vec![0; surface.bytes as usize];
-            maps.read(backing, ctx, surface.base, &mut tiled)?;
-            maps.check_write(backing, ctx, surface.base, tiled.len())?;
-            let mut pixels = vec![0; width as usize * height as usize * 4];
-            level
-                .layout
-                .detile(&tiled, width, height, 1, &mut pixels)
-                .map_err(|_| DrawError::Skip("skipped_target_detile"))?;
-            gpu.load_target(width, height, &pixels).map_err(gpu_fault)?;
-            self.resident = Some(Resident {
-                ctx,
-                surface: surface.clone(),
-                aliases: maps.read_aliases(ctx, surface.base, tiled.len())?,
-                baseline: tiled,
-                dirty: false,
-            });
-            self.target_loads += 1;
+        if let Some(t) = t {
+            if self.resident.is_none() {
+                let mut tiled = vec![0; surface.bytes as usize];
+                maps.read(backing, ctx, surface.base, &mut tiled)?;
+                maps.check_write(backing, ctx, surface.base, tiled.len())?;
+                let mut pixels = vec![0; width as usize * height as usize * 4];
+                level
+                    .layout
+                    .detile(&tiled, width, height, 1, &mut pixels)
+                    .map_err(|_| DrawError::Skip("skipped_target_detile"))?;
+                convert_component_order(&mut pixels, t.comp_swap());
+                gpu.load_target(width, height, &pixels).map_err(gpu_fault)?;
+                self.resident = Some(Resident {
+                    ctx,
+                    surface: surface.clone(),
+                    comp_swap: t.comp_swap(),
+                    aliases: maps.read_aliases(ctx, surface.base, tiled.len())?,
+                    baseline: tiled,
+                    dirty: false,
+                });
+                self.target_loads += 1;
+            }
+        } else {
+            gpu.load_target(
+                width,
+                height,
+                &vec![0; width as usize * height as usize * 4],
+            )
+            .map_err(gpu_fault)?;
         }
         let (x, y, w, h) = d.viewport.rect();
         let (near, far) = d.viewport.depth_range();
         let scissor = effective_scissor(d);
         let target_ready = std::time::Instant::now();
+        let mut depth_frame = depth_surface
+            .map(|surface| DepthFrame::load(maps, backing, ctx, d, surface, width, height))
+            .transpose()?;
         let info = opgpu_vulkan::Draw {
             vs: &shaders[0],
             ps: &shaders[1],
@@ -659,29 +707,38 @@ impl DrawEngine {
             scissor,
             cull: (d.raster.su_sc_mode_cntl & 3),
             clockwise: d.raster.su_sc_mode_cntl & 4 != 0,
-            write_mask: u32::from(t.write_mask) & d.blend.shader_mask & 15,
+            write_mask: t.map_or(0, |t| u32::from(t.write_mask) & d.blend.shader_mask & 15),
             count: vertices.len() as u32,
             instances: 1,
-            blend: t.blend_enabled(),
+            blend: t.is_some_and(|t| t.blend_enabled()),
+            blend_alpha_src: t.is_some_and(|t| t.blend & (1 << 29) == 0),
+            depth_buffer: depth_frame.as_ref().map(|depth| opgpu_vulkan::DepthBuffer {
+                pixels: &depth.pixels,
+                compare: d.depth.depth_func(),
+                write: d.depth.depth_write(),
+            }),
         };
         self.native_attempts += 1;
-        if let Err(e) = gpu.draw_resident(&info) {
-            // A pipeline compiler failure is retried once using dynamic register
-            // indexing. There is no interpreter fallback in normal execution.
-            if !e.starts_with("graphics pipeline: ERROR_INITIALIZATION_FAILED") {
-                return Err(gpu_fault(e));
+        let depth_output = match gpu.draw_resident(&info) {
+            Ok(depth) => depth,
+            Err(e) => {
+                // A pipeline compiler failure is retried once using dynamic
+                // register indexing, before either attachment is committed.
+                if !e.starts_with("graphics pipeline: ERROR_INITIALIZATION_FAILED") {
+                    return Err(gpu_fault(e));
+                }
+                self.spill_attempts += 1;
+                let vs = crate::spill::register_array(&shaders[0]).map_err(gpu_fault)?;
+                let ps = crate::spill::register_array(&shaders[1]).map_err(gpu_fault)?;
+                let retry = opgpu_vulkan::Draw {
+                    vs: &vs,
+                    ps: &ps,
+                    ..info
+                };
+                gpu.draw_resident(&retry)
+                    .map_err(|e| gpu_fault(format!("graphics pipeline spill failed: {e}")))?
             }
-            self.spill_attempts += 1;
-            let vs = crate::spill::register_array(&shaders[0]).map_err(gpu_fault)?;
-            let ps = crate::spill::register_array(&shaders[1]).map_err(gpu_fault)?;
-            let retry = opgpu_vulkan::Draw {
-                vs: &vs,
-                ps: &ps,
-                ..info
-            };
-            gpu.draw_resident(&retry)
-                .map_err(|e| gpu_fault(format!("graphics pipeline spill failed: {e}")))?;
-        }
+        };
         let mut fault = [0; 4];
         heap.read(aligned + fault_offset, &mut fault)
             .map_err(gpu_fault)?;
@@ -690,18 +747,7 @@ impl DrawEngine {
             return skip("retry_resident_feedback");
         }
         if flags & !crate::shader::REFUSALS != 0 {
-            use opgpu_gcn_spirv::abi::Fault as ShaderFault;
-            let images = [
-                ("ImageDescriptor", ShaderFault::ImageDescriptor),
-                ("ImageQuad", ShaderFault::ImageQuad),
-                ("ImageCoordinate", ShaderFault::ImageCoordinate),
-                ("ImageLod", ShaderFault::ImageLod),
-                ("Memory", ShaderFault::Memory),
-            ];
-            let names: Vec<_> = images
-                .into_iter()
-                .filter_map(|(name, f)| (flags & f.bit() != 0).then_some(name))
-                .collect();
+            let names = crate::shader::fault_names(flags);
             return Err(gpu_fault(format!(
                 "graphics shader fault mask {flags:#x} {names:?}"
             )));
@@ -716,9 +762,17 @@ impl DrawEngine {
             return skip("skipped_PA_CL_NANINF_CNTL_nonfinite_position");
         }
         let rendered = std::time::Instant::now();
+        if let Some(pixels) = depth_output {
+            depth_frame
+                .as_mut()
+                .unwrap()
+                .store(maps, backing, ctx, &pixels)?;
+        }
         gpu.commit_target().map_err(gpu_fault)?;
         self.textured_executed += u64::from(has_images);
-        self.resident.as_mut().unwrap().dirty = true;
+        if let Some(resident) = &mut self.resident {
+            resident.dirty = true;
+        }
         if self.executed < 4 {
             eprintln!("opgpu: draw phases ctx={ctx} cold_device={cold_device} translate_us={} mirror_us={} device_us={} upload_us={} target_read_detile_us={} vk_draw_us={} resident_commit_us={}",
                 (translated - started).as_micros(), (mirrored - translated).as_micros(),
@@ -740,7 +794,12 @@ fn triangle_vertices(
 ) -> Result<Vec<u32>, DrawError> {
     let mut input = match d.draw.kind {
         DrawKind::Auto => (0..d.draw.count).collect::<Vec<_>>(),
-        DrawKind::IndexOffset2 { offset, max_size } => {
+        DrawKind::IndexOffset2 { .. } | DrawKind::Index2 { .. } => {
+            let (offset, max_size) = match d.draw.kind {
+                DrawKind::IndexOffset2 { offset, max_size } => (offset, max_size),
+                DrawKind::Index2 { max_size, .. } => (0, max_size),
+                _ => unreachable!(),
+            };
             if d.draw.index_type & !1 != 0 || d.restart_index.is_some() {
                 return skip("skipped_index_type_or_restart");
             }
@@ -815,6 +874,7 @@ fn validate_program(p: &Program) -> Result<(), DrawError> {
         if [
             "store",
             "atomic",
+            "sendmsg",
             "mbcnt",
             "readlane",
             "readfirstlane",
@@ -979,49 +1039,68 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
     {
         return skip("skipped_missing_depth_target_state");
     }
-    if !(d.depth.depth_control == 0
-        || d.depth.depth_control == 0x700794 && d.depth.target.is_none())
-        || regs.get(reg::DB_RENDER_CONTROL).is_some_and(|x| x != 0)
-    {
+    // Comparison functions and backface selection cannot run while their
+    // tests are disabled. With no DB target the disabled-Z write bit has no
+    // destination either. Keep bounds/tests, colour gating and reserved bits
+    // outside this no-depth path (GFX7 DB_DEPTH_CONTROL field definitions).
+    let inactive_depth = fields::db_depth_control::ZFUNC.mask()
+        | fields::db_depth_control::BACKFACE_ENABLE.mask()
+        | fields::db_depth_control::STENCILFUNC.mask()
+        | fields::db_depth_control::STENCILFUNC_BF.mask();
+    let depth_bits = inactive_depth
+        | fields::db_depth_control::Z_ENABLE.mask()
+        | fields::db_depth_control::Z_WRITE_ENABLE.mask();
+    if !d.depth.depth_test() && d.depth.depth_write() && d.depth.target.is_some() {
         return skip("skipped_depth_stencil");
     }
-    if d.targets.is_empty() {
-        return skip("skipped_no_colour_target");
+    if d.depth.depth_control & !depth_bits != 0 || d.depth.render_control != 0 {
+        return skip("skipped_depth_stencil");
+    }
+    if d.depth.depth_test() && d.depth.target.is_none() {
+        return skip("skipped_depth_stencil");
+    }
+    resolve_depth(d)?;
+    if d.targets.is_empty() && !d.depth.depth_test() {
+        return Ok(());
     }
     if d.targets.len() > 1 {
         return skip("skipped_multiple_colour_targets");
     }
-    let t = &d.targets[0];
-    if t.info & 3 != 0 {
-        return skip("skipped_CB_COLOR0_INFO_ENDIAN");
+    if let Some(t) = d.targets.first() {
+        if t.info & 3 != 0 {
+            return skip("skipped_CB_COLOR0_INFO_ENDIAN");
+        }
+        // GFX7 ROUND_MODE=1 is ROUND_TRUNCATE. Vulkan's UNORM conversion
+        // cannot implement it (e.g. 0.5 must become 127, not 128).
+        if t.info & (1 << 18) != 0 {
+            return skip("skipped_CB_COLOR0_INFO_ROUND_MODE");
+        }
+        if t.slot != 0
+            || t.format() != 10
+            || t.number_type() != 0
+            || !matches!(t.comp_swap(), 0 | 1)
+            || t.slices() != (0, 1)
+            || (t.blend_enabled() && !matches!(t.blend, 0x65010504 | 0x40000504))
+            || d.blend.color_control != 0xcc0010
+        {
+            return skip("skipped_target_format_or_blend");
+        }
     }
-    // GFX7 ROUND_MODE=1 is ROUND_TRUNCATE. Vulkan's UNORM conversion
-    // cannot implement it (e.g. 0.5 must become 127, not 128).
-    if t.info & (1 << 18) != 0 {
-        return skip("skipped_CB_COLOR0_INFO_ROUND_MODE");
-    }
-    if t.slot != 0
-        || t.format() != 10
-        || t.number_type() != 0
-        || t.comp_swap() != 1
-        || t.slices() != (0, 1)
-        || (t.blend_enabled() && t.blend != 0x65010504)
-        || d.blend.color_control != 0xcc0010
-    {
-        return skip("skipped_target_format_or_blend");
-    }
-    if d.io.ps_inputs() > 2
+    if d.io.ps_inputs() > 5
         || d.io.pos_format != 4
         || d.io.z_format != 0
         || !matches!(d.io.col_format, 4 | 9)
     {
         return skip("skipped_graphics_io");
     }
+    if d.io.ps_input_ena & 0xf00 != 0 && d.io.baryc_cntl & ((3 << 16) | (1 << 20)) != 0 {
+        return skip("skipped_pixel_position_location");
+    }
     if d.io.ps_inputs() != 0 {
         if d.io.vs_out_config & !0x3e != 0
-            || (d.io.vs_out_config >> 1) & 31 > 1
+            || (d.io.vs_out_config >> 1) & 31 > 4
             || d.io.ps_in_control & !0x403f != 0
-            || d.io.baryc_cntl != 0
+            || d.io.baryc_cntl & !(1 << 24) != 0
             || d.raster.su_sc_mode_cntl & (1 << 20) != 0
         {
             return skip("skipped_interpolation_state");
@@ -1150,9 +1229,14 @@ fn effective_scissor(d: &DrawState) -> [u32; 4] {
     if d.scissors.viewport_enable {
         s = s.intersect(d.scissors.viewport);
     }
-    let t = &d.targets[0];
-    s.x1 = s.x1.min(t.pitch_px());
-    s.y1 = s.y1.min(t.height_px());
+    let (width, height) = if let Some(t) = d.targets.first() {
+        (t.pitch_px(), t.height_px())
+    } else {
+        let depth = d.depth.target.as_ref().unwrap();
+        (depth.pitch_px(), depth.height_px())
+    };
+    s.x1 = s.x1.min(width);
+    s.y1 = s.y1.min(height);
     [
         s.x0,
         s.y0,
@@ -1160,6 +1244,93 @@ fn effective_scissor(d: &DrawState) -> [u32; 4] {
         s.y1.saturating_sub(s.y0),
     ]
 }
+/// Vulkan uses BGRA8 for its retained image. NORMAL RGBA targets need a
+/// reversible conversion at upload/writeback, including RTT sampled through T#.
+fn convert_component_order(pixels: &mut [u8], swap: u32) {
+    if swap == 0 {
+        for p in pixels.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+    }
+}
+fn resolve_depth(d: &DrawState) -> Result<Option<opgpu_surface::resolve::Resolved>, DrawError> {
+    if !d.depth.depth_test() {
+        return Ok(None);
+    }
+    let target = d
+        .depth
+        .target
+        .as_ref()
+        .ok_or(DrawError::Skip("skipped_depth_stencil"))?;
+    if target.z_format() != 1 || target.stencil_format() != 0 || target.slices() != (0, 1) {
+        return skip("skipped_depth_target_format");
+    }
+    if d.depth.depth_write() && target.z_read_base != target.z_write_base {
+        return skip("skipped_depth_separate_read_write_planes");
+    }
+    let surface = opgpu_surface::resolve::depth_plane(&Tables::liverpool(RowSize::Kib2), target)
+        .map_err(|_| DrawError::Skip("skipped_depth_target_layout"))?;
+    if surface.metadata != Default::default() || surface.bytes > 128 * 1024 * 1024 {
+        return skip("skipped_depth_target_metadata_or_extent");
+    }
+    Ok(Some(surface))
+}
+struct DepthFrame {
+    surface: opgpu_surface::resolve::Resolved,
+    tiled: Vec<u8>,
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+impl DepthFrame {
+    fn load(
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        d: &DrawState,
+        surface: opgpu_surface::resolve::Resolved,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, DrawError> {
+        let level = &surface.levels[0];
+        if width > level.pitch || height > level.height {
+            return skip("skipped_depth_target_extent");
+        }
+        let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
+        let mut tiled = vec![0; surface.bytes as usize];
+        maps.read(backing, ctx, read_base, &mut tiled)?;
+        if d.depth.depth_write() {
+            maps.check_write(backing, ctx, surface.base, tiled.len())?;
+        }
+        let mut pixels = vec![0; width as usize * height as usize * 2];
+        level
+            .layout
+            .detile(&tiled, width, height, 1, &mut pixels)
+            .map_err(|_| DrawError::Skip("skipped_depth_target_detile"))?;
+        Ok(Self {
+            surface,
+            tiled,
+            pixels,
+            width,
+            height,
+        })
+    }
+    fn store(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+        ctx: u32,
+        pixels: &[u8],
+    ) -> Result<(), DrawError> {
+        self.surface.levels[0]
+            .layout
+            .tile(pixels, self.width, self.height, 1, &mut self.tiled)
+            .map_err(|_| DrawError::Skip("skipped_depth_target_tile"))?;
+        maps.write(backing, ctx, self.surface.base, &self.tiled)?;
+        Ok(())
+    }
+}
+
 pub fn read_program(
     maps: &Mappings,
     backing: &impl Backing,
@@ -1397,6 +1568,30 @@ mod tests {
             let indices =
                 triangle_vertices(&maps, &pages, 2, &d).unwrap_or_else(|_| panic!("indices"));
             assert_eq!(indices, [13, 15, 17, 15, 19, 17]);
+            d.draw.kind = DrawKind::Index2 {
+                index_addr: va + 2 * u64::from(d.draw.index_bytes()),
+                max_size: 4,
+            };
+            // DRAW_INDEX_2 owns its address; stale INDEX_BASE is irrelevant.
+            d.draw.index_base = 0xdead0000;
+            assert_eq!(
+                triangle_vertices(&maps, &pages, 2, &d)
+                    .unwrap_or_else(|_| panic!("Index2 indices")),
+                indices
+            );
+            d.draw.kind = DrawKind::Index2 {
+                index_addr: va,
+                max_size: 3,
+            };
+            assert!(matches!(
+                triangle_vertices(&maps, &pages, 2, &d),
+                Err(DrawError::Skip("skipped_index_extent"))
+            ));
+            d.draw.kind = DrawKind::IndexOffset2 {
+                offset: 2,
+                max_size: 6,
+            };
+            d.draw.index_base = va;
             d.raster.su_sc_mode_cntl = 1 << 19;
             let indices =
                 triangle_vertices(&maps, &pages, 2, &d).unwrap_or_else(|_| panic!("indices"));

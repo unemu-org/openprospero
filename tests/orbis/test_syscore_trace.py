@@ -31,6 +31,9 @@ class FullTrace(unittest.TestCase):
                                 (gpu_ipc_trace.payload_script() if payload else ''))
                     self.assertEqual(script, expected)
                     self.assertEqual(syscore_trace.pointer_type_errors(script), [])
+                    admitted = syscore_trace.compose(payload, snapshot, admission_tails=True)
+                    self.assertIn(gpu_ipc_trace.ADMISSION, admitted)
+                    self.assertEqual(syscore_trace.pointer_type_errors(admitted), [])
 
     def test_r85_conflict_detected_only_when_fragments_are_composed(self):
         # The old focused script had no IPMI clause: it missed this collision.
@@ -62,7 +65,8 @@ fbt:::entry { this->p = (struct uio *)arg2; }
         self.assertLess(probe.GUEST.index('dtrace -e -Z -s'),
                         probe.GUEST.index('jexec sony /tmp/capture-probe/GnmCompositor'))
         source = Path(probe.__file__).read_text()
-        self.assertIn('syscore_trace.compose(gnm_payload=enabled, snapshot=snapshot)', source)
+        self.assertIn('admission_tails=admission)', source)
+        self.assertIn("'trace-admission.d'", source)
 
 
 if __name__ == '__main__':

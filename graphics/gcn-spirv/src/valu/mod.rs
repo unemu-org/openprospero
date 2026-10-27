@@ -446,7 +446,9 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             return Err(unsupported(o, i, why));
         }
     }
-    let env = if fsrc != 0 || fdst || t.hsrc != 0 || t.hdst {
+    // CNDMASK permits sign modifiers but copies raw bits. Its admission
+    // must not depend on float MODE, flush denormals or canonicalize NaNs.
+    let env = if name != "v_cndmask_b32" && (fsrc != 0 || fdst || t.hsrc != 0 || t.hdst) {
         Some(env(c, o, i, name)?)
     } else {
         None

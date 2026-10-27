@@ -160,3 +160,88 @@ fn exact_display_wire_lengths_and_error_has_no_completion() {
         }]
     );
 }
+
+#[test]
+fn malformed_submit_reports_error_and_same_context_can_submit_and_flip_again() {
+    use opgpu_pm4::{
+        header::{pkt3, PKT3_NOP_PAD},
+        opcode,
+        words::to_bytes,
+    };
+    use opgpu_runtime::{Ib, Map, Submit, GPU_READ, GPU_WRITE};
+    let mut runtime = Runtime::default();
+    runtime.create(2).unwrap();
+    runtime.register(2, reg(0, 0)).unwrap();
+    let mut pages = PageImages::default();
+    let va = 0x200000;
+    pages
+        .insert(9, 0, to_bytes(&[pkt3(opcode::NOP, 0, false)]))
+        .unwrap();
+    runtime
+        .mappings
+        .map(
+            2,
+            Map {
+                va,
+                size: 4,
+                attr: GPU_READ | GPU_WRITE,
+                backing: 9,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+    let mut submit = Submit {
+        ctx: 2,
+        queue: 0,
+        submit_id: 1,
+        flip_token: 0,
+        flags: 0,
+        ibs: vec![Ib {
+            va,
+            dwords: 1,
+            kind: 0,
+        }],
+    };
+    let mut clock = Time::default();
+    let mut events = Events::default();
+    assert!(matches!(
+        runtime.submit(&submit, &mut pages, &mut clock, &mut events),
+        Err(Fault::BadPacket { .. })
+    ));
+    assert!(matches!(
+        events.0.as_slice(),
+        [Event::Error {
+            ctx: 2,
+            submit_id: 1,
+            ..
+        }]
+    ));
+    assert!(runtime.state(2).is_some());
+    assert!(runtime
+        .flip(2, flip(0, 0, 3, 1, 1), &mut clock, &mut events)
+        .is_err());
+    opgpu_runtime::Backing::write(&mut pages, 9, 0, &to_bytes(&[PKT3_NOP_PAD])).unwrap();
+    submit.submit_id = 2;
+    runtime
+        .submit(&submit, &mut pages, &mut clock, &mut events)
+        .unwrap();
+    runtime
+        .flip(2, flip(0, 0, 3, 2, 2), &mut clock, &mut events)
+        .unwrap();
+    assert!(matches!(
+        events.0.as_slice(),
+        [
+            Event::Error { .. },
+            Event::SubmitComplete {
+                ctx: 2,
+                submit_id: 2
+            },
+            Event::FlipDone {
+                ctx: 2,
+                buffer_index: 0,
+                flip_arg: 2,
+                ..
+            }
+        ]
+    ));
+}

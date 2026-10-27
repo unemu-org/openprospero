@@ -159,7 +159,10 @@ impl VSharp {
         let s = &mut c.s;
         let u32 = s.t.u32;
         let u64 = s.u64();
-        let hi = field(s, words[1], 0, 16)?;
+        // Liverpool V# byte base is 40 bits (not the generic SI 48-bit field).
+        // Decode here for both vector and scalar buffer loads, before offsets
+        // and bounds checks. Never fold the final address in map_walk.
+        let hi = field(s, words[1], 0, 8)?;
         let base = s.pack(words[0], hi)?;
         let _ = u64;
         let stride = field(s, words[1], 16, 14)?;
@@ -937,15 +940,19 @@ fn smrd_load(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         let inr = in_range(c, a)?;
         let w = load_word(c, o, a, inr)?;
         let nv = if limit.is_some() {
-            // The old value is read as any scalar source: a per-lane or diverged one is
-            // refused there (design notes W2, W3), so the result is the wave's.
-            let supplied = if !c.regs.definite.contains(&r) {
-                c.abi
-                    .scalar_load_old(&mut c.s, r, inr)
-                    .map_err(abi(Some(o)))?
-            } else {
-                None
-            };
+            // The old value matters only on OOB. An ABI may refuse that path
+            // before supplying an unreachable placeholder, including when the
+            // previous destination held a mask. Otherwise the normal W2/W3
+            // scalar read rules apply; no whole-wave mask is fabricated.
+            let supplied =
+                if !c.regs.definite.contains(&r) || c.spread(r) != crate::abi::Spread::Wave {
+                    let spread = c.spread(r);
+                    c.abi
+                        .scalar_load_old(&mut c.s, r, inr, spread)
+                        .map_err(abi(Some(o)))?
+                } else {
+                    None
+                };
             let old = if let Some(old) = supplied {
                 old
             } else {

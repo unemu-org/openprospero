@@ -46,7 +46,8 @@ int main(long *ap) {
     flip.eop=1;
     check(error(S(54,dce,ORBIS_DCE_FLIP,&flip),25),"capture unsupported EOP token stays unavailable");
     struct orbis_gc_ib ib[10];
-    for(unsigned i=0;i<10;i++) ib[i]=(struct orbis_gc_ib){0xc0023f00,(uint32_t)address,(uint32_t)((u64)address>>32),0x8000};
+    for(unsigned i=0;i<10;i++) ib[i]=(struct orbis_gc_ib){0xc0023f00,(uint32_t)address,
+        (uint32_t)((u64)address>>32)|0x7000,0xa0008000}; /* Poison ignored padding. */
     struct orbis_gc_submit submit={3,10,(u64)ib};
     check(success(S(54,gc,ORBIS_GC_SUBMIT,&submit)),"capture ten 128 KiB IBs");
     i64 q=S(362,0,0,0);

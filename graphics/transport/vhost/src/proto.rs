@@ -19,10 +19,7 @@ pub const LABEL: u16 = 0x50;
 pub const SUBMIT_COMPLETE: u16 = 0x51;
 pub const ERROR: u16 = 0x5f;
 
-pub const E_BAD_MESSAGE: u32 = 1;
-pub const E_NOT_IMPLEMENTED: u32 = 2;
-pub const E_STALE: u32 = 3;
-pub const E_BAD_ADDRESS: u32 = 4;
+include!(concat!(env!("OUT_DIR"), "/errors.rs"));
 
 /// SUBMIT limits (SPEC v1): at most 128 packets, each 1..2^20-1 dwords.
 pub const MAX_PACKETS: usize = 128;
@@ -301,6 +298,12 @@ impl Dedup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_error_codes_preserve_the_v1_wire_abi() {
+        assert_eq!([E_BAD_MESSAGE, E_NOT_IMPLEMENTED, E_STALE, E_BAD_ADDRESS, E_BAD_PACKET, E_NO_CONTEXT],
+                   [1, 2, 3, 4, 5, 6]);
+    }
 
     #[test]
     fn a_seq_far_ahead_is_refused_and_does_not_poison_the_window() {

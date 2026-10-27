@@ -120,7 +120,8 @@ trap doorbell writes instead of sharing the page (S01 §6, ASSUMED unnecessary).
 | 0x52 | `FLIP_DONE` | `u32 ctx, u32 videoout, u32 buffer_index, u64 flip_arg` | VideoOut flip event (equeue) |
 | 0x5f | `ERROR` | `u32 ctx, u64 submit_id, u32 code, char text[]` | a request the runtime could not execute; `submit_id` is 0 when the request was not a submit. Codes below. The kernel logs it (chapter 10) |
 
-`ERROR` codes:
+`ERROR` codes (canonical definitions in [errors.h](errors.h), included by the
+guest modules and used to generate the host Rust constants):
 
 | code | name | meaning |
 |---|---|---|

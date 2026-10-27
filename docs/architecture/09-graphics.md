@@ -313,6 +313,21 @@ Strategy: S10 (`op-5ry.14`).
   them. Selectable dependency captures (`--opgpu-capture-draw-class`) feed headless replay tests that
   keep only hashes and statistics in git. S24 with `--opgpu-draws` renders the original ShellUI: the
   boot SONY logo and dialogs with correct text (MEASURED, frames kept outside the repository).
+- **Amendment 2026-10-27 (op-xe1.12, `docs/research/t5-setup-page.md`): the first-boot controller
+  setup page renders.** Labels and timestamps are release stores made after the fenced work and its
+  target writeback, in submit order; timestamps are sampled after completion. A V# base address is
+  40 bits in every decoder (descriptor accessor, interpreter, recompiler, texture discovery); the
+  padding bits above it never reach an address. The DrawEngine adds `DRAW_INDEX_2`, D16 and
+  depth-only passes with `DEPTH_BEFORE_SHADER` as early fragment tests, 1D RGBA16F images and
+  render-target feedback. A draw with no colour or depth output is a named refusal until its
+  no-effect contract is established. A PM4 execution fault is reported without failing the submit
+  ioctl and keeps the context, exports and pins; its labels and interrupt are withheld, never
+  synthesised. GC ioctl `0xc0048115` (`sceGnmSysIsGameClosed`) answers "open" until the address
+  space is quarantined (ASSUMED; without it the compositor read an unwritten word and reset in a
+  loop). S24 renders the "Connect DUALSHOCK 4" page (MEASURED). OPEN: ShellUI submits an IB whose
+  last dword is an ordinary NOP header with its body past the IB end; rejecting it withholds the
+  interrupt, the compositor's 2 s wait times out and it resets to black clears. Interleaved lines in
+  the scrolling multilingual text are not yet explained.
 
 ## Elements
 

@@ -132,8 +132,13 @@ int main(void) {
  assert(!orbis_dce_take(&ta,first)&&orbis_dce_take(&ta,first)==EINVAL);
  assert(!orbis_dce_finish(&ta,first,55,true)&&p->pending==1&&posts==2);
  assert(orbis_dce_take(&ta,first)==EINVAL&&orbis_dce_finish(&ta,first,55,true)==EINVAL);
- assert(!orbis_dce_take(&ta,second));int before=posts;
- assert(orbis_dce_finish(&ta,second,56,false)==EIO&&p->pending==0&&posts==before);
+ assert(!orbis_dce_take(&ta,second));int before=posts,sent_before=sends;
+ assert(!orbis_dce_finish(&ta,second,56,false)&&p->pending==0&&posts==before&&sends==sent_before);
+ assert(orbis_dce_finish(&ta,second,56,false)==EINVAL); /* retired once */
+ assert(!orbis_dce_flip(p,&ta,&f)&&!orbis_dce_take(&ta,token));
+ p->live->active=false;
+ assert(orbis_dce_finish(&ta,token,57,true)==EIO&&p->pending==0&&posts==before&&sends==sent_before);
+ p->live->active=true;
  /* No successful flip on wrong tuple, short frame or transport error. */
  f.eop=0;wrong=true;assert(orbis_dce_flip(p,&ta,&f)==EIO&&p->pending==0&&posts==before);wrong=false;
  reply=false;assert(orbis_dce_flip(p,&ta,&f)==EIO&&p->pending==0&&posts==before);reply=true;

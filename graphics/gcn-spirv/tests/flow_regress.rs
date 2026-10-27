@@ -612,3 +612,102 @@ fn exit_test_arms_back_edge_and_earlier_visits() {
     );
     named("g03", outcome_with(G03, &none, |_| {}, true), WIDEN);
 }
+
+// Authored from the public GFX7 opcode tables: a nested if/else complements
+// EXEC from a mask saved during the outer visit, then restores each region.
+fn setup_nested_exec_complement() -> Vec<u32> {
+    use opgpu_gcn::opcodes;
+    let sop1 = |name: &str, d: u32, a: u32| {
+        0xbe80_0000
+            | d << 16
+            | u32::from(opcodes::SOP1.iter().find(|(_, n)| *n == name).unwrap().0) << 8
+            | a
+    };
+    let sop2 = |name: &str, d: u32, a: u32, b: u32| {
+        0x8000_0000
+            | u32::from(opcodes::SOP2.iter().find(|(_, n)| *n == name).unwrap().0) << 23
+            | d << 16
+            | b << 8
+            | a
+    };
+    let cmp = |a: u32, b: u32| {
+        0x7c00_0000
+            | u32::from(
+                opcodes::VOPC
+                    .iter()
+                    .find(|(_, n)| *n == "v_cmp_lt_f32")
+                    .unwrap()
+                    .0,
+            ) << 17
+            | b << 9
+            | (256 + a)
+    };
+    let mut code = vec![
+        cmp(0, 1),
+        sop1("s_and_saveexec_b64", 20, 106),
+        0xbf880000,
+        cmp(2, 3),
+        sop1("s_and_saveexec_b64", 22, 106),
+        0xbf880000,
+        0x7e080281,
+        sop2("s_andn2_b64", 126, 22, 126),
+        0xbf880000,
+        0x7e080282,
+        sop1("s_mov_b64", 126, 22),
+        sop1("s_mov_b64", 126, 20),
+        0xbf810000,
+    ];
+    for (at, to) in [(2, 11), (5, 7), (8, 10)] {
+        code[at] |= (to - at - 1) as u32;
+    }
+    code
+}
+
+#[test]
+fn setup_nested_exec_complement_validates_with_current_visit_proof() {
+    // Existing cross-region/control-flow failures stay rejected. This subset
+    // is intentionally CPU-only; the older aggregate also executes GPU cases.
+    for (name, code) in [
+        ("B1", B1),
+        ("B2", B2),
+        ("B3", B3),
+        ("B4", B4),
+        ("B5", B5),
+        ("R3", R3),
+        ("C6 foreign", C6_FOREIGN),
+        ("C6 VGPR", C6_VGPR),
+    ] {
+        assert!(
+            outcome_with(code, &BTreeMap::new(), |_| {}, false).is_err(),
+            "{name} widened admission"
+        );
+    }
+    let code = setup_nested_exec_complement();
+    outcome_with(&code, &BTreeMap::new(), |_| {}, false)
+        .unwrap()
+        .unwrap();
+    let p = Program::build(&code, Kind::Shader).unwrap();
+    let mut a = StateAbi::for_wave(&wave());
+    let words = compile_full(&p, &BTreeMap::new(), &mut a, &support::options()).unwrap();
+    support::spirv_val("setup_nested_exec_complement", &words).unwrap();
+}
+
+#[test]
+#[ignore = "requires Vulkan/Metal; nested EXEC complement stays inside its outer visit, differential against whole-wave interpreter"]
+fn setup_nested_exec_complement_matches_interpreter_on_gpu() {
+    outcome_with(
+        &setup_nested_exec_complement(),
+        &BTreeMap::new(),
+        |w| {
+            for lane in 0..64 {
+                w.vgpr[0][lane] = (lane as f32).to_bits();
+                w.vgpr[1][lane] = 40f32.to_bits();
+                w.vgpr[2][lane] = (lane as f32).to_bits();
+                w.vgpr[3][lane] = 20f32.to_bits();
+            }
+        },
+        true,
+    )
+    .unwrap()
+    .unwrap();
+}

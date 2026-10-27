@@ -163,8 +163,13 @@ int main(long *ap) {
           zero(query,16) && zero(query+5,28) && query[12]==~0U,"gc_boot exact coherent 48 byte clock reply");
     uint32_t client[2]={0,0xa5};
     check(success(io(files[0],ORBIS_GC_CLIENT,client)) && client[0]==1 && client[1]==0xa5,"gc_boot client exact four bytes");
+    client[0]=~0U;
+    check(success(io(files[0],ORBIS_GC_IS_GAME_CLOSED,client)) && client[0]==0 && client[1]==0xa5,
+          "gc_boot open client closed-status overwrites stale output exactly four bytes");
+    check(error(io(files[0],ORBIS_GC_IS_GAME_CLOSED,(void *)1),14),"gc_boot closed-status inline copy fault");
     u64 prepare=3;
     check(success(io(files[0],ORBIS_GC_PREPARE,&prepare)) && prepare==3,"gc_boot prepare preserves input");
+    client[0]=1;
     check(success(io(files[0],ORBIS_GC_EXCEPTION,client)) && client[0]==1,"gc_boot exception admission inert");
     check(error(io(files[0],ORBIS_GC_CLIENT,(void *)1),14),"gc_boot inline copy fault");
     close_fd(files[1]);close_fd(0);

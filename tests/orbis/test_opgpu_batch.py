@@ -41,7 +41,7 @@ class MapBatch(unittest.TestCase):
         shim = (REPO / 'tests/orbis/host/opgpu_batch.c').read_text()
         with tempfile.TemporaryDirectory(prefix='opgpu-batch-') as tmp:
             path, exe = Path(tmp, 'test.c'), Path(tmp, 'test')
-            path.write_text(shim.replace('/* WIRE */', wire + transfer)
+            path.write_text(shim.replace('/* WIRE */', (REPO / 'graphics/protocol/errors.h').read_text() + wire + transfer)
                            .replace('/* RX */', rx).replace('/* CALL */', call))
             subprocess.run([os.environ.get('CC') or shutil.which('clang'), '-std=c11',
                             '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',

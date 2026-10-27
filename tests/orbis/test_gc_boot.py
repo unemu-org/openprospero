@@ -18,6 +18,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 def program():
     source = test_dmem.program()
+    source = source.replace('struct sce_aspace {', 'struct sce_aspace { bool gpu_failed;')
     source = source.replace('|| !state.aspace->lock.locked) abort();\n if(fail_pager)',
                             ') abort();\n if(fail_pager)')
     source = source.replace('const char *fmt, int i)', 'const char *fmt, ...)')

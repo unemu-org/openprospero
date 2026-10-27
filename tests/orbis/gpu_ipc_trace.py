@@ -16,6 +16,105 @@ records; they are byte streams, not protocol/message boundary assertions.
 import re
 
 
+# Opt-in CPU-side observations complement the runtime's MAP reads. The entry
+# table is copied before graphics_lock can delay admission; the admitted tail
+# follows the production descriptor copy/validation, before pinning or MAP.
+# Neither observation supplies bytes to execution. CPU-PROT_NONE may fault the
+# observer: retain that diagnostic rather than broadening CPU protections.
+# Per-CPU reservations bound concurrent entries before the global lock.
+ADMISSION = r'''
+BEGIN { admit_entries[0] = 0; admit_tails[0] = 0; admit_entry_tails[0] = 0; }
+fbt::graphics_ioctl:entry
+/(arg1 == 0xc0108102 || arg1 == 0xc020810c) &&
+ stringof(((struct cdev *)arg0)->si_name) == "gc"/ {
+ self->admit_seq = timestamp;
+ self->admit_entry_table = ((uint64_t *)arg2)[1];
+ self->admit_count = ((uint64_t *)arg2)[0] >> 32;
+}
+fbt::graphics_ioctl:entry
+/self->admit_seq && admit_entries[cpu] < 8192 / $1/ {
+ admit_entries[cpu]++;
+ @admit_entry_counts[cpu] = count();
+ this->admit_args = (uint64_t *)arg2;
+ this->admit_count = this->admit_args[0] >> 32;
+ this->admit_n = (this->admit_count < 256 ? this->admit_count : 256) * 16;
+ printf("%6d %d %s gc-descriptors tid %d seq %d request 0x%x queue %d count %d address 0x%x captured %d\n",
+     (timestamp-t0)/1000000, pid, execname, tid, self->admit_seq, arg1,
+     (uint32_t)this->admit_args[0], this->admit_count, this->admit_args[1], this->admit_n);
+ self->admit_table = this->admit_args[1]; self->admit_n = this->admit_n;
+}
+fbt::graphics_ioctl:entry /self->admit_n > 0/ {
+ tracemem(copyin(self->admit_table, self->admit_n), 4096, self->admit_n);
+}
+fbt::graphics_ioctl:entry { self->admit_table = 0; self->admit_n = 0; }
+sce:::gpu-op
+/stringof(arg1) == "ib-admit" && self->admit_seq && admit_tails[cpu] < 32768 / $1/ {
+ admit_tails[cpu]++;
+ @admit_tail_counts[cpu] = count();
+ this->admit_ib = (uint64_t *)arg3;
+ this->admit_tail_n = this->admit_ib[3] < 64 ? this->admit_ib[3] : 64;
+ self->admit_tail = this->admit_ib[2] + this->admit_ib[3] - this->admit_tail_n;
+ self->admit_tail_n = this->admit_tail_n;
+ printf("%6d %d %s gc-ib-tail tid %d seq %d index %d header 0x%x address 0x%x size %d offset %d captured %d\n",
+     (timestamp-t0)/1000000, pid, execname, tid, self->admit_seq,
+     this->admit_ib[0], this->admit_ib[1], this->admit_ib[2], this->admit_ib[3],
+     this->admit_ib[3] - this->admit_tail_n, this->admit_tail_n);
+}
+sce:::gpu-op /stringof(arg1) == "ib-admit" && self->admit_tail_n > 0/ {
+ tracemem(copyin(self->admit_tail, self->admit_tail_n), 64, self->admit_tail_n);
+}
+sce:::gpu-op /stringof(arg1) == "ib-admit"/ {
+ self->admit_tail = 0; self->admit_tail_n = 0;
+}
+fbt::graphics_ioctl:return {
+ self->admit_seq = 0; self->admit_table = 0; self->admit_n = 0;
+ self->admit_tail = 0; self->admit_tail_n = 0;
+ self->admit_entry_table = 0; self->admit_count = 0;
+ self->admit_entry_va = 0; self->admit_entry_n = 0;
+}
+END {
+ printa("gc-descriptor-budget cpu %d records %@d limit-total 8192 per-record 4096\n", @admit_entry_counts);
+ printa("gc-tail-budget cpu %d records %@d limit-total 32768 per-record 64\n", @admit_tail_counts);
+ printa("gc-entry-tail-budget cpu %d records %@d limit-total 32768 per-record 64\n", @admit_entry_tail_counts);
+}
+'''
+
+# Bounded unrolling is required by the guest's DTrace. Observe a documented
+# prefix, rather than adding kernel command reads or retaining scratch pointers
+# across probe clauses. Each entry tail uses a fresh descriptor read and carries
+# its own address/size: these observations are not an atomic RAM snapshot.
+ENTRY_TAIL_MAX = 16
+_entry_tails = ''
+for _index in range(ENTRY_TAIL_MAX):
+    _entry_tails += f'''
+fbt::graphics_ioctl:entry
+/self->admit_seq && self->admit_count > {_index} && admit_entry_tails[cpu] < 32768 / $1/ {{
+ admit_entry_tails[cpu]++;
+ @admit_entry_tail_counts[cpu] = count();
+ this->admit_entry_ib = (uint32_t *)copyin(self->admit_entry_table + {_index * 16}, 16);
+ this->admit_entry_size = (uint64_t)(this->admit_entry_ib[3] & 0xfffff) * 4;
+ this->admit_entry_va = (uint64_t)this->admit_entry_ib[1] |
+     ((uint64_t)(this->admit_entry_ib[2] & 0xff) << 32);
+ self->admit_entry_n = this->admit_entry_size < 64 ? this->admit_entry_size : 64;
+ self->admit_entry_va = this->admit_entry_va + this->admit_entry_size - self->admit_entry_n;
+ printf("%6d %d %s gc-entry-tail tid %d seq %d index {_index} header 0x%x address 0x%x size %d offset %d captured %d\\n",
+     (timestamp-t0)/1000000, pid, execname, tid, self->admit_seq,
+     this->admit_entry_ib[0], this->admit_entry_va, this->admit_entry_size,
+     this->admit_entry_size - self->admit_entry_n, self->admit_entry_n);
+}}
+fbt::graphics_ioctl:entry /self->admit_entry_n > 0/ {{
+ tracemem(copyin(self->admit_entry_va, self->admit_entry_n), 64, self->admit_entry_n);
+}}
+fbt::graphics_ioctl:entry {{ self->admit_entry_va = 0; self->admit_entry_n = 0; }}
+'''
+ADMISSION = ADMISSION.replace(
+    'fbt::graphics_ioctl:entry { self->admit_table = 0; self->admit_n = 0; }',
+    _entry_tails + '''fbt::graphics_ioctl:entry {
+ self->admit_table = 0; self->admit_n = 0;
+ self->admit_entry_table = 0; self->admit_count = 0;
+}''')
+
+
 def summarize(text):
     """Summarize emitted records only; retain diagnostics instead of implying
     that a dropped/faulted trace proves an absence of GPU/IPC activity.
@@ -347,7 +446,7 @@ KEVENT_MAX = 16
 for _index in range(KEVENT_MAX):
     CAPTURE += f'''
 syscall:orbis:orbis_kevent:entry
-/execname == "GnmCompositor" && arg1 != 0 && (int)arg2 > {_index} &&
+/arg1 != 0 && (int)arg2 > {_index} &&
  kevent_records[cpu] < 4096 / $1/ {{
  kevent_records[cpu]++;
  this->capture_kev = (uint64_t *)copyin((uintptr_t)arg1 + {_index * 32}, 32);
@@ -359,7 +458,7 @@ syscall:orbis:orbis_kevent:entry
 '''
 CAPTURE += f'''
 syscall:orbis:orbis_kevent:entry
-/execname == "GnmCompositor" && arg1 != 0 && (int)arg2 > {KEVENT_MAX}/ {{
+/arg1 != 0 && (int)arg2 > {KEVENT_MAX}/ {{
  printf("%6d %d %s kevent-truncated tid %d changes %d per-call-limit {KEVENT_MAX}\\n",
      (timestamp-t0)/1000000, pid, execname, tid, (int)arg2);
 }}

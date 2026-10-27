@@ -12,6 +12,29 @@ import syscore_explore as s24
 
 
 class GPUIPCTrace(unittest.TestCase):
+    def test_admission_observer_is_bounded_and_opt_in(self):
+        import syscore_trace
+        script = trace.ADMISSION
+        self.assertLess(script.index('admit_entries[cpu]++'),
+                        script.index('copyin(self->admit_table'))
+        self.assertLess(script.index('admit_tails[cpu]++'),
+                        script.index('copyin(self->admit_tail'))
+        self.assertIn('8192 / $1', script)
+        self.assertIn('32768 / $1', script)
+        self.assertIn('fbt::graphics_ioctl:entry', script)
+        self.assertIn('this->admit_ib[3] - this->admit_tail_n', script)
+        self.assertNotIn('"GnmCompositor"', script)
+        self.assertEqual(syscore_trace.pointer_type_errors(
+            syscore_trace.compose() + script), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            syscore_trace.write_fragments(tmp)
+            self.assertNotIn('gc-ib-tail', Path(tmp, 'gpu_trace.d').read_text())
+            syscore_trace.write_fragments(tmp, admission_tails=True)
+            self.assertIn('gc-ib-tail', Path(tmp, 'gpu_trace.d').read_text())
+        from argparse import Namespace
+        with self.assertRaisesRegex(ValueError, 'require --opgpu-no-draw'):
+            s24.nodraw_config(Namespace(opgpu_capture_admission_tails=True))
+
     def test_gpu_summary_counts_records_without_double_counting_end_aggregates(self):
         lines = [
             '  1 90 Shell UI gpu-submit dev gc queue 3 count 2 submits 8 ibs 9 bytes 48 tid 100',

@@ -137,6 +137,10 @@ pub(crate) fn exec_write_ok(c: &Ctx, i: &Instruction) -> bool {
             "s_and_b64" if ex(ssrc0) => readable64(c, ssrc1),
             "s_and_b64" if ex(ssrc1) => readable64(c, ssrc0),
             "s_andn2_b64" if ex(ssrc0) => readable64(c, ssrc1),
+            // The complement arm of a nested EXEC if/else may restore lanes
+            // from a saved mask of this visit. A & !B remains a subset of A;
+            // requiring A's current-visit tag preserves rules R-a and R-b.
+            "s_andn2_b64" => in_visit_op(c, ssrc0) && readable64(c, ssrc1),
             "s_or_b64" | "s_xor_b64" if ex(ssrc0) => in_visit_op(c, ssrc1),
             "s_or_b64" | "s_xor_b64" if ex(ssrc1) => in_visit_op(c, ssrc0),
             _ => false,

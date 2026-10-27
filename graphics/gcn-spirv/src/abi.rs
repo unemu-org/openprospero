@@ -184,6 +184,24 @@ pub enum Fault {
 }
 
 impl Fault {
+    /// Every fault emitted by the recompiler, including non-image faults.
+    /// Consumers must also report bits outside this catalogue explicitly.
+    pub const ALL: [Self; 13] = [
+        Self::DivScale,
+        Self::DivFmas,
+        Self::NoSubroutine,
+        Self::BadReturn,
+        Self::Memory,
+        Self::Resource,
+        Self::Format,
+        Self::Wave,
+        Self::Interp,
+        Self::ImageDescriptor,
+        Self::ImageQuad,
+        Self::ImageCoordinate,
+        Self::ImageLod,
+    ];
+
     /// Bit of the fault in a fault mask.
     pub fn bit(self) -> u32 {
         match self {
@@ -312,13 +330,15 @@ pub trait HostAbi {
     /// once; the recompiler masks the value with 63 where it shifts by it.
     fn lane(&mut self, spv: &mut Spv) -> Result<Word, AbiError>;
     /// Optional old value for a scalar buffer load whose destination is not
-    /// definitely written. A runtime may terminate/refuse the OOB path before
+    /// definitely written or whose previous value is a per-lane mask.
+    /// A runtime may terminate/refuse the OOB path before
     /// supplying a dead value; returning None retains the strict launch read.
     fn scalar_load_old(
         &mut self,
         _spv: &mut Spv,
         _reg: StateReg,
         _in_range: Word,
+        _spread: Spread,
     ) -> Result<Option<Word>, AbiError> {
         Ok(None)
     }

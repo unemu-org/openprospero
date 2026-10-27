@@ -60,8 +60,11 @@ impl Resource {
         let mut raw = [0; 8];
         raw[..words.len()].copy_from_slice(words);
         let mut t = ImageRsrc(raw);
-        if t.rsrc_type() != 9 {
-            return Err(U("image TYPE: only non-array 2D is admitted"));
+        if !matches!(t.rsrc_type(), 8 | 9) {
+            return Err(U("image TYPE: only non-array 1D/2D is admitted"));
+        }
+        if t.rsrc_type() == 8 && t.height() != 1 {
+            return Err(U("1D image HEIGHT must be one"));
         }
         if raw[2] >> 31 != 0 || raw[3] & (1 << 27) != 0 {
             return Err(U("image INTERLACED/ATC"));

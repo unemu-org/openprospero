@@ -41,6 +41,21 @@ impl Backing for RamBacking<'_> {
         self.check(id, off, data.len(), true)?;
         self.0.write(off, data)
     }
+    fn write_release(&mut self, spans: &[(u32, u64, usize)], data: &[u8]) -> Result<(), String> {
+        let mut at = 0;
+        let &(id, base, _) = spans.first().ok_or("empty completion mapping")?;
+        for &(part_id, off, n) in spans {
+            if part_id != id || off != base + at as u64 {
+                return Err("completion scalar crosses discontiguous physical mappings".into());
+            }
+            self.check(part_id, off, n, true)?;
+            at += n;
+        }
+        if at != data.len() {
+            return Err("completion mapping size mismatch".into());
+        }
+        self.0.write_release(base, data)
+    }
     fn publish(&mut self) -> Result<(), String> {
         fence(Ordering::Release);
         Ok(())
@@ -90,8 +105,12 @@ struct Events {
     packets: u64,
     capture_ib_faults: bool,
     ib_faults: Vec<crate::executor::IbFault>,
+    label_writes: Vec<crate::executor::LabelWrite>,
 }
 impl Sink for Events {
+    fn label_write(&mut self, write: crate::executor::LabelWrite) {
+        self.label_writes.push(write);
+    }
     fn observe_ib_faults(&self) -> bool {
         self.capture_ib_faults
     }
@@ -172,7 +191,7 @@ impl<C: Clock> Session<C> {
                         u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
                         0,
                         0,
-                        1,
+                        proto::E_BAD_MESSAGE,
                     );
                 }
                 return Vec::new();
@@ -195,13 +214,13 @@ impl<C: Clock> Session<C> {
             || bytes.len() > MAX_COMMAND
             || !self.admission.lock().unwrap().admit(h.seq)
         {
-            return Self::error(h.seq, ctx, submit_id, 1);
+            return Self::error(h.seq, ctx, submit_id, proto::E_BAD_MESSAGE);
         }
         if let Some(old) = self.history.iter().find(|old| old.seq == h.seq) {
             return if old.command == bytes {
                 old.frames.clone()
             } else {
-                Self::error(h.seq, ctx, submit_id, 1)
+                Self::error(h.seq, ctx, submit_id, proto::E_BAD_MESSAGE)
             };
         }
         if self
@@ -209,7 +228,7 @@ impl<C: Clock> Session<C> {
             .back()
             .is_some_and(|old| h.seq.wrapping_sub(old.seq) as i32 <= 0)
         {
-            return Self::error(h.seq, ctx, submit_id, 3);
+            return Self::error(h.seq, ctx, submit_id, proto::E_STALE);
         }
         self.history.push_back(Executed {
             seq: h.seq,
@@ -238,6 +257,7 @@ impl<C: Clock> Session<C> {
             packets: 0,
             capture_ib_faults: self.capture.is_some(),
             ib_faults: Vec::new(),
+            label_writes: Vec::new(),
         };
         // Read-only presentation has its own RAM snapshot. Retiring mappings
         // must drain just the memory read, never disk I/O or window work.
@@ -260,6 +280,7 @@ impl<C: Clock> Session<C> {
         };
         let execute_us = execute_start.elapsed().as_micros();
         if let Some(capture) = &mut self.capture {
+            capture.label_writes(events.label_writes);
             for fault in &events.ib_faults {
                 if let Err(error) = capture.fault(fault) {
                     eprintln!("opgpu: consumed IB capture failed: {error}");
@@ -361,7 +382,7 @@ impl<C: Clock> Session<C> {
                 {
                     fault.code()
                 } else {
-                    2
+                    proto::E_NOT_IMPLEMENTED
                 };
                 frames.extend(Self::error(h.seq, ctx, submit_id, code));
             }

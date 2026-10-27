@@ -285,12 +285,16 @@ pub fn sample(backend: &mut dyn Texels, q: &ImageRequest) -> Result<[u32; 4], &'
             return Err("linear/comparison sampling of an integer image");
         }
     }
+    let dimensions = if q.resource[3] >> 28 == 8 { 1 } else { 2 };
     let body = usize::from(offset) + usize::from(cmp) + usize::from(bias);
-    let count = body + 2 + usize::from(explicit || q.name == "image_load_mip");
+    let count = body + dimensions + usize::from(explicit || q.name == "image_load_mip");
     if q.addr.len() != count || q.quad_addr.len() != count {
         return Err("software texture address span");
     }
-    let xy = [q.addr[body], q.addr[body + 1]];
+    let xy = [
+        q.addr[body],
+        if dimensions == 1 { 0 } else { q.addr[body + 1] },
+    ];
     let implicit = !load
         && !explicit
         && !zero
@@ -306,7 +310,14 @@ pub fn sample(backend: &mut dyn Texels, q: &ImageRequest) -> Result<[u32; 4], &'
             if q.quad_exec != 15 {
                 return Err("image derivatives require a complete quad");
             }
-            let quad = [q.quad_addr[body], q.quad_addr[body + 1]];
+            let quad = [
+                q.quad_addr[body],
+                if dimensions == 1 {
+                    [0; 4]
+                } else {
+                    q.quad_addr[body + 1]
+                },
+            ];
             for a in quad {
                 for v in a {
                     finite(v)?;
@@ -387,7 +398,7 @@ pub fn sample(backend: &mut dyn Texels, q: &ImageRequest) -> Result<[u32; 4], &'
         let size = view.size.map(|n| (n >> level).max(1));
         let mut base = [0i32; 2];
         let mut w = [0f32; 2];
-        for k in 0..2 {
+        for k in 0..dimensions {
             if load {
                 base[k] = xy[k] as i32;
                 continue;
@@ -428,7 +439,7 @@ pub fn sample(backend: &mut dyn Texels, q: &ImageRequest) -> Result<[u32; 4], &'
             }
             let mut coord = [0; 2];
             let mut inside = true;
-            for k in 0..2 {
+            for k in 0..dimensions {
                 let x = base[k] + ((tap >> k) & 1) as i32;
                 let mapped = if load {
                     (x >= 0 && x < size[k] as i32).then_some(x as u32)

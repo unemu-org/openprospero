@@ -16,6 +16,16 @@ IB = re.compile(
 DCE = re.compile(
     r'^\s*\d+ (?P<pid>\d+) .+? dce-payload tid (?P<tid>\d+) seq (?P<seq>\d+) '
     r'request (?P<request>0x[\da-fA-F]+) pc (?P<pc>0x[\da-fA-F]+) captured (?P<captured>\d+)$')
+GC_DESCRIPTORS = re.compile(
+    r'^\s*(?P<time_ms>\d+) (?P<pid>\d+) .+? gc-descriptors tid (?P<tid>\d+) seq (?P<seq>\d+) '
+    r'request (?P<request>0x[\da-fA-F]+) queue (?P<queue>\d+) count (?P<count>\d+) '
+    r'address (?P<address>0x[\da-fA-F]+) captured (?P<captured>\d+)$')
+GC_TAIL = re.compile(
+    r'^\s*(?P<time_ms>\d+) (?P<pid>\d+) .+? gc-ib-tail tid (?P<tid>\d+) seq (?P<seq>\d+) '
+    r'index (?P<index>\d+) header (?P<header>0x[\da-fA-F]+) '
+    r'address (?P<address>0x[\da-fA-F]+) size (?P<size>\d+) '
+    r'offset (?P<offset>\d+) captured (?P<captured>\d+)$')
+GC_ENTRY_TAIL = re.compile(GC_TAIL.pattern.replace('gc-ib-tail', 'gc-entry-tail'))
 # DTrace renders 16 bytes then two spaces and an ASCII column. Never parse
 # that column as bytes, including ASCII that happens to look hexadecimal.
 HEX = re.compile(r'^\s*([\da-fA-F]+): ((?:[\da-fA-F]{2}(?: |$)){1,16})')
@@ -30,23 +40,39 @@ def parse(text):
     records, diagnostics = [], []
     current = None
     ib_reserved = dce_reserved = 0
-    counts = dict(ib=0, dce=0)
+    counts = dict(ib=0, dce=0, gc_descriptors=0, gc_tail=0, gc_entry_tail=0)
     for line in text.replace('\r', '').splitlines():
-        match = IB.fullmatch(line) or DCE.fullmatch(line)
+        match = (IB.fullmatch(line) or DCE.fullmatch(line) or
+                 GC_DESCRIPTORS.fullmatch(line) or GC_TAIL.fullmatch(line) or
+                 GC_ENTRY_TAIL.fullmatch(line))
         if match:
             current = None
             meta = {k: int(v, 16 if v.startswith('0x') else 10)
                     for k, v in match.groupdict().items()}
-            kind = 'ib' if 'queue' in meta else 'dce'
+            kind = ('gc_descriptors' if match.re is GC_DESCRIPTORS else
+                    'gc_tail' if match.re is GC_TAIL else
+                    'gc_entry_tail' if match.re is GC_ENTRY_TAIL else
+                    'ib' if match.re is IB else 'dce')
             n = meta['captured']
-            valid = (n <= min(meta['size'], IB_LIMIT) and ib_reserved + n <= RUN_LIMIT
-                     if kind == 'ib' else n <= 64 and dce_reserved + n <= 64 * RECORD_LIMIT)
-            if counts[kind] >= RECORD_LIMIT or not valid:
+            limit = (32768 if kind in ('gc_tail', 'gc_entry_tail') else
+                     8192 if kind == 'gc_descriptors' else RECORD_LIMIT)
+            valid = dict(
+                ib=lambda: n <= min(meta['size'], IB_LIMIT) and ib_reserved + n <= RUN_LIMIT,
+                dce=lambda: n <= 64 and dce_reserved + n <= 64 * RECORD_LIMIT,
+                gc_descriptors=lambda: n == min(meta['count'], 256) * 16,
+                gc_tail=lambda: (n == min(meta['size'], 64) and
+                                 meta['offset'] == meta['size'] - n and
+                                 meta['size'] > 0 and meta['size'] % 4 == 0),
+                gc_entry_tail=lambda: (n == min(meta['size'], 64) and
+                                       meta['offset'] == meta['size'] - n and
+                                       meta['size'] % 4 == 0 and meta['index'] < 16),
+            )[kind]()
+            if counts[kind] >= limit or not valid:
                 diagnostics.append('invalid or over-budget capture: ' + line)
                 continue
             if kind == 'ib':
                 ib_reserved += n
-            else:
+            elif kind == 'dce':
                 dce_reserved += n
             counts[kind] += 1
             current = dict(kind=kind, **meta, data=bytearray())
@@ -134,6 +160,15 @@ def write_artifacts(text, directory, repo, decoder=None):
                 meta['file'] = None
         else:
             meta['hex'] = record['data'].hex()
+            if record['kind'] == 'gc_descriptors':
+                meta['capture_source'] = 'cpu-before-graphics-lock'
+                meta['truncated'] = meta['captured'] < meta['count'] * 16
+                meta['entry_tail_limit'] = 16
+                meta['entry_tail_prefix_truncated'] = meta['count'] > 16
+            elif record['kind'] == 'gc_entry_tail':
+                meta['capture_source'] = 'cpu-before-graphics-lock'
+            elif record['kind'] == 'gc_tail':
+                meta['capture_source'] = 'cpu-after-descriptor-copy-before-export'
         manifest.append(meta)
     (directory / 'gpu-captures.json').write_text(json.dumps(
         dict(records=manifest, diagnostics=diagnostics), indent=2) + '\n')

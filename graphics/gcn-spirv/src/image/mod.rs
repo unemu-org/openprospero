@@ -80,8 +80,9 @@ impl Operation {
         }
         Some(op)
     }
-    fn addr_count(self) -> usize {
-        2 + usize::from(self.offset)
+    fn addr_count(self, r: &Resource) -> usize {
+        (if r.desc.rsrc_type() == 8 { 1 } else { 2 })
+            + usize::from(self.offset)
             + usize::from(self.compare)
             + usize::from(self.bias)
             + usize::from(self.lod)
@@ -197,7 +198,13 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         }
     }
     let mut addr = Vec::new();
-    for k in 0..op.addr_count() {
+    for k in 0..bindings
+        .resources
+        .iter()
+        .map(|r| op.addr_count(r))
+        .max()
+        .unwrap()
+    {
         addr.push(c.get(StateReg::Vgpr(register(vaddr, k, o, i)?))?);
     }
     // Check the complete destination allocation even when launch EXEC is empty.
@@ -206,7 +213,6 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     }
     let live = c.live(o)?;
     let body = usize::from(op.offset) + usize::from(op.bias) + usize::from(op.compare);
-    let xy = [addr[body], addr[body + 1]];
     let need_deriv = bindings.resources.iter().any(|r| {
         r.raw.len() == res.len() && bindings.samplers.iter().any(|s| op.needs_derivatives(r, s))
     });
@@ -217,19 +223,33 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             "image derivatives under per-lane control flow",
         ));
     }
-    // Snapshot quads before descriptor selections or fault branches. Completeness
-    // and LOD are checked only for a matched pair that needs derivatives.
-    // An ABI with no proven quad mapping refuses here.
-    let quad = if need_deriv {
-        Some(quad(c, o, xy, live)?)
-    } else {
-        None
-    };
+    // A 1D T# consumes one coordinate, including for load_mip and explicit
+    // LOD forms. Never read a fictitious Y (which may alias the LOD or data).
+    // Snapshot derivative inputs before any descriptor/fault control flow.
+    let zero = c.s.u32c(0);
+    let mut inputs = Vec::new();
+    for r in &bindings.resources {
+        let xy = [
+            addr[body],
+            if r.desc.rsrc_type() == 8 {
+                zero
+            } else {
+                addr[body + 1]
+            },
+        ];
+        let q = if need_deriv {
+            Some(quad(c, o, xy, live)?)
+        } else {
+            None
+        };
+        inputs.push((xy, q));
+    }
     let u32 = c.s.t.u32;
     let z = c.s.u32c(0);
     let mut result = [z; 4];
     let mut found = c.s.boolc(false);
-    for r in &bindings.resources {
+    for (r, (xy, quad)) in bindings.resources.iter().zip(inputs) {
+        let addr = &addr[..op.addr_count(r)];
         if r.raw.len() != res.len() {
             continue;
         }
@@ -237,7 +257,7 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         if op.load {
             found = or(&mut c.s, found, rm)?;
             let go = and(&mut c.s, live, rm)?;
-            let got = sampling::evaluate(c, o, op, r, None, &addr, xy, quad, unorm, go)?;
+            let got = sampling::evaluate(c, o, op, r, None, addr, xy, quad, unorm, go)?;
             for k in 0..4 {
                 result[k] = c.s.select(u32, rm, got[k], result[k])?;
             }
@@ -248,7 +268,7 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                 found = or(&mut c.s, found, both)?;
                 let go = and(&mut c.s, live, both)?;
                 let q = quad.filter(|_| op.needs_derivatives(r, s));
-                let got = sampling::evaluate(c, o, op, r, Some(s), &addr, xy, q, unorm, go)?;
+                let got = sampling::evaluate(c, o, op, r, Some(s), addr, xy, q, unorm, go)?;
                 for k in 0..4 {
                     result[k] = c.s.select(u32, both, got[k], result[k])?;
                 }

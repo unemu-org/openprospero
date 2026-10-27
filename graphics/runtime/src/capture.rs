@@ -3,7 +3,12 @@
 //! No guest CPU residency/protection or kernel PM4 reads are required.
 use crate::{Backing, Runtime};
 use opgpu_vhost::proto::{Header, Message};
-use std::{collections::BTreeMap, fs::File, io::Write, path::PathBuf};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::File,
+    io::Write,
+    path::PathBuf,
+};
 
 pub struct Capture {
     directory: PathBuf,
@@ -17,7 +22,29 @@ pub struct Capture {
     textures: bool,
     rectangle_attempts: usize,
     admitted: Vec<(crate::Ib, Vec<u8>)>,
+    admitted_submit: Option<(u32, u64)>,
+    generations: VecDeque<IbGeneration>,
+    generation_bytes: usize,
     fault_files: usize,
+    following: Vec<FollowingGeneration>,
+    writes: VecDeque<crate::executor::LabelWrite>,
+    after_submit: u64,
+    texture_inventory: BTreeMap<String, bool>,
+    texture_files: usize,
+}
+struct IbGeneration {
+    ctx: u32,
+    submit: u64,
+    ib: crate::Ib,
+    bytes: Vec<u8>,
+}
+struct FollowingGeneration {
+    fault: usize,
+    ctx: u32,
+    submit: u64,
+    va: u64,
+    remaining: usize,
+    files: usize,
 }
 impl Capture {
     pub fn new(directory: PathBuf) -> std::io::Result<Self> {
@@ -38,7 +65,15 @@ impl Capture {
             textures: false,
             rectangle_attempts: 0,
             admitted: Vec::new(),
+            admitted_submit: None,
+            generations: VecDeque::new(),
+            generation_bytes: 0,
             fault_files: 0,
+            following: Vec::new(),
+            writes: VecDeque::new(),
+            after_submit: 0,
+            texture_inventory: BTreeMap::new(),
+            texture_files: 0,
         })
     }
     pub fn select_rectangles(mut self) -> Self {
@@ -50,8 +85,30 @@ impl Capture {
         self.textures = true;
         self
     }
+    /// Delay dependency selection only; IB/fault observation remains enabled.
+    pub fn after_submit(mut self, first: u64) -> Self {
+        self.after_submit = first;
+        self
+    }
     pub fn reset_contexts(&mut self) {
         self.pids.clear();
+        self.writes.clear();
+        self.admitted.clear();
+        self.admitted_submit = None;
+        self.generations.clear();
+        self.generation_bytes = 0;
+        self.following.clear();
+    }
+
+    /// Last 4096 successfully published label writes across submits/contexts.
+    /// Keep physical coordinates so a remapped or cross-context alias is visible.
+    pub fn label_writes(&mut self, writes: impl IntoIterator<Item = crate::executor::LabelWrite>) {
+        for write in writes {
+            if self.writes.len() == 4096 {
+                self.writes.pop_front();
+            }
+            self.writes.push_back(write);
+        }
     }
 
     pub fn observe(
@@ -86,7 +143,25 @@ impl Capture {
         else {
             return Ok(());
         };
-        // Keep only this submit's bounded admission evidence. The old 512-KiB
+        // Retain a bounded history independently of the ordinary file budget.
+        // A short descriptor and a later longer descriptor can reuse one VA;
+        // a fault copy alone cannot identify which generation supplied its tail.
+        if let Some((ctx, submit)) = self.admitted_submit.take() {
+            for (ib, bytes) in self.admitted.drain(..) {
+                self.generation_bytes += bytes.len();
+                self.generations.push_back(IbGeneration {
+                    ctx,
+                    submit,
+                    ib,
+                    bytes,
+                });
+                while self.generation_bytes > 16 * 1024 * 1024 || self.generations.len() > 256 {
+                    self.generation_bytes -= self.generations.pop_front().unwrap().bytes.len();
+                }
+            }
+        }
+        self.admitted_submit = Some((ctx, submit_id));
+        // Keep this submit's bounded admission evidence. The old 512-KiB
         // file budget must not erase the evidence for a later live-only fault.
         // These bytes never feed execution: GPU writes to a later IB still take
         // effect at its ordinary ordered fetch.
@@ -114,7 +189,11 @@ impl Capture {
                 ));
             }
         }
-        if !self.frame_saved && !self.rectangles {
+        // Keep the next two same-address admissions too. A terminal snapshot
+        // cannot distinguish a buffer still being built from storage recycled
+        // for a longer subsequent submit. Observation never repairs execution.
+        self.observe_following(ctx, submit_id)?;
+        if submit_id >= self.after_submit && !self.frame_saved && !self.rectangles {
             let submit = crate::Submit {
                 ctx,
                 queue,
@@ -141,8 +220,10 @@ impl Capture {
         }
         let selected = if self.textures { 4 } else { 2 };
         if self.rectangles
+            && submit_id >= self.after_submit
             && self.rectangle_attempts < 128
-            && !self.rectangle_saved[..selected].iter().all(|v| *v)
+            && (!self.rectangle_saved[..selected].iter().all(|v| *v)
+                || (self.textures && self.texture_inventory.len() < 64))
         {
             let submit = crate::Submit {
                 ctx,
@@ -159,8 +240,22 @@ impl Capture {
                     })
                     .collect(),
             };
-            let classes = rectangle_classes(runtime, backing, &submit, self.textures);
-            if (0..selected).any(|n| classes[n] && !self.rectangle_saved[n]) {
+            let selection = rectangle_classes(runtime, backing, &submit, self.textures);
+            let classes = selection.rectangles;
+            let mut new_texture = false;
+            for (key, detail) in &selection.textures {
+                if self.texture_inventory.len() < 64 && !self.texture_inventory.contains_key(key) {
+                    let mut inventory = File::options()
+                        .append(true)
+                        .create(true)
+                        .open(self.directory.join("texture-inventory.jsonl"))?;
+                    writeln!(inventory, "{{\"ctx\":{ctx},\"submit_id\":{submit_id},\"class\":{key:?},\"detail\":{detail:?}}}")?;
+                    self.texture_inventory.insert(key.clone(), false);
+                }
+                new_texture |= self.texture_inventory.get(key) == Some(&false);
+            }
+            let save_texture = new_texture && self.texture_files < 8;
+            if (0..selected).any(|n| classes[n] && !self.rectangle_saved[n]) || save_texture {
                 self.rectangle_attempts += 1;
                 let mut manifest = File::options()
                     .append(true)
@@ -176,6 +271,17 @@ impl Capture {
                                 self.rectangle_saved[n] = true;
                                 writeln!(manifest, "{{\"dependency_capture\":\"{name}\",\"ctx\":{ctx},\"submit_id\":{submit_id},\"flip_token\":{flip_token},\"bytes\":{}}}", encoded.len())?;
                             }
+                        }
+                        if save_texture {
+                            let name = format!("draw-textures-{:02}.opgpdump", self.texture_files);
+                            let mut file = File::options().write(true).create_new(true)
+                                .open(self.directory.join(&name))?;
+                            file.write_all(&encoded)?;
+                            self.texture_files += 1;
+                            for key in selection.textures.keys() {
+                                if let Some(saved) = self.texture_inventory.get_mut(key) { *saved = true; }
+                            }
+                            writeln!(manifest, "{{\"dependency_capture\":{name:?},\"ctx\":{ctx},\"submit_id\":{submit_id},\"flip_token\":{flip_token},\"bytes\":{}}}", encoded.len())?;
                         }
                     }
                     Err(reason) => writeln!(manifest, "{{\"dependency_capture_error\":\"{reason}\",\"ctx\":{ctx},\"submit_id\":{submit_id}}}")?,
@@ -216,8 +322,44 @@ impl Capture {
         Ok(())
     }
 
-    /// At most eight faults, three <=4-MiB IB copies each, mode 0600. Raw bytes
-    /// stay under the explicitly selected run directory, never in a log or git.
+    /// Two later same-address submissions per fault, within the ordinary
+    /// 16-MiB per-admission bound. No bytes feed back into execution.
+    fn observe_following(&mut self, ctx: u32, submit_id: u64) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        for watch in &mut self.following {
+            if watch.ctx != ctx || submit_id <= watch.submit || watch.remaining == 0 {
+                continue;
+            }
+            let mut matched = false;
+            for (ib, bytes) in self.admitted.iter().filter(|(ib, _)| ib.va == watch.va) {
+                matched = true;
+                let file = format!("fault-{:02}-following-{:03}.bin", watch.fault, watch.files);
+                File::options()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(self.directory.join(&file))?
+                    .write_all(bytes)?;
+                let terminal = opgpu_pm4::Walker::new(bytes, ib.va)
+                    .find(|i| i.is_terminal())
+                    .map(|i| (i.va() - ib.va).to_string())
+                    .unwrap_or_else(|| "null".into());
+                let mut manifest = File::options().append(true).create(true).mode(0o600).open(
+                    self.directory
+                        .join(format!("fault-{:02}-following.jsonl", watch.fault)),
+                )?;
+                writeln!(manifest, "{{\"ctx\":{ctx},\"submit_id\":{submit_id},\"va\":{},\"dwords\":{},\"kind\":{},\"terminal_offset\":{terminal},\"file\":\"{file}\"}}", ib.va, ib.dwords, ib.kind)?;
+                watch.files += 1;
+            }
+            if matched {
+                watch.remaining -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// At most eight faults. Raw bytes stay in mode-0600 files under the
+    /// explicitly selected capture directory, never in a log or git.
     pub fn fault(&mut self, fault: &crate::executor::IbFault) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         if self.fault_files == 8 {
@@ -234,13 +376,83 @@ impl Capture {
                 "fault IB exceeds capture bound",
             ));
         }
-        let n = self.fault_files;
-        self.fault_files += 1;
         let admission = self
             .admitted
             .iter()
             .find(|(ib, _)| *ib == fault.ib)
             .map(|(_, b)| b.as_slice());
+        let n = self.fault_files;
+        self.fault_files += 1;
+        self.following.push(FollowingGeneration {
+            fault: n,
+            ctx: fault.ctx,
+            submit: fault.submit_id,
+            va: fault.ib.va,
+            remaining: 2,
+            files: 0,
+        });
+        // Save the complete nearby generations, including same-VA descriptors
+        // with different lengths. Never substitute any of them for execution.
+        let mut history = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(
+                self.directory
+                    .join(format!("fault-{n:02}-generations.jsonl")),
+            )?;
+        let prior = self
+            .generations
+            .iter()
+            .rev()
+            .filter(|g| g.ctx == fault.ctx && g.ib.va == fault.ib.va)
+            .take(8)
+            .map(|g| (g.submit, g.ib, g.bytes.as_slice()));
+        let current = self
+            .admitted
+            .iter()
+            .filter(|(ib, _)| ib.va == fault.ib.va)
+            .map(|(ib, bytes)| (fault.submit_id, *ib, bytes.as_slice()));
+        for (generation, (submit, ib, bytes)) in prior.chain(current).enumerate() {
+            let file = format!("fault-{n:02}-generation-{generation:03}.bin");
+            File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.directory.join(&file))?
+                .write_all(bytes)?;
+            let terminal = opgpu_pm4::Walker::new(bytes, ib.va).find(|i| i.is_terminal());
+            let terminal_offset = terminal
+                .map(|i| (i.va() - ib.va).to_string())
+                .unwrap_or_else(|| "null".into());
+            writeln!(history, "{{\"ctx\":{},\"submit_id\":{submit},\"va\":{},\"dwords\":{},\"kind\":{},\"terminal_offset\":{terminal_offset},\"file\":\"{file}\"}}", fault.ctx, ib.va, ib.dwords, ib.kind)?;
+        }
+        let mut provenance = File::options()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(self.directory.join("ib-write-provenance.jsonl"))?;
+        for w in &self.writes {
+            let mut ib_offset = 0;
+            for &(id, off, len) in &fault.segments {
+                let mut value_offset = 0;
+                for &(wid, woff, wlen) in &w.segments {
+                    let lo = off.max(woff);
+                    let hi = (off + len as u64).min(woff + wlen as u64);
+                    if id == wid && lo < hi {
+                        let at = ib_offset + (lo - off) as usize;
+                        let from = value_offset + (lo - woff) as usize;
+                        let count = (hi - lo) as usize;
+                        let matches = admission.is_some_and(|b| {
+                            b[at..at + count] == w.value.to_le_bytes()[from..from + count]
+                        });
+                        writeln!(provenance, "{{\"fault\":{n},\"writer_ctx\":{},\"writer_submit\":{},\"packet_va\":{},\"destination\":{},\"width\":{},\"value\":{},\"ib_offset\":{at},\"bytes\":{count},\"matches_admission\":{matches}}}", w.ctx,w.submit_id,w.packet_va,w.va,w.width,w.value)?;
+                    }
+                    value_offset += wlen;
+                }
+                ib_offset += len;
+            }
+        }
         let hash = |bytes: &[u8]| {
             bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
                 (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
@@ -281,16 +493,22 @@ impl Capture {
 
 /// Selection uses the effective pre-submit shadow and packet state. No code
 /// identity, process name or shader substitution participates in the selector.
+#[derive(Default)]
+struct Selection {
+    rectangles: [bool; 4],
+    textures: BTreeMap<String, String>,
+}
+
 fn rectangle_classes(
     runtime: &Runtime,
     backing: &impl Backing,
     submit: &crate::Submit,
     textures: bool,
-) -> [bool; 4] {
+) -> Selection {
     use opgpu_drawstate::state::{self, DrawKind, DrawPacket, PacketState};
     use opgpu_pm4::{Item, Walker};
     let Some(initial) = runtime.state(submit.ctx) else {
-        return [false; 4];
+        return Selection::default();
     };
     let mut regs = initial.regs.clone();
     let mut packets = PacketState {
@@ -299,12 +517,12 @@ fn rectangle_classes(
         index_base: initial.index_base,
         ..Default::default()
     };
-    let mut found = [false; 4];
+    let mut found = Selection::default();
     // A nested IB requires an ordered recursive capture walker; refuse that
     // selection rather than silently claiming a complete dependency snapshot.
     for ib in &submit.ibs {
         if ib.dwords > 65536 {
-            return [false; 4];
+            return Selection::default();
         }
         let mut bytes = vec![0; ib.dwords as usize * 4];
         if runtime
@@ -312,15 +530,15 @@ fn rectangle_classes(
             .read(backing, submit.ctx, ib.va, &mut bytes)
             .is_err()
         {
-            return [false; 4];
+            return Selection::default();
         }
         for item in Walker::new(&bytes, ib.va) {
             if regs.apply(&item).is_err() {
-                return [false; 4];
+                return found;
             }
             if let Item::Type3 { header, ref op, .. } = item {
                 if matches!(op, opgpu_pm4::packet::Op::Jump(_)) {
-                    return [false; 4];
+                    return Selection::default();
                 }
                 use opgpu_pm4::packet::Op;
                 match *op {
@@ -332,10 +550,13 @@ fn rectangle_classes(
                 }
                 if let Some(draw) = DrawPacket::from_op(header, op) {
                     let d = state::derive(&regs, &packets, draw);
-                    if d.primitive_type == 6 && !d.targets.is_empty() {
-                        found[0] |= matches!(draw.kind, DrawKind::Auto) && draw.count == 4;
-                        found[1] |=
-                            matches!(draw.kind, DrawKind::IndexOffset2 { .. }) && draw.count == 30;
+                    if !d.targets.is_empty() {
+                        found.rectangles[0] |= d.primitive_type == 6
+                            && matches!(draw.kind, DrawKind::Auto)
+                            && draw.count == 4;
+                        found.rectangles[1] |= d.primitive_type == 6
+                            && matches!(draw.kind, DrawKind::IndexOffset2 { .. })
+                            && draw.count == 30;
                         if textures {
                             if let Some(ps) = d.shader(opgpu_drawstate::state::Stage::Ps) {
                                 if let Ok(p) = crate::draw::read_program(
@@ -348,8 +569,71 @@ fn rectangle_classes(
                                         .iter()
                                         .any(|(_, i)| i.format == opgpu_gcn::decode::Format::Mimg)
                                     {
-                                        found[2] |= p.extent() == 67;
-                                        found[3] |= p.extent() == 341;
+                                        found.rectangles[2] |=
+                                            d.primitive_type == 6 && p.extent() == 67;
+                                        found.rectangles[3] |=
+                                            d.primitive_type == 6 && p.extent() == 341;
+                                        let (resources, result) =
+                                            crate::textures::inspect_resources(
+                                                &runtime.mappings,
+                                                backing,
+                                                submit.ctx,
+                                                ps,
+                                                &p,
+                                            );
+                                        let targets: Vec<_> = d
+                                            .targets
+                                            .iter()
+                                            .map(|t| {
+                                                (
+                                                    t.format(),
+                                                    t.number_type(),
+                                                    t.tile_mode_index(),
+                                                    t.pitch_px(),
+                                                    t.height_px(),
+                                                    t.slices(),
+                                                )
+                                            })
+                                            .collect();
+                                        let target_addresses: Vec<_> =
+                                            d.targets.iter().map(|t| t.addr()).collect();
+                                        let descriptors: Vec<_> = resources
+                                            .iter()
+                                            .map(|t| {
+                                                (
+                                                    t.rsrc_type(),
+                                                    t.data_format(),
+                                                    t.num_format(),
+                                                    t.tiling_index(),
+                                                    t.width(),
+                                                    t.height(),
+                                                    t.pitch(),
+                                                    t.depth(),
+                                                    (t.base_level(), t.last_level()),
+                                                    (t.base_array(), t.last_array()),
+                                                    t.pow2_pad(),
+                                                )
+                                            })
+                                            .collect();
+                                        let addresses: Vec<_> =
+                                            resources.iter().map(|t| t.base()).collect();
+                                        let status = match result {
+                                            Ok(()) => "admitted".to_string(),
+                                            Err(crate::textures::Error::Admission(e)) => {
+                                                e.to_string()
+                                            }
+                                            Err(crate::textures::Error::Unresolved(s)) => {
+                                                s.to_string()
+                                            }
+                                            Err(_) => {
+                                                "descriptor memory/residency fault".to_string()
+                                            }
+                                        };
+                                        // Addresses intentionally do not identify a class:
+                                        // ping-pong buffers must not exhaust late captures.
+                                        let key = format!("PS={} textures={descriptors:?} targets={targets:?} status={status}", p.extent());
+                                        let detail = format!("draw_va={} ps_va={} texture_bases={addresses:?} target_bases={target_addresses:?}", item.va(), ps.addr);
+                                        found.textures.insert(key, detail);
                                     }
                                 }
                             }
@@ -765,6 +1049,196 @@ mod tests {
         assert!(manifest.contains("\"recovered\":0,\"complete\":false"));
         assert!(manifest.contains("\"file\":null"));
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        drop(capture);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn fault_provenance_retains_physical_aliases_fragments_and_a_bounded_history() {
+        use crate::executor::{IbFault, LabelWrite};
+        let directory =
+            std::env::temp_dir().join(format!("opgpu-write-provenance-{}", std::process::id()));
+        let mut capture = Capture::new(directory.clone()).unwrap();
+        for n in 0..4097 {
+            capture.label_writes([LabelWrite {
+                ctx: 99,
+                submit_id: n,
+                packet_va: 0x1000,
+                va: 0x2000,
+                value: 0,
+                width: 4,
+                segments: vec![(1, 0, 4)],
+            }]);
+        }
+        assert_eq!(capture.writes.len(), 4096);
+        assert_eq!(capture.writes.front().unwrap().submit_id, 1);
+        let ib = crate::Ib {
+            va: 0x8000,
+            dwords: 4,
+            kind: 0,
+        };
+        let bytes: Vec<_> = (0u8..16).collect();
+        capture.admitted.push((ib, bytes.clone()));
+        // A different context/VA writes eight bytes across two physical spans.
+        // The IB's physical addresses decrease at the same fragment boundary.
+        capture.label_writes([LabelWrite {
+            ctx: 7,
+            submit_id: 655,
+            packet_va: 0xa000,
+            va: 0xb000,
+            value: u64::from_le_bytes(bytes[4..12].try_into().unwrap()),
+            width: 8,
+            segments: vec![(9, 104, 4), (9, 20, 4)],
+        }]);
+        capture
+            .fault(&IbFault {
+                ctx: 2,
+                submit_id: 657,
+                root_index: 5,
+                depth: 0,
+                ib,
+                packet_offset: 8,
+                consumed: bytes.clone(),
+                reread: Ok(bytes),
+                segments: vec![(9, 100, 8), (9, 20, 8)],
+            })
+            .unwrap();
+        let provenance =
+            std::fs::read_to_string(directory.join("ib-write-provenance.jsonl")).unwrap();
+        assert_eq!(provenance.lines().count(), 2);
+        for line in provenance.lines() {
+            assert!(line.contains("\"writer_submit\":655"));
+            assert!(line.contains("\"writer_ctx\":7"));
+            assert!(line.contains("\"matches_admission\":true"));
+        }
+        assert!(provenance.contains("\"ib_offset\":4"));
+        assert!(provenance.contains("\"ib_offset\":8"));
+        capture.reset_contexts();
+        assert!(capture.writes.is_empty());
+        drop(capture);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn fault_generations_keep_previous_bytes_and_each_current_descriptor_length() {
+        use crate::{Backing, GPU_WRITE};
+        use opgpu_pm4::{
+            header::{pkt3, PKT3_NOP_PAD},
+            opcode,
+            words::to_bytes,
+        };
+        let directory = std::env::temp_dir().join(format!(
+            "opgpu-generations-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut capture = Capture::new(directory.clone()).unwrap();
+        let mut runtime = Runtime::default();
+        runtime.create(1).unwrap();
+        runtime
+            .mappings
+            .map(
+                1,
+                Map {
+                    va: 0x10000,
+                    size: 64,
+                    attr: GPU_READ | GPU_WRITE,
+                    backing: 9,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        let original = to_bytes(&[PKT3_NOP_PAD; 16]);
+        let mut pages = PageImages::default();
+        pages.insert(9, 0, original.clone()).unwrap();
+        let short = crate::Ib {
+            va: 0x10000,
+            dwords: 8,
+            kind: 0,
+        };
+        let mut submit = Submit {
+            ctx: 1,
+            queue: 0,
+            submit_id: 1,
+            flip_token: 0,
+            flags: 0,
+            ibs: vec![short],
+        };
+        // Diagnostic history remains available after ordinary capture stops.
+        capture.records = 4096;
+        capture
+            .observe(&runtime, &pages, &dump::submit_message(&submit, 1))
+            .unwrap();
+        pages
+            .write(9, 28, &pkt3(opcode::NOP, 0, false).to_le_bytes())
+            .unwrap();
+        submit.submit_id = 2;
+        submit.ibs.push(crate::Ib {
+            dwords: 16,
+            ..short
+        });
+        capture
+            .observe(&runtime, &pages, &dump::submit_message(&submit, 2))
+            .unwrap();
+        let mut current = vec![0; 32];
+        pages.read(9, 0, &mut current).unwrap();
+        capture
+            .fault(&crate::executor::IbFault {
+                ctx: 1,
+                submit_id: 2,
+                root_index: 0,
+                depth: 0,
+                ib: short,
+                packet_offset: 28,
+                consumed: current.clone(),
+                reread: Ok(current.clone()),
+                segments: vec![(9, 0, 32)],
+            })
+            .unwrap();
+        let rows = std::fs::read_to_string(directory.join("fault-00-generations.jsonl")).unwrap();
+        let rows: Vec<_> = rows.lines().collect();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows[0].contains("\"submit_id\":1") && rows[0].contains("\"terminal_offset\":null")
+        );
+        assert!(rows[1].contains("\"dwords\":8") && rows[1].contains("\"terminal_offset\":28"));
+        assert!(rows[2].contains("\"dwords\":16") && rows[2].contains("\"terminal_offset\":null"));
+        assert_eq!(
+            std::fs::read(directory.join("fault-00-generation-000.bin")).unwrap(),
+            original[..32]
+        );
+        assert_eq!(
+            std::fs::read(directory.join("fault-00-generation-001.bin")).unwrap(),
+            current
+        );
+        // Later complete generations must be kept after the ordinary capture
+        // budget is exhausted, including two descriptors of the same VA.
+        pages.write(9, 0, &original).unwrap();
+        for id in 3..303 {
+            submit.submit_id = id;
+            capture
+                .observe(&runtime, &pages, &dump::submit_message(&submit, id as u32))
+                .unwrap();
+        }
+        let following = std::fs::read_to_string(directory.join("fault-00-following.jsonl")).unwrap();
+        let following: Vec<_> = following.lines().collect();
+        assert_eq!(following.len(), 4);
+        assert!(following[..2].iter().all(|row| row.contains("\"submit_id\":3")));
+        assert!(following[2..].iter().all(|row| row.contains("\"submit_id\":4")));
+        assert!(following.iter().all(|row| row.contains("\"terminal_offset\":null")));
+        assert_eq!(std::fs::read(directory.join("fault-00-following-001.bin")).unwrap(), original);
+        assert_eq!(capture.following[0].remaining, 0);
+        assert_eq!(capture.generations.len(), 256);
+        assert_eq!(
+            capture.generation_bytes,
+            capture
+                .generations
+                .iter()
+                .map(|g| g.bytes.len())
+                .sum::<usize>()
+        );
+        capture.reset_contexts();
+        assert!(capture.generations.is_empty() && capture.admitted.is_empty());
+        assert_eq!(capture.generation_bytes, 0);
+        assert!(capture.following.is_empty());
         drop(capture);
         std::fs::remove_dir_all(directory).unwrap();
     }

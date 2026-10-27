@@ -268,10 +268,18 @@ opgpu_receive(struct opgpu_softc *sc, const void *buffer, uint32_t size)
 			sc->completed = true;
 		}
 	} else if (h.type == 0x5f) {
+		if (x->submit_id != 0 && sc->completed) {
+			sc->stale++;
+			return;
+		}
 		memcpy(&id, (const char *)buffer + 20, 8);
 		memcpy(&code, (const char *)buffer + 28, 4);
 		if (id == 0 || id == x->submit_id) {
-			x->error = code == 4 ? EFAULT : code == 5 ? EINVAL : EIO;
+			x->error = code == OPGPU_E_BAD_ADDRESS ? EFAULT : code == OPGPU_E_BAD_PACKET ? EINVAL : EIO;
+			/* Only a matched execution fault belongs to the GC submit callback.
+			 * MAP/admission errors (including ID zero) retain errno semantics. */
+			if (id != 0 && id == x->submit_id && x->receive != NULL)
+				x->receive(x->arg, buffer, size);
 			sc->completed = true;
 		}
 	} else if (x->submit_id != 0 && x->receive != NULL)

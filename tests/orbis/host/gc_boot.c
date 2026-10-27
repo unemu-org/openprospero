@@ -27,6 +27,22 @@ int main(void) {
   assert(graphics_lock_waits==waits+1 && data[0]==UINT32_MAX);
  }
  graphics_lock_error=0;sx_xunlock(&graphics_lock);
+ /* The userspace closed-status wrapper requires a written u32. An unknown
+  * ioctl leaves its caller output stale and triggers compositor resets. */
+ data[0]=UINT32_MAX;data[1]=0x12345678;
+ assert(!gfx_request(0,ORBIS_GC_IS_GAME_CLOSED,data) && data[0]==0 && data[1]==0x12345678);
+ state.aspace->gpu_failed=true;data[0]=UINT32_MAX;
+ assert(!gfx_request(0,ORBIS_GC_IS_GAME_CLOSED,data) && data[0]==1);
+ state.aspace->gpu_failed=false;
+ for(unsigned j=0;j<nitems(interruptions);j++) {
+  gate_error=interruptions[j];data[0]=UINT32_MAX;
+  assert(gfx_request(0,ORBIS_GC_IS_GAME_CLOSED,data)==interruptions[j] && data[0]==UINT32_MAX);
+ }
+ gate_error=0;
+ data[0]=UINT32_MAX;
+ assert(!gfx_request(0,ORBIS_GC_IS_GAME_CLOSED,data) && data[0]==0);
+ assert(gfx_request(0,ORBIS_GC_IS_GAME_CLOSED^0x10000,data)==ENOTTY);
+ assert(gfx_request(0,ORBIS_GC_IS_GAME_CLOSED^0x80000000,data)==ENOTTY);
  assert(!gfx_request(1,ORBIS_GBASE_CLOCK,data) && data[4]==27000000 && data[12]==UINT32_MAX);
  assert(!gfx_request(1,ORBIS_GBASE_GET_PSTATE,data) && data[0]==0 && data[1]==0);
  data[0]=255;assert(!gfx_request(1,ORBIS_GBASE_SET_PSTATE,data) && data[0]==255);
@@ -74,11 +90,13 @@ int main(void) {
  state.aspace->dmem_mapper=NULL;
  process.p_sysent=NULL;
  assert(gfx_request(0,ORBIS_GC_CLIENT,data)==EPERM);
+ assert(gfx_request(0,ORBIS_GC_IS_GAME_CLOSED,data)==EPERM);
  assert(graphics_mmap(NULL,&offset,0x4000,&object,1)==EPERM);
  assert(graphics_open(graphics_nodes[0],0,0,&td)==EPERM);
  process.p_sysent=sce_exec_sysvec;
  struct sce_aspace other={0},*owner=state.aspace;state.aspace=&other;
  assert(gfx_request(0,ORBIS_GC_CLIENT,data)==EPERM);
+ assert(gfx_request(0,ORBIS_GC_IS_GAME_CLOSED,data)==EPERM);
  assert(graphics_mmap(NULL,&offset,0x4000,&object,1)==EPERM);state.aspace=owner;
  /* Direct backing, live VM coverage and split metadata are production code. */
  struct sce_dmem_alloc_args a={0,0x30000000,0x8000,0x4000,3,0};

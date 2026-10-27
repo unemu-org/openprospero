@@ -58,7 +58,24 @@ orbis_gc_pinned(void)
 	return (atomic_load_acq_int(&quarantined) != 0 ||
 	    atomic_load_acq_int(&held_exports) != 0);
 }
-struct gc_target { struct proc *process; struct sce_proc *state; };
+struct gc_target {
+	struct proc *process;
+	struct sce_proc *state;
+	uint32_t execution_fault;
+};
+
+/* S01 admits a submit whose execution subsequently faults. Keep the runtime
+ * ERROR distinct from ioctl admission/transport errors. Recovery of a malformed
+ * stream is an emulator policy: report it, withhold its fences, keep the context.
+ * A timeout, lost reply, invalid request or failed MAP is never admission success.
+ */
+static int
+gc_submit_result(int error, uint32_t execution_fault)
+{
+	if (execution_fault == OPGPU_E_BAD_PACKET && error == EINVAL)
+		return (0);
+	return (error);
+}
 
 static int
 gc_send(uint64_t epoch, uint32_t ctx, uint16_t type, const void *body, size_t size,
@@ -71,15 +88,32 @@ gc_event(void *arg, const void *frame, size_t size)
 	struct timeval tv;
 	uint32_t width, selector;
 	uint64_t us;
+	struct opgpu_header h;
+	uint32_t code, ctx;
+	uint64_t submit;
 
-	if (size != 44) return;
-	memcpy(&width, (const char *)frame + 36, 4);
-	memcpy(&selector, (const char *)frame + 40, 4);
-	if (selector != 2 || (width != 4 && width != 8)) return;
+	if (size < sizeof(h)) return;
+	memcpy(&h, frame, sizeof(h));
 	/* The calling syscall owns the process and pins this image's sce_proc.
 	 * Never use the transport/interrupt thread's curproc or a PID lookup. */
 	if (target->process->p_sysent != sce_exec_sysvec ||
 	    target->process->p_emuldata != target->state) return;
+	if (h.type == 0x5f && size >= 32) {
+		/* RX has matched epoch, request sequence, context and submit ID. */
+		memcpy(&ctx, (const char *)frame + 16, 4);
+		memcpy(&submit, (const char *)frame + 20, 8);
+		memcpy(&code, (const char *)frame + 28, 4);
+		if (code == OPGPU_E_BAD_ADDRESS || code == OPGPU_E_BAD_PACKET) {
+			target->execution_fault = code;
+			printf("opgpu: execution fault ctx=%u submit=%ju code=%u; "
+			    "no completion, context retained\n", ctx, (uintmax_t)submit, code);
+		}
+		return;
+	}
+	if (size != 44) return;
+	memcpy(&width, (const char *)frame + 36, 4);
+	memcpy(&selector, (const char *)frame + 40, 4);
+	if (selector != 2 || (width != 4 && width != 8)) return;
 	atomic_thread_fence_acq();
 	microuptime(&tv);
 	us = (uint64_t)tv.tv_sec * 1000000 + tv.tv_usec;
@@ -409,6 +443,30 @@ sce_gpu_revoke_object(struct sce_aspace *sa, vm_object_t object,
 	return (gc_revoke(sa, start, end, 0, object));
 }
 
+/* A confirmed recoverable execution ERROR retires GPU use of the submit, not
+ * the client's mappings. Keep its exports/pins exactly as on normal retirement.
+ * Unconfirmed transport/admission failures still revoke before VM reuse. */
+static int
+gc_retire_submit(struct sce_aspace *sa, uint32_t ctx, int error,
+    uint32_t execution_fault)
+{
+	int result = gc_submit_result(error, execution_fault), cleanup;
+
+	sx_xlock(&sa->lock);
+	sa->gpu_busy = false; wakeup(sa);
+	if (result != 0 && sa->gpu_changing == NULL) {
+		orbis_graphics_leave();
+		cleanup = gc_revoke(sa, 0, UINT64_MAX, ctx, NULL);
+		if (cleanup != 0) result = cleanup;
+		sx_xunlock(&sa->lock);
+		orbis_graphics_enter();
+	} else {
+		/* A pending VM revoker retains its independent reservation. */
+		sx_xunlock(&sa->lock);
+	}
+	return (result);
+}
+
 int
 orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count,
     uint64_t token)
@@ -416,7 +474,7 @@ orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ibs, unsigned
 	struct opgpu_transfer probe = {0};
 	struct sce_proc *sp = sce_proc_get(td->td_proc);
 	struct sce_aspace *sa = sp->aspace;
-	struct gc_target target = { td->td_proc, sp };
+	struct gc_target target = { .process = td->td_proc, .state = sp };
 	struct gc_export *r;
 	struct gc_map_frame {
 		struct opgpu_header h;
@@ -522,21 +580,12 @@ finish:
 	start = sbinuptime();
 	if (token != 0) {
 		cleanup = orbis_dce_finish(td, token, sp->gpu_submit, error == 0);
-		if (error == 0) error = cleanup;
+		if (cleanup != 0) {
+			error = cleanup;
+			target.execution_fault = 0;
+		}
 	}
-	sx_xlock(&sa->lock);
-	sa->gpu_busy = false; wakeup(sa);
-	/* Revalidation: pending mutations have not passed gpu_busy. On failure,
-	 * revoke before any waiter may alter/recycle the exported VM backing. */
-	if (error != 0 && sa->gpu_changing == NULL) {
-		orbis_graphics_leave();
-		(void)gc_revoke(sa, 0, UINT64_MAX, sp->gpu_context, NULL);
-		sx_xunlock(&sa->lock);
-		orbis_graphics_enter();
-	} else {
-		/* A pending revoker still excludes admission while it retires. */
-		sx_xunlock(&sa->lock);
-	}
+	error = gc_retire_submit(sa, sp->gpu_context, error, target.execution_fault);
 	gc_phase("complete", sp->gpu_submit, start);
 	return (error);
 }

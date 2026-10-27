@@ -187,6 +187,79 @@ fn faults(run: &support::MemRun) -> Vec<u32> {
 }
 
 #[test]
+#[ignore = "requires headless Vulkan; Liverpool padding in user and dynamically loaded V#, scalar/vector/typed paths and final VA overflow"]
+fn setup_liverpool_buffer_bases_gpu_match_known_addresses() {
+    let vk = support::gpu();
+    const BASE: u64 = 0x2a_0001_0000;
+    const DESC: u64 = 0x3_0000;
+    let mut mem = Regions::default();
+    mem.map(0, support::PAGE);
+    mem.map(BASE, support::PAGE);
+    mem.map(DESC, support::PAGE);
+    for offset in (0..256u32).step_by(4) {
+        mem.write(
+            BASE + u64::from(offset),
+            &(0x1234_0000 | offset).to_le_bytes(),
+        )
+        .unwrap();
+    }
+    for padding in [0, 1, 0x70, 0xa5, 0xff] {
+        for (code, scalar) in [
+            (LD, false),
+            (&[0xea20_1000, 0x8001_0100, 0xbf81_0000][..], false),
+            (SBUF4, true),
+        ] {
+            for dynamic in [false, true] {
+                let mut w = wave(BASE, 256, u64::MAX);
+                w.sgpr[5] |= padding << 8;
+                w.sgpr[0] = DESC as u32;
+                w.sgpr[1] = 0;
+                for k in 0..4 {
+                    mem.write(DESC + k * 4, &w.sgpr[4 + k as usize].to_le_bytes())
+                        .unwrap();
+                }
+                let code = if dynamic {
+                    // s_load_dwordx4 s[4:7],s[0:1],0; wait; buffer access.
+                    [vec![0xc082_0100, 0xbf8c_007f], code.to_vec()].concat()
+                } else {
+                    code.to_vec()
+                };
+                let b = both(&vk, &code, &w, &mem, &[]);
+                assert!(!b.run.boundary);
+                assert!(
+                    b.r.is_ok(),
+                    "padding={padding:#x} dynamic={dynamic}: {:?}",
+                    b.r
+                );
+                assert!(faults(&b.run).iter().all(|&f| f == 0));
+                support::compare(
+                    &b.run.out,
+                    &b.spread,
+                    &b.wf,
+                    &b.r.unwrap(),
+                    support::nan_mode(),
+                )
+                .unwrap();
+                assert_eq!(
+                    if scalar {
+                        b.wf.sgpr[8]
+                    } else {
+                        b.wf.vgpr[1][0]
+                    },
+                    0x1234_0000
+                );
+            }
+        }
+    }
+    // Base decoding is not final-address folding: this access crosses 2^40.
+    let mut w = wave((1 << 40) - 4, 256, u64::MAX);
+    w.vgpr[0].fill(4);
+    let b = both(&vk, LD, &w, &mem, &[]);
+    assert!(matches!(b.r, Err(opgpu_gcn::interp::InterpError::Memory { va, .. }) if va == 1 << 40));
+    assert!(faults(&b.run).iter().all(|&f| f == Fault::Memory.bit()));
+}
+
+#[test]
 fn hostile_addresses_and_descriptors() {
     let vk = support::gpu();
     let mut mem = Regions::default();
@@ -199,8 +272,8 @@ fn hostile_addresses_and_descriptors() {
     // In range, mapped: agrees; past num_records: zeros without an access.
     agree(&vk, LD, &wave(0x1_0000, 1 << 20, half), &mem);
     agree(&vk, LD, &wave(0x1_0000, 100, half), &mem);
-    // A VA at or past 2^40 (the V# base has 48 bits), and an unmapped page: Fault::Memory in
-    // the lanes in EXEC (the interpreter: Memory).
+    // Liverpool ignores V# bits 47:40. This descriptor decodes to unmapped VA 0;
+    // it must still fault. Final address overflow is checked separately below.
     agree(&vk, LD, &wave(0x0100_0000_0000, 1 << 20, half), &mem);
     agree(&vk, LD, &wave(0x8_0000, 1 << 20, half), &mem);
     // A 16-bit value across words and across the two mapped pages, then into an unmapped

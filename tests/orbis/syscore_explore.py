@@ -319,11 +319,12 @@ def guest_status(exit_code, transcript):
 
 class NoDrawBackend:
     """Per-run vhost connection and shared RAM; never touches the base image."""
-    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False, draws=False, capture_draw_class=None):
+    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False, draws=False, capture_draw_class=None, capture_after_submit=None):
         self.directory, self.executable, self.memory = Path(directory), Path(executable), memory
         self.frames, self.frame_interval_ms, self.window = frames, frame_interval_ms, window
         self.draws = draws
         self.capture_draw_class = capture_draw_class
+        self.capture_after_submit = capture_after_submit
         self.process = None
         self.pair = None
         self.log = None
@@ -339,6 +340,8 @@ class NoDrawBackend:
                        "--capture", str(self.directory / "opgpu-ibs")]
             if self.capture_draw_class:
                 command.extend(["--capture-draw-class", self.capture_draw_class])
+            if self.capture_after_submit is not None:
+                command.extend(["--capture-after-submit", str(self.capture_after_submit)])
             if self.frames:
                 command.extend(["--frames", str(Path(self.frames).resolve())])
             if self.frame_interval_ms is not None:
@@ -390,9 +393,11 @@ def nodraw_config(a):
         raise ValueError("choose --opgpu-draws or --opgpu-no-draw")
     enabled = draws or getattr(a, "opgpu_no_draw", False)
     if not enabled:
-        if any(getattr(a, name, None) for name in ("opgpu_module", "opgpu_backend", "opgpu_frames", "opgpu_window", "opgpu_capture_draw_class")) or getattr(a, "opgpu_frame_interval_ms", None) is not None:
+        if any(getattr(a, name, None) for name in ("opgpu_module", "opgpu_backend", "opgpu_frames", "opgpu_window", "opgpu_capture_draw_class", "opgpu_capture_admission_tails")) or getattr(a, "opgpu_frame_interval_ms", None) is not None or getattr(a, "opgpu_capture_after_submit", None) is not None:
             raise ValueError("--opgpu-module/--opgpu-backend/--opgpu-frames/--opgpu-window require --opgpu-no-draw or --opgpu-draws")
         return False
+    if getattr(a, "opgpu_capture_after_submit", None) is not None and a.opgpu_capture_after_submit < 0:
+        raise ValueError("--opgpu-capture-after-submit must be nonnegative")
     interval = getattr(a, "opgpu_frame_interval_ms", None)
     if interval is not None and interval <= 0:
         raise ValueError("--opgpu-frame-interval-ms must be positive")
@@ -429,7 +434,8 @@ def run(a):
     evf_names = getattr(a, "evf_name", None) or evf_trace.DEFAULT_NAMES
     evf_all_ops = getattr(a, "evf_all_ops", False)
     syscore_trace.write_fragments(iso_dir, evf_names, evf_all_ops,
-                                 snapshot=getattr(a, "exec_snapshot", False))
+                                 snapshot=getattr(a, "exec_snapshot", False),
+                                 admission_tails=getattr(a, "opgpu_capture_admission_tails", False))
     # Root firmware programs were absent from older image staging. Carry
     # the original supervisor and AV service on the private read-only ISO too.
     fw = Path(a.firmware).expanduser()
@@ -466,7 +472,8 @@ def run(a):
         frames=getattr(a, "opgpu_frames", None),
         frame_interval_ms=getattr(a, "opgpu_frame_interval_ms", None),
         window=getattr(a, "opgpu_window", False), draws=getattr(a, "opgpu_draws", False),
-        capture_draw_class=getattr(a, "opgpu_capture_draw_class", None)) if no_draw else nullcontext()
+        capture_draw_class=getattr(a, "opgpu_capture_draw_class", None),
+        capture_after_submit=getattr(a, "opgpu_capture_after_submit", None)) if no_draw else nullcontext()
     with manager as backend, open(d / "console.log", "wb") as log:
         extras, kwargs = [], {}
         if backend:
@@ -543,7 +550,9 @@ def main():
     r.add_argument("--image", type=Path, help="explicit existing private disk image (raw or qcow2)")
     r.add_argument("--retail-dir", type=Path, help="ADR-015 provider directory (default: <out>/image/retail)")
     r.add_argument("--module", type=Path, help="boot a replacement orbis.ko using a private disk overlay")
-    r.add_argument("--opgpu-capture-draw-class", choices=["rectangles", "textures"], help="capture first AUTO-4/OFFSET_2-30 strips; textures also captures 67/341-dword MIMG PS classes, with bounded complete MAP snapshots")
+    r.add_argument("--opgpu-capture-after-submit", type=int, help="start dependency selection at this submit ID; IB/fault observation is always active")
+    r.add_argument("--opgpu-capture-admission-tails", action="store_true", help="observe raw GC descriptor tables before graphics locking and CPU-readable IB tails at admission; bounded private diagnostics, no execution changes")
+    r.add_argument("--opgpu-capture-draw-class", choices=["rectangles", "textures"], help="capture strips; textures adds first shader classes and up to eight distinct texture/target layout snapshots (including unsupported descriptors)")
     r.add_argument("--opgpu-draws", action="store_true", help="execute supported Vulkan draws; unsupported features are named refusals")
     r.add_argument("--opgpu-no-draw", action="store_true",
                    help="opt-in real vhost runtime, shared RAM, synthetic display; default S24 stays inert")

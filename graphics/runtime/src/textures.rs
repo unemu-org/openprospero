@@ -63,6 +63,44 @@ pub fn discover(
     p: &Program,
     dirty_aliases: &[(u64, u64)],
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
+    discover_inner(maps, backing, ctx, shader, p, dirty_aliases, &mut |_| {})
+}
+
+/// Diagnostic catalogue of actual T# values, including a descriptor whose
+/// admission fails. Unknown scalar values still remain unknown. This does not
+/// grant execution support for an unsupported image format or layout.
+pub fn inspect_resources(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &Program,
+) -> (
+    Vec<opgpu_drawstate::descriptor::ImageRsrc>,
+    Result<(), Error>,
+) {
+    let mut resources = Vec::new();
+    let result = discover_inner(maps, backing, ctx, shader, p, &[], &mut |raw| {
+        let mut words = [0; 8];
+        words[..raw.len()].copy_from_slice(raw);
+        let t = opgpu_drawstate::descriptor::ImageRsrc(words);
+        if !resources.contains(&t) {
+            resources.push(t);
+        }
+    })
+    .map(|_| ());
+    (resources, result)
+}
+
+fn discover_inner(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &Program,
+    dirty_aliases: &[(u64, u64)],
+    inspect: &mut impl FnMut(&[u32]),
+) -> Result<BTreeMap<usize, Bindings>, Error> {
     if p.insts.iter().any(|(_, i)| i.name().contains("movrel")) {
         return Err(Error::Unresolved(
             "skipped_image_descriptor_relative_register",
@@ -105,6 +143,7 @@ pub fn discover(
                 } => {
                     let raw = span(&r, srsrc, if r128 { 4 } else { 8 })
                         .ok_or(Error::Unresolved("skipped_image_resource_unresolved"))?;
+                    inspect(&raw);
                     let resource = Resource::new(&raw)?;
                     let samplers = if i.name().starts_with("image_load") {
                         vec![]
@@ -141,8 +180,11 @@ pub fn discover(
                         SmrdOffset::Sgpr(v) => value(&r, v).map(u64::from),
                     };
                     if let (Some(base), Some(off)) = (base, off) {
+                        // Liverpool V# has an eight-bit base high field. Its
+                        // padding is not part of the address; ordinary scalar
+                        // pointers retain their complete high word.
                         let address = u64::from(base[0])
-                            | (u64::from(if buffer { base[1] & 65535 } else { base[1] }) << 32);
+                            | (u64::from(if buffer { base[1] & 0xff } else { base[1] }) << 32);
                         let start = address.checked_add(off).ok_or(Error::Unresolved(
                             "skipped_image_descriptor_address_overflow",
                         ))? & !3;
@@ -364,12 +406,18 @@ pub(crate) fn validate_masks(p: &Program) -> Result<(), &'static str> {
                     dest = Some((d, 2));
                     tag = true;
                 }
-                Body::Vop3 {
-                    vdst: Operand::VccLo,
-                    ..
-                } => {
-                    dest = Some((Operand::VccLo, 2));
-                    tag = true;
+                Body::Vop3 { vdst, .. } => {
+                    // VOP3 comparisons may name an SGPR pair, rather than VCC.
+                    // It is the same per-lane predicate, not a user lane mask.
+                    tag = i.name().starts_with("v_cmp");
+                    dest = Some((
+                        vdst,
+                        if tag {
+                            2
+                        } else {
+                            opgpu_gcn::disasm::widths::alu(i.name())[0] as usize
+                        },
+                    ));
                 }
                 Body::Sopc { ssrc0, ssrc1 }
                     if [ssrc0, ssrc1].into_iter().any(|o| {

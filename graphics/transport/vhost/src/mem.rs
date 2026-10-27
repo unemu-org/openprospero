@@ -5,7 +5,10 @@
 //! process VA → guest-physical comes from the kernel, guest-physical → host pointer from here.
 
 use std::os::fd::RawFd;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU32, AtomicU64, Ordering},
+    Arc,
+};
 
 #[derive(Debug)]
 pub struct Region {
@@ -78,6 +81,44 @@ impl GuestRam {
                 }
             }
             at += n;
+        }
+        Ok(())
+    }
+    /// Publish an aligned completion scalar as a single release store. In
+    /// particular, never expose its low byte and then overwrite recycled IB bytes
+    /// with the high half. The memory table is retained for this entire access.
+    pub fn write_release(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+        if !matches!(data.len(), 4 | 8) || gpa & (data.len() as u64 - 1) != 0 {
+            return Err("unaligned or non-scalar completion store".into());
+        }
+        let spans = self.spans(gpa, data.len())?;
+        let p = spans[0].0;
+        let mut at = 0;
+        for &(q, n) in &spans {
+            if q != p.wrapping_add(at) {
+                return Err("completion scalar crosses discontiguous host mappings".into());
+            }
+            at += n;
+        }
+        if p as usize & (data.len() - 1) != 0 {
+            return Err("completion scalar has an unaligned host mapping".into());
+        }
+        // SAFETY: spans validated every byte of this live writable mapping and
+        // native scalar alignment. The guest accesses fence scalars atomically;
+        // all runtime accesses are serialized on the queue worker. from_ne_bytes
+        // preserves the little-endian wire bytes even on a big-endian host.
+        unsafe {
+            match data.len() {
+                4 => AtomicU32::from_ptr(p.cast()).store(
+                    u32::from_ne_bytes(data.try_into().unwrap()),
+                    Ordering::Release,
+                ),
+                8 => AtomicU64::from_ptr(p.cast()).store(
+                    u64::from_ne_bytes(data.try_into().unwrap()),
+                    Ordering::Release,
+                ),
+                _ => unreachable!(),
+            }
         }
         Ok(())
     }
@@ -178,14 +219,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completion_release_never_writes_after_the_producer_recycles_the_scalar() {
+        use std::sync::atomic::AtomicU64;
+        // The high dword represents the next command header at the same storage
+        // offset as the old IB's timestamp. Reading the low dword must never
+        // release a producer while an old high-dword store remains outstanding.
+        let label = AtomicU64::new(0);
+        let ack = AtomicU64::new(0);
+        let completed_work = AtomicU64::new(0);
+        let mut ram = GuestRam::default();
+        ram.add_raw(0x1000, 0, label.as_ptr().cast(), 8);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=100_000u64 {
+                    while label.load(Ordering::Acquire) as u32 != n as u32 {
+                        std::hint::spin_loop();
+                    }
+                    assert_eq!(completed_work.load(Ordering::Relaxed), n);
+                    label.store(0xc003_7600_0000_0000 | n, Ordering::Release);
+                    ack.store(n, Ordering::Release);
+                }
+            });
+            for n in 1..=100_000u64 {
+                completed_work.store(n, Ordering::Relaxed);
+                ram.write_release(0x1000, &(0x0000_0002_0000_0000 | n).to_le_bytes())
+                    .unwrap();
+                while ack.load(Ordering::Acquire) != n {
+                    std::hint::spin_loop();
+                }
+                assert_eq!(label.load(Ordering::Acquire) >> 32, 0xc003_7600);
+            }
+        });
+        let old = label.load(Ordering::Relaxed);
+        assert!(ram.write_release(0x1001, &[1; 4]).is_err());
+        assert!(ram.write_release(0x1000, &[1; 3]).is_err());
+        assert_eq!(label.load(Ordering::Relaxed), old);
+        ram.write_release(0x1004, &0x12345678u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(label.load(Ordering::Acquire) >> 32, 0x12345678);
+    }
+
+    #[test]
     fn owned_snapshot_keeps_mmap_alive_after_table_replacement() {
         use std::{fs::OpenOptions, os::fd::IntoRawFd};
         let path = std::env::temp_dir().join(format!("opgpu-ram-clone-{}", std::process::id()));
-        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
         std::fs::remove_file(path).unwrap();
         file.set_len(4096).unwrap();
         let mut table = GuestRam::default();
-        table.add(file.into_raw_fd(), 0x10000, 4096, 0x7000000000, 0).unwrap();
+        table
+            .add(file.into_raw_fd(), 0x10000, 4096, 0x7000000000, 0)
+            .unwrap();
         table.write(0x10000, &[17, 29, 41]).unwrap();
         let snapshot = table.clone();
         assert_eq!(Arc::strong_count(&snapshot.regions[0]), 2);

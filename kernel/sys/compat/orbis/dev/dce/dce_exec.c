@@ -287,6 +287,7 @@ orbis_dce_finish(struct thread *td, uint64_t token, uint64_t submit, bool succes
 {
 	struct orbis_dce_live *live;
 	struct dce_pending *p;
+	bool active;
 	int error = EINVAL;
 	/* Caller owns graphics sx for this entire token lifetime. Timer/detach
 	 * only access active/image, never the pending queue. */
@@ -295,9 +296,12 @@ orbis_dce_finish(struct thread *td, uint64_t token, uint64_t submit, bool succes
 		if (live->image != sce_proc_get(td->td_proc) || p == NULL ||
 		    p->token != token || !p->claimed) continue;
 		mtx_lock(&display_mtx);
-		success = success && live->active;
+		active = live->active;
 		mtx_unlock(&display_mtx);
-		error = success ? dce_send_flip(live, p, submit) : EIO;
+		/* Canceling a failed submit's token is successful cleanup, never a
+		 * successful flip. Preserve the caller's execution fault and mappings.
+		 * A requested presentation on an inactive output still fails. */
+		error = success ? (active ? dce_send_flip(live, p, submit) : EIO) : 0;
 		if (!p->done) live->port->pending--;
 		TAILQ_REMOVE(&live->pending, p, link); free(p, M_DCE_EXEC); break;
 	}

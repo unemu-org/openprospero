@@ -6,7 +6,8 @@
 //! Pure bit decoding of the `SQ_BUF_RSRC_WORD*`, `SQ_IMG_RSRC_WORD*` and
 //! `SQ_IMG_SAMP_WORD*` layouts in Mesa gfx7.json. Descriptors live in guest memory;
 //! [`fetch`] reads one through the caller's [`Memory`], which owns address translation.
-//! The 48-bit base addresses are returned as the descriptor states them.
+//! Buffer bases use Liverpool's 40-bit byte address. Image bases retain their
+//! separate, shifted descriptor layout.
 
 use opgpu_pm4::{Memory, MemoryError};
 
@@ -28,9 +29,10 @@ pub fn fetch<M: Memory, const N: usize>(mem: &M, va: u64) -> Result<[u32; N], Me
 pub struct BufferRsrc(pub [u32; 4]);
 
 impl BufferRsrc {
-    /// Base address: word0 | `WORD1.BASE_ADDRESS_HI` << 32.
+    /// Liverpool byte base: word0 | word1[7:0] << 32. The generic Mesa
+    /// `BASE_ADDRESS_HI` field includes eight bits outside Liverpool's VA.
     pub fn base(&self) -> u64 {
-        u64::from(self.0[0]) | u64::from(f::sq_buf_rsrc_word1::BASE_ADDRESS_HI.get(self.0[1])) << 32
+        u64::from(self.0[0]) | u64::from(self.0[1] & 0xff) << 32
     }
     /// `STRIDE` in bytes.
     pub fn stride(&self) -> u32 {
@@ -244,7 +246,7 @@ mod tests {
 
     #[test]
     fn vsharp_fields() {
-        // unemups4 vbuf.rs: 48-bit base, stride, swizzled element size and index stride.
+        // Liverpool byte base, stride, swizzled element size and index stride.
         let v = BufferRsrc([
             0x1234_5678,
             0x8000_0000 | 12 << 16 | 0xAB,
@@ -256,6 +258,15 @@ mod tests {
         assert!(v.swizzle_enable() && v.add_tid());
         assert_eq!((v.element_size(), v.index_stride()), (16, 16));
         assert_eq!(v.num_records(), 100);
+    }
+
+    #[test]
+    fn liverpool_buffer_base_excludes_padding_and_preserves_stride() {
+        for padding in 0..=255 {
+            let v = BufferRsrc([0x1234_5678, 0x2a | padding << 8 | 12 << 16, 100, 0]);
+            assert_eq!(v.base(), 0x2a_1234_5678);
+            assert_eq!(v.stride(), 12);
+        }
     }
 
     #[test]

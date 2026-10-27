@@ -17,6 +17,49 @@ def ib(n=4, size=4, seq=123):
 
 
 class GPUCapture(unittest.TestCase):
+    def test_entry_tail_is_distinct_from_admitted_tail_and_marks_prefix_limit(self):
+        tail = (' 10 90 app gc-entry-tail tid 100 seq 123 index 5 header 0xc0023f00 '
+                'address 0x1000100900 size 4 offset 0 captured 4\n'
+                ' 0: 00 00 00 80\n')
+        records, errors = capture.parse(tail)
+        self.assertEqual(errors, [])
+        self.assertEqual(records[0]['kind'], 'gc_entry_tail')
+        self.assertTrue(records[0]['complete'])
+        self.assertEqual(capture.parse(tail.replace('index 5', 'index 16'))[0], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            capture.write_artifacts(tail, tmp, s24.REPO)
+            meta = json.loads(Path(tmp, 'gpu-captures.json').read_text())['records'][0]
+            self.assertEqual(meta['capture_source'], 'cpu-before-graphics-lock')
+
+    def test_admission_table_and_tail_preserve_stage_and_partial_drops(self):
+        table = (' 10 90 app gc-descriptors tid 100 seq 123 request 0xc0108102 '
+                 'queue 3 count 1 address 0x800001000 captured 16\n')
+        tail = (' 11 90 app gc-ib-tail tid 100 seq 123 index 0 header 0xc0023f00 '
+                'address 0x1000100900 size 2680 offset 2616 captured 64\n')
+        text = table + ' 0: 00 3f 02 c0 00 09 10 00 10 70 00 00 9e 02 70 00\n'
+        text += tail + ' 0: 00 10 00 c0\n'
+        text += 'dtrace: 1 drops on CPU 0\n'
+        records, errors = capture.parse(text)
+        self.assertEqual([r['kind'] for r in records], ['gc_descriptors', 'gc_tail'])
+        self.assertEqual(records[0]['time_ms'], 10)
+        self.assertEqual(records[0]['data'][8:12], bytes.fromhex('10700000'))
+        self.assertTrue(records[0]['complete'])
+        self.assertFalse(records[1]['complete'])
+        self.assertEqual(records[1]['recovered'], 4)
+        self.assertEqual(len(errors), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            capture.write_artifacts(text, tmp, s24.REPO)
+            meta = json.loads(Path(tmp, 'gpu-captures.json').read_text())['records']
+            self.assertEqual(meta[0]['capture_source'], 'cpu-before-graphics-lock')
+            self.assertEqual(meta[1]['capture_source'], 'cpu-after-descriptor-copy-before-export')
+            self.assertFalse(meta[1]['complete'])
+        for invalid in (tail.replace('offset 2616', 'offset 2612'),
+                        tail.replace('captured 64', 'captured 65'),
+                        table.replace('captured 16', 'captured 32')):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(capture.parse(invalid)[0], [])
+                self.assertIn('over-budget', capture.parse(invalid)[1][0])
+
     def test_tracemem_header_ascii_and_crlf(self):
         text = ib() + '\n             0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f  0123456789abcdef\n'
         text += '         0: 00 01 ff 02                                      deadbeef\n'
@@ -118,6 +161,9 @@ class GPUCapture(unittest.TestCase):
         self.assertIn('flip_out[0] = (uint64_t)0', trace.CAPTURE)
         self.assertIn('flip_token[0] = (uint64_t)0', trace.CAPTURE)
         self.assertIn('(uint64_t *)copyin((uintptr_t)arg1 + 32, 32)', trace.CAPTURE)
+        # The real executable is GnmCompositor.elf. Selecting the old fixture's
+        # shorter name silently erased its real queue/ident registrations.
+        self.assertNotIn('execname == "GnmCompositor"', trace.CAPTURE)
         self.assertNotIn('struct kevent', trace.CAPTURE)
         guest = Path(s24.HERE, 'syscore_guest.sh').read_text()
         self.assertLess(guest.index('. /mnt/stacks.sh'), guest.index('kill $D; wait $D'))

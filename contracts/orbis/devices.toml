@@ -983,6 +983,13 @@ size = 4
 payload = "ASSUMED client u32 = 1"
 fact = "read:libSceGnmDriver_sys.sprx@11.00#sceGnmSysGetClientNumber"
 [[device.ioctl]]
+name = "is_game_closed"
+command = 0xc0048115
+direction = "inout"
+size = 4
+payload = "u32 closed flag; ASSUMED virtual client stays open until its address space is quarantined"
+fact = "read:libSceGnmDriver_sys.sprx@11.00#sceGnmSysIsGameClosed; docs/research/t5-setup-page.md"
+[[device.ioctl]]
 name = "exception_admission"
 command = 0xc0048118
 direction = "inout"

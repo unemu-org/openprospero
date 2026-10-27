@@ -27,12 +27,12 @@ kldload -n systrace_orbis sdt dtraceall
 uname -v
 sha256 /boot/kernel/orbis.ko
 ncpu=$(sysctl -n hw.ncpu)
-for script in trace-no-gnm.d trace.d trace-snapshot.d; do
+for script in trace-no-gnm.d trace.d trace-snapshot.d trace-admission.d; do
  dtrace -e -Z -s "/mnt/$script" "$ncpu" >"$R/compile.txt" 2>&1
  rc=$?; cat "$R/compile.txt"; echo "full-trace-compile $script rc=$rc"
  [ "$rc" = 0 ] || exit 1
 done
-dtrace -Z -s /mnt/trace.d -o "$R/trace.txt" "$ncpu" 2>"$R/trace.err" & D=$!
+dtrace -Z -s /mnt/trace-admission.d -o "$R/trace.txt" "$ncpu" 2>"$R/trace.err" & D=$!
 i=0
 until grep -q S24-DT-READY "$R/trace.txt" 2>/dev/null || [ "$i" -ge 90 ] || ! kill -0 "$D" 2>/dev/null; do sleep 1; i=$((i+1)); done
 cat "$R/trace.err"
@@ -69,12 +69,29 @@ echo PROBE-DONE
 
 def validate(text, directory):
     """Assert real probe output, including bytes, truncation, PC and thread coverage."""
-    for script in ('trace-no-gnm.d', 'trace.d', 'trace-snapshot.d'):
+    for script in ('trace-no-gnm.d', 'trace.d', 'trace-snapshot.d', 'trace-admission.d'):
         assert f'full-trace-compile {script} rc=0' in text, text[:4000]
     trace = text.split('=== trace ===\n', 1)[-1]
     assert not re.search(r'dtrace:.*(error|fault|failed|drop)', trace, re.I), trace[-4000:]
     records, errors = gpu_capture.parse(trace)
     assert not errors, errors
+    tables = [r for r in records if r['kind'] == 'gc_descriptors']
+    entry_tails = [r for r in records if r['kind'] == 'gc_entry_tail']
+    tails = [r for r in records if r['kind'] == 'gc_tail']
+    assert len(tables) == 3 and all(r['complete'] and r['count'] == 10 for r in tables), tables
+    assert len(tails) == 30 and all(r['complete'] and r['size'] == 131072 and
+        r['offset'] == 131008 and r['captured'] == 64 for r in tails), tails
+    assert len(entry_tails) == 30, entry_tails
+    import struct
+    keyed = {(r['pid'], r['tid'], r['seq']): r for r in tables}
+    for tail in entry_tails + tails:
+        table = keyed[(tail['pid'], tail['tid'], tail['seq'])]
+        raw = struct.unpack_from('<IIII', table['data'], tail['index'] * 16)
+        assert raw[0] == tail['header']
+        assert raw[1] | ((raw[2] & 0xff) << 32) == tail['address']
+        assert (raw[3] & 0xfffff) * 4 == tail['size']
+        assert raw[2] & 0x7000 == 0x7000 and raw[3] & 0xa0000000 == 0xa0000000
+        assert tail['data'] == struct.pack('<I', 0x80000000) * 16
     ibs = [r for r in records if r['kind'] == 'ib']
     assert len(ibs) == 30, len(ibs)
     assert sum(len(r['data']) for r in ibs) == 524288
@@ -101,7 +118,9 @@ def validate(text, directory):
                      'value=0x11223344aabbccdd', 'address=0x40000abcc'):
         assert expected in decoded, expected
     return dict(ibs=len(ibs), captured_bytes=524288, dce=len(dce), processes=3,
-                threads=6, fallback=True, full_trace_compiles=3, kevent_changes=2)
+                threads=6, fallback=True, full_trace_compiles=4, kevent_changes=2,
+                admission_tables=len(tables), admission_tails=len(tails),
+                entry_tails=len(entry_tails))
 
 
 def main():
@@ -119,10 +138,12 @@ def main():
     for name in ('eboot.bin', 'SceShellCore'):
         shutil.copy2(exe, iso_dir / name)
     shutil.copy2(Path(s24.HERE) / 'syscore_stacks.sh', iso_dir / 'stacks.sh')
-    for enabled, snapshot, name in ((False, False, 'trace-no-gnm.d'),
-                                    (True, False, 'trace.d'),
-                                    (True, True, 'trace-snapshot.d')):
-        script = syscore_trace.compose(gnm_payload=enabled, snapshot=snapshot)
+    for enabled, snapshot, admission, name in ((False, False, False, 'trace-no-gnm.d'),
+                                             (True, False, False, 'trace.d'),
+                                             (True, True, False, 'trace-snapshot.d'),
+                                             (True, False, True, 'trace-admission.d')):
+        script = syscore_trace.compose(gnm_payload=enabled, snapshot=snapshot,
+                                      admission_tails=admission)
         assert not syscore_trace.pointer_type_errors(script)
         (iso_dir / name).write_text(script)
     (iso_dir / 'guest.sh').write_text(GUEST)

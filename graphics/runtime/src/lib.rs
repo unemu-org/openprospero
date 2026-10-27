@@ -49,11 +49,12 @@ pub enum Fault {
 
 impl Fault {
     pub fn code(&self) -> u32 {
+        use opgpu_vhost::proto;
         match self {
-            Self::BadMessage(_) => 1,
-            Self::BadAddress { .. } => 4,
-            Self::BadPacket { .. } => 5,
-            Self::NoContext(_) => 6,
+            Self::BadMessage(_) => proto::E_BAD_MESSAGE,
+            Self::BadAddress { .. } => proto::E_BAD_ADDRESS,
+            Self::BadPacket { .. } => proto::E_BAD_PACKET,
+            Self::NoContext(_) => proto::E_NO_CONTEXT,
         }
     }
 

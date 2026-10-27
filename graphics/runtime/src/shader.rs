@@ -20,6 +20,30 @@ pub(crate) const UNDEFINED_SCALAR_OOB: u32 = 1 << 28;
 pub(crate) const REFUSALS: u32 =
     LANE_DESCRIPTOR | NONFINITE_POSITION | RESIDENT_FEEDBACK | UNDEFINED_SCALAR_OOB;
 
+/// Name every set status bit. Reserved or otherwise unknown bits retain their
+/// exact masks instead of producing an empty or incomplete diagnostic.
+pub(crate) fn fault_names(flags: u32) -> Vec<String> {
+    let refusals = [
+        (UNDEFINED_SCALAR_OOB, "UndefinedScalarOob"),
+        (RESIDENT_FEEDBACK, "ResidentFeedback"),
+        (LANE_DESCRIPTOR, "LaneDescriptor"),
+        (NONFINITE_POSITION, "NonfinitePosition"),
+    ];
+    (0..32)
+        .map(|bit| 1u32 << bit)
+        .filter(|bit| flags & bit != 0)
+        .map(|bit| {
+            if let Some(fault) = Fault::ALL.into_iter().find(|f| f.bit() == bit) {
+                format!("{fault:?}")
+            } else if let Some((_, name)) = refusals.iter().find(|(mask, _)| *mask == bit) {
+                (*name).to_string()
+            } else {
+                format!("Unknown({bit:#x})")
+            }
+        })
+        .collect()
+}
+
 pub struct GraphicsAbi {
     pub shader: Shader,
     pub launch: Launch,
@@ -28,7 +52,9 @@ pub struct GraphicsAbi {
     io: Option<ShaderIo>,
     corner_vertex: Word,
     fragcoord: Word,
+    frontface: Word,
     dx_clip: bool,
+    depth_before_shader: bool,
     params: Vec<Word>,
     corners: Vec<[Word; 3]>,
     bary: [Word; 2],
@@ -52,7 +78,9 @@ impl GraphicsAbi {
             io: None,
             corner_vertex: 0,
             fragcoord: 0,
+            frontface: 0,
             dx_clip: false,
+            depth_before_shader: false,
             params: vec![],
             corners: vec![],
             bary: [0; 2],
@@ -75,6 +103,12 @@ impl GraphicsAbi {
     }
     pub fn with_dx_clip(mut self, dx: bool) -> Self {
         self.dx_clip = dx;
+        self
+    }
+    /// GFX7 DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER requires depth operations
+    /// to survive a later OpKill (Vulkan fragment-operation ordering).
+    pub fn with_depth_before_shader(mut self, early: bool) -> Self {
+        self.depth_before_shader = early;
         self
     }
     pub fn with_images(
@@ -286,6 +320,13 @@ impl HostAbi for GraphicsAbi {
                 [Operand::BuiltIn(BuiltIn::FragCoord)],
             );
             self.interface.push(self.fragcoord);
+            self.frontface = s.global(s.t.bool, StorageClass::Input);
+            s.b.decorate(
+                self.frontface,
+                Decoration::BuiltIn,
+                [Operand::BuiltIn(BuiltIn::FrontFacing)],
+            );
+            self.interface.push(self.frontface);
             s.b.decorate(
                 self.output,
                 Decoration::Location,
@@ -300,21 +341,35 @@ impl HostAbi for GraphicsAbi {
                 .as_ref()
                 .ok_or(AbiError::Unsupported("missing interpolation state"))?;
             let count = ((io.vs_out_config >> 1) & 31) + 1;
-            if count > 2 || io.ps_inputs() > 2 {
+            if count > 5 || io.ps_inputs() > 5 {
                 return Err(AbiError::Unsupported("graphics parameter allocation"));
+            }
+            // Only parameters consumed by the PS cross the stage boundary.
+            // All VS exports still have private storage. At most four triples
+            // plus two barycentric pairs fit the Vulkan minimum interface.
+            let used = io.ps_input_cntl[..io.ps_inputs() as usize]
+                .iter()
+                .map(|ctl| (ctl & 31) + 1)
+                .max()
+                .unwrap_or(0);
+            if used > 4 {
+                return Err(AbiError::Unsupported("graphics varying interface limit"));
             }
             let v2 = s.b.type_vector(s.t.f32, 2);
             self.corner_vertex = s.global(s.t.u32, StorageClass::Private);
             for n in 0..count {
                 self.params.push(s.global(self.v4, StorageClass::Private));
+                if n >= used {
+                    continue;
+                }
                 let mut vars = [0; 3];
                 for (k, var) in vars.iter_mut().enumerate() {
                     *var = self.varying(s, self.v4, n * 3 + k as u32, true, false);
                 }
                 self.corners.push(vars);
             }
-            self.bary[0] = self.varying(s, v2, count * 3, false, false);
-            self.bary[1] = self.varying(s, v2, count * 3 + 1, false, true);
+            self.bary[0] = self.varying(s, v2, used * 3, false, false);
+            self.bary[1] = self.varying(s, v2, used * 3 + 1, false, true);
         }
         Ok(())
     }
@@ -361,12 +416,26 @@ impl HostAbi for GraphicsAbi {
                     let i = s.op1(Op::Bitcast, s.t.u32, i)?;
                     self.vertex_id(s, i)
                 }
-                Some(VgprInput::Ps { input, component }) if !self.no_params => {
+                Some(VgprInput::Ps { input, component }) => {
+                    if *input == PsInput::FrontFace {
+                        let front = s.load(s.t.bool, self.frontface)?;
+                        let yes =
+                            s.u32c(if self.io.as_ref().unwrap().baryc_cntl & (1 << 24) != 0 {
+                                u32::MAX
+                            } else {
+                                1
+                            });
+                        let no = s.u32c(0);
+                        return Ok(s.select(s.t.u32, front, yes, no)?);
+                    }
                     if matches!(input, PsInput::PosXFloat | PsInput::PosYFloat) {
                         let v = s.load(self.v4, self.fragcoord)?;
                         let component = u32::from(*input == PsInput::PosYFloat);
                         let value = s.b.composite_extract(s.t.f32, None, v, [component])?;
                         return Ok(s.op1(Op::Bitcast, s.t.u32, value)?);
+                    }
+                    if self.no_params {
+                        return Err(AbiError::Undefined(r));
                     }
                     let slot = match input {
                         PsInput::PerspCenter | PsInput::PerspCentroid => 0,
@@ -399,16 +468,23 @@ impl HostAbi for GraphicsAbi {
         }
         Ok(s.u32c(0))
     }
-    fn scalar_load_old(&mut self, s: &mut Spv, reg: StateReg, in_range: Word) -> R<Option<Word>> {
+    fn scalar_load_old(
+        &mut self,
+        s: &mut Spv,
+        reg: StateReg,
+        in_range: Word,
+        spread: Spread,
+    ) -> R<Option<Word>> {
         let StateReg::Sgpr(n) = reg else {
             return Ok(None);
         };
-        if n < self.launch.user_sgprs
-            || self
-                .launch
-                .sgprs
-                .iter()
-                .any(|(r, input)| *r == n && *input == SgprInput::PrimMask)
+        if spread == Spread::Wave
+            && (n < self.launch.user_sgprs
+                || self
+                    .launch
+                    .sgprs
+                    .iter()
+                    .any(|(r, input)| *r == n && *input == SgprInput::PrimMask))
         {
             return Ok(None);
         }
@@ -698,6 +774,9 @@ impl HostAbi for GraphicsAbi {
         s.b.entry_point(model, main, "main", self.interface.clone());
         if model == ExecutionModel::Fragment {
             s.b.execution_mode(main, ExecutionMode::OriginUpperLeft, []);
+            if self.depth_before_shader {
+                s.b.execution_mode(main, ExecutionMode::EarlyFragmentTests, []);
+            }
         }
         Ok(())
     }
@@ -807,6 +886,51 @@ impl HostAbi for GraphicsAbi {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    #[test]
+    fn graphics_fault_diagnostics_name_every_bit() {
+        for (mask, name) in [
+            (1, "DivScale"),
+            (2, "DivFmas"),
+            (4, "NoSubroutine"),
+            (8, "BadReturn"),
+            (16, "Memory"),
+            (32, "Resource"),
+            (64, "Format"),
+            (128, "Wave"),
+            (0x100, "Interp"),
+            (1 << 11, "ImageDescriptor"),
+            (1 << 12, "ImageQuad"),
+            (1 << 13, "ImageCoordinate"),
+            (1 << 14, "ImageLod"),
+            (1 << 28, "UndefinedScalarOob"),
+            (1 << 29, "ResidentFeedback"),
+            (1 << 30, "LaneDescriptor"),
+            (1 << 31, "NonfinitePosition"),
+        ] {
+            assert_eq!(fault_names(mask), [name], "{mask:#x}");
+        }
+        let mut known = 0;
+        for f in Fault::ALL {
+            let bit = f.bit();
+            assert!(bit.is_power_of_two());
+            assert_eq!(known & bit, 0, "duplicate fault bit");
+            known |= bit;
+        }
+        assert_eq!(known, 0x79ff);
+        assert_eq!(known & REFUSALS, 0);
+        for bit in 0..32 {
+            let mask = 1u32 << bit;
+            let names = fault_names(mask);
+            assert_eq!(names.len(), 1);
+            if mask & (known | REFUSALS) == 0 {
+                assert_eq!(names, [format!("Unknown({mask:#x})")]);
+            }
+        }
+        assert!(fault_names(0).is_empty());
+        assert_eq!(fault_names(u32::MAX).len(), 32);
+        assert_eq!(fault_names(0x310), ["Memory", "Interp", "Unknown(0x200)"]);
+    }
+
     // Evaluate the tiny expression emitted by the production export hook. This
     // checks the actual SPIR-V def-use path, not a separate unpack helper.
     #[test]

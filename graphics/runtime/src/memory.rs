@@ -15,6 +15,20 @@ pub trait Backing {
     fn check(&self, id: u32, offset: u64, len: usize, write: bool) -> Result<(), String>;
     fn read(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), String>;
     fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), String>;
+    /// Publish a fence scalar after all preceding writes. Shared-memory transports
+    /// must store the complete aligned scalar with release semantics: publishing
+    /// its low bytes early lets a polling producer recycle the destination while
+    /// the remaining bytes are still being written. The default is for serialized
+    /// backings (such as replay's PageImages), without concurrent readers.
+    fn write_release(&mut self, spans: &[(u32, u64, usize)], data: &[u8]) -> Result<(), String> {
+        self.publish()?;
+        let mut at = 0;
+        for &(id, off, n) in spans {
+            self.write(id, off, &data[at..at + n])?;
+            at += n;
+        }
+        Ok(())
+    }
     /// Flush any transport-specific caches before a LABEL can be published.
     fn publish(&mut self) -> Result<(), String> {
         Ok(())
@@ -63,6 +77,14 @@ impl Mappings {
         len: usize,
     ) -> Result<Vec<(u32, u64, usize)>, Fault> {
         self.spans(ctx, va, len as u64, GPU_READ)
+    }
+    pub(crate) fn write_segments(
+        &self,
+        ctx: u32,
+        va: u64,
+        len: usize,
+    ) -> Result<Vec<(u32, u64, usize)>, Fault> {
+        self.spans(ctx, va, len as u64, GPU_WRITE)
     }
     /// Immutable MAPs for constructing an executor-owned device-address mirror.
     pub fn entries(&self, ctx: u32) -> Result<&[Map], Fault> {
@@ -260,6 +282,26 @@ impl Mappings {
                 .map_err(|s| Fault::address(va, len as u64, s))?;
         }
         Ok(())
+    }
+
+    /// Validate every fragment before publishing one label, including aliases and
+    /// adjacent MAP entries. The backing receives the entire scalar, not fragments.
+    pub fn write_release(
+        &self,
+        backing: &mut impl Backing,
+        ctx: u32,
+        va: u64,
+        data: &[u8],
+    ) -> Result<(), Fault> {
+        let spans = self.spans(ctx, va, data.len() as u64, GPU_WRITE)?;
+        for &(id, off, n) in &spans {
+            backing
+                .check(id, off, n, true)
+                .map_err(|s| Fault::address(va, data.len() as u64, s))?;
+        }
+        backing
+            .write_release(&spans, data)
+            .map_err(|s| Fault::address(va, data.len() as u64, s))
     }
 
     pub fn write(

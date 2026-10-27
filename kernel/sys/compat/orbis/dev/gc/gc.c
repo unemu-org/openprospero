@@ -4,7 +4,11 @@
 #include <sys/proc.h>
 #include <sys/malloc.h>
 #include <sys/kernel.h>
+#include <sys/lock.h>
+#include <sys/sx.h>
 #include <vm/vm.h>
+#include <compat/sce/sce.h>
+#include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/dev/gc/graphics.h>
 
 static MALLOC_DEFINE(M_ORBIS_GC, "orbis gc", "IB snapshots");
@@ -26,6 +30,16 @@ orbis_gc_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 	int error;
 
 	switch (command) {
+	case ORBIS_GC_IS_GAME_CLOSED:
+		/* READ: sceGnmSysIsGameClosed copies this u32 on ioctl success.
+		 * The virtual client remains open after a recoverable packet fault;
+		 * only a quarantined address space has lost its execution authority.
+		 * Cross-title closure notifications are outside this client model. */
+		error = sce_aspace_xlock(file->owner);
+		if (error != 0) return (error);
+		*(uint32_t *)data = file->owner->gpu_failed ? 1 : 0;
+		sx_xunlock(&file->owner->lock);
+		return (0);
 	case ORBIS_GC_CLIENT:
 		*(uint32_t *)data = 1; /* ASSUMED virtual client identity. */
 		return (0);

@@ -16,10 +16,13 @@ class Exports(unittest.TestCase):
         structure = re.search(r'struct gc_export \{.*?\n\};', source, re.S)[0]
         helpers = source[source.index('static struct gc_export *\ngc_split'):
                          source.index('int\norbis_gc_forward_flip')]
+        result = source[source.index('static int\ngc_submit_result('):source.index('static int\ngc_send(')]
+        errors = (REPO / 'graphics/protocol/errors.h').read_text()
         shim = (REPO / 'tests/orbis/host/gc_exports.c').read_text()
         with tempfile.TemporaryDirectory(prefix='gc-exports-') as tmp:
             path, executable = Path(tmp, 'test.c'), Path(tmp, 'test')
-            path.write_text(shim.replace('/* STRUCTURE */', structure).replace('/* HELPERS */', helpers))
+            path.write_text(shim.replace('/* STRUCTURE */', structure)
+                            .replace('/* HELPERS */', errors + result + helpers))
             result = subprocess.run([os.environ.get('CC') or shutil.which('clang'),
                                      '-pthread', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
                                      '-fsanitize=address,undefined', str(path), '-o', str(executable)],

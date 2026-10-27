@@ -345,9 +345,9 @@ fn level_sample(
         (r.desc.width() >> level).max(1),
         (r.desc.height() >> level).max(1),
     ];
-    let mut base = [0; 2];
+    let mut base = [c.s.i32c(0); 2];
     let mut weights = [c.s.u32c(0); 2];
-    for k in 0..2 {
+    for k in 0..if r.desc.rsrc_type() == 8 { 1 } else { 2 } {
         if op.load {
             base[k] = c.s.as_i32(xy[k])?;
             continue;
@@ -402,7 +402,11 @@ fn level_sample(
             active = and(&mut c.s, active, weight_nonzero)?;
             let step = c.s.i32c(step as i32);
             let x = c.s.add(c.s.t.i32, base[k], step)?;
-            let mode = s.map_or(6, |s| s.clamp[k]);
+            let mode = if k == 1 && r.desc.rsrc_type() == 8 {
+                2
+            } else {
+                s.map_or(6, |s| s.clamp[k])
+            };
             let (x, mut inrange) = map_texel(&mut c.s, x, size[k], mode)?;
             if !op.load && matches!(mode, 4 | 5) {
                 let yes = c.s.boolc(true);

@@ -24,6 +24,9 @@ struct sce_aspace {
 static _Thread_local int locked;
 static unsigned held_exports, quarantined;
 static int sleeping, sending, block_send, fail_send;
+static bool graphics_held = true;
+static void orbis_graphics_leave(void) { assert(graphics_held); graphics_held = false; }
+static void orbis_graphics_enter(void) { assert(!graphics_held); graphics_held = true; }
 static uint64_t sent_va[16], sent_size[16];
 static unsigned sends;
 static pthread_mutex_t wire = PTHREAD_MUTEX_INITIALIZER;
@@ -93,6 +96,27 @@ static void *revoke_middle(void *unused) {
 }
 static void await(int *value) { while(!__atomic_load_n(value,__ATOMIC_SEQ_CST)) sched_yield(); }
 int main(void) {
+    struct gc_export *saved = populate(); space.gpu_busy = true;
+    assert(gc_retire_submit(&space, 1, EINVAL, OPGPU_E_BAD_PACKET) == 0);
+    assert(!locked && graphics_held && !space.gpu_busy && !space.gpu_failed);
+    assert(space.gpu_exports == saved && held_exports == 1 && object.refs == 1);
+    assert(saved->exported == 0x3000 && sends == 0);
+    for(unsigned i=0;i<3;i++) assert(pages[i].holds == 1);
+    /* A subsequent valid submit retains the same mappings; a real VM revoke
+     * still retires all pins and object ownership exactly once. */
+    space.gpu_busy = true;
+    assert(gc_retire_submit(&space, 1, 0, 0) == 0 && sends == 0);
+    sx_xlock(&space.lock);
+    assert(sce_gpu_revoke(&space, 0, UINT64_MAX) == 0);
+    assert(sends == 1 && !held_exports && !object.refs);
+    sx_xunlock(&space.lock);
+    const int failed[] = { EFAULT, ETIMEDOUT, EIO, EINVAL };
+    const uint32_t codes[] = { OPGPU_E_BAD_ADDRESS, OPGPU_E_BAD_PACKET, OPGPU_E_BAD_PACKET, 0 };
+    for(unsigned i=0;i<4;i++) {
+        populate(); space.gpu_busy = true;
+        assert(gc_retire_submit(&space, 1, failed[i], codes[i]) == failed[i]);
+        assert(!locked && graphics_held && sends == 1 && !held_exports && !object.refs);
+    }
     populate();sx_xlock(&space.lock);
     assert(sce_gpu_revoke(&space,0x11000,0x12000)==0);
     assert(sends==1 && sent_va[0]==0x11000 && sent_size[0]==0x1000);

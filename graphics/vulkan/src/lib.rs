@@ -243,15 +243,18 @@ impl Vk {
 
     /// Render to an optimal image with LOAD semantics, then wait and read it back.
     /// `push` is the executor's 96-byte ABI; no vertex input is bound.
-    pub fn draw(&self, info: &Draw<'_>, pixels: &mut [u8]) -> Result<(), String> {
+    pub fn draw(&self, info: &Draw<'_>, pixels: &mut [u8]) -> Result<Option<Vec<u8>>, String> {
         self.load_target(info.width, info.height, pixels)?;
-        self.draw_resident(info)?;
+        let depth = self.draw_resident(info)?;
         self.commit_target()?;
-        self.read_target(pixels)
+        self.read_target(pixels)?;
+        Ok(depth)
     }
     /// Render into the scratch image. The caller inspects its shader status
     /// before commit_target; refusals/faults leave the committed image intact.
-    pub fn draw_resident(&self, info: &Draw<'_>) -> Result<(), String> {
+    /// Returns linear D16 scratch bytes only when depth writes were enabled;
+    /// the caller must discard them with the colour result on a shader refusal.
+    pub fn draw_resident(&self, info: &Draw<'_>) -> Result<Option<Vec<u8>>, String> {
         let _queue_guard = self
             .submission
             .lock()
@@ -298,10 +301,80 @@ impl Vk {
         if (target.width, target.height) != (info.width, info.height) {
             return Err("resident target extent".into());
         }
-        let mut objects = Objects::new(self);
+        let mut objects = if info.depth_buffer.is_some() {
+            self.image_objects(
+                info.width,
+                info.height,
+                vk::Format::D16_UNORM,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            )?
+        } else {
+            Objects::new(self)
+        };
+        let mut depth_transfer = if let Some(depth) = info.depth_buffer {
+            if depth.compare > 7
+                || depth.pixels.len() as u64 != u64::from(info.width) * u64::from(info.height) * 2
+            {
+                return Err("D16 attachment extent or comparison".into());
+            }
+            let mut transfer = Buffer::new(
+                self,
+                depth.pixels.len(),
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            )?;
+            transfer.write(0, depth.pixels)?;
+            Some(transfer)
+        } else {
+            None
+        };
         // SAFETY: all create infos refer to live local data; Objects owns handles in
         // reverse dependency order. Commands complete before any resource is retired.
         unsafe {
+            let (renderpass, framebuffer) = if info.depth_buffer.is_some() {
+                let att = [vk::Format::B8G8R8A8_UNORM, vk::Format::D16_UNORM].map(|format| {
+                    vk::AttachmentDescription::default()
+                        .format(format)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .load_op(vk::AttachmentLoadOp::LOAD)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .initial_layout(vk::ImageLayout::GENERAL)
+                        .final_layout(vk::ImageLayout::GENERAL)
+                });
+                let color = [vk::AttachmentReference::default()
+                    .attachment(0)
+                    .layout(vk::ImageLayout::GENERAL)];
+                let depth = vk::AttachmentReference::default()
+                    .attachment(1)
+                    .layout(vk::ImageLayout::GENERAL);
+                let sub = [vk::SubpassDescription::default()
+                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                    .color_attachments(&color)
+                    .depth_stencil_attachment(&depth)];
+                objects.renderpass = d
+                    .create_render_pass(
+                        &vk::RenderPassCreateInfo::default()
+                            .attachments(&att)
+                            .subpasses(&sub),
+                        None,
+                    )
+                    .map_err(err("depth render pass"))?;
+                let views = [target.scratch.view, objects.view];
+                objects.framebuffer = d
+                    .create_framebuffer(
+                        &vk::FramebufferCreateInfo::default()
+                            .render_pass(objects.renderpass)
+                            .attachments(&views)
+                            .width(info.width)
+                            .height(info.height)
+                            .layers(1),
+                        None,
+                    )
+                    .map_err(err("depth framebuffer"))?;
+                (objects.renderpass, objects.framebuffer)
+            } else {
+                (target.scratch.renderpass, target.scratch.framebuffer)
+            };
             let push = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
                 .size(96)];
@@ -370,11 +443,21 @@ impl Vk {
                 .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
                 .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
                 .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .src_alpha_blend_factor(if info.blend_alpha_src {
+                    vk::BlendFactor::SRC_ALPHA
+                } else {
+                    vk::BlendFactor::ONE
+                })
                 .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
                 .alpha_blend_op(vk::BlendOp::ADD)
                 .color_write_mask(vk::ColorComponentFlags::from_raw(info.write_mask))];
             let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
+            let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(info.depth_buffer.is_some())
+                .depth_write_enable(info.depth_buffer.is_some_and(|depth| depth.write))
+                .depth_compare_op(vk::CompareOp::from_raw(
+                    info.depth_buffer.map_or(7, |depth| depth.compare) as i32,
+                ));
             let pci = [vk::GraphicsPipelineCreateInfo::default()
                 .stages(&stages)
                 .vertex_input_state(&vertex)
@@ -383,8 +466,9 @@ impl Vk {
                 .rasterization_state(&raster)
                 .multisample_state(&ms)
                 .color_blend_state(&cb)
+                .depth_stencil_state(&depth)
                 .layout(objects.layout)
-                .render_pass(target.scratch.renderpass)
+                .render_pass(renderpass)
                 .subpass(0)];
             match d.create_graphics_pipelines(vk::PipelineCache::null(), &pci, None) {
                 Ok(p) => objects.pipeline = p[0],
@@ -479,11 +563,55 @@ impl Vk {
                     height: info.height,
                 },
             };
+            if let Some(transfer) = &depth_transfer {
+                image_barrier_aspect(
+                    d,
+                    cmd,
+                    objects.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                );
+                let regions =
+                    copy_region_aspect(info.width, info.height, vk::ImageAspectFlags::DEPTH);
+                // HOST writes to the staging buffer were included in the host
+                // barrier above; order them for the transfer stage as well.
+                let host = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &host,
+                    &[],
+                    &[],
+                );
+                d.cmd_copy_buffer_to_image(
+                    cmd,
+                    transfer.buffer,
+                    objects.image,
+                    vk::ImageLayout::GENERAL,
+                    &regions,
+                );
+                image_barrier_aspect(
+                    d,
+                    cmd,
+                    objects.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::GENERAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                );
+            }
             d.cmd_begin_render_pass(
                 cmd,
                 &vk::RenderPassBeginInfo::default()
-                    .render_pass(target.scratch.renderpass)
-                    .framebuffer(target.scratch.framebuffer)
+                    .render_pass(renderpass)
+                    .framebuffer(framebuffer)
                     .render_area(area),
                 vk::SubpassContents::INLINE,
             );
@@ -497,6 +625,27 @@ impl Vk {
             );
             d.cmd_draw(cmd, info.count, info.instances, 0, 0);
             d.cmd_end_render_pass(cmd);
+            if info.depth_buffer.is_some_and(|depth| depth.write) {
+                let transfer = depth_transfer.as_ref().unwrap();
+                image_barrier_aspect(
+                    d,
+                    cmd,
+                    objects.image,
+                    vk::ImageAspectFlags::DEPTH,
+                    vk::ImageLayout::GENERAL,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                );
+                let regions =
+                    copy_region_aspect(info.width, info.height, vk::ImageAspectFlags::DEPTH);
+                d.cmd_copy_image_to_buffer(
+                    cmd,
+                    objects.image,
+                    vk::ImageLayout::GENERAL,
+                    transfer.buffer,
+                    &regions,
+                );
+            }
             let host = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ)];
@@ -526,7 +675,13 @@ impl Vk {
             });
             objects.in_flight = false;
         }
-        Ok(())
+        if let Some(depth) = info.depth_buffer.filter(|depth| depth.write) {
+            let mut pixels = vec![0; depth.pixels.len()];
+            depth_transfer.as_mut().unwrap().read(0, &mut pixels)?;
+            Ok(Some(pixels))
+        } else {
+            Ok(None)
+        }
     }
     /// Synchronous target upload. Call only on first use or after a CPU-visible
     /// boundary; the committed image is otherwise retained between draws.
@@ -704,7 +859,14 @@ impl Vk {
         }
         Ok(())
     }
-    fn target_objects(&self, width: u32, height: u32) -> Result<Objects<'_>, String> {
+    fn image_objects(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Objects<'_>, String> {
         let d = &self.device;
         let mut objects = Objects::new(self);
         // SAFETY: checked device extents; Objects owns every partially created handle.
@@ -713,7 +875,7 @@ impl Vk {
                 .create_image(
                     &vk::ImageCreateInfo::default()
                         .image_type(vk::ImageType::TYPE_2D)
-                        .format(vk::Format::B8G8R8A8_UNORM)
+                        .format(format)
                         .extent(vk::Extent3D {
                             width,
                             height,
@@ -724,7 +886,7 @@ impl Vk {
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(vk::ImageTiling::OPTIMAL)
                         .usage(
-                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            usage
                                 | vk::ImageUsageFlags::TRANSFER_SRC
                                 | vk::ImageUsageFlags::TRANSFER_DST,
                         )
@@ -747,7 +909,7 @@ impl Vk {
             d.bind_image_memory(objects.image, objects.memory, 0)
                 .map_err(err("bind image"))?;
             let range = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .aspect_mask(aspect)
                 .level_count(1)
                 .layer_count(1);
             objects.view = d
@@ -755,11 +917,25 @@ impl Vk {
                     &vk::ImageViewCreateInfo::default()
                         .image(objects.image)
                         .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::B8G8R8A8_UNORM)
+                        .format(format)
                         .subresource_range(range),
                     None,
                 )
                 .map_err(err("draw view"))?;
+        }
+        Ok(objects)
+    }
+    fn target_objects(&self, width: u32, height: u32) -> Result<Objects<'_>, String> {
+        let d = &self.device;
+        let mut objects = self.image_objects(
+            width,
+            height,
+            vk::Format::B8G8R8A8_UNORM,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        )?;
+        // SAFETY: local attachment descriptions and owned image view.
+        unsafe {
             let att = [vk::AttachmentDescription::default()
                 .format(vk::Format::B8G8R8A8_UNORM)
                 .samples(vk::SampleCountFlags::TYPE_1)
@@ -798,6 +974,15 @@ impl Vk {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct DepthBuffer<'a> {
+    /// Linear D16_UNORM, at the colour attachment extent. Guest tiling stays in runtime.
+    pub pixels: &'a [u8],
+    /// GFX7 CompareFrag and Vulkan CompareOp have the same 0..7 order.
+    pub compare: u32,
+    pub write: bool,
+}
+
 pub struct Draw<'a> {
     pub vs: &'a [u32],
     pub ps: &'a [u32],
@@ -813,6 +998,8 @@ pub struct Draw<'a> {
     pub count: u32,
     pub instances: u32,
     pub blend: bool,
+    pub blend_alpha_src: bool,
+    pub depth_buffer: Option<DepthBuffer<'a>>,
 }
 
 /// A coherent host-visible buffer. Only checked copies expose mapped memory.
@@ -1142,10 +1329,17 @@ impl CachedTarget {
     }
 }
 fn copy_region(width: u32, height: u32) -> [vk::BufferImageCopy; 1] {
+    copy_region_aspect(width, height, vk::ImageAspectFlags::COLOR)
+}
+fn copy_region_aspect(
+    width: u32,
+    height: u32,
+    aspect: vk::ImageAspectFlags,
+) -> [vk::BufferImageCopy; 1] {
     [vk::BufferImageCopy::default()
         .image_subresource(
             vk::ImageSubresourceLayers::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .aspect_mask(aspect)
                 .layer_count(1),
         )
         .image_extent(vk::Extent3D {
@@ -1162,8 +1356,22 @@ unsafe fn image_barrier(
     src: vk::AccessFlags,
     dst: vk::AccessFlags,
 ) {
+    unsafe {
+        image_barrier_aspect(d, cmd, image, vk::ImageAspectFlags::COLOR, old, src, dst);
+    }
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn image_barrier_aspect(
+    d: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    old: vk::ImageLayout,
+    src: vk::AccessFlags,
+    dst: vk::AccessFlags,
+) {
     let range = vk::ImageSubresourceRange::default()
-        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .aspect_mask(aspect)
         .level_count(1)
         .layer_count(1);
     let barriers = [vk::ImageMemoryBarrier::default()

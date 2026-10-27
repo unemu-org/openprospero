@@ -26,10 +26,13 @@ def program():
     rx = function(REPO / 'kernel/sys/dev/virtio/opgpu/opgpu.c', 'opgpu_receive(',
                   '/* Take every reply')
     callback = function(REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c', 'gc_event(', 'static int\ngc_send(')
+    gc = (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
+    result = gc[gc.index('static int\ngc_submit_result('):gc.index('static int\ngc_send(')]
     return r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <stddef.h>
 #include <string.h>
 #include <errno.h>
@@ -42,7 +45,7 @@ def program():
 #define atomic_thread_fence_acq() ((void)0)
 struct sce_proc {int image;};
 struct proc {void *p_sysent;struct sce_proc *p_emuldata;};
-struct gc_target {struct proc *process;struct sce_proc *state;};
+struct gc_target {struct proc *process;struct sce_proc *state;uint32_t execution_fault;};
 static int sysvec;
 static void *sce_exec_sysvec=&sysvec;
 static struct proc *posted;
@@ -55,12 +58,12 @@ static void microuptime(struct timeval *tv){tv->tv_sec=123;tv->tv_usec=456;}
 static int sce_event_post(struct proc *p,int filter,uint64_t ident,int64_t data){
  assert(filter==-14&&ident==0x41);posted=p;posted_data=data;posts++;return 1;
 }
-''' + wire + transfer + r'''
+''' + (REPO / 'graphics/protocol/errors.h').read_text() + wire + transfer + r'''
 struct opgpu_softc {
  struct opgpu_transfer *active;uint64_t epoch,stale;
  bool completed,event_seen;uint32_t event_seq,active_seq;
 };
-''' + callback + rx + r'''
+''' + result + callback + rx + r'''
 static void frame(unsigned char *b,uint16_t type,uint32_t seq,uint32_t ctx,uint64_t id){
  memset(b,0,44);struct opgpu_header h={OPGPU_MAGIC,1,type,type==0x50?28u:type==0x51?12u:16u,seq};
  memcpy(b,&h,16);memcpy(b+16,&ctx,4);memcpy(b+20,&id,8);
@@ -68,7 +71,7 @@ static void frame(unsigned char *b,uint16_t type,uint32_t seq,uint32_t ctx,uint6
 }
 int main(void){
  struct sce_proc a={1},replacement={2};struct proc owner={sce_exec_sysvec,&a};
- struct gc_target target={&owner,&a};
+ struct gc_target target={.process=&owner,.state=&a};
  struct opgpu_transfer x={.ctx=17,.submit_id=91,.epoch=5,.receive=gc_event,.arg=&target};
  struct opgpu_softc sc={.active=&x,.epoch=5,.active_seq=50};unsigned char b[44];
  frame(b,0x50,1,17,0);opgpu_receive(&sc,b,43);assert(posts==0);
@@ -86,16 +89,45 @@ int main(void){
  opgpu_receive(&sc,b,44);assert(posts==1); /* retired/exit */
  sc.active=&x;frame(b,0x51,7,17,90);opgpu_receive(&sc,b,28);assert(!sc.completed);
  frame(b,0x51,8,17,91);opgpu_receive(&sc,b,28);assert(sc.completed&&posts==1);
- sc.completed=false;frame(b,0x5f,49,17,91);uint32_t code=4;memcpy(b+28,&code,4);
+ sc.completed=false;frame(b,0x5f,49,17,91);uint32_t code=OPGPU_E_BAD_ADDRESS;memcpy(b+28,&code,4);
  opgpu_receive(&sc,b,32);assert(!sc.completed); /* old request error */
  frame(b,0x5f,50,17,91);memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
- assert(sc.completed&&x.error==EFAULT&&posts==1);
+ assert(sc.completed&&x.error==EFAULT&&posts==1&&target.execution_fault==OPGPU_E_BAD_ADDRESS);
+ assert(gc_submit_result(x.error,target.execution_fault)==EFAULT);
+ target.execution_fault=0;opgpu_receive(&sc,b,32);
+ assert(target.execution_fault==0); /* terminal error is delivered once */
+ /* A packet execution fault is admission success, without an EOP/kevent.
+  * Later work on the same context completes normally. */
+ x.error=0;sc.completed=false;code=OPGPU_E_BAD_PACKET;memcpy(b+28,&code,4);
+ opgpu_receive(&sc,b,32);
+ assert(sc.completed&&x.error==EINVAL&&target.execution_fault==OPGPU_E_BAD_PACKET&&posts==1);
+ assert(gc_submit_result(x.error,target.execution_fault)==0);
+ assert(gc_submit_result(ETIMEDOUT,OPGPU_E_BAD_PACKET)==ETIMEDOUT);
+ assert(gc_submit_result(EIO,OPGPU_E_BAD_PACKET)==EIO);
+ assert(gc_submit_result(EFAULT,0)==EFAULT);
+ assert(gc_submit_result(EINVAL,0)==EINVAL);
+ assert(gc_submit_result(EINVAL,OPGPU_E_BAD_MESSAGE)==EINVAL);
+ target.execution_fault=0;x.error=0;sc.completed=false;
+ frame(b,0x5f,50,17,90);memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
+ assert(!sc.completed&&target.execution_fault==0); /* different submit */
+ frame(b,0x5f,50,17,0);memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
+ assert(sc.completed&&target.execution_fault==0&&gc_submit_result(x.error,0)==EINVAL);
+ sc.completed=false;frame(b,0x5f,50,17,91);code=OPGPU_E_BAD_MESSAGE;memcpy(b+28,&code,4);
+ opgpu_receive(&sc,b,32);assert(sc.completed&&target.execution_fault==0&&x.error==EIO);
+ owner.p_emuldata=&replacement;sc.completed=false;code=OPGPU_E_BAD_PACKET;memcpy(b+28,&code,4);
+ opgpu_receive(&sc,b,32);assert(sc.completed&&target.execution_fault==0);
+ owner.p_emuldata=&a;
+ target.execution_fault=0;x.error=0;x.submit_id=92;sc.completed=false;
+ frame(b,0x51,9,17,92);opgpu_receive(&sc,b,28);
+ assert(sc.completed&&x.error==0&&target.execution_fault==0&&posts==1);
+ x.submit_id=91;code=OPGPU_E_BAD_ADDRESS;
  /* Every MAP error in a batch belongs to the caller, including seq wrap. */
  x.count=16;x.submit_id=0;sc.active_seq=UINT32_MAX-7;
  for(unsigned i=0;i<16;i++) {
   x.error=0;sc.completed=false;frame(b,0x5f,sc.active_seq+i,17,0);
   memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
   assert(sc.completed&&x.error==EFAULT);
+  assert(target.execution_fault==0); /* MAP failures never become admitted submits */
  }
  x.error=0;sc.completed=false;frame(b,0x5f,sc.active_seq+16,17,0);
  memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);assert(!sc.completed&&x.error==0);

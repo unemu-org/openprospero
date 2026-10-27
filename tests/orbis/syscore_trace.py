@@ -17,15 +17,16 @@ HERE = Path(__file__).resolve().parent
 
 
 def write_fragments(directory, names=evf_trace.DEFAULT_NAMES, all_ops=False,
-                    snapshot=False):
+                    snapshot=False, admission_tails=False):
     directory = Path(directory)
     (directory / 'evf_trace.d').write_text(evf_trace.script(names, all_ops) +
         (exec_snapshot.script() if snapshot else ''))
-    (directory / 'gpu_trace.d').write_text(gpu_ipc_trace.GPU + gpu_ipc_trace.CAPTURE)
+    (directory / 'gpu_trace.d').write_text(gpu_ipc_trace.GPU + gpu_ipc_trace.CAPTURE +
+        (gpu_ipc_trace.ADMISSION if admission_tails else ''))
     (directory / 'gnm_trace.d').write_text(gpu_ipc_trace.payload_script())
 
 
-def compose(gnm_payload=True, snapshot=False):
+def compose(gnm_payload=True, snapshot=False, admission_tails=False):
     """Execute syscore_guest.sh's exact heredoc/append/conditional shell block.
 
     Only fragment paths and the probe-listing command are substituted. No
@@ -36,7 +37,7 @@ def compose(gnm_payload=True, snapshot=False):
     end = guest.index('# $1 in the IPC fragment', start)
     base, appends = guest[start:end].split('\nEOF\n', 1)
     with tempfile.TemporaryDirectory(prefix='s24-trace-') as tmp:
-        write_fragments(tmp, snapshot=snapshot)
+        write_fragments(tmp, snapshot=snapshot, admission_tails=admission_tails)
         appends = re.sub(r'/mnt/(\w+\.d)',
                          lambda m: shlex.quote(str(Path(tmp) / m[1])), appends)
         shell = (f'R={shlex.quote(tmp)}\nGNM_PAYLOAD={int(gnm_payload)}\nOPGPU_NO_DRAW=0\n'

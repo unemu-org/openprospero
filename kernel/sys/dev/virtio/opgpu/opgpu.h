@@ -3,6 +3,7 @@
 #define _DEV_VIRTIO_OPGPU_H_
 #ifdef _KERNEL
 #include <sys/eventhandler.h>
+#include "../../../../../graphics/protocol/errors.h"
 
 #define OPGPU_FRAME_MAX 4096
 #define OPGPU_MAP_BATCH 16

@@ -129,6 +129,9 @@ fn wave(name: &str, b: &Bindings) -> Wave {
                 ((lane / 2 % 2) as f32 / 64.0).to_bits(),
             ]);
         }
+        if r.descriptor().rsrc_type() == 8 {
+            a.pop();
+        }
         if name == "image_load_mip" {
             a.push(1);
         }
@@ -1245,5 +1248,73 @@ fn image_faults_and_inactive_memory_guards_on_gpu() {
                 if exec >> l & 1 != 0 { expected } else { 0 }
             );
         }
+    }
+}
+
+fn setup_one_dimensional_cases() -> Vec<FilterCase> {
+    OPS.iter()
+        .map(|&name| {
+            let mut raw = descriptor(8, 4, 7, 2);
+            raw[2] = 127;
+            raw[3] = (raw[3] & 0x0fff_ffff) | 8 << 28;
+            let b = Bindings {
+                resources: vec![Resource::new(&raw).unwrap()],
+                // Border Y would incorrectly darken bilinear samples if a fictitious
+                // second coordinate were admitted. Only X wrap/clamp applies to 1D.
+                samplers: vec![filtered_sampler([1, 1], 2, [2, 6], 0, 1 << 29 | 1 << 30)],
+            };
+            let p = program(name, false, false);
+            let w = wave(name, &b);
+            let mem = memory(&b);
+            FilterCase {
+                name: format!("setup_1d_{name}"),
+                p,
+                w,
+                b,
+                mem,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn setup_one_dimensional_operands_mips_and_filtering_validate() {
+    for c in setup_one_dimensional_cases() {
+        let words =
+            compile(&c.p, &mut abi(&c.w, &c.b)).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+        support::spirv_val(&c.name, &words).unwrap();
+        let (got, _, calls) = interpret(&c.p, &c.w, &c.b, &c.mem);
+        assert_eq!(calls, 64);
+        if c.name == "setup_1d_image_load_mip" || c.name == "setup_1d_image_sample_l" {
+            assert_eq!(
+                got.vgpr[32][0],
+                10001f32.to_bits(),
+                "1D LOD must immediately follow X"
+            );
+        }
+        if c.name == "setup_1d_image_sample_lz" {
+            assert_eq!(got.vgpr[32][0], 1f32.to_bits(), "no Y border taps");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan/Metal; all admitted 1D opcodes, offsets, comparison, implicit/explicit LOD and mip differential"]
+fn setup_one_dimensional_operations_match_cpu_on_gpu() {
+    let vk = support::gpu();
+    for c in setup_one_dimensional_cases() {
+        let (expected, out, _) = interpret(&c.p, &c.w, &c.b, &c.mem);
+        let mut a = abi(&c.w, &c.b);
+        let words = compile(&c.p, &mut a).unwrap();
+        let run = support::run_mem(&vk, &words, &c.w, &c.mem).unwrap();
+        assert!(!run.boundary);
+        support::compare(
+            &run.out,
+            &a.spread,
+            &expected,
+            &out,
+            opgpu_gcn_spirv::NanMode::Gcn,
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", c.name));
     }
 }

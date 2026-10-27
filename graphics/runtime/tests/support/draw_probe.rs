@@ -124,6 +124,77 @@ fn wave(shader: &opgpu_drawstate::state::Shader, launch: &Launch, exec: u64) -> 
     w.sgpr[..n].copy_from_slice(&shader.user_data[..n]);
     w
 }
+
+/// Execute every distinct indexed vertex against the captured MAPs on the CPU.
+/// Keep the shader and data external; failures report only instruction/address metadata.
+pub fn vertex_memory(maps: &Mappings, pages: &PageImages, d: &DrawState) -> usize {
+    assert_eq!(d.draw.instances, 1, "CPU probe models one instance");
+    let vs = d.shader(Stage::Vs).unwrap();
+    let program = opgpu_runtime::draw::read_program(maps, pages, 2, vs.addr).unwrap();
+    let launch = d.launch(Stage::Vs).unwrap();
+    let mut subs = BTreeMap::new();
+    for block in &program.blocks {
+        if let Terminator::Call { target, .. } = block.term {
+            let va = vs.user_pointer(target as usize).unwrap();
+            subs.insert(
+                va,
+                opgpu_runtime::draw::read_subroutine(maps, pages, 2, va).unwrap(),
+            );
+        }
+    }
+    let ids: std::collections::BTreeSet<u32> = if let Some(va) = d.draw.first_index_addr() {
+        let size = d.draw.index_bytes() as usize;
+        let mut bytes = vec![0; size * d.draw.count as usize];
+        maps.read(pages, 2, va, &mut bytes).unwrap();
+        bytes
+            .chunks_exact(size)
+            .map(|b| {
+                if size == 2 {
+                    u32::from(u16::from_le_bytes(b.try_into().unwrap()))
+                } else {
+                    u32::from_le_bytes(b.try_into().unwrap())
+                }
+            })
+            .collect()
+    } else {
+        (0..d.draw.count).collect()
+    };
+    for &id in &ids {
+        let mut w = wave(vs, &launch, 1);
+        w.sgprs = launch.rsrc1.sgprs as usize;
+        w.vgprs = launch.rsrc1.vgprs as usize;
+        for &(reg, input) in &launch.vgprs {
+            if input == VgprInput::VertexId {
+                w.vgpr[reg as usize][0] = id.wrapping_add(d.index_offset);
+            }
+        }
+        let result = interp::run(
+            &mut w,
+            &program,
+            &mut Env {
+                code_va: vs.addr,
+                subroutines: &subs,
+                memory: &mut Mem(maps, pages),
+                images: None,
+                max_instructions: 10000,
+                memtime: 0,
+            },
+        );
+        if let Err(interp::InterpError::Memory { offset, .. }) = &result {
+            let instruction = program.insts.iter().find(|(o, _)| o == offset).unwrap();
+            eprintln!("failing opcode={}", instruction.1.name());
+        }
+        assert!(
+            result.is_ok(),
+            "VS code_va={:#x} vertex={id} index_offset={} count={} result={:?}",
+            vs.addr,
+            d.index_offset,
+            d.draw.count,
+            result.err()
+        );
+    }
+    ids.len()
+}
 fn half(v: u16) -> f32 {
     let sign = if v >> 15 == 0 { 1. } else { -1. };
     let exp = (v >> 10) & 31;

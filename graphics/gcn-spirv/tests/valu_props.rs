@@ -543,3 +543,77 @@ fn mask_programs() {
         assert!(NAMED.contains(why), "unexpected refusal: {why}");
     }
 }
+
+fn setup_cndmask_fixture() -> (Program, Wave) {
+    // Authored e64 CNDMASK: abs(src0), -src1, VCC. It copies data bits;
+    // source modifiers do not flush denormals or canonicalize NaN payloads.
+    let p = Program::build(
+        &[
+            0xd2000104,
+            0x40000000 | 256 | 257 << 9 | 106 << 18,
+            0xbf810000,
+        ],
+        Kind::Shader,
+    )
+    .unwrap();
+    let mut w = Wave {
+        exec: u64::MAX,
+        vcc: 0xaaaa_aaaa_aaaa_aaaa,
+        ..Default::default()
+    };
+    for lane in 0..64 {
+        w.vgpr[0][lane] = [0xffc12345, 0x80000001, 0x80000000, 0xbf800000][lane % 4];
+        w.vgpr[1][lane] = [0x7fcabcde, 0x00000001, 0x00000000, 0x3f800000][lane % 4];
+    }
+    (p, w)
+}
+
+#[test]
+fn setup_cndmask_modifiers_preserve_payload_bits() {
+    for mode in [0, 0xc0, 0x100, 0x200, 0x301] {
+        let (p, mut w) = setup_cndmask_fixture();
+        w.mode = mode;
+        let (expected, outcome) =
+            support::run_interp_subs(w.clone(), Regions::default(), &p, &BTreeMap::new());
+        outcome.unwrap();
+        for lane in 0..64 {
+            assert_eq!(
+                expected.vgpr[4][lane],
+                if lane % 2 == 0 {
+                    w.vgpr[0][lane] & 0x7fff_ffff
+                } else {
+                    w.vgpr[1][lane] ^ 0x8000_0000
+                }
+            );
+        }
+        let mut a = StateAbi::for_wave(&w);
+        let words = compile_with(&p, &mut a, &support::options()).unwrap();
+        support::spirv_val("setup_cndmask_modifiers", &words).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan/Metal; CNDMASK sign modifiers preserve payloads independently of floating MODE"]
+fn setup_cndmask_modifiers_match_interpreter_on_gpu() {
+    let vk = support::gpu();
+    for mode in [0, 0xc0, 0x100, 0x200, 0x301] {
+        let (p, mut w) = setup_cndmask_fixture();
+        w.mode = mode;
+        let (expected, out) =
+            support::run_interp_subs(w.clone(), Regions::default(), &p, &BTreeMap::new());
+        let mut a = StateAbi::for_wave(&w);
+        let words = compile_with(&p, &mut a, &support::options()).unwrap();
+        let (inp, lds) = support::inputs(&w);
+        let got = vk
+            .run(&words, &[&inp, &lds], OUT_REC as usize * 64)
+            .unwrap();
+        support::compare(
+            &got,
+            &a.spread,
+            &expected,
+            &out.unwrap(),
+            opgpu_gcn_spirv::NanMode::Gcn,
+        )
+        .unwrap();
+    }
+}

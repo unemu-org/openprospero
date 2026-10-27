@@ -105,6 +105,19 @@ pub trait Sink {
         false
     }
     fn ib_fault(&mut self, _fault: IbFault) {}
+    fn label_write(&mut self, _write: LabelWrite) {}
+}
+
+/// Opt-in write provenance, including physical aliases. Never used for execution.
+#[derive(Debug)]
+pub struct LabelWrite {
+    pub ctx: u32,
+    pub submit_id: u64,
+    pub packet_va: u64,
+    pub va: u64,
+    pub value: u64,
+    pub width: u32,
+    pub segments: Vec<(u32, u64, usize)>,
 }
 
 /// Exact bytes the walker consumed, and a second read at the fault boundary.
@@ -326,18 +339,9 @@ impl<'a, B: Backing> CommandBacking<'a, B> {
         Self { inner, roots }
     }
 }
-impl<B: Backing> Backing for CommandBacking<'_, B> {
-    fn check(&self, id: u32, offset: u64, len: usize, write: bool) -> Result<(), String> {
-        self.inner.check(id, offset, len, write)
-    }
-    fn read(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), String> {
-        self.inner.read(id, offset, out)
-    }
-    fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), String> {
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or("backing write overflow")?;
-        self.inner.write(id, offset, data)?;
+impl<B> CommandBacking<'_, B> {
+    fn patch_roots(&mut self, id: u32, offset: u64, data: &[u8]) {
+        let end = offset + data.len() as u64;
         for root in &mut self.roots {
             let Some(Ok(bytes)) = root.bytes.as_mut() else {
                 continue;
@@ -356,6 +360,29 @@ impl<B: Backing> Backing for CommandBacking<'_, B> {
                 }
                 at += n;
             }
+        }
+    }
+}
+impl<B: Backing> Backing for CommandBacking<'_, B> {
+    fn check(&self, id: u32, offset: u64, len: usize, write: bool) -> Result<(), String> {
+        self.inner.check(id, offset, len, write)
+    }
+    fn read(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        self.inner.read(id, offset, out)
+    }
+    fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), String> {
+        self.inner.write(id, offset, data)?;
+        self.patch_roots(id, offset, data);
+        Ok(())
+    }
+    fn write_release(&mut self, spans: &[(u32, u64, usize)], data: &[u8]) -> Result<(), String> {
+        // No guest store may follow publication. Updating our owned command
+        // snapshots is private bookkeeping, never a second write to guest RAM.
+        self.inner.write_release(spans, data)?;
+        let mut at = 0;
+        for &(id, off, n) in spans {
+            self.patch_roots(id, off, &data[at..at + n]);
+            at += n;
         }
         Ok(())
     }
@@ -522,17 +549,28 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             return Err(Fault::packet(at, "unaligned label"));
         }
         self.flush_draws()?;
-        self.maps.write(
+        self.maps.write_release(
             self.backing,
             self.submit.ctx,
             va,
             &value.to_le_bytes()[..width as usize],
         )?;
-        self.backing
-            .publish()
-            .map_err(|s| Fault::address(va, width as u64, s))?;
-        fence(Ordering::Release);
         self.sum.labels += 1;
+        if self.sink.observe_ib_faults() {
+            // The write already succeeded; diagnostic lookup cannot alter it.
+            self.sink.label_write(LabelWrite {
+                ctx: self.submit.ctx,
+                submit_id: self.submit.submit_id,
+                packet_va: at,
+                va,
+                value,
+                width,
+                segments: self
+                    .maps
+                    .write_segments(self.submit.ctx, va, width as usize)
+                    .unwrap_or_default(),
+            });
+        }
         self.sink.event(Event::Label {
             ctx: self.submit.ctx,
             va,
@@ -680,6 +718,9 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     self.barrier()?;
                     return Ok(());
                 }
+                // Timestamp the completed prefix, after Vulkan completion and
+                // guest render-target writeback, before publishing the scalar.
+                self.flush_draws()?;
                 let (value, width) = match e.data_sel() {
                     1 => (e.data as u32 as u64, 4),
                     2 => (e.data, 8),

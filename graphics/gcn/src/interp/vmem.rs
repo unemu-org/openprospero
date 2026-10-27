@@ -30,7 +30,10 @@ pub(crate) struct VSharp {
 impl VSharp {
     pub fn of(w: [u32; 4]) -> VSharp {
         VSharp {
-            base: u64::from(w[0]) | u64::from(w[1] & 0xffff) << 32,
+            // Liverpool V# has a 40-bit byte base; bits 47:40 are not VA.
+            // Decode before adding offsets: a real sum past 2^40 must still fault.
+            // See docs/research/t5-setup-page.md, round 4 descriptor evidence.
+            base: u64::from(w[0]) | u64::from(w[1] & 0xff) << 32,
             stride: w[1] >> 16 & 0x3fff,
             swizzle: w[1] >> 31 == 1,
             num_records: w[2],
@@ -974,7 +977,11 @@ impl Exec<'_, '_, '_> {
         if sampling {
             self.sgpr_ok(o, i, ssamp as usize + 3)?;
         }
-        let naddr_ok = usize::from(mimg_addr_dwords(name, da));
+        res[..n].copy_from_slice(&self.w.sgpr[r..r + n]);
+        // The disassembler prints the conventional 2D span. Execution knows
+        // the T# and must not consume an extra coordinate for a 1D view.
+        let naddr_ok = usize::from(mimg_addr_dwords(name, da))
+            - usize::from(res[3] >> 28 == 8 && name != "image_get_resinfo");
         self.vgpr_ok(o, i, usize::from(vaddr) + naddr_ok - 1)?;
         let ndata = if name.starts_with("image_gather") {
             4
@@ -992,7 +999,7 @@ impl Exec<'_, '_, '_> {
                 self.w.sgpr[s + 3],
             ]
         });
-        let naddr = usize::from(mimg_addr_dwords(name, da));
+        let naddr = naddr_ok;
         let gather = name.starts_with("image_gather");
         let comps: Vec<usize> = if gather {
             (0..4).collect()

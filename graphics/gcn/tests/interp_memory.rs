@@ -67,6 +67,91 @@ fn swizzled_index_wraps() {
     assert_eq!(w.vgpr[1][0], 0x1234_5678);
 }
 
+/// Authored V# with every combination of the eight non-address bits, a real
+/// high VA byte, and a nonzero stride. Both scalar and vector buffer paths
+/// must load the mapped word rather than treating those bits as address.
+#[test]
+fn liverpool_buffer_base_ignores_padding_before_address_arithmetic() {
+    const BASE: u64 = 0x2a_0001_0000;
+    let mut m = Regions::default();
+    m.map(BASE, 0x4000);
+    m.write(BASE + 12, &0x1234_5678u32.to_le_bytes()).unwrap();
+    for padding in 0..=255 {
+        // LLVM gfx701: buffer_load_dword v1,v0,s[4:7],0 idxen;
+        // tbuffer_load_format_x v1,v0,s[4:7],0 format:[32,uint] idxen;
+        // s_buffer_load_dword s8,s[4:7],3.
+        for (code, scalar) in [
+            (&[0xe030_2000, 0x8001_0100][..], false),
+            (&[0xea20_2000, 0x8001_0100][..], false),
+            (&[0xc204_0503][..], true),
+        ] {
+            let mut w = wave();
+            w.sgpr[4] = BASE as u32;
+            w.sgpr[5] = (BASE >> 32) as u32 | padding << 8 | 4 << 16;
+            w.sgpr[6] = 4;
+            w.sgpr[7] = 4 << 15 | 4 << 12;
+            w.vgpr[0].fill(3);
+            run(code, &mut w, &mut m).unwrap();
+            assert_eq!(
+                if scalar { w.sgpr[8] } else { w.vgpr[1][0] },
+                0x1234_5678,
+                "padding={padding:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn liverpool_buffer_range_and_unmapped_addresses_remain_errors() {
+    let mut m = Regions::default();
+    // A final address past 2^40 must not wrap into this mapped low page.
+    m.map(0, 0x4000);
+    m.write(0, &0x1234_5678u32.to_le_bytes()).unwrap();
+    let mut w = wave();
+    w.sgpr[4] = 0xffff_fffc;
+    w.sgpr[5] = 0xff | 0xa5 << 8 | 4 << 16;
+    w.sgpr[6] = 2;
+    w.sgpr[7] = 4 << 15 | 4 << 12;
+    w.vgpr[0].fill(1);
+    assert_eq!(
+        run(&[0xe030_2000, 0x8001_0100], &mut w, &mut m),
+        Err(InterpError::Memory {
+            offset: 0,
+            va: 1 << 40,
+            len: 4
+        })
+    );
+    // Genuine descriptor OOB returns zero without attempting the unmapped read.
+    w.sgpr[6] = 1;
+    run(&[0xe030_2000, 0x8001_0100], &mut w, &mut m).unwrap();
+    assert_eq!(w.vgpr[1][0], 0);
+    // In-range descriptor but unmapped VA remains a Memory fault.
+    w.sgpr[4] = 0x1_0000;
+    w.sgpr[5] = 0xa5 << 8 | 4 << 16;
+    w.sgpr[6] = 2;
+    assert_eq!(
+        run(&[0xe030_2000, 0x8001_0100], &mut w, &mut m),
+        Err(InterpError::Memory {
+            offset: 0,
+            va: 0x1_0004,
+            len: 4
+        })
+    );
+    // Plain s_load pointers have no V# padding: do not mask them as a side
+    // effect of fixing descriptor decode or the translation layer.
+    m.map(0x2a_0001_0000, 0x4000);
+    w.sgpr[0] = 0x1_0000;
+    w.sgpr[1] = 0xa52a;
+    assert_eq!(
+        run(&[0xc001_0100], &mut w, &mut m),
+        Err(InterpError::Memory {
+            offset: 0,
+            va: 0xa52a_0001_0000,
+            len: 4
+        })
+    );
+}
+
 /// `s_load_dword s2, s[0:1], 0x3` from base 0x2000 loads the word at 0x200c (review I5);
 /// from base `u64::MAX` the sum overflows 64 bits: a memory error (review A6, ASSUMED: the
 /// guide gives no wrap), not a read of the wrapped address.

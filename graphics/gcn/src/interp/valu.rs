@@ -173,6 +173,10 @@ pub fn types(name: &str) -> Option<Types> {
         | "v_rsq_legacy_f32" | "v_sqrt_f32" | "v_sin_f32" | "v_cos_f32" | "v_mullit_f32" => F,
         "v_ldexp_f32" | "v_frexp_mant_f32" => ty(0b001, 0, true, false),
         "v_frexp_exp_i32_f32" => ty(0b001, 0, false, false),
+        // CNDMASK copies bits, but its e64 encoding admits ABS/NEG on
+        // the two data sources. The predicate remains a mask, and there is
+        // no floating result conversion (NaNs/denormals retain their bits).
+        "v_cndmask_b32" => ty(0b011, 0, false, false),
         // conversions (12-77 to 12-87)
         "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_off_f32_i4" | "v_cvt_f32_ubyte0"
         | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => ty(0, 0, true, false),
@@ -245,7 +249,6 @@ pub fn types(name: &str) -> Option<Types> {
         | "v_bfi_b32"
         | "v_bfm_b32"
         | "v_bfrev_b32"
-        | "v_cndmask_b32"
         | "v_ffbh_i32"
         | "v_ffbh_u32"
         | "v_ffbl_b32"

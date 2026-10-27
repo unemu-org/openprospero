@@ -114,6 +114,7 @@ sysctl() {
             for enabled in (False,True):
                 args=Namespace(out=tmp,label=str(enabled),firmware=tmp,module=None,wait=0,
                     workaround=[],launch='direct',prog=None,pre=[],opgpu_no_draw=enabled,
+                    opgpu_capture_admission_tails=enabled,
                     opgpu_module=module if enabled else None,opgpu_backend=executable if enabled else None)
                 c=Mock();c.expect.side_effect=[None,None,Mock(group=lambda _: b'0'),None]
                 ch=Mock();ch.buf=b'=== teardown ===\nteardown-left=0\nteardown-status=0\n=== end ===\n'
@@ -127,6 +128,8 @@ sysctl() {
                 self.assertEqual(any('vhost-user-test-device' in a for a in argv),enabled)
                 config=(d/'runs'/str(enabled)/'iso/s24.conf').read_text()
                 self.assertEqual('OPGPU_NO_DRAW=1' in config,enabled)
+                fragment=(d/'runs'/str(enabled)/'iso/gpu_trace.d').read_text()
+                self.assertEqual('gc-ib-tail' in fragment, enabled)
                 if enabled:
                     self.assertEqual(kw['env']['QEMU_VHOST'],'1')
                     self.assertTrue((d/'runs/True/iso/opgpu.ko').exists())
