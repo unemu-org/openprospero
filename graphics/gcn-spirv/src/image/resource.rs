@@ -46,9 +46,15 @@ pub struct Resource {
     pub(super) surface: Resolved,
     pub(super) bits: u32,
     pub(super) components: u32,
+    pub(super) parameters: Vec<u32>,
+    pub(super) parameter_base: usize,
 }
 
 impl Resource {
+    /// Admitted unpacked component width and count, for native uploads.
+    pub fn component_layout(&self) -> (u32, u32) {
+        (self.bits, self.components)
+    }
     /// Decode four (R128) or eight words. R128 contains no PITCH; this port admits
     /// it only when WIDTH itself is the AddrLib-aligned pitch, avoiding an assumed
     /// allocation pitch. 2D, one slice, unpacked formats only; errors are explicit.
@@ -133,13 +139,79 @@ impl Resource {
         if surface.range().end > 1 << 40 {
             return Err(U("image range exceeds the 40-bit guest VA space"));
         }
-        Ok(Self {
+        let mut resource = Self {
             raw: words.to_vec(),
             desc: t,
             surface,
             bits,
             components,
-        })
+            parameters: Vec::new(),
+            parameter_base: 0,
+        };
+        let mut parameters = words.to_vec();
+        parameters.extend([
+            t.width(),
+            t.height(),
+            (t.min_lod() as f32 / 256.0).to_bits(),
+        ]);
+        for (level, l) in resource.surface.levels.iter().enumerate() {
+            let base = resource.surface.base + l.offset;
+            parameters.extend([
+                (t.width() >> level).max(1),
+                (t.height() >> level).max(1),
+                base as u32,
+                (base >> 32) as u32,
+            ]);
+            parameters.extend(super::address::Plan::new(l.layout).parameters());
+        }
+        resource.parameters = parameters;
+        Ok(resource)
+    }
+
+    /// Only fields that change emitted control flow, register spans or format
+    /// conversion. Addresses, dimensions, pitch and complete XOR plans are data.
+    pub fn structural_key(&self) -> Vec<u32> {
+        let mut v = vec![
+            self.raw.len() as u32,
+            self.desc.rsrc_type(),
+            self.bits,
+            self.components,
+            self.desc.num_format(),
+            self.desc.last_level(),
+        ];
+        v.extend(self.desc.dst_sel());
+        for l in &self.surface.levels {
+            v.extend(super::address::Plan::new(l.layout).structural_key());
+        }
+        v
+    }
+    pub(super) fn level_parameter(&self, level: u32) -> usize {
+        self.raw.len() + 3 + level as usize * 65
+    }
+    pub(super) fn parameter(
+        &self,
+        c: &mut crate::regs::Ctx,
+        o: usize,
+        word: usize,
+    ) -> crate::regs::CResult<rspirv::spirv::Word> {
+        c.abi
+            .image_parameter(
+                &mut c.s,
+                o,
+                self.parameter_base + word,
+                self.parameters[word],
+            )
+            .map_err(crate::regs::abi(Some(o)))
+    }
+    pub(super) fn parameter64(
+        &self,
+        c: &mut crate::regs::Ctx,
+        o: usize,
+        word: usize,
+    ) -> crate::regs::CResult<rspirv::spirv::Word> {
+        let lo = self.parameter(c, o, word)?;
+        let hi = self.parameter(c, o, word + 1)?;
+        Ok(c.s.pack(lo, hi)?)
     }
 
     /// The exact words compared against the shader's SGPRs (no host binding identity).
@@ -159,7 +231,7 @@ impl Resource {
 /// An admitted S#: point/linear spatial and mip filtering; anisotropy remains
 /// a named error. Precision assumptions are documented in port-8e-images.md.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Sampler(pub(super) SSharp);
+pub struct Sampler(pub(super) SSharp, pub(super) usize);
 
 impl Sampler {
     /// Decode S# with named errors for unsupported semantic modes, including
@@ -169,8 +241,43 @@ impl Sampler {
         use AdmissionError::Unsupported as U;
         let s = SSharp(raw);
         opgpu_gcn::interp::texture::Sampler::decode(raw).map_err(U)?;
-        Ok(Self(s))
+        Ok(Self(s, 0))
     }
+    /// Sampling modes that change emitted control flow; numeric LOD values are data.
+    pub fn structural_key(&self) -> Vec<u32> {
+        let s =
+            opgpu_gcn::interp::texture::Sampler::decode(self.words()).expect("admitted sampler");
+        vec![
+            s.clamp[0],
+            s.clamp[1],
+            s.xy[0],
+            s.xy[1],
+            s.mip,
+            u32::from(s.unnormalized),
+            s.compare,
+            s.border,
+            u32::from(s.preclamp),
+            u32::from(s.disable_lsb_ceil),
+        ]
+    }
+    fn parameters(&self) -> Vec<u32> {
+        let s =
+            opgpu_gcn::interp::texture::Sampler::decode(self.words()).expect("admitted sampler");
+        let mut words = self.words().to_vec();
+        words.extend([s.lod[0].to_bits(), s.lod[1].to_bits(), s.bias.to_bits()]);
+        words
+    }
+    pub(super) fn parameter(
+        &self,
+        c: &mut crate::regs::Ctx,
+        o: usize,
+        word: usize,
+    ) -> crate::regs::CResult<rspirv::spirv::Word> {
+        c.abi
+            .image_parameter(&mut c.s, o, self.1 + word, self.parameters()[word])
+            .map_err(crate::regs::abi(Some(o)))
+    }
+
     /// The raw S# compared against the shader's four SGPRs.
     pub fn words(&self) -> [u32; 4] {
         self.0 .0
@@ -181,12 +288,44 @@ impl Sampler {
     }
 }
 
-/// Runtime hook: finite draw-time catalogue, included in the shader compilation key.
-/// Empty catalogues refuse compilation; a value outside them faults the draw.
+/// Finite admitted draw-time catalogue. Graphics keys structural classes and
+/// uploads exact values separately; static ABIs may embed them. Empty catalogues
+/// refuse compilation, and a value outside the current catalogue faults the draw.
 #[derive(Clone, Debug, Default)]
 pub struct Bindings {
     /// T# candidates, independently selected by SGPR contents.
     pub resources: Vec<Resource>,
     /// S# candidates, independently selected by SGPR contents.
     pub samplers: Vec<Sampler>,
+}
+
+impl Bindings {
+    /// Exact admitted descriptor values and derived numeric layout facts. The
+    /// graphics ABI uploads this privately at the draw's ordered use point.
+    pub fn parameters(&self) -> Vec<u32> {
+        self.resources
+            .iter()
+            .flat_map(|r| r.parameters.iter().copied())
+            .chain(self.samplers.iter().flat_map(Sampler::parameters))
+            .collect()
+    }
+    /// Number of words in the private runtime parameter record.
+    pub fn parameter_len(&self) -> usize {
+        self.resources
+            .iter()
+            .map(|r| r.parameters.len())
+            .sum::<usize>()
+            + self.samplers.len() * 7
+    }
+    pub(super) fn assign_parameters(&mut self) {
+        let mut at = 0;
+        for r in &mut self.resources {
+            r.parameter_base = at;
+            at += r.parameters.len();
+        }
+        for s in &mut self.samplers {
+            s.1 = at;
+            at += 7;
+        }
+    }
 }

@@ -940,6 +940,145 @@ fn every_admitted_component_format_validates() {
 }
 
 #[test]
+fn point_sampling_emits_only_the_admitted_conversion_and_no_lerp() {
+    use rspirv::dr::Operand;
+    let b = Bindings {
+        resources: vec![Resource::new(&descriptor(13, 10, 0, 2)).unwrap()],
+        samplers: vec![sampler(0, 0, false)],
+    };
+    let words = compile(
+        &program("image_sample_lz", false, false),
+        &mut abi(&wave("image_sample_lz", &b), &b),
+    )
+    .unwrap();
+    support::spirv_val("point_structural_pruning", &words).unwrap();
+    let module = rspirv::dr::load_words(&words).unwrap();
+    let names: Vec<_> = module
+        .debug_names
+        .iter()
+        .filter_map(|i| match i.operands.last() {
+            Some(Operand::LiteralString(name)) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names.iter().filter(|&&n| n == "image_to_reg_8_0").count(),
+        1
+    );
+    assert_eq!(names.iter().filter(|&&n| n == "exact_quotient").count(), 1);
+    assert!(!names
+        .iter()
+        .any(|n| n.contains("lerp") || n.contains("buffer_to_reg")));
+}
+
+fn component_format_cases() -> Vec<FilterCase> {
+    let mut cases = Vec::new();
+    for df in [1, 2, 3, 4, 5, 10, 11, 12, 14] {
+        let (bits, components): (u32, u32) = match df {
+            1 => (8, 1),
+            2 => (16, 1),
+            3 => (8, 2),
+            4 => (32, 1),
+            5 => (16, 2),
+            10 => (8, 4),
+            11 => (32, 2),
+            12 => (16, 4),
+            14 => (32, 4),
+            _ => unreachable!(),
+        };
+        for nf in 0..8 {
+            let Ok(resource) = Resource::new(&descriptor(13, df, nf, 0)) else {
+                continue;
+            };
+            let b = Bindings {
+                resources: vec![resource],
+                samplers: vec![sampler(0, 0, false)],
+            };
+            let mut w = wave("image_load", &b);
+            let mut mem = Regions::default();
+            let r = &b.resources[0];
+            mem.map(r.surface().base, r.surface().bytes);
+            let layout = r.surface().levels[0].layout;
+            let max = if bits == 32 {
+                u32::MAX
+            } else {
+                (1 << bits) - 1
+            };
+            let sign = 1u32 << (bits - 1);
+            let values = [
+                0,
+                1,
+                max,
+                sign,
+                sign - 1,
+                sign + 1,
+                0x3c00,
+                0x7c00,
+                0x80000001,
+                0x7f800000,
+                0x7fc00001,
+                0x3f800000,
+            ];
+            for lane in 0..LANES {
+                let (x, y) = (lane as u32 % 16, lane as u32 / 16);
+                w.vgpr[0][lane] = x;
+                w.vgpr[1][lane] = y;
+                for k in 0..components {
+                    let raw = values[(lane + k as usize) % values.len()] & max;
+                    let va = r.surface().base + layout.offset(x, y, 0) + u64::from(k * bits / 8);
+                    mem.write(va, &raw.to_le_bytes()[..bits as usize / 8])
+                        .unwrap();
+                }
+            }
+            let mut code = mimg("image_load", 15, false, false).to_vec();
+            code.push(END);
+            cases.push(FilterCase {
+                name: format!("component_df{df}_nf{nf}"),
+                p: Program::build(&code, Kind::Shader).unwrap(),
+                w,
+                b,
+                mem,
+            });
+        }
+    }
+    cases
+}
+
+#[test]
+fn component_format_boundary_cases_validate_and_run_in_the_interpreter() {
+    let cases = component_format_cases();
+    assert_eq!(cases.len(), 54);
+    for c in cases {
+        let words = compile(&c.p, &mut abi(&c.w, &c.b)).unwrap();
+        support::spirv_val(&c.name, &words).unwrap();
+        let (_, out, calls) = interpret(&c.p, &c.w, &c.b, &c.mem);
+        assert_eq!(out.instructions, 2);
+        assert_eq!(calls, LANES);
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan/Metal; all 54 admitted image formats at signed, normalized, half/float, zero and NaN boundaries"]
+fn component_format_boundary_cases_match_cpu_on_gpu() {
+    let vk = support::gpu();
+    for c in component_format_cases() {
+        let (expected, out, _) = interpret(&c.p, &c.w, &c.b, &c.mem);
+        let mut a = abi(&c.w, &c.b);
+        let words = compile(&c.p, &mut a).unwrap();
+        let run = support::run_mem(&vk, &words, &c.w, &c.mem).unwrap();
+        assert!(!run.boundary);
+        support::compare(
+            &run.out,
+            &a.spread,
+            &expected,
+            &out,
+            opgpu_gcn_spirv::NanMode::Gcn,
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", c.name));
+    }
+}
+
+#[test]
 fn missing_abi_modes_and_register_spans_are_named() {
     let b = bindings(8, false, false, 0, 0);
     let w = wave("image_sample", &b);

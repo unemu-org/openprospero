@@ -45,6 +45,10 @@ use crate::regs::{abi, unsupported, CResult, Ctx};
 use crate::spv::{glsl, Spv};
 use crate::valu::fp::{f16_to_f32, f32_to_f16};
 
+#[cfg(test)]
+#[path = "mem_tests.rs"]
+mod tests;
+
 type R<T> = Result<T, rspirv::dr::Error>;
 
 /// Page size of the page table (16 KiB, the Orbis page; S07).
@@ -156,7 +160,10 @@ impl VSharp {
         for (k, w) in words.iter_mut().enumerate() {
             *w = c.get(StateReg::Sgpr(first + k as u8))?;
         }
-        let s = &mut c.s;
+        Ok(Self::from_words(&mut c.s, words)?)
+    }
+
+    fn from_words(s: &mut Spv, words: [Word; 4]) -> R<VSharp> {
         let u32 = s.t.u32;
         let u64 = s.u64();
         // Liverpool V# byte base is 40 bits (not the generic SI 48-bit field).
@@ -249,6 +256,16 @@ pub(crate) fn no_load_after_store(c: &Ctx, o: usize, i: &Instruction) -> CResult
 /// The device address of the word at guest VA `va` (u64, 4-byte aligned) when `guard`
 /// holds, else 0 (the ABI is asked only when the access happens).
 fn translate(c: &mut Ctx, o: usize, va: Word, write: bool, guard: Word) -> CResult<Word> {
+    translate_buffer(c, o, va, write, guard, None)
+}
+fn translate_buffer(
+    c: &mut Ctx,
+    o: usize,
+    va: Word,
+    write: bool,
+    guard: Word,
+    slot: Option<u8>,
+) -> CResult<Word> {
     let head = c.s.label();
     let (then, merge) = (c.s.b.id(), c.s.b.id());
     c.s.b
@@ -256,7 +273,12 @@ fn translate(c: &mut Ctx, o: usize, va: Word, write: bool, guard: Word) -> CResu
     c.s.b.branch_conditional(guard, then, merge, [])?;
     c.s.b.begin_block(Some(then))?;
     let access = if write { Access::Write } else { Access::Read };
-    let addr = c.abi.mem_word(&mut c.s, va, access).map_err(abi(Some(o)))?;
+    let addr = if let Some(slot) = slot {
+        c.abi.buffer_word(&mut c.s, va, access, slot)
+    } else {
+        c.abi.mem_word(&mut c.s, va, access)
+    }
+    .map_err(abi(Some(o)))?;
     let tail = c.s.label();
     c.s.b.branch(merge)?;
     c.s.b.begin_block(Some(merge))?;
@@ -349,8 +371,8 @@ fn store_at(c: &mut Ctx, addr: Word, v: Word, mask: Word, guard: Word) -> CResul
 /// The `u32` at guest VA `va` (u64, 4-byte aligned) when `guard` holds, else 0, for a
 /// scalar load: an unmapped word under `guard` reports [`Fault::Memory`] and stops the
 /// invocation.
-fn load_word(c: &mut Ctx, o: usize, va: Word, guard: Word) -> CResult<Word> {
-    let addr = translate(c, o, va, false, guard)?;
+fn load_word(c: &mut Ctx, o: usize, va: Word, guard: Word, slot: u8) -> CResult<Word> {
+    let addr = translate_buffer(c, o, va, false, guard, Some(slot))?;
     let bad = missing(&mut c.s, addr, guard)?;
     c.fault_stop(Fault::Memory, o, bad)?;
     load_at(c, addr, guard)
@@ -402,13 +424,23 @@ fn span(s: &mut Spv, va: Word, bits: Word) -> R<Span> {
 /// translated and checked before either is read (review A4: all or nothing, as the
 /// interpreter).
 pub(crate) fn read_bits(c: &mut Ctx, o: usize, va: Word, bits: Word, guard: Word) -> CResult<Word> {
+    read_buffer_bits(c, o, va, bits, guard, None)
+}
+fn read_buffer_bits(
+    c: &mut Ctx,
+    o: usize,
+    va: Word,
+    bits: Word,
+    guard: Word,
+    slot: Option<u8>,
+) -> CResult<Word> {
     let sp = span(&mut c.s, va, bits)?;
     let s = &mut c.s;
     let z = s.u32c(0);
     let any_hi = s.cmp(Op::INotEqual, sp.m_hi, z)?;
     let g1 = and(s, guard, any_hi)?;
-    let a0 = translate(c, o, sp.w0, false, guard)?;
-    let a1 = translate(c, o, sp.w1, false, g1)?;
+    let a0 = translate_buffer(c, o, sp.w0, false, guard, slot)?;
+    let a1 = translate_buffer(c, o, sp.w1, false, g1, slot)?;
     let b0 = missing(&mut c.s, a0, guard)?;
     let b1 = missing(&mut c.s, a1, g1)?;
     let bad = or(&mut c.s, b0, b1)?;
@@ -514,6 +546,12 @@ fn dfmt_runtime(s: &mut Spv, dfmt: Word) -> R<(Word, Word, Word)> {
 /// integers so the host's division and denormal handling play no part. The quotient is
 /// never denormal (|num| >= 1, den < 2^20).
 fn exact_quotient(s: &mut Spv, num: Word, den: Word) -> R<Word> {
+    s.u32_helper("exact_quotient", &[num, den], |s, p| {
+        exact_quotient_body(s, p[0], p[1])
+    })
+}
+
+fn exact_quotient_body(s: &mut Spv, num: Word, den: Word) -> R<Word> {
     let (u32, u64, i32) = (s.t.u32, s.u64(), s.t.i32);
     let n_i = s.as_i32(num)?;
     let z_i = s.i32c(0);
@@ -591,9 +629,82 @@ fn exact_quotient(s: &mut Spv, num: Word, den: Word) -> R<Word> {
     s.select(u32, n_zero, z, v)
 }
 
+/// Statically admitted image/typed-buffer conversion: format is a class, not a runtime
+/// branch over every supported buffer format. Use the same exact primitives as
+/// to_reg, shared once per actual format in this module.
+pub(crate) fn image_to_reg(s: &mut Spv, raw: Word, bits: u32, nfmt: u32) -> R<Word> {
+    if bits == 32 || nfmt == 4 {
+        return Ok(raw);
+    }
+    s.u32_helper(&format!("image_to_reg_{bits}_{nfmt}"), &[raw], |s, p| {
+        let raw = p[0];
+        let u32 = s.t.u32;
+        let signed = |s: &mut Spv| -> R<Word> {
+            let shift = s.u32c(32 - bits);
+            let v = s.shl(s.t.u32, raw, shift)?;
+            let v = s.as_i32(v)?;
+            s.sar(s.t.i32, v, shift)
+        };
+        Ok(match nfmt {
+            0 => {
+                let max = s.u32c((1 << bits) - 1);
+                exact_quotient(s, raw, max)?
+            }
+            1 => {
+                let v = signed(s)?;
+                let max = s.u32c((1 << (bits - 1)) - 1);
+                let num = s.as_u32(v)?;
+                let q = exact_quotient(s, num, max)?;
+                let neg = s.op1(Op::SNegate, s.t.i32, v)?;
+                let max = s.as_i32(max)?;
+                let below = s.cmp(Op::SGreaterThan, neg, max)?;
+                let minus_one = s.u32c(0xbf80_0000);
+                s.select(u32, below, minus_one, q)?
+            }
+            2 => {
+                let v = s.op1(Op::ConvertUToF, s.t.f32, raw)?;
+                s.op1(Op::Bitcast, u32, v)?
+            }
+            3 => {
+                let v = signed(s)?;
+                let v = s.op1(Op::ConvertSToF, s.t.f32, v)?;
+                s.op1(Op::Bitcast, u32, v)?
+            }
+            5 => {
+                let v = signed(s)?;
+                s.as_u32(v)?
+            }
+            6 => {
+                let v = signed(s)?;
+                let v = s.as_u32(v)?;
+                let two = s.u32c(2);
+                let v = s.op2(Op::IMul, u32, v, two)?;
+                let one = s.u32c(1);
+                let v = s.add(u32, v, one)?;
+                let max = s.u32c((1 << bits) - 1);
+                exact_quotient(s, v, max)?
+            }
+            7 => f16_to_f32(s, raw)?,
+            _ => unreachable!("CPU-admitted image format"),
+        })
+    })
+}
+
 /// A raw component (zero-extended, `bits` 8, 16 or 32) to its register value, and
 /// whether `nfmt` can be read at that width (`to_reg` of `interp/vmem.rs`).
 pub(crate) fn to_reg(s: &mut Spv, raw: Word, bits: Word, nfmt: Word) -> R<(Word, Word)> {
+    let value = s.u32_helper("buffer_to_reg", &[raw, bits, nfmt], |s, p| {
+        to_reg_body(s, p[0], p[1], p[2]).map(|v| v.0)
+    })?;
+    let float = eq(s, nfmt, 7)?;
+    let is16 = eq(s, bits, 16)?;
+    let is32 = eq(s, bits, 32)?;
+    let not_float = not(s, float)?;
+    let ok = or(s, not_float, is16)?;
+    Ok((value, or(s, ok, is32)?))
+}
+
+fn to_reg_body(s: &mut Spv, raw: Word, bits: Word, nfmt: Word) -> R<(Word, Word)> {
     let (u32, i32, f32) = (s.t.u32, s.t.i32, s.t.f32);
     let is32 = eq(s, bits, 32)?;
     let k32 = s.u32c(32);
@@ -733,22 +844,51 @@ fn from_reg(s: &mut Spv, v: Word, bits: Word, nfmt: Word) -> R<(Word, Word)> {
 
 /// `buffer_offset` of the interpreter (8.1.5.1/8.1.5.2), modulo 2^32.
 fn buffer_offset(s: &mut Spv, v: &VSharp, index: Word, off: Word) -> R<Word> {
+    s.u32_helper(
+        "buffer_offset",
+        &[
+            v.index_stride,
+            v.element_size,
+            v.stride,
+            v.swizzle,
+            index,
+            off,
+        ],
+        |s, p| buffer_offset_body(s, p[0], p[1], p[2], p[3], p[4], p[5]),
+    )
+}
+fn buffer_offset_body(
+    s: &mut Spv,
+    is: Word,
+    es: Word,
+    stride: Word,
+    swizzle: Word,
+    index: Word,
+    off: Word,
+) -> R<Word> {
     let u32 = s.t.u32;
-    let (is, es) = (v.index_stride, v.element_size);
+    // These divisors are INDEX_STRIDE (8/16/32/64) and ELEMENT_SIZE
+    // (2/4/8/16), not the record STRIDE, which may legitimately be zero.
+    // The shared helper receives opaque parameters: re-establish positivity
+    // here before *any* division, even when the swizzled result is discarded.
+    // This is an identity for every decoded V# (AMD CI ISA 8.1.5.2, table 8.5).
+    let one = s.u32c(1);
+    let is = s.ext(u32, glsl::U_MAX, &[is, one])?;
+    let es = s.ext(u32, glsl::U_MAX, &[es, one])?;
     let imsb = s.op2(Op::UDiv, u32, index, is)?;
     let ilsb = s.op2(Op::UMod, u32, index, is)?;
     let omsb = s.op2(Op::UDiv, u32, off, es)?;
     let olsb = s.op2(Op::UMod, u32, off, es)?;
-    let a = s.op2(Op::IMul, u32, imsb, v.stride)?;
+    let a = s.op2(Op::IMul, u32, imsb, stride)?;
     let b = s.op2(Op::IMul, u32, omsb, es)?;
     let ab = s.add(u32, a, b)?;
     let ab = s.op2(Op::IMul, u32, ab, is)?;
     let c = s.op2(Op::IMul, u32, ilsb, es)?;
     let sw = s.add(u32, ab, c)?;
     let sw = s.add(u32, sw, olsb)?;
-    let lin = s.op2(Op::IMul, u32, index, v.stride)?;
+    let lin = s.op2(Op::IMul, u32, index, stride)?;
     let lin = s.add(u32, lin, off)?;
-    let on = s.nz(v.swizzle)?;
+    let on = s.nz(swizzle)?;
     s.select(u32, on, sw, lin)
 }
 
@@ -762,32 +902,155 @@ fn in_range(
     idxen: bool,
     len: Word,
 ) -> R<Word> {
-    let (u32, u64) = (s.t.u32, s.u64());
-    // stride 0: off + len <= num_records - soffset (saturating), in u64.
-    let o64 = s.op1(Op::UConvert, u64, off)?;
-    let l64 = s.op1(Op::UConvert, u64, len)?;
-    let end = s.add(u64, o64, l64)?;
-    let nr = s.op1(Op::UConvert, u64, v.num_records)?;
-    let so = s.op1(Op::UConvert, u64, soff)?;
-    let fits = s.cmp(Op::UGreaterThanEqual, nr, so)?;
-    let room = s.sub(u64, nr, so)?;
-    let z64 = s.u64c(0);
-    let room = s.select(u64, fits, room, z64)?;
-    let flat = s.cmp(Op::ULessThanEqual, end, room)?;
+    let args = [v.num_records, v.stride, v.add_tid, index, off, soff, len];
+    let args: Vec<_> = args.into_iter().map(|v| (s.t.u32, v)).collect();
+    s.helper(
+        if idxen {
+            "buffer_in_range_indexed"
+        } else {
+            "buffer_in_range"
+        },
+        s.t.bool,
+        &args,
+        |s, p| in_range_body(s, p[0], p[1], p[2], p[3], p[4], p[5], idxen, p[6]),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn in_range_body(
+    s: &mut Spv,
+    num_records: Word,
+    stride: Word,
+    add_tid: Word,
+    index: Word,
+    off: Word,
+    soff: Word,
+    idxen: bool,
+    len: Word,
+) -> R<Word> {
+    let u32 = s.t.u32;
+    // stride 0: off + len <= saturating_sub(num_records, soffset).
+    // All descriptor fields are u32. Guard each subtraction instead of
+    // widening the whole predicate (and every inlined access) to u64. The
+    // ordered comparisons also reject a wrapped off+len; zero-length accesses
+    // retain the original saturating-room rule when soffset > num_records.
+    let fits = s.cmp(Op::UGreaterThanEqual, num_records, soff)?;
+    let room = s.sub(u32, num_records, soff)?;
+    let zero = s.u32c(0);
+    let room = s.select(u32, fits, room, zero)?;
+    let off_fits = s.cmp(Op::ULessThanEqual, off, room)?;
+    let remaining = s.sub(u32, room, off)?;
+    let len_fits = s.cmp(Op::ULessThanEqual, len, remaining)?;
+    let flat = and(s, off_fits, len_fits)?;
     // stride != 0: index < num_records, and off < stride when indexed.
-    let idx_ok = s.cmp(Op::ULessThan, index, v.num_records)?;
-    let off_ok = s.cmp(Op::ULessThan, off, v.stride)?;
-    let tid = s.nz(v.add_tid)?;
+    let idx_ok = s.cmp(Op::ULessThan, index, num_records)?;
+    let off_ok = s.cmp(Op::ULessThan, off, stride)?;
+    let tid = s.nz(add_tid)?;
     let indexed = if idxen { s.boolc(true) } else { tid };
     let bad_off = not(s, off_ok)?;
     let bad_off = and(s, indexed, bad_off)?;
     let ok_off = not(s, bad_off)?;
     let strided = and(s, idx_ok, ok_off)?;
     let z = s.u32c(0);
-    let flat_stride = s.cmp(Op::IEqual, v.stride, z)?;
-    let _ = u32;
+    let flat_stride = s.cmp(Op::IEqual, stride, z)?;
     let bt = s.t.bool;
     s.select(bt, flat_stride, flat, strided)
+}
+
+/// One shared component operation: descriptor bounds, wrapped/swizzled offset,
+/// resolved address (or exact ABI fallback), witness, and guarded load. The high
+/// word reports an unmapped access; the caller stops before consuming its value.
+#[allow(clippy::too_many_arguments)]
+fn load_component32(
+    c: &mut Ctx,
+    o: usize,
+    words: [Word; 4],
+    slot: u8,
+    idxen: bool,
+    index: Word,
+    off: Word,
+    check_off: Word,
+    soff: Word,
+    len: Word,
+    guard: Word,
+) -> CResult<Word> {
+    let (s, host) = (&mut c.s, &mut c.abi);
+    let mut args: Vec<_> = words
+        .into_iter()
+        .chain([index, off, check_off, soff, len])
+        .map(|v| (s.t.u32, v))
+        .collect();
+    args.push((s.t.bool, guard));
+    let wide = s.u64();
+    let result = s
+        .helper(
+            &format!("buffer_load32_{slot}_{idxen}"),
+            wide,
+            &args,
+            |s, p| {
+                let v = VSharp::from_words(s, p[..4].try_into().unwrap())?;
+                let inr = in_range_body(
+                    s,
+                    v.num_records,
+                    v.stride,
+                    v.add_tid,
+                    p[4],
+                    p[6],
+                    p[7],
+                    idxen,
+                    p[8],
+                )?;
+                let go = and(s, p[9], inr)?;
+                let zero = s.u64c(0);
+                let head = s.label();
+                let (read, done) = (s.b.id(), s.b.id());
+                s.b.selection_merge(done, rspirv::spirv::SelectionControl::NONE)?;
+                s.b.branch_conditional(go, read, done, [])?;
+                s.b.begin_block(Some(read))?;
+                let offset = buffer_offset_body(
+                    s,
+                    v.index_stride,
+                    v.element_size,
+                    v.stride,
+                    v.swizzle,
+                    p[4],
+                    p[5],
+                )?;
+                let offset = s.op1(Op::UConvert, wide, offset)?;
+                let soff = s.op1(Op::UConvert, wide, p[7])?;
+                let va = s.add(wide, v.base, soff)?;
+                let va = s.add(wide, va, offset)?;
+                let va = align4(s, va)?;
+                let address = host.buffer_word(s, va, Access::Read, slot)?;
+                let mapped = s.nz64(address)?;
+                let (load, missing, merge) = (s.b.id(), s.b.id(), s.b.id());
+                s.b.selection_merge(merge, rspirv::spirv::SelectionControl::NONE)?;
+                s.b.branch_conditional(mapped, load, missing, [])?;
+                s.b.begin_block(Some(load))?;
+                let mask = s.u32c(15);
+                host.mem_witness(s, va, mask, false)?;
+                let value = s.load_u32_at(address)?;
+                let value = s.op1(Op::UConvert, wide, value)?;
+                let loaded = s.label();
+                s.b.branch(merge)?;
+                s.b.begin_block(Some(missing))?;
+                let bad = s.u64c(1 << 32);
+                s.b.branch(merge)?;
+                s.b.begin_block(Some(merge))?;
+                let value = s.b.phi(wide, None, [(value, loaded), (bad, missing)])?;
+                s.b.branch(done)?;
+                s.b.begin_block(Some(done))?;
+                Ok::<_, crate::abi::AbiError>(s.b.phi(
+                    wide,
+                    None,
+                    [(value, merge), (zero, head)],
+                )?)
+            },
+        )
+        .map_err(abi(Some(o)))?;
+    let (value, bad) = c.s.split(result)?;
+    let bad = c.s.nz(bad)?;
+    c.fault_stop(Fault::Memory, o, bad)?;
+    Ok(value)
 }
 
 /// SMRD (guide chapter 7; `interp/vmem.rs` `smrd`), then the barrier of rule R-M7.
@@ -897,7 +1160,7 @@ fn smrd_load(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         // read the per-lane mask (review round 3, C4).
         if n == 1 {
             let inr = in_range(c, addr)?;
-            let w = load_word(c, o, addr, inr)?;
+            let w = load_word(c, o, addr, inr, sbase)?;
             let w = if limit.is_some() {
                 let old = c.src(o, i, sdst)?;
                 let u32 = c.s.t.u32;
@@ -916,11 +1179,11 @@ fn smrd_load(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             };
             let u32 = c.s.t.u32;
             let inr0 = in_range(c, addr)?;
-            let mut w0 = load_word(c, o, addr, inr0)?;
+            let mut w0 = load_word(c, o, addr, inr0, sbase)?;
             let k4 = c.s.u64c(4);
             let a1 = c.s.add(u64, addr, k4)?;
             let inr1 = in_range(c, a1)?;
-            let mut w1 = load_word(c, o, a1, inr1)?;
+            let mut w1 = load_word(c, o, a1, inr1, sbase)?;
             if let Some((old0, old1)) = old {
                 w0 = c.s.select(u32, inr0, w0, old0)?;
                 w1 = c.s.select(u32, inr1, w1, old1)?;
@@ -938,7 +1201,7 @@ fn smrd_load(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         let kk = c.s.u64c(4 * u64::from(k));
         let a = c.s.add(u64, addr, kk)?;
         let inr = in_range(c, a)?;
-        let w = load_word(c, o, a, inr)?;
+        let w = load_word(c, o, a, inr, sbase)?;
         let nv = if limit.is_some() {
             // The old value matters only on OOB. An ABI may refuse that path
             // before supplying an unreachable placeholder, including when the
@@ -1095,9 +1358,11 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             (b, n, v.nfmt, ok)
         }
     };
-    let invalid = not(s, valid)?;
-    let bad = and(s, go, invalid)?;
-    c.fault_stop(Fault::Format, o, bad)?;
+    if matches!(kind, Kind::Resource) {
+        let invalid = not(s, valid)?;
+        let bad = and(s, go, invalid)?;
+        c.fault_stop(Fault::Format, o, bad)?;
+    }
     let s = &mut c.s;
     let go = and(s, go, valid)?;
     // Address: index (vindex, plus the lane with ADD_TID), offset (voffset, plus OFFSET).
@@ -1133,6 +1398,21 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         let byte = s.op2(Op::IMul, u32, bytes_per, kk)?;
         let ob = s.add(u32, off, byte)?;
         let (coff, len) = if format { (off, elem) } else { (ob, bytes_per) };
+        if !store
+            && matches!(
+                kind,
+                Kind::Fixed { bits: 32, .. } | Kind::Typed { bits: 32, .. }
+            )
+        {
+            let guard = and(s, go, present)?;
+            let value = load_component32(
+                c, o, v.words, srsrc, idxen, index, ob, coff, soff, len, guard,
+            )?;
+            // Every 32-bit number format is a bit-preserving load. Absent and
+            // out-of-range components return zero, including formatted loads.
+            regs.push(value);
+            continue;
+        }
         let inr = in_range(s, &v, index, coff, soff, idxen, len)?;
         let bo = buffer_offset(s, &v, index, ob)?;
         let u64 = s.u64();
@@ -1156,16 +1436,23 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             write_bits(c, o, va, raw, bits, wg)?;
         } else {
             let rg = and(s, g, inr)?;
-            let raw = read_bits(c, o, va, bits, rg)?;
+            let raw = read_buffer_bits(c, o, va, bits, rg, Some(srsrc))?;
             let s = &mut c.s;
-            let (val, ok) = to_reg(s, raw, bits, nf)?;
+            let (val, ok) = match kind {
+                Kind::Fixed { bits, nf, .. } | Kind::Typed { bits, nf, .. } => {
+                    (image_to_reg(s, raw, bits, nf)?, s.boolc(true))
+                }
+                Kind::Resource => to_reg(s, raw, bits, nf)?,
+            };
             // Format accesses out of range give 0 without conversion; dword ones convert
             // the 0 (as the interpreter).
             let converts = if format { inr } else { s.boolc(true) };
             let need = and(s, g, converts)?;
-            let unr = not(s, ok)?;
-            let bad = and(s, need, unr)?;
-            c.fault_stop(Fault::Format, o, bad)?;
+            if matches!(kind, Kind::Resource) {
+                let unr = not(s, ok)?;
+                let bad = and(s, need, unr)?;
+                c.fault_stop(Fault::Format, o, bad)?;
+            }
             let s = &mut c.s;
             let val = s.select(u32, converts, val, z)?;
             let val = s.select(u32, present, val, z)?;

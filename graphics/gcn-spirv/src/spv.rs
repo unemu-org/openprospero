@@ -74,6 +74,7 @@ pub struct Spv {
     caps: BTreeSet<u32>,
     /// `PhysicalStorageBuffer` pointers to `u32` and `u64` (0 until [`Spv::physical`]).
     psb: (Word, Word),
+    helpers: HashMap<(String, Word, Vec<Word>), Word>,
 }
 
 type R<T> = Result<T, rspirv::dr::Error>;
@@ -112,7 +113,62 @@ impl Spv {
             consts: HashMap::new(),
             caps,
             psb: (0, 0),
+            helpers: HashMap::new(),
         }
+    }
+
+    /// Call a module-local helper without cloning its body at each use. The
+    /// emitter may use arguments, constants and module-scope variables, never
+    /// caller-local IDs. Names and complete type signatures identify helpers;
+    /// emitters must not recursively request the helper they are defining.
+    pub fn helper<E: From<rspirv::dr::Error>>(
+        &mut self,
+        name: &str,
+        result: Word,
+        args: &[(Word, Word)],
+        emit: impl FnOnce(&mut Self, &[Word]) -> Result<Word, E>,
+    ) -> Result<Word, E> {
+        let types: Vec<_> = args.iter().map(|&(ty, _)| ty).collect();
+        let key = (name.to_owned(), result, types.clone());
+        let id = if let Some(&id) = self.helpers.get(&key) {
+            id
+        } else {
+            let function = self.b.selected_function();
+            let block = self.b.selected_block();
+            self.b.select_function(None)?;
+            let ty = self.b.type_function(result, types.iter().copied());
+            let id =
+                self.b
+                    .begin_function(result, None, spirv::FunctionControl::DONT_INLINE, ty)?;
+            let parameters = types
+                .into_iter()
+                .map(|ty| self.b.function_parameter(ty))
+                .collect::<R<Vec<_>>>()?;
+            self.b.name(id, name);
+            self.b.begin_block(None)?;
+            let value = emit(self, &parameters)?;
+            self.b.ret_value(value)?;
+            self.b.end_function()?;
+            self.b.select_function(function)?;
+            self.b.select_block(block)?;
+            self.helpers.insert(key, id);
+            id
+        };
+        Ok(self
+            .b
+            .function_call(result, None, id, args.iter().map(|&(_, v)| v))?)
+    }
+
+    /// Pure u32 helpers retain the exact RNE/FTZ/NaN arithmetic while avoiding
+    /// a separate large expression tree at every software texture tap.
+    pub(crate) fn u32_helper(
+        &mut self,
+        name: &str,
+        args: &[Word],
+        emit: impl FnOnce(&mut Self, &[Word]) -> R<Word>,
+    ) -> R<Word> {
+        let args: Vec<_> = args.iter().map(|&v| (self.t.u32, v)).collect();
+        self.helper(name, self.t.u32, &args, emit)
     }
 
     /// Guest memory through device addresses (port 8d): the

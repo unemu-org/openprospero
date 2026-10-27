@@ -1,7 +1,16 @@
 // Copyright (c) 2026 Mikołaj Mikołajczyk
 // SPDX-License-Identifier: BSD-2-Clause
 //! Headless Vulkan draw device. Reuses the reviewed port-8d device setup.
-use std::ffi::CStr;
+use std::{ffi::CStr, sync::Mutex};
+
+mod batch;
+mod pipeline;
+mod texture;
+use batch::{Batch, Command, Prepared};
+pub use batch::{BatchResult, PhaseStats};
+pub use pipeline::{PipelineCompilation, PipelineKeyStats, PipelineShaderInput, PipelineStats};
+use pipeline::{PipelineKey, PipelineStore};
+pub use texture::{texture_format, TextureBinding, TextureData, TextureSampler, TextureStats};
 
 use ash::vk;
 
@@ -16,6 +25,10 @@ pub struct Vk {
     submission: std::sync::Mutex<()>,
     heap_cache: std::sync::Mutex<Option<CachedBuffer>>,
     target_cache: std::sync::Mutex<Option<CachedTarget>>,
+    pipelines: Mutex<PipelineStore>,
+    textures: Mutex<texture::Textures>,
+    sampled_formats: std::collections::HashMap<i32, vk::FormatFeatureFlags>,
+    batch: Mutex<Batch>,
     bda: ash::khr::buffer_device_address::Device,
     pub name: String,
     pub fragment_quads: bool,
@@ -74,6 +87,40 @@ fn load() -> Result<ash::Entry, String> {
 }
 
 impl Vk {
+    pub fn begin_submit(&self) {
+        self.pipelines
+            .lock()
+            .expect("pipeline cache poisoned")
+            .begin_submit();
+    }
+
+    pub fn pipeline_key_histogram(&self) -> PipelineKeyStats {
+        self.pipelines
+            .lock()
+            .expect("pipeline cache poisoned")
+            .key_stats()
+    }
+    pub fn pipeline_stats(&self) -> PipelineStats {
+        self.pipelines
+            .lock()
+            .expect("pipeline cache poisoned")
+            .stats
+    }
+
+    pub fn pipeline_compilations(&self) -> Vec<PipelineCompilation> {
+        self.pipelines
+            .lock()
+            .expect("pipeline cache poisoned")
+            .compilations
+            .clone()
+    }
+    /// Flush the optional driver cache without waiting for device destruction.
+    pub fn save_pipeline_cache(&self) -> Result<(), String> {
+        self.pipelines
+            .lock()
+            .map_err(|_| "pipeline cache poisoned")?
+            .save(&self.device)
+    }
     pub fn new() -> Result<Self, String> {
         let entry = load()?;
         let portability = c"VK_KHR_portability_enumeration";
@@ -113,8 +160,11 @@ impl Vk {
                 .first()
                 .ok_or("no Vulkan device")?;
             let props = instance.get_physical_device_properties(pd);
+            let mut identity = vk::PhysicalDeviceIDProperties::default();
             let mut subgroups = vk::PhysicalDeviceSubgroupProperties::default();
-            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroups);
+            let mut properties = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut subgroups)
+                .push_next(&mut identity);
             instance.get_physical_device_properties2(pd, &mut properties);
             let fragment_quads = subgroups
                 .supported_stages
@@ -156,6 +206,18 @@ impl Vk {
                         .into_owned()
                 })
                 .collect();
+            // Identify the driver through its supported Vulkan properties.
+            // Apple hosts fail closed even if an older driver omits driverID:
+            // this backend uses MoltenVK there, including Intel/AMD GPUs.
+            let mut driver_info = vk::PhysicalDeviceDriverProperties::default();
+            if props.api_version >= vk::API_VERSION_1_2
+                || dexts.iter().any(|e| e == "VK_KHR_driver_properties")
+            {
+                let mut p = vk::PhysicalDeviceProperties2::default().push_next(&mut driver_info);
+                instance.get_physical_device_properties2(pd, &mut p);
+            }
+            let moltenvk =
+                cfg!(target_vendor = "apple") || driver_info.driver_id == vk::DriverId::MOLTENVK;
             let subset = c"VK_KHR_portability_subset";
             let mut dext = if dexts.iter().any(|e| e == "VK_KHR_portability_subset") {
                 vec![subset.as_ptr()]
@@ -188,6 +250,25 @@ impl Vk {
             let queue = device.get_device_queue(family, 0);
             let memory = instance.get_physical_device_memory_properties(pd);
             let bda = ash::khr::buffer_device_address::Device::new(&instance, &device);
+            let pipelines =
+                match PipelineStore::new(&device, &props, identity.driver_uuid, moltenvk) {
+                    Ok(cache) => cache,
+                    Err(error) => {
+                        device.destroy_device(None);
+                        return Err(error);
+                    }
+                };
+            let sampled_formats = texture::formats()
+                .into_iter()
+                .map(|f| {
+                    (
+                        f,
+                        instance
+                            .get_physical_device_format_properties(pd, vk::Format::from_raw(f))
+                            .optimal_tiling_features,
+                    )
+                })
+                .collect();
             instance_guard.0 = None;
             Ok(Vk {
                 _entry: entry,
@@ -200,6 +281,10 @@ impl Vk {
                 submission: std::sync::Mutex::new(()),
                 heap_cache: Default::default(),
                 target_cache: Default::default(),
+                textures: Mutex::new(texture::Textures::default()),
+                sampled_formats,
+                pipelines: Mutex::new(pipelines),
+                batch: Mutex::new(Batch::default()),
                 bda,
                 name,
                 fragment_quads,
@@ -207,6 +292,140 @@ impl Vk {
         }
     }
 
+    fn prepare(&self, info: &Draw<'_>, renderpass: vk::RenderPass) -> Result<Prepared, String> {
+        let d = &self.device;
+        // SAFETY: draw-local create infos and cache-owned handles remain live.
+        unsafe {
+            let mut pipelines = self
+                .pipelines
+                .lock()
+                .map_err(|_| "pipeline cache poisoned")?;
+            let modules = [pipelines.shader(d, info.vs)?, pipelines.shader(d, info.ps)?];
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(modules[0])
+                    .name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(modules[1])
+                    .name(c"main"),
+            ];
+            let vertex = vk::PipelineVertexInputStateCreateInfo::default();
+            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport = [vk::Viewport {
+                x: info.viewport[0],
+                y: info.viewport[1],
+                width: info.viewport[2],
+                height: info.viewport[3],
+                min_depth: info.depth[0],
+                max_depth: info.depth[1],
+            }];
+            let scissor = [vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: info.scissor[0] as i32,
+                    y: info.scissor[1] as i32,
+                },
+                extent: vk::Extent2D {
+                    width: info.scissor[2],
+                    height: info.scissor[3],
+                },
+            }];
+            let vp = vk::PipelineViewportStateCreateInfo::default()
+                .viewports(&viewport)
+                .scissors(&scissor);
+            let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::from_raw(info.cull))
+                .front_face(if info.clockwise {
+                    vk::FrontFace::CLOCKWISE
+                } else {
+                    vk::FrontFace::COUNTER_CLOCKWISE
+                })
+                .line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let blend = [vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(info.blend)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(if info.blend_alpha_src {
+                    vk::BlendFactor::SRC_ALPHA
+                } else {
+                    vk::BlendFactor::ONE
+                })
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::from_raw(info.write_mask))];
+            let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
+            let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(info.depth_buffer.is_some())
+                .depth_write_enable(info.depth_buffer.is_some_and(|depth| depth.write))
+                .depth_compare_op(vk::CompareOp::from_raw(
+                    info.depth_buffer.map_or(7, |depth| depth.compare) as i32,
+                ));
+            // Core Vulkan 1.0 dynamic states; no optional extended-dynamic-state
+            // feature is required on MoltenVK. Counts remain static (one each).
+            let dynamic_states = [
+                vk::DynamicState::VIEWPORT,
+                vk::DynamicState::SCISSOR,
+                vk::DynamicState::BLEND_CONSTANTS,
+                vk::DynamicState::STENCIL_REFERENCE,
+                vk::DynamicState::DEPTH_BIAS,
+            ];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let counts = info.textures.map(|s| s.len() as u32);
+            let (layout, set_layouts) = pipelines.texture_layout(d, counts)?;
+            let mut key = PipelineKey::new(
+                &stages,
+                &vertex,
+                &assembly,
+                &vp,
+                &raster,
+                &ms,
+                &cb,
+                &depth,
+                &dynamic,
+                info.depth_buffer.is_some(),
+            );
+            key.texture_counts(counts);
+            let pci = [vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex)
+                .input_assembly_state(&assembly)
+                .viewport_state(&vp)
+                .rasterization_state(&raster)
+                .multisample_state(&ms)
+                .color_blend_state(&cb)
+                .depth_stencil_state(&depth)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .render_pass(renderpass)
+                .subpass(0)];
+            let pipeline = pipelines.pipeline_with_fallback(
+                d,
+                key,
+                &pci,
+                [info.vs, info.ps],
+                info.pipeline_fallback,
+            )?;
+            drop(pipelines);
+            let textures = self.texture_descriptors(info.textures, set_layouts)?;
+            Ok(Prepared {
+                textures,
+                pipeline,
+                layout,
+                viewport: viewport[0],
+                scissor: scissor[0],
+                push: info.push.try_into().map_err(|_| "draw ABI extent")?,
+                count: info.count,
+                instances: info.instances,
+            })
+        }
+    }
     /// A per-submit device-address heap; ownership keeps every address alive until
     /// the synchronous draw completes. The allocation's usable base is 16 KiB aligned.
     pub fn heap(&self, size: usize) -> Result<Buffer<'_>, String> {
@@ -217,6 +436,8 @@ impl Vk {
             .take();
         if let Some(raw) = cached {
             if raw.size >= size + 16384 {
+                self.batch.lock().map_err(|_| "batch poisoned")?.heap =
+                    Some((raw.buffer, raw.address, raw.size));
                 return Ok(Buffer {
                     vk: self,
                     buffer: raw.buffer,
@@ -229,15 +450,20 @@ impl Vk {
             }
             // SAFETY: a returned heap lease has no in-flight users.
             unsafe {
-                raw.destroy(&self.device);
+                self.retire_heap(raw);
             }
         }
         let mut heap = Buffer::new(
             self,
             size + 16384,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
         heap.recycle = true;
+        self.batch.lock().map_err(|_| "batch poisoned")?.heap =
+            Some((heap.buffer, heap.address, heap.size));
         Ok(heap)
     }
 
@@ -300,6 +526,107 @@ impl Vk {
         let target = target_guard.as_ref().ok_or("no resident target")?;
         if (target.width, target.height) != (info.width, info.height) {
             return Err("resident target extent".into());
+        }
+        if self.deferred() {
+            let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+            let mut attachment = Objects::new(self);
+            let (renderpass, framebuffer, depth_image) = if let Some(depth) = info.depth_buffer {
+                if depth.compare > 7
+                    || depth.pixels.len() != info.width as usize * info.height as usize * 2
+                {
+                    return Err("D16 attachment extent or comparison".into());
+                }
+                if batch.depth.is_none() {
+                    let objects = self.image_objects(
+                        info.width,
+                        info.height,
+                        vk::Format::D16_UNORM,
+                        vk::ImageAspectFlags::DEPTH,
+                        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                    )?;
+                    batch.commands.push(Command::DepthLoad {
+                        image: objects.image,
+                        pixels: depth.pixels.to_vec(),
+                        width: info.width,
+                        height: info.height,
+                    });
+                    batch.depth = Some(objects);
+                }
+                let depth = batch.depth.as_ref().unwrap();
+                let att = [vk::Format::B8G8R8A8_UNORM, vk::Format::D16_UNORM].map(|format| {
+                    vk::AttachmentDescription::default()
+                        .format(format)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .load_op(vk::AttachmentLoadOp::LOAD)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .initial_layout(vk::ImageLayout::GENERAL)
+                        .final_layout(vk::ImageLayout::GENERAL)
+                });
+                let color = [vk::AttachmentReference::default()
+                    .attachment(0)
+                    .layout(vk::ImageLayout::GENERAL)];
+                let z = vk::AttachmentReference::default()
+                    .attachment(1)
+                    .layout(vk::ImageLayout::GENERAL);
+                let sub = [vk::SubpassDescription::default()
+                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                    .color_attachments(&color)
+                    .depth_stencil_attachment(&z)];
+                unsafe {
+                    attachment.renderpass = d
+                        .create_render_pass(
+                            &vk::RenderPassCreateInfo::default()
+                                .attachments(&att)
+                                .subpasses(&sub),
+                            None,
+                        )
+                        .map_err(err("batch depth renderpass"))?;
+                    attachment.framebuffer = d
+                        .create_framebuffer(
+                            &vk::FramebufferCreateInfo::default()
+                                .render_pass(attachment.renderpass)
+                                .attachments(&[target.scratch.view, depth.view])
+                                .width(info.width)
+                                .height(info.height)
+                                .layers(1),
+                            None,
+                        )
+                        .map_err(err("batch depth framebuffer"))?;
+                }
+                (
+                    attachment.renderpass,
+                    attachment.framebuffer,
+                    Some(depth.image),
+                )
+            } else {
+                (target.scratch.renderpass, target.scratch.framebuffer, None)
+            };
+            // Release the batch mutex while the pipeline cache compiles.
+            drop(batch);
+            let prepared = self.prepare(info, renderpass)?;
+            let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+            let (buffer, address, size) = batch.heap.ok_or("batch heap missing")?;
+            let status = u64::from_le_bytes(prepared.push[8..16].try_into().unwrap());
+            let offset = status
+                .checked_sub(address)
+                .filter(|off| *off + 4 <= size as u64)
+                .ok_or("batch status outside heap")?;
+            batch.commands.push(Command::Draw {
+                prepared,
+                source: target.front.image,
+                image: target.scratch.image,
+                renderpass,
+                framebuffer,
+                width: info.width,
+                height: info.height,
+                depth_image,
+                status: (buffer, offset),
+            });
+            if depth_image.is_some() {
+                batch.owners.push(attachment);
+            }
+            batch.stats.queued_draws += 1;
+            return Ok(None);
         }
         let mut objects = if info.depth_buffer.is_some() {
             self.image_objects(
@@ -375,110 +702,8 @@ impl Vk {
             } else {
                 (target.scratch.renderpass, target.scratch.framebuffer)
             };
-            let push = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-                .size(96)];
-            objects.layout = d
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push),
-                    None,
-                )
-                .map_err(err("pipeline layout"))?;
-            for words in [info.vs, info.ps] {
-                objects.shaders.push(
-                    d.create_shader_module(
-                        &vk::ShaderModuleCreateInfo::default().code(words),
-                        None,
-                    )
-                    .map_err(err("shader module"))?,
-                );
-            }
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(objects.shaders[0])
-                    .name(c"main"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(objects.shaders[1])
-                    .name(c"main"),
-            ];
-            let vertex = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = [vk::Viewport {
-                x: info.viewport[0],
-                y: info.viewport[1],
-                width: info.viewport[2],
-                height: info.viewport[3],
-                min_depth: info.depth[0],
-                max_depth: info.depth[1],
-            }];
-            let scissor = [vk::Rect2D {
-                offset: vk::Offset2D {
-                    x: info.scissor[0] as i32,
-                    y: info.scissor[1] as i32,
-                },
-                extent: vk::Extent2D {
-                    width: info.scissor[2],
-                    height: info.scissor[3],
-                },
-            }];
-            let vp = vk::PipelineViewportStateCreateInfo::default()
-                .viewports(&viewport)
-                .scissors(&scissor);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::from_raw(info.cull))
-                .front_face(if info.clockwise {
-                    vk::FrontFace::CLOCKWISE
-                } else {
-                    vk::FrontFace::COUNTER_CLOCKWISE
-                })
-                .line_width(1.0);
-            let ms = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let blend = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(info.blend)
-                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(if info.blend_alpha_src {
-                    vk::BlendFactor::SRC_ALPHA
-                } else {
-                    vk::BlendFactor::ONE
-                })
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(vk::ColorComponentFlags::from_raw(info.write_mask))];
-            let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
-            let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(info.depth_buffer.is_some())
-                .depth_write_enable(info.depth_buffer.is_some_and(|depth| depth.write))
-                .depth_compare_op(vk::CompareOp::from_raw(
-                    info.depth_buffer.map_or(7, |depth| depth.compare) as i32,
-                ));
-            let pci = [vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertex)
-                .input_assembly_state(&assembly)
-                .viewport_state(&vp)
-                .rasterization_state(&raster)
-                .multisample_state(&ms)
-                .color_blend_state(&cb)
-                .depth_stencil_state(&depth)
-                .layout(objects.layout)
-                .render_pass(renderpass)
-                .subpass(0)];
-            match d.create_graphics_pipelines(vk::PipelineCache::null(), &pci, None) {
-                Ok(p) => objects.pipeline = p[0],
-                Err((p, e)) => {
-                    for p in p {
-                        d.destroy_pipeline(p, None);
-                    }
-                    return Err(format!("graphics pipeline: {e:?}"));
-                }
-            }
+            let prepared = self.prepare(info, renderpass)?;
+            self.batch.lock().unwrap().stats.command_buffers += 1;
             objects.pool = d
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default().queue_family_index(self.family),
@@ -607,6 +832,9 @@ impl Vk {
                         | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
                 );
             }
+            if let Some(textures) = &prepared.textures {
+                textures.uploads(d, cmd, &mut Default::default());
+            }
             d.cmd_begin_render_pass(
                 cmd,
                 &vk::RenderPassBeginInfo::default()
@@ -615,15 +843,7 @@ impl Vk {
                     .render_area(area),
                 vk::SubpassContents::INLINE,
             );
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, objects.pipeline);
-            d.cmd_push_constants(
-                cmd,
-                objects.layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                0,
-                info.push,
-            );
-            d.cmd_draw(cmd, info.count, info.instances, 0, 0);
+            prepared.record(d, cmd);
             d.cmd_end_render_pass(cmd);
             if info.depth_buffer.is_some_and(|depth| depth.write) {
                 let transfer = depth_transfer.as_ref().unwrap();
@@ -671,9 +891,20 @@ impl Vk {
             // The caller retains the device-address heap throughout this call.
             let mut objects = finish_submission(objects, |objects| {
                 d.queue_submit(self.queue, &submit, objects.fence)?;
-                d.wait_for_fences(&[objects.fence], true, 5_000_000_000)
+                let started = std::time::Instant::now();
+                let result = d.wait_for_fences(&[objects.fence], true, 5_000_000_000);
+                if result.is_err() {
+                    return result;
+                }
+                let mut batch = self.batch.lock().unwrap();
+                batch.stats.fence_waits += 1;
+                batch.stats.wait_us += started.elapsed().as_micros() as u64;
+                result
             });
             objects.in_flight = false;
+            if let Some(textures) = &prepared.textures {
+                textures.completed();
+            }
         }
         if let Some(depth) = info.depth_buffer.filter(|depth| depth.write) {
             let mut pixels = vec![0; depth.pixels.len()];
@@ -704,8 +935,21 @@ impl Vk {
             .is_some_and(|t| (t.width, t.height) != (width, height))
         {
             if let Some(old) = cache.take() {
-                unsafe {
-                    old.destroy(&self.device);
+                // The DrawEngine publishes the old resident before switching.
+                // Heap uploads alone do not reference its images. Retain any
+                // still-recorded image owners until completion instead of
+                // converting an allocation dependency into a guest fault.
+                let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+                if batch
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, Command::Load { .. } | Command::Draw { .. }))
+                {
+                    batch.retired_targets.push(old);
+                } else {
+                    unsafe {
+                        old.destroy(&self.device);
+                    }
                 }
             }
         }
@@ -721,6 +965,22 @@ impl Vk {
             });
         }
         let target = cache.as_mut().unwrap();
+        if self.deferred() {
+            self.batch
+                .lock()
+                .map_err(|_| "batch poisoned")?
+                .commands
+                .push(Command::Load {
+                    front: target.front.image,
+                    scratch: target.scratch.image,
+                    initialized: target.initialized,
+                    width,
+                    height,
+                    pixels: pixels.to_vec(),
+                });
+            target.initialized = true;
+            return Ok(());
+        }
         let mut upload = Buffer::new(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_SRC)?;
         upload.write(0, pixels)?;
         self.commands(|d, cmd| unsafe {
@@ -823,6 +1083,7 @@ impl Vk {
     }
     fn commands(&self, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), String> {
         let d = &self.device;
+        self.batch.lock().unwrap().stats.command_buffers += 1;
         let mut objects = Objects::new(self);
         // SAFETY: every recorded resource is owned by a caller above this frame;
         // fatal completion exits without unwinding any of those owners.
@@ -843,8 +1104,10 @@ impl Vk {
                 .map_err(err("transfer command"))?[0];
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
                 .map_err(err("begin transfer"))?;
+            let started = std::time::Instant::now();
             record(d, cmd);
             d.end_command_buffer(cmd).map_err(err("end transfer"))?;
+            self.batch.lock().unwrap().stats.record_us += started.elapsed().as_micros() as u64;
             objects.fence = d
                 .create_fence(&vk::FenceCreateInfo::default(), None)
                 .map_err(err("transfer fence"))?;
@@ -853,7 +1116,15 @@ impl Vk {
             objects.in_flight = true;
             let mut objects = finish_submission(objects, |objects| {
                 d.queue_submit(self.queue, &submit, objects.fence)?;
-                d.wait_for_fences(&[objects.fence], true, 5_000_000_000)
+                let started = std::time::Instant::now();
+                let result = d.wait_for_fences(&[objects.fence], true, 5_000_000_000);
+                if result.is_err() {
+                    return result;
+                }
+                let mut batch = self.batch.lock().unwrap();
+                batch.stats.fence_waits += 1;
+                batch.stats.wait_us += started.elapsed().as_micros() as u64;
+                result
             });
             objects.in_flight = false;
         }
@@ -866,7 +1137,7 @@ impl Vk {
         format: vk::Format,
         aspect: vk::ImageAspectFlags,
         usage: vk::ImageUsageFlags,
-    ) -> Result<Objects<'_>, String> {
+    ) -> Result<Objects, String> {
         let d = &self.device;
         let mut objects = Objects::new(self);
         // SAFETY: checked device extents; Objects owns every partially created handle.
@@ -925,7 +1196,7 @@ impl Vk {
         }
         Ok(objects)
     }
-    fn target_objects(&self, width: u32, height: u32) -> Result<Objects<'_>, String> {
+    fn target_objects(&self, width: u32, height: u32) -> Result<Objects, String> {
         let d = &self.device;
         let mut objects = self.image_objects(
             width,
@@ -984,6 +1255,8 @@ pub struct DepthBuffer<'a> {
 }
 
 pub struct Draw<'a> {
+    /// Exact alternate register representation after a driver compiler refusal.
+    pub pipeline_fallback: Option<fn(&[u32]) -> Result<Vec<u32>, String>>,
     pub vs: &'a [u32],
     pub ps: &'a [u32],
     pub push: &'a [u8],
@@ -1000,6 +1273,7 @@ pub struct Draw<'a> {
     pub blend: bool,
     pub blend_alpha_src: bool,
     pub depth_buffer: Option<DepthBuffer<'a>>,
+    pub textures: [&'a [TextureBinding]; 2],
 }
 
 /// A coherent host-visible buffer. Only checked copies expose mapped memory.
@@ -1086,12 +1360,70 @@ impl<'a> Buffer<'a> {
     pub fn aligned_offset(&self) -> usize {
         ((16384 - self.address % 16384) % 16384) as usize
     }
+    /// Upload explicit dirty ranges, mapping once and never scanning an old heap.
+    pub fn write_ranges(&mut self, ranges: &[(usize, &[u8])]) -> Result<(), String> {
+        for &(offset, bytes) in ranges {
+            if offset
+                .checked_add(bytes.len())
+                .is_none_or(|end| end > self.size)
+            {
+                return Err("buffer range extent".into());
+            }
+        }
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        if self.vk.deferred() {
+            let mut batch = self.vk.batch.lock().map_err(|_| "batch poisoned")?;
+            for &(offset, bytes) in ranges.iter().filter(|(_, bytes)| !bytes.is_empty()) {
+                batch.commands.push(Command::Upload {
+                    buffer: self.buffer,
+                    offset: offset as u64,
+                    bytes: bytes.to_vec(),
+                });
+            }
+            return Ok(());
+        }
+        // SAFETY: all ranges checked; caller has completed any prior GPU use.
+        unsafe {
+            let p = self
+                .vk
+                .device
+                .map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                .map_err(err("map ranges"))?;
+            for &(offset, bytes) in ranges {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    p.cast::<u8>().add(offset),
+                    bytes.len(),
+                );
+            }
+            self.vk.device.unmap_memory(self.memory);
+        }
+        Ok(())
+    }
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), String> {
         if offset
             .checked_add(bytes.len())
             .is_none_or(|end| end > self.size)
         {
             return Err("buffer write extent".into());
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.vk.deferred() {
+            self.vk
+                .batch
+                .lock()
+                .map_err(|_| "batch poisoned")?
+                .commands
+                .push(Command::Upload {
+                    buffer: self.buffer,
+                    offset: offset as u64,
+                    bytes: bytes.to_vec(),
+                });
+            return Ok(());
         }
         // SAFETY: mapped extent and source are checked, copy is synchronous, then unmapped.
         unsafe {
@@ -1107,48 +1439,6 @@ impl<'a> Buffer<'a> {
     }
     /// Compare exact page bytes, then map once and upload only changed pages.
     /// No hash collision or unreported guest write can make a page look clean.
-    pub fn write_changes(
-        &mut self,
-        offset: usize,
-        bytes: &[u8],
-        previous: &[u8],
-    ) -> Result<usize, String> {
-        if offset
-            .checked_add(bytes.len())
-            .is_none_or(|end| end > self.size)
-        {
-            return Err("buffer diff extent".into());
-        }
-        let changed: Vec<_> = bytes
-            .chunks(16384)
-            .enumerate()
-            .filter_map(|(i, new)| {
-                (previous.get(i * 16384..i * 16384 + new.len()) != Some(new))
-                    .then_some((i * 16384, new))
-            })
-            .collect();
-        if changed.is_empty() {
-            return Ok(0);
-        }
-        let copied = changed.iter().map(|(_, b)| b.len()).sum();
-        // SAFETY: all ranges are bounded above and caller has completed GPU work.
-        unsafe {
-            let p = self
-                .vk
-                .device
-                .map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-                .map_err(err("map diff"))?;
-            for (at, data) in changed {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    p.cast::<u8>().add(offset + at),
-                    data.len(),
-                );
-            }
-            self.vk.device.unmap_memory(self.memory);
-        }
-        Ok(copied)
-    }
     pub fn read(&mut self, offset: usize, bytes: &mut [u8]) -> Result<(), String> {
         if offset
             .checked_add(bytes.len())
@@ -1186,7 +1476,7 @@ impl Drop for Buffer<'_> {
                 };
                 if let Some(old) = cache.replace(raw) {
                     unsafe {
-                        old.destroy(&self.vk.device);
+                        self.vk.retire_heap(old);
                     }
                 }
                 return;
@@ -1201,66 +1491,76 @@ impl Drop for Buffer<'_> {
 impl Drop for Vk {
     fn drop(&mut self) {
         unsafe {
-            // Every submitted draw completed synchronously, or the process
-            // exited with retained ownership at the completion boundary.
+            // Every submitted batch completed, or the process exited with
+            // retained ownership at the completion boundary. Unsubmitted owners
+            // must also be retired before destroying their device.
+            if let Ok(batch) = self.batch.get_mut() {
+                batch.commands.clear();
+                batch.owners.clear();
+                batch.depth = None;
+                for target in batch.retired_targets.drain(..) {
+                    target.destroy(&self.device);
+                }
+                for heap in batch.retired.drain(..) {
+                    heap.destroy(&self.device);
+                }
+            }
             if let Some(heap) = self.heap_cache.get_mut().ok().and_then(Option::take) {
                 heap.destroy(&self.device);
             }
             if let Some(target) = self.target_cache.get_mut().ok().and_then(Option::take) {
                 target.destroy(&self.device);
             }
+            if let Ok(textures) = self.textures.get_mut() {
+                *textures = texture::Textures::default();
+            }
+            if let Ok(cache) = self.pipelines.get_mut() {
+                if let Err(error) = cache.save(&self.device) {
+                    eprintln!("opgpu: pipeline cache save failed: {error}");
+                }
+                cache.destroy(&self.device);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
     }
 }
-struct Objects<'a> {
-    gpu: &'a Vk,
+struct Objects {
+    device: ash::Device,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     renderpass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-    shaders: Vec<vk::ShaderModule>,
     pool: vk::CommandPool,
     fence: vk::Fence,
     in_flight: bool,
 }
-impl<'a> Objects<'a> {
-    fn new(gpu: &'a Vk) -> Self {
+impl Objects {
+    fn new(gpu: &Vk) -> Self {
         Self {
-            gpu,
+            device: gpu.device.clone(),
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
             renderpass: vk::RenderPass::null(),
             framebuffer: vk::Framebuffer::null(),
-            layout: vk::PipelineLayout::null(),
-            pipeline: vk::Pipeline::null(),
-            shaders: Vec::new(),
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             in_flight: false,
         }
     }
 }
-impl Drop for Objects<'_> {
+impl Drop for Objects {
     fn drop(&mut self) {
         unsafe {
-            let d = &self.gpu.device;
+            let d = &self.device;
             if self.in_flight {
                 // Also fail-stop if an unexpected unwind reaches this guard.
                 fatal_in_flight(vk::Result::NOT_READY);
             }
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.pool, None);
-            d.destroy_pipeline(self.pipeline, None);
-            for s in &self.shaders {
-                d.destroy_shader_module(*s, None);
-            }
-            d.destroy_pipeline_layout(self.layout, None);
             d.destroy_framebuffer(self.framebuffer, None);
             d.destroy_render_pass(self.renderpass, None);
             d.destroy_image_view(self.view, None);
@@ -1294,7 +1594,7 @@ struct CachedImage {
     framebuffer: vk::Framebuffer,
 }
 impl CachedImage {
-    fn take(o: &mut Objects<'_>) -> Self {
+    fn take(o: &mut Objects) -> Self {
         Self {
             image: std::mem::replace(&mut o.image, vk::Image::null()),
             memory: std::mem::replace(&mut o.memory, vk::DeviceMemory::null()),
@@ -1596,6 +1896,10 @@ mod tests {
                 submission: Default::default(),
                 heap_cache: Default::default(),
                 target_cache: Default::default(),
+                textures: Default::default(),
+                sampled_formats: Default::default(),
+                pipelines: Mutex::new(PipelineStore::empty_for_teardown_test()),
+                batch: Mutex::new(Batch::default()),
                 bda,
                 name: String::new(),
                 fragment_quads: false,

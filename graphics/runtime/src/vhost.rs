@@ -27,6 +27,11 @@ pub const MAX_COMMAND: usize = 16 + 32 + 128 * 16;
 /// SET_MEM_TABLE; the worker holds its read lock for this entire borrowed call.
 pub struct RamBacking<'a>(pub &'a GuestRam);
 impl Backing for RamBacking<'_> {
+    fn read_changed(&self, id: u32, off: u64, out: &mut [u8]) -> Result<bool, String> {
+        self.check(id, off, out.len(), false)?;
+        self.0.read_changed(off, out)
+    }
+
     fn check(&self, id: u32, off: u64, n: usize, _: bool) -> Result<(), String> {
         if id != 0 {
             return Err("only logical RAM backing 0 is supported".into());
@@ -106,6 +111,7 @@ struct Events {
     capture_ib_faults: bool,
     ib_faults: Vec<crate::executor::IbFault>,
     label_writes: Vec<crate::executor::LabelWrite>,
+    log_us: u64,
 }
 impl Sink for Events {
     fn label_write(&mut self, write: crate::executor::LabelWrite) {
@@ -128,10 +134,15 @@ impl Sink for Events {
                 "skipped_no_draw" | "fault" | "cpu_shared_memory_barrier"
             )
         {
+            let started = std::time::Instant::now();
             println!("opgpu: {log:?}");
+            self.log_us += started.elapsed().as_micros() as u64;
         }
     }
 }
+
+/// Diagnostic threshold, never a work limit or a reason to skip/complete work.
+pub const PIPELINE_COMPILE_WARN_THRESHOLD: u64 = 8;
 
 pub struct Session<C = HostClock> {
     pub runtime: Runtime,
@@ -151,10 +162,12 @@ pub struct Session<C = HostClock> {
 impl<C: Clock> Session<C> {
     pub fn new(clock: C) -> Self {
         let mut runtime = Runtime::default();
-        // At most one LABEL per executed dword, plus completion/error. This
-        // reserves the entire output bound *before* any side effect. Cache 64
-        // such results with original event sequences; never truncate events.
-        runtime.limits.max_dwords = MAX_EVENTS as u64 - 1;
+        // Bound event traffic independently of work. R10 submit 564 has 16,493
+        // root dwords but only 81 labels: charging state/NOP dwords against
+        // event slots falsely withheld its final interrupt. The executor checks
+        // this label limit before each store, leaving one completion/Error slot.
+        // Cache 64 bounded results with original sequences; never truncate them.
+        runtime.limits.max_labels = MAX_EVENTS as u64 - 1;
         Self {
             runtime,
             capture: None,
@@ -258,6 +271,7 @@ impl<C: Clock> Session<C> {
             capture_ib_faults: self.capture.is_some(),
             ib_faults: Vec::new(),
             label_writes: Vec::new(),
+            log_us: 0,
         };
         // Read-only presentation has its own RAM snapshot. Retiring mappings
         // must drain just the memory read, never disk I/O or window work.
@@ -266,6 +280,21 @@ impl<C: Clock> Session<C> {
                 presenter.invalidate();
             }
         }
+        if let Some(d) = &mut self.runtime.draws {
+            d.verbose = self.verbose;
+        }
+        let draw_before = self.runtime.draws.as_ref().map(|d| {
+            (
+                d.phase_stats(),
+                d.pipeline_stats(),
+                d.mirror_stats,
+                d.sync_points,
+                d.mirror_uploaded_bytes,
+                d.resource_drains,
+                d.executed,
+                d.host_stats(),
+            )
+        });
         let execute_start = std::time::Instant::now();
         let result = if matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40) {
             dump::execute_message(
@@ -291,6 +320,7 @@ impl<C: Clock> Session<C> {
         if h.ty == 0x30 {
             self.diagnostics.execution(execute_us);
         }
+        let summary_log_started = std::time::Instant::now();
         // Bounded startup proof at normal verbosity. These events were produced
         // in packet order after their fenced work; frame delivery is still done
         // by the ordinary pending/receive path below, never a draw-specific ACK.
@@ -318,6 +348,61 @@ impl<C: Clock> Session<C> {
                 .iter()
                 .any(|event| matches!(event, Event::SubmitComplete { .. }));
             println!("opgpu: submit events ctx={ctx} submit={submit_id} us={execute_us} labels(va,value,width,int_sel)={labels:x?} submit_complete={complete} result={}", if result.is_ok() { "ok" } else { "error" });
+        }
+        if h.ty == 0x30 {
+            if let (
+                Some((old, old_p, old_m, old_sync, old_upload, old_resource, old_draws, old_host)),
+                Some(d),
+            ) = (draw_before, self.runtime.draws.as_ref())
+            {
+                let phases = d.phase_stats();
+                let pipelines = d.pipeline_stats();
+                println!(
+                    "opgpu: phase=textures ctx={ctx} submit={submit_id} host={:?} cpu={:?} buffers={:?}",
+                    d.texture_stats(),
+                    d.native_texture_stats(), d.buffer_stats
+                );
+                let created = pipelines.pipelines_created - old_p.pipelines_created;
+                if created > PIPELINE_COMPILE_WARN_THRESHOLD {
+                    eprintln!("opgpu: warning: submit compiles many pipelines ctx={ctx} submit={submit_id} created={created} threshold={PIPELINE_COMPILE_WARN_THRESHOLD} compile_us={}", pipelines.compile_us-old_p.compile_us);
+                }
+                if created != 0 {
+                    println!("opgpu: phase=cache_key_fields ctx={ctx} submit={submit_id} pipelines={:?} translations={:?}", d.pipeline_key_histogram(), d.translation_key_histogram());
+                }
+                if d.mirror_stats.wide_draws != old_m.wide_draws {
+                    println!(
+                        "opgpu: phase=mirror ctx={ctx} submit={submit_id} wide_reasons_total={:?}",
+                        d.mirror_wide_reasons
+                    );
+                }
+                let host = d.host_stats();
+                let tiling_us = host.tiling_us - old_host.tiling_us;
+                let refresh_us = host.refresh_us - old_host.refresh_us;
+                let log_us = host.log_us - old_host.log_us + events.log_us;
+                let writeback_us = host.writeback_us - old_host.writeback_us;
+                let measured_us = tiling_us
+                    + refresh_us
+                    + log_us
+                    + writeback_us
+                    + (phases.staging_us - old.staging_us)
+                    + (phases.record_us - old.record_us)
+                    + (phases.wait_us - old.wait_us)
+                    + (phases.readback_us - old.readback_us)
+                    + (pipelines.compile_us - old_p.compile_us);
+                // Explicit remainder: program/descriptor decoding, allocation,
+                // resource planning and CP work are not hidden in GPU waits.
+                let other_us = execute_us.saturating_sub(u128::from(measured_us));
+                let phase_overlap_us = u128::from(measured_us).saturating_sub(execute_us);
+                let summary_log_us = summary_log_started.elapsed().as_micros();
+                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} staging_us={} record_us={} wait_us={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={}",
+                    d.executed-old_draws,pipelines.pipelines_created-old_p.pipelines_created,pipelines.distinct_keys,pipelines.pipeline_hits-old_p.pipeline_hits,pipelines.compile_us-old_p.compile_us,
+                    phases.fence_waits-old.fence_waits,phases.command_buffers-old.command_buffers,d.sync_points-old_sync,d.resource_drains-old_resource,phases.recovery_waits-old.recovery_waits,
+                    d.mirror_stats.refreshed_bytes-old_m.refreshed_bytes,d.mirror_uploaded_bytes-old_upload,
+                    d.mirror_stats.reused_bytes-old_m.reused_bytes,d.mirror_stats.checked_pieces-old_m.checked_pieces,d.mirror_stats.changed_pieces-old_m.changed_pieces,d.mirror_stats.bounded_draws-old_m.bounded_draws,d.mirror_stats.wide_draws-old_m.wide_draws,
+                    phases.staging_us-old.staging_us,phases.record_us-old.record_us,phases.wait_us-old.wait_us,phases.readback_us-old.readback_us,
+                    host.target_written_bytes-old_host.target_written_bytes,
+                    host.unchanged_publications-old_host.unchanged_publications);
+            }
         }
         if self.verbose && h.ty == 0x30 {
             println!(
@@ -401,6 +486,17 @@ impl<C: Clock> Session<C> {
                 println!(
                     "opgpu: draws executed={} refusals={:?} shader_refusals={:?} textured_executed={}",
                     draws.executed, draws.refusals, draws.shader_refusals, draws.textured_executed
+                );
+                println!(
+                    "opgpu: draw cache pipelines={:?} translations={:?}",
+                    draws.pipeline_stats(),
+                    draws.translation_stats()
+                );
+                println!(
+                    "opgpu: draw phases batch={:?} mirror={:?} sync_points={}",
+                    draws.phase_stats(),
+                    draws.mirror_stats,
+                    draws.sync_points
                 );
                 println!("opgpu: draw transfers target_loads={} target_readbacks={} mirror_uploaded_bytes={} feedback_retries={}", draws.target_loads, draws.target_readbacks, draws.mirror_uploaded_bytes, draws.feedback_retries);
             }
@@ -533,7 +629,7 @@ impl<C: Clock + Send> Backend for Session<C> {
         if draws_enabled {
             self.runtime.draws = Some(Default::default());
         }
-        self.runtime.limits.max_dwords = MAX_EVENTS as u64 - 1;
+        self.runtime.limits.max_labels = MAX_EVENTS as u64 - 1;
         self.event_seq = 0;
         self.admission.get_mut().unwrap().clear();
         self.history.clear();
@@ -548,9 +644,23 @@ impl<C: Clock + Send> Backend for Session<C> {
         }
         println!("opgpu: stopped summary {:?}", self.diagnostics);
         if let Some(draws) = &self.runtime.draws {
+            if let Err(error) = draws.save_pipeline_cache() {
+                eprintln!("opgpu: pipeline cache save failed: {error}");
+            }
             println!(
                 "opgpu: draws executed={} refusals={:?} shader_refusals={:?} textured_executed={}",
                 draws.executed, draws.refusals, draws.shader_refusals, draws.textured_executed
+            );
+            println!(
+                "opgpu: draw cache pipelines={:?} translations={:?}",
+                draws.pipeline_stats(),
+                draws.translation_stats()
+            );
+            println!(
+                "opgpu: draw phases batch={:?} mirror={:?} sync_points={}",
+                draws.phase_stats(),
+                draws.mirror_stats,
+                draws.sync_points
             );
             println!("opgpu: draw transfers target_loads={} target_readbacks={} mirror_uploaded_bytes={} feedback_retries={}", draws.target_loads, draws.target_readbacks, draws.mirror_uploaded_bytes, draws.feedback_retries);
             println!("opgpu: draw packets {:?}", draws.draws_by_packet);
@@ -592,6 +702,11 @@ mod tests {
         session.runtime.draws = Some(Default::default());
         session.reset();
         assert!(session.runtime.draws.is_some());
+        assert_eq!(
+            session.runtime.limits.max_dwords,
+            crate::executor::Limits::default().max_dwords
+        );
+        assert_eq!(session.runtime.limits.max_labels, MAX_EVENTS as u64 - 1);
         session.runtime.draws = None;
         session.reset();
         assert!(session.runtime.draws.is_none());
@@ -738,6 +853,122 @@ mod tests {
             }
         }
         (r, s, submit)
+    }
+
+    fn event_budget_fixture(words: &[u32]) -> (GuestRam, Session<Time>, Vec<u8>) {
+        use crate::{Ib, Map, Submit, GPU_READ, GPU_WRITE};
+        let r = ram();
+        let mut s = Session::new(Time);
+        s.runtime.create(1).unwrap();
+        for (va, size, backing_offset) in [
+            (0x400000, words.len() as u64 * 4, 0x10000),
+            (0x500000, 8, 0x8000),
+        ] {
+            s.runtime
+                .mappings
+                .map(
+                    1,
+                    Map {
+                        va,
+                        size,
+                        attr: GPU_READ | GPU_WRITE,
+                        backing: 0,
+                        backing_offset,
+                    },
+                )
+                .unwrap();
+        }
+        r.write(0x10000, &opgpu_pm4::words::to_bytes(words))
+            .unwrap();
+        let submit = dump::submit_message(
+            &Submit {
+                ctx: 1,
+                queue: 0,
+                submit_id: 1,
+                flip_token: 0,
+                flags: 0,
+                ibs: vec![Ib {
+                    va: 0x400000,
+                    dwords: words.len() as u32,
+                    kind: 0,
+                }],
+            },
+            1,
+        );
+        // This test deliberately fills the event bound; suppress the startup
+        // proof that would print the entire label list at normal verbosity.
+        s.diagnostics.submits = 4;
+        (r, s, submit)
+    }
+
+    #[test]
+    fn state_dwords_do_not_spend_label_event_slots() {
+        use opgpu_pm4::{
+            header::{pkt3, PKT2_NOP_PAD},
+            opcode,
+        };
+        let mut words = vec![PKT2_NOP_PAD; MAX_EVENTS + 100];
+        words.extend([
+            pkt3(opcode::EVENT_WRITE_EOP, 4, false),
+            0x514,
+            0x500000,
+            (2 << 29) | (2 << 24),
+            99,
+            0,
+        ]);
+        let (r, mut s, submit) = event_budget_fixture(&words);
+        let events = s.command(&r, &submit);
+        assert_eq!(events.len(), 2);
+        assert_eq!(Header::parse(&events[0]).unwrap().ty, 0x50);
+        assert_eq!(&events[0][40..44], &2u32.to_le_bytes());
+        assert_eq!(Header::parse(&events[1]).unwrap().ty, 0x51);
+        assert_eq!(u32at(&r, 0x8000), 99);
+        assert_eq!(
+            s.command(&r, &submit),
+            events,
+            "dedup keeps the original complete event list"
+        );
+    }
+
+    #[test]
+    fn full_label_event_budget_reports_error_without_an_unreported_store() {
+        use opgpu_pm4::{header::pkt3, opcode};
+        let mut words = Vec::new();
+        for value in 0..MAX_EVENTS as u32 {
+            words.extend([
+                pkt3(opcode::EVENT_WRITE_EOP, 4, false),
+                0x514,
+                0x500000,
+                1 << 29,
+                value,
+                0,
+            ]);
+        }
+        let (r, mut s, submit) = event_budget_fixture(&words);
+        let events = s.command(&r, &submit);
+        assert_eq!(events.len(), MAX_EVENTS);
+        assert!(events[..MAX_EVENTS - 1]
+            .iter()
+            .all(|e| Header::parse(e).unwrap().ty == 0x50));
+        assert_eq!(Header::parse(events.last().unwrap()).unwrap().ty, 0x5f);
+        assert_eq!(u32at(&r, 0x8000), MAX_EVENTS as u32 - 2);
+        assert_eq!(
+            s.command(&r, &submit),
+            events,
+            "dedup neither loses labels nor repeats stores"
+        );
+        // The cap is per submit. A real later EOP still writes and reports its
+        // completion on the same context after the bounded failure.
+        r.write(0x10010, &99u32.to_le_bytes()).unwrap();
+        let mut next = submit;
+        next[12..16].copy_from_slice(&2u32.to_le_bytes());
+        next[24..32].copy_from_slice(&2u64.to_le_bytes());
+        next[56..60].copy_from_slice(&6u32.to_le_bytes());
+        let recovered = s.command(&r, &next);
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(Header::parse(&recovered[0]).unwrap().ty, 0x50);
+        assert_eq!(Header::parse(&recovered[1]).unwrap().ty, 0x51);
+        assert_eq!(u32at(&r, 0x8000), 99);
     }
     fn u32at(r: &GuestRam, at: u64) -> u32 {
         let mut b = [0; 4];

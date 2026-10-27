@@ -806,15 +806,18 @@ impl<'a> Ctx<'a> {
     /// loop for ever where the interpreter ended (the program function returns; the
     /// ABI's end still runs, and is not meaningful then: [`HostAbi::end`]).
     pub fn fault_stop(&mut self, fault: crate::abi::Fault, o: usize, when: Word) -> CResult<()> {
-        self.abi
-            .fault(&mut self.s, fault, o, when)
-            .map_err(abi(Some(o)))?;
         let (stop, go) = (self.s.b.id(), self.s.b.id());
         self.s
             .b
             .selection_merge(go, rspirv::spirv::SelectionControl::NONE)?;
         self.s.b.branch_conditional(when, stop, go, [])?;
         self.s.b.begin_block(Some(stop))?;
+        // Record only on the stopping path. Successful accesses do not touch
+        // the invocation's fault accumulator or pass it through a helper.
+        let yes = self.s.boolc(true);
+        self.abi
+            .fault(&mut self.s, fault, o, yes)
+            .map_err(abi(Some(o)))?;
         self.s.b.ret()?;
         self.s.b.begin_block(Some(go))?;
         Ok(())
@@ -844,7 +847,7 @@ impl<'a> Ctx<'a> {
     /// The program's code VA (u64), asked from the ABI once.
     pub fn code_va(&mut self, o: usize) -> CResult<Word> {
         if let Some(va) = self.prog_va {
-            return Ok(self.s.u64c(va));
+            return self.in_entry(|c| c.abi.subroutine_va(&mut c.s, va).map_err(abi(Some(o))));
         }
         if let Some(v) = self.code_va {
             return Ok(v);

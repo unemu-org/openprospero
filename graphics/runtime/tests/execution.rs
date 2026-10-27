@@ -11,6 +11,15 @@ use opgpu_runtime::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+#[path = "support/setup_r11.rs"]
+mod setup_r11;
+
+#[test]
+#[ignore = "requires OPGPU_SETUP_R11_DIR; preceding submits and exact damaged root, no GPU"]
+fn private_setup_r11_predecessors_complete_before_damaged_submit_534() {
+    setup_r11::replay(false);
+}
+
 const IB: u64 = 0x4_000000;
 const LABEL: u64 = 0xff8_000500;
 #[derive(Default)]
@@ -538,6 +547,110 @@ fn unsupported_control_flow_ce_dependencies_dma_and_malformed_packets_terminate(
         assert_failed(&c, 5);
         assert!(labels(&c).is_empty());
     }
+}
+
+#[test]
+fn terminal_ordinary_nop_exhausts_only_the_submitted_extent() {
+    for (count, have) in [(0, 0), (1, 0), (7, 0), (7, 5), (0x3ffe, 5)] {
+        let mut words = write(LABEL, 0x500, &[1]);
+        words.push(pkt3(op::NOP, count, false));
+        // Even valid commands in the partial NOP body must never execute.
+        words.extend(write(LABEL, 0x500, &[99]).into_iter().take(have));
+        let (mut runtime, mut pages, submit) = setup(&words);
+        let mut sink = Capture::default();
+        let sum = runtime
+            .submit(&submit, &mut pages, &mut Time(0), &mut sink)
+            .unwrap();
+        // The mapping ends at the IB boundary, so fetching a missing body fails.
+        assert_eq!(sum.nops, 1);
+        assert_eq!(labels(&sink), [(LABEL, 1, 4, 0)]);
+        assert_eq!(read(&runtime, &pages, 1, LABEL, 4), 1u32.to_le_bytes());
+        assert_eq!(sink.logs.last().unwrap().action, "nop_ib_end");
+        assert!(matches!(
+            sink.events.as_slice(),
+            [
+                Event::Label { int_sel: 0, .. },
+                Event::SubmitComplete { .. }
+            ]
+        ));
+        assert_eq!(submit.ibs[0].dwords as usize, words.len());
+    }
+}
+
+#[test]
+fn truncated_non_nop_and_invalid_nop_headers_still_reject() {
+    for header in [
+        pkt3(op::WRITE_DATA, 3, false),
+        pkt3(op::EVENT_WRITE_EOP, 4, false),
+        pkt3(op::SET_CONTEXT_REG, 1, false),
+        opgpu_pm4::header::pkt0(0x1000, 0), // Opcode-shaped bits in Type-0.
+        pkt3(op::NOP, 0, true),
+        pkt3(op::NOP, 0, false) | 4,
+        pkt3(op::NOP, 0, false) | 8,
+    ] {
+        let (mut runtime, mut pages, submit) = setup(&[header]);
+        let mut sink = Capture::default();
+        assert!(matches!(
+            runtime.submit(&submit, &mut pages, &mut Time(0), &mut sink),
+            Err(Fault::BadPacket { va: IB, .. })
+        ));
+        assert_failed(&sink, 5);
+        assert!(labels(&sink).is_empty());
+    }
+}
+
+#[test]
+fn nop_truncated_root_then_independent_root_executes_eop_interrupt() {
+    for count in [0, 7, 0x3ffe] {
+        let mut words = vec![pkt3(op::NOP, count, false)];
+        words.extend(eop(LABEL, 2, 2, 0x1234_5678_abcd_ef01, false));
+        let (mut runtime, mut pages, mut submit) = setup(&words);
+        submit.ibs[0].dwords = 1;
+        submit.ibs.push(Ib {
+            va: IB + 4,
+            dwords: 6,
+            kind: 0,
+        });
+        let mut sink = Capture::default();
+        runtime
+            .submit(&submit, &mut pages, &mut Time(0), &mut sink)
+            .unwrap();
+        assert_eq!(labels(&sink), [(LABEL, 0x1234_5678_abcd_ef01, 8, 2)]);
+        assert_eq!(
+            read(&runtime, &pages, 1, LABEL, 8),
+            0x1234_5678_abcd_ef01u64.to_le_bytes()
+        );
+        assert!(matches!(
+            sink.events.as_slice(),
+            [
+                Event::Label { int_sel: 2, .. },
+                Event::SubmitComplete { .. }
+            ]
+        ));
+        assert_eq!(
+            sink.logs.iter().map(|l| l.ib_index).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(submit.ibs[0].dwords, 1);
+    }
+}
+
+#[test]
+fn truncated_nop_in_nested_ib_returns_to_the_parent() {
+    let mut words = jump(IB + 40, 1, false, false);
+    words.extend(eop(LABEL, 2, 2, 42, false));
+    words.push(pkt3(op::NOP, 4, false));
+    let (mut runtime, mut pages, mut submit) = setup(&words);
+    submit.ibs[0].dwords = 10;
+    let mut sink = Capture::default();
+    runtime
+        .submit(&submit, &mut pages, &mut Time(0), &mut sink)
+        .unwrap();
+    assert_eq!(labels(&sink), [(LABEL, 42, 8, 2)]);
+    assert_eq!(
+        sink.logs.iter().map(|l| l.depth).collect::<Vec<_>>(),
+        [0, 1, 0]
+    );
 }
 
 #[test]
@@ -1175,6 +1288,45 @@ fn root_acquisition_faults_keep_the_ordered_completed_prefix() {
 }
 
 #[test]
+fn label_budget_precedes_stores_and_preserves_the_completed_prefix() {
+    let mut words = write(LABEL, 0x500, &[1, 2]);
+    words.extend(eop(LABEL + 8, 2, 2, 99, false));
+    for limit in [0, 1, 2, 3] {
+        let (mut runtime, mut pages, submit) = setup(&words);
+        runtime.limits.max_labels = limit;
+        let mut sink = Capture::default();
+        let result = runtime.submit(&submit, &mut pages, &mut Time(0), &mut sink);
+        assert_eq!(labels(&sink).len() as u64, limit);
+        for word in 0..2 {
+            let expected = if word < limit {
+                (word as u32 + 1).to_le_bytes()
+            } else {
+                [0xa5; 4]
+            };
+            assert_eq!(read(&runtime, &pages, 1, LABEL + word * 4, 4), expected);
+        }
+        if limit < 3 {
+            assert!(
+                matches!(result, Err(Fault::BadPacket { ref reason, .. }) if reason == "LABEL event budget exhausted")
+            );
+            assert_failed(&sink, 5);
+            assert_eq!(read(&runtime, &pages, 1, LABEL + 8, 8), [0xa5; 8]);
+            assert!(!sink
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Label { int_sel: 2, .. })));
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(labels(&sink).last(), Some(&(LABEL + 8, 99, 8, 2)));
+            assert!(matches!(
+                sink.events.last(),
+                Some(Event::SubmitComplete { .. })
+            ));
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires OPGPU_IB_FAULT_DIR; actual captured recycling regression, no GPU"]
 fn private_fault_copies_reproduce_recycling_without_segment_reordering() {
     use opgpu_pm4::{packet::Op, Item, Walker};
@@ -1593,7 +1745,7 @@ fn completion_scalar_precedes_immediate_command_storage_reuse() {
 }
 
 #[test]
-#[ignore = "requires OPGPU_SETUP_R4_DIR; admission/consumed/reread generation evidence, strict NOP truncation and recovery; no GPU"]
+#[ignore = "requires OPGPU_SETUP_R4_DIR; admission/consumed/reread generation evidence, bounded NOP exhaustion and recovery; no GPU"]
 fn private_setup_r4_truncated_nop_precedes_execution_and_context_recovers() {
     use opgpu_pm4::{header::PKT3_NOP_PAD, Item, Walker};
     let directory = std::path::PathBuf::from(
@@ -1629,14 +1781,19 @@ fn private_setup_r4_truncated_nop_precedes_execution_and_context_recovers() {
                 .unwrap();
             submit.ibs[0].va = va;
             let mut out = Capture::default();
-            assert!(
-                matches!(runtime.submit(&submit, &mut pages, &mut Time(1000), &mut out), Err(Fault::BadPacket { va: at, .. }) if at == va + 2676)
-            );
-            assert!(matches!(out.events.last(), Some(Event::Error { .. })));
+            runtime
+                .submit(&submit, &mut pages, &mut Time(1000), &mut out)
+                .unwrap();
+            assert!(matches!(
+                out.events.last(),
+                Some(Event::SubmitComplete { .. })
+            ));
+            assert_eq!(out.logs.last().unwrap().action, "nop_ib_end");
             assert!(!out
                 .events
                 .iter()
-                .any(|e| matches!(e, Event::SubmitComplete { .. })));
+                .any(|e| matches!(e, Event::Label { int_sel: 2, .. })));
+            assert_eq!(submit.ibs[0].dwords, 670);
             pages.write(9, 0x100, &to_bytes(&[PKT3_NOP_PAD])).unwrap();
             submit.ibs[0].dwords = 1;
             submit.submit_id += 1;
@@ -1694,7 +1851,7 @@ fn private_setup_r5_generations_reject_replaced_truncated_tail() {
 }
 
 #[test]
-#[ignore = "requires OPGPU_SETUP_R7_DIR; short and complete longer generations already alias at admission; strict rejection remains"]
+#[ignore = "requires OPGPU_SETUP_R7_DIR; short and complete longer generations already alias at admission; walker still reports the truncated extent"]
 fn private_setup_r7_short_descriptor_already_names_the_longer_generation() {
     use opgpu_pm4::{Item, Walker};
     let dir = std::path::PathBuf::from(
@@ -1726,7 +1883,7 @@ fn private_setup_r7_short_descriptor_already_names_the_longer_generation() {
 
 #[test]
 #[ignore = "requires OPGPU_SETUP_R8_DIR; inspect the complete pre-execution MAP dump, no GPU or capture bytes in git"]
-fn private_setup_r8_descriptor_extent_and_withheld_interrupt() {
+fn private_setup_r8_descriptor_extent_and_next_root_interrupt() {
     use opgpu_pm4::{packet::Op, Item, Walker};
     let dir = std::path::PathBuf::from(
         std::env::var_os("OPGPU_SETUP_R8_DIR").expect("set OPGPU_SETUP_R8_DIR"),
@@ -1831,29 +1988,34 @@ fn private_setup_r8_descriptor_extent_and_withheld_interrupt() {
         flags: 0,
         ibs,
     };
-    // Synchronization-only replay still performs real ordered label writes.
-    // Verify the withheld fence through the executor, not just packet listing.
-    assert!(
-        matches!(runtime.submit(&job, &mut pages, &mut Time(1000), &mut sink),
-        Err(Fault::BadPacket { va, .. }) if va == ib.va + 2676)
-    );
-    assert!(matches!(sink.events.last(), Some(Event::Error { .. })));
-    assert!(!sink.events.iter().any(|e| matches!(
-        e,
-        Event::SubmitComplete { .. } | Event::Label { int_sel: 2, .. }
-    )));
+    // The short root exhausts at its NOP; only the independent root 11
+    // supplies completion. The longer same-address generation is never fetched.
+    runtime
+        .submit(&job, &mut pages, &mut Time(1000), &mut sink)
+        .unwrap();
+    assert!(matches!(
+        sink.events.last(),
+        Some(Event::SubmitComplete { submit_id: 524, .. })
+    ));
     assert_eq!(
+        sink.events
+            .iter()
+            .filter(|e| matches!(e, Event::Label { int_sel: 2, .. }))
+            .count(),
+        1
+    );
+    assert_ne!(
         read(&runtime, &pages, 2, completion_va, 8),
         completion_before
     );
-    eprintln!("submit 524: root 5 has the exact admitted 670-dword extent, but the same pre-execution MAP snapshot already holds a complete 1330-dword generation; the only int_sel=2 EOP is in withheld root 11");
+    assert_eq!(job.ibs[5].dwords, 670);
 }
 
 #[test]
-fn submitted_extent_is_not_grown_from_a_longer_same_address_descriptor() {
+fn submitted_non_nop_extent_is_not_grown_from_a_longer_same_address_descriptor() {
     let mut words = eop(LABEL, 1, 0, 1, false);
     let short_dw = words.len() as u32 + 1;
-    words.extend(packet(op::NOP, &[0]));
+    words.extend(packet(op::SET_CONTEXT_REG, &[0x10, 0]));
     words.extend(eop(LABEL + 8, 1, 2, 2, false));
     let (mut runtime, mut pages, mut submit) = setup(&words);
     let complete = submit.ibs[0];
@@ -1886,4 +2048,169 @@ fn submitted_extent_is_not_grown_from_a_longer_same_address_descriptor() {
         sink.events.last(),
         Some(Event::SubmitComplete { .. })
     ));
+}
+
+#[test]
+#[ignore = "requires OPGPU_SETUP_R10_DIR; actual submit 564 crosses the former live work/event limit, no GPU"]
+fn private_setup_r10_submit_564_exceeds_old_live_limit_without_a_loop() {
+    use opgpu_pm4::{Item, Walker};
+    use opgpu_vhost::proto::Message;
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("OPGPU_SETUP_R10_DIR").expect("set OPGPU_SETUP_R10_DIR"),
+    );
+    let dump =
+        Dump::decode(&std::fs::read(dir.join("draw-textures-05.opgpdump")).unwrap()).unwrap();
+    let ibs = dump
+        .records
+        .iter()
+        .find_map(|r| match r {
+            Record::Message(b) => match Message::parse(b) {
+                Some(Ok((
+                    _,
+                    Message::Submit {
+                        submit_id: 564,
+                        packets,
+                        ..
+                    },
+                ))) => Some(packets),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(ibs.len(), 24);
+    assert_eq!(
+        ibs.iter().map(|ib| u64::from(ib.dwords)).sum::<u64>(),
+        16_493
+    );
+    assert_eq!((ibs[1].va, ibs[1].dwords), (0xff8000000, 256));
+    assert_eq!((ibs[22].va, ibs[22].dwords), (0xff8000000, 256));
+    for old_limit in [true, false] {
+        let mut runtime = Runtime::default();
+        runtime.limits = opgpu_runtime::vhost::Session::new(Time(0)).runtime.limits;
+        assert_eq!(runtime.limits.max_dwords, 1 << 22);
+        if old_limit {
+            runtime.limits.max_dwords = opgpu_runtime::vhost::MAX_EVENTS as u64 - 1;
+        }
+        let mut pages = PageImages::default();
+        let mut sink = Capture::default();
+        let result = dump.replay(&mut runtime, &mut pages, &mut Time(1_000_000), &mut sink);
+        if old_limit {
+            assert!(
+                matches!(result, Err(Fault::BadPacket { va: 0xff8000000, ref reason }) if reason.contains("IB dword budget exhausted"))
+            );
+            assert!(
+                matches!(sink.events.last(), Some(Event::Error { submit_id: 564, fault, .. }) if fault.code() == 5)
+            );
+            assert!(!sink
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::SubmitComplete { submit_id: 564, .. })));
+            assert_eq!(runtime.last_summary.labels, 80);
+            assert!(!sink
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Label { int_sel: 2, .. })));
+        } else {
+            result.unwrap();
+            assert_eq!(runtime.last_summary.labels, 81);
+            assert_eq!(runtime.last_summary.faults, 0);
+            assert_eq!(labels(&sink).iter().filter(|l| l.3 == 2).count(), 1);
+            assert_eq!(
+                labels(&sink).last(),
+                Some(&(0xff8000608, clock::ticks(1_000_000).unwrap(), 8, 2))
+            );
+            assert!(matches!(
+                sink.events.last(),
+                Some(Event::SubmitComplete {
+                    ctx: 2,
+                    submit_id: 564
+                })
+            ));
+        }
+        for ib in &ibs {
+            let bytes = read(&runtime, &pages, 2, ib.va, ib.dwords as usize * 4);
+            for item in Walker::new(&bytes, ib.va) {
+                assert!(
+                    item.jump().is_none(),
+                    "no indirect calls/chains in the actual admitted roots"
+                );
+                assert!(!matches!(
+                    item,
+                    Item::Truncated { .. } | Item::TrailingBytes { .. }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires OPGPU_SETUP_R10_DIR; submit 565 already contains submit 564's stale timestamp at admission, no GPU"]
+fn private_setup_r10_submit_565_is_corrupt_at_admission_after_564() {
+    use opgpu_pm4::{Header, PacketType, Walker};
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("OPGPU_SETUP_R10_DIR").expect("set OPGPU_SETUP_R10_DIR"),
+    );
+    let admission = std::fs::read(dir.join("fault-00-admission.bin")).unwrap();
+    let consumed = std::fs::read(dir.join("fault-00-consumed.bin")).unwrap();
+    let reread = std::fs::read(dir.join("fault-00-reread.bin")).unwrap();
+    assert_eq!(admission.len(), 1576 * 4);
+    assert!(admission == std::fs::read(dir.join("fault-00-generation-009.bin")).unwrap());
+    // Only the early timestamp changes before consumption; the bad tail was
+    // already admitted. A later CPU reread is diagnostic, never replacement PM4.
+    assert!(admission[..32] == consumed[..32]);
+    assert!(admission[40..] == consumed[40..]);
+    let number = |row: &str, key: &str| -> u64 {
+        row.split(&format!("\"{key}\":"))
+            .nth(1)
+            .unwrap()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let provenance = std::fs::read_to_string(dir.join("ib-write-provenance.jsonl")).unwrap();
+    let origin = provenance
+        .lines()
+        .find(|row| number(row, "ib_offset") == 5288 && row.contains("\"matches_admission\":true"))
+        .unwrap();
+    assert_eq!(number(origin, "writer_submit"), 564);
+    assert_eq!(number(origin, "packet_va"), 0x1000000500 + 5296);
+    assert_eq!(number(origin, "width"), 8);
+    let timestamp = number(origin, "value");
+    assert_eq!(
+        u64::from_le_bytes(admission[5288..5296].try_into().unwrap()),
+        timestamp
+    );
+    let bad = Header(u32::from_le_bytes(
+        admission[5292..5296].try_into().unwrap(),
+    ));
+    assert_eq!(bad.packet_type(), PacketType::Type0);
+    assert_eq!(bad.type0_base(), 1);
+    let restored = Header(u32::from_le_bytes(reread[5288..5292].try_into().unwrap()));
+    assert_eq!(restored.packet_type(), PacketType::Type3);
+    assert_eq!(restored.opcode(), op::NOP);
+    assert!(!Walker::new(&reread, 0x1000000500).any(|i| i.is_terminal()));
+    let dump =
+        Dump::decode(&std::fs::read(dir.join("draw-textures-06.opgpdump")).unwrap()).unwrap();
+    let mut runtime = Runtime::default();
+    runtime.limits = opgpu_runtime::vhost::Session::new(Time(0)).runtime.limits;
+    let mut pages = PageImages::default();
+    let mut sink = Capture::default();
+    assert!(
+        matches!(dump.replay(&mut runtime, &mut pages, &mut Time(1_000_000), &mut sink),
+        Err(Fault::BadPacket { va, .. }) if va == 0x1000000500 + 5292)
+    );
+    assert!(
+        matches!(sink.events.last(), Some(Event::Error { submit_id: 565, fault, .. }) if fault.code() == 5)
+    );
+    assert!(!sink
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::SubmitComplete { submit_id: 565, .. })));
+    assert!(!sink
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Label { int_sel: 2, .. })));
 }

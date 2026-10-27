@@ -20,12 +20,20 @@
 //! independent transport checks. Display completion has optional async scanout.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+extern crate self as opgpu_runtime;
+#[cfg(test)]
+#[path = "../tests/support/capture_states.rs"]
+mod capture_states;
+
+pub mod buffer_ranges;
 pub mod capture;
 pub mod clock;
 pub mod display;
 pub mod draw;
 pub mod dump;
 pub mod executor;
+mod feedback;
 pub mod fixture;
 pub mod memory;
 mod mirror;
@@ -80,3 +88,5 @@ impl std::fmt::Display for Fault {
     }
 }
 impl std::error::Error for Fault {}
+
+pub mod native_textures;

@@ -175,7 +175,7 @@ fn malformed_submit_reports_error_and_same_context_can_submit_and_flip_again() {
     let mut pages = PageImages::default();
     let va = 0x200000;
     pages
-        .insert(9, 0, to_bytes(&[pkt3(opcode::NOP, 0, false)]))
+        .insert(9, 0, to_bytes(&[pkt3(opcode::WRITE_DATA, 3, false)]))
         .unwrap();
     runtime
         .mappings

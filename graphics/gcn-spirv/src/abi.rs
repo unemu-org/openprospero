@@ -286,14 +286,65 @@ pub trait State {
 /// the block the recompiler has selected in [`Spv::b`]; `begin` and `entry` run outside
 /// any function.
 pub trait HostAbi {
-    /// Draw-time catalogue of admitted raw T#/S# values, copied into the compilation
-    /// key. The shader still reads and compares its SGPR words on every MIMG. Memory
-    /// remains the guest mirror accessed through `mem_word`; there are no VkImages.
+    /// A scalar/vector buffer word with its base SGPR slot. Graphics may use a
+    /// host-resolved contiguous mirror range; misses must preserve mem_word's
+    /// exact mapping/permission/fault contract. Other ABIs retain that path.
+    fn buffer_word(
+        &mut self,
+        spv: &mut Spv,
+        va: Word,
+        access: Access,
+        _first: u8,
+    ) -> Result<Word, AbiError> {
+        self.mem_word(spv, va, access)
+    }
+    /// A CPU-admitted native combined image sampler for this exact catalogue
+    /// pair. None keeps the software path. Implementations key this selection
+    /// and retain upload/descriptor owners through confirmed draw completion.
+    fn native_image(
+        &mut self,
+        _spv: &mut Spv,
+        _site: usize,
+        _resource: usize,
+        _sampler: usize,
+    ) -> Result<Option<Word>, AbiError> {
+        Ok(None)
+    }
+    /// Draw-time catalogue of admitted T#/S# values. An ABI can specialize the
+    /// structural classes and supply values through image_parameter; the default
+    /// embeds them. The shader compares its SGPR words on every MIMG. Memory
+    /// uses the guest mirror through `mem_word`, unless native_image supplies
+    /// the separately admitted native route for that exact pair.
     /// See `image::Resource::new` and `image::Sampler::new` for admission errors.
     fn images(&mut self, _offset: usize) -> Result<crate::image::Bindings, AbiError> {
         Err(AbiError::Unsupported(
             "image descriptor catalogue (port 8e)",
         ))
+    }
+
+    /// One word of a CPU-admitted image parameter record. Default ABIs keep
+    /// static specialization; graphics loads the per-draw private buffer.
+    fn image_parameter(
+        &mut self,
+        spv: &mut Spv,
+        _site: usize,
+        _word: usize,
+        value: u32,
+    ) -> Result<Word, AbiError> {
+        Ok(spv.u32c(value))
+    }
+
+    /// Register the ordered admitted targets before translating a program.
+    fn prepare_subroutines(&mut self, _addresses: &[u64]) -> Result<(), AbiError> {
+        Ok(())
+    }
+    /// Use runtime subroutine targets instead of specializing candidate addresses.
+    fn dynamic_subroutines(&self) -> bool {
+        false
+    }
+    /// Address of an admitted subroutine; graphics supplies an ordered target table.
+    fn subroutine_va(&mut self, spv: &mut Spv, va: u64) -> Result<Word, AbiError> {
+        Ok(spv.u64c(va))
     }
 
     /// Broadcast a u32 from quad member `member` (0..3). The ABI must guarantee

@@ -10,8 +10,10 @@
 //! Precision choices not fixed by published GFX7 sources are explicitly ASSUMED.
 
 mod address;
+mod native;
 mod resource;
 mod sampling;
+pub use native::{native_format, NativeFormat, SampleType};
 pub use resource::{AdmissionError, Bindings, Resource, Sampler};
 
 use crate::{
@@ -114,11 +116,10 @@ fn fop(s: &mut Spv, op: Op, a: Word, b: Word) -> R<Word> {
     s.b.decorate(v, rspirv::spirv::Decoration::NoContraction, []);
     Ok(v)
 }
-fn matches(s: &mut Spv, values: &[Word], words: &[u32]) -> R<Word> {
+fn matches(s: &mut Spv, values: &[Word], words: &[Word]) -> R<Word> {
     let mut yes = s.boolc(values.len() == words.len());
     for (&v, &w) in values.iter().zip(words) {
-        let k = s.u32c(w);
-        let eq = s.cmp(Op::IEqual, v, k)?;
+        let eq = s.cmp(Op::IEqual, v, w)?;
         yes = and(s, yes, eq)?;
     }
     Ok(yes)
@@ -176,7 +177,8 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             "image derivatives under per-lane control flow",
         ));
     }
-    let bindings = c.abi.images(o).map_err(abi(Some(o)))?;
+    let mut bindings = c.abi.images(o).map_err(abi(Some(o)))?;
+    bindings.assign_parameters();
     if bindings.resources.is_empty() || (!op.load && bindings.samplers.is_empty()) {
         return Err(unsupported(o, i, "empty image descriptor catalogue"));
     }
@@ -248,12 +250,15 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     let z = c.s.u32c(0);
     let mut result = [z; 4];
     let mut found = c.s.boolc(false);
-    for (r, (xy, quad)) in bindings.resources.iter().zip(inputs) {
+    for (ri, (r, (xy, quad))) in bindings.resources.iter().zip(inputs).enumerate() {
         let addr = &addr[..op.addr_count(r)];
         if r.raw.len() != res.len() {
             continue;
         }
-        let rm = matches(&mut c.s, &res, &r.raw)?;
+        let expected: Vec<_> = (0..r.raw.len())
+            .map(|k| r.parameter(c, o, k))
+            .collect::<CResult<_>>()?;
+        let rm = matches(&mut c.s, &res, &expected)?;
         if op.load {
             found = or(&mut c.s, found, rm)?;
             let go = and(&mut c.s, live, rm)?;
@@ -262,13 +267,24 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                 result[k] = c.s.select(u32, rm, got[k], result[k])?;
             }
         } else {
-            for s in &bindings.samplers {
-                let sm = matches(&mut c.s, &samp, &s.words())?;
+            for (si, s) in bindings.samplers.iter().enumerate() {
+                let expected: Vec<_> = (0..4)
+                    .map(|k| s.parameter(c, o, k))
+                    .collect::<CResult<_>>()?;
+                let sm = matches(&mut c.s, &samp, &expected)?;
                 let both = and(&mut c.s, rm, sm)?;
                 found = or(&mut c.s, found, both)?;
                 let go = and(&mut c.s, live, both)?;
                 let q = quad.filter(|_| op.needs_derivatives(r, s));
-                let got = sampling::evaluate(c, o, op, r, Some(s), addr, xy, q, unorm, go)?;
+                let image = c
+                    .abi
+                    .native_image(&mut c.s, o, ri, si)
+                    .map_err(abi(Some(o)))?;
+                let got = if let Some(image) = image {
+                    native::evaluate(c, o, op, r, s, image, addr, xy, unorm, go)?
+                } else {
+                    sampling::evaluate(c, o, op, r, Some(s), addr, xy, q, unorm, go)?
+                };
                 for k in 0..4 {
                     result[k] = c.s.select(u32, both, got[k], result[k])?;
                 }

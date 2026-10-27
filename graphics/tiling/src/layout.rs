@@ -255,11 +255,28 @@ impl Layout {
     }
 
     fn macro_offset(&self, g: MacroGeometry, x: u32, y: u32, slice: u32) -> u64 {
+        self.macro_element_offset(
+            g,
+            x,
+            y,
+            slice,
+            self.element(x, y) * self.surface.element_bytes,
+        )
+    }
+
+    // The element offset is supplied separately so bulk copies resolve the
+    // bank/pipe/split base once per micro-tile plane, never once per pixel.
+    fn macro_element_offset(
+        &self,
+        g: MacroGeometry,
+        x: u32,
+        y: u32,
+        slice: u32,
+        mut element_offset: u32,
+    ) -> u64 {
         let s = self.surface;
-        let bytes = s.element_bytes;
         let b = g.banks;
-        let mut micro_tile_bytes = MICRO_TILE_ELEMENTS * bytes;
-        let mut element_offset = self.element(x, y) * bytes;
+        let mut micro_tile_bytes = MICRO_TILE_ELEMENTS * s.element_bytes;
 
         // Tile split: a micro tile larger than the split is stored as several slices.
         let (slices_per_tile, split_slice) = if micro_tile_bytes > g.tile_split_bytes {
@@ -363,62 +380,77 @@ impl Layout {
             }
             return Ok(());
         }
-        // Within an unsplit 8x8 tile, local element bits occupy disjoint
-        // address bits from the tile base (including pipe/bank insertion).
-        // Precompute contiguous row runs once, then one address calculation per
-        // tile. memcpy handles 16/32-byte display runs instead of per-pixel math.
-        let unsplit = match self.kind {
-            Kind::Macro(g) => 64 * s.element_bytes <= g.tile_split_bytes,
-            Kind::Micro => true,
+        // Every thin micro tile has a fixed element permutation. Tile-split
+        // layouts additionally select a plane with its own bank XOR rotation;
+        // resolving that plane's base independently avoids assuming that its
+        // high address bits can be XORed into another plane's base.
+        let plane_bytes = match self.kind {
+            Kind::Macro(g) => g.tile_split_bytes.min(64 * s.element_bytes),
+            Kind::Micro => 64 * s.element_bytes,
             Kind::Linear => unreachable!(),
         };
-        if unsplit {
-            let origin = self.offset(0, 0, 0) as usize;
-            let local: [[usize; 8]; 8] = std::array::from_fn(|y| {
-                std::array::from_fn(|x| self.offset(x as u32, y as u32, 0) as usize ^ origin)
-            });
-            let runs: [Vec<(usize, usize, usize)>; 8] = std::array::from_fn(|y| {
-                let mut runs = Vec::new();
-                let mut x = 0;
-                while x < 8 {
-                    let start = x;
-                    x += 1;
-                    while x < 8 && local[y][x] == local[y][start] + (x - start) * n {
-                        x += 1;
+        let planes = (64 * s.element_bytes / plane_bytes) as usize;
+        let local: [[(usize, usize); 8]; 8] = std::array::from_fn(|y| {
+            std::array::from_fn(|x| {
+                let element = self.element(x as u32, y as u32) * s.element_bytes;
+                let within = u64::from(element % plane_bytes);
+                let delta = match self.kind {
+                    Kind::Macro(g) => {
+                        (within & 255)
+                            | ((within >> 8) << (8 + log2(g.pipes) + log2(g.banks.banks)))
                     }
-                    runs.push((start, x - start, local[y][start]));
+                    _ => within,
+                };
+                ((element / plane_bytes) as usize, delta as usize)
+            })
+        });
+        // At most eight runs per row. Stack storage removes eight allocations
+        // per conversion; each contiguous run is copied with one memcpy.
+        let mut runs = [[(0usize, 0usize, 0usize, 0usize); 8]; 8];
+        let mut counts = [0; 8];
+        for y in 0..8 {
+            let mut x = 0;
+            while x < 8 {
+                let start = x;
+                let (plane, delta) = local[y][x];
+                x += 1;
+                while x < 8 && local[y][x] == (plane, delta + (x - start) * n) {
+                    x += 1;
                 }
-                runs
-            });
-            for z in 0..slices {
-                for ty in (0..height).step_by(8) {
-                    for tx in (0..width).step_by(8) {
-                        let base = self.offset(tx, ty, z) as usize;
-                        for y in 0..8.min(height - ty) as usize {
-                            let linear = ((z as usize * height as usize + ty as usize + y)
-                                * width as usize
-                                + tx as usize)
-                                * n;
-                            for &(x, len, delta) in &runs[y] {
-                                if x >= (width - tx) as usize {
-                                    break;
-                                }
-                                let len = len.min((width - tx) as usize - x);
-                                f(base ^ delta, linear + x * n, len * n);
+                runs[y][counts[y]] = (start, x - start, plane, delta);
+                counts[y] += 1;
+            }
+        }
+        for z in 0..slices {
+            for ty in (0..height).step_by(8) {
+                for tx in (0..width).step_by(8) {
+                    // The smallest supported split is 64 bytes, so even a
+                    // 128-bit tile has at most sixteen planes.
+                    let mut bases = [0; 16];
+                    for (plane, base) in bases.iter_mut().enumerate().take(planes) {
+                        *base = match self.kind {
+                            Kind::Macro(g) => {
+                                self.macro_element_offset(g, tx, ty, z, plane as u32 * plane_bytes)
+                                    as usize
                             }
+                            _ => self.offset(tx, ty, z) as usize,
+                        };
+                    }
+                    for y in 0..8.min(height - ty) as usize {
+                        let linear = ((z as usize * height as usize + ty as usize + y)
+                            * width as usize
+                            + tx as usize)
+                            * n;
+                        for &(x, len, plane, delta) in &runs[y][..counts[y]] {
+                            if x >= (width - tx) as usize {
+                                break;
+                            }
+                            let len = len.min((width - tx) as usize - x);
+                            // Bases are aligned to a plane; local element bits
+                            // occupy disjoint positions, including pipe insertion.
+                            f(bases[plane] | delta, linear + x * n, len * n);
                         }
                     }
-                }
-            }
-            return Ok(());
-        }
-        // Tile-split layouts retain the general AddrLib-checked path.
-        let mut l = 0;
-        for z in 0..slices {
-            for y in 0..height {
-                for x in 0..width {
-                    f(self.offset(x, y, z) as usize, l, n);
-                    l += n;
                 }
             }
         }
@@ -495,6 +527,75 @@ fn bank_from_coord(g: MacroGeometry, x: u32, y: u32, slice: u32, split_slice: u3
 mod tests {
     use super::*;
     use crate::table::{RowSize, LIVERPOOL_MACROTILE_MODE};
+
+    #[test]
+    #[ignore = "CPU-only 1080p scalar/bulk tiling benchmark; no GPU or private evidence"]
+    fn whole_surface_bulk_copy_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let tables = Tables::liverpool(RowSize::Kib2);
+        for (tile_index, element_bytes) in [(0, 2), (10, 4), (14, 4), (13, 4)] {
+            let probe = Layout::new(
+                &tables,
+                Surface {
+                    tile_index,
+                    element_bytes,
+                    pitch: 4096,
+                    height: 4096,
+                },
+            )
+            .unwrap();
+            let (width, height) = (1920u32, 1080u32);
+            let layout = Layout::new(
+                &tables,
+                Surface {
+                    tile_index,
+                    element_bytes,
+                    pitch: width.next_multiple_of(probe.pitch_align()),
+                    height: height.next_multiple_of(probe.height_align()),
+                },
+            )
+            .unwrap();
+            let n = element_bytes as usize;
+            let linear: Vec<_> = (0..width as usize * height as usize * n)
+                .map(|i| (i * 37 ^ i >> 7) as u8)
+                .collect();
+            let mut tiled = vec![0xa5; layout.size_bytes(1) as usize];
+            let started = Instant::now();
+            for y in 0..height {
+                for x in 0..width {
+                    let at = layout.offset(x, y, 0) as usize;
+                    let off = (y * width + x) as usize * n;
+                    tiled[at..at + n].copy_from_slice(&linear[off..off + n]);
+                }
+            }
+            let scalar_tile_us = started.elapsed().as_micros();
+            let mut bulk = vec![0xa5; tiled.len()];
+            let started = Instant::now();
+            layout
+                .tile(black_box(&linear), width, height, 1, &mut bulk)
+                .unwrap();
+            let bulk_tile_us = started.elapsed().as_micros();
+            assert_eq!(tiled, bulk);
+            let mut out = vec![0; linear.len()];
+            let started = Instant::now();
+            for y in 0..height {
+                for x in 0..width {
+                    let at = layout.offset(x, y, 0) as usize;
+                    let off = (y * width + x) as usize * n;
+                    out[off..off + n].copy_from_slice(&tiled[at..at + n]);
+                }
+            }
+            let scalar_detile_us = started.elapsed().as_micros();
+            assert_eq!(out, linear);
+            let started = Instant::now();
+            layout
+                .detile(black_box(&tiled), width, height, 1, &mut out)
+                .unwrap();
+            let bulk_detile_us = started.elapsed().as_micros();
+            assert_eq!(out, linear);
+            eprintln!("tiling slot={tile_index} bytes={element_bytes} scalar_tile_us={scalar_tile_us} bulk_tile_us={bulk_tile_us} scalar_detile_us={scalar_detile_us} bulk_detile_us={bulk_detile_us}");
+        }
+    }
 
     #[test]
     fn bulk_copy_matches_scalar_offsets_for_tiles_slices_and_cropped_rows() {

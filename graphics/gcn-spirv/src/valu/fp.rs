@@ -26,6 +26,10 @@ use rspirv::spirv::{Decoration, Op, Word};
 use crate::spv::{glsl, Spv};
 use crate::NanMode;
 
+#[cfg(test)]
+#[path = "fp_tests.rs"]
+mod tests;
+
 type R<T> = Result<T, rspirv::dr::Error>;
 
 /// The NaN `gcn::interp` produces from non-NaN operands (`V_DIV_FIXUP_F32`'s `0/0`).
@@ -165,7 +169,9 @@ pub(crate) fn quiet(s: &mut Spv, x: Word) -> R<Word> {
 
 /// A denormal becomes a zero of the same sign (`interp::fp::flush`).
 pub(crate) fn flush(s: &mut Spv, x: Word) -> R<Word> {
-    let d = is_denorm(s, x)?;
+    // Zero is already exactly its sign bit. Including it in this test removes
+    // the redundant mantissa/nonzero test at every flushed input and output.
+    let d = is_tiny(s, x)?;
     let sg = sign(s, x)?;
     sel(s, d, sg, x)
 }
@@ -192,6 +198,13 @@ pub(crate) fn output_exact(s: &mut Spv, e: Env, x: Word) -> R<Word> {
 /// the instruction gave them, after ABS/NEG): `Mode::output`.
 pub(crate) fn out(s: &mut Spv, e: Env, r: Word, inputs: &[Word]) -> R<Word> {
     let f = output_exact(s, e, r)?;
+    nan_out(s, e, r, f, inputs)
+}
+
+/// NaN selection with a separately established result for the non-NaN branch.
+/// Native add/mul cores already flush with the correct zero sign, so their
+/// callers can omit a redundant output flush.
+fn nan_out(s: &mut Spv, e: Env, r: Word, f: Word, inputs: &[Word]) -> R<Word> {
     if e.nan == NanMode::Host {
         return Ok(f);
     }
@@ -256,39 +269,87 @@ pub(crate) fn mul_flushed(s: &mut Spv, a: Word, b: Word) -> R<Word> {
 pub(crate) fn add_flushed(s: &mut Spv, a: Word, b: Word) -> R<Word> {
     let r = native2(s, Op::FAdd, a, b)?;
     let t = is_tiny(s, r)?;
-    let za = is_zero(s, a)?;
-    let zb = is_zero(s, b)?;
-    let both = band(s, za, zb)?;
-    let u32 = s.t.u32;
-    let ab = s.and(u32, a, b)?;
-    let both_sign = sign(s, ab)?;
-    let x = s.xor(u32, a, b)?;
-    let cancel = eqk(s, x, SIGN)?;
     let aa = and(s, a, ABS)?;
     let ab_ = and(s, b, ABS)?;
     let a_big = s.cmp(Op::UGreaterThan, aa, ab_)?;
-    let sa = sign(s, a)?;
-    let sb = sign(s, b)?;
-    let big = sel(s, a_big, sa, sb)?;
-    let zero = k(s, 0);
-    let v = sel(s, cancel, zero, big)?;
-    let v = sel(s, both, both_sign, v)?;
+    let b_big = s.cmp(Op::UGreaterThan, ab_, aa)?;
+    let ab = s.and(s.t.u32, a, b)?;
+    // Unequal magnitudes take the larger operand's sign. Equal magnitudes
+    // take a&b: opposite signs cancel to +0, and -0 + -0 remains -0. This
+    // includes both zero inputs without separate zero/cancellation predicates.
+    let smaller = sel(s, b_big, b, ab)?;
+    let larger = sel(s, a_big, a, smaller)?;
+    let v = sign(s, larger)?;
     sel(s, t, v, r)
+}
+
+/// Complete binary instruction, shared including input/output and NaN policy.
+/// MODE 192 matches host denormal flushing, but S21 measured different NaN bits
+/// and signed zero: these repairs cannot be removed merely because MODE flushes.
+pub(crate) fn binary(s: &mut Spv, e: Env, name: &str, a: Word, b: Word) -> R<Word> {
+    s.u32_helper(&format!("fp_{name}_{e:?}"), &[a, b], |s, p| {
+        let (a, b) = (input(s, e, p[0])?, input(s, e, p[1])?);
+        let r = match name {
+            "v_mul_f32" => mul_body(s, e, a, b)?,
+            "v_add_f32" => add_body(s, e, a, b)?,
+            "v_sub_f32" => {
+                let sign = s.u32c(SIGN);
+                let b = s.xor(s.t.u32, b, sign)?;
+                add_body(s, e, a, b)?
+            }
+            "v_subrev_f32" => {
+                let sign = s.u32c(SIGN);
+                let a = s.xor(s.t.u32, a, sign)?;
+                add_body(s, e, b, a)?
+            }
+            _ => unreachable!(),
+        };
+        if e.m.native() {
+            nan_out(s, e, r, r, p)
+        } else {
+            out(s, e, r, p)
+        }
+    })
 }
 
 /// `v_mad_f32` (`interp::valu`): `a * b` rounded and input-flushed, plus `c`; the NaN
 /// rule over the three.
 pub(crate) fn mad(s: &mut Spv, e: Env, a: Word, b: Word, c: Word) -> R<Word> {
+    s.u32_helper(&format!("fp_mad_{e:?}"), &[a, b, c], |s, p| {
+        mad_body(s, e, p[0], p[1], p[2])
+    })
+}
+
+fn mad_body(s: &mut Spv, e: Env, a: Word, b: Word, c: Word) -> R<Word> {
     let (x, y, z) = (input(s, e, a)?, input(s, e, b)?, input(s, e, c)?);
-    let p = mul(s, e, x, y)?;
-    let p = input(s, e, p)?;
-    let r = add(s, e, p, z)?;
-    out(s, e, r, &[a, b, c])
+    let p = mul_body(s, e, x, y)?;
+    // The native core already flushes its result with the correct sign.
+    let p = if e.m.native() { p } else { input(s, e, p)? };
+    let r = add_body(s, e, p, z)?;
+    if e.m.native() {
+        nan_out(s, e, r, r, &[a, b, c])
+    } else {
+        out(s, e, r, &[a, b, c])
+    }
 }
 
 /// `a * b` of flushed inputs: native where MODE flushes, else integer IEEE behind a
 /// guard (denormal operand or tiny result).
 pub(crate) fn mul(s: &mut Spv, e: Env, a: Word, b: Word) -> R<Word> {
+    // Only native() selects this core calculation. Input/output flushing and
+    // NaN policy are applied by callers, or by mad's fully keyed environment.
+    s.u32_helper(
+        if e.m.native() {
+            "fp_mul_native"
+        } else {
+            "fp_mul_soft"
+        },
+        &[a, b],
+        |s, p| mul_body(s, e, p[0], p[1]),
+    )
+}
+
+fn mul_body(s: &mut Spv, e: Env, a: Word, b: Word) -> R<Word> {
     if e.m.native() {
         return mul_flushed(s, a, b);
     }
@@ -300,6 +361,19 @@ pub(crate) fn mul(s: &mut Spv, e: Env, a: Word, b: Word) -> R<Word> {
 
 /// `a + b` of flushed inputs, as [`mul`].
 pub(crate) fn add(s: &mut Spv, e: Env, a: Word, b: Word) -> R<Word> {
+    // As for mul: only the native/software core class affects this body.
+    s.u32_helper(
+        if e.m.native() {
+            "fp_add_native"
+        } else {
+            "fp_add_soft"
+        },
+        &[a, b],
+        |s, p| add_body(s, e, p[0], p[1]),
+    )
+}
+
+fn add_body(s: &mut Spv, e: Env, a: Word, b: Word) -> R<Word> {
     if e.m.native() {
         return add_flushed(s, a, b);
     }

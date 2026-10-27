@@ -11,21 +11,55 @@ use opgpu_gcn::{
     decode::{Body, Format},
     operand::Operand,
 };
-use opgpu_gcn_spirv::{compile_full, Options};
+#[path = "draw_cache.rs"]
+mod cache;
+#[cfg(test)]
+#[path = "draw_host_tests.rs"]
+mod host_tests;
+pub use cache::{KeyHistogramStats, TranslationStats};
 use opgpu_tiling::{RowSize, Tables};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Host-only phases, separate from the Vulkan staging/record/wait/readback clocks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostStats {
+    pub tiling_us: u64,
+    pub refresh_us: u64,
+    pub log_us: u64,
+    pub writeback_us: u64,
+    pub target_written_bytes: u64,
+    pub unchanged_publications: u64,
+}
 #[derive(Default)]
 pub struct DrawEngine {
+    /// Expensive draw/MAP inventories and detail logs. Counters stay enabled.
+    pub verbose: bool,
+    pub host: HostStats,
     gpu: Option<opgpu_vulkan::Vk>,
+    translations: cache::Translations,
+    native_textures: crate::native_textures::Cache,
+    pub texture_mode: crate::native_textures::TextureMode,
+    /// Differential diagnostic: zero the resolved table and use exact VA walks.
+    pub page_walk_buffers: bool,
+    pub buffer_stats: crate::buffer_ranges::BufferStats,
+    batching: bool,
+    serial: u64,
+    last_textured: bool,
+    pub(crate) fault_serial: Option<u64>,
+    pending: Vec<Pending>,
+    depth_resident: Option<ResidentDepth>,
+    pub sync_points: u64,
+    pub resource_drains: u64,
     pub executed: u64,
     pub textured_executed: u64,
     pub native_attempts: u64,
-    pub spill_attempts: u64,
     pub refusals: BTreeMap<&'static str, u64>,
     pub shader_refusals: BTreeMap<&'static str, u64>,
     resident: Option<Resident>,
-    uploaded: Option<(u32, u64, Vec<u8>)>,
+    uploaded: Option<(u32, u64)>,
+    mirror: Option<Mirror>,
+    pub mirror_stats: crate::mirror::MirrorStats,
+    pub mirror_wide_reasons: BTreeMap<&'static str, u64>,
     pub target_loads: u64,
     pub target_readbacks: u64,
     pub mirror_uploaded_bytes: u64,
@@ -38,54 +72,345 @@ pub struct DrawEngine {
     reported: BTreeSet<String>,
     reported_maps: BTreeSet<String>,
 }
+// Canonical neighbouring bytes make rounded transfers safe for partial MAPs.
+// Merge overlaps so a full upload plus table fixups is counted/copied only once.
+fn upload_ranges(ranges: Vec<(usize, usize)>, size: usize) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<_> = ranges
+        .into_iter()
+        .filter(|&(_, len)| len != 0)
+        .map(|(at, len)| (at / 4 * 4, (at + len).next_multiple_of(4).min(size)))
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (lo, hi) in ranges {
+        if let Some(last) = merged.last_mut().filter(|(at, len)| lo <= *at + *len) {
+            last.1 = hi.max(last.0 + last.1) - last.0;
+        } else {
+            merged.push((lo, hi - lo));
+        }
+    }
+    merged
+}
+
+struct Pending {
+    serial: u64,
+    ctx: u32,
+    regs: opgpu_pm4::ShadowRegs,
+    packets: PacketState,
+    packet: DrawPacket,
+    key: (u32, &'static str, u32, u32, u32),
+    textured: bool,
+    refusals: BTreeMap<&'static str, u64>,
+    depth_write: bool,
+}
+struct ResidentDepth {
+    frame: DepthFrame,
+    ctx: u32,
+    read_base: u64,
+    versions: Vec<Option<u64>>,
+    revision: Option<u64>,
+    aliases: Vec<(u64, u64)>,
+    dirty: bool,
+}
 struct Resident {
+    colour: bool,
     ctx: u32,
     surface: opgpu_surface::resolve::Resolved,
     comp_swap: u32,
     baseline: Vec<u8>,
+    baseline_pixels: Vec<u8>,
     aliases: Vec<(u64, u64)>,
+    colour_alias_count: usize,
     dirty: bool,
+    versions: Vec<Option<u64>>,
+    revision: Option<u64>,
 }
 impl DrawEngine {
+    pub fn begin_submit(&mut self) {
+        self.batching = true;
+        self.fault_serial = None;
+        if let Some(gpu) = &self.gpu {
+            gpu.begin_submit();
+        }
+    }
+    pub fn end_submit(&mut self) {
+        self.batching = false;
+        if let Some(gpu) = &self.gpu {
+            gpu.set_deferred(false);
+        }
+    }
+    pub(crate) fn needs_host_read(&self, va: u64, len: u64) -> bool {
+        self.resident.as_ref().is_some_and(|r| {
+            r.dirty
+                && r.aliases
+                    .iter()
+                    .any(|&(lo, hi)| va < hi && va.saturating_add(len) > lo)
+        })
+    }
+    pub(crate) fn has_pending_serial(&self, serial: u64) -> bool {
+        self.pending.iter().any(|p| p.serial == serial)
+    }
+    pub(crate) fn next_serial(&self) -> u64 {
+        self.serial + 1
+    }
+    pub fn host_stats(&self) -> HostStats {
+        let mut stats = self.host;
+        stats.tiling_us += self.native_textures.stats.tiling_us;
+        stats.refresh_us += self.native_textures.stats.refresh_us;
+        stats
+    }
+    pub fn phase_stats(&self) -> opgpu_vulkan::PhaseStats {
+        self.gpu
+            .as_ref()
+            .map(|g| g.phase_stats())
+            .unwrap_or_default()
+    }
+
+    pub fn pipeline_key_histogram(&self) -> opgpu_vulkan::PipelineKeyStats {
+        self.gpu
+            .as_ref()
+            .map(|g| g.pipeline_key_histogram())
+            .unwrap_or_default()
+    }
+    pub fn pipeline_stats(&self) -> opgpu_vulkan::PipelineStats {
+        self.gpu
+            .as_ref()
+            .map(|gpu| gpu.pipeline_stats())
+            .unwrap_or_default()
+    }
+    pub fn translation_key_histogram(&self) -> KeyHistogramStats {
+        self.translations.histogram.stats()
+    }
+    pub fn pipeline_compilations(&self) -> Vec<opgpu_vulkan::PipelineCompilation> {
+        self.gpu
+            .as_ref()
+            .map(|g| g.pipeline_compilations())
+            .unwrap_or_default()
+    }
+    pub fn native_texture_stats(&self) -> &crate::native_textures::NativeTextureStats {
+        &self.native_textures.stats
+    }
+    pub fn texture_stats(&self) -> opgpu_vulkan::TextureStats {
+        self.gpu
+            .as_ref()
+            .map(|g| g.texture_stats())
+            .unwrap_or_default()
+    }
+    pub fn translation_stats(&self) -> TranslationStats {
+        self.translations.stats
+    }
+    pub fn save_pipeline_cache(&self) -> Result<(), String> {
+        self.gpu
+            .as_ref()
+            .map_or(Ok(()), |gpu| gpu.save_pipeline_cache())
+    }
+
     /// Publish all completed colour writes before a guest-visible dependency.
     /// Guest CPU writes synchronized through EOP see this publication. For
     /// unsynchronized writes, preserve changed bytes observed since target LOAD;
     /// equal-value racing writes cannot be detected without guest DIRTY events.
     pub fn flush(&mut self, maps: &Mappings, backing: &mut impl Backing) -> Result<(), Fault> {
-        let Some(target) = self.resident.take() else {
+        let Some(mut target) = self.resident.take() else {
+            self.depth_resident = None;
             return Ok(());
         };
         if !target.dirty {
+            self.depth_resident = None;
+            return Ok(());
+        }
+        self.sync_points += 1;
+        let level = &target.surface.levels[0];
+        let mut pixels = vec![0; level.pitch as usize * level.height as usize * 4];
+        let pending = std::mem::take(&mut self.pending);
+        let mut depth_pixels = None;
+        let bad = if pending.is_empty() {
+            self.gpu
+                .as_ref()
+                .unwrap()
+                .read_target(&mut pixels)
+                .map_err(|e| Fault::packet(0, e))?;
+            None
+        } else {
+            let result = self
+                .gpu
+                .as_ref()
+                .unwrap()
+                .finish_batch(&mut pixels)
+                .map_err(|e| Fault::packet(0, e))?;
+            assert_eq!(result.flags.len(), pending.len());
+            depth_pixels = result.depth;
+            if result
+                .first_bad
+                .is_some_and(|bad| result.flags[bad] & crate::shader::RESIDENT_FEEDBACK != 0)
+            {
+                // The rejected draw is retried below, after publishing its
+                // completed predecessors. Count the actual GPU dependency even
+                // though the synchronous retry now reads freshly published RAM.
+                self.feedback_retries += 1;
+            }
+            result.first_bad
+        };
+        let mut depth = self.depth_resident.take();
+        if pending[..bad.unwrap_or(pending.len())]
+            .iter()
+            .any(|p| p.depth_write)
+        {
+            if let (Some(depth), Some(pixels)) = (depth.as_mut(), depth_pixels.as_ref()) {
+                depth
+                    .frame
+                    .store(maps, backing, depth.ctx, pixels, &mut self.host)
+                    .map_err(|e| match e {
+                        DrawError::Fault(e) => e,
+                        DrawError::Skip(e) => Fault::packet(0, e),
+                    })?;
+            }
+        }
+        if bad == Some(0) {
+            target.dirty = false;
+        }
+        if target.dirty {
+            self.publish_target(maps, backing, target, pixels)?;
+        }
+        if let Some(bad) = bad {
+            // Discard every speculative counter after the last good draw. The
+            // Vulkan recovery already restored that exact prefix, including its
+            // original LOAD, shader inputs and upload bytes. Replay only the
+            // exceptional suffix synchronously, using the existing refusal,
+            // fault and resident-feedback retry paths.
+            let original_refusals = self.refusals.clone();
+            self.refusals = pending[bad].refusals.clone();
+            for p in &pending[bad..] {
+                self.executed -= 1;
+                self.textured_executed -= u64::from(p.textured);
+                if let Some(n) = self.executed_by_packet.get_mut(&p.key) {
+                    *n -= 1;
+                }
+                if let Some(n) = self.draws_by_packet.get_mut(&p.key) {
+                    *n -= 1;
+                }
+            }
+            let batching = self.batching;
+            self.batching = false;
+            self.gpu.as_ref().unwrap().set_deferred(false);
+            let result = (|| {
+                let mut previous = &pending[bad].refusals;
+                for p in &pending[bad..] {
+                    for (&reason, &count) in &p.refusals {
+                        *self.refusals.entry(reason).or_default() +=
+                            count - previous.get(reason).copied().unwrap_or(0);
+                    }
+                    previous = &p.refusals;
+                    if let Err(e) =
+                        self.execute(maps, backing, p.ctx, &p.regs, &p.packets, p.packet)
+                    {
+                        self.fault_serial = Some(p.serial);
+                        return Err(e);
+                    }
+                }
+                for (&reason, &count) in &original_refusals {
+                    *self.refusals.entry(reason).or_default() +=
+                        count - previous.get(reason).copied().unwrap_or(0);
+                }
+                self.flush(maps, backing)
+            })();
+            self.batching = batching;
+            return result;
+        }
+        Ok(())
+    }
+    fn publish_target(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+        target: Resident,
+        mut pixels: Vec<u8>,
+    ) -> Result<(), Fault> {
+        if !target.colour {
+            return Ok(());
+        }
+        self.target_readbacks += 1;
+        // Do not defer publication past a label/interrupt. Prove the GPU made
+        // no change instead: guest CPU changes are then already authoritative
+        // and must not be overwritten, even if they equal a previous baseline.
+        let started = std::time::Instant::now();
+        let unchanged = pixels == target.baseline_pixels;
+        self.host.writeback_us += started.elapsed().as_micros() as u64;
+        // Preserve the old read-before-write validation even when no data copy
+        // is necessary. Skipping bytes must not skip MAP/backing permissions.
+        for (id, off, len) in
+            maps.read_segments(target.ctx, target.surface.base, target.baseline.len())?
+        {
+            backing.check(id, off, len, false).map_err(|e| {
+                Fault::address(target.surface.base, target.baseline.len() as u64, e)
+            })?;
+        }
+        maps.check_write(
+            backing,
+            target.ctx,
+            target.surface.base,
+            target.baseline.len(),
+        )?;
+        if unchanged {
+            self.host.unchanged_publications += 1;
+            backing.publish().map_err(|e| Fault::packet(0, e))?;
             return Ok(());
         }
         let level = &target.surface.levels[0];
         let mut current = vec![0; target.baseline.len()];
+        let started = std::time::Instant::now();
         maps.read(backing, target.ctx, target.surface.base, &mut current)?;
-        maps.check_write(backing, target.ctx, target.surface.base, current.len())?;
-        let mut pixels = vec![0; level.pitch as usize * level.height as usize * 4];
-        self.gpu
-            .as_ref()
-            .unwrap()
-            .read_target(&mut pixels)
-            .map_err(|e| Fault::packet(0, e))?;
+        self.host.refresh_us += started.elapsed().as_micros() as u64;
+        let started = std::time::Instant::now();
         convert_component_order(&mut pixels, target.comp_swap);
         let mut tiled = target.baseline.clone();
         level
             .layout
             .tile(&pixels, level.pitch, level.height, 1, &mut tiled)
             .map_err(|e| Fault::packet(0, format!("resident target tile: {e:?}")))?;
-        for ((byte, now), old) in tiled.iter_mut().zip(current).zip(&target.baseline) {
+        self.host.tiling_us += started.elapsed().as_micros() as u64;
+        let started = std::time::Instant::now();
+        for ((byte, &now), old) in tiled.iter_mut().zip(&current).zip(&target.baseline) {
             if now != *old {
                 *byte = now;
             }
         }
-        maps.write(backing, target.ctx, target.surface.base, &tiled)?;
+        // Full destination permissions were checked above. Coalesce changed
+        // cache lines; unchanged target bytes need no guest store/invalidation.
+        let mut start = None;
+        for at in (0..tiled.len()).step_by(256) {
+            let end = (at + 256).min(tiled.len());
+            if tiled[at..end] != current[at..end] {
+                start.get_or_insert(at);
+            } else if let Some(lo) = start.take() {
+                maps.write(
+                    backing,
+                    target.ctx,
+                    target.surface.base + lo as u64,
+                    &tiled[lo..at],
+                )?;
+                self.host.target_written_bytes += (at - lo) as u64;
+            }
+        }
+        if let Some(lo) = start {
+            maps.write(
+                backing,
+                target.ctx,
+                target.surface.base + lo as u64,
+                &tiled[lo..],
+            )?;
+            self.host.target_written_bytes += (tiled.len() - lo) as u64;
+        }
         backing.publish().map_err(|e| Fault::packet(0, e))?;
-        self.target_readbacks += 1;
+        self.host.writeback_us += started.elapsed().as_micros() as u64;
         Ok(())
     }
     pub fn discard_pending(&mut self) {
         self.resident = None;
+        self.pending.clear();
+        self.depth_resident = None;
+        if let Some(gpu) = &self.gpu {
+            gpu.discard_batch();
+        }
     }
     /// Check effective fixed-function state without creating a Vulkan device.
     /// This does not compile shaders or admit unsupported draw packet classes.
@@ -121,6 +446,8 @@ impl DrawEngine {
         packets: &PacketState,
         packet: DrawPacket,
     ) -> Result<&'static str, Fault> {
+        self.serial += 1;
+        let serial = self.serial;
         let d = state::derive(regs, packets, packet);
         let kind = match d.draw.kind {
             DrawKind::Auto => "auto",
@@ -138,8 +465,31 @@ impl DrawEngine {
             self.flush(maps, backing)?;
             outcome = self.run(maps, backing, ctx, regs, &d);
         }
+        if outcome.is_err() {
+            if let Some(gpu) = &self.gpu {
+                if gpu.discard_unfinished_draw() {
+                    if self.pending.is_empty() {
+                        self.resident = None;
+                        self.depth_resident = None;
+                    }
+                }
+            }
+        }
         match outcome {
             Ok(()) => {
+                if self.gpu.as_ref().is_some_and(|gpu| gpu.deferred()) {
+                    self.pending.push(Pending {
+                        serial,
+                        ctx,
+                        regs: regs.clone(),
+                        packets: *packets,
+                        packet,
+                        key,
+                        textured: self.last_textured,
+                        refusals: self.refusals.clone(),
+                        depth_write: d.depth.depth_test() && d.depth.depth_write(),
+                    });
+                }
                 self.executed += 1;
                 if self.executed_by_packet.len() < 256 || self.executed_by_packet.contains_key(&key)
                 {
@@ -150,9 +500,13 @@ impl DrawEngine {
             Err(DrawError::Skip(reason)) => {
                 let count = self.refusals.entry(reason).or_default();
                 *count += 1;
-                let class = refusal_class(ctx, reason, regs, &d, maps);
-                if self.reported.len() < 256 && !self.reported.contains(&class) {
-                    self.report_class(class, refusal_detail(ctx, reason, regs, &d, maps));
+                if self.verbose && self.reported.len() < 256 {
+                    let log_started = std::time::Instant::now();
+                    let class = refusal_class(ctx, reason, regs, &d, maps);
+                    if !self.reported.contains(&class) {
+                        self.report_class(class, refusal_detail(ctx, reason, regs, &d, maps));
+                    }
+                    self.host.log_us += log_started.elapsed().as_micros() as u64;
                 }
                 Ok(reason)
             }
@@ -297,6 +651,15 @@ impl DrawEngine {
         d: &DrawState,
     ) -> Result<(), DrawError> {
         let started = std::time::Instant::now();
+        if self.pending.len() >= 1024
+            || self
+                .gpu
+                .as_ref()
+                .is_some_and(|g| g.recorded_bytes() > 512 * 1024 * 1024)
+        {
+            self.resource_drains += 1;
+            self.flush(maps, backing)?;
+        }
         if d.draw.count == 0 || d.draw.instances == 0 {
             return skip("skipped_empty_draw");
         }
@@ -342,7 +705,11 @@ impl DrawEngine {
         }) {
             self.flush(maps, backing)?;
         }
-        self.inventory(maps, backing, ctx, d);
+        if self.verbose {
+            let log_started = std::time::Instant::now();
+            self.inventory(maps, backing, ctx, d);
+            self.host.log_us += log_started.elapsed().as_micros() as u64;
+        }
         let mut programs = Vec::new();
         for shader in &d.shaders {
             let p = read_program(maps, backing, ctx, shader.addr).map_err(|e| match e {
@@ -448,7 +815,6 @@ impl DrawEngine {
         } else {
             // Depth-only prepasses still rasterize and update DB. Their Vulkan
             // colour attachment is private scratch with every colour write masked.
-            self.flush(maps, backing)?;
             depth_surface.as_ref().unwrap().clone()
         };
         if surface.metadata != Default::default() || surface.bytes > 128 * 1024 * 1024 {
@@ -458,16 +824,20 @@ impl DrawEngine {
             let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
             let aliases = maps.read_aliases(ctx, read_base, depth.bytes as usize)?;
             if resident.dirty
-                && aliases
-                    .iter()
-                    .any(|&(a, b)| resident.aliases.iter().any(|&(lo, hi)| a < hi && lo < b))
+                && aliases.iter().any(|&(a, b)| {
+                    resident.aliases[..resident.colour_alias_count]
+                        .iter()
+                        .any(|&(lo, hi)| a < hi && lo < b)
+                })
             {
                 self.flush(maps, backing)?;
             }
         }
         // Compile first; unsupported instructions never allocate a device or change pixels.
         let mut shaders = Vec::new();
+        let mut runtime_parameters = Vec::new();
         let mut has_images = false;
+        let mut native_bindings = [Vec::new(), Vec::new()];
         for (shader, p) in d.shaders.iter().zip(&programs) {
             let launch = d.launch(shader.stage).map_err(|e| {
                 self.report_class(
@@ -518,6 +888,19 @@ impl DrawEngine {
             } else {
                 Default::default()
             };
+            let (native_routes, textures) = if self.texture_mode
+                == crate::native_textures::TextureMode::Hybrid
+                && !image_bindings.is_empty()
+            {
+                let gpu = self.gpu.as_ref();
+                self.native_textures
+                    .plan(&image_bindings, p, maps, backing, ctx, |f, l, w, h| {
+                        gpu.is_none_or(|g| g.supports_texture(f, l, w, h))
+                    })
+            } else {
+                (Default::default(), Vec::new())
+            };
+            native_bindings[shaders.len()] = textures;
             let mut abi =
                 crate::shader::GraphicsAbi::new(shader.clone(), launch, d.io.col_format, true)
                     .with_io(d.io)
@@ -526,34 +909,38 @@ impl DrawEngine {
                         fields::db_shader_control::DEPTH_BEFORE_SHADER.get(d.depth.shader_control)
                             != 0,
                     )
-                    .with_images(image_bindings);
-            let words = compile_full(
-                p,
-                &subroutines[shaders.len()],
-                &mut abi,
-                &Options::default(),
-            )
-            .map_err(|e| {
-                let n = self.shader_refusals.entry(e.reason()).or_default();
-                *n += 1;
-                self.report_class(
-                    format!(
-                        "compiler ctx={ctx} stage={:?} va={:#x} {e}",
-                        shader.stage, shader.addr
-                    ),
-                    format!(
-                        "shader compile refusal ctx={ctx} stage={:?} va={:#x} error={e}",
-                        shader.stage, shader.addr
-                    ),
-                );
-                DrawError::Skip("skipped_shader_compile")
-            })?;
+                    .with_images(image_bindings)
+                    .with_native_images(native_routes);
+            let words = self
+                .translations
+                .compile(p, &subroutines[shaders.len()], &mut abi)
+                .map_err(|e| {
+                    let n = self.shader_refusals.entry(e.reason()).or_default();
+                    *n += 1;
+                    self.report_class(
+                        format!(
+                            "compiler ctx={ctx} stage={:?} va={:#x} {e}",
+                            shader.stage, shader.addr
+                        ),
+                        format!(
+                            "shader compile refusal ctx={ctx} stage={:?} va={:#x} error={e}",
+                            shader.stage, shader.addr
+                        ),
+                    );
+                    DrawError::Skip("skipped_shader_compile")
+                })?;
+            runtime_parameters.push(abi.runtime_words());
             shaders.push(words);
         }
-        for m in maps.entries(ctx)? {
-            if m.va % 16384 != 0 || m.size % 16384 != 0 {
-                self.report_map(format!("shader mirror subpage ctx={ctx}{}", map_detail(m)));
+        let defer = self.batching;
+        if self.verbose && self.reported_maps.len() < 128 {
+            let log_started = std::time::Instant::now();
+            for m in maps.entries(ctx)? {
+                if m.va % 16384 != 0 || m.size % 16384 != 0 {
+                    self.report_map(format!("shader mirror subpage ctx={ctx}{}", map_detail(m)));
+                }
             }
+            self.host.log_us += log_started.elapsed().as_micros() as u64;
         }
         if self.resident.as_ref().is_some_and(|old| {
             old.ctx != ctx
@@ -562,89 +949,304 @@ impl DrawEngine {
         }) {
             self.flush(maps, backing)?;
         }
-        if self
-            .resident
-            .as_ref()
-            .is_some_and(|old| old.dirty && old.aliases.len() > 256)
-        {
-            self.flush(maps, backing)?;
-        }
         if let Some(old) = &self.resident {
-            let mut current = vec![0; old.baseline.len()];
-            maps.read(backing, ctx, surface.base, &mut current)?;
-            if current != old.baseline {
-                self.flush(maps, backing)?;
+            if old.colour && (backing.revision().is_none() || backing.revision() != old.revision) {
+                let versions =
+                    target_versions(maps, backing, ctx, surface.base, old.baseline.len())?;
+                if versions.iter().any(Option::is_none) || versions != old.versions {
+                    let mut current = vec![0; old.baseline.len()];
+                    let refresh_started = std::time::Instant::now();
+                    maps.read(backing, ctx, surface.base, &mut current)?;
+                    let changed = current != old.baseline;
+                    self.host.refresh_us += refresh_started.elapsed().as_micros() as u64;
+                    if changed {
+                        self.flush(maps, backing)?;
+                    }
+                }
+            }
+        }
+        if defer {
+            if let Some(depth) = &depth_surface {
+                let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
+                let level = &surface.levels[0];
+                if let Some(old) = &self.depth_resident {
+                    let changed_layout = old.ctx != ctx
+                        || old.read_base != read_base
+                        || old.frame.surface != *depth
+                        || old.frame.width != level.pitch
+                        || old.frame.height != level.height;
+                    let versions = if changed_layout {
+                        Vec::new()
+                    } else {
+                        target_versions(maps, backing, ctx, read_base, depth.bytes as usize)?
+                    };
+                    let mut changed = changed_layout;
+                    if !changed_layout
+                        && (backing.revision().is_none() || backing.revision() != old.revision)
+                        && (versions.iter().any(Option::is_none) || versions != old.versions)
+                    {
+                        let mut current = vec![0; old.frame.tiled.len()];
+                        let refresh_started = std::time::Instant::now();
+                        maps.read(backing, ctx, read_base, &mut current)?;
+                        changed = current != old.frame.tiled;
+                        self.host.refresh_us += refresh_started.elapsed().as_micros() as u64;
+                    }
+                    if changed {
+                        self.flush(maps, backing)?;
+                    }
+                }
+                if d.depth.depth_write() {
+                    maps.check_write(backing, ctx, depth.base, depth.bytes as usize)?;
+                }
+                if self.depth_resident.is_none() {
+                    let frame = DepthFrame::load(
+                        maps,
+                        backing,
+                        ctx,
+                        d,
+                        depth.clone(),
+                        level.pitch,
+                        level.height,
+                        &mut self.host,
+                    )?;
+                    let versions =
+                        target_versions(maps, backing, ctx, read_base, depth.bytes as usize)?;
+                    let aliases = maps.read_aliases(ctx, depth.base, depth.bytes as usize)?;
+                    self.depth_resident = Some(ResidentDepth {
+                        frame,
+                        ctx,
+                        read_base,
+                        versions,
+                        revision: backing.revision(),
+                        aliases,
+                        dirty: false,
+                    });
+                }
             }
         }
         let translated = std::time::Instant::now();
         let vertices = triangle_vertices(maps, backing, ctx, d)?;
-        let mut mirror = Mirror::build(maps, backing, ctx)?;
-        if mirror.bytes.len() + vertices.len() * 4 > crate::mirror::MIRROR_BUDGET {
-            return skip("skipped_shader_mirror_budget");
-        }
-        let fault_offset = mirror.bytes.len() - 16384;
-        let indices_offset = mirror.bytes.len();
-        mirror
-            .bytes
-            .extend(vertices.iter().flat_map(|v| v.to_le_bytes()));
         let aliases = self
             .resident
             .as_ref()
             .filter(|r| r.dirty)
             .map(|r| r.aliases.clone())
             .unwrap_or_default();
-        let alias_offset = fault_offset + 256;
-        for (n, &(lo, hi)) in aliases.iter().enumerate() {
-            let at = alias_offset + n * 16;
-            mirror.bytes[at..at + 8].copy_from_slice(&lo.to_le_bytes());
-            mirror.bytes[at + 8..at + 16].copy_from_slice(&hi.to_le_bytes());
+        let buffer_started = std::time::Instant::now();
+        let (reads, discoveries) =
+            read_set(maps, backing, ctx, d, &programs, &subroutines, &aliases)?;
+        self.buffer_stats.host_us += buffer_started.elapsed().as_micros() as u64;
+        if reads.wide_reasons.is_empty() {
+            self.mirror_stats.bounded_draws += 1;
+        } else {
+            self.mirror_stats.wide_draws += 1;
+            for &why in &reads.wide_reasons {
+                *self.mirror_wide_reasons.entry(why).or_default() += 1;
+            }
         }
+        let refresh_started = std::time::Instant::now();
+        let mut changed;
+        let mut mirror = if let Some(mut mirror) = self.mirror.take() {
+            changed = mirror.refresh_ranges(
+                maps,
+                backing,
+                ctx,
+                reads.bounded(),
+                &mut self.mirror_stats,
+            )?;
+            mirror
+        } else {
+            let mut mirror = Mirror::layout(maps, ctx)?;
+            mirror.refresh_ranges(maps, backing, ctx, reads.bounded(), &mut self.mirror_stats)?;
+            self.mirror_stats.rebuilds += 1;
+            changed = vec![(0, mirror.bytes.len())];
+            mirror
+        };
+        self.host.refresh_us += refresh_started.elapsed().as_micros() as u64;
+        if mirror.bytes.len() + vertices.len() * 4 > crate::mirror::MIRROR_BUDGET {
+            return skip("skipped_shader_mirror_budget");
+        }
+        let fault_offset = mirror.bytes.len() - 16384;
+        let indices_offset = mirror.bytes.len();
+        let parameters_offset = (indices_offset + vertices.len() * 4).next_multiple_of(8);
+        let parameters_bytes: usize = runtime_parameters.iter().map(|v| v.len() * 4).sum();
+        let feedback_offset = (parameters_offset + parameters_bytes).next_multiple_of(8);
+
+        let buffer_started = std::time::Instant::now();
+        for (index, bases) in discoveries.iter().enumerate() {
+            let mut table = mirror.buffer_table(bases, &aliases);
+            if self.page_walk_buffers {
+                table.fill(0);
+            }
+            let known = bases.iter().filter(|b| b.is_some()).count() as u64;
+            let resolved = table
+                .chunks_exact(6)
+                .filter(|w| w[2] != 0 || w[3] != 0)
+                .count() as u64;
+            self.buffer_stats.catalogued += known;
+            self.buffer_stats.resolved += resolved;
+            self.buffer_stats.unresolved += known - resolved;
+            let at = runtime_parameters[index].len() - crate::buffer_ranges::TABLE_WORDS;
+            runtime_parameters[index][at..].copy_from_slice(&table);
+        }
+        self.buffer_stats.host_us += buffer_started.elapsed().as_micros() as u64;
+        let mut feedback = crate::feedback::Table::new(&aliases);
+        let heap_extent = feedback_offset + feedback.bytes.len();
         if mirror.bytes.len() > crate::mirror::MIRROR_BUDGET {
             return skip("skipped_shader_mirror_budget");
         }
         let mirrored = std::time::Instant::now();
+        // A target change has already drained and published the old resident.
+        // Allocate/LOAD its replacement before staging this draw's heap writes;
+        // those writes must never be mistaken for users of the retired image.
         let cold_device = self.gpu.is_none();
         if self.gpu.is_none() {
             self.gpu = Some(opgpu_vulkan::Vk::new().map_err(gpu_fault)?);
         }
         let gpu = self.gpu.as_ref().unwrap();
+        if native_bindings.iter().flatten().any(|b| {
+            !gpu.supports_texture(b.data.format, b.sampler.linear, b.data.width, b.data.height)
+        }) {
+            *self
+                .native_textures
+                .stats
+                .fallbacks
+                .entry("native_device_format")
+                .or_default() += 1;
+            let mode = std::mem::replace(
+                &mut self.texture_mode,
+                crate::native_textures::TextureMode::Software,
+            );
+            let result = self.run(maps, backing, ctx, regs, d);
+            self.texture_mode = mode;
+            return result;
+        }
+        gpu.set_deferred(defer);
         if has_images && !gpu.fragment_quads {
             return skip("skipped_images_fragment_quads_unavailable");
         }
+        let level = &surface.levels[0];
+        let width = level.pitch;
+        let height = level.height;
+        if let Some(t) = t {
+            if self.resident.is_none() {
+                let mut tiled = vec![0; surface.bytes as usize];
+                let refresh_started = std::time::Instant::now();
+                maps.read(backing, ctx, surface.base, &mut tiled)?;
+                self.host.refresh_us += refresh_started.elapsed().as_micros() as u64;
+                maps.check_write(backing, ctx, surface.base, tiled.len())?;
+                let mut pixels = vec![0; width as usize * height as usize * 4];
+                let tiling_started = std::time::Instant::now();
+                level
+                    .layout
+                    .detile(&tiled, width, height, 1, &mut pixels)
+                    .map_err(|_| DrawError::Skip("skipped_target_detile"))?;
+                convert_component_order(&mut pixels, t.comp_swap());
+                self.host.tiling_us += tiling_started.elapsed().as_micros() as u64;
+                gpu.load_target(width, height, &pixels).map_err(gpu_fault)?;
+                let versions = target_versions(maps, backing, ctx, surface.base, tiled.len())?;
+                let aliases = maps.read_aliases(ctx, surface.base, tiled.len())?;
+                let colour_alias_count = aliases.len();
+                self.resident = Some(Resident {
+                    colour: true,
+                    ctx,
+                    surface: surface.clone(),
+                    comp_swap: t.comp_swap(),
+                    aliases,
+                    colour_alias_count,
+                    baseline: tiled,
+                    baseline_pixels: pixels,
+                    dirty: false,
+                    versions,
+                    revision: backing.revision(),
+                });
+                self.target_loads += 1;
+            }
+        } else if self.resident.is_none() {
+            gpu.load_target(
+                width,
+                height,
+                &vec![0; width as usize * height as usize * 4],
+            )
+            .map_err(gpu_fault)?;
+            self.resident = Some(Resident {
+                colour: false,
+                ctx,
+                surface: surface.clone(),
+                comp_swap: 1,
+                baseline: Vec::new(),
+                baseline_pixels: Vec::new(),
+                aliases: Vec::new(),
+                colour_alias_count: 0,
+                dirty: false,
+                versions: Vec::new(),
+                revision: backing.revision(),
+            });
+        }
         let device_ready = std::time::Instant::now();
-        let mut heap = gpu.heap(mirror.bytes.len()).map_err(gpu_fault)?;
+        let heap_bytes = if defer {
+            // Private compiler parameters do not reduce the admitted guest
+            // mirror budget. Exceptional larger records grow/retire the native
+            // heap; earlier draw owners survive the batch fence as before.
+            (crate::mirror::MIRROR_BUDGET + 1024 * 1024).max(heap_extent)
+        } else {
+            heap_extent
+        };
+        let mut heap = gpu.heap(heap_bytes).map_err(gpu_fault)?;
         let aligned = heap.aligned_offset();
         let base = heap.address() + aligned as u64;
-        let mut data = mirror.bytes;
-        for (offset, value) in mirror.addresses {
-            data[offset..offset + 8].copy_from_slice(&(base + value as u64).to_le_bytes());
+        if self.uploaded != Some((ctx, heap.generation())) {
+            changed = vec![(0, mirror.bytes.len())];
         }
-        let copied = if let Some((old_ctx, generation, old)) = &self.uploaded {
-            if *old_ctx == ctx && *generation == heap.generation() {
-                heap.write_changes(aligned, &data, old).map_err(gpu_fault)?
-            } else {
-                heap.write(aligned, &data).map_err(gpu_fault)?;
-                data.len()
+        changed.extend(mirror.relocate(base));
+        for (off, len) in gpu.take_invalidated_uploads(&heap) {
+            // Indices and SGPR/status uploads are regenerated separately. Only
+            // invalidate the portion covered by the current mirror.
+            let lo = off.max(aligned);
+            let hi = (off + len).min(aligned + mirror.bytes.len());
+            if lo < hi {
+                changed.push((lo - aligned, hi - lo));
             }
-        } else {
-            heap.write(aligned, &data).map_err(gpu_fault)?;
-            data.len()
-        };
-        self.mirror_uploaded_bytes += copied as u64;
-        // Only the immutable mirror prefix is valid comparison data. Launch
-        // writes below and GPU status writes mutate the tail after this upload.
-        // A shrinking MAP set can put that tail where a guest page used to be;
-        // exclude it so a later remap uploads the page even if its bytes match
-        // the old zero-filled CPU snapshot. Indices share the uncached suffix.
-        data.truncate(fault_offset);
-        self.uploaded = Some((ctx, heap.generation(), data));
+        }
+        // The private tail is mutated by launch/status writes, so it is never
+        // eligible for canonical-mirror reuse, including after a shrinking MAP.
+        changed.push((fault_offset, 16384));
+        let changed = upload_ranges(changed, mirror.bytes.len());
+        let ranges: Vec<_> = changed
+            .iter()
+            .map(|&(off, len)| (aligned + off, &mirror.bytes[off..off + len]))
+            .collect();
+        heap.write_ranges(&ranges).map_err(gpu_fault)?;
+        self.mirror_uploaded_bytes += changed.iter().map(|(_, n)| *n as u64).sum::<u64>();
+        self.uploaded = Some((ctx, heap.generation()));
+        self.mirror = Some(mirror);
+        let indices: Vec<u8> = vertices.iter().flat_map(|v| v.to_le_bytes()).collect();
+        heap.write(aligned + indices_offset, &indices)
+            .map_err(gpu_fault)?;
         // Reset status for this draw, independently of the cached mirror prefix.
         heap.write(aligned + fault_offset, &[0; 4])
             .map_err(gpu_fault)?;
 
         let mut push = vec![0; 96];
-        push[48..56].copy_from_slice(&(base + alias_offset as u64).to_le_bytes());
-        push[56..60].copy_from_slice(&(aliases.len() as u32).to_le_bytes());
+        let mut at = parameters_offset;
+        for (i, values) in runtime_parameters.iter().enumerate() {
+            let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            heap.write(aligned + at, &bytes).map_err(gpu_fault)?;
+            push[80 + i * 8..88 + i * 8].copy_from_slice(&(base + at as u64).to_le_bytes());
+            at += bytes.len();
+        }
+        for (i, stage) in [Stage::Vs, Stage::Ps].into_iter().enumerate() {
+            push[64 + i * 8..72 + i * 8]
+                .copy_from_slice(&d.shader(stage).unwrap().addr.to_le_bytes());
+        }
+        if !feedback.bytes.is_empty() {
+            let root = base + feedback_offset as u64;
+            feedback.relocate(root);
+            heap.write(aligned + feedback_offset, &feedback.bytes)
+                .map_err(gpu_fault)?;
+            push[48..56].copy_from_slice(&root.to_le_bytes());
+        }
+        // Push bytes 56..60 are reserved; feedback uses the sparse root at 48.
         push[40..48].copy_from_slice(&(base + indices_offset as u64).to_le_bytes());
         push[0..8].copy_from_slice(&base.to_le_bytes());
         push[8..16].copy_from_slice(&(base + fault_offset as u64).to_le_bytes());
@@ -656,47 +1258,40 @@ impl DrawEngine {
             push[16 + i * 8..24 + i * 8].copy_from_slice(&(base + off as u64).to_le_bytes());
         }
         let uploaded = std::time::Instant::now();
-        let level = &surface.levels[0];
-        let width = level.pitch;
-        let height = level.height;
-        if let Some(t) = t {
-            if self.resident.is_none() {
-                let mut tiled = vec![0; surface.bytes as usize];
-                maps.read(backing, ctx, surface.base, &mut tiled)?;
-                maps.check_write(backing, ctx, surface.base, tiled.len())?;
-                let mut pixels = vec![0; width as usize * height as usize * 4];
-                level
-                    .layout
-                    .detile(&tiled, width, height, 1, &mut pixels)
-                    .map_err(|_| DrawError::Skip("skipped_target_detile"))?;
-                convert_component_order(&mut pixels, t.comp_swap());
-                gpu.load_target(width, height, &pixels).map_err(gpu_fault)?;
-                self.resident = Some(Resident {
-                    ctx,
-                    surface: surface.clone(),
-                    comp_swap: t.comp_swap(),
-                    aliases: maps.read_aliases(ctx, surface.base, tiled.len())?,
-                    baseline: tiled,
-                    dirty: false,
-                });
-                self.target_loads += 1;
-            }
-        } else {
-            gpu.load_target(
-                width,
-                height,
-                &vec![0; width as usize * height as usize * 4],
-            )
-            .map_err(gpu_fault)?;
-        }
         let (x, y, w, h) = d.viewport.rect();
         let (near, far) = d.viewport.depth_range();
         let scissor = effective_scissor(d);
         let target_ready = std::time::Instant::now();
-        let mut depth_frame = depth_surface
-            .map(|surface| DepthFrame::load(maps, backing, ctx, d, surface, width, height))
-            .transpose()?;
+        let mut depth_frame = if defer {
+            None
+        } else {
+            depth_surface
+                .map(|surface| {
+                    DepthFrame::load(
+                        maps,
+                        backing,
+                        ctx,
+                        d,
+                        surface,
+                        width,
+                        height,
+                        &mut self.host,
+                    )
+                })
+                .transpose()?
+        };
+        let depth_pixels = if defer && d.depth.depth_test() {
+            self.depth_resident
+                .as_ref()
+                .map(|r| r.frame.pixels.as_slice())
+        } else {
+            depth_frame.as_ref().map(|d| d.pixels.as_slice())
+        };
+        // Prefer scalar promotion; retry driver compiler refusals with S21's
+        // register array before recording a draw or committing attachments.
         let info = opgpu_vulkan::Draw {
+            pipeline_fallback: Some(crate::spill::register_array),
+            textures: [&native_bindings[0], &native_bindings[1]],
             vs: &shaders[0],
             ps: &shaders[1],
             push: &push,
@@ -712,36 +1307,19 @@ impl DrawEngine {
             instances: 1,
             blend: t.is_some_and(|t| t.blend_enabled()),
             blend_alpha_src: t.is_some_and(|t| t.blend & (1 << 29) == 0),
-            depth_buffer: depth_frame.as_ref().map(|depth| opgpu_vulkan::DepthBuffer {
-                pixels: &depth.pixels,
+            depth_buffer: depth_pixels.map(|pixels| opgpu_vulkan::DepthBuffer {
+                pixels,
                 compare: d.depth.depth_func(),
                 write: d.depth.depth_write(),
             }),
         };
         self.native_attempts += 1;
-        let depth_output = match gpu.draw_resident(&info) {
-            Ok(depth) => depth,
-            Err(e) => {
-                // A pipeline compiler failure is retried once using dynamic
-                // register indexing, before either attachment is committed.
-                if !e.starts_with("graphics pipeline: ERROR_INITIALIZATION_FAILED") {
-                    return Err(gpu_fault(e));
-                }
-                self.spill_attempts += 1;
-                let vs = crate::spill::register_array(&shaders[0]).map_err(gpu_fault)?;
-                let ps = crate::spill::register_array(&shaders[1]).map_err(gpu_fault)?;
-                let retry = opgpu_vulkan::Draw {
-                    vs: &vs,
-                    ps: &ps,
-                    ..info
-                };
-                gpu.draw_resident(&retry)
-                    .map_err(|e| gpu_fault(format!("graphics pipeline spill failed: {e}")))?
-            }
-        };
+        let depth_output = gpu.draw_resident(&info).map_err(gpu_fault)?;
         let mut fault = [0; 4];
-        heap.read(aligned + fault_offset, &mut fault)
-            .map_err(gpu_fault)?;
+        if !defer {
+            heap.read(aligned + fault_offset, &mut fault)
+                .map_err(gpu_fault)?;
+        }
         let flags = u32::from_le_bytes(fault);
         if flags & crate::shader::RESIDENT_FEEDBACK != 0 {
             return skip("retry_resident_feedback");
@@ -766,22 +1344,111 @@ impl DrawEngine {
             depth_frame
                 .as_mut()
                 .unwrap()
-                .store(maps, backing, ctx, &pixels)?;
+                .store(maps, backing, ctx, &pixels, &mut self.host)?;
         }
         gpu.commit_target().map_err(gpu_fault)?;
+        self.last_textured = has_images;
         self.textured_executed += u64::from(has_images);
         if let Some(resident) = &mut self.resident {
             resident.dirty = true;
+            if defer && d.depth.depth_test() && d.depth.depth_write() {
+                if let Some(depth) = &mut self.depth_resident {
+                    if !depth.dirty {
+                        resident.aliases.extend_from_slice(&depth.aliases);
+                    }
+                    depth.dirty = true;
+                }
+            }
         }
-        if self.executed < 4 {
-            eprintln!("opgpu: draw phases ctx={ctx} cold_device={cold_device} translate_us={} mirror_us={} device_us={} upload_us={} target_read_detile_us={} vk_draw_us={} resident_commit_us={}",
+        if self.verbose && self.executed < 4 {
+            let log_started = std::time::Instant::now();
+            eprintln!("opgpu: draw phases ctx={ctx} cold_device={cold_device} translate_us={} mirror_us={} device_us={} upload_us={} target_read_detile_us={} vk_draw_us={} resident_commit_us={} pipelines={:?} translations={:?}",
                 (translated - started).as_micros(), (mirrored - translated).as_micros(),
                 (device_ready - mirrored).as_micros(), (uploaded - device_ready).as_micros(),
                 (target_ready - uploaded).as_micros(), (rendered - target_ready).as_micros(),
-                rendered.elapsed().as_micros());
+                rendered.elapsed().as_micros(), gpu.pipeline_stats(), self.translations.stats);
+            self.host.log_us += log_started.elapsed().as_micros() as u64;
         }
         Ok(())
     }
+}
+
+fn target_versions(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    base: u64,
+    len: usize,
+) -> Result<Vec<Option<u64>>, Fault> {
+    maps.read_segments(ctx, base, len)?
+        .into_iter()
+        .map(|(id, off, len)| {
+            backing
+                .generation(id, off, len)
+                .map_err(|e| Fault::address(base, len as u64, e))
+        })
+        .collect()
+}
+
+pub(crate) fn read_set(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    d: &DrawState,
+    programs: &[Program],
+    subroutines: &[BTreeMap<u64, Program>],
+    aliases: &[(u64, u64)],
+) -> Result<
+    (
+        crate::buffer_ranges::ReadSet,
+        Vec<[Option<u64>; crate::buffer_ranges::SLOTS]>,
+    ),
+    DrawError,
+> {
+    let mut reads = crate::buffer_ranges::ReadSet::default();
+    let bases = d
+        .shaders
+        .iter()
+        .zip(programs)
+        .enumerate()
+        .map(|(index, (shader, program))| {
+            let discovery = crate::buffer_ranges::analyze(
+                maps,
+                backing,
+                ctx,
+                shader,
+                program,
+                &subroutines[index],
+                aliases,
+            );
+            reads.merge(discovery.reads);
+            discovery.bases
+        })
+        .collect();
+    // CP IBs, host program discovery and indices already use ordered MAP reads,
+    // independently of the shader mirror. Include active index/attachment
+    // allocations conservatively, without refreshing unrelated context MAPs.
+    if let Some(va) = d.draw.first_index_addr() {
+        reads.add(
+            va,
+            u64::from(d.draw.count) * u64::from(d.draw.index_bytes()),
+        );
+    }
+    if let Some(target) = d.targets.first() {
+        let surface =
+            opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), target)
+                .map_err(|_| DrawError::Skip("skipped_target_layout"))?;
+        reads.add(surface.base, surface.bytes);
+    }
+    if let Some(depth) = resolve_depth(d)? {
+        reads.add(
+            u64::from(d.depth.target.unwrap().z_read_base) << 8,
+            depth.bytes,
+        );
+        reads.add(depth.base, depth.bytes);
+    }
+    reads.normalize();
+    Ok((reads, bases))
 }
 
 /// Read indices through MAPs, apply OFFSET_2's element offset and INDX_OFFSET,
@@ -871,6 +1538,9 @@ fn validate_program(p: &Program) -> Result<(), DrawError> {
         if i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. }) {
             return skip("skipped_lds_8f");
         }
+        // Batched rollback is valid because shaders write only private colour,
+        // depth and status storage. Guest stores/atomics need a new commit
+        // contract before this gate can be broadened.
         if [
             "store",
             "atomic",
@@ -1291,6 +1961,7 @@ impl DepthFrame {
         surface: opgpu_surface::resolve::Resolved,
         width: u32,
         height: u32,
+        host: &mut HostStats,
     ) -> Result<Self, DrawError> {
         let level = &surface.levels[0];
         if width > level.pitch || height > level.height {
@@ -1298,15 +1969,19 @@ impl DepthFrame {
         }
         let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
         let mut tiled = vec![0; surface.bytes as usize];
+        let started = std::time::Instant::now();
         maps.read(backing, ctx, read_base, &mut tiled)?;
+        host.refresh_us += started.elapsed().as_micros() as u64;
         if d.depth.depth_write() {
             maps.check_write(backing, ctx, surface.base, tiled.len())?;
         }
         let mut pixels = vec![0; width as usize * height as usize * 2];
+        let started = std::time::Instant::now();
         level
             .layout
             .detile(&tiled, width, height, 1, &mut pixels)
             .map_err(|_| DrawError::Skip("skipped_depth_target_detile"))?;
+        host.tiling_us += started.elapsed().as_micros() as u64;
         Ok(Self {
             surface,
             tiled,
@@ -1321,12 +1996,25 @@ impl DepthFrame {
         backing: &mut impl Backing,
         ctx: u32,
         pixels: &[u8],
+        host: &mut HostStats,
     ) -> Result<(), DrawError> {
+        // A completed GPU draw can leave DB unchanged (depth disabled writes,
+        // rejected fragments, or equal depth). Do not retile/write it then.
+        maps.check_write(backing, ctx, self.surface.base, self.tiled.len())?;
+        if pixels == self.pixels {
+            host.unchanged_publications += 1;
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
         self.surface.levels[0]
             .layout
             .tile(pixels, self.width, self.height, 1, &mut self.tiled)
             .map_err(|_| DrawError::Skip("skipped_depth_target_tile"))?;
+        host.tiling_us += started.elapsed().as_micros() as u64;
+        let started = std::time::Instant::now();
         maps.write(backing, ctx, self.surface.base, &self.tiled)?;
+        host.target_written_bytes += self.tiled.len() as u64;
+        host.writeback_us += started.elapsed().as_micros() as u64;
         Ok(())
     }
 }
@@ -1461,6 +2149,15 @@ fn exec_access(body: Body) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uploads_round_partial_words_and_merge_overlapping_fixups_once() {
+        assert_eq!(
+            upload_ranges(vec![(0, 64), (8, 8), (63, 1), (64, 8), (101, 1)], 128),
+            [(0, 72), (100, 4)]
+        );
+        assert!(upload_ranges(vec![(3, 0)], 128).is_empty());
+    }
+
     #[test]
     fn refusal_details_include_values_and_map_permissions_and_classes_deduplicate() {
         let mut regs = opgpu_pm4::ShadowRegs::new();

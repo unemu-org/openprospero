@@ -111,6 +111,8 @@ pub fn compile_full(
             "a registered subroutine that is a shader",
         ));
     }
+    host.prepare_subroutines(&subs.keys().copied().collect::<Vec<_>>())
+        .map_err(abi(None))?;
     let launch = Launch {
         sgprs: host.sgpr_allocation().map_err(abi(None))?.min(104),
         vgprs: host.vgpr_allocation().map_err(abi(None))?.min(256),

@@ -10,6 +10,13 @@ use crate::valu::fp;
 use opgpu_gcn::interp::texture::{Sampler as Modes, LOG_STEPS, WEIGHT_BITS};
 
 fn arithmetic(s: &mut Spv, a: Word, b: Word, multiply: bool) -> R<Word> {
+    s.u32_helper(
+        if multiply { "image_mul" } else { "image_add" },
+        &[a, b],
+        |s, p| arithmetic_body(s, p[0], p[1], multiply),
+    )
+}
+fn arithmetic_body(s: &mut Spv, a: Word, b: Word, multiply: bool) -> R<Word> {
     let e = fp::Env {
         m: fp::Mode::of(0xc0),
         nan: crate::NanMode::Gcn,
@@ -27,7 +34,12 @@ fn sub(s: &mut Spv, a: Word, b: Word) -> R<Word> {
     let b = s.xor(s.t.u32, b, sign)?;
     arithmetic(s, a, b, false)
 }
-fn lerp(s: &mut Spv, a: Word, b: Word, w: Word) -> R<Word> {
+pub(super) fn lerp(s: &mut Spv, a: Word, b: Word, w: Word) -> R<Word> {
+    s.u32_helper("image_lerp", &[a, b, w], |s, p| {
+        lerp_body(s, p[0], p[1], p[2])
+    })
+}
+fn lerp_body(s: &mut Spv, a: Word, b: Word, w: Word) -> R<Word> {
     let t = s.t.u32;
     let (one, zero) = (s.u32c(1f32.to_bits()), s.u32c(0));
     let inv = sub(s, one, w)?;
@@ -39,7 +51,7 @@ fn lerp(s: &mut Spv, a: Word, b: Word, w: Word) -> R<Word> {
     let v = s.select(t, wz, a, v)?;
     s.select(t, wo, b, v)
 }
-fn weight(s: &mut Spv, frac: Word, disable_ceil: bool) -> R<Word> {
+pub(super) fn weight(s: &mut Spv, frac: Word, disable_ceil: bool) -> R<Word> {
     let scale = fc(s, (1 << WEIGHT_BITS) as f32);
     let scaled = fop(s, Op::FMul, frac, scale)?;
     let round = if disable_ceil {
@@ -133,12 +145,9 @@ fn implicit_lod(
         for (axis, (a, b)) in [(x0, x1), (y0, y1)].into_iter().enumerate() {
             let mut d = sub(&mut c.s, b, a)?;
             if !unnorm {
-                let size = if k == 0 {
-                    r.desc.width()
-                } else {
-                    r.desc.height()
-                };
-                let scale = c.s.u32c((size as f32).to_bits());
+                let size = r.parameter(c, o, r.raw.len() + k)?;
+                let scale = c.s.op1(Op::ConvertUToF, c.s.t.f32, size)?;
+                let scale = c.s.op1(Op::Bitcast, t, scale)?;
                 d = arithmetic(&mut c.s, d, scale, true)?;
             }
             let square = arithmetic(&mut c.s, d, d, true)?;
@@ -207,22 +216,13 @@ pub(super) fn evaluate(
             raw = finite(c, o, *addr.last().unwrap(), go)?;
         }
         if !op.lod && !op.zero {
-            let b = fc(&mut c.s, s.unwrap().bias);
+            let b = sampler.unwrap().parameter(c, o, 6)?;
+            let b = float(&mut c.s, b)?;
             raw = fop(&mut c.s, Op::FAdd, raw, b)?;
         }
     }
-    let clamp = |s: &mut Spv, v: Word, m: Modes| -> R<Word> {
-        let lo = fc(
-            s,
-            m.lod[0].max(r.desc.min_lod() as f32 / 256.0).min(m.lod[1]),
-        );
-        let hi = fc(s, m.lod[1]);
-        let v = s.ext(s.t.f32, crate::spv::glsl::FCLAMP, &[v, lo, hi])?;
-        let (z, last) = (fc(s, 0.0), fc(s, r.desc.last_level() as f32));
-        s.ext(s.t.f32, crate::spv::glsl::FCLAMP, &[v, z, last])
-    };
-    let clamped = if let Some(s) = s {
-        clamp(&mut c.s, raw, s)?
+    let clamped = if s.is_some() {
+        clamp(c, o, r, sampler.unwrap(), raw)?
     } else {
         raw
     };
@@ -234,6 +234,8 @@ pub(super) fn evaluate(
             zero,
         ]);
     }
+    let single_level = (!op.load && (op.zero || s.unwrap().mip == 0)) || r.desc.last_level() == 0;
+    let interpolate_mips = !op.load && !single_level && s.unwrap().mip == 2;
     let (l0, l1, mw) = if op.load {
         let l = if op.lod { *addr.last().unwrap() } else { zero };
         (l, l, zero)
@@ -245,7 +247,7 @@ pub(super) fn evaluate(
             let half = fc(&mut c.s, 0.5);
             let round = if s.preclamp {
                 let v = fop(&mut c.s, Op::FAdd, raw, half)?;
-                clamp(&mut c.s, v, s)?
+                clamp(c, o, r, sampler.unwrap(), v)?
             } else {
                 fop(&mut c.s, Op::FAdd, clamped, half)?
             };
@@ -264,10 +266,14 @@ pub(super) fn evaluate(
         }
     };
     let linear = if let Some(s) = s {
-        let z = fc(&mut c.s, 0.0);
-        let min = c.s.cmp(Op::FOrdGreaterThan, clamped, z)?;
-        let (a, b) = (c.s.boolc(s.xy[1] == 1), c.s.boolc(s.xy[0] == 1));
-        c.s.select(c.s.t.bool, min, a, b)?
+        if s.xy[0] == s.xy[1] {
+            c.s.boolc(s.xy[0] == 1)
+        } else {
+            let z = fc(&mut c.s, 0.0);
+            let min = c.s.cmp(Op::FOrdGreaterThan, clamped, z)?;
+            let (a, b) = (c.s.boolc(s.xy[1] == 1), c.s.boolc(s.xy[0] == 1));
+            c.s.select(c.s.t.bool, min, a, b)?
+        }
     } else {
         c.s.boolc(false)
     };
@@ -275,7 +281,7 @@ pub(super) fn evaluate(
     let w0 = c.s.cmp(Op::INotEqual, mw, one)?;
     let w1 = c.s.cmp(Op::INotEqual, mw, z)?;
     let mut values = [[zero; 4]; 2];
-    for l in 0..=r.desc.last_level() {
+    for l in 0..=if single_level { 0 } else { r.desc.last_level() } {
         let level = c.s.u32c(l);
         let a = c.s.cmp(Op::IEqual, l0, level)?;
         let a = and(&mut c.s, a, w0)?;
@@ -289,6 +295,9 @@ pub(super) fn evaluate(
             values[1][k] = c.s.select(t, b, got[k], values[1][k])?;
         }
     }
+    if !interpolate_mips {
+        return Ok(values[0]);
+    }
     let mut result = [zero; 4];
     for k in 0..4 {
         result[k] = lerp(&mut c.s, values[0][k], values[1][k], mw)?;
@@ -296,8 +305,27 @@ pub(super) fn evaluate(
     Ok(result)
 }
 
-fn map_texel(s: &mut Spv, x: Word, size: u32, mode: u32) -> R<(Word, Word)> {
-    let (z, n) = (s.i32c(0), s.i32c(size as i32));
+fn clamp(c: &mut Ctx, o: usize, r: &Resource, sampler: &Sampler, v: Word) -> CResult<Word> {
+    let tmin = r.parameter(c, o, r.raw.len() + 2)?;
+    let min = sampler.parameter(c, o, 4)?;
+    let max = sampler.parameter(c, o, 5)?;
+    let tmin = float(&mut c.s, tmin)?;
+    let min = float(&mut c.s, min)?;
+    let max = float(&mut c.s, max)?;
+    let lo =
+        c.s.ext(c.s.t.f32, crate::spv::glsl::FCLAMP, &[tmin, min, max])?;
+    let v =
+        c.s.ext(c.s.t.f32, crate::spv::glsl::FCLAMP, &[v, lo, max])?;
+    let z = fc(&mut c.s, 0.0);
+    let last = fc(&mut c.s, r.desc.last_level() as f32);
+    Ok(c.s.ext(c.s.t.f32, crate::spv::glsl::FCLAMP, &[v, z, last])?)
+}
+
+pub(super) fn map_texel(s: &mut Spv, x: Word, size: Word, mode: u32) -> R<(Word, Word)> {
+    let z = s.i32c(0);
+    let n = s.as_i32(size)?;
+    let one = s.i32c(1);
+    let last = s.sub(s.t.i32, n, one)?;
     let t = s.t.i32;
     let low = s.cmp(Op::SGreaterThanEqual, x, z)?;
     let high = s.cmp(Op::SLessThan, x, n)?;
@@ -305,15 +333,15 @@ fn map_texel(s: &mut Spv, x: Word, size: u32, mode: u32) -> R<(Word, Word)> {
     let v = match mode {
         0 => s.op2(Op::SMod, t, x, n)?,
         1 => {
-            let nn = s.i32c((2 * size) as i32);
+            let two = s.i32c(2);
+            let nn = s.op2(Op::IMul, t, n, two)?;
             let a = s.op2(Op::SMod, t, x, nn)?;
             let first = s.cmp(Op::SLessThan, a, n)?;
-            let last = s.i32c((2 * size - 1) as i32);
+            let last = s.sub(t, nn, one)?;
             let flip = s.sub(t, last, a)?;
             s.select(t, first, a, flip)?
         }
         _ => {
-            let last = s.i32c(size as i32 - 1);
             let a = s.select(t, low, x, z)?;
             s.select(t, high, a, last)?
         }
@@ -341,13 +369,13 @@ fn level_sample(
     go: Word,
 ) -> CResult<[Word; 4]> {
     let t = c.s.t.u32;
-    let size = [
-        (r.desc.width() >> level).max(1),
-        (r.desc.height() >> level).max(1),
-    ];
+    let may_linear = !op.load && s.is_some_and(|s| s.xy.contains(&1));
+    let dimensions = if r.desc.rsrc_type() == 8 { 1 } else { 2 };
+    let at = r.level_parameter(level);
+    let size = [r.parameter(c, o, at)?, r.parameter(c, o, at + 1)?];
     let mut base = [c.s.i32c(0); 2];
     let mut weights = [c.s.u32c(0); 2];
-    for k in 0..if r.desc.rsrc_type() == 8 { 1 } else { 2 } {
+    for k in 0..dimensions {
         if op.load {
             base[k] = c.s.as_i32(xy[k])?;
             continue;
@@ -356,7 +384,7 @@ fn level_sample(
         let mode = s.clamp[k];
         let mut v = finite(c, o, xy[k], go)?;
         if !(unorm || s.unnormalized) {
-            let scale = fc(&mut c.s, size[k] as f32);
+            let scale = c.s.op1(Op::ConvertUToF, c.s.t.f32, size[k])?;
             v = fop(&mut c.s, Op::FMul, v, scale)?;
         }
         let bits = c.s.op1(Op::Bitcast, t, v)?;
@@ -377,21 +405,27 @@ fn level_sample(
             v = float(&mut c.s, abs)?;
         }
         if matches!(mode, 4 | 5) {
-            let (z, n) = (fc(&mut c.s, 0.0), fc(&mut c.s, size[k] as f32));
+            let z = fc(&mut c.s, 0.0);
+            let n = c.s.op1(Op::ConvertUToF, c.s.t.f32, size[k])?;
             v = c.s.ext(c.s.t.f32, crate::spv::glsl::FCLAMP, &[v, z, n])?;
         }
-        let half = fc(&mut c.s, 0.5);
-        let shifted = fop(&mut c.s, Op::FSub, v, half)?;
-        v = c.s.select(c.s.t.f32, linear, shifted, v)?;
+        if may_linear {
+            let half = fc(&mut c.s, 0.5);
+            let shifted = fop(&mut c.s, Op::FSub, v, half)?;
+            v = c.s.select(c.s.t.f32, linear, shifted, v)?;
+        }
         let floor = c.s.ext(c.s.t.f32, crate::spv::glsl::FLOOR, &[v])?;
         base[k] = c.s.op1(Op::ConvertFToS, c.s.t.i32, floor)?;
-        let frac = fop(&mut c.s, Op::FSub, v, floor)?;
-        let w = weight(&mut c.s, frac, s.disable_lsb_ceil)?;
-        let zero = c.s.u32c(0);
-        weights[k] = c.s.select(t, linear, w, zero)?;
+        if may_linear {
+            let frac = fop(&mut c.s, Op::FSub, v, floor)?;
+            let w = weight(&mut c.s, frac, s.disable_lsb_ceil)?;
+            let zero = c.s.u32c(0);
+            weights[k] = c.s.select(t, linear, w, zero)?;
+        }
     }
     let mut taps = [[c.s.u32c(0); 4]; 4];
-    for (tap, got) in taps.iter_mut().enumerate() {
+    let tap_count = if may_linear { 1 << dimensions } else { 1 };
+    for (tap, got) in taps.iter_mut().enumerate().take(tap_count) {
         let mut active = go;
         let mut inside = c.s.boolc(true);
         let mut coord = [0; 2];
@@ -455,9 +489,16 @@ fn level_sample(
             got[0] = c.s.select(t, pass, one, zero)?;
         }
     }
+    if !may_linear {
+        return Ok(taps[0]);
+    }
     let mut out = [0; 4];
     for (k, v) in out.iter_mut().enumerate() {
         let a = lerp(&mut c.s, taps[0][k], taps[1][k], weights[0])?;
+        if dimensions == 1 {
+            *v = a;
+            continue;
+        }
         let b = lerp(&mut c.s, taps[2][k], taps[3][k], weights[0])?;
         *v = lerp(&mut c.s, a, b, weights[1])?;
     }
@@ -480,10 +521,11 @@ fn texel(
     let z = c.s.u32c(0);
     let integer = matches!(r.desc.num_format(), 4 | 5);
     let one = c.s.u32c(if integer { 1 } else { 1f32.to_bits() });
-    let lev = &r.surface.levels[level as usize];
-    let offset = address::Plan::new(lev.layout).emit(&mut c.s, xy[0], xy[1])?;
+    let at = r.level_parameter(level);
+    let plan = address::Plan::new(r.surface.levels[level as usize].layout);
+    let offset = address::Plan::emit_parameters(c, o, r, &plan, at + 4, xy[0], xy[1])?;
     let wide = c.s.u64();
-    let base = c.s.u64c(r.surface.base + lev.offset);
+    let base = r.parameter64(c, o, at + 2)?;
     let va = c.s.add(wide, base, offset)?;
     let read = and(&mut c.s, go, inside)?;
     let mut raw = [z, z, z, one];
@@ -492,8 +534,7 @@ fn texel(
         let addr = c.s.add(wide, va, off)?;
         let bits = c.s.u32c(r.bits);
         let value = mem::read_bits(c, o, addr, bits, read)?;
-        let nf = c.s.u32c(r.desc.num_format());
-        raw[k as usize] = mem::to_reg(&mut c.s, value, bits, nf)?.0;
+        raw[k as usize] = mem::image_to_reg(&mut c.s, value, r.bits, r.desc.num_format())?;
     }
     for (k, v) in raw.iter_mut().enumerate() {
         let b = if border == 2 || (border == 1 && k == 3) {

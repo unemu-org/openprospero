@@ -12,6 +12,31 @@ const VA_END: u64 = 1 << 40;
 /// access; writes are synchronous and visible through aliases when they return.
 /// The transport must serialize region replacement against this borrowed service.
 pub trait Backing {
+    fn revision(&self) -> Option<u64> {
+        None
+    }
+    /// Complete physical changes since a revision; None requires a fresh scan.
+    fn changes_since(&self, _revision: u64) -> Option<Vec<(u32, u64, u64)>> {
+        None
+    }
+
+    /// Exact monotonically changing generation for every byte in this range.
+    /// None means external writes are not tracked: callers must read again.
+    fn generation(&self, _id: u32, _offset: u64, _len: usize) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+    /// Refresh cached bytes without replacing equal bytes. Backings with direct
+    /// access can avoid both a temporary allocation and unchanged-page copies.
+    fn read_changed(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<bool, String> {
+        let mut bytes = vec![0; out.len()];
+        self.read(id, offset, &mut bytes)?;
+        let changed = bytes != out;
+        if changed {
+            out.copy_from_slice(&bytes);
+        }
+        Ok(changed)
+    }
+
     fn check(&self, id: u32, offset: u64, len: usize, write: bool) -> Result<(), String>;
     fn read(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), String>;
     fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), String>;
@@ -268,6 +293,33 @@ impl Mappings {
         }
         Ok(())
     }
+    /// Freshly compare readable MAP spans against cached bytes. Permissions and
+    /// every backing fragment are checked before updating the cache.
+    pub fn read_changed(
+        &self,
+        backing: &impl Backing,
+        ctx: u32,
+        va: u64,
+        out: &mut [u8],
+    ) -> Result<bool, Fault> {
+        let spans = self.spans(ctx, va, out.len() as u64, GPU_READ)?;
+        for &(id, off, n) in &spans {
+            backing
+                .check(id, off, n, false)
+                .map_err(|e| Fault::address(va, out.len() as u64, e))?;
+        }
+        let len = out.len() as u64;
+        let mut at = 0;
+        let mut changed = false;
+        for (id, off, n) in spans {
+            changed |= backing
+                .read_changed(id, off, &mut out[at..at + n])
+                .map_err(|e| Fault::address(va, len, e))?;
+            at += n;
+        }
+        Ok(changed)
+    }
+
     /// Validate a complete destination without modifying guest memory.
     pub fn check_write(
         &self,
@@ -330,8 +382,26 @@ impl Mappings {
 
 /// Sparse dump page images. Offsets and backing IDs have no relation to host VAs.
 #[derive(Default, Debug)]
-pub struct PageImages(BTreeMap<u32, BTreeMap<u64, Vec<u8>>>);
+pub struct PageImages(
+    BTreeMap<u32, BTreeMap<u64, Vec<u8>>>,
+    BTreeMap<(u32, u64), u64>,
+    u64,
+    Vec<(u64, u32, u64, u64)>,
+);
+static NEXT_PAGE_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 impl PageImages {
+    fn changed(&mut self, id: u32, offset: u64, stop: u64) {
+        let version = NEXT_PAGE_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.2 = version;
+        self.3.push((version, id, offset, stop));
+        if self.3.len() > 4096 {
+            self.3.drain(..2048);
+        }
+        for page in offset / 16384..stop.div_ceil(16384) {
+            self.1.insert((id, page), version);
+        }
+    }
+
     pub fn insert(&mut self, id: u32, offset: u64, bytes: Vec<u8>) -> Result<(), Fault> {
         let stop = offset
             .checked_add(bytes.len() as u64)
@@ -347,6 +417,7 @@ impl PageImages {
             return Err(Fault::BadMessage("empty or overlapping page image".into()));
         }
         pages.insert(offset, bytes);
+        self.changed(id, offset, stop);
         Ok(())
     }
     fn pieces(&self, id: u32, offset: u64, len: usize) -> Result<Vec<(u64, usize, usize)>, String> {
@@ -371,6 +442,36 @@ impl PageImages {
     }
 }
 impl Backing for PageImages {
+    fn revision(&self) -> Option<u64> {
+        Some(self.2)
+    }
+    fn changes_since(&self, revision: u64) -> Option<Vec<(u32, u64, u64)>> {
+        if revision > self.2
+            || self
+                .3
+                .first()
+                .is_some_and(|c| revision < c.0 && self.3.len() >= 2048)
+        {
+            return None;
+        }
+        Some(
+            self.3
+                .iter()
+                .filter(|c| c.0 > revision)
+                .map(|c| (c.1, c.2, c.3))
+                .collect(),
+        )
+    }
+
+    fn generation(&self, id: u32, offset: u64, len: usize) -> Result<Option<u64>, String> {
+        self.check(id, offset, len, false)?;
+        Ok(self
+            .1
+            .range((id, offset / 16384)..(id, (offset + len as u64).div_ceil(16384)))
+            .map(|(_, &v)| v)
+            .max())
+    }
+
     fn check(&self, id: u32, offset: u64, len: usize, _: bool) -> Result<(), String> {
         self.pieces(id, offset, len).map(|_| ())
     }
@@ -390,6 +491,7 @@ impl Backing for PageImages {
             pages.get_mut(&base).unwrap()[off..off + n].copy_from_slice(&data[at..at + n]);
             at += n;
         }
+        self.changed(id, offset, offset + data.len() as u64);
         Ok(())
     }
 }
@@ -397,6 +499,33 @@ impl Backing for PageImages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changed_read_validates_all_permissions_before_mutating_cached_bytes() {
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        let mut pages = PageImages::default();
+        pages.insert(1, 0, vec![37; 32]).unwrap();
+        for (va, attr, off) in [(0x4000, GPU_READ, 0), (0x4010, GPU_WRITE, 16)] {
+            maps.map(
+                1,
+                Map {
+                    va,
+                    size: 16,
+                    attr,
+                    backing: 1,
+                    backing_offset: off,
+                },
+            )
+            .unwrap();
+        }
+        let mut cached = vec![0; 32];
+        assert!(maps.read_changed(&pages, 1, 0x4000, &mut cached).is_err());
+        assert_eq!(cached, [0; 32]);
+        maps.attr(1, 0x4010, 16, GPU_READ).unwrap();
+        assert!(maps.read_changed(&pages, 1, 0x4000, &mut cached).unwrap());
+        assert_eq!(cached, [37; 32]);
+        assert!(!maps.read_changed(&pages, 1, 0x4000, &mut cached).unwrap());
+    }
     #[test]
     fn resident_aliases_include_partial_overlap_but_never_unreadable_maps() {
         let mut maps = Mappings::default();

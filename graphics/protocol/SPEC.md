@@ -132,6 +132,56 @@ guest modules and used to generate the host Rust constants):
 | 5 | `BAD_PACKET` | PM4 the runtime cannot execute |
 | 6 | `NO_CONTEXT` | `ctx` unknown |
 
+## PM4 submitted extents
+
+The runtime reads exactly `dwords * 4` bytes for each submitted IB and starts
+each root independently in list order. The PM4 walker reports truncation
+without reading a body outside that extent.
+
+**ASSUMED, owner accepted 2026-10-27 (op-xe1.12):** a type-3 ordinary NOP
+(opcode `0x10`) whose complete header is inside the IB but whose body extends
+past its end exhausts that IB. Ignore the available partial body and end this
+IB there; a nested IB returns to its caller, and a subsequent root begins at
+its own VA. Keep the submitted extent unchanged. Never read past it, grow it
+from another descriptor or mapped content, or synthesize a label/interrupt.
+Only actually executed completion packets produce `LABEL`; `SUBMIT_COMPLETE`
+follows normal exhaustion of all roots. Existing predicate/reserved-header
+validation still applies. The special header-only `PKT3_NOP_PAD` is unchanged.
+Every other truncated packet is `BAD_PACKET`, and later roots do not execute.
+
+Evidence: **MEASURED S24 r9 submit 541**, ShellUI's own submission: ioctl-entry,
+admission and host descriptors all specify **670 dwords**, including the final
+ordinary count-zero NOP header. This motivates the candidate; it does not
+measure console execution semantics.
+
+**OPEN console probe:** authored progress label followed by a terminal ordinary
+count-zero NOP; compare complete NOP, type-2 and special header-only NOP controls.
+Place a separate body word and sentinel `WRITE_DATA` in mapped storage outside
+the advertised extent, then an independent next root with completion EOP/label
+and interrupt. Use a bounded watchdog; record progress, sentinel, completion,
+fault/reset and subsequent valid-submit/flip recovery. Repeat with larger NOP
+counts, a truncated non-NOP negative control and declared length varied by one
+dword. Record firmware and exact authored input/results. Console verification
+remains OPEN. See [the research note](../../docs/research/t5-setup-page.md#nop-past-the-ib-end--open).
+
+### Runtime resource limits
+
+Work and event storage have separate host limits, not hardware size conventions.
+The default execution budget is **4,194,304 dwords per submit**, charged for
+every root/nested IB acquisition, including repeated addresses; the nested-call
+depth limit is one, and chains still spend the work budget. The live vhost
+session allows **16,383 LABEL events**, plus one final `SUBMIT_COMPLETE` or
+`ERROR`, within its existing 16,384-event result/history bound. It checks a
+label's event slot **before** writing guest memory; exhaustion is `BAD_PACKET`
+with the completed prefix preserved and no unreported store or fabricated
+completion. State/NOP dwords do not spend label slots. Transport reset restores
+both limits. These limits do not change the submitted IB extents.
+
+S24 r10 submit 564 measured 16,493 root dwords but only 81 labels. The former
+live override of the dword budget with the event-slot count rejected this valid
+stream before its final interrupt; offline replay used a different work limit.
+All runtime replay paths must use the same live limits when testing that case.
+
 ## Dump files (F4)
 
 A dump is the message stream as the runtime would receive it, plus the page images `MAP` refers to.
@@ -151,6 +201,260 @@ The replayer feeds kind 1 records to the runtime in order, serves kind 2 bytes a
 kind 4 when present). A dump of a real-console capture is produced by a converter
 (`graphics/tools/replay`, `ps4-gnm-scrape` → dump); a dump of an OpenProspero run would be written
 by the kernel driver or a tap on the transport, so both use this one format.
+
+## Bulk surface copies, freshness and draw telemetry
+
+Whole-surface tile/detile resolves one base per 8x8 micro-tile plane and copies
+precomputed contiguous runs, including split depth tiles and their bank/slice
+rotations. Padding and exact MAP permissions are preserved. No address-mode
+support or surface admission is broadened by the bulk path.
+
+Resident draws perform no intermediate target tiling. Every existing feedback,
+resize, label/EOP, flip and submit-end boundary still completes and publishes
+before releasing the guest. Readback equal to the loaded linear attachment
+proves that no target store or retiling is necessary; destination permissions
+are still checked. Changed colour publication preserves guest edits observed
+since LOAD and writes only coalesced changed 256-byte ranges. This reduces
+stores, not publication boundaries; it does not assume the CPU cannot read a
+target after a label. Native texture versions remain immutable and invalidate
+on the actual backing changes as before.
+
+Shared guest RAM is copied with aligned volatile 64-bit accesses and byte edges;
+unchanged cache lines are compared exactly. Fragmented memory tables are fully
+validated before a copy starts. Completion scalars retain their separate atomic
+release-store path. Untracked RAM has no invented clean generation. Exact
+backing generations may skip unchanged pages/resources. Repeated native sample
+sites share one T# snapshot within a draw, with a fresh check on each later draw.
+
+`--verbose` enables draw/MAP inventories and detailed refusal catalogues;
+otherwise they are gated before formatting. Named refusal counters, errors,
+compiler warnings and the S24 per-submit summary lines remain enabled.
+`phase=draw_batch` retains its existing fields and adds `tiling_us`, `refresh_us`,
+`log_us`, `writeback_us`, `other_us`, `execute_us`, `phase_overlap_us`,
+`summary_log_us`, `target_written_bytes` and `unchanged_publications`.
+Host conversion, refresh and publication timers exclude Vulkan calls. `other_us`
+exposes the execution remainder, including CP/decoder/resource planning and
+allocations; `phase_overlap_us` exposes any excess measured sum instead of
+hiding it. `log_us` measures execution diagnostics; `summary_log_us` measures
+the summary prefix outside execution, excluding the reporting line's own I/O.
+Evidence, CPU benchmarks and exact GPU/S24 commands are in
+[`t5-bulk-publication.md`](../../docs/research/t5-bulk-publication.md).
+
+## Host compiler caches and runtime shader data
+
+Compiler caches are host implementation details; they never authorize a guest
+completion, replace admission checks, or alter label/interrupt ordering.
+
+- Shader modules and complete fixed-function pipeline keys are cached within
+  one Vulkan device. The translation key includes reachable code and ordered
+  subroutine bodies, launch allocation/mode, active stage I/O and resource
+  structural classes. Hashes are followed by equality checks.
+- Guest code/fetch addresses, user SGPR values, admitted T#/S# words, texture
+  dimensions/pitch, numeric LOD values and checked addressing plans are runtime
+  data. Graphics supplies them through push constants/private buffer records
+  retained with the draw's ordered uploads. Admission runs at every use; GPU
+  descriptor equality, MAP permissions, feedback and fault guards remain active
+  on translation/pipeline hits. Formats, coordinate dimensionality, mip expansion
+  count and sampler modes that change emitted code remain structural key inputs.
+  Addressing classes also key each level's tile footprint and sparse XOR support;
+  zero basis terms, unused mip paths and point-filter taps are omitted. Numeric
+  coefficients remain runtime data. The software texture unit emits only the
+  admitted component conversion and shares exact arithmetic/lookup helpers;
+  this does not relax format, fault, feedback or memory-ordering checks.
+- **Persistent cache loading/saving is disabled on MoltenVK**, including when
+  `OPGPU_PIPELINE_CACHE_DIR` is set. Apple hosts fail closed if driver identification
+  is unavailable. The variable is ignored with a diagnostic before any cache
+  directory or file access. In-process shader/module/pipeline and empty-initialized
+  Vulkan driver caches remain enabled. Other Vulkan drivers may opt into a cache
+  directory outside git, with driver/UUID validation as before.
+- **MEASURED S24 r13 (2026-10-27):** loading 140,145,694 bytes of MoltenVK cache
+  caused 258,033,580 microseconds of device preparation, exhausting the transport
+  completion timeout on submit 1. This supersedes earlier persistent-cache
+  recommendations for MoltenVK; its MSL cache is not a native pipeline archive.
+- Cache diagnostics report field cardinalities and changes on creations;
+  fingerprints are telemetry, never cache identities. A submit creating more
+  than eight pipelines emits a warning with its context, submit ID and compiler
+  time. The warning is not a work budget, refusal or completion condition.
+  Each actual pipeline creation also reports stage/module IDs, SPIR-V byte
+  sizes/fingerprints and wall time in `vkCreateGraphicsPipelines`. That time
+  includes conversion/library/native compilation; it is not isolated Metal time.
+  Private MoltenVK shader dumps can supply actual MSL sizes for the same modules.
+- The private r10 submit-564 compiler gate distinguishes cold measurement from
+  warm compilation. Pass 0 reports the initial cost and warms the system shader
+  cache; pass 1 creates a fresh Vulkan device and must create one pipeline per
+  distinct key within `OPGPU_MAX_SUBMIT_COMPILE_US` (2,000,000 in the Metal gate).
+  Pass 2 reuses pass 1's device and requires zero new pipelines and all draw hits.
+  All three passes retain fault, label, interrupt and publication checks. The
+  warm timing gate is not replaced by timing an all-hit application-cache pass;
+  it does not claim that shaders compile cold within two seconds.
+
+Evidence, structural-key audit, validation limits and exact reruns are recorded
+in `docs/research/t5-setup-page.md`, rounds 17–18. No wire-format version changes.
+
+## Hybrid sampled textures (op-xe1.13)
+
+**OWNER DECISION 2026-10-27:** graphics may replace the software texel walk with
+native host images for admitted common 2D samples. This changes host execution,
+not guest admission or completion. The candidate's Metal pixel and latency gates
+remain OPEN; see `docs/research/t5-hybrid-textures.md` for evidence and exact tests.
+
+- Native selection is per instruction/T#/S# pair. The profile supports
+  non-array 1D/2D, level zero only, unpacked 8/16-bit UNORM/SNORM/integer and
+  16/32-bit float or 32-bit integer formats with Vulkan counterparts, equal
+  min/mag point or linear filters, and repeat/mirrored-repeat/edge/border modes.
+  Device format features, image limits and at least eight subtexel precision bits
+  for linear filtering are required. Float NaNs/infinities/subnormals, other
+  number formats, mixed filters, multilevel LOD, loads/queries/comparisons and
+  unsupported image/address types retain the software unit with named selection
+  counters. Existing admission refusals remain named and are never skipped.
+  A 1D resource uses a single-row native 2D image with a fixed host Y coordinate;
+  it never consumes a fictitious guest Y or applies the guest sampler's Y mode.
+- Native level-zero sampling uses explicit LOD (no implicit derivatives inside
+  descriptor/EXEC control flow). Point samples preserve software coordinate
+  arithmetic/address mapping and use native image fetch; linear samples use
+  native image sampling. Operand/texel-domain finite guards, descriptor equality,
+  active-lane guards and T# component selectors remain. Numeric addresses,
+  dimensions, pitch, SGPRs and LOD remain runtime data. The pixel gate is the
+  chapter-15 accepted maximum one-LSB filtering difference, not an unchecked
+  equivalence claim.
+- CPU upload uses the admitted opgpu-tiling layout. One/two-component formats
+  expand to RGBA before upload so border replacement also covers missing
+  components; image views use identity swizzles and T# selectors run afterward.
+  An immutable image version is cached by context, complete T#, physical spans
+  and backing generations. Unknown generations require byte comparison.
+  Descriptor/sampler sets use one combined-image-sampler binding per distinct
+  admitted pair, up to 16 per stage; the full pipeline key includes both stage
+  layout counts and generated shader words. No guest bytes enter a disk cache.
+- Discovery checks resident aliases before native snapshots. Feedback, aliasing
+  samples, target replacement and guest-observable sync still complete and
+  publish earlier work first. Guest writes and our own publication invalidate
+  the same backing generations. Prepared draws retain immutable images,
+  samplers, descriptor pools and staging through confirmed GPU completion;
+  canceled work leaves its image upload pending. Pending texture bytes count
+  once per image toward the existing batch limit. Nothing writes guest memory
+  after its releasing label or interrupt.
+- Texture phase counters report detiles, generation/byte hits, fallback reasons,
+  host image creations/hits, descriptor sets and staged upload bytes. The existing
+  statically addressed VGPRs/SGPRs remain independent scalars on every backend,
+  including MoltenVK. Never dynamically index a whole register file to inhibit
+  promotion, including as a compiler-error retry. Relative register addressing
+  retains its explicit selection semantics. In-process compiler caches stay
+  enabled and MoltenVK persistence stays disabled.
+
+## Bounded mirror refresh
+
+The shader mirror retains the existing readable-MAP layout, 256 MiB budget,
+40-bit walk and exact byte permissions. Before each draw its host read plan
+covers reachable code/fetch programs, scalar loads and descriptor tables, every
+proven V# allocation and T# surface, active indices and colour/depth attachments.
+Scalar facts propagate through forward CFG joins and known fetch calls. Adjacent
+`s_add_u32`/`s_addc_u32` pairs preserve exact pointer carry; MOVK invalidates only
+its actual destination width. Descriptor memory is reread at the ordered use
+point, even when shader code and pipeline translations are cached.
+
+Only MAP pieces intersecting a complete proven set are refreshed. Unknown
+descriptors, scalar addresses/offsets, unbounded vector offsets, swizzles not
+bounded by this analysis, relative addressing, loops or analysis/call limits
+select a named, counted **full readable-MAP refresh**, and execution continues
+through the existing fault/completion path. A read-plan limit never skips a
+draw or synthesizes completion. GPU address and descriptor checks remain intact.
+CP root IB acquisition, index reads, host target loads and descriptor discovery
+retain their existing MAP reads and publication dependencies.
+
+Selected pieces use exact backing generations when available. With untracked
+live RAM, each selected piece is freshly compared using volatile cache-line
+reads; equal bytes need no copy/upload. There is no inferred clean epoch from
+an absent DIRTY event, submit number, fence or unchanged descriptor. Newly
+selected pieces are loaded even at an unchanged global revision; partial
+refresh cannot advance the revision claiming that every MAP piece is current.
+Layout/permission changes rebuild metadata and retain launch-tail invalidation.
+Own writeback and feedback publication invalidate/refresh the same data before
+later sampling, and all writes remain before their releasing label/interrupt.
+
+Draw-phase counters report actual mirror guest bytes refreshed/reused, pieces
+checked/changed, bounded/full refresh attempts (including retries) and cumulative
+named full-refresh reasons. Metadata construction is not guest data read traffic.
+Evidence, correctness tests and deferred guest/QEMU dirty tracking proposals:
+`docs/research/t5-bounded-mirror.md`. No dirty-tracking transport/kernel change
+is implemented by this optimization.
+
+## Resolved buffer reads and fault publication
+
+Graphics may accelerate V#/SMRD reads using host-resolved contiguous readable
+mirror spans. A fixed per-stage private table, indexed by base SGPR slot, contains
+guest start, exclusive four-byte-access limit and mirror offset. CPU scalar facts
+are best-effort hints; the actual GPU VA must pass the span check. Unknown bases,
+holes, protected words, addresses outside that span and resident-target feedback
+retain the exact shared 40-bit page walk and byte-coverage checks. No invalid
+descriptor, resource OOB behavior, mapped-memory fault or named refusal changes.
+Guest descriptor words, addresses, stride and swizzle remain runtime data.
+
+Range tables are snapshotted with ordered draw uploads and loaded once per used
+slot before guest shader execution. Spans are clipped around dirty target aliases;
+accesses crossing those boundaries take the feedback path and publish/retry as
+before. Table contents never specialize a pipeline or authorize guest completion.
+Statically typed 32-bit component reads combine descriptor bounds, wrapped or
+swizzled offset, resolved address/fallback, witness and guarded load in one shared
+operation. An unmapped access returns a fault indication and the caller stops
+before using its value. Dynamic and narrow formats retain their exact conversions,
+two-word all-or-nothing checks and witnesses; SMRD retains its scalar OOB policy.
+
+Dirty render-target aliases are resolved on the host into private sparse feedback
+metadata, snapshotted with each draw's ordered heap uploads. Push bytes 48..55
+hold its root (zero when clean); bytes 56..59 are reserved. L1 indexes VA[39:26],
+L2 indexes VA[25:14]; an L2 entry is zero for clean, 1 for all aligned words dirty,
+or a pointer to a 512-byte bitmap (one bit per aligned four-byte read). Any dirty
+byte marks its word, preserving the exact former interval-overlap test. The shader
+uses a fixed number of loads/comparisons, with no range scan or alias-count limit.
+The normal MAP permissions/byte coverage and named feedback publish/retry remain
+mandatory. Metadata is outside the guest mirror and never grants read permission.
+Private uploads retain batch ownership until completion; nothing of earlier work
+becomes guest-visible after its releasing label or interrupt.
+
+Straight-line single-block fetch subroutines inline without a synthetic once-loop;
+the runtime return-address and wave-fault checks remain. Conditional returns and
+real guest loops retain their existing structured lowering.
+
+Fault/refusal bits accumulate in invocation-private state. Fatal recording occurs
+only on the stopping branch. All guest normal/fault returns converge on the host
+invocation epilogue: one conditional publication after all VS coefficient-corner
+executions, or before the PS return/discard selection. No successful invocation
+performs a publication atomic; no invocation publishes more than once. Wave checks
+retain atomic reads and include the local fatal mask so a subsequent corner cannot
+loop before that invocation publishes. Marks become visible before invocation exit.
+Guest writeback and releasing labels/interrupts retain their previous ordering.
+
+Float helpers share complete operations, including MODE input/output and NaN
+policy, rather than repeating these expressions around every call site. MODE 192
+needs no integer denormal arithmetic, but S21 measured different Metal NaN payload
+and signed-zero behavior: those repairs remain. Native FAdd/FMul retain
+NoContraction; this is not permission to relax GCN arithmetic.
+Denormal flushing tests the exponent alone: both signed zeros already equal
+their sign bit. Native add/mul cores' signed-zero repair also flushes their
+result, so complete native binary/mad helpers apply NaN selection without a
+second output flush. Equal-magnitude addition uses the AND of operand signs
+(opposite signs cancel to +0; -0 + -0 stays -0); unequal magnitudes use the
+larger operand's sign. Other MODE/NaN policies retain their existing rules.
+
+Flat buffer descriptor bounds use guarded u32 subtraction, equivalent to
+`u64(off) + u64(len) <= saturating_sub(u64(records), u64(soffset))` even when
+the sum would overflow u32 or the length is zero. Guest VA calculation, byte
+coverage, resolved-span bounds, fallback walks and named faults are unchanged.
+CPU regressions execute these emitted predicates/FP repairs against independent
+wide-arithmetic oracles, including the S21 host zero/NaN deviations.
+
+Shared SPIR-V memory/conversion/range helpers use `DontInline`, never `Inline`.
+**OPEN driver constraint:** the installed SPIRV-Cross MSL backend nevertheless
+emits `always_inline` for every helper; a non-inlined Metal fallback is not
+established by the SPIR-V hint. The profiler reports actual MSL qualifiers and
+one publication atomic site. Evidence, native timing gates and the supervisor's
+possible vendor amendment are in `docs/research/t5-hybrid-textures.md`.
+`tests/tools/metal_pipeline_timing.m` is a standalone host diagnostic outside
+product builds: source/metallib library creation, function retrieval and linked
+pipeline creation are timed separately. MoltenVK per-activity diagnosis uses
+performance tracking, info logging and immediate activity style **1**; style 2
+reports only at device teardown. These measurements do not alter runtime math,
+cache policy or completion ordering.
 
 ## Open points (S11 → S01, S02, S03, S10)
 

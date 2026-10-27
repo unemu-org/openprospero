@@ -114,6 +114,56 @@ fn named_errors() {
     }
 }
 
+#[test]
+fn repeated_dword_loads_share_complete_guarded_component_operation() {
+    use opgpu_gcn_spirv::rspirv::{
+        dr::{load_words, Operand},
+        spirv::Op,
+    };
+    let code: Vec<_> = LD[..2]
+        .iter()
+        .copied()
+        .cycle()
+        .take(6)
+        .chain([0xbf81_0000])
+        .collect();
+    let p = Program::build(&code, Kind::Shader).unwrap();
+    let words = compile_with(&p, &mut StateAbi::default(), &support::options()).unwrap();
+    support::spirv_val("shared_buffer_components", &words).unwrap();
+    let module = load_words(&words).unwrap();
+    let names: Vec<_> = module
+        .debug_names
+        .iter()
+        .filter_map(|i| match i.operands.as_slice() {
+            [Operand::IdRef(id), Operand::LiteralString(name)]
+                if name.starts_with("buffer_load32_") =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names.len(), 1);
+    let calls = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .filter(|i| {
+            i.class.opcode == Op::FunctionCall
+                && i.operands.first() == Some(&Operand::IdRef(names[0]))
+        })
+        .count();
+    assert_eq!(calls, 3);
+    assert!(
+        !module
+            .debug_names
+            .iter()
+            .any(|i| matches!(i.operands.as_slice(),
+        [_, Operand::LiteralString(name)] if name == "buffer_offset" || name == "buffer_in_range"))
+    );
+}
+
 /// The V# at s[4:7]: `base`, stride 0, `records` bytes, 32-bit uint.
 fn wave(base: u64, records: u32, exec: u64) -> Wave {
     let mut w = Wave {

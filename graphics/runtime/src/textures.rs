@@ -145,6 +145,17 @@ fn discover_inner(
                         .ok_or(Error::Unresolved("skipped_image_resource_unresolved"))?;
                     inspect(&raw);
                     let resource = Resource::new(&raw)?;
+                    // The catalogue gives an exact admitted allocation, before
+                    // any texel can be consumed. Drain/publish resident writes
+                    // through every readable VA alias, then rebuild discovery.
+                    // The GPU guard remains necessary for dynamic buffer reads.
+                    let range = resource.surface().range();
+                    if dirty_aliases
+                        .iter()
+                        .any(|&(lo, hi)| range.start < hi && lo < range.end)
+                    {
+                        return Err(Error::Resident);
+                    }
                     let samplers = if i.name().starts_with("image_load") {
                         vec![]
                     } else {

@@ -41,6 +41,16 @@ pub struct GuestRam {
 }
 
 impl GuestRam {
+    // Preserve spans()'s first-containing-region precedence, including a
+    // fragmented/overlapping table. gpa() instead finds a whole-range region.
+    fn single_span(&self, gpa: u64, len: usize) -> Option<*mut u8> {
+        let end = gpa.checked_add(len as u64)?;
+        let r = self
+            .regions
+            .iter()
+            .find(|r| r.gpa <= gpa && gpa < r.gpa + r.size)?;
+        (end <= r.gpa + r.size).then(|| unsafe { r.host.add((gpa - r.gpa) as usize) })
+    }
     /// Revalidate the logical GPA aperture on every access, including adjacent
     /// SET_MEM_TABLE regions. No caller can keep an fd index or transient pointer.
     fn spans(&self, gpa: u64, len: usize) -> Result<Vec<(*mut u8, usize)>, String> {
@@ -60,27 +70,68 @@ impl GuestRam {
         Ok(out)
     }
     pub fn check(&self, gpa: u64, len: usize) -> Result<(), String> {
-        self.spans(gpa, len).map(|_| ())
+        if len == 0 || self.single_span(gpa, len).is_some() {
+            Ok(())
+        } else {
+            self.spans(gpa, len).map(|_| ())
+        }
     }
     pub fn read(&self, gpa: u64, out: &mut [u8]) -> Result<(), String> {
-        let mut at = 0;
-        for (p, n) in self.spans(gpa, out.len())? {
-            for i in 0..n {
-                out[at + i] = unsafe { std::ptr::read_volatile(p.add(i)) };
+        if out.is_empty() {
+            return Ok(());
+        }
+        if let Some(p) = self.single_span(gpa, out.len()) {
+            // SAFETY: gpa validates the entire retained mapping.
+            unsafe {
+                copy_shared(p, out);
             }
-            at += n;
+        } else {
+            // Validate every fragment before changing any destination byte.
+            let mut at = 0;
+            for (p, n) in self.spans(gpa, out.len())? {
+                unsafe {
+                    copy_shared(p, &mut out[at..at + n]);
+                }
+                at += n;
+            }
         }
         Ok(())
     }
-    pub fn write(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+    /// Fresh, exact shared-memory comparison; no hash collision or untracked
+    /// generation can certify live RAM clean. Aligned volatile words avoid the
+    /// byte loads LLVM emits for volatile byte arrays. Equal cache lines are
+    /// neither copied nor uploaded by the mirror.
+    pub fn read_changed(&self, gpa: u64, out: &mut [u8]) -> Result<bool, String> {
+        if out.is_empty() {
+            return Ok(false);
+        }
+        if let Some(p) = self.single_span(gpa, out.len()) {
+            return Ok(unsafe { compare_shared(p, out) });
+        }
         let mut at = 0;
-        for (p, n) in self.spans(gpa, data.len())? {
-            for i in 0..n {
-                unsafe {
-                    std::ptr::write_volatile(p.add(i), data[at + i]);
-                }
-            }
+        let mut changed = false;
+        for (p, n) in self.spans(gpa, out.len())? {
+            changed |= unsafe { compare_shared(p, &mut out[at..at + n]) };
             at += n;
+        }
+        Ok(changed)
+    }
+    pub fn write(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if let Some(p) = self.single_span(gpa, data.len()) {
+            unsafe {
+                write_shared(p, data);
+            }
+        } else {
+            let mut at = 0;
+            for (p, n) in self.spans(gpa, data.len())? {
+                unsafe {
+                    write_shared(p, &data[at..at + n]);
+                }
+                at += n;
+            }
         }
         Ok(())
     }
@@ -214,10 +265,201 @@ impl GuestRam {
     }
 }
 
+// These helpers never expose a Rust reference to concurrently written guest
+// RAM. All volatile word accesses are naturally aligned, fully within one
+// validated mapping, and preserve native byte order. A data copy is not an
+// atomic snapshot; completion scalars still use the separate release-store API.
+unsafe fn copy_shared(p: *const u8, out: &mut [u8]) {
+    let prefix = ((8 - (p as usize & 7)) & 7).min(out.len());
+    for (i, dst) in out[..prefix].iter_mut().enumerate() {
+        *dst = unsafe { std::ptr::read_volatile(p.add(i)) };
+    }
+    let mut i = prefix;
+    while i + 8 <= out.len() {
+        let v = unsafe { std::ptr::read_volatile(p.add(i).cast::<u64>()) };
+        out[i..i + 8].copy_from_slice(&v.to_ne_bytes());
+        i += 8;
+    }
+    while i < out.len() {
+        out[i] = unsafe { std::ptr::read_volatile(p.add(i)) };
+        i += 1;
+    }
+}
+unsafe fn compare_shared(p: *const u8, out: &mut [u8]) -> bool {
+    let prefix = ((8 - (p as usize & 7)) & 7).min(out.len());
+    let mut changed = false;
+    for (i, dst) in out[..prefix].iter_mut().enumerate() {
+        let v = unsafe { std::ptr::read_volatile(p.add(i)) };
+        changed |= *dst != v;
+        *dst = v;
+    }
+    let mut i = prefix;
+    while i + 64 <= out.len() {
+        let mut line = [0; 64];
+        // Every source word is aligned. The local array comparison/copy may be
+        // vectorized; only the externally mutable source needs volatile reads.
+        for (k, word) in line.chunks_exact_mut(8).enumerate() {
+            let v = unsafe { std::ptr::read_volatile(p.add(i + k * 8).cast::<u64>()) };
+            word.copy_from_slice(&v.to_ne_bytes());
+        }
+        if out[i..i + 64] != line {
+            out[i..i + 64].copy_from_slice(&line);
+            changed = true;
+        }
+        i += 64;
+    }
+    while i + 8 <= out.len() {
+        let v = unsafe { std::ptr::read_volatile(p.add(i).cast::<u64>()) }.to_ne_bytes();
+        if out[i..i + 8] != v {
+            out[i..i + 8].copy_from_slice(&v);
+            changed = true;
+        }
+        i += 8;
+    }
+    while i < out.len() {
+        let v = unsafe { std::ptr::read_volatile(p.add(i)) };
+        if out[i] != v {
+            out[i] = v;
+            changed = true;
+        }
+        i += 1;
+    }
+    changed
+}
+unsafe fn write_shared(p: *mut u8, data: &[u8]) {
+    let prefix = ((8 - (p as usize & 7)) & 7).min(data.len());
+    for (i, &v) in data[..prefix].iter().enumerate() {
+        unsafe {
+            std::ptr::write_volatile(p.add(i), v);
+        }
+    }
+    let mut i = prefix;
+    while i + 8 <= data.len() {
+        let v = u64::from_ne_bytes(data[i..i + 8].try_into().unwrap());
+        unsafe {
+            std::ptr::write_volatile(p.add(i).cast::<u64>(), v);
+        }
+        i += 8;
+    }
+    while i < data.len() {
+        unsafe {
+            std::ptr::write_volatile(p.add(i), data[i]);
+        }
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn whole_region_fast_path_preserves_fragment_precedence() {
+        let mut a = vec![1u8; 16];
+        let mut b = vec![2u8; 16];
+        let mut ram = GuestRam::default();
+        ram.add_raw(0x1000, 0, a.as_mut_ptr(), 16);
+        ram.add_raw(0x1008, 0, b.as_mut_ptr(), 16);
+        let mut out = [0; 16];
+        ram.read(0x1008, &mut out).unwrap();
+        assert_eq!(&out[..8], &[1; 8]);
+        assert_eq!(&out[8..], &[2; 8]);
+        assert!(!ram.read_changed(0x1008, &mut out).unwrap());
+        ram.write(0x1008, &[3; 16]).unwrap();
+        assert_eq!(a, [vec![1; 8], vec![3; 8]].concat());
+        assert_eq!(b, [vec![2; 8], vec![3; 8]].concat());
+    }
+
+    #[test]
+    fn word_copies_preserve_unaligned_edges_fragments_and_live_changes() {
+        let mut a = vec![0u8; 211];
+        let mut b = vec![0u8; 389];
+        let mut ram = GuestRam::default();
+        ram.add_raw(0x1000, 0, a.as_mut_ptr(), a.len() as u64);
+        ram.add_raw(0x10d3, 0, b.as_mut_ptr(), b.len() as u64);
+        for offset in 0..16 {
+            for len in [0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 257, 511] {
+                let mut before = vec![0; 600];
+                ram.read(0x1000, &mut before).unwrap();
+                let data: Vec<_> = (0..len).map(|i| (i * 137 + offset * 19) as u8).collect();
+                ram.write(0x1000 + offset as u64, &data).unwrap();
+                let mut after = vec![0; 600];
+                ram.read(0x1000, &mut after).unwrap();
+                before[offset..offset + len].copy_from_slice(&data);
+                assert_eq!(after, before, "offset={offset} len={len}");
+                let mut cached = data.clone();
+                assert!(!ram
+                    .read_changed(0x1000 + offset as u64, &mut cached)
+                    .unwrap());
+                let changed: Vec<_> = data.iter().map(|v| v ^ 255).collect();
+                ram.write(0x1000 + offset as u64, &changed).unwrap();
+                assert_eq!(
+                    ram.read_changed(0x1000 + offset as u64, &mut cached)
+                        .unwrap(),
+                    len != 0
+                );
+                assert_eq!(cached, changed);
+            }
+        }
+        let mut cached = vec![7; 32];
+        assert!(ram.read(u64::MAX - 15, &mut cached).is_err());
+        assert_eq!(cached, [7; 32]);
+        let before = a.clone();
+        assert!(ram.write(0x1000, &vec![8; 601]).is_err());
+        assert_eq!(a, before, "validate every fragment before any write");
+    }
+
+    #[test]
+    #[ignore = "CPU-only shared-memory copy benchmark; no Vulkan or private evidence"]
+    fn shared_ram_word_copy_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let mut source = vec![37u8; 8 * 1024 * 1024];
+        let mut ram = GuestRam::default();
+        ram.add_raw(0x1000, 0, source.as_mut_ptr(), source.len() as u64);
+        let mut out = vec![0; source.len()];
+        let started = Instant::now();
+        for i in 0..out.len() {
+            out[i] = unsafe { std::ptr::read_volatile(source.as_ptr().add(i)) };
+        }
+        let scalar_read_us = started.elapsed().as_micros();
+        let started = Instant::now();
+        ram.read(black_box(0x1000), black_box(&mut out)).unwrap();
+        let word_read_us = started.elapsed().as_micros();
+        assert_eq!(out, source);
+        let started = Instant::now();
+        assert!(!ram.read_changed(0x1000, black_box(&mut out)).unwrap());
+        let clean_us = started.elapsed().as_micros();
+        let started = Instant::now();
+        ram.write(0x1000, black_box(&out)).unwrap();
+        let word_write_us = started.elapsed().as_micros();
+        eprintln!("ram bytes={} scalar_read_us={scalar_read_us} word_read_us={word_read_us} clean_compare_us={clean_us} word_write_us={word_write_us}", out.len());
+    }
+
+    #[test]
+    fn changed_scan_reads_live_unaligned_fragments_and_validates_before_updating() {
+        let mut first = vec![1; 79];
+        let mut second = vec![2; 137];
+        let mut ram = GuestRam::default();
+        ram.add_raw(0x1000, 0, first.as_mut_ptr(), 79);
+        ram.add_raw(0x104f, 0, second.as_mut_ptr(), 137);
+        let mut cached = vec![0; 211];
+        assert!(ram.read_changed(0x1003, &mut cached).unwrap());
+        assert_eq!(&cached[..76], &[1; 76]);
+        assert_eq!(&cached[76..], &[2; 135]);
+        assert!(!ram.read_changed(0x1003, &mut cached).unwrap());
+        first[4] = 9;
+        second[127] = 8;
+        assert!(ram.read_changed(0x1003, &mut cached).unwrap());
+        assert_eq!(cached[1], 9);
+        assert_eq!(cached[76 + 127], 8);
+        assert!(!ram.read_changed(0x1003, &mut cached).unwrap());
+        let before = cached.clone();
+        assert!(ram.read_changed(0x1008, &mut cached).is_err());
+        assert_eq!(
+            cached, before,
+            "a later GPA hole must not partially update the mirror"
+        );
+    }
     #[test]
     fn completion_release_never_writes_after_the_producer_recycles_the_scalar() {
         use std::sync::atomic::AtomicU64;

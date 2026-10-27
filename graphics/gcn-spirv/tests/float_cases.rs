@@ -435,6 +435,29 @@ const CASES: &[Case] = &[
 ];
 
 #[test]
+fn float_instruction_helpers_validate_all_s21_modes_without_gpu() {
+    for case in CASES {
+        let code = [case.code[0], case.code[1], 0xbf81_0000];
+        let p = Program::build(&code, Kind::Shader).unwrap();
+        let mut wave = Wave {
+            exec: u64::MAX,
+            mode: case.mode,
+            ..Wave::default()
+        };
+        for (k, &value) in case.ops.iter().enumerate() {
+            wave.vgpr[k] = [value; LANES];
+        }
+        let (expected, result) = support::run_interp(wave.clone(), Regions::default(), &p);
+        result.unwrap();
+        assert_eq!(expected.vgpr[10][0], case.gcn, "{}", case.name);
+        for nan in [NanMode::Gcn, NanMode::Host] {
+            let words = compile_with(&p, &mut StateAbi::for_wave(&wave), &Options { nan }).unwrap();
+            support::spirv_val("shared_float_modes", &words).unwrap();
+        }
+    }
+}
+
+#[test]
 fn s21_float_cases() {
     let vk = support::gpu();
     let mut bad = Vec::new();

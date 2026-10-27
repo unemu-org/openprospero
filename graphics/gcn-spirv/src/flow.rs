@@ -373,11 +373,7 @@ impl<'p> Emitter<'p> {
                         "a return from inside a loop of the subroutine",
                     ));
                 }
-                // The interpreter's BadReturn: the address must be the one after the call.
-                let to = c.control64(StateReg::Sgpr(pair), StateReg::Sgpr(pair + 1))?;
-                let bad = c.s.cmp(Op::INotEqual, to, back)?;
-                c.fault_stop(Fault::BadReturn, o, bad)?;
-                c.done();
+                check_return(c, o, pair, back)?;
                 self.ends.push(c.snapshot());
                 let m = self
                     .loops
@@ -803,9 +799,13 @@ impl<'p> Emitter<'p> {
         // A target known when the module is built (`s_mov_b32` of constants) inlines only
         // its subroutine; otherwise every registered one is a candidate, at most
         // MAX_CANDIDATES (review R6: calls x subroutines x size).
-        let known = match (c.flow.consts.get(&tl), c.flow.consts.get(&th)) {
-            (Some(&a), Some(&b)) => Some(u64::from(a) | u64::from(b) << 32),
-            _ => None,
+        let known = if c.abi.dynamic_subroutines() {
+            None
+        } else {
+            match (c.flow.consts.get(&tl), c.flow.consts.get(&th)) {
+                (Some(&a), Some(&b)) => Some(u64::from(a) | u64::from(b) << 32),
+                _ => None,
+            }
         };
         let subs: Vec<(u64, &Program)> = self
             .subs
@@ -827,7 +827,10 @@ impl<'p> Emitter<'p> {
         for (va, sub) in subs {
             // The return address is checked when the subroutine returns (as the
             // interpreter does), not by `cfg::check_call` here.
-            let kva = c.s.u64c(va);
+            let kva = c
+                .abi
+                .subroutine_va(&mut c.s, va)
+                .map_err(crate::regs::abi(Some(o)))?;
             let hit = c.s.cmp(Op::IEqual, to, kva)?;
             let (t, f, m) = (c.s.b.id(), c.s.b.id(), c.s.b.id());
             c.s.b.selection_merge(m, SelectionControl::NONE)?;
@@ -861,6 +864,26 @@ impl<'p> Emitter<'p> {
     /// `break`, structured from any depth of its selections.
     fn inline(&mut self, c: &mut Ctx, va: u64, sub: &Program, back: Word) -> CResult<Flow> {
         let mut e = Emitter::new(sub, Some(va), self.subs, self.hints);
+        // A single block with a terminal return has no early exit to structure.
+        // Do not wrap straight-line fetch code in a synthetic loop: after Metal
+        // inlining even a once-only loop can invoke costly loop optimization.
+        if let [block] = sub.blocks.as_slice() {
+            if let Terminator::Return { pair } = block.term {
+                let saved = c.prog_va.replace(va);
+                let result = (|| {
+                    e.body(c, 0)?;
+                    let (o, i) = e.last(0)?;
+                    c.at(o, &i);
+                    if c.divergent() > 0 {
+                        return Err(unsupported(o, &i, END_IN_REGION));
+                    }
+                    check_return(c, o, pair, back)?;
+                    Ok(c.snapshot())
+                })();
+                c.prog_va = saved;
+                return result;
+            }
+        }
         let (hdr, first, cont, merge) = (c.s.b.id(), c.s.b.id(), c.s.b.id(), c.s.b.id());
         c.s.b.branch(hdr)?;
         c.s.b.begin_block(Some(hdr))?;
@@ -891,6 +914,16 @@ impl<'p> Emitter<'p> {
         c.restore(out.clone());
         Ok(out)
     }
+}
+
+/// The interpreter's BadReturn check, shared by structured and straight-line
+/// inlining. Fast lowering must still validate the actual runtime return pair.
+fn check_return(c: &mut Ctx, o: usize, pair: u8, back: Word) -> CResult<()> {
+    let to = c.control64(StateReg::Sgpr(pair), StateReg::Sgpr(pair + 1))?;
+    let bad = c.s.cmp(Op::INotEqual, to, back)?;
+    c.fault_stop(Fault::BadReturn, o, bad)?;
+    c.done();
+    Ok(())
 }
 
 /// Stop this invocation with [`Fault::Wave`] when the wave's fault mark is set (review 8d

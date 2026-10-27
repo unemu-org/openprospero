@@ -7,7 +7,7 @@
 
 use rspirv::spirv::{Op, Word};
 
-use super::fp::{self, add, mul, slow_case, Env, DEFAULT_NAN};
+use super::fp::{self, mul, slow_case, Env, DEFAULT_NAN};
 use super::{Lane, Out};
 use crate::abi::Fault;
 use crate::regs::{unimplemented, CResult, Ctx, Wide};
@@ -198,24 +198,10 @@ pub(super) fn lane(c: &mut Ctx, l: &mut Lane) -> CResult<Out> {
     let u32 = c.s.t.u32;
     Ok(match name {
         // ---- float, two sources
-        "v_add_f32" | "v_sub_f32" | "v_subrev_f32" => {
+        "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" => {
             let e = l.e();
-            let (x, y) = (l.f(c, 0)?, l.f(c, 1)?);
-            let (x, y) = match name {
-                "v_add_f32" => (x, y),
-                "v_sub_f32" => (x, neg(&mut c.s, y)?),
-                _ => (y, neg(&mut c.s, x)?),
-            };
-            let r = add(&mut c.s, e, x, y)?;
-            let a = l.inputs(c, 2)?;
-            Out::D(fp::out(&mut c.s, e, r, &a)?)
-        }
-        "v_mul_f32" => {
-            let e = l.e();
-            let (x, y) = (l.f(c, 0)?, l.f(c, 1)?);
-            let r = mul(&mut c.s, e, x, y)?;
-            let a = l.inputs(c, 2)?;
-            Out::D(fp::out(&mut c.s, e, r, &a)?)
+            let (a, b) = (l.a(c, 0)?, l.a(c, 1)?);
+            Out::D(fp::binary(&mut c.s, e, name, a, b)?)
         }
         "v_mul_legacy_f32" => {
             let e = l.e();
@@ -261,12 +247,8 @@ pub(super) fn lane(c: &mut Ctx, l: &mut Lane) -> CResult<Out> {
         // ---- float, three sources
         "v_mad_f32" | "v_mac_f32" => {
             let e = l.e();
-            let (x, y, z) = (l.f(c, 0)?, l.f(c, 1)?, l.f(c, 2)?);
-            let p = mul(&mut c.s, e, x, y)?;
-            let p = fp::input(&mut c.s, e, p)?;
-            let r = add(&mut c.s, e, p, z)?;
-            let a = l.inputs(c, 3)?;
-            Out::D(fp::out(&mut c.s, e, r, &a)?)
+            let (a, b, z) = (l.a(c, 0)?, l.a(c, 1)?, l.a(c, 2)?);
+            Out::D(fp::mad(&mut c.s, e, a, b, z)?)
         }
         "v_mad_legacy_f32" | "v_mac_legacy_f32" => {
             // The product is not flushed before the addition (as the interpreter): a tiny

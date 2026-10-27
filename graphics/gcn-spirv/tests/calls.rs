@@ -68,6 +68,34 @@ fn run(callee: Option<&[u32]>, s5: u32) -> Result<(), String> {
 }
 
 #[test]
+fn straight_line_calls_validate_without_synthetic_loop_and_keep_return_checks() {
+    use opgpu_gcn_spirv::rspirv::{dr::load_words, spirv::Op};
+    let p = Program::build(CALLER, Kind::Shader).unwrap();
+    for callee in [CALLEE, CALLEE_BAD, CALLEE_PC, CALLEE_IF] {
+        let subs = BTreeMap::from([(0x2000, Program::build(callee, Kind::Subroutine).unwrap())]);
+        let words = compile_full(&p, &subs, &mut StateAbi::default(), &support::options()).unwrap();
+        support::spirv_val("straight_fetch_return", &words).unwrap();
+        let m = load_words(&words).unwrap();
+        let loops = m
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .filter(|i| i.class.opcode == Op::LoopMerge)
+            .count();
+        assert_eq!(loops, usize::from(callee == CALLEE_IF));
+        // These authored cases still have their original interpreter outcomes.
+        let mut wave = Wave {
+            exec: u64::MAX,
+            ..Wave::default()
+        };
+        wave.sgpr[5] = 1;
+        let (_, result) = support::run_interp_subs(wave, Regions::default(), &p, &subs);
+        assert_eq!(result.is_err(), callee == CALLEE_BAD);
+    }
+}
+
+#[test]
 fn a_call_runs_the_subroutine_and_returns() {
     run(Some(CALLEE), 0).unwrap();
 }

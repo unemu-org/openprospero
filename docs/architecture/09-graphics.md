@@ -328,6 +328,44 @@ Strategy: S10 (`op-5ry.14`).
   last dword is an ordinary NOP header with its body past the IB end; rejecting it withholds the
   interrupt, the compositor's 2 s wait times out and it resets to black clears. Interleaved lines in
   the scrolling multilingual text are not yet explained.
+- **Amendment 2026-10-27 (op-xe1.12, op-xe1.13, owner decisions; `docs/research/t5-setup-page.md`,
+  `t5-hybrid-textures.md`, `t5-bounded-mirror.md`, `t5-bulk-publication.md`): a stable, faster
+  setup page; native guest textures.** Four rules change:
+  - **IB end.** An ordinary type-3 NOP whose header lies inside an IB and whose body runs past its
+    end exhausts that IB; the submitted extent is never read past or grown, and every other
+    truncated packet stays a BadPacket (ASSUMED, owner decision "accept now, console later"; the
+    probe is `tests/experiments/t5_ib_nop_tail.md`). The IB work budget is separate from the event
+    bound.
+  - **Submit latency is treated as a correctness issue.** ShellUI builds command buffers that the
+    compositor submits later. While submits took seconds, a submit arrived whose descriptor named a
+    longer generation than the bytes already in the buffer (MEASURED at ioctl entry); the writer and
+    the ownership signal it relied on are OPEN (`t5-setup-page.md`). With submits in milliseconds
+    the damage has not recurred. Pipelines, shader modules and translations are cached in the
+    process by structural key; descriptors, addresses, sizes and LOD values are runtime data, not
+    specialisation, so generated MSL is stable and the Metal system cache serves later runs. The
+    persistent Vulkan pipeline cache is disabled on MoltenVK, which recompiles everything it loads.
+    Draws of a submit are batched, with a fence only where the guest or a later draw can observe a
+    result (labels, EOP, flips, feedback, aliasing, target resize). The mirror refreshes only ranges
+    a submit can read (counted full refresh otherwise); tiling is block-wise.
+  - **Images (replaces the 8e decision for a bounded profile, owner decision 2026-10-27).** 1D and
+    2D guest images in the native profile (single level, admitted formats and address modes; see
+    `t5-hybrid-textures.md`) are detiled into a host `VkImage`, cached by VA, descriptor and memory
+    generation, and invalidated by guest writes and by our own writeback. The shader reads their
+    texels with integer fetches and applies the software unit's own conversion, addressing, GFX7
+    weights and interpolation, so point and linear sampling are bit-identical to the software unit.
+    Everything outside the profile (mip chains, other formats, non-finite float data) stays on the
+    8e software unit, chosen per T#/S#, with the same named refusals.
+  - **Shader size.** Statically indexed registers are scalars, buffer accesses use host-resolved
+    spans with one page-walk helper as fallback, faults are published once per invocation, and the
+    translator adds no loops of its own (loops come only from guest loops). The S21 ladder stays:
+    a pipeline that the compiler refuses with `VK_ERROR_INITIALIZATION_FAILED` is retried once with
+    registers in an array, cached under its own key.
+
+  S24 run `setup-r23` (revision 389fa51, before the exact-weight fetch change; MoltenVK, warm Metal
+  cache): no BadPacket and no compositor reset in 600 s; 1410 UI-frame submits between guest
+  400.9 s and 644.5 s, about 5.8 UI frames per second; the multilingual text renders cleanly
+  (MEASURED, logs outside the repository). The throughput of the final revision is not yet
+  measured.
 
 ## Elements
 

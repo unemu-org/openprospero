@@ -256,6 +256,15 @@ pub fn colours_at(
     d: &DrawState,
     queries: Option<&[[u32; 2]]>,
 ) -> Stats {
+    colours_result(maps, pages, d, queries).unwrap()
+}
+
+pub fn colours_result(
+    maps: &Mappings,
+    pages: &PageImages,
+    d: &DrawState,
+    queries: Option<&[[u32; 2]]>,
+) -> Result<Stats, interp::InterpError> {
     let vs = d.shader(Stage::Vs).unwrap();
     let ps = d.shader(Stage::Ps).unwrap();
     let vp = opgpu_runtime::draw::read_program(maps, pages, 2, vs.addr).unwrap();
@@ -331,8 +340,7 @@ pub fn colours_at(
                 max_instructions: 10000,
                 memtime: 0,
             },
-        )
-        .unwrap();
+        )?;
         for e in out.exports {
             match e.target {
                 ExportTarget::Pos(0) => {
@@ -485,8 +493,7 @@ pub fn colours_at(
                 max_instructions: 10000,
                 memtime: 0,
             },
-        )
-        .unwrap();
+        )?;
         let lane = (xy[0].floor() as usize % 2) + (xy[1].floor() as usize % 2) * 2;
         for e in out.exports {
             if e.target != ExportTarget::Mrt(0) || e.exec >> lane & 1 == 0 {
@@ -529,5 +536,5 @@ pub fn colours_at(
     stats.samples = unit.samples;
     stats.sample_min = unit.sample_min;
     stats.sample_max = unit.sample_max;
-    stats
+    Ok(stats)
 }

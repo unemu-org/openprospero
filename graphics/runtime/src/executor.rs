@@ -33,7 +33,10 @@ pub struct Submit {
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub max_depth: u8,
+    /// Total dwords acquired across root and nested IB executions.
     pub max_dwords: u64,
+    /// LABEL events per submit; completion or Error needs one additional slot.
+    pub max_labels: u64,
     pub wait_polls: u32,
 }
 impl Default for Limits {
@@ -41,6 +44,7 @@ impl Default for Limits {
         Self {
             max_depth: 1,
             max_dwords: 1 << 22,
+            max_labels: 1 << 22,
             wait_polls: 1024,
         }
     }
@@ -137,7 +141,7 @@ pub struct IbFault {
 }
 
 /// Register and packet state shared by draw and synchronization execution.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct State {
     pub regs: ShadowRegs,
     pub context_control: Option<(u32, u32)>,
@@ -203,6 +207,9 @@ impl Runtime {
         sink: &mut impl Sink,
     ) -> Result<Summary, Fault> {
         self.display.failed_or_started(submit.ctx);
+        if let Some(draws) = &mut self.draws {
+            draws.begin_submit();
+        }
         let mut sum = Summary::default();
         let result = (|| {
             let state = self
@@ -234,20 +241,34 @@ impl Runtime {
                 limits: self.limits,
                 budget: 0,
                 last_ns: &mut self.last_ns,
+                draw_base: self.draws.as_ref().map_or(0, |d| d.executed),
+                refusal_base: self
+                    .draws
+                    .as_ref()
+                    .map_or(0, |d| d.refusals.values().sum::<u64>()),
+                checkpoints: Vec::new(),
+                reported_shader_fault: None,
+                other_skipped_draws: 0,
                 draws: &mut self.draws,
             };
             for (index, &ib) in submit.ibs.iter().enumerate() {
                 // Publication can itself write a future IB through an alias.
                 // Keep its snapshot enrolled until that publication completes.
-                run.flush_draws()?;
+                run.flush_command_dependency(ib)?;
                 let bytes = run.backing.roots[index].bytes.take().unwrap();
-                run.ib(index, ib, bytes)?;
+                if let Err(fault) = run.ib(index, ib, bytes) {
+                    run.flush_draws()?;
+                    return Err(fault);
+                }
             }
             run.flush_draws()?;
             Ok(())
         })();
         match result {
             Ok(()) => {
+                if let Some(engine) = &mut self.draws {
+                    engine.end_submit();
+                }
                 self.last_summary = sum;
                 fence(Ordering::Release);
                 sink.event(Event::SubmitComplete {
@@ -266,6 +287,7 @@ impl Runtime {
                         eprintln!("opgpu: completed draw publication before submit error failed: {publication}");
                     }
                     engine.discard_pending();
+                    engine.end_submit();
                 }
                 sum.faults += 1;
                 self.last_summary = sum;
@@ -364,6 +386,20 @@ impl<B> CommandBacking<'_, B> {
     }
 }
 impl<B: Backing> Backing for CommandBacking<'_, B> {
+    fn revision(&self) -> Option<u64> {
+        self.inner.revision()
+    }
+    fn changes_since(&self, revision: u64) -> Option<Vec<(u32, u64, u64)>> {
+        self.inner.changes_since(revision)
+    }
+
+    fn generation(&self, id: u32, offset: u64, len: usize) -> Result<Option<u64>, String> {
+        self.inner.generation(id, offset, len)
+    }
+    fn read_changed(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<bool, String> {
+        self.inner.read_changed(id, offset, out)
+    }
+
     fn check(&self, id: u32, offset: u64, len: usize, write: bool) -> Result<(), String> {
         self.inner.check(id, offset, len, write)
     }
@@ -390,6 +426,14 @@ impl<B: Backing> Backing for CommandBacking<'_, B> {
         self.inner.publish()
     }
 }
+struct DrawCheckpoint {
+    serial: u64,
+    state: State,
+    summary: Summary,
+    log: Log,
+    ib: Ib,
+    consumed: Option<Vec<u8>>,
+}
 struct Run<'a, B, C, S> {
     maps: &'a Mappings,
     state: &'a mut State,
@@ -402,11 +446,75 @@ struct Run<'a, B, C, S> {
     budget: u64,
     last_ns: &'a mut Option<u128>,
     draws: &'a mut Option<crate::draw::DrawEngine>,
+    draw_base: u64,
+    refusal_base: u64,
+    other_skipped_draws: u64,
+    checkpoints: Vec<DrawCheckpoint>,
+    reported_shader_fault: Option<u64>,
 }
 impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
+    fn update_draw_summary(&mut self) {
+        if let Some(engine) = self.draws.as_ref() {
+            self.sum.executed_draws = engine.executed - self.draw_base;
+            self.sum.skipped_draws = self.other_skipped_draws
+                + engine.refusals.values().sum::<u64>()
+                - self.refusal_base;
+        }
+    }
+    fn restore_fault_state(&mut self) {
+        if let Some(serial) = self.draws.as_ref().and_then(|d| d.fault_serial) {
+            if let Some(checkpoint) = self.checkpoints.iter().find(|c| c.serial == serial) {
+                *self.state = checkpoint.state.clone();
+                *self.sum = checkpoint.summary;
+                if self.reported_shader_fault != Some(serial) {
+                    let mut log = checkpoint.log.clone();
+                    log.action = "fault";
+                    self.sink.log(log.clone());
+                    eprintln!("opgpu: fault IB ctx={} submit={} ib={} va={:#x} dwords={} packet_offset={} deferred_shader=true",
+                        log.ctx,log.submit_id,log.ib_index,checkpoint.ib.va,checkpoint.ib.dwords,log.packet_va-checkpoint.ib.va);
+                    if let Some(bytes) = &checkpoint.consumed {
+                        let mut current = vec![0; bytes.len()];
+                        let reread = self
+                            .maps
+                            .read(self.backing, log.ctx, checkpoint.ib.va, &mut current)
+                            .map(|()| current);
+                        self.sink.ib_fault(IbFault {
+                            ctx: log.ctx,
+                            submit_id: log.submit_id,
+                            root_index: log.ib_index,
+                            depth: log.depth,
+                            ib: checkpoint.ib,
+                            packet_offset: log.packet_va - checkpoint.ib.va,
+                            consumed: bytes.clone(),
+                            reread,
+                            segments: self
+                                .maps
+                                .read_segments(log.ctx, checkpoint.ib.va, bytes.len())
+                                .unwrap_or_default(),
+                        });
+                    }
+                    self.reported_shader_fault = Some(serial);
+                }
+            }
+        }
+        self.update_draw_summary();
+    }
     fn flush_draws(&mut self) -> Result<(), Fault> {
         if let Some(engine) = self.draws.as_mut() {
-            engine.flush(self.maps, self.backing)?;
+            let result = engine.flush(self.maps, self.backing);
+            self.restore_fault_state();
+            result?;
+            self.checkpoints.clear();
+        }
+        Ok(())
+    }
+    fn flush_command_dependency(&mut self, ib: Ib) -> Result<(), Fault> {
+        if self
+            .draws
+            .as_ref()
+            .is_some_and(|d| d.needs_host_read(ib.va, u64::from(ib.dwords) * 4))
+        {
+            self.flush_draws()?;
         }
         Ok(())
     }
@@ -416,13 +524,21 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         depth: u8,
         prepared: Option<Result<Vec<u8>, Fault>>,
     ) -> Result<Frame, Fault> {
-        self.flush_draws()?;
+        self.flush_command_dependency(ib)?;
         validate_ib(ib).map_err(|_| Fault::packet(ib.va, "invalid indirect buffer"))?;
         self.budget = self
             .budget
             .checked_add(ib.dwords as u64)
             .filter(|&n| n <= self.limits.max_dwords)
-            .ok_or_else(|| Fault::packet(ib.va, "IB dword budget exhausted (possible loop)"))?;
+            .ok_or_else(|| {
+                Fault::packet(
+                    ib.va,
+                    format!(
+                        "IB dword budget exhausted: charged={} next={} limit={} depth={depth}",
+                        self.budget, ib.dwords, self.limits.max_dwords
+                    ),
+                )
+            })?;
         let bytes = if let Some(bytes) = prepared {
             bytes?
         } else {
@@ -456,8 +572,16 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     action: "state",
                     selectors: None,
                 };
-                let result = self.packet(&item, top.ib.kind, &mut log);
-                if result.is_err() {
+                let result = self.packet(&item, top.ib.kind, &mut log, top);
+                // A later host decode/admission failure cannot outrank a queued
+                // shader fault. Resolve and publish the earlier GPU prefix first.
+                let result = match result {
+                    Err(fault) => self.flush_draws().and(Err(fault)),
+                    ok => ok,
+                };
+                if result.is_err() && self.draws.as_ref().and_then(|d| d.fault_serial).is_some() {
+                    log.action = "deferred_shader_fault";
+                } else if result.is_err() {
                     log.action = "fault";
                     let hash = top.bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
                         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
@@ -548,6 +672,11 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         if va & (width as u64 - 1) != 0 {
             return Err(Fault::packet(at, "unaligned label"));
         }
+        // Reserve its event before the store: no guest-visible completion may
+        // be written without room to report it. State/NOP work emits no LABEL.
+        if self.sum.labels >= self.limits.max_labels {
+            return Err(Fault::packet(at, "LABEL event budget exhausted"));
+        }
         self.flush_draws()?;
         self.maps.write_release(
             self.backing,
@@ -580,7 +709,13 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         });
         Ok(())
     }
-    fn packet(&mut self, item: &Item<'_>, kind: u32, log: &mut Log) -> Result<(), Fault> {
+    fn packet(
+        &mut self,
+        item: &Item<'_>,
+        kind: u32,
+        log: &mut Log,
+        frame: &Frame,
+    ) -> Result<(), Fault> {
         let at = item.va();
         let (header, op) = match *item {
             Item::Type0 { .. } => {
@@ -597,6 +732,32 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             Item::Type2 { .. } | Item::NopPad { .. } => {
                 self.sum.nops += 1;
                 log.action = "nop";
+                return Ok(());
+            }
+            Item::Truncated { header, .. }
+                if header.packet_type() == opgpu_pm4::PacketType::Type3
+                    && header.opcode() == opcode::NOP
+                    && !header.predicate()
+                    && header.reserved_bits() == 0
+                    && !header.reset_filter_cam() =>
+            {
+                // ASSUMED (owner accepted 2026-10-27): an ordinary NOP whose
+                // header is in the IB but whose body overruns it exhausts this
+                // IB. S24 r9 submit 541: ioctl entry, admission and host all
+                // name 670 dwords; this is ShellUI's own submission. Walker
+                // has already stopped at the submitted extent: do not fetch
+                // the body, grow the IB or invent a label/interrupt. The next
+                // root starts independently (a nested IB returns to its caller).
+                // OPEN console probe: authored progress label + terminal NOP,
+                // complete NOP/type-2/header-only controls, mapped out-of-extent
+                // body + sentinel WRITE_DATA, independent next-root EOP and
+                // bounded watchdog; check sentinel, completion, fault/reset,
+                // valid-submit/flip recovery and +/-1 dword, with a truncated
+                // non-NOP control.
+                // See docs/research/t5-setup-page.md, "NOP past the IB end".
+                self.sum.nops += 1;
+                log.opcode = Some(opcode::NOP);
+                log.action = "nop_ib_end";
                 return Ok(());
             }
             Item::Type3 { header, op, .. } => (header, op),
@@ -821,18 +982,27 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                             num_instances: self.state.instances,
                             indirect_base: self.state.bases.get(&1).copied(),
                         };
-                        log.action = engine.execute(
+                        self.checkpoints.push(DrawCheckpoint {
+                            serial: engine.next_serial(),
+                            state: self.state.clone(),
+                            summary: *self.sum,
+                            log: log.clone(),
+                            ib: frame.ib,
+                            consumed: self.sink.observe_ib_faults().then(|| frame.bytes.clone()),
+                        });
+                        let outcome = engine.execute(
                             self.maps,
                             self.backing,
                             self.submit.ctx,
                             &self.state.regs,
                             &packets,
                             draw,
-                        )?;
-                        if log.action == "draw_executed" {
-                            self.sum.executed_draws += 1;
-                        } else {
-                            self.sum.skipped_draws += 1;
+                        );
+                        self.restore_fault_state();
+                        log.action = outcome?;
+                        if let Some(engine) = &self.draws {
+                            self.checkpoints
+                                .retain(|c| engine.has_pending_serial(c.serial));
                         }
                         return Ok(());
                     }
@@ -842,6 +1012,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     self.sum.skipped_dispatches += 1;
                 } else {
                     self.sum.skipped_draws += 1;
+                    self.other_skipped_draws += 1;
                 }
             }
             _ => {
