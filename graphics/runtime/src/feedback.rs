@@ -6,9 +6,11 @@ use opgpu_gcn_spirv::rspirv::spirv::Word;
 use opgpu_gcn_spirv::{rspirv::spirv::Op, Spv};
 use std::collections::BTreeMap;
 
-const PAGE: u64 = crate::mirror::PAGE as u64;
+// Feedback is independent of the shader translation granule.
+const PAGE: u64 = 16384;
+const ROOT_BYTES: usize = 131072;
 const L2_BYTES: usize = 4096 * 8;
-const MASK_BYTES: usize = crate::mirror::PAGE / 4 / 8;
+const MASK_BYTES: usize = PAGE as usize / 4 / 8;
 
 /// L1/L2 entries: zero = clean; L2 1 = every word dirty; otherwise a bitmap
 /// pointer. One bit per aligned four-byte read: any dirty byte marks that word.
@@ -42,7 +44,7 @@ impl Table {
                 fixups: Vec::new(),
             };
         }
-        let mut bytes = vec![0; crate::mirror::ROOT_BYTES];
+        let mut bytes = vec![0; ROOT_BYTES];
         let mut fixups = Vec::new();
         let mut roots = BTreeMap::new();
         for page in pages.keys() {
@@ -81,6 +83,9 @@ impl Table {
             }
         }
         Self { bytes, fixups }
+    }
+    pub fn fixups(&self) -> &[(usize, usize)] {
+        &self.fixups
     }
     /// Resolve only private metadata pointers, after the host heap is allocated.
     pub fn relocate(&mut self, base: u64) {
@@ -160,6 +165,49 @@ pub(crate) fn hit(
     )
 }
 
+/// Conservative vector hint: every word in this 16 KiB feedback page is clean.
+/// Partial alias masks deliberately decline the hint, even for clean words.
+/// This grants no MAP permission and never records a speculative feedback fault.
+pub(crate) fn page_clean(
+    s: &mut Spv,
+    va: Word,
+    root: Word,
+) -> Result<Word, opgpu_gcn_spirv::rspirv::dr::Error> {
+    let wide = s.u64();
+    s.helper(
+        "graphics_feedback_page_clean",
+        s.t.bool,
+        &[(wide, va), (wide, root)],
+        |s, p| {
+            let yes = s.boolc(true);
+            let any = s.nz64(p[1])?;
+            s.guarded(s.t.bool, any, yes, |s| {
+                let wide = s.u64();
+                let shift26 = s.u64c(26);
+                let i1 = s.shr(wide, p[0], shift26)?;
+                let mask1 = s.u64c(16383);
+                let i1 = s.and(wide, i1, mask1)?;
+                let eight = s.u64c(8);
+                let offset = s.op2(Op::IMul, wide, i1, eight)?;
+                let at = s.add(wide, p[1], offset)?;
+                let l2 = s.load_u64_at(at)?;
+                let zero = s.u64c(0);
+                let absent = s.cmp(Op::IEqual, l2, zero)?;
+                let safe_l2 = s.select(wide, absent, p[1], l2)?;
+                let shift14 = s.u64c(14);
+                let i2 = s.shr(wide, p[0], shift14)?;
+                let mask2 = s.u64c(4095);
+                let i2 = s.and(wide, i2, mask2)?;
+                let offset = s.op2(Op::IMul, wide, i2, eight)?;
+                let at = s.add(wide, safe_l2, offset)?;
+                let entry = s.load_u64_at(at)?;
+                let clean = s.cmp(Op::IEqual, entry, zero)?;
+                s.op2(Op::LogicalOr, s.t.bool, absent, clean)
+            })
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +225,9 @@ mod tests {
     }
     impl Lookup {
         fn new() -> Self {
+            Self::build(false)
+        }
+        fn build(clean_page: bool) -> Self {
             let mut s = Spv::new();
             let ty = s.b.type_function(s.t.void, []);
             s.b.begin_function(s.t.void, None, FunctionControl::NONE, ty)
@@ -184,7 +235,11 @@ mod tests {
             s.b.begin_block(None).unwrap();
             let va = s.u64c(0);
             let root = s.u64c(0);
-            hit(&mut s, va, root).unwrap();
+            if clean_page {
+                page_clean(&mut s, va, root).unwrap();
+            } else {
+                hit(&mut s, va, root).unwrap();
+            }
             s.b.ret().unwrap();
             s.b.end_function().unwrap();
             let module = s.b.module();
@@ -298,6 +353,27 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+    #[test]
+    fn emitted_vector_hint_rejects_entire_partial_and_full_feedback_pages() {
+        let lookup = Lookup::build(true);
+        let aliases = [(0x4001, 0x4002), (0x10000, 0x14000), (0x4000000, 0x4000004)];
+        let mut table = Table::new(&aliases);
+        let base = 0x1234_8000;
+        table.relocate(base);
+        for va in (0..0x20000)
+            .step_by(256)
+            .chain([0x4000000, 0x4003ffc, 0x4004000, (1 << 40) - 4])
+        {
+            let lo = va & !(PAGE - 1);
+            let clean = !aliases.iter().any(|&(a, b)| a < lo + PAGE && b > lo);
+            assert_eq!(lookup.run(va, base, &table.bytes), clean, "word {va:#x}");
+        }
+        assert!(lookup.run(0x4000, 0, &[]));
+        let mut next = Table::new(&[(0x8000, 0x8004)]);
+        next.relocate(base + 0x100000);
+        assert!(lookup.run(0x4000, base + 0x100000, &next.bytes));
+        assert!(!lookup.run(0x8004, base + 0x100000, &next.bytes));
     }
     #[test]
     fn emitted_lookup_matches_interval_overlap_at_pages_roots_and_domain_edges() {

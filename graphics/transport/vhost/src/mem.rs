@@ -4,7 +4,7 @@
 //! addresses in SET_VRING_ADDR). opgpu's MAP table (graphics/protocol/SPEC.md) sits on top:
 //! process VA → guest-physical comes from the kernel, guest-physical → host pointer from here.
 
-use std::os::fd::RawFd;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering},
     Arc,
@@ -16,6 +16,8 @@ pub struct Region {
     pub size: u64,
     pub uaddr: u64,
     pub host: *mut u8,
+    file: Option<Arc<OwnedFd>>,
+    file_offset: u64,
     map_len: usize,
     map_base: *mut libc::c_void,
 }
@@ -23,6 +25,13 @@ pub struct Region {
 unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
 
+impl Region {
+    /// Identity metadata for the complete physical table, including regions
+    /// shadowed at their beginning by an earlier overlapping region.
+    pub fn shared_metadata(&self) -> Option<(Arc<OwnedFd>, u64, u64)> {
+        Some((self.file.clone()?, self.file_offset, self.size))
+    }
+}
 impl Drop for Region {
     fn drop(&mut self) {
         if self.map_len != 0 {
@@ -206,7 +215,8 @@ impl GuestRam {
                 0,
             )
         };
-        unsafe { libc::close(fd) };
+        // Retain the shared backing for device imports and replaced tables.
+        let file = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
         if p == libc::MAP_FAILED {
             return Err(format!(
                 "mmap region gpa {gpa:#x} size {size:#x}: {}",
@@ -218,6 +228,8 @@ impl GuestRam {
             size,
             uaddr,
             host: unsafe { (p as *mut u8).add(mmap_offset as usize) },
+            file: Some(file),
+            file_offset: mmap_offset,
             map_len: len,
             map_base: p,
         }));
@@ -255,9 +267,31 @@ impl GuestRam {
             size,
             uaddr,
             host,
+            file: None,
+            file_offset: 0,
             map_len: 0,
             map_base: std::ptr::null_mut(),
         }));
+    }
+
+    /// Shared-file capability for one checked physical span. Preserve the same
+    /// first-containing-region precedence as read/write, including overlaps.
+    /// The returned fd owns the backing independently of SET_MEM_TABLE lifetime.
+    pub fn shared_file(&self, gpa: u64, len: usize) -> Option<(Arc<OwnedFd>, u64, u64, u64)> {
+        let end = gpa.checked_add(len as u64)?;
+        let r = self
+            .regions
+            .iter()
+            .find(|r| r.gpa <= gpa && gpa < r.gpa + r.size)?;
+        if end > r.gpa + r.size {
+            return None;
+        }
+        Some((
+            r.file.clone()?,
+            r.file_offset,
+            r.size,
+            r.file_offset + gpa - r.gpa,
+        ))
     }
 
     pub fn total(&self) -> u64 {
@@ -352,6 +386,39 @@ unsafe fn write_shared(p: *mut u8, data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_file_capability_retains_ownership_and_fragment_precedence() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let path = std::env::temp_dir().join(format!("opgpu-region-fd-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(49152).unwrap();
+        let mut ram = GuestRam::default();
+        ram.add(file.into_raw_fd(), 0x1000, 16384, 0, 16384)
+            .unwrap();
+        let (fd, start, length, offset) = ram.shared_file(0x1008, 8).unwrap();
+        assert_eq!((start, length, offset), (16384, 16384, 16392));
+        assert!(ram.shared_file(0x4ff8, 16).is_none());
+        let mut later = vec![3; 16384];
+        ram.add_raw(0x2000, 0, later.as_mut_ptr(), 16384);
+        assert!(
+            ram.shared_file(0x4ff8, 16).is_none(),
+            "must not switch to a later overlapping region"
+        );
+        drop(ram);
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        assert_eq!(
+            unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) },
+            0,
+            "owned capability survives replaced table"
+        );
+    }
 
     #[test]
     fn whole_region_fast_path_preserves_fragment_precedence() {

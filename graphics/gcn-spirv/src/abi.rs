@@ -286,6 +286,19 @@ pub trait State {
 /// the block the recompiler has selected in [`Spv::b`]; `begin` and `entry` run outside
 /// any function.
 pub trait HostAbi {
+    /// Optional contiguous read hint. Return a device address only when every
+    /// byte in this aligned block has exactly the same permissions/feedback
+    /// policy as mem_word; zero means unavailable and keeps the exact fallback.
+    /// None means this ABI does not provide block hints.
+    fn buffer_block(
+        &mut self,
+        _spv: &mut Spv,
+        _va: Word,
+        _bytes: u32,
+        _first: u8,
+    ) -> Result<Option<Word>, AbiError> {
+        Ok(None)
+    }
     /// A scalar/vector buffer word with its base SGPR slot. Graphics may use a
     /// host-resolved contiguous mirror range; misses must preserve mem_word's
     /// exact mapping/permission/fault contract. Other ABIs retain that path.
@@ -297,6 +310,10 @@ pub trait HostAbi {
         _first: u8,
     ) -> Result<Word, AbiError> {
         self.mem_word(spv, va, access)
+    }
+    /// Whether this binding has an exact finite bounded filtering profile.
+    fn native_image_bounded(&self, _site: usize, _resource: usize, _sampler: usize) -> bool {
+        false
     }
     /// A CPU-admitted native combined image sampler for this exact catalogue
     /// pair. None keeps the software path. Implementations key this selection

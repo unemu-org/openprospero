@@ -281,7 +281,8 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                     .native_image(&mut c.s, o, ri, si)
                     .map_err(abi(Some(o)))?;
                 let got = if let Some(image) = image {
-                    native::evaluate(c, o, op, r, s, image, addr, xy, unorm, go)?
+                    let bounded = c.abi.native_image_bounded(o, ri, si);
+                    native::evaluate(c, o, op, r, s, image, bounded, addr, xy, unorm, go)?
                 } else {
                     sampling::evaluate(c, o, op, r, Some(s), addr, xy, q, unorm, go)?
                 };

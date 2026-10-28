@@ -257,11 +257,11 @@ impl Runtime {
                 run.flush_command_dependency(ib)?;
                 let bytes = run.backing.roots[index].bytes.take().unwrap();
                 if let Err(fault) = run.ib(index, ib, bytes) {
-                    run.flush_draws()?;
+                    run.flush_draws("submit_completion")?;
                     return Err(fault);
                 }
             }
-            run.flush_draws()?;
+            run.flush_draws("submit_completion")?;
             Ok(())
         })();
         match result {
@@ -386,6 +386,41 @@ impl<B> CommandBacking<'_, B> {
     }
 }
 impl<B: Backing> Backing for CommandBacking<'_, B> {
+    fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+        self.inner.shared_regions()
+    }
+    fn shared_region(
+        &self,
+        id: u32,
+        offset: u64,
+        len: usize,
+    ) -> Option<opgpu_vulkan::SharedRegion> {
+        self.inner.shared_region(id, offset, len)
+    }
+    fn shared_write_region(
+        &self,
+        id: u32,
+        offset: u64,
+        len: usize,
+    ) -> Result<opgpu_vulkan::SharedRegion, &'static str> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or("backing_range_overflow")?;
+        // GPU stores do not call patch_roots(). Future admitted IB bytes must
+        // still be patched by ordered guest stores, so publish these ranges via
+        // the existing CPU write path. Shader/resource reads remain live.
+        if self.roots.iter().any(|root| {
+            root.bytes.is_some()
+                && root
+                    .segments
+                    .iter()
+                    .any(|&(backing, off, n)| backing == id && offset < off + n as u64 && off < end)
+        }) {
+            return Err("admitted_root_overlap");
+        }
+        self.inner.shared_write_region(id, offset, len)
+    }
+
     fn revision(&self) -> Option<u64> {
         self.inner.revision()
     }
@@ -499,9 +534,9 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         }
         self.update_draw_summary();
     }
-    fn flush_draws(&mut self) -> Result<(), Fault> {
+    fn flush_draws(&mut self, reason: &str) -> Result<(), Fault> {
         if let Some(engine) = self.draws.as_mut() {
-            let result = engine.flush(self.maps, self.backing);
+            let result = engine.flush_for(reason, self.maps, self.backing);
             self.restore_fault_state();
             result?;
             self.checkpoints.clear();
@@ -514,7 +549,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             .as_ref()
             .is_some_and(|d| d.needs_host_read(ib.va, u64::from(ib.dwords) * 4))
         {
-            self.flush_draws()?;
+            self.flush_draws("command_dependency")?;
         }
         Ok(())
     }
@@ -576,7 +611,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 // A later host decode/admission failure cannot outrank a queued
                 // shader fault. Resolve and publish the earlier GPU prefix first.
                 let result = match result {
-                    Err(fault) => self.flush_draws().and(Err(fault)),
+                    Err(fault) => self.flush_draws("packet_fault").and(Err(fault)),
                     ok => ok,
                 };
                 if result.is_err() && self.draws.as_ref().and_then(|d| d.fault_serial).is_some() {
@@ -652,8 +687,8 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         }
         Ok(())
     }
-    fn barrier(&mut self) -> Result<(), Fault> {
-        self.flush_draws()?;
+    fn barrier(&mut self, reason: &str) -> Result<(), Fault> {
+        self.flush_draws(reason)?;
         self.backing
             .publish()
             .map_err(|s| Fault::address(0, 0, s))?;
@@ -677,7 +712,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         if self.sum.labels >= self.limits.max_labels {
             return Err(Fault::packet(at, "LABEL event budget exhausted"));
         }
-        self.flush_draws()?;
+        self.flush_draws("guest_label")?;
         self.maps.write_release(
             self.backing,
             self.submit.ctx,
@@ -876,12 +911,12 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     ));
                 }
                 if e.data_sel() == 0 {
-                    self.barrier()?;
+                    self.barrier("eop_without_label")?;
                     return Ok(());
                 }
                 // Timestamp the completed prefix, after Vulkan completion and
                 // guest render-target writeback, before publishing the scalar.
-                self.flush_draws()?;
+                self.flush_draws("eop_label")?;
                 let (value, width) = match e.data_sel() {
                     1 => (e.data as u32 as u64, 4),
                     2 => (e.data, 8),
@@ -929,10 +964,14 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             }
             Op::AcquireMem(_) | Op::SurfaceSync { .. } | Op::PfpSyncMe => {
                 log.action = "cpu_shared_memory_barrier";
-                self.barrier()?;
+                self.barrier(match op {
+                    Op::PfpSyncMe => "pfp_sync_me",
+                    Op::SurfaceSync { .. } => "surface_sync",
+                    _ => "acquire_mem",
+                })?;
             }
             Op::WaitRegMem(w) => {
-                self.flush_draws()?;
+                self.flush_draws("wait_reg_mem")?;
                 log.action = "wait_reg_mem";
                 if w.mem_space() != 1
                     || w.operation() != 0
@@ -1026,5 +1065,93 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod import_capability_tests {
+    use super::*;
+    use std::{os::fd::IntoRawFd, sync::Arc};
+    #[test]
+    fn command_snapshot_wrapper_forwards_shared_reads_and_guards_ordered_stores() {
+        let path =
+            std::env::temp_dir().join(format!("opgpu-command-import-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(32768).unwrap();
+        let mut ram = opgpu_vhost::mem::GuestRam::default();
+        ram.add(file.into_raw_fd(), 0, 32768, 0, 0).unwrap();
+        let mut inner = crate::vhost::RamBacking(&ram);
+        let mut maps = Mappings::default();
+        maps.create(7).unwrap();
+        maps.map(
+            7,
+            crate::Map {
+                va: 0x10000,
+                size: 32768,
+                attr: crate::GPU_READ | crate::GPU_WRITE,
+                backing: 0,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        let submit = Submit {
+            ctx: 7,
+            queue: 0,
+            submit_id: 1,
+            flip_token: 0,
+            flags: 0,
+            ibs: vec![
+                Ib {
+                    va: 0x10000,
+                    dwords: 1,
+                    kind: 0,
+                },
+                Ib {
+                    va: 0x14000,
+                    dwords: 1,
+                    kind: 0,
+                },
+            ],
+        };
+        let original = inner.shared_region(0, 16384, 16384).unwrap();
+        let mut commands = CommandBacking::new(&maps, &mut inner, &submit, Limits::default());
+        let table = commands
+            .shared_regions()
+            .expect("wrapper must retain the complete shared-file table");
+        assert_eq!(table.len(), 1);
+        let forwarded = commands
+            .shared_region(0, 16384, 16384)
+            .expect("resource reads remain importable, including command aliases");
+        assert!(Arc::ptr_eq(&original.file, &forwarded.file));
+        assert_eq!(
+            (original.offset, original.len),
+            (forwarded.offset, forwarded.len)
+        );
+        assert_eq!(
+            commands.shared_write_region(0, 0, 4).unwrap_err(),
+            "admitted_root_overlap"
+        );
+        assert_eq!(
+            commands.shared_write_region(0, 16380, 8).unwrap_err(),
+            "admitted_root_overlap"
+        );
+        assert!(
+            commands.shared_write_region(0, 4, 16380).is_ok(),
+            "adjacent bytes do not overlap root commands"
+        );
+        assert!(commands.shared_write_region(0, 16388, 4).is_ok());
+        // The CPU fallback must preserve the owned future command snapshot.
+        let nop = 0x80000000u32.to_le_bytes();
+        commands.write(0, 16384, &nop).unwrap();
+        assert_eq!(
+            commands.roots[1].bytes.as_ref().unwrap().as_ref().unwrap(),
+            &nop
+        );
     }
 }

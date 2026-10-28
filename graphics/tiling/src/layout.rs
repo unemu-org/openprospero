@@ -335,6 +335,39 @@ impl Layout {
         })
     }
 
+    /// Refresh only runs intersecting changed 4 KiB source blocks. Returns
+    /// copied source bytes and a mask of changed (slice-major) linear rows.
+    /// Padding changes never mark a visible row. Uses the same address walk as
+    /// full detiling, including split planes and cropped micro tiles.
+    pub fn detile_changed(
+        &self,
+        src: &[u8],
+        width: u32,
+        height: u32,
+        slices: u32,
+        dst: &mut [u8],
+        changed_blocks: &[bool],
+    ) -> Result<(usize, Vec<bool>), Error> {
+        if changed_blocks.len() != src.len().div_ceil(4096) {
+            return Err(Error::OutOfBounds);
+        }
+        let mut bytes = 0;
+        let mut rows = vec![false; height as usize * slices as usize];
+        let row_bytes = width as usize * self.surface.element_bytes as usize;
+        self.copy(width, height, slices, src.len(), dst.len(), |t, l, n| {
+            if changed_blocks[t / 4096..=(t + n - 1) / 4096]
+                .iter()
+                .any(|v| *v)
+                && dst[l..l + n] != src[t..t + n]
+            {
+                dst[l..l + n].copy_from_slice(&src[t..t + n]);
+                bytes += n;
+                rows[l / row_bytes] = true;
+            }
+        })?;
+        Ok((bytes, rows))
+    }
+
     /// The inverse of [`detile`](Self::detile): write the row-major `src` into the tiled `dst`.
     /// Bytes of `dst` that belong to padding are left as they are.
     pub fn tile(
@@ -640,6 +673,33 @@ mod tests {
                         .detile(&scalar, width, height, slices, &mut out)
                         .unwrap();
                     assert_eq!(out, linear, "detile {tile_index} bytes {n}");
+                    let mut changed = vec![false; scalar.len().div_ceil(4096)];
+                    for (x, y, z) in [
+                        (0, 0, 0),
+                        (width - 1, height - 1, slices - 1),
+                        (width / 2, height / 2, 0),
+                    ] {
+                        let at = layout.offset(x, y, z) as usize;
+                        scalar[at] ^= 0x5a;
+                        changed[at / 4096] = true;
+                    }
+                    let (copied, rows) = layout
+                        .detile_changed(&scalar, width, height, slices, &mut out, &changed)
+                        .unwrap();
+                    let mut expected = vec![0; out.len()];
+                    layout
+                        .detile(&scalar, width, height, slices, &mut expected)
+                        .unwrap();
+                    assert_eq!(out, expected, "partial slot={tile_index} bytes={n}");
+                    assert!(copied > 0 && copied <= 3 * width as usize * n);
+                    assert!(rows[0] && rows[((slices - 1) * height + height - 1) as usize]);
+                    assert_eq!(
+                        layout
+                            .detile_changed(&scalar, width, height, slices, &mut out, &changed)
+                            .unwrap()
+                            .0,
+                        0
+                    );
                     checked += 1;
                 }
             }

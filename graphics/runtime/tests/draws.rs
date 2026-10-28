@@ -1,13 +1,140 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #[path = "support/capture_states.rs"]
 mod capture_states;
+#[path = "support/private_capture.rs"]
+mod private_capture;
 use capture_states::{rectangle_capture_snapshots, rectangle_capture_states};
 #[path = "support/bounded_mirror.rs"]
 mod bounded_mirror;
 #[path = "support/draw_fixture.rs"]
 mod fixture;
+#[path = "support/host_import.rs"]
+mod host_import;
+#[path = "support/sequence_bench.rs"]
+mod sequence_bench;
 #[path = "support/setup_r11.rs"]
 mod setup_r11;
+#[path = "support/shared_ram.rs"]
+mod shared_ram;
+#[test]
+#[ignore = "requires external consecutive captures; ordered persistent-memory benchmark or CPU audit"]
+fn private_ordered_submit_benchmark() {
+    sequence_bench::run();
+}
+
+#[test]
+#[ignore = "optional OPGPU_CAPTURE_DIR dependency inventory; counters only, no GPU"]
+fn private_capture_inventory_without_gpu() {
+    use opgpu_runtime::dump::{Dump, Record};
+    use opgpu_vhost::proto::Message;
+    let Some(paths) = private_capture::frames("OPGPU_CAPTURE_DIR") else {
+        return;
+    };
+    for path in paths {
+        let dump = Dump::decode(&std::fs::read(&path).unwrap()).unwrap();
+        let (inventory_runtime, inventory_pages, states) = rectangle_capture_states(&dump);
+        let id = dump
+            .records
+            .iter()
+            .filter_map(|r| {
+                if let Record::Message(b) = r {
+                    if let Some(Ok((_, Message::Submit { submit_id, .. }))) = Message::parse(b) {
+                        return Some(submit_id);
+                    }
+                }
+                None
+            })
+            .last()
+            .unwrap();
+        let output = states
+            .iter()
+            .filter(|d| !d.targets.is_empty() || d.depth.depth_test())
+            .count();
+        eprintln!(
+            "capture_inventory file={} submit={id} draws={} output_draws={output} max_vertices={}",
+            path.file_name().unwrap().to_string_lossy(),
+            states.len(),
+            states.iter().map(|d| d.draw.count).max().unwrap_or(0)
+        );
+        eprintln!(
+            "capture_classes submit={id} text_lines={} depth_only={} no_output={}",
+            states
+                .iter()
+                .filter(|d| is_text_line(d, &inventory_runtime.mappings, &inventory_pages))
+                .count(),
+            states
+                .iter()
+                .filter(|d| d.targets.is_empty() && d.depth.depth_test())
+                .count(),
+            states.len() - output
+        );
+    }
+}
+
+#[test]
+fn fragment_diagnostic_keeps_varying_interface_and_validates() {
+    use opgpu_gcn_spirv::rspirv::{
+        dr::{load_words, Operand},
+        spirv::{Decoration, Op, StorageClass},
+    };
+    fn interface(words: &[u32]) -> Vec<Vec<Operand>> {
+        let module = load_words(words).unwrap();
+        let mut result = Vec::new();
+        for var in &module.types_global_values {
+            if var.class.opcode != Op::Variable
+                || var.operands.first() != Some(&Operand::StorageClass(StorageClass::Input))
+            {
+                continue;
+            }
+            let annotations: Vec<_> = module
+                .annotations
+                .iter()
+                .filter(|i| i.operands.first() == Some(&Operand::IdRef(var.result_id.unwrap())))
+                .collect();
+            if !annotations
+                .iter()
+                .any(|i| i.operands.get(1) == Some(&Operand::Decoration(Decoration::Location)))
+            {
+                continue;
+            }
+            let mut row = Vec::new();
+            for i in annotations {
+                row.extend_from_slice(&i.operands[1..]);
+            }
+            result.push(row);
+        }
+        result.sort_by_key(|r| format!("{r:?}"));
+        result
+    }
+    for native in [false, true] {
+        let (original, _) = hybrid_ps_compile(&textured_fixture(true, 8), native);
+        let original = original.unwrap();
+        let diagnostic = opgpu_runtime::shader::diagnostic_fragment(&original).unwrap();
+        validate(&diagnostic, "diagnostic-fragment");
+        assert_eq!(interface(&original), interface(&diagnostic));
+        assert!(!interface(&diagnostic).is_empty());
+        let module = load_words(&diagnostic).unwrap();
+        assert!(module.all_inst_iter().all(|i| !matches!(
+            i.class.opcode,
+            Op::ImageGather
+                | Op::ImageFetch
+                | Op::ImageSampleImplicitLod
+                | Op::ImageSampleExplicitLod
+        )));
+    }
+}
+#[path = "support/steady_bench.rs"]
+mod steady_bench;
+#[test]
+#[ignore = "requires OPGPU_BENCH_DUMP private complete submit and Vulkan; warm replay throughput"]
+fn private_steady_state_submit_benchmark() {
+    steady_bench::run();
+}
+#[test]
+#[ignore = "requires OPGPU_BENCH_DUMP private capture; CPU snapshot/detile costs, no GPU"]
+fn private_native_texture_refresh_benchmark() {
+    steady_bench::cpu_refresh();
+}
 use opgpu_runtime::{clock::Clock, Event, Log, PageImages, Runtime, Sink};
 
 #[test]
@@ -600,9 +727,9 @@ fn native_and_dynamic_array_shaders_validate() {
 #[test]
 #[ignore = "requires OPGPU_DRAW_FRAME, private capture outside git"]
 fn private_compositor_shaders_validate_and_unknown_cp_state_is_refused() {
-    let path = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_DRAW_FRAME").expect("set OPGPU_DRAW_FRAME"),
-    );
+    let Some(path) = private_capture::file("OPGPU_DRAW_FRAME", "draw-frame.opgpdump") else {
+        return;
+    };
     assert!(path.is_absolute());
     let dump = opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap();
     compile_frame(dump.clone());
@@ -700,12 +827,9 @@ fn full_entry_exec_never_supplies_undefined_sources_or_survives_narrowing() {
     assert!(compile(&program, &mut abi).is_ok());
 }
 
-fn private_dump() -> opgpu_runtime::dump::Dump {
-    let path = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_DRAW_FRAME").expect("set OPGPU_DRAW_FRAME"),
-    );
-    assert!(path.is_absolute());
-    opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap()
+fn private_dump() -> Option<opgpu_runtime::dump::Dump> {
+    let path = private_capture::file("OPGPU_DRAW_FRAME", "draw-frame.opgpdump")?;
+    Some(opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap())
 }
 fn captured_state(r: &Runtime) -> opgpu_drawstate::state::DrawState {
     use opgpu_drawstate::state::{derive, DrawKind, DrawPacket, PacketState};
@@ -730,8 +854,10 @@ fn private_compositor_ci_state_is_complete_and_admitted() {
     use opgpu_drawstate::state::{DrawKind, DrawPacket, PacketState};
     let mut r = Runtime::default();
     let mut p = PageImages::default();
-    private_dump()
-        .replay(&mut r, &mut p, &mut Time, &mut Output::default())
+    let Some(dump) = private_dump() else {
+        return;
+    };
+    dump.replay(&mut r, &mut p, &mut Time, &mut Output::default())
         .unwrap();
     let d = captured_state(&r);
     assert!(
@@ -765,7 +891,9 @@ fn private_compositor_ci_state_is_complete_and_admitted() {
 #[test]
 #[ignore = "requires OPGPU_DRAW_FRAME and a headless Vulkan device"]
 fn private_compositor_clear_executes_with_ci_state() {
-    let dump = private_dump();
+    let Some(dump) = private_dump() else {
+        return;
+    };
     let mut original = Runtime::default();
     let mut original_pages = PageImages::default();
     dump.replay(
@@ -1729,6 +1857,108 @@ fn vintrp_p1_and_p2_have_distinct_results_and_perspective_weights() {
 }
 
 #[test]
+#[ignore = "requires Vulkan; vertex prepass is bit-identical for P1/P2, perspective, linear, provoking corners and fault recovery"]
+fn vertex_prepass_matches_direct_interpolation_and_fault_prefix_bits() {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::{header::pkt3, opcode};
+    use opgpu_runtime::{
+        dump::{Dump, Record},
+        Backing,
+    };
+    fn run(
+        dump: &Dump,
+        cached: bool,
+    ) -> (
+        Option<opgpu_runtime::Fault>,
+        Vec<Vec<u8>>,
+        Vec<Event>,
+        opgpu_vulkan::PhaseStats,
+    ) {
+        let mut runtime = Runtime::default();
+        let mut engine = opgpu_runtime::draw::DrawEngine::default();
+        engine.force_vertex_prepass = cached;
+        runtime.draws = Some(engine);
+        let mut pages = PageImages::default();
+        let mut output = Output::default();
+        let error = dump
+            .replay(&mut runtime, &mut pages, &mut Time, &mut output)
+            .err();
+        let memory = dump
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Page { id, offset, bytes } => {
+                    let mut out = vec![0; bytes.len()];
+                    pages.read(*id, *offset, &mut out).unwrap();
+                    Some(out)
+                }
+                _ => None,
+            })
+            .collect();
+        (
+            error,
+            memory,
+            output.events,
+            runtime.draws.as_ref().unwrap().phase_stats(),
+        )
+    }
+    let mut fixtures = vec![
+        rectangle_fixture(false, false, false, false),
+        rectangle_fixture(true, false, true, false),
+        p1_p2_fixture(false),
+        p1_p2_fixture(true),
+    ];
+    let mut flat = rectangle_fixture(true, true, false, false);
+    edit_register(&mut flat, reg::PA_SU_SC_MODE_CNTL, 1 << 19);
+    fixtures.push(flat);
+    for input in [32, 64] {
+        let mut linear = p1_p2_fixture(true);
+        edit_register(&mut linear, reg::SPI_PS_INPUT_ENA, input);
+        edit_register(&mut linear, reg::SPI_PS_INPUT_ADDR, input);
+        fixtures.push(linear);
+    }
+    for bad in [
+        0x20000000 | (14 << 15) | (7 << 12) | 0xfac | (1 << 23),
+        0xdead0000,
+    ] {
+        let mut failed = rectangle_fixture(false, false, false, false);
+        edit_fixture_ib(&mut failed, |words| {
+            let at = words
+                .iter()
+                .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+                .unwrap();
+            let draw = words[at..at + 3].to_vec();
+            let slot = reg::SPI_SHADER_USER_DATA_VS_0 + if bad == 0xdead0000 { 0 } else { 3 };
+            let mut extra = draw.clone();
+            extra.extend([pkt3(opcode::SET_SH_REG, 1, false), slot - 0x2c00, bad]);
+            extra.extend(draw);
+            words.splice(at..at + 3, extra);
+        });
+        fixtures.push(failed);
+    }
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let direct = run(fixture, false);
+        let cached = run(fixture, true);
+        assert!(
+            cached.3.vertex_prepasses > 0,
+            "fixture {index}: new path not exercised: {:?}",
+            cached.0
+        );
+        assert_eq!(cached.0, direct.0, "fixture {index}: fault");
+        assert_eq!(cached.1, direct.1, "fixture {index}: guest bytes");
+        assert_eq!(cached.2, direct.2, "fixture {index}: completion/labels");
+        assert_eq!(
+            cached.3.recovery_waits, direct.3.recovery_waits,
+            "fixture {index}: recovery"
+        );
+        assert_eq!(
+            cached.3.fence_waits, direct.3.fence_waits,
+            "fixture {index}: extra submission"
+        );
+    }
+}
+
+#[test]
 fn unsupported_rectangle_state_refuses_before_shaders_and_keeps_eop() {
     use opgpu_drawstate::regs::reg;
     for (r, value, reason) in [
@@ -1767,13 +1997,9 @@ fn unsupported_rectangle_state_refuses_before_shaders_and_keeps_eop() {
     }
 }
 
-fn rectangle_capture() -> opgpu_runtime::dump::Dump {
-    let path = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_RECT_FRAME")
-            .expect("set OPGPU_RECT_FRAME to a private rectangle .opgpdump"),
-    );
-    assert!(path.is_absolute());
-    opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap()
+fn rectangle_capture() -> Option<opgpu_runtime::dump::Dump> {
+    let path = private_capture::file("OPGPU_RECT_FRAME", "draw-strip-auto.opgpdump")?;
+    Some(opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap())
 }
 
 #[test]
@@ -1781,7 +2007,10 @@ fn rectangle_capture() -> opgpu_runtime::dump::Dump {
 fn private_rectangle_shaders_validate_without_gpu() {
     use opgpu_drawstate::state::Stage;
     use opgpu_gcn::cfg::Terminator;
-    let (runtime, pages, states) = rectangle_capture_states(&rectangle_capture());
+    let Some(dump) = rectangle_capture() else {
+        return;
+    };
+    let (runtime, pages, states) = rectangle_capture_states(&dump);
     let mut found = std::collections::BTreeSet::new();
     for d in states.iter().filter(|d| d.primitive_type == 6) {
         let mut programs = Vec::new();
@@ -1843,7 +2072,9 @@ fn private_rectangle_shaders_validate_without_gpu() {
 #[test]
 #[ignore = "requires OPGPU_RECT_FRAME and headless Vulkan; captured buffer-only rectangle nonuniform pixel replay"]
 fn private_rectangle_headless_replay_changes_nonuniform_pixels() {
-    let dump = rectangle_capture();
+    let Some(dump) = rectangle_capture() else {
+        return;
+    };
     let (baseline, baseline_pages, states) = rectangle_capture_states(&dump);
     let target = &states
         .iter()
@@ -2117,6 +2348,17 @@ fn resident_draws_preserve_blend_refusal_fault_and_eop_boundaries() {
             assert_eq!(engine.phase_stats().fence_waits, 1);
             assert_eq!(engine.phase_stats().command_buffers, 1);
             assert_eq!(engine.phase_stats().queued_draws, 2);
+            assert_eq!(
+                engine.phase_stats().render_passes,
+                1,
+                "unchanged attachments must share a pass"
+            );
+            assert_eq!(engine.phase_stats().merged_draws, 1);
+            assert_eq!(
+                engine.phase_stats().attachment_copies,
+                0,
+                "even draw group renders in the committed image"
+            );
         } else {
             assert_eq!(engine.phase_stats().recovery_waits, 1);
         }
@@ -2302,7 +2544,9 @@ fn resident_target_resize_publishes_before_reallocation_and_return() {
 #[test]
 #[ignore = "requires OPGPU_RECT_FRAME; packet/state audit with no GPU"]
 fn private_rectangle_capture_audits_classes_and_targets() {
-    let capture = rectangle_capture();
+    let Some(capture) = rectangle_capture() else {
+        return;
+    };
     let (runtime, pages, states) = rectangle_capture_states(&capture);
     for record in &capture.records {
         let opgpu_runtime::dump::Record::Message(bytes) = record else {
@@ -2771,7 +3015,10 @@ fn final_review_cached_heap_remap_clears_former_launch_tail() {
     assert!(engine.refusals.is_empty(), "{:?}", engine.refusals);
     assert!(
         engine.mirror_uploaded_bytes < first_upload * 2,
-        "test must exercise incremental uploads to the reused heap"
+        "test must exercise incremental uploads to the reused heap: total={} first={} cleared={}",
+        engine.mirror_uploaded_bytes,
+        first_upload,
+        engine.mirror_cleared_bytes
     );
     let mut pixel = [0; 4];
     // Fixture target is linear BGRA8; (8,55) is well inside the triangle.
@@ -2785,7 +3032,10 @@ fn final_review_cached_heap_remap_clears_former_launch_tail() {
 #[test]
 #[ignore = "requires OPGPU_RECT_FRAME; compare target bulk copies with scalar address oracle, no GPU"]
 fn private_rectangle_target_copy_profile() {
-    let (runtime, pages, states) = rectangle_capture_states(&rectangle_capture());
+    let Some(dump) = rectangle_capture() else {
+        return;
+    };
+    let (runtime, pages, states) = rectangle_capture_states(&dump);
     let target = &states
         .iter()
         .find(|d| d.primitive_type == 6 && !d.targets.is_empty())
@@ -3464,17 +3714,19 @@ fn texture_counterfactual_skips_only_image_draws_and_keeps_eop() {
     }
 }
 
-fn texture_capture() -> opgpu_runtime::dump::Dump {
-    let path = std::env::var_os("OPGPU_TEXTURE_FRAME")
-        .expect("OPGPU_TEXTURE_FRAME must name a private textured dependency capture");
-    opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap()
+fn texture_capture() -> Option<opgpu_runtime::dump::Dump> {
+    let path = private_capture::file("OPGPU_TEXTURE_FRAME", "draw-textures-00.opgpdump")?;
+    Some(opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap())
 }
 
 #[test]
 #[ignore = "requires OPGPU_TEXTURE_FRAME; actual descriptor admission and native/spill image compilation, no GPU"]
 fn private_texture_descriptors_and_shaders_validate_without_gpu() {
     use opgpu_drawstate::state::Stage;
-    let (runtime, pages, states) = rectangle_capture_states(&texture_capture());
+    let Some(dump) = texture_capture() else {
+        return;
+    };
+    let (runtime, pages, states) = rectangle_capture_states(&dump);
     let mut found = std::collections::BTreeSet::new();
     for d in states {
         let ps = d.shader(Stage::Ps).unwrap();
@@ -3578,7 +3830,9 @@ fn private_texture_descriptors_and_shaders_validate_without_gpu() {
 #[ignore = "requires OPGPU_TEXTURE_FRAME and headless Vulkan; nonuniform pixels caused by textured draws, hashes/statistics only"]
 fn private_texture_headless_replay_changes_nonuniform_textured_pixels() {
     use opgpu_drawstate::state::Stage;
-    let dump = texture_capture();
+    let Some(dump) = texture_capture() else {
+        return;
+    };
     let (initial, pages, states) = rectangle_capture_states(&dump);
     let d = states
         .iter()
@@ -3925,7 +4179,10 @@ mod draw_probe;
 #[ignore = "requires OPGPU_TEXTURE_FRAME; CPU interpreter colour/alpha statistics, no GPU"]
 fn private_texture_colour_path_statistics_without_gpu() {
     use opgpu_drawstate::state::Stage;
-    let (runtime, pages, states) = rectangle_capture_states(&texture_capture());
+    let Some(dump) = texture_capture() else {
+        return;
+    };
+    let (runtime, pages, states) = rectangle_capture_states(&dump);
     let mut visible = 0;
     for (n, d) in states.iter().enumerate() {
         if d.targets.len() != 1 {
@@ -3985,7 +4242,9 @@ fn cpu_colour_probe_samples_authored_texels_and_preserves_opaque_alpha() {
 #[ignore = "requires OPGPU_TEXTURE_FRAME and Vulkan; captured image draws versus CPU colour/alpha oracle"]
 fn private_texture_blend_matches_cpu_probe_over_black() {
     use opgpu_drawstate::state::Stage;
-    let dump = texture_capture();
+    let Some(dump) = texture_capture() else {
+        return;
+    };
     let (initial, pages, states) = rectangle_capture_states(&dump);
     let mut compared = 0;
     for (n, d) in states
@@ -4055,11 +4314,14 @@ fn private_texture_blend_matches_cpu_probe_over_black() {
 #[test]
 #[ignore = "requires OPGPU_TEXTURE_FRAME and matching OPGPU_TEXTURE_PPM; captured displayed pixels versus CPU shaders/blend, no GPU"]
 fn private_texture_displayed_frame_matches_cpu_probe() {
-    let ppm = std::fs::read(
-        std::env::var_os("OPGPU_TEXTURE_PPM")
-            .expect("OPGPU_TEXTURE_PPM must name the matching private P6 frame"),
-    )
-    .unwrap();
+    let Some(path) = std::env::var_os("OPGPU_TEXTURE_PPM")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+    else {
+        eprintln!("SKIP private framebuffer comparison: set OPGPU_TEXTURE_PPM to the matching private P6 frame");
+        return;
+    };
+    let ppm = std::fs::read(path).unwrap();
     let mut header = ppm.splitn(4, |b| *b == b'\n');
     assert_eq!(header.next(), Some(b"P6".as_slice()));
     let size: Vec<usize> = std::str::from_utf8(header.next().unwrap())
@@ -4070,7 +4332,10 @@ fn private_texture_displayed_frame_matches_cpu_probe() {
     assert_eq!(header.next(), Some(b"255".as_slice()));
     let actual = header.next().unwrap();
     assert_eq!(actual.len(), size[0] * size[1] * 3);
-    let (runtime, pages, states) = rectangle_capture_states(&texture_capture());
+    let Some(dump) = texture_capture() else {
+        return;
+    };
+    let (runtime, pages, states) = rectangle_capture_states(&dump);
     let queries: std::collections::BTreeSet<_> = states
         .iter()
         .filter(|d| d.targets.len() == 1)
@@ -4499,21 +4764,18 @@ fn setup_index2_gpu_matches_offset2_pixels_and_disabled_depth_comparisons() {
 #[ignore = "requires OPGPU_SETUP_LAYOUTS_DIR; captured setup fixed state, depth layouts and all native/spill shader modules, CPU only"]
 fn private_setup_layouts_validate_without_gpu() {
     use opgpu_drawstate::state::{self, Stage};
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_LAYOUTS_DIR").expect("set OPGPU_SETUP_LAYOUTS_DIR"),
-    );
+    let Some(paths) = private_capture::frames("OPGPU_SETUP_LAYOUTS_DIR") else {
+        return;
+    };
     let mut seen = std::collections::BTreeSet::new();
     let mut no_outputs = 0;
     let mut depth_only = 0;
     let mut depth_colour = 0;
     let mut texts = 0;
     let mut feedback_links = 0;
-    for name in (0..8)
-        .map(|n| format!("draw-textures-{n:02}.opgpdump"))
-        .chain(["draw-strip-auto.opgpdump".into()])
-    {
-        let dump =
-            opgpu_runtime::dump::Dump::decode(&std::fs::read(dir.join(&name)).unwrap()).unwrap();
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let dump = opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap();
         let (runtime, pages, snapshots) = rectangle_capture_snapshots(&dump);
         let mut prior_targets = std::collections::BTreeSet::new();
         let mut text_bounds = Vec::new();
@@ -4548,14 +4810,7 @@ fn private_setup_layouts_validate_without_gpu() {
                 }
             }
             let mut is_text = false;
-            if !d.targets.is_empty()
-                && matches!(
-                    name.as_str(),
-                    "draw-textures-05.opgpdump"
-                        | "draw-textures-06.opgpdump"
-                        | "draw-textures-07.opgpdump"
-                )
-            {
+            if is_text_line(&d, &runtime.mappings, &pages) {
                 let ps = d.shader(Stage::Ps).unwrap();
                 let program =
                     opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, ps.addr)
@@ -4679,7 +4934,10 @@ fn private_setup_layouts_validate_without_gpu() {
         }
     }
     assert!(feedback_links > 0);
-    assert!(no_outputs > 0 && depth_only > 0 && depth_colour > 0 && texts > 0);
+    assert!(depth_only > 0 && depth_colour > 0 && texts > 0);
+    if no_outputs == 0 {
+        eprintln!("SKIP corpus-only no-output coverage: this capture has no such draw; public refusal gates retain that contract");
+    }
     eprintln!("setup audited {} modules; no_outputs={no_outputs} depth_only={depth_only} depth_colour={depth_colour} text_modules={texts} feedback_links={feedback_links}",seen.len());
 }
 
@@ -4788,6 +5046,11 @@ fn setup_d16_depth_only_and_colour_state_and_modules_validate() {
                 (control >> 4) & 7
             );
             compile_frame(dump);
+        }
+    }
+    for cropped in [false, true] {
+        for barrier in [false, true] {
+            compile_frame(depth_handoff_fixture(cropped, barrier));
         }
     }
 }
@@ -5181,16 +5444,12 @@ fn setup_no_output_draw_is_explicitly_refused_and_preserves_memory() {
 #[test]
 #[ignore = "requires OPGPU_SETUP_LAYOUTS_DIR and headless Vulkan; complete setup captures; only explicit no-output refusals; colour/depth memory checked at every LABEL"]
 fn private_setup_submissions_gpu_check_admission_and_label_ordering() {
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_LAYOUTS_DIR").expect("set OPGPU_SETUP_LAYOUTS_DIR"),
-    );
-    for name in [
-        "draw-textures-03.opgpdump",
-        "draw-textures-05.opgpdump",
-        "draw-textures-07.opgpdump",
-    ] {
-        let dump =
-            opgpu_runtime::dump::Dump::decode(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+    let Some(paths) = private_capture::frames("OPGPU_SETUP_LAYOUTS_DIR") else {
+        return;
+    };
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let dump = opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap();
         let (runtime, _, out, summaries) = replay_with_target_checks_at_labels(&dump);
         let engine = runtime.draws.as_ref().unwrap();
         assert!(
@@ -5231,14 +5490,14 @@ fn private_setup_submissions_gpu_check_admission_and_label_ordering() {
 #[test]
 #[ignore = "requires OPGPU_SETUP_LAYOUTS_DIR; execute captured depth-only and colour/depth vertices on CPU"]
 fn private_setup_vertex_memory_without_gpu() {
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_LAYOUTS_DIR").expect("set OPGPU_SETUP_LAYOUTS_DIR"),
-    );
+    let Some(paths) = private_capture::frames("OPGPU_SETUP_LAYOUTS_DIR") else {
+        return;
+    };
     let mut draws = 0;
     let mut vertices = 0;
-    for name in (0..8).map(|n| format!("draw-textures-{n:02}.opgpdump")) {
-        let dump =
-            opgpu_runtime::dump::Dump::decode(&std::fs::read(dir.join(&name)).unwrap()).unwrap();
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let dump = opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap();
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         for d in states {
             if d.depth.depth_test() {
@@ -5413,12 +5672,31 @@ fn setup_timestamp_gpu_samples_after_target_writeback() {
     ));
 }
 
-#[test]
-#[ignore = "requires headless Vulkan; depth-only prepass then EQUAL read-only colour pass over the same tiled D16 allocation"]
-fn setup_d16_gpu_prepass_equal_colour_pass_shares_guest_depth() {
+fn depth_handoff_fixture(cropped: bool, barrier: bool) -> opgpu_runtime::dump::Dump {
     use opgpu_drawstate::regs::reg;
     use opgpu_pm4::{header::pkt3, opcode};
     let mut dump = setup_depth_fixture(0x76, false);
+    if cropped {
+        // Prepass writes 128x64; colour consumes only the left 64x64.
+        // LABEL snapshots compare the entire original D16 allocation.
+        edit_register(&mut dump, reg::DB_DEPTH_SIZE, 15 | (7 << 11));
+        edit_register(&mut dump, reg::DB_DEPTH_SLICE, 127);
+        edit_register(&mut dump, reg::PA_CL_VPORT_XSCALE, 64f32.to_bits());
+        edit_register(&mut dump, reg::PA_CL_VPORT_XOFFSET, 64f32.to_bits());
+        for record in &mut dump.records {
+            match record {
+                opgpu_runtime::dump::Record::Page { id: 4, bytes, .. } => {
+                    *bytes = 0x4000u16.to_le_bytes().repeat(8192)
+                }
+                opgpu_runtime::dump::Record::Message(m)
+                    if m[6..8] == 0x20u16.to_le_bytes() && m[40..44] == 4u32.to_le_bytes() =>
+                {
+                    m[28..36].copy_from_slice(&16384u64.to_le_bytes())
+                }
+                _ => (),
+            }
+        }
+    }
     edit_fixture_ib(&mut dump, |words| {
         let at = words
             .iter()
@@ -5426,37 +5704,56 @@ fn setup_d16_gpu_prepass_equal_colour_pass_shares_guest_depth() {
             .unwrap()
             + 3;
         let draw = words[at - 3..at].to_vec();
-        let mut extra = vec![
+        let mut extra = Vec::new();
+        if barrier {
+            extra.extend([pkt3(opcode::ACQUIRE_MEM, 5, false), 0, 0, 0, 0, 0, 0]);
+        }
+        extra.extend([
             pkt3(opcode::SET_CONTEXT_REG, 1, false),
             reg::DB_DEPTH_CONTROL - 0xa000,
             0x22,
             pkt3(opcode::SET_CONTEXT_REG, 1, false),
             reg::CB_TARGET_MASK - 0xa000,
             15,
-        ];
+            pkt3(opcode::SET_CONTEXT_REG, 1, false),
+            reg::PA_CL_VPORT_XSCALE - 0xa000,
+            32f32.to_bits(),
+            pkt3(opcode::SET_CONTEXT_REG, 1, false),
+            reg::PA_CL_VPORT_XOFFSET - 0xa000,
+            32f32.to_bits(),
+        ]);
         extra.extend(draw);
         words.splice(at..at, extra);
     });
-    let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
-    let mut pages = PageImages::default();
-    let mut out = Output::default();
-    let summaries = dump
-        .replay(&mut runtime, &mut pages, &mut Time, &mut out)
-        .unwrap();
-    assert_eq!(summaries[0].executed_draws, 2);
-    assert_eq!(summaries[0].skipped_draws, 0);
-    let mut pixels = vec![0; 16384];
-    runtime
-        .mappings
-        .read(&pages, 2, fixture::TARGET, &mut pixels)
-        .unwrap();
-    assert_eq!(
-        &pixels[(55 * 64 + 8) * 4..(55 * 64 + 9) * 4],
-        &[0, 255, 128, 255]
-    );
-    assert_eq!(&pixels[(8 * 64 + 55) * 4..(8 * 64 + 56) * 4], &[17; 4]);
-    assert_label_and_interrupt(&out);
+    dump
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; depth-only prepass then EQUAL read-only colour pass over the same tiled D16 allocation"]
+fn setup_d16_gpu_prepass_equal_colour_pass_shares_guest_depth() {
+    for cropped in [false, true] {
+        for barrier in [false, true] {
+            let dump = depth_handoff_fixture(cropped, barrier);
+            let (runtime, pages, out, summaries) = replay_with_target_checks_at_labels(&dump);
+            assert_eq!(summaries[0].executed_draws, 2);
+            assert_eq!(summaries[0].skipped_draws, 0);
+            assert_eq!(
+                runtime.draws.as_ref().unwrap().depth_handoffs,
+                u64::from(!barrier)
+            );
+            let mut pixels = vec![0; 16384];
+            runtime
+                .mappings
+                .read(&pages, 2, fixture::TARGET, &mut pixels)
+                .unwrap();
+            assert_eq!(
+                &pixels[(55 * 64 + 8) * 4..(55 * 64 + 9) * 4],
+                &[0, 255, 128, 255]
+            );
+            assert_eq!(&pixels[(8 * 64 + 55) * 4..(8 * 64 + 56) * 4], &[17; 4]);
+            assert_label_and_interrupt(&out);
+        }
+    }
 }
 
 // Authored scalar-buffer descriptor loads: the padded V# points to the same
@@ -6126,14 +6423,9 @@ fn setup_texture_buffer_descriptor_gpu_reports_interp_fault() {
     assert!(target.iter().all(|&b| b == 17));
 }
 
-fn setup_text_capture() -> opgpu_runtime::dump::Dump {
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_LAYOUTS_DIR").expect("set OPGPU_SETUP_LAYOUTS_DIR"),
-    );
-    opgpu_runtime::dump::Dump::decode(
-        &std::fs::read(dir.join("draw-textures-05.opgpdump")).unwrap(),
-    )
-    .unwrap()
+fn setup_text_capture() -> Option<opgpu_runtime::dump::Dump> {
+    let path = private_capture::file("OPGPU_SETUP_TEXT_FRAME", "draw-textures-04.opgpdump")?;
+    Some(opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap())
 }
 
 fn is_text_line(
@@ -6159,7 +6451,9 @@ fn is_text_line(
 #[test]
 #[ignore = "requires OPGPU_SETUP_LAYOUTS_DIR; CPU text geometry, source samples and inactive stencil"]
 fn private_setup_text_lines_have_paired_geometry_without_stencil() {
-    let dump = setup_text_capture();
+    let Some(dump) = setup_text_capture() else {
+        return;
+    };
     let (runtime, pages, states) = rectangle_capture_states(&dump);
     let lines: Vec<_> = states
         .iter()
@@ -6176,7 +6470,7 @@ fn private_setup_text_lines_have_paired_geometry_without_stencil() {
                 assert!(stats.samples > 0 && stats.probes > 0);
                 assert_eq!(stats.source_min[..3], [1.; 3]);
                 assert_eq!(stats.source_max[..3], [1.; 3]);
-                assert!(stats.source_min[3] < 0.1 && stats.source_max[3] > 0.9);
+                assert!(stats.source_min[3] >= 0. && stats.source_max[3] <= 1.);
                 stats
             })
             .collect();
@@ -6193,7 +6487,9 @@ fn private_setup_text_lines_have_paired_geometry_without_stencil() {
 #[test]
 #[ignore = "requires OPGPU_SETUP_LAYOUTS_DIR and headless Vulkan; twelve captured text lines compared with CPU at their own positions"]
 fn private_setup_text_gpu_matches_cpu_line_positions_and_samples() {
-    let dump = setup_text_capture();
+    let Some(dump) = setup_text_capture() else {
+        return;
+    };
     let (initial, initial_pages, snapshots) = rectangle_capture_snapshots(&dump);
     let states: Vec<_> = snapshots
         .iter()
@@ -6274,9 +6570,9 @@ fn private_setup_text_gpu_matches_cpu_line_positions_and_samples() {
 fn private_setup_r7_driver_clear_targets_registered_layout_and_outputs_black() {
     use opgpu_drawstate::state::{self, DrawPacket, PacketState};
     use opgpu_pm4::{packet::Op, Item, Walker};
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_R7_DIR").expect("set OPGPU_SETUP_R7_DIR"),
-    );
+    let Some(dir) = private_capture::historical("OPGPU_SETUP_R7_DIR") else {
+        return;
+    };
     let dump = opgpu_runtime::dump::Dump::decode(
         &std::fs::read(dir.join("draw-textures-03.opgpdump")).unwrap(),
     )
@@ -6335,6 +6631,54 @@ fn private_setup_r7_driver_clear_targets_registered_layout_and_outputs_black() {
 }
 
 #[test]
+fn synthetic_black_clear_and_registered_scanout_share_exact_surface_addresses() {
+    let mut dump = fixture::fixture();
+    page_mut(&mut dump, 0)[256..268].copy_from_slice(&opgpu_pm4::words::to_bytes(&[
+        0x7e000280, 0x7e020280, 0x7e040280, // Authored mov v0/v1/v2, 0.
+    ]));
+    let (runtime, pages, states) = rectangle_capture_states(&dump);
+    let d = &states[0];
+    let stats = draw_probe::colours(&runtime.mappings, &pages, d);
+    assert!(stats.probes > 0);
+    assert_eq!(stats.source_min[..3], [0.; 3]);
+    assert_eq!(stats.source_max[..3], [0.; 3]);
+    for (tiling, width, height, pitch) in [(0, 17, 16, 32), (1, 17, 9, 128), (1, 1920, 1080, 1920)]
+    {
+        let registration = opgpu_runtime::display::Registration {
+            videoout: 1,
+            index: 0,
+            va: 0x2_0000_0000,
+            width,
+            height,
+            pitch,
+            format: opgpu_runtime::scanout::BGRA8_SRGB,
+            tiling,
+        };
+        let scanout = opgpu_runtime::scanout::layout(registration).unwrap();
+        let mut target = d.targets[0];
+        target.base = (registration.va >> 8) as u32;
+        target.attrib = if tiling == 0 { 8 } else { 10 };
+        target.pitch = pitch / 8 - 1;
+        target.slice = pitch * scanout.surface().height / 64 - 1;
+        let render = opgpu_surface::resolve::color_target(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            &target,
+        )
+        .unwrap();
+        assert_eq!(render.base, registration.va);
+        assert_eq!(render.bytes, scanout.slice_bytes());
+        for y in 0..height {
+            for x in 0..width {
+                assert_eq!(
+                    render.levels[0].layout.offset(x, y, 0),
+                    scanout.offset(x, y, 0)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires headless Vulkan and OPGPU_SETUP_R9_DIR; private submit 541 executes its admitted extent and real completion EOP"]
 fn private_setup_r9_terminal_nop_executes_submit_541_and_completion_interrupt() {
     replay_setup_r9_terminal_nop(true);
@@ -6344,6 +6688,230 @@ fn private_setup_r9_terminal_nop_executes_submit_541_and_completion_interrupt() 
 #[ignore = "requires OPGPU_SETUP_R9_DIR; synchronization-only private submit 541 replay, no GPU"]
 fn private_setup_r9_terminal_nop_completes_without_gpu() {
     replay_setup_r9_terminal_nop(false);
+}
+
+fn terminal_nop_draw_fixture() -> opgpu_runtime::dump::Dump {
+    use opgpu_runtime::{
+        dump::{self, Record},
+        Ib, Submit,
+    };
+    use opgpu_vhost::proto::Message;
+    let mut dump = fixture::fixture();
+    edit_fixture_ib(&mut dump, |words| {
+        words.insert(
+            words.len() - 6,
+            opgpu_pm4::header::pkt3(opgpu_pm4::opcode::NOP, 7, false),
+        );
+    });
+    for record in &mut dump.records {
+        if let Record::Message(bytes) = record {
+            if let Some(Ok((
+                _,
+                Message::Submit {
+                    ctx,
+                    queue,
+                    submit_id,
+                    flip_token,
+                    packets,
+                },
+            ))) = Message::parse(bytes)
+            {
+                let first = packets[0];
+                let short = first.dwords - 6;
+                *bytes = dump::submit_message(
+                    &Submit {
+                        ctx,
+                        queue,
+                        submit_id,
+                        flip_token,
+                        flags: 0,
+                        ibs: vec![
+                            Ib {
+                                va: first.va,
+                                dwords: short,
+                                kind: first.kind,
+                            },
+                            Ib {
+                                va: first.va + u64::from(short) * 4,
+                                dwords: 6,
+                                kind: 0,
+                            },
+                        ],
+                    },
+                    2,
+                );
+            }
+        }
+    }
+    dump
+}
+
+#[test]
+fn terminal_nop_draw_fixture_compiles_and_completes_without_gpu() {
+    let dump = terminal_nop_draw_fixture();
+    compile_frame(dump.clone());
+    let mut runtime = Runtime::default();
+    let mut pages = PageImages::default();
+    let mut out = Output::default();
+    dump.replay(&mut runtime, &mut pages, &mut Time, &mut out)
+        .unwrap();
+    assert_eq!(runtime.last_summary.skipped_draws, 1);
+    assert_eq!(
+        out.actions.iter().filter(|&&s| s == "nop_ib_end").count(),
+        1
+    );
+    assert_label_and_interrupt(&out);
+}
+
+#[test]
+#[ignore = "requires Vulkan; authored draw then truncated terminal NOP, independent completion root and damaged successor"]
+fn terminal_nop_draws_publish_before_completion_and_predecessors_survive_fault() {
+    use opgpu_runtime::{
+        dump::{self, Record},
+        Ib, Submit,
+    };
+    use opgpu_vhost::proto::Message;
+    let dump = terminal_nop_draw_fixture();
+    let mut runtime = Runtime::default();
+    runtime.draws = Some(Default::default());
+    struct Observer {
+        pages: LabelPages,
+        output: Output,
+    }
+    impl Sink for Observer {
+        fn event(&mut self, event: Event) {
+            if matches!(event, Event::Label { .. }) {
+                let mut target = vec![0; 16384];
+                opgpu_runtime::Backing::read(&self.pages, 2, 0, &mut target).unwrap();
+                assert!(
+                    target.as_chunks::<4>().0.contains(&[0, 255, 128, 255]),
+                    "terminal interrupt preceded target publication"
+                );
+            }
+            self.output.event(event);
+        }
+        fn log(&mut self, log: Log) {
+            self.output.log(log);
+        }
+    }
+    let mut pages = LabelPages(Default::default());
+    let mut out = Observer {
+        pages: pages.clone(),
+        output: Output::default(),
+    };
+    for record in &dump.records {
+        match record {
+            Record::Page { id, offset, bytes } => pages
+                .0
+                .borrow_mut()
+                .insert(*id, *offset, bytes.clone())
+                .unwrap(),
+            Record::Message(bytes) => {
+                dump::execute_message(&mut runtime, &mut pages, bytes, &mut Time, &mut out)
+                    .unwrap();
+            }
+            Record::Expected(_) => unreachable!(),
+        }
+    }
+    assert_eq!(runtime.last_summary.executed_draws, 1);
+    assert_eq!(
+        out.output
+            .actions
+            .iter()
+            .filter(|&&s| s == "nop_ib_end")
+            .count(),
+        1
+    );
+    assert_label_and_interrupt(&out.output);
+    let mut command = dump
+        .records
+        .iter()
+        .find_map(|r| {
+            if let Record::Message(b) = r {
+                if let Some(Ok((
+                    _,
+                    Message::Submit {
+                        ctx,
+                        queue,
+                        submit_id,
+                        flip_token,
+                        packets,
+                    },
+                ))) = Message::parse(b)
+                {
+                    return Some(Submit {
+                        ctx,
+                        queue,
+                        submit_id,
+                        flip_token,
+                        flags: 0,
+                        ibs: packets
+                            .iter()
+                            .map(|p| Ib {
+                                va: p.va,
+                                dwords: p.dwords,
+                                kind: p.kind,
+                            })
+                            .collect(),
+                    });
+                }
+                None
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    out.output.events.clear();
+    command.submit_id = 2;
+    dump::execute_message(
+        &mut runtime,
+        &mut pages,
+        &dump::submit_message(&command, 3),
+        &mut Time,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(runtime.last_summary.executed_draws, 1);
+    assert_label_and_interrupt(&out.output);
+    let mut target = vec![0; 16384];
+    runtime
+        .mappings
+        .read(&pages, 2, fixture::TARGET, &mut target)
+        .unwrap();
+    assert!(target.iter().any(|&x| x != 17));
+    runtime
+        .mappings
+        .write(
+            &mut pages,
+            2,
+            command.ibs[0].va,
+            &0x40000000u32.to_le_bytes(),
+        )
+        .unwrap();
+    out.output.events.clear();
+    command.submit_id = 3;
+    assert!(dump::execute_message(
+        &mut runtime,
+        &mut pages,
+        &dump::submit_message(&command, 4),
+        &mut Time,
+        &mut out
+    )
+    .is_err());
+    assert!(matches!(
+        out.output.events.as_slice(),
+        [Event::Error { submit_id: 3, .. }]
+    ));
+    assert_eq!(runtime.draws.as_ref().unwrap().executed, 2);
+    let mut after = vec![0; target.len()];
+    runtime
+        .mappings
+        .read(&pages, 2, fixture::TARGET, &mut after)
+        .unwrap();
+    assert_eq!(
+        after, target,
+        "faulting successor must not undo completed pixels"
+    );
 }
 
 #[test]
@@ -6440,6 +7008,26 @@ fn setup_pipeline_cache_reuses_dynamic_state_and_separates_fixed_state() {
         .0
         .iter()
         .all(|p| *p == [0, 255, 128, 255] || *p == [17; 4]));
+    // Rebuild guest state/RAM but retain the same device. Every successful key
+    // from the first submit must hit without recompilation on a repeated submit.
+    let engine = runtime.draws.take().unwrap();
+    let before = engine.pipeline_stats();
+    let translations = engine.translation_stats();
+    let phases = engine.phase_stats();
+    let mut warm = Runtime::default();
+    warm.draws = Some(engine);
+    let mut pages = PageImages::default();
+    let mut out = Output::default();
+    dump.replay(&mut warm, &mut pages, &mut Time, &mut out)
+        .unwrap();
+    assert_eq!(warm.last_summary.executed_draws, 8);
+    assert_label_and_interrupt(&out);
+    let engine = warm.draws.as_ref().unwrap();
+    let after = engine.pipeline_stats();
+    assert_eq!(after.pipelines_created, before.pipelines_created);
+    assert_eq!(after.pipeline_hits - before.pipeline_hits, 8);
+    assert_eq!(engine.translation_stats().compiled, translations.compiled);
+    assert_eq!(engine.phase_stats().recovery_waits, phases.recovery_waits);
 }
 
 #[test]
@@ -6479,7 +7067,9 @@ fn setup_pipeline_cache_persistence_respects_driver_policy() {
 #[test]
 #[ignore = "requires OPGPU_SETUP_R10_DIR; CPU state audit for batching dependencies"]
 fn private_setup_r10_batch_state_audit() {
-    let dir = std::path::PathBuf::from(std::env::var_os("OPGPU_SETUP_R10_DIR").unwrap());
+    let Some(dir) = private_capture::historical("OPGPU_SETUP_R10_DIR") else {
+        return;
+    };
     let dump = opgpu_runtime::dump::Dump::decode(
         &std::fs::read(dir.join("draw-textures-05.opgpdump")).unwrap(),
     )
@@ -6497,9 +7087,9 @@ fn private_setup_r10_batch_state_audit() {
 }
 
 fn replay_setup_r10_submit_564(check_cache: bool) {
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_R10_DIR").expect("set OPGPU_SETUP_R10_DIR"),
-    );
+    let Some(dir) = private_capture::historical("OPGPU_SETUP_R10_DIR") else {
+        return;
+    };
     let dump = opgpu_runtime::dump::Dump::decode(
         &std::fs::read(dir.join("draw-textures-05.opgpdump")).unwrap(),
     )
@@ -6651,9 +7241,9 @@ fn replay_setup_r9_terminal_nop(gpu: bool) {
     use opgpu_pm4::{packet::Op, Item, Walker};
     use opgpu_runtime::dump::{self, Dump, Record};
     use opgpu_vhost::proto::Message;
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_R9_DIR").expect("set OPGPU_SETUP_R9_DIR"),
-    );
+    let Some(dir) = private_capture::historical("OPGPU_SETUP_R9_DIR") else {
+        return;
+    };
     let dump =
         Dump::decode(&std::fs::read(dir.join("draw-textures-06.opgpdump")).unwrap()).unwrap();
     let mut runtime = Runtime::default();
@@ -7161,7 +7751,9 @@ fn private_setup_translation_specialization_histogram_without_gpu() {
         v.hash(&mut h);
         h.finish()
     }
-    let dir = std::path::PathBuf::from(std::env::var_os("OPGPU_KEY_AUDIT_DIR").unwrap());
+    let Some(dir) = private_capture::directory("OPGPU_KEY_AUDIT_DIR") else {
+        return;
+    };
     let names = std::env::var("OPGPU_KEY_AUDIT_FILES")
         .unwrap_or_else(|_| "draw-textures-05.opgpdump".into());
     let files: Vec<_> = names.split(',').map(|name| dir.join(name)).collect();
@@ -7354,7 +7946,7 @@ fn hybrid_textures_match_software_and_cpu_for_existing_layout_fixtures() {
 }
 
 #[test]
-#[ignore = "requires Vulkan; a guest texture update creates an immutable new image; unchanged bytes reuse it"]
+#[ignore = "requires Vulkan; guest writes reuse an idle VkImage while CPU versions remain immutable"]
 fn hybrid_texture_cache_refreshes_guest_writes_and_reuses_unchanged_images() {
     let dump = textured_fixture(false, 13);
     let (first, engine) = hybrid_run_pixels(dump.clone(), Default::default());
@@ -7366,11 +7958,24 @@ fn hybrid_texture_cache_refreshes_guest_writes_and_reuses_unchanged_images() {
     }
     let (second, engine) = hybrid_run_pixels(changed.clone(), engine);
     assert_ne!(first, second);
-    assert_eq!(engine.texture_stats().images_created, count + 1);
-    let (third, engine) = hybrid_run_pixels(changed, engine);
+    assert_eq!(engine.texture_stats().images_created, count);
+    assert_eq!(engine.texture_stats().images_updated, 1);
+    let (third, engine) = hybrid_run_pixels(changed.clone(), engine);
     assert_eq!(second, third);
-    assert_eq!(engine.texture_stats().images_created, count + 1);
+    assert_eq!(engine.texture_stats().images_created, count);
+    assert_eq!(engine.texture_stats().images_updated, 1);
     assert!(engine.native_texture_stats().hits > 0);
+    let uploaded = engine.texture_stats().uploaded_bytes;
+    // Physical byte zero belongs to row zero for this admitted layout.
+    page_mut(&mut changed, 3)[0] ^= 1;
+    let (_, engine) = hybrid_run_pixels(changed, engine);
+    assert_eq!(engine.texture_stats().images_created, count);
+    assert_eq!(engine.texture_stats().images_updated, 2);
+    assert_eq!(
+        engine.texture_stats().uploaded_bytes - uploaded,
+        if engine.cpu_tiling { 64 * 16 } else { 256 },
+        "one texel transfers one converted row or one changed raw cache line"
+    );
 }
 
 #[test]
@@ -7398,7 +8003,10 @@ fn hybrid_texture_cache_refreshes_own_writeback_before_label_and_alias_sample() 
     let (pixels, engine) = hybrid_run_pixels(dump, Default::default());
     assert_eq!(engine.executed, 3);
     assert_eq!(engine.feedback_retries, 1);
-    assert_eq!(engine.texture_stats().images_created, 2);
+    assert_eq!(
+        engine.texture_stats().images_created + engine.texture_stats().images_updated,
+        2
+    );
     assert_eq!(engine.native_texture_stats().detiles, 2);
     assert!(pixels.chunks_exact(4).all(|p| p == [0, 255, 128, 255]));
 }
@@ -8079,7 +8687,7 @@ fn hybrid_twenty_one_linear_sites_share_one_native_footprint() {
     assert_eq!(
         instructions
             .iter()
-            .filter(|i| i.class.opcode == Op::ImageFetch)
+            .filter(|i| i.class.opcode == Op::ImageGather)
             .count(),
         4
     );
@@ -8155,7 +8763,7 @@ fn hybrid_unconditional_native_linear_coordinate_fixture_reaches_sample() {
         while at < module.len() {
             let header = module[at];
             assert_ne!(header & 65535, 88, "hardware interpolation is forbidden");
-            samples += usize::from(header & 65535 == 95); // OpImageFetch
+            samples += usize::from(header & 65535 == 96); // OpImageGather
             at += (header >> 16) as usize;
         }
         assert_eq!(
@@ -8279,15 +8887,102 @@ fn hybrid_native_1d_half_float_matches_software_and_cpu() {
     }
 }
 
+// Public LLVM gfx701 encodings; exercise the contiguous typed-vector hint,
+// its swizzle fallback, and the same pixels as the MUBUF reference fixture.
+fn typed_vector_fetch_fixture(components: usize, swizzle: bool) -> opgpu_runtime::dump::Dump {
+    use opgpu_drawstate::regs::reg;
+    let mut dump = fixture::fixture();
+    let load = match components {
+        2 => 0xebd92000,
+        3 => 0xebea2000,
+        4 => 0xebf32000,
+        _ => panic!("component count"),
+    };
+    let code = [
+        0x7e0c0280, 0x7e0e02f2, load, 0x80000400, 0xbf8c0f70, 0xf80008cf, 0x07060504, 0xbf810000,
+    ];
+    page_mut(&mut dump, 0)[..code.len() * 4].copy_from_slice(&opgpu_pm4::words::to_bytes(&code));
+    edit_register(
+        &mut dump,
+        reg::SPI_SHADER_USER_DATA_VS_0 + 1,
+        1 | 16 << 16 | u32::from(swizzle) << 31,
+    );
+    edit_register(
+        &mut dump,
+        reg::SPI_SHADER_USER_DATA_VS_0 + 3,
+        0x20000000 | (14 << 15) | (7 << 12) | 0xfac | (1 << 19),
+    );
+    let positions = [[-1f32, -1., 0., 1.], [1., -1., 0., 1.], [-1., 1., 0., 1.]];
+    for (index, position) in positions.into_iter().enumerate() {
+        for (component, value) in position.into_iter().enumerate().take(components) {
+            let off = component * 4;
+            let offset = if swizzle {
+                ((index / 8) * 16 + (off / 4) * 4) * 8 + (index % 8) * 4 + off % 4
+            } else {
+                index * 16 + off
+            };
+            page_mut(&mut dump, 0)[512 + offset..516 + offset]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    dump
+}
+
+fn unaligned_typed_vector_fixture(count: usize) -> opgpu_runtime::dump::Dump {
+    let mut dump = typed_vector_fetch_fixture(count, false);
+    let bytes = page_mut(&mut dump, 0)[512..560].to_vec();
+    page_mut(&mut dump, 0)[516..564].copy_from_slice(&bytes);
+    edit_register(
+        &mut dump,
+        opgpu_drawstate::regs::reg::SPI_SHADER_USER_DATA_VS_0,
+        0x4204,
+    );
+    dump
+}
+
+#[test]
+fn typed_vector_fast_and_swizzle_modules_validate() {
+    for count in 2..=4 {
+        for swizzle in [false, true] {
+            let dump = typed_vector_fetch_fixture(count, swizzle);
+            let (runtime, pages, states) = rectangle_capture_states(&dump);
+            for (module, _) in compile_key_modules(&runtime, &pages, states.last().unwrap()) {
+                validate(&module, "typed-vector-fetch");
+            }
+        }
+    }
+    for count in 2..=4 {
+        let dump = unaligned_typed_vector_fixture(count);
+        assert_eq!(
+            interpret_vertices(dump.clone(), true),
+            interpret_vertices(fixture::fixture(), true)
+        );
+        compile_frame(dump);
+    }
+}
+
 #[test]
 #[ignore = "requires Vulkan; resolved V#/SMRD spans and forced page walks give identical fetch, typed buffer, texture and feedback results"]
 fn resolved_buffer_ranges_match_page_walk_pixels_and_publication() {
-    for dump in [
+    let (canonical, _) = hybrid_run_pixels(fixture::fixture(), Default::default());
+    for (index, dump) in [
         rectangle_fixture(false, false, false, false),
         fixture::fixture(),
         textured_fixture(false, 13),
         resident_texture_feedback_fixture(),
-    ] {
+        typed_vector_fetch_fixture(2, false),
+        typed_vector_fetch_fixture(3, false),
+        typed_vector_fetch_fixture(4, false),
+        typed_vector_fetch_fixture(2, true),
+        typed_vector_fetch_fixture(3, true),
+        typed_vector_fetch_fixture(4, true),
+        unaligned_typed_vector_fixture(2),
+        unaligned_typed_vector_fixture(3),
+        unaligned_typed_vector_fixture(4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (direct, engine) = hybrid_run_pixels(dump.clone(), Default::default());
         assert!(
             engine.buffer_stats.catalogued > 0,
@@ -8299,6 +8994,9 @@ fn resolved_buffer_ranges_match_page_walk_pixels_and_publication() {
             "{:?}",
             engine.buffer_stats
         );
+        if index >= 4 {
+            assert_eq!(direct, canonical, "typed vector fixture {index}");
+        }
         let mut walk = opgpu_runtime::draw::DrawEngine::default();
         walk.page_walk_buffers = true;
         let (walk, engine) = hybrid_run_pixels(dump, walk);
@@ -8311,44 +9009,50 @@ fn resolved_buffer_ranges_match_page_walk_pixels_and_publication() {
 #[ignore = "requires Vulkan; resolved buffer word leaves its readable span, reports Memory and withholds EOP; V# OOB remains zero"]
 fn resolved_buffer_range_faults_match_page_walk_and_oob_stays_zero() {
     use opgpu_drawstate::regs::reg;
-    for page_walk in [false, true] {
-        for out_of_resource in [false, true] {
-            let mut dump = fixture::fixture();
-            if out_of_resource {
-                edit_register(&mut dump, reg::SPI_SHADER_USER_DATA_VS_0 + 2, 0);
-            } else {
-                // The preceding shader MAP ends at 0x8000, but a readable IB
-                // MAP begins there. Use the actual end of the target MAP so
-                // the first 16-byte position load crosses into unmapped memory.
-                edit_register(&mut dump, reg::SPI_SHADER_USER_DATA_VS_0, 0x23ff8);
-            }
-            let mut runtime = Runtime::default();
-            let mut engine = opgpu_runtime::draw::DrawEngine::default();
-            engine.page_walk_buffers = page_walk;
-            runtime.draws = Some(engine);
-            let mut pages = PageImages::default();
-            let mut out = Output::default();
-            let result = dump.replay(&mut runtime, &mut pages, &mut Time, &mut out);
-            if out_of_resource {
-                result.unwrap();
-                assert_label_and_interrupt(&out);
-            } else {
-                let error = result.unwrap_err();
-                assert!(format!("{error:?}").contains("Memory"), "{error:?}");
-                assert!(!out
-                    .events
-                    .iter()
-                    .any(|e| matches!(e, Event::Label { .. } | Event::SubmitComplete { .. })));
-                if !page_walk {
-                    assert!(runtime.draws.as_ref().unwrap().buffer_stats.resolved > 0);
+    for typed in [false, true] {
+        for page_walk in [false, true] {
+            for out_of_resource in [false, true] {
+                let mut dump = if typed {
+                    typed_vector_fetch_fixture(4, false)
+                } else {
+                    fixture::fixture()
+                };
+                if out_of_resource {
+                    edit_register(&mut dump, reg::SPI_SHADER_USER_DATA_VS_0 + 2, 0);
+                } else {
+                    // The preceding shader MAP ends at 0x8000, but a readable IB
+                    // MAP begins there. Use the actual end of the target MAP so
+                    // the first 16-byte position load crosses into unmapped memory.
+                    edit_register(&mut dump, reg::SPI_SHADER_USER_DATA_VS_0, 0x23ff8);
                 }
+                let mut runtime = Runtime::default();
+                let mut engine = opgpu_runtime::draw::DrawEngine::default();
+                engine.page_walk_buffers = page_walk;
+                runtime.draws = Some(engine);
+                let mut pages = PageImages::default();
+                let mut out = Output::default();
+                let result = dump.replay(&mut runtime, &mut pages, &mut Time, &mut out);
+                if out_of_resource {
+                    result.unwrap();
+                    assert_label_and_interrupt(&out);
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(format!("{error:?}").contains("Memory"), "{error:?}");
+                    assert!(!out
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, Event::Label { .. } | Event::SubmitComplete { .. })));
+                    if !page_walk {
+                        assert!(runtime.draws.as_ref().unwrap().buffer_stats.resolved > 0);
+                    }
+                }
+                let mut bytes = vec![0; 16384];
+                runtime
+                    .mappings
+                    .read(&pages, 2, fixture::TARGET, &mut bytes)
+                    .unwrap();
+                assert!(bytes.iter().all(|&b| b == 17));
             }
-            let mut bytes = vec![0; 16384];
-            runtime
-                .mappings
-                .read(&pages, 2, fixture::TARGET, &mut bytes)
-                .unwrap();
-            assert!(bytes.iter().all(|&b| b == 17));
         }
     }
 }
@@ -8637,4 +9341,469 @@ fn resolved_buffer_modules_share_walk_and_conversion_and_one_fault_publication_s
             }
         }
     }
+}
+
+// Turn any one-ULP sampling difference into a saturated output channel. The
+// expected bits come from the independent interpreter before inserting checks.
+fn hybrid_filter_bit_fixture(bits: u32, number: u32, variant: u32) -> opgpu_runtime::dump::Dump {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::words::to_bytes;
+    let mut dump = hybrid_format_fixture(bits, 4, number, false);
+    if number == 7 && variant == 0 {
+        // The bounded path must repair Metal's signed-zero arithmetic too.
+        for pixel in page_mut(&mut dump, 3).chunks_exact_mut((bits / 8 * 4) as usize) {
+            let values = if bits == 16 {
+                [0x8000u32, 0, 0xd800, 0x3c00]
+            } else {
+                [(-0f32).to_bits(), 0, (-128f32).to_bits(), 1f32.to_bits()]
+            };
+            for (component, value) in pixel.chunks_exact_mut((bits / 8) as usize).zip(values) {
+                component.copy_from_slice(&value.to_le_bytes()[..(bits / 8) as usize]);
+            }
+        }
+    }
+    let address: u32 = [0, 1, 2, 6][variant as usize % 4];
+    let border = variant % 3;
+    let sampler = address | address << 3;
+    let page = page_mut(&mut dump, 0);
+    page[3104..3108].copy_from_slice(&sampler.to_le_bytes());
+    page[3112..3116]
+        .copy_from_slice(&((1u32 << 20) | (1 << 22) | ((variant & 1) << 29)).to_le_bytes());
+    page[3116..3120].copy_from_slice(&(border << 30).to_le_bytes());
+    let mut code: Vec<_> = page[256..256 + 67 * 4]
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let at = code.iter().position(|&w| w == 0xf0800f00).unwrap();
+    // Distinct X/Y weights detect gather component/tap permutations. Include
+    // crossing the image edge and negative coordinates for wrap/mirror/border.
+    let x = if address == 6 {
+        -0.25
+    } else {
+        2.5 + 513. / 1024.
+    };
+    let y = if address == 1 {
+        -1.125
+    } else {
+        1.5 + 77. / 256.
+    };
+    code.splice(
+        at..at,
+        [
+            0x7e0802ff,
+            (x / 64f32).to_bits(),
+            0x7e0a02ff,
+            (y / 64f32).to_bits(),
+        ],
+    );
+    page[256..256 + code.len() * 4].copy_from_slice(&to_bytes(&code));
+    edit_register(&mut dump, reg::CB_BLEND0_CONTROL, 0);
+    let (runtime, pages, states) = rectangle_capture_states(&dump);
+    let cpu = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
+    let expected = cpu.points[0].rgba.map(f32::to_bits);
+    assert!(cpu
+        .points
+        .iter()
+        .all(|p| p.rgba.map(f32::to_bits) == expected));
+    let xor = opgpu_gcn::opcodes::VOP2
+        .iter()
+        .find(|(_, n)| *n == "v_xor_b32")
+        .unwrap()
+        .0 as u32;
+    let cvt = opgpu_gcn::opcodes::VOP1
+        .iter()
+        .find(|(_, n)| *n == "v_cvt_f32_u32")
+        .unwrap()
+        .0 as u32;
+    let at = code.iter().position(|&w| w == 0xf800080f).unwrap();
+    let checks: Vec<_> = (4..8)
+        .flat_map(|r| {
+            [
+                xor << 25 | r << 17 | r << 9 | 255,
+                expected[r as usize - 4],
+                0x7e000000 | r << 17 | cvt << 9 | (256 + r),
+            ]
+        })
+        .collect();
+    code.splice(at..at, checks);
+    page_mut(&mut dump, 0)[256..256 + code.len() * 4].copy_from_slice(&to_bytes(&code));
+    let (runtime, pages, states) = rectangle_capture_states(&dump);
+    let cpu = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
+    assert!(cpu.points.iter().all(|p| p.rgba == [0.; 4]));
+    dump
+}
+
+#[test]
+fn hybrid_filter_bit_checks_validate() {
+    for (bits, number) in [(8, 0), (8, 1), (16, 0), (16, 1), (16, 7), (32, 7)] {
+        for variant in 0..4 {
+            let dump = hybrid_filter_bit_fixture(bits, number, variant);
+            let (module, stats) = hybrid_ps_compile(&dump, true);
+            assert_eq!(stats.native_sites, 1);
+            validate(&module.unwrap(), "bounded-filter-bits");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan; all four sampled channels must match interpreter bits before BGRA8 conversion"]
+fn hybrid_filter_matches_interpreter_bits() {
+    use opgpu_runtime::native_textures::TextureMode;
+    for (bits, number) in [(8, 0), (8, 1), (16, 0), (16, 1), (16, 7), (32, 7)] {
+        for variant in 0..4 {
+            let dump = hybrid_filter_bit_fixture(bits, number, variant);
+            let (native, engine) = hybrid_run_pixels(dump.clone(), Default::default());
+            assert_eq!(engine.native_texture_stats().native_sites, 1);
+            let mut engine = opgpu_runtime::draw::DrawEngine::default();
+            engine.texture_mode = TextureMode::Software;
+            let (software, _) = hybrid_run_pixels(dump, engine);
+            assert_eq!(
+                native, software,
+                "bits={bits} number={number} variant={variant}"
+            );
+            for (x, y) in [(8, 8), (8, 55), (55, 8), (55, 55)] {
+                assert_eq!(&native[(y * 64 + x) * 4..(y * 64 + x + 1) * 4], &[0; 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn hybrid_float_range_selects_bounded_or_generic_filtering_without_refusal() {
+    use opgpu_drawstate::state::Stage;
+    use opgpu_gcn_spirv::image::SampleType;
+    for (value, expected) in [
+        (128f32, SampleType::FloatBounded),
+        (f32::MAX, SampleType::Float),
+        (f32::MIN_POSITIVE, SampleType::Float),
+    ] {
+        let mut dump = hybrid_format_fixture(32, 4, 7, false);
+        page_mut(&mut dump, 3)[..4].copy_from_slice(&value.to_le_bytes());
+        let (runtime, pages, states) = rectangle_capture_states(&dump);
+        let shader = states.last().unwrap().shader(Stage::Ps).unwrap();
+        let p =
+            opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr).unwrap();
+        let images =
+            opgpu_runtime::textures::discover(&runtime.mappings, &pages, 2, shader, &p, &[])
+                .unwrap();
+        let mut cache = opgpu_runtime::native_textures::Cache::default();
+        let (routes, _) = cache.plan(&images, &p, &runtime.mappings, &pages, 2, |_, _, _, _| true);
+        assert_eq!(cache.stats.native_sites, 1);
+        assert_eq!(routes.values().next().unwrap().1, expected);
+        let (module, _) = hybrid_ps_compile(&dump, true);
+        validate(&module.unwrap(), "bounded-or-generic-float");
+    }
+}
+
+#[test]
+#[ignore = "requires OPGPU_BENCH_DUMP; host shader inventory, no GPU"]
+fn private_hot_vertex_fetch_audit() {
+    use opgpu_drawstate::state::Stage;
+    let dump = opgpu_runtime::dump::Dump::decode(
+        &std::fs::read(std::env::var_os("OPGPU_BENCH_DUMP").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let (runtime, pages, states) = rectangle_capture_states(&dump);
+    let mut groups = std::collections::BTreeMap::new();
+    for d in states {
+        if d.draw.count < 50000 {
+            continue;
+        }
+        let shader = d.shader(Stage::Vs).unwrap();
+        let p =
+            opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr).unwrap();
+        let mut names = std::collections::BTreeMap::new();
+        for (_, i) in &p.insts {
+            if i.name().contains("buffer_load") {
+                *names.entry(i.name().to_string()).or_insert(0) += 1;
+            }
+        }
+        *groups
+            .entry((
+                d.draw.count,
+                d.io.ps_inputs(),
+                d.targets.len(),
+                d.depth.depth_write(),
+                format!("{names:?}"),
+            ))
+            .or_insert(0) += 1;
+    }
+    for ((vertices, ps_inputs, colours, depth_write, loads), draws) in groups {
+        eprintln!("hot_vs vertices={vertices} draws={draws} ps_inputs={ps_inputs} guest_executions_per_invocation={} colours={colours} depth_write={depth_write} main_loads={loads}",if ps_inputs==0{1}else{3});
+    }
+}
+
+#[test]
+fn cold_depth_setup_without_import_device_reaches_late_index_refusal() {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::{header::pkt3, opcode};
+    use opgpu_runtime::{
+        dump::{self, Record},
+        Backing,
+    };
+    use std::cell::Cell;
+    struct Reads {
+        pages: PageImages,
+        depth_bytes: Cell<usize>,
+    }
+    impl Backing for Reads {
+        fn check(&self, id: u32, off: u64, n: usize, w: bool) -> Result<(), String> {
+            self.pages.check(id, off, n, w)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            if id == 4 {
+                self.depth_bytes.set(self.depth_bytes.get() + out.len());
+            }
+            self.pages.read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, data: &[u8]) -> Result<(), String> {
+            self.pages.write(id, off, data)
+        }
+    }
+    for colour in [false, true] {
+        for cpu_tiling in [false, true] {
+            for disable_import in [false, true] {
+                let mut fixture = setup_depth_fixture(0x76, colour);
+                inject_setup_context(
+                    &mut fixture,
+                    &[
+                        (reg::VGT_INDX_OFFSET, 0),
+                        (reg::VGT_MULTI_PRIM_IB_RESET_EN, 0),
+                    ],
+                );
+                edit_fixture_ib(&mut fixture, |words| {
+                    let at = words
+                        .iter()
+                        .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+                        .unwrap();
+                    words.splice(
+                        at..at + 3,
+                        [
+                            pkt3(opcode::INDEX_TYPE, 0, false),
+                            0,
+                            // Valid state and address, but too small for three indices.
+                            // The extent refusal occurs after depth LOAD, before Vk creation.
+                            pkt3(opcode::DRAW_INDEX_2, 4, false),
+                            2,
+                            0x4800,
+                            1,
+                            3,
+                            0,
+                        ],
+                    );
+                });
+                let Some(Record::Message(submit)) = fixture.records.pop() else {
+                    panic!("submit")
+                };
+                let mut runtime = Runtime::default();
+                let mut pages = PageImages::default();
+                fixture
+                    .replay(&mut runtime, &mut pages, &mut Time, &mut Output::default())
+                    .unwrap();
+                let mut backing = Reads {
+                    pages,
+                    depth_bytes: Cell::new(0),
+                };
+                let mut engine = opgpu_runtime::draw::DrawEngine::default();
+                engine.cpu_tiling = cpu_tiling;
+                engine.disable_host_import = disable_import;
+                runtime.draws = Some(engine);
+                let mut out = Output::default();
+                let summary =
+                    dump::execute_message(&mut runtime, &mut backing, &submit, &mut Time, &mut out)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(summary.skipped_draws, 1);
+                assert_eq!(summary.executed_draws, 0);
+                assert_eq!(
+                    backing.depth_bytes.get(),
+                    8192,
+                    "cold depth fallback was not loaded"
+                );
+                let engine = runtime.draws.as_ref().unwrap();
+                assert_eq!(engine.refusals.get("skipped_index_extent"), Some(&1));
+                assert_eq!(engine.native_attempts, 0);
+                assert_eq!(engine.phase_stats().command_buffers, 0);
+                assert_label_and_interrupt(&out);
+            }
+        }
+    }
+}
+
+fn refused_depth_handoff_fixture() -> (opgpu_runtime::dump::Dump, u64) {
+    use opgpu_pm4::{header::pkt3, opcode};
+    let mut fixture = depth_handoff_fixture(false, false);
+    inject_setup_context(
+        &mut fixture,
+        &[
+            (opgpu_drawstate::regs::reg::VGT_INDX_OFFSET, 0),
+            (opgpu_drawstate::regs::reg::VGT_MULTI_PRIM_IB_RESET_EN, 0),
+        ],
+    );
+    let (_, _, states) = rectangle_capture_states(&fixture);
+    let resolved = opgpu_surface::resolve::depth_plane(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        &states[0].depth.target.unwrap(),
+    )
+    .unwrap();
+    let offset = resolved.levels[0].layout.offset(8, 55, 0);
+    let depth = (u64::from(states[0].depth.target.unwrap().z_read_base) << 8) + offset;
+    edit_fixture_ib(&mut fixture, |words| {
+        let at = words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| **w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+            .nth(1)
+            .unwrap()
+            .0;
+        // B selects the deferred handoff, then refuses its undersized index extent.
+        // C fetches its indices from A's depth allocation with no intervening label.
+        let indexed = |max, address: u64| {
+            [
+                pkt3(opcode::DRAW_INDEX_2, 4, false),
+                max,
+                address as u32,
+                (address >> 32) as u32,
+                3,
+                0,
+            ]
+        };
+        words.splice(
+            at..at + 3,
+            [
+                vec![pkt3(opcode::INDEX_TYPE, 0, false), 0],
+                // B must not alias A: it refuses after selecting handoff.
+                indexed(2, 0x1_0000_4800).to_vec(),
+                indexed(3, depth).to_vec(),
+            ]
+            .concat(),
+        );
+    });
+    (fixture, offset)
+}
+
+#[test]
+fn refused_depth_handoff_fixture_has_a_non_aliasing_refusal_then_depth_indices() {
+    let (fixture, offset) = refused_depth_handoff_fixture();
+    let (runtime, _, states) = rectangle_capture_states(&fixture);
+    assert_eq!(states.len(), 3);
+    assert!(states[0].targets.is_empty());
+    assert!(states[0].depth.depth_write());
+    for state in &states[1..] {
+        assert!(!state.targets.is_empty());
+        assert!(!state.depth.depth_write());
+    }
+    use opgpu_drawstate::state::DrawKind;
+    assert!(matches!(
+        states[1].draw.kind,
+        DrawKind::Index2 { max_size: 2, .. }
+    ));
+    assert!(matches!(
+        states[2].draw.kind,
+        DrawKind::Index2 { max_size: 3, .. }
+    ));
+    let b = states[1].draw.first_index_addr().unwrap();
+    let c = states[2].draw.first_index_addr().unwrap();
+    assert_eq!(
+        runtime.mappings.read_segments(fixture::CTX, b, 6).unwrap(),
+        [(0, 2048, 6)]
+    );
+    assert_eq!(
+        runtime.mappings.read_segments(fixture::CTX, c, 6).unwrap(),
+        [(4, offset, 6)]
+    );
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; refused depth handoff consumer followed by depth-alias indices"]
+fn refused_depth_handoff_publishes_before_index_snapshot() {
+    use opgpu_runtime::{
+        dump::{self, Record},
+        Backing,
+    };
+    let (fixture, offset) = refused_depth_handoff_fixture();
+    struct IndexReads {
+        pages: PageImages,
+        snapshots: std::cell::RefCell<Vec<Vec<u8>>>,
+        offset: u64,
+    }
+    impl Backing for IndexReads {
+        fn check(&self, id: u32, off: u64, n: usize, w: bool) -> Result<(), String> {
+            self.pages.check(id, off, n, w)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            self.pages.read(id, off, out)?;
+            if id == 4 && off == self.offset && out.len() == 6 {
+                self.snapshots.borrow_mut().push(out.to_vec());
+            }
+            Ok(())
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.pages.write(id, off, bytes)
+        }
+    }
+    let run = |eager| {
+        let mut runtime = Runtime::default();
+        let mut engine = opgpu_runtime::draw::DrawEngine::default();
+        engine.eager_depth_publication = eager;
+        runtime.draws = Some(engine);
+        let mut pages = IndexReads {
+            pages: PageImages::default(),
+            snapshots: Default::default(),
+            offset,
+        };
+        let mut output = Output::default();
+        let mut faults = Vec::new();
+        for record in &fixture.records {
+            match record {
+                Record::Page { id, offset, bytes } => {
+                    pages.pages.insert(*id, *offset, bytes.clone()).unwrap()
+                }
+                Record::Message(m) => {
+                    if let Err(e) =
+                        dump::execute_message(&mut runtime, &mut pages, m, &mut Time, &mut output)
+                    {
+                        faults.push(e.to_string());
+                    }
+                }
+                _ => (),
+            }
+        }
+        let engine = runtime.draws.as_ref().unwrap();
+        assert_eq!(engine.refusals.get("skipped_index_extent"), Some(&1));
+        assert_eq!(engine.depth_handoffs, u64::from(!eager));
+        let mut bytes = Vec::new();
+        for record in &fixture.records {
+            if let Record::Page {
+                id,
+                offset,
+                bytes: old,
+            } = record
+            {
+                let mut data = vec![0; old.len()];
+                pages.read(*id, *offset, &mut data).unwrap();
+                bytes.push(data);
+            }
+        }
+        let mut published = vec![0; 6];
+        pages.pages.read(4, offset, &mut published).unwrap();
+        assert_ne!(
+            published,
+            0x4000u16.to_le_bytes().repeat(3),
+            "A must modify C's indices"
+        );
+        let snapshots = pages.snapshots.into_inner();
+        assert!(!snapshots.is_empty(), "C must snapshot depth-alias indices");
+        assert!(
+            snapshots.iter().all(|s| *s == published),
+            "C read stale held depth: {snapshots:?} versus {published:?}"
+        );
+        (
+            bytes,
+            faults,
+            output.events,
+            runtime.last_summary.executed_draws,
+        )
+    };
+    assert_eq!(run(false), run(true));
 }

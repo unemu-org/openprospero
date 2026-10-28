@@ -6,7 +6,11 @@ license = "BSD-2-Clause"
 publish = false
 
 [dependencies]
+opgpu-tiling = { path = "../tiling" }
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "debug"] }
 libc = "=0.2.191"
 
 [workspace]
+
+[dev-dependencies]
+opgpu-gcn = { path = "../gcn" }

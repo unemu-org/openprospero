@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use opgpu_gcn_spirv::mem::{map_walk, L1_ENTRIES, L2_ENTRIES, PAGE_READ, PAGE_WRITE};
+use opgpu_gcn_spirv::mem::{map_walk, map_walk_4k, L1_ENTRIES, L2_ENTRIES, PAGE_READ, PAGE_WRITE};
 use opgpu_gcn_spirv::rspirv::dr::{Instruction, Operand};
 use opgpu_gcn_spirv::rspirv::spirv::{FunctionControl, Op, Word};
 use opgpu_gcn_spirv::Spv;
@@ -23,7 +23,7 @@ const L2: u64 = 0x200_0000_0000;
 const PAGE: u64 = 0x300_0000_0000;
 
 /// The walk as a module: a function of (root, va) returning the walk's result.
-fn walk_module(write: bool) -> (opgpu_gcn_spirv::rspirv::dr::Module, Word) {
+fn walk_module(write: bool, small: bool) -> (opgpu_gcn_spirv::rspirv::dr::Module, Word) {
     let mut s = Spv::new();
     let u64 = s.u64();
     let void = s.t.void;
@@ -33,7 +33,12 @@ fn walk_module(write: bool) -> (opgpu_gcn_spirv::rspirv::dr::Module, Word) {
     let root = s.b.function_parameter(u64).unwrap();
     let va = s.b.function_parameter(u64).unwrap();
     s.b.begin_block(None).unwrap();
-    let out = map_walk(&mut s, root, va, write).unwrap();
+    let out = if small {
+        map_walk_4k(&mut s, root, va, write)
+    } else {
+        map_walk(&mut s, root, va, write)
+    }
+    .unwrap();
     s.b.ret().unwrap();
     s.b.end_function().unwrap();
     let m = s.b.module_ref().clone();
@@ -46,7 +51,10 @@ fn walk_module(write: bool) -> (opgpu_gcn_spirv::rspirv::dr::Module, Word) {
 /// Run the walk for `va` over the table `mem` (u64 entries by device address); returns
 /// the result and every address loaded.
 fn eval(write: bool, mem: &BTreeMap<u64, u64>, va: u64) -> (u64, Vec<u64>) {
-    let (m, out) = walk_module(write);
+    eval_granule(write, mem, va, false)
+}
+fn eval_granule(write: bool, mem: &BTreeMap<u64, u64>, va: u64, small: bool) -> (u64, Vec<u64>) {
+    let (m, out) = walk_module(write, small);
     let mut v: BTreeMap<Word, u64> = BTreeMap::new();
     for i in &m.types_global_values {
         let Some(id) = i.result_id else { continue };
@@ -169,5 +177,44 @@ fn page_entry_low_bits_are_ignored() {
     assert_eq!(
         sound("bits 2-13 set", true, &mem, 0x4000 + 0x10),
         PAGE + 0x10
+    );
+}
+
+#[test]
+fn graphics_4k_walk_separates_subpages_and_preserves_fault_boundaries() {
+    let mut mem = BTreeMap::new();
+    mem.insert(ROOT, L2);
+    for (index, frame) in [(4, PAGE + 0x1000), (5, PAGE + 0x9000), (7, PAGE + 0x3000)] {
+        mem.insert(L2 + index * 8, frame | PAGE_READ);
+    }
+    for (va, expected) in [
+        (0x4000, PAGE + 0x1000),
+        (0x4ffc, PAGE + 0x1ffc),
+        (0x5000, PAGE + 0x9000),
+        (0x5ffc, PAGE + 0x9ffc),
+        (0x6000, 0),
+        (0x7000, PAGE + 0x3000),
+        (1 << 40, 0),
+        (u64::MAX - 3, 0),
+    ] {
+        let (value, loads) = eval_granule(false, &mem, va, true);
+        assert_eq!(value, expected, "{va:#x}");
+        assert!(loads
+            .into_iter()
+            .all(|at| (ROOT..ROOT + 8 * L1_ENTRIES).contains(&at)
+                || (L2..L2 + 8 * 16384).contains(&at)));
+        assert_eq!(eval_granule(true, &mem, va, true).0, 0);
+    }
+    mem.insert(L2 + 4 * 8, PAGE_READ | PAGE_WRITE);
+    assert_eq!(
+        eval_granule(false, &mem, 0x4000, true).0,
+        0,
+        "permission-only entry is not a frame"
+    );
+    mem.insert(L2 + 4 * 8, PAGE | 0xffc | PAGE_READ);
+    assert_eq!(
+        eval_granule(false, &mem, 0x4ffc, true).0,
+        PAGE + 0xffc,
+        "low flag bits cannot cross a frame"
     );
 }

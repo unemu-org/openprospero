@@ -12,6 +12,36 @@ const VA_END: u64 = 1 << 40;
 /// access; writes are synchronous and visible through aliases when they return.
 /// The transport must serialize region replacement against this borrowed service.
 pub trait Backing {
+    /// Complete current shared-file table, for exact import rebinding. None
+    /// means this backing has no import capability. Metadata is a cache key,
+    /// never an alternative to checked MAP translation.
+    fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+        None
+    }
+
+    /// Optional owned shared-file range. This is a physical capability only;
+    /// callers must still resolve the complete VA range through Mappings.
+    fn shared_region(
+        &self,
+        _id: u32,
+        _offset: u64,
+        _len: usize,
+    ) -> Option<opgpu_vulkan::SharedRegion> {
+        None
+    }
+
+    /// Optional direct-store capability. Wrappers that maintain CPU-side
+    /// write bookkeeping must refuse ranges whose stores cannot bypass it.
+    fn shared_write_region(
+        &self,
+        id: u32,
+        offset: u64,
+        len: usize,
+    ) -> Result<opgpu_vulkan::SharedRegion, &'static str> {
+        self.shared_region(id, offset, len)
+            .ok_or("backing_range_unavailable")
+    }
+
     fn revision(&self) -> Option<u64> {
         None
     }
@@ -483,6 +513,22 @@ impl Backing for PageImages {
         }
         Ok(())
     }
+    fn read_changed(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<bool, String> {
+        // Match the live RAM backing's compare-before-copy operation. Validate
+        // every piece first so a hole cannot partially replace the snapshot.
+        let pieces = self.pieces(id, offset, out.len())?;
+        let mut changed = false;
+        let mut at = 0;
+        for (base, off, n) in pieces {
+            let bytes = &self.0[&id][&base][off..off + n];
+            if out[at..at + n] != *bytes {
+                out[at..at + n].copy_from_slice(bytes);
+                changed = true;
+            }
+            at += n;
+        }
+        Ok(changed)
+    }
     fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), String> {
         let pieces = self.pieces(id, offset, data.len())?;
         let pages = self.0.get_mut(&id).ok_or("unknown backing")?;
@@ -498,6 +544,21 @@ impl Backing for PageImages {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_images_changed_read_validates_all_pieces_before_mutation() {
+        use super::*;
+        let mut p = PageImages::default();
+        p.insert(7, 0, vec![1; 8]).unwrap();
+        p.insert(7, 8, vec![2; 8]).unwrap();
+        let mut bytes = [0; 16];
+        assert!(p.read_changed(7, 0, &mut bytes).unwrap());
+        assert_eq!(&bytes[..8], &[1; 8]);
+        assert_eq!(&bytes[8..], &[2; 8]);
+        assert!(!p.read_changed(7, 0, &mut bytes).unwrap());
+        let mut larger = [9; 17];
+        assert!(p.read_changed(7, 0, &mut larger).is_err());
+        assert_eq!(larger, [9; 17]);
+    }
     use super::*;
     #[test]
     fn changed_read_validates_all_permissions_before_mutating_cached_bytes() {

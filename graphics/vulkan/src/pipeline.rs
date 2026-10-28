@@ -15,7 +15,9 @@ pub struct PipelineStats {
     pub shader_modules_created: u64,
     pub shader_module_hits: u64,
     pub pipelines_created: u64,
+    /// Graphics pipeline hits; compute pre-passes are counted separately.
     pub pipeline_hits: u64,
+    pub compute_pipeline_hits: u64,
     pub distinct_keys: u64,
     pub pipeline_failures: u64,
     pub cached_failures: u64,
@@ -74,7 +76,7 @@ impl PipelineKey {
     ) -> Self {
         // This backend's immutable render-pass/layout contract: BGRA8, optional
         // D16, one subpass, one sample, no resolves/input/preserve attachments,
-        // 96 push bytes for VS|PS, entry main. prepare appends the per-stage
+        // 96 push bytes for VS|PS|CS, entry main. prepare appends the per-stage
         // combined-image-sampler layout cardinalities to this complete key. No
         // specialization/tessellation/derivatives/extensions, create flags zero.
         // Load/store ops, layouts, dimensions and framebuffer handles do not
@@ -89,7 +91,10 @@ impl PipelineKey {
             0,
             1,
             96,
-            (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT).as_raw() as u64,
+            (vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE)
+                .as_raw() as u64,
             stages.len() as u64,
         ];
         for s in stages {
@@ -405,6 +410,7 @@ impl PipelineKey {
 pub(super) struct PipelineStore {
     pub layout: vk::PipelineLayout,
     texture_layouts: HashMap<[u32; 2], (vk::PipelineLayout, [vk::DescriptorSetLayout; 2])>,
+    vertex_compute: HashMap<(vk::ShaderModule, vk::PipelineLayout), vk::Pipeline>,
     driver: vk::PipelineCache,
     shaders: HashMap<Vec<u32>, vk::ShaderModule>,
     shader_inputs: HashMap<vk::ShaderModule, (u64, usize, u64)>,
@@ -437,6 +443,7 @@ impl PipelineStore {
         Self {
             layout: vk::PipelineLayout::null(),
             texture_layouts: HashMap::new(),
+            vertex_compute: HashMap::new(),
             driver: vk::PipelineCache::null(),
             shaders: HashMap::new(),
             shader_inputs: HashMap::new(),
@@ -499,7 +506,11 @@ impl PipelineStore {
             ),
         };
         let push = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            .stage_flags(
+                vk::ShaderStageFlags::VERTEX
+                    | vk::ShaderStageFlags::FRAGMENT
+                    | vk::ShaderStageFlags::COMPUTE,
+            )
             .size(96)];
         let layout = match unsafe {
             device.create_pipeline_layout(
@@ -518,6 +529,7 @@ impl PipelineStore {
         Ok(Self {
             layout,
             texture_layouts: HashMap::new(),
+            vertex_compute: HashMap::new(),
             driver,
             shaders: HashMap::new(),
             shader_inputs: HashMap::new(),
@@ -579,7 +591,11 @@ impl PipelineStore {
             }
         }
         let push = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            .stage_flags(
+                vk::ShaderStageFlags::VERTEX
+                    | vk::ShaderStageFlags::FRAGMENT
+                    | vk::ShaderStageFlags::COMPUTE,
+            )
             .size(96)];
         let layout = match unsafe {
             d.create_pipeline_layout(
@@ -601,6 +617,74 @@ impl PipelineStore {
         };
         self.texture_layouts.insert(counts, (layout, sets));
         Ok((layout, sets))
+    }
+    pub unsafe fn vertex_compute_pipeline(
+        &mut self,
+        device: &ash::Device,
+        words: &[u32],
+        layout: vk::PipelineLayout,
+        fallback: Option<fn(&[u32]) -> Result<Vec<u32>, String>>,
+    ) -> Result<vk::Pipeline, String> {
+        unsafe {
+            let module = self.shader(device, words)?;
+            let key = (module, layout);
+            if let Some(&p) = self.vertex_compute.get(&key) {
+                self.stats.compute_pipeline_hits += 1;
+                return Ok(p);
+            }
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            let started = Instant::now();
+            let result = device.create_compute_pipelines(
+                self.driver,
+                &[vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(layout)],
+                None,
+            );
+            let compile_us = started.elapsed().as_micros() as u64;
+            self.stats.compile_us += compile_us;
+            let (module_id, spirv_bytes, spirv_fingerprint) = self.shader_inputs[&module];
+            let measurement = PipelineCompilation {
+                ordinal: self.compilations.len() as u64 + 1,
+                shaders: vec![PipelineShaderInput {
+                    module_id,
+                    stage: vk::ShaderStageFlags::COMPUTE.as_raw(),
+                    spirv_bytes,
+                    spirv_fingerprint,
+                }],
+                compile_us,
+                success: result.is_ok(),
+            };
+            eprintln!("opgpu: phase=pipeline_compile {measurement:?}");
+            self.compilations.push(measurement);
+            match result {
+                Ok(p) => {
+                    self.stats.pipelines_created += 1;
+                    self.vertex_compute.insert(key, p[0]);
+                    Ok(p[0])
+                }
+                Err((pipelines, error)) => {
+                    for p in pipelines {
+                        device.destroy_pipeline(p, None);
+                    }
+                    self.stats.pipeline_failures += 1;
+                    if let Some(fallback) = fallback {
+                        self.stats.spill_attempts += 1;
+                        let alternate = fallback(words)?;
+                        let p = self.vertex_compute_pipeline(device, &alternate, layout, None)?;
+                        self.vertex_compute.insert(key, p);
+                        // Both shader keys alias the same owned pipeline.
+                        // destroy() deduplicates these aliases.
+                        Ok(p)
+                    } else {
+                        Err(format!("vertex prepass pipeline: {error:?}"))
+                    }
+                }
+            }
+        }
     }
     pub unsafe fn shader(
         &mut self,
@@ -712,6 +796,7 @@ impl PipelineStore {
         // stage arrays live. Each graphics pipeline in this backend has stages.
         let shaders = infos
             .iter()
+            .filter(|info| info.stage_count != 0)
             .flat_map(|info| unsafe {
                 std::slice::from_raw_parts(info.p_stages, info.stage_count as usize)
             })
@@ -775,6 +860,12 @@ impl PipelineStore {
     }
     pub unsafe fn destroy(&mut self, device: &ash::Device) {
         unsafe {
+            let mut compute = HashSet::new();
+            for (_, p) in self.vertex_compute.drain() {
+                if compute.insert(p) {
+                    device.destroy_pipeline(p, None);
+                }
+            }
             for (_, p) in self.pipelines.drain() {
                 device.destroy_pipeline(p, None);
             }

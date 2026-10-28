@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Authored GFX7 transfers. Arithmetic mirrors opgpu-tiling Layout, not guest code.
+#version 450
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x=64) in;
+layout(constant_id=0) const uint DIRECTION=0;
+layout(constant_id=1) const uint E=4;
+layout(constant_id=2) const uint KIND=0;
+layout(constant_id=3) const uint BW=1;
+layout(constant_id=4) const uint BH=1;
+layout(constant_id=5) const uint BANKS=2;
+layout(constant_id=6) const uint ASPECT=1;
+layout(constant_id=7) const uint SPLIT=256;
+layout(constant_id=8) const uint PIPE_CFG=0;
+layout(constant_id=9) const uint MX0=0;
+layout(constant_id=10) const uint MX1=2;
+layout(constant_id=11) const uint MX2=4;
+layout(constant_id=12) const uint MY0=1;
+layout(constant_id=13) const uint MY1=3;
+layout(constant_id=14) const uint MY2=5;
+layout(constant_id=15) const uint COMPONENT_BITS=8;
+layout(constant_id=16) const uint COMPONENTS=4;
+layout(constant_id=17) const uint INTEGER=0;
+layout(constant_id=18) const uint LOOKUP=0;
+layout(buffer_reference, std430, buffer_reference_align=4) buffer Words { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align=8) readonly buffer Frames { uint64_t v[]; };
+uint source_word(uint at);
+layout(push_constant, std430) uniform Params {
+    uint64_t src; Words dst; Words lut;
+    uint width; uint height; uint pitch; uint padded_height;
+    uint slices; uint swap_rb;
+} p;
+uint bit(uint v, uint n) { return (v >> n) & 1; }
+uint element(uint x, uint y) {
+    return (bit(x,0)<<MX0)|(bit(x,1)<<MX1)|(bit(x,2)<<MX2)
+         | (bit(y,0)<<MY0)|(bit(y,1)<<MY1)|(bit(y,2)<<MY2);
+}
+uvec2 inverse_element(uint v) {
+    return uvec2(bit(v,MX0)|(bit(v,MX1)<<1)|(bit(v,MX2)<<2),
+                 bit(v,MY0)|(bit(v,MY1)<<1)|(bit(v,MY2)<<2));
+}
+uint tile_offset(uint x, uint y, uint z, uint el) {
+    if (KIND == 0) return ((z*p.padded_height+y)*p.pitch+x)*E;
+    if (KIND == 1) return z*p.pitch*p.padded_height*E + ((y/8)*(p.pitch/8)+x/8)*64*E+el;
+    uint tile_bytes=min(64*E,SPLIT);
+    uint per_tile=max(64*E/SPLIT,1);
+    uint split=el/SPLIT;
+    el%=SPLIT;
+    uint mp=8*BW*8*ASPECT, mh=8*BH*BANKS/ASPECT;
+    uint macro_bytes=tile_bytes*(mp/8)*(mh/8)/(8*BANKS);
+    uint per_row=p.pitch/mp;
+    uint macro_off=((y/mh)*per_row+x/mp)*macro_bytes;
+    uint slice_bytes=per_row*(p.padded_height/mh)*macro_bytes;
+    uint slice_off=slice_bytes*(split+per_tile*z);
+    uint tile_off=(((y/8)%BH)*BW+((x/8)/8)%BW)*tile_bytes;
+    uint total=slice_off+macro_off+el+tile_off;
+    uint tx=x/8, ty=y/8;
+    uint pipe = PIPE_CFG==0
+       ? (bit(tx,0)^bit(ty,0)^bit(tx,1))|((bit(tx,1)^bit(ty,1))<<1)|((bit(tx,2)^bit(ty,2))<<2)
+       : (bit(tx,1)^bit(ty,0)^bit(tx,2))|((bit(tx,0)^bit(ty,1))<<1)|((bit(tx,2)^bit(ty,2))<<2);
+    tx=x/8/(BW*8); ty=y/8/BH;
+    uint bank;
+    if (BANKS==16) bank=(bit(tx,0)^bit(ty,3))|((bit(tx,1)^bit(ty,2)^bit(ty,3))<<1)|((bit(tx,2)^bit(ty,1))<<2)|((bit(tx,3)^bit(ty,0))<<3);
+    else if (BANKS==8) bank=(bit(tx,0)^bit(ty,2))|((bit(tx,1)^bit(ty,1)^bit(ty,2))<<1)|((bit(tx,2)^bit(ty,0))<<2);
+    else if (BANKS==4) bank=(bit(tx,0)^bit(ty,1))|((bit(tx,1)^bit(ty,0))<<1);
+    else bank=bit(tx,0)^bit(ty,0);
+    bank=(bank^((BANKS/2-1)*z)^((BANKS/2+1)*split))&(BANKS-1);
+    uint bank_bits=uint(findLSB(BANKS));
+    return (total&255)|(pipe<<8)|(bank<<11)|((total>>8)<<(11+bank_bits));
+}
+// Low bit tags an immutable 4 KiB translation table, never guest payload.
+uint source_word(uint at) {
+    uint64_t address=p.src;
+    if((address&uint64_t(1))==uint64_t(0)) return Words(address).v[at/4];
+    Frames frames=Frames(address&~uint64_t(1));
+    uint offset=uint(frames.v[0])+at;
+    return Words(frames.v[1+offset/4096]).v[(offset%4096)/4];
+}
+uint tiled_byte(uint x,uint y,uint z,uint channel) {
+    uint at=KIND==0 ? ((z*p.padded_height+y)*p.pitch+x)*E+channel : tile_offset(x,y,z,element(x,y)*E+channel);
+    return (source_word(at)>>((at%4)*8))&255;
+}
+uint linear_byte(uint at) { return (source_word(at)>>((at%4)*8))&255; }
+void main() {
+    uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64;
+    uint visible=p.width*p.height*p.slices;
+    if (DIRECTION==2) {
+        if (i>=visible) return;
+        uint x=i%p.width,y=(i/p.width)%p.height,z=i/(p.width*p.height);
+        uint values[4]=uint[4](0,0,0,INTEGER!=0?1:0x3f800000);
+        for(uint c=0;c<COMPONENTS;c++) {
+            uint raw=0;
+            for(uint b=0;b<COMPONENT_BITS/8;b++) raw|=tiled_byte(x,y,z,c*(COMPONENT_BITS/8)+b)<<(b*8);
+            values[c]=LOOKUP!=0?p.lut.v[raw]:raw;
+        }
+        if(INTEGER==0 || COMPONENT_BITS==32) {
+            for(uint c=0;c<4;c++) p.dst.v[i*4+c]=values[c];
+        } else if(COMPONENT_BITS==16) {
+            p.dst.v[i*2]=values[0]|(values[1]<<16);
+            p.dst.v[i*2+1]=values[2]|(values[3]<<16);
+        } else p.dst.v[i]=values[0]|(values[1]<<8)|(values[2]<<16)|(values[3]<<24);
+        return;
+    }
+    if (DIRECTION==0) {
+        uint bytes=visible*E;
+        if(i>=(bytes+3)/4) return;
+        uint outv=0;
+        for(uint b=0;b<4;b++) {
+            uint at=i*4+b;
+            if(at>=bytes) continue;
+            uint pixel=at/E, channel=at%E;
+            if(p.swap_rb!=0 && E==4 && (channel==0 || channel==2)) channel^=2;
+            outv|=tiled_byte(pixel%p.width,(pixel/p.width)%p.height,pixel/(p.width*p.height),channel)<<(b*8);
+        }
+        p.dst.v[i]=outv;
+        return;
+    }
+    if(KIND==0) {
+        uint bytes=p.pitch*p.padded_height*p.slices*E;
+        if(i>=(bytes+3)/4) return;
+        uint outv=p.dst.v[i];
+        for(uint b=0;b<4;b++) {
+            uint at=i*4+b;
+            if(at>=bytes) continue;
+            uint pixel=at/E, channel=at%E;
+            uint x=pixel%p.pitch,y=(pixel/p.pitch)%p.padded_height,z=pixel/(p.pitch*p.padded_height);
+            if(x>=p.width || y>=p.height) continue;
+            if(p.swap_rb!=0 && E==4 && (channel==0 || channel==2)) channel^=2;
+            uint src=((z*p.height+y)*p.width+x)*E+channel;
+            outv=(outv&~(255u<<(b*8)))|(linear_byte(src)<<(b*8));
+        }
+        p.dst.v[i]=outv;
+        return;
+    }
+    uint tw=(p.width+7)/8, th=(p.height+7)/8;
+    uint words=64*E/4;
+    if(i>=tw*th*p.slices*words) return;
+    uint tile=i/words, local=(i%words)*4;
+    uint tx=(tile%tw)*8, ty=((tile/tw)%th)*8, z=tile/(tw*th);
+    uint dst=tile_offset(tx,ty,z,local);
+    uint outv=p.dst.v[dst/4];
+    for(uint b=0;b<4;b++) {
+        uint el=(local+b)/E, channel=(local+b)%E;
+        uvec2 xy=inverse_element(el)+uvec2(tx,ty);
+        if(xy.x>=p.width || xy.y>=p.height) continue;
+        if(p.swap_rb!=0 && E==4 && (channel==0 || channel==2)) channel^=2;
+        uint src=((z*p.height+xy.y)*p.width+xy.x)*E+channel;
+        outv=(outv&~(255u<<(b*8)))|(linear_byte(src)<<(b*8));
+    }
+    p.dst.v[dst/4]=outv;
+}

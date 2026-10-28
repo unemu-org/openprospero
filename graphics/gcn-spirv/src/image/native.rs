@@ -9,6 +9,8 @@ use super::*;
 pub enum SampleType {
     /// Normalized or floating-point.
     Float,
+    /// Exactly converted finite values bounded away from FP32 under/overflow.
+    FloatBounded,
     /// Unsigned integer.
     Uint,
     /// Signed integer.
@@ -27,10 +29,13 @@ pub struct NativeFormat {
 impl NativeFormat {
     /// SPIR-V sampled component type.
     pub fn sample_type(self) -> SampleType {
-        // Read the original component bits through a UINT view, including
-        // normalized/float formats. Conversion then uses the software unit's
-        // exact quotient/half conversion rather than driver rounding.
-        SampleType::Uint
+        // Float images contain the CPU unit's exact converted values, never
+        // the driver's UNORM/SNORM quotient. Integers keep their raw UINT view.
+        if matches!(self.number, 4 | 5) {
+            SampleType::Uint
+        } else {
+            SampleType::Float
+        }
     }
 }
 
@@ -84,6 +89,7 @@ pub(super) fn evaluate(
     r: &Resource,
     sampler: &Sampler,
     image: Word,
+    bounded: bool,
     addr: &[Word],
     xy: [Word; 2],
     unorm: bool,
@@ -124,8 +130,13 @@ pub(super) fn evaluate(
     if op.lod {
         finite(c, o, *addr.last().unwrap(), go)?;
     }
+    let scalar = if matches!(r.desc.num_format(), 4 | 5) {
+        t
+    } else {
+        c.s.t.f32
+    };
     let image_ty = c.s.b.type_image(
-        t,
+        scalar,
         rspirv::spirv::Dim::Dim2D,
         0,
         0,
@@ -134,7 +145,7 @@ pub(super) fn evaluate(
         rspirv::spirv::ImageFormat::Unknown,
         None,
     );
-    let raw_image = c.s.b.image(image_ty, None, image)?;
+    let sampled_ty = c.s.b.type_sampled_image(image_ty);
     let v4 = c.s.b.type_vector(t, 4);
     let zero = c.s.u32c(0);
     let empty = c.s.b.constant_composite(v4, [zero; 4]);
@@ -148,24 +159,35 @@ pub(super) fn evaluate(
     // Only native texel reads differ from software: map_texel, weight, conversion
     // and lerp are the same routines, including border taps and zero weights.
     let name = format!(
-        "native_texels_{}_{}_{}_{:?}_{}_{}_{}",
+        "native_texels_{}_{}_{}_{}_{:?}_{}_{}_{}_{}",
         r.bits,
+        r.components,
         r.desc.num_format(),
         dimensions,
         &modes.clamp[..dimensions],
         modes.border,
         modes.xy[0],
-        modes.disable_lsb_ceil
+        modes.disable_lsb_ceil,
+        bounded
     );
     let args = [
-        (image_ty, raw_image),
+        (sampled_ty, image),
         (c.s.t.f32, coords[0]),
         (c.s.t.f32, coords[1]),
         (t, size[0]),
         (t, size[1]),
     ];
     let value = c.s.helper(&name, v4, &args, |s, p| {
-        native_texels(s, p, r.bits, r.desc.num_format(), dimensions, modes)
+        native_texels(
+            s,
+            p,
+            r.bits,
+            r.components,
+            r.desc.num_format(),
+            dimensions,
+            modes,
+            bounded,
+        )
     })?;
     let tail = c.s.label();
     c.s.b.branch(merge)?;
@@ -188,9 +210,11 @@ fn native_texels(
     s: &mut Spv,
     p: &[Word],
     bits: u32,
+    components: u32,
     number: u32,
     dimensions: usize,
     modes: opgpu_gcn::interp::texture::Sampler,
+    bounded: bool,
 ) -> R<Word> {
     let t = s.t.u32;
     let linear = modes.xy[0] == 1;
@@ -217,68 +241,246 @@ fn native_texels(
     }
     let v4 = s.b.type_vector(t, 4);
     let v2 = s.b.type_vector(s.t.i32, 2);
-    let empty = s.b.constant_composite(v4, [zero; 4]);
     let mut taps = [[zero; 4]; 4];
-    for (tap, got) in taps
-        .iter_mut()
-        .enumerate()
-        .take(if linear { 1 << dimensions } else { 1 })
-    {
-        let mut read = s.boolc(true);
-        let mut coord = [0; 2];
+    let integer = matches!(number, 4 | 5);
+    let scalar = if integer { t } else { s.t.f32 };
+    let fetch_v4 = s.b.type_vector(scalar, 4);
+    let scalar_zero = if integer { zero } else { fc(s, 0.) };
+    let fetch_empty = s.b.constant_composite(fetch_v4, [scalar_zero; 4]);
+    if linear && dimensions == 2 {
+        // Gather uses hardware addressing once per footprint/component. Sample
+        // at the integer texel boundary, safely half a texel from the gather
+        // footprint's decision boundary even for NPOT sizes. GFX7's quantized
+        // weights below remain independent of the hardware interpolation unit.
+        let mut uv = [0; 2];
         for k in 0..2 {
-            let step = ((tap >> k) & 1) as u32;
-            let unwanted = s.u32c(if step == 0 { 1f32.to_bits() } else { 0 });
-            let active = s.cmp(Op::INotEqual, weights[k], unwanted)?;
-            read = and(s, read, active)?;
-            let step = s.i32c(step as i32);
-            let x = s.add(s.t.i32, base[k], step)?;
-            let mode = if k < dimensions { modes.clamp[k] } else { 2 };
-            let (x, inside) = sampling::map_texel(s, x, p[3 + k], mode)?;
-            coord[k] = s.as_i32(x)?;
-            read = and(s, read, inside)?;
+            let one = s.i32c(1);
+            let next = s.add(s.t.i32, base[k], one)?;
+            let next = s.op1(Op::ConvertSToF, s.t.f32, next)?;
+            let size = s.op1(Op::ConvertUToF, s.t.f32, p[3 + k])?;
+            uv[k] = fop(s, Op::FDiv, next, size)?;
         }
-        let coord = s.b.composite_construct(v2, None, coord)?;
-        let head = s.label();
-        let (then, merge) = (s.b.id(), s.b.id());
-        s.b.selection_merge(merge, rspirv::spirv::SelectionControl::NONE)?;
-        s.b.branch_conditional(read, then, merge, [])?;
-        s.b.begin_block(Some(then))?;
-        let lod = s.u32c(0);
-        let value = s.b.image_fetch(
-            v4,
+        let vf2 = s.b.type_vector(s.t.f32, 2);
+        let uv = s.b.composite_construct(vf2, None, uv)?;
+        for k in 0..4 {
+            if k >= components as usize && !modes.clamp[..dimensions].contains(&6) {
+                for tap in &mut taps {
+                    tap[k] = if k == 3 { one } else { zero };
+                }
+                continue;
+            }
+            let component = s.u32c(k as u32);
+            let gathered =
+                s.b.image_gather(fetch_v4, None, p[0], uv, component, None, [])?;
+            for (tap, index) in [3, 2, 0, 1].into_iter().enumerate() {
+                let v = s.b.composite_extract(scalar, None, gathered, [index])?;
+                taps[tap][k] = if integer {
+                    mem::image_to_reg(s, v, bits, number)?
+                } else {
+                    s.op1(Op::Bitcast, t, v)?
+                };
+            }
+        }
+    } else {
+        let image_ty = s.b.type_image(
+            scalar,
+            rspirv::spirv::Dim::Dim2D,
+            0,
+            0,
+            0,
+            1,
+            rspirv::spirv::ImageFormat::Unknown,
             None,
-            p[0],
-            coord,
-            Some(rspirv::spirv::ImageOperands::LOD),
-            [rspirv::dr::Operand::IdRef(lod)],
-        )?;
-        let tail = s.label();
-        s.b.branch(merge)?;
-        s.b.begin_block(Some(merge))?;
-        let value = s.b.phi(v4, None, [(value, tail), (empty, head)])?;
-        for (k, v) in got.iter_mut().enumerate() {
-            let raw = s.b.composite_extract(t, None, value, [k as u32])?;
-            let converted = mem::image_to_reg(s, raw, bits, number)?;
-            let border = if modes.border == 2 || (modes.border == 1 && k == 3) {
-                one
-            } else {
-                zero
-            };
-            *v = s.select(t, read, converted, border)?;
+        );
+        let raw_image = s.b.image(image_ty, None, p[0])?;
+        for (tap, got) in taps
+            .iter_mut()
+            .enumerate()
+            .take(if linear { 1 << dimensions } else { 1 })
+        {
+            let mut read = s.boolc(true);
+            let mut coord = [0; 2];
+            for k in 0..2 {
+                let step = ((tap >> k) & 1) as u32;
+                let unwanted = s.u32c(if step == 0 { 1f32.to_bits() } else { 0 });
+                let active = s.cmp(Op::INotEqual, weights[k], unwanted)?;
+                read = and(s, read, active)?;
+                let step = s.i32c(step as i32);
+                let x = s.add(s.t.i32, base[k], step)?;
+                let mode = if k < dimensions { modes.clamp[k] } else { 2 };
+                let (x, inside) = sampling::map_texel(s, x, p[3 + k], mode)?;
+                coord[k] = s.as_i32(x)?;
+                read = and(s, read, inside)?;
+            }
+            let coord = s.b.composite_construct(v2, None, coord)?;
+            let head = s.label();
+            let (then, merge) = (s.b.id(), s.b.id());
+            s.b.selection_merge(merge, rspirv::spirv::SelectionControl::NONE)?;
+            s.b.branch_conditional(read, then, merge, [])?;
+            s.b.begin_block(Some(then))?;
+            let lod = s.u32c(0);
+            let value = s.b.image_fetch(
+                fetch_v4,
+                None,
+                raw_image,
+                coord,
+                Some(rspirv::spirv::ImageOperands::LOD),
+                [rspirv::dr::Operand::IdRef(lod)],
+            )?;
+            let tail = s.label();
+            s.b.branch(merge)?;
+            s.b.begin_block(Some(merge))?;
+            let value =
+                s.b.phi(fetch_v4, None, [(value, tail), (fetch_empty, head)])?;
+            for (k, v) in got.iter_mut().enumerate() {
+                let raw = s.b.composite_extract(scalar, None, value, [k as u32])?;
+                let converted = if integer {
+                    mem::image_to_reg(s, raw, bits, number)?
+                } else {
+                    s.op1(Op::Bitcast, t, raw)?
+                };
+                let border = if modes.border == 2 || (modes.border == 1 && k == 3) {
+                    one
+                } else {
+                    zero
+                };
+                *v = s.select(t, read, converted, border)?;
+            }
         }
+    }
+    if linear
+        && dimensions == 2
+        && bounded
+        && bits == 8
+        && components == 4
+        && number == 0
+        && modes.clamp[..2] == [2, 2]
+    {
+        // RGBA8 UNORM snapshots contain the software unit's exact nonnegative
+        // conversions. Quantized weights are multiples of 1/256. All nonzero
+        // intermediates stay normal and zero is always +0; endpoint arithmetic
+        // already returns the endpoint exactly. No signed-zero/NaN/FTZ dispatch
+        // or per-component endpoint selects are needed for this profile.
+        return positive_bilinear4(s, taps, weights);
     }
     let mut out = taps[0];
     if linear {
         for (k, v) in out.iter_mut().enumerate() {
-            let a = sampling::lerp(s, taps[0][k], taps[1][k], weights[0])?;
+            let a = native_lerp(s, taps[0][k], taps[1][k], weights[0], bounded)?;
             *v = if dimensions == 1 {
                 a
             } else {
-                let b = sampling::lerp(s, taps[2][k], taps[3][k], weights[0])?;
-                sampling::lerp(s, a, b, weights[1])?
+                let b = native_lerp(s, taps[2][k], taps[3][k], weights[0], bounded)?;
+                native_lerp(s, a, b, weights[1], bounded)?
             };
         }
     }
     s.b.composite_construct(v4, None, out)
+}
+
+fn positive_bilinear4(s: &mut Spv, taps: [[Word; 4]; 4], weights: [Word; 2]) -> R<Word> {
+    let u4 = s.b.type_vector(s.t.u32, 4);
+    let f4 = s.b.type_vector(s.t.f32, 4);
+    let mut values = [0; 4];
+    for (out, tap) in values.iter_mut().zip(taps) {
+        let bits = s.b.composite_construct(u4, None, tap)?;
+        *out = s.op1(Op::Bitcast, f4, bits)?;
+    }
+    let mut w = [0; 2];
+    let mut inv = [0; 2];
+    for k in 0..2 {
+        let weight = s.op1(Op::Bitcast, s.t.f32, weights[k])?;
+        let one = fc(s, 1.);
+        let inverse = fop(s, Op::FSub, one, weight)?;
+        w[k] = s.b.composite_construct(f4, None, [weight; 4])?;
+        inv[k] = s.b.composite_construct(f4, None, [inverse; 4])?;
+    }
+    fn lerp(s: &mut Spv, ty: Word, a: Word, b: Word, w: Word, inv: Word) -> R<Word> {
+        let x = s.op2(Op::FMul, ty, a, inv)?;
+        s.b.decorate(x, rspirv::spirv::Decoration::NoContraction, []);
+        let y = s.op2(Op::FMul, ty, b, w)?;
+        s.b.decorate(y, rspirv::spirv::Decoration::NoContraction, []);
+        let v = s.op2(Op::FAdd, ty, x, y)?;
+        s.b.decorate(v, rspirv::spirv::Decoration::NoContraction, []);
+        Ok(v)
+    }
+    let a = lerp(s, f4, values[0], values[1], w[0], inv[0])?;
+    let b = lerp(s, f4, values[2], values[3], w[0], inv[0])?;
+    let value = lerp(s, f4, a, b, w[1], inv[1])?;
+    s.op1(Op::Bitcast, u4, value)
+}
+
+// Admitted bounded samples are zero or within [2^-30,2^30] in magnitude.
+// Two interpolation axes with 8-bit weights and FP32 significands cannot
+// approach FP32 underflow or overflow, even after cancellation. RTE operations without contraction are
+// therefore exactly the generic FTZ/NaN unit, including endpoint selection.
+fn native_lerp(s: &mut Spv, a: Word, b: Word, w: Word, bounded: bool) -> R<Word> {
+    if !bounded {
+        return sampling::lerp(s, a, b, w);
+    }
+    let (a_f, b_f, w_f) = (
+        s.op1(Op::Bitcast, s.t.f32, a)?,
+        s.op1(Op::Bitcast, s.t.f32, b)?,
+        s.op1(Op::Bitcast, s.t.f32, w)?,
+    );
+    let one = fc(s, 1.);
+    let inv = fop(s, Op::FSub, one, w_f)?;
+    let x = fop(s, Op::FMul, a_f, inv)?;
+    let y = fop(s, Op::FMul, b_f, w_f)?;
+    let v = fop(s, Op::FAdd, x, y)?;
+    let mut v = s.op1(Op::Bitcast, s.t.u32, v)?;
+    // Metal can discard the sign of zero. An exact sum is -0 only when
+    // both weighted operands are -0; cancellation under RTE is +0.
+    let abs = s.u32c(0x7fffffff);
+    let magnitude = s.and(s.t.u32, v, abs)?;
+    let zero_bits = s.u32c(0);
+    let is_zero = s.cmp(Op::IEqual, magnitude, zero_bits)?;
+    let sign = s.u32c(0x80000000);
+    let both = s.and(s.t.u32, a, b)?;
+    let both = s.and(s.t.u32, both, sign)?;
+    v = s.select(s.t.u32, is_zero, both, v)?;
+    let (zero, one) = (s.u32c(0), s.u32c(1f32.to_bits()));
+    let wz = s.cmp(Op::IEqual, w, zero)?;
+    let wo = s.cmp(Op::IEqual, w, one)?;
+    let v = s.select(s.t.u32, wz, a, v)?;
+    s.select(s.t.u32, wo, b, v)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn positive_unorm_weighting_needs_no_endpoint_or_zero_repair() {
+        use opgpu_gcn::interp::texture::{component, lerp};
+        fn positive(a: u32, b: u32, w: f32) -> u32 {
+            let left = f32::from_bits(a) * (1. - w);
+            let right = f32::from_bits(b) * w;
+            (left + right).to_bits()
+        }
+        let values: Vec<_> = (0..256).map(|v| component(v, 8, 0).unwrap()).collect();
+        for &a in &values {
+            for &b in &values {
+                for units in 0..=256 {
+                    let w = units as f32 / 256.;
+                    assert_eq!(positive(a, b, w), lerp(a, b, w));
+                }
+            }
+        }
+        // The second axis sees interpolated values, not just source codes.
+        let mut random = 1u32;
+        for _ in 0..65536 {
+            let mut next = || {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                random
+            };
+            let p = [next(), next(), next(), next()].map(|v| values[(v >> 24) as usize]);
+            let x = (next() % 257) as f32 / 256.;
+            let y = (next() % 257) as f32 / 256.;
+            let a = positive(p[0], p[1], x);
+            let b = positive(p[2], p[3], x);
+            assert_eq!(
+                positive(a, b, y),
+                lerp(lerp(p[0], p[1], x), lerp(p[2], p[3], x), y)
+            );
+        }
+    }
 }

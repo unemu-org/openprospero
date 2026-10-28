@@ -27,6 +27,44 @@ pub const MAX_COMMAND: usize = 16 + 32 + 128 * 16;
 /// SET_MEM_TABLE; the worker holds its read lock for this entire borrowed call.
 pub struct RamBacking<'a>(pub &'a GuestRam);
 impl Backing for RamBacking<'_> {
+    fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+        Some(
+            self.0
+                .regions
+                .iter()
+                .filter_map(|r| {
+                    let (file, region_offset, region_len) = r.shared_metadata()?;
+                    let offset = region_offset;
+                    Some((
+                        0,
+                        r.gpa,
+                        opgpu_vulkan::SharedRegion {
+                            file,
+                            region_offset,
+                            region_len,
+                            offset,
+                            len: 1,
+                        },
+                    ))
+                })
+                .collect(),
+        )
+    }
+
+    fn shared_region(&self, id: u32, off: u64, len: usize) -> Option<opgpu_vulkan::SharedRegion> {
+        if id != 0 {
+            return None;
+        }
+        let (file, region_offset, region_len, offset) = self.0.shared_file(off, len)?;
+        Some(opgpu_vulkan::SharedRegion {
+            file,
+            region_offset,
+            region_len,
+            offset,
+            len,
+        })
+    }
+
     fn read_changed(&self, id: u32, off: u64, out: &mut [u8]) -> Result<bool, String> {
         self.check(id, off, out.len(), false)?;
         self.0.read_changed(off, out)
@@ -282,6 +320,7 @@ impl<C: Clock> Session<C> {
         }
         if let Some(d) = &mut self.runtime.draws {
             d.verbose = self.verbose;
+            d.profile_other = true;
         }
         let draw_before = self.runtime.draws.as_ref().map(|d| {
             (
@@ -293,6 +332,8 @@ impl<C: Clock> Session<C> {
                 d.resource_drains,
                 d.executed,
                 d.host_stats(),
+                d.other_stats(),
+                d.host_import_stats(),
             )
         });
         let execute_start = std::time::Instant::now();
@@ -309,6 +350,16 @@ impl<C: Clock> Session<C> {
         };
         let execute_us = execute_start.elapsed().as_micros();
         if let Some(capture) = &mut self.capture {
+            if h.ty == 0x30 {
+                if let Err(error) = capture.complete_window(
+                    ctx,
+                    submit_id,
+                    self.runtime.last_summary.executed_draws,
+                    result.is_ok(),
+                ) {
+                    eprintln!("opgpu: capture_window write failed: {error}");
+                }
+            }
             capture.label_writes(events.label_writes);
             for fault in &events.ib_faults {
                 if let Err(error) = capture.fault(fault) {
@@ -351,7 +402,18 @@ impl<C: Clock> Session<C> {
         }
         if h.ty == 0x30 {
             if let (
-                Some((old, old_p, old_m, old_sync, old_upload, old_resource, old_draws, old_host)),
+                Some((
+                    old,
+                    old_p,
+                    old_m,
+                    old_sync,
+                    old_upload,
+                    old_resource,
+                    old_draws,
+                    old_host,
+                    old_other,
+                    old_import,
+                )),
                 Some(d),
             ) = (draw_before, self.runtime.draws.as_ref())
             {
@@ -387,19 +449,35 @@ impl<C: Clock> Session<C> {
                     + (phases.staging_us - old.staging_us)
                     + (phases.record_us - old.record_us)
                     + (phases.wait_us - old.wait_us)
+                    + (phases.queue_submit_us - old.queue_submit_us)
                     + (phases.readback_us - old.readback_us)
                     + (pipelines.compile_us - old_p.compile_us);
                 // Explicit remainder: program/descriptor decoding, allocation,
                 // resource planning and CP work are not hidden in GPU waits.
                 let other_us = execute_us.saturating_sub(u128::from(measured_us));
                 let phase_overlap_us = u128::from(measured_us).saturating_sub(execute_us);
+                let names = [
+                    "program_decode",
+                    "native_compile_attachments",
+                    "geometry_mirror",
+                    "device_load",
+                    "heap_parameters",
+                    "pipeline_draw_prepare",
+                    "publication",
+                    "draw_residual",
+                ];
+                let times = d.other_stats();
+                let imports = d.host_import_stats();
+                println!("opgpu: phase=draw_cpu ctx={ctx} submit={submit_id} {} import_view_hits={} import_view_misses={}",
+                    names.iter().enumerate().map(|(i, name)| format!("{name}_us={}", times[i]-old_other[i])).collect::<Vec<_>>().join(" "),
+                    imports.read_view_hits-old_import.read_view_hits, imports.read_view_misses-old_import.read_view_misses);
                 let summary_log_us = summary_log_started.elapsed().as_micros();
-                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} staging_us={} record_us={} wait_us={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={}",
+                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={}",
                     d.executed-old_draws,pipelines.pipelines_created-old_p.pipelines_created,pipelines.distinct_keys,pipelines.pipeline_hits-old_p.pipeline_hits,pipelines.compile_us-old_p.compile_us,
-                    phases.fence_waits-old.fence_waits,phases.command_buffers-old.command_buffers,d.sync_points-old_sync,d.resource_drains-old_resource,phases.recovery_waits-old.recovery_waits,
+                    phases.fence_waits-old.fence_waits,phases.command_buffers-old.command_buffers,phases.vertex_prepasses-old.vertex_prepasses,phases.render_passes-old.render_passes,phases.merged_draws-old.merged_draws,phases.attachment_copies-old.attachment_copies,d.sync_points-old_sync,d.resource_drains-old_resource,phases.recovery_waits-old.recovery_waits,
                     d.mirror_stats.refreshed_bytes-old_m.refreshed_bytes,d.mirror_uploaded_bytes-old_upload,
                     d.mirror_stats.reused_bytes-old_m.reused_bytes,d.mirror_stats.checked_pieces-old_m.checked_pieces,d.mirror_stats.changed_pieces-old_m.changed_pieces,d.mirror_stats.bounded_draws-old_m.bounded_draws,d.mirror_stats.wide_draws-old_m.wide_draws,
-                    phases.staging_us-old.staging_us,phases.record_us-old.record_us,phases.wait_us-old.wait_us,phases.readback_us-old.readback_us,
+                    phases.staging_us-old.staging_us,phases.record_us-old.record_us,phases.wait_us-old.wait_us,phases.queue_submit_us-old.queue_submit_us,phases.queue_idle_us-old.queue_idle_us,phases.gpu_draw_ns-old.gpu_draw_ns,phases.gpu_batch_ns-old.gpu_batch_ns,phases.readback_us-old.readback_us,
                     host.target_written_bytes-old_host.target_written_bytes,
                     host.unchanged_publications-old_host.unchanged_publications);
             }

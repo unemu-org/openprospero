@@ -366,6 +366,37 @@ Strategy: S10 (`op-5ry.14`).
   400.9 s and 644.5 s, about 5.8 UI frames per second; the multilingual text renders cleanly
   (MEASURED, logs outside the repository). The throughput of the final revision is not yet
   measured.
+- **Amendment 2026-10-28 (op-xe1.17, owner decisions; `docs/research/t5-gpu-tiling.md`,
+  `t5-host-import.md`, `t5-vertex-prepass-render-pass.md`, `t5-perf-wait.md`,
+  `t5-perf-wait-round2.md`, `t5-capture-window.md`): the guest-memory round trip leaves the CPU.**
+  Five mechanisms are added, each because a measured cost made the setup page slow:
+  - **Tiling on the GPU.** GFX7 tile/detile runs as Vulkan compute in the draw command buffers,
+    bit-exact against `opgpu-tiling` (378-surface differential); CPU tiling remains the reference.
+  - **Host-memory import (Apple Silicon only).** Guest RAM pages are imported into Vulkan with
+    `VK_EXT_external_memory_host` as 4 KiB-fragment views, so shaders, compute tiling and
+    publication read and write guest memory without a mirror copy. The import is admitted only
+    under a documented platform contract (MoltenVK on Apple Silicon unified memory, coherent
+    shared storage over the same pages) after a required startup alias probe; every other host,
+    and any region the import cannot express, uses the mirror path. GPU writes through imported
+    memory can become visible to the guest before the releasing label; a guest that waits for
+    the label cannot observe the difference, and whether retail keeps those bytes invisible
+    until the label is ASSUMED (console probe in `t5-host-import.md`). Nothing is written after
+    the release.
+  - **Vertex pre-pass.** Exact VINTRP needs the three corner values of a triangle; large draws run
+    the guest VS once per vertex in a compute pre-pass instead of three times per raster vertex,
+    with bit-identical results.
+  - **Render-pass merging.** Consecutive compatible draws share one render pass and one
+    command buffer per sync point; heap, attachment and publication changes split groups, and
+    fault-prefix recovery is preserved.
+  - **Per-draw state caching.** Import views and the imported-heap set are reused while their
+    addresses are stable.
+
+  Two candidates were measured and dropped: a write-view cache (no gain) and CPU/GPU overlap
+  inside a submit (every batch boundary of the setup page is a sync point). Performance work
+  now iterates on a short live S24 per step; full gates run before merging. S24 run `live-r37`
+  (MoltenVK, warm Metal cache): no BadPacket and no compositor reset, about 14.3 UI frames per
+  second (2.1 on the previous main), steady 24-draw submit about 56 ms (MEASURED). The next step
+  is asynchronous submit admission (op-xe1.19).
 
 ## Elements
 

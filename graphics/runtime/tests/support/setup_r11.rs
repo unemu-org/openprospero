@@ -50,9 +50,9 @@ impl Sink for Output {
 }
 
 pub fn replay(gpu: bool) {
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_R11_DIR").expect("set OPGPU_SETUP_R11_DIR to r11/opgpu-ibs"),
-    );
+    let Some(dir) = super::private_capture::historical("OPGPU_SETUP_R11_DIR") else {
+        return;
+    };
     let mut runtime = Runtime::default();
     runtime.limits = opgpu_runtime::vhost::Session::new(Time).runtime.limits;
     if gpu {

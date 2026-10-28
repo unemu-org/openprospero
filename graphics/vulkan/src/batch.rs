@@ -1,21 +1,51 @@
 // Copyright (c) 2026 Mikołaj Mikołajczyk
 // SPDX-License-Identifier: BSD-2-Clause
-//! Private colour work, recorded once per dependency interval. No guest stores
-//! occur here. On a shader refusal/fault, replay only the completed prefix from
-//! its retained LOAD/upload commands before exposing any attachment bytes.
+//! Attachment work, recorded once per dependency interval. Imported publication
+//! is predicated on every draw status being clear. On a shader refusal/fault,
+//! replay only the completed prefix from retained LOAD/upload commands before
+//! exposing any attachment bytes through the synchronous publication path.
 use super::*;
+
+// Only instantiated during profiling. The batch submission's fail-stop path
+// exits without unwinding this owner if GPU completion is uncertain.
+struct Timestamps {
+    device: ash::Device,
+    pool: vk::QueryPool,
+}
+impl Drop for Timestamps {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_query_pool(self.pool, None);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PhaseStats {
     pub queued_draws: u64,
+    pub vertex_prepasses: u64,
+    pub render_passes: u64,
+    pub attachment_copies: u64,
+    pub merged_draws: u64,
     pub batches: u64,
     pub command_buffers: u64,
     pub fence_waits: u64,
     pub recovery_waits: u64,
     pub staged_bytes: u64,
+    /// GPU heap zero-fill bytes, including valid-prefix replay.
+    pub cleared_bytes: u64,
     pub staging_us: u64,
     pub record_us: u64,
     pub wait_us: u64,
+    /// Host time inside vkQueueSubmit, separate from fence waiting.
+    pub queue_submit_us: u64,
+    /// CPU gap from a completed fence to the next queue submission in a submit.
+    /// Our queue has no work in flight in these intervals; overlaps CPU phases.
+    pub queue_idle_us: u64,
+    /// Sum of pre-pass and raster timestamp intervals (opt-in OPGPU_GPU_TIMESTAMPS).
+    pub gpu_draw_ns: u64,
+    /// Complete GPU intervals including uploads, copies and readback.
+    pub gpu_batch_ns: u64,
     pub readback_us: u64,
 }
 #[derive(Default)]
@@ -31,13 +61,57 @@ pub(super) struct Batch {
     // The CPU mirror may already contain these bytes; force their next upload.
     invalid_uploads: Vec<(vk::Buffer, u64, usize)>,
     pub stats: PhaseStats,
+    pub completed: Option<std::time::Instant>,
 }
 pub struct BatchResult {
     pub flags: Vec<u32>,
     pub first_bad: Option<usize>,
     pub depth: Option<Vec<u8>>,
+    pub colour_gpu: Option<SurfaceResult>,
+    pub depth_gpu: Option<SurfaceResult>,
+    pub colour_published: bool,
+    pub depth_published: bool,
+}
+struct Execution<'a> {
+    flags: Vec<u32>,
+    depth: Option<Vec<u8>>,
+    colour_gpu: Option<Buffer<'a>>,
+    depth_gpu: Option<Buffer<'a>>,
+}
+/// Immutable private launch data for one queued draw. Guest translation remains
+/// rooted in the MAP mirror; only compiler-owned pointers are relocated here.
+pub struct LaunchSnapshot {
+    pub bytes: Vec<u8>,
+    pub address: u64,
+    /// (pointer word offset, target byte offset), both relative to bytes.
+    pub fixups: Vec<(usize, usize)>,
+}
+impl LaunchSnapshot {
+    fn relocate(&self, address: u64, push: &mut [u8; 96]) -> Result<Vec<u8>, String> {
+        let mut bytes = self.bytes.clone();
+        for &(at, target) in &self.fixups {
+            if at.checked_add(8).is_none_or(|n| n > bytes.len()) || target >= bytes.len() {
+                return Err("draw launch relocation extent".into());
+            }
+            bytes[at..at + 8].copy_from_slice(&(address + target as u64).to_le_bytes());
+        }
+        for at in [8, 16, 24, 40, 48, 80, 88] {
+            let old = u64::from_le_bytes(push[at..at + 8].try_into().unwrap());
+            if old == 0 && at == 48 {
+                continue;
+            }
+            let offset = old
+                .checked_sub(self.address)
+                .filter(|n| *n < bytes.len() as u64)
+                .ok_or("draw launch push outside snapshot")?;
+            push[at..at + 8].copy_from_slice(&(address + offset).to_le_bytes());
+        }
+        Ok(bytes)
+    }
 }
 pub(super) struct Prepared {
+    pub profile_key: u64,
+    pub guest_key: u64,
     pub textures: Option<texture::Descriptors>,
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
@@ -46,9 +120,84 @@ pub(super) struct Prepared {
     pub push: [u8; 96],
     pub count: u32,
     pub instances: u32,
+    pub vertex_prepass: Option<VertexPrepass>,
+    pub launch: Option<LaunchSnapshot>,
+}
+pub(super) struct VertexPrepass {
+    pub device: ash::Device,
+    pub output: CachedBuffer,
+    pub pipeline: vk::Pipeline,
+    pub layout: vk::PipelineLayout,
+    pub groups: u32,
+}
+impl Drop for VertexPrepass {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_buffer(self.output.buffer, None);
+            self.device.free_memory(self.output.memory, None);
+        }
+    }
 }
 impl Prepared {
+    /// Runs outside the render pass. Its exports are private and complete before
+    /// rasterization; all three coefficient reads use these identical bits.
+    pub unsafe fn record_vertex_prepass(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
+        unsafe {
+            self.record_vertex_prepass_push(d, cmd, &self.push);
+        }
+    }
+    unsafe fn record_vertex_prepass_push(
+        &self,
+        d: &ash::Device,
+        cmd: vk::CommandBuffer,
+        push: &[u8; 96],
+    ) {
+        if let Some(p) = &self.vertex_prepass {
+            unsafe {
+                let before = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &before,
+                    &[],
+                    &[],
+                );
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.pipeline);
+                d.cmd_push_constants(
+                    cmd,
+                    p.layout,
+                    vk::ShaderStageFlags::VERTEX
+                        | vk::ShaderStageFlags::FRAGMENT
+                        | vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push,
+                );
+                d.cmd_dispatch(cmd, p.groups, 1, 1);
+                let after = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &after,
+                    &[],
+                    &[],
+                );
+            }
+        }
+    }
     pub unsafe fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
+        unsafe {
+            self.record_push(d, cmd, &self.push);
+        }
+    }
+    unsafe fn record_push(&self, d: &ash::Device, cmd: vk::CommandBuffer, push: &[u8; 96]) {
         unsafe {
             if let Some(textures) = &self.textures {
                 textures.bind(d, cmd, self.layout);
@@ -62,15 +211,22 @@ impl Prepared {
             d.cmd_push_constants(
                 cmd,
                 self.layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                vk::ShaderStageFlags::VERTEX
+                    | vk::ShaderStageFlags::FRAGMENT
+                    | vk::ShaderStageFlags::COMPUTE,
                 0,
-                &self.push,
+                push,
             );
             d.cmd_draw(cmd, self.count, self.instances, 0, 0);
         }
     }
 }
 pub(super) enum Command {
+    Clear {
+        buffer: vk::Buffer,
+        offset: u64,
+        len: usize,
+    },
     Upload {
         buffer: vk::Buffer,
         offset: u64,
@@ -80,13 +236,16 @@ pub(super) enum Command {
         front: vk::Image,
         scratch: vk::Image,
         initialized: bool,
+        clear: bool,
         width: u32,
         height: u32,
         pixels: Vec<u8>,
+        tiling: Option<TransferPlan>,
     },
     DepthLoad {
         image: vk::Image,
         pixels: Vec<u8>,
+        tiling: Option<TransferPlan>,
         width: u32,
         height: u32,
     },
@@ -102,66 +261,175 @@ pub(super) enum Command {
         depth_image: Option<vk::Image>,
     },
 }
+impl Command {
+    fn written_range(&self) -> Option<(vk::Buffer, u64, usize)> {
+        match self {
+            Self::Upload {
+                buffer,
+                offset,
+                bytes,
+            } => Some((*buffer, *offset, bytes.len())),
+            Self::Clear {
+                buffer,
+                offset,
+                len,
+            } => Some((*buffer, *offset, *len)),
+            _ => None,
+        }
+    }
+}
+// Include zero fills: cancelled or replayed writes must invalidate the CPU's
+// residency bookkeeping regardless of whether staging held any payload.
 fn upload_ranges(commands: &[Command]) -> impl Iterator<Item = (vk::Buffer, u64, usize)> + '_ {
-    commands.iter().filter_map(|c| match c {
-        Command::Upload {
-            buffer,
-            offset,
-            bytes,
-        } => Some((*buffer, *offset, bytes.len())),
-        _ => None,
-    })
+    commands.iter().filter_map(Command::written_range)
+}
+
+// A mirror upload can be ignored only if an earlier retained write establishes
+// exactly those bytes and no intervening write overlaps them. Private launch
+// records ensure shaders cannot modify these mirror bytes. Legacy draws keep
+// their old shared status word and therefore invalidate this knowledge.
+fn redundant_writes(commands: &[Command]) -> Vec<bool> {
+    let mut known: Vec<&Command> = Vec::new();
+    commands
+        .iter()
+        .map(|c| {
+            let Some((buffer, lo, len)) = c.written_range() else {
+                if matches!(c, Command::Draw { prepared, .. } if prepared.launch.is_none()) {
+                    known.clear();
+                }
+                return false;
+            };
+            let hi = lo + len as u64;
+            let redundant = known.iter().any(|old| {
+                let (b, a, n) = old.written_range().unwrap();
+                if b != buffer || a > lo || a + (n as u64) < hi {
+                    return false;
+                }
+                let prior = match old {
+                    Command::Upload { bytes, .. } => {
+                        Some(&bytes[(lo - a) as usize..(hi - a) as usize])
+                    }
+                    _ => None,
+                };
+                match (c, prior) {
+                    (Command::Upload { bytes, .. }, Some(prior)) => bytes == prior,
+                    (Command::Upload { bytes, .. }, None) => bytes.iter().all(|v| *v == 0),
+                    (Command::Clear { .. }, Some(prior)) => prior.iter().all(|v| *v == 0),
+                    _ => true,
+                }
+            });
+            if !redundant {
+                known.retain(|old| {
+                    let (b, a, n) = old.written_range().unwrap();
+                    b != buffer || a >= hi || a + n as u64 <= lo
+                });
+                known.push(c);
+            }
+            redundant
+        })
+        .collect()
+}
+fn compatible_draws(a: &Command, b: &Command) -> bool {
+    match (a, b) {
+        (
+            Command::Draw {
+                prepared: pa,
+                source: sa,
+                image: ia,
+                width: wa,
+                height: ha,
+                depth_image: da,
+                ..
+            },
+            Command::Draw {
+                prepared: pb,
+                source: sb,
+                image: ib,
+                width: wb,
+                height: hb,
+                depth_image: db,
+                ..
+            },
+        ) => {
+            pa.launch.is_some()
+                && pb.launch.is_some()
+                && wa == wb
+                && ha == hb
+                && da == db
+                && sa == ib
+                && ia == sb
+        }
+        _ => false,
+    }
+}
+/// Only immutable preparation can move before a pass. A real heap change or
+/// attachment LOAD remains an ordering boundary, including on prefix recovery.
+fn render_groups(commands: &[Command], redundant: &[bool]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut adjacent = false;
+    for (i, c) in commands.iter().enumerate() {
+        if redundant[i] {
+            continue;
+        }
+        if matches!(c, Command::Draw { .. }) {
+            if adjacent && compatible_draws(&commands[*groups.last().unwrap().last().unwrap()], c) {
+                groups.last_mut().unwrap().push(i);
+            } else {
+                groups.push(vec![i]);
+            }
+            adjacent = true;
+        } else {
+            adjacent = false;
+        }
+    }
+    groups
 }
 
 // Only bytes first overwritten after a draw need an initial-value snapshot.
-// Prefix uploads themselves restore everything they initialized before draw 0.
+// Prefix uploads and fills restore everything they initialized before draw 0.
 fn backup_ranges(commands: &[Command]) -> Vec<(vk::Buffer, u64, u64)> {
     let mut initialized: Vec<(vk::Buffer, u64, u64)> = Vec::new();
     let mut ranges = Vec::new();
     let mut drawn = false;
     for c in commands {
-        match c {
-            Command::Draw { .. } => drawn = true,
-            Command::Upload {
-                buffer,
-                offset,
-                bytes,
-            } => {
-                if bytes.is_empty() {
-                    continue;
-                }
-                let span = (*buffer, *offset, *offset + bytes.len() as u64);
-                if !drawn {
-                    initialized.push(span);
-                    continue;
-                }
-                let mut uncovered = vec![(span.1, span.2)];
-                for &(b, lo, hi) in &initialized {
-                    if b != *buffer {
-                        continue;
-                    }
-                    uncovered = uncovered
-                        .into_iter()
-                        .flat_map(|(a, z)| {
-                            let mut out = Vec::new();
-                            if z <= lo || a >= hi {
-                                out.push((a, z));
-                            } else {
-                                if a < lo {
-                                    out.push((a, lo));
-                                }
-                                if z > hi {
-                                    out.push((hi, z));
-                                }
-                            }
-                            out
-                        })
-                        .collect();
-                }
-                ranges.extend(uncovered.into_iter().map(|(a, z)| (*buffer, a, z)));
-            }
-            _ => (),
+        if matches!(c, Command::Draw { .. }) {
+            drawn = true;
         }
+        let Some((buffer, offset, len)) = c.written_range() else {
+            continue;
+        };
+        if len == 0 {
+            continue;
+        }
+        let span = (buffer, offset, offset + len as u64);
+        if !drawn {
+            initialized.push(span);
+            continue;
+        }
+        let mut uncovered = vec![(span.1, span.2)];
+        for &(b, lo, hi) in &initialized {
+            if b != buffer {
+                continue;
+            }
+            uncovered = uncovered
+                .into_iter()
+                .flat_map(|(a, z)| {
+                    let mut out = Vec::new();
+                    if z <= lo || a >= hi {
+                        out.push((a, z));
+                    } else {
+                        if a < lo {
+                            out.push((a, lo));
+                        }
+                        if z > hi {
+                            out.push((hi, z));
+                        }
+                    }
+                    out
+                })
+                .collect();
+        }
+        ranges.extend(uncovered.into_iter().map(|(a, z)| (buffer, a, z)));
     }
     use ash::vk::Handle;
     ranges.sort_by_key(|(b, a, _)| (b.as_raw(), *a));
@@ -179,7 +447,9 @@ impl Vk {
     pub(super) unsafe fn retire_heap(&self, heap: CachedBuffer) {
         let mut batch = self.batch.lock().expect("batch poisoned");
         if batch.commands.iter().any(|c| match c {
-            Command::Upload { buffer, .. } => *buffer == heap.buffer,
+            Command::Upload { buffer, .. } | Command::Clear { buffer, .. } => {
+                *buffer == heap.buffer
+            }
             Command::Draw { status, .. } => status.0 == heap.buffer,
             _ => false,
         }) {
@@ -200,11 +470,19 @@ impl Vk {
             .iter()
             .map(|c| match c {
                 Command::Upload { bytes, .. } => bytes.len(),
+                Command::Clear { .. } => 0,
                 Command::Load { pixels, .. } | Command::DepthLoad { pixels, .. } => pixels.len(),
-                Command::Draw { prepared, .. } => prepared
-                    .textures
-                    .as_ref()
-                    .map_or(0, |d| d.pending_bytes(&mut textures)),
+                Command::Draw { prepared, .. } => {
+                    prepared.launch.as_ref().map_or(0, |l| l.bytes.len())
+                        + prepared
+                            .vertex_prepass
+                            .as_ref()
+                            .map_or(0, |p| p.output.size)
+                        + prepared
+                            .textures
+                            .as_ref()
+                            .map_or(0, |d| d.pending_bytes(&mut textures))
+                }
             })
             .sum()
     }
@@ -293,6 +571,18 @@ impl Vk {
     /// On error, the extra wait replays only the good prefix. No speculative
     /// attachment result is ever published to the guest.
     pub fn finish_batch(&self, pixels: &mut [u8]) -> Result<BatchResult, String> {
+        self.finish_batch_publishing(pixels, [None, None], None)
+    }
+    /// Destinations have already passed the runtime's publication MAP checks.
+    /// GPU status predication permits publication in the draw command buffer;
+    /// failures retain private outputs for the ordinary valid-prefix path.
+    /// Held depth is already validated and publishes before the new LOADs.
+    pub fn finish_batch_publishing(
+        &self,
+        pixels: &mut [u8],
+        destinations: [Option<ImportedRange>; 2],
+        held_depth: Option<(SurfaceResult, ImportedRange)>,
+    ) -> Result<BatchResult, String> {
         let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
         let (commands, enabled, _owners, _depth, retired, retired_targets) = {
             let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
@@ -313,6 +603,10 @@ impl Vk {
                     flags: vec![],
                     first_bad: None,
                     depth: None,
+                    colour_gpu: None,
+                    depth_gpu: None,
+                    colour_published: false,
+                    depth_published: false,
                 });
             }
             if !commands.iter().any(|c| matches!(c, Command::Load { .. })) {
@@ -325,8 +619,45 @@ impl Vk {
                 size.max(4),
                 vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
             )?;
-            let (mut flags, mut depth) =
-                self.execute_batch(&commands, None, pixels, &backup, &ranges)?;
+            // GPU LOAD snapshots are made once and reused unchanged by prefix
+            // recovery. No imported destination is written by speculative draws.
+            let mut snapshots: Vec<Option<Buffer<'_>>> = commands
+                .iter()
+                .map(|c| {
+                    let plan = match c {
+                        Command::Load { tiling, .. } | Command::DepthLoad { tiling, .. } => {
+                            tiling.as_ref()
+                        }
+                        _ => None,
+                    };
+                    plan.filter(|p| p.source.is_some())
+                        .map(|p| {
+                            Buffer::new(
+                                self,
+                                p.tiled_bytes().next_multiple_of(4),
+                                vk::BufferUsageFlags::TRANSFER_SRC
+                                    | vk::BufferUsageFlags::TRANSFER_DST
+                                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                            )
+                        })
+                        .transpose()
+                })
+                .collect::<Result<_, _>>()?;
+            let held_publication = held_depth
+                .map(|(result, destination)| self.retained_publication(result, destination, false))
+                .transpose()?;
+            let mut executed = self.execute_batch(
+                &commands,
+                None,
+                pixels,
+                &backup,
+                &ranges,
+                &snapshots,
+                destinations,
+                held_publication.as_ref(),
+            )?;
+            let flags = executed.flags.clone();
             let first_bad = flags.iter().position(|v| *v != 0);
             if let Some(bad) = first_bad {
                 let end = commands
@@ -341,9 +672,16 @@ impl Vk {
                 let invalid: Vec<_> = upload_ranges(&commands[end..]).collect();
                 self.batch.lock().unwrap().invalid_uploads.extend(invalid);
                 self.batch.lock().unwrap().stats.recovery_waits += 1;
-                depth = self
-                    .execute_batch(&commands, Some(bad), pixels, &backup, &ranges)?
-                    .1;
+                executed = self.execute_batch(
+                    &commands,
+                    Some(bad),
+                    pixels,
+                    &backup,
+                    &ranges,
+                    &snapshots,
+                    [None, None],
+                    None,
+                )?;
                 let source = commands
                     .iter()
                     .filter_map(|c| match c {
@@ -362,10 +700,42 @@ impl Vk {
                 }
             }
             self.batch.lock().unwrap().stats.batches += 1;
+            let mut colour_gpu = None;
+            let mut depth_gpu = None;
+            let mut published = [false; 2];
+            for (i, c) in commands.iter().enumerate() {
+                let output = match c {
+                    Command::Load { .. } => executed.colour_gpu.as_mut(),
+                    Command::DepthLoad { .. } => executed.depth_gpu.as_mut(),
+                    _ => None,
+                };
+                if let (Some(output), Some(baseline)) = (output, snapshots[i].as_mut()) {
+                    let plane = usize::from(matches!(c, Command::DepthLoad { .. }));
+                    if first_bad.is_none() && destinations[plane].is_some() {
+                        published[plane] = true;
+                        self.imports.lock().unwrap().stats.published_bytes +=
+                            destinations[plane].unwrap().len() as u64;
+                        continue;
+                    }
+                    let token = self.retain_surface(baseline, output);
+                    if matches!(c, Command::Load { .. }) {
+                        colour_gpu = Some(token);
+                    } else {
+                        depth_gpu = Some(token);
+                    }
+                }
+            }
+            if let Some((result, destination)) = held_depth {
+                self.complete_surface_publication(result, destination);
+            }
             Ok(BatchResult {
-                flags: std::mem::take(&mut flags),
+                flags,
                 first_bad,
-                depth,
+                depth: executed.depth,
+                colour_gpu,
+                depth_gpu,
+                colour_published: published[0],
+                depth_published: published[1],
             })
         })();
         self.batch.lock().map_err(|_| "batch poisoned")?.enabled = enabled;
@@ -394,16 +764,20 @@ impl Vk {
                 heap.destroy(&self.device);
             }
         }
+        self.collect_published_surfaces();
         result
     }
-    fn execute_batch(
-        &self,
+    fn execute_batch<'a>(
+        &'a self,
         commands: &[Command],
         prefix: Option<usize>,
         pixels: &mut [u8],
         backup: &Buffer<'_>,
         ranges: &[(vk::Buffer, u64, u64)],
-    ) -> Result<(Vec<u32>, Option<Vec<u8>>), String> {
+        snapshots: &[Option<Buffer<'_>>],
+        destinations: [Option<ImportedRange>; 2],
+        held_publication: Option<&guest_surface::Publication<'_>>,
+    ) -> Result<Execution<'a>, String> {
         let stage_started = std::time::Instant::now();
         let end = prefix
             .and_then(|n| {
@@ -420,9 +794,51 @@ impl Vk {
             .iter()
             .filter(|c| matches!(c, Command::Draw { .. }))
             .count();
+        let redundant = redundant_writes(commands);
+        let groups = render_groups(commands, &redundant);
+        let mut group_at = vec![None; commands.len()];
+        for (g, draws) in groups.iter().enumerate() {
+            group_at[draws[0]] = Some(g);
+        }
+        // Disjoint status, indices, SGPRs and feedback for each draw. No
+        // transfer is needed between draws sharing a render pass.
+        let launch_size: usize = commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::Draw { prepared, .. } => prepared
+                    .launch
+                    .as_ref()
+                    .map(|l| l.bytes.len().next_multiple_of(8)),
+                _ => None,
+            })
+            .sum();
+        {
+            let mut batch = self.batch.lock().unwrap();
+            batch.stats.render_passes += groups.len() as u64;
+            batch.stats.merged_draws += (count - groups.len()) as u64;
+            batch.stats.attachment_copies += groups
+                .iter()
+                .filter(|g| {
+                    let Command::Draw { source, .. } = &commands[g[0]] else {
+                        unreachable!()
+                    };
+                    let Command::Draw { image, .. } = &commands[*g.last().unwrap()] else {
+                        unreachable!()
+                    };
+                    source != image
+                })
+                .count() as u64;
+        }
+        self.batch.lock().unwrap().stats.vertex_prepasses += commands.iter()
+            .filter(|c| matches!(c, Command::Draw { prepared, .. } if prepared.vertex_prepass.is_some())).count() as u64;
         let mut size = 0usize;
         for c in commands {
             match c {
+                Command::Clear { offset, len, .. } => {
+                    if !offset.is_multiple_of(4) || !len.is_multiple_of(4) {
+                        return Err("unaligned batch clear".into());
+                    }
+                }
                 Command::Upload { bytes, offset, .. } => {
                     if !offset.is_multiple_of(4) || !bytes.len().is_multiple_of(4) {
                         return Err("unaligned batch upload".into());
@@ -435,7 +851,32 @@ impl Vk {
                 _ => (),
             }
         }
-        let mut staging = Buffer::new(self, size.max(4), vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let compute_usage =
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        // Append launch records to the existing host-visible staging buffer.
+        // Payload copies only read its prefix; shaders update disjoint status
+        // words in the suffix. This needs no second allocation or mapping.
+        let launch_start = size.next_multiple_of(8);
+        let mut staging = Buffer::new(
+            self,
+            (launch_start + launch_size).max(8),
+            vk::BufferUsageFlags::TRANSFER_SRC | compute_usage,
+        )?;
+        let mut pushes = vec![[0; 96]; commands.len()];
+        let mut launch_bytes = Vec::with_capacity(launch_size);
+        for (i, c) in commands.iter().enumerate() {
+            if let Command::Draw { prepared, .. } = c {
+                pushes[i] = prepared.push;
+                if let Some(launch) = &prepared.launch {
+                    let bytes = launch.relocate(
+                        staging.address + launch_start as u64 + launch_bytes.len() as u64,
+                        &mut pushes[i],
+                    )?;
+                    launch_bytes.extend_from_slice(&bytes);
+                    launch_bytes.resize(launch_bytes.len().next_multiple_of(8), 0);
+                }
+            }
+        }
         let mut offsets = Vec::with_capacity(commands.len());
         let mut at = 0usize;
         let mut uploads = Vec::new();
@@ -452,10 +893,46 @@ impl Vk {
             uploads.push((at, bytes));
             at += bytes.len();
         }
+        uploads.push((launch_start, &launch_bytes));
         staging.write_ranges(&uploads)?;
-        self.batch.lock().unwrap().stats.staged_bytes += size as u64;
-        let mut status = Buffer::new(self, (count * 4).max(4), vk::BufferUsageFlags::TRANSFER_DST)?;
-        let mut readback = Buffer::new(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_DST)?;
+        self.batch.lock().unwrap().stats.staged_bytes += (launch_start + launch_size) as u64;
+        self.batch.lock().unwrap().stats.cleared_bytes += commands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                if redundant[i] {
+                    return None;
+                }
+                if let Command::Clear { len, .. } = c {
+                    Some(*len as u64)
+                } else {
+                    None
+                }
+            })
+            .sum::<u64>();
+        let mut status = Buffer::new(
+            self,
+            (count * 4).max(4),
+            vk::BufferUsageFlags::TRANSFER_DST | compute_usage,
+        )?;
+        let imported_colour = commands.iter().find_map(|c| {
+            if let Command::Load {
+                tiling: Some(p), ..
+            } = c
+            {
+                p.source.map(|_| p.tiled_bytes())
+            } else {
+                None
+            }
+        });
+        let mut readback = Buffer::new(
+            self,
+            imported_colour
+                .unwrap_or(pixels.len())
+                .max(4)
+                .next_multiple_of(4),
+            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | compute_usage,
+        )?;
         let depth = commands.iter().find_map(|c| {
             if let Command::DepthLoad {
                 image,
@@ -478,10 +955,221 @@ impl Vk {
                 )
             })
             .transpose()?;
+        let mut load_linear = Vec::with_capacity(commands.len());
+        let mut load_dispatch = Vec::with_capacity(commands.len());
+        let mut colour_output = None;
+        let mut depth_output = None;
+        for (i, c) in commands.iter().enumerate() {
+            let plan = match c {
+                Command::Load { tiling, .. } | Command::DepthLoad { tiling, .. } => tiling.as_ref(),
+                _ => None,
+            };
+            if let Some(plan) = plan {
+                let linear = Buffer::new(
+                    self,
+                    plan.linear_bytes().next_multiple_of(4),
+                    compute_usage
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                )?;
+                let dispatch = self.surface_dispatch(
+                    plan,
+                    0,
+                    snapshots[i]
+                        .as_ref()
+                        .map_or(staging.address() + offsets[i] as u64, |b| b.address()),
+                    linear.address(),
+                    0,
+                )?;
+                if matches!(c, Command::Load { .. }) {
+                    colour_output = Some((i, plan));
+                } else {
+                    depth_output = Some((i, plan));
+                }
+                load_linear.push(Some(linear));
+                load_dispatch.push(Some(dispatch));
+            } else {
+                load_linear.push(None);
+                load_dispatch.push(None);
+            }
+        }
+        let colour_linear = colour_output
+            .map(|(_, p)| {
+                Buffer::new(
+                    self,
+                    p.linear_bytes().next_multiple_of(4),
+                    compute_usage | vk::BufferUsageFlags::TRANSFER_DST,
+                )
+            })
+            .transpose()?;
+        let colour_tile = colour_output
+            .map(|(_, p)| {
+                self.surface_dispatch(
+                    p,
+                    1,
+                    colour_linear.as_ref().unwrap().address(),
+                    readback.address(),
+                    0,
+                )
+            })
+            .transpose()?;
+        let depth_linear = depth_output
+            .map(|(_, p)| {
+                Buffer::new(
+                    self,
+                    p.linear_bytes().next_multiple_of(4),
+                    compute_usage | vk::BufferUsageFlags::TRANSFER_DST,
+                )
+            })
+            .transpose()?;
+        // The host-visible output contains guest-layout bytes, including padding.
+        if let Some((_, p)) = depth_output {
+            depth_readback = Some(Buffer::new(
+                self,
+                p.tiled_bytes().next_multiple_of(4),
+                compute_usage
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+            )?);
+        }
+        let depth_tile = depth_output
+            .map(|(_, p)| {
+                self.surface_dispatch(
+                    p,
+                    1,
+                    depth_linear.as_ref().unwrap().address(),
+                    depth_readback.as_ref().unwrap().address(),
+                    0,
+                )
+            })
+            .transpose()?;
+        // Preserve depth-before-colour publication, including overlapping guest
+        // ranges. Both dispatches gate every store on the complete status array.
+        let publications = [
+            (
+                depth_output,
+                depth_readback.as_ref(),
+                destinations[1],
+                false,
+            ),
+            (colour_output, Some(&readback), destinations[0], true),
+        ]
+        .into_iter()
+        .map(
+            |(output, buffer, destination, colour)| match (output, buffer, destination) {
+                (Some((i, plan)), Some(buffer), Some(destination)) if plan.source.is_some() => {
+                    if destination.len() != plan.tiled_bytes() {
+                        return Err("batch publication extent".into());
+                    }
+                    Ok(Some(
+                        self.surface_publication(
+                            snapshots[i]
+                                .as_ref()
+                                .ok_or("publication baseline")?
+                                .address(),
+                            buffer.address(),
+                            destination,
+                            colour,
+                            status.address(),
+                            count as u32,
+                        )?,
+                    ))
+                }
+                (_, _, Some(_)) => Err("batch publication missing imported output".into()),
+                _ => Ok(None),
+            },
+        )
+        .collect::<Result<Vec<_>, String>>()?;
         self.batch.lock().unwrap().stats.staging_us += stage_started.elapsed().as_micros() as u64;
+        let requested = std::env::var_os("OPGPU_GPU_TIMESTAMPS").is_some();
+        if requested && self.timestamp_bits == 0 {
+            return Err("GPU timestamps unavailable on graphics queue".into());
+        }
+        let timed = count != 0 && requested;
+        let timing = if timed {
+            Some(Timestamps {
+                device: self.device.clone(),
+                pool: unsafe {
+                    self.device.create_query_pool(
+                        &vk::QueryPoolCreateInfo::default()
+                            .query_type(vk::QueryType::TIMESTAMP)
+                            .query_count((count * 4 + 2) as u32),
+                        None,
+                    )
+                }
+                .map_err(err("draw timestamps"))?,
+            })
+        } else {
+            None
+        };
+        let queries = timing.as_ref().map_or(vk::QueryPool::null(), |t| t.pool);
+        let mut surface_timer = if timed {
+            Some(self.surface_timer((commands.len() * 2 + count * 32 + 8) as u32)?)
+        } else {
+            None
+        };
+        let sources: Vec<_> = commands
+            .iter()
+            .map(|c| {
+                let p = match c {
+                    Command::Load { tiling, .. } | Command::DepthLoad { tiling, .. } => {
+                        tiling.as_ref()
+                    }
+                    _ => None,
+                };
+                p.and_then(|p| p.source)
+                    .map(|source| self.surface_source_len(source))
+                    .transpose()
+            })
+            .collect::<Result<_, _>>()?;
+        let source_copies: Vec<_> = commands
+            .iter()
+            .map(|command| {
+                let source = match command {
+                    Command::Load { tiling, .. } | Command::DepthLoad { tiling, .. } => {
+                        tiling.as_ref().and_then(|p| p.source)
+                    }
+                    _ => None,
+                };
+                source
+                    .map(|source| {
+                        let mut groups: std::collections::BTreeMap<
+                            vk::Buffer,
+                            Vec<vk::BufferCopy>,
+                        > = std::collections::BTreeMap::new();
+                        for (buffer, region) in self.surface_copies(source)? {
+                            groups.entry(buffer).or_default().push(region);
+                        }
+                        Ok::<_, String>(groups.into_iter().collect::<Vec<_>>())
+                    })
+                    .transpose()
+            })
+            .collect::<Result<_, _>>()?;
+        if prefix.is_none() {
+            self.imports.lock().unwrap().stats.attachment_bytes +=
+                sources.iter().flatten().map(|s| *s as u64).sum::<u64>();
+        }
         self.commands(|d, cmd| unsafe {
+            if let Some(t) = &surface_timer {
+                t.reset(d, cmd);
+            }
+            if timed {
+                d.cmd_reset_query_pool(cmd, queries, 0, (count * 4 + 2) as u32);
+                d.cmd_write_timestamp(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    queries,
+                    (count * 4) as u32,
+                );
+            }
+            // This depth belongs to the preceding, already validated interval.
+            // Publish before the new LOAD snapshots and shader reads, even if
+            // this interval later fails. Recovery must not publish it twice.
+            if let Some(publication) = held_publication {
+                publication.record(d, cmd);
+            }
             let host = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                .src_access_mask(vk::AccessFlags::HOST_WRITE | vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(
                     vk::AccessFlags::TRANSFER_READ
                         | vk::AccessFlags::SHADER_READ
@@ -489,7 +1177,7 @@ impl Vk {
                 )];
             d.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
                 &host,
@@ -539,13 +1227,14 @@ impl Vk {
             let mut final_image = vk::Image::null();
             let mut extent = (0, 0);
             for (i, c) in commands.iter().enumerate() {
+                if redundant[i] {
+                    continue;
+                }
                 match c {
-                    Command::Upload {
-                        buffer,
-                        offset,
-                        bytes,
-                    } => {
-                        if bytes.is_empty() {
+                    Command::Upload { buffer, offset, .. }
+                    | Command::Clear { buffer, offset, .. } => {
+                        let len = c.written_range().unwrap().2;
+                        if len == 0 {
                             continue;
                         }
                         let barrier = [vk::MemoryBarrier::default()
@@ -562,16 +1251,20 @@ impl Vk {
                             &[],
                             &[],
                         );
-                        d.cmd_copy_buffer(
-                            cmd,
-                            staging.buffer,
-                            *buffer,
-                            &[vk::BufferCopy {
-                                src_offset: offsets[i] as u64,
-                                dst_offset: *offset,
-                                size: bytes.len() as u64,
-                            }],
-                        );
+                        if matches!(c, Command::Clear { .. }) {
+                            d.cmd_fill_buffer(cmd, *buffer, *offset, len as u64, 0);
+                        } else {
+                            d.cmd_copy_buffer(
+                                cmd,
+                                staging.buffer,
+                                *buffer,
+                                &[vk::BufferCopy {
+                                    src_offset: offsets[i] as u64,
+                                    dst_offset: *offset,
+                                    size: len as u64,
+                                }],
+                            );
+                        }
                         let barrier = [vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                             .dst_access_mask(
@@ -591,6 +1284,7 @@ impl Vk {
                         front,
                         scratch,
                         initialized,
+                        clear,
                         width,
                         height,
                         ..
@@ -617,11 +1311,55 @@ impl Vk {
                                 vk::AccessFlags::MEMORY_WRITE,
                             );
                         }
+                        if *clear {
+                            let range = [vk::ImageSubresourceRange::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .level_count(1)
+                                .layer_count(1)];
+                            d.cmd_clear_color_image(
+                                cmd,
+                                *front,
+                                vk::ImageLayout::GENERAL,
+                                &vk::ClearColorValue { uint32: [0; 4] },
+                                &range,
+                            );
+                            final_image = *front;
+                            extent = (*width, *height);
+                            continue;
+                        }
+                        if prefix.is_none() {
+                            if let (Some(copies), Some(snapshot)) =
+                                (source_copies[i].as_ref(), snapshots[i].as_ref())
+                            {
+                                for (source, regions) in copies {
+                                    d.cmd_copy_buffer(cmd, *source, snapshot.buffer, regions);
+                                }
+                                let b = [vk::MemoryBarrier::default()
+                                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                                d.cmd_pipeline_barrier(
+                                    cmd,
+                                    vk::PipelineStageFlags::TRANSFER,
+                                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                                    vk::DependencyFlags::empty(),
+                                    &b,
+                                    &[],
+                                    &[],
+                                );
+                            }
+                        }
                         let mut region = copy_region(*width, *height);
-                        region[0].buffer_offset = offsets[i] as u64;
+                        let source = if let Some(dispatch) = &load_dispatch[i] {
+                            dispatch.record_timed(d, cmd, surface_timer.as_mut());
+                            region[0].buffer_offset = 0;
+                            load_linear[i].as_ref().unwrap().buffer
+                        } else {
+                            region[0].buffer_offset = offsets[i] as u64;
+                            staging.buffer
+                        };
                         d.cmd_copy_buffer_to_image(
                             cmd,
-                            staging.buffer,
+                            source,
                             *front,
                             vk::ImageLayout::GENERAL,
                             &region,
@@ -631,9 +1369,9 @@ impl Vk {
                     }
                     Command::DepthLoad {
                         image,
-                        pixels: _,
                         width,
                         height,
+                        ..
                     } => {
                         image_barrier_aspect(
                             d,
@@ -644,74 +1382,123 @@ impl Vk {
                             vk::AccessFlags::empty(),
                             vk::AccessFlags::TRANSFER_WRITE,
                         );
+                        if prefix.is_none() {
+                            if let (Some(copies), Some(snapshot)) =
+                                (source_copies[i].as_ref(), snapshots[i].as_ref())
+                            {
+                                for (source, regions) in copies {
+                                    d.cmd_copy_buffer(cmd, *source, snapshot.buffer, regions);
+                                }
+                                let b = [vk::MemoryBarrier::default()
+                                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                                d.cmd_pipeline_barrier(
+                                    cmd,
+                                    vk::PipelineStageFlags::TRANSFER,
+                                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                                    vk::DependencyFlags::empty(),
+                                    &b,
+                                    &[],
+                                    &[],
+                                );
+                            }
+                        }
                         let mut regions =
                             copy_region_aspect(*width, *height, vk::ImageAspectFlags::DEPTH);
-                        regions[0].buffer_offset = offsets[i] as u64;
+                        let source = if let Some(dispatch) = &load_dispatch[i] {
+                            dispatch.record_timed(d, cmd, surface_timer.as_mut());
+                            regions[0].buffer_offset = 0;
+                            load_linear[i].as_ref().unwrap().buffer
+                        } else {
+                            regions[0].buffer_offset = offsets[i] as u64;
+                            staging.buffer
+                        };
                         d.cmd_copy_buffer_to_image(
                             cmd,
-                            staging.buffer,
+                            source,
                             *image,
                             vk::ImageLayout::GENERAL,
                             &regions,
                         );
                     }
-                    Command::Draw {
-                        prepared,
-                        source,
-                        image,
-                        renderpass,
-                        framebuffer,
-                        width,
-                        height,
-                        status: (heap, offset),
-                        depth_image,
-                    } => {
-                        if prefix == Some(draw) {
-                            break;
+                    Command::Draw { .. } => {
+                        let Some(g) = group_at[i] else {
+                            continue;
+                        };
+                        let indices = &groups[g];
+                        let Command::Draw { source, .. } = &commands[indices[0]] else {
+                            unreachable!()
+                        };
+                        // Admission still uses front/scratch handles. Choose the
+                        // final draw's destination so commit and recovery retain
+                        // exactly their existing meaning; even groups draw in place.
+                        let Command::Draw {
+                            image,
+                            renderpass,
+                            framebuffer,
+                            width,
+                            height,
+                            depth_image,
+                            ..
+                        } = &commands[*indices.last().unwrap()]
+                        else {
+                            unreachable!()
+                        };
+                        for &index in indices {
+                            let Command::Draw { prepared, .. } = &commands[index] else {
+                                unreachable!()
+                            };
+                            if let Some(textures) = &prepared.textures {
+                                textures.uploads_timed(
+                                    d,
+                                    cmd,
+                                    &mut seen_textures,
+                                    surface_timer.as_mut(),
+                                );
+                            }
                         }
-                        if let Some(textures) = &prepared.textures {
-                            textures.uploads(d, cmd, &mut seen_textures);
+                        if source != image {
+                            image_barrier(
+                                d,
+                                cmd,
+                                *source,
+                                vk::ImageLayout::GENERAL,
+                                vk::AccessFlags::MEMORY_WRITE,
+                                vk::AccessFlags::TRANSFER_READ,
+                            );
+                            image_barrier(
+                                d,
+                                cmd,
+                                *image,
+                                vk::ImageLayout::GENERAL,
+                                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                                vk::AccessFlags::TRANSFER_WRITE,
+                            );
+                            let sub = vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1);
+                            d.cmd_copy_image(
+                                cmd,
+                                *source,
+                                vk::ImageLayout::GENERAL,
+                                *image,
+                                vk::ImageLayout::GENERAL,
+                                &[vk::ImageCopy::default()
+                                    .src_subresource(sub)
+                                    .dst_subresource(sub)
+                                    .extent(vk::Extent3D {
+                                        width: *width,
+                                        height: *height,
+                                        depth: 1,
+                                    })],
+                            );
                         }
                         image_barrier(
                             d,
                             cmd,
-                            *source,
+                            *image,
                             vk::ImageLayout::GENERAL,
                             vk::AccessFlags::MEMORY_WRITE,
-                            vk::AccessFlags::TRANSFER_READ,
-                        );
-                        image_barrier(
-                            d,
-                            cmd,
-                            *image,
-                            vk::ImageLayout::GENERAL,
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                            vk::AccessFlags::TRANSFER_WRITE,
-                        );
-                        let sub = vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .layer_count(1);
-                        d.cmd_copy_image(
-                            cmd,
-                            *source,
-                            vk::ImageLayout::GENERAL,
-                            *image,
-                            vk::ImageLayout::GENERAL,
-                            &[vk::ImageCopy::default()
-                                .src_subresource(sub)
-                                .dst_subresource(sub)
-                                .extent(vk::Extent3D {
-                                    width: *width,
-                                    height: *height,
-                                    depth: 1,
-                                })],
-                        );
-                        image_barrier(
-                            d,
-                            cmd,
-                            *image,
-                            vk::ImageLayout::GENERAL,
-                            vk::AccessFlags::TRANSFER_WRITE,
                             vk::AccessFlags::COLOR_ATTACHMENT_READ
                                 | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
                         );
@@ -727,6 +1514,34 @@ impl Vk {
                                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
                             );
                         }
+                        // Texture snapshots and guest reads are immutable until
+                        // publication. All producers may run before this pass.
+                        for (n, &index) in indices.iter().enumerate() {
+                            let Command::Draw { prepared, .. } = &commands[index] else {
+                                unreachable!()
+                            };
+                            if timed {
+                                d.cmd_write_timestamp(
+                                    cmd,
+                                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                                    queries,
+                                    ((draw + n) * 4) as u32,
+                                );
+                            }
+                            prepared.record_vertex_prepass_push(d, cmd, &pushes[index]);
+                            if timed {
+                                d.cmd_write_timestamp(
+                                    cmd,
+                                    if prepared.vertex_prepass.is_some() {
+                                        vk::PipelineStageFlags::BOTTOM_OF_PIPE
+                                    } else {
+                                        vk::PipelineStageFlags::TOP_OF_PIPE
+                                    },
+                                    queries,
+                                    ((draw + n) * 4 + 1) as u32,
+                                );
+                            }
+                        }
                         let area = vk::Rect2D {
                             offset: vk::Offset2D::default(),
                             extent: vk::Extent2D {
@@ -734,6 +1549,14 @@ impl Vk {
                                 height: *height,
                             },
                         };
+                        if timed {
+                            d.cmd_write_timestamp(
+                                cmd,
+                                vk::PipelineStageFlags::TOP_OF_PIPE,
+                                queries,
+                                (draw * 4 + 2) as u32,
+                            );
+                        }
                         d.cmd_begin_render_pass(
                             cmd,
                             &vk::RenderPassBeginInfo::default()
@@ -742,8 +1565,37 @@ impl Vk {
                                 .render_area(area),
                             vk::SubpassContents::INLINE,
                         );
-                        prepared.record(d, cmd);
+                        for (n, &index) in indices.iter().enumerate() {
+                            let Command::Draw { prepared, .. } = &commands[index] else {
+                                unreachable!()
+                            };
+                            if timed && n != 0 {
+                                d.cmd_write_timestamp(
+                                    cmd,
+                                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                                    queries,
+                                    ((draw + n) * 4 + 2) as u32,
+                                );
+                            }
+                            prepared.record_push(d, cmd, &pushes[index]);
+                            if timed && n + 1 != indices.len() {
+                                d.cmd_write_timestamp(
+                                    cmd,
+                                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                    queries,
+                                    ((draw + n) * 4 + 3) as u32,
+                                );
+                            }
+                        }
                         d.cmd_end_render_pass(cmd);
+                        if timed {
+                            d.cmd_write_timestamp(
+                                cmd,
+                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                queries,
+                                ((draw + indices.len() - 1) * 4 + 3) as u32,
+                            );
+                        }
                         let barrier = [vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                             .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
@@ -756,37 +1608,62 @@ impl Vk {
                             &[],
                             &[],
                         );
-                        d.cmd_copy_buffer(
-                            cmd,
-                            *heap,
-                            status.buffer,
-                            &[vk::BufferCopy {
-                                src_offset: *offset,
-                                dst_offset: (draw * 4) as u64,
+                        // Separate status words survive until the end of the
+                        // pass. No per-draw status copy or reset splits the encoder.
+                        let mut copies = Vec::new();
+                        for (n, &index) in indices.iter().enumerate() {
+                            let Command::Draw {
+                                prepared,
+                                status: (heap, offset),
+                                ..
+                            } = &commands[index]
+                            else {
+                                unreachable!()
+                            };
+                            let private = prepared.launch.is_some();
+                            let region = vk::BufferCopy {
+                                src_offset: if private {
+                                    // Status need not be the first word for public backend callers.
+                                    u64::from_le_bytes(pushes[index][8..16].try_into().unwrap())
+                                        - staging.address
+                                } else {
+                                    *offset
+                                },
+                                dst_offset: ((draw + n) * 4) as u64,
                                 size: 4,
-                            }],
-                        );
-                        draw += 1;
+                            };
+                            if private {
+                                copies.push(region);
+                            } else {
+                                d.cmd_copy_buffer(cmd, *heap, status.buffer, &[region]);
+                            }
+                        }
+                        if !copies.is_empty() {
+                            d.cmd_copy_buffer(cmd, staging.buffer, status.buffer, &copies);
+                        }
+                        draw += indices.len();
                         final_image = *image;
                         extent = (*width, *height);
                     }
                 }
             }
-            image_barrier(
-                d,
-                cmd,
-                final_image,
-                vk::ImageLayout::GENERAL,
-                vk::AccessFlags::MEMORY_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-            );
-            d.cmd_copy_image_to_buffer(
-                cmd,
-                final_image,
-                vk::ImageLayout::GENERAL,
-                readback.buffer,
-                &copy_region(extent.0, extent.1),
-            );
+            if !pixels.is_empty() || imported_colour.is_some() {
+                image_barrier(
+                    d,
+                    cmd,
+                    final_image,
+                    vk::ImageLayout::GENERAL,
+                    vk::AccessFlags::MEMORY_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                );
+                d.cmd_copy_image_to_buffer(
+                    cmd,
+                    final_image,
+                    vk::ImageLayout::GENERAL,
+                    colour_linear.as_ref().map_or(readback.buffer, |b| b.buffer),
+                    &copy_region(extent.0, extent.1),
+                );
+            }
             if let (Some((image, w, h)), Some(readback)) = (depth, depth_readback.as_ref()) {
                 image_barrier_aspect(
                     d,
@@ -801,23 +1678,126 @@ impl Vk {
                     cmd,
                     image,
                     vk::ImageLayout::GENERAL,
-                    readback.buffer,
+                    depth_linear.as_ref().map_or(readback.buffer, |b| b.buffer),
                     &copy_region_aspect(w, h, vk::ImageAspectFlags::DEPTH),
                 );
             }
+            for ((output, dispatch), buffer) in [
+                (colour_output, colour_tile.as_ref(), Some(&readback)),
+                (depth_output, depth_tile.as_ref(), depth_readback.as_ref()),
+            ]
+            .into_iter()
+            .map(|(a, b, c)| ((a, b), c))
+            {
+                if let (Some((i, plan)), Some(dispatch), Some(buffer)) = (output, dispatch, buffer)
+                {
+                    d.cmd_copy_buffer(
+                        cmd,
+                        snapshots[i].as_ref().map_or(staging.buffer, |b| b.buffer),
+                        buffer.buffer,
+                        &[vk::BufferCopy {
+                            src_offset: if snapshots[i].is_some() {
+                                0
+                            } else {
+                                offsets[i] as u64
+                            },
+                            dst_offset: 0,
+                            size: plan.tiled_bytes().next_multiple_of(4) as u64,
+                        }],
+                    );
+                    let b = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        )];
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &b,
+                        &[],
+                        &[],
+                    );
+                    dispatch.record_timed(d, cmd, surface_timer.as_mut());
+                }
+            }
+            for publication in publications.iter().flatten() {
+                publication.record(d, cmd);
+            }
             let host = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ)];
             d.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
                 &host,
                 &[],
                 &[],
             );
+            if timed {
+                d.cmd_write_timestamp(
+                    cmd,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    queries,
+                    (count * 4 + 1) as u32,
+                );
+            }
         })?;
+        if let Some(t) = surface_timer {
+            t.finish()?;
+        }
+        if timed {
+            let executed = prefix.unwrap_or(count).min(count);
+            let mut ticks = vec![0u64; executed * 4 + 2];
+            if !ticks.is_empty() {
+                unsafe {
+                    self.device.get_query_pool_results(
+                        queries,
+                        0,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64,
+                    )
+                }
+                .map_err(err("draw timestamp results"))?;
+                let mask = u64::MAX >> (64 - self.timestamp_bits);
+                let mut total = 0;
+                for (draw, pair) in ticks[..executed * 4].chunks_exact(4).enumerate() {
+                    let prepass_ns = ((pair[1].wrapping_sub(pair[0]) & mask) as f64
+                        * self.limits.timestamp_period as f64)
+                        as u64;
+                    let raster_ns = ((pair[3].wrapping_sub(pair[2]) & mask) as f64
+                        * self.limits.timestamp_period as f64)
+                        as u64;
+                    let ns = prepass_ns + raster_ns;
+                    total += ns;
+                    let Command::Draw {
+                        prepared,
+                        width,
+                        height,
+                        ..
+                    } = commands
+                        .iter()
+                        .filter(|c| matches!(c, Command::Draw { .. }))
+                        .nth(draw)
+                        .unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    eprintln!("opgpu: phase=gpu_draw batch={} draw={draw} pipeline={:?} profile_key={:016x} guest_key={:016x} vertices={} instances={} extent={}x{} recovery={} gpu_ns={ns} prepass_ns={prepass_ns} raster_ns={raster_ns}",
+                        self.phase_stats().batches, prepared.pipeline, prepared.profile_key, prepared.guest_key, prepared.count, prepared.instances, width, height, prefix.is_some());
+                }
+                let batch_ns = ((ticks[executed * 4 + 1].wrapping_sub(ticks[executed * 4]) & mask)
+                    as f64
+                    * self.limits.timestamp_period as f64) as u64;
+                eprintln!("opgpu: phase=gpu_batch batch={} recovery={} draws={executed} gpu_ns={batch_ns}",self.phase_stats().batches,prefix.is_some());
+                let mut batch = self.batch.lock().unwrap();
+                batch.stats.gpu_draw_ns += total;
+                batch.stats.gpu_batch_ns += batch_ns;
+            }
+        }
         for c in commands {
             if let Command::Draw { prepared, .. } = c {
                 if let Some(textures) = &prepared.textures {
@@ -826,24 +1806,30 @@ impl Vk {
             }
         }
         let read_started = std::time::Instant::now();
-        readback.read(0, pixels)?;
+        if imported_colour.is_none() {
+            readback.read(0, pixels)?;
+        }
         let mut bytes = vec![0; count * 4];
         status.read(0, &mut bytes)?;
-        let depth_pixels = if let Some((_, w, h)) = depth {
-            let mut p = vec![0; w as usize * h as usize * 2];
+        let imported_depth = depth_output.is_some_and(|(_, p)| p.source.is_some());
+        let depth_pixels = if let Some((_, w, h)) = depth.filter(|_| !imported_depth) {
+            let mut p =
+                vec![0; depth_output.map_or(w as usize * h as usize * 2, |(_, p)| p.tiled_bytes())];
             depth_readback.as_mut().unwrap().read(0, &mut p)?;
             Some(p)
         } else {
             None
         };
         self.batch.lock().unwrap().stats.readback_us += read_started.elapsed().as_micros() as u64;
-        Ok((
-            bytes
+        Ok(Execution {
+            flags: bytes
                 .chunks_exact(4)
                 .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
                 .collect(),
-            depth_pixels,
-        ))
+            depth: depth_pixels,
+            colour_gpu: imported_colour.map(|_| readback),
+            depth_gpu: if imported_depth { depth_readback } else { None },
+        })
     }
 }
 
@@ -854,6 +1840,8 @@ mod tests {
     fn draw() -> Command {
         Command::Draw {
             prepared: Prepared {
+                profile_key: 0,
+                guest_key: 0,
                 textures: None,
                 pipeline: vk::Pipeline::null(),
                 layout: vk::PipelineLayout::null(),
@@ -862,6 +1850,8 @@ mod tests {
                 push: [0; 96],
                 count: 3,
                 instances: 1,
+                vertex_prepass: None,
+                launch: None,
             },
             source: vk::Image::null(),
             image: vk::Image::null(),
@@ -873,11 +1863,148 @@ mod tests {
             depth_image: None,
         }
     }
+    fn private_draw(reverse: bool, depth: bool) -> Command {
+        let mut c = draw();
+        if let Command::Draw {
+            prepared,
+            source,
+            image,
+            depth_image,
+            ..
+        } = &mut c
+        {
+            prepared.launch = Some(LaunchSnapshot {
+                bytes: vec![0; 160],
+                address: 1024,
+                fixups: vec![],
+            });
+            *source = vk::Image::from_raw(if reverse { 2 } else { 1 });
+            *image = vk::Image::from_raw(if reverse { 1 } else { 2 });
+            *depth_image = depth.then(|| vk::Image::from_raw(3));
+        }
+        c
+    }
+    #[test]
+    fn pass_groups_keep_heap_changes_depth_and_legacy_boundaries() {
+        let commands = vec![
+            clear(0, 16384),
+            private_draw(false, false),
+            clear(0, 16384),
+            private_draw(true, false),
+            // A subset upload of identical zero bytes is safe too.
+            upload(64, 16, 0),
+            private_draw(false, false),
+            // A real guest/mirror change must finish the pass first.
+            upload(64, 16, 7),
+            private_draw(true, false),
+            private_draw(false, true),
+            private_draw(true, true),
+            draw(),
+            clear(0, 16384),
+            private_draw(false, false),
+        ];
+        let redundant = redundant_writes(&commands);
+        assert!(redundant[2] && redundant[4]);
+        assert!(!redundant[6] && !redundant[11]);
+        assert_eq!(
+            render_groups(&commands, &redundant),
+            vec![vec![1, 3, 5], vec![7], vec![8, 9], vec![10], vec![12]]
+        );
+        // Prefix recovery replans against its own final committed image. The
+        // speculative group's choice of destination must not survive truncation.
+        assert_eq!(
+            render_groups(&commands[..4], &redundant[..4]),
+            vec![vec![1, 3]]
+        );
+        assert_eq!(
+            render_groups(&commands[..3], &redundant[..3]),
+            vec![vec![1]]
+        );
+        let uncommitted = vec![private_draw(false, false), private_draw(false, false)];
+        assert_eq!(
+            render_groups(&uncommitted, &[false; 2]),
+            vec![vec![0], vec![1]]
+        );
+    }
+    #[test]
+    fn redundant_uploads_require_exact_bytes_and_no_overlapping_write() {
+        let commands = vec![
+            upload(0, 32, 9),
+            upload(8, 8, 9),
+            upload(16, 8, 3),
+            upload(8, 8, 9),
+            clear(64, 32),
+            upload(72, 8, 0),
+            upload(72, 8, 1),
+            clear(64, 32),
+        ];
+        assert_eq!(
+            redundant_writes(&commands),
+            vec![false, true, false, false, false, true, false, false]
+        );
+    }
+    #[test]
+    fn launch_relocation_only_changes_private_pointers() {
+        let launch = LaunchSnapshot {
+            bytes: vec![0; 160],
+            address: 1024,
+            fixups: vec![(144, 152)],
+        };
+        let mut push = [0; 96];
+        for at in [8, 16, 24, 40, 48, 80, 88] {
+            push[at..at + 8].copy_from_slice(&(1024u64 + at as u64).to_le_bytes());
+        }
+        for at in [0, 56, 64, 72] {
+            push[at..at + 8].copy_from_slice(&777u64.to_le_bytes());
+        }
+        let relocated = launch.relocate(8192, &mut push).unwrap();
+        for at in [8, 16, 24, 40, 48, 80, 88] {
+            assert_eq!(
+                u64::from_le_bytes(push[at..at + 8].try_into().unwrap()),
+                8192 + at as u64
+            );
+        }
+        for at in [0, 56, 64, 72] {
+            assert_eq!(&push[at..at + 8], &777u64.to_le_bytes());
+        }
+        assert_eq!(&relocated[144..152], &8344u64.to_le_bytes());
+        assert!(launch.bytes.iter().all(|v| *v == 0));
+        push[8..16].copy_from_slice(&999u64.to_le_bytes());
+        assert!(launch.relocate(8192, &mut push).is_err());
+        let malformed = LaunchSnapshot {
+            bytes: vec![0; 16],
+            address: 1024,
+            fixups: vec![(12, 0)],
+        };
+        assert!(malformed.relocate(8192, &mut push).is_err());
+    }
     fn upload(offset: u64, len: usize, value: u8) -> Command {
         Command::Upload {
             buffer: vk::Buffer::from_raw(1),
             offset,
             bytes: vec![value; len],
+        }
+    }
+    fn clear(offset: u64, len: usize) -> Command {
+        Command::Clear {
+            buffer: vk::Buffer::from_raw(1),
+            offset,
+            len,
+        }
+    }
+    fn apply_writes(bytes: &mut [u8], commands: &[Command]) {
+        for c in commands {
+            match c {
+                Command::Upload {
+                    offset,
+                    bytes: data,
+                    ..
+                } => bytes[*offset as usize..*offset as usize + data.len()].copy_from_slice(data),
+                Command::Clear { offset, len, .. } => {
+                    bytes[*offset as usize..*offset as usize + len].fill(0)
+                }
+                _ => {}
+            }
         }
     }
     #[test]
@@ -993,5 +2120,64 @@ mod tests {
             apply(&mut actual, prefix);
             assert_eq!(actual, expected, "prefix={prefix}");
         }
+    }
+    #[test]
+    fn zero_fills_preserve_prefix_replay_and_cancelled_write_invalidation() {
+        let commands = vec![
+            clear(0, 8),
+            upload(4, 4, 1),
+            draw(),
+            clear(4, 12),
+            upload(20, 8, 2),
+            draw(),
+            upload(0, 4, 3),
+            clear(24, 12),
+            draw(),
+        ];
+        let ranges = backup_ranges(&commands);
+        assert_eq!(
+            ranges,
+            [
+                (vk::Buffer::from_raw(1), 8, 16),
+                (vk::Buffer::from_raw(1), 20, 36)
+            ]
+        );
+        let initial = vec![0xa5; 64];
+        for prefix in 0..3 {
+            let end = commands
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| matches!(c, Command::Draw { .. }))
+                .nth(prefix)
+                .unwrap()
+                .0;
+            let mut expected = initial.clone();
+            apply_writes(&mut expected, &commands[..end]);
+            let mut recovered = initial.clone();
+            apply_writes(&mut recovered, &commands);
+            for &(_, lo, hi) in &ranges {
+                recovered[lo as usize..hi as usize]
+                    .copy_from_slice(&initial[lo as usize..hi as usize]);
+            }
+            apply_writes(&mut recovered, &commands[..end]);
+            assert_eq!(recovered, expected, "prefix={prefix}");
+            // Reconcile the CPU's final canonical bytes after cancelling the
+            // suffix. A cancelled fill invalidates residency just like a copy.
+            let mut canonical = initial.clone();
+            apply_writes(&mut canonical, &commands);
+            for (_, offset, len) in upload_ranges(&commands[end..]) {
+                let at = offset as usize;
+                recovered[at..at + len].copy_from_slice(&canonical[at..at + len]);
+            }
+            assert_eq!(recovered, canonical, "invalidation prefix={prefix}");
+        }
+        let tail = [clear(4096, 16384), upload(32, 4, 7)];
+        assert_eq!(
+            upload_ranges(&tail).collect::<Vec<_>>(),
+            [
+                (vk::Buffer::from_raw(1), 4096, 16384),
+                (vk::Buffer::from_raw(1), 32, 4)
+            ]
+        );
     }
 }

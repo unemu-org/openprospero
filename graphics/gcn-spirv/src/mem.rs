@@ -79,6 +79,17 @@ pub const PAGE_WRITE: u64 = 2;
 /// nonzero address must point at a table or page of the layout (the executor's contract:
 /// the walk cannot check that).
 pub fn map_walk(s: &mut Spv, root: Word, va: Word, write: bool) -> R<Word> {
+    walk(s, root, va, write, PAGE_BITS)
+}
+
+/// Graphics runtime variant: 4 KiB translation granules admit fragmented host
+/// pages without changing guest VM page sizes or permissions. L1 still covers
+/// 64 MiB per entry; each L2 has 16384 entries. Frames are 4 KiB aligned.
+pub fn map_walk_4k(s: &mut Spv, root: Word, va: Word, write: bool) -> R<Word> {
+    walk(s, root, va, write, 12)
+}
+
+fn walk(s: &mut Spv, root: Word, va: Word, write: bool, page_bits: u32) -> R<Word> {
     let u64 = s.u64();
     let k = |s: &mut Spv, v: u64| s.u64c(v);
     let k40 = k(s, u64::from(VA_BITS));
@@ -101,9 +112,9 @@ pub fn map_walk(s: &mut Spv, root: Word, va: Word, write: bool) -> R<Word> {
     let e1 = s.and(u64, e1, m7)?;
     let has1 = s.cmp(Op::INotEqual, e1, z)?;
     let l2 = s.select(u64, has1, e1, root)?;
-    let kp = k(s, u64::from(PAGE_BITS));
+    let kp = k(s, u64::from(page_bits));
     let i2 = s.shr(u64, va, kp)?;
-    let m2 = k(s, L2_ENTRIES - 1);
+    let m2 = k(s, (1 << (26 - page_bits)) - 1);
     let i2 = s.and(u64, i2, m2)?;
     let o2 = s.shl(u64, i2, k3)?;
     let a2 = s.add(u64, l2, o2)?;
@@ -114,16 +125,17 @@ pub fn map_walk(s: &mut Spv, root: Word, va: Word, write: bool) -> R<Word> {
     let bt = s.t.bool;
     let ok = s.op2(Op::LogicalAnd, bt, in_va, has1)?;
     let ok = s.op2(Op::LogicalAnd, bt, ok, allowed)?;
-    // The frame is 16 KiB aligned: bits 0-1 are the permissions, bits 2-13 must be zero
+    // The frame is aligned to the translation granule. Bits 0-1 are permissions;
+    // the remaining low bits must be zero
     // and are ignored (review round 3, C3: masked with !3 only, `PAGE | 4` and offset 0x3ffc
     // reached the next page).
-    let low = k(s, (1 << PAGE_BITS) - 1);
+    let low = k(s, (1 << page_bits) - 1);
     let frame = s.not(u64, low)?;
     let page = s.and(u64, e2, frame)?;
     // A page entry with permission bits and frame 0 maps nothing (review round 2, B3).
     let has2 = s.cmp(Op::INotEqual, page, z)?;
     let ok = s.op2(Op::LogicalAnd, bt, ok, has2)?;
-    let mo = k(s, (1 << PAGE_BITS) - 1);
+    let mo = k(s, (1 << page_bits) - 1);
     let off = s.and(u64, va, mo)?;
     let addr = s.add(u64, page, off)?;
     s.select(u64, ok, addr, z)
@@ -1053,6 +1065,175 @@ fn load_component32(
     Ok(value)
 }
 
+// Formatted 32-bit XY/XYZ/XYZW loads share descriptor decoding, the formatted
+// access bounds and the 64-bit base+soffset addition. Preserve component order,
+// wrapped/swizzled offsets, witnesses and first-unmapped-component termination.
+fn load_vector32(
+    c: &mut Ctx,
+    o: usize,
+    words: [Word; 4],
+    slot: u8,
+    idxen: bool,
+    index: Word,
+    off: Word,
+    soff: Word,
+    n: u32,
+    width: u32,
+    guard: Word,
+) -> CResult<Vec<Word>> {
+    let (s, host) = (&mut c.s, &mut c.abi);
+    let t = s.t.u32;
+    let v4 = s.b.type_vector(t, 4);
+    let result_ty = s.b.type_struct([v4, t]);
+    let zero = s.u32c(0);
+    let one = s.u32c(1);
+    let zero_vector = s.b.constant_composite(v4, [zero; 4]);
+    let empty = s.b.constant_composite(result_ty, [zero_vector, zero]);
+    let bad = s.b.constant_composite(result_ty, [zero_vector, one]);
+    let mut args: Vec<_> = words
+        .into_iter()
+        .chain([index, off, soff])
+        .map(|v| (t, v))
+        .collect();
+    args.push((s.t.bool, guard));
+    let result = s
+        .helper(
+            &format!("buffer_vector32_{slot}_{idxen}_{n}"),
+            result_ty,
+            &args,
+            |s, p| {
+                let v = VSharp::from_words(s, p[..4].try_into().unwrap())?;
+                let len = s.u32c(n * 4);
+                let inr = in_range_body(
+                    s,
+                    v.num_records,
+                    v.stride,
+                    v.add_tid,
+                    p[4],
+                    p[5],
+                    p[6],
+                    idxen,
+                    len,
+                )?;
+                let go = and(s, p[7], inr)?;
+                let head = s.label();
+                let (read, done) = (s.b.id(), s.b.id());
+                s.b.selection_merge(done, rspirv::spirv::SelectionControl::NONE)?;
+                s.b.branch_conditional(go, read, done, [])?;
+                s.b.begin_block(Some(read))?;
+                let wide = s.u64();
+                let soff = s.op1(Op::UConvert, wide, p[6])?;
+                let base = s.add(wide, v.base, soff)?;
+                // A plain strided vector needs one contiguous span check, not
+                // three/four independent descriptor decodes and VA walks.
+                // Keep the ordered scalar path for swizzle, offset wrap, holes,
+                // feedback aliases, and ABIs that do not supply this hint.
+                let linear = s.op2(Op::IMul, t, p[4], v.stride)?;
+                let linear = s.add(t, linear, p[5])?;
+                let offset = s.op1(Op::UConvert, wide, linear)?;
+                let va = s.add(wide, base, offset)?;
+                let va = align4(s, va)?;
+                // MSL uint3 has uint4 size/alignment. Prove its padded span
+                // too; four-byte-aligned or exact-tail vectors use scalar loads.
+                let vector_bytes = if n == 2 { 8 } else { 16 };
+                if let Some(address) = host.buffer_block(s, va, vector_bytes, slot)? {
+                    let is_linear = s.cmp(Op::IEqual, v.swizzle, zero)?;
+                    let last = s.u32c(u32::MAX - (n - 1) * 4);
+                    let no_wrap = s.cmp(Op::ULessThanEqual, linear, last)?;
+                    let eligible = and(s, is_linear, no_wrap)?;
+                    let mapped = s.nz64(address)?;
+                    let alignment_mask = s.u64c(u64::from(vector_bytes - 1));
+                    let low = s.op2(Op::BitwiseAnd, wide, address, alignment_mask)?;
+                    let wide_zero = s.u64c(0);
+                    let aligned = s.cmp(Op::IEqual, low, wide_zero)?;
+                    let fast = and(s, eligible, mapped)?;
+                    let fast = and(s, fast, aligned)?;
+                    let (load, slow) = (s.b.id(), s.b.id());
+                    s.b.selection_merge(slow, rspirv::spirv::SelectionControl::NONE)?;
+                    s.b.branch_conditional(fast, load, slow, [])?;
+                    s.b.begin_block(Some(load))?;
+                    for k in 0..n {
+                        let step = s.u64c(u64::from(k * 4));
+                        let word = s.add(wide, va, step)?;
+                        let mask = s.u32c(15);
+                        host.mem_witness(s, word, mask, false)?;
+                    }
+                    let _ = s.physical();
+                    let vector_ty = s.b.type_vector(t, n);
+                    let pointer_ty = s.b.type_pointer(
+                        None,
+                        rspirv::spirv::StorageClass::PhysicalStorageBuffer,
+                        vector_ty,
+                    );
+                    let pointer = s.op1(Op::ConvertUToPtr, pointer_ty, address)?;
+                    let loaded = s.b.load(
+                        vector_ty,
+                        None,
+                        pointer,
+                        Some(rspirv::spirv::MemoryAccess::ALIGNED),
+                        [rspirv::dr::Operand::LiteralBit32(vector_bytes)],
+                    )?;
+                    let mut values = [zero; 4];
+                    for k in 0..n {
+                        values[k as usize] = s.b.composite_extract(t, None, loaded, [k])?;
+                    }
+                    let vector = s.b.composite_construct(v4, None, values)?;
+                    let result = s.b.composite_construct(result_ty, None, [vector, zero])?;
+                    s.b.ret_value(result)?;
+                    s.b.begin_block(Some(slow))?;
+                }
+                let mut values = [zero; 4];
+                for k in 0..n {
+                    let step = s.u32c(k * 4);
+                    let off = s.add(t, p[5], step)?;
+                    let offset = buffer_offset_body(
+                        s,
+                        v.index_stride,
+                        v.element_size,
+                        v.stride,
+                        v.swizzle,
+                        p[4],
+                        off,
+                    )?;
+                    let offset = s.op1(Op::UConvert, wide, offset)?;
+                    let va = s.add(wide, base, offset)?;
+                    let va = align4(s, va)?;
+                    let address = host.buffer_word(s, va, Access::Read, slot)?;
+                    let mapped = s.nz64(address)?;
+                    let (load, missing, merge) = (s.b.id(), s.b.id(), s.b.id());
+                    s.b.selection_merge(merge, rspirv::spirv::SelectionControl::NONE)?;
+                    s.b.branch_conditional(mapped, load, missing, [])?;
+                    s.b.begin_block(Some(missing))?;
+                    s.b.ret_value(bad)?;
+                    s.b.begin_block(Some(load))?;
+                    let mask = s.u32c(15);
+                    host.mem_witness(s, va, mask, false)?;
+                    values[k as usize] = s.load_u32_at(address)?;
+                    s.b.branch(merge)?;
+                    s.b.begin_block(Some(merge))?;
+                }
+                let vector = s.b.composite_construct(v4, None, values)?;
+                let value = s.b.composite_construct(result_ty, None, [vector, zero])?;
+                let tail = s.label();
+                s.b.branch(done)?;
+                s.b.begin_block(Some(done))?;
+                s.b.phi(result_ty, None, [(value, tail), (empty, head)])
+                    .map_err(crate::abi::AbiError::from)
+            },
+        )
+        .map_err(abi(Some(o)))?;
+    let bad = c.s.b.composite_extract(t, None, result, [1])?;
+    let bad = c.s.nz(bad)?;
+    c.fault_stop(Fault::Memory, o, bad)?;
+    (0..width)
+        .map(|k| {
+            c.s.b
+                .composite_extract(t, None, result, [0, k])
+                .map_err(Into::into)
+        })
+        .collect()
+}
+
 /// SMRD (guide chapter 7; `interp/vmem.rs` `smrd`), then the barrier of rule R-M7.
 pub(crate) fn smrd(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     smrd_load(c, o, i)?;
@@ -1391,7 +1572,22 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     let elem = s.op2(Op::IMul, u32, bytes_per, ncomp)?;
     let is32 = eq(s, bits, 32)?;
     let mut regs = Vec::new();
-    for k in 0..width {
+    let vector = if !store && width <= 4 {
+        if let Kind::Typed { bits: 32, n, .. } = kind {
+            n > 1
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if vector {
+        let Kind::Typed { n, .. } = kind else {
+            unreachable!()
+        };
+        regs = load_vector32(c, o, v.words, srsrc, idxen, index, off, soff, n, width, go)?;
+    }
+    for k in 0..if vector { 0 } else { width } {
         let s = &mut c.s;
         let kk = s.u32c(k);
         let present = s.cmp(Op::ULessThan, kk, ncomp)?;

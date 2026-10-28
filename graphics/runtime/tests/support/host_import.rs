@@ -1,0 +1,828 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Public authored fixtures only. Run separately from the original 56 gates.
+use super::*;
+use opgpu_runtime::{
+    dump::{self, Dump, Record},
+    Backing, Fault,
+};
+use std::{cell::RefCell, rc::Rc};
+#[derive(Clone)]
+struct Shared(Rc<RefCell<shared_ram::SharedRam>>);
+impl Backing for Shared {
+    fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+        self.0.borrow().shared_regions()
+    }
+
+    fn check(&self, id: u32, off: u64, len: usize, w: bool) -> Result<(), String> {
+        self.0.borrow().check(id, off, len, w)
+    }
+    fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+        self.0.borrow().read(id, off, out)
+    }
+    fn read_changed(&self, id: u32, off: u64, out: &mut [u8]) -> Result<bool, String> {
+        self.0.borrow().read_changed(id, off, out)
+    }
+    fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+        self.0.borrow_mut().write(id, off, bytes)
+    }
+    fn shared_region(&self, id: u32, off: u64, len: usize) -> Option<opgpu_vulkan::SharedRegion> {
+        self.0.borrow().shared_region(id, off, len)
+    }
+    fn write_release(&mut self, spans: &[(u32, u64, usize)], bytes: &[u8]) -> Result<(), String> {
+        self.0.borrow_mut().write_release(spans, bytes)
+    }
+    fn publish(&mut self) -> Result<(), String> {
+        self.0.borrow_mut().publish()
+    }
+}
+fn capability() -> bool {
+    let gpu = opgpu_vulkan::Vk::new().unwrap();
+    let report = gpu
+        .host_import_probe()
+        .expect("required host import alias probe failed on supported hardware");
+    eprintln!("host_import_gate device={:?} {report}", gpu.name);
+    report.contains("supported=true")
+}
+fn regions(dump: &Dump) -> Vec<(u32, u64, Vec<u8>)> {
+    dump.records
+        .iter()
+        .filter_map(|r| {
+            if let Record::Page { id, offset, bytes } = r {
+                Some((*id, *offset, bytes.clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+fn memory(dump: &Dump) -> Shared {
+    Shared(Rc::new(RefCell::new(shared_ram::SharedRam::new(&regions(
+        dump,
+    )))))
+}
+fn bytes(pages: &Shared, ranges: &[(u32, u64, Vec<u8>)]) -> Vec<Vec<u8>> {
+    ranges
+        .iter()
+        .map(|(id, off, data)| {
+            let mut out = vec![0; data.len()];
+            pages.read(*id, *off, &mut out).unwrap();
+            out
+        })
+        .collect()
+}
+struct Observer {
+    pages: Shared,
+    ranges: Vec<(u32, u64, Vec<u8>)>,
+    labels: Vec<Vec<Vec<u8>>>,
+    events: Vec<Event>,
+}
+impl Sink for Observer {
+    fn event(&mut self, e: Event) {
+        if matches!(e, Event::Label { .. }) {
+            self.labels.push(bytes(&self.pages, &self.ranges));
+        }
+        self.events.push(e);
+    }
+    fn log(&mut self, _: Log) {}
+}
+fn selection_report(runtime: &Runtime, label: &str) {
+    if let Some(engine) = &runtime.draws {
+        eprintln!("host_import_selection label={label:?} stats={:?} shader_imported_bytes={} fallback_reasons={:?}",engine.host_import_stats(),engine.mirror_stats.imported_bytes,engine.host_import_fallbacks());
+    }
+}
+fn run(dump: &Dump, disabled: bool, software: bool) -> (Runtime, Vec<Vec<u8>>, Observer, bool) {
+    let mut pages = memory(dump);
+    let mut runtime = Runtime::default();
+    let mut engine = opgpu_runtime::draw::DrawEngine::default();
+    engine.disable_host_import = disabled;
+    if software {
+        engine.texture_mode = opgpu_runtime::native_textures::TextureMode::Software;
+    }
+    runtime.draws = Some(engine);
+    let mut observer = Observer {
+        pages: pages.clone(),
+        ranges: regions(dump),
+        labels: Vec::new(),
+        events: Vec::new(),
+    };
+    let mut fault = false;
+    for record in &dump.records {
+        if let Record::Message(command) = record {
+            if dump::execute_message(&mut runtime, &mut pages, command, &mut Time, &mut observer)
+                .is_err()
+            {
+                fault = true;
+                break;
+            }
+        }
+    }
+    selection_report(&runtime, if disabled { "copy" } else { "import" });
+    let data = bytes(&pages, &observer.ranges);
+    (runtime, data, observer, fault)
+}
+#[test]
+#[ignore = "requires Vulkan host import; differential colour/depth/feedback/VS and exact sampler bits at every label"]
+fn private_host_import_differential_public_fixtures() {
+    if !capability() {
+        return;
+    }
+    let mut fixtures = vec![
+        fixture::fixture(),
+        rectangle_fixture(false, false, false, false),
+        resident_resize_fixture(),
+        resident_feedback_fixture(),
+        fragmented_feedback_fixture(),
+        resident_texture_feedback_fixture(),
+        future_root_in_render_target_fixture(),
+    ];
+    for cropped in [false, true] {
+        for barrier in [false, true] {
+            fixtures.push(depth_handoff_fixture(cropped, barrier));
+        }
+    }
+    for colour in [false, true] {
+        for control in [0x12, 0x22, 0x76] {
+            fixtures.push(setup_depth_fixture(control, colour));
+        }
+    }
+    for components in [2, 3, 4] {
+        fixtures.push(typed_vector_fetch_fixture(components, false));
+    }
+    for count in [2, 3, 4] {
+        fixtures.push(unaligned_typed_vector_fixture(count));
+    }
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let (_, expected, a, fault_a) = run(fixture, true, false);
+        let (runtime, actual, b, fault_b) = run(fixture, false, false);
+        assert_eq!(fault_a, fault_b, "fixture {index}");
+        assert_eq!(a.events, b.events, "fixture {index}");
+        assert_eq!(a.labels, b.labels, "label visibility fixture {index}");
+        assert_eq!(expected, actual, "all backing bytes fixture {index}");
+        assert!(
+            runtime.draws.as_ref().unwrap().host_import_stats().regions > 0,
+            "fixture {index} never imported"
+        );
+        assert!(
+            runtime.draws.as_ref().unwrap().mirror_stats.imported_bytes > 0,
+            "fixture {index} never used imported shader pages"
+        );
+        if index == 0 {
+            let stats = runtime.draws.as_ref().unwrap().host_import_stats();
+            assert!(
+                stats.attachment_bytes > 0 && stats.published_bytes > 0,
+                "fixture 0 fell back for attachment transfers: {stats:?}"
+            );
+        }
+        if index == 6 {
+            assert!(
+                runtime
+                    .draws
+                    .as_ref()
+                    .unwrap()
+                    .host_import_fallbacks()
+                    .contains_key("admitted_root_overlap"),
+                "command alias did not exercise guarded publication"
+            );
+        }
+    }
+    // Compare the shader's four channels before BGRA quantization, using the
+    // existing XOR-to-zero fixture and independent software texture unit.
+    for (bits, number) in [(8, 0), (8, 1), (16, 0), (16, 1)] {
+        for variant in 0..4 {
+            let fixture = hybrid_filter_bit_fixture(bits, number, variant);
+            let (_, expected, a, fa) = run(&fixture, true, true);
+            let (runtime, actual, b, fb) = run(&fixture, false, false);
+            assert_eq!(fa, fb);
+            assert!(!fb);
+            assert_eq!(
+                a.labels, b.labels,
+                "sampler bits={bits} number={number} variant={variant}"
+            );
+            assert_eq!(
+                expected, actual,
+                "sampler bits={bits} number={number} variant={variant}"
+            );
+            assert!(
+                runtime
+                    .draws
+                    .as_ref()
+                    .unwrap()
+                    .host_import_stats()
+                    .texture_bytes
+                    > 0
+            );
+        }
+    }
+    eprintln!(
+        "host_import differential fixtures={} exact_sampler_profiles=16",
+        fixtures.len()
+    );
+}
+#[test]
+#[ignore = "requires Vulkan host import; CPU updates before submit and between EOP labels reach shaders"]
+fn private_host_import_cpu_writes_and_label_ordering() {
+    if !capability() {
+        return;
+    }
+    use opgpu_pm4::{header::pkt3, opcode};
+    let mut fixture = rectangle_fixture(false, false, false, false);
+    edit_fixture_ib(&mut fixture, |words| {
+        let at = words
+            .iter()
+            .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+            .unwrap();
+        let tail = words[at..].to_vec();
+        words.extend(tail);
+    });
+    let mut pages = memory(&fixture);
+    let mut runtime = Runtime::default();
+    let mut command = None;
+    for record in &fixture.records {
+        if let Record::Message(m) = record {
+            if matches!(
+                opgpu_vhost::proto::Message::parse(m),
+                Some(Ok((_, opgpu_vhost::proto::Message::Submit { .. })))
+            ) {
+                command = Some(m.clone());
+            } else {
+                dump::execute_message(
+                    &mut runtime,
+                    &mut pages,
+                    m,
+                    &mut Time,
+                    &mut Output::default(),
+                )
+                .unwrap();
+            }
+        }
+    }
+    struct Labels {
+        pages: Shared,
+        count: usize,
+    }
+    impl Sink for Labels {
+        fn event(&mut self, e: Event) {
+            if matches!(e, Event::Label { .. }) {
+                let mut target = vec![0; 16384];
+                self.pages.read(2, 0, &mut target).unwrap();
+                let expected = if self.count == 0 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                };
+                assert!(
+                    target.as_chunks::<4>().0.contains(&expected),
+                    "stale input or EOP before publication"
+                );
+                let green: Vec<_> = [0f32, 1., 0., 1.]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                for vertex in 0..4 {
+                    self.pages.write(0, 528 + vertex * 32, &green).unwrap();
+                }
+                self.count += 1;
+            }
+        }
+        fn log(&mut self, _: Log) {}
+    }
+    // Change vertex colour after importable RAM exists, before the first submit.
+    let blue: Vec<_> = [0f32, 0., 1., 1.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    for vertex in 0..4 {
+        pages.write(0, 528 + vertex * 32, &blue).unwrap();
+    }
+    runtime.draws = Some(Default::default());
+    let mut labels = Labels {
+        pages: pages.clone(),
+        count: 0,
+    };
+    dump::execute_message(
+        &mut runtime,
+        &mut pages,
+        &command.unwrap(),
+        &mut Time,
+        &mut labels,
+    )
+    .unwrap();
+    assert_eq!(labels.count, 2);
+    selection_report(&runtime, "label_ordering");
+    assert!(runtime.draws.as_ref().unwrap().mirror_stats.imported_bytes > 0);
+}
+#[test]
+#[ignore = "requires Vulkan host import; no render stores before flush, and bad speculative suffix publishes only valid prefix"]
+fn private_host_import_private_targets_and_fault_prefix() {
+    if !capability() {
+        return;
+    }
+    use opgpu_drawstate::{
+        regs::reg,
+        state::{DrawKind, DrawPacket, PacketState},
+    };
+    let original = fixture::fixture();
+    let fixture = fragmented_fixture(&original);
+    let mut pages = memory(&fixture);
+    let mut runtime = Runtime::default();
+    for record in &fixture.records {
+        if let Record::Message(m) = record {
+            if !matches!(
+                opgpu_vhost::proto::Message::parse(m),
+                Some(Ok((_, opgpu_vhost::proto::Message::Submit { .. })))
+            ) {
+                dump::execute_message(
+                    &mut runtime,
+                    &mut pages,
+                    m,
+                    &mut Time,
+                    &mut Output::default(),
+                )
+                .unwrap();
+            }
+        }
+    }
+    // Use state from the authored seed submit (state packets precede DRAW).
+    let mut seeded = Runtime::default();
+    fixture
+        .replay(
+            &mut seeded,
+            &mut PageImages::default(),
+            &mut Time,
+            &mut Output::default(),
+        )
+        .unwrap();
+    let mut regs = seeded.state(2).unwrap().regs.clone();
+    let state = PacketState {
+        num_instances: Some(1),
+        ..Default::default()
+    };
+    let draw = DrawPacket {
+        kind: DrawKind::Auto,
+        count: 3,
+        initiator: 2,
+        predicate: false,
+    };
+    let mut engine = opgpu_runtime::draw::DrawEngine::default();
+    engine.begin_submit();
+    engine
+        .execute(&runtime.mappings, &mut pages, 2, &regs, &state, draw)
+        .unwrap();
+    let mut target = vec![0; 16384];
+    runtime
+        .mappings
+        .read(&pages, 2, fixture::TARGET, &mut target)
+        .unwrap();
+    assert!(
+        target.iter().all(|b| *b == 17),
+        "target visible before publication point"
+    );
+    regs.write(reg::SPI_SHADER_USER_DATA_VS_0, [0xdead0000])
+        .unwrap();
+    engine
+        .execute(&runtime.mappings, &mut pages, 2, &regs, &state, draw)
+        .unwrap();
+    let result: Result<(), Fault> = engine.flush(&runtime.mappings, &mut pages);
+    assert!(result.is_err());
+    runtime
+        .mappings
+        .read(&pages, 2, fixture::TARGET, &mut target)
+        .unwrap();
+    assert!(
+        target.as_chunks::<4>().0.contains(&[0, 255, 128, 255]),
+        "valid prefix lost"
+    );
+    assert_eq!(engine.phase_stats().recovery_waits, 1);
+    assert!(engine.host_import_stats().published_bytes > 0);
+    let (_, expected, _, failed) = run(&original, true, false);
+    assert!(!failed);
+    let target_index = regions(&original).iter().position(|r| r.0 == 2).unwrap();
+    assert_eq!(target, expected[target_index]);
+}
+
+#[test]
+#[ignore = "requires Vulkan host import; unchanged MAPs rebind replaced files and per-region fallback remains exact"]
+fn private_host_import_replaced_backing_and_mixed_fallback() {
+    if !capability() {
+        return;
+    }
+    use opgpu_drawstate::regs::reg;
+    let mut fixture = rectangle_fixture(false, false, false, false);
+    // Opaque colours make CPU-before-submit changes an exact output oracle.
+    edit_register(&mut fixture, reg::CB_BLEND0_CONTROL, 0);
+    let set_colour = |dump: &mut Dump, colour: [f32; 4]| {
+        let value: Vec<_> = colour.into_iter().flat_map(f32::to_le_bytes).collect();
+        for vertex in 0..4 {
+            page_mut(dump, 0)[528 + vertex * 32..544 + vertex * 32].copy_from_slice(&value);
+        }
+    };
+    set_colour(&mut fixture, [0., 0., 1., 1.]);
+    let mut runtime = Runtime::default();
+    runtime.draws = Some(Default::default());
+    let mut a = memory(&fixture);
+    let mut submit = None;
+    for record in &fixture.records {
+        if let Record::Message(command) = record {
+            if matches!(
+                opgpu_vhost::proto::Message::parse(command),
+                Some(Ok((_, opgpu_vhost::proto::Message::Submit { .. })))
+            ) {
+                submit = Some(command.clone());
+            } else {
+                dump::execute_message(
+                    &mut runtime,
+                    &mut a,
+                    command,
+                    &mut Time,
+                    &mut Output::default(),
+                )
+                .unwrap();
+            }
+        }
+    }
+    let submit = submit.unwrap();
+    dump::execute_message(
+        &mut runtime,
+        &mut a,
+        &submit,
+        &mut Time,
+        &mut Output::default(),
+    )
+    .unwrap();
+    let mut first = vec![0; 16384];
+    a.read(2, 0, &mut first).unwrap();
+    assert!(first.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+    let before = runtime.draws.as_ref().unwrap().host_import_stats().regions;
+    set_colour(&mut fixture, [0., 1., 0., 1.]);
+    let mut b = memory(&fixture);
+    dump::execute_message(
+        &mut runtime,
+        &mut b,
+        &submit,
+        &mut Time,
+        &mut Output::default(),
+    )
+    .unwrap();
+    let mut second = vec![0; 16384];
+    b.read(2, 0, &mut second).unwrap();
+    assert!(second.as_chunks::<4>().0.contains(&[0, 255, 0, 255]));
+    selection_report(&runtime, "replaced_backing");
+    assert!(
+        runtime.draws.as_ref().unwrap().host_import_stats().regions > before,
+        "replaced table did not import new owners"
+    );
+    // The old table remains valid and is never accidentally used as destination.
+    let mut old = vec![0; 16384];
+    a.read(2, 0, &mut old).unwrap();
+    assert_eq!(old, first);
+    struct Mixed(Shared);
+    impl Backing for Mixed {
+        fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+            self.0.shared_regions()
+        }
+        fn shared_region(
+            &self,
+            id: u32,
+            off: u64,
+            len: usize,
+        ) -> Option<opgpu_vulkan::SharedRegion> {
+            if id == 2 {
+                None
+            } else {
+                self.0.shared_region(id, off, len)
+            }
+        }
+        fn check(&self, id: u32, off: u64, len: usize, w: bool) -> Result<(), String> {
+            self.0.check(id, off, len, w)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            self.0.read(id, off, out)
+        }
+        fn read_changed(&self, id: u32, off: u64, out: &mut [u8]) -> Result<bool, String> {
+            self.0.read_changed(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, data: &[u8]) -> Result<(), String> {
+            self.0.write(id, off, data)
+        }
+    }
+    let mut runtime = Runtime::default();
+    runtime.draws = Some(Default::default());
+    let mut mixed = Mixed(memory(&fixture));
+    for record in &fixture.records {
+        if let Record::Message(command) = record {
+            dump::execute_message(
+                &mut runtime,
+                &mut mixed,
+                command,
+                &mut Time,
+                &mut Output::default(),
+            )
+            .unwrap();
+        }
+    }
+    let mut fallback = vec![0; 16384];
+    mixed.read(2, 0, &mut fallback).unwrap();
+    assert_eq!(fallback, second);
+    let engine = runtime.draws.as_ref().unwrap();
+    assert!(engine.mirror_stats.imported_bytes > 0);
+    assert_eq!(engine.host_import_stats().published_bytes, 0);
+    assert!(engine.host_stats().target_written_bytes > 0);
+}
+
+// Recreate the capture's physical shape using only authored bytes. Four virtual
+// 4 KiB pages in one guest page map to unrelated physical pages, several owned
+// files and both sides of a 256 MiB import-window boundary.
+fn fragmented_fixture(input: &Dump) -> Dump {
+    use std::collections::BTreeMap;
+    let mut translations = BTreeMap::new();
+    let mut translate = |id: u32, off: u64| {
+        let next = translations.len() as u64;
+        *translations
+            .entry((id, off & !4095))
+            .or_insert_with(|| (80 + (next % 3) as u32, 0x0fff_1000 + next * 0x5000))
+    };
+    let mut records = Vec::new();
+    for record in &input.records {
+        match record {
+            Record::Page { id, offset, bytes } => {
+                let mut used = 0;
+                while used < bytes.len() {
+                    let off = offset + used as u64;
+                    let n = (4096 - (off & 4095) as usize).min(bytes.len() - used);
+                    let (id, at) = translate(*id, off);
+                    records.push(Record::Page {
+                        id,
+                        offset: at + (off & 4095),
+                        bytes: bytes[used..used + n].to_vec(),
+                    });
+                    used += n;
+                }
+            }
+            Record::Message(m) if u16::from_le_bytes(m[6..8].try_into().unwrap()) == 0x20 => {
+                let u32_at = |at| u32::from_le_bytes(m[at..at + 4].try_into().unwrap());
+                let u64_at = |at| u64::from_le_bytes(m[at..at + 8].try_into().unwrap());
+                let (ctx, va, size, attr, backing, offset) = (
+                    u32_at(16),
+                    u64_at(20),
+                    u64_at(28),
+                    u32_at(36),
+                    u32_at(40),
+                    u64_at(44),
+                );
+                let mut used = 0;
+                while used < size {
+                    let off = offset + used;
+                    let n = (4096 - (off & 4095))
+                        .min(4096 - ((va + used) & 4095))
+                        .min(size - used);
+                    let (id, at) = translate(backing, off);
+                    records.push(Record::Message(dump::map_message(
+                        ctx,
+                        &opgpu_runtime::Map {
+                            va: va + used,
+                            size: n,
+                            attr,
+                            backing: id,
+                            backing_offset: at + (off & 4095),
+                        },
+                        u32_at(12),
+                    )));
+                    used += n;
+                }
+            }
+            _ => records.push(record.clone()),
+        }
+    }
+    Dump { records }
+}
+fn strided_vertex_fixture() -> Dump {
+    use opgpu_drawstate::regs::reg;
+    let mut d = fixture::fixture();
+    // Existing data's base can be reconstructed from the V# registers; keep
+    // shader bytes in place and move the three float4 vertices to separate pages.
+    let (runtime, _, _) = rectangle_capture_states(&d);
+    let state = runtime.state(2).unwrap();
+    let base = state.regs.get(reg::SPI_SHADER_USER_DATA_VS_0).unwrap() as u64;
+    let high = state.regs.get(reg::SPI_SHADER_USER_DATA_VS_0 + 1).unwrap();
+    let address = base | ((high as u64 & 255) << 32);
+    let shader_base = address & !16383;
+    let old = (address - shader_base) as usize;
+    let data = page_mut(&mut d, 0)[old..old + 48].to_vec();
+    for vertex in 0..3 {
+        let offset = 4080 + vertex * 4096;
+        page_mut(&mut d, 0)[offset..offset + 16]
+            .copy_from_slice(&data[vertex * 16..vertex * 16 + 16]);
+    }
+    edit_register(
+        &mut d,
+        reg::SPI_SHADER_USER_DATA_VS_0,
+        (shader_base + 4080) as u32,
+    );
+    edit_register(
+        &mut d,
+        reg::SPI_SHADER_USER_DATA_VS_0 + 1,
+        ((shader_base >> 32) as u32 & 255) | (4096 << 16),
+    );
+    d
+}
+fn large_depth_fixture() -> Dump {
+    use opgpu_drawstate::regs::reg;
+    let mut d = setup_depth_fixture(0x76, true);
+    let colour = 0x3_0000_0000u64;
+    let depth = 0x4_0000_0000u64;
+    for (reg, value) in [
+        (reg::CB_COLOR0_BASE, (colour >> 8) as u32),
+        (reg::CB_COLOR0_PITCH, 1920 / 8 - 1),
+        (reg::CB_COLOR0_SLICE, 1920 * 1088 / 64 - 1),
+        (reg::DB_Z_READ_BASE, (depth >> 8) as u32),
+        (reg::DB_Z_WRITE_BASE, (depth >> 8) as u32),
+        (reg::DB_DEPTH_SIZE, (1920 / 8 - 1) | ((1088 / 8 - 1) << 11)),
+        (reg::DB_DEPTH_SLICE, 1920 * 1088 / 64 - 1),
+    ] {
+        edit_register(&mut d, reg, value);
+    }
+    let (_, _, states) = rectangle_capture_states(&d);
+    let tables = opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2);
+    let surface = opgpu_surface::resolve::color_target(&tables, &states[0].targets[0]).unwrap();
+    let depth_surface =
+        opgpu_surface::resolve::depth_plane(&tables, &states[0].depth.target.unwrap()).unwrap();
+    for record in &mut d.records {
+        match record {
+            Record::Page { id: 2, bytes, .. } => bytes.resize(surface.bytes as usize, 17),
+            Record::Page { id: 4, bytes, .. } => {
+                *bytes = 0x4000u16
+                    .to_le_bytes()
+                    .repeat(depth_surface.bytes as usize / 2)
+            }
+            Record::Message(m) if u16::from_le_bytes(m[6..8].try_into().unwrap()) == 0x20 => {
+                let id = u32::from_le_bytes(m[40..44].try_into().unwrap());
+                let (base, len) = match id {
+                    2 => (colour, surface.bytes),
+                    4 => (depth, depth_surface.bytes),
+                    _ => continue,
+                };
+                m[20..28].copy_from_slice(&base.to_le_bytes());
+                m[28..36].copy_from_slice(&len.to_le_bytes());
+            }
+            _ => {}
+        }
+    }
+    d
+}
+#[test]
+fn fragmented_shared_fixture_retains_bytes_permissions_and_aliases() {
+    for fixture in [
+        fixture::fixture(),
+        fragmented_feedback_fixture(),
+        large_depth_fixture(),
+        strided_vertex_fixture(),
+    ] {
+        let fragmented = fragmented_fixture(&fixture);
+        let mut old = Runtime::default();
+        let mut old_pages = PageImages::default();
+        let mut new = Runtime::default();
+        let mut new_pages = PageImages::default();
+        for (d, r, p) in [
+            (&fixture, &mut old, &mut old_pages),
+            (&fragmented, &mut new, &mut new_pages),
+        ] {
+            for record in &d.records {
+                match record {
+                    Record::Page { id, offset, bytes } => {
+                        p.insert(*id, *offset, bytes.clone()).unwrap()
+                    }
+                    Record::Message(m)
+                        if !matches!(
+                            opgpu_vhost::proto::Message::parse(m),
+                            Some(Ok((_, opgpu_vhost::proto::Message::Submit { .. })))
+                        ) =>
+                    {
+                        dump::execute_message(r, p, m, &mut Time, &mut Output::default()).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut windows = std::collections::BTreeSet::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for map in new.mappings.entries(2).unwrap() {
+            assert!(map.size <= 4096);
+            ids.insert(map.backing);
+            windows.insert(map.backing_offset / (256 * 1024 * 1024));
+            let mut a = vec![0; map.size as usize];
+            let mut b = a.clone();
+            assert_eq!(
+                old.mappings.read(&old_pages, 2, map.va, &mut a).is_ok(),
+                new.mappings.read(&new_pages, 2, map.va, &mut b).is_ok()
+            );
+            assert_eq!(a, b);
+            assert_eq!(
+                map.attr,
+                old.mappings
+                    .entries(2)
+                    .unwrap()
+                    .iter()
+                    .find(|m| m.va <= map.va && map.va < m.va + m.size)
+                    .unwrap()
+                    .attr
+            );
+        }
+        assert_eq!(ids.len(), 3);
+        assert!(windows.len() > 1);
+    }
+}
+#[test]
+#[ignore = "requires Vulkan host import; fragmented 4 KiB MAPs, multiple files/windows, large colour and depth, exact texture bits and label publication"]
+fn private_host_import_fragmented_live_shapes() {
+    if !capability() {
+        return;
+    }
+    let fixtures = [
+        fixture::fixture(),
+        resident_resize_fixture(),
+        resident_feedback_fixture(),
+        fragmented_feedback_fixture(),
+        depth_handoff_fixture(false, false),
+        depth_handoff_fixture(true, true),
+        setup_depth_fixture(0x76, false),
+        large_depth_fixture(),
+        hybrid_filter_bit_fixture(8, 0, 0),
+        hybrid_filter_bit_fixture(16, 0, 2),
+        strided_vertex_fixture(),
+    ];
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let fixture = fragmented_fixture(fixture);
+        let (_, expected, a, fa) = run(&fixture, true, matches!(index, 8 | 9));
+        let (runtime, actual, b, fb) = run(&fixture, false, false);
+        assert_eq!(fa, fb, "fragmented fixture {index}");
+        assert!(!fb, "fragmented fixture {index} faulted");
+        assert_eq!(a.events, b.events, "fragmented fixture {index}");
+        assert_eq!(a.labels, b.labels, "fragmented label bytes {index}");
+        assert_eq!(expected, actual, "fragmented all guest bytes {index}");
+        let engine = runtime.draws.as_ref().unwrap();
+        let stats = engine.host_import_stats();
+        assert!(
+            engine.mirror_stats.imported_bytes > 0,
+            "fragmented shader {index}"
+        );
+        assert!(
+            stats.fragmented_views > 0 && stats.attachment_bytes > 0 && stats.published_bytes > 0,
+            "fragmented attachment/publication {index}: {stats:?}"
+        );
+        if index == 0 || index == 7 {
+            assert!(
+                !engine
+                    .host_import_fallbacks()
+                    .contains_key("shader_frame_alignment"),
+                "fragmented frame rejection {index}"
+            );
+        }
+        if matches!(index, 8 | 9) {
+            assert!(
+                stats.texture_bytes > 0,
+                "fragmented texture {index}: {stats:?}"
+            );
+        }
+    }
+    // Two virtual target pages referring to the same physical page require
+    // ordered stores: compute invocations cannot race on a scatter destination.
+    let mut aliased = fragmented_fixture(&fixture::fixture());
+    let first = aliased
+        .records
+        .iter()
+        .find_map(|record| {
+            if let Record::Message(m) = record {
+                if u16::from_le_bytes(m[6..8].try_into().unwrap()) == 0x20
+                    && u64::from_le_bytes(m[20..28].try_into().unwrap()) == fixture::TARGET
+                {
+                    return Some(m[40..52].to_vec());
+                }
+            }
+            None
+        })
+        .unwrap();
+    for record in &mut aliased.records {
+        if let Record::Message(m) = record {
+            if u16::from_le_bytes(m[6..8].try_into().unwrap()) == 0x20
+                && u64::from_le_bytes(m[20..28].try_into().unwrap()) == fixture::TARGET + 4096
+            {
+                m[40..52].copy_from_slice(&first);
+            }
+        }
+    }
+    let (_, expected, a, fa) = run(&aliased, true, false);
+    let (runtime, actual, b, fb) = run(&aliased, false, false);
+    assert!(!fa && !fb);
+    assert_eq!(a.events, b.events);
+    assert_eq!(a.labels, b.labels);
+    assert_eq!(expected, actual);
+    let engine = runtime.draws.as_ref().unwrap();
+    assert!(engine
+        .host_import_fallbacks()
+        .contains_key("overlapping_publication_fragments"));
+    assert_eq!(engine.host_import_stats().published_bytes, 0);
+    eprintln!(
+        "host_import fragmented_live_shapes={} self_alias_fallback=verified large_extent=1920x1088 physical_granule=4096",
+        fixtures.len()
+    );
+}

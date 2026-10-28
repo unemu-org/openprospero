@@ -7,12 +7,13 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const PAGE: usize = 16384;
-pub(crate) const ROOT_BYTES: usize = 131072;
+pub(crate) const PAGE: usize = 4096;
+const TAIL: usize = 16384;
+pub(crate) const ROOT_BYTES: usize = 262144;
 // The first half is the ordinary 8d L2 table. The second half holds pointers
-// to 2048-byte read-coverage bitmaps; zero means a fully readable page.
-pub(crate) const COVERAGE_OFFSET: usize = 32768;
-const L2_BYTES: usize = 65536;
+// to 512-byte read-coverage bitmaps; zero means a fully readable page.
+pub(crate) const COVERAGE_OFFSET: usize = 131072;
+const L2_BYTES: usize = 262144;
 pub(crate) const MIRROR_BUDGET: usize = 256 * 1024 * 1024;
 const MASK_BYTES: usize = PAGE / 8;
 
@@ -25,6 +26,7 @@ pub struct MirrorStats {
     pub changed_pieces: u64,
     pub bounded_draws: u64,
     pub wide_draws: u64,
+    pub imported_bytes: u64,
 }
 struct Piece {
     id: u32,
@@ -46,6 +48,8 @@ pub(crate) struct Mirror {
     base: Option<u64>,
     pub bytes: Vec<u8>,
     pub addresses: Vec<(usize, usize)>,
+    imported: BTreeMap<usize, (u64, u64)>,
+    shared_layout: Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>>,
 }
 impl Mirror {
     /// Host offsets, with an exclusive limit for aligned four-byte accesses.
@@ -84,7 +88,18 @@ impl Mirror {
                     (hi <= 1u64 << 40).then_some((lo, hi, offset))
                 });
                 let values = if let Some((lo, hi, offset)) = range {
-                    [lo, (hi - lo).saturating_sub(3), offset as u64]
+                    let imported = self
+                        .imported
+                        .range(..=offset)
+                        .next_back()
+                        .filter(|(start, _)| offset < **start + PAGE)
+                        .map(|(start, (_, address))| address + (offset - start) as u64);
+                    // The shader adds the root heap address. Wrapping subtraction
+                    // retains that ABI for imported, absolute device addresses.
+                    let value = imported.map_or(offset as u64, |address| {
+                        address.wrapping_sub(self.base.unwrap_or(0))
+                    });
+                    [lo, (hi - lo).saturating_sub(3), value]
                 } else {
                     [0; 3]
                 };
@@ -108,6 +123,7 @@ impl Mirror {
     /// None is the explicit full-MAP fallback for an unbounded shader. Pages
     /// outside a bounded set retain cached bytes, but are refreshed before a
     /// later draw can use them, even if that draw has the same backing revision.
+    #[cfg(test)]
     pub fn refresh_ranges(
         &mut self,
         maps: &Mappings,
@@ -116,8 +132,20 @@ impl Mirror {
         ranges: Option<&[(u64, u64)]>,
         stats: &mut MirrorStats,
     ) -> Result<Vec<(usize, usize)>, DrawError> {
+        self.refresh_imported(maps, backing, ctx, ranges, stats, None)
+    }
+    pub fn refresh_imported(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        ranges: Option<&[(u64, u64)]>,
+        stats: &mut MirrorStats,
+        gpu: Option<&opgpu_vulkan::Vk>,
+    ) -> Result<Vec<(usize, usize)>, DrawError> {
         if self.ctx != ctx || self.maps != maps.entries(ctx)? {
             let mut next = Self::layout(maps, ctx)?;
+            next.bind_imports(backing, gpu)?;
             next.refresh_pieces(backing, ranges, stats)?;
             if let Some(base) = self.base {
                 next.relocate(base);
@@ -126,23 +154,192 @@ impl Mirror {
             // Compare only the old immutable prefix: GPU status and launch
             // uploads invalidate every byte at and beyond its end, even if the
             // canonical CPU bytes happen to match the new zero-filled page.
-            let valid = self.bytes.len() - PAGE;
-            let changed = next
-                .bytes
-                .chunks(PAGE)
-                .enumerate()
-                .filter_map(|(i, bytes)| {
-                    let at = i * PAGE;
-                    (at + bytes.len() > valid
-                        || self.bytes.get(at..at + bytes.len()) != Some(bytes))
-                    .then_some((at, bytes.len()))
-                })
-                .collect();
+            let valid = self.bytes.len() - TAIL;
+            let mut changed: Vec<(usize, usize)> = Vec::new();
+            let mut append = |at: usize, len: usize| {
+                if let Some(last) = changed.last_mut().filter(|p| p.0 + p.1 == at) {
+                    last.1 += len;
+                } else {
+                    changed.push((at, len));
+                }
+            };
+            for (i, bytes) in next.bytes.chunks(PAGE).enumerate() {
+                let at = i * PAGE;
+                if at + bytes.len() > valid {
+                    // The old launch area and newly exposed storage have no
+                    // trusted GPU baseline, even when canonical bytes are zero.
+                    append(at, bytes.len());
+                } else if self.bytes.get(at..at + bytes.len()) != Some(bytes) {
+                    // Initial sparse uploads are small. Rebuilding a MAP must
+                    // not stage an entire table/data page for a few changed
+                    // pointers or instructions in the immutable mirror prefix.
+                    for (word, new) in bytes.chunks_exact(4).enumerate() {
+                        let off = at + word * 4;
+                        if self.bytes[off..off + 4] != *new {
+                            append(off, 4);
+                        }
+                    }
+                }
+            }
             *self = next;
             stats.rebuilds += 1;
             return Ok(changed);
         }
-        self.refresh_pieces(backing, ranges, stats)
+        let mut changed = self.bind_imports(backing, gpu)?;
+        changed.extend(self.refresh_pieces(backing, ranges, stats)?);
+        Ok(changed)
+    }
+    fn bind_imports(
+        &mut self,
+        backing: &impl Backing,
+        gpu: Option<&opgpu_vulkan::Vk>,
+    ) -> Result<Vec<(usize, usize)>, DrawError> {
+        let layout = if gpu.is_some() {
+            backing.shared_regions()
+        } else {
+            None
+        };
+        if let Some(gpu) = gpu {
+            if layout.is_none() {
+                gpu.record_host_import_fallback("no_shared_region_table", 0);
+            }
+        }
+        let equal = match (&layout, &self.shared_layout) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|((id, lo, a), (other, base, b))| {
+                        id == other
+                            && lo == base
+                            && a.region_offset == b.region_offset
+                            && a.region_len == b.region_len
+                            && a.offset == b.offset
+                            && a.len == b.len
+                            && std::sync::Arc::ptr_eq(&a.file, &b.file)
+                    })
+            }
+            _ => false,
+        };
+        if equal {
+            return Ok(Vec::new());
+        }
+        let gpu = if layout.is_some() { gpu } else { None };
+        let mut next = BTreeMap::new();
+        let mut index = 0;
+        while index < self.pieces.len() {
+            let page_offset = self.pieces[index].offset / PAGE * PAGE;
+            let end = self.pieces[index..]
+                .partition_point(|p| p.offset / PAGE * PAGE == page_offset)
+                + index;
+            let mut physical = None;
+            let mut compatible = gpu.is_some();
+            for p in &self.pieces[index..end] {
+                if backing.check(p.id, p.off, p.len, false).is_err() {
+                    // Admission is an optimization probe, not a new speculative
+                    // guest read. Only the proven read set may fault a draw.
+                    compatible = false;
+                    if let Some(gpu) = gpu {
+                        gpu.record_host_import_fallback("shader_backing_hole", p.len);
+                    }
+                    continue;
+                }
+                let import = gpu.and_then(|gpu| match backing.shared_region(p.id, p.off, p.len) {
+                    Some(region) => gpu.import_shared(&region),
+                    None => {
+                        gpu.record_host_import_fallback("backing_range_unavailable", p.len);
+                        None
+                    }
+                });
+                if let Some(import) = import {
+                    let base = import
+                        .address()
+                        .checked_sub((p.offset - page_offset) as u64);
+                    if base.is_none() || base.is_some_and(|b| b & (PAGE as u64 - 1) != 0) {
+                        compatible = false;
+                        gpu.unwrap()
+                            .record_host_import_fallback("shader_frame_alignment", p.len);
+                    }
+                    if physical.is_some_and(|old| Some(old) != base) {
+                        compatible = false;
+                        gpu.unwrap()
+                            .record_host_import_fallback("shader_page_fragments", p.len);
+                    }
+                    physical = base;
+                } else {
+                    compatible = false;
+                }
+            }
+            if compatible {
+                let p = &self.pieces[index];
+                let va = p.va - (p.offset - page_offset) as u64;
+                let root = self
+                    .addresses
+                    .iter()
+                    .find(|(at, _)| *at == (va >> 26) as usize * 8)
+                    .unwrap()
+                    .1;
+                let entry = root + ((va >> 12) & 16383) as usize * 8;
+                next.insert(page_offset, (entry as u64, physical.unwrap()));
+            }
+            index = end;
+        }
+        let mut changed = Vec::new();
+        for (&page, &(entry, _)) in &self.imported {
+            if !next.contains_key(&page) {
+                // A replaced physical table may lose importability without any
+                // process MAP changes. Force the ordinary page to refresh.
+                for p in self
+                    .pieces
+                    .iter_mut()
+                    .filter(|p| p.offset / PAGE * PAGE == page)
+                {
+                    p.loaded = false;
+                    p.version = None;
+                }
+                let value = self.base.unwrap_or(0) + page as u64 + 1;
+                self.bytes[entry as usize..entry as usize + 8]
+                    .copy_from_slice(&value.to_le_bytes());
+                changed.push((entry as usize, 8));
+            }
+        }
+        for (&_, &(entry, address)) in &next {
+            let value = (address | 1).to_le_bytes();
+            if self.bytes[entry as usize..entry as usize + 8] != value {
+                self.bytes[entry as usize..entry as usize + 8].copy_from_slice(&value);
+                changed.push((entry as usize, 8));
+            }
+        }
+        if self.imported != next {
+            self.revision = None;
+        }
+        self.imported = next;
+        self.shared_layout = layout;
+        // Restrict hints to ranges with one translation. Mirror payload and
+        // imported addresses must never be combined into a contiguous span.
+        self.spans.clear();
+        for p in &self.pieces {
+            let page = p.offset / PAGE * PAGE;
+            let merge = self.spans.last().is_some_and(|last| {
+                if last.1 != p.va || last.2 + (last.1 - last.0) as usize != p.offset {
+                    return false;
+                }
+                let previous = self
+                    .imported
+                    .get(&(last.2 / PAGE * PAGE))
+                    .map(|(_, address)| address + (last.2 % PAGE) as u64 + (last.1 - last.0));
+                let current = self
+                    .imported
+                    .get(&page)
+                    .map(|(_, address)| address + (p.offset % PAGE) as u64);
+                previous == current
+            });
+            if merge {
+                self.spans.last_mut().unwrap().1 += p.len as u64;
+            } else {
+                self.spans.push((p.va, p.va + p.len as u64, p.offset));
+            }
+        }
+        Ok(changed)
     }
     fn refresh_pieces(
         &mut self,
@@ -193,6 +390,10 @@ impl Mirror {
         for index in candidates {
             let piece = &mut self.pieces[index];
             stats.checked_pieces += 1;
+            if self.imported.contains_key(&(piece.offset / PAGE * PAGE)) {
+                stats.imported_bytes += piece.len as u64;
+                continue;
+            }
             let version = backing
                 .generation(piece.id, piece.off, piece.len)
                 .map_err(|e| crate::Fault::address(piece.va, piece.len as u64, e))?;
@@ -227,8 +428,19 @@ impl Mirror {
     }
 
     pub fn relocate(&mut self, base: u64) -> Vec<(usize, usize)> {
+        // Layout rebuilds relocate the new table before replacing this mirror;
+        // bind_imports writes changed entries using the current base itself.
+        // A reused heap therefore needs neither a pointer walk nor a temporary
+        // set containing every imported page on each draw.
+        if self.base == Some(base) {
+            return Vec::new();
+        }
         let mut changed = Vec::new();
+        let imported_entries: BTreeSet<_> = self.imported.values().map(|v| v.0 as usize).collect();
         for &(at, value) in &self.addresses {
+            if imported_entries.contains(&at) {
+                continue;
+            }
             let bytes = (base + value as u64).to_le_bytes();
             if self.bytes[at..at + 8] != bytes {
                 self.bytes[at..at + 8].copy_from_slice(&bytes);
@@ -295,7 +507,7 @@ impl Mirror {
         let mut mask_at = mask_start;
         for (i, (va, spans)) in pages.into_iter().enumerate() {
             let offset = data_start + i * PAGE;
-            let entry = tables[&(va >> 26)] + ((va >> 14) & 4095) as usize * 8;
+            let entry = tables[&(va >> 26)] + ((va >> 12) & 16383) as usize * 8;
             // READ only, even if a guest MAP is also writable. The additional
             // coverage check in GraphicsAbi::mem_word is mandatory on this table.
             addresses.push((entry, offset + 1));
@@ -355,6 +567,8 @@ impl Mirror {
             revision: None,
             readable,
             base: None,
+            imported: BTreeMap::new(),
+            shared_layout: None,
         })
     }
 }
@@ -362,8 +576,8 @@ impl Mirror {
 /// Count all metadata, byte-coverage masks and the fault/launch tail before
 /// allocation. The caller also accounts for its bounded expanded index stream.
 fn mirror_size(pages: usize, roots: usize, partial: usize) -> usize {
-    (ROOT_BYTES + roots * L2_BYTES + pages * PAGE + partial * MASK_BYTES).next_multiple_of(PAGE)
-        + PAGE
+    (ROOT_BYTES + roots * L2_BYTES + pages * PAGE + partial * MASK_BYTES).next_multiple_of(TAIL)
+        + TAIL
 }
 
 fn set_coverage(mask: &mut [u8], mut lo: usize, hi: usize) {
@@ -386,6 +600,9 @@ fn set_coverage(mask: &mut [u8], mut lo: usize, hi: usize) {
 mod tests {
     use super::*;
     use crate::{Map, PageImages, GPU_WRITE};
+    // Existing public fixtures retain 16 KiB guest mappings. Translation
+    // granules are an internal ABI choice and must not change their coverage.
+    const PAGE: usize = 16384;
 
     #[test]
     fn partial_refresh_never_advances_unselected_generations_or_skips_new_pages() {
@@ -404,7 +621,7 @@ mod tests {
         let mut stats = MirrorStats::default();
         m.refresh_ranges(&maps, &backing, 1, Some(&[(0x4000, 0x4004)]), &mut stats)
             .unwrap_or_else(|_| panic!("A"));
-        assert_eq!(stats.refreshed_bytes, PAGE as u64);
+        assert_eq!(stats.refreshed_bytes, super::PAGE as u64);
         assert_eq!(word(&m, 0x4000, false), Some([1; 4]));
         // The backing revision stays unchanged, but this page was never loaded.
         m.refresh_ranges(&maps, &backing, 1, Some(&[(0x8000, 0x8004)]), &mut stats)
@@ -471,8 +688,8 @@ mod tests {
         let changed = m
             .refresh_ranges(&maps, &backing, 1, Some(&ranges), &mut stats)
             .unwrap_or_else(|_| panic!("next"));
-        assert_eq!(changed.len(), 2);
-        assert_eq!(stats.refreshed_bytes, 4 * PAGE as u64);
+        assert_eq!(changed.iter().map(|p| p.1).sum::<usize>(), 2 * super::PAGE);
+        assert_eq!(stats.refreshed_bytes, 4 * super::PAGE as u64);
         assert_eq!(word(&m, 0x4000, false), Some([11; 4]));
         assert_eq!(word(&m, 0x8000, false), Some([22; 4]));
         let unchanged = m
@@ -484,7 +701,7 @@ mod tests {
         );
         assert_eq!(
             stats.refreshed_bytes,
-            6 * PAGE as u64,
+            6 * super::PAGE as u64,
             "unknown generations are never guessed clean"
         );
         m.refresh_ranges(&maps, &backing, 1, Some(&[(0xc000, 0xc004)]), &mut stats)
@@ -493,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires OPGPU_SETUP_R10_DIR and OPGPU_SETUP_R11_DIR; compare full and bounded volatile refreshes of captured draw states, no GPU"]
+    #[ignore = "optional OPGPU_CAPTURE_DIR (Dane r25 default); compare full and bounded volatile refreshes of captured draw states, no GPU"]
     fn private_setup_read_sets_reduce_volatile_refresh_without_gpu() {
         use crate::draw::{read_program, read_set, read_subroutine};
         use opgpu_gcn::cfg::Terminator;
@@ -509,13 +726,12 @@ mod tests {
                 unreachable!()
             }
         }
-        for (env, file, submit) in [
-            ("OPGPU_SETUP_R10_DIR", "draw-textures-05.opgpdump", 564),
-            ("OPGPU_SETUP_R11_DIR", "draw-textures-04.opgpdump", 532),
-            ("OPGPU_SETUP_R11_DIR", "draw-textures-05.opgpdump", 533),
-        ] {
-            let dir = std::path::PathBuf::from(std::env::var_os(env).expect(env));
-            let dump = crate::dump::Dump::decode(&std::fs::read(dir.join(file)).unwrap()).unwrap();
+        let Some(paths) = crate::private_capture::frames("OPGPU_CAPTURE_DIR") else {
+            return;
+        };
+        for path in paths {
+            let submit = path.file_name().unwrap().to_string_lossy();
+            let dump = crate::dump::Dump::decode(&std::fs::read(&path).unwrap()).unwrap();
             let (runtime, pages, states) = crate::capture_states::rectangle_capture_states(&dump);
             let backing = Volatile(&pages);
             let maps = &runtime.mappings;
@@ -610,9 +826,9 @@ mod tests {
         }
         let fixup = |at| m.addresses.iter().find(|(a, _)| *a == at).map(|(_, v)| *v);
         let l2 = fixup((va >> 26) as usize * 8)?;
-        let at = l2 + ((va >> 14) & 4095) as usize * 8;
-        let frame = fixup(at)? & !(PAGE - 1);
-        let off = (va & (PAGE as u64 - 1)) as usize;
+        let at = l2 + ((va >> 12) & 16383) as usize * 8;
+        let frame = fixup(at)? & !(super::PAGE - 1);
+        let off = (va & (super::PAGE as u64 - 1)) as usize;
         if let Some(mask) = fixup(at + COVERAGE_OFFSET) {
             for i in off..off + 4 {
                 if m.bytes[mask + i / 8] & (1 << (i % 8)) == 0 {
@@ -744,7 +960,7 @@ mod tests {
             .refresh(&maps, &backing, 1, &mut stats)
             .unwrap_or_else(|_| panic!("refresh"));
         assert_eq!(dirty.len(), 2);
-        assert_eq!(backing.reads.get(), 2 * PAGE as u64);
+        assert_eq!(backing.reads.get(), 2 * super::PAGE as u64);
         assert_eq!(word(&mirror, 0x4004, false), Some([9; 4]));
         assert_eq!(word(&mirror, 0x8004, false), Some([9; 4]));
         assert_eq!(word(&mirror, 0xc004, false), Some([2; 4]));
@@ -763,6 +979,55 @@ mod tests {
             .unwrap_or_else(|_| panic!("refresh"));
         assert_eq!(word(&mirror, 0x8004, false), Some([3; 4]));
     }
+    #[test]
+    fn relocation_reuses_base_and_preserves_import_rebinding() {
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        maps.map(1, mapping(0x4003, 9, GPU_READ, 1)).unwrap();
+        maps.map(1, mapping(0x8000, PAGE as u64, GPU_READ, 2))
+            .unwrap();
+        let mut backing = PageImages::default();
+        backing.insert(1, 0, vec![7; 9]).unwrap();
+        backing.insert(2, 0, vec![9; PAGE]).unwrap();
+        let mut mirror = Mirror::build(&maps, &backing, 1).unwrap_or_else(|_| panic!("mirror"));
+        assert!(!mirror.relocate(0x100000).is_empty());
+
+        // Seed the absolute page entry written by bind_imports, without a GPU.
+        let root = ROOT_BYTES;
+        let entry = root + (0x8000 >> 12) * 8;
+        let page = mirror.addresses.iter().find(|p| p.0 == entry).unwrap().1 - 1;
+        let imported = 0x80000001u64;
+        mirror.imported.insert(page, (entry as u64, imported & !1));
+        mirror.bytes[entry..entry + 8].copy_from_slice(&imported.to_le_bytes());
+        mirror.shared_layout = Some(Vec::new());
+        let bytes = mirror.bytes.clone();
+        assert!(mirror.relocate(0x100000).is_empty());
+        assert_eq!(mirror.bytes, bytes);
+
+        // Moving the heap relocates roots, fallback pages and coverage masks,
+        // while the imported address remains absolute.
+        assert!(!mirror.relocate(0x200000).is_empty());
+        for &(at, value) in &mirror.addresses {
+            let expected = if at == entry {
+                imported
+            } else {
+                0x200000 + value as u64
+            };
+            assert_eq!(&mirror.bytes[at..at + 8], &expected.to_le_bytes());
+        }
+        // Losing importability updates the entry immediately at the same base;
+        // no later relocation walk is needed to repair it.
+        let changed = mirror
+            .bind_imports(&backing, None)
+            .unwrap_or_else(|_| panic!("unbind"));
+        assert_eq!(changed, vec![(entry, 8)]);
+        assert!(mirror.relocate(0x200000).is_empty());
+        assert_eq!(
+            &mirror.bytes[entry..entry + 8],
+            &(0x200000 + page as u64 + 1).to_le_bytes()
+        );
+    }
+
     #[test]
     fn layout_rebuild_uploads_changes_and_never_reuses_former_launch_bytes() {
         let mut maps = Mappings::default();
@@ -870,13 +1135,13 @@ mod tests {
     #[test]
     fn measured_s24_layouts_fit_the_new_bound_including_all_partial_masks() {
         for (pages, roots) in [(11906, 8), (11650, 8), (11394, 8), (11266, 7)] {
-            assert!(mirror_size(pages, roots, 0) > 128 * 1024 * 1024);
+            assert!(mirror_size(pages * 4, roots, 0) > 128 * 1024 * 1024);
             // Even one mask on every page, plus maximum admitted index data,
             // fits. The measured maps coalesce to mostly full pages.
-            assert!(mirror_size(pages, roots, pages) + 65536 * 3 * 4 < MIRROR_BUDGET);
+            assert!(mirror_size(pages * 4, roots, pages * 4) + 65536 * 3 * 4 < MIRROR_BUDGET);
         }
-        assert_eq!(mirror_size(11906, 8, 0), 195739648);
-        assert!(mirror_size(16384, 1, 0) > MIRROR_BUDGET);
+        assert_eq!(mirror_size(11906 * 4, 8, 0), 197443584);
+        assert!(mirror_size(16384 * 4, 1, 0) > MIRROR_BUDGET);
     }
     #[test]
     #[ignore = "requires OPGPU_RECT_FRAME; CPU MAP/mirror timing, no GPU"]
@@ -892,7 +1157,11 @@ mod tests {
             fn event(&mut self, _: crate::Event) {}
             fn log(&mut self, _: crate::Log) {}
         }
-        let file = std::env::var_os("OPGPU_RECT_FRAME").expect("OPGPU_RECT_FRAME");
+        let Some(file) =
+            crate::private_capture::file("OPGPU_RECT_FRAME", "draw-textures-06.opgpdump")
+        else {
+            return;
+        };
         let dump = crate::dump::Dump::decode(&std::fs::read(file).unwrap()).unwrap();
         let mut runtime = crate::Runtime::default();
         let mut backing = crate::PageImages::default();

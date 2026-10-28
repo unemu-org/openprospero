@@ -11,6 +11,16 @@ use opgpu_gcn_spirv::{
     AbiError, HostAbi, Spv,
 };
 type R<T> = Result<T, AbiError>;
+#[path = "shader_vertex.rs"]
+mod vertex_cache;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum VertexMode {
+    #[default]
+    Direct,
+    Precompute,
+    Cached,
+}
 
 // Executor refusal bits, separate from the recompiler's program-fault bits.
 pub(crate) const LANE_DESCRIPTOR: u32 = 1 << 30;
@@ -59,6 +69,7 @@ pub struct GraphicsAbi {
     pub launch: Launch,
     pub col_format: u32,
     pub no_params: bool,
+    vertex_mode: VertexMode,
     io: Option<ShaderIo>,
     corner_vertex: Word,
     fragcoord: Word,
@@ -93,6 +104,7 @@ pub(crate) struct AbiKey {
     launch: Launch,
     col_format: u32,
     no_params: bool,
+    vertex_mode: VertexMode,
     io: Option<Vec<u32>>,
     dx_clip: bool,
     depth_before_shader: bool,
@@ -112,6 +124,7 @@ impl GraphicsAbi {
                 0
             },
             no_params: self.no_params,
+            vertex_mode: self.vertex_mode,
             dx_clip: self.shader.stage == Stage::Vs && self.dx_clip,
             depth_before_shader: self.shader.stage == Stage::Ps && self.depth_before_shader,
             io: self.io.map(|i| {
@@ -305,6 +318,7 @@ impl GraphicsAbi {
             launch,
             col_format,
             no_params,
+            vertex_mode: VertexMode::Direct,
             io: None,
             corner_vertex: 0,
             fragcoord: 0,
@@ -461,9 +475,13 @@ impl GraphicsAbi {
         for (k, position) in positions.iter_mut().enumerate() {
             let n = s.u32c(k as u32);
             let index = s.add(s.t.u32, first, n)?;
-            let id = self.vertex_id(s, index)?;
-            s.store(self.corner_vertex, id)?;
-            s.b.function_call(void, None, main, [])?;
+            if self.vertex_mode == VertexMode::Cached {
+                self.load_cached_corner(s, index)?;
+            } else {
+                let id = self.vertex_id(s, index)?;
+                s.store(self.corner_vertex, id)?;
+                s.b.function_call(void, None, main, [])?;
+            }
             *position = s.load(self.v4, self.output)?;
             for (param, vars) in self.params.iter().zip(&self.corners) {
                 let v = s.load(self.v4, *param)?;
@@ -498,6 +516,11 @@ impl GraphicsAbi {
     }
 }
 impl HostAbi for GraphicsAbi {
+    fn native_image_bounded(&self, site: usize, resource: usize, sampler: usize) -> bool {
+        self.native_images
+            .get(&(site, resource, sampler))
+            .is_some_and(|(_, kind)| *kind == opgpu_gcn_spirv::image::SampleType::FloatBounded)
+    }
     fn native_image(
         &mut self,
         s: &mut Spv,
@@ -539,6 +562,13 @@ impl HostAbi for GraphicsAbi {
         if !matches!(self.shader.stage, Stage::Vs | Stage::Ps) {
             return Err(AbiError::Unsupported("graphics stage"));
         }
+        if self.vertex_mode != VertexMode::Direct
+            && (self.shader.stage != Stage::Vs || self.no_params)
+        {
+            return Err(AbiError::Unsupported(
+                "vertex export cache requires VS parameters",
+            ));
+        }
         self.interface.clear();
         self.buffer_spans.clear();
         let zero = s.u32c(0);
@@ -550,7 +580,7 @@ impl HostAbi for GraphicsAbi {
             }
             use opgpu_gcn_spirv::image::SampleType;
             let scalar = match kind {
-                SampleType::Float => s.t.f32,
+                SampleType::Float | SampleType::FloatBounded => s.t.f32,
                 SampleType::Uint => s.t.u32,
                 SampleType::Sint => s.t.i32,
             };
@@ -599,20 +629,41 @@ impl HostAbi for GraphicsAbi {
         }
         self.push = s.global(ty, StorageClass::PushConstant);
         self.v4 = s.b.type_vector(s.t.f32, 4);
-        self.output = s.global(self.v4, StorageClass::Output);
-        self.interface.push(self.output);
+        let compute = self.vertex_mode == VertexMode::Precompute;
+        self.output = s.global(
+            self.v4,
+            if compute {
+                StorageClass::Private
+            } else {
+                StorageClass::Output
+            },
+        );
+        if !compute {
+            self.interface.push(self.output);
+        }
         if self.shader.stage == Stage::Vs {
-            self.vertex = s.global(s.t.i32, StorageClass::Input);
+            let vertex_type = if compute {
+                s.b.type_vector(s.t.u32, 3)
+            } else {
+                s.t.i32
+            };
+            self.vertex = s.global(vertex_type, StorageClass::Input);
             s.b.decorate(
                 self.vertex,
                 Decoration::BuiltIn,
-                [Operand::BuiltIn(BuiltIn::VertexIndex)],
+                [Operand::BuiltIn(if compute {
+                    BuiltIn::GlobalInvocationId
+                } else {
+                    BuiltIn::VertexIndex
+                })],
             );
-            s.b.decorate(
-                self.output,
-                Decoration::BuiltIn,
-                [Operand::BuiltIn(BuiltIn::Position)],
-            );
+            if !compute {
+                s.b.decorate(
+                    self.output,
+                    Decoration::BuiltIn,
+                    [Operand::BuiltIn(BuiltIn::Position)],
+                );
+            }
             self.interface.push(self.vertex);
         } else {
             self.fragcoord = s.global(self.v4, StorageClass::Input);
@@ -666,12 +717,16 @@ impl HostAbi for GraphicsAbi {
                 }
                 let mut vars = [0; 3];
                 for (k, var) in vars.iter_mut().enumerate() {
-                    *var = self.varying(s, self.v4, n * 3 + k as u32, true, false);
+                    if !compute {
+                        *var = self.varying(s, self.v4, n * 3 + k as u32, true, false);
+                    }
                 }
                 self.corners.push(vars);
             }
-            self.bary[0] = self.varying(s, v2, used * 3, false, false);
-            self.bary[1] = self.varying(s, v2, used * 3 + 1, false, true);
+            if !compute {
+                self.bary[0] = self.varying(s, v2, used * 3, false, false);
+                self.bary[1] = self.varying(s, v2, used * 3 + 1, false, true);
+            }
         }
         Ok(())
     }
@@ -1095,12 +1150,16 @@ impl HostAbi for GraphicsAbi {
         Ok(())
     }
     fn entry(&mut self, s: &mut Spv, main: Word) -> R<()> {
-        let model = if self.shader.stage == Stage::Vs {
+        let model = if self.vertex_mode == VertexMode::Precompute {
+            ExecutionModel::GLCompute
+        } else if self.shader.stage == Stage::Vs {
             ExecutionModel::Vertex
         } else {
             ExecutionModel::Fragment
         };
-        let main = if model == ExecutionModel::Vertex && !self.no_params {
+        let main = if model == ExecutionModel::GLCompute {
+            self.precompute_entry(s, main)?
+        } else if model == ExecutionModel::Vertex && !self.no_params {
             self.triangle_entry(s, main)?
         } else if model == ExecutionModel::Fragment {
             // A narrowed guest EXEC that never exports must preserve the CB.
@@ -1129,7 +1188,9 @@ impl HostAbi for GraphicsAbi {
         };
         // Resolve each used base-SGPR slot once per host invocation, before
         // any guest code or fetch call. Per-word accesses load no range table.
-        let main = if self.buffer_spans.is_empty() && model != ExecutionModel::Vertex {
+        let main = if self.buffer_spans.is_empty()
+            && !matches!(model, ExecutionModel::Vertex | ExecutionModel::GLCompute)
+        {
             main
         } else {
             let void = s.t.void;
@@ -1158,7 +1219,7 @@ impl HostAbi for GraphicsAbi {
                 }
             }
             s.b.function_call(void, None, main, [])?;
-            if model == ExecutionModel::Vertex {
+            if matches!(model, ExecutionModel::Vertex | ExecutionModel::GLCompute) {
                 // One publication after all coefficient-corner executions.
                 self.publish_faults(s)?;
             }
@@ -1167,6 +1228,9 @@ impl HostAbi for GraphicsAbi {
             outer
         };
         s.b.entry_point(model, main, "main", self.interface.clone());
+        if model == ExecutionModel::GLCompute {
+            s.b.execution_mode(main, ExecutionMode::LocalSize, [64, 1, 1]);
+        }
         if model == ExecutionModel::Fragment {
             s.b.execution_mode(main, ExecutionMode::OriginUpperLeft, []);
             if self.depth_before_shader {
@@ -1214,6 +1278,53 @@ impl HostAbi for GraphicsAbi {
             },
         )
     }
+    fn buffer_block(&mut self, s: &mut Spv, va: Word, bytes: u32, first: u8) -> R<Option<Word>> {
+        let wide = s.u64();
+        let vars = *self.buffer_spans.entry(first).or_insert_with(|| {
+            [
+                s.global(wide, StorageClass::Private),
+                s.global(wide, StorageClass::Private),
+                s.global(wide, StorageClass::Private),
+            ]
+        });
+        let lo = s.load(wide, vars[0])?;
+        let limit = s.load(wide, vars[1])?;
+        let mirror = s.load(wide, vars[2])?;
+        let result = s.helper(
+            &format!("graphics_buffer_block_{bytes}"),
+            wide,
+            &[(wide, va), (wide, lo), (wide, limit), (wide, mirror)],
+            |s, p| {
+                // limit is the exclusive start limit for a four-byte word.
+                // Shrink it for this entire block without unsigned underflow.
+                let extra = s.u64c(u64::from(bytes - 4));
+                let enough = s.cmp(Op::UGreaterThan, p[2], extra)?;
+                let limit = s.sub(wide, p[2], extra)?;
+                let delta = s.sub(wide, p[0], p[1])?;
+                let inside = s.cmp(Op::ULessThan, delta, limit)?;
+                let inside = s.op2(Op::LogicalAnd, s.t.bool, enough, inside)?;
+                let heap = self.address(s, 0)?;
+                let address = s.add(wide, heap, p[3])?;
+                let address = s.add(wide, address, delta)?;
+                let head = s.label();
+                let (walk, done) = (s.b.id(), s.b.id());
+                s.b.selection_merge(done, SelectionControl::NONE)?;
+                s.b.branch_conditional(inside, done, walk, [])?;
+                s.b.begin_block(Some(walk))?;
+                let fallback = s.helper(
+                    &format!("graphics_mapped_block_{bytes}"),
+                    wide,
+                    &[(wide, p[0])],
+                    |s, p| self.mapped_block(s, p[0], bytes),
+                )?;
+                let tail = s.label();
+                s.b.branch(done)?;
+                s.b.begin_block(Some(done))?;
+                Ok::<_, AbiError>(s.b.phi(wide, None, [(address, head), (fallback, tail)])?)
+            },
+        )?;
+        Ok(Some(result))
+    }
     fn mem_word(&mut self, s: &mut Spv, va: Word, access: Access) -> R<Word> {
         if access == Access::Write {
             return Err(AbiError::Unsupported("graphics buffer stores"));
@@ -1225,12 +1336,50 @@ impl HostAbi for GraphicsAbi {
     }
 }
 impl GraphicsAbi {
+    /// A vector hint on span misses, including fragmented imported buffers.
+    /// Consult the authoritative MAP table once for the whole naturally aligned
+    /// block. Partial coverage, cross-page loads and any dirty feedback page
+    /// retain the ordered word path and its exact first-fault behaviour.
+    fn mapped_block(&self, s: &mut Spv, va: Word, bytes: u32) -> R<Word> {
+        let root = self.address(s, 0)?;
+        let address = opgpu_gcn_spirv::mem::map_walk_4k(s, root, va, false)?;
+        let wide = s.u64();
+        let zero = s.u64c(0);
+        let shift26 = s.u64c(26);
+        let i1 = s.shr(wide, va, shift26)?;
+        let mask = s.u64c(16383);
+        let i1 = s.and(wide, i1, mask)?;
+        let eight = s.u64c(8);
+        let offset = s.op2(Op::IMul, wide, i1, eight)?;
+        let entry = s.add(wide, root, offset)?;
+        let l2 = s.load_u64_at(entry)?;
+        let present = s.nz64(l2)?;
+        let l2 = s.select(wide, present, l2, root)?;
+        let shift12 = s.u64c(12);
+        let i2 = s.shr(wide, va, shift12)?;
+        let i2 = s.and(wide, i2, mask)?;
+        let offset = s.op2(Op::IMul, wide, i2, eight)?;
+        let coverage = s.u64c(crate::mirror::COVERAGE_OFFSET as u64);
+        let entry = s.add(wide, l2, coverage)?;
+        let entry = s.add(wide, entry, offset)?;
+        let coverage = s.load_u64_at(entry)?;
+        let full = s.cmp(Op::IEqual, coverage, zero)?;
+        let low = s.u64c(4095);
+        let offset = s.and(wide, va, low)?;
+        let last = s.u64c(u64::from(4096 - bytes));
+        let within = s.cmp(Op::ULessThanEqual, offset, last)?;
+        let feedback = self.address(s, 48)?;
+        let clean = crate::feedback::page_clean(s, va, feedback)?;
+        let allowed = s.op2(Op::LogicalAnd, s.t.bool, full, within)?;
+        let allowed = s.op2(Op::LogicalAnd, s.t.bool, allowed, clean)?;
+        Ok(s.select(wide, allowed, address, zero)?)
+    }
     /// One shared lookup/coverage/feedback implementation per module. Every
     /// access still invokes it: no MAP or feedback result is cached across
     /// accesses, and the caller retains its existing fault-stop behavior.
     fn mem_read_body(&self, s: &mut Spv, va: Word) -> R<Word> {
         let root = self.address(s, 0)?;
-        let addr = opgpu_gcn_spirv::mem::map_walk(s, root, va, false)?;
+        let addr = opgpu_gcn_spirv::mem::map_walk_4k(s, root, va, false)?;
         // Extended L2 second half: per-byte coverage bitmap for partial pages.
         // The ordinary 8d walk is necessary but not sufficient: its READ bit
         // means *some* bytes on this page are readable, not the whole page.
@@ -1245,11 +1394,11 @@ impl GraphicsAbi {
         let entry1 = s.add(u64, root, off1)?;
         let l2 = s.load_u64_at(entry1)?;
         let has_l2 = s.cmp(Op::INotEqual, l2, zero)?;
-        // root is 128 KiB: every speculative fallback lookup below is safe.
+        // root is 256 KiB: every speculative fallback lookup below is safe.
         let l2 = s.select(u64, has_l2, l2, root)?;
-        let shift14 = s.u64c(14);
-        let i2 = s.shr(u64, va, shift14)?;
-        let mask2 = s.u64c(4095);
+        let shift12 = s.u64c(12);
+        let i2 = s.shr(u64, va, shift12)?;
+        let mask2 = s.u64c(16383);
         let i2 = s.and(u64, i2, mask2)?;
         let off2 = s.op2(Op::IMul, u64, i2, eight)?;
         let coverage = s.u64c(crate::mirror::COVERAGE_OFFSET as u64);
@@ -1259,7 +1408,7 @@ impl GraphicsAbi {
         let mask = s.select(u64, has_l2, mask, zero)?;
         let full = s.cmp(Op::IEqual, mask, zero)?;
         let safe_mask = s.select(u64, full, root, mask)?;
-        let low = s.u64c(16383);
+        let low = s.u64c(4095);
         let offset = s.and(u64, va, low)?;
         let shift5 = s.u64c(5);
         let mask_word = s.shr(u64, offset, shift5)?;
@@ -1579,4 +1728,128 @@ mod tests {
         }
         assert_eq!(output.unwrap(), [0.25f32, 0.5, 0.75, 1.].map(f32::to_bits));
     }
+}
+
+/// Cheap fragment diagnostic retaining every user varying. Consuming their bits
+/// prevents the driver from eliminating the colour VS's coefficient exports and
+/// its extra corner executions merely because the replacement FS ignores them.
+/// This intentionally changes colour and never participates in live execution.
+pub fn diagnostic_fragment(original: &[u32]) -> Result<Vec<u32>, String> {
+    use opgpu_gcn_spirv::rspirv::{binary::Assemble, dr::load_words};
+    fn build(original: &[u32]) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let module = load_words(original)?;
+        let definitions: std::collections::BTreeMap<_, _> = module
+            .types_global_values
+            .iter()
+            .filter_map(|i| i.result_id.map(|id| (id, i)))
+            .collect();
+        let locations: std::collections::BTreeMap<_, _> = module.annotations.iter()
+            .filter_map(|i| match i.operands.as_slice() {
+                [Operand::IdRef(id), Operand::Decoration(Decoration::Location), Operand::LiteralBit32(location)] => Some((*id,*location)),
+                _ => None,
+            }).collect();
+        let mut s = Spv::new();
+        let v4 = s.b.type_vector(s.t.f32, 4);
+        let output = s.global(v4, StorageClass::Output);
+        s.b.decorate(output, Decoration::Location, [Operand::LiteralBit32(0)]);
+        let mut interface = vec![output];
+        let mut inputs = Vec::new();
+        for var in &module.types_global_values {
+            if var.class.opcode != Op::Variable
+                || var.operands.first() != Some(&Operand::StorageClass(StorageClass::Input))
+            {
+                continue;
+            }
+            let id = var.result_id.unwrap();
+            let Some(&location) = locations.get(&id) else {
+                continue;
+            };
+            let pointer = definitions[&var.result_type.unwrap()];
+            let Operand::IdRef(pointee) = pointer.operands[1] else {
+                return Err("diagnostic input pointer".into());
+            };
+            let ty = definitions[&pointee];
+            let (scalar, count) = if ty.class.opcode == Op::TypeVector {
+                let [Operand::IdRef(scalar), Operand::LiteralBit32(count)] = ty.operands.as_slice()
+                else {
+                    return Err("diagnostic input vector".into());
+                };
+                (*scalar, *count)
+            } else {
+                (pointee, 1)
+            };
+            if definitions[&scalar].class.opcode != Op::TypeFloat
+                || definitions[&scalar].operands != [Operand::LiteralBit32(32)]
+            {
+                return Err("diagnostic requires f32 user varyings".into());
+            }
+            let ty = if count == 1 {
+                s.t.f32
+            } else {
+                s.b.type_vector(s.t.f32, count)
+            };
+            let input = s.global(ty, StorageClass::Input);
+            s.b.decorate(
+                input,
+                Decoration::Location,
+                [Operand::LiteralBit32(location)],
+            );
+            for annotation in &module.annotations {
+                if let [Operand::IdRef(target), Operand::Decoration(decoration)] =
+                    annotation.operands.as_slice()
+                {
+                    if *target == id
+                        && matches!(
+                            decoration,
+                            Decoration::Flat
+                                | Decoration::NoPerspective
+                                | Decoration::Centroid
+                                | Decoration::Sample
+                        )
+                    {
+                        s.b.decorate(input, *decoration, []);
+                    }
+                }
+            }
+            inputs.push((input, ty, count));
+            interface.push(input);
+        }
+        let ft = s.b.type_function(s.t.void, []);
+        let main =
+            s.b.begin_function(s.t.void, None, FunctionControl::NONE, ft)?;
+        s.b.begin_block(None)?;
+        let mut checksum = s.u32c(0);
+        for (input, ty, count) in inputs {
+            let loaded = s.load(ty, input)?;
+            for component in 0..count {
+                let value = if count == 1 {
+                    loaded
+                } else {
+                    s.b.composite_extract(s.t.f32, None, loaded, [component])?
+                };
+                let bits = s.op1(Op::Bitcast, s.t.u32, value)?;
+                checksum = s.xor(s.t.u32, checksum, bits)?;
+            }
+        }
+        let mask = s.u32c(255);
+        let low = s.and(s.t.u32, checksum, mask)?;
+        let value = s.op1(Op::ConvertUToF, s.t.f32, low)?;
+        let scale = s.f32c((1f32 / 255.).to_bits());
+        let value = s.op2(Op::FMul, s.t.f32, value, scale)?;
+        let one = s.f32c(1f32.to_bits());
+        let colour =
+            s.b.composite_construct(v4, None, [value, value, value, one])?;
+        s.store(output, colour)?;
+        s.b.ret()?;
+        s.b.end_function()?;
+        s.b.entry_point(ExecutionModel::Fragment, main, "main", interface);
+        s.b.execution_mode(main, ExecutionMode::OriginUpperLeft, []);
+        if module.execution_modes.iter().any(|i| {
+            i.operands.get(1) == Some(&Operand::ExecutionMode(ExecutionMode::EarlyFragmentTests))
+        }) {
+            s.b.execution_mode(main, ExecutionMode::EarlyFragmentTests, []);
+        }
+        Ok(s.b.module().assemble())
+    }
+    build(original).map_err(|e| format!("fragment diagnostic: {e}"))
 }

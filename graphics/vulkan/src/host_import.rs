@@ -1,0 +1,1224 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Retained coherent MAP_SHARED imports, plus a public-device capability probe.
+use super::*;
+use std::os::fd::AsRawFd;
+
+pub(super) fn shared_alias_contract(
+    apple_silicon_macos: bool,
+    driver: vk::DriverId,
+    vendor: u32,
+    device_type: vk::PhysicalDeviceType,
+) -> bool {
+    apple_silicon_macos
+        && driver == vk::DriverId::MOLTENVK
+        && vendor == 0x106b
+        && device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+}
+
+struct Mapping {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr, self.len);
+        }
+    }
+}
+impl Vk {
+    pub fn host_import_probe(&self) -> Result<String, String> {
+        if !self.supports_host_import() {
+            return Ok("supported=false".into());
+        }
+        let alignment = self.import_alignment as usize;
+        let length = (64 * 1024usize).next_multiple_of(alignment);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "opgpu-host-import-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        file.set_len(length as u64).map_err(|e| e.to_string())?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err("probe shared mmap".into());
+        }
+        let mapping = Mapping { ptr, len: length };
+        let source = SharedRegion {
+            file: std::sync::Arc::new(file.into()),
+            region_offset: 0,
+            region_len: length as u64,
+            offset: 0,
+            len: length,
+        };
+        // Exercise the production importer, with a distinct MAP_SHARED CPU alias
+        // exactly as vhost uses. Admission requires HOST_VISIBLE|HOST_COHERENT.
+        let imported = self
+            .import_shared(&source)
+            .ok_or("no usable coherent host import")?;
+        let (buffer, offset) = self.imported_buffer(&imported)?;
+        let mut copy = Buffer::new(
+            self,
+            4,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
+        unsafe {
+            std::ptr::write_volatile(mapping.ptr.cast::<u32>(), 0x7391a6c2);
+        }
+        self.commands(|d, cmd| unsafe {
+            let b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &b,
+                &[],
+                &[],
+            );
+            d.cmd_copy_buffer(
+                cmd,
+                buffer,
+                copy.buffer,
+                &[vk::BufferCopy {
+                    src_offset: offset,
+                    dst_offset: 0,
+                    size: 4,
+                }],
+            );
+            let b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &b,
+                &[],
+                &[],
+            );
+        })?;
+        let mut bytes = [0; 4];
+        copy.read(0, &mut bytes)?;
+        if u32::from_le_bytes(bytes) != 0x7391a6c2 {
+            return Err("GPU did not read shared CPU writes".into());
+        }
+        copy.write(0, &0x2ca61973u32.to_le_bytes())?;
+        self.commands(|d, cmd| unsafe {
+            let b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &b,
+                &[],
+                &[],
+            );
+            d.cmd_copy_buffer(
+                cmd,
+                copy.buffer,
+                buffer,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: offset,
+                    size: 4,
+                }],
+            );
+            let b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &b,
+                &[],
+                &[],
+            );
+        })?;
+        if unsafe { std::ptr::read_volatile(mapping.ptr.cast::<u32>()) } != 0x2ca61973 {
+            return Err("GPU writes did not reach shared CPU mapping".into());
+        }
+        Ok(format!("supported=true alignment={alignment} coherent=true shared_mmap_read_write=true buffer_device_address=true device_address_low_bits={}",imported.address()&16383))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires supported host import; bounded fragmented-view churn and fence-safe retirement"]
+    fn fragmented_import_view_churn_is_bounded_and_retires_after_fences() {
+        let gpu = Vk::new().unwrap();
+        if !gpu.supports_host_import() {
+            eprintln!("SKIP unsupported host import platform");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("opgpu-view-churn-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(65536).unwrap();
+        let source = SharedRegion {
+            file: std::sync::Arc::new(file.into()),
+            region_offset: 0,
+            region_len: 65536,
+            offset: 0,
+            len: 4096,
+        };
+        for round in 0..3 {
+            let mut last = None;
+            for i in 0..MAX_VIEWS + 64 {
+                let first_offset = (i % 1024) * 4;
+                let mut a = source.clone();
+                a.offset = (i / 1024 * 4096 + first_offset) as u64;
+                a.len = 4096 - first_offset;
+                let mut b = source.clone();
+                b.offset = 32768;
+                let parts = [
+                    gpu.import_shared(&a).unwrap(),
+                    gpu.import_shared(&b).unwrap(),
+                ];
+                let range = gpu.join_imports(&parts, first_offset).unwrap();
+                if i < MAX_VIEWS {
+                    last = Some(range.expect("view admitted within budget"));
+                } else {
+                    assert!(range.is_none(), "overflow must use mirror");
+                }
+            }
+            let last = last.unwrap();
+            let stats = gpu.host_import_stats();
+            assert_eq!(stats.active_views, MAX_VIEWS as u64);
+            assert!(stats.active_translation_bytes <= MAX_VIEW_BYTES as u64);
+            // Submit a real GPU read of the last table, wait for its fence,
+            // then retire. Uncertain completion takes the production fail-stop.
+            let (table, size) = {
+                let imports = gpu.imports.lock().unwrap();
+                let v = &imports.views[last.index];
+                (v.table.buffer, v.table.size)
+            };
+            let mut readback = Buffer::new(&gpu, size, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+            {
+                let _queue = gpu.submission.lock().unwrap();
+                gpu.commands(|d, cmd| unsafe {
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::HOST,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
+                        &[],
+                        &[],
+                    );
+                    d.cmd_copy_buffer(
+                        cmd,
+                        table,
+                        readback.buffer,
+                        &[vk::BufferCopy {
+                            src_offset: 0,
+                            dst_offset: 0,
+                            size: size as u64,
+                        }],
+                    );
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::HOST_READ)],
+                        &[],
+                        &[],
+                    );
+                })
+                .unwrap();
+            }
+            let mut bytes = vec![0; size];
+            readback.read(0, &mut bytes).unwrap();
+            assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()), 4092);
+            gpu.retire_import_views();
+            assert!(gpu.validate_import(&last).is_err());
+            let stats = gpu.host_import_stats();
+            assert_eq!(stats.active_views, 0);
+            assert_eq!(stats.active_translation_bytes, 0);
+            assert_eq!(stats.retired_views, (round + 1) * MAX_VIEWS as u64);
+        }
+    }
+    #[test]
+    #[ignore = "requires Vulkan; evaluate installed driver's file-backed coherent host import"]
+    fn shared_host_memory_import_capability_and_alias_probe() {
+        let gpu = Vk::new().unwrap();
+        assert_eq!(
+            gpu.phase_stats().command_buffers,
+            0,
+            "startup probe must not count as guest work"
+        );
+        assert_eq!(
+            gpu.host_import_stats().regions,
+            0,
+            "startup probe must not count as guest import use"
+        );
+        let report = gpu
+            .host_import_probe()
+            .expect("required host import alias probe");
+        eprintln!("host_import device={:?} {report}", gpu.name);
+    }
+}
+/// Retained physical backing metadata. The caller obtains this only after MAP
+/// translation; it carries no GPU VA permissions. All arithmetic is rechecked.
+#[derive(Clone, Debug)]
+pub struct SharedRegion {
+    pub file: std::sync::Arc<std::os::fd::OwnedFd>,
+    pub region_offset: u64,
+    pub region_len: u64,
+    pub offset: u64,
+    pub len: usize,
+}
+/// Opaque reference into this Vk's retained imports. Never dereferenced by CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ImportedRange {
+    owner: u64,
+    index: usize,
+    offset: u64,
+    len: usize,
+    address: u64,
+    fragmented: bool,
+    epoch: u64,
+}
+impl ImportedRange {
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn is_word_aligned(&self) -> bool {
+        if self.fragmented {
+            self.offset & 3 == 0
+        } else {
+            self.address & 3 == 0
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostImportStats {
+    pub read_view_hits: u64,
+    pub read_view_misses: u64,
+    pub regions: u64,
+    pub fallback_regions: u64,
+    pub imported_bytes: u64,
+    pub selected_bytes: u64,
+    pub attachment_bytes: u64,
+    pub texture_bytes: u64,
+    pub fallback_requests: u64,
+    pub published_bytes: u64,
+    pub fragmented_views: u64,
+    pub translation_bytes: u64,
+    pub active_views: u64,
+    pub active_translation_bytes: u64,
+    pub retired_views: u64,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostImportFallbackStats {
+    pub requests: u64,
+    pub bytes: u64,
+}
+struct Entry {
+    file: std::sync::Arc<std::os::fd::OwnedFd>,
+    start: u64,
+    end: u64,
+    buffer: Option<CachedBuffer>,
+    mapping: Option<Mapping>,
+    failure: Option<&'static str>,
+}
+struct View {
+    table: CachedBuffer,
+    parts: Vec<ImportedRange>,
+    first_offset: usize,
+}
+#[derive(Hash, PartialEq, Eq)]
+struct ReadViewKey {
+    segments: Vec<(u32, u64, usize)>,
+    first_offset: usize,
+    // Table order preserves overlapping-region precedence. Arc identity, not
+    // an fd number that may be recycled, names each current physical owner.
+    regions: Vec<(u32, u64, usize, u64, u64, u64, usize)>,
+}
+impl ReadViewKey {
+    fn new(
+        segments: &[(u32, u64, usize)],
+        first_offset: usize,
+        regions: &[(u32, u64, SharedRegion)],
+    ) -> Self {
+        Self {
+            segments: segments.to_vec(),
+            first_offset,
+            regions: regions
+                .iter()
+                .map(|(id, base, r)| {
+                    (
+                        *id,
+                        *base,
+                        std::sync::Arc::as_ptr(&r.file) as usize,
+                        r.region_offset,
+                        r.region_len,
+                        r.offset,
+                        r.len,
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+struct ReadView {
+    range: ImportedRange,
+    // Retain all table identities so a freed Arc's pointer cannot be reused
+    // while its key remains cached, even for an unrelated table region.
+    _owners: Vec<std::sync::Arc<std::os::fd::OwnedFd>>,
+}
+#[derive(Default)]
+pub(super) struct Imports {
+    entries: Vec<Entry>,
+    pub(super) stats: HostImportStats,
+    fallbacks: std::collections::BTreeMap<&'static str, HostImportFallbackStats>,
+    views: Vec<View>,
+    view_epoch: u64,
+    view_keys: std::collections::BTreeMap<(usize, Vec<ImportedRange>), usize>,
+    read_views: std::collections::HashMap<ReadViewKey, ReadView>,
+}
+// Hard bounds include all views used by the current command interval. Never
+// evict a table while queued LOADs, textures, publication or recovery can use it.
+const MAX_VIEWS: usize = 1024;
+const MAX_VIEW_BYTES: usize = 16 * 1024 * 1024;
+fn view_fits(count: usize, bytes: usize, added: usize) -> bool {
+    count < MAX_VIEWS && added <= MAX_VIEW_BYTES.saturating_sub(bytes)
+}
+impl Imports {
+    fn make_view_table<T>(
+        &mut self,
+        bytes: usize,
+        len: usize,
+        make: impl FnOnce() -> Result<T, String>,
+    ) -> Option<T> {
+        if !view_fits(
+            self.views.len(),
+            self.stats.active_translation_bytes as usize,
+            bytes,
+        ) {
+            self.fallback("fragmented_view_budget", len, "retire at completed submit");
+            return None;
+        }
+        match make() {
+            Ok(table) => Some(table),
+            Err(e) => {
+                self.fallback("fragmented_view_allocation", len, &e);
+                None
+            }
+        }
+    }
+    fn retire_views(&mut self, mut destroy: impl FnMut(CachedBuffer)) {
+        self.read_views.clear();
+        self.view_keys.clear();
+        for view in self.views.drain(..) {
+            destroy(view.table);
+            self.stats.retired_views += 1;
+        }
+        self.stats.active_views = 0;
+        self.stats.active_translation_bytes = 0;
+        self.view_epoch = self
+            .view_epoch
+            .checked_add(1)
+            .expect("import view epoch overflow");
+    }
+
+    fn fallback(&mut self, reason: &'static str, bytes: usize, detail: &str) {
+        self.stats.fallback_requests += 1;
+        let count = self.fallbacks.entry(reason).or_default();
+        count.requests += 1;
+        count.bytes += bytes as u64;
+        if count.requests == 1 {
+            eprintln!("opgpu: phase=host_import_fallback reason={reason} request_bytes={bytes} detail={detail:?}");
+        }
+    }
+    pub fn destroy(&mut self, device: &ash::Device) {
+        self.retire_views(|table| unsafe { table.destroy(device) });
+        for e in self.entries.drain(..) {
+            if let Some(b) = e.buffer {
+                unsafe {
+                    b.destroy(device);
+                }
+            }
+            drop(e.mapping);
+        }
+    }
+}
+// The mmap is retained, never exposed as a Rust reference, and unmapped only
+// after completed submissions and buffer/memory destruction. Guest access is
+// through separate shared mappings under the admitted shared-MTLBuffer platform
+// contract; Vulkan supplies execution dependencies, not portable alias coherence.
+unsafe impl Send for Mapping {}
+impl Vk {
+    /// Reuse only address assembly. The runtime must freshly resolve and check
+    /// every physical span before this lookup; guest contents are never cached.
+    pub fn cached_read_import(
+        &self,
+        segments: &[(u32, u64, usize)],
+        first_offset: usize,
+        regions: &[(u32, u64, SharedRegion)],
+    ) -> Option<ImportedRange> {
+        let key = ReadViewKey::new(segments, first_offset, regions);
+        let mut imports = self.imports.lock().unwrap();
+        if let Some(range) = imports.read_views.get(&key).map(|v| v.range) {
+            imports.stats.read_view_hits += 1;
+            imports.stats.selected_bytes += range.len as u64;
+            Some(range)
+        } else {
+            imports.stats.read_view_misses += 1;
+            None
+        }
+    }
+    pub fn cache_read_import(
+        &self,
+        segments: &[(u32, u64, usize)],
+        first_offset: usize,
+        regions: Vec<(u32, u64, SharedRegion)>,
+        range: ImportedRange,
+    ) -> Result<(), String> {
+        self.validate_import(&range)?;
+        let key = ReadViewKey::new(segments, first_offset, &regions);
+        let view = ReadView {
+            range,
+            _owners: regions.into_iter().map(|(_, _, r)| r.file).collect(),
+        };
+        let mut imports = self.imports.lock().unwrap();
+        if imports.read_views.len() >= 128 {
+            imports.read_views.clear();
+        }
+        imports.read_views.insert(key, view);
+        Ok(())
+    }
+    /// Retire at a completed submit boundary, after invalidating caller caches.
+    /// Cached fragmented ranges become invalid, including texture descriptors.
+    /// Returned handles carry an epoch so stale public handles fail validation.
+    /// Raw addresses must never be cached independently of checked ranges.
+    pub fn retire_import_views(&self) {
+        let _queue = self.submission.lock().expect("queue poisoned");
+        let mut batch = self.batch.lock().expect("batch poisoned");
+        assert!(
+            batch.commands.is_empty(),
+            "retirement with queued import users"
+        );
+        // All submissions are synchronous (uncertain completion fail-stops).
+        // Release the completed interval's recovery/texture owners as well.
+        batch.completed = None;
+        self.imports.lock().unwrap().retire_views(|table| unsafe {
+            table.destroy(&self.device);
+        });
+    }
+    pub fn host_import_stats(&self) -> HostImportStats {
+        self.imports.lock().unwrap().stats
+    }
+    pub fn record_host_import_fallback(&self, reason: &'static str, bytes: usize) {
+        self.imports.lock().unwrap().fallback(reason, bytes, "");
+    }
+    pub fn host_import_fallbacks(
+        &self,
+    ) -> std::collections::BTreeMap<&'static str, HostImportFallbackStats> {
+        self.imports.lock().unwrap().fallbacks.clone()
+    }
+    pub fn supports_host_import(&self) -> bool {
+        self.external_host.is_some() && self.import_alignment != 0
+    }
+    /// Import a bounded aligned window once. Failed windows are retained as
+    /// negative cache entries; unsupported/unalignable ranges use the mirror.
+    pub fn import_shared(&self, source: &SharedRegion) -> Option<ImportedRange> {
+        let (start, stop) = match import_window(source, self.import_alignment.max(16384)) {
+            Ok(window) => window,
+            Err(reason) => {
+                self.record_host_import_fallback(reason, source.len);
+                return None;
+            }
+        };
+        let mut imports = self.imports.lock().unwrap();
+        let index = imports
+            .entries
+            .iter()
+            .position(|e| {
+                std::sync::Arc::ptr_eq(&e.file, &source.file) && e.start == start && e.end == stop
+            })
+            .unwrap_or_else(|| {
+                let made = self.create_host_import(&source.file, start, (stop - start) as usize);
+                let (buffer, mapping, failure) = match made {
+                    Ok((b, m)) => {
+                        imports.stats.regions += 1;
+                        imports.stats.imported_bytes += stop - start;
+                        eprintln!("opgpu: phase=host_import_window result=imported window_offset={start} window_bytes={} request_offset={} request_bytes={} device_address_low_bits={}",stop-start,source.offset,source.len,b.address&16383);
+                        (Some(b), Some(m),None)
+                    }
+                    Err(reason) => {
+                        imports.stats.fallback_regions += 1;
+                        let category=match reason.as_str(){
+                            "host import unavailable"=>"external_host_unavailable",
+                            "no coherent imported memory type"=>"no_coherent_memory_type",
+                            "host import shared mmap"|"host import reservation"=>"host_mapping_failed",
+                            "host import exceeds shared file"=>"shared_file_extent",
+                            "host import allocation alignment"=>"allocation_alignment",
+                            _=>"driver_import_failed",
+                        };
+                        // Count each selection below, including negative cache hits.
+                        if !imports.fallbacks.contains_key(category) {
+                            eprintln!("opgpu: phase=host_import_window result=fallback reason={category} window_offset={start} window_bytes={} detail={reason:?}",stop-start);
+                        }
+                        (None, None,Some(category))
+                    }
+                };
+                imports.entries.push(Entry {
+                    file: source.file.clone(),
+                    start,
+                    end: stop,
+                    buffer,
+                    mapping,
+                    failure,
+                });
+                imports.entries.len() - 1
+            });
+        if let Some(reason) = imports.entries[index].failure {
+            imports.fallback(reason, source.len, "cached_window_failure");
+            return None;
+        }
+        let b = imports.entries[index]
+            .buffer
+            .as_ref()
+            .expect("successful import owns a buffer");
+        let address = match b.address.checked_add(source.offset - start) {
+            Some(address) => address,
+            None => {
+                imports.fallback("device_address_overflow", source.len, "");
+                return None;
+            }
+        };
+        imports.stats.selected_bytes += source.len as u64;
+        Some(ImportedRange {
+            owner: self.import_owner(),
+            index,
+            offset: source.offset - start,
+            len: source.len,
+            address,
+            fragmented: false,
+            epoch: 0,
+        })
+    }
+    /// Join checked MAP fragments with an immutable 4 KiB address table. The
+    /// table contains an initial byte offset followed by physical frame BDAs.
+    /// Only metadata is uploaded; guest bytes stay in their shared mappings.
+    pub fn join_imports(
+        &self,
+        parts: &[ImportedRange],
+        first_offset: usize,
+    ) -> Result<Option<ImportedRange>, String> {
+        if first_offset >= 4096 || parts.is_empty() {
+            return Err("import view offset/parts".into());
+        }
+        for part in parts {
+            self.imported_buffer(part)?;
+        }
+        let first = parts[0];
+        let mut contiguous = first;
+        let mut whole = true;
+        for part in &parts[1..] {
+            if part.index != first.index
+                || part.owner != first.owner
+                || part.offset != first.offset + contiguous.len as u64
+                || part.address != first.address + contiguous.len as u64
+            {
+                whole = false;
+                break;
+            }
+            contiguous.len += part.len;
+        }
+        if whole {
+            return Ok(Some(contiguous));
+        }
+        let Some(frames) = import_frames(parts, first_offset) else {
+            self.record_host_import_fallback(
+                "subpage_physical_fragments",
+                parts.iter().map(|p| p.len).sum(),
+            );
+            return Ok(None);
+        };
+        let len = parts.iter().map(|p| p.len).sum();
+        let key = (first_offset, parts.to_vec());
+        let mut imports = self.imports.lock().map_err(|_| "imports poisoned")?;
+        let index = if let Some(&index) = imports.view_keys.get(&key) {
+            index
+        } else {
+            let bytes: Vec<_> = std::iter::once(first_offset as u64)
+                .chain(frames)
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            let Some(mut table) = imports.make_view_table(bytes.len(), len, || {
+                let mut table = Buffer::new(
+                    self,
+                    bytes.len(),
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                        | vk::BufferUsageFlags::TRANSFER_SRC,
+                )?;
+                table.write(0, &bytes)?;
+                Ok(table)
+            }) else {
+                return Ok(None);
+            };
+            let cached = CachedBuffer {
+                buffer: std::mem::replace(&mut table.buffer, vk::Buffer::null()),
+                memory: std::mem::replace(&mut table.memory, vk::DeviceMemory::null()),
+                size: table.size,
+                address: table.address,
+                generation: 0,
+            };
+            let index = imports.views.len();
+            imports.views.push(View {
+                table: cached,
+                parts: parts.to_vec(),
+                first_offset,
+            });
+            imports.view_keys.insert(key, index);
+            imports.stats.fragmented_views += 1;
+            imports.stats.translation_bytes += bytes.len() as u64;
+            imports.stats.active_translation_bytes += bytes.len() as u64;
+            imports.stats.active_views += 1;
+            index
+        };
+        Ok(Some(ImportedRange {
+            owner: self.import_owner(),
+            index,
+            offset: first_offset as u64,
+            len,
+            address: imports.views[index].table.address | 1,
+            fragmented: true,
+            epoch: imports.view_epoch,
+        }))
+    }
+    pub(super) fn validate_import(&self, range: &ImportedRange) -> Result<(), String> {
+        if range.owner != self.import_owner() {
+            return Err("foreign host import".into());
+        }
+        if range.fragmented {
+            let imports = self.imports.lock().map_err(|_| "imports poisoned")?;
+            let view = imports
+                .views
+                .get(range.index)
+                .ok_or("missing import view")?;
+            if range.epoch != imports.view_epoch
+                || range.address != view.table.address | 1
+                || range.offset != view.first_offset as u64
+                || range.len != view.parts.iter().map(|p| p.len).sum::<usize>()
+            {
+                return Err("import view extent".into());
+            }
+            Ok(())
+        } else {
+            self.imported_buffer(range).map(|_| ())
+        }
+    }
+    pub(super) fn import_copies(
+        &self,
+        range: &ImportedRange,
+    ) -> Result<Vec<(vk::Buffer, vk::BufferCopy)>, String> {
+        self.validate_import(range)?;
+        let parts = if range.fragmented {
+            self.imports.lock().map_err(|_| "imports poisoned")?.views[range.index]
+                .parts
+                .clone()
+        } else {
+            vec![*range]
+        };
+        let mut destination = 0;
+        let mut copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::new();
+        for part in parts {
+            let (buffer, offset) = self.imported_buffer(&part)?;
+            // Merge adjacent physical pieces to avoid a command per 4 KiB.
+            if let Some((_, region)) = copies.last_mut().filter(|(b, r)| {
+                *b == buffer
+                    && r.src_offset + r.size == offset
+                    && r.dst_offset + r.size == destination
+            }) {
+                region.size += part.len as u64;
+            } else {
+                copies.push((
+                    buffer,
+                    vk::BufferCopy {
+                        src_offset: offset,
+                        dst_offset: destination,
+                        size: part.len as u64,
+                    },
+                ));
+            }
+            destination += part.len as u64;
+        }
+        Ok(copies)
+    }
+    fn import_owner(&self) -> u64 {
+        self.identity
+    }
+    pub(super) fn imported_buffer(
+        &self,
+        range: &ImportedRange,
+    ) -> Result<(vk::Buffer, u64), String> {
+        if range.owner != self.import_owner() || range.fragmented {
+            return Err("foreign host import".into());
+        }
+        let cache = self.imports.lock().map_err(|_| "imports poisoned")?;
+        let b = cache
+            .entries
+            .get(range.index)
+            .and_then(|e| e.buffer.as_ref())
+            .ok_or("missing host import")?;
+        if range
+            .offset
+            .checked_add(range.len as u64)
+            .is_none_or(|end| end > b.size as u64)
+        {
+            return Err("host import range".into());
+        }
+        Ok((b.buffer, range.offset))
+    }
+    fn create_host_import(
+        &self,
+        file: &std::os::fd::OwnedFd,
+        offset: u64,
+        len: usize,
+    ) -> Result<(CachedBuffer, Mapping), String> {
+        let ext = self
+            .external_host
+            .as_ref()
+            .ok_or("host import unavailable")?;
+        let alignment = self.import_alignment as usize;
+        if offset > i64::MAX as u64 || len == 0 || len.checked_add(alignment).is_none() {
+            return Err("host import extent".into());
+        }
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+            return Err("host import fstat".into());
+        }
+        let st = unsafe { st.assume_init() };
+        if st.st_size < 0
+            || offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > st.st_size as u64)
+        {
+            return Err("host import exceeds shared file".into());
+        }
+        // Reserve our own address interval, then replace only pages we own.
+        // This also supplies 16 KiB alignment on hosts with 4 KiB mmap pages.
+        let reserve_len = len + alignment;
+        let reserved = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                reserve_len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if reserved == libc::MAP_FAILED {
+            return Err("host import reservation".into());
+        }
+        let aligned = (reserved as usize + alignment - 1) & !(alignment - 1);
+        let prefix = aligned - reserved as usize;
+        let suffix = reserve_len - prefix - len;
+        unsafe {
+            if prefix != 0 {
+                libc::munmap(reserved, prefix);
+            }
+            if suffix != 0 {
+                libc::munmap((aligned + len) as *mut _, suffix);
+            }
+        }
+        let mapping = Mapping {
+            ptr: aligned as *mut _,
+            len,
+        };
+        let ptr = unsafe {
+            libc::mmap(
+                mapping.ptr,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                file.as_raw_fd(),
+                offset as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err("host import shared mmap".into());
+        }
+        let handle = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        let mut properties = vk::MemoryHostPointerPropertiesEXT::default();
+        unsafe {
+            (ext.fp().get_memory_host_pointer_properties_ext)(
+                self.device.handle(),
+                handle,
+                ptr,
+                &mut properties,
+            )
+            .result()
+        }
+        .map_err(err("host pointer properties"))?;
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+        let buffer = unsafe {
+            self.device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(len as u64)
+                    .usage(
+                        vk::BufferUsageFlags::TRANSFER_SRC
+                            | vk::BufferUsageFlags::TRANSFER_DST
+                            | vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    )
+                    .push_next(&mut external),
+                None,
+            )
+        }
+        .map_err(err("host buffer"))?;
+        let mut imported = Buffer {
+            vk: self,
+            buffer,
+            memory: vk::DeviceMemory::null(),
+            size: len,
+            address: 0,
+            generation: 0,
+            recycle: false,
+        };
+        let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        if req.size > len as u64 {
+            return Err("host import allocation alignment".into());
+        }
+        let mask = req.memory_type_bits & properties.memory_type_bits;
+        let ty = (0..self.memory.memory_type_count)
+            .find(|&i| {
+                mask & (1 << i) != 0
+                    && self.memory.memory_types[i as usize]
+                        .property_flags
+                        .contains(
+                            vk::MemoryPropertyFlags::HOST_VISIBLE
+                                | vk::MemoryPropertyFlags::HOST_COHERENT,
+                        )
+            })
+            .ok_or("no coherent imported memory type")?;
+        let mut host = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(handle)
+            .host_pointer(ptr);
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        imported.memory = unsafe {
+            self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(len as u64)
+                    .memory_type_index(ty)
+                    .push_next(&mut host)
+                    .push_next(&mut flags),
+                None,
+            )
+        }
+        .map_err(err("import host memory"))?;
+        unsafe { self.device.bind_buffer_memory(buffer, imported.memory, 0) }
+            .map_err(err("bind host memory"))?;
+        imported.address = unsafe {
+            self.bda
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        if imported.address == 0 {
+            return Err("host import BDA unavailable".into());
+        }
+        let cached = CachedBuffer {
+            buffer: imported.buffer,
+            memory: imported.memory,
+            size: len,
+            address: imported.address,
+            generation: 0,
+        };
+        imported.buffer = vk::Buffer::null();
+        imported.memory = vk::DeviceMemory::null();
+        Ok((cached, mapping))
+    }
+}
+
+// A range may span many MAPs/regions/windows, but every translated 4 KiB
+// subpage must have one physical base. Sub-word physical fragmentation retains
+// the CPU fallback instead of inventing contiguous storage.
+fn import_frames(parts: &[ImportedRange], first_offset: usize) -> Option<Vec<u64>> {
+    let mut frames = Vec::new();
+    let mut logical = first_offset;
+    for part in parts {
+        if part.fragmented || part.len == 0 {
+            return None;
+        }
+        let mut used = 0;
+        while used < part.len {
+            let within = logical & 4095;
+            let frame = part
+                .address
+                .checked_add(used as u64)?
+                .checked_sub(within as u64)?;
+            if frame & 3 != 0 {
+                return None;
+            }
+            let page = logical / 4096;
+            if page == frames.len() {
+                frames.push(frame);
+            } else if frames.get(page) != Some(&frame) {
+                return None;
+            }
+            let n = (4096 - within).min(part.len - used);
+            logical = logical.checked_add(n)?;
+            used += n;
+        }
+    }
+    Some(frames)
+}
+
+/// Pure admission arithmetic, shared by the real importer and CPU regressions.
+fn import_window(source: &SharedRegion, alignment: u64) -> Result<(u64, u64), &'static str> {
+    if !alignment.is_power_of_two() {
+        return Err("invalid_import_alignment");
+    }
+    if source.len == 0 {
+        return Err("empty_import_range");
+    }
+    let region_end = source
+        .region_offset
+        .checked_add(source.region_len)
+        .ok_or("region_extent_overflow")?;
+    let end = source
+        .offset
+        .checked_add(source.len as u64)
+        .ok_or("import_range_overflow")?;
+    if source.offset < source.region_offset || end > region_end {
+        return Err("import_range_outside_region");
+    }
+    let begin = source
+        .region_offset
+        .checked_add(alignment - 1)
+        .ok_or("region_alignment_overflow")?
+        & !(alignment - 1);
+    let limit = region_end & !(alignment - 1);
+    if source.offset < begin || end > limit {
+        return Err("unaligned_region_edge");
+    }
+    let window = (256u64 * 1024 * 1024).max(alignment);
+    let start = begin + (source.offset - begin) / window * window;
+    let stop = start
+        .checked_add(window)
+        .ok_or("window_extent_overflow")?
+        .min(limit);
+    if end > stop {
+        return Err("crosses_import_window");
+    }
+    Ok((start, stop))
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    #[test]
+    fn shared_alias_contract_refuses_unproven_platforms() {
+        assert!(shared_alias_contract(
+            true,
+            vk::DriverId::MOLTENVK,
+            0x106b,
+            vk::PhysicalDeviceType::INTEGRATED_GPU
+        ));
+        assert!(!shared_alias_contract(
+            false,
+            vk::DriverId::MOLTENVK,
+            0x106b,
+            vk::PhysicalDeviceType::INTEGRATED_GPU
+        ));
+        assert!(!shared_alias_contract(
+            true,
+            vk::DriverId::default(),
+            0x106b,
+            vk::PhysicalDeviceType::INTEGRATED_GPU
+        ));
+        assert!(!shared_alias_contract(
+            true,
+            vk::DriverId::MOLTENVK,
+            0x1002,
+            vk::PhysicalDeviceType::INTEGRATED_GPU
+        ));
+        assert!(!shared_alias_contract(
+            true,
+            vk::DriverId::MOLTENVK,
+            0x106b,
+            vk::PhysicalDeviceType::DISCRETE_GPU
+        ));
+    }
+    #[test]
+    fn fragmented_view_pressure_and_allocation_failure_use_fallback() {
+        let mut imports = Imports::default();
+        let failed: Option<()> =
+            imports.make_view_table(24, 8192, || Err("OUT_OF_DEVICE_MEMORY".into()));
+        assert_eq!(failed, None);
+        assert_eq!(imports.fallbacks["fragmented_view_allocation"].requests, 1);
+        assert_eq!(imports.fallbacks["fragmented_view_allocation"].bytes, 8192);
+        imports.stats.active_translation_bytes = MAX_VIEW_BYTES as u64;
+        assert_eq!(
+            imports.make_view_table(24, 8192, || -> Result<(), String> {
+                panic!("budget must stop allocation")
+            }),
+            None
+        );
+        assert_eq!(imports.fallbacks["fragmented_view_budget"].requests, 1);
+        assert!(!view_fits(MAX_VIEWS, 0, 24));
+        imports.retire_views(|_| panic!("no allocated views"));
+        assert_eq!(imports.make_view_table(24, 8192, || Ok(7)), Some(7));
+    }
+
+    #[test]
+    fn read_view_key_tracks_translation_offsets_region_order_and_replaced_owners() {
+        let file: std::sync::Arc<std::os::fd::OwnedFd> =
+            std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap().into());
+        let region = SharedRegion {
+            file,
+            region_offset: 0,
+            region_len: 65536,
+            offset: 0,
+            len: 1,
+        };
+        let segments = [(0, 4096, 4096), (0, 16384, 4096)];
+        let regions = [(0, 0, region.clone())];
+        let key = ReadViewKey::new(&segments, 0, &regions);
+        assert!(key == ReadViewKey::new(&segments, 0, &regions));
+        assert!(key != ReadViewKey::new(&segments, 4, &regions));
+        assert!(key != ReadViewKey::new(&[(0, 8192, 4096), segments[1]], 0, &regions));
+        let mut replaced = region.clone();
+        replaced.file = std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap().into());
+        assert!(key != ReadViewKey::new(&segments, 0, &[(0, 0, replaced)]));
+        let mut resized = region.clone();
+        resized.region_len /= 2;
+        assert!(key != ReadViewKey::new(&segments, 0, &[(0, 0, resized)]));
+        let a = [(0, 0, region.clone()), (0, 8192, region.clone())];
+        let b = [a[1].clone(), a[0].clone()];
+        assert!(ReadViewKey::new(&segments, 0, &a) != ReadViewKey::new(&segments, 0, &b));
+    }
+    #[test]
+    fn fragmented_frames_preserve_offsets_and_reject_subpage_discontinuities() {
+        let range = |address, len| ImportedRange {
+            owner: 1,
+            index: 0,
+            offset: 0,
+            len,
+            address,
+            fragmented: false,
+            epoch: 0,
+        };
+        let parts = [
+            range(0x100100, 3840),
+            range(0x900000, 4096),
+            range(0x300000, 16),
+        ];
+        let frames = import_frames(&parts, 256).unwrap();
+        assert_eq!(frames, vec![0x100000, 0x900000, 0x300000]);
+        let flat: Vec<_> = parts
+            .iter()
+            .flat_map(|p| (0..p.len).map(move |i| p.address + i as u64))
+            .collect();
+        for (i, want) in flat.into_iter().enumerate() {
+            assert_eq!(frames[(256 + i) / 4096] + ((256 + i) % 4096) as u64, want);
+        }
+        assert!(import_frames(&[range(0x100000, 2048), range(0x900000, 2048)], 0).is_none());
+        assert_eq!(
+            import_frames(&[range(0x100000, 2048), range(0x100800, 2048)], 0),
+            Some(vec![0x100000])
+        );
+        assert!(import_frames(&[range(0x100001, 4096)], 0).is_none());
+    }
+    #[test]
+    fn shared_windows_admit_aligned_fixture_regions_and_name_rejected_ranges() {
+        let path = std::env::temp_dir().join(format!("opgpu-import-window-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(512 * 1024 * 1024).unwrap();
+        let mut r = SharedRegion {
+            file: std::sync::Arc::new(file.into()),
+            region_offset: 0,
+            region_len: 32768,
+            offset: 0,
+            len: 16384,
+        };
+        assert_eq!(import_window(&r, 16384), Ok((0, 32768)));
+        r.offset = 16384;
+        assert_eq!(import_window(&r, 16384), Ok((0, 32768)));
+        r.len = 8192;
+        assert_eq!(
+            import_window(&r, 16384),
+            Ok((0, 32768)),
+            "D16 plane fits a larger aligned shared region"
+        );
+        r.region_offset = 4096;
+        r.region_len = 32768;
+        assert_eq!(import_window(&r, 16384), Ok((16384, 32768)));
+        r.offset = 4096;
+        r.len = 4096;
+        assert_eq!(import_window(&r, 16384), Err("unaligned_region_edge"));
+        r.offset = 32768;
+        assert_eq!(import_window(&r, 16384), Err("unaligned_region_edge"));
+        r.region_offset = 0;
+        r.region_len = 512 * 1024 * 1024;
+        r.offset = 256 * 1024 * 1024 - 4096;
+        r.len = 8192;
+        assert_eq!(import_window(&r, 16384), Err("crosses_import_window"));
+        r.offset = 256 * 1024 * 1024;
+        r.len = 16384;
+        assert_eq!(
+            import_window(&r, 16384),
+            Ok((256 * 1024 * 1024, 512 * 1024 * 1024))
+        );
+        r.len = 0;
+        assert_eq!(import_window(&r, 16384), Err("empty_import_range"));
+        r.len = 16384;
+        assert_eq!(import_window(&r, 12288), Err("invalid_import_alignment"));
+        r.offset = r.region_len;
+        assert_eq!(import_window(&r, 16384), Err("import_range_outside_region"));
+    }
+}

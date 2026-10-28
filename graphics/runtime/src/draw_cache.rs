@@ -133,7 +133,15 @@ impl Translations {
             return Ok(words.clone());
         }
         let started = Instant::now();
-        let result = compile_full(p, subs, abi, &options);
+        let result = if abi.cached_vertex() {
+            abi.cached_vertex_module()
+                .map_err(|error| CompileError::Abi {
+                    offset: None,
+                    error,
+                })
+        } else {
+            compile_full(p, subs, abi, &options)
+        };
         self.stats.compile_us += started.elapsed().as_micros() as u64;
         let words: Arc<[u32]> = result?.into();
         self.stats.compiled += 1;

@@ -319,12 +319,14 @@ def guest_status(exit_code, transcript):
 
 class NoDrawBackend:
     """Per-run vhost connection and shared RAM; never touches the base image."""
-    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False, draws=False, capture_draw_class=None, capture_after_submit=None):
+    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False, draws=False, capture_draw_class=None, capture_after_submit=None, capture_window=None, capture_window_bytes=None):
         self.directory, self.executable, self.memory = Path(directory), Path(executable), memory
         self.frames, self.frame_interval_ms, self.window = frames, frame_interval_ms, window
         self.draws = draws
         self.capture_draw_class = capture_draw_class
         self.capture_after_submit = capture_after_submit
+        self.capture_window = capture_window
+        self.capture_window_bytes = capture_window_bytes
         self.process = None
         self.pair = None
         self.log = None
@@ -342,6 +344,10 @@ class NoDrawBackend:
                 command.extend(["--capture-draw-class", self.capture_draw_class])
             if self.capture_after_submit is not None:
                 command.extend(["--capture-after-submit", str(self.capture_after_submit)])
+            if self.capture_window is not None:
+                command.extend(["--capture-window", self.capture_window])
+            if self.capture_window_bytes is not None:
+                command.extend(["--capture-window-bytes", str(self.capture_window_bytes)])
             if self.frames:
                 command.extend(["--frames", str(Path(self.frames).resolve())])
             if self.frame_interval_ms is not None:
@@ -393,11 +399,21 @@ def nodraw_config(a):
         raise ValueError("choose --opgpu-draws or --opgpu-no-draw")
     enabled = draws or getattr(a, "opgpu_no_draw", False)
     if not enabled:
-        if any(getattr(a, name, None) for name in ("opgpu_module", "opgpu_backend", "opgpu_frames", "opgpu_window", "opgpu_capture_draw_class", "opgpu_capture_admission_tails")) or getattr(a, "opgpu_frame_interval_ms", None) is not None or getattr(a, "opgpu_capture_after_submit", None) is not None:
+        if any(getattr(a, name, None) for name in ("opgpu_module", "opgpu_backend", "opgpu_frames", "opgpu_window", "opgpu_capture_draw_class", "opgpu_capture_admission_tails", "opgpu_capture_window")) or getattr(a, "opgpu_capture_window_bytes", None) is not None or getattr(a, "opgpu_frame_interval_ms", None) is not None or getattr(a, "opgpu_capture_after_submit", None) is not None:
             raise ValueError("--opgpu-module/--opgpu-backend/--opgpu-frames/--opgpu-window require --opgpu-no-draw or --opgpu-draws")
         return False
     if getattr(a, "opgpu_capture_after_submit", None) is not None and a.opgpu_capture_after_submit < 0:
         raise ValueError("--opgpu-capture-after-submit must be nonnegative")
+    capture_window = getattr(a, "opgpu_capture_window", None)
+    if capture_window is not None:
+        match = re.fullmatch(r"([0-9]+):([0-9]+)", capture_window)
+        if not match or not 1 <= int(match[2]) <= 64 or int(match[1]) + int(match[2]) >= 2**64:
+            raise ValueError("--opgpu-capture-window requires START:COUNT, COUNT 1..64, without ID overflow")
+        if not draws:
+            raise ValueError("--opgpu-capture-window requires --opgpu-draws")
+    budget = getattr(a, "opgpu_capture_window_bytes", None)
+    if budget is not None and (budget <= 0 or capture_window is None):
+        raise ValueError("--opgpu-capture-window-bytes requires a window and positive byte budget")
     interval = getattr(a, "opgpu_frame_interval_ms", None)
     if interval is not None and interval <= 0:
         raise ValueError("--opgpu-frame-interval-ms must be positive")
@@ -473,7 +489,9 @@ def run(a):
         frame_interval_ms=getattr(a, "opgpu_frame_interval_ms", None),
         window=getattr(a, "opgpu_window", False), draws=getattr(a, "opgpu_draws", False),
         capture_draw_class=getattr(a, "opgpu_capture_draw_class", None),
-        capture_after_submit=getattr(a, "opgpu_capture_after_submit", None)) if no_draw else nullcontext()
+        capture_after_submit=getattr(a, "opgpu_capture_after_submit", None),
+        capture_window=getattr(a, "opgpu_capture_window", None),
+        capture_window_bytes=getattr(a, "opgpu_capture_window_bytes", None)) if no_draw else nullcontext()
     with manager as backend, open(d / "console.log", "wb") as log:
         extras, kwargs = [], {}
         if backend:
@@ -551,6 +569,8 @@ def main():
     r.add_argument("--retail-dir", type=Path, help="ADR-015 provider directory (default: <out>/image/retail)")
     r.add_argument("--module", type=Path, help="boot a replacement orbis.ko using a private disk overlay")
     r.add_argument("--opgpu-capture-after-submit", type=int, help="start dependency selection at this submit ID; IB/fault observation is always active")
+    r.add_argument("--opgpu-capture-window", help="full dependency snapshots for COUNT consecutive submits, starting with the first executed draw at/after START (e.g. 1200:12); requires --opgpu-draws")
+    r.add_argument("--opgpu-capture-window-bytes", type=int, help="total full-snapshot byte budget for the window (default: 4294967296); exhaustion stops with a diagnostic")
     r.add_argument("--opgpu-capture-admission-tails", action="store_true", help="observe raw GC descriptor tables before graphics locking and CPU-readable IB tails at admission; bounded private diagnostics, no execution changes")
     r.add_argument("--opgpu-capture-draw-class", choices=["rectangles", "textures"], help="capture strips; textures adds first shader classes and up to eight distinct texture/target layout snapshots (including unsupported descriptors)")
     r.add_argument("--opgpu-draws", action="store_true", help="execute supported Vulkan draws; unsupported features are named refusals")

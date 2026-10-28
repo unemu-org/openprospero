@@ -25,6 +25,9 @@ extern crate self as opgpu_runtime;
 #[cfg(test)]
 #[path = "../tests/support/capture_states.rs"]
 mod capture_states;
+#[cfg(test)]
+#[path = "../tests/support/private_capture.rs"]
+mod private_capture;
 
 pub mod buffer_ranges;
 pub mod capture;

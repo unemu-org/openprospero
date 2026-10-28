@@ -496,3 +496,54 @@ cache policy or completion ordering.
 - 0x51 renamed `SUBMIT_COMPLETE`.
 - `ERROR`: code table.
 
+
+## Imported shared RAM and private draw preparation (op-xe1.17)
+
+The wire protocol and MAP permissions are unchanged. Host import is an optional
+backend optimization admitted only by the documented macOS Apple Silicon MoltenVK
+shared-MTLBuffer alias contract: macOS aarch64, driverID MOLTENVK, Apple vendor ID
+0x106b, INTEGRATED_GPU, external-host import support and compatible HOST_VISIBLE |
+HOST_COHERENT memory. Startup records the detected contract. Every supported
+startup must pass a production two-MAP_SHARED-alias CPU/GPU read/write probe;
+probe errors fail validation/startup, while unsupported hardware uses mirrors.
+Vulkan HOST_COHERENT alone does not guarantee coherence of the original host
+pointer or a separate guest mapping. See [the platform contract and Apple/MoltenVK
+sources](../../docs/research/t5-host-import.md#supported-shared-alias-platform-contract).
+
+Private attachment LOAD snapshots and results preserve valid-prefix recovery.
+At an existing publication boundary, compute publication inside the draw command
+buffer is predicated on clear GPU draw statuses. MAP/backing/publication permission
+checks still apply. The runtime waits for completion before scalar label release,
+interrupt, flip, readback or submit completion. A bad speculative suffix publishes
+no invalid output; recovery restores the original LOAD/input snapshots and commits
+only the valid prefix. Colour publication retains byte-wise CPU-wins merging;
+depth retains unchanged-plane suppression. Held depth is a host-read dependency
+even when a refused handoff consumer left no resident colour target.
+
+**ASSUMED retail timing:** the intended retail obligation is visibility after the
+releasing EOP/cache completion. No established retail guarantee here requires
+render-target bytes to remain invisible before that label. A guest that reads only
+after observing release cannot distinguish earlier bytes; behavior of a guest
+polling those bytes before release has not been established. This is an explicit
+unverified retail timing assumption, with the proposed authored PS4 console probe
+in [the ordering note](../../docs/research/t5-host-import.md#ordering-and-publication).
+It must not be promoted to a measured GCN guarantee.
+
+Fragmented imported views are bounded to 1024 allocations and 16 MiB of logical
+translation metadata between retirements. At completed submit boundaries, eligible
+views and cached descriptors/keys are retired together after every GPU use and
+recovery fence. Epoch checks reject stale view handles. Budget/allocation failure
+uses the mirror path, including CPU publication from the original private baseline
+when a destination import cannot be allocated after LOAD. Physical imported
+windows retain device-lifetime ownership.
+
+Large admitted draws can precompute private vertex exports once per expanded
+vertex invocation and load their unchanged u32 bits in the existing graphics
+coefficient wrapper. Compatible consecutive resident draws can share a render
+pass while retaining graphics order, private status/launch storage and original
+LOAD/upload snapshots. A real input write or attachment change ends a group;
+valid-prefix recovery rebuilds groups for the actual prefix. Neither optimization
+creates a visibility or release boundary. Graphics and compute pipeline cache hits
+are counted separately; measured warm submits must create no pipelines of either
+kind. Mechanism, exactness argument, fault handling and GPU validation limits:
+[t5-vertex-prepass-render-pass.md](../../docs/research/t5-vertex-prepass-render-pass.md).

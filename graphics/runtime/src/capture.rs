@@ -31,6 +31,58 @@ pub struct Capture {
     after_submit: u64,
     texture_inventory: BTreeMap<String, bool>,
     texture_files: usize,
+    window: Option<Window>,
+}
+
+/// Explicit, bounded full-admission capture; no class or texture deduplication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowRange {
+    start: u64,
+    count: u32,
+}
+impl std::str::FromStr for WindowRange {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (start, count) = value
+            .split_once(':')
+            .ok_or("capture window requires START:COUNT")?;
+        let start = start.parse::<u64>().map_err(|_| "invalid window START")?;
+        let count = count.parse::<u32>().map_err(|_| "invalid window COUNT")?;
+        if count == 0 || count > 64 || start.checked_add(u64::from(count)).is_none() {
+            return Err("capture window COUNT must be 1..64 without submit ID overflow");
+        }
+        Ok(Self { start, count })
+    }
+}
+struct Window {
+    range: WindowRange,
+    budget: u64,
+    written: u64,
+    saved: u32,
+    previous: Option<(u32, u64)>,
+    pending: Option<WindowAdmission>,
+    stopped: bool,
+}
+struct WindowAdmission {
+    ctx: u32,
+    submit: u64,
+    flip_token: u64,
+    bytes: Result<Vec<u8>, &'static str>,
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if let Some(w) = &self.window {
+            if !w.stopped {
+                let (ctx, submit) = w.previous.unwrap_or((0, w.range.start));
+                let status = if w.saved == 0 {
+                    "incomplete_not_started"
+                } else {
+                    "incomplete_shutdown"
+                };
+                let _ = self.window_status(ctx, submit, status);
+            }
+        }
+    }
 }
 struct IbGeneration {
     ctx: u32,
@@ -74,6 +126,7 @@ impl Capture {
             after_submit: 0,
             texture_inventory: BTreeMap::new(),
             texture_files: 0,
+            window: None,
         })
     }
     pub fn select_rectangles(mut self) -> Self {
@@ -90,7 +143,132 @@ impl Capture {
         self.after_submit = first;
         self
     }
+    pub fn with_window(mut self, range: WindowRange, budget: u64) -> Self {
+        self.window = Some(Window {
+            range,
+            budget,
+            written: 0,
+            saved: 0,
+            previous: None,
+            pending: None,
+            stopped: false,
+        });
+        eprintln!(
+            "opgpu: capture_window armed start={} count={} byte_budget={budget}",
+            range.start, range.count
+        );
+        self
+    }
+    fn window_status(&self, ctx: u32, submit: u64, status: &str) -> std::io::Result<()> {
+        let w = self.window.as_ref().unwrap();
+        let mut log = File::options()
+            .append(true)
+            .create(true)
+            .open(self.directory.join("capture-window.jsonl"))?;
+        writeln!(log, "{{\"ctx\":{ctx},\"submit_id\":{submit},\"status\":{status:?},\"saved\":{},\"requested\":{},\"written_bytes\":{},\"byte_budget\":{}}}", w.saved, w.range.count, w.written, w.budget)?;
+        eprintln!("opgpu: capture_window status={status} ctx={ctx} submit={submit} saved={} requested={} written_bytes={} byte_budget={}", w.saved, w.range.count, w.written, w.budget);
+        Ok(())
+    }
+    fn observe_window(
+        &mut self,
+        runtime: &Runtime,
+        backing: &impl Backing,
+        submit: &crate::Submit,
+    ) -> std::io::Result<()> {
+        let Some(w) = self.window.as_mut() else {
+            return Ok(());
+        };
+        if w.stopped || (w.previous.is_none() && submit.submit_id < w.range.start) {
+            return Ok(());
+        }
+        if w.previous.is_some_and(|(ctx, id)| {
+            submit.ctx != ctx || id.checked_add(1) != Some(submit.submit_id)
+        }) {
+            w.stopped = true;
+            return self.window_status(
+                submit.ctx,
+                submit.submit_id,
+                "aborted_nonconsecutive_submit",
+            );
+        }
+        // Take the admission before any GPU/label writes. The first candidate
+        // is retained only after execution proves it really executed a draw.
+        let bytes = snapshot_submit(runtime, backing, submit).and_then(|dump| {
+            let bytes = dump.encode();
+            if bytes.len() as u64 > w.budget.saturating_sub(w.written) {
+                Err("aborted_byte_budget")
+            } else {
+                Ok(bytes)
+            }
+        });
+        // Errors from a synchronization-only candidate before the first draw
+        // cannot consume the requested drawing window or its byte budget.
+        w.pending = Some(WindowAdmission {
+            ctx: submit.ctx,
+            submit: submit.submit_id,
+            flip_token: submit.flip_token,
+            bytes,
+        });
+        Ok(())
+    }
+    /// Called after execution; admission bytes never come from the post-draw RAM.
+    pub fn complete_window(
+        &mut self,
+        ctx: u32,
+        submit: u64,
+        executed_draws: u64,
+        success: bool,
+    ) -> std::io::Result<()> {
+        let Some(w) = self.window.as_mut() else {
+            return Ok(());
+        };
+        let Some(pending) = w.pending.take() else {
+            return Ok(());
+        };
+        assert_eq!((ctx, submit), (pending.ctx, pending.submit));
+        if !success {
+            w.stopped = true;
+            return self.window_status(ctx, submit, "aborted_submit_fault");
+        }
+        if w.saved == 0 && executed_draws == 0 {
+            return Ok(());
+        }
+        // An I/O failure must not silently skip this admission and continue.
+        w.stopped = true;
+        let bytes = match pending.bytes {
+            Ok(bytes) => bytes,
+            Err(reason) => return self.window_status(ctx, submit, reason),
+        };
+        let flip_token = pending.flip_token;
+        let name = format!("window-{:03}-submit-{submit}.opgpdump", w.saved);
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(self.directory.join(&name))?;
+        file.write_all(&bytes)?;
+        let mut manifest = File::options()
+            .append(true)
+            .create(true)
+            .open(self.directory.join("dependency-captures.jsonl"))?;
+        writeln!(manifest, "{{\"dependency_capture\":{name:?},\"window\":true,\"ctx\":{ctx},\"submit_id\":{submit},\"flip_token\":{flip_token},\"draws\":{executed_draws},\"bytes\":{}}}", bytes.len())?;
+        w.written += bytes.len() as u64;
+        w.saved += 1;
+        w.previous = Some((ctx, submit));
+        w.stopped = w.saved == w.range.count;
+        let status = if w.stopped { "complete" } else { "captured" };
+        self.window_status(ctx, submit, status)
+    }
     pub fn reset_contexts(&mut self) {
+        if let Some(w) = &mut self.window {
+            if w.saved > 0 && !w.stopped {
+                w.pending = None;
+                w.stopped = true;
+                eprintln!(
+                    "opgpu: capture_window aborted_context_reset saved={}",
+                    w.saved
+                );
+            }
+        }
         self.pids.clear();
         self.writes.clear();
         self.admitted.clear();
@@ -143,6 +321,25 @@ impl Capture {
         else {
             return Ok(());
         };
+        self.observe_window(
+            runtime,
+            backing,
+            &crate::Submit {
+                ctx,
+                queue,
+                submit_id,
+                flip_token,
+                flags: 0,
+                ibs: packets
+                    .iter()
+                    .map(|ib| crate::Ib {
+                        va: ib.va,
+                        dwords: ib.dwords,
+                        kind: ib.kind,
+                    })
+                    .collect(),
+            },
+        )?;
         // Retain a bounded history independently of the ordinary file budget.
         // A short descriptor and a later longer descriptor can reuse one VA;
         // a fault copy alone cannot identify which generation supplied its tail.
@@ -665,7 +862,10 @@ fn snapshot_submit(
         .mappings
         .entries(submit.ctx)
         .map_err(|_| "missing_maps")?;
-    let size: u64 = maps.iter().map(|m| m.size).sum();
+    let size = maps
+        .iter()
+        .try_fold(0u64, |size, m| size.checked_add(m.size))
+        .ok_or("snapshot_budget")?;
     if size > 256 * 1024 * 1024 || maps.len() > 65536 {
         return Err("snapshot_budget");
     }
@@ -906,6 +1106,152 @@ mod tests {
     use crate::{dump, Ib, Map, PageImages, Submit, GPU_READ};
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn window_fixture(range: &str, budget: u64) -> (Capture, Runtime, PageImages, crate::Submit) {
+        let directory = std::env::temp_dir().join(format!(
+            "opgpu-window-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let capture = Capture::new(directory)
+            .unwrap()
+            .with_window(range.parse().unwrap(), budget);
+        let mut runtime = Runtime::default();
+        runtime.create(1).unwrap();
+        runtime
+            .mappings
+            .map(
+                1,
+                Map {
+                    va: 0x1000,
+                    size: 64,
+                    attr: GPU_READ,
+                    backing: 9,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        let mut pages = PageImages::default();
+        pages.insert(9, 0, vec![0; 64]).unwrap();
+        let submit = crate::Submit {
+            ctx: 1,
+            queue: 0,
+            submit_id: 1199,
+            flip_token: 0,
+            flags: 0,
+            ibs: vec![Ib {
+                va: 0x1000,
+                dwords: 1,
+                kind: 0,
+            }],
+        };
+        (capture, runtime, pages, submit)
+    }
+
+    #[test]
+    fn capture_window_selects_executed_start_and_preserves_every_admission_after_it() {
+        let (mut c, runtime, mut pages, mut submit) = window_fixture("1200:3", 1 << 20);
+        let directory = c.directory.clone();
+        for (id, draws) in [
+            (1199, 2),
+            (1200, 0),
+            (1201, 0),
+            (1202, 2),
+            (1203, 0),
+            (1204, 3),
+            (1205, 2),
+        ] {
+            submit.submit_id = id;
+            pages.write(9, 32, &(id as u32).to_le_bytes()).unwrap();
+            c.observe(&runtime, &pages, &dump::submit_message(&submit, id as u32))
+                .unwrap();
+            // A label/GPU publication changes the real memory after admission.
+            pages.write(9, 32, &[0xff; 4]).unwrap();
+            c.complete_window(1, id, draws, true).unwrap();
+        }
+        let w = c.window.as_ref().unwrap();
+        assert_eq!(w.saved, 3);
+        assert!(w.stopped && w.written <= w.budget);
+        let manifest =
+            std::fs::read_to_string(directory.join("dependency-captures.jsonl")).unwrap();
+        assert_eq!(manifest.lines().count(), 3);
+        for (index, id) in [1202, 1203, 1204].into_iter().enumerate() {
+            let bytes =
+                std::fs::read(directory.join(format!("window-{index:03}-submit-{id}.opgpdump")))
+                    .unwrap();
+            let snapshot = dump::Dump::decode(&bytes).unwrap();
+            assert!(snapshot.records.iter().any(|r| matches!(r, dump::Record::Page { id: 9, offset: 0, bytes } if bytes[32..36] == (id as u32).to_le_bytes())));
+        }
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn capture_window_budget_gap_fault_and_reset_stop_without_skipping_missing_submits() {
+        let (mut c, runtime, pages, mut submit) = window_fixture("1200:3", 1);
+        let directory = c.directory.clone();
+        submit.submit_id = 1200;
+        c.observe(&runtime, &pages, &dump::submit_message(&submit, 1))
+            .unwrap();
+        c.complete_window(1, 1200, 0, true).unwrap();
+        assert!(
+            !c.window.as_ref().unwrap().stopped,
+            "non-draw candidates cannot consume the window"
+        );
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+        for failure in ["budget", "gap", "rewind", "context", "fault", "reset"] {
+            let (mut c, runtime, pages, mut submit) =
+                window_fixture("1200:3", if failure == "budget" { 1 } else { 1 << 20 });
+            let directory = c.directory.clone();
+            submit.submit_id = 1200;
+            c.observe(&runtime, &pages, &dump::submit_message(&submit, 1))
+                .unwrap();
+            c.complete_window(1, 1200, 1, true).unwrap();
+            if failure == "reset" {
+                c.reset_contexts();
+            }
+            submit.submit_id = match failure {
+                "gap" => 1202,
+                "rewind" => 1199,
+                _ => 1201,
+            };
+            if failure == "context" {
+                submit.ctx = 2;
+            }
+            c.observe(&runtime, &pages, &dump::submit_message(&submit, 2))
+                .unwrap();
+            c.complete_window(1, submit.submit_id, 1, failure != "fault")
+                .unwrap();
+            let w = c.window.as_ref().unwrap();
+            assert!(w.stopped, "{failure}");
+            assert_eq!(
+                w.saved,
+                if failure == "budget" { 0 } else { 1 },
+                "{failure}"
+            );
+            assert!(w.written <= w.budget);
+            drop(c);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+        assert_eq!(
+            "1200:12".parse::<WindowRange>().unwrap(),
+            WindowRange {
+                start: 1200,
+                count: 12
+            }
+        );
+        for invalid in [
+            "1200",
+            "1200:0",
+            "1200:65",
+            "-1:12",
+            "1:x",
+            "18446744073709551615:2",
+        ] {
+            assert!(invalid.parse::<WindowRange>().is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn mapped_capture_is_bounded_records_missing_bytes_and_never_writes_empty_files() {
@@ -1218,13 +1564,23 @@ mod tests {
                 .observe(&runtime, &pages, &dump::submit_message(&submit, id as u32))
                 .unwrap();
         }
-        let following = std::fs::read_to_string(directory.join("fault-00-following.jsonl")).unwrap();
+        let following =
+            std::fs::read_to_string(directory.join("fault-00-following.jsonl")).unwrap();
         let following: Vec<_> = following.lines().collect();
         assert_eq!(following.len(), 4);
-        assert!(following[..2].iter().all(|row| row.contains("\"submit_id\":3")));
-        assert!(following[2..].iter().all(|row| row.contains("\"submit_id\":4")));
-        assert!(following.iter().all(|row| row.contains("\"terminal_offset\":null")));
-        assert_eq!(std::fs::read(directory.join("fault-00-following-001.bin")).unwrap(), original);
+        assert!(following[..2]
+            .iter()
+            .all(|row| row.contains("\"submit_id\":3")));
+        assert!(following[2..]
+            .iter()
+            .all(|row| row.contains("\"submit_id\":4")));
+        assert!(following
+            .iter()
+            .all(|row| row.contains("\"terminal_offset\":null")));
+        assert_eq!(
+            std::fs::read(directory.join("fault-00-following-001.bin")).unwrap(),
+            original
+        );
         assert_eq!(capture.following[0].remaining, 0);
         assert_eq!(capture.generations.len(), 256);
         assert_eq!(

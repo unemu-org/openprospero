@@ -80,6 +80,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             false
         };
+        let draws_enabled = args.get(1).map(String::as_str) == Some("--draws");
         let mut option = |name: &str| -> Result<Option<String>, Box<dyn std::error::Error>> {
             if let Some(index) = args.iter().position(|arg| arg == name) {
                 if index < 4 || index + 1 >= args.len() {
@@ -92,6 +93,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         let selector = option("--capture-draw-class")?;
+        let capture_window = option("--capture-window")?
+            .map(|s| s.parse::<opgpu_runtime::capture::WindowRange>())
+            .transpose()?;
+        let capture_budget = option("--capture-window-bytes")?
+            .map(|s| s.parse::<u64>())
+            .transpose()?;
+        if capture_budget == Some(0) || (capture_budget.is_some() && capture_window.is_none()) {
+            return Err(
+                "--capture-window-bytes requires --capture-window and a positive byte budget"
+                    .into(),
+            );
+        }
+        if capture_window.is_some() && !draws_enabled {
+            return Err(
+                "--capture-window requires --draws to prove the first executed draw".into(),
+            );
+        }
         let after_submit = option("--capture-after-submit")?
             .map(|s| s.parse::<u64>())
             .transpose()?;
@@ -104,13 +122,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let capture = option("--capture")?
             .map(|directory| opgpu_runtime::capture::Capture::new(directory.into()))
             .transpose()?;
-        if (selector.is_some() || after_submit.is_some()) && capture.is_none() {
+        if (selector.is_some() || after_submit.is_some() || capture_window.is_some())
+            && capture.is_none()
+        {
             return Err(
-                "--capture-draw-class/--capture-after-submit requires --capture DIR".into(),
+                "--capture-draw-class/--capture-after-submit/--capture-window requires --capture DIR".into(),
             );
         }
         let capture = capture.map(|c| {
             let c = c.after_submit(after_submit.unwrap_or(0));
+            let c = if let Some(range) = capture_window {
+                c.with_window(range, capture_budget.unwrap_or(4 * 1024 * 1024 * 1024))
+            } else {
+                c
+            };
             if selector.as_deref() == Some("textures") {
                 c.select_textures()
             } else if selector.is_some() {
@@ -141,7 +166,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             || !(args.len() == 4 || (args.len() == 5 && args[4] == "--poll"))
         {
             return Err(
-                "usage: opgpu vhost (--no-draw | --draws) (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--capture-draw-class rectangles|textures] [--capture-after-submit N] [--frames DIR] [--frame-interval-ms N] [--window]"
+                "usage: opgpu vhost (--no-draw | --draws) (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--capture-draw-class rectangles|textures] [--capture-after-submit N] [--capture-window START:COUNT] [--capture-window-bytes N] [--frames DIR] [--frame-interval-ms N] [--window]"
                     .into(),
             );
         }

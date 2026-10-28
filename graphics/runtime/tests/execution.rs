@@ -11,6 +11,8 @@ use opgpu_runtime::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+#[path = "support/private_capture.rs"]
+mod private_capture;
 #[path = "support/setup_r11.rs"]
 mod setup_r11;
 
@@ -633,6 +635,92 @@ fn nop_truncated_root_then_independent_root_executes_eop_interrupt() {
         );
         assert_eq!(submit.ibs[0].dwords, 1);
     }
+}
+
+#[test]
+fn live_work_budget_is_independent_of_event_capacity() {
+    // One authored NOP consumes more command work than the event ring has
+    // slots, yet emits no event. Only its following EOP and completion do.
+    let mut words = vec![pkt3(op::NOP, 0x3ffe, false)];
+    words.resize(16384, 0);
+    words.extend(eop(LABEL, 2, 2, 42, false));
+    assert!(words.len() > opgpu_runtime::vhost::MAX_EVENTS);
+    for old_limit in [true, false] {
+        let (mut runtime, mut pages, mut submit) = setup(&[pkt3(op::NOP, 0, false), 0]);
+        runtime.mappings.unmap(1, IB, 8).unwrap();
+        let mut commands = map(IB, words.len() as u64 * 4, GPU_READ, 0);
+        commands.backing = 10;
+        runtime.mappings.map(1, commands).unwrap();
+        pages.insert(10, 0, to_bytes(&words)).unwrap();
+        submit.ibs[0].dwords = words.len() as u32;
+        runtime.limits = opgpu_runtime::vhost::Session::new(Time(0)).runtime.limits;
+        assert_eq!(runtime.limits.max_dwords, 1 << 22);
+        if old_limit {
+            runtime.limits.max_dwords = opgpu_runtime::vhost::MAX_EVENTS as u64 - 1;
+        }
+        let mut out = Capture::default();
+        let result = runtime.submit(&submit, &mut pages, &mut Time(1000), &mut out);
+        if old_limit {
+            assert!(
+                matches!(result, Err(Fault::BadPacket { ref reason, .. }) if reason.contains("IB dword budget exhausted"))
+            );
+            assert_failed(&out, 5);
+            assert!(labels(&out).is_empty());
+        } else {
+            let summary = result.unwrap();
+            assert_eq!(summary.nops, 1);
+            assert_eq!(summary.labels, 1);
+            assert_eq!(out.events.len(), 2);
+            assert_eq!(labels(&out), [(LABEL, 42, 8, 2)]);
+            assert!(matches!(
+                out.events.last(),
+                Some(Event::SubmitComplete { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn completed_predecessors_survive_a_damaged_successor_and_context_recovers() {
+    let words = eop(LABEL, 2, 2, 42, false);
+    let (mut runtime, mut pages, mut submit) = setup(&words);
+    let mut out = Capture::default();
+    for id in [1, 2] {
+        submit.submit_id = id;
+        runtime
+            .submit(&submit, &mut pages, &mut Time(1000), &mut out)
+            .unwrap();
+        assert!(
+            matches!(out.events.last(), Some(Event::SubmitComplete { submit_id, .. }) if *submit_id == id)
+        );
+    }
+    let before = out.events.len();
+    pages.write(9, 0x100, &0x40000000u32.to_le_bytes()).unwrap();
+    submit.submit_id = 3;
+    assert!(runtime
+        .submit(&submit, &mut pages, &mut Time(1000), &mut out)
+        .is_err());
+    assert!(matches!(
+        out.events[before..],
+        [Event::Error { submit_id: 3, .. }]
+    ));
+    assert_eq!(read(&runtime, &pages, 1, LABEL, 8), 42u64.to_le_bytes());
+    assert_eq!(
+        out.events
+            .iter()
+            .filter(|e| matches!(e, Event::SubmitComplete { .. }))
+            .count(),
+        2
+    );
+    pages.write(9, 0x100, &to_bytes(&words)).unwrap();
+    submit.submit_id = 4;
+    runtime
+        .submit(&submit, &mut pages, &mut Time(1000), &mut out)
+        .unwrap();
+    assert!(matches!(
+        out.events.last(),
+        Some(Event::SubmitComplete { submit_id: 4, .. })
+    ));
 }
 
 #[test]
@@ -1330,10 +1418,9 @@ fn label_budget_precedes_stores_and_preserves_the_completed_prefix() {
 #[ignore = "requires OPGPU_IB_FAULT_DIR; actual captured recycling regression, no GPU"]
 fn private_fault_copies_reproduce_recycling_without_segment_reordering() {
     use opgpu_pm4::{packet::Op, Item, Walker};
-    let directory = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_IB_FAULT_DIR")
-            .expect("OPGPU_IB_FAULT_DIR must name private captured fault copies"),
-    );
+    let Some(directory) = private_capture::historical("OPGPU_IB_FAULT_DIR") else {
+        return;
+    };
     let manifest = std::fs::read_to_string(directory.join("ib-faults.jsonl")).unwrap();
     let first = manifest.lines().next().unwrap();
     let number = |key: &str| {
@@ -1467,9 +1554,9 @@ fn private_fault_copies_reproduce_recycling_without_segment_reordering() {
 #[ignore = "requires OPGPU_SETUP_FAULT_DIR; submit-657 timestamp-overwrite evidence, hashes only, no GPU"]
 fn private_setup_fault_is_an_overwritten_header_not_a_register_window() {
     use opgpu_pm4::{packet::Op, Item, Walker};
-    let directory = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_FAULT_DIR").expect("set OPGPU_SETUP_FAULT_DIR"),
-    );
+    let Some(directory) = private_capture::historical("OPGPU_SETUP_FAULT_DIR") else {
+        return;
+    };
     let admission = std::fs::read(directory.join("fault-00-admission.bin")).unwrap();
     let consumed = std::fs::read(directory.join("fault-00-consumed.bin")).unwrap();
     let reread = std::fs::read(directory.join("fault-00-reread.bin")).unwrap();
@@ -1569,10 +1656,9 @@ fn private_setup_fault_is_an_overwritten_header_not_a_register_window() {
 #[test]
 #[ignore = "requires OPGPU_SETUP_PROVENANCE_DIR; captured prior-submit timestamp origin and root-size change, hashes only, no GPU"]
 fn private_setup_provenance_names_the_previous_short_ib_timestamp() {
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_PROVENANCE_DIR")
-            .expect("set OPGPU_SETUP_PROVENANCE_DIR to the diagnostic run's opgpu-ibs directory"),
-    );
+    let Some(dir) = private_capture::historical("OPGPU_SETUP_PROVENANCE_DIR") else {
+        return;
+    };
     let number = |line: &str, key: &str| -> u64 {
         line.split(&format!("\"{key}\":"))
             .nth(1)
@@ -1748,10 +1834,9 @@ fn completion_scalar_precedes_immediate_command_storage_reuse() {
 #[ignore = "requires OPGPU_SETUP_R4_DIR; admission/consumed/reread generation evidence, bounded NOP exhaustion and recovery; no GPU"]
 fn private_setup_r4_truncated_nop_precedes_execution_and_context_recovers() {
     use opgpu_pm4::{header::PKT3_NOP_PAD, Item, Walker};
-    let directory = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_R4_DIR")
-            .expect("set OPGPU_SETUP_R4_DIR to the round-4 opgpu-ibs directory"),
-    );
+    let Some(directory) = private_capture::historical("OPGPU_SETUP_R4_DIR") else {
+        return;
+    };
     for n in 0..2 {
         let a = std::fs::read(directory.join(format!("fault-{n:02}-admission.bin"))).unwrap();
         let c = std::fs::read(directory.join(format!("fault-{n:02}-consumed.bin"))).unwrap();
@@ -1812,9 +1897,9 @@ fn private_setup_r4_truncated_nop_precedes_execution_and_context_recovers() {
 #[ignore = "requires OPGPU_SETUP_R5_DIR; compare complete previous admissions with the malformed replacement tail; no GPU"]
 fn private_setup_r5_generations_reject_replaced_truncated_tail() {
     use opgpu_pm4::{Item, Walker};
-    let directory = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_R5_DIR").expect("set OPGPU_SETUP_R5_DIR"),
-    );
+    let Some(directory) = private_capture::historical("OPGPU_SETUP_R5_DIR") else {
+        return;
+    };
     let va = 0x1000100900;
     let mut same_length_predecessors = 0;
     for generation in 0..8 {
@@ -1854,9 +1939,9 @@ fn private_setup_r5_generations_reject_replaced_truncated_tail() {
 #[ignore = "requires OPGPU_SETUP_R7_DIR; short and complete longer generations already alias at admission; walker still reports the truncated extent"]
 fn private_setup_r7_short_descriptor_already_names_the_longer_generation() {
     use opgpu_pm4::{Item, Walker};
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_R7_DIR").expect("set OPGPU_SETUP_R7_DIR"),
-    );
+    let Some(dir) = private_capture::historical("OPGPU_SETUP_R7_DIR") else {
+        return;
+    };
     let short = std::fs::read(dir.join("fault-00-admission.bin")).unwrap();
     let longer = std::fs::read(dir.join("fault-00-generation-009.bin")).unwrap();
     let following = std::fs::read(dir.join("fault-00-following-000.bin")).unwrap();
@@ -1885,9 +1970,9 @@ fn private_setup_r7_short_descriptor_already_names_the_longer_generation() {
 #[ignore = "requires OPGPU_SETUP_R8_DIR; inspect the complete pre-execution MAP dump, no GPU or capture bytes in git"]
 fn private_setup_r8_descriptor_extent_and_next_root_interrupt() {
     use opgpu_pm4::{packet::Op, Item, Walker};
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_R8_DIR").expect("set OPGPU_SETUP_R8_DIR"),
-    );
+    let Some(dir) = private_capture::historical("OPGPU_SETUP_R8_DIR") else {
+        return;
+    };
     let dump =
         Dump::decode(&std::fs::read(dir.join("draw-textures-04.opgpdump")).unwrap()).unwrap();
     let mut runtime = Runtime::default();
@@ -2055,9 +2140,9 @@ fn submitted_non_nop_extent_is_not_grown_from_a_longer_same_address_descriptor()
 fn private_setup_r10_submit_564_exceeds_old_live_limit_without_a_loop() {
     use opgpu_pm4::{Item, Walker};
     use opgpu_vhost::proto::Message;
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_R10_DIR").expect("set OPGPU_SETUP_R10_DIR"),
-    );
+    let Some(dir) = private_capture::historical("OPGPU_SETUP_R10_DIR") else {
+        return;
+    };
     let dump =
         Dump::decode(&std::fs::read(dir.join("draw-textures-05.opgpdump")).unwrap()).unwrap();
     let ibs = dump
@@ -2148,9 +2233,9 @@ fn private_setup_r10_submit_564_exceeds_old_live_limit_without_a_loop() {
 #[ignore = "requires OPGPU_SETUP_R10_DIR; submit 565 already contains submit 564's stale timestamp at admission, no GPU"]
 fn private_setup_r10_submit_565_is_corrupt_at_admission_after_564() {
     use opgpu_pm4::{Header, PacketType, Walker};
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("OPGPU_SETUP_R10_DIR").expect("set OPGPU_SETUP_R10_DIR"),
-    );
+    let Some(dir) = private_capture::historical("OPGPU_SETUP_R10_DIR") else {
+        return;
+    };
     let admission = std::fs::read(dir.join("fault-00-admission.bin")).unwrap();
     let consumed = std::fs::read(dir.join("fault-00-consumed.bin")).unwrap();
     let reread = std::fs::read(dir.join("fault-00-reread.bin")).unwrap();

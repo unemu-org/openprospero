@@ -74,6 +74,32 @@ class MiniSyscoreLaunch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "require --launch direct"):
                 s24.launch_config(args)
 
+    def test_consecutive_capture_window_reaches_runtime_and_rejects_invalid_modes(self):
+        argv = ["syscore_explore.py", "run", "--label", "capture-r26", "--opgpu-draws",
+                "--opgpu-capture-window", "1200:12", "--opgpu-capture-window-bytes", "4294967296"]
+        with patch.object(s24.sys, "argv", argv), patch.object(s24, "run", return_value=0) as run, patch.object(s24, "nodraw_config", return_value=True):
+            self.assertEqual(s24.main(), 0)
+        self.assertEqual(run.call_args.args[0].opgpu_capture_window, "1200:12")
+        self.assertEqual(run.call_args.args[0].opgpu_capture_window_bytes, 4294967296)
+        for window in ["1200", "1200:0", "1200:65", "-1:12", "18446744073709551615:2"]:
+            with self.assertRaisesRegex(ValueError, "START:COUNT"):
+                s24.nodraw_config(self.args(opgpu_draws=True, opgpu_capture_window=window))
+        with self.assertRaisesRegex(ValueError, "requires --opgpu-draws"):
+            s24.nodraw_config(self.args(opgpu_no_draw=True, opgpu_capture_window="1200:12"))
+        with self.assertRaisesRegex(ValueError, "positive byte budget"):
+            s24.nodraw_config(self.args(opgpu_draws=True, opgpu_capture_window_bytes=1))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "iso").mkdir()
+            (directory / "iso/opgpu.ko").write_bytes(b"authored module fixture")
+            with patch.object(s24.subprocess, "Popen") as popen:
+                popen.return_value.poll.return_value = None
+                with s24.NoDrawBackend(directory, "/synthetic/opgpu", "4G", draws=True,
+                                       capture_window="1200:12", capture_window_bytes=4294967296):
+                    command = popen.call_args.args[0]
+                    self.assertEqual(command[command.index("--capture-window") + 1], "1200:12")
+                    self.assertEqual(command[command.index("--capture-window-bytes") + 1], "4294967296")
+
     def test_direct_comparison_retains_prelaunch_and_custom_program(self):
         self.assertEqual(s24.launch_config(self.args(launch="direct", pre=["/SceSysAvControl.elf:3"])),
                          ("direct", "/system/sys/SceSysCore.elf", ("/SceSysAvControl.elf",)))
