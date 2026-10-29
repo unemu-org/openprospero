@@ -49,6 +49,7 @@
 #include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/dev/gc/graphics.h>
 #include <compat/sce/sce_scanin.h>
+#include <compat/sce/sce_hid.h>
 #include <compat/sce/sce_ipmi.h>
 #include <compat/sce/sce_evf.h>
 #include <compat/sce/sce_sema.h>
@@ -394,6 +395,7 @@ sce_proc_free(struct proc *p)
 	sce_sema_detach(sema);
 	sce_ipmi_detach(ipmi);
 	sce_scanin_detach(sp);
+	sce_hid_detach(sp);
 	/* Knotes still on a kqueue are detached and go away with it. */
 	knlist_clear(&sp->events, 0);
 	sce_proc_release(sp);

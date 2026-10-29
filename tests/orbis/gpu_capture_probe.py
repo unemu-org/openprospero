@@ -28,11 +28,11 @@ uname -v
 sha256 /boot/kernel/orbis.ko
 ncpu=$(sysctl -n hw.ncpu)
 for script in trace-no-gnm.d trace.d trace-snapshot.d trace-admission.d; do
- dtrace -e -Z -s "/mnt/$script" "$ncpu" >"$R/compile.txt" 2>&1
+ dtrace -e -Z -s "/mnt/$script" "$ncpu" "$(jls -j sony jid)" >"$R/compile.txt" 2>&1
  rc=$?; cat "$R/compile.txt"; echo "full-trace-compile $script rc=$rc"
  [ "$rc" = 0 ] || exit 1
 done
-dtrace -Z -s /mnt/trace-admission.d -o "$R/trace.txt" "$ncpu" 2>"$R/trace.err" & D=$!
+dtrace -Z -s /mnt/trace-admission.d -o "$R/trace.txt" "$ncpu" "$(jls -j sony jid)" 2>"$R/trace.err" & D=$!
 i=0
 until grep -q S24-DT-READY "$R/trace.txt" 2>/dev/null || [ "$i" -ge 90 ] || ! kill -0 "$D" 2>/dev/null; do sleep 1; i=$((i+1)); done
 cat "$R/trace.err"

@@ -9,6 +9,8 @@
 #include <string.h>
 #include <stdarg.h>
 #include <sys/time.h>
+#include <sys/queue.h>
+#define _KERNEL
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -27,9 +29,17 @@ typedef uint64_t vm_ooffset_t;
 typedef size_t vm_size_t;
 typedef void *vm_object_t;
 struct mtx { pthread_mutex_t m; };
+struct sx { int unused; };
+struct sce_proc { struct sx lock; bool title; };
+struct proc;
+static struct sce_proc image;
+static struct sce_proc *sce_proc_get(struct proc *);
+static void sx_slock(struct sx *s) { (void)s; }
+static void sx_sunlock(struct sx *s) { (void)s; }
 struct prison { void *osd; int refs; struct mtx pr_mtx; };
 struct ucred { struct prison *cr_prison; };
-struct proc { void *p_sysent; int p_pid; const char *p_comm; };
+struct proc { void *p_sysent; int p_pid; const char *p_comm; struct sce_proc *image; };
+static struct sce_proc *sce_proc_get(struct proc *p) { assert(p->image);return p->image; }
 struct thread { struct proc *td_proc; struct ucred *td_ucred; };
 struct uio { struct thread *uio_td; long uio_resid; };
 struct cdev { int unused; };
@@ -43,10 +53,11 @@ struct cdevsw {
  int (*d_mmap_single)(struct cdev *, vm_ooffset_t *, vm_size_t, vm_object_t *, int);
 };
 struct make_dev_args { int mda_flags, mda_uid, mda_gid, mda_mode; struct cdevsw *mda_devsw; };
-struct handle { void *data; void (*dtor)(void *); };
+struct handle { void *data; void (*dtor)(void *); struct handle *next; };
 static int vector, other_vector;
 static void *sce_exec_sysvec = &vector;
-static struct proc sony = { &vector, 1, "hid" }, native, prospero = { &other_vector, 2, "native" };
+static struct proc sony = { &vector, 1, "hid", &image }, native,
+ prospero = { &other_vector, 2, "native", NULL };
 static struct prison jail_a = { .pr_mtx={PTHREAD_MUTEX_INITIALIZER} },
  jail_b = { .pr_mtx={PTHREAD_MUTEX_INITIALIZER} };
 static struct ucred cred = { &jail_a };
@@ -55,7 +66,13 @@ static struct thread td = { &sony, &cred }, native_td = { &native, &cred },
 static _Thread_local struct thread *curthread;
 static _Thread_local struct handle *current_file;
 static struct cdev node;
+static struct handle *priv_files;
+static struct mtx priv_lock = { PTHREAD_MUTEX_INITIALIZER };
 static int mutexes, destroyed, fail_make, fail_priv, logs;
+static void (*before_priv_registration)(void);
+static void (*after_priv_registration)(void);
+static void (*before_priv_destruction)(void);
+static _Thread_local int held_locks;
 static int ticks = 1;
 static u_int hz = 1000;
 static char last_log[300];
@@ -73,16 +90,39 @@ static void capture_log(int level, const char *fmt, ...) {
 static void mtx_init(struct mtx *m,const char *n,void *t,int f) {
  (void)n;(void)t;assert(f==MTX_DEF);assert(!pthread_mutex_init(&m->m,0));mutexes++;
 }
-static void mtx_lock(struct mtx *m) { assert(!pthread_mutex_lock(&m->m)); }
-static void mtx_unlock(struct mtx *m) { assert(!pthread_mutex_unlock(&m->m)); }
+static void mtx_lock(struct mtx *m) { assert(!pthread_mutex_lock(&m->m));held_locks++; }
+static void mtx_unlock(struct mtx *m) { held_locks--;assert(!pthread_mutex_unlock(&m->m)); }
 static void mtx_destroy(struct mtx *m) { assert(!pthread_mutex_destroy(&m->m));mutexes--; }
 static u_int atomic_load_acq_int(u_int *p) { return __atomic_load_n(p,__ATOMIC_ACQUIRE); }
 static void atomic_add_acq_int(u_int *p,u_int n) { __atomic_fetch_add(p,n,__ATOMIC_ACQUIRE); }
 static void atomic_subtract_rel_int(u_int *p,u_int n) { __atomic_fetch_sub(p,n,__ATOMIC_RELEASE); }
 static int devfs_set_cdevpriv(void *data,void (*dtor)(void *)) {
+ assert(!held_locks); /* FreeBSD allocates its registration with M_WAITOK. */
  assert(current_file && !current_file->data);
  if (fail_priv) return ENOMEM;
- current_file->data=data;current_file->dtor=dtor;return 0;
+ if (before_priv_registration) before_priv_registration();
+ mtx_lock(&priv_lock);
+ current_file->data=data;current_file->dtor=dtor;
+ current_file->next=priv_files;priv_files=current_file;
+ mtx_unlock(&priv_lock);
+ if (after_priv_registration) after_priv_registration();
+ return 0;
+}
+static int devfs_foreach_cdevpriv(struct cdev *dev,int (*cb)(void *,void *),void *arg) {
+ int error=0;assert(dev==&node);
+ mtx_lock(&priv_lock);
+ for(struct handle *h=priv_files;h;h=h->next) if((error=cb(h->data,arg))) break;
+ mtx_unlock(&priv_lock);return error;
+}
+static void drop_cdevpriv(struct handle *h) {
+ mtx_lock(&priv_lock);
+ struct handle **p=&priv_files;
+ while(*p && *p!=h) p=&(*p)->next;
+ assert(*p==h);*p=h->next;
+ mtx_unlock(&priv_lock);
+ /* Match devfs_destroy_cdevpriv: unlink before the unlocked destructor. */
+ if (before_priv_destruction) before_priv_destruction();
+ h->dtor(h->data);memset(h,0,sizeof(*h));
 }
 static void make_dev_args_init(struct make_dev_args *args) { memset(args,0,sizeof(*args)); }
 static int make_dev_s(struct make_dev_args *args,struct cdev **dev,const char *name) {
@@ -91,7 +131,7 @@ static int make_dev_s(struct make_dev_args *args,struct cdev **dev,const char *n
  if (fail_make) return EEXIST;
  *dev=&node;return 0;
 }
-static void destroy_dev(struct cdev *dev) { assert(dev==&node);destroyed++; }
+static void destroy_dev(struct cdev *dev) { assert(dev==&node && !priv_files);destroyed++; }
 int sce_hid_load(void);
 void sce_hid_unload(void);
 bool sce_hid_busy(void);
@@ -106,7 +146,7 @@ bool sce_hid_busy(void);
 #define M_WAITOK 1
 #define M_ZERO 2
 static void *hid_alloc(size_t n,int type,int flags) {
- (void)type;assert(flags==(M_WAITOK|M_ZERO));return calloc(1,n);
+ (void)type;assert(!held_locks && flags==(M_WAITOK|M_ZERO));return calloc(1,n);
 }
 static void hid_free(void *p,int type) { (void)type;free(p); }
 #define malloc hid_alloc
@@ -136,8 +176,18 @@ static int osd_jail_set_reserved(struct prison *p,int slot,void **r,void *d) {
  assert(slot==1 && !p->osd);p->osd=d;osd_free_reserved(r);return 0;
 }
 static int copyin(const void *src,void *dst,size_t n) {
+ assert(!held_locks);
  if ((uintptr_t)src<4096) return EFAULT;
  memcpy(dst,src,n);return 0;
+}
+static int copyout(const void *src,void *dst,size_t n) {
+ assert(!held_locks);
+ if ((uintptr_t)dst<4096) return EFAULT;
+ memcpy(dst,src,n);return 0;
+}
+static uint64_t test_time_us = 1000000;
+static void getmicrouptime(struct timeval *tv) {
+ tv->tv_sec=test_time_us/1000000;tv->tv_usec=test_time_us%1000000;
 }
 static int sleeps;
 static int msleep(void *chan,struct mtx *m,int flags,const char *name,int t) {

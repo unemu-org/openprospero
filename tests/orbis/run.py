@@ -1361,15 +1361,18 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 and all(rc_of(o).get(k) == 0 for k in ("npdrm-host-rc", "npdrm-native-rc")), o)
 
     if r.group("hid"):
-        o = r.sh(f"timeout -k 2 30 {J} sh ./hid_guest.sh; echo hid-rc=$?;"
+        o = r.sh("timeout -k 2 30 sh ./hid_state_guest.sh; echo hid-state-rc=$?;"
+                 f"timeout -k 2 30 {J} sh ./hid_guest.sh; echo hid-rc=$?;"
                  " ./hid_native; echo hid-host-rc=$?;"
                  f" {J} ./hid_native; echo hid-native-rc=$?;"
-                 f" {J} stat -f '%Lp:%u:%g' /dev/hid", 40)
+                 f" {J} stat -f '%Lp:%u:%g' /dev/hid", 75)
         r.image("tests/orbis/images/hid.c", o)
+        r.image("tests/orbis/images/hid_pad.c", o)
         r.image("tests/orbis/images/hid_native.c", o)
         r.check("Orbis HID focus and headless input isolation",
                 dmem_ok(o, "hid.c", "hid-rc") and line_in(o, "600:0:0")
-                and all(rc_of(o).get(k) == 0 for k in ("hid-host-rc", "hid-native-rc")), o)
+                and all(rc_of(o).get(k) == 0 for k in
+                        ("hid-state-rc", "hid-host-rc", "hid-native-rc")), o)
 
     if r.group("ajm_boot"):
         o = r.sh(f"timeout -k 2 30 {J} ./ajm_boot; echo ajm-boot-rc=$?;"

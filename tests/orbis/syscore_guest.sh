@@ -405,35 +405,7 @@ syscall:orbis:orbis_get_proc_type_info:return /errno == 0/ {
 	printf("%6d %d %s proc_type_info flags 0x%x\n", (timestamp - t0) / 1000000, pid, execname,
 	    this->q[3]);
 }
-syscall:orbis:orbis_ipmimgr_call:entry {
-	printf("%6d %d %s ipmi op 0x%x kid 0x%x args 0x%x size %d cookie 0x%x tid %d\n",
-	    (timestamp - t0) / 1000000, pid, execname, arg0, arg1, arg3, (int)arg4, arg5, tid);
-}
-/* op 0x10 (diagnostic event, op-mol.10): the argument block as raw words */
-syscall:orbis:orbis_ipmimgr_call:entry /arg0 == 0x10 && arg3 != 0 && arg4 >= 64/ {
-	this->w = (uint64_t *)copyin(arg3, 64);
-	printf("%6d %d %s ipmi 0x10 words %016x %016x %016x %016x %016x %016x %016x %016x\n",
-	    (timestamp - t0) / 1000000, pid, execname, this->w[0], this->w[1], this->w[2],
-	    this->w[3], this->w[4], this->w[5], this->w[6], this->w[7]);
-}
-syscall:orbis:orbis_ipmimgr_call:entry /arg0 == 0x10 && arg3 != 0 && arg4 >= 8 && arg4 < 64/ {
-	this->w = (uint64_t *)copyin(arg3, 8);
-	printf("%6d %d %s ipmi 0x10 word0 %016x\n", (timestamp - t0) / 1000000, pid, execname,
-	    this->w[0]);
-}
-/* every 622 return: syscall status and the result32 word */
-syscall:orbis:orbis_ipmimgr_call:return /self->a2 != 0/ {
-	this->r = (int *)copyin(self->a2, 4);
-	printf("%6d %d %s ipmi op 0x%x = %d errno %d result32 %d\n", (timestamp - t0) / 1000000,
-	    pid, execname, self->a0, (int)arg0, errno, this->r[0]);
-}
-/* kernel side of op 0x10 (absent from kernels before op-mol.10; dtrace -Z tolerates that) */
-sce:::ipmi-diag {
-	this->k = (uint64_t *)arg5;
-	printf("%6d %d %s sdt ipmi-diag kid 0x%x size %d %016x %016x %016x %016x %016x %016x %016x %016x\n",
-	    (timestamp - t0) / 1000000, arg0, execname, arg1, (int)arg2, this->k[0], this->k[1],
-	    this->k[2], this->k[3], this->k[4], this->k[5], this->k[6], this->k[7]);
-}
+/* Bounded IPMI correlation is composed from pad_trace.d below. */
 proc:::create {
 	printf("%6d %d %s proc create child %d\n", (timestamp - t0) / 1000000, pid, execname,
 	    args[0]->p_pid);
@@ -472,10 +444,31 @@ END { printa("count %s %s %@d\n", @calls); printa("failcount %s %s errno %d: %@d
 EOF
 cat /mnt/evf_trace.d >> $R/trace.d || exit 1
 cat /mnt/gpu_trace.d >> $R/trace.d || exit 1
+cat /mnt/pad_trace.d >> $R/trace.d || exit 1
 # Fail on missing required observer probes instead of accepting an empty trace
 # under -Z (the older, unrelated fragments intentionally tolerate absent SDT).
 dtrace -l -n 'sce:::gpu-op' -n 'fbt::graphics_ioctl:' \
     -n 'fbt::codec_ioctl:' -n 'fbt::orbis_dce_ioctl:' -n 'fbt::sys_ioctl:' || exit 1
+# Check each required probe separately: one match must not hide another's absence.
+# copyin/copyout are IFUNC resolvers; require the actual SMAP/ERMS implementations.
+for pad_probe in syscall:orbis:open:entry syscall:orbis:open:return \
+    syscall:orbis:orbis_ioctl:entry syscall:orbis:orbis_ioctl:return \
+    syscall:orbis:read:entry syscall:orbis:read:return \
+    syscall:orbis:orbis_ipmimgr_call:entry syscall:orbis:orbis_ipmimgr_call:return \
+    fbt:kernel:copyin_*smap_*:entry fbt:kernel:copyin_*smap_*:return \
+    fbt:kernel:copyout_*smap_*:entry fbt:kernel:copyout_*smap_*:return \
+    fbt:orbis:ipmi_enqueue:entry fbt:orbis:ipmi_finish:entry
+do
+    # This dtrace can return zero for a description with no matches. Check
+    # the numeric listing rows as well as its exit status; -Z must not hide it.
+    dtrace -l -n "$pad_probe" > "$R/pad-probes.txt" 2>&1
+    pad_probe_rc=$?
+    cat "$R/pad-probes.txt"
+    if [ "$pad_probe_rc" -ne 0 ] || ! awk '$1 ~ /^[0-9]+$/ { found=1 } END { exit !found }' "$R/pad-probes.txt"; then
+        echo "ERROR: required S24 observer probe missing: $pad_probe"
+        exit 1
+    fi
+done
 if [ "$OPGPU_NO_DRAW" = 1 ]; then
     echo 'BEGIN { runtime_capture = 1; }' >> $R/trace.d
     dtrace -l -n 'sce:::gpu-phase' -n 'sce:::kevent-deliver' || exit 1
@@ -484,8 +477,8 @@ if [ "$GNM_PAYLOAD" = 1 ]; then
     cat /mnt/gnm_trace.d >> $R/trace.d || exit 1
     dtrace -l -n 'fbt::soreceive:' -n 'fbt::sousrsend:' || exit 1
 fi
-# $1 in the IPC fragment is the running guest's CPU count (per-CPU budgets).
-dtrace -Z -s $R/trace.d -o $R/dt.txt "$ncpu" 2> $R/dt.err & D=$!
+# $1 is the CPU count (per-CPU budgets); $2 scopes pad/IPMI to this exact jail.
+dtrace -Z -s $R/trace.d -o $R/dt.txt "$ncpu" "$JID" 2> $R/dt.err & D=$!
 i=0; until grep -q S24-DT-READY $R/dt.txt 2>/dev/null || [ $i -ge 120 ] || ! kill -0 $D 2>/dev/null
 do sleep 1; i=$((i+1)); done
 echo dtrace-waited=$i

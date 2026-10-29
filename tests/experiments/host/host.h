@@ -23,6 +23,7 @@ int ps4abi_host_open(void);
 int ps4abi_host_log_ok(void);
 int ps4abi_host_arm(ps4abi_u64 budget_us);
 int ps4abi_host_run(const struct experiment *experiment);
-void ps4abi_host_finish(int publish_end);
+/* Finalize the file, then publish run.end to klog. Returns 1 when published. */
+int ps4abi_host_finish(int publish_end);
 
 #endif /* EXP_HOST_H */

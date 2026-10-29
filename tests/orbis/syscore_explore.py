@@ -43,6 +43,11 @@ GnmCompositor, ShellUI/eboot.bin and ShellCore. Core/debugger failure falls back
 to a DTrace ustack snapshot, with an inventory to identify unscheduled sleepers.
 Bounded GnmCompositor Unix stream hex capture is enabled by default; --no-gnm-payload
 disables it. gpu-ipc-summary.json summarizes emitted records and trace diagnostics.
+pad-ipmi-summary.json aggregates bounded HID/Mbus and IPMI metadata from the
+exact Sony jail: successful and failed open/ioctl/read, actual copy extents,
+caller PCs, and request sequence/endpoint/method/result correlation. No pad or
+Mbus payloads, device/user IDs or arbitrary endpoint names are copied by this
+extension. Its raw trace and the existing klog observers remain private.
 
 Firmware and results stay outside the repository (ADR-000).
 """
@@ -74,6 +79,7 @@ import evf_trace  # noqa: E402
 import gpu_capture  # noqa: E402
 import gpu_ipc_trace  # noqa: E402
 import syscore_trace  # noqa: E402
+import pad_trace  # noqa: E402
 
 OBJ = os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj"))
 LOCK = os.path.join(OBJ, "image.lock")
@@ -544,6 +550,8 @@ def run(a):
         (d / f"{name}.txt").write_text(body)
     trace = sections.get("trace", "")
     (d / "gpu-ipc-summary.json").write_text(json.dumps(gpu_ipc_trace.summarize(
+        trace), indent=2) + "\n")
+    (d / "pad-ipmi-summary.json").write_text(json.dumps(pad_trace.summarize(
         trace), indent=2) + "\n")
     gpu_capture.write_artifacts(trace, d, REPO)
     (d / "status.txt").write_text(status + "\n")

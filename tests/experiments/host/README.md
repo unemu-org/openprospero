@@ -115,7 +115,7 @@ function does not get `run.call`. The formatting is provided by the original `ps
 After the final note the host appends `run.end` only to the file, performs `fsync` on the log (retrying EINTR)
 and checks `close`; errors of both operations are reported only in the console log. `run.end` goes to the klog
 only once the write, `fsync` and `close` have succeeded; each error means no `run.end`. It finalises the file in the same way after an error
-of the write before entry into the experiment. After the run or after rejecting the configuration it waits in `sleep(1)` for the title to be closed
+of the write before entry into the experiment. A title built with `PS4ABI_RUN_END_KLOG_ONLY` (the S27 pad probe) never writes `run.end` to its file; klog is its only receipt. After the run or after rejecting the configuration it waits in `sleep(1)` for the title to be closed
 with the PS button. This is a deliberate update of the S54 assumption about `return` from `main`: the current
 `scripts/orbis-new.sh` of the kit describes SIGSYS in `_exit` and error CE-34878-0 after such a return.
 An experiment ended by a signal or hung will not print `run.end`; a second experiment never

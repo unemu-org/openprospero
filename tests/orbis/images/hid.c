@@ -26,16 +26,26 @@ int main(void)
     struct sce_hid_focus f={1,{1079,0,0,0}};
     struct sce_hid_focus_request r={3,0xa5a5a5a5,(u64)&f,1,{0xa5}};
     struct sce_hid_focus_request original=r;
-    check(success(S(54,fd,SCE_HID_FOCUS,&r)) && same(&r,&original,sizeof(r)), "HID READ SysCore application focus call succeeds");
+    check(error(S(54,fd,SCE_HID_FOCUS,&r),1) && same(&r,&original,sizeof(r)), "HID title cannot replace system application focus");
     int ok=1;
     for(unsigned app=0;app<2;app++) for(unsigned sel=0;sel<4;sel++) {
         if(sel==2) continue;
         r.selector=sel;r.application=app;
         f.count=4;for(unsigned i=0;i<4;i++) f.pids[i]=100+i;
-        ok &= success(S(54,fd,SCE_HID_FOCUS,&r));
-        f.count=0;ok &= success(S(54,fd,SCE_HID_FOCUS,&r));
+        ok &= error(S(54,fd,SCE_HID_FOCUS,&r),1);
+        f.count=0;ok &= error(S(54,fd,SCE_HID_FOCUS,&r),1);
     }
-    check(ok,"HID process and application ownership lists replace and clear");
+    check(ok,"HID title cannot set or clear process and application ownership");
+    struct sce_hid_privilege_request privilege={3,1};
+    check(error(S(54,fd,SCE_HID_PRIVILEGE,&privilege),1),"HID title cannot grant process privilege");
+    privilege.level=256;
+    check(error(S(54,fd,SCE_HID_PRIVILEGE,&privilege),22),"HID unknown privilege level refused");
+    u64 elapsed=0xa5a5a5a5a5a5a5a5;
+    struct sce_hid_idle_request idle={(u64)&elapsed,3,0xa5a5a5a5};
+    check(error(S(54,fd,SCE_HID_IDLE,&idle),19) && elapsed==0xa5a5a5a5a5a5a5a5,
+        "HID idle no-pad ENODEV leaves output untouched");
+    idle.selector=2;
+    check(error(S(54,fd,SCE_HID_IDLE,&idle),22),"HID unsupported idle selector refused");
     r.selector=3;r.application=1;f.count=5;
     check(error(S(54,fd,SCE_HID_FOCUS,&r),22),"HID oversized count refused");
     f.count=1;f.pids[0]=-1;
@@ -52,6 +62,8 @@ int main(void)
     for(unsigned i=0;i<4;i++) ok &= error(S(54,fd,queries[i],&q),19);
     for(unsigned i=0;i<64;i++) ok &= output[i]==0xa5;
     check(ok,"HID no physical devices and no invented query output");
+    q.pad=1;
+    check(error(S(54,fd,SCE_HID_BATTERY,&q),1),"HID measured title battery key zero refusal");
     ok=1;
     const u64 refused[]={0xc0184808,0x80104808,0x80184809,0x80084805,0x80084806};
     for(unsigned i=0;i<5;i++) ok &= error(S(54,fd,refused[i],&r),25);
@@ -65,7 +77,7 @@ int main(void)
     check(error(C(477,0,0x4000,1,1,fd,0),22),"HID mmap refuses");
     i64 fd2=S(5,"/dev/hid",0,0);close_fd(fd);
     r.selector=3;r.application=1;f.count=1;f.pids[0]=1079;
-    check(success(fd2) && success(S(54,fd2,SCE_HID_FOCUS,&r)),"HID reopen focus remains usable");
+    check(success(fd2) && error(S(54,fd2,SCE_HID_FOCUS,&r),1),"HID reopen retains focus authorization");
     close_fd(fd2);
     fd=S(5,"/dev/hid",0,0);
     check(success(fd),"HID blocking reader opens");

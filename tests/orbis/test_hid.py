@@ -35,7 +35,8 @@ class Hid(unittest.TestCase):
                               + handlers + (REPO / "tests/orbis/host/hid.c").read_text())
             subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-pthread", "-O1", "-g",
                             *KERNEL_WARNINGS, "-fsanitize=address,undefined",
-                            "-I", tmp, "-I", str(REPO / "kernel/sys"), str(source), "-o", str(exe)], check=True)
+                            "-I", tmp, "-I", str(REPO / "tests/orbis/host"),
+                            "-I", str(REPO / "kernel/sys"), str(source), "-o", str(exe)], check=True)
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("diagnostics PASS", result.stdout)
@@ -60,9 +61,13 @@ class Hid(unittest.TestCase):
                               ("sce_crt.S", "hid.c")], tmp)
             build.build_native(cc, lld, "hid_native", [str(Path(build.IMAGES, name)) for name in
                                ("native_crt.S", "hid_native.c")], tmp)
+            build.build_image(cc, lld, "hid_pad", [str(Path(build.IMAGES, name)) for name in
+                              ("sce_crt.S", "hid_pad.c")], tmp)
+            build.build_hid_state_module(cc, lld, tmp)
 
     def test_wait_harness_syntax(self):
         subprocess.run(["sh", "-n", str(REPO / "tests/orbis/hid_guest.sh")], check=True)
+        subprocess.run(["sh", "-n", str(REPO / "tests/orbis/hid_state_guest.sh")], check=True)
 
     def test_readonly_console_probe_compiles(self):
         runtime = Path.home() / "src/orbis-ports/ps4-abi-console-run/abi-core/runtime"

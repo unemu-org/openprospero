@@ -7,6 +7,27 @@
 #define SCE_HID_BATTERY 0x8010480cUL
 #define SCE_HID_SPARK 0x8010481cUL
 #define SCE_HID_NAME 0x8010484bUL
+#define SCE_HID_IDLE 0x8010480fUL
+#define SCE_HID_PRIVILEGE 0x80084809UL
+/* READ libScePad 11.00 +0x6070/+0x5f40. Not device-id queries. */
+struct sce_hid_idle_request {
+	uint64_t address;
+	uint32_t selector, padding;
+};
+struct sce_hid_privilege_request {
+	uint32_t selector, level;
+};
+struct sce_hid_device_request {
+	uint32_t device_id, subtype;
+	uint64_t address;
+};
+_Static_assert(sizeof(struct sce_hid_idle_request) == 16, "HID idle transport");
+_Static_assert(__builtin_offsetof(struct sce_hid_idle_request, selector) == 8,
+    "HID idle selector");
+_Static_assert(sizeof(struct sce_hid_privilege_request) == 8, "HID privilege");
+_Static_assert(sizeof(struct sce_hid_device_request) == 16, "HID device query");
+_Static_assert(__builtin_offsetof(struct sce_hid_device_request, address) == 8,
+    "HID device pointer");
 struct sce_hid_focus_request {
 	uint32_t selector, padding;
 	uint64_t address;
@@ -23,6 +44,31 @@ _Static_assert(__builtin_offsetof(struct sce_hid_focus_request, application) == 
     "HID application");
 _Static_assert(sizeof(struct sce_hid_focus) == 20, "HID focus list");
 #ifdef _KERNEL
+struct prison;
+struct sce_proc;
+/* Internal authored state, NOT a Sony report/USB format. Only the measured
+ * button subset is admitted. No userspace feed or test ioctl is exposed. */
+#define SCE_HID_PAD_BUTTONS 0x800060f0U
+#define SCE_HID_PAD_PS 0x80000000U
+#define SCE_HID_PAD_CLIENTS 64
+#define SCE_HID_PAD_HISTORY 64
+struct sce_hid_pad_sample {
+	uint64_t sequence, generation, time_us;
+	uint32_t buttons;
+	bool attached;
+};
+/* Caller holds pr alive for the entire client lifetime and authorizes/binds
+ * its session before calling. Caller must hold a module dependency/reference.
+ * Handles are kernel-only, globally unique for this module lifetime. APIs
+ * sleep; do not call from interrupt context. Every output is kernel memory.
+ * read(history=true): EAGAIN if empty; EOVERFLOW resynchronizes the cursor
+ * so the next read returns the latest state. Errors leave output untouched. */
+int sce_hid_pad_set(struct prison *, bool, uint32_t);
+int sce_hid_pad_client_open(struct prison *, uint64_t *);
+int sce_hid_pad_client_close(struct prison *, uint64_t);
+int sce_hid_pad_read(struct prison *, uint64_t, bool,
+    struct sce_hid_pad_sample *);
+void sce_hid_detach(struct sce_proc *);
 int sce_hid_load(void);
 void sce_hid_unload(void);
 bool sce_hid_busy(void);

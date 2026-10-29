@@ -21,6 +21,7 @@ import struct
 import shutil
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1044,6 +1045,29 @@ def build_hostile(dest):
     save(d, "dynlib/bad/strtab.prx")
 
 
+def build_hid_state_module(cc, lld, out):
+    """Test-only KLD for the kernel-only pad API; no production input feed.
+
+    Uses real FreeBSD headers without running build.sh or modifying that tree.
+    Keep the ABI flags consistent with bsd.kmod.mk on amd64.
+    """
+    freebsd = Path(os.environ.get("FREEBSD_SRC", "~/src/orbkit-dev/freebsd-src")).expanduser()
+    obj = Path(out, "hid_state_test.o")
+    module = Path(out, "hid_state_test.ko")
+    with tempfile.TemporaryDirectory(prefix="hid-kmod-") as tmp:
+        Path(tmp, "machine").symlink_to(freebsd / "sys/amd64/include")
+        Path(tmp, "x86").symlink_to(freebsd / "sys/x86/include")
+        run([cc, "-target", "x86_64-unknown-freebsd15", "-ffreestanding", "-nostdinc",
+             "-O2", "-fno-common", "-fno-pic", "-fno-stack-protector", "-mno-red-zone",
+             "-mno-mmx", "-mno-sse", "-msoft-float", "-mcmodel=kernel",
+             "-Wall", "-Wextra", "-Werror", "-std=gnu17", "-D_KERNEL", "-DKLD_MODULE",
+             "-I", tmp, "-I", str(freebsd / "sys"), "-I", str(freebsd / "include"),
+             "-I", os.path.join(REPO, "kernel/sys"), "-c",
+             os.path.join(HERE, "kmod/hid_state_test.c"), "-o", str(obj)])
+    run([lld, "-r", "-d", "--build-id=sha1", str(obj), "-o", str(module)])
+    return str(module)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(
@@ -1101,7 +1125,7 @@ def main():
                  "sysctl_sony", "openpsid", "namedobj", "mmap_bits", "mname", "dmem", "dmem_gpu", "sandbox_path",
                  "fs_sandbox_type", "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "ipmi_step46", "ipmi_step57", "ipmi_step78", "ipmi_step8", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc",
-                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "regmgr", "start_stubs", "dipsw", "metadbg", "av_devices", "npdrm", "sshot", "hmd", "icc", "devact", "hid", "devctl", "nmount", "app_sandbox", "mempool", "fpu", "cpusets", "vnet"):
+                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "regmgr", "start_stubs", "dipsw", "metadbg", "av_devices", "npdrm", "sshot", "hmd", "icc", "devact", "hid", "hid_pad", "devctl", "nmount", "app_sandbox", "mempool", "fpu", "cpusets", "vnet"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir,
                           ["-DTEST_COMPILED_SDK=0x07508001"] if name == "spin" else
@@ -1179,6 +1203,8 @@ def main():
     shutil.copy2(os.path.join(HERE, "devctl_guest.sh"), os.path.join(dest, "devctl_guest.sh"))
     shutil.copy2(os.path.join(HERE, "metadbg_guest.sh"), os.path.join(dest, "metadbg_guest.sh"))
     shutil.copy2(os.path.join(HERE, "hid_guest.sh"), os.path.join(dest, "hid_guest.sh"))
+    shutil.copy2(os.path.join(HERE, "hid_state_guest.sh"), os.path.join(dest, "hid_state_guest.sh"))
+    shutil.copy2(build_hid_state_module(cc, lld, objdir), os.path.join(dest, "hid_state_test.ko"))
     shutil.copy2(os.path.join(HERE, "av_devices_guest.sh"), os.path.join(dest, "av_devices_guest.sh"))
     shutil.copy2(os.path.join(HERE, "vnet_guest.sh"), os.path.join(dest, "vnet_guest.sh"))
     shutil.copy2(os.path.join(HERE, "nmount_guest.sh"), os.path.join(dest, "nmount_guest.sh"))

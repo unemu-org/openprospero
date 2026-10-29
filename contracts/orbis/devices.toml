@@ -899,11 +899,24 @@ class = "sony"
 status = "partial"
 test = "tests/orbis/run.py#Orbis HID focus and headless input isolation"
 open_mode = "READ HidControl O_RDONLY; access modes accepted"
-isolation = "Orbis sysvec at every operation; exact-jail OSD; cross-jail descriptor EXDEV; 0600 root:wheel ASSUMED"
+isolation = "Orbis sysvec at every operation; exact-jail OSD; cross-jail descriptor EXDEV; process-image-bound clients (exec/exit/fd transfer EBADF); 0600 root:wheel ASSUMED"
 unknown_ioctl = "ENOTTY; at most 16 full command identities and one saturation log, shared rate limiter"
-# READ transport, ASSUMED headless model: no physical device ids or events.
+# S27.2 first slice: docs/research/s27-hid-state.md (sources and limitations).
+# READ transport; ASSUMED no pad by default, one kernel-authored logical pad.
+# Kernel API only: no userspace feed, raw Sony report or wired USB enum claimed.
+# ASSUMED 64 clients/jail, 64 shared transitions with independent cursors;
+# EMFILE at capacity, EOVERFLOW resyncs history to current state, no silent loss.
+# Kernel handles never reused in a module lifetime, across jails or last close.
+# Detached state neutralizes buttons; reconnect increments connection generation.
+# MEASURED 2026-10-29 foreground DS4 title, under ASSUMED SDK public layout:
+# cross/circle=0x4000/0x2000; up/right/down/left=0x10/0x20/0x40/0x80;
+# PS=0x80000000 reached the title; connected/count=1/1. These masks name
+# internal state only. No public 120-byte output is asserted as a raw ioctl.
+# scePadRead(count=1) after a pause returned current state, not a queued press;
+# the internal history API makes no claim about Sony FIFO/history semantics.
 # Focus lists last until replacement/clear/jail destruction/module unload.
-# No retail permission, PID exit cleanup or arbitration semantics claimed.
+# ASSUMED only existing system profiles may replace focus or privilege state.
+# No retail permission, PID-exit focus cleanup or arbitration semantics claimed.
 # Nonblocking read EAGAIN, blocking read signal-interruptible, poll empty.
 # No focus getter established; device-id getters return ENODEV untouched.
 # FreeBSD generic metadata ioctls precede the driver. FIONBIO/FIOASYNC accepted.
@@ -917,6 +930,34 @@ payload = "selector:u32@0 pointer:u64@8 application:u8@16; nested count:i32 pids
 fact = "read:libSceHidControl.sprx@11.00#0x3eb"
 # READ selectors 0/1/3; application 0=process, 1=application; padding ignored.
 # ASSUMED exact-jail independent last-writer lists, count 0..4, positive pids.
+# ASSUMED title EPERM; malformed input EINVAL/EFAULT before authorization.
+
+[[device.ioctl]]
+name = "get_pad_idle"
+command = 0x8010480f
+direction = "in"
+size = 16
+payload = "pointer:u64@0 selector:u32@8 padding@12 ignored; nested idle:u64"
+fact = "read:libScePad.sprx@11.00#0x60b1"
+# READ wrapper +0x6070: selector is the public argument; result is eight bytes.
+# Only selector 3 (Pad) admitted; unknown selectors EINVAL. Not a device key.
+# ASSUMED microseconds since attach or last changed button state (including
+# release), using guest monotonic time. Duplicate state does not reset idle.
+# No pad ENODEV with untouched output; attached pad copies exactly 8 bytes;
+# bad nested output EFAULT. Never unconditional zero success. Units remain OPEN.
+
+[[device.ioctl]]
+name = "set_process_privilege"
+command = 0x80084809
+direction = "in"
+size = 8
+payload = "selector:u32@0 level:u32@4 (wrapper zero-extends public u8)"
+fact = "read:libScePad.sprx@11.00#0x5f7b"
+# READ Pad selector 3; Keyboard selector 1 at libSceKeyboard +0x158b.
+# READ ShellUI Pad callers supply level 1 at +0x669f and 0 at +0x66d4.
+# ASSUMED levels 0/1 retained across the image's live clients; other levels or
+# selectors EINVAL. Only system profiles may set (title EPERM). Last client
+# close or image detach clears it. No new credentials or input bypass granted.
 
 [[device.ioctl]]
 name = "device_info_absent"
@@ -933,6 +974,9 @@ direction = "in"
 size = 16
 payload = "device_id:u32@0 subtype:u32@4 pointer:u64@8"
 fact = "read:libSceHidControl.sprx@11.00#0x4d2"
+# MEASURED 2026-10-29 ordinary installed foreground title: key 0/subtype 1
+# fails errno 1 (EPERM), no nested output. Preserved for title profiles only;
+# system-profile behavior and other keys remain ASSUMED ENODEV, not success.
 
 [[device.ioctl]]
 name = "spark_absent"

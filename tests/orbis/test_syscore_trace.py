@@ -6,6 +6,7 @@ from unittest.mock import patch
 import evf_trace
 import exec_snapshot
 import gpu_ipc_trace
+import pad_trace
 import syscore_trace
 
 
@@ -27,7 +28,7 @@ class FullTrace(unittest.TestCase):
                     script = syscore_trace.compose(payload, snapshot)
                     expected = (base + evf_trace.script() +
                                 (exec_snapshot.script() if snapshot else '') +
-                                gpu_ipc_trace.GPU + gpu_ipc_trace.CAPTURE +
+                                gpu_ipc_trace.GPU + gpu_ipc_trace.CAPTURE + pad_trace.script() +
                                 (gpu_ipc_trace.payload_script() if payload else ''))
                     self.assertEqual(script, expected)
                     self.assertEqual(syscore_trace.pointer_type_errors(script), [])
@@ -40,7 +41,10 @@ class FullTrace(unittest.TestCase):
         broken = 'fbt::kqueue_register:entry { this->k = (struct kevent *)arg1; }\n'
         self.assertEqual(syscore_trace.pointer_type_errors(broken), [])
         with patch.object(gpu_ipc_trace, 'CAPTURE', broken):
-            errors = syscore_trace.pointer_type_errors(syscore_trace.compose())
+            # The bounded pad observer replaces the old raw IPMI clause;
+            # retain its historical type here as the regression fixture.
+            legacy = 'sce:::ipmi-diag { this->k = (uint64_t *)arg5; }\n'
+            errors = syscore_trace.pointer_type_errors(legacy + syscore_trace.compose())
         self.assertEqual(len(errors), 1)
         self.assertIn('this->k: uint64_t *', errors[0])
         self.assertIn('= struct kevent *', errors[0])

@@ -17,7 +17,13 @@
 
 #define PS4ABI_LINE 1024
 #define PS4ABI_MAX_MODULES 256
-#define LOG_PATH "/data/opexp.log"
+#ifndef PS4ABI_LOG_PATH
+#define PS4ABI_LOG_PATH "/data/opexp.log"
+#endif
+#define LOG_PATH PS4ABI_LOG_PATH
+#ifndef PS4ABI_LOG_MODE
+#define PS4ABI_LOG_MODE 0666
+#endif
 
 static int log_fd = -1;
 static _Atomic int log_failed;
@@ -151,7 +157,7 @@ int ps4abi_host_open(void)
     /* Only called after configuration validation. Each valid launch replaces
      * the previous run's log: this title runs one experiment per launch.
      */
-    int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0666);
+    int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, PS4ABI_LOG_MODE);
     if (fd < 0) {
         ps4abi_note("host: %s cannot open (errno %d), nothing run", LOG_PATH, errno);
         return 0;
@@ -360,16 +366,22 @@ int ps4abi_host_run(const struct experiment *experiment)
     return 1;
 }
 
-/* Finalize the evidence, then publish. The file gets run.end last, then fsync
- * and close; klog gets run.end only after all of that succeeded. Any failure
- * means no run.end anywhere. Afterwards the enforcer stands down: the title
- * idles (no clean exit exists on this console, see host_main.c). */
-void ps4abi_host_finish(int publish_end)
+/* Finalize the evidence, then publish. By default the file gets run.end last,
+ * then fsync and close; klog gets run.end only after all of that succeeded.
+ * A title built with PS4ABI_RUN_END_KLOG_ONLY keeps run.end out of the file:
+ * a file cannot attest to its own successful close, so klog is its only
+ * receipt. Any failure means no run.end anywhere. Afterwards the enforcer
+ * stands down: the title idles (no clean exit exists on this console, see
+ * host_main.c). */
+int ps4abi_host_finish(int publish_end)
 {
-    int published = publish_end && file_line(end_line);
-    if (publish_end && !published) {
+    int published = publish_end && !run_incomplete;
+#ifndef PS4ABI_RUN_END_KLOG_ONLY
+    if (published && !file_line(end_line)) {
         ps4abi_note("host: run.end not written to %s; run.end suppressed", LOG_PATH);
+        published = 0;
     }
+#endif
     if (!host_close()) {
         published = 0;
     }
@@ -379,4 +391,5 @@ void ps4abi_host_finish(int publish_end)
         ps4abi_note("host: evidence not finalized; run.end suppressed");
     }
     enforcer_standdown = 1;
+    return published;
 }

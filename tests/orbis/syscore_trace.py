@@ -12,6 +12,7 @@ import tempfile
 import evf_trace
 import exec_snapshot
 import gpu_ipc_trace
+import pad_trace
 
 HERE = Path(__file__).resolve().parent
 
@@ -24,6 +25,7 @@ def write_fragments(directory, names=evf_trace.DEFAULT_NAMES, all_ops=False,
     (directory / 'gpu_trace.d').write_text(gpu_ipc_trace.GPU + gpu_ipc_trace.CAPTURE +
         (gpu_ipc_trace.ADMISSION if admission_tails else ''))
     (directory / 'gnm_trace.d').write_text(gpu_ipc_trace.payload_script())
+    (directory / 'pad_trace.d').write_text(pad_trace.script())
 
 
 def compose(gnm_payload=True, snapshot=False, admission_tails=False):
@@ -34,14 +36,15 @@ def compose(gnm_payload=True, snapshot=False, admission_tails=False):
     """
     guest = (HERE / 'syscore_guest.sh').read_text()
     start = guest.index("cat > $R/trace.d <<'EOF'\n")
-    end = guest.index('# $1 in the IPC fragment', start)
+    end = guest.index('# $1 is the CPU count', start)
     base, appends = guest[start:end].split('\nEOF\n', 1)
     with tempfile.TemporaryDirectory(prefix='s24-trace-') as tmp:
         write_fragments(tmp, snapshot=snapshot, admission_tails=admission_tails)
         appends = re.sub(r'/mnt/(\w+\.d)',
                          lambda m: shlex.quote(str(Path(tmp) / m[1])), appends)
         shell = (f'R={shlex.quote(tmp)}\nGNM_PAYLOAD={int(gnm_payload)}\nOPGPU_NO_DRAW=0\n'
-                 'dtrace() { test "$1" = -l; }\n' + base + '\nEOF\n' + appends)
+                 'dtrace() { test "$1" = -l || return 1; '
+                 'echo "1 syscall orbis fixture entry"; }\n' + base + '\nEOF\n' + appends)
         subprocess.run(['sh', '-eu'], input=shell, text=True, check=True,
                        capture_output=True)
         return (Path(tmp) / 'trace.d').read_text()
