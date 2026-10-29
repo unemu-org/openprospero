@@ -71,6 +71,7 @@
 #define	ORBIS_SYS_writev	121
 #define	ORBIS_SYS_fchown	123
 #define	ORBIS_SYS_fchmod	124
+#define	ORBIS_SYS_orbis_netgetiflist	125
 #define	ORBIS_SYS_setreuid	126
 #define	ORBIS_SYS_setregid	127
 #define	ORBIS_SYS_rename	128

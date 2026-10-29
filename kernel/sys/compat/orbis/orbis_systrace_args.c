@@ -534,6 +534,15 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
+	/* orbis_netgetiflist */
+	case 125: {
+		struct orbis_netgetiflist_args *p = params;
+		uarg[a++] = (intptr_t)p->buf; /* void * */
+		iarg[a++] = p->count; /* int */
+		iarg[a++] = p->flags; /* int */
+		*n_args = 3;
+		break;
+	}
 	/* setreuid */
 	case 126: {
 		struct setreuid_args *p = params;
@@ -2800,6 +2809,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 1:
 			p = "mode_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_netgetiflist */
+	case 125:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "int";
+			break;
+		case 2:
+			p = "int";
 			break;
 		default:
 			break;
@@ -5489,6 +5514,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* fchmod */
 	case 124:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_netgetiflist */
+	case 125:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

@@ -22,6 +22,122 @@
 #   size, on a field <orbsdk_prefix><FIELD> (or the field's orbsdk_name) and equals the offset.
 # - read:<image>@<firmware>#<address>: a reading, described in docs/research/.
 
+# S27 cable-less console: docs/research/s27-netcheck.md. All unused bytes are
+# ASSUMED reserved/zero. Row align 4, native flags, MTU meaning at +88, no-address
+# zero representation, callback bit assignments, initial-empty subscription,
+# coalescing/retained-mask semantics, socket backend and RX/TX total order are
+# ASSUMED. Setter layouts are READ at SceShellCore+609227..6093e8; storage-only
+# policy while carrier is down is ASSUMED (no bandwidth shaper/data plane).
+# READ SceShellCore+2d85ae..2d85db waits for UP completion and +2dbbbb..2dbc51
+# consumes configuration-success/stopped groups 0x20000000/0x40000000.
+# INFERRED/ASSUMED producer mapping: native admin-UP/IPv4 add -> 0x20000000,
+# admin-DOWN/IPv4 delete -> 0x40000000; concrete interface subscribers only.
+# Global (-1) subscription is separate (SceShellCore+2dbbfa), not a wildcard.
+# ASSUMED physical link-change bit: 4. Socket send/receive reservation: 1024 bytes
+# each. These are backend policy, not measurements of retail event production.
+# ASSUMED device identity policy: generate a local MAC with FreeBSD's
+# ether_gen_addr; no retail MAC address or Sony OUI is fabricated.
+[[struct]]
+name = "sce_net_ifinfo"
+header = "compat/sce/sce_net.h"
+size = 480
+align = 4
+fact = "read:libSceNet.sprx@11.00#0x5d54"
+[[struct.field]]
+name = "name"
+offset = 0
+size = 16
+fact = "read:libSceNet.sprx@11.00#0x5db7"
+[[struct.field]]
+name = "index"
+offset = 32
+size = 4
+fact = "read:libSceNet.sprx@11.00#0x5cc0"
+[[struct.field]]
+name = "inet"
+offset = 40
+size = 32
+fact = "read:libSceNet.sprx@11.00#0xf66e"
+[[struct.field]]
+name = "flags"
+offset = 72
+size = 4
+fact = "read:libSceNet.sprx@11.00#0xf5cd"
+[[struct.field]]
+name = "kind"
+offset = 76
+size = 4
+fact = "read:libSceNet.sprx@11.00#0xf557"
+[[struct.field]]
+name = "mac"
+offset = 80
+size = 6
+fact = "read:libSceNet.sprx@11.00#0xf533"
+[[struct.field]]
+name = "mtu"
+offset = 88
+size = 4
+fact = "read:SceShellCore.elf@11.00#0x2ddd5e"
+
+[[struct]]
+name = "sce_net_registration"
+header = "compat/sce/sce_net.h"
+size = 8
+align = 4
+fact = "read:libSceNet.sprx@11.00#0x5718"
+[[struct.field]]
+name = "socket"
+offset = 0
+size = 4
+[[struct.field]]
+name = "update"
+offset = 4
+size = 4
+
+[[struct]]
+name = "sce_net_callback"
+header = "compat/sce/sce_net.h"
+size = 32
+align = 8
+fact = "read:libSceNet.sprx@11.00#0x55ee"
+[[struct.field]]
+name = "registration"
+offset = 0
+size = 8
+[[struct.field]]
+name = "events"
+offset = 16
+size = 8
+[[struct.field]]
+name = "error"
+offset = 24
+size = 4
+
+[[struct]]
+name = "sce_net_dns_info"
+header = "compat/sce/sce_net.h"
+size = 40
+align = 4
+# READ getter output extent and two network-order IPv4 addresses. ASSUMED
+# alignment 4, unused bytes zero and changed bit clear for the fixed, empty
+# resolver configuration of our LINK_STATE_DOWN ifnet. Other link states
+# remain unsupported; no host resolver inheritance. Only the reached all-zero
+# DNS clear is admitted (READ libSceNet+4bf5..4c1c and ShellCore+2ddcc7).
+# Nonempty DNS configurations remain errors. The explicit link snapshot
+# request is READ libSceNet+23930..2394f: owned native index, zero u32 input,
+# op 0x20000010, size 4. ASSUMED event mask 4 prompts actual mode re-query.
+fact = "read:libSceNet.sprx@11.00#0x4b28"
+[[struct.field]]
+name = "address"
+offset = 0
+size = 8
+fact = "read:libSceNet.sprx@11.00#0x4b6e"
+[[struct.field]]
+name = "changed"
+offset = 8
+size = 1
+fact = "read:libSceNet.sprx@11.00#0x4b36"
+
 [[struct]]
 name = "sce_module_info"         # dynlib_get_info (593); docs/research/m2-module-info.md
 header = "compat/sce/sce_dynlib.h"

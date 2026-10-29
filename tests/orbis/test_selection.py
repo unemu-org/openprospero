@@ -31,6 +31,8 @@ class Selection(unittest.TestCase):
         self.assertTrue({"setup", "syscalls", "events", "parallel", "dynlib", "experiments", "trace"} <= groups)
         self.assertEqual(run.select_groups(["hardening"], self.plan, self.records),
                          {"setup", "dynlib", "hardening"})
+        self.assertEqual(run.select_groups(["modules"], self.plan, self.records),
+                         {"setup", "netcheck", "modules"})
         self.assertIsNone(run.select_groups([], self.plan, self.records))
         with self.assertRaisesRegex(ValueError, "unknown or unrunnable"):
             run.select_groups(["ipmii"], self.plan, self.records)

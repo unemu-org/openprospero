@@ -266,3 +266,17 @@ experiment's own objects. Where retail ends the server process (an acknowledgeme
 died, a receive during a pending disconnect), our kernel ends it too (owner decision 2026-10-25),
 with Sony's diagnostic and SIGABRT in place of exception 0xa0020320. Several clients, sessions and
 dispatchers per server are supported.
+
+**Amendment 2026-10-29 (op-hdt.8, `docs/research/s27-netcheck.md`):** the network callback socket
+(`AF_INET`, type 12, protocol 241) that libSceNet's `sceNetEventCallbackCreate` opens is a
+personality-admitted FreeBSD protocol switch with native socket buffers, descriptor and kqueue lifetime
+and no data plane; protocol 0 keeps its measured `EPROTOTYPE`. Controls `0x20000003`, `0x10000002` and
+`0x20000005` register, query and acknowledge a callback with the sourced 8- and 32-byte envelopes;
+ifnet link/admin and IPv4 address hooks drive readiness. New arrivals survive acknowledgement, a
+snapshot exists only after a successful query copyout, and a socket cannot change its index. Without
+these sockets ShellCore's `SceNetCtlInet` worker exits at boot and NetCtl Disconnect never completes.
+Callback sockets keep a Khelp OSD reference until after `sofree`'s last protocol access, and driver
+detach closes ioctl admission and drains active entries, so an idle module unloads and a busy one
+returns `EBUSY`; a one-second dispatch grace for rejected native attaches is ASSUMED. No service
+response or DHCP result is fabricated; unsourced bit assignments and retention policy are ASSUMED in
+the contracts.

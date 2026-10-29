@@ -30,6 +30,8 @@ static int events, fail_av, fail_scanin, fail_npdrm, fail_icc, fail_devact, fail
 static struct { int flags; } file;
 #define module_file(mod) ((void)(mod), &file)
 static bool sce_inuse(void) { return false; }
+static bool net_busy;
+static bool sce_netif_busy(void) { return net_busy; }
 #define sce_fork_load() (++events, 0)
 #define sce_fork_unload() (++events)
 #define exec_register(p) (++events, 0)
@@ -71,6 +73,13 @@ int main(void) {
  file.flags = LINKER_FILE_MODULES;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 16) return 3;
  events = 0;
+ /* Both event paths preserve registrations while native completion still
+  * holds a callback socket, including forced unload without QUIESCE. */
+ net_busy = true;
+ if (sce_modevent(NULL, MOD_QUIESCE, NULL) != EBUSY || events != 0) return 29;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != EBUSY || events != 0) return 30;
+ net_busy = false;
+ if (sce_modevent(NULL, MOD_QUIESCE, NULL) != 0 || events != 0) return 31;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 17) return 4;
  /* A failed AV load unwinds metadbg, dipsw, dmem, exec and fork hooks. */
  events = 0; fail_av = 1;

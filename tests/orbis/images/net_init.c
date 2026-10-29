@@ -1,6 +1,8 @@
 /* op-mol.5: raw ABI from 11.00 libSceNet, our own code (ADR-000).
  * Provisional P2P init only; no P2P data-plane test or implementation. */
 #include "freebsd_test.h"
+#include <stdint.h>
+#define __offsetof __builtin_offsetof
 #include <compat/sce/sce_net.h>
 /* Independent 32-byte userspace layout read at libSceNet+8227. */
 struct net_event { u64 ident; short filter; unsigned short flags;

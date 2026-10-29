@@ -75,6 +75,11 @@ struct orbis_socketex_args {
 struct orbis_socketclose_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
 };
+struct orbis_netgetiflist_args {
+	char buf_l_[PADL_(void *)]; void * buf; char buf_r_[PADR_(void *)];
+	char count_l_[PADL_(int)]; int count; char count_r_[PADR_(int)];
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
+};
 struct orbis_kqueueex_args {
 	char name_l_[PADL_(const char *)]; const char * name; char name_r_[PADR_(const char *)];
 };
@@ -470,6 +475,7 @@ int	sys_orbis_mprotect(struct thread *, struct orbis_mprotect_args *);
 int	sys_orbis_netcontrol(struct thread *, struct orbis_netcontrol_args *);
 int	sys_orbis_socketex(struct thread *, struct orbis_socketex_args *);
 int	sys_orbis_socketclose(struct thread *, struct orbis_socketclose_args *);
+int	sys_orbis_netgetiflist(struct thread *, struct orbis_netgetiflist_args *);
 int	sys_orbis_kqueueex(struct thread *, struct orbis_kqueueex_args *);
 int	sys_orbis_sysarch(struct thread *, struct orbis_sysarch_args *);
 int	sys_orbis_sysctl(struct thread *, struct orbis_sysctl_args *);
@@ -619,6 +625,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_netcontrol	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_socketex	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_socketclose	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_netgetiflist	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_kqueueex	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_sysarch	AUE_SYSARCH
 #define	ORBIS_SYS_AUE_orbis_sysctl	AUE_SYSCTL

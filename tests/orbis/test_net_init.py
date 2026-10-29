@@ -90,6 +90,10 @@ static uint32_t net_random(void) { return 0x1234abcd; }
 static int kern_socket(struct thread *t,int domain,int type,int protocol) {
  (void)domain;(void)type;(void)protocol; creates++; t->td_retval[0]=40; return backend_error;
 }
+static int sce_netif_socket(struct thread *t) { (void)t;return ENOSYS; }
+static int sce_netif_control(struct thread *t,int fd,unsigned op,void *b,unsigned n) {
+ (void)t;(void)fd;(void)op;(void)b;(void)n;return ENOSYS;
+}
 static int kern_kqueue(struct thread *t,int flags,bool cp,void *caps) {
  (void)flags;(void)cp;(void)caps; creates++; t->td_retval[0]=50; return backend_error;
 }

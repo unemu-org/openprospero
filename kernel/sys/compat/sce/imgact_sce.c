@@ -43,6 +43,7 @@
 #include <vm/vm_extern.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_net.h>
 #include <compat/sce/sce_budget.h>
 #include <compat/sce/sce_dipsw.h>
 #include <compat/sce/sce_metadbg.h>
@@ -557,12 +558,12 @@ sce_modevent(module_t mod, int type, void *data __unused)
 			loaded = true;
 		return (error);
 	case MOD_QUIESCE:
-		return (sce_inuse() ? EBUSY : 0);
+		return (sce_inuse() || sce_netif_busy() ? EBUSY : 0);
 	case MOD_UNLOAD:
 		/* module_register_init calls UNLOAD even after a failed LOAD. */
 		if (!loaded)
 			return (0);
-		if (sce_inuse())
+		if (sce_inuse() || sce_netif_busy())
 			return (EBUSY);
 		error = sce_event_unload();
 		if (error != 0)

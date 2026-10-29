@@ -62,6 +62,9 @@ elif cmd == "jexec":
         print("lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST>")
         if not option("NO_INET4"): print("    inet 127.0.0.1 netmask 0xff000000")
         if not option("NO_INET6"): print("    inet6 ::1 prefixlen 128")
+    elif args == ["ifconfig", "eth0"]:
+        print("eth0: flags=8802<BROADCAST,SIMPLEX,MULTICAST>")
+        print("    status: " + ("active" if option("CARRIER") else "no carrier"))
     elif args == ["nc", "-z", "-w", "1", "127.0.0.1", "49334"]:
         sys.exit(int(option("JAIL_CONNECT_STATUS") or "1"))
     else:
@@ -139,7 +142,8 @@ class GuestScript(unittest.TestCase):
                     {"FAIL_ROUTES": "1"}, {"ROUTES_CHANGED": "inet"}, {"ROUTES_CHANGED": "inet6"},
                     {"STALE_MOUNT": ""}, {"STALE_MOUNT": "/dev"}, {"STALE_MOUNT": "/fixture"},
                     {"JAIL_CONNECT_STATUS": "0"}, {"JAIL_CONNECT_STATUS": "124"},
-                    {"JAIL_CONNECT_STATUS": "127"}):
+                    {"JAIL_CONNECT_STATUS": "127"},
+                    {"INTERFACES": "lo0 eth0", "CARRIER": "1"}):
             with self.subTest(env):
                 (self.base / "stopped").unlink(missing_ok=True)
                 (self.base / "recreated").unlink(missing_ok=True)
@@ -147,6 +151,10 @@ class GuestScript(unittest.TestCase):
                 result = self.invoke(**env)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertNotIn("vnet: isolated loopback restored; host unchanged", result.stdout)
+
+    def test_cableless_wired_interface_is_allowed(self):
+        result = self.invoke(INTERFACES="lo0 eth0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_silent_success_in_any_probe_is_rejected_by_result_oracle(self):
         for phase in ("before", "after"):

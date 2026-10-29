@@ -38,6 +38,10 @@ sys_orbis_socketex(struct thread *td, struct orbis_socketex_args *uap)
 	if (error != 0)
 		return (error);
 	type = uap->type;
+	if (uap->domain == AF_INET && type == 12 && uap->protocol == 241) {
+		error = sce_netif_socket(td);
+		goto done;
+	}
 	if (type == 6) {
 		/* Only the scratch socket used to install libSceNet's P2P seed.
 		 * No P2P packet format, virtual ports or P2P data I/O is claimed. */
@@ -67,6 +71,10 @@ sys_orbis_netcontrol(struct thread *td, struct orbis_netcontrol_args *uap)
 	/* libSceNet+a2a0: output is used to seed its local PRNG (+a400).
 	 * Other selectors have unrelated payloads: never clear an opaque buf. */
 	if (uap->fd != -1 || uap->op != 0x14) {
+		error = sce_netif_control(td, uap->fd, uap->op, uap->buf,
+		    uap->size);
+		if (error != ENOSYS)
+			return (error);
 		sce_unsupported(td, "netcontrol", "fd %d op %#x size %u: "
 		    "ENOSYS", uap->fd, uap->op, uap->size);
 		return (ENOSYS);

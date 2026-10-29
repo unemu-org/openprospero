@@ -39,7 +39,15 @@ host_isolation() {
 loopback() {
 	# Empty/failed enumeration must not count as isolation.
 	test "$(jexec sony sysctl -n security.jail.vnet)" = 1
-	test "$(jexec sony ifconfig -l)" = lo0
+	case "$(jexec sony ifconfig -l)" in
+	lo0) ;;
+	'lo0 eth0'|'eth0 lo0')
+		# S27: an Orbis call may have created the cable-less ifnet.
+		jexec sony ifconfig eth0 > "$work/eth0"
+		grep -Eq 'status: no carrier' "$work/eth0"
+		;;
+	*) return 1 ;;
+	esac
 	jexec sony ifconfig lo0 > "$work/lo0"
 	cat "$work/lo0"
 	grep -Eq 'flags=.*<UP[,>]' "$work/lo0"

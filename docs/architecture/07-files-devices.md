@@ -313,3 +313,13 @@ retail console (2026-10-29); identity bytes, calibration values, raw fields and 
 ASSUMED in `contracts/orbis/devices.toml` until the round-3 probe confirms them. Battery and class-0 Mbus
 information stay errors. Live S24 2026-10-29: an authored PS press after ShellUI's input layer starts
 takes the original first-boot page from "Connect DUALSHOCK 4" to "Set Up Internet Connection".
+
+**Amendment 2026-10-29 (op-hdt.8, `docs/research/s27-netcheck.md`, S27 task 6):** the Orbis console is
+modelled as a console without a LAN cable. The personality creates one Ethernet ifnet, `eth0`, lazily in
+the Sony VNET; it has no peer, carrier or external transport, and loopback and routing stay native
+FreeBSD. Orbis syscall 125 (`netgetiflist`) lists only that wired row with its native index; libSceNet's
+interface selector 1 resolves to `eth0`. The reached Ethernet driver getter (`SIOCGDRVSPEC`, selector
+`0x40200001`) reports carrier from ifnet state; unknown driver selectors stay errors. The VNET teardown
+path owns the interface; prison0 interfaces are never moved or configured. Live S24 2026-10-29: the
+first-boot network check ends in "How do you want to connect to the network?" with "Set Up Later",
+like a retail console without a cable.

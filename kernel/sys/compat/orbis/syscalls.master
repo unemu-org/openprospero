@@ -507,7 +507,14 @@
 		    mode_t mode
 		);
 	}
-125	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd50]
+125	AUE_NULL	STD {
+		int orbis_netgetiflist(
+		    _Out_ void *buf,
+		    int count,
+		    int flags
+		);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd70]
 126	AUE_SETREUID	NOPROTO {
 		int setreuid(

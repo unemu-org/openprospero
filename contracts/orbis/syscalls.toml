@@ -614,6 +614,8 @@ name = "netcontrol"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xb90]"   # stub @0xb90 (export zsTvhCDrOjQ)
 class = "sony"
 # READ argument layouts: docs/research/t2-net-init.md (11.00 libSceNet).
+# S27 reached event, bandwidth and DNS-info blocks: s27-netcheck.md; types.toml marks
+# ASSUMED bit assignments/resource policy. Other operations remain ENOSYS.
 proto = "int orbis_netcontrol(int fd, int op, _Out_ void *buf, unsigned int size);"
 status = "partial"
 test = "tests/orbis/images/net_init.c#99 netcontrol init seed writes four bytes and rejects unknown operations"
@@ -752,7 +754,11 @@ nr = 125
 name = "netgetiflist"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xd50]"   # stub @0xd50 (export X86Q0qQJ1m0)
 class = "sony"
-status = "missing"
+# READ libSceNet+90e0 (buffer, capacity, zero flags), +5d54 (480-byte rows).
+# ASSUMED: nonzero flags unsupported; NULL/zero counts the one wired ifnet.
+proto = "int orbis_netgetiflist(_Out_ void *buf, int count, int flags);"
+status = "partial"
+test = "tests/orbis/images/netcheck.c#125 enumerates one wired interface"
 
 [[syscall]]
 nr = 126

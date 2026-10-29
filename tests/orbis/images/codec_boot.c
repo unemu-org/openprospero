@@ -3,6 +3,8 @@
 typedef unsigned int uint32_t;
 typedef int int32_t;
 typedef u64 uint64_t;
+typedef unsigned char uint8_t;
+#define __offsetof(type, field) __builtin_offsetof(type, field)
 #include <compat/orbis/dev/uvd/codec.h>
 #include <compat/sce/sce_net.h>
 static int peers[2];

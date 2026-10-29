@@ -443,6 +443,7 @@ class Profile:
 DEPENDENCIES = {
     "trace": {"syscalls", "experiments", "events", "parallel", "dynlib"},
     "hardening": {"dynlib"},
+    "modules": {"netcheck"},
 }
 
 
@@ -1260,6 +1261,15 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 line_in(o, "sandbox: ShellUI backing identity and libkernel_sys PASS") and
                 line_in(o, "sandbox: other eboot backing identity and libkernel PASS"), o)
 
+    if r.group("netcheck"):
+        o = r.sh(f"{J} ./netcheck_native; echo netcheck-native-rc=$?")
+        r.image("tests/orbis/images/netcheck_native.c", o)
+        r.check("Native personality refuses Orbis network event sockets",
+                dmem_ok(o, "netcheck_native.c", "netcheck-native-rc"), o)
+        o = r.sh(f"{J} ./netcheck; echo netcheck-rc=$?")
+        r.image("tests/orbis/images/netcheck.c", o)
+        r.check("Cable-less Ethernet enumeration and event callbacks",
+                dmem_ok(o, "netcheck.c", "netcheck-rc"), o)
     if r.group("net_init"):
         o = r.sh(f"{J} ./net_init; echo net-init-rc=$?")
         r.image("tests/orbis/images/net_init.c", o)
@@ -2016,16 +2026,26 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 " sleep 0.1; done; echo {name}=$w;")
         # Without orbis.ko no activator claims the image, so the shell's own ENOEXEC message is
         # the same in prison0 as in the jail; the check keeps the prison0 shell.
-        o = r.sh(f"kldunload systrace_orbis; echo dtrace-unload-rc=$?; ({J} ./spin > /dev/null &); "
+        o = r.sh("kldunload systrace_orbis; echo dtrace-unload-rc=$?")
+        r.check("systrace_orbis unloads before testing network and process lifetimes",
+                rc_of(o).get("dtrace-unload-rc") == 0, o)
+        # The Sony creator execs a native image, retaining a callback across
+        # that exec. No dependent KLD or Sony process may mask the net guard.
+        o = r.sh("cd /root/orbis && ./netcheck_lifetime_native $(jls -j sony jid); "
+                 "echo netcheck-lifetime-rc=$?")
+        r.image("tests/orbis/images/netcheck_lifetime_native.c", o)
+        r.check("Network callback protection follows the final native socket lifetime",
+                dmem_ok(o, "netcheck_lifetime_native.c", "netcheck-lifetime-rc"), o)
+        o = r.sh(f"({J} ./spin > /dev/null &); "
                  + poll.format(cond="! pgrep -x spin > /dev/null", name="spin-up-polls") +
                  " kldunload orbis 2>&1; echo unload-busy-rc=$?; pkill -x spin; "
                  + poll.format(cond="pgrep -x spin > /dev/null", name="spin-gone-polls") +
-                 " kldunload orbis 2>&1; echo unload-rc=$?; echo orbis-left=$(kldstat | grep -c orbis);"
+                 " ./netcheck_lifetime_native idle-unload $(jls -j sony jid); echo unload-rc=$?;"
+                 " echo orbis-left=$(kldstat | grep -c orbis);"
+                 " jexec sony ifconfig eth0 >/dev/null 2>&1; echo network-left-rc=$?;"
                  " ./syscalls; echo noorbis-rc=$?; kldload orbis 2>&1; echo reload-rc=$?;"
                  " echo late-orbis-left=$(kldstat | grep -c orbis)", kernel=True)
         v = rc_of(o)
-        r.check("systrace_orbis unloads, so only a Sony process can hold orbis",
-                v.get("dtrace-unload-rc") == 0, o)
         r.check("spin is running before the unload (bounded poll)", v.get("spin-up-polls", 100) < 100, o)
         r.check("kldunload orbis refused while a Sony process runs", v.get("unload-busy-rc") == 1
                 and line_in(o, "kldunload: can't unload file: Device busy"), o)
@@ -2033,6 +2053,9 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 v.get("spin-gone-polls", 100) < 100, o)
         r.check("kldunload of the boot-loaded orbis succeeds once no Sony process is left",
                 v.get("unload-rc") == 0 and v.get("orbis-left") == 0, o)
+        r.check("Idle network unload drains native ioctls and detaches the persistent VNET interface",
+                v.get("unload-rc") == 0 and v.get("network-left-rc", 0) != 0
+                and line_in(o, "network idle unload and native ioctl drain PASS"), o)
         r.check("without orbis.ko a Sony image does not run", v.get("noorbis-rc", 0) != 0
                 and line_in(o, "-sh: ./syscalls: Exec format error"), o)
         r.check("late orbis load fails closed without registering behind native ELF",
