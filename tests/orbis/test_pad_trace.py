@@ -29,6 +29,19 @@ def returned(dev='hid', op='ioctl', result=0, error=0, copies=0, **kw):
 
 
 class Summary(unittest.TestCase):
+    def test_mbus_info_bus_selector_errors_and_missing_scalars(self):
+        text = (CONFIG + enter(dev='mbus', command='0xc0288c01') +
+                line('bus', 'bus 1') + line('selector', 'selector 0') +
+                returned(dev='mbus', copies=2) +
+                enter(dev='mbus', command='0xc0288c01', call=101) +
+                returned(dev='mbus', result=-1, error=14, call=101) + END)
+        summary = pad_trace.summarize(text)
+        self.assertEqual(summary['mbus_controls'], {
+            'mbus cmd 0xc0288c01 bus 1 selector 0 result 0 errno 0': 1,
+            'mbus cmd 0xc0288c01 bus unavailable selector unavailable result -1 errno 14': 1})
+        self.assertEqual(summary['hid_controls'], {})
+        self.assertEqual(summary['diagnostics'], {})
+
     def test_focus_selectors_and_signed_counts_distinguish_review_reproduction(self):
         summaries = []
         for selector, count in ((3, 1), (2, -1)):

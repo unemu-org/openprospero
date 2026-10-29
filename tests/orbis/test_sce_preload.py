@@ -25,7 +25,7 @@ class Preload(unittest.TestCase):
 #define MOD_QUIESCE 2
 #define MOD_UNLOAD 3
 typedef void *module_t;
-static int events, fail_av, fail_scanin, fail_npdrm, fail_icc, fail_devact, fail_hid, fail_graphics, fail_codec, fail_sshot, fail_hmd;
+static int events, fail_av, fail_scanin, fail_npdrm, fail_icc, fail_devact, fail_hid, fail_mbus, fail_graphics, fail_codec, fail_sshot, fail_hmd;
 #define LINKER_FILE_MODULES 2
 static struct { int flags; } file;
 #define module_file(mod) ((void)(mod), &file)
@@ -52,6 +52,8 @@ static bool sce_inuse(void) { return false; }
 #define sce_devact_unload() (++events)
 #define sce_hid_load() (++events, fail_hid ? EEXIST : 0)
 #define sce_hid_unload() (++events)
+#define sce_mbus_load() (++events, fail_mbus ? EEXIST : 0)
+#define sce_mbus_unload() (++events)
 #define orbis_graphics_load() (++events, fail_graphics ? EEXIST : 0)
 #define orbis_graphics_unload() (++events)
 #define orbis_codec_load() (++events, fail_codec ? EEXIST : 0)
@@ -67,9 +69,9 @@ int main(void) {
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 1;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 0) return 2;
  file.flags = LINKER_FILE_MODULES;
- if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 15) return 3;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 16) return 3;
  events = 0;
- if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 16) return 4;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 17) return 4;
  /* A failed AV load unwinds metadbg, dipsw, dmem, exec and fork hooks. */
  events = 0; fail_av = 1;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 11) return 7;
@@ -92,19 +94,23 @@ int main(void) {
  events=0; fail_devact=0; fail_hid=1;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 21) return 17;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 21) return 18;
- events=0; fail_hid=0; fail_graphics=1;
- if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 23) return 19;
- if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 23) return 20;
+ /* Mbus failure must release HID before earlier devices; unload is inert. */
+ events=0; fail_hid=0; fail_mbus=1;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 23) return 27;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 23) return 28;
+ events=0; fail_mbus=0; fail_graphics=1;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 25) return 19;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 25) return 20;
  events=0; fail_graphics=0; fail_codec=1;
- if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 25) return 21;
- if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 25) return 22;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 27) return 21;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 27) return 22;
  /* Screenshot-node failure must unwind codecs and every earlier device. */
  events=0; fail_codec=0; fail_sshot=1;
- if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 27) return 23;
- if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 27) return 24;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 29) return 23;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 29) return 24;
  events=0; fail_sshot=0; fail_hmd=1;
- if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 29) return 25;
- if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 29) return 26;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 31) return 25;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 31) return 26;
  /* preload_finish clears this flag before userspace can kldload/reload. */
  file.flags = 0; events = 0;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 5;

@@ -893,6 +893,44 @@ fact = "read:SceShellCore.elf@11.00#0xb288b8"
 # READ predicate: nonzero +0, status 0 at +12; +0 = 1 is ASSUMED (retail word not replayed), status MEASURED.
 
 [[device]]
+name = "mbus"
+paths = ["/dev/mbus"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis Mbus pad discovery and exact-jail isolation"
+open_mode = "READ SysCore O_RDWR; access modes accepted"
+isolation = "Orbis sysvec at every entry and consumer kqueue scan; exact originating prison, cross-jail EXDEV; MEASURED 0600 root:wheel cdev"
+unknown_ioctl = "ENOTTY; 16 full command identities and one saturation diagnostic, shared limiter"
+# READ SysCore 11.00 open +0x6f3e7, EVFILT_READ +0x6f451, read +0x6f614:
+# 48-byte events; class u32+0, status u32+4 (0 detach, 1 discover), local id
+# u64+8 (class 1 decorates bit48 in SysCore), selector u32+16, usage u32+20.
+# ASSUMED virtual backend, docs/research/s27-mbus.md:
+# absent initial bus has no records, late attached open has one snapshot.
+# HID kernel state publishes only attach/detach; no PS/login/user messages.
+# Independent 64-record queues per open; full queue reports EOVERFLOW once,
+# retains topology at loss plus subsequent transitions. Failed copy retains
+# record unless explicit overflow supersedes it; readiness equals whole record.
+# ASSUMED key 1/class1/selector0/usage1; virtual DS4 vendor054c/product05c4
+# chosen from SysCore's explicit +0x715c9/+0x715e6 comparisons, other fields 0.
+# Key1 names the sole synthetic slot, selector0 the sole admitted query form;
+# usage1 selects the caller's single-usage branch. Zero detail words avoid
+# inventing revisions/capabilities; none of these choices is a retail reply.
+# This is not a measured physical descriptor or full HID registration mapping.
+
+[[device.ioctl]]
+cmd = 0xc0288c01
+dir = "inout"
+size = 40
+payload = "sce_mbus_info"
+fact = "read:SceSysCore.elf@11.00#0x70398"
+# READ header: u64 local id +0, u32 selector +8, u32 class +12.
+# READ class1 consumes u16 detail+28/+32, vendor+34/product+36.
+# ASSUMED: only key1/class1/selector0; attached answer initializes +16..39,
+# retains header. Absent/other key ENODEV; unsourced class/selector ENOTTY.
+# 0xc0108c02 suspend, 0xc1108c03 property and 0xc0188c04 power remain ENOTTY:
+# no backend/established success reply; write ENOTTY, mmap EINVAL.
+
+[[device]]
 name = "hid"
 paths = ["/dev/hid"]
 class = "sony"

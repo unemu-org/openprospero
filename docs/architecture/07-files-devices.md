@@ -287,3 +287,15 @@ authorization, client and history bounds and overflow recovery are ASSUMED in
 sourced; the original services keep user routing. Retail facts from the installed S27.1 probe
 (`tests/experiments/s27_pad_probe/`, 2026-10-29) name the authored button bits; they are not a raw
 HID layout.
+
+**Amendment 2026-10-29 (op-hdt.5, op-mol.25, `docs/research/s27-mbus.md`, S27 task 3):** `/dev/mbus` is an
+Orbis-only root 0600 character device (retail mode, `tests/experiments/t2_dev_list.expected`), bound to
+each open's exact jail; `/dev/mbus_av` stays absent. Its SysCore discovery stream follows the HID
+domain's pad presence (amendment above) with independent bounded per-open queues; readiness, close and
+jail lifetimes use FreeBSD's cdevpriv, selinfo and knlist. An absent bus is quiet; a late open while a
+pad is attached receives a topology snapshot of 48-byte records, and device-info `0xc0288c01` answers
+that pad. Transports are READ from 11.00 userspace; the virtual identity, zero detail words, queue
+capacity and overflow recovery are ASSUMED in `contracts/orbis/devices.toml`. The original SysCore Mbus
+server keeps IPMI, handles and user routing; property, suspend, power and write requests stay errors.
+Live S24 2026-10-29: SysCore's `SceMbusKmodEventPolling` thread opens the device and stays parked in
+`kevent` instead of exiting on ENOENT.

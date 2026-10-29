@@ -69,7 +69,11 @@ struct sce_hid_domain {
 	struct mtx lock;
 	struct sce_hid_focus focus[2][4]; /* process/application, selector */
 	struct sce_hid_pad_sample current, history[SCE_HID_PAD_HISTORY];
-	struct { uint64_t handle, cursor; } clients[SCE_HID_PAD_CLIENTS];
+	struct {
+		uint64_t handle, cursor;
+		sce_hid_pad_notify_t *notify;
+		void *arg;
+	} clients[SCE_HID_PAD_CLIENTS];
 };
 static int sce_hid_slot;
 
@@ -127,6 +131,8 @@ sce_hid_pad_set(struct prison *pr, bool attached, uint32_t buttons)
 {
 	struct sce_hid_domain *domain;
 	struct sce_hid_pad_sample *sample;
+	bool topology;
+	u_int i;
 
 	if ((buttons & ~SCE_HID_PAD_BUTTONS) != 0 || (!attached && buttons != 0))
 		return (EINVAL);
@@ -144,11 +150,18 @@ sce_hid_pad_set(struct prison *pr, bool attached, uint32_t buttons)
 	}
 	if (attached && !sample->attached)
 		sample->generation++;
+	topology = sample->attached != attached;
 	sample->sequence++;
 	sample->time_us = sce_hid_time_us();
 	sample->attached = attached;
 	sample->buttons = buttons; /* detach always releases every button */
 	domain->history[sample->sequence % SCE_HID_PAD_HISTORY] = *sample;
+	if (topology) {
+		for (i = 0; i < SCE_HID_PAD_CLIENTS; i++)
+			if (domain->clients[i].notify != NULL)
+				domain->clients[i].notify(domain->clients[i].arg,
+				    sample);
+	}
 	mtx_unlock(&domain->lock);
 	return (0);
 }
@@ -182,6 +195,35 @@ sce_hid_pad_client_open(struct prison *pr, uint64_t *handle)
 	}
 	mtx_unlock(&domain->lock);
 	mtx_unlock(&sce_hid_lock);
+	return (error);
+}
+
+int
+sce_hid_pad_subscribe(struct prison *pr, uint64_t handle,
+    sce_hid_pad_notify_t *notify, void *arg)
+{
+	struct sce_hid_domain *domain = sce_hid_domain(pr);
+	u_int i;
+	int error = EBADF;
+
+	if (notify == NULL)
+		return (EINVAL);
+	mtx_lock(&domain->lock);
+	for (i = 0; handle != 0 && i < SCE_HID_PAD_CLIENTS; i++) {
+		if (domain->clients[i].handle != handle)
+			continue;
+		if (domain->clients[i].notify != NULL) {
+			error = EBUSY;
+			break;
+		}
+		domain->clients[i].notify = notify;
+		domain->clients[i].arg = arg;
+		/* Snapshot and subscription have no lost-transition window. */
+		notify(arg, &domain->current);
+		error = 0;
+		break;
+	}
+	mtx_unlock(&domain->lock);
 	return (error);
 }
 

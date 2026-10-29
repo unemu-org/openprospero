@@ -1360,6 +1360,18 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 dmem_ok(o, "npdrm.c", "npdrm-rc") and line_in(o, "600:0:0")
                 and all(rc_of(o).get(k) == 0 for k in ("npdrm-host-rc", "npdrm-native-rc")), o)
 
+    if r.group("mbus"):
+        o = r.sh("timeout -k 2 35 sh ./mbus_guest.sh; echo mbus-rc=$?;"
+                 " ./mbus_native; echo mbus-host-rc=$?;"
+                 f" {J} ./mbus_native; echo mbus-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/mbus", 45)
+        r.image("tests/orbis/images/mbus.c", o)
+        r.image("tests/orbis/images/mbus_native.c", o)
+        r.check("Orbis Mbus pad discovery and exact-jail isolation",
+                dmem_ok(o, "mbus.c", "mbus-rc") and line_in(o, "600:0:0")
+                and line_in(o, "ok   Mbus exact-jail attach detach readiness and interruptible reads PASS")
+                and all(rc_of(o).get(k) == 0 for k in ("mbus-host-rc", "mbus-native-rc")), o)
+
     if r.group("hid"):
         o = r.sh("timeout -k 2 30 sh ./hid_state_guest.sh; echo hid-state-rc=$?;"
                  f"timeout -k 2 30 {J} sh ./hid_guest.sh; echo hid-rc=$?;"

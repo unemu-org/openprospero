@@ -68,6 +68,13 @@ int sce_hid_pad_client_open(struct prison *, uint64_t *);
 int sce_hid_pad_client_close(struct prison *, uint64_t);
 int sce_hid_pad_read(struct prison *, uint64_t, bool,
     struct sce_hid_pad_sample *);
+/* Install once on a live client. Under the domain mutex, first deliver the
+ * current snapshot, then only attachment changes. Callback must not sleep,
+ * allocate, copy userspace memory or reenter HID. Client close synchronizes
+ * with callbacks; caller keeps arg alive until close returns. */
+typedef void sce_hid_pad_notify_t(void *, const struct sce_hid_pad_sample *);
+int sce_hid_pad_subscribe(struct prison *, uint64_t, sce_hid_pad_notify_t *,
+    void *);
 void sce_hid_detach(struct sce_proc *);
 int sce_hid_load(void);
 void sce_hid_unload(void);

@@ -41,7 +41,8 @@ struct ucred { struct prison *cr_prison; };
 struct proc { void *p_sysent; int p_pid; const char *p_comm; struct sce_proc *image; };
 static struct sce_proc *sce_proc_get(struct proc *p) { assert(p->image);return p->image; }
 struct thread { struct proc *td_proc; struct ucred *td_ucred; };
-struct uio { struct thread *uio_td; long uio_resid; };
+struct uio { struct thread *uio_td; long uio_resid; unsigned char *buf; };
+struct knote;
 struct cdev { int unused; };
 struct cdevsw {
  int d_version; const char *d_name;
@@ -51,6 +52,7 @@ struct cdevsw {
  int (*d_write)(struct cdev *, struct uio *, int);
  int (*d_ioctl)(struct cdev *, u_long, caddr_t, int, struct thread *);
  int (*d_mmap_single)(struct cdev *, vm_ooffset_t *, vm_size_t, vm_object_t *, int);
+ int (*d_kqfilter)(struct cdev *, struct knote *);
 };
 struct make_dev_args { int mda_flags, mda_uid, mda_gid, mda_mode; struct cdevsw *mda_devsw; };
 struct handle { void *data; void (*dtor)(void *); struct handle *next; };
@@ -126,7 +128,7 @@ static void drop_cdevpriv(struct handle *h) {
 }
 static void make_dev_args_init(struct make_dev_args *args) { memset(args,0,sizeof(*args)); }
 static int make_dev_s(struct make_dev_args *args,struct cdev **dev,const char *name) {
- assert(!strcmp(name,"hid") && args->mda_mode==0600 && !args->mda_uid && !args->mda_gid);
+ assert((!strcmp(name,"hid") || !strcmp(name,"mbus")) && args->mda_mode==0600 && !args->mda_uid && !args->mda_gid);
  assert(args->mda_flags==(MAKEDEV_CHECKNAME|MAKEDEV_WAITOK) && args->mda_devsw);
  if (fail_make) return EEXIST;
  *dev=&node;return 0;
@@ -191,6 +193,6 @@ static void getmicrouptime(struct timeval *tv) {
 }
 static int sleeps;
 static int msleep(void *chan,struct mtx *m,int flags,const char *name,int t) {
- (void)chan;(void)m;assert(flags==PCATCH && !strcmp(name,"sce_hid") && !t);
+ (void)chan;(void)m;assert(flags==PCATCH && (!strcmp(name,"sce_hid") || !strcmp(name,"sce_mbus")) && !t);
  return ++sleeps==1 ? 0 : EINTR;
 }

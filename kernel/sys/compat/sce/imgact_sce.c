@@ -52,6 +52,7 @@
 #include <compat/sce/sce_icc.h>
 #include <compat/sce/sce_devact.h>
 #include <compat/sce/sce_hid.h>
+#include <compat/sce/sce_mbus.h>
 #include <compat/sce/sce_sshot.h>
 #include <compat/sce/sce_hmd.h>
 #include <compat/orbis/dev/gc/graphics.h>
@@ -427,7 +428,7 @@ sce_inuse(void)
 	bool busy = false;
 
 	if (sce_av_busy() || sce_scanin_busy() || sce_npdrm_busy() ||
-	    sce_icc_busy() || sce_devact_busy() || sce_hid_busy() ||
+	    sce_icc_busy() || sce_devact_busy() || sce_hid_busy() || sce_mbus_busy() ||
 	    sce_sshot_busy() || sce_hmd_busy() || orbis_graphics_busy() || orbis_codec_busy())
 		return (true);
 	if (sce_exec_sysvec == NULL)
@@ -490,6 +491,11 @@ sce_modevent(module_t mod, int type, void *data __unused)
 									error = sce_devact_load();
 									if (error == 0) {
 										error = sce_hid_load();
+										if (error == 0) {
+											error = sce_mbus_load();
+											if (error != 0)
+												sce_hid_unload();
+										}
 										if (error != 0)
 											sce_devact_unload();
 									}
@@ -532,6 +538,7 @@ sce_modevent(module_t mod, int type, void *data __unused)
 					orbis_graphics_unload();
 			}
 			if (error != 0) {
+				sce_mbus_unload();
 				sce_hid_unload();
 				sce_devact_unload();
 				sce_icc_unload();
@@ -569,6 +576,7 @@ sce_modevent(module_t mod, int type, void *data __unused)
 			sce_sshot_unload();
 			orbis_codec_unload();
 			orbis_graphics_unload();
+			sce_mbus_unload();
 			sce_hid_unload();
 			sce_devact_unload();
 			sce_icc_unload();

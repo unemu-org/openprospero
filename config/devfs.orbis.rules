@@ -97,3 +97,6 @@ add path uvd unhide
 add path vce unhide
 # Inert audio-job module registration only; retail 0644, Sony/aspace gated.
 add path ajm unhide
+
+# SysCore controller discovery (S27.3); separate from mbus_av.
+add path mbus unhide

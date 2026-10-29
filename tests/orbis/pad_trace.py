@@ -162,6 +162,19 @@ fbt:kernel:copyin_*smap_*:return
      (timestamp-t0)/1000000, pid, execname, tid, self->pad_call,
      ((uint8_t *)self->pad_copy_kernel)[4]);
 }
+/* READ SysCore GET_DEVICE_INFO header (s27-mbus.md). Device key is private;
+ * expose only the bus/selector needed to identify an unadmitted form. */
+fbt:kernel:copyin_*smap_*:return
+/self->pad_copy_active && self->pad_raw && self->pad_copies <= 16 && arg1 == 0 && self->pad_dev == "mbus" &&
+ self->pad_copy_user == self->pad_outer && self->pad_command == 0xc0288c01 &&
+ self->pad_copy_size == 40/ {
+ printf("%6d %d %s pad-selector tid %d call %d selector %u\n",
+     (timestamp-t0)/1000000, pid, execname, tid, self->pad_call,
+     ((uint32_t *)self->pad_copy_kernel)[2]);
+ printf("%6d %d %s pad-bus tid %d call %d bus %u\n",
+     (timestamp-t0)/1000000, pid, execname, tid, self->pad_call,
+     ((uint32_t *)self->pad_copy_kernel)[3]);
+}
 fbt:kernel:copyin_*smap_*:return, fbt:kernel:copyout_*smap_*:return {
  self->pad_copy_active = 0; self->pad_copy_kernel = 0;
  self->pad_copy_user = 0; self->pad_copy_size = 0;
@@ -427,7 +440,7 @@ def summarize(text):
                       '0x80084809': ('selector', 'level')}
     calls, requests, budgets = {}, {}, {}
     operations, methods, outcomes, queues = Counter(), Counter(), Counter(), Counter()
-    controls = Counter()
+    controls, mbus_controls = Counter(), Counter()
     all_operations, all_methods, all_syscalls = Counter(), Counter(), Counter()
     copies, all_copies, attempted_copies = Counter(), Counter(), Counter()
     copy_counts, all_copy_counts, copy_attempt_counts = Counter(), Counter(), Counter()
@@ -503,6 +516,11 @@ def summarize(text):
                                            for name in control_fields[command])
                         controls[f'hid cmd {command} {scalars} '
                                  f'result {int(f["result"])} errno {int(f["errno"])}'] += 1
+                    if f['dev'] == 'mbus' and f['op'] == 'ioctl' and command == '0xc0288c01':
+                        scalars = ' '.join(f'{name} {entry.get(name, "unavailable")}'
+                                           for name in ('bus', 'selector'))
+                        mbus_controls[f'mbus cmd {command} {scalars} '
+                                      f'result {int(f["result"])} errno {int(f["errno"])}'] += 1
                     if int(f['copies']) > COPIES:
                         issues['copy_limit_operations'] += 1
                 else:
@@ -517,7 +535,7 @@ def summarize(text):
                     outcomes[f'{endpoint_name} op {hex(int(f["op"], 16))} method {m} '
                              f'errno {int(f["errno"])} result32 {entry.get("result32", "unavailable")} '
                              f'method_result {entry.get("method_result", "unavailable")}'] += 1
-            elif event in ('pad-selector', 'pad-count', 'pad-level'):
+            elif event in ('pad-selector', 'pad-count', 'pad-level', 'pad-bus'):
                 name = event.removeprefix('pad-')
                 value = int(f[name])
                 if key in calls:
@@ -600,6 +618,8 @@ def summarize(text):
                 ipmi_calls_source='bounded calls; method/result correlation where observed',
                 hid_controls=dict(sorted(controls.items())),
                 hid_controls_source='bounded calls; unavailable marks unobserved scalars',
+                mbus_controls=dict(sorted(mbus_controls.items())),
+                mbus_controls_source='bounded calls; keys and property payloads omitted',
                 copies=dict(all_copies if have_counts else copies),
                 copy_counts=dict(sorted((all_copy_counts if have_counts else copy_counts).items())),
                 copy_attempt_counts=dict(sorted(copy_attempt_counts.items())),
