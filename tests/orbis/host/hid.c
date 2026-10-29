@@ -36,6 +36,476 @@ static void detach_during_close(void) {
 }
 #include "hid_state_cases.h"
 static int producer_done;
+static void control_cases(void) {
+ struct sce_hid_domain *domain=jail_a.osd;
+ /* Independent numeric oracle from S+0x46ba0/+0x6b8c4..+0x6b8d9. */
+ struct sce_hid_port_request port={SCE_HID_PAD_KEY,0x10020000};
+ struct sce_hid_vibration_request vibration={SCE_HID_PAD_KEY,1};
+ uint64_t sequence=domain->current.sequence;
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+ assert(domain->pad_ports[SCE_HID_PAD_PORTS]);
+ for(unsigned i=0;i<SCE_HID_PAD_PORTS;i++) {
+  port.port=SCE_HID_PAD_PORT_BASE+i;
+  struct sce_hid_port_request saved=port;
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+  assert(domain->pad_ports[SCE_HID_PAD_PORTS+i] && !memcmp(&port,&saved,8));
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+ }
+ for(unsigned i=0;i<SCE_HID_PAD_PORTS;i++) {
+  struct sce_hid_port_request standard={SCE_HID_PAD_KEY,0x10000000+i};
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&standard,0,&td));
+  assert(domain->pad_ports[i] && domain->pad_ports[SCE_HID_PAD_PORTS+i]);
+ }
+ struct sce_hid_port_request out_of_range={SCE_HID_PAD_KEY,0x10000018};
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&out_of_range,0,&td)==EINVAL);
+ assert(!sce_hid_ioctl(&node,SCE_HID_DISABLE_VIBRATION,(void *)&vibration,0,&td));
+ assert(domain->vibration_disabled && domain->current.sequence==sequence);
+ image.title=true;
+ const unsigned long commands[]={SCE_HID_CONNECT_PORT,SCE_HID_DISCONNECT_PORT,SCE_HID_DISABLE_VIBRATION};
+ for(unsigned i=0;i<3;i++) assert(sce_hid_ioctl(&node,commands[i],(void *)&port,0,&td)==EPERM);
+ image.title=false;
+ port.port=3;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td)==EINVAL);
+ port.port=0x10010000; /* Move remains a different, unadmitted family. */
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td)==EINVAL);
+ port.port=SCE_HID_PAD_PORT_BASE+SCE_HID_PAD_PORTS;
+ assert(sce_hid_ioctl(&node,SCE_HID_DISCONNECT_PORT,(void *)&port,0,&td)==EINVAL);
+ port.port=SCE_HID_PAD_PORT_BASE;port.device_id=1;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td)==ENODEV);
+ vibration.disabled=2;
+ assert(sce_hid_ioctl(&node,SCE_HID_DISABLE_VIBRATION,(void *)&vibration,0,&td)==EINVAL);
+ assert(domain->vibration_disabled && domain->pad_ports[SCE_HID_PAD_PORTS]);
+ /* Shared across independent system fds; closing one does not unbind. */
+ struct handle *original=current_file,peer={0},foreign={0};current_file=&peer;
+ assert(!sce_hid_open(&node,0,0,&td));port.device_id=SCE_HID_PAD_KEY;
+ assert(!sce_hid_ioctl(&node,SCE_HID_DISCONNECT_PORT,(void *)&port,0,&td));
+ assert(!domain->pad_ports[SCE_HID_PAD_PORTS] && domain->pad_ports[SCE_HID_PAD_PORTS+1] && domain->pad_ports[0]);
+ close_handle(&peer);current_file=original;
+ cred.cr_prison=&jail_b;
+ assert(sce_hid_ioctl(&node,SCE_HID_DISCONNECT_PORT,(void *)&port,0,&td)==EXDEV);
+ current_file=&foreign;assert(!sce_hid_open(&node,0,0,&td));
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td)==ENODEV);
+ assert(!sce_hid_ioctl(&node,SCE_HID_DISCONNECT_PORT,(void *)&port,0,&td));
+ close_handle(&foreign);cred.cr_prison=&jail_a;current_file=original;
+ assert(domain->pad_ports[SCE_HID_PAD_PORTS+1] && domain->vibration_disabled);
+ unsigned char battery[8];memset(battery,0xa5,8);
+ struct sce_hid_device_request query={SCE_HID_PAD_KEY,1,(uintptr_t)battery};
+ assert(sce_hid_ioctl(&node,SCE_HID_BATTERY,(void *)&query,0,&td)==ENODEV);
+ for(unsigned i=0;i<8;i++) assert(battery[i]==0xa5);
+ assert(!sce_hid_pad_set(&jail_a,true,SCE_HID_PAD_PS));
+ assert(domain->pad_ports[SCE_HID_PAD_PORTS+1] && domain->vibration_disabled);
+ assert(!sce_hid_pad_set(&jail_a,false,0));
+ for(unsigned i=0;i<SCE_HID_PAD_ROUTES;i++) assert(!domain->pad_ports[i]);
+ assert(!domain->vibration_disabled);
+ assert(!sce_hid_ioctl(&node,SCE_HID_DISCONNECT_PORT,(void *)&port,0,&td));
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td)==ENODEV);
+ vibration.disabled=1;
+ assert(sce_hid_ioctl(&node,SCE_HID_DISABLE_VIBRATION,(void *)&vibration,0,&td)==ENODEV);
+ assert(!sce_hid_pad_set(&jail_a,true,0));
+ for(unsigned i=0;i<SCE_HID_PAD_ROUTES;i++) assert(!domain->pad_ports[i]);
+}
+static void handle_cases(void) {
+ struct handle *original=current_file,target={0},foreign={0};
+ struct sce_proc target_image={.title=true};
+ struct proc target_proc={&vector,42,"target",&target_image};
+ struct thread target_td={.td_proc=&target_proc,.td_ucred=&cred};
+ struct sce_hid_registration registration={UINT32_MAX,3,0};
+ struct sce_hid_port_request port={SCE_HID_PAD_KEY,0x10020000};
+ struct sce_hid_domain *domain=sce_hid_domain(&jail_a);
+ current_file=&target;assert(!sce_hid_open(&node,0,0,&target_td));
+ assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&registration,0,&target_td));
+ uint32_t handle=(uint32_t)target_td.td_retval[0];
+ struct sce_hid_file *file=target.data;
+ struct sce_hid_handle_request request={42,handle,0x10020000},saved=request;
+ current_file=original;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==ENODEV);
+ assert(!file->registrations[0].port);
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td));
+ assert(!memcmp(&request,&saved,12) && file->registrations[0].port==0x10020000);
+ assert(file->registrations[0].generation==domain->current.generation);
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td));
+ request.pid=1;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==EBADF);
+ request.pid=42;request.handle++;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==EBADF);
+ request=saved;request.pid=0;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==EINVAL);
+ request=saved;request.value=0x10010000;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==EINVAL);
+ request.value=0x10020018;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==EINVAL);
+ request.value=2;
+ assert(sce_hid_ioctl(&node,SCE_HID_SET_HANDLE_STATE,(void *)&request,0,&td)==EINVAL);
+ assert(sce_hid_ioctl(&node,SCE_HID_DISCONNECT_HANDLE,(void *)&request,0,&td)==EINVAL);
+ for(unsigned state=0;state<2;state++) {
+  request.value=state;
+  assert(!sce_hid_ioctl(&node,SCE_HID_SET_HANDLE_STATE,(void *)&request,0,&td));
+  assert(file->registrations[0].state==state && file->registrations[0].port==saved.value);
+ }
+ image.title=true;
+ const unsigned long commands[]={SCE_HID_CONNECT_HANDLE,SCE_HID_DISCONNECT_HANDLE,SCE_HID_SET_HANDLE_STATE};
+ for(unsigned i=0;i<3;i++) assert(sce_hid_ioctl(&node,commands[i],(void *)&request,0,&td)==EPERM);
+ image.title=false;
+ /* Even a live registration with the same numeric PID in another exact jail
+  * cannot be controlled. The target image is a title, the caller is system. */
+ cred.cr_prison=&jail_b;current_file=&foreign;
+ assert(!sce_hid_open(&node,0,0,&td));request=saved;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==EBADF);
+ close_handle(&foreign);cred.cr_prison=&jail_a;current_file=original;
+ uint64_t generation=file->registrations[0].generation;
+ assert(!sce_hid_pad_set(&jail_a,false,0));request.value=UINT32_MAX;
+ assert(!sce_hid_ioctl(&node,SCE_HID_DISCONNECT_HANDLE,(void *)&request,0,&td));
+ assert(!file->registrations[0].port && !file->registrations[0].generation);
+ assert(!sce_hid_ioctl(&node,SCE_HID_DISCONNECT_HANDLE,(void *)&request,0,&td));
+ request.value=0;assert(!sce_hid_ioctl(&node,SCE_HID_SET_HANDLE_STATE,(void *)&request,0,&td));
+ request=saved;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==ENODEV);
+ assert(!sce_hid_pad_set(&jail_a,true,0));
+ assert(domain->current.generation>generation && !file->registrations[0].port);
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td));
+ assert(file->registrations[0].generation>generation);
+ /* Unregister, close and image detach revoke both metadata and binding. */
+ current_file=&target;struct sce_hid_unregistration unregistration={3,handle};
+ assert(!sce_hid_ioctl(&node,SCE_HID_UNREGISTER,(void *)&unregistration,0,&target_td));
+ current_file=original;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==EBADF);
+ current_file=&target;
+ assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&registration,0,&target_td));
+ request.handle=(uint32_t)target_td.td_retval[0];current_file=original;
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td));
+ sce_hid_detach(&target_image);
+ assert(!file->registrations[0].handle && !file->registrations[0].port);
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==EBADF);
+ current_file=&target;close_handle(&target);current_file=original;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==EBADF);
+}
+static void raw_cases(uint32_t base) {
+ struct handle *original=current_file,other={0};
+ struct sce_hid_registration add={UINT32_MAX,3,0};
+ struct sce_hid_port_request port={SCE_HID_PAD_KEY,base};
+ assert(!sce_hid_pad_set(&jail_a,true,0));
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+ uint32_t handles[2];
+ for(unsigned i=0;i<2;i++) {
+  assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&add,0,&td));
+  handles[i]=(uint32_t)td.td_retval[0];
+  struct sce_hid_handle_request bind={1,handles[i],base};
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+ }
+ struct { uint64_t before;struct sce_hid_raw_sample sample[64];uint64_t after; } arena;
+ memset(&arena,0xa5,sizeof(arena));
+ uint32_t keys[3]={0xa5a5a5a5,0,0xa5a5a5a5},modes[3]={0xa5a5a5a5,0,0xa5a5a5a5};
+ struct sce_hid_read_request read={handles[0],0xa5a5a5a5,(uintptr_t)arena.sample,
+  64,0xa5a5a5a5,(uintptr_t)&keys[1],(uintptr_t)&modes[1],0,0xa5a5a5a5},saved=read;
+ image.title=true; /* A title can read its own system-bound registration. */
+ assert(!sce_hid_ioctl(&node,0x8030482e,(void *)&read,0,&td));
+ assert(td.td_retval[0]==1 && keys[1]==SCE_HID_PAD_KEY && modes[1]==1);
+ assert(!memcmp(&read,&saved,48) && arena.sample[0].timestamp>0 && !arena.sample[0].buttons);
+ for(unsigned i=0;i<4;i++) assert(arena.sample[0].sticks[i]==128);
+ const unsigned char *bytes=(const void *)&arena.sample[0];
+ for(unsigned i=20;i<168;i++) assert(!bytes[i]);
+ assert(!arena.sample[0].opaque8 && arena.before==0xa5a5a5a5a5a5a5a5ULL && arena.after==arena.before);
+ assert(keys[0]==0xa5a5a5a5 && keys[2]==keys[0] && modes[0]==keys[0] && modes[2]==keys[0]);
+ for(unsigned i=168;i<sizeof(arena.sample);i++) assert(((unsigned char *)arena.sample)[i]==0xa5);
+ assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td) && td.td_retval[0]==0 && keys[1]==2);
+ /* A second registration has an independent initial snapshot and cursor. */
+ read.handle=handles[1];
+ assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td) && td.td_retval[0]==1);
+ read.handle=handles[0];
+ const uint32_t masks[]={0x80000000,0x80004000,0x4000,0,0x2000,0x10,0x20,0x40,0x80,0};
+ /* Independent consumer oracle: libScePsm tests public bit16 for PS;
+  * bit31 is Intercepted, not a PS press. P+0x11b3 preserves the raw word. */
+ const uint32_t reported[]={0x10000,0x14000,0x4000,0,0x2000,0x10,0x20,0x40,0x80,0};
+ uint64_t internal_reader;struct sce_hid_pad_sample internal;
+ assert(!sce_hid_pad_client_open(&jail_a,&internal_reader));
+ assert(!sce_hid_pad_read(&jail_a,internal_reader,true,&internal));
+ for(unsigned i=0;i<10;i++) {test_time_us++;assert(!sce_hid_pad_set(&jail_a,true,masks[i]));}
+ for(unsigned fault=0;fault<3;fault++) {
+  struct sce_hid_read_request bad=read;
+  if(!fault) bad.samples=1;else if(fault==1) bad.device_key=1;else bad.conversion=1;
+  assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&bad,0,&td)==EFAULT);
+ }
+ read.flags=2;read.count=4;
+ assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td) && td.td_retval[0]==4);
+ for(unsigned i=0;i<4;i++) {assert(arena.sample[i].buttons==reported[i]);if(i) assert(arena.sample[i].timestamp>arena.sample[i-1].timestamp);}
+ /* A connected GamePad with these first two frames has SystemButtons.Ps;
+  * cross/release have none. This was false with the sp5 high-bit payload. */
+ assert((arena.sample[0].buttons & 0x10000) && (arena.sample[1].buttons & 0x10000));
+ assert(!(arena.sample[0].buttons & 0x80000000) && !(arena.sample[1].buttons & 0x80000000));
+ assert(!(arena.sample[2].buttons & 0x10000) && !(arena.sample[3].buttons & 0x10000));
+ assert(!sce_hid_pad_read(&jail_a,internal_reader,true,&internal) && internal.buttons==0x80000000);
+ assert(!sce_hid_pad_read(&jail_a,internal_reader,true,&internal) && internal.buttons==0x80004000);
+ assert(!sce_hid_pad_client_close(&jail_a,internal_reader));
+ read.flags=4;read.count=64;
+ assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td) && td.td_retval[0]==6);
+ for(unsigned i=0;i<6;i++) assert(arena.sample[i].buttons==reported[i+4]);
+ read.count=0;assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td)==EINVAL);
+ read.count=65;assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td)==EINVAL);
+ read.count=1;read.flags=3;assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td)==EINVAL);
+ read.flags=0;
+ current_file=&other;assert(!sce_hid_open(&node,0,0,&td));
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td)==EBADF);
+ close_handle(&other);current_file=original;
+ cred.cr_prison=&jail_b;
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td)==EXDEV);
+ cred.cr_prison=&jail_a;
+ for(unsigned i=0;i<70;i++) {test_time_us++;assert(!sce_hid_pad_set(&jail_a,true,i%2 ? 0 : 0x80000000));}
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td)==EOVERFLOW);
+ assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td) && td.td_retval[0]==1 && !arena.sample[0].buttons);
+ assert(!sce_hid_pad_set(&jail_a,false,0));
+ assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td) && td.td_retval[0]==0 && !keys[1]);
+ assert(!sce_hid_pad_set(&jail_a,true,0x4000));
+ assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td) && td.td_retval[0]==0 && !keys[1]);
+ image.title=false;
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+ struct sce_hid_handle_request bind={1,handles[0],base};
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+ assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td) && td.td_retval[0]==1 && arena.sample[0].buttons==0x4000 && keys[1]==2);
+ for(unsigned i=0;i<2;i++) {struct sce_hid_unregistration close={3,handles[i]};assert(!sce_hid_ioctl(&node,SCE_HID_UNREGISTER,(void *)&close,0,&td));}
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&td)==EBADF);
+ assert(!sce_hid_pad_set(&jail_a,true,0));
+}
+enum raw_control { RAW_RECONNECT, RAW_DISCONNECT, RAW_MOVE, RAW_REATTACH,
+ RAW_UNREGISTER, RAW_DETACH, RAW_IDEMPOTENT };
+static struct raw_interleave {
+ enum raw_control control;
+ void *pause_at;
+ struct handle *system_file;
+ struct thread *reader_td;
+ struct sce_proc *owner;
+ struct sce_hid_file *file;
+ struct sce_hid_read_request *read;
+ uint64_t cursor,revision;
+} *raw_interleave;
+
+static void control_during_copyout(void *dst,size_t size) {
+ struct raw_interleave *test=raw_interleave;
+ if(dst!=test->pause_at) return;
+ assert(size==sizeof(uint32_t) || size%sizeof(struct sce_hid_raw_sample)==0);
+ during_copyout=NULL;
+ struct handle *reader=current_file;
+ struct sce_hid_registration_state *registration=&test->file->registrations[0];
+ assert(registration->reading);
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)test->read,0,test->reader_td)==EBUSY);
+ /* Publish the reviewer's PS press/release while the old copy is paused.
+  * Reconnect must retain only the latest neutral snapshot, never this PS. */
+ assert(!sce_hid_pad_set(&jail_a,true,SCE_HID_PAD_PS));
+ assert(!sce_hid_pad_set(&jail_a,true,0));
+ struct sce_hid_handle_request bind={42,test->read->handle,0x10020000};
+ current_file=test->system_file;
+ switch(test->control) {
+ case RAW_RECONNECT:
+ case RAW_DISCONNECT:
+  bind.value=UINT32_MAX;
+  assert(!sce_hid_ioctl(&node,SCE_HID_DISCONNECT_HANDLE,(void *)&bind,0,&td));
+  if(test->control==RAW_DISCONNECT) break;
+  bind.value=0x10020000;
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+  break;
+ case RAW_MOVE:
+  bind.value=0x10020001;
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+  bind.value=0x10020000;
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+  break;
+ case RAW_REATTACH: {
+  assert(!sce_hid_pad_set(&jail_a,false,0));
+  assert(!sce_hid_pad_set(&jail_a,true,0));
+  struct sce_hid_port_request port={SCE_HID_PAD_KEY,bind.value};
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+  break;
+ }
+ case RAW_UNREGISTER: {
+  current_file=reader;
+  struct sce_hid_unregistration close={3,bind.handle};
+  assert(!sce_hid_ioctl(&node,SCE_HID_UNREGISTER,(void *)&close,0,test->reader_td));
+  struct sce_hid_registration add={UINT32_MAX,3,0};
+  assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&add,0,test->reader_td));
+  bind.handle=(uint32_t)test->reader_td->td_retval[0];
+  assert(bind.handle!=test->read->handle);
+  current_file=test->system_file;
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+  break;
+ }
+ case RAW_DETACH:
+  sce_hid_detach(test->owner);
+  break;
+ case RAW_IDEMPOTENT:
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+  bind.value=1;
+  assert(!sce_hid_ioctl(&node,SCE_HID_SET_HANDLE_STATE,(void *)&bind,0,&td));
+  break;
+ }
+ current_file=reader;
+ if(registration->handle==test->read->handle) {
+  /* Controls must not release the outstanding read reservation. */
+  assert(registration->reading);
+  assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)test->read,0,test->reader_td)==EBUSY);
+ }
+ test->cursor=registration->cursor;
+ test->revision=registration->binding_revision;
+}
+
+static void raw_copyout_control_cases(void) {
+ struct handle *system_file=current_file;
+ /* Empty scalar copy, populated report copy, final scalar copy, and a
+  * scalar fault after the controls: all run the real 0x8030482e handler. */
+ for(unsigned control=RAW_RECONNECT;control<=RAW_IDEMPOTENT;control++)
+ for(unsigned phase=0;phase<4;phase++) {
+  struct handle reader={0};
+  struct sce_proc owner={.title=true};
+  struct proc process={&vector,42,"raw reader",&owner};
+  struct thread reader_td={.td_proc=&process,.td_ucred=&cred};
+  struct sce_hid_registration add={UINT32_MAX,3,0};
+  struct sce_hid_port_request port={SCE_HID_PAD_KEY,0x10020000};
+  assert(!sce_hid_pad_set(&jail_a,true,0));
+  current_file=system_file;
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+  port.port++;
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+  current_file=&reader;assert(!sce_hid_open(&node,0,0,&reader_td));
+  assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&add,0,&reader_td));
+  uint32_t handle=(uint32_t)reader_td.td_retval[0];
+  struct sce_hid_handle_request bind={42,handle,0x10020000};
+  current_file=system_file;
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+  current_file=&reader;
+  struct sce_hid_raw_sample samples[64];
+  uint32_t key=0,conversion=0;
+  struct sce_hid_read_request read={.handle=handle,.samples=(uintptr_t)samples,
+   .count=64,.device_key=(uintptr_t)&key,.conversion=(uintptr_t)&conversion};
+  assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&reader_td));
+  assert(reader_td.td_retval[0]==1 && !samples[0].buttons);
+  struct sce_hid_file *file=reader.data;
+  uint64_t cursor=file->registrations[0].cursor;
+  uint64_t revision=file->registrations[0].binding_revision;
+  if(phase) {
+   assert(!sce_hid_pad_set(&jail_a,true,0x4000));
+   assert(!sce_hid_pad_set(&jail_a,true,0));
+  }
+  struct raw_interleave test={.control=control,.system_file=system_file,
+   .reader_td=&reader_td,.owner=&owner,.file=file,.read=&read};
+  test.pause_at=phase==1 ? (void *)samples : phase==2 ? (void *)&conversion : (void *)&key;
+  if(phase==3) read.conversion=1;
+  raw_interleave=&test;during_copyout=control_during_copyout;
+  int error=sce_hid_ioctl(&node,0x8030482e,(void *)&read,0,&reader_td);
+  assert(!during_copyout); /* The intended copyout was reached. */
+  assert(error==(phase==3 ? EFAULT : 0));
+  if(!error) {
+   assert(reader_td.td_retval[0]==(phase ? 2 : 0));
+   if(phase) assert(samples[0].buttons==0x4000 && !samples[1].buttons);
+  }
+  assert(!file->registrations[0].reading);
+  if(control==RAW_IDEMPOTENT) {
+   assert(test.revision==revision);
+   assert(file->registrations[0].cursor==cursor+((phase && !error) ? 2 : 0));
+  } else {
+   assert(test.revision>revision);
+   assert(file->registrations[0].cursor==test.cursor);
+  }
+  if(control==RAW_DETACH) {
+   assert(!file->registrations[0].handle);
+   assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&reader_td)==EBADF);
+  } else if(control!=RAW_IDEMPOTENT) {
+   read.handle=file->registrations[0].handle;
+   read.conversion=(uintptr_t)&conversion;
+   assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&reader_td));
+   assert(reader_td.td_retval[0]==(control==RAW_DISCONNECT ? 0 : 1));
+   if(control!=RAW_DISCONNECT) {
+    assert(key==SCE_HID_PAD_KEY && !samples[0].buttons);
+    assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&reader_td));
+    assert(!reader_td.td_retval[0]); /* No PS 0x10000 replay. */
+   }
+  }
+  close_handle(&reader);current_file=system_file;
+ }
+ raw_interleave=NULL;
+}
+
+static void metadata_cases(void) {
+ unsigned char arena[512];
+ struct sce_hid_device_request q={SCE_HID_PAD_KEY,0xa5a5a5a5,(uintptr_t)arena};
+ struct sce_hid_pad_info expected;
+ for(unsigned fill=0;fill<2;fill++) {
+  memset(arena,fill ? 0x5a : 0xa5,sizeof(arena));
+  assert(!sce_hid_ioctl(&node,SCE_HID_DEVICE_INFO,(void *)&q,0,&td));
+  memcpy(&expected,arena,sizeof(expected));
+  assert(expected.device_id==SCE_HID_PAD_KEY && expected.type==1 && expected.flags==0x1b7);
+  assert(expected.vendor==0x054c && expected.product==0x05c4 && expected.identity!=0);
+  assert(((expected.pair22<<8)|expected.pair23)==SCE_HID_PAD_PAIR);
+  for(unsigned i=64;i<512;i++) assert(arena[i]==(fill ? 0x5a : 0xa5));
+  memset(arena,fill ? 0x5a : 0xa5,sizeof(arena));
+  assert(!sce_hid_ioctl(&node,SCE_HID_CALIBRATION,(void *)&q,0,&td));
+  struct sce_hid_pad_calibration cal;memcpy(&cal,arena,sizeof(cal));
+  assert(cal.speed_plus>0 && cal.speed_minus>0);
+  for(unsigned i=0;i<3;i++) {
+   assert(cal.gyro_plus[i]>cal.gyro_bias[i] && cal.gyro_minus[i]<cal.gyro_bias[i]);
+   assert(cal.accel_plus[i]>0 && cal.accel_minus[i]<0);
+  }
+  for(unsigned i=42;i<512;i++) assert(arena[i]==(fill ? 0x5a : 0xa5));
+ }
+ q.device_id=0;memset(arena,0xa5,sizeof(arena));
+ assert(sce_hid_ioctl(&node,SCE_HID_CALIBRATION_RATIOS,(void *)&q,0,&td)==ENODEV);
+ assert(sce_hid_ioctl(&node,SCE_HID_DEVICE_INFO,(void *)&q,0,&td)==ENODEV);
+ assert(sce_hid_ioctl(&node,SCE_HID_CALIBRATION,(void *)&q,0,&td)==ENODEV);
+ assert(sce_hid_ioctl(&node,SCE_HID_CALIBRATION_RATIOS,(void *)&q,0,&td)==ENODEV);
+ for(unsigned i=0;i<512;i++) assert(arena[i]==0xa5);
+ q.device_id=SCE_HID_PAD_KEY;q.address=1;
+ assert(sce_hid_ioctl(&node,SCE_HID_DEVICE_INFO,(void *)&q,0,&td)==EFAULT);
+ assert(sce_hid_ioctl(&node,SCE_HID_CALIBRATION,(void *)&q,0,&td)==EFAULT);
+ q.address=(uintptr_t)arena;
+ assert(!sce_hid_ioctl(&node,SCE_HID_CALIBRATION_RATIOS,(void *)&q,0,&td));
+ struct sce_hid_calibration_ratios ratios;memcpy(&ratios,arena,10);
+ assert(!ratios.opaque0 && ratios.gyro_numerator==540 && ratios.gyro_denominator==8192);
+ assert(ratios.accel_numerator==1 && ratios.accel_denominator==8192);
+ for(unsigned i=10;i<512;i++) assert(arena[i]==0xa5);
+ q.address=1;
+ assert(sce_hid_ioctl(&node,SCE_HID_CALIBRATION_RATIOS,(void *)&q,0,&td)==EFAULT);
+ struct sce_hid_registration r={3,UINT32_MAX,0};
+ assert(sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&r,0,&td)==EINVAL);
+ r=(struct sce_hid_registration){UINT32_MAX,3,0};
+ uint32_t handles[16];
+ for(unsigned i=0;i<16;i++) {
+  assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&r,0,&td));
+  handles[i]=(uint32_t)td.td_retval[0];assert(handles[i]>SCE_HID_PAD_KEY);
+  if(i) assert(handles[i]>handles[i-1]);
+ }
+ assert(sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&r,0,&td)==EMFILE);
+ q.device_id=handles[0];q.address=(uintptr_t)arena;
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&q,0,&td));
+ assert(!memcmp(arena,&expected,64));
+ struct handle *original=current_file,other={0};current_file=&other;
+ assert(!sce_hid_open(&node,0,0,&td));
+ assert(sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&q,0,&td)==EBADF);
+ close_handle(&other);current_file=original;
+ q.address=1;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&q,0,&td)==EFAULT);
+ for(unsigned i=0;i<16;i++) {
+  struct sce_hid_unregistration u={3,handles[i]};
+  assert(!sce_hid_ioctl(&node,SCE_HID_UNREGISTER,(void *)&u,0,&td));
+  assert(sce_hid_ioctl(&node,SCE_HID_UNREGISTER,(void *)&u,0,&td)==EBADF);
+ }
+ assert(sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&q,0,&td)==EBADF);
+ assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&r,0,&td));
+ assert(td.td_retval[0]>handles[15]);
+ uint32_t retained=(uint32_t)td.td_retval[0];
+ assert(!sce_hid_pad_set(&jail_a,false,0));q.device_id=SCE_HID_PAD_KEY;
+ q.address=(uintptr_t)arena;memset(arena,0xa5,sizeof(arena));
+ assert(sce_hid_ioctl(&node,SCE_HID_DEVICE_INFO,(void *)&q,0,&td)==ENODEV);
+ assert(sce_hid_ioctl(&node,SCE_HID_CALIBRATION,(void *)&q,0,&td)==ENODEV);
+ assert(sce_hid_ioctl(&node,SCE_HID_CALIBRATION_RATIOS,(void *)&q,0,&td)==ENODEV);
+ for(unsigned i=0;i<512;i++) assert(arena[i]==0xa5);
+ q.device_id=retained;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&q,0,&td)==ENODEV);
+ assert(!sce_hid_pad_set(&jail_a,true,0));
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&q,0,&td));
+ assert(!memcmp(arena,&expected,64));q.device_id=SCE_HID_PAD_KEY;
+ assert(!sce_hid_ioctl(&node,SCE_HID_DEVICE_INFO,(void *)&q,0,&td));
+ assert(!memcmp(arena,&expected,64));
+}
 static void *produce(void *arg) {
  struct prison *pr=arg;
  for(unsigned i=0;i<2000;i++)
@@ -111,6 +581,12 @@ int main(void) {
  assert(!sce_hid_pad_set(&jail_a,true,0));test_time_us+=123456;
  assert(!sce_hid_ioctl(&node,SCE_HID_IDLE,(void *)&idle,0,&td));
  assert(idle_output[0]==0xa5 && idle_output[1]==123456 && idle_output[2]==0xa5);
+ metadata_cases();
+ control_cases();
+ handle_cases();
+ raw_cases(0x10020000);
+ raw_cases(0x10000000);
+ raw_copyout_control_cases();
  assert(!sce_hid_pad_set(&jail_a,true,SCE_HID_PAD_PS));
  assert(!sce_hid_ioctl(&node,SCE_HID_IDLE,(void *)&idle,0,&td) && idle_output[1]==0);
  test_time_us+=12;assert(!sce_hid_pad_set(&jail_a,true,0));
@@ -190,6 +666,7 @@ int main(void) {
  assert(!((struct sce_hid_file *)a.data)->handle);
  assert(!((struct sce_hid_file *)a.data)->privilege[3]);
  assert(sce_hid_ioctl(&node,FIONBIO,NULL,0,&td)==EBADF);
+ for(unsigned i=0;i<16;i++) assert(!((struct sce_hid_file *)a.data)->registrations[i].handle);
  struct sce_hid_pad_sample sample;
  assert(sce_hid_pad_read(&jail_a,stale,false,&sample)==EBADF);
  close_handle(&a);

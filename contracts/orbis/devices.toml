@@ -905,17 +905,21 @@ unknown_ioctl = "ENOTTY; 16 full command identities and one saturation diagnosti
 # 48-byte events; class u32+0, status u32+4 (0 detach, 1 discover), local id
 # u64+8 (class 1 decorates bit48 in SysCore), selector u32+16, usage u32+20.
 # ASSUMED virtual backend, docs/research/s27-mbus.md:
-# absent initial bus has no records, late attached open has one snapshot.
+# absent initial bus has no records, late attached open has a two-record snapshot.
 # HID kernel state publishes only attach/detach; no PS/login/user messages.
 # Independent 64-record queues per open; full queue reports EOVERFLOW once,
 # retains topology at loss plus subsequent transitions. Failed copy retains
 # record unless explicit overflow supersedes it; readiness equals whole record.
-# ASSUMED key 1/class1/selector0/usage1; virtual DS4 vendor054c/product05c4
-# chosen from SysCore's explicit +0x715c9/+0x715e6 comparisons, other fields 0.
-# Key1 names the sole synthetic slot, selector0 the sole admitted query form;
-# usage1 selects the caller's single-usage branch. Zero detail words avoid
-# inventing revisions/capabilities; none of these choices is a retail reply.
-# This is not a measured physical descriptor or full HID registration mapping.
+# READ standard DS4 class0/usage0 dispatch SysCore +0x71098 -> +0x721c3;
+# HID type1 and VID054c/PID05c4 select the DS4 path. Usage4 selects dedicated
+# controller metadata, yielding managed HardwareType3, not Dualshock4=1.
+# ASSUMED parent key1/class1/selector0/usage1 then logical key2/class0/selector0/
+# usage0, including detach and late-open snapshots. Enqueue both atomically;
+# overflow retains a whole pair, so 64 records hold 32 topology transitions.
+# Parent vendor054c/product05c4; detail28=0x1234, HID+23=0x34/+22=0x12.
+# These synthetic nonzero pairing bytes satisfy the READ equality/exclusion
+# predicate; retail HID pair was zero and retail parent was not accessible.
+# Other parent detail words remain ASSUMED zero. No retail topology measured.
 
 [[device.ioctl]]
 cmd = 0xc0288c01
@@ -927,6 +931,10 @@ fact = "read:SceSysCore.elf@11.00#0x70398"
 # READ class1 consumes u16 detail+28/+32, vendor+34/product+36.
 # ASSUMED: only key1/class1/selector0; attached answer initializes +16..39,
 # retains header. Absent/other key ENODEV; unsourced class/selector ENOTTY.
+# S24 sp2 reaches class0/selector0 with the valid logical key. The common
+# SysCore +0x70398 query's failure is logged, then discovery continues at
+# +0x70fbf; +0x71ddc uses HID metadata instead. The complete class0 info body
+# remains unsourced, so ENOTTY and untouched input are intentional.
 # 0xc0108c02 suspend, 0xc1108c03 property and 0xc0188c04 power remain ENOTTY:
 # no backend/established success reply; write ENOTTY, mmap EINVAL.
 
@@ -956,7 +964,8 @@ unknown_ioctl = "ENOTTY; at most 16 full command identities and one saturation l
 # ASSUMED only existing system profiles may replace focus or privilege state.
 # No retail permission, PID-exit focus cleanup or arbitration semantics claimed.
 # Nonblocking read EAGAIN, blocking read signal-interruptible, poll empty.
-# No focus getter established; device-id getters return ENODEV untouched.
+# No focus getter established; unsourced device-id getters return ENODEV.
+# Round-2 metadata and bounded registration policies: s27-setup.md.
 # FreeBSD generic metadata ioctls precede the driver. FIONBIO/FIOASYNC accepted.
 
 [[device.ioctl]]
@@ -998,12 +1007,258 @@ fact = "read:libScePad.sprx@11.00#0x5f7b"
 # close or image detach clears it. No new credentials or input bypass granted.
 
 [[device.ioctl]]
-name = "device_info_absent"
+name = "connect_pad_port"
+command = 0x80084805
+direction = "in"
+size = 8
+payload = "device_id:u32@0 encoded_port:u32@4"
+fact = "read:libSceHidControl.sprx@11.00#0x17b"
+# READ connect wrapper +0x150/+0x18e, Pad +0x55b0/+0x55e4; SysCore
+# +0x5b1d0 forwards the low logical key and encoded routing port. Pad type2
+# maps via +0x46ba0 to mask0x1000000; +0x6b8c4 ORs allocator slot0..23
+# with0x10020000. Standard Pad(type0) mask0x100000 uses +0x6b803 and the
+# same24-slot allocator, base0x10000000. DS4 topology now selects this family.
+# This is not class selector3 or a registration handle.
+# S24 sp2 ENOTTY causes method0xce110008 result0x809b00ff and scanner close.
+# ASSUMED only system profiles may mutate routes (title EPERM), logical key2
+# only (other key ENODEV), families0x10000000..17 and0x10020000..17 only
+# (else EINVAL), with independent route bits for each family/slot.
+# Attached: set the exact-jail route bit idempotently; absent ENODEV. No user
+# binding, handle connection, topology event, report delivery or login forged.
+# State survives descriptor close/image exit; physical detach clears routes.
+
+[[device.ioctl]]
+name = "disconnect_pad_port"
+command = 0x80084806
+direction = "in"
+size = 8
+payload = "device_id:u32@0 encoded_port:u32@4"
+fact = "read:libSceHidControl.sprx@11.00#0x1db"
+# READ wrapper +0x1b0/+0x1ee, Pad +0x5610/+0x5644; SysCore +0x5b228.
+# Same authorization/key/family policy as connect. ASSUMED idempotent clear,
+# even after physical detach; never removes the device or manufactures events.
+
+[[device.ioctl]]
+name = "connect_pad_handle"
+command = 0x800c480a
+direction = "in"
+size = 12
+payload = "pid:i32@0 registration_handle:u32@4 encoded_port:u32@8"
+fact = "read:libSceHidControl.sprx@11.00#0x248"
+# READ wrapper +0x210/+0x251; SysCore +0x5b240/+0x5b294, through
+# +0x6d8f0/+0x65210 and vtable+0x18. PID comes from caller record+0,
+# not the device key or handle. S24 sp3 ENOTTY blocks method0xce110008.
+# ASSUMED system-only (title EPERM), exact-jail target PID and live fd/image
+# registration, else EBADF; malformed PID/handle/family EINVAL. Dedicated
+# Pad ports0x10000000..17 or0x10020000..17 only; absent or unrouted ENODEV. Store binding
+# and attachment generation idempotently; old generations cannot identify
+# a reattached pad. No report, notification, login or new topology generated.
+
+[[device.ioctl]]
+name = "disconnect_pad_handle"
+command = 0x800c480b
+direction = "in"
+size = 12
+payload = "pid:i32@0 registration_handle:u32@4 sentinel:u32@8 (0xffffffff)"
+fact = "read:libSceHidControl.sprx@11.00#0x2b5"
+# READ +0x270 wrapper, SysCore +0x5b2ae. Same target ownership policy.
+# ASSUMED idempotent clear of binding/generation even after detach, preserving
+# registration and state. Unknown/revoked handle EBADF, other sentinel EINVAL.
+
+[[device.ioctl]]
+name = "set_pad_handle_state"
+command = 0x800c480d
+direction = "in"
+size = 12
+payload = "pid:i32@0 registration_handle:u32@4 state:u32@8"
+fact = "read:libSceHidControl.sprx@11.00#0x7d1"
+# READ +0x790 wrapper; SysCore +0x5b2f8 supplies0, +0x5b34b supplies1,
+# vtable+0x20/+0x28. ASSUMED same exact-jail/system target policy, retain
+# opaque0/1 independently of binding/presence (other state EINVAL).
+# Retail state meanings and report effects OPEN. Close/unregister/exec/exit
+# revoke all registration state. Raw read has a separate provisional contract.
+
+[[device.ioctl]]
+name = "disable_pad_vibration"
+command = 0x80084827
+direction = "in"
+size = 8
+payload = "device_id:u32@0 disabled:u32@4 (wrapper zero-extends public u8)"
+fact = "read:libScePad.sprx@11.00#0x584f"
+# READ ShellUI +0x1881e4 converts public ID to bus0 logical key before this
+# setter; input is not a Pad handle. Caller +0x179056 ignores the result,
+# +0x1a1fc7 returns success after the logged failure: no setup gate proved.
+# ASSUMED system-only, exact-jail attached key2; bool0/1 stored in domain,
+# other value EINVAL, absent/unknown ENODEV. Detached state resets it. No
+# actuator, output report or vibration success is implied by this policy setter.
+
+[[device.ioctl]]
+name = "device_info"
 command = 0x80104801
 direction = "in"
 size = 16
 payload = "device_id:u32@0 pointer:u64@8"
 fact = "read:libSceHidControl.sprx@11.00#0x37b"
+# MEASURED 2026-10-29 round2: two fills, 40 captures, exact nested [0,64),
+# stable neutral/buttons/reconnect. +4 equals scePadGetDeviceId's u32 key;
+# +8 is an independent stable identity (private value withheld).
+# ASSUMED sole logical key2; absent/unknown key ENODEV, nested fault EFAULT.
+# +4=2, +8=0x020000000001 and pairing bytes are synthetic. Type1, VID054c/
+# PID05c4, detail20=0x100, flags+36=0x1b7, opaque+40=0x81000000,
+# density+52=4486, dimensions+56/+58=1920/942, deadzones+60/+61=13
+# are measured fields; unknown field meanings remain OPEN. Reserved bytes 0.
+# No wired-transport claim follows from type1 or cable insertion.
+
+[[device.ioctl]]
+name = "pad_calibration"
+command = 0x80104823
+direction = "in"
+size = 16
+payload = "device_id:u32@0 pointer:u64@8; nested sce_hid_pad_calibration[42 bytes]"
+fact = "read:libScePad.sprx@11.00#0x1b54"
+# MEASURED 40 two-fill captures: exact nested [0,42), stable across successful
+# phases; detached getters were skipped, not measured failures. READ signed
+# gyro biases+0/2/4, plus+6/8/10, minus+12/14/16, speed magnitudes+18/20;
+# accel plus+22/24/26, minus+28/30/32; scalar+34 and triplet+36/38/40.
+# ASSUMED nominal factory data: zero biases, gyro/accel endpoints +/-8192,
+# speed magnitudes540, final four words0. Owner's factory fingerprint withheld.
+# Exact key2 only; absent/unknown ENODEV untouched; nested fault EFAULT.
+
+[[device.ioctl]]
+name = "read_pad_internal_samples"
+command = 0x8030482e
+direction = "in"
+size = 48
+payload = "handle:u32@0 samples:pointer@8 count:u32@16 key_out:pointer@24 conversion_out:pointer@32 flags:u32@40; padding ignored"
+fact = "read:libScePad.sprx@11.00#0xfdd"
+# READ nonnegative return=count, bounded64; internal stride168. Timestamp@0,
+# buttons@12, sticks:u8[4]@16, triggers:u8[2]@20 consumed by conversion at
+# +0x11ab/+0x11ea..+0x1229/+0x125d/+0x13f6..+0x1498. +0xffb compares
+# scalar through outer+24 with the cached logical device key. +0x1133 selects
+# conversion branch using scalar through outer+32. Both consumers read u32.
+# READ ordinary flags0/4 at +0xf73..+0xfd1 and flags2 at +0x21d9/+0x2667;
+# flags3 private diagnostic +0x766b uses a separate large-count contract.
+# MEASURED foreground PS press exposes80000000; READ Core managed enum
+# names that bit Intercepted. It is retained as the internal/script PS action
+# marker, not asserted as the raw PS mask. Other measured buttons retain
+# cross4000/circle2000/directions10/20/40/80, including simultaneous masks.
+# READ libScePsm@11.00 +0x29cd3 tests public bit10000 for its PS callback
+# kind0x12 (+0x29eb1); +0x2a4e2..+0x2a517 treats bit80000000 separately as
+# Intercepted kind0x1f. Pad +0x11ab/+0x11b3 preserves the raw button word.
+# ASSUMED synthetic PS action maps internal80000000 to raw10000, removing
+# Intercepted on this authored system-controller route. Reason: sp5 supplied
+# only Intercepted, so InputManager.SystemButtons.Ps could not satisfy setup.
+# This changes serialization only; internal history/script masks stay fixed.
+# Round3 corrected-registration raw capture in an appropriate system/focus
+# context must settle PS exposure/interception policy. Foreground-title bit31
+# observation alone does not settle a privileged raw PS report or permissions.
+# READ PageControllerSetup.CheckSystemButtonsState (app.exe.sprx AOT+0x37dfc0)
+# requires Connected, Type==HardwareType.Dualshock4(1), Ps==1 and a released
+# first-check latch; it does not test ConnectionType. IL is stripped; see sp5 note.
+# S24 sp4 InputCtrl polls6317 times, all ENOTTY; actual read path now reached.
+# ASSUMED values/semantics below are provisional virtual-pad policy. No retail
+# raw sample exists yet. Settlement: round3 installed probe, corrected
+# registration {0xffffffff,3,0}, real own handle, guarded 64*168 arena, both
+# guarded u32 scalars; capture neutral, each measured button, release, held
+# repeats, paused count1/count64, detach/reconnect, plus public state outputs.
+# ASSUMED timestamp@0 = monotonic microseconds when authored state changed,
+# not periodic samples: supplies ordered event times. Settle units/cadence by
+# comparing raw timestamps with public Pad timestamps and held repeat calls.
+# ASSUMED opaque@8..11 = 0; no sequence/status meaning established. Round3
+# two-fill changed extents and repeated neutral captures settle this word.
+# ASSUMED sticks@16..19 = 128 (public neutral convention), triggers@20..21=0
+# (released); no analog input authored. Round3 neutral + stick/trigger motion
+# captures settle raw encoding, endpoints and deadzone relationship.
+# ASSUMED remaining@22..167 = 0: no motion/touch/extension authored. Consumers
+# read touch selection@23 and extension lengths/payloads further into record;
+# zero selects no touch/payload. Full guarded round3 neutral, motion, touch,
+# connect/detach captures settle every remaining byte and any reserved fields.
+# ASSUMED key_out writes exactly u32 key2 while validly bound/present, else0
+# to tell Pad it is disconnected. Reason: consumer refreshes metadata when
+# this key changes. Round3 scalars vs hid_info/GetDeviceId settle extent/key.
+# ASSUMED conversion_out writes exactly u32 value1, selecting +0x113d's
+# non-motion branch with library neutral orientation. Meaning beyond branch
+# selection OPEN; round3 scalar and converted public motion fields settle it.
+# ASSUMED only own-fd live registrations may read (unknown/revoked EBADF),
+# system-bound standard/dedicated port+matching attachment generation required for
+# data; unbound/absent/stale-generation returns count0,key0,conversion1.
+# No key/handle borrowing across fd, image or jail. State0/1 remains opaque;
+# it does not mask samples. Round3 before/after open, disconnect, reconnect,
+# focus and state changes settle lifecycle, authorization and routing semantics.
+# ASSUMED per-registration independent cursor; connect starts with current
+# attached state, duplicate connect preserves cursor. Flags0/2/4 share oldest
+# unread transition history; count1..64 only (else EINVAL). Attached empty:
+# count0,key2,conversion1. Paused count1 may deliver an old edge (unlike the
+# measured PUBLIC ReadState current snapshot); this raw/library distinction
+# needs round3 paused count1/count64 + public ReadState to resolve.
+# ASSUMED >64 unread transitions returns EOVERFLOW and resyncs next read to
+# latest state; simultaneous same-registration read EBUSY. Copy fault EFAULT
+# preserves cursor, though earlier nested writes may have completed. Reason:
+# bounded memory and explicit loss, avoid silently consuming button edges.
+# Round3 stress, concurrent readers, bad pointers and observed errno settle
+# these policies. Syscall copies snapshots outside mutexes, no input feed.
+
+[[device.ioctl]]
+name = "pad_calibration_ratios"
+command = 0x80104831
+direction = "in"
+size = 16
+payload = "device_key:u32@0 pointer:u64@8; nested u16[5], ASSUMED extent10"
+fact = "read:libScePad.sprx@11.00#0x1cb3"
+# READ computed4823+0x0e at +0x1c9e; metadata type2 path +0x1bed..+0x1c9e
+# uses it for synthetic Sony054c/05c4. Failure reaches +0x1d99 and clears
+# library connected state. Not an optional successful-open capability query.
+# READ +0x8d10 checks u16+2/+4 nonzero, computes +4/+2. +0x7cb0 checks
+# +2/+4/+6/+8 nonzero, uses +2/+4 gyro and +6/+8 accel ratios; +0 consumed
+# as an additional numeric configuration. This establishes a 10-byte minimum,
+# not a measured full reply extent. Input is logical device key, not handle.
+# ASSUMED exact-jail attached key2, absent/unknown ENODEV; nested fault EFAULT.
+# ASSUMED writes exactly10 bytes: {0,540,8192,1,8192}. Word0 meaning OPEN,
+# value0 selects no extra correction; nonzero denominators/numerators provide
+# finite nominal ratios consistent with virtual calibration scale. No owner
+# factory data used. Extent10 avoids inventing a larger record than consumed.
+# Round3 corrected registration {0xffffffff,3,0}: capture this getter on the
+# device key in two differently filled guarded arenas, neutral/reconnect,
+# all changed extents and public calibration/motion outputs. This settles
+# true extent, every word, scale units and semantics before retail correctness.
+
+[[device.ioctl]]
+name = "pad_register"
+command = 0x800c4802
+direction = "in"
+size = 12
+payload = "device_id:u32@0 selector:u32@4 index:u32@8"
+fact = "read:libScePad.sprx@11.00#0x836"
+# READ ordinary input {-1,3,0}; nonnegative return is a handle. The older note
+# and round2 probe swapped its first two words; that malformed tuple returned
+# MEASURED subsystem status0x803b000a, CF0/errno0, not a valid-handle capture.
+# ASSUMED only exact ordinary form admitted (else EINVAL), 16 fd-owned slots,
+# positive never-reused module-lifetime u32 handles starting above0x10000,
+# bounded at INT32_MAX (exhaustion EMFILE); registration allowed while absent.
+# dup shares; independent opens do not. Exec/exit/final close revoke; handles
+# survive physical detach/reconnect. No retail allocation/lifetime claim.
+
+[[device.ioctl]]
+name = "pad_unregister"
+command = 0x80084803
+direction = "in"
+size = 8
+payload = "selector:u32@0 handle:u32@4"
+fact = "read:libScePad.sprx@11.00#0x94d"
+# ASSUMED selector3 only EINVAL otherwise; unknown/stale/foreign handle EBADF.
+
+[[device.ioctl]]
+name = "controller_info"
+command = 0x8010480e
+direction = "in"
+size = 16
+payload = "handle:u32@0 pointer:u64@8; nested sce_hid_pad_info[64 bytes]"
+fact = "read:libScePad.sprx@11.00#0x374c"
+# MEASURED 40 captures: same64 bytes as device-info, +4 is logical key, not
+# input handle. ASSUMED own live registration only; EBADF before nested copy
+# for stale/unknown/foreign handles; absent ENODEV, bad output EFAULT.
+# 0x8030482e uses the separate ASSUMED virtual report contract above;
+# metadata success alone does not establish raw/report or PS/login semantics.
 
 [[device.ioctl]]
 name = "battery_absent"
@@ -1015,6 +1270,12 @@ fact = "read:libSceHidControl.sprx@11.00#0x4d2"
 # MEASURED 2026-10-29 ordinary installed foreground title: key 0/subtype 1
 # fails errno 1 (EPERM), no nested output. Preserved for title profiles only;
 # system-profile behavior and other keys remain ASSUMED ENODEV, not success.
+# S24 sp2 confirms system caller supplies the valid synthetic logical key2,
+# subtype1. READ SysCore +0x82713 consumes u32+0/u8+4; on failure +0x82728
+# substitutes5/0 and returns ordinary device info. Full nested write extent,
+# battery enum semantics and successful values remain OPEN, so retain ENODEV
+# untouched even for an attached pad. Pad subtype0 is handle-based, not this
+# device-key form; it remains unsupported too. See s27-setup.md sp2 analysis.
 
 [[device.ioctl]]
 name = "spark_absent"

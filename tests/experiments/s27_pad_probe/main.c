@@ -1,16 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * S27.1 / op-hdt.3. INSTALLED TITLE ONLY. Never send this as a payload.
  *
- * Source table (linked SDK calls, not payload-runner ingestion):
- * s27_pad_queries: scePadInit/Open/Close/GetControllerInformation
- * s27_pad_buttons: scePadReadState/Read (count 1, SDK report stride)
- * s27_user_events: sceUserServiceInitialize/GetInitialUser/GetLoginUserIdList/
- *                  GetEvent/Terminate (this title's initialized client only)
- * s27_hid_queries: own O_RDONLY fd, battery 0x8010480c, id 0 subtype 1
- * s27_usb_queries: readdir /dev, stat permitted paths; no USB library or ioctl
- * s27_mbus_queries: availability lookup only; calls/subscriptions SKIPPED
- * UI: VideoOut/direct memory, HideSplashScreen. Evidence: shared host logger.
- * Full provenance, exclusions and signature review: README.md source table.
+ * Round 2: exact contracts in docs/research/s27-setup.md. Own clients only.
+ * Runtime Mbus/Pad signatures are reviewed in README.md; no raw Mbus reads.
  */
 #include "host.h"
 #include "screen.h"
@@ -36,8 +28,9 @@ _Static_assert(sizeof(OrbisPadInformation) == 28, "SDK controller info changed")
 _Static_assert(sizeof(OrbisUserServiceEvent) == 8, "SDK user event changed");
 _Static_assert(sizeof(OrbisUserServiceLoginUserIdList) == 16, "SDK user list changed");
 static const char *phase = "setup", *stage = "setup";
-static unsigned long sequence, generation;
-static int pad = -1, hid = -1, users_ready, failed;
+static unsigned long sequence;
+static unsigned generation;
+static int pad = -1, hid = -1, users_ready, failed, unsafe;
 static int32_t user = -1;
 
 static unsigned long now_us(void)
@@ -54,11 +47,13 @@ static void mark(const char *event, const char *detail)
 static void stop(const char *reason)
 {
     failed = 1;
+    if (!strcmp(reason, "guard_corruption")) unsafe = 1;
     mark("abort", reason);
     ps4abi_host_incomplete(reason);
 }
 static void ui(const char *action, const char *detail)
 {
+    if (unsafe) return;
     if (screen_show(phase, action, detail) < 0) stop("screen_failed");
 }
 /* rc is the untouched library return, e is captured immediately after it.
@@ -95,7 +90,7 @@ static unsigned long enter(const char *op)
 }
 static void close_pad(void)
 {
-    if (pad < 0) return;
+    if (pad < 0 || unsafe) return;
     unsigned long t = enter("scePadClose"); errno = 0;
     int rc = scePadClose(pad), e = errno;
     result("scePadClose", t, rc, e);
@@ -110,17 +105,6 @@ static void open_pad(void)
     result("scePadOpen", t, rc, e);
     if (rc >= 0) { pad = rc; generation++; mark("handle_open", "owned_handle_new_generation"); }
 }
-static void user_getters(void)
-{
-    if (!users_ready) { mark("skip", "user_client_not_owned"); return; }
-    for (unsigned f = 0; f < 2 && !failed; ++f) {
-        unsigned fill = f ? 90 : 165;
-        struct guarded g; guard_fill(&g, fill);
-        unsigned long t = enter("sceUserServiceGetLoginUserIdList"); errno = 0;
-        int rc = sceUserServiceGetLoginUserIdList((void *)g.data), e = errno;
-        output("sceUserServiceGetLoginUserIdList", t, rc, e, &g, 16, fill);
-    }
-}
 static void user_event(void)
 {
     if (!users_ready || failed) return;
@@ -132,99 +116,44 @@ static void user_event(void)
     int rc = sceUserServiceGetEvent((void *)g.data), e = errno;
     output("sceUserServiceGetEvent", t, rc, e, &g, 8, fill);
 }
-static void pad_information(void)
-{
-    if (failed) return;
-    if (pad < 0) { mark("skip", "pad_handle_unavailable"); return; }
-    for (unsigned f = 0; f < 2 && !failed; ++f) {
-        unsigned fill = f ? 90 : 165;
-        struct guarded g; guard_fill(&g, fill);
-        unsigned long t = enter("scePadGetControllerInformation"); errno = 0;
-        int rc = scePadGetControllerInformation(pad, (void *)g.data), e = errno;
-        output("scePadGetControllerInformation", t, rc, e, &g, sizeof(OrbisPadInformation), fill);
-    }
-}
-static uint32_t read_state(int history)
+static uint32_t read_state(void)
 {
     uint32_t buttons = 0;
     if (pad < 0 || failed) return 0;
     for (unsigned f = 0; f < 2 && !failed; ++f) {
         unsigned fill = f ? 90 : 165;
         struct guarded g; guard_fill(&g, fill);
-        const char *op = history ? "scePadRead" : "scePadReadState";
+        const char *op = "scePadReadState";
         unsigned long t = enter(op); errno = 0;
-        int rc = history ? scePadRead(pad, (void *)g.data, 1) : scePadReadState(pad, (void *)g.data);
+        int rc = scePadReadState(pad, (void *)g.data);
         int e = errno;
         output(op, t, rc, e, &g, sizeof(OrbisPadData), fill);
-        if ((!history && rc == 0) || (history && rc == 1)) {
+        if (rc == 0) {
             OrbisPadData report; memcpy(&report, g.data, sizeof report);
             /* Used ONLY for the OPTIONS UI shortcut. Parser labels all field
              * interpretations as SDK hypotheses; bytes remain authoritative. */
             buttons |= report.buttons;
         }
-        if (history && rc > 1) stop("read_count_exceeded_capacity");
     }
     return buttons;
 }
+static unsigned long raw_entry_us, raw_completion_us;
+static struct raw timed_raw3(long nr, long a, long b, long c)
+{
+    raw_entry_us = now_us();
+    struct raw r = raw3(nr, a, b, c);
+    raw_completion_us = now_us();
+    return r;
+}
 static void raw_result(const char *op, unsigned long t, struct raw r)
 {
-    ps4abi_record("s27", "t_us %lu start_us %lu phase %s stage %s seq %lu op %s rc %ld errno %d cf %u generation %u",
-        now_us(), t, phase, stage, ++sequence, op, r.rc, r.cf ? (int)r.rc : 0, (unsigned)r.cf, generation);
+    ps4abi_record("s27", "t_us %lu start_us %lu phase %s stage %s seq %lu op %s rc %ld errno %d cf %u generation %u entry_us %lu completion_us %lu",
+        now_us(), t, phase, stage, ++sequence, op, r.rc, r.cf ? (int)r.rc : 0, (unsigned)r.cf, generation, raw_entry_us, raw_completion_us);
 }
-static void hid_getters(void)
-{
-    if (hid < 0) { mark("skip", "hid_fd_unavailable"); return; }
-    for (unsigned f = 0; f < 2 && !failed; ++f) {
-        unsigned fill = f ? 90 : 165;
-        struct guarded g; guard_fill(&g, fill);
-        /* Exact established baseline from ../t2_hid_readonly.c. Key 0 is an
-         * absence/candidate query, NEVER asserted to be the opened pad's key. */
-        struct { uint32_t id, subtype; uintptr_t address; } q = { 0, 1, (uintptr_t)g.data };
-        unsigned long t = enter("hid_battery_id0");
-        struct raw r = raw3(54, hid, 0x8010480c, (long)&q);
-        raw_result("hid_battery_id0", t, r);
-        /* Separate raw status and nested buffer observation share start_us. */
-        output("hid_battery_id0_buffer", t, r.rc, r.cf ? (int)r.rc : 0, &g, 64, fill);
-        if (q.id || q.subtype != 1 || q.address != (uintptr_t)g.data) stop("hid_outer_changed");
-    }
-}
-static int permitted_usb(const char *n)
-{
-    if (!strcmp(n, "usb") || !strcmp(n, "usbctl")) return 1;
-    if (strncmp(n, "ugen", 4)) return 0;
-    unsigned a, b; char tail;
-    return sscanf(n + 4, "%u.%u%c", &a, &b, &tail) == 2;
-}
-static void usb_metadata(void)
-{
-    unsigned long t = enter("opendir_dev"); errno = 0;
-    DIR *d = opendir("/dev"); int e = errno;
-    result("opendir_dev", t, d ? 0 : -1, e);
-    if (!d) return;
-    unsigned count = 0, entries = 0;
-    while (!failed && entries++ < 4096) {
-        errno = 0; struct dirent *de = readdir(d); e = errno;
-        if (!de) { result("readdir_dev_end", now_us(), e ? -1 : 0, e); break; }
-        if (!permitted_usb(de->d_name)) continue;
-        char path[300]; unsigned mode;
-        snprintf(path, sizeof path, "/dev/%s", de->d_name);
-        t = enter("stat_usb_path"); errno = 0; int rc = s27_stat_mode(path, &mode); e = errno;
-        result("stat_usb_path", t, rc, e);
-        ps4abi_record("s27", "t_us %lu phase %s stage %s event usb_path path %s rc %d errno %d mode %u",
-            now_us(), phase, stage, path, rc, e, mode);
-        count++;
-    }
-    if (entries > 4096) mark("skip", "dev_directory_cap_reached");
-    t = enter("closedir_dev"); errno = 0; int rc = closedir(d); e = errno;
-    result("closedir_dev", t, rc, e);
-    ps4abi_record("s27", "t_us %lu phase %s stage %s event usb_count count %u", now_us(), phase, stage, count);
-}
+#include "round2.h"
 static void snapshot(void)
 {
-    pad_information();
-    if (!failed) hid_getters();
-    if (!failed) user_getters();
-    if (!failed) usb_metadata();
+    if (!failed) round2_snapshot();
     if (!ps4abi_host_log_ok() || !ps4abi_host_flush()) stop("evidence_io_failed");
 }
 static int file_arm(void)
@@ -248,14 +177,14 @@ static int arm(const char *instruction)
     unsigned long end = now_us() + 120000000UL, next_file = 0;
     int down = 0;
     while (!failed && now_us() < end) {
-        uint32_t b = read_state(0);
+        uint32_t b = read_state();
         if (failed) break;
         if (b & ORBIS_PAD_BUTTON_OPTIONS) down = 1;
         else if (down) { mark("armed", "options_release"); return 1; }
         if (now_us() >= next_file) {
             if (file_arm()) { mark("armed", "owner_file"); return 1; }
             next_file = now_us() + 1000000;
-            user_event();
+            user_event(); mbus_receive();
         }
         usleep(100000);
         if (!ps4abi_host_log_ok()) stop("evidence_io_failed");
@@ -263,21 +192,19 @@ static int arm(const char *instruction)
     if (!failed) stop("owner_arm_timeout");
     return 0;
 }
-struct phase_plan { const char *name, *instruction; int button, late; };
+struct phase_plan { const char *name, *instruction; int button; };
 static const struct phase_plan plan[] = {
-    { "initial_neutral", "PAD CONNECTED   HANDS OFF", 0, 0 },
-    { "unplug", "UNPLUG USB DURING PREPARATION\nLEAVE CABLE OUT DURING OBSERVATION", 0, 0 },
-    { "wired_neutral", "PLUG USB DURING PREPARATION\nLEAVE BUTTONS RELEASED", 0, 0 },
-    { "cross", "PRESS AND HOLD CROSS AT HOLD\nRELEASE AT RELEASE", 1, 0 },
-    { "circle", "PRESS AND HOLD CIRCLE AT HOLD\nRELEASE AT RELEASE", 1, 0 },
-    { "dpad_up", "PRESS AND HOLD DPAD UP AT HOLD\nRELEASE AT RELEASE", 1, 0 },
-    { "dpad_right", "PRESS AND HOLD DPAD RIGHT AT HOLD\nRELEASE AT RELEASE", 1, 0 },
-    { "dpad_down", "PRESS AND HOLD DPAD DOWN AT HOLD\nRELEASE AT RELEASE", 1, 0 },
-    { "dpad_left", "PRESS AND HOLD DPAD LEFT AT HOLD\nRELEASE AT RELEASE", 1, 0 },
-    { "ps", "PRESS PS ONCE AT HOLD THEN RELEASE\nRETURN TO THIS TITLE IF SHELL OPENS", 1, 0 },
-    { "reconnect", "UNPLUG THEN REPLUG USB IN PREPARATION\nLEAVE BUTTONS RELEASED", 0, 0 },
-    { "idle", "WAIT WITH ALL BUTTONS RELEASED", 0, 0 },
-    { "late_reader", "WAIT DURING READER PAUSE\nPRESS AND RELEASE CROSS DURING PAUSE", 0, 1 }
+    { "initial_neutral", "PAD CONNECTED   HANDS OFF", 0 },
+    { "cross", "PRESS AND HOLD CROSS AT HOLD\nRELEASE AT RELEASE", 1 },
+    { "circle", "PRESS AND HOLD CIRCLE AT HOLD\nRELEASE AT RELEASE", 1 },
+    { "dpad_up", "PRESS AND HOLD DPAD UP AT HOLD\nRELEASE AT RELEASE", 1 },
+    { "dpad_right", "PRESS AND HOLD DPAD RIGHT AT HOLD\nRELEASE AT RELEASE", 1 },
+    { "dpad_down", "PRESS AND HOLD DPAD DOWN AT HOLD\nRELEASE AT RELEASE", 1 },
+    { "dpad_left", "PRESS AND HOLD DPAD LEFT AT HOLD\nRELEASE AT RELEASE", 1 },
+    { "ps", "PRESS PS AT HOLD THEN RELEASE\nRETURN TO THIS TITLE IF SHELL OPENS", 1 },
+    { "detach", "DISCONNECT THE CONTROLLER DURING PREPARATION\nLEAVE IT DETACHED FOR OBSERVATION", 0 },
+    { "reconnect", "RECONNECT DURING PREPARATION\nLEAVE ALL BUTTONS RELEASED", 0 },
+    { "reconnect_cross", "PRESS AND HOLD CROSS AT HOLD\nRELEASE AT RELEASE", 1 }
 };
 static void run_phase(const struct phase_plan *p)
 {
@@ -287,66 +214,39 @@ static void run_phase(const struct phase_plan *p)
     for (int i = 5; i > 0 && !failed; --i) {
         char detail[200]; snprintf(detail, sizeof detail, "PREPARE %d SECONDS\n%s", i, p->instruction);
         ui("PREPARATION", detail);
-        user_event(); usleep(1000000);
+        user_event(); mbus_receive(); usleep(1000000);
     }
     if (failed) return;
     stage = "before";
-    /* Reopen only our own handle at connection boundaries; do not reinitialize
-     * Pad or change focus to force recovery. Errors remain evidence. */
-    if (!strcmp(phase, "wired_neutral") || !strcmp(phase, "reconnect")) close_pad();
-    open_pad();
-    snapshot();
-    if (p->late && !failed) {
-        stage = "reader_pause"; mark("window_begin", "no_pad_reads_3_seconds");
-        ui("READER PAUSED FOR THREE SECONDS", p->instruction);
-        /* No UI pad polling here: Read/ReadState would destroy the late case. */
-        for (unsigned i = 0; i < 3 && !failed; ++i) { user_event(); usleep(1000000); }
-        stage = "late_first";
-        mark("window_begin", "read_before_readstate_after_pause");
-        read_state(1);
-        if (pad < 0) mark("skip", "pad_handle_unavailable");
+    /* Invalidate identities at BOTH connection boundaries. A new raw and
+     * public handle generation is required; never retain a detached key. */
+    if (!strcmp(phase, "detach") || !strcmp(phase, "reconnect")) {
+        raw_unregister(); close_pad(); logical_valid = 0;
     }
+    if (strcmp(phase, "detach")) { open_pad(); raw_register(); }
+    snapshot();
     for (unsigned half = 0; half < 2 && !failed; ++half) {
         stage = half ? "release" : p->button ? "hold" : "observe";
         ui(half ? "RELEASE ALL BUTTONS AND WAIT" : p->button ? "HOLD NOW" : "OBSERVE AND WAIT", p->instruction);
         if (failed) break;
         mark("window_begin", "4_seconds");
         if (pad < 0) mark("skip", "pad_handle_unavailable");
-        unsigned long end = now_us() + 4000000, next_event = 0, next_history = 0;
+        unsigned long end = now_us() + 4000000, next_event = 0, next_raw = 0;
         while (!failed && now_us() < end) {
             unsigned long tick = now_us();
-            read_state(0);
-            if (tick >= next_history) { read_state(1); next_history = tick + 200000; }
+            read_state();
+            if (tick >= next_raw) { raw_samples(); mbus_receive(); next_raw = tick + 200000; }
             if (tick >= next_event) { user_event(); next_event = tick + 1000000; }
             usleep(50000);
             if (!ps4abi_host_log_ok()) stop("evidence_io_failed");
         }
         mark("window_end", "observation_finished");
     }
-    if (!failed) { stage = "after"; snapshot(); mark("phase_end", "observed_not_owner_verified"); }
-}
-static void availability(void)
-{
-    /* Resolve names only. Do not call unprototyped SDK void() declarations,
-     * load private modules, or infer a safe subscription from an export name. */
-    static const char *names[] = { "scePadGetDeviceInfo", "scePadGetCapability", "scePadGetVersionInfo",
-        "scePadGetIdleCount", "scePadGetDeviceId", "sceMbusInit", "sceMbusGetDeviceInfo",
-        "sceMbusGetDeviceDescription", "sceMbusCreateEvent", "sceMbusReceiveEvent" };
-    for (unsigned i = 0; i < sizeof names / sizeof *names; ++i) {
-        ps4abi_fn f = ps4abi_resolve(names[i]);
-        ps4abi_record("s27", "t_us %lu phase %s stage %s event availability name %s present %u",
-            now_us(), phase, stage, names[i], f != 0);
-    }
-    mark("skip", "pad_extra_getters_signature_unestablished");
-    mark("skip", "hid_observed_key_and_private_selector_unestablished_id0_only");
-    mark("skip", "mbus_signatures_and_local_subscription_unestablished_no_calls");
-    mark("skip", "systemservice_status_event_signatures_unestablished");
-    mark("skip", "usb_descriptors_backend_readonly_setup_unestablished_metadata_only");
-    mark("skip", "owned_syscall_trace_unavailable_public_to_raw_mapping_open");
+    if (!failed) { stage = "after"; snapshot(); if (!failed) mark("phase_end", "observed_not_owner_verified"); }
 }
 static void experiment(void)
 {
-    mark("schema", "2_installed_title_private_raw_capture");
+    mark("schema", "3_installed_title_round2_private_capture");
     ps4abi_record("s27", "t_us %lu phase %s stage %s event sdk_layout buttons %u connected %u timestamp %u count %u info_connection %u info_connected %u",
         now_us(), phase, stage, (unsigned)offsetof(OrbisPadData, buttons),
         (unsigned)offsetof(OrbisPadData, connected), (unsigned)offsetof(OrbisPadData, timestamp),
@@ -397,19 +297,20 @@ static void experiment(void)
     }
     if (!failed) {
         open_pad();
-        t = enter("hid_open"); struct raw r = raw3(5, (long)"/dev/hid", O_RDONLY, 0);
+        t = enter("hid_open"); struct raw r = timed_raw3(5, (long)"/dev/hid", O_RDONLY, 0);
         raw_result("hid_open", t, r); if (!r.cf) hid = (int)r.rc;
-        availability();
+        round2_setup();
         for (unsigned i = 0; i < sizeof plan / sizeof *plan && !failed; ++i) run_phase(&plan[i]);
     }
     phase = "cleanup"; stage = "cleanup";
-    close_pad();
-    if (hid >= 0) {
-        t = enter("hid_close"); struct raw r = raw3(6, hid, 0, 0);
+    if (!unsafe) round2_cleanup();
+    if (!unsafe) close_pad();
+    if (hid >= 0 && !unsafe) {
+        t = enter("hid_close"); struct raw r = timed_raw3(6, hid, 0, 0);
         raw_result("hid_close", t, r); hid = -1;
         if (r.cf) stop("hid_close_failed");
     }
-    if (users_ready) {
+    if (users_ready && !unsafe) {
         t = enter("sceUserServiceTerminate"); errno = 0; rc = sceUserServiceTerminate(); e = errno;
         result("sceUserServiceTerminate", t, rc, e); users_ready = 0;
         if (rc) stop("user_terminate_failed");
@@ -426,7 +327,9 @@ int main(void)
         publish = ps4abi_host_run(&exp);
     publish = ps4abi_host_finish(publish);
     /* finish() flushes/closes before publishing run.end, then disarms watchdog.
+     * Guard corruption forbids further device calls, including VideoOut:
+     * leave the existing screen untouched and retain only file/klog evidence.
      * Do not use exit on this console; owner closes through the normal Shell. */
-    if (screen_show("FINISHED", publish ? "DONE   COPY THE PRIVATE RESULT FILE" : "INCOMPLETE   COPY FILE AND KLOG", "CLOSE THIS TITLE THROUGH THE NORMAL SHELL") < 0) { /* klog remains */ }
+    if (!unsafe && screen_show("FINISHED", publish ? "DONE   COPY THE PRIVATE RESULT FILE" : "INCOMPLETE   COPY FILE AND KLOG", "CLOSE THIS TITLE THROUGH THE NORMAL SHELL") < 0) { /* klog remains */ }
     for (;;) sleep(1);
 }

@@ -48,6 +48,9 @@ exact Sony jail: successful and failed open/ioctl/read, actual copy extents,
 caller PCs, and request sequence/endpoint/method/result correlation. No pad or
 Mbus payloads, device/user IDs or arbitrary endpoint names are copied by this
 extension. Its raw trace and the existing klog observers remain private.
+--pad-script with --pad-module adds a test-only native producer bound to the
+existing exact sony prison. Steps use absolute monotonic deadlines from the
+main Sony launch and are recorded in pad-script.txt and the summary's script.
 
 Firmware and results stay outside the repository (ADR-000).
 """
@@ -80,6 +83,9 @@ import gpu_capture  # noqa: E402
 import gpu_ipc_trace  # noqa: E402
 import syscore_trace  # noqa: E402
 import pad_trace  # noqa: E402
+import pad_native_trace  # noqa: E402
+import build  # noqa: E402
+import pad_script  # noqa: E402
 
 OBJ = os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj"))
 LOCK = os.path.join(OBJ, "image.lock")
@@ -194,7 +200,15 @@ def image(a):
 
 
 RETAIL_CPU = "EPYC-Rome,family=22,model=19,stepping=1"
-SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files", "stacks", "teardown")
+SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files", "stacks", "teardown", "pad-script", "pad-native")
+
+
+def pad_config(a):
+    steps = pad_script.parse(getattr(a, "pad_script", None), a.wait)
+    module = getattr(a, "pad_module", None)
+    if bool(steps) != bool(module) or (module and not Path(module).is_file()):
+        raise ValueError("--pad-script requires --pad-module pointing to s24_pad_test.ko (and vice versa)")
+    return steps
 
 
 def launch_config(a):
@@ -291,7 +305,7 @@ def prepare_module(img, iso, d, module, *, devfs_rules=False):
 
 def result_sections(text, *, decode_trace=True):
     """Decode the lossless trace transport; retain old plaintext runs too."""
-    parts = re.split(r"^=== (\w+) ===$", text, flags=re.M)
+    parts = re.split(r"^=== ([\w-]+) ===$", text, flags=re.M)
     sections = {name: body.lstrip("\n") for name, body in zip(parts[1::2], parts[2::2])}
     if decode_trace and "trace_gzip_base64" in sections:
         encoded = sections.pop("trace_gzip_base64")
@@ -437,6 +451,9 @@ def nodraw_config(a):
 def run(a):
     no_draw = nodraw_config(a)
     mode, prog, launch_paths = launch_config(a)
+    pad_steps = pad_config(a)
+    native_pad = getattr(a, 'pad_native_trace', False)
+    fw = Path(a.firmware).expanduser()
     img = Path(getattr(a, "image", None) or Path(a.out, "image", "openprospero.qcow2"))
     if not img.exists():
         raise SystemExit(f"syscore_explore: no {img}; run the image step first")
@@ -446,6 +463,19 @@ def run(a):
     iso_dir.mkdir(parents=True)
     shutil.copy2(os.path.join(HERE, "syscore_guest.sh"), iso_dir / "guest.sh")
     shutil.copy2(os.path.join(HERE, "syscore_stacks.sh"), iso_dir / "stacks.sh")
+    if native_pad:
+        pad_native_trace.write(iso_dir, fw)
+        shutil.copy2(Path(HERE, 'pad_native_guest.sh'), iso_dir / 'pad-native-guest.sh')
+        binp = build.llvm_bin()
+        cc, lld = str(Path(binp, 'clang')), str(Path(binp, 'ld.lld'))
+        build.build_native(cc, lld, 'pad-native-register',
+                           [str(Path(HERE, 'images', name)) for name in
+                            ('native_crt.S', 'pad_native_register.c')], str(iso_dir))
+    if pad_steps:
+        shutil.copy2(a.pad_module, iso_dir / "s24_pad_test.ko")
+        (iso_dir / "pad-script.sh").write_text(pad_script.guest_script(pad_steps))
+        (iso_dir / "pad-script-trace.d").write_text(pad_script.trace_script())
+        (d / "pad-script-plan.json").write_text(json.dumps(pad_steps, indent=2) + "\n")
     shutil.copy2(os.path.join(REPO, "tools/build/retail-storage-guest.sh"), iso_dir / "retail-storage.sh")
     shutil.copy2(os.path.join(REPO, "tools/build/orbis-identity.sh"), iso_dir / "identity.sh")
     if a.module:
@@ -457,7 +487,8 @@ def run(a):
     evf_all_ops = getattr(a, "evf_all_ops", False)
     syscore_trace.write_fragments(iso_dir, evf_names, evf_all_ops,
                                  snapshot=getattr(a, "exec_snapshot", False),
-                                 admission_tails=getattr(a, "opgpu_capture_admission_tails", False))
+                                 admission_tails=getattr(a, "opgpu_capture_admission_tails", False),
+                                 native_controls=native_pad)
     # Root firmware programs were absent from older image staging. Carry
     # the original supervisor and AV service on the private read-only ISO too.
     fw = Path(a.firmware).expanduser()
@@ -475,6 +506,8 @@ def run(a):
         if no_draw:
             config.write("OPGPU_NO_DRAW=1\n")
         config.write(f"GNM_PAYLOAD={int(getattr(a, 'gnm_payload', True))}\n")
+        config.write(f"PAD_SCRIPT={int(bool(pad_steps))}\n")
+        config.write(f"PAD_NATIVE_TRACE={int(native_pad)}\n")
     iso = d / "guest.iso"
     subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(iso), str(iso_dir)],
                    check=True)
@@ -551,8 +584,22 @@ def run(a):
     trace = sections.get("trace", "")
     (d / "gpu-ipc-summary.json").write_text(json.dumps(gpu_ipc_trace.summarize(
         trace), indent=2) + "\n")
-    (d / "pad-ipmi-summary.json").write_text(json.dumps(pad_trace.summarize(
-        trace), indent=2) + "\n")
+    pad_summary = pad_trace.summarize(trace)
+    if native_pad:
+        native_summary = pad_native_trace.summarize(trace, trace)
+        pad_summary['native'] = native_summary
+        (d / 'pad-native-summary.json').write_text(json.dumps(native_summary, indent=2) + '\n')
+        if (not native_summary['ready'] or not native_summary['ended'] or
+                not native_summary['worker_complete'] or native_summary['diagnostics']):
+            failure = 'native pad observation incomplete; see pad-native-summary.json and trace.txt'
+            status = failure if status == 'ok' else status + '; ' + failure
+    if pad_steps:
+        pad_summary["script"] = pad_script.summarize(pad_steps, sections.get("pad-script", ""), trace)
+        if not pad_summary["script"]["complete"] or any(
+                step["status"] != "applied" for step in pad_summary["script"]["steps"]):
+            failure = "pad script incomplete or failed; see pad-script.txt and pad-ipmi-summary.json"
+            status = failure if status == "ok" else status + "; " + failure
+    (d / "pad-ipmi-summary.json").write_text(json.dumps(pad_summary, indent=2) + "\n")
     gpu_capture.write_artifacts(trace, d, REPO)
     (d / "status.txt").write_text(status + "\n")
     print(f"run {a.label}: {status}; results in {d}")
@@ -576,6 +623,10 @@ def main():
     r.add_argument("--image", type=Path, help="explicit existing private disk image (raw or qcow2)")
     r.add_argument("--retail-dir", type=Path, help="ADR-015 provider directory (default: <out>/image/retail)")
     r.add_argument("--module", type=Path, help="boot a replacement orbis.ko using a private disk overlay")
+    r.add_argument("--pad-script", help="S24 test-only SECONDS:attach,SECONDS:press:ps,SECONDS:release:ps,...; buttons: cross,circle,up,right,down,left,ps")
+    r.add_argument("--pad-module", type=Path, help="test-only s24_pad_test.ko, required with --pad-script")
+    r.add_argument("--pad-native-trace", action="store_true",
+                   help="bounded pid-provider Pad/PSM/setup-page scalar probes; fingerprinted 11.00 ShellUI only")
     r.add_argument("--opgpu-capture-after-submit", type=int, help="start dependency selection at this submit ID; IB/fault observation is always active")
     r.add_argument("--opgpu-capture-window", help="full dependency snapshots for COUNT consecutive submits, starting with the first executed draw at/after START (e.g. 1200:12); requires --opgpu-draws")
     r.add_argument("--opgpu-capture-window-bytes", type=int, help="total full-snapshot byte budget for the window (default: 4294967296); exhaustion stops with a diagnostic")
@@ -626,6 +677,7 @@ def main():
         try:
             launch_config(a)
             nodraw_config(a)
+            pad_config(a)
         except ValueError as error:
             ap.error(str(error))
     if a.private_lock:

@@ -21,11 +21,11 @@ ALLOWED = {
 # Function names are metadata. This list denies even accidental direct output,
 # routing, privilege or raw USB imports; unknown imports fail the exact inventory.
 CALLS = {
-    # Result/owner-token IO, /dev enumeration, libc allocator/stdio support,
+    # Result/owner-token IO, libc allocator/stdio support,
     # watchdog thread and exit, local clocks/resolver/klog, own framebuffer.
     # No generic compatibility library, privilege setter or pad output API.
     'libkernel': ['__error', '_exit', '_fcntl', '_nanosleep', '_open', 'close',
-        'fsync', 'getdents', 'madvise', 'mmap', 'munmap', 'poll',
+        'fsync', 'mmap', 'munmap', 'poll',
         'pthread_create', 'pthread_detach', 'read', 'write',
         'sceKernelAllocateDirectMemory', 'sceKernelDebugOutText', 'sceKernelDlsym',
         'sceKernelGetDirectMemorySize', 'sceKernelGetModuleList',
@@ -33,10 +33,9 @@ CALLS = {
         'sceKernelGetProcessTimeCounterFrequency', 'sceKernelGettimeofday',
         'sceKernelMapDirectMemory', 'sceKernelReleaseDirectMemory',
         'sceKernelStat', 'sceKernelUsleep'],
-    'libScePad': ['scePadInit', 'scePadOpen', 'scePadClose', 'scePadReadState',
-                  'scePadRead', 'scePadGetControllerInformation'],
+    'libScePad': ['scePadInit', 'scePadOpen', 'scePadClose', 'scePadReadState'],
     'libSceUserService': ['sceUserServiceInitialize', 'sceUserServiceGetInitialUser',
-        'sceUserServiceGetLoginUserIdList', 'sceUserServiceGetEvent', 'sceUserServiceTerminate'],
+        'sceUserServiceGetEvent', 'sceUserServiceTerminate'],
     'libSceVideoOut': ['sceVideoOutOpen', 'sceVideoOutRegisterBuffers',
         'sceVideoOutSetBufferAttribute', 'sceVideoOutGetFlipStatus', 'sceVideoOutSubmitFlip'],
     'libSceSystemService': ['sceSystemServiceHideSplashScreen'],
@@ -99,7 +98,7 @@ def main():
     sdk_hashes = {n: digest(a.sdk / 'include/orbis' / n) for n in
         ('Pad.h', '_types/pad.h', 'UserService.h', '_types/user.h', 'VideoOut.h', '_types/video.h')}
     modules = {n: digest(a.sdk / 'src/modules' / n) for n in sorted(allowed_files)}
-    meta = dict(schema=1, experiment='s27_pad_probe', profile='installed-title',
+    meta = dict(schema=2, capture_schema=3, round=2, experiment='s27_pad_probe', profile='installed-title',
         title_id=TITLE, content_label=LABEL, package=f'IV0000-{TITLE}_00-{LABEL}.pkg',
         firmware='11.00', repo_commit=checkout(REPO), kit_commit=checkout(a.kit),
         compat_commit=checkout(a.compat), runner_commit=checkout(a.runner),

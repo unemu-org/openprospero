@@ -104,6 +104,21 @@ endfunction()
             self.assertIn('platform.c.', link)
             self.assertIn('fatal.c.', link)
 
+    def test_round2_retains_logger_and_exact_raw_scope(self):
+        cmake = (HERE / 'CMakeLists.txt').read_text()
+        self.assertIn('PS4ABI_LOG_MODE=0666 PS4ABI_RUN_END_KLOG_ONLY', cmake)
+        self.assertIn('"${HOST}/ps4abi_host.c"', cmake)
+        source = (HERE / 'round2.h').read_text()
+        commands = set(re.findall(r'0x[0-9a-fA-F]{8}\b', source))
+        self.assertEqual(commands, {'0x80084803', '0x800c4802', '0x8030482e',
+            '0x80104801', '0x80104823', '0x8010480e', '0x8010480f', '0xc0288c01',
+            '0xa5a5a5a5', '0x5a5a5a5a'})
+        combined = source + (HERE / 'main.c').read_text()
+        self.assertEqual(set(re.findall(r'timed_raw3\((\d+),', combined)), {'5', '6', '54'})
+        self.assertNotIn('scePadRead', stage.CALLS['libScePad'])
+        self.assertFalse(any(n.startswith('sceMbus') for names in stage.CALLS.values() for n in names))
+        self.assertNotIn('PS4ABI_RUN_END_KLOG_ONLY=0', cmake)
+
 
 class Adapters(unittest.TestCase):
     @classmethod
@@ -122,6 +137,34 @@ class Adapters(unittest.TestCase):
         subprocess.run([*cc, *defines, '-c', str(HERE / source), '-o', str(obj)], check=True)
         subprocess.run([*cc, str(double), str(obj), '-o', str(exe)], check=True)
         return exe
+
+    def test_every_guard_byte_and_unused_envelope(self):
+        # Standalone authored memory test: no SDK, runtime or target syscalls.
+        src = self.root / 'guards.c'
+        exe = self.root / 'guards'
+        src.write_text(r'''
+#include <assert.h>
+#include "evidence.h"
+int main(void) {
+    struct guarded g;
+    for (unsigned fill = 90; fill <= 165; fill += 75) {
+        for (unsigned n = 4; n <= 512; n += 4) {
+            guard_fill(&g, fill); assert(guard_ok(&g, n, fill));
+            for (unsigned i = 0; i < S27_GUARD; ++i) {
+                g.pre[i] ^= 255; assert(!guard_ok(&g, n, fill)); g.pre[i] ^= 255;
+                g.post[i] ^= 255; assert(!guard_ok(&g, n, fill)); g.post[i] ^= 255;
+            }
+            for (unsigned i = n; i < S27_CAP; ++i) {
+                g.data[i] ^= 255; assert(!guard_ok(&g, n, fill)); g.data[i] ^= 255;
+            }
+        }
+    }
+    assert(!guard_ok(&g, 513, 165)); return 0;
+}
+''')
+        subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+            '-I' + str(HERE), str(src), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
 
     def test_clock_and_mode_adapters(self):
         exe = self.compile('platform', 'platform.c', r'''

@@ -3,16 +3,19 @@
 DTrace arguments: hw.ncpu, exact Sony jail id. Raw entry reservations are split
 across CPUs; returns keep their reservation even after CPU migration. Counts
 are independent of those caps (DTrace loss diagnostics still apply). No fd
-cache, payload dumps, arbitrary endpoint names, user/device IDs or kernel
-addresses are emitted. Existing S24 trace/klog artifacts remain private.
+cache, arbitrary endpoint names, user IDs or kernel addresses are emitted.
+The sole content capture is our authored raw-pad header and output scalars;
+it must not be used against retail hardware. Artifacts remain private.
 """
 import re
 import shlex
+import struct
 from pathlib import PurePosixPath
 from collections import Counter
 
 OPERATIONS = 4096
 COPIES = 16
+SAMPLE_CALLS = 256
 SCOPE = '''curthread->td_ucred->cr_prison->pr_id == $2 &&
  (execname == "SceSysCore.elf" || execname == "SceSysCore" ||
   execname == "SceShellCore" || execname == "SceShellCore.elf" || execname == "eboot.bin")'''
@@ -26,10 +29,10 @@ def endpoint(value):
     return ' : '.join(f'{value} == "{name}" ? "{name}"' for name in ENDPOINTS) + ' : "other"'
 
 
-def script():
+def script(native_controls=False):
     d = r'''
 BEGIN {
- printf("pad-config operations 4096 per-key 16 aggregates uncapped copies-per-operation 16 jail %d cpus %d payload none\n", $2, $1);
+ printf("pad-config operations 4096 per-key 16 aggregates uncapped copies-per-operation 16 jail %d cpus %d payload authored-pad-header-24 sample-calls 256\n", $2, $1);
 }
 /* The syscall boundary includes early errors and successful zero-byte reads.
  * Classify the current fd through CTF, as the GPU observer does. There is no
@@ -79,7 +82,8 @@ syscall:orbis:open:entry, syscall:orbis:orbis_ioctl:entry, syscall:orbis:read:en
 /* copyin/copyout are IFUNC resolvers on this amd64 FreeBSD kernel. Trace the
  * selected implementations, covering SMAP/no-SMAP and std/ERMS, not resolvers
  * or copyinstr/nofault wrappers. Observe copy extents, not sizes guessed
- * from IOC_IN. No source/destination address or content is printed. A copy
+ * from IOC_IN. The general records print no address or content; the separate
+ * authored raw-pad capture below is the explicit content exception. A copy
  * failure is recorded too; a successful copy is not a structure-size proof.
  * The first 16 attempts share the syscall reservation; saturation is explicit. */
 fbt:kernel:copyin_*smap_*:entry, fbt:kernel:copyout_*smap_*:entry /self->pad_active && self->pad_command/ {
@@ -359,6 +363,14 @@ END {
  printf("pad-observation-end\n");
 }
 '''
+    # Capture authored data before the kernel frees its copyout buffer. These
+    # reservations are independent of the busy general syscall/copy budget.
+    marker = 'fbt:kernel:copyin_*smap_*:return, fbt:kernel:copyout_*smap_*:return {\n self->pad_copy_active = 0;'
+    d = d.replace(marker, sample_copies() + '\n' +
+                  (native_privilege_copies() if native_controls else '') + marker)
+    marker = 'syscall:orbis:open:return, syscall:orbis:orbis_ioctl:return, syscall:orbis:read:return {\n self->pad_active = 0;'
+    d = d.replace(marker, sample_returns() + '\n' +
+                  (native_privilege_returns() if native_controls else '') + marker)
     # CPU counters measure raw reservations; count aggregations are uncapped.
     d = d.replace(' printa("pad-budget-unused %@d\\n", @pad_unused);', '''
  printa("pad-budget class %s cpu %d seen %@d\\n", @pad_seen_totals);
@@ -372,11 +384,173 @@ END {
     return d.replace('SCOPE', SCOPE).replace('ENDPOINT', endpoint('this->pad_endpoint'))
 
 
+def native_privilege_copies():
+    return r'''
+fbt:kernel:copyin_*smap_*:return
+/self->pad_copy_active && arg1 == 0 && self->pad_dev == "hid" &&
+ self->pad_command == 0x80084809 && self->pad_copy_user == self->pad_outer &&
+ self->pad_copy_size == 8/ {
+ self->pad_native_privilege = 1;
+ self->pad_native_selector = *(uint32_t *)self->pad_copy_kernel;
+ self->pad_native_level = ((uint32_t *)self->pad_copy_kernel)[1];
+}
+'''
+
+
+def native_privilege_returns():
+    return r'''
+syscall:orbis:orbis_ioctl:return /self->pad_native_privilege/ {
+ @pad_native_privilege_seen[pid] = count();
+}
+syscall:orbis:orbis_ioctl:return
+/self->pad_native_privilege && pad_native_privilege_used[cpu] < (64 / $1 > 0 ? 64 / $1 : 1)/ {
+ pad_native_privilege_used[cpu]++;
+ @pad_native_privilege_admitted[pid] = count();
+ printf("%6d %d %s pad-native-privilege selector %u level %u result %d errno %d\n",
+     (timestamp-t0)/1000000, pid, execname, self->pad_native_selector,
+     self->pad_native_level, (int)arg0, errno);
+}
+syscall:orbis:orbis_ioctl:return {
+ self->pad_native_privilege = 0; self->pad_native_selector = 0; self->pad_native_level = 0;
+}
+END {
+ printa("pad-native-privilege-budget pid %d seen %@d\n", @pad_native_privilege_seen);
+ printa("pad-native-privilege-budget pid %d admitted %@d\n", @pad_native_privilege_admitted);
+}
+'''
+
+
+def sample_copies():
+    """Only the 48-byte raw-read outer identifies these nested copyouts.
+
+    Print completed headers while their kernel source is live; the parser
+    publishes them only after a matching successful syscall return. Unroll
+    the ABI's maximum 64 samples because this DTrace has no bounded loops.
+    Never dereference a retained kernel buffer at syscall return.
+    """
+    d = r'''
+self uint32_t pad_sample_last_key;
+self uint32_t pad_sample_last_conversion;
+self int pad_sample_last_seen;
+fbt:kernel:copyin_*smap_*:return
+/self->pad_copy_active && arg1 == 0 && self->pad_dev == "hid" &&
+ self->pad_command == 0x8030482e && self->pad_copy_user == self->pad_outer &&
+ self->pad_copy_size == 48/ {
+ self->pad_sample_ptr = ((uint64_t *)self->pad_copy_kernel)[1];
+ self->pad_key_ptr = ((uint64_t *)self->pad_copy_kernel)[3];
+ self->pad_conversion_ptr = ((uint64_t *)self->pad_copy_kernel)[4];
+ self->pad_sample_requested = ((uint32_t *)self->pad_copy_kernel)[4];
+ self->pad_sample_flags = ((uint32_t *)self->pad_copy_kernel)[10];
+}
+fbt:kernel:copyout_*smap_*:return
+/self->pad_copy_active && arg1 == 0 && self->pad_dev == "hid" &&
+ self->pad_command == 0x8030482e && self->pad_sample_ptr != 0 &&
+ self->pad_copy_user == self->pad_sample_ptr && self->pad_copy_size >= 168 &&
+ self->pad_copy_size <= 10752 && self->pad_copy_size % 168 == 0/ {
+ self->pad_sample_copied = self->pad_copy_size / 168;
+}
+fbt:kernel:copyout_*smap_*:return
+/self->pad_copy_active && arg1 == 0 && self->pad_dev == "hid" &&
+ self->pad_command == 0x8030482e && self->pad_sample_ptr != 0 &&
+ self->pad_copy_user == self->pad_sample_ptr && self->pad_sample_copied > 0 &&
+ self->pad_copy_size == self->pad_sample_copied * 168/ {
+ @pad_sample_seen["positive-copy", cpu] = count();
+}
+fbt:kernel:copyout_*smap_*:return
+/self->pad_copy_active && arg1 == 0 && self->pad_dev == "hid" &&
+ self->pad_command == 0x8030482e && self->pad_sample_ptr != 0 &&
+ self->pad_copy_user == self->pad_sample_ptr && self->pad_sample_copied > 0 &&
+ self->pad_copy_size == self->pad_sample_copied * 168 &&
+ pad_sample_used[cpu] < (256 / $1 > 0 ? 256 / $1 : 1)/ {
+ pad_sample_used[cpu]++;
+ @pad_sample_admitted["positive-copy", cpu] = count();
+ self->pad_sample_reserved = 1;
+}
+'''
+    for index in range(64):
+        d += r'''
+fbt:kernel:copyout_*smap_*:return
+/self->pad_copy_active && arg1 == 0 && self->pad_sample_reserved &&
+ self->pad_copy_user == self->pad_sample_ptr && self->pad_sample_copied > INDEX &&
+ self->pad_copy_size == self->pad_sample_copied * 168/ {
+ this->pad_header = (uint32_t *)(self->pad_copy_kernel + OFFSET);
+ printf("%6d %d %s pad-sample-copy tid %d call %d index INDEX w0 %08x w1 %08x w2 %08x w3 %08x w4 %08x w5 %08x\n",
+     (timestamp-t0)/1000000, pid, execname, tid, self->pad_call,
+     this->pad_header[0], this->pad_header[1], this->pad_header[2],
+     this->pad_header[3], this->pad_header[4], this->pad_header[5]);
+}
+'''.replace('INDEX', str(index)).replace('OFFSET', str(index * 168))
+    return d + r'''
+fbt:kernel:copyout_*smap_*:return
+/self->pad_copy_active && arg1 == 0 && self->pad_dev == "hid" &&
+ self->pad_command == 0x8030482e && self->pad_key_ptr != 0 &&
+ self->pad_copy_user == self->pad_key_ptr && self->pad_copy_size == 4/ {
+ self->pad_sample_key = *(uint32_t *)self->pad_copy_kernel;
+ self->pad_sample_key_valid = 1;
+}
+fbt:kernel:copyout_*smap_*:return
+/self->pad_copy_active && arg1 == 0 && self->pad_dev == "hid" &&
+ self->pad_command == 0x8030482e && self->pad_conversion_ptr != 0 &&
+ self->pad_copy_user == self->pad_conversion_ptr && self->pad_copy_size == 4/ {
+ self->pad_sample_conversion = *(uint32_t *)self->pad_copy_kernel;
+ self->pad_sample_conversion_valid = 1;
+}
+'''
+
+
+def sample_returns():
+    return r'''
+/* Empty polls cannot exhaust the positive sample budget. Retain the first
+ * successful empty poll per thread and changes of the two output scalars. */
+syscall:orbis:orbis_ioctl:return
+/self->pad_active && self->pad_dev == "hid" && self->pad_command == 0x8030482e &&
+ errno == 0 && (int)arg0 == 0 && self->pad_sample_key_valid && self->pad_sample_conversion_valid &&
+ (!self->pad_sample_last_seen || self->pad_sample_last_key != self->pad_sample_key ||
+  self->pad_sample_last_conversion != self->pad_sample_conversion)/ {
+ @pad_sample_seen["empty-change", cpu] = count();
+ self->pad_sample_empty = 1;
+}
+syscall:orbis:orbis_ioctl:return
+/self->pad_sample_empty && pad_sample_empty_used[cpu] < (64 / $1 > 0 ? 64 / $1 : 1)/ {
+ pad_sample_empty_used[cpu]++;
+ @pad_sample_admitted["empty-change", cpu] = count();
+ self->pad_sample_reserved = 1;
+}
+syscall:orbis:orbis_ioctl:return
+/self->pad_active && self->pad_dev == "hid" && self->pad_command == 0x8030482e &&
+ errno == 0 && (int)arg0 == 0 && self->pad_sample_key_valid && self->pad_sample_conversion_valid/ {
+ self->pad_sample_last_seen = 1;
+ self->pad_sample_last_key = self->pad_sample_key;
+ self->pad_sample_last_conversion = self->pad_sample_conversion;
+}
+syscall:orbis:orbis_ioctl:return /self->pad_sample_reserved/ {
+ printf("%6d %d %s pad-sample-return tid %d call %d result %d errno %d copied %d requested %d flags %u key_valid %d key %u conversion_valid %d conversion %u pc 0x%x thread \"%s\"\n",
+     (timestamp-t0)/1000000, pid, execname, tid, self->pad_call, (int)arg0, errno,
+     self->pad_sample_copied, self->pad_sample_requested, self->pad_sample_flags,
+     self->pad_sample_key_valid, self->pad_sample_key,
+     self->pad_sample_conversion_valid, self->pad_sample_conversion,
+     self->pad_pc, stringof(curthread->td_name));
+}
+syscall:orbis:orbis_ioctl:return {
+ self->pad_sample_ptr = 0; self->pad_key_ptr = 0; self->pad_conversion_ptr = 0;
+ self->pad_sample_requested = 0; self->pad_sample_flags = 0;
+ self->pad_sample_copied = 0; self->pad_sample_reserved = 0; self->pad_sample_empty = 0;
+ self->pad_sample_key = 0; self->pad_sample_key_valid = 0;
+ self->pad_sample_conversion = 0; self->pad_sample_conversion_valid = 0;
+}
+END {
+ printa("pad-sample-budget class %s cpu %d seen %@d\n", @pad_sample_seen);
+ printa("pad-sample-budget class %s cpu %d admitted %@d\n", @pad_sample_admitted);
+}
+'''
+
+
 def summarize(text):
     """Prefer uncapped D counts; join bounded details by call/request identity.
 
     Only module basenames and relative offsets leave the private trace. Raw PCs,
-    PIDs/TIDs, handles, payloads and arbitrary endpoint names are withheld.
+    PIDs/TIDs, handles and arbitrary endpoint names are withheld. Authored
+    raw-pad headers/scalars are the explicit content exception (VM only).
     """
     text = text.replace('\r', '')
     maps = {}
@@ -439,6 +613,7 @@ def summarize(text):
                       '0x8010480f': ('selector', 'count'),
                       '0x80084809': ('selector', 'level')}
     calls, requests, budgets = {}, {}, {}
+    sample_copies, sample_returns_seen, sample_budgets = {}, {}, {}
     operations, methods, outcomes, queues = Counter(), Counter(), Counter(), Counter()
     controls, mbus_controls = Counter(), Counter()
     all_operations, all_methods, all_syscalls = Counter(), Counter(), Counter()
@@ -461,6 +636,11 @@ def summarize(text):
         if budget:
             label, cpu, kind, count = budget.groups()
             budgets.setdefault((label, cpu), {})[kind] = int(count)
+        budget = re.fullmatch(r'pad-sample-budget class (positive-copy|empty-change) cpu (\d+) '
+                              r'(seen|admitted) (\d+)', line)
+        if budget:
+            label, cpu, kind, count = budget.groups()
+            sample_budgets.setdefault((label, cpu), {})[kind] = int(count)
         aggregate = re.fullmatch(r'(pad-(?:device|copy|copy-attempt|ipmi-request|ipmi-finish|ipmi-syscall)-count) (.*)', line)
         record = re.fullmatch(r'\s*\d+ (\d+) (\S+) (pad-[a-z0-9-]+) (.*)', line)
         if not aggregate and not record:
@@ -498,7 +678,36 @@ def summarize(text):
                     all_syscalls[f'op {hex(int(f["op"], 16))} errno {int(f["errno"])}'] += n
                 continue
             key = (pid, int(f['tid']), int(f['call']))
-            if event in ('pad-enter', 'pad-ipmi-enter'):
+            if event == 'pad-sample-copy':
+                index = int(f['index'])
+                if not 0 <= index < 64 or any(not re.fullmatch(r'[0-9a-fA-F]{8}', f[f'w{i}'])
+                                             for i in range(6)):
+                    raise ValueError('invalid authored header')
+                header = struct.pack('<6I', *(int(f[f'w{i}'], 16) for i in range(6)))
+                headers = sample_copies.setdefault(key, {})
+                if index in headers:
+                    issues['duplicate_sample_headers'] += 1
+                headers[index] = header
+            elif event == 'pad-sample-return':
+                result, error = int(f['result']), int(f['errno'])
+                copied, requested, flags = (int(f[n]) for n in ('copied', 'requested', 'flags'))
+                if (not -1 <= result <= 64 or not 0 <= copied <= 64 or
+                        not 1 <= requested <= 64 or not 0 <= flags <= 0xffffffff or
+                        any(int(f[n]) not in (0, 1) for n in ('key_valid', 'conversion_valid')) or
+                        any(not 0 <= int(f[n]) <= 0xffffffff for n in ('key', 'conversion'))):
+                    raise ValueError('invalid authored sample return')
+                thread = f['thread']
+                if not re.fullmatch(r'[A-Za-z0-9_. /:-]{1,64}', thread):
+                    thread = 'unavailable'
+                if key in sample_returns_seen:
+                    issues['duplicate_sample_returns'] += 1
+                sample_returns_seen[key] = dict(
+                    trace_ms=int(line.split()[0]), proc=proc if re.fullmatch(r'[A-Za-z0-9_.-]{1,32}', proc) else 'unavailable',
+                    thread=thread, caller=caller(pid, f.get('pc')), result=result, errno=error,
+                    copied=copied, requested=requested, flags=flags,
+                    device_key=int(f['key']) if int(f['key_valid']) else None,
+                    conversion=int(f['conversion']) if int(f['conversion_valid']) else None)
+            elif event in ('pad-enter', 'pad-ipmi-enter'):
                 if key in calls:
                     issues['duplicate_entries'] += 1
                 calls[key] = f
@@ -586,6 +795,32 @@ def summarize(text):
                                 entry['method_result'] = int(f['method_result'])
         except (KeyError, ValueError):
             issues['malformed_records'] += 1
+    authored_samples = []
+    for key, record in sample_returns_seen.items():
+        headers = sample_copies.pop(key, {})
+        if record['errno'] or record['result'] < 0:
+            issues['sample_failed_returns'] += 1
+            continue
+        count = record['result']
+        if (record['copied'] != count or count > record['requested'] or
+                set(headers) != set(range(count)) or record['device_key'] is None or
+                record['conversion'] is None):
+            issues['incomplete_sample_returns'] += 1
+        record['headers'] = [dict(index=index, bytes_0_23=header.hex(),
+                                  timestamp_us=int.from_bytes(header[:8], 'little'),
+                                  word_8=hex(int.from_bytes(header[8:12], 'little')),
+                                  buttons=hex(int.from_bytes(header[12:16], 'little')))
+                             for index, header in sorted(headers.items()) if index < count]
+        authored_samples.append(record)
+    if sample_copies:
+        issues['sample_copies_without_return'] += len(sample_copies)
+    sample_totals = {}
+    for (label, _), counts in sample_budgets.items():
+        total = sample_totals.setdefault(label, dict(seen=0, admitted=0))
+        for kind, count in counts.items():
+            total[kind] += count
+        if counts.get('seen', 0) < counts.get('admitted', 0):
+            issues['invalid_sample_budgets'] += 1
     totals = {}
     for (label, _), counts in budgets.items():
         total = totals.setdefault(label, dict(seen=0, admitted=0))
@@ -620,6 +855,9 @@ def summarize(text):
                 hid_controls_source='bounded calls; unavailable marks unobserved scalars',
                 mbus_controls=dict(sorted(mbus_controls.items())),
                 mbus_controls_source='bounded calls; keys and property payloads omitted',
+                authored_samples=sorted(authored_samples, key=lambda r: r['trace_ms']),
+                authored_samples_source='OpenProspero copyout headers 0..23 and scalar outputs; successful ioctl returns only',
+                authored_sample_budgets=sample_totals,
                 copies=dict(all_copies if have_counts else copies),
                 copy_counts=dict(sorted((all_copy_counts if have_counts else copy_counts).items())),
                 copy_attempt_counts=dict(sorted(copy_attempt_counts.items())),

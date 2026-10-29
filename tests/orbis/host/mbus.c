@@ -5,6 +5,18 @@ static int read_record(struct handle *h,struct sce_mbus_event *event,long size,i
  assert(uio.uio_resid==(error ? size : size ? size-48 : 0));
  return error;
 }
+/* Every topology transition is one coherent USB/logical pair. */
+static int read_pair(struct handle *h,struct sce_mbus_event *event,long size,int flags) {
+ int error=read_record(h,event,size,flags);
+ if(error) return error;
+ struct sce_mbus_event parent=*event,logical;
+ assert(parent.bus==1 && parent.device==1 && parent.selector==0 && parent.usage==1);
+ assert(!read_record(h,&logical,48,flags));
+ assert(logical.bus==0 && logical.device==SCE_HID_PAD_KEY && logical.selector==0 &&
+        logical.usage==0 && logical.status==parent.status);
+ for(unsigned i=0;i<24;i++) assert(!logical.reserved[i]);
+ return 0;
+}
 static int readiness(struct knote *kn) {
  struct sce_mbus_file *file=kn->kn_hook;
  mtx_lock(&file->lock);int result=kn->kn_fop->f_event(kn,0);mtx_unlock(&file->lock);
@@ -56,51 +68,54 @@ int main(void) {
  assert(readiness(&kn) && kn.kn_data==48 && !(kn.kn_flags&EV_ERROR));
  current_file=&a;assert(sce_mbus_poll(&node,POLLIN,&td)==POLLIN);
  assert(sce_mbus_ioctl(&node,SCE_MBUS_INFO,(void *)&info,0,&td)==0);
- assert(info.vendor==0x054c && info.product==0x05c4 && info.device==1 && info.bus==1);
+ assert(info.vendor==0x054c && info.product==0x05c4 && info.device==1 && info.bus==1 && info.detail28==SCE_HID_PAD_PAIR);
  original=info;info.device=2;
  assert(sce_mbus_ioctl(&node,SCE_MBUS_INFO,(void *)&info,0,&td)==ENODEV);
  info=original;info.selector=1;
  assert(sce_mbus_ioctl(&node,SCE_MBUS_INFO,(void *)&info,0,&td)==ENOTTY);
  info=original;info.bus=0;
  assert(sce_mbus_ioctl(&node,SCE_MBUS_INFO,(void *)&info,0,&td)==ENOTTY);
+ info.device=SCE_HID_PAD_KEY;struct sce_mbus_info logical=info;
+ assert(sce_mbus_ioctl(&node,SCE_MBUS_INFO,(void *)&info,0,&td)==ENOTTY);
+ assert(!memcmp(&info,&logical,40));
  assert(read_record(&a,NULL,48,0)==EFAULT && readiness(&kn));
- assert(!read_record(&a,&event,48,0));
+ assert(!read_pair(&a,&event,48,0));
  assert(event.bus==1 && event.status==1 && event.device==1 && event.selector==0 && event.usage==1);
  for(unsigned i=0;i<sizeof(event.reserved);i++) assert(!event.reserved[i]);
  assert(!readiness(&kn));
- assert(!read_record(&b,&event,96,0) && event.status==1);
+ assert(!read_pair(&b,&event,96,0) && event.status==1);
  assert(read_record(&other,&event,48,O_NONBLOCK)==EXDEV);
  cred.cr_prison=&jail_b;assert(read_record(&other,&event,48,O_NONBLOCK)==EAGAIN);
  current_file=&a;assert(sce_mbus_poll(&node,POLLIN,&td)==POLLERR);
  assert(readiness(&kn) && (kn.kn_flags&EV_ERROR) && kn.kn_data==EXDEV);
  cred.cr_prison=&jail_a;assert(!readiness(&kn) && !(kn.kn_flags&EV_ERROR));
  current_file=&late;assert(!sce_mbus_open(&node,2,0,&td));
- assert(!read_record(&late,&event,48,0) && event.status==1);
+ assert(!read_pair(&late,&event,48,0) && event.status==1);
  assert(!sce_hid_pad_set(&jail_a,true,SCE_HID_PAD_PS));
  assert(!sce_hid_pad_set(&jail_a,true,0));assert(!readiness(&kn));
  assert(!sce_hid_pad_set(&jail_a,false,0));
- assert(!read_record(&a,&event,48,0) && event.status==0);
- assert(!read_record(&b,&event,48,0) && event.status==0);
- assert(!read_record(&late,&event,48,0) && event.status==0);
+ assert(!read_pair(&a,&event,48,0) && event.status==0);
+ assert(!read_pair(&b,&event,48,0) && event.status==0);
+ assert(!read_pair(&late,&event,48,0) && event.status==0);
  current_file=&a;info=original;
  assert(sce_mbus_ioctl(&node,SCE_MBUS_INFO,(void *)&info,0,&td)==ENODEV);
  assert(!memcmp(&info,&original,40));
  /* Capacity boundary, loss signalled once, latest state retained. */
- for(unsigned i=0;i<64;i++) assert(!sce_hid_pad_set(&jail_a,i%2==0,0));
- for(unsigned i=0;i<64;i++) {
-  assert(!read_record(&a,&event,48,0));assert(event.status==(i%2==0));
+ for(unsigned i=0;i<32;i++) assert(!sce_hid_pad_set(&jail_a,i%2==0,0));
+ for(unsigned i=0;i<32;i++) {
+  assert(!read_pair(&a,&event,48,0));assert(event.status==(i%2==0));
  }
  assert(!readiness(&kn));
- for(unsigned i=0;i<65;i++) assert(!sce_hid_pad_set(&jail_a,i%2==0,0));
+ for(unsigned i=0;i<33;i++) assert(!sce_hid_pad_set(&jail_a,i%2==0,0));
  assert(read_record(&a,&event,48,0)==EOVERFLOW);
- assert(!read_record(&a,&event,48,0) && event.status==1);
+ assert(!read_pair(&a,&event,48,0) && event.status==1);
  assert(!sce_hid_pad_set(&jail_a,false,0));
  during_copy=overflow_during_copy;
  assert(!read_record(&a,&event,48,0) && event.status==0);
  assert(read_record(&a,&event,48,0)==EOVERFLOW);
- assert(!read_record(&a,&event,48,0) && event.status==0);
- assert(!read_record(&a,&event,48,0) && event.status==1);
- assert(!read_record(&a,&event,48,0) && event.status==0);
+ assert(!read_pair(&a,&event,48,0) && event.status==0);
+ assert(!read_pair(&a,&event,48,0) && event.status==1);
+ assert(!read_pair(&a,&event,48,0) && event.status==0);
  assert(!readiness(&kn));
  const u_long refused[]={SCE_MBUS_SUSPEND,SCE_MBUS_PROPERTY,SCE_MBUS_USB_POWER,0x80288c01};
  current_file=&a;

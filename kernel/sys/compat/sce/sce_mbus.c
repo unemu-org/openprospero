@@ -101,7 +101,7 @@ sce_mbus_notify(void *arg, const struct sce_hid_pad_sample *sample)
 		return;
 	}
 	file->attached = sample->attached;
-	if (file->count == SCE_MBUS_QUEUE) {
+	if (file->count > SCE_MBUS_QUEUE - 2) {
 		/* ASSUMED explicit loss: report EOVERFLOW, then current topology.
 		 * A concurrent copy owns its stack record; completion must not
 		 * consume this replacement. No PS/button events are promised. */
@@ -114,6 +114,15 @@ sce_mbus_notify(void *arg, const struct sce_hid_pad_sample *sample)
 	event->status = sample->attached ? 1 : 0;
 	event->device = SCE_MBUS_PAD_KEY;
 	event->usage = 1;
+	/* READ SysCore class0/usage0 +0x721c3 classifies a standard DS4 from
+	 * HID metadata, then pairs with the USB parent. Usage4 is dedicated.
+	 * Queue the complete pair under one lock, including after overflow.
+	 * Button changes never enter this callback. */
+	event = &file->queue[(file->head + file->count++) % SCE_MBUS_QUEUE];
+	memset(event, 0, sizeof(*event));
+	event->status = sample->attached ? 1 : 0;
+	event->device = SCE_HID_PAD_KEY;
+	event->usage = 0;
 	sce_mbus_wake(file);
 	mtx_unlock(&file->lock);
 }
@@ -214,6 +223,8 @@ sce_mbus_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 		memset((char *)info + 16, 0, sizeof(*info) - 16);
 		info->vendor = 0x054c;
 		info->product = 0x05c4;
+		/* ASSUMED nonzero pair; HID +23/+22 must equal these bytes. */
+		info->detail28 = SCE_HID_PAD_PAIR;
 		return (0);
 	}
 	sce_mbus_log(td, cmd);

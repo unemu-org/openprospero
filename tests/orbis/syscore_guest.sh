@@ -12,6 +12,8 @@
 #   EVF_NAMES    observer allowlist, recorded below; driver writes /mnt/evf_trace.d
 #   EVF_ALL_OPS  include unchanged sets/clears (0 by default)
 #   GNM_PAYLOAD opt-in Unix stream payload observer (driver default 1)
+#   PAD_SCRIPT  opt-in test-only KLD and authored /mnt/pad-script.sh (default 0)
+#   PAD_NATIVE_TRACE opt-in fingerprinted ShellUI pid probes (default 0)
 #
 # Output sections start with "=== <name> ===" lines; syscore_explore.py splits them into files.
 set -u
@@ -40,6 +42,8 @@ EVF_NAMES=SceBootStatusFlags,SceAvSettingEvf
 EVF_ALL_OPS=0
 GNM_PAYLOAD=0
 OPGPU_NO_DRAW=0
+PAD_SCRIPT=0
+PAD_NATIVE_TRACE=0
 . /mnt/s24.conf
 # Fail closed before any Sony prelaunch/supervisor process. Result text lives
 # in setup.txt; host labels/events/skipped packets/flips in opgpu-backend.log.
@@ -109,6 +113,40 @@ else
 fi
 ls -la $J/dev | head -40
 JID=$(jls -j sony jid)
+PAD_PID=
+PAD_LOADED=0
+PAD_NATIVE_PID=
+pad_native_cleanup() {
+    if [ -n "$PAD_NATIVE_PID" ]; then
+        touch "$R/pad-native.stop"
+        wait "$PAD_NATIVE_PID" || :
+        PAD_NATIVE_PID=
+    fi
+}
+pad_cleanup() {
+    if [ -n "$PAD_PID" ]; then
+        kill "$PAD_PID" 2>/dev/null || :
+        wait "$PAD_PID" 2>/dev/null || :
+        PAD_PID=
+    fi
+    if [ "$PAD_LOADED" = 1 ]; then
+        kldunload s24_pad_test || return 1
+        PAD_LOADED=0
+    fi
+}
+if [ "$PAD_SCRIPT" = 1 ]; then
+    trap 'pad_native_cleanup; pad_cleanup' EXIT
+    trap 'exit 1' HUP INT TERM
+    kldload /mnt/s24_pad_test.ko || exit 1
+    PAD_LOADED=1
+    pad_bound=$(sysctl -n debug.s24_pad.control) || exit 1
+    [ "${pad_bound%%:*}" = "$JID" ] || { echo 'ERROR: pad jail binding mismatch'; exit 1; }
+    echo "pad-module-bound jid=$JID initial=$pad_bound"
+fi
+if [ "$PAD_NATIVE_TRACE" = 1 ]; then
+    trap 'pad_native_cleanup; pad_cleanup' EXIT
+    trap 'exit 1' HUP INT TERM
+fi
 DRAIN_PIDS=$(pgrep -j sony -f -x '/bin/cat -u')
 set -- $DRAIN_PIDS
 if [ "$#" -ne 2 ]; then echo "missing or ambiguous jail terminal drains"; exit 1; fi
@@ -123,6 +161,7 @@ cat > $R/trace.d <<'EOF'
 #pragma D option dynvarsize=32m
 #pragma D option strsize=256
 BEGIN { t0 = timestamp; printf("S24-DT-READY\n"); }
+BEGIN { printf("S24-PAD-CLOCK uptime_ms %d\n", timestamp/1000000); }
 /* Startup causality: only ShellUI's stdout/stderr, bounded to 256 bytes per
  * write and 1024 records split across CPUs. Hex payload stays in run artifacts;
  * retain original length so truncation is explicit. Never symbolize each log. */
@@ -469,6 +508,18 @@ do
         exit 1
     fi
 done
+if [ "$PAD_SCRIPT" = 1 ]; then
+    cat /mnt/pad-script-trace.d >> $R/trace.d || exit 1
+    for pad_feed_probe in fbt:orbis:sce_hid_pad_set:entry fbt:orbis:sce_hid_pad_set:return; do
+        dtrace -l -n "$pad_feed_probe" > "$R/pad-probes.txt" 2>&1
+        pad_feed_rc=$?
+        cat "$R/pad-probes.txt"
+        if [ "$pad_feed_rc" -ne 0 ] || ! awk '$1 ~ /^[0-9]+$/ { found=1 } END { exit !found }' "$R/pad-probes.txt"; then
+            echo "ERROR: required S24 producer probe missing: $pad_feed_probe"
+            exit 1
+        fi
+    done
+fi
 if [ "$OPGPU_NO_DRAW" = 1 ]; then
     echo 'BEGIN { runtime_capture = 1; }' >> $R/trace.d
     dtrace -l -n 'sce:::gpu-phase' -n 'sce:::kevent-deliver' || exit 1
@@ -506,7 +557,19 @@ for pre in $PRE; do
 	sleep "$pre_lead"
 done
 # jexec execs the command: $! is the Sony process.
+if [ "$PAD_SCRIPT" = 1 ]; then
+    pad_clock=$(sysctl -n debug.s24_pad.control) || exit 1
+    PAD_START=${pad_clock##*:}
+    export PAD_START JID R
+fi
 jexec -d $W sony $PROG > $R/out.txt 2>&1 < /dev/null & P=$!
+if [ "$PAD_NATIVE_TRACE" = 1 ]; then
+    sh /mnt/pad-native-guest.sh "$JID" "$R" > "$R/pad-native-worker.txt" 2>&1 &
+    PAD_NATIVE_PID=$!
+fi
+if [ "$PAD_SCRIPT" = 1 ]; then
+    sh /mnt/pad-script.sh > "$R/pad-script.txt" 2>&1 & PAD_PID=$!
+fi
 echo "started pid $P at $(date +%T)"
 
 # rc.d/jail retains both base cat drains for the whole jail lifetime.
@@ -568,6 +631,22 @@ while [ $t -lt $WAIT ]; do
 done
 alive=0; kill -0 $P 2>/dev/null && alive=1
 echo "waited=$t prog-alive=$alive"
+if [ "$PAD_SCRIPT" = 1 ]; then
+    pad_rc=0
+    if kill -0 "$PAD_PID" 2>/dev/null; then
+        kill "$PAD_PID" 2>/dev/null || :
+    fi
+    wait "$PAD_PID" || pad_rc=$?
+    PAD_PID=
+    echo "pad-script-worker-rc=$pad_rc" >> "$R/pad-script.txt"
+fi
+
+# Native observation covers WAIT, not the slow final procstat/stack snapshots.
+# A target exiting during those diagnostics must not turn a completed window
+# into target-exited. Exits inside the window remain explicit failures.
+if [ "$PAD_NATIVE_TRACE" = 1 ]; then
+    pad_native_cleanup
+fi
 
 echo "=== final ==="
 snap final
@@ -591,6 +670,23 @@ echo "=== stacks ==="
 . /mnt/stacks.sh
 # End the observation before cleanup can wake supervisors or close AV sockets.
 kill $D; wait $D
+if [ "$PAD_NATIVE_TRACE" = 1 ]; then
+    # Keep the same lossless compressed export and stderr failure checks.
+    # Small lifecycle/error logs are also plaintext in results.log, independent
+    # of the compressed trace. Do not duplicate the native event stream here.
+    echo '=== pad-native ==='
+    cat "$R/pad-native-worker.txt"
+    [ ! -f "$R/pad-native.err" ] || cat "$R/pad-native.err"
+    cat "$R/pad-native-worker.txt" >> "$R/dt.txt"
+    [ ! -f "$R/pad-native-dt.txt" ] || cat "$R/pad-native-dt.txt" >> "$R/dt.txt"
+    [ ! -f "$R/pad-native.err" ] || cat "$R/pad-native.err" >> "$R/dt.err"
+fi
+if [ "$PAD_SCRIPT" = 1 ]; then
+    echo '=== pad-script ==='
+    cat "$R/pad-script.txt"
+    # Detach only after observer shutdown; cleanup is not a scripted edge.
+    pad_cleanup || exit 1
+fi
 echo "=== stdout ==="
 cat $R/out.txt
 for pre_out in "$R"/pre-*.txt; do

@@ -19,6 +19,16 @@ c=yes
 kldload ./hid_state_test.ko
 loaded=yes
 jexec hid-state-ioctl /root/orbis/hid_pad
+jexec hid-state-ioctl sh -c '
+set -eu
+s=/system/sys/SceSysCore.elf
+if [ -e "$s" ] || [ -L "$s" ]; then echo FAIL-hid-system-fixture-path-exists; exit 1; fi
+trap '\''rm -f "$s"'\'' EXIT
+trap '\''exit 1'\'' HUP INT TERM
+mkdir -p /system/sys
+cp -f /root/orbis/hid_pad "$s"
+"$s" controls
+'
 kldunload hid_state_test
 loaded=
 jail -r hid-state-ioctl

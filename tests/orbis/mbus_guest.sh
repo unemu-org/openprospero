@@ -32,6 +32,12 @@ loaded=yes
 wait_marker 'mbus ATTACHED'
 kldunload mbus_state_test
 loaded=
+wait_marker 'mbus DETACHED'
+kldload ./mbus_state_test.ko
+loaded=yes
+wait_marker 'mbus RECONNECTED'
+kldunload mbus_state_test
+loaded=
 rc=0
 wait "$pid" || rc=$?
 pid=

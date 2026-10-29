@@ -29,6 +29,66 @@ def returned(dev='hid', op='ioctl', result=0, error=0, copies=0, **kw):
 
 
 class Summary(unittest.TestCase):
+    def test_authored_samples_survive_general_budget_and_buffer_reordering(self):
+        # No general pad-enter/return reservation, and cross-CPU buffers can
+        # place a terminal record before its completed copyout record.
+        terminal = ('result 1 errno 0 copied 1 requested 1 flags 0 key_valid 1 key 2 '
+                    'conversion_valid 1 conversion 1 pc 0x1000 thread "ScePsP:InputCtrl"')
+        header = 'index 0 w0 00000064 w1 00000001 w2 00000000 w3 00010000 w4 80808080 w5 00000000'
+        summary = pad_trace.summarize(CONFIG + line('sample-return', terminal) +
+                                      line('sample-copy', header) + END)
+        record, = summary['authored_samples']
+        self.assertEqual((record['device_key'], record['conversion']), (2, 1))
+        self.assertEqual(record['headers'], [dict(index=0,
+            bytes_0_23='640000000100000000000000000001008080808000000000',
+            timestamp_us=0x100000064, word_8='0x0', buttons='0x10000')])
+        self.assertEqual(summary['pending_calls'], 0)
+        self.assertEqual(summary['diagnostics'], {})
+        self.assertEqual(record['caller'], 'unavailable')
+
+    def test_authored_copy_fault_missing_scalar_and_missing_header_are_explicit(self):
+        header = 'index 0 w0 00000064 w1 00000000 w2 00000000 w3 00010000 w4 80808080 w5 00000000'
+        terminal = ('result -1 errno 14 copied 1 requested 1 flags 0 key_valid 1 key 2 '
+                    'conversion_valid 0 conversion 0 pc 0x1000 thread "worker"')
+        summary = pad_trace.summarize(CONFIG + line('sample-copy', header) +
+                                      line('sample-return', terminal) + END)
+        self.assertEqual(summary['authored_samples'], [])
+        self.assertEqual(summary['diagnostics'], {'sample_failed_returns': 1})
+        summary = pad_trace.summarize(CONFIG + line('sample-return',
+                                      terminal.replace('result -1 errno 14', 'result 1 errno 0')) + END)
+        self.assertEqual(summary['authored_samples'][0]['headers'], [])
+        self.assertIsNone(summary['authored_samples'][0]['conversion'])
+        self.assertEqual(summary['diagnostics'], {'incomplete_sample_returns': 1})
+        summary = pad_trace.summarize(CONFIG + line('sample-copy', header) + END)
+        self.assertEqual(summary['diagnostics'], {'sample_copies_without_return': 1})
+
+    def test_authored_batch_release_and_empty_scalar_changes(self):
+        text = CONFIG
+        for index, buttons in enumerate(('00010000', '00000000')):
+            text += line('sample-copy', f'index {index} w0 0000000{index+1} w1 00000000 '
+                         f'w2 00000000 w3 {buttons} w4 80808080 w5 00000000')
+        text += line('sample-return', 'result 2 errno 0 copied 2 requested 64 flags 4 '
+                     'key_valid 1 key 2 conversion_valid 1 conversion 1 pc 0x1000 thread "worker"')
+        text += line('sample-return', 'result 0 errno 0 copied 0 requested 1 flags 0 '
+                     'key_valid 1 key 0 conversion_valid 1 conversion 1 pc 0x1000 thread "worker"', call=101)
+        text += ('pad-sample-budget class positive-copy cpu 0 seen 260\n'
+                 'pad-sample-budget class positive-copy cpu 0 admitted 256\n')
+        summary = pad_trace.summarize(text + END)
+        self.assertEqual([h['buttons'] for h in summary['authored_samples'][0]['headers']], ['0x10000', '0x0'])
+        self.assertEqual(summary['authored_samples'][1]['device_key'], 0)
+        self.assertEqual(summary['authored_samples'][1]['headers'], [])
+        self.assertEqual(summary['authored_sample_budgets'], {'positive-copy': dict(seen=260, admitted=256)})
+        self.assertEqual(summary['diagnostics'], {})
+
+    def test_authored_capture_rejects_unbounded_indices_and_malformed_words(self):
+        text = CONFIG
+        for index, word in ((64, '00000000'), (0, '0x000000')):
+            text += line('sample-copy', f'index {index} w0 {word} w1 00000000 '
+                         'w2 00000000 w3 00010000 w4 80808080 w5 00000000')
+        summary = pad_trace.summarize(text + END)
+        self.assertEqual(summary['authored_samples'], [])
+        self.assertEqual(summary['diagnostics'], {'malformed_records': 2})
+
     def test_mbus_info_bus_selector_errors_and_missing_scalars(self):
         text = (CONFIG + enter(dev='mbus', command='0xc0288c01') +
                 line('bus', 'bus 1') + line('selector', 'selector 0') +
@@ -345,6 +405,25 @@ class Summary(unittest.TestCase):
 
 
 class Composition(unittest.TestCase):
+    def test_authored_header_capture_has_its_own_budget_and_exact_copy_extents(self):
+        copies, returns = pad_trace.sample_copies(), pad_trace.sample_returns()
+        self.assertNotIn('self->pad_raw', copies + returns)
+        self.assertNotIn('self->pad_copies <=', copies + returns)
+        for guard in ('self->pad_command == 0x8030482e', 'self->pad_copy_size == 48',
+                      'self->pad_copy_size <= 10752', 'self->pad_copy_size % 168 == 0',
+                      'self->pad_copy_size == self->pad_sample_copied * 168'):
+            self.assertIn(guard, copies)
+        self.assertEqual(len(re.findall(r'printf\(".*pad-sample-copy', copies)), 64)
+        self.assertIn('pad-sample-copy tid %d call %d index 63 ', copies)
+        self.assertIn('self->pad_copy_kernel + 10584', copies)
+        self.assertIn('@pad_sample_seen["positive-copy", cpu]', copies)
+        self.assertIn('@pad_sample_seen["empty-change", cpu]', returns)
+        # Returns inspect saved scalars only; the copyout heap was freed.
+        self.assertNotIn('pad_copy_kernel', returns)
+        self.assertNotIn('pad_sample_ptr[', returns)
+        self.assertIn('self->pad_sample_last_key != self->pad_sample_key', returns)
+        self.assertIn('self->pad_sample_key_valid = 0;', returns)
+
     def test_idle_and_privilege_decode_sourced_scalars_only_after_completed_copies(self):
         script = pad_trace.script()
         for command, size, snippets in (

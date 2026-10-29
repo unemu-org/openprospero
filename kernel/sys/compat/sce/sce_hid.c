@@ -34,13 +34,22 @@ static MALLOC_DEFINE(M_SCEHID, "sce_hid", "Sony HID jail state");
 static struct cdev *sce_hid_dev;
 static u_int sce_hid_refs;
 static struct mtx sce_hid_lock;
+struct sce_hid_registration_state {
+	uint32_t handle, port, state;
+	uint64_t generation, cursor, binding_revision;
+	bool reading;
+};
 struct sce_hid_file {
 	struct prison *prison;
 	struct sce_proc *owner; /* borrowed; live entries detach before release */
+	pid_t pid; /* opening process; owner detach prevents PID reuse aliases */
 	uint64_t handle;
 	uint8_t privilege[4];
+	/* ASSUMED fd-owned registrations; dup shares cdevpriv, exec revokes. */
+	struct sce_hid_registration_state registrations[16];
 };
 static uint64_t sce_hid_next_handle;
+static uint32_t sce_hid_next_registration;
 /* Full command identity, bounded for the entire module lifetime. */
 #define SCE_HID_LOG_COMMANDS 16
 static u_long sce_hid_logged[SCE_HID_LOG_COMMANDS];
@@ -69,6 +78,9 @@ struct sce_hid_domain {
 	struct mtx lock;
 	struct sce_hid_focus focus[2][4]; /* process/application, selector */
 	struct sce_hid_pad_sample current, history[SCE_HID_PAD_HISTORY];
+	/* ASSUMED sole-device route policy. Original SysCore owns user/handle
+	 * binding; these are encoded Pad ports, not registration handles. */
+	bool pad_ports[SCE_HID_PAD_ROUTES], vibration_disabled;
 	struct {
 		uint64_t handle, cursor;
 		sce_hid_pad_notify_t *notify;
@@ -155,6 +167,10 @@ sce_hid_pad_set(struct prison *pr, bool attached, uint32_t buttons)
 	sample->time_us = sce_hid_time_us();
 	sample->attached = attached;
 	sample->buttons = buttons; /* detach always releases every button */
+	if (!attached) {
+		memset(domain->pad_ports, 0, sizeof(domain->pad_ports));
+		domain->vibration_disabled = false;
+	}
 	domain->history[sample->sequence % SCE_HID_PAD_HISTORY] = *sample;
 	if (topology) {
 		for (i = 0; i < SCE_HID_PAD_CLIENTS; i++)
@@ -284,6 +300,17 @@ sce_hid_pad_read(struct prison *pr, uint64_t handle, bool history,
 	return (error);
 }
 
+/* Called under sce_hid_lock. Keep the slot revision across revocation;
+ * the monotonically allocated handle also guards unregister/slot reuse. */
+static void
+sce_hid_registration_clear(struct sce_hid_registration_state *registration)
+{
+	uint64_t revision = registration->binding_revision + 1;
+
+	memset(registration, 0, sizeof(*registration));
+	registration->binding_revision = revision;
+}
+
 /* Iteration takes sce_hid_lock -> cdevpriv_mtx -> prison/domain locks.
  * Callbacks never allocate or copy userspace memory: every file's domain
  * already exists. Devfs unlinks and drops cdevpriv_mtx before its destructor
@@ -292,6 +319,7 @@ static int
 sce_hid_file_detach(void *data, void *arg)
 {
 	struct sce_hid_file *file = data;
+	u_int i;
 
 	if (file->owner == arg) {
 		/* A live handle implies the domain exists: no allocation here. */
@@ -300,6 +328,8 @@ sce_hid_file_detach(void *data, void *arg)
 		file->handle = 0;
 		file->owner = NULL;
 		memset(file->privilege, 0, sizeof(file->privilege));
+		for (i = 0; i < 16; i++)
+			sce_hid_registration_clear(&file->registrations[i]);
 	}
 	return (0);
 }
@@ -318,8 +348,12 @@ static void
 sce_hid_file_free(void *data)
 {
 	struct sce_hid_file *file = data;
+	u_int i;
 
 	mtx_lock(&sce_hid_lock);
+	/* Devfs keeps cdevpriv alive until in-flight ioctls finish. */
+	for (i = 0; i < 16; i++)
+		sce_hid_registration_clear(&file->registrations[i]);
 	if (file->handle != 0)
 		(void)sce_hid_pad_client_close(file->prison, file->handle);
 	mtx_unlock(&sce_hid_lock);
@@ -372,6 +406,7 @@ sce_hid_open(struct cdev *dev __unused, int flags __unused, int fmt __unused,
 	 * Exec/exit serialize against the image's in-flight open syscall. */
 	mtx_lock(&sce_hid_lock);
 	file->owner = owner;
+	file->pid = td->td_proc->p_pid;
 	(void)devfs_foreach_cdevpriv(sce_hid_dev, sce_hid_file_inherit, file);
 	mtx_unlock(&sce_hid_lock);
 	return (0);
@@ -452,6 +487,185 @@ out:
 	mtx_unlock(&sce_hid_lock);
 }
 
+/* READ SysCore +0x6b803/+0x6b8c4: both use the bounded24-slot
+ * allocator. Keep standard DS4 and dedicated routes independent. */
+static int
+sce_hid_port_index(uint32_t port)
+{
+	if (port >= SCE_HID_DS4_PORT_BASE &&
+	    port - SCE_HID_DS4_PORT_BASE < SCE_HID_PAD_PORTS)
+		return (port - SCE_HID_DS4_PORT_BASE);
+	if (port >= SCE_HID_PAD_PORT_BASE &&
+	    port - SCE_HID_PAD_PORT_BASE < SCE_HID_PAD_PORTS)
+		return (SCE_HID_PAD_PORTS + port - SCE_HID_PAD_PORT_BASE);
+	return (-1);
+}
+
+struct sce_hid_handle_control {
+	struct prison *prison;
+	struct sce_hid_domain *domain;
+	const struct sce_hid_handle_request *request;
+	u_long cmd;
+	int error;
+};
+
+/* Called under sce_hid_lock and devfs's cdevpriv traversal lock. No process
+ * lookup, allocation or user access. Exec/exit/final close revoke targets
+ * under the same HID lock; registrations are never reused. */
+static int
+sce_hid_handle_control(void *data, void *arg)
+{
+	struct sce_hid_file *target = data;
+	struct sce_hid_handle_control *control = arg;
+	const struct sce_hid_handle_request *request = control->request;
+	struct sce_hid_domain *domain = control->domain;
+	u_int i;
+
+	if (target->owner == NULL || target->prison != control->prison ||
+	    target->pid != request->pid)
+		return (0);
+	for (i = 0; i < 16; i++)
+		if (target->registrations[i].handle == request->handle)
+			break;
+	if (i == 16)
+		return (0);
+	control->error = 0;
+	mtx_lock(&domain->lock);
+	if (control->cmd == SCE_HID_CONNECT_HANDLE) {
+		/* ASSUMED routing policy: bind only an attached, routed device.
+		 * Generation tracks physical attachment; revision tracks each
+		 * logical reset, including a reconnect to the same attachment. */
+		if (!domain->current.attached ||
+		    !domain->pad_ports[sce_hid_port_index(request->value)]) {
+			control->error = ENODEV;
+		} else {
+			if (target->registrations[i].port != request->value ||
+			    target->registrations[i].generation != domain->current.generation) {
+				target->registrations[i].binding_revision++;
+				target->registrations[i].cursor = domain->current.sequence - 1;
+			}
+			target->registrations[i].port = request->value;
+			target->registrations[i].generation =
+			    domain->current.generation;
+		}
+	} else if (control->cmd == SCE_HID_DISCONNECT_HANDLE) {
+		/* Cleanup remains valid after physical detach, preserving the
+		 * registration for a later explicit connection. */
+		target->registrations[i].binding_revision++;
+		target->registrations[i].port = 0;
+		target->registrations[i].generation = 0;
+	} else {
+		/* READ opaque states 0/1. Retain them; no raw report format,
+		 * enabled/disabled meaning or sample delivery is asserted. */
+		target->registrations[i].state = request->value;
+	}
+	mtx_unlock(&domain->lock);
+	return (1);
+}
+
+/* Own-fd registration, independent of the kernel topology client's cursor.
+ * Copy a bounded snapshot without user access under mutexes; reserve the
+ * cursor across copyout so faults can retry without losing button edges. */
+static int
+sce_hid_read_pad(struct sce_hid_file *file,
+    const struct sce_hid_read_request *request, struct thread *td)
+{
+	struct sce_hid_raw_sample *raw;
+	struct sce_hid_registration_state *registration;
+	struct sce_hid_registration_state saved;
+	struct sce_hid_pad_sample sample;
+	struct sce_hid_domain *domain;
+	uint64_t cursor, sequence;
+	uint32_t key = 0, conversion = 1;
+	u_int i, count = 0;
+	int error;
+
+	/* READ ordinary flags0/2/4, count1..64. The large private diagnostic
+	 * flags3 form is a separate contract and remains unadmitted. */
+	if (request->count == 0 || request->count > SCE_HID_PAD_HISTORY ||
+	    (request->flags != 0 && request->flags != 2 && request->flags != 4))
+		return (EINVAL);
+	raw = malloc(request->count * sizeof(*raw), M_SCEHID, M_WAITOK | M_ZERO);
+	domain = sce_hid_domain(file->prison);
+	mtx_lock(&sce_hid_lock);
+	for (i = 0; i < 16; i++)
+		if (request->handle != 0 &&
+		    file->registrations[i].handle == request->handle)
+			break;
+	error = EBADF;
+	if (i == 16)
+		goto unlock;
+	registration = &file->registrations[i];
+	if (registration->reading) {
+		error = EBUSY;
+		goto unlock;
+	}
+	saved = *registration;
+	cursor = saved.cursor;
+	mtx_lock(&domain->lock);
+	sequence = domain->current.sequence;
+	if (sce_hid_port_index(saved.port) >= 0 &&
+	    domain->pad_ports[sce_hid_port_index(saved.port)] &&
+	    domain->current.attached && saved.generation == domain->current.generation) {
+		key = SCE_HID_PAD_KEY;
+		if (sequence - cursor > SCE_HID_PAD_HISTORY) {
+			/* ASSUMED explicit loss/resync policy, matching the internal
+			 * API: next call gets current state, no silent edge loss. */
+			registration->cursor = sequence - 1;
+			mtx_unlock(&domain->lock);
+			error = EOVERFLOW;
+			goto unlock;
+		}
+		while (cursor < sequence && count < request->count) {
+			sample = domain->history[(++cursor) % SCE_HID_PAD_HISTORY];
+			if (!sample.attached || sample.generation != saved.generation)
+				continue;
+			raw[count].timestamp = sample.time_us;
+			/* READ system consumer: bit16 drives PS, bit31 is a separate
+			 * Intercepted event. The title measurement supplied an action
+			 * marker, not a privileged raw PS report. Keep internal history
+			 * unchanged and translate only at this wire boundary. */
+			raw[count].buttons = sample.buttons & ~SCE_HID_PAD_PS;
+			if ((sample.buttons & SCE_HID_PAD_PS) != 0)
+				raw[count].buttons |= SCE_HID_RAW_PAD_PS;
+			/* ASSUMED neutral u8 sticks, released triggers, no touch,
+			 * motion or extension payload; zero allocation above. */
+			memset(raw[count].sticks, 128, sizeof(raw[count].sticks));
+			count++;
+		}
+	}
+	mtx_unlock(&domain->lock);
+	registration->reading = true;
+	mtx_unlock(&sce_hid_lock);
+	error = 0;
+	if (count != 0)
+		error = copyout(raw, (void *)(uintptr_t)request->samples,
+		    count * sizeof(*raw));
+	if (error == 0)
+		error = copyout(&key, (void *)(uintptr_t)request->device_key, sizeof(key));
+	if (error == 0)
+		error = copyout(&conversion, (void *)(uintptr_t)request->conversion,
+		    sizeof(conversion));
+	mtx_lock(&sce_hid_lock);
+	/* ASSUMED completion policy: successful copies return the saved snapshot
+	 * and count even if controls revoked/reset the binding during copyout.
+	 * Copy faults still return their error. A stale completion never changes
+	 * the cursor, even after reconnect to the same port and generation. */
+	if (registration->handle == saved.handle) {
+		registration->reading = false;
+		if (error == 0 && registration->port == saved.port &&
+		    registration->generation == saved.generation &&
+		    registration->binding_revision == saved.binding_revision)
+			registration->cursor = cursor;
+	}
+	if (error == 0)
+		td->td_retval[0] = count;
+unlock:
+	mtx_unlock(&sce_hid_lock);
+	free(raw, M_SCEHID);
+	return (error);
+}
+
 static int
 sce_hid_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
     int flags __unused, struct thread *td)
@@ -464,6 +678,28 @@ sce_hid_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 	const struct sce_hid_idle_request *idle;
 	const struct sce_hid_privilege_request *privilege;
 	const struct sce_hid_device_request *query;
+	const struct sce_hid_registration *registration;
+	const struct sce_hid_unregistration *unregistration;
+	const struct sce_hid_port_request *port;
+	const struct sce_hid_vibration_request *vibration;
+	const struct sce_hid_handle_request *handle_request;
+	struct sce_hid_handle_control control;
+	struct sce_hid_pad_info info;
+	/* ASSUMED nominal virtual calibration, not this owner's factory data.
+	 * Nonzero speeds and axis spans satisfy the READ Pad divisors. */
+	static const struct sce_hid_pad_calibration calibration = {
+		.gyro_plus = { 8192, 8192, 8192 },
+		.gyro_minus = { -8192, -8192, -8192 },
+		.speed_plus = 540, .speed_minus = 540,
+		.accel_plus = { 8192, 8192, 8192 },
+		.accel_minus = { -8192, -8192, -8192 },
+	};
+	/* READ five-word consumer minimum; ASSUMED nominal finite ratios,
+	 * no full retail reply extent or word0 meaning established. */
+	static const struct sce_hid_calibration_ratios ratios = {
+		.gyro_numerator = 540, .gyro_denominator = 8192,
+		.accel_numerator = 1, .accel_denominator = 8192,
+	};
 	uint64_t elapsed, now;
 	int error, i;
 
@@ -473,6 +709,143 @@ sce_hid_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 	if (cmd == FIONBIO || cmd == FIOASYNC)
 		return (0);
 	(void)devfs_get_cdevpriv((void **)&file); /* access checked above */
+	if (cmd == SCE_HID_READ_PAD)
+		return (sce_hid_read_pad(file, (const void *)data, td));
+	if (cmd == SCE_HID_CONNECT_HANDLE || cmd == SCE_HID_DISCONNECT_HANDLE ||
+	    cmd == SCE_HID_SET_HANDLE_STATE) {
+		/* ASSUMED system-only, exact-jail authority; the target may own
+		 * a different fd and image, as the original SysCore caller does. */
+		if (!sce_hid_system(td))
+			return (EPERM);
+		handle_request = (const void *)data;
+		if (handle_request->pid <= 0 || handle_request->handle == 0 ||
+		    handle_request->handle > INT32_MAX)
+			return (EINVAL);
+		if ((cmd == SCE_HID_CONNECT_HANDLE &&
+		    sce_hid_port_index(handle_request->value) < 0) ||
+		    (cmd == SCE_HID_DISCONNECT_HANDLE && handle_request->value != UINT32_MAX) ||
+		    (cmd == SCE_HID_SET_HANDLE_STATE && handle_request->value > 1))
+			return (EINVAL);
+		control = (struct sce_hid_handle_control) {
+			.prison = file->prison, .domain = sce_hid_domain(file->prison),
+			.request = handle_request, .cmd = cmd, .error = EBADF,
+		};
+		mtx_lock(&sce_hid_lock);
+		(void)devfs_foreach_cdevpriv(sce_hid_dev, sce_hid_handle_control,
+		    &control);
+		mtx_unlock(&sce_hid_lock);
+		return (control.error);
+	}
+	if (cmd == SCE_HID_CONNECT_PORT || cmd == SCE_HID_DISCONNECT_PORT ||
+	    cmd == SCE_HID_DISABLE_VIBRATION) {
+		/* READ input fields; ASSUMED only system profiles control the
+		 * shared physical slot. No title-to-system authority is granted. */
+		if (!sce_hid_system(td))
+			return (EPERM);
+		port = (const void *)data;
+		vibration = (const void *)data;
+		if (port->device_id != SCE_HID_PAD_KEY)
+			return (ENODEV);
+		if (cmd == SCE_HID_DISABLE_VIBRATION) {
+			/* READ wrapper zero-extends a byte; only the observed boolean
+			 * form is admitted. No rumble/output report is implemented. */
+			if (vibration->disabled > 1)
+				return (EINVAL);
+		} else if (sce_hid_port_index(port->port) < 0) {
+			/* Other port families need their own sourced device path. */
+			return (EINVAL);
+		}
+		domain = sce_hid_domain(file->prison);
+		mtx_lock(&domain->lock);
+		error = 0;
+		if (cmd == SCE_HID_DISCONNECT_PORT) {
+			/* ASSUMED idempotent cleanup, including after physical detach.
+			 * Never detach the authored device or synthesize topology. */
+			domain->pad_ports[sce_hid_port_index(port->port)] = false;
+		} else if (!domain->current.attached) {
+			error = ENODEV;
+		} else if (cmd == SCE_HID_CONNECT_PORT) {
+			domain->pad_ports[sce_hid_port_index(port->port)] = true;
+		} else {
+			domain->vibration_disabled = vibration->disabled != 0;
+		}
+		mtx_unlock(&domain->lock);
+		return (error);
+	}
+	if (cmd == SCE_HID_REGISTER) {
+		registration = (const void *)data;
+		/* READ Pad +0x836/+0x83c: {-1,3,0}, NOT {3,-1,0}.
+		 * Only the ordinary Pad form is admitted. Lifetime, capacity and
+		 * errno policy are ASSUMED; raw reads have a separate provisional layout. */
+		if (registration->device_id != UINT32_MAX ||
+		    registration->selector != 3 || registration->index != 0)
+			return (EINVAL);
+		mtx_lock(&sce_hid_lock);
+		for (i = 0; i < 16 && file->registrations[i].handle != 0; i++)
+			;
+		error = EMFILE;
+		if (i < 16 && sce_hid_next_registration < INT32_MAX) {
+			file->registrations[i].handle = ++sce_hid_next_registration;
+			td->td_retval[0] = file->registrations[i].handle;
+			error = 0;
+		}
+		mtx_unlock(&sce_hid_lock);
+		return (error);
+	}
+	if (cmd == SCE_HID_UNREGISTER || cmd == SCE_HID_CONTROLLER_INFO) {
+		unregistration = (const void *)data;
+		query = (const void *)data;
+		if (cmd == SCE_HID_UNREGISTER && unregistration->selector != 3)
+			return (EINVAL);
+		mtx_lock(&sce_hid_lock);
+		for (i = 0; i < 16; i++)
+			if (file->registrations[i].handle != 0 &&
+			    file->registrations[i].handle == (cmd == SCE_HID_UNREGISTER ?
+			    unregistration->handle : query->device_id))
+				break;
+		if (i < 16 && cmd == SCE_HID_UNREGISTER)
+			sce_hid_registration_clear(&file->registrations[i]);
+		mtx_unlock(&sce_hid_lock);
+		if (i == 16)
+			return (EBADF);
+		if (cmd == SCE_HID_UNREGISTER)
+			return (0);
+	}
+	if (cmd == SCE_HID_DEVICE_INFO || cmd == SCE_HID_CALIBRATION ||
+	    cmd == SCE_HID_CALIBRATION_RATIOS || cmd == SCE_HID_CONTROLLER_INFO) {
+		query = (const void *)data;
+		if (cmd != SCE_HID_CONTROLLER_INFO &&
+		    query->device_id != SCE_HID_PAD_KEY)
+			return (ENODEV);
+		error = sce_hid_pad_read(file->prison, file->handle, false, &sample);
+		if (error != 0)
+			return (error);
+		if (!sample.attached)
+			return (ENODEV);
+		if (cmd == SCE_HID_CALIBRATION)
+			return (copyout(&calibration, (void *)(uintptr_t)query->address,
+			    sizeof(calibration)));
+		if (cmd == SCE_HID_CALIBRATION_RATIOS)
+			return (copyout(&ratios, (void *)(uintptr_t)query->address,
+			    sizeof(ratios)));
+		memset(&info, 0, sizeof(info));
+		info.type = 1; /* MEASURED R2 DS4; HardwareType is mapped by Mbus. */
+		info.device_id = SCE_HID_PAD_KEY;
+		info.identity = 0x020000000001ULL; /* synthetic local identity */
+		info.vendor = 0x054c;
+		info.product = 0x05c4;
+		info.detail20 = 0x0100;
+		/* READ SysCore swaps HID +22/+23 into Mbus +29/+28. */
+		info.pair22 = SCE_HID_PAD_PAIR >> 8;
+		info.pair23 = SCE_HID_PAD_PAIR & 0xff;
+		info.flags = 0x1b7;
+		info.detail40 = 0x81000000;
+		info.touch_density = 4486;
+		info.touch_width = 1920;
+		info.touch_height = 942;
+		info.deadzone_left = info.deadzone_right = 13;
+		return (copyout(&info, (void *)(uintptr_t)query->address, sizeof(info)));
+	}
 	if (cmd == SCE_HID_IDLE) {
 		idle = (const void *)data;
 		/* Only Pad selector 3 is sourced for this command. The trailing
@@ -544,10 +917,8 @@ sce_hid_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 		    !sce_hid_system(td))
 			return (EPERM);
 	}
-	/* READ device-id getters, not focus queries. No raw physical-device
-	 * key/layout is admitted yet, even when internal state is attached.
-	 * ASSUMED ENODEV, no nested output touched. */
-	if (cmd == SCE_HID_DEVICE_INFO || cmd == SCE_HID_BATTERY ||
+	/* Unsourced getters remain errors without touching nested output. */
+	if (cmd == SCE_HID_BATTERY ||
 	    cmd == SCE_HID_SPARK || cmd == SCE_HID_NAME)
 		return (ENODEV);
 	sce_hid_log(td, cmd);
@@ -626,6 +997,8 @@ sce_hid_load(void)
 	sce_hid_saturated = 0;
 	sce_hid_saturation_logged = false;
 	sce_hid_next_handle = 0;
+	/* Separate namespace from the logical key and kernel client handles. */
+	sce_hid_next_registration = 0x10000;
 	mtx_init(&sce_hid_lock, "sce hid diagnostics", NULL, MTX_DEF);
 	sce_hid_slot = osd_jail_register(sce_hid_domain_free, NULL);
 	make_dev_args_init(&args);

@@ -299,3 +299,17 @@ capacity and overflow recovery are ASSUMED in `contracts/orbis/devices.toml`. Th
 server keeps IPMI, handles and user routing; property, suspend, power and write requests stay errors.
 Live S24 2026-10-29: SysCore's `SceMbusKmodEventPolling` thread opens the device and stays parked in
 `kevent` instead of exiting on ENOENT.
+
+**Amendment 2026-10-29 (op-hdt.6, `docs/research/s27-setup.md`, S27 task 4):** with a pad attached, the
+Mbus stream carries the USB parent and its paired logical HID device (usage 0, the standard DS4 path,
+so the original services classify it as `Dualshock4`), and `/dev/hid` serves the reached pad contract:
+registration and close (`0x800c4802`/`0x80084803`), dedicated routing and handle connection
+(`0x80084805`/`06`, `0x800c480a`/`0b`/`0d`), vibration policy `0x80084827`, metadata `0x80104801`,
+controller information `0x8010480e`, calibration `0x80104823`/`0x80104831`, and sample reads `0x8030482e`
+from the jail's bounded history (168-byte internal samples; PS is the native system-button bit
+`0x00010000`, other buttons as measured). Completions carry a binding revision so a reconnect during
+copyout cannot replay input. Layout facts come from 11.00 userspace and the installed S27 probe on a
+retail console (2026-10-29); identity bytes, calibration values, raw fields and several policies are
+ASSUMED in `contracts/orbis/devices.toml` until the round-3 probe confirms them. Battery and class-0 Mbus
+information stay errors. Live S24 2026-10-29: an authored PS press after ShellUI's input layer starts
+takes the original first-boot page from "Connect DUALSHOCK 4" to "Set Up Internet Connection".

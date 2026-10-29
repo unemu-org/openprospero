@@ -1052,7 +1052,7 @@ def build_hid_state_module(cc, lld, out, name="hid_state_test"):
     Keep the ABI flags consistent with bsd.kmod.mk on amd64.
     """
     freebsd = Path(os.environ.get("FREEBSD_SRC", "~/src/orbkit-dev/freebsd-src")).expanduser()
-    if name not in ("hid_state_test", "mbus_state_test"):
+    if name not in ("hid_state_test", "mbus_state_test", "s24_pad_test"):
         raise ValueError("unknown pad test module")
     obj = Path(out, name + ".o")
     module = Path(out, name + ".ko")

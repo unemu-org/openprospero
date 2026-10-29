@@ -13,22 +13,23 @@ import evf_trace
 import exec_snapshot
 import gpu_ipc_trace
 import pad_trace
+import pad_script
 
 HERE = Path(__file__).resolve().parent
 
 
 def write_fragments(directory, names=evf_trace.DEFAULT_NAMES, all_ops=False,
-                    snapshot=False, admission_tails=False):
+                    snapshot=False, admission_tails=False, native_controls=False):
     directory = Path(directory)
     (directory / 'evf_trace.d').write_text(evf_trace.script(names, all_ops) +
         (exec_snapshot.script() if snapshot else ''))
     (directory / 'gpu_trace.d').write_text(gpu_ipc_trace.GPU + gpu_ipc_trace.CAPTURE +
         (gpu_ipc_trace.ADMISSION if admission_tails else ''))
     (directory / 'gnm_trace.d').write_text(gpu_ipc_trace.payload_script())
-    (directory / 'pad_trace.d').write_text(pad_trace.script())
+    (directory / 'pad_trace.d').write_text(pad_trace.script(native_controls=native_controls))
 
 
-def compose(gnm_payload=True, snapshot=False, admission_tails=False):
+def compose(gnm_payload=True, snapshot=False, admission_tails=False, pad=False):
     """Execute syscore_guest.sh's exact heredoc/append/conditional shell block.
 
     Only fragment paths and the probe-listing command are substituted. No
@@ -40,9 +41,10 @@ def compose(gnm_payload=True, snapshot=False, admission_tails=False):
     base, appends = guest[start:end].split('\nEOF\n', 1)
     with tempfile.TemporaryDirectory(prefix='s24-trace-') as tmp:
         write_fragments(tmp, snapshot=snapshot, admission_tails=admission_tails)
-        appends = re.sub(r'/mnt/(\w+\.d)',
+        (Path(tmp) / 'pad-script-trace.d').write_text(pad_script.trace_script())
+        appends = re.sub(r'/mnt/([\w-]+\.d)',
                          lambda m: shlex.quote(str(Path(tmp) / m[1])), appends)
-        shell = (f'R={shlex.quote(tmp)}\nGNM_PAYLOAD={int(gnm_payload)}\nOPGPU_NO_DRAW=0\n'
+        shell = (f'R={shlex.quote(tmp)}\nGNM_PAYLOAD={int(gnm_payload)}\nOPGPU_NO_DRAW=0\nPAD_SCRIPT={int(pad)}\n'
                  'dtrace() { test "$1" = -l || return 1; '
                  'echo "1 syscall orbis fixture entry"; }\n' + base + '\nEOF\n' + appends)
         subprocess.run(['sh', '-eu'], input=shell, text=True, check=True,

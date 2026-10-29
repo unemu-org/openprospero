@@ -40,7 +40,7 @@ struct prison { void *osd; int refs; struct mtx pr_mtx; };
 struct ucred { struct prison *cr_prison; };
 struct proc { void *p_sysent; int p_pid; const char *p_comm; struct sce_proc *image; };
 static struct sce_proc *sce_proc_get(struct proc *p) { assert(p->image);return p->image; }
-struct thread { struct proc *td_proc; struct ucred *td_ucred; };
+struct thread { struct proc *td_proc; struct ucred *td_ucred; long td_retval[2]; };
 struct uio { struct thread *uio_td; long uio_resid; unsigned char *buf; };
 struct knote;
 struct cdev { int unused; };
@@ -182,8 +182,11 @@ static int copyin(const void *src,void *dst,size_t n) {
  if ((uintptr_t)src<4096) return EFAULT;
  memcpy(dst,src,n);return 0;
 }
+/* Deterministically pause a production ioctl at a selected copyout. */
+static void (*during_copyout)(void *,size_t);
 static int copyout(const void *src,void *dst,size_t n) {
  assert(!held_locks);
+ if (during_copyout) during_copyout(dst,n);
  if ((uintptr_t)dst<4096) return EFAULT;
  memcpy(dst,src,n);return 0;
 }

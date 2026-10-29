@@ -1,6 +1,8 @@
 /* Headless policy tests, not retail measurements. READ SysCore focus call. */
 #include "freebsd_test.h"
 typedef __UINT8_TYPE__ uint8_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __INT16_TYPE__ int16_t;
 typedef __UINT32_TYPE__ uint32_t;
 typedef __UINT64_TYPE__ uint64_t;
 typedef __INT32_TYPE__ int32_t;
@@ -65,7 +67,7 @@ int main(void)
     q.pad=1;
     check(error(S(54,fd,SCE_HID_BATTERY,&q),1),"HID measured title battery key zero refusal");
     ok=1;
-    const u64 refused[]={0xc0184808,0x80104808,0x80184809,0x80084805,0x80084806};
+    const u64 refused[]={0xc0184808,0x80104808,0x80184809,0x80044805,0x8008480a};
     for(unsigned i=0;i<5;i++) ok &= error(S(54,fd,refused[i],&r),25);
     for(unsigned i=0;i<4096;i++) ok &= error(S(54,fd,0x20004000+i,0),25);
     check(ok,"HID unknown hardware controls and command variants refuse");

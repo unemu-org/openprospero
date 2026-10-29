@@ -44,94 +44,173 @@ class Probe(unittest.TestCase):
     def test_real_phases_and_private_summary(self):
         log = self.run_probe()
         report, invalid = parser.summarize(log)
-        self.assertFalse(invalid, report)
+        self.assertFalse(invalid, report[-6000:])
         self.assertIn('candidate_added_bits=0x00004000', report)
-        self.assertIn('mbus_signatures_and_local_subscription_unestablished', report)
-        self.assertIn('19/19/1', report)  # carry + untouched raw errno
-        self.assertNotIn('78563412', report)  # private user ID
-        self.assertNotIn('305419896', report)
-        self.assertNotRegex(report, r' data [0-9a-f]{16}')
-        self.assertIn('reader_pause', report)
+        self.assertIn('hid_samples/samples', report)
+        self.assertIn('[10751,10752)', report)
+        self.assertIn('IPMI notifications received: 1', report)
+        for name in parser.EXPORTS:
+            self.assertIn(name + '=1', report)
+        for secret in ('78563412', '305419896', '8877665544332211', str(0x8877665544332211),
+                       ' pad_handle ', ' raw_handle ', ' address ', ' data '):
+            self.assertNotIn(secret, report)
+        self.assertIn('TEST_UI DONE', log)
+        self.assertNotIn('op scePadRead ', log)
+        self.assertNotIn('hid_battery', log)
+        self.assertNotIn('usb_path', log)
 
-    def test_wrong_firmware_screen_or_init_runs_no_pad_calls(self):
-        for mode in ('firmware', 'screen', 'init'):
+    def test_setup_failures_and_owner_timeout(self):
+        for mode in ('firmware', 'screen', 'init', 'timeout'):
             with self.subTest(mode=mode):
                 log = self.run_probe(mode)
-                self.assertNotIn('op scePadInit', log)
-                self.assertNotIn('op hid_open', log)
+                self.assertNotIn('event complete', log)
+                self.assertTrue(parser.summarize(log)[1])
+                if mode != 'timeout':
+                    self.assertNotIn('op scePadInit', log)
+
+    def test_every_guarded_path_stops_before_another_api(self):
+        for mode in ('guard', 'guard_register', 'guard_unregister', 'guard_sample_outer',
+                     'guard_samples', 'guard_scalar_a', 'guard_scalar_b', 'guard_info',
+                     'guard_calibration', 'guard_controller_info', 'guard_idle', 'guard_key',
+                     'guard_enumeration', 'guard_enum_count', 'guard_enum_aux', 'guard_condition',
+                     'guard_convert2', 'guard_convert', 'guard_convert_bus', 'guard_public_info',
+                     'guard_mbus_info', 'guard_notification'):
+            with self.subTest(mode=mode):
+                log = self.run_probe(mode)
+                self.assertIn('detail guard_corruption', log)
+                self.assertNotIn('event complete', log)
+                tail = log.split('detail guard_corruption', 1)[1]
+                self.assertNotIn('TEST_UI', tail)
+                self.assertNotIn(' op ', tail)
+                self.assertNotIn('event enter', tail)
                 self.assertTrue(parser.summarize(log)[1])
 
-    def test_guard_corruption_stops_and_retains_partial_evidence(self):
+    def test_runtime_export_absence_is_recorded_and_never_called(self):
+        for name in parser.EXPORTS:
+            with self.subTest(name=name):
+                log = self.run_probe('absent:' + name)
+                self.assertIn('name ' + name + ' present 0', log)
+                self.assertNotIn(' op ' + name + ' ', log)
+                if name in ('sceMbusGetDeviceInfo_', 'sceMbusConvertToLocalDeviceId'):
+                    self.assertIn(' op mbus_info ', log)
+                    self.assertIn(' op sceMbusGetDeviceInfoByCondition_ ', log)
+                report, invalid = parser.summarize(log)
+                self.assertFalse(invalid, report[-5000:])
+        self.assertFalse(parser.summarize(self.run_probe('absent'))[1])
+
+    def test_denials_errors_and_owned_resources(self):
+        for mode in ('nohandle', 'nohid', 'noregister', 'mbus_denied', 'mbus_init_error',
+                     'subscription_error', 'receive_error', 'raw_error', 'ioctl_error',
+                     'enumeration_error', 'enumeration_empty', 'enumeration_ambiguous',
+                     'conversion_error', 'conversion_sentinel', 'sentinel', 'key_error'):
+            with self.subTest(mode=mode):
+                log = self.run_probe(mode)
+                report, invalid = parser.summarize(log)
+                self.assertFalse(invalid, report[-5000:])
+                if mode in ('nohandle', 'sentinel', 'key_error'):
+                    self.assertNotIn(' op hid_info ', log)
+                    self.assertNotIn(' op hid_calibration ', log)
+                if mode == 'nohandle':
+                    self.assertNotIn(' op scePadReadState ', log)
+                if mode == 'mbus_denied':
+                    self.assertNotIn(' op mbus_info ', log)
+                    self.assertNotIn(' op mbus_close ', log)
+                if mode == 'noregister':
+                    self.assertNotIn(' op hid_samples ', log)
+                    self.assertNotIn(' op hid_unregister ', log)
+                if mode in ('conversion_error', 'conversion_sentinel', 'enumeration_ambiguous'):
+                    self.assertNotIn(' op mbus_info ', log)
+
+    def test_allocation_and_unexpected_handle_fail_closed(self):
+        for mode in ('allocation_error', 'raw_handle_range', 'subscription_range'):
+            with self.subTest(mode=mode):
+                log = self.run_probe(mode)
+                self.assertIn('event abort', log)
+                self.assertNotIn('event complete', log)
+                self.assertNotIn('op hid_samples ', log)
+                self.assertTrue(parser.summarize(log)[1])
+
+    def test_private_values_stay_withheld_in_malformed_records(self):
+        log = self.run_probe('absent')
+        damaged = log.replace('t_us 1000000', 't_us private-secret-id', 1)
+        report, invalid = parser.summarize(damaged)
+        self.assertTrue(invalid)
+        self.assertNotIn('private-secret-id', report)
+
+    def test_unknown_skip_details_and_export_values_are_withheld(self):
+        log = self.run_probe('absent')
+        for old, new in (
+                ('detail mbus_init_export_absent', 'detail private-secret-id'),
+                ('name sceMbusInit', 'name private-secret-id'),
+                ('present 0', 'present private-secret-id'),
+                ('present 0', 'present 2'),
+                ('present 0', 'present 01')):
+            with self.subTest(field=old, value=new):
+                damaged = log.replace(old, new, 1)
+                self.assertNotEqual(damaged, log)
+                report, invalid = parser.summarize(damaged)
+                self.assertTrue(invalid)
+                self.assertIn('private values withheld', report)
+                self.assertNotIn('private-secret-id', report)
+                if new.startswith('present '):
+                    self.assertNotIn('sceMbusInit=', report)
+
+    def test_known_skip_details_and_export_values_remain_visible(self):
+        report, invalid = parser.summarize(self.run_probe('absent'))
+        self.assertFalse(invalid, report[-5000:])
+        self.assertIn('  mbus_init_export_absent', report)
+        for name in parser.EXPORTS:
+            self.assertIn(name + '=0', report)
+
+    def test_other_rendered_text_is_validated_before_summary(self):
+        log = self.run_probe()
+        for old in ('phase setup', 'stage setup', 'op scePadInit',
+                    'before 0', 'after 1'):
+            with self.subTest(field=old):
+                damaged = log.replace(old, old.split()[0] + ' private-secret-id', 1)
+                self.assertNotEqual(damaged, log)
+                report, invalid = parser.summarize(damaged)
+                self.assertTrue(invalid)
+                self.assertNotIn('private-secret-id', report)
         log = self.run_probe('guard')
-        self.assertIn('detail guard_corruption', log)
-        self.assertNotIn('event complete', log)
-        self.assertTrue(parser.summarize(log)[1])
-
-    def test_absent_handle_uses_owner_file_and_never_reads_bad_handle(self):
-        log = self.run_probe('nohandle')
-        self.assertNotIn('op scePadReadState', log)
-        self.assertNotIn('op scePadRead ', log)
-        self.assertFalse(parser.summarize(log)[1])
-
-    def test_hid_failure_requires_explicit_skip_for_every_snapshot(self):
-        log = self.run_probe('nohid')
-        self.assertNotIn('op hid_battery_id0', log)
-        report, invalid = parser.summarize(log)
-        self.assertFalse(invalid, report)
-        damaged = '\n'.join(s for s in log.splitlines() if 'detail hid_fd_unavailable' not in s)
-        self.assertTrue(parser.summarize(damaged)[1])
-
-    def test_owner_wait_is_bounded(self):
-        log = self.run_probe('timeout')
-        self.assertIn('owner_arm_timeout', log)
-        self.assertNotIn('event complete', log)
-
-    def test_missing_end_or_operation_and_mixed_runs_are_invalid(self):
-        log = self.run_probe()
-        self.assertTrue(parser.summarize(log.replace('<118>run.end s27_pad_probe', ''))[1])
-        self.assertTrue(parser.summarize(log + log)[1])
-        lines = log.splitlines()
-        lines.pop(next(i for i, s in enumerate(lines) if ' seq 10 ' in s))
-        self.assertTrue(parser.summarize('\n'.join(lines))[1])
-
-    def test_truncated_buffer_and_guard_failure_are_invalid(self):
-        log = self.run_probe()
-        self.assertTrue(parser.summarize(log.replace(' guard 1 data ', ' guard 0 data ', 1))[1])
-        self.assertTrue(parser.summarize(log.replace(' data ', ' data 00', 1))[1])
+        report, invalid = parser.summarize(log.replace('detail guard_corruption',
+                                                     'detail private-secret-id', 1))
+        self.assertTrue(invalid)
+        self.assertNotIn('private-secret-id', report)
 
     def test_finalization_status_controls_done_and_parser(self):
-        self.assertIn('TEST_UI DONE', self.run_probe())
         for mode in ('finalize_fsync', 'finalize_close'):
             with self.subTest(mode=mode):
                 log = self.run_probe(mode)
                 self.assertIn('event complete', log)
                 self.assertIn('TEST_UI INCOMPLETE', log)
                 self.assertNotIn('TEST_UI DONE', log)
-                self.assertNotIn('<118>run.end', log)
                 report, invalid = parser.summarize(log)
                 self.assertTrue(invalid)
                 self.assertIn('finalization unconfirmed', report)
 
-    def test_actual_package_stamp_accepted_old_label_rejected(self):
+    def test_missing_end_mixed_runs_or_operations_rejected(self):
         log = self.run_probe()
-        self.assertFalse(parser.summarize(log)[1])
-        for label in ('OPS27PADPROBE0000', 'OPS27PADPROBE00', 'XOPS27PADPROBE000'):
-            self.assertTrue(parser.summarize(log.replace('OPS27PADPROBE000', label))[1])
+        for damaged in (log.replace('<118>run.end s27_pad_probe', ''), log + log,
+                        '\n'.join(s for s in log.splitlines() if ' seq 10 ' not in s),
+                        log.replace(' data ', ' data 00', 1),
+                        log.replace(' guard 1 data ', ' guard 0 data ', 1),
+                        log.replace('OPS27PADPROBE000', 'OPS27PADPROBE0000')):
+            self.assertTrue(parser.summarize(damaged)[1])
 
-    def test_final_count_rejects_zero_operations_and_lost_cleanup_tail(self):
+    def test_capture_integrity_survives_repaired_global_counters(self):
         log = self.run_probe()
-        stripped = '\n'.join(s for s in log.splitlines() if ' op ' not in s)
-        self.assertTrue(parser.summarize(stripped)[1])
-        # Even a zero-valued checkpoint cannot bless an empty capture.
-        stripped = re.sub(r'final_seq \d+ operation_count \d+', 'final_seq 0 operation_count 0', stripped)
-        self.assertTrue(parser.summarize(stripped)[1])
-        final_seq = int(re.search(r'final_seq (\d+)', log)[1])
-        lost_tail = '\n'.join(s for s in log.splitlines() if f' seq {final_seq} ' not in s)
-        self.assertTrue(parser.summarize(lost_tail)[1])
-        # Cleanup is required independently of the advertised count.
-        lost_tail = re.sub(r'final_seq \d+ operation_count \d+',
-                          f'final_seq {final_seq-1} operation_count {final_seq-1}', lost_tail)
-        self.assertTrue(parser.summarize(lost_tail)[1])
+        for fragment in ('target hid_samples role samples when after',
+                         'target hid_samples role scalar_b when before',
+                         'target sceMbusGetDeviceInfo_ role info when after',
+                         'op hid_calibration ', 'op hid_unregister ', 'op sceMbusEventDestroy '):
+            with self.subTest(fragment=fragment):
+                lines = log.splitlines()
+                lines.pop(next(i for i, line in enumerate(lines) if fragment in line))
+                self.assertTrue(parser.summarize(self.renumber('\n'.join(lines)))[1])
+        self.assertTrue(parser.summarize(log.replace('offset 192 total 10752', 'offset 0 total 10752', 1))[1])
+        self.assertTrue(parser.summarize(log.replace('total 10752', 'total 120', 1))[1])
+        self.assertTrue(parser.summarize(log.replace('capacity 16384', 'capacity 512', 1))[1])
 
     @staticmethod
     def renumber(log):
@@ -162,24 +241,12 @@ class Probe(unittest.TestCase):
                                     if not (f'phase {phase} stage {stage} event {event}' in s))
                 self.assertTrue(parser.summarize(damaged)[1])
 
-    def test_missing_scope_skips_and_false_handle_skip_rejected(self):
-        log = self.run_probe()
-        damaged = '\n'.join(s for s in log.splitlines() if 'event skip' not in s)
-        self.assertTrue(parser.summarize(damaged)[1])
-        lines = log.splitlines()
-        i = next(i for i, s in enumerate(lines) if 'phase cross stage hold event window_begin' in s)
-        fake = lines[i].split('event window_begin')[0] + 'event skip detail pad_handle_unavailable'
-        lines.insert(i+1, fake)
-        self.assertTrue(parser.summarize('\n'.join(lines))[1])
-
-    def test_measurement_outside_window_and_short_pause_rejected(self):
+    def test_measurement_outside_window_rejected(self):
         log = self.run_probe()
         lines = log.splitlines()
         i = next(i for i, s in enumerate(lines) if 'phase cross stage hold ' in s and ' op ' in s)
         lines[i] = re.sub(r'start_us \d+', 'start_us 0', lines[i])
         self.assertTrue(parser.summarize('\n'.join(lines))[1])
-        self.assertTrue(parser.summarize(log.replace('stage reader_pause event window_begin',
-                                                     'stage late_first event window_begin'))[1])
 
 if __name__ == '__main__':
     unittest.main()
