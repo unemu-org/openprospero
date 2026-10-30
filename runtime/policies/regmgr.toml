@@ -16,6 +16,9 @@
 #            current value measured on the surveyed console: zero/empty for 329 of 332; the
 #            three exceptions carry `current` with the measured value.
 #   source   "measured" (survey), "assumed: <why>", "synthetic: <why>" or "excluded: <why>".
+# USER templates additionally have slots = 16, a numbered fixture anchor and
+# separate current_source. Their explicit current = "unavailable" never implies
+# zero: the current getter returns PRM_REGID until original userspace writes it.
 # Integers are hex strings (little-endian u32 as the getter returns them); strings are the
 # bytes up to NUL; binaries are hex, trailing zeros omitted and implied up to size.
 
@@ -5435,3 +5438,2603 @@ type = "int"
 size = 4
 initial = "marker"
 source = "measured"
+
+# USER template initials: op-hdt.10, two identical retail captures (74c13d6).
+# MEASURED: canonical slot-1 initial bytes, fixture anchors below. READ: types,
+# capacities and 16-slot stride from the original bulk loader/Registry metadata.
+# ASSUMED: template reuse in intermediate slots and fresh currents; no current
+# user records were read. Marker current baselines stay unavailable until written.
+# All byte templates have exact zero or padded-marker shapes; none is invented.
+# The existing compiler expands slots to explicit bounded entries/overlay offsets.
+
+[[key]]
+id = "0x07800100"
+name = "USER_01_16_user_id"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=4"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800200"
+name = "USER_01_16_user_name"
+type = "str"
+size = 17
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=5"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800300"
+name = "USER_01_16_passcode"
+type = "str"
+size = 16
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=6"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800400"
+name = "USER_01_16_auto_login"
+type = "int"
+size = 4
+slots = 16
+initial = "marker"
+current = "unavailable"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=7"
+current_source = "assumed: marker has no approved fresh current baseline"
+
+[[key]]
+id = "0x07800700"
+name = "USER_01_16_notification"
+type = "int"
+size = 4
+slots = 16
+initial = "0xfffffbff"
+current = "0xfffffbff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=8"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07801000"
+name = "USER_01_16_notifi_behavior"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=9"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07801a00"
+name = "USER_01_16_feature_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=10"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800900"
+name = "USER_01_16_last_login_orde"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=11"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800800"
+name = "USER_01_16_login_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=12"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800f00"
+name = "USER_01_16_user_status"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000002"
+current = "0x00000002"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=13"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07807801"
+name = "USER_01_16_REMOTEPLAY_rp_enable"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=14"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07804000"
+name = "USER_01_16_account_remarks"
+type = "str"
+size = 32
+slots = 16
+initial = "marker"
+current = "unavailable"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=15"
+current_source = "assumed: marker has no approved fresh current baseline"
+
+[[key]]
+id = "0x07800a00"
+name = "USER_01_16_discplayer_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=16"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800b00"
+name = "USER_01_16_friend_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=17"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07801100"
+name = "USER_01_16_friend_cllf"
+type = "bin"
+size = 8
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=18"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780e401"
+name = "USER_01_16_SAVEDATA_sort"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=19"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780e402"
+name = "USER_01_16_SAVEDATA_auto_upload"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=20"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780e403"
+name = "USER_01_16_SAVEDATA_tutorial_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=21"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780d001"
+name = "USER_01_16_FACE_RECOG_register_count"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=22"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780d002"
+name = "USER_01_16_FACE_RECOG_delete_count"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=23"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780d101"
+name = "USER_01_16_VOICE_RECOG_tutorial_state"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=24"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780d102"
+name = "USER_01_16_VOICE_RECOG_last_used_osk"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=25"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800d00"
+name = "USER_01_16_app_sort_order"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=26"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07806401"
+name = "USER_01_16_TOPMENU_limit_item"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=27"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07806402"
+name = "USER_01_16_TOPMENU_tutorial_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=28"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07806403"
+name = "USER_01_16_TOPMENU_notificatn_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=29"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800e00"
+name = "USER_01_16_created_version"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=30"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b003"
+name = "USER_01_16_NP_age_verified"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=31"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b004"
+name = "USER_01_16_NP_auth_error_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=32"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b00b"
+name = "USER_01_16_NP_acct_upg_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=33"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800500"
+name = "USER_01_16_account_id"
+type = "bin"
+size = 8
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=34"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b00c"
+name = "USER_01_16_NP_online_id"
+type = "str"
+size = 17
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=35"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b008"
+name = "USER_01_16_NP_offl_account_id"
+type = "str"
+size = 37
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=36"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b001"
+name = "USER_01_16_NP_fake_plus"
+type = "int"
+size = 4
+slots = 16
+initial = "marker"
+current = "unavailable"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=37"
+current_source = "assumed: marker has no approved fresh current baseline"
+
+[[key]]
+id = "0x0780b007"
+name = "USER_01_16_NP_env"
+type = "str"
+size = 17
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=38"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b009"
+name = "USER_01_16_NP_sub_account"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=39"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b00a"
+name = "USER_01_16_NP_offl_acct_adult"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=40"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07800600"
+name = "USER_01_16_signin_id"
+type = "str"
+size = 65
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=41"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b002"
+name = "USER_01_16_NP_is_quick_signup"
+type = "int"
+size = 4
+slots = 16
+initial = "marker"
+current = "unavailable"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=42"
+current_source = "assumed: marker has no approved fresh current baseline"
+
+[[key]]
+id = "0x0780b005"
+name = "USER_01_16_NP_psnpw_for_debug"
+type = "str"
+size = 31
+slots = 16
+initial = "marker"
+current = "unavailable"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=43"
+current_source = "assumed: marker has no approved fresh current baseline"
+
+[[key]]
+id = "0x0780b00d"
+name = "USER_01_16_NP_np_id"
+type = "str"
+size = 65
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=44"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b00e"
+name = "USER_01_16_NP_country_code"
+type = "str"
+size = 3
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=45"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b00f"
+name = "USER_01_16_NP_language_code"
+type = "str"
+size = 6
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=46"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b010"
+name = "USER_01_16_NP_language_code_2"
+type = "str"
+size = 36
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=47"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b011"
+name = "USER_01_16_NP_date_of_birth"
+type = "str"
+size = 11
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=48"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b012"
+name = "USER_01_16_NP_age"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=49"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b013"
+name = "USER_01_16_NP_m_account_id"
+type = "str"
+size = 65
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=50"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a001"
+name = "USER_01_16_DEVICE_vol_geusb"
+type = "int"
+size = 4
+slots = 16
+initial = "0x0000000c"
+current = "0x0000000c"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=51"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a002"
+name = "USER_01_16_DEVICE_vol_genusb_id"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=52"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a003"
+name = "USER_01_16_DEVICE_vol_ds4_speaker"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000017"
+current = "0x00000017"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=53"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a004"
+name = "USER_01_16_DEVICE_vol_other"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000016"
+current = "0x00000016"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=54"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a006"
+name = "USER_01_16_DEVICE_vol_sidetone"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000003"
+current = "0x00000003"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=55"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a00c"
+name = "USER_01_16_DEVICE_vol_sidetone_mp"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=56"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a005"
+name = "USER_01_16_DEVICE_vibration"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=57"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a007"
+name = "USER_01_16_DEVICE_lightbar_bright"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=58"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a008"
+name = "USER_01_16_DEVICE_mouse_type"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=59"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a009"
+name = "USER_01_16_DEVICE_pointer_speed"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000004"
+current = "0x00000004"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=60"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a00a"
+name = "USER_01_16_DEVICE_hmu_brightness"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000020"
+current = "0x00000020"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=61"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a00b"
+name = "USER_01_16_DEVICE_hmu_zoom"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=62"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a00d"
+name = "USER_01_16_DEVICE_ipd_left"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=63"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a00e"
+name = "USER_01_16_DEVICE_ipd_right"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=64"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780a00f"
+name = "USER_01_16_DEVICE_hold_aout_dev"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=65"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808017"
+name = "USER_01_16_IME_arabic"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=66"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808001"
+name = "USER_01_16_IME_danish"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=67"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808002"
+name = "USER_01_16_IME_dutch"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=68"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808003"
+name = "USER_01_16_IME_english_uk"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=69"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808004"
+name = "USER_01_16_IME_english_us"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=70"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808005"
+name = "USER_01_16_IME_finnish"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=71"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808006"
+name = "USER_01_16_IME_french"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=72"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808018"
+name = "USER_01_16_IME_french_ca"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=73"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808007"
+name = "USER_01_16_IME_german"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=74"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808008"
+name = "USER_01_16_IME_italian"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=75"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808009"
+name = "USER_01_16_IME_japanese"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=76"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780800a"
+name = "USER_01_16_IME_korean"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=77"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780800b"
+name = "USER_01_16_IME_norwegian"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=78"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780800c"
+name = "USER_01_16_IME_polish"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=79"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780800d"
+name = "USER_01_16_IME_portuguese"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=80"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780800e"
+name = "USER_01_16_IME_portuguese_br"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=81"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780800f"
+name = "USER_01_16_IME_russian"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=82"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808010"
+name = "USER_01_16_IME_spanish"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=83"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808011"
+name = "USER_01_16_IME_spanish_la"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=84"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808012"
+name = "USER_01_16_IME_swedish"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=85"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808013"
+name = "USER_01_16_IME_sm_chinese"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=86"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808014"
+name = "USER_01_16_IME_tr_chinese_hk"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=87"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808015"
+name = "USER_01_16_IME_tr_chinese_tw"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=88"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808016"
+name = "USER_01_16_IME_turkish"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=89"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780801a"
+name = "USER_01_16_IME_czech"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=90"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780801f"
+name = "USER_01_16_IME_hungarian"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=91"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780801b"
+name = "USER_01_16_IME_greek"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=92"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780801e"
+name = "USER_01_16_IME_romanian"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=93"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808019"
+name = "USER_01_16_IME_thai"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=94"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780801d"
+name = "USER_01_16_IME_vietnamese"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=95"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780801c"
+name = "USER_01_16_IME_indonesian"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=96"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808020"
+name = "USER_01_16_IME_ukrainian"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=97"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808080"
+name = "USER_01_16_IME_auto_capital"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=98"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808081"
+name = "USER_01_16_IME_last_unit"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=99"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808082"
+name = "USER_01_16_IME_predictive_text"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=100"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808083"
+name = "USER_01_16_IME_pointer_mode"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=101"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808084"
+name = "USER_01_16_IME_init_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000002"
+current = "0x00000002"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=102"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07808085"
+name = "USER_01_16_IME_run_count"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=103"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07809001"
+name = "USER_01_16_KEYBOARD_japanese_input"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=104"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07809002"
+name = "USER_01_16_KEYBOARD_trchinese_input"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=105"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07809004"
+name = "USER_01_16_KEYBOARD_type"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000013"
+current = "0x00000013"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=106"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07809005"
+name = "USER_01_16_KEYBOARD_starting_time"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000010"
+current = "0x00000010"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=107"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07809006"
+name = "USER_01_16_KEYBOARD_repeat_time"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000004"
+current = "0x00000004"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=108"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c001"
+name = "USER_01_16_GLS_facebook_enable"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=109"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c002"
+name = "USER_01_16_GLS_twitter_enable"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=110"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c003"
+name = "USER_01_16_GLS_live_quality"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=111"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c012"
+name = "USER_01_16_GLS_live_quality2"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=112"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c013"
+name = "USER_01_16_GLS_live_quality3"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=113"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c023"
+name = "USER_01_16_GLS_live_quality4"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=114"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c02b"
+name = "USER_01_16_GLS_live_quality5"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=115"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c004"
+name = "USER_01_16_GLS_hide_camera"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=116"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c005"
+name = "USER_01_16_GLS_mute_microphone"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=117"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c006"
+name = "USER_01_16_GLS_bc_ui_layout"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=118"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c007"
+name = "USER_01_16_GLS_bc_channel"
+type = "str"
+size = 32
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=119"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c008"
+name = "USER_01_16_GLS_bc_service"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=120"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c009"
+name = "USER_01_16_GLS_disable_rec"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=121"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c00a"
+name = "USER_01_16_GLS_hide_rcv_msg"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=122"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c00b"
+name = "USER_01_16_GLS_access_token"
+type = "str"
+size = 41
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=123"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c00c"
+name = "USER_01_16_GLS_access_token2"
+type = "str"
+size = 41
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=124"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c00e"
+name = "USER_01_16_GLS_access_token3"
+type = "str"
+size = 128
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=125"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c00d"
+name = "USER_01_16_GLS_init_spectating"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=126"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c010"
+name = "USER_01_16_GLS_msg_filter_lvl"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=127"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c011"
+name = "USER_01_16_GLS_floating_msg"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=128"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c014"
+name = "USER_01_16_GLS_anon_user_id"
+type = "str"
+size = 32
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=129"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c015"
+name = "USER_01_16_GLS_lang_filter"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=130"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c016"
+name = "USER_01_16_GLS_cam_position"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=131"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c017"
+name = "USER_01_16_GLS_cam_size"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=132"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c018"
+name = "USER_01_16_GLS_cam_bg_filter"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=133"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c019"
+name = "USER_01_16_GLS_cam_effect"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=134"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c01a"
+name = "USER_01_16_GLS_cam_chroma_lvl"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=135"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c01b"
+name = "USER_01_16_GLS_cam_transparent"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=136"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c01c"
+name = "USER_01_16_GLS_cam_elim_lvl"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=137"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c01d"
+name = "USER_01_16_GLS_cam_reflect"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=138"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c01e"
+name = "USER_01_16_GLS_cam_depth_lvl"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=139"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c01f"
+name = "USER_01_16_GLS_cam_edge_lvl"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=140"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c041"
+name = "USER_01_16_GLS_bc_cmt"
+type = "str"
+size = 841
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=141"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c042"
+name = "USER_01_16_GLS_bc_cmt_color"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=142"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c020"
+name = "USER_01_16_GLS_cam_brightness"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=143"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c021"
+name = "USER_01_16_GLS_cam_contrast"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=144"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c022"
+name = "USER_01_16_GLS_hint_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=145"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c043"
+name = "USER_01_16_GLS_bc_title"
+type = "str"
+size = 601
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=146"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c026"
+name = "USER_01_16_GLS_bc_tags"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=147"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c027"
+name = "USER_01_16_GLS_tts_flags"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=148"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c028"
+name = "USER_01_16_GLS_tts_speed"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000063"
+current = "0x00000063"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=149"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c029"
+name = "USER_01_16_GLS_tts_pitch"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000063"
+current = "0x00000063"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=150"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c02a"
+name = "USER_01_16_GLS_tts_volume"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=151"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c025"
+name = "USER_01_16_GLS_lfps_sort_order"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=152"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c024"
+name = "USER_01_16_GLS_cam_crop"
+type = "bin"
+size = 8
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=153"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c02c"
+name = "USER_01_16_GLS_community_id"
+type = "str"
+size = 37
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=154"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c501"
+name = "USER_01_16_SHARE_status"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=155"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c506"
+name = "USER_01_16_SHARE_status2"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=156"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c502"
+name = "USER_01_16_SHARE_button_assign"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=157"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780bc01"
+name = "USER_01_16_FILEBROWSER_sort_title"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=158"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780bc02"
+name = "USER_01_16_FILEBROWSER_sort_content"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=159"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780bc03"
+name = "USER_01_16_FILEBROWSER_filter"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=160"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780bd01"
+name = "USER_01_16_FILESELECTOR_sort_title"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=161"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780bd02"
+name = "USER_01_16_FILESELECTOR_sort_content"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=162"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780bd03"
+name = "USER_01_16_FILESELECTOR_filter"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=163"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c504"
+name = "USER_01_16_SHARE_dm_ac_token"
+type = "str"
+size = 81
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=164"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c505"
+name = "USER_01_16_SHARE_dm_rf_token"
+type = "str"
+size = 81
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=165"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780dc01"
+name = "USER_01_16_THEME_entitlement_id"
+type = "str"
+size = 37
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=166"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780dc02"
+name = "USER_01_16_THEME_wave_color"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=167"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780dc03"
+name = "USER_01_16_THEME_is_home_shared"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=168"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780dc04"
+name = "USER_01_16_THEME_text_shadow"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=169"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780dc05"
+name = "USER_01_16_THEME_bgimg_wavecolor"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=170"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780dc06"
+name = "USER_01_16_THEME_bgimg_dimmer"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=171"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780dc07"
+name = "USER_01_16_THEME_bgimg_zoom"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000001"
+current = "0x00000001"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=172"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07806c01"
+name = "USER_01_16_ACCESSIBILITY_zoom"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=173"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07806c02"
+name = "USER_01_16_ACCESSIBILITY_keyremap_enable"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=174"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07806c03"
+name = "USER_01_16_ACCESSIBILITY_keyremap_data"
+type = "bin"
+size = 16
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=175"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07807c01"
+name = "USER_01_16_SHAREPLAY_framerate_host"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=176"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07807c02"
+name = "USER_01_16_SHAREPLAY_resolution_host"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=177"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07807c03"
+name = "USER_01_16_SHAREPLAY_flags"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=178"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c601"
+name = "USER_01_16_PARTY_setting_flags"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=179"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c602"
+name = "USER_01_16_PARTY_mute_list"
+type = "str"
+size = 512
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=180"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c603"
+name = "USER_01_16_PARTY_mute_list_a"
+type = "bin"
+size = 240
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=181"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780e001"
+name = "USER_01_16_EVENT_sort_event"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=182"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780e002"
+name = "USER_01_16_EVENT_sort_title"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=183"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780e003"
+name = "USER_01_16_EVENT_ui_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=184"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780e004"
+name = "USER_01_16_EVENT_calendar_type"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=185"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780e005"
+name = "USER_01_16_EVENT_filter_team_ev"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=186"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780c701"
+name = "USER_01_16_PLAYTOGETHER_flags"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=187"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780f801"
+name = "USER_01_16_SYSTEMLOGGER_haccid"
+type = "bin"
+size = 64
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=188"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780f803"
+name = "USER_01_16_SYSTEMLOGGER_haccid_clk_type"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=189"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780f802"
+name = "USER_01_16_SYSTEMLOGGER_haccid_ttl"
+type = "bin"
+size = 8
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=190"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780e101"
+name = "USER_01_16_TEAM_show_about_team"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=191"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b801"
+name = "USER_01_16_PBTC_flag"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=192"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b802"
+name = "USER_01_16_PBTC_mode"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=193"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b803"
+name = "USER_01_16_PBTC_tz_offset"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=194"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b804"
+name = "USER_01_16_PBTC_additional_time"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=195"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b805"
+name = "USER_01_16_PBTC_play_time"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=196"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b806"
+name = "USER_01_16_PBTC_play_time_lud"
+type = "bin"
+size = 8
+slots = 16
+initial = ""
+current = ""
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=197"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b807"
+name = "USER_01_16_PBTC_mon_duration"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=198"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b808"
+name = "USER_01_16_PBTC_mon_hours_start"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=199"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b809"
+name = "USER_01_16_PBTC_mon_hours_end"
+type = "int"
+size = 4
+slots = 16
+initial = "0x000005a0"
+current = "0x000005a0"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=200"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b80a"
+name = "USER_01_16_PBTC_tue_duration"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=201"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b80b"
+name = "USER_01_16_PBTC_tue_hours_start"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=202"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b80c"
+name = "USER_01_16_PBTC_tue_hours_end"
+type = "int"
+size = 4
+slots = 16
+initial = "0x000005a0"
+current = "0x000005a0"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=203"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b80d"
+name = "USER_01_16_PBTC_wed_duration"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=204"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b80e"
+name = "USER_01_16_PBTC_wed_hours_start"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=205"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b80f"
+name = "USER_01_16_PBTC_wed_hours_end"
+type = "int"
+size = 4
+slots = 16
+initial = "0x000005a0"
+current = "0x000005a0"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=206"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b810"
+name = "USER_01_16_PBTC_thu_duration"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=207"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b811"
+name = "USER_01_16_PBTC_thu_hours_start"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=208"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b812"
+name = "USER_01_16_PBTC_thu_hours_end"
+type = "int"
+size = 4
+slots = 16
+initial = "0x000005a0"
+current = "0x000005a0"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=209"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b813"
+name = "USER_01_16_PBTC_fri_duration"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=210"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b814"
+name = "USER_01_16_PBTC_fri_hours_start"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=211"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b815"
+name = "USER_01_16_PBTC_fri_hours_end"
+type = "int"
+size = 4
+slots = 16
+initial = "0x000005a0"
+current = "0x000005a0"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=212"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b816"
+name = "USER_01_16_PBTC_sat_duration"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=213"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b817"
+name = "USER_01_16_PBTC_sat_hours_start"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=214"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b818"
+name = "USER_01_16_PBTC_sat_hours_end"
+type = "int"
+size = 4
+slots = 16
+initial = "0x000005a0"
+current = "0x000005a0"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=215"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b819"
+name = "USER_01_16_PBTC_sun_duration"
+type = "int"
+size = 4
+slots = 16
+initial = "0xffffffff"
+current = "0xffffffff"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=216"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b81a"
+name = "USER_01_16_PBTC_sun_hours_start"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000000"
+current = "0x00000000"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=217"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x0780b81b"
+name = "USER_01_16_PBTC_sun_hours_end"
+type = "int"
+size = 4
+slots = 16
+initial = "0x000005a0"
+current = "0x000005a0"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=218"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"
+
+[[key]]
+id = "0x07805c07"
+name = "USER_01_16_PARENTAL_game_age_limit"
+type = "int"
+size = 4
+slots = 16
+initial = "0x00000015"
+current = "0x00000015"
+source = "measured"
+fixture = "tests/experiments/s27_regmgr_user_template.expected#seq=219"
+current_source = "assumed: fresh slot uses measured non-marker InitVal; retail current not measured"

@@ -149,7 +149,7 @@ class NativeTrace(unittest.TestCase):
             self.assertEqual(s24.main(), 0)
             self.assertTrue(run.call_args.args[0].pad_native_trace)
         script = Path(s24.HERE, 'syscore_guest.sh').read_text()
-        self.assertLess(script.index('pad_native_cleanup\nfi\n\necho "=== final ==="'),
+        self.assertLess(script.index('    pad_native_cleanup\nfi\n', script.index('waited=$t')),
                         script.index('cat "$R/pad-native-dt.txt" >> "$R/dt.txt"'))
         self.assertIn("echo '=== pad-native ==='", script)
         self.assertIn('pad-native', s24.SECTIONS)

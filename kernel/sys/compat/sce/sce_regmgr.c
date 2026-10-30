@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * 532: immutable initial/baseline policy with a bounded, volatile current
- * overlay per Sony jail tree. No file I/O or persistence. op-hdt.8;
- * evidence and provisional write semantics: docs/research/s27-home.md.
+ * overlay per Sony jail tree. No file I/O or persistence. op-hdt.8/10;
+ * evidence and provisional write semantics: docs/research/s27-user.md.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -29,9 +29,11 @@ static MALLOC_DEFINE(M_REGMGR, "sce_regmgr", "Volatile Sony registry");
 struct regmgr_domain {
 	struct mtx lock;
 	u_int refs;
-	bool present[SCE_REGMGR_OVERLAY_KEYS];
-	uint32_t current[SCE_REGMGR_OVERLAY_KEYS];
+	unsigned char present[(SCE_REGMGR_NPOLICIES + 7) / 8];
+	unsigned char current[SCE_REGMGR_LEGACY_BYTES + SCE_REGMGR_USER_BYTES];
 };
+_Static_assert(sizeof(struct regmgr_domain) <= 68 * 1024,
+    "bounded volatile registry domain");
 static int regmgr_slot;
 static volatile u_int regmgr_logged[3];
 
@@ -57,6 +59,14 @@ regmgr_domain(struct thread *td)
 	 * sandboxes share the top-level Sony jail's storage instance. */
 	while (pr != &prison0 && pr->pr_parent != &prison0)
 		pr = pr->pr_parent;
+	/* A retained existing domain needs no speculative 64 KiB allocation. */
+	mtx_lock(&pr->pr_mtx);
+	d = osd_jail_get(pr, regmgr_slot);
+	if (d != NULL)
+		refcount_acquire(&d->refs);
+	mtx_unlock(&pr->pr_mtx);
+	if (d != NULL)
+		return (d);
 	fresh = malloc(sizeof(*fresh), M_REGMGR, M_WAITOK | M_ZERO);
 	mtx_init(&fresh->lock, "sce_regmgr", NULL, MTX_DEF);
 	refcount_init(&fresh->refs, 1); /* OSD */
@@ -134,8 +144,10 @@ regmgr_read(struct thread *td, uint32_t id, u_int type, bool initial,
 	const struct sce_regmgr_policy *key;
 	struct regmgr_domain *d;
 	const unsigned char *data;
+	unsigned char snapshot[SCE_REGMGR_MAX_SIZE];
 	uint32_t special;
-	int index;
+	u_int index;
+	int offset;
 
 	if (value == NULL)
 		return (SCE_REGMGR_PARAM);
@@ -156,27 +168,34 @@ regmgr_read(struct thread *td, uint32_t id, u_int type, bool initial,
 	if (type != 0 && len < key->size)
 		return (SCE_REGMGR_PRM_SIZE);
 	data = initial ? key->initial : key->current;
-	index = sce_regmgr_overlay_index(id);
-	if (!initial && index >= 0 && type == 0 && key->size == 4) {
+	offset = sce_regmgr_overlay_offset(key);
+	if (!initial && offset >= 0) {
+		index = (u_int)(key - sce_regmgr_policies);
 		d = regmgr_domain(td);
-		memcpy(&special, data, sizeof(special));
 		mtx_lock(&d->lock);
-		if (d->present[index])
-			special = d->current[index];
+		if ((d->present[index / 8] & (1U << (index % 8))) != 0) {
+			memcpy(snapshot, d->current + offset, key->size);
+			data = snapshot;
+		} else if (data != NULL) {
+			memcpy(snapshot, data, key->size);
+			data = snapshot;
+		}
 		mtx_unlock(&d->lock);
 		regmgr_domain_drop(d);
-		data = (const unsigned char *)&special;
 	}
+	if (data == NULL)
+		return (SCE_REGMGR_PRM_REGID); /* No approved fresh current. */
 	return (copyout(data, value, key->size) == 0 ? 0 : SCE_REGMGR_COPYOUT);
 }
 
-/* READ libSceRegMgr@11.00#0x210: SetInt passes one four-byte input. Length and
- * error ordering are provisional; do not extend measured getter len rules.
+/* READ libSceRegMgr@11.00#0x210/0x2f0/0x3b0: typed setter inputs. Length,
+ * string terminator and error ordering are provisional; no getter len rules.
  * Prepare a snapshot only. The caller publishes after result copyout, so
  * neither an input fault nor an unwritable result changes current state. */
 static uint32_t
 regmgr_prepare(struct thread *td, struct orbis_regmgr_call_args *uap,
-    struct regmgr_domain **domain, int *index, uint32_t *current)
+    struct regmgr_domain **domain, const struct sce_regmgr_policy **pending,
+    unsigned char *current)
 {
 	const struct sce_regmgr_policy *key;
 
@@ -185,15 +204,27 @@ regmgr_prepare(struct thread *td, struct orbis_regmgr_call_args *uap,
 	key = regmgr_find((uint32_t)uap->id);
 	if (key == NULL)
 		return (SCE_REGMGR_PRM_REGID);
-	if (key->type != 0)
+	if (key->type != (u_int)(uap->op - 1) / 2)
 		return (SCE_REGMGR_PRM_TYPE);
-	*index = sce_regmgr_overlay_index(key->id);
-	if (*index < 0)
+	if (sce_regmgr_overlay_offset(key) < 0)
 		return (SCE_REGMGR_NOTSUPPORTED);
-	if (key->size != 4 || uap->len != key->size)
+	if (key->type == 1 ? (uap->len == 0 || uap->len > key->size) :
+	    (uap->len != key->size))
 		return (SCE_REGMGR_PRM_SIZE);
-	if (copyin(uap->value, current, sizeof(*current)) != 0)
+	memset(current, 0, key->size);
+	if (copyin(uap->value, current, uap->len) != 0)
 		return (SCE_REGMGR_COPYIN);
+	/* Store a canonical string, never caller padding following its NUL. */
+	if (key->type == 1) {
+		unsigned char *end = memchr(current, '\0', uap->len);
+		size_t used;
+
+		if (end == NULL)
+			return (SCE_REGMGR_PARAM);
+		used = end - current + 1;
+		memset(current + used, 0, key->size - used);
+	}
+	*pending = key;
 	*domain = regmgr_domain(td);
 	return (0);
 }
@@ -248,8 +279,11 @@ int
 sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
 {
 	struct regmgr_domain *d = NULL;
-	uint32_t status, current = 0;
-	int error, index = -1;
+	const struct sce_regmgr_policy *pending = NULL;
+	unsigned char current[SCE_REGMGR_MAX_SIZE];
+	uint32_t status;
+	u_int index;
+	int error;
 
 	/* Check the result channel first, before changing a value buffer. A
 	 * fault on the final status copy still returns EFAULT (ASSUMED). */
@@ -258,7 +292,9 @@ sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
 		return (error);
 	switch (uap->op) {
 	case 1:
-		status = regmgr_prepare(td, uap, &d, &index, &current);
+	case 3:
+	case 5:
+		status = regmgr_prepare(td, uap, &d, &pending, current);
 		break;
 	case 0x11:
 		/* READ libSceRegMgr@11.00#0xd90: IsInitOK returns the
@@ -292,7 +328,6 @@ sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
 	/* Preserve previous boot failure for r40's unsupported operations,
 	 * plus GetVersion on libkernel's start path. No effect is simulated. */
 	case 0:
-	case 5:
 	case 0x0b:
 	case 0x12:
 	case 0x16:
@@ -308,9 +343,11 @@ sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
 	error = copyout(&status, uap->result, sizeof(status));
 	if (d != NULL) {
 		if (error == 0) {
+			index = (u_int)(pending - sce_regmgr_policies);
 			mtx_lock(&d->lock);
-			d->current[index] = current;
-			d->present[index] = true;
+			memcpy(d->current + sce_regmgr_overlay_offset(pending),
+			    current, pending->size);
+			d->present[index / 8] |= 1U << (index % 8);
 			mtx_unlock(&d->lock);
 		}
 		regmgr_domain_drop(d);

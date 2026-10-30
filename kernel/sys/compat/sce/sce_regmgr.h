@@ -13,17 +13,18 @@
 #define SCE_REGMGR_COPYIN         0x800d020fU
 #define SCE_REGMGR_COPYOUT        0x800d0210U
 #define SCE_REGMGR_NOTSUPPORTED   0x800d0219U
+#define SCE_REGMGR_NO_OVERLAY     0xffffffffU
 
 struct sce_regmgr_policy {
 	uint32_t id;
 	uint16_t type, size;
-	uint32_t marker;
+	uint32_t marker, user_offset;
 	const unsigned char *initial, *current;
 };
 
 /* Owner decision 2026-10-30: volatile current-value writes only. IDs reached
  * by eula2 setup (s27-home.md); type/size/defaults remain in the policy.
- * No user-slot entry is admitted without a sourced template default. */
+ * Measured USER templates additionally carry compiler-bounded offsets. */
 static const uint32_t sce_regmgr_overlay_ids[] = {
 	0x02040000U, /* SYSTEM_initialize */
 	0x23010000U, 0x23020000U, 0x23030000U, /* BD menu/sound/caption */
@@ -41,6 +42,19 @@ sce_regmgr_overlay_index(uint32_t id)
 		if (sce_regmgr_overlay_ids[i] == id)
 			return ((int)i);
 	return (-1);
+}
+
+#define SCE_REGMGR_LEGACY_BYTES (SCE_REGMGR_OVERLAY_KEYS * 4)
+
+static inline int
+sce_regmgr_overlay_offset(const struct sce_regmgr_policy *key)
+{
+	int index;
+
+	if (key->user_offset != SCE_REGMGR_NO_OVERLAY)
+		return ((int)(SCE_REGMGR_LEGACY_BYTES + key->user_offset));
+	index = sce_regmgr_overlay_index(key->id);
+	return (index < 0 ? -1 : index * 4);
 }
 
 /* READ: libSceRegMgr@11.00#0x16a7..0x16c8; padding is not initialized.

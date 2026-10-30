@@ -288,8 +288,8 @@ def check_experiment(r, title, rc_of, jexec, experiment):
     elif experiment == "regmgr_library":
         # This is a test of OpenProspero's policy, not a console-output fixture.
         with open(os.path.join(REPO, "runtime/policies/regmgr.toml"), "rb") as policy_file:
-            calls = 2 * len(tomllib.load(policy_file)["key"])
-        summary = f"<118>sce.regpolicy_summary completed {calls} edges 8 overlay 7 failures 0 ok 1"
+            calls = 2 * sum(key.get("slots", 1) for key in tomllib.load(policy_file)["key"])
+        summary = f"<118>sce.regpolicy_summary completed {calls} edges 8 overlay 7 users 2 failures 0 ok 1"
         r.check(log_check(experiment), log.count(summary) == 1 and
                 log.count("<118>run.begin regmgr_library") == 1 and
                 log.count(end_line(experiment)) == 1 and log.count(DONE) == 1 and DONE in log[-2:] and

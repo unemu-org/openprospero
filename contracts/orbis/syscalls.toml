@@ -1995,8 +1995,10 @@ class = "sony"
 # runtime/policies/regmgr.toml. ASSUMED missing-ID/type errors and unsupported ops;
 # docs/research/t2-regmgr.md, Kernel step 1. Owner decision 2026-10-30:
 # bounded, in-memory current-value overlay per Sony jail tree for seven reached
-# integer settings only; initial reads remain immutable. No persistence (op-hdt.9).
-# Setter size/error/commit rules are provisional. docs/research/s27-home.md.
+# integer settings and 216 measured USER templates across 16 slots (op-hdt.10);
+# typed int/string/binary currents, immutable InitVals, no persistence (op-hdt.9).
+# Marker USER currents remain unavailable until written. Setter size/error/commit
+# rules are provisional. docs/research/s27-home.md and docs/research/s27-user.md.
 # READ op 0x11 IsInitOK: result-word readiness of the available immutable policy;
 # zero ready status is our policy. docs/research/t3-system-error-dialog.md.
 status = "partial"

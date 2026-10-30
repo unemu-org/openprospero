@@ -12,6 +12,7 @@
 #endif
 #include <compat/sce/sce_regmgr.h>
 #include <compat/sce/sce_regmgr_policy.h>
+#include "regmgr_user_fixture.h"
 
 static void fill(unsigned char *p, unsigned n)
 {
@@ -49,6 +50,24 @@ static int find_module(void)
     return -1;
 }
 
+static unsigned user_call(void *ctx, unsigned op, unsigned id, void *value, unsigned long size)
+{
+    void **getter = ctx;
+    if (op == 1) {
+        const unsigned char *p = value;
+        unsigned word = (unsigned)p[0] | ((unsigned)p[1] << 8) |
+            ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+        return (unsigned)((int (*)(unsigned, int))getter[7])(id, (int)word);
+    }
+    if (op == 3 || op == 5)
+        return (unsigned)((int (*)(unsigned, const void *, ps4abi_size))getter[op == 3 ? 8 : 10])(
+            id, value, size);
+    unsigned index = op >= 7 ? op - 7 + 3 : op / 2 - 1;
+    if (op == 2 || op == 7)
+        return (unsigned)((int (*)(unsigned, int *))getter[index])(id, value);
+    return (unsigned)((int (*)(unsigned, void *, ps4abi_size))getter[index])(id, value, size);
+}
+
 void ps4abi_main(void)
 {
     typedef int (*load_fn)(const char *, ps4abi_size, const void *, unsigned, const void *, int *);
@@ -57,14 +76,15 @@ void ps4abi_main(void)
         "sceRegMgrGetInt", "sceRegMgrGetStr", "sceRegMgrGetBin",
         "sceRegMgrGetIntInitVal", "sceRegMgrGetStrInitVal", "sceRegMgrGetBinInitVal",
         "sceRegMgrNonSysGetStr", "sceRegMgrSetInt", "sceRegMgrSetStr",
-        "sceRegMgrIsInitOK"
+        "sceRegMgrIsInitOK", "sceRegMgrSetBin"
     };
-    void *getter[10] = {0};
+    void *getter[11] = {0};
+    struct reguser_snapshot snapshot;
     _Alignas(8) unsigned char buf[SCE_REGMGR_MAX_SIZE + 32];
     unsigned char numeric[17];
     static const char rejected[17] = "invalid";
     int saved[SCE_REGMGR_OVERLAY_KEYS] = {0};
-    unsigned completed = 0, failures = 0, edges = 0, overlay = 0;
+    unsigned completed = 0, failures = 0, edges = 0, overlay = 0, users = 0;
     int handle, start = -1;
     load_fn load = (load_fn)ps4abi_resolve("sceKernelLoadStartModule");
     sym_fn sym = (sym_fn)ps4abi_resolve("sceKernelDlsym");
@@ -73,16 +93,16 @@ void ps4abi_main(void)
     if (handle < 0)
         handle = load("/system/common/lib/libSceRegMgr.sprx", 0, 0, 0, 0, &start);
     if (handle < 0) goto done;
-    for (unsigned i = 0; i < 10; i++)
+    for (unsigned i = 0; i < 11; i++)
         if (sym(handle, names[i], &getter[i]) != 0 || !getter[i]) goto done;
     if (((int (*)(void))getter[9])() != 0) goto done;
     edges++;
     for (unsigned i = 0; i < SCE_REGMGR_OVERLAY_KEYS; i++)
         if (((int (*)(unsigned, int *))getter[0])(sce_regmgr_overlay_ids[i], &saved[i]) != 0)
             goto done;
+    if (!reguser_save(user_call, getter, &snapshot)) goto done;
     for (unsigned i = 0; i < SCE_REGMGR_NPOLICIES; i++) {
         const struct sce_regmgr_policy *p = &sce_regmgr_policies[i];
-        int slot = sce_regmgr_overlay_index(p->id);
         for (unsigned initial = 0; initial < 2; initial++) {
             int rc;
             fill(buf, sizeof buf);
@@ -91,9 +111,10 @@ void ps4abi_main(void)
                 rc = ((int (*)(unsigned, int *))fn)(p->id, (int *)(buf + 16));
             else
                 rc = ((int (*)(unsigned, void *, ps4abi_size))fn)(p->id, buf + 16, p->size);
-            const unsigned char *expected = initial ? p->initial : slot >= 0 ?
-                (const unsigned char *)&saved[slot] : p->current;
-            if (rc != 0 || !guards(buf, p->size) || !same(buf + 16, expected, p->size)) {
+            const unsigned char *expected = reguser_expected(&snapshot, p, initial);
+            if ((unsigned)rc != (expected ? 0 : SCE_REGMGR_PRM_REGID) ||
+                !guards(buf, expected ? p->size : 0) ||
+                (expected && !same(buf + 16, expected, p->size))) {
                 failures++;
                 ps4abi_record("regpolicy_failure", "id %08x initial %u rc %x", p->id, initial, (unsigned)rc);
                 goto done;
@@ -115,7 +136,7 @@ void ps4abi_main(void)
     }
     if ((unsigned)((int (*)(unsigned, int *))getter[0])(0x7802c801, 0) != SCE_REGMGR_PARAM) goto done;
     edges++;
-    /* Only reached, schema-backed integers are writable. */
+    /* Original non-USER write allowlist remains narrow. */
     if ((unsigned)((int (*)(unsigned, int))getter[7])(0x02020000, 7) != SCE_REGMGR_NOTSUPPORTED) goto done;
     edges++;
     if ((unsigned)((int (*)(unsigned, const char *, ps4abi_size))getter[8])(
@@ -141,15 +162,17 @@ void ps4abi_main(void)
     }
     for (unsigned i = 0; i < 16; i++) {
         int value = 0;
-        unsigned id = 0x07800100U + (i << 16);
+        unsigned id = 0x07801234U + (i << 16);
         if ((unsigned)((int (*)(unsigned, int *))getter[0])(id, &value) != SCE_REGMGR_PRM_REGID ||
             (unsigned)((int (*)(unsigned, int))getter[7])(id, 7) != SCE_REGMGR_PRM_REGID) {
             failures++; goto done;
         }
     }
+    if (!reguser_exercise(user_call, getter, &snapshot)) { failures++; goto done; }
+    users = 2;
 done:
-    ps4abi_record("regpolicy_summary", "completed %u edges %u overlay %u failures %u ok %d",
-        completed, edges, overlay, failures,
+    ps4abi_record("regpolicy_summary", "completed %u edges %u overlay %u users %u failures %u ok %d",
+        completed, edges, overlay, users, failures,
         completed == 2 * SCE_REGMGR_NPOLICIES && edges == 8 &&
-        overlay == SCE_REGMGR_OVERLAY_KEYS && failures == 0);
+        overlay == SCE_REGMGR_OVERLAY_KEYS && users == 2 && failures == 0);
 }

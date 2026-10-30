@@ -1,0 +1,55 @@
+reguser scope InitVal-only int ids 13 passes 2 raw_op 7 len 4
+reguser resolve int_initval 1 errno_accessor 1
+reguser path library id 02040000 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value 00000000 changed 1 before_ok 1 after_ok 1
+reguser path raw id 02040000 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000000 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 02040000 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value 00000000 changed 1 before_ok 1 after_ok 1
+reguser path raw id 02040000 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000000 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800100 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value ffffffff changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800100 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value ffffffff changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800100 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value ffffffff changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800100 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value ffffffff changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800800 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value 00000000 changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800800 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000000 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800800 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value 00000000 changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800800 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000000 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800f00 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value 00000002 changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800f00 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000002 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800f00 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value 00000002 changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800f00 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000002 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800400 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value 01100001 changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800400 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 01100001 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800400 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value 01100001 changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800400 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 01100001 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800900 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value 00000000 changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800900 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000000 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800900 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value 00000000 changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800900 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000000 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800e00 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value ffffffff changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800e00 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value ffffffff changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 07800e00 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value ffffffff changed 1 before_ok 1 after_ok 1
+reguser path raw id 07800e00 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value ffffffff changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0100 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value ffffffff changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0100 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value ffffffff changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0100 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value ffffffff changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0100 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value ffffffff changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0800 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value 00000000 changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0800 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000000 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0800 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value 00000000 changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0800 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000000 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0f00 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value 00000002 changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0f00 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000002 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0f00 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value 00000002 changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0f00 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000002 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0400 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value 01100001 changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0400 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 01100001 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0400 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value 01100001 changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0400 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 01100001 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0900 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value 00000000 changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0900 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000000 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0900 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value 00000000 changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0900 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value 00000000 changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0e00 pass 1 sentinel a5a5a5a5 attempted 1 rc 00000000 errno 0 value ffffffff changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0e00 pass 1 sentinel a5a5a5a5 op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value ffffffff changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser path library id 078f0e00 pass 2 sentinel 5a5a5a5a attempted 1 rc 00000000 errno 0 value ffffffff changed 1 before_ok 1 after_ok 1
+reguser path raw id 078f0e00 pass 2 sentinel 5a5a5a5a op 7 len 4 rax 0 cf 0 errno 0 result 00000000 value ffffffff changed 1 before_ok 1 after_ok 1 result_before_ok 1 result_after_ok 1
+reguser complete ids 13 library_records 26 raw_records 26

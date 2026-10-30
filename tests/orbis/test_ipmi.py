@@ -989,6 +989,82 @@ class IPMI(unittest.TestCase):
         self.assertEqual(timeout.value,0)
         self.call(0,5,session,error=errno.ENOENT);self.call(1,3,client);self.call(0,1,server)
 
+    def test_descriptor_list_size_flags_and_two_outputs_preserved(self):
+        # Authored peers exercise the READ AutoMounter transport shape, not
+        # its service behavior. Four is flags; the client itself supplies
+        # sixteen as the list size. Neither value may be scaled or swapped.
+        server,client,session=self.connected()
+        for actual in (0,16,64):
+            with self.subTest(actual=actual):
+                data=C.create_string_buffer(struct.pack('<QII',16,4,0x5aa55aa5))
+                ins=(Data*1)(Data(addr(data),16))
+                windows=[C.create_string_buffer(b'P'*16+b'\xa5'*n+b'S'*16,32+n)
+                         for n in (64,4)]
+                outs=(Buffer*2)(*(Buffer(addr(w)+16,n,0xffffffffffffffff)
+                                   for w,n in zip(windows,(64,4))))
+                method=C.c_int32(0x76543210)
+                invoke=Invoke(0x30022,1,2,0,addr(ins),addr(outs),addr(method),1,0)
+                future=self.pool.submit(self.call,1,0x320,client,invoke)
+                control,payload=self.receive(server)
+                expected=(struct.pack('<QIIII',0xffff100000000003,101,0x30022,1,2)+
+                          struct.pack('<I',16)+data.raw[:16]+struct.pack('<II',64,4))
+                self.assertEqual(len(expected),52)
+                self.assertEqual(payload,expected+b'\xa5'*(1024-len(expected)))
+                self.assertEqual(struct.unpack('<QIIQ',control[:24]),(120,0x8041,session,0))
+                # The original parser consumes the qword at input+0 as size,
+                # u32 at +8 as flags, and two capacities after the input.
+                self.assertEqual(struct.unpack_from('<QI',payload,28),(16,4))
+                self.assertEqual(struct.unpack_from('<II',payload,44),(64,4))
+                self.reply(session,(b'R'*actual,struct.pack('<I',0)),method=0)
+                self.assertEqual(future.result(2),0)
+                self.assertEqual(method.value,0)
+                self.assertEqual((outs[0].actual,outs[1].actual),(actual,4))
+                self.assertEqual(windows[0].raw,b'P'*16+b'R'*actual+b'\xa5'*(64-actual)+b'S'*16)
+                self.assertEqual(windows[1].raw,b'P'*16+b'\0'*4+b'S'*16)
+                self.assertEqual(tuple((b.data,b.capacity) for b in outs),
+                                 tuple((addr(w)+16,n) for w,n in zip(windows,(64,4))))
+
+    def test_user4_copyouts_in_an_owned_frame_image(self):
+        # MEASURED VM + READ frame geometry, not a retail transport oracle.
+        # Every advertised byte belongs to this allocation. The marker at
+        # list+32 models the caller's canary without corrupting a real frame.
+        server,client,session=self.connected()
+        for actual in (0,16,32,40,64):
+            with self.subTest(actual=actual):
+                arena=C.create_string_buffer(b'\xa5'*0x300,0x300)
+                base=addr(arena)
+                struct.pack_into('<QII',arena,0x158,16,4,0)
+                ins=Data.from_buffer(arena,0x1a0)
+                ins.data,ins.size=base+0x158,16
+                outs=(Buffer*2).from_buffer(arena,0x170)
+                outs[0]=Buffer(base+0x200,64,0xffffffffffffffff)
+                outs[1]=Buffer(base+0x1fc,4,0xffffffffffffffff)
+                struct.pack_into('<Q',arena,0x220,0x725349504d493034)
+                before=arena.raw
+                method=C.c_int32.from_buffer(arena,0x16c)
+                transport=C.c_int32.from_buffer(arena,0x7c)
+                invoke=Invoke(0x30022,1,2,0,addr(ins),addr(outs),addr(method),1,0)
+                future=self.pool.submit(self.lib.probe,1,0x320,client,
+                    C.byref(invoke),C.sizeof(invoke),C.byref(transport))
+                self.receive(server)
+                # Empty device count is application data. The server still
+                # supplies its explicit descriptor lengths independently.
+                answer=bytes(0x40+i for i in range(64))
+                data=C.create_string_buffer(answer,64)
+                count=U32(0)
+                reply=(Buffer*2)(Buffer(addr(data),64,actual),Buffer(addr(count),4,4))
+                self.call(0,0x232,session,Reply(0,2,addr(reply),1,0))
+                self.assertEqual(future.result(2),0)
+                expected=bytearray(before)
+                expected[0x200:0x200+actual]=answer[:actual]
+                for off,value,width in ((0x180,actual,8),(0x198,4,8),
+                        (0x1fc,0,4),(0x16c,0,4),(0x7c,0,4)):
+                    expected[off:off+width]=value.to_bytes(width,'little')
+                self.assertEqual(arena.raw,expected)
+                self.assertEqual(arena.raw[0x240:0x250],before[0x240:0x250])
+                self.assertEqual(arena.raw[0x220:0x228]==before[0x220:0x228],actual<=32)
+                self.assertEqual(arena.raw[0x228:0x240]==before[0x228:0x240],actual<=40)
+
     def test_console_record_windows_byte_for_byte(self):
         fixtures=console_records('s22_ipmi_all.app.expected')
         kinds=[struct.unpack_from('<I',c,8)[0] for c,p in fixtures]
@@ -1535,6 +1611,49 @@ class IPMI(unittest.TestCase):
         self.receive(server);self.call(0,0x212,client,C.c_int32(-7))
         self.assertEqual(future.result(2),0);self.assertEqual(hs.value,-7)
         self.call(0,1,server)
+
+    def test_nonnegative_connect_results_keep_real_session_usable(self):
+        # READ SceSysAvControl@11.00 +110c0..11315 returns the allocated
+        # client index (0..15); libSceAvSetting +936..942 accepts its sign.
+        # The transport must preserve that service result and connection.
+        server=self.create()
+        for answer in (0,1,15,0x7fffffff):
+            with self.subTest(answer=answer):
+                client=self.create(1,False)
+                f,hs,_=self.start_connect(client,timeout_us=None)
+                self.receive(server);session=self.session()
+                self.call(0,0x212,client,C.c_int32(answer))
+                self.assertEqual(f.result(2),0)
+                self.assertEqual(hs.value,answer)
+                # Original AV callback mask: sync descriptor method zero.
+                f,keep=self.start_invoke(client,(struct.pack('<I',8),),(),method=0)
+                self.wait_state(0,0)
+                self.receive(server);self.reply(session,(),method=0);f.result(2)
+                self.assertEqual(keep[4].value,0)
+                # Its tryGetMsg uses queue zero after the same handshake.
+                data=C.create_string_buffer(b'event');actual=U64(0)
+                self.call(1,0x252,client,(U64*4)(0,addr(data),addr(actual),5),
+                          error=errno.EAGAIN)
+                self.call(0,0x254,session,(U64*3)(0,addr(data),5))
+                self.call(1,0x252,client,(U64*4)(0,addr(data),addr(actual),5))
+                self.assertEqual((data.raw[:5],actual.value),(b'event',5))
+                self.call(0,5,session);self.call(1,3,client)
+        self.call(0,1,server)
+
+    def test_positive_accept_requires_session_and_fault_does_not_accept(self):
+        server,client=self.create(),self.create(1,False)
+        f,hs,_=self.start_connect(client)
+        self.receive(server)
+        self.call(0,0x212,client,C.c_int32(1),error=errno.EINVAL)
+        self.assertFalse(f.done());self.assertEqual(hs.value,0x76543210)
+        session=self.session()
+        self.call(0,0x212,client,C.c_int32(1),
+                  result_ptr=C.cast(C.c_void_p(1),C.POINTER(C.c_int32)),
+                  error=errno.EFAULT)
+        self.assertFalse(f.done());self.assertEqual(hs.value,0x76543210)
+        self.call(0,0x212,client,C.c_int32(1))
+        self.assertEqual(f.result(2),0);self.assertEqual(hs.value,1)
+        self.call(0,5,session);self.call(1,3,client);self.call(0,1,server)
 
     def test_server_death_while_client_in_320(self):
         server,client,session=self.connected()

@@ -48,6 +48,7 @@ class IPMIGuest(unittest.TestCase):
 
     def test_step8_needs_every_isolation_and_recovery_check(self):
         names=['ipmi8 eight sessions four dispatchers','ipmi8 reversed sync replies',
+               'ipmi8 nonnegative handshake results',
                'ipmi8 reversed async and isolated flags queues','ipmi8 teardown under load',
                'ipmi8 sync session isolation','ipmi8 exhaustion preserves outputs',
                'ipmi8 recovery and traffic isolation']

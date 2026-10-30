@@ -945,7 +945,11 @@ ipmi_connect(struct sce_ipmi_owner *o, struct ipmi_object *client,
 		error = ipmi_await(r, deadline);
 	}
 	hs = r->result;
-	if (error != 0 || hs != 0)
+	/* READ SceSysAvControl@11.00 +0x110c0..0x11315 returns a client
+	 * index 0..15 from onNewClient. libSceAvSetting +0x936..0x942
+	 * accepts a nonnegative handshake and keeps that index. It is a
+	 * service result, not a zero-only transport status. */
+	if (error != 0 || hs < 0)
 		ipmi_close(c, error != 0 ? error : ECONNRESET);
 	mtx_unlock(&d->lock);
 	if (error == 0)
@@ -1139,7 +1143,7 @@ ipmi_handshake(struct sce_ipmi_owner *o, struct ipmi_object *client,
 		    && r->state == IPMI_DELIVERED)
 			break;
 	if (r == NULL) { error = ENOENT; goto out; }
-	if (op == 0x212 && answer == 0 && c->session == NULL) {
+	if (op == 0x212 && answer >= 0 && c->session == NULL) {
 		error = EINVAL;
 		goto out;
 	}
@@ -1149,8 +1153,8 @@ ipmi_handshake(struct sce_ipmi_owner *o, struct ipmi_object *client,
 	mtx_lock(&d->lock);
 	if (error == 0 && r->state == IPMI_DELIVERED) {
 		if (op == 0x212)
-			c->established = answer == 0;
-		if (op == 0x212 && answer == 0)
+			c->established = answer >= 0;
+		if (op == 0x212 && answer >= 0)
 			client->peer_lost = false;
 		ipmi_finish(r, 0, answer);
 		ipmi_unpublish_request(r);

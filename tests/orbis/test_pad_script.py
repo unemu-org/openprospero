@@ -164,7 +164,7 @@ sleep() { :; }
         self.assertLess(guest.index('JID=$(jls'), guest.index('kldload /mnt/s24_pad_test.ko'))
         self.assertLess(guest.index('kldload /mnt/s24_pad_test.ko'), guest.index('jexec -d $W sony $PROG'))
         self.assertLess(guest.index('PAD_START=${pad_clock##*:}'), guest.index('jexec -d $W sony $PROG'))
-        self.assertIn('trap \'pad_native_cleanup; pad_cleanup\' EXIT', guest)
+        self.assertIn('trap \'observer_cleanup; pad_native_cleanup; pad_cleanup\' EXIT', guest)
         self.assertLess(guest.index('kill $D; wait $D'), guest.index('pad_cleanup || exit 1'))
         self.assertIn('pad-script', s24.SECTIONS)
         subprocess.run(['sh', '-n', '-c', pad_script.guest_script(pad_script.parse('0:attach', 1))], check=True)

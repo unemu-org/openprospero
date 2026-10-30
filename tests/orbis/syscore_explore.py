@@ -51,6 +51,10 @@ extension. Its raw trace and the existing klog observers remain private.
 --pad-script with --pad-module adds a test-only native producer bound to the
 existing exact sony prison. Steps use absolute monotonic deadlines from the
 main Sony launch and are recorded in pad-script.txt and the summary's script.
+--observer FILE --observer-at SECONDS --observer-target NAME adds one bounded
+DTrace capture at absolute guest monotonic uptime. The first live exact-name
+process in the Sony jail and its initial thread are passed as $1/$2. Output
+and diagnostics reach observer.txt before final snapshots and bulk log export.
 
 Firmware and results stay outside the repository (ADR-000).
 """
@@ -200,7 +204,56 @@ def image(a):
 
 
 RETAIL_CPU = "EPYC-Rome,family=22,model=19,stepping=1"
-SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files", "stacks", "teardown", "pad-script", "pad-native")
+SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files", "stacks", "teardown", "pad-script", "pad-native", "observer")
+
+
+def observer_config(a):
+    """Snapshot an optional authored script; no observer is staged by default."""
+    path = getattr(a, "observer", None)
+    at = getattr(a, "observer_at", None)
+    target = getattr(a, "observer_target", None)
+    duration = getattr(a, "observer_duration", None)
+    if path is None:
+        if any(value is not None for value in (at, target, duration)):
+            raise ValueError("--observer-at/--observer-target/--observer-duration require --observer")
+        return None
+    if at is None or not 0 <= at <= 86400:
+        raise ValueError("--observer requires --observer-at in 0..86400 seconds of guest uptime")
+    if not target or not re.fullmatch(r"[A-Za-z0-9_.-]{1,63}", target):
+        raise ValueError("--observer requires --observer-target as an exact process basename (1..63 characters)")
+    duration = 90 if duration is None else duration
+    if not 1 <= duration <= 600:
+        raise ValueError("--observer-duration must be in 1..600 seconds")
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise ValueError(f"--observer must name a regular file: {path}")
+    try:
+        with path.open("rb") as source:
+            data = source.read(256 * 1024 + 1)
+    except OSError as error:
+        raise ValueError(f"cannot read --observer: {error}") from error
+    if not data or len(data) > 256 * 1024 or b"\0" in data:
+        raise ValueError("--observer must be nonempty D source, at most 256 KiB, without NULs")
+    return dict(path=path, at=at, target=target, duration=duration, data=data)
+
+
+def stage_observer(config, iso_dir):
+    if config is None:
+        return ""
+    (iso_dir / "observer.d").write_bytes(config["data"])
+    return (f"OBSERVER=1\nOBSERVER_AT={config['at']}\n"
+            f"OBSERVER_TARGET={shlex.quote(config['target'])}\n"
+            f"OBSERVER_DURATION={config['duration']}\n")
+
+
+def receive_observer(channel, directory, deadline):
+    """Persist the small early section even if later bulk export times out."""
+    channel.expect(r"(?m)^S24-OBSERVER-EXPORT-END\r?$", max(0, deadline - time.monotonic()))
+    section = result_sections(channel.buf.decode("utf-8", "replace").replace("\r", ""),
+                              decode_trace=False).get("observer")
+    if section is None:
+        raise RuntimeError("observer export marker without its section")
+    (directory / "observer.txt").write_text(section)
 
 
 def pad_config(a):
@@ -320,7 +373,7 @@ def result_sections(text, *, decode_trace=True):
     return sections
 
 
-def guest_status(exit_code, transcript):
+def guest_status(exit_code, transcript, *, observer_required=False):
     """Success requires bounded cleanup and an intact DTrace observation."""
     if exit_code:
         return f"guest script failed with exit {exit_code}; see setup.txt and results.log"
@@ -330,7 +383,14 @@ def guest_status(exit_code, transcript):
         return "guest teardown incomplete; see teardown.txt and results.log"
     # Inspect observer stderr only: firmware text can mention unrelated errors,
     # and normal buffer-size notices do not invalidate the measurement.
-    diagnostics = result_sections(transcript, decode_trace=False).get("trace_stderr", "")
+    sections = result_sections(transcript, decode_trace=False)
+    if observer_required or "observer" in sections:
+        observation = sections.get("observer", "")
+        if (not re.search(r"^observer-worker-status=0 phase=complete$", observation, re.M) or
+                "S24-OBSERVER-EXPORT-END\n" not in observation or re.search(
+                    r"^dtrace:.*\b(?:drops?|error|fault|aborted|failed)\b", observation, re.M | re.I)):
+            return "additional observer incomplete; see observer.txt and results.log"
+    diagnostics = sections.get("trace_stderr", "")
     if re.search(r"^dtrace:.*\b(?:drops?|error|fault|aborted|failed)\b",
                  diagnostics, re.M | re.I):
         return "DTrace observation incomplete; see trace.txt and results.log"
@@ -452,6 +512,7 @@ def run(a):
     no_draw = nodraw_config(a)
     mode, prog, launch_paths = launch_config(a)
     pad_steps = pad_config(a)
+    observer = observer_config(a)
     native_pad = getattr(a, 'pad_native_trace', False)
     fw = Path(a.firmware).expanduser()
     img = Path(getattr(a, "image", None) or Path(a.out, "image", "openprospero.qcow2"))
@@ -463,6 +524,12 @@ def run(a):
     iso_dir.mkdir(parents=True)
     shutil.copy2(os.path.join(HERE, "syscore_guest.sh"), iso_dir / "guest.sh")
     shutil.copy2(os.path.join(HERE, "syscore_stacks.sh"), iso_dir / "stacks.sh")
+    observer_conf = stage_observer(observer, iso_dir)
+    if observer:
+        (d / "observer-plan.json").write_text(json.dumps(dict(
+            source=str(observer["path"]), sha256=hashlib.sha256(observer["data"]).hexdigest(),
+            at_uptime_seconds=observer["at"], target=observer["target"],
+            duration_seconds=observer["duration"]), indent=2) + "\n")
     if native_pad:
         pad_native_trace.write(iso_dir, fw)
         shutil.copy2(Path(HERE, 'pad_native_guest.sh'), iso_dir / 'pad-native-guest.sh')
@@ -508,6 +575,7 @@ def run(a):
         config.write(f"GNM_PAYLOAD={int(getattr(a, 'gnm_payload', True))}\n")
         config.write(f"PAD_SCRIPT={int(bool(pad_steps))}\n")
         config.write(f"PAD_NATIVE_TRACE={int(native_pad)}\n")
+        config.write(observer_conf)
     iso = d / "guest.iso"
     subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(iso), str(iso_dir)],
                    check=True)
@@ -558,9 +626,13 @@ def run(a):
             c.expect(r"root@[^ ]+:~ # ", 120)
             c.send(ISO_MOUNT + " && sh /mnt/guest.sh > /dev/cuau1 2>&1;"
                    " echo S24-GUEST-EXIT=$?\r")
-            exited = c.expect(r"S24-GUEST-EXIT=(\d+)", a.wait + 900)
+            deadline = time.monotonic() + a.wait + 900
+            if observer:
+                receive_observer(ch, d, deadline)
+            exited = c.expect(r"S24-GUEST-EXIT=(\d+)", max(0, deadline - time.monotonic()))
             ch.expect(r"=== end ===", 60)
-            status = guest_status(int(exited.group(1)), ch.buf.decode("utf-8", "replace").replace("\r", ""))
+            status = guest_status(int(exited.group(1)), ch.buf.decode("utf-8", "replace").replace("\r", ""),
+                                  observer_required=bool(observer))
             if backend and backend.process.poll() is not None:
                 status = "opgpu backend exited during observation; see opgpu-backend.log"
             c.send("poweroff\r")
@@ -646,6 +718,10 @@ def main():
     r.add_argument("--firmware", default=os.environ.get(
         "OP_PS4_FW", os.path.expanduser("~/src/orbkit-dev/obj/ps4fw-11.00/11.00")))
     r.add_argument("--wait", type=int, default=60)
+    r.add_argument("--observer", type=Path, help="additional authored DTrace script (at most 256 KiB); disabled by default")
+    r.add_argument("--observer-at", type=int, help="earliest activation at absolute guest DTrace monotonic uptime, seconds (0..86400)")
+    r.add_argument("--observer-target", help="exact process basename in the Sony jail; oldest live match, initial thread; passed as PID/TID")
+    r.add_argument("--observer-duration", type=int, help="capture timeout in seconds (1..600, default 90); also bounded by --wait")
     r.add_argument("--gnm-payload", action=argparse.BooleanOptionalAction, default=True,
                    help="bounded GnmCompositor Unix stream hex capture (default on; "
                         "--no-gnm-payload disables it; 64 bytes/op, 16 KiB/connection, "
@@ -678,6 +754,7 @@ def main():
             launch_config(a)
             nodraw_config(a)
             pad_config(a)
+            observer_config(a)
         except ValueError as error:
             ap.error(str(error))
     if a.private_lock:

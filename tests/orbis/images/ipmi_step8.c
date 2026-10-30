@@ -37,7 +37,8 @@ static void dispatch(void *arg)
             struct sce_ipmi_session_config cfg={16,0};
             struct sce_ipmi_session a={0xffff100000001000UL+i,PTR(&cfg)};
             require(!call(4,-1,&a,16,&sessions[i]));clients[i]=c.kid;
-            int zero=0;require(!op(0x212,c.kid,&zero,4));
+            /* READ AV onNewClient returns an index, including positive ones. */
+            int answer=(int)i;require(!op(0x212,c.kid,&answer,4));
         } else {
             if(phase==1)require(c.kind==0x8041 && word(data+12)==0x810000+slot(c.kid));
             else {
@@ -138,8 +139,9 @@ static int client(void)
         struct sce_ipmi_create a={0xffff100000002000UL+i,PTR(name),PTR(&cfg)};
         require(!call(2,-1,&a,24,&clients[i]));unsigned timeout=2000000;int hs=SENTINEL;
         struct sce_ipmi_connect c={PTR(&i),4,PTR(&hs),PTR(&timeout)};
-        require(!op(0x400,clients[i],&c,32) && !hs);
+        require(!op(0x400,clients[i],&c,32) && hs==(int)i);
     }
+    check(1,"ipmi8 nonnegative handshake results");
     completed=0;for(unsigned i=0;i<N;i++){ctids[i]=0;spawn(i,invoke);}join(N);
     check(1,"ipmi8 sync session isolation");
     for(unsigned i=0;i<N;i++){submit(i,0,0);submit(i,1,0);submit(i,0,1);}

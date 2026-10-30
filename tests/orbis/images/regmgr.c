@@ -9,6 +9,7 @@ typedef u64 uint64_t;
 #define __offsetof __builtin_offsetof
 #include <compat/sce/sce_regmgr.h>
 #include <compat/sce/sce_regmgr_policy.h>
+#include "regmgr_user_fixture.h"
 static int fails;
 
 static void check(int ok, const char *name)
@@ -41,8 +42,19 @@ static int call(int op, uint32_t id, void *buf, u64 len, uint32_t want)
     return !f && r == 0 && result[1] == want && result[0] == 0x13579bdf && result[2] == 0x2468ace0;
 }
 
+static unsigned user_call(void *ctx, unsigned op, unsigned id, void *value, unsigned long size)
+{
+    uint32_t result[3] = {0x13579bdf, 0x5a5aa55a, 0x2468ace0};
+    int cf;
+    (void)ctx;
+    i64 rc = sc6(532, op, id, (i64)&result[1], (i64)value, size, 0, &cf);
+    return cf || rc || result[0] != 0x13579bdf || result[2] != 0x2468ace0 ?
+        0xffffffffU : result[1];
+}
+
 int main(void)
 {
+    struct reguser_snapshot snapshot;
     unsigned char buf[SCE_REGMGR_MAX_SIZE + 32];
     uint32_t saved[SCE_REGMGR_OVERLAY_KEYS] = {0};
     check(call(0x11, 0, 0, 0, 0) && call(0x11, 0, 0, 0, 0),
@@ -50,16 +62,17 @@ int main(void)
     int ok = 1;
     for (unsigned i = 0; i < SCE_REGMGR_OVERLAY_KEYS; i++)
         ok &= call(2, sce_regmgr_overlay_ids[i], &saved[i], 4, 0);
+    ok &= reguser_save(user_call, 0, &snapshot);
+    check(ok, "532 snapshot all available currents before VM-only registry checks");
+    if (!ok) return 1;
     for (unsigned i = 0; i < SCE_REGMGR_NPOLICIES; i++) {
         const struct sce_regmgr_policy *p = &sce_regmgr_policies[i];
-        int slot = sce_regmgr_overlay_index(p->id);
         for (int initial = 0; initial < 2; initial++) {
             fill(buf, sizeof buf);
+            const unsigned char *expected = reguser_expected(&snapshot, p, initial);
             ok &= call(initial ? 7 + p->type : 2 + 2 * p->type,
-                       p->id, buf + 16, p->size, 0);
-            const unsigned char *expected = initial ? p->initial : slot >= 0 ?
-                (const unsigned char *)&saved[slot] : p->current;
-            ok &= same(buf + 16, expected, p->size);
+                       p->id, buf + 16, p->size, expected ? 0 : SCE_REGMGR_PRM_REGID);
+            ok &= expected ? same(buf + 16, expected, p->size) : untouched(buf, sizeof buf);
             ok &= untouched(buf, 16) && untouched(buf + 16 + p->size, sizeof buf - 16 - p->size);
         }
     }
@@ -105,11 +118,13 @@ int main(void)
     ok = call(1, 0x02020000, buf, 4, SCE_REGMGR_NOTSUPPORTED);
     ok &= call(3, 0x19800000, buf, 17, SCE_REGMGR_NOTSUPPORTED) && untouched(buf, sizeof buf);
     for (unsigned i = 0; i < 16; i++) {
-        uint32_t id = 0x07800100U + (i << 16);
+        uint32_t id = 0x07801234U + (i << 16);
         ok &= call(1, id, buf, 4, SCE_REGMGR_PRM_REGID) &&
             call(2, id, buf, 4, SCE_REGMGR_PRM_REGID) && untouched(buf, sizeof buf);
     }
-    check(ok, "532 unapproved writes and missing user-template defaults remain errors");
+    check(ok, "532 unapproved writes and unknown USER fields remain errors");
+    check(reguser_exercise(user_call, 0, &snapshot),
+          "532 two typed USER slots read back, retain initials, reject faults and restore currents");
     check(fails == 0, "Orbis volatile registry overlay");
     return fails != 0;
 }

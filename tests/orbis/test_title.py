@@ -213,15 +213,17 @@ class Step(unittest.TestCase):
 
     def test_regmgr_policy_oracle_requires_complete_unique_success(self):
         with open(Path(run.REPO, "runtime/policies/regmgr.toml"), "rb") as policy_file:
-            calls = 2 * len(tomllib.load(policy_file)["key"])
+            calls = 2 * sum(key.get("slots", 1) for key in tomllib.load(policy_file)["key"])
         good = ["<118>run.begin regmgr_library",
-                f"<118>sce.regpolicy_summary completed {calls} edges 8 overlay 7 failures 0 ok 1",
+                f"<118>sce.regpolicy_summary completed {calls} edges 8 overlay 7 users 2 failures 0 ok 1",
                 title_guest.DONE, "<118>run.end regmgr_library"]
         for log, want in ((good, True), (good[1:], False), (good[:-1], False),
                           (good[:2] + good[1:], False),
                           ([x.replace("edges 8", "edges 7") for x in good], False),
                           ([x.replace("overlay 7", "overlay 0") for x in good], False),
                           ([x.replace("overlay 7 ", "") for x in good], False),
+                          ([x.replace("users 2 ", "") for x in good], False),
+                          ([x.replace("users 2", "users 1") for x in good], False),
                           ([x.replace(f"completed {calls}", f"completed {calls - 1}") for x in good], False),
                           ([x.replace("ok 1", "ok 0") for x in good], False)):
             r = run.Run(None)

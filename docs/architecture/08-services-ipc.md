@@ -309,3 +309,18 @@ its sandboxes; initial values stay immutable and there is no persistence (op-hdt
 2026-10-30 (home6): DB recovery completes, the original setup again reaches "Your PS4 is Ready", and
 after Start Now ShellUI loads TopMenu; AutoLogin finds no user and LoginMgr posts SelectUser, where
 ShellUI stalls (next step: user creation).
+
+**Amendment 2026-10-30 (op-hdt.10, `docs/research/s27-user.md`, retail experiments
+`tests/experiments/s27_regmgr_user_initval.expected`, `s27_regmgr_user_template.expected`,
+`s27_ipmi_output_extent.expected`):** RegMgr carries the measured USER template for 16 slots
+(216 fields; integer, string and binary initial values MEASURED through the original getters and
+raw 532), and the bounded in-memory overlay holds their per-slot current values. Initial values
+stay immutable; a field whose initial value is the marker has no current value until UserService
+writes it; unknown ids still return `PRM_REGID`. With it the original UserService creates the first
+user (live S24 user1, 2026-10-30). An IPMI connect reply that is nonnegative is the server's client
+index, not a rejection (AvSetting answers 0-15). MEASURED on retail with own endpoints: the kernel
+copies the server's full actual output length into the client's output for zero, negative and
+positive method results, as ours does. Open (op-hdt.11): after login setup the original ShellUI's
+`checkExternalHdd` passes a 32-byte list with capacity 64, the original AutoMounter answers 64 bytes
+and the copy overwrites ShellUI's stack canary and saved registers; why retail survives this is not
+yet established.

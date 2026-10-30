@@ -98,9 +98,15 @@ struct orbis_regmgr_call_args { int op, id; int *result; void *value; size_t len
 #include <compat/sce/sce_regmgr_policy.h>
 static _Thread_local struct { uintptr_t p; size_t n; int write; } regions[8];
 static _Thread_local int count, logs;
+static _Thread_local uintptr_t fault_in, fault_out;
+static _Thread_local size_t fault_prefix;
 static _Thread_local struct thread td;
 void select_jail(int n) { cred.cr_prison=n<0?&prison0:&jails[n];td.td_ucred=&cred; }
-void reset(void) { count = 0; logs = 0; td.td_retval[0] = 123; select_jail(0); }
+void reset(void) { count = 0; logs = 0; fault_in=fault_out=0;
+ td.td_retval[0] = 123; select_jail(0); }
+void fault_at(int write, uintptr_t p, size_t prefix) {
+ if(write)fault_out=p;else fault_in=p;fault_prefix=prefix;
+}
 void allow(void *p, size_t n, int write) {
  assert(count<8);
  regions[count].p = (uintptr_t)p; regions[count].n = n; regions[count++].write = write;
@@ -115,11 +121,17 @@ static int accessible(const void *ptr, size_t n, int write) {
 static int copyin(const void *s, void *d, size_t n) {
  assert(!locks);
  if (!accessible(s, n, 0)) return EFAULT;
+ if ((uintptr_t)s == fault_in) {
+  memcpy(d,s,fault_prefix<n?fault_prefix:n);return EFAULT;
+ }
  memcpy(d, s, n); return 0;
 }
 static int copyout(const void *s, void *d, size_t n) {
  assert(!locks);gate(d);
  if (!accessible(d, n, 1)) return EFAULT;
+ if ((uintptr_t)d == fault_out) {
+  memcpy(d,s,fault_prefix<n?fault_prefix:n);return EFAULT;
+ }
  memcpy(d, s, n); return 0;
 }
 static int atomic_testandset_int(volatile unsigned int *p, unsigned int b) {
@@ -157,6 +169,19 @@ void release_gate(void) {
  pthread_mutex_lock(&gate_lock);released=1;gate_address=0;
  pthread_cond_broadcast(&gate_cv);pthread_mutex_unlock(&gate_lock);
 }
+#include "regmgr_user_fixture.h"
+static unsigned fixture_call(void *ctx, unsigned op, unsigned id, void *value,
+                              unsigned long size) {
+ (void)ctx;reset();unsigned status=0x5a5a5a5a;
+ allow(&status,4,1);
+ if((uintptr_t)value>=4096)allow(value,size,op!=1 && op!=3 && op!=5);
+ int error=call((int)op,id,&status,value,size);
+ return error?0xffffffffU:status;
+}
+int run_user_fixture(void) {
+ struct reguser_snapshot saved;
+ return reguser_save(fixture_call,0,&saved) && reguser_exercise(fixture_call,0,&saved);
+}
 '''
 
 
@@ -171,7 +196,8 @@ class Handler(unittest.TestCase):
         src.write_text(SHIM + text[text.index("/* Start of handlers"):] + API)
         cc = os.environ.get("CC") or shutil.which("clang")
         result = subprocess.run([cc, "-shared", "-fPIC", "-pthread", "-Wall", "-Wextra", "-Werror",
-                        "-I", str(REPO / "kernel/sys"), str(src), "-o", str(lib)],
+                        "-I", str(REPO / "kernel/sys"),
+                        "-I", str(REPO / "tests/orbis/images"), str(src), "-o", str(lib)],
                        capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
@@ -180,6 +206,7 @@ class Handler(unittest.TestCase):
         cls.k.call.argtypes = [C.c_int, C.c_uint32, C.c_void_p, C.c_void_p, C.c_size_t]
         cls.k.retval.restype = C.c_long
         cls.k.gate_at.argtypes = [C.c_size_t]
+        cls.k.fault_at.argtypes = [C.c_int, C.c_size_t, C.c_size_t]
         cls.k.setup()
         cls.addClassCleanup(cls.k.shutdown_test)
 
@@ -212,8 +239,11 @@ class Handler(unittest.TestCase):
                     self.setUp()
                     buf = self.buffer(key["size"] + 16)
                     op = (7 + key["type"]) if initial else (2 + 2 * key["type"])
-                    self.call(op, key["id"], buf, key["size"])
-                    self.assertEqual(bytes(buf), key["initial" if initial else "current"] + b"\xa5" * 16)
+                    expected = key["initial" if initial else "current"]
+                    self.call(op, key["id"], buf, key["size"],
+                              0x800d0203 if expected is None else 0)
+                    self.assertEqual(bytes(buf), b'\xa5' * len(buf) if expected is None else
+                                     expected + b"\xa5" * 16)
 
     def test_readiness_uses_result_word_and_requires_no_value_buffer(self):
         for _ in range(2):
@@ -357,9 +387,9 @@ class Handler(unittest.TestCase):
         self.assertEqual(self.integer(2, ident, jail=1), 0, 'new storage instance has no overrides')
         self.assertEqual(self.integer(2, ident, jail=3), 11)
 
-    def test_overlay_refuses_unknown_user_templates_other_keys_types_and_lengths(self):
+    def test_overlay_refuses_unknown_user_fields_other_keys_types_and_lengths(self):
         for slot in range(16):
-            ident = 0x07800100 + (slot << 16)
+            ident = 0x07801234 + (slot << 16)
             for op in (1, 2, 7):
                 self.integer(op, ident, value=123, status=0x800d0203)
         self.integer(1, 0xffffffff, status=0x800d0203)
@@ -435,11 +465,188 @@ class Handler(unittest.TestCase):
         self.assertEqual(self.k.allocated(), 0)
         self.assertEqual(self.integer(2, 0x02040000), 0, 'old write cannot reach new instance')
 
+    def byte_value(self, op, ident, capacity, data=None, size=None, jail=0, status=0,
+                   result_writable=True, native_error=0, accessible=None):
+        self.k.reset(); self.k.select_jail(jail)
+        result = C.c_uint32(0x5a5a5a5a)
+        storage = (C.c_ubyte * (capacity + 32))(*([0xa5] * (capacity + 32)))
+        value = C.byref(storage, 16)
+        if data is not None:
+            self.assertLessEqual(len(data), capacity)
+            C.memmove(value, data, len(data))
+        self.k.allow(C.byref(result), 4, result_writable)
+        self.k.allow(value, capacity if accessible is None else accessible, op not in (3, 5))
+        self.assertEqual(self.k.call(op, ident, C.byref(result), value,
+                                    capacity if size is None else size), native_error)
+        self.assertEqual(result.value, 0x5a5a5a5a if native_error else status)
+        self.assertEqual(bytes(storage)[:16], b'\xa5' * 16)
+        self.assertEqual(bytes(storage)[16 + capacity:], b'\xa5' * 16)
+        return bytes(storage)[16:16 + capacity]
+
+    def test_user_create_readback_second_slot_and_immutable_templates(self):
+        # This replays registry state transitions, not a fabricated service reply.
+        for slot in range(16):
+            self.assertEqual(self.integer(2, 0x07800100 + (slot << 16)), 0xffffffff)
+        for slot, user, name in ((0, 0x10000001, b'Local One\0'),
+                                 (1, 0x10000002, b'Local Two\0')):
+            delta = slot << 16
+            self.byte_value(3, 0x07800200 + delta, len(name), name)
+            self.byte_value(3, 0x07800300 + delta, 1, b'\0')
+            self.byte_value(5, 0x07800500 + delta, 8, bytes([slot + 1]) * 8)
+            for field, value in ((0x800, 1), (0xf00, 0), (0x900, slot + 1),
+                                 (0xe00, 0x11000000)):
+                self.integer(1, 0x07800000 + delta + field, value)
+                self.assertEqual(self.integer(2, 0x07800000 + delta + field), value)
+            self.integer(1, 0x07800100 + delta, user)  # Original bulk writer publishes ID last.
+            self.assertEqual(self.integer(2, 0x07800100 + delta), user)
+            self.assertEqual(self.byte_value(4, 0x07800200 + delta, 17), name.ljust(17, b'\0'))
+            self.assertEqual(self.byte_value(6, 0x07800500 + delta, 8), bytes([slot + 1]) * 8)
+            self.assertEqual(self.integer(7, 0x07800100 + delta), 0xffffffff)
+            self.assertEqual(self.integer(7, 0x07800800 + delta), 0)
+            self.assertEqual(self.integer(7, 0x07800f00 + delta), 2)
+            self.assertEqual(self.byte_value(8, 0x07800200 + delta, 17), bytes(17))
+            self.assertEqual(self.byte_value(9, 0x07800500 + delta, 8), bytes(8))
+        self.assertEqual(self.integer(2, 0x07800100), 0x10000001)
+        self.assertEqual(self.byte_value(4, 0x07800200, 17), b'Local One\0'.ljust(17, b'\0'))
+        self.assertEqual(self.integer(2, 0x07820100), 0xffffffff)
+
+    def test_user_marker_currents_remain_unavailable_until_written(self):
+        self.integer(2, 0x07800400, status=0x800d0203)
+        self.assertEqual(self.integer(7, 0x07800400), 0x01100001)
+        self.byte_value(4, 0x07804000, 32, status=0x800d0203)
+        self.assertEqual(self.byte_value(8, 0x07804000, 32), b'\1' + bytes(31))
+        self.integer(1, 0x07800400, 0)
+        self.byte_value(3, 0x07804000, 7, b'remark\0')
+        self.assertEqual(self.integer(2, 0x07800400), 0)
+        self.assertEqual(self.byte_value(4, 0x07804000, 32), b'remark\0'.ljust(32, b'\0'))
+        self.assertEqual(self.integer(7, 0x07800400), 0x01100001)
+
+    def test_user_all_slots_bounded_typed_storage_and_jail_sharing(self):
+        for turn in range(3):
+            for slot in range(16):
+                delta = slot << 16
+                self.integer(1, 0x07800100 + delta, 0x10000000 + slot + turn)
+                name = f'User {slot} v{turn}'.encode() + b'\0'
+                self.byte_value(3, 0x07800200 + delta, len(name), name)
+                pattern = bytes([slot + turn]) * 16
+                self.byte_value(5, 0x07806c03 + delta, 16, pattern)
+                self.assertEqual(self.byte_value(4, 0x07800200 + delta, 17, jail=1),
+                                 name.ljust(17, b'\0'))
+                self.assertEqual(self.byte_value(6, 0x07806c03 + delta, 16), pattern)
+                self.assertEqual(self.k.allocated(), 1, 'writes reuse a single bounded domain')
+        self.assertEqual(self.byte_value(4, 0x07800200, 17, jail=2), bytes(17))
+        self.assertEqual(self.byte_value(4, 0x07800200, 17, jail=-1), bytes(17))
+        self.k.destroy_jail(0)
+        self.assertEqual(self.integer(2, 0x07800100, jail=1), 0xffffffff)
+        self.assertEqual(self.byte_value(4, 0x07800200, 17, jail=1), bytes(17))
+        for ident in (0x07800000, 0x07801234, 0x078fffff, 0x07900100):
+            for op in (1, 2, 7):
+                self.integer(op, ident, status=0x800d0203)
+
+    def test_user_string_and_binary_faults_sizes_and_padding(self):
+        ident = 0x07800200
+        self.byte_value(3, ident, 5, b'Good\0')
+        for length in (0, 18, 2**64 - 1):
+            self.byte_value(3, ident, 18, size=length, status=0x800d0208)
+        self.byte_value(3, ident, 4, b'Bad!', status=0x800d0202)
+        self.byte_value(3, ident, 17, b'Bad\0', accessible=3, status=0x800d020f)
+        self.byte_value(3, ident, 4, b'Bad\0', result_writable=False, native_error=errno.EFAULT)
+        self.assertEqual(self.byte_value(4, ident, 17), b'Good\0'.ljust(17, b'\0'))
+        self.byte_value(3, ident, 17, b'A\0discarded-tail')
+        self.assertEqual(self.byte_value(4, ident, 17), b'A\0'.ljust(17, b'\0'))
+        self.byte_value(4, ident, 16, status=0x800d0208)
+        self.integer(1, ident, status=0x800d0207)
+        self.byte_value(5, ident, 17, bytes(17), status=0x800d0207)
+        binary = 0x07806c03
+        self.byte_value(5, binary, 16, bytes([7]) * 16)
+        self.byte_value(5, binary, 15, bytes(15), status=0x800d0208)
+        self.byte_value(5, binary, 16, bytes(16), accessible=15, status=0x800d020f)
+        self.byte_value(5, binary, 16, bytes(16), result_writable=False, native_error=errno.EFAULT)
+        self.assertEqual(self.byte_value(6, binary, 16), bytes([7]) * 16)
+        # Longest sourced string exercises capacity rather than a name-only special case.
+        self.byte_value(3, 0x0780c041, 841, b'x' * 840 + b'\0')
+        self.assertEqual(self.byte_value(4, 0x0780c041, 841), b'x' * 840 + b'\0')
+
+    def test_user_partial_copy_faults_and_result_input_alias(self):
+        ident = 0x07800200
+        self.byte_value(3, ident, 4, b'Old\0')
+        for output_fault in (False, True):
+            self.k.reset()
+            result = C.c_uint32(0xa5a5a5a5)
+            value = C.create_string_buffer(b'New\0')
+            self.k.allow(C.byref(result), 4, 1)
+            self.k.allow(value, len(value), 0)
+            target = C.addressof(result) if output_fault else C.addressof(value)
+            self.k.fault_at(output_fault, target, 2)
+            error = self.k.call(3, ident, C.byref(result), value, 4)
+            self.assertEqual(error, errno.EFAULT if output_fault else 0)
+            if not output_fault:
+                self.assertEqual(result.value, 0x800d020f)
+            self.assertEqual(self.byte_value(4, ident, 17), b'Old\0'.ljust(17, b'\0'))
+        self.k.reset()
+        alias = C.create_string_buffer(b'Alias\0')
+        self.k.allow(alias, len(alias), 1)
+        self.assertEqual(self.k.call(3, ident, alias, alias, 6), 0)
+        self.assertEqual(bytes(alias)[:4], bytes(4))
+        self.assertEqual(self.byte_value(4, ident, 17), b'Alias\0'.ljust(17, b'\0'))
+
+    def test_user_pending_string_snapshot_survives_teardown(self):
+        self.byte_value(3, 0x07800200, 4, b'Old\0')
+        result = C.c_uint32(0xa5a5a5a5)
+        value = C.create_string_buffer(b'Captured\0')
+        def worker():
+            self.k.reset(); self.k.allow(C.byref(result), 4, 1)
+            self.k.allow(value, len(value), 0)
+            return self.k.call(3, 0x07800200, C.byref(result), value, 9)
+        self.k.gate_at(C.addressof(result))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(worker)
+            try:
+                deadline = time.monotonic() + 2
+                while not self.k.gate_waiting() and time.monotonic() < deadline:
+                    time.sleep(.001)
+                self.assertTrue(self.k.gate_waiting())
+                self.assertEqual(self.byte_value(4, 0x07800200, 17), b'Old\0'.ljust(17, b'\0'))
+                value.value = b'Changed'
+                self.k.destroy_jail(0)
+                self.assertEqual(self.k.allocated(), 1)
+            finally:
+                self.k.release_gate()
+            self.assertEqual(future.result(2), 0)
+        self.assertEqual(self.k.allocated(), 0)
+        self.assertEqual(self.byte_value(4, 0x07800200, 17), bytes(17))
+
+    def test_user_concurrent_large_string_snapshots_are_whole(self):
+        import threading
+        patterns = [bytes([65 + n]) * 840 + b'\0' for n in range(4)]
+        barrier = threading.Barrier(4)
+        def worker(n):
+            barrier.wait()
+            for _ in range(16):
+                self.byte_value(3, 0x0780c041, 841, patterns[n], jail=n % 2)
+                self.assertIn(self.byte_value(4, 0x0780c041, 841, jail=n % 2), patterns)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(worker, range(4)))
+        self.assertEqual(self.k.allocated(), 1)
+
+    def test_vm_user_fixture_restores_fresh_and_existing_currents(self):
+        self.assertEqual(self.k.run_user_fixture(), 1)
+        self.assertEqual(self.integer(2, 0x07800100), 0xffffffff)
+        self.assertEqual(self.byte_value(4, 0x07800200, 17), bytes(17))
+        for slot in (0, 1):
+            self.integer(1, 0x07800100 + (slot << 16), 0x10000011 + slot)
+            self.byte_value(3, 0x07800200 + (slot << 16), 9, b'Existing\0')
+        self.assertEqual(self.k.run_user_fixture(), 1)
+        for slot in (0, 1):
+            self.assertEqual(self.integer(2, 0x07800100 + (slot << 16)), 0x10000011 + slot)
+            self.assertEqual(self.byte_value(4, 0x07800200 + (slot << 16), 17),
+                             b'Existing\0'.ljust(17, b'\0'))
+
     def test_all_other_ops_fail_and_log_once(self):
         self.k.clear_logs()
-        legacy = (0, 5, 11, 18, 22, 23, 36)
+        legacy = (0, 11, 18, 22, 23, 36)
         for op in range(0x3b):
-            if op in (1, 2, 4, 6, 7, 8, 9, 0x11, 0x19, 0x1b):
+            if op in (1, 2, 3, 4, 5, 6, 7, 8, 9, 0x11, 0x19, 0x1b):
                 continue
             self.setUp()
             buf = self.buffer(32)

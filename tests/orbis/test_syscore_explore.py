@@ -35,6 +35,8 @@ class MiniSyscoreLaunch(unittest.TestCase):
                 with patch.object(s24.sys, "argv", argv), patch.object(s24, "run", return_value=0) as run:
                     self.assertEqual(s24.main(), 0)
                 self.assertEqual(run.call_args.args[0].launch, expected)
+                for name in ("observer", "observer_at", "observer_target", "observer_duration"):
+                    self.assertIsNone(getattr(run.call_args.args[0], name))
 
     def test_rectangle_capture_selector_reaches_run_configuration(self):
         argv = ["syscore_explore.py", "run", "--label", "rectangles",

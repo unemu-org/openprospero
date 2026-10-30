@@ -14,6 +14,10 @@
 #   GNM_PAYLOAD opt-in Unix stream payload observer (driver default 1)
 #   PAD_SCRIPT  opt-in test-only KLD and authored /mnt/pad-script.sh (default 0)
 #   PAD_NATIVE_TRACE opt-in fingerprinted ShellUI pid probes (default 0)
+#   OBSERVER     opt-in /mnt/observer.d, PID/TID arguments (default 0)
+#   OBSERVER_AT  absolute DTrace monotonic guest uptime, seconds
+#   OBSERVER_TARGET exact process basename in this Sony jail
+#   OBSERVER_DURATION capture timeout, seconds (1..600)
 #
 # Output sections start with "=== <name> ===" lines; syscore_explore.py splits them into files.
 set -u
@@ -44,6 +48,7 @@ GNM_PAYLOAD=0
 OPGPU_NO_DRAW=0
 PAD_SCRIPT=0
 PAD_NATIVE_TRACE=0
+OBSERVER=0
 . /mnt/s24.conf
 # Fail closed before any Sony prelaunch/supervisor process. Result text lives
 # in setup.txt; host labels/events/skipped packets/flips in opgpu-backend.log.
@@ -75,6 +80,139 @@ J=/jails/sony
 R=/tmp/s24          # host-side results
 W=/tmp/s24w         # the process's cwd and core directory (same path in the jail: nullfs of /)
 rm -rf $R $W; mkdir -p $R $W
+
+# Begin optional observer helpers. No commands run unless OBSERVER=1.
+# A private worker owns one bounded timeout process at a time. Its TERM trap
+# forwards termination and reaps it before the main capture exports files.
+observer_worker() {
+    observer_child=
+    observer_phase=clock
+    observer_finish() {
+        observer_status=$?
+        trap - EXIT HUP INT TERM
+        if [ -n "$observer_child" ]; then
+            kill -TERM "$observer_child" 2>/dev/null || :
+            observer_tries=0
+            while kill -0 "$observer_child" 2>/dev/null && [ "$observer_tries" -lt 30 ]; do
+                sleep 0.1; observer_tries=$((observer_tries+1))
+            done
+            kill -KILL "$observer_child" 2>/dev/null || :
+            wait "$observer_child" 2>/dev/null || :
+        fi
+        echo "observer-worker-status=$observer_status phase=$observer_phase"
+        : > "$R/observer.done"
+    }
+    trap observer_finish EXIT
+    trap 'echo observer-interrupted; exit 1' HUP INT TERM
+    observer_command() {
+        # FreeBSD sh's file-size limit is in 512-byte blocks: 4 MiB per
+        # stream, including a script that prints without a record budget.
+        (ulimit -f 8192; exec "$@") & observer_child=$!
+        wait "$observer_child"; observer_command_status=$?
+        observer_child=
+        return "$observer_command_status"
+    }
+    echo "observer-config at=$OBSERVER_AT target=$OBSERVER_TARGET duration=$OBSERVER_DURATION jail=$JID"
+    # timestamp is the same monotonic clock used by the main S24 DTrace.
+    # Do not subtract wall-clock kern.boottime while setup can set the time.
+    observer_command timeout -k 2 10 dtrace -qn \
+        'BEGIN { printf("%d\n", timestamp / 1000000000); exit(0); }' \
+        > "$R/observer-clock.txt" 2> "$R/observer.err" || exit 1
+    read -r observer_now < "$R/observer-clock.txt"
+    case $observer_now in ''|*[!0-9]*) echo observer-clock-invalid; exit 1 ;; esac
+    echo "observer-clock uptime_seconds=$observer_now"
+    observer_phase=scheduled
+    observer_delay=$((OBSERVER_AT-observer_now))
+    while [ "$observer_delay" -gt 0 ]; do
+        sleep 1; observer_delay=$((observer_delay-1))
+    done
+    observer_phase=resolve
+    observer_attempt=0
+    while [ "$observer_attempt" -lt 30 ]; do
+        # Without -H, ps uses fill_kinfo_proc's FIRST_THREAD_IN_PROC, not
+        # the lowest numeric TID (procstat -t sorts and can misidentify it).
+        observer_command timeout -k 2 5 ps -ax -o jid= -o pid= -o tid= \
+            -o etimes= -o stat= -o comm= > "$R/observer-processes.txt" 2>> "$R/observer.err" || exit 1
+        observer_ids=$(awk -v j="$JID" -v name="$OBSERVER_TARGET" '
+            $1==j && $6==name && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ &&
+            $4~/^[0-9]+$/ && $5!~/^[ZX]/ {
+                if (!found || $4>age || ($4==age && $2<p)) {
+                    found=1; age=$4; p=$2; t=$3
+                }
+            }
+            END { if (found) print p,t }' "$R/observer-processes.txt")
+        [ -z "$observer_ids" ] || break
+        observer_attempt=$((observer_attempt+1)); sleep 1
+    done
+    [ -n "$observer_ids" ] || { echo observer-target-unavailable; exit 1; }
+    read -r observer_pid observer_tid <<EOF
+$observer_ids
+EOF
+    echo "observer-target pid=$observer_pid tid=$observer_tid name=$OBSERVER_TARGET"
+    observer_phase=preflight
+    observer_command timeout -k 2 15 dtrace -e -s /mnt/observer.d \
+        "$observer_pid" "$observer_tid" > "$R/observer-preflight.txt" 2>> "$R/observer.err" || exit 1
+    # Refuse an exited/replaced target rather than silently observing its
+    # successor generation after a slow preflight. Never choose a new PID.
+    observer_command timeout -k 2 5 ps -ax -o jid= -o pid= -o tid= \
+        -o etimes= -o stat= -o comm= > "$R/observer-processes.txt" 2>> "$R/observer.err" || exit 1
+    if ! awk -v j="$JID" -v p="$observer_pid" -v t="$observer_tid" -v name="$OBSERVER_TARGET" \
+        '$1==j && $2==p && $3==t && $6==name && $5!~/^[ZX]/ {found=1}
+         END {exit !found}' "$R/observer-processes.txt"; then
+        echo observer-target-exited-before-enable; exit 1
+    fi
+    observer_phase=observing
+    observer_rc=0
+    observer_command timeout -s INT -k 2 "$OBSERVER_DURATION" dtrace -s /mnt/observer.d \
+        -n 'END { printf("S24-OBSERVER-DTRACE-END\n"); }' \
+        "$observer_pid" "$observer_tid" > "$R/observer-out.txt" 2>> "$R/observer.err" || observer_rc=$?
+    echo "observer-dtrace-status=$observer_rc"
+    # FreeBSD timeout returns 124 even after -k sends SIGKILL. Require
+    # DTrace's END marker to distinguish a drained SIGINT from escalation.
+    case $observer_rc in
+    0) ;;
+    124)
+        if ! grep -qx 'S24-OBSERVER-DTRACE-END' "$R/observer-out.txt"; then
+            observer_phase=killed; exit 1
+        fi ;;
+    137) observer_phase=killed; exit 1 ;;
+    *) exit 1 ;;
+    esac
+    observer_phase=complete
+    exit 0
+}
+observer_cleanup() {
+    [ -n "${OBSERVER_PID:-}" ] || return 0
+    # The worker may have finished minutes ago. Its numeric PID can already
+    # belong to another process; reap the cached child status without a signal.
+    if [ -f "$R/observer.done" ]; then
+        wait "$OBSERVER_PID" 2>/dev/null || :
+        OBSERVER_PID=
+        return 0
+    fi
+    if kill -0 "$OBSERVER_PID" 2>/dev/null; then
+        kill -TERM "$OBSERVER_PID" 2>/dev/null || :
+    fi
+    observer_stop_tries=0
+    while kill -0 "$OBSERVER_PID" 2>/dev/null && [ "$observer_stop_tries" -lt 60 ]; do
+        sleep 0.1; observer_stop_tries=$((observer_stop_tries+1))
+    done
+    kill -KILL "$OBSERVER_PID" 2>/dev/null || :
+    wait "$OBSERVER_PID" 2>/dev/null || :
+    OBSERVER_PID=
+}
+observer_export() {
+    echo '=== observer ==='
+    cat "$R/observer-worker.txt"
+    for observer_part in preflight out; do
+        echo "--- observer $observer_part ---"
+        [ ! -f "$R/observer-$observer_part.txt" ] || cat "$R/observer-$observer_part.txt"
+    done
+    echo '--- observer stderr ---'
+    [ ! -f "$R/observer.err" ] || cat "$R/observer.err"
+    echo 'S24-OBSERVER-EXPORT-END'
+}
+# End optional observer helpers.
 
 uname -v
 sha256 /boot/kernel/orbis.ko
@@ -135,7 +273,7 @@ pad_cleanup() {
     fi
 }
 if [ "$PAD_SCRIPT" = 1 ]; then
-    trap 'pad_native_cleanup; pad_cleanup' EXIT
+    trap 'observer_cleanup; pad_native_cleanup; pad_cleanup' EXIT
     trap 'exit 1' HUP INT TERM
     kldload /mnt/s24_pad_test.ko || exit 1
     PAD_LOADED=1
@@ -143,8 +281,8 @@ if [ "$PAD_SCRIPT" = 1 ]; then
     [ "${pad_bound%%:*}" = "$JID" ] || { echo 'ERROR: pad jail binding mismatch'; exit 1; }
     echo "pad-module-bound jid=$JID initial=$pad_bound"
 fi
-if [ "$PAD_NATIVE_TRACE" = 1 ]; then
-    trap 'pad_native_cleanup; pad_cleanup' EXIT
+if [ "$PAD_NATIVE_TRACE" = 1 ] || [ "$OBSERVER" = 1 ]; then
+    trap 'observer_cleanup; pad_native_cleanup; pad_cleanup' EXIT
     trap 'exit 1' HUP INT TERM
 fi
 DRAIN_PIDS=$(pgrep -j sony -f -x '/bin/cat -u')
@@ -563,6 +701,9 @@ if [ "$PAD_SCRIPT" = 1 ]; then
     export PAD_START JID R
 fi
 jexec -d $W sony $PROG > $R/out.txt 2>&1 < /dev/null & P=$!
+if [ "$OBSERVER" = 1 ]; then
+    observer_worker > "$R/observer-worker.txt" 2>&1 & OBSERVER_PID=$!
+fi
 if [ "$PAD_NATIVE_TRACE" = 1 ]; then
     sh /mnt/pad-native-guest.sh "$JID" "$R" > "$R/pad-native-worker.txt" 2>&1 &
     PAD_NATIVE_PID=$!
@@ -646,6 +787,11 @@ fi
 # into target-exited. Exits inside the window remain explicit failures.
 if [ "$PAD_NATIVE_TRACE" = 1 ]; then
     pad_native_cleanup
+fi
+if [ "$OBSERVER" = 1 ]; then
+    observer_cleanup
+    # Export before final snapshots, terminal/DECI and the large trace.
+    observer_export
 fi
 
 echo "=== final ==="
