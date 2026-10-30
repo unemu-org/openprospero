@@ -781,6 +781,74 @@ class IPMI(unittest.TestCase):
         for op in (0x11,0x12d,0xdead):
             self.call(0,op,error=errno.ENOSYS)
 
+    def test_peer_proc_type_uses_client_image_and_four_byte_output(self):
+        # ASSUMED policy values, not retail measurements. A privileged
+        # server must not make its default/title client privileged.
+        for client_title,server_title in ((1,0),(0,1)):
+            with self.subTest(client_title=client_title):
+                self.lib.title_profile(0,server_title)
+                self.lib.title_profile(1,client_title)
+                server,client,session=self.connected()
+                out=(U32*3)(0xa5a5a5a5,0xcccccccc,0x5a5a5a5a)
+                self.call(0,0x464,session,U64(addr(out)+4))
+                self.assertEqual(list(out),[0xa5a5a5a5,1-client_title,0x5a5a5a5a])
+                # An existing owner's identity stays tied to that image.
+                self.lib.title_profile(1,1-client_title)
+                self.call(0,0x464,session,U64(addr(out)+4))
+                self.assertEqual(out[1],1-client_title)
+                self.lib.detach(0);self.lib.detach(1)
+
+    def test_peer_proc_type_owner_kind_domain_and_faults(self):
+        self.lib.title_profile(1,1)
+        server,client,session=self.connected()
+        out=U64(0xa5a5a5a5a5a5a5a5)
+        args=U64(addr(out))
+        for who,kid,error in ((1,session,errno.EPERM),(0,server,errno.EINVAL),
+                              (1,client,errno.EINVAL),(0,0xffffffff,errno.ENOENT)):
+            self.call(who,0x464,kid,args,error=error)
+            self.assertEqual(out.value,0xa5a5a5a5a5a5a5a5)
+        self.lib.jail(2,2)
+        self.call(2,0x464,session,args,error=errno.ENOENT)
+        self.call(0,0x464,session,args,size=7,error=errno.EINVAL)
+        result=C.c_int32(0x76543210)
+        self.assertEqual(self.lib.probe(0,0x464,session,1,8,C.byref(result)),errno.EFAULT)
+        self.assertEqual(result.value,0x76543210)
+        self.call(0,0x464,session,U64(1),error=errno.EFAULT)
+        self.lib.fault_at(addr(out))
+        self.call(0,0x464,session,args,error=errno.EFAULT)
+        self.assertEqual(out.value,0xa5a5a5a5a5a5a5a5)
+        self.lib.fault_at(0)
+        self.call(0,0x464,session,args,result_ptr=C.cast(1,C.POINTER(C.c_int32)),error=errno.EFAULT)
+        # The getter can publish its value before a final result fault,
+        # but consumes no transport state. Retry and a real method work.
+        self.assertEqual(out.value,0xa5a5a5a500000000)
+        self.call(0,0x464,session,args)
+        f,keep=self.start_invoke(client)
+        self.receive(server);self.reply(session,(b'normal',));f.result(2)
+        self.assertEqual(keep[1][0].raw[:6],b'normal')
+        self.lib.detach(1)
+        self.call(0,0x464,session,args,error=errno.ENOENT)
+
+    def test_peer_proc_type_snapshot_survives_client_exit_during_copy(self):
+        self.lib.title_profile(1,0)
+        _,_,session=self.connected()
+        out=(U32*2)(0xcccccccc,0x5a5a5a5a)
+        args=U64(addr(out))
+        self.lib.gate_at(addr(out))
+        f=self.pool.submit(self.call,0,0x464,session,args)
+        self.wait_gate()
+        self.lib.detach(1)
+        self.lib.release_gate();f.result(2)
+        self.assertEqual(list(out),[1,0x5a5a5a5a])
+        # Detach models exec/exit: the new owner snapshots the new image.
+        self.lib.detach(0)
+        self.lib.title_profile(1,1)
+        _,_,new_session=self.connected()
+        self.assertNotEqual(session,new_session)
+        self.call(0,0x464,new_session,args)
+        self.assertEqual(list(out),[0,0x5a5a5a5a])
+        self.call(0,0x464,session,args,error=errno.ENOENT)
+
     def test_step46_remaining_unresolved_preserves_live_connection(self):
         # Uncaptured operations retain ENOSYS and cannot disturb a real reply.
         server,client,session=self.connected()

@@ -61,6 +61,7 @@ struct sce_ipmi_owner {
 	u_int refs;
 	bool dead;
 	pid_t pid;
+	uint32_t proc_type; /* 464: immutable image classification; see below */
 	uint32_t objects;
 	size_t bytes;
 };
@@ -227,6 +228,12 @@ ipmi_owner(struct thread *td, struct sce_proc *sp)
 	sx_xlock(&sp->lock);
 	o = sp->ipmi;
 	if (o == NULL) {
+		/* ASSUMED 464 policy: the loader's listed system profiles are
+		 * privileged (1), the default/title profile is not (0). These
+		 * synthetic values are not budget ptype or syscall 612 flags.
+		 * Snapshot under the image lock; never look up a reusable PID or
+		 * trust client-supplied configuration. s27-after-eula.md. */
+		fresh->proc_type = sp->title ? 0 : 1;
 		o = sp->ipmi = fresh;
 		fresh = NULL;
 	}
@@ -2029,7 +2036,7 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 	case 0x241: case 0x242: case 0x243: case 0x444:
 	case 0x490: case 0x491: case 0x493:
 	case 0x251: case 0x252: case 0x253: case 0x254:
-	case 0x302: case 0x465: case 0x466: case 0x467: case 0x468:
+	case 0x302: case 0x464: case 0x465: case 0x466: case 0x467: case 0x468:
 		break;
 	default:
 		sce_unsupported(td, "ipmimgr_call", "op %#x", op);
@@ -2042,7 +2049,7 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 	    op == 0x490 || op == 0x251 || op == 0x243 ? 40 : op == 0x491 || op == 0x252 || op == 0x253 ? 32 :
 	    op == 0x242 ? 32 : op == 0x493 ? 16 : op == 0x254 ? 24 : op == 0x320 || op == 0x241 ? 48 :
 	    op == 0x212 || op == 0x222 || op == 0x444 ? 4 :
-	    op == 0x310 || op == 0x302 || (op >= 0x465 && op <= 0x468) ? 8 : 0;
+	    op == 0x310 || op == 0x302 || (op >= 0x464 && op <= 0x468) ? 8 : 0;
 	if (uap->args_size < needed && !((op == 0 || op == 2) && uap->args_size == 23))
 		return (EINVAL);
 	sp = sce_proc_get(td->td_proc);
@@ -2063,7 +2070,7 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 	/* Reply-to-connect uses a CLIENT KID belonging to the peer; the
 	 * handshake path separately verifies the owning server relationship. */
 	enum ipmi_type type = op == 1 || op == 0x201 || op == 0x202 || op == 0x466 || op == 0x444 ?
-	    IPMI_SERVER : op == 5 || op == 0x232 || op == 0x302 || op == 0x465 ||
+	    IPMI_SERVER : op == 5 || op == 0x232 || op == 0x302 || op == 0x464 || op == 0x465 ||
 	    op == 0x468 || op == 0x242 || op == 0x493 || op == 0x253 || op == 0x254 ?
 	    IPMI_SESSION : IPMI_CLIENT;
 	if (v->type != type) { error = EINVAL; goto unlock; }
@@ -2132,6 +2139,28 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 	case 0x251: case 0x252: case 0x253: case 0x254:
 		error = ipmi_message(td, v, op, arg, result); break;
 	case 0x520: error = ipmi_control(v, 0xa0, result); break;
+	case 0x464:
+		/* READ libSceIpmi@11.00#0x5170, #0x3e50: one destination
+		 * pointer, FOUR output bytes; SessionImpl::isPeerPrivileged
+		 * tests nonzero. The queried identity is the session's CLIENT,
+		 * not the server issuing this syscall. Errors/lifetime policy
+		 * follow the existing owner-local session metadata getters. */
+		error = ipmi_in(arg, &value, 8);
+		if (error == 0) {
+			uint32_t proc_type = 0;
+			mtx_lock(&d->lock);
+			c = v->connection;
+			if (c == NULL || c->client->owner->dead)
+				error = ENOENT;
+			else
+				proc_type = c->client->owner->proc_type;
+			mtx_unlock(&d->lock);
+			if (error == 0)
+				error = ipmi_out(&proc_type, value, sizeof(proc_type));
+			if (error == 0)
+				error = ipmi_out(&zero, result, 4);
+		}
+		break;
 	default: /* Small metadata getters needed by the dispatcher. */
 		error = ipmi_in(arg, &value, 8); /* local destination ptr */
 		if (error == 0) {

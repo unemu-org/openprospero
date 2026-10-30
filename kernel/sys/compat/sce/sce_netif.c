@@ -459,7 +459,7 @@ net_callback_control(struct thread *td, int index, unsigned int op,
 	} else if (!cb->registered || cb->index != index)
 		error = EINVAL;
 	else if (op == 0x10000002) {
-		/* Repeated queries share one immutable outstanding snapshot.
+		/* Repeated nonempty queries share one immutable snapshot.
 		 * Failed delivery must never expand what an earlier ack can clear.
 		 * Events arriving during copyout stay in later, even the same bit. */
 		if (!cb->outstanding) {
@@ -485,7 +485,10 @@ net_callback_control(struct thread *td, int index, unsigned int op,
 		if (error == 0) {
 			mtx_lock(&V_sce_net.lock);
 			cb->delivered = block.events;
-			cb->outstanding = true;
+			/* READ N+5620..5627: libSceNet skips acknowledgement
+			 * for an empty mask. Such a poll must not pin zero forever
+			 * over later events, including arrivals during this copy. */
+			cb->outstanding = block.events != 0;
 			mtx_unlock(&V_sce_net.lock);
 		}
 	}

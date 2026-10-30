@@ -37,6 +37,11 @@ int teardown(void) {
  return allocations;
 }
 void native(int actor) { actors[actor].p.p_sysent=0; }
+/* Test input to the real owner-publication path, not a metadata getter double. */
+void title_profile(int actor,int title) {
+ sx_xlock(&actors[actor].sp.lock);actors[actor].sp.title=title!=0;
+ sx_xunlock(&actors[actor].sp.lock);
+}
 void jail(int actor,int n) { actors[actor].cred.cr_prison=&prisons[n]; }
 int attach_to(int actor,int n) { return ipmi_attach(&prisons[n],&actors[actor].td); }
 void interrupt(int actor,int error) {

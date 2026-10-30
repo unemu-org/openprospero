@@ -17,6 +17,110 @@ void *memset(void *p, int c, u64 n)
     return p;
 }
 
+/* READ N+54fc..5527: public -1/global, 1/eth0, 4/wlan0. Only present
+ * interfaces create a socket; missing WLAN stays at native index -2.
+ * Public selector 4 is unrelated to an enumerated native index of 4. */
+static i64 replay_register(int selector, int *index)
+{
+    *index=-1;
+    if (selector!=-1) {
+        struct sce_net_ifinfo rows[4];
+        i64 count=C(125,rows,4,0,0,0,0);
+        if (failed || count<0 || count>4) return -2;
+        const char *name=selector==1 ? "eth0" : "wlan0";
+        *index=-2;
+        for (i64 i=0;i<count;i++)
+            if (same(rows[i].name,name,5)) *index=(int)rows[i].index;
+        if (*index==-2) return -1;
+    }
+    i64 fd=C(113,"net-replay",2,12,241,0,0);
+    struct sce_net_registration reg={.socket=(int)fd};
+    if (fd<0 || failed) return -2;
+    if (!success(C(99,*index,0x20000003,&reg,8,0,0))) {
+        close_fd(fd);
+        return -2;
+    }
+    return fd;
+}
+
+/* Authored replay of N+55ee..568f: query every callback, invoke/ack only
+ * nonzero masks. This deliberately does NOT acknowledge empty polls. */
+static int replay_dispatch(i64 fd, int index, i64 query, u64 *events)
+{
+    *events=0;
+    if (fd<0) return 1;
+    struct sce_net_callback b={.registration.socket=(int)fd};
+    if (!success(C(99,index,0x10000002,&b,32,0,0))) return 0;
+    *events=b.events;
+    if (!b.events) return 1; /* READ N+5624..5627. */
+    if (b.events&15) {
+        unsigned int mode=~0U;
+        struct driver d={.name="eth0",.command=0x40200001,.length=4,.data=&mode};
+        if (!success(S(54,query,0xc028697b,&d)) || mode!=0) return 0;
+    }
+    b.events=0; /* Original NetCtl consumes these completion groups. */
+    return success(C(99,index,0x20000005,&b,32,0,0));
+}
+
+static void callback_replay(void)
+{
+    const int selectors[3]={-1,1,4};
+    int index[3],ok=1;
+    i64 fd[3];
+    for (int i=0;i<3;i++) fd[i]=replay_register(selectors[i],&index[i]);
+    i64 query=C(113,"net-replay-query",2,2,0,0,0), q=S(141,"net-replay",0,0);
+    ok=fd[0]>=3 && fd[1]>=3 && fd[2]==-1 && index[0]==-1 &&
+        index[1]>0 && index[2]==-2 && query>=3 && q>=3;
+    check(ok,"99 original callback replay registers public -1 1 4 with absent WLAN skipped");
+    if (!ok) goto done;
+    struct net_event ev={.ident=(u64)fd[1],.filter=-1,.flags=1};
+    struct fb_time zero={0}, limit={2,0};
+    struct ifreq32 flags={.name="eth0"};
+    u64 events=0;
+    ok &= success(C(363,q,&ev,1,0,0,0));
+    /* Source dispatcher polls empty lists before a state-machine request.
+     * Both callbacks remain registered; there is no ack/reset workaround. */
+    for (int poll=0;poll<3;poll++)
+        for (int i=0;i<3;i++) {
+            ok &= replay_dispatch(fd[i],index[i],query,&events);
+            ok &= events==0;
+        }
+    ok &= success(S(54,query,0xc0206911,&flags));
+    flags.flags|=1;flags.high|=0x100;
+    ok &= success(S(54,query,0x80206910,&flags));
+    ok &= C(363,q,0,0,&ev,1,&limit)==1 && !failed;
+    ok &= replay_dispatch(fd[1],index[1],query,&events) && (events&0x20000000);
+    ok &= C(363,q,0,0,&ev,1,&zero)==0 && !failed;
+    check(ok,"99 original empty-query sequence admits UP completion without an empty ack");
+    for (int i=0;i<3;i++) {
+        ok &= replay_dispatch(fd[i],index[i],query,&events);
+        ok &= events==0;
+    }
+    unsigned int snapshot=0;
+    ok &= success(C(99,index[1],0x20000010,&snapshot,4,0,0));
+    ok &= C(363,q,0,0,&ev,1,&limit)==1 && !failed;
+    ok &= replay_dispatch(fd[1],index[1],query,&events) && (events&4);
+    ok &= C(363,q,0,0,&ev,1,&zero)==0 && !failed;
+    check(ok,"99 original callback sequence queries link mode and acknowledges its snapshot");
+    /* Replay the callback boundary used by Disconnect's stopped result.
+     * The native ioctl is the producer; no NetCtl/IPMI result is faked. */
+    for (int poll=0;poll<3;poll++)
+        for (int i=0;i<3;i++) {
+            ok &= replay_dispatch(fd[i],index[i],query,&events);
+            ok &= events==0;
+        }
+    flags.flags&=~1;
+    ok &= success(S(54,query,0x80206910,&flags));
+    ok &= C(363,q,0,0,&ev,1,&limit)==1 && !failed;
+    ok &= replay_dispatch(fd[1],index[1],query,&events) && (events&0x40000000);
+    ok &= replay_dispatch(fd[0],index[0],query,&events) && events==0;
+    ok &= C(363,q,0,0,&ev,1,&zero)==0 && !failed;
+    check(ok,"99 original callback replay exposes Disconnect DOWN completion after empty polls");
+done:
+    for (int i=0;i<3;i++) close_fd(fd[i]);
+    close_fd(q);close_fd(query);
+}
+
 int main(long *ap)
 {
     /* Retain a callback across exec into a native image: no Sony process
@@ -32,6 +136,8 @@ int main(long *ap)
         S(59,"/root/orbis/netcheck_lifetime_native",args,0);
         return 1;
     }
+    callback_replay();
+    if (failures) return failures;
     struct { struct sce_net_ifinfo row; u64 guard; } list={.guard=0xfeedface};
     int ok=C(125,0,0,0,0,0,0)==1 && !failed;
     ok &= C(125,&list.row,1,0,0,0,0)==1 && !failed;

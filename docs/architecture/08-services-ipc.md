@@ -280,3 +280,14 @@ detach closes ioctl admission and drains active entries, so an idle module unloa
 returns `EBUSY`; a one-second dispatch grace for rejected native attaches is ASSUMED. No service
 response or DHCP result is fabricated; unsourced bit assignments and retention policy are ASSUMED in
 the contracts.
+
+**Amendment 2026-10-30 (op-hdt.8, `docs/research/s27-after-eula.md`):** syscall 622 operation `0x464`
+answers a server's question about the peer of an IPMI client session with a four-byte classification
+derived from the client image identity the transport retained at connect (ownership checked; no
+caller-supplied identity). Original UserService's CreateUser (method `0x30002`) needs it; without it
+first-boot setup ends in CE-32901-5 (`SCE_USER_SERVICE_ERROR_INTERNAL`). The 0/1 mapping from default
+and listed profiles is ASSUMED pending a retail measurement and is distinct from budget type and preload
+flags. Users, persistence, agreement state and login stay with the original UserService. Also on this
+date: an empty network-callback query no longer pins a zero snapshot (the original libSceNet does not
+acknowledge empty results), which had hidden NetCtl's Disconnect completion. Live S24 2026-10-30: the
+original first-boot setup completes with "Your PS4 is Ready".

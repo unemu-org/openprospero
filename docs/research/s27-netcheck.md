@@ -474,9 +474,11 @@ socket's read error rather than silently stranding a pending event. Querying
 copies the pending mask; acknowledgement retains only delivered bits returned
 by the callback. A per-socket `sx` serializes registration, query copyout and
 acknowledgement across duplicate/forked descriptors. Only successful copyout
-establishes an outstanding snapshot; subsequent queries repeat that immutable
-snapshot until acknowledgement (including an empty snapshot). An acknowledgement
-without a successful query is rejected. Events arriving during copyout or
+establishes a **nonempty** outstanding snapshot; subsequent queries repeat that
+immutable snapshot until acknowledgement. Empty queries remain polls: original
+libSceNet skips their acknowledgement (N+5620..5627). Pinning an empty snapshot
+was a regression in `72ce984`, corrected in the follow-up below. An acknowledgement
+without a successful nonempty query is rejected. Events arriving during copyout or
 between query and acknowledgement survive in a separate mask, including another
 arrival of the same bit. A failed copyout cannot enlarge the mask an older
 acknowledgement may consume. These transaction rules are **ASSUMED** behavior
@@ -555,7 +557,7 @@ bounded dispatch grace described above, rather than a claim of full rundown.
 
 Review fixes **#3/#5/#6 remain**: protocol zero is rejected before interface or
 socket allocation; registration cannot change a socket's wired/global index;
-query/acknowledgement retains one immutable successfully delivered snapshot
+query/acknowledgement retains one immutable successfully delivered nonempty snapshot
 across duplicates and copyout faults. New arrivals, including the same bit,
 survive acknowledgement. Findings #4 (prison0 VNET reassignment) and #7 (VNET
 identity versus exact-jail admission) remain supervisor-owned P4 isolation
@@ -630,7 +632,7 @@ Chapter 08, networking/event boundary:
 > `0x20000003`, `0x10000002` and `0x20000005` register, query and acknowledge
 > a callback using the sourced 8-/32-byte envelopes. Actual ifnet link/admin
 > and IPv4 address hooks drive readiness. New arrivals survive acknowledgement;
-> only successful query copyout establishes a snapshot, repeated queries share
+> only successful nonempty query copyout establishes a snapshot, repeated queries share
 > it until acknowledgement, and registration cannot change a socket's index.
 > Callback sockets retain a native Khelp OSD reference through `sodealloc`,
 > after `sofree`'s final protocol access; normal and forced unload return `EBUSY`
@@ -1150,3 +1152,174 @@ Additional proposed chapter 08 text for the newly sourced operations:
 > state. The reached all-zero 0x20000002 request clears the already empty
 > VNET-local DNS configuration. Unsupported shapes/states remain errors.
 > See the contracts for provisional producer mapping and reserved-byte policy.
+
+## 2026-10-30 regression: empty callback polls
+
+Worker branch `s27/after-eula`, `op-hdt.8`, after supervisor commit `bbdcceb`.
+The supplied regression run is
+`/Volumes/Dane/orbkit-dev/private/s27-eula-r1/runs/eula1`. The working
+comparison is the supervisor's four runs using `a7ce482` (net4/net6/net7/net8).
+All supplied files and decrypted userspace remained read-only. No retail
+kernel, console, external network, protected source, architecture/ADR file,
+commit or push was used in this investigation.
+
+**Cause: `72ce984`, specifically the empty outstanding snapshot.**
+`c4ae47c`'s Khelp ownership and ioctl draining are retained. Protocol-zero
+validation, same-index registration, index-change rejection, per-socket
+serialization and nonempty snapshot retention are also retained. There is
+no rollback of the reviewed safety fixes.
+
+**VM:** eula1's `stacks.txt:99` retains a runnable `SceNetCtlInet` thread.
+Its trace aggregate records **1,790,281** ShellCore netcontrol calls
+(`trace.txt:5142808`). This is consistent with polling, not proof of the
+returned masks: the ordinary run did not capture those payloads. The
+supervisor observed the network-check screen remaining for over ten minutes.
+The CreateUser gate is later in setup and is not reached in that capture.
+
+**READ, libSceNet N in the source ledger above:** N+`0x55ee..0x561b` issues
+the 32-byte `0x10000002` callback query. N+`0x5620` loads the event mask;
+N+`0x5624..0x5627` tests it and **returns without invoking the callback or
+acknowledging when it is zero**. Only the nonzero path invokes the callback
+at N+`0x564f`, then passes its unconsumed mask to `0x20000005` at
+N+`0x5667..0x5687`.
+
+The review change marked *every* successful query outstanding, including
+zero. Consider an idle registration followed by its first query:
+
+1. Query returns zero, and the old implementation sets `outstanding=true`.
+2. Original libSceNet does not acknowledge that zero result.
+3. An actual native UP completion enters `later` and makes the socket readable.
+4. Repeated queries return the immutable `delivered=0`, never merging `later`.
+5. The callback never sees `0x20000000`. The original worker cannot finish its
+   configuration wait and service subsequent Disconnect work.
+
+That source path explains why keeping the worker alive and returning syscall
+success did not make the check complete. A queued readiness byte and a
+successful query are insufficient when the query hides the pending mask.
+
+**Fix:** after successful query copyout, set `outstanding` only when
+`block.events != 0`. Empty polls still copy the full sourced envelope, but
+cannot reserve a transaction requiring an acknowledgement the client never
+sends. An arrival during that empty copyout remains in `later` and is visible
+on the next query. Nonempty snapshots retain all reviewed behavior: duplicate
+queries cannot enlarge the older acknowledgement, failed copyout publishes
+no new snapshot, same-bit arrivals survive, and the per-socket sleep lock
+covers state changes and copyout. A zero acknowledgement without a nonempty
+snapshot remains invalid. No Khelp or driver-lifetime code changed.
+
+### Regression coverage
+
+Two added host cases execute production `net_callback_control`: repeated
+empty queries before UP/link/DOWN completion, and an event arriving during
+an empty copyout. **Both fail before the fix** by returning zero instead of
+`0x20000000`, and pass after it. The existing nonempty transaction, failed
+copyout, concurrent acknowledgement, index and lifetime tests still pass.
+
+The guest probe [netcheck.c](../../tests/orbis/images/netcheck.c) now replays
+original libSceNet's callback *sequence* using authored code:
+
+* Public registrations **-1, 1, 4**, in the original order. Global -1 creates
+  its own socket, public 1 resolves `eth0` to its enumerated native index,
+  and absent public 4 (`wlan0`) remains inactive at index -2. The public
+  selector 4 must not be confused with a native wired index of 4.
+* Multiple empty queries on the active callbacks **without empty acknowledgements**.
+* Actual native administrative UP, readiness, nonzero query and acknowledgement.
+* Empty polls, explicit wired-link snapshot, the real nested driver link-mode
+  getter, and acknowledgement of the consumed link event.
+* More empty polls, actual native DOWN, and delivery/acknowledgement of the
+  `0x40000000` stopped-result group consumed by Disconnect. Global delivery
+  stays empty and native readiness clears after consumption.
+
+No re-registration or synthetic event injection unblocks the test. The
+producer is the real ifnet ioctl/event path. This replay tests the callback
+boundary used by Disconnect, not a mock service reply or an actual NetCtl
+IPMI completion. The separate original-service diagnostic below covers that
+latter boundary. The existing `netcheck` selection and marker oracle include
+all four new guest checks automatically.
+
+**Before-fix guest reproduction:** the same rebuilt guest probe was run
+against **the actual module copied read-only from eula1**. Registration
+passes; UP completion, link snapshot and Disconnect DOWN checks fail;
+`NETCHECK-REPLAY-RC=1`, `S24-TEST-RC=1`. Jail removal and module unload still
+succeed (`NETCHECK-UNLOAD-RC=0`). Thus the regression is reproduced without
+executing Sony services or relying on frame timing.
+
+Private reproduction files are under `/private/tmp/s27-callback-regression/`:
+`before-host.log`, `before-guest-console.log`, `before-driver.log`,
+`vm_test.py`, `module/compile.json` and `module-build.log`. The VM uses a
+snapshot of the existing fixture image, eight vCPUs and an offline launcher
+with no host NIC. The input image is unchanged.
+
+**After-fix guest result:** the identical guest probe against the rebuilt
+module passes **all 25 checks**, including the four original-sequence
+checks and the pre-existing duplicate/fault retention, protocol-zero,
+index-change rejection, driver getter, kqueue, IPv4 and descriptor-lifetime
+checks. `NETCHECK-REPLAY-RC=0`, `NETCHECK-UNLOAD-RC=0`, `S24-TEST-RC=0`, normal
+poweroff. Logs: `after-guest-console.log`, `after-driver.log`. Only the empty
+snapshot condition changed in production between these guest runs.
+
+Host validation with `PYTHONPATH=tests/orbis` passes **33 tests** across
+`test_netcheck`, `test_netcheck_driver_lifetime`, `test_net_init`,
+`test_selection` and `test_sce_preload`. Contract checks pass at the same
+365-syscall/43-struct pins. The local fallback cross-build compiles all
+66 module sources and merges CTF, without changing shared kernel objects or
+FreeBSD source. Corrected module:
+`/private/tmp/s27-callback-regression/module/orbis.ko`, SHA-256
+`0efbb257618e17eece1e35728436a54b48dbed11586fe76165e5b68ba8956a08`.
+The normal `tools/check.sh kernel` remains unavailable under this sandbox's
+shared object-directory permissions, as recorded in
+[s27-after-eula.md](s27-after-eula.md#validation-and-build-handoff).
+
+### Original-service Disconnect diagnostic
+
+**VM:** `/private/tmp/s27-callback-s24/runs/callbacks`, driver **ok**. This
+runs the unmodified original services with the corrected module and an
+opt-in authored Disconnect request; it is not a visual first-boot rerun.
+At trace **90976 ms**, authored PID 4433 sends the sourced `0x2000d`
+24-byte request (sequence 689). Transport and method results are zero;
+`netctl-probe-rc=0`. At **90995 ms**, **original ShellCore PID 2414** sets
+bank **0**, mask **2**, on **real ShellUI PID 2734's connection**, errno zero.
+Banks 1/2 follow at 90995/90996 ms. References: `trace.txt:299695` and
+`299753–299755`; `stdout.txt:1–9`. The opt-in validator accepts this exact
+request-to-original-UI notification correlation.
+
+The original IPv4 worker's aggregates report two successful registrations,
+2858 successful queries and three successful acknowledgements. The nested
+link-mode getter, explicit link snapshot and empty DNS clear succeed. These
+observations independently confirm the source-level empty-poll diagnosis;
+the driver admission did not reject the real link-mode getter. The native
+observer completes with status 0; teardown leaves zero clients and returns
+status 0. QEMU eventually powers off. Its later `rc.shutdown` jail watchdog
+message in `console.log` is outside that callback/completion acceptance and
+is not presented as a clean full-system shutdown gate.
+
+Reproduction from this worktree (uses existing private inputs, writes only
+private run outputs; no console hardware or external network):
+
+```sh
+MAKEOBJDIRPREFIX=/private/tmp/s27-callback-s24/obj \
+QEMU=/private/tmp/s27-netcheck-impl/qemu-isolated.py SMP=8 MEM=4G \
+python3.14 tests/experiments/s27_netcheck.py --private-lock \
+  --disconnect-probe-delay 90 \
+  --disconnect-probe /private/tmp/s27-netcheck-impl/netctl-probe/netctl_disconnect \
+  --out /private/tmp/s27-callback-s24 run --label callbacks \
+  --image /Volumes/Dane/orbkit-dev/obj/s24/image/openprospero.qcow2 \
+  --retail-dir /Volumes/Dane/orbkit-dev/obj/s24/image/retail \
+  --firmware "$HOME/ps4-abi-store/ps4/firmware/11.00" \
+  --module /private/tmp/s27-callback-regression/module/orbis.ko \
+  --pad-module /Volumes/Dane/orbkit-dev/obj/s27main-6969bec/s24_pad_test.ko \
+  --pad-native-trace --evf-name SceNetCtlInet --evf-name SceNetCtlInet6 \
+  --opgpu-no-draw \
+  --opgpu-module /Volumes/Dane/orbkit-dev/obj/t5-modules-0ad5057/opgpu.ko \
+  --opgpu-backend /Volumes/Dane/orbkit-dev/obj/t5-modules-0ad5057/opgpu-live \
+  --wait 140 --pad-script '60:attach'
+```
+
+Use a new output directory/label for another run. For the supervisor's
+untouched first-boot check, use the net8/eula1 input plan and rendering
+arguments with this corrected module, **without** the extra Disconnect
+probe. Reaching the next original scene still needs visual acceptance.
+The normal gate regression is `tools/check.sh orbis --only netcheck` on a
+host permitted to write the shared build outputs. No commit or bead closure
+was performed; the shared Beads database remains inaccessible to this
+sandbox (`openat LOCK: operation not permitted`).

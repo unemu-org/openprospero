@@ -2809,6 +2809,9 @@ test = "tests/orbis/images/ipmi_step46.c#ipmi c46 client teardown"
 # Replay: tests/orbis/images/ipmi_step46.c (raw + original public methods).
 # 251/492/255/456/457, zero lengths and full admission remain ENOSYS; bounds,
 # copy-fault rollback and teardown are DESIGN. See t2-ipmi-step46.md reference table.
+# 464: READ-derived four-byte session peer-type query; ASSUMED 0/1
+# default-title/listed-system policy. tests/orbis/test_ipmi.py and
+# docs/research/s27-after-eula.md. Other unresolved metadata ops remain ENOSYS.
 
 [[syscall]]
 nr = 623

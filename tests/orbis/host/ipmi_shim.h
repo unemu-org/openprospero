@@ -98,7 +98,7 @@ static sbintime_t sbinuptime(void) {
 struct prison { struct prison *pr_parent;struct mtx pr_mtx;void *osd; };
 static struct prison prison0;
 struct ucred { struct prison *cr_prison; };
-struct sce_proc { struct sx lock;struct sce_ipmi_owner *ipmi; };
+struct sce_proc { struct sx lock;struct sce_ipmi_owner *ipmi;bool title; };
 struct proc { void *p_sysent;struct sce_proc *p_emuldata;int p_pid; };
 struct thread { struct proc *td_proc;struct ucred *td_ucred;int td_tid;long td_retval[2];_Atomic int interrupt; };
 static _Thread_local struct thread *current;

@@ -287,6 +287,48 @@ class NetcheckTests(unittest.TestCase):
         self.assertEqual(self.k.control(7, 0x20000005, 32), 0)
         self.assertFalse(self.k.readable())
 
+    def test_original_dispatcher_empty_polls_need_no_ack_before_completion(self):
+        # READ N+5620..5627: an empty query skips the callback AND ack.
+        # Do not let those polls hide subsequent UP, link or DOWN results.
+        self.words({0: 20}, 8)
+        self.assertEqual(self.k.control(7, 0x20000003, 8), 0)
+        for completion in (0x20000000, 4, 0x40000000):
+            for _ in range(3):
+                self.words({0: 20}, 32)
+                self.assertEqual(self.k.control(7, 0x10000002, 32), 0)
+                self.assertEqual(int.from_bytes(self.b[16:24], 'little'), 0)
+            self.k.arrived(completion)
+            self.words({0: 20}, 32)
+            self.assertEqual(self.k.control(7, 0x10000002, 32), 0)
+            self.assertEqual(int.from_bytes(self.b[16:24], 'little'), completion)
+            self.words({0: 20}, 32)
+            self.assertEqual(self.k.control(7, 0x20000005, 32), 0)
+            self.assertFalse(self.k.readable())
+
+    def test_event_during_empty_copyout_is_visible_without_ack(self):
+        self.words({0: 20}, 8)
+        self.assertEqual(self.k.control(7, 0x20000003, 8), 0)
+        self.words({0: 20}, 32)
+        self.k.pause_copyout()
+        results = {}
+        query = threading.Thread(target=lambda: results.update(
+            query=self.k.control_at(7, 0x10000002, 0)))
+        query.start()
+        try:
+            self.assertEqual(self.k.wait_copyout(), 1)
+            self.k.arrived(0x20000000)
+        finally:
+            self.k.resume_copyout()
+            query.join(2)
+        self.assertEqual(results, {'query': 0})
+        self.assertEqual(int.from_bytes(self.b[16:24], 'little'), 0)
+        self.assertTrue(self.k.readable())
+        self.words({0: 20}, 32)
+        self.assertEqual(self.k.control(7, 0x20000005, 32), 22)
+        self.assertTrue(self.k.readable())
+        self.assertEqual(self.k.control(7, 0x10000002, 32), 0)
+        self.assertEqual(int.from_bytes(self.b[16:24], 'little'), 0x20000000)
+
     def test_callback_validation_and_unknown_operations(self):
         self.assertEqual(self.k.control(-1, 0x123, 999), 78)
         self.assertEqual(self.k.ensured(), 0)
