@@ -34,6 +34,7 @@ static unsigned request, delivered, answered;
 static unsigned cleanup_pauses;
 static int worker_waiting, release_worker, delayed_finished;
 static void *client_args;
+static unsigned char *receive_payload;
 static int mode(const char *s) { const char *m=getenv("CASE");return m && !strcmp(m,s); }
 static int delayed_thread(void) {
     return mode("never_ready") || mode("never_done") || mode("delayed_ready") ||
@@ -152,7 +153,11 @@ static long model_ipmi(long a,long b,long c,long d,long e,long f,int *cf) {
         Q *in=(void *)q(v,16);assert(in[1]==16 && q((void *)in[0],0)==16 && q((void *)in[0],8)==4);
         struct buffer *out=(void *)q(v,24);assert(out[0].capacity==64 && out[1].capacity==4);
         assert(out[0].actual==0x8899aabbccddeeffUL && out[1].actual==0xffeeddccbbaa9988UL);
-        assert(equal((void *)(out[0].data+32),">>>>>>>>",8));
+        for(unsigned j=0;j<64;j++) {
+            unsigned char expected=j<32?(calls>8?0x11+j:0xa5):j<40?0x3e:0xe3;
+            assert(((unsigned char *)out[0].data)[j]==expected);
+        }
+        assert(*(W *)out[1].data==(calls>8?0x5c5c5c5cU:0xa5a5a5a5U));
         return exchange(0x8041,(void *)d,cf);
     }
     if(a==0x201) {
@@ -167,6 +172,8 @@ static long model_ipmi(long a,long b,long c,long d,long e,long f,int *cf) {
         unsigned kind=request;delivered=1;receives++;
         if(failing_step()==(kind==1?2:kind==0x8041?5:7)) {*cf=1;return 22;}
         unsigned char *p=(void *)args[0],*ctl=(void *)args[2];
+        receive_payload=p;
+        for(unsigned j=0;j<1280;j++)assert(p[j]==0xa5);
         memset(p+1024,0x5a,256); /* Exercise the whole enlarged allocation. */
         putq(ctl,0,kind==1?340:kind==0x8041?120:8);
         put32(ctl,8,kind);put32(ctl,12,kind==0x8041?13:12);
@@ -176,27 +183,51 @@ static long model_ipmi(long a,long b,long c,long d,long e,long f,int *cf) {
             putq(p,0,(Q)active_context->peer.session.data);put32(p,8,101);put32(p,12,0x30022);
             put32(p,16,1);put32(p,20,2);put32(p,24,16);putq(p,28,16);put32(p,36,4);
             put32(p,44,64);put32(p,48,4);
+            if(calls>8) {
+                struct buffer *out=(void *)q(client_args,24);
+                if(mode("inout") || mode("inout_partial")) {
+                    copy(p+52,(void *)out[0].data,mode("inout_partial")?16:64);
+                    copy(p+116,(void *)out[1].data,mode("inout_partial")?2:4);
+                }
+                if(mode("inout_zero"))memset(p+52,0,68);
+                if(mode("inout_size"))putq(ctl,0,121);
+            }
         } else putq(p,0,(Q)active_context->peer.session.data);
         if(mode("receive_guard"))p[1280]=0;
         return 0;
     }
     if(a==0x232) {
         unsigned char *v=(void *)d;assert(b==13 && e==24 && f==(long)COOKIE);
-        const unsigned lengths[8]={0,16,32,40,64,64,64,64};
-        const W results[8]={0,0,0,0,0,0xffffffffU,0x80020003U,1};
-        unsigned i=(unsigned)replies++;assert(i<8);
+        const unsigned lengths[10]={0,16,32,40,64,64,64,64,64,64};
+        const W results[10]={0,0,0,0,0,0xffffffffU,0x80020003U,1,0,0};
+        unsigned i=(unsigned)replies++;assert(i<10);
         assert(w(v,0)==results[i] && w(v,4)==2 && w(v,16)==1);
         struct buffer *out=(void *)q(v,8);
         assert(out[0].capacity==64 && out[0].actual==lengths[i]);
-        assert(out[1].capacity==4 && out[1].actual==4 && *(W *)out[1].data==0);
-        for(unsigned j=0;j<64;j++)assert(((unsigned char *)out[0].data)[j]==0x40+j);
+        assert(out[1].capacity==4 && out[1].actual==4);
+        if(i<8) {
+            assert(*(W *)out[1].data==0);
+            for(unsigned j=0;j<64;j++)assert(((unsigned char *)out[0].data)[j]==0x40+j);
+        } else {
+            /* Reply must alias the live receive allocation, with no out0 write. */
+            assert(out[0].data==(Q)(receive_payload+52));
+            assert(out[1].data==(Q)(receive_payload+116));
+            for(unsigned j=0;j<64;j++) {
+                unsigned char expected=mode("inout") || (mode("inout_partial") && j<16)?
+                    (j<32?0x11+j:j<40?0x3e:0xe3):mode("inout_zero")?0:0xa5;
+                assert(receive_payload[52+j]==expected);
+            }
+            W expected=i==9 || mode("inout_zero")?0:mode("inout")?0x5c5c5c5cU:
+                mode("inout_partial")?0xa5a55c5cU:0xa5a5a5a5U;
+            assert(w(receive_payload,116)==expected);
+        }
         if(failing_step()==6) {*cf=1;return 22;}
         struct buffer *dst=(void *)q(client_args,24);
         unsigned amount=lengths[i];if(mode("clamp") && amount>32)amount=32;
         /* Alternative transport behavior only: retail error-path copy is unknown. */
         if(!mode("negative_no_copy") || !(results[i]&0x80000000U)) {
             copy((void *)dst[0].data,(void *)out[0].data,amount);
-            *(W *)dst[1].data=0;
+            copy((void *)dst[1].data,(void *)out[1].data,4);
         }
         dst[0].actual=lengths[i];dst[1].actual=4;
         put32((void *)q(client_args,32),0,results[i]);
@@ -249,7 +280,8 @@ int main(void) {
         assert(delayed_finished && cleanup_pauses==(mode("late_done")?WAIT_ATTEMPTS+5:WAIT_ATTEMPTS/2));
         printf("delayed completion polls %u joined %d\n",cleanup_pauses,joins);
     }
-    if(mode("client") || mode("clamp") || mode("negative_no_copy") || mode("join_error") || mode("session_enoent"))
+    if(mode("client") || mode("clamp") || mode("negative_no_copy") || mode("join_error") || mode("session_enoent") ||
+        mode("inout") || mode("inout_partial") || mode("inout_zero"))
         assert(calls==CASES && receives==CASES+2 && replies==CASES && client_destroyed==1);
     if(mode("receive_empty") || mode("receive_eintr"))assert(polls==RECEIVE_ATTEMPTS && !session_created);
     return 0;
@@ -288,7 +320,7 @@ class ExtentCollector(unittest.TestCase):
             marker_same, saved_same = int(extent <= 32), int(extent <= 40)
             self.assertRegex(out, rf'(?m)^seq {seq} actual_req {extent} cf 0 errno 0 result32 0x0 method 0x{method:x} actual0 {extent} actual1 4 count 0 changed 0x{mask:x} marker_same {marker_same} saved_same {saved_same} guards 1$')
             self.assertIn(f'server seq {seq} cf 0 errno 0 result32 0x0 guards 1', out)
-        self.assertIn('final client_records 8 server_records 8 protocol_ok 1 server_clean 1', out)
+        self.assertIn('final client_records 10 server_records 10 protocol_ok 1 server_clean 1', out)
         self.assertIn('client_destroy cf 0 errno 0 result32 0x0', out)
         self.assertIn('cleanup server_done 1 joined 1', out)
         self.assertNotIn('INCOMPLETE', out)
@@ -298,13 +330,40 @@ class ExtentCollector(unittest.TestCase):
         for seq, method in ((6, 0xffffffff), (7, 0x80020003)):
             self.assertRegex(out, rf'(?m)^seq {seq} actual_req 64 cf 0 errno 0 result32 0x0 method 0x{method:x} actual0 64 actual1 4 count 2779096485 changed 0x0 marker_same 1 saved_same 1 guards 1$')
         self.assertRegex(out, r'(?m)^seq 8 actual_req 64 .*method 0x1 actual0 64 actual1 4 count 0 changed 0xffffffffffffffff marker_same 0 saved_same 0 guards 1$')
-        self.assertIn('final client_records 8 server_records 8 protocol_ok 1 server_clean 1', out)
+        self.assertIn('final client_records 10 server_records 10 protocol_ok 1 server_clean 1', out)
         self.assertIn('cleanup server_done 1 joined 1', out)
         self.assertNotIn('INCOMPLETE', out)
 
     def test_collector_does_not_assume_the_unknown_retail_extent(self):
         out = self.execute('clamp')
         self.assertRegex(out, r'seq 5 actual_req 64 .*actual0 64 .*changed 0xffffffff marker_same 1 saved_same 1 guards 1')
+
+    def test_receive_area_and_aliased_replies_report_each_possible_seed(self):
+        # These are transport doubles, not claims about retail copy semantics.
+        cases = (
+            ('client', 0, 0xffffffffffffffff, 0, 0xf, 0xffffffffffffffff, 0, 0xa5a5a5a5),
+            ('inout', 0xffffffffffffffff, 0, 0xf, 0, 0, 1, 0x5c5c5c5c),
+            ('inout_partial', 0xffff, 0xffffffffffff0000, 0x3, 0xc,
+             0xffffffffffff0000, 0, 0xa5a55c5c),
+            ('inout_zero', 0, 0, 0, 0, 0xffffffffffffffff, 0, 0),
+        )
+        for mode, client0, fill0, client1, fill1, changed, same, count in cases:
+            with self.subTest(mode=mode):
+                out = self.execute(mode)
+                for seq in (9, 10):
+                    self.assertRegex(out, rf'(?m)^server_input seq {seq} control_size 120 out0_client 0x{client0:x} out0_fill 0x{fill0:x} out1_client 0x{client1:x} out1_fill 0x{fill1:x}$')
+                    self.assertRegex(out, rf'(?m)^seq {seq} actual_req 64 cf 0 errno 0 result32 0x0 method 0x0 actual0 64 actual1 4 count {count if seq == 9 else 0} changed 0x{changed:x} marker_same {same} saved_same {same} guards 1$')
+                    self.assertIn(f'server seq {seq} cf 0 errno 0 result32 0x0 guards 1', out)
+                self.assertIn('final client_records 10 server_records 10 protocol_ok 1 server_clean 1', out)
+                self.assertIn('cleanup server_done 1 joined 1', out)
+                self.assertNotIn('INCOMPLETE', out)
+
+    def test_unexpected_control_size_is_recorded_before_protocol_rejection(self):
+        out = self.execute('inout_size')
+        self.assertIn('server_input seq 9 control_size 121 ', out)
+        self.assertIn('INCOMPLETE server receive_method step 5 completed 8 ', out)
+        self.assertNotIn('server_input seq 10 ', out)
+        self.assertIn('cleanup server_done 1 joined 1', out)
 
     def test_thread_refuses_a_request_from_another_pid(self):
         out = self.execute('wrong_pid')

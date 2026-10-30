@@ -163,8 +163,11 @@ EOF
     fi
     observer_phase=observing
     observer_rc=0
-    observer_command timeout -s INT -k 2 "$OBSERVER_DURATION" dtrace -s /mnt/observer.d \
-        -n 'END { printf("S24-OBSERVER-DTRACE-END\n"); }' \
+    # The END marker must be part of the same D program: a separate -n
+    # program does not reference $1/$2 and DTrace rejects the extra arguments.
+    { cat /mnt/observer.d && printf '\nEND { printf("S24-OBSERVER-DTRACE-END\\n"); }\n'; } \
+        > "$R/observer-run.d" || exit 1
+    observer_command timeout -s INT -k 2 "$OBSERVER_DURATION" dtrace -s "$R/observer-run.d" \
         "$observer_pid" "$observer_tid" > "$R/observer-out.txt" 2>> "$R/observer.err" || observer_rc=$?
     echo "observer-dtrace-status=$observer_rc"
     # FreeBSD timeout returns 124 even after -k sends SIGKILL. Require

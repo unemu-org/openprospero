@@ -166,6 +166,13 @@ static int server(int handle)
                 for(unsigned i=0;i<n;i++)expected[28+i]=(unsigned char)i;
                 if(method==0 && n==4)put32(expected+28,11);
                 put32(expected+28+n,capacity);
+                /* MEASURED tests/experiments/s27_ipmi_output_extent.expected,
+                 * seq 9/10: client output prefill follows the packed message.
+                 * The read-only page holds zero; after the retained reply is
+                 * consumed, the next method 7 call submits its 0x5a output. */
+                if(method==0x30013)fill(expected+32+n,0x6d,capacity);
+                if(method==0x100)fill(expected+32+n,0,capacity);
+                if(method==7 && n==1 && capacity==1)fill(expected+32+n,0x5a,capacity);
                 check(c.kid==(unsigned)session_kid && c.size==32+n+capacity &&
                     equal(data,expected,sizeof(data)),"ipmi step3 raw packing and tails");
                 if(respond(session_memory,method,data+28,n,capacity,c.kind==0x8041))return 87;
@@ -176,6 +183,8 @@ static int server(int handle)
         check(simple(5,session_kid)==ENOENT,"ipmi step3 destroy session");
         check(!simple(1,server_kid),"ipmi step3 destroy server");
     }
+    /* 23 earlier calls + two faulting deliveries + two post-retry calls.
+     * Consuming each retained reply must not deliver another request. */
     check(deliveries==27,"ipmi step3 exactly once callbacks");
     return fails;
 }
@@ -230,7 +239,8 @@ static int client(int handle)
     }
     /* Own Lnc-shaped callback computes its result from its delivery count. */
     for(unsigned mode=0;mode<2;mode++) {
-        unsigned char status[12];int method=SENTINEL,error;u64 actual=~0UL;
+        unsigned char status[12];fill(status,0x6d,sizeof(status));
+        int method=SENTINEL,error;u64 actual=~0UL;
         struct sce_ipmi_data in={0,0};struct sce_ipmi_buffer b={PTR(status),12,~0UL};
         if(public_mode) {
             error=mode ? invoke_desc(object,0x30013,&in,1,&method,&b,1) :
@@ -243,13 +253,22 @@ static int client(int handle)
         unsigned char expected[12];put32(expected,22+mode);put32(expected+4,(22+mode)*7);put32(expected+8,0x13579bdf);
         check(!error && !method && actual==12 && equal(status,expected,12),"ipmi step3 own computed status");
     }
+    /* Submit reads the output prefill; only final reply copyout must fault. */
+    int f;
+    i64 readonly=sc6(NR_MMAP,0,0x4000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0,&f);
+    check(!f,"ipmi step3 output page maps writable");
+    if(f)return fails;
+    *(unsigned char *)readonly=0;
+    sc6(NR_MPROTECT,readonly,0x4000,PROT_READ,0,0,0,&f);
+    check(!f,"ipmi step3 output page becomes read-only");
+    if(f)return fails;
     for(unsigned mode=0;mode<2;mode++) {
         unsigned char in[1]={0},output[2]={0xa5,0xa5};int method=SENTINEL;
-        struct sce_ipmi_data d={PTR(in),1};struct sce_ipmi_buffer b={1,1,~0UL};
+        struct sce_ipmi_data d={PTR(in),1};struct sce_ipmi_buffer b={readonly,1,~0UL};
         struct sce_ipmi_invoke a={.method=0x100,.inputs=1,.outputs=1,.in=PTR(&d),.out=PTR(&b),.result=PTR(&method),.mode=mode};
         u64 actual=~0UL;
         int error=public_mode ? (mode ? invoke_desc(object,0x100,&d,1,&method,&b,1) :
-            invoke_simple(object,0x100,in,1,&method,(void *)1,&actual,1)) : call(0x320,kid,&a,sizeof(a),&r);
+            invoke_simple(object,0x100,in,1,&method,(void *)readonly,&actual,1)) : call(0x320,kid,&a,sizeof(a),&r);
         check((public_mode ? error!=0 : error==EFAULT) && method==SENTINEL,
             "ipmi step3 client EFAULT retains result");
         b.data=PTR(output);
@@ -263,6 +282,8 @@ static int client(int handle)
             invoke_simple(object,7,in,1,&method,output,&actual,1)) : call(0x320,kid,&a,sizeof(a),&r);
         check(!error,"ipmi step3 session usable after fault");
     }
+    sc6(NR_MUNMAP,readonly,0x4000,0,0,0,0,&f);
+    check(!f,"ipmi step3 output page unmapped");
     timeout=1000000;u64 disc=PTR(&timeout);
     check(!call(0x310,kid,&disc,8,&r),"ipmi step3 disconnect");
     check(!simple(3,kid),"ipmi step3 destroy client");put32(object+8,-1);

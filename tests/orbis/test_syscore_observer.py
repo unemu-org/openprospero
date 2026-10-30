@@ -111,6 +111,9 @@ echo "timeout $*" >> "$TEST_ROOT/commands"
 shift
 exec "$@"
 ''')
+        self.command("cat", '''if [ "$1" = /mnt/observer.d ]; then echo 'authored-program'; exit 0; fi
+exec /bin/cat "$@"
+''')
         self.command("sleep", '''echo "sleep $*" >> "$TEST_ROOT/commands"
 [ "$1" != 0.1 ] || /bin/sleep 0.01
 exit 0
@@ -159,14 +162,17 @@ esac
         result = self.execute()
         self.assertEqual(result.returncode, 0, result.stderr)
         for record in ("observer-target pid=900 tid=700000 name=eboot.bin",
-                       'armed -s /mnt/observer.d -n END { printf("S24-OBSERVER-DTRACE-END\\n"); } 900 700000',
+                       'observer-run.d 900 700000',
                        "observer-worker-status=0 phase=complete", "normal diagnostic",
                        "S24-OBSERVER-EXPORT-END"):
             self.assertIn(record, result.stdout)
         commands = (self.root/"commands").read_text()
         self.assertEqual(commands.count("sleep 1\n"), 2)
         self.assertIn("timeout 15 dtrace -e -s /mnt/observer.d 900 700000", commands)
-        self.assertIn("timeout 90 dtrace -s /mnt/observer.d -n ", commands)
+        self.assertIn("timeout 90 dtrace -s "+str(self.root/"observer-run.d")+" 900 700000", commands)
+        # The END marker is part of the one D program, so DTrace accepts $1/$2.
+        self.assertEqual((self.root/"observer-run.d").read_text(),
+                         'authored-program\n\nEND { printf("S24-OBSERVER-DTRACE-END\\n"); }\n')
 
     def test_late_activation_and_expected_timeout_exit(self):
         result = self.execute(CLOCK="50", RUN_RC="124")

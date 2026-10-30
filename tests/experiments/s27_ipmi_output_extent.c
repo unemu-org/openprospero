@@ -4,9 +4,18 @@
  * Own objects only, no fork, single process, one server thread.
  * Supervisor runs retail. No Sony service, device, user record, foreign
  * process, or kernel inspection.
- * Two outputs, capacities 64/4; independently vary actual0, count stays zero.
+ * Two outputs, capacities 64/4; cases 1-8 vary actual0 with count zero.
  * Cases 1-5: method result 0, actual0 0/16/32/40/64 (retail run 5).
  * Cases 6-8: method result -1/0x80020003/1, actual0 64, actual1 4.
+ * Cases 9-10: client out0 bytes 0..31=0x11+j, 32..39=0x3e,
+ * 40..63=0xe3; out1=0x5c5c5c5c. Reply from receive payload+52/+116,
+ * actual 64/4, result 0: case 9 writes neither output; case 10 writes
+ * only out1=0. The 1280-byte server receive buffer starts filled with 0xa5.
+ * server_input records seq, control_size and out0_client/out0_fill (64-bit)
+ * and out1_client/out1_fill (4-bit) masks: bit j tests payload[52+j] or
+ * payload[116+j], respectively, for the client's initial byte or server
+ * fill, before any reply write.
+ * Client seq records keep changed, marker_same, saved_same and count.
  * Observe whether negative results suppress data or length writeback; the
  * existing method field records the client's result word in every case.
  * A marker at output0+32 models the UI canary INSIDE a real 64-byte allocation.
@@ -34,7 +43,7 @@ typedef ps4abi_u64 Q;
 typedef ps4abi_u32 W;
 #define G 0x725349504d493034UL
 #define COOKIE 0xdeadbadecafebeafUL
-#define CASES 8
+#define CASES 10
 #define RECEIVE_ATTEMPTS 64
 #define RECEIVE_CAPACITY (1024 + 0x100)
 #define WAIT_ATTEMPTS 100
@@ -46,8 +55,10 @@ struct window { Q pre[2]; unsigned char data[64]; Q post[2]; };
 struct word { Q pre[2]; int value; W pad; Q post[2]; };
 struct buffer { Q data, capacity, actual; };
 struct buffers { Q pre[2]; struct buffer b[2]; Q post[2]; };
+struct payload { Q pre[2]; unsigned char data[RECEIVE_CAPACITY]; Q post[2]; };
+struct received { Q control_size, out0_client, out0_fill; W out1_client, out1_fill, seen; };
 struct obs { long rax; int carry, result; };
-struct summary { W step, ok, completed, clean; struct obs last, reply[CASES]; W guards[CASES]; };
+struct summary { W step, ok, completed, clean; struct obs last, reply[CASES]; W guards[CASES]; struct received input[CASES]; };
 struct result { struct obs call; Q actual0, actual1, changed; W count, marker_same, saved_same, guards; };
 struct peer { char name[24]; long pid; struct identity server, session, client, handler; };
 struct context {
@@ -88,7 +99,8 @@ static struct obs call(W op,int kid,void *args,Q size,Q cookie)
     return o;
 }
 static int ok(struct obs o) { return !o.carry && o.rax==0 && o.result>=0; }
-static unsigned extent(unsigned i) { const unsigned n[CASES]={0,16,32,40,64,64,64,64};return n[i]; }
+static unsigned extent(unsigned i) { const unsigned n[CASES]={0,16,32,40,64,64,64,64,64,64};return n[i]; }
+static unsigned char initial_byte(unsigned j) { return j<32?(unsigned char)(0x11+j):j<40?0x3e:0xe3; }
 static int method_result(unsigned i)
 {
     switch(i) {
@@ -104,47 +116,58 @@ static struct obs create(struct peer *p,int server)
     Q a[3]={(Q)(server?p->server.data:p->client.data),(Q)p->name,(Q)config};
     return call(server?0:2,-1,a,24,COOKIE);
 }
-static int receive(struct context *c,int server,unsigned kind,int target)
+static int receive(struct context *c,int server,unsigned kind,int target,struct payload *payload,struct received *input)
 {
     struct peer *p=&c->peer;
-    struct { Q pre[2];unsigned char data[RECEIVE_CAPACITY];Q post[2]; } payload;
-    struct identity ctl;fill(&payload,0xa5,sizeof payload);fill(&ctl,0xa5,sizeof ctl);
-    guards(payload.pre,payload.post);guards(ctl.pre,ctl.post);
+    struct identity ctl;fill(payload,0xa5,sizeof *payload);fill(&ctl,0xa5,sizeof ctl);
+    guards(payload->pre,payload->post);guards(ctl.pre,ctl.post);
     struct word poll;struct obs o={0,0,-1};
     /* The existing dispatch-mode-2 shape: optional points at a zero u32.
      * Never enter 201 with NULL (the unbounded blocking form). */
     for(unsigned n=0;n<RECEIVE_ATTEMPTS;n++) {
         if(LOAD(c->stop))return -1;
         word_init(&poll,0);
-        Q a[4]={(Q)payload.data,sizeof payload.data,(Q)ctl.data,(Q)&poll.value};
+        Q a[4]={(Q)payload->data,sizeof payload->data,(Q)ctl.data,(Q)&poll.value};
         o=call(0x201,server,a,32,COOKIE);c->summary.last=o;
-        if(!word_ok(&poll) || !intact(payload.pre,payload.post) ||
+        if(!word_ok(&poll) || !intact(payload->pre,payload->post) ||
             !intact(ctl.pre,ctl.post))return -1;
         if(ok(o))break;
         if(!o.carry || (o.rax!=35 && o.rax!=4))return -1; /* EAGAIN/EINTR */
         if(n+1<RECEIVE_ATTEMPTS && c->pause(PAUSE_US))return -1;
     }
-    if(!ok(o) || !intact(payload.pre,payload.post) || !intact(ctl.pre,ctl.post) ||
+    if(!ok(o) || !intact(payload->pre,payload->post) || !intact(ctl.pre,ctl.post) ||
         w(ctl.data,8)!=kind || q(ctl.data,16)!=(Q)p->handler.data ||
         (target>=0 && w(ctl.data,12)!=(W)target))return -1;
-    if(kind==1 && (q(ctl.data,0)!=340 || w(payload.data,0)!=(W)p->pid))return -1;
-    if(kind==0x8041 && (q(ctl.data,0)!=120 || q(payload.data,0)!=(Q)p->session.data ||
-        w(payload.data,8)!=(W)p->pid || w(payload.data,12)!=0x30022 ||
-        w(payload.data,16)!=1 || w(payload.data,20)!=2 || w(payload.data,24)!=16 ||
-        q(payload.data,28)!=16 || w(payload.data,36)!=4 ||
-        w(payload.data,44)!=64 || w(payload.data,48)!=4))return -1;
-    if(kind==3 && (q(ctl.data,0)!=8 || q(payload.data,0)!=(Q)p->session.data))return -1;
+    if(kind==0x8041 && input) {
+        input->control_size=q(ctl.data,0);input->seen=1;
+        for(unsigned j=0;j<64;j++) {
+            if(payload->data[52+j]==initial_byte(j))input->out0_client|=1UL<<j;
+            if(payload->data[52+j]==0xa5)input->out0_fill|=1UL<<j;
+        }
+        for(unsigned j=0;j<4;j++) {
+            if(payload->data[116+j]==0x5c)input->out1_client|=1U<<j;
+            if(payload->data[116+j]==0xa5)input->out1_fill|=1U<<j;
+        }
+    }
+    if(kind==1 && (q(ctl.data,0)!=340 || w(payload->data,0)!=(W)p->pid))return -1;
+    if(kind==0x8041 && (q(ctl.data,0)!=120 || q(payload->data,0)!=(Q)p->session.data ||
+        w(payload->data,8)!=(W)p->pid || w(payload->data,12)!=0x30022 ||
+        w(payload->data,16)!=1 || w(payload->data,20)!=2 || w(payload->data,24)!=16 ||
+        q(payload->data,28)!=16 || w(payload->data,36)!=4 ||
+        w(payload->data,44)!=64 || w(payload->data,48)!=4))return -1;
+    if(kind==3 && (q(ctl.data,0)!=8 || q(payload->data,0)!=(Q)p->session.data))return -1;
     return (int)w(ctl.data,12);
 }
 static void *server_main(void *arg)
 {
     struct context *c=arg;struct peer *p=&c->peer;
     struct summary *s=&c->summary;
+    struct payload payload;
     int server=-1,session=-1,client=-1,answer=0;
     s->step=1;s->last=create(p,1);server=ok(s->last)?s->last.result:-1;
     STORE(c->ready,server>=0?1:2);
     if(server<0)goto cleanup;
-    s->step=2;client=receive(c,server,1,-1);
+    s->step=2;client=receive(c,server,1,-1,&payload,0);
     if(client<0)goto cleanup;
     Q cfg[2]={16,0},a[2]={(Q)p->session.data,(Q)cfg};
     s->step=3;s->last=call(4,-1,a,16,COOKIE);
@@ -153,23 +176,27 @@ static void *server_main(void *arg)
     s->step=4;s->last=call(0x212,client,&answer,4,COOKIE);
     if(!ok(s->last))goto cleanup;
     for(unsigned i=0;i<CASES;i++) {
-        s->step=5;if(receive(c,server,0x8041,session)<0)goto cleanup;
+        s->step=5;if(receive(c,server,0x8041,session,&payload,i>=8?&s->input[i]:0)<0)goto cleanup;
         struct window source;guards(source.pre,source.post);
         for(unsigned j=0;j<64;j++)source.data[j]=(unsigned char)(0x40+j);
         struct word count;word_init(&count,0);
         struct buffers b;guards(b.pre,b.post);
         b.b[0]=(struct buffer){(Q)source.data,64,extent(i)};
         b.b[1]=(struct buffer){(Q)&count.value,4,4};
+        if(i>=8) {
+            b.b[0].data=(Q)(payload.data+52);b.b[1].data=(Q)(payload.data+116);
+            if(i==9)put32(payload.data,116,0);
+        }
         struct { int result;W count;Q buffers;W mode,pad; } reply={method_result(i),2,(Q)b.b,1,0};
         s->step=6;s->reply[i]=s->last=call(0x232,session,&reply,24,COOKIE);
         s->guards[i]=intact(source.pre,source.post) && word_ok(&count) &&
-            intact(b.pre,b.post) && b.b[0].data==(Q)source.data && b.b[0].capacity==64 &&
-            b.b[0].actual==extent(i) && b.b[1].data==(Q)&count.value &&
-            b.b[1].capacity==4 && b.b[1].actual==4;
+            intact(b.pre,b.post) && b.b[0].data==(i>=8?(Q)(payload.data+52):(Q)source.data) && b.b[0].capacity==64 &&
+            b.b[0].actual==extent(i) && b.b[1].data==(i>=8?(Q)(payload.data+116):(Q)&count.value) &&
+            b.b[1].capacity==4 && b.b[1].actual==4 && intact(payload.pre,payload.post);
         s->completed=i+1;
         if(!ok(s->reply[i]) || !s->guards[i])goto cleanup;
     }
-    s->step=7;if(receive(c,server,3,client)<0)goto cleanup;
+    s->step=7;if(receive(c,server,3,client,&payload,0)<0)goto cleanup;
     s->step=8;s->last=call(0x222,client,&answer,4,COOKIE);
     if(!ok(s->last))goto cleanup;
     s->step=0;s->ok=1;
@@ -257,8 +284,9 @@ void ps4abi_main(void)
     for(unsigned i=0;i<CASES;i++) {
         struct window out;guards(out.pre,out.post);fill(out.data,0xa5,64);
         fill(out.data+32,0x3e,8);fill(out.data+40,0xe3,24);
+        if(i>=8)for(unsigned j=0;j<64;j++)out.data[j]=initial_byte(j);
         unsigned char before[64];copy(before,out.data,64);
-        struct word count,method;word_init(&count,(int)0xa5a5a5a5U);word_init(&method,(int)0xa5a5a5a5U);
+        struct word count,method;word_init(&count,i>=8?0x5c5c5c5c:(int)0xa5a5a5a5U);word_init(&method,(int)0xa5a5a5a5U);
         struct buffers b;guards(b.pre,b.post);
         b.b[0]=(struct buffer){(Q)out.data,64,0x8899aabbccddeeffUL};
         b.b[1]=(struct buffer){(Q)&count.value,4,0xffeeddccbbaa9988UL};
@@ -304,6 +332,11 @@ cleanup:
                 struct summary *s=&c->summary;
                 if(s->step)ps4abi_record("s27extent","INCOMPLETE server %s step %u completed %u cf %d rax %ld result32 0x%x",
                     server_step(s->step),s->step,s->completed,s->last.carry,s->last.rax,(unsigned)s->last.result);
+                for(unsigned i=8;i<CASES;i++)if(s->input[i].seen) {
+                    struct received *r=&s->input[i];
+                    ps4abi_record("s27extent","server_input seq %u control_size %lu out0_client 0x%lx out0_fill 0x%lx out1_client 0x%x out1_fill 0x%x",
+                        i+1,r->control_size,r->out0_client,r->out0_fill,r->out1_client,r->out1_fill);
+                }
                 for(unsigned i=0;i<s->completed && i<CASES;i++)
                     ps4abi_record("s27extent","server seq %u cf %d errno %ld result32 0x%x guards %u",
                         i+1,s->reply[i].carry,s->reply[i].carry?s->reply[i].rax:0,

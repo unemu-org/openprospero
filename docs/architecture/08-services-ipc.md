@@ -324,3 +324,18 @@ positive method results, as ours does. Open (op-hdt.11): after login setup the o
 `checkExternalHdd` passes a 32-byte list with capacity 64, the original AutoMounter answers 64 bytes
 and the copy overwrites ShellUI's stack canary and saved registers; why retail survives this is not
 yet established.
+
+**Amendment 2026-10-30 (op-hdt.11, `docs/research/s27-home2.md`, retail experiment
+`tests/experiments/s27_ipmi_output_extent.expected`): sync IPMI output buffers are in/out.**
+MEASURED on retail with own endpoints: the request delivered to the server carries, after the packed
+message, a reserved output area holding the CLIENT's current output-buffer contents (out0 at
+payload+52 for 16 input bytes, then out1); its size is part of the announced control size, and a
+reply whose descriptors point at that area without writing it returns the client's own bytes.
+The kernel snapshots the output buffers at submit (bounded by the existing capacity limits and the
+already charged reply storage; a copy fault fails the submit with the usual rollback) and delivers
+them there. This resolves the open item above: ShellUI's `checkExternalHdd` passes a 32-byte list
+with capacity 64, and the original AutoMounter writes only the count when no device is present, so
+the 64-byte reply returns ShellUI's own stack bytes on retail; with stale server bytes it smashed
+the canary in the VM. Live S24 2026-10-30 (home2e): after "Your PS4 is Ready" and Start Now the
+original ShellUI shows the login screen and then the home screen with User1, and ShellCore runs its
+media-enable sequence (InitializeExternalHddManager) as on retail.

@@ -73,7 +73,10 @@ int main(u64 *stack)
             put64(expected,session_object); __builtin_memcpy(expected+8,payload+8,4);
             put32(expected+12,matrix==10 ? 0x30013 : 0x22550001);
             put32(expected+16,matrix==10 ? 0 : count);put32(expected+20,matrix==10 ? 1 : count);
-            if(matrix==10) { put32(expected+24,12);pos=28;len=40; }
+            if(matrix==10) {
+                put32(expected+24,12);pos=28;len=40;
+                fill(expected+pos,0x6d,12); /* Client's submitted status prefill. */
+            }
             else {
                 for(unsigned i=0;i<count;i++) {
                     put32(expected+pos,bytes);pos+=4;

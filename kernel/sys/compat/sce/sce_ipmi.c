@@ -124,6 +124,8 @@ struct ipmi_request {
 	size_t charge, length, reply_capacity;
 	uint32_t outputs;
 	uint64_t capacity[IPMI_DESCS], actual[IPMI_DESCS];
+	/* Sync reply storage holds client output prefill until delivery; only
+	 * a reply to DELIVERED may replace it with the completed response. */
 	unsigned char *wire, *reply, *scratch;
 };
 static int ipmi_slot;
@@ -1100,6 +1102,11 @@ ipmi_receive(struct thread *td, struct ipmi_object *server, uint64_t arg,
 	r->state = IPMI_DELIVERING;
 	mtx_unlock(&d->lock);
 	error = ipmi_out(r->wire, a.data, r->length);
+	/* MEASURED s27_ipmi_output_extent, seq 9/10: the reserved output
+	 * area follows the packed message and contains the submit snapshot.
+	 * DELIVERING excludes replies, including across a copyout rollback. */
+	if (error == 0 && ipmi_sync_kind(r->kind))
+		error = ipmi_out(r->reply, a.data + r->length, r->reply_capacity);
 	if (error == 0)
 		error = ipmi_out(&control, a.control, sizeof(control));
 	if (error == 0)
@@ -1258,6 +1265,18 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 		ipmi_put32(r->wire + pos, out[i].capacity);
 		pos += 4;
 		r->capacity[i] = out[i].capacity;
+	}
+	/* Reuse the already charged, bounded reply allocation. A matching
+	 * retry retains the original request/reply, so needs only its wire
+	 * comparison snapshot, never a fresh output prefill or reply budget. */
+	if (resume == NULL) {
+		pos = 0;
+		for (i = 0; i < a.outputs; i++) {
+			error = ipmi_in(out[i].data, r->reply + pos, out[i].capacity);
+			if (error != 0)
+				goto cleanup;
+			pos += out[i].capacity;
+		}
 	}
 	mtx_lock(&d->lock);
 	if (!c->live || !client->live || c->terminated || c->disconnecting)

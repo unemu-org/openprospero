@@ -124,7 +124,7 @@ int main(u64 *stack)
             check(ok,"ipmi session usable after signal");
     }
     /* Same 0x30013 shape as measured, supplied by our server fixture. */
-    unsigned char status[12]; int method=SENTINEL;
+    unsigned char status[12]; fill(status,0x6d,sizeof(status)); int method=SENTINEL;
     struct sce_ipmi_buffer buf={PTR(status),12,~0UL};
     struct sce_ipmi_invoke status_call={.method=0x30013,.outputs=1,.out=PTR(&buf),.result=PTR(&method),.mode=1};
     error=call(0x320,kid,&status_call,48,&r);

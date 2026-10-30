@@ -6,6 +6,10 @@ s27extent seq 5 actual_req 64 cf 0 errno 0 result32 0x0 method 0x0 actual0 64 ac
 s27extent seq 6 actual_req 64 cf 0 errno 0 result32 0x0 method 0xffffffff actual0 64 actual1 4 count 0 changed 0xffffffffffffffff marker_same 0 saved_same 0 guards 1
 s27extent seq 7 actual_req 64 cf 0 errno 0 result32 0x0 method 0x80020003 actual0 64 actual1 4 count 0 changed 0xffffffffffffffff marker_same 0 saved_same 0 guards 1
 s27extent seq 8 actual_req 64 cf 0 errno 0 result32 0x0 method 0x1 actual0 64 actual1 4 count 0 changed 0xffffffffffffffff marker_same 0 saved_same 0 guards 1
+s27extent seq 9 actual_req 64 cf 0 errno 0 result32 0x0 method 0x0 actual0 64 actual1 4 count 1549556828 changed 0x0 marker_same 1 saved_same 1 guards 1
+s27extent seq 10 actual_req 64 cf 0 errno 0 result32 0x0 method 0x0 actual0 64 actual1 4 count 0 changed 0x0 marker_same 1 saved_same 1 guards 1
+s27extent server_input seq 9 control_size 120 out0_client 0xffffffffffffffff out0_fill 0x0 out1_client 0xf out1_fill 0x0
+s27extent server_input seq 10 control_size 120 out0_client 0xffffffffffffffff out0_fill 0x0 out1_client 0xf out1_fill 0x0
 s27extent server seq 1 cf 0 errno 0 result32 0x0 guards 1
 s27extent server seq 2 cf 0 errno 0 result32 0x0 guards 1
 s27extent server seq 3 cf 0 errno 0 result32 0x0 guards 1
@@ -14,6 +18,8 @@ s27extent server seq 5 cf 0 errno 0 result32 0x0 guards 1
 s27extent server seq 6 cf 0 errno 0 result32 0x0 guards 1
 s27extent server seq 7 cf 0 errno 0 result32 0x0 guards 1
 s27extent server seq 8 cf 0 errno 0 result32 0x0 guards 1
-s27extent final client_records 8 server_records 8 protocol_ok 1 server_clean 1
+s27extent server seq 9 cf 0 errno 0 result32 0x0 guards 1
+s27extent server seq 10 cf 0 errno 0 result32 0x0 guards 1
+s27extent final client_records 10 server_records 10 protocol_ok 1 server_clean 1
 s27extent client_destroy cf 0 errno 0 result32 0x0
 s27extent cleanup server_done 1 joined 1

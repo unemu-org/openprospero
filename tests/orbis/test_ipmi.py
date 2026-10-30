@@ -262,9 +262,13 @@ class IPMI(unittest.TestCase):
         self.assertEqual(hs.value,0)
         return server,client,session
 
-    def start_invoke(self, client, inputs=(b'hello',), outputs=(10,), method=0x22550001, error=0, mode=1):
+    def start_invoke(self, client, inputs=(b'hello',), outputs=(10,), method=0x22550001, error=0, mode=1,
+                     prefill=None):
         data = [C.create_string_buffer(x) for x in inputs]
         bufs = [C.create_string_buffer(n or 1) for n in outputs]
+        if prefill is not None:
+            for b,value in zip(bufs,prefill):
+                b.raw=value
         ins = (Data*len(data))(*(Data(addr(b),len(x)) for b,x in zip(data,inputs)))
         outs = (Buffer*len(bufs))(*(Buffer(addr(b),n,0xffffffffffffffff) for b,n in zip(bufs,outputs)))
         result = C.c_int32(0x76543210)
@@ -881,7 +885,7 @@ class IPMI(unittest.TestCase):
                     wire+=data+struct.pack('<I',capacity)
                     self.assertEqual(struct.unpack('<QIIQ',control[:24]),
                                      (len(wire)+capacity,0x8051 if mode==0 else 0x8041,session,0))
-                    self.assertEqual(payload,wire+b'\xa5'*(1024-len(wire)))
+                    self.assertEqual(payload,wire+b'\0'*capacity+b'\xa5'*(1024-len(wire)-capacity))
                     answer=bytes(x^0x5a for x in data) if capacity else b''
                     self.reply(session,(answer,),method=-37,mode=mode)
                     self.assertEqual(f.result(2),0)
@@ -972,7 +976,7 @@ class IPMI(unittest.TestCase):
                 wire=struct.pack('<QIIII',0xffff100000000003,101,0x22550001,count,count)
                 wire+=b''.join(struct.pack('<I',len(x))+x for x in inputs)
                 wire+=struct.pack('<'+'I'*count,*([length]*count))
-                self.assertEqual(payload,wire+b'\xa5'*(1024-len(wire)))
+                self.assertEqual(payload,wire+b'\0'*(length*count)+b'\xa5'*(1024-len(wire)-length*count))
                 self.assertEqual(control,struct.pack('<QIIQ',len(wire)+length*count,0x8041,session,0)+b'\xa5'*232)
                 replies=tuple(bytes((0xc0+j+7*i+n)%256 for j in range(length)) for i in range(count))
                 self.reply(session,replies)
@@ -1023,6 +1027,112 @@ class IPMI(unittest.TestCase):
                 self.assertEqual(windows[1].raw,b'P'*16+b'\0'*4+b'S'*16)
                 self.assertEqual(tuple((b.data,b.capacity) for b in outs),
                                  tuple((addr(w)+16,n) for w,n in zip(windows,(64,4))))
+
+    def test_output_prefill_is_submit_snapshot_and_unwritten_reply_round_trips(self):
+        # MEASURED s27_ipmi_output_extent.expected, seq 9/10/server_input:
+        # 16 input bytes, capacities 64/4, prefill at payload+52/+116.
+        server,client,session=self.connected()
+        for mode,capacities in ((1,(64,4)),(0,(7,)),(1,(0,3,0,2)),(0,(0,)),(1,())):
+            with self.subTest(mode=mode,capacities=capacities):
+                values=tuple(bytes((0x30+17*i+j)%256 for j in range(n))
+                             for i,n in enumerate(capacities))
+                data=struct.pack('<QII',16,4,0x5aa55aa5)
+                f,keep=self.start_invoke(client,(data,),capacities,mode=mode,prefill=values)
+                self.wait_state(1,0)
+                # The measured shape returns unchanged client bytes. Other
+                # shapes also prove later writes cannot change the snapshot.
+                if capacities!=(64,4):
+                    for b in keep[1]:
+                        C.memset(addr(b),0xee,C.sizeof(b))
+                payload=(C.c_ubyte*1024)(*([0xa5]*1024))
+                control=(C.c_ubyte*256)(*([0xa5]*256))
+                rx=(U64*4)(addr(payload),1024,addr(control),0)
+                self.call(0,0x201,server,rx)
+                wire=(struct.pack('<QIIIII',0xffff100000000003,101,0x22550001,
+                                  1,len(capacities),16)+data+
+                      b''.join(struct.pack('<I',n) for n in capacities))
+                size=len(wire)+sum(capacities)
+                self.assertEqual(struct.unpack('<QIIQ',bytes(control)[:24]),
+                                 (size,0x8051 if mode==0 else 0x8041,session,0))
+                self.assertEqual(bytes(payload),wire+b''.join(values)+b'\xa5'*(1024-size))
+                self.assertEqual(bytes(control)[24:],b'\xa5'*232)
+                if capacities==(64,4):
+                    self.assertEqual((len(wire),size),(52,120))
+                    self.assertEqual(bytes(payload)[52:116],values[0])
+                    self.assertEqual(bytes(payload)[116:120],values[1])
+                # Reply descriptors reference the receive area without a write.
+                reply=(Buffer*len(capacities))()
+                pos=len(wire)
+                for i,n in enumerate(capacities):
+                    reply[i]=Buffer(addr(payload)+pos,n,n)
+                    pos+=n
+                self.call(0,0x232,session,Reply(-37,len(reply),addr(reply),mode,0))
+                f.result(2)
+                self.assertEqual(keep[4].value,-37)
+                self.assertEqual(tuple(b.actual for b in keep[3]),capacities)
+                self.assertEqual(tuple(b.raw[:n] for b,n in zip(keep[1],capacities)),values)
+
+    def test_output_prefill_fault_unwinds_submit_before_publication(self):
+        server,client,session=self.connected()
+        baseline=self.lib.bytes(1)
+        for mode,capacities,bad in ((1,(64,4),0),(1,(64,4),1),(0,(7,),0)):
+            with self.subTest(mode=mode,bad=bad):
+                data=C.create_string_buffer(b'input')
+                ins=Data(addr(data),5)
+                windows=[C.create_string_buffer(b'P'*n,n) for n in capacities]
+                outs=(Buffer*len(capacities))(*(Buffer(1 if i==bad else addr(b),n,0xdeadbeef)
+                         for i,(b,n) in enumerate(zip(windows,capacities))))
+                before=bytes(outs)
+                method=C.c_int32(123)
+                a=Invoke(7,1,len(outs),0,addr(ins),addr(outs),addr(method),mode,0)
+                f=self.pool.submit(self.call,1,0x320,client,a,error=errno.EFAULT)
+                f.result(2)
+                self.assertEqual((method.value,bytes(outs)),(123,before))
+                self.assertEqual(tuple(b.raw for b in windows),tuple(b'P'*n for n in capacities))
+                self.assertEqual(self.lib.requests(0),0)
+                self.assertEqual(self.lib.bytes(1),baseline)
+                # No phantom queued request or busy reservation after the fault.
+                self.assert_further_call(server,client,session)
+
+    def test_output_prefill_zero_capacity_skips_inaccessible_address(self):
+        server,client,session=self.connected()
+        for mode,count in ((0,1),(1,3)):
+            with self.subTest(mode=mode):
+                ins=Data(1,0)
+                outs=(Buffer*count)(*(Buffer(1,0,0xdeadbeef) for _ in range(count)))
+                method=C.c_int32(123)
+                a=Invoke(7,1,count,0,addr(ins),addr(outs),addr(method),mode,0)
+                f=self.pool.submit(self.call,1,0x320,client,a)
+                control,payload=self.receive(server)
+                size=28+4*count
+                self.assertEqual(struct.unpack_from('<Q',control)[0],size)
+                self.assertEqual(payload[size:],b'\xa5'*(1024-size))
+                self.reply(session,(b'',)*count,mode=mode)
+                f.result(2)
+                self.assertEqual(tuple(b.actual for b in outs),(0,)*count)
+
+    def test_output_prefill_receive_tail_fault_retains_original_snapshot(self):
+        server,client,session=self.connected()
+        values=(b'P'*64,b'Q'*4)
+        f,keep=self.start_invoke(client,(b'i'*16,),(64,4),prefill=values)
+        self.wait_state(1,0)
+        payload=(C.c_ubyte*1024)(*([0xa5]*1024))
+        control=(C.c_ubyte*256)(*([0xa5]*256))
+        rx=(U64*4)(addr(payload),1024,addr(control),0)
+        self.lib.fault_at(addr(payload)+52)
+        try:
+            self.call(0,0x201,server,rx,error=errno.EFAULT)
+        finally:
+            self.lib.fault_at(0)
+        self.assertEqual(bytes(control),b'\xa5'*256)
+        self.wait_state(1,0)
+        for b in keep[1]:
+            C.memset(addr(b),0xee,C.sizeof(b))
+        control,payload=self.receive(server)
+        self.assertEqual(struct.unpack_from('<Q',control)[0],120)
+        self.assertEqual(payload[52:120],b''.join(values))
+        self.reply(session,values)
+        f.result(2)
 
     def test_user4_copyouts_in_an_owned_frame_image(self):
         # MEASURED VM + READ frame geometry, not a retail transport oracle.
@@ -1075,7 +1185,8 @@ class IPMI(unittest.TestCase):
         session=self.session();self.call(0,0x212,client,C.c_int32(0));f.result(2)
         for n,length in enumerate((0,1,15,16,17)):
             ins=tuple(bytes((j+31*i+n)%256 for j in range(length)) for i in range(2))
-            f,keep=self.start_invoke(client,ins,(length,length))
+            # The retail peer prefills its output buffers with 0xa5 too.
+            f,keep=self.start_invoke(client,ins,(length,length),prefill=(b'\xa5'*length,)*2)
             self.assertIn(normalized_record(*self.receive(server)),fixtures)
             self.reply(session,(b'x'*length,b'y'*length));f.result(2)
         self.call(1,0x520,client)
