@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * VM ONLY. Compiled into the experiment title with REGMGR_POLICY_GUEST=ON.
- * Checks the original library against our policy, including refused writes.
+ * Checks immutable initials, baseline/volatile currents and bounded writes.
  * Kept outside tests/experiments so console-probe discovery cannot select it.
  * exp-host budget-us 60000000
  */
@@ -63,7 +63,8 @@ void ps4abi_main(void)
     _Alignas(8) unsigned char buf[SCE_REGMGR_MAX_SIZE + 32];
     unsigned char numeric[17];
     static const char rejected[17] = "invalid";
-    unsigned completed = 0, failures = 0, edges = 0;
+    int saved[SCE_REGMGR_OVERLAY_KEYS] = {0};
+    unsigned completed = 0, failures = 0, edges = 0, overlay = 0;
     int handle, start = -1;
     load_fn load = (load_fn)ps4abi_resolve("sceKernelLoadStartModule");
     sym_fn sym = (sym_fn)ps4abi_resolve("sceKernelDlsym");
@@ -76,8 +77,12 @@ void ps4abi_main(void)
         if (sym(handle, names[i], &getter[i]) != 0 || !getter[i]) goto done;
     if (((int (*)(void))getter[9])() != 0) goto done;
     edges++;
+    for (unsigned i = 0; i < SCE_REGMGR_OVERLAY_KEYS; i++)
+        if (((int (*)(unsigned, int *))getter[0])(sce_regmgr_overlay_ids[i], &saved[i]) != 0)
+            goto done;
     for (unsigned i = 0; i < SCE_REGMGR_NPOLICIES; i++) {
         const struct sce_regmgr_policy *p = &sce_regmgr_policies[i];
+        int slot = sce_regmgr_overlay_index(p->id);
         for (unsigned initial = 0; initial < 2; initial++) {
             int rc;
             fill(buf, sizeof buf);
@@ -86,8 +91,9 @@ void ps4abi_main(void)
                 rc = ((int (*)(unsigned, int *))fn)(p->id, (int *)(buf + 16));
             else
                 rc = ((int (*)(unsigned, void *, ps4abi_size))fn)(p->id, buf + 16, p->size);
-            if (rc != 0 || !guards(buf, p->size) ||
-                !same(buf + 16, initial ? p->initial : p->current, p->size)) {
+            const unsigned char *expected = initial ? p->initial : slot >= 0 ?
+                (const unsigned char *)&saved[slot] : p->current;
+            if (rc != 0 || !guards(buf, p->size) || !same(buf + 16, expected, p->size)) {
                 failures++;
                 ps4abi_record("regpolicy_failure", "id %08x initial %u rc %x", p->id, initial, (unsigned)rc);
                 goto done;
@@ -109,16 +115,41 @@ void ps4abi_main(void)
     }
     if ((unsigned)((int (*)(unsigned, int *))getter[0])(0x7802c801, 0) != SCE_REGMGR_PARAM) goto done;
     edges++;
-    /* These setters must remain unsuccessful and must not alter the table. */
-    if ((unsigned)((int (*)(unsigned, int))getter[7])(0x02020000, 7) != 0x80020002U) goto done;
+    /* Only reached, schema-backed integers are writable. */
+    if ((unsigned)((int (*)(unsigned, int))getter[7])(0x02020000, 7) != SCE_REGMGR_NOTSUPPORTED) goto done;
     edges++;
     if ((unsigned)((int (*)(unsigned, const char *, ps4abi_size))getter[8])(
             0x19800000, rejected, 17) != SCE_REGMGR_NOTSUPPORTED) goto done;
     edges++;
     if (getstr(0x19800000, buf + 16, 17) != 0 || !same(numeric, buf + 16, 17)) goto done;
     edges++;
+    for (unsigned i = 0; i < SCE_REGMGR_OVERLAY_KEYS; i++) {
+        unsigned id = sce_regmgr_overlay_ids[i];
+        int value = 0x12345678 + (int)i, current = 0, initial = 0;
+        const struct sce_regmgr_policy *p = 0;
+        for (unsigned j = 0; j < SCE_REGMGR_NPOLICIES; j++)
+            if (sce_regmgr_policies[j].id == id) p = &sce_regmgr_policies[j];
+        int ok = p && p->type == 0 && p->size == 4;
+        ok &= ((int (*)(unsigned, int))getter[7])(id, value) == 0;
+        ok &= ((int (*)(unsigned, int *))getter[0])(id, &current) == 0 && current == value;
+        ok &= ((int (*)(unsigned, int *))getter[3])(id, &initial) == 0 && p &&
+            same((unsigned char *)&initial, p->initial, 4);
+        /* Restore even if verification failed; test values are volatile. */
+        ok &= ((int (*)(unsigned, int))getter[7])(id, saved[i]) == 0;
+        if (!ok) { failures++; goto done; }
+        overlay++;
+    }
+    for (unsigned i = 0; i < 16; i++) {
+        int value = 0;
+        unsigned id = 0x07800100U + (i << 16);
+        if ((unsigned)((int (*)(unsigned, int *))getter[0])(id, &value) != SCE_REGMGR_PRM_REGID ||
+            (unsigned)((int (*)(unsigned, int))getter[7])(id, 7) != SCE_REGMGR_PRM_REGID) {
+            failures++; goto done;
+        }
+    }
 done:
-    ps4abi_record("regpolicy_summary", "completed %u edges %u failures %u ok %d",
-        completed, edges, failures,
-        completed == 2 * SCE_REGMGR_NPOLICIES && edges == 8 && failures == 0);
+    ps4abi_record("regpolicy_summary", "completed %u edges %u overlay %u failures %u ok %d",
+        completed, edges, overlay, failures,
+        completed == 2 * SCE_REGMGR_NPOLICIES && edges == 8 &&
+        overlay == SCE_REGMGR_OVERLAY_KEYS && failures == 0);
 }

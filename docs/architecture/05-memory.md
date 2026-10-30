@@ -162,3 +162,13 @@ transfer `0xc018800d` within the caller's own class is accepted without changing
 targets need a trusted system profile in the same jail (ASSUMED). Owner exit or exec withdraws the
 authority to create new mappings; existing grantee mappings keep their backing until unmapped
 (ASSUMED).
+
+**Amendment 2026-10-30 (op-hdt.8, `docs/research/s27-home.md`):** Orbis syscalls 75 `madvise`,
+203 `mlock` and 204 `munlock` are FreeBSD's native calls (firmware-pinned numbers; native errors,
+accounting and limits); `sceKernelReleaseFlexibleMemory` uses 75 with advice 5. Jail permission for
+mlock: chapter 07. The dmem ioctl `0xc0288011` (`sceKernelAllocateMainDirectMemory`, READ: a 40-byte
+record with zero bounds, length, alignment and type; the token returns at +0) is served by the same
+bounded allocator, token ownership and copy rollback as `0xc0288001`, over the caller's existing
+capacity; nonzero bounds give `EINVAL`. Placement over the whole capacity is ASSUMED. AV Capture
+Manager (NPXS21003) allocates 24 MiB this way before it sets its boot-status flag; without the ioctl it
+exited with `ENOTTY` and ShellUI's VideoRecording wait timed out.

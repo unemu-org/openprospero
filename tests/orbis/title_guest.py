@@ -49,7 +49,7 @@ def log_check(experiment):
     if experiment == "t2_np_startup":
         return "NP title calibration: complete bounded main-entry/before/after phases"
     if experiment == "regmgr_library":
-        return "T2 registry: original libSceRegMgr matches the read-only policy"
+        return "T3 registry: original libSceRegMgr matches immutable initials and volatile currents"
     return f"T1 title: /data/opexp.log equals {expected_path(experiment)}"
 
 
@@ -289,7 +289,7 @@ def check_experiment(r, title, rc_of, jexec, experiment):
         # This is a test of OpenProspero's policy, not a console-output fixture.
         with open(os.path.join(REPO, "runtime/policies/regmgr.toml"), "rb") as policy_file:
             calls = 2 * len(tomllib.load(policy_file)["key"])
-        summary = f"<118>sce.regpolicy_summary completed {calls} edges 8 failures 0 ok 1"
+        summary = f"<118>sce.regpolicy_summary completed {calls} edges 8 overlay 7 failures 0 ok 1"
         r.check(log_check(experiment), log.count(summary) == 1 and
                 log.count("<118>run.begin regmgr_library") == 1 and
                 log.count(end_line(experiment)) == 1 and log.count(DONE) == 1 and DONE in log[-2:] and

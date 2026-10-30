@@ -10,7 +10,7 @@ static const struct sce_authinfo_policy sce_authinfo_default =
 	{ NULL, 0x0, { 0x2000000000000000, 0x0, 0x0, 0x0 },
 	    { 0x0, 0x0, 0x0, 0x0 }, 0, 0x0 };
 
-#define	SCE_AUTHINFO_NPOLICIES	10
+#define	SCE_AUTHINFO_NPOLICIES	21
 static const struct sce_authinfo_policy sce_authinfo_policies[SCE_AUTHINFO_NPOLICIES] = {
 	/* fixture:tests/experiments/t2_authinfo_services.expected#SceSysAvControl.elf pid 36 587+SceSysAvControl.elf pid 36 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
 	{ "/SceSysAvControl.elf", 0x380000000000001f, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
@@ -39,6 +39,39 @@ static const struct sce_authinfo_policy sce_authinfo_policies[SCE_AUTHINFO_NPOLI
 	/* fixture:tests/experiments/t2_authinfo_services.expected#SceShellCore pid 41 587+SceShellCore pid 41 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
 	{ "/system/vsh/SceShellCore.elf", 0x3800000000000010, { 0x40001c0000000000, 0x900000000000ff00, 0x0, 0x0 },
 	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#SceGameLiveStreamin pid 45 587+SceGameLiveStreamin pid 45 610+SceGameLiveStreamin pid 45 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21000/eboot.bin", 0x3800000000000012, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000001, 0xf0000000ffff4000 }, 2, 0x0 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#ScePartyDaemon pid 46 587+ScePartyDaemon pid 46 610+ScePartyDaemon pid 46 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21002/eboot.bin", 0x3801000000000013, { 0xffffffffffffffff, 0xffffffffffffffff, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000001, 0xf0000000ffff4000 }, 2, 0x0 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#webrtc_daemon.self pid 51 587+webrtc_daemon.self pid 51 610+webrtc_daemon.self pid 51 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21002/webrtc_daemon.self", 0x3800000010000010, { 0x1000007000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x0, 0x800000000000004, 0xf0000000ffff4000 }, 2, 0x0 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#SceAvCapture pid 44 587+SceAvCapture pid 44 610+SceAvCapture pid 44 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21003/eboot.bin", 0x3800000000000015, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000001, 0xf0000000ffff4000 }, 2, 0x0 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#SceVideoCoreServer pid 47 587+SceVideoCoreServer pid 47 610+SceVideoCoreServer pid 47 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21004/eboot.bin", 0x3800000000000016, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000001, 0xf0000000ffff4000 }, 2, 0x0 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#SceRemotePlay pid 48 587+SceRemotePlay pid 48 610+SceRemotePlay pid 48 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21006/eboot.bin", 0x3800000000000019, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000001, 0xf0000000ffff4000 }, 2, 0x0 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#SceMusicCoreServer pid 53 587+SceMusicCoreServer pid 53 610+SceMusicCoreServer pid 53 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21007/eboot.bin", 0x380000000000001a, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000001, 0xf0000000ffff4000 }, 2, 0x0 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#SceCloudClientDaemo pid 49 587+SceCloudClientDaemo pid 49 610+SceCloudClientDaemo pid 49 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21010/eboot.bin", 0x3801000000000013, { 0xffffffffffffffff, 0xffffffffffffffff, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000001, 0xf0000000ffff4000 }, 2, 0x0 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#SceSpZeroConf pid 50 587+SceSpZeroConf pid 50 610+SceSpZeroConf pid 50 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21016/eboot.bin", 0x380000001000000e, { 0x1000007000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000004, 0xf0000000ffff4000 }, 2, 0x0 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#SceSocialScreenMgr pid 52 587+SceSocialScreenMgr pid 52 610+SceSocialScreenMgr pid 52 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21019/eboot.bin", 0x3800000000000037, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000001, 0xf0000000ffff4000 }, 2, 0x0 },
+	/* fixture:tests/experiments/s27_authinfo_daemons.expected#SceVoiceAndAgent pid 54 587+SceVoiceAndAgent pid 54 610+SceVoiceAndAgent pid 54 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
+	{ "/system/vsh/app/NPXS21020/eboot.bin", 0x380000000000003e, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
+	    { 0x4000400080000000, 0x8000000000000000, 0x800000000000001, 0xf0000000ffff4000 }, 2, 0x0 },
 	/* fixture:tests/experiments/t2_authinfo_shellui.expected#sce.uiauth SceShellUI pid 195 587+sce.uiauth SceShellUI pid 195 610 */
 	{ "/system_ex/app/NPXS20001/eboot.bin", 0x380000000000000f, { 0x40001c0000000000, 0x850000000000ff00, 0x0, 0x0 },
 	    { 0x4000400080000000, 0x8000000000000000, 0x400000000000001, 0xf0000000ffff4000 }, 2, 0x0 },

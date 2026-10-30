@@ -39,10 +39,12 @@ static void dispatch(void *arg)
             require(!call(4,-1,&a,16,&sessions[i]));clients[i]=c.kid;
             int zero=0;require(!op(0x212,c.kid,&zero,4));
         } else {
-            unsigned i=slot(c.kid);
-            if(phase==1)require(c.kind==0x8041 && word(data+12)==0x810000+i);
+            if(phase==1)require(c.kind==0x8041 && word(data+12)==0x810000+slot(c.kid));
             else {
-                require(c.kind==0x43);unsigned k=word(data+8)-0x820000-i*2;
+                u64 object;__builtin_memcpy(&object,data,8);
+                require(c.kind==0x43 && c.kid==(unsigned)server_kid &&
+                    object>=0xffff100000001000UL && object-0xffff100000001000UL<N);
+                unsigned i=object-0xffff100000001000UL,k=word(data+8)-0x820000-i*2;
                 require(k<2);contexts[i][k]=word(data+12);
             }
         }

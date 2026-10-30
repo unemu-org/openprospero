@@ -72,21 +72,22 @@ static unsigned submit(unsigned method,unsigned mode)
     }
     require(context>0);return context;
 }
-static unsigned context[2],method[2]={0x160009,0x24},mode;
+static unsigned context[2],method[2]={0x160009,0x150007},mode,ack_kid[2];
+static const unsigned response_method[2]={0x16000a,0x150008};
 static void response(unsigned k)
 {
     unsigned value=(method[k]^0x13579bdf)+17;
     struct sce_ipmi_data in={PTR(&value),4};
-    if(public_mode)require(!reply(session_object,method[k],context[k],-37,&in,1));
+    if(public_mode)require(!reply(session_object,response_method[k],context[k],-37,&in,1));
     else {
-        struct sce_ipmi_async_reply a={mode?method[k]:0,context[k],-37,1,PTR(&in),mode,0};
+        struct sce_ipmi_async_reply a={mode?response_method[k]:0,context[k],-37,1,PTR(&in),mode,0};
         require(!op(0x242,session_kid,&a,32));
     }
 }
 static void ack(unsigned k)
 {
     int r=SENTINEL,f;
-    i64 e=sc6(622,0x444,server_kid,PTR(&r),PTR(&context[k]),4,method[k],&f);
+    i64 e=sc6(622,0x444,ack_kid[k],PTR(&r),PTR(&context[k]),4,method[k],&f);
     require(!f && !e && !r);
 }
 static void retrieve(unsigned k,int fault)
@@ -94,9 +95,9 @@ static void retrieve(unsigned k,int fault)
     unsigned value=0;int result=SENTINEL;
     struct sce_ipmi_buffer b={fault?1:PTR(&value),4,0xdeadbeef};
     int e;
-    if(public_mode)e=get(client_object,method[k],context[k],&result,&b,1);
+    if(public_mode)e=get(client_object,response_method[k],context[k],&result,&b,1);
     else {
-        struct sce_ipmi_async_get a={mode?method[k]:0,context[k],PTR(&result),1,0,PTR(&b),mode,0};
+        struct sce_ipmi_async_get a={mode?response_method[k]:0,context[k],PTR(&result),1,0,PTR(&b),mode,0};
         e=op(0x243,client_kid,&a,40);
     }
     check(fault ? e!=0 && result==SENTINEL && b.actual==0xdeadbeef :
@@ -129,8 +130,8 @@ static int server(const char *scenario)
             for(unsigned k=0;k<2;k++) {
                 struct sce_ipmi_control ctl=receive(data);u64 object;unsigned words[5];
                 __builtin_memcpy(&object,data,8);__builtin_memcpy(words,data+8,sizeof(words));
-                context[k]=words[1];
-                check(ctl.kind==(mode?0x43U:0x53U) && ctl.kid==(unsigned)session_kid && ctl.size==28 &&
+                context[k]=words[1];ack_kid[k]=ctl.kid;
+                check(ctl.kind==(mode?0x43U:0x53U) && ctl.kid==(unsigned)server_kid && ctl.size==28 &&
                     object==PTR(session_object) && words[0]==method[k] && words[2]==1 && words[3]==4 &&
                     words[4]==(method[k]^0x13579bdf) && data[28]==0xa5,
                     "ipmi step57 async framing");
@@ -180,6 +181,11 @@ static int client(const char *scenario)
     int e=public_mode?wait_flag(client_object,0,1,0x12,&bits,0):op(0x490,client_kid,flag,40);
     check(!e && bits==3,"ipmi step57 mode12 null wait");ready();
     flag[1]=2;flag[2]=2;bits=99;check(op(0x491,client_kid,flag,32)==EBUSY && !bits,"ipmi step57 mode12 clears word");
+    /* ShellUI async workers omit the flag-output pointer (READ
+     * eboot+58e702/58e82e). Exercise both raw and original-library wrappers. */
+    command(1);flag[1]=1;flag[2]=0x11;flag[3]=0;
+    e=public_mode?wait_flag(client_object,0,1,0x11,0,0):op(0x490,client_kid,flag,40);
+    require(!e);ready();
     unsigned timeout=public_mode?200000:20000;a[4]=PTR(&timeout);
     e=public_mode?get_msg(client_object,0,data,&actual,64,&timeout):op(0x251,client_kid,a,40);
     check(e!=0 && actual==0xdeadbeef && !timeout && data[0]==0xa5,"ipmi step57 queue timeout");

@@ -182,11 +182,11 @@ static int kern_ioctl(struct thread *t, int fd, unsigned long cmd, char *data) {
  ioctl_calls++;
  if(fail_ioctl) return fail_ioctl; /* fd/capability rejection before dispatch */
  if(fd==13) { /* another device using the same public INOUT command */
-  if(cmd!=SCE_DMEM_ALLOCATE) abort();
+  if(cmd!=SCE_DMEM_ALLOCATE && cmd!=SCE_DMEM_ALLOCATE_MAIN) abort();
   ((struct sce_dmem_alloc_args *)data)->start=0x1234; return 0;
  }
  if(fd<0 || fd>=3) return EBADF;
- allocation_transport=cmd==SCE_DMEM_ALLOCATE;
+ allocation_transport=cmd==SCE_DMEM_ALLOCATE || cmd==SCE_DMEM_ALLOCATE_MAIN;
  int error=sce_dmem_ioctl(&devices[fd],cmd,data,3,t);
  allocation_transport=0;
  return error;
@@ -415,7 +415,7 @@ class DirectMemory(unittest.TestCase):
         sizes={s['name']:s['size'] for s in layouts}
         sizes['uint64_t']=8
         header=(REPO/'kernel/sys/compat/sce/sce_dmem.h').read_text()
-        self.assertEqual(len(record['ioctl']),8)
+        self.assertEqual(len(record['ioctl']),9)
         for command in record['ioctl']:
             self.assertEqual(command['size'],sizes[command['payload']])
             self.assertEqual((command['command']>>16)&0x1fff,command['size'])
@@ -471,6 +471,70 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(a.start,0x4000)  # failed delivery returns the token range too
         self.assertEqual(self.lib.copyout_count(),before+1)  # no trailing sys_ioctl copyout
         self.assertEqual(self.available()[1].size,0)
+
+    def test_av_capture_main_allocation_protect_map_release(self):
+        # READ NPXS21003 +5c70..5d52, libkernel_sys +18200/+19440.
+        # Its mandatory 24 MiB main allocation formerly returned ENOTTY.
+        base, length = 0x880000000, 0x1800000
+        for _ in range(3):
+            a = Allocate(0, 0, length, 0x4000, 0, 0xffffffff)
+            before = self.lib.copyout_count()
+            self.assertEqual(self.io(0xc0288011, a), 0)
+            self.assertEqual((a.start, a.end, a.pad), (0, 0, 0))
+            self.assertEqual(self.lib.copyout_count(), before + 1)
+            self.assertEqual(self.io(0xc018800f, Protect(a.start, 0x4000, 0, 0x11)), 0)
+            self.assertEqual(self.lib.device_prot(a.start), 0x11)
+            self.assertEqual(self.lib.probe(base, length, 3, 1, 10, a.start, base, 0), 0)
+            self.assertEqual(self.lib.name_probe(base, length, b'av-capture-regression'), 0)
+            self.assertEqual(self.lib.unmap_probe(base, length, 0), 0)
+            self.assertEqual(self.release(a.start, length), 0)
+            self.assertEqual(self.lib.allocation_count(), 0)
+        # Main and ranged allocations share capacity and cannot overlap.
+        self.assertEqual(self.alloc(length=0x4000)[0], 0)
+        a = Allocate(0, 0, 0x30000000 - 0x4000, 0x4000, 0, 0)
+        self.assertEqual(self.io(0xc0288011, a), 0)
+        self.assertEqual(a.start, 0x4000)
+        self.assertEqual(self.io(0xc0288011, Allocate(0, 0, length, 0x4000, 0, 0)), errno.EAGAIN)
+        self.assertEqual(self.available()[1].size, 0)
+
+    def test_main_allocation_delivery_faults_rollback_and_keep_existing_range(self):
+        self.assertEqual(self.alloc()[0], 0)
+        for command in (0xc0288011, 0xffffffffc0288011):
+            for partial in (1, 2):
+                a = Allocate(0, 0, 0x30000000 - 0x4000, 0x4000, 0, 0xffffffff)
+                self.lib.copy_faults(0, partial)
+                self.assertEqual(self.io(command, a), errno.EFAULT)
+                self.assertEqual(self.lib.allocation_count(), 1)
+                self.lib.copy_faults(0, 0)
+                self.assertEqual(self.available()[1].size, 0x30000000 - 0x4000)
+        a = Allocate(0, 0, 0x4000, 0x4000, 0, 0)
+        self.assertEqual(self.io(0xc0288011, a), 0)
+        self.assertEqual(a.start, 0x4000)
+
+    def test_main_allocation_validation_and_transport_errors(self):
+        for start, end, length, align, kind in (
+            (0x4000, 0, 0x4000, 0x4000, 0), (0, 0x4000, 0x4000, 0x4000, 0),
+            (0, 0, 0, 0x4000, 0), (0, 0, 1, 0x4000, 0),
+            (0, 0, 0x4000, 0x6000, 0), (0, 0, 0x4000, 0x4000, 11),
+        ):
+            self.assertEqual(self.io(0xc0288011, Allocate(start, end, length, align, kind, 0)), errno.EINVAL)
+        self.lib.copy_faults(1, 0)
+        self.assertEqual(self.io(0xc0288011, Allocate()), errno.EFAULT)
+        self.lib.copy_faults(0, 0)
+        for error in (errno.EBADF, errno.EPERM):
+            self.lib.ioctl_fault(error)
+            self.assertEqual(self.io(0xc0288011, Allocate(0, 0, 0x4000, 0, 0, 0)), error)
+        self.lib.ioctl_fault(0)
+        self.assertEqual(self.io(0xc0288011, Allocate(0, 0, 0x4000, 0, 0, 0), 1), errno.EAGAIN)
+        self.lib.native(1)
+        self.assertEqual(self.io(0xc0288011, Allocate(0, 0, 0x4000, 0, 0, 0)), errno.EPERM)
+        self.lib.native(0)
+        self.assertEqual(self.lib.allocation_count(), 0)
+        # Preserve native INOUT delivery for a different device with this number.
+        a = Allocate()
+        before = self.lib.copyout_count()
+        self.assertEqual(self.io(0xc0288011, a, 13), 0)
+        self.assertEqual((a.start, self.lib.copyout_count()), (0x1234, before + 1))
 
     def test_ioctl_copyin_and_descriptor_failures_do_not_allocate(self):
         self.lib.copy_faults(1,0)
@@ -796,7 +860,8 @@ class DirectMemory(unittest.TestCase):
         for flags in (1,2,3): self.assertEqual(self.lib.dopen(0,flags),errno.EPERM)
         self.assertEqual(self.io(0x4008800a,C.c_uint64()),errno.EPERM)
         self.assertEqual(self.io(0x2000807f,C.c_uint64()),errno.EPERM)
-        for cmd,arg in ((0x4008800a,C.c_uint64()), (0xc0288001,Allocate())):
+        for cmd,arg in ((0x4008800a,C.c_uint64()), (0xc0288001,Allocate()),
+                        (0xc0288011,Allocate(0,0,0x4000,0x4000,0,0))):
             self.assertEqual(self.lib.native_dio(0,cmd,C.byref(arg)),errno.EPERM)
         self.assertEqual(self.mmap(base=0x990000000),errno.EPERM)
         self.assertEqual(self.lib.raw_callback(),errno.EPERM)

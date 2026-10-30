@@ -47,6 +47,7 @@
 #define	ORBIS_SYS_orbis_vfork	66
 #define	ORBIS_SYS_orbis_munmap	73
 #define	ORBIS_SYS_orbis_mprotect	74
+#define	ORBIS_SYS_madvise	75
 #define	ORBIS_SYS_freebsd14_getgroups	79
 #define	ORBIS_SYS_getitimer	86
 #define	ORBIS_SYS_getdtablesize	89
@@ -96,6 +97,8 @@
 #define	ORBIS_SYS_setrlimit	195
 #define	ORBIS_SYS_freebsd11_getdirentries	196
 #define	ORBIS_SYS_orbis_sysctl	202
+#define	ORBIS_SYS_mlock	203
+#define	ORBIS_SYS_munlock	204
 #define	ORBIS_SYS_futimes	206
 #define	ORBIS_SYS_poll	209
 #define	ORBIS_SYS_orbis_clock_gettime	232

@@ -24,6 +24,8 @@ process type. t2_authinfo_services.c records use `<comm> pid <pid> 587` (17 offs
 Only +0x00..+0x40 enters policy; the remaining offset words are opaque, possibly nonzero.
 Service citations must share a process name and pid, and the name must match the binary's
 filename or an explicit full-path comm alias (ShellCore and ShellUI).
+NPXS daemon entries instead cite a complete appinfo record from that same
+process: its title ID must match the executable's application directory.
 A fixture source must cover every identity field; an unmeasured ptype
 may be retained with a note `assumed: ptype=<value> <reason>` and no successful 610 citation.
 """
@@ -231,7 +233,8 @@ A1 = re.compile(r"rc 0 failed 0 authid ([0-9a-f]+) caps ([0-9a-f]+) ([0-9a-f]+) 
                 r"rest-zero 1 canary a5$")
 A3 = re.compile(r"rc (\d+) failed 0$")
 SERVICE = re.compile(r"(?P<prefix>sce\.uiauth )?(?P<comm>[A-Za-z0-9_.-]+) "
-                     r"pid (?P<pid>[1-9][0-9]*) (?P<nr>587|610)")
+                     r"pid (?P<pid>[1-9][0-9]*) (?P<nr>587|610|appinfo)")
+DAEMON_PATH = re.compile(r"/system/vsh/app/(?P<title>NPXS[0-9]{5})/(?P<image>[^/]+)")
 # Reported comm aliases are explicitly tied to complete policy paths.
 SERVICE_COMM = {"/system/vsh/SceShellCore.elf": "SceShellCore",
                 "/system_ex/app/NPXS20001/eboot.bin": "SceShellUI"}
@@ -256,6 +259,32 @@ def service_words(lines, comm, record, prefix=""):
     # +0x48..+0x80 is outside this policy. ShellUI's measured tail is nonzero;
     # validate the record shape but never import or compare those opaque words.
     return [int(words[o], 16) for o in range(0, 0x48, 8)]
+
+
+def service_appinfo(lines, who, comm, pid):
+    """S27 appinfo +0x10 holds a nine-character title ID and its NUL.
+
+    The rest of the 0x48-byte record must be present, but is not policy.
+    Appinfo identifies the title, not a filename within its app0: an extra
+    executable must also match comm (the measured webrtc_daemon.self).
+    """
+    path = DAEMON_PATH.fullmatch(who)
+    if path is None or path['image'] not in ('eboot.bin', comm):
+        raise ContractError('authinfo', f'{who}: appinfo does not identify the executable path')
+    head = f'{comm} pid {pid} app+'
+    words = {}
+    for line in lines:
+        if not line.startswith(head):
+            continue
+        m = re.fullmatch(re.escape(head) + r'0x([0-9a-f]+) (0x[0-9a-f]{1,16})', line)
+        if m is None or int(m[1], 16) in words:
+            raise ContractError('authinfo', f'{who}: malformed or duplicate appinfo word')
+        words[int(m[1], 16)] = int(m[2], 16)
+    if set(words) != set(range(0, 0x48, 8)):
+        raise ContractError('authinfo', f'{who}: need 9 appinfo words at +0x00..+0x40')
+    title = words[0x10].to_bytes(8, 'little') + words[0x18].to_bytes(8, 'little')
+    if title[:10] != path['title'].encode('ascii') + b'\0':
+        raise ContractError('authinfo', f'{who}: appinfo title ID does not match the binary path')
 
 
 def check_fixtures(policy, repo):
@@ -286,7 +315,8 @@ def check_fixtures(policy, repo):
                 service_identity = identity
                 if who != "default":
                     name = os.path.basename(who)
-                    if identity[0] not in {name, SERVICE_COMM.get(who, name)}:
+                    if not DAEMON_PATH.fullmatch(who) and \
+                            identity[0] not in {name, SERVICE_COMM.get(who, name)}:
                         raise ContractError("authinfo", f"{who}: service process "
                                                         f"{identity[0]!r} does not match "
                                                         "the binary path")
@@ -315,6 +345,12 @@ def check_fixtures(policy, repo):
                     raise ContractError("authinfo", f"{who}: ptype differs from (or no "
                                                     f"successful) {record!r}")
                 covered.add("ptype")
+            elif service and service.group('nr') == 'appinfo':
+                if rest != 'rc 0 failed 0 len 72':
+                    raise ContractError('authinfo', f'{who}: {record!r} is not a complete '
+                                                    'successful 0x48-byte appinfo record')
+                service_appinfo(lines, who, service['comm'], service['pid'])
+                covered.add('path')
             else:
                 raise ContractError("authinfo", f"{who}: {record!r} is not a 587 or 610 record")
         # Only ptype may be retained by an explicit field assumption. Failed 610 records
@@ -322,6 +358,8 @@ def check_fixtures(policy, repo):
         if fixture_assumption(m, "ptype", ptype):
             covered.add("ptype")
         missing = {"authid", "caps", "attrs", "ptype"} - covered
+        if DAEMON_PATH.fullmatch(who) and 'path' not in covered:
+            raise ContractError('authinfo', f'{who}: cite the same process appinfo title ID')
         if missing:
             raise ContractError("authinfo", f"{who}: {source!r} does not cover "
                                             f"{sorted(missing)}; cite successful 587 and 610 "

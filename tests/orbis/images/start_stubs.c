@@ -61,12 +61,17 @@ int main(void)
     poison(word, sizeof(word));
     /* libkernel 0x34e50 (sceKernelSetBackupRestoreMode): op 1, id 0x20c0000, 4 bytes. */
     poison(value, sizeof(value));
+    /* Since the volatile overlay (op-hdt.8) op 1 is a real setter: a known
+     * key outside the admitted overlay set answers NOTSUPPORTED 0x800d0219
+     * in the result word and never touches the value buffer. */
     r = sc6(532, 1, 0x20c0000, (i64)word, (i64)value, 4, 0, &f);
-    ok &= f && r == ENOENT && poisoned(word, sizeof(word)) && poisoned(value, sizeof(value));
+    ok &= !f && r == 0 && word[0] == 0x19 && word[1] == 2 && word[2] == 0x0d && word[3] == 0x80 &&
+        poisoned(value, sizeof(value));
+    poison(word, sizeof(word));
     /* libkernel 0x34d80: op 0 with no buffer. */
     r = sc6(532, 0, 0, (i64)word, 0, 0, 0, &f);
     ok &= f && r == ENOENT && poisoned(word, sizeof(word));
-    check(ok, "532 startup token returns PRM_REGID; unsupported start ops retain ENOENT");
+    check(ok, "532 startup token returns PRM_REGID; an unadmitted set answers NOTSUPPORTED; op 0 retains ENOENT");
     r = sc6(532, 0x19, 0, 0, 1, 0x10, 0, &f);
     check(f && r == EFAULT, "532 invalid result pointer fails EFAULT (ASSUMED)");
 

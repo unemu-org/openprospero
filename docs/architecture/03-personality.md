@@ -254,3 +254,10 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
   installer exit) and never parses time-zone files (ADR-010). Before installation 638/639 return
   ENXIO (ASSUMED). 573 (debugger transport), 627 (system-wide thread census) and 671 stay
   unimplemented pending an owner decision.
+
+**Amendment 2026-10-30 (op-hdt.8, `tests/experiments/s27_authinfo_daemons.expected`):** the authinfo
+policy has measured profiles for eleven first-boot daemons, read on a retail 11.00 console through 587,
+610 and `kern.proc.appinfo` (the appinfo title id maps each record to its image path). Capability words,
+attributes and authid are MEASURED (AV Capture's bit 62 is what ShellCore checks before it admits the
+daemon's registration); ptype 2 is measured, `proc_type_flags` 0 stays ASSUMED as for the other
+services. Titles not in the record keep the default title profile.

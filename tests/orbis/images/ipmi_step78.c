@@ -139,7 +139,7 @@ static int server(unsigned scenario,int restarted)
         drain();goto session;
     }
     c=receive(data);
-    require(c.kid==(unsigned)session_kid);
+    require(c.kid==(unsigned)(c.kind==0x43?server_kid:session_kid));
     if(c.kind==0x43) {
         require(c.size==20 && get32(data+8)==METHOD);context=get32(data+12);
     } else require(c.kind==0x8041 && c.size==44 && get32(data+12)==METHOD &&

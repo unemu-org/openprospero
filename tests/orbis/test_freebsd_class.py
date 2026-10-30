@@ -28,6 +28,44 @@ class GuestEvidence(unittest.TestCase):
         for image in IMAGES:
             self.assertTrue(run.freebsd_class_ok(self.output(image), image), image)
 
+    def test_music_core_vm_calls_reach_native_handlers(self):
+        # READ 11.00 NPXS21007: a failed 203 skips mspace creation, then
+        # cleanup uses 75/MADV_FREE and malloc receives the NULL mspace.
+        records = {r['nr']: r for r in tomllib.loads(
+            (REPO / 'contracts/orbis/syscalls.toml').read_text())['syscall']}
+        table = (REPO / 'kernel/sys/compat/orbis/orbis_sysent.c').read_text()
+        for nr, name in ((75, 'madvise'), (203, 'mlock'), (204, 'munlock'),
+                         (324, 'mlockall'), (325, 'munlockall')):
+            with self.subTest(nr=nr):
+                self.assertEqual(records[nr]['class'], 'freebsd')
+                self.assertIn(records[nr]['status'], ('partial', 'implemented'))
+                entry = next(line for line in table.splitlines()
+                             if line.endswith(f'/* {nr} = {name} */'))
+                self.assertIn(f'(sy_call_t *)sys_{name}', entry)
+                self.assertIn('.sy_narg = 0' if nr == 325 else f'AS({name}_args)', entry)
+
+    def test_state_gate_requires_range_lock_and_cleanup_evidence(self):
+        out = self.output('freebsd_state')
+        for label in ('203 mlock wires the 32 KiB Music Core range in jail',
+                      '204 munlock releases the 32 KiB wired range',
+                      '75 madvise frees flexible memory and rejects invalid advice',
+                      'munmap releases the relocked 32 KiB allocation',
+                      '324 mlockall rejects zero flags without wiring the process',
+                      '325 munlockall succeeds with no wired ranges'):
+            with self.subTest(label=label):
+                self.assertIn('ok   ' + label + '\n', out)
+                self.assertFalse(run.freebsd_class_ok(
+                    out.replace('ok   ' + label + '\n', ''), 'freebsd_state'))
+                for err in ('ENOSYS', 'EPERM'):
+                    self.assertFalse(run.freebsd_class_ok(
+                        out.replace('ok   ' + label, 'FAIL ' + label + ' ' + err), 'freebsd_state'))
+
+    def test_sony_jail_allows_native_memory_wiring(self):
+        conf = (REPO / 'tools/build/jail.conf').read_text()
+        self.assertRegex(conf, r'(?m)^\s*allow\.mlock\s*=\s*"true";')
+        self.assertIn('allow.mlock', run.JAIL_PARAMS)
+        self.assertNotIn('allow.nomlock', run.JAIL_PARAMS)
+
     def test_missing_anchor_exit_or_cleanup_cannot_pass(self):
         for image in IMAGES:
             out = self.output(image)
@@ -48,7 +86,7 @@ class GuestEvidence(unittest.TestCase):
         records = tomllib.loads((REPO / "contracts/orbis/syscalls.toml").read_text())["syscall"]
         for selector in ("freebsd", *IMAGES, *(x + ".c" for x in IMAGES),
                          "tests/orbis/images/freebsd_files.c", "freebsd_cleanup.c",
-                         "freebsd_cleanup_guest.c", "346", "429"):
+                         "freebsd_cleanup_guest.c", "75", "203", "204", "346", "429"):
             with self.subTest(selector=selector):
                 groups = run.select_groups([selector], full, records)
                 self.assertIn("freebsd", groups)

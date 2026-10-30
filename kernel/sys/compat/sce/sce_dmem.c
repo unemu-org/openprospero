@@ -394,14 +394,20 @@ sce_dmem_uncarve(struct sce_dmem_pool *pool, uint64_t start)
 
 static int
 sce_dmem_allocate(struct thread *td, struct sce_dmem_pool *pool,
-    struct sce_dmem_alloc_args *arg, void *user_arg)
+    struct sce_dmem_alloc_args *arg, void *user_arg, bool main)
 {
 	uint64_t best;
 	int error;
 
 	/* Never echo user-supplied ABI padding in a successful result. */
 	arg->pad = 0;
-	error = sce_dmem_carve_locked(pool, arg->start, arg->end, arg->align, arg->len,
+	/* READ main wrapper supplies zero bounds and returns the token at +0.
+	 * ASSUMED placement: reuse this domain's bounded allocator over its
+	 * existing capacity. No separate budget or privileged memory pool. */
+	if (main && (arg->start != 0 || arg->end != 0))
+		return (EINVAL);
+	error = sce_dmem_carve_locked(pool, arg->start,
+	    main ? pool->capacity : arg->end, arg->align, arg->len,
 	    arg->type, false, &best);
 	if (error != 0)
 		return (error);
@@ -450,14 +456,15 @@ sys_orbis_ioctl(struct thread *td, struct orbis_ioctl_args *uap)
 		return (sce_net_local_ioctl(td, uap->fd, (uint32_t)uap->com, uap->data));
 	if ((uint32_t)uap->com == SCE_NET_P2P_INIT)
 		return (sce_net_ioctl(td, uap->fd, uap->data));
-	if ((uint32_t)uap->com != SCE_DMEM_ALLOCATE)
+	if ((uint32_t)uap->com != SCE_DMEM_ALLOCATE &&
+	    (uint32_t)uap->com != SCE_DMEM_ALLOCATE_MAIN)
 		return (sys_ioctl(td, &native));
 	error = copyin(uap->data, &io.arg, sizeof(io.arg));
 	if (error != 0)
 		return (error);
 	io.user_arg = uap->data;
 	io.delivered = false;
-	error = kern_ioctl(td, uap->fd, SCE_DMEM_ALLOCATE, (caddr_t)&io);
+	error = kern_ioctl(td, uap->fd, (uint32_t)uap->com, (caddr_t)&io);
 	if (error == 0 && !io.delivered)
 		error = copyout(&io.arg, uap->data, sizeof(io.arg));
 	return (error);
@@ -906,8 +913,10 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		*(uint64_t *)data = pool->capacity;
 		break;
 	case SCE_DMEM_ALLOCATE:
+	case SCE_DMEM_ALLOCATE_MAIN:
 		io = (void *)data;
-		error = sce_dmem_allocate(td, pool, &io->arg, io->user_arg);
+		error = sce_dmem_allocate(td, pool, &io->arg, io->user_arg,
+		    cmd == SCE_DMEM_ALLOCATE_MAIN);
 		io->delivered = error == 0;
 		break;
 	case SCE_DMEM_PROTECT:

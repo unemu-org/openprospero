@@ -313,7 +313,15 @@
 		    int prot
 		);
 	}
-75-78	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa30]
+75	AUE_MADVISE	NOPROTO {
+		int madvise(
+		    _In_ void *addr,
+		    size_t len,
+		    int behav
+		);
+	}
+76-78	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa70]
 79	AUE_GETGROUPS	COMPAT14|NOPROTO {
 		int getgroups(
@@ -697,7 +705,21 @@
 		    size_t newlen
 		);
 	}
-203-205	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1030]
+203	AUE_MLOCK	NOPROTO {
+		int mlock(
+		    _In_ const void *addr,
+		    size_t len
+		);
+	}
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1050]
+204	AUE_MUNLOCK	NOPROTO {
+		int munlock(
+		    _In_ const void *addr,
+		    size_t len
+		);
+	}
+205	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1070]
 206	AUE_FUTIMES	NOPROTO {
 		int futimes(

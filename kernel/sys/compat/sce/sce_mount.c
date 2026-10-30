@@ -45,10 +45,13 @@ struct sce_mount_options {
 /* Track the actual mount object at publication, never by a second namei.
  * Pending records are allocated before mounting; event callbacks cannot
  * fail allocation. Unmount removes the record before an fsid can be reused. */
-/* ASSUMED: 512 covers 38 views + earlier mounts per launch, for several
- * concurrent applications. ENOSPC uses the measured callers' mount-error path;
- * EMFILE would incorrectly describe a process file-descriptor limit. */
-#define SCE_MOUNT_LIMIT 512
+/* ASSUMED: a bound, not a retail value. VM S27 startup: after first-boot
+ * setup ShellCore keeps eight daemons/ShellUI alive at 56-81 sandbox views
+ * each (~500), so 512 refused later launches. 4096 leaves room for the
+ * remaining daemons, a title and mini-apps; one record is under 64 bytes.
+ * ENOSPC uses the measured callers' mount-error path; EMFILE would
+ * incorrectly describe a process file-descriptor limit. */
+#define SCE_MOUNT_LIMIT 4096
 struct sce_mount_record {
 	LIST_ENTRY(sce_mount_record) link;
 	struct prison *prison;

@@ -521,6 +521,9 @@ class SystemServiceIdentity(AuthinfoHarness, unittest.TestCase):
         for source, profile in (
                 (b'/tree/system_ex/app/NPXS20001/eboot.bin', measured),
                 (b'/tree/system_ex/app/NPXS20002/eboot.bin', DEFAULT),
+                # Only exact measured images get a profile, never an NPXS prefix.
+                (b'/tree/system/vsh/app/NPXS21021/eboot.bin', DEFAULT),
+                (b'/tree/system/vsh/app/NPXS21003/unmeasured.self', DEFAULT),
                 (b'/tree/tmp/eboot.bin', DEFAULT),
                 (b'/outside/system_ex/app/NPXS20001/eboot.bin', DEFAULT)):
             with self.subTest(source=source):
@@ -537,6 +540,35 @@ class SystemServiceIdentity(AuthinfoHarness, unittest.TestCase):
                 self.lib.exec_vnode(exe)
                 self.assert_profile(profile)
                 self.assertEqual(bool(self.lib.title()), profile is DEFAULT)
+                self.assertEqual(self.lib.held(), 0)
+
+    def test_s27_daemon_exec_profiles_match_complete_console_records(self):
+        # Independently read raw console words, then exercise production exec
+        # and 587/610/612. The contract checker separately verifies title IDs.
+        lines = (REPO / 'tests/experiments/s27_authinfo_daemons.expected').read_text().splitlines()
+        rows = A.load(self.policy_text)['binaries']
+        rows = [(path, e) for path, e in rows if 's27_authinfo_daemons.expected#' in e[4]]
+        self.assertEqual(len(rows), 11)
+        for path, entry in rows:
+            with self.subTest(path=path):
+                record = entry[4].split('#', 1)[1].split('+', 1)[0]
+                comm, _, pid, _ = record.split()
+                self.assertIn(f'{record} rc 0 failed 0', lines)
+                self.assertIn(f'{comm} pid {pid} 610 rc 2 failed 0', lines)
+                measured = {}
+                for line in lines:
+                    fields = line.split()
+                    if len(fields) == 3 and fields[0] == comm and fields[1].startswith('+0x'):
+                        measured[int(fields[1][1:], 16)] = int(fields[2], 16)
+                self.assertEqual(set(measured), set(range(0, 0x88, 8)))
+                expected = (measured[0], [measured[o] for o in range(8, 40, 8)],
+                            [measured[o] for o in range(40, 72, 8)], 2, 0)
+                self.lib.exec_path(path.encode())
+                self.assert_profile(expected)
+                self.assertFalse(self.lib.title())
+                self.lib.exec_path((path + '.unknown').encode())
+                self.assert_profile(DEFAULT)
+                self.assertTrue(self.lib.title())
                 self.assertEqual(self.lib.held(), 0)
 
     def test_native_filesystem_above_nullfs_jail_keeps_backing_identity(self):

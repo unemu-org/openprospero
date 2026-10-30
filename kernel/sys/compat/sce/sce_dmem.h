@@ -7,6 +7,8 @@
 
 #define SCE_DMEM_SIZE       0x4008800aUL
 #define SCE_DMEM_ALLOCATE   0xc0288001UL
+/* READ libkernel_sys 11.00 +18200: zero bounds, len/align/type at +16/24/32. */
+#define SCE_DMEM_ALLOCATE_MAIN 0xc0288011UL
 #define SCE_DMEM_RELEASE    0x80108002UL
 #define SCE_DMEM_AVAILABLE  0xc0208016UL
 #define SCE_DMEM_PROTECT    0xc018800fUL

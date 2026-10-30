@@ -141,7 +141,7 @@ def probe_results(out):
 JAIL_PARAMS = ("path=/jails/sony", "devfs_ruleset=100", "persist", "securelevel=3",
                "children.max=0", "enforce_statfs=2",
                "vnet=new", "allow.noset_hostname", "allow.noreserved_ports",
-               "allow.noraw_sockets", "allow.norouting", "allow.nomount", "allow.nomlock",
+               "allow.noraw_sockets", "allow.norouting", "allow.nomount", "allow.mlock",
                "allow.nosocket_af", "sysvmsg=disable", "sysvsem=disable", "sysvshm=disable")
 
 
@@ -1279,7 +1279,7 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
     if r.group("regmgr"):
         o = r.sh(f"{J} ./regmgr; echo rc=$?")
         r.image("tests/orbis/images/regmgr.c", o)
-        r.check("Orbis read-only registry policy", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+        r.check("Orbis volatile registry overlay", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
 
     if r.group("start_stubs"):
         # op-gf6.11: 532, 605 and 612 as a title's start path calls them, inside the jail.

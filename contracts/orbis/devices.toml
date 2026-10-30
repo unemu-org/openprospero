@@ -118,6 +118,14 @@ payload = "sce_dmem_alloc_args"
 fact = "read:libkernel.sprx@11.00#0x1763c"
 
 [[device.ioctl]]
+name = "allocate_main"
+command = 0xc0288011
+direction = "inout"
+size = 40
+payload = "sce_dmem_alloc_args"
+fact = "read:libkernel_sys.sprx@11.00#0x18200"
+
+[[device.ioctl]]
 name = "release"
 command = 0x80108002
 direction = "in"

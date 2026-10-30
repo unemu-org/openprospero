@@ -38,7 +38,7 @@ foreach(FILE ps4abi.h ps4abi_nid.c ps4abi_text.c)
 endforeach()
 
 file(GLOB EXPERIMENTS CONFIGURE_DEPENDS "${EXPERIMENT_DIR}/*.c")
-option(REGMGR_POLICY_GUEST "Include VM-only read-only registry policy acceptance test" OFF)
+option(REGMGR_POLICY_GUEST "Include VM-only registry policy and volatile overlay acceptance test" OFF)
 if(REGMGR_POLICY_GUEST)
   list(APPEND EXPERIMENTS "${REPO_DIR}/tests/orbis/images/regmgr_library.c")
 endif()

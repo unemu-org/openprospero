@@ -291,3 +291,21 @@ flags. Users, persistence, agreement state and login stay with the original User
 date: an empty network-callback query no longer pins a zero snapshot (the original libSceNet does not
 acknowledge empty results), which had hidden NetCtl's Disconnect completion. Live S24 2026-10-30: the
 original first-boot setup completes with "Your PS4 is Ready".
+
+**Amendment 2026-10-30 (op-hdt.8, `docs/research/s27-home.md`): async IPMI and the path to the home
+screen.** An async response may carry a method other than its request's (READ: ShellUI recovery sends
+`0x150007` and retrieves `0x150008`; DbPreparation `0x160009`/`0x16000a`). Responses correlate by the
+caller's connection and context and keep their own method for retrieval; dispatcher acknowledgement
+stays tied to the request method. Async receive controls carry the server KID that libSceIpmi forwards
+to `0x444`. A slot is reclaimed only after both result consumption and acknowledgement. Three call forms
+reached in S24 are now served: an event-flag wait with a NULL output pointer skips the snapshot copy
+(libSceSystemService startup workers; a non-NULL bad pointer still faults and restores consumed bits);
+receive with a zero u32 at block +24 polls, delivering queued records or `EAGAIN` (libSceIpmi dispatch
+mode 2; it traps on any other error); the pointer of disconnect `0x310` is an output, not a timeout.
+**RegMgr (owner decision 2026-10-30):** syscall 532 keeps a bounded in-memory current-value overlay for
+`SYSTEM_initialize` and six playback-language integers, one per top-level Sony jail tree and shared by
+its sandboxes; initial values stay immutable and there is no persistence (op-hdt.9). User-slot keys
+(`0x07800100 + (slot << 16)`) still return an error: the fresh-user default is unsourced. Live S24
+2026-10-30 (home6): DB recovery completes, the original setup again reaches "Your PS4 is Ready", and
+after Start Now ShellUI loads TopMenu; AutoLogin finds no user and LoginMgr posts SelectUser, where
+ShellUI stalls (next step: user creation).

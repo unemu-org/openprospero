@@ -35,10 +35,29 @@ int main(long *ap)
     i64 target=decimal((const char *)ap[4]);
     if (target<=0) return 1;
     int ok; i64 pid=S(20,0,0,0);
-    /* READ mini-syscore +0x1705 uses MCL_CURRENT|MCL_FUTURE. Native jail
-     * PRIV_VM_MLOCK denial is deliberate, not a fabricated successful wire. */
-    check(error(S(324,3,0,0),1), "324 mlockall retains native jail denial");
-    check(error(S(325,0,0,0),1), "325 munlockall retains native jail denial");
+    /* READ mini-syscore +0x1705 uses MCL_CURRENT|MCL_FUTURE. Test native
+     * validation with no flags instead: EINVAL proves dispatch past the
+     * privilege check without wiring this entire process. munlockall runs
+     * before any range lock and cannot wire pages. */
+    check(error(S(324,0,0,0),22), "324 mlockall rejects zero flags without wiring the process");
+    check(success(S(325,0,0,0)), "325 munlockall succeeds with no wired ranges");
+    /* READ NPXS21007 +0xac0: a 32 KiB flexible allocation is locked before
+     * mspace creation; failure releases it with 75/advice 5, then munmap.
+     * allow.mlock admits real native wiring under RLIMIT_MEMLOCK and
+     * vm.max_user_wired. Exercise both explicit unlock and wired unmap. */
+    i64 heap=C(477,0,32768,3,0x1002,-1,0);
+    int mapped=success(heap);
+    if (mapped) ((volatile unsigned char *)heap)[0]=0x5a;
+    check(mapped && success(S(203,heap,32768,0)),
+          "203 mlock wires the 32 KiB Music Core range in jail");
+    check(mapped && success(S(204,heap,32768,0)),
+          "204 munlock releases the 32 KiB wired range");
+    check(mapped && success(S(75,heap,32768,5)) && error(S(75,heap,32768,-1),22),
+          "75 madvise frees flexible memory and rejects invalid advice");
+    int relocked=mapped && success(S(203,heap,32768,0));
+    /* Attempt cleanup even if relocking fails; munmap releases native wires. */
+    int unmapped=mapped && success(S(73,heap,32768,0));
+    check(relocked && unmapped, "munmap releases the relocked 32 KiB allocation");
     check(S(24,0,0,0)==uid && !failed, "24 getuid matches the native shell uid");
     check(S(25,0,0,0)==uid && !failed, "25 geteuid matches the native shell uid");
     check(S(47,0,0,0)==gid && !failed, "47 getgid matches the native shell gid");

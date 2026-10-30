@@ -21,6 +21,28 @@ struct sce_regmgr_policy {
 	const unsigned char *initial, *current;
 };
 
+/* Owner decision 2026-10-30: volatile current-value writes only. IDs reached
+ * by eula2 setup (s27-home.md); type/size/defaults remain in the policy.
+ * No user-slot entry is admitted without a sourced template default. */
+static const uint32_t sce_regmgr_overlay_ids[] = {
+	0x02040000U, /* SYSTEM_initialize */
+	0x23010000U, 0x23020000U, 0x23030000U, /* BD menu/sound/caption */
+	0x230a0000U, 0x230b0000U, 0x230c0000U  /* DVD menu/sound/caption */
+};
+#define SCE_REGMGR_OVERLAY_KEYS \
+	(sizeof(sce_regmgr_overlay_ids) / sizeof(sce_regmgr_overlay_ids[0]))
+
+static inline int
+sce_regmgr_overlay_index(uint32_t id)
+{
+	unsigned int i;
+
+	for (i = 0; i < SCE_REGMGR_OVERLAY_KEYS; i++)
+		if (sce_regmgr_overlay_ids[i] == id)
+			return ((int)i);
+	return (-1);
+}
+
 /* READ: libSceRegMgr@11.00#0x16a7..0x16c8; padding is not initialized.
  * Payload is inline at +24, not a pointer. Never copy padding back out.
  */

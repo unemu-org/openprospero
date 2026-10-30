@@ -5,11 +5,14 @@
 #define CAPACITY (768UL<<20)
 #define SIZE 0x4008800aUL
 #define ALLOC 0xc0288001UL
+#define ALLOC_MAIN 0xc0288011UL
+#define PROTECT 0xc018800fUL
 #define RELEASE 0x80108002UL
 #define AVAILABLE 0xc0208016UL
 struct allocation { u64 start, end, len, align; unsigned type, pad; };
 struct available { u64 start, end, align, size; };
 struct release { u64 start, len; };
+struct protect { u64 start, len; int pid; unsigned prot; };
 static int fails;
 static void check(int ok, const char *name)
 {
@@ -154,6 +157,30 @@ int main(long *ap)
     failed = f;
     ioctl(fd[0], AVAILABLE, &av, &f);
     check(!failed && !f && av.size == CAPACITY, "unmap then release returns direct capacity");
+    /* READ NPXS21003 +5c70: allocate 24 MiB, protect the first 16 KiB,
+     * then map it. Same bounded domain and rollback transport as ALLOC. */
+    a = (struct allocation){0, 0, 24UL<<20, PAGE16, 0, 0xffffffff};
+    ioctl(fd[0], ALLOC_MAIN, &a, &f);
+    check(!f && a.pad == 0 && a.end == 0 && !(a.start & (PAGE16-1)),
+          "AV Capture main direct allocation returns a real owned range");
+    if (f) return 1;
+    struct protect prot = {a.start, PAGE16, 0, 0x11};
+    ioctl(fd[0], PROTECT, &prot, &f);
+    check(!f, "AV Capture main range accepts its device protection");
+    if (f) return 1;
+    va = sc6(477, 0, a.len, 3, 1, fd[0], a.start, &f);
+    check(!f, "AV Capture main range maps through the direct device");
+    if (f) return 1;
+    ((volatile char *)va)[0] = 37;
+    check(((volatile char *)va)[0] == 37, "main allocation has writable backing");
+    unmap(va, a.len);
+    rel = (struct release){a.start, a.len};
+    ioctl(fd[0], RELEASE, &rel, &f);
+    failed = f;
+    av = (struct available){0, CAPACITY, 0, 0};
+    ioctl(fd[0], AVAILABLE, &av, &f);
+    check(!failed && !f && av.size == CAPACITY,
+          "main allocation release restores the original capacity");
     r = ioctl(fd[0], 0x2000807f, &size, &f);
     check(f && r == 25, "unknown direct ioctl returns ENOTTY");
     /* run.py launches each lifetime from the native shell. Leave the domain

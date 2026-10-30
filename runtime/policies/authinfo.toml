@@ -134,3 +134,107 @@ attrs = ["0x4000400080000000", "0x8000000000000000", "0x10000000000000", "0xf000
 ptype = 2
 proc_type_flags = "0x20"
 source = "fixture:tests/experiments/t2_authinfo_services.expected#mini-syscore.elf pid 1 587; assumed: ptype=2 retained compatibility value; mini-syscore.elf pid 1 610 rc 2 failed 1 is an error, not a type measurement; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+# MEASURED retail first-boot daemons, S27 complete rerun 2026-10-30.
+# 587 words and successful 610 are measured; appinfo establishes the title.
+# 612 is unmeasured: retain zero, as for ShellUI, rather than extending the
+# SysCore-specific 0x20 preload experiment to these application images.
+
+[[binary]]
+path = "/system/vsh/app/NPXS21000/eboot.bin"
+authid = "0x3800000000000012"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000001", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#SceGameLiveStreamin pid 45 587+SceGameLiveStreamin pid 45 610+SceGameLiveStreamin pid 45 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/vsh/app/NPXS21002/eboot.bin"
+authid = "0x3801000000000013"
+caps = ["0xffffffffffffffff", "0xffffffffffffffff", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000001", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#ScePartyDaemon pid 46 587+ScePartyDaemon pid 46 610+ScePartyDaemon pid 46 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/vsh/app/NPXS21002/webrtc_daemon.self"
+authid = "0x3800000010000010"
+caps = ["0x1000007000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x0", "0x800000000000004", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#webrtc_daemon.self pid 51 587+webrtc_daemon.self pid 51 610+webrtc_daemon.self pid 51 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/vsh/app/NPXS21003/eboot.bin"
+authid = "0x3800000000000015"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000001", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#SceAvCapture pid 44 587+SceAvCapture pid 44 610+SceAvCapture pid 44 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/vsh/app/NPXS21004/eboot.bin"
+authid = "0x3800000000000016"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000001", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#SceVideoCoreServer pid 47 587+SceVideoCoreServer pid 47 610+SceVideoCoreServer pid 47 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/vsh/app/NPXS21006/eboot.bin"
+authid = "0x3800000000000019"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000001", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#SceRemotePlay pid 48 587+SceRemotePlay pid 48 610+SceRemotePlay pid 48 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/vsh/app/NPXS21007/eboot.bin"
+authid = "0x380000000000001a"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000001", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#SceMusicCoreServer pid 53 587+SceMusicCoreServer pid 53 610+SceMusicCoreServer pid 53 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/vsh/app/NPXS21010/eboot.bin"
+authid = "0x3801000000000013"
+caps = ["0xffffffffffffffff", "0xffffffffffffffff", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000001", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#SceCloudClientDaemo pid 49 587+SceCloudClientDaemo pid 49 610+SceCloudClientDaemo pid 49 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/vsh/app/NPXS21016/eboot.bin"
+authid = "0x380000001000000e"
+caps = ["0x1000007000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000004", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#SceSpZeroConf pid 50 587+SceSpZeroConf pid 50 610+SceSpZeroConf pid 50 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/vsh/app/NPXS21019/eboot.bin"
+authid = "0x3800000000000037"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000001", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#SceSocialScreenMgr pid 52 587+SceSocialScreenMgr pid 52 610+SceSocialScreenMgr pid 52 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"
+
+[[binary]]
+path = "/system/vsh/app/NPXS21020/eboot.bin"
+authid = "0x380000000000003e"
+caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000001", "0xf0000000ffff4000"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "fixture:tests/experiments/s27_authinfo_daemons.expected#SceVoiceAndAgent pid 54 587+SceVoiceAndAgent pid 54 610+SceVoiceAndAgent pid 54 appinfo; assumed: proc_type_flags=0x0 retained pre-profile VM preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md"

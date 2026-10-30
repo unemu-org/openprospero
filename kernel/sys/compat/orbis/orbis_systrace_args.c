@@ -334,6 +334,15 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* madvise */
+	case 75: {
+		struct madvise_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* void * */
+		uarg[a++] = p->len; /* size_t */
+		iarg[a++] = p->behav; /* int */
+		*n_args = 3;
+		break;
+	}
 	/* getitimer */
 	case 86: {
 		struct getitimer_args *p = params;
@@ -704,6 +713,22 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = (intptr_t)p->new; /* const void * */
 		uarg[a++] = p->newlen; /* size_t */
 		*n_args = 6;
+		break;
+	}
+	/* mlock */
+	case 203: {
+		struct mlock_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* const void * */
+		uarg[a++] = p->len; /* size_t */
+		*n_args = 2;
+		break;
+	}
+	/* munlock */
+	case 204: {
+		struct munlock_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* const void * */
+		uarg[a++] = p->len; /* size_t */
+		*n_args = 2;
 		break;
 	}
 	/* futimes */
@@ -2468,6 +2493,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* madvise */
+	case 75:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		case 2:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* getitimer */
 	case 86:
 		switch (ndx) {
@@ -3092,6 +3133,32 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			p = "userland const void *";
 			break;
 		case 5:
+			p = "size_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* mlock */
+	case 203:
+		switch (ndx) {
+		case 0:
+			p = "userland const void *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* munlock */
+	case 204:
+		switch (ndx) {
+		case 0:
+			p = "userland const void *";
+			break;
+		case 1:
 			p = "size_t";
 			break;
 		default:
@@ -5405,6 +5472,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* madvise */
+	case 75:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* getitimer */
 	case 86:
 		if (ndx == 0 || ndx == 1)
@@ -5616,6 +5688,16 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_sysctl */
 	case 202:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* mlock */
+	case 203:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* munlock */
+	case 204:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

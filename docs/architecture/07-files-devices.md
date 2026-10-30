@@ -191,7 +191,7 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
   - **What is mounted:** Orbis syscall 378 accepts bounded, validated nullfs aliases from Sony system processes in the jail. SysCore aliases `/data` at `/user/data`, and ShellCore's ProcessStarter aliases `/system_ex/app/NPXS20001` at `/mnt/sandbox/NPXS20001_000/app0` for ShellUI (READ, S24 r50).
   - **Who may mount:** titles cannot mount. The jail keeps `allow.mount=false`: only this adapter borrows mount credentials for its native mount, with jailed source and destination lookup.
   - **Options:** nosuid and nocover are mandatory. Unknown filesystem types and options, unsafe names and remount flags are refused with diagnostics.
-  - **Application sandbox views (op-mol.54):** a system caller may nullfs-mount an existing jail directory, read-only when it asks for `ro`, onto a caller-created destination under `/mnt/sandbox/<name>_<nnn>/`. The adapter refuses symlink components, mounts exactly the vnode it checked beneath the held sandbox root, and limits each jail to 512 tracked mounts (ASSUMED; ENOSPC beyond that). For ShellUI, LNC makes 38 view mounts (READ, S24 r56). Known gap: ancestor-rename races stay inside the jail (op-c1b.16, P4).
+  - **Application sandbox views (op-mol.54):** a system caller may nullfs-mount an existing jail directory, read-only when it asks for `ro`, onto a caller-created destination under `/mnt/sandbox/<name>_<nnn>/`. The adapter refuses symlink components, mounts exactly the vnode it checked beneath the held sandbox root, and limits each jail to 4096 tracked mounts (ASSUMED; ENOSPC beyond that; raised from 512 on 2026-10-30, amendment below). For ShellUI, LNC makes 38 view mounts (READ, S24 r56). Known gap: ancestor-rename races stay inside the jail (op-c1b.16, P4).
   - **Terminals in application devfs (op-mol.57):** before it publishes an application devfs mount, the adapter creates `console` and `deci_*` symlinks with native `VOP_SYMLINK`, pointing at the jail's nmdm A sides with the same modes, and rolls them back on failure. FreeBSD devfs rules have no link action. B sides and the host console stay hidden. With this, the spawned ShellUI child opens its stdio after chroot (S24 r60).
   - **Application devfs (op-mol.52):** LNC also mounts devfs at `/mnt/sandbox/<app>_000/dev` with no source option. The adapter mounts native devfs with the jail's ruleset (READ, S24 r54).
   - **Unmount:** syscall 22 removes only a mount the adapter created, identified by its tracked identity.
@@ -323,3 +323,14 @@ interface selector 1 resolves to `eth0`. The reached Ethernet driver getter (`SI
 path owns the interface; prison0 interfaces are never moved or configured. Live S24 2026-10-29: the
 first-boot network check ends in "How do you want to connect to the network?" with "Set Up Later",
 like a retail console without a cable.
+
+**Amendment 2026-10-30 (op-hdt.8, `docs/research/s27-home.md`):** two jail limits change for the
+original first-boot daemons. **Mounts:** once ShellCore starts its daemons, eight of them and ShellUI hold
+56 to 81 sandbox views each, about 500 in one jail, and the 512 bound refused Music Core Server's views
+(264 `ENOSPC` in S24 home1). The bound is now 4096 tracked mounts per jail (ASSUMED, not a retail value;
+one record is under 64 bytes). **mlock:** Music Core's libc maps 32 KiB and creates its heap only after
+`sceKernelMlock` (syscall 203) succeeds (READ, 11.00 userspace). The Sony jail now has `allow.mlock`;
+this is the risk-map row "Sony libraries need a privilege the jail denies", settled with one `allow.*`
+parameter and the measurement as reason. FreeBSD's per-process `RLIMIT_MEMLOCK` and global
+`vm.max_user_wired` bound wiring; no new budget (ADR-010). The guest gate requires a 32 KiB
+lock/unlock/relock/unmap in the jail.

@@ -316,6 +316,87 @@ class ServiceFixture(unittest.TestCase):
             self.run_check(lines=lines, source=self.SOURCE + "; assumed: ptype=2 retained")
 
 
+class DaemonFixture(unittest.TestCase):
+    def setUp(self):
+        self.fixture = 'tests/experiments/s27_authinfo_daemons.expected'
+        with open(os.path.join(C.REPO, self.fixture)) as f:
+            self.lines = f.read().splitlines()
+        with open(os.path.join(C.REPO, A.POLICY)) as f:
+            policy = A.load(f.read())
+        self.rows = [(p, e) for p, e in policy['binaries'] if self.fixture + '#' in e[4]]
+        self.default = A.load(DEFAULT)['default']
+
+    def check(self, lines=None, rows=None):
+        with tempfile.TemporaryDirectory() as repo:
+            os.makedirs(os.path.join(repo, 'tests/experiments'))
+            with open(os.path.join(repo, self.fixture), 'w') as f:
+                f.write('\n'.join(self.lines if lines is None else lines) + '\n')
+            return A.check_fixtures({'default': self.default,
+                                     'binaries': self.rows if rows is None else rows}, repo)
+
+    def test_complete_rerun_and_title_path_mapping(self):
+        expected = {'SceGameLiveStreamin': 'NPXS21000/eboot.bin',
+                    'ScePartyDaemon': 'NPXS21002/eboot.bin',
+                    'webrtc_daemon.self': 'NPXS21002/webrtc_daemon.self',
+                    'SceAvCapture': 'NPXS21003/eboot.bin',
+                    'SceVideoCoreServer': 'NPXS21004/eboot.bin',
+                    'SceRemotePlay': 'NPXS21006/eboot.bin',
+                    'SceMusicCoreServer': 'NPXS21007/eboot.bin',
+                    'SceCloudClientDaemo': 'NPXS21010/eboot.bin',
+                    'SceSpZeroConf': 'NPXS21016/eboot.bin',
+                    'SceSocialScreenMgr': 'NPXS21019/eboot.bin',
+                    'SceVoiceAndAgent': 'NPXS21020/eboot.bin'}
+        self.assertEqual({e[4].split('#')[1].split()[0]: p.removeprefix('/system/vsh/app/')
+                          for p, e in self.rows}, expected)
+        self.assertEqual(self.check(), 11)
+        for _, entry in self.rows:
+            self.assertEqual(entry[3], 2)  # Successful 610, not errno 2.
+            self.assertEqual(entry[5], 0)  # 612 is not measured by this probe.
+
+    def test_profiles_preserve_party_cloud_and_helper_differences(self):
+        rows = dict(self.rows)
+        for title in ('NPXS21002', 'NPXS21010'):
+            e = rows[f'/system/vsh/app/{title}/eboot.bin']
+            self.assertEqual(e[0], 0x3801000000000013)
+            self.assertEqual(e[1], [(1 << 64) - 1, (1 << 64) - 1, 0, 0])
+        helper = rows['/system/vsh/app/NPXS21002/webrtc_daemon.self']
+        zero = rows['/system/vsh/app/NPXS21016/eboot.bin']
+        self.assertEqual((helper[0], zero[0]), (0x3800000010000010, 0x380000001000000e))
+        self.assertEqual(helper[1][0], 0x1000007000000000)
+        self.assertEqual((helper[2][1], zero[2][1]), (0, 0x8000000000000000))
+
+    def test_rejects_wrong_title_incomplete_appinfo_or_failed_calls(self):
+        bad = (
+            [x.replace('SceAvCapture pid 44 app+0x18 0xff0000020033',
+                       'SceAvCapture pid 44 app+0x18 0xff0000020034') for x in self.lines],
+            [x for x in self.lines if not x.startswith('SceAvCapture pid 44 app+0x40 ')],
+            self.lines + ['SceAvCapture pid 44 app+0x0 0x160000302'],
+            [x.replace('SceAvCapture pid 44 appinfo rc 0 failed 0 len 72',
+                       'SceAvCapture pid 44 appinfo rc 0 failed 0 len 64') for x in self.lines],
+            [x.replace('SceAvCapture pid 44 610 rc 2 failed 0',
+                       'SceAvCapture pid 44 610 rc 2 failed 1') for x in self.lines],
+            [x.replace('SceAvCapture pid 44 587 rc 0 failed 0',
+                       'SceAvCapture pid 44 587 rc 0 failed 1') for x in self.lines],
+            # The dropped Voice records in the superseded run cannot certify a profile.
+            [x for x in self.lines if not x.startswith('SceVoiceAndAgent +0x0 ')],
+            [x for x in self.lines if not x.startswith('SceVoiceAndAgent pid 54 587 ')],
+        )
+        for i, lines in enumerate(bad):
+            with self.subTest(case=i), self.assertRaises(ContractError):
+                self.check(lines=lines)
+
+    def test_title_anchor_is_required_and_cannot_borrow_other_pid(self):
+        path = '/system/vsh/app/NPXS21003/eboot.bin'
+        e = dict(self.rows)[path]
+        for source in (e[4].replace('+SceAvCapture pid 44 appinfo', ''),
+                       e[4].replace('SceAvCapture pid 44 appinfo', 'SceAvCapture pid 45 appinfo')):
+            with self.subTest(source=source), self.assertRaises(ContractError):
+                self.check(rows=[(path, (*e[:4], source, e[5]))])
+        helper = dict(self.rows)['/system/vsh/app/NPXS21002/webrtc_daemon.self']
+        with self.assertRaisesRegex(ContractError, 'executable path'):
+            self.check(rows=[('/system/vsh/app/NPXS21002/another.self', helper)])
+
+
 class ShellUIFixture(unittest.TestCase):
     def setUp(self):
         with open(os.path.join(C.REPO, A.POLICY), encoding='utf-8') as f:
