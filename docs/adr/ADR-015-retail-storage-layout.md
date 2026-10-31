@@ -87,6 +87,17 @@ builder must follow.
     baseline, so a title must be staged before the baseline is made until the original
     registration trigger for later installs is sourced.
 
+- **2026-10-31, correction: titles go to `/system_ex/app` (owner decision).** READ (SceShellCore
+  `LncAppInfo::query`): a title that the original DbRecovery registers from a `/user/app/<ID>`
+  directory gets `_contents_location=2`, and every launch of an app.db title with
+  `_contents_location >= 2` is refused with 0x80940033 (`m_is_pkg value is false`) before any other
+  launch step; the non-package launch path exists only for `/system/vsh/app/<ID>` and
+  `/system_ex/app/<ID>`. The title tree is therefore copied by prison0 into `/system_ex/app/<ID>/`
+  (the `da0x5.crypt` provider, a snapshot in S24) before mini-syscore starts, and registered and
+  launched by the original firmware like the system applications next to it. Our own title bytes
+  sit on the firmware partition; the firmware tree itself is unchanged. The `/user/app` sentence of
+  the amendment above is superseded; package installs stay deferred.
+
 ## Sources
 
 - `docs/research/t2-syscore-av-socket.md` (mini-syscore boot), `docs/research/t2-retail-storage.md`.
