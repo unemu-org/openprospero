@@ -45,6 +45,11 @@ example `kern.sdk_version`) are made for PS4 11.00.
   installs them into the fixed location `/firmwares/<platform>/<version>/` (e.g.
   `/firmwares/ps4/11.00/`). The version in the file name must equal the top directory in the
   archive. Later (not now): `/etc/openprospero.conf` selects the firmware version per title.
+- 2026-10-31 (owner decision, T3): **applications as directory installs.** Decision 6 is
+  narrowed: the user's decrypted application tree is installed as a directory under
+  `/user/app/<TITLE_ID>/` and registered by the original firmware, which mounts it as the title's
+  `/app0` with nullfs (ADR-015 amendment 2026-10-31). A PKG mounted as `/app0` is not used; package
+  installs (PFS, LVD) are deferred until a title needs them.
 
 ## Consequences
 

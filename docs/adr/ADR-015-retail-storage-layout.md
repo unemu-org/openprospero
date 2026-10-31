@@ -67,6 +67,26 @@ builder must follow.
   (`b9d044e`) `tests/orbis/syscore_explore.py run` uses `--launch mini` by default; `--launch direct`
   remains for kernel experiments only.
 
+- **2026-10-31, titles as directory installs and a post-setup baseline (owner decisions, T3).**
+  - *Titles.* A title reaches the console as the user's own decrypted application tree
+    (`eboot.bin`, `sce_module/`, `sce_sys/param.sfo`, `sce_sys/icon0.png`), copied by prison0
+    into `/user/app/<TITLE_ID>/` (`da0x13.crypt`) before mini-syscore starts. Nothing else is
+    written: the original ShellCore registers the directory itself (DbRecovery runs
+    AppInstallAllTitle over `/user/app`, takes the no-`app.pkg` directory branch and promotes the
+    title into `app.db` and `/user/appmeta`), and LNC launches it through the non-package path with
+    a nullfs `/app0`, as it does for system applications. We write no `app.db` rows, no
+    `/user/appmeta` files and nothing under `/system_ex` or `/preinst2`. In S24 the tree comes from
+    the harness input (`--title-app`); outside S24 it will come from the ADR-012 intake. PKG, PFS and
+    LVD installs are out of scope until a title needs them. This extends decision 4: a title is
+    user-supplied content, like on a retail console after installation.
+  - *Post-setup baseline.* S24 may keep the writable partitions of a VM run that completed the
+    original first boot (setup, user creation, home screen) as a baseline, and start later runs
+    from copy-on-write overlays of it. The baseline is produced only by the original first boot in
+    the VM, never edited by hand, and carries its own `openpsid`. Runs that need a fresh console
+    (first-boot work) still start from empty partitions. Open: DbRecovery does not run again on a
+    baseline, so a title must be staged before the baseline is made until the original
+    registration trigger for later installs is sourced.
+
 ## Sources
 
 - `docs/research/t2-syscore-av-socket.md` (mini-syscore boot), `docs/research/t2-retail-storage.md`.
