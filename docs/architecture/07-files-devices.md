@@ -334,3 +334,13 @@ this is the risk-map row "Sony libraries need a privilege the jail denies", sett
 parameter and the measurement as reason. FreeBSD's per-process `RLIMIT_MEMLOCK` and global
 `vm.max_user_wired` bound wiring; no new budget (ADR-010). The guest gate requires a 32 KiB
 lock/unlock/relock/unmap in the jail.
+
+**Amendment 2026-10-31 (op-hdt.9, `docs/research/s28-regmgr-persist.md`): the registry persists.**
+RegMgr current values that the overlay admits (USER template for 16 slots and seven settings) are kept by
+the kernel in a store under `/system_data/settings` on the persistent `da0x9.crypt` filesystem: two
+bounded, versioned, CRC-checked generations, written temp-file, fsync, rename, directory fsync before
+success is published; ERELOOKUP restarts are retried; two corrupt generations are an explicit error. The
+store attaches on the first mutable access or 0x11 query after the jail's `/system_data` is mounted. The
+format is ours (ASSUMED; proper-path op-hdt.22). A reboot after the original first boot now goes to the
+login screen instead of setup (live S24 title6). Titles are staged into `/system_ex/app` (ADR-015
+correction 2026-10-31).

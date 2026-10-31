@@ -513,6 +513,28 @@ class SystemServiceIdentity(AuthinfoHarness, unittest.TestCase):
     """Production policy, including exec after a system parent: no prefix/inheritance rule."""
     policy_text = (REPO / 'runtime/policies/authinfo.toml').read_text()
 
+    def test_development_requester_is_exact_and_does_not_survive_target_exec(self):
+        development = (0, [1 << 62, 0, 0, 0], [0] * 4, 2, 0)
+        self.lib.reset(b'/jails/sony')
+        self.lib.lower(self.lib.node(b'/jails/sony'), self.lib.node(b'/tree'))
+        exe = self.lib.node(b'/jails/sony/lnc_kick/eboot.bin')
+        backing = self.lib.node(b'/tree/lnc_kick/eboot.bin')
+        self.lib.make_file(exe)
+        self.lib.make_file(backing)
+        self.lib.lower(exe, backing)
+        self.lib.exec_vnode(exe)
+        self.assert_profile(development)
+        self.assertFalse(self.lib.title())
+        self.assertEqual(self.lib.held(), 0)
+        # Authinfo belongs to this exact image, not a parent or executable basename.
+        for path in (b'/jails/sony/system_ex/app/TMPS10070/eboot.bin',
+                     b'/jails/sony/lnc_kick/eboot.bin.other',
+                     b'/jails/sony/tmp/lnc_kick/eboot.bin'):
+            self.lib.exec_path(path)
+            self.assert_profile(DEFAULT)
+            self.assertTrue(self.lib.title())
+            self.assertEqual(self.lib.held(), 0)
+
     def test_shellui_backing_identity_through_nested_nullfs_and_inner_chroot(self):
         measured = (0x380000000000000f,
                     [0x40001c0000000000, 0x850000000000ff00, 0, 0],

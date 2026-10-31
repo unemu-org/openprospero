@@ -1,7 +1,7 @@
 #!/bin/sh
 # ADR-015, prison0 only: discover private providers by exact QEMU serial.
-# No provider is selected by disk number. Only our installation state is
-# prepared on system_data, then unmounted before mini-syscore takes over.
+# No provider is selected by disk number. Installation identity and optional
+# directory installs are prepared, then unmounted before mini-syscore takes over.
 set -eu
 kldload -n geom_label
 jroot=/jails/sony
@@ -56,6 +56,46 @@ umount "$identity_mount"
 identity_mounted=0
 rmdir "$identity_mount"
 trap - EXIT HUP INT TERM
+# ADR-015 amendment 2026-10-31: copy only the staged package tree. ShellCore
+# owns registration, app.db and appmeta; this mount's /app is /system_ex/app.
+if [ -n "${TITLE_APPS:-}" ]; then
+    title_mount=$(mktemp -d /tmp/orbis-titles.XXXXXX)
+    title_mounted=0
+    title_cleanup() {
+        if [ "$title_mounted" = 1 ]; then umount "$title_mount" || return 1; fi
+        rmdir "$title_mount"
+    }
+    trap title_cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    mount -t ufs -o rw /dev/label/da0x5.crypt "$title_mount"
+    title_mounted=1
+    mkdir -p "$title_mount/app"
+    [ ! -L "$title_mount/app" ] || {
+        echo "refusing symlink system_ex/app" >&2; exit 1;
+    }
+    for title in $TITLE_APPS; do
+        case "$title" in
+        [A-Z][A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9]) ;;
+        *) echo "invalid staged TITLE_ID: $title" >&2; exit 1 ;;
+        esac
+        title_source="$(dirname "$0")/title-apps/$title"
+        for required in eboot.bin sce_sys/param.sfo sce_sys/icon0.png; do
+            [ -f "$title_source/$required" ] || {
+                echo "missing title $title/$required" >&2; exit 1;
+            }
+        done
+        [ ! -e "$title_mount/app/$title" ] && [ ! -L "$title_mount/app/$title" ] || {
+            echo "system_ex title already exists (firmware apps must not be overwritten): $title" >&2; exit 1;
+        }
+        cp -Rf "$title_source" "$title_mount/app/$title"
+        chmod 0755 "$title_mount/app/$title/eboot.bin"
+        echo "retail-title $title copied to /system_ex/app/$title"
+    done
+    umount "$title_mount"
+    title_mounted=0
+    rmdir "$title_mount"
+    trap - EXIT HUP INT TERM
+fi
 devfs rule -s 100 add path iccnvs4 unhide
 devfs -m "$jroot/dev" rule -s 100 applyset
 for dir in system system_ex preinst preinst2 system_data user eap_user update system_tmp; do

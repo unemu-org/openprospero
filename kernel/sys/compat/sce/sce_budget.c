@@ -1,11 +1,11 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * Reporting-only T2 budgets. MEASURED tables: runtime/policies/budgets.toml,
+ * Reporting budgets with bounded T3 create/delete/join. MEASURED tables: runtime/policies/budgets.toml,
  * checked against tests/experiments/t2_budget.expected by tools/contracts.
  * ASSUMED defaults, permissions and used snapshots: t2-budgets.md.
  *
- * The jail-tree OSD owns an immutable table; each membership holds its
- * domain. Only sp->lock protects membership, never nested with pr_mtx.
+ * The jail-tree OSD owns default budgets and links to created budgets.
+ * Lock order: sp->lock, then domain lock; never nested with pr_mtx.
  * No VM accounting lock, allocation or copyin/out under either mutex.
  * No resource enforcement and no claimed live budget-wide accounting.
  */
@@ -32,14 +32,25 @@
 
 static MALLOC_DEFINE(M_SCE_BUDGET, "sce_budget", "Sony reporting budgets");
 
+/* ASSUMED local bounds and numbering; defaults retain ids 0..3. */
+#define SCE_BUDGET_NAME_MAX 32
+#define SCE_BUDGET_FIRST_CREATED 4
+#define SCE_BUDGET_MAX_CREATED 16
+
 struct budget_domain;
 struct sce_budget {
 	struct budget_domain *domain;
-	int id, ptype;
+	int id, ptype, nentries;
+	bool created, live; /* live is protected by domain->lock */
+	u_int refs; /* created: link + members + temporary holds */
+	char name[SCE_BUDGET_NAME_MAX];
 	struct sce_budget_entry entries[SCE_BUDGET_NENTRIES];
 };
 struct budget_domain {
 	u_int refs;
+	struct mtx lock;
+	bool closing;
+	struct sce_budget *created[SCE_BUDGET_MAX_CREATED];
 	struct sce_budget budgets[4]; /* indexed by process type */
 };
 static int budget_slot;
@@ -49,22 +60,65 @@ budget_domain_drop(void *arg)
 {
 	struct budget_domain *d = arg;
 
-	if (refcount_release(&d->refs))
+	if (refcount_release(&d->refs)) {
+		mtx_destroy(&d->lock);
 		free(d, M_SCE_BUDGET);
+	}
 }
 
 void
 sce_budget_hold(struct sce_budget *b)
 {
-	if (b != NULL)
-		refcount_acquire(&b->domain->refs);
+	if (b != NULL) {
+		if (b->created)
+			refcount_acquire(&b->refs);
+		else
+			refcount_acquire(&b->domain->refs);
+	}
 }
 
 void
 sce_budget_drop(struct sce_budget *b)
 {
-	if (b != NULL)
-		budget_domain_drop(b->domain);
+	struct budget_domain *d;
+	int slot;
+
+	if (b == NULL)
+		return;
+	d = b->domain;
+	if (b->created) {
+		if (!refcount_release(&b->refs))
+			return;
+		slot = b->id - SCE_BUDGET_FIRST_CREATED;
+		mtx_lock(&d->lock);
+		KASSERT(!b->live && d->created[slot] == b,
+		    ("freeing linked budget %d", b->id));
+		d->created[slot] = NULL; /* dead members cannot alias a reused id */
+		mtx_unlock(&d->lock);
+		free(b, M_SCE_BUDGET);
+	}
+	budget_domain_drop(d);
+}
+
+static void
+budget_osd_dtor(void *arg)
+{
+	struct budget_domain *d = arg;
+	struct sce_budget *links[SCE_BUDGET_MAX_CREATED];
+	int i, n = 0;
+
+	mtx_lock(&d->lock);
+	d->closing = true;
+	for (i = 0; i < SCE_BUDGET_MAX_CREATED; i++) {
+		if (d->created[i] != NULL && d->created[i]->live) {
+			d->created[i]->live = false;
+			links[n++] = d->created[i];
+		}
+	}
+	mtx_unlock(&d->lock);
+	for (i = 0; i < n; i++)
+		sce_budget_drop(links[i]);
+	budget_domain_drop(d);
 }
 
 int
@@ -92,10 +146,12 @@ budget_domain(struct thread *td)
 
 	fresh = malloc(sizeof(*fresh), M_SCE_BUDGET, M_WAITOK | M_ZERO);
 	refcount_init(&fresh->refs, 1); /* OSD */
+	mtx_init(&fresh->lock, "sce budget", NULL, MTX_DEF);
 	for (i = 0; i < 4; i++) {
 		b = &fresh->budgets[i];
 		b->domain = fresh;
 		b->ptype = i;
+		b->nentries = SCE_BUDGET_NENTRIES;
 		/* ASSUMED local default ids; only system id 0 was MEASURED. */
 		b->id = i == 2 ? 0 : (i < 2 ? i + 1 : i);
 		memcpy(b->entries, i == 2 ? sce_budget_system :
@@ -188,7 +244,7 @@ budget_init(void *arg __unused)
 	osd_method_t methods[PR_MAXMETHOD] = {
 		[PR_METHOD_ATTACH] = budget_attach
 	};
-	budget_slot = osd_jail_register(budget_domain_drop, methods);
+	budget_slot = osd_jail_register(budget_osd_dtor, methods);
 }
 SYSINIT(sce_budget, SI_SUB_EXEC, SI_ORDER_FIRST, budget_init, NULL);
 
@@ -213,15 +269,45 @@ budget_self(struct thread *td)
 	return (b);
 }
 
+/* Return a hold; entries and type are immutable after publication. */
 static struct sce_budget *
-budget_find(struct budget_domain *d, int id)
+budget_lookup(struct budget_domain *d, int id)
 {
+	struct sce_budget *b = NULL;
 	int i;
 
-	for (i = 0; i < 4; i++)
-		if (d->budgets[i].id == id)
-			return (&d->budgets[i]);
-	return (NULL);
+	if (id >= SCE_BUDGET_FIRST_CREATED &&
+	    id < SCE_BUDGET_FIRST_CREATED + SCE_BUDGET_MAX_CREATED) {
+		mtx_lock(&d->lock);
+		b = d->created[id - SCE_BUDGET_FIRST_CREATED];
+		if (b != NULL && b->live)
+			sce_budget_hold(b);
+		else
+			b = NULL;
+		mtx_unlock(&d->lock);
+	} else {
+		for (i = 0; i < 4; i++) {
+			if (d->budgets[i].id == id) {
+				b = &d->budgets[i];
+				sce_budget_hold(b);
+				break;
+			}
+		}
+	}
+	return (b);
+}
+
+/* ASSUMED permission, shared with existing system-only compatibility APIs. */
+static bool
+budget_system(struct thread *td)
+{
+	struct sce_proc *sp = sce_proc_get(td->td_proc);
+	bool allowed;
+
+	sx_slock(&sp->lock);
+	allowed = !sp->title && sp->ptype == 2;
+	sx_sunlock(&sp->lock);
+	return (allowed);
 }
 
 /* One diagnostic per process image and unsupported operation, no log flood. */
@@ -253,17 +339,19 @@ sys_orbis_budget_get(struct thread *td, struct orbis_budget_get_args *uap)
 {
 	struct sce_budget *self, *b;
 	const struct sce_budget_entry *entries;
-	int count, error;
+	int count, error, available;
 
 	self = budget_self(td);
 	if (self == NULL)
 		return (ESRCH);
-	b = budget_find(self->domain, uap->id);
-	if (b != NULL)
+	b = budget_lookup(self->domain, uap->id);
+	if (b != NULL) {
 		entries = b->entries;
-	else if (uap->id >= -5 && uap->id <= -2)
+		available = b->nentries;
+	} else if (uap->id >= -5 && uap->id <= -2) {
 		entries = sce_budget_limits[-2 - uap->id];
-	else {
+		available = SCE_BUDGET_NENTRIES;
+	} else {
 		sce_budget_drop(self);
 		return (ESRCH); /* -1 is MEASURED; other absent ids ASSUMED */
 	}
@@ -271,12 +359,13 @@ sys_orbis_budget_get(struct thread *td, struct orbis_budget_get_args *uap)
 	if (error == 0 && count < 0)
 		error = EINVAL; /* ASSUMED; zero copies no entries */
 	if (error == 0) {
-		count = MIN(count, SCE_BUDGET_NENTRIES);
+		count = MIN(count, available);
 		if (count != 0)
 			error = copyout(entries, uap->entries, count * sizeof(*entries));
 		if (error == 0)
 			error = copyout(&count, uap->count, sizeof(count));
 	}
+	sce_budget_drop(b);
 	sce_budget_drop(self);
 	if (error == 0)
 		td->td_retval[0] = 0;
@@ -287,27 +376,43 @@ int
 sys_orbis_budget_set(struct thread *td, struct orbis_budget_set_args *uap)
 {
 	struct sce_proc *sp = sce_proc_get(td->td_proc);
-	struct sce_budget *self = budget_self(td);
-	int error;
+	struct sce_budget *self, *target, *old = NULL;
+	struct budget_domain *d;
+	int error = 0;
 
+	self = budget_self(td);
 	if (self == NULL)
 		return (ESRCH);
-	/* READ SysCore +0x21d0/+0x17bed: child joins the budget inherited from
-	 * its parent. No evidence for a privilege bit or arbitrary reassignment.
-	 * ASSUMED T2 permission: own budget only; existing other id -> EPERM,
-	 * missing id -> ESRCH. No authinfo bit grants native privilege.
-	 */
+	d = self->domain;
+	target = budget_lookup(d, uap->id);
+	if (target == NULL) {
+		sce_budget_drop(self);
+		return (ESRCH);
+	}
 	sx_xlock(&sp->lock);
-	if (sp->budget->id == uap->id) {
+	mtx_lock(&d->lock);
+	/* Lookup and join must linearize against 569, even for own membership. */
+	if (target->created && !target->live)
+		error = ESRCH;
+	else if (sp->budget == target)
 		sp->budget_set = true;
-		error = 0;
+	else if (target->created && !sp->title && sp->ptype == 2) {
+		old = sp->budget;
+		sp->budget = target; /* transfer lookup hold to membership */
+		sp->budget_set = true;
+		/* INFERENCE: SysCore checks 610 before exec for kind-4 affinity. */
+		sp->ptype = target->ptype;
+		target = NULL;
 	} else
-		error = budget_find(self->domain, uap->id) == NULL ? ESRCH : EPERM;
+		error = EPERM; /* ASSUMED */
+	mtx_unlock(&d->lock);
 	sx_xunlock(&sp->lock);
+	sce_budget_drop(old);
+	sce_budget_drop(target);
 	sce_budget_drop(self);
-	if (error != 0)
-		budget_log(td, 2, "571 reassignment outside inherited budget unsupported");
-	else
+	if (error == EPERM)
+		budget_log(td, 2, "571 reassignment requires a system process and created budget");
+	if (error == 0)
 		td->td_retval[0] = 0;
 	return (error);
 }
@@ -322,26 +427,135 @@ sys_orbis_budget_get_ptype_of_budget(struct thread *td,
 	self = budget_self(td);
 	if (self == NULL)
 		return (ESRCH);
-	b = budget_find(self->domain, uap->id);
+	b = budget_lookup(self->domain, uap->id);
 	error = b == NULL ? ESRCH : 0;
 	if (error == 0)
 		td->td_retval[0] = b->ptype;
+	sce_budget_drop(b);
 	sce_budget_drop(self);
 	return (error);
 }
 
+/* READ wrapper returns the new int32 id in rax, sign extended into *out.
+ * Everything about validation, allocation and permissions here is ASSUMED;
+ * see s28-budget.md. Reporting only: no resource reservation/enforcement.
+ */
 int
 sys_orbis_budget_create(struct thread *td,
-    struct orbis_budget_create_args *uap __unused)
+    struct orbis_budget_create_args *uap)
 {
-	budget_log(td, 0, "568 create unsupported in reporting-only T2 (T3)");
-	return (EOPNOTSUPP);
+	struct sce_budget_entry req[SCE_BUDGET_NENTRIES];
+	struct sce_budget *self, *b;
+	struct budget_domain *d;
+	char name[SCE_BUDGET_NAME_MAX] = {0};
+	u_int kinds = 0;
+	int error, i, j, slot, id = -1;
+
+	if (!budget_system(td)) {
+		budget_log(td, 0, "568 create requires a system process");
+		/* EPERM is retried ten times by libkernel; this refusal is final. */
+		return (EACCES);
+	}
+	if (uap->ptype < 0 || uap->ptype > 3 ||
+	    uap->count < 1 || uap->count > SCE_BUDGET_NENTRIES)
+		return (EINVAL);
+	error = copyinstr(uap->name, name, sizeof(name), NULL);
+	if (error != 0)
+		return (error);
+	error = copyin(uap->entries, req, uap->count * sizeof(req[0]));
+	if (error != 0)
+		return (error);
+	for (i = 0; i < uap->count; i++) {
+		if (req[i].kind < 1 || req[i].kind > SCE_BUDGET_NENTRIES ||
+		    (kinds & (1U << req[i].kind)) != 0)
+			return (EINVAL);
+		kinds |= 1U << req[i].kind;
+		req[i].flags = sce_budget_limits[uap->ptype][req[i].kind - 1].flags;
+		req[i].used = 0;
+	}
+	self = budget_self(td);
+	if (self == NULL)
+		return (ESRCH);
+	d = self->domain;
+	b = malloc(sizeof(*b), M_SCE_BUDGET, M_WAITOK | M_ZERO);
+	b->domain = d;
+	b->created = true;
+	b->ptype = uap->ptype;
+	b->nentries = uap->count;
+	memcpy(b->name, name, sizeof(name));
+	/* Normalize the immutable table by kind; granted retains request order. */
+	for (i = 1, j = 0; i <= SCE_BUDGET_NENTRIES; i++) {
+		for (slot = 0; slot < uap->count; slot++)
+			if (req[slot].kind == (u_int)i)
+				b->entries[j++] = req[slot];
+	}
+	/* Exact count is essential: ShellCore aliases a nine-entry vector. */
+	error = uap->granted == NULL ? 0 :
+	    copyout(req, uap->granted, uap->count * sizeof(req[0]));
+	if (error == 0) {
+		mtx_lock(&d->lock);
+		if (d->closing)
+			error = ESRCH;
+		else {
+			for (slot = 0; slot < SCE_BUDGET_MAX_CREATED; slot++)
+				if (d->created[slot] == NULL)
+					break;
+			if (slot == SCE_BUDGET_MAX_CREATED)
+				error = ENOMEM;
+			else {
+				id = b->id = SCE_BUDGET_FIRST_CREATED + slot;
+				b->live = true;
+				refcount_init(&b->refs, 1); /* table link */
+				refcount_acquire(&d->refs); /* object lifetime */
+				d->created[slot] = b;
+			}
+		}
+		mtx_unlock(&d->lock);
+	}
+	if (error != 0)
+		free(b, M_SCE_BUDGET); /* never published */
+	sce_budget_drop(self);
+	if (error == ENOMEM)
+		budget_log(td, 3, "568 created budget table full");
+	if (error == 0)
+		td->td_retval[0] = id;
+	return (error);
 }
 
 int
 sys_orbis_budget_delete(struct thread *td,
-    struct orbis_budget_delete_args *uap __unused)
+    struct orbis_budget_delete_args *uap)
 {
-	budget_log(td, 1, "569 delete unsupported in reporting-only T2 (T3)");
-	return (EOPNOTSUPP);
+	struct sce_budget *self, *b = NULL;
+	struct budget_domain *d;
+	int error = ESRCH, slot;
+
+	if (!budget_system(td)) {
+		budget_log(td, 1, "569 delete requires a system process");
+		return (EPERM);
+	}
+	self = budget_self(td);
+	if (self == NULL)
+		return (ESRCH);
+	d = self->domain;
+	if (uap->id >= 0 && uap->id < SCE_BUDGET_FIRST_CREATED)
+		error = EPERM; /* defaults are permanent */
+	else if (uap->id >= SCE_BUDGET_FIRST_CREATED &&
+	    uap->id < SCE_BUDGET_FIRST_CREATED + SCE_BUDGET_MAX_CREATED) {
+		mtx_lock(&d->lock);
+		slot = uap->id - SCE_BUDGET_FIRST_CREATED;
+		b = d->created[slot];
+		if (b != NULL && b->live) {
+			b->live = false;
+			error = 0;
+		} else
+			b = NULL;
+		mtx_unlock(&d->lock);
+	}
+	/* Unlink first; existing members and temporary holds delay reclamation. */
+	sce_budget_drop(b);
+	sce_budget_drop(self);
+	if (error == 0)
+		td->td_retval[0] = 0;
+	return (error);
 }

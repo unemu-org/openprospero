@@ -10,11 +10,14 @@ static const struct sce_authinfo_policy sce_authinfo_default =
 	{ NULL, 0x0, { 0x2000000000000000, 0x0, 0x0, 0x0 },
 	    { 0x0, 0x0, 0x0, 0x0 }, 0, 0x0 };
 
-#define	SCE_AUTHINFO_NPOLICIES	21
+#define	SCE_AUTHINFO_NPOLICIES	22
 static const struct sce_authinfo_policy sce_authinfo_policies[SCE_AUTHINFO_NPOLICIES] = {
 	/* fixture:tests/experiments/t2_authinfo_services.expected#SceSysAvControl.elf pid 36 587+SceSysAvControl.elf pid 36 610; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
 	{ "/SceSysAvControl.elf", 0x380000000000001f, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
 	    { 0x4000400080000000, 0x8000000000000000, 0x10000000000000, 0xf0000000ffff4000 }, 2, 0x20 },
+	/* assumed: development lnc_kick requester, not a retail identity; ShellCore 11.00 +0x681360 requires caps[0] bit 62; ADR-014 amendment 2026-10-31; docs/research/s28-launch.md */
+	{ "/lnc_kick/eboot.bin", 0x0, { 0x4000000000000000, 0x0, 0x0, 0x0 },
+	    { 0x0, 0x0, 0x0, 0x0 }, 2, 0x0 },
 	/* fixture:tests/experiments/t2_authinfo_services.expected#mini-syscore.elf pid 1 587; assumed: ptype=2 retained compatibility value; mini-syscore.elf pid 1 610 rc 2 failed 1 is an error, not a type measurement; assumed: proc_type_flags=0x20 retained VM system-preload choice, 612 unmeasured; docs/research/t2-proc-type-flags.md */
 	{ "/mini-syscore.elf", 0x3800000000000022, { 0x40001c0000000000, 0x800000000000ff00, 0x0, 0x0 },
 	    { 0x4000400080000000, 0x8000000000000000, 0x10000000000000, 0xf0000000ffff4000 }, 2, 0x20 },

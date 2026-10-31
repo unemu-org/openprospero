@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -263,7 +264,7 @@ class IPMI(unittest.TestCase):
         return server,client,session
 
     def start_invoke(self, client, inputs=(b'hello',), outputs=(10,), method=0x22550001, error=0, mode=1,
-                     prefill=None):
+                     prefill=None, tid=None):
         data = [C.create_string_buffer(x) for x in inputs]
         bufs = [C.create_string_buffer(n or 1) for n in outputs]
         if prefill is not None:
@@ -273,9 +274,263 @@ class IPMI(unittest.TestCase):
         outs = (Buffer*len(bufs))(*(Buffer(addr(b),n,0xffffffffffffffff) for b,n in zip(bufs,outputs)))
         result = C.c_int32(0x76543210)
         args = Invoke(method,len(ins),len(outs),0,addr(ins),addr(outs),addr(result),mode,0)
-        future = self.pool.submit(self.call,1,0x320,client,args,error=error)
+        future = self.pool.submit(self.call if tid is None else self.thread_call,
+                                  1,0x320,client,args,error=error,
+                                  **({} if tid is None else {"tid":tid}))
         # Keep snapshots alive until syscall return, including on failure.
         return future,(data,bufs,ins,outs,result,args)
+
+    def thread_call(self, who, op, kid, args, error=0, tid=3001):
+        result = C.c_int32(0x76543210)
+        got = self.lib.probe_thread(who,tid,op,kid,C.byref(args),C.sizeof(args),C.byref(result))
+        self.assertEqual(got,error)
+        self.assertEqual(result.value,0x76543210 if error else 0)
+        return result.value
+
+    def test_shared_client_serializes_sync_without_allocating_waiter(self):
+        server,client,session=self.connected()
+        first,old=self.start_invoke(client,method=11)
+        self.receive(server)
+        charged=self.lib.bytes(0)
+        second,new=self.start_invoke(client,method=12,tid=3001)
+        self.wait_waiters(2)
+        self.assertFalse(second.done())
+        self.assertEqual(self.lib.requests(0),1)
+        self.assertEqual(self.lib.bytes(0),charged)
+        # Disconnect remains retail-measured EBUSY with a delivered call.
+        self.call(1,0x310,client,U64(0),error=errno.EBUSY)
+        self.reply(session,(b'first',));first.result(2)
+        control,payload=self.receive(server)
+        self.assertEqual(struct.unpack_from('<I',payload,12)[0],12)
+        self.reply(session,(b'second',));second.result(2)
+        self.assertEqual(old[1][0].raw[:5],b'first')
+        self.assertEqual(new[1][0].raw[:6],b'second')
+        self.assertEqual(self.lib.requests(0),0)
+
+    def test_sync_admission_signal_does_not_enqueue_and_retry_runs_once(self):
+        server,client,session=self.connected()
+        first,old=self.start_invoke(client,tid=3001)
+        self.receive(server)
+        waiter,keep=self.start_invoke(client,method=12,error=errno.EINTR)
+        self.wait_waiters(2)
+        self.lib.interrupt(1,999)
+        waiter.result(2)
+        self.assertEqual(self.lib.requests(0),1)
+        # Both native EINTR and restartable signals leave admission untouched.
+        waiter,keep=self.start_invoke(client,method=12,error=errno.EINTR)
+        self.wait_waiters(2);self.lib.interrupt(1,errno.EINTR);waiter.result(2)
+        self.assertEqual(self.lib.requests(0),1)
+        self.reply(session,(b'first',));first.result(2)
+        retry,new=self.start_invoke(client,method=12)
+        control,payload=self.receive(server)
+        self.assertEqual(struct.unpack_from('<I',payload,12)[0],12)
+        self.reply(session,(b'once',));retry.result(2)
+        self.assertEqual(new[1][0].raw[:4],b'once')
+        poll=U32(0)
+        self.receive(server,optional=addr(poll),error=errno.EAGAIN)
+
+    def test_sync_admission_teardown_wakes_waiters(self):
+        for ending in ('session','server','client','terminate'):
+            with self.subTest(ending=ending):
+                server,client,session=self.connected()
+                first,old=self.start_invoke(client,tid=3001,
+                    error=errno.ESRCH if ending=='server' else errno.ECONNRESET)
+                self.receive(server)
+                waiter,keep=self.start_invoke(client,error=errno.ECONNRESET)
+                self.wait_waiters(2)
+                if ending=='session':
+                    self.call(0,5,session)
+                elif ending=='terminate':
+                    self.call(1,0x520,client)
+                else:
+                    self.lib.detach(0 if ending=='server' else 1)
+                waiter.result(2);first.result(2)
+                self.lib.detach(0);self.lib.detach(1)
+
+    def test_sync_reservation_covers_unlocked_copy_and_fault_rollback(self):
+        server,client,session=self.connected()
+        # Hold the first call before publication, after it reserved admission.
+        data=C.create_string_buffer(b'gate')
+        inp=Data(addr(data),4);out=Buffer(0,0,0);method=C.c_int32(123)
+        args=Invoke(11,1,1,0,addr(inp),addr(out),addr(method),1,0)
+        self.lib.gate_at(addr(data))
+        first=self.pool.submit(self.thread_call,1,0x320,client,args)
+        self.wait_gate()
+        charged=self.lib.bytes(0)
+        waiter,keep=self.start_invoke(client,method=12)
+        self.wait_waiters(1)
+        self.assertEqual(self.lib.requests(0),0)
+        self.assertEqual(self.lib.bytes(0),charged)
+        self.call(1,0x310,client,U64(0),error=errno.EBUSY)
+        self.lib.release_gate()
+        self.receive(server);self.reply(session,(b'',));first.result(2)
+        self.receive(server);self.reply(session,(b'next',));waiter.result(2)
+        # A failed snapshot must release its reservation too.
+        inp.data=1
+        self.thread_call(1,0x320,client,args,error=errno.EFAULT)
+        self.assert_further_call(server,client,session)
+
+    def test_sync_same_wire_other_thread_waits_for_owner_retry(self):
+        server,client,session=self.connected()
+        first,old=self.start_invoke(client,error=errno.EINTR)
+        self.receive(server);self.lib.interrupt(1,errno.EINTR);first.result(2)
+        other,new=self.start_invoke(client,tid=3001)
+        self.wait_waiters(1)
+        self.reply(session,(b'owner',))
+        self.assertFalse(other.done())
+        # Only tid 1001 can consume this retained response.
+        self.call(1,0x320,client,old[5])
+        self.assertEqual(old[1][0].raw[:5],b'owner')
+        self.receive(server);self.reply(session,(b'other',));other.result(2)
+        self.assertEqual(new[1][0].raw[:5],b'other')
+
+    def test_sync_retained_owner_exit_or_abandonment_bounds_wait(self):
+        for retained in ('interrupted','copy_fault'):
+            with self.subTest(retained=retained):
+                server,client,session=self.connected()
+                first,old=self.start_invoke(client,
+                    error=errno.EINTR if retained=='interrupted' else errno.EFAULT)
+                self.receive(server)
+                if retained=='interrupted':
+                    self.lib.interrupt(1,errno.EINTR)
+                else:
+                    self.lib.fault_at(old[3][0].data)
+                    self.reply(session,(b'late',))
+                first.result(2);self.lib.fault_at(0)
+                # The owner makes no further call (including if its host thread
+                # exits). Its retained slot must not trap another caller forever.
+                waiter,keep=self.start_invoke(client,tid=3001,error=errno.ECONNRESET)
+                self.wait_waiters(1)
+                waiter.result(2)
+                self.assertEqual(self.lib.requests(0),1)
+                self.assertEqual(keep[4].value,0x76543210)
+                # Failure did not steal the reply or run the method again.
+                if retained=='interrupted':self.reply(session,(b'late',))
+                self.call(1,0x320,client,old[5])
+                self.assertEqual(old[1][0].raw[:4],b'late')
+                self.lib.detach(0);self.lib.detach(1)
+
+    def test_sync_reused_tid_with_same_wire_executes_fresh_request(self):
+        for completed in (False, True):
+            with self.subTest(reply_before_thread_exit=completed):
+                server,client,session=self.connected()
+                first,old=self.start_invoke(client,error=errno.EINTR)
+                _,old_wire=self.receive(server)
+                self.lib.interrupt(1,errno.EINTR);first.result(2)
+                if completed:
+                    self.reply(session,(b'old',))
+                self.lib.recycle_thread(1)
+                # Same process, connection, numeric TID, thread address and bytes.
+                fresh,new=self.start_invoke(client)
+                if not completed:
+                    self.wait_waiters(1)
+                    self.assertFalse(fresh.done())
+                    self.assertEqual(self.lib.requests(0),1)
+                    self.reply(session,(b'old',))
+                self.wait_state(0,0)
+                self.assertFalse(fresh.done())
+                _,fresh_wire=self.receive(server)
+                self.assertEqual(fresh_wire,old_wire)
+                self.assertFalse(fresh.done())
+                self.reply(session,(b'new',));fresh.result(2)
+                self.assertEqual(new[1][0].raw[:3],b'new')
+                self.assertEqual(old[3][0].actual,0xffffffffffffffff)
+                self.assertEqual(self.lib.requests(0),0)
+                self.lib.detach(0);self.lib.detach(1)
+
+    def test_sync_retained_owner_host_thread_exits_waiter_returns_error(self):
+        server,client,session=self.connected()
+        method=C.c_int32(123)
+        args=Invoke(11,0,0,0,0,0,addr(method),1,0)
+        outcome=[]
+        def owner():
+            outcome.append(self.call(1,0x320,client,args,error=errno.EINTR))
+        owner_thread=threading.Thread(target=owner)
+        owner_thread.start()
+        self.receive(server)
+        # A waiter already asleep must learn that the slot became retained.
+        waiter,keep=self.start_invoke(client,tid=3001,error=errno.ECONNRESET)
+        self.wait_waiters(2)
+        self.lib.interrupt(1,errno.EINTR)
+        owner_thread.join(2)
+        self.assertFalse(owner_thread.is_alive())
+        self.assertEqual(outcome,[0x76543210])
+        waiter.result(2)
+        self.assertEqual(self.lib.requests(0),1)
+        # Preserve the old callback's correlation until connection cleanup.
+        self.reply(session,())
+
+    def test_sync_contention_beyond_request_count_repeatedly_reclaims_admission(self):
+        # title9: a default sync_count=1 client has more than two callers.
+        # The old admission bound failed the third before any interruption.
+        for count in (1,2):
+            with self.subTest(sync_count=count):
+                cfg=config();cfg.sync_count=count
+                server,client,session=self.connected(client_config=cfg)
+                baseline=self.lib.bytes(0)
+                for iteration in range(128):
+                    mode=iteration%2
+                    first,old=self.start_invoke(client,method=11,mode=mode)
+                    self.receive(server)
+                    charged=self.lib.bytes(0)
+                    waiting=[self.start_invoke(client,method=12+i,tid=3001+i,mode=mode)
+                             for i in range(4)]
+                    self.wait_waiters(5)  # active invoke plus four admission sleepers
+                    self.assertTrue(all(not f.done() for f,_ in waiting))
+                    self.assertEqual(self.lib.requests(0),1)
+                    self.assertEqual(self.lib.bytes(0),charged)
+                    self.reply(session,(b'first',),mode=mode);first.result(2)
+                    methods=[]
+                    for _ in waiting:
+                        control,payload=self.receive(server)
+                        methods.append(struct.unpack_from('<I',payload,12)[0])
+                        self.assertEqual(self.lib.requests(0),1)
+                        self.reply(session,(b'next',),mode=mode)
+                    for future,keep in waiting:
+                        future.result(2)
+                        self.assertEqual(keep[1][0].raw[:4],b'next')
+                    self.assertCountEqual(methods,range(12,16))
+                    self.assertEqual(self.lib.requests(0),0)
+                    self.assertEqual(self.lib.bytes(0),baseline)
+                self.assert_further_call(server,client,session)
+                self.lib.detach(0);self.lib.detach(1)
+
+    def test_sync_repeated_interrupt_and_copy_fault_paths_reclaim_slot(self):
+        server,client,session=self.connected()
+        baseline=self.lib.bytes(0)
+        for iteration in range(128):
+            with self.subTest(iteration=iteration):
+                first,old=self.start_invoke(client,tid=3001)
+                self.receive(server)
+                # Repeated interruption before admission allocates no request.
+                waiter,keep=self.start_invoke(client,error=errno.EINTR)
+                self.wait_waiters(2)
+                self.lib.interrupt(1,errno.EINTR if iteration%2 else 999)
+                waiter.result(2)
+                self.reply(session,(b'first',));first.result(2)
+                # A queued interruption must drop both publication and slot.
+                queued,keep=self.start_invoke(client,error=errno.EINTR)
+                self.wait_waiters(1)
+                self.lib.interrupt(1,errno.EINTR);queued.result(2)
+                self.assertEqual(self.lib.requests(0),0)
+                # A delivered interruption retains the request for its owner;
+                # retry snapshot and completed-reply copy faults must not add slots.
+                delivered,old=self.start_invoke(client,error=errno.EINTR)
+                self.receive(server)
+                self.lib.interrupt(1,errno.EINTR);delivered.result(2)
+                original_input=old[2][0].data
+                old[2][0].data=1
+                self.call(1,0x320,client,old[5],error=errno.EFAULT)
+                old[2][0].data=original_input
+                self.reply(session,(b'late',))
+                self.lib.fault_at(old[3][0].data)
+                self.call(1,0x320,client,old[5],error=errno.EFAULT)
+                self.lib.fault_at(0)
+                self.call(1,0x320,client,old[5])
+                self.assertEqual(old[1][0].raw[:4],b'late')
+                self.assertEqual(self.lib.requests(0),0)
+                self.assertEqual(self.lib.bytes(0),baseline)
+        self.assert_further_call(server,client,session)
 
     def reply(self, session, values, method=0x2255, error=0, mode=1):
         data = [C.create_string_buffer(x) for x in values]

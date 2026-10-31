@@ -40,6 +40,7 @@ class Hid(unittest.TestCase):
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("diagnostics PASS", result.stdout)
+            self.assertIn("hid process restart isolation PASS", result.stdout)
 
     def test_real_kernel_headers(self):
         with tempfile.TemporaryDirectory(prefix="orbis-hid-headers-") as tmp:

@@ -39,5 +39,5 @@ def check_budget(r, rc_of, jail):
     out = r.sh(command(jail), timeout=65)
     r.image(SOURCE, out)
     r.image(NATIVE, out)
-    r.check('Orbis reporting budgets: measured tables, fork exec identity and native isolation',
+    r.check('Orbis reporting budgets: measured tables, created lifetime, fork exec identity and native isolation',
             ok(out, rc_of), out)

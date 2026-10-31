@@ -35,6 +35,8 @@ static MALLOC_DEFINE(M_IPMI, "sce_ipmi", "Sony IPMI transport");
 #define IPMI_DOMAIN_BYTES (64 * 1024 * 1024)
 #define IPMI_OWNER_OBJECTS 4096
 #define IPMI_DOMAIN_OBJECTS 65536
+/* ASSUMED abandonment grace, not a method execution timeout (op-hdt.24). */
+#define IPMI_RETAIN_GRACE SBT_1S
 
 enum ipmi_type { IPMI_SERVER, IPMI_CLIENT, IPMI_SESSION };
 enum ipmi_state { IPMI_QUEUED, IPMI_DELIVERING, IPMI_DELIVERED,
@@ -101,7 +103,7 @@ struct ipmi_connection {
 	u_int refs;
 	bool live, established, terminated, disconnecting;
 	bool client_dead, death_pending, busy_disconnect;
-	uint32_t async_slots;
+	uint32_t async_slots, sync_slots;
 	uint64_t flags[IPMI_FLAGS];
 	struct ipmi_queue queues[IPMI_QUEUES];
 };
@@ -112,13 +114,16 @@ struct ipmi_request {
 	struct sce_ipmi_owner *payer;
 	u_int refs;
 	bool registered, reply_busy, invoke_busy, resumable, interrupted;
-	bool async_slot, callback_done, callback_busy, consumed;
+	bool async_slot, sync_slot, callback_done, callback_busy, consumed;
 	/* method identifies the request/444; response_method is valid at DONE. */
 	uint32_t context, method, response_method, event_index;
 	uint64_t event_bits;
 	enum ipmi_state state;
 	uint32_t kind;
-	lwpid_t receiver;
+	lwpid_t receiver, caller;
+	struct ipmi_caller *caller_lifetime;
+	bool caller_revoked;
+	sbintime_t retained_until;
 	int error, result;
 	uint64_t sequence;
 	size_t charge, length, reply_capacity;
@@ -128,7 +133,38 @@ struct ipmi_request {
 	 * a reply to DELIVERED may replace it with the completed response. */
 	unsigned char *wire, *reply, *scratch;
 };
-static int ipmi_slot;
+/* OSD owns one reference for this thread lifetime; retained requests pin the
+ * identity past thread destruction, so neither a TID nor a thread address can
+ * reuse it. This object contains no thread or userspace pointers. */
+struct ipmi_caller {
+	u_int refs;
+};
+static int ipmi_slot, ipmi_caller_slot;
+
+static void
+ipmi_caller_drop(void *arg)
+{
+	struct ipmi_caller *caller = arg;
+
+	if (caller != NULL && refcount_release(&caller->refs))
+		free(caller, M_IPMI);
+}
+
+static struct ipmi_caller *
+ipmi_caller(struct thread *td)
+{
+	struct ipmi_caller *caller;
+	void **rsv;
+
+	caller = osd_thread_get(td, ipmi_caller_slot);
+	if (caller == NULL) {
+		caller = malloc(sizeof(*caller), M_IPMI, M_WAITOK);
+		refcount_init(&caller->refs, 1);
+		rsv = osd_reserve(ipmi_caller_slot);
+		(void)osd_thread_set_reserved(td, ipmi_caller_slot, rsv, caller);
+	}
+	return (caller);
+}
 #define IPMI_FATAL_ACK (-444)
 #define IPMI_FATAL_RECEIVE (-201)
 
@@ -311,6 +347,10 @@ ipmi_request_drop(struct ipmi_request *r)
 		return;
 	if (r->async_slot)
 		r->connection->async_slots--;
+	if (r->sync_slot) {
+		r->connection->sync_slots--;
+		cv_broadcast(&r->payer->domain->changed);
+	}
 	if (r->connection != NULL)
 		ipmi_connection_drop(r->connection);
 	ipmi_object_drop(r->server);
@@ -452,6 +492,7 @@ ipmi_gc(struct sce_ipmi_domain *d)
 		free(r->wire, M_IPMI);
 		free(r->reply, M_IPMI);
 		free(r->scratch, M_IPMI);
+		ipmi_caller_drop(r->caller_lifetime);
 		o = r->payer;
 		charge = r->charge;
 		free(r, M_IPMI);
@@ -556,12 +597,14 @@ ipmi_init(void *arg __unused)
 		[PR_METHOD_ATTACH] = ipmi_attach
 	};
 	ipmi_slot = osd_jail_register(ipmi_domain_drop, methods);
+	ipmi_caller_slot = osd_thread_register(ipmi_caller_drop);
 }
 SYSINIT(sce_ipmi, SI_SUB_EXEC, SI_ORDER_FIRST, ipmi_init, NULL);
 static void
 ipmi_uninit(void *arg __unused)
 {
 	osd_jail_deregister(ipmi_slot);
+	osd_thread_deregister(ipmi_caller_slot);
 }
 SYSUNINIT(sce_ipmi, SI_SUB_EXEC, SI_ORDER_FIRST, ipmi_uninit, NULL);
 
@@ -667,6 +710,8 @@ static bool
 ipmi_busy(struct ipmi_connection *c)
 {
 	struct ipmi_request *r;
+	if (c->sync_slots != 0)
+		return (true);
 	TAILQ_FOREACH(r, &c->server->owner->domain->requests, link)
 		if (r->connection == c && !r->async_slot)
 			return (true);
@@ -1184,9 +1229,11 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 	struct sce_ipmi_buffer out[IPMI_DESCS];
 	struct sce_ipmi_domain *d = o->domain;
 	struct ipmi_connection *c;
-	struct ipmi_request *r, *pending, *resume = NULL;
+	struct ipmi_request *r, *pending, *next, *resume = NULL;
+	struct ipmi_caller *caller;
+	sbintime_t deadline;
 	size_t input = 0, output = 0, pos;
-	bool claimed = false;
+	bool claimed = false, slot = false;
 	uint32_t i, kind;
 	int error, method_result, zero = 0;
 	if ((error = ipmi_in(arg, &a, sizeof(a))) != 0)
@@ -1220,6 +1267,7 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 	    output > client->config.client.sync_output ||
 	    client->config.client.sync_count == 0)
 		return (EMSGSIZE);
+	caller = ipmi_caller(td);
 	mtx_lock(&d->lock);
 	c = client->connection;
 	if (c == NULL || !c->established || c->terminated || c->disconnecting) {
@@ -1229,23 +1277,74 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 	    24 + 4 * (a.inputs + a.outputs) + input, output)) {
 		error = EMSGSIZE; goto fail;
 	}
-	TAILQ_FOREACH(pending, &d->requests, link)
-		if (pending->connection == c && !pending->async_slot)
+	c->refs++; /* pins this generation across admission and allocation */
+	for (;;) {
+		if (!c->live || !client->live || o->dead || c->client_dead ||
+		    c->server->owner->dead || c->terminated || c->disconnecting) {
+			error = ECONNRESET; goto drop_c;
+		}
+		deadline = 0;
+		TAILQ_FOREACH_SAFE(pending, &d->requests, link, next) {
+			if (pending->connection != c || !pending->sync_slot)
+				continue;
+			if (pending->caller == td->td_tid) {
+				if (pending->caller_lifetime != caller) {
+					/* TID reuse proves the previous lifetime exited.
+					 * Drain its session-only reply before admission. */
+					pending->caller_revoked = true;
+					if (pending->state == IPMI_DONE ||
+					    pending->state == IPMI_CANCELLED) {
+						ipmi_unpublish_request(pending);
+						continue;
+					}
+				} else {
+					if (pending->kind != kind || !pending->resumable ||
+					    pending->invoke_busy) {
+						error = EBUSY; goto drop_c;
+					}
+					resume = pending;
+					resume->refs++;
+					resume->invoke_busy = true;
+					break;
+				}
+			}
+			if (pending->resumable && !pending->invoke_busy)
+				deadline = pending->retained_until;
+		}
+		if (resume != NULL)
 			break;
-	if (pending != NULL) {
-		if (pending->kind != kind || !pending->resumable ||
-		    pending->invoke_busy) { error = EBUSY; goto fail; }
-		resume = pending;
-		resume->refs++;
-		resume->invoke_busy = true; /* reserve retry across snapshot copyin */
+		/* Model (a): one active sync method, even if sync_count > 1.
+		 * No measured token can correlate concurrent replies on a session.
+		 * Reserve before unlocked allocation, closing the old late-EBUSY race. */
+		if (c->sync_slots == 0) {
+			c->sync_slots++;
+			slot = true;
+			break;
+		}
+		/* sync_count bounds requests, not threads waiting for admission.
+		 * Sleepers pin this connection but allocate no request or buffers;
+		 * ordinary contention must not become ENOSPC on a shared client. */
+		error = ipmi_wait(d, deadline);
+		if (error != 0) {
+			/* Retained calls may belong to an exited/abandoning thread.
+			 * Fail the waiter rather than recycle a delivered call: a late
+			 * session-only reply must never complete a different method. */
+			if (error == EAGAIN)
+				error = ECONNRESET;
+			goto drop_c;
+		}
 	}
-	c->refs++;
 	mtx_unlock(&d->lock);
 	/* A retry needs only a comparison snapshot, not a second reply budget. */
 	r = ipmi_request_alloc(o, c->server, c,
 	    24 + 4 * (a.inputs + a.outputs) + input,
 	    resume == NULL ? output : 0, kind);
 	if (r == NULL) { error = ENOSPC; mtx_lock(&d->lock); goto drop_c; }
+	r->sync_slot = slot;
+	slot = false; /* allocation now owns the reservation */
+	r->caller = td->td_tid;
+	r->caller_lifetime = caller;
+	refcount_acquire(&caller->refs);
 	r->outputs = a.outputs;
 	ipmi_put64(r->wire, c->session->object);
 	ipmi_put32(r->wire + 8, o->pid);
@@ -1279,7 +1378,8 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 		}
 	}
 	mtx_lock(&d->lock);
-	if (!c->live || !client->live || c->terminated || c->disconnecting)
+	if (!c->live || !client->live || o->dead || c->client_dead ||
+	    c->terminated || c->disconnecting)
 		error = ECONNRESET;
 	else {
 		if (resume != NULL) {
@@ -1294,9 +1394,7 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 				r = resume;
 				resume = NULL; /* reservation becomes active syscall */
 			}
-		} else if (ipmi_busy(c))
-			error = EBUSY;
-		else
+		} else
 			ipmi_enqueue(r);
 		if (error == 0) {
 			r->invoke_busy = true;
@@ -1333,12 +1431,18 @@ cleanup:
 		r->invoke_busy = false;
 		if (error == 0)
 			ipmi_unpublish_request(r);
-		else if (r->registered)
+		else if (r->registered) {
 			r->resumable = true; /* also retain reply on client copy fault */
+			r->retained_until = sbinuptime() + IPMI_RETAIN_GRACE;
+		}
 		cv_broadcast(&d->changed);
 	}
 	ipmi_request_drop(r);
 drop_c:
+	if (slot) {
+		c->sync_slots--;
+		cv_broadcast(&d->changed);
+	}
 	if (resume != NULL) {
 		resume->invoke_busy = false;
 		cv_broadcast(&d->changed);
@@ -1415,8 +1519,10 @@ ipmi_reply(struct thread *td, struct ipmi_object *session, uint64_t arg,
 		memcpy(r->actual, actual, a.count * sizeof(*actual));
 		ipmi_finish(r, 0, a.result);
 		r->connection->busy_disconnect = false;
-		/* Immutable reply: registry retains it for consumption/retry, and
-		 * an active client reference keeps it stable across teardown. */
+		/* Keep the immutable reply for its original lifetime's retry.
+		 * Revoked ownership only drains late session-only correlation. */
+		if (r->caller_revoked)
+			ipmi_unpublish_request(r);
 	} else if (error == 0) {
 		error = ENOENT;
 		ipmi_unpublish_request(r);

@@ -103,7 +103,8 @@ class ServiceSyscalls(unittest.TestCase):
                      "-I", tmp, "-I", str(fb / "sys"), "-I", str(fb / "include"),
                      "-I", str(REPO / "kernel/sys"), "-D_KERNEL", "-DKLD_MODULE",
                      "-DWITNESS", "-DINVARIANTS", "-D__printf__=__freebsd_kprintf__"]
-            for name in ("sce_proc_info.c", "sce_timezone.c", "sce_clock.c", "sce_regmgr.c"):
+            for name in ("sce_proc_info.c", "sce_timezone.c", "sce_clock.c", "sce_regmgr.c",
+                         "sce_regmgr_store.c"):
                 result = subprocess.run([*flags, str(SCE / name)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 

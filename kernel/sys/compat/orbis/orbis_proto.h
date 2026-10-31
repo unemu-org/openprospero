@@ -434,6 +434,9 @@ struct orbis_localtime_to_utc_args {
 	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
 	char offset_l_[PADL_(int32_t *)]; int32_t * offset; char offset_r_[PADR_(int32_t *)];
 };
+struct orbis_app_state_change_args {
+	char state_l_[PADL_(int)]; int state; char state_r_[PADR_(int)];
+};
 struct dynlib_get_obj_member_args {
 	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
 	char index_l_[PADL_(int)]; int index; char index_r_[PADR_(int)];
@@ -464,6 +467,10 @@ struct dynlib_get_list2_args {
 	char handles_l_[PADL_(int *)]; int * handles; char handles_r_[PADR_(int *)];
 	char max_l_[PADL_(size_t)]; size_t max; char max_r_[PADR_(size_t)];
 	char count_l_[PADL_(size_t *)]; size_t * count; char count_r_[PADR_(size_t *)];
+};
+struct orbis_reserve_2mb_page_args {
+	char amount_l_[PADL_(uint64_t)]; uint64_t amount; char amount_r_[PADR_(uint64_t)];
+	char mode_l_[PADL_(int)]; int mode; char mode_r_[PADR_(int)];
 };
 int	sys_orbis_fork(struct thread *, struct orbis_fork_args *);
 int	sys_orbis_unmount(struct thread *, struct orbis_unmount_args *);
@@ -554,6 +561,7 @@ int	sys_orbis_thr_get_ucontext(struct thread *, struct orbis_thr_get_ucontext_ar
 int	sys_orbis_set_timezone_info(struct thread *, struct orbis_set_timezone_info_args *);
 int	sys_orbis_utc_to_localtime(struct thread *, struct orbis_utc_to_localtime_args *);
 int	sys_orbis_localtime_to_utc(struct thread *, struct orbis_localtime_to_utc_args *);
+int	sys_orbis_app_state_change(struct thread *, struct orbis_app_state_change_args *);
 int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args *);
 int	sys_orbis_budget_get_ptype_of_budget(struct thread *, struct orbis_budget_get_ptype_of_budget_args *);
 int	sys_orbis_prepare_to_resume_process(struct thread *, struct orbis_prepare_to_resume_process_args *);
@@ -561,6 +569,7 @@ int	sys_orbis_blockpool_open(struct thread *, struct orbis_blockpool_open_args *
 int	sys_orbis_blockpool_map(struct thread *, struct orbis_blockpool_map_args *);
 int	sys_orbis_blockpool_unmap(struct thread *, struct orbis_blockpool_unmap_args *);
 int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
+int	sys_orbis_reserve_2mb_page(struct thread *, struct orbis_reserve_2mb_page_args *);
 
 #ifdef COMPAT_43
 
@@ -704,6 +713,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_set_timezone_info	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_utc_to_localtime	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_localtime_to_utc	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_app_state_change	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_obj_member	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get_ptype_of_budget	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_prepare_to_resume_process	AUE_NULL
@@ -711,6 +721,7 @@ int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
 #define	ORBIS_SYS_AUE_orbis_blockpool_map	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_blockpool_unmap	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_list2	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_reserve_2mb_page	AUE_NULL
 
 #undef PAD_
 #undef PADL_

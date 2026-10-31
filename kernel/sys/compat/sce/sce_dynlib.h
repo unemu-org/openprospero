@@ -312,6 +312,17 @@ struct sce_aspace {
 #define SCE_SANDBOX_WORD_LEN 10
 
 /* Per-process identity and kernel-object handles, in p_emuldata. */
+/* Internal 648/675 record, not a userspace ABI. sp->lock; fresh on fork/exec.
+ * Zero reservation bound: no physical pages, handles or budget references.
+ * Last state plus four independent start/end pairs; see s28-launch.md.
+ */
+struct sce_launch_record {
+	uint32_t last_state; /* 0 before notification, otherwise 1..8 */
+	uint32_t active;     /* paired notification bits 0..3 */
+	uint32_t zero_mode;  /* last successful 675(0, mode), mode 0..3 */
+	bool zero_seen;
+};
+
 struct sce_proc {
 	/* Optional runtime context, fresh on fork/exec; graphics/aspace locks. */
 	uint32_t gpu_context;
@@ -331,6 +342,8 @@ struct sce_proc {
 	struct sce_budget *budget; /* owns domain reference; sp->lock */
 	bool		budget_set;	/* explicit 571: preserve across exec */
 	u_int		budget_logged; /* atomic one-shot diagnostics */
+	struct sce_launch_record launch; /* 648/675, image lifetime; sp->lock */
+	u_int		launch_logged; /* atomic bounded refusal diagnostics */
 	uint32_t	proc_type_flags; /* 612 flag word, policy; sp->lock */
 	bool		title;		/* default (title) profile; sp->lock */
 	char sandbox_word[SCE_SANDBOX_WORD_LEN + 1]; /* 602 launch identity; fork/ Sony exec copy; sp->lock */

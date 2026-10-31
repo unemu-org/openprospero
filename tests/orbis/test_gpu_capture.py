@@ -168,8 +168,6 @@ class GPUCapture(unittest.TestCase):
         guest = Path(s24.HERE, 'syscore_guest.sh').read_text()
         self.assertLess(guest.index('. /mnt/stacks.sh'), guest.index('kill $D; wait $D'))
         stacks = Path(s24.HERE, 'syscore_stacks.sh').read_text()
-        self.assertIn('thread backtrace all -c 64', stacks)
-        self.assertIn('thread apply all bt 64', stacks)
         self.assertIn('ustack(64)', stacks)
         self.assertIn('"eboot.bin"', stacks)
         self.assertIn('stacks', s24.SECTIONS)

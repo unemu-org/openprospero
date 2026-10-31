@@ -23,7 +23,7 @@ class Evf(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(prefix='op-evf-')
         p = Path(cls.tmp.name)
         shim = (REPO/'tests/orbis/host/ipmi_shim.h').read_text()
-        shim = shim.replace('struct sce_ipmi_owner *ipmi;', 'struct sce_ipmi_owner *ipmi;struct sce_evf_owner *evf;bool title;int ptype;')
+        shim = shim.replace('struct sce_ipmi_owner *ipmi;', 'struct sce_ipmi_owner *ipmi;struct sce_evf_owner *evf;int ptype;')
         shim = shim.replace('int td_tid;', 'int td_tid;int td_priority;')
         shim = shim.replace('static _Thread_local struct thread *current;',
                             'static _Thread_local struct thread *current;static _Atomic int host_interrupt;')

@@ -1,22 +1,24 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * 532: immutable initial/baseline policy with a bounded, volatile current
- * overlay per Sony jail tree. No file I/O or persistence. op-hdt.8/10;
- * evidence and provisional write semantics: docs/research/s27-user.md.
+ * 532: immutable policy and bounded durable currents per Sony jail tree.
+ * op-hdt.9: docs/research/s28-regmgr-persist.md (format and fault rules).
  */
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/endian.h>
 #include <sys/jail.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/sx.h>
 #include <sys/osd.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
 #include <sys/syslog.h>
 #include <sys/ucred.h>
+#include <sys/taskqueue.h>
 #include <machine/atomic.h>
 
 #include <compat/sce/sce.h>
@@ -25,17 +27,35 @@
 #include <compat/sce/sce_regmgr_policy.h>
 
 /* Start of handlers (host tests supply copyin/copyout/atomic doubles). */
-static MALLOC_DEFINE(M_REGMGR, "sce_regmgr", "Volatile Sony registry");
+#include <compat/sce/sce_regmgr_store.h>
+static MALLOC_DEFINE(M_REGMGR, "sce_regmgr", "Persistent Sony registry");
 struct regmgr_domain {
-	struct mtx lock;
+	struct sx lock;
 	u_int refs;
-	unsigned char present[(SCE_REGMGR_NPOLICIES + 7) / 8];
-	unsigned char current[SCE_REGMGR_LEGACY_BYTES + SCE_REGMGR_USER_BYTES];
+	struct task destroy_task;
+	struct vnode *dir;
+	bool loaded;
+	int failed;
+	unsigned int active;
+	uint32_t schema;
+	struct regmgr_record live, scratch;
 };
-_Static_assert(sizeof(struct regmgr_domain) <= 68 * 1024,
-    "bounded volatile registry domain");
+_Static_assert(sizeof(struct regmgr_domain) <= 130 * 1024,
+    "bounded registry domain including transaction scratch");
 static int regmgr_slot;
+static uint32_t regmgr_schema_id;
 static volatile u_int regmgr_logged[3];
+
+static void
+regmgr_domain_destroy(void *arg, int pending __unused)
+{
+	struct regmgr_domain *d = arg;
+
+	if (d->dir != NULL)
+		sce_regmgr_store_close(d->dir);
+	sx_destroy(&d->lock);
+	free(d, M_REGMGR);
+}
 
 static void
 regmgr_domain_drop(void *arg)
@@ -44,8 +64,13 @@ regmgr_domain_drop(void *arg)
 
 	if (!refcount_release(&d->refs))
 		return;
-	mtx_destroy(&d->lock);
-	free(d, M_REGMGR);
+	/* OSD invokes destructors under its non-sleepable object/list locks.
+	 * A final vnode release may perform inactive I/O. Use the existing
+	 * system taskqueue, drained before this module's code can disappear. */
+	if (d->dir != NULL)
+		taskqueue_enqueue(taskqueue_thread, &d->destroy_task);
+	else
+		regmgr_domain_destroy(d, 0);
 }
 
 static struct regmgr_domain *
@@ -59,7 +84,7 @@ regmgr_domain(struct thread *td)
 	 * sandboxes share the top-level Sony jail's storage instance. */
 	while (pr != &prison0 && pr->pr_parent != &prison0)
 		pr = pr->pr_parent;
-	/* A retained existing domain needs no speculative 64 KiB allocation. */
+	/* A retained existing domain needs no speculative bounded allocation. */
 	mtx_lock(&pr->pr_mtx);
 	d = osd_jail_get(pr, regmgr_slot);
 	if (d != NULL)
@@ -68,7 +93,10 @@ regmgr_domain(struct thread *td)
 	if (d != NULL)
 		return (d);
 	fresh = malloc(sizeof(*fresh), M_REGMGR, M_WAITOK | M_ZERO);
-	mtx_init(&fresh->lock, "sce_regmgr", NULL, MTX_DEF);
+	sx_init(&fresh->lock, "sce_regmgr");
+	TASK_INIT(&fresh->destroy_task, 0, regmgr_domain_destroy, fresh);
+	fresh->schema = regmgr_schema_id;
+	fresh->active = 1;
 	refcount_init(&fresh->refs, 1); /* OSD */
 	rsv = osd_reserve(regmgr_slot);
 	mtx_lock(&pr->pr_mtx);
@@ -91,6 +119,7 @@ regmgr_domain(struct thread *td)
 static void
 regmgr_init(void *arg __unused)
 {
+	regmgr_schema_id = regmgr_schema();
 	regmgr_slot = osd_jail_register(regmgr_domain_drop, NULL);
 }
 SYSINIT(sce_regmgr, SI_SUB_EXEC, SI_ORDER_FIRST, regmgr_init, NULL);
@@ -99,6 +128,7 @@ static void
 regmgr_uninit(void *arg __unused)
 {
 	osd_jail_deregister(regmgr_slot);
+	taskqueue_drain_all(taskqueue_thread);
 }
 SYSUNINIT(sce_regmgr, SI_SUB_EXEC, SI_ORDER_FIRST, regmgr_uninit, NULL);
 
@@ -116,6 +146,97 @@ regmgr_log(struct thread *td, int op, const char *failure)
 	if (atomic_testandset_int(&regmgr_logged[bit / 32], bit % 32) == 0)
 		log(LOG_WARNING, "sce: regmgr_call op %#x: %s\n", op,
 		    failure);
+}
+
+/* Sleepable lock serializes attach, generation choice, all I/O, and
+ * publication. No user memory is touched under this lock. */
+static int
+regmgr_load(struct thread *td, struct regmgr_domain *d)
+{
+	uint64_t sequence, best = 0;
+	bool valid[2] = { false, false };
+	int error, existing = 0;
+
+	if (d->failed != 0 || d->loaded)
+		return (d->failed);
+	if (d->dir == NULL) {
+		error = sce_regmgr_store_open(td, &d->dir);
+		if (error != 0)
+			return (error); /* Pre-mount failures are retryable. */
+	}
+	for (unsigned int slot = 0; slot < 2; slot++) {
+		error = sce_regmgr_store_read(d->dir, slot, &d->scratch);
+		if (error == ENOENT)
+			continue;
+		if (error != 0 && error != EFTYPE)
+			return (error); /* Never reinterpret failed I/O as absence. */
+		existing++;
+		if (error == EFTYPE || !regmgr_valid(&d->scratch, d->schema))
+			continue;
+		valid[slot] = true;
+		sequence = le64dec(d->scratch.header + 24);
+		if (sequence == best && memcmp(&d->scratch, &d->live,
+		    sizeof(d->live)) != 0) {
+			d->failed = EIO;
+			break;
+		}
+		if (sequence > best) {
+			best = sequence;
+			d->active = slot;
+			memcpy(&d->live, &d->scratch, sizeof(d->live));
+		}
+	}
+	if (d->failed != 0 || (existing != 0 && best == 0)) {
+		log(LOG_ERR, "sce: regmgr: no unambiguous valid generation; EIO\n");
+		d->failed = EIO;
+		return (EIO);
+	}
+	if (best != 0 && (!valid[0] || !valid[1]))
+		log(LOG_WARNING, "sce: regmgr: recovered generation %u sequence %ju; "
+		    "peer missing or corrupt\n", d->active, (uintmax_t)best);
+	if (existing == 0)
+		memset(&d->live, 0, sizeof(d->live));
+	d->loaded = true;
+	return (0);
+}
+
+static int
+regmgr_commit(struct thread *td, struct regmgr_domain *d,
+    const struct sce_regmgr_policy *key, const unsigned char *current)
+{
+	uint64_t sequence;
+	unsigned int index = (unsigned int)(key - sce_regmgr_policies);
+	bool renamed;
+	int error;
+
+	sx_xlock(&d->lock);
+	error = regmgr_load(td, d);
+	if (error != 0)
+		goto out;
+	sequence = le64dec(d->live.header + 24);
+	if (sequence == UINT64_MAX) {
+		error = EOVERFLOW;
+		goto out;
+	}
+	memcpy(&d->scratch, &d->live, sizeof(d->scratch));
+	memcpy(d->scratch.current + sce_regmgr_overlay_offset(key), current, key->size);
+	d->scratch.present[index / 8] |= 1U << (index % 8);
+	regmgr_seal(&d->scratch, sequence + 1, d->schema);
+	error = sce_regmgr_store_write(d->dir, d->active ^ 1, &d->scratch, &renamed);
+	if (error == 0) {
+		memcpy(&d->live, &d->scratch, sizeof(d->live));
+		d->active ^= 1;
+	} else {
+		log(LOG_ERR, "sce: regmgr: persistence failed %d "
+		    "(rename_attempted=%d)\n", error, renamed);
+		/* Rename attempted but durability is uncertain: deny all subsequent
+		 * current reads/writes/readiness until a new domain loads disk. */
+		if (renamed)
+			d->failed = EIO;
+	}
+out:
+	sx_xunlock(&d->lock);
+	return (error);
 }
 
 static const struct sce_regmgr_policy *
@@ -139,7 +260,7 @@ regmgr_find(uint32_t id)
 
 static uint32_t
 regmgr_read(struct thread *td, uint32_t id, u_int type, bool initial,
-    void *value, size_t len)
+    void *value, size_t len, int *errorp)
 {
 	const struct sce_regmgr_policy *key;
 	struct regmgr_domain *d;
@@ -172,15 +293,21 @@ regmgr_read(struct thread *td, uint32_t id, u_int type, bool initial,
 	if (!initial && offset >= 0) {
 		index = (u_int)(key - sce_regmgr_policies);
 		d = regmgr_domain(td);
-		mtx_lock(&d->lock);
-		if ((d->present[index / 8] & (1U << (index % 8))) != 0) {
-			memcpy(snapshot, d->current + offset, key->size);
+		sx_xlock(&d->lock);
+		*errorp = regmgr_load(td, d);
+		if (*errorp != 0) {
+			sx_xunlock(&d->lock);
+			regmgr_domain_drop(d);
+			return (0);
+		}
+		if ((d->live.present[index / 8] & (1U << (index % 8))) != 0) {
+			memcpy(snapshot, d->live.current + offset, key->size);
 			data = snapshot;
 		} else if (data != NULL) {
 			memcpy(snapshot, data, key->size);
 			data = snapshot;
 		}
-		mtx_unlock(&d->lock);
+		sx_xunlock(&d->lock);
 		regmgr_domain_drop(d);
 	}
 	if (data == NULL)
@@ -190,8 +317,8 @@ regmgr_read(struct thread *td, uint32_t id, u_int type, bool initial,
 
 /* READ libSceRegMgr@11.00#0x210/0x2f0/0x3b0: typed setter inputs. Length,
  * string terminator and error ordering are provisional; no getter len rules.
- * Prepare a snapshot only. The caller publishes after result copyout, so
- * neither an input fault nor an unwritable result changes current state. */
+ * Prepare a snapshot only. Input faults never change current state. Final
+ * status copyout follows durable commit and can fault after a committed write. */
 static uint32_t
 regmgr_prepare(struct thread *td, struct orbis_regmgr_call_args *uap,
     struct regmgr_domain **domain, const struct sce_regmgr_policy **pending,
@@ -230,7 +357,8 @@ regmgr_prepare(struct thread *td, struct orbis_regmgr_call_args *uap,
 }
 
 static uint32_t
-regmgr_nonsys_str(struct thread *td, struct orbis_regmgr_call_args *uap)
+regmgr_nonsys_str(struct thread *td, struct orbis_regmgr_call_args *uap,
+    int *errorp)
 {
 	struct sce_regmgr_bytes_packet p;
 	uintptr_t addr;
@@ -254,7 +382,7 @@ regmgr_nonsys_str(struct thread *td, struct orbis_regmgr_call_args *uap)
 	if (addr > UINTPTR_MAX - uap->len)
 		return (SCE_REGMGR_COPYOUT);
 	return (regmgr_read(td, 0x19800000, 1, false,
-	    (void *)(addr + sizeof(p)), p.capacity));
+	    (void *)(addr + sizeof(p)), p.capacity, errorp));
 }
 
 static uint32_t
@@ -282,7 +410,6 @@ sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
 	const struct sce_regmgr_policy *pending = NULL;
 	unsigned char current[SCE_REGMGR_MAX_SIZE];
 	uint32_t status;
-	u_int index;
 	int error;
 
 	/* Check the result channel first, before changing a value buffer. A
@@ -295,35 +422,38 @@ sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
 	case 3:
 	case 5:
 		status = regmgr_prepare(td, uap, &d, &pending, current);
+		if (status == 0)
+			error = regmgr_commit(td, d, pending, current);
 		break;
 	case 0x11:
-		/* READ libSceRegMgr@11.00#0xd90: IsInitOK returns the
-		 * result word, with no value buffer. The immutable policy is
-		 * already available when this module admits syscalls. Report
-		 * that readiness; this does not initialize or mutate a registry.
-		 * Zero is our ready status (READ ShellUI accepts nonnegative).
-		 * Malformed query rejection is provisional. op-hdt.1. */
+		/* READ result-word IsInitOK; ready only after disk load. */
 		status = (uap->id == 0 && uap->value == NULL &&
 		    uap->len == 0) ? 0 : SCE_REGMGR_PARAM;
+		if (status == 0) {
+			d = regmgr_domain(td);
+			sx_xlock(&d->lock);
+			error = regmgr_load(td, d);
+			sx_xunlock(&d->lock);
+		}
 		break;
 	case 2:
 	case 4:
 	case 6:
 		status = regmgr_read(td, (uint32_t)uap->id,
-		    uap->op / 2 - 1, false, uap->value, uap->len);
+		    uap->op / 2 - 1, false, uap->value, uap->len, &error);
 		break;
 	case 7:
 	case 8:
 	case 9:
 		status = regmgr_read(td, (uint32_t)uap->id,
-		    uap->op - 7, true, uap->value, uap->len);
+		    uap->op - 7, true, uap->value, uap->len, &error);
 		break;
 	case 0x19:
 		regmgr_log(td, uap->op, "unmapped integer token: PRM_REGID/PRM_HASH");
 		status = regmgr_nonsys_int(uap);
 		break;
 	case 0x1b:
-		status = regmgr_nonsys_str(td, uap);
+		status = regmgr_nonsys_str(td, uap, &error);
 		break;
 	/* Preserve previous boot failure for r40's unsupported operations,
 	 * plus GetVersion on libkernel's start path. No effect is simulated. */
@@ -340,18 +470,12 @@ sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
 		status = SCE_REGMGR_NOTSUPPORTED;
 		break;
 	}
-	error = copyout(&status, uap->result, sizeof(status));
-	if (d != NULL) {
-		if (error == 0) {
-			index = (u_int)(pending - sce_regmgr_policies);
-			mtx_lock(&d->lock);
-			memcpy(d->current + sce_regmgr_overlay_offset(pending),
-			    current, pending->size);
-			d->present[index / 8] |= 1U << (index % 8);
-			mtx_unlock(&d->lock);
-		}
+	/* Storage errors are native errno (ASSUMED); never publish a ready or
+	 * successful setter word before persistence has completed. */
+	if (error == 0)
+		error = copyout(&status, uap->result, sizeof(status));
+	if (d != NULL)
 		regmgr_domain_drop(d);
-	}
 	if (error == 0)
 		td->td_retval[0] = 0;
 	return (error);

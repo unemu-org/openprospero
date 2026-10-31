@@ -41,6 +41,21 @@ attrs = ["0x0", "0x0", "0x0", "0x0"]
 ptype = 0
 source = "fixture:tests/experiments/m3_authinfo.app.expected#A1 587 getpid+A1 587 pid0+A3 610 getpid+A3 610 pid-1; a PS4 11.00 title (TMPS10054) measured with 587 and 610"
 
+# ASSUMED development requester, NOT a retail identity (ADR-014, 2026-10-31).
+# Contract: only this exact backing image path; authid/attrs/other caps zero.
+# READ ShellCore 11.00 +0x335292..+0x3352f0 -> +0x681360 checks get_authinfo
+# caps[0] bit 62 for an ordinary user title. No retail authid is required there.
+# Type 2 is our development system classification; 612 flags stay zero.
+# This grants no identity to TMPS10070, which still launches through firmware.
+[[binary]]
+path = "/lnc_kick/eboot.bin"
+authid = "0x0"
+caps = ["0x4000000000000000", "0x0", "0x0", "0x0"]
+attrs = ["0x0", "0x0", "0x0", "0x0"]
+ptype = 2
+proc_type_flags = "0x0"
+source = "assumed: development lnc_kick requester, not a retail identity; ShellCore 11.00 +0x681360 requires caps[0] bit 62; ADR-014 amendment 2026-10-31; docs/research/s28-launch.md"
+
 # MEASURED retail ShellUI; exact backing path survives the firmware app0 nullfs + chroot.
 # 612 is unmeasured: leave proc_type_flags at its default zero.
 [[binary]]

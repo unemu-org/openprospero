@@ -50,6 +50,7 @@ import klog  # noqa: E402
 import evf_guest
 import sema_guest
 import budget_guest
+import launch_guest
 import process_suspend_guest
 import fork_guest
 import ipmi_guest  # noqa: E402
@@ -843,6 +844,9 @@ def guest_checks(r, manifest):
     if r.group("sema"):
         sema_guest.check_sema(r, rc_of, J)
 
+    if r.group("launch"):
+        launch_guest.check_launch(r, rc_of, J)
+
     if r.group("budget"):
         budget_guest.check_budget(r, rc_of, J)
 
@@ -1277,9 +1281,10 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 dmem_ok(o, "net_init.c", "net-init-rc"), o)
 
     if r.group("regmgr"):
-        o = r.sh(f"{J} ./regmgr; echo rc=$?")
+        o = r.sh("sh /root/orbis/regmgr_guest.sh; echo rc=$?", timeout=120, kernel=True)
         r.image("tests/orbis/images/regmgr.c", o)
-        r.check("Orbis volatile registry overlay", rc_of(o).get("rc") == 0 and "FAIL" not in o, o)
+        r.check("Orbis persistent registry overlay", rc_of(o).get("rc") == 0 and "FAIL" not in o
+                and line_in(o, "registry VFS persistence, domain reload, recovery and corrupt-store rejection PASS"), o)
 
     if r.group("start_stubs"):
         # op-gf6.11: 532, 605 and 612 as a title's start path calls them, inside the jail.

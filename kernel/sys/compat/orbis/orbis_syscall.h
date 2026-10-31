@@ -249,6 +249,7 @@
 #define	ORBIS_SYS_orbis_set_timezone_info	636
 #define	ORBIS_SYS_orbis_utc_to_localtime	638
 #define	ORBIS_SYS_orbis_localtime_to_utc	639
+#define	ORBIS_SYS_orbis_app_state_change	648
 #define	ORBIS_SYS_dynlib_get_obj_member	649
 #define	ORBIS_SYS_orbis_budget_get_ptype_of_budget	650
 #define	ORBIS_SYS_orbis_prepare_to_resume_process	651
@@ -256,4 +257,5 @@
 #define	ORBIS_SYS_orbis_blockpool_map	654
 #define	ORBIS_SYS_orbis_blockpool_unmap	655
 #define	ORBIS_SYS_dynlib_get_list2	659
+#define	ORBIS_SYS_orbis_reserve_2mb_page	675
 #define	ORBIS_SYS_MAXSYSCALL	1024

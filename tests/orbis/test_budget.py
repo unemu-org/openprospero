@@ -37,6 +37,9 @@ class Budget(unittest.TestCase):
         text = ((REPO / 'tests/orbis/host/budget_shim.h').read_text() +
                 '\n#include "compat/sce/sce_budget_policy.h"\n' + source +
                 (REPO / 'tests/orbis/host/budget.c').read_text())
+        header = (SCE / 'sce_dynlib.h').read_text()
+        record = header[header.index('struct sce_launch_record {'):header.index('struct sce_proc {')]
+        text = text.replace('/* LAUNCH_RECORD */', record)
         with tempfile.TemporaryDirectory(prefix='orbis-budget-') as tmp:
             src, exe = Path(tmp, 'budget.c'), Path(tmp, 'budget')
             src.write_text(text)
@@ -46,6 +49,7 @@ class Budget(unittest.TestCase):
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('exec holds lifetime PASS', result.stdout)
+            self.assertIn('created validation aliasing capacity races teardown PASS', result.stdout)
 
     def test_kernel_headers_with_actual_warning_flags(self):
         fb = Path(os.environ.get('FREEBSD_SRC', '~/src/orbkit-dev/freebsd-src')).expanduser()

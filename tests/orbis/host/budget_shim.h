@@ -22,6 +22,8 @@
 #define __offsetof(s,f) offsetof(s,f)
 #endif
 #include "compat/sce/sce_budget.h"
+/* Same record as the production sce_proc; primitive doubles surround it. */
+/* LAUNCH_RECORD */
 #define KASSERT(c,m) assert(c)
 #define M_WAITOK 1
 #define M_ZERO 2
@@ -41,13 +43,25 @@ static void *host_malloc(size_t size, int kind, int flags) {
 static void host_free(void *p, int kind) { (void)kind; assert(!spinlocks); allocations--; free(p); }
 #define malloc(n,k,f) host_malloc(n,k,f)
 #define free(p,k) host_free(p,k)
-struct mtx { pthread_mutex_t mutex; };
+#define MTX_DEF 0
+struct mtx { pthread_mutex_t mutex; bool domain; };
+static void mtx_init(struct mtx *m, const char *name, void *type, int opts) {
+    (void)name; (void)type; (void)opts;
+    assert(!spinlocks && !sxlocks); assert(!pthread_mutex_init(&m->mutex,NULL)); m->domain=true;
+}
+static void mtx_destroy(struct mtx *m) { assert(!spinlocks); assert(!pthread_mutex_destroy(&m->mutex)); }
+
 static void mtx_lock(struct mtx *m) {
-    assert(!sxlocks && !spinlocks); assert(!pthread_mutex_lock(&m->mutex)); spinlocks++;
+    assert(!spinlocks && (!sxlocks || m->domain)); assert(!pthread_mutex_lock(&m->mutex)); spinlocks++;
 }
 static void mtx_unlock(struct mtx *m) { spinlocks--; assert(!pthread_mutex_unlock(&m->mutex)); }
 struct sx { pthread_mutex_t mutex; };
-static void sx_xlock(struct sx *s) { assert(!spinlocks); assert(!pthread_mutex_lock(&s->mutex)); sxlocks++; }
+static _Thread_local void (*before_sx_lock)(void);
+static void sx_xlock(struct sx *s) {
+    assert(!spinlocks);
+    if(before_sx_lock) { void (*hook)(void)=before_sx_lock; before_sx_lock=NULL; hook(); }
+    assert(!pthread_mutex_lock(&s->mutex)); sxlocks++;
+}
 static void sx_xunlock(struct sx *s) { sxlocks--; assert(!pthread_mutex_unlock(&s->mutex)); }
 #define sx_slock sx_xlock
 #define sx_sunlock sx_xunlock
@@ -57,9 +71,11 @@ struct ucred { struct prison *cr_prison; };
 struct sce_proc {
     struct sx lock;
     struct sce_budget *budget;
-    bool budget_set;
+    bool budget_set, title;
     int ptype;
     u_int budget_logged, refs;
+    struct sce_launch_record launch;
+    u_int launch_logged;
 };
 struct proc { struct mtx lock; struct sce_proc *p_emuldata; void *p_sysent; int p_pid; char p_comm[16]; };
 struct thread { struct proc *td_proc; struct ucred *td_ucred; long td_retval[2]; };
@@ -84,6 +100,11 @@ static int copyin(const void *src, void *dst, size_t n) {
 static int copyout(const void *src, void *dst, size_t n) {
     assert(!spinlocks && !sxlocks); if((uintptr_t)dst<4096) return EFAULT; memcpy(dst,src,n); return 0;
 }
+static int copyinstr(const void *src, void *dst, size_t n, size_t *done) {
+    assert(!spinlocks && !sxlocks); if((uintptr_t)src<4096) return EFAULT;
+    size_t len=strnlen(src,n); if(len==n) return ENAMETOOLONG;
+    memcpy(dst,src,len+1); if(done) *done=len+1; return 0;
+}
 typedef int (*osd_method_t)(void *, void *);
 static void (*domain_destructor)(void *);
 static osd_method_t attach_method;
@@ -103,6 +124,10 @@ struct orbis_budget_delete_args { int id; };
 struct orbis_budget_get_args { int id; void *entries; int *count; };
 struct orbis_budget_set_args { int id; };
 struct orbis_budget_get_ptype_of_budget_args { int id; };
+struct orbis_app_state_change_args { int state; };
+struct orbis_reserve_2mb_page_args { uint64_t amount; int mode; };
+int sys_orbis_app_state_change(struct thread *, struct orbis_app_state_change_args *);
+int sys_orbis_reserve_2mb_page(struct thread *, struct orbis_reserve_2mb_page_args *);
 int sys_orbis_budget_getid(struct thread *, struct orbis_budget_getid_args *);
 int sys_orbis_budget_create(struct thread *, struct orbis_budget_create_args *);
 int sys_orbis_budget_delete(struct thread *, struct orbis_budget_delete_args *);

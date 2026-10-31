@@ -38,7 +38,9 @@ fresh(struct sce_proc *sp)
 	    TAILQ_EMPTY(&sa->mmap_attrs) && sa->next_handle == 1 &&
 	    !sa->startup_done && TAILQ_EMPTY(&sp->namedobjs.objects) &&
 	    sp->title && sp->dmem_identity != 0 && !sp->ptype && !sp->appinfo[0] &&
-	    !sp->sandbox_word[0] && !sp->sandbox_path[0]);
+	    !sp->sandbox_word[0] && !sp->sandbox_path[0] &&
+	    !sp->launch.last_state && !sp->launch.active &&
+	    !sp->launch.zero_seen && !sp->launch_logged);
 }
 
 /* Give the running image state that a later exec must drop exactly once. */
@@ -55,6 +57,11 @@ populate(void)
 	strcpy(sp->sandbox_path, "/source");
 	sp->title = true;
 	sp->ptype = 3;
+	sp->launch.last_state = 7;
+	sp->launch.active = 9;
+	sp->launch.zero_seen = true;
+	sp->launch.zero_mode = 3;
+	sp->launch_logged = 31;
 	for (size_t i = 0; i < sizeof(sp->appinfo); i++)
 		sp->appinfo[i] = 0x5a + i;
 	assert(!sys_orbis_namedobj_create(&td, &named));

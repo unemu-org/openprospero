@@ -29,6 +29,7 @@ void detach(int actor) {
 }
 int teardown(void) {
  for(int i=0;i<8;i++)detach(i);
+ for(int i=0;i<8;i++)osd_thread_exit(&actors[i].td);
  if(prison0.osd){osd_destructor(prison0.osd);prison0.osd=0;}
  for(int i=0;i<4;i++)if(prisons[i].osd){osd_destructor(prisons[i].osd);prisons[i].osd=0;}
  for(int i=0;i<8;i++)pthread_mutex_destroy(&actors[i].sp.lock.m);
@@ -93,8 +94,12 @@ int probe_thread(int actor,int tid,uint32_t op,uint32_t kid,void *arg,size_t n,i
  struct thread td={.td_proc=&actors[actor].p,.td_ucred=&actors[actor].cred,.td_tid=tid};
  struct orbis_ipmimgr_call_args u={op,kid,result,arg,n,0x1234};
  current=&td;
- return sys_orbis_ipmimgr_call(&td,&u);
+ int error=sys_orbis_ipmimgr_call(&td,&u);
+ osd_thread_exit(&td);
+ return error;
 }
+/* Reuse both the numeric TID and struct thread address after destruction. */
+void recycle_thread(int actor) { osd_thread_exit(&actors[actor].td); }
 unsigned waiters(int actor) {
  struct sce_ipmi_domain *d=actors[actor].sp.ipmi->domain;
  mtx_lock(&d->lock);unsigned n=d->changed.waiters;mtx_unlock(&d->lock);return n;

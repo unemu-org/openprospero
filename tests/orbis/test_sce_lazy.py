@@ -126,6 +126,7 @@ static void test_log(int level,const char *f,...) {
 static unsigned char mem[8192] __attribute__((aligned(4096)));
 int main(void) {
  struct sce_obj obj={.relocated=true,.base=(uintptr_t)mem,.nwsegs=1};
+ obj.module.name="importer";
  Elf64_Rela jumps[2]={{128,((uint64_t)1<<32)|7,0},{136,((uint64_t)1<<32)|7,0}};
  Elf64_Sym syms[2]={{0},{1}};char strings[]="\0AAAAAAAAAAA#A#B";
  uint64_t *slots=(void*)(mem+128);
@@ -199,13 +200,42 @@ int main(void) {
  sa.resolver_stub=(uintptr_t)mem+256;frame.tf_rip=sa.resolver_stub+21;
  slots[0]=obj.plt_cont[0];sa.lock.held=0;
  assert(sce_dynlib_lazy_miss(&td,3,0)==0 && logs==1 && signals==1);
- assert(!strcmp(message,"dynlib lazy-miss provider library AAAAAAAAAAA pid 42 comm own\n"));
+ assert(!strcmp(message,"dynlib lazy-miss provider library AAAAAAAAAAA pid 42 comm own\n"
+  "dynlib lazy-context importer importer handle 3 ordinal 0 provider-state absent pid 42\n"));
  assert(slots[0]==obj.plt_cont[0]);
  assert(sce_dynlib_lazy_miss(&td,3,0)==0 && logs==1 && signals==2);
  assert(sce_dynlib_lazy_miss(&td,3,1)==0 && logs==2 && signals==3);
  assert(sce_dynlib_lazy_miss(&td,3,2)==EINVAL && logs==2);
  assert(sce_dynlib_lazy_miss(&td,3,8192)==EINVAL && logs==2);
  frame.tf_rip++;assert(sce_dynlib_lazy_miss(&td,3,0)==EINVAL && signals==3);
+ /* Identical trap addresses distinguish prerequisite absence, a still-live
+  * provider (e.g. a cached thunk), retirement and a replacement provider.
+  * Diagnostics never publish a binding or suppress the synchronous fault. */
+ frame.tf_rip--;
+ provider.module.name="provider";provider.nexports=1;
+ provider.exports[0]=(struct ref){0,"other-library"};provider.relocated=true;
+ TAILQ_INSERT_TAIL(&sa.objs,&provider,link);
+ obj.lazy_miss_logged[0]=0;
+ assert(sce_dynlib_lazy_miss(&td,3,0)==0 && signals==4);
+ assert(strstr(message,"provider-state absent"));
+ provider.exports[0].name="library";obj.lazy_miss_logged[0]=0;
+ assert(sce_dynlib_lazy_miss(&td,3,0)==0 && signals==5);
+ assert(strstr(message,"provider-state active"));
+ provider.unloaded=true;obj.lazy_miss_logged[0]=0;
+ assert(sce_dynlib_lazy_miss(&td,3,0)==0 && signals==6);
+ assert(strstr(message,"provider-state retired"));
+ struct sce_obj replacement={.relocated=true,.module={0,"provider"},.nexports=1};
+ replacement.exports[0]=(struct ref){0,"library"};
+ TAILQ_INSERT_TAIL(&sa.objs,&replacement,link);obj.lazy_miss_logged[0]=0;
+ assert(sce_dynlib_lazy_miss(&td,3,0)==0 && signals==7);
+ assert(strstr(message,"provider-state active"));
+ TAILQ_REMOVE(&sa.objs,&provider,link);replacement.relocated=false;
+ obj.lazy_miss_logged[0]=0;
+ assert(sce_dynlib_lazy_miss(&td,3,0)==0 && signals==8);
+ assert(strstr(message,"provider-state unrelocated"));
+ assert(slots[0]==obj.plt_cont[0]);
+ int previous_logs=logs;
+ assert(sce_dynlib_lazy_miss(&td,3,0)==0 && signals==9 && logs==previous_logs);
  puts("late binding transaction, unload and fault observer PASS");
 }
 '''

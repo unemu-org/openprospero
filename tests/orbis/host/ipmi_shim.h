@@ -100,7 +100,7 @@ static struct prison prison0;
 struct ucred { struct prison *cr_prison; };
 struct sce_proc { struct sx lock;struct sce_ipmi_owner *ipmi;bool title; };
 struct proc { void *p_sysent;struct sce_proc *p_emuldata;int p_pid; };
-struct thread { struct proc *td_proc;struct ucred *td_ucred;int td_tid;long td_retval[2];_Atomic int interrupt; };
+struct thread { struct proc *td_proc;struct ucred *td_ucred;int td_tid;long td_retval[2];_Atomic int interrupt;void *osd; };
 static _Thread_local struct thread *current;
 static int cv_wait_sig(struct cv *c,struct mtx *m) {
  int e=atomic_exchange(&current->interrupt,0);if(e)return e;
@@ -159,6 +159,18 @@ static void *osd_jail_get(struct prison *p,int s) { (void)s;return p->osd; }
 /* Real reserved storage is consumed without allocating/freeing under pr_mtx. */
 static _Thread_local void **consumed;
 static int osd_jail_set_reserved(struct prison *p,int s,void **r,void *d) { (void)s;p->osd=d;consumed=r;return 0; }
+#ifndef HOST_EVF_CLOCK
+static void (*thread_osd_destructor)(void *);
+static int osd_thread_register(void (*f)(void *)) { thread_osd_destructor=f;return 1; }
+static void osd_thread_deregister(int s) { (void)s; }
+static void *osd_thread_get(struct thread *td,int s) { (void)s;return td->osd; }
+static int osd_thread_set_reserved(struct thread *td,int s,void **r,void *d) {
+ (void)s;assert(!td->osd);td->osd=d;osd_free_reserved(r);return 0;
+}
+static void osd_thread_exit(struct thread *td) {
+ if(td->osd){thread_osd_destructor(td->osd);td->osd=0;}
+}
+#endif
 /* SDT double: records the last ipmi-diag firing (pid, kid, size, record). */
 static _Atomic int diag_fired __unused;
 static int diag_pid __unused;

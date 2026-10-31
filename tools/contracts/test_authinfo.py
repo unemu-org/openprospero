@@ -41,6 +41,22 @@ source = "{source}"
 
 
 class Load(unittest.TestCase):
+    def test_development_launch_requester_contract(self):
+        with open(os.path.join(C.REPO, A.POLICY), encoding="utf-8") as f:
+            policy = A.load(f.read())
+        profiles = dict(policy["binaries"])
+        profile = profiles["/lnc_kick/eboot.bin"]
+        self.assertEqual(profile[:4], (0, [1 << 62, 0, 0, 0], [0] * 4, 2))
+        self.assertEqual(profile[5], 0)
+        self.assertTrue(profile[4].startswith("assumed: "))
+        self.assertIn("not a retail identity", profile[4])
+        self.assertIn("+0x681360", profile[4])
+        for path in ("/app0/eboot.bin", "/system_ex/app/TMPS10070/eboot.bin",
+                     "/tmp/lnc_kick/eboot.bin", "/lnc_kick/other.bin"):
+            self.assertNotIn(path, profiles)
+        self.assertEqual(policy["default"][3], 0)
+        self.assertFalse(policy["default"][1][0] & (1 << 62))
+
     def test_repository_policy_loads_and_matches_committed_header(self):
         with open(os.path.join(C.REPO, A.POLICY), encoding="utf-8") as f:
             policy = A.load(f.read())

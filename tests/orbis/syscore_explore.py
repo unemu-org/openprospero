@@ -55,6 +55,37 @@ main Sony launch and are recorded in pad-script.txt and the summary's script.
 DTrace capture at absolute guest monotonic uptime. The first live exact-name
 process in the Sony jail and its initial thread are passed as $1/$2. Output
 and diagnostics reach observer.txt before final snapshots and bulk log export.
+--launch-title TITLE_ID --launch-at SECONDS adds the ADR-014 development
+requester at absolute guest monotonic uptime. Supply --lnc-kick eboot.bin (or
+OP_LNC_KICK); only that helper is jexec'd in sony. The target must be installed
+under system_ex/app or user/app (including --title-app); original LNC launches
+it. Output and process status are saved in lnc_kick.txt / lnc-kick-status.json.
+This does not establish the home-tile/pad step of T3 acceptance.
+
+--title-app DIR (repeatable, mini only) stages eboot.bin, sce_module files and
+sce_sys/{param.sfo,icon0.png}; TITLE_ID is parsed from the SFO. Prison0 copies
+them to /app/<TITLE_ID> on the system_ex provider (da0x5.crypt), mounted UFS
+read-write in prison0 only for the copy, then unmounted before mini mounts it
+read-only through the exfatfs alias. Existing IDs are refused, including firmware
+apps. Original ShellCore owns registration. Runs export app.db and an optional
+journal plus complete system-ex-app.txt, user-app.txt, user-appmeta.txt and mms.txt
+listings after Sony processes stop.
+--save-baseline DIR retains all writable retail providers as standalone qcow2
+images after a successful run and clean shutdown. DIR must not exist. The
+default required literal in terminal.txt is 'LoadSync : TopMenu : LayerScene'
+(observed in r97/r98-nodraw); --baseline-marker TEXT overrides it. This records
+ShellUI's home scene load, not a visual or login acceptance assertion.
+--baseline DIR uses private per-run qcow2 overlays of those images, preserving
+the baseline's openpsid. The manifest records source run, image source.txt,
+firmware path, UTC date and marker. No offline filesystem edits are performed.
+--title-app with --baseline is allowed only when the baseline excludes system_ex.
+It stays a disposable snapshot, so supply --title-app on every run, including
+after --save-baseline. Staging a new title on a post-setup baseline does not
+register it: the scan belongs to the original DbRecovery/AppDb update flow,
+not an unconditional boot rescan. Seed its registration before saving the
+baseline or run the original recovery/update flow (READ offsets and metadata
+conditions: docs/research/s28-budget.md). No database rows are fabricated.
+Without these options providers retain their existing disposable snapshots.
 
 Firmware and results stay outside the repository (ADR-000).
 """
@@ -74,6 +105,9 @@ import subprocess
 import sys
 import time
 import shlex
+import struct
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -204,7 +238,57 @@ def image(a):
 
 
 RETAIL_CPU = "EPYC-Rome,family=22,model=19,stepping=1"
-SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files", "stacks", "teardown", "pad-script", "pad-native", "observer")
+SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files", "stacks", "teardown", "pad-script", "pad-native", "observer", "user-app", "user-appmeta", "mms", "lnc_kick")
+
+
+def launch_requester_config(a):
+    """ADR-014 development requester; the installed target is checked in the guest."""
+    title = getattr(a, 'launch_title', None)
+    at = getattr(a, 'launch_at', None)
+    path = getattr(a, 'lnc_kick', None)
+    if title is None:
+        if at is not None:
+            raise ValueError('--launch-at requires --launch-title')
+        return None
+    if not re.fullmatch(r'[A-Z]{4}[0-9]{5}', title):
+        raise ValueError('--launch-title must match AAAA12345')
+    if getattr(a, 'launch', 'mini') != 'mini':
+        raise ValueError('--launch-title requires --launch mini')
+    if at is None or not 0 <= at <= 86400:
+        raise ValueError('--launch-title requires --launch-at in 0..86400 seconds of guest uptime')
+    if not path:
+        raise ValueError('--launch-title requires --lnc-kick eboot.bin (or OP_LNC_KICK)')
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise ValueError(f'--lnc-kick must name a regular fake SELF: {path}')
+    with path.open('rb') as source:
+        data = source.read(16 * 1024 * 1024 + 1)
+    if not data.startswith(bytes.fromhex('4f153d1d')) or len(data) > 16 * 1024 * 1024:
+        raise ValueError('--lnc-kick must be a fake SELF, at most 16 MiB')
+    return dict(title=title, at=at, path=path, data=data)
+
+
+def make_guest_iso(iso_dir, iso):
+    # cd9660 folds plain ISO9660 names to lower case. Joliet retains the
+    # package's exact PRX names when prison0 copies them onto case-sensitive UFS.
+    subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",
+                    "-o", str(iso), str(iso_dir)], check=True)
+
+
+def stage_launch_requester(config, iso_dir):
+    if config is None:
+        return ''
+    destination = iso_dir / 'lnc_kick'
+    destination.mkdir()
+    (destination / 'eboot.bin').write_bytes(config['data'])
+    (destination / 'title_id').write_text(config['title'] + '\n')
+    return f"LAUNCH_TITLE={config['title']}\nLAUNCH_AT={config['at']}\n"
+
+
+def launch_requester_result(section):
+    exits = re.findall(r'^lnc-kick-exit-status=(\d+)$', section, re.M)
+    return dict(exit_status=int(exits[0]) if len(exits) == 1 else None,
+                complete=bool(re.search(r'^lnc-kick-worker-status=0 phase=complete$', section, re.M)))
 
 
 def observer_config(a):
@@ -289,13 +373,138 @@ def stage_launch_files(fw, iso_dir, paths, *, required=True):
     return files
 
 
+def sfo_title_id(path):
+    """Read the PSF index/key/data tables, never the pkg-stage directory name."""
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"--title-app requires a regular sce_sys/param.sfo: {path}")
+    data = path.read_bytes()
+    if len(data) < 20:
+        raise ValueError(f"invalid param.sfo header: {path}")
+    magic, version, keys, values, count = struct.unpack_from('<4s4I', data)
+    if (magic != b'\0PSF' or version != 0x101 or
+            not 20 + count * 16 <= keys <= values <= len(data)):
+        raise ValueError(f"invalid param.sfo tables: {path}")
+    titles = []
+    for index in range(count):
+        key, fmt, size, capacity, offset = struct.unpack_from('<HHIII', data, 20 + index * 16)
+        start = keys + key
+        end = data.find(b'\0', start, values)
+        if (not keys <= start < values or end < 0 or size > capacity or
+                values + offset + capacity > len(data)):
+            raise ValueError(f"invalid param.sfo entry: {path}")
+        if data[start:end] == b'TITLE_ID':
+            value = data[values + offset:values + offset + size]
+            if fmt != 0x204 or not re.fullmatch(rb'[A-Z]{4}[0-9]{5}\0', value):
+                raise ValueError(f"invalid param.sfo TITLE_ID: {path}")
+            titles.append(value[:-1].decode('ascii'))
+    if len(titles) != 1:
+        raise ValueError(f"param.sfo needs exactly one TITLE_ID: {path}")
+    return titles[0]
+
+
+def title_apps(paths):
+    """Allow only the directory-install payload; reject links and special nodes."""
+    titles = {}
+    for directory in paths or []:
+        root = Path(directory).expanduser().resolve()
+        if (root / 'sce_sys').is_symlink():
+            raise ValueError(f"--title-app sce_sys must not be a symlink: {root}")
+        title = sfo_title_id(root / 'sce_sys/param.sfo')
+        if title in titles:
+            raise ValueError(f"duplicate --title-app TITLE_ID: {title}")
+        selected = [root / name for name in ('eboot.bin', 'sce_sys/param.sfo', 'sce_sys/icon0.png')]
+        for path in selected:
+            if not path.is_file() or path.is_symlink():
+                raise ValueError(f"--title-app requires a regular {path.relative_to(root)}: {path}")
+        modules = root / 'sce_module'
+        if modules.exists() or modules.is_symlink():
+            if modules.is_symlink() or not modules.is_dir():
+                raise ValueError(f"--title-app requires a regular sce_module directory: {modules}")
+            for path in sorted(modules.rglob('*')):
+                if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                    raise ValueError(f"--title-app contains a nonregular module: {path}")
+                if path.is_file():
+                    selected.append(path)
+        titles[title] = (root, selected)
+    return titles
+
+
+def stage_title_apps(titles, iso_dir):
+    for title, (root, files) in titles.items():
+        for source in files:
+            target = iso_dir / 'title-apps' / title / source.relative_to(root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+    return ' '.join(titles)
+
+
 RETAIL_NAMES = ("da0x4.crypt", "da0x5.crypt", "da0x0.crypt", "da0x1.crypt",
                 "da0x9.crypt", "da0x13.crypt", "da0x14.crypt", "da0x12.crypt",
                 "da0x8", "da0x15")
+# Retain every potentially writable provider, including existence-only disks.
+# In particular da0x9 owns RegMgr/settings and da0x13 owns account/home state;
+# resuming just one cannot restore a usable post-setup session.
+WRITABLE_NAMES = tuple(name for name in RETAIL_NAMES
+                       if name not in ('da0x4.crypt', 'da0x5.crypt', 'da0x0.crypt'))
+HOME_MARKER = 'LoadSync : TopMenu : LayerScene'
 
 
-def retail_drives(directory):
+def storage_config(a):
+    baseline = getattr(a, 'baseline', None)
+    save = getattr(a, 'save_baseline', None)
+    titles = getattr(a, 'title_app', None)
+    marker = getattr(a, 'baseline_marker', None)
+    if (baseline or save or titles) and getattr(a, 'launch', 'mini') != 'mini':
+        raise ValueError('--title-app/--baseline/--save-baseline require --launch mini')
+    if marker is not None and (not save or not marker.strip() or '\n' in marker or '\r' in marker):
+        raise ValueError('--baseline-marker requires --save-baseline and a nonempty single-line literal')
+    run_dir = Path(a.out, 'runs', a.label).resolve()
+    for option, directory in (('--baseline', baseline), ('--save-baseline', save)):
+        if directory is not None:
+            path = Path(directory).expanduser().resolve()
+            if path == run_dir or path.is_relative_to(run_dir) or run_dir.is_relative_to(path):
+                raise ValueError(f'{option} must be separate from the source run directory')
+            if option == '--save-baseline' and path.exists():
+                raise ValueError(f'--save-baseline refuses existing destination: {path}')
+    selected = title_apps(titles)
+    if any(root == run_dir or root.is_relative_to(run_dir) for root, _ in selected.values()):
+        raise ValueError('--title-app source must be outside the run directory (which is replaced)')
+    return selected
+
+
+def load_baseline(directory):
+    directory = Path(directory).expanduser().resolve()
+    manifest = json.loads((directory / 'manifest.json').read_text())
+    if (isinstance(manifest, dict) and isinstance(manifest.get('providers'), dict) and
+            'da0x5.crypt' in manifest['providers']):
+        raise ValueError('baseline must not contain system_ex (da0x5.crypt); titles require a fresh snapshot')
+    if (not isinstance(manifest, dict) or manifest.get('version') != 1 or not all(manifest.get(key) for key in
+            ('source_run', 'image_source', 'firmware', 'date', 'marker')) or
+            not isinstance(manifest.get('providers'), dict) or
+            set(manifest['providers']) != set(WRITABLE_NAMES)):
+        raise ValueError('invalid baseline manifest: expected all writable ADR-015 providers and provenance')
+    paths = {}
+    for name, record in manifest['providers'].items():
+        path = directory / (name + '.qcow2')
+        if (not isinstance(record, dict) or record.get('file') != path.name or
+                type(record.get('bytes')) is not int or record['bytes'] <= 0 or
+                path.is_symlink() or not path.is_file()):
+            raise ValueError(f'invalid baseline provider: {name}')
+        info = json.loads(subprocess.run(['qemu-img', 'info', '--output=json', str(path)],
+                                        check=True, capture_output=True, text=True).stdout)
+        if (info['format'] != 'qcow2' or info.get('backing-filename') or
+                info['virtual-size'] != record['bytes']):
+            raise ValueError(f'baseline must contain standalone qcow2 providers: {name}')
+        paths[name] = (path, record['bytes'])
+    return paths
+
+
+def retail_drives(directory, *, overlays=None, baseline=None):
     """Explicit serials and per-run snapshots; never mutate clean base images."""
+    if baseline is not None and overlays is None:
+        raise ValueError('a baseline requires private writable overlays')
+    if baseline is not None and set(baseline) != set(WRITABLE_NAMES):
+        raise ValueError('baseline must contain only writable providers, excluding system_ex (da0x5.crypt)')
     directory = Path(directory).resolve()
     records = json.loads((directory / "manifest.json").read_text())
     if len(records) != len(RETAIL_NAMES) or {r["name"] for r in records} != set(RETAIL_NAMES):
@@ -304,12 +513,75 @@ def retail_drives(directory):
     for index, name in enumerate(RETAIL_NAMES):
         record = next(r for r in records if r["name"] == name)
         path = directory / (name + ".img")
+        from_baseline = baseline is not None and name in WRITABLE_NAMES
         if (record["file"] != path.name or record["serial"] != "op-" + name or
-                record["bytes"] != path.stat().st_size or "," in str(path)):
+                (not from_baseline and record["bytes"] != path.stat().st_size) or "," in str(path)):
             raise ValueError(f"invalid private retail provider: {name}")
-        args.extend(["-drive", f"file={path},format=raw,if=none,id=retail{index},snapshot=on",
+        fmt, snapshot = 'raw', 'on'
+        if overlays is not None and name in WRITABLE_NAMES:
+            if from_baseline:
+                path, size = baseline[name]
+                if size != record['bytes']:
+                    raise ValueError(f'baseline provider capacity differs from retail image: {name}')
+                fmt = 'qcow2'
+            backing = path
+            path = Path(overlays).resolve() / (name + '.qcow2')
+            if ',' in str(path) or ',' in str(backing):
+                raise ValueError('retail provider paths must not contain commas')
+            # qemu-img create can overwrite an existing image. Refuse before
+            # invoking it, including aliases back into the saved baseline.
+            if path.exists() or path.is_symlink():
+                raise ValueError(f'private retail overlay already exists: {path}')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(['qemu-img', 'create', '-f', 'qcow2', '-F', fmt,
+                            '-b', str(backing), str(path)], check=True, capture_output=True)
+            fmt, snapshot = 'qcow2', 'off'  # Override run.sh's global -snapshot for these overlays only.
+        args.extend(["-drive", f"file={path},format={fmt},if=none,id=retail{index},snapshot={snapshot}",
                      "-device", f"virtio-blk-pci,drive=retail{index},serial=op-{name}"])
     return args
+
+
+def save_baseline(destination, run_dir, image, firmware, marker, *, status, shutdown):
+    """Publish flattened providers only after successful observation and clean QEMU exit."""
+    if status != 'ok' or not shutdown:
+        raise ValueError('--save-baseline refused: run failed or clean guest shutdown was not observed')
+    terminal = run_dir / 'terminal.txt'
+    if not terminal.is_file() or not marker or marker not in terminal.read_text():
+        raise ValueError(f'--save-baseline refused: marker {marker!r} not seen in terminal.txt')
+    source = image.parent / 'source.txt'
+    if not source.is_file() or not source.read_text().strip():
+        raise ValueError(f'--save-baseline requires image provenance: {source}')
+    destination = Path(destination).expanduser().resolve()
+    if destination.exists():
+        raise ValueError(f'--save-baseline refuses existing destination: {destination}')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.s24-baseline-', dir=destination.parent) as tmp:
+        stage = Path(tmp) / 'baseline'
+        stage.mkdir()
+        providers = {}
+        for name in WRITABLE_NAMES:
+            path = run_dir / 'retail-overlays' / (name + '.qcow2')
+            target = stage / path.name
+            subprocess.run(['qemu-img', 'convert', '-f', 'qcow2', '-O', 'qcow2',
+                            str(path), str(target)], check=True, capture_output=True)
+            info = json.loads(subprocess.run(['qemu-img', 'info', '--output=json', str(target)],
+                                            check=True, capture_output=True, text=True).stdout)
+            providers[name] = dict(file=target.name, bytes=info['virtual-size'])
+        manifest = dict(version=1, source_run=str(run_dir.resolve()), image_source=source.read_text(),
+                        firmware=str(Path(firmware).expanduser().resolve()),
+                        date=datetime.now(timezone.utc).isoformat(), marker=marker, providers=providers)
+        (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        stage.rename(destination)
+
+
+def export_app_databases(sections, directory):
+    for name, section in (('app.db', 'app_db_base64'), ('app.db-journal', 'app_db_journal_base64')):
+        if section in sections:
+            try:
+                data = base64.b64decode(''.join(sections.pop(section).split()), validate=True)
+            except ValueError as error:
+                raise ValueError(f'invalid {name} export') from error
+            (directory / name).write_bytes(data)
 
 
 def iso_args(iso):
@@ -373,7 +645,7 @@ def result_sections(text, *, decode_trace=True):
     return sections
 
 
-def guest_status(exit_code, transcript, *, observer_required=False):
+def guest_status(exit_code, transcript, *, observer_required=False, launch_required=False):
     """Success requires bounded cleanup and an intact DTrace observation."""
     if exit_code:
         return f"guest script failed with exit {exit_code}; see setup.txt and results.log"
@@ -384,6 +656,10 @@ def guest_status(exit_code, transcript, *, observer_required=False):
     # Inspect observer stderr only: firmware text can mention unrelated errors,
     # and normal buffer-size notices do not invalidate the measurement.
     sections = result_sections(transcript, decode_trace=False)
+    if launch_required or 'lnc_kick' in sections:
+        result = launch_requester_result(sections.get('lnc_kick', ''))
+        if result['exit_status'] != 0 or not result['complete']:
+            return 'development launch requester failed or incomplete; see lnc_kick.txt and results.log'
     if observer_required or "observer" in sections:
         observation = sections.get("observer", "")
         if (not re.search(r"^observer-worker-status=0 phase=complete$", observation, re.M) or
@@ -509,19 +785,33 @@ def nodraw_config(a):
 
 
 def run(a):
+    try:
+        titles = storage_config(a)
+        baseline = load_baseline(a.baseline) if getattr(a, 'baseline', None) else None
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f'syscore_explore: {error}') from error
     no_draw = nodraw_config(a)
     mode, prog, launch_paths = launch_config(a)
     pad_steps = pad_config(a)
     observer = observer_config(a)
+    requester = launch_requester_config(a)
     native_pad = getattr(a, 'pad_native_trace', False)
     fw = Path(a.firmware).expanduser()
     img = Path(getattr(a, "image", None) or Path(a.out, "image", "openprospero.qcow2"))
     if not img.exists():
         raise SystemExit(f"syscore_explore: no {img}; run the image step first")
+    source_image = img  # Module preparation may replace the boot path with a private overlay.
     d = Path(a.out, "runs", a.label)
     shutil.rmtree(d, ignore_errors=True)
     iso_dir = d / "iso"
     iso_dir.mkdir(parents=True)
+    staged_titles = stage_title_apps(titles, iso_dir)
+    requester_conf = stage_launch_requester(requester, iso_dir)
+    if requester:
+        (d / 'lnc-kick-plan.json').write_text(json.dumps(dict(
+            title=requester['title'], at_uptime_seconds=requester['at'],
+            source=str(requester['path']), sha256=hashlib.sha256(requester['data']).hexdigest(),
+            identity='ASSUMED development requester, not a retail identity'), indent=2) + '\n')
     shutil.copy2(os.path.join(HERE, "syscore_guest.sh"), iso_dir / "guest.sh")
     shutil.copy2(os.path.join(HERE, "syscore_stacks.sh"), iso_dir / "stacks.sh")
     observer_conf = stage_observer(observer, iso_dir)
@@ -576,12 +866,16 @@ def run(a):
         config.write(f"PAD_SCRIPT={int(bool(pad_steps))}\n")
         config.write(f"PAD_NATIVE_TRACE={int(native_pad)}\n")
         config.write(observer_conf)
+        config.write(requester_conf)
+        if staged_titles:
+            config.write(f"TITLE_APPS={shlex.quote(staged_titles)}\n")
     iso = d / "guest.iso"
-    subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-o", str(iso), str(iso_dir)],
-                   check=True)
+    make_guest_iso(iso_dir, iso)
     storage = []
     if mode == "mini":
-        storage = retail_drives(getattr(a, "retail_dir", None) or Path(a.out, "image", "retail"))
+        overlays = d / 'retail-overlays' if baseline or getattr(a, 'save_baseline', None) else None
+        storage = retail_drives(getattr(a, "retail_dir", None) or Path(a.out, "image", "retail"),
+                                overlays=overlays, baseline=baseline)
     wait_free("boot")
     if a.module:
         img = prepare_module(img, iso, d, a.module, devfs_rules=True)
@@ -599,6 +893,7 @@ def run(a):
         capture_after_submit=getattr(a, "opgpu_capture_after_submit", None),
         capture_window=getattr(a, "opgpu_capture_window", None),
         capture_window_bytes=getattr(a, "opgpu_capture_window_bytes", None)) if no_draw else nullcontext()
+    shutdown = False
     with manager as backend, open(d / "console.log", "wb") as log:
         extras, kwargs = [], {}
         if backend:
@@ -632,12 +927,13 @@ def run(a):
             exited = c.expect(r"S24-GUEST-EXIT=(\d+)", max(0, deadline - time.monotonic()))
             ch.expect(r"=== end ===", 60)
             status = guest_status(int(exited.group(1)), ch.buf.decode("utf-8", "replace").replace("\r", ""),
-                                  observer_required=bool(observer))
+                                  observer_required=bool(observer), launch_required=bool(requester))
             if backend and backend.process.poll() is not None:
                 status = "opgpu backend exited during observation; see opgpu-backend.log"
             c.send("poweroff\r")
             c.expect(r"Uptime|Powering off|halted", 300)
             c.wait_exit(120)
+            shutdown = True
         except (TimeoutError, EOFError, RuntimeError, OSError) as e:
             status = f"{e!r} after {c.elapsed():.1f}s"
         finally:
@@ -651,8 +947,15 @@ def run(a):
     except ValueError as error:
         status = str(error) + "; see results.log"
         sections = result_sections(text, decode_trace=False)
+    try:
+        export_app_databases(sections, d)
+    except ValueError as error:
+        status = str(error) + '; see results.log'
     for name, body in sections.items():
         (d / f"{name}.txt").write_text(body)
+    if requester:
+        (d / 'lnc-kick-status.json').write_text(json.dumps(launch_requester_result(
+            sections.get('lnc_kick', '')), indent=2) + '\n')
     trace = sections.get("trace", "")
     (d / "gpu-ipc-summary.json").write_text(json.dumps(gpu_ipc_trace.summarize(
         trace), indent=2) + "\n")
@@ -673,6 +976,13 @@ def run(a):
             status = failure if status == "ok" else status + "; " + failure
     (d / "pad-ipmi-summary.json").write_text(json.dumps(pad_summary, indent=2) + "\n")
     gpu_capture.write_artifacts(trace, d, REPO)
+    if getattr(a, 'save_baseline', None):
+        try:
+            save_baseline(a.save_baseline, d, source_image, a.firmware,
+                          getattr(a, 'baseline_marker', None) or HOME_MARKER,
+                          status=status, shutdown=shutdown)
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            status = str(error)
     (d / "status.txt").write_text(status + "\n")
     print(f"run {a.label}: {status}; results in {d}")
     return 0 if status == "ok" else 1
@@ -694,8 +1004,23 @@ def main():
     r.add_argument("--label", required=True)
     r.add_argument("--image", type=Path, help="explicit existing private disk image (raw or qcow2)")
     r.add_argument("--retail-dir", type=Path, help="ADR-015 provider directory (default: <out>/image/retail)")
+    r.add_argument('--title-app', type=Path, action='append',
+                   help='copy kit pkg-stage to disposable /system_ex/app/<TITLE_ID>, refusing existing IDs '
+                        '(repeatable, mini only); baseline must exclude system_ex; supply again each run; '
+                        'a new baseline title is NOT auto-registered: requires existing registration or '
+                        'original DbRecovery/AppDb update; TITLE_ID comes from param.sfo')
+    r.add_argument('--launch-title', help='development LNC request for installed TITLE_ID or --title-app; mini only (ADR-014)')
+    r.add_argument('--launch-at', type=int, help='request at absolute guest monotonic uptime, seconds (0..86400); requires --launch-title')
+    r.add_argument('--lnc-kick', type=Path, default=os.environ.get('OP_LNC_KICK'),
+                   help='kit-built lnc_kick eboot.bin (default: OP_LNC_KICK); copied onto the private guest ISO')
+    r.add_argument('--save-baseline', type=Path,
+                   help='save all writable providers as standalone qcow2 after a successful run and clean shutdown; refuses existing DIR')
+    r.add_argument('--baseline', type=Path,
+                   help='start writable providers from private copy-on-write baseline overlays; mini only')
+    r.add_argument('--baseline-marker',
+                   help=f'literal required in terminal.txt with --save-baseline (default: {HOME_MARKER!r})')
     r.add_argument("--module", type=Path, help="boot a replacement orbis.ko using a private disk overlay")
-    r.add_argument("--pad-script", help="S24 test-only SECONDS:attach,SECONDS:press:ps,SECONDS:release:ps,...; buttons: cross,circle,up,right,down,left,ps")
+    r.add_argument("--pad-script", help="S24 test-only SECONDS:attach,SECONDS:press:ps,SECONDS:release:ps,...; 1..1024 steps; buttons: cross,circle,triangle,options,up,right,down,left,ps")
     r.add_argument("--pad-module", type=Path, help="test-only s24_pad_test.ko, required with --pad-script")
     r.add_argument("--pad-native-trace", action="store_true",
                    help="bounded pid-provider Pad/PSM/setup-page scalar probes; fingerprinted 11.00 ShellUI only")
@@ -755,6 +1080,8 @@ def main():
             nodraw_config(a)
             pad_config(a)
             observer_config(a)
+            launch_requester_config(a)
+            storage_config(a)
         except ValueError as error:
             ap.error(str(error))
     if a.private_lock:

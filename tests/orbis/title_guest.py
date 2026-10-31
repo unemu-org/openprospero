@@ -215,7 +215,8 @@ def command(jexec, experiment=EXPERIMENT, system_ready=False):
                'if [ -d /root/title/test-system ]; then\n'
                '        { [ ! -e /system ] || mv /system /root/title/system; } &&\n'
                '            mv /root/title/test-system /system; echo title-restore-rc=$?\n    fi')
-    return (COMMAND.replace("TITLE_SETUP", setup).replace("TITLE_RESTORE", restore)
+    storage = ('sh /root/orbis/regmgr_guest.sh library && ' if experiment == 'regmgr_library' else '')
+    return storage + (COMMAND.replace("TITLE_SETUP", setup).replace("TITLE_RESTORE", restore)
             .replace("JEXEC", jexec.replace('"$PWD"', "/app0"))
             .replace("WAIT", str(WAIT_S)).replace("'EXPERIMENT'", f"'{experiment}'")
             .replace("'END'", f"'{end_line(experiment)}'").replace("'DONE'", f"'{DONE}'"))

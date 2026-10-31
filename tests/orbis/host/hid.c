@@ -181,6 +181,90 @@ static void handle_cases(void) {
  current_file=&target;close_handle(&target);current_file=original;
  assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&request,0,&td)==EBADF);
 }
+struct restart_topology {
+ unsigned notifications;
+ struct sce_hid_pad_sample sample;
+};
+static void restart_notify(void *arg,const struct sce_hid_pad_sample *sample) {
+ struct restart_topology *topology=arg;
+ topology->notifications++;topology->sample=*sample;
+}
+static void restart_cases(void) {
+ struct handle *system_file=current_file;
+ struct sce_hid_registration add={UINT32_MAX,3,0};
+ struct sce_hid_port_request port={SCE_HID_PAD_KEY,0x10020000};
+ assert(!sce_hid_pad_set(&jail_a,true,0));
+ struct sce_hid_domain *domain=sce_hid_domain(&jail_a);
+ uint64_t generation=domain->current.generation,observer;
+ struct restart_topology topology={0};
+ assert(!sce_hid_pad_client_open(&jail_a,&observer));
+ assert(!sce_hid_pad_subscribe(&jail_a,observer,restart_notify,&topology));
+ assert(topology.notifications==1 && topology.sample.attached);
+ /* Final close, image detach before final close, and explicit unregister.
+  * Reuse the numeric PID with a different image to check stale authority. */
+ for(unsigned teardown=0;teardown<3;teardown++) {
+  struct sce_proc old_image={0},new_image={0};
+  struct proc old_proc={&vector,42,"old ShellUI",&old_image};
+  struct proc new_proc={&vector,42,"new ShellUI",&new_image};
+  struct thread old_td={.td_proc=&old_proc,.td_ucred=&cred};
+  struct thread new_td={.td_proc=&new_proc,.td_ucred=&cred};
+  struct handle old={0},replacement={0};
+  current_file=&old;assert(!sce_hid_open(&node,0,0,&old_td));
+  assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&add,0,&old_td));
+  uint32_t old_handle=(uint32_t)old_td.td_retval[0];
+  struct sce_hid_handle_request bind={42,old_handle,port.port};
+  current_file=system_file;
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+  if(teardown==0) close_handle(&old);
+  else if(teardown==1) {
+   sce_hid_detach(&old_image);
+   current_file=&old;
+   assert(sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&add,0,&new_td)==EBADF);
+  } else {
+   struct sce_hid_unregistration remove={3,old_handle};
+   current_file=&old;
+   assert(!sce_hid_ioctl(&node,SCE_HID_UNREGISTER,(void *)&remove,0,&old_td));
+  }
+  current_file=system_file;
+  bind.value=UINT32_MAX;
+  assert(sce_hid_ioctl(&node,SCE_HID_DISCONNECT_HANDLE,(void *)&bind,0,&td)==EBADF);
+  /* title9's SysCore cleanup is DISCONNECT_PORT, not physical detach. */
+  assert(!sce_hid_ioctl(&node,SCE_HID_DISCONNECT_PORT,(void *)&port,0,&td));
+  assert(domain->current.attached && domain->current.generation==generation);
+  assert(!domain->pad_ports[SCE_HID_PAD_PORTS] && topology.notifications==1);
+  current_file=&replacement;assert(!sce_hid_open(&node,0,0,&new_td));
+  assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&add,0,&new_td));
+  uint32_t new_handle=(uint32_t)new_td.td_retval[0];assert(new_handle>old_handle);
+  bind=(struct sce_hid_handle_request){42,new_handle,port.port};
+  current_file=system_file;
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_PORT,(void *)&port,0,&td));
+  assert(!sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td));
+  bind.handle=old_handle;
+  assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td)==EBADF);
+  /* A delayed old-fd destructor must leave the replacement bound. */
+  if(teardown!=0) close_handle(&old);
+  current_file=&replacement;
+  struct sce_hid_raw_sample samples[3];uint32_t key=0,conversion=0;
+  struct sce_hid_read_request read={.handle=new_handle,.samples=(uintptr_t)samples,
+   .count=3,.device_key=(uintptr_t)&key,.conversion=(uintptr_t)&conversion};
+  assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&new_td));
+  assert(new_td.td_retval[0]==1 && key==SCE_HID_PAD_KEY && !samples[0].buttons);
+  test_time_us++;assert(!sce_hid_pad_set(&jail_a,true,0x4000));
+  test_time_us++;assert(!sce_hid_pad_set(&jail_a,true,0));
+  assert(!sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&read,0,&new_td));
+  assert(new_td.td_retval[0]==2 && samples[0].buttons==0x4000 && !samples[1].buttons);
+  assert(samples[1].timestamp>samples[0].timestamp && topology.notifications==1);
+  close_handle(&replacement);
+  assert(domain->current.attached && domain->current.generation==generation);
+ }
+ /* Only an authored physical detach notifies topology subscribers. */
+ assert(!sce_hid_pad_set(&jail_a,false,0));
+ assert(topology.notifications==2 && !topology.sample.attached);
+ assert(!sce_hid_pad_client_close(&jail_a,observer));
+ current_file=system_file;
+ puts("hid process restart isolation PASS");
+}
 static void raw_cases(uint32_t base) {
  struct handle *original=current_file,other={0};
  struct sce_hid_registration add={UINT32_MAX,3,0};
@@ -587,6 +671,7 @@ int main(void) {
  raw_cases(0x10020000);
  raw_cases(0x10000000);
  raw_copyout_control_cases();
+ restart_cases();
  assert(!sce_hid_pad_set(&jail_a,true,SCE_HID_PAD_PS));
  assert(!sce_hid_ioctl(&node,SCE_HID_IDLE,(void *)&idle,0,&td) && idle_output[1]==0);
  test_time_us+=12;assert(!sce_hid_pad_set(&jail_a,true,0));

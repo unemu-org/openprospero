@@ -172,3 +172,12 @@ bounded allocator, token ownership and copy rollback as `0xc0288001`, over the c
 capacity; nonzero bounds give `EINVAL`. Placement over the whole capacity is ASSUMED. AV Capture
 Manager (NPXS21003) allocates 24 MiB this way before it sets its boot-status flag; without the ioctl it
 exited with `ENOTTY` and ShellUI's VideoRecording wait timed out.
+
+**Amendment 2026-10-31 (op-hdt.15, `docs/research/s28-budget.md`, `s28-launch.md`): budgets a game
+launch creates.** Orbis 568 creates a budget (ShellCore LncBudget for a gd title: nine kinds read with
+570(-2), then 568), 569 deletes it, 571 lets SysCore's spawn child join a created id, and 570/650 answer
+for created ids. Storage is bounded (16 slots, ids 4-19, ASSUMED), owned by the budget table; delete
+unlinks at once and reclaims when the last member leaves. The measured type-limit tables apply where they
+match; the rest is ASSUMED in the contracts. Syscall 675 (Reserve2mbPage) succeeds for amount 0 without
+reserving anything and refuses nonzero amounts (proper-path op-q8o.4); 648 records app states 1-8 per
+process. With these, SysCore's createApp spawns a game-category title (live S24 kick3).

@@ -22,7 +22,7 @@ struct sce_regmgr_policy {
 	const unsigned char *initial, *current;
 };
 
-/* Owner decision 2026-10-30: volatile current-value writes only. IDs reached
+/* Owner decision 2026-10-30: current-value admission (durable since 2026-10-31). IDs reached
  * by eula2 setup (s27-home.md); type/size/defaults remain in the policy.
  * Measured USER templates additionally carry compiler-bounded offsets. */
 static const uint32_t sce_regmgr_overlay_ids[] = {

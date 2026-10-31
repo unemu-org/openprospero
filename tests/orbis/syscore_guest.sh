@@ -18,6 +18,9 @@
 #   OBSERVER_AT  absolute DTrace monotonic guest uptime, seconds
 #   OBSERVER_TARGET exact process basename in this Sony jail
 #   OBSERVER_DURATION capture timeout, seconds (1..600)
+#   TITLE_APPS   validated TITLE_ID list of directory installs on /mnt/title-apps
+#   LAUNCH_TITLE opt-in development LNC request for an installed title
+#   LAUNCH_AT    absolute guest monotonic uptime in seconds (ADR-014 amendment)
 #
 # Output sections start with "=== <name> ===" lines; syscore_explore.py splits them into files.
 set -u
@@ -49,6 +52,9 @@ OPGPU_NO_DRAW=0
 PAD_SCRIPT=0
 PAD_NATIVE_TRACE=0
 OBSERVER=0
+TITLE_APPS=
+LAUNCH_TITLE=
+LAUNCH_AT=0
 . /mnt/s24.conf
 # Fail closed before any Sony prelaunch/supervisor process. Result text lives
 # in setup.txt; host labels/events/skipped packets/flips in opgpu-backend.log.
@@ -80,6 +86,72 @@ J=/jails/sony
 R=/tmp/s24          # host-side results
 W=/tmp/s24w         # the process's cwd and core directory (same path in the jail: nullfs of /)
 rm -rf $R $W; mkdir -p $R $W
+
+# Begin optional launch requester helpers.
+LNC_PID=
+lnc_worker() {
+    lnc_child=
+    lnc_phase=clock
+    lnc_finish() {
+        lnc_status=$?
+        trap - EXIT HUP INT TERM
+        if [ -n "$lnc_child" ]; then
+            kill -TERM "$lnc_child" 2>/dev/null || :
+            lnc_tries=0
+            while kill -0 "$lnc_child" 2>/dev/null && [ "$lnc_tries" -lt 30 ]; do
+                sleep 0.1; lnc_tries=$((lnc_tries+1))
+            done
+            kill -KILL "$lnc_child" 2>/dev/null || :
+            wait "$lnc_child" 2>/dev/null || :
+        fi
+        echo "lnc-kick-worker-status=$lnc_status phase=$lnc_phase"
+        : > "$R/lnc.done"
+    }
+    trap lnc_finish EXIT
+    trap 'echo lnc-kick-interrupted; exit 1' HUP INT TERM
+    lnc_command() {
+        (ulimit -f 8192; exec "$@") & lnc_child=$!
+        wait "$lnc_child"; lnc_command_status=$?
+        lnc_child=
+        return "$lnc_command_status"
+    }
+    echo "lnc-kick-config title=$LAUNCH_TITLE at=$LAUNCH_AT jail=sony"
+    # Use the same monotonic clock as the observer, independent of wall-clock setup.
+    lnc_command timeout -k 2 10 dtrace -qn \
+        'BEGIN { printf("%d\n", timestamp / 1000000000); exit(0); }' \
+        > "$R/lnc-clock.txt" || exit 1
+    read -r lnc_now < "$R/lnc-clock.txt"
+    case $lnc_now in ''|*[!0-9]*) echo lnc-kick-clock-invalid; exit 1 ;; esac
+    echo "lnc-kick-clock uptime_seconds=$lnc_now"
+    lnc_phase=scheduled
+    lnc_delay=$((LAUNCH_AT-lnc_now))
+    while [ "$lnc_delay" -gt 0 ]; do
+        sleep 1; lnc_delay=$((lnc_delay-1))
+    done
+    lnc_phase=installed
+    if [ ! -f "$J/system_ex/app/$LAUNCH_TITLE/eboot.bin" ] &&
+        [ ! -f "$J/user/app/$LAUNCH_TITLE/eboot.bin" ]; then
+        echo 'lnc-kick-target-missing: supply --title-app or an installed title'; exit 1
+    fi
+    lnc_phase=calling
+    # As in title_guest.py: jexec execs only the requester. The target eboot is
+    # never executed here; original libSceLncUtil IPC asks ShellCore to launch it.
+    lnc_rc=0
+    lnc_command timeout -k 2 60 jexec -d /lnc_kick sony /lnc_kick/eboot.bin \
+        < /dev/null || lnc_rc=$?
+    echo "lnc-kick-exit-status=$lnc_rc"
+    [ "$lnc_rc" = 0 ] || exit 1
+    lnc_phase=complete
+    exit 0
+}
+lnc_cleanup() {
+    if [ -n "$LNC_PID" ]; then
+        if [ ! -f "$R/lnc.done" ]; then kill -TERM "$LNC_PID" 2>/dev/null || :; fi
+        wait "$LNC_PID" 2>/dev/null || :
+        LNC_PID=
+    fi
+}
+# End optional launch requester helpers.
 
 # Begin optional observer helpers. No commands run unless OBSERVER=1.
 # A private worker owns one bounded timeout process at a time. Its TERM trap
@@ -248,12 +320,20 @@ for w in $WORKAROUNDS; do
 	esac
 done
 if [ "$LAUNCH" = mini ]; then
-    sh /mnt/retail-storage.sh || exit 1
+    TITLE_APPS="$TITLE_APPS" sh /mnt/retail-storage.sh || exit 1
 else
     sh /mnt/identity.sh /system_data || exit 1
 fi
 ls -la $J/dev | head -40
 JID=$(jls -j sony jid)
+if [ -n "$LAUNCH_TITLE" ]; then
+    # A fixed backing path is the narrowly scoped ASSUMED authinfo policy key.
+    # Keep helper and config off the firmware's read-only system_ex provider.
+    mkdir -p "$J/lnc_kick" &&
+        cp -f /mnt/lnc_kick/eboot.bin "$J/lnc_kick/eboot.bin" &&
+        cp -f /mnt/lnc_kick/title_id "$J/lnc_kick/title_id" &&
+        chmod 555 "$J/lnc_kick/eboot.bin" || exit 1
+fi
 PAD_PID=
 PAD_LOADED=0
 PAD_NATIVE_PID=
@@ -276,7 +356,7 @@ pad_cleanup() {
     fi
 }
 if [ "$PAD_SCRIPT" = 1 ]; then
-    trap 'observer_cleanup; pad_native_cleanup; pad_cleanup' EXIT
+    trap 'lnc_cleanup; observer_cleanup; pad_native_cleanup; pad_cleanup' EXIT
     trap 'exit 1' HUP INT TERM
     kldload /mnt/s24_pad_test.ko || exit 1
     PAD_LOADED=1
@@ -284,8 +364,8 @@ if [ "$PAD_SCRIPT" = 1 ]; then
     [ "${pad_bound%%:*}" = "$JID" ] || { echo 'ERROR: pad jail binding mismatch'; exit 1; }
     echo "pad-module-bound jid=$JID initial=$pad_bound"
 fi
-if [ "$PAD_NATIVE_TRACE" = 1 ] || [ "$OBSERVER" = 1 ]; then
-    trap 'observer_cleanup; pad_native_cleanup; pad_cleanup' EXIT
+if [ "$PAD_NATIVE_TRACE" = 1 ] || [ "$OBSERVER" = 1 ] || [ -n "$LAUNCH_TITLE" ]; then
+    trap 'lnc_cleanup; observer_cleanup; pad_native_cleanup; pad_cleanup' EXIT
     trap 'exit 1' HUP INT TERM
 fi
 DRAIN_PIDS=$(pgrep -j sony -f -x '/bin/cat -u')
@@ -704,6 +784,9 @@ if [ "$PAD_SCRIPT" = 1 ]; then
     export PAD_START JID R
 fi
 jexec -d $W sony $PROG > $R/out.txt 2>&1 < /dev/null & P=$!
+if [ -n "$LAUNCH_TITLE" ]; then
+    lnc_worker > "$R/lnc_kick.txt" 2>&1 & LNC_PID=$!
+fi
 if [ "$OBSERVER" = 1 ]; then
     observer_worker > "$R/observer-worker.txt" 2>&1 & OBSERVER_PID=$!
 fi
@@ -797,6 +880,11 @@ if [ "$OBSERVER" = 1 ]; then
     observer_export
 fi
 
+if [ -n "$LAUNCH_TITLE" ]; then
+    lnc_cleanup
+    echo '=== lnc_kick ==='
+    cat "$R/lnc_kick.txt"
+fi
 echo "=== final ==="
 snap final
 if [ "$LAUNCH" = mini ]; then
@@ -899,6 +987,19 @@ fi
 [ "$left" -eq 0 ] || teardown_status=1
 echo "teardown-status=$teardown_status"
 # End bounded teardown.
+# Export stable directory-install evidence after all Sony writers have stopped.
+# Keep the existing 40-entry cap everywhere else.
+for entry in system-ex-app:/system_ex/app user-app:/user/app user-appmeta:/user/appmeta mms:/system_data/priv/mms; do
+    echo "=== ${entry%%:*} ==="
+    directory="$J${entry#*:}"
+    if [ -e "$directory" ]; then find "$directory" -ls 2>&1; else echo absent; fi
+done
+for entry in app_db_base64:app.db app_db_journal_base64:app.db-journal; do
+    database="$J/system_data/priv/mms/${entry#*:}"
+    [ -f "$database" ] || continue
+    echo "=== ${entry%%:*} ==="
+    b64encode -r - < "$database" || exit 1
+done
 # Export only after cleanup. A full UI run produces hundreds of MiB of
 # repetitive trace; raw UART export used to exhaust the host deadline before
 # cleanup was even attempted. The driver restores the exact trace.txt bytes.

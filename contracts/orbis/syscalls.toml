@@ -1994,18 +1994,21 @@ class = "sony"
 # initial reads and NonSys NP token equality. Owner-reviewed immutable fresh-boot policy:
 # runtime/policies/regmgr.toml. ASSUMED missing-ID/type errors and unsupported ops;
 # docs/research/t2-regmgr.md, Kernel step 1. Owner decision 2026-10-30:
-# bounded, in-memory current-value overlay per Sony jail tree for seven reached
+# bounded current-value overlay per Sony jail tree for seven reached
 # integer settings and 216 measured USER templates across 16 slots (op-hdt.10);
-# typed int/string/binary currents, immutable InitVals, no persistence (op-hdt.9).
+# typed int/string/binary currents and immutable InitVals. Owner approved 2026-10-31:
+# durable two-generation CRC store on system_data (op-hdt.9), loaded before readiness.
+# Native EAGAIN before mount; EIO for corrupt stores or uncertain commit durability.
+# docs/research/s28-regmgr-persist.md; disk format and error mapping ASSUMED.
 # Marker USER currents remain unavailable until written. Setter size/error/commit
 # rules are provisional. docs/research/s27-home.md and docs/research/s27-user.md.
-# READ op 0x11 IsInitOK: result-word readiness of the available immutable policy;
+# READ op 0x11 IsInitOK: result-word readiness, now gated by persistent store load;
 # zero ready status is our policy. docs/research/t3-system-error-dialog.md.
 status = "partial"
 proto = "int orbis_regmgr_call(int op, int id, _Out_opt_ int *result, _Inout_opt_ void *value, size_t len);"
 overrides_freebsd = true
 override_reason = "Sony's regmgr_call; stable/15 gives 532 to wait6 (Sony range from 532, chapter 03)"
-test = "tests/orbis/images/regmgr.c#Orbis volatile registry overlay"
+test = "tests/orbis/images/regmgr.c#Orbis persistent registry overlay"
 
 [[syscall]]
 nr = 533
@@ -2375,10 +2378,10 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.BVafm-M0
 class = "sony"
 overrides_freebsd = true
 override_reason = "Sony budget ABI replaces FreeBSD funlinkat only in the Orbis table (t2-budgets.md)."
-# READ create is T3; T2 returns EOPNOTSUPP with a one-shot diagnostic. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+# READ ShellCore nine-kind gd and mini-syscore system creates; reporting only. ASSUMED 16 slots, ids 4..19, name <=31 bytes, EINVAL validation, EACCES non-system (avoids EPERM retry), ENOMEM capacity; sorted requested kinds, measured type flags, requested limits, zero used. See docs/research/s28-budget.md.
 status = "partial"
 proto = "int orbis_budget_create(_In_z_ const char *name, int ptype, _In_ const void *entries, int count, _Out_ void *granted);"
-test = "tests/orbis/images/budget.c#568 create returns EOPNOTSUPP"
+test = "tests/orbis/images/budget.c#568 creates ShellCore nine-kind budget with bounded aliased granted output"
 
 [[syscall]]
 nr = 569
@@ -2387,10 +2390,10 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.vs+KPSoE
 class = "sony"
 overrides_freebsd = true
 override_reason = "Sony budget ABI replaces FreeBSD copy_file_range only in the Orbis table (t2-budgets.md)."
-# READ delete is T3; T2 returns EOPNOTSUPP with a one-shot diagnostic. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+# READ ShellCore destructor / SysCore mdbg delete; table-owned until 569 or jail teardown. ASSUMED system-only EPERM, default EPERM, missing ESRCH; delete unlinks while members retain identity, slot reused after final hold. Creator exit does not delete. See docs/research/s28-budget.md.
 status = "partial"
 proto = "int orbis_budget_delete(int id);"
-test = "tests/orbis/images/budget.c#569 delete returns EOPNOTSUPP"
+test = "tests/orbis/images/budget.c#569 deletes after last child exit and removes created lookup and join"
 
 [[syscall]]
 nr = 570
@@ -2399,7 +2402,7 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.85QMKsnn
 class = "sony"
 overrides_freebsd = true
 override_reason = "Sony budget ABI replaces FreeBSD __sysctlbyname only in the Orbis table (t2-budgets.md)."
-# MEASURED 24-byte kind/flag,limit,used entries; truncation; -1 ESRCH. Used snapshots ASSUMED; reporting only. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+# MEASURED 24-byte kind/flag,limit,used entries; truncation; -1 ESRCH. READ callers need created lookup; ASSUMED sorted requested kinds only (8/9 absent for gd), type flags, used zero; deleted ids ESRCH. Reporting only, no live accounting. See docs/research/s28-budget.md. Used snapshots ASSUMED; reporting only. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
 status = "partial"
 proto = "int orbis_budget_get(int id, _Out_ void *entries, _Inout_ int *count);"
 test = "tests/orbis/images/budget.c#570 returns every measured system and limit table word"
@@ -2411,7 +2414,7 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.nzuKTmqQ
 class = "sony"
 overrides_freebsd = true
 override_reason = "Sony budget ABI replaces FreeBSD shm_open2 only in the Orbis table (t2-budgets.md)."
-# READ SysCore joins inherited budget before exec. T2 own membership only; foreign existing EPERM and absent ESRCH ASSUMED. ADR-013 amendment. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+# READ SysCore/mini-syscore children join created ids before exec. INFERENCE type follows join immediately for 610/kind-4 affinity. ASSUMED own or non-title type-2 to live created budget only; other existing EPERM, absent/deleted ESRCH, atomic join/delete; explicit identity survives fork/exec. Proposed ADR amendment in docs/research/s28-budget.md. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
 status = "partial"
 proto = "int orbis_budget_set(int id);"
 test = "tests/orbis/images/budget.c#571 assignment in child survives exec"
@@ -3005,7 +3008,10 @@ nr = 648
 name = "app_state_change"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x22f0]"   # stub @0x22f0 (no export)
 class = "sony"
-status = "missing"
+# READ libkernel_sys +0x1ee90 accepts 1..8; SysCore callers enumerated in docs/research/s28-launch.md. ASSUMED system-only per-image last-state and paired active bits; no retail readback ABI established.
+proto = "int orbis_app_state_change(int state);"
+status = "partial"
+test = "tests/orbis/images/launch.c"
 
 [[syscall]]
 nr = 649
@@ -3021,7 +3027,7 @@ nr = 650
 name = "budget_get_ptype_of_budget"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.4P1e01mbenA"   # no stub; export 4P1e01mbenA reaches only syscall 650
 class = "sony"
-# MEASURED 650(0)=2; jail-tree table. Other defaults and absent-id ESRCH ASSUMED. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+# MEASURED 650(0)=2; READ SysCore queries created ids after last process exit. Jail-tree defaults + live created table; return ptype in rax. ASSUMED defaults, visibility, deleted/absent ESRCH; see docs/research/s28-budget.md. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
 status = "partial"
 proto = "int orbis_budget_get_ptype_of_budget(int id);"
 test = "tests/orbis/images/budget.c#650 returns system budget type two"
@@ -3222,7 +3228,10 @@ nr = 675
 name = "reserve_2mb_page"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2610]"   # stub @0x2610 (no export)
 class = "sony"
-status = "missing"
+# READ SysCore +0x1f5bb..+0x1f763 calls even for zero; modes are two bits. ASSUMED system-only, zero-only bound; nonzero EOPNOTSUPP (no physical reservation). See docs/research/s28-launch.md.
+proto = "int orbis_reserve_2mb_page(uint64_t amount, int mode);"
+status = "partial"
+test = "tests/orbis/images/launch.c"
 
 [[syscall]]
 nr = 676

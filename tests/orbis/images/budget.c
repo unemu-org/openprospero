@@ -6,7 +6,9 @@
 #define ESRCH 3
 #define EPERM 1
 #define EFAULT 14
-#define EOPNOTSUPP 45
+#define EACCES 13
+#define ENOMEM 12
+#define ENAMETOOLONG 63
 static int fails;
 static unsigned char child_stack[65536] __attribute__((aligned(16)));
 extern i64 fork_child(i64, i64, void *, int (*)(void *), void *);
@@ -113,7 +115,7 @@ static int pipe_pair(int fds[2]) {
     if(carry) return 0;
     fds[0]=(int)nr; fds[1]=(int)second; return 1;
 }
-struct child_args { int assign, fd, writefd; i64 id; };
+struct child_args { int assign, fd, writefd; i64 id; int created, type; };
 static int child(void *arg) {
     struct child_args *a=arg;
     int f; char go;
@@ -122,19 +124,32 @@ static int child(void *arg) {
         if(sc6(3,a->fd,(i64)&go,1,0,0,0,&f)!=1 || f) return 80;
         sc6(6,a->fd,0,0,0,0,0,&f);
     }
-    if(call(609,0)!=a->id) return 81; /* fork copied membership */
+    if(!a->created && call(609,0)!=a->id) return 81; /* fork copied membership */
     if(a->assign && call(571,a->id)!=0) return 82;
-    char *args[]={"budget",a->assign?"after-set":"after-default",0};
+    char idtext[12], typetext[2]={(char)('0'+a->type),0};
+    int len=0; i64 v=a->id;
+    do { idtext[len++]=(char)('0'+v%10); v/=10; } while(v);
+    idtext[len]=0;
+    for(int i=0;i<len/2;i++) { char c=idtext[i]; idtext[i]=idtext[len-1-i]; idtext[len-1-i]=c; }
+    if(a->created) {
+        int n=11; u64 buf[11][3];
+        if(call(609,0)!=a->id || call(610,-1)!=a->type) return 84;
+        if(sc6(570,a->id,(i64)buf,(i64)&n,0,0,0,&f) || f) return 85;
+        int mask=0;
+        for(int i=0;i<n;i++) if((unsigned)buf[i][0]==4 && buf[i][1]==(a->type==2?0xc0:0x3f)) mask=1;
+        if(!mask) return 86;
+    }
+    char *args[]={"budget",a->created?"after-created":a->assign?"after-set":"after-default",idtext,typetext,0};
     char *env[]={0};
     sc6(59,(i64)"/root/orbis/budget",(i64)args,(i64)env,0,0,0,&f);
     return 83;
 }
-static int spawn(int assign, i64 nr, int flags, i64 id) {
+static int spawn_type(int assign, i64 nr, int flags, i64 id, int created, int type) {
     int f, status=-1, fd[2]={-1,-1}; char go='x';
     /* RFCFDG deliberately starts with no descriptors; its shared-VM child
      * can proceed immediately using this stack-resident argument block. */
     if(!(flags&0x1000) && !pipe_pair(fd)) return 0;
-    struct child_args a={assign,fd[0],fd[1],id};
+    struct child_args a={assign,fd[0],fd[1],id,created,type};
     i64 pid=fork_child(nr,flags,child_stack+sizeof(child_stack),child,&a);
     if(pid<0) {
         if(fd[0]>=0) { sc6(6,fd[0],0,0,0,0,0,&f); sc6(6,fd[1],0,0,0,0,0,&f); }
@@ -148,11 +163,77 @@ static int spawn(int assign, i64 nr, int flags, i64 id) {
     i64 r=sc6(7,pid,(i64)&status,0,0,0,0,&f);
     return !f && r==pid && status==0;
 }
+static int spawn(int assign, i64 nr, int flags, i64 id) {
+    return spawn_type(assign,nr,flags,id,0,2);
+}
+static i64 create(const char *name,int type,u64 req[][3],int n,void *granted) {
+    int f; i64 r=sc6(568,(i64)name,type,(i64)req,n,(i64)granted,0,&f);
+    return f?-r:r;
+}
+static void created_budgets(void) {
+    const int kinds[]={1,2,3,4,10,5,6,11,7};
+    u64 req[10][3],buf[11][3]; int f,n;
+    for(int i=0;i<9;i++) { req[i][0]=kinds[i]; req[i][1]=retail[1][kinds[i]-1][1]; req[i][2]=0; }
+    for(int j=0;j<3;j++) req[9][j]=0xa5a5a5a5a5a5a5a5UL;
+    i64 id=create("authored-gd",0,req,9,req);
+    int valid=id>=4;
+    for(int i=0;i<9;i++) if(req[i][0]!=retail[1][kinds[i]-1][0] || req[i][2]) valid=0;
+    for(int j=0;j<3;j++) if(req[9][j]!=0xa5a5a5a5a5a5a5a5UL) valid=0;
+    n=11;
+    if(sc6(570,id,(i64)buf,(i64)&n,0,0,0,&f) || f || n!=9 || call(650,id)!=0) valid=0;
+    for(int i=0,j=0;i<11;i++) if(i!=7 && i!=8) {
+        for(int k=0;k<3;k++) if(buf[j][k]!=retail[1][i][k]) valid=0;
+        j++;
+    }
+    n=1; if(sc6(570,id,(i64)buf,(i64)&n,0,0,0,&f) || f || n!=1) valid=0;
+    check(valid,"568 creates ShellCore nine-kind budget with bounded aliased granted output");
+    if(id<0) return;
+    check(spawn_type(1,251,0x1030,id,1,0) && call(609,0)==0,
+          "571 created game join updates pre-exec type and kind-four mask and survives exec");
+    check(call(650,id)==0 && call(569,id)==0 && call(650,id)==-ESRCH && call(571,id)==-ESRCH,
+          "569 deletes after last child exit and removes created lookup and join");
+    n=11; i64 r=sc6(570,id,(i64)buf,(i64)&n,0,0,0,&f);
+    check(f && r==ESRCH && call(569,id)==-ESRCH && call(569,0)==-EPERM,
+          "569 deleted id is ESRCH and default budget cannot be deleted");
+    for(int i=0;i<11;i++) for(int j=0;j<3;j++) buf[i][j]=retail[3][i][j];
+    i64 system=create("authored-system",2,buf,n,buf);
+    check(system>=4 && spawn_type(1,251,0x1030,system,1,2) && call(569,system)==0,
+          "568 mini-syscore limit-count create and RFCFDG child join exec work together");
+    int good=1;
+    if(create("bad",-1,req,9,0)!=-EINVAL || create("bad",4,req,9,0)!=-EINVAL ||
+       create("bad",0,req,0,0)!=-EINVAL || create("bad",0,req,12,0)!=-EINVAL ||
+       create((void *)1,0,req,9,0)!=-EFAULT || create("bad",0,(void *)1,9,0)!=-EFAULT ||
+       create("bad",0,req,9,(void *)1)!=-EFAULT) good=0;
+    char longname[32]; for(int i=0;i<32;i++) longname[i]='x';
+    if(create(longname,0,req,9,0)!=-ENAMETOOLONG) good=0;
+    u64 old=req[0][0]; req[0][0]=req[1][0];
+    if(create("duplicate",0,req,9,0)!=-EINVAL) good=0; req[0][0]=old;
+    check(good,"568 rejects invalid type count kinds names and user pointers without leaking slots");
+    i64 ids[16]; int made=0;
+    for(int i=0;i<16;i++) { ids[i]=create("capacity",0,req,9,0); if(ids[i]>=4) made++; }
+    good=made==16 && create("full",0,req,9,0)==-ENOMEM;
+    if(made==16) {
+        if(call(569,ids[3])) good=0;
+        i64 replacement=create("reuse",0,req,9,0);
+        if(replacement!=ids[3]) good=0;
+        ids[3]=replacement;
+    }
+    for(int i=0;i<16;i++) if(ids[i]>=4 && call(569,ids[i])) good=0;
+    check(good,"568 bounded capacity returns ENOMEM and 569 releases slots for reuse");
+}
 int main(long *ap) {
     char **argv=(char **)(ap+1);
     const char *mode=ap[0]>1?argv[1]:"title";
     int f;
     i64 id=call(609,0);
+    if(same(mode,"after-created")) {
+        i64 expected=0;
+        if(ap[0]!=4) return 90;
+        for(const char *s=argv[2];*s;s++) expected=expected*10+*s-'0';
+        int type=argv[3][0]-'0';
+        return !(id==expected && call(610,-1)==type && call(650,id)==type &&
+                 create("denied",0,0,1,0)==-EACCES && call(569,id)==-EPERM);
+    }
     if(same(mode,"after-set"))
         return !(id==0 && call(610,-1)==2 && call(650,id)==2);
     if(same(mode,"after-default"))
@@ -162,6 +243,8 @@ int main(long *ap) {
               "unassigned title keeps policy default type and separate budget");
         check(call(571,0)==-EPERM && call(609,0)==id,
               "571 denies joining another existing budget with EPERM");
+        check(create("denied",0,0,1,0)==-EACCES && call(569,0)==-EPERM,
+              "568 title create is EACCES without wrapper retries and 569 title delete is EPERM");
         return fails;
     }
     u64 untouched[2]={0xa5a5a5a5a5a5a5a5UL,0xa5a5a5a5a5a5a5a5UL};
@@ -193,9 +276,6 @@ int main(long *ap) {
     check(spawn(1,251,0x1030,id), "SysCore RFCFDG RFMEM spawn budget survives exec");
     check(spawn(0,2,0,id) && call(609,0)==0,
           "child assignment leaves parent identity unassigned");
-    check(call(568,0)==-EOPNOTSUPP && call(568,1)==-EOPNOTSUPP,
-          "568 create returns EOPNOTSUPP");
-    check(call(569,0)==-EOPNOTSUPP && call(569,0)==-EOPNOTSUPP,
-          "569 delete returns EOPNOTSUPP");
+    created_budgets();
     return fails;
 }

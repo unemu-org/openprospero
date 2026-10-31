@@ -1,6 +1,6 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * Reporting-only budgets: docs/research/t2-budgets.md (op-mol.13).
+ * Reporting budgets: t2-budgets.md (op-mol.13), s28-budget.md (op-hdt.15).
  */
 #ifndef _COMPAT_SCE_SCE_BUDGET_H_
 #define _COMPAT_SCE_SCE_BUDGET_H_

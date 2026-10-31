@@ -20,6 +20,7 @@
 #include <sys/sx.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/syslog.h>
 #include <sys/ucred.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -855,6 +856,12 @@ out:
 	if (error != 0)
 		sce_unsupported(td, "nmount", "%s %s -> %s flags %#x: error %d",
 		    opts->type, opts->from, opts->path, uap->flags, error);
+	else
+		/* Successful iov-only systrace records cannot identify app0's
+		 * backing tree. These are the validated, kernel-owned options. */
+		log(LOG_INFO, "sce: pid %d (%s): nmount %s %s -> %s flags %#x: ok\n",
+		    td->td_proc->p_pid, td->td_proc->p_comm, opts->type,
+		    opts->from, opts->path, uap->flags);
 	free(opts, M_TEMP);
 	return (error);
 }

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause
- * op-hdt.8: raw registry policy and volatile overlay checks in the Sony jail.
+ * op-hdt.8: raw registry policy and persistent overlay checks in the Sony jail.
  * Expectations come solely from the owner-reviewed policy, never a console dump.
  */
 #include "sce_test.h"
@@ -10,6 +10,7 @@ typedef u64 uint64_t;
 #include <compat/sce/sce_regmgr.h>
 #include <compat/sce/sce_regmgr_policy.h>
 #include "regmgr_user_fixture.h"
+#include "regmgr_persist_fixture.h"
 static int fails;
 
 static void check(int ok, const char *name)
@@ -52,13 +53,27 @@ static unsigned user_call(void *ctx, unsigned op, unsigned id, void *value, unsi
         0xffffffffU : result[1];
 }
 
-int main(void)
+int main(long *ap)
 {
+    int argc = (int)ap[0];
+    char **argv = (char **)(ap + 1);
+    if (argc == 2 && (argv[1][0] == 's' || argv[1][0] == 'v')) {
+        int ok = regpersist_fixture(user_call, 0, argv[1][0] == 's');
+        out(ok ? "registry persistence fixture PASS\n" : "registry persistence fixture FAIL\n");
+        return !ok;
+    }
+    if (argc == 2 && (argv[1][0] == 'n' || argv[1][0] == 'e')) {
+        uint32_t status = 0x5a5a5a5a;
+        int cf;
+        i64 rc = sc6(532, 0x11, 0, (i64)&status, 0, 0, 0, &cf);
+        /* Native FreeBSD EAGAIN=35: readiness must not publish success. */
+        return !(cf && rc == (argv[1][0] == 'n' ? 35 : 5) && status == 0x5a5a5a5a);
+    }
     struct reguser_snapshot snapshot;
     unsigned char buf[SCE_REGMGR_MAX_SIZE + 32];
     uint32_t saved[SCE_REGMGR_OVERLAY_KEYS] = {0};
     check(call(0x11, 0, 0, 0, 0) && call(0x11, 0, 0, 0, 0),
-          "532 IsInitOK reports available immutable policy through result word");
+          "532 IsInitOK reports loaded registry store through result word");
     int ok = 1;
     for (unsigned i = 0; i < SCE_REGMGR_OVERLAY_KEYS; i++)
         ok &= call(2, sce_regmgr_overlay_ids[i], &saved[i], 4, 0);
@@ -76,7 +91,7 @@ int main(void)
             ok &= untouched(buf, 16) && untouched(buf + 16 + p->size, sizeof buf - 16 - p->size);
         }
     }
-    check(ok, "532 immutable initials and baseline or existing volatile currents with guards");
+    check(ok, "532 immutable initials and baseline or existing persistent currents with guards");
     ok = 1;
     for (unsigned i = 0; i < SCE_REGMGR_OVERLAY_KEYS; i++) {
         uint32_t id = sce_regmgr_overlay_ids[i], value = 0x12345678U + i, initial = 0;
@@ -91,7 +106,7 @@ int main(void)
         ok &= call(7, id, &initial, 4, 0) && p && same((unsigned char *)&initial, p->initial, 4);
         ok &= call(1, id, &saved[i], 4, 0); /* Restore the jail's pre-test current. */
     }
-    check(ok, "532 seven volatile integer writes read back and preserve immutable initials");
+    check(ok, "532 seven persistent integer writes read back and preserve immutable initials");
     ok = 1;
     const unsigned lengths[] = {0, 3, 8};
     for (unsigned i = 0; i < 3; i++) {
@@ -125,6 +140,6 @@ int main(void)
     check(ok, "532 unapproved writes and unknown USER fields remain errors");
     check(reguser_exercise(user_call, 0, &snapshot),
           "532 two typed USER slots read back, retain initials, reject faults and restore currents");
-    check(fails == 0, "Orbis volatile registry overlay");
+    check(fails == 0, "Orbis persistent registry overlay");
     return fails != 0;
 }

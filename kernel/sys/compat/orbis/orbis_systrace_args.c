@@ -1928,6 +1928,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 5;
 		break;
 	}
+	/* orbis_app_state_change */
+	case 648: {
+		struct orbis_app_state_change_args *p = params;
+		iarg[a++] = p->state; /* int */
+		*n_args = 1;
+		break;
+	}
 	/* dynlib_get_obj_member */
 	case 649: {
 		struct dynlib_get_obj_member_args *p = params;
@@ -1985,6 +1992,14 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = p->max; /* size_t */
 		uarg[a++] = (intptr_t)p->count; /* size_t * */
 		*n_args = 3;
+		break;
+	}
+	/* orbis_reserve_2mb_page */
+	case 675: {
+		struct orbis_reserve_2mb_page_args *p = params;
+		uarg[a++] = p->amount; /* uint64_t */
+		iarg[a++] = p->mode; /* int */
+		*n_args = 2;
 		break;
 	}
 	default:
@@ -5175,6 +5190,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_app_state_change */
+	case 648:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* dynlib_get_obj_member */
 	case 649:
 		switch (ndx) {
@@ -5270,6 +5295,19 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "userland size_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_reserve_2mb_page */
+	case 675:
+		switch (ndx) {
+		case 0:
+			p = "uint64_t";
+			break;
+		case 1:
+			p = "int";
 			break;
 		default:
 			break;
@@ -6392,6 +6430,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* orbis_app_state_change */
+	case 648:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* dynlib_get_obj_member */
 	case 649:
 		if (ndx == 0 || ndx == 1)
@@ -6424,6 +6467,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* dynlib_get_list2 */
 	case 659:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_reserve_2mb_page */
+	case 675:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

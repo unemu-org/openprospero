@@ -339,3 +339,15 @@ the 64-byte reply returns ShellUI's own stack bytes on retail; with stale server
 the canary in the VM. Live S24 2026-10-30 (home2e): after "Your PS4 is Ready" and Start Now the
 original ShellUI shows the login screen and then the home screen with User1, and ShellCore runs its
 media-enable sequence (InitializeExternalHddManager) as on retail.
+
+**Amendment 2026-10-31 (op-hdt.23, `docs/research/s28-ipmi-concurrent.md`): sync IPMI calls from several
+threads.** A second sync call on a connection waits interruptibly for the connection's single execution
+slot instead of failing with EBUSY; waiters are not limited by `sync_count`; a retained request resumes
+only for the same thread lifetime (TID reuse cannot take it); teardown wakes waiters with an error; a
+disconnect with a pending sync call still returns EBUSY (measured). ShellUI's libScePsm owner refresh
+after the Mbus owner change needs this, otherwise the pad stays unowned and the home screen drops every
+press. The waiting model is ASSUMED (proper-path op-hdt.24). **Launch path (op-hdt.26, ADR-014
+amendment):** our kit title `TMPS10070` installed under `/system_ex/app` is launched through the original
+`sceLncUtilLaunchApp` -> LNC -> BGFT -> SysCore createApp/processSpawn; it runs in its sandbox, opens
+UserService, the pad and VideoOut and reacts to pad input (live S24 kick3). The development requester is
+`lnc_kick`; T3 acceptance stays the home-screen tile press (op-hdt.28).

@@ -8,6 +8,8 @@ static void seed(void) {
  assert(sp->title && sp->dmem_identity); /* lazy state has no broker privilege */
  memset(&sp->authinfo,0xa7,sizeof(sp->authinfo));
  memset(sp->appinfo,0x32,sizeof(sp->appinfo));
+ sp->launch.last_state=7; sp->launch.active=9;
+ sp->launch.zero_seen=true; sp->launch.zero_mode=3; sp->launch_logged=31;
  strcpy(sp->sandbox_word,"yqDfRmVrtg");
  strcpy(sp->sandbox_path,"/system_ex/app/NPXS20001/eboot.bin");
  parent_vm.snapshot=90;
@@ -51,6 +53,8 @@ static void identity(void) {
  assert(!memcmp(&cs()->authinfo,&ps()->authinfo,sizeof(ps()->authinfo)));
  assert(!memcmp(cs()->appinfo,ps()->appinfo,sizeof(ps()->appinfo)));
  assert(!cs()->ipmi && !cs()->evf && !cs()->sema && !cs()->net_p2p_seed_set);
+ assert(!cs()->launch.last_state && !cs()->launch.active && !cs()->launch.zero_seen && !cs()->launch_logged);
+ assert(ps()->launch.last_state==7 && ps()->launch.active==9 && ps()->launch.zero_seen);
  assert(TAILQ_EMPTY(&cs()->namedobjs.objects));
  cs()->appinfo[0]=0x77; assert(ps()->appinfo[0]==0x32);
 }

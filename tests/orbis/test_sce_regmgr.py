@@ -26,6 +26,25 @@ SHIM = r'''
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+static uint32_t le32dec(const void *p) {
+ const unsigned char *s=p;return (uint32_t)s[0]|(uint32_t)s[1]<<8|(uint32_t)s[2]<<16|(uint32_t)s[3]<<24;
+}
+static uint64_t le64dec(const void *p) {
+ return le32dec(p)|(uint64_t)le32dec((const char *)p+4)<<32;
+}
+static void le32enc(void *p,uint32_t v) {
+ unsigned char *s=p;for(int i=0;i<4;i++)s[i]=v>>(8*i);
+}
+static void le64enc(void *p,uint64_t v) {
+ le32enc(p,(uint32_t)v);le32enc((char *)p+4,(uint32_t)(v>>32));
+}
+#ifndef EFTYPE
+#define EFTYPE 79
+#endif
 typedef unsigned int u_int;
 #ifndef __unused
 #define __unused __attribute__((unused))
@@ -59,7 +78,32 @@ static void mtx_unlock(struct mtx *m) {
  locks--;assert(!pthread_mutex_unlock(&m->mutex));
  if(!locks && consumed) { void **p=consumed;consumed=0;kfree(p); }
 }
-struct prison { struct prison *pr_parent; struct mtx pr_mtx; void *osd; };
+struct sx { pthread_mutex_t mutex; };
+static _Thread_local int sleep_locks;
+static void sx_init(struct sx *s,const char *n) { (void)n;assert(!pthread_mutex_init(&s->mutex,0)); }
+static void sx_destroy(struct sx *s) { assert(!pthread_mutex_destroy(&s->mutex)); }
+static void sx_xlock(struct sx *s) { assert(!locks);assert(!pthread_mutex_lock(&s->mutex));sleep_locks++; }
+static void sx_xunlock(struct sx *s) { sleep_locks--;assert(!pthread_mutex_unlock(&s->mutex)); }
+struct task { void (*fn)(void *,int); void *arg; };
+static void *taskqueue_thread;
+static _Thread_local int osd_nonsleep;
+static pthread_mutex_t destroy_lock=PTHREAD_MUTEX_INITIALIZER;
+static struct task *destroy_queue[64];
+static int destroy_count;
+#define TASK_INIT(t,p,f,a) do { (t)->fn=f;(t)->arg=a; } while(0)
+static void taskqueue_enqueue(void *q,struct task *t) {
+ (void)q;pthread_mutex_lock(&destroy_lock);assert(destroy_count<64);
+ destroy_queue[destroy_count++]=t;pthread_mutex_unlock(&destroy_lock);
+}
+static void taskqueue_drain_all(void *q) {
+ (void)q;assert(!locks && !sleep_locks && !osd_nonsleep);
+ for(;;) {
+  pthread_mutex_lock(&destroy_lock);
+  struct task *t=destroy_count?destroy_queue[--destroy_count]:0;
+  pthread_mutex_unlock(&destroy_lock);if(!t)break;t->fn(t->arg,1);
+ }
+}
+struct prison { struct prison *pr_parent; struct mtx pr_mtx; void *osd; struct vnode *pr_root; };
 static struct prison prison0, jails[4];
 struct ucred { struct prison *cr_prison; };
 static _Thread_local struct ucred cred;
@@ -68,10 +112,11 @@ static void (*destructor)(void *);
 static int osd_jail_register(void (*f)(void *),void *m) { (void)m;destructor=f;return 1; }
 static void remove_domain(struct prison *pr) {
  mtx_lock(&pr->pr_mtx);void *p=pr->osd;pr->osd=0;mtx_unlock(&pr->pr_mtx);
- if(p)destructor(p);
+ if(p) { osd_nonsleep++;destructor(p);osd_nonsleep--; }
 }
 void clear_domains(void) {
  remove_domain(&prison0);for(int i=0;i<4;i++)remove_domain(&jails[i]);
+ taskqueue_drain_all(taskqueue_thread);
 }
 static void osd_jail_deregister(int s) { (void)s;clear_domains(); }
 static void **osd_reserve(int s) { (void)s;return kmalloc(sizeof(void *),M_ZERO); }
@@ -119,7 +164,7 @@ static int accessible(const void *ptr, size_t n, int write) {
  return 0;
 }
 static int copyin(const void *s, void *d, size_t n) {
- assert(!locks);
+ assert(!locks && !sleep_locks);
  if (!accessible(s, n, 0)) return EFAULT;
  if ((uintptr_t)s == fault_in) {
   memcpy(d,s,fault_prefix<n?fault_prefix:n);return EFAULT;
@@ -127,7 +172,7 @@ static int copyin(const void *s, void *d, size_t n) {
  memcpy(d, s, n); return 0;
 }
 static int copyout(const void *s, void *d, size_t n) {
- assert(!locks);gate(d);
+ assert(!locks && !sleep_locks);gate(d);
  if (!accessible(d, n, 1)) return EFAULT;
  if ((uintptr_t)d == fault_out) {
   memcpy(d,s,fault_prefix<n?fault_prefix:n);return EFAULT;
@@ -142,8 +187,61 @@ static void test_log(int priority, const char *fmt, ...) {
 }
 #define log test_log
 #define LOG_WARNING 4
+#define LOG_ERR 3
 '''
 API = r'''
+/* POSIX filesystem double for the VFS boundary only. Production codec,
+ * generation choice, locks, lifecycle and commit handlers execute unchanged. */
+struct vnode { char path[2048]; };
+static struct vnode disk_dirs[3];
+static int mounted=1, io_fault;
+void set_store_root(const char *p) {
+ for(int i=0;i<3;i++) { snprintf(disk_dirs[i].path,sizeof(disk_dirs[i].path),"%s/%d",p,i);assert(!mkdir(disk_dirs[i].path,0700)); }
+}
+static void disk_path(char *p,struct vnode *dir,int slot) {
+ snprintf(p,4096,"%s/openprospero-regmgr.%s",dir->path,slot==2?"tmp":slot==1?"1":"0");
+}
+void clear_store(void) {
+ for(int d=0;d<3;d++)for(int s=0;s<3;s++) { char p[4096];disk_path(p,&disk_dirs[d],s);unlink(p); }
+ mounted=1;io_fault=0;
+}
+void storage_fault(int stage) { io_fault=stage; }
+void storage_mounted(int yes) { mounted=yes; }
+int sce_regmgr_store_open(struct thread *t,struct vnode **vp) {
+ assert(sleep_locks && !locks);
+ if(!mounted)return EAGAIN;
+ struct prison *p=t->td_ucred->cr_prison;
+ while(p!=&prison0 && p->pr_parent!=&prison0)p=p->pr_parent;
+ *vp=&disk_dirs[p==&jails[0]?0:p==&jails[2]?1:2];return 0;
+}
+void sce_regmgr_store_close(struct vnode *vp) { (void)vp;assert(!locks && !osd_nonsleep); }
+int sce_regmgr_store_read(struct vnode *vp,unsigned int slot,struct regmgr_record *r) {
+ assert(sleep_locks && !locks);if(io_fault==1)return EIO;
+ char p[4096];disk_path(p,vp,slot);int fd=open(p,O_RDONLY);
+ if(fd<0)return errno;
+ struct stat st;assert(!fstat(fd,&st));
+ if(st.st_size!=sizeof(*r)) { close(fd);return EFTYPE; }
+ ssize_t n=read(fd,r,sizeof(*r));int error=n==sizeof(*r)?0:EIO;
+ assert(!close(fd));return error;
+}
+int sce_regmgr_store_write(struct vnode *vp,unsigned int slot,
+ const struct regmgr_record *r,bool *renamed) {
+ assert(sleep_locks && !locks);*renamed=false;
+ char p[4096],dest[4096];disk_path(p,vp,2);disk_path(dest,vp,slot);
+ int fd=open(p,O_WRONLY|O_CREAT|O_TRUNC,0600);if(fd<0)return errno;
+ if(io_fault==2) { close(fd);return ENOSPC; }
+ assert(write(fd,r,sizeof(*r))==sizeof(*r));
+ if(io_fault==3) { close(fd);return EIO; }
+ assert(!fsync(fd));assert(!close(fd));
+ if(io_fault==4)return EIO; /* crash before rename leaves temp ignored */
+ *renamed=true;if(io_fault==6)return EIO;
+ if(rename(p,dest))return errno;
+ if(io_fault==5)return EIO;
+ fd=open(vp->path,O_RDONLY);assert(fd>=0);assert(!fsync(fd));assert(!close(fd));return 0;
+}
+unsigned record_size(void) { return sizeof(struct regmgr_record); }
+unsigned schema_id(void) { return regmgr_schema_id; }
+
 int call(int op, uint32_t id, void *result, void *value, size_t len) {
  struct orbis_regmgr_call_args a = {op, (int)id, result, value, len};
  return sys_orbis_regmgr_call(&td, &a);
@@ -161,8 +259,8 @@ void shutdown_test(void) {
  regmgr_uninit(0);mtx_destroy(&prison0.pr_mtx);
  for(int i=0;i<4;i++)mtx_destroy(&jails[i].pr_mtx);assert(!allocations);
 }
-int allocated(void) { return allocations; }
-void destroy_jail(int n) { remove_domain(&jails[n]); }
+int allocated(void) { taskqueue_drain_all(taskqueue_thread);return allocations; }
+void destroy_jail(int n) { remove_domain(&jails[n]);taskqueue_drain_all(taskqueue_thread); }
 void gate_at(uintptr_t p) { gate_address=p;gated=0;released=0; }
 int gate_waiting(void) { return gated; }
 void release_gate(void) {
@@ -170,6 +268,7 @@ void release_gate(void) {
  pthread_cond_broadcast(&gate_cv);pthread_mutex_unlock(&gate_lock);
 }
 #include "regmgr_user_fixture.h"
+#include "regmgr_persist_fixture.h"
 static unsigned fixture_call(void *ctx, unsigned op, unsigned id, void *value,
                               unsigned long size) {
  (void)ctx;reset();unsigned status=0x5a5a5a5a;
@@ -178,6 +277,7 @@ static unsigned fixture_call(void *ctx, unsigned op, unsigned id, void *value,
  int error=call((int)op,id,&status,value,size);
  return error?0xffffffffU:status;
 }
+int run_persist_fixture(int seed) { return regpersist_fixture(fixture_call,0,seed); }
 int run_user_fixture(void) {
  struct reguser_snapshot saved;
  return reguser_save(fixture_call,0,&saved) && reguser_exercise(fixture_call,0,&saved);
@@ -207,11 +307,14 @@ class Handler(unittest.TestCase):
         cls.k.retval.restype = C.c_long
         cls.k.gate_at.argtypes = [C.c_size_t]
         cls.k.fault_at.argtypes = [C.c_int, C.c_size_t, C.c_size_t]
+        cls.k.set_store_root.argtypes = [C.c_char_p]
+        cls.k.set_store_root(str(root).encode())
         cls.k.setup()
         cls.addClassCleanup(cls.k.shutdown_test)
 
     def setUp(self):
         self.k.clear_domains()
+        self.k.clear_store()
         self.k.reset()
         self.result = (C.c_uint32 * 3)(0xa5a5a5a5, 0x5a5a5a5a, 0xa5a5a5a5)
         self.statusp = C.byref(self.result, 4)
@@ -231,6 +334,206 @@ class Handler(unittest.TestCase):
         buf = (C.c_ubyte * size)(*([0xa5] * size))
         self.k.allow(buf, size, write)
         return buf
+
+    def ready(self, error=0):
+        self.k.reset()
+        result = C.c_uint32(0x5a5a5a5a)
+        self.k.allow(C.byref(result), 4, 1)
+        self.assertEqual(self.k.call(0x11, 0, C.byref(result), None, 0), error)
+        self.assertEqual(result.value, 0x5a5a5a5a if error else 0)
+
+    def generations(self):
+        return [Path(self.tmp.name, '0', f'openprospero-regmgr.{i}') for i in (0, 1)]
+
+    def test_persist_format_roundtrip_shared_guest_fixture(self):
+        self.assertEqual(self.k.run_persist_fixture(1), 1)
+        import struct
+        import zlib
+        for path in self.generations():
+            raw = path.read_bytes()
+            self.assertEqual(len(raw), self.k.record_size())
+            magic, version, size, schema, crc, seq = struct.unpack('<8sIIIIQ', raw[:32])
+            self.assertEqual((magic, version, size, schema),
+                             (b'OPREG001', 1, len(raw), self.k.schema_id() & 0xffffffff))
+            self.assertGreater(seq, 0)
+            self.assertEqual(crc, zlib.crc32(raw[:20] + bytes(4) + raw[24:]))
+        self.k.clear_domains()  # New boot/domain; files deliberately retained.
+        self.ready()
+        self.assertEqual(self.k.run_persist_fixture(0), 1)
+        self.assertEqual(self.k.allocated(), 1)
+
+    def test_persist_every_admitted_current_survives_reload(self):
+        legacy = {0x02040000, 0x23010000, 0x23020000, 0x23030000,
+                  0x230a0000, 0x230b0000, 0x230c0000}
+        keys = [k for k in R.from_repo(REPO)['keys'] if
+                0x07800000 <= k['id'] < 0x07900000 or k['id'] in legacy]
+        for key in keys:
+            data = bytes([0x42]) * key['size']
+            if key['type'] == 1:
+                data = data[:-1] + bytes(1)
+            if key['type'] == 0:
+                self.integer(1, key['id'], 0x42424242)
+            else:
+                self.byte_value(1 + 2 * key['type'], key['id'], key['size'], data)
+        self.k.clear_domains()
+        for key in keys:
+            expected = bytes([0x42]) * key['size']
+            if key['type'] == 1:
+                expected = expected[:-1] + bytes(1)
+            if key['type'] == 0:
+                self.assertEqual(self.integer(2, key['id']), 0x42424242)
+            else:
+                self.assertEqual(self.byte_value(2 + 2 * key['type'], key['id'], key['size']), expected)
+        self.assertEqual(len(keys), 216 * 16 + 7)
+
+    def test_persist_recovers_either_generation_and_both_corrupt_errors(self):
+        self.integer(1, 0x02040000, 7)
+        self.integer(1, 0x02040000, 9)
+        paths = self.generations()
+        saved = [p.read_bytes() for p in paths]
+        for bad, expected in ((0, 9), (1, 7)):
+            paths[bad].write_bytes(b'corrupt')
+            self.k.clear_domains()
+            self.assertEqual(self.integer(2, 0x02040000), expected)
+            self.assertEqual(self.k.log_count(), 1)
+            paths[bad].write_bytes(saved[bad])
+        for p in paths:
+            p.write_bytes(b'corrupt')
+        self.k.clear_domains()
+        self.ready(errno.EIO)
+        self.integer(2, 0x02040000, native_error=errno.EIO)
+        self.integer(1, 0x02040000, 1, native_error=errno.EIO)
+        self.assertEqual(self.integer(7, 0x02040000), 0)  # InitVals still available.
+        self.assertEqual([p.read_bytes() for p in paths], [b'corrupt'] * 2)
+
+    def test_persist_one_existing_corrupt_is_never_fresh(self):
+        self.generations()[0].write_bytes(b'broken')
+        self.ready(errno.EIO)
+
+    def test_persist_mount_and_io_errors_never_become_fresh_readiness(self):
+        self.k.storage_mounted(0)
+        self.ready(errno.EAGAIN)
+        self.integer(1, 0x02040000, 7, native_error=errno.EAGAIN)
+        self.assertEqual(self.integer(7, 0x02040000), 0)
+        self.k.storage_mounted(1)
+        self.ready()
+        self.integer(1, 0x02040000, 7)
+        self.k.clear_domains()
+        self.k.storage_fault(1)
+        self.ready(errno.EIO)
+        self.k.storage_fault(0)
+        self.assertEqual(self.integer(2, 0x02040000), 7)
+
+    def test_persist_write_faults_rollback_and_pre_rename_crash_ignores_temp(self):
+        self.integer(1, 0x02040000, 7)
+        before = self.generations()[0].read_bytes()
+        for stage in (2, 3, 4):
+            self.k.storage_fault(stage)
+            self.integer(1, 0x02040000, 9, native_error=errno.ENOSPC if stage == 2 else errno.EIO)
+            self.assertEqual(self.integer(2, 0x02040000), 7)
+            self.assertEqual(self.generations()[0].read_bytes(), before)
+            self.k.clear_domains()
+            self.k.storage_fault(0)
+            self.assertEqual(self.integer(2, 0x02040000), 7)
+        self.integer(1, 0x02040000, 11)
+        self.k.clear_domains()
+        self.assertEqual(self.integer(2, 0x02040000), 11)
+
+    def test_persist_post_rename_fault_denies_currents_until_reload(self):
+        self.integer(1, 0x02040000, 7)
+        self.k.storage_fault(5)
+        self.integer(1, 0x02040000, 9, native_error=errno.EIO)
+        self.ready(errno.EIO)
+        self.integer(2, 0x02040000, native_error=errno.EIO)
+        self.integer(1, 0x02040000, 11, native_error=errno.EIO)
+        self.k.clear_domains()
+        self.k.storage_fault(0)
+        self.assertEqual(self.integer(2, 0x02040000), 9)
+
+    def test_persist_rename_error_is_uncertain_until_reload(self):
+        self.integer(1, 0x02040000, 7)
+        self.k.storage_fault(6)
+        self.integer(1, 0x02040000, 9, native_error=errno.EIO)
+        self.ready(errno.EIO)
+        self.k.clear_domains()
+        self.k.storage_fault(0)
+        self.assertEqual(self.integer(2, 0x02040000), 7)
+
+    def test_persist_semantic_checks_and_conflicting_equal_generations(self):
+        import struct
+        import zlib
+        self.integer(1, 0x02040000, 7)
+        self.byte_value(3, 0x07800200, 4, b'Old\0')
+        paths = self.generations()
+        saved = [p.read_bytes() for p in paths]
+        def reseal(buf):
+            struct.pack_into('<I', buf, 20, zlib.crc32(buf[:20] + bytes(4) + buf[24:]))
+            return buf
+        # A valid CRC must not admit a bit for an immutable-only key.
+        raw = bytearray(saved[1])
+        keys = R.from_repo(REPO)['keys']
+        index = next(i for i, k in enumerate(keys) if k['id'] == 0x02020000)
+        raw[32 + index // 8] |= 1 << (index % 8)
+        paths[0].unlink()
+        paths[1].write_bytes(reseal(raw))
+        self.k.clear_domains()
+        self.ready(errno.EIO)
+        # Invalid strings and padding bits must fail even with a matching CRC.
+        string_index = next(i for i, k in enumerate(keys) if k['id'] == 0x07800200)
+        string_offset = 32 + (len(keys) + 7) // 8 + 7 * 4 + sum(
+            k['size'] for k in keys[:string_index] if k['user'])
+        for invalid in (b'A' * 17, b'A\0' + b'Z' * 15):
+            raw = bytearray(saved[1])
+            raw[string_offset:string_offset + 17] = invalid
+            paths[1].write_bytes(reseal(raw))
+            self.k.clear_domains()
+            self.ready(errno.EIO)
+        raw = bytearray(saved[1])
+        raw[32 + len(keys) // 8] |= 1 << (len(keys) % 8)
+        paths[1].write_bytes(reseal(raw))
+        self.k.clear_domains()
+        self.ready(errno.EIO)
+        # Same sequence with divergent valid records is ambiguous, not fresh.
+        first, second = map(bytearray, saved)
+        struct.pack_into('<Q', first, 24, 2)
+        paths[0].write_bytes(reseal(first))
+        paths[1].write_bytes(second)
+        self.k.clear_domains()
+        self.ready(errno.EIO)
+
+    def test_persist_invalid_lengths_version_schema_crc_and_sequence_bounds(self):
+        import struct
+        import zlib
+        self.integer(1, 0x02040000, 7)
+        path = self.generations()[0]
+        raw = path.read_bytes()
+        mutations = [raw[:-1], raw + b'x', bytes(len(raw)), b'badmagic' + raw[8:]]
+        for offset, value in ((8, 2), (12, 0xffffffff), (16, 0), (20, 0)):
+            buf = bytearray(raw)
+            struct.pack_into('<I', buf, offset, value)
+            mutations.append(buf)
+        buf = bytearray(raw)
+        struct.pack_into('<Q', buf, 24, 0)
+        struct.pack_into('<I', buf, 20, zlib.crc32(buf[:20] + bytes(4) + buf[24:]))
+        mutations.append(buf)
+        # A huge sparse file must be rejected without allocating its advertised size.
+        for data in mutations:
+            path.write_bytes(data)
+            self.k.clear_domains()
+            self.ready(errno.EIO)
+        with path.open('wb') as f:
+            f.truncate(2**32)
+        self.k.clear_domains()
+        self.ready(errno.EIO)
+        buf = bytearray(raw)
+        struct.pack_into('<Q', buf, 24, 2**64 - 1)
+        struct.pack_into('<I', buf, 20, zlib.crc32(buf[:20] + bytes(4) + buf[24:]))
+        path.write_bytes(buf)
+        self.k.clear_domains()
+        self.ready()
+        self.integer(1, 0x02040000, 9, native_error=errno.EOVERFLOW)
+        self.assertEqual(self.integer(2, 0x02040000), 7)
+
 
     def test_every_policy_current_and_initial(self):
         for key in R.from_repo(REPO)["keys"]:
@@ -384,7 +687,7 @@ class Handler(unittest.TestCase):
         self.assertEqual(self.integer(2, ident, jail=0), 9)
         self.assertEqual(self.integer(2, ident, jail=2), 11)
         self.k.destroy_jail(0)
-        self.assertEqual(self.integer(2, ident, jail=1), 0, 'new storage instance has no overrides')
+        self.assertEqual(self.integer(2, ident, jail=1), 9, 'new domain reloads durable currents')
         self.assertEqual(self.integer(2, ident, jail=3), 11)
 
     def test_overlay_refuses_unknown_user_fields_other_keys_types_and_lengths(self):
@@ -407,16 +710,16 @@ class Handler(unittest.TestCase):
         self.assertEqual(self.k.call(1, ident, C.c_void_p(1), C.c_void_p(1), 4), errno.EFAULT)
         self.assertEqual(self.k.allocated(), 0)
         self.integer(1, ident, 9, result_writable=False, native_error=errno.EFAULT)
-        self.assertEqual(self.integer(2, ident), 0)
+        self.assertEqual(self.integer(2, ident), 9)
         self.integer(1, ident, 7)
-        # Input and final result faults must leave the existing value intact.
+        # Input faults preserve the value; final result faults follow commit.
         self.k.reset();self.k.allow(self.statusp, 4, 1)
         self.call(1, ident, C.c_void_p(1), 4, 0x800d020f)
         short = self.buffer(2, write=0)
         self.call(1, ident, short, 4, 0x800d020f)
         self.call(2, ident, C.c_void_p(1), 4, 0x800d0210)
         self.integer(1, ident, 9, result_writable=False, native_error=errno.EFAULT)
-        self.assertEqual(self.integer(2, ident), 7)
+        self.assertEqual(self.integer(2, ident), 9)
         # The result can alias input: successful status publication writes 0,
         # while current state must retain the snapshot taken before copyout.
         self.k.reset()
@@ -463,7 +766,7 @@ class Handler(unittest.TestCase):
             self.assertEqual(f.result(2), 0)
         self.assertEqual(result.value, 0)
         self.assertEqual(self.k.allocated(), 0)
-        self.assertEqual(self.integer(2, 0x02040000), 0, 'old write cannot reach new instance')
+        self.assertEqual(self.integer(2, 0x02040000), 7, 'new domain reloads the committed snapshot')
 
     def byte_value(self, op, ident, capacity, data=None, size=None, jail=0, status=0,
                    result_writable=True, native_error=0, accessible=None):
@@ -537,8 +840,8 @@ class Handler(unittest.TestCase):
         self.assertEqual(self.byte_value(4, 0x07800200, 17, jail=2), bytes(17))
         self.assertEqual(self.byte_value(4, 0x07800200, 17, jail=-1), bytes(17))
         self.k.destroy_jail(0)
-        self.assertEqual(self.integer(2, 0x07800100, jail=1), 0xffffffff)
-        self.assertEqual(self.byte_value(4, 0x07800200, 17, jail=1), bytes(17))
+        self.assertEqual(self.integer(2, 0x07800100, jail=1), 0x10000002)
+        self.assertEqual(self.byte_value(4, 0x07800200, 17, jail=1), b'User 0 v2\0'.ljust(17, b'\0'))
         for ident in (0x07800000, 0x07801234, 0x078fffff, 0x07900100):
             for op in (1, 2, 7):
                 self.integer(op, ident, status=0x800d0203)
@@ -551,7 +854,7 @@ class Handler(unittest.TestCase):
         self.byte_value(3, ident, 4, b'Bad!', status=0x800d0202)
         self.byte_value(3, ident, 17, b'Bad\0', accessible=3, status=0x800d020f)
         self.byte_value(3, ident, 4, b'Bad\0', result_writable=False, native_error=errno.EFAULT)
-        self.assertEqual(self.byte_value(4, ident, 17), b'Good\0'.ljust(17, b'\0'))
+        self.assertEqual(self.byte_value(4, ident, 17), b'Bad\0'.ljust(17, b'\0'))
         self.byte_value(3, ident, 17, b'A\0discarded-tail')
         self.assertEqual(self.byte_value(4, ident, 17), b'A\0'.ljust(17, b'\0'))
         self.byte_value(4, ident, 16, status=0x800d0208)
@@ -562,7 +865,7 @@ class Handler(unittest.TestCase):
         self.byte_value(5, binary, 15, bytes(15), status=0x800d0208)
         self.byte_value(5, binary, 16, bytes(16), accessible=15, status=0x800d020f)
         self.byte_value(5, binary, 16, bytes(16), result_writable=False, native_error=errno.EFAULT)
-        self.assertEqual(self.byte_value(6, binary, 16), bytes([7]) * 16)
+        self.assertEqual(self.byte_value(6, binary, 16), bytes(16))
         # Longest sourced string exercises capacity rather than a name-only special case.
         self.byte_value(3, 0x0780c041, 841, b'x' * 840 + b'\0')
         self.assertEqual(self.byte_value(4, 0x0780c041, 841), b'x' * 840 + b'\0')
@@ -582,7 +885,7 @@ class Handler(unittest.TestCase):
             self.assertEqual(error, errno.EFAULT if output_fault else 0)
             if not output_fault:
                 self.assertEqual(result.value, 0x800d020f)
-            self.assertEqual(self.byte_value(4, ident, 17), b'Old\0'.ljust(17, b'\0'))
+            self.assertEqual(self.byte_value(4, ident, 17), (b'New\0' if output_fault else b'Old\0').ljust(17, b'\0'))
         self.k.reset()
         alias = C.create_string_buffer(b'Alias\0')
         self.k.allow(alias, len(alias), 1)
@@ -606,7 +909,7 @@ class Handler(unittest.TestCase):
                 while not self.k.gate_waiting() and time.monotonic() < deadline:
                     time.sleep(.001)
                 self.assertTrue(self.k.gate_waiting())
-                self.assertEqual(self.byte_value(4, 0x07800200, 17), b'Old\0'.ljust(17, b'\0'))
+                self.assertEqual(self.byte_value(4, 0x07800200, 17), b'Captured\0'.ljust(17, b'\0'))
                 value.value = b'Changed'
                 self.k.destroy_jail(0)
                 self.assertEqual(self.k.allocated(), 1)
@@ -614,7 +917,7 @@ class Handler(unittest.TestCase):
                 self.k.release_gate()
             self.assertEqual(future.result(2), 0)
         self.assertEqual(self.k.allocated(), 0)
-        self.assertEqual(self.byte_value(4, 0x07800200, 17), bytes(17))
+        self.assertEqual(self.byte_value(4, 0x07800200, 17), b'Captured\0'.ljust(17, b'\0'))
 
     def test_user_concurrent_large_string_snapshots_are_whole(self):
         import threading
@@ -658,6 +961,95 @@ class Handler(unittest.TestCase):
                     self.call(op, 0, buf, 32, 0x800d0219)
                 self.assertEqual(bytes(buf), b"\xa5" * 32)
             self.assertEqual(self.k.log_count(), 1)
+
+
+class StoreBackend(unittest.TestCase):
+    """Run the production VFS backend and commit latch with checked VOPs."""
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="regmgr-vfs-")
+        cls.addClassCleanup(cls.tmp.cleanup)
+        root = Path(cls.tmp.name)
+        handler = (REPO / "kernel/sys/compat/sce/sce_regmgr.c").read_text()
+        store = (REPO / "kernel/sys/compat/sce/sce_regmgr_store.c").read_text()
+        store = "\n".join(line for line in store.splitlines() if not line.startswith("#include"))
+        shim = (REPO / "tests/orbis/host/regmgr_store_shim.h").read_text()
+        src, lib = root / "test.c", root / "test.so"
+        src.write_text(SHIM + shim + store + handler[handler.index("/* Start of handlers"):] +
+                       API[API.index("unsigned record_size"):])
+        cc = os.environ.get("CC") or shutil.which("clang")
+        result = subprocess.run([cc, "-shared", "-fPIC", "-pthread", "-Wall", "-Wextra", "-Werror",
+                                 "-I", str(REPO / "kernel/sys"),
+                                 "-I", str(REPO / "tests/orbis/images"), str(src), "-o", str(lib)],
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        cls.k = C.CDLL(str(lib))
+        cls.k.allow.argtypes = [C.c_void_p, C.c_size_t, C.c_int]
+        cls.k.call.argtypes = [C.c_int, C.c_uint32, C.c_void_p, C.c_void_p, C.c_size_t]
+        cls.k.setup()
+        cls.addClassCleanup(cls.k.shutdown_test)
+
+    def setUp(self):
+        self.k.clear_store()
+        self.k.reset()
+
+    def tearDown(self):
+        self.k.clear_domains()
+        self.k.backend_balanced()
+        self.assertEqual(self.k.allocated(), 0)
+
+    integer = Handler.integer
+    ready = Handler.ready
+
+    def test_namespace_relookup_once_and_twice_succeeds_without_latching(self):
+        # mkdir, create, rename, and the lookups preceding each VOP.
+        for op in range(1, 8):
+            for count in (1, 2):
+                with self.subTest(op=op, retries=count):
+                    self.k.clear_domains();self.k.clear_store()
+                    self.k.backend_fault(op, count, 991, 0)
+                    self.integer(1, 0x02040000, 7)
+                    self.assertEqual(self.k.backend_calls(op), count + 1)
+                    self.assertEqual(self.k.backend_signals(), count)
+                    self.assertEqual(self.k.log_count(), 0)
+                    if op <= 3:
+                        lookup = {1: 4, 2: 5, 3: 6}[op]
+                        self.assertEqual(self.k.backend_calls(lookup), count + 1)
+                        if op == 3:
+                            self.assertEqual(self.k.backend_calls(7), count + 1)
+                    self.ready()
+                    self.assertEqual(self.integer(2, 0x02040000), 7)
+                    # Exercise replacement of an existing target vnode as well.
+                    self.integer(1, 0x02040000, 9)
+                    if op in (3, 7):
+                        self.k.backend_fault(op, count, 991, 0)
+                    self.integer(1, 0x02040000, 11)
+                    if op in (3, 7):
+                        self.assertEqual(self.k.backend_calls(op), count + 1)
+                    self.k.clear_domains()
+                    self.assertEqual(self.integer(2, 0x02040000), 11)
+
+    def test_interrupted_relookup_returns_signal_without_latching(self):
+        for op in range(1, 8):
+            with self.subTest(op=op):
+                self.k.clear_domains();self.k.clear_store()
+                self.k.backend_fault(op, 2, 991, errno.EINTR)
+                self.integer(1, 0x02040000, 7, native_error=errno.EINTR)
+                self.assertEqual(self.k.backend_calls(op), 1)
+                self.assertEqual(self.k.backend_signals(), 1)
+                self.k.backend_fault(0, 0, 0, 0)
+                self.ready()
+                self.integer(1, 0x02040000, 9)
+                self.assertEqual(self.integer(2, 0x02040000), 9)
+
+    def test_real_rename_error_still_latches(self):
+        self.integer(1, 0x02040000, 7)
+        self.k.backend_fault(3, 1, errno.EIO, 0)
+        self.integer(1, 0x02040000, 9, native_error=errno.EIO)
+        self.assertEqual(self.k.backend_signals(), 0)
+        self.ready(errno.EIO)
+        self.integer(2, 0x02040000, native_error=errno.EIO)
 
 
 class FreeBSDCompilation(unittest.TestCase):

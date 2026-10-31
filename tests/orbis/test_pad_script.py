@@ -29,15 +29,19 @@ class PadScript(unittest.TestCase):
         self.assertEqual(pad_script.parse(None, 10), [])
 
     def test_invalid_input_is_rejected_before_guest_execution(self):
-        for text in ('', '0:press:ps', '0:attach,1:press:triangle',
+        for text in ('', '0:press:ps', '0:attach,1:press:square',
                      '0:attach,1:press', '0:attach:ps', '0:release:cross',
                      '1:attach,0:detach', '-1:attach', 'nan:attach',
                      '0.0001:attach', '10:attach', '0:attach,',
                      '0:attach,1:detach,2:press:ps', '0:attach;id',
-                     '0:attach,1:press:$(id)', ','.join(['0:attach'] * 257)):
+                     '0:attach,1:press:$(id)', ','.join(['0:attach'] * 1025)):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 pad_script.parse(text, 10)
-        self.assertEqual(len(pad_script.parse(','.join(['0:attach'] * 256), 1)), 256)
+        self.assertEqual(len(pad_script.parse(','.join(['0:attach'] * 1024), 1)), 1024)
+
+    def test_triangle_and_options_masks(self):
+        steps = pad_script.parse('0:attach,0:press:triangle,0:press:options,0:release:triangle', 1)
+        self.assertEqual([s['buttons'] for s in steps], [0, 0x1000, 0x1008, 0x8])
 
     def execute(self, steps, fail='none'):
         # Fake only the native sysctl/clock and sleep. Execute the exact generated
@@ -138,7 +142,7 @@ sleep() { :; }
         mismatch = trace.replace('80000000 error 0', '00004000 error 0')
         self.assertIsNone(pad_script.summarize(steps, journal, mismatch)['steps'][1]['trace_ms'])
         self.assertIn('((struct prison *)arg0)->pr_id == $2', pad_script.trace_script())
-        self.assertIn('s24_pad_seen < 256', pad_script.trace_script())
+        self.assertIn('s24_pad_seen < 1024', pad_script.trace_script())
         composed = syscore_trace.compose(pad=True)
         self.assertIn('pad-script-set index', composed)
         self.assertEqual(syscore_trace.pointer_type_errors(composed), [])

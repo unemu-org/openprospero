@@ -1010,3 +1010,29 @@ with SceSysAvControl started before SysCore. Captures are under
   for an unrelated network reason ([r39 diagnosis](t2-diag-r39.md), op-mol.34).
   Mbus client op `0x252` and SysCore's op `0x493` still return ENOSYS; they are
   steps 3+ of this plan.
+
+## S28 amendment: shared-client sync admission (2026-10-31)
+
+The measured need required by §8 is now present: the owner's title5/home2e
+captures show `OWNERCHG` waking ShellUI's CtrlScanner while another thread's
+sync call still owns its shared SceMbusIpc connection. Immediate `EBUSY`
+prevents the device-owner table refresh; the public library has no lock and
+retries only `EINTR` (**READ** userspace). The owner authorized model (a) in
+`op-hdt.23`: serialize admission interruptibly, count/reserve the connection
+sync slot explicitly, and permit retained retries only from the same caller
+TID with identical packed bytes. Preserve measured disconnect-pending `EBUSY`
+and existing async semantics.
+
+Blocking versus concurrent in-flight scheduling remains **ASSUMED** until
+C8, tracked by `op-hdt.24`; this is an authorized compatibility policy based
+on userspace evidence, not a claim that C8 has run. The implementation keeps
+one executing sync method even for larger `sync_count`, which bounds the
+number of allocation-free admission sleepers. Exhaustion `ENOSPC` and the
+one-second retained-request grace with waiter `ECONNRESET` are provisional
+**DESIGN/ASSUMED** policies. They avoid indefinite waits on an abandoned or
+exited owner's retained request without reassigning a late session-only reply.
+
+The evidence chain, unresolved owner-field link, tests, limitations and a
+proposed chapter-08 amendment are in
+[s28-ipmi-concurrent.md](s28-ipmi-concurrent.md). No architecture/ADR file is
+changed by the worker, and no S24 acceptance run is part of this session.

@@ -229,10 +229,12 @@ int
 sce_dynlib_lazy_miss(struct thread *td, uint64_t handle, uint64_t index)
 {
  struct sce_proc *sp = sce_proc_get(td->td_proc);
- struct sce_obj *obj;
+ struct sce_obj *obj, *candidate;
  const Elf64_Rela *r;
  const char *encoded, *module = NULL, *library = NULL;
  char nid[12], nid_log[45], mod[256], lib[256], comm[4 * MAXCOMLEN + 1];
+ char importer[256];
+ const char *provider_state;
  ksiginfo_t ksi;
  size_t k;
  int libid, modid, j, error = EINVAL;
@@ -272,9 +274,32 @@ sce_dynlib_lazy_miss(struct thread *td, uint64_t handle, uint64_t index)
   sce_dynlib_escape(mod, sizeof(mod), module, SCE_DYNLIB_NAME_MAX);
   sce_dynlib_escape(lib, sizeof(lib), library, SCE_DYNLIB_NAME_MAX);
   sce_dynlib_escape(comm, sizeof(comm), td->td_proc->p_comm, MAXCOMLEN);
+  sce_dynlib_escape(importer, sizeof(importer), obj->module.name,
+      SCE_DYNLIB_NAME_MAX);
+  /* The shared trap RIP alone cannot distinguish a missing prerequisite
+   * from a callback after unload, or a cached pending function address. */
+  provider_state = "absent";
+  TAILQ_FOREACH(candidate, &sp->aspace->objs, link) {
+   if (strcmp(candidate->module.name, module) != 0)
+    continue;
+   for (j = 0; j < candidate->nexports; j++)
+    if (strcmp(candidate->exports[j].name, library) == 0) break;
+   if (j == candidate->nexports) continue;
+   if (candidate->unloaded) {
+    provider_state = "retired";
+   } else if (candidate->relocated) {
+    provider_state = "active";
+    break;
+   } else if (strcmp(provider_state, "absent") == 0) {
+    provider_state = "unrelocated";
+   }
+  }
   obj->lazy_miss_logged[index / 64] |= UINT64_C(1) << (index % 64);
-  log(LOG_WARNING, "dynlib lazy-miss %s %s %s pid %d comm %s\n",
-      mod, lib, nid_log, td->td_proc->p_pid, comm);
+  log(LOG_WARNING, "dynlib lazy-miss %s %s %s pid %d comm %s\n"
+      "dynlib lazy-context importer %s handle %d ordinal %#jx "
+      "provider-state %s pid %d\n", mod, lib, nid_log,
+      td->td_proc->p_pid, comm, importer, obj->handle, (uintmax_t)index,
+      provider_state, td->td_proc->p_pid);
  }
  error = 0;
 out:

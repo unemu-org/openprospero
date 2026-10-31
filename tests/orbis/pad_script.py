@@ -1,7 +1,7 @@
 """Authored S24 input only; these masks are not a raw HID report layout."""
 import re
 
-BUTTONS = dict(cross=0x4000, circle=0x2000, up=0x10, right=0x20,
+BUTTONS = dict(cross=0x4000, circle=0x2000, triangle=0x1000, options=0x8, up=0x10, right=0x20,
                down=0x40, left=0x80, ps=0x80000000)
 
 
@@ -10,8 +10,8 @@ def parse(text, wait):
     if text is None:
         return []
     fields = text.split(",")
-    if not 1 <= len(fields) <= 256:
-        raise ValueError("--pad-script requires 1..256 steps")
+    if not 1 <= len(fields) <= 1024:
+        raise ValueError("--pad-script requires 1..1024 steps")
     steps, attached, buttons, previous = [], False, 0, -1
     for field in fields:
         match = re.fullmatch(r"([0-9]+)(?:\.([0-9]{1,3}))?:(attach|detach|press|release)(?::([a-z]+))?", field)
@@ -72,7 +72,7 @@ def trace_script():
     """
     return r'''
 fbt:orbis:sce_hid_pad_set:entry
-/execname == "sysctl" && ((struct prison *)arg0)->pr_id == $2 && s24_pad_seen < 256/ {
+/execname == "sysctl" && ((struct prison *)arg0)->pr_id == $2 && s24_pad_seen < 1024/ {
  self->s24_pad_active = 1;
  self->s24_pad_index = s24_pad_seen++;
  self->s24_pad_ms = (timestamp-t0)/1000000;
