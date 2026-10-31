@@ -36,7 +36,7 @@ static struct sce_proc image;
 static struct sce_proc *sce_proc_get(struct proc *);
 static void sx_slock(struct sx *s) { (void)s; }
 static void sx_sunlock(struct sx *s) { (void)s; }
-struct prison { void *osd; int refs; struct mtx pr_mtx; };
+struct prison { void *osd; int refs; struct mtx pr_mtx; int pr_id; };
 struct ucred { struct prison *cr_prison; };
 struct proc { void *p_sysent; int p_pid; const char *p_comm; struct sce_proc *image; };
 static struct sce_proc *sce_proc_get(struct proc *p) { assert(p->image);return p->image; }
@@ -78,6 +78,16 @@ static _Thread_local int held_locks;
 static int ticks = 1;
 static u_int hz = 1000;
 static char last_log[300];
+static char last_focus_log[512];
+static unsigned focus_logs;
+static int focus_printf(const char *fmt, ...) {
+ va_list ap;va_start(ap,fmt);
+ int n=vsnprintf(last_focus_log,sizeof(last_focus_log),fmt,ap);va_end(ap);
+ focus_logs++;return n;
+}
+#define printf focus_printf
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#define MAX(a,b) ((a)>(b)?(a):(b))
 /* The test supplies time and the log sink; limiter and logger are production. */
 #define LOG_WARNING 4
 #define ppsratecheck(t,c,m) eventratecheck(t,c,m)

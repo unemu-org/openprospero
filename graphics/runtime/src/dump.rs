@@ -347,6 +347,22 @@ pub fn execute_message(
             b.done()?;
             runtime.register(ctx, registration)?;
         }
+        0x41 => {
+            let ctx = b.u32()?;
+            let port = b.u32()?;
+            let index = b.u32()?;
+            b.done()?;
+            runtime.unregister(ctx, port, index)?;
+        }
+        0x42 => {
+            let ctx = b.u32()?;
+            let port = b.u32()?;
+            let title = b.u32()?;
+            let selected = b.u32()?;
+            let selected_port = b.u32()?;
+            b.done()?;
+            runtime.scanout_policy(ctx, port, title, selected, selected_port)?;
+        }
         0x31 => {
             let ctx = b.u32()?;
             let flip = crate::display::Flip {

@@ -153,6 +153,7 @@ _Static_assert(sizeof(struct sce_hid_focus) == 20, "HID focus list");
 #ifdef _KERNEL
 struct prison;
 struct sce_proc;
+void sce_hid_app_focus(struct prison *, struct sce_hid_focus *);
 /* Internal authored state, NOT a Sony report/USB format. Only the measured
  * button subset is admitted. No userspace feed or test ioctl is exposed. */
 #define SCE_HID_PAD_BUTTONS 0x800060f0U

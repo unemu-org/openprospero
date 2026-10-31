@@ -20,6 +20,7 @@
 #include <sys/proc.h>
 #include <sys/sx.h>
 #include <sys/sysent.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <vm/vm.h>
 #include <vm/vm_object.h>
@@ -57,6 +58,42 @@ static u_int sce_hid_nlogged;
 /* Saturating count of calls beyond the table, not distinct commands. */
 static u_int sce_hid_saturated;
 static bool sce_hid_saturation_logged;
+
+/* Console/klog diagnostics have no lifetime cap. Account for every received
+ * request, including rejected ones; report rate suppression explicitly. */
+static struct timeval sce_hid_focus_last;
+static int sce_hid_focus_pps;
+static uint64_t sce_hid_focus_requests, sce_hid_focus_suppressed;
+
+static void
+sce_hid_focus_log(struct thread *td, const struct sce_hid_focus_request *r,
+    const struct sce_hid_focus *f, int error)
+{
+	struct timeval tv;
+	uint64_t sequence, suppressed;
+	int32_t ids[4] = {0};
+	bool emit;
+
+	getmicrouptime(&tv);
+	mtx_lock(&sce_hid_lock);
+	sequence = ++sce_hid_focus_requests;
+	emit = ppsratecheck(&sce_hid_focus_last, &sce_hid_focus_pps, 16);
+	if (!emit) sce_hid_focus_suppressed++;
+	suppressed = sce_hid_focus_suppressed;
+	mtx_unlock(&sce_hid_lock);
+	if (!emit) return;
+	if (f != NULL)
+		for (int i = 0; i < MIN(MAX(f->count, 0), 4); i++) ids[i] = f->pids[i];
+	printf("opgpu: hid-focus time_us=%ju caller_pid=%d jail=%d selector=%u "
+	    "application=%u copied=%u count=%d ids=[%d,%d,%d,%d] error=%d "
+	    "outer=%u request=%ju suppressed_total=%ju\n",
+	    (uintmax_t)((uint64_t)tv.tv_sec * 1000000 + tv.tv_usec),
+	    td->td_proc->p_pid, td->td_ucred->cr_prison->pr_id,
+	    r != NULL ? r->selector : 0, r != NULL ? r->application : 0,
+	    (unsigned)(f != NULL), f != NULL ? f->count : 0,
+	    ids[0], ids[1], ids[2], ids[3], error,
+	    (unsigned)(r != NULL), (uintmax_t)sequence, (uintmax_t)suppressed);
+}
 
 static bool
 sce_hid_orbis(struct thread *td)
@@ -127,6 +164,17 @@ sce_hid_domain(struct prison *pr)
 		sce_hid_domain_free(fresh);
 	/* The caller holds this exact prison alive. */
 	return (domain);
+}
+
+/* READ SysCore uses application selector 3 with primary PIDs. The caller
+ * holds this exact jail alive. This snapshot confers no input privileges. */
+void
+sce_hid_app_focus(struct prison *pr, struct sce_hid_focus *focus)
+{
+	struct sce_hid_domain *domain = sce_hid_domain(pr);
+	mtx_lock(&domain->lock);
+	*focus = domain->focus[1][3];
+	mtx_unlock(&domain->lock);
 }
 
 static uint64_t
@@ -702,10 +750,14 @@ sce_hid_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 	};
 	uint64_t elapsed, now;
 	int error, i;
+	bool focus_copied = false;
 
 	error = sce_hid_access(td);
-	if (error != 0)
+	if (error != 0) {
+		if (cmd == SCE_HID_FOCUS)
+			sce_hid_focus_log(td, NULL, NULL, error);
 		return (error);
+	}
 	if (cmd == FIONBIO || cmd == FIOASYNC)
 		return (0);
 	(void)devfs_get_cdevpriv((void **)&file); /* access checked above */
@@ -884,30 +936,37 @@ sce_hid_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 		 * byte at +16 distinguishes process (0) and application (1).
 		 * Do not inspect transport padding, including trailing bytes. */
 		if ((request->selector != 0 && request->selector != 1 &&
-		    request->selector != 3) || request->application > 1)
-			return (EINVAL);
+		    request->selector != 3) || request->application > 1) {
+			error = EINVAL; goto focus_done;
+		}
 		error = copyin((const void *)(uintptr_t)request->address,
 		    &focus, sizeof(focus));
 		if (error != 0)
-			return (error);
+			goto focus_done;
+		focus_copied = true;
 		/* READ count + up to four pids. ASSUMED validation and
 		 * replacement semantics; no claim of retail authorization. */
-		if (focus.count < 0 || focus.count > 4)
-			return (EINVAL);
+		if (focus.count < 0 || focus.count > 4) {
+			error = EINVAL; goto focus_done;
+		}
 		for (i = 0; i < focus.count; i++)
-			if (focus.pids[i] <= 0)
-				return (EINVAL);
+			if (focus.pids[i] <= 0) {
+				error = EINVAL; goto focus_done;
+			}
 		for (; i < 4; i++)
 			focus.pids[i] = 0;
 		/* ASSUMED: focus routing belongs to the existing system profiles,
 		 * not to a title that can open the device. */
-		if (!sce_hid_system(td))
-			return (EPERM);
+		if (!sce_hid_system(td)) {
+			error = EPERM; goto focus_done;
+		}
 		domain = sce_hid_domain(file->prison);
 		mtx_lock(&domain->lock);
 		domain->focus[request->application][request->selector] = focus;
 		mtx_unlock(&domain->lock);
-		return (0);
+focus_done:
+		sce_hid_focus_log(td, request, focus_copied ? &focus : NULL, error);
+		return (error);
 	}
 	/* MEASURED installed title, key 0/subtype 1: EPERM. This establishes
 	 * only that query's refusal; valid device keys/layouts remain OPEN. */

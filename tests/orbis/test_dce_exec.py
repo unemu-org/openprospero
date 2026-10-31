@@ -17,6 +17,13 @@ def program():
     source=re.sub(r'^static MALLOC_DEFINE.*\n','',source,flags=re.M)
     source+=re.sub(r'^#include .*\n','',
         (REPO/'kernel/sys/compat/orbis/dev/dce/dce.c').read_text(),flags=re.M)
+    gc=(REPO/'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
+    context=gc[gc.index('int\norbis_gpu_context('):gc.index('int\norbis_gc_forward(')]
+    hid=(REPO/'kernel/sys/compat/sce/sce_hid.c').read_text()
+    snapshot=hid[hid.index('void\nsce_hid_app_focus('):hid.index('static uint64_t\nsce_hid_time_us(')]
+    setter=hid[hid.index('\n\tif (cmd == SCE_HID_FOCUS) {'):hid.index('\n\t/* MEASURED installed title') ]
+    timing=(Path.home()/'src/orbkit-dev/freebsd-src/sys/kern/kern_time.c').read_text()
+    limiter=timing[timing.index('int\neventratecheck('):timing.index('\nstatic void\nitimer_start',timing.index('int\neventratecheck('))]
     return r'''
 #include <assert.h>
 #include <errno.h>
@@ -24,6 +31,7 @@ def program():
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/queue.h>
@@ -58,14 +66,44 @@ static void callout_reset_sbt(struct callout *c,sbintime_t next,int p,void (*f)(
 }
 static void callout_drain(struct callout *c) {c->active=false;drains++;}
 ''' .replace('','') + r'''
-struct sce_proc {unsigned refs;uint32_t gpu_context;uint64_t gpu_epoch;};
-struct proc {struct sce_proc *state;};
-struct thread {struct proc *td_proc;};
+struct sx {int unused;};
+static void sx_slock(struct sx *s) {(void)s;}
+static void sx_sunlock(struct sx *s) {(void)s;}
+struct prison {int refs;int pr_id;};
+static struct prison jail={.pr_id=7},other_jail={.pr_id=8};
+static void prison_hold(struct prison *p) {p->refs++;}
+static void prison_free(struct prison *p) {assert(p->refs>0);p->refs--;}
+#include <compat/sce/sce_hid.h>
+struct sce_hid_domain {struct mtx lock;struct sce_hid_focus focus[2][4];};
+static struct sce_hid_domain jail_focus,foreign_focus;
+static struct sce_hid_domain *sce_hid_domain(struct prison *p) {return p==&jail?&jail_focus:&foreign_focus;}
+/* SNAPSHOT */
+struct sce_proc {unsigned refs;uint32_t gpu_context;uint64_t gpu_epoch, gpu_submit;struct sx lock;bool title;};
+struct proc {struct sce_proc *state;int p_pid;};
+struct ucred {struct prison *cr_prison;};
+static struct ucred cred={&jail},other_cred={&other_jail};
+struct thread {struct proc *td_proc;struct ucred *td_ucred;};
 #define PROC_LOCK(p) ((void)(p))
 #define PROC_UNLOCK(p) ((void)(p))
 static struct sce_proc *sce_proc_get(struct proc *p) {return p->state;}
 static struct sce_proc *sce_proc_hold(struct proc *p) {p->state->refs++;return p->state;}
 static void sce_proc_release(struct sce_proc *p) {assert(p->refs>1);p->refs--;}
+struct sce_hid_file {struct prison *prison;};
+static bool sce_hid_system(struct thread *td) {return !td->td_proc->state->title;}
+static void sce_hid_focus_log(struct thread *td,const struct sce_hid_focus_request *r,
+ const struct sce_hid_focus *f,int error) {(void)td;(void)r;(void)f;(void)error;}
+static int copyin(const void *s,void *d,size_t n) {memcpy(d,s,n);return 0;}
+static int focus_ioctl(struct thread *td,unsigned selector,unsigned application,
+ const struct sce_hid_focus *input) {
+ struct sce_hid_focus_request r={.selector=selector,.application=application,.address=(uintptr_t)input};
+ const struct sce_hid_focus_request *request;
+ struct sce_hid_focus focus;struct sce_hid_domain *domain;
+ struct sce_hid_file fd={td->td_ucred->cr_prison},*file=&fd;
+ const void *data=&r;u_long cmd=SCE_HID_FOCUS;
+ bool focus_copied=false;int error=0,i;
+ /* SETTER */
+ return ENOTTY;
+}
 static int copy_fault;
 static int copyout(const void *s,void *d,size_t n) {if(copy_fault||d==NULL)return EFAULT;memcpy(d,s,n);return 0;}
 static uint64_t cpu_ticks(void) {static uint64_t t;return ++t;}
@@ -74,22 +112,52 @@ static int posts,filter;static uint64_t ident,payload;static struct sce_proc *po
 static int sce_event_post_table(struct sce_proc *p,int f,uint64_t i,int64_t d) {
  posted=p;filter=f;ident=i;payload=d;posts++;return 1;
 }
-struct opgpu_transfer {bool present;};
+static struct proc *curproc;
+struct opgpu_transfer {bool present;uint64_t epoch;};
 static bool attached=true;
-static int opgpu_transfer(struct opgpu_transfer *x) {x->present=attached;return attached?0:ENXIO;}
-int orbis_gpu_context(struct thread *td) {(void)td;return 0;}
+static int opgpu_transfer(struct opgpu_transfer *x) {x->present=attached;x->epoch=9;return attached?0:ENXIO;}
+static uint64_t next_context=15;
+static int create_error,creates;
+static int gc_send(uint64_t epoch,uint32_t ctx,uint16_t type,const void *body,size_t size,
+ uint64_t submit,void *target) {
+ (void)body;assert(epoch==9&&ctx&&type==0x10&&size==12&&!submit&&!target);
+ creates++;return create_error;
+}
+/* CONTEXT */
+static int ticks=1;static unsigned int hz=1000;
+typedef unsigned int u_int;
+#define ppsratecheck eventratecheck
+/* LIMITER */
+static void getmicrouptime(struct timeval *tv) {microuptime(tv);}
+static char last_policy_log[512];static unsigned policy_logs;
+static int policy_printf(const char *fmt, ...) {
+ va_list ap;va_start(ap,fmt);int n=vsnprintf(last_policy_log,sizeof(last_policy_log),fmt,ap);va_end(ap);
+ policy_logs++;return n;
+}
+#define printf policy_printf
 int orbis_codec_scanin(struct thread *td,struct orbis_codec_scanin *p) {(void)td;(void)p;return ENOTTY;}
 int orbis_graphics_range(struct thread *td,uint64_t a,uint64_t n,int prot,bool mask) {
  (void)td;(void)a;(void)n;(void)prot;(void)mask;return 0;
 }
+static unsigned exports,revokes;static uint64_t export_va,export_size;
+static int export_error;
+int orbis_gpu_scanout(struct thread *td,uint64_t va,uint64_t size) {
+ (void)td;exports++;export_va=va;export_size=size;return export_error;
+}
+int orbis_gpu_scanout_revoke(struct sce_proc *sp,uint64_t va,uint64_t size) {
+ (void)sp;assert(va==export_va&&size==export_size);revokes++;return 0;
+}
 static void host_free(void *p) {free(p);}
 #define malloc(n,t,f) calloc(1,n)
 #define free(p,t) host_free(p)
-''' +source+r'''
-static bool reply=true,duplicate,wrong;static int sends,transport_error=EIO;
+'''.replace('/* CONTEXT */',context).replace('/* LIMITER */',limiter).replace('/* SNAPSHOT */',snapshot).replace('/* SETTER */',setter) +source+r'''
+static uint32_t policy[5];
+static bool reply=true,duplicate,wrong;static int sends,transport_error=EIO,policy_error;
 int orbis_gpu_send(uint64_t epoch,uint32_t ctx,uint16_t type,const void *body,size_t size,
  uint64_t submit,void (*receive)(void *,const void *,size_t),void *arg) {
  (void)epoch;(void)submit;sends++;
+ if(type==0x42) {assert(size==20);memcpy(policy,body,20);return policy_error;}
+ if(type==0x41) {assert(size==12);return 0;}
  if(type==0x40) {
   assert(size==40);uint32_t value;uint64_t va;
   memcpy(&value,(const char *)body+20,4);assert(value==1920);
@@ -108,15 +176,31 @@ int orbis_gpu_send(uint64_t epoch,uint32_t ctx,uint16_t type,const void *body,si
  receive(arg,frame,35);receive(arg,frame,36);if(duplicate)receive(arg,frame,36);return 0;
 }
 int main(void) {
- struct sce_proc a={1,17,9},b={1,18,9};struct proc pa={&a},pb={&b};struct thread ta={&pa},tb={&pb};
+ struct sce_proc a={.refs=1},b={.refs=1};struct proc pa={&a,100},pb={&b,200};struct thread ta={&pa,&cred},tb={&pb,&cred};
+ curproc=&pa;
  struct orbis_graphics_file file={0};struct orbis_graphics_port *p=&file.port[1];
  attached=false;assert(!orbis_dce_live_open(&file,&ta,1)&&p->live==NULL&&posts==0);attached=true;
+ /* CPU-only VideoOut starts without a GC file, context or submit. */
+ create_error=EIO;assert(orbis_dce_live_open(&file,&ta,1)==EIO&&!a.gpu_context&&!p->live&&a.refs==1);
+ create_error=0;
  assert(!orbis_dce_live_open(&file,&ta,1)&&a.refs==2&&schedules==1);
+ assert(a.gpu_context==17&&a.gpu_epoch==9&&creates==2);
+ assert(!orbis_gpu_context(&ta)&&creates==2); /* later GC shares this context */
+ assert(!a.gpu_submit);
  p->open=true;
  uint32_t attr[12]={2,0,0,0x80000000,2,2048,1920,1080,0,0,0,0};
  memcpy(p->attribute_data[0],attr,48);
  struct orbis_dce_buffer buffer={.index=0,.attribute=0,.address=0x200000000ULL};
  assert(!orbis_dce_register(p,&ta,&buffer)&&sends==1);
+ assert(exports==1&&export_va==buffer.address&&export_size==2048ULL*1152*4);
+ uint64_t extent;
+ assert(!dce_extent(0x200000000ULL,1280,720,1280,0x80000000,0,&extent)&&extent==1280ULL*720*4);
+ assert(!dce_extent(0x200000000ULL,1920,1080,1920,0x80000000,1,&extent)&&extent==1920ULL*1088*4);
+ assert(dce_extent(UINT64_MAX-255,1,1,64,0x80000000,0,&extent)==E2BIG);
+ assert(dce_extent(256,8192,8192,0xffffffc0,0x80000000,0,&extent)==E2BIG);
+ assert(dce_extent(256,65,1,64,0x80000000,0,&extent)==EINVAL);
+ assert(dce_extent(4,64,1,64,0x80000000,0,&extent)==EINVAL);
+ assert(!dce_extent(4,0,0,0,123,0,&extent)&&extent==0);
  p->labels=true;p->label_base=0x12340;
  assert(orbis_dce_label_map(&a,0x10000,0x4000)==0x1000&&orbis_dce_label_map(&b,0x10000,0x4000)==0);
  uint64_t result[2],token;
@@ -130,6 +214,9 @@ int main(void) {
  assert(!orbis_dce_flip(p,&ta,&f)&&token!=first&&p->pending==2);uint64_t second=token;
  assert(orbis_dce_take(&ta,second)==EINVAL&&orbis_dce_take(&tb,first)==EINVAL);
  assert(!orbis_dce_take(&ta,first)&&orbis_dce_take(&ta,first)==EINVAL);
+ uint64_t surface_va,surface_size;
+ assert(!orbis_dce_surface(&ta,first,&surface_va,&surface_size)&&surface_va==export_va&&surface_size==export_size);
+ assert(orbis_dce_surface(&tb,first,&surface_va,&surface_size)==EINVAL);
  assert(!orbis_dce_finish(&ta,first,55,true)&&p->pending==1&&posts==2);
  assert(orbis_dce_take(&ta,first)==EINVAL&&orbis_dce_finish(&ta,first,55,true)==EINVAL);
  assert(!orbis_dce_take(&ta,second));int before=posts,sent_before=sends;
@@ -166,7 +253,12 @@ int main(void) {
  int scheduled=schedules;orbis_dce_detach(&a);now+=DCE_PERIOD;dce_vblank(p->live);
  assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)==ENXIO);
  assert(posts==before+1&&schedules==scheduled&&orbis_dce_flip(p,&ta,&f)==ENXIO);
+ /* Image retirement destroys the runtime context before fd cleanup.
+  * Last close must not send stale VIDEOOUT_UNREGISTER or revoke again. */
+ a.gpu_context=0;sent_before=sends;unsigned old_revokes=revokes;
  orbis_dce_destroy(&file);assert(p->live==NULL&&a.refs==1&&drains==1);
+ assert(sends==sent_before&&revokes==old_revokes);
+ a.gpu_context=17;
  assert(!orbis_dce_live_open(&file,&tb,1));f.index=UINT32_MAX;f.argument=5;
  assert(!orbis_dce_flip(p,&tb,&f)&&posted==&b);
  reply=false;transport_error=ENXIO;before=posts;
@@ -174,6 +266,103 @@ int main(void) {
  assert(posts==before+1&&posted==&b&&filter==-20&&ident==0);
  now=p->live->next;dce_vblank(p->live);assert(posts==before+1);
  orbis_dce_destroy(&file);assert(b.refs==1);
+ /* Policy is based on exact-jail focus, not last flip or registration. */
+ reply=true;jail_focus.focus[1][3]=(struct sce_hid_focus){1,{200}};a.title=false;b.title=true;
+ struct orbis_graphics_file shell={0},game={0},foreign={0};
+ assert(!orbis_dce_live_open(&shell,&ta,1));
+ assert(!orbis_dce_live_open(&game,&tb,0));
+ struct thread foreign_td={&pb,&other_cred};
+ assert(!orbis_dce_live_open(&foreign,&foreign_td,0));
+ assert(!orbis_dce_live_open(&shell,&ta,0));
+ shell.port[0].buffers=shell.port[1].buffers=game.port[0].buffers=foreign.port[0].buffers=1;
+ ticks+=1000;
+ assert(!dce_policy(shell.port[1].live)&&policy[2]==0&&policy[3]==18&&policy[4]==0);
+ assert(strstr(last_policy_log,"caller_pid=100 jail=7 ctx=17 port=1 title=0") &&
+  strstr(last_policy_log,"count=1 ids=[200,0,0,0]") && strstr(last_policy_log,"selected=(18,0) error=0"));
+ for(unsigned i=0;i<20;i++) assert(!dce_policy(shell.port[1].live)&&policy[3]==18);
+ unsigned logged=policy_logs;assert(shell.port[1].live->policy_suppressed>=17);
+ ticks+=1000;assert(!dce_policy(shell.port[1].live)&&policy_logs==logged+1);
+ assert(strstr(last_policy_log,"suppressed_total=17"));
+ ticks+=1000;policy_error=EIO;
+ assert(dce_policy(shell.port[1].live)==EIO&&strstr(last_policy_log,"error=5"));
+ policy_error=0;
+ assert(!dce_policy(game.port[0].live)&&policy[2]==1&&policy[3]==18);
+ assert(!dce_policy(foreign.port[0].live)&&policy[2]==1&&policy[3]==0);
+ jail_focus.focus[1][3].count=0;assert(!dce_policy(game.port[0].live)&&policy[3]==17&&policy[4]==1);
+ a.title=true;jail_focus.focus[1][3]=(struct sce_hid_focus){2,{100,200}};
+ assert(!dce_policy(game.port[0].live)&&policy[3]==17&&policy[4]==0);
+ jail_focus.focus[1][3]=(struct sce_hid_focus){2,{200,100}};
+ assert(!dce_policy(shell.port[1].live)&&policy[3]==18&&policy[4]==0);a.title=false;
+ jail_focus.focus[1][3]=(struct sce_hid_focus){1,{200}};orbis_dce_detach(&b);
+ assert(!dce_policy(shell.port[1].live)&&policy[3]==17);
+ orbis_dce_destroy(&game);orbis_dce_destroy(&foreign);orbis_dce_destroy(&shell);
+ /* Scan2 switching sequence: title PID 24106, compositor PID 2290;
+  * focus later returns to a distinct ShellUI PID 24485 with no DCE port.
+  * Exercise the actual HID setter and snapshot, not a policy-only mock. */
+ pa.p_pid=2290;pb.p_pid=24106;
+ struct orbis_graphics_file sequence_shell={0},sequence_game={0};
+ struct sce_hid_focus shell_focus={1,{24485}},title_focus={1,{24106}},empty={0};
+ assert(!focus_ioctl(&ta,3,1,&shell_focus));
+ assert(!orbis_dce_live_open(&sequence_shell,&ta,1));
+ assert(!orbis_dce_live_open(&sequence_game,&tb,0));
+ struct orbis_graphics_port *sg=&sequence_game.port[0],*ss=&sequence_shell.port[1];
+ memcpy(sg->attribute_data[0],attr,48);memcpy(ss->attribute_data[0],attr,48);
+ assert(!orbis_dce_register(ss,&ta,&buffer));ss->buffers=1;
+ assert(!orbis_dce_register(sg,&tb,&buffer));sg->buffers=1;
+ f.index=0;f.mode=1;f.eop=0;duplicate=false;
+ assert(!orbis_dce_flip(sg,&tb,&f)&&policy[3]==17&&policy[4]==1); /* registration alone */
+ assert(!focus_ioctl(&ta,3,1,&title_focus));
+ ticks+=1000;
+ for(unsigned i=0;i<20;i++) {
+  assert(!orbis_dce_flip(ss,&ta,&f)&&policy[3]==18&&policy[4]==0);
+  if(i==0) assert(strstr(last_policy_log,"owner_pid=2290 selected_pid=24106 source=focused-title"));
+  assert(!orbis_dce_flip(sg,&tb,&f)&&policy[3]==18&&policy[4]==0);
+ }
+ /* Process focus loss, selectors 1/0 and repeated ShellUI process updates
+  * do not overwrite application selector 3 or reselect the compositor. */
+ for(unsigned selector=0;selector<4;selector++) {
+  if(selector==2) continue;
+  assert(!focus_ioctl(&ta,selector,0,&empty));
+  assert(!orbis_dce_flip(ss,&ta,&f)&&policy[3]==18);
+  assert(!focus_ioctl(&ta,selector,0,&shell_focus));
+  assert(!orbis_dce_flip(sg,&tb,&f)&&policy[3]==18);
+ }
+ assert(!focus_ioctl(&ta,1,1,&shell_focus));
+ assert(!focus_ioctl(&ta,0,1,&shell_focus));
+ assert(!orbis_dce_flip(ss,&ta,&f)&&policy[3]==18);
+ /* A registration on the system port also cannot steal presentation. */
+ assert(!orbis_dce_register(ss,&ta,&buffer));ss->buffers=1;
+ assert(!orbis_dce_flip(ss,&ta,&f)&&policy[3]==18);
+ assert(!focus_ioctl(&ta,3,1,&shell_focus));
+ ticks+=1000;
+ for(unsigned i=0;i<20;i++) {
+  assert(!orbis_dce_flip(sg,&tb,&f)&&policy[3]==17&&policy[4]==1);
+  if(i==0) assert(strstr(last_policy_log,"owner_pid=24106 selected_pid=2290 source=system-fallback"));
+  assert(!orbis_dce_flip(ss,&ta,&f)&&policy[3]==17&&policy[4]==1);
+ }
+ assert(!focus_ioctl(&ta,3,1,&title_focus));
+ assert(!orbis_dce_flip(ss,&ta,&f)&&policy[3]==18&&policy[4]==0);
+ orbis_dce_destroy(&sequence_game);orbis_dce_destroy(&sequence_shell);
+ pa.p_pid=100;pb.p_pid=200;
+ /* Real unregister namespace: op4 removes one buffer; op5 retires its
+  * now-unused attribute. Pending and retiring ports reject reuse. */
+ assert(!orbis_dce_live_open(&file,&ta,1));p->open=true;p->attributes=1;
+ memcpy(p->attribute_data[0],attr,48);
+ assert(!orbis_dce_register(p,&ta,&buffer));p->buffers=1;p->buffer_data[0]=buffer;
+ q=(struct orbis_dce_request){.op=5,.handle=2,.a=0};
+ assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)==EBUSY);
+ q.op=4;p->pending=1;assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)==EBUSY);p->pending=0;
+ unsigned revoked_before=revokes;
+ assert(!orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)&&revokes==revoked_before+1&&!p->buffers);
+ assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)==EINVAL);
+ q.op=5;assert(!orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)&&!p->attributes);
+ /* An inactive port whose context has NOT retired still needs cleanup. */
+ memcpy(p->attribute_data[0],attr,48);
+ assert(!orbis_dce_register(p,&ta,&buffer));p->buffers=1;
+ p->live->active=false;sent_before=sends;revoked_before=revokes;
+ orbis_dce_destroy(&file);
+ assert(sends==sent_before+1&&revokes==revoked_before+1);
+ assert(jail.refs==0&&other_jail.refs==0);
  puts("DCE completion duplicate FIFO failure timer detach isolation PASS");return 0;
 }
 '''

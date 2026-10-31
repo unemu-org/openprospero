@@ -30,12 +30,19 @@ pub(crate) struct Display {
     surfaces: BTreeMap<(u32, u32, u32), Registration>,
     completed: BTreeMap<u32, u64>,
     ticks: BTreeMap<(u32, u32), u128>,
+    titles: BTreeMap<(u32, u32), bool>,
+    selected: Option<(u32, u32)>,
+    policy_revision: u64,
 }
 impl Display {
     pub(crate) fn destroy(&mut self, ctx: u32) {
         self.surfaces.retain(|key, _| key.0 != ctx);
         self.ticks.retain(|key, _| key.0 != ctx);
         self.completed.remove(&ctx);
+        self.titles.retain(|key, _| key.0 != ctx);
+        if self.selected.is_some_and(|key| key.0 == ctx) {
+            self.selected = None;
+        }
     }
     pub(crate) fn failed_or_started(&mut self, ctx: u32) {
         self.completed.remove(&ctx);
@@ -45,6 +52,73 @@ impl Display {
     }
 }
 impl Runtime {
+    /// Kernel supplies exact-jail focus and image roles. ASSUMED presentation
+    /// policy, independent of faithful flip completion and vblank.
+    pub fn scanout_policy(
+        &mut self,
+        ctx: u32,
+        videoout: u32,
+        title: u32,
+        selected: u32,
+        selected_port: u32,
+    ) -> Result<(), Fault> {
+        if self.state(ctx).is_none() {
+            return Err(Fault::NoContext(ctx));
+        }
+        if videoout > 3 || title > 1 || selected_port > 3 || (selected == 0 && selected_port != 0) {
+            return Err(Fault::BadMessage("invalid scanout policy".into()));
+        }
+        if selected != 0 && self.state(selected).is_none() {
+            return Err(Fault::NoContext(selected));
+        }
+        let selected = (selected != 0).then_some((selected, selected_port));
+        if self.display.titles.insert((ctx, videoout), title != 0) != Some(title != 0)
+            || self.display.selected != selected
+        {
+            self.display.policy_revision = self.display.policy_revision.wrapping_add(1);
+        }
+        self.display.selected = selected;
+        Ok(())
+    }
+    pub(crate) fn scanout_selection(&self) -> Option<(u32, u32)> {
+        self.display.selected
+    }
+    pub(crate) fn scanout_policy_revision(&self) -> u64 {
+        self.display.policy_revision
+    }
+    pub fn scanout_allowed(&self, ctx: u32, videoout: u32) -> bool {
+        match self.display.selected {
+            Some(selected) => selected == (ctx, videoout),
+            None => !self
+                .display
+                .titles
+                .get(&(ctx, videoout))
+                .copied()
+                .unwrap_or(false),
+        }
+    }
+    pub fn unregister(&mut self, ctx: u32, videoout: u32, index: u32) -> Result<(), Fault> {
+        if self.state(ctx).is_none() {
+            return Err(Fault::NoContext(ctx));
+        }
+        if videoout > 3 || index >= 16 {
+            return Err(Fault::BadMessage("invalid scanout unregister".into()));
+        }
+        self.display.surfaces.remove(&(ctx, videoout, index));
+        if !self
+            .display
+            .surfaces
+            .keys()
+            .any(|k| k.0 == ctx && k.1 == videoout)
+        {
+            self.display.ticks.remove(&(ctx, videoout));
+            self.display.titles.remove(&(ctx, videoout));
+            if self.display.selected == Some((ctx, videoout)) {
+                self.display.selected = None;
+            }
+        }
+        Ok(())
+    }
     pub fn registration(&self, ctx: u32, videoout: u32, index: u32) -> Option<Registration> {
         self.display.surfaces.get(&(ctx, videoout, index)).copied()
     }

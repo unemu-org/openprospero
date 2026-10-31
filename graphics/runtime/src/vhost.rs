@@ -313,11 +313,16 @@ impl<C: Clock> Session<C> {
         };
         // Read-only presentation has its own RAM snapshot. Retiring mappings
         // must drain just the memory read, never disk I/O or window work.
-        if matches!(h.ty, 0x11 | 0x21 | 0x22 | 0x40) {
+        if matches!(h.ty, 0x11 | 0x21 | 0x22 | 0x40 | 0x41) {
             if let Some(presenter) = &mut self.presenter {
                 presenter.invalidate();
             }
         }
+        let previous_policy = if h.ty == 0x42 {
+            Some(self.runtime.scanout_policy_revision())
+        } else {
+            None
+        };
         if let Some(d) = &mut self.runtime.draws {
             d.verbose = self.verbose;
             d.profile_other = true;
@@ -337,7 +342,10 @@ impl<C: Clock> Session<C> {
             )
         });
         let execute_start = std::time::Instant::now();
-        let result = if matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40) {
+        let result = if matches!(
+            h.ty,
+            0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
+        ) {
             dump::execute_message(
                 &mut self.runtime,
                 &mut RamBacking(ram),
@@ -348,6 +356,17 @@ impl<C: Clock> Session<C> {
         } else {
             Err(Fault::BadMessage("unsupported live command".into()))
         };
+        if let Some(previous) = previous_policy {
+            if previous != self.runtime.scanout_policy_revision() {
+                println!(
+                    "opgpu: scanout selection {:?} (ASSUMED application-focus policy)",
+                    self.runtime.scanout_selection()
+                );
+                if let Some(presenter) = &mut self.presenter {
+                    presenter.invalidate();
+                }
+            }
+        }
         let execute_us = execute_start.elapsed().as_micros();
         if let Some(capture) = &mut self.capture {
             if h.ty == 0x30 {
@@ -539,10 +558,15 @@ impl<C: Clock> Session<C> {
         if let Err(fault) = result {
             if !has_error {
                 if self.diagnostics.error_detail(self.verbose) {
-                    eprintln!("opgpu: request_seq={} ctx={ctx} error={fault}", h.seq);
+                    eprintln!(
+                        "opgpu: request_seq={} request_type={:#x} ctx={ctx} error={fault}",
+                        h.seq, h.ty
+                    );
                 }
-                let code = if matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40)
-                {
+                let code = if matches!(
+                    h.ty,
+                    0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
+                ) {
                     fault.code()
                 } else {
                     proto::E_NOT_IMPLEMENTED
@@ -552,7 +576,10 @@ impl<C: Clock> Session<C> {
             // Malformed commands never reached execution, so they do not evict
             // a valid side-effect request from the replay window.
             if matches!(fault, Fault::BadMessage(_))
-                && matches!(h.ty, 0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40)
+                && matches!(
+                    h.ty,
+                    0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
+                )
             {
                 self.history.pop_back();
                 return frames;
@@ -867,6 +894,140 @@ mod tests {
         assert_eq!(Header::parse(&events[0]).unwrap().ty, 0x52);
         s.presenter.take().unwrap().invalidate();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn cpu_scanout_focus_switch_unregister_and_completion() {
+        use crate::scanout::{Presenter, BGRA8_SRGB};
+        use std::time::Duration;
+        fn send(
+            s: &mut Session<Time>,
+            ram: &GuestRam,
+            seq: &mut u32,
+            ty: u16,
+            body: &[u8],
+        ) -> Vec<Vec<u8>> {
+            *seq += 1;
+            s.command(ram, &dump::message(ty, *seq, body))
+        }
+        fn words(words: &[u32]) -> Vec<u8> {
+            words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        }
+        fn flip(s: &mut Session<Time>, ram: &GuestRam, seq: &mut u32, ctx: u32, index: u32) {
+            let mut body = words(&[ctx, 0, index, 3]);
+            body.extend(42u64.to_le_bytes());
+            body.extend(0u64.to_le_bytes());
+            let events = send(s, ram, seq, 0x31, &body);
+            assert_eq!(events.len(), 1);
+            assert_eq!(Header::parse(&events[0]).unwrap().ty, 0x52);
+        }
+        let ram = ram();
+        let mut s = Session::new(Time);
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        s.presenter = Some(Presenter::new(None, Duration::ZERO, Some(tx)).unwrap());
+        let mut seq = 0;
+        let mut registrations = Vec::new();
+        for ctx in [7, 8, 9] {
+            assert!(send(&mut s, &ram, &mut seq, 0x10, &words(&[ctx, 100 + ctx, 0])).is_empty());
+            let va = 0x900000000 + u64::from(ctx) * 0x10000;
+            // CPU-only VideoOut uses the same CTX_CREATE/MAP protocol;
+            // neither a GC submit nor renderer initialization is required.
+            let mut map = words(&[ctx]);
+            map.extend(va.to_le_bytes());
+            map.extend(256u64.to_le_bytes());
+            map.extend(words(&[crate::GPU_READ, 0]));
+            map.extend((u64::from(ctx) * 0x10000).to_le_bytes());
+            assert!(send(&mut s, &ram, &mut seq, 0x20, &map).is_empty());
+            let mut registration = words(&[ctx, 0, 0]);
+            registration.extend(va.to_le_bytes());
+            registration.extend(words(&[2, 1, 64, BGRA8_SRGB, 0]));
+            assert!(send(&mut s, &ram, &mut seq, 0x40, &registration).is_empty());
+            registrations.push(registration);
+        }
+        // CPU stores after registration, no GC submit or renderer involved.
+        ram.write(0x70000, &[1, 2, 3, 255, 4, 5, 6, 255]).unwrap();
+        ram.write(0x80000, &[10, 20, 30, 255, 40, 50, 60, 255])
+            .unwrap();
+        ram.write(0x90000, &[70, 80, 90, 255, 100, 110, 120, 255])
+            .unwrap();
+        let policy = |ctx, title, selected| words(&[ctx, 0, title, selected, 0]);
+        assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(8, 1, 0)).is_empty());
+        flip(&mut s, &ram, &mut seq, 8, 0); // unfocused title completes, never observed
+        assert!(rx.try_recv().is_err());
+        flip(&mut s, &ram, &mut seq, 7, 0);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap().rgba,
+            [3, 2, 1, 255, 6, 5, 4, 255]
+        );
+        assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(8, 1, 8)).is_empty());
+        let revision = s.runtime.scanout_policy_revision();
+        assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(8, 1, 8)).is_empty());
+        // Steady flips do not cancel work.
+        assert_eq!(s.runtime.scanout_policy_revision(), revision);
+        // Compositor policies/flips and re-registration continue while the
+        // title has focus. Every caller forwards the same global selection.
+        for _ in 0..3 {
+            assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(7, 0, 8)).is_empty());
+            flip(&mut s, &ram, &mut seq, 7, 0);
+            assert_eq!(s.runtime.scanout_selection(), Some((8, 0)));
+        }
+        assert!(send(&mut s, &ram, &mut seq, 0x40, &registrations[0]).is_empty());
+        assert_eq!(s.runtime.scanout_selection(), Some((8, 0)));
+        flip(&mut s, &ram, &mut seq, 7, 0);
+        flip(&mut s, &ram, &mut seq, 7, u32::MAX); // background blank cannot erase the title
+        assert!(rx.try_recv().is_err());
+        flip(&mut s, &ram, &mut seq, 8, 0);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap().rgba,
+            [30, 20, 10, 255, 60, 50, 40, 255]
+        );
+        ram.write(0x80000, &[11, 21, 31, 255, 41, 51, 61, 255])
+            .unwrap();
+        flip(&mut s, &ram, &mut seq, 8, 0);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap().rgba,
+            [31, 21, 11, 255, 61, 51, 41, 255]
+        );
+        // SysCore explicitly returns application focus to ShellUI. Continued
+        // title policies/flips must retain the selected composition output.
+        assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(7, 0, 7)).is_empty());
+        assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(8, 1, 7)).is_empty());
+        flip(&mut s, &ram, &mut seq, 8, 0);
+        assert!(rx.try_recv().is_err());
+        flip(&mut s, &ram, &mut seq, 7, 0);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().ctx, 7);
+        assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(9, 1, 9)).is_empty());
+        flip(&mut s, &ram, &mut seq, 8, 0);
+        assert!(rx.try_recv().is_err());
+        flip(&mut s, &ram, &mut seq, 9, 0);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().ctx, 9);
+        // Context death releases selection; explicit system policy restores ShellUI.
+        assert!(send(&mut s, &ram, &mut seq, 0x11, &words(&[9])).is_empty());
+        assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(7, 0, 0)).is_empty());
+        flip(&mut s, &ram, &mut seq, 7, 0);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap().ctx, 7);
+        let unregister = words(&[8, 0, 0]);
+        assert!(send(&mut s, &ram, &mut seq, 0x41, &unregister).is_empty());
+        assert!(send(&mut s, &ram, &mut seq, 0x41, &unregister).is_empty());
+        assert!(s.runtime.registration(8, 0, 0).is_none());
+        assert!(send(&mut s, &ram, &mut seq, 0x40, &registrations[1]).is_empty());
+        assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(8, 1, 8)).is_empty());
+        flip(&mut s, &ram, &mut seq, 8, 0);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap().rgba,
+            [31, 21, 11, 255, 61, 51, 41, 255]
+        );
+        // Malformed policy is side-effect free and cannot change selection.
+        assert_eq!(
+            Header::parse(&send(&mut s, &ram, &mut seq, 0x42, &words(&[8, 0, 2, 0, 0]))[0])
+                .unwrap()
+                .ty,
+            0x5f
+        );
+        assert!(s.runtime.scanout_allowed(8, 0));
+        assert!(!s.runtime.scanout_allowed(7, 0));
+        assert_eq!(s.diagnostics.submits, 0);
+        assert_eq!(s.diagnostics.errors, 1); // only the intentionally malformed policy
+        s.presenter.take().unwrap().invalidate();
     }
     #[test]
     fn diagnostics_have_bounded_output_and_keep_execution_distribution() {

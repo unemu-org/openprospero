@@ -150,7 +150,7 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 	/* Refuse unknown identities and suboperations before handle validation. */
 	if (command == ORBIS_DCE_REQUEST) {
 		switch (request->op) {
-		case 0: case 1: case 6: case 9: case 0xa: case 0xb: case 0xc: case 0x13:
+		case 0: case 1: case 4: case 5: case 6: case 9: case 0xa: case 0xb: case 0xc: case 0x13:
 			break;
 		case 0x12:
 			return (EINVAL); /* READ Sys-only; handle must be zero. */
@@ -168,7 +168,7 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 		if (request->handle != 0 || request->a > 3)
 			return (EINVAL);
 		port = &file->port[request->a];
-		if (port->open)
+		if (port->open || port->retiring)
 			return (EBUSY);
 		handle = request->a + 1; /* ASSUMED per-file handles 1..4. */
 		error = dce_out(request->c, &handle, sizeof(handle));
@@ -192,6 +192,25 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 				return (EBUSY);
 			orbis_dce_live_close(port);
 			bzero(port, sizeof(*port));
+			return (0);
+		case 4:
+			/* READ VideoOut +23ea..2417 and +6e4c..6ebc:
+			 * op 4, a is a buffer index (0..15), not an attribute slot. */
+			if (request->a >= 16 || !(port->buffers & (1U << request->a))) return (EINVAL);
+			if (port->pending != 0) return (EBUSY);
+			error = orbis_dce_unregister(port, request->a);
+			if (error != 0) return (error);
+			port->buffers &= ~(1U << request->a);
+			bzero(&port->buffer_data[request->a], sizeof(port->buffer_data[0]));
+			return (0);
+		case 5:
+			/* READ +121b..1264: attribute set retirement follows its
+			 * per-buffer op-4 loop. Do not remove an in-use attribute. */
+			if (request->a >= 4 || !(port->attributes & (1U << request->a))) return (EINVAL);
+			for (slot = 0; slot < 16; slot++)
+				if ((port->buffers & (1U << slot)) && port->buffer_data[slot].attribute == request->a) return (EBUSY);
+			port->attributes &= ~(1U << request->a);
+			bzero(port->attribute_data[request->a], sizeof(port->attribute_data[0]));
 			return (0);
 		case 6:
 			if ((int64_t)request->a < -1 || (int64_t)request->a > 2)
@@ -273,9 +292,9 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 			return (EINVAL);
 		/* READ one address per ioctl. Admission validates the first word;
 		 * complete surface extent/format validation belongs to execution. */
-		error = orbis_graphics_range(td, buffer->address, 4, 0x10, false);
+		error = orbis_graphics_range(td, buffer->address, 4, port->live == NULL ? 0x10 : 0, false);
 		if (error == 0 && buffer->stereo)
-			error = orbis_graphics_range(td, buffer->right, 4, 0x10, false);
+			error = orbis_graphics_range(td, buffer->right, 4, port->live == NULL ? 0x10 : 0, false);
 		if (error == 0) error = orbis_dce_register(port, td, buffer);
 		if (error == 0) {
 			port->buffer_data[buffer->index] = *buffer;

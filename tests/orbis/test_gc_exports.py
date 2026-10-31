@@ -15,7 +15,7 @@ class Exports(unittest.TestCase):
         source = (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
         structure = re.search(r'struct gc_export \{.*?\n\};', source, re.S)[0]
         helpers = source[source.index('static struct gc_export *\ngc_split'):
-                         source.index('int\norbis_gc_forward_flip')]
+                         source.index('/* gpu_busy reserves the shared cache')]
         result = source[source.index('static int\ngc_submit_result('):source.index('static int\ngc_send(')]
         errors = (REPO / 'graphics/protocol/errors.h').read_text()
         shim = (REPO / 'tests/orbis/host/gc_exports.c').read_text()

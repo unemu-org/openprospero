@@ -397,6 +397,21 @@ Strategy: S10 (`op-5ry.14`).
   (MoltenVK, warm Metal cache): no BadPacket and no compositor reset, about 14.3 UI frames per
   second (2.1 on the previous main), steady 24-draw submit about 56 ms (MEASURED). The next step
   is asynchronous submit admission (op-xe1.19).
+- **Amendment 2026-10-31 (op-hdt.16, `docs/research/s28-scanout.md`): CPU-drawn VideoOut
+  buffers reach the presenter, and one port is presented at a time.** VideoOut registration
+  exports supported CPU-readable direct and flexible surfaces through the existing GC page,
+  object and revocation machinery, bounded to the surface instead of its heap; Sony mmap metadata
+  and CPU protections are unchanged. Buffer unregister (DCE op 4, READ from `libSceVideoOut`),
+  attribute retirement (op 5), VM changes and process-image retirement revoke runtime access
+  before pages are released; an uncertain revocation keeps the pages quarantined. Before each
+  flip the kernel forwards a presentation policy: the first focused primary PID in SysCore's
+  exact-jail HID application list (selector 3) that owns a registered title-profile port, else
+  the system composition output (output 1 preferred). The selection rule, the authinfo profile as
+  a proxy for game category and the output-1 preference are ASSUMED (proper path op-xe1.21), not
+  measured retail display policy. Selection affects observation only: background flips keep
+  their FLIP_DONE, labels and timing. S24 scan2 shows the authored title's menu in its own
+  CPU-written buffer (MEASURED, outside the repository); focus then returns to a restarted
+  ShellUI because ShellUI crashes at title launch (op-hdt.30).
 
 ## Elements
 

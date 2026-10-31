@@ -623,7 +623,14 @@ int main(void) {
  fail_priv=0;assert(!sce_hid_open(&node,0,0,&td) && sce_hid_busy());
  struct sce_hid_focus f={1,{1079,99,99,99}}, expected={1,{1079,0,0,0}};
  assert(!focus_call(&f,3,1));struct sce_hid_domain *da=jail_a.osd;
+ assert(focus_logs==1 && strstr(last_focus_log,"time_us=1000000 caller_pid=1") &&
+  strstr(last_focus_log,"selector=3 application=1 copied=1 count=1 ids=[1079,0,0,0] error=0"));
  assert(!memcmp(&da->focus[1][3],&expected,sizeof(expected)));
+ struct sce_hid_focus snapshot;
+ sce_hid_app_focus(&jail_a,&snapshot);assert(!memcmp(&snapshot,&expected,sizeof(expected)));
+ sce_hid_app_focus(&jail_b,&snapshot);assert(snapshot.count==0);
+ snapshot.count=4;sce_hid_app_focus(&jail_a,&snapshot);
+ assert(snapshot.count==1 && snapshot.pids[0]==1079);
  for (unsigned app=0;app<2;app++) for (unsigned sel=0;sel<4;sel++) {
   if(sel==2) continue;
   f.count=4;for (unsigned i=0;i<4;i++) f.pids[i]=100+app*10+sel+i;
@@ -636,6 +643,20 @@ int main(void) {
  assert(focus_call(&f,2,1)==EINVAL && focus_call(&f,3,2)==EINVAL);
  assert(focus_call((void *)1,3,1)==EFAULT);
  assert(!memcmp(&saved,&da->focus[1][3],sizeof(saved)));
+ /* Logging has no lifetime cap and never limits focus updates. The same
+  * production FreeBSD limiter is used by the kernel and this harness. */
+ ticks+=1000;
+ for(unsigned i=0;i<40;i++) assert(!focus_call(&saved,3,1));
+ unsigned printed=focus_logs;
+ assert(sce_hid_focus_suppressed>=24 && sce_hid_focus_requests>printed);
+ ticks+=1000;test_time_us++;
+ assert(!focus_call(&saved,3,1) && focus_logs==printed+1);
+ assert(strstr(last_focus_log,"count=4 ids=[113,114,115,116]") &&
+  strstr(last_focus_log,"suppressed_total="));
+ assert(focus_call((void *)1,3,1)==EFAULT && strstr(last_focus_log,"copied=0 count=0") &&
+  strstr(last_focus_log,"error=14"));
+ assert(focus_call(&saved,2,1)==EINVAL && strstr(last_focus_log,"selector=2") &&
+  strstr(last_focus_log,"error=22"));
  /* Privilege is state with validation and system authorization, never a
   * credential grant. Idle is absence until the kernel attaches a pad. */
  struct sce_hid_privilege_request privilege={3,1};

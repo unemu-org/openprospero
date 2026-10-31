@@ -46,6 +46,7 @@ int orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ib, unsig
  (void)td; (void)ib; (void)n; (void)t; return ENOTTY;
 }
 int orbis_dce_live_open(struct orbis_graphics_file *f,struct thread *t,unsigned n) {(void)f;(void)t;(void)n;return 0;}
+int orbis_dce_unregister(struct orbis_graphics_port *p,unsigned i) {(void)p;(void)i;return 0;}
 void orbis_dce_live_close(struct orbis_graphics_port *p) {(void)p;}
 void orbis_dce_destroy(struct orbis_graphics_file *f) {(void)f;}
 void orbis_dce_status(struct orbis_graphics_port *p,uint8_t *s) {(void)p;(void)s;}

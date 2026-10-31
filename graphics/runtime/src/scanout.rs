@@ -153,7 +153,7 @@ struct Job {
 enum Work {
     Register(u32, u32, Registration),
     Frame(Job),
-    Blank(u32, u32),
+    Blank(u32, u32, u64),
 }
 
 /// Single in-flight frame, bounded metadata queue, and per-output sampling rate.
@@ -221,8 +221,19 @@ impl Presenter {
         videoout: u32,
         index: u32,
     ) {
+        if !runtime.scanout_allowed(ctx, videoout) {
+            return;
+        }
         if index == u32::MAX {
-            if self.tx.try_send(Work::Blank(ctx, videoout)).is_err() {
+            if self
+                .tx
+                .try_send(Work::Blank(
+                    ctx,
+                    videoout,
+                    self.epoch.generation.load(Ordering::Acquire),
+                ))
+                .is_err()
+            {
                 self.dropped += 1;
             }
             return;
@@ -276,7 +287,7 @@ fn worker(
         let error_source = match &work {
             Work::Frame(job) => (job.ctx, job.r.videoout, job.r.index),
             Work::Register(ctx, _, r) => (*ctx, r.videoout, r.index),
-            Work::Blank(ctx, videoout) => (*ctx, *videoout, u32::MAX),
+            Work::Blank(ctx, videoout, _) => (*ctx, *videoout, u32::MAX),
         };
         let result = (|| -> Result<(), String> {
             match work {
@@ -286,7 +297,10 @@ fn worker(
                         writeln!(manifest, "{{\"type\":\"register\",\"ctx\":{ctx},\"pid\":{pid},\"videoout\":{},\"index\":{},\"va\":{},\"width\":{},\"height\":{},\"pitch\":{},\"format\":{},\"tiling\":{}}}", r.videoout, r.index, r.va, r.width, r.height, r.pitch, r.format, r.tiling).map_err(|e| e.to_string())?;
                     }
                 }
-                Work::Blank(ctx, videoout) => {
+                Work::Blank(ctx, videoout, generation) => {
+                    if epoch.generation.load(Ordering::Acquire) != generation {
+                        return Ok(());
+                    }
                     if let Some((_, manifest)) = &mut output {
                         writeln!(
                             manifest,
@@ -529,6 +543,31 @@ mod tests {
         p.flip(&runtime, &GuestRam::default(), 7, 1, 0);
         assert_eq!(p.dropped, 2);
         assert!(!p.busy.load(Ordering::Acquire));
+    }
+    #[test]
+    fn focus_change_cancels_a_queued_blank() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let epoch = Arc::new(Epoch {
+            generation: AtomicU64::new(0),
+            reading: Mutex::new(()),
+        });
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut p = Presenter {
+            tx,
+            epoch: epoch.clone(),
+            busy: busy.clone(),
+            last: BTreeMap::new(),
+            interval: Duration::ZERO,
+            dropped: 0,
+        };
+        let mut runtime = crate::Runtime::default();
+        runtime.create(7).unwrap();
+        p.flip(&runtime, &GuestRam::default(), 7, 1, u32::MAX);
+        p.invalidate();
+        drop(p);
+        let (window, received) = mpsc::sync_channel(1);
+        worker(rx, None, Some(window), epoch, busy);
+        assert!(received.try_recv().is_err());
     }
     #[test]
     fn revocation_cancels_queued_reads_and_drains_active_reads() {

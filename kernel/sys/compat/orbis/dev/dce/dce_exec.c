@@ -1,5 +1,5 @@
 /*- SPDX-License-Identifier: BSD-2-Clause */
-/* Synthetic pixel-less display. Runtime owns flip completion. This timer only
+/* Synthetic display completion. Runtime owns flip completion. This timer only
  * posts independent vblank events; neither path fetches PM4 or stores labels.
  * Graphics sx serializes ioctl/GC work. display_mtx protects the image registry,
  * timer and completion matching; transport callbacks never acquire graphics sx. */
@@ -7,6 +7,9 @@
 #include <sys/systm.h>
 #include <sys/callout.h>
 #include <sys/kernel.h>
+#include <sys/jail.h>
+#include <sys/sx.h>
+#include <sys/ucred.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
@@ -18,6 +21,7 @@
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/sce/sce_event.h>
+#include <compat/sce/sce_hid.h>
 #include <compat/orbis/dev/gc/graphics.h>
 
 static MALLOC_DEFINE(M_DCE_EXEC, "dce exec", "virtual display ports");
@@ -33,6 +37,10 @@ struct dce_pending {
 };
 struct orbis_dce_live {
 	TAILQ_ENTRY(orbis_dce_live) link;
+	struct prison *prison; /* owning reference, exact-jail policy */
+	pid_t pid;
+	uint32_t registered;
+	uint64_t scanout_va[16], scanout_size[16];
 	struct sce_proc *image; /* owning ref; never use curproc in a callback */
 	struct orbis_graphics_port *port;
 	struct callout timer;
@@ -42,6 +50,10 @@ struct orbis_dce_live {
 	uint32_t ctx, number, current;
 	uint64_t epoch;
 	bool active;
+	bool context_retired; /* image detach owns UNMAP/CTX_DESTROY */
+	struct timeval policy_last;
+	int policy_pps;
+	uint64_t policy_requests, policy_suppressed;
 	TAILQ_HEAD(, dce_pending) pending;
 };
 static TAILQ_HEAD(, orbis_dce_live) displays = TAILQ_HEAD_INITIALIZER(displays);
@@ -82,6 +94,8 @@ orbis_dce_live_open(struct orbis_graphics_file *file, struct thread *td, unsigne
 	PROC_LOCK(td->td_proc); sp = sce_proc_hold(td->td_proc); PROC_UNLOCK(td->td_proc);
 	if (sp == NULL) return (ESRCH);
 	live = malloc(sizeof(*live), M_DCE_EXEC, M_WAITOK | M_ZERO);
+	live->prison = td->td_ucred->cr_prison; prison_hold(live->prison);
+	live->pid = td->td_proc->p_pid;
 	live->image = sp; live->ctx = sp->gpu_context; live->epoch = sp->gpu_epoch;
 	live->number = number; live->current = UINT32_MAX;
 	live->port = &file->port[number]; live->active = true;
@@ -93,7 +107,7 @@ orbis_dce_live_open(struct orbis_graphics_file *file, struct thread *td, unsigne
 	live->next = sbinuptime() + DCE_PERIOD;
 	callout_reset_sbt(&live->timer, live->next, 0, dce_vblank, live, C_ABSOLUTE);
 	mtx_unlock(&display_mtx);
-	printf("opgpu: DCE port %u ctx %u synthetic 60000/1001 Hz, no pixels; independent vblank; provisional event data\n", number, live->ctx);
+	printf("opgpu: DCE port %u ctx %u synthetic 60000/1001 Hz, mapped scanout; independent vblank; provisional event data\n", number, live->ctx);
 	return (0);
 }
 
@@ -105,7 +119,10 @@ orbis_dce_detach(struct sce_proc *sp)
 	 * Old-image knlists remain referenced until the corresponding fd closes. */
 	mtx_lock(&display_mtx);
 	TAILQ_FOREACH(live, &displays, link)
-		if (live->image == sp) live->active = false;
+		if (live->image == sp) {
+			live->active = false;
+			live->context_retired = true;
+		}
 	mtx_unlock(&display_mtx);
 }
 
@@ -116,12 +133,26 @@ orbis_dce_live_close(struct orbis_graphics_port *port)
 	struct dce_pending *p;
 	if (live == NULL) return;
 	mtx_lock(&display_mtx);
+	port->retiring = true;
 	live->active = false; TAILQ_REMOVE(&displays, live, link); port->live = NULL;
 	mtx_unlock(&display_mtx);
 	callout_drain(&live->timer);
+	/* Retire runtime registrations before UNMAP drains outstanding reads. */
+	for (unsigned i = 0; i < 16; i++) {
+		struct { uint32_t ctx, port, index; } u = {live->ctx, live->number, i};
+		/* Exec/exit already retired this image's exports and runtime
+		 * context, even if an inherited fd outlives the image. */
+		if (live->context_retired) break;
+		if (!(live->registered & (1U << i))) continue;
+		(void)orbis_gpu_send(live->epoch, live->ctx, 0x41, &u, sizeof(u), 0, NULL, NULL);
+		if (live->scanout_size[i] != 0)
+			(void)orbis_gpu_scanout_revoke(live->image, live->scanout_va[i], live->scanout_size[i]);
+	}
+	port->retiring = false;
 	while ((p = TAILQ_FIRST(&live->pending)) != NULL) {
 		TAILQ_REMOVE(&live->pending, p, link); free(p, M_DCE_EXEC);
 	}
+	prison_free(live->prison);
 	sce_proc_release(live->image); free(live, M_DCE_EXEC);
 }
 
@@ -146,7 +177,7 @@ dce_owner(struct orbis_dce_live *live, struct thread *td)
 int
 orbis_dce_access(struct orbis_graphics_port *port, struct thread *td)
 {
-	return (port->live == NULL ? 0 : dce_owner(port->live, td));
+	return (port->retiring ? EBUSY : port->live == NULL ? 0 : dce_owner(port->live, td));
 }
 
 uint32_t
@@ -165,6 +196,126 @@ orbis_dce_label_map(struct sce_proc *sp, uint64_t va, uint64_t size)
 	return (kind);
 }
 
+/* 32bpp DCE allocation rules READ in t5-scanout: linear rows,
+ * mode 1 height padded to 64, mode 2 to 128. Unsupported pixel formats
+ * retain the old diagnostic-only registration path. Never infer their bpp. */
+static int
+dce_extent(uint64_t va, uint32_t width, uint32_t height, uint32_t pitch,
+    uint32_t format, uint32_t tiling, uint64_t *size)
+{
+	uint32_t rows, align, base;
+	*size = 0;
+	if (format != 0x80000000 && format != 0x80002200) return (0);
+	if (tiling > 2) return (0);
+	align = tiling == 0 ? 1 : tiling == 1 ? 64 : 128;
+	base = tiling == 0 ? 256 : tiling == 1 ? 32768 : 65536;
+	if (width == 0 || height == 0 || width > pitch || width > 8192 || height > 8192 ||
+	    pitch % (tiling == 0 ? 64 : 128) != 0 || va % base != 0) return (EINVAL);
+	rows = (height + align - 1) & ~(align - 1);
+	*size = (uint64_t)pitch * rows * 4;
+	if (*size > 128ULL * 1024 * 1024 || va >= (1ULL << 40) ||
+	    *size > (1ULL << 40) - va) return (E2BIG);
+	return (0);
+}
+
+/* Unregister a buffer index. Other aliases may lose a shared export; their
+ * next flip re-establishes it. retiring excludes reuse while VM revoke waits. */
+int
+orbis_dce_unregister(struct orbis_graphics_port *port, unsigned index)
+{
+	struct orbis_dce_live *live = port->live;
+	struct { uint32_t ctx, port, index; } u;
+	uint64_t va, size;
+	int error;
+	if (live == NULL) return (0);
+	u.ctx = live->ctx; u.port = live->number; u.index = index;
+	error = orbis_gpu_send(live->epoch, live->ctx, 0x41, &u, sizeof(u), 0, NULL, NULL);
+	if (error != 0) return (error);
+	va = live->scanout_va[index]; size = live->scanout_size[index];
+	live->scanout_size[index] = 0; live->registered &= ~(1U << index);
+	port->buffers &= ~(1U << index);
+	port->retiring = true;
+	error = size == 0 ? 0 : orbis_gpu_scanout_revoke(live->image, va, size);
+	port->retiring = false;
+	return (error);
+}
+
+/* ASSUMED scanout arbitration: first focused application with a live title
+ * port wins (lowest port/context breaks ties). No focused title => existing
+ * system/ShellUI/compositor path. Never grant focus merely for registering.
+ * The list is READ SysCore's HID application selector 3, not a retail display
+ * arbitration claim. Image detach removes old ports before PID reuse. */
+static int
+dce_policy(struct orbis_dce_live *live)
+{
+	struct sce_hid_focus focus;
+	struct orbis_dce_live *candidate;
+	struct { uint32_t ctx, port, title, selected, selected_port; } policy = {
+	    .ctx = live->ctx, .port = live->number };
+	bool active, title;
+	struct timeval tv;
+	int rank = 4, error;
+	unsigned title_ports = 0;
+	uint32_t system_ctx = 0, system_port = 0;
+	pid_t selected_pid = 0, system_pid = 0;
+
+	sce_hid_app_focus(live->prison, &focus);
+	sx_slock(&live->image->lock); policy.title = live->image->title;
+	sx_sunlock(&live->image->lock);
+	TAILQ_FOREACH(candidate, &displays, link) {
+		mtx_lock(&display_mtx); active = candidate->active;
+		mtx_unlock(&display_mtx);
+		if (!active || candidate->prison != live->prison || candidate->port->buffers == 0) continue;
+		sx_slock(&candidate->image->lock); title = candidate->image->title;
+		sx_sunlock(&candidate->image->lock);
+		if (!title) {
+			/* ASSUMED system composition port: observed GnmCompositor
+			 * output 1 outranks auxiliary SysAvControl output 0. Keep
+			 * the existing ShellUI composition path when no title wins. */
+			if (system_ctx == 0 || (candidate->number == 1 && system_port != 1) ||
+			    (system_port != 1 && candidate->number < system_port) ||
+			    (candidate->number == system_port && candidate->ctx < system_ctx)) {
+				system_ctx = candidate->ctx; system_port = candidate->number;
+				system_pid = candidate->pid;
+			}
+			continue;
+		}
+		title_ports++;
+		for (int i = 0; i < focus.count; i++) {
+			if (focus.pids[i] != candidate->pid || i > rank) continue;
+			if (i == rank && (candidate->number > policy.selected_port ||
+			    (candidate->number == policy.selected_port && candidate->ctx >= policy.selected))) continue;
+			rank = i; policy.selected = candidate->ctx; policy.selected_port = candidate->number;
+			selected_pid = candidate->pid;
+		}
+	}
+	if (policy.selected == 0) {
+		policy.selected = system_ctx; policy.selected_port = system_port;
+		selected_pid = system_pid;
+	}
+	error = orbis_gpu_send(live->epoch, live->ctx, 0x42, &policy, sizeof(policy), 0, NULL, NULL);
+	/* Per-port rate limit, no lifetime cap. Graphics sx serializes these
+	 * counters. Log the exact snapshot and payload actually sent, including
+	 * failed forwarding; registration never confers application focus. */
+	live->policy_requests++;
+	if (ppsratecheck(&live->policy_last, &live->policy_pps, 4)) {
+		getmicrouptime(&tv);
+		printf("opgpu: videoout-policy time_us=%ju caller_pid=%d jail=%d "
+		    "ctx=%u port=%u title=%u selector=3 application=1 count=%d "
+		    "ids=[%d,%d,%d,%d] title_ports=%u selected=(%u,%u) error=%d "
+		    "owner_pid=%d selected_pid=%d source=%s "
+		    "request=%ju suppressed_total=%ju\n",
+		    (uintmax_t)((uint64_t)tv.tv_sec * 1000000 + tv.tv_usec),
+		    curproc->p_pid, live->prison->pr_id, policy.ctx, policy.port,
+		    policy.title, focus.count, focus.pids[0], focus.pids[1],
+		    focus.pids[2], focus.pids[3], title_ports,
+		    policy.selected, policy.selected_port, error,
+		    live->pid, selected_pid, rank < 4 ? "focused-title" : "system-fallback",
+		    (uintmax_t)live->policy_requests, (uintmax_t)live->policy_suppressed);
+	} else live->policy_suppressed++;
+	return (error);
+}
+
 int
 orbis_dce_register(struct orbis_graphics_port *port, struct thread *td,
     const struct orbis_dce_buffer *buffer)
@@ -173,15 +324,28 @@ orbis_dce_register(struct orbis_graphics_port *port, struct thread *td,
 	struct { uint32_t ctx, port, index; uint64_t va; uint32_t width, height,
 	    pitch, format, tiling; } __packed r;
 	const uint8_t *a = (const uint8_t *)port->attribute_data[buffer->attribute];
+	uint64_t size;
 	int error;
 	if (live == NULL) return (0);
 	if ((error = dce_owner(live, td)) != 0) return (error);
+	if (port->pending != 0) return (EBUSY);
 	r.ctx = live->ctx; r.port = live->number; r.index = buffer->index; r.va = buffer->address;
 	/* READ 11.00 libSceVideoOut ioctl construction at 0x6a4b..0x6a7a:
 	 * format +12, translated tiling +16, pitch +20, width +24, height +28.
-	 * Keep the original 48 bytes too; no inferred surface size is accessed. */
+	 * Keep the original 48 bytes; dce_extent bounds the supported surface layouts. */
 	memcpy(&r.format, a + 12, 4); memcpy(&r.tiling, a + 16, 4);
 	memcpy(&r.pitch, a + 20, 4); memcpy(&r.width, a + 24, 4); memcpy(&r.height, a + 28, 4);
+	error = dce_extent(r.va, r.width, r.height, r.pitch, r.format, r.tiling, &size);
+	if (error != 0) return (error);
+	if (port->buffers & (1U << buffer->index)) {
+		error = orbis_dce_unregister(port, buffer->index);
+		if (error != 0) return (error);
+	}
+	if (size != 0 && (error = orbis_gpu_scanout(td, r.va, size)) != 0) return (error);
+	/* Track even a lost REGISTER reply so close/exit still revoke its MAPs. */
+	live->registered |= 1U << buffer->index;
+	live->scanout_va[buffer->index] = r.va;
+	live->scanout_size[buffer->index] = size;
 	return (orbis_gpu_send(live->epoch, live->ctx, 0x40, &r, sizeof(r), 0, NULL, NULL));
 }
 
@@ -222,6 +386,8 @@ dce_send_flip(struct orbis_dce_live *live, struct dce_pending *p, uint64_t submi
 	int error;
 	/* v1 has no token field on FLIP: association is its completed submit ID.
 	 * Tokens are consumed in port FIFO order, avoiding early presentation. */
+	error = dce_policy(live);
+	if (error != 0) return (error);
 	f.ctx = live->ctx; f.port = live->number; f.index = p->index; f.mode = p->mode;
 	f.argument = p->argument; f.submit = submit;
 	p->sent = true; live->submitted_tsc = cpu_ticks();
@@ -248,6 +414,10 @@ orbis_dce_flip(struct orbis_graphics_port *port, struct thread *td,
 	if (port->pending != 0 && flip->eop == 0) return (EBUSY);
 	if (port->pending >= DCE_PENDING_MAX) return (EAGAIN);
 	if (flip->eop > 1) return (EINVAL);
+	if (flip->eop == 0 && flip->index < 16 && live->scanout_size[flip->index] != 0) {
+		error = orbis_gpu_scanout(td, live->scanout_va[flip->index], live->scanout_size[flip->index]);
+		if (error != 0) return (error);
+	}
 	p = malloc(sizeof(*p), M_DCE_EXEC, M_WAITOK | M_ZERO);
 	p->index = flip->index; p->mode = flip->mode; p->argument = flip->argument;
 	if (flip->eop != 0) {
@@ -280,6 +450,28 @@ orbis_dce_take(struct thread *td, uint64_t token)
 	}
 	mtx_unlock(&display_mtx);
 	return (error);
+}
+
+/* Called with graphics sx and a claimed FIFO token, before the GC snapshot.
+ * Re-pin only this surface alongside the IB mappings: another registration
+ * sharing its last page may have revoked it since registration. */
+int
+orbis_dce_surface(struct thread *td, uint64_t token, uint64_t *va, uint64_t *size)
+{
+	struct orbis_dce_live *live;
+	struct dce_pending *p;
+	*va = *size = 0;
+	TAILQ_FOREACH(live, &displays, link) {
+		p = TAILQ_FIRST(&live->pending);
+		if (live->image != sce_proc_get(td->td_proc) || p == NULL ||
+		    p->token != token || !p->claimed) continue;
+		if (p->index < 16) {
+			*va = live->scanout_va[p->index];
+			*size = live->scanout_size[p->index];
+		}
+		return (0);
+	}
+	return (EINVAL);
 }
 
 int

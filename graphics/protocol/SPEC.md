@@ -103,6 +103,8 @@ struct Header {          // 16 bytes
 | 0x32 | `QUEUE_MAP` | `u32 ctx, u32 queue, u32 pipe, u32 slot, u32 priority, u32 ring_log2, u64 ring_va, u64 rptr_va, u64 doorbell_offset` | a compute ring (`sceGnmMapComputeQueue[WithPriority]`, S01): `ring_va` is `2^ring_log2` bytes in a GPU-RW mapping, `rptr_va` the read pointer the runtime updates, `doorbell_offset` the word in the doorbell page the process writes the new write pointer to; `queue` 1…63; `ring_log2` 4…40 (at least one 16-byte packet, at most the 40-bit GPU address space); values outside are `BAD_MESSAGE` |
 | 0x34 | `QUEUE_UNMAP` | `u32 ctx, u32 queue` | the runtime stops watching the ring; work in it is abandoned |
 | 0x40 | `VIDEOOUT_REGISTER` | `u32 ctx, u32 videoout, u32 index, u64 va, u32 width, u32 height, u32 pitch, u32 format, u32 tiling` | `sceVideoOutRegisterBuffers` |
+| 0x41 | `VIDEOOUT_UNREGISTER` | `u32 ctx, u32 videoout, u32 index` | retire one registration, cancel observations before acknowledging; idempotent |
+| 0x42 | `VIDEOOUT_POLICY` | `u32 ctx, u32 videoout, u32 title, u32 selected_ctx, u32 selected_port` | kernel-provided presentation policy; title 0/1, selected_ctx 0 selects the existing system path (selected_port must be 0); otherwise only the selected pair is observed; never suppress FLIP_DONE |
 
 0x33 is reserved for `DOORBELL {u32 ctx, u32 queue, u32 wptr}`, should the kernel ever have to
 trap doorbell writes instead of sharing the page (S01 §6, ASSUMED unnecessary).
@@ -547,3 +549,27 @@ creates a visibility or release boundary. Graphics and compute pipeline cache hi
 are counted separately; measured warm submits must create no pipelines of either
 kind. Mechanism, exactness argument, fault handling and GPU validation limits:
 [t5-vertex-prepass-render-pass.md](../../docs/research/t5-vertex-prepass-render-pass.md).
+
+### CPU scanout and focus (op-hdt.16)
+
+CPU-readable direct/flexible display surfaces may be exported read-only to
+scanout even without Sony GPU-read protection. The kernel holds their pages
+and VM object through MAP retirement, uses the existing VM mutation gate and
+confirmed UNMAP before release, and quarantines unconfirmed revocations.
+Surface extents are bounded to 128 MiB, aggregate context exports to 1 GiB.
+UNREGISTER precedes UNMAP; shared aliases re-export before their next use.
+
+`VIDEOOUT_POLICY` is an **ASSUMED** adapter policy derived from SysCore's HID
+application focus (selector 3, primary PIDs). The first focused title-profile
+image with registered buffers wins; lowest port, then context breaks ties.
+Other flips still complete. Without a focused title port, the kernel selects
+an active registered system port, preferring output 1 (the observed
+GnmCompositor/ShellUI composition path) over auxiliary output 0, then the
+lowest context. This preference and using the existing title-profile boundary
+as the game-category proxy are ASSUMED. With no system port, selected_ctx 0
+keeps title ports ineligible.
+Clients which send no policy retain the prior observation behavior. A changed
+policy cancels queued observations and drains RAM reads; context destruction,
+last-buffer unregister, reset and queue stop discard the corresponding policy.
+The kernel recomputes policy before every actual flip, including EOP flips.
+This is not a claim about retail display composition or HID input arbitration.
