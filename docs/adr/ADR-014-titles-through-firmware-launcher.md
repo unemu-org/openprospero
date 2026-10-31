@@ -37,3 +37,17 @@ When the firmware path starts a title (T3), or when a use case needs titles with
 - `docs/research/t2-dynlib-startup.md` (own-title calibration, VM and retail runs, 2026-10-23).
 - `docs/research/t2-np-alloc.md` (op-mol.42).
 - Target epics `op-4h1` (T1), `op-mol` (T2), `op-hdt` (T3).
+
+## Amendments
+
+- **2026-10-31, a development launch requester (owner decision, op-hdt.26).** Pad navigation of the
+  original home screen under TCG is slow and drops or overshoots steps, so the S24 development loop
+  may ask the firmware launcher to start a title through a small helper (`lnc_kick`, built with the
+  orbis-porting-kit) that the harness runs inside the Sony jail at a chosen time. The helper only
+  calls the original `sceLncUtilLaunchApp` through libSceLncUtil's IPC to ShellCore; LNC, SysCore,
+  budgets, sandbox mounts and exec stay the unchanged firmware path, and the title's own behaviour is
+  measured there. Only the requester differs from ShellUI. If ShellCore requires a system caller, the
+  helper's identity is a documented development profile in the authinfo policy (ASSUMED, never a
+  copied retail identity). T3 acceptance remains a title started from its home-screen tile by pad
+  input; the helper is not evidence for that step (proper-path bead).
+
