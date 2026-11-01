@@ -4,17 +4,16 @@
 #include "freebsd_test.h"
 
 struct action { void (*handler)(int, void *, void *); int flags; unsigned mask[4]; };
-/* orbis_sendsig currently delegates to native sendsig. This prefix is from
- * pinned FreeBSD x86/ucontext.h + sys/_ucontext.h, NOT a Sony layout.
- * Inspect the interrupted syscall result, then exit: Orbis sigreturn is
- * unavailable. Do not return through the native trampoline's syscall 417. */
-struct native_context { unsigned mask[4]; u64 mc[26]; };
+/* Sony sce_thread_context.h: mcontext at whole-context +0x40.
+ * Inspect this fixture's interrupted syscall result, then exit. Returning
+ * handlers are exercised separately by signal_frame.c. */
+struct sony_context { unsigned mask[4]; unsigned char prefix[0x30]; u64 mc[26]; };
 static unsigned char header[32];
 static unsigned char expected[32];
 
 static void interrupted(int sig, void *info, void *context)
 {
-    struct native_context *uc = context;
+    struct sony_context *uc = context;
     (void)info;
     int ok = sig == 30 && uc->mc[7] == 4 && (uc->mc[22] & 1) != 0;
     ok &= same(header, expected, sizeof(header));

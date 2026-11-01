@@ -36,6 +36,7 @@
 #include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 #include <compat/orbis/orbis_syscall.h>
+#include <compat/orbis/orbis_signal.h>
 
 /* At most this many "unknown syscall" lines per second (chapter 10). */
 #define	ORBIS_NOSYS_PPS		10
@@ -157,7 +158,7 @@ orbis_exec_setregs(struct thread *td, struct image_params *imgp,
 static void
 orbis_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 {
-	sendsig(catcher, ksi, mask);
+	orbis_sendsig_abi(catcher, ksi, mask);
 	orbis_fpu_init(curthread);
 }
 

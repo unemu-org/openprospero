@@ -1118,6 +1118,24 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                     rc_of(o).get("umtx-rc") == 0 and "FAIL" not in o and
                     line_in(o, "ok   " + completion), o)
 
+    if r.group("signal_frame"):
+        o = r.sh(f"{J} timeout -k 2 20 /root/orbis/signal_frame; echo signal-frame-rc=$?",
+                 timeout=30, kernel=True)
+        r.image("tests/orbis/images/signal_frame.c", o)
+        r.check("Orbis raw 416 returning signal handlers",
+                rc_of(o).get("signal-frame-rc") == 0 and "FAIL" not in o and
+                line_in(o, "ok   Sony signal frame complete"), o)
+        name = "Orbis real libkernel sigaction returning signal handlers"
+        title = manifest.get("title")
+        if not title or not title.get("staged"):
+            r.skip(name, "Sony firmware/title inputs absent; set OP_PS4_FW and ORBIS_KIT_DIR")
+        else:
+            command = "/root/orbis/signal_frame_public; echo signal-frame-rc=$?"
+            o = r.sh(ipmi_guest.public_command(J, command), timeout=50, kernel=True)
+            r.image("tests/orbis/images/signal_frame.c", o)
+            r.check(name, rc_of(o).get("signal-frame-rc") == 0 and "FAIL" not in o and
+                    line_in(o, "ok   Sony signal frame complete"), o)
+
     if r.group("thread_suspend"):
         o = r.sh(f"{J} timeout -k 2 180 /root/orbis/thread_suspend; echo thread-suspend-rc=$?",
                  timeout=190, kernel=True)

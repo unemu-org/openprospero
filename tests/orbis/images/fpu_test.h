@@ -85,8 +85,7 @@ static __attribute__((unused)) unsigned handler_value(void)
     return handler_mxcsr;
 }
 
-/* Orbis maps no sigreturn (417 is ENOSYS, tests/orbis/run.py nosys log), so
- * a handler must not return there: this variant runs in a thr_new thread,
+/* This legacy nonreturning-handler variant runs in a thr_new thread,
  * which sets MXCSR 0x1f80, signals itself, and whose handler records MXCSR
  * and ends the thread with thr_exit. */
 static volatile unsigned exit_handler_mxcsr = 0xffffffffu;

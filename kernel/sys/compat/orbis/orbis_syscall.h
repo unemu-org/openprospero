@@ -147,6 +147,7 @@
 #define	ORBIS_SYS_ksem_getvalue	407
 #define	ORBIS_SYS_ksem_destroy	408
 #define	ORBIS_SYS_sigaction	416
+#define	ORBIS_SYS_orbis_sigreturn	417
 #define	ORBIS_SYS_sigwait	429
 #define	ORBIS_SYS_thr_exit	431
 #define	ORBIS_SYS_thr_self	432

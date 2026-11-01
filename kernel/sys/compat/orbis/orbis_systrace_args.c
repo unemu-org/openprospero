@@ -1087,6 +1087,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* orbis_sigreturn */
+	case 417: {
+		struct orbis_sigreturn_args *p = params;
+		uarg[a++] = (intptr_t)p->context; /* const void * */
+		*n_args = 1;
+		break;
+	}
 	/* sigwait */
 	case 429: {
 		struct sigwait_args *p = params;
@@ -3749,6 +3756,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_sigreturn */
+	case 417:
+		switch (ndx) {
+		case 0:
+			p = "userland const void *";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* sigwait */
 	case 429:
 		switch (ndx) {
@@ -5949,6 +5966,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* sigaction */
 	case 416:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_sigreturn */
+	case 417:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

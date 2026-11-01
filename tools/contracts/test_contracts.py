@@ -890,10 +890,10 @@ class Anchors(unittest.TestCase):
 class Probes(unittest.TestCase):
     def test_probes_come_from_the_tests(self):
         probes = C.enosys_probes(C.REPO)
-        self.assertEqual(sorted(probes), [304, 417, 421, 422, 423, 1023, 5000])
+        self.assertEqual(sorted(probes), [304, 421, 422, 423, 1023, 5000])
         self.assertEqual(probes[304], "tests/orbis/images/parallel_orbis.c")
         self.assertEqual(probes[1023], "tests/orbis/images/syscalls.c")
-        for nr in (417, 421, 422, 423):
+        for nr in (421, 422, 423):
             self.assertEqual(probes[nr], "tests/orbis/images/start_syscalls.c")
 
     def test_live_record_on_a_probe(self):
@@ -1226,11 +1226,12 @@ class Repo(unittest.TestCase):
                       "tests/orbis/images/freebsd_files.c#188 COMPAT11 stat writes the old layout and reports ENOENT |", text)
         self.assertIn("| 400 | ksem_close | 0 | freebsd | partial | yes | stub | NOSTD | "
                       "tests/orbis/images/freebsd_ipc.c#400 ksem_close closes a named semaphore descriptor |", text)
-        self.assertIn("| 417 |  | 0 | undecided (S06) |  | no |  | STD |  |", text)
+        self.assertIn("| 417 | sigreturn | 0 | adapter | partial | yes | stub | STD | "
+                      "tests/orbis/images/signal_frame.c#417 Sony signal context returns to edited RIP with preserved state |", text)
         self.assertIn("| 454 | _umtx_op | 1 | adapter | partial | yes | stub | STD | "
                       "tests/orbis/images/umtx.c#Orbis umtx operation family |", text)
         self.assertIn("- reached, no class (no record, not undecided): 0 (none)", text)
-        self.assertIn("- undecided (S06), no record: 4 (417, 421, 422, 423)", text)
+        self.assertIn("- undecided (S06), no record: 3 (421, 422, 423)", text)
         self.assertIn("- freebsd records over a NOSTD entry, not live yet: 1 (461)", text)
         inp.records = [r for r in inp.records if r["nr"] != 454]
         text = C.report(inp, ["libkernel"])

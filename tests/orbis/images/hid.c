@@ -8,13 +8,13 @@ typedef __UINT64_TYPE__ uint64_t;
 typedef __INT32_TYPE__ int32_t;
 #include <compat/sce/sce_hid.h>
 struct action { void (*handler)(int, void *, void *); int flags; unsigned mask[4]; };
-/* READ native signal frame currently used by orbis_sendsig. Exit in handler:
- * Orbis sigreturn is unavailable, so never return to the trampoline. */
-struct native_context { unsigned mask[4]; u64 mc[26]; };
+/* READ Sony mcontext prefix; this read-interruption fixture exits in its
+ * handler. signal_frame.c separately covers returning handlers. */
+struct sony_context { unsigned mask[4]; unsigned char prefix[0x30]; u64 mc[26]; };
 static unsigned char blocked[32], unchanged[32];
 static void interrupted(int sig, void *info, void *context)
 {
-    struct native_context *uc=context;
+    struct sony_context *uc=context;
     (void)info;
     check(sig==30 && uc->mc[7]==4 && (uc->mc[22]&1) &&
         same(blocked,unchanged,sizeof(blocked)), "HID blocked read EINTR without input");

@@ -1,7 +1,7 @@
 /* op-gf6.10: FreeBSD-numbered calls used by libkernel's start sequence.
  * Freestanding, raw calls only; no Sony code or library. The runner supplies
  * a regular stdin containing "start\n" and execs us with our PID as argv[1].
- * No signal delivery: sigreturn/ucontext remain undecided.
+ * Returning signal handlers are covered by signal_frame.c.
  */
 #include "sce_test.h"
 
@@ -15,7 +15,6 @@
 #ifndef NATIVE
 /* Keep these unavailable until the supervisor resolves their ABI. The
  * contract checker also refuses any live ENOSYS_PROBE_* number. */
-#define ENOSYS_PROBE_SIGRETURN 417
 #define ENOSYS_PROBE_GETCONTEXT 421
 #define ENOSYS_PROBE_SETCONTEXT 422
 #define ENOSYS_PROBE_SWAPCONTEXT 423
@@ -285,14 +284,14 @@ int main(long *ap)
           "431 thr_exit writes completion and removes the child TID without returning");
 
 #ifndef NATIVE
-    static const int undecided[] = { ENOSYS_PROBE_SIGRETURN, ENOSYS_PROBE_GETCONTEXT,
+    static const int undecided[] = { ENOSYS_PROBE_GETCONTEXT,
                                    ENOSYS_PROBE_SETCONTEXT, ENOSYS_PROBE_SWAPCONTEXT };
     ok = 1;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 3; i++) {
         r = sc6(undecided[i], 0, 0, 0, 0, 0, 0, &f);
         ok &= f && r == ENOSYS;
     }
-    check(ok, "undecided 417 and 421-423 remain ENOSYS");
+    check(ok, "undecided 421-423 remain ENOSYS");
 #endif
     return fails;
 }

@@ -42,8 +42,9 @@ code.
   `orbis_start_layout.h`. 454 (`_umtx_op`) has a partial Orbis adapter for libkernel's operation
   family 2–23. It refuses priority-protect mutexes, SET_CEILING and ROBUST (op-mol.21,
   `docs/research/t2-umtx.md`). 417 and 421–423 stay `UNIMPL`.
-- **Signal limitation (op-gf6.22):** a signal handler that returns cannot resume an Orbis process
-  until the Orbis signal frame and 417 `sigreturn` exist. This is a gap of the whole process with no
+- **Signal limitation (op-gf6.22, lifted for returning handlers by the 2026-11-01 amendment):** a
+  signal handler that returns cannot resume an Orbis process until the Orbis signal frame and 417
+  `sigreturn` exist. This is a gap of the whole process with no
   effect on the kernel or other processes, so syscalls that can generate signals are not gated one
   by one; only 37 `kill`, 456 `sigqueue` and signal notification in 461 `kmq_notify` wait for
   op-gf6.22 (see `docs/research/m3-freebsd-class.md`).
@@ -261,3 +262,16 @@ policy has measured profiles for eleven first-boot daemons, read on a retail 11.
 attributes and authid are MEASURED (AV Capture's bit 62 is what ShellCore checks before it admits the
 daemon's registration); ptype 2 is measured, `proc_type_flags` 0 stays ASSUMED as for the other
 services. Titles not in the record keep the default title profile.
+
+**Amendment 2026-11-01 (op-gf6.22, op-hdt.30, `docs/research/s28-signal-frame.md`,
+`tests/experiments/s28_signal_frame.c`):** Orbis processes get their own signal frame and 417
+`sigreturn`; native processes keep the native ones. The ucontext layout was measured on a retail
+11.00 console in an own payload (three runs): the native register block shifted by 0x30 (RIP +0xe0,
+RSP +0xf8), length 0x480, a standard XSAVE image inline at +0x140 (no out-of-frame extended state),
+fsbase at +0x480, the native `uc_link`/`uc_stack` tail at +0x4c0 and siginfo at +0x500. Libkernel's
+sigaction wrapper copies the edited context and calls 417 itself (READ). 417 applies the native
+`sigreturn` checks (RFLAGS, selectors, privileged CS, FPU/XSAVE validation) to that layout. Why it
+matters: Mono turns a null dereference into `NullReferenceException` by editing the saved context
+and returning, and the original ShellUI relies on it at every title launch. The 32 bytes at +0x120,
+gsbase at +0x488 and hosts with state beyond AVX remain OPEN or ASSUMED. 37 `kill`, 456 `sigqueue`
+and signal notification in 461 stay disabled until their own semantics are established.

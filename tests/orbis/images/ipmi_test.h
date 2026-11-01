@@ -84,7 +84,7 @@ static inline int input_byte(void)
     i64 r=sc6(3,0,PTR(&c),1,0,0,0,&f);
     return !f && r==1;
 }
-/* 417 is outside this slice. The invoke fixture uses a compiler-supported
+/* The invoke fixture uses a compiler-supported
  * nonlocal continuation to an active call frame, like siglongjmp without mask
  * restoration. It sends only one SIGUSR1; that signal remains masked until
  * process exit. Other signal fixtures exit directly from the handler. */
@@ -92,7 +92,7 @@ static void *signal_resume[5];
 static volatile int signal_continue;
 static inline void interrupted(int sig, void *info, void *context)
 {
-    const u64 *mc=(const u64 *)((char *)context+16);
+    const u64 *mc=(const u64 *)((char *)context+0x40);
     (void)sig; (void)info;
     check(mc[7]==EINTR && (mc[22]&1), "ipmi EINTR in signal mcontext");
     if(signal_continue) __builtin_longjmp(signal_resume,1);

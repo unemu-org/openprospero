@@ -4,13 +4,13 @@
 struct kev { u64 ident; short filter; unsigned short flags; unsigned fflags; i64 data; u64 udata; };
 struct action { void (*handler)(int, void *, void *); int flags; unsigned mask[4]; };
 /* Native frame currently used by orbis_sendsig, as in metadbg.c. */
-struct native_context { unsigned mask[4]; u64 mc[26]; };
+struct sony_context { unsigned mask[4]; unsigned char prefix[0x30]; u64 mc[26]; };
 static unsigned char blocked[48], untouched[48];
 #include "av_control_test.h"
 
 static void interrupted(int sig, void *info, void *context)
 {
-    struct native_context *uc = context;
+    struct sony_context *uc = context;
     (void)info;
     check(sig == 30 && uc->mc[7] == 4 && (uc->mc[22] & 1) != 0 &&
           same(blocked, untouched, sizeof(blocked)),

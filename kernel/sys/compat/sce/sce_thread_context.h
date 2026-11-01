@@ -28,7 +28,8 @@ struct sce_thread_context {
 	uint64_t len, fpformat, ownedfp;
 	uint8_t fpstate[0x200];
 	/* XSAVE extension / bases / trailing ucontext: not established by
-	 * the inspected consumers. Do not publish native pointers here. */
+	 * the inspected consumers. Signal-only assumptions about these opaque
+	 * bytes belong in sce_signal_context.h, not this READ layout. */
 	uint8_t tail[0x1e0];
 };
 

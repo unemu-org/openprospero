@@ -49,7 +49,7 @@ static void worker(void *unused)
 }
 static void interrupted(int sig, void *info, void *context)
 {
-    const u64 *mc=(const u64 *)((char *)context+16);
+    const u64 *mc=(const u64 *)((char *)context+0x40);
     (void)sig;(void)info;
     check(mc[7]==4 && (mc[22]&1) && timeout.us>0 && timeout.us<2000000,
           "sema EINTR preserves remaining time");

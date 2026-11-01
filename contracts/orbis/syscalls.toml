@@ -30,7 +30,7 @@
 # orbis:::nosys.
 
 # Numbers S06 left undecided (E1/E2): no record until a spike decides them.
-undecided = [417, 421, 422, 423]
+undecided = [421, 422, 423]
 
 [[syscall]]
 nr = 1
@@ -288,7 +288,8 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.fou
 class = "freebsd"
 status = "missing"
 
-# Signal delivery needs the Orbis signal frame and sigreturn (417).
+# Signal return exists (op-gf6.22); producer-specific policy and delivery tests
+# are still required before enabling this call.
 
 [[syscall]]
 nr = 39
@@ -1582,6 +1583,17 @@ status = "partial"
 test = "tests/orbis/images/start_syscalls.c#416 sigaction round trips SIG_IGN and rejects signals 0 and 200"
 
 [[syscall]]
+nr = 417
+name = "sigreturn"
+fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x670]"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "op-gf6.22: Sony 0x500-byte ucontext, native security and FPU restoration"
+proto = "int orbis_sigreturn(_In_ const void *context);"
+status = "partial"
+test = "tests/orbis/images/signal_frame.c#417 Sony signal context returns to edited RIP with preserved state"
+
+[[syscall]]
 nr = 429
 name = "sigwait"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1530]"   # stub @0x1530 (export mrbHXqK8wkg)
@@ -1690,7 +1702,8 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.fou
 class = "freebsd"
 status = "missing"
 
-# Signal delivery needs the Orbis signal frame and sigreturn (417).
+# Signal return exists (op-gf6.22); producer-specific policy and delivery tests
+# are still required before enabling this call.
 
 [[syscall]]
 nr = 457
@@ -1736,7 +1749,8 @@ fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.wl-GeZ-8
 class = "freebsd"
 status = "missing"
 
-# Native notification modes can deliver signals; needs a SIGEV_NONE-only adapter or Orbis signal return.
+# Signal return exists (op-gf6.22); notification registration, sigevent layout
+# and delivery/teardown behavior remain unvalidated.
 
 [[syscall]]
 nr = 462
