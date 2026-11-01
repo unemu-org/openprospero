@@ -56,3 +56,19 @@ With the Orbis signal frame and 417 (op-gf6.22), MEASURED in S24 sig1
 no restart), focus moves to TMPS10070, and the presenter keeps the title's
 port selected to the end of the run (157 title frames in sig2). The title
 menu follows the scripted pad input (`SELECTED 3` at the end of sig2).
+
+## Start from the home-screen tile (op-hdt.28)
+
+MEASURED, S24 tile3 (private `/Volumes/Dane/orbkit-dev/private/s28-tile-r3`,
+kernel of main `e0ecd040`, baseline `home-menu3`, no `lnc_kick`): the authored
+pad script dismisses the first-boot network error with X (560 s) and O
+(620 s), moves left three times to the first tile (Store) so that the start
+position does not matter, then right five times to the title's tile
+("OpenProspero Menu", label "Start"), and presses X at 820 s. ShellUI launches
+the title through the original launcher (`createApp TMPS10070`,
+`AppFocusChanged [NPXS20001] -> [TMPS10070]`); ShellUI survives, the title
+keeps the screen for the rest of the run (118 frames) and its menu reacts to
+the pad. Two earlier attempts show why the script is built this way: the
+network-error dialog appears at a varying time and swallows navigation
+(tile2), and the initial focus is not always the same tile (tile1: What's New;
+tile2: Store). A person with a real pad remains op-hdt.19.
