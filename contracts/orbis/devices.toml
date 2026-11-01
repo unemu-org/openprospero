@@ -1580,3 +1580,85 @@ direction = "out"
 size = 68
 payload = "status i32 +0 = 0; fresh arc4random_buf bytes[64] +4; no input or nested pointers"
 fact = "read:libSceRandom.sprx@11.00#0x239..0x271; libSceManxWtf.sprx#0x2031..0x2071 status consumed"
+
+# op-hdt.36: READ envelopes, ASSUMED VM policy; docs/research/s29-sbl-srv.md.
+[[device]]
+name = "sbl_srv"
+paths = ["/dev/sbl_srv"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis SBL save records, keystone status and native isolation"
+open_mode = "READ O_RDWR (2), cached descriptor; ASSUMED 0666 root:wheel"
+isolation = "Orbis sysvec at open/ioctl/stream operations; ruleset 100; descriptor references prevent unload across native exec"
+unknown_ioctl = "Logged ENOTTY with pid/comm, full request and encoded size via shared rate-limited unsupported diagnostic; includes 0x40845301, 0xc0845304, 0xc0845305 and altered sizes/directions; read ENODEV, write ENOTTY"
+[[device.ioctl]]
+name = "save_key_generate"
+command = 0x40845303
+direction = "out"
+size = 132
+payload = "ASSUMED ADR-016 VM format: record[96] +0 = OPSBLSK1 tag[8], random key[32], zeros[56]; +0x60 key[32] zero; status i32 +0x80 = 0; no persistent kernel state"
+fact = "read:SceShellCore.elf@11.00#0x8bacf7; record and status consumed at 0x8bad07..0x8bad19; docs/research/s29-savedata-backend.md"
+[[device.ioctl]]
+name = "save_key_convert"
+command = 0xc0845302
+direction = "inout"
+size = 132
+payload = "ASSUMED ADR-016 VM format: validate tag[8] and zeros +0x28..+0x5f; return record key[32] at +0x60, status i32 +0x80 = 0; record unchanged; invalid record EINVAL with no output changes"
+fact = "read:SceShellCore.elf@11.00#0x8bac7a; key and status consumed at 0x8bac8a..0x8bac8f; docs/research/s29-savedata-backend.md"
+[[device.ioctl]]
+name = "keystone_verify"
+command = 0xc0a84b01
+direction = "inout"
+size = 168
+payload = "ADR-016 decision 8: status i32 +0xa4 = 0; every other byte unchanged; no content inspection"
+fact = "read:SceShellCore.elf@11.00#0x8baf02; docs/research/s29-keystone.md"
+[[device.ioctl]]
+name = "keystone_verify2"
+command = 0xc0a84b02
+direction = "inout"
+size = 168
+payload = "ADR-016 decision 8: status i32 +0xa4 = 0; every other byte unchanged; no content inspection"
+fact = "read:SceShellCore.elf@11.00#0x8bafb3; docs/research/s29-keystone.md"
+
+# op-hdt.38, ADR-016 decision 4/amendment; docs/research/s29-lvd-impl.md.
+[[device]]
+name = "lvdctl"
+paths = ["/dev/lvdctl", "/dev/lvdN"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis LVD attachment, bytes, busy detach and prison isolation"
+open_mode = "READ O_RDWR (2); ASSUMED 0600 root:wheel control, native GEOM DEV modes for lvdN"
+isolation = "Control requires Orbis system jail root and held actual jail root; owning prison registry and backing vnode identity; mdctl/md* hidden, only real lvd slices visible; open references and live units prevent unload"
+unknown_ioctl = "Logged ENOTTY with full request and size through shared unsupported diagnostic; read ENODEV, write ENOTTY; native EPERM"
+[[device.ioctl]]
+name = "attach_save"
+command = 0xc0286d00
+direction = "inout"
+size = 40
+payload = "READ type 5, count 1, equal block sizes, flags 0x14 writable/0x1c read-only; one 56-byte regular-file descriptor, offset 0, equal lengths; jailed path copy; vnode md MD_AUTOUNIT and one GEOM slice lvdN; output unit +4 only after node publication, rollback on copyout error. ASSUMED block sizes powers of two 512..32768, absolute path, nonzero offsets EINVAL, duplicate writable vnode EBUSY, 64 registry slots"
+fact = "read:docs/research/s29-savedata-backend.md#LVD attachment argument; native backend source inspection docs/research/s29-lvd.md"
+[[device.ioctl]]
+name = "detach_save"
+command = 0xc0286d01
+direction = "inout"
+size = 40
+payload = "READ unit u32 +4; only owning prison; provider open EBUSY; destroy slice and drain outside topology before non-forced MDIOCDETACH; retain failed cleanup for retry; ASSUMED foreign prison EPERM, unknown unit ENOENT"
+fact = "read:docs/research/s29-savedata-backend.md#Unmount and detach"
+
+# op-hdt.39, ADR-016 decision 2; docs/research/s29-mkfs.md.
+[[device]]
+name = "pfsctldev"
+paths = ["/dev/pfsctldev"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis save UFS2 format, fsck, read-write mount and native isolation"
+open_mode = "READ O_RDONLY (0); ASSUMED 0444 root:wheel, other access modes EINVAL"
+isolation = "Orbis sysvec at open/ioctl/stream operations; ruleset 100; caller credentials and jailed namespace for writable image open; descriptor references prevent unload across native exec"
+unknown_ioctl = "Logged ENOTTY with full request and encoded size via shared unsupported diagnostic; includes altered directions and sizes; native EPERM; read ENODEV, write ENOTTY"
+[[device.ioctl]]
+name = "format_save"
+command = 0x8078910f
+direction = "in"
+size = 120
+payload = "READ ShellCore shape only (ASSUMED EINVAL otherwise): length u64 +8, rounded +0x10 zero, +0x30 0x400, block size +0x38 0x8000, +0x3c/+0x40/+0x44 1/3/1, key[32] +0x48 ignored, bytes +0x68 1,0,1,1,1,0,0,0, path pointer +0x70; remaining fields zero. Writable regular preallocated image must match length. Kernel newfs UFS2 32K/4K, header +0x20 block size and +0x38 full block count, fsync; no encryption"
+fact = "read:docs/research/s29-savedata-backend.md#Image allocation and formatting; ADR-016 decision 2; ASSUMED filesystem parameters docs/research/s29-mkfs.md"

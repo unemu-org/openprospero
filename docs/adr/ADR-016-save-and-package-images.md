@@ -80,12 +80,32 @@ do not write a PFS filesystem and do not mount PKG images.
 - One ported formatter (newfs) in the kernel, an md(4) dependency, and a read-only PFS/PKG reader
   with AES-XTS and HMAC-SHA256 through the kernel crypto framework.
 - A tampered title or save keystone is accepted by the VM's SBL where a console refuses it.
+- The reader cannot tell homebrew from other packages built the same way, for example repacks
+  made elsewhere with a known passcode. What a user runs is the user's responsibility; the VM
+  does not police content (owner, 2026-11-01).
 
 ## Re-evaluation
 
 When a component reads save-image bytes beyond the header fields above, checks the filesystem
 type of a save mount, or depends on PFS-specific semantics (sizes, limits, timestamps) that UFS
 does not give; when the original installer path (op-q8o.3) is designed.
+
+## Amendments
+
+- **2026-11-01, how LVD uses md(4) (op-hdt.38, `docs/research/s29-lvd.md`).** md has no exported
+  attach API; our module calls the mdctl cdev's ioctl from kernel context with a kernel
+  `md_ioctl` and the path placed directly after it, the convention `vfs_mountroot` already uses.
+  The control vnode is resolved once in prison0; mdctl and `md*` stay hidden from the jail. The
+  name `/dev/lvdN` comes from a one-slice GEOM provider over the md unit (the exported slicer),
+  which also gives package images their nonzero offset; N is md's automatic unit (the retail
+  first number is unknown). No FreeBSD change.
+
+- **2026-11-01, save filesystems survive an unclean stop (op-hdt.40 review).** The formatter enables
+  soft updates (`FS_DOSOFTDEP`, no journal), as `newfs -U` does, so a save left unclean by a
+  crash mounts read-write again (ffs warns and rebuilds the summaries); leaked blocks or inodes
+  stay until an fsck, an accepted gap. Save images are mounted with `MNT_UNTRUSTED`, because their
+  bytes are writable from the jail, and a PFS mountpoint is exactly one component under
+  `/mnt/pfs`, the retail shape.
 
 ## Sources
 

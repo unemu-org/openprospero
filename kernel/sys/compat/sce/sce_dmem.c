@@ -29,6 +29,8 @@
 #include <vm/vm_pager.h>
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_net.h>
+#include <compat/sce/sce_file.h>
+#include <compat/sce/sce_lvd.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 
@@ -451,6 +453,10 @@ sys_orbis_ioctl(struct thread *td, struct orbis_ioctl_args *uap)
 	int error;
 
 	/* Match native ioctl's truncation, including sign-extended commands. */
+	if ((uint32_t)uap->com == SCE_LVD_ATTACH)
+		return (sce_lvd_user_ioctl(td, uap->fd, uap->data));
+	if ((uint32_t)uap->com == SCE_FILE_ALLOCATE)
+		return (sce_file_allocate(td, uap->fd, uap->data));
 	if ((uint32_t)uap->com == SCE_LOCAL_PEER_ENABLE ||
 	    (uint32_t)uap->com == SCE_LOCAL_PEER_PID)
 		return (sce_net_local_ioctl(td, uap->fd, (uint32_t)uap->com, uap->data));

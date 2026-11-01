@@ -1453,6 +1453,15 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 dmem_ok(o, "gc_boot.c", "gc-boot-rc") and o.count("600:0:0") == 3
                 and all(rc_of(o).get(k) == 0 for k in ("gc-host-rc", "gc-native-rc")), o)
 
+    if r.group("file_allocate"):
+        o = r.sh(f"{J} ./file_allocate; echo file-allocate-rc=$?;"
+                 f" {J} ./file_allocate_native; echo file-allocate-native-rc=$?")
+        r.image("tests/orbis/images/file_allocate.c", o)
+        r.image("tests/orbis/images/file_allocate_native.c", o)
+        r.check("Orbis image file allocation and native isolation",
+                dmem_ok(o, "file_allocate.c", "file-allocate-rc")
+                and dmem_ok(o, "file_allocate_native.c", "file-allocate-native-rc"), o)
+
     if r.group("rng"):
         o = r.sh(f"{J} ./rng; echo rng-rc=$?;"
                  " ./rng_native; echo rng-host-rc=$?;"
@@ -1463,6 +1472,41 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
         r.check("Orbis RNG random ioctl and native isolation",
                 dmem_ok(o, "rng.c", "rng-rc") and line_in(o, "444:0:0")
                 and all(rc_of(o).get(k) == 0 for k in ("rng-host-rc", "rng-native-rc")), o)
+
+    if r.group("sbl_srv"):
+        o = r.sh(f"{J} ./sbl_srv; echo sbl-srv-rc=$?;"
+                 " ./sbl_srv_native; echo sbl-srv-host-rc=$?;"
+                 f" {J} ./sbl_srv_native; echo sbl-srv-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/sbl_srv")
+        r.image("tests/orbis/images/sbl_srv.c", o)
+        r.image("tests/orbis/images/sbl_srv_native.c", o)
+        r.check("Orbis SBL save records, keystone status and native isolation",
+                dmem_ok(o, "sbl_srv.c", "sbl-srv-rc") and line_in(o, "666:0:0")
+                and all(rc_of(o).get(k) == 0 for k in ("sbl-srv-host-rc", "sbl-srv-native-rc")), o)
+
+    if r.group("mkfs"):
+        o = r.sh("sh /root/orbis/mkfs_guest.sh; echo mkfs-rc=$?;"
+                 " ./mkfs_native; echo mkfs-host-rc=$?;"
+                 f" {J} ./mkfs_native; echo mkfs-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/pfsctldev", timeout=120)
+        r.image("tests/orbis/images/mkfs.c", o)
+        r.image("tests/orbis/images/mkfs_native.c", o)
+        r.check("Orbis save UFS2 format, fsck, read-write mount and native isolation",
+                dmem_ok(o, "mkfs.c", "mkfs-rc") and line_in(o, "444:0:0")
+                and line_in(o, "mkfs: fsck, read-write mount, file roundtrip and second fsck PASS")
+                and all(rc_of(o).get(k) == 0 for k in ("mkfs-host-rc", "mkfs-native-rc")), o)
+
+    if r.group("lvd"):
+        o = r.sh("sh /root/orbis/lvd_guest.sh; echo lvd-rc=$?;"
+                 " ./lvd_native; echo lvd-host-rc=$?;"
+                 f" {J} ./lvd_native; echo lvd-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/lvdctl", timeout=90)
+        r.image("tests/orbis/images/lvd.c", o)
+        r.image("tests/orbis/images/lvd_native.c", o)
+        r.check("Orbis LVD attachment, bytes, busy detach and prison isolation",
+                dmem_ok(o, "lvd.c", "lvd-rc") and line_in(o, "600:0:0")
+                and line_in(o, "lvd: attachment, bytes, busy, ownership and devfs PASS")
+                and all(rc_of(o).get(k) == 0 for k in ("lvd-host-rc", "lvd-native-rc")), o)
 
     if r.group("devact"):
         o = r.sh(f"timeout -k 2 10 {J} ./devact; echo devact-rc=$?;"
@@ -1982,6 +2026,7 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
         r.check("nmount confined aliases, refusal and lifecycle",
                 rc_of(o).get("nmount-rc") == 0 and "FAIL " not in o
                 and line_in(o, "nmount: measured aliases, refusal and lifecycle PASS")
+                and line_in(o, "nmount: PFS persistence, native statfs, LNC alias and force PASS")
                 and line_in(o, "nmount: lifecycle supplied data source and target")
                 and line_in(o, "nmount: complete LNC type-0 views and options PASS")
                 and line_in(o, "nmount: sandbox devfs removed with device filter preserved")

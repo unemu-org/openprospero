@@ -24,6 +24,12 @@ add path 'dmem[0-2]' unhide
 add path dipsw unhide
 # READ older-SDK random ioctl; native callers refused at driver entry.
 add path rng unhide
+# VM-local save records and keystone status (ADR-016); Orbis-only.
+add path sbl_srv unhide
+add path pfsctldev unhide
+# ADR-016: real GEOM slices; mdctl and md units remain hidden.
+add path lvdctl unhide
+add path 'lvd[0-9]*' unhide
 # SysCore's measured retail event descriptor, 0600 root:wheel (op-mol.20).
 # Empty interruptible read queue; no events or ioctl commands implemented.
 add path metadbg unhide

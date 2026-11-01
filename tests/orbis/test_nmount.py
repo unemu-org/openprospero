@@ -24,12 +24,20 @@ class Nmount(unittest.TestCase):
 #include <stdbool.h>
 #include <errno.h>
 #include <stddef.h>
+#include <limits.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #define MFSNAMELEN 16
 #define MAXPATHLEN 1024
 #define MNT_UPDATE 0x10000
+#define MNT_RDONLY 1
+#define MNT_NOSUID 8
+#define MNT_UNTRUSTED 0x0000000800000000ULL
+#define MNT_NOCOVER 0x1000000000ULL
+#define explicit_bzero(p,n) memset(p,0,n)
+static int copyout(const void *s, void *d, size_t n) { memcpy(d,s,n); return 0; }
 #define nitems(a) (sizeof(a)/sizeof((a)[0]))
 static int fault;
 static int copyin(const void *src, void *dst, size_t n)
@@ -107,6 +115,7 @@ int main(void)
     memset(&opts,0,sizeof(opts));
     assert(!sce_mount_parse(ev,18,&opts,&seen));
     assert(!sce_mount_shape(&opts,seen,1) && opts.disk && opts.readonly);
+    assert(!(sce_mount_flags(&opts,seen,1) & MNT_UNTRUSTED));
     assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR)==EINVAL);
     assert(!sce_mount_parse(ev,14,&opts,&seen) && !sce_mount_shape(&opts,seen,0));
     ev[11]=(struct iovec){NULL,0};
@@ -123,6 +132,7 @@ int main(void)
     memset(&opts,0,sizeof(opts));
     assert(!sce_mount_parse(ev,16,&opts,&seen));
     assert(!sce_mount_shape(&opts,seen,SCE_MNT_VENDOR) && opts.disk && opts.readonly);
+    assert(!(sce_mount_flags(&opts,seen,SCE_MNT_VENDOR) & MNT_UNTRUSTED));
     ev[15]=(struct iovec){(void *)"",1};
     assert(sce_mount_parse(ev,16,&opts,&seen)==EINVAL); /* dry_run must be NULL */
     ev[9]=ev[11]=(struct iovec){(void *)"yes",4};
@@ -161,6 +171,7 @@ int main(void)
     for (unsigned i=0;i<10;i++) ev[i]=(struct iovec){(void *)t[i],strlen(t[i])+1};
     memset(&opts,0,sizeof(opts));
     assert(!sce_mount_parse(ev,10,&opts,&seen) && !sce_mount_shape(&opts,seen,0));
+    assert(sce_mount_flags(&opts,seen,0) == (MNT_NOSUID | MNT_NOCOVER));
     assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR)==EINVAL);
     strcpy(opts.size,"999999999"); assert(sce_mount_shape(&opts,seen,0)==EINVAL);
     return 0;
@@ -170,7 +181,7 @@ int main(void)
             source, exe = Path(tmp, "test.c"), Path(tmp, "test")
             source.write_text(shim + helpers + exercise)
             subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
-                            "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
                             str(source), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
@@ -227,6 +238,11 @@ struct mount {
 };
 static TAILQ_HEAD(, mount) mountlist = TAILQ_HEAD_INITIALIZER(mountlist);
 static void vfs_ref(struct mount *mp) { mp->refs++; }
+static void vfs_rel(struct mount *mp) { assert(mp->refs > 0); mp->refs--; }
+#define strlcpy test_strlcpy
+static size_t test_strlcpy(char *d, const char *s, size_t n)
+{ size_t len=strlen(s); assert(len<n); memcpy(d,s,len+1); return len; }
+static int sce_lvd_release_orphans(struct thread *);
 static int dounmount(struct mount *, unsigned long, struct thread *);
 '''
         exercise = r'''
@@ -234,16 +250,31 @@ static struct mount mounts[10];
 static struct prison prison, other_prison;
 static struct ucred cred = {&prison}, other_cred = {&other_prison};
 static struct thread td = {&cred};
-static int removed, busy;
+static int removed, busy, lvd_busy, lvd_calls, lvd_released, backing_attempts;
+static int sce_lvd_release_orphans(struct thread *thread)
+{
+    assert(thread == &td);
+    /* All unblocked descendants go first; /user may retain md's image. */
+    if (!busy)
+        for (int i = 3; i < 8; i++) assert(mounts[i].mnt_list.tqe_prev == NULL);
+    lvd_calls++;
+    if (lvd_busy) return EBUSY;
+    lvd_released++;
+    return 0;
+}
 static int dounmount(struct mount *mp, unsigned long flags, struct thread *thread)
 {
     assert(!flags && thread == &td && mp->refs == 1);
     assert(mp != &mounts[0]); /* The host sentinel must never be touched. */
     mp->refs--;
     if (busy) return EBUSY;
+    if (mp == &mounts[8]) {
+        backing_attempts++;
+        if (!lvd_released) return EBUSY; /* /user/save.img is held by md. */
+    }
     if (mp == &mounts[1] || mp == &mounts[2])
         for (int i = 3; i < 9; i++) assert(mounts[i].mnt_list.tqe_prev == NULL);
-    if (mp == &mounts[1]) assert(mounts[2].mnt_list.tqe_prev == NULL);
+    if (mp == &mounts[1]) assert(mounts[2].mnt_list.tqe_prev == NULL && lvd_released);
     TAILQ_REMOVE(&mountlist, mp, mnt_list);
     mp->mnt_list.tqe_prev = NULL;
     sce_mount_unpublished(NULL, mp, thread);
@@ -258,7 +289,7 @@ static void add(int i, const char *path, const char *type, bool owned)
     mp->mnt_stat.f_fsid.val[0] = i + 100;
     TAILQ_INSERT_TAIL(&mountlist, mp, mnt_list);
     if (owned) {
-        assert(sce_mount_reserve(&td) == 0);
+        assert(sce_mount_reserve(&td, 0, NULL) == 0);
         struct sce_mount_record *r = LIST_FIRST(&sce_mounts);
         sce_mount_published(NULL, mp, NULL, &td);
         assert(r->mp == mp && r->pending == NULL);
@@ -272,7 +303,7 @@ static void *reserve_worker(void *arg)
 {
     int i = *(int *)arg;
     while (!atomic_load(&start)) sched_yield();
-    results[i] = sce_mount_reserve(&workers[i]);
+    results[i] = sce_mount_reserve(&workers[i], 0, NULL);
     return NULL;
 }
 static void quota(void)
@@ -283,7 +314,7 @@ static void quota(void)
     int indices[WORKERS], admitted = 0;
     for (int i = 0; i < SCE_MOUNT_LIMIT - 1; i++) {
         pending[i].td_ucred = &cred;
-        assert(sce_mount_reserve(&pending[i]) == 0);
+        assert(sce_mount_reserve(&pending[i], 0, NULL) == 0);
     }
     for (int i = 0; i < WORKERS; i++) {
         indices[i] = i; workers[i].td_ucred = &cred;
@@ -296,21 +327,21 @@ static void quota(void)
         admitted += results[i] == 0;
     }
     assert(admitted == 1 && atomic_load(&prison.refs) == SCE_MOUNT_LIMIT);
-    assert(sce_mount_reserve(&td) == ENOSPC);
+    assert(sce_mount_reserve(&td, 0, NULL) == ENOSPC);
     /* A different jail has its own budget, and cancellation returns a slot. */
-    assert(sce_mount_reserve(&other) == 0);
+    assert(sce_mount_reserve(&other, 0, NULL) == 0);
     sce_mount_cancel(&other);
     assert(atomic_load(&other_prison.refs) == 0);
     sce_mount_cancel(&pending[0]);
-    assert(sce_mount_reserve(&td) == 0);
+    assert(sce_mount_reserve(&td, 0, NULL) == 0);
     sce_mount_cancel(&td); /* Native mount or lookup failure. */
-    assert(sce_mount_reserve(&td) == 0);
+    assert(sce_mount_reserve(&td, 0, NULL) == 0);
     struct mount mp = {0};
     sce_mount_published(NULL, &mp, NULL, &td);
     sce_mount_cancel(&td); /* Publication retains budget. */
-    assert(sce_mount_reserve(&td) == ENOSPC);
+    assert(sce_mount_reserve(&td, 0, NULL) == ENOSPC);
     sce_mount_unpublished(NULL, &mp, &td);
-    assert(sce_mount_reserve(&td) == 0);
+    assert(sce_mount_reserve(&td, 0, NULL) == 0);
     sce_mount_cancel(&td);
     for (int i = 1; i < SCE_MOUNT_LIMIT - 1; i++) sce_mount_cancel(&pending[i]);
     for (int i = 0; i < WORKERS; i++) sce_mount_cancel(&workers[i]);
@@ -318,6 +349,7 @@ static void quota(void)
 }
 int main(void)
 {
+    int ref_error;
     add(0, "/host/sentinel", "nullfs", false);
     add(1, "/jails/sony", "nullfs", false);
     add(2, "/jails/sony/dev", "devfs", false);
@@ -326,7 +358,7 @@ int main(void)
     add(5, "/jails/sony/tmp/tab\tname", "nullfs", true);
     add(6, "/jails/sony/tmp/line\nname", "nullfs", true);
     add(7, "/jails/sony/tmp/alias\\057/child", "devfs", true);
-    add(8, "/jails/sony/a", "nullfs", true);
+    add(8, "/jails/sony/user", "ufs", true);
     assert(sce_mount_release(false, &td) == EBUSY && removed == 0);
     /* Neither filesystem is owned merely because it lies under the root. */
     const char *types[] = {"nullfs", "devfs"};
@@ -337,23 +369,53 @@ int main(void)
     }
     struct vnode root = {VV_ROOT, &mounts[1]};
     struct vnode leaf = {VV_ROOT, &mounts[3]};
-    assert(sce_mount_unmount_ref(&root, &root) == NULL);
-    assert(sce_mount_unmount_ref(&root, &leaf) == NULL); /* Foreign root mount. */
+    assert(sce_mount_unmount_ref(&root, &root, &prison, 0, &ref_error) == NULL);
+    assert(sce_mount_unmount_ref(&root, &leaf, &prison, 0, &ref_error) == NULL); /* Foreign root mount. */
     leaf.v_vflag = 0;
-    assert(sce_mount_unmount_ref(&leaf, &root) == NULL);
+    assert(sce_mount_unmount_ref(&leaf, &root, &prison, 0, &ref_error) == NULL);
     leaf.v_vflag = VV_ROOT;
     mounts[3].mnt_stat.f_fsid.val[0]++;
-    assert(sce_mount_unmount_ref(&leaf, &root) == NULL); /* Reused object, new ID. */
+    assert(sce_mount_unmount_ref(&leaf, &root, &prison, 0, &ref_error) == NULL); /* Reused object, new ID. */
     mounts[3].mnt_stat.f_fsid.val[0]--;
-    assert(sce_mount_unmount_ref(&leaf, &root) == &mounts[3]);
+    assert(sce_mount_unmount_ref(&leaf, &root, &prison, 0, &ref_error) == &mounts[3]);
     assert(mounts[3].refs == 1);
     mounts[3].refs--; /* Model dropping the selected reference. */
+    /* Force belongs to PFS metadata and the owning prison, never a path. */
+    assert(sce_mount_unmount_ref(&leaf, &root, &prison, 0x80000, &ref_error) == NULL);
+    assert(ref_error == EINVAL);
+    assert(sce_mount_unmount_ref(&leaf, &root, &other_prison, 0, &ref_error) == NULL);
+    assert(ref_error == EPERM);
+    struct sce_mount_record *save = NULL, *it;
+    LIST_FOREACH(it, &sce_mounts, link) if (it->mp == &mounts[3]) save = it;
+    assert(save); save->pfs_options = 0x1fc0000; strcpy(save->budgetid, "game");
+    assert(sce_mount_unmount_ref(&leaf, &root, &prison, 0x80000, &ref_error) == &mounts[3]);
+    assert(!ref_error); mounts[3].refs--;
     busy = 1;
     assert(sce_mount_release(true, &td) == EBUSY && removed == 0);
-    busy = 0;
+    assert(lvd_calls == 1); /* Bounded fallback even when all mounts stay busy. */
+    busy = 0; lvd_busy = 1; lvd_released = 0;
+    int calls = lvd_calls;
+    assert(sce_mount_release(true, &td) == EBUSY && removed == 5);
+    assert(lvd_calls == calls + 1 && !lvd_released && mounts[1].refs == 0);
+    assert(backing_attempts == 2 && mounts[8].mnt_list.tqe_prev != NULL);
+    assert(mounts[1].mnt_list.tqe_prev != NULL); /* Base remains for retry. */
+    lvd_busy = 0;
     assert(sce_mount_release(true, &td) == 0 && removed == 8);
+    assert(backing_attempts == 4); /* Retry succeeds after orphan md detach. */
     assert(TAILQ_FIRST(&mountlist) == &mounts[0] && LIST_EMPTY(&sce_mounts));
     assert(sce_mount_release(true, &td) == 0 && removed == 8);
+    /* Metadata exists from reservation through publication, dies on cancel
+     * or unpublish, and cannot authorize a replacement at the same address. */
+    assert(!sce_mount_reserve(&td, 0x1fc0000, "miniapp"));
+    struct sce_mount_record *record = LIST_FIRST(&sce_mounts);
+    assert(record->pfs_options == 0x1fc0000 && !strcmp(record->budgetid, "miniapp"));
+    sce_mount_cancel(&td); assert(LIST_EMPTY(&sce_mounts));
+    assert(!sce_mount_reserve(&td, 0x1fc0000, "system"));
+    sce_mount_published(NULL, &mounts[3], NULL, &td);
+    sce_mount_cancel(&td); record = LIST_FIRST(&sce_mounts);
+    assert(record && !strcmp(record->budgetid, "system"));
+    sce_mount_unpublished(NULL, &mounts[3], &td); assert(LIST_EMPTY(&sce_mounts));
+    assert(sce_mount_unmount_ref(&leaf, &root, &prison, 0x80000, &ref_error) == NULL);
     quota();
     return 0;
 }
@@ -364,6 +426,22 @@ int main(void)
             subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
                             "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                             "-pthread", "-fsanitize=address,undefined", str(source), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_pfs_options_admission_ownership_translation_and_unmount(self):
+        production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
+        options = production[production.index("#define SCE_MOUNT_IOVS"):production.index("/* Track")]
+        parser = production[production.index("static int\nsce_mount_string"):production.index(
+            "/* LNC creates the mountpoint beforehand")]
+        syscall = production[production.index("int\nsys_orbis_nmount"):]
+        double = (REPO / "tests/orbis/host/nmount_pfs.c").read_text()
+        with tempfile.TemporaryDirectory(prefix="orbis-nmount-pfs-") as tmp:
+            source, exe = Path(tmp, "test.c"), Path(tmp, "test")
+            source.write_text(double.replace("/* OPTIONS */", options).replace(
+                "/* PARSER */", parser).replace("/* SYSCALL */", syscall))
+            subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
+                            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                            "-fsanitize=address,undefined", str(source), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
     def test_destination_symlinks_and_ancestor_rename(self):

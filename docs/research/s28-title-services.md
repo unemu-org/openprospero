@@ -200,3 +200,50 @@ window; the only kernel failures nearby are the periodic syscall 627
 The trace dropped events (130516 drops), so a missing syscall cannot be ruled
 out. **OPEN:** which ShellCore SaveData server check produces 0x809f8022 on
 the CREATE2 path.
+
+## S24 save4: SaveData round trip (2026-11-01)
+
+**MEASURED** (private `/Volumes/Dane/orbkit-dev/private/s29-save-r4`, branch `t3/savedata` at
+`1e0e4ce4`, title `menu-title-services5` with OpenProspero's own keystone): with the S29 save
+backend (ADR-016: `/dev/sbl_srv`, preallocation, `/dev/pfsctldev` UFS2 formatting, `/dev/lvdctl`,
+`nmount pfs`), the original ShellCore creates and mounts the kit title's save and the title
+completes the round trip:
+
+| Query | Result |
+|---|---|
+| `sceSaveDataMount2` `RDWR \| CREATE2` | `0x809f0008` (old SDK, as on retail) |
+| `sceSaveDataMount2` `RDWR \| CREATE` | 0, `/savedata0` |
+| `sceKernelOpen` / `Write` / `Close` `probe.txt` | fd, 7 bytes, 0 |
+| `sceKernelOpen` / `Read` / `Close` | fd, 7 bytes `S28MENU`, match, 0 |
+| `sceSaveDataUmount` | 0 |
+
+ShellCore's SaveData server answers method `0x12340001` with 0 twice (mount and unmount).
+The other answers of the run equal svc5-svc7. All four service families of T3 (system
+service, NpManager, UserService, SaveData) now answer the title from the original services.
+Retail comparison of the title's answers on the owner's console is still open.
+
+## Retail comparison (2026-11-01)
+
+**MEASURED, retail 11.00** (owner's console, the same staged title as S24 save4 packaged with
+the kit outside the repository; klog private under
+`/Volumes/Dane/orbkit-dev/private/console-2026-11-01/opmenu-retail1`; the retail user ID and
+user name are not recorded here):
+
+| Query | Retail | VM save4 | Reading |
+|---|---|---|---|
+| `sceSystemServiceGetStatus` | 0, all zero | 0, all zero | equal |
+| `sceSystemServiceGetAppStatus` | 0, title app ID, `0x60000201`, 5 | 0, title app ID, 0, 5 | word 1 is the requester: ShellUI (`0x60000201`) after a tile launch on retail, `lnc_kick` in the VM run |
+| initial user, login list, user name | 0, one user | 0, one user | equal shape, different users |
+| `sceNpGetState` | 0, state 1 | 0, state 1 | equal |
+| `sceNpGetOnlineId` | `0x80550006` | `0x8055000a` | differs; the retail user has an account and is signed out, the VM user has none |
+| `sceSaveDataInitialize3` | 0 | 0 | equal |
+| Mount2 `RDWR \| CREATE2` | `0x809f0008` | `0x809f0008` | equal; retail libSceSaveData logs `0x809f8022` and `compiledSdkVer=0x01000051`, confirming the READ normalisation |
+| Mount2 `RDWR \| CREATE` | 0, `/savedata0` | 0, `/savedata0` | equal; retail logs `[PFS] mount ... finished 0` |
+| `sceKernelOpen("/savedata0/probe.txt", 0x601, 0600)` | `0x80020016`; the kernel logs `pfs_create() line=531 error=22` | descriptor | **differs**: retail PFS refuses this create with `EINVAL` |
+| `sceSaveDataUmount` | 0 | 0 | equal |
+| `scePadOpen` | handle `0x03090700` | handle `0x00010002` | differs: the handle encoding |
+
+**OPEN:** which part of the create PFS refuses (mode `0600`, `O_TRUNC`, `O_WRONLY` without
+read, or something else). The VM's UFS alias must give the same answer (ADR-016, re-evaluation
+"PFS-specific semantics"). The NP and requester differences come from account state and the
+launch path, not from the ABI.

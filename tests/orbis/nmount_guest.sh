@@ -112,6 +112,15 @@ probes() {
         END { if (n != 3) exit 1 }' "$work/mounts"
 }
 probes
+# Format while admitted as ShellCore; inspect and patch only from prison0,
+# before any LVD attachment. fs_clean's byte offset is checked against the
+# pinned struct fs in test_mkfs.py's production-formatter host harness.
+timeout -k 2 60 jexec sony /system/vsh/SceShellCore.elf pfs-prepare
+fsck_ffs -n /jails/sony/user/.s29-nmount-image
+dd if=/dev/zero of=/jails/sony/user/.s29-nmount-image bs=1 seek=$((65536 + 209)) count=1 conv=notrunc
+check_clean=$(od -An -tu1 -j $((65536 + 209)) -N 1 /jails/sony/user/.s29-nmount-image)
+test "$check_clean" -eq 0
+timeout -k 2 60 jexec sony /system/vsh/SceShellCore.elf pfs-unclean
 timeout -k 2 15 jexec sony /system/vsh/SceShellCore.elf view-refusals
 views
 timeout -k 2 15 jexec sony /system/sys/SceSysCore.elf nonroot

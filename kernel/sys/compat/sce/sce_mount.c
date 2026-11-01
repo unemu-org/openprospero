@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
- * 22/378: confined retail UFS/tmpfs and SysCore/LNC nullfs/devfs mounts.
- * Evidence, supported subset and privilege scope: docs/research/t2-nmount.md.
+ * 22/378: confined retail UFS/tmpfs, PFS saves and SysCore/LNC views.
+ * Evidence and policy: docs/research/{t2-nmount,s29-nmount-pfs}.md.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -27,20 +27,27 @@
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_lvd.h>
 #include <compat/orbis/orbis_proto.h>
 
 /* No unbounded allocation or user pointer is passed to the native mount. */
-#define SCE_MOUNT_IOVS 18
+#define SCE_MOUNT_IOVS 20
 #define SCE_MNT_VENDOR 0x10000000
 #define SCE_EXFAT_OPTS 0x3f0
 #define SCE_UFS_OPTS 0x7c00
 #define SCE_TMPFS_OPTS 0x38000
+#define SCE_PFS_OPTS 0x1fc0000
+#define SCE_PFS_ERRMSG 0x1000000
+#define SCE_PFS_ERRLEN 255
 struct sce_mount_options {
 	char type[MFSNAMELEN];
 	char path[MAXPATHLEN];
 	char from[MAXPATHLEN];
 	char mode[8], size[16], inodes[16];
-	bool disk, readonly;
+	char budgetid[8];
+	void *errmsg;
+	u_int unit;
+	bool disk, readonly, target;
 };
 
 /* Track the actual mount object at publication, never by a second namei.
@@ -49,7 +56,7 @@ struct sce_mount_options {
 /* ASSUMED: a bound, not a retail value. VM S27 startup: after first-boot
  * setup ShellCore keeps eight daemons/ShellUI alive at 56-81 sandbox views
  * each (~500), so 512 refused later launches. 4096 leaves room for the
- * remaining daemons, a title and mini-apps; one record is under 64 bytes.
+ * remaining daemons, a title and mini-apps; each record is bounded.
  * ENOSPC uses the measured callers' mount-error path; EMFILE would
  * incorrectly describe a process file-descriptor limit. */
 #define SCE_MOUNT_LIMIT 4096
@@ -59,6 +66,11 @@ struct sce_mount_record {
 	struct thread *pending;
 	struct mount *mp;
 	fsid_t fsid;
+	/* ADR-016: these bits attest sigverify=0, a validated ekpfs, SD,
+	 * budgetid below, playgo=0, disc=0 and errmsg. They affect no disk
+	 * bytes. Never retain key bytes or user pointers in a mount record. */
+	u_int pfs_options;
+	char budgetid[8];
 };
 static LIST_HEAD(, sce_mount_record) sce_mounts = LIST_HEAD_INITIALIZER(sce_mounts);
 static struct mtx sce_mount_mtx;
@@ -75,7 +87,7 @@ sce_mount_record_free(struct sce_mount_record *r)
 
 /* Count and insert under one lock: pending requests consume budget too. */
 static int
-sce_mount_reserve(struct thread *td)
+sce_mount_reserve(struct thread *td, u_int pfs_options, const char *budgetid)
 {
 	struct sce_mount_record *r, *it;
 	u_int count = 0;
@@ -84,6 +96,9 @@ sce_mount_reserve(struct thread *td)
 	r->prison = td->td_ucred->cr_prison;
 	prison_hold(r->prison);
 	r->pending = td;
+	r->pfs_options = pfs_options;
+	if (pfs_options != 0)
+		strlcpy(r->budgetid, budgetid, sizeof(r->budgetid));
 	mtx_lock(&sce_mount_mtx);
 	LIST_FOREACH(it, &sce_mounts, link) {
 		if (it->prison == r->prison)
@@ -186,15 +201,28 @@ sce_mount_owned(struct mount *mp)
 /* The leaf is locked by namei. Take the mount reference before dropping it;
  * an unmount/remount at the same pathname cannot substitute a new identity. */
 static struct mount *
-sce_mount_unmount_ref(struct vnode *vp, struct vnode *root)
+sce_mount_unmount_ref(struct vnode *vp, struct vnode *root,
+    struct prison *prison, int flags, int *error)
 {
 	struct mount *mp = NULL;
+	struct sce_mount_record *r;
 
+	*error = EPERM;
 	mtx_lock(&sce_mount_mtx);
-	if ((vp->v_vflag & VV_ROOT) != 0 && vp != root &&
-	    sce_mount_owned(vp->v_mount)) {
-		mp = vp->v_mount;
-		vfs_ref(mp);
+	if ((vp->v_vflag & VV_ROOT) != 0 && vp != root) {
+		LIST_FOREACH(r, &sce_mounts, link) {
+			if (r->mp != vp->v_mount || r->prison != prison ||
+			    fsidcmp(&r->fsid, &vp->v_mount->mnt_stat.f_fsid) != 0)
+				continue;
+			if (flags != 0 && r->pfs_options == 0) {
+				*error = EINVAL;
+				break;
+			}
+			mp = vp->v_mount;
+			vfs_ref(mp);
+			*error = 0;
+			break;
+		}
 	}
 	mtx_unlock(&sce_mount_mtx);
 	return (mp);
@@ -211,7 +239,10 @@ sce_mount_release(bool release, struct thread *td)
 	static const char root[] = "/jails/sony";
 	struct mount *mp, *next;
 	const char *path, *type;
-	int error, priority, best;
+	int error, priority, best, blocked = 0, pass = 0;
+	int cursor_priority = 3;
+	size_t cursor_length = SIZE_MAX, length;
+	uintptr_t cursor_address = UINTPTR_MAX;
 	bool base, dev;
 
 	for (;;) {
@@ -238,8 +269,17 @@ sce_mount_release(bool release, struct thread *td)
 				break;
 			}
 			priority = base ? 0 : (dev ? 1 : 2);
+			length = strlen(path);
+			/* Each busy mount is tried once per pass, allowing unrelated
+			 * descendants (including mounted saves) to be released. */
+			if (priority > cursor_priority || (priority == cursor_priority &&
+			    (length > cursor_length || (length == cursor_length &&
+			    (uintptr_t)mp >= cursor_address))))
+				continue;
 			if (priority > best || (priority == best &&
-			    strlen(path) > strlen(next->mnt_stat.f_mntonname))) {
+			    (length > strlen(next->mnt_stat.f_mntonname) ||
+			    (length == strlen(next->mnt_stat.f_mntonname) &&
+			    (uintptr_t)mp > (uintptr_t)next)))) {
 				next = mp;
 				best = priority;
 			}
@@ -248,10 +288,41 @@ sce_mount_release(bool release, struct thread *td)
 			vfs_ref(next);
 		mtx_unlock(&mountlist_mtx);
 		mtx_unlock(&sce_mount_mtx);
-		if (error != 0 || next == NULL)
-			return (error);
-		error = dounmount(next, 0, td);
 		if (error != 0)
+			return (error);
+		/* After one descendant pass release dead prisons' md vnodes, then
+		 * retry busy backing filesystems once. No mount locks are held. */
+		if (release && blocked != 0 && best < 2) {
+			if (next != NULL)
+				vfs_rel(next);
+			if (pass++ != 0)
+				return (blocked);
+			error = sce_lvd_release_orphans(td);
+			if (error != 0 && error != EBUSY)
+				return (error);
+			blocked = 0;
+			cursor_priority = 3;
+			cursor_length = SIZE_MAX;
+			cursor_address = UINTPTR_MAX;
+			continue;
+		}
+		if (release && best <= 0) {
+			error = sce_lvd_release_orphans(td);
+			if (error != 0) {
+				if (next != NULL)
+					vfs_rel(next);
+				return (error);
+			}
+		}
+		if (next == NULL)
+			return (0);
+		cursor_priority = best;
+		cursor_length = strlen(next->mnt_stat.f_mntonname);
+		cursor_address = (uintptr_t)next;
+		error = dounmount(next, 0, td);
+		if (error == EBUSY)
+			blocked = error;
+		else if (error != 0)
 			return (error);
 	}
 }
@@ -299,6 +370,32 @@ sce_mount_string(const struct iovec *iov, char *out, size_t size)
 		return (EINVAL);
 	}
 	return (0);
+}
+
+/* Discover the output pair before parsing input so even a bad earlier value
+ * gets a diagnostic. Do not read errmsg as an input string. Probe the entire
+ * writable extent before mounting, rather than discovering EFAULT afterwards. */
+static int
+sce_mount_errmsg(const struct iovec *iov, u_int count,
+    struct sce_mount_options *opts)
+{
+	char name[24], empty[SCE_PFS_ERRLEN] = { 0 };
+	int error = 0;
+
+	for (u_int i = 0; i < count; i += 2) {
+		if (sce_mount_string(&iov[i], name, sizeof(name)) != 0 ||
+		    strcmp(name, "errmsg") != 0)
+			continue;
+		if (opts->errmsg != NULL || iov[i + 1].iov_len != sizeof(empty))
+			return (EINVAL);
+		opts->errmsg = iov[i + 1].iov_base;
+		error = copyout(empty, opts->errmsg, sizeof(empty));
+		if (error != 0) {
+			opts->errmsg = NULL;
+			return (error);
+		}
+	}
+	return (error);
 }
 
 static bool
@@ -416,9 +513,13 @@ sce_mount_parse(const struct iovec *iov, u_int count,
 		{ "nocrypt", "yes", 0x800, true },
 		{ "compressedfile", "yes", 0x1000, true },
 		{ "inhibit_rebuild", NULL, 0x2000, true },
-		{ "dry_run", NULL, 0x4000, true }
+		{ "dry_run", NULL, 0x4000, true },
+		{ "sigverify", "0", 0x40000, false },
+		{ "mkeymode", "SD", 0x100000, false },
+		{ "playgo", "0", 0x400000, false },
+		{ "disc", "0", 0x800000, false }
 	};
-	char name[24], buf[16], *value;
+	char name[24], buf[16], key[65], *value;
 	size_t size;
 	u_int i, j, bit, seen = 0;
 	int error;
@@ -435,6 +536,27 @@ sce_mount_parse(const struct iovec *iov, u_int count,
 			bit = 2; value = opts->path; size = sizeof(opts->path);
 		} else if (strcmp(name, "from") == 0 || strcmp(name, "target") == 0) {
 			bit = 4; value = opts->from; size = sizeof(opts->from);
+			opts->target = strcmp(name, "target") == 0;
+		} else if (strcmp(name, "ekpfs") == 0) {
+			bit = 0x80000;
+			error = sce_mount_string(&iov[i + 1], key, sizeof(key));
+			if (error == 0 && iov[i + 1].iov_len != sizeof(key))
+				error = EINVAL;
+			if (error == 0) {
+				for (j = 0; j < sizeof(key) - 1; j++)
+					if (!((key[j] >= '0' && key[j] <= '9') ||
+					    (key[j] >= 'a' && key[j] <= 'f')))
+						error = EINVAL;
+			}
+			explicit_bzero(key, sizeof(key));
+			if (error != 0)
+				return (error);
+		} else if (strcmp(name, "budgetid") == 0) {
+			bit = 0x200000; value = opts->budgetid; size = sizeof(opts->budgetid);
+		} else if (strcmp(name, "errmsg") == 0) {
+			bit = SCE_PFS_ERRMSG;
+			if (iov[i + 1].iov_len != SCE_PFS_ERRLEN)
+				return (EINVAL);
 		} else if (strcmp(name, "ro") == 0) {
 			bit = 8;
 			if (iov[i + 1].iov_len != 0)
@@ -490,6 +612,32 @@ sce_mount_shape(struct sce_mount_options *opts, u_int seen, int flags)
 	/* Updates (including rw remounts) are never part of this adapter. */
 	if ((flags & MNT_UPDATE) != 0)
 		return (EINVAL);
+	if (strcmp(opts->type, "pfs") == 0) {
+		if (seen != (7 | SCE_PFS_OPTS) || opts->target ||
+		    (flags != 0 && flags != MNT_RDONLY) ||
+		    (strcmp(opts->budgetid, "system") != 0 &&
+		    strcmp(opts->budgetid, "game") != 0 &&
+		    strcmp(opts->budgetid, "miniapp") != 0))
+			return (EINVAL);
+		if (!sce_mount_path(opts->path) ||
+		    strncmp(opts->path, "/mnt/pfs/", 9) != 0 || opts->path[9] == '\0' ||
+		    strchr(opts->path + 9, '/') != NULL)
+			return (EPERM);
+		/* Canonical decimal spelling only, with checked u_int arithmetic. */
+		if (strncmp(opts->from, "/dev/lvd", 8) != 0 ||
+		    opts->from[8] < '0' || opts->from[8] > '9' ||
+		    (opts->from[8] == '0' && opts->from[9] != '\0'))
+			return (EINVAL);
+		opts->unit = 0;
+		for (leaf = opts->from + 8; *leaf != '\0'; leaf++) {
+			if (*leaf < '0' || *leaf > '9' ||
+			    opts->unit > (UINT_MAX - (*leaf - '0')) / 10)
+				return (EINVAL);
+			opts->unit = opts->unit * 10 + (*leaf - '0');
+		}
+		opts->disk = true;
+		return (0);
+	}
 	if (strcmp(opts->type, "exfatfs") == 0 ||
 	    strcmp(opts->type, "ufs") == 0) {
 		if (!sce_mount_retail(opts))
@@ -550,6 +698,16 @@ sce_mount_shape(struct sce_mount_options *opts, u_int seen, int flags)
 	    strcmp(opts->from, "/data") == 0))
 		return (EPERM);
 	return (0);
+}
+
+static uint64_t
+sce_mount_flags(const struct sce_mount_options *opts, u_int seen, int flags)
+{
+
+	return ((flags & ~SCE_MNT_VENDOR) |
+	    ((opts->readonly || (seen & 8) != 0) ? MNT_RDONLY : 0) |
+	    MNT_NOSUID | MNT_NOCOVER |
+	    (strcmp(opts->type, "pfs") == 0 ? MNT_UNTRUSTED : 0));
 }
 
 /* LNC creates the mountpoint beforehand. Source lookup remains jailed. */
@@ -699,8 +857,9 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	struct pwd *pwd;
 	char ruleset[6];
 	u_int seen;
-	int error, flags;
-	bool system;
+	int error;
+	uint64_t flags;
+	bool system, lvd_held = false;
 
 	sp = sce_proc_get(td->td_proc);
 	sx_slock(&sp->lock);
@@ -711,8 +870,7 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 		return (EPERM);
 	}
 	if (uap->iovcnt < 4 || uap->iovcnt > SCE_MOUNT_IOVS ||
-	    (uap->iovcnt & 1) != 0 ||
-	    (uap->flags & ~(MNT_RDONLY | MNT_NOSUID | MNT_NOEXEC | SCE_MNT_VENDOR)) != 0) {
+	    (uap->iovcnt & 1) != 0) {
 		sce_unsupported(td, "nmount", "iovcnt %u flags %#x: EINVAL",
 		    uap->iovcnt, uap->flags);
 		return (EINVAL);
@@ -721,7 +879,12 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	error = copyin(uap->iovp, iov, uap->iovcnt * sizeof(*iov));
 	seen = 0;
 	if (error == 0)
+		error = sce_mount_errmsg(iov, uap->iovcnt, opts);
+	if (error == 0)
 		error = sce_mount_parse(iov, uap->iovcnt, opts, &seen);
+	if (error == 0 &&
+	    (uap->flags & ~(MNT_RDONLY | MNT_NOSUID | MNT_NOEXEC | SCE_MNT_VENDOR)) != 0)
+		error = EINVAL;
 	if (error == 0)
 		error = sce_mount_shape(opts, seen, uap->flags);
 	/* Borrowing prison0 must not discard the jail's device filtering.
@@ -737,6 +900,12 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	}
 	if (error != 0)
 		goto out;
+	if (strcmp(opts->type, "pfs") == 0) {
+		error = sce_lvd_mount_acquire(td, opts->unit);
+		if (error != 0)
+			goto out;
+		lvd_held = true;
+	}
 
 	/* Namei uses p_pd's root and jail directory, independently of td_ucred.
 	 * Require the caller's actual jail root, no alternate ABI root. Other
@@ -752,7 +921,8 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 		goto out;
 	}
 	/* Reserve before lookup/allocation; every failure returns the slot. */
-	error = sce_mount_reserve(td);
+	error = sce_mount_reserve(td, strcmp(opts->type, "pfs") == 0 ?
+	    seen & SCE_PFS_OPTS : 0, opts->budgetid);
 	if (error != 0) {
 		pwd_drop(pwd);
 		goto out;
@@ -768,7 +938,12 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 		if (error != 0)
 			goto finish;
 	}
-	if (opts->disk || strcmp(opts->type, "tmpfs") == 0 ||
+	if (strcmp(opts->type, "pfs") == 0) {
+		error = sce_mount_walk(pwd->pwd_rdir, "mnt/pfs", &sandbox);
+		if (error == 0)
+			error = sce_mount_walk(sandbox,
+			    opts->path + strlen("/mnt/pfs/"), &destination);
+	} else if (opts->disk || strcmp(opts->type, "tmpfs") == 0 ||
 	    strcmp(opts->path, "/user/data") == 0) {
 		error = sce_mount_walk(pwd->pwd_rdir, opts->path + 1, &destination);
 	} else {
@@ -830,11 +1005,10 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	mountcred->cr_prison = &prison0;
 	prison_hold(&prison0);
 	td->td_ucred = mountcred;
-	flags = (uap->flags & ~SCE_MNT_VENDOR) |
-	    ((opts->readonly || (seen & 8) != 0) ? MNT_RDONLY : 0);
+	flags = sce_mount_flags(opts, seen, uap->flags);
 	/* Consumes this exact locked vnode and the vfsconf reference. */
 	error = sce_mount_vnode(td, vfsp, global, destination,
-	    (u_int)flags | MNT_NOSUID | MNT_NOCOVER, &optlist);
+	    flags, &optlist);
 	destination = NULL;
 	vfsp = NULL;
 	td->td_ucred = saved;
@@ -853,6 +1027,15 @@ finish:
 	sce_mount_cancel(td);
 
 out:
+	if (lvd_held)
+		sce_lvd_mount_release(opts->unit);
+	if (error != 0 && opts->errmsg != NULL) {
+		char message[SCE_PFS_ERRLEN] = { 0 };
+
+		snprintf(message, sizeof(message), "sce nmount: error %d", error);
+		if (copyout(message, opts->errmsg, sizeof(message)) != 0)
+			error = EFAULT;
+	}
 	if (error != 0)
 		sce_unsupported(td, "nmount", "%s %s -> %s flags %#x: error %d",
 		    opts->type, opts->from, opts->path, uap->flags, error);
@@ -889,8 +1072,8 @@ sys_orbis_unmount(struct thread *td, struct orbis_unmount_args *uap)
 		sce_unsupported(td, "unmount", "system jail root required: EPERM");
 		return (EPERM);
 	}
-	/* No force, by-fsid, recursive or deferred unmounts. */
-	if (uap->flags != 0) {
+	/* sceFsUmountSaveData's 0x80000 is native MNT_FORCE, for PFS only. */
+	if (uap->flags != 0 && uap->flags != MNT_FORCE) {
 		sce_unsupported(td, "unmount", "flags %#x: EINVAL", uap->flags);
 		return (EINVAL);
 	}
@@ -914,10 +1097,10 @@ sys_orbis_unmount(struct thread *td, struct orbis_unmount_args *uap)
 	if (error != 0)
 		goto drop;
 	NDFREE_PNBUF(&nd);
-	mp = sce_mount_unmount_ref(nd.ni_vp, pwd->pwd_rdir);
+	mp = sce_mount_unmount_ref(nd.ni_vp, pwd->pwd_rdir,
+	    td->td_ucred->cr_prison, uap->flags, &error);
 	vput(nd.ni_vp);
 	if (mp == NULL) {
-		error = EPERM;
 		goto drop;
 	}
 	saved = td->td_ucred;
@@ -928,7 +1111,7 @@ sys_orbis_unmount(struct thread *td, struct orbis_unmount_args *uap)
 	td->td_ucred = mountcred;
 	/* dounmount consumes our reference even on failure. Busy mounts stay
 	 * tracked; the unmount event removes successful identities. */
-	error = dounmount(mp, 0, td);
+	error = dounmount(mp, uap->flags, td);
 	td->td_ucred = saved;
 	crfree(mountcred);
 drop:

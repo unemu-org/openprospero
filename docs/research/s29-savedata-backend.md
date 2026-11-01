@@ -58,8 +58,8 @@
 |---|---|---|---|
 | READ | `0x00` | 8 | Requested image length, allocation argument 2. |
 | READ | `0x08` | 8 | Zero. |
-| READ | `0x10` | 8 | `-2`, supplied by F `0x23b35`. |
-| READ | `0x18` | 8 | `-2`, initialized at F `0x23a94`. |
+| READ | `0x10` | 8 | Sign-extended caller flag word: SC `0xb28aa` passes `0x80`, or `0` when a registry boolean is set (correction 2026-11-01, S24 save1). |
+| READ | `0x18` | 8 | `-2`, supplied by F `0x23b35` and stored at F `0x23a94`. |
 
 **READ:** Allocation checks the ioctl return at F `0x23aff`; nonzero enters errno conversion.
 **READ:** A nonzero return with zero errno becomes `0x80020016`.
@@ -175,7 +175,7 @@
 
 | Evidence | Descriptor offset | Size | Source |
 |---|---|---|---|
-| READ | `0x00` | 2 | Two for the regular image file, selected from stat mode at F `0x7bc1`. |
+| READ, MEASURED | `0x00` | 2 | One for a regular image file, two for a character device, from the stat mode at F `0x7bc1` (correction 2026-11-01; S24 save3 measured 1). |
 | READ | `0x02` | 1 | One for the single-path case; F `0x7bfb`. |
 | READ | `0x03` | 5 | Zero from allocation. |
 | READ | `0x08` | 8 | Mount argument 2: image-path pointer. |

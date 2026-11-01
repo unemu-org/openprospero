@@ -1,10 +1,14 @@
 /* Own Sony fixture: READ call shapes, ASSUMED refusal policy; t2-nmount.md. */
 #include "freebsd_test.h"
+#include <stdint.h>
+#include <compat/sce/sce_file.h>
+#include <compat/sce/sce_pfsctl.h>
+#include <compat/sce/sce_lvd.h>
 
 static u64 length(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static int equal(const char *a, const char *b)
 { while (*a && *a == *b) { a++; b++; } return *a == *b; }
-static struct fb_iovec opts[18];
+static struct fb_iovec opts[20];
 static void pair(int i, const char *key, const char *value)
 {
     opts[i] = (struct fb_iovec){(void *)key,length(key)+1};
@@ -25,10 +29,125 @@ static int content(const char *path)
     close_fd(fd);
     return ok;
 }
+/* S29.5: original save options; prison0 can mark a fresh image unclean. */
+static char pfs_device[32], pfs_errmsg[255], pfs_statfs[472];
+static const char *pfs_path="/mnt/pfs/s29-nmount";
+static const char *pfs_alias="/mnt/sandbox/NPXS20001_000/savedata0";
+static void pfs_options(void)
+{
+    pair(0,"fstype","pfs"); pair(2,"from",pfs_device); pair(4,"fspath",pfs_path);
+    pair(6,"sigverify","0");
+    pair(8,"ekpfs","0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    pair(10,"mkeymode","SD"); pair(12,"budgetid","game");
+    pair(14,"playgo","0"); pair(16,"disc","0");
+    pair(18,"errmsg",""); opts[19]=(struct fb_iovec){pfs_errmsg,sizeof(pfs_errmsg)};
+}
+static void pfs_name(unsigned unit)
+{
+    const char *prefix="/dev/lvd";unsigned n=0,count=0;char digits[10];
+    while(prefix[n]){pfs_device[n]=prefix[n];n++;}
+    do{digits[count++]=(char)('0'+unit%10);unit/=10;}while(unit);
+    while(count)pfs_device[n++]=digits[--count];pfs_device[n]=0;
+}
+static int pfs_mkdir(const char *path)
+{
+    i64 r=S(136,path,0700,0);return success(r)||error(r,17);
+}
+/* phase 0: complete test; 1: format only; 2: mount prison0-patched image. */
+static int pfs_test(int phase)
+{
+    const char *image="/user/.s29-nmount-image";
+    const char *file_path="/mnt/pfs/s29-nmount/persist";
+    const char *alias_file="/mnt/sandbox/NPXS20001_000/savedata0/persist";
+    const u64 size=96*32768+32*1024*1024;
+    i64 file=-1,ctl=-1,format=-1;int attached=0,mounted=0,aliased=0;
+    struct sce_lvd_request detach={0};
+    check(pfs_mkdir("/mnt/pfs") && pfs_mkdir(pfs_path) && pfs_mkdir(pfs_alias),
+        "PFS caller creates mountpoints before nmount");
+    if(failures)return 1;
+    if(phase!=2) {
+        file=S(5,image,0xa02,0600);
+        check(success(file),"PFS creates its own image");
+        if(failures)return 1;
+        struct sce_file_allocate_args allocate={size,0,0x80,-2};
+        check(success(S(54,file,SCE_FILE_ALLOCATE,&allocate)),"PFS preallocates image");
+        close_fd(file);file=-1;if(failures)goto cleanup;
+        format=S(5,"/dev/pfsctldev",0,0);
+        check(success(format),"PFS opens formatter");if(failures){format=-1;goto cleanup;}
+        struct sce_pfs_format f={.length=size,.field400=0x400,.blocksize=0x8000,
+            .one3c=1,.three40=3,.one44=1,.options={1,0,1,1,1,0,0,0},.path=(u64)image};
+        check(success(S(54,format,SCE_PFS_FORMAT,&f)),"PFS formats through pfsctldev");
+        close_fd(format);format=-1;if(failures)goto cleanup;
+        if(phase==1)return 0; /* Leave the unattached image for prison0. */
+    }
+    ctl=S(5,"/dev/lvdctl",2,0);
+    check(success(ctl),"PFS opens LVD control");if(failures){ctl=-1;goto cleanup;}
+    struct sce_lvd_descriptor d={.type=1,.count=1,.path=(u64)image,.length=size};
+    /* Second attach is a fresh unit lookup over the same persistent file.
+     * Third attach verifies the read-only mount flag separately. */
+    for(unsigned pass=0;pass<3;pass++) {
+        struct sce_lvd_request a={.blocksize=4096,.blocksize2=4096,
+            .flags=pass==2?0x1c:0x14,.type=5,.count=1,.length=size,.descriptor=(u64)&d};
+        check(success(S(54,ctl,SCE_LVD_ATTACH,&a)),"PFS attaches formatted save image");
+        if(failures)goto cleanup;
+        attached=1;detach.unit=a.unit;pfs_name(a.unit);pfs_options();
+        i64 r=S(378,opts,20,pass==2?1:0);
+        int ok=success(r);if(ok)mounted=1;
+        if(!ok){out("PFS errmsg: ");out(pfs_errmsg);out("\n");}
+        check(ok,phase==2 && pass==0?"PFS unclean image nmount flags zero succeeds":"PFS nmount accepts the ten READ pairs");if(failures)goto cleanup;
+        check(success(S(396,pfs_path,pfs_statfs,0)) &&
+            equal(pfs_statfs+296,pfs_device) && equal(pfs_statfs+280,"ufs"),
+            "PFS statfs preserves /dev/lvdN and native ufs type");
+        if(failures)goto cleanup;
+        if(pass==0) {
+            file=S(5,file_path,0x601,0600);ok=success(file);
+            if(!ok)file=-1;
+            if(ok)ok=S(4,file,"nmount\n",7)==7 && !failed;
+            close_fd(file);file=-1;
+            check(ok && content(file_path),"PFS writable mount file roundtrip");
+        } else {
+            check(content(file_path),"PFS file persists after unmount detach and second attach");
+        }
+        if(failures)goto cleanup;
+        options("nullfs",pfs_alias,"target",pfs_path);
+        r=S(378,opts,6,0);ok=success(r);if(ok)aliased=1;
+        check(ok && content(alias_file),"PFS LNC nullfs savedata0 alias reads save file");
+        if(failures)goto cleanup;
+        ok=success(S(22,pfs_alias,0,0));if(ok)aliased=0;
+        check(ok,"PFS unmounts LNC savedata0 alias first");if(failures)goto cleanup;
+        if(pass==2) {
+            file=S(5,"/mnt/pfs/s29-nmount/ro-probe",0x601,0600);
+            ok=error(file,30);if(!failed)close_fd(file);file=-1;
+            check(ok,"PFS MNT_RDONLY refuses writes");if(failures)goto cleanup;
+        }
+        ok=success(S(22,pfs_path,pass==1?0x80000:0,0));if(ok)mounted=0;
+        check(ok,pass==1?"PFS force unmount 0x80000 succeeds":"PFS unmount flags zero succeeds");
+        if(failures)goto cleanup;
+        check(error(S(22,pfs_path,0x80000,0),1),"PFS removed mount record cannot be reused");
+        if(failures)goto cleanup;
+        ok=success(S(54,ctl,SCE_LVD_DETACH,&detach));if(ok)attached=0;
+        check(ok,"PFS detaches after unmount");if(failures)goto cleanup;
+    }
+cleanup:
+    close_fd(file);close_fd(format);
+    if(aliased && success(S(22,pfs_alias,0,0)))aliased=0;
+    if(mounted && !aliased && success(S(22,pfs_path,0,0)))mounted=0;
+    if(attached && !mounted && success(S(54,ctl,SCE_LVD_DETACH,&detach)))attached=0;
+    close_fd(ctl);
+    if(!attached && !mounted && !aliased) {
+        S(10,image,0,0);S(137,pfs_path,0,0);S(137,pfs_alias,0,0);
+    }
+    if(!failures)out("nmount: PFS persistence, native statfs, LNC alias and force PASS\n");
+    return failures;
+}
+
 int main(u64 *stack)
 {
     char **argv = (char **)(stack+1);
     const char *mode = stack[0] > 1 ? argv[1] : "title";
+    if (equal(mode,"pfs")) return pfs_test(0);
+    if (equal(mode,"pfs-prepare")) return pfs_test(1);
+    if (equal(mode,"pfs-unclean")) return pfs_test(2);
     if (equal(mode,"firmware")) {
         /* Run from /mini-syscore.elf: /system is mounted and removed here.
          * Private clean providers only; no original firmware is launched. */

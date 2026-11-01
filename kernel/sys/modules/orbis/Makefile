@@ -21,9 +21,10 @@ SRCS+=	sce_namedobj.c sce_dmem.c sce_dmem_batch.c sce_authinfo.c sce_ipmi.c sce_
 SRCS+=	sce_start.c sce_dipsw.c sce_metadbg.c sce_av.c sce_scanin.c sce_blockpool.c
 SRCS+=	sce_net.c sce_socket.c sce_fork.c sce_umtx.c sce_cpuset.c sce_thread.c sce_budget.c
 SRCS+=	sce_netif.c
-SRCS+=	sce_launch.c sce_rng.c
+SRCS+=	sce_launch.c sce_rng.c sce_sbl_srv.c sce_lvd.c sce_pfsctl.c sce_ufs_mkfs.c
 SRCS+=	sce_rdup.c
 SRCS+=	sce_fs.c
+SRCS+=	sce_file.c
 SRCS+=	sce_mount.c
 SRCS+=	sce_sandbox.c
 SRCS+=	sce_process.c
@@ -38,7 +39,7 @@ SRCS+=	gc_exec.c dce_exec.c
 SRCS+=	sce_regmgr.c sce_regmgr_store.c
 SRCS+=	sce_dynlib_bind.c
 SRCS+=	sce_dynlib_plt.c
-SRCS+=	opt_kdtrace.h vnode_if.h
+SRCS+=	opt_kdtrace.h opt_capsicum.h vnode_if.h
 
 # <compat/orbis/...> and <compat/sce/...> resolve to this repository.
 CFLAGS+=	-I${.CURDIR}/../..

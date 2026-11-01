@@ -11,6 +11,8 @@ SCE = Path(__file__).resolve().parents[2] / "kernel/sys/compat/sce"
 
 class Preload(unittest.TestCase):
     def test_late_load_fails_before_any_registration(self):
+        # A GEOM module in the same KLD would bypass this handler's refusal.
+        self.assertNotIn('DECLARE_GEOM_CLASS(', (SCE / 'sce_lvd.c').read_text())
         source = (SCE / "imgact_sce.c").read_text()
         handler = source[source.index("static int\nsce_modevent("):
                          source.index("static moduledata_t sce_mod")]
@@ -25,7 +27,8 @@ class Preload(unittest.TestCase):
 #define MOD_QUIESCE 2
 #define MOD_UNLOAD 3
 typedef void *module_t;
-static int events, fail_av, fail_scanin, fail_npdrm, fail_icc, fail_devact, fail_hid, fail_mbus, fail_graphics, fail_codec, fail_sshot, fail_hmd, fail_rng;
+static int events, fail_av, fail_scanin, fail_npdrm, fail_icc, fail_devact, fail_hid, fail_mbus, fail_graphics, fail_codec, fail_sshot, fail_hmd, fail_rng, fail_sbl_srv, fail_lvd, fail_pfsctl;
+static bool sbl_live, rng_live, lvd_live, pfsctl_live;
 #define LINKER_FILE_MODULES 2
 static struct { int flags; } file;
 #define module_file(mod) ((void)(mod), &file)
@@ -64,8 +67,14 @@ static bool sce_netif_busy(void) { return net_busy; }
 #define sce_sshot_unload() (++events)
 #define sce_hmd_load() (++events, fail_hmd ? EEXIST : 0)
 #define sce_hmd_unload() (++events)
-#define sce_rng_load() (++events, fail_rng ? EEXIST : 0)
-#define sce_rng_unload() (++events)
+#define sce_rng_load() (++events, fail_rng ? EEXIST : (rng_live = true, 0))
+#define sce_rng_unload() (++events, rng_live = false)
+#define sce_sbl_srv_load() (++events, fail_sbl_srv ? EEXIST : (sbl_live = true, 0))
+#define sce_sbl_srv_unload() (++events, sbl_live = false)
+#define sce_lvd_load() (++events, fail_lvd ? EEXIST : (lvd_live = true, 0))
+#define sce_lvd_unload() (++events, lvd_live = false)
+#define sce_pfsctl_load() (++events, fail_pfsctl ? EEXIST : (pfsctl_live = true, 0))
+#define sce_pfsctl_unload() (++events, pfsctl_live = false)
 #define sce_event_unload() (++events, 0)
 @HANDLER@
 int main(void) {
@@ -73,7 +82,7 @@ int main(void) {
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 1;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 0) return 2;
  file.flags = LINKER_FILE_MODULES;
- if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 17) return 3;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 20 || !sbl_live || !rng_live || !lvd_live || !pfsctl_live) return 3;
  events = 0;
  /* Both event paths preserve registrations while native completion still
   * holds a callback socket, including forced unload without QUIESCE. */
@@ -82,7 +91,7 @@ int main(void) {
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != EBUSY || events != 0) return 30;
  net_busy = false;
  if (sce_modevent(NULL, MOD_QUIESCE, NULL) != 0 || events != 0) return 31;
- if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 18) return 4;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 21 || sbl_live || rng_live || lvd_live || pfsctl_live) return 4;
  /* A failed AV load unwinds metadbg, dipsw, dmem, exec and fork hooks. */
  events = 0; fail_av = 1;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 11) return 7;
@@ -126,6 +135,21 @@ int main(void) {
  events=0; fail_hmd=0; fail_rng=1;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 33) return 32;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 33) return 33;
+ /* SBL failure must unwind RNG as well; failed LOAD has inert UNLOAD. */
+ events=0; fail_rng=0; fail_sbl_srv=1;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 35 ||
+     sbl_live || rng_live) return 34;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 35) return 35;
+ /* LVD registration failure unwinds SBL and every preceding device. */
+ events=0; fail_sbl_srv=0; fail_lvd=1;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 37 ||
+     sbl_live || rng_live || lvd_live) return 36;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 37) return 37;
+ /* PFS registration failure unwinds LVD and every preceding device. */
+ events=0; fail_lvd=0; fail_pfsctl=1;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 39 ||
+     sbl_live || rng_live || lvd_live || pfsctl_live) return 38;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 39) return 39;
  /* preload_finish clears this flag before userspace can kldload/reload. */
  file.flags = 0; events = 0;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 5;

@@ -378,8 +378,24 @@ class = "adapter"
 status = "partial"
 proto = "int orbis_ioctl(int fd, u_long com, char *data);"
 overrides_freebsd = true
-override_reason = "dmem allocate owns INOUT delivery and rollback; other commands delegate to native ioctl"
+override_reason = "dmem owns allocation delivery; regular-file image allocation uses native fallocate; other commands delegate to native ioctl"
 test = "tests/orbis/run.py#Orbis direct memory slice 1 and native device isolation"
+
+# File ioctls belong to syscall 54, not devices.toml: there is no device node.
+# This table is checked by tests/orbis/test_file_allocate.py; the syscall
+# generator consumes only [[syscall]] records.
+[[file_ioctl]]
+syscall = 54
+name = "image_allocate"
+command = 0xc02066a1
+direction = "inout"
+size = 32
+payload = "sce_file_allocate_args"
+fact = "read:libSceFsInternalForVsh.sprx@11.00#0x23afa"
+status = "implemented"
+test = "tests/orbis/run.py#Orbis image file allocation and native isolation"
+semantics = "Orbis only; writable regular vnode; native fo_fallocate at offset zero for length +0x00; unchanged 32-byte copyback on success; native allocation errors propagate"
+assumed = "EINVAL unless +0x08 u64 is 0, +0x10 i64 is 0 or 0x80 and +0x18 i64 is -2; zero or non-off_t length EINVAL; non-regular ENODEV; read-only fd EBADF"
 
 [[syscall]]
 nr = 55
