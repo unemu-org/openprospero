@@ -54,7 +54,7 @@ select a group, an image or a contract record (number or name). The flag can be 
 runner extends the selection with session setup and oracle dependencies. `tools/check.sh orbis
 --only 594` checks pins and contracts, builds incrementally, creates one image with the tests and
 runs the selected groups. The report is marked `PARTIAL`, without an extra smoke boot.
-`tools/check.sh kernel` runs only pins, contracts and the kernel build, without image, smoke and
+`tools/check.sh kernel` runs only pins, keys (ADR-016: no Sony key names in tracked code), contracts and the kernel build, without image, smoke and
 Orbis tests; it also reports `PARTIAL`.
 
 Exit statuses of the runner and the gate: `5` means success of a partial run (`run.py --only`,

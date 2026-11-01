@@ -3,15 +3,15 @@
 # The M0 check in one command (op-bmr.40), then a one-screen summary.
 #
 # Usage: tools/check.sh [all|kernel|orbis --only GROUP|IMAGE|RECORD|--help]
-#   all     (default) pins, contracts, build.sh all, mkimage.sh, tools/qemu/smoke.py,
+#   all     (default) pins, keys, contracts, build.sh all, mkimage.sh, tools/qemu/smoke.py,
 #           tests/orbis/run.py (the full gate is mandatory before EVERY merge)
-#   kernel  pins, contracts and build.sh kernel only: no image, no boot. It takes the lock all the same:
+#   kernel  pins, keys, contracts and build.sh kernel only: no image, no boot. It takes the lock all the same:
 #           build.sh applies the patches to the FreeBSD tree and writes the shared obj
 #           Reports PARTIAL; it never qualifies a merge.
 #
 #   orbis --only <selector> [--only <selector> ...]
 #           development gate with selected Orbis groups/images/syscall nr or name, plus
-#           dependencies; pins, contracts, incremental build, ONE test image, selected VM run.
+#           dependencies; pins, keys, contracts, incremental build, ONE test image, selected VM run.
 #           No smoke boot. Reports PARTIAL; it never qualifies a merge.
 #
 # Exit status: 0 only when every step and every check of all (the default, no selection) passed
@@ -275,6 +275,9 @@ pins() {
 }
 
 run pins pins
+# ADR-016 decision 1: no Sony key material or key-bearing package step in tracked code
+# (tools/no_sony_keys.py; its test also scans the checkout).
+run keys python3 "$REPO/tools/test_no_sony_keys.py"
 # The contracts against orbdata and orbsdk at their locks, FreeBSD at the pin and the generated
 # files (tools/contracts, op-5xv.1, op-5xv.3). No orbdata or orbsdk checkout, a missing lock
 # commit or no Lua 5.4 for
