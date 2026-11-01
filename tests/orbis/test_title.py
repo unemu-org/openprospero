@@ -127,7 +127,7 @@ class Staging(unittest.TestCase):
                     self.assertRaises(SystemExit):  # the fake built nothing
                 title_guest.stage(out, {"OP_PS4_FW": str(fw), "ORBIS_KIT_DIR": "/kit"}, "/abi")
             (args, env), = calls
-            self.assertIn("-DPS4_BUILD_PKG=ON", args[2])
+            self.assertNotIn("PS4_BUILD_PKG", args[2])
             self.assertIn("orbis-env.sh", args[2])
             self.assertEqual(args[5], str(out / "title-host"))
             self.assertEqual(env["PS4ABI_CONSOLE_RUN"], "/abi")

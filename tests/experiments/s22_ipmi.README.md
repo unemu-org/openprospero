@@ -1,5 +1,7 @@
 # S22 console experiments (`op-5ry.58`)
 
+Console packages are built with the kit outside this repository (ADR-016).
+
 Console results from **2026-10-20** are recorded in the nine `.app.expected`
 files and [the results report](../../docs/research/s22-console-results.md).
 Five runs have `run.end`; four are partial. PS4 **11.00**, game host **TMPS10054**.

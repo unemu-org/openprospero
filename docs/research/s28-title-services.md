@@ -1,0 +1,202 @@
+# S28 title services: pending IPMI notifications and SaveData keystone
+
+Task `op-hdt.32`, branch `s28/title-services`, 2026-11-01. This implements
+the two fixes identified by read-only analysis `task-mvx83ufe-h7c432`.
+Evidence labels distinguish **READ** implementation facts, **MEASURED** run
+or host results, **INFERRED** explanations, and **ASSUMED** compatibility
+policy whose retail behavior has not been measured.
+
+## Existing svc2 and svc3 answers
+
+**MEASURED**, before these fixes: the owner's existing logs are
+`/Volumes/Dane/orbkit-dev/private/s28-svc-r2/runs/svc2/console.log` and
+`/Volumes/Dane/orbkit-dev/private/s28-svc-r3/runs/svc3/console.log`.
+The service-result windows are lines 10217–10224 (svc2, title PID 24039)
+and 10039–10049 (svc3, title PID 23839). Values below transcribe their
+`S28MENU` diagnostics; the logs and firmware remain outside git.
+
+| Question | svc2 | svc3 |
+| --- | --- | --- |
+| `sceSystemServiceGetStatus` | Not called: `App status rc NA KIT STATUS HEADER MISSING` | rc `0x00000000`; RAW0/RAW4/RAW8 all `0x00000000` |
+| `sceSystemServiceGetAppStatus` | Same missing-header diagnostic | rc `0x00000000`; RAW0 `0x60001206`, RAW4 `0x00000000`, RAW8 `0x00000005` |
+| `sceUserServiceGetInitialUser` | rc `0x00000000`, ID `0x1209c6c6` | Same |
+| `sceNpGetState` | Not called: `NpManager rc NA KIT INIT AND STATE HEADERS MISSING` | rc `0x80550002`, `NOT INITIALIZED` |
+| `sceNpGetOnlineId` | Same missing-header diagnostic | rc `0x80550002`, `NOT INITIALIZED` |
+| `sceUserServiceGetLoginUserIdList` | rc `0x00000000`; four `0xffffffff` slots | Same |
+| `sceUserServiceGetUserName` | rc `0x00000000`, ID `0x1209c6c6`, name `User1` | Same |
+| `sceSaveDataInitialize3` | rc `0x809f000b`, `FAILED` | Same |
+
+**MEASURED:** both logs also report successful UserService and pad
+initialization, a connected pad, and a submitted/flipped first frame.
+SaveData initialization fails before the title attempts its save mount and
+file round trip. The svc3 raw app-status words are left uninterpreted.
+The NP initialization result is recorded without adding a third fix.
+
+## Fix A: enqueue notifications during the connect callback
+
+**READ (11.00 userspace, previous analysis):** SceUserService inside
+ShellCore sends the initial login notifications from `onNewClient` through
+`Session::trySendMsg`, IPMI `0x254`, queue 0. This precedes the dispatcher's
+`0x212` connect answer. The client drains queue 0 immediately after its
+connect returns. None of this requires reading the retail kernel.
+
+**MEASURED:** svc2 `trace.txt:2468183`, at ms **590783**, reports ShellCore's
+`0x254` on session KID `0xc10` failing with errno **57 (`ENOTCONN`)**.
+At ms 590784 the SceUserService connect request completes with transport
+error 0 and method result 0. At ms 590785 the title's queue receive
+(`0x252`, client KID `0xc08`) finds no message, errno 35 (`EAGAIN`).
+
+**READ (repository):** `ipmi_message()` previously rejected every queue
+operation when `c->established` was false. Session creation already binds
+the session to a delivered connect request; `ipmi_handshake()` establishes
+the connection only on a nonnegative `0x212` answer.
+
+**INFERRED:** rejecting the callback's initial notification explains why
+the title knows its initial user and user name yet its login-user list is
+empty. This is an ordering failure in the transport, rather than evidence
+that there is no logged-in user.
+
+**READ (change):** a server session can now enqueue before establishment
+only when it is the live connection's bound session and that exact
+connection still has a registered, delivered kind-1 connect request.
+The predicate checks the request under the domain mutex. A pending request
+for another connection grants no permission. Client receives retain the
+established-connection gate; operation ownership/type checks are unchanged.
+No client operation gains admission before establishment.
+
+**ASSUMED:** deferring message visibility until establishment is sufficient,
+as supported by the READ client drain order. Exact retail visibility during
+the callback is unmeasured. The same bounded pre-answer admission is applied
+to session send `0x253` as to `0x254`; only `0x254` was READ in this callback.
+No special queue number, service name, user ID or login payload is added to
+the kernel.
+
+**READ (change/lifetime):** both send paths retain the existing queue-size
+cap, payer/domain charging, FIFO and copy reservations. After unlocked
+copying, the send rechecks connection liveness and, if still unestablished,
+the delivered connect binding. Rejection removes that binding immediately;
+the connect waiter closes the connection on a negative answer. Cancellation
+also closes it. Existing final-reference cleanup frees queued messages and
+uncharges them; a send copying across close pins its reservation and rolls
+it back before releasing its final reference. No new allocation or lifetime
+mechanism is introduced.
+
+**READ (host coverage):** the production-C IPMI harness now exercises both
+send operations before answer, denied early client receives, a successful
+answer followed by receive, queue limits and copy-fault accounting, rejected
+answers, client interruption/exit, cancellation while a send is copying,
+and stale/closed sessions while an unrelated connect is queued or delivered.
+Tests assert charge recovery and preserve the harness's final allocation
+check. Foreign server ownership and client use of a session-send operation
+remain rejected.
+
+## Fix B: generate and retain OpenProspero's own keystone
+
+**READ (11.00 userspace, previous analysis):** ShellCore's SaveData server
+opens `/app0/sce_sys/keystone` and requires exactly `0x60` bytes; the relevant
+code is at ShellCore `+0xc7600` / `+0xc76f0`.
+
+**MEASURED:** svc2 `trace.txt:3000048` (ms 761378) and svc3
+`trace.txt:2978434` (ms 761396) report ShellCore opening
+`/mnt/sandbox/TMPS10070_000/app0/sce_sys/keystone` with errno 2 (`ENOENT`).
+Both runs then report the initialization failure in the table above.
+
+**INFERRED:** the absent title keystone is the immediate SaveData
+initialization blocker. Satisfying that read is necessary; it does not
+establish that later mount, write or unmount operations will succeed.
+
+**READ (op-hdt.41):** `package_adapter.py` now generates OpenProspero's own
+96-byte keystone from the staged GP4's 32-character ASCII passcode, in both
+directory and package builds, replacing PkgTool's keystone step and listing
+our file in the GP4 so `pkg_build` consumes it. Using only
+`hashlib`, it joins the 32-byte header (`keystone`, `02 00 01 00`, 20 zeros),
+SHA-256 of `b'OpenProspero keystone fingerprint v1\0' + passcode`, and SHA-256
+of `b'OpenProspero keystone digest v1\0' + header + fingerprint`. The bytes
+stay equal across versions with the same passcode, contain no Sony secrets,
+and a console rejects them (ADR-016 decisions 1 and 8). `verify.py` requires
+the exact generated bytes in a regular, non-symlinked file; directory staging
+and ISO transport retain them. PkgTool's other uses remain unchanged.
+
+## Validation and limits
+
+**MEASURED:** `python3 -m unittest discover -s tests/orbis -p 'test_*.py'`
+passes: **944 tests**, **10 skipped**, 123.819 seconds. This includes the new
+IPMI lifetime/accounting tests and title keystone/staging tests. Existing
+guest-build helpers emit ResourceWarnings for unclosed files; no test fails.
+The final log is `/private/tmp/s28-svc-orbis.log`. The title's separate
+`python3 -B tests/titles/menu_title/test_runtime.py` also passes all **38**
+ASan/UBSan host runtime scenarios.
+
+**MEASURED:** the directory-install title build and `verify.py` pass with
+`S28_MENU_OBJ=/private/tmp/menu-title-services3`, `PS4_BUILD_PKG=OFF`, and
+the kit toolchain. The staged keystone is 96 bytes. The exact existing title
+imports, SFO identity and module inventory pass verification.
+
+**MEASURED:** `python3 tools/contracts/contracts.py check` passes (366
+syscalls, 43 structs). `python3 tests/vhost/build_nodraw.py --out
+/private/tmp/s28-svc-modules` passes and produces `orbis/orbis.ko` and
+`opgpu/opgpu.ko` using the captured pinned kernel flags.
+
+**MEASURED limitation:** an additional package-signing check in
+`/private/tmp/menu-title-services3-pkg-check` reaches `pkg_build` after
+keystone staging, but the installed PkgTool's AppleCrypto RSA signing fails
+with `CSSM_ModuleLoad` / `The add-in load operation has failed`. The requested
+directory build at that time used inner-PFS generation without RSA signing
+and passed; op-hdt.41 replaces that keystone step with our generator.
+
+**ASSUMED / unverified:** these host checks do not establish post-fix login
+list contents or a successful SaveData round trip on the Sony services.
+No new VM, S24 or console run was performed. The retail kernel was never
+read or analyzed; Sony binaries, bytes and disassembly remain outside git.
+
+Proposed architecture amendment (not applied): **2026-11-01:** server
+sessions may enqueue bounded notifications while their own delivered
+connect callback awaits its answer; clients observe them after connection
+establishment. Directory title installs preserve OpenProspero's own
+SaveData keystone, required by this title's verifier.
+
+## S24 svc4/svc5 (2026-11-01)
+
+**MEASURED, svc4** (private `/Volumes/Dane/orbkit-dev/private/s28-svc-r4`,
+kernel with the IPMI pre-handshake send and keystone staging): the title
+started through `lnc_kick` and kept focus, but never saw the scripted DOWN
+press at 720 s, so X selected Start and no service query ran. The title reads
+`scePadReadState` once per frame; under TCG a frame sometimes takes longer
+than the 1 s hold. The pad summary shows one title-side HID read that returned
+two samples, so press and release arrived in the same read. This is the same
+loss as the missing RIGHT press in svc1. The pad scripts now hold DOWN for 3 s
+and X for 2 s. No title or kernel change is needed for this.
+
+**MEASURED, svc5** (private `/Volumes/Dane/orbkit-dev/private/s28-svc-r5`,
+the same kernel plus `/dev/rng`, op-hdt.33; title `menu-title-services3` with
+keystone):
+
+| Query | Result |
+|---|---|
+| `sceSystemServiceGetStatus` | 0, all-zero status words |
+| `sceSystemServiceGetAppStatus` | 0, words 0x60001407, 0, 5 |
+| `sceUserServiceGetInitialUser` | 0, user 0x1209c6c6 |
+| `sceUserServiceGetLoginUserIdList` | 0, 0x1209c6c6 then three invalid IDs |
+| `sceUserServiceGetUserName` | 0, `User1` |
+| `sceNpGetState` | 0, state 1 |
+| `sceNpGetOnlineId` | 0x8055000a |
+| `sceSaveDataInitialize3` | 0 |
+| `sceSaveDataMount2` (RDWR, CREATE2, `S28SERVICES`) | 0x809f0008 |
+
+The IPMI change fixes the empty login list. NP initialisation no longer fails:
+the earlier 0x80550002 is gone after `/dev/rng`. The NP answers fit a local
+user who has no PSN account. This interpretation is unverified until the title
+runs on retail with an equivalent user.
+
+SaveData moved past the keystone (the earlier 0x809f000b). In the trace,
+ShellCore opens `/mnt/sandbox/TMPS10070_000/app0/sce_sys/keystone`, creates
+`SceSaveDataSessionTMPS10070`, updates the user's `savedata.db`, and finds
+neither `/user/home/1209c6c6/savedata/TMPS10070/sdimg_S28SERVICES` nor the
+directory (ENOENT, expected for a first mount). The title's next SaveData
+request (method 0x12340001) then returns 0x809f8022, which the library reports
+as 0x809f0008. The console log has no unsupported kernel operation in that
+window; the only kernel failures nearby are the periodic syscall 627
+(op-mol.36) and `mdbg_service` op 14, which also appear outside the mount.
+The trace dropped events (130516 drops), so a missing syscall cannot be ruled
+out. **OPEN:** which ShellCore SaveData server check produces 0x809f8022 on
+the CREATE2 path.

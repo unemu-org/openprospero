@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 set(ORBIS_RUNTIME_LIBRARY OFF CACHE FILEPATH "No optional runtime" FORCE)
 set(ENV{ORBIS_RUNTIME_LIBRARY} OFF)
 project(dynlib599 C)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../stage.cmake")
 if(NOT PS4 OR NOT DEFINED ORBIS_COMPAT_DIR)
   message(FATAL_ERROR "Use the kit's ps4-openorbis.cmake toolchain")
 endif()
@@ -46,5 +47,5 @@ add_custom_command(TARGET dynlib599 POST_BUILD
     --eboot "${CMAKE_CURRENT_BINARY_DIR}/eboot.bin"
     --out "${CMAKE_CURRENT_BINARY_DIR}/dynlib599.json" --sdk "${OO_PS4_TOOLCHAIN}"
   VERBATIM)
-ps4_create_pkg(dynlib599 TITLE_ID "${TITLE_ID}" TITLE "OpenProspero dynlib 599 probe"
+op_stage_title(dynlib599 TITLE_ID "${TITLE_ID}" TITLE "OpenProspero dynlib 599 probe"
   CONTENT_LABEL "${CONTENT_LABEL}" EXTRA_FILES "${CMAKE_CURRENT_BINARY_DIR}/dynlib599.json:dynlib599.json")

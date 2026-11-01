@@ -100,7 +100,6 @@ def build_app(out, env, ps4abi):
     script = ('set -e; . "$ORBIS_KIT_DIR/scripts/ps4/orbis-env.sh";'
               ' cmake -S "$1" -B "$2" -DCMAKE_TOOLCHAIN_FILE="$ORBIS_CMAKE_TOOLCHAIN"'
               ' -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN"'
-              + (' -DPS4_BUILD_PKG=OFF' if calibration else ' -DPS4_BUILD_PKG=ON')
               + ('' if calibration else ' -DREGMGR_POLICY_GUEST=ON') + ';'
               ' cmake --build "$2"')
     with open(os.path.join(out, "title-build.log"), "w") as log:

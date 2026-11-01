@@ -72,6 +72,7 @@ Scope: **large** — changes the boundary between parts of the system or adds a 
 | Original SysCore starts with our kernel (08) | S23 (`op-5ry.59`), S24 (`op-mol.3`) | **Resolved (T2):** each blocker was found by S24 runs and fixed as a task; the stack runs with ShellUI's event loop alive (chapter 08 "T2 reached") | — | large |
 | Boot without a GPU executor (09) | S26 (`op-mol.67`) | **Resolved:** inert gc/dce were enough to boot; the compositor then needed EOP, done by the no-draw executor (op-xe1.1) | — | medium |
 | `exfatfs` as a UFS alias (07, ADR-015) | op-mol.71/72 | A program checks the filesystem type of `/system` and sees UFS | Report exFAT in `statfs` for those mounts | small |
+| No PFS filesystem; SaveData through the original ShellCore (07) | S29 (`op-hdt.34`) | **Resolved (ADR-016, 2026-11-01):** the kernel formats save images itself and userspace reads only two header fields, so a save image is a UFS alias with VM-local save keys; keystone verification succeeds in the VM; homebrew package images are read without Sony keys | Retail-format PFS save images (proper-path bead) | large |
 
 ## Waves
 
@@ -138,3 +139,4 @@ S15 needs the PS5 harness only in the dynamic part; the static part (from F2) go
 | S24 | `op-mol.3` (closed) |
 | S25 | `op-mol.62` (closed) |
 | S26 | `op-mol.67` (closed) |
+| S29 | `op-hdt.34` (closed) |

@@ -1,5 +1,7 @@
 # NP dependency DATA calibration (TMPS10059)
 
+Console packages are built with the kit outside this repository (ADR-016).
+
 Single SPC title derived from [preload-param](../preload-param/README.md).
 Read [the preload research](../../../docs/research/t2-preload-param.md) for
 its name gate and the limit of main-entry observations. The worker never
@@ -153,12 +155,7 @@ a partially produced package is unusable. No worker PKG/deployment is claimed.
 
 ```bash
 export NP_PKG_ROOT=/private/tmp/op-npdeps-calibration/packages-supervisor
-test ! -e "$NP_PKG_ROOT" || exit 1
-"$ORBIS_KIT_DIR/scripts/ps4/make-pkg.sh" \
-  --eboot "$NP_OBJ/spc/eboot.bin" --out-dir "$NP_PKG_ROOT/spc" \
-  --title-id TMPS10059 --title 'OpenProspero NP dependency calibration' \
-  --content-label OPNPDEPSCAL000000 --sdk "$OO_PS4_TOOLCHAIN" \
-  --extra "$NP_OBJ/spc/npdeps-calibration.json:npdeps-calibration.json" || exit 1
+# This root contains the package and stage prepared with the external kit.
 test -s "$NP_PKG_ROOT/spc/IV0000-TMPS10059_00-OPNPDEPSCAL000000.pkg" || exit 1
 PYTHONDONTWRITEBYTECODE=1 python3 tests/experiments/npdeps-calibration/verify.py --build "$NP_OBJ"
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$WT/tests/orbis" python3 - "$NP_PKG_ROOT" <<'PY'

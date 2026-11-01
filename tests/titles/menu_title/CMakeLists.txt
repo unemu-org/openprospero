@@ -5,6 +5,7 @@ set(ENV{ORBIS_RUNTIME_LIBRARY} OFF)
 list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES ORBIS_COMPAT_DIR OO_PS4_TOOLCHAIN
   ORBIS_RUNTIME_LIBRARY)
 project(menu_title C)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../experiments/stage.cmake")
 if(NOT PS4 OR NOT DEFINED ORBIS_COMPAT_DIR OR NOT PS4_LINK_FLAGS)
   message(FATAL_ERROR "Use the kit's ps4-openorbis.cmake toolchain")
 endif()
@@ -36,6 +37,7 @@ set(CONTENT_LABEL OPMENUTITLE00000)
 set(PS4_PACKAGE_SCRIPT_DIR "${CMAKE_CURRENT_BINARY_DIR}/package-tools")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/package_adapter.py"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../experiments/stage_adapter.py"
   "${KIT_DIR}/scripts/ps4/make-pkg.sh" "${KIT_DIR}/scripts/ps4/gen-icon0.py")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/package_adapter.py"
   --kit "${KIT_DIR}" --out "${PS4_PACKAGE_SCRIPT_DIR}"
@@ -44,29 +46,22 @@ set(ICON "${CMAKE_CURRENT_BINARY_DIR}/pkg-assets/icon0.png")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/pkg-assets")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${KIT_DIR}/scripts/ps4/gen-icon0.py"
   --out "${ICON}" --title-id "${TITLE_ID}" COMMAND_ERROR_IS_FATAL ANY)
-add_executable(menu_title main.c screen.c startup.c)
+add_executable(menu_title main.c screen.c services.c startup.c)
 set_target_properties(menu_title PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 target_compile_options(menu_title PRIVATE -include orbis_prefix.h -Wall -Wextra -Werror)
-target_link_libraries(menu_title PRIVATE ScePad SceUserService SceVideoOut SceSystemService)
+target_link_libraries(menu_title PRIVATE ScePad SceUserService SceVideoOut SceSystemService SceSaveData SceNpManager)
 orbis_compat_verify()
 ps4_create_eboot(menu_title)
-ps4_create_pkg(menu_title TITLE_ID "${TITLE_ID}" TITLE "OpenProspero Menu"
-  CONTENT_LABEL "${CONTENT_LABEL}" ICON "${ICON}")
-if(NOT PS4_BUILD_PKG)
-  # Same staging/SFO recipe, without signing a package: sufficient for --title-app.
-  add_custom_target(menu_stage ALL
-    COMMAND "${CMAKE_COMMAND}" -E env S28_STAGE_ONLY=1
-      "${S28_BASH}" "${PS4_PACKAGE_SCRIPT_DIR}/make-pkg.sh"
-      --eboot "${CMAKE_CURRENT_BINARY_DIR}/eboot.bin"
-      --out-dir "${CMAKE_CURRENT_BINARY_DIR}" --title-id "${TITLE_ID}"
-      --title "OpenProspero Menu" --content-label "${CONTENT_LABEL}"
-      --icon "${ICON}" --sdk "${OO_PS4_TOOLCHAIN}"
-    DEPENDS menu_title VERBATIM)
-  set(STAGE_DEP menu_stage)
-else()
-  set(STAGE_DEP menu_title)
-endif()
+# The adapted recipe contains only staging and metadata operations (ADR-016).
+add_custom_target(menu_stage ALL
+  COMMAND "${CMAKE_COMMAND}" -E env S28_STAGE_ONLY=1
+    "${S28_BASH}" "${PS4_PACKAGE_SCRIPT_DIR}/make-pkg.sh"
+    --eboot "${CMAKE_CURRENT_BINARY_DIR}/eboot.bin"
+    --out-dir "${CMAKE_CURRENT_BINARY_DIR}" --title-id "${TITLE_ID}"
+    --title "OpenProspero Menu" --content-label "${CONTENT_LABEL}"
+    --icon "${ICON}" --sdk "${OO_PS4_TOOLCHAIN}"
+  DEPENDS menu_title VERBATIM)
 add_custom_target(menu_verify ALL
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verify.py"
     "${CMAKE_CURRENT_BINARY_DIR}"
-  DEPENDS ${STAGE_DEP} VERBATIM)
+  DEPENDS menu_stage VERBATIM)

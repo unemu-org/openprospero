@@ -1,5 +1,7 @@
 # System DT_NEEDED inclusion and uncalled import slots (TMPS10056)
 
+Console packages are built with the kit outside this repository (ADR-016).
+
 Owner-authorized op-mol.42 follow-up to
 [startup N37](../../../docs/research/t2-dynlib-startup.md#n37--stop-the-generic-loader-rule-is-not-established).
 Sibling of [np-startup](../np-startup/README.md), sharing its CRT, logger,
@@ -97,7 +99,7 @@ source "$ORBIS_KIT_DIR/scripts/ps4/orbis-env.sh"
 cmake -S tests/experiments/dynlib599 -B "$D599_OBJ" \
   -DCMAKE_TOOLCHAIN_FILE="$ORBIS_CMAKE_TOOLCHAIN" \
   -DORBIS_COMPAT_DIR="$ORBIS_COMPAT_DIR" \
-  -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN" -DPS4_BUILD_PKG=OFF
+  -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN"
 cmake --build "$D599_OBJ" -j 4
 cat "$D599_OBJ/pkg-stage/dynlib599.json"
 shasum -a 256 "$D599_OBJ/pkg-stage/eboot.bin" \
@@ -107,8 +109,8 @@ shasum -a 256 "$D599_OBJ/pkg-stage/eboot.bin" \
 
 Manifest schema 1 binds the eboot and both SDK PRXs, identifies TMPS10056
 and phases main/before/after, and records the verified own import sites.
-The stage contains only that manifest, eboot and the two ordinary SDK
-modules. The runner also permits the kit's subsequent packaging metadata.
+The stage contains that manifest, eboot, the two ordinary SDK modules,
+and SFO/icon/GP4 metadata. CMake forces `PS4_BUILD_PKG` OFF under ADR-016.
 Unexpected files/modules, obsolete observers and mismatched hashes fail.
 
 ## VM, exact same payload
@@ -141,15 +143,11 @@ upload; a stale or partially written PKG from a failed invocation is unusable.
 
 ```bash
 export D599_PKG="$D599_OBJ/IV0000-TMPS10056_00-OPDYNLIB59900000.pkg"
-"$ORBIS_KIT_DIR/scripts/ps4/make-pkg.sh" \
-  --eboot "$D599_OBJ/eboot.bin" --out-dir "$D599_OBJ" \
-  --title-id TMPS10056 --title 'OpenProspero dynlib 599 probe' \
-  --content-label OPDYNLIB59900000 --sdk "$OO_PS4_TOOLCHAIN" \
-  --extra "$D599_OBJ/dynlib599.json:dynlib599.json" &&
-test -s "$D599_PKG" &&
+# Use the package prepared separately with the external kit.
+test -s "$D599_PKG"
 shasum -a 256 "$D599_OBJ/pkg-stage/eboot.bin" \
   "$D599_OBJ/pkg-stage/sce_module/libc.prx" \
-  "$D599_OBJ/pkg-stage/sce_module/libSceFios2.prx" "$D599_PKG"
+  "$D599_OBJ/pkg-stage/sce_module/libSceFios2.prx"
 ```
 
 After successful signing and identity comparison:

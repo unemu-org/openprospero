@@ -1,0 +1,94 @@
+# ADR-016 — Save images as a UFS alias, homebrew package images read without Sony keys
+
+Status: accepted (owner decisions 2026-11-01)
+
+## Context
+
+A title's save data on 11.00 is a disk image that the original ShellCore creates and mounts
+through the kernel (`docs/research/s28-savedata-create.md`, `docs/research/s29-savedata-backend.md`).
+READ, userspace only:
+
+- `/dev/sbl_srv` ioctl `0x40845303` returns a 96-byte key record (written next to the image as
+  the `.bin` companion) and `0xc0845302` turns such a record into a 32-byte key. Both carry
+  132 bytes.
+- Regular-file ioctl `0xc02066a1` (32 bytes) preallocates the image file.
+- `/dev/pfsctldev` ioctl `0x8078910f` (120 bytes) formats the image. **The kernel formats it**:
+  userspace writes no image bytes and calls no cryptographic function.
+- `/dev/lvdctl` ioctls `0xc0286d00`/`0xc0286d01` attach and detach the image as `/dev/lvdN`
+  (40-byte envelope, one 56-byte file descriptor, the kernel returns N).
+- `nmount` with `fstype pfs` and ten option pairs (`from /dev/lvdN`, `fspath`, `sigverify 0`,
+  `ekpfs` = the 32-byte key in hex, `mkeymode SD`, `budgetid`, `playgo 0`, `disc 0`, `errmsg`);
+  unmount may pass `0x80000`; LNC then exposes the mount in the title sandbox through nullfs.
+- Before mounting, userspace reads the image's first 0x5a0 bytes and uses only the 4-byte value
+  at `0x20` times the 8-byte value at `0x38` as the image length (zero: the file length).
+
+S24 (svc5, svc6) shows ShellCore stopping at the missing `/dev/sbl_srv`. Nothing in userspace
+sees the image's encryption or inode layout: after mounting, ShellCore and the title use files.
+
+Commercial packages are encrypted with keys we do not have and must never have. Homebrew packages
+built with the OpenOrbis tools (LibOrbisPkg) encrypt their PFS with an EKPFS that is derived
+only from public inputs, `SHA256(index ‖ SHA256(ContentId) ‖ passcode)`; their header signature,
+`IMAGE_KEY` entry and keystone use Sony secrets leaked into LibOrbisPkg (`Keys.cs`), and they
+install on a console only because a jailbreak accepts those. Chapter 07 said until now that we
+do not write a PFS filesystem and do not mount PKG images.
+
+## Decision
+
+1. **Nothing to do with bypassing protections** (owner, 2026-11-01). No Sony key material in the
+   repository, the builds, test fixtures or the VM, including the leaked secrets above, and no
+   decryption of content whose key we cannot derive from public inputs. Our kernel stands in for
+   the console's secure processor inside the VM, so it answers that processor's requests in the
+   VM's own terms (decisions 3 and 8); nothing we produce makes a console accept anything.
+2. **`pfs` save images are a UFS alias**, like `exfatfs` in ADR-015. The format request writes a
+   header whose `0x20` (block size, `0x8000` as requested) and `0x38` (data blocks) give the
+   image length, inside the first 64 KiB that UFS2 leaves unused, and a UFS2 filesystem in the
+   same file. The in-kernel formatter is a port of FreeBSD's `sbin/newfs` (BSD). `nmount pfs`
+   mounts ffs on the image's LVD device. No encryption: `ekpfs`, `mkeymode`, `budgetid`,
+   `playgo` and `disc` are accepted with documented semantics and change nothing on disk.
+3. **Save keys are VM-local.** `/dev/sbl_srv` answers the two save-key requests: the record
+   holds a random 32-byte key and a VM tag, and conversion returns that key. It also answers the
+   keystone requests of decision 8. Every other request is an explicit unsupported error. Save
+   images and records are not interchangeable with a console's.
+4. **LVD is md(4).** `/dev/lvdctl` attaches a vnode-backed md(4) unit and names it `/dev/lvdN`;
+   detach destroys it. Nonzero image offsets (package images) are added with decision 5.
+5. **Homebrew package images are read without Sony keys.** A read-only reader in the kernel
+   handles the PKG container, its outer PFS and the inner compressed PFSC image. It derives
+   EKPFS only from the ContentId and the developer's passcode (supplied with the package;
+   OpenOrbis default all zeros), derives the PFS data, tweak and sign keys from it, and verifies
+   PFS block signatures when asked (`sigverify 1`). The PKG header signature and `IMAGE_KEY`
+   are ignored, never verified or forged. Unencrypted PFS images are accepted as well. A package
+   whose key cannot be derived this way is refused with an explicit error.
+6. **Where the code lives.** All of it is our own BSD code in `sys/compat/sce`, built into
+   `orbis.ko`; no new process, module or protocol. LibOrbisPkg (LGPL-3) is a format reference
+   and a test-time producer outside the merged build; no code is copied from it and no
+   `Keys.cs` material is used.
+7. **Out of scope here:** installing packages through the original installer (op-q8o.3, which
+   checks package signatures), PlayGo and disc images.
+8. **Keystone verification succeeds** (owner, 2026-11-01). ShellCore needs only 96 readable
+   bytes of the title's `sce_sys/keystone`, copies it into a new save, and on reopening sends the
+   save's copy to `/dev/sbl_srv` `0xc0a84b01`/`0xc0a84b02` (168 bytes) before comparing it byte
+   for byte with the title's (`docs/research/s29-keystone.md`). Both requests return success:
+   genuine keystones get the console's answer, and only a tampered keystone passes where a
+   console would refuse it; ShellCore's own comparison still binds a save to its title. Titles we
+   build get a keystone from our own tool, never from tools that embed Sony secrets.
+
+## Consequences
+
+- `getfsstat`/`statfs` report UFS for save mounts, and free-space numbers follow UFS overhead,
+  not PFS. A console experiment on an own save measures what titles see
+  (`sceSaveDataGetMountInfo`); the translation follows the measurement if they differ.
+- One ported formatter (newfs) in the kernel, an md(4) dependency, and a read-only PFS/PKG reader
+  with AES-XTS and HMAC-SHA256 through the kernel crypto framework.
+- A tampered title or save keystone is accepted by the VM's SBL where a console refuses it.
+
+## Re-evaluation
+
+When a component reads save-image bytes beyond the header fields above, checks the filesystem
+type of a save mount, or depends on PFS-specific semantics (sizes, limits, timestamps) that UFS
+does not give; when the original installer path (op-q8o.3) is designed.
+
+## Sources
+
+- `docs/research/s28-savedata-create.md`, `docs/research/s29-savedata-backend.md`,
+  `docs/research/s28-title-services.md`.
+- Beads op-hdt.32, op-hdt.34 (S29), op-q8o.3.

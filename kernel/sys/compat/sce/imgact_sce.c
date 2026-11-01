@@ -52,6 +52,7 @@
 #include <compat/sce/sce_npdrm.h>
 #include <compat/sce/sce_icc.h>
 #include <compat/sce/sce_devact.h>
+#include <compat/sce/sce_rng.h>
 #include <compat/sce/sce_hid.h>
 #include <compat/sce/sce_mbus.h>
 #include <compat/sce/sce_sshot.h>
@@ -429,7 +430,7 @@ sce_inuse(void)
 	bool busy = false;
 
 	if (sce_av_busy() || sce_scanin_busy() || sce_npdrm_busy() ||
-	    sce_icc_busy() || sce_devact_busy() || sce_hid_busy() || sce_mbus_busy() ||
+	    sce_rng_busy() || sce_icc_busy() || sce_devact_busy() || sce_hid_busy() || sce_mbus_busy() ||
 	    sce_sshot_busy() || sce_hmd_busy() || orbis_graphics_busy() || orbis_codec_busy())
 		return (true);
 	if (sce_exec_sysvec == NULL)
@@ -529,6 +530,11 @@ sce_modevent(module_t mod, int type, void *data __unused)
 					error = sce_sshot_load();
 					if (error == 0) {
 						error = sce_hmd_load();
+						if (error == 0) {
+							error = sce_rng_load();
+							if (error != 0)
+								sce_hmd_unload();
+						}
 						if (error != 0)
 							sce_sshot_unload();
 					}
@@ -573,6 +579,7 @@ sce_modevent(module_t mod, int type, void *data __unused)
 			printf("sce: exec_unregister failed (%d)\n", error);
 		else {
 			sce_fork_unload();
+			sce_rng_unload();
 			sce_hmd_unload();
 			sce_sshot_unload();
 			orbis_codec_unload();

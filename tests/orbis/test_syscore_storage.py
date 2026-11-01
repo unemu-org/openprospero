@@ -2,6 +2,7 @@
 import argparse
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,13 @@ import unittest
 from unittest.mock import patch
 
 import syscore_explore as s24
+
+
+spec = importlib.util.spec_from_file_location(
+    'menu_title_package_adapter', Path(__file__).resolve().parents[1] / 'titles/menu_title/package_adapter.py')
+adapter = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(adapter)
+KEYSTONE = adapter.generate_keystone('0123456789abcdef' * 2)
 
 
 def sfo(title='TMPS10054'):
@@ -67,6 +75,7 @@ class TitleApps(unittest.TestCase):
             payload = b'authored mixed-case module fixture'
             (app / 'sce_module/libSceFios2.prx').write_bytes(payload)
             (app / 'sce_module/libc.prx').write_bytes(b'authored libc fixture')
+            (app / 'sce_sys/keystone').write_bytes(KEYSTONE)
             titles = s24.title_apps([app])
             staged = root / 'iso'
             s24.stage_title_apps(titles, staged)
@@ -107,11 +116,13 @@ class TitleApps(unittest.TestCase):
                         for p in staged.rglob('*') if p.is_file()}
             self.assertEqual(files, expected)
             self.assertEqual(files['title-apps/TMPS10054/sce_module/libSceFios2.prx'], payload)
+            self.assertEqual(files['title-apps/TMPS10054/sce_sys/keystone'], KEYSTONE)
 
     def test_sfo_identity_and_only_package_files_are_staged(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             app = package(root / 'wrong-directory-name')
+            (app / 'sce_sys/keystone').write_bytes(KEYSTONE)
             app2 = package(root / 'other', 'TMPS10055')
             titles = s24.storage_config(args(root, title_app=[app, app2]))
             iso = root / 'iso'
@@ -119,7 +130,8 @@ class TitleApps(unittest.TestCase):
             payload = iso / 'title-apps/TMPS10054'
             self.assertEqual({p.relative_to(payload).as_posix() for p in payload.rglob('*') if p.is_file()},
                              {'eboot.bin', 'sce_module/nested/own.prx',
-                              'sce_sys/param.sfo', 'sce_sys/icon0.png'})
+                              'sce_sys/param.sfo', 'sce_sys/icon0.png', 'sce_sys/keystone'})
+            self.assertFalse((iso / 'title-apps/TMPS10055/sce_sys/keystone').exists())
             for path in payload.rglob('*'):
                 if path.is_file():
                     self.assertEqual(path.read_bytes(), (app / path.relative_to(payload)).read_bytes())
@@ -133,15 +145,30 @@ class TitleApps(unittest.TestCase):
                 (app / name).unlink()
                 with self.assertRaisesRegex(ValueError, re.escape(name)):
                     s24.title_apps([app])
-        for name in ('sce_sys', 'sce_module', 'sce_module/nested/own.prx', 'eboot.bin'):
+        for name in ('sce_sys', 'sce_module', 'sce_module/nested/own.prx', 'eboot.bin', 'sce_sys/keystone'):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 app = package(root / 'app')
+                (app / 'sce_sys/keystone').write_bytes(KEYSTONE)
                 path = app / name
                 moved = root / 'external'
                 path.rename(moved)
                 path.symlink_to(moved)
                 with self.assertRaises(ValueError):
+                    s24.title_apps([app])
+
+    def test_keystone_directory_and_dangling_link_are_refused(self):
+        for kind in ('directory','dangling_link','fifo'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                app = package(Path(tmp))
+                path = app / 'sce_sys/keystone'
+                if kind == 'directory':
+                    path.mkdir()
+                elif kind == 'dangling_link':
+                    path.symlink_to(app / 'missing')
+                else:
+                    os.mkfifo(path)
+                with self.assertRaisesRegex(ValueError, 'keystone'):
                     s24.title_apps([app])
 
     def test_malformed_sfo_tables_and_title_are_refused(self):
@@ -175,7 +202,8 @@ umount() {
 '''
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            package(root / 'title-apps/TMPS10054')
+            app = package(root / 'title-apps/TMPS10054')
+            (app / 'sce_sys/keystone').write_bytes(KEYSTONE)
             # Execute the exact prison0 block with filesystem mounts simulated.
             hook = root / 'retail-storage.sh'
             hook.write_text(prelude + block)
@@ -195,6 +223,7 @@ umount() {
                 else:
                     self.assertEqual((saved / 'TMPS10054/eboot.bin').stat().st_mode & 0o777, 0o755)
                     self.assertEqual((saved / 'TMPS10054/sce_sys/param.sfo').read_bytes(), sfo())
+                    self.assertEqual((saved / 'TMPS10054/sce_sys/keystone').read_bytes(), KEYSTONE)
         guest = Path(s24.HERE, 'syscore_guest.sh').read_text()
         self.assertLess(guest.index('sh /mnt/retail-storage.sh'), guest.index('jexec -d $W sony $PROG'))
 

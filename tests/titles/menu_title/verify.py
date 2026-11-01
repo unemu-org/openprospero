@@ -7,22 +7,29 @@ import sys
 
 sys.dont_write_bytecode = True
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(REPO / 'tests/orbis'))
 from dynlib_oracle import Image, nid, NID_ALPHA
+from package_adapter import generate_keystone, read_gp4_passcode
 
-# No open/read/write/socket imports, including indirect libc archive pulls.
+# Only direct libkernel file IO for the SaveData mount; unknown imports fail.
 CALLS = {
     'libkernel': {
         'sceKernelDebugOutText', 'sceKernelUsleep',
         'sceKernelAllocateDirectMemory', 'sceKernelGetDirectMemorySize',
         'sceKernelMapDirectMemory', 'sceKernelMunmap', 'sceKernelReleaseDirectMemory',
+        'sceKernelOpen', 'sceKernelWrite', 'sceKernelRead', 'sceKernelClose',
     },
     'libScePad': {'scePadInit', 'scePadOpen', 'scePadReadState'},
-    'libSceUserService': {'sceUserServiceInitialize', 'sceUserServiceGetInitialUser'},
+    'libSceUserService': {'sceUserServiceInitialize', 'sceUserServiceGetInitialUser',
+                         'sceUserServiceGetLoginUserIdList', 'sceUserServiceGetUserName'},
+    'libSceSaveData': {'sceSaveDataInitialize3', 'sceSaveDataMount2', 'sceSaveDataUmount'},
     'libSceVideoOut': {'sceVideoOutOpen', 'sceVideoOutClose', 'sceVideoOutRegisterBuffers',
                      'sceVideoOutSetBufferAttribute', 'sceVideoOutGetFlipStatus',
                      'sceVideoOutSubmitFlip'},
-    'libSceSystemService': {'sceSystemServiceHideSplashScreen'},
+    'libSceSystemService': {'sceSystemServiceHideSplashScreen',
+                            'sceSystemServiceGetStatus', 'sceSystemServiceGetAppStatus'},
+    'libSceNpManager': {'sceNpGetState', 'sceNpGetOnlineId'},
 }
 SFO = {
     'TITLE_ID': 'TMPS10070', 'TITLE': 'OpenProspero Menu', 'CATEGORY': 'gd',
@@ -83,10 +90,18 @@ def check_imports(path):
     print('S28MENU system modules: ' + ', '.join(sorted(needed)))
 
 
+def check_keystone(keystone, passcode):
+    if keystone.is_symlink() or not keystone.is_file() or keystone.stat().st_size != 0x60:
+        raise ValueError('sce_sys/keystone must be a regular 0x60-byte file')
+    if keystone.read_bytes() != generate_keystone(passcode):
+        raise ValueError('sce_sys/keystone must match the OpenProspero generator for the staged GP4 passcode')
+
+
 def main():
     build = Path(sys.argv[1]).resolve()
     stage = build / 'pkg-stage'
     check_sfo(stage / 'sce_sys/param.sfo')
+    check_keystone(stage / 'sce_sys/keystone', read_gp4_passcode(stage / 'pkg.gp4'))
     check_imports(build / 'menu_title.oelf')
     if (stage / 'eboot.bin').read_bytes() != (build / 'eboot.bin').read_bytes():
         raise ValueError('stale staged eboot')

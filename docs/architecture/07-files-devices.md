@@ -86,7 +86,7 @@ A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/d
 
 ## What we do not do
 
-- We do not write a PFS filesystem and do not mount PKG images. Data enters as unpacked directories turned into partition images (ADR-015).
+- We do not write a retail-format PFS filesystem. Save images are a UFS alias and homebrew package images are read without Sony keys (ADR-016, amendment 2026-11-01). Firmware data still enters as unpacked directories turned into partition images (ADR-015).
 - We do not translate paths in the kernel as long as nullfs is enough.
 - We do not add a device "just in case". A device is created when a Sony process opens it and we have a measurement.
 
@@ -344,3 +344,25 @@ store attaches on the first mutable access or 0x11 query after the jail's `/syst
 format is ours (ASSUMED; proper-path op-hdt.22). A reboot after the original first boot now goes to the
 login screen instead of setup (live S24 title6). Titles are staged into `/system_ex/app` (ADR-015
 correction 2026-10-31).
+
+**Amendment 2026-11-01 (op-hdt.33, `docs/research/s28-dev-rng.md`,
+`tests/experiments/s28_rng_readonly.expected`): `/dev/rng` exists for Orbis callers.** Its absence
+does stop a title: libSceRandom in titles compiled with SDK below 8.00 (the kit title is 1.00)
+reads `/dev/rng` ioctl `0x40445302` (68 bytes) instead of `kern.rng_pseudo`, and the title's SSL2/NP
+start fails without it. The device answers that one query with status 0 and 64 bytes from
+`arc4random_buf`; other ioctls are `ENOTTY`, reads `ENODEV`, native callers `EPERM`. A retail run of
+the read-only experiment measured the same results, including `EFAULT` for a NULL output. The
+sentence in "Elements" that lists `/dev/rng` among devices whose absence does not stop the start is
+superseded.
+
+**Amendment 2026-11-01 (ADR-016, S29 `op-hdt.34`, `docs/research/s29-savedata-backend.md`,
+`docs/research/s29-keystone.md`): save images and homebrew package images.** The kernel answers the
+retail save-image surface that the original ShellCore and libSceFsInternalForVsh use: `/dev/sbl_srv`
+(two save-key requests and two keystone-verification requests; every other request is an explicit
+unsupported error), the regular-file preallocation ioctl `0xc02066a1`, `/dev/pfsctldev` formatting,
+`/dev/lvdctl` attach/detach as md(4) units named `/dev/lvdN`, and `nmount` with `fstype pfs`. A save
+image is a UFS alias: the PFS header fields userspace reads (`0x20`, `0x38`) sit in the first 64 KiB
+of a UFS2 image formatted by a kernel port of `newfs`, without encryption. A read-only reader for
+homebrew packages (PKG, outer PFS, inner PFSC) derives keys only from the ContentId and passcode; no
+Sony key material is used anywhere, and retail packages are refused. Implementation tasks are listed
+in S29.

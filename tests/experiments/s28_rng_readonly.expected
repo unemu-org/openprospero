@@ -1,0 +1,10 @@
+<118>run.begin s28_rng_readonly
+<118>stamp    commit {commit}   package none   title none
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.rng open O_RDONLY rc 23 carry 0
+<118>sce.rng call 0 rc 0 carry 0 status-bytes 00 00 00 00 guards 1
+<118>sce.rng call 1 rc 0 carry 0 status-bytes 00 00 00 00 guards 1
+<118>sce.rng outputs-differ 1 nonconstant0 1 nonconstant1 1
+<118>sce.rng NULL-output known OUT command rc 14 carry 1
+<118>sce.rng close rc 0 carry 0
+<118>run.end s28_rng_readonly

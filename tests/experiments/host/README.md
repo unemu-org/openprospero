@@ -1,5 +1,7 @@
 # PS4 experiment host
 
+Console packages are built with the kit outside this repository (ADR-016).
+
 Implementation of `op-5ry.55`, according to the [S54 project](../../../docs/research/s54-experiment-host.md).
 An ordinary game application links the unchanged `tests/experiments/*.c`. Each file gets its own
 `-Dps4abi_main=exp_<name>_main`; CMake generates a sorted table `exp_table.c` in the build
@@ -28,12 +30,12 @@ source "$ORBIS_KIT_DIR/scripts/ps4/orbis-env.sh"
 OBJ="$HOME/src/orbkit-dev/obj/exp-host"
 cmake -S tests/experiments/host -B "$OBJ" \
     -DCMAKE_TOOLCHAIN_FILE="$ORBIS_CMAKE_TOOLCHAIN" \
-    -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN" -DPS4_BUILD_PKG=ON
+    -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN"
 cmake --build "$OBJ"
 
-PKG="$OBJ/IV0000-TMPS10054_00-OPEXPHOST0000000.pkg"
-wc -c "$OBJ/eboot.bin" "$PKG"
-shasum -a 256 "$OBJ/eboot.bin" "$PKG"
+find "$OBJ/pkg-stage" -type f -print
+wc -c "$OBJ/eboot.bin"
+shasum -a 256 "$OBJ/eboot.bin"
 ```
 
 `PS4ABI_CONSOLE_RUN` can also be given only through the environment; by default it is
@@ -42,10 +44,11 @@ from there `abi-core/runtime/ps4abi_nid.c` and `ps4abi_text.c`, using the unchan
 It does not copy the runtime, does not compile `ps4abi.c` and does not use `payload.ld`.
 
 The build uses the kit's toolchain, `orbis_compat_verify()`, `ps4_create_eboot()` and
-`ps4_create_pkg()`, with `-Wall -Wextra -Werror`. The host's own runtime uses libc and libkernel;
+a stage-only metadata recipe, with `-Wall -Wextra -Werror`. The host's own runtime uses libc and libkernel;
 the toolchain adds the mandatory `orbis-compat` overlay. The optional `liborbis-runtime.a`, `ps4-app`
 and Mesa are not needed. The results are `$OBJ/exp_host` (ELF), `$OBJ/exp_host.oelf`, `$OBJ/eboot.bin`
-and the PKG above (the kit also creates a symlink `TMPS10054.pkg`). CMake refuses to configure
+and `$OBJ/pkg-stage` with eboot, SFO, icon and the two SDK modules.
+CMake forces `PS4_BUILD_PKG` OFF under ADR-016 and refuses to configure
 inside the repository. No ELF, SELF, PKG or SDK module ends up in the repository.
 
 The stamp has the form `stamp    commit <ps4abi>+op<openprospero>   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054`.
@@ -132,7 +135,8 @@ The first measurement: `hello601`, then `m1_privileged`, `s01_gc_probe`, `s03_eq
 KIT="$HOME/src/orbis-ports/orbis-porting-kit"
 OBJ="$HOME/src/orbkit-dev/obj/exp-host"
 EXP=hello601
-PKG="$OBJ/IV0000-TMPS10054_00-OPEXPHOST0000000.pkg"
+# Package prepared separately with the external kit.
+PKG=/private/tmp/console-packages/IV0000-TMPS10054_00-OPEXPHOST0000000.pkg
 printf '%s\n' "$EXP" > "$OBJ/opexp.cfg"
 
 # 1. Owner sends the PKG and configuration.

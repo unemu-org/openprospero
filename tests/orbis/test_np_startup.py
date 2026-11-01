@@ -90,7 +90,7 @@ class Stage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             def build(args, **kwargs):
                 self.assertTrue(args[4].endswith("tests/experiments/np-startup"))
-                self.assertIn("-DPS4_BUILD_PKG=OFF",args[2])
+                self.assertNotIn("PS4_BUILD_PKG",args[2])
                 self.assertNotIn("REGMGR_POLICY_GUEST",args[2])
                 return type("Result",(),{"returncode":0})()
             with patch.object(title_guest.subprocess,"run",side_effect=build):

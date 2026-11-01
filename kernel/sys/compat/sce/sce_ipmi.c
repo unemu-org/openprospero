@@ -2005,6 +2005,22 @@ out:
 	return (error);
 }
 
+static bool
+ipmi_pending_session_send(struct ipmi_object *v, struct ipmi_connection *c)
+{
+	struct ipmi_request *r;
+	struct sce_ipmi_domain *d = v->owner->domain;
+
+	mtx_assert(&d->lock, MA_OWNED);
+	if (!c->live || !v->live || v->type != IPMI_SESSION || c->session != v)
+		return (false);
+	TAILQ_FOREACH(r, &d->requests, link)
+		if (r->connection == c && r->kind == 1 &&
+		    r->state == IPMI_DELIVERED)
+			return (true);
+	return (false);
+}
+
 /* C46 seq 63–87: session 253/254 -> client 252, FIFO byte records.
  * Empty EAGAIN and short-buffer EBADMSG leave result/actual untouched;
  * short-buffer preserves the head. 253's immediate success leaves timeout
@@ -2039,7 +2055,17 @@ ipmi_message(struct thread *td, struct ipmi_object *v, uint32_t op,
 		return (error);
 	mtx_lock(&d->lock);
 	c = v->connection;
-	if (c == NULL || !c->established) { error = ENOTCONN; goto out; }
+	/* READ: SceUserService's onNewClient sends queue-0 login notifications
+	 * with Session::trySendMsg (254) before the dispatcher answers 212.
+	 * Its client drains queue 0 after connect returns. ASSUMED: retain
+	 * notifications on this delivered connect's bound session, with the
+	 * usual limits/lifetime, but expose them only after establishment.
+	 * Applying the same admission to blocking send (253) is ASSUMED. */
+	if (c == NULL || (!c->established &&
+	    !(send && ipmi_pending_session_send(v, c)))) {
+		error = ENOTCONN;
+		goto out;
+	}
 	if (a[0] >= c->client->config.client.queues) { error = EINVAL; goto out; }
 	if (send && c->client_dead) { error = EINVAL; goto out; }
 	q = &c->queues[a[0]];
@@ -2063,7 +2089,10 @@ ipmi_message(struct thread *td, struct ipmi_object *v, uint32_t op,
 		if (error == 0)
 			error = ipmi_out(&zero, result, 4);
 		mtx_lock(&d->lock);
-		if (error == 0 && !c->live)
+		/* A rejected answer may have removed the request while copying,
+		 * even before the connect waiter closes the connection. */
+		if (error == 0 && (!c->live || (!c->established &&
+		    !ipmi_pending_session_send(v, c))))
 			error = ECONNRESET;
 		if (error == 0) {
 			STAILQ_INSERT_TAIL(&q->messages, m, link);

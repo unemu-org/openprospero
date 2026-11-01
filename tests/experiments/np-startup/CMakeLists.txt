@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 set(ORBIS_RUNTIME_LIBRARY OFF CACHE FILEPATH "No optional runtime" FORCE)
 set(ENV{ORBIS_RUNTIME_LIBRARY} OFF)
 project(np_startup C)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../stage.cmake")
 if(NOT PS4 OR NOT DEFINED ORBIS_COMPAT_DIR)
   message(FATAL_ERROR "Use the kit's ps4-openorbis.cmake toolchain")
 endif()
@@ -44,5 +45,5 @@ add_custom_command(TARGET np_startup POST_BUILD
     --eboot "${CMAKE_CURRENT_BINARY_DIR}/eboot.bin"
     --out "${CMAKE_CURRENT_BINARY_DIR}/np-startup.json" --sdk "${OO_PS4_TOOLCHAIN}"
   VERBATIM)
-ps4_create_pkg(np_startup TITLE_ID "${TITLE_ID}" TITLE "OpenProspero NP startup calibration"
+op_stage_title(np_startup TITLE_ID "${TITLE_ID}" TITLE "OpenProspero NP startup calibration"
   CONTENT_LABEL "${CONTENT_LABEL}" EXTRA_FILES "${CMAKE_CURRENT_BINARY_DIR}/np-startup.json:np-startup.json")

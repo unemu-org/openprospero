@@ -45,7 +45,8 @@ the answers; label payload-host and ordinary-title runs separately.
 Use the Bash build commands in [host/README.md](host/README.md), with an
 isolated output directory such as `OBJ=/private/tmp/s27-regmgr-user/host`.
 The existing CMake glob includes this source automatically; no host change
-or metadata generation is needed. Build the PKG with `PS4_BUILD_PKG=ON`.
+or metadata generation is needed. Build the directory stage; prepare console
+packages separately with the kit outside this repository (ADR-016).
 
 For the owner only, select the experiment with:
 

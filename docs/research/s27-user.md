@@ -2,6 +2,10 @@
 
 2026-10-30 · `op-hdt.10`, steps 2/3 · `s27/user`, implementation base `74c13d6`.
 
+Current host builds follow [host/README.md](../../tests/experiments/host/README.md)
+and produce only a directory stage. Console packages are built with the kit
+outside this repository (ADR-016).
+
 **READ (step 3 scope):** the measured USER InitVals and a bounded typed
 current overlay are now implemented. Original UserService still owns user
 creation and login. Persistence remains `op-hdt.9`; no S24, console run,

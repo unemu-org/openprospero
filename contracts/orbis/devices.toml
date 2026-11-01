@@ -1562,3 +1562,21 @@ direction = "inout"
 size = 40
 payload = "flags u64 +8 ignored; codec u32 +16; ASSUMED result u32 +0 = unsupported 0x80930008 or unregistered 0x8093000a; ID u32 +20 = -1; no instance, job or batch accepted"
 fact = "read:libSceAjm.sprx@11.00#0x5cf; libSceAc3Enc@11.00#0x376 and libSceDtsEnc@11.00#0x339 propagate negative result before batch creation"
+
+# op-hdt.33: docs/research/s28-dev-rng.md (READ userspace, no console run).
+[[device]]
+name = "rng"
+paths = ["/dev/rng"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis RNG random ioctl and native isolation"
+open_mode = "READ O_RDONLY (0), reopen per random call; ASSUMED 0444 root:wheel"
+isolation = "Orbis sysvec at open/ioctl/stream operations; ruleset 100; descriptor references prevent unload across native exec"
+unknown_ioctl = "ASSUMED logged ENOTTY for unknown/altered sizes or directions; native generic ioctl behavior unchanged"
+[[device.ioctl]]
+name = "get_random"
+command = 0x40445302
+direction = "out"
+size = 68
+payload = "status i32 +0 = 0; fresh arc4random_buf bytes[64] +4; no input or nested pointers"
+fact = "read:libSceRandom.sprx@11.00#0x239..0x271; libSceManxWtf.sprx#0x2031..0x2071 status consumed"

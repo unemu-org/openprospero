@@ -25,7 +25,7 @@ def validate(app):
         raise ValueError("unexpected SDK modules")
     files = {p.relative_to(app).as_posix() for p in app.rglob("*") if p.is_file()}
     required = {"eboot.bin", "dynlib599.json", "sce_module/libc.prx", "sce_module/libSceFios2.prx"}
-    if not required <= files or files - required - {"sce_sys/param.sfo", "pkg.gp4", "pkg-build.log"}:
+    if not required <= files or files - required - {"sce_sys/param.sfo", "sce_sys/icon0.png", "pkg.gp4", "pkg-build.log"}:
         raise ValueError("unexpected staged file (only kit packaging metadata may accompany the payload)")
     for rel, expected in {"eboot.bin": meta.get("eboot_sha256"),
                           **{"sce_module/" + n: h for n, h in mods.items()}}.items():

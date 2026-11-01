@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause
- * An ordinary foreground title: klog only, no file/network IO or kit runtime.
+ * An ordinary foreground title with bounded service queries, no kit runtime.
  */
 #include "menu.h"
 #include <orbis/Pad.h>
@@ -111,6 +111,7 @@ int main(void)
                 if (pressed & ORBIS_PAD_BUTTON_CROSS) {
                     selected = highlight + 1;
                     menu_log("selected", (int)selected);
+                    if (selected == 2) services_run();
                 }
                 previous = buttons;
             }

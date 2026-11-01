@@ -8,7 +8,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 # Deliberately minimal host mocks, not console ABI declarations. The kit build
-# separately compiles all production sources against the actual corrected SDK.
+# separately compiles production sources against the SDK and local declarations.
 MOCK = r'''
 #include <stddef.h>
 #include <stdint.h>
@@ -18,11 +18,29 @@ MOCK = r'''
 #define ORBIS_VIDEO_OUT_FLIP_VSYNC 1
 #define ORBIS_KERNEL_PRIO_FIFO_NORMAL 700
 #define ORBIS_USER_SERVICE_USER_ID_INVALID -1
+#define ORBIS_USER_SERVICE_MAX_LOGIN_USERS 4
+#define ORBIS_USER_SERVICE_MAX_USER_NAME_LENGTH 16
+#define ORBIS_SAVE_DATA_BLOCKS_MIN2 96
+#define ORBIS_SAVE_DATA_MOUNT_MODE_RDWR 2
+#define ORBIS_SAVE_DATA_MOUNT_MODE_CREATE2 32
 #define ORBIS_PAD_PORT_TYPE_STANDARD 0
 #define ORBIS_PAD_BUTTON_UP 0x10
 #define ORBIS_PAD_BUTTON_DOWN 0x40
 #define ORBIS_PAD_BUTTON_CROSS 0x4000
 typedef struct { unsigned priority; } OrbisUserServiceInitializeParams;
+typedef struct { int32_t userId[4]; } OrbisUserServiceLoginUserIdList;
+typedef struct { char data[32]; } OrbisSaveDataDirName;
+typedef struct { char data[16]; } OrbisSaveDataMountPoint;
+typedef struct {
+    int32_t userId;
+    unsigned unk1;
+    const OrbisSaveDataDirName *dirName;
+    uint64_t blocks;
+    unsigned mountMode;
+    unsigned char reserved[32];
+    unsigned unk2;
+} OrbisSaveDataMount2;
+typedef struct { char mountPathName[16]; } OrbisSaveDataMountResult;
 typedef struct { uint32_t buttons; unsigned connected; } OrbisPadData;
 typedef struct { int unused; } OrbisVideoOutBufferAttribute;
 typedef struct { int numFlipPending; int64_t flipArg; } OrbisVideoOutFlipStatus;
@@ -36,6 +54,15 @@ int sceKernelMunmap(void *, size_t);
 int sceSystemServiceHideSplashScreen(void);
 int sceUserServiceInitialize(void *);
 int sceUserServiceGetInitialUser(int32_t *);
+int sceUserServiceGetLoginUserIdList(OrbisUserServiceLoginUserIdList *);
+int sceUserServiceGetUserName(int32_t, char *, size_t);
+int sceSaveDataInitialize3(int32_t);
+int sceSaveDataMount2(const OrbisSaveDataMount2 *, OrbisSaveDataMountResult *);
+int sceSaveDataUmount(OrbisSaveDataMountPoint *);
+int sceKernelOpen(const char *, int32_t, mode_t);
+size_t sceKernelWrite(int32_t, const void *, size_t);
+size_t sceKernelRead(int32_t, void *, size_t);
+int sceKernelClose(int32_t);
 int scePadInit(void);
 int scePadOpen(int32_t, int32_t, int32_t, void *);
 int scePadReadState(int32_t, OrbisPadData *);
@@ -56,6 +83,7 @@ HARNESS = r'''
 #define main title_main
 #include "main.c"
 #undef main
+#include "services.c"
 #include "screen.c"
 
 static jmp_buf done;
@@ -63,9 +91,31 @@ static int scenario, ticks, opens, pad_opens, closes, releases, unmaps, polls;
 static int flips, submissions, selections, highlights, read_failures, read_recoveries;
 static int64_t completed;
 static uint32_t memory[ALLOC / 4];
+static int initial_calls, file_opens, file_closes, service_logs, mounts;
+static int rendered;
+static char calls[32], logs[SERVICE_LINES][SERVICE_LINE_SIZE];
+static unsigned call_count;
+static void called(char c) { assert(call_count + 1 < sizeof(calls)); calls[call_count++] = c; }
+static int row_contains(const char *text) {
+    for (int i = 0; i < service_logs; ++i) if (strstr(logs[i], text)) return 1;
+    return 0;
+}
+static int failed(int s) { return scenario == s || (scenario == 26 && (s == 10 || s == 11 || s == 12)); }
 
 int sceKernelDebugOutText(int channel, const char *line, ...) {
     assert(channel == 0 && strncmp(line, "S28MENU ", 8) == 0);
+    if (strncmp(line + 8, "sce", 3) == 0 ||
+        strncmp(line + 8, "App status", 10) == 0 ||
+        strncmp(line + 8, "NpManager", 9) == 0 ||
+        strncmp(line + 8, "SaveData file", 13) == 0) {
+        assert(service_logs < SERVICE_LINES);
+        size_t length = strlen(line);
+        assert(length > 9 && length < SERVICE_LINE_SIZE + 9 && line[length - 1] == '\n');
+        memcpy(logs[service_logs], line + 8, length - 9);
+        /* finish logs the same bounded row that the screen will read. */
+        assert(strcmp(logs[service_logs], answers[service_logs]) == 0);
+        ++service_logs;
+    }
     if (strstr(line, "first frame flipped")) { assert(completed > 0); ++flips; }
     if (strstr(line, "selected")) {
         if (scenario == 0) assert(strstr(line, "0x00000001"));
@@ -85,8 +135,108 @@ int sceKernelUsleep(unsigned us) {
     return 0;
 }
 int sceSystemServiceHideSplashScreen(void) { assert(opens == 0); return 0; }
+int32_t sceSystemServiceGetStatus(MenuSystemStatus *p) {
+    called('T'); assert(sizeof(*p) == 136);
+    for (unsigned i = 0; i < sizeof(*p); ++i) assert(p->reserved[i] == 0);
+    memset(p->reserved, 0, sizeof(*p));
+    p->reserved[0] = 3; p->reserved[4] = 1; p->reserved[8] = 1;
+    /* Fault injection also checks a future/wrapped error cannot stop the rest. */
+    return scenario == 29 || scenario == 36 ? (int32_t)0x8000001d : 0;
+}
+int32_t sceSystemServiceGetAppStatus(MenuAppStatus *p) {
+    called('A'); assert(sizeof(*p) == 12);
+    for (unsigned i = 0; i < sizeof(*p); ++i) assert(p->reserved[i] == 0);
+    memset(p->reserved, 0xcd, sizeof(*p)); /* Poison even on error: never display it. */
+    if (scenario == 30 || scenario == 36) return (int32_t)0x80940001;
+    if (scenario == 37) return (int32_t)0x80940005;
+    p->reserved[0] = 1; p->reserved[4] = 2; p->reserved[8] = 3;
+    p->reserved[1] = p->reserved[2] = p->reserved[3] = 0;
+    p->reserved[5] = p->reserved[6] = p->reserved[7] = 0;
+    p->reserved[9] = p->reserved[10] = p->reserved[11] = 0;
+    return 0;
+}
+int32_t sceNpGetState(int32_t user, int32_t *p) {
+    called('P'); assert(user == 1 && *p == 0 && sizeof(*p) == 4);
+    *p = 0x12345678; /* Error output must not be used. */
+    if (scenario == 31 || scenario == 36) return (int32_t)0x80550002;
+    if (scenario == 33) return (int32_t)0x80550003;
+    *p = 0; return 0;
+}
+int32_t sceNpGetOnlineId(int32_t user, MenuNpOnlineId *p) {
+    called('Q'); assert(user == 1 && sizeof(*p) == 20);
+    for (unsigned i = 0; i < sizeof(*p); ++i) assert(p->bytes[i] == 0);
+    memset(p->bytes, 'Z', sizeof(*p));
+    if (scenario == 32 || scenario == 36) return (int32_t)0x80550002;
+    if (scenario == 34) return (int32_t)0x80550007; /* Arbitrary backend error fixture. */
+    if (scenario != 35) memcpy(p->bytes, "OFFLINE%ID\1", 12);
+    return 0;
+}
 int sceUserServiceInitialize(void *p) { assert(p); return 0; }
-int sceUserServiceGetInitialUser(int32_t *p) { *p = 1; return 0; }
+int sceUserServiceGetInitialUser(int32_t *p) {
+    if (++initial_calls == 2) {
+        called('I');
+        if (scenario == 9) { *p = 99; return (int32_t)0x80000009; }
+        if (scenario == 27) { *p = -1; return 0; }
+    }
+    *p = 1; return 0;
+}
+int sceUserServiceGetLoginUserIdList(OrbisUserServiceLoginUserIdList *p) {
+    called('L');
+    p->userId[0] = 1; p->userId[1] = 2; p->userId[2] = -1; p->userId[3] = -1;
+    return failed(10) ? (int32_t)0x8000000a : 0;
+}
+int sceUserServiceGetUserName(int32_t u, char *p, size_t size) {
+    called('N'); assert(u == 1 && size == 17);
+    if (scenario == 25) memset(p, 'Z', size); /* Even a missing terminator is bounded. */
+    else memcpy(p, "USER%ONE", 9);
+    return failed(11) ? (int32_t)0x8000000b : 0;
+}
+int sceSaveDataInitialize3(int32_t p) {
+    called('S'); assert(p == 0);
+    return failed(12) ? (int32_t)0x8000000c : 0;
+}
+int sceSaveDataMount2(const OrbisSaveDataMount2 *m, OrbisSaveDataMountResult *r) {
+    called('M');
+    assert(m->userId == 1 && !m->unk1 && !m->unk2);
+    assert(strcmp(m->dirName->data, "S28SERVICES") == 0);
+    /* Scenario 38: an old-SDK CREATE2 miss, then the explicit CREATE retry. */
+    assert(m->blocks == 96 && m->mountMode == (++mounts == 1 ? 34 : 6));
+    assert(mounts == 1 || scenario == 38);
+    for (unsigned i = 0; i < sizeof(m->reserved); ++i) assert(m->reserved[i] == 0);
+    if (scenario == 38 && mounts == 1) return (int32_t)0x809f0008;
+    if (scenario == 24) memset(r->mountPathName, 'X', sizeof(r->mountPathName));
+    else strcpy(r->mountPathName, scenario == 28 ? "relative" : "/savedata0");
+    return scenario == 13 ? (int32_t)0x8000000d : 0;
+}
+int sceKernelOpen(const char *p, int32_t flags, mode_t mode) {
+    assert(strcmp(p, "/savedata0/probe.txt") == 0);
+    if (++file_opens == 1) {
+        called('O'); assert(flags == 0x601 && mode == 0600);
+        return scenario == 14 ? (int32_t)0x8000000e : 10;
+    }
+    called('o'); assert(file_opens == 2 && flags == 0 && mode == 0);
+    return scenario == 18 ? (int32_t)0x80000012 : 11;
+}
+size_t sceKernelWrite(int32_t fd, const void *p, size_t size) {
+    called('W'); assert(fd == 10 && size == 7 && memcmp(p, "S28MENU", size) == 0);
+    return scenario == 15 ? (size_t)(int64_t)(int32_t)0x8000000f : scenario == 16 ? 3 : size;
+}
+size_t sceKernelRead(int32_t fd, void *p, size_t size) {
+    called('R'); assert(fd == 11 && size == 8);
+    memcpy(p, scenario == 21 ? "CORRUPT" : "S28MENU", 7);
+    return scenario == 19 ? (size_t)(int64_t)(int32_t)0x80000013 : scenario == 20 ? 3 : 7;
+}
+int sceKernelClose(int32_t fd) {
+    assert(++file_closes <= 2);
+    called(fd == 10 ? 'C' : 'c');
+    return scenario == 17 && fd == 10 ? (int32_t)0x80000011 :
+        scenario == 22 && fd == 11 ? (int32_t)0x80000016 : 0;
+}
+int sceSaveDataUmount(OrbisSaveDataMountPoint *p) {
+    called('U');
+    if (scenario != 24) assert(strcmp(p->data, scenario == 28 ? "relative" : "/savedata0") == 0);
+    return scenario == 23 ? (int32_t)0x80000017 : 0;
+}
 int scePadInit(void) { return 0; }
 int scePadOpen(int32_t u, int32_t t, int32_t i, void *p) {
     assert(u == 1 && t == 0 && i == 0 && !p);
@@ -97,6 +247,12 @@ int scePadReadState(int32_t p, OrbisPadData *d) {
     assert(p == 7);
     if (scenario == 7 && ticks < 4) return -1;
     d->connected = !(scenario == 7 && ticks == 5);
+    if (scenario >= 8) {
+        /* Select Settings, hold X, release and select again: queries run once. */
+        d->buttons = ticks == 1 ? ORBIS_PAD_BUTTON_DOWN :
+            ticks == 3 || ticks == 4 || ticks == 6 ? ORBIS_PAD_BUTTON_CROSS : 0;
+        return 0;
+    }
     /* UP wraps 1->3; holding cannot repeat; DOWN wraps 3->1; X selects 1. */
     d->buttons = ticks == 1 || ticks == 2 ? ORBIS_PAD_BUTTON_UP :
         ticks == 4 ? ORBIS_PAD_BUTTON_DOWN :
@@ -140,6 +296,14 @@ int sceVideoOutGetFlipStatus(int v, OrbisVideoOutFlipStatus *s) {
 int sceVideoOutSubmitFlip(int v, int index, int mode, int64_t serial) {
     assert(v == 2 && (index == 0 || index == 1) && mode == 1);
     ++submissions;
+    if (services_count()) {
+        /* Result glyphs reached the framebuffer, with all rows within 720p. */
+        unsigned ink = 0;
+        for (unsigned y = 245; y < 259; ++y)
+            for (unsigned x = 80; x < 1200; ++x)
+                if (memory[index * STRIDE + y * WIDTH + x] == 0xff9ce6bc) ++ink;
+        assert(ink > 0); ++rendered;
+    }
     if (scenario != 4) completed = serial;
     return 0;
 }
@@ -153,6 +317,77 @@ int main(int argc, char **argv) {
     if (scenario == 5) { assert(closes == 5 && unmaps == 5 && releases == 5); }
     if (scenario == 6) { assert(closes == 5 && unmaps == 0 && releases == 5); }
     if (scenario == 7) { assert(read_failures == 1 && read_recoveries == 1); }
+    if (scenario >= 8 || scenario == 7) {
+        assert(service_logs == (int)services_count() && service_logs <= SERVICE_LINES && rendered > 0);
+        assert(row_contains("sceSystemServiceGetStatus 0x"));
+        assert(row_contains("sceSystemServiceGetAppStatus 0x"));
+        if (scenario != 9 && scenario != 27) {
+            assert(row_contains("sceNpGetState 0x"));
+            assert(row_contains("sceNpGetOnlineId 0x"));
+        } else {
+            assert(row_contains("sceNpGetState rc NA SKIPPED NO INITIAL USER"));
+            assert(row_contains("sceNpGetOnlineId rc NA SKIPPED NO INITIAL USER"));
+        }
+        const char *expected = scenario == 9 || scenario == 27 ? "TAILS" :
+            failed(12) ? "TAIPQLNS" : scenario == 13 ? "TAIPQLNSM" :
+            scenario == 24 || scenario == 28 ? "TAIPQLNSMU" :
+            scenario == 14 ? "TAIPQLNSMOU" : scenario == 17 ? "TAIPQLNSMOWCU" :
+            scenario == 18 ? "TAIPQLNSMOWCoU" : scenario == 38 ? "TAIPQLNSMMOWCoRcU" :
+            "TAIPQLNSMOWCoRcU";
+        assert(strcmp(calls, expected) == 0);
+        if (scenario >= 8) assert(selections == 2 && initial_calls == 2);
+        if (scenario == 8 || scenario == 10 || scenario == 11 || scenario == 25) {
+            assert(service_logs == 16);
+            assert(strstr(logs[13], "sceKernelRead 0x00000007 BYTES 0x00000007 S28MENU MATCH"));
+        }
+        if (scenario == 8) {
+            assert(strstr(logs[5], "0x00000001 0x00000002 0xffffffff 0xffffffff"));
+            assert(strstr(logs[6], "0x00000001 USER%ONE"));
+        }
+        if (scenario == 25) assert(strstr(logs[6], "ZZZZZZZZZZZZZZZZZ"));
+        if (scenario == 9 || scenario == 10 || scenario == 11 || scenario == 12 || scenario == 13 || scenario == 26) {
+            unsigned row = scenario == 9 ? 2 : scenario == 10 || scenario == 26 ? 5 :
+                scenario == 11 ? 6 : scenario == 12 ? 7 : 8;
+            assert(strstr(logs[row], "0x800000") && strstr(logs[row], "FAILED"));
+        }
+        if (scenario >= 14 && scenario <= 23) {
+            unsigned row = scenario == 14 ? 9 : scenario == 15 || scenario == 16 ? 10 :
+                scenario == 17 ? 11 : scenario == 18 ? 12 :
+                scenario <= 21 ? 13 : scenario == 22 ? 14 : 15;
+            if (scenario != 16 && scenario != 20 && scenario != 21)
+                assert(strstr(logs[row], "0x800000"));
+            if (scenario == 16) assert(strstr(logs[row], "0x00000003 FAILED OR SHORT WRITE"));
+            if (scenario == 20 || scenario == 21) assert(strstr(logs[row], "MISMATCH"));
+            assert(strstr(logs[service_logs - 1], "sceSaveDataUmount"));
+        }
+        if (scenario == 24 || scenario == 28) assert(strstr(logs[9], "SKIPPED INVALID MOUNT POINT"));
+        if (scenario == 8) {
+            assert(row_contains("sceSystemServiceGetStatus 0x00000000 RAW0 0x00000003 RAW4 0x00000001 RAW8 0x00000001"));
+            assert(row_contains("sceSystemServiceGetAppStatus 0x00000000 RAW0 0x00000001 RAW4 0x00000002 RAW8 0x00000003"));
+            assert(row_contains("sceNpGetState 0x00000000 0x00000000"));
+            assert(row_contains("sceNpGetOnlineId 0x00000000 OFFLINE%ID?"));
+        }
+        if (scenario == 29 || scenario == 36) assert(row_contains("sceSystemServiceGetStatus 0x8000001d FAILED"));
+        if (scenario == 30 || scenario == 36) assert(row_contains("sceSystemServiceGetAppStatus 0x80940001 FAILED"));
+        if (scenario == 37) assert(row_contains("sceSystemServiceGetAppStatus 0x80940005 FAILED"));
+        if (scenario == 31 || scenario == 36) assert(row_contains("sceNpGetState 0x80550002 NOT INITIALIZED"));
+        if (scenario == 32 || scenario == 36) assert(row_contains("sceNpGetOnlineId 0x80550002 NOT INITIALIZED"));
+        if (scenario == 33) assert(row_contains("sceNpGetState 0x80550003 FAILED"));
+        if (scenario == 34) assert(row_contains("sceNpGetOnlineId 0x80550007 FAILED"));
+        if (scenario == 35) assert(row_contains("sceNpGetOnlineId 0x00000000 ZZZZZZZZZZZZZZZZZZZZ"));
+        if (scenario >= 29) {
+            assert(row_contains("sceSaveDataUmount 0x00000000 SAVE END"));
+            assert(service_logs == (scenario == 38 ? 17 : 16));
+        }
+        if (scenario == 38) {
+            assert(strstr(logs[8], "sceSaveDataMount2 0x809f0008 FAILED"));
+            assert(strstr(logs[9], "sceSaveDataMount2 CREATE 0x00000000 /savedata0"));
+            assert(strstr(logs[14], "sceKernelRead 0x00000007 BYTES 0x00000007 S28MENU MATCH"));
+        }
+        /* A second direct request also preserves all answers and makes no calls. */
+        unsigned before = call_count;
+        services_run(); assert(call_count == before);
+    } else assert(services_count() == 0 && service_logs == 0);
     puts("runtime scenario passed");
     return 0;
 }
@@ -163,7 +398,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='s28-menu-test-') as temp:
         root = Path(temp)
         (root / 'orbis').mkdir()
-        for name in ('Pad', 'SystemService', 'UserService', 'libkernel', 'VideoOut'):
+        for name in ('Pad', 'SystemService', 'UserService', 'SaveData', 'libkernel', 'VideoOut'):
             (root / 'orbis' / f'{name}.h').write_text('/* injected host mock */\n')
         (root / 'mock.h').write_text(MOCK)
         (root / 'harness.c').write_text(HARNESS)
@@ -171,9 +406,9 @@ def main():
                         '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                         '-include', str(root / 'mock.h'), '-I', str(root), '-I', str(HERE),
                         str(root / 'harness.c'), '-o', str(root / 'test')], check=True)
-        for scenario in range(8):
+        for scenario in range(39):
             subprocess.run([str(root / 'test'), str(scenario)], check=True, timeout=30)
-    print('S28MENU: 8 host runtime scenarios passed (ASan/UBSan)')
+    print('S28MENU: 39 host runtime scenarios passed (ASan/UBSan)')
 
 
 if __name__ == '__main__':

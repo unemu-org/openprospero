@@ -413,6 +413,11 @@ def title_apps(paths):
         if title in titles:
             raise ValueError(f"duplicate --title-app TITLE_ID: {title}")
         selected = [root / name for name in ('eboot.bin', 'sce_sys/param.sfo', 'sce_sys/icon0.png')]
+        # Directory installs must retain the title's SaveData keystone when
+        # supplied. Title-specific verify.py owns whether it is required.
+        keystone = root / 'sce_sys/keystone'
+        if keystone.exists() or keystone.is_symlink():
+            selected.append(keystone)
         for path in selected:
             if not path.is_file() or path.is_symlink():
                 raise ValueError(f"--title-app requires a regular {path.relative_to(root)}: {path}")

@@ -1,5 +1,7 @@
 # Main-entry NP heap calibration (TMPS10055)
 
+Console packages are built with the kit outside this repository (ADR-016).
+
 Owner-authorized op-mol.42 experiment. The worker runs the VM only. Console
 commands below are for the supervisor; **none were run here**. See
 [the research note, N23–N28](../../../docs/research/t2-dynlib-startup.md).
@@ -88,7 +90,7 @@ cd "$WT"
 source "$ORBIS_KIT_DIR/scripts/ps4/orbis-env.sh"
 cmake -S tests/experiments/np-startup -B "$NP_OBJ" \
   -DCMAKE_TOOLCHAIN_FILE="$ORBIS_CMAKE_TOOLCHAIN" \
-  -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN" -DPS4_BUILD_PKG=OFF
+  -DPS4ABI_CONSOLE_RUN="$PS4ABI_CONSOLE_RUN"
 cmake --build "$NP_OBJ" -j 4
 cat "$NP_OBJ/pkg-stage/np-startup.json"
 shasum -a 256 "$NP_OBJ/pkg-stage/eboot.bin" \
@@ -98,8 +100,9 @@ shasum -a 256 "$NP_OBJ/pkg-stage/eboot.bin" \
 
 Manifest schema 2 requires `capture=main-entry`, phases `[2,4,3]`, and hashes
 of the eboot and both SDK PRXs. Old observer manifests or staged observer files
-are refused by both VM runners. `PS4_BUILD_PKG=OFF` still stages the complete
-app; it does not sign a PKG. Keep this stage for the exact retail comparison.
+are refused by both VM runners. The default build stages the complete
+app with SFO/icon/GP4 metadata; CMake forces `PS4_BUILD_PKG` OFF under ADR-016.
+Keep this stage for the exact retail comparison.
 The worker's current outputs are `build-main-entry` and `vm-main-entry` beside
 `build-sup`; the old worker/supervisor observer builds are historical only.
 
@@ -146,15 +149,11 @@ from a failed signing attempt.
 
 ```bash
 export PKG="$NP_OBJ/IV0000-TMPS10055_00-OPNPSTARTUP00000.pkg"
-"$ORBIS_KIT_DIR/scripts/ps4/make-pkg.sh" \
-  --eboot "$NP_OBJ/eboot.bin" --out-dir "$NP_OBJ" \
-  --title-id TMPS10055 --title 'OpenProspero NP startup calibration' \
-  --content-label OPNPSTARTUP00000 --sdk "$OO_PS4_TOOLCHAIN" \
-  --extra "$NP_OBJ/np-startup.json:np-startup.json" &&
-test -s "$PKG" &&
+# Use the package prepared separately with the external kit.
+test -s "$PKG"
 shasum -a 256 "$NP_OBJ/pkg-stage/eboot.bin" \
   "$NP_OBJ/pkg-stage/sce_module/libc.prx" \
-  "$NP_OBJ/pkg-stage/sce_module/libSceFios2.prx" "$PKG"
+  "$NP_OBJ/pkg-stage/sce_module/libSceFios2.prx"
 ```
 
 The three payload hashes must match the new VM identity. Then deploy using

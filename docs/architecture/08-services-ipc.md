@@ -351,3 +351,14 @@ amendment):** our kit title `TMPS10070` installed under `/system_ex/app` is laun
 `sceLncUtilLaunchApp` -> LNC -> BGFT -> SysCore createApp/processSpawn; it runs in its sandbox, opens
 UserService, the pad and VideoOut and reacts to pad input (live S24 kick3). The development requester is
 `lnc_kick`; T3 acceptance stays the home-screen tile press (op-hdt.28).
+
+**Amendment 2026-11-01 (op-hdt.32, `docs/research/s28-title-services.md`): a server session may
+send before the connect answer.** SceUserService in ShellCore sends a new client's login
+notifications from its connect callback (`trySendMsg`, 0x254), before the dispatcher answers the
+connect with 0x212 (READ); the kernel used to refuse every queue operation on an unestablished
+connection, so the title's login-user list stayed empty. A server session may now enqueue (0x253,
+0x254) while its own connection has a delivered, unanswered connect request; every other operation
+and every client operation still needs an established connection, and queue limits and charging are
+unchanged. The client sees the messages after its connect returns. Exact retail visibility during
+the callback is ASSUMED. Live S24 svc5: the kit title's `sceUserServiceGetLoginUserIdList` returns the
+logged-in user.

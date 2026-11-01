@@ -1,5 +1,7 @@
 # Matched process-name preload calibration (TMPS10057 / TMPS10058)
 
+Console packages are built with the kit outside this repository (ADR-016).
+
 Owner-authorized op-mol.42 follow-up to the
 [original-userspace parameter reading](../../../docs/research/t2-preload-param.md).
 Based on [dynlib599](../dynlib599/README.md)'s bounded own-slot reader and
@@ -126,21 +128,12 @@ lists can still differ for table candidates outside that eager closure.
 
 The worker's local signer fails in AppleCrypto; no usable worker PKG is
 claimed. Use the supervisor's working signer. Keep package outputs separate
-from the VM stages. Require a **fresh** package root, successful signing and
+from the VM stages. Use a separately prepared package root, successful signing and
 matching payload identities before deployment; a partial PKG is unusable.
 
 ```bash
 export PP_PKG_ROOT=/private/tmp/op-preload-calibration/packages-supervisor
-test ! -e "$PP_PKG_ROOT" || exit 1
-for variant in control spc; do
-  case "$variant" in control) title_id=TMPS10057;; spc) title_id=TMPS10058;; esac
-  "$ORBIS_KIT_DIR/scripts/ps4/make-pkg.sh" \
-    --eboot "$PP_OBJ/$variant/eboot.bin" --out-dir "$PP_PKG_ROOT/$variant" \
-    --title-id "$title_id" --title 'OpenProspero preload calibration' \
-    --content-label OPPRELOADCAL00000 --sdk "$OO_PS4_TOOLCHAIN" \
-    --extra "$PP_OBJ/$variant/preload-param.json:preload-param.json" || exit 1
-  test -s "$PP_PKG_ROOT/$variant/IV0000-${title_id}_00-OPPRELOADCAL00000.pkg" || exit 1
-done
+# This root contains the packages and stages prepared with the external kit.
 PYTHONDONTWRITEBYTECODE=1 python3 tests/experiments/preload-param/verify.py --build "$PP_OBJ"
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$WT/tests/orbis" python3 - "$PP_PKG_ROOT" <<'PY'
 import pathlib, sys

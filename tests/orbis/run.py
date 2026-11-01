@@ -1453,6 +1453,17 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 dmem_ok(o, "gc_boot.c", "gc-boot-rc") and o.count("600:0:0") == 3
                 and all(rc_of(o).get(k) == 0 for k in ("gc-host-rc", "gc-native-rc")), o)
 
+    if r.group("rng"):
+        o = r.sh(f"{J} ./rng; echo rng-rc=$?;"
+                 " ./rng_native; echo rng-host-rc=$?;"
+                 f" {J} ./rng_native; echo rng-native-rc=$?;"
+                 f" {J} stat -f '%Lp:%u:%g' /dev/rng")
+        r.image("tests/orbis/images/rng.c", o)
+        r.image("tests/orbis/images/rng_native.c", o)
+        r.check("Orbis RNG random ioctl and native isolation",
+                dmem_ok(o, "rng.c", "rng-rc") and line_in(o, "444:0:0")
+                and all(rc_of(o).get(k) == 0 for k in ("rng-host-rc", "rng-native-rc")), o)
+
     if r.group("devact"):
         o = r.sh(f"timeout -k 2 10 {J} ./devact; echo devact-rc=$?;"
                  " ./devact_native; echo devact-host-rc=$?;"

@@ -20,6 +20,7 @@ The ADRs were originally settled in the document [“OpenProspero — technical 
 | 013 | Sony process state across fork and exec | accepted 2026-10-21 | Address-space state is a shared or copied object that follows the `vmspace`; identity is copied; handle tables start empty; `rfork(RFMEM)` spawn supported | [ADR-013](ADR-013-sony-state-across-fork.md) |
 | 014 | Titles start only through the original firmware | accepted 2026-10-23 | The firmware launcher starts titles; direct `jexec` of a title is a kernel test tool, not evidence of retail behaviour; titles without the firmware are deferred | [ADR-014](ADR-014-titles-through-firmware-launcher.md) |
 | 015 | Retail storage layout for the original mini-syscore | accepted 2026-10-25 (amended 2026-10-26) | The VM presents retail-named partition providers; the original mini-syscore mounts them; `exfatfs` is a UFS alias; writable partitions start as a fresh console | [ADR-015](ADR-015-retail-storage-layout.md) |
+| 016 | Save images and homebrew package images | accepted 2026-11-01 | No Sony keys; our kernel answers the VM secure-processor requests (keystone verification succeeds); `pfs` save images are a UFS alias with VM-local save keys and md(4) LVD; homebrew PKG/PFS read-only with EKPFS from ContentId and passcode only | [ADR-016](ADR-016-save-and-package-images.md) |
 
 ## Decisions without a separate ADR
 

@@ -1,5 +1,7 @@
 # S27 installed pad probe, round 2 — owner runbook
 
+Console packages are built with the kit outside this repository (ADR-016).
+
 `op-hdt.3`, branch `s27/pad-probe-2`, based on `s27/setup`.
 **Prepared only. No console execution or retail measurements are claimed.**
 This is the existing ordinary installed PS4 **11.00** title **TMPS10060**,
@@ -50,21 +52,16 @@ that manifest and the exact dirty source tree with the private capture.
 
 ## Package locally
 
-Use the same packager as the existing title. Signing must finish successfully.
+Use the exact staged payload and manifest for the separately prepared package.
 
 ```bash
 export S27_PKG="$S27_OBJ/IV0000-TMPS10060_00-OPS27PADPROBE000.pkg"
-"$ORBIS_KIT_DIR/scripts/ps4/make-pkg.sh" \
-  --eboot "$S27_OBJ/eboot.bin" --out-dir "$S27_OBJ" \
-  --title-id TMPS10060 --title 'OpenProspero S27 pad probe' \
-  --content-label OPS27PADPROBE000 --sdk "$OO_PS4_TOOLCHAIN" \
-  --extra "$S27_OBJ/s27-pad-probe.json:s27-pad-probe.json" &&
-test -s "$S27_PKG" &&
-shasum -a 256 "$S27_PKG" "$S27_OBJ/pkg-stage/eboot.bin"
+# Use the package prepared separately with the external kit.
+test -s "$S27_PKG"
+shasum -a 256 "$S27_OBJ/pkg-stage/eboot.bin"
 ```
 
-If AppleCrypto rejects RSA key import in the worker sandbox, rerun this command
-in the owner's normal shell. A file left by failed signing is not installable.
+A file left by failed signing is not installable.
 If the external volume is unavailable to the worker, its build can be retained
 under `/private/tmp/s27-build-2`; the owner can rebuild at the path above.
 Keep packages, runtime modules, logs, identities and raw buffers outside git.

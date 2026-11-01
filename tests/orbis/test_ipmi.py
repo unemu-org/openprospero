@@ -1971,6 +1971,130 @@ class IPMI(unittest.TestCase):
         self.lib.native(4);self.call(4,0x10,0x1f00,words,error=errno.ENOSYS)
         self.assertEqual(self.diag()[0],3)
 
+    def test_pending_session_send_is_hidden_until_successful_answer(self):
+        # READ userspace sends from onNewClient before 212, and drains after
+        # connect returns. Host evidence checks our ASSUMED visibility rule.
+        for send_op in (0x253, 0x254):
+            with self.subTest(send_op=hex(send_op)):
+                server,client=self.create(),self.create(1,False)
+                future,hs,_=self.start_connect(client,timeout_us=None)
+                self.receive(server);session=self.session()
+                baseline=self.lib.bytes(0)
+                tx=C.create_string_buffer(b'login')
+                send=(U64*4)(0,addr(tx),5,0)
+                rx=C.create_string_buffer(16);actual=U64(0xdeadbeef)
+                recv=(U64*5)(0,addr(rx),addr(actual),16,0)
+                self.call(0,send_op,session,send)
+                charge=self.lib.bytes(0)-baseline
+                self.assertGreater(charge,5)
+                self.assertFalse(future.done())
+                for op in (0x251,0x252):
+                    self.call(1,op,client,recv,error=errno.ENOTCONN)
+                self.assertEqual((rx.raw,actual.value),(b'\0'*16,0xdeadbeef))
+                # Existing admission and copy-failure accounting still apply.
+                self.call(0,send_op,session,(U64*4)(1,addr(tx),5,0),error=errno.EINVAL)
+                self.call(0,send_op,session,(U64*4)(0,addr(tx),64,0),error=errno.ENOSYS)
+                self.call(0,send_op,session,(U64*4)(0,1,5,0),error=errno.EFAULT)
+                self.assertEqual(self.lib.bytes(0),baseline+charge)
+                self.call(0,0x212,client,C.c_int32(0))
+                self.assertEqual((future.result(2),hs.value),(0,0))
+                queued=self.lib.bytes(0)
+                self.call(1,0x252,client,recv)
+                self.assertEqual((rx.raw[:5],actual.value),(b'login',5))
+                self.assertEqual(self.lib.bytes(0),queued-charge)
+                self.call(1,0x252,client,recv,error=errno.EAGAIN)
+                self.call(1,3,client);self.call(0,1,server)
+                self.assertEqual(self.lib.bytes(0),0)
+
+    def test_pending_session_send_rejected_answer_frees_and_uncharges(self):
+        server,client=self.create(),self.create(1,False)
+        baseline=self.lib.bytes(0)
+        for _ in range(3):
+            future,hs,_=self.start_connect(client,timeout_us=None)
+            self.receive(server);session=self.session()
+            tx=C.create_string_buffer(b'login')
+            before=self.lib.bytes(0)
+            self.call(0,0x254,session,(U64*3)(0,addr(tx),5))
+            self.assertGreater(self.lib.bytes(0),before)
+            self.call(0,0x212,client,C.c_int32(-7))
+            self.assertEqual((future.result(2),hs.value),(0,-7))
+            self.assertEqual(self.lib.bytes(0),baseline)
+            self.call(0,0x254,session,(U64*3)(0,addr(tx),5),error=errno.ENOENT)
+            self.call(1,0x252,client,(U64*4)(0,1,1,5),error=errno.ENOTCONN)
+
+    def test_pending_session_send_client_abandons(self):
+        for abandon in ('interrupt','exit'):
+            with self.subTest(abandon=abandon):
+                server,client=self.create(),self.create(1,False)
+                baseline=self.lib.bytes(0)
+                future,hs,timeout=self.start_connect(client,timeout_us=None,
+                    error=errno.EINTR if abandon=='interrupt' else errno.ECONNRESET)
+                self.receive(server);session=self.session()
+                tx=C.create_string_buffer(b'login')
+                self.call(0,0x254,session,(U64*3)(0,addr(tx),5))
+                if abandon=='interrupt':
+                    self.lib.interrupt(1,errno.EINTR)
+                else:
+                    self.lib.detach(1)
+                future.result(2)
+                self.call(0,0x254,session,(U64*3)(0,addr(tx),5),error=errno.ENOENT)
+                if abandon=='interrupt':
+                    self.assertEqual(self.lib.bytes(0),baseline)
+                    self.call(1,3,client)
+                self.call(0,1,server)
+                self.assertEqual(self.lib.bytes(0),0)
+
+    def test_pending_send_copy_cannot_publish_after_rejection_or_abandonment(self):
+        for ending in ('reject','interrupt'):
+            with self.subTest(ending=ending):
+                server,client=self.create(),self.create(1,False)
+                baseline=self.lib.bytes(0)
+                future,hs,timeout=self.start_connect(client,timeout_us=None,
+                    error=errno.EINTR if ending=='interrupt' else 0)
+                self.receive(server);session=self.session()
+                tx=C.create_string_buffer(b'login')
+                send_result=C.c_int32(0x76543210)
+                self.lib.gate_at(addr(tx))
+                sending=self.pool.submit(self.call,0,0x254,session,
+                    (U64*3)(0,addr(tx),5),error=errno.ECONNRESET,
+                    result_ptr=C.byref(send_result))
+                self.wait_gate()
+                if ending=='reject':
+                    self.call(0,0x212,client,C.c_int32(-7))
+                else:
+                    self.lib.interrupt(1,errno.EINTR)
+                future.result(2)
+                self.assertGreater(self.lib.bytes(0),baseline,'copy pins reservation and connection')
+                self.lib.release_gate();sending.result(2)
+                # Existing send result32 publication precedes close
+                # revalidation; the syscall still reports ECONNRESET.
+                self.assertEqual(send_result.value,0)
+                self.assertEqual(self.lib.bytes(0),baseline)
+                self.call(1,3,client);self.call(0,1,server)
+                self.assertEqual(self.lib.bytes(0),0)
+
+    def test_closed_session_cannot_send_on_an_unrelated_pending_connect(self):
+        server,client=self.create(),self.create(1,False)
+        future,hs,timeout=self.start_connect(client,timeout_us=None,error=errno.EINTR)
+        self.receive(server);old_session=self.session()
+        self.lib.interrupt(1,errno.EINTR);future.result(2)
+        other=self.create(1,False)
+        future,hs,timeout=self.start_connect(other,timeout_us=None)
+        self.wait_state(0,0) # An unrelated, still undelivered connect.
+        tx=C.create_string_buffer(b'login')
+        for delivered in (False,True):
+            if delivered:
+                self.receive(server);session=self.session()
+            before=self.lib.bytes(0)
+            self.call(0,0x254,old_session,(U64*3)(0,addr(tx),5),error=errno.ENOENT)
+            self.call(1,0x254,other,(U64*3)(0,addr(tx),5),error=errno.EINVAL)
+            self.assertEqual(self.lib.bytes(0),before)
+        # Owning a different server does not grant access to this session.
+        unrelated_server=self.create(2,name=b'UnrelatedIPMI')
+        self.call(2,0x254,session,(U64*3)(0,addr(tx),5),error=errno.EPERM)
+        self.call(0,0x212,other,C.c_int32(-7));future.result(2)
+        self.call(2,1,unrelated_server)
+
     def test_rejected_handshake(self):
         server,client=self.create(),self.create(1,False)
         future,hs,_=self.start_connect(client)

@@ -10,6 +10,7 @@ cmake_minimum_required(VERSION 3.16)
 set(ORBIS_RUNTIME_LIBRARY OFF CACHE FILEPATH "No kit runtime needed by exp_host" FORCE)
 set(ENV{ORBIS_RUNTIME_LIBRARY} OFF)
 project(exp_host C)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../stage.cmake")
 
 if(NOT PS4 OR NOT DEFINED ORBIS_COMPAT_DIR)
   message(FATAL_ERROR "Use the kit's cmake/ps4-openorbis.cmake toolchain")
@@ -130,5 +131,5 @@ target_compile_definitions(exp_host PRIVATE
 
 orbis_compat_verify()
 ps4_create_eboot(exp_host)
-ps4_create_pkg(exp_host TITLE_ID "${TITLE_ID}" TITLE "OpenProspero experiments"
+op_stage_title(exp_host TITLE_ID "${TITLE_ID}" TITLE "OpenProspero experiments"
   CONTENT_LABEL "${CONTENT_LABEL}")

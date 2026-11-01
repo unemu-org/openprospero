@@ -25,7 +25,9 @@ Consequently an unclassified byte template cannot be reconstructed from
 this capture and cannot be promoted to a policy value.
 
 Build using [host/README.md](host/README.md), with an output directory
-outside the repository. The source is discovered automatically by CMake.
+outside the repository. This builds the directory stage; console packages
+are prepared separately with the kit outside this repository (ADR-016).
+The source is discovered automatically by CMake.
 For the owner only, choose `EXP=s27_regmgr_user_template` and put that one
 line in `/data/opexp.cfg`, install the rebuilt title and follow the host's
 run/collection instructions. Collect the log before the next valid start.

@@ -1,5 +1,7 @@
 # Development launch requester
 
+Console packages are built with the kit outside this repository (ADR-016).
+
 Bead `op-hdt.26`, ADR-014 amendment of 2026-10-31. This tiny C-only kit
 program calls the original `sceLncUtilLaunchApp` once and exits. LNC,
 ShellCore and SysCore still launch the target. It does not establish T3's

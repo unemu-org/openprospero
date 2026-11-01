@@ -27,22 +27,39 @@ static const unsigned char glyphs[][7] = {
  {14,17,17,15,1,1,14}
 };
 
-static void text(uint32_t *fb, unsigned y, const char *s, uint32_t color)
+static void draw_text(uint32_t *fb, unsigned y, const char *s, uint32_t color,
+    unsigned scale, unsigned limit)
 {
-    /* Internal strings only. Both text length and glyph writes are bounded. */
-    for (unsigned i = 0; i < 60 && s[i] && y + 21 <= HEIGHT; ++i) {
-        unsigned x = 80 + i * 18;
+    static const unsigned char punctuation[][7] = {
+        {0,0,0,31,0,0,0}, {0,4,4,0,4,4,0}, {0,0,31,0,31,0,0},
+        {0,0,0,0,0,0,31}, {1,2,2,4,8,8,16}, {14,17,1,2,4,0,4},
+        {0,0,0,0,0,12,12}, {17,2,4,8,17,0,0}
+    };
+    const char marks[] = "-:=_/?.%";
+    for (unsigned i = 0; i < limit && s[i] && y + 7 * scale <= HEIGHT; ++i) {
+        unsigned x = 80 + i * 6 * scale;
+        if (x + 5 * scale > WIDTH) break;
         unsigned char c = (unsigned char)s[i];
         if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
         const unsigned char *g = c >= 'A' && c <= 'Z' ? glyphs[c - 'A'] :
             c >= '0' && c <= '9' ? glyphs[26 + c - '0'] : 0;
+        if (!g && c != ' ') {
+            g = punctuation[5]; /* Unsupported glyphs remain visible as '?'. */
+            for (unsigned j = 0; marks[j]; ++j)
+                if (c == (unsigned char)marks[j]) g = punctuation[j];
+        }
         if (g) for (unsigned row = 0; row < 7; ++row)
             for (unsigned col = 0; col < 5; ++col)
                 if (g[row] & (16 >> col))
-                    for (unsigned dy = 0; dy < 3; ++dy)
-                        for (unsigned dx = 0; dx < 3; ++dx)
-                            fb[(y + row * 3 + dy) * WIDTH + x + col * 3 + dx] = color;
+                    for (unsigned dy = 0; dy < scale; ++dy)
+                        for (unsigned dx = 0; dx < scale; ++dx)
+                            fb[(y + row * scale + dy) * WIDTH + x + col * scale + dx] = color;
     }
+}
+
+static void text(uint32_t *fb, unsigned y, const char *s, uint32_t color)
+{
+    draw_text(fb, y, s, color, 3, 60);
 }
 
 int screen_open(void)
@@ -102,23 +119,26 @@ int screen_show(unsigned highlight, unsigned selected, const char *error)
             }
             uint32_t *fb = pixels + buffer_index * STRIDE;
             for (unsigned i = 0; i < STRIDE; ++i) fb[i] = 0xff18212e;
-            text(fb, 80, "OpenProspero Menu", 0xffe8eef5);
-            const char *items[] = { "1  Start", "2  Settings", "3  About" };
+            int queried = services_count() != 0;
+            text(fb, queried ? 40 : 80, "OpenProspero Menu", 0xffe8eef5);
+            const char *items[] = { "1  Start", "2  Settings Services", "3  About" };
             for (unsigned item = 0; item < 3; ++item) {
-                unsigned y = 210 + item * 80;
+                unsigned y = queried ? 130 + item * 30 : 210 + item * 80;
                 if (item == highlight)
-                    for (unsigned row = y - 15; row < y + 40; ++row)
+                    for (unsigned row = y - (queried ? 4 : 15); row < y + (queried ? 25 : 40); ++row)
                         for (unsigned x = 64; x < 800; ++x)
                             fb[row * WIDTH + x] = 0xff326cb0;
                 text(fb, y, items[item], 0xffe8eef5);
             }
-            text(fb, 500, "UP DOWN to move   X to select", 0xffe8eef5);
+            text(fb, queried ? 80 : 500, "UP DOWN to move   X to select", 0xffe8eef5);
             if (selected >= 1 && selected <= 3) {
                 char line[] = "selected 0";
                 line[9] = (char)('0' + selected);
-                text(fb, 550, line, 0xff9ce6bc);
+                text(fb, queried ? 210 : 550, line, 0xff9ce6bc);
             }
-            if (error) text(fb, 620, error, 0xffffa060);
+            for (unsigned i = 0; i < services_count(); ++i)
+                draw_text(fb, 245 + i * 26, services_line(i), 0xff9ce6bc, 2, SERVICE_LINE_SIZE);
+            if (error) text(fb, queried ? 680 : 620, error, 0xffffa060);
             /* Avoid signed overflow even if left running indefinitely. */
             serial = serial == INT64_MAX ? 1 : serial + 1;
             rc = sceVideoOutSubmitFlip(video, buffer_index, ORBIS_VIDEO_OUT_FLIP_VSYNC, serial);

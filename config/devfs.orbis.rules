@@ -22,6 +22,8 @@ add path 'dmem[0-2]' unhide
 # Sysmodule, VideoOut and others read them on every title start (tests/orbis/images/dipsw.c).
 # Read-only answers, no state; sce_dipsw also checks personality.
 add path dipsw unhide
+# READ older-SDK random ioctl; native callers refused at driver entry.
+add path rng unhide
 # SysCore's measured retail event descriptor, 0600 root:wheel (op-mol.20).
 # Empty interruptible read queue; no events or ioctl commands implemented.
 add path metadbg unhide
