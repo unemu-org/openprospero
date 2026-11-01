@@ -702,6 +702,30 @@ out:
  return (error);
 }
 
+/* READ 11.00 userspace: version 1, DW_EH_PE_pcrel | sdata4 header.
+ * Decode from our file snapshot, never from a mutable userspace pointer.
+ * Unsupported/malformed headers retain the previous unknown (zero) answer. */
+static vm_offset_t
+sce_dynlib_eh_frame(const struct sce_obj *obj, const uint8_t header[8])
+{
+	int32_t displacement;
+	int64_t address;
+	int i;
+
+	if (obj->eh_frame_hdr_size < 8 || header[0] != 1 || header[1] != 0x1b)
+		return (0);
+	memcpy(&displacement, header + 4, sizeof(displacement));
+	address = (int64_t)obj->eh_frame_hdr + 4 + displacement;
+	if (address < 0)
+		return (0);
+	for (i = 0; i < obj->nsegs; i++) {
+		if ((uint64_t)address >= obj->segs[i].addr &&
+		    (uint64_t)address - obj->segs[i].addr < obj->segs[i].size)
+			return ((vm_offset_t)address);
+	}
+	return (0);
+}
+
 /*
  * Load one image into the current process. vp is locked by the caller.
  * Every offset and size in the image is checked against the file and the
@@ -729,6 +753,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	int error, i, j, rv, nobjs;
 	bool have_tls;
 	bool is_exec = role == SCE_ROLE_EXEC;
+	uint8_t eh_frame_header[8] = {0};
 
 	image = malloc(sizeof(*image), M_TEMP, M_WAITOK);
 	error = sce_image_open(td, vp, image);
@@ -957,6 +982,9 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			}
 			obj->eh_frame_hdr = obj->base + phdr[i].p_vaddr;
 			obj->eh_frame_hdr_size = phdr[i].p_memsz;
+			if (phdr[i].p_filesz >= sizeof(eh_frame_header))
+				error = sce_image_read(td, image, phdr[i].p_offset,
+				    eh_frame_header, sizeof(eh_frame_header), UIO_SYSSPACE);
 			break;
 		case PT_SCE_RELRO:
 		case PT_LOAD:
@@ -1002,6 +1030,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		if (error != 0)
 			goto out_unmap;
 	}
+	obj->eh_frame = sce_dynlib_eh_frame(obj, eh_frame_header);
 	if (dyn == NULL && obj->dynlib == NULL && is_exec) {
 		/* A static executable (no dynamic linking at all). */
 		obj->module.name = "";

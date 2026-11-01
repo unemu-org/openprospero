@@ -64,7 +64,7 @@ and membership, and the `{1,14,33,syscore}` descriptor table depend on
 that running GoldHEN system. They are not a VM process or fd fixture.
 This record does not establish a Sony `kinfo_file` layout translation.
 
-## s01_dce_probe: ownership is still an open question
+## DCE title port admission: new retail result
 
 **MEASURED:** the payload probe opens a new `/dev/dce` descriptor
 successfully, then `0xc0308203`, operation 0, zero handle and port index
@@ -90,7 +90,7 @@ access to the opening Sony address space. `dce_exec.c` additionally
 restricts live-runtime operations to the opening process image. Neither
 implements system-wide exclusivity for port 0.
 
-**Decision / OPEN:** a fresh descriptor returning busy rules out the
+**Earlier decision / OPEN:** a fresh descriptor returning busy rules out the
 simple explanation that only that descriptor's prior open caused the
 failure. It does not distinguish a system-wide holder from a process,
 credential or port-type admission restriction on this payload host.
@@ -101,6 +101,57 @@ is two ordinary Sony processes opening independent descriptors: A holds
 port 0, B attempts it, A releases it, B retries. That must also identify
 their process contexts and the shell's port. A VM two-process assertion
 of `EBUSY` would currently encode an unestablished rule, so none is added.
+
+**MEASURED, new title record:**
+[`t3_dce_port_owner.expected`](../../tests/experiments/t3_dce_port_owner.expected),
+with [source](../../tests/experiments/t3_dce_port_owner.c), records retail
+11.008.001, TMPS10054's own process and two independent `/dev/dce`
+descriptors. Subcommand 0 on the first descriptor, handle 0, port index
+`a=0`, `b=d=0` and `c` pointing at the output slot succeeds: rc 0,
+errno 0, raw 0, carry clear, both request/output guards intact. ShellUI
+holds the display in the owner's test context. This establishes title
+admission despite system composition; the older payload-host EBUSY must
+not become a blanket title port-0 restriction.
+
+**MEASURED handle:** the record prints **`output-handle 0xa5a5`**. The
+committed source fills the guards with `0xa5` but explicitly initializes
+`handle.out = 0` before the ioctl. Therefore `0xa5a5` is the reported
+returned value, not an unchanged output sentinel. **OPEN:** the record
+does not use that value in any later operation, so its identity, validity,
+lifetime and relationship to the requested index remain undecidable.
+Do not invent a meaning or copy it as a universal handle constant.
+
+**READ, complete admission path:** `sce` process/image state and
+`orbis/dev/gc/graphics.c` enforce Sony personality and the descriptor's
+opening address space. `orbis/dev/dce/dce.c` tests only that descriptor's
+`port[0].open/retiring`, writes its existing assumed index-plus-one
+handle, and calls `dce_exec.c:orbis_dce_live_open`. The latter obtains a
+GPU context and adds a per-image/per-port live entry; it does not reject
+a title because another entry displays. Its `dce_policy` chooses scanout
+on flips, after admission. `kernel/sys/dev/virtio/opgpu` transports GPU
+context/messages and has no DCE port-open exclusion. The opgpu runtime's
+`graphics/runtime/src/display.rs` tracks registrations by
+`(context, port, buffer)` and scanout selection by `(context, port)`;
+`scanout.rs` uses that selection for presentation, independently of the
+kernel's port open. There is no system-wide port-0 admission lock to remove.
+
+**Decision:** keep the existing admission and opaque VM handle policy;
+assert only the measured rc for title port open. The live DCE host test
+now calls the production ioctl to open title port 0 after system output
+1 is live and system port 0 is also open. Both descriptors remain open
+with their own image state. The gate's title steps run
+`t3_dce_port_owner` and require rc/errno/carry, request shape, intact
+guards and successful descriptor closes, accepting an arbitrary printed
+output handle. Logs retain that field for later analysis. This guest
+assertion can run with the title inputs; no guest or system composition
+was run in this task.
+
+**ASSUMED / still OPEN:** index-plus-one VM handles, arbitration and
+descriptor-close cleanup remain implementation policy. The probe
+explicitly aborts before the second port-open, held-port comparison,
+release and retry. It does not establish those operations or a general
+cross-process exclusivity rule. No claim is made that the older payload
+host's EBUSY is explained by this title measurement.
 
 ## t2_shellcore_libs: compare the staged firmware snapshot
 
@@ -137,18 +188,19 @@ input staging, title-step integration and the absent-input skip.
 
 ## Host validation
 
-All commands below run from this worktree; guest assertions were compiled,
-not executed in a VM. DCE tests validate the existing implementation,
-not the unresolved retail ownership rule.
+All commands below run from this worktree; guest assertions were compiled
+or planned, not executed in a VM. The DCE test additionally verifies title
+port-0 ioctl admission while system ports are live; general retail
+ownership/release rules remain unresolved.
 
 | Exact command | Result |
 |---|---|
-| `python3 -m unittest discover -s tests/orbis -p test_sysctl_sony.py` | 27 passed, 0 failed |
+| `python3 -m unittest discover -s tests/orbis -p test_sysctl_sony.py` | Previous sysctl audit: 27 passed, 0 failed; not rerun for the title-result change |
 | `python3 -m unittest discover -s tests/orbis -p test_dce_exec.py` | 1 passed, 0 failed |
 | `python3 -m unittest discover -s tests/orbis -p test_gc_boot.py` | 2 passed, 0 failed |
-| `python3 -m unittest discover -s tests/orbis -p test_title.py` | 20 passed, 0 failed |
+| `python3 -m unittest discover -s tests/orbis -p test_title.py` | 23 passed, 0 failed |
 | `python3 tools/contracts/contracts.py check` | passed; 366 syscalls, 43 structs |
-| `python3 tests/vhost/build_nodraw.py --out /private/tmp/t3-sysdce-modules` | passed; orbis.ko and opgpu.ko compiled/linked |
+| `python3 tests/vhost/build_nodraw.py --out /private/tmp/t3-final-modules` | 2 modules passed, 0 failed; orbis/orbis.ko and opgpu/opgpu.ko compiled/linked |
 | `git diff --check` | passed |
 
 No `bd`, commit, VM or console commands. Architecture, ADRs, pins,

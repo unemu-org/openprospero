@@ -19,8 +19,8 @@ static int denied(const char *path, int err) {
 }
 int main(long *ap) {
     if (ap[0]==1) {
-        check(denied("/system_ex/app/NPXS20001/eboot.bin",1),
-              "607 title caller is refused without changing reply");
+        check(denied("/system_ex/app/NPXS20001/eboot.bin",2),
+              "607 title resolves missing path before refusal without changing reply");
         return fails!=0;
     }
     poison();

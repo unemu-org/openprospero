@@ -62,6 +62,63 @@ class LogOracle(unittest.TestCase):
         self.assertFalse(title_guest.DIAGNOSTIC.match("<118>ps4-abi: host: done"))
 
 
+class RetailTitleContracts(unittest.TestCase):
+    def record(self, experiment):
+        return Path(run.REPO, 'tests/experiments', experiment + '.expected').read_text().splitlines() + [title_guest.DONE]
+
+    def test_auth607_all_rows_and_namespace_content(self):
+        name = 't3_auth607_order'
+        good = self.record(name)
+        self.assertEqual(title_guest.retail_title_problems(good, name), [])
+        # VM content may expose these regular files. The same decision order
+        # must then return EPERM, rather than hardcoding their retail ENOENT.
+        for path in ('/app0/sce_sys/param.sfo', '/system/common/lib/libkernel.sprx'):
+            visible = [line.replace(f'{path} open-readonly rc -1 errno 2',
+                                    f'{path} open-readonly rc 33 errno 0')
+                       .replace(f'607 {path} rc -1 errno 2 raw 0x2',
+                                f'607 {path} rc -1 errno 1 raw 0x1') for line in good]
+            idx = next(i for i, line in enumerate(visible) if f'{path} open-readonly' in line)
+            visible.insert(idx + 1, f'<118>sce.auth607 lookup {path} close rc 0 errno 0')
+            self.assertEqual(title_guest.retail_title_problems(visible, name), [])
+            wrong = [line.replace(f'607 {path} rc -1 errno 1 raw 0x1',
+                                  f'607 {path} rc -1 errno 2 raw 0x2') for line in visible]
+            self.assertTrue(title_guest.retail_title_problems(wrong, name))
+        for i, line in enumerate(good):
+            if line.startswith(('<118>sce.auth607 lookup ', '<118>sce.auth607 607 ')):
+                with self.subTest(row=line):
+                    self.assertTrue(title_guest.retail_title_problems(good[:i] + good[i+1:], name))
+                    if ' 607 ' in line:
+                        self.assertTrue(title_guest.retail_title_problems(
+                            good[:i] + [line.replace('guards-ok 1', 'guards-ok 0')] + good[i+1:], name))
+
+    def test_dce_rc_only_and_guards(self):
+        name = 't3_dce_port_owner'
+        good = self.record(name)
+        self.assertEqual(title_guest.retail_title_problems(good, name), [])
+        # Handle semantics remain undecidable; any printed handle is accepted.
+        self.assertEqual(title_guest.retail_title_problems(
+            [line.replace('output-handle 0xa5a5', 'output-handle 0x1') for line in good], name), [])
+        for before, after in (('port-open rc 0', 'port-open rc -1'),
+                              ('raw 0x0 carry 0', 'raw 0x10 carry 1'),
+                              ('close first rc 0', 'close first rc -1'),
+                              ('guards before a5a5a5a5a5a5a5a5', 'guards before 0000000000000000')):
+            with self.subTest(change=before):
+                self.assertTrue(title_guest.retail_title_problems(
+                    [line.replace(before, after) for line in good], name))
+        for marker in (title_guest.DONE, title_guest.end_line(name)):
+            self.assertTrue(title_guest.retail_title_problems([line for line in good if line != marker], name))
+
+    def test_both_title_experiments_are_executed_and_asserted_by_gate(self):
+        for name in ('t3_auth607_order', 't3_dce_port_owner'):
+            self.assertIn(name, title_guest.EXPERIMENTS)
+            log = self.record(name)
+            r = run.Run(None)
+            r.sh = lambda cmd, timeout=600: Step().guest(log)
+            with contextlib.redirect_stdout(io.StringIO()):
+                title_guest.check_experiment(r, {'staged': True}, run.rc_of, run.J, name)
+            self.assertEqual([ok for _, ok, _ in r.results], [True, True])
+
+
 class Staging(unittest.TestCase):
     def fixture(self, d):
         fw = Path(d, "fw")

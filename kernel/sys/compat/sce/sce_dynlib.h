@@ -118,7 +118,12 @@ struct sce_module_info_ex {
 /* dynlib_get_obj_member (649) indexes libkernel uses. */
 #define	SCE_OBJ_MEMBER_INIT	1
 #define	SCE_OBJ_MEMBER_FINI	2
+#define	SCE_OBJ_MEMBER_EH_HDR	3
+#define	SCE_OBJ_MEMBER_EH_FRAME	4
+#define	SCE_OBJ_MEMBER_TLS_INIT	7
 #define	SCE_OBJ_MEMBER_MODPARAM	8
+/* The title record measured indexes 0 to 9; higher ones are unmeasured. */
+#define	SCE_OBJ_MEMBER_MEASURED_MAX	9
 
 #ifdef _KERNEL
 #include <sys/queue.h>
@@ -162,6 +167,7 @@ struct sce_obj {
 	size_t		procparam_size;
 	uint32_t	compiled_sdk_version; /* exec ProcParam snapshot; copied at fork */
 	vm_offset_t	eh_frame_hdr;	/* PT_GNU_EH_FRAME */
+	vm_offset_t	eh_frame;	/* decoded, bounded .eh_frame address */
 	size_t		eh_frame_hdr_size;
 	struct sce_module_segment segs[4];
 	int		nsegs;

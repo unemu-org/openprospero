@@ -476,6 +476,10 @@ struct dynlib_get_list2_args {
 	char max_l_[PADL_(size_t)]; size_t max; char max_r_[PADR_(size_t)];
 	char count_l_[PADL_(size_t *)]; size_t * count; char count_r_[PADR_(size_t *)];
 };
+struct dynlib_get_info2_args {
+	char handle_l_[PADL_(int)]; int handle; char handle_r_[PADR_(int)];
+	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
+};
 struct orbis_reserve_2mb_page_args {
 	char amount_l_[PADL_(uint64_t)]; uint64_t amount; char amount_r_[PADR_(uint64_t)];
 	char mode_l_[PADL_(int)]; int mode; char mode_r_[PADR_(int)];
@@ -579,6 +583,7 @@ int	sys_orbis_blockpool_open(struct thread *, struct orbis_blockpool_open_args *
 int	sys_orbis_blockpool_map(struct thread *, struct orbis_blockpool_map_args *);
 int	sys_orbis_blockpool_unmap(struct thread *, struct orbis_blockpool_unmap_args *);
 int	sys_dynlib_get_list2(struct thread *, struct dynlib_get_list2_args *);
+int	sys_dynlib_get_info2(struct thread *, struct dynlib_get_info2_args *);
 int	sys_orbis_reserve_2mb_page(struct thread *, struct orbis_reserve_2mb_page_args *);
 
 #ifdef COMPAT_43
@@ -733,6 +738,7 @@ int	sys_orbis_reserve_2mb_page(struct thread *, struct orbis_reserve_2mb_page_ar
 #define	ORBIS_SYS_AUE_orbis_blockpool_map	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_blockpool_unmap	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_list2	AUE_NULL
+#define	ORBIS_SYS_AUE_dynlib_get_info2	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_reserve_2mb_page	AUE_NULL
 
 #undef PAD_

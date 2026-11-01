@@ -1,0 +1,20 @@
+<118>run.begin t3_auth607_order
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.auth607 context title TMPS10054 own-process; old eboot expected EPERM
+<118>sce.auth607 lookup /app0/eboot.bin open-readonly rc 14 errno 0
+<118>sce.auth607 lookup /app0/eboot.bin close rc 0 errno 0
+<118>sce.auth607 607 /app0/eboot.bin rc -1 errno 1 raw 0x1 carry 1 output-changed 0 changed-bytes 0 guards-ok 1
+<118>sce.auth607 lookup /app0/sce_sys/param.sfo open-readonly rc -1 errno 2
+<118>sce.auth607 607 /app0/sce_sys/param.sfo rc -1 errno 2 raw 0x2 carry 1 output-changed 0 changed-bytes 0 guards-ok 1
+<118>sce.auth607 lookup /app0 open-readonly rc 14 errno 0
+<118>sce.auth607 lookup /app0 close rc 0 errno 0
+<118>sce.auth607 607 /app0 rc -1 errno 22 raw 0x16 carry 1 output-changed 0 changed-bytes 0 guards-ok 1
+<118>sce.auth607 lookup /dev/null open-readonly rc 14 errno 0
+<118>sce.auth607 lookup /dev/null close rc 0 errno 0
+<118>sce.auth607 607 /dev/null rc -1 errno 22 raw 0x16 carry 1 output-changed 0 changed-bytes 0 guards-ok 1
+<118>sce.auth607 lookup /system/common/lib/libkernel.sprx open-readonly rc -1 errno 2
+<118>sce.auth607 607 /system/common/lib/libkernel.sprx rc -1 errno 2 raw 0x2 carry 1 output-changed 0 changed-bytes 0 guards-ok 1
+<118>sce.auth607 lookup /nonexistent open-readonly rc -1 errno 2
+<118>sce.auth607 607 /nonexistent rc -1 errno 2 raw 0x2 carry 1 output-changed 0 changed-bytes 0 guards-ok 1
+<118>run.end t3_auth607_order

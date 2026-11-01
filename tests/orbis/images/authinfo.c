@@ -276,8 +276,15 @@ int main(long *ap)
     }
 
     if (pol == title) {
-        check(refused(GET_SELF_AUTH_INFO, (i64)"/system/sys/SceSysCore.elf", 1),
-              "607 title caller is refused and writes nothing");
+        /* MEASURED tests/experiments/t3_auth607_order.expected: the title's
+         * namespace decides first (ENOENT), then the file type (EINVAL);
+         * a visible regular file is refused (EPERM). Nothing is written. */
+        check(refused(GET_SELF_AUTH_INFO, (i64)"/nonexistent-607", 2 /* ENOENT */),
+              "607 title caller: missing path is ENOENT and writes nothing");
+        check(refused(GET_SELF_AUTH_INFO, (i64)"/", EINVAL),
+              "607 title caller: directory is EINVAL and writes nothing");
+        check(refused(GET_SELF_AUTH_INFO, (i64)argv[0], 1 /* EPERM */),
+              "607 title caller: visible regular file is EPERM and writes nothing");
     } else {
         poison(buf, sizeof(buf));
         r = sc6(GET_SELF_AUTH_INFO, (i64)"/system/sys/SceSysCore.elf", (i64)buf, 0, 0, 0, 0, &f);

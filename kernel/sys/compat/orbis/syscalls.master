@@ -1952,7 +1952,14 @@
 		    _Out_ size_t *count
 		);
 	}
-660-674	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2430]
+660	AUE_NULL	STD {
+		int dynlib_get_info2(
+		    int handle,
+		    _Inout_ void *info
+		);
+	}
+661-674	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2610]
 675	AUE_NULL	STD {
 		int orbis_reserve_2mb_page(

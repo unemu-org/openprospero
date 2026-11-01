@@ -600,6 +600,7 @@ sys_dynlib_get_info_ex(struct thread *td, struct dynlib_get_info_ex_args *uap)
 		info->init_proc = obj->init;
 		info->fini_proc = obj->fini;
 		info->eh_frame_hdr_addr = obj->eh_frame_hdr;
+		info->eh_frame_addr = obj->eh_frame;
 		info->eh_frame_hdr_size = obj->eh_frame_hdr_size;
 		for (i = 0; i < obj->nsegs; i++)
 			info->segments[i] = obj->segs[i];
@@ -613,8 +614,9 @@ sys_dynlib_get_info_ex(struct thread *td, struct dynlib_get_info_ex_args *uap)
 	return (error);
 }
 
-/* 649 dynlib_get_obj_member(handle, index, void **out): 1 init, 2 fini,
- * 8 module parameters (READ); other indexes are not known. */
+/* 649 dynlib_get_obj_member: MEASURED title 11.00, t3_dynlib_649_660.expected.
+ * READ meanings and remaining absence/encoding assumptions:
+ * docs/research/t3-dynlib-audit.md. */
 int
 sys_dynlib_get_obj_member(struct thread *td,
     struct dynlib_get_obj_member_args *uap)
@@ -632,8 +634,18 @@ sys_dynlib_get_obj_member(struct thread *td,
 		v = obj->init;
 	else if (uap->index == SCE_OBJ_MEMBER_FINI)
 		v = obj->fini;
+	else if (uap->index == SCE_OBJ_MEMBER_EH_HDR)
+		v = obj->eh_frame_hdr;
+	else if (uap->index == SCE_OBJ_MEMBER_EH_FRAME)
+		v = obj->eh_frame;
+	else if (uap->index == SCE_OBJ_MEMBER_TLS_INIT)
+		v = obj->tls_init;
 	else if (uap->index == SCE_OBJ_MEMBER_MODPARAM)
-		v = obj->procparam;
+		v = obj->is_exec ? 0 : obj->procparam;
+	else if (uap->index >= 0 && uap->index <= SCE_OBJ_MEMBER_MEASURED_MAX)
+		/* Indexes 0, 5, 6 and 9 are measured EINVAL: a retail answer,
+		 * not an unsupported request, so nothing is logged. */
+		error = EINVAL;
 	else {
 		sce_unsupported(td, "dynlib_get_obj_member", "index %d",
 		    uap->index);
@@ -643,6 +655,25 @@ sys_dynlib_get_obj_member(struct thread *td,
 	if (error == 0)
 		error = copyout(&v, uap->out, sizeof(v));
 	return (error);
+}
+
+/* 660: both measured title inputs fail without any output. There is no
+ * accepted size/layout in the record. Keep ENOSYS for unmeasured inputs;
+ * do not invent a successful structure from 608's rejected size. */
+int
+sys_dynlib_get_info2(struct thread *td, struct dynlib_get_info2_args *uap)
+{
+	uint64_t size;
+	int error;
+
+	error = copyin(uap->info, &size, sizeof(size));
+	if (error != 0)
+		return (error);
+	if (size == 0xa5a5a5a5a5a5a5a5ULL || size == 0x1a8)
+		return (EINVAL);
+	sce_unsupported(td, "dynlib_get_info2", "unmeasured size %#jx",
+	    (uintmax_t)size);
+	return (ENOSYS);
 }
 
 /* 598 dynlib_get_proc_param(void **param, size_t *size): the executable's

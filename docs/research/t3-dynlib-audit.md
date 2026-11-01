@@ -1,11 +1,12 @@
 # T3: dynlib members and module-info2 (op-hdt.57)
 
-2026-11-01. **Fallback: behavior unchanged.** The permitted READ establishes
-libkernel's forwarding interfaces and strong metadata matches for 649 indexes
-3, 4 and 7, but no consumers of those indexes and no successful 660 layout.
-It does not justify inventing a 660 structure or claiming that a title/service
-ABI has been reproduced. Contracts remain 649 `partial`, 660 `missing`; no
-new host or guest assertions encode an unestablished structure.
+2026-11-01. **Title results implemented.** The owner-supplied
+[TMPS10054 record](../../tests/experiments/t3_dynlib_649_660.expected) establishes
+649's selector pattern and two rejected 660 inputs. Both contracts are
+`partial`: supported 649 metadata is returned from our own loaded objects;
+660 rejects the measured seeds without inventing an accepted layout.
+The earlier payload-host READ below remains evidence for field meanings,
+with its limits preserved. No retail kernel was inspected.
 
 ## Sources and method
 
@@ -17,7 +18,7 @@ new host or guest assertions encode an unestablished structure.
   [593 module info](m2-module-info.md),
   [module names](t1-module-info-name.md), and the
   [retail session](console-2026-10-19.md).
-- Current `kernel/sys/compat/sce/sce_dynlib*.c` and `sce_dynlib.h`:
+- Before this title-result implementation, `kernel/sys/compat/sce/sce_dynlib*.c` and `sce_dynlib.h`:
   the 649 handler implements only 1, 2 and 8; object metadata contains
   `eh_frame_hdr`, its size and TLS initialization information. 608 leaves
   `eh_frame_addr` zero. 660 has no handler and remains UNIMPL.
@@ -149,13 +150,75 @@ within those particular userspace builds; they are not constants to
 return for other objects. Even handle 8193's observed name is
 `libkernel_sys.sprx` here, not the title runtime `libkernel.sprx`.
 
-The requested successful 660 layout remains unknown after the permitted
-READ. Accordingly, the explicit fallback applies: kernel behavior,
-contracts and tests remain unchanged. In particular, returning EINVAL
-for every 660 call would only imitate this rejected probe, and accepting
-an invented layout would not establish retail semantics. A later source
-must supply a real caller's accepted size and field use, or a successful
-retail measurement, before a structure assertion can be justified.
+## TMPS10054 title result and decisions
+
+**MEASURED:** the new [record](../../tests/experiments/t3_dynlib_649_660.expected)
+and [source](../../tests/experiments/t3_dynlib_649_660.c) describe retail
+11.008.001, with 31 loaded objects. The sampled objects are handle 0
+`eboot.bin`, 8193 **`libkernel.sprx`**, and 2 `libSceLibcInternal.sprx`.
+For all three, indexes 1/2/3/4/7/8 succeed and write exactly the eight-byte
+slot; 0/5/6/9 return EINVAL without modifying it. Guards are preserved.
+
+| 649 index | eboot.bin | libkernel.sprx | libSceLibcInternal.sprx | VM decision |
+|---|---|---|---|---|
+| 1 | own module +0x11a584 | own module +0 | own module +0 | init: load bias + DT_INIT |
+| 2 | own module +0x11a584 | own module +0x365f0 | own module +0xd3d50 | fini: load bias + DT_FINI |
+| 3 | own module +0x16cea8 | own module +0x4ce64 | own module +0x126e94 | unwind-header address |
+| 4 | own module +0x14a338 | own module +0x3c150 | own module +0xf9368 | decoded unwind-frame address |
+| 7 | raw word 0x57cde8, non-NULL | own module +0 | own module +0x142900 | TLS initialization address |
+| 8 | NULL | own module +0x58000 | own module +0x13c000 | module parameters; NULL for executable |
+
+Offsets above identify the measured builds only. **READ:** libkernel callers
+already establish 1/2/8's uses. The earlier userspace ELF comparisons identify
+3/4/7 as strong metadata matches, rather than new caller-derived meanings.
+**ASSUMED:** those matches are generalized to our modules. The base-valued
+init replies are DT_INIT tags with value 0 (libkernel and libSceLibcInternal
+11.00 both carry `DT_INIT 0x0`), so 649 returns the same load bias + DT_INIT
+and DT_FINI that 608 reports. An object without the tag gets NULL, as in 608;
+no record has such an object, and libkernel's LoadStart and StopUnload call
+the 649 value whenever it is non-NULL, so a base fallback would run the
+module's first function. Executable process parameters are not module
+parameters. No claim is made
+that the host executable's raw TLS word must fall in a mapped segment.
+
+**Decision / READ:** 649 now returns each object's init/fini, unwind header,
+bounded decoded frame pointer, TLS init and module parameters. The loader reads
+the first eight unwind-header bytes from its file snapshot and recognizes the
+observed version-1, signed-32-bit PC-relative encoding (`0x1b`). Decoding is
+relative to the encoded pointer's own address (header +4), and the result
+must lie inside that object's reported segments. 608 exposes the same decoded
+frame address. **ASSUMED fallback:** absent/short/malformed/unsupported unwind
+headers retain the previous zero frame answer; other encodings remain
+undecidable. No frame size is inferred. Other absent metadata retains its
+current zero answer. Loader and
+copying-fork object metadata stay per object; no retail address is hardcoded.
+
+**MEASURED 660:** all six calls (three handles, two passes each) use a
+`0x400`-byte buffer. Pass 0 is entirely `0xa5`; pass 1 writes the eight-byte
+size seed `0x1a8` at offset zero, leaving the remainder `0xa5`. Both return
+EINVAL (22), carry set, raw `0x16`, **zero changed bytes relative to input**,
+and intact guards. Every printed word remains its input, including the seed.
+There is **no successful size or output layout** in this record. The READ
+forwarding wrapper still provides no field consumer from which to derive one.
+
+**Decision:** install a partial 660 handler for the two measured seeds:
+EINVAL with no output, preserving the prior ENOSYS answer for other size
+words. A fault reading the seed uses native EFAULT (**ASSUMED**); handle/error
+precedence beyond these valid-handle samples is unmeasured. No successful
+structure, minimum length, flags behavior or extra fields are invented.
+The contract entries retain their orbdata syscall identities and explicitly
+cite the new record and sampled rows as MEASURED facts in comments.
+
+**Coverage:** the title-class `dynlib_test` checks every index 0–9 for each
+of its first three objects, and both complete `0x400`-byte 660 passes with
+guards. Init/fini are related to 608/base, unwind pointers to the object's
+segments and encoded header, TLS to 608, and module parameters to the module
+with a NULL executable result. Addresses and our module sizes are never
+compared with the retail literals. Missing metadata uses the documented
+fallback. Host tests run production handlers and decoder against independently
+constructed metadata, the retail success/error rows, signed/bounded pointer
+cases, exact output extents and the unmeasured-size ENOSYS fallback. Guest
+source was compiled, not executed in a VM.
 
 ## Requested local validation
 
@@ -163,7 +226,9 @@ No VM or console commands, `bd`, commits or remote operations were run.
 
 | Exact command | Result |
 |---|---|
-| `python3 -m unittest discover -s tests/orbis -p 'test_dynlib*.py' -v` | 8 passed, 0 failed, 0 skipped |
+| `python3 -m unittest discover -s tests/orbis -p 'test_dynlib*.py'` | 12 passed, 0 failed, 0 skipped |
+| `python3 -m unittest discover -s tests/orbis -p 'test_sce_*dynlib*.py'` | 18 passed, 0 failed, 1 skipped (`M2_FIXTURE_DIR` unset) |
+| `python3 -m unittest discover -s tests/orbis -p test_sce_module_info.py` | 6 passed, 0 failed, 0 skipped |
 | `python3 tools/contracts/contracts.py check` | PASS: 366 syscall records, 43 structures; 0 failures |
-| `python3 tests/vhost/build_nodraw.py --out /private/tmp/t3-dynlib-modules` | PASS: 2 modules (`orbis.ko`, `opgpu.ko`), 0 failures |
+| `python3 tests/vhost/build_nodraw.py --out /private/tmp/t3-final-modules` | PASS: 2 modules (`orbis/orbis.ko`, `opgpu/opgpu.ko`), 0 failures |
 | `git diff --check` | PASS, 0 whitespace errors |

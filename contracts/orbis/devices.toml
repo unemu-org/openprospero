@@ -1381,6 +1381,8 @@ fact = "read:libkernel_sys.sprx@11.00#0x1e520; SysCore 0x560a"
 
 [[device]]
 name = "dce"
+# MEASURED fact: tests/experiments/t3_dce_port_owner.expected#step1 port-open
+# Title port 0 rc 0 with ShellUI displaying; output 0xa5a5 is opaque.
 paths = ["/dev/dce"]
 class = "sony"
 status = "partial"

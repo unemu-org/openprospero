@@ -270,10 +270,20 @@ int main(void) {
  reply=true;jail_focus.focus[1][3]=(struct sce_hid_focus){1,{200}};a.title=false;b.title=true;
  struct orbis_graphics_file shell={0},game={0},foreign={0};
  assert(!orbis_dce_live_open(&shell,&ta,1));
- assert(!orbis_dce_live_open(&game,&tb,0));
+ shell.port[1].buffers=1;
+ assert(!dce_policy(shell.port[1].live)&&policy[3]==17&&policy[4]==1);
+ /* MEASURED TMPS10054: title port zero admits on its own fd with the
+  * system display already live. Also hold the same port in the shell;
+  * admission is independent of which output composition selects. */
+ uint64_t shell_handle=0,game_handle=0xa5a5;
+ struct orbis_dce_request open_port={.op=0,.c=(uint64_t)&shell_handle};
+ assert(!orbis_dce_ioctl(&shell,ORBIS_DCE_REQUEST,&open_port,&ta));
+ open_port.c=(uint64_t)&game_handle;
+ assert(!orbis_dce_ioctl(&game,ORBIS_DCE_REQUEST,&open_port,&tb));
+ assert(game.port[0].open&&shell.port[0].open&&game.port[0].live->image==&b);
+ assert(policy[3]==17&&policy[4]==1); /* Admission does not switch scanout. */
  struct thread foreign_td={&pb,&other_cred};
  assert(!orbis_dce_live_open(&foreign,&foreign_td,0));
- assert(!orbis_dce_live_open(&shell,&ta,0));
  shell.port[0].buffers=shell.port[1].buffers=game.port[0].buffers=foreign.port[0].buffers=1;
  ticks+=1000;
  assert(!dce_policy(shell.port[1].live)&&policy[2]==0&&policy[3]==18&&policy[4]==0);

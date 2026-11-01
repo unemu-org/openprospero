@@ -326,10 +326,6 @@ sys_orbis_get_self_auth_info(struct thread *td,
 	title = sp->title;
 	sx_sunlock(&sp->lock);
 	sce_proc_release(sp);
-	if (title) {
-		error = EPERM;
-		goto refused;
-	}
 	path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 	error = copyinstr(uap->path, path, MAXPATHLEN, NULL);
 	if (error != 0)
@@ -343,6 +339,11 @@ sys_orbis_get_self_auth_info(struct thread *td,
 	vp = nd.ni_vp;
 	if (vp->v_type != VREG)
 		error = EINVAL;
+	/* MEASURED title TMPS10054: namespace lookup and type precede refusal
+	 * (tests/experiments/t3_auth607_order.expected). No file read or output
+	 * copy is performed for a title, including a visible param.sfo. */
+	else if (title)
+		error = EPERM;
 	else
 		error = VOP_ACCESS(vp, VREAD, td->td_ucred, td);
 	if (error == 0) {

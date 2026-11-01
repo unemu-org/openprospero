@@ -1,0 +1,12 @@
+<118>run.begin t3_dce_port_owner
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.dceowner context title TMPS10054 own descriptors; no port-close in template
+<118>sce.dceowner open first rc 14 errno 0
+<118>sce.dceowner open second rc 15 errno 0
+<118>sce.dceowner step1 port-open rc 0 errno 0 raw 0x0 carry 0 output-handle 0xa5a5 subcmd 0 pad 0 handle 0x0 a 0x0 b 0x0 c-is-output 1 d 0x0
+<118>sce.dceowner request guards before a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 after a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.dceowner output guards before a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 after a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.dceowner close first rc 0 errno 0; close second rc 0 errno 0
+<118>sce.dceowner ABORT before step2: no matching port-close in probe template; both descriptor closes attempted; held-port comparison and retry SKIPPED; descriptor-close release semantics unmeasured
+<118>run.end t3_dce_port_owner

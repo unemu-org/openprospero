@@ -259,5 +259,6 @@
 #define	ORBIS_SYS_orbis_blockpool_map	654
 #define	ORBIS_SYS_orbis_blockpool_unmap	655
 #define	ORBIS_SYS_dynlib_get_list2	659
+#define	ORBIS_SYS_dynlib_get_info2	660
 #define	ORBIS_SYS_orbis_reserve_2mb_page	675
 #define	ORBIS_SYS_MAXSYSCALL	1024

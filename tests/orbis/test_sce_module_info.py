@@ -40,7 +40,7 @@ struct sce_obj {
  struct sce_module_segment segs[4];
  uint8_t fingerprint[20];
  uint64_t tls_init, tls_init_size, tls_size, tls_offset, tls_align;
- uint64_t init, fini, eh_frame_hdr, eh_frame_hdr_size;
+ uint64_t init, fini, eh_frame_hdr, eh_frame_hdr_size, eh_frame;
 };
 struct sce_aspace { int lock; TAILQ_HEAD(,sce_obj) objs; };
 struct sce_proc { struct sce_aspace *aspace; };

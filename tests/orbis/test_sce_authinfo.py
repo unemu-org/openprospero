@@ -247,6 +247,7 @@ int child(int dir, const char *name, int type) {
 int node(const char *path) { struct vnode *v = walk(path, 1); return (int)(v - vnodes); }
 void set_root(int idx) { prison.pr_root = &vnodes[idx]; }
 void make_file(int idx) { vnodes[idx].v_type = VREG; }
+void make_device(int idx) { vnodes[idx].v_type = 3; }
 void lower(int idx, int backing) { vnodes[idx].lower = &vnodes[backing]; }
 void lower_fail(int idx) { vnodes[idx].lower_error = EBADF; }
 void lower_missing(int idx) { vnodes[idx].lower_error = -1; }
@@ -709,6 +710,30 @@ class FileAuthinfo(AuthinfoHarness, unittest.TestCase):
         rc, raw = self.read_file(b'/system_ex/app/NPXS20001/eboot.bin')
         self.assertEqual((rc, raw), (0, words(DEFAULT) + b'\xa5' * 16))
         self.assertEqual(self.lib.retval(), 0)
+
+    def test_title_namespace_then_type_then_permission_without_read_or_copyout(self):
+        self.lib.exec_path(b'/unknown')
+        for path in (b'/app0/eboot.bin', b'/app0/sce_sys/param.sfo', b'/dev/null'):
+            node = self.lib.node(path)
+            self.lib.make_file(node)
+        # Fail access, header read and output copy if they are attempted.
+        self.lib.file_errors(errno.EACCES, errno.EIO, 1, 0)
+        for path, expected in (
+                (b'/app0/eboot.bin', errno.EPERM),
+                (b'/app0/sce_sys/param.sfo', errno.EPERM),  # visible VM content
+                (b'/app0', errno.EINVAL),
+                (b'/system/common/lib/libkernel.sprx', errno.ENOENT),
+                (b'/nonexistent', errno.ENOENT),
+                (None, errno.EFAULT), (b'x'*1024, 63)):
+            with self.subTest(path=path):
+                self.assertEqual(self.read_file(path), (expected, b'\xa5'*0x98))
+                self.assertEqual(self.lib.file_info(path, 1), expected)
+                self.assertEqual(self.lib.held(), 0)
+        # The double's non-VREG node also represents /dev/null's type check.
+        self.lib.make_device(self.lib.node(b'/dev/null'))
+        self.assertEqual(self.read_file(b'/dev/null'), (errno.EINVAL, b'\xa5'*0x98))
+        self.assertEqual(self.read_file(b'/app0/sce_sys/missing.sfo'),
+                         (errno.ENOENT, b'\xa5'*0x98))
 
     def test_refusals_preserve_output_log_and_release(self):
         self.lib.exec_path(b'/unknown')

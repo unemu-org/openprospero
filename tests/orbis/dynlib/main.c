@@ -180,6 +180,71 @@ static int info(int h, struct info_ex *ie)
 	return f ? -1 : 0;
 }
 
+/* Title record t3_dynlib_649_660.expected: check our own objects by
+ * metadata/relation, never the retail build's ASLR addresses or sizes. */
+static int in_module(const struct info_ex *ie, u64 address)
+{
+	for (unsigned i = 0; i < ie->segment_count && i < 4; i++)
+		if (address >= ie->segments[i].addr &&
+		    address - ie->segments[i].addr < ie->segments[i].size)
+			return 1;
+	return 0;
+}
+
+static void title_members(void)
+{
+	const u64 sentinel = 0xa5a5a5a5a5a5a5a5UL;
+	check(13, nhandles >= 3, "649 title samples three loaded objects\n");
+	for (unsigned m = 0; m < nhandles && m < 3; m++) {
+		struct info_ex ie;
+		int known = info(handles[m], &ie) == 0, f;
+		if (known && handles[m] == testmod_handle)
+			known = ie.segments[0].addr == testmod_base;
+		check(13, known, "649 sampled title object has 608 metadata\n");
+		if (!known) continue;
+		for (int index = 0; index < 10; index++) {
+			struct { u64 before, value, after; } b = {sentinel, sentinel, sentinel};
+			long r = sc(649, handles[m], index, (long)&b.value, 0, 0, 0, &f);
+			int ok = b.before == sentinel && b.after == sentinel;
+			if (index == 0 || index == 5 || index == 6 || index == 9)
+				ok &= f && r == 22 && b.value == sentinel;
+			else {
+				ok &= !f && r == 0;
+				if (index == 1 || index == 2) {
+					u64 expected = index == 1 ? ie.init_proc : ie.fini_proc;
+					ok &= b.value == expected && (!expected || in_module(&ie, expected));
+				} else if (index == 3 || index == 4) {
+					u64 expected = index == 3 ? ie.eh_frame_hdr_addr : ie.eh_frame_addr;
+					ok &= b.value == expected && (!expected || in_module(&ie, expected));
+					if (index == 4 && ie.eh_frame_hdr_size >= 8) {
+						const unsigned char *h = (const void *)ie.eh_frame_hdr_addr;
+						if (h[0] == 1 && h[1] == 0x1b)
+							ok &= b.value == (u64)(h + 4) + *(const int32_t *)(h + 4);
+					}
+				} else if (index == 7)
+					ok &= b.value == ie.tls_init_addr;
+				else if (handles[m] == 0)
+					ok &= b.value == 0; /* Module params exclude process params. */
+				else
+					ok &= b.value && in_module(&ie, b.value);
+			}
+			struct line l = {.n = 0}; put(&l, "649 title selector "); hex(&l, index);
+			end(&l);
+			check(13, ok, "649 title selector result kind relation and exact output extent\n");
+		}
+		for (unsigned pass = 0; pass < 2; pass++) {
+			struct { u64 before, out[0x400 / 8], after; } b;
+			memset(&b, 0xa5, sizeof b);
+			if (pass) b.out[0] = 0x1a8;
+			long r = sc(660, handles[m], (long)b.out, 0, 0, 0, 0, &f);
+			int ok = f && r == 22 && b.before == sentinel && b.after == sentinel;
+			for (unsigned i = 0; i < sizeof b.out / sizeof b.out[0]; i++)
+				ok &= b.out[i] == (pass && i == 0 ? 0x1a8 : sentinel);
+			check(13, ok, "660 measured title passes reject both seeds without writes\n");
+		}
+	}
+}
+
 static int bytes_equal(const void *a, const void *b, u64 n)
 {
 	const unsigned char *p = a, *q = b;
@@ -464,6 +529,7 @@ int main(void)
 		    "649 of libkernel returns its own module parameters\n");
 	}
 
+	title_members();
 	check(0, testmod_add(2, 3) == 1005, "testmod_add(2, 3) == 1005 (import by NID; DT_INIT ran once before)\n");
 	check(1, testmod_name_ok(), "module relocations: RELATIVE pointer and a JUMP_SLOT to its own export\n");
 	check(2, tls_value == 0x1234, "static TLS initialised from .tdata\n");

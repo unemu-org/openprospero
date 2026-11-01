@@ -35,7 +35,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 EXPERIMENT = "hello601"
 # Run in this order, each in its own process; hello601 first, as before.
-EXPERIMENTS = (EXPERIMENT, "t1_sonylib", "t1_mxcsr", "regmgr_library", "s22_ipmi")
+EXPERIMENTS = (EXPERIMENT, "t1_sonylib", "t1_mxcsr", "regmgr_library", "s22_ipmi",
+               "t3_auth607_order", "t3_dce_port_owner")
 
 
 def expected_path(experiment):
@@ -47,6 +48,10 @@ def run_check(experiment):
 
 
 def log_check(experiment):
+    if experiment == "t3_auth607_order":
+        return "T3 auth607: every title path follows namespace then type then refusal"
+    if experiment == "t3_dce_port_owner":
+        return "T3 DCE: title opens port zero on its own descriptor"
     if experiment == "t2_np_startup":
         return "NP title calibration: complete bounded main-entry/before/after phases"
     if experiment == "regmgr_library":
@@ -303,6 +308,64 @@ def log_problems(log, expected, experiment=EXPERIMENT):
     return problems, commit
 
 
+def retail_title_problems(log, experiment):
+    """Measured title rows, with fd numbers and namespace content kept local.
+
+    Deliberately no DCE handle assertion: retail returned an opaque 0xa5a5.
+    The complete raw guest log is retained as the sandbox visibility report.
+    """
+    problems = []
+    for marker in (f"<118>run.begin {experiment}", end_line(experiment), DONE):
+        if log.count(marker) != 1:
+            problems.append(f"missing or duplicate {marker}")
+    if DONE not in log[-2:]:
+        problems.append("incomplete title run")
+
+    def one(pattern):
+        matches = [m for line in log if (m := re.fullmatch(pattern, line))]
+        if len(matches) != 1:
+            problems.append(f"missing or duplicate row: {pattern}")
+            return None
+        return matches[0]
+
+    if experiment == "t3_auth607_order":
+        if sum(line.startswith("<118>sce.auth607 607 ") for line in log) != 6:
+            problems.append("expected exactly six 607 rows")
+        paths = (("/app0/eboot.bin", 1), ("/app0/sce_sys/param.sfo", None),
+                 ("/app0", 22), ("/dev/null", 22),
+                 ("/system/common/lib/libkernel.sprx", None), ("/nonexistent", 2))
+        for path, fixed in paths:
+            p = re.escape(path)
+            lookup = one(rf"<118>sce.auth607 lookup {p} open-readonly rc (-?\d+) errno (\d+)")
+            if lookup is None:
+                continue
+            fd, err = map(int, lookup.groups())
+            if fd >= 0:
+                if err or fixed == 2:
+                    problems.append(f"unexpected lookup success: {path}")
+                one(rf"<118>sce.auth607 lookup {p} close rc 0 errno 0")
+                expected = fixed if fixed is not None else 1
+            else:
+                if err != 2 or fixed not in (None, 2):
+                    problems.append(f"unexpected lookup failure: {path}")
+                expected = 2
+            one(rf"<118>sce.auth607 607 {p} rc -1 errno {expected} raw {hex(expected)} "
+                r"carry 1 output-changed 0 changed-bytes 0 guards-ok 1")
+    elif experiment == "t3_dce_port_owner":
+        for descriptor in ("first", "second"):
+            one(rf"<118>sce.dceowner open {descriptor} rc \d+ errno 0")
+        one(r"<118>sce.dceowner step1 port-open rc 0 errno 0 raw 0x0 carry 0 "
+            r"output-handle 0x[0-9a-f]+ subcmd 0 pad 0 handle 0x0 a 0x0 b 0x0 c-is-output 1 d 0x0")
+        for kind in ("request", "output"):
+            one(rf"<118>sce.dceowner {kind} guards before " +
+                " ".join(["a5a5a5a5a5a5a5a5"] * 2) + " after " +
+                " ".join(["a5a5a5a5a5a5a5a5"] * 2))
+        one(r"<118>sce.dceowner close first rc 0 errno 0; close second rc 0 errno 0")
+    else:
+        raise ValueError(experiment)
+    return problems
+
+
 def check_title(r, title, rc_of, jexec, experiments=EXPERIMENTS):
     if title and title.get("calibration") == "t2_np_startup":
         experiments = ("t2_np_startup",)
@@ -354,6 +417,9 @@ def check_experiment(r, title, rc_of, jexec, experiment):
         r.check(log_check(experiment), all(log.count(line) == 1 for line in required)
                 and DONE in log[-2:] and not any("INCOMPLETE" in line or "guards 0" in line
                                                 for line in log), "\n".join(log))
+    elif experiment in ("t3_auth607_order", "t3_dce_port_owner"):
+        problems = retail_title_problems(log, experiment)
+        r.check(log_check(experiment), not problems, "; ".join(problems))
     elif expected.is_file():
         problems, commit = log_problems(log, expected.read_text(), experiment)
         r.check(log_check(experiment), not problems, "; ".join(problems))

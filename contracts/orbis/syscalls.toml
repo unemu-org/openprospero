@@ -2710,6 +2710,8 @@ status = "missing"
 [[syscall]]
 nr = 607
 name = "get_self_auth_info"
+# MEASURED fact: tests/experiments/t3_auth607_order.expected#607 (all six title paths)
+# Title: caller namespace lookup, non-regular EINVAL, then regular-file EPERM.
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1e90]"   # stub @0x1e90 (export p2xgfB-30g8)
 class = "sony"
 # READ ShellCore 11.00 +0x6825e0: (path, 0x88-byte authinfo); returns byte +0x38.
@@ -3055,10 +3057,14 @@ test = "tests/orbis/images/launch.c"
 [[syscall]]
 nr = 649
 name = "dynlib_get_obj_member"
+# MEASURED fact: tests/experiments/t3_dynlib_649_660.expected#649 h {0,8193,2} index 0..9
+# Success 1/2 init/fini (load bias + DT_INIT/DT_FINI, as 608; NULL without the
+# tag is ASSUMED: no record has such an object), 3/4 unwind header/frame,
+# 7 TLS init, 8 module param (NULL for exec); EINVAL 0/5/6/9, untouched output.
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2310]"   # dynlib_get_obj_member @0x2310: nr 649; READ: indexes 1 init, 2 fini, 8 module param
 class = "sony"
 proto = "int dynlib_get_obj_member(int handle, int index, _Out_ void **out);"
-status = "partial"   # other indexes EINVAL with a log line
+status = "partial"   # measured selectors; malformed/missing metadata policy remains assumed
 test = "tests/orbis/dynlib/main.c"
 
 [[syscall]]
@@ -3158,9 +3164,13 @@ test = "tests/orbis/dynlib/main.c"
 [[syscall]]
 nr = 660
 name = "dynlib_get_info2"
+# MEASURED fact: tests/experiments/t3_dynlib_649_660.expected#660 h {0,8193,2} pass {0,1}
+# 0x400-byte all-a5 and size-0x1a8 inputs: EINVAL, no writes. No accepted layout.
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2430]"   # stub @0x2430 (export nTc+tFajGqQ)
 class = "sony"
-status = "missing"
+proto = "int dynlib_get_info2(int handle, _Inout_ void *info);"
+status = "partial"   # measured rejections only; unmeasured sizes retain ENOSYS
+test = "tests/orbis/dynlib/main.c#660 measured title passes reject both seeds without writes"
 
 [[syscall]]
 nr = 661

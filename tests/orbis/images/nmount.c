@@ -68,7 +68,7 @@ static void pfs_create_case(const char *path, unsigned flags, unsigned mode)
         check(error(S(10,path,0,0),2),"PFS EINVAL leaves no file behind");
     }
 }
-static void pfs_create_test(const char *path)
+static void pfs_create_test(const char *self,const char *path)
 {
     static const unsigned modes[]={0400,0444,0600,0604,0606,0640,0644,
         0660,0664,0666,0700,0755,0777,0000};
@@ -76,9 +76,9 @@ static void pfs_create_test(const char *path)
         "0640","0644","0660","0664","0666","0700","0755","0777","0000"};
     static const unsigned flags[]={0x601,0x201,0x602,0x202};
     static const unsigned first_modes[]={0600,0666,0777};
-    /* 607 checks sp->title before touching either pointer: a system
-     * process would try copyinstr(1) and return EFAULT instead of EPERM. */
-    check(error(S(607,1,0,0),1),"PFS create probe uses title class");
+    /* 607 refuses a title its own visible regular file with EPERM before
+     * the output pointer; a system process would copy out to 0 (EFAULT). */
+    check(error(S(607,self,0,0),1),"PFS create probe uses title class");
     if(failures)return;
     out("PFS create matrix path ");out(path);out("\n");
     i64 mask=S(60,0,0,0);
@@ -238,7 +238,7 @@ int main(u64 *stack)
     const char *mode = stack[0] > 1 ? argv[1] : "title";
     if (equal(mode,"pfs-create")) {
         if(stack[0]!=3)return 1;
-        pfs_create_test(argv[2]);return failures;
+        pfs_create_test(argv[0],argv[2]);return failures;
     }
     if (equal(mode,"pfs")) return pfs_test(0);
     if (equal(mode,"pfs-prepare")) return pfs_test(1);

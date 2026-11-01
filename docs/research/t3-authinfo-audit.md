@@ -1,7 +1,7 @@
 # T3 authinfo audit (op-hdt.56)
 
-2026-11-01. Repository READ and host validation only; no VM, console or
-retail kernel inspection.
+2026-11-01. Repository READ, owner-supplied MEASURED retail results and host
+validation; no VM, console or retail kernel inspection by this worker.
 
 The authinfo guest group now stages our synthetic `authinfo.c` at all eleven
 S27 daemon paths already in the policy: NPXS21000, 21002, 21003, 21004,
@@ -30,15 +30,59 @@ have failed 610 queries and no executable path; they cannot supply a
 complete daemon exec profile. Existing service profiles skipped by the
 S27 source are covered by their separate T2 records. No policy is added.
 
-For 607, [M3 §5.2](m3-authinfo.md#52-607-get_self_auth_info--not-implemented)
-explicitly leaves the title sandbox namespace explanation open. Its
-experiment passes seven literal paths but does not check their visibility
-with stat/open or compare the same object inside and outside a sandbox.
-All seven A2 replies leave the buffer untouched: four system files,
-`/system` and the missing path return ENOENT; `/app0/eboot.bin` returns
-EPERM. [The later T2 READ](t2-fs-sandbox-type.md#implemented-scope-and-assumptions)
-establishes the pathname ABI from userspace, but labels the title refusal
-policy ASSUMED and does not establish retail lookup/permission ordering.
-Therefore the reason cannot be established by this READ. Per the task's
-fallback, 607 remains unchanged (EPERM for every title path); A2's six
-ENOENT cases remain a documented divergence, not passing guest assertions.
+## 607 title lookup order: retail result and implementation
+
+**MEASURED:** the new [title record](../../tests/experiments/t3_auth607_order.expected)
+and its [source](../../tests/experiments/t3_auth607_order.c) supersede the
+earlier fallback. TMPS10054, retail firmware 11.008.001, independently opens
+each path read-only before calling 607. All six replies leave the entire
+`0x88`-byte output and both guards untouched.
+
+| Path | Title's open | 607 |
+|---|---|---|
+| `/app0/eboot.bin` | success | EPERM (1) |
+| `/app0/sce_sys/param.sfo` | ENOENT (2) | ENOENT (2) |
+| `/app0` | success, directory | EINVAL (22) |
+| `/dev/null` | success, device | EINVAL (22) |
+| `/system/common/lib/libkernel.sprx` | ENOENT (2) | ENOENT (2) |
+| `/nonexistent` | ENOENT (2) | ENOENT (2) |
+
+**Decision / READ:** `sce_authinfo.c` now resolves the supplied path using
+the caller's native `namei` namespace, rejects a non-regular vnode with
+EINVAL, then refuses a title's regular file with EPERM. A title never
+reaches file access/header reads, policy selection or output copy. System
+processes retain their existing access, image-magic and file-policy behavior.
+The existing system guest checks remain in place; the title-only missing
+path check now expects ENOENT.
+
+**ASSUMED boundary:** the samples establish this order, not every possible
+namei error or permission case. Native lookup errors and symlink handling
+remain the adapter policy. The VM's own title sandbox decides visibility;
+607 does not hide named paths itself. In particular, a visible regular
+`/app0/sce_sys/param.sfo` returns **EPERM**, while an absent one returns
+**ENOENT**. The host test executes production 607 with a visible regular
+param.sfo and verifies EPERM, untouched output and no file read. This is
+the source-derived VM answer, not a VM measurement. A VM EPERM where retail
+returned ENOENT would be a sandbox-content difference, provided the VM's
+own open succeeds; ENOENT from 607 despite that visibility would be a 607
+difference. The same reasoning applies to a visible regular system library.
+
+**Guest coverage:** the gate's title steps now run `t3_auth607_order` as
+the experiment-host title. Its semantic oracle requires all six open and
+607 rows, successful closes, exact errors, carry/raw errno, unchanged
+output and guards. It derives the param.sfo and system-library expectations
+from that title's actual open results and retains every row in
+`runs/title-t3_auth607_order/opexp.log`. No guest was executed in this task,
+so actual VM visibility/result for param.sfo remains **unmeasured**.
+
+## Local validation
+
+| Exact command | Result |
+|---|---|
+| `python3 -m unittest discover -s tests/orbis -p test_sce_authinfo.py` | 20 passed, 0 failed, 0 skipped |
+| `python3 -m unittest discover -s tests/orbis -p test_title.py` | 23 passed, 0 failed, 0 skipped |
+| `python3 -m unittest discover -s tests/orbis -p '*fs_sandbox*.py'` | 2 passed, 0 failed, 0 skipped; guest image compiled |
+
+Shared contracts/module/whitespace checks are recorded in
+[the dynlib note](t3-dynlib-audit.md#requested-local-validation). No `bd`,
+commit, VM or console commands were run.
