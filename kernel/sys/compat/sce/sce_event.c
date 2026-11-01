@@ -23,9 +23,8 @@
  *    itself (tests/orbis/images/events.c).
  *
  * ASSUMED, not measured (tests/experiments/s03_*.c are the console checks):
- * that kernel-raised Sony events clear on delivery (EV_CLEAR); that a
- * failed change reports its errno in fflags as well as in data (libkernel's
- * sceKernelGetEventError reads fflags); the data layouts the posters use.
+ * that kernel-raised Sony events clear on delivery (EV_CLEAR), and the
+ * data layouts the posters use. Error events preserve fflags (S03 U4/U5).
  */
 
 #include <sys/param.h>
@@ -110,6 +109,18 @@ filt_sceattach(struct knote *kn)
 	if (curproc->p_sysent != sce_exec_sysvec ||
 	    (kn->kn_kevent.ext[0] >> 16) != SCE_EXT_MAGIC)
 		return (EINVAL);
+	if ((short)kn->kn_kevent.ext[0] == SCE_EVFILT_DISPLAY) {
+		/* s03_equeue_user.expected:33 (U5),
+		 * s03_equeue_gpu.app.expected:11 (G4). */
+		if (kn->kn_kevent.ext[1] == 0 ||
+		    kn->kn_kevent.ext[1] == 0x7fff000000000000ULL)
+			return (EBADF);
+		/* s03_equeue_gpu.app.expected:7,9 (G3, port 0).
+		 * Other ports/contexts are not established by this record. */
+		if (kn->kn_kevent.ext[1] == (6ULL << 48) ||
+		    kn->kn_kevent.ext[1] == (7ULL << 48))
+			return (EINVAL);
+	}
 	sp = sce_proc_get(curproc);
 	/* An inherited kqueue can outlive this image across exec. */
 	refcount_acquire(&sp->refs);
@@ -238,17 +249,24 @@ sce_kevent_in(const struct sce_kevent *s, struct kevent *k)
 	 * byte is 0 (GNM event ids, display type << 48 | port << 40), the
 	 * high-resolution timer a sign-extended 32-bit id (libkernel passes
 	 * an int). Anything else fails EINVAL rather than risk two Sony knotes
-	 * sharing one host knote.
+	 * sharing one host knote. The newly admitted -12 uses the same bound.
 	 */
-	if ((sce_kernel_raised(s->filter) && (s->ident >> 56) != 0) ||
+	/* s03_equeue_gpu.app.expected:11 (G4): pass the bad ident to attach
+	 * for EBADF. Its folded top byte (0x73) cannot collide with an
+	 * admitted ident. */
+	if (((sce_kernel_raised(s->filter) || s->filter == -12) &&
+	    (s->ident >> 56) != 0 &&
+	    !(s->filter == SCE_EVFILT_DISPLAY &&
+	    s->ident == 0x7fff000000000000ULL)) ||
 	    (s->filter == SCE_EVFILT_HRTIMER &&
 	    (int64_t)s->ident != (int32_t)s->ident)) {
 		k->filter = SHRT_MIN;
 		return (0);
 	}
-	if (s->filter != SCE_EVFILT_HRTIMER && !sce_kernel_raised(s->filter)) {
+	if (s->filter != SCE_EVFILT_HRTIMER && !sce_kernel_raised(s->filter) &&
+	    s->filter != -12) {
 		/*
-		 * -12, unknown Sony filters, positive values: kqueue_register
+		 * Unknown Sony filters, positive values: kqueue_register
 		 * fails them EINVAL; the error event shows the Sony filter.
 		 */
 		k->filter = SHRT_MIN;
@@ -276,6 +294,9 @@ sce_kevent_in(const struct sce_kevent *s, struct kevent *k)
 		}
 		return (0);
 	}
+	/* s03_equeue_user.expected:30-31 (U4): -12 is admitted without
+	 * an error or an initial event. Keep it distinct and idle; its source
+	 * and subsequent behavior are not measured. */
 	k->filter = SCE_EVFILT_HOST;
 	k->ident = sce_fold(s->ident, s->filter);
 	return (0);
@@ -318,8 +339,9 @@ sce_kevent_copyout(void *arg, struct kevent *kevp, int count)
 			s.filter = (short)kevp->ext[0];
 			s.ident = kevp->ext[1];
 		}
-		if ((s.flags & EV_ERROR) != 0)
-			s.fflags = (unsigned int)s.data;
+		/* s03_equeue_user.expected:29,33 and
+		 * s03_equeue_gpu.app.expected:7,9,11: errno is in data;
+		 * fflags stays zero for these zero-fflags changes. */
 		error = copyout(&s, a->eventlist, sizeof(s));
 		if (error != 0)
 			return (error);

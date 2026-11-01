@@ -48,6 +48,7 @@
 #define	ORBIS_SYS_orbis_munmap	73
 #define	ORBIS_SYS_orbis_mprotect	74
 #define	ORBIS_SYS_madvise	75
+#define	ORBIS_SYS_orbis_mincore	78
 #define	ORBIS_SYS_freebsd14_getgroups	79
 #define	ORBIS_SYS_getitimer	86
 #define	ORBIS_SYS_getdtablesize	89

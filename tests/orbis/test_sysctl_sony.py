@@ -21,6 +21,7 @@ SHIM = r"""
 #include <string.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include "compat/sce/sce_sysctl.h"
 #define CTL_MAXNAME 24
@@ -46,6 +47,17 @@ SHIM = r"""
 #define P_WEXIT 1
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define nitems(a) (sizeof(a)/sizeof((a)[0]))
+struct kinfo_proc { int ki_structsize; unsigned char pad[68]; int ki_pid;
+ unsigned char before_comm[0x1bf-76]; char ki_comm[20]; unsigned char rest[1088-0x1bf-20]; };
+#define M_TEMP 0
+#define M_WAITOK 0
+#undef bzero
+#define bzero(p,n) memset(p,0,n)
+#define arc4random_buf host_arc4random_buf
+static void *host_mallocarray(size_t n, size_t s) { return calloc(n,s); }
+static void host_free(void *p) { free(p); }
+#define mallocarray(n,s,t,f) host_mallocarray(n,s)
+#define free(p,t) host_free(p)
 struct sx { int locked; };
 struct sce_obj { uint32_t compiled_sdk_version; };
 struct sce_aspace { struct sx lock; struct sce_obj *static_exec, *exec; };
@@ -99,6 +111,7 @@ static int trace_printf(const char *fmt, ...) {
 }
 #define printf trace_printf
 static int next_error, next_calls;
+static int kinfo_error, kinfo_grow;
 static unsigned char rng_counter;
 static size_t rng_bytes;
 /* Distinct bytes on every call stand in for arc4random. */
@@ -160,6 +173,19 @@ static int kernel_sysctl(struct thread *td, int *name, unsigned int namelen,
   {{1,14,36},3,0}, {{1,14,41},3,0}, {{1,14,42},3,0}, {{1,20},2,0}, {{6,7},2,0}
  };
  (void)td; (void)flags;
+ if (namelen>=3 && name[0]==1 && name[1]==14 && (name[2]==1 || name[2]==8)) {
+  if ((name[2]==1 && namelen!=4) ||
+      (name[2]==8 && namelen!=3 && namelen!=4)) return EINVAL;
+  if (kinfo_error) return kinfo_error;
+  if (old && kinfo_grow) return ENOMEM;
+  struct kinfo_proc records[2]={
+   {.ki_structsize=1088,.ki_pid=10,.ki_comm="self"},
+   {.ki_structsize=1088,.ki_pid=20,.ki_comm="other"}};
+  size_t size=name[2]==1 ? sizeof(records[0]) : sizeof(records);
+  *retval=!old && name[2]==8 ? size+5*sizeof(records[0]) : size;
+  if (old) { assert(*oldlenp>=size); memcpy(old,records,size); }
+  return 0;
+ }
  next_calls++;
  if (next_error) return next_error;
  if (name[0]!=0 || (name[1]!=2 && name[1]!=7) || new || newlen) return EINVAL;
@@ -192,6 +218,7 @@ void reset(void) {
  rng_counter=0; rng_bytes=0;
  write_locks=0;
  trace_logs=0; trace_line[0]=0;
+ kinfo_error=kinfo_grow=0;
 }
 void policy(int err, int dying, int absent) {
  visibility=err; other_proc.p_flag=dying; if (absent) other_proc.state=NULL;
@@ -218,6 +245,7 @@ const char *last_trace(void) { return trace_line; }
 void next_policy(int error) { next_error=error; }
 int walked(void) { return next_calls; }
 size_t rng_drawn(void) { return rng_bytes; }
+void kinfo_policy(int error, int grow) { kinfo_error=error; kinfo_grow=grow; }
 """
 
 
@@ -250,7 +278,7 @@ class SonySysctl(unittest.TestCase):
 
     def invoke(self, mib, size=80, data=None, old=True, length=True, new=None, newlen=None):
         name = (C.c_int * len(mib))(*mib)
-        buf = C.create_string_buffer(b'\xa5' * 80)
+        buf = C.create_string_buffer(b'\xa5' * max(80, size + 1))
         n = C.c_size_t(size)
         ap = Args(name, len(mib), C.addressof(buf) if old else None,
                   C.pointer(n) if length else None,
@@ -261,6 +289,39 @@ class SonySysctl(unittest.TestCase):
             self.assertEqual(buf.raw[:len(data)], data)
             self.assertEqual(buf.raw[len(data)], 0xa5)
         return rc, n.value, buf.raw
+
+    def test_retail_process_record_stride_and_fields(self):
+        for node, count in ((1, 1), (8, 2)):
+            mib = [1, 14, node, 10 if node == 1 else 0]
+            rc, n, data = self.invoke(mib, size=3000)
+            self.assertEqual((rc, n), (0, count * 1096))
+            for i in range(count):
+                off = i * 1096
+                self.assertEqual(int.from_bytes(data[off:off+4], 'little'), 1096)
+                self.assertEqual(int.from_bytes(data[off+72:off+76], 'little'), 10*(i+1))
+                self.assertEqual(data[off+0x1bf:off+0x1bf+4], b'self' if i == 0 else b'othe')
+                self.assertEqual(data[off+1088:off+1096], bytes(8))
+            self.assertEqual(data[n], 0xa5)
+            self.assertEqual(self.invoke(mib, old=False)[:2],
+                             (0, (count + (5 if node == 8 else 0))*1096))
+            for size in (0, 1, 1095):
+                rc, n, short = self.invoke(mib, size=size)
+                self.assertEqual((rc, n, short[:size], short[size]),
+                                 (errno.ENOMEM, size, data[:size], 0xa5))
+        self.assertEqual(self.invoke([1,14,1])[0], errno.EINVAL)
+        self.assertEqual(self.invoke([1,14,8,0,0])[0], errno.EINVAL)
+        for error, grow, want in ((errno.ESRCH, 0, errno.ESRCH), (0, 1, errno.ENOMEM)):
+            self.lib.kinfo_policy(error, grow)
+            rc, n, data = self.invoke([1,14,8,0], size=3000)
+            self.assertEqual((rc, n, data[:3000]), (want, 3000, b'\xa5'*3000))
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_absent_thread_nodes_do_not_reach_native_handlers(self):
+        for node in (16, 17, 24):
+            for tail in ([], [10 if node == 17 else 0], [10, 0]):
+                for kwargs in ({}, {'old': False}, {'new': b'x'}):
+                    self.assertEqual(self.invoke([1,14,node]+tail, **kwargs)[0], errno.ENOENT)
+        self.assertEqual(self.lib.delegated(), 0)
 
     def test_openpsid_measured_sizes_and_no_partial_copy(self):
         identity = bytes(range(16))  # own test value, never a retail ID
@@ -744,6 +805,7 @@ class FreeBSDCompilation(unittest.TestCase):
                     ('kernel/sys/compat/sce/sce_sysctl.c',
                      ['-D_KERNEL', '-DKLD_MODULE', '-Wno-unused-parameter']),
                     ('tests/orbis/images/sysctl_sony.c', []),
+                    ('tests/orbis/images/fork_orbis.c', []),
                     ('tests/orbis/images/appinfo_write.c', []),
                     ('tests/orbis/images/openpsid.c', []),
                     ('tests/orbis/images/sysctl_sony_native.c', [])):

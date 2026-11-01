@@ -55,7 +55,8 @@ static int setup(void) {
     uint32_t attr[12]={2,0,0,0x80000000,0,1920,1920,1080,0,0,0,0};
     struct orbis_dce_buffer buffer={.handle=handle,.address=(u64)commands};
     if(!success(S(54,dce,ORBIS_DCE_ATTRIBUTE,attr))||!success(S(54,dce,ORBIS_DCE_BUFFER,&buffer))) return 0;
-    return add(kq,-13,(6UL<<48)|(1UL<<40),0xfeedbeef)&&add(kq,-13,6UL<<48,0xbad)&&
+    /* Unmatched synthetic port 2 stays idle; retail app G3 rejects port 0. */
+    return add(kq,-13,(6UL<<48)|(1UL<<40),0xfeedbeef)&&add(kq,-13,(6UL<<48)|(2UL<<40),0xbad)&&
         add(kq,-14,0x41,0x1234)&&add(vkq,-13,(7UL<<48)|(1UL<<40),0x5678);
 }
 static void packets(unsigned interrupt) {

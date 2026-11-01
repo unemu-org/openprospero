@@ -18,6 +18,7 @@
 #define EVFILT_SENDFILE (-12)
 #define EV_ADD 1
 #define EV_CLEAR 0x20
+#define EV_ERROR 0x4000
 #define NOTE_NSECONDS 4
 #define EVENT_REGISTER 1
 #define EVENT_PROCESS 2
@@ -75,6 +76,9 @@ static int copyin(const void *s, void *d, size_t n) {
     if ((uintptr_t)s < 4096) return EFAULT;
     memcpy(d, s, n); return 0;
 }
+static int copyout(const void *s, void *d, size_t n) {
+    memcpy(d, s, n); return 0;
+}
 
 #ifndef MIN
 #define MIN(a,b) ((a)<(b)?(a):(b))
@@ -82,3 +86,4 @@ static int copyin(const void *s, void *d, size_t n) {
 
 #define SDT_PROVIDER_DECLARE(...)
 #define SDT_PROBE_DEFINE3(...)
+#define SDT_PROBE3(...)

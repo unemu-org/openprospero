@@ -47,6 +47,12 @@ def pair_ok(out, mode, rc_of):
                 'ipmi stale KID returns ENOENT', 'ipmi missing name timeout EAGAIN'}
     if mode == 'normal' and 'ipmi 0x10 diagnostic event' not in got:
         return False
+    if mode == 'normal':
+        for name in ('ipmi S22 create size 24',
+                     'ipmi S22 raw getter userData', 'ipmi S22 destroy size 24 client',
+                     'ipmi S22 create size 23', 'ipmi S22 destroy size 23 client'):
+            if got.count(name) != 1:
+                return False
     if mode.startswith('step2-'):
         if out.splitlines().count('IPMI-CONNECT-RETURNED') != 1:
             return False

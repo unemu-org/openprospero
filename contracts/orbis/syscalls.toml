@@ -514,7 +514,16 @@ nr = 78
 name = "mincore"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa50]"   # stub @0xa50 (export +hFjyohmOU0)
 class = "adapter"
-status = "missing"
+overrides_freebsd = true
+override_reason = "16 KiB vector stride measured by m2_s07_mincore.expected; native mincore bits aggregated per Sony page"
+proto = "int orbis_mincore(_In_ const void *addr, size_t len, _Out_ char *vec);"
+status = "partial"
+# MEASURED: rc=0/CF=0; lengths 32/4/16 KiB write 2/1/1 bytes;
+# first 4 KiB touched => 0x1f, untouched Sony page => 0x00; sentinels retained.
+# ASSUMED: widen ranges to 16 KiB, OR the five native residency/reference/
+# modified bits over four subpages, omit native superpage bits, native errors.
+# Retail does not distinguish OR from first-subpage/whole-page reporting.
+test = "tests/orbis/run.py#S07 mincore matches retail vector lengths and bytes"
 
 [[syscall]]
 nr = 79

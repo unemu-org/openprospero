@@ -343,6 +343,15 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
+	/* orbis_mincore */
+	case 78: {
+		struct orbis_mincore_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* const void * */
+		uarg[a++] = p->len; /* size_t */
+		uarg[a++] = (intptr_t)p->vec; /* char * */
+		*n_args = 3;
+		break;
+	}
 	/* getitimer */
 	case 86: {
 		struct getitimer_args *p = params;
@@ -2526,6 +2535,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_mincore */
+	case 78:
+		switch (ndx) {
+		case 0:
+			p = "userland const void *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		case 2:
+			p = "userland char *";
 			break;
 		default:
 			break;
@@ -5529,6 +5554,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* madvise */
 	case 75:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_mincore */
+	case 78:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

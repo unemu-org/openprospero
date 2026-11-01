@@ -1,5 +1,32 @@
 /* Own Orbis client, launched independently from ipmi_server by run.py. */
 #include "ipmi_test.h"
+/* Retail S22: tests/experiments/s22_ipmi{,_err_size}.app.expected.
+ * These clients need no server or connection; KIDs remain opaque. */
+static void s22_client_facts(void)
+{
+    for(unsigned size=24;size>=23;size--) {
+        struct sce_ipmi_client_config cfg=client_config();
+        u64 object=0;
+        struct sce_ipmi_create create={PTR(&object),PTR("OpS22Echo"),PTR(&cfg)};
+        int kid=SENTINEL,f;
+        i64 rc=sc6(622,2,-1,PTR(&kid),PTR(&create),size,COOKIE,&f);
+        check(!f && rc==0 && kid>=0 && kid!=SENTINEL,
+            size==24 ? "ipmi S22 create size 24" : "ipmi S22 create size 23");
+        if(f || rc || kid<0 || kid==SENTINEL)return;
+        if(size==24) {
+            u64 value=~0UL,dest=PTR(&value);
+            int result=SENTINEL;
+            rc=sc6(622,0x467,kid,PTR(&result),PTR(&dest),8,COOKIE,&f);
+            check(!f && rc==0 && result==0 && value==0x22552255,
+                "ipmi S22 raw getter userData");
+        }
+        int result=SENTINEL;
+        rc=sc6(622,3,kid,PTR(&result),0,0,COOKIE,&f);
+        check(!f && rc==0 && result==0,
+            size==24 ? "ipmi S22 destroy size 24 client" : "ipmi S22 destroy size 23 client");
+        if(f || rc || result)return;
+    }
+}
 static unsigned char destroy_stack[32768] __attribute__((aligned(16384)));
 static volatile i64 destroy_ctid,destroy_ptid;
 static unsigned destroy_done;
@@ -20,6 +47,10 @@ int main(u64 *stack)
     int kid,r,hs=SENTINEL,error;
     uint32_t timeout=2000000;
     struct sce_ipmi_connect connect={0,0,PTR(&hs),PTR(&timeout)};
+    if(is(mode,"normal")) {
+        s22_client_facts();
+        if(fails)return fails;
+    }
     if(is(mode,"signal-connect")) {
         enable_signal(); kid=make_client("OpMissingIPMI");
         connect.timeout=0; out("IPMI-WAITING\n");

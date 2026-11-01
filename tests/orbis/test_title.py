@@ -114,6 +114,15 @@ class Staging(unittest.TestCase):
                 self.assertTrue((extra / "root/title/system" / f).is_file(), f)
             self.assertFalse((extra / "system/common/lib/libkernel.sprx").exists())
 
+    def test_stage_preserves_a_contrary_vsh_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            fw, app, out = self.fixture(d)
+            contrary = fw / "system/vsh/sce_module/libScePlayGoDev.prx"
+            contrary.parent.mkdir(parents=True)
+            contrary.write_text("test fixture")
+            title_guest.stage(out, {"OP_PS4_FW": str(fw), "OP_TITLE_APP": str(app)}, d)
+            self.assertTrue((out / "extra/root/title/system/vsh/sce_module/libScePlayGoDev.prx").is_file())
+
     def test_kit_build_uses_the_readme_steps_outside_the_repository(self):
         with tempfile.TemporaryDirectory() as d:
             fw, app, out = self.fixture(d)
@@ -162,10 +171,13 @@ class Step(unittest.TestCase):
         for plan in (staged, absent):
             self.assertEqual(run.select_groups(["title"], plan, records), {"setup", "title"})
 
-    def guest(self, log, alive=1, done=1):
+    def guest(self, log, alive=1, done=1, listing=None):
+        if listing is None:
+            listing = Path(run.REPO, title_guest.FIRMWARE_EXPECTED).read_text().splitlines()
         return "\n".join(["title-swap-rc=0", "title-dtrace-waited=1", "title-waited=12",
                           f"title-done={done}", f"title-alive={alive}", "title-status=143",
                           "title-left=0"] + [f"title-log: {x}" for x in log]
+                         + [f"title-libs: {x}" for x in listing]
                          + ["title-dt: #532 = -1 errno 78", "title-restore-rc=0", ""])
 
     def checks(self, out, title=None, experiments=(title_guest.EXPERIMENT,)):
@@ -182,7 +194,7 @@ class Step(unittest.TestCase):
 
     def test_check_passes_on_run16_and_fails_closed(self):
         r = self.checks(self.guest(RUN16))
-        self.assertEqual([ok for _, ok, _ in r.results], [True, True])
+        self.assertEqual([ok for _, ok, _ in r.results], [True, True, True])
         for out in (self.guest(RUN16, alive=0), self.guest(RUN16, done=0),
                     self.guest(RUN16).replace("title-restore-rc=0", "title-restore-rc=1")):
             self.assertFalse(self.checks(out).results[0][1])
@@ -193,8 +205,46 @@ class Step(unittest.TestCase):
                         title_guest.EXPERIMENTS)
         self.assertEqual(r.results, [])
         self.assertEqual([x[1] for x in r.skipped],
-                         ["OP_PS4_FW is not set"] * 2 * len(title_guest.EXPERIMENTS))
+                         ["OP_PS4_FW is not set"] * (2 * len(title_guest.EXPERIMENTS) + 1))
         self.assertNotIn(("tests/orbis/run.py", title_guest.RUN_CHECK), r.passed)
+
+    def test_firmware_oracle_fails_on_missing_extra_or_changed_listing(self):
+        expected = Path(run.REPO, title_guest.FIRMWARE_EXPECTED).read_text().splitlines()
+        for listing in ([], expected[1:], expected + [expected[0]],
+                        [x.replace("errno 2", "exists") for x in expected],
+                        [x.replace("entries 440", "entries 441") for x in expected]):
+            r = self.checks(self.guest(RUN16, listing=listing))
+            self.assertEqual(r.results[2][:2], (title_guest.FIRMWARE_CHECK, False))
+        self.assertFalse(title_guest.firmware_problems(list(reversed(expected))))
+
+    def test_firmware_command_reads_the_staged_names_and_counts(self):
+        with tempfile.TemporaryDirectory() as d:
+            system = Path(d, "system")
+            common, private = system / "common/lib", system / "priv/lib"
+            for directory, count in ((common, 438), (private, 23)):
+                directory.mkdir(parents=True)
+                for n in range(count):
+                    (directory / f"module{n}.sprx").touch()
+            for n, name in enumerate(("libScePlayGo.sprx", "libScePlayGoDialog.sprx")):
+                (common / f"module{n}.sprx").rename(common / name)
+            script = title_guest.firmware_command().replace("/system/", str(system) + "/")
+
+            def problems():
+                out = subprocess.run(["sh", "-c", script], check=True,
+                                     capture_output=True, text=True).stdout
+                listing = title_guest.lines(out.replace(str(system), "/system"), "libs")
+                return title_guest.firmware_problems(listing)
+
+            self.assertFalse(problems())
+            missing = common / "libScePerf.sprx"
+            missing.touch()
+            self.assertTrue(problems())
+            missing.unlink()
+            (common / "module2.sprx").rename(common / "libScePerf.sprx")
+            self.assertTrue(problems())  # same entry count, contrary filtered name
+            (common / "libScePerf.sprx").rename(common / "module2.sprx")
+            (system / "vsh/sce_module").mkdir(parents=True)
+            self.assertTrue(problems())
 
     def test_every_experiment_has_its_own_step_and_checks(self):
         cmds = []
@@ -210,6 +260,30 @@ class Step(unittest.TestCase):
         for name in title_guest.EXPERIMENTS:
             self.assertIn(title_guest.run_check(name), names)
             self.assertIn(title_guest.log_check(name), names)
+
+    def test_s22_ipmi_requires_retail_stub_result_and_completed_run(self):
+        good = Path(run.REPO, title_guest.expected_path("s22_ipmi")).read_text().splitlines()
+        good.insert(len(good)-1, title_guest.DONE)
+        cases = [(good, True)]
+        for before, after in (("stub getter rc 0", "stub getter rc -1"),
+                              ("errno 0 result 0x0 userData", "errno 2 result 0x0 userData"),
+                              ("result 0x0 userData", "result 0x1 userData"),
+                              ("userData 0x22552255", "userData 0xffffffffffffffff"),
+                              ("complete 1; worker joined", "complete 0; worker joined")):
+            cases.append(([line.replace(before, after) for line in good], False))
+        for required in ("<118>run.begin s22_ipmi", "<118>run.end s22_ipmi", title_guest.DONE,
+                         "<118>run.call ipmi.getter.00000003 ipmimgr_call",
+                         "<118>sce.s22 stub getter rc 0 errno 0 result 0x0 userData 0x22552255"):
+            cases.extend([([line for line in good if line != required], False),
+                          (good[:-1]+[required]+good[-1:], False)])
+        cases.extend([(good[:-1]+["<118>sce.s22 INCOMPLETE failed"]+good[-1:], False),
+                      ([line.replace("guards 1", "guards 0") for line in good], False)])
+        for log, want in cases:
+            r = run.Run(None)
+            r.sh = lambda cmd, timeout=600: self.guest(log)
+            with contextlib.redirect_stdout(io.StringIO()):
+                title_guest.check_experiment(r, {"staged": True}, run.rc_of, run.J, "s22_ipmi")
+            self.assertEqual(r.results[1][1], want, log)
 
     def test_regmgr_policy_oracle_requires_complete_unique_success(self):
         with open(Path(run.REPO, "runtime/policies/regmgr.toml"), "rb") as policy_file:

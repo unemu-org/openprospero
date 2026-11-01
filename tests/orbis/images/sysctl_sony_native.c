@@ -52,5 +52,12 @@ int main(long *ap)
         isolated &= f && rc == 2;
     }
     out(isolated ? "ok   native boot-mode names and private OIDs remain absent\n" : "FAIL native boot-mode isolation\n");
-    return !found || !named || !isolated || !auxv;
+    mib[2] = 17; len = sizeof(buf);
+    rc = sc6(202, (i64)mib, 4, (i64)buf, (i64)&len, 0, 0, &f);
+    int threads = !f && rc == 0 && len >= 1088 && len % 1088 == 0 && *(int *)buf == 1088;
+    mib[2] = 24; len = 0;
+    rc = sc6(202, (i64)mib, 3, 0, (i64)&len, 0, 0, &f);
+    threads &= !f && rc == 0 && len > 0 && len % 1088 == 0;
+    out(threads ? "ok   native thread nodes 17/24 retain 1088-byte records\n" : "FAIL native thread nodes\n");
+    return !found || !named || !isolated || !auxv || !threads;
 }

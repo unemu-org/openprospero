@@ -25,6 +25,7 @@
 #define F_HRTIMER (-15)
 
 #define ENOENT 2
+#define EBADF 9
 
 struct kev {
     u64 ident;
@@ -71,6 +72,74 @@ static i64 wait(int kq, struct kev *out_, int n, i64 nsec, int *f)
 {
     struct ts t = { nsec / 1000000000, nsec % 1000000000 };
     return sc6(NR_KEVENT, kq, 0, 0, (i64)out_, n, (i64)&t, f);
+}
+
+static int event_is(const struct kev *e, u64 ident, short filter, unsigned short flags,
+                    i64 data, u64 udata)
+{
+    return e->ident == ident && e->filter == filter && e->flags == flags &&
+        e->fflags == 0 && e->data == data && e->udata == udata;
+}
+
+static void error_event(int kq, u64 ident, short filter, u64 udata, int error, const char *what)
+{
+    struct kev k, e;
+    struct ts zero = { 0, 0 };
+    int f;
+    set(&k, ident, filter, EV_ADD, 0, 0, udata);
+    i64 r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)&e, 1, (i64)&zero, &f);
+    check(!f && r == 1 && event_is(&e, ident, filter, EV_ERROR, error, udata), what);
+}
+
+/* Reproduce the registrations and quiet waits in s03_equeue_gpu.app.expected,
+ * lines 4-17. The host app has not opened VideoOut or submitted GPU work. */
+static void retail_gpu(void)
+{
+    struct kev k, e[8];
+    struct ts zero = { 0, 0 };
+    int f, kq;
+    i64 r = sc6(NR_KQUEUE, 0, 0, 0, 0, 0, 0, &f);
+    kq = (int)r;
+    check(!f && r >= 0, "retail G1 kqueue");
+    set(&k, 0x40, F_GRAPHICS, EV_ADD, 0, 0x40, 0x14);
+    r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 1, (i64)&zero, &f);
+    check(!f && r == 0, "retail app G2 graphics 0x40 accepted without error event");
+    error_event(kq, 6ULL << 48, F_DISPLAY, 0x16, EINVAL,
+                "retail app G3 flip port 0: EV_ERROR EINVAL, fflags 0");
+    error_event(kq, 7ULL << 48, F_DISPLAY, 0x17, EINVAL,
+                "retail app G3 vblank port 0: EV_ERROR EINVAL, fflags 0");
+    error_event(kq, 0x7fff000000000000ULL, F_DISPLAY, 0x1f, EBADF,
+                "retail app G4 unknown display type: EV_ERROR EBADF, fflags 0");
+    set(&k, 0, -20, EV_ADD, 0, 0, 0x20);
+    r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 1, (i64)&zero, &f);
+    check(!f && r == 0, "retail app G5 GPU exception accepted without event");
+    set(&k, 0, -23, EV_ADD, 0, 0, 0x23);
+    r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 1, (i64)&zero, &f);
+    check(!f && r == 0, "retail app G5 cpumode accepted without event");
+    for (int i = 0; i < 3; i++) {
+        r = wait(kq, e, 8, 200000000, &f);
+        check(!f && r == 0, "retail app G6 200 ms wait has no events");
+    }
+    r = sc6(NR_CLOSE, kq, 0, 0, 0, 0, 0, &f);
+    check(!f && r == 0, "retail app close");
+}
+
+/* U4/U5 use a queue with user 7 still level-triggered, as in the source.
+ * In particular, -12 must return that user event, not a change error.
+ * s03_equeue_user.expected:28-33. */
+static void retail_user_errors(int kq)
+{
+    struct kev k, e;
+    struct ts zero = { 0, 0 };
+    int f;
+    error_event(kq, 3, -30, 0, EINVAL,
+                "retail U4 unknown filter -30: EV_ERROR EINVAL, fflags 0");
+    set(&k, 3, -12, EV_ADD, 0, 0, 0);
+    i64 r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)&e, 1, (i64)&zero, &f);
+    check(!f && r == 1 && event_is(&e, 7, F_USER, 0, 0, 0x1234),
+          "retail U4 filter -12: pending user 7, no EV_ERROR");
+    error_event(kq, 0, F_DISPLAY, 0, EBADF,
+                "retail U5 display ident 0: EV_ERROR EBADF, fflags 0");
 }
 
 static int oid[8];
@@ -159,7 +228,7 @@ static void filter19(int kq)
     set(&k, 1ULL << 56, -19, EV_ADD, 0, 16, 123);
     r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 1, (i64)&zero, &f);
     check(!f && r == 1 && (e[0].flags & EV_ERROR) && e[0].filter == -19 &&
-              e[0].ident == (1ULL << 56) && e[0].data == EINVAL && e[0].fflags == EINVAL,
+              e[0].ident == (1ULL << 56) && e[0].data == EINVAL && e[0].fflags == 0,
           "filter19 rejects folded-ident collision with Sony error identity");
     for (int i = 0; i < 2; i++) sc6(NR_CLOSE, pair[i], 0, 0, 0, 0, 0, &f);
     sc6(NR_CLOSE, mbus, 0, 0, 0, 0, 0, &f);
@@ -173,6 +242,8 @@ int main(void)
     struct { i64 sec; u64 frac; } bt = { 0, 0x4189374BC6A7EFULL }; /* 1 ms as a bintime fraction */
     int f, kq;
     i64 r;
+
+    retail_gpu();
 
     oidlen = sizeof(oid);
     r = sc6(NR_SYSCTL, (i64)mib, 2, (i64)oid, (i64)&oidlen, (i64)name, sizeof(name) - 1, &f);
@@ -216,12 +287,16 @@ int main(void)
                   e[0].ident + e[1].ident == 15,
               "363 kevent: two events in a 160-byte buffer, the second at offset 32, nothing written from 64 on");
     }
-    check(!f && r == 2 && e[0].filter == F_USER && e[1].filter == F_USER &&
-              ((e[0].ident == 7 && e[0].udata == 0x1234) || (e[1].ident == 7 && e[1].udata == 0x1234)) &&
-              ((e[0].ident == 8 && e[0].udata == 0x5678) || (e[1].ident == 8 && e[1].udata == 0x5678)),
-          "both delivered with the trigger's udata");
+    check(!f && r == 2 &&
+              ((event_is(&e[0], 7, F_USER, 0, 0, 0x1234) &&
+                event_is(&e[1], 8, F_USER, EV_CLEAR, 0, 0x5678)) ||
+               (event_is(&e[1], 7, F_USER, 0, 0, 0x1234) &&
+                event_is(&e[0], 8, F_USER, EV_CLEAR, 0, 0x5678))),
+          "retail U2 user and edge events: exact flags, fflags, data and trigger udata");
     r = wait(kq, e, 4, 0, &f);
-    check(!f && r == 1 && e[0].ident == 7, "level event 7 stays, edge event 8 cleared");
+    check(!f && r == 1 && event_is(&e[0], 7, F_USER, 0, 0, 0x1234),
+          "retail U2 level event 7 stays, edge event 8 cleared");
+    retail_user_errors(kq);
     set(&k, 7, F_USER, EV_DELETE, 0, 0, 0);
     r = change(kq, &k, &f);
     set(&k, 8, F_USER, EV_DELETE, 0, 0, 0);
@@ -229,32 +304,52 @@ int main(void)
     check(!f && r == 0, "delete user events");
 
     /* Timers: EVFILT_TIMER in ms (0x1af10) and Sony's -15 (0x1b020), same ident. */
-    set(&k, 1, F_TIMER, EV_ADD | EV_ONESHOT, 0, 1, 0x71);
+    set(&k, 1, F_TIMER, EV_ADD, 0, 1, 0x71);
     r = change(kq, &k, &f);
     check(!f && r == 0, "add timer 1 ms, ident 1");
     set(&k, 1, F_HRTIMER, EV_ADD | EV_ONESHOT, 0, (i64)&bt, 0x72);
     r = change(kq, &k, &f);
     check(!f && r == 0, "add Sony high-resolution timer (-15, bintime), ident 1");
     e[0].filter = e[1].filter = 0;
+    int timer_deleted = 0, timer_cleanup_ok = 1;
     r = wait(kq, e, 4, 1000000000, &f);
     if (!f && r == 1) {
+        /* Stop a delivered periodic timer before waiting for the other
+         * source, so a second expiration cannot replace the HR result. */
+        if (e[0].filter == F_TIMER) {
+            int df;
+            set(&k, 1, F_TIMER, EV_DELETE, 0, 0, 0);
+            i64 dr = change(kq, &k, &df);
+            timer_deleted = 1;
+            timer_cleanup_ok = !df && dr == 0;
+        }
         i64 r2 = wait(kq, e + 1, 3, 1000000000, &f);
         r += r2;
     }
-    check(!f && r == 2 &&
-              ((e[0].filter == F_TIMER && e[1].filter == F_HRTIMER && e[1].udata == 0x72) ||
-               (e[1].filter == F_TIMER && e[0].filter == F_HRTIMER && e[0].udata == 0x72)) &&
-              e[0].ident == 1 && e[1].ident == 1,
-          "both timers fire; -15 comes back as -15 with its ident and udata");
+    /* U3's periodic data=7 is the expiration count at observation time,
+     * not a fixed ABI value. Check a positive count and the exact fields.
+     * s03_equeue_user.expected:26-27. */
+    int ti = e[0].filter == F_TIMER ? 0 : 1, hi = 1 - ti;
+    check(!f && r == 2 && e[ti].data > 0 &&
+              event_is(&e[ti], 1, F_TIMER, EV_CLEAR, e[ti].data, 0x71) &&
+              event_is(&e[hi], 1, F_HRTIMER, EV_CLEAR | EV_ONESHOT, 1, 0x72),
+          "retail U3 both timers: exact filters, flags, fflags, ident and udata");
+    if (!timer_deleted) {
+        set(&k, 1, F_TIMER, EV_DELETE, 0, 0, 0);
+        r = change(kq, &k, &f);
+        timer_cleanup_ok = !f && r == 0;
+    }
+    check(timer_cleanup_ok, "delete periodic timer before synthetic posts");
 
     /* Kernel-raised Sony filters: sceGnmAddEqEvent (-14, ident = data = id) and
      * sceVideoOutAddFlipEvent (-13, ident = 6 << 48 | port << 40). */
     set(&k, 0x40, F_GRAPHICS, EV_ADD, 0, 0x40, 0xabc);
     r = change(kq, &k, &f);
     check(!f && r == 0, "add graphics event 0x40 (-14)");
-    set(&k, 0x6000000000000ULL, F_DISPLAY, EV_ADD, 0, 0, 0xdef);
+    /* Synthetic posts use port 1; retail app G3 rejects port 0 above. */
+    set(&k, 0x6010000000000ULL, F_DISPLAY, EV_ADD, 0, 0, 0xdef);
     r = change(kq, &k, &f);
-    check(!f && r == 0, "add display flip event (-13)");
+    check(!f && r == 0, "add synthetic display flip event (-13), port 1");
     set(&k, 0x40, F_DISPLAY, EV_ADD, 0, 0, 0xd40);
     r = change(kq, &k, &f);
     check(!f && r == 0, "add display event with ident 0x40: a second knote, not the graphics one");
@@ -270,26 +365,15 @@ int main(void)
     r = wait(kq, e, 4, 0, &f);
     check(!f && r == 0, "graphics event cleared on delivery");
 
-    r = post(F_DISPLAY, 0x6000000000000ULL, 0x5301000 | 0x1000, &f);
+    r = post(F_DISPLAY, 0x6010000000000ULL, 0x5301000 | 0x1000, &f);
     check(!f && r == 0, "post display flip");
     r = wait(kq, e, 4, 0, &f);
-    check(!f && r == 1 && e[0].filter == F_DISPLAY && e[0].ident == 0x6000000000000ULL &&
+    check(!f && r == 1 && e[0].filter == F_DISPLAY && e[0].ident == 0x6010000000000ULL &&
               e[0].udata == 0xdef,
           "display event: filter -13, its ident and udata");
 
     r = post(F_GRAPHICS, 0x41, 1, &f);
     check(f && r == ENOENT, "post to an ident nobody registered fails ENOENT");
-
-    /* Errors come back as EV_ERROR events with the Sony filter. */
-    set(&k, 3, -30, EV_ADD, 0, 0, 0);
-    r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 1, 0, &f);
-    check(!f && r == 1 && (e[0].flags & EV_ERROR) && e[0].data == EINVAL && e[0].fflags == EINVAL &&
-              e[0].filter == -30 && e[0].ident == 3,
-          "unknown filter -30: EV_ERROR EINVAL, error also in fflags");
-    set(&k, 3, -12, EV_ADD, 0, 0, 0);
-    r = sc6(NR_KEVENT, kq, (i64)&k, 1, (i64)e, 1, 0, &f);
-    check(!f && r == 1 && (e[0].flags & EV_ERROR) && e[0].data == EINVAL && e[0].filter == -12,
-          "filter -12 (our host slot) is not reachable: EINVAL");
 
     set(&k, 0x40, F_GRAPHICS, EV_DELETE, 0, 0, 0);
     r = change(kq, &k, &f);

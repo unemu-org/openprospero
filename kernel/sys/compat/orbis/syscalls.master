@@ -321,7 +321,15 @@
 		    int behav
 		);
 	}
-76-78	AUE_NULL	UNIMPL	nosys
+76-77	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa50]
+78	AUE_MINCORE	STD {
+		int orbis_mincore(
+		    _In_ const void *addr,
+		    size_t len,
+		    _Out_ char *vec
+		);
+	}
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xa70]
 79	AUE_GETGROUPS	COMPAT14|NOPROTO {
 		int getgroups(

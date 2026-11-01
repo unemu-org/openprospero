@@ -1108,6 +1108,8 @@ def main():
         # S07: the page-granularity probes, the same payload the console runs.
         "pages16k": os.path.join(EXPERIMENTS, "pages16k.c"),
         "pages16k_unmap": os.path.join(EXPERIMENTS, "pages16k_unmap.c"),
+        "m2_s07_mincore": os.path.join(EXPERIMENTS, "m2_s07_mincore.c"),
+        "m2_s07_file_offset": os.path.join(EXPERIMENTS, "m2_s07_file_offset.c"),
     }
     manifest = {"toolchain": binp, "ps4abi_head": head, "payloads": {}}
     for name, src in payloads.items():

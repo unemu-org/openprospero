@@ -21,11 +21,21 @@ def normal_output(mode='normal'):
     if mode=='terminate':
         names += ['ipmi terminateConnection', 'ipmi A0 does not complete disconnect']
     if mode=='normal':
-        names += ['ipmi 0x10 diagnostic event']
+        names += ['ipmi 0x10 diagnostic event', 'ipmi S22 create size 24',
+                  'ipmi S22 raw getter userData', 'ipmi S22 destroy size 24 client',
+                  'ipmi S22 create size 23', 'ipmi S22 destroy size 23 client']
     return '\n'.join('ok   '+x for x in names)+'\nclient-rc=0\nserver-rc=0\n'
 
 
 class IPMIGuest(unittest.TestCase):
+    def test_normal_requires_each_s22_retail_observation_once(self):
+        out=normal_output()
+        self.assertTrue(guest.pair_ok(out,'normal',run.rc_of))
+        for line in out.splitlines():
+            if line.startswith('ok   ipmi S22 '):
+                self.assertFalse(guest.pair_ok(out.replace(line+'\n',''),'normal',run.rc_of))
+                self.assertFalse(guest.pair_ok(out+line+'\n','normal',run.rc_of))
+
     def test_c7_fatal_cases_require_real_process_status_and_preceding_success(self):
         for case,marker in ((12,'IPMI78-REPLIED'),(16,'IPMI78-WOKE')):
             names=['ipmi78 validated delivery']

@@ -15,6 +15,7 @@
 #include <sys/systm.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
+#include <sys/malloc.h>
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
@@ -23,6 +24,7 @@
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
+#include <sys/user.h>
 #include <machine/atomic.h>
 
 #include <compat/sce/sce.h>
@@ -33,6 +35,14 @@ _Static_assert(sizeof(struct orbis_sysctl_args) == sizeof(struct __sysctl_args),
     "orbis_sysctl_args is __sysctl_args");
 _Static_assert(sizeof(((struct sce_proc *)0)->appinfo) == 0x48,
     "S05 V2: appinfo is 72 bytes");
+
+/* MEASURED t2_syscore_threads: size, pid and comm offsets only. Keeping
+ * other native fields and adding a zero tail is ASSUMED, not a recovered
+ * Sony layout. See docs/research/t3-sysctl-dce-audit.md. */
+#define SCE_KINFO_PROC_SIZE 1096
+_Static_assert(sizeof(struct kinfo_proc) == 1088, "native kinfo_proc size");
+_Static_assert(offsetof(struct kinfo_proc, ki_pid) == 0x48, "ki_pid offset");
+_Static_assert(offsetof(struct kinfo_proc, ki_comm) == 0x1bf, "ki_comm offset");
 
 /* sysctl_old_user/userland_sysctl: copy a short prefix, ENOMEM, and report
  * the bytes copied; a size query reports the full size. Do not fault user
@@ -61,6 +71,51 @@ sce_sysctl_out(struct orbis_sysctl_args *uap, const void *data, size_t size)
 			return (error);
 	}
 	return (uap->old != NULL && len < size ? ENOMEM : 0);
+}
+
+/* Use the native handler for process visibility, locking and snapshots.
+ * Its list size query includes room for five extra processes. If that room
+ * is exhausted by a concurrent spawn, fail ENOMEM rather than emit a partial
+ * table with native strides. The next query can obtain a fresh snapshot. */
+static int
+sce_sysctl_kinfo(struct thread *td, int *name, struct orbis_sysctl_args *uap)
+{
+	uint8_t *records;
+	size_t cap, len, count;
+	int error, size = SCE_KINFO_PROC_SIZE;
+
+	cap = len = 0;
+	error = kernel_sysctl(td, name, uap->namelen, NULL, &cap, NULL, 0,
+	    &len, 0);
+	if (error != 0)
+		return (error);
+	count = len / sizeof(struct kinfo_proc);
+	if (len % sizeof(struct kinfo_proc) != 0 ||
+	    count > SIZE_MAX / SCE_KINFO_PROC_SIZE)
+		return (EOVERFLOW);
+	if (uap->old == NULL || len == 0)
+		return (sce_sysctl_out(uap, NULL, count * SCE_KINFO_PROC_SIZE));
+	records = mallocarray(count, SCE_KINFO_PROC_SIZE, M_TEMP, M_WAITOK);
+	cap = len;
+	error = kernel_sysctl(td, name, uap->namelen, records, &cap, NULL, 0,
+	    &len, 0);
+	if (error == 0 && len % sizeof(struct kinfo_proc) != 0)
+		error = EOVERFLOW;
+	if (error == 0) {
+		count = len / sizeof(struct kinfo_proc);
+		for (size_t i = count; i-- > 0;) {
+			uint8_t *record = records + i * SCE_KINFO_PROC_SIZE;
+
+			memmove(record, records + i * sizeof(struct kinfo_proc),
+			    sizeof(struct kinfo_proc));
+			memcpy(record, &size, sizeof(size));
+			bzero(record + sizeof(struct kinfo_proc),
+			    SCE_KINFO_PROC_SIZE - sizeof(struct kinfo_proc));
+		}
+		error = sce_sysctl_out(uap, records, count * SCE_KINFO_PROC_SIZE);
+	}
+	free(records, M_TEMP);
+	return (error);
 }
 
 /* Orbis-only metadata, not registered in the host tree. OID 41's Sony name
@@ -509,6 +564,13 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 	error = copyin(uap->name, name, uap->namelen * sizeof(int));
 	if (error != 0)
 		return (error);
+	/* MEASURED: these thread-list nodes are absent, even for SysCore.
+	 * Native 17/24 are real handlers; do not expose them through Orbis.
+	 * Native 16 is absent too (not KERN_PROC_ALL with a thread flag). */
+	if (uap->namelen >= 3 && name[0] == CTL_KERN &&
+	    name[1] == KERN_PROC &&
+	    (name[2] == 16 || name[2] == 17 || name[2] == 24))
+		return (ENOENT);
 	if (uap->namelen == 2 && name[0] == CTL_SYSCTL &&
 	    name[1] == CTL_SYSCTL_NAME2OID && uap->new != NULL &&
 	    uap->newlen != 0 && uap->newlen < sizeof(lookup)) {
@@ -620,6 +682,10 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 	/* Other writes retain native jail/privilege checks. */
 	if (uap->new != NULL || uap->newlen != 0)
 		return (sys___sysctl(td, (struct __sysctl_args *)uap));
+	/* Only the process-record nodes covered by t2_syscore_threads. */
+	if (uap->namelen >= 3 && name[0] == CTL_KERN &&
+	    name[1] == KERN_PROC && (name[2] == 1 || name[2] == 8))
+		return (sce_sysctl_kinfo(td, name, uap));
 	if (name[0] == CTL_SYSCTL) {
 		switch (name[1]) {
 		case CTL_SYSCTL_NEXT:

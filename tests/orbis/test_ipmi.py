@@ -161,6 +161,25 @@ class IPMI(unittest.TestCase):
         self.call(who, 0x201, server, a, error=error)
         return bytes(control), bytes(payload)
 
+    def test_s22_client_getter_and_size_23_create(self):
+        # Match the config/cookie and successful operations in the two retail
+        # records; the size-23 case still supplies a complete pointer block.
+        for size in (24, 23):
+            with self.subTest(size=size):
+                cfg=config()
+                name=C.create_string_buffer(b'OpS22Echo')
+                identity=U64(0)
+                args=(U64*3)(addr(identity),addr(name),addr(cfg))
+                kid=self.call(1,2,args=args,size=size,cookie=0xdeadbadecafebeaf)
+                self.assertGreaterEqual(kid,0)
+                self.assertNotEqual(kid,0x76543210)
+                if size==24:
+                    value=(U64*3)(0x11223344,0xffffffffffffffff,0x55667788)
+                    result=self.call(1,0x467,kid,U64(addr(value)+8),cookie=0xdeadbadecafebeaf)
+                    self.assertEqual(result,0)
+                    self.assertEqual(list(value),[0x11223344,0x22552255,0x55667788])
+                self.assertEqual(self.call(1,3,kid,cookie=0xdeadbadecafebeaf),0)
+
     def test_home4_voice_dispatch_polls_without_aborting_or_consuming_on_fault(self):
         # READ libSceIpmi 1d90/1dd3/1df0: mode 2 drains with a pointer
         # to a zero u32 and treats EAGAIN as the end of this dispatch pass.

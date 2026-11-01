@@ -208,6 +208,40 @@ static void bootmode(void)
     check(ok, "boot-mode writes reject EOPNOTSUPP and preserve normal reads; malformed reads reject EINVAL");
 }
 
+/* Retail record: process bytes/offsets are ABI facts; the process names,
+ * PIDs and fd table of the payload host are not fixtures for this jail. */
+static void process_records(int pid, int other, const char *comm)
+{
+    static union { u64 align; unsigned char b[1096 * 256]; } records;
+    int mib[] = {1, 14, 1, pid}, f, ok;
+    u64 len = sizeof(records.b);
+    i64 rc = read_mib(mib, 4, records.b, &len, &f);
+    int named = 1;
+    for (u64 i = 0; i <= slen(comm); i++) named &= records.b[0x1bf + i] == comm[i];
+    check(!f && rc == 0 && len == 1096 && *(int *)records.b == 1096 &&
+          *(int *)(records.b + 0x48) == pid && named,
+          "retail kern.proc.pid: 1096 bytes, pid at 0x48, comm at 0x1bf");
+    mib[2] = 8; mib[3] = 0; len = sizeof(records.b);
+    rc = read_mib(mib, 4, records.b, &len, &f);
+    ok = !f && rc == 0 && len > 0 && len <= sizeof(records.b) && len % 1096 == 0;
+    int found_self = 0, found_other = 0;
+    if (ok) for (u64 off = 0; off < len; off += 1096) {
+        unsigned char *p = records.b + off;
+        ok &= *(int *)p == 1096 && p[0x1bf] != 0;
+        found_self |= *(int *)(p + 0x48) == pid;
+        found_other |= *(int *)(p + 0x48) == other;
+    }
+    check(ok && found_self && found_other,
+          "retail kern.proc.proc: 1096-byte strides include visible Sony processes");
+    const int nodes[] = {17, 24, 16};
+    for (int i = 0; i < 3; i++) {
+        mib[2] = nodes[i]; mib[3] = i == 0 ? pid : 0; len = sizeof(records.b);
+        rc = read_mib(mib, 4, records.b, &len, &f);
+        check(f && rc == ENOENT, i == 0 ? "retail kern.proc node 17 is ENOENT" :
+              i == 1 ? "retail kern.proc node 24 is ENOENT" : "retail kern.proc node 16 is ENOENT");
+    }
+}
+
 int main(long *ap)
 {
     const char **argv = (const char **)(ap + 1);
@@ -220,6 +254,7 @@ int main(long *ap)
     check(!f && pid > 0, "sysctl fixture getpid");
     rc = sc6(610, pid, 0, 0, 0, 0, 0, &f);
     check(!f && rc == (ap[0] == 6 ? 2 : 0), "sysctl fixture expected title/system identity");
+    process_records(pid, number(argv[1]), ap[0] == 6 ? "SceSysCore.elf" : "sysctl_sony");
     int compiled = 0x01000051;
     mib[2] = 36; mib[3] = pid;
     check(value(mib, 4, (unsigned char *)&compiled, 4),

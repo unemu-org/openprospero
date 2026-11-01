@@ -60,6 +60,11 @@ struct orbis_mprotect_args {
 	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
 	char prot_l_[PADL_(int)]; int prot; char prot_r_[PADR_(int)];
 };
+struct orbis_mincore_args {
+	char addr_l_[PADL_(const void *)]; const void * addr; char addr_r_[PADR_(const void *)];
+	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
+	char vec_l_[PADL_(char *)]; char * vec; char vec_r_[PADR_(char *)];
+};
 struct orbis_netcontrol_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
 	char op_l_[PADL_(int)]; int op; char op_r_[PADR_(int)];
@@ -482,6 +487,7 @@ int	sys_orbis_chroot(struct thread *, struct orbis_chroot_args *);
 int	sys_orbis_vfork(struct thread *, struct orbis_vfork_args *);
 int	sys_orbis_munmap(struct thread *, struct orbis_munmap_args *);
 int	sys_orbis_mprotect(struct thread *, struct orbis_mprotect_args *);
+int	sys_orbis_mincore(struct thread *, struct orbis_mincore_args *);
 int	sys_orbis_netcontrol(struct thread *, struct orbis_netcontrol_args *);
 int	sys_orbis_socketex(struct thread *, struct orbis_socketex_args *);
 int	sys_orbis_socketclose(struct thread *, struct orbis_socketclose_args *);
@@ -635,6 +641,7 @@ int	sys_orbis_reserve_2mb_page(struct thread *, struct orbis_reserve_2mb_page_ar
 #define	ORBIS_SYS_AUE_orbis_vfork	AUE_VFORK
 #define	ORBIS_SYS_AUE_orbis_munmap	AUE_MUNMAP
 #define	ORBIS_SYS_AUE_orbis_mprotect	AUE_MPROTECT
+#define	ORBIS_SYS_AUE_orbis_mincore	AUE_MINCORE
 #define	ORBIS_SYS_AUE_orbis_netcontrol	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_socketex	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_socketclose	AUE_NULL

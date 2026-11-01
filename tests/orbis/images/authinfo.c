@@ -1,10 +1,13 @@
 /* op-gf6.5: 587/610/607, 612 (op-mol.8) and machdep.idps for an Orbis process, no Sony
  * runtime.
  * argv: <"title" or a listed policy path> <other Orbis pid or 0> <native pid or 0>
+ *       launch <daemon path> <other Orbis pid or 0> <native pid or 0>
  * Title values are the console's (PS4 11.00 game process,
  * tests/experiments/m3_authinfo.app.expected), written here, not taken from the generated
- * table; a listed path is checked against the table (its values are ASSUMED).
- * docs/research/m3-authinfo.md.
+ * table. S27 daemon expectations are independent console records below; other listed
+ * paths use the policy table. A listed launcher seeds daemon appinfo before exec
+ * (appinfo is launch state, not an exec-profile field).
+ * docs/research/m3-authinfo.md and docs/research/t3-authinfo-audit.md.
  */
 #include "sce_test.h"
 
@@ -31,6 +34,72 @@ static const struct sce_authinfo_policy console_title = {
     NULL, 0, { 0x2000000000000000UL, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, 0
 };
 
+/* MEASURED: s27_authinfo_daemons.expected, all 17 words of 587 (zero tail),
+ * successful 610 and all nine appinfo words. Paths: s27-home.md's measured
+ * first-boot daemon table. Kept independent of the generated exec policy. */
+struct daemon_record {
+    struct sce_authinfo_policy profile;
+    u64 appinfo[9];
+};
+static const struct daemon_record console_daemons[] = {
+    /* SceGameLiveStreamin pid 45 */
+    { { "/system/vsh/app/NPXS21000/eboot.bin", 0x3800000000000012UL,
+        { 0x40001c0000000000UL, 0x800000000000ff00UL, 0, 0 },
+        { 0x4000400080000000UL, 0x8000000000000000UL, 0x800000000000001UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x160000403UL, 0, 0x303031325358504eUL, 0xff0000020030UL, 0x8000000000000000UL, 0x100000000UL, 0x4aUL, 0x200000UL, 0 } },
+    /* ScePartyDaemon pid 46 */
+    { { "/system/vsh/app/NPXS21002/eboot.bin", 0x3801000000000013UL,
+        { 0xffffffffffffffffUL, 0xffffffffffffffffUL, 0, 0 },
+        { 0x4000400080000000UL, 0x8000000000000000UL, 0x800000000000001UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x160000504UL, 0, 0x303031325358504eUL, 0xff0000020032UL, 0x8000000000000000UL, 0x100000000UL, 0x4aUL, 0x100000200000UL, 0 } },
+    /* webrtc_daemon.self pid 51 */
+    { { "/system/vsh/app/NPXS21002/webrtc_daemon.self", 0x3800000010000010UL,
+        { 0x1000007000000000UL, 0x800000000000ff00UL, 0, 0 },
+        { 0x4000400080000000UL, 0, 0x800000000000004UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x60000504UL, 0, 0x303031325358504eUL, 0xff0000020032UL, 0x800000000087004cUL, 0x100000000UL, 0x4aUL, 0x100000200000UL, 0 } },
+    /* SceAvCapture pid 44 */
+    { { "/system/vsh/app/NPXS21003/eboot.bin", 0x3800000000000015UL,
+        { 0x40001c0000000000UL, 0x800000000000ff00UL, 0, 0 },
+        { 0x4000400080000000UL, 0x8000000000000000UL, 0x800000000000001UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x160000302UL, 0, 0x303031325358504eUL, 0xff0000020033UL, 0x8000000000000000UL, 0x100000000UL, 0x4aUL, 0x200000UL, 0 } },
+    /* SceVideoCoreServer pid 47 */
+    { { "/system/vsh/app/NPXS21004/eboot.bin", 0x3800000000000016UL,
+        { 0x40001c0000000000UL, 0x800000000000ff00UL, 0, 0 },
+        { 0x4000400080000000UL, 0x8000000000000000UL, 0x800000000000001UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x160000605UL, 0, 0x303031325358504eUL, 0xff0000020034UL, 0x8000000000000000UL, 0x100000000UL, 0x4aUL, 0x200000UL, 0 } },
+    /* SceRemotePlay pid 48 */
+    { { "/system/vsh/app/NPXS21006/eboot.bin", 0x3800000000000019UL,
+        { 0x40001c0000000000UL, 0x800000000000ff00UL, 0, 0 },
+        { 0x4000400080000000UL, 0x8000000000000000UL, 0x800000000000001UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x160000706UL, 0, 0x303031325358504eUL, 0xff0000020036UL, 0x8000000000000000UL, 0x100000000UL, 0x4aUL, 0x200000UL, 0 } },
+    /* SceMusicCoreServer pid 53 */
+    { { "/system/vsh/app/NPXS21007/eboot.bin", 0x380000000000001aUL,
+        { 0x40001c0000000000UL, 0x800000000000ff00UL, 0, 0 },
+        { 0x4000400080000000UL, 0x8000000000000000UL, 0x800000000000001UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x160000b0aUL, 0, 0x303031325358504eUL, 0xff0000020037UL, 0x8000000000000000UL, 0x100000000UL, 0x4aUL, 0x200000UL, 0 } },
+    /* SceCloudClientDaemo pid 49 */
+    { { "/system/vsh/app/NPXS21010/eboot.bin", 0x3801000000000013UL,
+        { 0xffffffffffffffffUL, 0xffffffffffffffffUL, 0, 0 },
+        { 0x4000400080000000UL, 0x8000000000000000UL, 0x800000000000001UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x160000807UL, 0, 0x313031325358504eUL, 0xff0000020030UL, 0x8000000000000000UL, 0x100000000UL, 0x4aUL, 0x200000UL, 0 } },
+    /* SceSpZeroConf pid 50 */
+    { { "/system/vsh/app/NPXS21016/eboot.bin", 0x380000001000000eUL,
+        { 0x1000007000000000UL, 0x800000000000ff00UL, 0, 0 },
+        { 0x4000400080000000UL, 0x8000000000000000UL, 0x800000000000004UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x160000908UL, 0, 0x313031325358504eUL, 0xff0000020036UL, 0x8000000000000000UL, 0x100000000UL, 0x4aUL, 0x200000UL, 0 } },
+    /* SceSocialScreenMgr pid 52 */
+    { { "/system/vsh/app/NPXS21019/eboot.bin", 0x3800000000000037UL,
+        { 0x40001c0000000000UL, 0x800000000000ff00UL, 0, 0 },
+        { 0x4000400080000000UL, 0x8000000000000000UL, 0x800000000000001UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x160000a09UL, 0, 0x313031325358504eUL, 0xff0000020039UL, 0x8000000000000000UL, 0x100000000UL, 0x4aUL, 0x200000UL, 0 } },
+    /* SceVoiceAndAgent pid 54 */
+    { { "/system/vsh/app/NPXS21020/eboot.bin", 0x380000000000003eUL,
+        { 0x40001c0000000000UL, 0x800000000000ff00UL, 0, 0 },
+        { 0x4000400080000000UL, 0x8000000000000000UL, 0x800000000000001UL, 0xf0000000ffff4000UL }, 2, 0 },
+      { 0x160000c0bUL, 0, 0x323031325358504eUL, 0xff0000020030UL, 0x8000000000000000UL, 0x100000000UL, 0x4aUL, 0x200000UL, 0 } },
+};
+#define NDAEMONS (sizeof(console_daemons) / sizeof(console_daemons[0]))
+
 static void check(int ok, const char *what)
 {
     out(ok ? "ok   " : "FAIL "); out(what); out("\n");
@@ -50,9 +119,20 @@ static u64 number(const char *p)
     return n;
 }
 
+static const struct daemon_record *daemon_record(const char *path)
+{
+    for (u64 i = 0; i < NDAEMONS; i++)
+        if (same(path, console_daemons[i].profile.path))
+            return &console_daemons[i];
+    return NULL;
+}
+
 static const struct sce_authinfo_policy *expected(const char *path)
 {
     const struct sce_authinfo_policy *table = sce_authinfo_policies;
+    const struct daemon_record *daemon = daemon_record(path);
+    if (daemon != NULL)
+        return &daemon->profile;
     if (same(path, "title"))
         return &console_title;
     for (int i = 0; i < SCE_AUTHINFO_NPOLICIES; i++)
@@ -107,6 +187,38 @@ static int ptype(i64 pid, i64 *out_type)
     return f;
 }
 
+/* Run from the listed SysCore vnode, install launch state, then exec the
+ * staged daemon. The daemon only reads appinfo, so an exec that loses launch
+ * bytes fails against the independent record. */
+static int launch_daemon(const char **argv)
+{
+    const struct daemon_record *daemon = daemon_record(argv[2]);
+    int f, mib[4] = {1, 14, 35, 0};
+    if (daemon == NULL) return 1;
+    mib[3] = sc6(20, 0, 0, 0, 0, 0, 0, &f);
+    if (f || mib[3] <= 0) return 1;
+    i64 r = sc6(202, (i64)mib, 4, 0, 0, (i64)daemon->appinfo, 72, &f);
+    check(!f && r == 0, "daemon launcher seeds recorded appinfo before exec");
+    if (fails) return 1;
+    const char *args[] = {argv[2], argv[2], argv[3], argv[4], NULL};
+    const char *env[] = {NULL};
+    sc6(59, (i64)argv[2], (i64)args, (i64)env, 0, 0, 0, &f);
+    out("FAIL daemon launcher exec returned\n");
+    return 1;
+}
+
+static int appinfo_matches(int pid, const struct daemon_record *daemon)
+{
+    u64 app[11], len = sizeof(app);
+    int f, mib[4] = {1, 14, 35, pid};
+    poison((unsigned char *)app, sizeof(app));
+    i64 r = sc6(202, (i64)mib, 4, (i64)app, (i64)&len, 0, 0, &f);
+    int ok = !f && r == 0 && len == 72;
+    for (int i = 0; i < 9; i++) ok &= app[i] == daemon->appinfo[i];
+    for (int i = 9; i < 11; i++) ok &= app[i] == 0xa5a5a5a5a5a5a5a5UL;
+    return ok;
+}
+
 int main(long *ap)
 {
     const char **argv = (const char **)(ap + 1);
@@ -114,6 +226,8 @@ int main(long *ap)
     int f, pid, other, native, ok;
     i64 r, t;
 
+    if (ap[0] == 5 && same(argv[1], "launch"))
+        return launch_daemon(argv);
     if (ap[0] != 4 || (pol = expected(argv[1])) == NULL) {
         out("FAIL usage: authinfo <title|policy path> <orbis pid> <native pid>\n");
         return 1;
@@ -154,13 +268,22 @@ int main(long *ap)
           info[1] == (u64)pol->proc_type_flags << 32 && info[2] == 0xa5a5a5a5a5a5a5a5UL,
           "612 answers this profile's flag word, nothing past 0x10");
 
+    const struct daemon_record *daemon = daemon_record(argv[1]);
+    if (daemon != NULL) {
+        check(appinfo_matches(pid, daemon),
+              "daemon appinfo matches all recorded launch words, nothing past 0x48");
+        out("authinfo daemon "); out(pol->path); out("\n");
+    }
+
     if (pol == title) {
         check(refused(GET_SELF_AUTH_INFO, (i64)"/system/sys/SceSysCore.elf", 1),
               "607 title caller is refused and writes nothing");
     } else {
         poison(buf, sizeof(buf));
         r = sc6(GET_SELF_AUTH_INFO, (i64)"/system/sys/SceSysCore.elf", (i64)buf, 0, 0, 0, 0, &f);
-        check(!f && r == 0 && ((u64 *)buf)[0] == pol->authid && buf[0x38] == 0 && buf[0x88] == 0xa5,
+        check(!f && r == 0 &&
+              ((u64 *)buf)[0] == expected("/system/sys/SceSysCore.elf")->authid &&
+              buf[0x38] == 0 && buf[0x88] == 0xa5,
               "607 system caller reads target file policy");
     }
 

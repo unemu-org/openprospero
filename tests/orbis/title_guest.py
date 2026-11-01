@@ -22,6 +22,7 @@ hello601 is the gate's demo and keeps its check names and artifact directory. Ev
 experiment (op-gf6.2: a Sony library other than libkernel) is compared with its
 tests/experiments/<name>.app.expected; while that console record does not exist, its log check is
 a SKIP ("console record missing") and the VM's log is still kept in the run's artifacts.
+regmgr_library and s22_ipmi use assertions of the policy and retail facts below.
 """
 import os
 from pathlib import Path
@@ -34,7 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 EXPERIMENT = "hello601"
 # Run in this order, each in its own process; hello601 first, as before.
-EXPERIMENTS = (EXPERIMENT, "t1_sonylib", "t1_mxcsr", "regmgr_library")
+EXPERIMENTS = (EXPERIMENT, "t1_sonylib", "t1_mxcsr", "regmgr_library", "s22_ipmi")
 
 
 def expected_path(experiment):
@@ -50,6 +51,8 @@ def log_check(experiment):
         return "NP title calibration: complete bounded main-entry/before/after phases"
     if experiment == "regmgr_library":
         return "T3 registry: original libSceRegMgr matches immutable initials and volatile currents"
+    if experiment == "s22_ipmi":
+        return "T3 IPMI: original libkernel getter returns retail userData 0x22552255"
     return f"T1 title: /data/opexp.log equals {expected_path(experiment)}"
 
 
@@ -58,6 +61,8 @@ def end_line(experiment):
 
 
 EXPECTED = expected_path(EXPERIMENT)
+FIRMWARE_EXPECTED = "tests/experiments/t2_shellcore_libs.expected"
+FIRMWARE_CHECK = "T3 firmware: staged module listing matches t2_shellcore_libs"
 STAGED = ("app0", "data", "root/title")  # what stage() owns under IMAGE_EXTRA
 
 RUN_CHECK = run_check(EXPERIMENT)
@@ -146,6 +151,10 @@ def stage(out, env, ps4abi):
     # that comes up, and a list derived from one run would change the environment silently.
     for sub in ("common/lib", "priv/lib"):
         _link_tree(system / sub, extra / "root/title/system" / sub)
+    # Preserve a contrary input too: otherwise the absent vsh directory in
+    # the retail record would pass simply because staging discarded it.
+    if (system / "vsh/sce_module").exists():
+        _link_tree(system / "vsh/sce_module", extra / "root/title/system/vsh/sce_module")
     (extra / "app0").mkdir(parents=True)
     _link_tree(app / "sce_module", extra / "app0/sce_module")
     shutil.copy2(app / "eboot.bin", extra / "app0/eboot.bin")
@@ -172,6 +181,7 @@ restore() {
 }
 trap restore EXIT
 TITLE_SETUP
+TITLE_LIBS
 [ -f /system/common/lib/libkernel.sprx ] || exit 1
 rm -f /data/opexp.log /tmp/title-dt.txt /tmp/title-eboot.out
 printf '%s\n' 'EXPERIMENT' > /data/opexp.cfg
@@ -216,9 +226,45 @@ def command(jexec, experiment=EXPERIMENT, system_ready=False):
                '            mv /root/title/test-system /system; echo title-restore-rc=$?\n    fi')
     storage = ('sh /root/orbis/regmgr_guest.sh library && ' if experiment == 'regmgr_library' else '')
     return storage + (COMMAND.replace("TITLE_SETUP", setup).replace("TITLE_RESTORE", restore)
+            .replace("TITLE_LIBS", firmware_command() if experiment == EXPERIMENT else ":")
             .replace("JEXEC", jexec.replace('"$PWD"', "/app0"))
             .replace("WAIT", str(WAIT_S)).replace("'EXPERIMENT'", f"'{experiment}'")
             .replace("'END'", f"'{end_line(experiment)}'").replace("'DONE'", f"'{DONE}'"))
+
+
+def firmware_command():
+    """Read names and directory entry counts in the already staged /system.
+
+    The console's getdirentries counts include '.' and '..'. Keep the paths
+    in the original record as the oracle; never read module contents.
+    """
+    expected = Path(REPO, FIRMWARE_EXPECTED).read_text().splitlines()
+    commands, dirs = [], set()
+    for line in expected:
+        if line.startswith("open "):
+            dirs.add(line.split()[1])
+        elif " entries " in line:
+            dirs.add(line.split()[0])
+        elif line.endswith(" errno 2"):
+            path = line.split()[0]
+            commands.append(f"if [ -e '{path}' ] || [ -L '{path}' ]; then "
+                            f"echo 'title-libs: {path} exists'; else echo 'title-libs: {line}'; fi")
+    for directory in sorted(dirs):
+        commands.append(f"if [ -d '{directory}' ]; then\n"
+                        f"n=$(find '{directory}' -mindepth 1 -maxdepth 1 | wc -l)\n"
+                        f"echo \"title-libs: {directory} entries $((n + 2))\"\n"
+                        f"find '{directory}' -mindepth 1 -maxdepth 1 | LC_ALL=C sort | "
+                        "while IFS= read -r path; do\n"
+                        'case "${path##*/}" in *PlayGo*|*Perf*|*AppChecker*|*Twitch*) '
+                        'printf "title-libs: %s\\n" "$path";; esac\ndone\n'
+                        f"else echo 'title-libs: open {directory} errno 2'; fi")
+    return "\n".join(commands)
+
+
+def firmware_problems(listing):
+    expected = Path(REPO, FIRMWARE_EXPECTED).read_text().splitlines()
+    return [] if sorted(listing) == sorted(expected) else [
+        f"got {sorted(listing)!r}, want {sorted(expected)!r}"]
 
 
 def lines(out, tag):
@@ -268,6 +314,8 @@ def check_experiment(r, title, rc_of, jexec, experiment):
     if not title or not title.get("staged"):
         r.skip(run_check(experiment), (title or {}).get("reason", "inputs not staged"))
         r.skip(log_check(experiment), (title or {}).get("reason", "inputs not staged"))
+        if experiment == EXPERIMENT:
+            r.skip(FIRMWARE_CHECK, (title or {}).get("reason", "inputs not staged"))
         return
     o = r.sh(command(jexec, experiment), WAIT_S + 300)
     v = rc_of(o)
@@ -294,12 +342,27 @@ def check_experiment(r, title, rc_of, jexec, experiment):
                 log.count("<118>run.begin regmgr_library") == 1 and
                 log.count(end_line(experiment)) == 1 and log.count(DONE) == 1 and DONE in log[-2:] and
                 not any("regpolicy_failure" in line for line in log), "\n".join(log))
+    elif experiment == "s22_ipmi":
+        # S22 has variable addresses, timings and KIDs. Assert the measured stub
+        # result, not a literal comparison with its normalized console log.
+        required = ("<118>run.begin s22_ipmi",
+                    "<118>run.call ipmi.getter.00000003 ipmimgr_call",
+                    "<118>sce.s22 raw getter userData 0x22552255",
+                    "<118>sce.s22 stub getter rc 0 errno 0 result 0x0 userData 0x22552255",
+                    "<118>sce.s22 subcase.end s22_ipmi complete 1; worker joined",
+                    end_line(experiment), DONE)
+        r.check(log_check(experiment), all(log.count(line) == 1 for line in required)
+                and DONE in log[-2:] and not any("INCOMPLETE" in line or "guards 0" in line
+                                                for line in log), "\n".join(log))
     elif expected.is_file():
         problems, commit = log_problems(log, expected.read_text(), experiment)
         r.check(log_check(experiment), not problems, "; ".join(problems))
     else:
         # The plan is the same either way: only the verdict waits for the console's record.
         r.skip(log_check(experiment), MISSING)
+    if experiment == EXPERIMENT:
+        problems = firmware_problems(lines(o, "libs"))
+        r.check(FIRMWARE_CHECK, not problems, "; ".join(problems))
     out = getattr(r, "out", None)
     if out:
         d = Path(out, "runs", "title" if experiment == EXPERIMENT else f"title-{experiment}")

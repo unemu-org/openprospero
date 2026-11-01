@@ -30,17 +30,17 @@ static void note(const char *what, i64 v) {
     b[18]=0;
     out("# "); out(what); out(" "); out(b); out("\n");
 }
-/* FreeBSD amd64 struct kinfo_proc (sys/sys/user.h): size 1088, ki_pid at 72,
- * ki_ssize (pages, from vm_ssize) at 296. Read through kern.proc.pid.<pid>. */
+/* Orbis record size 1096 (t2_syscore_threads); native-derived ki_ssize
+ * (pages, from vm_ssize) at 296. Read through kern.proc.pid.<pid>. */
 static i64 parent_ssize;
 static i64 evf_id;	/* the parent's event flag; ADR-013 point 3: never the child's */
 static i64 stack_pages(void) {
-    static union { u64 align; unsigned char b[1088]; } kp;
+    static union { u64 align; unsigned char b[1096]; } kp;
     int f, mib[4]={1,14,1,0};
     mib[3]=(int)sc6(20,0,0,0,0,0,0,&f);
     u64 len=sizeof(kp);
     sc6(202,(i64)mib,4,(i64)kp.b,(i64)&len,0,0,&f);
-    if(f || len!=sizeof(kp) || *(int *)kp.b!=1088 || *(int *)(kp.b+72)!=mib[3]) return -1;
+    if(f || len!=sizeof(kp) || *(int *)kp.b!=1096 || *(int *)(kp.b+72)!=mib[3]) return -1;
     return *(i64 *)(kp.b+296);
 }
 /* FreeBSD COMPAT10 pipe (42) returns its two descriptors in rax and rdx. */

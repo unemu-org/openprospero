@@ -207,6 +207,49 @@ def klog_in(out, text):
     return re.search(rf"^\[\d+ [^\]]+\] {re.escape(text)}$", out, re.M) is not None
 
 
+def s07_page_rows(lines, kind):
+    """Keep measured columns; pointer results/addresses become their low 14 bits.
+
+    Open descriptors vary too. Error return values, CF, vector sentinels,
+    write counts, file bytes, lengths and FIXED hint low bits remain exact.
+    """
+    rows = []
+    for line in lines:
+        if not line.startswith(f"<118>sce.{kind} "):
+            continue
+        line = line.split(" (OpenProspero:", 1)[0]
+        result = re.search(r" rc (-?\d+) failed (\d+)", line)
+        if result and result[2] == "0":
+            value = int(result[1])
+            if value < 0:
+                return []
+            if re.search(r"\b(?:mmap|read|reserve)\b", line):
+                line = line[:result.start()] + f" rc-low14 0x{value & 0x3fff:x} failed 0" + line[result.end():]
+            elif " open " in line:
+                line = line[:result.start()] + " rc <fd> failed 0" + line[result.end():]
+        line = re.sub(r"\b(addr|hint) 0x([0-9a-f]+)",
+                      lambda m: f"{m[1]}-low14 0x{int(m[2], 16) & 0x3fff:x}", line)
+        rows.append(line)
+    return rows
+
+
+def s07_pages_ok(out, name):
+    kind = {"m2_s07_mincore": "mincore", "m2_s07_file_offset": "fileoff"}[name]
+    if (re.findall(r"^rc=(.*)$", out, re.M) != ["0"]
+            or not klog_in(out, f"<118>run.begin {name}")
+            or not klog_in(out, f"<118>run.end {name}")):
+        return False
+    # Require actual kernel log lines, excluding command echo and stale text.
+    lines = re.findall(r"^\[\d+ [^\]]+\] (<118>.*)$", out, re.M)
+    begin, end = f"<118>run.begin {name}", f"<118>run.end {name}"
+    if lines.count(begin) != 1 or lines.count(end) != 1 or lines.index(begin) >= lines.index(end):
+        return False
+    lines = lines[lines.index(begin) + 1:lines.index(end)]
+    expected = Path(REPO, "tests", "experiments", name + ".expected").read_text().splitlines()
+    want = s07_page_rows(expected, kind)
+    return bool(want) and s07_page_rows(lines, kind) == want
+
+
 def mname_ok(out):
     if rc_of(out).get("mname-rc") != 0 or rc_of(out).get("native-mname-rc") != 0 or "FAIL" in out:
         return False
@@ -881,6 +924,14 @@ def guest_checks(r, manifest):
         r.image("tests/orbis/images/fpu_native.c", o)
         r.check("op-5ry.35: Orbis MXCSR 0x9fc0 and native MXCSR 0x1f80", fpu_ok(o), o)
     if r.group("pages"):
+        o = r.sh(f"{J} ./exp-loader-m2_s07_mincore; echo rc=$?", kernel=True)
+        r.check("S07 mincore matches retail vector lengths and bytes",
+                s07_pages_ok(o, "m2_s07_mincore"), o)
+
+        o = r.sh(f"{J} ./exp-loader-m2_s07_file_offset; echo rc=$?", kernel=True)
+        r.check("S07 file offsets match retail errors, low14 addresses and file bytes",
+                s07_pages_ok(o, "m2_s07_file_offset"), o)
+
         o = r.sh(f"{J} ./exp-loader-pages16k; echo rc=$?", kernel=True)
         r.check("S07 pages16k payload runs in the VM", rc_of(o).get("rc") == 0
                 and klog_in(o, "<118>run.end pages16k"), o)
@@ -1689,6 +1740,37 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 and "FAIL idps" not in o, o)
         r.check("native 587/607/610 and sysctl keep FreeBSD semantics",
                 rcs.get("native-rc") == 0 and "FAIL" not in o, o)
+
+        # S27's measured paths are /system/vsh/app (s27-home.md), including
+        # WebRTC's separate image. Appinfo is launcher input, preserved by exec.
+        daemon_paths = [f"/system/vsh/app/NPXS{title}/eboot.bin" for title in
+                        ("21000", "21002", "21003", "21004", "21006", "21007",
+                         "21010", "21016", "21019", "21020")]
+        daemon_paths.insert(2, "/system/vsh/app/NPXS21002/webrtc_daemon.self")
+        staged = "/system/sys/SceSysCore.elf " + " ".join(daemon_paths)
+        daemon_runs = []
+        daemon_rcs = []
+        for letter, path in zip("abcdefghijk", daemon_paths):
+            key = f"daemon-{letter}-rc"
+            daemon_rcs.append(key)
+            daemon_runs.append(
+                f"D={path}; mkdir -p \"${{D%/*}}\"; cp -f authinfo \"$D\"; "
+                f"if timeout -k 2 20 $S launch \"$D\" 0 0; then echo {key}=0; "
+                f"else echo {key}=$?; fi")
+        o = r.sh(f"{J} sh -c " + shlex.quote(
+            "set -e; S=/system/sys/SceSysCore.elf; "
+            f"for D in {staged}; do test ! -e \"$D\"; test ! -L \"$D\"; done; "
+            f"trap 'rm -f {staged}' EXIT; "
+            "mkdir -p /system/sys; cp -f authinfo $S; " + "; ".join(daemon_runs)))
+        r.image("tests/orbis/images/authinfo.c", o)
+        r.check("Orbis authinfo: recorded daemon profiles and launch appinfo",
+                all(rc_of(o).get(key) == 0 for key in daemon_rcs)
+                and set(re.findall(r"^authinfo daemon (.+)$", o, re.M)) == set(daemon_paths)
+                and o.count("ok   Orbis authinfo contract") == len(daemon_paths)
+                and o.count("ok   daemon appinfo matches all recorded launch words, nothing past 0x48")
+                    == len(daemon_paths)
+                and o.count("ok   daemon launcher seeds recorded appinfo before exec") == len(daemon_paths)
+                and "FAIL" not in o, o)
 
     if r.group("dynlib"):
         # dynlib_test's hostile-module checks (op-s98.7) need a FIFO and a noexec mount.
