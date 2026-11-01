@@ -59,3 +59,7 @@ T3's "every console experiment" should read: every retail record taken in a titl
 context that the VM models, minus the records listed in the last table, which stay as reference
 measurements. With that reading, T3 closes when the first table is done; the T5 rows move to
 op-xe1.
+
+**Owner decision 2026-11-01:** accepted. The T3 epic (op-hdt) now reads "every retail console
+record taken in a title or service context that the VM models"; the closable gaps are beads
+op-hdt.52 to op-hdt.58, and the T5 records move to op-xe1.

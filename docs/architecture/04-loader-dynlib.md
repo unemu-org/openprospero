@@ -100,6 +100,10 @@ userspace.
   the call. A data import, a weak (`STB_WEAK`) one and any other binding still give `ENOENT`. Slots
   with a sentinel are not bound again after a later 594 of the provider or after a repeated 599 —
   an assumption without a measurement on the console, pinned by a test; the note describes the experiment that checks it.
+  **Superseded by the 2026-10-23 amendment below:** the VM no longer writes this marker; unresolved
+  function imports keep a validated PLT continuation and an unresolved call ends in our resolver stub
+  (SIGBUS/BUS_OBJERR with a `lazy-miss` log line). The retail marker stays as reference measurement
+  (`docs/research/t3-experiment-audit.md`).
 - **System module path (op-gf6.11, `docs/research/m3-sandbox-path.md`):** libkernel
   loads Sysmodule (and conditionally UBSan) from `/system/common/lib` when 585 `is_in_sandbox` returns 0,
   and from `/<word>/common/lib` (the word from 602) in the sandbox. A Sony process gets 585 = 0 today (the value
