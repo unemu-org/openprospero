@@ -18,7 +18,7 @@ CALLS = {
         'sceKernelDebugOutText', 'sceKernelUsleep',
         'sceKernelAllocateDirectMemory', 'sceKernelGetDirectMemorySize',
         'sceKernelMapDirectMemory', 'sceKernelMunmap', 'sceKernelReleaseDirectMemory',
-        'sceKernelOpen', 'sceKernelWrite', 'sceKernelRead', 'sceKernelClose',
+        'sceKernelOpen', 'sceKernelWrite', 'sceKernelRead', 'sceKernelClose', 'sceKernelUnlink',
     },
     'libScePad': {'scePadInit', 'scePadOpen', 'scePadReadState'},
     'libSceUserService': {'sceUserServiceInitialize', 'sceUserServiceGetInitialUser',

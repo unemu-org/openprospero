@@ -13,6 +13,7 @@
 #include <sys/jail.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
+#include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/namei.h>
 #include <sys/priv.h>
@@ -24,6 +25,10 @@
 #include <sys/ucred.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
+
+#include <fs/nullfs/null.h>
+
+#include <security/mac/mac_policy.h>
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
@@ -1121,4 +1126,82 @@ out:
 		sce_unsupported(td, "unmount", "flags %#x: error %d", uap->flags, error);
 	free(path, M_TEMP);
 	return (error);
+}
+
+/* Retail PFS create rule (op-hdt.43); docs/research/s29-pfs-create.md.
+ * MAC runs after the absent-leaf lookup, before VOP_CREATE, with the same
+ * post-umask vattr. Existing opens and unlink never reach this check.
+ * The locked parent keeps its mount alive while we inspect the registry.
+ * Match identity, not a pathname, filesystem name or mount-owner prison. */
+static int
+sce_pfs_check_create(struct ucred *cred __unused, struct vnode *dvp,
+    struct label *dvplabel __unused, struct componentname *cnp __unused,
+    struct vattr *vap)
+{
+	struct sce_mount_record *r;
+	struct sce_proc *sp;
+	struct mount *mp;
+	int error = 0;
+
+	/* mkdir and other vnode types retain native behavior. */
+	if (vap->va_type != VREG || (vap->va_mode & S_IROTH) != 0 ||
+	    sce_exec_sysvec == NULL ||
+	    curthread->td_proc->p_sysent != sce_exec_sysvec)
+		return (0);
+	/* Own-thread borrow: exec single-threads before replacing p_emuldata
+	 * or setting title; fork copies it before publishing the child. There
+	 * is no runtime title setter. Avoid sp->lock under the locked vnode
+	 * (identity locks precede vnode locks), and no lazy allocation here. */
+	sp = curthread->td_proc->p_emuldata;
+	if (sp == NULL || !sp->title)
+		return (0);
+	mp = dvp->v_mount;
+	/* null_nodeget shares the lower vnode's lock and holds its reference;
+	 * the locked parent stabilizes every lower vnode, including stacks.
+	 * Follow the actual directory, not an unlocked mount's lower root. */
+	while (strcmp(mp->mnt_stat.f_fstypename, "nullfs") == 0) {
+		dvp = NULLVPTOLOWERVP(dvp);
+		mp = dvp->v_mount;
+	}
+	mtx_lock(&sce_mount_mtx);
+	LIST_FOREACH(r, &sce_mounts, link) {
+		if (r->mp == mp && r->pfs_options != 0 &&
+		    fsidcmp(&r->fsid, &mp->mnt_stat.f_fsid) == 0) {
+			error = EINVAL;
+			break;
+		}
+	}
+	mtx_unlock(&sce_mount_mtx);
+	return (error);
+}
+
+static struct mac_policy_ops sce_pfs_ops = {
+	.mpo_vnode_check_create = sce_pfs_check_create,
+};
+static struct mac_policy_conf sce_pfs_conf = {
+	.mpc_name = "sce_pfs_create",
+	.mpc_fullname = "Orbis PFS create mode",
+	.mpc_ops = &sce_pfs_ops,
+	.mpc_loadtime_flags = MPC_LOADTIME_FLAG_UNLOADOK,
+};
+/* Dependency metadata only: registration belongs to sce_modevent so a
+ * refused personality load cannot leave a separate policy module behind. */
+MODULE_DEPEND(sce, kernel_mac_support, MAC_VERSION, MAC_VERSION, MAC_VERSION);
+
+int
+sce_pfs_create_load(void)
+{
+
+	return (mac_policy_modevent(NULL, MOD_LOAD, &sce_pfs_conf));
+}
+
+void
+sce_pfs_create_unload(void)
+{
+	int error;
+
+	/* UNLOADOK, no label slot: pinned MAC unregister cannot refuse this. */
+	error = mac_policy_modevent(NULL, MOD_UNLOAD, &sce_pfs_conf);
+	if (error != 0)
+		panic("pfs create policy unload: %d", error);
 }

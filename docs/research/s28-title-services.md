@@ -247,3 +247,38 @@ user name are not recorded here):
 read, or something else). The VM's UFS alias must give the same answer (ADR-016, re-evaluation
 "PFS-specific semantics"). The NP and requester differences come from account state and the
 launch path, not from the ABI.
+
+S29.6 (`op-hdt.43`) adds a klog-only create matrix before the unchanged
+`probe.txt` test: flags `0x601`, `0x201`, `0x602`, `0x202`, each with modes
+`0600`, `0666`, `0777`, use distinct files `m00`–`m11`. The first successful
+file is reopened with `0x0`, `0x1`, `0x2`, `0x401`, `0x402` and mode 0;
+all returned descriptors are closed and every created matrix file is unlinked,
+with raw results logged. If the original `0x601`/`0600` probe fails, the first
+successful matrix pair drives a labelled fallback round trip. This prepares
+the comparison; no new retail or VM result is claimed.
+
+### Create matrix on retail (2026-11-01, op-hdt.43)
+
+**MEASURED, retail 11.00** (same private klog; save deleted by the owner before the run, since
+retail refuses to reopen a save with our keystone, see `s29-keystone.md`): on a freshly created
+save, every create with mode `0600` fails `0x80020016` and the kernel logs
+`pfs_create() line=531 error=22`, whatever the flags (`0x601`, `0x201`, `0x602`, `0x202`).
+Modes `0666` and `0777` succeed with all four flag sets. Opening an existing file with `0x0`,
+`0x1`, `0x2`, `0x401` and `0x402` succeeds, and unlink succeeds. The probe row then fell back to
+`0x601`/`0666` and the write/read round trip matched. **OPEN:** the exact mode rule; three
+values cannot separate "group or other bits required", "other read required" or a list of
+allowed modes.
+
+The second retail run uses a mode-only list with flags `0x202` for every entry and modes `0400`, `0444`, `0600`, `0604`, `0606`, `0640`, `0644`, `0660`, `0664`, `0666`, `0700`, `0755`, `0777`, `0000` in files `m00`–`m13`.
+
+### Mode rule (2026-11-01, op-hdt.43)
+
+**MEASURED, retail 11.00** (second matrix, flags `0x202`, fresh save): creates with modes
+`0444`, `0604`, `0606`, `0644`, `0664`, `0666`, `0755`, `0777` succeed; `0400`, `0600`, `0640`,
+`0660`, `0700`, `0000` fail `0x80020016` (`pfs_create() line=531 error=22`). Every success has
+the other-read bit `S_IROTH` (`0004`) and every failure lacks it; `0640` shows that group read
+is not enough. **Rule (MEASURED on these 14 modes): a PFS file create without `S_IROTH` is
+`EINVAL`.** Whether the umask is applied before the check is not separable from these values.
+Opening the existing `0444` file `m01` with `0x0` succeeds and with `0x1`, `0x2`, `0x401`,
+`0x402` fails `0x8002000d` (`EACCES`): the title is not root on retail. In the VM the title runs
+as uid 0 (op-gf6.25), so those opens succeed there.

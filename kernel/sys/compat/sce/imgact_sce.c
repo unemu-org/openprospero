@@ -543,6 +543,11 @@ sce_modevent(module_t mod, int type, void *data __unused)
 									error = sce_lvd_load();
 									if (error == 0) {
 										error = sce_pfsctl_load();
+										if (error == 0) {
+											error = sce_pfs_create_load();
+											if (error != 0)
+												sce_pfsctl_unload();
+										}
 										if (error != 0)
 											sce_lvd_unload();
 									}
@@ -598,6 +603,7 @@ sce_modevent(module_t mod, int type, void *data __unused)
 		if (error != 0)
 			printf("sce: exec_unregister failed (%d)\n", error);
 		else {
+			sce_pfs_create_unload();
 			sce_fork_unload();
 			sce_pfsctl_unload();
 			sce_lvd_unload();

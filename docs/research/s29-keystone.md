@@ -155,3 +155,14 @@
 **INFERRED:** Ordinary file support covers keystone loading and copying, subject to the existing filesystem restrictions.
 **INFERRED:** Generic ioctl delegation does not implement the missing SBL verification service.
 **READ:** Retail SBL internals remain UNKNOWN; no replacement validation, bypass, or secret-generation procedure was developed.
+
+## Retail measurement (2026-11-01)
+
+**MEASURED, retail 11.00** (owner's console, the kit title with OpenProspero's own keystone;
+private klog under `/Volumes/Dane/orbkit-dev/private/console-2026-11-01/opmenu-retail1`): the
+first launch created the save (Mount2 CREATE returned 0). On the next launch the existing save's
+PFS image mounted (`[PFS] mount ... finished 0`), was unmounted again, and libSceSaveData
+reported `ExecResult 0x809f805d`, public `0x809f000f`. The title and save keystones are the same
+bytes, so this is the single-keystone SBL verification refusing our keystone, the branch at
+SC `0xb8611`/`0xb8655` above. The VM accepts it by design (ADR-016 decision 8): a save of a
+title built with our keystone reopens in the VM and not on a console.

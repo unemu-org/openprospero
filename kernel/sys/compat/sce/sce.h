@@ -45,6 +45,10 @@ void	sce_thread_exec(struct thread *td);
 void	sce_thread_start(struct thread *td);
 void	sce_thread_fork(struct thread *td, struct thread *child);
 
+/* PFS create policy follows the personality's admitted load/unload path. */
+int	sce_pfs_create_load(void);
+void	sce_pfs_create_unload(void);
+
 /* One rate-limited line; true only when emitted (chapter 10). */
 bool	sce_unsupported(struct thread *td, const char *what, const char *fmt, ...)
 	    __printflike(3, 4);

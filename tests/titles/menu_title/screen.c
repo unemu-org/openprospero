@@ -137,7 +137,7 @@ int screen_show(unsigned highlight, unsigned selected, const char *error)
                 text(fb, queried ? 210 : 550, line, 0xff9ce6bc);
             }
             for (unsigned i = 0; i < services_count(); ++i)
-                draw_text(fb, 245 + i * 26, services_line(i), 0xff9ce6bc, 2, SERVICE_LINE_SIZE);
+                draw_text(fb, 245 + i * 24, services_line(i), 0xff9ce6bc, 2, SERVICE_LINE_SIZE);
             if (error) text(fb, queried ? 680 : 620, error, 0xffffa060);
             /* Avoid signed overflow even if left running indefinitely. */
             serial = serial == INT64_MAX ? 1 : serial + 1;

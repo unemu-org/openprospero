@@ -23,11 +23,17 @@ static void append(const char *s, unsigned size)
     answers[count][used] = 0;
 }
 
-static void hex(uint32_t value)
+static void format_hex(char number[11], uint32_t value)
 {
     static const char digits[] = "0123456789abcdef";
-    char number[11] = "0x00000000";
+    number[0] = '0'; number[1] = 'x'; number[10] = 0;
     for (unsigned i = 0; i < 8; ++i) number[2 + i] = digits[(value >> (28 - 4 * i)) & 15];
+}
+
+static void hex(uint32_t value)
+{
+    char number[11] = "0x00000000";
+    format_hex(number, value);
     append(number, sizeof(number));
 }
 
@@ -119,6 +125,80 @@ static void np_query(int32_t user)
     finish();
 }
 
+static const struct {
+    int flags, mode;
+    const char *mode_text;
+} create_pairs[] = {
+    {0x202, 0400, "0400"},
+    {0x202, 0444, "0444"},
+    {0x202, 0600, "0600"},
+    {0x202, 0604, "0604"},
+    {0x202, 0606, "0606"},
+    {0x202, 0640, "0640"},
+    {0x202, 0644, "0644"},
+    {0x202, 0660, "0660"},
+    {0x202, 0664, "0664"},
+    {0x202, 0666, "0666"},
+    {0x202, 0700, "0700"},
+    {0x202, 0755, "0755"},
+    {0x202, 0777, "0777"},
+    {0x202, 0000, "0000"},
+};
+
+static void matrix_log(const char *operation, const char *detail, const char *mode, int rc)
+{
+    char number[11], line[SERVICE_LINE_SIZE];
+    format_hex(number, (uint32_t)rc);
+    const char *parts[] = {"S28MENU matrix ", operation, " ", detail,
+        mode ? " mode " : "", mode ? mode : "", " rc ", number, "\n"};
+    unsigned at = 0;
+    for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i)
+        for (unsigned j = 0; parts[i][j] && at + 1 < sizeof(line); ++j)
+            line[at++] = parts[i][j];
+    line[at] = 0;
+    sceKernelDebugOutText(0, line);
+}
+
+static void matrix_path(char *path, unsigned length, unsigned index)
+{
+    path[length] = '/'; path[length + 1] = 'm';
+    path[length + 2] = (char)('0' + index / 10);
+    path[length + 3] = (char)('0' + index % 10);
+    path[length + 4] = 0;
+}
+
+static int save_create_matrix(char *path, unsigned length)
+{
+    unsigned created = 0;
+    int first = -1;
+    for (unsigned i = 0; i < sizeof(create_pairs) / sizeof(create_pairs[0]); ++i) {
+        matrix_path(path, length, i);
+        int fd = sceKernelOpen(path, create_pairs[i].flags, create_pairs[i].mode);
+        matrix_log("create flags", "0x202", create_pairs[i].mode_text, fd);
+        if (fd >= 0) {
+            created |= 1u << i;
+            if (first < 0) first = (int)i;
+            matrix_log("close", path + length + 1, 0, sceKernelClose(fd));
+        }
+    }
+    if (first >= 0) {
+        static const int flags[] = {0x0, 0x1, 0x2, 0x401, 0x402};
+        static const char *const flag_text[] = {"0x0", "0x1", "0x2", "0x401", "0x402"};
+        matrix_path(path, length, (unsigned)first);
+        for (unsigned i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
+            int fd = sceKernelOpen(path, flags[i], 0);
+            matrix_log("existing flags", flag_text[i], 0, fd);
+            if (fd >= 0) matrix_log("close", path + length + 1, 0, sceKernelClose(fd));
+        }
+    }
+    for (unsigned i = 0; i < sizeof(create_pairs) / sizeof(create_pairs[0]); ++i) {
+        if (!(created & (1u << i))) continue;
+        matrix_path(path, length, i);
+        matrix_log("unlink", path + length + 1, 0, sceKernelUnlink(path));
+    }
+    return first;
+}
+
 static void save_query(int32_t user)
 {
     int rc = sceSaveDataInitialize3(0);
@@ -162,6 +242,7 @@ static void save_query(int32_t user)
         unavailable("SaveData file rc NA SKIPPED INVALID MOUNT POINT");
         goto unmount;
     }
+    int first = save_create_matrix(path, length);
     const char suffix[] = "/probe.txt";
     for (unsigned i = 0; i < sizeof(suffix); ++i) path[length + i] = suffix[i];
 
@@ -170,6 +251,15 @@ static void save_query(int32_t user)
      * for this direct API (there is no libc open/errno/TLS path here). */
     int fd = sceKernelOpen(path, 0x601, 0600);
     result("sceKernelOpen", fd, "SAVE WRITE");
+    if (fd < 0 && first >= 0) {
+        fd = sceKernelOpen(path, create_pairs[first].flags, create_pairs[first].mode);
+        begin("sceKernelOpen", fd);
+        append("SAVE WRITE FALLBACK flags ", SERVICE_LINE_SIZE);
+        append("0x202", SERVICE_LINE_SIZE);
+        append(" mode ", 6);
+        append(create_pairs[first].mode_text, SERVICE_LINE_SIZE);
+        finish();
+    }
     if (fd < 0) goto unmount;
     static const char payload[] = "S28MENU";
     size_t written = sceKernelWrite(fd, payload, sizeof(payload) - 1);

@@ -66,7 +66,7 @@ OpenProspero's own keystone, with no Sony secrets; a console rejects it
 generator for the staged GP4 passcode and checks SFO identity, types and display fields,
 the generated icon dimensions, staged eboot, module inventory, and an exact
 NID/provider allowlist from the title's own OELF. Unknown imports fail the build.
-The check permits only the four direct libkernel file calls used inside the
+The check permits only the five direct libkernel file calls used inside the
 SaveData mount, rejects unknown imports (including network/libc file imports),
 and rejects generic abort reporters and `/data/` paths.
 
@@ -78,9 +78,10 @@ the remaining UserService calls, and SaveData. Results stay on
 screen; selecting Settings again makes no additional service calls. Start,
 About, input edges, retry limits, flip waits, the 16,667-microsecond loop sleep
 and the existing framebuffer allocation limits are preserved. Results use
-smaller glyphs, up to 17 rows of 95 characters (1,632 bytes of static row
-storage), with bounded stack buffers and no heap, libc initialization or
-additional threads. A failed query does not stop subsequent independent
+smaller glyphs, up to 18 rows of 95 characters (1,728 bytes of static row
+storage), spaced 24 pixels apart from y=245 through y=653, leaving room for
+the error line at y=680 in 720p. Stack buffers are bounded, with no heap,
+libc initialization or additional threads. A failed query does not stop subsequent independent
 queries. Dependent calls are skipped when their input or initialization failed.
 
 The two missing kit declarations are now supplied by the title-local
@@ -109,15 +110,30 @@ title's compiled SDK predates CREATE2: libSceSaveData adds CREATE to CREATE2
 only from SDK `0x04500000`, so a missing save answers `0x809f0008`. On exactly
 that result the title mounts once more with `RDWR | CREATE` and logs it as
 `sceSaveDataMount2 CREATE` (offsets in `services_1100.h`). There is no
-fallback directory. File calls are the typed `sceKernelOpen/Write/Read/Close`
+fallback directory. File calls are the typed `sceKernelOpen/Write/Read/Close/Unlink`
 from `orbis/libkernel.h`, avoiding libc/errno/TLS. Direct open uses native
 Orbis/FreeBSD flags (`0x601`: WRONLY/CREAT/TRUNC; `0`: RDONLY), since this SDK's
 musl `<fcntl.h>` contains Linux flags. Every successful mount reaches an
 unmount attempt, including file/close/readback failures or malformed mount
-paths; unmount errors are displayed. No other call is retried, and partial I/O
-or mismatched bytes are reported without claiming a successful round trip.
+paths; unmount errors are displayed. Partial I/O or mismatched bytes are
+reported without claiming a successful round trip.
 
-Every actual call produces one screen row and the same klog row prefixed by
+Before the probe, S29.6 (`op-hdt.43`) logs a create matrix to klog only:
+flags `0x601`, `0x201`, `0x602`, `0x202`, each with modes `0600`, `0666`,
+`0777`, using distinct files `m00` through `m11` in the mount. Each raw open
+return and descriptor close is logged. The first successfully created file
+is reopened with flags `0x0`, `0x1`, `0x2`, `0x401`, `0x402` and mode 0;
+every created matrix file is then unlinked, with each return logged.
+The original `probe.txt` open stays `0x601`, `0600`, labelled `SAVE WRITE`.
+If it fails and a matrix create succeeded, the first successful flags/mode
+pair is tried once on `probe.txt`, labelled `SAVE WRITE FALLBACK flags 0x... mode 0...`,
+before the same write/close/open/read/close sequence. With no successful
+matrix create, a failed probe goes straight to unmount. Normal success
+still uses 16 screen rows, the CREATE mount retry uses 17, and the retry
+plus a successful file fallback uses all 18.
+
+Outside the klog-only matrix, every actual call produces one screen row and
+the same klog row prefixed by
 `S28MENU`: **`<call name> 0x<8 hex digits> <short answer>`**. File open returns
 a descriptor; read/write return byte counts or the low 32 bits of an error
 code. Unavailable/skipped calls instead say **`rc NA`**, which is a title
@@ -197,6 +213,7 @@ stored in this worktree.
 | libkernel | sceKernelWrite | `4wSze92BhLI` |
 | libkernel | sceKernelRead | `Cg4srZ6TKbU` |
 | libkernel | sceKernelClose | `UK2Tl2DWUns` |
+| libkernel | sceKernelUnlink | `AUXVxWeJU-A` |
 | libSceSystemService | sceSystemServiceGetStatus | `rPo6tV8D9bM` |
 | libSceSystemService | sceSystemServiceGetAppStatus | `t5ShV0jWEFE` |
 | libSceNpManager | sceNpGetState | `eQH7nWPcAgc` |
@@ -205,6 +222,10 @@ stored in this worktree.
 Existing `sceUserServiceGetInitialUser` (`CdWp0oHWGr0`) remains in the
 UserService record. Only NID/provider metadata and derived ABI facts appear
 here; measurement artifacts remain in `/private/tmp`.
+
+S29.6 adds `sceKernelUnlink` to the exact libkernel allowlist. Its name-to-NID
+oracle result `AUXVxWeJU-A` matches the libkernel export in the same local
+orbdata `core.json`; linking and OELF verification check the title import.
 
 ### SystemService READ evidence
 
@@ -418,7 +439,7 @@ The exact direct system imports are:
 
 | System module | Purpose |
 | --- | --- |
-| `libkernel.prx` | debug text, sleep, direct memory, SaveData-only open/write/read/close |
+| `libkernel.prx` | debug text, sleep, direct memory, SaveData-only open/write/read/close/unlink |
 | `libSceVideoOut.prx` | open/close, buffer registration, flip status and submit |
 | `libScePad.prx` | init, open standard pad, read state |
 | `libSceUserService.prx` | initialize, initial ID, login ID list and user name |

@@ -53,6 +53,84 @@ static int pfs_mkdir(const char *path)
 {
     i64 r=S(136,path,0700,0);return success(r)||error(r,17);
 }
+/* S29.6 / op-hdt.43: both retail create matrices, direct and via LNC nullfs.
+ * Mask zero separates the table from the additional post-umask probe. */
+static void pfs_create_case(const char *path, unsigned flags, unsigned mode)
+{
+    i64 fd=S(5,path,flags,mode);
+    int created=success(fd), rejected=error(fd,22);
+    close_fd(created?fd:-1);
+    check((mode&0004)?created:rejected,"PFS retail create mode result");
+    if(created) {
+        check(success(S(10,path,0,0)),"PFS successful create unlinks");
+    } else {
+        /* Unlink distinguishes absence from an unreadable leftover file. */
+        check(error(S(10,path,0,0),2),"PFS EINVAL leaves no file behind");
+    }
+}
+static void pfs_create_test(const char *path)
+{
+    static const unsigned modes[]={0400,0444,0600,0604,0606,0640,0644,
+        0660,0664,0666,0700,0755,0777,0000};
+    static const char * const names[]={"0400","0444","0600","0604","0606",
+        "0640","0644","0660","0664","0666","0700","0755","0777","0000"};
+    static const unsigned flags[]={0x601,0x201,0x602,0x202};
+    static const unsigned first_modes[]={0600,0666,0777};
+    /* 607 checks sp->title before touching either pointer: a system
+     * process would try copyinstr(1) and return EFAULT instead of EPERM. */
+    check(error(S(607,1,0,0),1),"PFS create probe uses title class");
+    if(failures)return;
+    out("PFS create matrix path ");out(path);out("\n");
+    i64 mask=S(60,0,0,0);
+    check(success(mask),"PFS create matrix clears umask");
+    if(failures)return;
+    for(unsigned i=0;i<sizeof(modes)/sizeof(modes[0]);i++) {
+        out("PFS retail 0x202 mode ");out(names[i]);out("\n");
+        pfs_create_case(path,0x202,modes[i]);
+    }
+    for(unsigned f=0;f<4;f++)for(unsigned m=0;m<3;m++)
+        pfs_create_case(path,flags[f],first_modes[m]);
+    /* New-file O_EXCL still goes through create; existing O_EXCL is EEXIST. */
+    pfs_create_case(path,0xa02,0600);
+    pfs_create_case(path,0xa02,0604);
+    i64 fd=S(5,path,0x202,0666);int created=success(fd);
+    check(created,"PFS existing-open fixture");close_fd(created?fd:-1);
+    if(created) {
+        static const unsigned opens[]={0,1,2,0x401,0x402,0x201,0x202,0x601,0x602};
+        for(unsigned i=0;i<sizeof(opens)/sizeof(opens[0]);i++) {
+            fd=S(5,path,opens[i],0000);int ok=success(fd);close_fd(ok?fd:-1);
+            check(ok,"PFS existing open ignores create mode");
+        }
+        fd=S(5,path,0xa02,0000);int exclusive=error(fd,17);
+        close_fd(success(fd)?fd:-1);
+        check(exclusive,"PFS existing O_EXCL remains EEXIST");
+        check(success(S(10,path,0,0)),"PFS existing file unlinks");
+    }
+    S(60,0004,0,0);
+    fd=S(5,path,0x202,0666);int rejected=error(fd,22),created_masked=success(fd);
+    close_fd(created_masked?fd:-1);
+    check(rejected,"PFS create checks mode after umask (ASSUMED)");
+    check(error(S(10,path,0,0),2),"PFS masked EINVAL leaves no file");
+    S(60,mask,0,0);
+}
+static void pfs_title_create(const char *path)
+{
+    /* The mount owner runs at the ShellCore policy path. Exec the unlisted
+     * probe path to assign the default title profile, as other title probes
+     * do; fork alone would retain ShellCore's system class. */
+    i64 pid=S(2,0,0,0);
+    int forked=success(pid);
+    check(forked,"PFS forks title create probe");
+    if(!forked)return;
+    if(pid==0) {
+        const char *args[]={"/root/orbis/nmount","pfs-create",path,0};
+        S(59,args[0],args,0);
+        sys_exit(90);
+    }
+    int status=-1;
+    check(S(7,pid,&status,0)==pid && !failed && status==0,
+        "PFS title create matrix exits successfully");
+}
 /* phase 0: complete test; 1: format only; 2: mount prison0-patched image. */
 static int pfs_test(int phase)
 {
@@ -100,7 +178,9 @@ static int pfs_test(int phase)
             "PFS statfs preserves /dev/lvdN and native ufs type");
         if(failures)goto cleanup;
         if(pass==0) {
-            file=S(5,file_path,0x601,0600);ok=success(file);
+            pfs_title_create("/mnt/pfs/s29-nmount/create-matrix");
+            if(failures)goto cleanup;
+            file=S(5,file_path,0x601,0604);ok=success(file);
             if(!ok)file=-1;
             if(ok)ok=S(4,file,"nmount\n",7)==7 && !failed;
             close_fd(file);file=-1;
@@ -113,10 +193,21 @@ static int pfs_test(int phase)
         r=S(378,opts,6,0);ok=success(r);if(ok)aliased=1;
         check(ok && content(alias_file),"PFS LNC nullfs savedata0 alias reads save file");
         if(failures)goto cleanup;
+        if(pass==0) {
+            /* ShellCore's own metadata creates must accept mode 0600. */
+            const char *system_file="/mnt/sandbox/NPXS20001_000/savedata0/system-create";
+            file=S(5,system_file,0x602,0600);ok=success(file);
+            close_fd(ok?file:-1);file=-1;
+            check(ok,"PFS ShellCore alias create without S_IROTH succeeds");
+            if(ok)check(success(S(10,system_file,0,0)),"PFS ShellCore file unlinks");
+            if(failures)goto cleanup;
+            pfs_title_create("/mnt/sandbox/NPXS20001_000/savedata0/create-matrix");
+            if(failures)goto cleanup;
+        }
         ok=success(S(22,pfs_alias,0,0));if(ok)aliased=0;
         check(ok,"PFS unmounts LNC savedata0 alias first");if(failures)goto cleanup;
         if(pass==2) {
-            file=S(5,"/mnt/pfs/s29-nmount/ro-probe",0x601,0600);
+            file=S(5,"/mnt/pfs/s29-nmount/ro-probe",0x601,0604);
             ok=error(file,30);if(!failed)close_fd(file);file=-1;
             check(ok,"PFS MNT_RDONLY refuses writes");if(failures)goto cleanup;
         }
@@ -145,6 +236,10 @@ int main(u64 *stack)
 {
     char **argv = (char **)(stack+1);
     const char *mode = stack[0] > 1 ? argv[1] : "title";
+    if (equal(mode,"pfs-create")) {
+        if(stack[0]!=3)return 1;
+        pfs_create_test(argv[2]);return failures;
+    }
     if (equal(mode,"pfs")) return pfs_test(0);
     if (equal(mode,"pfs-prepare")) return pfs_test(1);
     if (equal(mode,"pfs-unclean")) return pfs_test(2);

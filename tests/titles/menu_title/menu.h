@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 void menu_log(const char *event, int value);
-enum { SERVICE_LINES = 17, SERVICE_LINE_SIZE = 96 };
+enum { SERVICE_LINES = 18, SERVICE_LINE_SIZE = 96 };
 void services_run(void);
 unsigned services_count(void);
 const char *services_line(unsigned index);

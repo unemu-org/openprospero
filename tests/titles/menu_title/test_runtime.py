@@ -63,6 +63,7 @@ int sceKernelOpen(const char *, int32_t, mode_t);
 size_t sceKernelWrite(int32_t, const void *, size_t);
 size_t sceKernelRead(int32_t, void *, size_t);
 int sceKernelClose(int32_t);
+int sceKernelUnlink(const char *);
 int scePadInit(void);
 int scePadOpen(int32_t, int32_t, int32_t, void *);
 int scePadReadState(int32_t, OrbisPadData *);
@@ -92,6 +93,9 @@ static int flips, submissions, selections, highlights, read_failures, read_recov
 static int64_t completed;
 static uint32_t memory[ALLOC / 4];
 static int initial_calls, file_opens, file_closes, service_logs, mounts;
+static unsigned matrix_creates, matrix_existing, matrix_unlinks, matrix_log_count;
+static unsigned matrix_created[14], matrix_closed[14], matrix_removed[14], existing_closed[5];
+static char matrix_logs[52][SERVICE_LINE_SIZE];
 static int rendered;
 static char calls[32], logs[SERVICE_LINES][SERVICE_LINE_SIZE];
 static unsigned call_count;
@@ -102,8 +106,55 @@ static int row_contains(const char *text) {
 }
 static int failed(int s) { return scenario == s || (scenario == 26 && (s == 10 || s == 11 || s == 12)); }
 
+static void check_matrix(void) {
+    int ran_matrix = scenario >= 7 && scenario != 9 && scenario != 12 && scenario != 13 &&
+        scenario != 24 && scenario != 26 && scenario != 27 && scenario != 28;
+    if (!ran_matrix) {
+        assert(matrix_creates == 0 && matrix_existing == 0 && matrix_unlinks == 0 && matrix_log_count == 0);
+        return;
+    }
+    static const unsigned modes[] = {0400, 0444, 0600, 0604, 0606, 0640, 0644,
+                                     0660, 0664, 0666, 0700, 0755, 0777, 0000};
+    static const unsigned existing_flags[] = {0, 1, 2, 0x401, 0x402};
+    unsigned log = 0, created_count = 0;
+    char expected[SERVICE_LINE_SIZE];
+    assert(matrix_creates == 14);
+    for (unsigned i = 0; i < 14; ++i) {
+        int succeeds = scenario != 14 && !(scenario == 39 && !(modes[i] & 0077));
+        snprintf(expected, sizeof(expected), "S28MENU matrix create flags 0x202 mode %04o rc 0x%08x\n",
+                 modes[i], succeeds ? 100 + i : 0x80020016u);
+        assert(strcmp(matrix_logs[log++], expected) == 0);
+        assert(matrix_created[i] == (unsigned)succeeds && matrix_closed[i] == (unsigned)succeeds &&
+               matrix_removed[i] == (unsigned)succeeds);
+        if (succeeds) {
+            ++created_count;
+            snprintf(expected, sizeof(expected), "S28MENU matrix close m%02u rc 0x00000000\n", i);
+            assert(strcmp(matrix_logs[log++], expected) == 0);
+        }
+    }
+    assert(matrix_existing == (created_count ? 5u : 0u));
+    for (unsigned i = 0; i < matrix_existing; ++i) {
+        snprintf(expected, sizeof(expected), "S28MENU matrix existing flags 0x%x rc 0x%08x\n",
+                 existing_flags[i], 200 + i);
+        assert(strcmp(matrix_logs[log++], expected) == 0 && existing_closed[i] == 1);
+        snprintf(expected, sizeof(expected), "S28MENU matrix close m%02u rc 0x00000000\n",
+                 scenario == 39 ? 1u : 0u);
+        assert(strcmp(matrix_logs[log++], expected) == 0);
+    }
+    for (unsigned i = 0; i < 14; ++i) {
+        if (!matrix_created[i]) continue;
+        snprintf(expected, sizeof(expected), "S28MENU matrix unlink m%02u rc 0x00000000\n", i);
+        assert(strcmp(matrix_logs[log++], expected) == 0);
+    }
+    assert(matrix_unlinks == created_count && log == matrix_log_count);
+}
+
 int sceKernelDebugOutText(int channel, const char *line, ...) {
     assert(channel == 0 && strncmp(line, "S28MENU ", 8) == 0);
+    if (strncmp(line + 8, "matrix ", 7) == 0) {
+        assert(matrix_log_count < 52 && strlen(line) < SERVICE_LINE_SIZE);
+        strcpy(matrix_logs[matrix_log_count++], line);
+    }
     if (strncmp(line + 8, "sce", 3) == 0 ||
         strncmp(line + 8, "App status", 10) == 0 ||
         strncmp(line + 8, "NpManager", 9) == 0 ||
@@ -199,22 +250,47 @@ int sceSaveDataMount2(const OrbisSaveDataMount2 *m, OrbisSaveDataMountResult *r)
     called('M');
     assert(m->userId == 1 && !m->unk1 && !m->unk2);
     assert(strcmp(m->dirName->data, "S28SERVICES") == 0);
-    /* Scenario 38: an old-SDK CREATE2 miss, then the explicit CREATE retry. */
+    /* Scenarios 38/39: an old-SDK CREATE2 miss, then the explicit CREATE retry. */
     assert(m->blocks == 96 && m->mountMode == (++mounts == 1 ? 34 : 6));
-    assert(mounts == 1 || scenario == 38);
+    assert(mounts == 1 || scenario == 38 || scenario == 39);
     for (unsigned i = 0; i < sizeof(m->reserved); ++i) assert(m->reserved[i] == 0);
-    if (scenario == 38 && mounts == 1) return (int32_t)0x809f0008;
+    if ((scenario == 38 || scenario == 39) && mounts == 1) return (int32_t)0x809f0008;
     if (scenario == 24) memset(r->mountPathName, 'X', sizeof(r->mountPathName));
     else strcpy(r->mountPathName, scenario == 28 ? "relative" : "/savedata0");
     return scenario == 13 ? (int32_t)0x8000000d : 0;
 }
 int sceKernelOpen(const char *p, int32_t flags, mode_t mode) {
+    if (strncmp(p, "/savedata0/m", 12) == 0) {
+        assert(strlen(p) == 14 && p[12] >= '0' && p[12] <= '1' &&
+               p[13] >= '0' && p[13] <= '9');
+        unsigned index = (unsigned)(p[12] - '0') * 10 + (unsigned)(p[13] - '0');
+        assert(index < 14);
+        if (flags & 0x200) {
+            static const mode_t modes[] = {0400, 0444, 0600, 0604, 0606, 0640, 0644,
+                                          0660, 0664, 0666, 0700, 0755, 0777, 0000};
+            assert(index == matrix_creates++ && flags == 0x202 && mode == modes[index]);
+            if (scenario == 14 || (scenario == 39 && !(mode & 0077))) return (int32_t)0x80020016;
+            assert(!matrix_created[index]); matrix_created[index] = 1;
+            return 100 + (int)index;
+        }
+        static const int existing_flags[] = {0, 1, 2, 0x401, 0x402};
+        assert(mode == 0 && matrix_creates == 14 && matrix_created[index] && matrix_closed[index] &&
+               matrix_unlinks == 0 && index == (scenario == 39 ? 1u : 0u));
+        assert(matrix_existing < 5 && flags == existing_flags[matrix_existing]);
+        return 200 + (int)matrix_existing++;
+    }
     assert(strcmp(p, "/savedata0/probe.txt") == 0);
+    /* All matrix files are removed before the unchanged probe is attempted. */
+    for (unsigned i = 0; i < 14; ++i) assert(matrix_removed[i] == matrix_created[i]);
     if (++file_opens == 1) {
         called('O'); assert(flags == 0x601 && mode == 0600);
+        if (scenario == 39) return (int32_t)0x80020016;
         return scenario == 14 ? (int32_t)0x8000000e : 10;
     }
-    called('o'); assert(file_opens == 2 && flags == 0 && mode == 0);
+    if (scenario == 39 && file_opens == 2) {
+        called('F'); assert(flags == 0x202 && mode == 0444); return 10;
+    }
+    called('o'); assert(file_opens == (scenario == 39 ? 3 : 2) && flags == 0 && mode == 0);
     return scenario == 18 ? (int32_t)0x80000012 : 11;
 }
 size_t sceKernelWrite(int32_t fd, const void *p, size_t size) {
@@ -227,10 +303,30 @@ size_t sceKernelRead(int32_t fd, void *p, size_t size) {
     return scenario == 19 ? (size_t)(int64_t)(int32_t)0x80000013 : scenario == 20 ? 3 : 7;
 }
 int sceKernelClose(int32_t fd) {
+    if (fd >= 200) {
+        assert(fd < 205 && (unsigned)(fd - 200) < matrix_existing && !existing_closed[fd - 200]++);
+        return 0;
+    }
+    if (fd >= 100) {
+        assert(fd < 114 && matrix_created[fd - 100] && !matrix_closed[fd - 100]++);
+        return 0;
+    }
     assert(++file_closes <= 2);
     called(fd == 10 ? 'C' : 'c');
     return scenario == 17 && fd == 10 ? (int32_t)0x80000011 :
         scenario == 22 && fd == 11 ? (int32_t)0x80000016 : 0;
+}
+int sceKernelUnlink(const char *p) {
+    assert(matrix_creates == 14 && matrix_existing == 5);
+    for (unsigned i = 0; i < 5; ++i) assert(existing_closed[i] == 1);
+    for (unsigned i = 0; i < 14; ++i) {
+        char expected[32]; snprintf(expected, sizeof(expected), "/savedata0/m%02u", i);
+        if (strcmp(p, expected)) continue;
+        assert(matrix_created[i] && matrix_closed[i] == 1 && !matrix_removed[i]++);
+        ++matrix_unlinks;
+        return 0;
+    }
+    assert(!"unexpected unlink path"); return -1;
 }
 int sceSaveDataUmount(OrbisSaveDataMountPoint *p) {
     called('U');
@@ -298,11 +394,15 @@ int sceVideoOutSubmitFlip(int v, int index, int mode, int64_t serial) {
     ++submissions;
     if (services_count()) {
         /* Result glyphs reached the framebuffer, with all rows within 720p. */
-        unsigned ink = 0;
-        for (unsigned y = 245; y < 259; ++y)
-            for (unsigned x = 80; x < 1200; ++x)
-                if (memory[index * STRIDE + y * WIDTH + x] == 0xff9ce6bc) ++ink;
-        assert(ink > 0); ++rendered;
+        for (unsigned row = 0; row < services_count(); ++row) {
+            unsigned ink = 0, top = 245 + row * 24;
+            assert(top + 14 < 680); /* Leave room for the error line. */
+            for (unsigned y = top; y < top + 14; ++y)
+                for (unsigned x = 80; x < 1200; ++x)
+                    if (memory[index * STRIDE + y * WIDTH + x] == 0xff9ce6bc) ++ink;
+            assert(ink > 0);
+        }
+        ++rendered;
     }
     if (scenario != 4) completed = serial;
     return 0;
@@ -310,6 +410,12 @@ int sceVideoOutSubmitFlip(int v, int index, int mode, int64_t serial) {
 int main(int argc, char **argv) {
     assert(argc == 2); scenario = atoi(argv[1]);
     if (!setjmp(done)) { title_main(); assert(!"title returned"); }
+    static const unsigned row_counts[] = {
+        0, 0, 0, 0, 0, 0, 0, 16, 16, 9, 16, 16, 8, 9, 11, 16, 16, 13, 14, 16,
+        16, 16, 16, 16, 11, 16, 8, 9, 11, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 18
+    };
+    assert(SERVICE_LINES == 18 && services_count() == row_counts[scenario]);
+    check_matrix();
     assert(opens == (scenario == 1 || scenario == 5 || scenario == 6 ? 5 : scenario == 3 ? 3 : 1));
     assert(pad_opens == (scenario == 2 ? 5 : scenario == 3 ? 3 : 1));
     assert(flips == (scenario == 1 || scenario == 4 || scenario == 5 || scenario == 6 ? 0 : 1));
@@ -333,6 +439,7 @@ int main(int argc, char **argv) {
             scenario == 24 || scenario == 28 ? "TAIPQLNSMU" :
             scenario == 14 ? "TAIPQLNSMOU" : scenario == 17 ? "TAIPQLNSMOWCU" :
             scenario == 18 ? "TAIPQLNSMOWCoU" : scenario == 38 ? "TAIPQLNSMMOWCoRcU" :
+            scenario == 39 ? "TAIPQLNSMMOFWCoRcU" :
             "TAIPQLNSMOWCoRcU";
         assert(strcmp(calls, expected) == 0);
         if (scenario >= 8) assert(selections == 2 && initial_calls == 2);
@@ -377,12 +484,21 @@ int main(int argc, char **argv) {
         if (scenario == 35) assert(row_contains("sceNpGetOnlineId 0x00000000 ZZZZZZZZZZZZZZZZZZZZ"));
         if (scenario >= 29) {
             assert(row_contains("sceSaveDataUmount 0x00000000 SAVE END"));
-            assert(service_logs == (scenario == 38 ? 17 : 16));
+            assert(service_logs == (scenario == 39 ? 18 : scenario == 38 ? 17 : 16));
         }
         if (scenario == 38) {
             assert(strstr(logs[8], "sceSaveDataMount2 0x809f0008 FAILED"));
             assert(strstr(logs[9], "sceSaveDataMount2 CREATE 0x00000000 /savedata0"));
             assert(strstr(logs[14], "sceKernelRead 0x00000007 BYTES 0x00000007 S28MENU MATCH"));
+        }
+        if (scenario == 39) {
+            assert(strstr(logs[10], "sceKernelOpen 0x80020016 SAVE WRITE"));
+            assert(strstr(logs[11], "sceKernelOpen 0x0000000a SAVE WRITE FALLBACK flags 0x202 mode 0444"));
+            assert(strstr(logs[12], "sceKernelWrite 0x00000007 7 BYTES"));
+            assert(strstr(logs[13], "sceKernelClose 0x00000000 SAVE WRITE"));
+            assert(strstr(logs[14], "sceKernelOpen 0x0000000b SAVE READ"));
+            assert(strstr(logs[15], "sceKernelRead 0x00000007 BYTES 0x00000007 S28MENU MATCH"));
+            assert(strstr(logs[16], "sceKernelClose 0x00000000 SAVE READ"));
         }
         /* A second direct request also preserves all answers and makes no calls. */
         unsigned before = call_count;
@@ -406,9 +522,9 @@ def main():
                         '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                         '-include', str(root / 'mock.h'), '-I', str(root), '-I', str(HERE),
                         str(root / 'harness.c'), '-o', str(root / 'test')], check=True)
-        for scenario in range(39):
+        for scenario in range(40):
             subprocess.run([str(root / 'test'), str(scenario)], check=True, timeout=30)
-    print('S28MENU: 39 host runtime scenarios passed (ASan/UBSan)')
+    print('S28MENU: 40 host runtime scenarios passed (ASan/UBSan)')
 
 
 if __name__ == '__main__':

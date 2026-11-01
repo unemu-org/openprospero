@@ -433,7 +433,8 @@ int main(void)
         options = production[production.index("#define SCE_MOUNT_IOVS"):production.index("/* Track")]
         parser = production[production.index("static int\nsce_mount_string"):production.index(
             "/* LNC creates the mountpoint beforehand")]
-        syscall = production[production.index("int\nsys_orbis_nmount"):]
+        syscall = production[production.index("int\nsys_orbis_nmount"):production.index(
+            "/* Retail PFS create rule")]
         double = (REPO / "tests/orbis/host/nmount_pfs.c").read_text()
         with tempfile.TemporaryDirectory(prefix="orbis-nmount-pfs-") as tmp:
             source, exe = Path(tmp, "test.c"), Path(tmp, "test")
