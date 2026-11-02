@@ -107,3 +107,13 @@ and ShellCore subsequently reads its first u32 as the application's id. Preserve
 record across Sony-to-Sony exec, independently of image state; native activation starts empty.
 Authinfo/profile recomputation and native exec/exit cleanup remain as above. Evidence and
 validation: [t2-appinfo-id](../research/t2-appinfo-id.md).
+
+## Amendment 2026-11-02 (owner decision, op-gf6.7, T4 memory profile)
+
+The memory profile (SERVICE or TITLE) and the flexible-memory ledger are class-1 address-space
+state in `sce_aspace`: an `RFMEM` child shares them, a copying fork copies them, and exec builds a
+fresh address space whose profile is chosen once from the new image's class-2 title identity
+(`sp->title`, recomputed at Sony exec). A copying fork copies the parent's flexible charge to the
+child (retail behaviour unknown; accepted deviation, chapter 05 amendment of the same date); live
+direct memory and pool reservations still refuse a copying fork as before. Design and evidence:
+[m3-dmem-design](../research/m3-dmem-design.md) "T4 memory profile design".
