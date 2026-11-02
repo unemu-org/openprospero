@@ -103,7 +103,8 @@ never go there. Before adding one, check `bd memories <keyword>` and update inst
   holds `op-3yj`, the GPU runtime port from unemups4), `op-q8o` T6 commercial game to the title
   screen, `op-3p0` T7 Prospero. Each target is blocked by the previous one (T7 by T1), except that T5 runs in parallel
   with T3/T4 (owner decision 2026-10-26); its description says when it is done. T2 closed
-  2026-10-26, T3 on 2026-11-02 (its open children moved to T4, T5, T6 and `op-c1b`). A new task goes under the target it brings closer.
+  2026-10-26, T3 on 2026-11-02 (its open children moved to T4, T5, T6 and `op-c1b`), T4 on 2026-11-02 (its open
+  children moved to T6 and `op-c1b`). A new task goes under the target it brings closer.
 - Hardware track: `op-49p` H1 OpenProspero on the BC-250 board (bare metal, CI; until then the Legion with
   Proxmox/KVM is a bridge test host), `op-8ii` H2 the BC-250's GPU role. Cross-cutting: `op-ddb` upstream submissions,
   `op-c1b` quality, hardening and accepted gaps (jail escapes are P4 there). None of these gate a
