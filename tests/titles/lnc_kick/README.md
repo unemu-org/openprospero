@@ -83,3 +83,40 @@ logged in hexadecimal before exit; the process exit code does not truncate
 it. No launch retry is made. The original call can still fail on firmware
 state, title registration or missing launcher contracts; a successful build
 or mocked test is not a successful firmware launch.
+
+The optional `stop\n` action in `/lnc_kick/action` looks up the configured
+title, invokes original `sceLncUtilForceKillApp(appid)` from the existing
+system requester context, and verifies that lookup now returns signed -1.
+Exit 6 means stop/resolver/absence-verification failure. Ordinary KillApp
+can return `0x80aa0003` for app/process state; the forced export carries the
+firmware's own force flag through ShellCore to SysCore. The READ evidence
+and caller checks are in [the dev stop note](../../../docs/research/t4-dev-stop.md).
+The supervisor observed that state error from ForceKillApp even during a
+steady 90-second loop (Legion dev3). Stop permits five total forced calls, waiting one second
+after each state error except the last, and looking up the title again before
+retrying. Only `0x80aa0003` is retried; other errors fail immediately. A
+disappeared title still requires a final -1 verification. Exhaustion logs
+`dev stop state retries exhausted` and exits 6. The original 60-second guest
+step timer covers every call and delay together; a blocked API cannot extend it.
+Force still reaches original `sceKernelTerminateProcess` (652), currently
+missing in the personality, and SysCore can reject surviving process records.
+No working client-only suspend/close alternative was established. Before
+stopping a live title the requester logs original `sceLncUtilGetAppStatus`
+and its three raw words; these diagnostics grant no signal permission.
+
+The dev guest now has a labelled **dev-tool shortcut**, described in the
+[research note](../../../docs/research/t4-dev-stop.md). It can use native
+prison0 SIGKILL after this exact forced state-error exhaustion. This requester
+never sends that signal. Its new `probe\n` action reads `/lnc_kick/pids`, a
+newline-separated positive PID list from a native Sony-jail ps snapshot,
+and matches exactly one candidate's `sceKernelGetAppInfo` app ID against the
+requested title's current GetAppId. That existing read API is an additional
+verified libkernel import. No match, ambiguity, malformed input, an app-ID
+change or a read failure exits 6. Signed -1 reports `dev probe absent`.
+
+The new `absent\n` action polls GetAppId with up to 30 one-second waits and
+reports `dev wait-absent complete` only for -1; errors, a changing live ID or
+deadline exit 6. The dev guest requires this observation after any native
+signal, before remounting or original LNC relaunch. A dead PID alone is not
+completion. Rebuild the helper and restart dev up to replace both helper and
+guest script on the private ISO; up rejects helpers lacking these actions.

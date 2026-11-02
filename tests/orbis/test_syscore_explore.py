@@ -17,6 +17,14 @@ subprocess_run = subprocess.run
 
 
 class MiniSyscoreLaunch(unittest.TestCase):
+    def test_guest_iso_builder_matches_each_supported_host(self):
+        for platform, binary in (('darwin', 'hdiutil'), ('linux', 'xorriso')):
+            with self.subTest(platform=platform), patch.object(s24.sys, 'platform', platform), \
+                    patch.object(s24.subprocess, 'run') as command:
+                s24.make_guest_iso(Path('/authored/iso'), Path('/authored/guest.iso'))
+                self.assertEqual(command.call_args.args[0][0], binary)
+                self.assertIn(str(Path('/authored/guest.iso')), command.call_args.args[0])
+
     def args(self, **kwargs):
         return argparse.Namespace(**dict(dict(launch="direct", prog=None, pre=[]), **kwargs))
 

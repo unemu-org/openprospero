@@ -68,6 +68,24 @@ The script adds no build step and no build system (ADR-010): it only reads what 
 - Boot on the BC-250 bare metal, its console and result channel, pinning of the QEMU CPU model to its CPUID: S08b (`op-5ry.23`), `op-bmr.4`. Build from macOS and boot in TCG: S08 (`op-5ry.12`), closed.
 - vhost-user on macOS: S09 (`op-5ry.13`), closed; it works with our own QEMU build and one patch (chapter 09, ADR-011).
 
+## Amendment 2026-11-02 (op-gjz.6): dev loop and the Legion KVM runner
+
+A title or kernel change no longer needs a full S24 boot per test. `tests/orbis/syscore_explore.py dev up` boots the
+S24 VM once, logs in by following ShellUI's own markers (recovery dialog, LoginMgr event watch, user selection,
+account confirmation) and keeps the VM running; `dev deploy` exports a title tree read-only through QEMU 9p and
+FreeBSD p9fs and relaunches it through the original LNC; `dev reload-kernel` replaces `orbis.ko` with a clean (or,
+after 30 s, forced and diagnosed) shutdown and a fresh boot; `dev logs` and `dev down` complete the set. Stopping a
+running title uses the original ForceKillApp; until Orbis syscall 652 exists (op-q8o.7) the dev tool falls back to a
+labelled prison0 SIGKILL of exactly that title's process. This is test tooling only and never personality behaviour
+(`docs/research/t4-dev-stop.md`).
+
+The runner also works on Linux hosts with KVM (xorriso for the guest ISO, Proxmox's stock QEMU with
+`vhost-user-test-device-pci`, no macOS patch). The owner's Legion hosts it in a dedicated LXC with a hard memory cap,
+low CPU priority and exactly one VM at a time with an 8 GiB guest; images, modules and the decrypted firmware are
+copied from the Mac, where everything is still built. Measured 2026-11-02 on Legion (opgpu no-draw): `dev up` 94 s to a
+logged-in home screen, `dev deploy` 8 to 18 s, `dev reload-kernel` 140 s; the same S24 title run takes about 15 minutes
+under TCG on the Mac. The Mac remains the target for drawing runs (MoltenVK).
+
 ## Sources
 
 - OpenProspero technical plan v3, section "Environments and hardware".

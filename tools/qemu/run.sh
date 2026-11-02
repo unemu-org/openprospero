@@ -21,6 +21,8 @@
 #           session writes (tests/orbis/run.py). The kernel console stays on COM1: the loader and
 #           the kernel use port 0x3F8 only, and /etc/ttys starts no getty on ttyu1 (onifconsole).
 #           Unset: no second port. The path must not contain a comma (QEMU option syntax).
+#   RESULTS_CONTROL optional stock Unix socket for bidirectional COM2, with
+#           RESULTS retained as QEMU's chardev logfile (S24 persistent dev shell).
 #
 set -eu
 
@@ -46,7 +48,12 @@ fi
 if [ -n "${RESULTS:-}" ]; then
 	case "$RESULTS" in *,*) echo "run.sh: RESULTS must not contain a comma" >&2; exit 1 ;; esac
 	# Name both ports: any explicit serial port drops -nographic's default mon:stdio serial.
-	set -- -serial mon:stdio -chardev file,id=results,path="$RESULTS" \
+	result_backend=file,id=results,path="$RESULTS"
+	if [ -n "${RESULTS_CONTROL:-}" ]; then
+		case "$RESULTS_CONTROL" in *,*) echo "run.sh: RESULTS_CONTROL must not contain a comma" >&2; exit 1 ;; esac
+		result_backend=socket,id=results,path="$RESULTS_CONTROL",server=on,wait=off,logfile="$RESULTS"
+	fi
+	set -- -serial mon:stdio -chardev "$result_backend" \
 	    -serial chardev:results "$@"
 fi
 

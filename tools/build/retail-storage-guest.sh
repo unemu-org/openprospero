@@ -58,7 +58,7 @@ rmdir "$identity_mount"
 trap - EXIT HUP INT TERM
 # ADR-015 amendment 2026-10-31: copy only the staged package tree. ShellCore
 # owns registration, app.db and appmeta; this mount's /app is /system_ex/app.
-if [ -n "${TITLE_APPS:-}" ]; then
+if [ -n "${TITLE_APPS:-}${DEV_TITLE_DIRS:-}" ]; then
     title_mount=$(mktemp -d /tmp/orbis-titles.XXXXXX)
     title_mounted=0
     title_cleanup() {
@@ -73,10 +73,21 @@ if [ -n "${TITLE_APPS:-}" ]; then
     [ ! -L "$title_mount/app" ] || {
         echo "refusing symlink system_ex/app" >&2; exit 1;
     }
-    for title in $TITLE_APPS; do
+    for title in ${TITLE_APPS:-} ${DEV_TITLE_DIRS:-}; do
         case "$title" in
         [A-Z][A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9]) ;;
         *) echo "invalid staged TITLE_ID: $title" >&2; exit 1 ;;
+        esac
+        [ ! -e "$title_mount/app/$title" ] && [ ! -L "$title_mount/app/$title" ] || {
+            echo "system_ex title already exists (firmware apps must not be overwritten): $title" >&2; exit 1;
+        }
+        case " ${DEV_TITLE_DIRS:-} " in
+        *" $title "*)
+            # Only a mountpoint in the disposable provider. The app payload
+            # stays on the host's read-only 9P export; no metadata is copied.
+            mkdir "$title_mount/app/$title"
+            echo "retail-title $title empty dev mountpoint at /system_ex/app/$title"
+            continue ;;
         esac
         title_source="$(dirname "$0")/title-apps/$title"
         for required in eboot.bin sce_sys/param.sfo sce_sys/icon0.png; do
@@ -84,9 +95,6 @@ if [ -n "${TITLE_APPS:-}" ]; then
                 echo "missing title $title/$required" >&2; exit 1;
             }
         done
-        [ ! -e "$title_mount/app/$title" ] && [ ! -L "$title_mount/app/$title" ] || {
-            echo "system_ex title already exists (firmware apps must not be overwritten): $title" >&2; exit 1;
-        }
         cp -Rf "$title_source" "$title_mount/app/$title"
         chmod 0755 "$title_mount/app/$title/eboot.bin"
         echo "retail-title $title copied to /system_ex/app/$title"

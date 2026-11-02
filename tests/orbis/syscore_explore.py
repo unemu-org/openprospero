@@ -9,6 +9,11 @@ how far the original firmware gets and what it hits
   tests/orbis/syscore_explore.py image [--kernel]   stage the firmware, build the image
   tests/orbis/syscore_explore.py run --label r1 [--wait 60] [--workaround userdirs ...]
                                                     start SysCore once, collect
+  tests/orbis/syscore_explore.py dev up <run options>  wait for home, keep VM alive
+  tests/orbis/syscore_explore.py dev deploy <app-dir> / logs / down
+                                                    see tests/orbis/README.md
+  tests/orbis/syscore_explore.py dev reload-kernel <orbis.ko>
+                                                    clean restart; retain options
 
 image: copies the original mini-syscore and SysAvControl root executables and
 hard-links the whole decrypted firmware (OP_PS4_FW, default
@@ -22,11 +27,10 @@ run: puts tests/orbis/syscore_guest.sh and its configuration on a small ISO (a s
 disk), boots <out>/image (snapshot mode: the image is never changed), runs the script as root in
 prison0 with its output on the result port, and splits the result into
 <out>/runs/<label>/{setup,final,stdout,terminal,deci,klog,trace,cores,files,stacks,kevents}.txt.
-terminal.txt and deci.txt contain the separate jail-owned nmdm drain logs. The boot does NOT hold the
-image lock: it reads only <out>/image (never $MAKEOBJDIRPREFIX/image or the obj tree, and the
-check's QEMU test does not match its path), so it cannot corrupt a check. It waits for a free
-lock before it starts, only to avoid two TCG VMs at once; a check started during the run is
-not blocked (tools/check.sh would refuse, not wait, if the run held the lock). The script starts the
+terminal.txt and deci.txt contain the separate jail-owned nmdm drain logs. The boot reads
+the image through its private snapshot/overlays. Ordinary runs wait for the image
+lock before boot without holding it; private runs skip that wait. Only dev workers
+hold it through module preparation, observation and shutdown. The script starts the
 program with jexec in the jail, traces every Orbis call that fails (with its entry arguments),
 missing syscalls, path and name arguments, dynlib loads, process creation/exec/exit, signals
 and mdbg text with DTrace, snapshots the jail's processes with kernel stacks, and reads cores
@@ -146,7 +150,34 @@ def owner_alive(target):
         return False
     except PermissionError:
         pass
-    return lstart(pid) == start
+    # kill(pid, 0) and lstart both succeed for an unreaped zombie. In particular,
+    # down must not wait for a worker to reap QEMU while holding shutdown.lock.
+    status = subprocess.run(['ps', '-o', 'lstart=,stat=', '-p', pid], capture_output=True,
+                            text=True, env=dict(os.environ, LC_ALL='C')).stdout.strip().rsplit(None, 1)
+    return len(status) == 2 and status[0].strip() == start and not status[1].startswith('Z')
+
+
+def dev_lock_marker(owner):
+    return Path(LOCK + '.dev-' + hashlib.sha256(owner.encode()).hexdigest()[:16])
+
+
+def recover_known_dev_lock(out):
+    """Recognize an older dev worker's unmarked lock through its private state."""
+    if PRIVATE_LOCK:
+        return
+    try:
+        state = json.loads(Path(out, 'dev/state.json').read_text())
+        owner = os.readlink(LOCK)
+    except (OSError, ValueError):
+        return
+    if state.get('owner') == owner and not owner_alive(owner):
+        try:
+            if os.readlink(LOCK) == owner:
+                os.unlink(LOCK)
+                dev_lock_marker(owner).unlink(missing_ok=True)
+                print(f'syscore_explore: recovered stale dev lock ({owner})', flush=True)
+        except FileNotFoundError:
+            pass  # Another driver recovered or released it.
 
 
 def wait_free(what):
@@ -154,8 +185,8 @@ def wait_free(what):
 
     Only the lock is checked. tools/check.sh holds it for its whole run, so no process list is
     searched (pgrep -f would also match an editor or a pager that has check.sh open). A stale
-    lock (dead owner, or a reused pid) is not taken over: like tools/check.sh, the driver names
-    it and stops, and a person removes it.
+    unmarked gate lock (dead owner, or a reused pid) is not taken over: like tools/check.sh,
+    the driver names it and stops. Marked stale dev locks are recovered automatically.
     """
     if PRIVATE_LOCK:
         return
@@ -173,6 +204,17 @@ def wait_free(what):
                     continue  # released and retaken meanwhile: look again
             except FileNotFoundError:
                 return
+            marker = dev_lock_marker(owner)
+            try:
+                if marker.exists() and marker.read_text() == owner:
+                    if os.readlink(LOCK) != owner:
+                        continue
+                    os.unlink(LOCK)
+                    marker.unlink(missing_ok=True)
+                    print(f'syscore_explore: recovered stale dev lock ({owner})', flush=True)
+                    continue
+            except FileNotFoundError:
+                continue
             raise SystemExit(f"syscore_explore: stale lock {LOCK} ({owner} is gone); remove it "
                              f"by hand (and {LOCK}.step) if no VM run uses {OBJ}/image")
         if time.monotonic() - t0 > 4 * 3600:
@@ -183,20 +225,34 @@ def wait_free(what):
 
 class Lock:
     """$MAKEOBJDIRPREFIX/image.lock, owned by this process, as tools/check.sh takes it."""
+    def __init__(self, *, dev=False):
+        self.dev = dev
+
     def __enter__(self):
         if PRIVATE_LOCK:
             self.private = open(os.path.join(OBJ, "image.flock"), "a+")
-            fcntl.flock(self.private, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(self.private, fcntl.LOCK_EX)
+            except BaseException:
+                self.private.close()
+                raise
             return self
         me = f"{os.getpid()} {lstart(os.getpid())}"
-        while True:
-            wait_free("lock")
-            try:
-                os.symlink(me, LOCK)
-                self.me = me
-                return self
-            except FileExistsError:
-                continue
+        self.me = me
+        self.marker = dev_lock_marker(me) if self.dev else None
+        try:
+            while True:
+                wait_free("lock")
+                if self.marker:
+                    self.marker.write_text(me)  # Before the link: a killed owner is recoverable.
+                try:
+                    os.symlink(me, LOCK)
+                    return self
+                except FileExistsError:
+                    time.sleep(0.1)
+        except BaseException:
+            self.__exit__()
+            raise
 
     def __exit__(self, *exc):
         if PRIVATE_LOCK:
@@ -207,6 +263,8 @@ class Lock:
                 os.unlink(LOCK)
         except FileNotFoundError:
             pass
+        if self.marker:
+            self.marker.unlink(missing_ok=True)
 
 
 def image(a):
@@ -271,8 +329,13 @@ def launch_requester_config(a):
 def make_guest_iso(iso_dir, iso):
     # cd9660 folds plain ISO9660 names to lower case. Joliet retains the
     # package's exact PRX names when prison0 copies them onto case-sensitive UFS.
-    subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",
-                    "-o", str(iso), str(iso_dir)], check=True)
+    if sys.platform == "darwin":
+        subprocess.run(["hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",
+                        "-o", str(iso), str(iso_dir)], check=True)
+    else:
+        # Linux runner hosts (KVM): the same ISO9660 + Joliet image via xorriso.
+        subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-J", "-joliet-long",
+                        "-o", str(iso), str(iso_dir)], check=True)
 
 
 def stage_launch_requester(config, iso_dir):
@@ -341,10 +404,16 @@ def receive_observer(channel, directory, deadline):
 
 
 def pad_config(a):
-    steps = pad_script.parse(getattr(a, "pad_script", None), a.wait)
     module = getattr(a, "pad_module", None)
+    script = getattr(a, 'pad_script', None)
+    login = getattr(a, 'pad_login', False)
+    if login and script is not None:
+        raise ValueError('--pad-login and --pad-script are mutually exclusive')
+    if getattr(a, 'dev_cmd', None) == 'up' and module and script is None:
+        login = True
+    steps = pad_script.login_plan(a.wait) if login else pad_script.parse(script, a.wait)
     if bool(steps) != bool(module) or (module and not Path(module).is_file()):
-        raise ValueError("--pad-script requires --pad-module pointing to s24_pad_test.ko (and vice versa)")
+        raise ValueError('--pad-script/--pad-login requires --pad-module pointing to s24_pad_test.ko (and vice versa)')
     return steps
 
 
@@ -601,7 +670,7 @@ ISO_MOUNT = ('s24iso=; for disk in $(sysctl -n kern.disks); do '
              'done; [ -n "$s24iso" ] && mount -t cd9660 -o ro "$s24iso" /mnt')
 
 
-def prepare_module(img, iso, d, module, *, devfs_rules=False):
+def prepare_module(img, iso, d, module, *, devfs_rules=False, dev_directory=None):
     """Sony's loader requires boot preload: install only in a private overlay."""
     expected = hashlib.sha256(module.read_bytes()).hexdigest()
     overlay = d / "boot.qcow2"
@@ -613,6 +682,10 @@ def prepare_module(img, iso, d, module, *, devfs_rules=False):
                      *iso_args(iso)], log,
                     env=dict(os.environ, IMAGE=str(overlay), PERSIST="1"))
         try:
+            if dev_directory:
+                import syscore_dev
+                syscore_dev.update_state(Path(dev_directory), phase='preparing-module',
+                                         qemu_owner=f'{c.p.pid} {lstart(c.p.pid)}')
             c.expect(r"login: ", 900)
             c.send("root\r")
             c.expect(r"root@[^ ]+:~ # ", 120)
@@ -630,6 +703,8 @@ def prepare_module(img, iso, d, module, *, devfs_rules=False):
             c.wait_exit(120)
         finally:
             c.quit()
+            if dev_directory and c.p.poll() is not None:
+                syscore_dev.update_state(Path(dev_directory), phase='booting', qemu_owner='')
     return overlay
 
 
@@ -810,12 +885,38 @@ def audio_config(a, directory):
 def vm_environment(environ, a):
     env = dict(environ)
     # ASSUMED host policy, owner 2026-11-02; match opgpu's RAM backend too.
-    title = getattr(a, "title_app", None) or getattr(a, "launch_title", None)
+    title = (getattr(a, "title_app", None) or getattr(a, "launch_title", None)
+             or getattr(a, "dev_worker", False))
     env.setdefault("MEM", "8G" if title else "4G")
     return env
 
 
 def run(a):
+    # A persistent development session must exclude both checks and other S24
+    # boots, including the optional sequential module-preparation boot.
+    if getattr(a, 'dev_worker', False):
+        import syscore_dev
+        syscore_dev.shared_apps(a, sys.modules[__name__])
+        with Lock(dev=True):
+            return _run(a)
+    recover_known_dev_lock(a.out)
+    wait_free('boot')
+    return _run(a)
+
+
+def qemu_binary(env):
+    """Use exactly run.sh's QEMU/QEMU_VHOST/PATH precedence."""
+    command = env.get('QEMU')
+    if not command and env.get('QEMU_VHOST', '0') == '1':
+        prefix = env.get('QEMU_PREFIX') or str(Path(env.get('HOME', str(Path.home())),
+                                                  'src/orbkit-dev/qemu-vhost'))
+        command = str(Path(prefix, 'bin/qemu-system-x86_64'))
+    command = command or 'qemu-system-x86_64'
+    found = shutil.which(command, path=env.get('PATH', os.defpath))
+    return str(Path(found).resolve()) if found else command
+
+
+def _run(a):
     try:
         titles = storage_config(a)
         baseline = load_baseline(a.baseline) if getattr(a, 'baseline', None) else None
@@ -825,7 +926,15 @@ def run(a):
     mode, prog, launch_paths = launch_config(a)
     pad_steps = pad_config(a)
     observer = observer_config(a)
-    requester = launch_requester_config(a)
+    dev = getattr(a, 'dev_worker', False)
+    if dev:
+        import syscore_dev
+        dev_apps = syscore_dev.shared_apps(a, sys.modules[__name__])
+        request_args = argparse.Namespace(**vars(a))
+        request_args.launch_title, request_args.launch_at = next(iter(dev_apps)), 0
+        requester = launch_requester_config(request_args)
+    else:
+        requester = launch_requester_config(a)
     native_pad = getattr(a, 'pad_native_trace', False)
     fw = Path(a.firmware).expanduser()
     img = Path(getattr(a, "image", None) or Path(a.out, "image", "openprospero.qcow2"))
@@ -848,6 +957,8 @@ def run(a):
             source=str(requester['path']), sha256=hashlib.sha256(requester['data']).hexdigest(),
             identity='ASSUMED development requester, not a retail identity'), indent=2) + '\n')
     shutil.copy2(os.path.join(HERE, "syscore_guest.sh"), iso_dir / "guest.sh")
+    if dev:
+        shutil.copy2(Path(HERE, 'syscore_dev_guest.sh'), iso_dir / 'dev-guest.sh')
     shutil.copy2(os.path.join(HERE, "syscore_stacks.sh"), iso_dir / "stacks.sh")
     observer_conf = stage_observer(observer, iso_dir)
     if observer:
@@ -899,10 +1010,16 @@ def run(a):
             config.write("OPGPU_NO_DRAW=1\n")
         config.write(f"GNM_PAYLOAD={int(getattr(a, 'gnm_payload', True))}\n")
         config.write(f"PAD_SCRIPT={int(bool(pad_steps))}\n")
+        if pad_steps and pad_steps[0].get('mode') == 'login':
+            config.write(f"PAD_LOGIN_BUDGET={pad_steps[0]['budget_ms'] // 1000}\n")
         config.write(f"PAD_NATIVE_TRACE={int(native_pad)}\n")
         config.write(f"AUDIO={int(bool(audio_args))}\n")
         config.write(observer_conf)
         config.write(requester_conf)
+        if dev:
+            config.write('DEV=1\n')
+            config.write(f"DEV_TITLES={shlex.quote(' '.join(dev_apps))}\n")
+            config.write(f"DEV_TITLE_DIRS={shlex.quote(' '.join(t for t in dev_apps if t not in titles))}\n")
         if staged_titles:
             config.write(f"TITLE_APPS={shlex.quote(staged_titles)}\n")
     iso = d / "guest.iso"
@@ -912,12 +1029,14 @@ def run(a):
         overlays = d / 'retail-overlays' if baseline or getattr(a, 'save_baseline', None) else None
         storage = retail_drives(getattr(a, "retail_dir", None) or Path(a.out, "image", "retail"),
                                 overlays=overlays, baseline=baseline)
-    wait_free("boot")
     if a.module:
-        img = prepare_module(img, iso, d, a.module, devfs_rules=True)
+        options = dict(dev_directory=a.dev_directory) if dev else {}
+        img = prepare_module(img, iso, d, a.module, devfs_rules=True, **options)
     results = d / "results.log"
     env = dict(os.environ, RESULTS=str(results), IMAGE=str(img), PERSIST="0")
     env = vm_environment(env, a)
+    if dev:
+        env['RESULTS_CONTROL'] = str(Path(a.dev_directory, 'control.sock'))
     # CPUID leaf 1 as measured on retail 11.00 (tests/experiments/t2_cpuid.expected: eax 0x00710f31,
     # family 22, model 19, stepping 1); libSceVencCore's SoC check reads it (op-mol.30).
     env.setdefault("CPU", RETAIL_CPU)
@@ -934,29 +1053,38 @@ def run(a):
     with manager as backend, open(d / "console.log", "wb") as log:
         extras, kwargs = [], {}
         if backend:
-            env["QEMU_VHOST"] = "1"
+            if sys.platform == "darwin":
+                # Stock QEMU on Linux has vhost-user; macOS needs the local build.
+                env["QEMU_VHOST"] = "1"
             extras, kwargs = backend.args, dict(pass_fds=backend.pass_fds)
         if audio_args:
             extras = [*extras, *audio_args]
             (d / "audio.json").write_text(json.dumps(dict(
                 classification="ASSUMED native HDA capture configuration",
                 qemu_args=audio_args, guest_sink="/dev/dsp"), indent=2) + "\n")
+        if dev:
+            extras = [*extras, *syscore_dev.qemu_args(Path(a.dev_directory), dev_apps)]
         command = [os.path.join(REPO, "tools", "qemu", "run.sh"), *iso_args(iso), *storage, *extras]
         if backend:
             metadata = d / "opgpu-launch.json"
             record = json.loads(metadata.read_text())
-            record.update(launcher=command, QEMU_VHOST=env["QEMU_VHOST"],
-                          qemu=env.get("QEMU") or str(Path(env.get("QEMU_PREFIX", str(
-                              Path.home() / "src/orbkit-dev/qemu-vhost")), "bin/qemu-system-x86_64")),
+            env['QEMU'] = qemu_binary(env)
+            record.update(launcher=command, QEMU_VHOST=env.get("QEMU_VHOST", "0"), qemu=env['QEMU'],
                           cpu=env["CPU"], memory=env.get("MEM", "4G"), smp=env.get("SMP", "8"))
             metadata.write_text(json.dumps(record, indent=2) + "\n")
         c = Console(command, log, env=env, **kwargs)
         try:
+            if dev:
+                syscore_dev.update_state(Path(a.dev_directory), phase='booting',
+                                         qemu_owner=f'{c.p.pid} {lstart(c.p.pid)}')
             ch = Channel(str(results), c)
         except BaseException:
             c.quit()
             raise
         status = "ok"
+        terminal = syscore_dev.TerminalStream(d / 'terminal.txt') if dev else None
+        cleanup_deadline = None
+        shutdown_attempted = False
         try:
             c.expect(r"login: ", 900)
             c.send("root\r")
@@ -964,23 +1092,57 @@ def run(a):
             c.send(ISO_MOUNT + " && sh /mnt/guest.sh > /dev/cuau1 2>&1;"
                    " echo S24-GUEST-EXIT=$?\r")
             deadline = time.monotonic() + a.wait + 900
+            if dev:
+                ready = syscore_dev.wait_ready(c, ch, terminal, max(0, deadline - time.monotonic()))
+                if ready:
+                    syscore_dev.update_state(Path(a.dev_directory), phase='ready')
+                else:
+                    cleanup_deadline = time.monotonic() + 30
+                syscore_dev.wait_for_exit(c, ch, backend, terminal=terminal,
+                                          timeout=None if ready else 30)
+                deadline = time.monotonic() + (900 if ready else 30)
             if observer:
                 receive_observer(ch, d, deadline)
             exited = c.expect(r"S24-GUEST-EXIT=(\d+)", max(0, deadline - time.monotonic()))
-            ch.expect(r"=== end ===", 60)
+            ch.expect(r"=== end ===", 5 if dev else 60)
             status = guest_status(int(exited.group(1)), ch.buf.decode("utf-8", "replace").replace("\r", ""),
-                                  observer_required=bool(observer), launch_required=bool(requester))
+                                  observer_required=bool(observer), launch_required=bool(requester) and not dev)
+            if dev and not ready and status == 'ok':
+                status = 'dev guest exited before home/pad readiness'
             if backend and backend.process.poll() is not None:
                 status = "opgpu backend exited during observation; see opgpu-backend.log"
-            c.send("poweroff\r")
-            c.expect(r"Uptime|Powering off|halted", 300)
-            c.wait_exit(120)
-            shutdown = True
+            if dev:
+                shutdown_attempted = True
+                shutdown = syscore_dev.shutdown_vm(c, Path(a.dev_directory), d)
+                if not shutdown:
+                    failure = 'dev VM forced stop; see shutdown.json and shutdown-diagnostics.txt'
+                    status = failure if status == 'ok' else status + '; ' + failure
+            else:
+                c.send("poweroff\r")
+                c.expect(r"Uptime|Powering off|halted", 300)
+                c.wait_exit(120)
+                shutdown = True
         except (TimeoutError, EOFError, RuntimeError, OSError) as e:
             status = f"{e!r} after {c.elapsed():.1f}s"
+            if dev and not shutdown_attempted:
+                try:
+                    syscore_dev.stop_failed_start(Path(a.dev_directory), c, ch, terminal,
+                        deadline=cleanup_deadline)
+                except (TimeoutError, EOFError, RuntimeError, OSError) as cleanup_error:
+                    status += f'; guest teardown failed: {cleanup_error!r}'
+                try:
+                    shutdown_attempted = True
+                    shutdown = syscore_dev.shutdown_vm(c, Path(a.dev_directory), d)
+                    if not shutdown:
+                        status += '; dev VM forced stop; see shutdown.json and shutdown-diagnostics.txt'
+                except (TimeoutError, EOFError, RuntimeError, OSError) as cleanup_error:
+                    status += f'; VM shutdown failed: {cleanup_error!r}'
         finally:
             c.quit()
             ch._read()
+            if terminal:
+                terminal.read(ch)
+                terminal.close()
             ch.close()
             log.close()
     text = ch.buf.decode("utf-8", "replace").replace("\r", "")
@@ -995,7 +1157,7 @@ def run(a):
         status = str(error) + '; see results.log'
     for name, body in sections.items():
         (d / f"{name}.txt").write_text(body)
-    if requester:
+    if requester and not dev:
         (d / 'lnc-kick-status.json').write_text(json.dumps(launch_requester_result(
             sections.get('lnc_kick', '')), indent=2) + '\n')
     trace = sections.get("trace", "")
@@ -1013,7 +1175,7 @@ def run(a):
     if pad_steps:
         pad_summary["script"] = pad_script.summarize(pad_steps, sections.get("pad-script", ""), trace)
         if not pad_summary["script"]["complete"] or any(
-                step["status"] != "applied" for step in pad_summary["script"]["steps"]):
+                step["status"] not in ("applied", "skipped") for step in pad_summary["script"]["steps"]):
             failure = "pad script incomplete or failed; see pad-script.txt and pad-ipmi-summary.json"
             status = failure if status == "ok" else status + "; " + failure
     (d / "pad-ipmi-summary.json").write_text(json.dumps(pad_summary, indent=2) + "\n")
@@ -1066,7 +1228,7 @@ def main():
                    help="opt-in stock Intel HDA output, S16 stereo 48000 Hz; "
                         "wav writes <run>/audio.wav; requires private --out (default off)")
     r.add_argument("--pad-script", help="S24 test-only SECONDS:attach,SECONDS:press:ps,SECONDS:release:ps,...; 1..1024 steps; buttons: cross,circle,triangle,options,up,right,down,left,ps")
-    r.add_argument("--pad-module", type=Path, help="test-only s24_pad_test.ko, required with --pad-script")
+    r.add_argument("--pad-module", type=Path, help="test-only s24_pad_test.ko; dev up defaults to state-based login when --pad-script is omitted")
     r.add_argument("--pad-native-trace", action="store_true",
                    help="bounded pid-provider Pad/PSM/setup-page scalar probes; fingerprinted 11.00 ShellUI only")
     r.add_argument("--opgpu-capture-after-submit", type=int, help="start dependency selection at this submit ID; IB/fault observation is always active")
@@ -1118,8 +1280,24 @@ def main():
     r.add_argument("--np-snapshot", action="store_true", help="read 11.00 ShellCore NP heap scalars at final snapshot")
     r.add_argument("--workaround", action="append", default=[],
                    help="a workaround name from syscore_guest.sh (repeatable)")
+    dev = sub.add_parser('dev', help='persistent title development session (stock serial/9p)')
+    commands = dev.add_subparsers(dest='dev_cmd', required=True)
+    up = commands.add_parser('up', parents=[r], add_help=False,
+                             help='boot once; run options, --wait bounds home/pad readiness')
+    up.add_argument('--dev-worker', action='store_true', help=argparse.SUPPRESS)
+    up.add_argument('--pad-login', action='store_true',
+                    help='home-menu3 login gated by guest terminal state; requires --pad-module; incompatible with --pad-script')
+    up.add_argument('--share-app', type=Path, action='append',
+                    help='export a complete app tree read-only using virtio-9p; no copy or registration '
+                         '(repeatable); declare every deploy source at up')
+    deploy = commands.add_parser('deploy', help='mount/relaunch an app shared at dev up')
+    deploy.add_argument('app_dir', type=Path)
+    commands.add_parser('logs', help='stream console/klog and guest results; Ctrl-C detaches')
+    commands.add_parser('down', help='stop Sony processes and power off cleanly')
+    reload_kernel = commands.add_parser('reload-kernel', help='clean down/up with a new orbis.ko and remembered options')
+    reload_kernel.add_argument('module', type=Path)
     a = ap.parse_args()
-    if a.cmd == "run":
+    if a.cmd == "run" or (a.cmd == 'dev' and a.dev_cmd == 'up'):
         try:
             launch_config(a)
             nodraw_config(a)
@@ -1127,6 +1305,9 @@ def main():
             observer_config(a)
             launch_requester_config(a)
             storage_config(a)
+            if a.cmd == 'dev':
+                import syscore_dev
+                syscore_dev.validate_up(a, sys.modules[__name__])
         except ValueError as error:
             ap.error(str(error))
     if a.private_lock:
@@ -1136,6 +1317,9 @@ def main():
         PRIVATE_LOCK = True
         os.makedirs(OBJ, exist_ok=True)
     os.makedirs(a.out, exist_ok=True)
+    if a.cmd == 'dev':
+        import syscore_dev
+        return syscore_dev.main(a, sys.modules[__name__])
     return image(a) if a.cmd == "image" else run(a)
 
 

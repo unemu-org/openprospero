@@ -227,6 +227,33 @@ umount() {
         guest = Path(s24.HERE, 'syscore_guest.sh').read_text()
         self.assertLess(guest.index('sh /mnt/retail-storage.sh'), guest.index('jexec -d $W sony $PROG'))
 
+    def test_shared_mountpoint_preparation_copies_no_app_files(self):
+        script = Path(s24.REPO, 'tools/build/retail-storage-guest.sh').read_text()
+        block = script[script.index('# ADR-015 amendment 2026-10-31:'):script.index('devfs rule -s 100 add path iccnvs4')]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mount = root / 'mount'
+            mount.mkdir()
+            hook = root / 'retail-storage.sh'
+            hook.write_text('''set -eu
+mktemp() { echo "$TITLE_MOUNT"; }
+mount() { echo "MOUNT $*"; }
+umount() { echo "UMOUNT $*"; }
+rmdir() { :; }
+cp() { echo 'unexpected copy' >&2; exit 99; }
+chmod() { echo 'unexpected chmod' >&2; exit 99; }
+''' + block)
+            env = dict(os.environ, TITLE_APPS='', DEV_TITLE_DIRS='CUSA11302', TITLE_MOUNT=str(mount))
+            result = subprocess.run(['sh', str(hook)], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(list((mount / 'app/CUSA11302').iterdir()), [])
+            self.assertIn('empty dev mountpoint', result.stdout)
+            self.assertEqual(result.stdout.count('UMOUNT '), 1)
+            # Reusing an existing provider ID must never hide firmware.
+            result = subprocess.run(['sh', str(hook)], capture_output=True, text=True, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('firmware apps must not be overwritten', result.stderr)
+
     def test_binary_database_transport_and_full_listings(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -293,7 +320,7 @@ rmdir() { :; }
             journal = db.with_name('app.db-journal')
             journal.write_bytes(b'authored journal\0\xff')
             # Emulate only FreeBSD's encoder on hosts without b64encode.
-            prelude = 'b64encode() { "' + s24.sys.executable + '" -c "import base64,sys; sys.stdout.buffer.write(base64.encodebytes(sys.stdin.buffer.read()))"; }\n'
+            prelude = 'DEV=0; dev_failed=0\nb64encode() { "' + s24.sys.executable + '" -c "import base64,sys; sys.stdout.buffer.write(base64.encodebytes(sys.stdin.buffer.read()))"; }\n'
             for present in (True, False):
                 if not present:
                     journal.unlink()
@@ -456,7 +483,7 @@ class BaselineImages(unittest.TestCase):
                       '\n=== trace ===\n=== end ===\n')
 
         def offline_command(command, **kwargs):
-            if command[0] == 'hdiutil':
+            if command[0] in ('hdiutil', 'xorriso'):
                 return subprocess.CompletedProcess(command, 0)
             self.assertEqual(command[0], 'qemu-img')
             return real_run(command, **kwargs)
@@ -473,7 +500,8 @@ class BaselineImages(unittest.TestCase):
                 s24.main()
                 parsed = run.call_args.args[0]
             with patch.object(s24, 'Console') as console, patch.object(s24, 'Channel') as channel, \
-                    patch.object(s24, 'wait_free'), patch.object(s24.subprocess, 'run', side_effect=offline_command), \
+                    patch.object(s24, 'Lock'), patch.object(s24, 'wait_free'), \
+                    patch.object(s24.subprocess, 'run', side_effect=offline_command), \
                     patch('builtins.print'):
                 channel.return_value.buf = transcript.encode()
                 console.return_value.expect.return_value = re.search(rb'S24-GUEST-EXIT=(\d+)', b'S24-GUEST-EXIT=0')

@@ -2,7 +2,9 @@
 import argparse
 import base64
 import gzip
+import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,9 +14,300 @@ from unittest.mock import patch
 import pad_script
 import syscore_explore as s24
 import syscore_trace
+import syscore_dev
+from smoke import Channel
+import time
 
 
 class PadScript(unittest.TestCase):
+    def test_capture_timing_places_recovery_acknowledgement_before_watcher(self):
+        evidence = json.loads(Path(s24.HERE, 'fixtures/pad_login_mac_loop2_timing.json').read_text())
+        events = {e['terminal_line']: e for e in evidence['terminal']}
+        mac = Path(s24.HERE, 'fixtures/pad_login_mac_loop2.txt').read_text()
+        for event in events.values():
+            self.assertIn(event['text'], mac)
+        # Compare producer/UI events on the same trace clock, not KLD uptime.
+        inputs = evidence['inputs']
+        self.assertLess(inputs[0]['trace_ms'], events[1823]['trace_ms'])
+        for ps in (inputs[1], inputs[3]):
+            self.assertIn('buttons 80000000', ps['journal'])
+            self.assertLess(ps['trace_ms'], events[2281]['trace_ms'])
+        cross = inputs[5]
+        self.assertIn('actual_ms 210051', cross['journal'])
+        self.assertIn('buttons 00004000', cross['journal'])
+        self.assertLess(events[2281]['trace_ms'], cross['trace_ms'])
+        self.assertEqual(events[2309]['trace_ms'] - cross['trace_ms'], 270)
+        self.assertEqual(events[2401]['trace_ms'] - cross['trace_ms'], 1791)
+        self.assertLess(events[2401]['trace_ms'], events[2433]['trace_ms'])
+
+    def test_recorded_nmdm_stream_is_live_and_drives_login(self):
+        # Verbatim text-only Mac excerpt; source lines/timings are in README.
+        recorded = Path(s24.HERE, 'fixtures/pad_login_mac_loop2.txt').read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, results = root / 'nmdm-console.log', root / 'results.log'
+            source.touch()
+            terminal = syscore_dev.TerminalStream(root / 'terminal.txt')
+            self.addCleanup(terminal.close)
+            channel = Channel(str(results), None)
+            self.addCleanup(channel.close)
+            with results.open('wb') as wire:
+                forwarder = subprocess.Popen(['sh', str(Path(s24.HERE, 'syscore_dev_guest.sh')), 'terminal'],
+                    stdout=wire, stderr=subprocess.STDOUT,
+                    env=dict(os.environ, R=tmp, PAD_TERMINAL=str(source)))
+                try:
+                    # Replay a recorded stream after the forwarder starts,
+                    # including a write split inside the first gate string.
+                    split = recorded.index(b'EVENT_WATCH') + 4
+                    with source.open('ab', buffering=0) as drain:
+                        drain.write(recorded[:split])
+                        terminal.read(channel)
+                        drain.write(recorded[split:])
+                    deadline = time.monotonic() + 4
+                    while (root / 'terminal.txt').read_bytes() != recorded:
+                        self.assertLess(time.monotonic(), deadline, results.read_bytes())
+                        time.sleep(0.02)
+                        terminal.read(channel)
+                    self.assertIsNone(forwarder.poll())  # Artifact exists during the session.
+                    result, writes = self.execute(pad_script.login_plan(20), terminal=source)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.count('pad-login observed'), 8)
+                    self.assertEqual(len(writes), 8)  # Optional recovery/PS slots skipped; six tail states.
+                finally:
+                    forwarder.terminate()
+                    forwarder.wait(timeout=3)
+            self.assertFalse((root / 'dev-terminal.pipe').exists())
+
+    def execute_login(self, delay=100, missing='none', fail='none', attempts=1,
+                      budget=60, changed_focus=False):
+        # Replay the two recorded text excerpts in response to inputs. Only
+        # clock/sysctl/sleep are authored doubles; the exact guest script runs.
+        prologue = r'''
+sysctl() {
+    read clock < "$CLOCK"
+    read phase due < "$PHASE"
+    case "$2" in
+    debug.s24_pad.control)
+        clock=$((clock + 50)); echo "$clock" > "$CLOCK"
+        if [ "$clock" -ge "$due" ]; then
+            case "$phase" in
+            ready)
+                if [ "$MISSING" != ready ]; then
+                    cat "$FIX/ready" >> "$PAD_TERMINAL"
+                    echo 'modal 0' > "$PHASE"
+                fi ;;
+            watch)
+                cat "$FIX/watch" >> "$PAD_TERMINAL"
+                echo 'watch-ready 0' > "$PHASE" ;;
+            user)
+                cat "$FIX/user" >> "$PAD_TERMINAL"
+                echo 'user-ready 0' > "$PHASE" ;;
+            account)
+                cat "$FIX/account" >> "$PAD_TERMINAL"
+                echo 'account-ready 0' > "$PHASE" ;;
+            home)
+                cat "$FIX/home" >> "$PAD_TERMINAL"
+                echo 'home-ready 0' > "$PHASE" ;;
+            esac
+        fi
+        echo "42:0:00000000:$clock" ;;
+    debug.s24_pad.control=42:*)
+        echo "$2" >> "$WRITES"
+        case "$2" in *"$FAIL") return 7 ;; esac
+        case "$2" in
+        *:80000000)
+            [ "$phase" = watch-ready ] || [ "$phase" = user ] || return 91
+            read count < "$COUNT"; count=$((count + 1)); echo "$count" > "$COUNT"
+            if [ "$MISSING" != user ] && [ "$count" -ge "$ATTEMPTS" ] && [ "$phase" != user ]; then
+                echo "user $((clock + DELAY))" > "$PHASE"
+            fi ;;
+        *:00004000)
+            case "$phase" in
+            modal)
+                if [ "$MISSING" != watch ]; then
+                    cat "$FIX/closed" >> "$PAD_TERMINAL"
+                    echo "watch $((clock + DELAY))" > "$PHASE"
+                elif [ "$CHANGED_FOCUS" = 1 ]; then
+                    cat "$FIX/closed" >> "$PAD_TERMINAL"
+                    echo 'other 0' > "$PHASE"
+                fi ;;
+            user-ready) echo "account $((clock + DELAY))" > "$PHASE" ;;
+            left-released) echo "home $((clock + DELAY))" > "$PHASE" ;;
+            *) return 92 ;;
+            esac ;;
+        *:00000080) [ "$phase" = account-ready ] || return 93; echo 'left-held 0' > "$PHASE" ;;
+        *:00000000)
+            # Attachment is permitted only after ShellUI's successful notify.
+            [ "$phase" != ready ] || [ "$2" = debug.s24_pad.control=42:0:00000000 ] || return 95
+            [ "$phase" != left-held ] || echo 'left-released 0' > "$PHASE" ;;
+        esac ;;
+    *) return 94 ;;
+    esac
+}
+sleep() { :; }
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clock').write_text('1000\n')
+            (root / 'phase').write_text(f'ready {1000 + delay}\n')
+            (root / 'count').write_text('0\n')
+            mac = Path(s24.HERE, 'fixtures/pad_login_mac_loop2.txt').read_text().splitlines(True)
+            legion = Path(s24.HERE, 'fixtures/pad_login_legion_dev4.txt').read_text()
+            watch = mac[10:13] if missing == 'event-watch' else mac[10:14]
+            parts = dict(ready=legion, closed=''.join(mac[8:10]), watch=''.join(watch),
+                         user=''.join(mac[14:16]), account=''.join(mac[16:18]),
+                         home=''.join(mac[18:19] if missing == 'home' else mac[18:]))
+            for name, text in parts.items():
+                (root / name).write_text(text)
+            # Stale markers may not satisfy the new login after readiness.
+            (root / 'terminal').write_text(''.join(mac[15:]))
+            steps = pad_script.login_plan(budget)
+            result = subprocess.run(['sh', '-c', prologue + pad_script.guest_script(steps)],
+                env=dict(os.environ, CLOCK=str(root / 'clock'), PHASE=str(root / 'phase'),
+                         PAD_TERMINAL=str(root / 'terminal'), WRITES=str(root / 'writes'),
+                         COUNT=str(root / 'count'), FIX=tmp, ATTEMPTS=str(attempts),
+                         PAD_START='1000', JID='42', DELAY=str(delay), MISSING=missing, FAIL=fail,
+                         CHANGED_FOCUS=str(int(changed_focus))),
+                capture_output=True, text=True, timeout=10)
+            writes = (root / 'writes').read_text().splitlines()
+            return result, writes, pad_script.summarize(
+                steps, result.stdout + f'pad-script-worker-rc={result.returncode}\n', '')
+
+    def test_login_follows_recorded_recovery_then_watch_then_user_at_both_speeds(self):
+        for delay in (100, 2000):
+            with self.subTest(delay=delay):
+                result, writes, summary = self.execute_login(delay)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(summary['complete'])
+                self.assertEqual([s['status'] for s in summary['steps']],
+                                 ['applied'] * 3 + ['skipped'] * 4 + ['applied'] * 2 +
+                                 ['skipped'] * 4 + ['applied'] * 6)
+                self.assertEqual([w.rsplit(':', 1)[-1] for w in writes],
+                                 ['00000000', '00004000', '00000000', '80000000',
+                                  '00000000', '00004000', '00000000', '00000080',
+                                  '00000000', '00004000', '00000000', '00000000'])
+                observed = [line.split()[2] for line in result.stdout.splitlines()
+                            if line.startswith('pad-login observed')]
+                self.assertEqual(observed, ['shellui-ready', 'recovery-dialog', 'watch-start',
+                    'event-watch', 'user-panel', 'account-confirm', 'account-ready',
+                    'logged-in', 'home-focus'])
+
+    def test_legion_modal_without_watch_is_acknowledged_with_bounded_retries(self):
+        result, writes, summary = self.execute_login(missing='watch')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('recovery acknowledgement retries exhausted', result.stdout)
+        self.assertEqual(sum(w.endswith(':00004000') for w in writes), 3)
+        self.assertFalse(any(w.endswith(':80000000') for w in writes))
+        self.assertFalse(summary['complete'])
+        self.assertTrue(writes[-1].endswith(':00000000'))
+
+    def test_changed_focus_revokes_recovery_cross_permission(self):
+        result, writes, summary = self.execute_login(missing='watch', changed_focus=True, budget=20)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('deadline waiting for watch-start', result.stdout)
+        self.assertEqual(sum(w.endswith(':00004000') for w in writes), 1)
+        self.assertFalse(summary['complete'])
+
+    def test_slow_watcher_after_modal_closes_and_slow_user_panel(self):
+        result, writes, summary = self.execute_login(delay=7000)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(summary['complete'])
+        self.assertEqual(sum(w.endswith(':00004000') for w in writes), 3)
+        self.assertEqual(sum(w.endswith(':80000000') for w in writes), 2)
+
+    def test_watch_start_without_thread_readiness_never_permits_ps(self):
+        result, writes, summary = self.execute_login(missing='event-watch', budget=20)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('observed watch-start', result.stdout)
+        self.assertIn('deadline waiting for event-watch', result.stdout)
+        self.assertFalse(any(w.endswith(':80000000') for w in writes))
+        self.assertFalse(summary['complete'])
+
+    def test_unrecognized_modal_never_authorizes_a_cross(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            terminal = Path(tmp, 'terminal')
+            terminal.write_text('sceLoginMgrServerNotifyShellUIState():0x00000000\n'
+                'OnFocusActiveSceneChanged [OtherScene : Scene] -> [Parent_Noname : FrameModalScene]\n')
+            result, writes = self.execute(pad_script.login_plan(2), terminal=terminal)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('deadline waiting for watch-start', result.stdout)
+        self.assertEqual(writes, ['debug.s24_pad.control=42:1:00000000'] * 2)
+
+    def test_ps_retries_are_bounded_and_only_after_watcher(self):
+        result, writes, summary = self.execute_login(attempts=2)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(sum(w.endswith(':80000000') for w in writes), 2)
+        self.assertTrue(summary['complete'])
+        result, writes, summary = self.execute_login(missing='user')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('PS activation retries exhausted', result.stdout)
+        self.assertEqual(sum(w.endswith(':80000000') for w in writes), 3)
+        self.assertFalse(summary['complete'])
+
+    def test_login_shared_deadline_missing_marker_and_input_failure(self):
+        self.assertEqual(pad_script.login_plan(900)[0]['budget_ms'], 900000)
+        self.assertEqual(pad_script.login_plan(10)[0]['budget_ms'], 10000)
+        result, writes = self.execute(pad_script.login_plan(1), terminal='/no-such-terminal-log')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('deadline waiting for shellui-ready after terminal line 0', result.stdout)
+        self.assertEqual(writes, ['debug.s24_pad.control=42:0:00000000'])
+        for missing, stage in (('watch', 'watch-start'), ('home', 'home-focus')):
+            result, writes, summary = self.execute_login(missing=missing, budget=10)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertFalse(summary['complete'])
+            self.assertIn(f'deadline waiting for {stage}', result.stdout)
+            # Every retry and gate uses the original launch deadline.
+            self.assertTrue(all(int(ms) < 11000 for ms in
+                                re.findall(r'uptime_ms ([0-9]+)', result.stdout)))
+            self.assertTrue(writes[-1].endswith(':00000000'))
+        result, writes, summary = self.execute_login(fail='00000080')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(summary['steps'][15]['status'], 'failed')
+        self.assertFalse(summary['complete'])
+        self.assertTrue(writes[-1].endswith(':00000000'))
+
+    def test_configured_login_budget_allows_mac_tcg_at_450_seconds(self):
+        terminal = Path(s24.HERE, 'fixtures/pad_login_mac_loop2.txt')
+        result, writes = self.execute(pad_script.login_plan(900), terminal=terminal, elapsed_ms=450000)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('pad-script-complete', result.stdout)
+        result, _ = self.execute(pad_script.login_plan(240), terminal=terminal, elapsed_ms=450000)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('deadline', result.stdout)
+
+    def test_skipped_optional_slots_preserve_dense_producer_correlation(self):
+        steps = pad_script.login_plan(60)
+        output = ('pad-step 0 scheduled_ms 0 actual_ms 0 uptime_ms 1000 attached 1 buttons 00000000 rc 0\n'
+                  'pad-step-skipped 1\npad-step-skipped 13\n'
+                  'pad-step 7 scheduled_ms 0 actual_ms 100 uptime_ms 1100 attached 1 buttons 80000000 rc 0\n')
+        trace = ('pad-script-set index 0 trace_ms 20 attached 1 buttons 00000000 error 0\n'
+                 'pad-script-set index 1 trace_ms 120 attached 1 buttons 80000000 error 0\n')
+        summary = pad_script.summarize(steps, output, trace)
+        self.assertEqual(summary['steps'][1]['status'], 'skipped')
+        self.assertEqual(summary['steps'][13]['status'], 'unobserved')
+        self.assertEqual(summary['steps'][7]['trace_ms'], 120)
+
+    def test_dev_login_defaults_and_explicit_timed_script_compatibility(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module = Path(tmp, 's24_pad_test.ko')
+            module.write_bytes(b'authored module')
+            args = argparse.Namespace(wait=20, pad_module=module, pad_script=None, dev_cmd='up')
+            self.assertEqual(s24.pad_config(args)[0]['mode'], 'login')
+            args.pad_script = '0:attach'
+            self.assertNotIn('mode', s24.pad_config(args)[0])
+            args.pad_login = True
+            with self.assertRaisesRegex(ValueError, 'mutually exclusive'):
+                s24.pad_config(args)
+            args.pad_script, args.pad_module = None, None
+            with self.assertRaisesRegex(ValueError, '--pad-module'):
+                s24.pad_config(args)
+            argv = ['syscore', '--out', tmp, 'dev', 'up', '--label', 'login',
+                    '--pad-login', '--pad-module', str(module)]
+            with patch.object(s24.sys, 'argv', argv), patch.object(s24, 'launch_requester_config'), patch(
+                    'syscore_dev.validate_up'), patch('syscore_dev.main', return_value=0) as main:
+                self.assertEqual(s24.main(), 0)
+            self.assertTrue(main.call_args.args[0].pad_login)
+
     def test_masks_composition_release_and_reconnect(self):
         text = ("0:attach,1:press:ps,1:press:cross,1.250:release:ps,"
                 "2:press:circle,3:press:up,4:press:right,5:press:down,"
@@ -43,7 +336,7 @@ class PadScript(unittest.TestCase):
         steps = pad_script.parse('0:attach,0:press:triangle,0:press:options,0:release:triangle', 1)
         self.assertEqual([s['buttons'] for s in steps], [0, 0x1000, 0x1008, 0x8])
 
-    def execute(self, steps, fail='none'):
+    def execute(self, steps, fail='none', terminal='', elapsed_ms=0):
         # Fake only the native sysctl/clock and sleep. Execute the exact generated
         # guest script, with a clock advancing across subprocesses in a file.
         prologue = r'''
@@ -63,10 +356,11 @@ sleep() { :; }
 '''
         with tempfile.TemporaryDirectory() as tmp:
             clock, writes = Path(tmp, 'clock'), Path(tmp, 'writes')
-            clock.write_text('1000\n')
+            clock.write_text(f'{1000 + elapsed_ms}\n')
             result = subprocess.run(['sh', '-c', prologue + pad_script.guest_script(steps)],
                                     env=dict(os.environ, CLOCK=str(clock), WRITES=str(writes),
-                                             PAD_START='1000', JID='42', FAIL=fail),
+                                             PAD_START='1000', JID='42', FAIL=fail,
+                                             PAD_TERMINAL=str(terminal)),
                                     capture_output=True, text=True, timeout=5)
             return result, writes.read_text().splitlines() if writes.exists() else []
 

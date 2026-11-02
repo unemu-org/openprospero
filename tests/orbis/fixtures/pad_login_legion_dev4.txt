@@ -1,0 +1,9 @@
+#LOGIN MGR# sceLoginMgrServerInitialize():OK
+#LOGIN MGR# Event Received : SCE_LOGIN_MGR_EVENT_START_INITIALIZE
+#LOGIN MGR# sceLoginMgrServerNotifyShellUIState():0x00000000
+[eboot.bin] I/PSM.UI : OnFocusActiveSceneChanged [TopMenuBG : Scene] -> [DbRecoveryScene : Scene]
+[DbRecovery] DbRecoveryGetRecoverDbStatus() : result=0x81070007
+[eboot.bin] W/PSM.UI : ** NOTICE: LoadSync : Parent_Noname : FrameModalScene
+[eboot.bin] I/PSM.UI : OnFocusActiveSceneChanged [DbRecoveryScene : Scene] -> [Parent_Noname : FrameModalScene]
+[eboot.bin] I/PSM.UI :      Scene [Parent_Noname : FrameModalScene] : Alive
+SetDeviceIndexBehavior: mode=MergeAllConnectedDevice, param=null

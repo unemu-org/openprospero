@@ -1,0 +1,20 @@
+#LOGIN MGR# sceLoginMgrServerInitialize():OK
+#LOGIN MGR# Event Received : SCE_LOGIN_MGR_EVENT_START_INITIALIZE
+#LOGIN MGR# sceLoginMgrServerNotifyShellUIState():0x00000000
+[DbRecovery] DbRecoveryGetRecoverDbStatus() : result=0x81070007
+[eboot.bin] W/PSM.UI : ** NOTICE: LoadSync : Parent_Noname : FrameModalScene
+[eboot.bin] I/PSM.UI : OnFocusActiveSceneChanged [DbRecoveryScene : Scene] -> [Parent_Noname : FrameModalScene]
+[eboot.bin] I/PSM.UI :      Scene [Parent_Noname : FrameModalScene] : Alive
+SetDeviceIndexBehavior: mode=MergeAllConnectedDevice, param=null
+[eboot.bin] I/PSM.UI : OnFocusActiveSceneChanged [Parent_Noname : FrameModalScene] -> [DbRecoveryScene : Scene]
+[eboot.bin] I/PSM.UI : OnFocusActiveSceneChanged [DbRecoveryScene : Scene] -> [TopMenuBG : Scene]
+[LaunchNoDeviceScene]
+#LOGIN MGR# Event Received : SCE_LOGIN_MGR_EVENT_START_EVENT_WATCH
+#LOGIN MGR# [LoginMgr] startEventWatch() mode:1
+#LOGIN MGR# : \event_thread.cpp(205) : Run : Event Received : SCE_LOGIN_MGR_EVENT_WATCH_THREAD_READY
+[LoginMgrImposePlugin] OnControllerActivated()
+[UserListPanel.UserListPanelWithDevice] OnGetUserInfoAction() : CurrentSceneState=UserSelectWithDevice, MySceneState=UserSelectWithDevice
+[eboot.bin] I/PSM.UI : SceneQ : Loaded[0.02msec] Layout[24.74msec/12widgets] : SenAccountConfirm : SenAccountConfirmScene
+SetLoginFlgJob : Finish / Cancelled False / Result True
+[LoginMgrImposePlugin] RequestUnload() - loginUserNum : 1
+[eboot.bin] I/PSM.UI : OnFocusActiveSceneChanged [TopMenuBG : Scene] -> [ContentAreaScene : ContentAreaScene]

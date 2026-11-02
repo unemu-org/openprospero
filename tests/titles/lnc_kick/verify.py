@@ -10,8 +10,8 @@ from dynlib_oracle import Image, nid
 
 CALLS = {
     'libkernel': {'sceKernelDebugOutText', 'sceKernelWrite', 'sceKernelOpen',
-                  'sceKernelRead', 'sceKernelClose',
-                  'sceKernelDlsym', '_exit'},
+                  'sceKernelRead', 'sceKernelClose', 'sceKernelGetAppInfo',
+                  'sceKernelDlsym', 'sceKernelUsleep', '_exit'},
     'libSceSysmodule': {'sceSysmoduleLoadModuleInternal',
                         'sceSysmoduleGetModuleHandleInternal'},
     'libSceUserService': {'sceUserServiceInitialize', 'sceUserServiceGetForegroundUser',

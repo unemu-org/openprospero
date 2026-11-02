@@ -1,0 +1,6 @@
+#LOGIN MGR# : \event_thread.cpp(205) : Run : Event Received : SCE_LOGIN_MGR_EVENT_WATCH_THREAD_READY
+[UserListPanel.UserListPanelWithDevice] OnGetUserInfoAction() : CurrentSceneState=UserSelectWithDevice, MySceneState=UserSelectWithDevice
+[eboot.bin] I/PSM.UI : SceneQ : Loaded[0.02msec] Layout[89.17msec/12widgets] : SenAccountConfirm : SenAccountConfirmScene
+SetLoginFlgJob : Finish / Cancelled False / Result True
+[LoginMgrImposePlugin] RequestUnload() - loginUserNum : 1
+[eboot.bin] I/PSM.UI : OnFocusActiveSceneChanged [TopMenuBG : Scene] -> [ContentAreaScene : ContentAreaScene]

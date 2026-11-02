@@ -13,6 +13,7 @@
 #   EVF_ALL_OPS  include unchanged sets/clears (0 by default)
 #   GNM_PAYLOAD opt-in Unix stream payload observer (driver default 1)
 #   PAD_SCRIPT  opt-in test-only KLD and authored /mnt/pad-script.sh (default 0)
+#   PAD_LOGIN_BUDGET  capped login seconds from Sony launch (default 0: timed script)
 #   PAD_NATIVE_TRACE opt-in fingerprinted ShellUI pid probes (default 0)
 #   AUDIO        opt-in native sound(4)/snd_hda output (default 0)
 #   OBSERVER     opt-in /mnt/observer.d, PID/TID arguments (default 0)
@@ -51,13 +52,21 @@ EVF_ALL_OPS=0
 GNM_PAYLOAD=0
 OPGPU_NO_DRAW=0
 PAD_SCRIPT=0
+PAD_LOGIN_BUDGET=0
 PAD_NATIVE_TRACE=0
 AUDIO=0
 OBSERVER=0
 TITLE_APPS=
 LAUNCH_TITLE=
 LAUNCH_AT=0
+DEV=0
+DEV_TITLES=
+DEV_TITLE_DIRS=
 . /mnt/s24.conf
+if [ "$DEV" = 1 ]; then
+    # Refuse an image without the stock transport before starting Sony code.
+    kldload -n virtio_p9fs || exit 1
+fi
 # Fail closed before any Sony prelaunch/supervisor process. Result text lives
 # in setup.txt; host labels/events/skipped packets/flips in opgpu-backend.log.
 if [ "$OPGPU_NO_DRAW" = 1 ]; then
@@ -322,12 +331,15 @@ for w in $WORKAROUNDS; do
 	esac
 done
 if [ "$LAUNCH" = mini ]; then
-    TITLE_APPS="$TITLE_APPS" sh /mnt/retail-storage.sh || exit 1
+    TITLE_APPS="$TITLE_APPS" DEV_TITLE_DIRS="$DEV_TITLE_DIRS" sh /mnt/retail-storage.sh || exit 1
 else
     sh /mnt/identity.sh /system_data || exit 1
 fi
 ls -la $J/dev | head -40
 JID=$(jls -j sony jid)
+if [ "$DEV" = 1 ]; then
+    printf '%s\n' "$JID" > "$R/dev-jid"
+fi
 if [ "$AUDIO" = 1 ]; then
     # GENERIC supplies sound/snd_hda; load the image's module as fallback.
     kldload -n snd_hda || { echo 'ERROR: snd_hda load failed'; exit 1; }
@@ -762,6 +774,18 @@ if [ "$GNM_PAYLOAD" = 1 ]; then
     dtrace -l -n 'fbt::soreceive:' -n 'fbt::sousrsend:' || exit 1
 fi
 # $1 is the CPU count (per-CPU budgets); $2 scopes pad/IPMI to this exact jail.
+if [ "$DEV" = 1 ]; then
+    # Persistent sessions stream mdbg/klog through the console. Keep only the
+    # finite scripted pad probes; a full syscall trace would grow indefinitely.
+    cat > "$R/trace.d" <<'DEVTRACE'
+#pragma D option quiet
+BEGIN { t0 = timestamp; devcpus = $1; devjid = $2; printf("S24-DT-READY\n"); }
+BEGIN { printf("S24-PAD-CLOCK uptime_ms %d\n", timestamp/1000000); }
+DEVTRACE
+    if [ "$PAD_SCRIPT" = 1 ]; then
+        cat /mnt/pad-script-trace.d >> "$R/trace.d" || exit 1
+    fi
+fi
 dtrace -Z -s $R/trace.d -o $R/dt.txt "$ncpu" "$JID" 2> $R/dt.err & D=$!
 i=0; until grep -q S24-DT-READY $R/dt.txt 2>/dev/null || [ $i -ge 120 ] || ! kill -0 $D 2>/dev/null
 do sleep 1; i=$((i+1)); done
@@ -794,9 +818,12 @@ if [ "$PAD_SCRIPT" = 1 ]; then
     pad_clock=$(sysctl -n debug.s24_pad.control) || exit 1
     PAD_START=${pad_clock##*:}
     export PAD_START JID R
+    if [ "$PAD_LOGIN_BUDGET" -gt 0 ]; then
+        echo "S24-PAD-LOGIN-START seconds=$PAD_LOGIN_BUDGET"
+    fi
 fi
 jexec -d $W sony $PROG > $R/out.txt 2>&1 < /dev/null & P=$!
-if [ -n "$LAUNCH_TITLE" ]; then
+if [ -n "$LAUNCH_TITLE" ] && [ "$DEV" = 0 ]; then
     lnc_worker > "$R/lnc_kick.txt" 2>&1 & LNC_PID=$!
 fi
 if [ "$OBSERVER" = 1 ]; then
@@ -807,7 +834,19 @@ if [ "$PAD_NATIVE_TRACE" = 1 ]; then
     PAD_NATIVE_PID=$!
 fi
 if [ "$PAD_SCRIPT" = 1 ]; then
-    sh /mnt/pad-script.sh > "$R/pad-script.txt" 2>&1 & PAD_PID=$!
+    if [ "$DEV" = 1 ]; then
+        # Explicitly share the normal terminal export's source with the gate
+        # reader and live forwarder; inherited overrides must not split them.
+        PAD_TERMINAL=/var/log/orbis-sony-console.log
+        export PAD_TERMINAL
+        (
+            sh /mnt/pad-script.sh & pad_child=$!
+            trap 'kill "$pad_child" 2>/dev/null || :; wait "$pad_child" 2>/dev/null || :; exit 1' HUP INT TERM
+            wait "$pad_child"; echo "$?" > "$R/pad-script.rc"
+        ) > "$R/pad-script.txt" 2>&1 & PAD_PID=$!
+    else
+        sh /mnt/pad-script.sh > "$R/pad-script.txt" 2>&1 & PAD_PID=$!
+    fi
 fi
 echo "started pid $P at $(date +%T)"
 
@@ -858,16 +897,58 @@ if [ "$NP_SNAPSHOT" = 1 ]; then
 fi
 }
 t=0
-while [ $t -lt $WAIT ]; do
+dev_ready=0
+dev_failed=0
+DEV_TERMINAL_PID=
+if [ "$DEV" = 1 ]; then
+    echo "S24-DEV-WAIT seconds=$WAIT"
+    printf '%s\n' $DEV_TITLES > "$R/dev-titles"
+    sh /mnt/dev-guest.sh serve &
+    sh /mnt/dev-guest.sh terminal & DEV_TERMINAL_PID=$!
+fi
+while [ "$DEV" = 1 ] || [ $t -lt $WAIT ]; do
+    if [ "$DEV" = 1 ]; then
+        if [ -f "$R/dev.stop" ]; then
+            [ "$dev_ready" = 1 ] || dev_failed=1
+            break
+        fi
+        if [ "$PAD_SCRIPT" = 1 ] &&
+            { grep -q '^pad-login failed:' "$R/pad-script.txt" ||
+              { [ -f "$R/pad-script.rc" ] && [ "$(cat "$R/pad-script.rc")" != 0 ]; }; }; then
+            echo 'S24-DEV-FAILED pad worker failed'
+            dev_failed=1; break
+        fi
+        if [ "$dev_ready" = 0 ] &&
+            grep -Fq 'LoadSync : TopMenu : LayerScene' /var/log/orbis-sony-console.log &&
+            { [ "$PAD_SCRIPT" = 0 ] || grep -q '^pad-script-complete$' "$R/pad-script.txt"; }; then
+            echo S24-DEV-READY
+            dev_ready=1
+        fi
+        if [ "$dev_ready" = 0 ] && [ "$t" -ge "$WAIT" ]; then
+            echo 'S24-DEV-FAILED dev home/pad readiness timed out'
+            dev_failed=1; break
+        fi
+    fi
+	# Persistent readiness must not block in a diagnostic procstat/stack walk.
+	if [ "$DEV" = 0 ]; then
 	case $t in 3|10|30) snap $t ;; esac
 	if [ "$NP_SNAPSHOT" = 1 ] && [ "$t" -eq 12 ]; then
 		echo "np-snapshot-phase=early"; np_snapshot
 	fi
+	fi
 	if ! kill -0 $P 2>/dev/null && [ -z "$(jpids)" ]; then
+		if [ "$DEV" = 1 ]; then
+			echo 'S24-DEV-FAILED Sony jail exited'
+			dev_failed=1
+		fi
 		echo "jail empty after ${t}s"; break
 	fi
 	sleep 1; t=$((t+1))
 done
+if [ -n "$DEV_TERMINAL_PID" ]; then
+    kill "$DEV_TERMINAL_PID" 2>/dev/null || :
+    wait "$DEV_TERMINAL_PID" 2>/dev/null || :
+fi
 alive=0; kill -0 $P 2>/dev/null && alive=1
 echo "waited=$t prog-alive=$alive"
 if [ "$PAD_SCRIPT" = 1 ]; then
@@ -892,11 +973,12 @@ if [ "$OBSERVER" = 1 ]; then
     observer_export
 fi
 
-if [ -n "$LAUNCH_TITLE" ]; then
+if [ -n "$LAUNCH_TITLE" ] && [ "$DEV" = 0 ]; then
     lnc_cleanup
     echo '=== lnc_kick ==='
     cat "$R/lnc_kick.txt"
 fi
+if [ "$DEV" = 0 ] && [ "$dev_failed" = 0 ]; then
 echo "=== final ==="
 snap final
 if [ "$LAUNCH" = mini ]; then
@@ -974,6 +1056,16 @@ echo "=== files ==="
 for d in /user /system_data /data /system_tmp; do
 	[ -e "$J$d" ] && find "$J$d" -ls 2>&1 | head -40
 done
+else
+    # Persistent dev shutdown/reload needs a short clean stop, not a full
+    # retrospective run capture (32 stack samples alone can take minutes).
+    # The terminal stream and console/results logs already exist on the host.
+    echo 'S24-DEV-SHUTDOWN skipping final diagnostics and database export'
+    kill "$D"; wait "$D"
+    echo '=== pad-script ==='
+    [ ! -f "$R/pad-script.txt" ] || cat "$R/pad-script.txt"
+    pad_cleanup || dev_failed=1
+fi
 echo "=== teardown ==="
 # Begin bounded teardown. Freeze the launch supervisor first, then all clients,
 # before killing any child: otherwise wait4/socket EOF can trigger restarts.
@@ -1001,6 +1093,7 @@ echo "teardown-status=$teardown_status"
 # End bounded teardown.
 # Export stable directory-install evidence after all Sony writers have stopped.
 # Keep the existing 40-entry cap everywhere else.
+if [ "$DEV" = 0 ] && [ "$dev_failed" = 0 ]; then
 for entry in system-ex-app:/system_ex/app user-app:/user/app user-appmeta:/user/appmeta mms:/system_data/priv/mms; do
     echo "=== ${entry%%:*} ==="
     directory="$J${entry#*:}"
@@ -1012,6 +1105,7 @@ for entry in app_db_base64:app.db app_db_journal_base64:app.db-journal; do
     echo "=== ${entry%%:*} ==="
     b64encode -r - < "$database" || exit 1
 done
+fi
 # Export only after cleanup. A full UI run produces hundreds of MiB of
 # repetitive trace; raw UART export used to exhaust the host deadline before
 # cleanup was even attempted. The driver restores the exact trace.txt bytes.
@@ -1021,4 +1115,4 @@ echo "=== trace_stderr ==="
 # Drops and runtime faults may arrive after the startup stderr snapshot.
 cat "$R/dt.err"
 echo "=== end ==="
-exit "$teardown_status"
+exit "$((teardown_status || dev_failed))"

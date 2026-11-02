@@ -1,6 +1,7 @@
 """S24 opt-in launch and fail-closed pre-Sony PING, without running firmware."""
 from argparse import Namespace
 import os
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -105,31 +106,54 @@ sysctl() {
                 self.assertEqual('OPGPU-PING-VERIFIED' in proc.stdout,ok and enabled=='1')
                 if enabled=='0':self.assertNotIn('PING',proc.stdout)
 
-    def test_opt_in_run_has_custom_qemu_and_fd_without_changing_default(self):
-        # Execute the host harness with launch/console doubles, never firmware.
+    def test_opt_in_run_uses_platform_qemu_and_records_the_launched_binary(self):
+        # Both host branches use authored executables and console doubles.
         with tempfile.TemporaryDirectory() as tmp:
             d=Path(tmp);(d/'image').mkdir();(d/'image/openprospero.qcow2').touch()
             module=d/'opgpu.ko';module.write_bytes(b'module')
             executable=d/'opgpu';executable.write_text('#!/bin/sh\n');executable.chmod(0o755)
-            for enabled in (False,True):
-                args=Namespace(out=tmp,label=str(enabled),firmware=tmp,module=None,wait=0,
-                    workaround=[],launch='direct',prog=None,pre=[],opgpu_no_draw=enabled,
-                    opgpu_capture_admission_tails=enabled,
-                    opgpu_module=module if enabled else None,opgpu_backend=executable if enabled else None)
-                c=Mock();c.expect.side_effect=[None,None,Mock(group=lambda _: b'0'),None]
-                ch=Mock();ch.buf=b'=== teardown ===\nteardown-left=0\nteardown-status=0\n=== end ===\n'
-                process=Mock();process.poll.return_value=None
-                with patch.object(s24,'Console',return_value=c) as console,patch.object(s24,'Channel',return_value=ch), \
-                     patch.object(s24,'wait_free'),patch.object(s24.subprocess,'run'), \
-                     patch.object(s24.subprocess,'Popen',return_value=process),patch.dict(os.environ,{},clear=False):
-                    self.assertEqual(s24.run(args),0)
-                argv=console.call_args.args[0];kw=console.call_args.kwargs
-                self.assertEqual('pass_fds' in kw,enabled)
-                self.assertEqual(any('vhost-user-test-device' in a for a in argv),enabled)
-                config=(d/'runs'/str(enabled)/'iso/s24.conf').read_text()
-                self.assertEqual('OPGPU_NO_DRAW=1' in config,enabled)
-                fragment=(d/'runs'/str(enabled)/'iso/gpu_trace.d').read_text()
-                self.assertEqual('gc-ib-tail' in fragment, enabled)
-                if enabled:
-                    self.assertEqual(kw['env']['QEMU_VHOST'],'1')
-                    self.assertTrue((d/'runs/True/iso/opgpu.ko').exists())
+            stock=d/'bin/qemu-system-x86_64'
+            custom=d/'prefix/bin/qemu-system-x86_64'
+            for qemu in (stock,custom):
+                qemu.parent.mkdir(parents=True)
+                qemu.write_text('#!/bin/sh\nexit 0\n');qemu.chmod(0o755)
+            clean={k:v for k,v in os.environ.items() if k not in ('QEMU','QEMU_VHOST','QEMU_PREFIX')}
+            clean.update(PATH=str(stock.parent)+os.pathsep+clean.get('PATH',''),QEMU_PREFIX=str(d/'prefix'))
+            for platform in ('darwin','linux'):
+                for enabled in (False,True):
+                    with self.subTest(platform=platform,enabled=enabled):
+                        label=f'{platform}-{enabled}'
+                        args=Namespace(out=tmp,label=label,firmware=tmp,module=None,wait=0,
+                            workaround=[],launch='direct',prog=None,pre=[],opgpu_no_draw=enabled,
+                            opgpu_capture_admission_tails=enabled,
+                            opgpu_module=module if enabled else None,opgpu_backend=executable if enabled else None)
+                        c=Mock();c.expect.side_effect=[None,None,Mock(group=lambda _: b'0'),None]
+                        ch=Mock();ch.buf=b'=== teardown ===\nteardown-left=0\nteardown-status=0\n=== end ===\n'
+                        process=Mock();process.poll.return_value=None
+                        with patch.object(s24,'Console',return_value=c) as console, \
+                             patch.object(s24,'Channel',return_value=ch),patch.object(s24,'wait_free'), \
+                             patch.object(s24,'Lock'),patch.object(s24.subprocess,'run'), \
+                             patch.object(s24.subprocess,'Popen',return_value=process), \
+                             patch.object(s24.sys,'platform',platform),patch.dict(os.environ,clean,clear=True):
+                            self.assertEqual(s24.run(args),0)
+                        argv=console.call_args.args[0];kw=console.call_args.kwargs
+                        self.assertEqual('pass_fds' in kw,enabled)
+                        self.assertEqual(any('vhost-user-test-device' in a for a in argv),enabled)
+                        config=(d/'runs'/label/'iso/s24.conf').read_text()
+                        self.assertEqual('OPGPU_NO_DRAW=1' in config,enabled)
+                        fragment=(d/'runs'/label/'iso/gpu_trace.d').read_text()
+                        self.assertEqual('gc-ib-tail' in fragment,enabled)
+                        if enabled:
+                            expected=custom if platform=='darwin' else stock
+                            self.assertEqual(kw['env']['QEMU'],str(expected.resolve()))
+                            self.assertEqual(kw['env'].get('QEMU_VHOST'),'1' if platform=='darwin' else None)
+                            record=json.loads((d/'runs'/label/'opgpu-launch.json').read_text())
+                            self.assertEqual(record['qemu'],kw['env']['QEMU'])
+                            self.assertTrue((d/'runs'/label/'iso/opgpu.ko').exists())
+
+    def test_qemu_explicit_override_wins_over_vhost_prefix_and_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executable=Path(tmp,'explicit-qemu')
+            executable.write_text('#!/bin/sh\nexit 0\n');executable.chmod(0o755)
+            env=dict(QEMU=str(executable),QEMU_VHOST='1',QEMU_PREFIX='/unused',PATH='')
+            self.assertEqual(s24.qemu_binary(env),str(executable.resolve()))

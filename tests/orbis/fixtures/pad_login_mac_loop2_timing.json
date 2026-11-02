@@ -1,0 +1,84 @@
+{
+  "source": "t4-loop-r1/runs/loop2: pad-script.txt and decoded ui-log text in trace.txt",
+  "pad_start_uptime_ms": 38875,
+  "inputs": [
+    {
+      "journal": "pad-step 0 scheduled_ms 60000 actual_ms 60001 uptime_ms 98876 attached 1 buttons 00000000 rc 0",
+      "trace_ms": 60458
+    },
+    {
+      "journal": "pad-step 1 scheduled_ms 130000 actual_ms 130069 uptime_ms 168944 attached 1 buttons 80000000 rc 0",
+      "trace_ms": 130527
+    },
+    {
+      "journal": "pad-step 2 scheduled_ms 132000 actual_ms 132024 uptime_ms 170899 attached 1 buttons 00000000 rc 0",
+      "trace_ms": 132490
+    },
+    {
+      "journal": "pad-step 3 scheduled_ms 170000 actual_ms 170047 uptime_ms 208922 attached 1 buttons 80000000 rc 0",
+      "trace_ms": 170508
+    },
+    {
+      "journal": "pad-step 4 scheduled_ms 172000 actual_ms 172071 uptime_ms 210946 attached 1 buttons 00000000 rc 0",
+      "trace_ms": 172534
+    },
+    {
+      "journal": "pad-step 5 scheduled_ms 210000 actual_ms 210051 uptime_ms 248926 attached 1 buttons 00004000 rc 0",
+      "trace_ms": 210507
+    },
+    {
+      "journal": "pad-step 6 scheduled_ms 211000 actual_ms 211037 uptime_ms 249912 attached 1 buttons 00000000 rc 0",
+      "trace_ms": 211514
+    }
+  ],
+  "terminal": [
+    {
+      "terminal_line": 1823,
+      "trace_ms": 107247,
+      "trace_line": 330685,
+      "text": "#LOGIN MGR# sceLoginMgrServerNotifyShellUIState():0x00000000"
+    },
+    {
+      "terminal_line": 2281,
+      "trace_ms": 198111,
+      "trace_line": 696906,
+      "text": "[eboot.bin] I/PSM.UI : OnFocusActiveSceneChanged [DbRecoveryScene : Scene] -> [Parent_Noname : FrameModalScene]"
+    },
+    {
+      "terminal_line": 2309,
+      "trace_ms": 210777,
+      "trace_line": 741780,
+      "text": "[eboot.bin] I/PSM.UI : OnFocusActiveSceneChanged [Parent_Noname : FrameModalScene] -> [DbRecoveryScene : Scene]"
+    },
+    {
+      "terminal_line": 2316,
+      "trace_ms": 211011,
+      "trace_line": 742760,
+      "text": "[eboot.bin] I/PSM.UI : OnFocusActiveSceneChanged [DbRecoveryScene : Scene] -> [TopMenuBG : Scene]"
+    },
+    {
+      "terminal_line": 2397,
+      "trace_ms": 212187,
+      "trace_line": 753265,
+      "text": "[LaunchNoDeviceScene]"
+    },
+    {
+      "terminal_line": 2401,
+      "trace_ms": 212298,
+      "trace_line": 754093,
+      "text": "#LOGIN MGR# Event Received : SCE_LOGIN_MGR_EVENT_START_EVENT_WATCH"
+    },
+    {
+      "terminal_line": 2433,
+      "trace_ms": 212407,
+      "trace_line": 754834,
+      "text": "#LOGIN MGR# : \\event_thread.cpp(205) : Run : Event Received : SCE_LOGIN_MGR_EVENT_WATCH_THREAD_READY"
+    },
+    {
+      "terminal_line": 2843,
+      "trace_ms": 222896,
+      "trace_line": 832029,
+      "text": "[UserListPanel.UserListPanelWithDevice] OnGetUserInfoAction() : CurrentSceneState=UserSelectWithDevice, MySceneState=UserSelectWithDevice"
+    }
+  ]
+}

@@ -1,8 +1,24 @@
 """Authored S24 input only; these masks are not a raw HID report layout."""
 import re
+import shlex
 
 BUTTONS = dict(cross=0x4000, circle=0x2000, triangle=0x1000, options=0x8, up=0x10, right=0x20,
                down=0x40, left=0x80, ps=0x80000000)
+LOGIN_ATTEMPTS = 3
+LOGIN_RETRY_MS = 5000
+LOGIN_GATES = {
+    'shellui-ready': ('sceLoginMgrServerNotifyShellUIState():0x00000000', ''),
+    'recovery-dialog': ('OnFocusActiveSceneChanged [DbRecoveryScene : Scene]',
+                        '-> [Parent_Noname : FrameModalScene]'),
+    'watch-start': ('SCE_LOGIN_MGR_EVENT_START_EVENT_WATCH', ''),
+    'event-watch': ('SCE_LOGIN_MGR_EVENT_WATCH_THREAD_READY', ''),
+    'user-panel': ('[UserListPanel.UserListPanelWithDevice] OnGetUserInfoAction()',
+                   'CurrentSceneState=UserSelectWithDevice'),
+    'account-confirm': ('SceneQ : Loaded[', ' : SenAccountConfirm : SenAccountConfirmScene'),
+    'account-ready': ('SetLoginFlgJob : Finish / Cancelled False / Result True', ''),
+    'logged-in': ('[LoginMgrImposePlugin] RequestUnload() - loginUserNum : 1', ''),
+    'home-focus': ('OnFocusActiveSceneChanged', '-> [ContentAreaScene : ContentAreaScene]'),
+}
 
 
 def parse(text, wait):
@@ -39,6 +55,29 @@ def parse(text, wait):
     return steps
 
 
+def login_plan(wait):
+    """Finite home-menu3 login; gates are observed 11.00 terminal messages.
+
+    Pulse/release durations describe input sampling, never boot deadlines.
+    See tests/orbis/README.md for capture evidence and acceptance limits.
+    """
+    if wait < 1:
+        raise ValueError('--wait must be positive for pad login')
+    bootstrap = '0:press:cross,0:release:cross,' * LOGIN_ATTEMPTS
+    activate = '0:press:ps,0:release:ps,' * LOGIN_ATTEMPTS
+    steps = parse('0:attach,' + bootstrap + activate + '0:press:cross,0:release:cross,'
+                  '0:press:left,0:release:left,0:press:cross,0:release:cross', wait)
+    steps[0].update(mode='login', budget_ms=wait * 1000)
+    for role, start in (('recovery', 1), ('activate', 1 + 2 * LOGIN_ATTEMPTS)):
+        for index, step in enumerate(steps[start:start + 2 * LOGIN_ATTEMPTS]):
+            step.update(role=role, optional=True, attempt=index // 2 + 1)
+    for step in steps[1:]:
+        step['delay_ms'] = 1000 if step['action'] == 'release' or step is steps[-2] else 0
+    steps[-4]['gates'] = ['account-confirm', 'account-ready']
+    steps[-1]['final_gates'] = ['logged-in', 'home-focus']
+    return steps
+
+
 def guest_script(steps):
     """Executed as a background child with inherited PAD_START/JID/R."""
     lines = ['#!/bin/sh', 'set -u',
@@ -49,6 +88,9 @@ def guest_script(steps):
              '    pad_index=$1; pad_scheduled=$2; pad_attached=$3; pad_buttons=$4',
              '    while :; do',
              '        pad_clock=$(pad_now) || exit 1',
+             '        if [ -n "${PAD_DEADLINE:-}" ] && [ "$pad_clock" -ge "$PAD_DEADLINE" ]; then',
+             '            echo "pad-login failed: deadline during input $pad_index"; exit 1',
+             '        fi',
              '        [ "$pad_clock" -lt "$((PAD_START + pad_scheduled))" ] || break',
              '        sleep 0.05', '    done',
              '    pad_actual=$((pad_clock - PAD_START))',
@@ -57,11 +99,120 @@ def guest_script(steps):
              '    echo "pad-step $pad_index scheduled_ms $pad_scheduled actual_ms $pad_actual uptime_ms $pad_clock attached $pad_attached buttons $pad_buttons rc $pad_rc"',
              '    [ "$pad_rc" -eq 0 ] || exit 1', '}',
              'echo "pad-start uptime_ms $PAD_START"']
+    login = steps and steps[0].get('mode') == 'login'
+    if login:
+        return login_guest_script(steps, lines)
     for step in steps:
         lines.append(f'pad_step {step["index"]} {step["scheduled_ms"]} '
                      f'{int(step["attached"])} {step["buttons"]:08x}')
     lines.append('echo pad-script-complete')
     return "\n".join(lines) + "\n"
+
+
+def login_guest_script(steps, lines):
+    """Only the login path: readiness, scoped recovery, bounded activation."""
+    lines += [f'PAD_DEADLINE=$((PAD_START + {steps[0]["budget_ms"]}))',
+              'PAD_TERMINAL=${PAD_TERMINAL:-/var/log/orbis-sony-console.log}',
+              'pad_line=0; pad_attached=0', 'pad_find() {', '    case $1 in']
+    for name, (first, second) in LOGIN_GATES.items():
+        lines.append(f'    {name}) pad_first={shlex.quote(first)}; pad_second={shlex.quote(second)} ;;')
+    lines += ['    esac', r'''    pad_found=
+    if [ -f "$PAD_TERMINAL" ]; then
+        pad_found=$(awk -v after="$pad_line" -v first="$pad_first" -v second="$pad_second" 'NR > after && index($0, first) && index($0, second) { print NR; exit }' "$PAD_TERMINAL") || { echo 'pad-login failed: cannot read terminal'; exit 1; }
+    fi
+}
+pad_check_budget() {
+    pad_clock=$(pad_now) || exit 1
+    if [ "$pad_clock" -ge "$PAD_DEADLINE" ]; then
+        echo "pad-login failed: deadline waiting for $1 after terminal line $pad_line"
+        exit 1
+    fi
+}
+pad_observed() {
+    pad_line=$pad_found
+    echo "pad-login observed $1 terminal line $pad_line uptime_ms $pad_clock"
+}
+pad_try_gate() {
+    pad_check_budget "$1"
+    pad_until=$((pad_clock + $2))
+    while :; do
+        pad_check_budget "$1"
+        pad_find "$1"
+        if [ -n "$pad_found" ]; then pad_observed "$1"; return 0; fi
+        [ "$pad_clock" -lt "$pad_until" ] || return 1
+        sleep 0.1
+    done
+}
+pad_gate() {
+    echo "pad-login waiting $1 after terminal line $pad_line"
+    pad_try_gate "$1" "$((PAD_DEADLINE - PAD_START))" || exit 1
+}
+pad_recovery_current() {
+    # Only this exact recovery-modal transition permits an acknowledgement.
+    # A later focus transition revokes permission for another cross pulse.
+    awk -v after="$pad_ready_line" 'NR > after && index($0, "OnFocusActiveSceneChanged") { modal = index($0, "[DbRecoveryScene : Scene] -> [Parent_Noname : FrameModalScene]") } END {exit !modal}' "$PAD_TERMINAL"
+}
+pad_bootstrap() {
+    while [ "$pad_watch_started" = 0 ]; do
+        pad_check_budget watch-start
+        pad_find watch-start
+        if [ -n "$pad_found" ]; then
+            pad_observed watch-start; pad_watch_started=1; break
+        fi
+        pad_find recovery-dialog
+        if [ -n "$pad_found" ]; then pad_observed recovery-dialog; pad_recovery_seen=1; fi
+        if [ "$pad_recovery_seen" = 1 ] && pad_recovery_current; then return 0; fi
+        sleep 0.1
+    done
+    return 1
+}
+trap 'sysctl -n "debug.s24_pad.control=$JID:$pad_attached:00000000" > /dev/null' EXIT
+trap 'exit 1' HUP INT TERM
+pad_gate shellui-ready
+pad_ready_line=$pad_line
+pad_watch_started=0; pad_recovery_seen=0''']
+
+    def emit(step):
+        lines.extend(['pad_check_budget input',
+                      f'pad_step {step["index"]} "$((pad_clock - PAD_START + {step.get("delay_ms", 0)}))" '
+                      f'{int(step["attached"])} {step["buttons"]:08x}'])
+
+    def skip(pair):
+        for step in pair:
+            lines.append(f'echo pad-step-skipped {step["index"]}')
+
+    emit(steps[0])
+    for attempt in range(LOGIN_ATTEMPTS):
+        pair = steps[1 + 2 * attempt:3 + 2 * attempt]
+        lines.append('if pad_bootstrap; then')
+        emit(pair[0]); emit(pair[1])
+        lines += [f'    if pad_try_gate watch-start {LOGIN_RETRY_MS}; then pad_watch_started=1; fi']
+        if attempt == LOGIN_ATTEMPTS - 1:
+            lines += ['    if [ "$pad_watch_started" = 0 ] && pad_recovery_current; then',
+                      '        echo "pad-login failed: recovery acknowledgement retries exhausted"; exit 1', '    fi']
+        lines.append('else')
+        skip(pair)
+        lines.append('fi')
+    lines += ['[ "$pad_watch_started" = 1 ] || pad_gate watch-start', 'pad_gate event-watch',
+              'pad_user_ready=0']
+    for attempt in range(LOGIN_ATTEMPTS):
+        start = 1 + 2 * LOGIN_ATTEMPTS + 2 * attempt
+        pair = steps[start:start + 2]
+        lines += ['if [ "$pad_user_ready" = 0 ] && pad_try_gate user-panel 0; then pad_user_ready=1; fi',
+                  'if [ "$pad_user_ready" = 0 ]; then']
+        emit(pair[0]); emit(pair[1])
+        lines += [f'    if pad_try_gate user-panel {LOGIN_RETRY_MS}; then pad_user_ready=1; fi', 'else']
+        skip(pair)
+        lines.append('fi')
+    lines += ['[ "$pad_user_ready" = 1 ] || { echo "pad-login failed: PS activation retries exhausted"; exit 1; }']
+    for step in steps[-6:]:
+        for gate in step.get('gates', []):
+            lines.append('pad_gate ' + gate)
+        emit(step)
+        for gate in step.get('final_gates', []):
+            lines.append('pad_gate ' + gate)
+    lines.append('echo pad-script-complete')
+    return '\n'.join(lines) + '\n'
 
 
 def trace_script():
@@ -93,29 +244,37 @@ def summarize(steps, output, trace):
     origin = re.search(r"S24-PAD-CLOCK uptime_ms ([0-9]+)", trace)
     start = re.search(r"pad-start uptime_ms ([0-9]+)", output)
     result = dict(clock="KLD sbinuptime milliseconds; DTrace clock correlated only by producer probes",
+                  mode='login' if steps and steps[0].get('mode') == 'login' else 'timed',
                   trace_origin_ms=int(origin[1]) if origin else None,
                   session_origin_ms=int(start[1]) if start else None,
                   complete=("pad-script-complete" in output and
                             "pad-script-worker-rc=0" in output), steps=[])
     pattern = (r"^pad-step ([0-9]+) scheduled_ms ([0-9]+) actual_ms ([0-9]+) "
                r"uptime_ms ([0-9]+) attached ([01]) buttons ([0-9a-f]{8}) rc ([0-9]+)$")
-    observed = {int(m[1]): m for m in re.finditer(pattern, output, re.M)}
+    journal = list(re.finditer(pattern, output, re.M))
+    observed = {int(m[1]): (ordinal, m) for ordinal, m in enumerate(journal)}
+    skipped = {int(m[1]) for m in re.finditer(r'^pad-step-skipped ([0-9]+)$', output, re.M)}
     producer_pattern = (r"^pad-script-set index ([0-9]+) trace_ms ([0-9]+) "
                         r"attached ([01]) buttons ([0-9a-f]{8}) error ([0-9]+)$")
     producers = {int(m[1]): m for m in re.finditer(producer_pattern, trace, re.M)}
     for step in steps:
         entry = dict(step, status="unobserved")
-        m = observed.get(step["index"])
-        if m:
-            entry.update(actual_ms=int(m[3]), uptime_ms=int(m[4]), rc=int(m[7]),
+        record = observed.get(step["index"])
+        if record:
+            ordinal, m = record
+            entry.update(scheduled_ms=int(m[2]), actual_ms=int(m[3]), uptime_ms=int(m[4]), rc=int(m[7]),
                          status="applied" if m[7] == "0" else "failed",
                          trace_ms=None, trace_correlation="unavailable")
-            producer = producers.get(step['index'])
+            # Login can skip planned slots; timed scripts retain their fixed
+            # producer indices, including when a journal line is unavailable.
+            producer = producers.get(ordinal if result['mode'] == 'login' else step['index'])
             if producer and (int(producer[3]), int(producer[4], 16)) == (
                     int(step['attached']), step['buttons']):
                 entry.update(trace_ms=int(producer[2]), producer_error=int(producer[5]),
                              trace_correlation="producer probe")
                 if int(producer[5]) != 0:
                     entry['status'] = 'failed'
+        elif step.get('optional') and step['index'] in skipped:
+            entry['status'] = 'skipped'
         result["steps"].append(entry)
     return result

@@ -98,6 +98,7 @@ class CpuPolicy(unittest.TestCase):
             with patch.object(syscore_explore, "Console", return_value=console), \
                  patch.object(syscore_explore, "Channel", return_value=channel), \
                  patch.object(syscore_explore, "wait_free"), \
+                 patch.object(syscore_explore, "Lock"), \
                  patch.object(syscore_explore.subprocess, "run"), \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(syscore_explore.run(args), 1)
