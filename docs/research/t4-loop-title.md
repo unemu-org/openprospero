@@ -33,3 +33,22 @@ title's lifetime (about 630 to 723 s uptime): down, cross, up, cross.
 - Real host input instead of authored pad scripts (op-hdt.7, op-hdt.19).
 - The frame rate under TCG on the Mac is below 60 fps; the loop logic copes (it counts
   overruns), and this is a host speed matter, not a personality gap.
+
+## Final run on main 75011f39 (2026-11-02)
+
+Run `final1`: the same recipe on the merged T4 memory profile (title profile, flexible charging, 8 GiB guest by the
+title-run default) with `--audio wav` and pad presses inside the title's lifetime. This run also served as the S24
+boot of the memory stack. Every subsystem succeeded for the full 90 seconds and the title exited 0:
+
+| Subsystem | Result |
+|---|---|
+| Pad | every scripted press and release seen in its second (0x40, 0x4000, 0x10) |
+| Audio | 256 samples accepted per call; `wav_check.py` found the 1 kHz tone (0.9989 of the energy, 3529 windows) in the capture inside the title's lifetime |
+| Timers, pacing | as in the first runs |
+| Save | first-run create path as designed (`Mount2` without CREATE 0x809f0008, no counter file yet, then CREATE and write) |
+| Direct memory | allocate 2 MiB type 3, map, pattern, release succeed |
+| Flexible memory | Configured 448 MiB (0x1c000000), Available succeeds with 442 MiB (0x1ba00000); 8 MiB malloc/free per second succeed |
+
+T4's done-when (a homebrew game loop with pad input, audio output, timers and saving, direct memory and budgets as on
+the console) is met; the remaining memory differences are named masks and known divergences in the S8 oracle
+(`docs/research/m3-dmem-design.md`).
