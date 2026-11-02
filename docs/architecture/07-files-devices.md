@@ -366,3 +366,13 @@ of a UFS2 image formatted by a kernel port of `newfs`, without encryption. A rea
 homebrew packages (PKG, outer PFS, inner PFSC) derives keys only from the ContentId and passcode; no
 Sony key material is used anywhere, and retail packages are refused. Implementation tasks are listed
 in S29.
+
+**Amendment 2026-11-02 (S30, op-gjz.4, `docs/research/s30-audio-pcm.md`): audio output.** AudioOut stays
+the original userspace service: titles hand PCM to the original audiod through its shared-memory and
+event-flag contract, and audiod writes it to `/dev/aout0` (READ). The personality maps that device onto
+FreeBSD's native sound(4) (`/dev/dsp`, `snd_hda` on QEMU's stock Intel HDA); format, rate, channels,
+buffering and blocking writes are the native descriptor's. No mixer, relay process or new runtime is added
+(ADR-010). Sony-specific controls are implemented only with evidence; missing sinks and unsupported
+compressed or capture paths are explicit errors. Measured in the S30 prototype: a title's 1 kHz tone
+reaches a WAV capture through this path. The production mapping is op-gjz.5; compressed decoding stays
+with `/dev/ajm` (op-gjz.2).

@@ -461,3 +461,9 @@ Strategy: S10 (`op-5ry.14`).
 - mesa-ps4 `src/amd/common/ac_orbis_drm.c`, `src/vulkan/wsi/wsi_orbis.c`; ps4-mesa-docs `docs/PLAN.md`,
   `docs/research/01-submission.md`, `cts.md`.
 - unemups4 `crates/gnm`, `crates/gcn`, `crates/gpu`, `core/src/tiling.rs`, `tools/ps4-gnm-scrape`.
+
+**Amendment 2026-11-02 (S30, op-gjz.4):** audio does not need a second runtime beside opgpu. The VM's
+audio sink is native sound(4) on QEMU's stock Intel HDA, with a WAV backend for objective checks and
+CoreAudio for listening on the Mac. The audio sample clock is the device's, independent of frame pacing
+and graphics fences. Carrying PCM over the opgpu transport is a fallback that needs a measured reason
+(chapter 07 amendment of the same date).
