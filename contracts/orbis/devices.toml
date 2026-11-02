@@ -125,6 +125,7 @@ size = 40
 payload = "sce_dmem_alloc_args"
 fact = "read:libkernel_sys.sprx@11.00#0x18200"
 
+# ASSUMED ordinary Release holes retain EACCES; retail unmeasured (experiment 3).
 [[device.ioctl]]
 name = "release"
 command = 0x80108002
@@ -133,6 +134,17 @@ size = 16
 payload = "sce_dmem_release_args"
 fact = "read:libkernel.sprx@11.00#0x17800"
 
+# MEASURED s02_dmem.expected D5: hole ENOENT; ASSUMED partial coverage fails atomically.
+[[device.ioctl]]
+name = "checked_release"
+command = 0x80108015
+direction = "in"
+size = 16
+payload = "sce_dmem_release_args"
+fact = "read:libkernel.sprx@11.00#0x17890"
+
+# ASSUMED Available maximizes the shared carve dry-run over private offset and
+# jail/unit token gaps; returns the token Allocate would return for that length.
 [[device.ioctl]]
 name = "available"
 command = 0xc0208016
@@ -165,6 +177,9 @@ size = 32
 payload = "sce_dmem_type_args"
 fact = "read:libkernel.sprx@11.00#0x17c50"
 
+# MEASURED s02_dmem.expected D5: flag 1 includes containing allocation.
+# ASSUMED flag 0 containing, flag 1 next above; holes EACCES, other flags EINVAL,
+# nested size exactly 24 bytes, nested copyout faults EFAULT.
 [[device.ioctl]]
 name = "query"
 command = 0x80288012

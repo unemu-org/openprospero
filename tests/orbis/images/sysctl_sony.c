@@ -123,6 +123,18 @@ static int next_oid(int op, const int *cursor, int count, const int *want, int w
 
 /* kern.rng_pseudo (op-mol.4): READ 11.00 callers read 64 bytes by name.
  * Fresh bytes per read; short buffers get that many bytes without ENOMEM. */
+/* MEASURED s02_budget B1; READ libkernel 0x1915c requests eight bytes. */
+static int configured_flexible(void)
+{
+    int oid[24], f;
+    u64 len = sizeof(oid), total = 0;
+    i64 rc = byname("vm.budgets.mlock_total", oid, &len, 0, &f);
+    if (f || rc != 0 || len != 8) return 0;
+    len = sizeof(total);
+    rc = read_mib(oid, 2, &total, &len, &f);
+    return !f && rc == 0 && len == 8 && total == (768UL << 20);
+}
+
 static int rng_pseudo(void)
 {
     static const unsigned char fmt[6] = {0x05, 0x00, 0x04, 0x80, 'S', 0};
@@ -327,6 +339,7 @@ int main(long *ap)
     len = 0;
     rc = byname("kern.sdk_version", 0, &len, 0, &f);
     check(!f && rc == 0 && len == 8, "name2oid size query");
+    check(configured_flexible(), "ConfiguredFlexibleMemorySize name2oid then uint64 read gives 768 MiB");
     check(rng_pseudo(), "kern.rng_pseudo name2oid, name/oidfmt/next, 64-byte reads differ");
     bootmode();
     const char *unknown[] = {"kern.proc.ptc", "vm.ps4dev.trcmem_total", "vm.ps4dev.trcmem_avail"};

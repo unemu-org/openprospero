@@ -283,36 +283,83 @@ sce_dmem_gap(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
 	}
 }
 
-/* Tokens share a jail/unit namespace, but remain reusable direct coordinates
- * within the requested search bounds. Live and quarantined ranges reserve
- * their tokens; grants belong to allocations and never survive reuse. */
+/* ASSUMED: first-fit jail/unit tokens, including quarantined ranges. */
 static int
 sce_dmem_token_gap(struct sce_dmem_pool *owner, uint64_t start, uint64_t end,
-    uint64_t align, uint64_t len, uint64_t *token)
+    uint64_t align, uint64_t len, uint64_t *token, uint64_t *size)
 {
 	struct sce_dmem_pool *pool;
 	struct sce_dmem_allocation *a;
-	uint64_t next;
+	uint64_t next, stop, limit;
 
-	while (start < end && len <= end - start) {
+	*token = *size = 0;
+	while (start < end) {
 		next = start;
+		stop = end;
 		TAILQ_FOREACH(pool, &sce_dmem_pools, registry) {
 			if (pool->unit != owner->unit ||
 			    pool->prison != curthread->td_ucred->cr_prison)
 				continue;
-			TAILQ_FOREACH(a, &pool->allocations, link)
-				if (a->token < start + len &&
-				    start < a->token + a->end - a->start)
-					next = MAX(next, roundup2(a->token +
-					    a->end - a->start, align));
+			TAILQ_FOREACH(a, &pool->allocations, link) {
+				limit = a->token + a->end - a->start;
+				if (limit <= start)
+					continue;
+				if (a->token <= start)
+					next = MAX(next, roundup2(limit, align));
+				else
+					stop = MIN(stop, a->token);
+			}
 		}
-		if (next == start) {
+		if (next != start) {
+			start = next;
+			continue;
+		}
+		if (stop - start > *size) {
 			*token = start;
-			return (0);
+			*size = stop - start;
 		}
-		start = next;
+		if (len != 0 && *size >= len)
+			return (0);
+		start = roundup2(stop, align);
 	}
-	return (EAGAIN);
+	return (len == 0 ? 0 : EAGAIN);
+}
+
+/* ASSUMED: dry-run the carve with normalized bounds under the registry lock.
+ * Private offsets and jail/unit tokens must both fit the same request. */
+static int
+sce_dmem_search(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
+    uint64_t align, uint64_t len, uint64_t *offset, uint64_t *token)
+{
+	uint64_t size;
+
+	sce_dmem_gap(pool, start, end, align, len, offset, &size);
+	if (size < len)
+		return (EAGAIN);
+	return (sce_dmem_token_gap(pool, *offset, end, align, len, token, &size));
+}
+
+/* ASSUMED: largest allocatable 16 KiB length and the token carve would return.
+ * Success is monotonic in length; at most 49 bisections for signed bounds. */
+static void
+sce_dmem_available(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
+    uint64_t align, uint64_t *token, uint64_t *size)
+{
+	uint64_t low = 0, high, mid, offset, candidate;
+
+	high = end > start ? (end - start) / SCE_PAGE_SIZE : 0;
+	while (low < high) {
+		mid = low + (high - low + 1) / 2;
+		if (sce_dmem_search(pool, start, end, align, mid * SCE_PAGE_SIZE,
+		    &offset, &candidate) == 0)
+			low = mid;
+		else
+			high = mid - 1;
+	}
+	*token = 0;
+	*size = low * SCE_PAGE_SIZE;
+	if (low != 0)
+		sce_dmem_search(pool, start, end, align, *size, &offset, token);
 }
 
 /* Caller holds the aspace lock. EINVAL for bad length/type/bounds, EAGAIN
@@ -322,7 +369,7 @@ sce_dmem_carve_locked(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
     uint64_t align, uint64_t len, uint32_t type, bool pooled, uint64_t *out)
 {
 	struct sce_dmem_allocation *a, *r;
-	uint64_t best, size, token;
+	uint64_t best, token;
 	int error;
 
 	if (len == 0 || (len & SCE_PAGE_MASK) != 0 || type >= SCE_DMEM_TYPES)
@@ -331,10 +378,7 @@ sce_dmem_carve_locked(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
 	if (error != 0)
 		return (error);
 	sce_dmem_reap(pool);
-	sce_dmem_gap(pool, start, end, align, len, &best, &size);
-	if (size < len)
-		return (EAGAIN);
-	error = sce_dmem_token_gap(pool, best, end, align, len, &token);
+	error = sce_dmem_search(pool, start, end, align, len, &best, &token);
 	if (error != 0)
 		return (error);
 	a = malloc(sizeof(*a), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
@@ -838,11 +882,11 @@ sce_dmem_release(struct thread *td, struct sce_proc *sp,
 /* Queryable tokens are global within a jail. Knowing a token grants no map
  * permission (MEASURED child GetType/DirectMemoryQuery before grant). */
 static struct sce_dmem_allocation *
-sce_dmem_find(struct thread *td, unsigned unit, uint64_t token,
+sce_dmem_find(struct thread *td, unsigned unit, uint64_t token, bool next,
     struct sce_dmem_pool **out)
 {
 	struct sce_dmem_pool *pool;
-	struct sce_dmem_allocation *a;
+	struct sce_dmem_allocation *a, *best = NULL;
 
 	TAILQ_FOREACH(pool, &sce_dmem_pools, registry) {
 		if (pool->unit != unit || pool->prison != td->td_ucred->cr_prison)
@@ -853,9 +897,15 @@ sce_dmem_find(struct thread *td, unsigned unit, uint64_t token,
 				*out = pool;
 				return (a);
 			}
+			/* ASSUMED next-above search; containing is MEASURED s02_dmem.expected D5. */
+			if (next && !a->retired && !a->pooled && a->token > token &&
+			    (best == NULL || a->token < best->token)) {
+				best = a;
+				*out = pool;
+			}
 		}
 	}
-	return (NULL);
+	return (best);
 }
 
 static int
@@ -893,10 +943,14 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 			sce_proc_release(target);
 		return (error);
 	}
-	if (cmd == SCE_DMEM_RELEASE) {
+	if (cmd == SCE_DMEM_RELEASE || cmd == SCE_DMEM_CHECKED_RELEASE) {
 		const struct sce_dmem_release_args *release = (const void *)data;
 		sx_xlock(&sce_dmem_lock);
 		error = sce_dmem_range(pool, release->start, release->len, &start, &end);
+		/* MEASURED s02_dmem.expected D5: checked holes return ENOENT atomically.
+		 * ASSUMED ordinary Release keeps EACCES; retail unmeasured (experiment 3). */
+		if (cmd == SCE_DMEM_CHECKED_RELEASE && error == EACCES)
+			error = ENOENT;
 		sx_xunlock(&sce_dmem_lock);
 		/* Pool objects remain owned by the aspace; revalidate tokens below
 		 * after every dropped-lock wait. Foreign shared aliases retain their
@@ -941,7 +995,7 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		break;
 	case SCE_DMEM_GET_TYPE:
 		ta = (void *)data;
-		allocation = sce_dmem_find(td, dev2unit(dev), ta->token, &found);
+		allocation = sce_dmem_find(td, dev2unit(dev), ta->token, false, &found);
 		error = allocation == NULL ? ENOENT : 0;
 		if (allocation != NULL) {
 			ta->start = allocation->token;
@@ -952,12 +1006,12 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		break;
 	case SCE_DMEM_QUERY:
 		qa = (void *)data;
-		if (qa->container != (unsigned)dev2unit(dev) || qa->flags != 0 ||
+		if (qa->container != (unsigned)dev2unit(dev) || qa->flags > 1 ||
 		    qa->zero != 0 || qa->size != sizeof(info)) {
 			error = EINVAL;
 			break;
 		}
-		allocation = sce_dmem_find(td, dev2unit(dev), qa->token, &found);
+		allocation = sce_dmem_find(td, dev2unit(dev), qa->token, qa->flags == 1, &found);
 		if (allocation == NULL) { error = EACCES; break; }
 		info.start = allocation->token;
 		info.end = info.start + allocation->end - allocation->start;
@@ -965,6 +1019,18 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		/* Snapshot complete; nested copyout follows both unlocks below. */
 		break;
 	case SCE_DMEM_RELEASE:
+	case SCE_DMEM_CHECKED_RELEASE:
+		if (cmd == SCE_DMEM_CHECKED_RELEASE) {
+			const struct sce_dmem_release_args *release = (const void *)data;
+
+			/* Revalidate coverage after GPU waits; preserve revoke errors. */
+			error = sce_dmem_range(pool, release->start, release->len, &start, &end);
+			if (error != 0) {
+				if (error == EACCES)
+					error = ENOENT;
+				break;
+			}
+		}
 		error = sce_dmem_release(td, sp, pool, (void *)data);
 		break;
 	case SCE_DMEM_AVAILABLE:
@@ -975,7 +1041,7 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		error = sce_dmem_bounds(pool, &start, &end, &align);
 		if (error == 0) {
 			sce_dmem_reap(pool);
-			sce_dmem_gap(pool, start, end, align, 0, &best, &size);
+			sce_dmem_available(pool, start, end, align, &best, &size);
 			av->start = best;
 			av->size = size;
 		}
@@ -1031,7 +1097,7 @@ sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
 			error = EINVAL;
 			goto out;
 		}
-	a = sce_dmem_find(td, dev2unit(dev), *offset, &pool);
+	a = sce_dmem_find(td, dev2unit(dev), *offset, false, &pool);
 	error = EACCES;
 	if (a == NULL || size == 0 || (size & SCE_PAGE_MASK) != 0 ||
 	    (*offset & SCE_PAGE_MASK) != 0 ||
@@ -1178,5 +1244,19 @@ sce_dmem_load(void)
 			return (error);
 		}
 	}
+	return (0);
+}
+
+/* ASSUMED policy A: wrappers use 1/2/4; aliases already work (MEASURED
+ * s02_dmem.expected D4). No mode changes the existing alias policy. */
+int
+sys_orbis_enable_dmem_aliasing(struct thread *td,
+    struct orbis_enable_dmem_aliasing_args *uap)
+{
+	if (!sce_dmem_orbis(td))
+		return (EPERM);
+	if (uap->mode != 1 && uap->mode != 2 && uap->mode != 4)
+		return (EINVAL);
+	td->td_retval[0] = 0;
 	return (0);
 }

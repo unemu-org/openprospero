@@ -265,8 +265,8 @@ int main(long *ap) {
     struct sce_vm_query q;
     check(success(direct) && C(572,direct,0,&q,sizeof(q),0,0)==0 && !failed &&
           q.start==(u64)direct && q.end==(u64)direct+0x8000 && q.offset==allocation.start &&
-          q.prot==0x33 && q.mtype==3 && q.flags==2,"572 direct query follows live mapping");
-    check(error(C(572,direct,1,&q,72,0,0),22) && error(C(572,direct,0,&q,71,0,0),22),"gc_boot query flags sizes refused");
+          q.prot==0x33 && q.mtype==3 && q.flags==0x12,"572 direct query follows live mapping");
+    check(error(C(572,direct,2,&q,72,0,0),22) && error(C(572,direct,0,&q,71,0,0),22),"gc_boot query flags sizes refused");
     check(error(C(572,direct,0,1,72,0,0),14) && error(C(572,pages[2],0,&q,72,0,0),45),"gc_boot query output fault and non direct refusal");
     check(success(S(74,direct+0x4000,0x4000,0x11)) &&
           success(C(572,direct+0x4000,0,&q,72,0,0)) && q.start==(u64)direct+0x4000 &&
@@ -331,7 +331,7 @@ int main(long *ap) {
     mode_ok &= success(io(files[2],ORBIS_DCE_REQUEST,&r)) && *(unsigned *)(reply+44)==1 &&
         zero((void *)pages[2],0x4000) && zero((void *)eventva,0x4000);
     check(mode_ok,"gc_boot DCE mode query and finish preserve pending flips labels and event pages");
-    check(success(S(73,direct,0x8000,0)) && error(C(572,direct,0,&q,72,0,0),14),"gc_boot stale direct query refused");
+    check(success(S(73,direct,0x8000,0)) && error(C(572,direct,0,&q,72,0,0),13),"gc_boot stale direct query refused");
     close_fd(dmem);
     for(unsigned i=0;i<3;i++) {
         close_fd(files[i]);

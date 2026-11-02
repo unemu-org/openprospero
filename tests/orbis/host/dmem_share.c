@@ -23,7 +23,7 @@ static struct sce_vm_query query_va(uint64_t token) {
  /* Native map double does not synthesize CPU protections. */
  space.vm_map.header.next->protection=3;
  assert(!sys_orbis_virtual_query(&td,&a));
- assert(q.offset==token && q.mtype==3 && q.prot==0x33 && q.flags==2);
+ assert(q.offset==token && q.mtype==3 && q.prot==0x33 && q.flags==0x12);
  return q;
 }
 static void token_queries(uint64_t token,int exists) {
@@ -32,11 +32,211 @@ static void token_queries(uint64_t token,int exists) {
  struct sce_dmem_query_args q={.token=token,.info=(uintptr_t)&i,.size=sizeof(i)};
  assert(dio(0,SCE_DMEM_GET_TYPE,&t)==(exists?0:ENOENT));
  assert(dio(0,SCE_DMEM_QUERY,&q)==(exists?0:EACCES));
+ if(exists) {
+  q.flags=1;q.token=token+0x4000;
+  assert(!dio(0,SCE_DMEM_QUERY,&q) && i.start==token);
+  /* The preceding byte belongs to the peer: containing wins over next. */
+  q.token=token-1;assert(!dio(0,SCE_DMEM_QUERY,&q) && i.end==token && i.type==0);
+  q.token=token;assert(!dio(0,SCE_DMEM_QUERY,&q) && i.start==token);
+ }
  if(exists) assert(t.start==token && t.end==token+0x10000 && t.type==3 &&
   i.start==t.start && i.end==t.end && i.type==3 && !i.pad && !t.pad);
 }
+static void search_begin(void) {
+ select_process(0);dreset();
+ memset(&child_space,0,sizeof(child_space));
+ sce_dmem_init(&child_space);TAILQ_INIT(&child_space.mmap_attrs);
+ child_state.dmem_identity=sce_dmem_identity();child_state.dmem_live=false;
+ sce_dmem_attach(&child_state);
+ spaces[1].vm_map=(struct vm_map){0};
+ spaces[1].vm_map.header.next=&spaces[1].vm_map.header;
+}
+static void search_end(void) {
+ select_process(1);reset();sce_dmem_destroy(&child_space);child_state.dmem_live=false;
+ select_process(0);dreset();
+}
+static uint64_t search_allocate(uint64_t start,uint64_t end,uint64_t len) {
+ struct sce_dmem_alloc_args a={start,end,len,0,0,0};
+ assert(!dio(0,SCE_DMEM_ALLOCATE,&a));return a.start;
+}
+static void search_release(uint64_t token,uint64_t len) {
+ struct sce_dmem_release_args r={token,len};
+ assert(!dio(0,SCE_DMEM_RELEASE,&r));
+}
+static struct sce_dmem_available_args search_check(uint64_t start,uint64_t end,uint64_t align) {
+ struct sce_dmem_available_args av={start,end,align,0};
+ assert(!dio(0,SCE_DMEM_AVAILABLE,&av));
+ struct sce_dmem_alloc_args a={start,end,av.size,align,0,0};
+ if(av.size) {
+  assert(!dio(0,SCE_DMEM_ALLOCATE,&a) && a.start==av.start);
+  search_release(a.start,a.len);
+ }
+ a=(struct sce_dmem_alloc_args){start,end,av.size+align,align,0,0};
+ assert(dio(0,SCE_DMEM_ALLOCATE,&a)==EAGAIN);
+ if(align!=SCE_PAGE_SIZE) {
+  a=(struct sce_dmem_alloc_args){start,end,av.size+SCE_PAGE_SIZE,align,0,0};
+  assert(dio(0,SCE_DMEM_ALLOCATE,&a)==EAGAIN);
+ }
+ return av;
+}
+static void available_a_released_peer_prefix(void) {
+ search_begin();select_process(1);
+ uint64_t q=search_allocate(0,0x20000,0x10000);
+ select_process(0);assert(search_allocate(0,0x20000,0x10000)==0x10000);
+ select_process(1);search_release(q,0x10000);select_process(0);
+ assert(search_check(0,0x20000,0x4000).size==0);
+ search_end();
+}
+static void available_b_displaced_title(void) {
+ search_begin();select_process(1);
+ uint64_t p=search_allocate(0,768ULL<<20,512ULL<<20);
+ select_process(0);assert(search_allocate(0,768ULL<<20,128ULL<<20)==512ULL<<20);
+ select_process(1);search_release(p,512ULL<<20);select_process(0);
+ struct sce_dmem_available_args av=search_check(0,768ULL<<20,0x4000);
+ assert(av.start==128ULL<<20 && av.size==384ULL<<20);
+ search_end();
+}
+static void available_c_private_gap_smaller_than_token_gap(void) {
+ search_begin();select_process(1);
+ uint64_t q=search_allocate(0,0x30000000,0x20000);
+ select_process(0);search_allocate(0,0x30000000,0x4000);
+ search_allocate(0x10000,0x30000000,0x4000);
+ select_process(1);search_release(q,0x20000);select_process(0);
+ struct sce_dmem_available_args av=search_check(0,0x20000,0x4000);
+ assert(av.start==0x4000 && av.size==0xc000);
+ search_end();
+}
+static uint32_t search_random(uint32_t *seed) {
+ *seed=*seed*1664525U+1013904223U;return *seed;
+}
+static void available_seeded_property(void) {
+ struct { uint64_t token,len; } held[2][32]={0};
+ uint32_t seed=0x6f670701U;
+ unsigned allocated=0,released=0;
+ search_begin();
+ for(unsigned step=0;step<640;step++) {
+  unsigned owner=(search_random(&seed)>>16)%2,slot=(search_random(&seed)>>16)%32;
+  select_process(owner);
+  if(held[owner][slot].len) {
+   search_release(held[owner][slot].token,held[owner][slot].len);
+   held[owner][slot].len=0;released++;
+  } else {
+   uint64_t start=((search_random(&seed)>>16)%64)*0x4000ULL;
+   uint64_t len=(1+(search_random(&seed)>>16)%16)*0x4000ULL;
+   uint64_t align=0x4000ULL<<((search_random(&seed)>>16)%4);
+   struct sce_dmem_alloc_args a={start,0x200000,len,align,0,0};
+   int error=dio(0,SCE_DMEM_ALLOCATE,&a);
+   assert(error==0 || error==EAGAIN);
+   if(!error) { held[owner][slot].token=a.start;held[owner][slot].len=len;allocated++; }
+  }
+  for(unsigned owner=0;owner<2;owner++) {
+   select_process(owner);
+   uint64_t start=((search_random(&seed)>>16)%96)*0x4000ULL;
+   uint64_t end=start+(1+(search_random(&seed)>>16)%32)*0x4000ULL;
+   uint64_t align=0x4000ULL<<((search_random(&seed)>>16)%4);
+   search_check(start,end,align);
+   search_check(0,0x200000,align);
+   search_check(0,0x30000000,0x200000);
+  }
+ }
+ assert(allocated>=100 && released>=100);
+ for(unsigned owner=0;owner<2;owner++) {
+  select_process(owner);
+  for(unsigned slot=0;slot<32;slot++)
+   if(held[owner][slot].len) search_release(held[owner][slot].token,held[owner][slot].len);
+ }
+ search_end();
+}
+static void put_le(unsigned char *p,uint64_t value,unsigned size) {
+ for(unsigned i=0;i<size;i++) p[i]=(unsigned char)(value>>(8*i));
+}
+static void virtual_query_bytes(void) {
+ struct { unsigned char pre[8],wire[72],post[8]; } buf;
+ unsigned char expected[72]={0};
+ const uintptr_t direct=va+0x40000,reserved=va+0x20000;
+ struct sce_dmem_alloc_args a={0,0x30000000,0x8000,0,3,0};
+ assert(!dio(0,SCE_DMEM_ALLOCATE,&a));
+ assert(!probe(direct,0x8000,0x33,1,10,a.start,direct,0));
+ assert(!name_probe(direct,0x8000,"direct query bytes"));
+ space.vm_map.header.next->protection=3;
+ struct orbis_virtual_query_args q={(void *)(direct+1),0,buf.wire,72};
+ memset(&buf,0xa5,sizeof(buf));
+ assert(!sys_orbis_virtual_query(&td,&q));
+ /* MEASURED s02_dmem D3: every field byte, name at 33 and zero tail. */
+ put_le(expected,direct,8);put_le(expected+8,direct+0x8000,8);
+ put_le(expected+16,a.start,8);expected[24]=0x33;expected[28]=3;expected[32]=0x12;
+ memcpy(expected+33,"direct query bytes",18);
+ assert(!memcmp(buf.wire,expected,72));
+ for(unsigned i=0;i<8;i++) assert(buf.pre[i]==0xa5 && buf.post[i]==0xa5);
+ q.flags=1;assert(!sys_orbis_virtual_query(&td,&q) && !memcmp(buf.wire,expected,72));q.flags=0;
+ assert(!probe(reserved,0x8000,0,0x100,-1,0,reserved,0));
+ /* Native kern_mmap marks guard entries; the host VM double needs the flag. */
+ space.vm_map.header.next->eflags=MAP_ENTRY_GUARD;
+ assert(!name_probe(reserved,0x8000,"reservation name ignored"));
+ q.addr=(void *)(reserved+0x4000);memset(&buf,0xa5,sizeof(buf));
+ assert(!sys_orbis_virtual_query(&td,&q));
+ /* MEASURED pregrant line 96 fields; ASSUMED 588 name readback as for direct. */
+ memset(expected,0,72);put_le(expected,reserved,8);put_le(expected+8,reserved+0x8000,8);
+ expected[32]=1;memcpy(expected+33,"reservation name ignored",24);
+ assert(!memcmp(buf.wire,expected,72));
+ for(unsigned i=0;i<8;i++) assert(buf.pre[i]==0xa5 && buf.post[i]==0xa5);
+ assert(!probe(va+0x10000,0x4000,3,0x1002,-1,0,va+0x10000,0));
+ q.addr=(void *)va;q.flags=1;
+ assert(sys_orbis_virtual_query(&td,&q)==EOPNOTSUPP);
+ q.addr=(void *)(va+0x10000);
+ assert(sys_orbis_virtual_query(&td,&q)==EOPNOTSUPP);
+ assert(!probe(va+0x30000,0x4000,3,0x400,-1,0,va+0x30000,0));
+ q.addr=(void *)(va+0x30000);assert(sys_orbis_virtual_query(&td,&q)==EOPNOTSUPP);
+ /* Flag one must report this flexible mapping before the later direct entry. */
+ assert(!probe(va+0x38000,0x4000,3,0x1002,-1,0,va+0x38000,0));
+ q.addr=(void *)(va+0x34000);memset(&buf,0xa5,sizeof(buf));
+ assert(sys_orbis_virtual_query(&td,&q)==EOPNOTSUPP);
+ for(unsigned i=0;i<sizeof(buf);i++) assert(((unsigned char *)&buf)[i]==0xa5);
+ pool_record(va+0x50000,0x4000,1);
+ q.addr=(void *)(va+0x50000);assert(sys_orbis_virtual_query(&td,&q)==EOPNOTSUPP);
+ q.addr=(void *)(va+0x54000);
+ assert(sys_orbis_virtual_query(&td,&q)==EACCES);
+ q.addr=(void *)direct;q.flags=0;
+ struct sce_dmem_release_args rel={a.start,a.len};
+ assert(!dio(0,SCE_DMEM_RELEASE,&rel));
+ memset(&buf,0xa5,sizeof(buf));int copied=copyouts;
+ assert(sys_orbis_virtual_query(&td,&q)==EACCES && copyouts==copied);
+ for(unsigned i=0;i<sizeof(buf);i++) assert(((unsigned char *)&buf)[i]==0xa5);
+ struct orbis_enable_dmem_aliasing_args mode;
+ for(int i=0;i<=4;i++) {
+  mode.mode=i;td.td_retval[0]=99;
+  assert(sys_orbis_enable_dmem_aliasing(&td,&mode)==(i==0 || i==3 ? EINVAL : 0));
+  if(i==1 || i==2 || i==4) assert(td.td_retval[0]==0);
+ }
+ mode.mode=1;native(1);assert(sys_orbis_enable_dmem_aliasing(&td,&mode)==EPERM);native(0);
+}
+static void reservation_half_named(int upper) {
+ dreset();
+ assert(!probe(va,0x8000,0,0x100,-1,0,va,0));
+ space.vm_map.header.next->eflags=MAP_ENTRY_GUARD;
+ assert(!name_probe(va+(upper?0x4000:0),0x4000,"named half"));
+ struct { unsigned char pre[8],wire[72],post[8]; } buf;
+ struct orbis_virtual_query_args q={(void *)va,0,buf.wire,72};
+ uintptr_t cursor=va;
+ for(unsigned half=0;half<2;half++) {
+  unsigned char expected[72]={0};
+  memset(&buf,0xa5,sizeof(buf));q.addr=(void *)cursor;
+  assert(!sys_orbis_virtual_query(&td,&q));
+  put_le(expected,va+half*0x4000,8);put_le(expected+8,va+(half+1)*0x4000,8);
+  expected[32]=1;if(half==(unsigned)upper) memcpy(expected+33,"named half",10);
+  assert(!memcmp(buf.wire,expected,72));
+  for(unsigned i=0;i<8;i++) assert(buf.pre[i]==0xa5 && buf.post[i]==0xa5);
+  uint64_t start,end;memcpy(&start,buf.wire,8);memcpy(&end,buf.wire+8,8);
+  assert(start==cursor && end>cursor);cursor=end;
+ }
+ assert(cursor==va+0x8000);
+ dreset();
+}
 int main(void) {
- dreset();process.p_pid=100;process.p_ucred=&host_cred;
+ available_a_released_peer_prefix();available_b_displaced_title();
+ available_c_private_gap_smaller_than_token_gap();available_seeded_property();
+ reservation_half_named(0);reservation_half_named(1);
+ dreset();virtual_query_bytes();dreset();process.p_pid=100;process.p_ucred=&host_cred;
  child_process.p_sysent=sce_exec_sysvec;child_process.p_ucred=&host_cred;
  host_target=&child_process;
  sce_dmem_init(&child_space);child_state.dmem_identity=sce_dmem_identity();sce_dmem_attach(&child_state);TAILQ_INIT(&child_space.mmap_attrs);
@@ -45,6 +245,21 @@ int main(void) {
  struct sce_dmem_alloc_args peer={0,0x30000000,0x10000,0,0,0};
  assert(!dio(0,SCE_DMEM_ALLOCATE,&peer));
  select_process(0);
+ /* ASSUMED: Available must agree with Allocate's jail/unit token namespace. */
+ struct sce_dmem_available_args av={0,peer.len,0,0};
+ struct sce_dmem_alloc_args blocked={0,peer.len,peer.len,0,0,0};
+ assert(!dio(0,SCE_DMEM_AVAILABLE,&av));
+ int blocked_error=dio(0,SCE_DMEM_ALLOCATE,&blocked);
+ fprintf(stderr,"peer-held tokens: Available size=%#llx, Allocate error=%d\n",
+  (unsigned long long)av.size,blocked_error);
+ assert(blocked_error==EAGAIN && av.size==0);
+ av=(struct sce_dmem_available_args){0,0x30000000,0,0};
+ assert(!dio(0,SCE_DMEM_AVAILABLE,&av) && av.start==peer.start+peer.len &&
+  av.size==0x30000000-peer.len);
+ struct sce_dmem_alloc_args advertised={av.start,av.start+av.size,av.size,0,0,0};
+ assert(!dio(0,SCE_DMEM_ALLOCATE,&advertised));
+ struct sce_dmem_release_args advertised_rel={advertised.start,advertised.len};
+ assert(!dio(0,SCE_DMEM_RELEASE,&advertised_rel));
  struct sce_dmem_alloc_args a={0,0x30000000,0x10000,0,3,0};
  assert(!dio(0,SCE_DMEM_ALLOCATE,&a));uint64_t token=a.start;
  assert(token==peer.start+peer.len && token+a.len<=a.end);

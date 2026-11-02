@@ -79,6 +79,7 @@ static int make_dev_s(struct make_dev_args *a, struct cdev **d, const char *fmt,
 static void destroy_dev(struct cdev *d) { nodes--; free(d,0); }
 struct orbis_batch_map_args { int fd,flags;void *entries;int count;int *done; };
 struct orbis_dmem_container_args { int container; };
+struct orbis_enable_dmem_aliasing_args { int mode; };
 struct orbis_ioctl_args { int fd; unsigned long com; char *data; };
 struct ioctl_args { int fd; unsigned long com; char *data; };
 static int copyin(const void *, void *, size_t);
@@ -365,6 +366,20 @@ class Protect(C.Structure):
     _fields_=[('start',C.c_uint64),('length',C.c_uint64),('pid',C.c_int32),('prot',C.c_uint32)]
 
 
+class GetType(C.Structure):
+    _fields_=[('token',C.c_uint64),('start',C.c_uint64),('end',C.c_uint64),
+              ('type',C.c_uint32),('pad',C.c_uint32)]
+
+
+class Info(C.Structure):
+    _fields_=[('start',C.c_uint64),('end',C.c_uint64),('type',C.c_int32),('pad',C.c_int32)]
+
+
+class Query(C.Structure):
+    _fields_=[('container',C.c_uint32),('flags',C.c_uint32),('zero',C.c_uint32),
+              ('pad',C.c_uint32),('token',C.c_uint64),('info',C.c_uint64),('size',C.c_uint64)]
+
+
 class DirectMemory(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -423,7 +438,7 @@ class DirectMemory(unittest.TestCase):
         sizes={s['name']:s['size'] for s in layouts}
         sizes['uint64_t']=8
         header=(REPO/'kernel/sys/compat/sce/sce_dmem.h').read_text()
-        self.assertEqual(len(record['ioctl']),9)
+        self.assertEqual(len(record['ioctl']),10)
         for command in record['ioctl']:
             self.assertEqual(command['size'],sizes[command['payload']])
             self.assertEqual((command['command']>>16)&0x1fff,command['size'])
@@ -653,7 +668,68 @@ class DirectMemory(unittest.TestCase):
             self.assertEqual((error,av.size),(0,0))
         self.assertEqual(self.lib.pool_select(-1),0)
         for value in (-2,0,1,2,3,2**31-1): self.assertEqual(self.lib.pool_select(value),errno.EPERM)
-        self.assertEqual(self.io(0x80108015,Release()),errno.ENOTTY)
+        self.assertEqual(self.io(0x80108015,Release(0,0x4000)),errno.ENOENT)
+
+    def test_checked_release_hole_partial_atomicity_and_covered_alias_revocation(self):
+        # MEASURED s02_dmem D5 hole; ASSUMED partial-range atomicity.
+        self.assertEqual(self.io(0x80108015,Release(0,0x4000)),errno.ENOENT)
+        error,a=self.alloc(length=0x8000,type=3)
+        self.assertEqual(error,0)
+        self.assertEqual(self.mmap(length=0x8000,pos=a.start),0)
+        self.assertEqual(self.mmap(base=0x990000000,length=0x8000,pos=a.start),0)
+        removes=self.lib.removal_count()
+        self.assertEqual(self.io(0x80108015,Release(a.start,0xc000)),errno.ENOENT)
+        self.assertEqual(self.lib.removal_count(),removes)
+        self.assertEqual(self.lib.mapped(0x880000000),1)
+        self.assertEqual(self.lib.mapped(0x990000000),1)
+        self.assertEqual(self.io(0xc0208004,GetType(a.start)),0)
+        # Covered-range revoke errors keep ordinary Release's errno.
+        self.lib.probe(0,0x4000,3,0x1000,-1,0,0x880100000,errno.EACCES)
+        self.assertEqual(self.io(0x80108015,Release(a.start,0x8000)),errno.EACCES)
+        self.assertEqual(self.lib.mapped(0x880000000),1)
+        self.lib.probe(0,0x4000,3,0x1000,-1,0,0x880100000,errno.EBUSY)
+        self.assertEqual(self.io(0x80108015,Release(a.start,0x8000)),errno.EBUSY)
+        self.lib.probe(0,0x4000,3,0x1000,-1,0,0x880100000,0)
+        self.assertEqual(self.io(0x80108015,Release(a.start,0x8000)),0)
+        self.assertEqual(self.lib.mapped(0x880000000),0)
+        self.assertEqual(self.lib.mapped(0x990000000),0)
+        self.assertGreater(self.lib.removal_count(),removes)
+        self.assertEqual(self.io(0xc0208004,GetType(a.start)),errno.ENOENT)
+        self.assertEqual(self.release(a.start,0x8000),errno.EACCES)
+        for start,length in ((1,0x4000),(0,0),(0,0x1000)):
+            self.assertEqual(self.io(0x80108015,Release(start,length)),errno.EINVAL)
+
+    def test_direct_query_containing_next_none_flags_size_and_nested_fault(self):
+        error,a=self.alloc(start=0x10000,length=0x10000,type=3)
+        self.assertEqual(error,0)
+        info=Info()
+        q=Query(0,1,0,0,a.start+0x4000,C.addressof(info),24)
+        # MEASURED s02_dmem D5: flag one includes the containing allocation.
+        self.assertEqual(self.io(0x80288012,q),0)
+        self.assertEqual((info.start,info.end,info.type,info.pad),
+                         (a.start,a.start+0x10000,3,0))
+        q.token=0
+        self.assertEqual(self.io(0x80288012,q),0) # ASSUMED next above
+        self.assertEqual(info.start,a.start)
+        q.flags=0
+        self.assertEqual(self.io(0x80288012,q),errno.EACCES)
+        q.flags=1; q.token=a.start+0x10000
+        self.assertEqual(self.io(0x80288012,q),errno.EACCES)
+        q.token=a.start
+        for flags in (2,3,0xffffffff):
+            q.flags=flags
+            self.assertEqual(self.io(0x80288012,q),errno.EINVAL)
+        q.flags=0
+        for size in (0,23,25,72,2**64-1):
+            q.size=size
+            self.assertEqual(self.io(0x80288012,q),errno.EINVAL)
+        q.size=24; q.info=0
+        self.assertEqual(self.io(0x80288012,q),errno.EFAULT)
+        q.info=C.addressof(info)
+        self.lib.copy_faults(0,1)
+        self.assertEqual(self.io(0x80288012,q),errno.EFAULT)
+        self.lib.copy_faults(0,0)
+        self.assertEqual(self.io(0x80288012,q),0)
 
     def test_gap_first_fit_largest_ties_and_unaligned_search_start(self):
         self.assertEqual(self.lib.local_offset(self.alloc(start=0x1000)[1].start),0x4000)

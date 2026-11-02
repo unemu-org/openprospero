@@ -199,6 +199,16 @@ live VM entry owns the object. This still works after allocation-owner exit.
 Only the established direct flag bit is exported, not retail's unexplained
 upper flag/name bytes. Anonymous/reservation 572 remains outside this subset.
 
+**2026-11-02 amendment (op-gf6.7.1):** the description above is historical.
+**MEASURED** `s02_dmem.expected` D3 resolves the bytes at/after offset 32 as
+one flags byte (`0x12`) followed by the name at offset 33; the apparent upper
+flag bytes in `t2_dmem_share.expected` line 89 are the name prefix "ano".
+Line 96 pregrant measures reservation flags byte `0x01` with zero offset/prot/type;
+reservation default names remain **ASSUMED** zero. 572 now serializes that layout
+and answers reservations. **ASSUMED** Available now reports jail/unit token gaps
+using Allocate's walker, superseding the owner-local Available statement above.
+See the dated slice 2-3 evidence register in `m3-dmem-design.md` and its host/guest tests.
+
 ### Transfer and budgets
 
 **MEASURED:** selector **2**, equal to the caller's 610 result (609 ID was **0**),

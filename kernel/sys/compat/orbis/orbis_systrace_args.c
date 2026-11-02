@@ -1944,6 +1944,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 5;
 		break;
 	}
+	/* orbis_enable_dmem_aliasing */
+	case 643: {
+		struct orbis_enable_dmem_aliasing_args *p = params;
+		iarg[a++] = p->mode; /* int */
+		*n_args = 1;
+		break;
+	}
 	/* orbis_app_state_change */
 	case 648: {
 		struct orbis_app_state_change_args *p = params;
@@ -5240,6 +5247,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_enable_dmem_aliasing */
+	case 643:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_app_state_change */
 	case 648:
 		switch (ndx) {
@@ -6500,6 +6517,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_localtime_to_utc */
 	case 639:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_enable_dmem_aliasing */
+	case 643:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

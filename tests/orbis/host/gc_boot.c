@@ -129,8 +129,9 @@ int main(void) {
  e->protection=3;
  struct sce_vm_query q;
  struct orbis_virtual_query_args query={(void *)0x200000001,0,&q,72};
- assert(!sys_orbis_virtual_query(&td,&query) && q.start==0x200000000 && q.end==0x200008000 && q.offset==a.start && q.mtype==3 && q.flags==2 && q.prot==0x33);
- query.flags=1;assert(sys_orbis_virtual_query(&td,&query)==EINVAL);query.flags=0;
+ assert(!sys_orbis_virtual_query(&td,&query) && q.start==0x200000000 && q.end==0x200008000 && q.offset==a.start && q.mtype==3 && q.flags==0x12 && q.prot==0x33);
+ query.flags=1;assert(!sys_orbis_virtual_query(&td,&query));
+ query.flags=2;assert(sys_orbis_virtual_query(&td,&query)==EINVAL);query.flags=0;
  query.size=71;assert(sys_orbis_virtual_query(&td,&query)==EINVAL);query.size=72;
  fail_copyout=1;assert(sys_orbis_virtual_query(&td,&query)==EFAULT);fail_copyout=0;
  /* Global bus mode queries work before any per-file port is open. */
@@ -235,7 +236,7 @@ int main(void) {
  assert(!gfx_request(2,ORBIS_DCE_EVENT_PAGE,&event) && event.offset==0x14000 && event.size==0x4000);
  assert(gfx_request(2,ORBIS_DCE_EVENT_PAGE,&event)==EBUSY);
  event.op=1;assert(!gfx_request(2,ORBIS_DCE_EVENT_PAGE,&event));
- assert(!unmap_probe(0x200000000,0x8000,0));assert(sys_orbis_virtual_query(&td,&query)==EFAULT);
+ assert(!unmap_probe(0x200000000,0x8000,0));assert(sys_orbis_virtual_query(&td,&query)==EACCES);
  release_fd(0);assert(object->refs==1);vm_object_deallocate(object);
  release_fd(1);release_fd(2);
  assert(!orbis_graphics_busy() && domain_holds==0);orbis_graphics_unload();assert(nodes==0);

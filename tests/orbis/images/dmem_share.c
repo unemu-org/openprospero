@@ -34,7 +34,7 @@ static int vq(i64 va,u64 token,int prot) {
     struct { u64 pre;struct sce_vm_query q;u64 post; } q={.pre=17,.post=19};
     i64 n=C(572,va,0,&q.q,sizeof(q.q),0,0);
     return success(n)&&q.pre==17&&q.post==19&&q.q.start<=(u64)va&&
-        q.q.end>=(u64)va+L&&q.q.offset==token&&q.q.prot==prot&&q.q.mtype==3&&(q.q.flags&2);
+        q.q.end>=(u64)va+L&&q.q.offset==token&&q.q.prot==prot&&q.q.mtype==3&&q.q.flags==0x12;
 }
 static int query(i64 fd,u64 token,int exists) {
     struct sce_dmem_type_args t={.token=token};struct sce_dmem_info i={0};

@@ -442,6 +442,9 @@ struct orbis_localtime_to_utc_args {
 	char info_l_[PADL_(void *)]; void * info; char info_r_[PADR_(void *)];
 	char offset_l_[PADL_(int32_t *)]; int32_t * offset; char offset_r_[PADR_(int32_t *)];
 };
+struct orbis_enable_dmem_aliasing_args {
+	char mode_l_[PADL_(int)]; int mode; char mode_r_[PADR_(int)];
+};
 struct orbis_app_state_change_args {
 	char state_l_[PADL_(int)]; int state; char state_r_[PADR_(int)];
 };
@@ -575,6 +578,7 @@ int	sys_orbis_thr_get_ucontext(struct thread *, struct orbis_thr_get_ucontext_ar
 int	sys_orbis_set_timezone_info(struct thread *, struct orbis_set_timezone_info_args *);
 int	sys_orbis_utc_to_localtime(struct thread *, struct orbis_utc_to_localtime_args *);
 int	sys_orbis_localtime_to_utc(struct thread *, struct orbis_localtime_to_utc_args *);
+int	sys_orbis_enable_dmem_aliasing(struct thread *, struct orbis_enable_dmem_aliasing_args *);
 int	sys_orbis_app_state_change(struct thread *, struct orbis_app_state_change_args *);
 int	sys_dynlib_get_obj_member(struct thread *, struct dynlib_get_obj_member_args *);
 int	sys_orbis_budget_get_ptype_of_budget(struct thread *, struct orbis_budget_get_ptype_of_budget_args *);
@@ -730,6 +734,7 @@ int	sys_orbis_reserve_2mb_page(struct thread *, struct orbis_reserve_2mb_page_ar
 #define	ORBIS_SYS_AUE_orbis_set_timezone_info	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_utc_to_localtime	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_localtime_to_utc	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_enable_dmem_aliasing	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_app_state_change	AUE_NULL
 #define	ORBIS_SYS_AUE_dynlib_get_obj_member	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_budget_get_ptype_of_budget	AUE_NULL

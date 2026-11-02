@@ -34,6 +34,8 @@ SHIM = r"""
 #define CTL_SYSCTL_OIDDESCR 5
 #define CTL_SYSCTL_OIDLABEL 6
 #define CTL_SYSCTL_NEXTNOSKIP 7
+#define CTLTYPE_U64 9
+#define CTL_VM 2
 #define CTLTYPE_INT 2
 #define CTLTYPE_OPAQUE 5
 #define CTLFLAG_RD 0x80000000
@@ -272,6 +274,22 @@ class SonySysctl(unittest.TestCase):
         cls.lib.call.argtypes = [C.POINTER(Args)]
         cls.lib.seed.argtypes = [C.c_char_p, C.c_size_t, C.c_int]
         cls.lib.last_trace.restype = C.c_char_p
+
+    def test_configured_flexible_budget_name2oid_and_uint64_value(self):
+        # MEASURED s02_budget B1; READ wrapper 0x1915c asks for eight bytes.
+        rc, n, buf = self.invoke([0, 3], new=C.create_string_buffer(b'vm.budgets.mlock_total'))
+        self.assertEqual(rc, 0)
+        self.assertEqual(n, 8)
+        mib = list((C.c_int * 2).from_buffer_copy(buf[:n]))
+        self.assertEqual(mib, [2, 0x53434509])
+        want = (768 << 20).to_bytes(8, 'little')
+        rc, n, _ = self.invoke(mib, size=8, data=want)
+        self.assertEqual((rc, n), (0, 8))
+        rc, n, buf = self.invoke([0, 4] + mib)
+        self.assertEqual((rc, n, buf[4:n]), (0, 7, b'QU\0'))
+        self.assertEqual(self.invoke(mib, new=C.create_string_buffer(b'x'))[0], errno.EPERM)
+        self.assertEqual(self.invoke(mib + [1])[0], errno.EINVAL)
+        self.assertEqual(self.lib.delegated(), 0)
 
     def setUp(self):
         self.lib.reset()
@@ -563,7 +581,7 @@ class SonySysctl(unittest.TestCase):
         leaves = [[1, 14, n] for n in (34, 35, 36, 41, 42)] + [[1, 20], [1, 0x53434501],
                                                               [1, 0x53434503],
                                                               [1, 0x53434504],
-                                                              [1, 0x53434505], [6, 7],
+                                                              [1, 0x53434505], [2, 0x53434509], [6, 7],
                                                               [7, 1075], [7, 1076], [7, 0x53434502],
                                                               [7, 0x53434506],
                                                               *[[7, 0x53434507, 0, i] for i in range(3)],
@@ -590,6 +608,8 @@ class SonySysctl(unittest.TestCase):
             self.assertEqual(self.invoke([0, op, 1, 0x53434504],
                                          data=bytes.fromhex('0100000005454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 1, 0x53434505],
+                                         data=bytes.fromhex('0200000009454353'))[0], 0)
+            self.assertEqual(self.invoke([0, op, 2, 0x53434509],
                                          data=bytes.fromhex('0700000033040000'))[0], 0)
             self.assertEqual(self.invoke([0, op, 7, 0x53434502],
                                          data=bytes.fromhex('0700000006454353'))[0], 0)

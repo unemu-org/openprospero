@@ -34,4 +34,7 @@
 #define SCE_MACHDEP_ICC_THERMAL 0x53434507
 #define SCE_MACHDEP_ICC_ERR_LOG 0x53434508
 
+/* ASSUMED adapter-private numeric leaf; no native vm.budgets registration. */
+#define SCE_VM_MLOCK_TOTAL 0x53434509
+
 #endif /* !_COMPAT_SCE_SCE_SYSCTL_H_ */

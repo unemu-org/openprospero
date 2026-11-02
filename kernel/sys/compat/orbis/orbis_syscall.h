@@ -251,6 +251,7 @@
 #define	ORBIS_SYS_orbis_set_timezone_info	636
 #define	ORBIS_SYS_orbis_utc_to_localtime	638
 #define	ORBIS_SYS_orbis_localtime_to_utc	639
+#define	ORBIS_SYS_orbis_enable_dmem_aliasing	643
 #define	ORBIS_SYS_orbis_app_state_change	648
 #define	ORBIS_SYS_dynlib_get_obj_member	649
 #define	ORBIS_SYS_orbis_budget_get_ptype_of_budget	650

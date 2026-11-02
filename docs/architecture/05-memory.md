@@ -181,3 +181,14 @@ unlinks at once and reclaims when the last member leaves. The measured type-limi
 match; the rest is ASSUMED in the contracts. Syscall 675 (Reserve2mbPage) succeeds for amount 0 without
 reserving anything and refuses nonzero amounts (proper-path op-q8o.4); 648 records app states 1-8 per
 process. With these, SysCore's createApp spawns a game-category title (live S24 kick3).
+
+**Amendment 2026-11-02 (op-gf6.7.1, `docs/research/m3-dmem-design.md` "Slice 2-3 evidence
+register"): direct-memory queries and 572 follow the retail records.** This replaces "572 is not
+implemented" above and the 448 MiB budget value. 572 answers direct mappings with the measured 72-byte
+layout (flags byte at 32, `0x12` for committed direct memory; the 588 name at 33), reservations with rc 0
+and flags `0x01`, and holes or released ranges with `EACCES`; flexible, stack and pool ranges stay
+`EOPNOTSUPP` until console experiment 4. Checked release (`0x80108015`) refuses a range not fully covered
+by live allocations with `ENOENT`; DirectMemoryQuery flag 1 returns the containing allocation or the next
+one; Available and Allocate walk the same jail-wide token space. 643 accepts modes 1, 2 and 4 without
+effect (ASSUMED). The Sony sysctl `vm.budgets.mlock_total` is 768 MiB (8 bytes, measured `s02_budget`
+B1); `mlock_avail` and flexible charging wait for console experiments 5 and 6 (op-gf6.7.3).

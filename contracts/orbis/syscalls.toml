@@ -2465,6 +2465,13 @@ overrides_freebsd = true
 override_reason = "Sony VirtualQuery replaces native shm_rename only in the Orbis table."
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c10]"   # stub @0x1c10 (no export)
 class = "sony"
+# MEASURED s02_dmem.expected D3: 72 bytes, flags byte 32=0x12, name 33; D6 EACCES/no output.
+# MEASURED t2_dmem_share.expected line 96 pregrant: reservation offset/prot/type=0, flags=1.
+# ASSUMED flag 1 reports the first entry above a hole, including EOPNOTSUPP;
+# guard bounds stop at neighbouring attrs; copy existing 588 names at 33.
+# Unnamed slices stay zero: retail defaults (D3 "anon:000000015357", pregrant
+# "ano...") are not reproduced yet, pending console experiment 4.
+# ASSUMED bit meanings, exact size; flexible/stack/pool EOPNOTSUPP remains.
 status = "partial"
 proto = "int orbis_virtual_query(const void *addr, int flags, void *info, size_t size);"
 test = "tests/orbis/images/gc_boot.c#572 direct query follows live mapping"
@@ -3028,7 +3035,11 @@ nr = 643
 name = "enable_dmem_aliasing"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2290]"   # stub @0x2290 (no export)
 class = "sony"
-status = "missing"
+# ASSUMED policy A: modes 1/2/4 are idempotent, others EINVAL; native denied.
+# MEASURED s02_dmem.expected D4: aliases already work without 643.
+status = "partial"
+proto = "int orbis_enable_dmem_aliasing(int mode);"
+test = "tests/orbis/images/dmem.c#643 aliasing modes accept 1 2 4 and reject 0 3"
 
 [[syscall]]
 nr = 646

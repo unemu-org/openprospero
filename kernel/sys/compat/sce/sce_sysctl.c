@@ -130,6 +130,9 @@ static const struct sce_sysctl_oid {
 	const char *fmt;
 	const char *descr;
 } sce_sysctl_oids[] = {
+	{ { CTL_VM, SCE_VM_MLOCK_TOTAL }, 2,
+	    "vm.budgets.mlock_total", CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "QU", "Orbis configured flexible memory budget (8 bytes)" },
 	{ { CTL_KERN, KERN_PROC, SCE_KERN_PROC_APPINFO }, 3,
 	    "kern.proc.appinfo", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "S", "Orbis process appinfo (72 opaque bytes; append pid)" },
@@ -338,7 +341,7 @@ sce_sysctl_metadata(const struct sce_sysctl_oid *oid, int op,
     const int *mib, u_int len, struct orbis_sysctl_args *uap)
 {
 	char name[64];
-	uint8_t fmt[sizeof(oid->kind) + 2];
+	uint8_t fmt[sizeof(oid->kind) + 4];
 
 	/* Accept process handler prefixes and one pid, including for oidfmt.
 	 * Never let malformed shadowed OIDs fall back to native metadata. */
@@ -356,8 +359,8 @@ sce_sysctl_metadata(const struct sce_sysctl_oid *oid, int op,
 		return (sce_sysctl_out(uap, name, strlen(name) + 1));
 	case CTL_SYSCTL_OIDFMT:
 		memcpy(fmt, &oid->kind, sizeof(oid->kind));
-		memcpy(fmt + sizeof(oid->kind), oid->fmt, 2);
-		return (sce_sysctl_out(uap, fmt, sizeof(fmt)));
+		memcpy(fmt + sizeof(oid->kind), oid->fmt, strlen(oid->fmt) + 1);
+		return (sce_sysctl_out(uap, fmt, sizeof(oid->kind) + strlen(oid->fmt) + 1));
 	case CTL_SYSCTL_OIDDESCR:
 		return (sce_sysctl_out(uap, oid->descr, strlen(oid->descr) + 1));
 	case CTL_SYSCTL_OIDLABEL:
@@ -678,6 +681,18 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 		if (uap->namelen != 2)
 			return (EINVAL);
 		return (sce_sysctl_openpsid(uap));
+	}
+	/* MEASURED s02_budget.expected B1: 768 MiB. READ userspace libkernel 11.00
+	 * 0x19120, oldlen=8 at 0x1915c: the wrapper expects a uint64_t.
+	 * ASSUMED read-only adapter leaf; mlock_avail remains unanswered. */
+	if (name[0] == CTL_VM && name[1] == SCE_VM_MLOCK_TOTAL) {
+		const uint64_t total = 768ULL << 20;
+
+		if (uap->new != NULL || uap->newlen != 0)
+			return (EPERM);
+		if (uap->namelen != 2)
+			return (EINVAL);
+		return (sce_sysctl_out(uap, &total, sizeof(total)));
 	}
 	/* Other writes retain native jail/privilege checks. */
 	if (uap->new != NULL || uap->newlen != 0)

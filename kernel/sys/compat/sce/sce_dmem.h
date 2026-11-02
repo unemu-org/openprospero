@@ -10,6 +10,8 @@
 /* READ libkernel_sys 11.00 +18200: zero bounds, len/align/type at +16/24/32. */
 #define SCE_DMEM_ALLOCATE_MAIN 0xc0288011UL
 #define SCE_DMEM_RELEASE    0x80108002UL
+/* MEASURED s02_dmem.expected D5; same 16-byte payload as Release. */
+#define SCE_DMEM_CHECKED_RELEASE 0x80108015UL
 #define SCE_DMEM_AVAILABLE  0xc0208016UL
 #define SCE_DMEM_PROTECT    0xc018800fUL
 #define SCE_DMEM_TRANSFER   0xc018800dUL

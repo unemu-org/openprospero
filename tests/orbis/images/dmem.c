@@ -8,10 +8,13 @@
 #define ALLOC_MAIN 0xc0288011UL
 #define PROTECT 0xc018800fUL
 #define RELEASE 0x80108002UL
+#define CHECKED_RELEASE 0x80108015UL
+#define GET_TYPE 0xc0208004UL
 #define AVAILABLE 0xc0208016UL
 struct allocation { u64 start, end, len, align; unsigned type, pad; };
 struct available { u64 start, end, align, size; };
 struct release { u64 start, len; };
+struct get_type { u64 token, start, end; unsigned type, pad; };
 struct protect { u64 start, len; int pid; unsigned prot; };
 static int fails;
 static void check(int ok, const char *name)
@@ -89,6 +92,32 @@ int main(long *ap)
               "raw init opens all three units and reads their capacity");
     }
     if (ap[0] != 1) return 1;
+    /* ASSUMED policy A; MEASURED s02_dmem D4 aliases already work. */
+    ok = 1;
+    for (int mode=0; mode<=4; mode++) {
+        r = sc6(643, mode, 0, 0, 0, 0, 0, &f);
+        ok &= mode==0 || mode==3 ? f && r==22 : !f && r==0;
+    }
+    check(ok, "643 aliasing modes accept 1 2 4 and reject 0 3");
+    /* MEASURED s02_dmem D5 hole; ASSUMED partial coverage is atomic. */
+    rel = (struct release){0, PAGE16};
+    r = ioctl(fd[0], CHECKED_RELEASE, &rel, &f);
+    check(f && r==2, "checked release hole returns ENOENT");
+    struct allocation checked = {0, CAPACITY, PAGE16, 0, 3, 0};
+    ioctl(fd[0], ALLOC, &checked, &f);
+    if (f) return 1;
+    rel = (struct release){checked.start, 2*PAGE16};
+    r = ioctl(fd[0], CHECKED_RELEASE, &rel, &f);
+    ok = f && r==2;
+    struct get_type ty = {.token=checked.start};
+    ioctl(fd[0], GET_TYPE, &ty, &f);
+    check(ok && !f && ty.start==checked.start && ty.end==checked.start+PAGE16 && ty.type==3,
+          "checked release partial hole returns ENOENT without releasing");
+    rel.len = PAGE16;
+    ioctl(fd[0], CHECKED_RELEASE, &rel, &f);
+    ok = !f;
+    r = ioctl(fd[0], GET_TYPE, &ty, &f);
+    check(ok && f && r==2, "checked release covered range succeeds then GetType ENOENT");
     /* Exercise the real 54 INOUT transport: copyin can read this page but
      * result delivery must fail without committing any of the full pool. */
     va = sc6(477, 0, PAGE16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,

@@ -1891,7 +1891,14 @@
 		    _Out_opt_ int32_t *offset
 		);
 	}
-640-647	AUE_NULL	UNIMPL	nosys
+640-642	AUE_NULL	UNIMPL	nosys
+; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2290]
+643	AUE_NULL	STD {
+		int orbis_enable_dmem_aliasing(
+		    int mode
+		);
+	}
+644-647	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x22f0]
 648	AUE_NULL	STD {
 		int orbis_app_state_change(
