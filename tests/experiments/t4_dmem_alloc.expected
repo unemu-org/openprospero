@@ -1,0 +1,362 @@
+<118>run.begin t4_dmem_alloc
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t4_dmem_alloc 586(-1) rc 1 cf 0
+<118>sce.t4_dmem_alloc open dmem1 rc 14 cf 0
+<118>sce.t4_dmem_alloc size rc 0 cf 0 value 120000000 guards 1
+<118>sce.t4_dmem_alloc available anchor-before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc hole-anchor start 0 end 120000000 len c000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc hole-anchor rc 0 errno 0 cf 0 phys 10000 guards 1
+<118>sce.t4_dmem_alloc available anchor-after bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc type hole-anchor token 10000 rc 0 cf 0 start 0 end 1c000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole-anchor token 10000 flags 0 rc 0 cf 0 start 0 end 1c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query hole-anchor token 10000 flags 1 rc 0 cf 0 start 0 end 1c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc hole hole-anchor deferred-until-owned-hole-exists
+<118>sce.t4_dmem_alloc armed release make-owned-hole token 14000 len 4000 checked 0
+<118>sce.t4_dmem_alloc make-owned-hole rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc type anchor-split token 10000 rc 0 cf 0 start 0 end 14000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query anchor-split token 10000 flags 0 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query anchor-split token 10000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 18000 end 1c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 0 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc zero-start start 0 end 120000000 len 8000 align 0 type 3
+<118>sce.t4_dmem_alloc alloc zero-start rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type zero-start token 1c000 rc 0 cf 0 start 18000 end 24000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query zero-start token 1c000 flags 0 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query zero-start token 1c000 flags 1 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 0 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 0 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 4000 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc page-start start 4000 end 120000000 len 8000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc page-start rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type page-start token 1c000 rc 0 cf 0 start 18000 end 24000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query page-start token 1c000 flags 0 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query page-start token 1c000 flags 1 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 4000 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 4000 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 5000 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc unaligned-start start 5000 end 120000000 len 8000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc unaligned-start rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type unaligned-start token 1c000 rc 0 cf 0 start 18000 end 24000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query unaligned-start token 1c000 flags 0 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query unaligned-start token 1c000 flags 1 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 5000 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 5000 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 90000000 align 4000 rc 0 cf 0 start 8200000 size 87e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc bounded-end start 0 end 90000000 len 8000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc bounded-end rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type bounded-end token 1c000 rc 0 cf 0 start 18000 end 24000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query bounded-end token 1c000 flags 0 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query bounded-end token 1c000 flags 1 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 90000000 align 4000 rc 0 cf 0 start 8200000 size 87e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 90000000 align 4000 rc 0 cf 0 start 8200000 size 87e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 200000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc align-2MiB start 0 end 120000000 len 8000 align 200000 type 3
+<118>sce.t4_dmem_alloc alloc align-2MiB rc 0 errno 0 cf 0 phys 8200000 guards 1
+<118>sce.t4_dmem_alloc type align-2MiB token 8200000 rc 0 cf 0 start 8200000 end 8208000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query align-2MiB token 8200000 flags 0 rc 0 cf 0 start 8200000 end 8208000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query align-2MiB token 8200000 flags 1 rc 0 cf 0 start 8200000 end 8208000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 18000 end 1c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 200000 rc 0 cf 0 start 8400000 size 117c00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 8200000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 200000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 0
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 1c000 end 24000 type 0 pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 1c000 end 24000 type-pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 1c000 end 24000 type-pad 0 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 1
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 1c000 end 24000 type 1 pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 1c000 end 24000 type-pad 1 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 1c000 end 24000 type-pad 1 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 2
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 1c000 end 24000 type 2 pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 1c000 end 24000 type-pad 2 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 1c000 end 24000 type-pad 2 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 18000 end 24000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 4
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 1c000 end 24000 type 4 pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 1c000 end 24000 type-pad 4 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 1c000 end 24000 type-pad 4 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 5
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 1c000 end 24000 type 5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 1c000 end 24000 type-pad 5 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 1c000 end 24000 type-pad 5 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 6
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 1c000 end 24000 type 6 pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 1c000 end 24000 type-pad 6 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 1c000 end 24000 type-pad 6 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 7
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 1c000 end 24000 type 7 pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 1c000 end 24000 type-pad 7 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 1c000 end 24000 type-pad 7 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 8
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 1c000 end 24000 type 8 pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 1c000 end 24000 type-pad 8 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 1c000 end 24000 type-pad 8 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 9
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 1c000 end 24000 type 9 pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 1c000 end 24000 type-pad 9 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 1c000 end 24000 type-pad 9 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc memory-type start 0 end 120000000 len 8000 align 4000 type 10
+<118>sce.t4_dmem_alloc alloc memory-type rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type memory-type token 1c000 rc 0 cf 0 start 1c000 end 24000 type a pad 0 guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 0 rc 0 cf 0 start 1c000 end 24000 type-pad a guards 1
+<118>sce.t4_dmem_alloc query memory-type token 1c000 flags 1 rc 0 cf 0 start 1c000 end 24000 type-pad a guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available after-alloc bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release trial-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc trial-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available after-release bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available binding-observed-gap bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available binding-before bounds 8200000 8208000 align 4000 rc 0 cf 0 start 8200000 size 8000 guards 1
+<118>sce.t4_dmem_alloc armed alloc binding-exact start 8200000 end 8208000 len 8000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc binding-exact rc 0 errno 0 cf 0 phys 8200000 guards 1
+<118>sce.t4_dmem_alloc binding binding-exact S 8200000 token-valid 1 token-minus-S 0 end-exclusive-fit 1
+<118>sce.t4_dmem_alloc type binding-exact token 8200000 rc 0 cf 0 start 8200000 end 8208000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query binding-exact token 8200000 flags 0 rc 0 cf 0 start 8200000 end 8208000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query binding-exact token 8200000 flags 1 rc 0 cf 0 start 8200000 end 8208000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available binding-after-alloc bounds 8200000 8208000 align 4000 rc 12 cf 1 start 8200000 size a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc armed release binding-release token 8200000 len 8000 checked 0
+<118>sce.t4_dmem_alloc binding-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available binding-after-release bounds 8200000 8208000 align 4000 rc 0 cf 0 start 8200000 size 8000 guards 1
+<118>sce.t4_dmem_alloc available binding-before bounds 8200000 8204000 align 4000 rc 0 cf 0 start 8200000 size 4000 guards 1
+<118>sce.t4_dmem_alloc armed alloc binding-short start 8200000 end 8204000 len 8000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc binding-short rc 35 errno 35 cf 1 phys 8200000 guards 1
+<118>sce.t4_dmem_alloc binding binding-short S 8200000 token-valid 0 token-minus-S 0 end-exclusive-fit -1
+<118>sce.t4_dmem_alloc available binding-after-alloc bounds 8200000 8204000 align 4000 rc 0 cf 0 start 8200000 size 4000 guards 1
+<118>sce.t4_dmem_alloc available binding-after-release bounds 8200000 8204000 align 4000 rc 0 cf 0 start 8200000 size 4000 guards 1
+<118>sce.t4_dmem_alloc available binding-before bounds 8204000 8210000 align 4000 rc 0 cf 0 start 8204000 size c000 guards 1
+<118>sce.t4_dmem_alloc armed alloc binding-shifted start 8204000 end 8210000 len 8000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc binding-shifted rc 0 errno 0 cf 0 phys 8204000 guards 1
+<118>sce.t4_dmem_alloc binding binding-shifted S 8200000 token-valid 1 token-minus-S 16384 end-exclusive-fit 1
+<118>sce.t4_dmem_alloc type binding-shifted token 8204000 rc 0 cf 0 start 8204000 end 820c000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query binding-shifted token 8204000 flags 0 rc 0 cf 0 start 8204000 end 820c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query binding-shifted token 8204000 flags 1 rc 0 cf 0 start 8204000 end 820c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available binding-after-alloc bounds 8204000 8210000 align 4000 rc 0 cf 0 start 820c000 size 4000 guards 1
+<118>sce.t4_dmem_alloc armed release binding-release token 8204000 len 8000 checked 0
+<118>sce.t4_dmem_alloc binding-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available binding-after-release bounds 8204000 8210000 align 4000 rc 0 cf 0 start 8204000 size c000 guards 1
+<118>sce.t4_dmem_alloc binding end-exclusive-look 1 exact 1 short 0 shifted 1 inference-only 1
+<118>sce.t4_dmem_alloc available binding-token-before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc binding-token-source start 0 end 120000000 len 8000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc binding-token-source rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type binding-token-source token 1c000 rc 0 cf 0 start 18000 end 24000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query binding-token-source token 1c000 flags 0 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query binding-token-source token 1c000 flags 1 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available binding-token-after bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release binding-token-source-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc binding-token-source-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available binding-before bounds 1c000 24000 align 4000 rc 0 cf 0 start 1c000 size 8000 guards 1
+<118>sce.t4_dmem_alloc armed alloc binding-just-released-token start 1c000 end 24000 len 8000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc binding-just-released-token rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc binding binding-just-released-token S 1c000 token-valid 1 token-minus-S 0 end-exclusive-fit 1
+<118>sce.t4_dmem_alloc type binding-just-released-token token 1c000 rc 0 cf 0 start 18000 end 24000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query binding-just-released-token token 1c000 flags 0 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query binding-just-released-token token 1c000 flags 1 rc 0 cf 0 start 18000 end 24000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available binding-after-alloc bounds 1c000 24000 align 4000 rc 12 cf 1 start 1c000 size a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc armed release binding-release token 1c000 len 8000 checked 0
+<118>sce.t4_dmem_alloc binding-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available binding-after-release bounds 1c000 24000 align 4000 rc 0 cf 0 start 1c000 size 8000 guards 1
+<118>sce.t4_dmem_alloc available fragment-before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc fragment start 0 end 120000000 len 10000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc fragment rc 0 errno 0 cf 0 phys 1c000 guards 1
+<118>sce.t4_dmem_alloc type fragment token 1c000 rc 0 cf 0 start 18000 end 2c000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query fragment token 1c000 flags 0 rc 0 cf 0 start 18000 end 2c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query fragment token 1c000 flags 1 rc 0 cf 0 start 18000 end 2c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available fragment-after bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available fragment-before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc fragment start 0 end 120000000 len 10000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc fragment rc 0 errno 0 cf 0 phys 2c000 guards 1
+<118>sce.t4_dmem_alloc type fragment token 2c000 rc 0 cf 0 start 18000 end 3c000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query fragment token 2c000 flags 0 rc 0 cf 0 start 18000 end 3c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query fragment token 2c000 flags 1 rc 0 cf 0 start 18000 end 3c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available fragment-after bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc available fragment-before bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed alloc fragment start 0 end 120000000 len 10000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc fragment rc 0 errno 0 cf 0 phys 3c000 guards 1
+<118>sce.t4_dmem_alloc type fragment token 3c000 rc 0 cf 0 start 18000 end 4c000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query fragment token 3c000 flags 0 rc 0 cf 0 start 18000 end 4c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query fragment token 3c000 flags 1 rc 0 cf 0 start 18000 end 4c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available fragment-after bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc armed release fragment-middle token 2c000 len 10000 checked 0
+<118>sce.t4_dmem_alloc fragment-middle rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc type fragment-hole token 2c000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query fragment-hole token 2c000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query fragment-hole token 2c000 flags 1 rc 0 cf 0 start 3c000 end 4c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc armed release checked-hole token 2c000 len 4000 checked 1
+<118>sce.t4_dmem_alloc checked-hole rc -1 errno 2 raw 2 cf 1
+<118>sce.t4_dmem_alloc armed release checked-partly-covered token 28000 len 8000 checked 1
+<118>sce.t4_dmem_alloc checked-partly-covered rc -1 errno 2 raw 2 cf 1
+<118>sce.t4_dmem_alloc type after-checked-partial token 28000 rc 0 cf 0 start 18000 end 2c000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc armed release checked-fully-covered token 3c000 len 10000 checked 1
+<118>sce.t4_dmem_alloc checked-fully-covered rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available hole-before bounds 2c000 3c000 align 4000 rc 0 cf 0 start 2c000 size 10000 guards 1
+<118>sce.t4_dmem_alloc armed alloc exact-hole start 2c000 end 3c000 len 10000 align 4000 type 3
+<118>sce.t4_dmem_alloc alloc exact-hole rc 0 errno 0 cf 0 phys 2c000 guards 1
+<118>sce.t4_dmem_alloc type exact-hole token 2c000 rc 0 cf 0 start 18000 end 3c000 type 3 pad 0 guards 1
+<118>sce.t4_dmem_alloc query exact-hole token 2c000 flags 0 rc 0 cf 0 start 18000 end 3c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc query exact-hole token 2c000 flags 1 rc 0 cf 0 start 18000 end 3c000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc type hole token 14000 rc 2 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type a5a5a5a5 pad 0 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 0 rc 13 cf 1 start a5a5a5a5a5a5a5a5 end a5a5a5a5a5a5a5a5 type-pad a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc query hole token 14000 flags 1 rc 0 cf 0 start 0 end 14000 type-pad 3 guards 1
+<118>sce.t4_dmem_alloc available hole-after bounds 2c000 3c000 align 4000 rc 12 cf 1 start 2c000 size a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_alloc armed release exact-hole-release token 2c000 len 10000 checked 0
+<118>sce.t4_dmem_alloc exact-hole-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc armed release fragment-page-cleanup token 1c000 len 4000 checked 0
+<118>sce.t4_dmem_alloc fragment-page-cleanup rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc armed release fragment-page-cleanup token 20000 len 4000 checked 0
+<118>sce.t4_dmem_alloc fragment-page-cleanup rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc armed release fragment-page-cleanup token 24000 len 4000 checked 0
+<118>sce.t4_dmem_alloc fragment-page-cleanup rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc armed release fragment-page-cleanup token 28000 len 4000 checked 0
+<118>sce.t4_dmem_alloc fragment-page-cleanup rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc armed release anchor-prefix token 10000 len 4000 checked 0
+<118>sce.t4_dmem_alloc anchor-prefix rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc armed release anchor-suffix token 18000 len 4000 checked 0
+<118>sce.t4_dmem_alloc anchor-suffix rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc available exit bounds 0 120000000 align 4000 rc 0 cf 0 start 8200000 size 117e00000 guards 1
+<118>sce.t4_dmem_alloc close rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alloc done cleanup-ok 1
+<118>run.end t4_dmem_alloc

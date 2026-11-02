@@ -192,3 +192,13 @@ by live allocations with `ENOENT`; DirectMemoryQuery flag 1 returns the containi
 one; Available and Allocate walk the same jail-wide token space. 643 accepts modes 1, 2 and 4 without
 effect (ASSUMED). The Sony sysctl `vm.budgets.mlock_total` is 768 MiB (8 bytes, measured `s02_budget`
 B1); `mlock_avail` and flexible charging wait for console experiments 5 and 6 (op-gf6.7.3).
+
+**Amendment 2026-11-02 (op-gf6.7.2, records `tests/experiments/t4_*.expected`, `docs/research/m3-dmem-design.md`
+"T4 console evidence register"): an ordinary title has its own memory profile on retail.** Measured in a packaged
+homebrew title: 586(-1) selects container 1; `/dev/dmem1` reports 4.5 GiB and holds the title's direct memory,
+`/dev/dmem0`'s size ioctl fails with `EPERM`; `vm.budgets.mlock_total` is 448 MiB and `mlock_avail` exists. Flexible
+memory is charged when 477 maps it, for the full length and before any touch; a map that does not fit fails with
+`EINVAL`; `munmap` refunds, `MADV_FREE` does not; `MAP_SYSTEM` is not charged; 609 is `ENOSYS` for a title. The
+768 MiB values and the absence of charging come from a payload daemon and stay the ASSUMED profile of the listed
+Sony services until a service-context record exists. **VM status:** not yet implemented; the VM still gives titles
+the services profile. The implementation slices are under op-gf6.7 and each appends its status here.

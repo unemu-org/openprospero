@@ -407,3 +407,84 @@ claimed. Record labels below refer to files under `tests/experiments/`.
 Contracts in `contracts/orbis/{devices,syscalls}.toml` distinguish these measured
 samples from assumed policies. The 572 layout is explicitly serialized; snapshot
 locks are released before copyout. No Sony bytes or disassembly are stored here.
+
+## T4 console round (run 2026-11-02)
+
+`op-gf6.7.2`, branch `t4/dmem-console`: six independent probes for host title
+TMPS10054. **Run 2026-11-02** on the owner's PS4 11.00, each with separate consent,
+from build eab7f7c0 (the records carry `{commit}`). All six completed;
+`t4_flex_charge` stopped before its write stage because the untouched maps had
+already used the budget. The probes that touch direct memory open the container
+586(-1) selects (1 for this title). Results: the register below.
+Records use `sce.<probe-name>`, raw carry/BSD errno or hexadecimal Sony wrapper
+status, output canaries, cleanup results and a final `done` on every return.
+
+| Probe | What it settles / records | Safety limit; host budget |
+|---|---|---|
+| `t4_dmem_ctx` | T3-style title/auth-unchanged context, own 609/610, 586(-1), size on separate dmem0/1/2 fds; entry name2oid/read of mlock_total and mlock_avail with width/value. | Read only, no allocation/mapping; close each fd immediately. 10 s. |
+| `t4_dmem_alloc` | Search bounds versus token, unaligned start, bounded end, alignment 0/16 KiB/2 MiB, types 0–10, three 64 KiB allocations/middle hole/exact bounds; observed Available start S gives `(S,S+len)`, `(S,S+len-PAGE)` and `(S+PAGE,S+2*len)` trials, plus just-released token bounds, token-minus-S and end-exclusivity observations; GetType, guarded 24-byte Query(0/1), Available before/after, checked hole/partial/full release and ordinary cleanup. | No mappings/touches; below 256 KiB live. A split owned 48 KiB anchor pins a 16 KiB hole; 32 KiB trials cannot occupy it. Partial checked release names an owned page and its released neighbour, using the anchor if fragments are noncontiguous. 30 s. |
+| `t4_dmem_alias` | Two 477 views, bidirectional patterns before/after 643 modes 1/2/4/0/3; partial release, 572 at start/middle/end of both aliases, ordinary hole/repeated release, type-0 reuse with two sampled offsets seeded distinctly on the released page and cross-read before release, then sampled through the fresh mapping with `same`/`seeded`. | 64 KiB plus 16 KiB reuse; query live CPU RW/type before cross-reads; never dereference old aliases after release; unmap every view. 20 s. |
+| `t4_vq_bytes` | 572 flags 0/1, sizes 72/64/80/128: default/named direct (588 names of 15/31/32/40 characters, including refusal errno and preserved-name dumps), unnamed wrapper-mapped direct for the S02 D3 default-name comparison, flexible/SYSTEM both untouched and page-written, reservation, stack and owned VA hole. Dump only bytes 0–71 as nine qwords, including error/short-buffer replies; log rc/errno and only canary integrity, changed-byte count and first changed offset for bytes 72–127 (first = -1 if intact), never their values, including for 80/128-byte requests (owner decision 2026-11-02). | 16 KiB direct in two views, two flexible pages (one byte written per page), three reserved pages; unmap remaining views and release backing. 20 s. |
+| `t4_flex_charge` | Entry Configured/Available, untouched maps then per-page writes in 16 MiB steps, separate fresh read-only touch, mlock/munlock and fully written SYSTEM; wrapped/raw availability, mincore nonzero-entry counts for the observed 16 MiB step and own-budget 570 kind/limit/used rows at every snapshot; separate post-munlock/pre-release snapshot, and refunds after ReleaseFlexibleMemory and munmap. | Maximum 512 MiB game reservation; clean before separate 16 MiB stages. Fresh Available before each write/mlock: stop below 64 MiB or if the batch exceeds Available minus 32 MiB. 60 s. |
+| `t4_flex_refund` | Written 64 MiB: 16 MiB MADV_FREE, re-touch, munmap, owned MAP_FIXED replacement and fresh writes; wrapped/raw availability and own-budget 570 kind/limit/used after each step and at exit; before re-touch/fixed writes, count retained 0x5a/nonzero page samples and mincore entries before/after the reads. | Same 64 MiB stop/32 MiB spare rule; FIXED only within the owned mapping; track partial unmap for cleanup. 40 s. |
+
+The original 80/128-byte 572 cases remain unchanged; added comparisons use
+64/72-byte queries. Residency vectors use one byte per 16 KiB page, as measured
+in `m2_s07_mincore.expected`; failed/poisoned vectors are marked invalid rather
+than counted as resident. Charge snapshots log the observed step VA (or no-step
+at entry); after munmap, mincore records its result without dereferencing the old VA.
+Both flexible probes resolve only their own 609 budget ID for read-only 570,
+with guards on the eleven-row table and the count's alignment padding. Refund
+sample reads can refault pages, so snapshots bracket those reads separately
+from the later writes. End-exclusivity is logged as an inference, not a fact.
+
+Exact-token search bounds may be refused: S02 does not establish coordinate
+translation. Alias reuse retries `(0,cap)` and records token equality; a different
+token does not prove zero reuse. The refund probe explicitly skips anonymous
+aliases because the established APIs expose no same-backing handle; a fresh
+SHARED anonymous map would not prove identity. No fork, fault injection,
+exhaustion, eviction or pre-libc observation is covered. Missing `done`/host
+completion means incomplete evidence; a stuck syscall/fault can prevent cleanup.
+
+Build only: all six compile/link into `exp_host` with Clang 23.1.2 and
+`-Wall -Wextra -Werror`, with their budgets registered. Outputs are under
+`/private/tmp/claude-501/t4-dmem-console`: the existing preferred volume rejected
+subdirectory creation with `Operation not permitted`. Build target `exp_host`
+creates ELF/eboot without staging or packaging. No probe execution, console
+connection, deployment, commit or Beads mutation.
+
+## T4 console evidence register (2026-11-02)
+
+MEASURED in the title context (TMPS10054, after libc init, one homebrew title).
+Records are `tests/experiments/t4_<name>.expected`; line numbers are record lines.
+The VM is not changed by this register; the slices in bead op-gf6.7 implement it.
+
+| Rule | Record | Replaces |
+|---|---|---|
+| 586(-1) is 1 for a title | ctx 9 | 586 = 0 (payload D1, T2 elevated host) as a title answer |
+| Size ioctl: dmem0 `EPERM` with no output, dmem1 0x120000000 (4.5 GiB), dmem2 0; all three open read-write | ctx 12-19 | dmem0 768 MiB as a title's pool |
+| `vm.budgets.mlock_total` 448 MiB; name2oid gives a three-int OID; 8-byte value | ctx 5-6 | 768 MiB (payload B1) as a title answer |
+| `vm.budgets.mlock_avail` exists, 437.47 MiB at entry (0xa88000 below total) | ctx 7-8, flex_charge 13 | "mlock_avail waits for the experiments" |
+| 609 is `ENOSYS` for a title, no signal | ctx 10 | 609 returning a budget id to titles |
+| In container 1, allocation is first fit over the search bounds and the returned token lies in those bounds (one coordinate space); not settled for container 0, where payload D3 returned 0x200ea00000 for bounds (0, 0x30000000) | alloc 9, 25, 64, 77, 232-282 | the bounds-versus-token caveat, for container 1 only |
+| Available is the largest gap, not first fit, and returns `ENOMEM` without output when nothing fits | alloc 7, 242, 289, 344 | Available returning size 0 |
+| GetType and DirectMemoryQuery report the run of adjacent allocations of one type | alloc 11-340 | one allocation per answer |
+| CheckedRelease of a partly covered range is `ENOENT` | alloc 328-338 | (confirms op-gf6.7.1) |
+| Two `MAP_SHARED` aliases are coherent; partial release revokes exactly the released page in both; ordinary Release of an already released range returns 0 | alias 23-148 | ordinary Release of a hole returning `EACCES` |
+| 643 accepts modes 0 to 4 with no effect | alias 24-93 | modes 0 and 3 `EINVAL` (ASSUMED policy A) |
+| Direct memory released and reallocated at the same token as another type kept its bytes | alias 159 | conflicts with payload D6 (zero after whole same-type release); not a rule yet |
+| 572: flexible and `MAP_SYSTEM` ranges answer flags 0x11, the main stack 0x15 with name "main stack", `ReserveVirtualRange` reservations 0x00; sizes 64, 80 and 128 are accepted and min(size, 72) bytes are written; nothing past offset 72 changes | vq_bytes | "flexible, stack and pool ranges stay `EOPNOTSUPP`"; the T2 0x01 was an anonymous `PROT_NONE` map, not a reservation |
+| Unnamed mappings carry the name `anon:` plus 12 hex digits | vq_bytes | **INFERENCE** that the digits are the title-side return address that made the mapping (the build was rebuilt from the same sources, not hashed) |
+| Flexible memory is charged at 477 map time by the full length before any touch; read faults, writes and `mlock` add nothing; mincore shows every page resident right after the map | flex_charge 14-210 | charging by touch or no charging |
+| A map that does not fit fails with `EINVAL` (wrapper 0x80020016); the process is not faulted | flex_charge 207 | unknown exhaustion channel |
+| `munmap` refunds exactly the unmapped length; a `MAP_FIXED` replacement of charged memory is net zero with fresh zero pages | flex_charge, flex_refund | |
+| `ReleaseFlexibleMemory` (75, `MADV_FREE`) refunds nothing and keeps residency and content, observed without memory pressure | flex_charge, flex_refund 58-60 | refund on `MADV_FREE` |
+| `MAP_SYSTEM` flexible memory is never charged | flex_charge | |
+
+Open after this round: the services profile (no record from inside a Sony service;
+the payload values 768 MiB / 754 MiB match the system budget's kind-3 row in
+`t2_budget.expected`, which suggests `mlock_total`/`mlock_avail` follow the
+caller's budget rather than a constant), the profile predicate, what makes up the
+10.5 MiB entry charge, whether reuse keeps bytes in general, the owner of the
+type-3 run at token 0 (probably libSceGnmDriver's 64 KiB allocation during title
+start, `s05-init-libkernel.md`), and 628 for titles.

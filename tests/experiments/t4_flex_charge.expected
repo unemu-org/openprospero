@@ -1,0 +1,630 @@
+<118>run.begin t4_flex_charge
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t4_flex_charge 609 own-budget-id rc 78 cf 1
+<118>run.call t4_flex_charge sceKernelConfiguredFlexibleMemorySize
+<118>run.call t4_flex_charge sceKernelAvailableFlexibleMemorySize
+<118>run.call t4_flex_charge sceKernelMapFlexibleMemory
+<118>run.call t4_flex_charge sceKernelMapNamedSystemFlexibleMemory
+<118>run.call t4_flex_charge sceKernelReleaseFlexibleMemory
+<118>sce.t4_flex_charge configured entry rc 0 bytes 469762048 MiB 448
+<118>sce.t4_flex_charge available entry rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore entry skip no-observed-step
+<118>sce.t4_flex_charge 570 entry own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 208400000
+<118>sce.t4_flex_charge reserved total-MiB 16
+<118>sce.t4_flex_charge available untouched rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 209400000
+<118>sce.t4_flex_charge reserved total-MiB 32
+<118>sce.t4_flex_charge available untouched rc 0 bytes 423624704 MiB 404 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 425164800 hex 19578000 bytes 19578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 209400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 20a400000
+<118>sce.t4_flex_charge reserved total-MiB 48
+<118>sce.t4_flex_charge available untouched rc 0 bytes 406847488 MiB 388 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 408387584 hex 18578000 bytes 18578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 20a400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 20b400000
+<118>sce.t4_flex_charge reserved total-MiB 64
+<118>sce.t4_flex_charge available untouched rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 20b400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 20c400000
+<118>sce.t4_flex_charge reserved total-MiB 80
+<118>sce.t4_flex_charge available untouched rc 0 bytes 373293056 MiB 356 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 374833152 hex 16578000 bytes 16578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 20c400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 20d400000
+<118>sce.t4_flex_charge reserved total-MiB 96
+<118>sce.t4_flex_charge available untouched rc 0 bytes 356515840 MiB 340 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 358055936 hex 15578000 bytes 15578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 20d400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 20e400000
+<118>sce.t4_flex_charge reserved total-MiB 112
+<118>sce.t4_flex_charge available untouched rc 0 bytes 339738624 MiB 324 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 341278720 hex 14578000 bytes 14578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 20e400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 20f400000
+<118>sce.t4_flex_charge reserved total-MiB 128
+<118>sce.t4_flex_charge available untouched rc 0 bytes 322961408 MiB 308 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 324501504 hex 13578000 bytes 13578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 20f400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 210400000
+<118>sce.t4_flex_charge reserved total-MiB 144
+<118>sce.t4_flex_charge available untouched rc 0 bytes 306184192 MiB 292 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 307724288 hex 12578000 bytes 12578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 210400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 211400000
+<118>sce.t4_flex_charge reserved total-MiB 160
+<118>sce.t4_flex_charge available untouched rc 0 bytes 289406976 MiB 276 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 290947072 hex 11578000 bytes 11578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 211400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 212400000
+<118>sce.t4_flex_charge reserved total-MiB 176
+<118>sce.t4_flex_charge available untouched rc 0 bytes 272629760 MiB 260 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 274169856 hex 10578000 bytes 10578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 212400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 213400000
+<118>sce.t4_flex_charge reserved total-MiB 192
+<118>sce.t4_flex_charge available untouched rc 0 bytes 255852544 MiB 244 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 257392640 hex f578000 bytes f578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 213400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 214400000
+<118>sce.t4_flex_charge reserved total-MiB 208
+<118>sce.t4_flex_charge available untouched rc 0 bytes 239075328 MiB 228 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 240615424 hex e578000 bytes e578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 214400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 215400000
+<118>sce.t4_flex_charge reserved total-MiB 224
+<118>sce.t4_flex_charge available untouched rc 0 bytes 222298112 MiB 212 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 223838208 hex d578000 bytes d578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 215400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 216400000
+<118>sce.t4_flex_charge reserved total-MiB 240
+<118>sce.t4_flex_charge available untouched rc 0 bytes 205520896 MiB 196 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 207060992 hex c578000 bytes c578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 216400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 217400000
+<118>sce.t4_flex_charge reserved total-MiB 256
+<118>sce.t4_flex_charge available untouched rc 0 bytes 188743680 MiB 180 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 190283776 hex b578000 bytes b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 217400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 218400000
+<118>sce.t4_flex_charge reserved total-MiB 272
+<118>sce.t4_flex_charge available untouched rc 0 bytes 171966464 MiB 164 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 173506560 hex a578000 bytes a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 218400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 219400000
+<118>sce.t4_flex_charge reserved total-MiB 288
+<118>sce.t4_flex_charge available untouched rc 0 bytes 155189248 MiB 148 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 156729344 hex 9578000 bytes 9578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 219400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 21a400000
+<118>sce.t4_flex_charge reserved total-MiB 304
+<118>sce.t4_flex_charge available untouched rc 0 bytes 138412032 MiB 132 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 139952128 hex 8578000 bytes 8578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 21a400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 21b400000
+<118>sce.t4_flex_charge reserved total-MiB 320
+<118>sce.t4_flex_charge available untouched rc 0 bytes 121634816 MiB 116 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 123174912 hex 7578000 bytes 7578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 21b400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 21c400000
+<118>sce.t4_flex_charge reserved total-MiB 336
+<118>sce.t4_flex_charge available untouched rc 0 bytes 104857600 MiB 100 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 106397696 hex 6578000 bytes 6578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 21c400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 21d400000
+<118>sce.t4_flex_charge reserved total-MiB 352
+<118>sce.t4_flex_charge available untouched rc 0 bytes 88080384 MiB 84 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 89620480 hex 5578000 bytes 5578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 21d400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 21e400000
+<118>sce.t4_flex_charge reserved total-MiB 368
+<118>sce.t4_flex_charge available untouched rc 0 bytes 71303168 MiB 68 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 72843264 hex 4578000 bytes 4578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 21e400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 21f400000
+<118>sce.t4_flex_charge reserved total-MiB 384
+<118>sce.t4_flex_charge available untouched rc 0 bytes 54525952 MiB 52 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 56066048 hex 3578000 bytes 3578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 21f400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 220400000
+<118>sce.t4_flex_charge reserved total-MiB 400
+<118>sce.t4_flex_charge available untouched rc 0 bytes 37748736 MiB 36 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 39288832 hex 2578000 bytes 2578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 220400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 221400000
+<118>sce.t4_flex_charge reserved total-MiB 416
+<118>sce.t4_flex_charge available untouched rc 0 bytes 20971520 MiB 20 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 22511616 hex 1578000 bytes 1578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 221400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 0 va 222400000
+<118>sce.t4_flex_charge reserved total-MiB 432
+<118>sce.t4_flex_charge available untouched rc 0 bytes 4194304 MiB 4 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 5734400 hex 578000 bytes 578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore untouched va 222400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 untouched own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map untouched system 0 len 1000000 rc 80020016 va 0
+<118>sce.t4_flex_charge available before-write-step rc 0 bytes 4194304 MiB 4 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 5734400 hex 578000 bytes 578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore before-write-step va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 before-write-step own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge stop before-write-step need 16777216 last-available 4194304 reserve 33554432
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 208400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 4194304 MiB 4 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 5734400 hex 578000 bytes 578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 20971520 MiB 20 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 22511616 hex 1578000 bytes 1578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 208400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 209400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 20971520 MiB 20 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 22511616 hex 1578000 bytes 1578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 209400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 37748736 MiB 36 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 39288832 hex 2578000 bytes 2578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 209400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 20a400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 37748736 MiB 36 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 39288832 hex 2578000 bytes 2578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 20a400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 54525952 MiB 52 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 56066048 hex 3578000 bytes 3578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 20a400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 20b400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 54525952 MiB 52 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 56066048 hex 3578000 bytes 3578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 20b400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 71303168 MiB 68 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 72843264 hex 4578000 bytes 4578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 20b400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 20c400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 71303168 MiB 68 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 72843264 hex 4578000 bytes 4578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 20c400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 88080384 MiB 84 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 89620480 hex 5578000 bytes 5578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 20c400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 20d400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 88080384 MiB 84 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 89620480 hex 5578000 bytes 5578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 20d400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 104857600 MiB 100 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 106397696 hex 6578000 bytes 6578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 20d400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 20e400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 104857600 MiB 100 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 106397696 hex 6578000 bytes 6578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 20e400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 121634816 MiB 116 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 123174912 hex 7578000 bytes 7578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 20e400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 20f400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 121634816 MiB 116 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 123174912 hex 7578000 bytes 7578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 20f400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 138412032 MiB 132 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 139952128 hex 8578000 bytes 8578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 20f400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 210400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 138412032 MiB 132 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 139952128 hex 8578000 bytes 8578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 210400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 155189248 MiB 148 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 156729344 hex 9578000 bytes 9578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 210400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 211400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 155189248 MiB 148 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 156729344 hex 9578000 bytes 9578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 211400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 171966464 MiB 164 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 173506560 hex a578000 bytes a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 211400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 212400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 171966464 MiB 164 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 173506560 hex a578000 bytes a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 212400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 188743680 MiB 180 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 190283776 hex b578000 bytes b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 212400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 213400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 188743680 MiB 180 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 190283776 hex b578000 bytes b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 213400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 205520896 MiB 196 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 207060992 hex c578000 bytes c578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 213400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 214400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 205520896 MiB 196 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 207060992 hex c578000 bytes c578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 214400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 222298112 MiB 212 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 223838208 hex d578000 bytes d578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 214400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 215400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 222298112 MiB 212 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 223838208 hex d578000 bytes d578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 215400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 239075328 MiB 228 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 240615424 hex e578000 bytes e578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 215400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 216400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 239075328 MiB 228 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 240615424 hex e578000 bytes e578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 216400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 255852544 MiB 244 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 257392640 hex f578000 bytes f578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 216400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 217400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 255852544 MiB 244 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 257392640 hex f578000 bytes f578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 217400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 272629760 MiB 260 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 274169856 hex 10578000 bytes 10578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 217400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 218400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 272629760 MiB 260 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 274169856 hex 10578000 bytes 10578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 218400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 289406976 MiB 276 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 290947072 hex 11578000 bytes 11578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 218400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 219400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 289406976 MiB 276 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 290947072 hex 11578000 bytes 11578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 219400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 306184192 MiB 292 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 307724288 hex 12578000 bytes 12578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 219400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 21a400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 306184192 MiB 292 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 307724288 hex 12578000 bytes 12578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 21a400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 322961408 MiB 308 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 324501504 hex 13578000 bytes 13578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 21a400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 21b400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 322961408 MiB 308 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 324501504 hex 13578000 bytes 13578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 21b400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 339738624 MiB 324 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 341278720 hex 14578000 bytes 14578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 21b400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 21c400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 339738624 MiB 324 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 341278720 hex 14578000 bytes 14578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 21c400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 356515840 MiB 340 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 358055936 hex 15578000 bytes 15578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 21c400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 21d400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 356515840 MiB 340 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 358055936 hex 15578000 bytes 15578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 21d400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 373293056 MiB 356 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 374833152 hex 16578000 bytes 16578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 21d400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 21e400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 373293056 MiB 356 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 374833152 hex 16578000 bytes 16578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 21e400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 21e400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 21f400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 21f400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 406847488 MiB 388 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 408387584 hex 18578000 bytes 18578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 21f400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 220400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 406847488 MiB 388 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 408387584 hex 18578000 bytes 18578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 220400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 423624704 MiB 404 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 425164800 hex 19578000 bytes 19578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 220400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 221400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 423624704 MiB 404 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 425164800 hex 19578000 bytes 19578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 221400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 221400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory game-step va 222400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 222400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 222400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge available before-read-only rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore before-read-only va 222400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 before-read-only own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map read-only-touch system 0 len 1000000 rc 0 va 208400000
+<118>sce.t4_flex_charge read-only pages 1024 checksum 0
+<118>sce.t4_flex_charge available after-read-only rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-read-only va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-read-only own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory read-only va 208400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 208400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge available before-mlock rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore before-mlock va 208400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 before-mlock own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map mlock system 0 len 1000000 rc 0 va 208400000
+<118>sce.t4_flex_charge available mlock rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore mlock va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 mlock own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge mlock-16MiB rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-mlock rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-mlock va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-mlock own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munlock rc -1 errno 22 raw 16 cf 1
+<118>sce.t4_flex_charge available after-munlock rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munlock va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-munlock own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory mlock va 208400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 208400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge available before-system-write rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore before-system-write va 208400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 before-system-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge map system system 1 len 1000000 rc 0 va 208400000
+<118>sce.t4_flex_charge available system-write rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore system-write va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 system-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge system written-bytes 16777216
+<118>sce.t4_flex_charge available after-system-write rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-system-write va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-system-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge ReleaseFlexibleMemory system va 208400000 len 1000000 rc 0
+<118>sce.t4_flex_charge available after-release rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-release va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_charge 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_charge available after-munmap rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore after-munmap va 208400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge available exit rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_charge sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_charge mincore exit va 208400000 len 1000000 entries 1024 rc 12 cf 1 nonzero -1 unchanged 1024 guards 1 valid 0
+<118>sce.t4_flex_charge 570 exit own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_charge done cleanup-ok 0 written-MiB 0
+<118>run.end t4_flex_charge

@@ -1,0 +1,135 @@
+<118>run.begin t4_flex_refund
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t4_flex_refund 609 own-budget-id rc 78 cf 1
+<118>run.call t4_flex_refund sceKernelAvailableFlexibleMemorySize
+<118>run.call t4_flex_refund sceKernelMapFlexibleMemory
+<118>run.call t4_flex_refund sceKernelReleaseFlexibleMemory
+<118>sce.t4_flex_refund available entry rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 entry own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund available before-64MiB-map rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 before-64MiB-map own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund map refund-64MiB len 4000000 rc 0 va 208400000
+<118>sce.t4_flex_refund available before-initial-write rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 before-initial-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund initial-written-MiB 16
+<118>sce.t4_flex_refund available initial-write rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 initial-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund available before-initial-write rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 before-initial-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund initial-written-MiB 32
+<118>sce.t4_flex_refund available initial-write rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 initial-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund available before-initial-write rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 before-initial-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund initial-written-MiB 48
+<118>sce.t4_flex_refund available initial-write rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 initial-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund available before-initial-write rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 before-initial-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund initial-written-MiB 64
+<118>sce.t4_flex_refund available initial-write rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 initial-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund MADV_FREE-16MiB rc 0
+<118>sce.t4_flex_refund available after-MADV_FREE rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-MADV_FREE own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund mincore MADV_FREE-before-retouch va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_refund read-pages MADV_FREE-before-retouch va 208400000 pages 1024 pattern-5a 1024 nonzero 1024
+<118>sce.t4_flex_refund mincore after-sample-reads va 208400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_refund available after-MADV_FREE-readback rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-MADV_FREE-readback own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund available before-retouch rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 before-retouch own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund available after-retouch rc 0 bytes 390070272 MiB 372 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 391610368 hex 17578000 bytes 17578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-retouch own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund munmap-16MiB rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_refund available after-munmap rc 0 bytes 406847488 MiB 388 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 408387584 hex 18578000 bytes 18578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund armed fixed-replacement va 209400000 len 1000000
+<118>sce.t4_flex_refund fixed-replacement rc 0 requested 209400000 returned 209400000
+<118>sce.t4_flex_refund available after-fixed-replacement rc 0 bytes 406847488 MiB 388 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 408387584 hex 18578000 bytes 18578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-fixed-replacement own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund mincore fixed-before-write va 209400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_refund read-pages fixed-before-write va 209400000 pages 1024 pattern-5a 0 nonzero 0
+<118>sce.t4_flex_refund mincore after-sample-reads va 209400000 len 1000000 entries 1024 rc 0 cf 0 nonzero 1024 unchanged 0 guards 1 valid 1
+<118>sce.t4_flex_refund available after-fixed-readback rc 0 bytes 406847488 MiB 388 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 408387584 hex 18578000 bytes 18578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-fixed-readback own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund available before-fixed-write rc 0 bytes 406847488 MiB 388 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 408387584 hex 18578000 bytes 18578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 before-fixed-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund available after-fixed-write rc 0 bytes 406847488 MiB 388 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 408387584 hex 18578000 bytes 18578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-fixed-write own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund skip alias no-established-same-anonymous-backing-map-API; no-fork
+<118>sce.t4_flex_refund ReleaseFlexibleMemory refund-step va 209400000 len 1000000 rc 0
+<118>sce.t4_flex_refund available after-release rc 0 bytes 406847488 MiB 388 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 408387584 hex 18578000 bytes 18578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_refund available after-munmap rc 0 bytes 423624704 MiB 404 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 425164800 hex 19578000 bytes 19578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund ReleaseFlexibleMemory refund-step va 20a400000 len 1000000 rc 0
+<118>sce.t4_flex_refund available after-release rc 0 bytes 423624704 MiB 404 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 425164800 hex 19578000 bytes 19578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_refund available after-munmap rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund ReleaseFlexibleMemory refund-step va 20b400000 len 1000000 rc 0
+<118>sce.t4_flex_refund available after-release rc 0 bytes 440401920 MiB 420 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 441942016 hex 1a578000 bytes 1a578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-release own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund munmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_flex_refund available after-munmap rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 after-munmap own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund available exit rc 0 bytes 457179136 MiB 436 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_flex_refund sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_flex_refund 570 exit own-budget-id -1 rc -1 cf -1 count 11 guards 1 valid 0
+<118>sce.t4_flex_refund done cleanup-ok 1
+<118>run.end t4_flex_refund

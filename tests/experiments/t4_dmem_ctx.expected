@@ -1,0 +1,22 @@
+<118>run.begin t4_dmem_ctx
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t4_dmem_ctx context title TMPS10054 own-process auth unchanged ordinary-title
+<118>sce.t4_dmem_ctx sysctl vm.budgets.mlock_total name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_dmem_ctx sysctl vm.budgets.mlock_total read rc 0 cf 0 width 8 value 469762048 hex 1c000000 bytes 1c000000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_ctx sysctl vm.budgets.mlock_avail name2oid rc 0 cf 0 width 12 guards 1
+<118>sce.t4_dmem_ctx sysctl vm.budgets.mlock_avail read rc 0 cf 0 width 8 value 458719232 hex 1b578000 bytes 1b578000 a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_ctx 586(-1) rc 1 cf 0
+<118>sce.t4_dmem_ctx 609 budget-id rc 78 cf 1
+<118>sce.t4_dmem_ctx 610(-1) process-type rc 0 cf 0
+<118>sce.t4_dmem_ctx open /dev/dmem0 rc 14 cf 0
+<118>sce.t4_dmem_ctx size /dev/dmem0 rc 1 cf 1 bytes a5a5a5a5a5a5a5a5 guards 1
+<118>sce.t4_dmem_ctx close rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_ctx open /dev/dmem1 rc 14 cf 0
+<118>sce.t4_dmem_ctx size /dev/dmem1 rc 0 cf 0 bytes 120000000 guards 1
+<118>sce.t4_dmem_ctx close rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_ctx open /dev/dmem2 rc 14 cf 0
+<118>sce.t4_dmem_ctx size /dev/dmem2 rc 0 cf 0 bytes 0 guards 1
+<118>sce.t4_dmem_ctx close rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_ctx done cleanup-ok 1
+<118>run.end t4_dmem_ctx

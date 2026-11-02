@@ -1,0 +1,437 @@
+<118>run.begin t4_vq_bytes
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t4_vq_bytes 586(-1) rc 1 cf 0
+<118>sce.t4_vq_bytes open dmem1 rc 14 cf 0
+<118>sce.t4_vq_bytes size rc 0 cf 0 value 120000000 guards 1
+<118>run.call t4_vq_bytes sceKernelMapFlexibleMemory
+<118>run.call t4_vq_bytes sceKernelMapNamedSystemFlexibleMemory
+<118>run.call t4_vq_bytes sceKernelReserveVirtualRange
+<118>run.call t4_vq_bytes sceKernelMapDirectMemory
+<118>sce.t4_vq_bytes armed alloc vq-direct start 0 end 120000000 len 4000 align 4000 type 3
+<118>sce.t4_vq_bytes alloc vq-direct rc 0 cf 0 phys 10000 guards 1
+<118>sce.t4_vq_bytes map vq-direct phys 10000 len 4000 rc 8728346624 cf 0
+<118>sce.t4_vq_bytes 572 direct-default va 208400000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 72 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 72 offset 32 words 30303a6e6f6e6112 3863633430303030 3364 0
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-default flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-default va 208400000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 72 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 72 offset 32 words 30303a6e6f6e6112 3863633430303030 3364 0
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-default flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-default va 208400000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 64 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 64 offset 32 words 30303a6e6f6e6112 3863633430303030 3364 0
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail direct-default flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-default va 208400000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 64 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 64 offset 32 words 30303a6e6f6e6112 3863633430303030 3364 0
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail direct-default flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-default va 208400000 flags 0 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 80 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 80 offset 32 words 30303a6e6f6e6112 3863633430303030 3364 0
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-default flags 0 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-default va 208400000 flags 1 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 80 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 80 offset 32 words 30303a6e6f6e6112 3863633430303030 3364 0
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-default flags 1 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-default va 208400000 flags 0 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 128 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 128 offset 32 words 30303a6e6f6e6112 3863633430303030 3364 0
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 0 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-default flags 0 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-default va 208400000 flags 1 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 128 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 128 offset 32 words 30303a6e6f6e6112 3863633430303030 3364 0
+<118>sce.t4_vq_bytes 572 bytes direct-default flags 1 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-default flags 1 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes wrapper-direct-map rc 0 va 200364000
+<118>sce.t4_vq_bytes 572 wrapper-direct-default va 200364000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 0 size 72 offset 0 words 200364000 200368000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 0 size 72 offset 32 words 30303a6e6f6e6112 6362633430303030 3836 0
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail wrapper-direct-default flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 wrapper-direct-default va 200364000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 1 size 72 offset 0 words 200364000 200368000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 1 size 72 offset 32 words 30303a6e6f6e6112 6362633430303030 3836 0
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail wrapper-direct-default flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 wrapper-direct-default va 200364000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 0 size 64 offset 0 words 200364000 200368000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 0 size 64 offset 32 words 30303a6e6f6e6112 6362633430303030 3836 0
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail wrapper-direct-default flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 wrapper-direct-default va 200364000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 1 size 64 offset 0 words 200364000 200368000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 1 size 64 offset 32 words 30303a6e6f6e6112 6362633430303030 3836 0
+<118>sce.t4_vq_bytes 572 bytes wrapper-direct-default flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail wrapper-direct-default flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 588 name-length 15
+<118>sce.t4_vq_bytes direct-name15 rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes 572 direct-name15 va 208400000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 0 size 72 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 0 size 72 offset 32 words 6766656463626112 6f6e6d6c6b6a6968 0 0
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name15 flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name15 va 208400000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 1 size 72 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 1 size 72 offset 32 words 6766656463626112 6f6e6d6c6b6a6968 0 0
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name15 flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name15 va 208400000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 0 size 64 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 0 size 64 offset 32 words 6766656463626112 6f6e6d6c6b6a6968 0 0
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail direct-name15 flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name15 va 208400000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 1 size 64 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 1 size 64 offset 32 words 6766656463626112 6f6e6d6c6b6a6968 0 0
+<118>sce.t4_vq_bytes 572 bytes direct-name15 flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail direct-name15 flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 588 name-length 31
+<118>sce.t4_vq_bytes direct-name31 rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes 572 direct-name31 va 208400000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 72 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 72 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name31 flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name31 va 208400000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 72 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 72 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name31 flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name31 va 208400000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 64 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 64 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail direct-name31 flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name31 va 208400000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 64 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 64 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail direct-name31 flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name31 va 208400000 flags 0 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 80 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 80 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name31 flags 0 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name31 va 208400000 flags 1 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 80 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 80 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name31 flags 1 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name31 va 208400000 flags 0 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 128 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 128 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 0 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name31 flags 0 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name31 va 208400000 flags 1 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 128 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 128 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name31 flags 1 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name31 flags 1 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 588 name-length 32
+<118>sce.t4_vq_bytes direct-name32 rc -1 errno 63 raw 3f cf 1
+<118>sce.t4_vq_bytes 572 direct-name32 va 208400000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 0 size 72 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 0 size 72 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name32 flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name32 va 208400000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 1 size 72 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 1 size 72 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name32 flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name32 va 208400000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 0 size 64 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 0 size 64 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail direct-name32 flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name32 va 208400000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 1 size 64 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 1 size 64 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name32 flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail direct-name32 flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 588 name-length 40
+<118>sce.t4_vq_bytes direct-name40 rc -1 errno 63 raw 3f cf 1
+<118>sce.t4_vq_bytes 572 direct-name40 va 208400000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 0 size 72 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 0 size 72 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name40 flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name40 va 208400000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 1 size 72 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 1 size 72 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail direct-name40 flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name40 va 208400000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 0 size 64 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 0 size 64 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail direct-name40 flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 direct-name40 va 208400000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 1 size 64 offset 0 words 208400000 208404000 10000 300000033
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 1 size 64 offset 32 words 3736353433323112 3534333231303938 3332313039383736 3130393837363534
+<118>sce.t4_vq_bytes 572 bytes direct-name40 flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail direct-name40 flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes map flexible rc 0 va 200368000
+<118>sce.t4_vq_bytes 572 flexible va 200368000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 72 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 72 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail flexible flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible va 200368000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 72 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 72 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail flexible flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible va 200368000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 64 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 64 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail flexible flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible va 200368000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 64 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 64 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail flexible flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible va 200368000 flags 0 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 80 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 80 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail flexible flags 0 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible va 200368000 flags 1 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 80 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 80 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail flexible flags 1 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible va 200368000 flags 0 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 128 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 128 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible flags 0 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail flexible flags 0 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible va 200368000 flags 1 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 128 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 128 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible flags 1 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail flexible flags 1 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible-written va 200368000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 0 size 72 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 0 size 72 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail flexible-written flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible-written va 200368000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 1 size 72 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 1 size 72 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail flexible-written flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible-written va 200368000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 0 size 64 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 0 size 64 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail flexible-written flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 flexible-written va 200368000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 1 size 64 offset 0 words 200368000 20036c000 0 3
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 1 size 64 offset 32 words 30303a6e6f6e6111 6562633430303030 3137 0
+<118>sce.t4_vq_bytes 572 bytes flexible-written flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail flexible-written flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes map system rc 0 va 20036c000
+<118>sce.t4_vq_bytes 572 system-flexible va 20036c000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 72 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 72 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail system-flexible flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible va 20036c000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 72 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 72 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail system-flexible flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible va 20036c000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 64 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 64 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail system-flexible flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible va 20036c000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 64 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 64 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail system-flexible flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible va 20036c000 flags 0 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 80 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 80 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail system-flexible flags 0 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible va 20036c000 flags 1 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 80 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 80 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail system-flexible flags 1 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible va 20036c000 flags 0 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 128 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 128 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 0 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail system-flexible flags 0 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible va 20036c000 flags 1 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 128 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 128 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible flags 1 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail system-flexible flags 1 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible-written va 20036c000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 0 size 72 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 0 size 72 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail system-flexible-written flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible-written va 20036c000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 1 size 72 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 1 size 72 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail system-flexible-written flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible-written va 20036c000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 0 size 64 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 0 size 64 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail system-flexible-written flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 system-flexible-written va 20036c000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 1 size 64 offset 0 words 20036c000 200370000 0 3
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 1 size 64 offset 32 words 747379732d347411 71762d6d65 0 0
+<118>sce.t4_vq_bytes 572 bytes system-flexible-written flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail system-flexible-written flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes reserve rc 0 va 200370000
+<118>sce.t4_vq_bytes 572 reserved va 200370000 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 72 offset 0 words 200370000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 72 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail reserved flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 reserved va 200370000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 72 offset 0 words 200370000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 72 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail reserved flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 reserved va 200370000 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 64 offset 0 words 200370000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 64 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail reserved flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 reserved va 200370000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 64 offset 0 words 200370000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 64 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail reserved flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 reserved va 200370000 flags 0 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 80 offset 0 words 200370000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 80 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail reserved flags 0 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 reserved va 200370000 flags 1 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 80 offset 0 words 200370000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 80 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail reserved flags 1 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 reserved va 200370000 flags 0 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 128 offset 0 words 200370000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 128 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 0 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail reserved flags 0 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 reserved va 200370000 flags 1 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 128 offset 0 words 200370000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 128 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes reserved flags 1 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail reserved flags 1 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes make-va-hole rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes 572 hole va 200374000 flags 0 size 72 rc 13 errno 13 cf 1 guards 1
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 72 offset 0 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 72 offset 32 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 72 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail hole flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 hole va 200374000 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 72 offset 0 words 200378000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 72 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail hole flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 hole va 200374000 flags 0 size 64 rc 13 errno 13 cf 1 guards 1
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 64 offset 0 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 64 offset 32 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail hole flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 hole va 200374000 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 64 offset 0 words 200378000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 64 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail hole flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 hole va 200374000 flags 0 size 80 rc 13 errno 13 cf 1 guards 1
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 80 offset 0 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 80 offset 32 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 80 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail hole flags 0 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 hole va 200374000 flags 1 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 80 offset 0 words 200378000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 80 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail hole flags 1 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 hole va 200374000 flags 0 size 128 rc 13 errno 13 cf 1 guards 1
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 128 offset 0 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 128 offset 32 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 bytes hole flags 0 size 128 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail hole flags 0 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 hole va 200374000 flags 1 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 128 offset 0 words 200378000 20037c000 0 0
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 128 offset 32 words 30303a6e6f6e6100 6662633430303030 3965 0
+<118>sce.t4_vq_bytes 572 bytes hole flags 1 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail hole flags 1 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 stack va 7eeffad10 flags 0 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 72 offset 0 words 7eedfc000 7eeffc000 0 3
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 72 offset 32 words 7473206e69616d15 6b6361 0 0
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail stack flags 0 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 stack va 7eeffad10 flags 1 size 72 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 72 offset 0 words 7eedfc000 7eeffc000 0 3
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 72 offset 32 words 7473206e69616d15 6b6361 0 0
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 72 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail stack flags 1 size 72 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 stack va 7eeffad10 flags 0 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 64 offset 0 words 7eedfc000 7eeffc000 0 3
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 64 offset 32 words 7473206e69616d15 6b6361 0 0
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail stack flags 0 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 stack va 7eeffad10 flags 1 size 64 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 64 offset 0 words 7eedfc000 7eeffc000 0 3
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 64 offset 32 words 7473206e69616d15 6b6361 0 0
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 64 offset 64 words a5a5a5a5a5a5a5a5
+<118>sce.t4_vq_bytes 572 tail stack flags 1 size 64 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 stack va 7eeffad10 flags 0 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 80 offset 0 words 7eedfc000 7eeffc000 0 3
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 80 offset 32 words 7473206e69616d15 6b6361 0 0
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail stack flags 0 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 stack va 7eeffad10 flags 1 size 80 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 80 offset 0 words 7eedfc000 7eeffc000 0 3
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 80 offset 32 words 7473206e69616d15 6b6361 0 0
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 80 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail stack flags 1 size 80 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 stack va 7eeffad10 flags 0 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 128 offset 0 words 7eedfc000 7eeffc000 0 3
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 128 offset 32 words 7473206e69616d15 6b6361 0 0
+<118>sce.t4_vq_bytes 572 bytes stack flags 0 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail stack flags 0 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes 572 stack va 7eeffad10 flags 1 size 128 rc 0 errno 0 cf 0 guards 1
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 128 offset 0 words 7eedfc000 7eeffc000 0 3
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 128 offset 32 words 7473206e69616d15 6b6361 0 0
+<118>sce.t4_vq_bytes 572 bytes stack flags 1 size 128 offset 64 words 0
+<118>sce.t4_vq_bytes 572 tail stack flags 1 size 128 from 72 count 56 intact 1 changed 0 first -1
+<118>sce.t4_vq_bytes reserved-prefix-unmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes reserved-suffix-unmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes system-unmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes flexible-unmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes wrapper-direct-unmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes direct-unmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes armed release direct-release token 10000 len 4000 checked 0
+<118>sce.t4_vq_bytes direct-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes close rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_vq_bytes done cleanup-ok 1
+<118>run.end t4_vq_bytes

@@ -1,0 +1,171 @@
+<118>run.begin t4_dmem_alias
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t4_dmem_alias 586(-1) rc 1 cf 0
+<118>sce.t4_dmem_alias open dmem1 rc 14 cf 0
+<118>sce.t4_dmem_alias size rc 0 cf 0 value 120000000 guards 1
+<118>sce.t4_dmem_alias armed alloc alias start 0 end 120000000 len 10000 align 200000 type 3
+<118>sce.t4_dmem_alias alloc alias rc 0 cf 0 phys 8200000 guards 1
+<118>sce.t4_dmem_alias map a phys 8200000 len 10000 rc 8728346624 cf 0
+<118>sce.t4_dmem_alias map b phys 8200000 len 10000 rc 8730443776 cf 0
+<118>sce.t4_dmem_alias 572 alias-a-live va 208400000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 0 words 208400000 208410000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-a-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 alias-b-live va 208600000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 0 words 208600000 208610000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-b-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias cross-read initial a-to-b 5a b-to-a c3
+<118>sce.t4_dmem_alias 643 mode 1 rc 0 errno 0 cf 0
+<118>sce.t4_dmem_alias 572 alias-a-live va 208400000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 0 words 208400000 208410000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-a-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 alias-b-live va 208600000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 0 words 208600000 208610000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-b-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias cross-read after-643 a-to-b 5a b-to-a c3
+<118>sce.t4_dmem_alias 643 mode 2 rc 0 errno 0 cf 0
+<118>sce.t4_dmem_alias 572 alias-a-live va 208400000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 0 words 208400000 208410000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-a-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 alias-b-live va 208600000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 0 words 208600000 208610000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-b-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias cross-read after-643 a-to-b 5a b-to-a c3
+<118>sce.t4_dmem_alias 643 mode 4 rc 0 errno 0 cf 0
+<118>sce.t4_dmem_alias 572 alias-a-live va 208400000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 0 words 208400000 208410000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-a-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 alias-b-live va 208600000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 0 words 208600000 208610000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-b-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias cross-read after-643 a-to-b 5a b-to-a c3
+<118>sce.t4_dmem_alias 643 mode 0 rc 0 errno 0 cf 0
+<118>sce.t4_dmem_alias 572 alias-a-live va 208400000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 0 words 208400000 208410000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-a-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 alias-b-live va 208600000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 0 words 208600000 208610000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-b-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias cross-read after-643 a-to-b 5a b-to-a c3
+<118>sce.t4_dmem_alias 643 mode 3 rc 0 errno 0 cf 0
+<118>sce.t4_dmem_alias 572 alias-a-live va 208400000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 0 words 208400000 208410000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-a-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-a-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 alias-b-live va 208600000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 0 words 208600000 208610000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes alias-b-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail alias-b-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias cross-read after-643 a-to-b 5a b-to-a c3
+<118>sce.t4_dmem_alias 572 release-page-a-live va 208404000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes release-page-a-live flags 0 size 72 offset 0 words 208400000 208410000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes release-page-a-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes release-page-a-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes release-page-a-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail release-page-a-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 release-page-b-live va 208604000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes release-page-b-live flags 0 size 72 offset 0 words 208600000 208610000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes release-page-b-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes release-page-b-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes release-page-b-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail release-page-b-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias release-page seeded 1 offsets 0 3fff pattern 6d b2 read 6d b2
+<118>sce.t4_dmem_alias armed release partial-middle token 8204000 len 4000 checked 0
+<118>sce.t4_dmem_alias partial-middle rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alias 572 after-release-start va 208400000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes after-release-start flags 0 size 72 offset 0 words 208400000 208404000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes after-release-start flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes after-release-start flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes after-release-start flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail after-release-start pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 after-release-middle va 208404000 flags 0 size 72 rc 13 cf 1 guards 1
+<118>sce.t4_dmem_alias 572 bytes after-release-middle flags 0 size 72 offset 0 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes after-release-middle flags 0 size 72 offset 32 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes after-release-middle flags 0 size 72 offset 64 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes after-release-middle flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail after-release-middle pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 after-release-end va 20840c000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes after-release-end flags 0 size 72 offset 0 words 208408000 208410000 8208000 300000033
+<118>sce.t4_dmem_alias 572 bytes after-release-end flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes after-release-end flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes after-release-end flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail after-release-end pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 after-release-start va 208600000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes after-release-start flags 0 size 72 offset 0 words 208600000 208604000 8200000 300000033
+<118>sce.t4_dmem_alias 572 bytes after-release-start flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes after-release-start flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes after-release-start flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail after-release-start pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 after-release-middle va 208604000 flags 0 size 72 rc 13 cf 1 guards 1
+<118>sce.t4_dmem_alias 572 bytes after-release-middle flags 0 size 72 offset 0 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes after-release-middle flags 0 size 72 offset 32 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes after-release-middle flags 0 size 72 offset 64 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes after-release-middle flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail after-release-middle pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 after-release-end va 20860c000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes after-release-end flags 0 size 72 offset 0 words 208608000 208610000 8208000 300000033
+<118>sce.t4_dmem_alias 572 bytes after-release-end flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes after-release-end flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes after-release-end flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail after-release-end pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias armed release ordinary-hole token 8204000 len 4000 checked 0
+<118>sce.t4_dmem_alias ordinary-hole rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alias armed release ordinary-already-released token 8204000 len 4000 checked 0
+<118>sce.t4_dmem_alias ordinary-already-released rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alias armed alloc reuse-type0 start 8204000 end 8208000 len 4000 align 4000 type 0
+<118>sce.t4_dmem_alias alloc reuse-type0 rc 0 cf 0 phys 8204000 guards 1
+<118>sce.t4_dmem_alias reuse requested 8204000 returned 8204000 same 1
+<118>sce.t4_dmem_alias map fresh-type0 phys 8204000 len 4000 rc 8732540928 cf 0
+<118>sce.t4_dmem_alias 572 fresh-live va 208800000 flags 0 size 72 rc 0 cf 0 guards 1
+<118>sce.t4_dmem_alias 572 bytes fresh-live flags 0 size 72 offset 0 words 208800000 208804000 8204000 33
+<118>sce.t4_dmem_alias 572 bytes fresh-live flags 0 size 72 offset 32 words 30303a6e6f6e6112 6435633430303030 3337 0
+<118>sce.t4_dmem_alias 572 bytes fresh-live flags 0 size 72 offset 64 words 0 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 bytes fresh-live flags 0 size 72 offset 96 words a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5 a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias 572 tail fresh-live pre a5a5a5a5a5a5a5a5 post a5a5a5a5a5a5a5a5
+<118>sce.t4_dmem_alias reuse samples offsets 0 3fff bytes 6d b2 same 1 seeded 1
+<118>sce.t4_dmem_alias fresh-unmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alias armed release reuse-release token 8204000 len 4000 checked 0
+<118>sce.t4_dmem_alias reuse-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alias alias-unmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alias alias-unmap rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alias armed release prefix-release token 8200000 len 4000 checked 0
+<118>sce.t4_dmem_alias prefix-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alias armed release suffix-release token 8208000 len 8000 checked 0
+<118>sce.t4_dmem_alias suffix-release rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alias close rc 0 errno 0 raw 0 cf 0
+<118>sce.t4_dmem_alias done cleanup-ok 1
+<118>run.end t4_dmem_alias
