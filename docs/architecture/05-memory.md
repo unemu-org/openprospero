@@ -200,8 +200,7 @@ homebrew title: 586(-1) selects container 1; `/dev/dmem1` reports 4.5 GiB and ho
 memory is charged when 477 maps it, for the full length and before any touch; a map that does not fit fails with
 `EINVAL`; `munmap` refunds, `MADV_FREE` does not; `MAP_SYSTEM` is not charged; 609 is `ENOSYS` for a title. The
 768 MiB values and the absence of charging come from a payload daemon and stay the ASSUMED profile of the listed
-Sony services until a service-context record exists. **VM status:** not yet implemented; the VM still gives titles
-the services profile. The implementation slices are under op-gf6.7 and each appends its status here.
+Sony services until a service-context record exists. **VM status:** implemented 2026-11-02 (op-gf6.7 S1 to S8); see the status lines below. The implementation slices are under op-gf6.7 and each appends its status here.
 
 **Amendment 2026-11-02 (op-gf6.7, design in `docs/research/m3-dmem-design.md` "T4 memory profile design"):
 decision.** The VM gets two const memory profiles, SERVICE (today's values, ASSUMED for listed Sony services) and
@@ -212,6 +211,15 @@ form one space per jail across units, so a title on dmem1 can map a service gran
 runs (title gate, S24 title runs, T6) use 8 GiB of guest RAM because a title's 4.5 GiB of direct memory cannot be paged
 out; accepted deviations from retail, each with a risk row: a copying fork copies the flexible charge; no 10.5 MiB entry
 charge; lazy residency instead of resident-after-map; `MADV_FREE` may lose content under host memory pressure; one
-448 MiB limit for every title; 628 answers a named `EOPNOTSUPP` until it is needed; services keep payload-derived
-values. Implementation slices S0 to S8 are beads under op-gf6.7.
+448 MiB limit for every title; services keep payload-derived values. (Deviation (f), 628 as a named `EOPNOTSUPP`,
+was withdrawn: the S0 READ audit showed titles route ordinary direct maps to 628, so S3 implements it.) Implementation slices S0 to S8 are beads under op-gf6.7.
 **Status 2026-11-02 (S4, op-gf6.7.9):** 609 returns `ENOSYS` for titles (MEASURED); system processes keep their budget id.
+**Status 2026-11-02 (op-gf6.7 S1-S3, S5, S8, op-gf6.7.13):** direct-memory tokens form one space per jail across
+units (S1); titles get the TITLE profile at exec: 586 = 1, dmem1 4.5 GiB, dmem0 closed with `EPERM`, `mlock_total`
+448 MiB, and 628 `mmap_dmem` maps direct memory with 477's rules (S3); title flexible memory is charged at 477 map
+time, refused with `EINVAL` when it does not fit, refunded by `munmap` and `MAP_FIXED` replacement and not by
+`MADV_FREE`, with `MAP_SYSTEM` exempt, and `mlock_avail` reports the remaining budget (S5); Available returns `ENOMEM`
+when nothing fits, ordinary Release of a hole returns 0 and 643 accepts modes 0 to 4 (op-gf6.7.13). Mutators that
+revoke GPU exports re-check the copying-fork gate and revoke again after waiting, so a mutation always follows a
+revoke in the same lock hold. The title gate replays the six `t4_*` retail records (S8) with named masks for the
+accepted deviations and known divergences tracked as op-gf6.7.11, .14, .15, .16 and .17. Title runs use 8 GiB guests.

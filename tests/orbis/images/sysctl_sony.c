@@ -3,6 +3,7 @@
  * optional system marker when executed at the listed SysCore path.
  * Unknown ptc/trcmem values must fail visibly, never read a fabricated zero. */
 #include "sce_test.h"
+#include "memory_expect.h"
 
 #define ESRCH 3
 #define ENOENT 2
@@ -124,7 +125,7 @@ static int next_oid(int op, const int *cursor, int count, const int *want, int w
 /* kern.rng_pseudo (op-mol.4): READ 11.00 callers read 64 bytes by name.
  * Fresh bytes per read; short buffers get that many bytes without ENOMEM. */
 /* MEASURED s02_budget B1; READ libkernel 0x1915c requests eight bytes. */
-static int configured_flexible(void)
+static int configured_flexible(int system)
 {
     int oid[24], f;
     u64 len = sizeof(oid), total = 0;
@@ -132,7 +133,85 @@ static int configured_flexible(void)
     if (f || rc != 0 || len != 8) return 0;
     len = sizeof(total);
     rc = read_mib(oid, 2, &total, &len, &f);
-    return !f && rc == 0 && len == 8 && total == (768UL << 20);
+    return !f && rc == 0 && len == 8 && total == memory_expected[system].flexible_total;
+}
+
+/* MEASURED t4_flex_charge/refund: raw byte deltas, before any touch.
+ * READ: libkernel alone subtracts 1 MiB and floors the public value. */
+static int available_raw(const int *oid, u64 *available)
+{
+    int f;
+    u64 len = sizeof(*available);
+    i64 rc = read_mib(oid, 2, available, &len, &f);
+    return !f && rc == 0 && len == 8;
+}
+
+static void available_flexible(int system)
+{
+    const u64 step = 16UL << 20;
+    int oid[24], f, ok;
+    u64 len = sizeof(oid), before = 0, after = 0;
+    i64 rc = byname("vm.budgets.mlock_avail", oid, &len, 0, &f);
+    check(!f && rc == 0 && len == 8, "mlock_avail name2oid uses the mlock_total mechanism");
+    if (f || rc != 0 || len != 8) return;
+    if (system) {
+        len = 8;
+        rc = read_mib(oid, 2, &before, &len, &f);
+        check(f && rc == ENOENT, "SERVICE mlock_avail stays ENOENT until S7 (ASSUMED)");
+        return;
+    }
+    ok = available_raw(oid, &before) && before <= memory_expected[0].flexible_total && before >= step;
+    check(ok, "TITLE AvailableFlexibleMemorySize raw value is eight bytes within Configured 448 MiB");
+    if (!ok) return;
+    check(value(oid, 2, (unsigned char *)&before, 8), "mlock_avail eight-byte size/short-buffer/fault rules");
+    i64 addr = sc6(477, 0, step, 3, MAP_ANON | MAP_PRIVATE, -1, 0, &f);
+    check(!f, "untouched 16 MiB flexible map admitted");
+    if (f) return;
+    check(available_raw(oid, &after) && after == before-step, "MEASURED map charges full untouched length");
+    volatile unsigned char *p = (volatile unsigned char *)addr;
+    unsigned char observed = 0;
+    for (u64 i = 0; i < step; i += 0x4000) observed |= p[i];
+    check(observed == 0 && available_raw(oid, &after) && after == before-step,
+          "MEASURED read faults add no flexible charge");
+    for (u64 i = 0; i < step; i += 0x4000) p[i] = 0x5a;
+    check(available_raw(oid, &after) && after == before-step, "MEASURED writes add no flexible charge");
+    /* Use the gate's 32 KiB wiring range, within native RLIMIT_MEMLOCK. */
+    rc = sc6(203, addr, 0x8000, 0, 0, 0, 0, &f);
+    check(!f && rc == 0 && available_raw(oid, &after) && after == before-step,
+          "MEASURED mlock adds no flexible charge");
+    sc6(204, addr, 0x8000, 0, 0, 0, 0, &f);
+    rc = sc6(75, addr, step, 5, 0, 0, 0, &f); /* MADV_FREE */
+    check(!f && rc == 0 && available_raw(oid, &after) && after == before-step,
+          "MEASURED MADV_FREE refunds nothing");
+    rc = sc6(477, addr, step, 3, MAP_ANON | MAP_PRIVATE | 0x10, -1, 0, &f);
+    check(!f && rc == addr && available_raw(oid, &after) && after == before-step,
+          "MEASURED FIXED replacement is net zero");
+    if (f || rc != addr) {
+        sc6(73, addr, step, 0, 0, 0, 0, &f);
+        return;
+    }
+    check(*(volatile unsigned char *)addr == 0, "MEASURED FIXED replacement has fresh zero pages");
+    rc = sc6(73, addr, step, 0, 0, 0, 0, &f);
+    check(!f && rc == 0 && available_raw(oid, &after) && after == before,
+          "MEASURED munmap refunds the full length");
+    addr = sc6(477, 0, step, 3, MAP_ANON | MAP_PRIVATE | 0x2000, -1, 0, &f);
+    check(!f && available_raw(oid, &after) && after == before, "MEASURED MAP_SYSTEM has no charge");
+    if (!f) sc6(73, addr, step, 0, 0, 0, 0, &f);
+    /* Retail-shaped exhaustion: leave 8 MiB, refuse 16 MiB, then fit exactly.
+     * EINVAL is MEASURED; exact-fit admission is ASSUMED. Untouched maps. */
+    const u64 spare = 8UL << 20;
+    addr = sc6(477, 0, before-spare, 3, MAP_ANON | MAP_PRIVATE, -1, 0, &f);
+    check(!f && available_raw(oid, &after) && after == spare, "admission fixture leaves 8 MiB raw");
+    if (f) return;
+    rc = sc6(477, 0, step, 3, MAP_ANON | MAP_PRIVATE, -1, 0, &f);
+    check(f && rc == EINVAL && available_raw(oid, &after) && after == spare,
+          "MEASURED over-budget map is EINVAL with unchanged Available and live process");
+    if (!f) sc6(73, rc, step, 0, 0, 0, 0, &f);
+    rc = sc6(477, 0, spare, 3, MAP_ANON | MAP_PRIVATE, -1, 0, &f);
+    check(!f && available_raw(oid, &after) && after == 0, "ASSUMED exact-fit map is admitted");
+    if (!f) sc6(73, rc, spare, 0, 0, 0, 0, &f);
+    sc6(73, addr, before-spare, 0, 0, 0, 0, &f);
+    check(!f && available_raw(oid, &after) && after == before, "admission cleanup restores Available");
 }
 
 static int rng_pseudo(void)
@@ -262,6 +341,7 @@ int main(long *ap)
     u64 len, freq;
     i64 rc;
     if (ap[0] != 5 && ap[0] != 6) return 1;
+    check(memory_profile_matches(ap[0] == 6), "sysctl memory profile matches invocation mode");
     pid = sc6(20, 0, 0, 0, 0, 0, 0, &f);
     check(!f && pid > 0, "sysctl fixture getpid");
     rc = sc6(610, pid, 0, 0, 0, 0, 0, &f);
@@ -339,7 +419,8 @@ int main(long *ap)
     len = 0;
     rc = byname("kern.sdk_version", 0, &len, 0, &f);
     check(!f && rc == 0 && len == 8, "name2oid size query");
-    check(configured_flexible(), "ConfiguredFlexibleMemorySize name2oid then uint64 read gives 768 MiB");
+    check(configured_flexible(ap[0] == 6), "ConfiguredFlexibleMemorySize name2oid then uint64 read matches profile");
+    available_flexible(ap[0] == 6);
     check(rng_pseudo(), "kern.rng_pseudo name2oid, name/oidfmt/next, 64-byte reads differ");
     bootmode();
     const char *unknown[] = {"kern.proc.ptc", "vm.ps4dev.trcmem_total", "vm.ps4dev.trcmem_avail"};

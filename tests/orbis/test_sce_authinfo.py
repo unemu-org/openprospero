@@ -52,6 +52,8 @@ SHIM = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <stdarg.h>
+#include <stdio.h>
 #ifndef __offsetof
 #define __offsetof offsetof
 #endif
@@ -134,6 +136,14 @@ static int vn_vptocnp(struct vnode **vpp, char *buf, size_t *buflen) {
  *vpp = vp->parent; vref(vp->parent); vrele(vp); return 0;
 }
 static int proc_locked, sce_locked, visibility, logs, frees;
+static int census_lines;
+static char census_text[2048];
+static int census_printf(const char *fmt, ...) {
+ va_list ap; va_start(ap,fmt);
+ int n=vsnprintf(census_text,sizeof(census_text),fmt,ap); va_end(ap);
+ census_lines++; return n;
+}
+#define printf census_printf
 static int copyout(const void *src, void *dst, size_t n) {
  if (proc_locked || sce_locked) return 900;
  if ((uintptr_t)dst < 4096) return EFAULT;
@@ -224,6 +234,7 @@ void reset(const char *root) {
  native_proc = (struct proc){30, NULL, 0, NULL};
  td = (struct thread){&self_proc, &cred, {0, 0}};
  proc_locked = sce_locked = visibility = logs = frees = 0;
+ census_lines=0; census_text[0]=0;
  access_error=read_error=short_read=0;file_magic=0x464c457f;
 }
 /* Mount a new file system root over the directory at path: the root (VV_ROOT, no parent)
@@ -299,6 +310,8 @@ int ptflags(uint32_t *out) { *out = 0xa5a5a5a5; return settle(sce_authinfo_proc_
 void native_caller(void) { td.td_proc = &native_proc; }
 long retval(void) { return td.td_retval[0]; }
 int logged(void) { return logs; }
+int census_count(void) { return census_lines; }
+const char *census_last(void) { return census_text; }
 int freed(void) { return frees; }
 """
 
@@ -349,6 +362,7 @@ class AuthinfoHarness:
         cls.lib.ptype.argtypes = [C.c_int, C.POINTER(C.c_long)]
         cls.lib.ptflags.argtypes = [C.POINTER(C.c_uint32)]
         cls.lib.retval.restype = C.c_long
+        cls.lib.census_last.restype = C.c_char_p
 
     def setUp(self):
         self.lib.reset(b'/')
@@ -375,6 +389,37 @@ class AuthinfoHarness:
 
 
 class Authinfo(AuthinfoHarness, unittest.TestCase):
+    def test_exec_census_uses_resolved_firmware_path_and_no_call_budget(self):
+        for path, count in ((b'/system/sys/Unlisted.elf', 1),
+                            (b'/system_ex/app/NPXS99999/eboot.bin', 1),
+                            (b'/system/sys/SceSysCore.elf', 0),
+                            (b'/system/vsh/SceShellCore.elf', 0),
+                            (b'/system_extra/eboot.bin', 0),
+                            (b'/systematic/eboot.bin', 0),
+                            (b'/app0/eboot.bin', 0)):
+            with self.subTest(path=path):
+                self.lib.reset(b'/jails/sony')
+                self.lib.exec_path(b'/jails/sony' + path)
+                self.assertEqual(self.lib.census_count(), count)
+                self.assertEqual((self.lib.logged(), self.lib.held()), (0, 0))
+                if count:
+                    self.assertEqual(self.lib.census_last(),
+                        b'sce.authinfo census pid=10 default title profile: ' + path + b'\n')
+                    # Auth-info queries must not repeat the exec census.
+                    self.lib.exec_path(b'/jails/sony/system/sys/SceSysCore.elf')
+                    self.assertEqual(self.lib.file_info(b'/jails/sony' + path,
+                        C.create_string_buffer(0x88)), 0)
+                    self.assertEqual(self.lib.census_count(), 1)
+
+        self.lib.reset(b'/tree')
+        backing = self.lib.node(b'/tree/system_ex/app/NPXS99999/eboot.bin')
+        self.lib.make_file(backing)
+        view = self.lib.node(b'/tree/mnt/sandbox/app0/eboot.bin')
+        self.lib.lower(view, backing)
+        self.lib.exec_vnode(view)
+        self.assertEqual(self.lib.census_count(), 1)
+        self.assertIn(b'/system_ex/app/NPXS99999/eboot.bin', self.lib.census_last())
+
     def test_exec_matches_listed_paths_exactly(self):
         for path, profile in ((b'/system/sys/SceSysCore.elf', SYSCORE),
                               (b'/system/vsh/SceShellCore.elf', SHELLCORE),

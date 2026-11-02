@@ -1,5 +1,6 @@
 /* Retail boundaries + explicit native accounting/timezone policies; T3. */
 #include "sce_test.h"
+#include "memory_expect.h"
 #define P 0xa5a5a5a5a5a5a5a5UL
 static int fails;
 static void check(int ok, const char *what)
@@ -58,7 +59,9 @@ int main(long *stack)
 
 {
     char **argv=(char **)(stack+1);
-    if(*stack>1)return lifetime(argv[1]);
+    int system=*stack>1;
+    check(memory_profile_matches(system), "service syscalls memory profile matches invocation mode");
+    if(system)return lifetime(argv[1]);
     int f, ok=1;
     i64 pid=sc6(20,0,0,0,0,0,0,&f),tid=0;
     char name[128];

@@ -155,7 +155,7 @@ int
 orbis_codec_scanin(struct thread *td, struct orbis_codec_scanin *reply)
 {
 	struct sce_aspace *space = sce_proc_get(td->td_proc)->aspace;
-	struct sce_dmem_pool *pool = &space->dmem[0];
+	struct sce_dmem_pool *pool = &space->dmem[space->mem->unit];
 	struct sce_dmem_allocation *allocation;
 	uint64_t offset;
 	int error;

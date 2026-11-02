@@ -2,6 +2,7 @@
  * negative. The fixture uses the existing listed SysCore test path, like
  * budget.c; it never changes a credential or calls into original SysCore. */
 #include "sce_test.h"
+#include "memory_expect.h"
 #define EBUSY 16
 #define ESRCH 3
 #define EPERM 1
@@ -77,7 +78,9 @@ int main(long *ap) {
     /* Unlisted fixture invocation: ASSUMED gate, not a retail negative. */
     char **argv=(char **)(ap+1);
     helper_env=argv+*ap+1;
-    if(*ap>1 && argv[1][0]=='t') {
+    int system=!(*ap>1 && argv[1][0]=='t');
+    check(memory_profile_matches(system), "process suspend memory profile matches invocation mode");
+    if(!system) {
         check(call(614,me)==-EPERM && call(561,me)==-EPERM &&
               call(651,me)==-EPERM && call(562,me)==-EPERM,
               "system-only process control denies the title profile ASSUMED");

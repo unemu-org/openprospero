@@ -4,6 +4,7 @@
  * No Sony runtime, only our own Orbis image inside the jail.
  */
 #include "sce_test.h"
+#include "memory_expect.h"
 #define ESRCH 3
 #define EPERM 1
 #define EFAULT 14
@@ -225,6 +226,7 @@ static void created_budgets(void) {
 int main(long *ap) {
     char **argv=(char **)(ap+1);
     const char *mode=ap[0]>1?argv[1]:"title";
+    check(memory_profile_matches(same(mode,"system")), "budget memory profile matches invocation mode");
     int f;
     i64 id=call(609,0);
     if(same(mode,"after-created") || same(mode,"after-set") || same(mode,"after-default")) {

@@ -5,9 +5,9 @@
  * docs/research/t1-memory.md. No Sony code. CPU protection is observed
  * through the native kern.proc.vmmap snapshot (mmap_probe.h). */
 #include "mmap_probe.h"
+#include "dmem_select.h"
 
 #define BLOCK 0x10000UL
-#define CAPACITY (768UL << 20)
 #define EXPAND 0xc020a801UL
 #define STATS 0x4010a802UL
 #define DMEM_RELEASE 0x80108002UL
@@ -89,6 +89,11 @@ int main(long *ap)
     struct expand e;
     (void)ap;
 
+    struct dmem_selection selected;
+    dmem = dmem_select(&selected, &f);
+    if (f) return 1;
+    const u64 capacity = selected.capacity;
+
     gpu_bits();
 
     r = sc6(653, 1, 0, 0, 0, 0, 0, &f);
@@ -100,28 +105,24 @@ int main(long *ap)
     r = ioctl(fd, 0x2000a87f, &e, &f);
     check(f && r == 25, "unknown blockpool ioctl returns ENOTTY");
 
-    e = (struct expand){PAGE16, 0, CAPACITY, 0, 0};
+    e = (struct expand){PAGE16, 0, capacity, 0, 0};
     r = ioctl(fd, EXPAND, &e, &f);
     check(f && r == EINVAL, "blockpool expand refuses a length that is not whole 64 KiB blocks");
-    e = (struct expand){16 * BLOCK, 0, CAPACITY, 20 << 24, 0x5a5a5a5a};
+    e = (struct expand){16 * BLOCK, 0, capacity, 20 << 24, 0x5a5a5a5a};
     ioctl(fd, EXPAND, &e, &f);
-    check(!f && (e.start & ((1UL << 20) - 1)) == 0 && e.start < CAPACITY && e.pad == 0,
+    check(!f && (e.start & ((1UL << 20) - 1)) == 0 && e.start < capacity && e.pad == 0,
           "blockpool expand takes 1 MiB of direct memory at 1 MiB alignment");
     if (f) return 1;
     fd2 = sc6(653, 0, 0, 0, 0, 0, 0, &f);
     check(!f && fd2 != fd && stats_are(fd2, 16, 0),
           "a second 653 descriptor sees the same process pool: 16 available blocks");
 
-    dmem = sc6(5, (i64)"/dev/dmem0", 2, 0, 0, 0, 0, &f);
-    ok = !f;
-    if (ok) {
-        r = sc6(NR_MMAP, 0, BLOCK, 3, 1, dmem, e.start, &f);
-        ok = f && r == EINVAL;
-        struct { u64 start, len; } rel = {e.start, BLOCK};
-        r = ioctl(dmem, DMEM_RELEASE, &rel, &f);
-        ok = ok && f && r == EINVAL;
-    }
-    check(ok, "pool direct memory can be neither mapped nor released through /dev/dmem0");
+    r = sc6(NR_MMAP, 0, BLOCK, 3, 1, dmem, e.start, &f);
+    ok = f && r == EINVAL;
+    struct { u64 start, len; } rel = {e.start, BLOCK};
+    r = ioctl(dmem, DMEM_RELEASE, &rel, &f);
+    ok = ok && f && r == EINVAL;
+    check(ok, "pool direct memory can be neither mapped nor released through the selected direct device");
 
     /* sceKernelMemoryPoolReserve: mmap(addr, len, 0x33, flags | SHARED | ALIGNED, fd, 0). */
     va = sc6(NR_MMAP, 0, 32 * BLOCK, 0x33, 1 | (16 << 24), fd, 0, &f);

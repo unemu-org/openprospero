@@ -394,15 +394,15 @@ claimed. Record labels below refer to files under `tests/experiments/`.
 | Rule and evidence | Implementation test |
 |---|---|
 | **MEASURED** `s02_dmem.expected` D5: CheckedRelease `0x80108015` on a hole returns ENOENT. **ASSUMED** partial coverage also returns ENOENT without revoking aliases or removing pages; fully covered owner/unit ranges use ordinary Release. Validation and release authority remain unchanged. | `test_dmem.DirectMemory.test_checked_release_hole_partial_atomicity_and_covered_alias_revocation`; guest `dmem.c` checks hole, partial coverage and success followed by GetType ENOENT through raw 54. |
-| **ASSUMED** ordinary Release holes retain EACCES; retail is unmeasured, console experiment 3. | Same host test and existing arithmetic/release regressions. |
+| **MEASURED**, superseded by T4 alias 146/148 and implemented in the post-S8 fixes below: ordinary Release with no live allocation succeeds without changes. **ASSUMED** partial coverage retains its atomic EACCES. | Ordinary-hole, repeated-release, foreign-backing and partial-coverage host/guest checks; CheckedRelease remains separate. |
 | **MEASURED** `s02_dmem.expected` D5: DirectMemoryQuery flag 1 includes the containing allocation. **ASSUMED** flag 1 otherwise returns the lowest allocation above the token, with the same jail/unit lookup as flag 0; none returns EACCES. Flag 0 stays unchanged; other flags return EINVAL, nested size must be 24, nested copyout faults return EFAULT. | `test_dmem.DirectMemory.test_direct_query_containing_next_none_flags_size_and_nested_fault`; `host/dmem_share.c` token queries before grants and across jail isolation. |
 | **MEASURED** `s02_dmem.expected` D3: 572 emits 72 bytes, start/end/offset at 0/8/16, 32-bit prot/type at 24/28, flags byte 0x12 at 32, name at 33, zero tail. `t2_dmem_share.expected` line 89 also has low flags byte 0x12. **ASSUMED** meanings 0x02=direct and 0x10=committed; copy up to 32 existing 588 name bytes. The retail default name "anon:000000015357" is not reproduced yet; default naming waits for console experiment 4. | `host/dmem_share.c` `virtual_query_bytes` compares all 72 bytes and both canaries; `gc_boot.c` and guest `dmem_share.c` use the byte layout. |
 | **MEASURED** `s02_dmem.expected` D6 and `t2_dmem_share.expected` line 161: a released direct range returns EACCES without output. **ASSUMED** other holes use the same error. | `virtual_query_bytes` releases the allocation and checks every buffer/canary byte plus no copyout; graphics boot stale-query checks. Existing foreign aliases with retained live backing remain queryable under the sharing policy. |
 | **MEASURED** `t2_dmem_share.expected` line 96 pregrant: a reservation answers with its bounds, zero offset/prot/type and flags byte 0x01. **ASSUMED** copy an existing 588 name at 33 just as for direct mappings; unnamed slices stay zero. The retail pregrant default name ("ano..." in the record) is not reproduced yet and waits for console experiment 4. Guard fallback bounds stop at neighbouring metadata within the same VM entry. | `virtual_query_bytes` compares all 72 bytes and canaries, including a named reservation; `reservation_half_named(0/1)` checks lower/upper-half naming and walks contiguous, non-overlapping ranges with `addr = info.end`, flags 0. |
 | **ASSUMED** 572 flag 1 from a hole reports the first VM entry above it, including that entry's EOPNOTSUPP if unsupported; it never skips mapped memory to a later answerable entry. Containing entries are answered as for flag 0. Exact 72-byte size and other-flags EINVAL stay policy. Flexible, stack and pool entries keep EOPNOTSUPP pending console experiment 4. | `virtual_query_bytes` exercises next, containing, none and unsupported kinds, including a flexible mapping between a hole and a direct mapping; `host/gc_boot.c` checks flags, size and output faults. |
 | **MEASURED** `s02_budget.expected` B1: configured flexible budget is 768 MiB via `vm.budgets.mlock_total`. Width is **READ** in decrypted userspace `libkernel.sprx` 11.00 at 0x19120–0x191a4: oldlen=8 at 0x1915c, 64-bit result load/store at 0x1916e/0x19172; referenced name at 0x37482. **ASSUMED** read-only adapter-private numeric OID and U64 metadata; no native `vm.budgets` registration. `mlock_avail` remains unanswered, pending `op-gf6.7.3`. | `test_sysctl_sony.SonySysctl.test_configured_flexible_budget_name2oid_and_uint64_value`; guest `sysctl_sony.c` name2oid then eight-byte read. No separate sysctl contract catalog exists in this checkout. |
-| **MEASURED** `s02_dmem.expected` D4: aliases already work without explicit 643. **ASSUMED** policy A: modes 1, 2 and 4 succeed without changing policy; other modes return EINVAL. Wrapper modes are the existing userspace reads at 0x197b0/0x197d0/0x197f0. Native dispatch is unchanged and the handler also rejects native callers. | Guest `dmem.c` raw 643 modes 1/2/4 and 0/3; `virtual_query_bytes` also checks native refusal. Contract proto generates the Orbis master and `tools/build/sysent.sh` regenerates its tables. |
-| **ASSUMED**, amended 2026-11-02 (`op-gf6.7.4`): tokens equal backing object offsets. Allocate chooses the lowest aligned free jail/unit token within the original bounds clipped to the caller's capacity. Available returns the largest 16 KiB-multiple gap with an aligned start, lowest start on ties, or zero size if none. Both use `sce_dmem_gap`: snapshot all same-prison/unit registered intervals (live, retired/quarantined and pooled), sort once and walk once under the existing locks, O(N log N). Every own reservation is also reserved jail-wide; a free token is therefore a free own backing offset. The former private-first search and Available bisection are removed, as are `direct_delta` and token/offset conversion. Retail D3 has one physical coordinate space; synthetic placement/capacity remain policy. | `host/dmem_share.c` retains named cases `available_a_released_peer_prefix`, `available_b_displaced_title`, `available_c_private_gap_smaller_than_token_gap` with single-coordinate expectations, and adds `available_d_released_peer_bounded_token` for the released 0x8000 peer gap. `available_seeded_property` keeps 640 mixed allocate/release steps and three queries per domain per step; it allocates both the original bounds and the advertised exact interval, checks token equality, and rejects larger lengths (including size+align); zero size rejects len=align. `available_fragmented_timing` uses 8,192 live fragmented peer allocations: 0.248 ms measured at `-O2`, with a 25 ms host bound. |
+| **MEASURED** `s02_dmem.expected` D4: aliases already work without explicit 643. **MEASURED**, superseded by T4 alias 24-93 and implemented below: modes 0..4 succeed without effect. Out-of-range EINVAL and native denial remain **ASSUMED**. Wrapper modes are the existing userspace reads at 0x197b0/0x197d0/0x197f0. Native dispatch is unchanged and the handler also rejects native callers. | Guest `dmem.c` raw 643 modes 1/2/4 and 0/3; `virtual_query_bytes` also checks native refusal. Contract proto generates the Orbis master and `tools/build/sysent.sh` regenerates its tables. |
+| **ASSUMED**, amended 2026-11-02 (`op-gf6.7.4`): tokens equal backing object offsets. Allocate chooses the lowest aligned free jail/unit token within the original bounds clipped to the caller's capacity. Available returns the largest 16 KiB-multiple gap with an aligned start, lowest start on ties, or ENOMEM without output if none (**MEASURED** T4 alloc 242/289/344, implemented below). Both use `sce_dmem_gap`: snapshot all same-prison/unit registered intervals (live, retired/quarantined and pooled), sort once and walk once under the existing locks, O(N log N). Every own reservation is also reserved jail-wide; a free token is therefore a free own backing offset. The former private-first search and Available bisection are removed, as are `direct_delta` and token/offset conversion. Retail D3 has one physical coordinate space; synthetic placement/capacity remain policy. | `host/dmem_share.c` retains named cases `available_a_released_peer_prefix`, `available_b_displaced_title`, `available_c_private_gap_smaller_than_token_gap` with single-coordinate expectations, and adds `available_d_released_peer_bounded_token` for the released 0x8000 peer gap. `available_seeded_property` keeps 640 mixed allocate/release steps and three queries per domain per step; it allocates both the original bounds and the advertised exact interval, checks token equality, and rejects larger lengths (including size+align); an empty search preserves the Available input on ENOMEM and rejects Allocate len=align. `available_fragmented_timing` uses 8,192 live fragmented peer allocations: 0.248 ms measured at `-O2`, with a 25 ms host bound. |
 
 Contracts in `contracts/orbis/{devices,syscalls}.toml` distinguish these measured
 samples from assumed policies. The 572 layout is explicitly serialized; snapshot
@@ -1026,3 +1026,461 @@ Ordered. Each slice merges alone and keeps the gate green.
    - mlock_total and mlock_avail read from inside a listed Sony service;
    - whether PROT_NONE, MAP_SHARED and MAP_STACK anonymous maps are charged in a title;
    - the argument shape and result of 628 from a title.
+
+## S1 implementation (2026-11-02)
+
+ASSUMED sharing policy, implemented in `kernel/sys/compat/sce/sce_dmem.c`:
+Allocate and Available walk every pool in the caller's jail, including live,
+retired and pooled reservations, within the allocating pool's capacity. GetType,
+Query (including flag 1's next search) and mmap resolve tokens across units.
+Any pool in the caller's aspace is own memory for grant bypass and shared
+marking; the pooled-coordinate precheck covers every own unit. Foreign maps
+still require the existing pid/image grant and protection checks. No foreign
+aspace lock is taken. Release, CheckedRelease, Protect and Transfer still act
+on the fd's unit.
+
+**ASSUMED empty-unit rule (owner decision, 2026-11-02):** mmap through an fd
+whose own unit has zero capacity returns EACCES, even for an own token in
+another unit or a valid foreign grant. Retail mapping through an empty unit is
+unmeasured. This preserves the existing `test_dmem` expectation. A nonempty fd
+unit can map another unit's grant, bounded by the found owner's capacity. This
+qualifies the sharing section's mmap rule; it does not restore a unit filter
+in token lookup or gap search.
+
+ASSUMED profile boundary: `sce_authinfo.c` emits one bounded
+`sce.authinfo census pid=... default title profile: /system...` line per exec
+image that resolves under `/system/` or `/system_ex/` and misses the policy
+table. It uses the backing vnode's jail-relative path, including through a
+sandbox view. File authinfo queries do not emit the census. The line uses
+`printf`, independently of the shared `sce_unsupported` per-call budget.
+
+Host validation executes the production handlers with a second unit's capacity
+set only in the double (`test_dmem_units`, `host/dmem_units.c`). It covers a
+unit-1 client mapping a unit-0 grant and a unit-0 client mapping a unit-1 grant,
+queries before grants, protection narrowing, revocation, jail isolation, own
+maps across units without shared marking, pooled EINVAL, empty-unit EACCES,
+disjoint tokens across units and aspaces, and Available/Allocate agreement
+while foreign, pooled and quarantined intervals occupy both units. Production
+init still gives capacity only to unit 0. The existing `test_dmem`,
+`test_dmem_share` and its seeded property cases are unchanged.
+
+## S0 READ audit (2026-11-02)
+
+READ only: decrypted PS4 11.00 userspace, title
+`/system/common/lib/libkernel.sprx`. Addresses below are module-relative virtual
+addresses, not file offsets. Method: LLVM disassembly of the executable load
+segment; enumerate references overlapping the result word, follow its consumers
+and the common mapping helper, and inspect SCE dynamic symbols and relocations.
+No retail kernel was opened or analysed. Only descriptions, addresses and NIDs
+are recorded here; no Sony bytes or disassembly are added to the repository.
+
+### Result word and complete reader inventory (READ)
+
+Verified: the once initializer at **libkernel.sprx@11.00 +0x16ff0** calls the
+586 wrapper **+0x1c50** at **+0x17117**, with argument -1, and stores its result
+at **+0x1711f** into the 32-bit word **+0x5803c**. The error comparison precedes
+the store; the error branch is **+0x17125**. There is one instruction writing
+the word and eleven instructions reading it. The word is not exported; no
+address-taking reference, absolute pointer to it or relocation addend naming it
+was found in this image.
+
+| Reader in libkernel.sprx@11.00 | Consumer and effect of container 1 (READ) |
+|---|---|
+| +0x17156 | Initializer compares with 0; branch +0x1715d skips selecting dmem0 as the default fd when the result is 1. |
+| +0x171a2 | Initializer compares with 1; branch +0x171a9 falls through to check the dmem1 open result and install that fd at +0x58038 (+0x171b4). |
+| +0x171ee | Initializer compares with 2; branch +0x171f5 skips selecting dmem2 as the default fd when the result is 1. All three fds are still opened; SIZE is issued only on the selected fd (+0x17210 to +0x17229). |
+| +0x17954 | `sceKernelMapDirectMemory` (+0x17920) passes the selected container to common helper +0x17990, call +0x1796f. |
+| +0x179eb | Common helper +0x17990 compares the cached result with 1; branch +0x17a01 selects the ordinary mmap path or the conditional 628 route described below. It tests the cached container, even when an internal caller supplied a different explicit container. |
+| +0x18588 | `sceKernelMapNamedDirectMemory` (+0x18540) passes the selected container to the same helper, call +0x185ac; naming follows only if mapping succeeds. |
+| +0x18b5e | `sceKernelDirectMemoryQuery` (+0x18b20) places the cached container in the ioctl argument (+0x18b73), and uses the default fd. No special container-1 branch. The kernel's existing argument-container == fd-unit check is compatible. |
+| +0x193a6 | `sceKernelMapDirectMemory2` (+0x19370), branch +0x193b2: any container other than 1 returns 0x8002002d locally. Container 1 may reach 628. |
+| +0x198b5 | The #M library export of `sceKernelMapDirectMemory` (+0x198a0) passes the cached container and forces flag 0x400 before calling +0x17990 at +0x198c6. This bypasses the helper's 628 route. |
+| +0x1991a | The #M library export of `sceKernelMapNamedDirectMemory` (+0x198e0) likewise forces flag 0x400 and calls +0x17990 at +0x1992b. |
+| +0x19bbb | Export NID `qtHOLtFWq7Y` (+0x19b40; name unresolved in the pinned name store) indexes the fd array +0x61580 with the cached container at +0x19be3 and maps through +0x125a0, call +0x19bec. Container 1 selects dmem1; no special comparison or new syscall. |
+
+### Container-1 branches and the indirect 628 route (READ)
+
+The special comparisons with 1 are **libkernel.sprx@11.00 +0x171a2**
+(default fd), **+0x179eb** (common mapping helper), and **+0x193a6**
+(MapDirectMemory2). The initializer's comparisons with 0 and 2 also change their
+outcomes when 586 changes from 0 to 1; all three are accounted for above.
+The other readers only propagate the selected container to an fd or ioctl.
+
+At **libkernel.sprx@11.00 +0x179eb to +0x17a66**, the common helper tail-calls
+MapDirectMemory2 when all these conditions hold:
+
+- the cached container is 1;
+- bit 0x2 of the word at +0x8e48c is clear (test +0x17a0a);
+- the token is outside [0x3000000000, 0x3020000000) (comparisons +0x17a1e
+  and +0x17a29);
+- input flag 0x400 is clear (test +0x17a2e);
+- the SDK version word at +0x617a0 is at least 0x02500000 (comparison +0x17a3e).
+
+It supplies memory type -1 at **+0x17a50**, then jumps at **+0x17a66**.
+There is no retry through 477 if MapDirectMemory2 fails: it is a tail-call.
+Consequently, the ordinary and named mapping APIs can reach 628 without any
+module importing MapDirectMemory2. `sceKernelInternalMapDirectMemory`
+(**+0x195d0**, call **+0x1961d**) and
+`sceKernelInternalMapNamedDirectMemory` (**+0x19640**, call **+0x1968d**)
+also enter this helper; its container-1 test still uses the cached result.
+The #M export variants listed above force 0x400, so they keep the 477 path.
+
+Inside **libkernel.sprx@11.00 +0x19370**, the non-1 branch at **+0x193b2**
+returns 0x8002002d. In container 1, the same bit at +0x8e48c can still refuse
+locally (**+0x193ca**, branch **+0x193ce**); validation failures return EINVAL.
+Otherwise **+0x1943a** calls wrapper **+0x20d0**, which issues **628**. The
+ordinary mapping arm instead calls **+0x125a0** at **+0x17bb4**, which routes to
+477, selecting dmem2 for the special token window and the supplied container's
+fd otherwise (**+0x17b61 to +0x17bae**). No other container-1-specific syscall
+route was found.
+
+### Title-loaded module imports (READ, with MEASURED census scope)
+
+The import NID is **`BQQniolj9tQ`**, verified against the export at
+**libkernel.sprx@11.00 +0x19370**. SCE symbol-table inspection found **no
+undefined import of this NID** in any of the **541 decrypted firmware userspace
+images** scanned: `.sprx`, `.prx`, `.elf`, `.self`, `.sexe` and `eboot.bin`
+under the local 11.00 userspace root (including `/system`, `/system_ex` and
+`/preinst`). The scan inspected dynamic symbol tables, not string occurrences
+or just DT_NEEDED. It includes all firmware modules in the **MEASURED**
+31-image title census in `tests/experiments/t3_dynlib_649_660.expected:7-67`.
+
+For the non-firmware part of that census, the local `exp-host`,
+`exp-host-authinfo`, `exp-host-t1lib` and `t4-exp-host` title packages were also
+checked: `eboot.bin`, `sce_module/libc.prx` and
+`sce_module/libSceFios2.prx` contain no such undefined import. These are local
+builds, not a claim that they are byte-identical to the historical console
+build. Their clear SELF containers were unpacked outside the repository with
+the SDK's `load_image` reader before inspecting symbols. This is an import
+census of the available images, not a claim about every commercial title or
+future dynamically resolved function.
+
+A relevant positive control is **libSceGnmDriver.sprx@11.00 +0xc098**, the
+relocation slot importing `sceKernelMapNamedDirectMemory`, whose title libkernel
+export is **+0x18540**. Thus the absence of a direct MapDirectMemory2 import
+does **not** remove the indirect 628 risk for title-loaded modules.
+
+**S0 verdict (READ): no unhandled container-1 branch other than the 628 route
+was found.** Default-fd selection and the Query container field are covered by
+the planned title profile and S1 sharing. **S3 must account for the indirect
+628 route from ordinary, named and internal direct-memory maps.** Returning
+EOPNOTSUPP from 628 preserves the old *explicit MapDirectMemory2* refusal; it
+does not preserve successful ordinary maps that previously used 477. There is
+no userspace fallback on that route. That limitation must be resolved or
+explicitly accepted before claiming the S3 flip preserves the ordinary mapping
+APIs.
+
+
+## S3 implementation and 628 READ layout (2026-11-02)
+
+The owner superseded accepted deviation (f) for S3: implement 628, since S0
+found no fallback for ordinary/named/internal title mappings. No retail kernel
+was opened. The following READ is from decrypted PS4 11.00 userspace
+`/system/common/lib/libkernel.sprx`; addresses are module-relative virtual
+addresses. No Sony bytes or disassembly are stored here.
+
+**READ, public wrapper versus syscall.** `sceKernelMapDirectMemory2` at
+**+0x19370** receives `(address_pointer, length, memory_type, prot, flags,
+direct_offset, alignment)`. The alignment is the public seventh argument,
+read at **+0x193d4**, checked for a power of two and 16 KiB granularity at
+**+0x193dd..+0x193fa**, raised to at least 16 KiB at
+**+0x193fc..+0x19407**, and converted to an exponent at
+**+0x1940b..+0x1941a**. Input flag bits 24 through 28 must be clear
+(**+0x193e4..+0x193ed**). The exponent must be at most 31
+(**+0x19415..+0x19418**). Zero alignment is accepted and selects 16 KiB.
+
+At **+0x1941d..+0x19437**, the call loads these six syscall arguments:
+
+| Syscall argument | Meaning | READ locator |
+|---|---|---|
+| 1 | Address value loaded from the caller's pointer | +0x1941d |
+| 2 | Length in bytes | +0x19421 |
+| 3 | Signed memory type | +0x19425 |
+| 4 | CPU/GPU protection word | +0x19428 |
+| 5 | Flags, including log2(alignment) in bits 31:24 | +0x1941a, +0x1942f..+0x19437 |
+| 6 | Direct-memory offset/token | +0x1942b |
+
+The call at **+0x1943a** reaches **+0x20d0**, the 628 syscall wrapper.
+There is no seventh syscall argument. The result is an address, written back
+to the caller's address pointer at **+0x19447** only on success. The ordinary
+mapping helper supplies memory type -1 at **+0x17a50** and tail-calls the
+public wrapper at **+0x17a66**. The wrapper checks and error conversion are
+userspace behavior; the kernel adapter does not duplicate pointer copyin or
+alignment conversion that has already happened.
+
+**ASSUMED kernel semantics.** 628 selects `sa->mem->unit`, implicitly maps
+shared direct backing, accepts type -1 or the same explicit types as 379,
+and records an explicit type without changing the backing object's cache
+mode. It uses 477's translation, GPU revoke, admission context, DIRECT metadata
+and failure reconciliation. Its fd-less backend calls the same
+`d_mmap_single` on the selected device and native `vm_mmap_object`; it never
+publishes a temporary process fd. Protections, unknown flags, original
+length/offset alignment, missing allocations, grants and VM errors follow
+477's direct-memory path. The existing private Sony bit is accepted as in
+477. Anonymous, stack and reservation requests are invalid for direct memory.
+No kernel-only retail error distinction has been measured.
+
+**MEASURED profile values; ASSUMED selection boundary.** The two immutable
+rows, the exec hook after `sce_authinfo_exec`, fork copying, closed-unit
+checks and selected-unit consumers implement the S3 design above. The
+`flex_charge` policy is true for TITLE, but S3 does not charge mappings;
+`flex_charged` remains zero until S5. SERVICE still supplies lazy/pre-exec
+state. 609, token windows, mlock_avail, residency and OID width keep their
+pre-S3 behavior. The title guest table now expects 448 MiB and unit 1 with
+4.5 GiB; SERVICE retains its payload-derived values.
+
+**ASSUMED host policy, owner decision 2026-11-02.** The Orbis runner defaults
+to `MEM=8G` when its selected, staged title group will run. The SysCore
+explorer defaults to `MEM=8G` for `--title-app` or `--launch-title`, including
+its opgpu shared RAM backend. Explicit MEM settings are preserved and other
+runs default to 4G.
+
+Host coverage executes production profile preconditions, SERVICE defaults,
+TITLE capacities and untouched ioctl canaries, 586, fork copy/RFMEM, 628
+metadata/type/alignment/error behavior, uncharged S3 maps and selected-unit
+blockpool/codec/scanin consumers. Guest coverage checks 628/477 coherent
+aliases and 572's direct token and explicit type with the existing 72-byte
+query ABI. It compiles with the gate's freestanding flags; a VM boot is still
+needed to validate real residency and placement.
+
+## S5 implementation (2026-11-02)
+
+**MEASURED rules implemented:** TITLE flexible maps charge the full rounded
+length before touch, SYSTEM is exempt, exhaustion returns EINVAL without a VM
+change, munmap refunds the removed length, FIXED replacement is net zero and
+MADV_FREE/reads/writes/mlock do not change the ledger. Evidence remains the T4
+console register above; host doubles do not establish new retail facts.
+
+**ASSUMED classification and admission:** the translated MAP_ANON class,
+excluding MAP_GUARD and SYSTEM, includes raw PRIVATE/SHARED, PROT_NONE, GPU
+flexible maps and converted MAP_STACK. Exact fits and FIXED admission net of
+charged overlap are admitted. SERVICE retains its uncharged anonymous path.
+Kernel-internal loader and stack mappings are outside 477, so the accepted
+missing entry charge and lazy residency deviations remain.
+
+The ledger is the sum of charged disjoint metadata records under the existing
+aspace lock. Admission follows GPU revoke, whose round trip may drop that lock;
+there is no lock drop between admission and record insertion. Successful maps
+remove replaced metadata before charging/inserting the new record. The sole
+refund operation is in `sce_mmap_metadata_remove`, including failed destructive
+FIXED reconciliation and revoke. Splits copy the charged flag. Refusals log
+requested bytes, live charge, limit and original prot/flags once per process,
+using a dedicated atomic flag instead of the shared `sce_unsupported` budget.
+
+**READ sysctl wrapper contract:** `mlock_avail` returns eight raw bytes through
+the same Sony adapter mechanism as `mlock_total`; the userspace wrapper retains
+its 1 MiB subtraction and floor. TITLE reads total minus the locked ledger.
+SERVICE reads still return ENOENT until S7 (ASSUMED transitional policy).
+Adapter-private two-int OIDs remain until S7.
+
+**Proposed ADR-013 amendment (ASSUMED, accepted T4 design):** the immutable
+memory profile and flexible ledger belong to class-1 aspace state. RFMEM shares
+them. A copying fork copies charged records, recomputes their total and asserts
+that it matches the parent's ledger; parent and child then have independent
+limits. Live direct allocations and pool reservations still refuse copying
+fork. This slice does not edit the ADR or architecture chapters.
+
+Host checks execute production mmap/removal/split/reconcile/revoke and fork
+copy paths, net admission at the limit, concurrent last-page admission, a
+competing charge during GPU revoke, direct FIXED refunds, sysctl widths and raw
+values, and a 1600-step property sequence with seed `0x5f1e2026` against an
+independent per-page model. Guest `sysctl_sony` checks title charge/refund deltas
+and over-budget/exact-fit admission; `fork_orbis` checks copied and independent
+charges. The loop title host expectation now requires a successful available
+query, while retaining an injected-error case. Guest images compile with the
+gate flags; WITNESS/INVARIANTS header checks and contracts pass. VM execution,
+the title gate and an S24 boot have not been run for this slice.
+
+Validation: all 110 focused unittest cases pass, including the changed harness
+and its scanin consumer. The wider Orbis host suite passes 1063 cases with 10
+skips when excluding the unchanged `test_gate` module. Initial full discovery
+hit 12 gate-harness failures because its temporary repository omits the script
+for the existing `keys` step; its scanin duplicate-helper error was fixed and
+rerun successfully. The loop runtime passes 40 ASan/UBSan scenarios. Both changed
+guest images compile and link with `build.IMAGE_CFLAGS`; contracts and
+`git diff --check` pass. No real full gate, commit or beads change was made.
+
+## S8 VM retail oracle (2026-11-02)
+
+`tests/orbis/title_guest.py` now runs all six T4 probes as ordinary TMPS10054
+titles in group `title`, through the same firmware swap, jail launch, bounded
+wait, tracing and cleanup as the T3 probes. Each experiment starts a new host
+process. The existing host CMake glob compiles all six sources and generates
+their selection table; no second probe runner or VM hook is added. Inputs
+remain `OP_PS4_FW` and `ORBIS_KIT_DIR` (or a freshly rebuilt `OP_TITLE_APP`).
+Title runs default to 8 GiB through the existing runner policy.
+
+The oracle is `tests/orbis/t4_memory_guest.py`. It compares the complete ordered
+log against `tests/experiments/<probe>.expected`, requiring exactly one host
+completion at the end and allowing only the existing resolver diagnostics.
+Missing, extra, duplicated and reordered rows fail. The retail records remain
+unchanged. Every unmasked value, including success/error codes, carry, firmware,
+container, sizes, types, protections, explicit names, poison words and guards,
+must match exactly. The observed retail `flex_charge` cleanup result is 0,
+because retail munlock returned EINVAL; this is retained, with a coupled VM
+alternate described below. A T4 record missing from the checkout is an error.
+
+Every applied mask is printed. Every observed known divergence is printed with
+its bead, original record line, actual row and retail row. Artifacts under
+`<out>/runs/title-<probe>/` retain `opexp.log`, trace, kernel log and step, plus
+`retail-oracle.txt` containing masks, divergences and failures. Known divergences
+are exact alternate replies with mandatory rows, rather than SKIPs or arbitrary
+regex wildcards. A retail reply also passes, so fixing a deferred behavior does
+not require continuing the old deviation.
+
+Record locators below omit `t4_` and `.expected`. Accepted-deviation letters
+refer to the design above. Build/placement values and the unsettled reuse
+observation have no applicable (a)-(g) letter; their permission is the S8
+normalization rule and the evidence register, not an invented ABI waiver.
+
+| Mask | Record lines | Scope and justification |
+|---|---|---|
+| `BUILD_STAMP` | all, 2 | Build identity, no deviation letter: accept only the existing validated commit-stamp grammar; package and title remain exact. |
+| `DESCRIPTOR` | ctx 12/15/18; alloc, alias, vq_bytes 5 | Open-file placement, no deviation letter: successful nonnegative descriptors only; path, result carry and all close results remain exact. |
+| `TOKEN_PLACEMENT` | alloc 7/9/25/77/231-282; alias 8/151; vq_bytes 12 | Occupancy-dependent placement, no deviation letter: bind returned allocations and observed gaps; translate subsequent references and derived search bounds. Fixed search inputs, lengths, alignment, capacity, end-exclusive fits and token-minus-S remain exact. Check bounds/alignment and reject overlaps with live owned allocations. Available tail gaps must still reach the search end; gap sizes reflect placement rather than a changed capacity. |
+| `VA_PLACEMENT` | alias 9-22; vq_bytes 13-74; flex_charge 16/21; flex_refund 16/58/78-85 | VM placement, no deviation letter: bind successful map addresses and translate queries, wire bounds and offsets from those bindings. Successful addresses must be nonzero and page aligned. The stack sample may relocate with its measured bounds. Query lengths, direct offsets, flags, types and FIXED requested/returned identity remain exact. |
+| `ANON_DEFAULT_NAME` | vq_bytes 16/57; alias 13 | S8 default-name allowance, no deviation letter: only the `anon:` default name bytes at wire offsets 33-63 are normalized. Accept an empty VM default or `anon:` plus exactly twelve hex digits and NUL padding. Byte 32 flags, byte 64, explicit 588 names and all other padding stay exact. |
+| `ENTRY_CHARGE` | ctx 8; flex_charge 11-13, 16-205, 212-535; flex_refund 8-10 and later snapshots | **(b)** Missing retail entry charge: one page-aligned raw entry baseline between retail `0x1b578000` and 448 MiB. Recompute every raw balance and wrapper value from the measured operations and this baseline, preserving all charge/refund/FIXED/SYSTEM/MADV_FREE deltas. At exactly 448 MiB, clone one measured success and cleanup block for map 28; the following refusal must still be EINVAL. Arbitrary repeated or missing blocks fail. |
+| `LAZY_RESIDENCY` | flex_charge 21/222 and other mincore rows; flex_refund 58/60/84/86 | **(c)** Only successful mincore `nonzero` counts may range from 0 to the exact entry count. Return codes, vector width, unchanged count, validity and guards remain exact, including ENOMEM on unmapped ranges. |
+| `MADV_FREE_CONTENT` | flex_refund 59 | **(d)** Allow loss of content before retouch under host pressure: `0 <= pattern-5a <= nonzero <= 1024`. Counts of pages, address and stage remain exact. FIXED fresh-zero samples (85) are asserted. |
+| `UNSETTLED_REUSE` | alias 159 | The register explicitly leaves content after cross-type reuse unsettled, conflicting with D6; no deviation letter. Only the two sampled byte values vary. Token identity (`same`), seeded state and sample offsets remain exact. |
+
+**READ userspace clarification for the exact-fit edge:** decrypted PS4 11.00
+`/system/common/lib/libkernel.sprx`, wrapper at **+0x19070**, specifically
+**+0x190c2..+0x190d8**, clamps raw availability to at least 1 MiB, subtracts
+1 MiB, then floors to MiB. Thus raw zero yields wrapper zero, rather than an
+unsigned underflow. The oracle and the independent exact-fit fixture include
+this case. No Sony bytes or disassembly are stored here; no retail kernel was
+read.
+
+Known divergences on the S1-S5 base (these are not accepted-deviation masks):
+
+| Entry | Evidence and bounded current VM alternative | Bead |
+|---|---|---|
+| `S7_OID_WIDTH` | ctx 5/7; flex_charge 12 and repetitions; flex_refund 9 and repetitions: name2oid is 8 bytes instead of 12, with success and intact guards. Value reads must still be exactly 8 bytes. | `op-gf6.7.11` (S7) |
+| `DIRECT_RUN_OR_NEXT` | alloc 11-340: current GetType/Query returns the containing allocation instead of the adjacent same-type run; flag-1 next search can choose a different run. Only the exact live owned allocation's bounds are accepted as the alternate; errors, token input, type and padding stay asserted. | `op-gf6.7.14` |
+| `VQ_SIZE_OR_KIND`, `VQ_UNWRITTEN_REPLY` | vq_bytes query groups: sizes 64/80/128 return EINVAL; at size 72 flexible/SYSTEM/stack return EOPNOTSUPP. An alternate error requires every dumped output word to retain poison, with guards/tails intact. Each differing header and reply row is reported, rather than dropping an unsupported group. | `op-gf6.7.15` |
+| `VQ_RESERVATION_FLAGS` | vq_bytes 306-345 and hole-next groups: size-72 reservations return flag 0x01 instead of 0x00. Only that flag differs after placement/default-name normalization; range, protection/type and padding stay asserted. | `op-gf6.7.15` |
+| `TITLE_MUNLOCK`, `MUNLOCK_CLEANUP` | flex_charge 577/629: VM munlock succeeds; retail returns EINVAL and therefore sets cleanup-ok 0. VM cleanup-ok 1 is accepted only together with that successful munlock, and both differences are reported. All ledger deltas stay exact. | `op-gf6.7.17` |
+
+**S6/S7 service coverage remains pending:** unit-0 windows are `op-gf6.7.10`
+(S6), and service budget-derived total/availability plus three-int OIDs are
+`op-gf6.7.11` (S7). The six retail records are ordinary title records, contain
+no service-context values, and therefore cannot validate those service values.
+No title record is relabeled as service evidence, and no service answer is
+masked by this oracle. Accepted deviation **(g)** remains the design's separate
+service assumption. Existing parent `op-gf6.7` scopes the other deferred retail
+behaviors; no new child IDs were invented and no beads were changed.
+
+The register's profile and flexible-ledger rules now have title-oracle coverage
+on top of S3/S5. This is not a claim that all register rows are implemented:
+the explicit divergences above remain. Deviation (f) was superseded by S3's
+628 implementation; there is no 628 refusal mask. Architecture/ADR closure is
+left to the supervisor, as required for workers.
+
+Validation: `PYTHONPATH=tests/orbis python3 -m unittest test_t4_memory test_title
+test_np_startup test_npdeps_calibration test_preload_param test_dynlib599`
+passes 65 tests with one existing skip (`NPDEPS_BUILD` is unset). These include
+all six unmodified records, the full current-VM 572 response matrix, named-mask
+mutations, rejection of unmasked ABI/canary changes, a zero-entry-charge exact
+fit with map 28 and its refund, and title-gate execution/report artifacts.
+`git diff --check` passes.
+
+The VM title gate was not run: the shared object directory has an existing
+`image.lock`, process inspection is denied in this sandbox, and rebuilding a
+current S5 kernel/image requires writes outside its allowed roots. No shared
+lock/image was changed or stale image claimed as current. From this worktree,
+with the shared gate available, the exact partial gate command is:
+
+```sh
+OP_PS4_FW="$HOME/src/orbkit-dev/obj/ps4fw-11.00/11.00" \
+ORBIS_KIT_DIR="$HOME/src/orbis-ports/orbis-porting-kit" \
+OP_TITLE_REQUIRED=1 MEM=8G tools/check.sh orbis --only title
+```
+
+A passing partial gate returns 5 by policy. No full gate, commit, kernel edit,
+architecture/ADR edit or beads change was made by S8.
+
+
+## Post-S8 regression, fork admission and op-gf6.7.13 fixes (2026-11-02)
+
+**READ, S3 regression root cause.** The supplied gate log
+`obj/check/20261102-144636/orbis.log:66-110` fails TITLE lifetime checks and,
+with a SERVICE owner, the unlisted TITLE peer's query-bearing phases. The
+supplied S2/S3 bisect logs record a pass at `9adaced4` and failure at S3
+`209d16b2` (rebased `7c4c4586`). These are guest observations, not retail
+measurements. Source inspection finds that the guest's `query()` left
+`sce_dmem_query_args.container` zero while `dmem_select()` correctly reopened
+586's selected unit, including in `exec_child()` and `life_worker()`.
+`sce_dmem_ioctl` requires Query's container to equal `dev2unit(dev)` before its
+jail-wide token lookup. S2 selected unit 0 for both profiles and concealed
+this mismatch; S3 selects unit 1 for TITLE, so Query returns EINVAL instead of
+the expected success/EACCES. In the lifecycle case the worker reports failure
+before the owner-exit/exec handshake can complete. In later share phases a
+failed query prevents the sentinel write, causing dependent coherence checks
+to fail as well.
+
+**ASSUMED design boundary, unchanged:** a title cannot issue its own ioctl or
+mmap through closed dmem0, even using an inherited descriptor. The cross-profile
+sharing section requires a peer to use its own selected fd for a foreign token.
+GetType/Query/mmap resolve foreign pools globally; map-time grants remain keyed
+by PID and image identity, not by the accessing fd's unit. The guest now supplies
+its selected unit in every Query, rather than changing kernel policy or any
+measured error, lifetime, coherence, grant or cleanup check. Host tests execute
+the actual guest helper against the production dispatcher for TITLE/TITLE,
+SERVICE/TITLE and TITLE/SERVICE; wrong-container queries still fail. They also
+retain closed-dmem0 rejection despite a valid foreign grant and denial after a
+same-PID image change. The exec helpers already selected fresh fds; no stale-fd
+rerouting fix was needed.
+
+**READ, fork race correction.** A successful `sce_aspace_fork_wait()` can drop
+the aspace lock. A GPU submit can re-pin a revoked range before the waiter
+reacquires that lock. 477 FIXED, 73, 74/379, blockpool map/unmap, direct Release
+and scanout now loop over revoke, check `fork_copies` while locked, and wait
+only if closed. After any gate wait they repeat revoke before mutation. Direct
+Release repeats the whole object sweep. `orbis_gc_forward_flip` rechecks the
+fork gate after every `gcsubmit` sleep and rechecks GPU contention after a fork
+gate sleep before setting `gpu_busy`. `sce_fork` retains the second
+`sce_fork_memory_busy` check after its own revoke.
+
+Host race tests inject a fork during revoke and a GPU re-pin before the gate
+wait returns, requiring revoke/wait/revoke and unchanged fork snapshots. They
+cover EINTR/ERESTART without mutation, both direct object types, both blockpool
+operations, and production scanout/GC submit. Submit cases cover gpu_busy,
+gpu_changing, another contender during the fork wait and interrupted admission.
+These host doubles establish source behavior, not retail scheduling facts.
+
+**MEASURED behavior implemented, op-gf6.7.13:** T4 alloc 242/289/344 requires
+ENOMEM with the complete Available output untouched when no gap fits. T4 alias
+146/148 requires ordinary Release without a live owned overlap to return zero
+without GPU revoke, VM removal, allocator or retained-foreign-backing changes.
+**ASSUMED:** malformed/out-of-capacity ranges and partial coverage retain their
+previous errors; CheckedRelease still requires complete live coverage. T4 alias
+24-93 (including 66/80) requires 643 modes 0..4 to succeed without affecting
+aliases. Contracts and guest/host checks follow these rules. The S8 oracle now
+requires these retail replies exactly; the three corresponding known-divergence
+rows and alternate responses have been removed. Retail records are unchanged.
+
+
+Validation for these fixes: 254 Python unittest cases across the affected and
+consumer modules pass with one existing skip (`NPDEPS_BUILD` is unset):
+
+```sh
+PYTHONPATH=tests/orbis:tools/contracts python3 -m unittest \
+  test_dmem test_dmem_share test_dmem_units test_mmap_bits \
+  test_dmem_lifecycle test_dmem_select test_gc_admission test_gc_boot \
+  test_gc_exports test_gc_scanout test_scanin test_fork test_fork_guest \
+  test_t4_memory test_title test_np_startup test_npdeps_calibration \
+  test_preload_param test_dynlib599 test_contracts test_dce_exec test_opgpu_events
+```
+
+The modules were run in two batches (169 with the skip, then 85). Header syntax
+checks include the modified dmem/VM/fork/blockpool/GC code with FreeBSD headers,
+WITNESS and INVARIANTS. Explicit compile/link checks using `build.IMAGE_CFLAGS`
+pass for `dmem`, `dmem_share`, `dmem_gpu`, `mmap_bits`, `gc_boot`, `scanin`,
+`fork_orbis`, `dmem_native` and `dmem_driver`. Temporary regression controls
+restore the old zero-container guest helper, VM revoke/wait, scanout revoke/wait
+or GC submit admission; each is rejected by the new host assertions.
+`python3 tools/contracts/contracts.py check` and `git diff --check` pass.
+No supervisor gate or VM execution was run; no commit, beads mutation,
+architecture/ADR edit or retail-kernel read was made.

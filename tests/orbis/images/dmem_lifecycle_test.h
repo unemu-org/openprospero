@@ -1,3 +1,4 @@
+#include "dmem_select.h"
 /* Real fork/exec/exit regressions; all IPC waits are bounded by packet(). */
 static int life_report[2],life_go[2],life_token[2],life_ack[2],life_wait[2];
 static i64 life_gc;
@@ -13,14 +14,15 @@ static int life_worker(void *unused) {
     (void)unused;
     struct packet p={0};
     if(!packet(life_token[0],&p,0)) return 1;
-    i64 fd=S(5,"/dev/dmem0",2,0),va=C(477,0,L,0x33,1,fd,p.token);
-    int ok=success(va)&&vq(va,p.token,0x33)&&query(fd,p.token,1);
+    struct dmem_selection selected;
+    i64 fd=dmem_select(&selected,&failed),va=C(477,0,L,0x33,1,fd,p.token);
+    int ok=success(va)&&vq(va,p.token,0x33)&&query(fd,selected.unit,p.token,1);
     if(ok) ok=*(volatile u64 *)va==0x13579bdf;
     p.ok=ok;
     if(!packet(life_report[1],&p,1)||!packet(life_ack[1],&p,1)) return 2;
     if(!packet(life_go[0],&p,0)) return 3;
     /* gc still pins the old owner's aspace; only live VM views survive. */
-    ok &= success(S(92,life_gc,1,0))&&query(fd,p.token,0);
+    ok &= success(S(92,life_gc,1,0))&&query(fd,selected.unit,p.token,0);
     i64 fresh=C(477,0,L,0x33,1,fd,p.token);
     int denied=error(fresh,13);
     if(!denied&&success(fresh)) S(73,fresh,L,0);
@@ -44,8 +46,9 @@ static int life_owner(void *unused) {
     if(!success(life_gc)) return 1;
     i64 pid=fork_child(2,0,life_stack+sizeof(life_stack),life_worker,0);
     if(pid<=0) return 2;
-    i64 fd=S(5,"/dev/dmem0",2,0);
-    struct sce_dmem_alloc_args a={0,SCE_DMEM_CAPACITY,L,L,3,0};
+    struct dmem_selection selected;
+    i64 fd=dmem_select(&selected,&failed);
+    struct sce_dmem_alloc_args a={0,selected.capacity,L,L,3,0};
     if(!success(S(54,fd,SCE_DMEM_ALLOCATE,&a))) return 3;
     i64 va=C(477,0,L,0x33,1,fd,a.start);
     if(!success(va)) return 4;
@@ -100,8 +103,9 @@ static int life_grant_race(void) {
     i64 pid=fork_child(2,0,life_stack+sizeof(life_stack),life_race_child,0);
     struct packet p={0};
     int ok=pid>0&&packet(life_report[0],&p,0)&&p.ok;
-    i64 fd=S(5,"/dev/dmem0",2,0);
-    struct sce_dmem_alloc_args a={0,SCE_DMEM_CAPACITY,L,L,3,0};
+    struct dmem_selection selected;
+    i64 fd=dmem_select(&selected,&failed);
+    struct sce_dmem_alloc_args a={0,selected.capacity,L,L,3,0};
     ok &= success(S(54,fd,SCE_DMEM_ALLOCATE,&a));
     struct sce_dmem_protect_args grant={a.start,L,pid,0x33};
     for(unsigned i=0;ok&&i<SCE_DMEM_GRANTS+8;i++) {

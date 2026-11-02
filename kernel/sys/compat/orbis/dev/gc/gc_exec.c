@@ -382,6 +382,7 @@ gc_matches(struct gc_export *r, uint64_t start, uint64_t end,
 /* All callers enter with sa xlocked. gpu_changing closes admission while the
  * lock is dropped, and waiters recheck under that lock. Unrelated CPU mmap
  * need not wait for gpu_busy. A changed subrange invalidates its cached extent.
+ * Count every lock drop so multi-object/range callers can restart their sweep.
  * On any unconfirmed revoke keep the pages and fail closed for this aspace. */
 static int
 gc_revoke(struct sce_aspace *sa, uint64_t start, uint64_t end, uint32_t ctx,
@@ -404,12 +405,15 @@ retry:
 	if (r == NULL && !(start == 0 && end == UINT64_MAX && sa->gpu_busy))
 		return (0); /* unrelated mmap/protect can pass an in-flight revoke */
 	if (sa->gpu_changing != NULL) {
+		sa->gpu_revoke_drops++;
 		(void)sx_sleep(sa, &sa->lock, 0, "gcchange", 0);
 		goto retry;
 	}
 	sa->gpu_changing = curthread;
-	while (sa->gpu_busy)
+	while (sa->gpu_busy) {
+		sa->gpu_revoke_drops++;
 		(void)sx_sleep(sa, &sa->lock, 0, "gcrevoke", 0);
+	}
 	for (link = &sa->gpu_exports; (r = *link) != NULL;) {
 		if (!gc_matches(r, start, end, ctx, object)) {
 			link = &r->next; continue;
@@ -425,6 +429,7 @@ retry:
 		*link = r->next; r->next = list; list = r;
 	}
 	sa->gpu_revoking = list;
+	sa->gpu_revoke_drops++;
 	sx_xunlock(&sa->lock);
 	for (r = list; r != NULL; r = r->next) if (r->exported != 0) {
 		u.ctx = r->ctx; u.va = r->va; u.size = r->exported;
@@ -556,7 +561,14 @@ orbis_gpu_scanout(struct thread *td, uint64_t va, uint64_t size)
 		if (r->ctx == sp->gpu_context && (r->attr & 0x10) == 0 &&
 		    trunc_page(va) < r->va + r->size && r->va < round_page(va + size)) break;
 	if (r != NULL) {
-		error = gc_revoke(sa, trunc_page(va), round_page(va + size), sp->gpu_context, NULL);
+		for (;;) {
+			error = gc_revoke(sa, trunc_page(va), round_page(va + size), sp->gpu_context, NULL);
+			if (error != 0 || sa->fork_copies == 0)
+				break;
+			error = sce_aspace_fork_wait(sa);
+			if (error != 0)
+				break;
+		}
 		if (error != 0) { sx_xunlock(&sa->lock); return (error); }
 	}
 	sa->gpu_busy = true;
@@ -608,7 +620,12 @@ orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ibs, unsigned
 	orbis_graphics_leave();
 	error = sce_aspace_xlock(sa);
 	if (error != 0) { orbis_graphics_enter(); return (error); }
-	while (sa->gpu_busy || sa->gpu_changing != NULL) {
+	for (;;) {
+		/* Either wait can drop the lock: recheck both gates before pinning. */
+		error = sce_aspace_fork_wait(sa);
+		if (error != 0) { sx_xunlock(&sa->lock); orbis_graphics_enter(); return (error); }
+		if (!sa->gpu_busy && sa->gpu_changing == NULL)
+			break;
 		error = sx_sleep(sa, &sa->lock, PCATCH, "gcsubmit", 0);
 		if (error != 0) { sx_xunlock(&sa->lock); orbis_graphics_enter(); return (error); }
 	}

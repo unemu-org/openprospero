@@ -5,9 +5,13 @@ static struct sce_proc *ps(void) { return sce_proc_get(&parent); }
 static struct sce_proc *cs(void) { return sce_proc_get(&child); }
 static void seed(void) {
  struct sce_proc *sp=ps(); struct sce_aspace *sa=sp->aspace;
+ assert(sa->mem->unit==0 && sa->mem->flex_total==(768ULL<<20));
+ sx_xlock(&sa->lock);sce_dmem_profile(sa,true);sx_xunlock(&sa->lock);
+ assert(sa->mem->unit==1 && sa->dmem[1].capacity==0x120000000ULL);
  assert(sp->title && sp->dmem_identity); /* lazy state has no broker privilege */
  memset(&sp->authinfo,0xa7,sizeof(sp->authinfo));
  memset(sp->appinfo,0x32,sizeof(sp->appinfo));
+ sp->flex_logged=1;
  sp->launch.last_state=7; sp->launch.active=9;
  sp->launch.zero_seen=true; sp->launch.zero_mode=3; sp->launch_logged=31;
  strcpy(sp->sandbox_word,"yqDfRmVrtg");
@@ -36,6 +40,7 @@ static void seed(void) {
  stat->module.name=""; stat->unloaded=true; TAILQ_INSERT_TAIL(&sa->objs,stat,link);
  struct sce_mmap_attr *a=malloc(sizeof(*a),2,M_WAITOK|M_ZERO);
  a->start=0x8000; a->end=0xc000; a->gpu_prot=0x30; strcpy(a->name,"own-heap");
+ a->charged=true; a->kind=SCE_MMAP_FLEXIBLE; sa->flex_charged=0x4000;
  TAILQ_INSERT_TAIL(&sa->mmap_attrs,a,link);
  struct thread td={.td_proc=&parent};
  struct orbis_namedobj_create_args named={"own-handle",123,1};
@@ -53,6 +58,7 @@ static void identity(void) {
  assert(!memcmp(&cs()->authinfo,&ps()->authinfo,sizeof(ps()->authinfo)));
  assert(!memcmp(cs()->appinfo,ps()->appinfo,sizeof(ps()->appinfo)));
  assert(!cs()->ipmi && !cs()->evf && !cs()->sema && !cs()->net_p2p_seed_set);
+ assert(!cs()->flex_logged && ps()->flex_logged==1);
  assert(!cs()->launch.last_state && !cs()->launch.active && !cs()->launch.zero_seen && !cs()->launch_logged);
  assert(ps()->launch.last_state==7 && ps()->launch.active==9 && ps()->launch.zero_seen);
  assert(TAILQ_EMPTY(&cs()->namedobjs.objects));
@@ -60,6 +66,12 @@ static void identity(void) {
 }
 static void copied(void) {
  struct sce_aspace *a=ps()->aspace,*b=cs()->aspace;
+ assert(a->mem==b->mem && b->mem->unit==1 && !b->dmem[0].capacity);
+ assert(b->dmem[1].capacity==a->dmem[1].capacity);
+ assert(a->flex_charged==0x4000 && b->flex_charged==a->flex_charged);
+ assert(TAILQ_FIRST(&b->mmap_attrs)->charged);
+ b->flex_charged=0; TAILQ_FIRST(&b->mmap_attrs)->charged=false;
+ assert(a->flex_charged==0x4000 && TAILQ_FIRST(&a->mmap_attrs)->charged);
  assert(a!=b && a->refs==1 && b->refs==1 && !b->fork_copies);
  assert(b->next_handle==90 && b->next_tls_index==6 && b->static_tls_size==123);
  assert(b->static_tls_align==64 && b->startup_done && b->startup_error==7);
@@ -96,19 +108,45 @@ static void wait_for_blocked_mutator(void) {
  /* Gate wait dropped sx: fork1 can reach the eventhandler. */
  assert(ps()->aspace->next_handle==90);
 }
+/* Deterministic peer allocation/expand while fork's revoke drops sa->lock. */
+static struct sce_dmem_allocation revoke_allocation;
+static bool revoke_pool;
+static void allocate_during_revoke(struct sce_aspace *sa) {
+ assert(!sce_aspace_xlock(sa));
+ TAILQ_INSERT_TAIL(&sa->dmem[1].allocations,&revoke_allocation,link);
+ if(revoke_pool) sa->bpool.total=0x10000;
+ sx_xunlock(&sa->lock);
+}
+static void fork_revalidates_memory(void) {
+ int before=calls, oldlogs=logs;
+ during_revoke=allocate_during_revoke;
+ for(int pool=0;pool<2;pool++) {
+  revoke_pool=pool;
+  assert(sys_orbis_fork(&parent_td,NULL)==EBUSY);
+  assert(!sce_locked && calls==before && !child.p_emuldata);
+  assert(!ps()->aspace->fork_copies && logs==++oldlogs);
+  TAILQ_REMOVE(&ps()->aspace->dmem[1].allocations,&revoke_allocation,link);
+  ps()->aspace->bpool.total=0;
+ }
+ during_revoke=NULL;
+}
 int main(void) {
  assert(!sce_fork_load());
  for(int cycle=0;cycle<100;cycle++) {
   seed();
+  fork_revalidates_memory();
   assert(!sys_orbis_fork(&parent_td,NULL)); identity(); copied();
   assert(!ps()->aspace->fork_copies); sce_proc_free(&child);
   struct orbis_rfork_args rf={RFPROC|RFMEM|RFCFDG};
   assert(!sys_orbis_rfork(&parent_td,&rf)); identity();
   assert(cs()->aspace==ps()->aspace && ps()->aspace->refs==2);
+  assert(cs()->aspace->mem==ps()->aspace->mem && cs()->aspace->mem->unit==1);
+  assert(cs()->aspace->flex_charged==0x4000);
   PROC_LOCK(&child); struct sce_proc *old=sce_proc_hold(&child); PROC_UNLOCK(&child);
   sce_proc_free(&child); assert(ps()->aspace->refs==2);
   assert(sce_proc_get(&child)->aspace!=ps()->aspace); /* exec new image */
   assert(sce_proc_get(&child)->sandbox_path[0]==0);
+  assert(sce_proc_get(&child)->aspace->mem->unit==0);
   sce_proc_release(old); assert(ps()->aspace->refs==1); sce_proc_free(&child);
   fork_error=ENOMEM; assert(sys_orbis_fork(&parent_td,NULL)==ENOMEM);
   assert(!ps()->aspace->fork_copies && !child.p_emuldata); fork_error=0;

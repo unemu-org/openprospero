@@ -31,6 +31,15 @@ struct orbis_virtual_query_args { const void *addr; int flags; void *info; size_
     s += (REPO/'kernel/sys/compat/sce/sce_vm_query.h').read_text()
     for name in ('sce_dmem_batch.c', 'sce_vm_query.c'):
         s += re.sub(r'^#include .*\n', '', (REPO/'kernel/sys/compat/sce'/name).read_text(), flags=re.M)
+    # Execute the actual guest query helper against the production dispatcher.
+    # The small host allocation keeps this test independent of guest VM sizing.
+    guest = (REPO / 'tests/orbis/images/dmem_share.c').read_text()
+    query = guest[guest.index('static int query('):guest.index('static i64 batch(')]
+    query = query.replace('static int query(', 'static int guest_query(')
+    query = query.replace('i64', 'int64_t').replace('u64', 'uint64_t')
+    s += '#define S(n,fd,cmd,data) dio(fd,cmd,data)\n#define L 0x8000\n'
+    s += '#define success(n) ((n)==0)\n#define error(n,e) ((n)==(e))\n' + query
+    s += '#undef S\n#undef L\n#undef success\n#undef error\n'
     return s + (REPO/'tests/orbis/host/dmem_share.c').read_text()
 
 

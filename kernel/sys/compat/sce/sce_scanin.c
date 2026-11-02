@@ -220,7 +220,8 @@ sce_scanin_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 		}
 		error = sce_scanin_validate(buffers);
 		if (error == 0)
-			error = sce_dmem_register(td, 0, buffers->token, buffers->len,
+			error = sce_dmem_register(td, file->owner->aspace->mem->unit,
+			    buffers->token, buffers->len,
 			    buffers->primary[0], 3, &file->registration);
 		break;
 	case SCE_SCANIN_UNREGISTER:

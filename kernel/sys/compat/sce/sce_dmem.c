@@ -14,6 +14,7 @@
 #include <sys/malloc.h>
 #include <sys/mman.h>
 #include <sys/proc.h>
+#include <sys/resourcevar.h>
 #include <sys/rwlock.h>
 #include <sys/sx.h>
 #include <sys/syscallsubr.h>
@@ -22,6 +23,7 @@
 #include <sys/ucred.h>
 #include <sys/vnode.h>
 #include <vm/vm.h>
+#include <vm/vm_extern.h>
 #include <vm/pmap.h>
 #include <vm/vm_object.h>
 #include <vm/vm_map.h>
@@ -48,6 +50,15 @@ SX_SYSINIT(sce_dmem_lock, &sce_dmem_lock, "sce dmem registry");
 static TAILQ_HEAD(, sce_dmem_pool) sce_dmem_pools =
     TAILQ_HEAD_INITIALIZER(sce_dmem_pools);
 static uint64_t sce_dmem_next_image;
+
+/* MEASURED payload D1/B1/B2; ASSUMED for listed services and empty units. */
+static const struct sce_mem_profile sce_mem_service =
+    { 0, { SCE_DMEM_CAPACITY, 0, 0 }, 0, 768ULL << 20, false };
+/* MEASURED t4_dmem_ctx 5-6,9,12-19 and t4_flex_charge/refund.
+ * Only SIZE's dmem0 EPERM is measured; other ioctl/mmap denials are ASSUMED.
+ * flex_charge describes the profile; S3 does not yet charge mappings. */
+static const struct sce_mem_profile sce_mem_title =
+    { 1, { 0, 0x120000000ULL, 0 }, 1u << 0, 0x1c000000ULL, true };
 
 uint64_t
 sce_dmem_identity(void)
@@ -127,16 +138,39 @@ sce_dmem_init(struct sce_aspace *sa)
 	uint64_t image;
 	int i;
 
+	sa->mem = &sce_mem_service;
 	image = sce_dmem_identity();
 	sx_xlock(&sce_dmem_lock);
 	for (i = 0; i < SCE_DMEM_UNITS; i++) {
 		TAILQ_INIT(&sa->dmem[i].allocations);
 		sa->dmem[i].image = image;
 		sa->dmem[i].unit = i;
+		sa->dmem[i].capacity = sa->mem->capacity[i];
 		TAILQ_INSERT_TAIL(&sce_dmem_pools, &sa->dmem[i], registry);
 		sa->dmem[i].registered = true;
 	}
-	sa->dmem[0].capacity = SCE_DMEM_CAPACITY;
+	sx_xunlock(&sce_dmem_lock);
+}
+
+/* ASSUMED identity boundary: fresh exec, after sce_authinfo_exec, before
+ * libkernel. Existing order is aspace then registry; no foreign aspace lock. */
+void
+sce_dmem_profile(struct sce_aspace *sa, bool title)
+{
+	const struct sce_mem_profile *mem;
+	int i;
+
+	sx_assert(&sa->lock, SA_XLOCKED);
+	sx_xlock(&sce_dmem_lock);
+	KASSERT(TAILQ_EMPTY(&sa->mmap_attrs), ("profile with mappings"));
+	KASSERT(sa->flex_charged == 0, ("profile with flexible charge"));
+	mem = title ? &sce_mem_title : &sce_mem_service;
+	for (i = 0; i < SCE_DMEM_UNITS; i++) {
+		KASSERT(TAILQ_EMPTY(&sa->dmem[i].allocations),
+		    ("profile with direct allocations"));
+		sa->dmem[i].capacity = mem->capacity[i];
+	}
+	sa->mem = mem;
 	sx_xunlock(&sce_dmem_lock);
 }
 
@@ -237,7 +271,7 @@ sce_dmem_interval_compare(const void *left, const void *right)
 	return ((a->start > b->start) - (a->start < b->start));
 }
 
-/* One ordered jail/unit walk: first fit for Allocate, largest gap for Available.
+/* One ordered jail walk: first fit for Allocate, largest gap for Available.
  * Every own reservation is in this registry, including retired and pooled
  * slices. Tokens are backing offsets, so a free jail token is a free own offset.
  * Caller holds both the aspace and registry locks throughout the snapshot. */
@@ -259,8 +293,7 @@ sce_dmem_gap(struct sce_dmem_pool *owner, uint64_t start, uint64_t end,
 	if (start >= end)
 		return;
 	TAILQ_FOREACH(pool, &sce_dmem_pools, registry) {
-		if (pool->unit != owner->unit ||
-		    pool->prison != curthread->td_ucred->cr_prison)
+		if (pool->prison != curthread->td_ucred->cr_prison)
 			continue;
 		TAILQ_FOREACH(a, &pool->allocations, link)
 			if (a->end > start && a->start < end)
@@ -269,8 +302,7 @@ sce_dmem_gap(struct sce_dmem_pool *owner, uint64_t start, uint64_t end,
 	ranges = count == 0 ? NULL : malloc(count * sizeof(*ranges),
 	    M_SCE_DYNLIB, M_WAITOK);
 	TAILQ_FOREACH(pool, &sce_dmem_pools, registry) {
-		if (pool->unit != owner->unit ||
-		    pool->prison != curthread->td_ucred->cr_prison)
+		if (pool->prison != curthread->td_ucred->cr_prison)
 			continue;
 		TAILQ_FOREACH(a, &pool->allocations, link)
 			if (a->end > start && a->start < end)
@@ -514,6 +546,23 @@ sce_dmem_coverage(struct sce_dmem_pool *pool, uint64_t start, uint64_t end)
 			return (0);
 	}
 	return (EACCES);
+}
+
+/* Called only after range validation returned EACCES. MEASURED
+ * t4_dmem_alias 146/148: an ordinary release with no live overlap is a no-op.
+ * Keep partial coverage's existing EACCES, including a hole before live data.
+ * Retired backing is deliberately left intact for existing foreign aliases. */
+static bool
+sce_dmem_release_hole(struct sce_dmem_pool *pool, uint64_t token, uint64_t len)
+{
+	struct sce_dmem_allocation *a;
+
+	if (token > pool->capacity - len)
+		return (false);
+	TAILQ_FOREACH(a, &pool->allocations, link)
+		if (!a->retired && a->start < token + len && token < a->end)
+			return (false);
+	return (true);
 }
 
 static void
@@ -776,6 +825,8 @@ sce_dmem_release(struct thread *td, struct sce_proc *sp,
 	int error, t;
 
 	error = sce_dmem_range(pool, arg->start, arg->len, &start, &end);
+	if (error == EACCES && sce_dmem_release_hole(pool, arg->start, arg->len))
+		return (0);
 	if (error != 0)
 		return (error);
 	TAILQ_FOREACH(a, &pool->allocations, link) {
@@ -824,14 +875,14 @@ sce_dmem_release(struct thread *td, struct sce_proc *sp,
 /* Queryable tokens are global within a jail. Knowing a token grants no map
  * permission (MEASURED child GetType/DirectMemoryQuery before grant). */
 static struct sce_dmem_allocation *
-sce_dmem_find(struct thread *td, unsigned unit, uint64_t token, bool next,
+sce_dmem_find(struct thread *td, uint64_t token, bool next,
     struct sce_dmem_pool **out)
 {
 	struct sce_dmem_pool *pool;
 	struct sce_dmem_allocation *a, *best = NULL;
 
 	TAILQ_FOREACH(pool, &sce_dmem_pools, registry) {
-		if (pool->unit != unit || pool->prison != td->td_ucred->cr_prison)
+		if (pool->prison != td->td_ucred->cr_prison)
 			continue;
 		TAILQ_FOREACH(a, &pool->allocations, link) {
 			if (!a->retired && !a->pooled && token >= a->start &&
@@ -858,7 +909,7 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 	struct sce_dmem_available_args *av;
 	struct sce_dmem_pool *pool;
 	struct sce_proc *sp, *target = NULL;
-	uint64_t start, end, align, best, size, image = 0;
+	uint64_t start, end, align, best, size, image = 0, revoke_drops;
 	struct sce_dmem_allocation *allocation;
 	struct sce_dmem_pool *found;
 	struct sce_dmem_type_args *ta;
@@ -870,6 +921,9 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 	if (!sce_dmem_orbis(td))
 		return (EPERM);
 	sp = sce_proc_get(td->td_proc);
+	/* MEASURED SIZE EPERM/no output (t4_dmem_ctx 13); ASSUMED other ioctls. */
+	if ((sp->aspace->mem->closed & (1u << dev2unit(dev))) != 0)
+		return (EPERM);
 	pool = &sp->aspace->dmem[dev2unit(dev)];
 	sx_slock(&sp->lock);
 	ptype = sp->ptype;
@@ -889,17 +943,38 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		const struct sce_dmem_release_args *release = (const void *)data;
 		sx_xlock(&sce_dmem_lock);
 		error = sce_dmem_range(pool, release->start, release->len, &start, &end);
-		/* MEASURED s02_dmem.expected D5: checked holes return ENOENT atomically.
-		 * ASSUMED ordinary Release keeps EACCES; retail unmeasured (experiment 3). */
+		/* MEASURED t4_dmem_alias 146/148: ordinary holes do nothing,
+		 * including no GPU/VM revocation. Checked holes remain ENOENT. */
+		if (cmd == SCE_DMEM_RELEASE && error == EACCES &&
+		    sce_dmem_release_hole(pool, release->start, release->len)) {
+			sx_xunlock(&sce_dmem_lock);
+			sx_xunlock(&sp->aspace->lock);
+			return (0);
+		}
 		if (cmd == SCE_DMEM_CHECKED_RELEASE && error == EACCES)
 			error = ENOENT;
 		sx_xunlock(&sce_dmem_lock);
 		/* Pool objects remain owned by the aspace; revalidate tokens below
 		 * after every dropped-lock wait. Foreign shared aliases retain their
 		 * allocation under the existing retired-allocation policy. */
-		for (t = 0; error == 0 && t < SCE_DMEM_TYPES; t++)
-			if (pool->objects[t] != NULL)
-				error = sce_gpu_revoke_object(sp->aspace, pool->objects[t], start, end);
+		for (;;) {
+			revoke_drops = sp->aspace->gpu_revoke_drops;
+			for (t = 0; error == 0 && t < SCE_DMEM_TYPES; t++)
+				if (pool->objects[t] != NULL)
+					error = sce_gpu_revoke_object(sp->aspace, pool->objects[t], start, end);
+			if (error != 0)
+				break;
+			/* A later type's revoke may admit a new export of an earlier
+			 * type. Only a whole pass in one lock hold authorizes release. */
+			if (sp->aspace->fork_copies == 0) {
+				if (revoke_drops == sp->aspace->gpu_revoke_drops)
+					break;
+				continue;
+			}
+			error = sce_aspace_fork_wait(sp->aspace);
+			if (error != 0)
+				break;
+		}
 		if (error != 0) { sx_xunlock(&sp->aspace->lock); return (error); }
 	}
 	sx_xlock(&sce_dmem_lock);
@@ -938,7 +1013,7 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		break;
 	case SCE_DMEM_GET_TYPE:
 		ta = (void *)data;
-		allocation = sce_dmem_find(td, dev2unit(dev), ta->token, false, &found);
+		allocation = sce_dmem_find(td, ta->token, false, &found);
 		error = allocation == NULL ? ENOENT : 0;
 		if (allocation != NULL) {
 			ta->start = allocation->start;
@@ -954,7 +1029,7 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 			error = EINVAL;
 			break;
 		}
-		allocation = sce_dmem_find(td, dev2unit(dev), qa->token, qa->flags == 1, &found);
+		allocation = sce_dmem_find(td, qa->token, qa->flags == 1, &found);
 		if (allocation == NULL) { error = EACCES; break; }
 		info.start = allocation->start;
 		info.end = allocation->end;
@@ -985,6 +1060,11 @@ sce_dmem_ioctl(struct cdev *dev, u_long cmd, caddr_t data,
 		if (error == 0) {
 			sce_dmem_reap(pool);
 			sce_dmem_gap(pool, start, end, align, 0, &best, &size);
+			/* MEASURED t4_dmem_alloc 242/289/344: no output on ENOMEM. */
+			if (size == 0) {
+				error = ENOMEM;
+				break;
+			}
 			av->start = best;
 			av->size = size;
 		}
@@ -1003,9 +1083,9 @@ out:
 	return (error);
 }
 
-/* Called synchronously by kern_mmap through Orbis 477 with the sx held.
+/* Called synchronously by Orbis 477 (kern_mmap) or 628 with the sx held.
  * Native mmap, inherited fds and any other unadmitted path fail closed.
- * Never acquire the aspace lock here: 477 already holds it non-recursively. */
+ * Never acquire the aspace lock here: the adapter holds it non-recursively. */
 static int
 sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
     vm_object_t *object, int prot)
@@ -1016,11 +1096,16 @@ sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
 	struct sce_proc *sp;
 	uint64_t start, end, cursor;
 	vm_object_t obj;
+	bool own;
+	unsigned unit;
 	int type = -1, error;
 
 	if (!sce_dmem_orbis(td))
 		return (EPERM);
 	sp = sce_proc_get(td->td_proc);
+	/* ASSUMED closed-unit mmap follows the MEASURED SIZE denial. */
+	if ((sp->aspace->mem->closed & (1u << dev2unit(dev))) != 0)
+		return (EPERM);
 	if (!sx_xlocked(&sp->aspace->lock) || sp->aspace->dmem_mapper != td)
 		return (EPERM);
 	sx_assert(&sp->aspace->lock, SA_XLOCKED);
@@ -1031,20 +1116,35 @@ sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
 	    (sp->aspace->dmem_map_offset & SCE_PAGE_MASK) != 0)
 		return (EINVAL);
 	sx_xlock(&sce_dmem_lock);
+	/* ASSUMED: an fd whose own unit is empty cannot map, even if another
+	 * unit owns the token. Retail mapping through an empty unit is unmeasured;
+	 * preserve today's EACCES until that unit has capacity. */
+	if (sp->aspace->dmem[dev2unit(dev)].capacity == 0) {
+		error = EACCES;
+		goto out;
+	}
 	/* Pooled coordinates are owned but deliberately excluded from global
 	 * direct queries/maps. Preserve their distinct invalid-mapping result. */
-	pool = &sp->aspace->dmem[dev2unit(dev)];
-	TAILQ_FOREACH(a, &pool->allocations, link)
-		if (a->pooled && *offset >= a->start && *offset < a->end) {
-			error = EINVAL;
-			goto out;
-		}
-	a = sce_dmem_find(td, dev2unit(dev), *offset, false, &pool);
+	for (unit = 0; unit < SCE_DMEM_UNITS; unit++) {
+		pool = &sp->aspace->dmem[unit];
+		TAILQ_FOREACH(a, &pool->allocations, link)
+			if (a->pooled && *offset >= a->start && *offset < a->end) {
+				error = EINVAL;
+				goto out;
+			}
+	}
+	a = sce_dmem_find(td, *offset, false, &pool);
 	error = EACCES;
 	if (a == NULL || size == 0 || (size & SCE_PAGE_MASK) != 0 ||
 	    (*offset & SCE_PAGE_MASK) != 0 ||
 	    size > pool->capacity - *offset)
 		goto out;
+	/* ASSUMED: any unit of this aspace is own memory; foreign pools still
+	 * require the MEASURED pid/image grant at map time. */
+	own = false;
+	for (unit = 0; unit < SCE_DMEM_UNITS; unit++)
+		if (pool == &sp->aspace->dmem[unit])
+			own = true;
 	start = *offset;
 	end = start + size;
 	cursor = start;
@@ -1056,7 +1156,7 @@ sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
 		if (a->start > cursor || a->retired || a->pooled ||
 		    a->type != (unsigned)type)
 			goto out;
-		if (pool != &sp->aspace->dmem[dev2unit(dev)]) {
+		if (!own) {
 			unsigned i;
 			for (i = 0; i < SCE_DMEM_GRANTS; i++)
 				if (a->grants[i].pid == td->td_proc->p_pid &&
@@ -1098,7 +1198,7 @@ sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
 	sp->aspace->dmem_map_object = obj;
 	sp->aspace->dmem_map_type = type;
 	/* shared is conservative even if kern_mmap subsequently fails. */
-	if (pool != &sp->aspace->dmem[dev2unit(dev)])
+	if (!own)
 		TAILQ_FOREACH(a, &pool->allocations, link)
 			if (a->start < end && a->end > start)
 				a->shared = true;
@@ -1117,7 +1217,7 @@ sys_orbis_dmem_container(struct thread *td,
 		    uap->container);
 		return (EPERM);
 	}
-	td->td_retval[0] = 0;
+	td->td_retval[0] = sce_proc_get(td->td_proc)->aspace->mem->unit;
 	return (0);
 }
 
@@ -1129,6 +1229,64 @@ static struct cdevsw sce_dmem_cdevsw = {
 	.d_mmap_single = sce_dmem_mmap_single,
 };
 static struct cdev *sce_dmem_devs[SCE_DMEM_UNITS];
+
+/* ASSUMED fd-less counterpart of 477's devfs mmap: same d_mmap_single,
+ * native placement and object ownership. Called with the mapper sx held.
+ * No temporary process fd is published, so other threads cannot close it. */
+int
+sce_dmem_mmap(struct thread *td, const struct mmap_req *mr)
+{
+	struct sce_aspace *sa = sce_proc_get(td->td_proc)->aspace;
+	struct vmspace *vms = td->td_proc->p_vmspace;
+	vm_map_t map = &vms->vm_map;
+	vm_offset_t addr = mr->mr_hint;
+	vm_ooffset_t offset = mr->mr_pos;
+	vm_object_t object;
+	u_int align = (u_int)mr->mr_flags >> MAP_ALIGNMENT_SHIFT;
+	int error;
+
+	/* kern_mmap's checks that precede devfs; translation already checked
+	 * Sony flags, protection, page rounding and fixed-address alignment. */
+	if ((mr->mr_flags & (MAP_SHARED | MAP_PRIVATE)) != MAP_SHARED ||
+	    (mr->mr_flags & (MAP_FIXED | MAP_EXCL)) == MAP_EXCL)
+		return (EINVAL);
+	/* kern_mmap's alignment rule, MAP_FIXED included: an exponent other
+	 * than 0 or MAP_ALIGNED_SUPER must lie in [PAGE_SHIFT, 64). */
+	if (align != 0 && align != (MAP_ALIGNED_SUPER >> MAP_ALIGNMENT_SHIFT) &&
+	    (align >= sizeof(void *) * NBBY || align < PAGE_SHIFT))
+		return (EINVAL);
+	if ((mr->mr_flags & MAP_FIXED) != 0) {
+		if (addr + mr->mr_len < addr ||
+		    !vm_map_range_valid(map, addr, addr + mr->mr_len) ||
+		    ((mr->mr_flags & MAP_32BIT) != 0 &&
+		    addr + mr->mr_len > MAP_32BIT_MAX_ADDR))
+			return (EINVAL);
+	} else if ((mr->mr_flags & MAP_32BIT) != 0) {
+		if (addr + mr->mr_len < addr ||
+		    addr + mr->mr_len > MAP_32BIT_MAX_ADDR)
+			addr = 0;
+	} else if (addr == 0 ||
+	    (addr >= round_page((vm_offset_t)vms->vm_taddr) &&
+	    addr < round_page((vm_offset_t)vms->vm_daddr +
+	    lim_max(td, RLIMIT_DATA)))) {
+		/* kern_mmap places a non-anonymous mapping without a hint, or
+		 * with a hint inside the potential heap, past the heap; 477's
+		 * direct path gets this from kern_mmap, so 628 matches it. */
+		addr = round_page((vm_offset_t)vms->vm_daddr +
+		    lim_max(td, RLIMIT_DATA));
+	}
+	error = sce_dmem_mmap_single(sce_dmem_devs[sa->mem->unit], &offset,
+	    mr->mr_len, &object, mr->mr_prot);
+	if (error != 0)
+		return (error);
+	error = vm_mmap_object(map, &addr, mr->mr_len, mr->mr_prot,
+	    VM_PROT_ALL, mr->mr_flags, object, offset, FALSE, td);
+	if (error != 0)
+		vm_object_deallocate(object);
+	else
+		td->td_retval[0] = addr;
+	return (error);
+}
 
 /* Validate the actual held file, not a pathname or a second fd lookup.
  * No meaning beyond admission is assigned to the private Sony flag. */
@@ -1187,15 +1345,14 @@ sce_dmem_load(void)
 	return (0);
 }
 
-/* ASSUMED policy A: wrappers use 1/2/4; aliases already work (MEASURED
- * s02_dmem.expected D4). No mode changes the existing alias policy. */
+/* MEASURED t4_dmem_alias 24-93: modes 0..4 succeed without changing aliases. */
 int
 sys_orbis_enable_dmem_aliasing(struct thread *td,
     struct orbis_enable_dmem_aliasing_args *uap)
 {
 	if (!sce_dmem_orbis(td))
 		return (EPERM);
-	if (uap->mode != 1 && uap->mode != 2 && uap->mode != 4)
+	if (uap->mode < 0 || uap->mode > 4)
 		return (EINVAL);
 	td->td_retval[0] = 0;
 	return (0);

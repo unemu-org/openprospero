@@ -83,8 +83,8 @@ sce_bpool_expand(struct sce_proc *sp, struct sce_bpool_expand_args *a)
 	    (a->len & SCE_BPOOL_MASK) != 0)
 		return (EINVAL);
 	align = MAX((uint64_t)1 << shift, SCE_BPOOL_BLOCK);
-	error = sce_dmem_carve(&sp->aspace->dmem[0], a->start, a->end, align, a->len,
-	    0, true, &offset);
+	error = sce_dmem_carve(&sp->aspace->dmem[sp->aspace->mem->unit], a->start,
+	    a->end, align, a->len, 0, true, &offset);
 	if (error != 0)
 		return (error);
 	sp->aspace->bpool.total += a->len;
@@ -292,7 +292,14 @@ sys_orbis_blockpool_map(struct thread *td,
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
 		return (error);
-	error = sce_gpu_revoke(sp->aspace, start, end);
+	for (;;) {
+		error = sce_gpu_revoke(sp->aspace, start, end);
+		if (error != 0 || sp->aspace->fork_copies == 0)
+			break;
+		error = sce_aspace_fork_wait(sp->aspace);
+		if (error != 0)
+			break;
+	}
 	if (error != 0) { sx_xunlock(&sp->aspace->lock); return (error); }
 	if (!sce_bpool_covered(sp, start, end, false)) {
 		error = EINVAL;
@@ -369,7 +376,14 @@ sys_orbis_blockpool_unmap(struct thread *td,
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
 		return (error);
-	error = sce_gpu_revoke(sp->aspace, start, end);
+	for (;;) {
+		error = sce_gpu_revoke(sp->aspace, start, end);
+		if (error != 0 || sp->aspace->fork_copies == 0)
+			break;
+		error = sce_aspace_fork_wait(sp->aspace);
+		if (error != 0)
+			break;
+	}
 	if (error != 0) { sx_xunlock(&sp->aspace->lock); return (error); }
 	if (!sce_bpool_covered(sp, start, end, true))
 		error = EINVAL;

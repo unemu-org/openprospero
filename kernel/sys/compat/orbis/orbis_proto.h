@@ -415,6 +415,14 @@ struct orbis_ipmimgr_call_args {
 	char args_size_l_[PADL_(size_t)]; size_t args_size; char args_size_r_[PADR_(size_t)];
 	char cookie_l_[PADL_(uint64_t)]; uint64_t cookie; char cookie_r_[PADR_(uint64_t)];
 };
+struct orbis_mmap_dmem_args {
+	char addr_l_[PADL_(void *)]; void * addr; char addr_r_[PADR_(void *)];
+	char len_l_[PADL_(size_t)]; size_t len; char len_r_[PADR_(size_t)];
+	char type_l_[PADL_(int)]; int type; char type_r_[PADR_(int)];
+	char prot_l_[PADL_(int)]; int prot; char prot_r_[PADR_(int)];
+	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
+	char pos_l_[PADL_(off_t)]; off_t pos; char pos_r_[PADR_(off_t)];
+};
 struct orbis_thr_suspend_ucontext_args {
 	char tid_l_[PADL_(long)]; long tid; char tid_r_[PADR_(long)];
 };
@@ -572,6 +580,7 @@ int	sys_orbis_prepare_to_suspend_process(struct thread *, struct orbis_prepare_t
 int	sys_orbis_get_resident_fmem_count(struct thread *, struct orbis_get_resident_fmem_count_args *);
 int	sys_orbis_thr_get_name(struct thread *, struct orbis_thr_get_name_args *);
 int	sys_orbis_ipmimgr_call(struct thread *, struct orbis_ipmimgr_call_args *);
+int	sys_orbis_mmap_dmem(struct thread *, struct orbis_mmap_dmem_args *);
 int	sys_orbis_thr_suspend_ucontext(struct thread *, struct orbis_thr_suspend_ucontext_args *);
 int	sys_orbis_thr_resume_ucontext(struct thread *, struct orbis_thr_resume_ucontext_args *);
 int	sys_orbis_thr_get_ucontext(struct thread *, struct orbis_thr_get_ucontext_args *);
@@ -728,6 +737,7 @@ int	sys_orbis_reserve_2mb_page(struct thread *, struct orbis_reserve_2mb_page_ar
 #define	ORBIS_SYS_AUE_orbis_get_resident_fmem_count	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_get_name	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_ipmimgr_call	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_mmap_dmem	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_suspend_ucontext	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_resume_ucontext	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_thr_get_ucontext	AUE_NULL

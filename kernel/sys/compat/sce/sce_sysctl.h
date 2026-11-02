@@ -36,5 +36,6 @@
 
 /* ASSUMED adapter-private numeric leaf; no native vm.budgets registration. */
 #define SCE_VM_MLOCK_TOTAL 0x53434509
+#define SCE_VM_MLOCK_AVAIL 0x5343450a
 
 #endif /* !_COMPAT_SCE_SCE_SYSCTL_H_ */

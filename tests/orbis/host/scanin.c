@@ -35,15 +35,15 @@ static struct sce_scanin_buffers descriptor(int mode, uint64_t token) {
 }
 static void backing(struct sce_scanin_buffers *b) {
  struct sce_dmem_alloc_args a={0,0x30000000,b->len,b->align,3,0};
- assert(dio(0,SCE_DMEM_ALLOCATE,&a)==0 && a.start==b->token);
- assert(probe(b->primary[0],b->len,1,1|(21<<24),10,b->token,b->primary[0],0)==0);
+ assert(dio(profile_unit(),SCE_DMEM_ALLOCATE,&a)==0 && a.start==b->token);
+ assert(probe(b->primary[0],b->len,1,1|(21<<24),10+profile_unit(),b->token,b->primary[0],0)==0);
  struct sce_dmem_protect_args p={b->token,b->len,0,SCE_DMEM_DEVICE_READ};
- assert(dio(0,SCE_DMEM_PROTECT,&p)==0);
+ assert(dio(profile_unit(),SCE_DMEM_PROTECT,&p)==0);
 }
 static void allocation_holds(unsigned expected) {
  struct sce_dmem_allocation *a;
  unsigned count=0;
- TAILQ_FOREACH(a,&state.aspace->dmem[0].allocations,link) {
+ TAILQ_FOREACH(a,&state.aspace->dmem[profile_unit()].allocations,link) {
   assert(a->holds==expected);count++;
  }
  assert(count==1);
@@ -173,6 +173,10 @@ int main(void) {
  assert(domain_refs()==0 && object_refs(3)==1);
  assert(scan_ioctl(SCE_SCANIN_INITIALIZE,&ctl)==EPERM);
  scan_close(1);assert(!sce_scanin_busy() && object_refs(3)==1 && domain_refs()==0);
+ dreset();select_profile(1);scan_open(0);
+ struct sce_scanin_buffers title_buffers=descriptor(0,0);backing(&title_buffers);
+ assert(!scan_ioctl(SCE_SCANIN_REGISTER,&title_buffers));allocation_holds(1);
+ scan_close(0);allocation_holds(0);
  sce_scanin_unload();sce_scanin_unload();dreset();
  assert(!domain_refs() && !live_objects());
  puts("scanin host: backing checksum permissions cleanup isolation PASS");return 0;

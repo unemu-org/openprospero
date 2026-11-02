@@ -10,7 +10,6 @@
 #define RFPPWAIT 0x80000000
 #define PCATCH 1
 #define SA_SLOCKED 1
-#define sx_assert(s, mode) do { (void)(s); (void)(mode); assert(sce_locked); } while (0)
 #define sx_slock sx_xlock
 #define sx_sunlock sx_xunlock
 #ifndef ERESTART
@@ -84,6 +83,13 @@ static int fork1(struct thread *td, struct fork_req *fr) {
  return 0;
 }
 
+static void (*during_revoke)(struct sce_aspace *);
 static int sce_gpu_revoke(struct sce_aspace *sa, uint64_t start, uint64_t end) {
- (void)sa;(void)start;(void)end;assert(sce_locked);return 0;
+ (void)start;(void)end;assert(sce_locked);
+ if(during_revoke) {
+  sx_xunlock(&sa->lock);
+  during_revoke(sa);
+  sx_xlock(&sa->lock);
+ }
+ return 0;
 }

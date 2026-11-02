@@ -20,6 +20,13 @@ class MiniSyscoreLaunch(unittest.TestCase):
     def args(self, **kwargs):
         return argparse.Namespace(**dict(dict(launch="direct", prog=None, pre=[]), **kwargs))
 
+    def test_title_runs_default_to_8g_and_keep_explicit_memory(self):
+        for options, expected in (({},"4G"),({"title_app":["/app"]},"8G"),
+                                  ({"launch_title":"CUSA00001"},"8G")):
+            args=self.args(**options)
+            self.assertEqual(s24.vm_environment({},args)["MEM"],expected)
+            self.assertEqual(s24.vm_environment({"MEM":"12G"},args)["MEM"],"12G")
+
     def test_direct_explicit_and_mini_without_launch_attribute(self):
         self.assertEqual(s24.launch_config(self.args()),
                          ("direct", "/system/sys/SceSysCore.elf", ()))

@@ -50,6 +50,7 @@ import klog  # noqa: E402
 import evf_guest
 import sema_guest
 import budget_guest
+import dmem_guest
 import launch_guest
 import process_suspend_guest
 import fork_guest
@@ -355,11 +356,28 @@ def check_dmem(r):
         r.image("tests/orbis/images/" + image + ".c", o)
         dmem_results.append(dmem_ok(o, image + ".c", status))
         r.check(f"direct memory {image} after repeated Orbis exit", dmem_results[-1], o)
+    o = r.sh(dmem_guest.staged_command(J, "dmem", "system", "dmem-system-rc"), timeout=70)
+    r.image("tests/orbis/images/dmem.c", o)
+    dmem_results.append(dmem_ok(o, "dmem.c", "dmem-system-rc"))
+    r.check("Orbis direct memory staged system profile", dmem_results[-1], o)
     after = r.sh(leak_command)
     inuse = [rc_of(x).get("leak") for x in (before, after)]
     r.check("Orbis direct memory slice 1 and native device isolation",
             all(dmem_results) and inuse[0] is not None and inuse[0] == inuse[1],
             f"{before} {after}")
+
+
+def check_dmem_share(r):
+    # Each transcript must independently include every sentinel, grant, 548
+    # done count and quarantine anchor; another direction cannot fill a gap.
+    for mode in ("title", "system", "title-system"):
+        status = "dmem-share-rc"
+        command = (f"{J} timeout -k 2 60 ./dmem_share; echo {status}=$?" if mode == "title" else
+                   dmem_guest.staged_command(J, "dmem_share", mode, status))
+        o = r.sh(command, timeout=70)
+        r.image("tests/orbis/images/dmem_share.c", o)
+        r.check(f"Orbis dmem sharing map-time grants, lifetime and negative cases ({mode})",
+                dmem_ok(o, "dmem_share.c", status), o)
 
 
 def dynlib_checks(out, comm):
@@ -878,10 +896,7 @@ def guest_checks(r, manifest):
     if r.group("dmem"):
         check_dmem(r)
     if r.group("dmem_share"):
-        o = r.sh(f"{J} ./dmem_share; echo dmem-share-rc=$?")
-        r.image("tests/orbis/images/dmem_share.c", o)
-        r.check("Orbis dmem sharing map-time grants, lifetime and negative cases",
-                dmem_ok(o, "dmem_share.c", "dmem-share-rc"), o)
+        check_dmem_share(r)
     if r.group("evf"):
         evf_guest.check_evf(r, rc_of, J)
     if r.group("sema"):
@@ -2248,6 +2263,13 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
 
 
 
+def vm_environment(environ, title, results):
+    env = dict(environ, RESULTS=results)
+    # ASSUMED host policy, owner 2026-11-02: title capacity needs 8 GiB RAM.
+    env.setdefault("MEM", "8G" if title else "4G")
+    return env
+
+
 def main():
     ap = argparse.ArgumentParser(description="Orbis VM checks. The full tools/check.sh all gate "
                                  "is mandatory before every merge.",
@@ -2319,7 +2341,8 @@ def main():
     if os.path.exists(results):
         os.remove(results)  # never read a previous run's frames before QEMU truncates the file
     c = Console([os.path.join(REPO, "tools", "qemu", "run.sh")], log,
-                env=dict(os.environ, RESULTS=results))
+                env=vm_environment(os.environ, manifest["title"]["staged"] and
+                                   (selected is None or "title" in selected), results))
     ch = Channel(results, c)
     r = Run(c, ch, plan=None if a.typed else plan, selected=selected, profile=profile)
     r.out = a.out

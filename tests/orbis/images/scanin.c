@@ -1,5 +1,6 @@
 /* Raw Orbis headless registration, real VM backing; no Sony library inputs. */
 #include "freebsd_test.h"
+#include "dmem_select.h"
 typedef u64 uint64_t;
 typedef unsigned int uint32_t;
 typedef int int32_t;
@@ -75,11 +76,12 @@ int main(void)
     }
     check(error(S(5,"/dev/scanin",3,0),22),"scanin invalid access mode gives EINVAL");
     check(error(S(5,"/dev/scanin",0x20002,0),20),"scanin O_DIRECTORY gives ENOTDIR");
-    memory=S(5,"/dev/dmem0",2,0);
+    struct dmem_selection selected;
+    memory=dmem_select(&selected,&failed);
     i64 fd=S(5,"/dev/scanin",2,0);
     check(success(memory) && success(fd),"scanin and dmem open O_RDWR");
     if (failures) return 1;
-    struct sce_dmem_alloc_args a={0,0x30000000,0x600000,0x200000,3,0};
+    struct sce_dmem_alloc_args a={0,selected.capacity,0x600000,0x200000,3,0};
     check(success(call(memory,SCE_DMEM_ALLOCATE,&a)),"scanin direct allocation succeeds");
     i64 va=C(477,0,a.len,1,1|(21<<24),memory,a.start);
     check(success(va) && !((u64)va&0x1fffff),"scanin shared CPU read alias is two MiB aligned");

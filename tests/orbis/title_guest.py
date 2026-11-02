@@ -23,6 +23,8 @@ experiment (op-gf6.2: a Sony library other than libkernel) is compared with its
 tests/experiments/<name>.app.expected; while that console record does not exist, its log check is
 a SKIP ("console record missing") and the VM's log is still kept in the run's artifacts.
 regmgr_library and s22_ipmi use assertions of the policy and retail facts below.
+The six T4 memory probes use their .expected retail records and the strict S8
+oracle in t4_memory_guest.py, with every known divergence printed and retained.
 """
 import os
 from pathlib import Path
@@ -30,17 +32,19 @@ import re
 import shutil
 import subprocess
 import tomllib
+import t4_memory_guest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 EXPERIMENT = "hello601"
 # Run in this order, each in its own process; hello601 first, as before.
 EXPERIMENTS = (EXPERIMENT, "t1_sonylib", "t1_mxcsr", "regmgr_library", "s22_ipmi",
-               "t3_auth607_order", "t3_dce_port_owner")
+               "t3_auth607_order", "t3_dce_port_owner") + t4_memory_guest.EXPERIMENTS
 
 
 def expected_path(experiment):
-    return os.path.join("tests", "experiments", experiment + ".app.expected")
+    suffix = ".expected" if experiment in t4_memory_guest.EXPERIMENTS else ".app.expected"
+    return os.path.join("tests", "experiments", experiment + suffix)
 
 
 def run_check(experiment):
@@ -48,6 +52,8 @@ def run_check(experiment):
 
 
 def log_check(experiment):
+    if experiment in t4_memory_guest.EXPERIMENTS:
+        return f"T4 memory: {experiment} matches retail with named masks and known divergences"
     if experiment == "t3_auth607_order":
         return "T3 auth607: every title path follows namespace then type then refusal"
     if experiment == "t3_dce_port_owner":
@@ -388,6 +394,7 @@ def check_experiment(r, title, rc_of, jexec, experiment):
     log = lines(o, "log")
     expected = Path(REPO, expected_path(experiment))
     commit = None
+    memory = None
     if experiment == "t2_np_startup":
         import np_startup_guest
         try:
@@ -420,6 +427,13 @@ def check_experiment(r, title, rc_of, jexec, experiment):
     elif experiment in ("t3_auth607_order", "t3_dce_port_owner"):
         problems = retail_title_problems(log, experiment)
         r.check(log_check(experiment), not problems, "; ".join(problems))
+    elif experiment in t4_memory_guest.EXPERIMENTS:
+        memory = t4_memory_guest.compare(log, expected.read_text(), experiment)
+        commit = memory.commit
+        r.check(log_check(experiment), not memory.problems, "; ".join(memory.problems))
+        print(f"INFO  T4 {experiment}: masks {', '.join(sorted(memory.masks)) or 'none'}")
+        for divergence in memory.divergences:
+            print(f"INFO  T4 {experiment}: {divergence}")
     elif expected.is_file():
         problems, commit = log_problems(log, expected.read_text(), experiment)
         r.check(log_check(experiment), not problems, "; ".join(problems))
@@ -437,6 +451,10 @@ def check_experiment(r, title, rc_of, jexec, experiment):
         (d / "failures.txt").write_text("".join(x + "\n" for x in lines(o, "dt")))
         (d / "klog.txt").write_text("".join(x + "\n" for x in lines(o, "klog")))
         (d / "step.txt").write_text(o)
+        if memory is not None:
+            (d / "retail-oracle.txt").write_text(
+                "masks: " + ", ".join(sorted(memory.masks)) + "\n" +
+                "\n".join(memory.divergences + memory.problems) + "\n")
         if experiment == "t2_np_startup":
             (d / "summary.txt").write_text("\n".join(summary) + "\n")
         print(f"INFO  title {experiment}: stamp commit {commit}, {v.get('title-waited')} s to the done line,"

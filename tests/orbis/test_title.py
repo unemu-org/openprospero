@@ -28,6 +28,13 @@ RUN16 = [
 ]
 
 
+class GuestMemory(unittest.TestCase):
+    def test_title_gate_defaults_to_8g_and_keeps_explicit_memory(self):
+        self.assertEqual(run.vm_environment({},True,"result")["MEM"],"8G")
+        self.assertEqual(run.vm_environment({},False,"result")["MEM"],"4G")
+        self.assertEqual(run.vm_environment({"MEM":"12G"},True,"result")["MEM"],"12G")
+
+
 class LogOracle(unittest.TestCase):
     def test_run16_log_passes_and_yields_the_commit(self):
         self.assertEqual(title_guest.log_problems(RUN16, EXPECTED), ([], "e53bd78+op430fce5"))

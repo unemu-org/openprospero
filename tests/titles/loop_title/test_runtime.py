@@ -195,7 +195,10 @@ int sceKernelDlsym(int handle, const char *name, void **p) {
     *p = (void *)configured; if (scenario == 36) *p = NULL;
     return scenario == 24 ? err : 0;
 }
-int sceKernelAvailableFlexibleMemorySize(size_t *p) { ++query_flexible; *p = 0xbad; return err; }
+int sceKernelAvailableFlexibleMemorySize(size_t *p) {
+    ++query_flexible; *p = scenario == 39 ? 0xbad : 436UL << 20;
+    return scenario == 39 ? err : 0;
+}
 int sceKernelAllocateDirectMemory(off_t a, off_t b, size_t n, size_t align, int type, off_t *p) {
     assert(!a && b == DIRECT_BYTES * 4 && n == DIRECT_BYTES && align == DIRECT_BYTES && type == 3);
     ++direct_alloc; *p = DIRECT_BYTES; return scenario == 8 ? err : 0;
@@ -301,7 +304,11 @@ int main(int argc, char **argv) {
     assert(unmounts == (scenario != 10 && scenario != 12 && scenario != 30));
     assert(read_closes == (read_opens && scenario != 26 && scenario != 27));
     assert(write_closes == (write_opens && scenario != 35));
-    assert(has("sceKernelAvailableFlexibleMemorySize rc=0x80020016") && !has("0000000000000bad"));
+    if (scenario == 39)
+        assert(has("sceKernelAvailableFlexibleMemorySize rc=0x80020016") && !has("0000000000000bad"));
+    else
+        assert(has("sceKernelAvailableFlexibleMemorySize rc=0x00000000 calls=1 failures=0") &&
+               has("bytes=0x000000001b400000"));
     assert(has("second=90") && has("exit rc=0x00000000"));
     if (scenario == 0) {
         assert(pad_reads == 5400 && audio_calls == 5400 && waits == 5400 && sleeps == 5400);
@@ -342,9 +349,9 @@ def main():
                         '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                         '-include', str(root / 'mock.h'), '-I', str(root), '-I', str(HERE),
                         str(root / 'harness.c'), '-lm', '-o', str(root / 'test')], check=True)
-        for scenario in range(39):
+        for scenario in range(40):
             subprocess.run([str(root / 'test'), str(scenario)], check=True, timeout=30)
-    print('LOOPTITLE: 39 host runtime scenarios passed (ASan/UBSan)')
+    print('LOOPTITLE: 40 host runtime scenarios passed (ASan/UBSan)')
 
 
 if __name__ == '__main__':

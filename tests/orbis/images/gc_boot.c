@@ -1,5 +1,6 @@
 /* S26 TARGET contract; own Sony process, no firmware or executor. */
 #include "freebsd_test.h"
+#include "dmem_select.h"
 typedef unsigned int uint32_t;
 typedef int int32_t;
 typedef u64 uint64_t;
@@ -258,8 +259,9 @@ int main(long *ap) {
         r.b=size;r.a=1;check(error(io(files[2],ORBIS_DCE_REQUEST,&r),14),"gc_boot nested reply copy fault");
     }
     /* Actual direct buffer query, split metadata and live object ownership. */
-    i64 dmem=S(5,"/dev/dmem0",2,0);
-    struct sce_dmem_alloc_args allocation={0,0x30000000,0x8000,0x4000,3,0};
+    struct dmem_selection selected;
+    i64 dmem=dmem_select(&selected,&failed);
+    struct sce_dmem_alloc_args allocation={0,selected.capacity,0x8000,0x4000,3,0};
     check(success(io(dmem,SCE_DMEM_ALLOCATE,&allocation)),"gc_boot direct allocation");
     i64 direct=C(477,0x200000000,0x8000,0x33,0x11,dmem,allocation.start);
     struct sce_vm_query q;

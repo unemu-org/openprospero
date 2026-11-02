@@ -39,6 +39,8 @@
 #include <sys/syscallsubr.h>
 #include <sys/sysent.h>
 #include <sys/sx.h>
+#include <sys/syslog.h>
+#include <machine/atomic.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
@@ -121,8 +123,8 @@ sce_mmap_translate(uint32_t sony, int *flagsp)
  * exports. Records are disjoint and sorted by start; absent records mean
  * default attributes and an empty name.
  * The aspace lock serializes adapter mmap/munmap with these edits. Native
- * VM entries remain the authority for CPU protections and placement. No budget is charged
- * here; system is the named exclusion point for op-gf6.7's game budget.
+ * VM entries remain the authority for CPU protections and placement. Charged
+ * flexible records account for the title budget; SYSTEM is excluded.
  */
 static void
 sce_mmap_metadata_insert(struct sce_proc *sp, struct sce_mmap_attr *attr)
@@ -160,9 +162,15 @@ sce_mmap_metadata_remove(struct sce_proc *sp, uintptr_t start, uintptr_t end)
 {
 	struct sce_mmap_attr *r, *n;
 
+	sx_assert(&sp->aspace->lock, SA_XLOCKED);
 	TAILQ_FOREACH_SAFE(r, &sp->aspace->mmap_attrs, link, n) {
 		if (r->end <= start || r->start >= end)
 			continue;
+		/* MEASURED: refund only vanished bytes, including replacements.
+		 * This is the single refund point, also used by revoke/reconcile. */
+		if (r->charged)
+			sp->aspace->flex_charged -= MIN(r->end, end) -
+			    MAX(r->start, start);
 		/* Blocks of a vanished pool mapping go back to the pool. */
 		if (r->kind == SCE_MMAP_POOL && r->committed)
 			sp->aspace->bpool.committed -= MIN(r->end, end) -
@@ -184,6 +192,21 @@ sce_mmap_metadata_remove(struct sce_proc *sp, uintptr_t start, uintptr_t end)
 			free(r, M_SCE_DYNLIB);
 		}
 	}
+}
+
+/* ASSUMED: FIXED admission credits only the charged overlap it replaces. */
+static uint64_t
+sce_mmap_charged(struct sce_proc *sp, uintptr_t start, uintptr_t end)
+{
+	struct sce_mmap_attr *r;
+	uint64_t charged = 0;
+
+	sx_assert(&sp->aspace->lock, SA_XLOCKED);
+	TAILQ_FOREACH(r, &sp->aspace->mmap_attrs, link) {
+		if (r->charged && r->end > start && r->start < end)
+			charged += MIN(r->end, end) - MAX(r->start, start);
+	}
+	return (charged);
 }
 
 /*
@@ -311,9 +334,9 @@ sce_mmap_check(struct file *fp, int prot __unused, int maxprot,
 	return (orbis_graphics_device(fp) && (maxprot & PROT_EXEC) != 0 ? EACCES : 0);
 }
 
-/* 477: only the Orbis syscall table reaches this adapter. */
-int
-sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
+/* Shared 477/628 translation, admission and metadata, under the same sx. */
+static int
+sce_mmap(struct thread *td, struct orbis_mmap_args *uap, bool direct, int mtype)
 {
 	struct mmap_req mr;
 	struct file *fp;
@@ -322,6 +345,7 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	vm_offset_t addr = (uintptr_t)uap->addr;
 	off_t pos = uap->pos;
 	size_t size, pageoff;
+	uint64_t charge, old;
 	int flags, prot, align, error;
 
 	prot = uap->prot & ~SCE_PROT_GPU;
@@ -329,7 +353,8 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	/* The file check below runs on kern_mmap's held file, before fo_mmap
 	 * can replace a FIXED range. Anonymous/guard/stack paths skip it. */
 	if (error == 0 && (uap->flags & SCE_MAP_DMEM_PRIVATE) != 0 &&
-	    (uap->fd < 0 || (flags & (MAP_ANON | MAP_GUARD | MAP_STACK)) != 0))
+	    ((!direct && uap->fd < 0) ||
+	    (flags & (MAP_ANON | MAP_GUARD | MAP_STACK)) != 0))
 		error = EINVAL;
 	if ((prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 || error != 0) {
 		sce_unsupported(td, "mmap", "prot %#x flags %#x",
@@ -414,7 +439,7 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 		.mr_check_fp_fn = (uap->flags & SCE_MAP_DMEM_PRIVATE) != 0 ?
 		    sce_dmem_mmap_check : sce_mmap_check,
 	};
-	if ((flags & (MAP_ANON | MAP_GUARD)) == 0 &&
+	if (!direct && (flags & (MAP_ANON | MAP_GUARD)) == 0 &&
 	    (uap->flags & SCE_MAP_DMEM_PRIVATE) == 0) {
 		error = fget(td, uap->fd, &cap_mmap_rights, &fp);
 		if (error != 0)
@@ -436,12 +461,18 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 			return (error);
 	}
 	sp = sce_proc_get(td->td_proc);
+	/* MEASURED: charge at map time, excluding SYSTEM. ASSUMED: all raw
+	 * anonymous maps, including PROT_NONE, SHARED and converted STACK;
+	 * 16 KiB rounding. RESERVE has already cleared MAP_ANON. */
+	charge = sp->aspace->mem->flex_charge &&
+	    (flags & (MAP_ANON | MAP_GUARD)) == MAP_ANON &&
+	    (uap->flags & SCE_MAP_SYSTEM) == 0 ? size : 0;
 	attr = NULL;
-	if ((uap->prot & SCE_PROT_GPU) != 0 ||
+	if (charge != 0 || direct || (uap->prot & SCE_PROT_GPU) != 0 ||
 	    (uap->flags & SCE_MAP_SYSTEM) != 0 || uap->fd >= 0) {
 		attr = malloc(sizeof(*attr), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 		attr->gpu_prot = uap->prot & SCE_PROT_GPU;
-		attr->mtype = SCE_MTYPE_NONE;
+		attr->mtype = mtype;
 		attr->system = (uap->flags & SCE_MAP_SYSTEM) != 0;
 		attr->kind = (flags & MAP_GUARD) != 0 ? SCE_MMAP_RESERVATION :
 		    (flags & MAP_ANON) != 0 ? SCE_MMAP_FLEXIBLE : SCE_MMAP_OTHER;
@@ -453,9 +484,36 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	}
 	/* MAP_FIXED can replace exported pages, including with CPU-only memory. */
 	if ((flags & (MAP_FIXED | MAP_EXCL)) == MAP_FIXED) {
-		error = sce_gpu_revoke(sp->aspace, addr, addr + size);
+		for (;;) {
+			error = sce_gpu_revoke(sp->aspace, addr, addr + size);
+			if (error != 0 || sp->aspace->fork_copies == 0)
+				break;
+			error = sce_aspace_fork_wait(sp->aspace);
+			if (error != 0)
+				break;
+		}
 		if (error != 0) {
 			sx_xunlock(&sp->aspace->lock); free(attr, M_SCE_DYNLIB); return (error);
+		}
+	}
+	/* sce_gpu_revoke may drop sa->lock. From here through insertion the
+	 * lock stays held, so concurrent maps cannot consume this admission.
+	 * MEASURED: exhaustion is EINVAL; ASSUMED: exact fit and net FIXED. */
+	if (charge != 0) {
+		old = (flags & (MAP_FIXED | MAP_EXCL)) == MAP_FIXED ?
+		    sce_mmap_charged(sp, addr, addr + size) : 0;
+		if (charge > sp->aspace->mem->flex_total -
+		    (sp->aspace->flex_charged - old)) {
+			/* Independent of sce_unsupported's shared per-call budget. */
+			if (!atomic_testandset_int(&sp->flex_logged, 0))
+				log(LOG_WARNING, "sce: pid %d (%s): flexible mmap refused: "
+				    "requested %#jx charged %#jx limit %#jx prot %#x flags %#x: EINVAL\n",
+				    td->td_proc->p_pid, td->td_proc->p_comm,
+				    (uintmax_t)charge, (uintmax_t)sp->aspace->flex_charged,
+				    (uintmax_t)sp->aspace->mem->flex_total, uap->prot, uap->flags);
+			sx_xunlock(&sp->aspace->lock);
+			free(attr, M_SCE_DYNLIB);
+			return (EINVAL);
 		}
 	}
 	sp->aspace->dmem_mapper = td;
@@ -465,11 +523,15 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	sp->aspace->dmem_map_prot = uap->prot;
 	sp->aspace->dmem_map_direct = false;
 	sp->aspace->dmem_map_pool = false;
-	error = kern_mmap(td, &mr);
+	error = direct ? sce_dmem_mmap(td, &mr) : kern_mmap(td, &mr);
 	sp->aspace->dmem_mapper = NULL;
 	if (error == 0) {
 		addr = td->td_retval[0];
 		sce_mmap_metadata_remove(sp, addr, addr + size);
+		if (charge != 0) {
+			attr->charged = true;
+			sp->aspace->flex_charged += charge;
+		}
 		if (attr != NULL && sp->aspace->dmem_map_pool) {
 			/* A pool reservation starts with no committed block; the
 			 * GPU bits of 654 apply per block (sce_blockpool.c). */
@@ -477,7 +539,8 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 			attr->gpu_prot = 0;
 		}
 		if (attr != NULL && (sp->aspace->dmem_map_direct ||
-		    sp->aspace->dmem_map_pool || attr->gpu_prot != 0 || attr->system)) {
+		    sp->aspace->dmem_map_pool || attr->gpu_prot != 0 || attr->system ||
+		    attr->charged)) {
 			if (sp->aspace->dmem_map_direct) {
 				attr->kind = SCE_MMAP_DIRECT;
 				attr->direct_object = sp->aspace->dmem_map_object;
@@ -496,6 +559,35 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 	sx_xunlock(&sp->aspace->lock);
 	free(attr, M_SCE_DYNLIB);
 	return (error);
+}
+
+/* 477: only the Orbis syscall table reaches this adapter. */
+int
+sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
+{
+	return (sce_mmap(td, uap, false, SCE_MTYPE_NONE));
+}
+
+/*
+ * READ libkernel.sprx@11.00 +0x1941a..0x1943a -> +0x20d0: six arguments,
+ * addr (value, not pointer), len, type, prot, flags, direct offset. The public
+ * seventh argument, alignment, is encoded as log2(alignment) in flags[31:24]
+ * at +0x193d4..0x19437. Common helper +0x17a50 supplies type -1.
+ * ASSUMED: implicit SHARED and the selected unit, with 477's errors and
+ * metadata; explicit type is recorded as 379 does, not a backing conversion.
+ */
+int
+sys_orbis_mmap_dmem(struct thread *td, struct orbis_mmap_dmem_args *uap)
+{
+	struct orbis_mmap_args map = {
+		.addr = uap->addr, .len = uap->len, .prot = uap->prot,
+		.flags = uap->flags | MAP_SHARED, .fd = -1, .pos = uap->pos,
+	};
+
+	if (uap->type < SCE_MTYPE_NONE || uap->type >= SCE_DMEM_TYPES ||
+	    (uap->flags & (MAP_ANON | MAP_STACK | SCE_MAP_RESERVE)) != 0)
+		return (EINVAL);
+	return (sce_mmap(td, &map, true, uap->type));
 }
 
 /*
@@ -593,7 +685,14 @@ sys_orbis_munmap(struct thread *td, struct orbis_munmap_args *uap)
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
 		return (error);
-	error = sce_gpu_revoke(sp->aspace, addr, addr + size);
+	for (;;) {
+		error = sce_gpu_revoke(sp->aspace, addr, addr + size);
+		if (error != 0 || sp->aspace->fork_copies == 0)
+			break;
+		error = sce_aspace_fork_wait(sp->aspace);
+		if (error != 0)
+			break;
+	}
 	if (error == 0) error = kern_munmap(td, addr, size);
 	if (error == 0)
 		sce_mmap_metadata_remove(sp, addr, addr + size);
@@ -671,7 +770,14 @@ sce_protect(struct thread *td, void *uaddr, size_t len, int prot, int mtype)
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
 		return (error);
-	error = sce_gpu_revoke(sp->aspace, addr, addr + size);
+	for (;;) {
+		error = sce_gpu_revoke(sp->aspace, addr, addr + size);
+		if (error != 0 || sp->aspace->fork_copies == 0)
+			break;
+		error = sce_aspace_fork_wait(sp->aspace);
+		if (error != 0)
+			break;
+	}
 	if (error != 0) { sx_xunlock(&sp->aspace->lock); return (error); }
 	if (!sce_protect_pool_ok(sp, addr, addr + size)) {
 		sx_xunlock(&sp->aspace->lock);

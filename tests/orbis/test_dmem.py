@@ -30,6 +30,14 @@ PREFIX = r'''
 #define FWRITE 2
 #define EPERM 1
 #define OBJT_PHYS 4
+#define VM_PROT_ALL 7
+#define FALSE 0
+#define MAP_32BIT_MAX_ADDR (1UL<<32)
+#define PAGE_SHIFT 12
+#define round_page(x) (((unsigned long)(x)+0xfffUL)&~0xfffUL)
+#define RLIMIT_DATA 2
+/* amd64 MAXDSIZ; Sony images leave vm_taddr/vm_daddr at 0 (s07-16k-boundaries). */
+#define lim_max(t,which) ((void)(t),(which)==RLIMIT_DATA ? (32UL<<30) : 0UL)
 #define VM_MEMATTR_WRITE_COMBINING 1
 #define VM_MEMATTR_WRITE_BACK 0
 #define OFF_TO_IDX(x) ((x)>>12)
@@ -80,6 +88,9 @@ static void destroy_dev(struct cdev *d) { nodes--; free(d,0); }
 struct orbis_batch_map_args { int fd,flags;void *entries;int count;int *done; };
 struct orbis_dmem_container_args { int container; };
 struct orbis_enable_dmem_aliasing_args { int mode; };
+struct orbis_blockpool_map_args { void *addr; size_t len; int type, prot, flags; };
+struct orbis_blockpool_unmap_args { void *addr; size_t len; int flags; };
+#define SCE_PROT_CPU (PROT_READ | PROT_WRITE | PROT_EXEC)
 struct orbis_ioctl_args { int fd; unsigned long com; char *data; };
 struct ioctl_args { int fd; unsigned long com; char *data; };
 static int copyin(const void *, void *, size_t);
@@ -163,7 +174,7 @@ static int vm_object_set_memattr(vm_object_t o, int attr) {
  if(!o->locked) abort(); o->attr=attr; return fail_attr ? EINVAL : 0;
 }
 static void vm_object_page_remove(vm_object_t o, uint64_t lo, uint64_t hi, int opts) {
- if(!o->locked || opts || lo>=hi || space.vm_map.locked) abort();
+ if(!o->locked || opts || lo>=hi || space.vm_map.locked || gate_repinned) abort();
  for(vm_map_entry_t e=space.vm_map.header.next; e!=&space.vm_map.header; e=e->next)
   if(e->object.vm_object==o && e->offset<(hi<<12) &&
      (lo<<12)<e->offset+e->end-e->start) abort();
@@ -215,6 +226,7 @@ static int sys_ioctl(struct thread *t, struct ioctl_args *a) {
 }
 void dreset(void) {
  result=0; pending_object=NULL; pending_offset=0;
+ state.aspace->bpool.total=0;state.aspace->flex_charged=0;
  for (int i=0;i<4;i++) { sce_dmem_unregister(registrations[i]); registrations[i]=NULL; }
  assert(domain_holds==0);
  reset();
@@ -226,6 +238,28 @@ void dreset(void) {
  host_target=NULL;
  fail_pager=fail_attr=removes=0;
  fail_copyin=fail_copyout=fail_ioctl=copyouts=ioctl_calls=native_calls=0;
+}
+long expand_selected(void) {
+ struct sce_bpool_expand_args a={.len=0x10000,.end=state.aspace->mem->capacity[state.aspace->mem->unit]};
+ sx_xlock(&state.aspace->lock);int e=sce_bpool_expand(&state,&a);sx_xunlock(&state.aspace->lock);
+ assert(!TAILQ_EMPTY(&state.aspace->dmem[state.aspace->mem->unit].allocations));
+ return e ? -e : (long)a.start;
+}
+void select_profile(int title) {
+ sx_xlock(&state.aspace->lock);sce_dmem_profile(state.aspace,title);sx_xunlock(&state.aspace->lock);
+}
+int profile_unit(void) { return state.aspace->mem->unit; }
+int profile_charge(void) { return state.aspace->mem->flex_charge; }
+uint64_t profile_total(void) { return state.aspace->mem->flex_total; }
+void set_charged(uint64_t value) { state.aspace->flex_charged=value; }
+uint64_t charged(void) { return state.aspace->flex_charged; }
+long map_direct2(uintptr_t addr,size_t len,int type,int prot,int flags,long pos,int error) {
+ struct orbis_mmap_dmem_args a={(void *)addr,len,type,prot,flags,pos};
+ struct cdev *saved[3];
+ for(int i=0;i<3;i++) { saved[i]=sce_dmem_devs[i];sce_dmem_devs[i]=&devices[i]; }
+ placed=addr;result=error;int e=sys_orbis_mmap_dmem(&td,&a);
+ for(int i=0;i<3;i++) sce_dmem_devs[i]=saved[i];
+ return e;
 }
 int dio(int unit, unsigned long cmd, void *arg) {
  struct orbis_ioctl_args a={unit,cmd,arg};
@@ -289,6 +323,15 @@ long pool_carve(uint64_t len, uint64_t align) {
  sx_xunlock(&state.aspace->lock);
  return e ? -e : (long)out;
 }
+int pool_change(uintptr_t addr, size_t len, int commit) {
+ calls=0;
+ if(commit) {
+  struct orbis_blockpool_map_args a={(void *)addr,len,3,0x33,0};
+  return sys_orbis_blockpool_map(&td,&a);
+ }
+ struct orbis_blockpool_unmap_args a={(void *)addr,len,0};
+ return sys_orbis_blockpool_unmap(&td,&a);
+}
 int node_count(void) { return nodes; }
 void unregister(void) { sce_dmem_unload(); }
 '''
@@ -300,13 +343,13 @@ def program():
     attr = (REPO/'kernel/sys/compat/sce/sce_dynlib.h').read_text().split('struct sce_mmap_attr {')[1]
     attr = 'struct sce_mmap_attr {' + attr.split('/*\n * Sony state lifetime')[0]
     after = vm.AFTER_ATTR.replace('struct sce_bpool { uint64_t total, committed; };\n', '')
-    after = after.replace('struct sce_aspace { struct sx lock;',
-                          'struct sce_aspace { struct sce_dmem_pool dmem[3]; struct sx lock;')
-    after = after.replace('struct vmspace *p_vmspace;', 'struct vmspace *p_vmspace; void *p_sysent; int p_pid, p_flag; struct proc *p_pptr; struct ucred *p_ucred;')
-    after = after.replace('struct sce_proc { struct sce_aspace *aspace; };', 'struct sce_proc { struct sce_aspace *aspace; struct sx lock; bool title, dmem_live; int ptype; uint64_t dmem_identity; };')
+    after = after.replace('struct sce_mem_profile { uint64_t flex_total; bool flex_charge; };\n', '')
+    after = after.replace('static const struct sce_mem_profile service_mem={768ULL<<20,false}, title_mem={448ULL<<20,true};\n', '')
+    after = after.replace('uint64_t flex_charged; struct sx lock;',
+                          'uint64_t flex_charged, gpu_revoke_drops; struct sce_dmem_pool dmem[3]; struct sx lock;')
+    after = after.replace('struct vmspace *p_vmspace;', 'struct vmspace *p_vmspace; void *p_sysent; int p_flag; struct proc *p_pptr; struct ucred *p_ucred;')
+    after = after.replace('struct sce_proc { struct sce_aspace *aspace; unsigned int flex_logged; };', 'struct sce_proc { struct sce_aspace *aspace; unsigned int flex_logged; struct sx lock; bool title, dmem_live; int ptype; uint64_t dmem_identity; };')
     after = after.replace('long td_retval[2];','long td_retval[2]; struct ucred *td_ucred;')
-    after = after.replace('static struct proc process = { &state, &space };',
-                          'static struct proc process = { .sp=&state, .p_vmspace=&space };')
     after = after.replace('static struct thread td = { &process, {0,0} };',
                           'static struct thread td = { .td_proc=&process };')
     # Give VM operations full object/offset/ref semantics instead of a VA-only map.
@@ -322,6 +365,8 @@ def program():
                           '*link=e->next; vm_object_deallocate(e->object.vm_object); free(e,0);')
     after = after.replace('*link=vm_entry(start,end,*link);', '''*link=vm_entry(start,end,*link);
  (*link)->object.vm_object=pending_object; (*link)->offset=pending_offset;''')
+    # Native range validation is arithmetic and needs no map lock.
+    after=after.replace('if(!m->locked) abort();\n return start>=', '(void)m;\n return start>=')
     a=after.index('static void sce_unsupported(')
     b=after.index('static int kern_mmap(',a)
     after=after[:a]+'''static void sce_unsupported(struct thread *t, const char *name, const char *fmt, ...) {
@@ -340,11 +385,29 @@ def program():
   struct file fp={DTYPE_VNODE,&vn};''')
     after=after.replace('if(result) { t->td_retval[0]',
                         'if(result) { vm_object_deallocate(pending_object); t->td_retval[0]')
-    api=vm.API.replace('free(e,0); e=next;',
+    after += r"""
+static int vm_mmap_object(vm_map_t map, vm_offset_t *addr, vm_size_t size,
+ int prot, int maxprot, int flags, vm_object_t object, vm_ooffset_t offset,
+ int writecounted, struct thread *t) {
+ assert(map==&space.vm_map && maxprot==7 && !writecounted);
+ assert(state.aspace->lock.locked);
+ seen=(struct mmap_req){.mr_hint=*addr,.mr_len=size,.mr_prot=prot,.mr_flags=flags,.mr_pos=offset};calls++;
+ if((flags&(MAP_FIXED|MAP_EXCL))==MAP_FIXED) vm_delete(*addr,*addr+size);
+ if(result) return result;
+ pending_object=object;pending_offset=offset;
+ *addr=placed;vm_delete(*addr,*addr+size);vm_insert(*addr,*addr+size);
+ t->td_retval[0]=*addr;return 0;
+}
+"""
+    api=vm.API.replace('&title_mem', '&sce_mem_title').replace('state.aspace->mem=&service_mem;', 'sce_dmem_init(state.aspace);').replace('free(e,0); e=next;',
                        'vm_object_deallocate(e->object.vm_object); free(e,0); e=next;')
     src = ''
     for name in ('sce_vm.c', 'sce_dmem.c'):
         src += re.sub(r'^#include .*\n', '', (REPO/'kernel/sys/compat/sce'/name).read_text(), flags=re.M)
+    blockpool=(REPO/'kernel/sys/compat/sce/sce_blockpool.c').read_text()
+    src += '#define SCE_BPOOL_MASK (SCE_BPOOL_BLOCK-1)\n' + blockpool[
+        blockpool.index('static int\nsce_bpool_expand('):blockpool.index('static int\nsce_bpool_ioctl(')]
+    src += blockpool[blockpool.index('static int\nsce_bpool_range('):]
     layout = (REPO/'kernel/sys/compat/sce/sce_dmem_layout.h').read_text()
     return vm.SHIM + PREFIX + '#define _KERNEL\n#ifndef __offsetof\n#define __offsetof(s,f) offsetof(s,f)\n#endif\n' + header + layout + attr + after + src + api + API
 
@@ -392,6 +455,9 @@ class DirectMemory(unittest.TestCase):
                          capture_output=True,text=True)
         if p.returncode: raise RuntimeError(p.stderr)
         cls.lib=C.CDLL(str(lib))
+        cls.lib.profile_total.restype=C.c_uint64
+        cls.lib.charged.restype=C.c_uint64
+        cls.lib.map_direct2.argtypes=[C.c_ulong,C.c_ulong,C.c_int,C.c_int,C.c_int,C.c_long,C.c_int]
         cls.lib.pin.argtypes=[C.c_int,C.c_ulong,C.c_uint64,C.c_uint64,C.c_int,C.c_int]
         cls.lib.device_prot.argtypes=[C.c_uint64]
         cls.lib.local_offset.argtypes=[C.c_uint64]; cls.lib.local_offset.restype=C.c_long
@@ -402,10 +468,15 @@ class DirectMemory(unittest.TestCase):
         cls.lib.name_probe.argtypes=[C.c_ulong,C.c_ulong,C.c_char_p]
         cls.lib.stored_name.argtypes=[C.c_ulong]; cls.lib.stored_name.restype=C.c_char_p
         cls.lib.attr_kind.argtypes=[C.c_ulong]
+        cls.lib.mtype_of.argtypes=[C.c_ulong]
         cls.lib.mapped.argtypes=[C.c_ulong]
         cls.lib.attrs.argtypes=[C.c_ulong]
         cls.lib.request.restype=C.POINTER(vm.Request)
         cls.lib.pool_carve.argtypes=[C.c_uint64,C.c_uint64]; cls.lib.pool_carve.restype=C.c_long
+        cls.lib.fork_during_revoke.argtypes=[C.c_ulong,C.c_int]
+        cls.lib.pool_record.argtypes=[C.c_ulong,C.c_ulong,C.c_int]
+        cls.lib.pool_change.argtypes=[C.c_ulong,C.c_ulong,C.c_int]
+        cls.lib.pool_committed.restype=cls.lib.child_pool.restype=C.c_uint64
 
     def setUp(self): self.lib.dreset()
     def tearDown(self): self.lib.dreset()
@@ -420,6 +491,101 @@ class DirectMemory(unittest.TestCase):
     def mmap(self,base=0x880000000,length=0x4000,pos=0,flags=1,unit=0,error=0):
         return self.lib.probe(base,length,0x33,flags,10+unit,pos,base,error)
 
+    def test_service_default_and_title_profile_closed_unit_canaries(self):
+        self.assertEqual((self.lib.profile_unit(),self.lib.profile_total(),self.lib.profile_charge()),
+                         (0,768<<20,0))
+        for title in (1,0,1):
+            self.lib.select_profile(title)
+            self.assertEqual(self.lib.profile_unit(),title)
+            self.assertEqual(self.lib.profile_charge(),title)
+            self.assertEqual(self.lib.profile_total(),(448 if title else 768)<<20)
+            self.assertEqual(self.lib.pool_select(-1),0)
+            self.assertEqual(self.lib.returned(),title)
+            for unit,capacity in enumerate((0,0x120000000,0) if title else (0x30000000,0,0)):
+                size=C.c_uint64(0xa5a5a5a5a5a5a5a5)
+                self.assertEqual(self.io(0x4008800a,size,unit),errno.EPERM if title and unit==0 else 0)
+                self.assertEqual(size.value,0xa5a5a5a5a5a5a5a5 if title and unit==0 else capacity)
+                self.assertEqual(self.lib.dopen(unit,3),0)
+            if title:
+                for command in (0xc0288001,0xc0208016,0xc018800f,0x80108002,0xdead):
+                    canary=C.create_string_buffer(bytes([0xa5])*48)
+                    self.assertEqual(self.lib.dio(0,command,canary),errno.EPERM)
+                    self.assertEqual(canary.raw[:48],bytes([0xa5])*48)
+                self.assertEqual(self.mmap(),errno.EPERM)
+        # MEASURED: TITLE charges the rounded flexible length at map time.
+        self.assertEqual(self.lib.probe(0x800000,1<<20,3,0x1002,-1,0,0x800000,0),0)
+        self.assertEqual(self.lib.charged(),1<<20)
+
+    def test_profile_rejects_allocations_mapping_records_and_flexible_charge(self):
+        for busy in ('l.pool_carve(0x10000,0x10000)',
+                     'l.probe(0x800000,0x4000,0x33,0x1002,-1,0,0x800000,0)',
+                     'l.set_charged(0x4000)'):
+            code=(f'import ctypes; l=ctypes.CDLL({str(Path(self.tmp.name)/"dmem.so")!r}); '
+                  f'l.dreset(); {busy}; l.select_profile(1)')
+            result=subprocess.run([sys.executable,'-c',code],capture_output=True,text=True)
+            self.assertLess(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn('assert',result.stderr.lower())
+
+    def test_blockpool_expand_uses_selected_unit(self):
+        for title in (0,1):
+            self.lib.dreset();self.lib.select_profile(title)
+            self.assertEqual(self.lib.expand_selected(),0)
+
+    def test_628_selected_unit_direct_record_type_alias_and_errors(self):
+        for title in (0,1):
+            self.lib.dreset();self.lib.select_profile(title)
+            error,a=self.alloc(type=3,unit=title)
+            self.assertEqual(error,0)
+            base=0x880000000
+            self.assertEqual(self.lib.map_direct2(base,0x4000,2,0x33,21<<24,a.start,0),0)
+            self.assertEqual(self.lib.attr_kind(base),1) # DIRECT, not flexible
+            self.assertEqual(self.lib.mtype_of(base),2)
+            self.assertEqual(self.lib.request().contents.flags&0xff000000,21<<24)
+            self.assertEqual(self.mmap(base=base+0x100000,unit=title,pos=a.start),0)
+            self.assertEqual(self.lib.live_objects(),1) # same per-type backing
+            self.assertEqual(self.lib.map_direct2(base,0x4000,-1,3,0,a.start,0),0)
+            self.assertEqual(self.lib.mtype_of(base),-1)
+            # Same ASSUMED private Sony bit as 477, without publishing a descriptor.
+            self.assertEqual(self.lib.map_direct2(base,0x4000,-1,0x30,0x15800011,a.start,0),0)
+            self.assertEqual(self.lib.attrs(base),0x30)
+            for length,typ,prot,flags,token,expected in (
+                    (0,-1,3,0,a.start,errno.EINVAL),
+                    (0x4000,-2,3,0,a.start,errno.EINVAL),
+                    (0x4000,11,3,0,a.start,errno.EINVAL),
+                    (0x4000,-1,0x80,0,a.start,errno.EINVAL),
+                    (0x4000,-1,3,2,a.start,errno.EINVAL),
+                    (0x4000,-1,3,0,a.start+1,errno.EINVAL),
+                    (0x4000,-1,3,0,0x10000000,errno.EACCES)):
+                self.assertEqual(self.lib.map_direct2(base,length,typ,prot,flags,token,0),expected)
+            self.assertEqual(self.lib.map_direct2(base,0x4000,-1,3,0,a.start,errno.ENOMEM),errno.ENOMEM)
+            self.assertEqual(self.lib.charged(),0)
+            # kern_mmap parity with 477: a missing hint or one inside the
+            # potential heap [0, 32 GiB) moves past it; a higher hint stays.
+            for hint,want in ((0,0x800000000),(0x100000000,0x800000000),(0x900000000,0x900000000)):
+                self.assertEqual(self.lib.map_direct2(hint,0x4000,-1,3,0,a.start,0),0)
+                self.assertEqual(self.lib.request().contents.hint,want,hex(hint))
+            # kern_mmap's alignment rule applies to MAP_FIXED too.
+            for exponent,expected in ((5,errno.EINVAL),(11,errno.EINVAL),(1,0),(14,0)):
+                self.assertEqual(self.lib.map_direct2(base,0x4000,-1,3,0x10|exponent<<24,a.start,0),
+                                 expected,exponent)
+
+    def test_title_direct_fixed_replacement_only_refunds_flexible(self):
+        self.lib.select_profile(1)
+        error,a=self.alloc(unit=1)
+        self.assertEqual(error,0)
+        base=0x880000000
+        for direct2 in (False,True):
+            self.assertEqual(self.lib.probe(base,0x8000,3,0x1002,-1,0,base,0),0)
+            self.assertEqual(self.lib.charged(),0x8000)
+            if direct2:
+                self.assertEqual(self.lib.map_direct2(base,0x4000,-1,3,0x10,a.start,0),0)
+            else:
+                self.assertEqual(self.mmap(base=base,flags=0x11,unit=1,pos=a.start),0)
+            self.assertEqual(self.lib.attr_kind(base),1)
+            self.assertEqual(self.lib.charged(),0x4000)
+            self.assertEqual(self.lib.unmap_probe(base,0x8000,0),0)
+            self.assertEqual(self.lib.charged(),0)
+
     def test_interrupted_gate_does_not_carve_direct_memory(self):
         self.lib.gate_fault(85)
         error, _ = self.alloc()
@@ -427,6 +593,66 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.lib.live_objects(), 0)
         self.lib.gate_fault(0)
         self.assertEqual(self.available()[1].size, 0x30000000)
+
+    def test_release_rechecks_fork_gate_after_object_revoke(self):
+        base, page = 0x880000000, 0x4000
+        for error in (0, errno.EINTR, 85):
+            for command in (0x80108002, 0x80108015):
+                with self.subTest(error=error, command=command):
+                    self.lib.dreset()
+                    self.assertEqual(self.alloc(type=3)[0], 0)
+                    self.assertEqual(self.mmap(), 0)
+                    self.lib.fork_during_revoke(base, error)
+                    self.assertEqual(self.io(command, Release(0, page)), error)
+                    self.assertEqual(self.lib.fork_waits(), 1)
+                    self.assertEqual(self.lib.aspace_locked(), 0)
+                    if error:
+                        self.assertEqual(self.lib.mapped(base), 1)
+                        self.assertEqual(self.lib.allocation_count(), 1)
+                        self.assertEqual(self.lib.attrs(base), 0x30)
+                    else:
+                        self.assertEqual(self.lib.fork_revoke_order(), 121)
+                        self.assertEqual(self.lib.gpu_repinned(), 0)
+                        self.assertEqual((self.lib.child_mapped(), self.lib.child_attrs()), (1, 0x30))
+                        self.assertEqual(self.lib.mapped(base), 0)
+                        self.assertEqual(self.lib.allocation_count(), 0)
+
+    def test_release_repeats_all_object_revokes_after_gate_wait(self):
+        base, page = 0x880000000, 0x4000
+        self.assertEqual(self.alloc(type=0)[0], 0)
+        self.assertEqual(self.alloc(start=page, type=3)[0], 0)
+        self.assertEqual(self.mmap(), 0)
+        self.assertEqual(self.mmap(base=base+page, pos=page), 0)
+        self.lib.fork_during_revoke(base, 0)
+        self.assertEqual(self.release(0, 2*page), 0)
+        # Both objects are revoked, gate sleep admits a repin, both again.
+        self.assertEqual(self.lib.fork_revoke_order(), 11211)
+        self.assertEqual(self.lib.gpu_repinned(), 0)
+        self.assertEqual(self.lib.allocation_count(), 0)
+        self.assertEqual(self.lib.mapped(base), 0)
+        self.assertEqual(self.lib.mapped(base+page), 0)
+
+    def test_blockpool_changes_recheck_fork_gate_after_revoke(self):
+        base, block = 0x880000000, 0x10000
+        for commit in (0, 1):
+            for error in (0, errno.EINTR, 85):
+                with self.subTest(commit=commit, error=error):
+                    self.lib.dreset()
+                    self.assertEqual(self.lib.expand_selected(), 0)
+                    self.lib.pool_record(base, block, not commit)
+                    self.lib.fork_during_revoke(base, error)
+                    self.assertEqual(self.lib.pool_change(base, block, commit), error)
+                    self.assertEqual(self.lib.fork_waits(), 1)
+                    self.assertEqual(self.lib.aspace_locked(), 0)
+                    old = 0 if commit else block
+                    if error:
+                        self.assertEqual(self.lib.count_calls(), 0)
+                        self.assertEqual(self.lib.pool_committed(), old)
+                    else:
+                        self.assertEqual(self.lib.fork_revoke_order(), 121)
+                        self.assertEqual(self.lib.gpu_repinned(), 0)
+                        self.assertEqual(self.lib.child_pool(), old)
+                        self.assertEqual(self.lib.pool_committed(), block if commit else 0)
 
     def test_device_contract_layout_commands_and_runner_anchor(self):
         sys.path.insert(0,str(REPO/'tools/contracts'))
@@ -493,7 +719,8 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual((error,self.lib.local_offset(a.start),a.pad),(0,0x4000,0))
         self.assertEqual(a.start,0x4000)  # failed delivery returns the token range too
         self.assertEqual(self.lib.copyout_count(),before+1)  # no trailing sys_ioctl copyout
-        self.assertEqual(self.available()[1].size,0)
+        error, av = self.available()
+        self.assertEqual((error, av.size), (errno.ENOMEM, 0xffffffffffffffff))
 
     def test_av_capture_main_allocation_protect_map_release(self):
         # READ NPXS21003 +5c70..5d52, libkernel_sys +18200/+19440.
@@ -518,7 +745,8 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.io(0xc0288011, a), 0)
         self.assertEqual(a.start, 0x4000)
         self.assertEqual(self.io(0xc0288011, Allocate(0, 0, length, 0x4000, 0, 0)), errno.EAGAIN)
-        self.assertEqual(self.available()[1].size, 0)
+        error, av = self.available()
+        self.assertEqual((error, av.size), (errno.ENOMEM, 0xffffffffffffffff))
 
     def test_miniapp_allocation_bounds_delivery_and_release(self):
         for command in (0xc0288010, 0xffffffffc0288010):
@@ -680,10 +908,46 @@ class DirectMemory(unittest.TestCase):
         for unit in (1,2):
             self.assertEqual(self.alloc(unit=unit)[0],errno.EAGAIN)
             error,av=self.available(unit=unit)
-            self.assertEqual((error,av.size),(0,0))
+            self.assertEqual((error,av.size),(errno.ENOMEM,0xffffffffffffffff))
         self.assertEqual(self.lib.pool_select(-1),0)
         for value in (-2,0,1,2,3,2**31-1): self.assertEqual(self.lib.pool_select(value),errno.EPERM)
         self.assertEqual(self.io(0x80108015,Release(0,0x4000)),errno.ENOENT)
+
+    def test_empty_available_preserves_entire_output_and_guards(self):
+        class Guarded(C.Structure):
+            _fields_ = [('pre', C.c_uint64), ('arg', Available), ('post', C.c_uint64)]
+        for start, end, align, fill in ((0, 0x4000, 0x4000, True),
+                                       (0x4000, 0x8000, 0x10000, False),
+                                       (0x8000, 0x4000, 0, False)):
+            with self.subTest(start=start, end=end, align=align):
+                self.lib.dreset()
+                if fill:
+                    self.assertEqual(self.alloc(length=0x4000)[0], 0)
+                buf = Guarded(17, Available(start, end, align, 0xa5a5a5a5a5a5a5a5), 19)
+                before, copies = bytes(buf), self.lib.copyout_count()
+                self.assertEqual(self.io(0xc0208016, buf.arg), errno.ENOMEM)
+                self.assertEqual(bytes(buf), before)
+                self.assertEqual(self.lib.copyout_count(), copies)
+
+    def test_ordinary_holes_do_not_mutate_live_backing_or_partial_coverage(self):
+        base, page = 0x880000000, 0x4000
+        self.assertEqual(self.alloc(start=page, length=2*page, type=3)[0], 0)
+        self.assertEqual(self.mmap(pos=page, length=2*page), 0)
+        copies, removes = self.lib.copyout_count(), self.lib.removal_count()
+        # A leading hole with live overlap retains the existing atomic refusal.
+        for start, length in ((0, 2*page), (2*page, 2*page)):
+            self.assertEqual(self.release(start, length), errno.EACCES)
+        # A true hole succeeds without GPU waits, VM changes or diagnostics.
+        self.lib.fork_during_revoke(base, 0)
+        for start in (0, 3*page):
+            self.assertEqual(self.release(start, page), 0)
+        self.assertEqual(self.lib.fork_revoke_order(), 0)
+        self.assertEqual(self.lib.fork_waits(), 0)
+        self.assertEqual(self.lib.removal_count(), removes)
+        self.assertEqual(self.lib.copyout_count(), copies)
+        self.assertEqual(self.lib.allocation_count(), 1)
+        self.assertEqual(self.lib.mapped(base), 1)
+        self.assertEqual(self.lib.attrs(base), 0x30)
 
     def test_checked_release_hole_partial_atomicity_and_covered_alias_revocation(self):
         # MEASURED s02_dmem D5 hole; ASSUMED partial-range atomicity.
@@ -710,7 +974,7 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.lib.mapped(0x990000000),0)
         self.assertGreater(self.lib.removal_count(),removes)
         self.assertEqual(self.io(0xc0208004,GetType(a.start)),errno.ENOENT)
-        self.assertEqual(self.release(a.start,0x8000),errno.EACCES)
+        self.assertEqual(self.release(a.start,0x8000),0)
         for start,length in ((1,0x4000),(0,0),(0,0x1000)):
             self.assertEqual(self.io(0x80108015,Release(start,length)),errno.EINVAL)
 
@@ -770,7 +1034,7 @@ class DirectMemory(unittest.TestCase):
         for start,length in ((0,0),(1,0x4000),(0,0x1000),(2**64-0x4000,0x8000),
                              (0x30000000,0x4000),(0,2**64-0x4000)):
             self.assertEqual(self.release(start,length),errno.EACCES if (start,length)==(0x30000000,0x4000) else errno.EINVAL)
-        self.assertEqual(self.release(),errno.EACCES) # unknown/stale token has no owner
+        self.assertEqual(self.release(),0) # MEASURED ordinary holes are no-ops
 
     def test_mapping_coverage_original_alignment_and_types(self):
         self.assertEqual(self.mmap(),errno.EACCES)

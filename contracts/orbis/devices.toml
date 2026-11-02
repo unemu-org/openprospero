@@ -102,6 +102,8 @@ isolation = "Orbis-only; owner domain, jail-scoped stable tokens and image-bound
 unknown_ioctl = "ENOTTY"
 
 [[device.ioctl]]
+# MEASURED t4_dmem_ctx 12-19: TITLE dmem0 EPERM/no output, dmem1 4.5 GiB, dmem2 0.
+# ASSUMED SERVICE retains payload 768 MiB dmem0; all closed-unit operations EPERM.
 name = "size"
 command = 0x4008800a
 direction = "out"
@@ -133,7 +135,8 @@ size = 40
 payload = "sce_dmem_alloc_args"
 fact = "read:libkernel_sys.sprx@11.00#0x18200"
 
-# ASSUMED ordinary Release holes retain EACCES; retail unmeasured (experiment 3).
+# MEASURED t4_dmem_alias 146/148: ordinary Release with no live allocation is a no-op.
+# ASSUMED partial coverage retains EACCES atomically.
 [[device.ioctl]]
 name = "release"
 command = 0x80108002
@@ -151,8 +154,9 @@ size = 16
 payload = "sce_dmem_release_args"
 fact = "read:libkernel.sprx@11.00#0x17890"
 
-# ASSUMED Allocate and Available share bounded jail/unit token gaps. Tokens
-# are backing offsets; Available returns the largest gap and its aligned start.
+# ASSUMED Allocate and Available share bounded jail token gaps.
+# MEASURED t4_dmem_alloc 7/242/289/344: largest aligned gap; ENOMEM with
+# untouched output when nothing fits.
 [[device.ioctl]]
 name = "available"
 command = 0xc0208016

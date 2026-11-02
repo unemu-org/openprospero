@@ -62,7 +62,9 @@ static void host_free(void *p) { free(p); }
 #define free(p,t) host_free(p)
 struct sx { int locked; };
 struct sce_obj { uint32_t compiled_sdk_version; };
-struct sce_aspace { struct sx lock; struct sce_obj *static_exec, *exec; };
+struct sce_mem_profile { uint64_t flex_total; bool flex_charge; };
+static const struct sce_mem_profile service_mem={768ULL<<20,false}, title_mem={448ULL<<20,true};
+struct sce_aspace { uint64_t flex_charged; const struct sce_mem_profile *mem; struct sx lock; struct sce_obj *static_exec, *exec; };
 struct sce_proc { struct sx lock; unsigned char appinfo[SCE_APPINFO_SIZE]; bool title; int refs; unsigned int appinfo_logged[2]; struct sce_aspace *aspace; };
 #define SCE_DYNLIB_HANDLE_EXEC 0
 static struct sce_obj *sce_dynlib_find_handle(struct sce_proc *sp, int handle) {
@@ -143,6 +145,7 @@ static struct proc *pfind(int pid) {
 static int signals;
 static void tdsignal(struct thread *td, int sig) { (void)td; if (sig == SIGSYS && proc_locked) signals++; }
 static int p_cansee(struct thread *td, struct proc *p) { (void)td; (void)p; return visibility; }
+static struct sce_proc *sce_proc_get(struct proc *p) { return p->state; }
 static struct sce_proc *sce_proc_hold(struct proc *p) {
  assert(proc_locked > 0);
  if (p->state) p->state->refs++;
@@ -209,8 +212,8 @@ void reset(void) {
  sce_openpsid_ready=false; memset(sce_openpsid,0,sizeof(sce_openpsid));
  memset(&self_state,0,sizeof(self_state)); memset(&other_state,0,sizeof(other_state));
  self_exec.compiled_sdk_version=0x01000051; other_exec.compiled_sdk_version=0x07508001;
- self_aspace=(struct sce_aspace){.exec=&self_exec};
- other_aspace=(struct sce_aspace){.static_exec=&other_exec};
+ self_aspace=(struct sce_aspace){.mem=&service_mem,.exec=&self_exec};
+ other_aspace=(struct sce_aspace){.mem=&service_mem,.static_exec=&other_exec};
  self_state.aspace=&self_aspace; other_state.aspace=&other_aspace;
  self_proc=(struct proc){sce_exec_sysvec,0,&self_state,10};
  other_proc=(struct proc){sce_exec_sysvec,0,&other_state,20};
@@ -222,6 +225,8 @@ void reset(void) {
  trace_logs=0; trace_line[0]=0;
  kinfo_error=kinfo_grow=0;
 }
+void charge(uint64_t value) { self_aspace.flex_charged=value; }
+void memory_profile(int title) { self_aspace.mem=title ? &title_mem : &service_mem; }
 void policy(int err, int dying, int absent) {
  visibility=err; other_proc.p_flag=dying; if (absent) other_proc.state=NULL;
 }
@@ -289,6 +294,30 @@ class SonySysctl(unittest.TestCase):
         self.assertEqual((rc, n, buf[4:n]), (0, 7, b'QU\0'))
         self.assertEqual(self.invoke(mib, new=C.create_string_buffer(b'x'))[0], errno.EPERM)
         self.assertEqual(self.invoke(mib + [1])[0], errno.EINVAL)
+        self.assertEqual(self.lib.delegated(), 0)
+
+    def test_title_mlock_total_comes_from_profile_independent_of_authority(self):
+        self.lib.memory_profile(1)
+        want=(448<<20).to_bytes(8,'little')
+        self.assertEqual(self.invoke([2,0x53434509],size=8,data=want)[:2],(0,8))
+        self.assertEqual(self.invoke([2,0x53434509],new=C.create_string_buffer(b'x'))[0],errno.EPERM)
+
+    def test_available_flexible_raw_ledger_value_and_metadata(self):
+        name = C.create_string_buffer(b'vm.budgets.mlock_avail')
+        rc, n, buf = self.invoke([0, 3], new=name)
+        self.assertEqual((rc, n), (0, 8))
+        mib = list((C.c_int * 2).from_buffer_copy(buf[:n]))
+        self.assertEqual(mib, [2, 0x5343450a])
+        self.assertEqual(self.invoke(mib)[0], errno.ENOENT)  # SERVICE until S7
+        self.lib.memory_profile(1)
+        self.lib.charge.argtypes = [C.c_uint64]
+        for charged in (0, 0x4000, 16<<20, (448<<20)-0x4000, 448<<20):
+            self.lib.charge(charged)
+            want = ((448<<20)-charged).to_bytes(8, 'little')
+            self.assert_output(mib, want)
+        self.assertEqual(self.invoke([0, 4]+mib)[2][4:7], b'QU\0')
+        self.assertEqual(self.invoke(mib, new=C.create_string_buffer(b'x'))[0], errno.EPERM)
+        self.assertEqual(self.invoke(mib+[1])[0], errno.EINVAL)
         self.assertEqual(self.lib.delegated(), 0)
 
     def setUp(self):
@@ -581,7 +610,7 @@ class SonySysctl(unittest.TestCase):
         leaves = [[1, 14, n] for n in (34, 35, 36, 41, 42)] + [[1, 20], [1, 0x53434501],
                                                               [1, 0x53434503],
                                                               [1, 0x53434504],
-                                                              [1, 0x53434505], [2, 0x53434509], [6, 7],
+                                                              [1, 0x53434505], [2, 0x53434509], [2, 0x5343450a], [6, 7],
                                                               [7, 1075], [7, 1076], [7, 0x53434502],
                                                               [7, 0x53434506],
                                                               *[[7, 0x53434507, 0, i] for i in range(3)],
@@ -610,7 +639,7 @@ class SonySysctl(unittest.TestCase):
             self.assertEqual(self.invoke([0, op, 1, 0x53434505],
                                          data=bytes.fromhex('0200000009454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 2, 0x53434509],
-                                         data=bytes.fromhex('0700000033040000'))[0], 0)
+                                         data=bytes.fromhex('020000000a454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 7, 0x53434502],
                                          data=bytes.fromhex('0700000006454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 7, 0x53434508])[0], errno.ENOENT)

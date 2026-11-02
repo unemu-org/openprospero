@@ -22,7 +22,7 @@
 #define SCE_DMEM_DEVICE_READ 0x10U
 #define SCE_DMEM_UNITS      3
 #define SCE_DMEM_TYPES      11
-/* Measured homebrew profile, not a universal title limit. No eager pages. */
+/* MEASURED payload capacity; ASSUMED for listed services. No eager pages. */
 #define SCE_DMEM_CAPACITY   0x30000000ULL
 
 struct sce_dmem_alloc_args {
@@ -77,6 +77,13 @@ struct sce_bpool_stats {
 #include <compat/sce/sce_dmem_layout.h>
 
 #ifdef _KERNEL
+struct sce_mem_profile {
+	u_int unit;
+	uint64_t capacity[SCE_DMEM_UNITS];
+	u_int closed;              /* bit per unit: ioctl and mmap return EPERM */
+	uint64_t flex_total;
+	bool flex_charge;          /* admission starts in S5 */
+};
 struct sce_dmem_grant { int32_t pid; uint32_t prot; uint64_t image; };
 struct sce_dmem_allocation {
 	TAILQ_ENTRY(sce_dmem_allocation) link;
@@ -122,6 +129,9 @@ void sce_dmem_forget(uint64_t identity);
 void sce_dmem_attach(struct sce_proc *sp);
 void sce_dmem_detach(struct sce_proc *sp);
 void sce_dmem_init(struct sce_aspace *sa);
+void sce_dmem_profile(struct sce_aspace *sa, bool title);
+struct mmap_req;
+int sce_dmem_mmap(struct thread *td, const struct mmap_req *mr);
 /* Caller holds the aspace lock. Pool memory is never mappable as dmem. */
 int sce_dmem_carve(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
     uint64_t align, uint64_t len, uint32_t type, bool pooled, uint64_t *out);

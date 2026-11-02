@@ -51,9 +51,6 @@ static int devfs_get_cdevpriv(void **out) {
 static u_int atomic_load_acq_int(u_int *p) { return *p; }
 static void atomic_add_acq_int(u_int *p,u_int n) { *p+=n; }
 static void atomic_subtract_rel_int(u_int *p,u_int n) { assert(*p>=n);*p-=n; }
-static int atomic_testandset_int(volatile u_int *p,u_int bit) {
- unsigned old=*p;*p|=1U<<bit;return (old&(1U<<bit))!=0;
-}
 #include <compat/sce/sce_scanin.h>
 '''
     source = (SCE / 'sce_scanin.c').read_text()

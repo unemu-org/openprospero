@@ -1893,6 +1893,18 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 6;
 		break;
 	}
+	/* orbis_mmap_dmem */
+	case 628: {
+		struct orbis_mmap_dmem_args *p = params;
+		uarg[a++] = (intptr_t)p->addr; /* void * */
+		uarg[a++] = p->len; /* size_t */
+		iarg[a++] = p->type; /* int */
+		iarg[a++] = p->prot; /* int */
+		iarg[a++] = p->flags; /* int */
+		iarg[a++] = p->pos; /* off_t */
+		*n_args = 6;
+		break;
+	}
 	/* orbis_thr_suspend_ucontext */
 	case 632: {
 		struct orbis_thr_suspend_ucontext_args *p = params;
@@ -5160,6 +5172,31 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* orbis_mmap_dmem */
+	case 628:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "size_t";
+			break;
+		case 2:
+			p = "int";
+			break;
+		case 3:
+			p = "int";
+			break;
+		case 4:
+			p = "int";
+			break;
+		case 5:
+			p = "off_t";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* orbis_thr_suspend_ucontext */
 	case 632:
 		switch (ndx) {
@@ -6489,6 +6526,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	case 622:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
+		break;
+	/* orbis_mmap_dmem */
+	case 628:
+		if (ndx == 0 || ndx == 1)
+			p = "void *";
 		break;
 	/* orbis_thr_suspend_ucontext */
 	case 632:

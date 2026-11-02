@@ -67,7 +67,10 @@ static void search_release(uint64_t token,uint64_t len) {
 }
 static struct sce_dmem_available_args search_check(uint64_t start,uint64_t end,uint64_t align) {
  struct sce_dmem_available_args av={start,end,align,0};
- assert(!dio(0,SCE_DMEM_AVAILABLE,&av));
+ struct sce_dmem_available_args before=av;
+ int error=dio(0,SCE_DMEM_AVAILABLE,&av);
+ assert(error==0 || error==ENOMEM);
+ if(error==ENOMEM) { assert(!memcmp(&av,&before,sizeof(av)));av.size=0; }
  struct sce_dmem_alloc_args a={start,end,av.size,align,0,0};
  if(av.size) {
   assert(!dio(0,SCE_DMEM_ALLOCATE,&a) && a.start==av.start);
@@ -240,9 +243,10 @@ static void virtual_query_bytes(void) {
  struct orbis_enable_dmem_aliasing_args mode;
  for(int i=0;i<=4;i++) {
   mode.mode=i;td.td_retval[0]=99;
-  assert(sys_orbis_enable_dmem_aliasing(&td,&mode)==(i==0 || i==3 ? EINVAL : 0));
-  if(i==1 || i==2 || i==4) assert(td.td_retval[0]==0);
+  assert(!sys_orbis_enable_dmem_aliasing(&td,&mode) && td.td_retval[0]==0);
  }
+ mode.mode=-1;assert(sys_orbis_enable_dmem_aliasing(&td,&mode)==EINVAL);
+ mode.mode=5;assert(sys_orbis_enable_dmem_aliasing(&td,&mode)==EINVAL);
  mode.mode=1;native(1);assert(sys_orbis_enable_dmem_aliasing(&td,&mode)==EPERM);native(0);
 }
 static void reservation_half_named(int upper) {
@@ -285,7 +289,7 @@ int main(int argc,char **argv) {
  /* ASSUMED: Available must agree with Allocate's jail/unit token namespace. */
  struct sce_dmem_available_args av={0,peer.len,0,0};
  struct sce_dmem_alloc_args blocked={0,peer.len,peer.len,0,0,0};
- assert(!dio(0,SCE_DMEM_AVAILABLE,&av));
+ assert(dio(0,SCE_DMEM_AVAILABLE,&av)==ENOMEM && av.start==0 && av.size==0);
  int blocked_error=dio(0,SCE_DMEM_ALLOCATE,&blocked);
  fprintf(stderr,"peer-held tokens: Available size=%#llx, Allocate error=%d\n",
   (unsigned long long)av.size,blocked_error);
@@ -333,12 +337,22 @@ int main(int argc,char **argv) {
  int done=-1;
  assert(map_batch(token,0x33,&done)==EACCES && done==0 && !mapped(va));
  struct sce_dmem_release_args rel={token,0x10000};
- assert(dio(0,SCE_DMEM_RELEASE,&rel)!=0); /* grantee cannot release/transfer/grant */
+ assert(!dio(0,SCE_DMEM_RELEASE,&rel)); /* own hole: no foreign authority */
+ select_process(0);token_queries(token,1);query_va(token);select_process(1);
  assert(protect_range(token,0x10000,0,0x33)!=0);
  select_process(0);assert(!protect_range(token,0x10000,101,0x33));
  select_process(1);
  assert(!map_batch(token,0x33,&done) && done==1 && (uintptr_t)td.td_retval[0]==va);
  query_va(token);
+ /* MEASURED modes have no effect: live views, token lookup and map-time
+  * grants survive every mode. Remapping still consults the original grant. */
+ for(int mode=0;mode<=4;mode++) {
+  struct orbis_enable_dmem_aliasing_args enable={mode};
+  assert(!sys_orbis_enable_dmem_aliasing(&td,&enable));
+  query_va(token);token_queries(token,1);
+  assert(!map_batch(token,0x33,&done) && done==1);
+ }
+
  select_process(0);assert(!protect_range(token,0x10000,101,0x11));query_va(token);
  select_process(1);query_va(token);
  assert(!protect_probe(va,0x8000,0x33,0)); /* 74 never consults grant table */
@@ -390,6 +404,12 @@ int main(int argc,char **argv) {
  TAILQ_FOREACH(retired,&aspace.dmem[0].allocations,link)
   if(retired->start==token) break;
  assert(retired && retired->retired);
+ struct sce_dmem_allocation saved_retired;
+ memcpy(&saved_retired,retired,sizeof(saved_retired));
+ int saved_refs=aspace.dmem[0].objects[3]->refs;
+ assert(!dio(0,SCE_DMEM_RELEASE,&rel)); /* MEASURED repeated Release no-op */
+ assert(!memcmp(retired,&saved_retired,sizeof(*retired)) &&
+  aspace.dmem[0].objects[3]->refs==saved_refs);
  select_process(1);token_queries(token,0);query_va(token);
  assert(map_batch(token,0x33,&done)==EACCES);query_va(token);
  /* Owner exit removes all token/grant authority; child's VM ref survives. */

@@ -1,5 +1,6 @@
 /* Own Sony codec boot fixture. No codec execution or original firmware. */
 #include "freebsd_test.h"
+#include "dmem_select.h"
 typedef unsigned int uint32_t;
 typedef int int32_t;
 typedef u64 uint64_t;
@@ -121,7 +122,8 @@ int main(long *ap) {
     check(error(io(dce,ORBIS_DCE_SCANIN^0x10000,&again),25) && error(io(dce,ORBIS_DCE_SCANIN^0x40000000,&again),25),"codec_boot DCE scanin full command identity");
     close_fd(dce);dce=S(5,"/dev/dce",2,0);
     check(success(io(dce,ORBIS_DCE_SCANIN,&again)) && same(&scan,&again,sizeof(scan)),"codec_boot scanin stable across DCE close");close_fd(dce);
-    i64 dmem=S(5,"/dev/dmem0",2,0);
+    struct dmem_selection selected;
+    i64 dmem=dmem_select(&selected,&failed);
     i64 mapping=C(477,0,scan.size,0x11,1,dmem,scan.token);
     check(success(mapping) && zero((void *)mapping,scan.size),"codec_boot scanin maps owned zero RAM after DCE close");
     u64 release[2]={scan.token,scan.size};

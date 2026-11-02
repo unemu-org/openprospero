@@ -18,6 +18,7 @@ struct sx { pthread_mutex_t mutex; pthread_cond_t cv; };
 struct sce_aspace {
     struct sx lock;
     struct gc_export *gpu_exports, *gpu_revoking;
+    uint64_t gpu_revoke_drops;
     bool gpu_busy, gpu_failed;
     void *gpu_changing;
 };

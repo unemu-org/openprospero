@@ -24,15 +24,36 @@
 MALLOC_DECLARE(M_SCE_DYNLIB);
 static eventhandler_tag sce_fork_tag;
 
-/* On success the caller owns the exclusive lock through its VM operation.
+/* Recheck the copying-fork gate with the exclusive lock already held.
+ * Returns locked, including on interruption. A successful wait can drop the
+ * lock: a mutator must repeat its GPU revoke, then check fork_copies in that
+ * same lock hold before changing VM or metadata. This wait alone does not
+ * preserve a previously revoked range against GPU re-pinning.
  * Both acquisition and gate sleep are interruptible: fork1 may need these
  * siblings at SINGLE_BOUNDARY. An interrupted wait returns the errno of
  * sx_xlock_sig/sx_sleep (EINTR or ERESTART, by the handler's SA_RESTART), as
- * any FreeBSD interruptible sleep does, before any change and without the lock.
+ * any FreeBSD interruptible sleep does, before any change.
  * Copying forks have priority: a mutator waits while any copying fork is in
  * progress, so back-to-back copying forks can delay mutators indefinitely
  * (accepted; Sony callers fork rarely and mostly with RFMEM).
  */
+int
+sce_aspace_fork_wait(struct sce_aspace *sa)
+{
+	int error;
+
+	sx_assert(&sa->lock, SA_XLOCKED);
+	while (sa->fork_copies != 0) {
+		error = sx_sleep(sa, &sa->lock, PCATCH,
+		    "scefork", 0);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+
+/* On success the caller owns the exclusive lock through its VM operation;
+ * on error it owns no lock. */
 int
 sce_aspace_xlock(struct sce_aspace *sa)
 {
@@ -41,15 +62,10 @@ sce_aspace_xlock(struct sce_aspace *sa)
 	error = sx_xlock_sig(&sa->lock);
 	if (error != 0)
 		return (error);
-	while (sa->fork_copies != 0) {
-		error = sx_sleep(sa, &sa->lock, PCATCH,
-		    "scefork", 0);
-		if (error != 0) {
-			sx_xunlock(&sa->lock);
-			return (error);
-		}
-	}
-	return (0);
+	error = sce_aspace_fork_wait(sa);
+	if (error != 0)
+		sx_xunlock(&sa->lock);
+	return (error);
 }
 
 /* All non-NULL table/name pointers belong to dynlib, except the static
@@ -93,6 +109,7 @@ sce_aspace_copy(struct sce_aspace *old)
 	 * retain their capacities. */
 	KASSERT(old->bpool.total == 0 && old->bpool.committed == 0,
 	    ("Sony copying fork with a memory pool"));
+	sa->mem = old->mem;
 	for (i = 0; i < SCE_DMEM_UNITS; i++)
 		sa->dmem[i].capacity = old->dmem[i].capacity;
 	TAILQ_FOREACH(o, &old->objs, link) {
@@ -134,7 +151,12 @@ sce_aspace_copy(struct sce_aspace *old)
 		b = malloc(sizeof(*b), M_SCE_DYNLIB, M_WAITOK);
 		*b = *a;
 		TAILQ_INSERT_TAIL(&sa->mmap_attrs, b, link);
+		/* ASSUMED, ADR-013: copied VM has its own flexible budget. */
+		if (b->charged)
+			sa->flex_charged += b->end - b->start;
 	}
+	KASSERT(sa->flex_charged == old->flex_charged,
+	    ("Sony fork flexible ledger disagrees with records"));
 	return (sa);
 }
 
@@ -250,6 +272,12 @@ sce_fork(struct thread *td, int flags)
 		}
 		error = sce_gpu_revoke(sa, 0, UINT64_MAX);
 		if (error != 0) { sx_xunlock(&sa->lock); return (error); }
+		/* Revoke can drop the lock and admit new dmem/pool state. */
+		if (sce_fork_memory_busy(sa)) {
+			sx_xunlock(&sa->lock);
+			sce_unsupported(td, "fork", "copy with live dmem or pool reservation");
+			return (EBUSY);
+		}
 		sa->fork_copies++;
 		sx_xunlock(&sa->lock);
 	}

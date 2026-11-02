@@ -245,6 +245,7 @@
 #define	ORBIS_SYS_orbis_get_resident_fmem_count	615
 #define	ORBIS_SYS_orbis_thr_get_name	616
 #define	ORBIS_SYS_orbis_ipmimgr_call	622
+#define	ORBIS_SYS_orbis_mmap_dmem	628
 #define	ORBIS_SYS_orbis_thr_suspend_ucontext	632
 #define	ORBIS_SYS_orbis_thr_resume_ucontext	633
 #define	ORBIS_SYS_orbis_thr_get_ucontext	634

@@ -1,5 +1,6 @@
 /* Own Sony fixture for gpu_capture_probe.py. No original firmware or S24. */
 #include "freebsd_test.h"
+#include "dmem_select.h"
 typedef unsigned int uint32_t;
 typedef int int32_t;
 #define __offsetof(s,f) __builtin_offsetof(s,f)
@@ -23,8 +24,9 @@ static void sleeper(void *arg) {
 }
 int main(long *ap) {
     (void)ap;(void)same;
-    i64 gc=S(5,"/dev/gc",2,0),dce=S(5,"/dev/dce",2,0),dm=S(5,"/dev/dmem0",2,0);
-    struct sce_dmem_alloc_args allocation={0,0x30000000,0x20000,0x4000,3,0};
+    struct dmem_selection selected;
+    i64 gc=S(5,"/dev/gc",2,0),dce=S(5,"/dev/dce",2,0),dm=dmem_select(&selected,&failed);
+    struct sce_dmem_alloc_args allocation={0,selected.capacity,0x20000,0x4000,3,0};
     check(success(S(54,dm,SCE_DMEM_ALLOCATE,&allocation)),"capture direct allocation");
     i64 address=C(477,0x200000000,0x20000,0x33,0x11,dm,allocation.start);
     check(success(address),"capture direct mapping");

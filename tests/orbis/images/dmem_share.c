@@ -2,6 +2,7 @@
  * Only owned memory/children. No firmware, GPU submission or console sender.
  */
 #include "freebsd_test.h"
+#include "memory_expect.h"
 typedef unsigned int uint32_t;
 typedef int int32_t;
 typedef unsigned char uint8_t;
@@ -13,6 +14,7 @@ typedef u64 uint64_t;
 static unsigned char stack[65536] __attribute__((aligned(16384)));
 extern i64 fork_child(i64,i64,void *,int (*)(void *),void *);
 static int to[2], from[2];
+static int cross_profile, peer_system;
 struct packet { u64 token; int phase, ok; };
 static int pipes(int fds[2]) {
     register i64 n __asm__("rax")=42; i64 second; unsigned char cf;
@@ -36,9 +38,11 @@ static int vq(i64 va,u64 token,int prot) {
     return success(n)&&q.pre==17&&q.post==19&&q.q.start<=(u64)va&&
         q.q.end>=(u64)va+L&&q.q.offset==token&&q.q.prot==prot&&q.q.mtype==3&&q.q.flags==0x12;
 }
-static int query(i64 fd,u64 token,int exists) {
+/* READ: Query carries the selected fd unit, including after a Sony exec.
+ * Foreign tokens are global; they do not select this argument. */
+static int query(i64 fd,int unit,u64 token,int exists) {
     struct sce_dmem_type_args t={.token=token};struct sce_dmem_info i={0};
-    struct sce_dmem_query_args q={.token=token,.info=(u64)&i,.size=sizeof(i)};
+    struct sce_dmem_query_args q={.container=unit,.token=token,.info=(u64)&i,.size=sizeof(i)};
     i64 n=S(54,fd,SCE_DMEM_GET_TYPE,&t);
     int ok=exists ? success(n)&&t.start<=token&&t.end>=token+L&&t.type==3 : error(n,2);
     n=S(54,fd,SCE_DMEM_QUERY,&q);
@@ -60,35 +64,42 @@ static void decimal(u64 n,char *s) {
 }
 static u64 number(const char *s) { u64 n=0;while(*s) n=n*10+*s++-'0';return n; }
 static int exec_child(int writefd,u64 token) {
-    i64 fd=S(5,"/dev/dmem0",2,0),va=C(477,0,L,0,0x1002,-1,0);
+    struct dmem_selection selected;
+    i64 fd=dmem_select(&selected,&failed),va=C(477,0,L,0,0x1002,-1,0);
     int ok=success(va),done=-1;
     i64 n=batch(fd,va,token,&done);
-    ok &= error(n,13)&&done==0&&query(fd,token,1);
+    ok &= error(n,13)&&done==0&&query(fd,selected.unit,token,1);
     if(va>0) S(73,va,L,0);close_fd(fd);
     struct packet p={token,9,ok};
     return packet(writefd,&p,1)?0:1;
 }
 static int child(void *unused) {
     (void)unused;(void)same;
-    close_fd(to[1]);close_fd(from[0]);
-    i64 fd=S(5,"/dev/dmem0",2,0),va=-1;int done,ok;
+    struct dmem_selection selected;
+    i64 fd=dmem_select(&selected,&failed),va=-1;int done,ok;
     if(!success(fd)) return 1;
+    i64 ptype=S(610,-1,0,0);
+    struct packet ready={selected.unit,-1,success(ptype)&&ptype==(peer_system?2:0)&&
+        memory_profile_matches(peer_system)};
+    if(!packet(from[1],&ready,1)) return 1;
     for(unsigned attempts=0;attempts<12;attempts++) {
         struct packet p;
         if(!packet(to[0],&p,0)) return 2;
         ok=1;
         if(p.phase==0) {
             if(va>0) ok=success(S(73,va,L,0));
-            va=C(477,0,L,0,0x1002,-1,0);ok &= success(va)&&query(fd,p.token,1);
+            va=C(477,0,L,0,0x1002,-1,0);ok &= success(va)&&query(fd,selected.unit,p.token,1);
             done=-1; i64 n=batch(fd,va,p.token,&done);
             ok &= error(n,13)&&done==0; /* reservation survives failed map */
             struct sce_dmem_protect_args grant={p.token,L,0,0x33};
             ok &= error(S(54,fd,SCE_DMEM_PROTECT,&grant),13);
             grant.pid=(int)S(39,0,0,0);
-            ok &= error(S(54,fd,SCE_DMEM_PROTECT,&grant),1); /* title cannot grant to parent */
+            /* A title cannot target its parent. A listed peer can target it,
+             * but cannot grant a range owned by that parent's aspace. */
+            ok &= error(S(54,fd,SCE_DMEM_PROTECT,&grant),peer_system?13:1);
         } else if(p.phase==1||p.phase==6) {
             done=-1;i64 n=batch(fd,va,p.token,&done);
-            ok=success(n)&&n==va&&done==1&&vq(va,p.token,0x33)&&query(fd,p.token,1);
+            ok=success(n)&&n==va&&done==1&&vq(va,p.token,0x33)&&query(fd,selected.unit,p.token,1);
             if(ok) { ok=*(volatile u64 *)va==0x12345678;*(volatile u64 *)va=0xabcdef; }
             /* A copying fork with foreign direct metadata must fail closed. */
             if(p.phase==1) {
@@ -107,10 +118,10 @@ static int child(void *unused) {
         } else if(p.phase==4) {
             ok=success(S(73,va,L,0));va=C(477,0,L,0,0x1002,-1,0);ok &= success(va);
         } else if(p.phase==5) {
-            ok=query(fd,p.token,0);
+            ok=query(fd,selected.unit,p.token,0);
         } else if(p.phase==7) {
             /* ASSUMED retained backing after owner release, still queryable by VA. */
-            ok=vq(va,p.token,0x33)&&query(fd,p.token,0);
+            ok=vq(va,p.token,0x33)&&query(fd,selected.unit,p.token,0);
             if(ok) ok=*(volatile u64 *)va==0xabcdef;
         } else if(p.phase==9) {
             if(va>0) S(73,va,L,0);close_fd(fd);
@@ -126,6 +137,19 @@ static int child(void *unused) {
         if(!packet(from[1],&p,1)) return 5;
     }
     return 6;
+}
+/* Exec before the owner allocates: the ready packet confirms the new image
+ * and grant generation. Both directions run the complete sharing protocol. */
+static int start_child(void *unused) {
+    (void)unused;
+    close_fd(to[1]);close_fd(from[0]);
+    if(cross_profile) {
+        char reader[24],writer[24];decimal(to[0],reader);decimal(from[1],writer);
+        const char *path=peer_system?"/system/sys/SceSysCore.elf":"/root/orbis/dmem_share";
+        const char *args[]={path,"peer",reader,writer,peer_system?"system":"title",0},*env[]={0};
+        S(59,path,args,env);return 8;
+    }
+    return child(0);
 }
 static int reap(i64 pid) {
     int status=-1;
@@ -144,22 +168,39 @@ static int reap(i64 pid) {
 #include "dmem_lifecycle_test.h"
 int main(long *ap) {
     char **argv=(char **)(ap+1);
+    if(ap[0]==5 && argv[1][0]=='p') {
+        to[0]=number(argv[2]);from[1]=number(argv[3]);
+        peer_system=argv[4][0]=='s';
+        return child(0);
+    }
     if(ap[0]==4) {
         if(argv[1][0]=='o') return life_owner_exec(number(argv[2]),number(argv[3]));
         if(argv[1][0]=='r') return life_race_run(number(argv[2]),number(argv[3]));
         return exec_child(number(argv[2]),number(argv[3]));
     }
+    cross_profile=ap[0]==2;
+    int system=cross_profile && argv[1][0]=='s';
+    peer_system=cross_profile && !system;
+    check(memory_profile_matches(system),"dmem_share owner selects expected profile");
+    i64 owner_type=S(610,-1,0,0);
+    check(success(owner_type)&&owner_type==(system?2:0),"dmem_share owner policy matches invocation mode");
     check(life_grant_race(),"dmem_share real exec and exit races do not exhaust grant slots");
     check(life_owner_case(0),"dmem_share real owner exit withdraws tokens despite inherited gc fd and preserves old view");
     check(life_owner_case(1),"dmem_share real owner exec withdraws tokens despite inherited gc fd and preserves old view");
     if(failures) return 1;
     if(!pipes(to)||!pipes(from)) return 1;
-    i64 pid=fork_child(2,0,stack+sizeof(stack),child,0);
+    i64 pid=fork_child(2,0,stack+sizeof(stack),start_child,0);
     check(pid>0,"dmem_share two independent processes fork before allocation");
     if(pid<=0) return 1;
     close_fd(to[0]);close_fd(from[1]);
-    i64 fd=S(5,"/dev/dmem0",2,0);
-    struct sce_dmem_alloc_args a={0,SCE_DMEM_CAPACITY,L,L,3,0};
+    struct packet ready={0};
+    int peer_ready=packet(from[0],&ready,0)&&ready.phase==-1&&ready.ok&&
+        ready.token==(u64)memory_expected[peer_system].unit;
+    check(peer_ready,"dmem_share peer selects expected profile before grants");
+    if(!peer_ready) { S(37,pid,9,0);reap(pid);return 1; }
+    struct dmem_selection selected;
+    i64 fd=dmem_select(&selected,&failed);
+    struct sce_dmem_alloc_args a={0,selected.capacity,L,L,3,0};
     check(success(S(54,fd,SCE_DMEM_ALLOCATE,&a)),"dmem_share allocate owned type 3");
     if(failures) { S(37,pid,9,0);reap(pid);return 1; }
     u64 token=a.start;
@@ -180,10 +221,10 @@ int main(long *ap) {
     check(protect(fd,token,pid,0)&&exchange(token,3),"dmem_share revoke refuses remap and preserves old mapping");
     check(exchange(token,4),"dmem_share child unmaps");
     struct sce_dmem_release_args rel={token,L};
-    check(success(S(54,fd,SCE_DMEM_RELEASE,&rel))&&query(fd,token,0)&&exchange(token,5),
+    check(success(S(54,fd,SCE_DMEM_RELEASE,&rel))&&query(fd,selected.unit,token,0)&&exchange(token,5),
         "dmem_share parent release invalidates token globally");
     /* No foreign view remains: coordinates are reusable, grants are not. */
-    a=(struct sce_dmem_alloc_args){0,SCE_DMEM_CAPACITY,L,L,3,0};
+    a=(struct sce_dmem_alloc_args){0,selected.capacity,L,L,3,0};
     check(success(S(54,fd,SCE_DMEM_ALLOCATE,&a))&&a.start==token&&exchange(token,0),
         "dmem_share unmapped token reused without stale grant authority");
     token=a.start;va=C(477,0,L,0x33,1,fd,token);
@@ -194,8 +235,9 @@ int main(long *ap) {
     rel=(struct sce_dmem_release_args){token,L};
     check(success(S(54,fd,SCE_DMEM_RELEASE,&rel))&&exchange(token,7),
         "dmem_share release retains existing foreign backing (ASSUMED)");
-    a=(struct sce_dmem_alloc_args){0,SCE_DMEM_CAPACITY,L,L,3,0};
-    check(success(S(54,fd,SCE_DMEM_ALLOCATE,&a)),"dmem_share exec allocation owned by parent");
+    a=(struct sce_dmem_alloc_args){0,selected.capacity,L,L,3,0};
+    check(success(S(54,fd,SCE_DMEM_ALLOCATE,&a))&&a.start!=token,
+        "dmem_share exec allocation owned by parent respects released-token quarantine");
     token=a.start;
     int exec_ok=protect(fd,token,pid,0x33)&&exchange(token,9);
     int reaped=reap(pid);

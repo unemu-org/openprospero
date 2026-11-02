@@ -994,6 +994,9 @@ override_reason = "adapter over FreeBSD's __sysctl: Sony names and hw.pagesize (
 proto = "int orbis_sysctl(_In_reads_(namelen) const int *name, u_int namelen, _Out_writes_bytes_opt_(*oldlenp) void *old, _Inout_opt_ size_t *oldlenp, _In_reads_bytes_opt_(newlen) const void *new, size_t newlen);"
 status = "partial"  # boot-mode reads are four-byte zero (MEASURED-CONSOLE 2026-10-24, op-mol.45; private MIB numbers ASSUMED), writes reject/log EOPNOTSUPP; appinfo zero default/system-only write policy ASSUMED (op-mol.16); ptc/trcmem unavailable; kern.rng_pseudo 64 B arc4random (READ, op-mol.4); native writes limited by the jail (op-gf6.24)
 test = "tests/orbis/images/sysctl_sony.c#Sony sysctl read contract"
+# S5: TITLE mlock_total=448 MiB and mlock_avail=total-live ledger, eight-byte
+# read-only values (MEASURED); adapter-private two-int OIDs (ASSUMED).
+# SERVICE mlock_avail reads ENOENT until S7 (ASSUMED).
 # op-mol.77: machdep.openpsid=7.1076 / openpsid_for_sys=7.1075: 16 bytes,
 # short reads ENOMEM/no copy/unchanged oldlen, size query 16 (MEASURED);
 # read-only; persistent random installation identity (OWNER policy). Same
@@ -1835,7 +1838,7 @@ test = "tests/orbis/images/freebsd_files.c#476 pwrite writes at a byte offset"
 nr = 477
 name = "mmap"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2990]"   # stub 0x2990 (not exported); the export mmap (BPE9s9vQQXo, 0x125a0) reaches it, kernel_arity 6; sceKernelMmap (PGhQHd-dzv8) also reaches 477
-class = "adapter"   # S07 16 KiB pages preserved; explicit Sony bit table, GPU/system metadata; unknown bits logged/EINVAL. Evidence and remaining budget/MAP export work: docs/research/m3-mmap-bits.md
+class = "adapter"   # S07 16 KiB pages preserved; explicit Sony bit table, GPU/system metadata; TITLE flexible admission/refunds (MEASURED), exact fit/net FIXED (ASSUMED); unknown bits logged/EINVAL. Evidence and remaining MAP export work: docs/research/m3-mmap-bits.md
 overrides_freebsd = true
 override_reason = "adapter over FreeBSD's mmap: 16 KiB pages and Sony flags (S02, S07)"
 proto = "void *orbis_mmap(_In_ void *addr, size_t len, int prot, int flags, int fd, off_t pos);"
@@ -2496,6 +2499,7 @@ test = "tests/orbis/images/app_sandbox.c#585 and 602 retain firmware launch iden
 
 [[syscall]]
 nr = 586
+# MEASURED TITLE unit 1 (t4_dmem_ctx 9); payload unit 0, ASSUMED for SERVICE.
 name = "dmem_container"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1c50]"   # stub @0x1c50 (no export)
 class = "sony"
@@ -2916,9 +2920,11 @@ status = "missing"
 [[syscall]]
 nr = 628
 name = "mmap_dmem"
-fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x20d0]"   # stub @0x20d0 (no export)
+fact = "read:libkernel.sprx@11.00#0x1943a"
 class = "sony"
-status = "missing"
+status = "partial" # READ layout; ASSUMED selected-unit 477 semantics, see m3-dmem-design S3.
+proto = "void *orbis_mmap_dmem(void *addr, size_t len, int type, int prot, int flags, off_t pos);"
+test = "tests/orbis/images/dmem.c#628 selected direct mapping aliases 477 and reports the direct token"
 
 [[syscall]]
 nr = 629
@@ -3038,11 +3044,11 @@ nr = 643
 name = "enable_dmem_aliasing"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2290]"   # stub @0x2290 (no export)
 class = "sony"
-# ASSUMED policy A: modes 1/2/4 are idempotent, others EINVAL; native denied.
+# MEASURED t4_dmem_alias 24-93: modes 0..4 succeed without effect; native denied (ASSUMED).
 # MEASURED s02_dmem.expected D4: aliases already work without 643.
 status = "partial"
 proto = "int orbis_enable_dmem_aliasing(int mode);"
-test = "tests/orbis/images/dmem.c#643 aliasing modes accept 1 2 4 and reject 0 3"
+test = "tests/orbis/images/dmem.c#643 aliasing modes accept 0 through 4 without effect"
 
 [[syscall]]
 nr = 646

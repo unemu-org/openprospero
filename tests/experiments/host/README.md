@@ -256,3 +256,12 @@ record is missing, the log check is a SKIP (`console record missing`) and the VM
 the app from `OP_TITLE_APP` (a `pkg-stage` directory) or builds it with the commands above into
 `<out>/title-host` when `ORBIS_KIT_DIR` is set, and the firmware modules from `OP_PS4_FW`. Inputs,
 oracle and SKIP policy: chapter 12, "The title check (T1)".
+
+The same title traversal also runs `t4_dmem_ctx`, `t4_dmem_alloc`,
+`t4_dmem_alias`, `t4_vq_bytes`, `t4_flex_charge` and `t4_flex_refund`, each in
+its own host process. CMake already includes these sources in the generated
+experiment table. Their oracle uses `tests/experiments/<name>.expected` and
+`tests/orbis/t4_memory_guest.py`; its named masks and known divergences are
+documented in `docs/research/m3-dmem-design.md`, "S8 VM retail oracle
+(2026-11-02)". Each run keeps `retail-oracle.txt` beside the unmodified log.
+Use a host app rebuilt from this checkout when supplying `OP_TITLE_APP`.

@@ -133,6 +133,9 @@ static const struct sce_sysctl_oid {
 	{ { CTL_VM, SCE_VM_MLOCK_TOTAL }, 2,
 	    "vm.budgets.mlock_total", CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "QU", "Orbis configured flexible memory budget (8 bytes)" },
+	{ { CTL_VM, SCE_VM_MLOCK_AVAIL }, 2,
+	    "vm.budgets.mlock_avail", CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "QU", "Orbis available flexible memory budget (8 bytes)" },
 	{ { CTL_KERN, KERN_PROC, SCE_KERN_PROC_APPINFO }, 3,
 	    "kern.proc.appinfo", CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "S", "Orbis process appinfo (72 opaque bytes; append pid)" },
@@ -682,17 +685,29 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 			return (EINVAL);
 		return (sce_sysctl_openpsid(uap));
 	}
-	/* MEASURED s02_budget.expected B1: 768 MiB. READ userspace libkernel 11.00
+	/* MEASURED t4_dmem_ctx 5-6: TITLE 448 MiB; payload B1: 768 MiB.
+	 * ASSUMED payload values for SERVICE. READ userspace libkernel 11.00
 	 * 0x19120, oldlen=8 at 0x1915c: the wrapper expects a uint64_t.
-	 * ASSUMED read-only adapter leaf; mlock_avail remains unanswered. */
-	if (name[0] == CTL_VM && name[1] == SCE_VM_MLOCK_TOTAL) {
-		const uint64_t total = 768ULL << 20;
+	 * MEASURED read-only, 8-byte values. READ: the available wrapper
+	 * subtracts 1 MiB and floors in userspace; return raw bytes here. */
+	if (name[0] == CTL_VM && (name[1] == SCE_VM_MLOCK_TOTAL ||
+	    name[1] == SCE_VM_MLOCK_AVAIL)) {
+		struct sce_aspace *sa = sce_proc_get(td->td_proc)->aspace;
+		uint64_t value;
 
+		/* ASSUMED transitional SERVICE policy, until S7. */
+		if (name[1] == SCE_VM_MLOCK_AVAIL && !sa->mem->flex_charge)
+			return (ENOENT);
 		if (uap->new != NULL || uap->newlen != 0)
 			return (EPERM);
 		if (uap->namelen != 2)
 			return (EINVAL);
-		return (sce_sysctl_out(uap, &total, sizeof(total)));
+		sx_slock(&sa->lock);
+		value = sa->mem->flex_total;
+		if (name[1] == SCE_VM_MLOCK_AVAIL)
+			value -= sa->flex_charged;
+		sx_sunlock(&sa->lock);
+		return (sce_sysctl_out(uap, &value, sizeof(value)));
 	}
 	/* Other writes retain native jail/privilege checks. */
 	if (uap->new != NULL || uap->newlen != 0)

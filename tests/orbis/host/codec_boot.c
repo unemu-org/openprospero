@@ -84,6 +84,10 @@ int main(void) {
  current_fd=0;assert(!codec_open(codec_nodes[1],0,0,&td));
  assert(codec_request(0,ORBIS_VCE_SCANIN,output)==EINVAL);
  release_fd(0);orbis_codec_unload();assert(nodes==0);
+ dreset();select_profile(1);
+ assert(!orbis_codec_scanin(&td,&scan) && scan.size==0x4000);
+ assert(TAILQ_EMPTY(&state.aspace->dmem[0].allocations));
+ assert(!TAILQ_EMPTY(&state.aspace->dmem[1].allocations));
  dreset();assert(!objects && !domain_holds);
  assert(graphics_lock_waits>0);(void)observations;
  puts("codec boot host PASS");return 0;

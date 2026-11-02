@@ -1,5 +1,6 @@
 /* ADR-013: own Orbis parent, own native child, raw syscalls only. */
 #include "mmap_probe.h"
+#include "dmem_select.h"
 #define RFPROC 0x10
 #define RFMEM 0x20
 #define RFFDG 4
@@ -239,8 +240,9 @@ static void errors(void) {
         ok &= f && r==EINVAL && no_child();
     }
     check(ok,"rfork unsupported flags return EINVAL and create no child");
-    int fd=sc6(5,(i64)"/dev/dmem0",2,0,0,0,0,&f);
-    struct alloc {u64 start,end,len,align;unsigned type,pad;} a={0,768UL<<20,PAGE16,PAGE16,0,0};
+    struct dmem_selection selected;
+    int fd=dmem_select(&selected,&f);
+    struct alloc {u64 start,end,len,align;unsigned type,pad;} a={0,selected.capacity,PAGE16,PAGE16,0,0};
     if(f) {check(0,"copying fork with live dmem returns EBUSY and no child");return;}
     sc6(54,fd,0xc0288001UL,(i64)&a,0,0,0,&f);
     ok=!f;
@@ -322,10 +324,47 @@ static int stress(const char *stop_path) {
     check(ok && !mutator_error,"copying fork during module mutation inherits symbols with matching VM mappings");
     return fails;
 }
+/* ASSUMED ADR-013 amendment: copying fork copies the flexible charge,
+ * then each aspace accounts independently. No live dmem or pool state. */
+static int flexible_available(u64 *available) {
+    const char *name="vm.budgets.mlock_avail";
+    int meta[2]={0,3}, oid[24], f;
+    u64 len=sizeof(oid);
+    sc6(202,(i64)meta,2,(i64)oid,(i64)&len,(i64)name,slen(name),&f);
+    if(f || len!=8) return 0;
+    len=8;
+    sc6(202,(i64)oid,2,(i64)available,(i64)&len,0,0,&f);
+    return !f && len==8;
+}
+static void flexible_fork(void) {
+    int f,ok;
+    u64 before=0, charged=0, after=0;
+    ok=flexible_available(&before);
+    u64 addr=mm(0,PAGE16,3,MAP_ANON|MAP_PRIVATE,&f);
+    check(ok && !f && flexible_available(&charged) && charged+PAGE16==before,
+          "title anonymous map charges before copying fork");
+    if(f) return;
+    i64 pid=sc6(2,0,0,0,0,0,0,&f);
+    if(!f && pid==0) {
+        ok=flexible_available(&after) && after==charged;
+        sc6(73,addr,PAGE16,0,0,0,0,&f);
+        ok &= !f && flexible_available(&after) && after==before;
+        u64 own=mm(0,2*PAGE16,3,MAP_ANON|MAP_PRIVATE,&f);
+        ok &= !f && flexible_available(&after) && after+2*PAGE16==before;
+        if(!f) sc6(73,own,2*PAGE16,0,0,0,0,&f);
+        sys_exit(ok?23:88);
+    }
+    ok=!f && pid>0 && wait_status(pid,23<<8);
+    ok &= flexible_available(&after) && after==charged;
+    check(ok,"ASSUMED copying fork copies charge; child map/unmap leaves parent ledger independent");
+    unmap(addr,PAGE16);
+    check(flexible_available(&after) && after==before,"parent unmap independently refunds copied charge");
+}
 int main(long *ap) {
     char **argv=(char **)(ap+1);
     if(*ap>1 && argv[1][0]=='s') return stress(*ap>2 ? argv[2] : 0);
     int f;
+    flexible_fork();
     (void)mapping; /* shared helper header; this fixture checks access only */
     parent_ssize=stack_pages();
         test_page=mm(0,PAGE16,3,MAP_ANON|0x2000,&f);

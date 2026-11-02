@@ -1843,7 +1843,19 @@
 		    uint64_t cookie
 		);
 	}
-623-631	AUE_NULL	UNIMPL	nosys
+623-627	AUE_NULL	UNIMPL	nosys
+; sony read:libkernel.sprx@11.00#0x1943a
+628	AUE_NULL	STD {
+		void *orbis_mmap_dmem(
+		    void *addr,
+		    size_t len,
+		    int type,
+		    int prot,
+		    int flags,
+		    off_t pos
+		);
+	}
+629-631	AUE_NULL	UNIMPL	nosys
 ; sony orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2130]
 632	AUE_NULL	STD {
 		int orbis_thr_suspend_ucontext(

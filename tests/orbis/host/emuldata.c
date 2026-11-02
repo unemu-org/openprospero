@@ -34,7 +34,8 @@ fresh(struct sce_proc *sp)
 {
 	struct sce_aspace *sa = sp->aspace;
 
-	return (sp->refs == 1 && sa->refs == 1 && TAILQ_EMPTY(&sa->objs) &&
+	return (sa->mem->unit == 0 && sa->dmem[0].capacity == SCE_DMEM_CAPACITY &&
+	    !sa->mem->flex_charge && sp->refs == 1 && sa->refs == 1 && TAILQ_EMPTY(&sa->objs) &&
 	    TAILQ_EMPTY(&sa->mmap_attrs) && sa->next_handle == 1 &&
 	    !sa->startup_done && TAILQ_EMPTY(&sp->namedobjs.objects) &&
 	    sp->title && sp->dmem_identity != 0 && !sp->ptype && !sp->appinfo[0] &&

@@ -160,8 +160,9 @@ loop: second=3 timers rc=0x8002003c calls=60 failures=0 error=0x00000000 events=
   Always attempt unmount after a successful mount, including malformed paths.
   No fallback directory or libc/errno file calls.
 - **Direct memory:** query available direct size, configured flexible size and
-  available flexible size once; log values only on success. The VM's currently
-  expected available-flexible error does not abort. Allocate 2 MiB, type 3,
+  available flexible size once; all three queries are expected to succeed, and
+  their values are logged. TITLE configured flexible size is 448 MiB (MEASURED);
+  available follows the live ledger (S5). Allocate 2 MiB, type 3,
   alignment 2 MiB; map CPU read/write, fill/check every word with an indexed
   pattern, log physical offset and VA. Unmap and release at exit, including
   release after mapping failure. No GPU permissions or graphics API.

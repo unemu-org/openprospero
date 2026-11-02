@@ -1,5 +1,6 @@
 /* Authored fixture: no Sony runtime. Run at SysCore's policy path or as title. */
 #include "freebsd_test.h"
+#include "memory_expect.h"
 #define EPERM 1
 #define EOPNOTSUPP 45
 static unsigned char child_stack[65536] __attribute__((aligned(16)));
@@ -25,6 +26,7 @@ static int member(i64 id,int type) {
 int main(long *ap) {
     (void)success; (void)same;
     int system=ap[0]>1 && ((char *)ap[2])[0]=='s';
+    check(memory_profile_matches(system), "launch memory profile matches invocation mode");
     if(!system) {
         check(error(S(675,0,0,0),EPERM), "launch title zero reservation denied");
         check(error(S(648,1,0,0),EPERM), "launch title notification denied");

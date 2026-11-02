@@ -3,10 +3,12 @@ These tests establish translation, delegation and metadata. An interval-map doub
 models FIXED deletion before insertion failure; it does not simulate VM placement.
 """
 import ctypes as C
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import os
 from pathlib import Path
 import re
+import random
 import shutil
 import subprocess
 import tempfile
@@ -22,6 +24,8 @@ SHIM = r"""
 #include <string.h>
 #include <sys/types.h>
 #include <sys/queue.h>
+#include <stdarg.h>
+#include <sched.h>
 #ifndef TAILQ_FOREACH_SAFE
 #define TAILQ_FOREACH_SAFE(v,h,f,n) \
  for ((v)=TAILQ_FIRST(h); (v) && ((n)=TAILQ_NEXT(v,f),1); (v)=(n))
@@ -73,12 +77,14 @@ static void kfree(void *p, int type) { (void)type; free(p); }
 #define free(p,t) kfree(p,t)
 typedef uintptr_t vm_offset_t;
 struct sx { int locked; };
-static void sx_xlock(struct sx *s) { if(s->locked) abort(); s->locked=1; }
+static void sx_xlock(struct sx *s) {
+ while(__atomic_exchange_n(&s->locked,1,__ATOMIC_ACQUIRE)) sched_yield();
+}
 #define SA_XLOCKED 1
 #define sx_assert(s,a) do { (void)(a); if(!(s)->locked) abort(); } while(0)
-static void sx_xunlock(struct sx *s) { if(!s->locked) abort(); s->locked=0; }
+static void sx_xunlock(struct sx *s) { if(!s->locked) abort(); __atomic_store_n(&s->locked,0,__ATOMIC_RELEASE); }
 struct sce_aspace;
-static int sce_aspace_xlock(struct sce_aspace *);
+int sce_aspace_xlock(struct sce_aspace *);
 
 static int copyinstr(const char *src, char *dst, size_t cap, size_t *done) {
  if((uintptr_t)src <= 0x1000 || (uintptr_t)src == UINTPTR_MAX) return EFAULT;
@@ -99,7 +105,10 @@ int sce_dmem_mmap_check(struct file *, int, int, int);
 #define SCE_MTYPE_NONE (-1)
 #define SCE_DMEM_TYPES 11
 struct sce_bpool { uint64_t total, committed; };
-struct sce_aspace { struct sx lock; TAILQ_HEAD(, sce_mmap_attr) mmap_attrs;
+struct sce_mem_profile { uint64_t flex_total; bool flex_charge; };
+static const struct sce_mem_profile service_mem={768ULL<<20,false}, title_mem={448ULL<<20,true};
+struct sce_aspace { const struct sce_mem_profile *mem; uint64_t flex_charged; struct sx lock; TAILQ_HEAD(, sce_mmap_attr) mmap_attrs;
+ unsigned fork_copies;
  struct thread *dmem_mapper;
  uint64_t dmem_map_len, dmem_map_offset;
  int dmem_map_flags, dmem_map_prot, dmem_map_type;
@@ -107,7 +116,7 @@ struct sce_aspace { struct sx lock; TAILQ_HEAD(, sce_mmap_attr) mmap_attrs;
  bool dmem_map_direct, dmem_map_pool;
  struct sce_bpool bpool;
 };
-struct sce_proc { struct sce_aspace *aspace; };
+struct sce_proc { struct sce_aspace *aspace; unsigned int flex_logged; };
 void sce_mmap_metadata_cover(struct sce_proc *, uintptr_t, uintptr_t);
 typedef struct vm_object *vm_object_t;
 #define MAP_ENTRY_IS_SUB_MAP 1
@@ -117,8 +126,8 @@ struct vm_map_entry { uintptr_t start, end; struct vm_map_entry *next;
 typedef struct vm_map_entry *vm_map_entry_t;
 struct vm_map { struct vm_map_entry header; int locked; };
 typedef struct vm_map *vm_map_t;
-struct vmspace { struct vm_map vm_map; };
-struct proc { struct sce_proc *sp; struct vmspace *p_vmspace; };
+struct vmspace { struct vm_map vm_map; char *vm_taddr, *vm_daddr; };
+struct proc { struct sce_proc *sp; struct vmspace *p_vmspace; int p_pid; char p_comm[20]; };
 struct thread { struct proc *td_proc; long td_retval[2]; };
 static int cap_mmap_rights, mmap_file_refs;
 static struct file mmap_file;
@@ -129,6 +138,9 @@ static void fdrop(struct file *fp, struct thread *t) {
  (void)fp; (void)t; if(mmap_file_refs!=1) abort(); mmap_file_refs--;
 }
 struct orbis_mmap_args { void *addr; size_t len; int prot, flags, fd; off_t pos; };
+struct orbis_mmap_dmem_args { void *addr; size_t len; int type, prot, flags; off_t pos; };
+struct mmap_req;
+int sce_dmem_mmap(struct thread *, const struct mmap_req *);
 struct orbis_munmap_args { void *addr; size_t len; };
 struct orbis_mprotect_args { void *addr; size_t len; int prot; };
 struct orbis_mname_args { void *addr; size_t len; const char *name; };
@@ -137,24 +149,64 @@ struct mmap_req { uintptr_t mr_hint; size_t mr_len; int mr_prot, mr_flags, mr_fd
  int (*mr_check_fp_fn)(struct file *, int, int, int);
 };
 static struct sce_aspace aspace;
-static int gate_error;
-static int sce_aspace_xlock(struct sce_aspace *sa) { if(gate_error) return gate_error; sx_xlock(&sa->lock); return 0; }
+static int gate_error, concurrent_mode;
+static void vm_insert(uintptr_t, uintptr_t);
+static uint64_t revoke_charge;
+static int gate_wait_error, gate_sleeps, revoke_fork, revoke_order, gate_repinned;
+static void (*gate_snapshot)(struct sce_aspace *);
+#define PCATCH 1
+#ifndef ERESTART
+#define ERESTART 85
+#endif
+static int vm_xlock_sig(struct sx *s) { if(gate_error) return gate_error; sx_xlock(s); return 0; }
+static int sx_sleep(void *chan, struct sx *s, int flags, const char *name, int ticks) {
+ (void)name; (void)ticks;
+ if(flags!=PCATCH || !gate_snapshot) abort();
+ sx_xunlock(s); sx_xlock(s); gate_sleeps++; revoke_order=revoke_order*10+2;
+ if(gate_wait_error) return gate_wait_error;
+ gate_snapshot(chan); return 0;
+}
+/* FORK GATE */
 /* These VM-only harnesses model an unattached GPU. The real pinned-export
  * lifetime and dropped-lock waits run in the focused custom-QEMU fixture. */
 static int sce_gpu_revoke(struct sce_aspace *sa, uint64_t start, uint64_t end) {
- sx_assert(&sa->lock,SA_XLOCKED); (void)start;(void)end;return 0;
+ sx_assert(&sa->lock,SA_XLOCKED); (void)start;(void)end;
+ if(gate_snapshot) revoke_order=revoke_order*10+1; gate_repinned=0;
+ /* A copying fork closes the gate during gcchange/gcrevoke/the wire wait. */
+ if(revoke_fork) {
+  sx_xunlock(&sa->lock); sx_xlock(&sa->lock);
+  sa->fork_copies++; revoke_fork=0;
+ }
+ /* A competing map can finish while the GPU round trip drops the lock. */
+ if(revoke_charge) {
+  sx_xunlock(&sa->lock); sx_xlock(&sa->lock);
+  struct sce_mmap_attr *a=calloc(1,sizeof(*a));
+  a->start=0xa00000000UL; a->end=a->start+revoke_charge-sa->flex_charged;
+  a->kind=SCE_MMAP_FLEXIBLE; a->charged=true;
+  TAILQ_INSERT_TAIL(&sa->mmap_attrs,a,link); vm_insert(a->start,a->end);
+  sa->flex_charged=revoke_charge; revoke_charge=0;
+ }
+ return 0;
 }
 static int __attribute__((unused)) sce_gpu_revoke_object(struct sce_aspace *sa, struct vm_object *obj,
  uint64_t start, uint64_t end) { (void)obj;return sce_gpu_revoke(sa,start,end); }
 
 static struct sce_proc state = { .aspace=&aspace };
 static struct vmspace space;
-static struct proc process = { &state, &space };
+static struct proc process = { .sp=&state, .p_vmspace=&space };
 static struct thread td = { &process, {0,0} };
 static struct mmap_req seen;
 static uintptr_t placed;
 static int calls, result, logs, logged_prot, logged_flags;
-static int delete_on_failure;
+static int delete_on_failure, flex_logs;
+static int atomic_testandset_int(volatile unsigned int *p, unsigned int bit) {
+ return (__atomic_fetch_or(p,1u<<bit,__ATOMIC_RELAXED)>>bit)&1;
+}
+#define LOG_WARNING 4
+static void flex_log(int level, const char *fmt, ...) {
+ (void)level; (void)fmt; flex_logs++;
+}
+#define log flex_log
 static struct sce_proc *sce_proc_get(struct proc *p) { return p->sp; }
 static void vm_map_lock_read(vm_map_t m) {
  if(!state.aspace->lock.locked || m->locked) abort();
@@ -215,7 +267,7 @@ static void sce_unsupported(struct thread *t, const char *name, const char *fmt,
  (void)t; (void)name; (void)fmt; logs++; logged_prot=p; logged_flags=f;
 }
 static int kern_mmap(struct thread *t, const struct mmap_req *mr) {
- if(!state.aspace->lock.locked) abort();
+ if(!state.aspace->lock.locked || gate_repinned) abort();
  calls++; seen=*mr;
  if(mr->mr_check_fp_fn) {
   struct file fp={0};
@@ -230,26 +282,71 @@ static int kern_mmap(struct thread *t, const struct mmap_req *mr) {
  if((mr->mr_flags & (MAP_FIXED|MAP_EXCL))==MAP_FIXED)
   vm_delete(mr->mr_hint,mr->mr_hint+mr->mr_len);
  if(result) { t->td_retval[0]=0xdead00000UL; return result; }
- vm_delete(placed,placed+mr->mr_len);
- vm_insert(placed,placed+mr->mr_len);
- t->td_retval[0]=placed; return 0;
+ uintptr_t out=concurrent_mode ? mr->mr_hint : placed;
+ vm_delete(out,out+mr->mr_len);
+ vm_insert(out,out+mr->mr_len);
+ t->td_retval[0]=out; return 0;
 }
 static int kern_munmap(struct thread *t, uintptr_t addr, size_t len) {
- (void)t; if(!state.aspace->lock.locked) abort();
+ (void)t; if(!state.aspace->lock.locked || gate_repinned) abort();
  calls++; seen.mr_hint=addr; seen.mr_len=len;
  if(!result) vm_delete(addr,addr+len);
  return result;
 }
 static int kern_mprotect(struct thread *t, uintptr_t addr, size_t len, int prot, int flags) {
- (void)t; (void)flags; calls++; seen.mr_hint=addr; seen.mr_len=len; seen.mr_prot=prot;
+ (void)t; (void)flags; if(gate_repinned) abort(); calls++; seen.mr_hint=addr; seen.mr_len=len; seen.mr_prot=prot;
  return result;
 }
 """
+
+
+def fork_gate_source():
+    source = (REPO / 'kernel/sys/compat/sce/sce_fork.c').read_text()
+    gate = source[source.index('int\nsce_aspace_fork_wait('):source.index('/* All non-NULL')]
+    # Graphics doubles have their own interruptible global-lock acquisition.
+    return gate.replace('sx_xlock_sig(', 'vm_xlock_sig(')
+
+
+AFTER_ATTR = AFTER_ATTR.replace('/* FORK GATE */', fork_gate_source())
+
 API = r"""
+void concurrent_start(void) { concurrent_mode=1; }
+int concurrent_map(uintptr_t addr) {
+ struct thread t={.td_proc=&process};
+ struct orbis_mmap_args a={(void *)addr,0x4000,3,0x1012,-1,0};
+ return sys_orbis_mmap(&t,&a);
+}
+void title_profile(void) { state.aspace->mem=&title_mem; }
+uint64_t flex_charged(void) { return state.aspace->flex_charged; }
+uint64_t charged_records(void) {
+ uint64_t sum=0; struct sce_mmap_attr *a;
+ TAILQ_FOREACH(a,&state.aspace->mmap_attrs,link) if(a->charged) {
+  if(a->kind!=SCE_MMAP_FLEXIBLE || a->system) abort();
+  sum+=a->end-a->start;
+ }
+ return sum;
+}
+void charge_during_revoke(uint64_t value) { revoke_charge=value; }
+int flex_log_count(void) { return flex_logs; }
+int revoke_mappings(uintptr_t start, size_t len) {
+ sx_xlock(&state.aspace->lock);
+ for(vm_map_entry_t e=space.vm_map.header.next; e!=&space.vm_map.header; e=e->next)
+  e->offset=e->start;
+ result=0;
+ int error=sce_mmap_revoke(&td,&state,NULL,start,start+len);
+ sx_xunlock(&state.aspace->lock); return error;
+}
+/* Partial ranges exercise the same refund helper independently of objects. */
+void revoke_range(uintptr_t start, size_t len) {
+ sx_xlock(&state.aspace->lock); vm_delete(start,start+len);
+ sce_mmap_metadata_remove(&state,start,start+len); sx_xunlock(&state.aspace->lock);
+}
 void set_hmd_file(int value) { hmd_file = value; }
 void gate_fault(int error) { gate_error=error; }
 void reset(void) {
- gate_error=0; hmd_file=false;
+ gate_error=concurrent_mode=0; hmd_file=false; revoke_charge=0;
+ gate_wait_error=gate_sleeps=revoke_fork=revoke_order=gate_repinned=0; gate_snapshot=NULL; state.aspace->fork_copies=0;
+ state.aspace->mem=&service_mem; state.aspace->flex_charged=0; state.flex_logged=0; flex_logs=0;
  struct sce_mmap_attr *a;
  while((a=TAILQ_FIRST(&state.aspace->mmap_attrs)) != NULL) {
   TAILQ_REMOVE(&state.aspace->mmap_attrs,a,link); free(a,M_SCE_DYNLIB);
@@ -339,6 +436,30 @@ int ordered(void) {
  }
  return 1;
 }
+static uintptr_t snapshot_addr;
+static uint64_t snapshot_charge, snapshot_pool;
+static int snapshot_mapped, snapshot_attrs, snapshot_records;
+static void copy_at_gate(struct sce_aspace *sa) {
+ snapshot_charge=sa->flex_charged; snapshot_pool=sa->bpool.committed;
+ snapshot_mapped=mapped(snapshot_addr); snapshot_attrs=attrs(snapshot_addr);
+ snapshot_records=attr_count(); sa->fork_copies=0;
+ /* A submit wins the lock after fork opens the gate, before the waiter
+  * reacquires it. Its pins must be revoked again before any mutation. */
+ gate_repinned=1;
+}
+void fork_during_revoke(uintptr_t addr, int error) {
+ snapshot_addr=addr; gate_wait_error=error; gate_snapshot=copy_at_gate; revoke_fork=1;
+ gate_sleeps=revoke_order=gate_repinned=0; snapshot_charge=UINT64_MAX; snapshot_mapped=-1;
+}
+int fork_waits(void) { return gate_sleeps; }
+int fork_revoke_order(void) { return revoke_order; }
+int gpu_repinned(void) { return gate_repinned; }
+uint64_t child_charge(void) { return snapshot_charge; }
+uint64_t child_pool(void) { return snapshot_pool; }
+int child_mapped(void) { return snapshot_mapped; }
+int child_attrs(void) { return snapshot_attrs; }
+int child_records(void) { return snapshot_records; }
+int aspace_locked(void) { return state.aspace->lock.locked; }
 """
 
 
@@ -359,7 +480,8 @@ class MmapAdapter(unittest.TestCase):
         cfile, lib = Path(cls.tmp.name) / "vm.c", Path(cls.tmp.name) / "vm.so"
         check_stub = '''int sce_dmem_mmap_check(struct file *fp, int p, int m, int f) {
  (void)fp; (void)p; (void)m; (void)f; return EINVAL;
-}\n'''
+}
+int sce_dmem_mmap(struct thread *t, const struct mmap_req *r) { (void)t; (void)r; return EINVAL; }\n'''
         cfile.write_text(SHIM + attr + AFTER_ATTR + src + API + check_stub)
         cc = os.environ.get("CC") or shutil.which("clang")
         if not cc:
@@ -384,6 +506,12 @@ class MmapAdapter(unittest.TestCase):
         cls.lib.mtype_of.argtypes = [C.c_ulong]
         cls.lib.pool_record.argtypes = [C.c_ulong, C.c_ulong, C.c_int]
         cls.lib.pool_committed.restype = C.c_ulong
+        cls.lib.flex_charged.restype = cls.lib.charged_records.restype = C.c_uint64
+        cls.lib.concurrent_map.argtypes = [C.c_ulong]
+        cls.lib.charge_during_revoke.argtypes = [C.c_uint64]
+        cls.lib.fork_during_revoke.argtypes = [C.c_ulong, C.c_int]
+        cls.lib.child_charge.restype = C.c_uint64
+        cls.lib.revoke_range.argtypes = cls.lib.revoke_mappings.argtypes = [C.c_ulong, C.c_ulong]
 
     def setUp(self):
         self.lib.reset()
@@ -395,6 +523,199 @@ class MmapAdapter(unittest.TestCase):
     @property
     def req(self):
         return self.lib.request().contents
+
+    def assert_ledger(self, expected):
+        self.assertEqual(self.lib.flex_charged(), expected)
+        self.assertEqual(self.lib.charged_records(), expected)
+        self.assertLessEqual(expected, 448 << 20)
+        self.assertEqual(self.lib.ordered(), 1)
+
+    def test_title_charge_rounding_and_admission_boundaries(self):
+        self.lib.title_profile()
+        total, page, base = 448 << 20, 0x4000, 0x880000000
+        self.assertEqual(self.mmap(length=total-page), 0)
+        self.assert_ledger(total-page)
+        before = self.lib.attr_count()
+        # MEASURED: over budget is EINVAL without reaching VM. No new record.
+        self.assertEqual(self.mmap(length=page+1, output=base+total), errno.EINVAL)
+        self.assertEqual(self.lib.count_calls(), 0)
+        self.assertEqual(self.lib.attr_count(), before)
+        self.assertEqual(self.lib.mapped(base+total), 0)
+        self.assert_ledger(total-page)
+        # ASSUMED: exact fit; one byte is rounded to a full Sony page.
+        self.assertEqual(self.mmap(length=1, output=base+total-page), 0)
+        self.assert_ledger(total)
+        for _ in range(2):
+            self.assertEqual(self.mmap(output=base+total), errno.EINVAL)
+        self.assertEqual(self.lib.flex_log_count(), 1)
+        self.assertEqual(self.lib.count_logs(), 0)  # no shared unsupported budget
+        self.assert_ledger(total)
+
+    def test_title_partial_refunds_fixed_net_and_failed_excl(self):
+        self.lib.title_profile()
+        total, page, base = 448 << 20, 0x4000, 0x880000000
+        self.assertEqual(self.mmap(length=total), 0)
+        self.assertEqual(self.mmap(flags=0x1012, addr=base+page, output=base+page), 0)
+        self.assert_ledger(total)
+        count = self.lib.attr_count()
+        self.assertEqual(self.mmap(flags=0x5012, addr=base, error=errno.EEXIST), errno.EINVAL)
+        self.assertEqual(self.lib.count_calls(), 0)  # EXCL gets no overlap credit
+        self.assertEqual(self.lib.attr_count(), count)
+        self.assert_ledger(total)
+        self.assertEqual(self.lib.unmap_probe(base+page, page, 0), 0)
+        self.assert_ledger(total-page)
+        # An admitted EXCL VM failure also keeps both map and records intact.
+        self.assertEqual(self.mmap(flags=0x5012, addr=base, error=errno.EEXIST), errno.EEXIST)
+        self.assert_ledger(total-page)
+        self.assertEqual(self.lib.unmap_probe(base, page, errno.EINVAL), errno.EINVAL)
+        self.assert_ledger(total-page)
+        self.assertEqual(self.lib.unmap_probe(base, total, 0), 0)
+        self.assert_ledger(0)
+
+    def test_title_failed_destructive_fixed_and_uncharged_replacement(self):
+        self.lib.title_profile()
+        base, page = 0x880000000, 0x4000
+        self.assertEqual(self.mmap(length=5*page), 0)
+        self.lib.fail_after_delete()
+        self.assertEqual(self.mmap(flags=0x1012, addr=base+page, length=2*page,
+                                   error=errno.ENOMEM), errno.ENOMEM)
+        self.assert_ledger(3*page)
+        self.assertEqual(self.lib.mapped(base), 1)
+        self.assertEqual(self.lib.mapped(base+page), 0)
+        self.assertEqual(self.lib.mapped(base+3*page), 1)
+        self.assertEqual(self.mmap(flags=0x3012, addr=base, output=base), 0)
+        self.assert_ledger(2*page)
+        self.lib.revoke_range(base+3*page, page)
+        self.assert_ledger(page)
+
+    def test_title_production_revoke_refunds_charged_records(self):
+        self.lib.title_profile()
+        base = 0x880000000
+        self.assertEqual(self.mmap(length=0x8000), 0)
+        self.assertEqual(self.lib.revoke_mappings(base, 0x8000), 0)
+        self.assert_ledger(0)
+        self.assertEqual(self.lib.attr_count(), 0)
+        self.assertEqual(self.lib.mapped(base), 0)
+
+    def test_title_classification_after_translation(self):
+        page, base = 0x4000, 0x880000000
+        for flags, prot, fd, charged in (
+                (0x1002, 0, -1, True), (0x1001, 3, -1, True),
+                (0x1002, 0x33, -1, True), (0x400, 3, -1, True),
+                (0x3102, 0, -1, False), (0x3002, 3, -1, False),
+                (1, 3, 3, False)):
+            with self.subTest(flags=flags, prot=prot):
+                self.lib.reset(); self.lib.title_profile()
+                self.assertEqual(self.mmap(flags=flags, prot=prot, fd=fd), 0)
+                self.assert_ledger(page if charged else 0)
+        self.lib.reset()
+        self.assertEqual(self.mmap(length=1<<30), 0)  # MEASURED payload B2
+        self.assertEqual(self.lib.attr_count(), 0)
+        self.assert_ledger(0)
+
+    def test_title_admission_follows_dropped_lock_gpu_revoke(self):
+        self.lib.title_profile()
+        self.assertEqual(self.mmap(), 0)
+        # The GPU double models a competing map finishing during revoke.
+        self.lib.charge_during_revoke(448<<20)
+        self.assertEqual(self.mmap(flags=0x1012, addr=0x990000000), errno.EINVAL)
+        self.assertEqual(self.lib.count_calls(), 0)
+        self.assert_ledger(448<<20)
+
+    def test_revoke_rechecks_copying_fork_before_vm_and_ledger_changes(self):
+        base, page = 0x880000000, 0x4000
+        for operation in ('fixed', '73', '74', '379'):
+            with self.subTest(operation=operation):
+                self.lib.reset(); self.lib.title_profile()
+                self.assertEqual(self.mmap(prot=0x33), 0)
+                self.lib.fork_during_revoke(base, 0)
+                if operation == 'fixed':
+                    result = self.mmap(flags=0x1012, addr=base, length=2*page, output=base)
+                elif operation == '73':
+                    result = self.lib.unmap_probe(base, page, 0)
+                elif operation == '74':
+                    result = self.lib.protect_probe(base, page, 0x11, 0)
+                else:
+                    result = self.lib.mtype_probe(base, page, 4, 3, 0)
+                self.assertEqual(result, 0)
+                self.assertEqual(self.lib.fork_waits(), 1)
+                self.assertEqual(self.lib.fork_revoke_order(), 121)
+                self.assertEqual(self.lib.gpu_repinned(), 0)
+                self.assertEqual((self.lib.child_charge(), self.lib.child_mapped(),
+                                  self.lib.child_attrs(), self.lib.child_records()),
+                                 (page, 1, 0x30, 1))
+                self.assert_ledger(2*page if operation == 'fixed' else
+                                   0 if operation == '73' else page)
+                self.assertEqual(self.lib.aspace_locked(), 0)
+
+    def test_revoke_gate_interrupts_leave_vm_and_ledger_unchanged(self):
+        base, page = 0x880000000, 0x4000
+        for error in (errno.EINTR, 85):  # ERESTART from the host kernel double
+            for operation in ('fixed', '73', '74', '379'):
+                with self.subTest(error=error, operation=operation):
+                    self.lib.reset(); self.lib.title_profile()
+                    self.assertEqual(self.mmap(prot=0x33), 0)
+                    self.lib.fork_during_revoke(base, error)
+                    if operation == 'fixed':
+                        result = self.mmap(flags=0x1012, addr=base, output=base)
+                    elif operation == '73':
+                        result = self.lib.unmap_probe(base, page, 0)
+                    elif operation == '74':
+                        result = self.lib.protect_probe(base, page, 0x11, 0)
+                    else:
+                        result = self.lib.mtype_probe(base, page, 4, 3, 0)
+                    self.assertEqual(result, error)
+                    self.assertEqual(self.lib.fork_waits(), 1)
+                    self.assertEqual(self.lib.count_calls(), 0)
+                    self.assertEqual(self.lib.mapped(base), 1)
+                    self.assertEqual(self.lib.attrs(base), 0x30)
+                    self.assertEqual(self.lib.aspace_locked(), 0)
+                    self.assert_ledger(page)
+
+    def test_two_title_threads_admit_only_one_last_page(self):
+        self.lib.title_profile()
+        self.assertEqual(self.mmap(length=(448<<20)-0x4000), 0)
+        self.lib.concurrent_start()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(self.lib.concurrent_map, (0x990000000, 0x990004000)))
+        self.assertEqual(sorted(results), [0, errno.EINVAL])
+        self.assert_ledger(448<<20)
+
+    def test_title_seeded_ledger_invariant(self):
+        self.lib.title_profile()
+        rng = random.Random(0x5F1E2026)
+        base, page, pages = 0x880000000, 0x4000, 96
+        # Independent per-page model, including holes and uncharged maps.
+        model = [None] * pages
+        for step in range(1600):
+            start = rng.randrange(pages)
+            count = rng.randrange(1, min(8, pages-start)+1)
+            addr, length = base+start*page, count*page
+            op = rng.choice(('map', 'unmap', 'fixed', '74', '379', '588', 'split', 'revoke'))
+            with self.subTest(step=step, op=op):
+                if op in ('map', 'fixed'):
+                    system = rng.choice((False, False, True))
+                    flags = 0x1002 | (0x2000 if system else 0)
+                    if op == 'fixed': flags |= 0x10
+                    elif any(v is not None for v in model[start:start+count]): continue
+                    self.assertEqual(self.mmap(flags=flags, addr=addr, length=length, output=addr), 0)
+                    model[start:start+count] = [not system]*count
+                elif op in ('unmap', 'revoke'):
+                    if op == 'unmap': self.assertEqual(self.lib.unmap_probe(addr, length, 0), 0)
+                    else: self.lib.revoke_range(addr, length)
+                    model[start:start+count] = [None]*count
+                elif op == '588':
+                    want = 0 if all(v is not None for v in model[start:start+count]) else errno.EINVAL
+                    self.assertEqual(self.lib.name_probe(addr, length, b'property'), want)
+                elif op == '74':
+                    self.assertEqual(self.lib.protect_probe(addr, length, 0x13, 0), 0)
+                elif op == '379':
+                    # 379 requires a fully mapped range; its metadata cover splits.
+                    if any(v is None for v in model[start:start+count]): continue
+                    self.assertEqual(self.lib.mtype_probe(addr, length, 3, 0x13, 0), 0)
+                else:
+                    self.assertEqual(self.lib.protect_probe(addr+1, 1, 1, 0), 0)
+                self.assert_ledger(sum(v is True for v in model)*page)
 
     def test_hmd_maps_have_read_only_ceiling_and_refuse_write_execute(self):
         self.lib.set_hmd_file(1)

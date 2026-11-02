@@ -127,7 +127,7 @@ sce_authinfo_relpath(struct vnode *vp, struct vnode *root, char *buf,
  * (docs/research/m3-authinfo.md section 2).
  */
 static const struct sce_authinfo_policy *
-sce_authinfo_policy(struct thread *td, struct vnode *vp)
+sce_authinfo_policy(struct thread *td, struct vnode *vp, bool census)
 {
 	const struct sce_authinfo_policy *pol;
 	struct vnode *lower, *root;
@@ -171,6 +171,14 @@ sce_authinfo_policy(struct thread *td, struct vnode *vp)
 			break;
 		}
 	}
+	/* ASSUMED profile boundary: census unlisted firmware exec images before
+	 * the title memory profile changes. One line per image, independent of
+	 * the shared sce_unsupported per-call budget. */
+	if (census && error == 0 && pol == &sce_authinfo_default &&
+	    (strncmp(path, "/system/", 8) == 0 ||
+	    strncmp(path, "/system_ex/", 11) == 0))
+		printf("sce.authinfo census pid=%d default title profile: %.*s\n",
+		    td->td_proc->p_pid, MAXPATHLEN - 1, path);
 	free(buf, M_TEMP);
 	return (pol);
 }
@@ -192,7 +200,7 @@ sce_authinfo_exec(struct thread *td, struct sce_proc *sp, struct vnode *vp)
 	const struct sce_authinfo_policy *pol;
 
 	sx_assert(&sp->lock, SA_XLOCKED);
-	pol = sce_authinfo_policy(td, vp);
+	pol = sce_authinfo_policy(td, vp, true);
 	sce_authinfo_fill(&sp->authinfo, pol);
 	sp->ptype = sp->budget != NULL ? sce_budget_ptype(sp->budget) : pol->ptype;
 	sp->proc_type_flags = pol->proc_type_flags;
@@ -356,7 +364,7 @@ sys_orbis_get_self_auth_info(struct thread *td,
 	}
 	VOP_UNLOCK(vp);
 	if (error == 0)
-		sce_authinfo_fill(&ai, sce_authinfo_policy(td, vp));
+		sce_authinfo_fill(&ai, sce_authinfo_policy(td, vp, false));
 	vrele(vp);
 free_path:
 	free(path, M_TEMP);

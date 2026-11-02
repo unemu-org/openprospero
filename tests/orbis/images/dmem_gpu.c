@@ -3,12 +3,12 @@
  * VirtualQuery (572) is not implemented; CPU permissions use native kinfo.
  * run.py checks read/write fault modes in separate processes. */
 #include "mmap_probe.h"
+#include "dmem_select.h"
 
 #define BASE 0xffc000000UL
 #define LENGTH 0x1000000UL
 #define EXACT_FLAGS 0x15800011
 #define PRIVATE_MODE 0x800000
-#define CAPACITY (768UL << 20)
 #define ALLOC 0xc0288001UL
 #define RELEASE 0x80108002UL
 #define AVAILABLE 0xc0208016UL
@@ -31,14 +31,18 @@ int main(long *ap)
 {
     int f, ok, failed;
     i64 fd, other, r, alias;
-    struct allocation a = {0, 0x500000000UL, LENGTH, 0x200000, 10, 0};
-    struct available av = {0, CAPACITY, 0, 0};
+    struct dmem_selection selected;
+    struct allocation a;
+    struct available av;
     struct release rel;
     struct map_info info;
     char **argv = (char **)(ap + 1);
 
-    fd = sc6(5, (i64)"/dev/dmem0", 2, 0, 0, 0, 0, &f);
+    fd = dmem_select(&selected, &f);
     if (f) return 1;
+    const u64 capacity = selected.capacity;
+    a = (struct allocation){0, capacity, LENGTH, 0x200000, 10, 0};
+    av = (struct available){0, capacity, 0, 0};
     ioctl(fd, ALLOC, &a, &f);
     if (f) return 2;
     if (ap[0] > 1) {
@@ -99,7 +103,7 @@ int main(long *ap)
           "exact private flags 0x15800011 and prot 0x30 replace fixed range with CPU PROT_NONE");
     if (f) return 9;
     ioctl(fd, AVAILABLE, &av, &f);
-    check(!f && av.size == CAPACITY - LENGTH,
+    check(!f && av.size == capacity - LENGTH,
           "GPU-only private mapping keeps direct allocation charged");
     alias = direct(fd, 0, a.start, EXACT_FLAGS & ~MAP_FIXED, 3, &f);
     check(!f && !(alias & 0x1fffff) && mapping(alias, LENGTH, 3, 0, 0),
@@ -108,16 +112,16 @@ int main(long *ap)
     *(volatile unsigned char *)alias = 0x79;
     unmap(alias, LENGTH);
     unmap(BASE, LENGTH);
-    av = (struct available){0, CAPACITY, 0, 0};
+    av = (struct available){0, capacity, 0, 0};
     ioctl(fd, AVAILABLE, &av, &f);
-    check(!f && av.size == CAPACITY - LENGTH && !map_info(BASE, 1, &info),
+    check(!f && av.size == capacity - LENGTH && !map_info(BASE, 1, &info),
           "private GPU unmap removes VA but keeps direct allocation charged");
     rel = (struct release){a.start, LENGTH};
     ioctl(fd, RELEASE, &rel, &f);
     failed = f;
-    av = (struct available){0, CAPACITY, 0, 0};
+    av = (struct available){0, capacity, 0, 0};
     ioctl(fd, AVAILABLE, &av, &f);
-    check(!failed && !f && av.size == CAPACITY,
+    check(!failed && !f && av.size == capacity,
           "private GPU unmap then release restores full direct capacity");
     ioctl(fd, ALLOC, &a, &f);
     if (f) return 11;
@@ -126,9 +130,9 @@ int main(long *ap)
     rel.start = a.start;
     ioctl(fd, RELEASE, &rel, &f);
     failed = f;
-    av = (struct available){0, CAPACITY, 0, 0};
+    av = (struct available){0, capacity, 0, 0};
     ioctl(fd, AVAILABLE, &av, &f);
-    check(!failed && !f && av.size == CAPACITY && !map_info(BASE, 1, &info),
+    check(!failed && !f && av.size == capacity && !map_info(BASE, 1, &info),
           "release of live private GPU mapping revokes alias and restores capacity");
     return fails;
 }

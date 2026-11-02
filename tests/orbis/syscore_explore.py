@@ -807,6 +807,14 @@ def audio_config(a, directory):
             "-device", "hda-output,audiodev=audioout"]
 
 
+def vm_environment(environ, a):
+    env = dict(environ)
+    # ASSUMED host policy, owner 2026-11-02; match opgpu's RAM backend too.
+    title = getattr(a, "title_app", None) or getattr(a, "launch_title", None)
+    env.setdefault("MEM", "8G" if title else "4G")
+    return env
+
+
 def run(a):
     try:
         titles = storage_config(a)
@@ -909,6 +917,7 @@ def run(a):
         img = prepare_module(img, iso, d, a.module, devfs_rules=True)
     results = d / "results.log"
     env = dict(os.environ, RESULTS=str(results), IMAGE=str(img), PERSIST="0")
+    env = vm_environment(env, a)
     # CPUID leaf 1 as measured on retail 11.00 (tests/experiments/t2_cpuid.expected: eax 0x00710f31,
     # family 22, model 19, stepping 1); libSceVencCore's SoC check reads it (op-mol.30).
     env.setdefault("CPU", RETAIL_CPU)

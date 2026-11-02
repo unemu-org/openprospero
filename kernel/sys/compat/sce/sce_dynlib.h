@@ -241,8 +241,9 @@ struct sce_mmap_attr {
 	struct vm_object *direct_object; /* weak: validated against live VM entry */
 	int direct_type;
 	int gpu_prot;                /* Sony 0x10 GPU read, 0x20 GPU write */
-	int mtype;                   /* 379/654 memory type, SCE_MTYPE_NONE */
+	int mtype;                   /* 379/628/654 memory type, SCE_MTYPE_NONE */
 	bool committed;              /* SCE_MMAP_POOL: blocks backed (654) */
+	bool charged;                /* SCE_MMAP_FLEXIBLE: live title charge */
 	bool system;                 /* op-gf6.7: excluded from game budget */
 	char name[32];               /* ASSUMED capacity incl. NUL; m3-mname.md */
 };
@@ -282,11 +283,17 @@ struct sce_sema_owner;
  * ownership (the last reference); it destroys state without locking.
  * A copying fork closes fork_copies without holding either sx across fork1.
  * Mutators use sce_aspace_xlock(), including the entire associated VM change.
- * Its interruptible gate wait returns ERESTART without owning the lock.
+ * Its interruptible gate wait returns EINTR/ERESTART without owning the lock.
+ * After a dropped-lock GPU revoke, mutators repeat revoke/wait until revoke
+ * returns with fork_copies == 0; no gate sleep may separate that revoke from
+ * the mutation. Multi-object/range revokes must also repeat their whole sweep
+ * until gpu_revoke_drops is unchanged across a pass. GPU submit rechecks both
+ * gates after any admission sleep.
  */
 struct sce_aspace {
 	struct sx	lock;
 	struct gc_export *gpu_exports, *gpu_revoking; /* confirmed per-context exports; lock */
+	uint64_t gpu_revoke_drops; /* lock drops in gc_revoke; sa->lock */
 	bool gpu_busy, gpu_failed;
 	struct thread *gpu_changing; /* excludes admission across revoke RTT */
 	u_int		fork_copies;	/* copying forks; lock protects gate */
@@ -301,8 +308,10 @@ struct sce_aspace {
 	size_t		static_tls_size;	/* bytes below tp, all static blocks */
 	size_t		static_tls_align;
 	TAILQ_HEAD(, sce_mmap_attr) mmap_attrs; /* sa->lock; sorted, disjoint */
+	const struct sce_mem_profile *mem; /* immutable after exec */
+	uint64_t flex_charged;      /* sa->lock; sum of charged record lengths */
 	struct sce_dmem_pool dmem[SCE_DMEM_UNITS]; /* sa->lock; process domain */
-	/* Synchronous 477 admission context, valid only while sa->lock is held. */
+	/* Synchronous 477/628 admission context, valid only while sa->lock is held. */
 	struct thread *dmem_mapper;
 	uint64_t dmem_map_len, dmem_map_offset;
 	int dmem_map_flags, dmem_map_prot;
@@ -339,6 +348,7 @@ struct sce_proc {
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
 	u_int		audio_logged; /* atomic missing sink and Sony ioctl diagnostics */
+	u_int		flex_logged;	/* atomic once-per-process admission diagnostic */
 	u_int		umtx_logged[2];	/* atomic one-shot ABI diagnostics */
 	uint8_t		appinfo[SCE_APPINFO_SIZE]; /* opaque launch identity; Sony exec copy; sp->lock */
 	u_int		appinfo_logged[2]; /* atomic bounded read/write diagnostics */
@@ -371,6 +381,8 @@ struct sce_proc {
 struct sce_aspace *sce_aspace_alloc(void);
 struct sce_proc *sce_proc_alloc(struct sce_aspace *sa);
 int	sce_aspace_xlock(struct sce_aspace *sa);
+/* May sleep; returns xlocked, including on error. Repeat revoke after success. */
+int	sce_aspace_fork_wait(struct sce_aspace *sa);
 int	sce_fork_load(void);
 void	sce_fork_unload(void);
 /* Called with aspace xlocked; returns xlocked, including on error. */

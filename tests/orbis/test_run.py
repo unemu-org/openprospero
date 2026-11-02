@@ -645,7 +645,7 @@ class Results(unittest.TestCase):
             def __init__(self, bad=None):
                 self.bad, self.commands, self.results = bad, [], []
 
-            def sh(self, cmd):
+            def sh(self, cmd, **kwargs):
                 self.commands.append(cmd)
                 step = len(self.commands)
                 if "vmstat" in cmd:
@@ -655,6 +655,7 @@ class Results(unittest.TestCase):
                     marker = "" if self.bad == step else f"dmem-gpu: CPU {access} probe armed\n"
                     return marker + "gpu-fault-rc=139\n"
                 image, status = (("dmem_gpu.c", "gpu-dmem-rc") if "./dmem_gpu;" in cmd else
+                                 ("dmem.c", "dmem-system-rc") if "dmem-system-rc" in cmd else
                                  ("dmem.c", "dmem-rc") if "./dmem;" in cmd else
                                  ("dmem_native.c", "native-dmem-rc") if "./dmem_native;" in cmd else
                                  ("dmem_driver.c", "isolation-rc"))
@@ -675,8 +676,10 @@ class Results(unittest.TestCase):
         self.assertFalse(good.commands[8].startswith("jexec"))  # native stays in prison0
         self.assertTrue(good.commands[9].startswith(run.J))  # drives Sony images: in the jail
         self.assertIn("./dmem_driver;", good.commands[9])
+        self.assertIn('"$s" system', good.commands[10])
+        self.assertIn('[ -L "$s" ]', good.commands[10])
         self.assertTrue(all(ok for _, ok in good.results))
-        for step in range(2,12):
+        for step in range(2,13):
             with self.subTest(step=step):
                 bad = Recorder(step)
                 run.check_dmem(bad)
