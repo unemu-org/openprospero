@@ -656,3 +656,15 @@ outside this sandbox, and repeat the title capture with an established
 foreground user. CoreAudio listening, continuous-stream drift/latency and
 multichannel retail ordering remain unmeasured; no claims about them are
 added by the production mapping.
+
+## MEASURED: production mapping with the title launched (supervisor, 2026-11-02)
+
+After op-gjz.5's production aout0 mapping (branch t4/audio-out at 8cab6ea1, merged as 173c4662) the
+supervisor ran the T4 loop title with `--audio wav` on baseline `home-menu3`, LNC request at 620 s,
+pad script ending before the launch (run `audio3`). The title logged `sceUserServiceGetInitialUser
+rc=0`, `sceAudioOutOpen` handle 0x20000007 and `exit rc=0x00000000`. `wav_check.py` on the recovered
+capture (48000 Hz, stereo, S16) found a 1000 Hz tone with 0.9998 of the fitted energy at 1 kHz in
+766 windows of 256 frames between 570.7 s and 660.4 s, inside the title's lifetime. The original
+audiod therefore delivers title PCM through the production mapping. One earlier run of the same
+recipe (`audio1`) stayed at the 'Create a User' screen and never launched the title (bead
+op-c1b.27); an audio-off control on the same branch logged in normally.
