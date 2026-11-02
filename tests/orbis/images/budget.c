@@ -1,4 +1,5 @@
-/* Reporting-only budgets; independent retail oracle from t2_budget.expected.
+/* Reporting-only budgets; independent retail oracles from t2_budget.expected
+ * and t4_dmem_ctx.expected / t4_flex_charge.expected.
  * Run at the listed SysCore path with "system", and unlisted with "title".
  * No Sony runtime, only our own Orbis image inside the jail.
  */
@@ -226,22 +227,24 @@ int main(long *ap) {
     const char *mode=ap[0]>1?argv[1]:"title";
     int f;
     i64 id=call(609,0);
-    if(same(mode,"after-created")) {
+    if(same(mode,"after-created") || same(mode,"after-set") || same(mode,"after-default")) {
         i64 expected=0;
         if(ap[0]!=4) return 90;
         for(const char *s=argv[2];*s;s++) expected=expected*10+*s-'0';
         int type=argv[3][0]-'0';
-        return !(id==expected && call(610,-1)==type && call(650,id)==type &&
-                 create("denied",0,0,1,0)==-EACCES && call(569,id)==-EPERM);
+        if(same(mode,"after-default")) { expected=1; type=0; }
+        /* ASSUMED: title refusal is independent of inherited membership. */
+        if(id!=-ENOSYS || call(610,-1)!=type || call(650,expected)!=type) return 91;
+        if(same(mode,"after-created"))
+            return !(create("denied",0,0,1,0)==-EACCES && call(569,expected)==-EPERM);
+        return 0;
     }
-    if(same(mode,"after-set"))
-        return !(id==0 && call(610,-1)==2 && call(650,id)==2);
-    if(same(mode,"after-default"))
-        return !(id==1 && call(610,-1)==0 && call(650,id)==0);
     if(!same(mode,"system")) {
-        check(id==1 && call(610,-1)==0 && call(650,id)==0,
+        /* MEASURED: t4_dmem_ctx line 10, t4_flex_charge line 4; no signal. */
+        check(id==-ENOSYS, "609 title returns ENOSYS and process survives");
+        check(call(610,-1)==0 && call(650,1)==0,
               "unassigned title keeps policy default type and separate budget");
-        check(call(571,0)==-EPERM && call(609,0)==id,
+        check(call(571,0)==-EPERM && call(609,0)==-ENOSYS,
               "571 denies joining another existing budget with EPERM");
         check(create("denied",0,0,1,0)==-EACCES && call(569,0)==-EPERM,
               "568 title create is EACCES without wrapper retries and 569 title delete is EPERM");

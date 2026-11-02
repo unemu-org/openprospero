@@ -2,7 +2,7 @@
 static struct prison root={.pr_parent=&prison0,.pr_mtx={PTHREAD_MUTEX_INITIALIZER}};
 static struct prison descendant={.pr_parent=&root,.pr_mtx={PTHREAD_MUTEX_INITIALIZER}};
 static struct prison other={.pr_parent=&prison0,.pr_mtx={PTHREAD_MUTEX_INITIALIZER}};
-static struct sce_proc sp={.lock={PTHREAD_MUTEX_INITIALIZER},.ptype=2,.refs=1};
+static struct sce_proc sp={.lock={PTHREAD_MUTEX_INITIALIZER},.title=false,.ptype=2,.refs=1};
 static struct proc p={.lock={PTHREAD_MUTEX_INITIALIZER},.p_emuldata=&sp,.p_sysent=(void *)1};
 static struct ucred cred={.cr_prison=&root};
 static struct thread td={.td_proc=&p,.td_ucred=&cred};
@@ -79,7 +79,7 @@ static void caller_init(struct caller *c) {
     memset(c,0,sizeof(*c));
     assert(!pthread_mutex_init(&c->sp.lock.mutex,NULL));
     assert(!pthread_mutex_init(&c->p.lock.mutex,NULL));
-    c->sp.ptype=2; c->sp.refs=1; c->p.p_sysent=(void *)1; c->p.p_emuldata=&c->sp;
+    c->sp.title=false; c->sp.ptype=2; c->sp.refs=1; c->p.p_sysent=(void *)1; c->p.p_emuldata=&c->sp;
     c->td.td_proc=&c->p; c->td.td_ucred=&cred;
     sce_budget_default(&c->td,&c->sp);
 }
@@ -87,6 +87,34 @@ static void caller_fini(struct caller *c) {
     sce_budget_drop(c->sp.budget);
     assert(!pthread_mutex_destroy(&c->sp.lock.mutex));
     assert(!pthread_mutex_destroy(&c->p.lock.mutex));
+}
+static void title_getid(struct thread *t) {
+    struct sce_proc *s=sce_proc_get(t->td_proc);
+    struct sce_budget *membership=s->budget;
+    int logged=diagnostics, type=s->ptype;
+    bool assigned=s->budget_set;
+    s->title=true; t->td_retval[0]=-1;
+    assert(sys_orbis_budget_getid(t,NULL)==ENOSYS && t->td_retval[0]==-1);
+    assert(s->budget==membership && s->ptype==type && s->budget_set==assigned);
+    assert(!spinlocks && !sxlocks && diagnostics==logged);
+    s->title=false;
+}
+static void getid_profiles(void) {
+    for(int type=0;type<4;type++) {
+        struct caller c; caller_init(&c);
+        sce_budget_drop(c.sp.budget); c.sp.budget=NULL;
+        c.sp.ptype=type; sce_budget_default(&c.td,&c.sp);
+        int id=c.sp.budget->id;
+        assert(!sys_orbis_budget_getid(&c.td,NULL) && c.td.td_retval[0]==id);
+        /* ASSUMED: the title predicate is independent of ptype/membership. */
+        title_getid(&c.td);
+        assert(!sys_orbis_budget_getid(&c.td,NULL) && c.td.td_retval[0]==id);
+        sce_budget_drop(c.sp.budget); c.sp.budget=NULL;
+        title_getid(&c.td);
+        assert(sys_orbis_budget_getid(&c.td,NULL)==ESRCH);
+        caller_fini(&c);
+    }
+    puts("budget host: title getid refusal independent of ptype and membership PASS");
 }
 static void *created_race(void *unused) {
     (void)unused;
@@ -176,6 +204,7 @@ static void created_tests(void) {
     struct caller c; caller_init(&c);
     assert(!join(&c.td,id) && c.sp.ptype==0 && c.sp.budget_set);
     assert(!sys_orbis_budget_getid(&c.td,NULL) && c.td.td_retval[0]==id);
+    title_getid(&c.td);
     assert(join(&c.td,0)==EPERM);
     struct sce_budget *saved=sce_budget_exec_hold(&c.p);
     assert(saved==c.sp.budget); sce_budget_hold(saved); /* fork membership */
@@ -184,6 +213,7 @@ static void created_tests(void) {
     assert(sys_orbis_budget_get(&td,&get)==ESRCH && type_id(&td,id)==-ESRCH && join(&td,id)==ESRCH);
     assert(delete_id(&td,id)==ESRCH && join(&c.td,id)==ESRCH);
     assert(!sys_orbis_budget_getid(&c.td,NULL) && c.td.td_retval[0]==id);
+    title_getid(&c.td);
     int next=create(&td,1,req,7,NULL); assert(next==5); assert(!delete_id(&td,next));
     caller_fini(&c); sce_budget_drop(saved); sce_budget_drop(saved);
     assert(create(&td,1,req,7,NULL)==4); assert(!delete_id(&td,4));
@@ -240,6 +270,7 @@ int main(void) {
     sce_budget_default(&td,&sp);
     assert(sp.budget->id==0 && sp.budget->domain==root.osd && sce_budget_ptype(sp.budget)==2);
     queries();
+    getid_profiles();
     created_tests();
     cred.cr_prison=&descendant;
     struct budget_domain *d=budget_domain(&td);

@@ -214,3 +214,4 @@ out; accepted deviations from retail, each with a risk row: a copying fork copie
 charge; lazy residency instead of resident-after-map; `MADV_FREE` may lose content under host memory pressure; one
 448 MiB limit for every title; 628 answers a named `EOPNOTSUPP` until it is needed; services keep payload-derived
 values. Implementation slices S0 to S8 are beads under op-gf6.7.
+**Status 2026-11-02 (S4, op-gf6.7.9):** 609 returns `ENOSYS` for titles (MEASURED); system processes keep their budget id.

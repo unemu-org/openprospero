@@ -50,6 +50,7 @@ class Budget(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('exec holds lifetime PASS', result.stdout)
             self.assertIn('created validation aliasing capacity races teardown PASS', result.stdout)
+            self.assertIn('title getid refusal independent of ptype and membership PASS', result.stdout)
 
     def test_kernel_headers_with_actual_warning_flags(self):
         fb = Path(os.environ.get('FREEBSD_SRC', '~/src/orbkit-dev/freebsd-src')).expanduser()
@@ -74,6 +75,7 @@ class Budget(unittest.TestCase):
                                ('native_crt.S', 'budget_native.c')], tmp)
 
     def test_guest_oracle_rejects_empty_partial_failed_and_timed_out_runs(self):
+        self.assertIn('609 title returns ENOSYS and process survives', budget_guest.required())
         good = ''.join('ok   ' + x + '\n' for x in budget_guest.required())
         good += ''.join('budget-' + k + '-rc=0\n'
                         for k in ('system', 'title', 'native-host', 'native-jail'))

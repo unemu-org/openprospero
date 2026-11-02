@@ -2742,7 +2742,10 @@ nr = 609
 name = "budget_getid"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.OX9wtyjVAJY"   # no stub; export OX9wtyjVAJY reaches only syscall 609
 class = "sony"
-# MEASURED PS4 11.00: no arguments, id in rax, rdi untouched. Delivered with 571. See docs/research/t2-budgets.md, tests/experiments/t2_budget.expected.
+# MEASURED PS4 11.00 system: no arguments, id 0 in rax, rdi untouched (t2_budget.expected).
+# MEASURED title: ENOSYS, no signal (t4_dmem_ctx.expected line 10, t4_flex_charge.expected line 4).
+# ASSUMED: sp->title selects the refusal regardless of membership; only a ptype-0
+# title was measured, not a title that joined a created budget. See docs/research/m3-dmem-design.md.
 status = "partial"
 proto = "int orbis_budget_getid(void);"
 test = "tests/orbis/images/budget.c#609 ignores rdi and returns system budget zero"

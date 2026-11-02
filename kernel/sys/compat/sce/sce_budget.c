@@ -325,8 +325,21 @@ int
 sys_orbis_budget_getid(struct thread *td,
     struct orbis_budget_getid_args *uap __unused)
 {
-	struct sce_budget *b = budget_self(td);
+	struct sce_proc *sp = sce_proc_get(td->td_proc);
+	struct sce_budget *b;
+	bool title;
 
+	/* MEASURED: title ENOSYS, no signal (t4_dmem_ctx line 10,
+	 * t4_flex_charge line 4). ASSUMED predicate: sp->title regardless of
+	 * membership; only a ptype-0 title was measured, not one that joined
+	 * a created budget.
+	 */
+	sx_slock(&sp->lock);
+	title = sp->title;
+	sx_sunlock(&sp->lock);
+	if (title)
+		return (ENOSYS);
+	b = budget_self(td);
 	if (b == NULL)
 		return (ESRCH);
 	td->td_retval[0] = b->id; /* no kernel arguments; rdi ignored (MEASURED) */
