@@ -14,6 +14,7 @@
 #   GNM_PAYLOAD opt-in Unix stream payload observer (driver default 1)
 #   PAD_SCRIPT  opt-in test-only KLD and authored /mnt/pad-script.sh (default 0)
 #   PAD_NATIVE_TRACE opt-in fingerprinted ShellUI pid probes (default 0)
+#   AUDIO        opt-in native sound(4)/snd_hda output (default 0)
 #   OBSERVER     opt-in /mnt/observer.d, PID/TID arguments (default 0)
 #   OBSERVER_AT  absolute DTrace monotonic guest uptime, seconds
 #   OBSERVER_TARGET exact process basename in this Sony jail
@@ -51,6 +52,7 @@ GNM_PAYLOAD=0
 OPGPU_NO_DRAW=0
 PAD_SCRIPT=0
 PAD_NATIVE_TRACE=0
+AUDIO=0
 OBSERVER=0
 TITLE_APPS=
 LAUNCH_TITLE=
@@ -326,6 +328,16 @@ else
 fi
 ls -la $J/dev | head -40
 JID=$(jls -j sony jid)
+if [ "$AUDIO" = 1 ]; then
+    # GENERIC supplies sound/snd_hda; load the image's module as fallback.
+    kldload -n snd_hda || { echo 'ERROR: snd_hda load failed'; exit 1; }
+    [ -c /dev/dsp0 ] || { echo 'ERROR: no native sound device'; exit 1; }
+    # Also support existing images whose installed rules predate audio.
+    devfs -m "$J/dev" rule apply path 'dsp*' unhide || exit 1
+    echo 'AUDIO: native sound(4), aout0 -> dsp (ASSUMED default sink)'
+    cat /dev/sndstat
+    sysctl hw.snd.default_unit dev.pcm.0
+fi
 if [ -n "$LAUNCH_TITLE" ]; then
     # A fixed backing path is the narrowly scoped ASSUMED authinfo policy key.
     # Keep helper and config off the firmware's read-only system_ex provider.

@@ -104,8 +104,11 @@ int sce_lvd_user_ioctl(struct thread *t, int fd, void *data)
 struct sce_dmem_alloc_io { uint64_t arg[5]; void *user_arg; int delivered; };
 struct orbis_ioctl_args { int fd; unsigned long com; char *data; };
 struct ioctl_args { int fd; unsigned long com; char *data; };
+static struct ioctl_args last_native_ioctl;
+static unsigned audio_result_calls;
+static uint32_t last_audio_cmd;
 static int sys_ioctl(struct thread *t, struct ioctl_args *a)
-{ assert(t == &td && a->fd == 3); native_calls++; return ENOTTY; }
+{ assert(t == &td && a->fd == 3); last_native_ioctl = *a; native_calls++; return ENOTTY; }
 static int kern_ioctl(struct thread *t, int fd, unsigned long cmd, char *data)
 { (void)t; (void)fd; (void)cmd; (void)data; return ENOTTY; }
 static int sce_net_local_ioctl(struct thread *t, int fd, unsigned long cmd, void *data)
@@ -113,6 +116,8 @@ static int sce_net_local_ioctl(struct thread *t, int fd, unsigned long cmd, void
 static int sce_net_ioctl(struct thread *t, int fd, void *data)
 { (void)t; (void)fd; (void)data; return ENOTTY; }
 
+static void sce_audio_ioctl_result(struct thread *t, uint32_t cmd, int error)
+{ assert(t == &td && error == ENOTTY); audio_result_calls++; last_audio_cmd = cmd; }
 /* DISPATCH */
 
 static struct sce_file_allocate_args valid(void)
@@ -191,6 +196,21 @@ int main(int argc, char **argv)
         unsigned long altered[] = { 0xc01866a1, 0x802066a1, 0x402066a1, 0xc02066a2 };
         for (unsigned i = 0; i < sizeof(altered)/sizeof(altered[0]); i++) {
             uap.com = altered[i]; assert(sys_orbis_ioctl(&td, &uap) == ENOTTY);
+        }
+        /* OSS and Sony audio controls retain the native call's full arguments,
+         * pointer, return value and single descriptor lookup. Only diagnostics
+         * see the uint32 truncation used by native sys_ioctl. */
+        unsigned long audio[] = {0xc004500a,0x40045004,0xc0045005,0xc0045002,
+            0xc0045006,0xc048501c,0x8004501d,0x20005000,0x4010500c,
+            0xc004505c,0x80085062,(unsigned long)(int64_t)(int32_t)0xc004505cU};
+        for (unsigned i = 0; i < sizeof(audio)/sizeof(audio[0]); i++) {
+            int before_calls = native_calls;
+            unsigned before_audio = audio_result_calls;
+            uap.com = audio[i];
+            assert(sys_orbis_ioctl(&td, &uap) == ENOTTY);
+            assert(native_calls == before_calls + 1 && audio_result_calls == before_audio + 1);
+            assert(last_native_ioctl.com == audio[i] && last_native_ioctl.data == (char *)&a);
+            assert(last_audio_cmd == (uint32_t)audio[i]);
         }
         process.p_sysent = NULL;
         assert(allocate(&a) == EPERM);

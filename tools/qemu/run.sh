@@ -4,6 +4,8 @@
 #
 # Usage: tools/qemu/run.sh [extra qemu args...]
 #   e.g. tools/qemu/run.sh -s -S      # wait for gdb on tcp::1234
+# Stock Intel HDA output uses a silent audiodev by default. An explicit
+# -audiodev (e.g. syscore_explore --audio wav) supplies its own audio devices.
 #
 # Environment:
 #   IMAGE   disk image (default: $MAKEOBJDIRPREFIX/image/openprospero.qcow2)
@@ -46,6 +48,17 @@ if [ -n "${RESULTS:-}" ]; then
 	# Name both ports: any explicit serial port drops -nographic's default mon:stdio serial.
 	set -- -serial mon:stdio -chardev file,id=results,path="$RESULTS" \
 	    -serial chardev:results "$@"
+fi
+
+# Exercise native sound(4) in the gate without host playback or a capture.
+# Preserve explicit audio configurations supplied by development runners.
+default_audio=1
+for arg do
+	case "$arg" in -audiodev|-audiodev=*) default_audio=0 ;; esac
+done
+if [ "$default_audio" = 1 ]; then
+	set -- -audiodev driver=none,id=gateaudio -device intel-hda \
+	    -device hda-output,audiodev=gateaudio "$@"
 fi
 
 SNAP=-snapshot

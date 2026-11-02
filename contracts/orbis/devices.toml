@@ -1687,3 +1687,168 @@ direction = "in"
 size = 120
 payload = "READ ShellCore shape only (ASSUMED EINVAL otherwise): length u64 +8, rounded +0x10 zero, +0x30 0x400, block size +0x38 0x8000, +0x3c/+0x40/+0x44 1/3/1, key[32] +0x48 ignored, bytes +0x68 1,0,1,1,1,0,0,0, path pointer +0x70; remaining fields zero. Writable regular preallocated image must match length. Kernel newfs UFS2 32K/4K, header +0x20 block size and +0x38 full block count, fsync; no encryption"
 fact = "read:docs/research/s29-savedata-backend.md#Image allocation and formatting; ADR-016 decision 2; ASSUMED filesystem parameters docs/research/s29-mkfs.md"
+
+# op-gjz.5: READ decrypted userspace only; D offsets relative to first PT_LOAD.
+# docs/research/s30-audio-pcm.md records the native source/VM evidence and limits.
+[[device]]
+name = "aout0"
+paths = ["/dev/aout0"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/run.py#Orbis audio native descriptors, missing sink and isolation"
+open_mode = "READ orbis_audiod.elf@11.00#0x14cb3: O_WRONLY (1), blocking; native sound(4) owns flags and access checks"
+isolation = "ASSUMED dev_clone resolution only for Sony sysvec in exact sony jail; no global alias or aout dirent; target dsp devfs visibility/permissions enforced; native descriptor dup/fork/exec/last-close and backpressure"
+unknown_ioctl = "Native sys_ioctl unchanged; READ Sony 0xc004505c/0x80085062 refused by pinned sound(4) (MEASURED EINVAL); diagnostic once per process image and full request, separate from sce_unsupported; malformed identities retain native errors"
+# READ D+0x168c0..0x168e7 assigns HDMI 0. ASSUMED default native dsp sink,
+# snd_hda in QEMU. Missing native clone: ENOENT, logged once per process image.
+# MEASURED S30 supervisor: original loop-title 1 kHz reaches native HDA WAV.
+# No accepted-return claim about physical latency or retail interrupt timing.
+
+[[device.ioctl]]
+name = "setfragment"
+command = 0xc004500a
+direction = "inout"
+size = 4
+payload = "i32; READ HDMI default 0x2000d (2 fragments, exponent 13); native OSS negotiation"
+fact = "read:orbis_audiod.elf@11.00#0x14cd9; SPDIF 0x149f8; USB output 0x14e93"
+[[device.ioctl]]
+name = "getblksize"
+command = 0x40045004
+direction = "out"
+size = 4
+payload = "i32 native negotiated block size"
+fact = "read:orbis_audiod.elf@11.00#0x14cf8; SPDIF 0x14a13; USB 0x14eb2/0x24f70"
+[[device.ioctl]]
+name = "setfmt"
+command = 0xc0045005
+direction = "inout"
+size = 4
+payload = "i32; READ HDMI default 0x1000 S32_LE; native negotiation/conversion, not a fabricated Sony format reply"
+fact = "read:orbis_audiod.elf@11.00#0x14d12; default 0x14bac; SPDIF 0x14a2d; USB 0x14f10/0x24f03"
+[[device.ioctl]]
+name = "speed"
+command = 0xc0045002
+direction = "inout"
+size = 4
+payload = "i32; READ HDMI default 48000; native OSS negotiation"
+fact = "read:orbis_audiod.elf@11.00#0x14d2d; default 0x14b24; SPDIF 0x14a48; USB output 0x14f4b"
+[[device.ioctl]]
+name = "channels"
+command = 0xc0045006
+direction = "inout"
+size = 4
+payload = "i32; READ HDMI default 8; native sound(4) conversion to HDA stereo; multichannel retail order remains unmeasured"
+fact = "read:orbis_audiod.elf@11.00#0x14d47; default 0x14bb6; SPDIF 0x14a68; USB output 0x14f6e"
+[[device.ioctl]]
+name = "update_tick_params_refused"
+command = 0xc004505c
+direction = "inout"
+size = 4
+payload = "i32 initialized to -1; READ failure logged and fd retained; no supported reply semantics, native error preserved"
+fact = "read:orbis_audiod.elf@11.00#0x14d51..0x14d7b; failure 0x14dd5"
+[[device.ioctl]]
+name = "syncgroup"
+command = 0xc048501c
+direction = "inout"
+size = 72
+payload = "i32 id +0, i32 mode +4, reserved i32[16]; READ id0 mode2 output, HDMI then SPDIF; native OSS group"
+fact = "read:orbis_audiod.elf@11.00#0x1503e..0x1507f"
+[[device.ioctl]]
+name = "syncstart"
+command = 0x8004501d
+direction = "in"
+size = 4
+payload = "i32 group id; native OSS start"
+fact = "read:orbis_audiod.elf@11.00#0x150c4..0x150d0"
+[[device.ioctl]]
+name = "reset"
+command = 0x20005000
+direction = "void"
+size = 0
+payload = "native OSS reset; no Sony completion synthesized"
+fact = "read:orbis_audiod.elf@11.00#0x15315..0x1533a"
+[[device.ioctl]]
+name = "getospace"
+command = 0x4010500c
+direction = "out"
+size = 16
+payload = "four i32: free fragments, total fragments, fragment bytes, available bytes; native OSS buffer accounting"
+fact = "read:orbis_audiod.elf@11.00#0x1d2e/0x1d41; prefill write 0x1d88"
+[[device.ioctl]]
+name = "setcontrol_refused"
+command = 0x80085062
+direction = "in"
+size = 8
+payload = "two i32 selector/value; READ 4/5 and 5/0 on HDMI, selector0 variable and selector2 variable; native refusal, no invented synchronization"
+fact = "read:orbis_audiod.elf@11.00#0x15141..0x15156/0x151a3..0x151ec/0x15234..0x1524e/0x152bb..0x152c8"
+
+[[device]]
+name = "aout_other"
+paths = ["/dev/aout1", "/dev/aout2", "/dev/aoutN"]
+class = "sony"
+status = "partial"
+test = "tests/orbis/test_audio.py"
+open_mode = "READ orbis_audiod.elf@11.00#0x147e1 analog1 flags5, 0x149d2 SPDIF2 flags5, 0x14e6d discovered USB output flags1, 0x24dcb USB input low-byte unit flags4 (O_RDONLY|O_NONBLOCK)"
+isolation = "ASSUMED absent: only aout0 maps; analog/SPDIF/USB/capture are not aliases for HDMI; no invented host topology"
+unknown_ioctl = "No fd when absent (ENOENT); OSS controls below are READ USB callsite facts only, not implemented capture"
+# READ built-ins 1/2/0: D+0x168c0..0x168e7; USB discovery scans pcm units
+# 0..15 at D+0x16960..0x16a5e. Output D+0x14e00 takes a discovered unit;
+# input D+0x24d8e..0x24d9f takes a nonzero low byte, no fixed unit assignment.
+# SPDIF/output standard requests are listed with aout0 above. USB input also
+# uses SETFMT/SETFRAGMENT/GETBLKSIZE; no Sony 505c/5062 on these USB setup paths.
+[[device.ioctl]]
+name = "usb_read_channels"
+command = 0x40045006
+direction = "out"
+size = 4
+payload = "i32 channels; READ only, USB capture remains absent"
+fact = "read:orbis_audiod.elf@11.00#0x24de3"
+[[device.ioctl]]
+name = "usb_read_rate"
+command = 0x40045002
+direction = "out"
+size = 4
+payload = "i32 sample rate; READ only"
+fact = "read:orbis_audiod.elf@11.00#0x14f30/0x24dfd"
+[[device.ioctl]]
+name = "usb_read_bits"
+command = 0x40045005
+direction = "out"
+size = 4
+payload = "i32 sample bits; READ only"
+fact = "read:orbis_audiod.elf@11.00#0x14ee3/0x24ec9"
+[[device.ioctl]]
+name = "usb_cookedmode"
+command = 0x8004501e
+direction = "in"
+size = 4
+payload = "i32 zero; READ USB input only, no capture route"
+fact = "read:orbis_audiod.elf@11.00#0x24f56"
+[[device.ioctl]]
+name = "usb_settrigger"
+command = 0x80045010
+direction = "in"
+size = 4
+payload = "i32 one (input enable); READ only, no capture producer"
+fact = "read:orbis_audiod.elf@11.00#0x24fc3..0x24fca"
+[[device.ioctl]]
+name = "analog_getcontrol"
+command = 0xc0085063
+direction = "inout"
+size = 8
+payload = "two i32; READ startup selector7/value0 on analog fd; no successful reply contract"
+fact = "read:orbis_audiod.elf@11.00#0x468..0x46d -> 0x30574..0x305ad; analog fd 0xf6068"
+[[device.ioctl]]
+name = "usb_getdevicecontrol"
+command = 0xc044505d
+direction = "inout"
+size = 68
+payload = "opaque selector and USB control envelope; READ only; discovered output fd, no supported driver semantics"
+fact = "read:orbis_audiod.elf@11.00#0x13d41..0x13d61 resolves USB fd; 0x140a6; output fd stored 0x14f78"
+[[device.ioctl]]
+name = "usb_setdevicecontrol"
+command = 0x8044505e
+direction = "in"
+size = 68
+payload = "opaque selector and USB control envelope; READ only; absent USB route"
+fact = "read:orbis_audiod.elf@11.00#0x13d41..0x13d61 resolves USB fd; 0x13e40..0x13e5e"

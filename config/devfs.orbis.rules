@@ -106,5 +106,10 @@ add path vce unhide
 # Inert audio-job module registration only; retail 0644, Sony/aspace gated.
 add path ajm unhide
 
+# Native sound(4). The personality resolves aout0 through dev_clone only for
+# Sony callers in sony; no global aout alias exists. Absent sound stays ENOENT.
+# Keep dsp visible for the cloner's target lookup, including future pcm units.
+add path 'dsp*' unhide
+
 # SysCore controller discovery (S27.3); separate from mbus_av.
 add path mbus unhide

@@ -1129,7 +1129,7 @@ def main():
                  "sysctl_sony", "openpsid", "namedobj", "mmap_bits", "mname", "dmem", "dmem_gpu", "sandbox_path",
                  "fs_sandbox_type", "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "ipmi_step46", "ipmi_step57", "ipmi_step78", "ipmi_step8", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc", "file_allocate",
-                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "netcheck", "regmgr", "start_stubs", "dipsw", "rng", "sbl_srv", "lvd", "mkfs", "metadbg", "av_devices", "npdrm", "sshot", "hmd", "icc", "devact", "hid", "hid_pad", "mbus", "devctl", "nmount", "app_sandbox", "mempool", "fpu", "cpusets", "vnet"):
+                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "netcheck", "regmgr", "start_stubs", "dipsw", "rng", "audio_missing", "audio_sink", "sbl_srv", "lvd", "mkfs", "metadbg", "av_devices", "npdrm", "sshot", "hmd", "icc", "devact", "hid", "hid_pad", "mbus", "devctl", "nmount", "app_sandbox", "mempool", "fpu", "cpusets", "vnet"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir,
                           ["-DTEST_COMPILED_SDK=0x07508001"] if name == "spin" else
@@ -1181,7 +1181,7 @@ def main():
     os.replace(exe, os.path.join(dest, "authinfo_native"))
     for name in ("dmem_native", "dmem_driver", "ipmi_native", "jail_priv_native", "file_allocate_native",
                  "freebsd_cleanup", "freebsd_signal", "freebsd_state_driver", "process_signal_native", "thread_suspend_debug_native", "fpu_native",
-                 "ajm_boot_native", "codec_boot_native", "gc_boot_native", "console_native", "metadbg_native", "av_devices_native", "npdrm_native", "sshot_native", "hmd_native", "icc_native", "devact_native", "rng_native", "sbl_srv_native", "lvd_native", "mkfs_native", "hid_native", "mbus_native", "devctl_native", "cpusets_native", "budget_native", "launch_native", "vnet_native", "netcheck_native", "netcheck_lifetime_native"):
+                 "ajm_boot_native", "codec_boot_native", "gc_boot_native", "console_native", "metadbg_native", "av_devices_native", "npdrm_native", "sshot_native", "hmd_native", "icc_native", "devact_native", "rng_native", "audio_native", "audio_sink_native", "sbl_srv_native", "lvd_native", "mkfs_native", "hid_native", "mbus_native", "devctl_native", "cpusets_native", "budget_native", "launch_native", "vnet_native", "netcheck_native", "netcheck_lifetime_native"):
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                                          os.path.join(IMAGES, name + ".c")], objdir)
         os.replace(exe, os.path.join(dest, name))

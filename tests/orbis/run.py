@@ -1513,6 +1513,28 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 dmem_ok(o, "file_allocate.c", "file-allocate-rc")
                 and dmem_ok(o, "file_allocate_native.c", "file-allocate-native-rc"), o)
 
+    if r.group("audio"):
+        # run.sh supplies stock HDA with a silent audiodev. GENERIC includes
+        # sound/snd_hda; kldload -n also supports modular development kernels.
+        # A missing sink must fail this gate, not bypass the mapping probe.
+        o = r.sh("kldload -n snd_hda; echo audio-load-rc=$?;"
+                 " test -c /dev/dsp0 && echo audio-has-sink;"
+                 f" {J} ./audio_sink; echo audio-sink-rc=$?;"
+                 " ./audio_native; echo audio-host-rc=$?;"
+                 f" {J} ./audio_native; echo audio-native-rc=$?;"
+                 " jail -c name=audio_other path=/ command=/root/orbis/audio_native;"
+                 " echo audio-other-rc=$?")
+        r.image("tests/orbis/images/audio_sink.c", o)
+        r.image("tests/orbis/images/audio_sink_native.c", o)
+        r.image("tests/orbis/images/audio_native.c", o)
+        r.check("Orbis audio native descriptors, missing sink and isolation",
+                rc_of(o).get("audio-load-rc") == 0 and line_in(o, "audio-has-sink")
+                and dmem_ok(o, "audio_sink.c", "audio-sink-rc")
+                and dmem_ok(o, "audio_sink_native.c", "audio-sink-rc")
+                and dmem_ok(o, "audio_native.c", "audio-host-rc")
+                and dmem_ok(o, "audio_native.c", "audio-native-rc")
+                and dmem_ok(o, "audio_native.c", "audio-other-rc"), o)
+
     if r.group("rng"):
         o = r.sh(f"{J} ./rng; echo rng-rc=$?;"
                  " ./rng_native; echo rng-host-rc=$?;"

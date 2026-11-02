@@ -28,6 +28,7 @@
 #include <vm/vm_page.h>
 #include <vm/vm_pager.h>
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_audio.h>
 #include <compat/sce/sce_net.h>
 #include <compat/sce/sce_file.h>
 #include <compat/sce/sce_lvd.h>
@@ -445,8 +446,11 @@ sys_orbis_ioctl(struct thread *td, struct orbis_ioctl_args *uap)
 		return (sce_net_ioctl(td, uap->fd, uap->data));
 	if ((uint32_t)uap->com != SCE_DMEM_ALLOCATE &&
 	    (uint32_t)uap->com != SCE_DMEM_ALLOCATE_MINIAPP &&
-	    (uint32_t)uap->com != SCE_DMEM_ALLOCATE_MAIN)
-		return (sys_ioctl(td, &native));
+	    (uint32_t)uap->com != SCE_DMEM_ALLOCATE_MAIN) {
+		error = sys_ioctl(td, &native);
+		sce_audio_ioctl_result(td, (uint32_t)uap->com, error);
+		return (error);
+	}
 	error = copyin(uap->data, &io.arg, sizeof(io.arg));
 	if (error != 0)
 		return (error);

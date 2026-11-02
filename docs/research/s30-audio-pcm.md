@@ -459,3 +459,200 @@ ASSUMED cost: plan B needs a justified protocol amendment, host audio backend,
 clock/latency tests and a new implementation bead under T4 with
 `discovered-from:op-gjz.4`; it does not follow merely from the absence of
 virtio-sound in FreeBSD. No such bead or protocol change was made in S30.
+
+## 2026-11-02: production device mapping (op-gjz.5)
+
+READ: this review used only decrypted `orbis_audiod.elf@11.00` userspace
+(the D-relative address convention above), including the private annotated
+analysis at `/private/tmp/op-s30/audiod.annotated`. No retail kernel was read.
+All new ABI facts are recorded with callsites in `contracts/orbis/devices.toml`.
+The built-in assignment and HDMI evidence above stand. The complete open
+inventory adds paths omitted by the single-sink prototype:
+
+| Class | Node/selection | Open flags and locator | Production policy |
+| --- | --- | --- | --- |
+| READ | Built-in HDMI unit 0 | `O_WRONLY` (1), D+0x14cb3 | ASSUMED resolve to native default `/dev/dsp`. |
+| READ | Built-in analog unit 1 | `O_WRONLY\|O_NONBLOCK` (5), D+0x147ce..0x147e1 | ASSUMED absent; no second analog endpoint invented. |
+| READ | Built-in SPDIF unit 2 | `O_WRONLY\|O_NONBLOCK` (5), D+0x14995..0x149d2 | ASSUMED absent; no duplicate HDMI mix/passthrough endpoint. |
+| READ | Discovered USB output unit, not a new fixed built-in number | D+0x14e00 takes the unit, formats `/dev/aout%d` at +0x14e27 and opens `O_WRONLY` (1) at +0x14e6d | ASSUMED absent. Discovery scans `dev.pcm.0..15.%desc` at +0x16960..+0x16a5e. |
+| READ | USB input device selected by a nonzero low byte | D+0x24d8e..+0x24d9f, `/dev/aout%d` at +0x24da9, `O_RDONLY\|O_NONBLOCK` (4) at +0x24dc2..+0x24dcb | ASSUMED absent; no capture producer. The upper bound is the selected byte, not a claim that all 255 units exist. |
+
+READ: USB output uses SETFRAGMENT/GETBLKSIZE/READ_BITS, conditional SETFMT,
+READ_RATE/SPEED/CHANNELS at D+0x14e93..+0x14f6e. USB input queries channels,
+rate and bits at +0x24de3/+0x24dfd/+0x24ec9, sets format/fragment/cooked mode
+at +0x24f03/+0x24f31/+0x24f56, queries block size at +0x24f70, then enables
+input with SETTRIGGER at +0x24fca. These are OSS identities. USB control
+helpers also use Sony 68-byte GETDEVICECONTROL/SETDEVICECONTROL envelopes:
+D+0x13d41..+0x13d61 resolves the discovered output fd stored by +0x14f78;
++0x140a6 sends 0xc044505d, +0x13e5e sends 0x8044505e. Startup additionally
+issues 0xc0085063 on the analog fd: +0x468 opens analog, +0x46d calls
++0x30560, +0x30587..+0x30593 sends selector7/value0 and +0x305a9 tests a
+returned bit. No successful driver semantics are inferred from these envelopes.
+Those nodes are absent, so these controls cannot silently succeed on HDMI.
+
+ASSUMED mapping design: `sce_audio.c` joins the personality module's existing
+load/unload lifecycle. Other Sony devices (`dmem`, AJM, AV control) register
+cdevs and expose them through ruleset 100; there is no general pathname
+translator to extend. Audio instead uses FreeBSD's existing **dev_clone**
+mechanism, already used by native `/dev/dsp`. On a devfs lookup of the exact
+root device name `aout0`, the callback requires the Sony sysvec and the exact
+`sony` jail, then invokes the existing native cloner with `dsp`. The target
+cdev reference is transferred directly to devfs, which enforces its visibility
+and permissions. No `aout` node or global symlink is created, and no sound
+module dependency is imposed on personality loading. Relative `openat`,
+normalized paths and symlink traversal use native namei/devfs; Capsicum has no
+kernel-open bypass. Missing native clone leaves devfs to return **ENOENT**,
+with one dedicated diagnostic per process image. Hidden targets and access
+failures retain native errors.
+
+MEASURED native source review: pinned FreeBSD
+`sys/dev/sound/pcm/dsp.c:dsp_clone` returns a held default-unit cdev;
+`sys/fs/devfs/devfs_vnops.c:devfs_lookupx` consumes that reference, selects the
+returned device's own dirent and checks whiteout/prison visibility. It does
+not install a dirent for the requested alias. Each later `aout0` lookup must
+pass the personality/jail gate again. Native `devfs_open` and sound cdevpriv
+own the resulting descriptor. Dup, fork, exec, close-on-exec, final close,
+blocking writes, signals, poll, native OSS negotiation and buffer backpressure
+therefore stay with sound(4); no personality file operations or PCM copies
+are retained by the descriptor. Unload drains the eventhandler; descriptors
+surviving native exec hold native sound operations only.
+
+ASSUMED ioctl policy: the existing `sys_orbis_ioctl` native fallback is still
+called exactly once with the original fd, request and user pointer. It now
+observes failures of the two full READ HDMI Sony requests, 0xc004505c and
+0x80085062. The pinned native driver refuses them (S30 MEASURED EINVAL);
+there is no guessed reply, tick clock or synthetic sync. Only EINVAL/ENOTTY
+get the dedicated diagnostic, atomically once per process image and request.
+EBADF, EFAULT and capability failures retain their native results without
+misleading unsupported messages. No second fd lookup or shared
+`sce_unsupported` budget is used. All standard OSS controls pass unchanged.
+The logger resets with the existing fresh Sony process state on fork/exec.
+
+ASSUMED runner policy: `--audio wav|coreaudio` is opt-in, off by default.
+It adds stock `intel-hda`/`hda-output` and an explicit S16 stereo 48000 Hz
+QEMU audiodev. WAV goes to `<run>/audio.wav`; canonical/symlink-resolved
+in-repository destinations are refused. The guest loads `snd_hda`, checks
+for a real native device and unhides `dsp*` in its Sony devfs mount. Ruleset
+100 carries the same visibility for new images. There is no spike sysctl,
+no sysvec slot mutation and no `/dev/dsp0` literal in the mapping. The
+`wav_check.py` port retains private non-overwriting header recovery and
+sparse 1 kHz analysis; review added finite-interval and truncated-extent
+refusals. Its unit fixtures are authored waveforms only.
+
+MEASURED host validation: the production mapping callback runs under
+ASan/UBSan with host eventhandler/devfs doubles (exact paths, recursive native
+clone, credential/sysvec/prison isolation, missing sink/retry, native exec,
+held cdev reference transfer, registration failure/drain and per-image ioctl
+logging). Native-header syntax and both new guest probes compile. The real
+ioctl dispatcher is exercised with original pointer/full command forwarding,
+including sign extension and one native invocation. Module preload rollback
+includes failed audio registration. The selectable guest `audio` smoke group
+requires no native sound device, checks repeated Sony opens and relative
+openat return ENOENT, checks unmapped analog/SPDIF, and runs native isolation
+probes in prison0 and the Sony jail. A WAV capture is optional and is not a
+CI gate requirement.
+
+MEASURED validation limitation: `MAKEOBJDIRPREFIX=/private/tmp/op-gjz5-check
+PYTHONDONTWRITEBYTECODE=1 tools/check.sh kernel` stopped in **pins**, before
+build. The pin verifier's temporary-index `git apply --cached` needs temporary
+backing files in the read-only FreeBSD checkout; the sandbox returned
+`Operation not permitted` for systrace-abi-header,
+macos-libsysdecode-mktables, umtx-copyops and in6-oaliasreq. The checkout was
+not modified. A separate private build using existing read-only FreeBSD
+object/generated headers compiled and linked all **77 personality C files**
+with the existing kernel warning flags and CTF conversion/merge, producing
+`/private/tmp/op-gjz5/module/orbis.ko`. This does not substitute for the
+supervisor's kernel/full gate.
+
+ASSUMED reproduction: the production VM run reuses the supervisor's saved
+login-only pad plan (last release at 613 s, no in-title navigation), inputs
+and 620 s LNC request. Use a fresh label before repeating; the runner replaces
+its label's directory. All artifacts below are private.
+
+```sh
+MAKEOBJDIRPREFIX=/private/tmp/op-gjz5/obj python3 -B tests/orbis/syscore_explore.py \
+  --private-lock \
+  --out /private/tmp/op-gjz5/vm \
+  run \
+  --label loop1 \
+  --image /Volumes/Dane/orbkit-dev/obj/s27home4/image/openprospero.qcow2 \
+  --retail-dir /Volumes/Dane/orbkit-dev/obj/s27home4/image/retail \
+  --baseline /Volumes/Dane/orbkit-dev/private/baselines/home-menu3 \
+  --firmware /Users/mikolajmikolajczyk/ps4-abi-store/ps4/firmware/11.00 \
+  --module /private/tmp/op-gjz5/module/orbis.ko \
+  --launch mini \
+  --launch-title TMPS10071 \
+  --launch-at 620 \
+  --lnc-kick /Volumes/Dane/orbkit-dev/obj/lnc-kick/eboot.bin \
+  --title-app /private/tmp/claude-501/loop-title-build/pkg-stage \
+  --wait 800 \
+  --opgpu-draws \
+  --opgpu-module /Volumes/Dane/orbkit-dev/obj/s30-audio1/opgpu.ko \
+  --opgpu-backend /Volumes/Dane/orbkit-dev/obj/s30-audio1/opgpu-live \
+  --opgpu-frames /private/tmp/op-gjz5/frames \
+  --opgpu-frame-interval-ms 5000 \
+  --audio wav \
+  --pad-module /Volumes/Dane/orbkit-dev/obj/s27home3/s24_pad_test.ko \
+  --pad-script 60:attach,130:press:ps,132:release:ps,170:press:ps,172:release:ps,210:press:cross,211:release:cross,240:press:cross,241:release:cross,270:press:cross,271:release:cross,320:press:left,321:release:left,325:press:cross,326:release:cross,380:press:left,381:release:left,385:press:cross,386:release:cross,440:press:left,441:release:left,445:press:cross,446:release:cross,610:press:down,613:release:down
+python3 -B tests/orbis/wav_check.py \
+  /private/tmp/op-gjz5/vm/runs/loop1/audio.wav \
+  --recover-to /private/tmp/op-gjz5/vm/runs/loop1/audio-recovered.wav
+```
+
+### MEASURED production validation results
+
+MEASURED host results: **173 tests passed** across `test_audio`,
+`test_wav_check`, `test_file_allocate`, `test_sce_preload`, `test_dmem`,
+`test_emuldata`, `test_fork`, `test_gc_boot`, `test_syscore*.py`, `test_run`,
+`test_selection` and `test_s24_nodraw`. After adding the maintained optional
+sink probes, the affected audio/runner/selection suites passed again (52
+checks; the final audio-only run passed 5). `python3 tools/contracts/contracts.py check`, shell syntax and `git diff --check`
+passed. The kernel check limitation above remains; no full gate was run.
+
+MEASURED VM: `/private/tmp/op-gjz5/vm/runs/loop1` booted the production
+77-unit private module and the supervisor's exact login-only pad sequence.
+Setup records default `pcm0`, S16LE stereo vchans at 48000, conversion enabled.
+`trace.txt:43820` records original audiod's blocking `/dev/aout0` open as fd16;
+`:43840/:43842` record the two known Sony ioctls returning EINVAL (22).
+`console.log` contains one dedicated diagnostic for each identity for that
+process. `final.txt` (also `results.log:448`) samples `SceAoutWriteAll` in
+`chn_write -> dsp_io_ops -> dsp_write -> devfs_write_f -> sys_write`:
+native buffer backpressure reaches the original writer through the cloner.
+
+MEASURED launch limitation: the development requester again found no initial
+user, `0x80940004`, and exited 4 before title launch (`lnc_kick.txt`). All
+25 login-script steps applied, but that alone did not establish a logged-in
+user. The runner correctly reports failure. This run **does not establish
+production loop-title PCM or pitch**. The supervisor's earlier positive
+prototype measurement remains evidence for the native sound path, not a
+replacement positive result for this run. Shutdown waited for Sony jail
+teardown, then powered off normally.
+
+MEASURED WAV: direct checking returned 2 because QEMU again left the canonical
+RIFF/data lengths at zero. Explicit recovery to the new private
+`audio-recovered.wav` preserved the source and PCM. The checker returned 1:
+**838.3314375 seconds, 48000 Hz, stereo S16, peak 598, 42118 nonzero channel
+samples, zero matching 1 kHz windows**. This negative title result agrees
+with the failed launch and is not an audio acceptance pass.
+
+MEASURED focused guest checks: separate disposable boots of the prepared
+module overlay ran the maintained probes without original service startup.
+Without HDA, `audio_missing.c` passed initial/repeated opens, relative openat
+and absent analog/SPDIF; the missing-sink diagnostic appeared exactly once.
+`audio_native.c` passed in prison0 and in the Sony jail. With stock HDA,
+`audio_sink.c` and `audio_sink_native.c` passed direct/relative opens, dup2,
+OSS GETBLKSIZE after closing the original fd, fork inheritance, child close
+without releasing the parent's file, Sony-to-native exec with the descriptor
+retained, native alias refusal after that exec, and native final close.
+Native alias refusal also passed in prison0 and the Sony jail while HDA was
+present. Logs are `/private/tmp/op-gjz5/smoke/{console,sink-console}.log`;
+the real gate's `dmem_ok` parser accepted every corresponding probe/rc pair.
+The optional sink test is selected in the same `audio` group when `dsp0`
+exists; otherwise that group requires the missing-sink checks. Neither path
+requires a WAV capture or an original firmware service.
+
+ASSUMED remaining validation: the supervisor must rerun the kernel/full gate
+outside this sandbox, and repeat the title capture with an established
+foreground user. CoreAudio listening, continuous-stream drift/latency and
+multichannel retail ordering remain unmeasured; no claims about them are
+added by the production mapping.

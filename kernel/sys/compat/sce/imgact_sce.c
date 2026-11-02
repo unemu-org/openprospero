@@ -53,6 +53,7 @@
 #include <compat/sce/sce_icc.h>
 #include <compat/sce/sce_devact.h>
 #include <compat/sce/sce_rng.h>
+#include <compat/sce/sce_audio.h>
 #include <compat/sce/sce_sbl_srv.h>
 #include <compat/sce/sce_pfsctl.h>
 #include <compat/sce/sce_lvd.h>
@@ -545,6 +546,11 @@ sce_modevent(module_t mod, int type, void *data __unused)
 										error = sce_pfsctl_load();
 										if (error == 0) {
 											error = sce_pfs_create_load();
+											if (error == 0) {
+												error = sce_audio_load();
+												if (error != 0)
+													sce_pfs_create_unload();
+											}
 											if (error != 0)
 												sce_pfsctl_unload();
 										}
@@ -603,6 +609,7 @@ sce_modevent(module_t mod, int type, void *data __unused)
 		if (error != 0)
 			printf("sce: exec_unregister failed (%d)\n", error);
 		else {
+			sce_audio_unload();
 			sce_pfs_create_unload();
 			sce_fork_unload();
 			sce_pfsctl_unload();

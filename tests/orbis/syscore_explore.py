@@ -789,6 +789,24 @@ def nodraw_config(a):
     return True
 
 
+def audio_config(a, directory):
+    """ASSUMED single native HDA sink; original captures stay private."""
+    audio = getattr(a, "audio", None)
+    if audio is None:
+        return []
+    if audio not in ("wav", "coreaudio"):
+        raise ValueError("--audio must be wav or coreaudio")
+    directory = Path(directory).resolve()
+    if directory.is_relative_to(Path(REPO).resolve()):
+        raise ValueError("--audio requires --out outside the repository")
+    sink = {"driver": audio, "id": "audioout", "out": {
+        "fixed-settings": True, "frequency": 48000, "channels": 2, "format": "s16"}}
+    if audio == "wav":
+        sink["path"] = str(directory / "audio.wav")
+    return ["-audiodev", json.dumps(sink), "-device", "intel-hda",
+            "-device", "hda-output,audiodev=audioout"]
+
+
 def run(a):
     try:
         titles = storage_config(a)
@@ -807,6 +825,10 @@ def run(a):
         raise SystemExit(f"syscore_explore: no {img}; run the image step first")
     source_image = img  # Module preparation may replace the boot path with a private overlay.
     d = Path(a.out, "runs", a.label)
+    try:
+        audio_args = audio_config(a, d)
+    except ValueError as error:
+        raise SystemExit(f"syscore_explore: {error}") from error
     shutil.rmtree(d, ignore_errors=True)
     iso_dir = d / "iso"
     iso_dir.mkdir(parents=True)
@@ -870,6 +892,7 @@ def run(a):
         config.write(f"GNM_PAYLOAD={int(getattr(a, 'gnm_payload', True))}\n")
         config.write(f"PAD_SCRIPT={int(bool(pad_steps))}\n")
         config.write(f"PAD_NATIVE_TRACE={int(native_pad)}\n")
+        config.write(f"AUDIO={int(bool(audio_args))}\n")
         config.write(observer_conf)
         config.write(requester_conf)
         if staged_titles:
@@ -904,6 +927,11 @@ def run(a):
         if backend:
             env["QEMU_VHOST"] = "1"
             extras, kwargs = backend.args, dict(pass_fds=backend.pass_fds)
+        if audio_args:
+            extras = [*extras, *audio_args]
+            (d / "audio.json").write_text(json.dumps(dict(
+                classification="ASSUMED native HDA capture configuration",
+                qemu_args=audio_args, guest_sink="/dev/dsp"), indent=2) + "\n")
         command = [os.path.join(REPO, "tools", "qemu", "run.sh"), *iso_args(iso), *storage, *extras]
         if backend:
             metadata = d / "opgpu-launch.json"
@@ -1025,6 +1053,9 @@ def main():
     r.add_argument('--baseline-marker',
                    help=f'literal required in terminal.txt with --save-baseline (default: {HOME_MARKER!r})')
     r.add_argument("--module", type=Path, help="boot a replacement orbis.ko using a private disk overlay")
+    r.add_argument("--audio", choices=("wav", "coreaudio"),
+                   help="opt-in stock Intel HDA output, S16 stereo 48000 Hz; "
+                        "wav writes <run>/audio.wav; requires private --out (default off)")
     r.add_argument("--pad-script", help="S24 test-only SECONDS:attach,SECONDS:press:ps,SECONDS:release:ps,...; 1..1024 steps; buttons: cross,circle,triangle,options,up,right,down,left,ps")
     r.add_argument("--pad-module", type=Path, help="test-only s24_pad_test.ko, required with --pad-script")
     r.add_argument("--pad-native-trace", action="store_true",

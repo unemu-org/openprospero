@@ -26,6 +26,7 @@ SRCS+=	sce_launch.c sce_rng.c sce_sbl_srv.c sce_lvd.c sce_pfsctl.c sce_ufs_mkfs.
 SRCS+=	sce_rdup.c
 SRCS+=	sce_fs.c
 SRCS+=	sce_file.c
+SRCS+=	sce_audio.c
 SRCS+=	sce_mount.c
 SRCS+=	sce_sandbox.c
 SRCS+=	sce_process.c

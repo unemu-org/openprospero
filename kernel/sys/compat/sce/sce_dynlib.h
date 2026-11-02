@@ -338,6 +338,7 @@ struct sce_proc {
 	struct sce_aspace *aspace;	/* immutable; owns one reference */
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
+	u_int		audio_logged; /* atomic missing sink and Sony ioctl diagnostics */
 	u_int		umtx_logged[2];	/* atomic one-shot ABI diagnostics */
 	uint8_t		appinfo[SCE_APPINFO_SIZE]; /* opaque launch identity; Sony exec copy; sp->lock */
 	u_int		appinfo_logged[2]; /* atomic bounded read/write diagnostics */

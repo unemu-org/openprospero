@@ -86,6 +86,7 @@ static int copyin(const void *, void *, size_t);
 static int copyout(const void *, void *, size_t);
 static int kern_ioctl(struct thread *, int, unsigned long, char *);
 static int sys_ioctl(struct thread *, struct ioctl_args *);
+#define sce_audio_ioctl_result(td, cmd, error) ((void)0)
 /* The dispatcher also routes the independent net-init transport. Its real
  * handler is exercised by test_net_init; it must not fall into dmem here. */
 #define SCE_NET_P2P_INIT 0x802450c9U
