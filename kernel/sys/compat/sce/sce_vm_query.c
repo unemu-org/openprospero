@@ -52,7 +52,7 @@ sce_vm_query_entry(struct sce_aspace *sa, vm_map_entry_t entry,
 		if (entry->object.vm_object == NULL ||
 		    entry->object.vm_object != attr->direct_object)
 			return (EACCES);
-		reply->offset = entry->offset + reply->start - entry->start + attr->direct_delta;
+		reply->offset = entry->offset + reply->start - entry->start;
 		reply->prot = entry->protection | attr->gpu_prot;
 		reply->mtype = attr->mtype == SCE_MTYPE_NONE ? attr->direct_type : attr->mtype;
 		/* MEASURED s02_dmem.expected D3, t2_dmem_share.expected line 89: 0x12.

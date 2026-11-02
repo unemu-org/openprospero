@@ -1,3 +1,4 @@
+#include <time.h>
 static struct sce_aspace child_space;
 static struct sce_proc child_state={.aspace=&child_space};
 static struct proc child_process={.sp=&child_state,.p_pid=101,.p_pptr=&process};
@@ -23,6 +24,7 @@ static struct sce_vm_query query_va(uint64_t token) {
  /* Native map double does not synthesize CPU protections. */
  space.vm_map.header.next->protection=3;
  assert(!sys_orbis_virtual_query(&td,&a));
+ assert(space.vm_map.header.next->offset==token);
  assert(q.offset==token && q.mtype==3 && q.prot==0x33 && q.flags==0x12);
  return q;
 }
@@ -70,6 +72,9 @@ static struct sce_dmem_available_args search_check(uint64_t start,uint64_t end,u
  if(av.size) {
   assert(!dio(0,SCE_DMEM_ALLOCATE,&a) && a.start==av.start);
   search_release(a.start,a.len);
+  a=(struct sce_dmem_alloc_args){av.start,av.start+av.size,av.size,align,0,0};
+  assert(!dio(0,SCE_DMEM_ALLOCATE,&a) && a.start==av.start);
+  search_release(a.start,a.len);
  }
  a=(struct sce_dmem_alloc_args){start,end,av.size+align,align,0,0};
  assert(dio(0,SCE_DMEM_ALLOCATE,&a)==EAGAIN);
@@ -84,7 +89,8 @@ static void available_a_released_peer_prefix(void) {
  uint64_t q=search_allocate(0,0x20000,0x10000);
  select_process(0);assert(search_allocate(0,0x20000,0x10000)==0x10000);
  select_process(1);search_release(q,0x10000);select_process(0);
- assert(search_check(0,0x20000,0x4000).size==0);
+ struct sce_dmem_available_args av=search_check(0,0x20000,0x4000);
+ assert(av.start==0 && av.size==0x10000);
  search_end();
 }
 static void available_b_displaced_title(void) {
@@ -93,7 +99,7 @@ static void available_b_displaced_title(void) {
  select_process(0);assert(search_allocate(0,768ULL<<20,128ULL<<20)==512ULL<<20);
  select_process(1);search_release(p,512ULL<<20);select_process(0);
  struct sce_dmem_available_args av=search_check(0,768ULL<<20,0x4000);
- assert(av.start==128ULL<<20 && av.size==384ULL<<20);
+ assert(av.start==0 && av.size==512ULL<<20);
  search_end();
 }
 static void available_c_private_gap_smaller_than_token_gap(void) {
@@ -103,7 +109,36 @@ static void available_c_private_gap_smaller_than_token_gap(void) {
  search_allocate(0x10000,0x30000000,0x4000);
  select_process(1);search_release(q,0x20000);select_process(0);
  struct sce_dmem_available_args av=search_check(0,0x20000,0x4000);
- assert(av.start==0x4000 && av.size==0xc000);
+ assert(av.start==0 && av.size==0x20000);
+ search_end();
+}
+static void available_d_released_peer_bounded_token(void) {
+ search_begin();select_process(1);
+ assert(search_allocate(0,0x30000000,0x8000)==0);
+ uint64_t peer=search_allocate(0,0x30000000,0x8000);
+ assert(peer==0x8000);
+ select_process(0);assert(search_allocate(0x8000,0x30000000,0x4000)==0x10000);
+ select_process(1);search_release(peer,0x8000);select_process(0);
+ struct sce_dmem_available_args av=search_check(0,0x10000,0x4000);
+ assert(av.start==0x8000 && av.size==0x8000);
+ assert(search_allocate(0x8000,0x10000,0x8000)==av.start);
+ search_end();
+}
+static void available_fragmented_timing(void) {
+ search_begin();select_process(1);
+ for(unsigned i=0;i<8192;i++) {
+  uint64_t start=2*i*SCE_PAGE_SIZE;
+  assert(search_allocate(start,start+SCE_PAGE_SIZE,SCE_PAGE_SIZE)==start);
+ }
+ select_process(0);
+ struct sce_dmem_available_args av={0,16384*SCE_PAGE_SIZE,SCE_PAGE_SIZE,0};
+ struct timespec before,after;
+ assert(!clock_gettime(CLOCK_MONOTONIC,&before));
+ assert(!dio(0,SCE_DMEM_AVAILABLE,&av));
+ assert(!clock_gettime(CLOCK_MONOTONIC,&after));
+ double ms=(after.tv_sec-before.tv_sec)*1000.0+(after.tv_nsec-before.tv_nsec)/1000000.0;
+ printf("Available 8192 fragmented peer allocations: %.3f ms (limit 25 ms)\n",ms);
+ assert(av.start==SCE_PAGE_SIZE && av.size==SCE_PAGE_SIZE && ms<25.0);
  search_end();
 }
 static uint32_t search_random(uint32_t *seed) {
@@ -232,9 +267,11 @@ static void reservation_half_named(int upper) {
  assert(cursor==va+0x8000);
  dreset();
 }
-int main(void) {
+int main(int argc,char **argv) {
+ if(argc==2 && !strcmp(argv[1],"timing")) { available_fragmented_timing();return 0; }
  available_a_released_peer_prefix();available_b_displaced_title();
- available_c_private_gap_smaller_than_token_gap();available_seeded_property();
+ available_c_private_gap_smaller_than_token_gap();available_d_released_peer_bounded_token();
+ available_seeded_property();
  reservation_half_named(0);reservation_half_named(1);
  dreset();virtual_query_bytes();dreset();process.p_pid=100;process.p_ucred=&host_cred;
  child_process.p_sysent=sce_exec_sysvec;child_process.p_ucred=&host_cred;
@@ -349,7 +386,10 @@ int main(void) {
  select_process(0);assert(!dio(0,SCE_DMEM_RELEASE,&rel));token_queries(token,0);
  struct sce_dmem_alloc_args fresh={0,0x30000000,0x10000,0,3,0};
  assert(!dio(0,SCE_DMEM_ALLOCATE,&fresh) && fresh.start!=token);
- assert(TAILQ_FIRST(&aspace.dmem[0].allocations)->retired);
+ struct sce_dmem_allocation *retired;
+ TAILQ_FOREACH(retired,&aspace.dmem[0].allocations,link)
+  if(retired->start==token) break;
+ assert(retired && retired->retired);
  select_process(1);token_queries(token,0);query_va(token);
  assert(map_batch(token,0x33,&done)==EACCES);query_va(token);
  /* Owner exit removes all token/grant authority; child's VM ref survives. */

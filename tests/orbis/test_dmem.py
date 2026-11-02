@@ -191,11 +191,11 @@ static int kern_ioctl(struct thread *t, int fd, unsigned long cmd, char *data) {
  ioctl_calls++;
  if(fail_ioctl) return fail_ioctl; /* fd/capability rejection before dispatch */
  if(fd==13) { /* another device using the same public INOUT command */
-  if(cmd!=SCE_DMEM_ALLOCATE && cmd!=SCE_DMEM_ALLOCATE_MAIN) abort();
+  if(cmd!=SCE_DMEM_ALLOCATE && cmd!=SCE_DMEM_ALLOCATE_MINIAPP && cmd!=SCE_DMEM_ALLOCATE_MAIN) abort();
   ((struct sce_dmem_alloc_args *)data)->start=0x1234; return 0;
  }
  if(fd<0 || fd>=3) return EBADF;
- allocation_transport=cmd==SCE_DMEM_ALLOCATE || cmd==SCE_DMEM_ALLOCATE_MAIN;
+ allocation_transport=cmd==SCE_DMEM_ALLOCATE || cmd==SCE_DMEM_ALLOCATE_MINIAPP || cmd==SCE_DMEM_ALLOCATE_MAIN;
  int error=sce_dmem_ioctl(&devices[fd],cmd,data,3,t);
  allocation_transport=0;
  return error;
@@ -269,8 +269,8 @@ int pin(int slot, uintptr_t base, uint64_t len, uint64_t token, int type, int un
 void unpin(int slot) { sce_dmem_unregister(registrations[slot]); registrations[slot]=NULL; }
 int domain_refs(void) { return domain_holds; }
 long local_offset(uint64_t token) {
- uint64_t off;
- return sce_dmem_offset(&state.aspace->dmem[0],token,&off) ? -1 : (long)off;
+ uint64_t start,end;
+ return sce_dmem_range(&state.aspace->dmem[0],token,SCE_PAGE_SIZE,&start,&end) ? -1 : (long)start;
 }
 int device_prot(uint64_t at) {
  struct sce_dmem_allocation *a;
@@ -285,7 +285,6 @@ long pool_carve(uint64_t len, uint64_t align) {
  uint64_t out; int e;
  sx_xlock(&state.aspace->lock);
  e=sce_dmem_carve(&state.aspace->dmem[0],0,0x30000000,align,len,0,true,&out);
- if(!e) out=sce_dmem_token(&state.aspace->dmem[0],out);
  sx_xunlock(&state.aspace->lock);
  return e ? -e : (long)out;
 }
@@ -438,7 +437,7 @@ class DirectMemory(unittest.TestCase):
         sizes={s['name']:s['size'] for s in layouts}
         sizes['uint64_t']=8
         header=(REPO/'kernel/sys/compat/sce/sce_dmem.h').read_text()
-        self.assertEqual(len(record['ioctl']),10)
+        self.assertEqual(len(record['ioctl']),11)
         for command in record['ioctl']:
             self.assertEqual(command['size'],sizes[command['payload']])
             self.assertEqual((command['command']>>16)&0x1fff,command['size'])
@@ -519,6 +518,21 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(a.start, 0x4000)
         self.assertEqual(self.io(0xc0288011, Allocate(0, 0, length, 0x4000, 0, 0)), errno.EAGAIN)
         self.assertEqual(self.available()[1].size, 0)
+
+    def test_miniapp_allocation_bounds_delivery_and_release(self):
+        for command in (0xc0288010, 0xffffffffc0288010):
+            a = Allocate(0x8000, 0x10000, 0x8000, 0x4000, 3, 0xffffffff)
+            self.lib.copy_faults(0, 2)
+            self.assertEqual(self.io(command, a), errno.EFAULT)
+            self.lib.copy_faults(0, 0)
+            self.assertEqual(self.lib.allocation_count(), 0)
+            self.assertEqual(self.io(command, a), 0)
+            self.assertEqual((a.start, a.pad), (0x8000, 0))
+            self.assertEqual(self.mmap(pos=a.start, length=a.length), 0)
+            self.assertEqual(self.io(0x80108015, Release(a.start, a.length)), 0)
+        self.assertEqual(self.io(0xc0288010, Allocate(0, 0x8000, 0xc000, 0, 0, 0)), errno.EAGAIN)
+        self.lib.native(1)
+        self.assertEqual(self.io(0xc0288010, Allocate()), errno.EPERM)
 
     def test_main_allocation_delivery_faults_rollback_and_keep_existing_range(self):
         self.assertEqual(self.alloc()[0], 0)

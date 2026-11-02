@@ -481,7 +481,6 @@ sys_orbis_mmap(struct thread *td, struct orbis_mmap_args *uap)
 			if (sp->aspace->dmem_map_direct) {
 				attr->kind = SCE_MMAP_DIRECT;
 				attr->direct_object = sp->aspace->dmem_map_object;
-				attr->direct_delta = sp->aspace->dmem_map_delta;
 				attr->direct_type = sp->aspace->dmem_map_type;
 			}
 			attr->start = addr;

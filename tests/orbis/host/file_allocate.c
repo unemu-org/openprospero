@@ -96,7 +96,8 @@ static int copyout(const void *src, void *dst, size_t size)
 #define SCE_LOCAL_PEER_PID 0x40049303U
 #define SCE_NET_P2P_INIT 0x802450c9U
 #define SCE_DMEM_ALLOCATE 0xc0288001U
-#define SCE_DMEM_ALLOCATE_MAIN 0xc0288010U
+#define SCE_DMEM_ALLOCATE_MINIAPP 0xc0288010U
+#define SCE_DMEM_ALLOCATE_MAIN 0xc0288011U
 #include <compat/sce/sce_lvd.h>
 int sce_lvd_user_ioctl(struct thread *t, int fd, void *data)
 { (void)t; (void)fd; (void)data; return ENOTTY; }

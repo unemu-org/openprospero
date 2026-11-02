@@ -180,7 +180,7 @@ orbis_codec_scanin(struct thread *td, struct orbis_codec_scanin *reply)
 		allocation->boot_scanin = true;
 	}
 	bzero(reply, sizeof(*reply));
-	reply->token = sce_dmem_token(pool, allocation->start);
+	reply->token = allocation->start;
 	reply->size = 0x4000; /* ASSUMED one empty scanin page. */
 	sx_xunlock(&space->lock);
 	return (0);

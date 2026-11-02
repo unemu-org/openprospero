@@ -118,6 +118,14 @@ payload = "sce_dmem_alloc_args"
 fact = "read:libkernel.sprx@11.00#0x1763c"
 
 [[device.ioctl]]
+name = "allocate_miniapp"
+command = 0xc0288010
+direction = "inout"
+size = 40
+payload = "sce_dmem_alloc_args"
+fact = "read:libkernel_sys.sprx@11.00#0x182b0"
+
+[[device.ioctl]]
 name = "allocate_main"
 command = 0xc0288011
 direction = "inout"
@@ -143,8 +151,8 @@ size = 16
 payload = "sce_dmem_release_args"
 fact = "read:libkernel.sprx@11.00#0x17890"
 
-# ASSUMED Available maximizes the shared carve dry-run over private offset and
-# jail/unit token gaps; returns the token Allocate would return for that length.
+# ASSUMED Allocate and Available share bounded jail/unit token gaps. Tokens
+# are backing offsets; Available returns the largest gap and its aligned start.
 [[device.ioctl]]
 name = "available"
 command = 0xc0208016

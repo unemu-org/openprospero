@@ -47,6 +47,18 @@ class DirectSharing(unittest.TestCase):
             self.assertEqual(p.returncode,0,p.stdout+p.stderr)
             self.assertIn('dmem share host PASS',p.stdout)
 
+    def test_available_fragmented_peer_timing_at_o2(self):
+        with tempfile.TemporaryDirectory(prefix='orbis-dmem-timing-') as directory:
+            src, exe = Path(directory, 'test.c'), Path(directory, 'test')
+            src.write_text(source())
+            subprocess.run([os.environ.get('CC') or shutil.which('clang'), '-O2',
+                '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-variable',
+                str(src), '-o', str(exe)], check=True)
+            p = subprocess.run([str(exe), 'timing'], capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn('8192 fragmented peer allocations:', p.stdout)
+            print(p.stdout.strip())
+
     def test_guest_build_and_runner_selection(self):
         with tempfile.TemporaryDirectory(prefix='orbis-dmem-share-guest-') as directory:
             build.build_image(os.environ.get('CC') or shutil.which('clang'),

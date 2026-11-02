@@ -7,6 +7,7 @@
 
 #define SCE_DMEM_SIZE       0x4008800aUL
 #define SCE_DMEM_ALLOCATE   0xc0288001UL
+#define SCE_DMEM_ALLOCATE_MINIAPP 0xc0288010UL
 /* READ libkernel_sys 11.00 +18200: zero bounds, len/align/type at +16/24/32. */
 #define SCE_DMEM_ALLOCATE_MAIN 0xc0288011UL
 #define SCE_DMEM_RELEASE    0x80108002UL
@@ -79,7 +80,7 @@ struct sce_bpool_stats {
 struct sce_dmem_grant { int32_t pid; uint32_t prot; uint64_t image; };
 struct sce_dmem_allocation {
 	TAILQ_ENTRY(sce_dmem_allocation) link;
-	uint64_t start, end, token;
+	uint64_t start, end;        /* jail/unit tokens and backing object offsets */
 	struct sce_dmem_grant grants[SCE_DMEM_GRANTS];
 	bool shared, retired;       /* shared slices are quarantined on release */
 	uint32_t type;
@@ -125,8 +126,6 @@ void sce_dmem_init(struct sce_aspace *sa);
 int sce_dmem_carve(struct sce_dmem_pool *pool, uint64_t start, uint64_t end,
     uint64_t align, uint64_t len, uint32_t type, bool pooled, uint64_t *out);
 void sce_dmem_uncarve(struct sce_dmem_pool *pool, uint64_t start);
-/* The token user space sees for a direct-memory offset (sce_dmem.c). */
-uint64_t sce_dmem_token(struct sce_dmem_pool *, uint64_t offset);
 void sce_dmem_destroy(struct sce_aspace *sa);
 int sce_dmem_load(void);
 void sce_dmem_unload(void);

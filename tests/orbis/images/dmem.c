@@ -6,6 +6,7 @@
 #define SIZE 0x4008800aUL
 #define ALLOC 0xc0288001UL
 #define ALLOC_MAIN 0xc0288011UL
+#define ALLOC_MINIAPP 0xc0288010UL
 #define PROTECT 0xc018800fUL
 #define RELEASE 0x80108002UL
 #define CHECKED_RELEASE 0x80108015UL
@@ -210,6 +211,25 @@ int main(long *ap)
     ioctl(fd[0], AVAILABLE, &av, &f);
     check(!failed && !f && av.size == CAPACITY,
           "main allocation release restores the original capacity");
+    av = (struct available){0x8000, 0x10000, PAGE16, 0};
+    ioctl(fd[0], AVAILABLE, &av, &f);
+    check(!f && av.start == 0x8000 && av.size == 0x8000,
+          "bounded Available returns token coordinates");
+    if (f || av.size != 0x8000) return 1;
+    a = (struct allocation){av.start, av.start+av.size, av.size, PAGE16, 3, 0xffffffff};
+    ioctl(fd[0], ALLOC_MINIAPP, &a, &f);
+    check(!f && a.start == av.start && a.pad == 0,
+          "MiniApp allocates the exact advertised token interval");
+    if (f) return 1;
+    va = map(fd[0], a.len, a.start, &f);
+    check(!f, "bounded MiniApp token maps its backing offset");
+    if (f) return 1;
+    ((volatile char *)va)[0] = 41;
+    check(((volatile char *)va)[0] == 41, "MiniApp backing is writable");
+    unmap(va, a.len);
+    rel = (struct release){a.start, a.len};
+    ioctl(fd[0], CHECKED_RELEASE, &rel, &f);
+    check(!f, "bounded MiniApp allocation accepts CheckedRelease");
     r = ioctl(fd[0], 0x2000807f, &size, &f);
     check(f && r == 25, "unknown direct ioctl returns ENOTTY");
     /* run.py launches each lifetime from the native shell. Leave the domain

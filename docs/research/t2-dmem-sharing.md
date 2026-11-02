@@ -209,6 +209,27 @@ and answers reservations. **ASSUMED** Available now reports jail/unit token gaps
 using Allocate's walker, superseding the owner-local Available statement above.
 See the dated slice 2-3 evidence register in `m3-dmem-design.md` and its host/guest tests.
 
+**2026-11-02 amendment (op-gf6.7.4):** tokens are now the backing object
+offsets, recorded directly as each allocation's `[start,end)`. Allocate chooses
+the lowest aligned free jail/unit token inside the requested bounds clipped to
+the caller's capacity; Available uses those same token bounds and returns the
+largest gap, with the lowest aligned start on ties. Both snapshot all registered
+same-prison/unit intervals, including live, retired/quarantined and pooled
+reservations, sort once, then walk once under the existing locks. Every own
+reservation is also reserved jail-wide, so a free token always supplies a free
+own backing offset. This removes the hidden private-coordinate restriction that
+made a released peer gap impossible to allocate from its Available answer.
+It also removes Available's repeated quadratic token searches: the 8,192-live,
+fragmented-peer host case measured **0.248 ms** at `-O2` on the development laptop
+(25 ms regression bound). The 640-step property test now also allocates each
+advertised `[start,start+size)` and checks the returned token exactly.
+`direct_delta`, the temporary mapping delta and token/offset conversion helpers
+are removed; 572 reads the live object's offset directly, including after owner
+exit. Main and MiniApp use the same allocator and delivery rollback; MiniApp's
+bounded `0xc0288010` transport is now admitted explicitly. These placement and
+capacity choices remain **ASSUMED** implementation policy; retail D3 has one
+physical coordinate space, without establishing this synthetic capacity.
+
 ### Transfer and budgets
 
 **MEASURED:** selector **2**, equal to the caller's 610 result (609 ID was **0**),

@@ -22,7 +22,7 @@ class FileAllocate(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         production = re.sub(r'^#include .*\n', '', (SCE / "sce_file.c").read_text(), flags=re.M)
         dmem = (SCE / "sce_dmem.c").read_text()
-        dispatch = dmem[dmem.index('int\nsys_orbis_ioctl('):dmem.index('/* Translate opaque token')]
+        dispatch = dmem[dmem.index('int\nsys_orbis_ioctl('):dmem.index('static int\nsce_dmem_range(')]
         harness = (REPO / "tests/orbis/host/file_allocate.c").read_text()
         source = Path(cls.tmp.name, "test.c")
         source.write_text(harness.replace('/* Production sce_file.c and sys_orbis_ioctl are inserted here by Python. */',

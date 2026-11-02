@@ -239,7 +239,6 @@ struct sce_mmap_attr {
 	enum { SCE_MMAP_OTHER, SCE_MMAP_DIRECT, SCE_MMAP_FLEXIBLE,
 	    SCE_MMAP_RESERVATION, SCE_MMAP_POOL } kind;
 	struct vm_object *direct_object; /* weak: validated against live VM entry */
-	uint64_t direct_delta;      /* token - backing offset, survives owner exit */
 	int direct_type;
 	int gpu_prot;                /* Sony 0x10 GPU read, 0x20 GPU write */
 	int mtype;                   /* 379/654 memory type, SCE_MTYPE_NONE */
@@ -308,7 +307,6 @@ struct sce_aspace {
 	uint64_t dmem_map_len, dmem_map_offset;
 	int dmem_map_flags, dmem_map_prot;
 	struct vm_object *dmem_map_object;
-	uint64_t dmem_map_delta;
 	int dmem_map_type;
 	bool dmem_map_direct;
 	bool dmem_map_pool;		/* 477 reached the blockpool's fo_mmap */

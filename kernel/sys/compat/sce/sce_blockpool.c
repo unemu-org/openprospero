@@ -88,7 +88,7 @@ sce_bpool_expand(struct sce_proc *sp, struct sce_bpool_expand_args *a)
 	if (error != 0)
 		return (error);
 	sp->aspace->bpool.total += a->len;
-	a->start = sce_dmem_token(&sp->aspace->dmem[0], offset);
+	a->start = offset;
 	return (0);
 }
 
