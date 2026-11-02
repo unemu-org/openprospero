@@ -488,3 +488,541 @@ caller's budget rather than a constant), the profile predicate, what makes up th
 10.5 MiB entry charge, whether reuse keeps bytes in general, the owner of the
 type-3 run at token 0 (probably libSceGnmDriver's 64 KiB allocation during title
 start, `s05-init-libkernel.md`), and 628 for titles.
+
+## T4 memory profile design (2026-11-02)
+
+Judge-panel result (three independent designs: minimal change, retail-faithful budget model, risk first; one judge that checked the deciding claims against main c78c4f71). Owner decisions 2026-11-02: title runs use 8 GiB guest RAM; deviations (a) to (g) below are accepted and recorded in chapter 05. Slices are beads op-gf6.7.3 (S5) and op-gf6.7.5 to op-gf6.7.12 (S0 to S4, S6 to S8).
+
+**Why this design:** I checked the deciding claims against the code at main c78c4f71.
+
+**Sharing gap is real, and minimal's fix is the safe first step.**
+- `sce_dmem_gap` filters on `pool->unit != owner->unit` (kernel/sys/compat/sce/sce_dmem.c:261,271).
+- `sce_dmem_find` filters on `pool->unit != unit` (sce_dmem.c:830).
+- `sce_dmem_mmap_single` treats only `&sa->dmem[dev2unit(dev)]` as the caller's own pool (sce_dmem.c:1032,1055,1097).
+- So a title on dmem1 cannot resolve a unit-0 grant: confirmed.
+- Dropping the unit filter gives one disjoint token space per jail. Today only unit 0 has capacity (`sce_dmem_init` sets only `dmem[0].capacity = SCE_DMEM_CAPACITY`), so this is a true no-op. That makes minimal's S1 the safest possible first slice.
+
+**Admission must come after `sce_gpu_revoke`** (minimal and risk-first are right). `gc_revoke` does `sx_xunlock(&sa->lock)` ... `sx_xlock(&sa->lock)` across the GPU round trip (kernel/sys/compat/orbis/dev/gc/gc_exec.c, around 427-434). It is called from 477 at kernel/sys/compat/sce/sce_vm.c:456, before `kern_mmap` at :468. Nothing else in that window drops `sa->lock`: `d_mmap_single` documents that it never takes it.
+
+**Single refund point exists.** `sce_mmap_metadata_remove` (sce_vm.c:159) already returns `bpool.committed`. It is reached from 73 (sce_vm.c:599), revoke (:297) and reconcile (:217). Splits copy records with `*n = *r`, so a `charged` flag survives 74, 379, 588 and cover splits for free.
+
+**Predicate.**
+- `sp->title = pol == &sce_authinfo_default` is set at kernel/sys/compat/sce/sce_authinfo.c:199.
+- It runs from imgact_sce.c:329, with `sp->lock` and `sa->lock` both held exclusive, before libkernel loads.
+- `sce_budget_default` runs later (imgact_sce.c:356), after both locks are dropped. Budget-faithful's hook point is therefore outside the locks.
+- The default policy's ptype is already 0 (sce_authinfo_policy.h), so budget-faithful's `&& ptype == 0` adds nothing for the measured case. It only splits unmeasured mixed cases, which costs a rule.
+
+**Budget tables** (kernel/sys/compat/sce/sce_budget_policy.h).
+- The system row has kind 3 = {0x30000000, 0xccc000}, and the type-0 row has kind 3 = 0.
+- So titles cannot follow the budget. Services can, reproducing B1 exactly: 0x30000000 - 0xccc000 = 0x2F334000 raw, which the wrapper turns into 754 MiB.
+- The wrapper formula is checked against the title record: raw 0x1b578000 gives 436 MiB.
+- Budget-faithful's per-budget ledger adds cross-process aggregation that no record supports. It would also make default budget 1 a shared, flaky ledger for every unlisted gate image.
+
+**Rejected parts.**
+- Budget-faithful's fork EBUSY on charged flexible memory. `sce_fork_memory_busy` (sce_fork.c:220) refuses only dmem or pool state; adding flexible would break every title-role fork fixture.
+- Budget-faithful's W2 base 0x1000000000. It contradicts the READ libkernel route 0x3000000000..0x301fffffff to /dev/dmem2.
+- Risk-first's S4b transfer widening. sce_dmem.c Transfer says "Cross-class accounting is OPEN; explicitly refuse, never fake a transfer". Title clients already have ptype 0 today, so that failure predates this design.
+- Risk-first's dynlib-unload hardening. `sce_dynlib_unload_after` and `out_unmap` only remove objects loaded in the same xlocked call, and 595 retires rather than unmaps, so no 477 record can overlap those ranges.
+- Risk-first's windows-before-flip order. It shifts tokens for title-role fixtures that are still on unit 0.
+
+**Chosen order.** Unified space first, title flip second, windows last. The token shift then lands only on services, and windows can be rolled back at any point.
+
+### Summary
+
+Final design for op-gf6.7: the measured title memory profile, flexible charging and cross-container sharing. Read only; nothing was changed. Root: the repository. ADR-010: no new process, lock, file format or VM hook.
+
+1. **Profile.** A two-row const memory profile (SERVICE, TITLE) in sce_dmem.c, pointed to from `sce_aspace` (ADR-013 class 1). It is chosen once at exec from the existing identity `sp->title`, right after `sce_authinfo_exec`. `sce_dmem_init` installs SERVICE, so lazy state, host doubles and every pre-exec aspace behave exactly as today.
+   - TITLE: 586(-1)=1, dmem1 0x120000000, dmem0 closed (EPERM), dmem2 0, mlock_total 448 MiB, charging on. All MEASURED (t4_dmem_ctx, t4_flex_*).
+   - SERVICE: today's values (unit 0, 768 MiB, no charging). MEASURED for the payload, ASSUMED for the listed services.
+2. **Ledger.** One flexible-memory ledger per aspace: `sa->flex_charged`, plus a `charged` flag on SCE_MMAP_FLEXIBLE records.
+   - Admission is in 477 under the `sa->lock` that 477 already holds, after `sce_gpu_revoke` and before `kern_mmap`. A map that does not fit gets EINVAL with no state change.
+   - Refunds happen only in `sce_mmap_metadata_remove`.
+   - MADV_FREE, mlock, faults and MAP_SYSTEM do not touch it. MAP_FIXED is net zero.
+3. **One direct-memory token space per jail.** The unit filter goes from `sce_dmem_gap` and `sce_dmem_find`; "own pool" means any pool of the caller's aspace. A title on dmem1 can then map a service grant from unit 0, and the reverse.
+   - A later slice adds disjoint windows: unit 1 at 0 (MEASURED), unit 0 at 0x2000000000 (INFERENCE from D3), unit 2 at 0x3000000000 (READ). Objects are sized base+capacity, so token == object offset still holds.
+4. **Title answers.** 609 returns ENOSYS for titles (MEASURED). 628 becomes a named EOPNOTSUPP, which keeps the pre-flip 0x8002002d once 586=1 makes it reachable (READ).
+5. **mlock sysctls.**
+   - Title: mlock_total = 448 MiB; mlock_avail = 448 MiB minus the live ledger (raw bytes; the wrapper floors).
+   - Services, in the final slice: the caller budget's kind-3 row (B1-exact 768/754), with three-int OIDs (MEASURED width 12).
+
+**Slices.** Nine slices, each mergeable on its own:
+- S0 docs/READ audit
+- S1 jail token space + census
+- S2 fixture migration
+- S3 title profile flip + 628
+- S4 609 ENOSYS
+- S5 ledger + title mlock_avail
+- S6 unit windows
+- S7 service mlock from budget + OID width
+- S8 VM retail oracle + docs closure
+
+Every code slice runs the full gate. S1, S3, S5, S6 and S7 add an S24 boot to ShellUI. S3 and S5 add the T4 title gate (`OP_PS4_FW` + `ORBIS_KIT_DIR` + `OP_TITLE_REQUIRED=1`).
+
+### Data model
+
+**1. Profile** (new; const data; two instances in kernel/sys/compat/sce/sce_dmem.c; declared in sce_dmem.h)
+```c
+struct sce_mem_profile {
+	u_int    unit;                      /* 586(-1) answer, selected container */
+	uint64_t capacity[SCE_DMEM_UNITS];  /* SIZE ioctl; allocator bound */
+	u_int    closed;                    /* bit u: every ioctl and mmap on dmem<u> -> EPERM */
+	uint64_t flex_total;                /* mlock_total; 0 = caller budget kind-3 row (from S7) */
+	bool     flex_charge;               /* 477 charges flexible maps */
+};
+static const struct sce_mem_profile sce_mem_service =
+    { 0, { SCE_DMEM_CAPACITY, 0, 0 }, 0, 768ULL << 20 /* 0 from S7 */, false };
+static const struct sce_mem_profile sce_mem_title =
+    { 1, { 0, 0x120000000ULL, 0 }, 1u << 0, 0x1c000000ULL, true };
+```
+
+TITLE values:
+- unit 1: MEASURED (ctx 9).
+- dmem0 size returns EPERM and writes nothing: MEASURED (ctx 12-13).
+- dmem0 EPERM for the other ioctls and for mmap: ASSUMED. libkernel uses only the selected fd (READ, m3-dmem-design "First calls").
+- dmem1 = 4.5 GiB: MEASURED (ctx 15). dmem2 = 0: MEASURED (ctx 18).
+- 448 MiB: MEASURED (ctx 5-6).
+- Charging on: MEASURED (t4_flex_charge, t4_flex_refund).
+
+SERVICE values:
+- 768 MiB in unit 0 and no charging: MEASURED for the payload (s02_dmem D1, s02_budget B1/B2); ASSUMED for the listed services.
+- Units 1 and 2 empty: ASSUMED (today's behaviour).
+
+`SCE_DMEM_CAPACITY` stays as the SERVICE unit-0 value, so host tests that use it keep compiling.
+
+**2. `struct sce_aspace`** (kernel/sys/compat/sce/sce_dynlib.h:287; ADR-013 class 1)
+- `const struct sce_mem_profile *mem;` Immutable after exec, so it can be read without a lock.
+- `uint64_t flex_charged;` Protected by `sa->lock`; always a multiple of 16 KiB.
+- Defaults: `sce_dmem_init` sets SERVICE. Exec calls `sce_dmem_profile(sa, sp->title)`.
+- RFMEM: the child shares the aspace, so it shares profile and ledger.
+- Copying fork: `sce_aspace_copy` (sce_fork.c:68) copies `mem` next to the existing capacity copy. It recomputes `flex_charged` as the sum of the copied charged records, with a KASSERT that this equals the parent's value. ASSUMED; needs an ADR-013 amendment.
+- Exec: fresh aspace, so the ledger starts at 0. MEASURED: every run starts at the same entry value.
+
+**3. `struct sce_mmap_attr`** (sce_dynlib.h:236) gains `bool charged;`. It is set only on kind SCE_MMAP_FLEXIBLE, when the system bit is clear and the profile charges.
+- Invariant: `sa->flex_charged == Σ(end - start)` over charged records, and `sa->flex_charged <= mem->flex_total`.
+- Every chargeable title map now gets a record. Today a plain anonymous map has none.
+- SERVICE anonymous maps still get no record: the boot path's malloc traffic is unchanged.
+- 572 is unchanged: sce_vm_query.c:48 returns EOPNOTSUPP for any kind other than DIRECT, which is the same answer as "no record".
+
+**4. Token space**
+- Tokens stay backing offsets in the pool's per-type OBJT_PHYS objects (op-gf6.7.4).
+- S1 widens the registry walk from (prison, unit) to the prison. Each pool's own capacity still bounds its own tokens.
+- S6 adds `static const uint64_t sce_dmem_base[SCE_DMEM_UNITS] = { 0x2000000000, 0, 0x3000000000 };`, keyed by unit and the same for both profiles. Objects are sized `base + capacity`, so token == object offset still holds. A CTASSERT checks that the windows are disjoint.
+  - Unit 1 at 0: MEASURED (t4_dmem_alloc tokens lie in the search bounds).
+  - Unit 0 at 0x2000000000: INFERENCE (D3 returned 0x200ea00000 for bounds (0, 0x30000000); GnmCompositor's first arm, READ).
+  - Unit 2 at 0x3000000000: READ (libkernel route).
+
+**5. Unchanged**
+- Budget objects (reporting only, immutable entries).
+- `sp->title`, `ptype`, `budget` (ADR-013 class 2).
+- The grant table, quarantine, the registry lock and the lock order: sp sx, then aspace sx, then registry sx, then map, then object.
+
+### Profile predicate
+
+**Rule (ASSUMED boundary, MEASURED anchors):** the profile is TITLE iff `sp->title` is set after `sce_authinfo_exec`, i.e. the exec vnode's jail-relative path matches no entry in runtime/policies/authinfo.toml. Otherwise it is SERVICE.
+
+Anchors:
+- TMPS10054 ran on the default profile (MEASURED: m3_authinfo; t4_dmem_ctx line 4 "auth unchanged ordinary-title") and got 586(-1)=1.
+- The elevated payload is a system process (MEASURED: t2_budget 610=2) and got 586=0 and 768 MiB.
+
+**Where it is applied.** kernel/sys/compat/sce/imgact_sce.c, inside `if (error == 0)` directly after line 329.
+- At that point `sp->lock` and `sp->aspace->lock` are held exclusive, the aspace is fresh, no user code has run and libkernel is not yet loaded.
+- `sce_dmem_profile(sa, title)`:
+  - takes `sce_dmem_lock` (aspace, then registry: an existing order);
+  - KASSERTs that every pool has no allocations, `mmap_attrs` is empty and `flex_charged == 0` (the loader creates no records);
+  - writes `dmem[i].capacity` and `sa->mem`.
+- Foreign registry walkers read capacity only under `sce_dmem_lock`.
+- If exec fails afterwards, `sce_proc_free` drops the aspace.
+
+**Why only this input (ADR-010).**
+- It is the same boundary that already selects libkernel.sprx or libkernel_sys.sprx (imgact_sce.c), refuses 607, 568 and IDPS, and grants system authority in `sce_dmem_target`.
+- Default authinfo ptype is already 0 (sce_authinfo_policy.h), so adding "ptype == 0" changes nothing for the measured title. It would only send mixed, unmeasured cases (budget.c after-set) to SERVICE.
+
+**Rejected inputs.**
+- Budget membership and ptype: 571 can change them before exec.
+- 559 SetVmContainer: READ, called by SysCore's spawn child, but its arguments are unknown and it is nosys today. It is reserved as a future pre-exec override feeding the same function.
+- ProcParam: no evidence.
+
+**Lifetime.**
+- RFMEM: SysCore's 0x1030 spawn child shares SysCore's SERVICE aspace until its execve, even after joining a gd budget with 571.
+- Every Sony exec recomputes the profile from the new image; a native exec drops it.
+- Lazy `sce_proc_get` state keeps SERVICE memory while `sp->title` defaults to true for authority. This is safe because only imgact assigns TITLE (ASSUMED).
+
+**Census (S1).** One bounded log line when an image under /system or /system_ex gets the default profile. It exposes unlisted firmware images (WebKit processes, NPXS apps) before S3 changes what TITLE means.
+
+**609.** `sys_orbis_budget_getid` (kernel/sys/compat/sce/sce_budget.c:325) returns ENOSYS when `sp->title`, read under `sx_slock(&sp->lock)`, whatever the budget membership.
+- MEASURED: ctx 10 and flex_charge 4, rc 78 cf 1. No signal, because the Orbis sysvec never sends SIGSYS.
+- Membership-independence is ASSUMED.
+- The title libkernel has no budget exports (READ t2-budgets section 2).
+- 570, 571 and 650 for titles are unchanged (unmeasured).
+
+### Flexible charging
+
+**Scope.** Only `sys_orbis_mmap` in kernel/sys/compat/sce/sce_vm.c, and only when `sa->mem->flex_charge` is set (TITLE). SERVICE keeps exactly today's path: no record, no admission (MEASURED payload B2: 1 GiB of maps, available unchanged).
+
+**What counts as flexible.** Computed after `sce_mmap_translate`, the MAP_STACK-to-anonymous conversion and the 16 KiB rounding (so SCE_MAP_RESERVE, which clears MAP_ANON, is excluded):
+```c
+charge = sa->mem->flex_charge &&
+    (flags & (MAP_ANON | MAP_GUARD)) == MAP_ANON &&
+    (uap->flags & SCE_MAP_SYSTEM) == 0 ? size : 0;
+```
+- MEASURED: sceKernelMapFlexibleMemory maps are charged; MAP_SYSTEM (0x2000) is never charged.
+- ASSUMED charged: raw anonymous PRIVATE and SHARED maps, PROT_NONE anonymous maps, GPU-prot flexible maps and MAP_STACK thread stacks.
+- ASSUMED not charged: file, dmem, blockpool and guard maps, and kernel-internal maps (exec segments, main stack, dynlib segments, PLT thunks). Because of this the VM has no 10.5 MiB entry charge.
+- Amount: the full `roundup(len + pageoff, 16 KiB)` at map time, before any touch (MEASURED: exact 16 MiB steps, flex_charge 14-210; 16 KiB granularity ASSUMED).
+
+**Admission**, under `sp->aspace->lock` exclusive (taken by `sce_aspace_xlock`, which also waits on the fork gate). It sits after `sce_gpu_revoke` (sce_vm.c:456), which may drop and retake the lock, and immediately before `kern_mmap` (sce_vm.c:468):
+```c
+if (charge != 0) {
+	old = (flags & (MAP_FIXED | MAP_EXCL)) == MAP_FIXED ?
+	    sce_mmap_charged(sp, addr, addr + size) : 0;   /* charged overlap */
+	if (sa->flex_charged - old + size > sa->mem->flex_total) {
+		sce_unsupported_once(...requested, charged, limit, prot, flags...);
+		sx_xunlock(&sa->lock); free(attr, M_SCE_DYNLIB); return (EINVAL);
+	}
+}
+```
+- A refused map leaves no VM entry, no record and no charge, and the process is not faulted. MEASURED: wrapper 0x80020016 (errno 22) for a 16 MiB map at raw avail 0x578000 (flex_charge 207).
+- ASSUMED: an exact fit is admitted, and FIXED replacements are admitted on net rather than gross length. The net-zero result itself is MEASURED (flex_refund).
+
+**Commit.**
+- The attr is allocated (M_WAITOK, before the lock) when `charge != 0`, in addition to today's GPU/SYSTEM/fd condition.
+- On success, the existing `sce_mmap_metadata_remove(addr, addr+size)` first refunds the replaced charged records. Then `attr->kind = SCE_MMAP_FLEXIBLE; attr->charged = true; sa->flex_charged += size;` and the insert condition gains `|| attr->charged`.
+- The lock is held continuously from admission to insert; the S5 review asserts this.
+- On a failed destructive FIXED, the existing `sce_mmap_metadata_reconcile` removes the vanished records, which refunds them. The new charge was never added.
+
+**One refund point:** `sce_mmap_metadata_remove` (sce_vm.c:159). It subtracts the overlap of each charged record, next to the existing `bpool.committed` decrement. It covers:
+- 73 munmap: refunds exactly the unmapped length (MEASURED: a 16 MiB slice of a 64 MiB map).
+- Revoke.
+- Reconcile.
+- FIXED replacement: net zero (MEASURED).
+- Direct or 548 maps FIXED over flexible memory: a pure refund (ASSUMED).
+
+**No ledger effect:**
+- 75 MADV_FREE (MEASURED; flex_refund 58-60).
+- Read faults, writes, 203 mlock (MEASURED).
+- 74, 379, 588 and cover: they only split records, and the flag survives.
+- 548 inherits 477.
+
+**Lifetime.**
+- Exec and exit drop the aspace and its ledger.
+- RFMEM shares the ledger.
+- A copying fork copies records and ledger: the child starts with the same charge and has its own limit (ASSUMED; ADR-013 point-4 amendment). Live direct memory and pool reservations still return EBUSY.
+
+**Locks.** No new lock and no new lock order. The ledger is touched only under `sa->lock`, never under a VM map or object lock, never in a fault or destructor.
+
+**Sysctl** (kernel/sys/compat/sce/sce_sysctl.c:133 table, :688 handler):
+- **S3:** `mlock_total` returns `sa->mem->flex_total`: 448 MiB for titles, 768 MiB for services. 8 bytes, writes EPERM (MEASURED).
+- **S5:** a new adapter-private row `vm.budgets.mlock_avail` (U64, read-only, 8 bytes).
+  - Title: raw `flex_total - flex_charged` under `sx_slock(&sa->lock)`. The libkernel wrapper's floor((raw - 1 MiB)) stays in userspace (READ 0x19070; MEASURED raw 0x1b578000 shows 436 MiB).
+  - Service: the handler returns ENOENT, the same wrapper failure as today's missing name. Transitional.
+- **S7, services:** hold `sp->budget` under `sp->lock` (entries immutable), then drop the lock.
+  - `total` = kind-3 limit; `avail` = limit - min(limit, used).
+  - Fallback 768/768 when there is no budget or no nonzero kind-3 entry (ASSUMED).
+  - Budget 0 gives 0x30000000 total and 0x2F334000 raw, i.e. 754 MiB: B1-exact. This is INFERENCE plus a static used snapshot (ASSUMED).
+  - Titles cannot follow the budget: type-0 kind 3 = 0 (MEASURED t2_budget id -2) while they report 448.
+  - Both leaves move to three-int OIDs `{CTL_VM, SCE_VM_BUDGETS, leaf}` (MEASURED name2oid width 12; adapter-private numbers ASSUMED).
+
+**Point (4), conclusion.** The kind-3 match is used only for services and only as a rule for reading values. It is not a ledger owned by the budget: no record shows cross-process aggregation.
+
+**Rejected.**
+- racct/rctl: no subject for a shared RFMEM aspace, no SYSTEM exemption, returns ENOMEM.
+- Pager or fault hooks: charging is at map time (MEASURED).
+- A per-budget ledger: no evidence, and it would make default budget 1 a shared, flaky ledger.
+
+### Direct-memory sharing across containers
+
+**Failure today (verified).** The registry walk keys on (prison, unit):
+- `sce_dmem_gap` at kernel/sys/compat/sce/sce_dmem.c:261,271;
+- `sce_dmem_find` at :830;
+- `mmap_single`'s own-pool and pooled checks use `&sa->dmem[dev2unit(dev)]` (:1032, :1055, :1097).
+
+libkernel sends every token outside 0x3000000000..0x301fffffff through the container fd (READ s02-direct-memory section 3). After the flip, a title maps a GnmCompositor, Vdec or ShellUI grant through dmem1 and gets EACCES. Separate per-unit spaces cannot be kept, because both units' tokens start at 0, so the same number would name two allocations.
+
+**S1: one token space per jail** (sce_dmem.c only, about 20 lines; no behaviour change, since only unit 0 has capacity today):
+- `sce_dmem_gap`: drop `pool->unit != owner->unit ||` in both loops. Allocate and Available in any unit avoid every live, retired or pooled interval in the prison, bounded by the owner's own capacity. The KASSERT on overlapping reservations still holds.
+- `sce_dmem_find`: drop the unit parameter and filter. GetType, Query (flag 1 "next" across units, ASSUMED) and `mmap_single` resolve a token anywhere in the prison.
+  - MEASURED consistent: payload D5 Query from container 0 found the [0, 0x10000) type-3 run.
+  - Unchanged: tokens are queryable before any grant (MEASURED t2_dmem_share), and the check `qa->container == dev2unit(dev)` stays.
+- `sce_dmem_mmap_single`:
+  - "own" becomes "the pool lies in `sa->dmem[0..SCE_DMEM_UNITS)`", both in the grant bypass and in the `shared` marking;
+  - the pooled-coordinate EINVAL precheck walks all own units;
+  - the capacity check already uses the found pool.
+- Unchanged:
+  - grants (pid plus image identity, checked at map time; MEASURED semantics);
+  - authorization in `sce_dmem_target` (owner to its own child; a system profile to any Sony process in the jail; ASSUMED);
+  - quarantine and reaping;
+  - Release, CheckedRelease, Protect, Transfer and Allocate, which act on the caller's fd-unit pool;
+  - 548, which delegates to 477;
+  - the lock order: caller aspace sx, then registry sx; never a foreign aspace lock.
+
+**S3: own-pool consumers move to the selected unit `sa->mem->unit`:**
+- `sce_bpool_expand` (kernel/sys/compat/sce/sce_blockpool.c:86);
+- `orbis_codec_scanin` (kernel/sys/compat/orbis/dev/uvd/codec.c:158);
+- `sce_dmem_register` from kernel/sys/compat/sce/sce_scanin.c:223.
+
+All three are needed because a title's unit 0 is closed with capacity 0. Own allocations are always in the selected unit, since the other units of a profile have capacity 0 or are closed.
+
+**Effects after S3:**
+- service to title: a service allocates in unit 0 and grants (pid, 0x33); the title maps through dmem1 via 477 or 548.
+- title to own child running a listed binary: the title allocates in unit 1; the child maps through dmem0.
+- 572 reports the owner's token in both processes (MEASURED t2_dmem_share R5).
+
+**Transitional divergence, S1 to S5 (ASSUMED, same coupling as today's single 768 MiB space).** Title and service tokens share coordinates [0, 768 MiB). A title's first fit and Available are therefore lowered by service occupancy, and title allocations can take service headroom.
+
+**S6: disjoint windows** remove that coupling. They also reproduce the D3 shape for services and the MEASURED title coordinates:
+- Unit 1 [0, 0x120000000): MEASURED.
+- Unit 0 [0x2000000000, +0x30000000): INFERENCE.
+- Unit 2 at 0x3000000000: READ.
+
+Token == object offset holds because objects are created with `vm_pager_allocate(OBJT_PHYS, NULL, base + capacity, ...)`. That size is only a pindex bound; pages stay lazy (READ phys_pager). The sites that change:
+1. `sce_dmem_bounds`: `start' = base + roundup(start, align)`, `end' = base + rounddown(min(end, cap), 16K)`. Bounds are relative to the window (D3 shape). The base is 2^37-aligned, so alignment is identical up to 2^37.
+2. `sce_dmem_range`: requires `base <= token` and `token + len <= base + cap`.
+3. `mmap_single`: overflow-safe `*offset + size <= base + cap`.
+4. Object size.
+5. Available's output start becomes relative (ASSUMED, so it feeds straight back into Allocate; identical for titles).
+6. Allocate, blockpool expand and codec carve output absolute tokens (MEASURED D3 shape for Allocate and 572).
+
+GnmCompositor's first arm [0x2000000000, 0x2080000000) still gets EAGAIN and its READ fallback [0, 0x5000000000) succeeds, exactly as today. GPU export uses `VM_PAGE_TO_PHYS`, not tokens.
+
+**Rollback of S6:** set all bases to 0. This is valid at any time, because S1 keeps tokens disjoint without windows.
+
+**Out of scope, unchanged here** (beads under T5/T6):
+- a title granting a foreign service (Vdec, VideoCore, compositor) stays EPERM under the ASSUMED authorization;
+- GnmCompositor's Transfer with a title's selector 0 stays EOPNOTSUPP. It already does today, and the code deliberately refuses cross-class transfers.
+
+### Test migration
+
+**Gate rule:** every code slice runs `tools/check.sh all`; docs-only slices run no gate. Host tests run production code under doubles with ASan/UBSan.
+
+**Host tests** (tests/orbis):
+
+S1 (host/dmem_share.c, test_dmem_share.py):
+- `cross_unit_tokens_disjoint`: aspace A on unit 0 at 768 MiB and B on unit 1 set to 4.5 GiB never overlap; B's Available excludes A's intervals.
+- `cross_unit_find`: GetType and Query through B's dmem1 return A's interval.
+- `cross_unit_grant_map`: EACCES before the grant; the mapped object and offset after it; an owner mapping through another unit's fd stays on the owner path.
+- `cross_unit_release_quarantine`.
+- `available_seeded_property` extended to mixed units and token uniqueness.
+- Existing named cases unchanged.
+
+S3:
+- Profile application at exec, title versus listed: KASSERT preconditions, SERVICE default for `sce_aspace_alloc` and lazy state.
+- RFMEM shares the profile; a copying fork copies it (update the capacity-copy asserts in host/fork.c and fork_shim.c).
+- Title SIZE per unit, with EPERM and the output canary untouched; every other ioctl on dmem0 returns EPERM.
+- Selected-unit consumers: blockpool expand, codec scanin, scanin register.
+- 586 = `mem->unit`.
+- 628 returns EOPNOTSUPP.
+
+S4: test_budget.py: title 609 returns ENOSYS; system 609 returns its id; host doubles set `sp->title` explicitly.
+
+S5 (test_mmap_bits.py-style harness over production sce_vm.c):
+- The charge equals the rounded length.
+- Boundaries at total - 16 KiB, total and total + 16 KiB; a refusal changes no entry, record or charge.
+- Partial munmap refunds exactly.
+- FIXED replacement is net zero, including at the limit; a FIXED|EXCL failure changes nothing.
+- An injected failure of a destructive FIXED: reconcile refunds only the vanished part.
+- 74, 379 and 588 splits keep the invariant.
+- SYSTEM, direct, pool, guard and file maps are never charged; SERVICE never charges or refuses.
+- Revoke refunds. RFMEM shares the ledger; a copying fork copies it.
+- Two threads admitting near the limit never exceed it.
+- A seeded property test of at least 1000 steps asserting `flex_charged == Σ charged records <= total` after every step.
+- test_sysctl_sony.py: the mlock_avail row, raw value = total - charged.
+
+S6:
+- Mechanical expected-token updates (+0x2000000000) for SERVICE-default doubles: test_dmem.py, host/dmem_share.c, host/gc_boot.c, host/codec_boot.c, host/scanin.c, host/dmem_lifecycle.c, test_dmem_lifecycle.py. Bounds arguments are unchanged.
+- Window edges: a token below base; a token at base+cap; a length crossing the end; object size; relative Available output.
+- gc_boot's 0x300000000 probes stay EACCES.
+
+S7 (test_sysctl_sony.py, test_budget.py):
+- Three-int OIDs with name2oid, next and oidfmt metadata.
+- Budget 0 gives 0x30000000 / 0x2F334000.
+- A created budget without kind 3 falls back to 768/768.
+- 570 output byte-identical.
+
+**Guest images** (tests/orbis/images). Every unlisted image becomes a title at S3.
+
+S2 (test-only, gate green before and after):
+- Add dmem_select.h, doing what libkernel does: 586(-1) gives the unit, open /dev/dmem<unit>, the SIZE ioctl gives the capacity, bounds are (0, cap).
+- Migrate the hard-coded /dev/dmem0, 0x30000000 and 768 MiB in: dmem.c, dmem_gpu.c, dmem_share.c, dmem_lifecycle_test.h (dmem_driver), mempool.c, gc_boot.c, scanin.c, codec_boot.c, gpu_capture_probe.c, fork_orbis.c (line 242).
+- Profile-specific checks become per-mode tables, following sysctl_sony's `system` argument, with today's values in both modes for now.
+- run.py:
+  - add a staged-system dmem run (copy to /system/sys/SceSysCore.elf with the existing refuse-if-exists-then-remove pattern);
+  - add a cross-profile dmem_share variant: the owner staged at the listed path, the child unlisted, and the reverse case where a title owner's child execs the listed path. Check sentinels both ways, 548 with done=1, denial before the grant, and quarantine after release.
+- Unaffected: dmem_native.c (native, EPERM) and gc_exec.c (0x300000000 is only a VA).
+
+S3 (title-mode tables switch to MEASURED values):
+- dmem.c:
+  - 586(-1)=1;
+  - dmem0 opens, but SIZE, allocate, available and mmap return EPERM with the canary intact;
+  - dmem1 = 0x120000000; dmem2 = 0;
+  - the first token lies inside the bounds;
+  - 586(0) is still EPERM;
+  - raw 628 returns EOPNOTSUPP.
+  Replace "586 query selects direct pool zero"; the system mode keeps 0 / 768 MiB.
+- sysctl_sony.c `configured_flexible`: 448 MiB as a title, 768 MiB with `system`.
+- The cross-profile dmem_share variant now really crosses units.
+
+S4, budget.c:
+- The title branch expects `609 == -ENOSYS` with the process alive.
+- The after-default, after-created and after-set children (which exec /root/orbis/budget unlisted) verify membership through 610(-1) == the argv type, 650(argv id) == type and the existing 571/569 checks.
+- The pre-exec fork child and every system-mode 609 check are unchanged.
+
+S5:
+- sysctl_sony.c title, by deltas only: name2oid works, 8 bytes, avail <= total.
+  - an untouched 16 MiB 477 map: -16 MiB raw;
+  - touch, read or mlock: 0;
+  - MADV_FREE: 0;
+  - munmap: +16 MiB;
+  - FIXED over charged memory: 0;
+  - a 16 MiB MAP_SYSTEM map: 0;
+  - a map larger than avail: errno 22, the process survives, avail unchanged.
+- sysctl_sony.c system mode: mlock_avail read is ENOENT (transitional).
+- fork_orbis.c title mode: after an anonymous map, the copying-fork child's avail equals the parent's, and each is independent afterwards.
+- tests/titles/loop_title: README/verify drop "the VM's currently expected available-flexible error"; avail now succeeds and is logged.
+
+S6: staged-system dmem: a token from (0, cap) lies in [0x2000000000, 0x2030000000), token - base lies in the bounds, and the 572 offset equals the token. The cross-profile share still passes.
+
+S7: sysctl_sony system mode: total 0x30000000, avail raw 0x2F334000 (wrapper 754 MiB, B1); name2oid returns 12 bytes for both names in both modes.
+
+No edits expected for launch.c, service_syscalls.c and process_suspend.c: no dmem, no 609, and 16-64 KiB maps that fit in 448 MiB. A grep found no title image with large anonymous maps; the S5 full gate confirms.
+
+**Contracts** (contracts/orbis/syscalls.toml, devices.toml; then `contracts.py check`):
+- the 586 fact per profile;
+- 609 title ENOSYS (MEASURED);
+- 628 EOPNOTSUPP (ASSUMED);
+- dmem sizes per profile;
+- the mlock leaves.
+
+**Live checks:**
+- S24 boot to ShellUI home: GnmCompositor initialises, no 0x80d40009, ShellUI alive for 300 s.
+- The T4 title gate with `OP_PS4_FW`, `ORBIS_KIT_DIR` and `OP_TITLE_REQUIRED=1`. Grep the logs for the census and refusal lines and log the maximum charge.
+
+### Slices
+
+Ordered. Each slice merges alone and keeps the gate green.
+
+**S0 (docs and READ only, no gate).**
+- READ audit of title libkernel.sprx, userspace only and never the retail kernel:
+  - every reader of the 586 global (0x5803c, written at 0x1711f) and each container-1 branch;
+  - which title-loaded modules import sceKernelMapDirectMemory2.
+  The result goes in a section of docs/research/m3-dmem-design.md.
+- Dated ADR-013 amendment: the memory profile and flexible ledger are class-1 aspace state; the profile is chosen at exec from the class-2 title identity; a copying fork copies the flexible ledger, while live direct memory and pool reservations still refuse.
+- Rows in docs/architecture/15-risks.md.
+- Gate for S3: no unhandled container-1 branch, other than 628.
+
+**S1 (one token space per jail, plus census).**
+- Changes: unit filter dropped in `sce_dmem_gap` and `sce_dmem_find`; own pool = any pool of the caller's aspace; pooled precheck over all own units; comments change from "jail/unit" to "jail"; the /system and /system_ex default-profile census log line.
+- Tests: the S1 host cases; full gate; S24 boot, then grep the census.
+- No visible behaviour change. Rollback: revert.
+
+**S2 (test-only fixture migration).**
+- dmem_select.h, the ten images, per-mode tables (today's values in both modes), the staged-system dmem run and the cross-profile dmem_share variant.
+- Full gate (contracts, host and guest).
+- Rollback: revert.
+
+**S3 (title profile flip, op-gf6.7.2 VM side).**
+- Changes:
+  - `struct sce_mem_profile`, the two rows, `sa->mem`, `sce_dmem_profile()` after imgact_sce.c:329, and the copy in `sce_aspace_copy`;
+  - 586 returns `mem->unit`;
+  - the `closed` EPERM check at the top of `sce_dmem_ioctl` (so SIZE writes no output) and in `mmap_single`;
+  - blockpool expand, codec scanin and scanin register use `mem->unit`;
+  - `mlock_total` comes from the profile;
+  - 628 becomes STD in kernel/sys/compat/orbis/syscalls.master, returning EOPNOTSUPP with a one-shot `sce_unsupported`.
+- Prerequisites: S0's audit is clean, and the S1 census lists no unlisted boot image. Otherwise list those images in authinfo.toml with ASSUMED rows first.
+- Tests: S3 host cases, the S3 guest tables, contracts; full gate; S24 boot; T4 title gate.
+- Docs: chapter 05 status line.
+- Rollback: point TITLE at the SERVICE values (data only).
+
+**S4 (609 ENOSYS for titles).**
+- sce_budget.c:325 and the budget.c migration; contracts entry.
+- Full gate.
+- Independent: it may merge any time after S0.
+
+**S5 (flexible ledger and title mlock_avail, op-gf6.7.3).**
+- Changes: `sce_mmap_attr.charged`; `sa->flex_charged`; classification, admission and commit in 477; refund in `sce_mmap_metadata_remove`; ledger recompute in the fork copy; the mlock_avail row (title live, service ENOENT); the refusal diagnostic.
+- Tests: S5 host suite and property test; guest sysctl_sony, fork_orbis and loop_title; full gate; T4 title gate with the maximum charge logged; S24 boot (the 477 hot path changed, though the service branch is the same code).
+- Docs: chapter 05 status line.
+- Rollback: TITLE `flex_charge = false` (data only).
+
+**S6 (unit windows).**
+- Changes: the `sce_dmem_base[]` table and CTASSERT; window-relative bounds and relative Available output; the window range check in `sce_dmem_range` and `mmap_single`; object size base+capacity.
+- Tests: S6 host migration and edge cases; staged-system guest D3-shape check; cross-profile share; full gate; S24 boot (compositor first arm EAGAIN, then fallback OK).
+- Rollback: all bases to 0, valid at any time.
+
+**S7 (service mlock from the caller's budget and three-int OIDs).**
+- SERVICE `flex_total = 0`, meaning read the kind-3 row with a 768 fallback; mlock_avail answered for services; both leaves at `{CTL_VM, SCE_VM_BUDGETS, leaf}`.
+- Tests: S7 host and guest; full gate; S24 boot (ShellUI now receives an answer).
+- Rollback: revert to the constant and ENOENT.
+
+**S8 (VM retail oracle and docs closure).**
+- Build t4_dmem_ctx, t4_flex_charge, t4_flex_refund and t4_dmem_alloc as packaged VM titles under the title-gate environment, where the harness can launch them. Otherwise fold their deterministic assertions into the title-mode images.
+- Normalize VA, pid, fd and commit, then diff against tests/experiments/t4_*.expected.
+  - Asserted: 586, the sizes, EPERM, 448 MiB, width 12, 609 ENOSYS, the charge, refund, FIXED, SYSTEM and MADV_FREE deltas, and EINVAL at exhaustion.
+  - Reported only: the entry charge (retail 0xa88000; this tests the ASSUMED classification), residency, Available ENOMEM, GetType run merging, and the 572 flexible flags.
+- Mark the T4 register rows as implemented. File beads under op-gf6.7, and under T5/T6 where noted:
+  - Available ENOMEM; GetType/Query run merging;
+  - 572 flexible 0x11, stack 0x15 and anon names;
+  - 643 modes 0 and 3; Release of a hole returning 0;
+  - 628 `mmap_dmem` proper;
+  - per-title flexible size (ProcParam);
+  - munlock EINVAL for titles;
+  - a tree for mmap_attrs;
+  - title grants to foreign services; compositor transfer selector 0.
+
+### Risks
+
+1. **Unlisted firmware images silently become titles at S3.** They would get dmem1, charging, a closed dmem0, 609 ENOSYS and the 628 refusal. Examples: WebKit UIProcess or SecureWebProcess, and NPXS apps missing from authinfo.toml.
+   - Mitigation: the S1 census line plus an S24 grep gate S3; list such images with ASSUMED rows, or accept them as titles.
+   - The 609 change is moot for them, since unlisted images already load the title libkernel (READ imgact_sce.c).
+2. **Title flexible use above 448 MiB now fails with EINVAL.** The classification is ASSUMED for PROT_NONE anonymous maps, MAP_SHARED anonymous maps and MAP_STACK. A title library reserving a large PROT_NONE anonymous arena would fail where retail might not.
+   - Mitigation: the refusal diagnostic (requested, charged, limit, prot, flags); the T4 loop title logs its maximum charge (it mallocs 8 MiB per second; Sony libc reuse is not measured); the S8 entry-charge comparison; a console probe.
+   - Rollback is data (one bool); a permissive classification is a one-line change.
+3. **586 = 1 changes the title libkernel's branches.** READ: sceKernelMapDirectMemory2 starts issuing 628 instead of returning 0x8002002d itself. Other readers of the global are unknown until S0.
+   - Mitigation: 628 returns EOPNOTSUPP (0x8002002d, the same as before); the S0 audit is a prerequisite.
+4. **Shared coordinates during S1 to S5** (ASSUMED; same coupling as today's single 768 MiB space).
+   - A title's first fit and Available are lowered by service occupancy below 768 MiB.
+   - Large title allocations can take service headroom, and GnmCompositor could get EAGAIN while a title runs.
+   - The "type-3 run at token 0" from retail is not reproduced.
+   - Fixed by S6; schedule S6 earlier if a T4 run shows service EAGAIN.
+5. **S6 moves service tokens on the boot path to 0x20xxxxxxxx.** The evidence is one D3 sample plus the compositor's READ arms (INFERENCE). Any service that uses token values as bounds, other than the compositor's recoverable first arm, would change behaviour.
+   - Mitigation: its own slice; a single base table used at every capacity check; host edge tests; an S24 boot. Rollback is the bases set to 0 at any time.
+   - Graphics code uses pages, not tokens (orbis/dev/gc).
+6. **Guest RAM.** The guest default is 4 GiB (tools/qemu/run.sh `MEM=4G`). A title reports 4.5 GiB of lazy but unswappable OBJT_PHYS direct memory, plus 448 MiB flexible and the services' 768 MiB.
+   - Touching past guest RAM stalls in page waits instead of failing cleanly.
+   - Gate fixtures stay small. Commercial titles (T6) need more guest memory. Owner decision.
+7. **Copying fork copies the ledger** (ASSUMED; ADR-013 amendment). The child and parent are both charged for copy-on-write pages. No retail record exists.
+8. **Record growth.** Every title flexible map now has an mmap_attrs record. The TAILQ costs O(n) per map and unmap, so malloc-heavy titles could slow down. Bead for a tree.
+9. **Service values are ASSUMED from a GoldHEN-elevated payload** until a record from inside a listed service exists. S7 answers mlock_avail for services for the first time (ShellUI's path changes) and returns a static used snapshot (754), not live accounting. Mitigation: its own slice with an S24 boot.
+10. **MEASURED deviations the VM keeps** (document them, do not hide them):
+    - no 10.5 MiB entry charge, because loader segments and the main stack are not charged;
+    - lazy residency (retail mincore shows pages resident right after the map);
+    - MADV_FREE may drop content under host memory pressure;
+    - native munlock;
+    - 572 for flexible ranges still EOPNOTSUPP;
+    - no Available ENOMEM and no GetType run merging yet;
+    - OID width 2 until S7.
+11. **One fixed 448 MiB title limit.** It comes from one homebrew title. It may be a default that ProcParam mem_param overrides (OPEN), so T6 may need per-title values.
+12. **Locks.** Admission must stay after `sce_gpu_revoke`, which drops `sa->lock`. The review must confirm `sa->lock` is held continuously from admission through insert, and run WITNESS/INVARIANTS builds. Profile application uses the existing order sp, then aspace, then registry.
+13. **Out-of-scope gaps that stay as they are.**
+    - A title granting a foreign service (Vdec, VideoCore, compositor) is EPERM under the ASSUMED authorization.
+    - Compositor Transfer with a title's selector 0 is EOPNOTSUPP, as today.
+    Both block the T5/T6 compositor client path, not T4.
+14. **Gate churn:** about 12 images, budget.c and the loop title. S2 lands profile-agnostic first, so any image missed shows up as a FAIL in its group at S3, never as a silent pass.
+
+### Accepted deviations (owner, 2026-11-02)
+
+1. **Guest memory for title runs.** Titles keep the MEASURED 4.5 GiB direct-memory capacity: it is lazy but cannot be paged out, and the guest default is MEM=4G.
+   - Option A: raise the default for the title gate, S24 and title runs to 8G or more. The cost is host memory on the Mac (worst-case target); the Legion has 32 GB and the BC-250 has 16 GB.
+   - Option B: keep 4G and accept that a title touching more than about 2.5 GiB stalls rather than failing cleanly.
+   Shrinking the reported capacity is not proposed, because it would contradict the record.
+2. **Accept these deviations from retail**, each documented in chapter 05 and the risk map:
+   - (a) The ADR-013 point-4 amendment: a copying fork copies the flexible charge instead of returning a named error. Retail is unknown, and a named error would break title forks.
+   - (b) No 10.5 MiB entry charge.
+   - (c) Lazy residency instead of retail's resident-after-map.
+   - (d) MADV_FREE may lose content under host memory pressure.
+   - (e) One 448 MiB limit for every title until the ProcParam question is answered.
+   - (f) 628 as a named EOPNOTSUPP instead of a real `mmap_dmem`.
+   - (g) Service values remain payload-derived assumptions, and services read a static used snapshot (754 MiB), not live accounting.
+3. **Optional: console hands for one probe round.** No slice is blocked by it. It would settle the main ASSUMED rules:
+   - mlock_total and mlock_avail read from inside a listed Sony service;
+   - whether PROT_NONE, MAP_SHARED and MAP_STACK anonymous maps are charged in a title;
+   - the argument shape and result of 628 from a title.

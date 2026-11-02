@@ -202,3 +202,15 @@ memory is charged when 477 maps it, for the full length and before any touch; a 
 768 MiB values and the absence of charging come from a payload daemon and stay the ASSUMED profile of the listed
 Sony services until a service-context record exists. **VM status:** not yet implemented; the VM still gives titles
 the services profile. The implementation slices are under op-gf6.7 and each appends its status here.
+
+**Amendment 2026-11-02 (op-gf6.7, design in `docs/research/m3-dmem-design.md` "T4 memory profile design"):
+decision.** The VM gets two const memory profiles, SERVICE (today's values, ASSUMED for listed Sony services) and
+TITLE (the measured title values), chosen once at exec from the existing title identity (`sp->title`, the authinfo
+default) and held in `sce_aspace`. Flexible memory is charged per address space at 477 map time under the aspace lock,
+refused with `EINVAL` when it does not fit and refunded only where mapping metadata is removed. Direct-memory tokens
+form one space per jail across units, so a title on dmem1 can map a service grant from unit 0. Owner decisions: title
+runs (title gate, S24 title runs, T6) use 8 GiB of guest RAM because a title's 4.5 GiB of direct memory cannot be paged
+out; accepted deviations from retail, each with a risk row: a copying fork copies the flexible charge; no 10.5 MiB entry
+charge; lazy residency instead of resident-after-map; `MADV_FREE` may lose content under host memory pressure; one
+448 MiB limit for every title; 628 answers a named `EOPNOTSUPP` until it is needed; services keep payload-derived
+values. Implementation slices S0 to S8 are beads under op-gf6.7.
