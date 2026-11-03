@@ -60,6 +60,22 @@ def verify_quiet_log(path):
         raise RuntimeError('default backend logging exceeded fixture budget')
 
 
+def validate_budget_wire(text):
+    """Count frames, not batches; reject missing/dropped observer output."""
+    if re.search(r'dtrace:.*(error|drop|fault|failed|invalid)', text, re.I):
+        raise RuntimeError('budget observer diagnostics: ' + text[-6000:])
+    counts = re.findall(r'^BUDGET-WIRE maps (\d+) submits (\d+)$', text, re.M)
+    if len(counts) != 1:
+        raise RuntimeError(f'expected one budget wire summary: {text[-6000:]}')
+    maps, submits = map(int, counts[0])
+    # 1280 MiB spans 640 reservations of 2 MiB. Allow fragmentation, while
+    # rejecting the old one-frame-per-4-KiB-page export (327680 frames).
+    if submits != 1 or not 0 < maps <= 4096:
+        raise RuntimeError(f'1280 MiB export: MAP frames={maps} (limit 4096), submits={submits}')
+    print(f'1280 MiB export: MAP frames={maps} (limit 4096)')
+    return maps
+
+
 def validate_lifetimes(text, directory):
     if re.search(r'dtrace:.*(error|drop|fault|failed|invalid)', text, re.I):
         raise RuntimeError('observer diagnostics: ' + text[-6000:])
@@ -136,6 +152,16 @@ def main():
         shutil.copyfile(a.out / f'modules/{name}/{name}.ko', stage / f'boot/kernel/{name}.ko')
     for name in ('gc_exec', 'gc_boot', 'gc_boot_native', 'events', 'dce_exec'):
         shutil.copyfile(guest / name, stage / 'root/orbis' / name)
+    # -c scopes $target to this budget process, independently of the optional
+    # lifetime observer. Aggregate in-kernel so even a regression cannot flood
+    # the trace buffer with hundreds of thousands of individual MAP lines.
+    (stage / 'root/orbis/budget.d').write_text(r'''
+#pragma D option quiet
+BEGIN { maps = 0; submits = 0; }
+sce:::gpu-wire /pid == $target && arg1 == 0x20/ { maps++; }
+sce:::gpu-wire /pid == $target && arg1 == 0x30/ { submits++; }
+END { printf("BUDGET-WIRE maps %d submits %d\n", maps, submits); }
+''')
     if a.lifetime_tests:
         root = stage / 'root/orbis'
         for enabled in (False, True):
@@ -244,7 +270,14 @@ sce:::gpu-wire {
                 raise RuntimeError(f'MAP batch did not fill {a.expect_map_batch} slots: ' + batch)
             shell(c, 'jexec sony /root/orbis/gc_exec', 240)
             shell(c, 'jexec sony /root/orbis/gc_exec', 240)  # fresh process/context, old events cannot leak
-            shell(c, 'jexec sony /root/orbis/gc_exec budget', 600)
+            shell(c, 'kldload -n sdt dtraceall')
+            budget = shell(c, "dtrace -s /root/orbis/budget.d -o /tmp/budget.trace "
+                           "-c 'jexec sony /root/orbis/gc_exec budget' 2>/tmp/budget.err", 600)
+            observed = shell(c, 'cat /tmp/budget.trace /tmp/budget.err')
+            (a.out / 'budget-trace.txt').write_text(observed)
+            if 'gc_exec budget PASS' not in budget:
+                raise RuntimeError('budget child did not pass: ' + budget[-6000:])
+            validate_budget_wire(observed)
             if a.lifetime_tests:
                 shell(c, 'jexec sony /root/orbis/gc_exec lifetime', 240)
             shell(c, 'jexec sony /root/orbis/dce_exec', 240)

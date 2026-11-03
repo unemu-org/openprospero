@@ -57,7 +57,7 @@ static void prison_free(struct prison *p) { (void)p; }
 #define sx_xlocked(s) ((s)->locked)
 typedef uint64_t vm_ooffset_t;
 typedef size_t vm_size_t;
-struct vm_object { union { int refs; int ref_count; }; int attr, locked; uint64_t size; };
+struct vm_object { union { int refs; int ref_count; }; int attr, locked, colored; unsigned short pg_color; uint64_t size; };
 struct cdev { int unit; };
 struct vnode { int v_type; int unit; };
 #define DTYPE_VNODE 1
@@ -173,6 +173,10 @@ static void vm_object_deallocate(vm_object_t o) {
 static int vm_object_set_memattr(vm_object_t o, int attr) {
  if(!o->locked) abort(); o->attr=attr; return fail_attr ? EINVAL : 0;
 }
+static void vm_object_color(vm_object_t o, unsigned short color) {
+ if(!o->locked) abort();
+ if(!o->colored) { o->pg_color=color; o->colored=1; }
+}
 static void vm_object_page_remove(vm_object_t o, uint64_t lo, uint64_t hi, int opts) {
  if(!o->locked || opts || lo>=hi || space.vm_map.locked || gate_repinned) abort();
  for(vm_map_entry_t e=space.vm_map.header.next; e!=&space.vm_map.header; e=e->next)
@@ -284,6 +288,10 @@ int raw_callback(void) {
 }
 int object_refs(int type) { vm_object_t o=state.aspace->dmem[0].objects[type]; return o ? o->refs : 0; }
 int object_attr(int type) { vm_object_t o=state.aspace->dmem[0].objects[type]; return o ? o->attr : -1; }
+int object_colored(int type) {
+ vm_object_t o=state.aspace->dmem[0].objects[type];
+ return o && o->colored && o->pg_color==0;
+}
 int live_objects(void) { return objects; }
 int removal_count(void) { return removes; }
 int allocation_count(void) {
@@ -1049,8 +1057,10 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.lib.raw_callback(),errno.EPERM) # no transaction admission
         self.assertEqual(self.lib.object_refs(0),2)
         self.assertEqual(self.lib.object_attr(0),0)
+        self.assertEqual(self.lib.object_colored(0),1)
         self.assertEqual(self.mmap(base=0x990000000,pos=0x8000),0)
         self.assertEqual(self.lib.object_attr(3),1)
+        self.assertEqual(self.lib.object_colored(3),1)
 
     def test_private_gpu_only_mapping_and_allocation_lifetime(self):
         base,length,flags=0xffc000000,0x1000000,0x15800011
@@ -1190,6 +1200,8 @@ class DirectMemory(unittest.TestCase):
         self.assertEqual(self.lib.live_objects(),1)
         self.assertEqual(self.lib.object_refs(10),3)
         self.assertEqual(self.lib.object_attr(10),0)
+        # An alias whose VA/offset differ modulo 2 MiB keeps colour zero.
+        self.assertEqual(self.lib.object_colored(10),1)
 
     def test_pool_memory_is_neither_mappable_nor_releasable(self):
         self.assertEqual(self.alloc(length=0x4000)[0],0)

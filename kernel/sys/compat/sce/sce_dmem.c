@@ -1182,6 +1182,13 @@ sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
 			goto out;
 		}
 		VM_OBJECT_WLOCK(obj);
+		/* READ FreeBSD stable/15 vm_object_color(): shared named objects
+		 * use colour zero before VA selection. default_phys_pager_populate()
+		 * bypasses vm_fault_allocate()'s normal colouring; colour here so
+		 * vm_page_alloc_domain_iter()/vm_object_reserv() try reservations.
+		 * Physical runs help GPU export even when a mapping's VA and
+		 * object offset are not congruent modulo the superpage size. */
+		vm_object_color(obj, 0);
 		error = vm_object_set_memattr(obj, type == 3 ?
 		    VM_MEMATTR_WRITE_COMBINING : VM_MEMATTR_WRITE_BACK);
 		VM_OBJECT_WUNLOCK(obj);

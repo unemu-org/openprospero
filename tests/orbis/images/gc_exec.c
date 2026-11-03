@@ -251,8 +251,9 @@ static int latency_probe(void) {
 static int budget_probe(void) {
     /* READ sce_dmem.c: a title selects dmem1 with 4608 MiB capacity.
      * ASSUMED test VM policy: MEM=4G leaves room for 1280 MiB of pins under
-     * the half-managed-pages guard. Only the IB word is written here; pinning
-     * faults the remaining zero pages. This probe requires no draw backend. */
+     * the half-managed-pages guard. Populate by CPU writes to every native
+     * 4 KiB page in ascending VA order before pinning, as a title heap does.
+     * This probe requires no draw backend. */
     const u64 length=1280UL<<20, base=0x300000000UL, stride=0x100000000UL;
     gc=-1;
     struct dmem_selection selected;
@@ -271,6 +272,8 @@ static int budget_probe(void) {
     check(success(va)&&(u64)va==base,"gc_exec budget maps 1280 MiB GPU-readable direct memory");
     if(!failures) {
         mapped=1;
+        for(u64 offset=0;offset<length;offset+=0x1000)
+            *(volatile uint32_t *)(base+offset)=0;
         *(volatile uint32_t *)base=0x80000000U; /* READ PM4 type-2 NOP. */
         gc=S(5,"/dev/gc",2,0);
         check(success(gc),"gc_exec budget opens title GPU context");

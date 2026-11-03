@@ -1801,3 +1801,34 @@ the main thread stops submitting.
 private `celeste18/celeste20c-observer.txt.gz`):** FMOD initializes and
 Celeste prints `AUDIO LOAD: 2860ms` through `DONE LOADING (in 41118ms)`, with
 the same later submit failures.
+
+## Blocker 9: GPU export after loading (op-q8o.25, op-q8o.26)
+
+2026-11-03. Private traces under `/Volumes/Dane/orbkit-dev/private/celeste18/`
+(`celeste20b`, `celeste21`, `celeste23`, `celeste24` observer files).
+
+**MEASURED, the 1 GiB cap (celeste20b):** after `DONE LOADING`, three title
+submits `0xc0108102` fail with E2BIG and the main thread stops submitting.
+A submit pins every GPU-visible mapping of its context; the cumulative bound
+was a fixed 1 GiB. The bound now follows the memory profile (chapter 09
+amendment, op-q8o.25).
+
+**MEASURED, the slow first submit (celeste21, celeste23):** with the new
+bound the first submit succeeds but returns after about 100 s. The
+`sce:::gpu-phase` and `sce:::gpu-wire` probes show 8.6 s of export (pinning)
+and 92.1 s of transport for 782966 MAP frames, about 3 GiB in 4 KiB runs.
+Later submits take 6 to 14 ms.
+
+**READ, cause:** `gc_publish` sends one MAP frame per physically contiguous
+run. Direct memory is an `OBJT_PHYS` object whose pages are allocated by
+`default_phys_pager_populate()`, which skips `vm_fault_allocate()`'s object
+colouring, so `vm_page_alloc` never used `vm_reserv` superpage reservations
+and the pages were scattered. Colouring the object (`vm_object_color(obj, 0)`)
+lets reservations give 2 MiB runs (op-q8o.26).
+
+**MEASURED, after the fix (celeste24):** the first submit publishes 222 MAP
+frames; transport takes 54 ms and export 12.6 s. Celeste calls
+`SystemService::HideSplashScreen` at 52.6 s, starts its first FMOD event and
+submits three frames (submit plus submit-and-flip each) by 53.3 s. Then its
+main thread stops submitting; that stall is the next blocker. In the no-draw
+vhost runner a 1280 MiB title export now publishes 31 MAP frames.
