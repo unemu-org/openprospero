@@ -20,7 +20,7 @@ struct sce_aspace {
 struct sce_proc { struct sce_aspace *aspace; uint32_t gpu_context; uint64_t gpu_epoch, gpu_submit; };
 struct proc { struct sce_proc *sp; };
 struct thread { struct proc *td_proc; };
-struct gc_target { struct proc *process; struct sce_proc *state; uint32_t execution_fault; };
+struct gc_target { struct proc *process; struct sce_proc *state; uint32_t execution_fault, eop_ident; };
 struct opgpu_transfer { bool present; uint64_t epoch; };
 struct orbis_gc_ib { uint32_t header, low, high, words; };
 static struct sce_aspace space;
@@ -30,6 +30,8 @@ static struct thread td = { &process };
 static bool graphics = true, repinned, scanout_race, contend_after_fork;
 static int submit_sleeps, fork_sleeps, revokes, pins, sends;
 static int lock_error, submit_error, fork_error, revoke_error;
+static uint64_t sent_flip;
+static uint32_t sent_ident;
 static struct sce_proc *sce_proc_get(struct proc *p) { return p->sp; }
 #define SA_XLOCKED 1
 #define PCATCH 1
@@ -106,7 +108,11 @@ static int gc_send(uint64_t epoch, uint32_t ctx, uint16_t type, const void *body
     size_t size, uint64_t id, struct gc_target *target) {
     assert(epoch == 1 && ctx == 1 && type == 0x30 && body && size && id && target);
     assert(!graphics && !space.lock.locked && space.gpu_busy && !space.fork_copies);
-    sends++; return 0;
+    uint32_t queue,flags,count;
+    memcpy(&queue,(const char *)body+4,4);memcpy(&flags,(const char *)body+24,4);
+    memcpy(&count,(const char *)body+28,4);memcpy(&sent_flip,(const char *)body+16,8);
+    assert(queue==0 && flags==0 && count==1 && size==48);
+    sent_ident=target->eop_ident;sends++; return 0;
 }
 /* SCANOUT */
 /* SUBMIT */
@@ -115,16 +121,22 @@ static void reset(void) {
     graphics = true; repinned = scanout_race = contend_after_fork = false;
     submit_sleeps = fork_sleeps = revokes = pins = sends = 0;
     lock_error = submit_error = fork_error = revoke_error = 0;
+    sent_flip=0;
 }
 int main(void) {
     struct orbis_gc_ib ib = { .words = 1 };
+    reset();
+    assert(!orbis_gc_forward_flip(&td,&ib,1,0,0x123456789abcdef0ULL));
+    assert(sent_ident==0x40 && sent_flip==0x123456789abcdef0ULL && sends==1 && pins==2 && graphics && !space.gpu_busy);
+    reset();
+    assert(!orbis_gc_forward_flip(&td,&ib,1,3,0) && sent_ident==0x41 && sends==1);
     /* Busy submit and in-flight revoke both use gcsubmit. Cover another
      * contender admitted during scefork as well as a single wakeup. */
     for (unsigned busy = 0; busy < 2; busy++) for (unsigned again = 0; again < 2; again++) {
         reset(); space.gpu_busy = busy;
         space.gpu_changing = busy ? NULL : &space;
         contend_after_fork = again;
-        assert(!orbis_gc_forward_flip(&td, &ib, 1, 0));
+        assert(!orbis_gc_forward_flip(&td, &ib, 1, 0, 0));
         assert(submit_sleeps == 1 + (int)again && fork_sleeps == submit_sleeps);
         assert(pins == 1 && sends == 1 && !space.gpu_busy && !space.lock.locked && graphics);
     }
@@ -132,7 +144,7 @@ int main(void) {
     for (unsigned i = 0; i < 2; i++) for (unsigned at_fork = 0; at_fork < 2; at_fork++) {
         reset(); space.gpu_busy = true;
         if (at_fork) fork_error = errors[i]; else submit_error = errors[i];
-        assert(orbis_gc_forward_flip(&td, &ib, 1, 0) == errors[i]);
+        assert(orbis_gc_forward_flip(&td, &ib, 1, 0, 0) == errors[i]);
         assert(!pins && !sends && !space.lock.locked && graphics && !space.gpu_busy);
     }
     struct gc_export cached = { .va = 0x10000, .size = 0x4000, .ctx = 1 };
@@ -146,7 +158,7 @@ int main(void) {
     reset(); space.gpu_exports = &cached; revoke_error = EIO;
     assert(orbis_gpu_scanout(&td, 0x10000, 0x4000) == EIO && !pins && !fork_sleeps);
     reset(); lock_error = EINTR;
-    assert(orbis_gc_forward_flip(&td, &ib, 1, 0) == EINTR && graphics && !space.lock.locked);
+    assert(orbis_gc_forward_flip(&td, &ib, 1, 0, 0) == EINTR && graphics && !space.lock.locked);
     puts("GC fork admission PASS");
     return 0;
 }

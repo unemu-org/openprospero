@@ -1351,8 +1351,22 @@ name = "submit"
 command = 0xc0108102
 direction = "inout"
 size = 16
-payload = "queue u32, count u32, descriptor pointer u64"
-fact = "read:libSceGnmDriver_sys.sprx@11.00#S01 IB envelope; r71/r72 queue 3"
+payload = "queue u32 (0 title, 3 compositor), count u32, descriptor pointer u64; both map to protocol graphics queue 0; EOP filter -14 ident/data type 0x40 for ioctl queue 0, 0x41 for queue 3; bounded sanitized IB validation unchanged"
+fact = "read:libSceGnmDriver.sprx@11.00#0x3860,0x5880; tests/experiments/s01_gc_submit.app.expected#S2; tests/experiments/s03_equeue_gpu.c#G2; docs/research/t5-nodraw-executor.md; r71/r72 queue 3"
+[[device.ioctl]]
+name = "submit_and_flip"
+command = 0xc020810c
+direction = "inout"
+size = 32
+payload = "queue:u32@0 (0 or 3), count:u32@4, descriptors:u64@8, token:u64@16, zero:u32@24, ignored pad:u32@28; attached opgpu required; token 0 ordinary submit, nonzero must be owned pending DCE EOP token; same queue-dependent EOP ident as submit"
+fact = "read:libSceGnmDriver.sprx@11.00#0x5940; tests/experiments/s01_gc_submit.app.expected#S4; docs/research/t6-gnm-title-init.md"
+[[device.ioctl]]
+name = "submit_done"
+command = 0xc0048116
+direction = "inout"
+size = 4
+payload = "u32 zero preserved; rc 0 (MEASURED S01 G9); ASSUMED no suspension pending, nonzero EINVAL; no runtime message or completion effect"
+fact = "read:libSceGnmDriver.sprx@11.00#0x1720,0x6090; tests/experiments/s01_gc_probe.app.expected#G9"
 [[device.ioctl]]
 name = "client"
 command = 0xc0048113
@@ -1374,6 +1388,41 @@ direction = "inout"
 size = 4
 payload = "opaque preserved; no event producer"
 fact = "read:GnmCompositor.elf@11.00#r71/r72 recovery"
+[[device.ioctl]]
+name = "tca_configuration"
+command = 0xc004811f
+direction = "inout"
+size = 4
+payload = "MEASURED retail title: ENODEV (19), u32 output unchanged; library initialization tolerates the error and public TCA helpers fall back"
+fact = "read:libSceGnmDriver.sprx@11.00#0x3919,0x64a0; tests/experiments/t6_gc_title_init.expected#row command c004811f"
+[[device.ioctl]]
+name = "gs_ring_sizes"
+command = 0xc00c8110
+direction = "inout"
+size = 12
+payload = "esgs:u32@0 gsvs:u32@4 reserved_zero:u32@8; 256-byte units, 0x4000..0x8000 step 0x1000; ASSUMED per-file admission record, no GS backing allocation"
+fact = "read:libSceGnmDriver.sprx@11.00#0x5090,0x5ea0; docs/research/t6-gnm-title-init.md"
+[[device.ioctl]]
+name = "mip_stats_disable"
+command = 0xc0848119
+direction = "inout"
+size = 132
+payload = "operation:u32@0=0x10001 then 128 zero bytes; ASSUMED idempotent disable; setup/reset ENOTTY, nonzero reserved tail EINVAL; input preserved"
+fact = "read:libSceGnmDriver.sprx@11.00#0x570,0x6570; docs/research/t6-gnm-title-init.md"
+[[device.ioctl]]
+name = "submit_status_address"
+command = 0xc008811b
+direction = "inout"
+size = 8
+payload = "MEASURED user_va:u64 out=0xfe0100000, prot R and u32 flag 0, reused across calls/fds after Gnm DT_INIT; one process-lifetime native mapping, inherited with VM on fork; ASSUMED 16KiB anonymous max-R extent, no later throttling, occupied first slot ENOMEM unchanged; no dynamic fallback or existing mapping replaced"
+fact = "read:libSceGnmDriver.sprx@11.00#0x3997,0x6130,0x14e9; tests/experiments/t6_gc_title_init.expected#status address"
+[[device.ioctl]]
+name = "cu_masks"
+command = 0xc010810b
+direction = "inout"
+size = 16
+payload = "four u32 out = 0x200,0x200,0,0 (MEASURED retail t6_gc_title_init and S01); library duplicates each low halfword into its high halfword"
+fact = "read:libSceGnmDriver.sprx@11.00#0x59c0,0x3b79; tests/experiments/t6_gc_title_init.expected#out command c010810b; tests/experiments/s01_gc_probe.app.expected#G2"
 
 [[device]]
 name = "gbase"

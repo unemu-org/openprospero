@@ -9,9 +9,16 @@
 #define ORBIS_GC_PREPARE 0xc0088101UL
 #define ORBIS_GC_SUBMIT 0xc0108102UL
 #define ORBIS_GC_SUBMIT_FLIP 0xc020810cUL
+#define ORBIS_GC_SUBMIT_DONE 0xc0048116UL
 #define ORBIS_GC_CLIENT 0xc0048113UL
 #define ORBIS_GC_IS_GAME_CLOSED 0xc0048115UL
 #define ORBIS_GC_EXCEPTION 0xc0048118UL
+#define ORBIS_GC_TCA_CONFIG 0xc004811fUL
+#define ORBIS_GC_RING_SIZES 0xc00c8110UL
+#define ORBIS_GC_MIP_STATS 0xc0848119UL
+#define ORBIS_GC_SUBMIT_STATUS 0xc008811bUL
+#define ORBIS_GC_STATUS_VA 0xfe0100000ULL /* MEASURED t6_gc_title_init.expected */
+#define ORBIS_GC_CU_MASK 0xc010810bUL
 #define ORBIS_GBASE_CLOCK 0xc0304510UL
 #define ORBIS_GBASE_GET_PSTATE 0x40084516UL
 #define ORBIS_GBASE_SET_PSTATE 0xc0044511UL
@@ -27,6 +34,10 @@ struct orbis_gc_submit_flip {
 	uint64_t descriptors, token;
 	uint32_t zero, pad;
 };
+/* READ: libSceGnmDriver 11.00; t6-gnm-title-init.md. All fields inline. */
+struct orbis_gc_ring_sizes { uint32_t esgs, gsvs, reserved; };
+struct orbis_gc_mip_stats { uint32_t operation, address, limit, control, reserved[29]; };
+struct orbis_gc_cu_mask { uint32_t mask[4]; };
 struct orbis_dce_request { uint32_t op, pad; uint64_t handle, a, b, c, d; };
 struct orbis_dce_buffer {
 	uint64_t handle;
@@ -47,6 +58,9 @@ struct orbis_dce_event_page {
 _Static_assert(sizeof(struct orbis_gc_ib) == 16, "IB");
 _Static_assert(sizeof(struct orbis_gc_submit) == 16, "submit");
 _Static_assert(sizeof(struct orbis_gc_submit_flip) == 32, "submit flip");
+_Static_assert(sizeof(struct orbis_gc_ring_sizes) == 12, "ring sizes");
+_Static_assert(sizeof(struct orbis_gc_mip_stats) == 132, "mip stats");
+_Static_assert(sizeof(struct orbis_gc_cu_mask) == 16, "CU mask");
 _Static_assert(sizeof(struct orbis_dce_request) == 48, "request");
 _Static_assert(sizeof(struct orbis_dce_buffer) == 48, "buffer");
 _Static_assert(sizeof(struct orbis_dce_flip) == 72, "flip");
@@ -79,6 +93,8 @@ struct orbis_graphics_file {
 	struct orbis_graphics_port port[4];
 	unsigned event_pages;
 	uint64_t submits, ibs, bytes;
+	/* ASSUMED admission record, in 256-byte units; no hardware allocation. */
+	struct orbis_gc_ring_sizes ring_sizes;
 	unsigned last_count;
 	struct orbis_gc_ib last[ORBIS_GPU_IB_MAX];
 };
@@ -91,8 +107,8 @@ bool orbis_graphics_device(struct file *);
 int orbis_graphics_range(struct thread *, uint64_t, uint64_t, int, bool);
 void orbis_graphics_trace(enum orbis_graphics_kind, const char *, uint64_t, uint64_t *);
 int orbis_gc_ioctl(struct orbis_graphics_file *, u_long, void *, struct thread *);
-int orbis_gc_forward(struct thread *, const struct orbis_gc_ib *, unsigned);
-int orbis_gc_forward_flip(struct thread *, const struct orbis_gc_ib *, unsigned, uint64_t);
+int orbis_gc_forward(struct thread *, const struct orbis_gc_ib *, unsigned, unsigned);
+int orbis_gc_forward_flip(struct thread *, const struct orbis_gc_ib *, unsigned, unsigned, uint64_t);
 bool orbis_gpu_attached(void);
 int orbis_gpu_context(struct thread *);
 int orbis_gpu_scanout(struct thread *, uint64_t, uint64_t);

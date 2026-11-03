@@ -296,6 +296,7 @@ struct sce_aspace {
 	struct gc_export *gpu_exports, *gpu_revoking; /* confirmed per-context exports; lock */
 	uint64_t gpu_revoke_drops; /* lock drops in gc_revoke; sa->lock */
 	bool gpu_busy, gpu_failed;
+	bool gc_status_mapped; /* 811b process-lifetime native mapping; sa->lock */
 	struct thread *gpu_changing; /* excludes admission across revoke RTT */
 	u_int		fork_copies;	/* copying forks; lock protects gate */
 	u_int		refs;		/* refcount(9), owning sce_procs + holds */

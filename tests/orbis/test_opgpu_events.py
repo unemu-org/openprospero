@@ -28,6 +28,7 @@ def program():
     callback = function(REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c', 'gc_event(', 'static int\ngc_send(')
     gc = (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
     result = gc[gc.index('static int\ngc_submit_result('):gc.index('static int\ngc_send(')]
+    target = gc[gc.index('struct gc_target {'):gc.index('/* S01 admits')]
     return r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -45,25 +46,25 @@ def program():
 #define atomic_thread_fence_acq() ((void)0)
 struct sce_proc {int image;};
 struct proc {void *p_sysent;struct sce_proc *p_emuldata;};
-struct gc_target {struct proc *process;struct sce_proc *state;uint32_t execution_fault;};
+
 static int sysvec;
 static void *sce_exec_sysvec=&sysvec;
 static struct proc *posted;
-static uint64_t posted_data;
+static uint64_t posted_data,posted_ident;
 static int posts, flips;
 static void flip_callback(void *arg,const void *frame,size_t size) {
  (void)arg;(void)frame;assert(size==36);flips++;
 }
 static void microuptime(struct timeval *tv){tv->tv_sec=123;tv->tv_usec=456;}
 static int sce_event_post(struct proc *p,int filter,uint64_t ident,int64_t data){
- assert(filter==-14&&ident==0x41);posted=p;posted_data=data;posts++;return 1;
+ assert(filter==-14);posted=p;posted_ident=ident;posted_data=data;posts++;return 1;
 }
 ''' + (REPO / 'graphics/protocol/errors.h').read_text() + wire + transfer + r'''
 struct opgpu_softc {
  struct opgpu_transfer *active;uint64_t epoch,stale;
  bool completed,event_seen;uint32_t event_seq,active_seq;
 };
-''' + result + callback + rx + r'''
+''' + target + result + callback + rx + r'''
 static void frame(unsigned char *b,uint16_t type,uint32_t seq,uint32_t ctx,uint64_t id){
  memset(b,0,44);struct opgpu_header h={OPGPU_MAGIC,1,type,type==0x50?28u:type==0x51?12u:16u,seq};
  memcpy(b,&h,16);memcpy(b+16,&ctx,4);memcpy(b+20,&id,8);
@@ -71,12 +72,12 @@ static void frame(unsigned char *b,uint16_t type,uint32_t seq,uint32_t ctx,uint6
 }
 int main(void){
  struct sce_proc a={1},replacement={2};struct proc owner={sce_exec_sysvec,&a};
- struct gc_target target={.process=&owner,.state=&a};
+ struct gc_target target={.process=&owner,.state=&a,.eop_ident=0x41};
  struct opgpu_transfer x={.ctx=17,.submit_id=91,.epoch=5,.receive=gc_event,.arg=&target};
  struct opgpu_softc sc={.active=&x,.epoch=5,.active_seq=50};unsigned char b[44];
  frame(b,0x50,1,17,0);opgpu_receive(&sc,b,43);assert(posts==0);
  opgpu_receive(&sc,b,44);assert(posts==1&&posted==&owner);
- assert(posted_data==((123000456ULL<<16)|0x41));
+ assert(posted_ident==0x41 && posted_data==((123000456ULL<<16)|0x41));
  opgpu_receive(&sc,b,44);assert(posts==1&&sc.stale==1); /* duplicate */
  frame(b,0x50,2,99,0);opgpu_receive(&sc,b,44);assert(posts==1); /* other context */
  frame(b,0x50,3,17,0);uint32_t silent=0;memcpy(b+40,&silent,4);
@@ -159,6 +160,14 @@ int main(void){
  }
  frame(b,0x51,106,17,91);opgpu_receive(&sc,b,28);
  assert(sc.completed&&posts==before+1&&posted==&owner);
+ /* The title queue's EOP must reach 0x40, never the compositor's 0x41.
+  * Keep the same owner and transport context to exclude PID/profile heuristics. */
+ target.eop_ident=0x40;sc.completed=false;sc.event_seen=false;before=posts;
+ frame(b,0x50,107,17,0);opgpu_receive(&sc,b,44);
+ assert(posts==before+1 && posted==&owner && posted_ident==0x40 &&
+  posted_data==((123000456ULL<<16)|0x40) && !sc.completed);
+ opgpu_receive(&sc,b,44);assert(posts==before+1); /* duplicate stays silent */
+ frame(b,0x51,108,17,91);opgpu_receive(&sc,b,28);assert(sc.completed);
  puts("opgpu RX duplicate late epoch context callback PASS");return 0;
 }
 '''

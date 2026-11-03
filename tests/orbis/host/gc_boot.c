@@ -4,6 +4,161 @@ static void release_fd(unsigned fd) {
 static int gfx_request(unsigned fd,u_long cmd,void *data) {
  current_fd=fd;return graphics_ioctl(NULL,cmd,data,0,&td);
 }
+static void title_submit_checks(struct orbis_gc_ib *ib) {
+ struct orbis_graphics_file *gc=descriptors[0].data;
+ uint32_t done[2]={0,0xa5a5a5a5};
+ uint64_t total=gc->submits;unsigned sent=gc_forward_calls;
+ for(unsigned i=0;i<3;i++) assert(!gfx_request(0,ORBIS_GC_SUBMIT_DONE,done));
+ assert(!done[0] && done[1]==0xa5a5a5a5 && gc->submits==total && gc_forward_calls==sent);
+ done[0]=1;assert(gfx_request(0,ORBIS_GC_SUBMIT_DONE,done)==EINVAL && done[0]==1);done[0]=0;
+ const u_long cmds[]={ORBIS_GC_SUBMIT,ORBIS_GC_SUBMIT_FLIP,ORBIS_GC_SUBMIT_DONE};
+ struct orbis_gc_submit_flip s={0,2,(uintptr_t)ib,0,0,0xa5a5a5a5},copy;
+ for(unsigned i=0;i<nitems(cmds);i++) {
+  assert(gfx_request(0,cmds[i]^0x10000,&s)==ENOTTY);
+  assert(gfx_request(0,cmds[i]^0x80000000,&s)==ENOTTY);
+  process.p_sysent=NULL;assert(gfx_request(0,cmds[i],&s)==EPERM);process.p_sysent=sce_exec_sysvec;
+  struct sce_aspace other={0},*owner=state.aspace;state.aspace=&other;
+  assert(gfx_request(0,cmds[i],&s)==EPERM);state.aspace=owner;
+ }
+ assert(gfx_request(0,ORBIS_GC_SUBMIT_FLIP,&s)==ENOTTY && gc_forward_calls==sent);
+ gc_attached=true;
+ for(unsigned queue=0;queue<=3;queue+=3) for(unsigned flip=0;flip<2;flip++) {
+  s.queue=queue;s.token=flip?0x123456789abcdef0ULL:0;copy=s;
+  assert(!gfx_request(0,flip?ORBIS_GC_SUBMIT_FLIP:ORBIS_GC_SUBMIT,&s));
+  assert(!memcmp(&s,&copy,sizeof(s)) && gc_forward_count==2 && gc_forward_queue==queue && gc_forward_token==s.token);
+  assert(gc_forward_ibs[0].high==2 && gc_forward_ibs[0].words==4 &&
+   gc_forward_ibs[1].header==0xc0023300 && gc->last_count==2);
+ }
+ s.queue=0;s.token=0;copy=s;
+ assert(!gfx_request(0,ORBIS_GC_SUBMIT_FLIP,&s) && gc_forward_token==0 && !memcmp(&s,&copy,sizeof(s)));
+ total=gc->submits;sent=gc_forward_calls;
+ const uint32_t refused[]={1,2,4,7,UINT32_MAX};
+ for(unsigned i=0;i<nitems(refused);i++) for(unsigned flip=0;flip<2;flip++) {
+  s.queue=refused[i];
+  assert(gfx_request(0,flip?ORBIS_GC_SUBMIT_FLIP:ORBIS_GC_SUBMIT,&s)==EINVAL);
+ }
+ s.queue=0;s.zero=1;assert(gfx_request(0,ORBIS_GC_SUBMIT_FLIP,&s)==EINVAL);s.zero=0;
+ s.count=ORBIS_GPU_IB_MAX+1;assert(gfx_request(0,ORBIS_GC_SUBMIT,&s)==EINVAL);s.count=2;
+ fail_copyin=1;assert(gfx_request(0,ORBIS_GC_SUBMIT_FLIP,&s)==EFAULT);fail_copyin=0;
+ ib[1].header=0;assert(gfx_request(0,ORBIS_GC_SUBMIT,&s)==EINVAL);ib[1].header=0xc0023300;
+ ib[1].low=0x7ff8;assert(gfx_request(0,ORBIS_GC_SUBMIT_FLIP,&s)==EACCES);ib[1].low=16;
+ assert(gc->submits==total && gc_forward_calls==sent);
+ struct orbis_gc_ib last[2];memcpy(last,gc->last,sizeof(last));
+ const int errors[]={EINVAL,ENXIO,EIO,EFAULT};
+ for(unsigned i=0;i<nitems(errors);i++) for(unsigned flip=0;flip<2;flip++) {
+  gc_forward_error=errors[i];
+  assert(gfx_request(0,flip?ORBIS_GC_SUBMIT_FLIP:ORBIS_GC_SUBMIT,&s)==errors[i]);
+  assert(gc->submits==total && !memcmp(last,gc->last,sizeof(last)));
+  sent=gc_forward_calls;
+  assert(!gfx_request(0,ORBIS_GC_SUBMIT_DONE,done) && gc_forward_calls==sent && gc->submits==total);
+ }
+ gc_forward_error=0;
+ const int interruptions[]={EINTR,ERESTART};
+ for(unsigned i=0;i<nitems(interruptions);i++) {
+  sx_xlock(&graphics_lock);graphics_lock_error=interruptions[i];
+  assert(gfx_request(0,ORBIS_GC_SUBMIT_DONE,done)==interruptions[i] && graphics_lock.locked);
+  graphics_lock_error=0;sx_xunlock(&graphics_lock);
+ }
+ gc_attached=false;
+}
+static void title_init_checks(void) {
+ const u_long commands[]={ORBIS_GC_TCA_CONFIG,ORBIS_GC_RING_SIZES,ORBIS_GC_MIP_STATS,
+  ORBIS_GC_SUBMIT_STATUS,ORBIS_GC_CU_MASK};
+ _Alignas(8) unsigned char envelope[148], saved[148];
+ for(unsigned i=0;i<nitems(commands);i++) {
+  memset(envelope,0xa5,sizeof(envelope));memcpy(saved,envelope,sizeof(saved));
+  assert(gfx_request(0,commands[i]^0x10000,envelope+8)==ENOTTY);
+  assert(gfx_request(0,commands[i]^0x80000000,envelope+8)==ENOTTY);
+  assert(!memcmp(envelope,saved,sizeof(saved)));
+  process.p_sysent=NULL;assert(gfx_request(0,commands[i],envelope+8)==EPERM);
+  process.p_sysent=sce_exec_sysvec;
+  struct sce_aspace other={0},*owner=state.aspace;state.aspace=&other;
+  assert(gfx_request(0,commands[i],envelope+8)==EPERM);state.aspace=owner;
+ }
+ uint32_t tca[2]={~0U,0xa5a5a5a5};
+ assert(gfx_request(0,ORBIS_GC_TCA_CONFIG,tca)==ENODEV && tca[0]==UINT32_MAX && tca[1]==0xa5a5a5a5);
+ tca[0]=0;assert(gfx_request(0,ORBIS_GC_TCA_CONFIG,tca)==ENODEV && !tca[0]);
+ uint32_t mask[6]={0xa5,~0U,~0U,~0U,~0U,0xa5};
+ assert(!gfx_request(0,ORBIS_GC_CU_MASK,mask+1));
+ assert(mask[0]==0xa5 && mask[1]==0x200 && mask[2]==0x200 && !mask[3] && !mask[4] && mask[5]==0xa5);
+ struct orbis_graphics_file *gc=descriptors[0].data;
+ struct orbis_gc_ring_sizes rings={0x4000,0x4000,0}, old;
+ for(unsigned e=0x4000;e<=0x8000;e+=0x1000) for(unsigned g=0x4000;g<=0x8000;g+=0x1000) {
+  rings=(struct orbis_gc_ring_sizes){e,g,0};old=rings;
+  assert(!gfx_request(0,ORBIS_GC_RING_SIZES,&rings) && !memcmp(&rings,&old,sizeof(rings)));
+  assert(!memcmp(&gc->ring_sizes,&old,sizeof(old)));
+ }
+ const uint32_t invalid[]={0,0x3fff,0x4001,0x9000,UINT32_MAX};
+ for(unsigned i=0;i<nitems(invalid);i++) for(unsigned j=0;j<3;j++) {
+  rings=old;((uint32_t *)&rings)[j]=j==2?1:invalid[i];
+  assert(gfx_request(0,ORBIS_GC_RING_SIZES,&rings)==EINVAL);
+  assert(!memcmp(&gc->ring_sizes,&old,sizeof(old)));
+ }
+ struct orbis_gc_mip_stats mip={.operation=0x10001}, copy=mip;
+ assert(!gfx_request(0,ORBIS_GC_MIP_STATS,&mip) && !memcmp(&mip,&copy,sizeof(mip)));
+ mip.operation=0x18001;assert(gfx_request(0,ORBIS_GC_MIP_STATS,&mip)==ENOTTY);
+ mip=copy;mip.control=1;assert(gfx_request(0,ORBIS_GC_MIP_STATS,&mip)==ENOTTY);
+ for(unsigned i=0;i<nitems(mip.reserved);i++) {
+  mip=copy;mip.reserved[i]=1;assert(gfx_request(0,ORBIS_GC_MIP_STATS,&mip)==EINVAL);
+ }
+ /* A foreign mapping in the measured slot is never replaced or trusted. */
+ assert(!probe(0xfe0100000ULL,0x4000,3,MAP_ANON|MAP_PRIVATE|MAP_FIXED,-1,0,0xfe0100000ULL,0));
+ vm_map_entry_t occupied,after;
+ sx_xlock(&state.aspace->lock);
+ vm_map_lock_read(&space.vm_map);assert(vm_map_lookup_entry(&space.vm_map,0xfe0100000ULL,&occupied));
+ vm_map_unlock_read(&space.vm_map);sx_xunlock(&state.aspace->lock);
+ uint64_t status=UINT64_MAX;
+ int attempts=calls;
+ assert(gfx_request(0,ORBIS_GC_SUBMIT_STATUS,&status)==ENOMEM && status==UINT64_MAX);
+ assert(calls==attempts+1 && !state.aspace->gc_status_mapped);
+ sx_xlock(&state.aspace->lock);
+ vm_map_lock_read(&space.vm_map);assert(vm_map_lookup_entry(&space.vm_map,0xfe0100000ULL,&after));
+ assert(after==occupied);vm_map_unlock_read(&space.vm_map);sx_xunlock(&state.aspace->lock);
+ assert(!unmap_probe(0xfe0100000ULL,0x4000,0));
+ const int map_errors[]={ENOMEM,EACCES,EINVAL};
+ for(unsigned i=0;i<nitems(map_errors);i++) {
+  attempts=calls;result=map_errors[i];
+  assert(gfx_request(0,ORBIS_GC_SUBMIT_STATUS,&status)==result && status==UINT64_MAX && calls==attempts+1);
+  assert(!state.aspace->gc_status_mapped);
+ }
+ result=0;
+ const int interruptions[]={EINTR,ERESTART};
+ for(unsigned i=0;i<nitems(interruptions);i++) {
+  gate_error=interruptions[i];unsigned prior=calls;
+  assert(gfx_request(0,ORBIS_GC_SUBMIT_STATUS,&status)==interruptions[i] && status==UINT64_MAX && calls==prior);
+  assert(!graphics_lock.locked && !state.aspace->lock.locked);
+ }
+ gate_error=0;
+ for(unsigned i=0;i<nitems(commands);i++) {
+  memset(envelope,0xa5,sizeof(envelope));
+  if(commands[i]==ORBIS_GC_RING_SIZES) memcpy(envelope+8,&old,sizeof(old));
+  if(commands[i]==ORBIS_GC_MIP_STATS) memcpy(envelope+8,&copy,sizeof(copy));
+  placed=0x900000000UL;td.td_retval[0]=0x1234;
+  assert(gfx_request(0,commands[i],envelope+8)==(commands[i]==ORBIS_GC_TCA_CONFIG?ENODEV:0));
+  if(commands[i]==ORBIS_GC_TCA_CONFIG)
+   for(unsigned j=0;j<sizeof(envelope);j++) assert(envelope[j]==0xa5);
+  for(unsigned j=0;j<8;j++) assert(envelope[j]==0xa5);
+  for(unsigned j=8+IOCPARM_LEN(commands[i]);j<sizeof(envelope);j++) assert(envelope[j]==0xa5);
+  if(commands[i]==ORBIS_GC_SUBMIT_STATUS) {
+   uint64_t address;memcpy(&address,envelope+8,8);
+   assert(address==0xfe0100000ULL && seen.mr_hint==address && seen.mr_len==0x4000 &&
+    seen.mr_prot==1 && (seen.mr_flags&(MAP_FIXED|MAP_EXCL))==(MAP_FIXED|MAP_EXCL) && td.td_retval[0]==0x1234);
+   assert(state.aspace->gc_status_mapped);
+  }
+ }
+ /* Repeat queries, including through another fd, allocate nothing. */
+ uint64_t first=0,second=0;attempts=calls;
+ result=ENOMEM; /* a repeat must not consult the native allocator */
+ assert(!gfx_request(0,ORBIS_GC_SUBMIT_STATUS,&first) && first==0xfe0100000ULL);
+ current_fd=3;assert(!graphics_open(graphics_nodes[0],0,0,&td));
+ assert(!gfx_request(3,ORBIS_GC_SUBMIT_STATUS,&second) && second==0xfe0100000ULL && calls==attempts);
+ release_fd(0);release_fd(3);
+ current_fd=0;assert(!graphics_open(graphics_nodes[0],0,0,&td));
+ assert(!gfx_request(0,ORBIS_GC_SUBMIT_STATUS,&second) && second==0xfe0100000ULL && calls==attempts);
+ result=0;
+ /* Native VM teardown reclaims the page; no fd-owned object or holds. */
+ assert(!unmap_probe(0xfe0100000ULL,0x4000,0));
+}
 int main(void) {
  dreset();
  for(int i=0;i<3;i++) { fail_node=i;assert(orbis_graphics_load()==ENOMEM && nodes==0); }
@@ -12,6 +167,7 @@ int main(void) {
  fail_priv=1;assert(graphics_open(graphics_nodes[0],0,0,&td)==ENOMEM && !graphics_refs && !objects && !domain_holds);fail_priv=0;
  for(unsigned i=0;i<3;i++) { current_fd=i;assert(!graphics_open(graphics_nodes[i],0,0,&td)); }
  assert(orbis_graphics_busy() && objects==3 && domain_holds==3);
+ title_init_checks();
  uint32_t data[13];memset(data,0xff,sizeof(data));
  /* Deterministic SINGLE_BOUNDARY escape: an RFMEM peer owns graphics
   * while waiting at fork_copies. The sibling must propagate either sleep
@@ -127,6 +283,7 @@ int main(void) {
  vm_map_unlock_read(&space.vm_map);sx_xunlock(&state.aspace->lock);
  e->eflags|=MAP_ENTRY_GUARD;assert(gfx_request(0,ORBIS_GC_SUBMIT,&submit)==EFAULT);e->eflags=0;
  e->protection=3;
+ title_submit_checks(ib);
  struct sce_vm_query q;
  struct orbis_virtual_query_args query={(void *)0x200000001,0,&q,72};
  assert(!sys_orbis_virtual_query(&td,&query) && q.start==0x200000000 && q.end==0x200008000 && q.offset==a.start && q.mtype==3 && q.flags==0x12 && q.prot==0x33);

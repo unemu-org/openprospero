@@ -1,0 +1,21 @@
+<118>run.begin t6_gc_title_init
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t6_gc_title_init context 610_type 0 cf 0 read_only 1 gc_getters 3 setters 0
+<118>sce.t6_gc_title_init skip command c00c8110 reason setter_GS_ring_sizes
+<118>sce.t6_gc_title_init skip command c0848119 reason setter_MipStats_disable
+<118>sce.t6_gc_title_init open fd 14 cf 0 errno 0
+<118>sce.t6_gc_title_init row command c004811f bytes 4 raw 19 cf 1 errno 19 guards 1 valid 0 unchanged 1
+<118>sce.t6_gc_title_init row command c008811b bytes 8 raw 0 cf 0 errno 0 guards 1 valid 1 unchanged 0
+<118>sce.t6_gc_title_init out command c008811b offset 0 value e0100000
+<118>sce.t6_gc_title_init out command c008811b offset 4 value 0000000f
+<118>sce.t6_gc_title_init status address 0000000fe0100000 query_present 1 query_rc 0 guards 1 prot 1 readable 1
+<118>sce.t6_gc_title_init status flag 00000000
+<118>sce.t6_gc_title_init row command c010810b bytes 16 raw 0 cf 0 errno 0 guards 1 valid 1 unchanged 0
+<118>sce.t6_gc_title_init out command c010810b offset 0 value 00000200
+<118>sce.t6_gc_title_init out command c010810b offset 4 value 00000200
+<118>sce.t6_gc_title_init out command c010810b offset 8 value 00000000
+<118>sce.t6_gc_title_init out command c010810b offset 12 value 00000000
+<118>sce.t6_gc_title_init close raw 0 cf 0 errno 0
+<118>sce.t6_gc_title_init done
+<118>run.end t6_gc_title_init

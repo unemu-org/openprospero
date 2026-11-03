@@ -412,6 +412,16 @@ Strategy: S10 (`op-5ry.14`).
   their FLIP_DONE, labels and timing. S24 scan2 shows the authored title's menu in its own
   CPU-written buffer (MEASURED, outside the repository); focus then returns to a restarted
   ShellUI because ShellUI crashes at title launch (op-hdt.30).
+- **Amendment 2026-11-03 (op-q8o.11, `docs/research/t6-gnm-title-init.md`): titles submit
+  through the same path as the compositor.** A title's Gnm uses submit queue 0 and SubmitDone
+  `0xc0048116`; the compositor uses queue 3. Both queues map to protocol graphics queue 0 in
+  opgpu, with the same bounded IB validation. Only the end-of-pipe event differs: queue 0
+  posts filter -14 ident 0x40 (the title's EOP), queue 3 keeps 0x41 (READ S03 G2). Gnm's
+  init getters follow a retail record (`tests/experiments/t6_gc_title_init.expected`):
+  `0xc004811f` answers ENODEV, `0xc008811b` returns the read-only status area at
+  `0xfe0100000` (one native mapping per process, first u32 zero, inherited on fork, fresh on
+  exec), and the `0xc010810b` CU masks are unchanged. The status area's 16 KiB extent and the
+  error for an occupied slot are ASSUMED.
 
 ## Elements
 

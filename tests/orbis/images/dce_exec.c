@@ -31,7 +31,8 @@ static int doflip(u64 index,unsigned mode,u64 argument,unsigned eop) {
     return success(S(54,dce,ORBIS_DCE_FLIP,&f));
 }
 static int submit_token(u64 t) {
-    struct orbis_gc_submit_flip s={3,1,(u64)&ib,t,0,0};
+    /* READ title GnmDriver: queue 0 and zero +24; +28 is unused stack data. */
+    struct orbis_gc_submit_flip s={0,1,(u64)&ib,t,0,0xa5a5a5a5};
     return success(S(54,gc,ORBIS_GC_SUBMIT_FLIP,&s));
 }
 static int flip_event(u64 argument) {
@@ -57,7 +58,7 @@ static int setup(void) {
     if(!success(S(54,dce,ORBIS_DCE_ATTRIBUTE,attr))||!success(S(54,dce,ORBIS_DCE_BUFFER,&buffer))) return 0;
     /* Unmatched synthetic port 2 stays idle; retail app G3 rejects port 0. */
     return add(kq,-13,(6UL<<48)|(1UL<<40),0xfeedbeef)&&add(kq,-13,(6UL<<48)|(2UL<<40),0xbad)&&
-        add(kq,-14,0x41,0x1234)&&add(vkq,-13,(7UL<<48)|(1UL<<40),0x5678);
+        add(kq,-14,0x40,0x1234)&&add(vkq,-13,(7UL<<48)|(1UL<<40),0x5678);
 }
 static void packets(unsigned interrupt) {
     uint32_t w[]={0xc0033700,0x500,(uint32_t)(u64)labels,(uint32_t)((u64)labels>>32),1,
@@ -144,6 +145,10 @@ int main(long *ap) {
     packets(2);labels[0]=0xaaaaaaaa;labels[1]=0;
     check(doflip(0,1,123,1)&&token&&getstatus(&s)&&s.pending==1&&s.count==4&&wait_event(kq,&e,1000000)==0,
         "dce_exec EOP token stays pending before submit");
+    uint32_t done=0;
+    check(success(S(54,gc,ORBIS_GC_SUBMIT_DONE,&done)) && getstatus(&s) && s.pending==1 && s.count==4 &&
+        wait_event(kq,&e,0)==0&&!failed,
+        "dce_exec title SubmitDone leaves pending EOP token and flip event untouched");
     check(!request(1,0,0,0),"dce_exec close refuses outstanding token");
     packets(0);
     check(submit_token(0)&&getstatus(&s)&&s.pending==1&&s.count==4&&wait_event(kq,&e,0)==0,
@@ -155,7 +160,8 @@ int main(long *ap) {
     check(child_ok(isolated)&&labels[0]==0xaaaaaaaa&&labels[1]==0&&wait_event(kq,&e,0)==0&&!failed,
         "dce_exec process isolation foreign token and child exit timer cleanup");
     check(submit_token(token)&&labels[0]==1&&labels[1]!=0,"dce_exec runtime WRITE_DATA and timestamp publish labels");
-    check(wait_event(kq,&e,100000000)==1&&!failed&&e.filter==-14&&e.ident==0x41&&e.udata==0x1234&&
+    check(wait_event(kq,&e,100000000)==1&&!failed&&e.filter==-14&&e.ident==0x40&&
+        (e.data&0xffff)==0x40&&e.udata==0x1234&&
         flip_event(123),"dce_exec LABEL interrupt before dependent FLIP_DONE");
     check(!submit_token(token)&&getstatus(&s)&&s.pending==0&&s.count==5&&wait_event(kq,&e,0)==0,
         "dce_exec one use token cannot double retire");

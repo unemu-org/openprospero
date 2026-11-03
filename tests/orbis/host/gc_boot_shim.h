@@ -4,10 +4,20 @@
 #define M_ORBIS_GRAPHICS 0
 #define M_ORBIS_GC 0
 bool orbis_gc_pinned(void) { return false; }
-int orbis_gc_forward(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count) {
- (void)td; (void)ibs; (void)count; return 0; /* no attached device in inert boot harness */
+static bool gc_attached;
+static unsigned gc_forward_calls, gc_forward_count, gc_forward_queue;
+static uint64_t gc_forward_token;
+static int gc_forward_error;
+static struct orbis_gc_ib gc_forward_ibs[ORBIS_GPU_IB_MAX];
+static int gc_record_forward(const struct orbis_gc_ib *ibs, unsigned count, uint64_t token) {
+ assert(count<=ORBIS_GPU_IB_MAX);gc_forward_calls++;gc_forward_count=count;gc_forward_token=token;
+ memcpy(gc_forward_ibs,ibs,count*sizeof(*ibs));return gc_forward_error;
+}
+int orbis_gc_forward(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count, unsigned queue) {
+ (void)td;gc_forward_queue=queue;return gc_record_forward(ibs,count,0);
 }
 #define VM_PROT_DEFAULT 3
+#define VM_PROT_READ 1
 #define VM_PROT_EXECUTE 4
 #define MAP_ENTRY_GUARD 0x10000
 #define SX_SYSINIT(n,l,s)
@@ -42,8 +52,8 @@ static u_int atomic_load_acq_int(u_int *p) { return *p; }
 static void atomic_add_acq_int(u_int *p,u_int n) { *p+=n; }
 static void atomic_subtract_rel_int(u_int *p,u_int n) { assert(*p>=n);*p-=n; }
 
-int orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ib, unsigned n, uint64_t t) {
- (void)td; (void)ib; (void)n; (void)t; return ENOTTY;
+int orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ib, unsigned n, unsigned queue, uint64_t t) {
+ (void)td;gc_forward_queue=queue;return gc_record_forward(ib,n,t);
 }
 int orbis_dce_live_open(struct orbis_graphics_file *f,struct thread *t,unsigned n) {(void)f;(void)t;(void)n;return 0;}
 int orbis_dce_unregister(struct orbis_graphics_port *p,unsigned i) {(void)p;(void)i;return 0;}
@@ -54,6 +64,6 @@ void orbis_dce_vblank_status(struct orbis_graphics_port *p,uint8_t *s) {(void)p;
 int orbis_dce_register(struct orbis_graphics_port *p,struct thread *t,const struct orbis_dce_buffer *b) {(void)p;(void)t;(void)b;return 0;}
 int orbis_dce_flip(struct orbis_graphics_port *p,struct thread *t,const struct orbis_dce_flip *f) {(void)p;(void)t;(void)f;return ENXIO;}
 
-bool orbis_gpu_attached(void) {return false;}
+bool orbis_gpu_attached(void) {return gc_attached;}
 
 int orbis_dce_access(struct orbis_graphics_port *p,struct thread *t) {(void)p;(void)t;return 0;}

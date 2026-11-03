@@ -18,7 +18,27 @@ REPO = Path(__file__).resolve().parents[2]
 
 def program():
     source = test_dmem.program()
-    source = source.replace('struct sce_aspace {', 'struct sce_aspace { bool gpu_failed;')
+    source = source.replace('struct sce_aspace {', 'struct sce_aspace { bool gpu_failed, gc_status_mapped;')
+    # The status query uses the same native mapping boundary as blockpool,
+    # with an anonymous read-only ceiling rather than a supplied RWX object.
+    source = source.replace('maxprot==7 && !writecounted',
+        '(maxprot==7 || (maxprot==1 && prot==1 && object==NULL && offset==0 && '
+        'flags==(MAP_ANON|MAP_PRIVATE|MAP_FIXED|MAP_EXCL) && size==0x4000)) && !writecounted')
+    # Native FIXED|EXCL inserts at the requested address and rejects any
+    # overlap atomically. In particular it must not run the double's delete.
+    source = source.replace('*addr=placed;vm_delete(*addr,*addr+size);vm_insert(*addr,*addr+size);', '''
+ if(maxprot==1 && (flags&MAP_FIXED)) {
+  assert(flags&MAP_EXCL);
+  vm_map_lock_read(map);
+  bool overlap=false;
+  for(vm_map_entry_t e=vm_map_entry_first(map);e!=&map->header;e=vm_map_entry_succ(e))
+   if(e->start<*addr+size && e->end>*addr) overlap=true;
+  vm_map_unlock_read(map);
+  if(overlap) return ENOMEM;
+ } else *addr=placed;
+ vm_delete(*addr,*addr+size);vm_insert(*addr,*addr+size);''')
+    source = source.replace('t->td_retval[0]=*addr;return 0;',
+                            'if(maxprot==7) t->td_retval[0]=*addr;return 0;')
     source = source.replace('|| !state.aspace->lock.locked) abort();\n if(fail_pager)',
                             ') abort();\n if(fail_pager)')
     source = source.replace('const char *fmt, int i)', 'const char *fmt, ...)')

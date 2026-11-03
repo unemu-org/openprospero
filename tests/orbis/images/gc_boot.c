@@ -16,6 +16,104 @@ static i64 io(i64 fd,u64 cmd,void *p) { return S(54,fd,cmd,p); }
 static int zero(const void *p,u64 size) {
     const unsigned char *b=p;for(u64 i=0;i<size;i++) if(b[i]) return 0;return 1;
 }
+void *memcpy(void *dst,const void *src,u64 size)
+{
+    unsigned char *d=dst;const unsigned char *s=src;
+    for(u64 i=0;i<size;i++) d[i]=s[i];
+    return dst;
+}
+static void title_init_checks(i64 fd)
+{
+    unsigned done[2]={0,0xa5a5a5a5};
+    check(success(io(fd,ORBIS_GC_SUBMIT_DONE,done)) && success(io(fd,ORBIS_GC_SUBMIT_DONE,done)) &&
+          done[0]==0 && done[1]==0xa5a5a5a5,"gc_boot title SubmitDone exact zero word repeated without GPU work");
+    done[0]=1;
+    check(error(io(fd,ORBIS_GC_SUBMIT_DONE,done),22) && done[0]==1 &&
+          error(io(fd,ORBIS_GC_SUBMIT_DONE^0x10000,done),25) &&
+          error(io(fd,ORBIS_GC_SUBMIT_DONE^0x80000000,done),25) &&
+          error(io(fd,ORBIS_GC_SUBMIT_DONE,0),14),"gc_boot title SubmitDone malformed identities input and copy fault");
+    const u64 commands[]={ORBIS_GC_TCA_CONFIG,ORBIS_GC_RING_SIZES,ORBIS_GC_MIP_STATS,
+        ORBIS_GC_SUBMIT_STATUS,ORBIS_GC_CU_MASK};
+    unsigned payload[35],saved[35];
+    for(unsigned i=0;i<sizeof(commands)/sizeof(commands[0]);i++) {
+        for(unsigned j=0;j<35;j++) payload[j]=saved[j]=0xa5a5a5a5;
+        check(error(io(fd,commands[i]^0x10000,payload+1),25) &&
+              error(io(fd,commands[i]^0x80000000,payload+1),25) && same(payload,saved,sizeof(payload)),
+              "gc_boot title init altered identities leave output intact");
+        check(error(io(fd,commands[i],0),14),"gc_boot title init null inline argument EFAULT");
+    }
+    unsigned tca[3]={0xa5,~0U,0xa5};
+    check(error(io(fd,ORBIS_GC_TCA_CONFIG,tca+1),19) && tca[0]==0xa5 && tca[1]==~0U && tca[2]==0xa5,
+          "gc_boot title init TCA config measured ENODEV leaves caller word and guards untouched");
+    unsigned mask[6]={0xa5,~0U,~0U,~0U,~0U,0xa5};
+    check(success(io(fd,ORBIS_GC_CU_MASK,mask+1)) && mask[0]==0xa5 && mask[5]==0xa5 &&
+          mask[1]==0x200 && mask[2]==0x200 && !mask[3] && !mask[4],
+          "gc_boot title init CU masks match S01 and T6 retail records");
+    struct orbis_gc_ring_sizes rings={0x4000,0x4000,0},old=rings;
+    check(success(io(fd,ORBIS_GC_RING_SIZES,&rings)) && same(&rings,&old,sizeof(rings)),
+          "gc_boot title init default GS ring size admission preserves envelope");
+    rings.reserved=1;
+    int ok=error(io(fd,ORBIS_GC_RING_SIZES,&rings),22);rings=old;rings.esgs=0x4001;
+    ok &= error(io(fd,ORBIS_GC_RING_SIZES,&rings),22);
+    check(ok,"gc_boot title init invalid ring sizes rejected");
+    struct orbis_gc_mip_stats mip={.operation=0x10001},copy=mip;
+    check(success(io(fd,ORBIS_GC_MIP_STATS,&mip)) && same(&mip,&copy,sizeof(mip)),
+          "gc_boot title init MipStats disable admitted with no report producer");
+    mip.operation=0x18001;ok=error(io(fd,ORBIS_GC_MIP_STATS,&mip),25);
+    mip=copy;mip.control=1;ok &= error(io(fd,ORBIS_GC_MIP_STATS,&mip),25);
+    mip=copy;mip.reserved[28]=1;ok &= error(io(fd,ORBIS_GC_MIP_STATS,&mip),22);
+    check(ok,"gc_boot title init MipStats enable report and malformed disable refused");
+    /* Synthetic GPU-visible neighbor at GNM's direct-memory VA. This
+     * checks virtual separation; this fixture's backing is anonymous. */
+    i64 neighbor=C(477,0xfe0000000UL,0x10000,0x33,0x1012,-1,0);
+    ok=success(neighbor) && neighbor==0xfe0000000UL;
+    check(ok,"gc_boot title init neighboring GNM virtual range admitted");
+    if(!ok) return;
+    *(volatile unsigned *)neighbor=0x12345678;
+    /* Before the first getter, a foreign occupied slot must fail closed. */
+    i64 occupied=C(477,0xfe0100000ULL,0x4000,3,0x1012,-1,0);
+    ok=success(occupied) && (u64)occupied==0xfe0100000ULL;
+    check(ok,"gc_boot title init occupied status slot fixture mapped");
+    if(!ok) return;
+    *(volatile unsigned *)occupied=0xaabbccdd;
+    u64 refused=~0UL;
+    check(error(io(fd,ORBIS_GC_SUBMIT_STATUS,&refused),12) && refused==~0UL &&
+          *(volatile unsigned *)occupied==0xaabbccdd,
+          "gc_boot title init first query refuses occupied retail VA without overwrite or output");
+    check(success(S(73,occupied,0x4000,0)),"gc_boot title init occupied slot released before first successful getter");
+    u64 status[3]={0xa5,~0UL,0xa5},another=0;
+    ok=success(io(fd,ORBIS_GC_SUBMIT_STATUS,status+1)) && status[1]==0xfe0100000ULL &&
+        status[0]==0xa5 && status[2]==0xa5;
+    check(ok,"gc_boot title init status query returns measured retail VA and exact eight byte reply");
+    if(!ok) return;
+    check(zero((void *)status[1],0x4000),"gc_boot title init returned status is readable demand zero memory");
+    check(error(S(74,status[1],0x4000,3),13) && error(S(74,status[1],0x4000,5),13),
+          "gc_boot title init status maximum protection refuses write and execute");
+    i64 doorbell=C(477,0,0x4000,3,1,fd,0);
+    ok=success(doorbell);
+    if(ok) {
+        *(volatile unsigned *)doorbell=1;
+        ok &= *(volatile unsigned *)status[1]==0;
+        *(volatile unsigned *)doorbell=0;
+        ok &= success(S(73,doorbell,0x4000,0));
+    }
+    check(ok,"gc_boot title init status does not alias writable doorbell");
+    ok=success(io(fd,ORBIS_GC_SUBMIT_STATUS,&another)) && another==0xfe0100000ULL;
+    check(ok && *(volatile unsigned *)another==0,
+          "gc_boot title init repeated getter returns the same measured zero status area");
+    i64 extra=S(5,"/dev/gc",2,0);u64 lifetime=0;
+    ok=extra>=0 && success(io(extra,ORBIS_GC_SUBMIT_STATUS,&lifetime)) && lifetime==0xfe0100000ULL;
+    if(extra>=0) ok &= success(S(6,extra,0,0));
+    check(ok && zero((void *)lifetime,0x4000),
+          "gc_boot title init second fd returns same area which survives its close");
+    lifetime=0;
+    check(success(io(fd,ORBIS_GC_SUBMIT_STATUS,&lifetime)) && lifetime==0xfe0100000ULL &&
+          *(volatile unsigned *)lifetime==0,
+          "gc_boot title init original fd still returns measured area after peer close");
+    /* Leave status mapped until process teardown, as Gnm DT_INIT does. */
+    check(*(volatile unsigned *)neighbor==0x12345678 && success(S(73,neighbor,0x10000,0)),
+          "gc_boot title init adjacent GPU range survives status creation and repeated getters");
+}
 static void dce_status_checks(i64 fd)
 {
     unsigned resolution[13],first[11];
@@ -112,6 +210,8 @@ static int wait_child(i64 pid) {
 }
 static int inherited(void *arg) {
     int shared=(i64)arg;
+    unsigned done=0;i64 boundary=io(files[0],ORBIS_GC_SUBMIT_DONE,&done);
+    if(shared ? !success(boundary) : !error(boundary,1)) return 1;
     u64 cmds[]={ORBIS_GC_CLIENT,ORBIS_GBASE_CLOCK,ORBIS_DCE_REQUEST};
     for(unsigned i=0;i<3;i++) {
         uint32_t data[12]={0};
@@ -123,6 +223,13 @@ static int inherited(void *arg) {
             S(73,mapping,0x4000,0);
         } else if(!error(mapping,1)) return 1;
     }
+    /* A copying fork inherits the page even though the old fd is foreign;
+     * RFMEM shares both the page and its creation state. */
+    i64 own=S(5,"/dev/gc",2,0);u64 status=0;
+    int ok=own>=0 && success(io(own,ORBIS_GC_SUBMIT_STATUS,&status)) &&
+        status==0xfe0100000ULL && *(volatile unsigned *)status==0;
+    if(own>=0) ok &= success(S(6,own,0,0));
+    if(!ok) return 1;
     return 0;
 }
 static int execute(void *arg) {
@@ -135,16 +242,22 @@ int main(long *ap) {
     if(ap[0]>1) {
         /* Fresh Sony image must reject all inherited cdevpriv identities. */
         uint32_t data[12]={0};int ok=1;
+        ok &= error(io(3,ORBIS_GC_SUBMIT_DONE,data),1);
         u64 cmds[]={ORBIS_GC_CLIENT,ORBIS_GBASE_CLOCK,ORBIS_DCE_REQUEST};
         for(unsigned i=0;i<3;i++) {
             ok &= error(io(3+i,cmds[i],data),1);
             ok &= error(C(477,0,0x4000,1,1,3+i,0),1);
         }
+        i64 own=S(5,"/dev/gc",2,0);u64 status=0;
+        ok &= own>=0 && success(io(own,ORBIS_GC_SUBMIT_STATUS,&status)) &&
+            status==0xfe0100000ULL && *(volatile unsigned *)status==0;
+        if(own>=0) ok &= success(S(6,own,0,0));
         return !ok;
     }
     for(unsigned i=0;i<3;i++) files[i]=S(5,nodes[i],2,0);
     check(files[0]==3 && files[1]==4 && files[2]==5,"gc_boot opens three Sony nodes");
     if(failures) return 1;
+    title_init_checks(files[0]);
     check(wait_child(fork_child(2,0,stack+sizeof(stack),inherited,0)),"gc_boot copying fork refuses inherited ioctls");
     check(wait_child(fork_child(251,0x34,stack+sizeof(stack),inherited,(void *)1)),"gc_boot RFMEM fork shares opening identity");
     check(wait_child(fork_child(2,0,stack+sizeof(stack),execute,0)),"gc_boot Sony exec refuses inherited files");
@@ -293,6 +406,12 @@ int main(long *ap) {
     uint32_t *stream=(void *)direct;
     stream[0]=0xc0033700;stream[1]=0x500;stream[2]=(u64)pages[2]+0xa0;stream[3]=((u64)pages[2]+0xa0)>>32;stream[4]=1;
     check(success(io(files[0],ORBIS_GC_SUBMIT,&submit)) && ib[0].high==0xffffff02 && ib[0].words==0xfff00005,"gc_boot queue three DCB CCB masked snapshot input unchanged");
+    submit.queue=0;
+    check(success(io(files[0],ORBIS_GC_SUBMIT,&submit)) && ib[0].high==0xffffff02 && ib[0].words==0xfff00005,
+          "gc_boot title queue zero uses same bounded DCB CCB admission without changing input");
+    unsigned done=0;
+    check(success(io(files[0],ORBIS_GC_SUBMIT_DONE,&done)) && !done,
+          "gc_boot title SubmitDone after admission produces no label or event");
     submit.count=257;check(error(io(files[0],ORBIS_GC_SUBMIT,&submit),22),"gc_boot descriptor count bounded");
     submit.count=1;submit.descriptors=1;check(error(io(files[0],ORBIS_GC_SUBMIT,&submit),14),"gc_boot descriptor copy fault");
     submit.descriptors=(u64)ib;ib[0].header=0;check(error(io(files[0],ORBIS_GC_SUBMIT,&submit),22),"gc_boot invalid IB header");

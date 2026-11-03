@@ -39,13 +39,14 @@ static int setup(void) {
         0xc0044700,0x514,(uint32_t)((u64)labels+8),(uint32_t)(((u64)labels+8)>>32)|(4U<<29)|(2U<<24),0,0};
     for(unsigned i=0;i<11;i++) commands[i]=w[i];
     ib=(struct orbis_gc_ib){0xc0023f00,(uint32_t)va,(uint32_t)((u64)va>>32),11};
-    return register_event(0x41)&&register_event(0x84);
+    return register_event(0x40)&&register_event(0x41)&&register_event(0x84);
 }
-static int visible_event(void) {
+static int visible_event_id(u64 ident) {
     struct kev e={0};i64 n=wait_event(&e,1000000000);
-    return success(n)&&n==1&&e.filter==-14&&e.ident==0x41&&e.udata==0xfeedbeef1234UL&&
-        e.fflags==0&&(e.data&0xffff)==0x41&&(e.data>>16)>0&&labels[0]==0x12345678&&labels[1]!=0;
+    return success(n)&&n==1&&e.filter==-14&&e.ident==ident&&e.udata==0xfeedbeef1234UL&&
+        e.fflags==0&&(e.data&0xffff)==(i64)ident&&(e.data>>16)>0&&labels[0]==0x12345678&&labels[1]!=0;
 }
+static int visible_event(void) { return visible_event_id(0x41); }
 static int isolated(void *unused) {
     (void)unused;
     struct orbis_gc_submit request={3,1,(u64)&ib};
@@ -280,7 +281,14 @@ int main(long *ap) {
     shape=(struct orbis_gc_submit){3,0,0};
     check(success(S(54,gc,ORBIS_GC_SUBMIT,&shape))&&wait_event(&e,0)==0&&!failed,
         "gc_exec zero work does not emit malformed wire SUBMIT");
-    shape=(struct orbis_gc_submit){0,1,(u64)&ib};
+    shape=(struct orbis_gc_submit){0,1,(u64)&ib};labels[0]=0;labels[1]=0;
+    check(success(S(54,gc,ORBIS_GC_SUBMIT,&shape))&&visible_event_id(0x40),
+        "gc_exec title queue zero forwards real WRITE_DATA EOP and interrupt");
+    uint32_t done[2]={0,0xa5a5a5a5};before=labels[1];
+    check(success(S(54,gc,ORBIS_GC_SUBMIT_DONE,done)) && labels[1]==before && done[0]==0 &&
+        done[1]==0xa5a5a5a5 && wait_event(&e,0)==0&&!failed,
+        "gc_exec title SubmitDone does not replay work or fabricate completion events");
+    shape=(struct orbis_gc_submit){7,1,(u64)&ib};
     check(error(S(54,gc,ORBIS_GC_SUBMIT,&shape),22),"gc_exec unsupported queue has no runtime side effects");
     check(success(S(73,labels,0x4000,0))&&success(S(73,commands,0x4000,0)),"gc_exec completed mappings revoke before unmap");
     out(failures?"gc_exec FAIL\n":"gc_exec PASS\n");return failures;

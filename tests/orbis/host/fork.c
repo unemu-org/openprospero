@@ -22,6 +22,7 @@ static void seed(void) {
  sp->ptype=5; sp->proc_type_flags=0x1234; sp->title=true;
  memset(sp->net_p2p_seed,1,sizeof(sp->net_p2p_seed)); sp->net_p2p_seed_set=true;
  sa->next_handle=90; sa->next_tls_index=6; sa->static_tls_size=123;
+ sa->gc_status_mapped=true;
  sa->static_tls_align=64; sa->startup_done=true; sa->startup_error=7;
  sa->static_exec=malloc(sizeof(*sa->static_exec),2,M_WAITOK|M_ZERO);
  sa->static_exec->entry=0x400080; sa->static_exec->procparam=0x490000;
@@ -75,6 +76,7 @@ static void copied(void) {
  assert(a!=b && a->refs==1 && b->refs==1 && !b->fork_copies);
  assert(b->next_handle==90 && b->next_tls_index==6 && b->static_tls_size==123);
  assert(b->static_tls_align==64 && b->startup_done && b->startup_error==7);
+ assert(b->gc_status_mapped && a->gc_status_mapped);
  assert(b->static_exec && b->static_exec!=a->static_exec && !b->static_exec->dynlib);
  assert(b->static_exec->entry==0x400080 && b->static_exec->procparam==0x490000);
  assert(b->static_exec->compiled_sdk_version==0x01000051);
@@ -145,6 +147,7 @@ int main(void) {
   PROC_LOCK(&child); struct sce_proc *old=sce_proc_hold(&child); PROC_UNLOCK(&child);
   sce_proc_free(&child); assert(ps()->aspace->refs==2);
   assert(sce_proc_get(&child)->aspace!=ps()->aspace); /* exec new image */
+  assert(!sce_proc_get(&child)->aspace->gc_status_mapped);
   assert(sce_proc_get(&child)->sandbox_path[0]==0);
   assert(sce_proc_get(&child)->aspace->mem->unit==0);
   sce_proc_release(old); assert(ps()->aspace->refs==1); sce_proc_free(&child);

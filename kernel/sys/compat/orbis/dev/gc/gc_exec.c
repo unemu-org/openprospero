@@ -62,6 +62,7 @@ struct gc_target {
 	struct proc *process;
 	struct sce_proc *state;
 	uint32_t execution_fault;
+	uint32_t eop_ident; /* ioctl queue's EOP id; independent of wire queue 0 */
 };
 
 /* S01 admits a submit whose execution subsequently faults. Keep the runtime
@@ -117,8 +118,8 @@ gc_event(void *arg, const void *frame, size_t size)
 	atomic_thread_fence_acq();
 	microuptime(&tv);
 	us = (uint64_t)tv.tv_sec * 1000000 + tv.tv_usec;
-	(void)sce_event_post(target->process, -14, 0x41,
-	    ((us & 0x0000ffffffffffffULL) << 16) | 0x41);
+	(void)sce_event_post(target->process, -14, target->eop_ident,
+	    ((us & 0x0000ffffffffffffULL) << 16) | target->eop_ident);
 }
 
 static int
@@ -338,9 +339,10 @@ orbis_gpu_context(struct thread *td)
 }
 
 int
-orbis_gc_forward(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count)
+orbis_gc_forward(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count,
+    unsigned queue)
 {
-	return (orbis_gc_forward_flip(td, ibs, count, 0));
+	return (orbis_gc_forward_flip(td, ibs, count, queue, 0));
 }
 
 /* Split ownership of existing page holds, without refaulting/rewiring them.
@@ -596,12 +598,15 @@ orbis_gpu_scanout_revoke(struct sce_proc *sp, uint64_t va, uint64_t size)
 
 int
 orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count,
-    uint64_t token)
+    unsigned queue, uint64_t token)
 {
 	struct opgpu_transfer probe = {0};
 	struct sce_proc *sp = sce_proc_get(td->td_proc);
 	struct sce_aspace *sa = sp->aspace;
-	struct gc_target target = { .process = td->td_proc, .state = sp };
+	/* READ S03 G2: title EOP 0x40; compositor +ad1c subscribes to 0x41
+	 * (t5-nodraw-executor.md). Wire SUBMIT still uses graphics queue 0. */
+	struct gc_target target = { .process = td->td_proc, .state = sp,
+	    .eop_ident = queue == 0 ? 0x40 : 0x41 };
 	struct gc_export *r;
 	struct { uint32_t ctx, queue; uint64_t id, flip; uint32_t flags, count;
 	    struct { uint64_t va; uint32_t words, kind; } ib[128]; } *submit;
