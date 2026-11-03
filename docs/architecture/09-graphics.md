@@ -428,6 +428,14 @@ Strategy: S10 (`op-5ry.14`).
   that satisfies the counter contract. DRAW_PREAMBLE updates register state, DMA_DATA covers
   copies, fills and the CP_DMA_READ_TAGS prefetch sink, and SET_PREDICATION clear and pipeline
   statistics EVENT_WRITE are accepted. Every other unknown form still faults the IB.
+- **Amendment 2026-11-04 (op-q8o.28): the runtime releases VideoOut buffer labels.** Gnm's
+  `sceGnmInsertWaitFlipDone` waits for a buffer's label (DCE label page + 0xa0 + 8 × index, 16
+  slots, READ libSceVideoOut +0xbbd4) to read 0; submit-and-flip writes 1. FLIP may now carry the
+  port's label base and slot count (48-byte body; the 32-byte body stays valid,
+  `graphics/protocol/SPEC.md`). When a flip completes, the runtime stores 64-bit zero, through
+  the checked MAPs, to the labels of the port's other buffers it has flipped before: a buffer is
+  released when another buffer replaces it on screen. That timing is ASSUMED; the retail rule
+  comes from a console record (proper path op-q8o.29).
 - **Amendment 2026-11-03 (op-q8o.25): the GPU export bound follows the memory profile.** A
   submit still pins every GPU-visible mapping of its context, but the cumulative bound is the
   address space's profile capacity (direct units plus flexible total: title 5056 MiB,

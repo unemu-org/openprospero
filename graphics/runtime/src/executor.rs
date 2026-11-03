@@ -1343,15 +1343,15 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     return Err(Fault::packet(at, "unsupported WAIT_REG_MEM control"));
                 }
                 let mut ready = false;
+                let mut last = None;
                 for _ in 0..self.limits.wait_polls {
                     let mut bytes = [0; 4];
                     self.maps
                         .read(self.backing, self.submit.ctx, w.addr(), &mut bytes)?;
                     fence(Ordering::Acquire);
-                    if w.function()
-                        .holds(u32::from_le_bytes(bytes), w.mask, w.reference)
-                        == Some(true)
-                    {
+                    let value = u32::from_le_bytes(bytes);
+                    last = Some(value);
+                    if w.function().holds(value, w.mask, w.reference) == Some(true) {
                         ready = true;
                         break;
                     }
@@ -1360,7 +1360,11 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 if !ready {
                     return Err(Fault::packet(
                         at,
-                        "WAIT_REG_MEM poll budget exhausted; skipped shader output is unavailable",
+                        format!(
+                            "WAIT_REG_MEM poll budget exhausted: address={:#x} last={} reference={:#010x} mask={:#010x} function={:?}",
+                            w.addr(), last.map_or_else(|| "unread".into(), |v| format!("{v:#010x}")),
+                            w.reference, w.mask, w.function(),
+                        ),
                     ));
                 }
             }

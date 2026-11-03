@@ -342,6 +342,7 @@ impl<C: Clock> Session<C> {
             )
         });
         let execute_start = std::time::Instant::now();
+        let labels_before = self.runtime.flip_label_stats();
         let result = if matches!(
             h.ty,
             0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
@@ -356,6 +357,15 @@ impl<C: Clock> Session<C> {
         } else {
             Err(Fault::BadMessage("unsupported live command".into()))
         };
+        if self.verbose && h.ty == 0x31 {
+            let labels = self.runtime.flip_label_stats();
+            println!(
+                "opgpu: flip-label ctx={ctx} released={} skipped={} released_total={} skipped_total={}",
+                labels.released - labels_before.released,
+                labels.skipped - labels_before.skipped,
+                labels.released, labels.skipped,
+            );
+        }
         if let Some(previous) = previous_policy {
             if previous != self.runtime.scanout_policy_revision() {
                 println!(
@@ -815,6 +825,79 @@ mod tests {
         session.runtime.draws = None;
         session.reset();
         assert!(session.runtime.draws.is_none());
+    }
+
+    #[test]
+    fn flip_labels_use_shared_backing_before_completion_and_dedup_never_stores_again() {
+        let ram = ram();
+        let mut session = Session::new(Time);
+        session.runtime.create(7).unwrap();
+        session
+            .runtime
+            .mappings
+            .map(
+                7,
+                crate::Map {
+                    va: 0x20000a0,
+                    size: 128,
+                    attr: crate::GPU_READ | crate::GPU_WRITE,
+                    backing: 0,
+                    backing_offset: 0x20000,
+                },
+            )
+            .unwrap();
+        for index in [0, 15] {
+            session
+                .runtime
+                .register(
+                    7,
+                    crate::display::Registration {
+                        videoout: 1,
+                        index,
+                        va: 0x900000000,
+                        width: 1,
+                        height: 1,
+                        pitch: 1,
+                        format: 0x80000000,
+                        tiling: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let mut last_message = Vec::new();
+        let mut last_events = Vec::new();
+        for (seq, index) in [(1, 0), (2, 15)] {
+            ram.write(
+                0x20000 + u64::from(index) * 8,
+                &0x1234567800000001u64.to_le_bytes(),
+            )
+            .unwrap();
+            let mut body = Vec::new();
+            for v in [7u32, 1, index, 3] {
+                body.extend(v.to_le_bytes());
+            }
+            body.extend(0u64.to_le_bytes());
+            body.extend(0u64.to_le_bytes());
+            body.extend(0x20000a0u64.to_le_bytes());
+            body.extend(16u32.to_le_bytes());
+            body.extend(0u32.to_le_bytes());
+            last_message = dump::message(0x31, seq, &body);
+            last_events = session.command(&ram, &last_message);
+            assert_eq!(last_events.len(), 1);
+            assert_eq!(Header::parse(&last_events[0]).unwrap().ty, 0x52);
+        }
+        let mut bytes = [0; 8];
+        ram.read(0x20000, &mut bytes).unwrap();
+        assert_eq!(bytes, 0u64.to_le_bytes());
+        ram.read(0x20000 + 15 * 8, &mut bytes).unwrap();
+        assert_eq!(bytes, 0x1234567800000001u64.to_le_bytes());
+        assert_eq!(session.runtime.flip_label_stats().released, 1);
+        // A producer can recycle the released slot as soon as completion arrives.
+        ram.write(0x20000, &99u64.to_le_bytes()).unwrap();
+        assert_eq!(session.command(&ram, &last_message), last_events);
+        ram.read(0x20000, &mut bytes).unwrap();
+        assert_eq!(bytes, 99u64.to_le_bytes());
+        assert_eq!(session.runtime.flip_label_stats().released, 1);
     }
 
     #[test]

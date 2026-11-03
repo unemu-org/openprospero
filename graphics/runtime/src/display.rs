@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //! Ordered display completion; pixel observation is handed off by the adapter.
-use crate::{clock::Clock, Event, Fault, Runtime, Sink};
+use crate::{clock::Clock, Backing, Event, Fault, Runtime, Sink};
 use std::collections::BTreeMap;
 
 pub const POLICY: &str = "synthetic display: 60000/1001 Hz (59.94); optional asynchronous scanout; mode 3 immediate; modes 1/2/4/5/6 next ordered display tick (ASSUMED); vblank is a separate guest DCE timer";
@@ -17,6 +17,22 @@ pub struct Registration {
     pub format: u32,
     pub tiling: u32,
 }
+/// Explicit per-context, per-port binding; never inferred from a MAP's kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabelBinding {
+    pub base: u64,
+    pub slots: u32,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LabelStats {
+    pub released: u64,
+    pub skipped: u64,
+}
+#[derive(Default)]
+struct PortLabels {
+    binding: Option<LabelBinding>,
+    published: u16,
+}
 #[derive(Debug, Clone, Copy)]
 pub struct Flip {
     pub videoout: u32,
@@ -24,9 +40,12 @@ pub struct Flip {
     pub mode: u32,
     pub argument: u64,
     pub submit_id: u64,
+    pub labels: Option<LabelBinding>,
 }
 #[derive(Default)]
 pub(crate) struct Display {
+    labels: BTreeMap<(u32, u32), PortLabels>,
+    label_stats: LabelStats,
     surfaces: BTreeMap<(u32, u32, u32), Registration>,
     completed: BTreeMap<u32, u64>,
     ticks: BTreeMap<(u32, u32), u128>,
@@ -36,6 +55,7 @@ pub(crate) struct Display {
 }
 impl Display {
     pub(crate) fn destroy(&mut self, ctx: u32) {
+        self.labels.retain(|key, _| key.0 != ctx);
         self.surfaces.retain(|key, _| key.0 != ctx);
         self.ticks.retain(|key, _| key.0 != ctx);
         self.completed.remove(&ctx);
@@ -105,12 +125,16 @@ impl Runtime {
             return Err(Fault::BadMessage("invalid scanout unregister".into()));
         }
         self.display.surfaces.remove(&(ctx, videoout, index));
+        if let Some(labels) = self.display.labels.get_mut(&(ctx, videoout)) {
+            labels.published &= !(1 << index);
+        }
         if !self
             .display
             .surfaces
             .keys()
             .any(|k| k.0 == ctx && k.1 == videoout)
         {
+            self.display.labels.remove(&(ctx, videoout));
             self.display.ticks.remove(&(ctx, videoout));
             self.display.titles.remove(&(ctx, videoout));
             if self.display.selected == Some((ctx, videoout)) {
@@ -136,10 +160,14 @@ impl Runtime {
         self.display.surfaces.insert((ctx, r.videoout, r.index), r);
         Ok(())
     }
+    pub fn flip_label_stats(&self) -> LabelStats {
+        self.display.label_stats
+    }
     pub fn flip(
         &mut self,
         ctx: u32,
         f: Flip,
+        backing: &mut impl Backing,
         clock: &mut impl Clock,
         sink: &mut impl Sink,
     ) -> Result<(), Fault> {
@@ -157,6 +185,19 @@ impl Runtime {
             return Err(Fault::BadMessage(
                 "FLIP mode/port/unregistered buffer".into(),
             ));
+        }
+        if let Some(labels) = f.labels {
+            if labels.base == 0
+                || labels.base & 7 != 0
+                || !(1..=16).contains(&labels.slots)
+                || labels
+                    .base
+                    .checked_add(u64::from(labels.slots) * 8)
+                    .is_none()
+                || (f.index != u32::MAX && f.index >= labels.slots)
+            {
+                return Err(Fault::BadMessage("FLIP label binding".into()));
+            }
         }
         // The synchronous adapter sends a dependent FLIP only after successful
         // SUBMIT_COMPLETE. Reject early/stale dependencies, including faults.
@@ -179,6 +220,40 @@ impl Runtime {
                 .ok_or_else(|| Fault::BadMessage("display clock overflow".into()))?;
             clock.wait_until_ns(deadline)?;
             *last = tick;
+        }
+        // ASSUMED (op-q8o.28; proper path op-q8o.29): a completed flip
+        // supersedes every other slot published by this port's earlier flips.
+        // Never clear an unflipped slot or the newly displayed buffer. Blanking
+        // has no buffer label. A changed binding starts a fresh publication set.
+        let labels = self.display.labels.entry((ctx, f.videoout)).or_default();
+        if labels.binding != f.labels {
+            labels.binding = f.labels;
+            labels.published = 0;
+        }
+        if let Some(binding) = f.labels.filter(|_| f.index != u32::MAX) {
+            labels.published |= 1 << f.index;
+            for index in 0..binding.slots {
+                if index == f.index || labels.published & (1 << index) == 0 {
+                    continue;
+                }
+                // Borrow the current MAP/backing, just like executor labels.
+                // Revoked, protected or unavailable exports never fault a flip,
+                // and no VA, backing pointer or snapshot survives this call.
+                if self
+                    .mappings
+                    .write_release(
+                        backing,
+                        ctx,
+                        binding.base + u64::from(index) * 8,
+                        &0u64.to_le_bytes(),
+                    )
+                    .is_ok()
+                {
+                    self.display.label_stats.released += 1;
+                } else {
+                    self.display.label_stats.skipped += 1;
+                }
+            }
         }
         sink.event(Event::FlipDone {
             ctx,

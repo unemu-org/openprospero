@@ -148,7 +148,9 @@ orbis_gpu_send(uint64_t epoch, uint32_t ctx, uint16_t type, const void *body,
 	x.frame = frame; x.size = sizeof(*h) + size; x.epoch = epoch;
 	x.ctx = ctx; x.submit_id = submit_id;
 	x.receive = receive; x.arg = arg;
-	if (type == 0x31 && size == 32) {
+	/* The optional label binding extends only the FLIP request. Both layouts
+	 * retain the same tuple and must wait for the 36-byte FLIP_DONE event. */
+	if (type == 0x31 && (size == 32 || size == 48)) {
 		x.wait_flip = true;
 		memcpy(&x.videoout, (const char *)body + 4, 4);
 		memcpy(&x.buffer_index, (const char *)body + 8, 4);

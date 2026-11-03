@@ -79,12 +79,14 @@ static int setup(void) {
     if(!add(vkq,-13,(7UL<<48)|(1UL<<40),0x5678)) return setup_fail("vblank event add");
     return 1;
 }
-static void packets(unsigned interrupt) {
-    uint32_t w[]={0xc0033700,0x500,(uint32_t)(u64)labels,(uint32_t)((u64)labels>>32),1,
+static void packets_buffer(unsigned interrupt,unsigned index) {
+    u64 label=(u64)&labels[index];
+    uint32_t w[]={0xc0033700,0x500,(uint32_t)label,(uint32_t)(label>>32),1,
         0xc0044700,0x514,(uint32_t)((u64)labels+8),(uint32_t)(((u64)labels+8)>>32)|(4U<<29)|(interrupt<<24),0,0};
     for(unsigned i=0;i<11;i++) commands[i]=w[i];
     ib=(struct orbis_gc_ib){0xc0023f00,(uint32_t)(u64)commands,(uint32_t)((u64)commands>>32),11};
 }
+static void packets(unsigned interrupt) {packets_buffer(interrupt,0);}
 static int isolated(void *unused) {
     (void)unused;
     struct status s;
@@ -187,6 +189,18 @@ int main(long *ap) {
     packets(0);
     check(doflip(0,1,124,1)&&submit_token(token)&&flip_event(124)&&wait_event(kq,&e,0)==0,
         "dce_exec int_sel zero stays silent while flip still completes");
+    /* Title-style submit-and-flip publishes 1, then the next completed flip
+     * releases the superseded slot. Use slot 15 to cover VideoOut's full 16. */
+    struct orbis_dce_buffer second={.handle=handle,.index=15,.address=0x220000000UL};
+    check(success(S(54,dce,ORBIS_DCE_BUFFER,&second)),"dce_exec second buffer slot fifteen registers");
+    labels[14]=0xfeedfacecafebeefUL;labels[15]=0;packets_buffer(0,15);
+    check(doflip(15,1,125,1)&&submit_token(token)&&flip_event(125)&&labels[15]==1&&labels[0]==0&&
+        labels[14]==0xfeedfacecafebeefUL,
+        "dce_exec title next flip releases previous buffer label and preserves unflipped slot");
+    /* Both halves must clear, even though Gnm's publication writes one dword. */
+    labels[15]=0x1234567800000001UL;packets(0);
+    check(doflip(0,1,126,1)&&submit_token(token)&&flip_event(126)&&labels[0]==1&&labels[15]==0,
+        "dce_exec title rotation releases full eight byte slot fifteen");
     check(child_ok(exec_child)&&wait_event(kq,&e,0)==0&&!failed,"dce_exec Sony exec retires pending token and old display owner");
     check(child_ok(native_exec_child)&&wait_event(kq,&e,0)==0&&!failed,
         "dce_exec native exec retires old timer and pending token");

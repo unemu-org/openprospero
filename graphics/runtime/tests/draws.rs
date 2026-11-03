@@ -6356,7 +6356,9 @@ fn setup_gpu_fault_then_valid_draw_and_flip_recovers() {
                 mode: 3,
                 argument: 7,
                 submit_id: 2,
+                labels: None,
             },
+            &mut pages,
             &mut Time,
             &mut output,
         )

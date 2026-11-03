@@ -382,7 +382,12 @@ dce_event(void *arg, const void *frame, size_t size)
 static int
 dce_send_flip(struct orbis_dce_live *live, struct dce_pending *p, uint64_t submit)
 {
-	struct { uint32_t ctx, port, index, mode; uint64_t argument, submit; } f;
+	struct {
+		uint32_t ctx, port, index, mode;
+		uint64_t argument, submit, label_base;
+		uint32_t label_slots, reserved;
+	} f = {0};
+	_Static_assert(sizeof(f) == 48, "FLIP with optional label binding");
 	int error;
 	/* v1 has no token field on FLIP: association is its completed submit ID.
 	 * Tokens are consumed in port FIFO order, avoiding early presentation. */
@@ -390,8 +395,14 @@ dce_send_flip(struct orbis_dce_live *live, struct dce_pending *p, uint64_t submi
 	if (error != 0) return (error);
 	f.ctx = live->ctx; f.port = live->number; f.index = p->index; f.mode = p->mode;
 	f.argument = p->argument; f.submit = submit;
+	/* READ libSceVideoOut +0xbbd4: 16 eight-byte buffer labels. The
+	 * runtime alone stores them, using this image/port's checked MAPs. */
+	if (live->port->labels) {
+		f.label_base = live->port->label_base; f.label_slots = 16;
+	}
 	p->sent = true; live->submitted_tsc = cpu_ticks();
-	error = orbis_gpu_send(live->epoch, live->ctx, 0x31, &f, sizeof(f), 0, dce_event, live);
+	error = orbis_gpu_send(live->epoch, live->ctx, 0x31, &f,
+	    live->port->labels ? sizeof(f) : 32, 0, dce_event, live);
 	if (error == 0 && !p->done) error = EIO;
 	if (error == ENXIO || error == ETIMEDOUT) {
 		mtx_lock(&display_mtx);

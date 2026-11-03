@@ -29,6 +29,7 @@ def program():
     gc = (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
     result = gc[gc.index('static int\ngc_submit_result('):gc.index('static int\ngc_send(')]
     target = gc[gc.index('struct gc_target {'):gc.index('/* S01 admits')]
+    sender = gc[gc.index('int\norbis_gpu_send('):gc.index('/* GPU-W and CPU-writable')]
     return r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -38,6 +39,7 @@ def program():
 #include <string.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/time.h>
 #define __packed __attribute__((packed))
 #define OPGPU_FRAME_MAX 4096
@@ -65,10 +67,70 @@ struct opgpu_softc {
  bool completed,event_seen;uint32_t event_seq,active_seq;
 };
 ''' + target + result + callback + rx + r'''
+static int opgpu_transfer(struct opgpu_transfer *x);
+#define malloc(n,t,f) calloc(1,n)
+#define free(p,t) free(p)
+''' + sender + r'''
+#undef malloc
+#undef free
+
 static void frame(unsigned char *b,uint16_t type,uint32_t seq,uint32_t ctx,uint64_t id){
  memset(b,0,44);struct opgpu_header h={OPGPU_MAGIC,1,type,type==0x50?28u:type==0x51?12u:16u,seq};
  memcpy(b,&h,16);memcpy(b+16,&ctx,4);memcpy(b+20,&id,8);
  uint32_t width=8,sel=2;memcpy(b+36,&width,4);memcpy(b+40,&sel,4);
+}
+/* Exercise production request packaging and RX together. The former DCE
+ * mock delivered callbacks regardless of wait_flip, hiding the 48-byte bug. */
+static const void *expected_body;
+static size_t expected_size;
+static bool drop_flip_done;
+static int opgpu_transfer(struct opgpu_transfer *x) {
+ const struct opgpu_header *h=x->frame;
+ assert(x->epoch==5&&x->ctx==17&&x->submit_id==0);
+ assert(x->size==sizeof(*h)+expected_size);
+ const char *body=(const char *)x->frame+sizeof(*h);
+ assert(memcmp(body,expected_body,expected_size)==0);
+ if(h->type!=0x31) {assert(!x->wait_flip);return 0;}
+ assert(expected_size==32||expected_size==48);
+ assert(x->wait_flip); /* TX acknowledgement must not retire either layout. */
+ uint32_t port,index;uint64_t argument;
+ memcpy(&port,body+4,4);memcpy(&index,body+8,4);memcpy(&argument,body+16,8);
+ assert(x->videoout==port&&x->buffer_index==index&&x->flip_arg==argument);
+ struct opgpu_softc sc={.active=x,.epoch=5};
+ int before=flips;
+ if(drop_flip_done) return ETIMEDOUT;
+ unsigned char b[44];frame(b,0x52,1,17,0);
+ struct opgpu_header *reply=(void *)b;reply->length=20;
+ memcpy(b+20,&port,4);memcpy(b+24,&index,4);memcpy(b+28,&argument,8);
+ opgpu_receive(&sc,b,35);assert(!sc.completed&&flips==before);
+ /* An unrelated buffer cannot satisfy the retained waiter. */
+ uint32_t other=index^1;memcpy(b+24,&other,4);
+ opgpu_receive(&sc,b,36);assert(!sc.completed&&flips==before);
+ reply->seq++;memcpy(b+24,&index,4);
+ opgpu_receive(&sc,b,36);assert(sc.completed&&flips==before+1);
+ opgpu_receive(&sc,b,36);assert(flips==before+1);
+ x->present=true;
+ return 0;
+}
+static void check_flip_send_layouts(void) {
+ /* Identical 36-byte completions for legacy, labeled, blank, plain and
+  * submit-dependent FLIPs, including slot 15 and full-width arguments. */
+ for(unsigned labeled=0;labeled<2;labeled++) for(unsigned scenario=0;scenario<3;scenario++) {
+  struct {
+   uint32_t ctx,port,index,mode;uint64_t argument,submit,base;
+   uint32_t slots,reserved;
+  } body={17,scenario,scenario==2?UINT32_MAX:scenario==1?15U:0U,3,
+          UINT64_MAX-scenario,scenario==1?91U:0U,0x2100040a0ULL,16,0};
+  expected_body=&body;expected_size=labeled?48:32;
+  int before=flips;
+  assert(!orbis_gpu_send(5,17,0x31,&body,expected_size,0,flip_callback,NULL));
+  assert(flips==before+1);
+  drop_flip_done=true;
+  assert(orbis_gpu_send(5,17,0x31,&body,expected_size,0,flip_callback,NULL)==ETIMEDOUT);
+  assert(flips==before+1);drop_flip_done=false;
+ }
+ uint32_t policy[5]={17,1,0,0,0};expected_body=policy;expected_size=sizeof(policy);
+ assert(!orbis_gpu_send(5,17,0x42,policy,sizeof(policy),0,NULL,NULL));
 }
 int main(void){
  struct sce_proc a={1},replacement={2};struct proc owner={sce_exec_sysvec,&a};
@@ -168,6 +230,8 @@ int main(void){
   posted_data==((123000456ULL<<16)|0x40) && !sc.completed);
  opgpu_receive(&sc,b,44);assert(posts==before+1); /* duplicate stays silent */
  frame(b,0x51,108,17,91);opgpu_receive(&sc,b,28);assert(sc.completed);
+ check_flip_send_layouts();
+ puts("opgpu FLIP send legacy/labeled RX completion PASS");
  puts("opgpu RX duplicate late epoch context callback PASS");return 0;
 }
 '''
@@ -183,6 +247,7 @@ class OpgpuEvents(unittest.TestCase):
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('callback PASS', result.stdout)
+            self.assertIn('FLIP send legacy/labeled RX completion PASS', result.stdout)
 
 
 if __name__ == '__main__':

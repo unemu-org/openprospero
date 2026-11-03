@@ -95,7 +95,8 @@ pub struct Packet {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Message {
     Submit { ctx: u32, queue: u32, submit_id: u64, flip_token: u64, packets: Vec<Packet> },
-    Flip { ctx: u32, videoout: u32, buffer_index: u32, flip_mode: u32, flip_arg: u64, submit_id: u64 },
+    Flip { ctx: u32, videoout: u32, buffer_index: u32, flip_mode: u32, flip_arg: u64, submit_id: u64,
+           labels: Option<(u64, u32)> },
     QueueMap { ctx: u32, queue: u32, pipe: u32, slot: u32, priority: u32, ring_log2: u32, ring_va: u64,
                rptr_va: u64, doorbell_offset: u64 },
     QueueUnmap { ctx: u32, queue: u32 },
@@ -160,7 +161,21 @@ impl Message {
                                      flip_token: u64_at(p, 16).ok_or(Malformed::Short)?, packets })
             }
             FLIP => {
-                exact(h, p, 32)?;
+                // Optional v1 label binding; legacy 32-byte FLIPs stay valid.
+                exact(h, p, if h.length == 48 { 48 } else { 32 })?;
+                let labels = if h.length == 48 {
+                    let base = u64_at(p, 32).ok_or(Malformed::Short)?;
+                    let slots = u32_at(p, 40).ok_or(Malformed::Short)?;
+                    let index = u32_at(p, 8).ok_or(Malformed::Short)?;
+                    if u32_at(p, 44) != Some(0)
+                        || (slots == 0 && base != 0)
+                        || (slots != 0 && (base == 0 || base & 7 != 0 || slots > 16
+                            || base.checked_add(u64::from(slots) * 8).is_none()
+                            || (index != u32::MAX && index >= slots))) {
+                        return Err(Malformed::Field("flip_labels"));
+                    }
+                    (slots != 0).then_some((base, slots))
+                } else { None };
                 let flip_mode = u32_at(p, 12).ok_or(s)?;
                 if !(1..=6).contains(&flip_mode) {
                     return Err(Malformed::Field("flip_mode"));
@@ -168,7 +183,7 @@ impl Message {
                 Ok(Message::Flip { ctx: u32_at(p, 0).ok_or(Malformed::Short)?, videoout: u32_at(p, 4).ok_or(Malformed::Short)?,
                                    buffer_index: u32_at(p, 8).ok_or(Malformed::Short)?, flip_mode,
                                    flip_arg: u64_at(p, 16).ok_or(Malformed::Short)?,
-                                   submit_id: u64_at(p, 24).ok_or(Malformed::Short)? })
+                                   submit_id: u64_at(p, 24).ok_or(Malformed::Short)?, labels })
             }
             QUEUE_MAP => {
                 exact(h, p, 48)?;
@@ -401,6 +416,34 @@ mod tests {
         u.extend_from_slice(&1u32.to_le_bytes());
         u.extend_from_slice(&5u32.to_le_bytes());
         assert_eq!(Message::parse(&u).unwrap().unwrap().1, Message::QueueUnmap { ctx: 1, queue: 5 });
+    }
+
+    #[test]
+    fn flip_optional_labels_keep_legacy_layout_and_validate_the_complete_tail() {
+        let mut b = hdr(FLIP, 32, 1);
+        for v in [7u32, 1, 15, 3] { b.extend(v.to_le_bytes()); }
+        b.extend(99u64.to_le_bytes()); b.extend(0u64.to_le_bytes());
+        assert!(matches!(Message::parse(&b).unwrap().unwrap().1, Message::Flip { labels: None, .. }));
+        for (base, slots, reserved) in [(0x20000a0u64, 16u32, 0u32), (0, 0, 0),
+            (0x20000a1, 16, 0), (0, 16, 0), (0x20000a0, 0, 0),
+            (0x20000a0, 17, 0), (0x20000a0, 15, 0), (u64::MAX-7, 16, 0), (0x20000a0, 16, 1)] {
+            let mut extended = b.clone();
+            extended[8..12].copy_from_slice(&48u32.to_le_bytes());
+            extended.extend(base.to_le_bytes()); extended.extend(slots.to_le_bytes()); extended.extend(reserved.to_le_bytes());
+            if (base, slots, reserved) == (0x20000a0, 16, 0) {
+                assert!(matches!(Message::parse(&extended).unwrap().unwrap().1,
+                    Message::Flip { labels: Some((0x20000a0, 16)), .. }));
+            } else if (base, slots, reserved) == (0, 0, 0) {
+                assert!(matches!(Message::parse(&extended).unwrap().unwrap().1, Message::Flip { labels: None, .. }));
+            } else {
+                assert_eq!(Message::parse(&extended).unwrap(), Err(Malformed::Field("flip_labels")));
+            }
+            for length in 33..48 {
+                let mut truncated = extended[..HEADER + length].to_vec();
+                truncated[8..12].copy_from_slice(&(length as u32).to_le_bytes());
+                assert!(Message::parse(&truncated).unwrap().is_err());
+            }
+        }
     }
 
     #[test]

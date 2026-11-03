@@ -371,9 +371,21 @@ pub fn execute_message(
                 mode: b.u32()?,
                 argument: b.u64()?,
                 submit_id: b.u64()?,
+                // Legacy v1 FLIP has no tail. The optional 16-byte tail binds
+                // labels to this exact context/port; reserved must remain zero.
+                labels: if b.0.is_empty() {
+                    None
+                } else {
+                    let base = b.u64()?;
+                    let slots = b.u32()?;
+                    if b.u32()? != 0 || (slots == 0 && base != 0) {
+                        return Err(Fault::BadMessage("FLIP label tail".into()));
+                    }
+                    (slots != 0).then_some(crate::display::LabelBinding { base, slots })
+                },
             };
             b.done()?;
-            runtime.flip(ctx, flip, clock, sink)?;
+            runtime.flip(ctx, flip, backing, clock, sink)?;
         }
         0x30 => {
             let mut s = Submit {

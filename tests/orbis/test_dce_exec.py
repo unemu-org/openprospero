@@ -136,8 +136,10 @@ static int policy_printf(const char *fmt, ...) {
 }
 #define printf policy_printf
 int orbis_codec_scanin(struct thread *td,struct orbis_codec_scanin *p) {(void)td;(void)p;return ENOTTY;}
+static uint64_t range_va,range_size,range_limit=UINT64_MAX;
 int orbis_graphics_range(struct thread *td,uint64_t a,uint64_t n,int prot,bool mask) {
- (void)td;(void)a;(void)n;(void)prot;(void)mask;return 0;
+ (void)td;(void)mask;assert(prot==0x30);range_va=a;range_size=n;
+ return n>range_limit?EFAULT:0;
 }
 static unsigned exports,revokes;static uint64_t export_va,export_size;
 static int export_error;
@@ -167,7 +169,16 @@ int orbis_gpu_send(uint64_t epoch,uint32_t ctx,uint16_t type,const void *body,si
   memcpy(&value,(const char *)body+36,4);assert(value==2);
   memcpy(&va,(const char *)body+12,8);assert(va==0x200000000ULL);return 0;
  }
- assert(type==0x31&&size==32);if(!reply)return transport_error;
+ assert(type==0x31);
+ struct orbis_dce_live *live=arg;
+ assert(size==(live->port->labels?48U:32U));
+ if(live->port->labels) {
+  uint64_t base;uint32_t slots,reserved;
+  memcpy(&base,(const char *)body+32,8);memcpy(&slots,(const char *)body+40,4);
+  memcpy(&reserved,(const char *)body+44,4);
+  assert(base==live->port->label_base&&slots==16&&reserved==0);
+ }
+ if(!reply)return transport_error;
  unsigned char frame[36]={0};uint32_t number,index;uint64_t argument;
  memcpy(&number,(const char *)body+4,4);memcpy(&index,(const char *)body+8,4);
  memcpy(&argument,(const char *)body+16,8);
@@ -201,7 +212,16 @@ int main(void) {
  assert(dce_extent(256,65,1,64,0x80000000,0,&extent)==EINVAL);
  assert(dce_extent(4,64,1,64,0x80000000,0,&extent)==EINVAL);
  assert(!dce_extent(4,0,0,0,123,0,&extent)&&extent==0);
- p->labels=true;p->label_base=0x12340;
+ /* READ VideoOut +0xbbd4: admission covers all 16 slots, not 12. */
+ struct orbis_dce_request labels={.op=0x1f,.handle=2,.a=12,.b=0x12340};
+ range_limit=12*8;
+ assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&labels,&ta)==EFAULT&&!p->labels);
+ assert(range_va==labels.b&&range_size==16*8);
+ range_limit=16*8;
+ assert(!orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&labels,&ta)&&p->labels&&p->label_base==labels.b);
+ labels.b++;
+ assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&labels,&ta)==EINVAL&&p->label_base==0x12340);
+ range_limit=UINT64_MAX;
  assert(orbis_dce_label_map(&a,0x10000,0x4000)==0x1000&&orbis_dce_label_map(&b,0x10000,0x4000)==0);
  uint64_t result[2],token;
  struct orbis_dce_flip f={.handle=2,.index=0,.mode=1,.argument=UINT64_MAX,.token_out=(uint64_t)&token,.status_out=(uint64_t)result};

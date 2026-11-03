@@ -1832,3 +1832,29 @@ frames; transport takes 54 ms and export 12.6 s. Celeste calls
 submits three frames (submit plus submit-and-flip each) by 53.3 s. Then its
 main thread stops submitting; that stall is the next blocker. In the no-draw
 vhost runner a 1280 MiB title export now publishes 31 MAP frames.
+
+## Blockers 10 and 11: EOP and the VideoOut buffer label (op-q8o.27, op-q8o.28)
+
+2026-11-03/04. Private traces `/Volumes/Dane/orbkit-dev/private/celeste18/`
+(`celeste28`, `celeste31`, `celeste34`, `celeste37` observer and backend logs,
+`c31ibs/` IB captures).
+
+**MEASURED, blocker 10:** after three frames Celeste's main thread waits in
+`kevent` on its only registration, `-14` ident `0x40` (EOP), and never
+returns. Every Celeste submit faulted in the no-draw executor
+(`LOAD_CONST_RAM`, `DRAW_PREAMBLE`, `DMA_DATA` to `CP_DMA_READ_TAGS`), so no EOP
+reached it. The executor now runs these forms (op-xe1.23,
+[t5-ce-packets.md](t5-ce-packets.md)); in celeste34 the first EOP arrives.
+
+**MEASURED, blocker 11:** the next submits fault on `WAIT_REG_MEM` (memory,
+equal 0) on `0x8033e40a0`. **READ:** that is `sceGnmInsertWaitFlipDone`
+(libSceGnmDriver +0x45f0) polling a VideoOut buffer label (DCE label page +
+0xa0 + 8 × index). Submit-and-flip writes 1; the VM never wrote the release.
+The runtime now stores 0 to a port's other flipped buffers when a flip
+completes (ASSUMED timing, chapter 09 amendment, proper path op-q8o.29).
+
+**MEASURED (celeste37):** Celeste prints `DONE LOADING (in 57310ms)` and keeps
+rendering. Between 50 and 71 s (the observer's 4 MiB limit) it completes
+about 1200 submits and receives 596 EOP events, with no IB fault. The frames
+are not drawn in no-draw mode, so the title screen's content is not yet
+visible; drawing is T5 work (the 256 MiB mirror budget bead).

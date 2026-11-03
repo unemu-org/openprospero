@@ -99,12 +99,34 @@ struct Header {          // 16 bytes
 | 0x22 | `ATTR` | `u32 ctx, u64 va, u64 size, u32 attr` | protection or memory-type change (mprotect/mtypeprotect) |
 | 0x23 | `DIRTY` | `u32 ctx, u32 count, {u64 va, u64 size}[count]` | CPU writes since the last submit (S10 decides whether the kernel or the runtime detects them) |
 | 0x30 | `SUBMIT` | `u32 ctx, u32 queue, u64 submit_id, u64 flip_token, u32 flags, u32 count, {u64 va, u32 dwords, u32 kind}[count]` | the IB packets in the order libSceGnmDriver gave them (CCB before its DCB); `kind` 0 DCB (`IT_INDIRECT_BUFFER`), 1 CCB (`IT_INDIRECT_BUFFER_CONST`); `dwords` 1…2^20−1; `count` 1…128; `queue` must be 0 (the graphics queue; compute work goes through `QUEUE_MAP` rings, any other value is `BAD_MESSAGE`); `flip_token` 0 = no flip, otherwise the token `/dev/dce` issued for the EOP flip this submit ends with; `flags` reserved, 0. `length` = 32 + 16 × `count` |
-| 0x31 | `FLIP` | `u32 ctx, u32 videoout, u32 buffer_index, u32 flip_mode, u64 flip_arg, u64 submit_id` | present `buffer_index` once `submit_id` completes (0 = now, a plain `sceVideoOutSubmitFlip`); `buffer_index` 0xffffffff blanks the output; `flip_mode` 1…6 as `sceVideoOutSubmitFlip` passes it (vsync, hsync, immediate, …) |
+| 0x31 | `FLIP` | `u32 ctx, u32 videoout, u32 buffer_index, u32 flip_mode, u64 flip_arg, u64 submit_id, [u64 label_base, u32 label_slots, u32 reserved]` | present `buffer_index` once `submit_id` completes (0 = now, a plain `sceVideoOutSubmitFlip`); `buffer_index` 0xffffffff blanks the output; `flip_mode` 1…6 as `sceVideoOutSubmitFlip` passes it (vsync, hsync, immediate, …) |
 | 0x32 | `QUEUE_MAP` | `u32 ctx, u32 queue, u32 pipe, u32 slot, u32 priority, u32 ring_log2, u64 ring_va, u64 rptr_va, u64 doorbell_offset` | a compute ring (`sceGnmMapComputeQueue[WithPriority]`, S01): `ring_va` is `2^ring_log2` bytes in a GPU-RW mapping, `rptr_va` the read pointer the runtime updates, `doorbell_offset` the word in the doorbell page the process writes the new write pointer to; `queue` 1…63; `ring_log2` 4…40 (at least one 16-byte packet, at most the 40-bit GPU address space); values outside are `BAD_MESSAGE` |
 | 0x34 | `QUEUE_UNMAP` | `u32 ctx, u32 queue` | the runtime stops watching the ring; work in it is abandoned |
 | 0x40 | `VIDEOOUT_REGISTER` | `u32 ctx, u32 videoout, u32 index, u64 va, u32 width, u32 height, u32 pitch, u32 format, u32 tiling` | `sceVideoOutRegisterBuffers` |
 | 0x41 | `VIDEOOUT_UNREGISTER` | `u32 ctx, u32 videoout, u32 index` | retire one registration, cancel observations before acknowledging; idempotent |
 | 0x42 | `VIDEOOUT_POLICY` | `u32 ctx, u32 videoout, u32 title, u32 selected_ctx, u32 selected_port` | kernel-provided presentation policy; title 0/1, selected_ctx 0 selects the existing system path (selected_port must be 0); otherwise only the selected pair is observed; never suppress FLIP_DONE |
+
+`FLIP` accepts exactly 32 bytes (legacy v1) or 48 bytes (optional label binding,
+op-q8o.28). The tail binds labels to the message's `ctx, videoout`, never to a
+MAP kind or another port. `reserved` is zero; `label_slots` is 1…16 with a nonzero,
+8-byte-aligned base and a non-overflowing extent, or both base and slots are zero
+(no binding). DCE supplies 16 slots (READ libSceVideoOut +0xbbd4). A legacy FLIP
+also has no binding. No message type, version or completion layout changes; new
+runtimes accept old producers/dumps. Older runtimes reject the extended length,
+so update the runtime before using a kernel that sends labeled FLIPs (there is
+no HELLO feature negotiation yet). Unlabeled DCE FLIPs retain the 32-byte layout.
+
+ASSUMED release policy (proper path op-q8o.29): immediately before `FLIP_DONE`
+for buffer B, the runtime publishes an eight-byte zero to every other slot
+previously published by a completed buffer flip on that context/port. Unflipped
+slots and B stay untouched. A blank flip does not publish or release a buffer
+label. A changed/absent binding clears publication history; buffer unregister
+retires that slot's history, and context destroy retires all of its bindings.
+Stores resolve the current writable MAP and checked backing with the same release
+semantics and synchronous revocation as executor labels. Unmapped, protected or
+unavailable labels are skipped and counted, without an ERROR or synthetic LABEL
+event. Runtime `flip_label_stats` exposes released/skipped counts; verbose vhost
+logs include them. No saved userspace VA is used for a kernel copyout.
 
 0x33 is reserved for `DOORBELL {u32 ctx, u32 queue, u32 wptr}`, should the kernel ever have to
 trap doorbell writes instead of sharing the page (S01 §6, ASSUMED unnecessary).

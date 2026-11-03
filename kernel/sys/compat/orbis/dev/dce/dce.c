@@ -265,9 +265,10 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 			case 12:
 				if ((request->b & 7) != 0)
 					return (EINVAL);
-				/* Full-width CPU VA, not a 40-bit IB. Validate 12 labels,
-				 * then retain admission only, never a writable pointer. */
-				error = orbis_graphics_range(td, request->b, 12 * 8, 0x30, false);
+				/* READ libSceVideoOut +0xbbd4: 16 eight-byte slots.
+				 * Full-width CPU VA, not a 40-bit IB; retain admission
+				 * only, never a writable pointer. */
+				error = orbis_graphics_range(td, request->b, 16 * 8, 0x30, false);
 				if (error == 0) {
 					port->labels = true; port->label_base = request->b;
 				}

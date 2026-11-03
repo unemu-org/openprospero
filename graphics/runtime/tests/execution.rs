@@ -796,6 +796,13 @@ fn wait_reads_mapped_memory_and_times_out_instead_of_inventing_shader_output() {
         let result = r.submit(&s, &mut p, &mut Time(0), &mut c);
         assert_eq!(result.is_ok(), expected == 1);
         if expected == 2 {
+            let Fault::BadPacket { reason, .. } = result.unwrap_err() else {
+                panic!()
+            };
+            assert!(reason.contains(&format!("address={LABEL:#x}")));
+            assert!(reason.contains("last=0x00000001"));
+            assert!(reason.contains("reference=0x00000002 mask=0xffffffff function=Equal"));
+            assert!(!reason.contains("skipped shader"));
             assert_failed(&c, 5);
             assert_eq!(labels(&c).len(), 1);
         }
