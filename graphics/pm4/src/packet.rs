@@ -8,7 +8,10 @@
 //! generated `amdgfxregs.h` field macros (`S_371_*`, `S_3F3_*`, `S_501_*`, `S_415_*`), and
 //! the Linux radeon `cikd.h` comments for the fields Mesa leaves implicit. Each struct
 //! keeps the raw dwords and decodes fields on demand, so a field the docs do not name is
-//! still visible to the caller.
+//! still visible to the caller. CE RAM/counter layouts additionally follow AMD's
+//! SI Programming Guide v2 sections 2.3/2.5 and public PAL's CIK definitions in
+//! `gfx6/chip/si_ci_vi_merged_pm4defs.h` (`PM4CMDCONSTRAM*`,
+//! `PM4CMDWAITON*COUNTER*`, `PM4CMDDRAWPREAMBLE`).
 
 use crate::header::Header;
 use crate::opcode as op;
@@ -37,8 +40,62 @@ pub enum Op<'a> {
         /// `SHADOW_CONTROL` dword (`S_282_*` in Mesa).
         shadow: u32,
     },
+    /// GFX7 predicate address/control; `PRED_OP=0` clears predication.
+    SetPredication {
+        /// Source address low word (ignored by clear-predicate form).
+        addr_lo: u32,
+        /// Address high bits and `S_201_*` controls.
+        control: u32,
+    },
     /// `CLEAR_STATE`: restore context registers to the clear-state image.
     ClearState,
+    /// CIK draw setup: primitive type, IA multi-VGT parameters, LS/HS configuration.
+    DrawPreamble {
+        /// Register values in packet order.
+        values: [u32; 3],
+    },
+    /// Memory to CE RAM; offset is in bytes and count in dwords.
+    LoadConstRam {
+        /// Source GPU VA.
+        addr: u64,
+        /// Number of dwords.
+        dwords: u32,
+        /// CE RAM byte offset.
+        offset: u32,
+    },
+    /// Inline data to CE RAM.
+    WriteConstRam {
+        /// CE RAM byte offset.
+        offset: u32,
+        /// Inline dwords.
+        data: Words<'a>,
+    },
+    /// CE RAM to memory (control includes offset and CIK cache policy).
+    DumpConstRam {
+        /// Offset/control word.
+        control: u32,
+        /// Number of dwords.
+        dwords: u32,
+        /// Destination GPU VA.
+        addr: u64,
+    },
+    /// Increment the CE credit and comparison counters.
+    IncrementCeCounter {
+        /// Raw counter selection.
+        control: u32,
+    },
+    /// Increment the completed DE draw counter (dummy body).
+    IncrementDeCounter,
+    /// Consume a CE credit after waiting for it.
+    WaitOnCeCounter {
+        /// Cache synchronization controls.
+        control: u32,
+    },
+    /// CE waits until its lead over DE is strictly less than this value.
+    WaitOnDeCounterDiff {
+        /// Maximum exclusive lead.
+        diff: u32,
+    },
     /// `INDEX_TYPE`: the `VGT_DMA_INDEX_TYPE` value.
     IndexType {
         /// Raw value; bits \[1:0\] are the index size (0 = 16-bit, 1 = 32-bit).
@@ -135,6 +192,8 @@ pub enum Op<'a> {
     Jump(Jump),
     /// `EVENT_WRITE`.
     EventWrite {
+        /// Bits outside `EVENT_TYPE` and `EVENT_INDEX`; retain unsupported controls.
+        reserved: u32,
         /// `EVENT_TYPE`, bits \[5:0\] (`VGT_EVENT_TYPE`).
         event_type: u8,
         /// `EVENT_INDEX`, bits \[11:8\].
@@ -537,11 +596,11 @@ impl DmaData {
     pub fn dst_swap(&self) -> u8 {
         ((self.command >> 24) & 3) as u8
     }
-    /// `SAS`, bit 26: source is a register.
+    /// `SAS`, bit 26: register source when `SRC_SEL` is 0; L2 selection overrides it.
     pub fn sas(&self) -> bool {
         self.command & (1 << 26) != 0
     }
-    /// `DAS`, bit 27: destination is a register.
+    /// `DAS`, bit 27: register destination when `DST_SEL` is 0.
     pub fn das(&self) -> bool {
         self.command & (1 << 27) != 0
     }
@@ -584,8 +643,21 @@ fn min_body(opcode: u8) -> Option<usize> {
     Some(match opcode {
         op::NOP | op::CLEAR_STATE | op::PFP_SYNC_ME => 0,
         op::SET_CONFIG_REG | op::SET_SH_REG | op::SET_CONTEXT_REG | op::SET_UCONFIG_REG => 1,
-        op::INDEX_TYPE | op::INDEX_BUFFER_SIZE | op::NUM_INSTANCES => 1,
-        op::CONTEXT_CONTROL | op::INDEX_BASE | op::DRAW_INDEX_AUTO | op::DISPATCH_INDIRECT => 2,
+        op::INDEX_TYPE
+        | op::INDEX_BUFFER_SIZE
+        | op::NUM_INSTANCES
+        | op::INCREMENT_CE_COUNTER
+        | op::INCREMENT_DE_COUNTER
+        | op::WAIT_ON_CE_COUNTER
+        | op::WAIT_ON_DE_COUNTER_DIFF => 1,
+        op::WRITE_CONST_RAM => 2,
+        op::DRAW_PREAMBLE => 3,
+        op::LOAD_CONST_RAM | op::DUMP_CONST_RAM => 4,
+        op::CONTEXT_CONTROL
+        | op::SET_PREDICATION
+        | op::INDEX_BASE
+        | op::DRAW_INDEX_AUTO
+        | op::DISPATCH_INDIRECT => 2,
         op::EVENT_WRITE => 1,
         op::SET_BASE | op::INDIRECT_BUFFER | op::INDIRECT_BUFFER_CONST => 3,
         op::WRITE_DATA => 3,
@@ -628,7 +700,32 @@ pub fn decode_type3<'a>(header: Header, body: Words<'a>) -> Op<'a> {
             load: w(0),
             shadow: w(1),
         },
+        op::SET_PREDICATION => Op::SetPredication {
+            addr_lo: w(0),
+            control: w(1),
+        },
         op::CLEAR_STATE => Op::ClearState,
+        op::DRAW_PREAMBLE => Op::DrawPreamble {
+            values: [w(0), w(1), w(2)],
+        },
+        op::LOAD_CONST_RAM => Op::LoadConstRam {
+            addr: join(w(0), w(1)),
+            dwords: w(2),
+            offset: w(3),
+        },
+        op::WRITE_CONST_RAM => Op::WriteConstRam {
+            offset: w(0),
+            data: body.skip(1),
+        },
+        op::DUMP_CONST_RAM => Op::DumpConstRam {
+            control: w(0),
+            dwords: w(1),
+            addr: join(w(2), w(3)),
+        },
+        op::INCREMENT_CE_COUNTER => Op::IncrementCeCounter { control: w(0) },
+        op::INCREMENT_DE_COUNTER => Op::IncrementDeCounter,
+        op::WAIT_ON_CE_COUNTER => Op::WaitOnCeCounter { control: w(0) },
+        op::WAIT_ON_DE_COUNTER_DIFF => Op::WaitOnDeCounterDiff { diff: w(0) },
         op::INDEX_TYPE => Op::IndexType { value: w(0) },
         op::INDEX_BASE => Op::IndexBase {
             addr: join(w(0), w(1)),
@@ -706,6 +803,7 @@ pub fn decode_type3<'a>(header: Header, body: Words<'a>) -> Op<'a> {
             control: w(2),
         }),
         op::EVENT_WRITE => Op::EventWrite {
+            reserved: w(0) & !0x0f3f,
             event_type: (w(0) & 0x3F) as u8,
             event_index: ((w(0) >> 8) & 0xF) as u8,
             addr: (body.len() >= 3).then(|| join(w(1), w(2))),
@@ -864,6 +962,153 @@ mod tests {
                 initiator: 1
             }
         );
+    }
+
+    #[test]
+    fn measured_cik_setup_packets() {
+        assert_eq!(
+            dec(op::LOAD_CONST_RAM, &[0xe0000c00, 15, 256, 0]),
+            Op::LoadConstRam {
+                addr: 0xfe0000c00,
+                dwords: 256,
+                offset: 0
+            }
+        );
+        assert_eq!(
+            dec(op::DRAW_PREAMBLE, &[1, 255, 0]),
+            Op::DrawPreamble {
+                values: [1, 255, 0]
+            }
+        );
+        let Op::WriteConstRam { offset, data } = dec(op::WRITE_CONST_RAM, &[4, 7, 8]) else {
+            panic!()
+        };
+        assert_eq!(offset, 4);
+        assert_eq!(data.to_vec(), [7, 8]);
+        assert_eq!(
+            dec(op::DUMP_CONST_RAM, &[0x02000020, 8, 0x1000, 15]),
+            Op::DumpConstRam {
+                control: 0x02000020,
+                dwords: 8,
+                addr: 0xf00001000
+            }
+        );
+        assert_eq!(
+            dec(op::INCREMENT_CE_COUNTER, &[1]),
+            Op::IncrementCeCounter { control: 1 }
+        );
+        assert_eq!(dec(op::INCREMENT_DE_COUNTER, &[0]), Op::IncrementDeCounter);
+        assert_eq!(
+            dec(op::WAIT_ON_CE_COUNTER, &[1]),
+            Op::WaitOnCeCounter { control: 1 }
+        );
+        assert_eq!(
+            dec(op::WAIT_ON_DE_COUNTER_DIFF, &[16]),
+            Op::WaitOnDeCounterDiff { diff: 16 }
+        );
+    }
+
+    #[test]
+    fn synthetic_dma_memory_fields() {
+        let Op::DmaData(d) = dec(
+            op::DMA_DATA,
+            &[0x60000000, 0x03400000, 8, 0x3022c, 0, 0x0403333c],
+        ) else {
+            panic!()
+        };
+        assert_eq!((d.src_sel(), d.dst_sel()), (3, 0));
+        assert_eq!(
+            (d.src(), d.dst(), d.byte_count()),
+            (0x803400000, 0x3022c, 209724)
+        );
+        assert!(d.sas());
+        assert!(!d.das());
+        assert!(!d.saic());
+        assert!(!d.daic());
+        assert!(!d.pfp());
+        assert!(!d.cp_sync());
+        assert!(!d.dis_wc());
+        assert!(!d.raw_wait());
+        assert_eq!(
+            (
+                d.src_swap(),
+                d.dst_swap(),
+                d.src_cache_policy(),
+                d.dst_cache_policy()
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn measured_celeste_dma_read_tags_fields() {
+        for (src_lo, command, count) in [
+            (0x03400000, 0x2820005c, 92),
+            (0x03400100, 0x28200064, 100),
+            (0x0366f700, 0x282000ac, 172),
+            (0x0366f800, 0x282000c4, 196),
+            (0x04c47f00, 0x28200064, 100),
+            (0x31ae5900, 0x282000b4, 180),
+        ] {
+            let Op::DmaData(d) = dec(op::DMA_DATA, &[0x60000000, src_lo, 8, 0x3022c, 0, command])
+            else {
+                panic!()
+            };
+            assert_eq!((d.src_sel(), d.dst_sel()), (3, 0));
+            assert_eq!(d.src(), (8 << 32) | u64::from(src_lo));
+            assert_eq!(d.dst(), 0x3022c);
+            assert_eq!(d.byte_count(), count);
+            assert!(d.das() && d.daic() && d.dis_wc());
+            assert!(!d.sas() && !d.saic() && !d.raw_wait() && !d.cp_sync() && !d.pfp());
+            assert_eq!((d.src_swap(), d.dst_swap()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn public_clear_predicate_and_pipeline_statistics_layouts() {
+        assert_eq!(
+            dec(op::SET_PREDICATION, &[0, 0]),
+            Op::SetPredication {
+                addr_lo: 0,
+                control: 0
+            }
+        );
+        for event_type in [0x19, 0x1a] {
+            // Mesa V_028A90_PIPELINESTAT_{START,STOP}.
+            assert_eq!(
+                dec(op::EVENT_WRITE, &[u32::from(event_type)]),
+                Op::EventWrite {
+                    reserved: 0,
+                    event_type,
+                    event_index: 0,
+                    addr: None
+                }
+            );
+        }
+        assert!(matches!(
+            dec(op::EVENT_WRITE, &[0x8000001a]),
+            Op::EventWrite {
+                reserved: 0x80000000,
+                ..
+            }
+        ));
+        assert!(matches!(dec(op::SET_PREDICATION, &[0]), Op::Short { .. }));
+    }
+
+    #[test]
+    fn short_ce_and_preamble_packets_are_typed_errors() {
+        for (code, words) in [
+            (op::LOAD_CONST_RAM, vec![0; 3]),
+            (op::DUMP_CONST_RAM, vec![0; 3]),
+            (op::WRITE_CONST_RAM, vec![0]),
+            (op::DRAW_PREAMBLE, vec![0; 2]),
+            (op::INCREMENT_CE_COUNTER, vec![]),
+            (op::INCREMENT_DE_COUNTER, vec![]),
+            (op::WAIT_ON_CE_COUNTER, vec![]),
+            (op::WAIT_ON_DE_COUNTER_DIFF, vec![]),
+        ] {
+            assert!(matches!(dec(code, &words), Op::Short { .. }), "{code:x}");
+        }
     }
 
     #[test]

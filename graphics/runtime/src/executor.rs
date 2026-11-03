@@ -12,7 +12,10 @@ use opgpu_pm4::{
 };
 use std::{
     collections::BTreeMap,
-    sync::atomic::{fence, Ordering},
+    sync::{
+        atomic::{fence, Ordering},
+        Arc,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +153,43 @@ pub struct State {
     pub index_buffer_size: Option<u32>,
     pub instances: Option<u32>,
     pub bases: BTreeMap<u32, u64>,
+    pub ce: ConstantEngine,
+    pub predication: Option<bool>,
+    pub pipeline_stats_enabled: Option<bool>,
+}
+
+/// Liverpool exposes 48 KiB of CE RAM. Generic PC CIK's 32 KiB limit does
+/// not describe this device. See docs/research/t5-ce-packets.md for provenance.
+pub const CE_RAM_BYTES: usize = 48 * 1024;
+
+/// Unwritten RAM has no defined value, so it cannot be dumped as invented zeroes.
+#[derive(Debug, Clone)]
+pub struct ConstantEngine {
+    ram: Arc<Vec<u8>>,
+    valid: Arc<Vec<bool>>,
+    pub credits: u64,
+    pub compare_count: u64,
+    pub de_count: u64,
+}
+impl Default for ConstantEngine {
+    fn default() -> Self {
+        Self {
+            ram: Arc::new(vec![0; CE_RAM_BYTES]),
+            valid: Arc::new(vec![false; CE_RAM_BYTES / 4]),
+            credits: 0,
+            compare_count: 0,
+            de_count: 0,
+        }
+    }
+}
+impl ConstantEngine {
+    fn range(at: u64, offset: u32, dwords: u32) -> Result<std::ops::Range<usize>, Fault> {
+        let end = u64::from(offset) + u64::from(dwords) * 4;
+        if offset & 3 != 0 || dwords == 0 || dwords > 0x7fff || end > CE_RAM_BYTES as u64 {
+            return Err(Fault::packet(at, "invalid CE RAM offset/count"));
+        }
+        Ok(offset as usize..end as usize)
+    }
 }
 
 #[derive(Default)]
@@ -251,14 +291,52 @@ impl Runtime {
                 other_skipped_draws: 0,
                 draws: &mut self.draws,
             };
-            for (index, &ib) in submit.ibs.iter().enumerate() {
-                // Publication can itself write a future IB through an alias.
-                // Keep its snapshot enrolled until that publication completes.
-                run.flush_command_dependency(ib)?;
-                let bytes = run.backing.roots[index].bytes.take().unwrap();
-                if let Err(fault) = run.ib(index, ib, bytes) {
-                    run.flush_draws("submit_completion")?;
-                    return Err(fault);
+            // Each engine keeps FIFO order. Normally retain descriptor order;
+            // at a counter wait, advance the other engine until it can unblock us.
+            // Never execute past an unsatisfied wait, or silently complete a stall.
+            let mut stacks: Vec<Vec<Frame>> = (0..submit.ibs.len()).map(|_| Vec::new()).collect();
+            let mut done = vec![false; submit.ibs.len()];
+            let mut blocked = 0u8;
+            while done.iter().any(|&v| !v) {
+                let heads = [0, 1].map(|kind| {
+                    submit
+                        .ibs
+                        .iter()
+                        .enumerate()
+                        .position(|(i, ib)| !done[i] && ib.kind == kind)
+                });
+                let runnable = heads
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&i| blocked & (1 << submit.ibs[i].kind) == 0)
+                    .min();
+                let index = runnable
+                    .or_else(|| heads.iter().flatten().copied().min())
+                    .unwrap();
+                let ib = submit.ibs[index];
+                if stacks[index].is_empty() {
+                    // Retain snapshots until ordered draw publication finishes.
+                    run.flush_command_dependency(ib)?;
+                    let bytes = run.backing.roots[index].bytes.take().unwrap();
+                    stacks[index].push(run.load(ib, 0, Some(bytes))?);
+                }
+                let before = run.sum.packets;
+                match run.ib(index, &mut stacks[index], runnable.is_some()) {
+                    Ok(true) => {
+                        done[index] = true;
+                        blocked = 0;
+                    }
+                    Ok(false) => {
+                        if run.sum.packets != before {
+                            blocked = 0;
+                        }
+                        blocked |= 1 << ib.kind;
+                    }
+                    Err(fault) => {
+                        run.flush_draws("submit_completion")?;
+                        return Err(fault);
+                    }
                 }
             }
             run.flush_draws("submit_completion")?;
@@ -505,8 +583,8 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     let mut log = checkpoint.log.clone();
                     log.action = "fault";
                     self.sink.log(log.clone());
-                    eprintln!("opgpu: fault IB ctx={} submit={} ib={} va={:#x} dwords={} packet_offset={} deferred_shader=true",
-                        log.ctx,log.submit_id,log.ib_index,checkpoint.ib.va,checkpoint.ib.dwords,log.packet_va-checkpoint.ib.va);
+                    eprintln!("opgpu: fault IB ctx={} submit={} ib={} kind={} va={:#x} dwords={} packet_offset={} deferred_shader=true",
+                        log.ctx,log.submit_id,log.ib_index,log.kind,checkpoint.ib.va,checkpoint.ib.dwords,log.packet_va-checkpoint.ib.va);
                     if let Some(bytes) = &checkpoint.consumed {
                         let mut current = vec![0; bytes.len()];
                         let reread = self
@@ -589,12 +667,21 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             resume: 0,
         })
     }
-    fn ib(&mut self, index: usize, root: Ib, bytes: Result<Vec<u8>, Fault>) -> Result<(), Fault> {
-        let mut stack = vec![self.load(root, 0, Some(bytes))?];
+    fn ib(
+        &mut self,
+        index: usize,
+        stack: &mut Vec<Frame>,
+        yield_wait: bool,
+    ) -> Result<bool, Fault> {
         while let Some(top) = stack.last_mut() {
             let mut walker = Walker::at(&top.bytes, top.ib.va, top.resume);
             let mut jump = None;
+            let mut blocked_at = None;
             for item in walker.by_ref() {
+                if yield_wait && self.counter_blocked(&item, top.ib.kind) {
+                    blocked_at = Some(((item.va() - top.ib.va) / 4) as usize);
+                    break;
+                }
                 self.sum.packets += 1;
                 let mut log = Log {
                     ctx: self.submit.ctx,
@@ -621,7 +708,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     let hash = top.bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
                         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
                     });
-                    eprintln!("opgpu: fault IB ctx={} submit={} ib={} va={:#x} dwords={} packet_offset={} fnv1a64={hash:016x}", self.submit.ctx,self.submit.submit_id,index,top.ib.va,top.ib.dwords,item.va()-top.ib.va);
+                    eprintln!("opgpu: fault IB ctx={} submit={} ib={} kind={} va={:#x} dwords={} packet_offset={} fnv1a64={hash:016x}", self.submit.ctx,self.submit.submit_id,index,top.ib.kind,top.ib.va,top.ib.dwords,item.va()-top.ib.va);
                     if self.sink.observe_ib_faults() {
                         let mut current = vec![0; top.bytes.len()];
                         let reread = self
@@ -650,6 +737,10 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     jump = Some(*j);
                     break;
                 }
+            }
+            if let Some(resume) = blocked_at {
+                top.resume = resume;
+                return Ok(false);
             }
             top.resume = walker.offset() / 4;
             let Some(j) = jump else {
@@ -685,7 +776,32 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             }
             stack.push(self.load(target, depth, None)?);
         }
-        Ok(())
+        Ok(true)
+    }
+    fn counter_blocked(&self, item: &Item<'_>, kind: u32) -> bool {
+        let Item::Type3 { header, op, .. } = item else {
+            return false;
+        };
+        if header.predicate()
+            || header.reserved_bits() != 0
+            || header.reset_filter_cam()
+            || header.body_len() != 1
+        {
+            return false;
+        }
+        match op {
+            Op::WaitOnCeCounter { control } if kind == 0 && control & !0x0800_0003 == 0 => {
+                self.state.ce.credits == 0
+            }
+            Op::WaitOnDeCounterDiff { diff } if kind == 1 => {
+                self.state
+                    .ce
+                    .compare_count
+                    .wrapping_sub(self.state.ce.de_count)
+                    >= u64::from(*diff)
+            }
+            _ => false,
+        }
     }
     fn barrier(&mut self, reason: &str) -> Result<(), Fault> {
         self.flush_draws(reason)?;
@@ -742,6 +858,71 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             width,
             int_sel,
         });
+        Ok(())
+    }
+    fn dma(&mut self, at: u64, kind: u32, d: opgpu_pm4::packet::DmaData) -> Result<(), Fault> {
+        // Mesa sid.h/pkt3.json: S_501_* control, S_415_* command.
+        // SRC_SEL=3 bypasses SAS and selects L2 memory explicitly.
+        // The sequential host path completes every DMA before the next packet,
+        // satisfying CP_SYNC, RAW_WAIT and write-confirm ordering as well.
+        let register_dst = d.dst_sel() == 0 && d.das();
+        let read_tags = register_dst && d.dst() == 0x3022c && d.daic();
+        if kind != 0
+            || d.control & !0xee30_e001 != 0
+            || d.src_cache_policy() == 3
+            || d.dst_cache_policy() == 3
+            || !matches!(d.src_sel(), 0 | 2 | 3)
+            || !matches!(d.dst_sel(), 0 | 3)
+            || (d.src_sel() == 0 && d.sas())
+            || (register_dst && !read_tags)
+            || d.command & 0x8000_0000 != 0
+            || d.src_swap() != 0
+            || d.dst_swap() != 0
+        {
+            return Err(Fault::packet(
+                at,
+                "unsupported DMA_DATA engine/control/address space/swap",
+            ));
+        }
+        let n = d.byte_count() as usize;
+        self.flush_draws("dma_data")?;
+        if n == 0 {
+            return Ok(()); // Mesa's zero-byte DMA synchronization form.
+        }
+        if (d.saic() || d.daic() || d.src_sel() == 2 || register_dst)
+            && (n & 3 != 0 || (d.src_sel() != 2 && d.src() & 3 != 0) || d.dst() & 3 != 0)
+        {
+            return Err(Fault::packet(at, "unaligned fixed-address/fill DMA_DATA"));
+        }
+        // Check the full destination before reading or writing any of it. A
+        // register sink has no memory destination; it still reads every source
+        // byte through MAP and faults on missing or unreadable source ranges.
+        let dst_len = if d.daic() { 4 } else { n };
+        if !read_tags {
+            self.maps
+                .check_write(self.backing, self.submit.ctx, d.dst(), dst_len)?;
+        }
+        let mut bytes = vec![0; n];
+        if d.src_sel() == 2 {
+            for word in bytes.chunks_exact_mut(4) {
+                word.copy_from_slice(&d.src_lo.to_le_bytes());
+            }
+        } else if d.saic() {
+            let mut word = [0; 4];
+            self.maps
+                .read(self.backing, self.submit.ctx, d.src(), &mut word)?;
+            for chunk in bytes.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&word);
+            }
+        } else {
+            self.maps
+                .read(self.backing, self.submit.ctx, d.src(), &mut bytes)?;
+        }
+        if !read_tags {
+            let data = if d.daic() { &bytes[n - 4..] } else { &bytes };
+            self.maps
+                .write(self.backing, self.submit.ctx, d.dst(), data)?;
+        }
         Ok(())
     }
     fn packet(
@@ -808,6 +989,13 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         }
         let expected = match code {
             opcode::EVENT_WRITE_EOP => Some(5),
+            opcode::DRAW_PREAMBLE => Some(3),
+            opcode::LOAD_CONST_RAM | opcode::DUMP_CONST_RAM => Some(4),
+            opcode::DMA_DATA => Some(6),
+            opcode::INCREMENT_CE_COUNTER
+            | opcode::INCREMENT_DE_COUNTER
+            | opcode::WAIT_ON_CE_COUNTER
+            | opcode::WAIT_ON_DE_COUNTER_DIFF => Some(1),
             opcode::RELEASE_MEM | opcode::WAIT_REG_MEM | opcode::ACQUIRE_MEM => Some(6),
             opcode::INDIRECT_BUFFER | opcode::INDIRECT_BUFFER_CONST | opcode::SET_BASE => Some(3),
             opcode::DRAW_INDEX_2 => Some(5),
@@ -816,7 +1004,10 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             | opcode::DRAW_INDEX_INDIRECT
             | opcode::DISPATCH_DIRECT
             | opcode::SURFACE_SYNC => Some(4),
-            opcode::CONTEXT_CONTROL | opcode::INDEX_BASE | opcode::DRAW_INDEX_AUTO => Some(2),
+            opcode::CONTEXT_CONTROL
+            | opcode::SET_PREDICATION
+            | opcode::INDEX_BASE
+            | opcode::DRAW_INDEX_AUTO => Some(2),
             opcode::DISPATCH_INDIRECT => {
                 Some(if header.shader_type() == opgpu_pm4::ShaderType::Compute {
                     3
@@ -858,6 +1049,177 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 if let Applied::Wrote(n) = applied {
                     self.sum.state += n as u64;
                 }
+            }
+            Op::SetPredication { addr_lo, control } => {
+                // Mesa ac_emit_cp_set_predication: GFX7 clear-predicate is two
+                // zero words (PREDICATION_OP_CLEAR). Active predicates need a
+                // query-memory model; keep those forms as strict faults.
+                if kind != 0 || addr_lo != 0 || control != 0 {
+                    return Err(Fault::packet(
+                        at,
+                        "unsupported SET_PREDICATION engine/address/control",
+                    ));
+                }
+                self.state.predication = Some(false);
+                self.sum.state += 1;
+            }
+            Op::EventWrite {
+                reserved,
+                event_type,
+                event_index,
+                addr,
+            } => {
+                // Mesa si_barrier.c: V_028A90_PIPELINESTAT_START/STOP.
+                // Resolve preceding draws before changing counter collection.
+                // Sampling/queries remain unsupported, with no invented values.
+                if kind != 0
+                    || reserved != 0
+                    || event_index != 0
+                    || addr.is_some()
+                    || header.body_len() != 1
+                    || !matches!(event_type, 0x19 | 0x1a)
+                {
+                    return Err(Fault::packet(
+                        at,
+                        "unsupported EVENT_WRITE engine/control/event",
+                    ));
+                }
+                self.flush_draws("pipeline_stats_control")?;
+                self.state.pipeline_stats_enabled = Some(event_type == 0x19);
+                self.sum.state += 1;
+            }
+            Op::DrawPreamble { values } => {
+                if kind != 0 {
+                    return Err(Fault::packet(at, "DRAW_PREAMBLE on CE"));
+                }
+                // AMD CIK PM4CMDDRAWPREAMBLE; Mesa gfx7.json register byte
+                // addresses 030908, 028aa8, 028b58, divided by four for ShadowRegs.
+                for (reg, value) in [0xc242, 0xa2aa, 0xa2d6].into_iter().zip(values) {
+                    self.state
+                        .regs
+                        .write(reg, [value])
+                        .map_err(|e| Fault::packet(at, e.to_string()))?;
+                }
+                self.sum.state += 3;
+            }
+            Op::LoadConstRam {
+                addr,
+                dwords,
+                offset,
+            } => {
+                let range = ConstantEngine::range(at, offset, dwords)?;
+                if kind != 1 || addr & 31 != 0 || offset & 31 != 0 || dwords & 7 != 0 {
+                    return Err(Fault::packet(at, "invalid LOAD_CONST_RAM engine/alignment"));
+                }
+                self.flush_draws("load_const_ram")?;
+                let mut bytes = vec![0; range.len()];
+                self.maps
+                    .read(self.backing, self.submit.ctx, addr, &mut bytes)?;
+                Arc::make_mut(&mut self.state.ce.ram)[range.clone()].copy_from_slice(&bytes);
+                Arc::make_mut(&mut self.state.ce.valid)[range.start / 4..range.end / 4].fill(true);
+                self.sum.state += u64::from(dwords);
+            }
+            Op::WriteConstRam { offset, data } => {
+                let range = ConstantEngine::range(at, offset, data.len() as u32)?;
+                if kind != 1 {
+                    return Err(Fault::packet(at, "WRITE_CONST_RAM on DE"));
+                }
+                for (chunk, word) in Arc::make_mut(&mut self.state.ce.ram)[range.clone()]
+                    .chunks_exact_mut(4)
+                    .zip(data.iter())
+                {
+                    chunk.copy_from_slice(&word.to_le_bytes());
+                }
+                Arc::make_mut(&mut self.state.ce.valid)[range.start / 4..range.end / 4].fill(true);
+                self.sum.state += data.len() as u64;
+            }
+            Op::DumpConstRam {
+                control,
+                dwords,
+                addr,
+            } => {
+                let range = ConstantEngine::range(at, control & 0xffff, dwords)?;
+                if kind != 1
+                    || control & !0x0600_ffff != 0
+                    || (control >> 25) & 3 == 3
+                    || addr & 3 != 0
+                {
+                    return Err(Fault::packet(
+                        at,
+                        "invalid DUMP_CONST_RAM engine/control/address",
+                    ));
+                }
+                if !self.state.ce.valid[range.start / 4..range.end / 4]
+                    .iter()
+                    .all(|&v| v)
+                {
+                    return Err(Fault::packet(at, "DUMP_CONST_RAM reads unwritten CE RAM"));
+                }
+                self.flush_draws("dump_const_ram")?;
+                self.maps.write(
+                    self.backing,
+                    self.submit.ctx,
+                    addr,
+                    &self.state.ce.ram[range],
+                )?;
+                log.action = "dump_const_ram";
+            }
+            Op::IncrementCeCounter { control } => {
+                // SI/CIK use a dummy word (SI guide section 2.3.2); PAL emits
+                // 1 for its combined SI/CI/VI builder. Admit 0 and that form;
+                // VI's additional CS-counter selection remains unsupported.
+                if kind != 1 || control > 1 {
+                    return Err(Fault::packet(
+                        at,
+                        "unsupported INCREMENT_CE_COUNTER engine/control",
+                    ));
+                }
+                self.state.ce.credits = self.state.ce.credits.wrapping_add(1);
+                self.state.ce.compare_count = self.state.ce.compare_count.wrapping_add(1);
+            }
+            Op::IncrementDeCounter => {
+                if kind != 0 {
+                    return Err(Fault::packet(at, "INCREMENT_DE_COUNTER on CE"));
+                }
+                self.flush_draws("increment_de_counter")?;
+                self.state.ce.de_count = self.state.ce.de_count.wrapping_add(1);
+            }
+            Op::WaitOnCeCounter { control } => {
+                if kind != 0 || control & !0x0800_0003 != 0 {
+                    return Err(Fault::packet(
+                        at,
+                        "unsupported WAIT_ON_CE_COUNTER engine/control",
+                    ));
+                }
+                if self.state.ce.credits == 0 {
+                    return Err(Fault::packet(
+                        at,
+                        "CE/DE counter deadlock: WAIT_ON_CE_COUNTER",
+                    ));
+                }
+                self.barrier("wait_on_ce_counter")?;
+                self.state.ce.credits -= 1;
+            }
+            Op::WaitOnDeCounterDiff { diff } => {
+                if kind != 1 {
+                    return Err(Fault::packet(at, "WAIT_ON_DE_COUNTER_DIFF on DE"));
+                }
+                if self
+                    .state
+                    .ce
+                    .compare_count
+                    .wrapping_sub(self.state.ce.de_count)
+                    >= u64::from(diff)
+                {
+                    return Err(Fault::packet(
+                        at,
+                        "CE/DE counter deadlock: WAIT_ON_DE_COUNTER_DIFF",
+                    ));
+                }
+            }
+            Op::DmaData(d) => {
+                self.dma(at, kind, d)?;
+                log.action = "dma_data";
             }
             Op::ClearState => {
                 self.state.regs.clear_state();

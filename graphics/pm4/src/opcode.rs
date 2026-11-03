@@ -22,6 +22,8 @@ pub const INDEX_BUFFER_SIZE: u8 = 0x13;
 pub const DISPATCH_DIRECT: u8 = 0x15;
 /// `IT_DISPATCH_INDIRECT`.
 pub const DISPATCH_INDIRECT: u8 = 0x16;
+/// `IT_SET_PREDICATION`.
+pub const SET_PREDICATION: u8 = 0x20;
 /// `IT_DRAW_INDIRECT`.
 pub const DRAW_INDIRECT: u8 = 0x24;
 /// `IT_DRAW_INDEX_INDIRECT`.
@@ -72,6 +74,23 @@ pub const SET_CONTEXT_REG: u8 = 0x69;
 pub const SET_SH_REG: u8 = 0x76;
 /// `IT_SET_UCONFIG_REG`.
 pub const SET_UCONFIG_REG: u8 = 0x79;
+
+/// `IT_DRAW_PREAMBLE`.
+pub const DRAW_PREAMBLE: u8 = 0x36;
+/// `IT_LOAD_CONST_RAM`.
+pub const LOAD_CONST_RAM: u8 = 0x80;
+/// `IT_WRITE_CONST_RAM`.
+pub const WRITE_CONST_RAM: u8 = 0x81;
+/// `IT_DUMP_CONST_RAM`.
+pub const DUMP_CONST_RAM: u8 = 0x83;
+/// `IT_INCREMENT_CE_COUNTER`.
+pub const INCREMENT_CE_COUNTER: u8 = 0x84;
+/// `IT_INCREMENT_DE_COUNTER`.
+pub const INCREMENT_DE_COUNTER: u8 = 0x85;
+/// `IT_WAIT_ON_CE_COUNTER`.
+pub const WAIT_ON_CE_COUNTER: u8 = 0x86;
+/// `IT_WAIT_ON_DE_COUNTER_DIFF`.
+pub const WAIT_ON_DE_COUNTER_DIFF: u8 = 0x88;
 
 /// Every GFX7 opcode with its name, sorted by value.
 pub const TABLE: &[(u8, &str)] = &[

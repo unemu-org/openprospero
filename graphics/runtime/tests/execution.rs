@@ -526,7 +526,7 @@ fn unsupported_control_flow_ce_dependencies_dma_and_malformed_packets_terminate(
         vec![pkt3(op::EVENT_WRITE_EOP, 4, false), 0],
         packet(0x22, &[0, 0, 0]),
         packet(0x86, &[0]),
-        packet(op::DMA_DATA, &[0; 6]),
+        packet(op::DMA_DATA, &[0, 0, 0, 0, 0, 1 << 31]),
         packet(op::EVENT_WRITE_EOS, &[0; 4]),
         packet(0xff, &[0]),
         {
@@ -2298,4 +2298,545 @@ fn private_setup_r10_submit_565_is_corrupt_at_admission_after_564() {
         .events
         .iter()
         .any(|e| matches!(e, Event::Label { int_sel: 2, .. })));
+}
+
+// op-xe1.23: public CIK layouts with the owner's measured packet words.
+fn add_ib(r: &mut Runtime, p: &mut PageImages, s: &mut Submit, kind: u32, words: &[u32]) {
+    let index = s.ibs.len() as u64;
+    let va = IB + index * 0x10000;
+    let offset = 0x10000 + index * 0x10000;
+    p.insert(9, offset, to_bytes(words)).unwrap();
+    r.mappings
+        .map(1, map(va, words.len() as u64 * 4, GPU_READ, offset))
+        .unwrap();
+    s.ibs.push(Ib {
+        va,
+        dwords: words.len() as u32,
+        kind,
+    });
+}
+
+#[test]
+fn measured_load_const_ram_write_dump_and_draw_preamble_reach_eop() {
+    let mut ce = packet(op::LOAD_CONST_RAM, &[0xe0000c00, 0xf, 0x100, 0]);
+    ce.extend(packet(op::WRITE_CONST_RAM, &[4, 0x12345678]));
+    ce.extend(packet(
+        op::DUMP_CONST_RAM,
+        &[0, 8, LABEL as u32, (LABEL >> 32) as u32],
+    ));
+    ce.extend(packet(op::INCREMENT_CE_COUNTER, &[1]));
+    let (mut r, mut p, mut s) = setup(&ce);
+    s.ibs[0].kind = 1;
+    let source: Vec<u32> = (0..256).map(|i| 0xdead0000 + i).collect();
+    p.insert(9, 0x8000, to_bytes(&source)).unwrap();
+    r.mappings
+        .map(1, map(0xfe0000c00, 1024, GPU_READ, 0x8000))
+        .unwrap();
+    let mut de = packet(op::WAIT_ON_CE_COUNTER, &[1]);
+    de.extend(packet(op::DRAW_PREAMBLE, &[1, 0xff, 0]));
+    de.extend(packet(op::INCREMENT_DE_COUNTER, &[0]));
+    de.extend(eop(LABEL + 32, 1, 2, 42, false));
+    add_ib(&mut r, &mut p, &mut s, 0, &de);
+    let mut c = Capture::default();
+    let sum = r.submit(&s, &mut p, &mut Time(0), &mut c).unwrap();
+    let mut expected = source[..8].to_vec();
+    expected[1] = 0x12345678;
+    assert_eq!(read(&r, &p, 1, LABEL, 32), to_bytes(&expected));
+    let state = r.state(1).unwrap();
+    assert_eq!(state.regs.get(0xc242), Some(1));
+    assert_eq!(state.regs.get(0xa2aa), Some(0xff));
+    assert_eq!(state.regs.get(0xa2d6), Some(0));
+    assert_eq!(
+        (state.ce.credits, state.ce.compare_count, state.ce.de_count),
+        (0, 1, 1)
+    );
+    assert_eq!(sum.skipped_draws, 0);
+    assert_eq!(labels(&c), vec![(LABEL + 32, 42, 4, 2)]);
+    assert!(matches!(
+        c.events.last(),
+        Some(Event::SubmitComplete { .. })
+    ));
+}
+
+#[test]
+fn ce_de_waits_yield_both_ways_and_protect_the_reused_constant_slot() {
+    let mut ce = Vec::new();
+    for value in [11, 22, 33] {
+        ce.extend(packet(op::WAIT_ON_DE_COUNTER_DIFF, &[1]));
+        ce.extend(packet(op::WRITE_CONST_RAM, &[0, value]));
+        ce.extend(packet(
+            op::DUMP_CONST_RAM,
+            &[0, 1, LABEL as u32, (LABEL >> 32) as u32],
+        ));
+        ce.extend(packet(op::INCREMENT_CE_COUNTER, &[0]));
+    }
+    let mut de = Vec::new();
+    for (i, value) in [11, 22, 33].into_iter().enumerate() {
+        de.extend(packet(op::WAIT_ON_CE_COUNTER, &[0]));
+        // A skipped wait would either expose the next CE write too early or
+        // observe the old value. WAIT_REG_MEM makes the ordering observable.
+        de.extend(packet(
+            op::WAIT_REG_MEM,
+            &[0x13, LABEL as u32, (LABEL >> 32) as u32, value, !0, 0],
+        ));
+        de.extend(write(LABEL + 4 + i as u64 * 4, 0x500, &[value]));
+        de.extend(packet(op::INCREMENT_DE_COUNTER, &[0]));
+    }
+    for ce_first in [true, false] {
+        let (first, second, kind) = if ce_first {
+            (&ce, &de, 1)
+        } else {
+            (&de, &ce, 0)
+        };
+        let (mut r, mut p, mut s) = setup(first);
+        s.ibs[0].kind = kind;
+        add_ib(&mut r, &mut p, &mut s, 1 - kind, second);
+        let mut c = Capture::default();
+        r.submit(&s, &mut p, &mut Time(0), &mut c).unwrap();
+        assert_eq!(read(&r, &p, 1, LABEL, 16), to_bytes(&[33, 11, 22, 33]));
+        assert_eq!(r.state(1).unwrap().ce.de_count, 3);
+    }
+}
+
+#[test]
+fn counter_deadlock_never_writes_the_following_eop() {
+    for diff in [0, 1] {
+        let ce = packet(op::WAIT_ON_DE_COUNTER_DIFF, &[diff]);
+        let mut de = packet(op::WAIT_ON_CE_COUNTER, &[0]);
+        de.extend(eop(LABEL, 1, 2, 1, false));
+        let (mut r, mut p, mut s) = setup(&ce);
+        s.ibs[0].kind = 1;
+        add_ib(&mut r, &mut p, &mut s, 0, &de);
+        let mut c = Capture::default();
+        assert!(r.submit(&s, &mut p, &mut Time(0), &mut c).is_err());
+        assert!(labels(&c).is_empty());
+        assert_failed(&c, 5);
+        assert!(c.logs.iter().any(|l| l.action == "fault"));
+    }
+}
+
+#[test]
+fn constant_ram_bounds_alignment_unwritten_data_and_engine_checks() {
+    let cases = [
+        packet(op::WRITE_CONST_RAM, &[0xc000, 1]),
+        packet(op::WRITE_CONST_RAM, &[2, 1]),
+        packet(op::WRITE_CONST_RAM, &[0xbffc, 1, 2]),
+        packet(op::LOAD_CONST_RAM, &[0xe0000c04, 0xf, 0x100, 0]),
+        packet(op::LOAD_CONST_RAM, &[0xe0000c00, 0xf, 7, 0]),
+        packet(op::LOAD_CONST_RAM, &[0xe0000c00, 0xf, 8, 4]),
+        packet(
+            op::DUMP_CONST_RAM,
+            &[0, 1, LABEL as u32, (LABEL >> 32) as u32],
+        ),
+        packet(
+            op::DUMP_CONST_RAM,
+            &[1 << 31, 1, LABEL as u32, (LABEL >> 32) as u32],
+        ),
+        packet(op::INCREMENT_CE_COUNTER, &[2]),
+        packet(op::INCREMENT_DE_COUNTER, &[0]),
+        packet(op::WAIT_ON_CE_COUNTER, &[0]),
+        packet(op::DRAW_PREAMBLE, &[1, 255, 0]),
+    ];
+    for words in cases {
+        let (mut r, mut p, mut s) = setup(&words);
+        s.ibs[0].kind = 1;
+        let mut c = Capture::default();
+        assert!(
+            r.submit(&s, &mut p, &mut Time(0), &mut c).is_err(),
+            "{words:x?}"
+        );
+        assert_failed(&c, 5);
+        assert!(labels(&c).is_empty());
+    }
+    // The last dword of Liverpool's 48 KiB RAM is valid, and is context-local.
+    let mut words = packet(op::WRITE_CONST_RAM, &[0xbffc, 0xfeedbeef]);
+    words.extend(packet(
+        op::DUMP_CONST_RAM,
+        &[0xbffc, 1, LABEL as u32, (LABEL >> 32) as u32],
+    ));
+    let (mut r, mut p, mut s) = setup(&words);
+    s.ibs[0].kind = 1;
+    r.submit(&s, &mut p, &mut Time(0), &mut Capture::default())
+        .unwrap();
+    assert_eq!(read(&r, &p, 1, LABEL, 4), to_bytes(&[0xfeedbeef]));
+}
+
+// Corrected owner-supplied packet bodies; all have header 0xc0055000.
+const MEASURED_DMA: [[u32; 6]; 6] = [
+    [0x60000000, 0x03400000, 8, 0x3022c, 0, 0x2820005c],
+    [0x60000000, 0x03400100, 8, 0x3022c, 0, 0x28200064],
+    [0x60000000, 0x0366f700, 8, 0x3022c, 0, 0x282000ac],
+    [0x60000000, 0x0366f800, 8, 0x3022c, 0, 0x282000c4],
+    [0x60000000, 0x04c47f00, 8, 0x3022c, 0, 0x28200064],
+    [0x60000000, 0x31ae5900, 8, 0x3022c, 0, 0x282000b4],
+];
+const SYNTHETIC_DMA_MEMORY: [u32; 6] = [0x60000000, 0x03400000, 8, 0x3022c, 0, 0x0403333c];
+
+#[test]
+fn synthetic_dma_memory_form_requires_the_entire_mapped_destination() {
+    let n = 0x3333c;
+    for mapped in [false, true] {
+        let mut words = packet(op::DMA_DATA, &SYNTHETIC_DMA_MEMORY);
+        words.extend(eop(LABEL, 1, 2, 7, false));
+        let (mut r, mut p, s) = setup(&words);
+        let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        p.insert(9, 0x100000, data.clone()).unwrap();
+        p.insert(9, 0x200000, vec![0xa5; n]).unwrap();
+        r.mappings
+            .map(1, map(0x803400000, n as u64, GPU_READ, 0x100000))
+            .unwrap();
+        if mapped {
+            // Deliberately fragment the destination: translation must cover both.
+            r.mappings
+                .map(1, map(0x3022c, 100, GPU_WRITE | GPU_READ, 0x200000))
+                .unwrap();
+            r.mappings
+                .map(
+                    1,
+                    map(
+                        0x3022c + 100,
+                        n as u64 - 100,
+                        GPU_WRITE | GPU_READ,
+                        0x200000 + 100,
+                    ),
+                )
+                .unwrap();
+        }
+        let mut c = Capture::default();
+        let result = r.submit(&s, &mut p, &mut Time(0), &mut c);
+        if mapped {
+            result.unwrap();
+            assert_eq!(read(&r, &p, 1, 0x3022c, n), data);
+            assert_eq!(labels(&c), vec![(LABEL, 7, 4, 2)]);
+        } else {
+            assert!(matches!(result, Err(Fault::BadAddress { .. })));
+            assert!(labels(&c).is_empty());
+        }
+    }
+}
+
+#[test]
+fn dma_copy_fill_fixed_addresses_and_explicit_read_tags_sink() {
+    for (control, command) in [
+        (0x60000000, 16),
+        (0xe0300001, 16 | (1 << 30)),
+        (0, 16),
+        (0, 16 | (1 << 28)),
+        (0, 16 | (1 << 29)),
+        (0x40000000, 16),
+    ] {
+        let mut body = [
+            control,
+            LABEL as u32,
+            (LABEL >> 32) as u32,
+            (LABEL + 32) as u32,
+            (LABEL >> 32) as u32,
+            command,
+        ];
+        if control == 0x40000000 {
+            body[1] = 0x12345678;
+            body[2] = 0;
+        }
+        let (mut r, mut p, s) = setup(&packet(op::DMA_DATA, &body));
+        r.mappings
+            .write(&mut p, 1, LABEL, &to_bytes(&[1, 2, 3, 4]))
+            .unwrap();
+        r.submit(&s, &mut p, &mut Time(0), &mut Capture::default())
+            .unwrap();
+        let len = if command & (1 << 29) != 0 { 4 } else { 16 };
+        let expected = if control == 0x40000000 {
+            to_bytes(&[0x12345678; 4])
+        } else if command & (1 << 28) != 0 {
+            to_bytes(&[1; 4])
+        } else if command & (1 << 29) != 0 {
+            to_bytes(&[4])
+        } else {
+            to_bytes(&[1, 2, 3, 4])
+        };
+        assert_eq!(read(&r, &p, 1, LABEL + 32, len), expected[..len]);
+        assert_eq!(
+            read(&r, &p, 1, LABEL + 32 + len as u64, 32 - len),
+            vec![0xa5; 32 - len]
+        );
+    }
+    // Synthetic size/permission boundary cases for the same register sink.
+    let mut body = MEASURED_DMA[0];
+    body[5] = (1 << 27) | (1 << 29) | 64;
+    body[1] = LABEL as u32;
+    body[2] = (LABEL >> 32) as u32;
+    for size in [64, 68] {
+        body[5] = (1 << 27) | (1 << 29) | size;
+        let (mut r, mut p, s) = setup(&packet(op::DMA_DATA, &body));
+        let result = r.submit(&s, &mut p, &mut Time(0), &mut Capture::default());
+        assert_eq!(result.is_ok(), size == 64);
+        assert_eq!(read(&r, &p, 1, LABEL, 64), vec![0xa5; 64]);
+    }
+}
+
+#[test]
+fn dma_unsupported_forms_and_unmapped_ranges_keep_strict_faults() {
+    for (control, command, dst) in [
+        (1 << 29, 4, LABEL),                     // GDS source
+        (1 << 20, 4, LABEL),                     // GDS destination
+        (0, (1 << 26) | 4, LABEL),               // register source
+        (0, (1 << 27) | 4, 0x3022c),             // incrementing register sink
+        (0, (1 << 27) | (1 << 29) | 4, 0x30230), // unknown register
+        (0, (1 << 22) | 4, LABEL),               // byte swap
+        (2, 4, LABEL),                           // reserved control
+        (0, 4, 0xdead0000),                      // unmapped memory
+    ] {
+        let body = [
+            control,
+            LABEL as u32,
+            (LABEL >> 32) as u32,
+            dst as u32,
+            (dst >> 32) as u32,
+            command,
+        ];
+        let mut words = packet(op::DMA_DATA, &body);
+        words.extend(eop(LABEL, 1, 2, 99, false));
+        let (mut r, mut p, s) = setup(&words);
+        let mut c = Capture::default();
+        assert!(r.submit(&s, &mut p, &mut Time(0), &mut c).is_err());
+        assert!(labels(&c).is_empty());
+        assert_eq!(read(&r, &p, 1, LABEL, 64), vec![0xa5; 64]);
+    }
+}
+
+#[test]
+fn nested_ce_wait_resumes_at_the_same_packet_with_one_budget_charge() {
+    let child_va = IB + 0x1000;
+    let mut child = packet(op::INCREMENT_CE_COUNTER, &[1]);
+    child.extend(packet(op::WAIT_ON_DE_COUNTER_DIFF, &[1]));
+    child.extend(packet(op::WRITE_CONST_RAM, &[0, 73]));
+    let mut ce = jump(child_va, child.len() as u32, false, true);
+    ce.extend(packet(
+        op::DUMP_CONST_RAM,
+        &[0, 1, LABEL as u32, (LABEL >> 32) as u32],
+    ));
+    let mut de = packet(op::WAIT_ON_CE_COUNTER, &[0]);
+    de.extend(packet(op::INCREMENT_DE_COUNTER, &[0]));
+    let (mut r, mut p, mut s) = setup(&ce);
+    s.ibs[0].kind = 1;
+    p.insert(9, 0x8000, to_bytes(&child)).unwrap();
+    r.mappings
+        .map(1, map(child_va, child.len() as u64 * 4, GPU_READ, 0x8000))
+        .unwrap();
+    add_ib(&mut r, &mut p, &mut s, 0, &de);
+    r.limits.max_dwords = (ce.len() + de.len() + child.len()) as u64;
+    let mut c = Capture::default();
+    let sum = r.submit(&s, &mut p, &mut Time(0), &mut c).unwrap();
+    assert_eq!(read(&r, &p, 1, LABEL, 4), to_bytes(&[73]));
+    assert_eq!(sum.packets, 7);
+    let waits: Vec<_> = c
+        .logs
+        .iter()
+        .filter(|l| l.opcode == Some(op::WAIT_ON_DE_COUNTER_DIFF))
+        .collect();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(
+        (waits[0].kind, waits[0].depth, waits[0].packet_va),
+        (1, 1, child_va + 8)
+    );
+}
+
+#[test]
+fn ce_ram_persists_per_context_and_load_dump_use_mapped_permissions() {
+    let words = packet(op::WRITE_CONST_RAM, &[0, 99]);
+    let (mut r, mut p, mut s) = setup(&words);
+    s.ibs[0].kind = 1;
+    r.submit(&s, &mut p, &mut Time(0), &mut Capture::default())
+        .unwrap();
+    let dump = packet(
+        op::DUMP_CONST_RAM,
+        &[0, 1, LABEL as u32, (LABEL >> 32) as u32],
+    );
+    add_ib(&mut r, &mut p, &mut s, 1, &dump);
+    s.ibs.remove(0);
+    r.submit(&s, &mut p, &mut Time(0), &mut Capture::default())
+        .unwrap();
+    assert_eq!(read(&r, &p, 1, LABEL, 4), to_bytes(&[99]));
+    r.create(2).unwrap();
+    for mapping in r.mappings.entries(1).unwrap().to_vec() {
+        r.mappings.map(2, mapping).unwrap();
+    }
+    s.ctx = 2;
+    assert!(matches!(
+        r.submit(&s, &mut p, &mut Time(0), &mut Capture::default()),
+        Err(Fault::BadPacket { .. })
+    ));
+    // A valid RAM range still needs a mapped writable destination.
+    s.ctx = 1;
+    r.mappings.attr(1, LABEL, 64, GPU_READ).unwrap();
+    assert!(matches!(
+        r.submit(&s, &mut p, &mut Time(0), &mut Capture::default()),
+        Err(Fault::BadAddress { .. })
+    ));
+
+    let load = packet(
+        op::LOAD_CONST_RAM,
+        &[LABEL as u32, (LABEL >> 32) as u32, 24, 0],
+    );
+    let (mut r, mut p, mut s) = setup(&load);
+    s.ibs[0].kind = 1;
+    // LABEL is aligned to 32 but only has 64 bytes, fewer than the requested 96.
+    assert!(matches!(
+        r.submit(&s, &mut p, &mut Time(0), &mut Capture::default()),
+        Err(Fault::BadAddress { .. })
+    ));
+}
+
+#[test]
+fn all_corrected_measured_dma_read_tags_packets_reach_eop_only_with_readable_source() {
+    for body in MEASURED_DMA {
+        let n = (body[5] & 0x1fffff) as usize;
+        let source = (u64::from(body[2]) << 32) | u64::from(body[1]);
+        for scenario in 0..3 {
+            let mut words = packet(op::DMA_DATA, &body);
+            assert_eq!(words[0], 0xc0055000);
+            words.extend(eop(LABEL, 1, 2, 7, false));
+            let (mut r, mut p, s) = setup(&words);
+            let data: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
+            p.insert(9, 0x100000, data.clone()).unwrap();
+            // Split the source to exercise full MAP translation. No memory MAP
+            // at the destination register exists or is needed.
+            r.mappings
+                .map(
+                    1,
+                    map(
+                        source,
+                        (n - 4) as u64,
+                        if scenario == 2 { GPU_WRITE } else { GPU_READ },
+                        0x100000,
+                    ),
+                )
+                .unwrap();
+            if scenario != 1 {
+                r.mappings
+                    .map(
+                        1,
+                        map(source + n as u64 - 4, 4, GPU_READ, 0x100000 + n as u64 - 4),
+                    )
+                    .unwrap();
+            }
+            let mut c = Capture::default();
+            let result = r.submit(&s, &mut p, &mut Time(0), &mut c);
+            if scenario == 0 {
+                result.unwrap();
+                assert_eq!(read(&r, &p, 1, source, n), data);
+                assert_eq!(labels(&c), [(LABEL, 7, 4, 2)]);
+                assert_eq!(c.logs[0].action, "dma_data");
+            } else {
+                assert!(matches!(result, Err(Fault::BadAddress { .. })));
+                assert!(labels(&c).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn public_clear_predication_and_pipeline_stat_controls_update_state_without_labels() {
+    // Public Mesa ac_emit_cp_set_predication GFX7 clear, and gfx7.json
+    // V_028A90_PIPELINESTAT_START/STOP. No private capture body is used here.
+    let mut words = packet(op::SET_PREDICATION, &[0, 0]);
+    words.extend(packet(op::EVENT_WRITE, &[0x19]));
+    let (mut r, mut p, s) = setup(&words);
+    let mut c = Capture::default();
+    r.submit(&s, &mut p, &mut Time(0), &mut c).unwrap();
+    assert_eq!(r.state(1).unwrap().predication, Some(false));
+    assert_eq!(r.state(1).unwrap().pipeline_stats_enabled, Some(true));
+    assert!(labels(&c).is_empty());
+    let mut stop = packet(op::EVENT_WRITE, &[0x1a]);
+    stop.extend(eop(LABEL, 1, 2, 44, false));
+    let mut next = Submit {
+        ibs: s.ibs.clone(),
+        ..s
+    };
+    add_ib(&mut r, &mut p, &mut next, 0, &stop);
+    next.ibs.remove(0);
+    r.submit(&next, &mut p, &mut Time(0), &mut c).unwrap();
+    assert_eq!(r.state(1).unwrap().pipeline_stats_enabled, Some(false));
+    assert_eq!(labels(&c), [(LABEL, 44, 4, 2)]);
+}
+
+#[test]
+fn active_predication_statistics_sampling_reserved_and_wrong_engine_forms_stay_strict() {
+    for mut words in [
+        packet(op::SET_PREDICATION, &[0, 1 << 16]), // ZPASS active predicate.
+        packet(op::SET_PREDICATION, &[0, 1 << 19]), // Reserved predicate control.
+        packet(op::SET_PREDICATION, &[0, 0, 0]),    // Wrong GFX7 length.
+        packet(op::EVENT_WRITE, &[0x1e | (2 << 8), 0, 0]), // SAMPLE_PIPELINESTAT.
+        packet(op::EVENT_WRITE, &[0x1a | (1 << 31)]), // Unsupported controls retained.
+        packet(op::EVENT_WRITE, &[0x1a | (1 << 8)]), // Wrong index.
+        packet(op::EVENT_WRITE, &[0x1a, 0]),        // Wrong non-sample length.
+        packet(op::EVENT_WRITE, &[0]),              // Unknown event.
+    ] {
+        words.extend(eop(LABEL, 1, 2, 99, false));
+        let (mut r, mut p, s) = setup(&words);
+        let mut c = Capture::default();
+        assert!(matches!(
+            r.submit(&s, &mut p, &mut Time(0), &mut c),
+            Err(Fault::BadPacket { .. })
+        ));
+        assert!(labels(&c).is_empty());
+    }
+    for words in [
+        packet(op::SET_PREDICATION, &[0, 0]),
+        packet(op::EVENT_WRITE, &[0x1a]),
+    ] {
+        let (mut r, mut p, mut s) = setup(&words);
+        s.ibs[0].kind = 1;
+        assert!(matches!(
+            r.submit(&s, &mut p, &mut Time(0), &mut Capture::default()),
+            Err(Fault::BadPacket { .. })
+        ));
+    }
+}
+
+#[test]
+fn liverpool_ram_upper_region_load_write_dump_and_exact_end_are_checked() {
+    // Liverpool 48 KiB fact: public liverpool.h constants_heap, with transfers
+    // specified by AMD PAL PM4CMDCONSTRAMLOAD/DUMP and BuildWriteConstRam.
+    let source = 0x800000000u64;
+    let size = opgpu_runtime::executor::CE_RAM_BYTES;
+    let mut words = packet(
+        op::LOAD_CONST_RAM,
+        &[source as u32, (source >> 32) as u32, size as u32 / 4, 0],
+    );
+    words.extend(packet(op::WRITE_CONST_RAM, &[0x8000, 0x11223344]));
+    words.extend(packet(
+        op::DUMP_CONST_RAM,
+        &[0x8000, 1, LABEL as u32, (LABEL >> 32) as u32],
+    ));
+    words.extend(packet(
+        op::DUMP_CONST_RAM,
+        &[
+            size as u32 - 32,
+            8,
+            (LABEL + 4) as u32,
+            (LABEL >> 32) as u32,
+        ],
+    ));
+    let (mut r, mut p, mut s) = setup(&words);
+    s.ibs[0].kind = 1;
+    let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+    p.insert(9, 0x100000, data.clone()).unwrap();
+    r.mappings
+        .map(1, map(source, size as u64, GPU_READ, 0x100000))
+        .unwrap();
+    r.submit(&s, &mut p, &mut Time(0), &mut Capture::default())
+        .unwrap();
+    assert_eq!(read(&r, &p, 1, LABEL, 4), to_bytes(&[0x11223344]));
+    assert_eq!(read(&r, &p, 1, LABEL + 4, 32), data[size - 32..]);
+    // One extra aligned transfer would extend past the device RAM limit.
+    let too_far = packet(
+        op::LOAD_CONST_RAM,
+        &[source as u32, (source >> 32) as u32, 16, size as u32 - 32],
+    );
+    add_ib(&mut r, &mut p, &mut s, 1, &too_far);
+    s.ibs.remove(0);
+    assert!(matches!(
+        r.submit(&s, &mut p, &mut Time(0), &mut Capture::default()),
+        Err(Fault::BadPacket { .. })
+    ));
 }

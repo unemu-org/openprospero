@@ -422,6 +422,12 @@ Strategy: S10 (`op-5ry.14`).
   `0xfe0100000` (one native mapping per process, first u32 zero, inherited on fork, fresh on
   exec), and the `0xc010810b` CU masks are unchanged. The status area's 16 KiB extent and the
   error for an occupied slot are ASSUMED.
+- **Amendment 2026-11-03 (op-xe1.23, `docs/research/t5-ce-packets.md`): the executor runs the
+  constant engine.** Titles' Gnm uses CE IBs (`INDIRECT_BUFFER_CONST`, protocol IB kind 1): CE RAM
+  (48 KiB, Liverpool) with LOAD/WRITE/DUMP_CONST_RAM and the CE/DE counters, executed in an order
+  that satisfies the counter contract. DRAW_PREAMBLE updates register state, DMA_DATA covers
+  copies, fills and the CP_DMA_READ_TAGS prefetch sink, and SET_PREDICATION clear and pipeline
+  statistics EVENT_WRITE are accepted. Every other unknown form still faults the IB.
 - **Amendment 2026-11-03 (op-q8o.25): the GPU export bound follows the memory profile.** A
   submit still pins every GPU-visible mapping of its context, but the cumulative bound is the
   address space's profile capacity (direct units plus flexible total: title 5056 MiB,

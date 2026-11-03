@@ -472,6 +472,7 @@ fn preamble_and_pads() {
     assert_eq!(
         op(2),
         Op::EventWrite {
+            reserved: 0,
             event_type: c.u("flush_event") as u8,
             event_index: 4,
             addr: None
@@ -480,6 +481,7 @@ fn preamble_and_pads() {
     assert_eq!(
         op(3),
         Op::EventWrite {
+            reserved: 0,
             event_type: c.u("zpass_event") as u8,
             event_index: 1,
             addr: Some(c.hex("zpass_addr"))
