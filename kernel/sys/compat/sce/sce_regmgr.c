@@ -414,8 +414,16 @@ regmgr_nonsys_int(struct thread *td, struct orbis_regmgr_call_args *uap,
 	case 0x6b9c6df7f846f043ULL:
 		id = 0x03800100;
 		break;
+	case 0x12356328ecf5617bULL:
+		/* MEASURED title value 18: tests/experiments/t6_nonsys_tokens.expected.
+		 * ASSUMED SYSTEM_language alias: named key 0x02020000, READ
+		 * locale consumers and matching 18 (t6-celeste-boot.md Blocker 6).
+		 * Shared typed current for every caller, including ShellCore. */
+		id = 0x02020000;
+		break;
 	default:
-		/* Seven startup tokens measured; other unknowns provisional. */
+		/* MEASURED title PRM_REGID for the nine other t6_nonsys_tokens
+		 * tokens; other unmatched tokens remain provisional. */
 		return (SCE_REGMGR_PRM_REGID);
 	}
 	addr = (uintptr_t)uap->value;

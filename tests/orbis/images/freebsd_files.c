@@ -35,6 +35,45 @@ static int stat_ok(i64 result, int type, i64 size)
     return success(result) && (st.st.mode & 0170000) == type && st.st.size == size
         && st.guard == 0x123456789abcdef0UL;
 }
+/* Use the same name as the existing fixture so the runner's crash/timeout
+ * cleanup covers this regression too. 480's rounded extent stays in force. */
+static int shm_flag_pair(unsigned create_flags, unsigned reopen_flags)
+{
+    const char *name = "/op-gf6.21";
+    i64 result = S(483,name,0,0);
+    int ok = success(result) || error(result,2);
+    if (!ok) return 0;
+    i64 fd = S(482,name,create_flags,0600);
+    int created = success(fd);
+    i64 again = -1, addr = -1;
+    int reopened = 0, mapped = 0;
+    ok = created;
+    if (created) {
+        ok &= stat_ok(S(189,fd,&st.st,0),0100000,0);
+        result = S(92,fd,3,0); /* F_GETFL */
+        ok &= success(result) && result == 2;
+        ok &= success(S(480,fd,0x1000,0));
+        again = S(482,name,reopen_flags,0600);
+        reopened = success(again);
+        ok &= reopened;
+        if (reopened) {
+            /* Retail t6_shm_flag reports 4096 here; the VM still reports its
+             * 16 KiB extent (ASSUMED policy in sce_shm.c, bead op-q8o.13). */
+            ok &= stat_ok(S(189,again,&st.st,0),0100000,0x4000);
+            result = S(92,again,3,0);
+            ok &= success(result) && result == 2;
+            addr = C(477,0,0x1000,3,1,again,0); /* MAP_SHARED */
+            mapped = success(addr);
+            ok &= mapped;
+        }
+    }
+    if (mapped) ok &= success(S(73,addr,0x1000,0));
+    if (reopened) ok &= success(S(6,again,0,0));
+    if (created) ok &= success(S(6,fd,0,0));
+    result = S(483,name,0,0);
+    ok &= success(result) || (!created && error(result,2));
+    return ok;
+}
 static int entries_ok(i64 len)
 {
     int found = 0;
@@ -241,11 +280,26 @@ int main(long *ap)
         S(73,addr,16384,0);
     }
     check(ok, "480 shm growth permits shared mapping writes without SIGBUS");
+    /* MEASURED: tests/experiments/t6_shm_flag.expected. F_GETFD's retail
+     * EINVAL is recorded there only; it is not part of this flag adapter. */
+    ok = shm_flag_pair(0x202,0x200202);
+    ok &= shm_flag_pair(0x200202,0x202);
+    check(ok, "482 shm_open creates and reopens identically with the measured flag");
+    ok = error(S(482,"/op-gf6.21",0x200000,0600),2);
+    ok &= error(S(482,"/op-gf6.21",0x200002,0600),2);
+    check(ok, "482 shm_open measured flag without O_CREAT preserves missing-name ENOENT");
     /* Named shm paths occupy a separate namespace from files. */
     i64 named = S(482,"/op-gf6.21",0xa02,0600); /* O_CREAT|O_EXCL|O_RDWR */
     ok = success(named);
+    int named_created = ok;
+    i64 exclusive = S(482,"/op-gf6.21",0x200a00,0600);
+    int exclusive_created = success(exclusive);
+    check(named_created && error(exclusive,17),
+          "482 shm_open measured flag with O_EXCL preserves existing-name EEXIST");
+    if (exclusive_created) close_fd(exclusive);
     check(ok && success(S(483,"/op-gf6.21",0,0)) && error(S(483,"/op-gf6.21",0,0),2),
           "483 shm_unlink removes a named shared memory object");
-    close_fd(named); close_fd(shm); close_fd(at); close_fd(dir); close_fd(copy); close_fd(fd);
+    if (named_created) close_fd(named);
+    close_fd(shm); close_fd(at); close_fd(dir); close_fd(copy); close_fd(fd);
     return failures;
 }

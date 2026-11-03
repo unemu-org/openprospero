@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause
  * op-hdt.8: raw registry policy and persistent overlay checks in the Sony jail.
- * Expectations come solely from the owner-reviewed policy, never a console dump.
+ * Expectations use the owner-reviewed policy and cited console probe records.
  */
 #include "sce_test.h"
 typedef unsigned int uint32_t;
@@ -52,14 +52,14 @@ static int parental_numeric_denied(int op, uint32_t id, void *buf)
         result[1] == 0x5a5aa55a && result[2] == 0x2468ace0;
 }
 
-static int parental_tokens(void)
+static int nonsys_int_tokens(void)
 {
-    const u64 tokens[] = {0x17ac623a5b4a4093UL, 0x6b9c6df7f846f043UL};
-    const uint32_t values[] = {0, 9};
+    const u64 tokens[] = {0x17ac623a5b4a4093UL, 0x6b9c6df7f846f043UL, 0x12356328ecf5617bUL};
+    const uint32_t values[] = {0, 9, 18};
     int cf;
     i64 ptype = sc6(610, -1, 0, 0, 0, 0, 0, &cf);
     if (cf || ptype != 0) return 0; /* This unlisted test image is a title. */
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < sizeof tokens / sizeof tokens[0]; ++i) {
         struct { u64 before; struct sce_regmgr_int_packet p; u64 after; } b =
             {0xa5a5a5a5a5a5a5a5UL, {tokens[i], 0, 0xa5a5a5a5}, 0xa5a5a5a5a5a5a5a5UL};
         if (!call(0x19, 0, &b.p, sizeof b.p, 0) || b.p.value != values[i] ||
@@ -69,6 +69,19 @@ static int parental_tokens(void)
         b.p.selector = 1;
         if (!call(0x19, 0, &b.p, sizeof b.p, SCE_REGMGR_PRM_REGID) ||
             b.p.token != tokens[i] || b.p.selector != 1 || b.p.value != 0xa5a5a5a5 ||
+            b.before != 0xa5a5a5a5a5a5a5a5UL || b.after != b.before) return 0;
+    }
+    /* MEASURED title refusals: tests/experiments/t6_nonsys_tokens.expected. */
+    const u64 rejected[] = {
+        0x0c82671adf0eeb34UL, 0x1ac46343411b3f40UL, 0x503f69bde385a6acUL,
+        0x2d946f62aef8f878UL, 0x68436eecf1cfd447UL, 0x1be26343c3d71f40UL,
+        0x32ab6083911038b2UL, 0x1867623ad98d3b92UL, 0x29b56169422aa3ddUL
+    };
+    for (unsigned i = 0; i < sizeof rejected / sizeof rejected[0]; ++i) {
+        struct { u64 before; struct sce_regmgr_int_packet p; u64 after; } b =
+            {0xa5a5a5a5a5a5a5a5UL, {rejected[i], 0, 0xa5a5a5a5}, 0xa5a5a5a5a5a5a5a5UL};
+        if (!call(0x19, 0, &b.p, sizeof b.p, SCE_REGMGR_PRM_REGID) ||
+            b.p.token != rejected[i] || b.p.selector != 0 || b.p.value != 0xa5a5a5a5 ||
             b.before != 0xa5a5a5a5a5a5a5a5UL || b.after != b.before) return 0;
     }
     struct sce_regmgr_int_packet unknown = {0, 0, 0xa5a5a5a5};
@@ -105,7 +118,7 @@ int main(long *ap)
     struct reguser_snapshot snapshot;
     unsigned char buf[SCE_REGMGR_MAX_SIZE + 32];
     uint32_t saved[SCE_REGMGR_OVERLAY_KEYS] = {0};
-    check(parental_tokens(), "532 parental NonSys title values, selector rejection and packet guards");
+    check(nonsys_int_tokens(), "532 parental and language NonSys title values, measured refusals and packet guards");
     check(call(0x11, 0, 0, 0, 0) && call(0x11, 0, 0, 0, 0),
           "532 IsInitOK reports loaded registry store through result word");
     int ok = 1;

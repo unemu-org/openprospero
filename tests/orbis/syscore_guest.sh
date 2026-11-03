@@ -618,7 +618,7 @@ syscall:orbis::return
     probefunc == "compat11.stat" || probefunc == "compat11.lstat" || probefunc == "readlink" ||
     probefunc == "chdir" || probefunc == "unlink" || probefunc == "rename" ||
     probefunc == "rmdir" || probefunc == "truncate" || probefunc == "compat11.statfs" ||
-    probefunc == "chmod" || probefunc == "compat12.shm_open" || probefunc == "shm_unlink" ||
+    probefunc == "chmod" || probefunc == "compat12.shm_open" || probefunc == "orbis_shm_open" || probefunc == "shm_unlink" ||
     probefunc == "orbis_evf_create" || probefunc == "orbis_evf_open" ||
     probefunc == "orbis_namedobj_create" || probefunc == "dynlib_load_prx" ||
     probefunc == "ksem_open" || probefunc == "kmq_open")/ {

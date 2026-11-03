@@ -1,0 +1,21 @@
+<118>run.begin t6_nonsys_tokens
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t6_nonsys_tokens context title TMPS10054 commit {commit} package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg own-process auth unchanged ordinary-title
+<118>sce.t6_nonsys_tokens 610(-1) process-type rc 0 cf 0
+<118>sce.t6_nonsys_tokens modules rc 0 cf 0 count 31
+<118>sce.t6_nonsys_tokens module libSceRegMgr.sprx present 1 handle 39
+<118>sce.t6_nonsys_tokens resolve sceRegMgrNonSysGetInt form name rc 0 cf 0 found 1
+<118>sce.t6_nonsys_tokens result index 0 token 0c82671adf0eeb34 selector 0 rc 800d0203 errno 0 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_nonsys_tokens result index 1 token 1ac46343411b3f40 selector 0 rc 800d0203 errno 0 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_nonsys_tokens result index 2 token 503f69bde385a6ac selector 0 rc 800d0203 errno 0 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_nonsys_tokens result index 3 token 2d946f62aef8f878 selector 0 rc 800d0203 errno 0 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_nonsys_tokens result index 4 token 68436eecf1cfd447 selector 0 rc 800d0203 errno 0 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_nonsys_tokens result index 5 token 1be26343c3d71f40 selector 0 rc 800d0203 errno 0 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_nonsys_tokens result index 6 token 32ab6083911038b2 selector 0 rc 800d0203 errno 0 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_nonsys_tokens result index 7 token 1867623ad98d3b92 selector 0 rc 800d0203 errno 0 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_nonsys_tokens result index 8 token 12356328ecf5617b selector 0 rc 00000000 errno 0 guards 1 valid 1 output_unchanged 0
+<118>sce.t6_nonsys_tokens value index 8 token 12356328ecf5617b selector 0 value 18 hex 00000012
+<118>sce.t6_nonsys_tokens result index 9 token 29b56169422aa3dd selector 0 rc 800d0203 errno 0 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_nonsys_tokens done calls 10 guard_error 0
+<118>run.end t6_nonsys_tokens

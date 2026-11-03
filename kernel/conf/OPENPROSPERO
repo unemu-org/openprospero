@@ -14,6 +14,7 @@ ident		OPENPROSPERO
 
 # Already in stable/15 GENERIC (kept explicit on purpose).
 options 	COMPAT_FREEBSD11	# freebsd11_* syscalls (S06)
+options 	COMPAT_FREEBSD12	# freebsd12_shm_open behind Orbis 482 (sce_shm.c)
 options 	KDTRACE_HOOKS		# DTrace hooks; systrace providers
 options 	KDB			# Kernel debugger framework
 options 	KDB_TRACE		# Print a stack trace on panic

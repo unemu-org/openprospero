@@ -683,18 +683,51 @@ class Handler(unittest.TestCase):
             self.call(0x1b, 0, buf, 41, status)
             self.assertEqual(bytes(buf), before)
 
-    def test_other_integer_tokens_do_not_map_to_numeric_keys(self):
+    def test_other_measured_integer_tokens_keep_errors_outputs_and_log_once(self):
         import struct
         tokens = (0x1ac46343411b3f40, 0x503f69bde385a6ac, 0x2d946f62aef8f878,
                   0x0c82671adf0eeb34, 0x1be26343c3d71f40, 0x32ab6083911038b2,
-                  0x1867623ad98d3b92, 2**64-1)
+                  0x1867623ad98d3b92, 0x68436eecf1cfd447, 0x29b56169422aa3dd, 2**64-1)
         for token in tokens:
             self.setUp()
-            buf = self.buffer(16)
-            C.memmove(buf, struct.pack("<QII", token, 0, 0xa5a5a5a5), 16)
+            self.k.clear_logs()  # regmgr_log's op bit persists across reset().
+            self.k.set_identity(1, 0)
+            buf = self.buffer(48)
+            C.memmove(C.byref(buf, 16), struct.pack("<QII", token, 0, 0xa5a5a5a5), 16)
             before = bytes(buf)
-            self.call(0x19, 0, buf, 16, 0x800d0204 if token == 2**64-1 else 0x800d0203)
-            self.assertEqual(bytes(buf), before)
+            status = 0x800d0204 if token == 2**64-1 else 0x800d0203
+            for _ in range(2):
+                self.call(0x19, 0, C.byref(buf, 16), 16, status)
+                self.assertEqual(bytes(buf), before)
+                self.assertEqual(self.k.log_count(), 1)
+            output = self.buffer(12)
+            self.assertEqual(self.k.wrap_nonsys(token, 0, C.byref(output, 4)) & 0xffffffff, status)
+            self.assertEqual(self.k.get_wrapper_errno(), 0)
+            self.assertEqual(bytes(output), b'\xa5' * 12)
+            self.assertEqual(self.k.log_count(), 1)
+
+    def test_language_packet_and_wrappers_for_every_caller_without_numeric_denial(self):
+        import struct
+        for title, ptype in ((1, 0), (1, 2), (0, 0), (0, 1), (0, 2), (0, 3)):
+            with self.subTest(title=title, ptype=ptype):
+                self.setUp()
+                self.k.clear_logs()
+                self.k.set_identity(title, ptype)
+                buf = self.buffer(48)
+                C.memmove(C.byref(buf, 16), struct.pack('<QII', 0x12356328ecf5617b, 0, 0xa5a5a5a5), 16)
+                before = bytes(buf)
+                self.call(0x19, 0, C.byref(buf, 16), 16)
+                self.assertEqual(bytes(buf), before[:28] + struct.pack('<I', 18) + before[32:])
+                output = self.buffer(12)
+                self.assertEqual(self.k.wrap_nonsys(0x12356328ecf5617b, 0, C.byref(output, 4)), 0)
+                self.assertEqual(bytes(output), b'\xa5' * 4 + struct.pack('<I', 18) + b'\xa5' * 4)
+                self.assertEqual(self.k.get_wrapper_errno(), 0)
+                for initial in (0, 1):
+                    C.memset(output, 0xa5, 12)
+                    self.assertEqual(self.k.wrap_numeric(initial, 0x02020000, C.byref(output, 4)), 0)
+                    self.assertEqual(self.k.get_wrapper_errno(), 0)
+                    self.assertEqual(bytes(output), b'\xa5' * 4 + struct.pack('<I', 18) + b'\xa5' * 4)
+                self.assertEqual(self.k.log_count(), 0)
 
     def test_parental_integer_packet_only_updates_inline_word(self):
         import struct
@@ -711,7 +744,7 @@ class Handler(unittest.TestCase):
                 self.assertEqual(bytes(buf), before[:28] + struct.pack('<I', value) + before[32:])
                 self.assertEqual(self.k.log_count(), 0, 'supported calls are not unsupported')
 
-    def test_parental_integer_packet_rejects_unknown_selector_id_size_and_faults(self):
+    def test_integer_packet_rejects_unknown_selector_id_size_and_faults(self):
         import struct
         for token, selector, ident, size, writable, status in (
             (0x17ac623a5b4a4093, 1, 0, 16, 1, 0x800d0203),
@@ -722,6 +755,12 @@ class Handler(unittest.TestCase):
             (0x17ac623a5b4a4093, 0, 0, 15, 1, 0x800d0208),
             (0x17ac623a5b4a4093, 0, 0, 17, 1, 0x800d0208),
             (0x17ac623a5b4a4093, 0, 0, 16, 0, 0x800d0210),
+            (0x12356328ecf5617b, 1, 0, 16, 1, 0x800d0203),
+            (0x12356328ecf5617b, 0xffffffff, 0, 16, 1, 0x800d0203),
+            (0x12356328ecf5617b, 0, 1, 16, 1, 0x800d0203),
+            (0x12356328ecf5617b, 0, 0, 15, 1, 0x800d0208),
+            (0x12356328ecf5617b, 0, 0, 17, 1, 0x800d0208),
+            (0x12356328ecf5617b, 0, 0, 16, 0, 0x800d0210),
         ):
             self.setUp()
             self.k.set_identity(1, 0)
@@ -788,12 +827,13 @@ class Handler(unittest.TestCase):
             self.assertEqual(self.k.get_wrapper_errno(), 0)
             self.assertEqual(bytes(buf), b'\xa5' * 4)
 
-    def test_parental_alias_uses_typed_current_not_literal_or_initval(self):
+    def test_integer_aliases_use_typed_current_not_literal_or_initval(self):
         # Synthetic policy only in this temporary build: distinguish current
-        # from InitVal and from the console's 0/9. No persistent layout change.
+        # from InitVal and the console's 0/9/18. No persistent layout change.
         policy = R.from_repo(REPO)
         changed = {0x03800a00: (0x17ac623a5b4a4093, 1, 0),
-                   0x03800100: (0x6b9c6df7f846f043, 6, 9)}
+                   0x03800100: (0x6b9c6df7f846f043, 6, 9),
+                   0x02020000: (0x12356328ecf5617b, 7, 18)}
         for key in policy['keys']:
             if key['id'] in changed:
                 key['current'] = changed[key['id']][1].to_bytes(4, 'little')

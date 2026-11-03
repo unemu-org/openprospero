@@ -1056,15 +1056,207 @@ The work-area ftruncate/mmap and its SDK write never happen after that error.
 SystemService's earlier IPMI connects, event opens and `/SceShellCoreUtil`
 shm mapping succeeded (:1798-1852); the fault is not evidence of a lost init.
 
-**READ, VM boundary — Q3:** Orbis slot 482 currently forwards COMPAT12
+**READ, VM boundary — Q3 (before the adapter):** Orbis slot 482 forwarded COMPAT12
 (`kernel/sys/compat/orbis/orbis_sysent.c:552`). FreeBSD's
 `sys/kern/uipc_shm.c:1181-1183` rejects 0x200000 before namespace lookup;
 native `sys/sys/fcntl.h:134` calls that bit O_VERIFY, not an accepted shm flag.
-**ASSUMED fix direction:** an Orbis-only 482 flag adapter should implement
-the SDK-selected bit's contract and delegate named storage to native shm,
-retaining errors and existing 16-KiB ftruncate handling; no service/init bypass.
-Simply dropping the bit is not yet proven faithful: its retail meaning,
-descriptor flags, lifetime and existing-object behavior remain unmeasured.
-A targeted console comparison of 0x202/0x200202 on probe-owned shm objects
-can settle those before choosing the translation. Later dialog-service needs
-remain untested; fixing this boundary is not proof that dialogs will work.
+
+**MEASURED retail result (2026-11-03):** PS4 11.00 title TMPS10054,
+[`t6_shm_flag.expected`](../../tests/experiments/t6_shm_flag.expected):
+probe-owned create/reopen with 0x202 and 0x200202 succeed identically;
+F_GETFL is 2 (the bit is not retained), st_mode is 0x81b6, st_size is
+0 then 4096, and st_dev is 0. ftruncate(0x1000), MAP_SHARED mmap and
+munmap succeed. Missing-name 0x200000/0x200002 return ENOENT; existing-name
+O_EXCL|O_CREAT|0x200000 returns EEXIST. F_GETFD returns EINVAL in all four
+successful-fd cases; recorded only, with no fcntl change. The bit's meaning
+remains unknown, with no observable effect in these measured cases; last-close
+namespace lifetime was not measured. **Implementation (op-q8o.10):** Orbis 482
+clears only 0x200000 and delegates to the same COMPAT12 path, preserving
+other flag checks/errors, native callers and the existing 16-KiB ftruncate
+handling. Later dialog-service needs remain untested; fixing this boundary
+is not proof that dialogs will work.
+
+## Blocker 6: NonSys RegMgr tokens at trophy CreateContext
+
+**READ scope:** PS4 11.00 decrypted userspace under
+`~/ps4-abi-store/ps4/firmware/11.00/`: `system/vsh/SceShellCore.elf`
+(**C**, blocker 1's hash), `system/common/lib/libSceRegMgr.sprx` (**G**),
+and the libraries named below. Addresses are unrelocated image VAs; `.sprx`
+is omitted in the table. No retail kernel, Celeste code or trophy data read;
+research scripts/disassembly stayed outside the repository under `/private/tmp`.
+
+**MEASURED-VM:** private `celeste8/observer3.txt` under
+`/Volumes/Dane/orbkit-dev/private/`, title pid 5307: graphics initialize/clear
+are resolved at :4280/:4652; trophy CreateContext at :5200. At **3577 ms**,
+ShellCore pid **1940** reads token **0x12356328ecf5617b**, op **0x19**, ID 0,
+status **0x800d0203**, syscall errno 0 (:5216); `SceNpTrophyIpc` finishes with
+transport error 0 and the same server result (:5217), then the title syscall
+succeeds (:5218). This is the VM's unmapped-token PRM_REGID, not ENOENT.
+The title's ten refused tokens appear at :54/:218/:225/:232/:289/:367/
+:1982/:1992/:2086/:4372 (language repeats at :4138). Exit 1 is at :5992;
+the displayed final exception is the error logger's missing `/app/error_log.txt`
+(:5424-5500), so it does not independently identify the original exception.
+
+**READ, packets/selectors:** G+0x14a0, specifically +0x14c5..0x14eb, packs
+`{u64 token, u32 selector, u32 output}` (16 bytes), syscall 532/op 0x19/ID 0;
++0x150d..0x1517 copies output only on zero status. Sysmodule+0x66c0 and
+LibcInternal+0xd3840 have equivalent private wrappers. The inspected token
+readers pass selector **0**, including SystemService's common call +0x43c8.
+The observer records token bytes only, not packet +8; selector 0 is READ,
+not independently MEASURED from these captures. No additional selector found.
+
+**READ, Q1 — reached readers and their error branches:**
+
+| Token | Reader: token-load / getter-call VA | Key or use; failure behavior |
+| --- | --- | --- |
+| `0x0c82671adf0eeb34` | libSceLibcInternal +0x2ebf0 / +0x2ec00 | Optional heap initialization branch +0x2ec48 requires successful positive value or an independent preexisting flag. Failure cannot enable it through this getter; name/ID OPEN. |
+| `0x1ac46343411b3f40` | libSceSysmodule +0xe19 / +0xe29 | Alternative numeric read +0xe0d: `0x7802c000`, `DEVENV_TOOL_sce_module_dbg`; bits 0/1 set private flags, failure sets neither. |
+| `0x503f69bde385a6ac` | libSceSysmodule +0xe73 / +0xe83 | Alternative +0xe67: `0x78020500`, `DEVENV_TOOL_preload_chk_off`; flag true only for rc 0/value 1. |
+| `0x2d946f62aef8f878` | libSceSysmodule +0xebf / +0xecf | Alternative +0xeb3: `0x78020b00`, `DEVENV_TOOL_disable_sce_module_ver_chk`; flag true only for rc 0/value 1. |
+| `0x68436eecf1cfd447` | libSceLibcInternal +0x2e655 / +0x2e66c | Heap-state field +0xc becomes rc 0/value 1; failure makes it 0. Name/ID OPEN. |
+| `0x1be26343c3d71f40` | libkernel +0x2a17e / +0x2a18f | Memory carve-out selector (0x280/0x800/0x1400); failure takes no-extra-reservation path +0x2a247. Name/ID OPEN. |
+| `0x32ab6083911038b2` | libSceCommonDialog +0x1874 / +0x188b; +0x1c14 / +0x1c31 | Work-area field +0x2c override; failure retains zeroed field. Name/ID OPEN. |
+| `0x1867623ad98d3b92` | libSceCommonDialog +0x11d3 / +0x1219 | Constructor presets global +0x808d to 1; only rc 0/value 0 clears it (+0x1223). Failure retains 1. Name/ID OPEN. |
+| `0x12356328ecf5617b` | C+0x8b3865 / +0x8b387c | System language, range 0..30; negative rc propagates unchanged, no fallback. Numeric candidate `0x02020000`, `SYSTEM_language` (see limits below). |
+| `0x29b56169422aa3dd` | libSceVideoOut +0xbbd / +0xbce | Private flag at base +0x480 becomes 1 only for rc 0/value 1; failure skips it. Name/ID OPEN. |
+
+**READ, other users of these tokens:** `1be26343...` also occurs in
+libkernel_sys +0x2acee/+0x2acff, libkernel_web +0x2569e/+0x256af (same fallback),
+Sysmodule +0x1fd9/+0x1fe9 (failure skips optional library path), and VrTracker
++0xbc40d/+0xbc41d (preset 0 retained, false). `32ab6083...` also occurs in
+libSceCdlgUtilServer +0x2324/+0x233b and +0x26c4/+0x26e1 (same field/default).
+Language also occurs in libSceSystemService +0x4185/+0x43c8 (param ID 1,
+error becomes default 1 before SDK compatibility remapping), libSceNpWebApi
++0x5d5a/+0x5d6b and libSceNpWebApi2 +0xdd92/+0xdda3 (negative rc propagated),
+libSceOrbisCompat +0x3bc80/+0x3bc9e (default empty locale), and
+libScePosixForWebKit +0x270e/+0x2728 (default NULL). OrbisCompat's locale table
++0x172384 maps 0/1/18/30 to ja-JP/en-US/en-GB/uk-UA, establishing language use.
+
+**READ / ASSUMED mapping limit:** the four named numeric keys already have
+`[[key]]` entries in `runtime/policies/regmgr.toml` (language initial 0x12;
+the three DEVENV entries use markers). Sysmodule's alternate numeric branches
+identify intended settings; they do not prove a universal token/ID alias.
+The language numeric alias remains **ASSUMED** from the named key/locale
+consumers and matching retail value 18. No token table/hash crosswalk was found in
+these inspected userspace paths; the other six names/IDs remain OPEN.
+
+**READ, Q2:** T=`libSceNpTrophy.sprx`, +0x12a0 CreateContext sends method 0x90000.
+C's dispatch +0x751548 calls +0x73bf60 -> +0x809470 -> +0x7387e0 ->
++0x811b80 -> +0x7efce0; +0x7efdc5 calls language helper +0x8b3850.
+Helper +0x8b3883 returns negative getter rc unchanged; only successful values
+0..30 are stored (others give 0x80551600). Context fields +0x7c/+0x80 receive
+that language on success. Failure is preserved through +0x7efdef/+0x811c39/
++0x73887c/+0x8095ad..0x809645/+0x73bfd8; dispatch +0x751728 passes it as
+the reply status. Thus an optional/defaulting read in other modules becomes
+a mandatory language dependency here, before trophy registration or rendering.
+
+**MEASURED retail result (2026-11-03):** title TMPS10054, PS4 11.00,
+[`t6_nonsys_tokens.expected`](../../tests/experiments/t6_nonsys_tokens.expected):
+selector 0 language token `0x12356328ecf5617b` returns rc 0, value **18 (0x12)**;
+the other nine return **PRM_REGID (0x800d0203)**, errno 0, output unchanged;
+all guards intact. Probe Q3 used only the loaded G's NonSys integer getter.
+**Implementation (op-q8o.12):** the **ASSUMED** alias reads the typed current
+of `0x02020000` (`SYSTEM_language`, initial 0x12) for every caller, including
+ShellCore, without new numeric-access restrictions. Other tokens/selectors
+retain errors. Matching one value is corroboration, not proof of a universal alias.
+
+## Blocker 7: trophy registration after the owner's install decision
+
+**Scope / owner decision (2026-11-03):** this supersedes blocker 2's trophy-free
+policy: install the title's own files at console locations; original ShellCore
+may process its trophy data using its built-in implementation. No keys added or
+extracted, no decryption by us. **READ:** same 11.00 C/T/AI images as above.
+No retail kernel or Celeste npbind/nptitle/TRP contents read; userspace only.
+**MEASURED (owner report, celeste9):** CreateContext succeeds (0x20001/0x20002);
+async setup result method **0x90027** is **0x805516f9**
+(NPCOMMSIGN_NOT_FOUND), then exit 1. Trophies remain hidden by the dev-deploy
+`/var/empty` overmount. **MEASURED (tracer):** private `celeste9/observer4.txt`
+records the title's async get block at :9201 (`method 0x90027`, raw first word
+`0xa4800090027`) and the retrieved server result `0x805516f9` at :9202, then
+`exit1 rval 1` at :10902. The return PC inside ShellCore is not traced.
+
+**Q1, READ — runtime binding is separate from source promotion.** T+0x28f0
+uses setup methods 0x90026/0x90027 before registration 0x90024/0x90025.
+C+0x80cd40 builds the caller's NP title ID/secret at +0x80ce4e/+0x80ce64,
+then calls **+0x7f0190** at +0x80ce75. SetupBindInfo uses context title/service
+label (+0x58/+0x68), creates fallback NP-title metadata (+0x7f0337 ->
++0x8331e0), and asks **+0x82eff0** for the application's binding table.
+That calls **+0x82f970** (+0x82f02f), selecting by application launch class:
+classes **0/1** format `/system_data/priv/appmeta/<title-ID>/npbind.dat`
+(+0x82fa02, title ID from +0x751e70); **2/3 return success with no path**
+(+0x82f9ab..+0x82f9b1 -> +0x82fa39). +0x3e8780 supplies the class from
+Application+0x33c0 (+0x3f893a); debugger/app-home mounting assigns class 3 for
+`/hostapp/app` or `/data/app`, class 2 for its other source paths
+(+0x3dfed6..+0x3dff16, stored +0x3dfff5).
+
+**READ:** +0x82f530 treats absent/non-file binding as success/no table
+(+0x82f5ad..+0x82f5d9); an existing file is opened +0x82f5f6, parsed through
++0x82f2a0/+0x82fb80, materialized +0x8300a0 (placeholder also gives no table,
++0x82f640). Appmeta formatter: +0x82f790 (+0x82f7cc); sandbox formatter
+`%s/app0/sce_sys/npbind.dat`: +0x82f8f0 (+0x82f925), **not a fallback here**. NP-title readers separately name appmeta
+`nptitle.dat` (+0x832789) and sandbox `sce_sys/nptitle.dat` (+0x8328de).
+The title's sceNpSetNpTitleId data supplies metadata/secret for binding;
+it does not itself supply the trophy communication signature. +0x7f04d2 ->
++0x81bd30 combines metadata and optional bind table; +0x7f059f -> +0x81be20
+selects the service-label entry, verified by +0x81b950. With no bind entry,
++0x81b9d2 clears communication-ID/signature pointers. **+0x7f05b8 ->
++0x81bb20 -> +0x745d80** then rejects a NULL signature on genuine CEX
+(+0x745dc7/+0x745dcc -> **+0x745e54: 0x805516f9**); +0x7f05bf/+0x7f064c
+and +0x80ce98 preserve the error before runtime promotion. **ASSUMED current
+attribution:** the dev launch takes class 2/3's no-bind branch; a return-PC
+trace was not supplied. Merely copying appmeta cannot repair that launch class.
+
+**Q2, READ — installed state and promotion.** +0x736240 builds
+`/user/trophy/conf/<communication-ID>/`; +0x734ae0/+0x8b2af0 derive that
+component from the trophy title object. Registration +0x80d070 -> +0x7245b0
+opens **TROPHY.TRP** (+0x72469f/+0x72ce94); absence returns **0x80551626**
+(+0x72cede/+0x72cf5f), distinct from today's signature failure. Configuration
+also has `trpstat.dat` (+0x736190). Per-user paths (+0x7357c0/+0x735870) are
+`/user/home/%08x/trophy/data/<communication-ID>/{trophy.img,sealedkey}`;
+shared `.../trophy/data/sce_trop/` state has separate helpers +0x735360/+0x7353a0.
+Original promotion +0x722a00/+0x725860/+0x725d48 installs configuration, then
++0x723200/+0x72323f enumerates users. Source types **1/2 select package kind 1**,
+**3/4 filesystem kind 2** (+0x725507..+0x725550). The package source obtains
+NP-title/bind entries **0x402/0x403** (+0x86b278/+0x86b3e8 -> +0x86a8c0),
+parses them (+0x832d70/+0x82fae0); filesystem bind getters +0x8693c0/+0x8693d0
+return no objects. Thus loose type-4 promotion of an actual entry still fails
+CEX signature checking (+0x818939 -> +0x745d00 -> **+0x745d5c**), even if
+appmeta exists. Zero entries succeed without installing configuration.
+Launch mounting calls `sceNpTrophyVshPromote` **type 4** (+0x3e0152 ->
++0x722d40). RegisterContext also retries type 4 (+0x7229cd), but only for
+class **2** (+0x7228f5); classes 0/1 therefore require previously installed
+configuration. Package promotion is a binding-capable original mechanism;
+its install-time caller/IPC was **not established** in this bounded read.
+
+**Q3, READ / ASSUMED install requirements, not a validated recipe:** expose
+only the title's own original `sce_sys` files, removing the trophy overmount;
+retain `trophy/trophy00.trp` at that source. For internal installed metadata,
+place the title's `npbind.dat`, `nptitle.dat`, `param.sfo` under
+`/system_data/priv/appmeta/<title-ID>/` with those exact basenames. Runtime
+binding specifically needs npbind; nptitle/param are install metadata, not
+substitutes. +0x1313d0 classifies optional `param.json`; a full sce_sys copy
+is not established as necessary here. Do not use
+`*.encrypted`, `entry_keys`, `image_key`, `license.dat`, or invent binding data.
+Original **sceAppInstUtilAppInstallTitleDir**, AI+0x3130 -> +0x5c90 -> +0x3a0,
+sends **0x20001** to `SceAppInst` (AI+0x7dd8); ShellCore's
+`AppInstallTitleDirMain` +0xea780 has a no-app.pkg loose branch (+0xea85e),
+explicitly copies nptitle to appmeta (+0xea9a4..+0xea9d8 -> +0x130d40),
+and promotes app metadata. Its copier requests directories/files **0777**
+(+0x130ddf/+0x130e22; effective mode subject to umask), not measured retail
+modes. npbind copying and a trophy-install call are not proven on this branch.
+**sceAppInstUtilAppInstallPkg**, AI+0x3110/+0x300, sends **0x20000**; it needs
+package input, not merely a directory of files. No callable original entry
+accepting loose TRP plus bind data was established. Consequently appmeta copy,
+an installed launch class, and original configuration promotion are necessary
+separate steps; **a complete loose-title route remains OPEN**, without
+fabricating configuration/per-user storage.
+
+**READ, later storage needs:** +0x819850 generates a 96-byte sealed record via
+`/dev/sbl_srv` **0x40845301** (+0x819967 -> +0x8bab90/+0x8babc7), in a
+132-byte envelope; read +0x819460 uses **0xc0845302** (+0x8bac20/+0x8bac7a),
+producing 32 bytes, status at +0x80. The absent-record
+branch writes sealedkey with mode **0770** (+0x81998d); the existing-record
+branch initializes PFS options (+0x81990e), then calls
+**sceFsCreatePfsTrophyDataImage** (+0x819938): writable user storage and trophy
+PFS create/mount support required. sealedkey is storage state, not NP signature
+or title TRP decryption input. No new run or code change; diff check passed.

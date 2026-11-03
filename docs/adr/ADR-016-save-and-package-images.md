@@ -129,6 +129,26 @@ does not give; when the original installer path (op-q8o.3) is designed.
   retry uses for a normal launch is not established; the Celeste run records it (op-q8o.8).
   Trophies for openly supplied plaintext trophy data are the proper path, op-q8o.9.
 
+- **2026-11-03 (later), titles are installed like on a console; supersedes the trophy-free
+  amendment above (owner decision, `docs/research/t6-celeste-boot.md`, Blockers 6 and 7).**
+  The trophy-free VM was not enough: Celeste's `sceNpTrophyRegisterContext` returns
+  `0x805516f9` (`NPCOMMSIGN_NOT_FOUND`) and the game exits, and every commercial title has
+  trophies. Decision 1 gets one exception, for the owner's own content inside the VM: the
+  VM's installer places the title's own files where the console's installer puts them
+  (for example `sce_sys/npbind.dat` and `nptitle.dat` under `/system_data/priv/appmeta/<ID>/`),
+  and original Sony userspace (ShellCore) may process that content with its own built-in keys,
+  exactly as it does on a console. The project still never extracts, stores, logs, derives or
+  uses a Sony key itself, our code decrypts nothing, nothing is shipped with Sony keys, and the
+  dump's key files (`entry_keys`, `image_key`, `license.dat` and the like) are never read.
+  Keys the console's secure processor would generate for storage (trophy records at
+  `/dev/sbl_srv`) are VM-local, as for saves (decision 3). Blocker 7 shows that copying files
+  into appmeta is not enough: the dev loop's loose launch is a debugger class that ignores
+  appmeta binding, and only the package source supplies bind data to trophy promotion. The
+  owner chose the package route (op-q8o.3): our tool builds a VM-only package from the dump,
+  the original installer installs it, and the title launches as an installed title. The
+  `/var/empty` trophy overmount stays until that route installs and launches the title;
+  op-q8o.8 is superseded.
+
 ## Sources
 
 - `docs/research/s28-savedata-create.md`, `docs/research/s29-savedata-backend.md`,

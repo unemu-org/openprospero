@@ -1889,9 +1889,15 @@ status = "missing"
 nr = 482
 name = "shm_open"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1750]"   # stub @0x1750 (export QuJYZ2KVGGQ)
-class = "freebsd"
+# MEASURED PS4 11.00 title TMPS10054 (2026-11-03): tests/experiments/t6_shm_flag.expected.
+# 0x200000 has no observable effect in measured create/reopen/missing/O_EXCL cases;
+# F_GETFL is 2; clear only this bit before the existing COMPAT12 shm_open path.
+# Meaning unknown. F_GETFD EINVAL is recorded only; no fcntl behavior change.
+# docs/research/t6-celeste-boot.md Blocker 5; native callers remain unchanged.
+class = "adapter"
+proto = "int orbis_shm_open(const char *path, int flags, mode_t mode);"
 status = "partial"
-test = "tests/orbis/images/start_syscalls.c#482 COMPAT12 shm_open creates a new shm descriptor, closes it and rejects NULL"
+test = "tests/orbis/images/freebsd_files.c#482 shm_open creates and reopens identically with the measured flag"
 
 [[syscall]]
 nr = 483
@@ -2056,8 +2062,14 @@ class = "sony"
 # tokens with selector 0 return 0/9; numeric GetInt/GetIntInitVal for the two
 # corresponding keys return native EPERM without output. ASSUMED aliases to
 # 0x03800a00/0x03800100 reuse typed currents; numeric access admits only a
-# non-title ptype-2 process (existing ShellCore profile). Other token/selector
-# pairs stay errors. docs/research/t6-celeste-boot.md, 2026-11-03 implementation.
+# non-title ptype-2 process (existing ShellCore profile). Other parental selectors
+# stay errors. docs/research/t6-celeste-boot.md, 2026-11-03 implementation.
+# MEASURED title: tests/experiments/t6_nonsys_tokens.expected, selector 0:
+# language token 0x12356328ecf5617b returns 18; the other nine tokens keep PRM_REGID.
+# ASSUMED alias to typed current 0x02020000 SYSTEM_language: READ named key,
+# SystemService/locale consumers and matching value 18; Blocker 6, op-q8o.12.
+# Applies to every caller, including ShellCore. No numeric-access restriction
+# for language is measured or added; unmatched tokens/selectors remain errors.
 status = "partial"
 proto = "int orbis_regmgr_call(int op, int id, _Out_opt_ int *result, _Inout_opt_ void *value, size_t len);"
 overrides_freebsd = true

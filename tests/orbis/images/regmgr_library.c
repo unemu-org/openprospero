@@ -126,10 +126,10 @@ void ps4abi_main(void)
     }
     /* This original-library gate runs as a title: numeric parental getters
      * above must yield native EPERM, while these NonSys calls remain usable. */
-    const ps4abi_u64 tokens[] = {0x17ac623a5b4a4093UL, 0x6b9c6df7f846f043UL};
-    const unsigned values[] = {0, 9};
+    const ps4abi_u64 tokens[] = {0x17ac623a5b4a4093UL, 0x6b9c6df7f846f043UL, 0x12356328ecf5617bUL};
+    const unsigned values[] = {0, 9, 18};
     int (*nonsys_int)(ps4abi_u64, unsigned, int *) = getter[11];
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < sizeof tokens / sizeof tokens[0]; ++i) {
         fill(buf, sizeof buf);
         if (nonsys_int(tokens[i], 0, (int *)(buf + 16)) != 0 ||
             *(unsigned *)(buf + 16) != values[i] || !guards(buf, 4)) {
@@ -139,10 +139,23 @@ void ps4abi_main(void)
         if ((unsigned)nonsys_int(tokens[i], 1, (int *)(buf + 16)) != SCE_REGMGR_PRM_REGID ||
             !guards(buf, 0)) { failures++; goto done; }
     }
+    /* The other nine Blocker 6 reads remain refused with unchanged output:
+     * tests/experiments/t6_nonsys_tokens.expected, PS4 11.00 title. */
+    const ps4abi_u64 rejected_tokens[] = {
+        0x0c82671adf0eeb34UL, 0x1ac46343411b3f40UL, 0x503f69bde385a6acUL,
+        0x2d946f62aef8f878UL, 0x68436eecf1cfd447UL, 0x1be26343c3d71f40UL,
+        0x32ab6083911038b2UL, 0x1867623ad98d3b92UL, 0x29b56169422aa3ddUL
+    };
+    for (unsigned i = 0; i < sizeof rejected_tokens / sizeof rejected_tokens[0]; ++i) {
+        fill(buf, sizeof buf);
+        if ((unsigned)nonsys_int(rejected_tokens[i], 0, (int *)(buf + 16)) != SCE_REGMGR_PRM_REGID ||
+            !guards(buf, 0)) { failures++; goto done; }
+    }
     fill(buf, sizeof buf);
     if ((unsigned)nonsys_int(0, 0, (int *)(buf + 16)) != SCE_REGMGR_PRM_REGID ||
         !guards(buf, 0)) { failures++; goto done; }
     ps4abi_record("regpolicy_parental", "numeric title EPERM and NonSys 0/9 guards ok 1");
+    ps4abi_record("regpolicy_language", "NonSys 18 and nine measured PRM_REGID refusals guards ok 1");
     int (*getstr)(unsigned, void *, ps4abi_size) = getter[1];
     int (*nonsys)(ps4abi_u64, unsigned, void *, ps4abi_size) = getter[6];
     fill(buf, sizeof buf);

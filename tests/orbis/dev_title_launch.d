@@ -73,7 +73,7 @@ syscall:orbis::return
     probefunc == "compat11.stat" || probefunc == "compat11.lstat" || probefunc == "readlink" ||
     probefunc == "chdir" || probefunc == "unlink" || probefunc == "rename" ||
     probefunc == "rmdir" || probefunc == "truncate" || probefunc == "compat11.statfs" ||
-    probefunc == "chmod" || probefunc == "compat12.shm_open" || probefunc == "shm_unlink" ||
+    probefunc == "chmod" || probefunc == "compat12.shm_open" || probefunc == "orbis_shm_open" || probefunc == "shm_unlink" ||
     probefunc == "orbis_evf_create" || probefunc == "orbis_evf_open" ||
     probefunc == "orbis_namedobj_create" || probefunc == "dynlib_load_prx" ||
     probefunc == "ksem_open" || probefunc == "kmq_open")/
@@ -126,6 +126,104 @@ syscall:orbis::return
         (timestamp - launch_t0) / 1000000, pid, tid, (int)self->a0,
         copyinstr(self->a1), (int)arg0,
         (int)arg0 == 0 ? *(uint64_t *)copyin(self->a2, 8) : 0);
+}
+
+/* IPMI replies to the title's own threads, typed through orbis.ko's CTF
+ * (as tests/orbis/pad_trace.py does). A sync invoke (kinds 0x8051/0x8041)
+ * keeps its method in the wire at word 3; async requests use r->method.
+ * LIMIT: the compiler inlines ipmi_finish at several call sites (await,
+ * close, remove, control), so error completions and some results never
+ * reach this probe; a missing line or 'error 0' proves nothing. */
+syscall:orbis::entry
+/tracked[pid]/
+{
+    title_tid[tid] = 1;
+}
+
+proc:::lwp-exit
+/title_tid[tid]/
+{
+    title_tid[tid] = 0;
+}
+
+fbt::ipmi_finish:entry
+/title_tid[((struct ipmi_request *)arg0)->caller]/
+{
+    this->r = (struct ipmi_request *)arg0;
+    printf("%d ipmi-finish caller tid %d kind 0x%x method 0x%x error %d result 0x%x server %s\n",
+        (timestamp - launch_t0) / 1000000, this->r->caller, this->r->kind,
+        this->r->kind == 0x8051 || this->r->kind == 0x8041 ?
+        ((uint32_t *)this->r->wire)[3] : this->r->method,
+        (int)arg1, (uint32_t)arg2, stringof(this->r->server->name));
+}
+
+/* RegMgr (532) calls by any process while the title runs that end with a
+ * nonzero result word: op, id, status and, for the NonSys token ops 0x19 and
+ * 0x1b, the 64-bit token at the start of the value packet. */
+syscall:orbis::entry
+/probefunc == "orbis_regmgr_call" && curpsinfo->pr_jailid == $1/
+{
+    self->rm_op = (int)uregs[R_RDI]; self->rm_id = (uint32_t)uregs[R_RSI];
+    self->rm_res = uregs[R_RDX]; self->rm_val = uregs[R_R10];
+}
+
+syscall:orbis::return
+/probefunc == "orbis_regmgr_call" && self->rm_res != 0 &&
+    *(uint32_t *)copyin(self->rm_res, 4) != 0/
+{
+    printf("%d regmgr pid %d %s op 0x%x id 0x%x status 0x%x errno %d\n",
+        (timestamp - launch_t0) / 1000000, pid, execname, self->rm_op, self->rm_id,
+        *(uint32_t *)copyin(self->rm_res, 4), errno);
+}
+
+/* Separate clause: a bad value pointer (status SCE_REGMGR_COPYIN) faults
+ * only this line, not the status line above. */
+syscall:orbis::return
+/probefunc == "orbis_regmgr_call" && self->rm_res != 0 && self->rm_val != 0 &&
+    (self->rm_op == 0x19 || self->rm_op == 0x1b) &&
+    *(uint32_t *)copyin(self->rm_res, 4) != 0 &&
+    *(uint32_t *)copyin(self->rm_res, 4) != 0x800d020f/
+{
+    printf("%d regmgr pid %d token 0x%x\n", (timestamp - launch_t0) / 1000000, pid,
+        *(uint64_t *)copyin(self->rm_val, 8));
+}
+
+syscall:orbis::return
+/probefunc == "orbis_regmgr_call"/
+{
+    self->rm_res = 0; self->rm_val = 0;
+}
+
+/* Async IPMI results the title retrieves (op 0x243): struct
+ * sce_ipmi_async_get (sce_ipmi.h) has method at +0 and the result pointer
+ * at +8; the kernel writes the server's 32-bit result there. */
+syscall:orbis::entry
+/tracked[pid] && probefunc == "orbis_ipmimgr_call" && (uint32_t)uregs[R_RDI] == 0x243/
+{
+    self->ag = uregs[R_R10]; /* (op, kid, result, args, size, cookie) */
+}
+
+syscall:orbis::return
+/tracked[pid] && probefunc == "orbis_ipmimgr_call" && self->ag != 0 && errno == 0/
+{
+    this->g = (uint64_t *)copyin(self->ag, 40);
+    printf("%d pid %d tid %d ipmi-async-get raw 0x%x 0x%x 0x%x 0x%x 0x%x\n",
+        (timestamp - launch_t0) / 1000000, pid, tid, this->g[0], this->g[1],
+        this->g[2], this->g[3], this->g[4]);
+    self->agr = this->g[1];
+}
+
+syscall:orbis::return
+/tracked[pid] && probefunc == "orbis_ipmimgr_call" && self->agr != 0/
+{
+    printf("%d pid %d tid %d ipmi-async-result result 0x%x\n",
+        (timestamp - launch_t0) / 1000000, pid, tid, *(uint32_t *)copyin(self->agr, 4));
+}
+
+syscall:orbis::return
+/tracked[pid] && probefunc == "orbis_ipmimgr_call"/
+{
+    self->ag = 0; self->agr = 0;
 }
 
 orbis:::nosys

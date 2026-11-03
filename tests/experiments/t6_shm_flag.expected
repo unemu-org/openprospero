@@ -1,0 +1,88 @@
+<118>run.begin t6_shm_flag
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t6_shm_flag context title TMPS10054 commit {commit} package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg own-process auth unchanged ordinary-title
+<118>sce.t6_shm_flag call phase stamp op process-type nr 610 fd -1 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag names source fixed_probe_prefix prefix 6f705436 app_id_lookup skipped_library_ipmi A /6f705436OpShmA B /6f705436OpShmB
+<118>sce.t6_shm_flag unlink phase setup_A name /6f705436OpShmA
+<118>sce.t6_shm_flag call phase setup_A op shm_unlink nr 483 fd -1 raw 2 hex 0000000000000002 cf 1 return -1 errno 2 slot_errno 0
+<118>sce.t6_shm_flag unlink phase setup_B name /6f705436OpShmB
+<118>sce.t6_shm_flag call phase setup_B op shm_unlink nr 483 fd -1 raw 2 hex 0000000000000002 cf 1 return -1 errno 2 slot_errno 0
+<118>sce.t6_shm_flag open phase create_A_plain name /6f705436OpShmA flags 00000202 mode 0666
+<118>sce.t6_shm_flag call phase create_A_plain op shm_open nr 482 fd -1 raw 14 hex 000000000000000e cf 0 return 14 errno 0 slot_errno 0
+<118>sce.t6_shm_flag call phase create_A_plain op F_GETFL nr 92 fd 14 raw 2 hex 0000000000000002 cf 0 return 2 errno 0 slot_errno 0
+<118>sce.t6_shm_flag value phase create_A_plain F_GETFL 00000002
+<118>sce.t6_shm_flag call phase create_A_plain op F_GETFD nr 92 fd 14 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_shm_flag call phase create_A_plain op fstat nr 189 fd 14 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag stat phase create_A_plain guards 1 valid 1 layout freebsd9_11
+<118>sce.t6_shm_flag value phase create_A_plain st_mode 000081b6 st_size 0 st_dev 00000000 st_dev_nonzero 0
+<118>sce.t6_shm_flag truncate phase create_A_plain length 00001000
+<118>sce.t6_shm_flag call phase create_A_plain op ftruncate nr 480 fd 14 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag map phase create_A_plain addr NULL length 00001000 prot 3 flags MAP_SHARED offset 0
+<118>sce.t6_shm_flag call phase create_A_plain op mmap nr 477 fd 14 raw 8593489920 hex 0000000200364000 cf 0 return 8593489920 errno 0 slot_errno 0
+<118>sce.t6_shm_flag unmap phase create_A_plain addr 0000000200364000 length 00001000
+<118>sce.t6_shm_flag call phase create_A_plain op munmap nr 73 fd 14 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag open phase create_B_extra name /6f705436OpShmB flags 00200202 mode 0666
+<118>sce.t6_shm_flag call phase create_B_extra op shm_open nr 482 fd -1 raw 15 hex 000000000000000f cf 0 return 15 errno 0 slot_errno 0
+<118>sce.t6_shm_flag call phase create_B_extra op F_GETFL nr 92 fd 15 raw 2 hex 0000000000000002 cf 0 return 2 errno 0 slot_errno 0
+<118>sce.t6_shm_flag value phase create_B_extra F_GETFL 00000002
+<118>sce.t6_shm_flag call phase create_B_extra op F_GETFD nr 92 fd 15 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_shm_flag call phase create_B_extra op fstat nr 189 fd 15 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag stat phase create_B_extra guards 1 valid 1 layout freebsd9_11
+<118>sce.t6_shm_flag value phase create_B_extra st_mode 000081b6 st_size 0 st_dev 00000000 st_dev_nonzero 0
+<118>sce.t6_shm_flag truncate phase create_B_extra length 00001000
+<118>sce.t6_shm_flag call phase create_B_extra op ftruncate nr 480 fd 15 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag map phase create_B_extra addr NULL length 00001000 prot 3 flags MAP_SHARED offset 0
+<118>sce.t6_shm_flag call phase create_B_extra op mmap nr 477 fd 15 raw 8593489920 hex 0000000200364000 cf 0 return 8593489920 errno 0 slot_errno 0
+<118>sce.t6_shm_flag unmap phase create_B_extra addr 0000000200364000 length 00001000
+<118>sce.t6_shm_flag call phase create_B_extra op munmap nr 73 fd 15 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag existing phase reopen_A_extra prior_open_success 1
+<118>sce.t6_shm_flag open phase reopen_A_extra name /6f705436OpShmA flags 00200202 mode 0666
+<118>sce.t6_shm_flag call phase reopen_A_extra op shm_open nr 482 fd -1 raw 16 hex 0000000000000010 cf 0 return 16 errno 0 slot_errno 0
+<118>sce.t6_shm_flag call phase reopen_A_extra op F_GETFL nr 92 fd 16 raw 2 hex 0000000000000002 cf 0 return 2 errno 0 slot_errno 0
+<118>sce.t6_shm_flag value phase reopen_A_extra F_GETFL 00000002
+<118>sce.t6_shm_flag call phase reopen_A_extra op F_GETFD nr 92 fd 16 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_shm_flag call phase reopen_A_extra op fstat nr 189 fd 16 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag stat phase reopen_A_extra guards 1 valid 1 layout freebsd9_11
+<118>sce.t6_shm_flag value phase reopen_A_extra st_mode 000081b6 st_size 4096 st_dev 00000000 st_dev_nonzero 0
+<118>sce.t6_shm_flag truncate phase reopen_A_extra length 00001000
+<118>sce.t6_shm_flag call phase reopen_A_extra op ftruncate nr 480 fd 16 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag map phase reopen_A_extra addr NULL length 00001000 prot 3 flags MAP_SHARED offset 0
+<118>sce.t6_shm_flag call phase reopen_A_extra op mmap nr 477 fd 16 raw 8593489920 hex 0000000200364000 cf 0 return 8593489920 errno 0 slot_errno 0
+<118>sce.t6_shm_flag unmap phase reopen_A_extra addr 0000000200364000 length 00001000
+<118>sce.t6_shm_flag call phase reopen_A_extra op munmap nr 73 fd 16 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag existing phase reopen_B_plain prior_open_success 1
+<118>sce.t6_shm_flag open phase reopen_B_plain name /6f705436OpShmB flags 00000202 mode 0666
+<118>sce.t6_shm_flag call phase reopen_B_plain op shm_open nr 482 fd -1 raw 17 hex 0000000000000011 cf 0 return 17 errno 0 slot_errno 0
+<118>sce.t6_shm_flag call phase reopen_B_plain op F_GETFL nr 92 fd 17 raw 2 hex 0000000000000002 cf 0 return 2 errno 0 slot_errno 0
+<118>sce.t6_shm_flag value phase reopen_B_plain F_GETFL 00000002
+<118>sce.t6_shm_flag call phase reopen_B_plain op F_GETFD nr 92 fd 17 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_shm_flag call phase reopen_B_plain op fstat nr 189 fd 17 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag stat phase reopen_B_plain guards 1 valid 1 layout freebsd9_11
+<118>sce.t6_shm_flag value phase reopen_B_plain st_mode 000081b6 st_size 4096 st_dev 00000000 st_dev_nonzero 0
+<118>sce.t6_shm_flag truncate phase reopen_B_plain length 00001000
+<118>sce.t6_shm_flag call phase reopen_B_plain op ftruncate nr 480 fd 17 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag map phase reopen_B_plain addr NULL length 00001000 prot 3 flags MAP_SHARED offset 0
+<118>sce.t6_shm_flag call phase reopen_B_plain op mmap nr 477 fd 17 raw 8593489920 hex 0000000200364000 cf 0 return 8593489920 errno 0 slot_errno 0
+<118>sce.t6_shm_flag unmap phase reopen_B_plain addr 0000000200364000 length 00001000
+<118>sce.t6_shm_flag call phase reopen_B_plain op munmap nr 73 fd 17 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag unlink phase missing_A_1 name /6f705436OpShmA
+<118>sce.t6_shm_flag call phase missing_A_1 op shm_unlink nr 483 fd -1 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag open phase missing_A_extra name /6f705436OpShmA flags 00200000 mode 0666
+<118>sce.t6_shm_flag call phase missing_A_extra op shm_open nr 482 fd -1 raw 2 hex 0000000000000002 cf 1 return -1 errno 2 slot_errno 0
+<118>sce.t6_shm_flag unlink phase missing_A_2 name /6f705436OpShmA
+<118>sce.t6_shm_flag call phase missing_A_2 op shm_unlink nr 483 fd -1 raw 2 hex 0000000000000002 cf 1 return -1 errno 2 slot_errno 0
+<118>sce.t6_shm_flag open phase missing_A_extra_rdwr name /6f705436OpShmA flags 00200002 mode 0666
+<118>sce.t6_shm_flag call phase missing_A_extra_rdwr op shm_open nr 482 fd -1 raw 2 hex 0000000000000002 cf 1 return -1 errno 2 slot_errno 0
+<118>sce.t6_shm_flag open phase existing_B_excl_extra name /6f705436OpShmB flags 00200a00 mode 0666
+<118>sce.t6_shm_flag call phase existing_B_excl_extra op shm_open nr 482 fd -1 raw 17 hex 0000000000000011 cf 1 return -1 errno 17 slot_errno 0
+<118>sce.t6_shm_flag call phase cleanup op close nr 6 fd 14 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag call phase cleanup op close nr 6 fd 15 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag call phase cleanup op close nr 6 fd 16 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag call phase cleanup op close nr 6 fd 17 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag unlink phase final_A name /6f705436OpShmA
+<118>sce.t6_shm_flag call phase final_A op shm_unlink nr 483 fd -1 raw 2 hex 0000000000000002 cf 1 return -1 errno 2 slot_errno 0
+<118>sce.t6_shm_flag unlink phase final_B name /6f705436OpShmB
+<118>sce.t6_shm_flag call phase final_B op shm_unlink nr 483 fd -1 raw 0 hex 0000000000000000 cf 0 return 0 errno 0 slot_errno 0
+<118>sce.t6_shm_flag done matrix_complete 1 guard_error 0 unmap_error 0 cleanup_error 0
+<118>run.end t6_shm_flag
