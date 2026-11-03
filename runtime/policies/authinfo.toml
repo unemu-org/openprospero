@@ -67,6 +67,14 @@ ptype = 2
 source = "fixture:tests/experiments/t2_authinfo_shellui.expected#sce.uiauth SceShellUI pid 195 587+sce.uiauth SceShellUI pid 195 610"
 
 [[binary]]
+path = "/system/vsh/app/NPXS22010/eboot.bin"
+authid = "0x380000000000001c"
+caps = ["0x40001c0000000000", "0x850000000000ff00", "0x0", "0x0"]
+attrs = ["0x4000400080000000", "0x8000000000000000", "0x800000000000001", "0xf0000000ffff4000"]
+ptype = 2
+source = "fixture:tests/experiments/t6_authinfo_cdlg.expected#SceCdlgApp pid 66 587+SceCdlgApp pid 66 610+SceCdlgApp pid 66 appinfo"
+
+[[binary]]
 path = "/system/sys/SceSysCore.elf"
 authid = "0x3800000000000007"
 caps = ["0x40001c0000000000", "0x800000000000ff00", "0x0", "0x0"]

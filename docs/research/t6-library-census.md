@@ -246,3 +246,31 @@ the kernel build remains unverified. Diagnostic log:
 GoldHEN host process, `netcontrol(-1, 0x10000012, buffer, 160)` with selector 1 returns 0; the
 buffer comes back zero except +8 = 1 and +144 = 0x2d. The policy facility exists and answers a
 read; the daemon's SET returning 0 on retail stays ASSUMED (not measured from that context).
+
+
+## NPXS22010 (op-q8o.20)
+
+`t6_authinfo_cdlg.c` reads SceCdlgApp and SceShellUI with S27's 587/610/appinfo records;
+the retail record and the active policy row are described at the end of this section.
+Private `retail-boot-20261030-1607/after/ps4-klog-20261030-160935.log:517-578` confirms
+NPXS22010, appType `0x7`, root `/mnt/sandbox/NPXS22010_000`, backing image
+`/system/vsh/app/NPXS22010/eboot.bin`, pid `0x42` (66), then suspension;
+`t2_syscore_threads.expected` names pid 66 SceCdlgApp. These identify the retail target,
+not its authinfo, 610 ptype or 612 flags. Private `celeste9/observer4.txt` never names
+NPXS22010 or SceCdlgApp: pid 5814's identity remains unconfirmed without its backing
+exec path or same-PID appinfo. It executes `/app0/eboot.bin` with `libkernel.sprx`
+(:8327-8334), while 610 returns 2 (:8373). Lines 8737-8797 establish the fatal path:
+`/app0/sce_module/libSceFios2.prx` fails with ENOENT (2), Sysmodule reports fatal load
+error `0x80020002`, diagnostic `mdbg_service` op 3 returns ENOSYS (78), then SIGILL (4)
+terminates the process inside the mapped libSceSysmodule. Besides measuring the profile,
+check `/app0` sandbox/module staging and Fios2 selection; the trace does not prove a
+profile row alone fixes dialogs or that diagnostic ENOSYS caused the signal. Dialog
+open/close still needs a later run; no VM or console run was performed here.
+
+**MEASURED (2026-11-03, `tests/experiments/t6_authinfo_cdlg.expected`):** right after a reboot,
+SceCdlgApp runs as pid 66 with authid `0x380000000000001c`, caps `0x40001c0000000000` /
+`0x850000000000ff00`, attrs `0x4000400080000000`, `0x8000000000000000`,
+`0x800000000000001`, `0xf0000000ffff4000` (attrs[2] differs from ShellUI's
+`0x400000000000001`; the words match NPXS21020) and 610 ptype 2; appinfo names NPXS22010 (appType 7).
+It was not running in an earlier run after title launches. `runtime/policies/authinfo.toml` now has
+its row (612 proc type flags unmeasured, default 0).
