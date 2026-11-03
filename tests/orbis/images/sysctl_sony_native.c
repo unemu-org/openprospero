@@ -59,5 +59,21 @@ int main(long *ap)
     rc = sc6(202, (i64)mib, 3, 0, (i64)&len, 0, 0, &f);
     threads &= !f && rc == 0 && len > 0 && len % 1088 == 0;
     out(threads ? "ok   native thread nodes 17/24 retain 1088-byte records\n" : "FAIL native thread nodes\n");
-    return !found || !named || !isolated || !auxv || !threads;
+    /* OPENPROSPERO MAXCPU=1024: native sizeof(cpuset_t) remains 128 bytes. */
+    const char cpuset_name[] = "kern.sched.cpusetsize";
+    int lookup[] = {0, 3}, oid[24], cpuset_size = -1;
+    len = sizeof(oid);
+    rc = sc6(202, (i64)lookup, 2, (i64)oid, (i64)&len,
+             (i64)cpuset_name, sizeof(cpuset_name) - 1, &f);
+    int native_cpuset = !f && rc == 0 && len >= 8 && len <= sizeof(oid) &&
+                        len % 4 == 0 && !(len == 8 && oid[0] == 1 && oid[1] == 0x5343450b);
+    if (native_cpuset) {
+        int count = len / 4;
+        len = sizeof(cpuset_size);
+        rc = sc6(202, (i64)oid, count, (i64)&cpuset_size, (i64)&len, 0, 0, &f);
+        native_cpuset = !f && rc == 0 && len == 4 && cpuset_size == 128;
+    }
+    out(native_cpuset ? "ok   native kern.sched.cpusetsize remains 128 bytes\n" :
+                        "FAIL native cpusetsize\n");
+    return !found || !named || !isolated || !auxv || !threads || !native_cpuset;
 }

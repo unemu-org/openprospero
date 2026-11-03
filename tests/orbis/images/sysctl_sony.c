@@ -122,6 +122,35 @@ static int next_oid(int op, const int *cursor, int count, const int *want, int w
     return value(meta, count + 2, (const unsigned char *)want, want_count * 4);
 }
 
+static void cpusetsize(void)
+{
+    const int mib[] = {1, 0x5343450b}, before[] = {1, 0x5343450a};
+    const int want = 8;
+    int f, ok = 1, malformed[] = {1, 0x5343450b, 0};
+    u64 len;
+    i64 rc;
+    check(round_trip("kern.sched.cpusetsize", mib, 2,
+                     (const unsigned char *)&want, 4, 0x80040002, 'I', 0),
+          "cpusetsize name2oid/value/size/short-buffer/metadata round trip is int 8");
+    check(value(mib, 2, (const unsigned char *)&want, 4),
+          "cpusetsize private MIB reads int 8");
+    for (int op = 2; op <= 7; op += 5)
+        ok &= next_oid(op, before, 2, mib, 2);
+    check(ok, "cpusetsize next/nextnoskip includes private leaf");
+    ok = 1;
+    for (int mode = 0; mode < 3; mode++) {
+        int old = -1;
+        len = sizeof(old);
+        rc = sc6(202, (i64)mib, 2, (i64)&old, (i64)&len,
+                 mode == 2 ? 0 : (i64)&want, mode == 1 ? 0 : 4, &f);
+        ok &= f && rc == 1 && len == 4 && old == -1;
+    }
+    check(ok, "cpusetsize writes reject EPERM without changing output");
+    len = 4;
+    rc = read_mib(malformed, 3, 0, &len, &f);
+    check(f && rc == EINVAL, "cpusetsize malformed descendant rejects EINVAL");
+}
+
 /* kern.rng_pseudo (op-mol.4): READ 11.00 callers read 64 bytes by name.
  * Fresh bytes per read; short buffers get that many bytes without ENOMEM. */
 /* MEASURED s02_budget B1; READ libkernel 0x1915c requests eight bytes. */
@@ -422,6 +451,7 @@ int main(long *ap)
     check(configured_flexible(ap[0] == 6), "ConfiguredFlexibleMemorySize name2oid then uint64 read matches profile");
     available_flexible(ap[0] == 6);
     check(rng_pseudo(), "kern.rng_pseudo name2oid, name/oidfmt/next, 64-byte reads differ");
+    cpusetsize();
     bootmode();
     const char *unknown[] = {"kern.proc.ptc", "vm.ps4dev.trcmem_total", "vm.ps4dev.trcmem_avail"};
     for (int i = 0; i < 3; i++) {

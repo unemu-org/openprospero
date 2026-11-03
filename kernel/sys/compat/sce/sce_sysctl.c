@@ -130,6 +130,9 @@ static const struct sce_sysctl_oid {
 	const char *fmt;
 	const char *descr;
 } sce_sysctl_oids[] = {
+	{ { CTL_KERN, SCE_KERN_SCHED_CPUSETSIZE }, 2,
+	    "kern.sched.cpusetsize", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "I", "Orbis affinity set size (MEASURED 8; 4 bytes)" },
 	{ { CTL_VM, SCE_VM_MLOCK_TOTAL }, 2,
 	    "vm.budgets.mlock_total", CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "QU", "Orbis configured flexible memory budget (8 bytes)" },
@@ -708,6 +711,20 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 			value -= sa->flex_charged;
 		sx_sunlock(&sa->lock);
 		return (sce_sysctl_out(uap, &value, sizeof(value)));
+	}
+	/* MEASURED-CONSOLE tests/experiments/t6_cpusetsize.expected: retail
+	 * 11.00 answers int 8 (kern.smp.cpus 8). READ libkernel 11.00 caches it;
+	 * its affinity setter builds a 16-byte set, returns ERANGE without a
+	 * syscall above 16 and needs zero bytes beyond the size below it.
+	 * FreeBSD 15's native 128 broke every title affinity setter.
+	 * Shadow only Orbis name2oid/read dispatch; the native leaf is unchanged. */
+	if (name[0] == CTL_KERN && name[1] == SCE_KERN_SCHED_CPUSETSIZE) {
+		if (uap->new != NULL || uap->newlen != 0)
+			return (EPERM);
+		if (uap->namelen != 2)
+			return (EINVAL);
+		val = 8;
+		return (sce_sysctl_out(uap, &val, sizeof(val)));
 	}
 	/* Other writes retain native jail/privilege checks. */
 	if (uap->new != NULL || uap->newlen != 0)

@@ -493,6 +493,30 @@ class SonySysctl(unittest.TestCase):
         self.assertGreater(self.lib.rng_drawn(), 0)
         self.assertEqual(self.lib.delegated(), 0)
 
+    def test_cpusetsize_private_value_and_readonly_dispatch(self):
+        mib = [1, 0x5343450b]
+        want = (8).to_bytes(4, 'little')
+        # By-name reads use name2oid followed by the returned private MIB.
+        rc, n, buf = self.invoke([0, 3], new=b'kern.sched.cpusetsize')
+        self.assertEqual((rc, n), (0, 8))
+        resolved = list((C.c_int * 2).from_buffer_copy(buf[:n]))
+        self.assertEqual(resolved, mib)
+        self.assert_output(resolved, want)
+        self.assert_output(mib, want)
+        for title in (0, 1):
+            self.lib.set_title(title)
+            for shape in (mib, mib + [0]):
+                for new, size in ((b'abcd', 4), (b'', 0), (None, 4)):
+                    rc, n, buf = self.invoke(shape, new=new, newlen=size)
+                    self.assertEqual((rc, n, buf[:4]),
+                                     (errno.EPERM, 80, b'\xa5' * 4))
+            self.assertEqual(self.invoke(mib + [0])[0], errno.EINVAL)
+            name = (C.c_int * 2)(*mib)
+            self.assertEqual(self.lib.call(C.byref(Args(name, 2, None, None, 1, 4))),
+                             errno.EPERM)
+            self.assert_output(mib, want)
+        self.assertEqual(self.lib.delegated(), 0)
+
     def test_title_idps_read_is_sigsys(self):
         # MEASURED (m3_authinfo.app.expected A4): name2oid works, a title's read dies by SIGSYS.
         self.lib.set_title(1)
@@ -529,6 +553,7 @@ class SonySysctl(unittest.TestCase):
                            (b'kern.sdk_version', bytes.fromhex('0100000001454353')),
                            (b'machdep.idps', bytes.fromhex('0700000002454353')),
                            (b'kern.rng_pseudo', bytes.fromhex('0100000003454353')),
+                           (b'kern.sched.cpusetsize', bytes.fromhex('010000000b454353')),
                            (b'kern.backup_restore_mode', bytes.fromhex('0100000004454353')),
                            (b'kern.init_safe_mode', bytes.fromhex('0100000005454353')),
                            (b'machdep.curr_manumode', bytes.fromhex('0700000006454353'))):
@@ -543,7 +568,7 @@ class SonySysctl(unittest.TestCase):
         for name in (b'kern.proc.env', b'kern.proc.sigtramp'):
             for suffix in (b'', b'.\0'):
                 self.assertEqual(self.invoke([0, 3], new=name+suffix)[0], errno.ENOENT)
-        for name in (b'machdep.tsc_freq', b'kern.smp.cpus', b'kern.sched.cpusetsize',
+        for name in (b'machdep.tsc_freq', b'kern.smp.cpus',
                      b'kern.sdk_version.extra', b'unknown', b'', b'x'*1024):
             self.assertEqual(self.invoke([0, 3], new=name)[0], 1234)
 
@@ -568,6 +593,8 @@ class SonySysctl(unittest.TestCase):
                  b'Orbis console IDPS (16 bytes; retail CEX product code)'),
                 (b'kern.rng_pseudo', [1, 0x53434503], 5, b'S', 64,
                  b'Orbis pseudo-random bytes (up to 64 per read)'),
+                (b'kern.sched.cpusetsize', [1, 0x5343450b], 2, b'I', 4,
+                 b'Orbis affinity set size (MEASURED 8; 4 bytes)'),
                 (b'kern.backup_restore_mode', [1, 0x53434504], 2, b'I', 4,
                  b'Orbis normal boot: no backup/restore (ASSUMED; 4 bytes)'),
                 (b'kern.init_safe_mode', [1, 0x53434505], 2, b'I', 4,
@@ -601,6 +628,7 @@ class SonySysctl(unittest.TestCase):
         for op in (1, 4, 5, 6):
             for mib in ([1, 14, 35, 10, 0], [1, 14, 41, 10], [1, 0x53434501, 0],
                         [7, 0x53434502, 0], [1, 0x53434503, 0],
+                        [1, 0x5343450b, 0],
                         [1, 0x53434504, 0], [1, 0x53434505, 0], [7, 0x53434506, 0]):
                 self.assertEqual(self.invoke([0, op]+mib)[0], errno.EINVAL)
             for mib in ([], [1], [1, 14], [6, 7]):
@@ -610,7 +638,8 @@ class SonySysctl(unittest.TestCase):
         leaves = [[1, 14, n] for n in (34, 35, 36, 41, 42)] + [[1, 20], [1, 0x53434501],
                                                               [1, 0x53434503],
                                                               [1, 0x53434504],
-                                                              [1, 0x53434505], [2, 0x53434509], [2, 0x5343450a], [6, 7],
+                                                              [1, 0x53434505], [1, 0x5343450b],
+                                                              [2, 0x53434509], [2, 0x5343450a], [6, 7],
                                                               [7, 1075], [7, 1076], [7, 0x53434502],
                                                               [7, 0x53434506],
                                                               *[[7, 0x53434507, 0, i] for i in range(3)],
@@ -637,6 +666,8 @@ class SonySysctl(unittest.TestCase):
             self.assertEqual(self.invoke([0, op, 1, 0x53434504],
                                          data=bytes.fromhex('0100000005454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 1, 0x53434505],
+                                         data=bytes.fromhex('010000000b454353'))[0], 0)
+            self.assertEqual(self.invoke([0, op, 1, 0x5343450b],
                                          data=bytes.fromhex('0200000009454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 2, 0x53434509],
                                          data=bytes.fromhex('020000000a454353'))[0], 0)

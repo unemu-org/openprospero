@@ -1272,3 +1272,532 @@ Celeste prints `CELESTE : 1.3.0.0`, `BEGIN LOAD`, `GFX LOAD: 26186ms`,
 through `scePlayStation4.prx` (`DrawIndexedPrimitives`) in no-draw mode. The
 next failure is FMOD initialization (`FMOD Failed: ERR_INTERNAL` in
 `Celeste.Audio.Init`), recorded as Blocker 8 (op-q8o.24).
+
+## Blocker 8: FMOD initialization
+
+2026-11-03, `op-q8o.24`, branch `t6/fmod`. **READ:** decrypted Sony 11.00
+**userspace**, and the title FMOD libraries' import tables/dynamic symbol names
+only. No FMOD/title instructions, retail Sony kernel, or keys were read.
+Private analysis remains under `/private/tmp/op-fmod24/`; no Sony bytes or
+instruction listings are added here. No VM/console run, kernel change, commit,
+or Beads mutation. The explicitly requested `bd show op-q8o.24` failed opening
+the shared Dolt database `LOCK` with `operation not permitted`; issue context
+here comes from the owner's task, not an opened live bead.
+
+### Finding: the six method results are already visible
+
+**READ + MEASURED:** the supplied sequence establishes successful AudioOut
+port setup followed by Mbus/AudioOut cleanup. The proposed hidden reply-error
+explanation is ruled out for these six calls: **all six request zero output
+descriptors**. Their per-call status is the IPMI **method-result word**, which
+the existing `ipmi-finish ... result` line already prints. There is no additional
+reply status or returned handle to decode for them.
+
+**READ:** `tests/orbis/dev_title_launch.d`'s `ipmi_finish` probe prints argument
+2. `sce_ipmi.c:ipmi_reply()` passes `sce_ipmi_reply.result` to that argument;
+`ipmi_finish()` stores it in `r->result`; `ipmi_invoke()` copies it to
+`sce_ipmi_invoke.result`. Thus the captured `error 0 result 0x0` includes a
+**zero service-method result**, not just syscall/transport success. This applies
+to the lines actually captured: the probe's documented inlining limitation
+means that missing lines do not establish success for other calls.
+
+**ASSUMED / unresolved:** a local library validation, a failed Sony API without
+a failed syscall, or a decision based on shared port/routing state could still
+cause FMOD to clean up. The capture does not identify the first failed original
+API return. No evidence-backed kernel fix can yet be selected; none is
+implemented here.
+
+### READ sources and address convention
+
+Sony paths are relative to `~/ps4-abi-store/ps4/firmware/11.00/`. Addresses are
+image-relative VAs; for audiod's usual mapping add `0x400000` to D
+(D+0xf9a0 is 0x40f9a0).
+
+| Alias | Image | SHA-256 |
+| --- | --- | --- |
+| A | `system/common/lib/libSceAudioOut.sprx` | `a367a6357d02b4b4fbf8cc3838b2fa3f40b42556de7a5fe11235f5e507ff4285` |
+| B | `system/common/lib/libSceAudio3d.sprx` | `3e9b1ffaab785ca7bb7def199b93215ee1e6638c241f3ab859db9e07fe2615b8` |
+| M | `system/common/lib/libSceMbus.sprx` | `eaf76f448f5475f9babffc197da72b9b8ac0558c6bc6ed4014cd7bc58c1bb61b` |
+| P | `system/common/lib/libSceIpmi.sprx` | `e822682e289111cf87e903042cfb8b27cf94b0fa61cdd3867c6d4d3be4f9f743` |
+| J | `system/common/lib/libSceAjm.sprx` | `c7907c95d4f1011240fd37715897a7f6e0223a8e9166434483155d60176478e3` |
+| D | `system/sys/orbis_audiod.elf` | `ffc1ac42df788b2a4ad7f92a7853af0334112d3ee7a375769978fc18d27f95ec` |
+
+**READ:** import identities use OrbAtlas's
+`external/ps4libdoc/known-names.json` and export inventories; dynamic relocations
+independently identify the Sony clients' import trampolines. For title images,
+the reader seeks only to SELF/ELF headers and `PT_SCE_DYNLIBDATA` metadata,
+without reading their code segments.
+
+### READ: FMOD import inventory
+
+Source: `/Volumes/Dane/PS4/CUSA11302/{libfmod,libfmodstudio}.prx`, import
+metadata only. These are **capabilities**, not proof that each function runs
+during initialization. `libfmod.prx` directly imports 37 Sony audio/AJM functions:
+
+| Import library | Imported functions |
+| --- | --- |
+| `libSceAudioOut` (6) | `sceAudioOutInit`, `sceAudioOutOpen`, `sceAudioOutClose`, `sceAudioOutGetPortState`, `sceAudioOutOutputs`, `sceAudioOutSetVolume` |
+| `libSceAudio3d` (15) | `sceAudio3dInitialize`, `sceAudio3dTerminate`, `sceAudio3dPortOpen`, `sceAudio3dPortClose`, `sceAudio3dPortAdvance`, `sceAudio3dPortPush`, `sceAudio3dPortGetQueueLevel`, `sceAudio3dPortSetAttribute`, `sceAudio3dObjectReserve`, `sceAudio3dObjectUnreserve`, `sceAudio3dObjectSetAttributes`, `sceAudio3dBedWrite`, `sceAudio3dAudioOutOpen`, `sceAudio3dAudioOutClose`, `sceAudio3dAudioOutOutputs` |
+| `libSceAjm` (11) | `sceAjmInitialize`, `sceAjmFinalize`, `sceAjmModuleRegister`, `sceAjmModuleUnregister`, `sceAjmInstanceCreate`, `sceAjmInstanceDestroy`, `sceAjmBatchJobControlBufferRa`, `sceAjmBatchJobRunBufferRa`, `sceAjmBatchStartBuffer`, `sceAjmBatchWait`, `sceAjmBatchErrorDump` |
+| `libSceAudioIn` (5) | `sceAudioInOpen`, `sceAudioInHqOpen`, `sceAudioInClose`, `sceAudioInInput`, `sceAudioInGetSilentState` |
+
+**READ:** neither FMOD module directly imports `libSceMbus`, `libSceAudioOut2`,
+or `sceAudioOut2*`. `libfmodstudio.prx` has no direct audio/AJM imports: its
+import libraries are `libfmod`, `libkernel`, `libc`, and `libSceNet`. This bounded
+inventory does not exclude runtime lookup or establish FMOD's selected backend.
+
+**READ:** A imports Mbus, including `sceMbusInit`, `sceMbusAddHandleByUserId`,
+`sceMbusRemoveHandle`, `sceMbusAcquireControlWithState2`, and routing/status
+helpers. B imports A's `sceAudioOutInit/Open/Close/Output` and
+`sceAudioOutA3dInit/Control/Exit`. These indirect dependencies explain the Mbus
+traffic without an FMOD Mbus import; the Audio3d AudioOut exports do not identify
+a separate AudioOut2 service.
+
+### MEASURED: exact interval
+
+Source: private `/Volumes/Dane/orbkit-dev/private/celeste11/observer4.txt`, PID
+**7299**, TID **102167**. Line numbers refer to that existing file.
+
+| Time (ms) / lines | Observation |
+| --- | --- |
+| 39417–39421 / 3415–3416 | Resolves `FMOD_Studio_System_Create` and `FMOD_Studio_System_Initialize`; Initialize resolves to 0x847f66d70. No FMOD instructions inspected. |
+| 39424 / 3419–3421 | `/dev/ajm` opens as fd 19; module 1 registration: ioctl rc 0, AJM result 0. |
+| 39425 / 3422–3423 | Audio `0x12340001`, `0x12340002`, both completion error 0 / method result 0. |
+| 39426 / 3424 | Mbus `0xce110007`, error 0 / method result 0. |
+| 39497 / 3440–3442 | Mbus `0xce11000a`, then Audio `0x12340003`, `0x12340006`, all error 0 / method result 0. Add-to-remove gap is 71 ms at this trace's resolution. |
+| 39510 / 3448–3450 | Module 1 unregister result 0; AJM finalize ioctl succeeds. |
+| 39599–39606 / 3475–3509 | Exception text reports `FMOD Failed: ERR_INTERNAL`, including `Celeste.Audio.Init`. |
+| 39614 / 3607 | Process exits with value 1. |
+
+**MEASURED limitation:** no failed syscall is recorded on this thread between
+the AJM open and its initialization cleanup. Later finalization failures are a
+different interval. The observer does not print every successful syscall, the
+AudioOut handle/parameters, shared state, or Sony API returns. The gap alone
+does not prove a timeout or identify a waiting function.
+
+### READ: client methods and reply layout
+
+All six use P's descriptor-form `ClientImpl::invokeSyncMethod` (P+0xb30),
+vtable slot +0x58. P+0xb85..0xb98 passes **mode 1** to P+0x46c0. The 48-byte
+invoke record contains u32 method +0, input count +4, output count +8,
+padding +12, input-descriptor pointer +16, output-descriptor pointer +24,
+**method-result pointer +32**, mode +40. Input descriptors are
+`{u64 data, u64 size}`. The separate outer result pointer is syscall argument
+2, not invoke +32. Syscall return/errno is a third layer. These layouts agree
+with `sce_ipmi.h` and `ipmi_invoke()`'s separate copyouts.
+
+| Method | Original client and request | Reply and role |
+| --- | --- | --- |
+| `0x12340001` | A+0x4990 → +0x7140; literal +0x7184. Called by port allocator +0x3a41. Input 8 bytes: `{u32 port/channel, u32 pid}`. | Output count **0**; i32 method status at invoke +32 (A's stack slot `rbp-0x24`, read +0x719a). Prepare daemon port bookkeeping; no returned handle. |
+| `0x12340002` | A+0x49b0 → +0x71c0; literal +0x7204. Called +0x3a96 after creating port PCM shm. Same input. | Output count **0**; i32 method status, read +0x721a. Map/register PCM and update shared state. |
+| `0x12340003` | A+0x49d0 → +0x7240; literal +0x7284. Close calls it +0x3c64. Same input. | Output count **0**; i32 method status, read +0x729a. Stop/release active port. |
+| `0x12340006` | A+0x4a30 → +0x73c0; literal +0x7404. Close calls it +0x3ca6 after unmapping. Same input. | Output count **0**; i32 method status, read +0x741a. Clear port metadata/release unused process state. |
+| `0xce110007` | `sceMbusAddHandleByUserId`, M+0x3760 → +0x750; literal +0x7a7. A calls export +0x7a8. Input 28 bytes: bus/kind +0, **supplied handle +4**, user +8, type +12, index +16, module +20, PID +24. | Output count **0**; i32 method status at invoke +32 (M's stack slot `rbp-0x34`, read +0x7c5). Register an existing handle, not allocate a returned handle. |
+| `0xce11000a` | `sceMbusRemoveHandle`, M+0x3880 → +0x930; literal +0x972. A close calls it +0xaec. Input 12 bytes: bus/kind +0, handle +4, PID +8. | Output count **0**; i32 method status, read M+0x98d. Remove handle. |
+
+**READ:** A+0x78a..0x7a8 constructs
+`0x20000000 | (type << 16) | channel` locally, registers it with Mbus, then
+returns it at +0x7cb. Negative Mbus registration would close the port at
++0x7df; the captured registration result is zero. Ordinary `sceAudioOutClose`,
+A+0xa80 → +0xa90, removes Mbus at +0xaec and calls +0x3b90. That helper
+issues `.03`, unmaps, then issues `.06` (+0x3c64/+0x3c86/+0x3ca6). The
+capture matches normal close, rather than initialization queries with unknown
+payloads.
+
+### READ: audiod handlers, errors, and VM boundaries
+
+D+0x2aa50 dispatches `method - 0x12340000` through D+0x6c910. Handlers put
+their result into the method-result argument of the session responder at
+D+0x2afd5..0x2afff. P+0x3a60 → +0x4790 serializes it as
+`sce_ipmi_reply.result` at **server reply record +0**, count +4, descriptor
+pointer +8, mode +16 (operation 0x232). The record's +0 is the method-result
+integer, not an unseen output-buffer field.
+
+| Method | D dispatch → implementation | Error paths and boundary |
+| --- | --- | --- |
+| `.01` | +0x2aacb → +0x28d80 → +0xf990 → +0x15460 | Ensures a process entry under the daemon mutex. Allocation failure at +0x154da gives `0x8026000d`, but **+0xf999 discards that result and returns 0**. No device ioctl/sysctl or secondary error payload. A missing entry can fail the next call. |
+| `.02` | +0x2aae0 → +0x28d90 → +0xf9a0 | Formats `/shm_<pid>_<port>_A`, maps via +0xf2e0, registers +0x15500, updates state +0x1c810. Mapping failure gives **0x80260010** at +0xfa69. +0x1c810 propagates missing-process **0x80260003** from +0x155e0; +0xfa4d preserves it. Otherwise state calculation returns 0 at +0x1c8ed. Both errors would appear in the captured method-result word, which is zero. |
+| `.03` | +0x2aaf5 → +0x28da0 → +0xfaa0 | Locks with retry, finds process, checks active-port field +0x324, clears activity and tears down via +0x15690/+0x156b0. Default failure **-1** at +0xfb29; successful active-port cleanup returns 0. No output-device open or extra payload. |
+| `.06` | +0x2ab34 → +0x28dd0 → +0xfbb0 | Lookup at +0xfbe2; success clears port fields and calls +0x15620 to release unused process state. Returns lookup status, including **0x80260003** if missing. Captured zero is normal cleanup. |
+
+**READ:** D+0xf2e0 performs `shm_open` +0xf313, `fstat` +0xf32c,
+shared read/write `mmap` +0xf34f, unlink +0xf379. These execute in **audiod**,
+not FMOD's thread. The prior 16-KiB shm correction is in
+[t2-ajm-boot.md](t2-ajm-boot.md); successful `.02` and later cleanup do not
+match that earlier audiod crash/ESRCH sequence.
+
+**READ:** D+0x1c810's channel switch uses table +0x97370: channels 0–7 use
++0x1bb80, 9–12 +0x1c140, 13–16 +0x1c200, 17–20 +0x1c340, and 21 +0x1c430.
+These calculate **shared state**, including connection/mute/focus/routing
+decisions, rather than IPMI error payloads. For example +0x1be51..0x1be71
+writes flags at row +0x74, channel count at +0x78, generation at +0x88;
++0x1c140..0x1c1e4 consults per-process connection state and writes flags/counter.
+A's `sceAudioOutGetPortState` (+0x2d90) reads these flags (+0x2e53 and other
+channel cases), combines its configured format, and writes a 16-byte output:
+connection bits +0 (u16), channel indication +2 (u8), another u16 +4,
+generation +6, reserved qword cleared +8 (+0x3059..0x3068). This getter uses
+local/shared memory, **not one of the listed IPMI methods**.
+
+**READ (initial celeste11 investigation):** PERSONAL/PADSPK/AUX and Audio3d client port types do not identify
+separate `/dev/aoutN` hardware sinks. A validates type/selects a channel
+(+0x440/+0x3320), then encodes type in the Mbus handle. The capture contains
+neither handle nor type and cannot assign this failure to one of those types.
+B initialization opens special type **0x7e**, user 0xff, 256 frames, 48000 Hz,
+format 1 (B+0x2c69..0x2c88); A's +0x774 special path can register it without
+ordinary port allocation. B's AudioOutOpen (+0x2e30) can also fail after its
+underlying A open, for example in the local association helper +0xa050 called
+at B+0x2fdf, closing A's handle at B+0x3026. Whether these B paths ran in this
+interval is **unmeasured**.
+
+**READ:** the actual PCM sink is audiod's blocking `/dev/aout0` open
+(D+0x14cb3), OSS controls (+0x14cd9..0x14d47), and write (+0x16e6), as
+[s30-audio-pcm.md](s30-audio-pcm.md) establishes. Current `sce_audio.c` maps
+only aout0 to native sound(4). D+0x14d51..0x14d7b logs a failed tick-parameter
+ioctl and still publishes the fd; prior S30 measurements reached PCM with
+the known extra-control refusals. No inspected path turns those refusals into
+an unseen `.01/.02/.03/.06` payload. Any device/sysctl mismatch elsewhere, or
+missing Mbus connection state, needs correlation with the failed original API
+or shared state before changing VM behavior.
+
+**READ:** FMOD also imports original libkernel thread-attribute setters and
+`scePthreadCreate`. Common `libkernel.sprx` +0x143c0/+0x143e0 call local
+validation +0x3cc0/+0x3d10: unsupported policy or out-of-range priority can
+return an error **without a syscall**. This explains why “no failed syscall”
+is insufficient; it is **not evidence that FMOD supplied such a value**.
+
+### Diagnostic and smallest faithful fix proposal
+
+**ASSUMED, proposed diagnostic:** append the authored
+[`dev_fmod_init.d`](../../tests/orbis/dev_fmod_init.d) fragment to the title
+observer before the next Legion run. This checkout has `dev_title_launch.d`,
+not the named `dev_title_quiet.d`; the fragment uses its `tracked[pid]`,
+`candidate[pid]` and `launch_t0`. With the checked-in observer, composition is:
+
+```sh
+cat tests/orbis/dev_title_launch.d tests/orbis/dev_fmod_init.d > /tmp/title-fmod.d
+# On the guest, before title launch; JID is the Sony jail ID:
+dtrace -q -s /tmp/title-fmod.d "$JID"
+```
+
+An owner's quiet observer must retain those definitions/loader probes, or
+adapt the fragment's scope and omit its optional loader/shared-state clauses.
+
+**READ, status location:** on syscall 622/op 0x320 entry, save the invoke
+record from amd64 `uregs[R_R10]`, outer result from `uregs[R_RDX]`, and
+method-result pointer from invoke **+0x20**. On return with syscall rc/errno
+zero, `*(uint32_t *)copyin(saved_method_pointer, 4)` is the service status.
+The fragment prints it and outer status separately, plus output count
+(expected **0**), input port/PID and Mbus handle/type. Copying an imagined
+reply buffer would be invalid for these methods.
+
+**READ / diagnostic limit:** the fragment separately samples shared state at
+`.02` return and just **before Mbus removal**. The first is an early snapshot:
+A+0x3ad1..0x3b60 publishes final shared configuration only after `.02` returns.
+Neither is the actual `GetPortState` return or proof of FMOD's use of it;
+another thread can update the row. It reads A's relocated global +0x1c330
+(already mapping +0x20), uses stride 0x250, prints +0x74/+0x78/+0x80/+0x88,
+and labels these `audio-shared`, not reply payload. Bases come from the
+observer's existing `sce_obj` metadata offsets, not fixed runtime addresses.
+Selected calls are limited to 128 per PID. Copy faults or DTrace drops
+invalidate the affected observation; missing output is not success.
+
+**ASSUMED next decision:** if method statuses are again zero, the decisive
+missing evidence is the **first failed Sony API return**, or a successful
+`sceAudioOutGetPortState` with unexpected state, rather than another payload
+dump. Observe A's Open/GetPortState, B's Initialize/PortOpen/AudioOutOpen if
+called, and original libkernel thread setup returns on the initialization
+thread. Keep any such instrumentation within original Sony userspace, without
+inspecting FMOD/title instructions. If shared state is unexpected, follow the
+actual Mbus connection/focus notification into audiod before choosing a device
+answer. These are proposed measurements, not runs made here.
+
+**ASSUMED smallest faithful fix:** repair only the first demonstrated VM
+boundary mismatch, retaining original clients/audiod/Mbus. A proven shm fault
+belongs in shm semantics; a missing native sink in device visibility/setup;
+a wrong connection/focus notification in its Mbus/device-state contract.
+No currently demonstrated ioctl, sysctl value, PERSONAL/PADSPK/AUX capability,
+or AJM refusal explains this interval. There is therefore no justified constant
+answer to add yet. Canned Audio3d success, synthetic Mbus devices, extra aout
+aliases, accepted AJM batches, or suppressing the title's ERR_INTERNAL would
+not follow from this evidence.
+
+**Validation:** checked marshaling against P's invoke/reply wrappers, kernel
+structs/copyout, audiod dispatch, and the existing finish probe.
+`git diff --check` passed. The DTrace fragment has been source-reviewed against
+these layouts, but **not compiled or executed on FreeBSD**. No kernel code
+changed; no kernel host-test pass or full gate is claimed. The root cause
+remains open pending the original-API/state evidence above. The owner's later
+execution of the fragment and the resulting field interpretation follow.
+
+### Follow-up: celeste13 MAIN port state (2026-11-03)
+
+**Finding, READ + MEASURED:** `route 0x2` in the original tracer means an
+**output channel count of 2 (stereo)**, not a device/route ID. My initial
+`route` label was misleading. For a MAIN port, `field80 = 0xffffffff` is
+an explicitly written **not-applicable device-specific state sentinel**;
+MAIN's `sceAudioOutGetPortState` does not read it. Neither field demonstrates
+missing HDMI, a missing user's headset, or an incompatible Audio3d/PERSONAL
+port. This evidence does not justify a new kernel/device answer.
+
+**MEASURED:** private `celeste13/observer.txt`, under
+`/Volumes/Dane/orbkit-dev/private/`, title PID **4054**, FMOD TID **101255**:
+
+| Time (ms) / lines | Evidence |
+| --- | --- |
+| 44053–44054 / 6928–6936 | Methods `.01/.02` for port **6**: outer and method statuses 0, output count 0. Early shared snapshot: flags **0x83**, old `route` **2**, field80 **0**, generation **0**. |
+| 44054–44182 / 6937–6945 | Mbus add supplies handle **0x20000006**, user **0xff**, type **0**, index/module 0. Both status words return 0. This identifies an ordinary **MAIN** port, not PERSONAL/PADSPK/AUX or an Audio3d pseudo-port. |
+| 44200 / 6948–6950 | Before Mbus removal: same handle/port, flags **0x83**, channel count **2**, field80 **0xffffffff**, generation **0**. |
+| 44331–44332 / 7004–7015 | Mbus remove, Audio `.03/.06` all return outer/method status 0. AJM unregister/finalization and ERR_INTERNAL follow in the supplied capture. |
+
+The earlier same-process sample at **2049 ms**, lines **407–411**, is port
+**20**, handle **0x20040014**, type **4 / PADSPK**, user **0x1209c6c6**,
+flags 0x83, channel field 0, field80 0. The owner's `celeste12/observer2.txt`
+lines **415–417** records the same type/early-state pattern for PID 4538.
+These are different port classes, sampled before Mbus add, not a working
+MAIN-port routing oracle. Neither observation alone proves PCM playback.
+
+### READ: what the two fields actually encode
+
+**READ, +0x78:** A+0x2f9e..0x2fa2 copies its low byte to
+`sceAudioOutGetPortState` output **+2**, the reported channel count. The client
+can instead report a fixed 1 or 2 for an explicitly mono/stereo format
+(A+0x2e63..0x2e8d, +0x2f84..0x2f9c, +0x2ff0, +0x3054). Thus even this shared
+count is not always the count returned by the getter. Audiod's MAIN calculator
+D+0x1bb80 writes +0x78 at **+0x1be60**. Its normal branches select **2, 6, 8**:
+for example +0x1bbf6/+0x1bdc8 select 2, +0x1bd01 selects 6, and the table at
++0x6b264 maps output-mode codes 0x103..0x107 to channel counts. These are
+channel cardinalities, not Mbus device IDs. A stereo headset path can also
+select 2; this field alone cannot distinguish HDMI from headphones.
+
+**READ, +0x80:** D+0xff10 handles device-specific values after port setup.
+For channels **13–16**, it writes the result of D+0x1a4b0 to **+0x7c**
+(+0xff29..0xff3d); for **17–20**, to **+0x80** (+0xff4b..0xff5f).
+For every other channel, including MAIN **6**, **+0xff72 writes a qword -1
+at +0x7c**, setting both +0x7c and +0x80 to 0xffffffff. Equivalent fallback
+writes occur at D+0xfec1 and +0x10942. D+0x1a4b0 looks up a port's associated
+device and selects a device-control value from records rooted at +0x1cc850
+(+0x1a6f6..0x1a723); absent/unmatched associations also yield -1. Its detailed
+device-control units need not be inferred to interpret MAIN: for that class
+the writer unconditionally uses the sentinel without performing the lookup.
+
+**READ, exact producer of the observed transition:** the mixer observes the
+client's positive operation/state word at row +0x90
+(D+0x2728, +0x28cd..0x2901), updates state via +0x1c730 and calls **+0xff10**.
+The captured early zero and later -1 are therefore consistent with the normal
+first configuration pass. They are not an errno or a failed device-open result.
+This is evidence of a configuration path, not a count of submitted PCM or
+proof of physical output.
+
+**READ, client consumption:** MAIN channels 0–8 take A+0x2e47..0x2e5c,
+which sets getter output **+4 to 0xffff directly**; they never read row +0x80.
+Only channels 17–20 take A+0x2fbd..0x2fd3 and copy its low 16 bits to that
+output field. PADSPK's +0x80 is consequently meaningful in a different way
+from MAIN's sentinel. The PADSPK state calculator D+0x1c340 also does not write
++0x78, and A's matching getter branch supplies channel count **1** at +0x2fc6.
+Its early shared count **0** is not evidence of a better route than MAIN's 2.
+
+**READ, flags 0x83:** the ordinary MAIN path obtains its base output mask from
+the table at D+0x6b248 (+0x1bb9e..0x1bba5); its default category yields **3**.
++0x1be3b..0x1be4a additionally sets **0x80** when the client's attribute from
+row +0x3c is zero and the independent override is not 1. That client attribute
+comes from open parameter **bit 16** (A+0x3742/+0x375e/+0x3a10, published at
++0x3af5). The resulting **0x83** is an ordinary combination produced by original
+audiod, not a sign-bit error or a device-ID encoding. This does not prove that
+all output-mask bits correspond to physically connected VM devices; detailed
+physical presence must be measured at its actual boundary.
+
+### VM decision and measurement after celeste13
+
+**READ:** the MAIN channel-count path uses audiod's output configuration and
+headphone/device state. For example it reads output selection +0x97140 and
+headphone selection/state +0x13b658/+0x13b660. Startup reads
+`AUDIOOUT_headphone_out` (registry ID **0x0b030000**) at D+0x16b70; ordinary
+control/notification paths also update those globals. These are separate from
+the final sound(4) fd. There is no GETOSPACE, HDMI-presence ioctl, HID query,
+or new sysctl whose return directly becomes row +0x80 for MAIN. That -1 is
+written by audiod itself. Changing native sound capabilities or registering a
+synthetic headset to turn it into zero would repair neither an established
+ABI mismatch nor a value MAIN's getter consumes.
+
+**ASSUMED decision:** retain the existing faithful PCM boundary
+`audiod -> /dev/aout0 -> sound(4)`. No kernel change is warranted by these
+fields. The VM must expose the actual configured native sink and truthful
+device/event state, but this capture does not identify an incorrect answer
+in any of those contracts. An observed MAIN/0xff open is also not by itself
+a user-assignment defect: the existing loop-title PCM probe uses that
+user/type. A physical-routing change needs evidence from actual sink I/O or
+the original Mbus/device notification, correlated with a failed API.
+
+**ASSUMED proposed measurement, first stage:** observe the actual original
+`sceAudioOutOpen` and `sceAudioOutGetPortState` calls/returns on the FMOD
+thread. Preserve the input parameters, full handle, getter rc and its 16-byte
+output on success. Do not infer the getter's output from a shared snapshot:
+the configured format can override its channel count, and it ignores +0x80
+for MAIN. In particular, first establish whether FMOD calls this getter at
+all. The following four exact probe sites require no FMOD instructions:
+
+| Sony image site | What to record |
+| --- | --- |
+| A+0x420 | Open entry: user/type/index/frame count/rate/format parameter in RDI/RSI/RDX/RCX/R8/R9. |
+| A+0x43a | Return from Open's internal helper: EAX is the resulting handle/error. It is after the call and before the wrapper's stack adjustment. |
+| A+0x2d90 | GetPortState entry: RDI handle, RSI output pointer; retain both per thread. |
+| A+0x307b | GetPortState common epilogue **after** +0x3079 has placed the result in EAX: record EAX; only on rc 0 copy the saved 16-byte output. |
+
+**READ, available mechanism / unvalidated attachment:** FreeBSD libdtrace's
+`dt_pid.c:dt_pid_per_mod()` supports the special function name **`-`** for
+absolute-address offset probes; it avoids needing normal ELF symbols for
+the Sony export. An offset probe uses `uregs[]`, not entry/return `argN`
+semantics (`dtrace_pid(4)`). Use only the four original-library instruction
+sites above. With **celeste13's** A base 0x800d3c000 (observer line 100), the
+getter pair would be the following; **replace both absolute addresses and
+PID using the next run's module map**, and attach after A is mapped but
+before FMOD init:
+
+```d
+/* dtrace -q -p TITLE_PID -s /tmp/audio-state.d */
+pid$target:a.out:-:800d3ed90
+{
+    self->aos_active = 1;
+    self->aos_handle = (uint32_t)uregs[R_RDI];
+    self->aos_out = uregs[R_RSI];
+    printf("state-enter pid %d tid %d handle 0x%x\n", pid, tid, self->aos_handle);
+}
+pid$target:a.out:-:800d3f07b
+/self->aos_active/
+{
+    printf("state-return pid %d tid %d handle 0x%x rc 0x%x\n",
+        pid, tid, self->aos_handle, (uint32_t)uregs[R_RAX]);
+}
+pid$target:a.out:-:800d3f07b
+/self->aos_active && (uint32_t)uregs[R_RAX] == 0 && self->aos_out != 0/
+{
+    this->aos_s = (uint8_t *)copyin(self->aos_out, 16);
+    printf("state-value pid %d tid %d flags 0x%x channels %d device-value 0x%x generation %d\n",
+        pid, tid, *(uint16_t *)this->aos_s, this->aos_s[2],
+        *(uint16_t *)(this->aos_s + 4), *(uint16_t *)(this->aos_s + 6));
+}
+pid$target:a.out:-:800d3f07b
+{
+    self->aos_active = 0;
+    self->aos_out = 0;
+}
+```
+
+This probe design has **not** been compiled/attached on FreeBSD here; Sony
+mapping/fasttrap compatibility remains a validation dependency. A failed
+attachment, unpaired entry/epilogue, copy fault or drop is inconclusive. Add
+the Open pair by the same mechanism and require its observed success as
+coverage before treating an absent GetPortState entry as a meaningful negative.
+If fasttrap cannot attach to these mappings, use an authored original-library
+probe in the same title process class to exercise Open/GetPortState/Close,
+with the measured parameters and guarded output; that comparison still does
+not establish FMOD's own getter usage.
+
+**ASSUMED interpretation of that measurement:** if MAIN's getter succeeds
+with two channels and device value 0xffff, the two shared fields considered
+here have explained, ordinary values; continue to the first failing Sony API
+(Audio3d and thread setup returns included). If the getter returns an error
+or an unexpected channel count, compare the **same MAIN type, format,
+attributes, user 0xff and post-configuration phase** with the working loop
+probe or an owner's console record. For a demonstrated physical-route
+discrepancy, record audiod's `.0b` SetConnections input and relevant
+device-state notifications plus the sink open/OSS/write results. Preserve
+their real method statuses and distinguish default output from per-user
+headset/PADSPK state before proposing a Mbus/HID/HDMI answer. Do not use
+PADSPK's early zero fields as expected MAIN state.
+
+**Follow-up validation:** the owner's celeste13 capture exercises the previous
+IPMI/shared-state fragment. This follow-up changes its misleading output label
+from `route` to `channels`, and prints +0x7c beside +0x80 to expose the paired
+sentinel write; it does not change guest behavior. Those label additions and
+the new API-probe design have no new FreeBSD run. No kernel implementation or
+kernel host-test claim, VM/console run, commit, or Beads operation was made in
+this follow-up. Host whitespace and key checks passed.
+
+### Result: the cause is kern.sched.cpusetsize (2026-11-03)
+
+**Summary.** FMOD's AudioOut output opens and primes without error. FMOD then
+fails while setting up a thread, before `scePthreadCreate` reaches `thr_new`.
+Sony libkernel caches `kern.sched.cpusetsize` at start. Its affinity setter
+builds a 16-byte set and refuses any cached size above 16. The VM answered
+FreeBSD 15's native 128 (`MAXCPU` 1024), so every title affinity setter
+failed without a syscall. Retail answers 8. The fix is an Orbis answer of 8
+for that name.
+
+**Why not the pid provider.** `dtrace -p` cannot grab an Orbis title:
+libproc opens the exec path to choose the data model and refuses a SELF
+(MEASURED celeste18: `failed to grab pid 4186: Invalid argument`). The
+measurement therefore uses `tests/orbis/dev_fmod_window.d`: every syscall of
+the FMOD process for 250 ms after each AudioOut port reservation, with raw
+user stacks mapped through the observer's module lines. No FMOD or title
+instructions were read; stack frames inside FMOD are only addresses.
+
+**MEASURED (celeste18 `win4`, private under
+`/Volumes/Dane/orbkit-dev/private/celeste18/`; bases: libkernel
+0x800000000, libSceAudioOut A 0x800d3c000, libfmod F 0x847a80000).**
+On the FMOD thread, in order:
+
+| Step | Syscalls and stack (image-relative return addresses) |
+| --- | --- |
+| Output open | `.01`, shm/ftruncate/mmap, `.02`, Mbus add, from A+0x43a (`sceAudioOutOpen`) <- F+0xfcabc <- F+0xf28ed |
+| Semaphore | `osem_create` from F+0xf6451 |
+| Thread attributes | three heap-lock wakes inside `scePthreadAttrInit` (libkernel+0x134a9, `malloc`) <- F+0xfab9e <- F+0xf64af |
+| Failure | no syscall at all, then frees |
+| Output close | `sceAudioOutOutputs` (A+0x1713/+0x1900/+0x1c08, fast path) and `sceAudioOutClose` (A+0xaf1/+0xb31), both from F+0xfce08/+0xfce29 <- F+0xeff98 <- F+0xf2639 |
+
+The window holds no `thr_new` and no failed syscall. The close runs from a
+different FMOD frame (F+0xf2639) than the open (F+0xf28ed): it is cleanup,
+not the failure. Both FMOD threads also issue about 5400 `MUTEX_WAKE2` each
+in the window; that is lock traffic, not an error.
+
+**READ (Sony 11.00 userspace; libkernel, libSceAudioOut, libSceLibcInternal):**
+
+- A+0x16d0 is `sceAudioOutOutputs` (NID `w3PdaSTSwGE`). The measured unlock
+  at A+0x1c08 returns the port's sample count, so Outputs did not fail.
+- libkernel+0x134a0 is `scePthreadAttrInit` (NID `nsYoNRywwNg`). It only
+  allocates 64 bytes. The deeper frames are `malloc` in libSceLibcInternal.
+- FMOD's thread imports are the `scePthreadAttr*` setters and
+  `scePthreadCreate` (import table only). Without a syscall these can fail
+  only on argument checks, a static priority table (+0x58280: policies 1 and
+  3, 256..767), or the affinity size check below.
+- `scePthreadAttrSetaffinity` (+0x14500 -> +0x3e00, NID `3qxgM4ezETA`)
+  passes a 16-byte set. The cached size C at libkernel+0x583d8 comes from
+  `sysctlbyname("kern.sched.cpusetsize")` (step 6 of
+  [s05-init-libkernel.md](s05-init-libkernel.md)). C > 16 returns ERANGE
+  (`0x80020022`) at +0x3e92 without a syscall. C < 16 requires the bytes
+  beyond C to be zero.
+- `scePthreadCreate` (+0x138e0 -> +0x6da0) does not validate the affinity
+  mask before `thr_new`. It applies it after creation through 488.
+
+**MEASURED (celeste19, private `celeste18/celeste19-observer.txt.gz`):** the
+title's libkernel holds `C = 128` when FMOD opens its port
+(`win-libkernel-cpusetsize 128`).
+
+**MEASURED-CONSOLE:** [t6_cpusetsize.expected](../../tests/experiments/t6_cpusetsize.expected)
+(ps4-abi run, 2026-11-03): retail 11.00 answers `kern.sched.cpusetsize` = **8**
+(4-byte int; dynamic OID `{1, 751, 260}`) and `kern.smp.cpus` = 8.
+`scePthreadAttrSetaffinity` accepts masks 0x3f, 0x7f, 0xff and 0x1, and
+`scePthreadAttrGetaffinity` returns each unchanged.
+[t2_cpusets.expected](../../tests/experiments/t2_cpusets.expected) shows retail
+487 accepting 16-byte sets as well.
+
+**Fix.** `sce_sysctl.c` shadows `kern.sched.cpusetsize` for Orbis processes
+with a 4-byte read-only 8 under an adapter-private MIB; native processes keep
+the native leaf. 487 and 488 accept 8- and 16-byte sets (`sce_cpuset.c`).
+No FMOD, AudioOut or Mbus behavior changes.
+
+**MEASURED (celeste20, first fix module with the value 16, private
+`celeste18/celeste20b-observer.txt.gz`):** the title's libkernel holds
+`C = 16`. FMOD initializes and Celeste continues: `AUDIO LOAD: 2183ms`,
+`GFX DATA LOAD`, `MTN DATA LOAD`, `DIA/FONT LOAD`, `LEVELS LOAD` and
+`DONE LOADING (in 40946ms)`. The process is alive at 148 s with no fault.
+The next blocker is a Gnm submit: three `0xc0108102` calls fail with E2BIG
+(`GnmDriver Error: Internal submit error (0)`, `submitAndFlip failed:
+0x80D110FF`) because a title submit pins all GPU-visible mappings with a
+1 GiB cap (`GC_MAX_PAGES`, proper path op-q8o.25). After the third failure
+the main thread stops submitting.
+
+**MEASURED (celeste20 after `dev reload-kernel` with the measured value 8,
+private `celeste18/celeste20c-observer.txt.gz`):** FMOD initializes and
+Celeste prints `AUDIO LOAD: 2860ms` through `DONE LOADING (in 41118ms)`, with
+the same later submit failures.

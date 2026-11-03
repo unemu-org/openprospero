@@ -37,6 +37,7 @@ Shared `eboot.bin` must have at least one execute bit because p9fs passes host m
 
 - Trophy-free VM policy (ADR-016): dev deploy mounts prison0's `/var/empty` read-only with stock nullfs over a title's `sce_sys/trophy` directory.
 - Launch observer: `dev deploy APP --observer tests/orbis/dev_title_launch.d --observer-seconds 30` (1..300 seconds) starts bounded DTrace before launch (the script must reference `$1`, the Sony jail ID; a start failure prints dtrace's error); `dev logs --observer` waits for completion and fetches compressed output into that deploy's `observer.txt` and `observer.err`.
+- Quiet and FMOD observers: `dev_title_quiet.d` keeps only failures, text, faults and IPC so a long title run fits the 4 MiB output limit. For FMOD initialization append `dev_fmod_init.d` (AudioOut/Mbus IPC and shared port rows) and then `dev_fmod_window.d` (every syscall plus raw user stacks for 250 ms after each AudioOut port reservation) and pass the concatenation as `--observer`. `dtrace -p` cannot attach to a SELF title (libproc refuses it), so these observers use only syscall, fbt and proc probes.
 
 Run from the repository root in bash. Set these variables to the **same
 values used by the working home-menu3 title run**:

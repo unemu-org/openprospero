@@ -38,4 +38,7 @@
 #define SCE_VM_MLOCK_TOTAL 0x53434509
 #define SCE_VM_MLOCK_AVAIL 0x5343450a
 
+/* Adapter-private name2oid result, NOT a Sony MIB number. */
+#define SCE_KERN_SCHED_CPUSETSIZE 0x5343450b
+
 #endif /* !_COMPAT_SCE_SCE_SYSCTL_H_ */

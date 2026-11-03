@@ -19,7 +19,8 @@ The old pagesize adapter's zero-newlen exception is preserved.
 | `vm.ps4dev.trcmem_total`, `vm.ps4dev.trcmem_avail` | Name2oid returns `ENOENT`, logged via `sce_unsupported` | S02/S05 describe both direct-memory lookup names; width/value/MIB are not measured here. **ASSUMED unavailable policy** until direct-memory accounting exists. No invented memory budget or available-byte count. |
 | `machdep.tsc_freq` | Native name2oid, then native uint64 Hz value (8 bytes) | **FREEBSD source**: `sys/x86/x86/tsc.c`, `sysctl_machdep_tsc_freq`. Native handler returns `EOPNOTSUPP` if frequency is zero. Do not substitute console Hz for the host TSC. |
 | `{6,7}` / `hw.pagesize` | Four bytes, 16384 | Existing S07 adapter; size handling now uses the shared FreeBSD-style output helper. Console value is in `tests/experiments/pages16k.expected`. |
-| `kern.smp.cpus`, `kern.sched.cpusetsize`, `{1,37}` (`kern.arandom`) | Native reads/name2oid | Existing passthrough. No new Sony value assumptions. |
+| `kern.smp.cpus`, `{1,37}` (`kern.arandom`) | Native reads/name2oid | Existing passthrough. No new Sony value assumptions. |
+| `kern.sched.cpusetsize` | Shadowed (2026-11-03, op-q8o.24): adapter-private MIB `{1, 0x5343450b}`, read-only int 8 | MEASURED-CONSOLE `tests/experiments/t6_cpusetsize.expected`: retail answers 8. READ libkernel 11.00 affinity setter builds a 16-byte set and returns ERANGE when the cached size is above 16; the native 128 broke every title affinity setter (t6-celeste-boot.md, Blocker 8 result). |
 
 Name2oid is `{0,3}`, with the name bytes in `new/newlen`. It accepts names
 with/without a terminating NUL and a trailing dot, as FreeBSD does.
