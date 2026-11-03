@@ -588,6 +588,17 @@ sce_netif_control(struct thread *td, int index, unsigned int op,
 			expected[42] = 30;
 			expected[106] = 30;
 		}
+		/* READ: NPXS21006 11.00 +b993..b9e1 sets policy 1 with
+		 * +36 = 0x00c00000, +100 = 0, then exits on any negative
+		 * result. Admit that exact additional shape using the existing
+		 * per-VNET storage. ASSUMED: success on this cable-less
+		 * backend, with no packets to shape; not a retail measurement.
+		 * Evidence/limits: t6-library-census.md, NPXS21006 (op-q8o.21). */
+		if (selector == 1 && memcmp(bytes, expected, 160) != 0) {
+			words[0] = 0x00c00000;
+			bcopy(words, expected + 36, 4);
+			bzero(expected + 100, 4);
+		}
 		if (memcmp(bytes, expected, 160) != 0)
 			error = EOPNOTSUPP;
 		else {

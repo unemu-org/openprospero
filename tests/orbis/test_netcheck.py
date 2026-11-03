@@ -227,6 +227,42 @@ class NetcheckTests(unittest.TestCase):
         self.b[8] = 1
         self.assertEqual(self.k.control(-1, 0x20000025, 32), 45)
 
+    def test_remoteplay_policy_is_exact_input_only_and_replaces_policy_one(self):
+        # READ NPXS21006+b993..b9da; no guessed bandwidth units/direction.
+        original = {1: 0x100, 2: 1, 9: 0x40000000, 25: 0x40000000}
+        remoteplay = {1: 0x100, 2: 1, 9: 0x00c00000}
+        for values in (original, remoteplay, remoteplay, original):
+            self.words(values, 160)
+            before = bytes(self.b)
+            # A setter needs readable memory only; it must not copy out.
+            self.k.fail_output(1)
+            self.assertEqual(self.k.control(-1, 0x20000012, 160), 0)
+            self.assertEqual(bytes(self.b), before)
+            for word in range(40):
+                self.assertEqual(self.k.stored(1, word), values.get(word, 0))
+
+    def test_remoteplay_policy_rejects_mutations_and_faults_without_storing(self):
+        self.words({1: 0x100, 2: 1, 9: 0x00c00000}, 160)
+        request = bytes(self.b)
+        self.assertEqual(self.k.control(-1, 0x20000012, 160), 0)
+        for offset in range(160):
+            self.b[:] = request
+            self.b[offset] ^= 1
+            before = bytes(self.b)
+            self.assertEqual(self.k.control(-1, 0x20000012, 160), 45, offset)
+            self.assertEqual(bytes(self.b), before)
+        self.b[:] = request
+        for size in (0, 159, 161):
+            self.assertEqual(self.k.control(-1, 0x20000012, size), 22)
+        self.assertEqual(self.k.control(7, 0x20000012, 160), 22)
+        # A valid but unreadable replacement must leave the old policy intact.
+        self.words({1: 0x100, 2: 1, 9: 0x40000000, 25: 0x40000000}, 160)
+        self.k.limit(159)
+        self.assertEqual(self.k.control(-1, 0x20000012, 160), 14)
+        for word in range(40):
+            self.assertEqual(self.k.stored(1, word),
+                             int.from_bytes(request[word*4:word*4+4], 'little'))
+
     def test_traffic_is_from_ifnet_and_copyout_is_bounded(self):
         self.words({0: 0xffff00}, 64)
         guard = bytes(self.b[64:])

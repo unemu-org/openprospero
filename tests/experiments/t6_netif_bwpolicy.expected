@@ -1,0 +1,47 @@
+# Retail 2026-11-03, PS4 11.00, ps4-abi run (GoldHEN host process). The klog reader missed run.begin;
+# lines below are from the raw capture (2026-11-03-t6_netif_bwpolicy.partial.klog).
+stamp    firmware 11.008.001 (0x11008001), rc 0
+sce.t6_netif_bwpolicy begin read_only 1 syscall 99 op 10000012 index -1 bytes 160 selector 1 header 100 getter_input_ASSUMED 1 attempts 1
+sce.t6_netif_bwpolicy result rc 0 errno 0 carry 0 guards 1 valid 1 unchanged 0
+sce.t6_netif_bwpolicy word offset 0 value 00000000
+sce.t6_netif_bwpolicy word offset 4 value 00000000
+sce.t6_netif_bwpolicy word offset 8 value 00000001
+sce.t6_netif_bwpolicy word offset 12 value 00000000
+sce.t6_netif_bwpolicy word offset 16 value 00000000
+sce.t6_netif_bwpolicy word offset 20 value 00000000
+sce.t6_netif_bwpolicy word offset 24 value 00000000
+sce.t6_netif_bwpolicy word offset 28 value 00000000
+sce.t6_netif_bwpolicy word offset 32 value 00000000
+sce.t6_netif_bwpolicy word offset 36 value 00000000
+sce.t6_netif_bwpolicy word offset 40 value 00000000
+sce.t6_netif_bwpolicy word offset 44 value 00000000
+sce.t6_netif_bwpolicy word offset 48 value 00000000
+sce.t6_netif_bwpolicy word offset 52 value 00000000
+sce.t6_netif_bwpolicy word offset 56 value 00000000
+sce.t6_netif_bwpolicy word offset 60 value 00000000
+sce.t6_netif_bwpolicy word offset 64 value 00000000
+sce.t6_netif_bwpolicy word offset 68 value 00000000
+sce.t6_netif_bwpolicy word offset 72 value 00000000
+sce.t6_netif_bwpolicy word offset 76 value 00000000
+sce.t6_netif_bwpolicy word offset 80 value 00000000
+sce.t6_netif_bwpolicy word offset 84 value 00000000
+sce.t6_netif_bwpolicy word offset 88 value 00000000
+sce.t6_netif_bwpolicy word offset 92 value 00000000
+sce.t6_netif_bwpolicy word offset 96 value 00000000
+sce.t6_netif_bwpolicy word offset 100 value 00000000
+sce.t6_netif_bwpolicy word offset 104 value 00000000
+sce.t6_netif_bwpolicy word offset 108 value 00000000
+sce.t6_netif_bwpolicy word offset 112 value 00000000
+sce.t6_netif_bwpolicy word offset 116 value 00000000
+sce.t6_netif_bwpolicy word offset 120 value 00000000
+sce.t6_netif_bwpolicy word offset 124 value 00000000
+sce.t6_netif_bwpolicy word offset 128 value 00000000
+sce.t6_netif_bwpolicy word offset 132 value 00000000
+sce.t6_netif_bwpolicy word offset 136 value 00000000
+sce.t6_netif_bwpolicy word offset 140 value 00000000
+sce.t6_netif_bwpolicy word offset 144 value 0000002d
+sce.t6_netif_bwpolicy word offset 148 value 00000000
+sce.t6_netif_bwpolicy word offset 152 value 00000000
+sce.t6_netif_bwpolicy word offset 156 value 00000000
+sce.t6_netif_bwpolicy done calls 1 guard_error 0
+run.end t6_netif_bwpolicy

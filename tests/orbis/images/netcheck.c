@@ -303,6 +303,26 @@ int main(long *ap)
     ok &= error(C(99,-1,0x20000012,policy,160,0,0),45);
     ok &= error(C(99,-1,0x20000012,policy,159,0,0),22);
     check(ok,"99 reached bandwidth controls preserve cable-less counters and reject unknown layouts");
+    /* READ NPXS21006+b993..b9da, input only (not an ioctl/query). */
+    struct { unsigned int before[4], policy[40], after[4]; } rpd;
+    memset(&rpd,0,sizeof(rpd));
+    for (int i=0;i<4;i++) rpd.before[i]=rpd.after[i]=0xa5a5a5a5;
+    rpd.policy[1]=0x100;rpd.policy[2]=1;rpd.policy[9]=0x00c00000;
+    ok=success(C(99,-1,0x20000012,rpd.policy,160,0,0));
+    ok &= success(C(99,-1,0x20000012,rpd.policy,160,0,0));
+    for (int i=0;i<40;i++)
+        ok &= rpd.policy[i]==(i==1 ? 0x100U : i==2 ? 1U : i==9 ? 0x00c00000U : 0U);
+    for (int i=0;i<4;i++) ok &= rpd.before[i]==0xa5a5a5a5 && rpd.after[i]==0xa5a5a5a5;
+    rpd.policy[25]=0x00c00000; /* An unsourced symmetric variant. */
+    ok &= error(C(99,-1,0x20000012,rpd.policy,160,0,0),45);
+    rpd.policy[25]=0;
+    ok &= error(C(99,-1,0x20000012,rpd.policy,159,0,0),22);
+    ok &= error(C(99,list.row.index,0x20000012,rpd.policy,160,0,0),22);
+    ok &= error(C(99,-1,0x20000012,(void *)1,160,0,0),14);
+    /* Restore the prior sourced selector-1 shape in this isolated guest. */
+    rpd.policy[9]=rpd.policy[25]=0x40000000;
+    ok &= success(C(99,-1,0x20000012,rpd.policy,160,0,0));
+    check(ok,"99 Remote Play bandwidth policy accepts exact input and rejects unsourced variants");
     close_fd(global);close_fd(q);close_fd(cb);close_fd(query);
     check(error(C(99,list.row.index,0x10000002,&b,32,0,0),9),"114 final close releases callback state");
     return failures;

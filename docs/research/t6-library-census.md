@@ -120,3 +120,129 @@ Files checked:
 - `/Users/mikolajmikolajczyk/src/orbkit-dev/openprospero/kernel/sys/compat/orbis/dev/ajm/ajm.c`
 - `/Volumes/Dane/orbkit-dev/private/celeste9/observer4.txt`
 - `/Users/mikolajmikolajczyk/src/orbkit-dev/.worktrees/openprospero-trophy/docs/adr/ADR-017-vm-trophy-library.md`
+## NPXS21006 (op-q8o.21)
+
+2026-11-03. Only decrypted PS4 11.00 **userspace** was read for the analysis
+below; one read-only console GET was run afterwards (MEASURED paragraph at
+the end of this section). No retail kernel. Addresses below are module-relative virtual addresses;
+no Sony bytes or disassembly are included.
+
+**READ sources:** under `~/ps4-abi-store/ps4/firmware/11.00/`:
+
+| Key | Path | SHA-256 |
+|---|---|---|
+| R | `system/vsh/app/NPXS21006/eboot.bin` | `789513bba1c271b31eda0f84c582270670d0d9bef09b48b40319abed36caa807` |
+| N | `system/common/lib/libSceNet.sprx` | `43f8e3411acdcf5fe21f51aa770586a05e76471c9fc8200dd4422017e110a8ae` |
+| P | `system/common/lib/libSceRemoteplay.sprx` | `c9362dd36dc443ee7b3c322d07725fda232811147975fcd0dc795ef2767cbc31` |
+| K | `system/common/lib/libkernel.sprx` | `b3e13917da667d01a353ccf49025d6b1308a32cf86f3f351f96b3a13cd5c7c2f` |
+
+Imports/exports were joined using `tests/orbis/dynlib_oracle.py:Image` and
+its NID helper, with names checked against OrbAtlas's
+`external/ps4libdoc/known-names.json`.
+
+**MEASURED (existing OpenProspero trace, not retail):** private
+`/Volumes/Dane/orbkit-dev/private/celeste9/observer4.txt:13303-13314`
+records PID 5818 at 4212 ms calling
+`netcontrol(-1, 0x20000012, buffer, 0xa0)`, returning errno 45
+(`EOPNOTSUPP`), then logging `[RPD] main() exit code=0x8041012d`.
+The second instance, PID 5855 at 9292 ms, repeats this at lines
+16867-16878. These rows contain no payload dump; the fields below are READ,
+not measured buffer contents. This is an orderly startup failure and
+relaunch, not evidence of a CPU fault.
+
+**READ request:** R+0xb993..0xb9da zeroes all 160 bytes, fills the fields
+below, and calls `sceNetBandwidthControlSetPolicy(buffer, 0)` through
+R+0x3f1720 (GOT +0x532de8). N+0x31a0 is that export; N+0x4f20..0x4f3b
+validates a non-null buffer and zero second argument, then forwards
+`(-1, 0x20000012, buffer, 160)` through N+0x9160. K+0xb90
+(`__sys_netcontrol`) uses syscall **99**. This is a setter syscall, not an
+ioctl, sysctl, socket option, or a no-link query. The first argument is a
+global index sentinel, not an opened device descriptor.
+
+| Offset | Width | Daemon input | Established meaning |
+|---|---|---|---|
+| +0 | 4 | 0 | Opaque header word |
+| +4 | 4 | `0x100` | Header shared with ShellCore's policy inputs; version/flags meaning unknown |
+| +8 | 4 | 1 | Policy selector (same slot as ShellCore policy 1) |
+| +12..+35 | 24 | zero | No further semantics established |
+| +36 | 4 | `0x00c00000` | Policy parameter; units and RX/TX direction unestablished |
+| +40..+159 | 120 | zero | Includes +100, the corresponding word used by ShellCore's other policy half |
+
+ShellCore's READ shapes are documented in [S27 netcheck](s27-netcheck.md).
+Its selector-1 input has **both** +36/+100 = `0x40000000`; the old strict
+comparison rejected R's different input. R+0x23d5c8..0x23d616 contains a
+second, conditional setter with the same complete shape and negative-result
+failure check. Neither site consumes a returned buffer. Calling the
+parameter “12 Mbit/s” or assigning a direction would be **ASSUMED**, not READ.
+
+**READ answer handling:** there is no special tolerated-error path.
+
+| Answer | Library/daemon behavior |
+|---|---|
+| Raw success 0 | N returns 0. R+0xb9df..0xb9e7 proceeds to later initialization. This removes this specific startup-exit trigger. |
+| Other nonnegative raw result | N preserves it; R's sign check also proceeds. No such retail result is established or implemented. |
+| `EINTR` (4) | N+0x91c7..0x91ca retries the syscall; the daemon receives no answer until the retry completes. |
+| `EOPNOTSUPP` (45) | N maps to `0x8041012d`; R branches to +0xbb87, returns that error at +0xbb97, and main logs/exits via +0x129..0x15f. Matches the trace. |
+| Other ordinary errno | Same fatal sign check after N's mapping. N maps errno 38 to 9 and 167 to 4; ordinary errors become `0x80410100 OR mapped_errno`. No error is accepted as a fallback policy. |
+| Already encoded negative error | N preserves the encoded result; R takes the same failure path. |
+
+**READ:** P+0x13a0 delegates `sceRemoteplayInitialize` to +0x2480.
+P+0x2553 presets a **5,000,000 microsecond** timeout before the call at
++0x2582; negative transport results other than `0x80020010` take cleanup
+at +0x25d8. This supports the reported five-second title symptom; the two
+daemon trace excerpts themselves do not measure title initialization.
+
+**ASSUMED (op-q8o.21):** a working console most likely returns **0** to
+the daemon's well-formed setter: both callers demand a nonnegative result
+before continuing. READ proves that expectation, not what retail returned.
+The implementation admits only R's exact additional shape, stores it in the
+existing VNET policy-1 slot and returns zero without copying out. This is
+provisional for the existing cable-less backend, which transmits no packets;
+it does not establish bandwidth scheduling or retail authorization rules.
+Unknown bytes/selectors remain errors. The guest test replays the syscall
+boundary; daemon survival and title initialization remain unverified.
+
+**Console measurement needed for retail fidelity:**
+[t6_netif_bwpolicy.c](../../tests/experiments/t6_netif_bwpolicy.c) is a
+read-only, single-call GET probe, using N+0x4f50..0x4f6b's
+`netcontrol(-1, 0x10000012, own-buffer, 160)` contract. It records status,
+guards and successful output words, with an **ASSUMED** getter header and
+selector borrowed from the setter; its retail record is in `.expected`
+(the runner's klog reader missed `run.begin`, so the commit/package/title stamp
+was lost; the record came from the raw capture of a GoldHEN-host run).
+A title-context GET denial says nothing about the privileged daemon's SET.
+GET cannot prove SET's return or rate units. Settling those needs a passive
+observation of the already running daemon's normal setter and result in
+its real context; do not issue a SET or restart services in this probe.
+
+**Proposed op-q8o.21 bead note (not written; task forbids Beads operations):**
+READ request and exact additional policy-1 input are recorded at
+`docs/research/t6-library-census.md`, section `NPXS21006 (op-q8o.21)`.
+Zero-success admission is ASSUMED for the cable-less VNET. Retail SET
+status/authorization and parameter units/direction remain open; the
+read-only probe at `tests/experiments/t6_netif_bwpolicy.c` measured a GET
+(rc 0) and cannot settle SET status. Keep this limitation attached to op-q8o.21.
+
+Validation: `python3 -m unittest discover -s tests/orbis -p 'test_net*.py' -v`
+passes all 25 tests, including exact policy admission, input-only access,
+replacement, every-byte mutation rejection, invalid index/size and copyin
+fault preservation. The existing `build_image` / `build_payload` builders
+compile/link the guest `netcheck` regression and the GET probe with pinned
+LLVM 22.1.8; the payload passes the no-relocations/no-writable-data checks.
+`python3 tools/test_no_sony_keys.py` passes (6 tests, 942 code files clean).
+No guest execution was performed for this analysis.
+
+`tools/check.sh kernel` was attempted: exit 3, unable to create the shared
+`~/src/orbkit-dev/obj/image.lock` under the session's write restrictions.
+Retrying as `MAKEOBJDIRPREFIX=/tmp/op-q8o21-check-obj tools/check.sh kernel`
+exits 1 at `pins`: Git cannot create backing objects in the read-only
+FreeBSD checkout (`unable to create temporary file: Operation not permitted`).
+The ensuing “does not apply” diagnostics do not establish a pin mismatch.
+Keys/contracts/build are skipped by that gate after the pin failure;
+the kernel build remains unverified. Diagnostic log:
+`/tmp/op-q8o21-check-obj/check/20261103-152325/pins.log`.
+
+**MEASURED retail GET (2026-11-03, `tests/experiments/t6_netif_bwpolicy.expected`):** from the
+GoldHEN host process, `netcontrol(-1, 0x10000012, buffer, 160)` with selector 1 returns 0; the
+buffer comes back zero except +8 = 1 and +144 = 0x2d. The policy facility exists and answers a
+read; the daemon's SET returning 0 on retail stays ASSUMED (not measured from that context).
