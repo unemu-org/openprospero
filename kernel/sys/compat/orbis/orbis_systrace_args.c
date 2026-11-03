@@ -902,16 +902,16 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 0;
 		break;
 	}
-	/* sched_get_priority_max */
+	/* orbis_sched_get_priority_max */
 	case 332: {
-		struct sched_get_priority_max_args *p = params;
+		struct orbis_sched_get_priority_max_args *p = params;
 		iarg[a++] = p->policy; /* int */
 		*n_args = 1;
 		break;
 	}
-	/* sched_get_priority_min */
+	/* orbis_sched_get_priority_min */
 	case 333: {
-		struct sched_get_priority_min_args *p = params;
+		struct orbis_sched_get_priority_min_args *p = params;
 		iarg[a++] = p->policy; /* int */
 		*n_args = 1;
 		break;
@@ -3491,7 +3491,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	/* sched_yield */
 	case 331:
 		break;
-	/* sched_get_priority_max */
+	/* orbis_sched_get_priority_max */
 	case 332:
 		switch (ndx) {
 		case 0:
@@ -3501,7 +3501,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* sched_get_priority_min */
+	/* orbis_sched_get_priority_min */
 	case 333:
 		switch (ndx) {
 		case 0:
@@ -5957,12 +5957,12 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* sched_yield */
 	case 331:
-	/* sched_get_priority_max */
+	/* orbis_sched_get_priority_max */
 	case 332:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
-	/* sched_get_priority_min */
+	/* orbis_sched_get_priority_min */
 	case 333:
 		if (ndx == 0 || ndx == 1)
 			p = "int";

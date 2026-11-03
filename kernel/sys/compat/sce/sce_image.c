@@ -184,6 +184,12 @@ sce_self_data(const Elf64_Phdr *ph)
 	    ph->p_type == PT_SCE_DYNLIBDATA);
 }
 
+static bool
+sce_self_provider_ok(const Elf64_Phdr *ph)
+{
+	return (sce_self_data(ph) || ph->p_type == PT_SCE_COMMENT);
+}
+
 /* OpenOrbis can emit the same LOAD twice, with separate SELF payloads. */
 static bool
 sce_self_same_load(const Elf64_Phdr *a, const Elf64_Phdr *b)
@@ -339,7 +345,7 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 	struct sce_procparam_header pp;
 	struct vattr va;
 	Elf64_Ehdr *eh = &im->ehdr;
-	Elf64_Phdr *ph;
+	Elf64_Phdr *ph, *other;
 	uint64_t elf, end, exinfo, ptype, props, index, len, off;
 	const char *why = "image attributes unavailable";
 	const char *kind = "image";
@@ -370,9 +376,13 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 		    sh.attributes != 0x12 || sh.key_type != 0x101 ||
 		    sh.flags != 0x22 || sh.reserved != 0)
 			goto bad;
-		why = "SELF file size mismatch";
-		if (sh.file_size != im->file_size)
+		why = "SELF file size exceeds file";
+		if (sh.file_size > im->file_size)
 			goto bad;
+		/* MEASURED (three files): trailer is PT_SCE_LIBVERSION data
+		 * without a SELF entry; do not read or validate it.
+		 * docs/research/t6-celeste-boot.md, Blocker 3. */
+		im->file_size = sh.file_size;
 		why = "invalid SELF entry count";
 		if (sh.nentries == 0 ||
 		    sh.nentries > SCE_SELF_MAX_ENTRIES || (sh.nentries & 1) != 0)
@@ -478,7 +488,7 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 			goto bad;
 		ph = &im->phdr[index];
 		why = "SELF provider does not match PHDR size/type";
-		if (!sce_self_data(ph) || len != ph->p_filesz)
+		if (!sce_self_provider_ok(ph) || len != ph->p_filesz)
 			goto bad;
 		why = "SELF logical range outside limit";
 		if (!sce_range(SCE_IMAGE_MAX_OFFSET, ph->p_offset, len))
@@ -488,6 +498,20 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 			goto bad;
 		supplied[index] = true;
 		why = "overlapping SELF logical ranges";
+		/* COMMENT is checked like data, but never supplies logical reads. */
+		for (j = 0; j < eh->e_phnum; j++) {
+			other = &im->phdr[j];
+			if (j == index || !supplied[j] ||
+			    (ph->p_type != PT_SCE_COMMENT &&
+			    other->p_type != PT_SCE_COMMENT))
+				continue;
+			if (len != 0 && other->p_filesz != 0 &&
+			    ph->p_offset < other->p_offset + other->p_filesz &&
+			    other->p_offset < ph->p_offset + len)
+				goto bad;
+		}
+		if (ph->p_type == PT_SCE_COMMENT)
+			continue;
 		/* Only exact LOAD duplicates may share a logical range. */
 		for (j = 0; j < im->nranges; j++) {
 			if (len != 0 && im->ranges[j].len != 0 &&
@@ -519,9 +543,11 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 		im->ranges[n].len = len;
 		im->ranges[n].physical = off;
 	}
-	/* Every nonempty PHDR must have exactly one logical provider. */
+	/* Every nonempty PHDR used by the loader needs logical coverage. */
 	for (i = 0; i < eh->e_phnum; i++) {
 		ph = &im->phdr[i];
+		if (ph->p_type == PT_SCE_COMMENT || ph->p_type == PT_SCE_LIBVERSION)
+			continue;
 		why = "SELF logical range outside limit";
 		if (!sce_range(SCE_IMAGE_MAX_OFFSET, ph->p_offset, ph->p_filesz))
 			goto bad;

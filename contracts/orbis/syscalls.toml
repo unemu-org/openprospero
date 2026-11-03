@@ -1344,17 +1344,23 @@ test = "tests/orbis/images/start_syscalls.c#331 sched_yield succeeds"
 nr = 332
 name = "sched_get_priority_max"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1310]"   # stub @0x1310 (export CBNtXOoef-E)
-class = "freebsd"
-status = "partial"
-test = "tests/orbis/images/freebsd_state.c#332 sched_get_priority_max returns the FIFO upper bound"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "MEASURED PS4 11.00 title tests/experiments/t6_sched_priority.expected: max FIFO(1)/RR(3)=767; 0/2/4/999 EINVAL, reject every other policy; libkernel K/S/W+0x58280 OTHER row is library-only; docs/research/t6-celeste-boot.md Blocker 4"
+proto = "int orbis_sched_get_priority_max(int policy);"
+status = "implemented"
+test = "tests/orbis/images/freebsd_state.c#332 sched_get_priority_max returns Orbis bounds and rejects invalid policies"
 
 [[syscall]]
 nr = 333
 name = "sched_get_priority_min"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1330]"   # stub @0x1330 (export m0iS6jNsXds)
-class = "freebsd"
-status = "partial"
-test = "tests/orbis/images/freebsd_state.c#333 sched_get_priority_min returns the FIFO lower bound"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "MEASURED PS4 11.00 title tests/experiments/t6_sched_priority.expected: min FIFO(1)/RR(3)=256; 0/2/4/999 EINVAL, reject every other policy; libkernel K/S/W+0x58280 OTHER row is library-only; docs/research/t6-celeste-boot.md Blocker 4"
+proto = "int orbis_sched_get_priority_min(int policy);"
+status = "implemented"
+test = "tests/orbis/images/freebsd_state.c#333 sched_get_priority_min returns Orbis bounds and rejects invalid policies"
 
 [[syscall]]
 nr = 334
@@ -2046,6 +2052,12 @@ class = "sony"
 # rules are provisional. docs/research/s27-home.md and docs/research/s27-user.md.
 # READ op 0x11 IsInitOK: result-word readiness, now gated by persistent store load;
 # zero ready status is our policy. docs/research/t3-system-error-dialog.md.
+# MEASURED title (ptype 0): t6_papc_regmgr.expected, parental NonSys integer
+# tokens with selector 0 return 0/9; numeric GetInt/GetIntInitVal for the two
+# corresponding keys return native EPERM without output. ASSUMED aliases to
+# 0x03800a00/0x03800100 reuse typed currents; numeric access admits only a
+# non-title ptype-2 process (existing ShellCore profile). Other token/selector
+# pairs stay errors. docs/research/t6-celeste-boot.md, 2026-11-03 implementation.
 status = "partial"
 proto = "int orbis_regmgr_call(int op, int id, _Out_opt_ int *result, _Inout_opt_ void *value, size_t len);"
 overrides_freebsd = true

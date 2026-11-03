@@ -821,6 +821,8 @@ PT_SCE_DYNLIBDATA = 0x61000000
 DT_SCE_RELA = 0x6100002F
 DT_SCE_STRTAB = 0x61000035
 PT_SCE_RELRO = 0x61000010
+PT_SCE_COMMENT = 0x6FFFFF00
+PT_SCE_LIBVERSION = 0x6FFFFF01
 
 
 def fake_self(elf, omit=()):
@@ -830,7 +832,8 @@ def fake_self(elf, omit=()):
     Metadata and signatures are inert padding, not authentication or encryption.
     """
     providers = [(i, h) for i, _, h in phdrs(elf)
-                 if h[0] in (PT_LOAD, PT_SCE_RELRO, PT_SCE_DYNLIBDATA) and h[5] and i not in omit]
+                 if h[0] in (PT_LOAD, PT_SCE_RELRO, PT_SCE_DYNLIBDATA, PT_SCE_COMMENT)
+                 and h[5] and i not in omit]
     nentries = 2 * len(providers)
     elf_at = 0x20 + nentries * 0x20
     phoff, = struct.unpack_from("<Q", elf, 0x20)
@@ -906,7 +909,7 @@ def build_self_fixtures(dest):
     patch("encrypted", 0x40, "<Q", props | 2, "encrypted SELF is unsupported")
     patch("compressed", 0x40, "<Q", props | 8, "unsupported SELF data properties")
     patch("retail-profile", exinfo + 8, "<Q", 4, "unsupported SELF profile")
-    patch("size", 0x10, "<Q", len(valid) + 1, "SELF file size mismatch")
+    patch("size", 0x10, "<Q", len(valid) + 1, "SELF file size exceeds file")
     patch("phnum-overflow", elf_at + 0x38, "<H", 65, "invalid ELF header")
     patch("header-size", 0x0C, "<H", 0x20, "invalid SELF header envelope")
     patch("metadata-link", 0x20, "<Q", 0x10004 | (3 << 20), "invalid SELF metadata link")

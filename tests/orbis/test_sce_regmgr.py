@@ -84,6 +84,13 @@ static void sx_init(struct sx *s,const char *n) { (void)n;assert(!pthread_mutex_
 static void sx_destroy(struct sx *s) { assert(!pthread_mutex_destroy(&s->mutex)); }
 static void sx_xlock(struct sx *s) { assert(!locks);assert(!pthread_mutex_lock(&s->mutex));sleep_locks++; }
 static void sx_xunlock(struct sx *s) { sleep_locks--;assert(!pthread_mutex_unlock(&s->mutex)); }
+#define sx_slock sx_xlock
+#define sx_sunlock sx_xunlock
+struct sce_proc { struct sx lock; bool title; int ptype; };
+static _Thread_local struct sce_proc identity = { { PTHREAD_MUTEX_INITIALIZER }, false, 2 };
+struct proc { int unused; };
+static _Thread_local struct proc process;
+static struct sce_proc *sce_proc_get(struct proc *p) { assert(p==&process);return &identity; }
 struct task { void (*fn)(void *,int); void *arg; };
 static void *taskqueue_thread;
 static _Thread_local int osd_nonsleep;
@@ -107,7 +114,7 @@ struct prison { struct prison *pr_parent; struct mtx pr_mtx; void *osd; struct v
 static struct prison prison0, jails[4];
 struct ucred { struct prison *cr_prison; };
 static _Thread_local struct ucred cred;
-struct thread { struct ucred *td_ucred; long td_retval[2]; };
+struct thread { struct ucred *td_ucred; long td_retval[2]; struct proc *td_proc; };
 static void (*destructor)(void *);
 static int osd_jail_register(void (*f)(void *),void *m) { (void)m;destructor=f;return 1; }
 static void remove_domain(struct prison *pr) {
@@ -147,8 +154,9 @@ static _Thread_local uintptr_t fault_in, fault_out;
 static _Thread_local size_t fault_prefix;
 static _Thread_local struct thread td;
 void select_jail(int n) { cred.cr_prison=n<0?&prison0:&jails[n];td.td_ucred=&cred; }
+void set_identity(int title,int ptype) { identity.title=title;identity.ptype=ptype; }
 void reset(void) { count = 0; logs = 0; fault_in=fault_out=0;
- td.td_retval[0] = 123; select_jail(0); }
+ td.td_retval[0] = 123;td.td_proc=&process;set_identity(0,2);select_jail(0); }
 void fault_at(int write, uintptr_t p, size_t prefix) {
  if(write)fault_out=p;else fault_in=p;fault_prefix=prefix;
 }
@@ -246,6 +254,31 @@ int call(int op, uint32_t id, void *result, void *value, size_t len) {
  struct orbis_regmgr_call_args a = {op, (int)id, result, value, len};
  return sys_orbis_regmgr_call(&td, &a);
 }
+/* Model original G+0x280 (GetInt, op 2), G+0x470 (GetIntInitVal, op 7) and
+ * G+0x14a0 (NonSys integer) wrapper control flow. Execute the production
+ * handler, not firmware: native errno and result word are distinct. The
+ * numeric wrappers pass the caller's pointer to 532 without a NULL check;
+ * only the NonSys wrapper checks NULL and copies packet +12 after both
+ * channels succeed. */
+static _Thread_local int wrapper_errno;
+int get_wrapper_errno(void) { return wrapper_errno; }
+int wrap_numeric(int initial,uint32_t id,int *out) {
+ unsigned status=0;int saved=count;
+ allow(&status,4,1);wrapper_errno=0;
+ int error=call(initial?7:2,id,&status,out,4);count=saved;
+ if(error) { wrapper_errno=error;return (int)(0x80020000U+(unsigned)error); }
+ return (int)status;
+}
+int wrap_nonsys(uint64_t token,uint32_t selector,int *out) {
+ if(!out)return (int)SCE_REGMGR_PARAM;
+ struct sce_regmgr_int_packet p={token,selector,0};
+ unsigned status=0;int saved=count;
+ allow(&status,4,1);allow(&p,sizeof(p),1);wrapper_errno=0;
+ int error=call(0x19,0,&status,&p,sizeof(p));count=saved;
+ if(error) { wrapper_errno=error;return (int)(0x80020000U+(unsigned)error); }
+ if(!status)*out=(int)p.value;
+ return (int)status;
+}
 long retval(void) { return td.td_retval[0]; }
 int log_count(void) { return logs; }
 void clear_logs(void) { memset((void *)regmgr_logged, 0, sizeof(regmgr_logged)); }
@@ -291,26 +324,40 @@ class Handler(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         root = Path(cls.tmp.name)
+        cls.k = cls.compile_handler(root)
+        cls.addClassCleanup(cls.k.shutdown_test)
+
+    @classmethod
+    def compile_handler(cls, root, policy=None):
         src, lib = root / "test.c", root / "test.so"
         text = (REPO / "kernel/sys/compat/sce/sce_regmgr.c").read_text()
         src.write_text(SHIM + text[text.index("/* Start of handlers"):] + API)
         cc = os.environ.get("CC") or shutil.which("clang")
+        includes = []
+        if policy is not None:
+            header = root / "include/compat/sce/sce_regmgr_policy.h"
+            header.parent.mkdir(parents=True)
+            header.write_text(R.gen(policy))
+            includes = ["-I", str(root / "include")]
         result = subprocess.run([cc, "-shared", "-fPIC", "-pthread", "-Wall", "-Wextra", "-Werror",
+                        *includes,
                         "-I", str(REPO / "kernel/sys"),
                         "-I", str(REPO / "tests/orbis/images"), str(src), "-o", str(lib)],
                        capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
-        cls.k = C.CDLL(str(lib))
-        cls.k.allow.argtypes = [C.c_void_p, C.c_size_t, C.c_int]
-        cls.k.call.argtypes = [C.c_int, C.c_uint32, C.c_void_p, C.c_void_p, C.c_size_t]
-        cls.k.retval.restype = C.c_long
-        cls.k.gate_at.argtypes = [C.c_size_t]
-        cls.k.fault_at.argtypes = [C.c_int, C.c_size_t, C.c_size_t]
-        cls.k.set_store_root.argtypes = [C.c_char_p]
-        cls.k.set_store_root(str(root).encode())
-        cls.k.setup()
-        cls.addClassCleanup(cls.k.shutdown_test)
+        k = C.CDLL(str(lib))
+        k.allow.argtypes = [C.c_void_p, C.c_size_t, C.c_int]
+        k.call.argtypes = [C.c_int, C.c_uint32, C.c_void_p, C.c_void_p, C.c_size_t]
+        k.retval.restype = C.c_long
+        k.gate_at.argtypes = [C.c_size_t]
+        k.fault_at.argtypes = [C.c_int, C.c_size_t, C.c_size_t]
+        k.set_store_root.argtypes = [C.c_char_p]
+        k.wrap_numeric.argtypes = [C.c_int, C.c_uint32, C.c_void_p]
+        k.wrap_nonsys.argtypes = [C.c_uint64, C.c_uint32, C.c_void_p]
+        k.set_store_root(str(root).encode())
+        k.setup()
+        return k
 
     def setUp(self):
         self.k.clear_domains()
@@ -636,7 +683,7 @@ class Handler(unittest.TestCase):
             self.call(0x1b, 0, buf, 41, status)
             self.assertEqual(bytes(buf), before)
 
-    def test_integer_tokens_do_not_map_to_numeric_keys(self):
+    def test_other_integer_tokens_do_not_map_to_numeric_keys(self):
         import struct
         tokens = (0x1ac46343411b3f40, 0x503f69bde385a6ac, 0x2d946f62aef8f878,
                   0x0c82671adf0eeb34, 0x1be26343c3d71f40, 0x32ab6083911038b2,
@@ -648,6 +695,125 @@ class Handler(unittest.TestCase):
             before = bytes(buf)
             self.call(0x19, 0, buf, 16, 0x800d0204 if token == 2**64-1 else 0x800d0203)
             self.assertEqual(bytes(buf), before)
+
+    def test_parental_integer_packet_only_updates_inline_word(self):
+        import struct
+        for title, ptype in ((1, 0), (0, 2)):
+            for token, value in ((0x17ac623a5b4a4093, 0), (0x6b9c6df7f846f043, 9)):
+                self.setUp()
+                # regmgr_log logs each op once per module; earlier 0x19 tests set the bit.
+                self.k.clear_logs()
+                self.k.set_identity(title, ptype)
+                buf = self.buffer(48)
+                C.memmove(C.byref(buf, 16), struct.pack('<QII', token, 0, 0xa5a5a5a5), 16)
+                before = bytes(buf)
+                self.call(0x19, 0, C.byref(buf, 16), 16)
+                self.assertEqual(bytes(buf), before[:28] + struct.pack('<I', value) + before[32:])
+                self.assertEqual(self.k.log_count(), 0, 'supported calls are not unsupported')
+
+    def test_parental_integer_packet_rejects_unknown_selector_id_size_and_faults(self):
+        import struct
+        for token, selector, ident, size, writable, status in (
+            (0x17ac623a5b4a4093, 1, 0, 16, 1, 0x800d0203),
+            (0x6b9c6df7f846f043, 0xffffffff, 0, 16, 1, 0x800d0203),
+            (0, 0, 0, 16, 1, 0x800d0203),
+            (2**64-1, 0, 0, 16, 1, 0x800d0204),
+            (0x17ac623a5b4a4093, 0, 1, 16, 1, 0x800d0203),
+            (0x17ac623a5b4a4093, 0, 0, 15, 1, 0x800d0208),
+            (0x17ac623a5b4a4093, 0, 0, 17, 1, 0x800d0208),
+            (0x17ac623a5b4a4093, 0, 0, 16, 0, 0x800d0210),
+        ):
+            self.setUp()
+            self.k.set_identity(1, 0)
+            buf = self.buffer(16, write=writable)
+            C.memmove(buf, struct.pack('<QII', token, selector, 0xa5a5a5a5), 16)
+            before = bytes(buf)
+            self.call(0x19, ident, buf, size, status)
+            self.assertEqual(bytes(buf), before)
+        self.setUp()
+        self.call(0x19, 0, None, 16, 0x800d0202)
+        self.call(0x19, 0, C.c_void_p(1), 16, 0x800d020f)
+
+    def test_parental_numeric_title_denial_leaves_both_channels_untouched(self):
+        for title, ptype in ((1, 0), (1, 2), (0, 0), (0, 1), (0, 3)):
+            for ident in (0x03800a00, 0x03800100):
+                for op in (2, 7):
+                    self.setUp()
+                    self.k.set_identity(title, ptype)
+                    buf = self.buffer(16)
+                    before = bytes(buf)
+                    self.assertEqual(self.k.call(op, ident, self.statusp, buf, 4), errno.EPERM)
+                    self.assertEqual(bytes(buf), before)
+                    self.assertEqual(list(self.result), [0xa5a5a5a5, 0x5a5a5a5a, 0xa5a5a5a5])
+                    self.assertEqual(self.k.retval(), 123)
+        # Keep the restriction specific to the measured integer keys/operations.
+        self.setUp()
+        self.k.set_identity(1, 0)
+        self.call(2, 0x03800200, self.buffer(4), 4)
+        self.call(4, 0x03800a00, self.buffer(4), 4, 0x800d0207)
+
+    def test_parental_original_wrapper_semantics_title_and_system(self):
+        for title, ptype in ((1, 0), (0, 2)):
+            for ident, token, value in ((0x03800a00, 0x17ac623a5b4a4093, 0),
+                                        (0x03800100, 0x6b9c6df7f846f043, 9)):
+                for initial in (0, 1):
+                    self.setUp()
+                    self.k.set_identity(title, ptype)
+                    buf = self.buffer(12)
+                    ptr = C.byref(buf, 4)
+                    rc = self.k.wrap_numeric(initial, ident, ptr) & 0xffffffff
+                    self.assertEqual(rc, 0x80020001 if title else 0)
+                    self.assertEqual(self.k.get_wrapper_errno(), errno.EPERM if title else 0)
+                    self.assertEqual(bytes(buf), b'\xa5' * 12 if title else
+                                     b'\xa5' * 4 + value.to_bytes(4, 'little') + b'\xa5' * 4)
+                self.setUp()
+                self.k.set_identity(title, ptype)
+                buf = self.buffer(12)
+                self.assertEqual(self.k.wrap_nonsys(token, 0, C.byref(buf, 4)), 0)
+                self.assertEqual(self.k.get_wrapper_errno(), 0)
+                self.assertEqual(bytes(buf), b'\xa5' * 4 + value.to_bytes(4, 'little') + b'\xa5' * 4)
+        # The numeric wrappers have no NULL check: a title's NULL output still
+        # reaches 532 and gets the measured EPERM, not PARAM.
+        for ident in (0x03800a00, 0x03800100):
+            for initial in (0, 1):
+                self.setUp()
+                self.k.set_identity(1, 0)
+                self.assertEqual(self.k.wrap_numeric(initial, ident, None) & 0xffffffff, 0x80020001)
+                self.assertEqual(self.k.get_wrapper_errno(), errno.EPERM)
+        for token, selector in ((0, 0), (0x17ac623a5b4a4093, 1)):
+            self.setUp()
+            self.k.set_identity(1, 0)
+            buf = self.buffer(4)
+            self.assertEqual(self.k.wrap_nonsys(token, selector, buf) & 0xffffffff, 0x800d0203)
+            self.assertEqual(self.k.get_wrapper_errno(), 0)
+            self.assertEqual(bytes(buf), b'\xa5' * 4)
+
+    def test_parental_alias_uses_typed_current_not_literal_or_initval(self):
+        # Synthetic policy only in this temporary build: distinguish current
+        # from InitVal and from the console's 0/9. No persistent layout change.
+        policy = R.from_repo(REPO)
+        changed = {0x03800a00: (0x17ac623a5b4a4093, 1, 0),
+                   0x03800100: (0x6b9c6df7f846f043, 6, 9)}
+        for key in policy['keys']:
+            if key['id'] in changed:
+                key['current'] = changed[key['id']][1].to_bytes(4, 'little')
+        with tempfile.TemporaryDirectory() as tmp:
+            k = self.compile_handler(Path(tmp), policy)
+            try:
+                for ident, (token, current, initial) in changed.items():
+                    for init, value in ((0, current), (1, initial)):
+                        k.reset()
+                        out = C.c_int(-1)
+                        k.allow(C.byref(out), 4, 1)
+                        self.assertEqual(k.wrap_numeric(init, ident, C.byref(out)), 0)
+                        self.assertEqual(out.value, value)
+                    k.reset()
+                    k.set_identity(1, 0)
+                    out = C.c_int(-1)
+                    self.assertEqual(k.wrap_nonsys(token, 0, C.byref(out)), 0)
+                    self.assertEqual(out.value, current)
+            finally:
+                k.shutdown_test()
 
     def integer(self, op, ident, value=0, size=4, jail=0, status=0,
                 result_writable=True, native_error=0):

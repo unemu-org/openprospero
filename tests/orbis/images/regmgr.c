@@ -43,6 +43,39 @@ static int call(int op, uint32_t id, void *buf, u64 len, uint32_t want)
     return !f && r == 0 && result[1] == want && result[0] == 0x13579bdf && result[2] == 0x2468ace0;
 }
 
+static int parental_numeric_denied(int op, uint32_t id, void *buf)
+{
+    uint32_t result[3] = {0x13579bdf, 0x5a5aa55a, 0x2468ace0};
+    int cf;
+    i64 rc = sc6(532, op, id, (i64)&result[1], (i64)buf, 4, 0, &cf);
+    return cf && rc == 1 && result[0] == 0x13579bdf &&
+        result[1] == 0x5a5aa55a && result[2] == 0x2468ace0;
+}
+
+static int parental_tokens(void)
+{
+    const u64 tokens[] = {0x17ac623a5b4a4093UL, 0x6b9c6df7f846f043UL};
+    const uint32_t values[] = {0, 9};
+    int cf;
+    i64 ptype = sc6(610, -1, 0, 0, 0, 0, 0, &cf);
+    if (cf || ptype != 0) return 0; /* This unlisted test image is a title. */
+    for (unsigned i = 0; i < 2; ++i) {
+        struct { u64 before; struct sce_regmgr_int_packet p; u64 after; } b =
+            {0xa5a5a5a5a5a5a5a5UL, {tokens[i], 0, 0xa5a5a5a5}, 0xa5a5a5a5a5a5a5a5UL};
+        if (!call(0x19, 0, &b.p, sizeof b.p, 0) || b.p.value != values[i] ||
+            b.p.token != tokens[i] || b.p.selector != 0 ||
+            b.before != 0xa5a5a5a5a5a5a5a5UL || b.after != b.before) return 0;
+        b.p.value = 0xa5a5a5a5;
+        b.p.selector = 1;
+        if (!call(0x19, 0, &b.p, sizeof b.p, SCE_REGMGR_PRM_REGID) ||
+            b.p.token != tokens[i] || b.p.selector != 1 || b.p.value != 0xa5a5a5a5 ||
+            b.before != 0xa5a5a5a5a5a5a5a5UL || b.after != b.before) return 0;
+    }
+    struct sce_regmgr_int_packet unknown = {0, 0, 0xa5a5a5a5};
+    return call(0x19, 0, &unknown, sizeof unknown, SCE_REGMGR_PRM_REGID) &&
+        unknown.token == 0 && unknown.selector == 0 && unknown.value == 0xa5a5a5a5;
+}
+
 static unsigned user_call(void *ctx, unsigned op, unsigned id, void *value, unsigned long size)
 {
     uint32_t result[3] = {0x13579bdf, 0x5a5aa55a, 0x2468ace0};
@@ -72,6 +105,7 @@ int main(long *ap)
     struct reguser_snapshot snapshot;
     unsigned char buf[SCE_REGMGR_MAX_SIZE + 32];
     uint32_t saved[SCE_REGMGR_OVERLAY_KEYS] = {0};
+    check(parental_tokens(), "532 parental NonSys title values, selector rejection and packet guards");
     check(call(0x11, 0, 0, 0, 0) && call(0x11, 0, 0, 0, 0),
           "532 IsInitOK reports loaded registry store through result word");
     int ok = 1;
@@ -84,6 +118,11 @@ int main(long *ap)
         const struct sce_regmgr_policy *p = &sce_regmgr_policies[i];
         for (int initial = 0; initial < 2; initial++) {
             fill(buf, sizeof buf);
+            if (p->id == 0x03800a00 || p->id == 0x03800100) {
+                ok &= parental_numeric_denied(initial ? 7 : 2, p->id, buf + 16) &&
+                    untouched(buf, sizeof buf);
+                continue;
+            }
             const unsigned char *expected = reguser_expected(&snapshot, p, initial);
             ok &= call(initial ? 7 + p->type : 2 + 2 * p->type,
                        p->id, buf + 16, p->size, expected ? 0 : SCE_REGMGR_PRM_REGID);
@@ -91,7 +130,7 @@ int main(long *ap)
             ok &= untouched(buf, 16) && untouched(buf + 16 + p->size, sizeof buf - 16 - p->size);
         }
     }
-    check(ok, "532 immutable initials and baseline or existing persistent currents with guards");
+    check(ok, "532 policy reads with title parental EPERM and untouched output guards");
     ok = 1;
     for (unsigned i = 0; i < SCE_REGMGR_OVERLAY_KEYS; i++) {
         uint32_t id = sce_regmgr_overlay_ids[i], value = 0x12345678U + i, initial = 0;

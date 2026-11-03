@@ -3,6 +3,7 @@ import ctypes
 import errno
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,12 +14,18 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 SHIM = r"""
 #include <errno.h>
-struct thread { int unused; };
+#include <stdbool.h>
+struct thread { long td_retval[2]; };
 struct thr_kill_args { long id; int sig; };
 struct orbis_thr_kill_args { long id; int sig; };
 struct thr_set_name_args { long id; const char *name; };
 struct orbis_thr_set_name_args { long id; const char *name; };
+struct sched_get_priority_max_args { int policy; };
+struct sched_get_priority_min_args { int policy; };
+struct orbis_sched_get_priority_max_args { int policy; };
+struct orbis_sched_get_priority_min_args { int policy; };
 static int result, calls, seen_sig;
+static int sched_calls, seen_policy;
 static long seen_id;
 static const char *seen_name;
 static int sys_thr_kill(struct thread *td, struct thr_kill_args *ap) {
@@ -26,6 +33,16 @@ static int sys_thr_kill(struct thread *td, struct thr_kill_args *ap) {
 }
 static int sys_thr_set_name(struct thread *td, struct thr_set_name_args *ap) {
  (void)td; calls++; seen_id=ap->id; seen_name=ap->name; return result;
+}
+int sys_sched_get_priority_max(struct thread *td, struct sched_get_priority_max_args *ap) {
+ sched_calls++; seen_policy=ap->policy;
+ if (!result) td->td_retval[0]=9876;
+ return result;
+}
+int sys_sched_get_priority_min(struct thread *td, struct sched_get_priority_min_args *ap) {
+ sched_calls++; seen_policy=ap->policy;
+ if (!result) td->td_retval[0]=9876;
+ return result;
 }
 """
 API = r"""
@@ -40,6 +57,16 @@ int name_probe(long id, const char *name, int error) {
  calls=0; result=error;
  int r=sys_orbis_thr_set_name(&td,&ap);
  return calls==1 && seen_id==id && seen_name==name ? r : -1;
+}
+int priority_probe(int upper, int policy, int error, long *value, int *native_calls) {
+ struct thread td={{1234,5678}};
+ struct orbis_sched_get_priority_max_args max_ap={policy};
+ struct orbis_sched_get_priority_min_args min_ap={policy};
+ sched_calls=0; seen_policy=0; result=error;
+ int r=upper ? sys_orbis_sched_get_priority_max(&td,&max_ap) :
+               sys_orbis_sched_get_priority_min(&td,&min_ap);
+ *value=td.td_retval[0]; *native_calls=sched_calls;
+ return td.td_retval[1]==5678 && (!sched_calls || seen_policy==policy) ? r : -1;
 }
 """
 
@@ -63,6 +90,45 @@ class ThreadAdapters(unittest.TestCase):
         cls.lib = ctypes.CDLL(str(lib))
         cls.lib.kill_probe.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_int]
         cls.lib.name_probe.argtypes = [ctypes.c_long, ctypes.c_char_p, ctypes.c_int]
+        cls.lib.priority_probe.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                          ctypes.POINTER(ctypes.c_long), ctypes.POINTER(ctypes.c_int)]
+
+    def test_sony_priority_bounds_do_not_call_native_handlers(self):
+        for policy, lower, upper in ((1, 256, 767), (3, 256, 767)):
+            for maximum, expected in ((0, lower), (1, upper)):
+                with self.subTest(policy=policy, maximum=maximum):
+                    value, calls = ctypes.c_long(), ctypes.c_int()
+                    self.assertEqual(self.lib.priority_probe(maximum, policy, errno.EINVAL,
+                                                            ctypes.byref(value), ctypes.byref(calls)), 0)
+                    self.assertEqual(value.value, expected)
+                    self.assertEqual(calls.value, 0)
+
+    def test_invalid_priority_policies_return_einval_without_native_calls(self):
+        for policy in (0, 2, 4, 999, -1, -(1 << 31), (1 << 31) - 1):
+            for maximum in (0, 1):
+                for error in (0, errno.EINVAL, errno.EPERM, errno.EFAULT):
+                    with self.subTest(policy=policy, maximum=maximum, error=error):
+                        value, calls = ctypes.c_long(), ctypes.c_int()
+                        self.assertEqual(self.lib.priority_probe(maximum, policy, error,
+                                                                ctypes.byref(value), ctypes.byref(calls)), errno.EINVAL)
+                        self.assertEqual(value.value, 1234)
+                        self.assertEqual(calls.value, 0)
+
+    def test_priority_matrix_matches_measured_console_record(self):
+        record = (REPO / 'tests/experiments/t6_sched_priority.expected').read_text()
+        rows = re.findall(r'query phase matrix nr (332|333) policy (-?\d+) '
+                          r'raw (-?\d+) hex [0-9a-f]+ cf ([01])', record)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual({(int(nr), int(policy)) for nr, policy, _, _ in rows},
+                         {(nr, policy) for nr in (332, 333) for policy in (0, 1, 2, 3, 4, 999)})
+        for nr, policy, raw, cf in rows:
+            with self.subTest(nr=nr, policy=policy):
+                value, calls = ctypes.c_long(), ctypes.c_int()
+                rc = self.lib.priority_probe(nr == '332', int(policy), 0,
+                                             ctypes.byref(value), ctypes.byref(calls))
+                self.assertEqual(rc, int(raw) if cf == '1' else 0)
+                self.assertEqual(value.value, 1234 if cf == '1' else int(raw))
+                self.assertEqual(calls.value, 0)
 
     def test_measured_minus_one_results(self):
         self.assertEqual(self.lib.kill_probe(-1, 0, errno.ESRCH), 0)

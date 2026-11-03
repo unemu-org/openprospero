@@ -1,0 +1,37 @@
+<118>run.begin t6_sched_priority
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t6_sched_priority context title TMPS10054 commit {commit} package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg own-process auth unchanged ordinary-title
+<118>sce.t6_sched_priority 610(-1) process-type rc 0 cf 0
+<118>sce.t6_sched_priority query phase matrix nr 333 policy 0 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 332 policy 0 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 333 policy 1 raw 256 hex 0000000000000100 cf 0 return 256 errno 0 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 332 policy 1 raw 767 hex 00000000000002ff cf 0 return 767 errno 0 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 333 policy 2 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 332 policy 2 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 333 policy 3 raw 256 hex 0000000000000100 cf 0 return 256 errno 0 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 332 policy 3 raw 767 hex 00000000000002ff cf 0 return 767 errno 0 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 333 policy 4 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 332 policy 4 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 333 policy 999 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_sched_priority query phase matrix nr 332 policy 999 raw 22 hex 0000000000000016 cf 1 return -1 errno 22 slot_errno 0
+<118>sce.t6_sched_priority modules rc 0 cf 0 count 31
+<118>sce.t6_sched_priority module libkernel.sprx handle 8193
+<118>sce.t6_sched_priority resolve pthread_attr_init form name rc 0 cf 0 found 1
+<118>sce.t6_sched_priority resolve pthread_attr_destroy form name rc 0 cf 0 found 1
+<118>sce.t6_sched_priority resolve pthread_attr_getschedpolicy form name rc 0 cf 0 found 1
+<118>sce.t6_sched_priority resolve pthread_attr_getschedparam form name rc 0 cf 0 found 1
+<118>sce.t6_sched_priority resolve pthread_attr_setschedparam form name rc 0 cf 0 found 1
+<118>sce.t6_sched_priority attr init rc 00000000 errno 0 guards 1 handle_present 1
+<118>sce.t6_sched_priority attr phase default kind policy rc 00000000 errno 0 guards 1 valid 1 output_unchanged 0
+<118>sce.t6_sched_priority value phase default kind policy value 1
+<118>sce.t6_sched_priority attr phase default kind priority rc 00000000 errno 0 guards 1 valid 1 output_unchanged 0
+<118>sce.t6_sched_priority value phase default kind priority value 700
+<118>sce.t6_sched_priority candidate policy 1 min 256 max 767 midpoint 511 formula min_plus_half_span
+<118>sce.t6_sched_priority attr set_midpoint rc 00000000 errno 0 guards 1 input_unchanged 1
+<118>sce.t6_sched_priority attr phase after kind priority rc 00000000 errno 0 guards 1 valid 1 output_unchanged 0
+<118>sce.t6_sched_priority value phase after kind priority value 511
+<118>sce.t6_sched_priority compare after_valid 1 unchanged 0 candidate_match 1
+<118>sce.t6_sched_priority attr destroy rc 00000000 errno 0 guards 1
+<118>sce.t6_sched_priority done queries 12 guard_error 0
+<118>run.end t6_sched_priority

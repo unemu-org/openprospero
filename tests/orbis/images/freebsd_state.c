@@ -112,13 +112,14 @@ int main(long *ap)
     if (failed) return 1;
     check(policy==2 && error(S(330,999999,0,0),3), "330 sched_getscheduler reads SCHED_OTHER");
     if (!success(S(328,target,&param,0))) return 1;
-    int maxparam=(int)S(332,2,0,0);
-    if (failed) return 1;
+    /* 327/328 still use native timeshare priorities; Orbis 332's advertised
+     * OTHER bound belongs to libkernel's separate priority domain. */
+    const int maxparam=167;
     check(param>=111 && param<=maxparam && error(S(328,999999,&param,0),3),
           "328 sched_getparam reads the old single int priority");
     /* Only 111..167 round-trip through pinned ksched's timeshare clamp. */
     int changed=param==maxparam ? maxparam-1 : maxparam, readparam=-1;
-    ok=maxparam==167 && set_read_param(target,changed);
+    ok=set_read_param(target,changed);
     if (!ok) { out("FAIL stopped scheduler set/read\n"); return 1; }
     ok=set_read_param(target,param);
     if (!ok) { out("FAIL stopped scheduler restore/read\n"); return 1; }
@@ -135,8 +136,19 @@ int main(long *ap)
     if (!success(S(328,target,&readparam,0))) return 1;
     check(afterpolicy==policy && readparam==param,
           "329 sched_setscheduler denies policy changes in jail and preserves policy and priority");
-    check(S(332,1,0,0)==31 && !failed && error(S(332,999,0,0),22), "332 sched_get_priority_max returns the FIFO upper bound");
-    check(S(333,1,0,0)==0 && !failed && error(S(333,999,0,0),22), "333 sched_get_priority_min returns the FIFO lower bound");
+    /* MEASURED PS4 11.00 title: tests/experiments/t6_sched_priority.expected. */
+    int upper_ok=1, lower_ok=1;
+    for (int sched_policy=1; sched_policy<=3; sched_policy+=2) {
+        upper_ok &= S(332,sched_policy,0,0)==767 && !failed;
+        lower_ok &= S(333,sched_policy,0,0)==256 && !failed;
+    }
+    const int invalid_policies[]={0,2,4,999};
+    for (unsigned i=0; i<sizeof invalid_policies/sizeof invalid_policies[0]; ++i) {
+        upper_ok &= error(S(332,invalid_policies[i],0,0),22);
+        lower_ok &= error(S(333,invalid_policies[i],0,0),22);
+    }
+    check(upper_ok, "332 sched_get_priority_max returns Orbis bounds and rejects invalid policies");
+    check(lower_ok, "333 sched_get_priority_min returns Orbis bounds and rejects invalid policies");
     struct fb_time interval={-1,-1};
     check(success(S(334,0,&interval,0)) && interval.sec>=0 && interval.frac>=0 && interval.frac<1000000000
           && error(S(334,0,1,0),14), "334 sched_rr_get_interval returns an old timespec");

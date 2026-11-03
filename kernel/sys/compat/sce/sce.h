@@ -18,6 +18,8 @@
 #define	PT_SCE_PROCPARAM	0x61000001
 #define	PT_SCE_MODULEPARAM	0x61000002
 #define	PT_SCE_RELRO		0x61000010
+#define	PT_SCE_COMMENT		0x6fffff00
+#define	PT_SCE_LIBVERSION	0x6fffff01
 
 /* The page size Sony processes see (S07); the kernel's PAGE_SIZE stays 4 KiB. */
 #define	SCE_PAGE_SHIFT		14

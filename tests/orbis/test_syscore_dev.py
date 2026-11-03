@@ -1,5 +1,7 @@
 """Light host-only persistent S24 lifecycle tests; never start QEMU or firmware."""
 import argparse
+import base64
+import gzip
 import io
 import json
 import os
@@ -8,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -35,6 +38,7 @@ class DevHost(unittest.TestCase):
         self.directory = self.root / 'dev'
         self.directory.mkdir()
         self.app = package(self.root / 'build/pkg-stage', 'TMPS10071')
+        (self.app / 'eboot.bin').chmod(0o755)
         self.kick = self.root / 'eboot.bin'
         self.kick.write_bytes(bytes.fromhex('4f153d1d') +
                               b'authored dev stop complete\0sceLncUtilForceKillApp\0dev stop state retry\0'
@@ -162,10 +166,154 @@ class DevHost(unittest.TestCase):
             self.assertIn('mount failed', next(self.directory.glob('deploy-*/result.txt')).read_text())
             for title in ('TMPS10071', 'TMPS10072'):
                 self.args.app_dir = package(self.root / title, title)
+                (self.args.app_dir / 'eboot.bin').chmod(0o755)
                 shell.reset_mock()
                 with self.assertRaisesRegex(ValueError, 'registration'):
                     dev.deploy(self.args, harness)
                 shell.assert_not_called()
+
+    def test_deploy_observer_arguments_and_cli_defaults(self):
+        source = self.root / 'observer.d'
+        source.write_text('BEGIN { jail = $1; }\n')
+        for command in (['deploy', str(self.app), '--observer', str(source)],
+                        ['deploy', str(self.app), '--observer', str(source), '--observer-seconds', '300'],
+                        ['logs', '--observer']):
+            with self.subTest(command=command), patch.object(harness.sys, 'argv',
+                    ['syscore', '--out', str(self.root), 'dev', *command]), \
+                    patch.object(dev, 'main', return_value=0) as main:
+                self.assertEqual(harness.main(), 0)
+                args = main.call_args.args[0]
+                if command[0] == 'deploy':
+                    config = dev.deploy_observer_config(args)
+                    self.assertEqual(config['seconds'], 300 if command[-1] == '300' else 30)
+                    self.assertEqual(config['data'], source.read_bytes())
+                else:
+                    self.assertTrue(args.observer)
+        self.args.observer = source
+        for seconds in (0, -1, 301):
+            with self.subTest(seconds=seconds), self.assertRaisesRegex(ValueError, '1..300'):
+                self.args.observer_seconds = seconds
+                dev.deploy_observer_config(self.args)
+        self.args.observer_seconds = 1
+        for data, valid in ((b'a' * 65536, True), (b'a' * 65537, False),
+                            (b'\xff', False), (b'\0', False)):
+            source.write_bytes(data)
+            with self.subTest(size=len(data), valid=valid):
+                if valid:
+                    self.assertEqual(dev.deploy_observer_config(self.args)['data'], data)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'ASCII'):
+                        dev.deploy_observer_config(self.args)
+        for path in (self.root, self.root / 'missing'):
+            self.args.observer = path
+            with self.assertRaisesRegex(ValueError, 'regular file'):
+                dev.deploy_observer_config(self.args)
+
+    def test_deploy_observer_uses_bounded_compressed_control_chunks(self):
+        source = self.root / 'observer.d'
+        data = base64.b64encode(os.urandom(45000))
+        source.write_bytes(data)
+        self.args.observer = source
+        self.args.observer_seconds = 7
+        with patch.object(harness, 'owner_alive', return_value=True), patch.object(
+                dev, 'shell', return_value='deployed\n') as shell:
+            self.assertEqual(dev.deploy(self.args, harness), 0)
+        commands = [call.args[1] for call in shell.call_args_list]
+        chunks = []
+        for i, command in enumerate(commands[:-2]):
+            prefix = 'sh /mnt/dev-guest.sh observer-source ' + ('reset' if i == 0 else 'append') + ' '
+            self.assertTrue(command.startswith(prefix))
+            chunk = command.removeprefix(prefix)
+            self.assertLessEqual(len(chunk), 4096)
+            chunks.append(chunk)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(gzip.decompress(base64.b64decode(''.join(chunks))), data)
+        self.assertEqual(commands[-2], 'sh /mnt/dev-guest.sh observer-source ready')
+        self.assertRegex(commands[-1], r'^sh /mnt/dev-guest.sh deploy TMPS10071 deploy-[a-f0-9]+ 7$')
+
+    def test_observer_logs_wait_and_fetch_compressed_streams_into_the_deploy(self):
+        generation = self.directory / 'deploy-abc'
+        generation.mkdir()
+        self.args.observer = True
+        for ended in (False, True):
+            trace = (b'0 pid 123 exec-success\n' + bytes(range(256)) * 64 + b'\n' +
+                     (b'S24-DEV-OBSERVER-END\n' if ended else b''))
+            streams = dict(txt=trace, err=b'authored diagnostic\n')
+            def reply(directory, command, **kwargs):
+                self.assertEqual(directory, self.directory)
+                if command.endswith('observer-info'):
+                    return 'dev-observer deploy-abc 2\n'
+                if command.endswith('observer-wait'):
+                    self.assertEqual(kwargs, dict(timeout=17, guest_timeout=12))
+                    return 'observer-dtrace-status=124\n'
+                part = command.rsplit(' ', 1)[-1]
+                self.assertIn(f'observer-export {part}', command)
+                self.assertGreater(kwargs['max_output'], 1024 * 1024)
+                encoded = base64.encodebytes(gzip.compress(streams[part])).decode()
+                lines = encoded.splitlines()
+                # Live terminal lines arrive between whole base64 lines on COM2.
+                lines.insert(1, 'S24-TERMINAL [SceLncService] launchApp(CUSA11302)')
+                body = '\n'.join(lines)
+                return f'S24-DEV-OBSERVER-DATA-BEGIN\n{body}\nS24-DEV-OBSERVER-DATA-END\n'
+            with self.subTest(ended=ended), patch.object(harness, 'owner_alive', return_value=True), \
+                    patch.object(dev, 'shell', side_effect=reply) as shell, \
+                    patch.object(dev.sys, 'stdout', new_callable=io.StringIO) as output:
+                self.assertEqual(dev.logs(self.args, harness), 0)
+                self.assertEqual(shell.call_count, 4)
+                self.assertIn('observer-dtrace-status=124', output.getvalue())
+                self.assertIn('observer-end-marker=' + ('present' if ended else 'missing'), output.getvalue())
+                self.assertEqual((generation / 'observer.txt').read_bytes(), streams['txt'])
+                self.assertEqual((generation / 'observer.err').read_bytes(), streams['err'])
+
+    def test_observer_fetch_refuses_missing_frames_and_invalid_compression(self):
+        (self.directory / 'deploy-abc').mkdir()
+        self.args.observer = True
+        compressed = bytearray(gzip.compress(b'authored trace'))
+        compressed[10] = 7  # Invalid DEFLATE block type, after a valid gzip header.
+        broken = base64.b64encode(compressed).decode()
+        for frame in ('missing', 'S24-DEV-OBSERVER-DATA-BEGIN\nYWJj\nS24-DEV-OBSERVER-DATA-END\n',
+                      f'S24-DEV-OBSERVER-DATA-BEGIN\n{broken}\nS24-DEV-OBSERVER-DATA-END\n'):
+            with self.subTest(frame=frame), patch.object(harness, 'owner_alive', return_value=True), \
+                    patch.object(dev, 'shell', side_effect=['dev-observer deploy-abc 0\n',
+                        'observer-dtrace-status=2\n', frame, frame, frame]) as shell:
+                with self.assertRaisesRegex(RuntimeError, 'compressed observer'):
+                    dev.logs(self.args, harness)
+                self.assertEqual(shell.call_count, 5, 'three export attempts before refusing')
+
+    def test_observer_fetch_retries_a_frame_split_by_a_long_terminal_line(self):
+        generation = self.directory / 'deploy-abc'
+        generation.mkdir()
+        self.args.observer = True
+        good = base64.encodebytes(gzip.compress(b'trace\nS24-DEV-OBSERVER-END\n')).decode().splitlines()
+        # A terminal line over sh's 1 KiB buffer is written in two parts with a
+        # base64 line between them: that base64 line is lost on the first try.
+        split = ['S24-TERMINAL ' + 'x' * 1010 + good[0], 'rest of the long line'] + good[1:]
+        frames = ['S24-DEV-OBSERVER-DATA-BEGIN\n' + '\n'.join(lines) + '\nS24-DEV-OBSERVER-DATA-END\n'
+                  for lines in (split, good)]
+        err = 'S24-DEV-OBSERVER-DATA-BEGIN\n' + base64.b64encode(gzip.compress(b'')).decode() + \
+            '\nS24-DEV-OBSERVER-DATA-END\n'
+        with patch.object(harness, 'owner_alive', return_value=True), \
+                patch.object(dev, 'shell', side_effect=['dev-observer deploy-abc 0\n',
+                    'observer-dtrace-status=124\n', frames[0], frames[1], err]) as shell, \
+                patch.object(dev.sys, 'stdout', new_callable=io.StringIO):
+            self.assertEqual(dev.logs(self.args, harness), 0)
+            self.assertEqual(shell.call_count, 5)
+        self.assertEqual((generation / 'observer.txt').read_bytes(), b'trace\nS24-DEV-OBSERVER-END\n')
+
+    def test_shared_apps_requires_at_least_one_eboot_execute_bit(self):
+        eboot = self.app / 'eboot.bin'
+        args = argparse.Namespace(share_app=[self.app], out=str(self.root))
+        eboot.chmod(0o644)
+        with self.assertRaises(ValueError) as error:
+            dev.shared_apps(args, harness)
+        self.assertEqual(str(error.exception),
+                         'shared app eboot.bin is not executable; p9fs passes host modes '
+                         '(chmod a+x on a private copy)')
+        self.assertEqual(eboot.stat().st_mode & 0o777, 0o644)
+        for mode in (0o744, 0o654, 0o645):
+            with self.subTest(mode=oct(mode)):
+                eboot.chmod(mode)
+                self.assertEqual(dev.shared_apps(args, harness), self.state['apps'])
 
     def test_shared_apps_rejects_links_and_special_nodes_without_following_them(self):
         link = self.app / 'Content'
@@ -1005,17 +1153,63 @@ fi''',
             'kill': '''echo "native-kill $*" >> "$R/calls"
 [ "${KILL_RC:-0}" = 0 ] || exit "$KILL_RC"
 touch "$R/title-signalled"''',
-            'timeout': '[ "$1" = --foreground ] || exit 99; shift 4; exec "$@"',
+            'timeout': '''case $1 in
+--foreground) shift 4 ;;
+-s)
+    [ "$2" = INT ] && [ "$3" = -k ] && [ "$4" = 2 ] || exit 99
+    echo "observer-timeout $*" >> "$R/calls"
+    shift 5 ;;
+*) exit 99 ;;
+esac
+exec "$@"''',
+            'dtrace': '''echo "dtrace $*" >> "$R/calls"
+[ "$#" = 8 ] && [ "$8" = 42 ] || exit 99
+if [ "${OBSERVER_FAIL:-0}" = 1 ]; then echo 'authored compile error' >&2; exit 2; fi
+[ "${OBSERVER_BEGIN:-1}" = 0 ] || echo S24-DEV-OBSERVER-BEGIN
+echo 'authored observer diagnostic' >&2
+while [ ! -f "$R/observer-release" ]; do /bin/sleep 0.01; done
+[ "${OBSERVER_END:-1}" = 0 ] || echo S24-DEV-OBSERVER-END
+exit "${OBSERVER_RC:-0}"''',
             'sleep': 'exec /bin/sleep 0.01',
             'mount': '''echo "mount $*" >> "$R/calls"
+if [ "$*" = -p ]; then
+    [ "${MOUNT_TABLE_RC:-0}" = 0 ] || exit "$MOUNT_TABLE_RC"
+    [ ! -f "$R/mounts" ] || cat "$R/mounts"
+    exit 0
+fi
 [ "${HANG_STEP:-}" != mount ] || exec /bin/sleep 30
 [ "${MOUNT_RC:-0}" = 0 ] || exit "$MOUNT_RC"
 for target do :; done
+if [ "$2" = nullfs ]; then
+    [ "${TROPHY_MOUNT_RC:-0}" = 0 ] || exit "$TROPHY_MOUNT_RC"
+    printf '/var/empty %s nullfs ro 0 0\\n' "$target" >> "$R/mounts"
+    exit 0
+fi
+printf 'devTMPS10071 %s p9fs ro 0 0\\n' "$target" >> "$R/mounts"
 mkdir -p "$target/sce_sys"
 touch "$target/eboot.bin" "$target/sce_sys/param.sfo"''',
             'umount': '''echo "umount $*" >> "$R/calls"
 [ "${HANG_STEP:-}" != unmount ] || exec /bin/sleep 30
-exit "${UMOUNT_RC:-0}"''',
+[ "${UMOUNT_RC:-0}" = 0 ] || exit "$UMOUNT_RC"
+if [ -f "$R/mounts" ]; then
+    awk -v p="$1" '$2 != p' "$R/mounts" > "$R/mounts-next" || exit 1
+    mv -f "$R/mounts-next" "$R/mounts"
+fi''',
+            'stat': '''[ "$1" = -f ] && [ "$2" = %HT ] && [ "$#" = 3 ] || exit 99
+echo "stat $*" >> "$R/calls"
+[ "${HANG_STEP:-}" != trophy-type ] || exec /bin/sleep 30
+[ "$LC_ALL" = C ] || exit 99
+if [ -n "${TROPHY_LOOKUP_ERROR:-}" ]; then
+    echo "stat: $3: lstat: $TROPHY_LOOKUP_ERROR" >&2
+    exit 1
+fi
+if [ -L "$3" ]; then echo 'Symbolic Link'
+elif [ -d "$3" ]; then echo Directory
+elif [ -e "$3" ]; then echo 'Regular File'
+else
+    echo "stat: $3: lstat: No such file or directory" >&2
+    exit 1
+fi''',
             'jexec': '''[ "$*" = '-d /lnc_kick sony /lnc_kick/eboot.bin' ] || exit 99
 action=$(cat "$J/lnc_kick/action")
 echo "$action $(cat "$J/lnc_kick/title_id")" >> "$R/calls"
@@ -1062,12 +1256,96 @@ exit "${LAUNCH_RC:-0}"''',
             path = self.bin / name
             path.write_text('#!/bin/sh\n' + body + '\n')
             path.chmod(0o755)
+        self.addCleanup(self.finish_observer)
 
-    def deploy(self, generation='deploy-abc', **env):
+    def guest_command(self, *args, **env):
         return subprocess.run(['sh', str(Path(harness.HERE, 'syscore_dev_guest.sh')),
-                               'deploy', 'TMPS10071', generation], capture_output=True, text=True,
+                               *args], capture_output=True, text=True,
             timeout=5, env=dict(os.environ, PATH=str(self.bin)+os.pathsep+os.environ['PATH'],
                                R=str(self.r), J=str(self.j), **env))
+
+    def deploy(self, generation='deploy-abc', observer_seconds=None, **env):
+        args = ['deploy', 'TMPS10071', generation]
+        if observer_seconds is not None:
+            args.append(str(observer_seconds))
+        return self.guest_command(*args, **env)
+
+    def finish_observer(self):
+        (self.r / 'observer-release').touch()
+        if (self.r / 'deploy-observer.pid').exists():
+            result = self.guest_command('observer-wait')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_observer_starts_before_launch_and_keeps_running_until_collected(self):
+        source = b'BEGIN { jail = $1; }\n'
+        encoded = base64.b64encode(gzip.compress(source)).decode()
+        for mode, chunk in (('reset', encoded[:16]), ('append', encoded[16:])):
+            result = self.guest_command('observer-source', mode, chunk)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.guest_command('observer-source', 'ready').returncode, 0)
+        self.assertEqual((self.r / 'deploy-observer.d').read_bytes(), source)
+        result = self.deploy(observer_seconds=30, OBSERVER_RC='124')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('dev-observer-started', result.stdout)
+        self.assertFalse((self.r / 'deploy-observer.done').exists())
+        program = (self.r / 'deploy-observer-run.d').read_text()
+        self.assertTrue(program.startswith('BEGIN { printf("S24-DEV-OBSERVER-BEGIN\\n"); }\n'))
+        self.assertIn(source.decode(), program)
+        self.assertTrue(program.endswith('END { printf("S24-DEV-OBSERVER-END\\n"); }\n'))
+        calls = (self.r / 'calls').read_text().splitlines()
+        trace = f'dtrace -q -x bufsize=16m -x switchrate=50hz -s {self.r}/deploy-observer-run.d 42'
+        self.assertLess(calls.index(trace), calls.index('launch TMPS10071'))
+        self.assertIn('observer-timeout -s INT -k 2 30 ', '\n'.join(calls))
+        (self.r / 'calls').write_text('')
+        result = self.deploy('deploy-def')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('previous deploy observer still running', result.stdout)
+        self.assertEqual((self.r / 'calls').read_text(), '')
+        result = self.guest_command('observer-source', 'reset', encoded)
+        self.assertNotEqual(result.returncode, 0)
+        (self.r / 'observer-release').touch()
+        result = self.guest_command('observer-wait')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('observer-dtrace-status=124', result.stdout)
+        for part in ('txt', 'err'):
+            result = self.guest_command('observer-export', part)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            encoded = result.stdout.split('S24-DEV-OBSERVER-DATA-BEGIN\n')[1].split(
+                'S24-DEV-OBSERVER-DATA-END')[0]
+            self.assertEqual(gzip.decompress(base64.b64decode(encoded)),
+                             (self.r / f'deploy-observer.{part}').read_bytes())
+
+    def test_requested_observer_without_begin_fails_before_launch(self):
+        for env in (dict(OBSERVER_FAIL='1'), dict(OBSERVER_BEGIN='0')):
+            with self.subTest(env=env):
+                (self.r / 'deploy-observer.d').write_text('BEGIN { jail = $1; }\n')
+                (self.r / 'calls').write_text('')
+                result = self.deploy(observer_seconds=1, **env)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('BEGIN marker missing', result.stdout)
+                self.assertNotIn('launch TMPS10071', (self.r / 'calls').read_text())
+                self.finish_observer()
+
+    def test_observer_collection_wait_is_bounded_even_if_the_process_stalls(self):
+        (self.r / 'deploy-observer.d').write_text('BEGIN { jail = $1; }\n')
+        self.assertEqual(self.deploy(observer_seconds=1).returncode, 0)
+        (self.r / 'deploy-observer.deadline').write_text(str(int(time.time()) - 1) + '\n')
+        result = self.guest_command('observer-wait')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('did not end within its deadline', result.stdout)
+
+    def test_observer_done_marker_does_not_hide_a_surviving_child(self):
+        child = subprocess.Popen(['/bin/sleep', '30'])
+        def reap():
+            child.terminate()
+            child.wait(timeout=5)
+        self.addCleanup(reap)
+        (self.r / 'deploy-observer.done').touch()
+        (self.r / 'deploy-observer.child-pid').write_text(str(child.pid) + '\n')
+        result = self.deploy()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('previous deploy observer still running', result.stdout)
+        self.assertFalse((self.r / 'calls').exists())
 
     def test_shutdown_diagnostics_capture_each_jail_process_and_bound_hung_walks(self):
         (self.bin / 'ps').write_text('''#!/bin/sh
@@ -1109,13 +1387,143 @@ echo "kernel stack pid=$2"
             result = self.deploy(generation)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('dev-launched TMPS10071', result.stdout)
+            self.assertIn('dev-trophy-policy TMPS10071 no trophy directory', result.stdout)
+            self.assertEqual((self.r / 'dev-trophy-type.txt').read_text(), 'absent\n')
         calls = (self.r / 'calls').read_text().splitlines()
         stop = calls.index('stop TMPS10071')
         install = next(i for i, call in enumerate(calls) if 'mount -t p9fs -o ro devTMPS10071' in call)
         launch = calls.index('launch TMPS10071')
         self.assertLess(stop, install)
         self.assertLess(install, launch)
+        self.assertFalse(any('mount -t nullfs' in call for call in calls))
         self.assertIn(f'umount {self.j}/system_ex/app/TMPS10071', calls)
+
+    def test_trophy_policy_mounts_after_verify_and_unmounts_first_on_redeploy(self):
+        target = self.j / 'system_ex/app/TMPS10071'
+        (target / 'sce_sys/trophy').mkdir()
+        marker = self.r / 'dev-trophy-TMPS10071'
+        for generation in ('deploy-abc', 'deploy-def'):
+            with self.subTest(generation=generation):
+                (self.r / 'calls').write_text('')
+                result = self.deploy(generation)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('dev-trophy-policy TMPS10071 sce_sys/trophy hidden (ADR-016)', result.stdout)
+                self.assertTrue(marker.is_file())
+                self.assertEqual((self.r / 'dev-trophy-type.txt').read_text(), 'directory\n')
+                calls = (self.r / 'calls').read_text().splitlines()
+                install = calls.index(f'mount -t p9fs -o ro devTMPS10071 {target}')
+                trophy = calls.index(f'mount -t nullfs -o ro /var/empty {target}/sce_sys/trophy')
+                launch = calls.index('launch TMPS10071')
+                self.assertLess(install, trophy)
+                self.assertLess(trophy, launch)
+                self.assertLess(result.stdout.index('dev-step verify entering'),
+                                result.stdout.index('dev-step trophy-type entering'))
+                self.assertLess(result.stdout.index('dev-step trophy-type entering'),
+                                result.stdout.index('dev-step trophy entering'))
+                self.assertLess(result.stdout.index('dev-step trophy entering'),
+                                result.stdout.index('dev-installed TMPS10071'))
+                if generation == 'deploy-def':
+                    unmount_trophy = calls.index(f'umount {target}/sce_sys/trophy')
+                    unmount = calls.index(f'umount {target}')
+                    self.assertLess(calls.index('stop TMPS10071'), unmount_trophy)
+                    self.assertLess(unmount_trophy, unmount)
+                    self.assertLess(unmount, install)
+
+    def test_stale_trophy_overmount_without_marker_is_unmounted_before_target(self):
+        target = self.j / 'system_ex/app/TMPS10071'
+        (target / 'sce_sys/trophy').mkdir()
+        (self.r / 'dev-mounted-TMPS10071').touch()
+        (self.r / 'mounts').write_text(f'/var/empty {target}/sce_sys/trophy nullfs ro 0 0\n')
+        self.assertFalse((self.r / 'dev-trophy-TMPS10071').exists())
+        result = self.deploy()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.r / 'calls').read_text().splitlines()
+        query = calls.index('mount -p')
+        trophy = calls.index(f'umount {target}/sce_sys/trophy')
+        unmount = calls.index(f'umount {target}')
+        install = calls.index(f'mount -t p9fs -o ro devTMPS10071 {target}')
+        self.assertLess(calls.index('stop TMPS10071'), query)
+        self.assertLess(query, trophy)
+        self.assertLess(trophy, unmount)
+        self.assertLess(unmount, install)
+
+    def test_trophy_marker_does_not_authorize_unmount_of_an_unmounted_path(self):
+        target = self.j / 'system_ex/app/TMPS10071'
+        marker = self.r / 'dev-trophy-TMPS10071'
+        marker.touch()
+        (self.r / 'dev-mounted-TMPS10071').touch()
+        (self.r / 'mounts').write_text(
+            f'/var/empty {target}/sce_sys/trophy-old nullfs ro 0 0\n'
+            f'{target}/sce_sys/trophy /unrelated nullfs ro 0 0\n')
+        result = self.deploy()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.r / 'calls').read_text().splitlines()
+        self.assertNotIn(f'umount {target}/sce_sys/trophy', calls)
+        self.assertIn(f'umount {target}', calls)
+        self.assertFalse(marker.exists())
+
+    def test_trophy_mount_table_error_stops_before_changing_mounts(self):
+        result = self.deploy(MOUNT_TABLE_RC='1')
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.r / 'calls').read_text()
+        self.assertIn('mount -p', calls)
+        self.assertNotIn('umount ', calls)
+        self.assertNotIn('mount -t ', calls)
+        self.assertNotIn('launch TMPS10071', calls)
+
+    def test_regular_trophy_file_launches_without_overmount(self):
+        target = self.j / 'system_ex/app/TMPS10071'
+        (target / 'sce_sys/trophy').write_text('authored fixture')
+        result = self.deploy()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.r / 'dev-trophy-type.txt').read_text(), 'other\n')
+        self.assertIn('dev-trophy-policy TMPS10071 trophy path is not a directory', result.stdout)
+        calls = (self.r / 'calls').read_text()
+        self.assertNotIn('mount -t nullfs', calls)
+        self.assertIn('launch TMPS10071', calls)
+
+    def test_trophy_lookup_errors_fail_closed_before_launch(self):
+        for message in ('Permission denied', 'Operation not permitted',
+                        'Input/output error', 'Not a directory'):
+            with self.subTest(message=message):
+                (self.r / 'calls').write_text('')
+                result = self.deploy(TROPHY_LOOKUP_ERROR=message)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('dev step trophy-type failed', result.stdout)
+                self.assertIn(message, result.stdout)
+                self.assertNotIn('dev-trophy-policy', result.stdout)
+                self.assertNotIn('dev-installed', result.stdout)
+                calls = (self.r / 'calls').read_text()
+                self.assertNotIn('mount -t nullfs', calls)
+                self.assertNotIn('launch TMPS10071', calls)
+
+    def test_failed_trophy_mount_never_launches_or_marks_trophies_hidden(self):
+        target = self.j / 'system_ex/app/TMPS10071'
+        (target / 'sce_sys/trophy').mkdir()
+        result = self.deploy(TROPHY_MOUNT_RC='1')
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.r / 'calls').read_text().splitlines()
+        self.assertIn(f'mount -t nullfs -o ro /var/empty {target}/sce_sys/trophy', calls)
+        self.assertNotIn('launch TMPS10071', calls)
+        self.assertIn('dev step trophy failed', result.stdout)
+        self.assertNotIn('dev-installed', result.stdout)
+        self.assertNotIn('sce_sys/trophy hidden', result.stdout)
+        self.assertFalse((self.r / 'dev-trophy-TMPS10071').exists())
+        self.assertTrue((self.r / 'dev-mounted-TMPS10071').is_file())
+
+    def test_trophy_symlinks_are_refused_before_overmount_or_launch(self):
+        trophy = self.j / 'system_ex/app/TMPS10071/sce_sys/trophy'
+        for destination in (self.root, self.root / 'missing'):
+            with self.subTest(destination=destination):
+                trophy.symlink_to(destination, target_is_directory=True)
+                (self.r / 'calls').write_text('')
+                result = self.deploy()
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('unsafe trophy path', result.stdout)
+                calls = (self.r / 'calls').read_text()
+                self.assertNotIn('mount -t nullfs', calls)
+                self.assertNotIn('launch TMPS10071', calls)
+                trophy.unlink()
 
     def test_failed_stop_or_old_helper_never_mounts_or_launches(self):
         for index, env in enumerate((dict(STOP_RC='6'), dict(OLD_HELPER='1'),
@@ -1178,7 +1586,7 @@ echo "kernel stack pid=$2"
                 self.assertEqual(self.deploy().returncode, 0)
 
     def test_each_hung_mount_or_launch_step_is_bounded(self):
-        for name in ('unmount', 'mount', 'launch'):
+        for name in ('unmount', 'mount', 'trophy-type', 'launch'):
             with self.subTest(name=name):
                 (self.r / 'calls').write_text('')
                 (self.r / 'dev-mounted-TMPS10071').touch()

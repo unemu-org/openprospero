@@ -44,6 +44,24 @@ class GuestEvidence(unittest.TestCase):
                 self.assertIn(f'(sy_call_t *)sys_{name}', entry)
                 self.assertIn('.sy_narg = 0' if nr == 325 else f'AS({name}_args)', entry)
 
+    def test_priority_queries_use_generated_orbis_overrides(self):
+        records = {r['nr']: r for r in tomllib.loads(
+            (REPO / 'contracts/orbis/syscalls.toml').read_text())['syscall']}
+        table = (REPO / 'kernel/sys/compat/orbis/orbis_sysent.c').read_text()
+        for nr, suffix in ((332, 'max'), (333, 'min')):
+            with self.subTest(nr=nr):
+                record = records[nr]
+                self.assertEqual(record['class'], 'adapter')
+                self.assertEqual(record['status'], 'implemented')
+                self.assertTrue(record['overrides_freebsd'])
+                self.assertIn('MEASURED', record['override_reason'])
+                self.assertIn('t6_sched_priority.expected', record['override_reason'])
+                name = f'orbis_sched_get_priority_{suffix}'
+                entry = next(line for line in table.splitlines()
+                             if line.endswith(f'/* {nr} = {name} */'))
+                self.assertIn(f'(sy_call_t *)sys_{name}', entry)
+                self.assertIn(f'AS({name}_args)', entry)
+
     def test_state_gate_requires_range_lock_and_cleanup_evidence(self):
         out = self.output('freebsd_state')
         for label in ('203 mlock wires the 32 KiB Music Core range in jail',

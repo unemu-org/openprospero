@@ -140,3 +140,39 @@ sys_orbis_thr_set_name(struct thread *td, struct orbis_thr_set_name_args *uap)
 		return (0);
 	return (error);
 }
+
+/*
+ * MEASURED PS4 11.00 title: tests/experiments/t6_sched_priority.expected.
+ * FIFO/RR use 256..767; other policies, including OTHER, return EINVAL.
+ * The READ libkernel K/S/W+0x58280 OTHER row is library-only.
+ * Only the Orbis sysent uses these bounds; scheduling and 455/466 are separate.
+ */
+static int
+orbis_sched_priority_bound(struct thread *td, int policy, bool maximum)
+{
+
+	switch (policy) {
+	case 1: /* FIFO */
+	case 3: /* RR */
+		td->td_retval[0] = maximum ? 767 : 256;
+		return (0);
+	default:
+		return (EINVAL);
+	}
+}
+
+int
+sys_orbis_sched_get_priority_max(struct thread *td,
+    struct orbis_sched_get_priority_max_args *uap)
+{
+
+	return (orbis_sched_priority_bound(td, uap->policy, true));
+}
+
+int
+sys_orbis_sched_get_priority_min(struct thread *td,
+    struct orbis_sched_get_priority_min_args *uap)
+{
+
+	return (orbis_sched_priority_bound(td, uap->policy, false));
+}

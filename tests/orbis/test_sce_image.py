@@ -40,6 +40,8 @@ def compile_reader(out, cc, image_source=None):
                       dynlib.index("\tif (obj->is_libkernel && strcmp")]
     reads = dynlib[dynlib.index("\t\tcase PT_DYNAMIC:"):
                    dynlib.index("\t\tcase PT_TLS:")]
+    mapped = dynlib[dynlib.index("static bool\nsce_is_mapped("):
+                    dynlib.index("/* Whether [vaddr, vaddr + len)")]
     publication = dynlib[dynlib.index("\tobj->pending = !obj->relocated;"):
                          dynlib.index("\tsce_dbg_mapped(td->td_proc, obj);")]
     types = r"""
@@ -94,6 +96,17 @@ int layout(const char *path, uint32_t *types, int *nranges) {
  if(!e) {
   for(int i=0;i<im.ehdr.e_phnum;i++) types[i]=im.phdr[i].p_type;
   *nranges=im.nranges;
+ }
+ fclose(vp.fp); return e;
+}
+int mapped_layout(const char *path, Elf64_Phdr *segments, int *count) {
+ struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread td={0}; struct sce_image im;
+ reset_logs(); if(!vp.fp) return errno;
+ int e=sce_image_open(&td,&vp,&im);
+ if(!e) {
+  *count=0;
+  for(int i=0;i<im.ehdr.e_phnum;i++)
+   if(sce_is_mapped(&im.phdr[i])) segments[(*count)++]=im.phdr[i];
  }
  fclose(vp.fp); return e;
 }
@@ -155,7 +168,7 @@ out_unmap:
             + "\n#endif\n"  # header guard of sce_dynlib.h
             + no_includes((SCE / "sce_image.h").read_text())
             + no_includes(image_source or (SCE / "sce_image.c").read_text())
-            + types + tables + api)
+            + types + tables + mapped + api)
     source = out / "reader.c"
     source.write_text(text)
     library = out / "reader.so"
@@ -166,6 +179,8 @@ out_unmap:
     lib.exec_marker.argtypes = [ctypes.c_char_p, ctypes.c_int]
     lib.layout.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32),
                            ctypes.POINTER(ctypes.c_int)]
+    lib.mapped_layout.argtypes = [ctypes.c_char_p, ctypes.c_void_p,
+                                  ctypes.POINTER(ctypes.c_int)]
     lib.text_index.argtypes = [ctypes.c_char_p]
     lib.classify.argtypes = [ctypes.c_char_p]
     lib.fingerprint.argtypes = [ctypes.c_void_p]
@@ -254,6 +269,20 @@ def self_entries(data):
     count, = struct.unpack_from("<H", data, 0x18)
     return [(32 + i * 32, struct.unpack_from("<4Q", data, 32 + i * 32))
             for i in range(count)]
+
+
+def comment_fixture(plain):
+    """Append an authored, unmapped COMMENT PHDR and payload to our ELF."""
+    elf = bytearray(plain)
+    index = len(build.phdrs(elf))
+    offset = (len(elf) + 15) & ~15
+    elf.extend(bytes(offset - len(elf)))
+    payload = bytes((i * 13 + 5) % 256 for i in range(0x5C))
+    elf.extend(payload)
+    struct.pack_into("<II6Q", elf, 64 + 56 * index,
+                     build.PT_SCE_COMMENT, 4, offset, 0, 0, len(payload), 0, 1)
+    struct.pack_into("<H", elf, 0x38, index + 1)
+    return elf, index
 
 
 def executable_duplicate_fixture(duplicate=True):
@@ -451,6 +480,155 @@ class ImageReader(unittest.TestCase):
             buf = ctypes.create_string_buffer(ph[5])
             self.assertEqual(self.lib.read_image(path, ph[2], buf, ph[5], 0), 0, i)
             self.assertEqual(buf.raw, self.dynamic[ph[2]:ph[2] + ph[5]], i)
+
+    def test_self_trailing_bytes_preserve_segment_layout_and_contents(self):
+        for plain, static in ((self.static, 1), (self.dynamic, 0)):
+            wrapped = build.fake_self(plain)
+            headers = [ph for _, _, ph in build.phdrs(plain)]
+            for size in (0, 1, 10, 17, 188, 4096):
+                with self.subTest(static=static, trailer_size=size):
+                    trailer = bytes((i * 29 + 7) % 256 for i in range(size))
+                    path = self.save(wrapped + trailer)
+                    self.assertEqual(self.lib.classify(path), 0)
+                    self.assertEqual(self.lib.is_static(), static)
+                    types = (ctypes.c_uint32 * 64)()
+                    nranges = ctypes.c_int()
+                    self.assertEqual(self.lib.layout(path, types, ctypes.byref(nranges)), 0)
+                    self.assertEqual(list(types[:len(headers)]), [ph[0] for ph in headers])
+                    self.assertEqual(nranges.value, len(self_entries(wrapped)) // 2)
+                    buf = ctypes.create_string_buffer(64 + 56 * len(headers))
+                    self.assertEqual(self.lib.read_image(path, 0, buf, len(buf), 0), 0)
+                    self.assertEqual(buf.raw, plain[:len(buf)])
+                    for i, ph in enumerate(headers):
+                        if not ph[5]:
+                            continue
+                        buf = ctypes.create_string_buffer(ph[5])
+                        self.assertEqual(self.lib.read_image(path, ph[2], buf, len(buf), 0), 0, i)
+                        self.assertEqual(buf.raw, plain[ph[2]:ph[2] + ph[5]], i)
+                    self.assertEqual(self.lib.logs(), 0)
+
+    def test_self_declared_size_larger_than_file_is_refused(self):
+        data = bytearray(self.wrapped)
+        struct.pack_into("<Q", data, 0x10, len(data) + 1)
+        self.refused(data, "SELF file size exceeds file")
+
+    def test_self_segment_cannot_extend_into_trailing_bytes(self):
+        data = bytearray(self.wrapped)
+        _, (_, offset, size, _) = self_entries(data)[-1]
+        # Leave the last payload byte outside the declared SELF but in the file.
+        struct.pack_into("<Q", data, 0x10, offset + size - 1)
+        data.extend(b"authored trailer")
+        self.refused(data, "SELF payload outside file")
+
+    def test_optional_comment_preserves_mapped_segments_and_contents(self):
+        for plain in (self.static, self.dynamic):
+            baseline = build.fake_self(plain)
+            segments = ctypes.create_string_buffer(64 * 56)
+            count = ctypes.c_int()
+            self.assertEqual(self.lib.mapped_layout(self.save(baseline), segments,
+                                                    ctypes.byref(count)), 0)
+            expected = segments.raw[:count.value * 56]
+            elf, index = comment_fixture(plain)
+            comment = build.phdrs(elf)[index][2]
+            for present in (False, True):
+                with self.subTest(dynamic=plain is self.dynamic, provider=present):
+                    wrapped = build.fake_self(elf, omit=() if present else (index,))
+                    path = self.save(wrapped)
+                    if present:
+                        # Opening/classifying must not read the COMMENT payload.
+                        physical = self_entries(wrapped)[-1][1][1]
+                        self.lib.fault(physical, errno.EIO, 0)
+                    self.assertEqual(self.lib.classify(path), 0)
+                    self.assertEqual(self.lib.mapped_layout(path, segments,
+                                                            ctypes.byref(count)), 0)
+                    self.assertEqual(segments.raw[:count.value * 56], expected)
+                    types = (ctypes.c_uint32 * 64)()
+                    nranges = ctypes.c_int()
+                    self.assertEqual(self.lib.layout(path, types, ctypes.byref(nranges)), 0)
+                    self.assertEqual(types[index], build.PT_SCE_COMMENT)
+                    self.assertEqual(nranges.value, len(self_entries(baseline)) // 2)
+                    for _, _, ph in build.phdrs(plain):
+                        if ph[0] not in (build.PT_LOAD, build.PT_SCE_RELRO,
+                                         build.PT_SCE_DYNLIBDATA) or not ph[5]:
+                            continue
+                        buf = ctypes.create_string_buffer(ph[5])
+                        self.assertEqual(self.lib.read_image(path, ph[2], buf, ph[5], 0), 0)
+                        # The first LOAD includes the updated ELF/PHDR headers.
+                        self.assertEqual(buf.raw, elf[ph[2]:ph[2] + ph[5]])
+                    buf = ctypes.create_string_buffer(b"guard", 5)
+                    self.assertEqual(self.lib.read_image(path, comment[2], buf, 5, 0),
+                                     errno.ENOEXEC)
+                    self.assertEqual(self.lib.reason(), b"uncovered SELF logical read")
+                    self.assertEqual(buf.raw, b"guard")
+
+    def test_libversion_without_provider_is_an_unread_trailer(self):
+        elf = bytearray(self.dynamic)
+        index = len(build.phdrs(elf))
+        trailer = b"authored SDK list"
+        struct.pack_into("<II6Q", elf, 64 + 56 * index,
+                         build.PT_SCE_LIBVERSION, 4, 0, 0, 0, len(trailer), 0, 1)
+        struct.pack_into("<H", elf, 0x38, index + 1)
+        wrapped = build.fake_self(elf)
+        elf_at = 32 + 32 * len(self_entries(wrapped))
+        struct.pack_into("<Q", wrapped, elf_at + 64 + 56 * index + 8, len(wrapped))
+        self.lib.fault(len(wrapped), errno.EIO, 0)
+        for data in (wrapped, wrapped + trailer):
+            self.assertEqual(self.lib.classify(self.save(data)), 0)
+            self.assertEqual(self.lib.logs(), 0)
+
+    def test_libversion_provider_is_refused(self):
+        elf, index = comment_fixture(self.dynamic)
+        wrapped = build.fake_self(elf)
+        elf_at = 32 + 32 * len(self_entries(wrapped))
+        struct.pack_into("<I", wrapped, elf_at + 64 + 56 * index, build.PT_SCE_LIBVERSION)
+        self.refused(wrapped, "SELF provider does not match PHDR size/type")
+
+    def test_comment_provider_size_mismatch_is_refused(self):
+        elf, _ = comment_fixture(self.dynamic)
+        wrapped = build.fake_self(elf)
+        entry, (_, _, size, _) = self_entries(wrapped)[-1]
+        struct.pack_into("<QQ", wrapped, entry + 16, size - 1, size - 1)
+        self.refused(wrapped, "SELF provider does not match PHDR size/type")
+
+    def test_comment_provider_keeps_container_checks(self):
+        elf, index = comment_fixture(self.dynamic)
+        valid = build.fake_self(elf)
+        entries = self_entries(valid)
+        meta = entries[-2][0]
+        entry, (_, _, size, _) = entries[-1]
+        elf_at = 32 + 32 * len(entries)
+        for fmt, offset, values, reason in (
+            ("<Q", entry + 8, (len(valid),), "SELF payload outside file"),
+            ("<Q", elf_at + 64 + 56 * index + 8, (1 << 30,),
+             "SELF logical range outside limit"),
+            ("<QQ", meta + 16, (0, 0), "invalid SELF metadata size"),
+            ("<Q", entries[-3][0], (0x2804 | (index << 20),),
+             "duplicate SELF provider"),
+        ):
+            with self.subTest(reason=reason):
+                data = bytearray(valid)
+                if reason == "duplicate SELF provider":
+                    # A second, separately stored payload names the same COMMENT.
+                    struct.pack_into("<QQ", data, entries[-3][0] + 16, size, size)
+                struct.pack_into(fmt, data, offset, *values)
+                self.refused(data, reason)
+
+    def test_comment_logical_overlap_is_refused_in_either_provider_order(self):
+        elf, index = comment_fixture(self.dynamic)
+        load = build.phdrs(elf)[0][2]
+        struct.pack_into("<Q", elf, 64 + 56 * index + 8, load[2])
+        valid = build.fake_self(elf)
+        entries = self_entries(valid)
+        pairs = [valid[entries[i][0]:entries[i][0] + 64]
+                 for i in range(0, len(entries), 2)]
+        for order in (pairs, pairs[::-1]):
+            with self.subTest(comment_first=order is not pairs):
+                data = bytearray(valid)
+                for i, pair in enumerate(order):
+                    offset = 32 + i * 64
+                    data[offset:offset + 64] = pair
+                    struct.pack_into("<Q", data, offset, 0x10004 | ((2 * i + 1) << 20))
+                self.refused(data, "overlapping SELF logical ranges")
 
     def test_duplicate_loads_are_one_provider_and_one_mapping(self):
         for size, copies in ((0x28, 2), (0x4001, 2), (0x28, 3)):

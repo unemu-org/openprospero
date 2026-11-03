@@ -237,9 +237,183 @@ locate() {
     printf '%s\n' "$target" > "$R/dev-target"
 }
 
+# Run inside a step: even lstat of a 9P path can block. Stock stat defaults
+# to lstat; only its C-locale ENOENT diagnostic authorizes an absent result.
+trophy_type() {
+    trophy_path=$1
+    if trophy_stat=$(LC_ALL=C stat -f '%HT' "$trophy_path" 2>&1); then
+        case $trophy_stat in
+        Directory) echo directory ;;
+        'Symbolic Link') echo 'unsafe trophy path' >&2; return 1 ;;
+        *) echo other ;;
+        esac
+    else
+        case $trophy_stat in
+        *': No such file or directory') echo absent ;;
+        *) printf '%s\n' "$trophy_stat" >&2; return 1 ;;
+        esac
+    fi
+}
+
+observer_running() {
+    # Completion is diagnostic: an interrupted worker can leave its child alive.
+    for observer_record in pid child-pid; do
+        [ -f "$R/deploy-observer.$observer_record" ] || continue
+        observer_live_pid=$(cat "$R/deploy-observer.$observer_record")
+        case $observer_live_pid in ''|*[!0-9]*|0|1) continue ;; esac
+        if kill -0 "$observer_live_pid" 2>/dev/null; then return 0; fi
+    done
+    return 1
+}
+
+observer_idle() {
+    if observer_running; then
+        echo 'previous deploy observer still running; deploy refused'
+        return 1
+    fi
+}
+
+observer_source() {
+    observer_idle || return 1
+    case $1 in
+    ready)
+        gzip -dc "$R/deploy-observer.gz" > "$R/deploy-observer.d" || return 1
+        rm -f "$R/deploy-observer.gz"
+        return 0 ;;
+    reset) : > "$R/deploy-observer.gz" ;;
+    append) ;;
+    *) return 1 ;;
+    esac
+    printf '%s\n' "$2" | base64 -d >> "$R/deploy-observer.gz"
+}
+
+# The worker owns/reaps timeout and records its status after DTrace closes
+# both streams. Its own descriptors never hold the control UART open.
+observer_worker() {
+    observer_child=
+    observer_finish() {
+        observer_status=$?
+        trap - EXIT HUP INT TERM
+        if [ -n "$observer_child" ]; then
+            kill -INT "$observer_child" 2>/dev/null || :
+            observer_tries=0
+            while kill -0 "$observer_child" 2>/dev/null && [ "$observer_tries" -lt 30 ]; do
+                sleep 0.1; observer_tries=$((observer_tries + 1))
+            done
+            kill -KILL "$observer_child" 2>/dev/null || :
+            if ! kill -0 "$observer_child" 2>/dev/null; then
+                wait "$observer_child" 2>/dev/null || :
+            fi
+        fi
+        printf '%s\n' "$observer_status" > "$R/deploy-observer.status"
+        : > "$R/deploy-observer.done"
+    }
+    trap observer_finish EXIT
+    trap 'exit 1' HUP INT TERM
+    (ulimit -f 8192; exec timeout -s INT -k 2 "$1" \
+        dtrace -q -x bufsize=16m -x switchrate=50hz -s "$R/deploy-observer-run.d" "$2") \
+        > "$R/deploy-observer.txt" 2> "$R/deploy-observer.err" & observer_child=$!
+    printf '%s\n' "$observer_child" > "$R/deploy-observer.child-pid"
+    observer_rc=0
+    wait "$observer_child" || observer_rc=$?
+    observer_child=
+    exit "$observer_rc"
+}
+
+observer_start() {
+    observer_jid=$(jls -j sony jid) || return 1
+    case $observer_jid in ''|*[!0-9]*|0) echo 'invalid observer jail ID'; return 1 ;; esac
+    {
+        printf 'BEGIN { printf("S24-DEV-OBSERVER-BEGIN\\n"); }\n'
+        cat "$R/deploy-observer.d" &&
+        printf '\nEND { printf("S24-DEV-OBSERVER-END\\n"); }\n'
+    } > "$R/deploy-observer-run.d" || return 1
+    rm -f "$R/deploy-observer.done" "$R/deploy-observer.status" \
+        "$R/deploy-observer.pid" "$R/deploy-observer.child-pid"
+    : > "$R/deploy-observer.txt"
+    : > "$R/deploy-observer.err"
+    printf '%s\n' "$generation" > "$R/deploy-observer.generation"
+    observer_now=$(date +%s) || return 1
+    printf '%s\n' "$((observer_now + $1 + 2))" > "$R/deploy-observer.deadline"
+    sh "$0" observer-worker "$1" "$observer_jid" < /dev/null \
+        > "$R/deploy-observer-worker.txt" 2>&1 & observer_worker_pid=$!
+    printf '%s\n' "$observer_worker_pid" > "$R/deploy-observer.pid"
+    observer_ticks=0
+    while [ "$observer_ticks" -lt 20 ]; do
+        if grep -qx 'S24-DEV-OBSERVER-BEGIN' "$R/deploy-observer.txt"; then
+            [ ! -f "$R/deploy-observer.done" ] || break
+            observer_running || break
+            echo "dev-observer-started pid=$observer_worker_pid seconds=$1 jail=$observer_jid"
+            return 0
+        fi
+        observer_running || break
+        sleep 1; observer_ticks=$((observer_ticks + 1))
+    done
+    kill -TERM "$observer_worker_pid" 2>/dev/null || :
+    observer_ticks=0
+    while observer_running && [ "$observer_ticks" -lt 30 ]; do
+        sleep 0.1; observer_ticks=$((observer_ticks + 1))
+    done
+    # Leave the worker alive to reap/report its child; killing both together
+    # races the status write. It has its own bounded termination handler.
+    if observer_running && [ -f "$R/deploy-observer.child-pid" ]; then
+        observer_cancel_pid=$(cat "$R/deploy-observer.child-pid")
+        case $observer_cancel_pid in
+        ''|*[!0-9]*|0|1) ;;
+        *) kill -KILL "$observer_cancel_pid" 2>/dev/null || : ;;
+        esac
+    fi
+    echo 'dev observer failed: BEGIN marker missing or observer exited before launch'
+    # dtrace's compile/enable error; line numbers count one prepended BEGIN line.
+    head -c 2048 "$R/deploy-observer.err" 2>/dev/null | sed 's/^/dev observer stderr: /'
+    return 1
+}
+
+observer_remaining() {
+    observer_deadline=$(cat "$R/deploy-observer.deadline") || return 1
+    case $observer_deadline in ''|*[!0-9]*) return 1 ;; esac
+    observer_now=$(date +%s) || return 1
+    observer_left=$((observer_deadline - observer_now))
+    if [ "$observer_left" -lt 0 ]; then observer_left=0; fi
+    [ "$observer_left" -le 302 ] || return 1
+    printf '%s\n' "$observer_left"
+}
+
+observer_info() {
+    observer_generation=$(cat "$R/deploy-observer.generation") || return 1
+    observer_left=$(observer_remaining) || return 1
+    echo "dev-observer $observer_generation $observer_left"
+}
+
+observer_wait() {
+    observer_left=$(observer_remaining) || return 1
+    observer_ticks=0
+    while observer_running; do
+        [ "$observer_ticks" -lt "$((observer_left + 10))" ] || {
+            echo 'deploy observer did not end within its deadline'; return 1;
+        }
+        sleep 1; observer_ticks=$((observer_ticks + 1))
+    done
+    observer_status=$(cat "$R/deploy-observer.status") || return 1
+    case $observer_status in ''|*[!0-9]*) return 1 ;; esac
+    echo "observer-dtrace-status=$observer_status"
+}
+
+observer_export() {
+    observer_idle || return 1
+    case $1 in txt|err) ;; *) return 1 ;; esac
+    [ -f "$R/deploy-observer.status" ] && [ -f "$R/deploy-observer.$1" ] || return 1
+    echo S24-DEV-OBSERVER-DATA-BEGIN
+    gzip -c "$R/deploy-observer.$1" | base64
+    echo S24-DEV-OBSERVER-DATA-END
+}
+
 deploy() {
     title=$1
     generation=$2
+    observer_seconds=${3:-0}
+    case $observer_seconds in ''|*[!0-9]*) echo 'invalid observer duration'; return 1 ;; esac
+    [ "$observer_seconds" -ge 0 ] && [ "$observer_seconds" -le 300 ] || return 1
     case $title in
     [A-Z][A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9]) ;;
     *) echo 'invalid TITLE_ID'; return 1 ;;
@@ -249,6 +423,7 @@ deploy() {
     deploy-*) ;; *) echo 'invalid deploy generation'; return 1 ;;
     esac
     grep -qx "$title" "$R/dev-titles" || { echo 'title not authorized at dev up'; return 1; }
+    observer_idle || return 1
     if [ -f "$R/dev-pending" ]; then
         pending=$(cat "$R/dev-pending")
         if [ -n "$pending" ] && kill -0 "$pending" 2>/dev/null; then
@@ -263,6 +438,13 @@ deploy() {
     # A failed stop must never lead to changing the mount beneath a live title.
     stop_title || return 1
     echo "dev-stopped $title"
+    # A cancelled mount_nullfs may have mounted without writing the marker.
+    # The kernel mount table does not traverse the old 9P tree.
+    mount -p > "$R/dev-mounts" || return 1
+    if awk -v p="$target/sce_sys/trophy" '$2 == p {found=1} END {exit !found}' "$R/dev-mounts"; then
+        step unmount-trophy umount "$target/sce_sys/trophy" || return 1
+    fi
+    rm -f "$R/dev-trophy-$title"
     if [ -f "$R/dev-mounted-$title" ]; then
         step unmount umount "$target" || return 1
         rm -f "$R/dev-mounted-$title"
@@ -272,7 +454,26 @@ deploy() {
     step mount mount -t p9fs -o ro "dev$title" "$target" || return 1
     : > "$R/dev-mounted-$title"
     step verify sh -c '[ -f "$1/eboot.bin" ] && [ -f "$1/sce_sys/param.sfo" ]' sh "$target" || return 1
+    step trophy-type sh "$0" trophy-type "$target/sce_sys/trophy" || return 1
+    trophy_state=$(cat "$R/dev-trophy-type.txt") || return 1
+    case $trophy_state in
+    directory)
+        step trophy mount -t nullfs -o ro /var/empty "$target/sce_sys/trophy" || return 1
+        : > "$R/dev-trophy-$title"
+        echo "dev-trophy-policy $title sce_sys/trophy hidden (ADR-016)"
+        ;;
+    absent)
+        echo "dev-trophy-policy $title no trophy directory"
+        ;;
+    other)
+        echo "dev-trophy-policy $title trophy path is not a directory"
+        ;;
+    *) echo 'invalid trophy path state'; return 1 ;;
+    esac
     echo "dev-installed $title $generation $target p9fs ro"
+    if [ "$observer_seconds" -ne 0 ]; then
+        observer_start "$observer_seconds" || return 1
+    fi
     kick launch || return 1
     echo "dev-launched $title"
 }
@@ -285,7 +486,15 @@ shutdown-diagnostics) shutdown_diagnostics ;;
 serve)
     stty -f /dev/cuau1 115200 raw -echo -ixon -ixoff clocal
     exec sh < /dev/cuau1 > /dev/cuau1 2>&1 ;;
-deploy) [ "$#" -eq 3 ]; deploy "$2" "$3" ;;
+deploy) [ "$#" -eq 3 ] || [ "$#" -eq 4 ]; deploy "$2" "$3" "${4:-0}" ;;
+observer-source)
+    if [ "$2" = ready ]; then [ "$#" -eq 2 ]; else [ "$#" -eq 3 ]; fi
+    observer_source "$2" "${3:-}" ;;
+observer-worker) [ "$#" -eq 3 ]; observer_worker "$2" "$3" ;;
+observer-info) observer_info ;;
+observer-wait) observer_wait ;;
+observer-export) [ "$#" -eq 2 ]; observer_export "$2" ;;
 locate) [ "$#" -eq 2 ]; locate "$2" ;;
+trophy-type) [ "$#" -eq 2 ]; trophy_type "$2" ;;
 *) echo 'expected serve, shutdown-diagnostics or deploy TITLE_ID generation'; exit 2 ;;
 esac

@@ -76,9 +76,9 @@ void ps4abi_main(void)
         "sceRegMgrGetInt", "sceRegMgrGetStr", "sceRegMgrGetBin",
         "sceRegMgrGetIntInitVal", "sceRegMgrGetStrInitVal", "sceRegMgrGetBinInitVal",
         "sceRegMgrNonSysGetStr", "sceRegMgrSetInt", "sceRegMgrSetStr",
-        "sceRegMgrIsInitOK", "sceRegMgrSetBin"
+        "sceRegMgrIsInitOK", "sceRegMgrSetBin", "sceRegMgrNonSysGetInt"
     };
-    void *getter[11] = {0};
+    void *getter[12] = {0};
     struct reguser_snapshot snapshot;
     _Alignas(8) unsigned char buf[SCE_REGMGR_MAX_SIZE + 32];
     unsigned char numeric[17];
@@ -93,7 +93,7 @@ void ps4abi_main(void)
     if (handle < 0)
         handle = load("/system/common/lib/libSceRegMgr.sprx", 0, 0, 0, 0, &start);
     if (handle < 0) goto done;
-    for (unsigned i = 0; i < 11; i++)
+    for (unsigned i = 0; i < 12; i++)
         if (sym(handle, names[i], &getter[i]) != 0 || !getter[i]) goto done;
     if (((int (*)(void))getter[9])() != 0) goto done;
     edges++;
@@ -112,9 +112,11 @@ void ps4abi_main(void)
             else
                 rc = ((int (*)(unsigned, void *, ps4abi_size))fn)(p->id, buf + 16, p->size);
             const unsigned char *expected = reguser_expected(&snapshot, p, initial);
-            if ((unsigned)rc != (expected ? 0 : SCE_REGMGR_PRM_REGID) ||
-                !guards(buf, expected ? p->size : 0) ||
-                (expected && !same(buf + 16, expected, p->size))) {
+            int denied = p->id == 0x03800a00 || p->id == 0x03800100;
+            unsigned want = denied ? 0x80020001U : expected ? 0 : SCE_REGMGR_PRM_REGID;
+            if ((unsigned)rc != want ||
+                !guards(buf, expected && !denied ? p->size : 0) ||
+                (expected && !denied && !same(buf + 16, expected, p->size))) {
                 failures++;
                 ps4abi_record("regpolicy_failure", "id %08x initial %u rc %x", p->id, initial, (unsigned)rc);
                 goto done;
@@ -122,6 +124,25 @@ void ps4abi_main(void)
             completed++;
         }
     }
+    /* This original-library gate runs as a title: numeric parental getters
+     * above must yield native EPERM, while these NonSys calls remain usable. */
+    const ps4abi_u64 tokens[] = {0x17ac623a5b4a4093UL, 0x6b9c6df7f846f043UL};
+    const unsigned values[] = {0, 9};
+    int (*nonsys_int)(ps4abi_u64, unsigned, int *) = getter[11];
+    for (unsigned i = 0; i < 2; ++i) {
+        fill(buf, sizeof buf);
+        if (nonsys_int(tokens[i], 0, (int *)(buf + 16)) != 0 ||
+            *(unsigned *)(buf + 16) != values[i] || !guards(buf, 4)) {
+            failures++; goto done;
+        }
+        fill(buf, sizeof buf);
+        if ((unsigned)nonsys_int(tokens[i], 1, (int *)(buf + 16)) != SCE_REGMGR_PRM_REGID ||
+            !guards(buf, 0)) { failures++; goto done; }
+    }
+    fill(buf, sizeof buf);
+    if ((unsigned)nonsys_int(0, 0, (int *)(buf + 16)) != SCE_REGMGR_PRM_REGID ||
+        !guards(buf, 0)) { failures++; goto done; }
+    ps4abi_record("regpolicy_parental", "numeric title EPERM and NonSys 0/9 guards ok 1");
     int (*getstr)(unsigned, void *, ps4abi_size) = getter[1];
     int (*nonsys)(ps4abi_u64, unsigned, void *, ps4abi_size) = getter[6];
     fill(buf, sizeof buf);

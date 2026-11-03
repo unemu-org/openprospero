@@ -111,6 +111,12 @@ struct orbis_clock_getres_args {
 struct orbis_rfork_args {
 	char flags_l_[PADL_(int)]; int flags; char flags_r_[PADR_(int)];
 };
+struct orbis_sched_get_priority_max_args {
+	char policy_l_[PADL_(int)]; int policy; char policy_r_[PADR_(int)];
+};
+struct orbis_sched_get_priority_min_args {
+	char policy_l_[PADL_(int)]; int policy; char policy_r_[PADR_(int)];
+};
 struct orbis_kevent_args {
 	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
 	char changelist_l_[PADL_(const void *)]; const void * changelist; char changelist_r_[PADR_(const void *)];
@@ -513,6 +519,8 @@ int	sys_orbis_sysctl(struct thread *, struct orbis_sysctl_args *);
 int	sys_orbis_clock_gettime(struct thread *, struct orbis_clock_gettime_args *);
 int	sys_orbis_clock_getres(struct thread *, struct orbis_clock_getres_args *);
 int	sys_orbis_rfork(struct thread *, struct orbis_rfork_args *);
+int	sys_orbis_sched_get_priority_max(struct thread *, struct orbis_sched_get_priority_max_args *);
+int	sys_orbis_sched_get_priority_min(struct thread *, struct orbis_sched_get_priority_min_args *);
 int	sys_orbis_kevent(struct thread *, struct orbis_kevent_args *);
 int	sys_orbis_nmount(struct thread *, struct orbis_nmount_args *);
 int	sys_orbis_mtypeprotect(struct thread *, struct orbis_mtypeprotect_args *);
@@ -670,6 +678,8 @@ int	sys_orbis_reserve_2mb_page(struct thread *, struct orbis_reserve_2mb_page_ar
 #define	ORBIS_SYS_AUE_orbis_clock_gettime	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_clock_getres	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_rfork	AUE_RFORK
+#define	ORBIS_SYS_AUE_orbis_sched_get_priority_max	AUE_NULL
+#define	ORBIS_SYS_AUE_orbis_sched_get_priority_min	AUE_NULL
 #define	ORBIS_SYS_AUE_orbis_kevent	AUE_KEVENT
 #define	ORBIS_SYS_AUE_orbis_nmount	AUE_NMOUNT
 #define	ORBIS_SYS_AUE_orbis_mtypeprotect	AUE_NULL

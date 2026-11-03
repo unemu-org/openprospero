@@ -889,15 +889,15 @@
 331	AUE_NULL	NOPROTO {
 		int sched_yield(void);
 	}
-; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1310]
-332	AUE_NULL	NOPROTO {
-		int sched_get_priority_max(
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1310]
+332	AUE_NULL	STD {
+		int orbis_sched_get_priority_max(
 		    int policy
 		);
 	}
-; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1330]
-333	AUE_NULL	NOPROTO {
-		int sched_get_priority_min(
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x1330]
+333	AUE_NULL	STD {
+		int orbis_sched_get_priority_min(
 		    int policy
 		);
 	}

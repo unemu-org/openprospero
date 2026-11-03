@@ -122,8 +122,8 @@
 #define	ORBIS_SYS_sched_setscheduler	329
 #define	ORBIS_SYS_sched_getscheduler	330
 #define	ORBIS_SYS_sched_yield	331
-#define	ORBIS_SYS_sched_get_priority_max	332
-#define	ORBIS_SYS_sched_get_priority_min	333
+#define	ORBIS_SYS_orbis_sched_get_priority_max	332
+#define	ORBIS_SYS_orbis_sched_get_priority_min	333
 #define	ORBIS_SYS_sched_rr_get_interval	334
 #define	ORBIS_SYS_sigprocmask	340
 #define	ORBIS_SYS_sigpending	343

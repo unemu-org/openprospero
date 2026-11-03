@@ -107,6 +107,28 @@ does not give; when the original installer path (op-q8o.3) is designed.
   bytes are writable from the jail, and a PFS mountpoint is exactly one component under
   `/mnt/pfs`, the retail shape.
 
+- **2026-11-03, titles run without trophies (op-q8o.8, `docs/research/t6-celeste-boot.md`,
+  Blocker 2).** Original ShellCore installs a title's trophies at launch: it promotes
+  `sce_sys/trophy/trophyNN.trp` from the title's source directory (`m_app0_dir`, not `/app0`).
+  On the VM's genuine-CEX identity a loose-file source supplies no NP communication signature,
+  so promotion fails with `0x805516f9` (`SCE_NP_TROPHY_ERROR_NPCOMMSIGN_NOT_FOUND`) and the
+  launch fails. Commercial trophy configuration (ESFM) is decrypted with a Sony built-in key,
+  which decision 1 rules out even when original code does the decryption. Owner decision: the
+  VM runs titles without trophies. Where the VM installs a full title tree (the dev loop's
+  read-only p9fs mount), prison0 mounts the base system's empty `/var/empty` read-only with
+  nullfs over the title's `sce_sys/trophy` and logs the policy for that title. Promotion then
+  finds zero entries and takes the original zero-entry exit, the same one as for an absent
+  directory. The title's files stay unchanged. No signature is fabricated, no trophy data is
+  decrypted, and trophy APIs keep the original server's answers (registration reports
+  `0x80551626`, `SCE_NP_TROPHY_ERROR_TITLE_CONF_NOT_INSTALLED`, or an earlier NP error); the VM
+  does not make them succeed. `--title-app` staging copies no trophy directory. Scope: the
+  overmount covers the source path that ShellCore's launch promotion reads. FreeBSD nullfs does
+  not show submounts of its source, so the sandbox's nullfs alias (`/app0`) still lists the
+  title's own trophy files; the title may read them, and a later promotion through that alias
+  would fail with an NP error instead of finding zero entries. Which path the registration
+  retry uses for a normal launch is not established; the Celeste run records it (op-q8o.8).
+  Trophies for openly supplied plaintext trophy data are the proper path, op-q8o.9.
+
 ## Sources
 
 - `docs/research/s28-savedata-create.md`, `docs/research/s29-savedata-backend.md`,

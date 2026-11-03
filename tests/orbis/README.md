@@ -33,6 +33,10 @@ exact host directory/ID export at boot. Deploy accepts only those exact
 paths and identities; it cannot register a new ID. New source directories
 require a later down/up. It never writes registration rows or replaces a
 firmware app during storage preparation.
+Shared `eboot.bin` must have at least one execute bit because p9fs passes host modes through; use `chmod a+x` on a private copy when needed.
+
+- Trophy-free VM policy (ADR-016): dev deploy mounts prison0's `/var/empty` read-only with stock nullfs over a title's `sce_sys/trophy` directory.
+- Launch observer: `dev deploy APP --observer tests/orbis/dev_title_launch.d --observer-seconds 30` (1..300 seconds) starts bounded DTrace before launch (the script must reference `$1`, the Sony jail ID; a start failure prints dtrace's error); `dev logs --observer` waits for completion and fetches compressed output into that deploy's `observer.txt` and `observer.err`.
 
 Run from the repository root in bash. Set these variables to the **same
 values used by the working home-menu3 title run**:

@@ -1292,7 +1292,12 @@ def main():
                          '(repeatable); declare every deploy source at up')
     deploy = commands.add_parser('deploy', help='mount/relaunch an app shared at dev up')
     deploy.add_argument('app_dir', type=Path)
-    commands.add_parser('logs', help='stream console/klog and guest results; Ctrl-C detaches')
+    deploy.add_argument('--observer', type=Path, help='authored launch DTrace script; ASCII, at most 64 KiB; '
+                        'it must reference $1, the Sony jail ID')
+    deploy.add_argument('--observer-seconds', type=int, default=30,
+                        help='launch observer timeout in seconds (1..300, default 30)')
+    logs = commands.add_parser('logs', help='stream console/klog and guest results; Ctrl-C detaches')
+    logs.add_argument('--observer', action='store_true', help='wait for and fetch the latest deploy observer')
     commands.add_parser('down', help='stop Sony processes and power off cleanly')
     reload_kernel = commands.add_parser('reload-kernel', help='clean down/up with a new orbis.ko and remembered options')
     reload_kernel.add_argument('module', type=Path)

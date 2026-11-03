@@ -22,6 +22,7 @@
 #include <machine/atomic.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_dynlib.h>
 #include <compat/orbis/orbis_proto.h>
 #include <compat/sce/sce_regmgr.h>
 #include <compat/sce/sce_regmgr_policy.h>
@@ -386,9 +387,12 @@ regmgr_nonsys_str(struct thread *td, struct orbis_regmgr_call_args *uap,
 }
 
 static uint32_t
-regmgr_nonsys_int(struct orbis_regmgr_call_args *uap)
+regmgr_nonsys_int(struct thread *td, struct orbis_regmgr_call_args *uap,
+    int *errorp)
 {
-	struct { uint64_t token; uint32_t selector, value; } p;
+	struct sce_regmgr_int_packet p;
+	uintptr_t addr;
+	uint32_t id;
 
 	if (uap->value == NULL)
 		return (SCE_REGMGR_PARAM);
@@ -398,9 +402,48 @@ regmgr_nonsys_int(struct orbis_regmgr_call_args *uap)
 		return (SCE_REGMGR_COPYIN);
 	if (p.token == UINT64_MAX)
 		return (SCE_REGMGR_PRM_HASH);
-	/* MEASURED for the seven startup tokens with selector 0; provisional
-	 * PRM_REGID for all others. No token is aliased to an integer ID. */
-	return (SCE_REGMGR_PRM_REGID);
+	if (uap->id != 0 || p.selector != 0)
+		return (SCE_REGMGR_PRM_REGID);
+	/* MEASURED title answers 0/9: t6_papc_regmgr.expected. Numeric alias
+	 * and shared current storage are ASSUMED; t6-celeste-boot.md. Numeric
+	 * access is checked at syscall entry, not in this typed read path. */
+	switch (p.token) {
+	case 0x17ac623a5b4a4093ULL:
+		id = 0x03800a00;
+		break;
+	case 0x6b9c6df7f846f043ULL:
+		id = 0x03800100;
+		break;
+	default:
+		/* Seven startup tokens measured; other unknowns provisional. */
+		return (SCE_REGMGR_PRM_REGID);
+	}
+	addr = (uintptr_t)uap->value;
+	if (addr > UINTPTR_MAX - sizeof(p))
+		return (SCE_REGMGR_COPYOUT);
+	return (regmgr_read(td, id, 0, false,
+	    (void *)(addr + __offsetof(struct sce_regmgr_int_packet, value)),
+	    sizeof(p.value), errorp));
+}
+
+static int
+regmgr_numeric_access(struct thread *td, struct orbis_regmgr_call_args *uap)
+{
+	struct sce_proc *sp;
+	bool allowed;
+
+	if ((uap->op != 2 && uap->op != 7) ||
+	    ((uint32_t)uap->id != 0x03800a00 &&
+	    (uint32_t)uap->id != 0x03800100))
+		return (0);
+	/* MEASURED title GetInt/GetIntInitVal: native EPERM, output untouched.
+	 * ASSUMED system boundary matches other system-only APIs. ShellCore's
+	 * existing profile is non-title, ptype 2; no identity or cap changes. */
+	sp = sce_proc_get(td->td_proc);
+	sx_slock(&sp->lock);
+	allowed = !sp->title && sp->ptype == 2;
+	sx_sunlock(&sp->lock);
+	return (allowed ? 0 : EPERM);
 }
 
 int
@@ -415,6 +458,8 @@ sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
 	/* Check the result channel first, before changing a value buffer. A
 	 * fault on the final status copy still returns EFAULT (ASSUMED). */
 	error = copyin(uap->result, &status, sizeof(status));
+	if (error == 0)
+		error = regmgr_numeric_access(td, uap);
 	if (error != 0)
 		return (error);
 	switch (uap->op) {
@@ -449,8 +494,9 @@ sys_orbis_regmgr_call(struct thread *td, struct orbis_regmgr_call_args *uap)
 		    uap->op - 7, true, uap->value, uap->len, &error);
 		break;
 	case 0x19:
-		regmgr_log(td, uap->op, "unmapped integer token: PRM_REGID/PRM_HASH");
-		status = regmgr_nonsys_int(uap);
+		status = regmgr_nonsys_int(td, uap, &error);
+		if (status == SCE_REGMGR_PRM_REGID || status == SCE_REGMGR_PRM_HASH)
+			regmgr_log(td, uap->op, "integer lookup: PRM_REGID/PRM_HASH");
 		break;
 	case 0x1b:
 		status = regmgr_nonsys_str(td, uap, &error);

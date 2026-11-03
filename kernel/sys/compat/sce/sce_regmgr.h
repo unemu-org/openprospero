@@ -57,6 +57,16 @@ sce_regmgr_overlay_offset(const struct sce_regmgr_policy *key)
 	return (index < 0 ? -1 : index * 4);
 }
 
+/* READ: libSceRegMgr@11.00#0x14c5..0x14eb; output is inline at +12. */
+struct sce_regmgr_int_packet {
+	uint64_t token;
+	uint32_t selector, value;
+};
+_Static_assert(sizeof(struct sce_regmgr_int_packet) == 16,
+    "RegMgr NonSys integer packet");
+_Static_assert(__offsetof(struct sce_regmgr_int_packet, value) == 12,
+    "RegMgr NonSys integer output offset");
+
 /* READ: libSceRegMgr@11.00#0x16a7..0x16c8; padding is not initialized.
  * Payload is inline at +24, not a pointer. Never copy padding back out.
  */

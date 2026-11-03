@@ -1,0 +1,26 @@
+<118>run.begin t6_papc_regmgr
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.t6_papc_regmgr context title TMPS10054 commit {commit} package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg own-process auth unchanged ordinary-title
+<118>sce.t6_papc_regmgr 610(-1) process-type rc 0 cf 0
+<118>sce.t6_papc_regmgr modules rc 0 cf 0 count 31
+<118>sce.t6_papc_regmgr module libSceRegMgr.sprx present 1 handle 39
+<118>sce.t6_papc_regmgr resolve sceRegMgrGetInt form name rc 0 cf 0 found 1
+<118>sce.t6_papc_regmgr resolve sceRegMgrGetIntInitVal form name rc 0 cf 0 found 1
+<118>sce.t6_papc_regmgr resolve sceRegMgrNonSysGetInt form name rc 0 cf 0 found 1
+<118>sce.t6_papc_regmgr result phase before kind current id 03800a00 token 0000000000000000 selector 0 rc 80020001 errno 1 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_papc_regmgr result phase before kind initial id 03800a00 token 0000000000000000 selector 0 rc 80020001 errno 1 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_papc_regmgr result phase before kind current id 03800100 token 0000000000000000 selector 0 rc 80020001 errno 1 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_papc_regmgr result phase before kind initial id 03800100 token 0000000000000000 selector 0 rc 80020001 errno 1 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_papc_regmgr result phase between kind nonsys id 03800a00 token 17ac623a5b4a4093 selector 0 rc 00000000 errno 0 guards 1 valid 1 output_unchanged 0
+<118>sce.t6_papc_regmgr value phase between kind nonsys id 03800a00 value 0 hex 00000000
+<118>sce.t6_papc_regmgr result phase between kind nonsys id 03800100 token 6b9c6df7f846f043 selector 0 rc 00000000 errno 0 guards 1 valid 1 output_unchanged 0
+<118>sce.t6_papc_regmgr value phase between kind nonsys id 03800100 value 9 hex 00000009
+<118>sce.t6_papc_regmgr result phase after kind current id 03800a00 token 0000000000000000 selector 0 rc 80020001 errno 1 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_papc_regmgr result phase after kind initial id 03800a00 token 0000000000000000 selector 0 rc 80020001 errno 1 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_papc_regmgr result phase after kind current id 03800100 token 0000000000000000 selector 0 rc 80020001 errno 1 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_papc_regmgr result phase after kind initial id 03800100 token 0000000000000000 selector 0 rc 80020001 errno 1 guards 1 valid 0 output_unchanged 1
+<118>sce.t6_papc_regmgr compare id 03800a00 token 17ac623a5b4a4093 all_ok 0 current_stable -1 initial_stable -1 token_eq_current -1
+<118>sce.t6_papc_regmgr compare id 03800100 token 6b9c6df7f846f043 all_ok 0 current_stable -1 initial_stable -1 token_eq_current -1
+<118>sce.t6_papc_regmgr done calls 10 guard_error 0
+<118>run.end t6_papc_regmgr

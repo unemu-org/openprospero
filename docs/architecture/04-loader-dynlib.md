@@ -197,6 +197,11 @@ userspace.
   - **Not measured yet.** Sony's exact error selectivity, and whether modules are deduplicated by identity across paths (a T6 bead).
   - Research: `docs/research/t2-shellcore-deps.md`.
 
+- **2026-11-03, LIBVERSION trailer and COMMENT provider in Sony-built SELFs (op-q8o.6, `docs/research/t6-celeste-boot.md`, Blocker 3).**
+  - **What.** The Sony-built SELFs in the owner's Celeste dump carry the data of their `PT_SCE_LIBVERSION` segment (`0x6fffff01`) after the SELF, without a SELF entry: the header `file_size` ends at the last entry's data. Some also have a SELF data entry for `PT_SCE_COMMENT` (`0x6fffff00`). MEASURED (SELF and ELF headers, trailer lengths): `eboot.bin` (188-byte trailer, COMMENT entry), `libc.prx` (10 bytes, COMMENT entry), `libSceFios2.prx` (17 bytes, no COMMENT). Whether Sony's SELF maker or the dump tool placed the LIBVERSION data there is not established (ASSUMED: console files have the same shape). SELFs built by the OpenOrbis kit have neither segment.
+  - **Change.** The fake-SELF profile accepts a declared `file_size` up to the file size (larger is refused). Every later range check and read is bounded by the declared size, so the trailer is never read or mapped. `PT_SCE_LIBVERSION` needs no SELF coverage (the loader does not load it); a provider entry for it is refused. A `PT_SCE_COMMENT` provider passes the usual provider checks, is not required, and is never mapped or read.
+  - **Unchanged.** The profile fields, the encrypted-entry refusal, the providers required for LOAD, RELRO and DYNLIBDATA, and all other checks.
+
 - **2026-10-22, static Sony executables (op-mol.28).**
   - **Which images.** `/mini-syscore.elf` and `/SceSysAvControl.elf` are plain static ET_EXEC images with a PT_SCE_PROCPARAM segment (MEASURED on the decrypted dump).
   - **When we claim them.** The Orbis activator claims a plain ET_EXEC only inside the `sony` jail, and only when its process parameters pass structural checks: size, Sony magic and version. PT_SCE_PROCPARAM alone is not enough. Everywhere else the native ELF activator gets first refusal, so a native binary with a stray header still runs natively.
