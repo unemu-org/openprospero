@@ -5,6 +5,7 @@ Build current modules with existing pinned headers, create a scratch qcow2
 overlay, install own probes/modules via a read-only payload disk, then boot
 custom QEMU through tools/qemu/run.sh (QEMU_VHOST=1). The test starts opgpu.
 No source tree, shared image, shared obj or pin is written.
+MEM selects guest and shared-RAM size (default 4G for the 1.25 GiB pin probe).
 """
 import argparse
 import importlib.util
@@ -167,7 +168,8 @@ sce:::gpu-wire {
         ' else:a.append(sys.argv[i]);i+=1\n'
         f'os.execv({str(a.qemu)!r},[{str(a.qemu)!r},*a,"-nic","none"])\n')
     wrapper.chmod(0o755)
-    env = dict(os.environ, IMAGE=str(overlay), QEMU=str(wrapper), QEMU_VHOST='1', PERSIST='1', MEM='2G')
+    memory = os.environ.get('MEM', '4G')
+    env = dict(os.environ, IMAGE=str(overlay), QEMU=str(wrapper), QEMU_VHOST='1', PERSIST='1', MEM=memory)
     rows = []
 
     def boot(tag, extras, pass_fds=()):
@@ -220,7 +222,7 @@ sce:::gpu-wire {
         # A regular MAP_SHARED file exposes the identical guest-RAM aperture;
         # unlike POSIX shm_open it also works in restricted host environments.
         ram_file = a.out / 'guest-ram'
-        extras = ['-object', f'memory-backend-file,id=mem0,size=2G,mem-path={ram_file},share=on', '-machine', 'memory-backend=mem0',
+        extras = ['-object', f'memory-backend-file,id=mem0,size={memory},mem-path={ram_file},share=on', '-machine', 'memory-backend=mem0',
                   '-chardev', f'socket,id=vhu0,fd={pair[1].fileno()}' if pair else f'socket,id=vhu0,path={sock}', '-device',
                   'vhost-user-test-device-pci,chardev=vhu0,virtio-id=6,num_vqs=1,config_size=8']
         c, log = boot('execute', extras, pass_fds=(pair[1].fileno(),) if pair else ())
@@ -242,6 +244,7 @@ sce:::gpu-wire {
                 raise RuntimeError(f'MAP batch did not fill {a.expect_map_batch} slots: ' + batch)
             shell(c, 'jexec sony /root/orbis/gc_exec', 240)
             shell(c, 'jexec sony /root/orbis/gc_exec', 240)  # fresh process/context, old events cannot leak
+            shell(c, 'jexec sony /root/orbis/gc_exec budget', 600)
             if a.lifetime_tests:
                 shell(c, 'jexec sony /root/orbis/gc_exec lifetime', 240)
             shell(c, 'jexec sony /root/orbis/dce_exec', 240)

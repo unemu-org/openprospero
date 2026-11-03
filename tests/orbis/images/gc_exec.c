@@ -1,5 +1,6 @@
 /* Real no-draw runtime probe; enabled only by tests/vhost/run_nodraw.py. */
 #include "freebsd_test.h"
+#include "dmem_select.h"
 typedef unsigned int uint32_t;
 typedef u64 uint64_t;
 #include <compat/orbis/dev/gc/graphics.h>
@@ -247,8 +248,58 @@ static int latency_probe(void) {
         "latency warm throughput >50/s p99 <50ms initial <2s");
     out(failures?"latency FAIL\n":"latency PASS\n");return failures;
 }
+static int budget_probe(void) {
+    /* READ sce_dmem.c: a title selects dmem1 with 4608 MiB capacity.
+     * ASSUMED test VM policy: MEM=4G leaves room for 1280 MiB of pins under
+     * the half-managed-pages guard. Only the IB word is written here; pinning
+     * faults the remaining zero pages. This probe requires no draw backend. */
+    const u64 length=1280UL<<20, base=0x300000000UL, stride=0x100000000UL;
+    gc=-1;
+    struct dmem_selection selected;
+    int f;
+    i64 fd=dmem_select(&selected,&f);
+    check(!f&&fd>=0&&selected.unit==1&&selected.capacity==0x120000000UL,
+        "gc_exec budget title profile selects dmem1 4608 MiB");
+    if(failures) { close_fd(fd);return 1; }
+    struct { u64 start,end,len,align;uint32_t type,pad; } allocation=
+        {0,selected.capacity,length,0x4000,3,0};
+    check(success(S(54,fd,0xc0288001UL,&allocation)),
+        "gc_exec budget allocates 1280 MiB direct memory");
+    if(failures) { close_fd(fd);return 1; }
+    unsigned mapped=0;
+    i64 va=C(477,base,length,0x13,0x11,fd,allocation.start);
+    check(success(va)&&(u64)va==base,"gc_exec budget maps 1280 MiB GPU-readable direct memory");
+    if(!failures) {
+        mapped=1;
+        *(volatile uint32_t *)base=0x80000000U; /* READ PM4 type-2 NOP. */
+        gc=S(5,"/dev/gc",2,0);
+        check(success(gc),"gc_exec budget opens title GPU context");
+        struct orbis_gc_ib nop={0xc0023f00,(uint32_t)base,(uint32_t)(base>>32),1};
+        struct orbis_gc_submit request={0,1,(u64)&nop};
+        if(!failures) check(success(S(54,gc,ORBIS_GC_SUBMIT,&request)),
+            "gc_exec budget queue 0 submits more than 1 GiB successfully");
+        /* READ gc_pin: aliases count per VA. Four aliases total 5120 MiB,
+         * above the title's 5056 MiB direct+flexible budget at any RAM size.
+         * All share the same 1280 MiB backing, so this E2BIG control needs
+         * no additional physical data pages, even if the guard wins first. */
+        for(unsigned i=1;!failures&&i<4;i++) {
+            va=C(477,base+i*stride,length,0x13,0x11,fd,allocation.start);
+            check(success(va)&&(u64)va==base+i*stride,"gc_exec budget maps direct alias without new backing");
+            if(!failures) mapped++;
+        }
+        if(!failures) check(error(S(54,gc,ORBIS_GC_SUBMIT,&request),7),
+            "gc_exec budget cumulative aliases above min(profile, guard) return E2BIG");
+    }
+    for(unsigned i=0;i<mapped;i++)
+        check(success(S(73,base+i*stride,length,0)),"gc_exec budget unmaps direct GPU range");
+    struct { u64 start,len; } release={allocation.start,length};
+    check(success(S(54,fd,0x80108002UL,&release)),"gc_exec budget releases direct allocation");
+    close_fd(fd);close_fd(gc);
+    out(failures?"gc_exec budget FAIL\n":"gc_exec budget PASS\n");return failures;
+}
 int main(long *ap) {
     (void)same;
+    if(ap[0]>1&&((char *)ap[2])[0]=='b'&&((char *)ap[2])[1]=='u') return budget_probe();
     if(ap[0]>1&&((char *)ap[2])[0]=='b') return latency_probe();
     if(ap[0]>1&&((char *)ap[2])[0]=='l') return lifetime_probe();
     if(ap[0]>1) {

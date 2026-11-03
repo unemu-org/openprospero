@@ -87,6 +87,8 @@ class GraphicsBoot(unittest.TestCase):
             lld = shutil.which('ld.lld') or '/opt/homebrew/opt/lld/bin/ld.lld'
             build.build_image(cc, lld, 'gc_boot', [str(Path(build.IMAGES, n)) for n in
                               ('sce_crt.S', 'fork_child.S', 'gc_boot.c')], directory)
+            build.build_image(cc, lld, 'gc_exec', [str(Path(build.IMAGES, n)) for n in
+                              ('sce_crt.S', 'fork_child.S', 'gc_exec.c')], directory)
             build.build_native(cc, lld, 'gc_boot_native', [str(Path(build.IMAGES, n)) for n in
                                ('native_crt.S', 'gc_boot_native.c')], directory)
         records = tomllib.loads((REPO / 'contracts/orbis/devices.toml').read_text())['device']

@@ -8,6 +8,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <sys/queue.h>
+typedef unsigned int u_int;
 struct object { unsigned refs; };
 struct page { unsigned holds; uint64_t pa; };
 typedef struct object *vm_object_t;
@@ -16,6 +17,7 @@ typedef uint64_t vm_offset_t, vm_ooffset_t;
 typedef unsigned vm_prot_t;
 struct vm_map { void *pmap; };
 typedef struct vm_map *vm_map_t;
+/* PROFILES */
 /* STRUCTURE */
 struct sce_mmap_attr {
     TAILQ_ENTRY(sce_mmap_attr) link;
@@ -24,7 +26,11 @@ struct sce_mmap_attr {
     unsigned gpu_prot;
     bool committed;
 };
-struct sce_aspace { TAILQ_HEAD(, sce_mmap_attr) mmap_attrs; struct gc_export *gpu_exports; };
+struct sce_aspace {
+    TAILQ_HEAD(, sce_mmap_attr) mmap_attrs;
+    struct gc_export *gpu_exports;
+    const struct sce_mem_profile *mem;
+};
 struct sce_proc { struct sce_aspace *aspace; uint32_t gpu_context; uint64_t gpu_epoch; };
 struct vmspace { struct vm_map vm_map; };
 struct proc { struct vmspace *p_vmspace; struct sce_proc *state; };
@@ -34,7 +40,6 @@ static struct sce_proc *sce_proc_get(struct proc *p) { return p->state; }
 #define M_WAITOK 0
 #define M_ZERO 0
 #define PAGE_SIZE 4096
-#define GC_MAX_PAGES 262144
 #define VM_PROT_READ 1
 #define VM_PROT_WRITE 2
 #define VM_PROT_ALL 7
@@ -50,6 +55,11 @@ static struct sce_proc *sce_proc_get(struct proc *p) { return p->state; }
 static unsigned held_exports, faults, removals, wire_maps;
 static unsigned cpu_protection = 3, fault_protection;
 static bool fault_error;
+/* The VM double holds only page metadata, never GiB of host data. Repeated
+ * physical aliases deliberately retain the production virtual-page charge. */
+static struct { unsigned v_page_count; } vm_cnt = { (8ULL << 30) / PAGE_SIZE };
+static bool large_export;
+static uint64_t export_start, export_end;
 static struct object object;
 static struct page pages[16];
 static struct vm_map kernel;
@@ -71,7 +81,7 @@ static int vm_map_find(vm_map_t map, vm_object_t o, uint64_t offset,
 }
 static int vm_fault_quick_hold_pages(vm_map_t map, uint64_t alias, uint64_t size,
     unsigned prot, vm_page_t *out, unsigned n) {
-    (void)map;(void)prot;assert(size==n*PAGE_SIZE);faults++;
+    (void)map;(void)prot;assert(size==(uint64_t)n*PAGE_SIZE);faults++;
     if(fault_error)return -1;
     for(unsigned i=0;i<n;i++) {
         unsigned at=(alias/PAGE_SIZE+i)%16;
@@ -103,7 +113,9 @@ static int opgpu_transfer(struct opgpu_transfer *x) {
         uint64_t va,size,offset;uint32_t attr;
         memcpy(&va,body+20,8);memcpy(&size,body+28,8);
         memcpy(&attr,body+36,4);memcpy(&offset,body+44,8);
-        assert(va>=0x12000&&va+size<=0x15000&&size==PAGE_SIZE);
+        assert(size==PAGE_SIZE);
+        if(large_export) assert(va>=export_start&&va+size<=export_end);
+        else assert(va>=0x12000&&va+size<=0x15000);
         assert((attr&0x10)&&!(attr&0x20)&&offset==pages[(va/PAGE_SIZE)%16].pa);
         wire_maps++;
     }
@@ -115,8 +127,62 @@ static void release(struct sce_aspace *sa) {
     assert(!held_exports&&!object.refs);
     for(unsigned i=0;i<16;i++)assert(!pages[i].holds);
 }
+static void budget_checks(void) {
+    struct sce_aspace sa={.mem=&sce_mem_title};TAILQ_INIT(&sa.mmap_attrs);
+    struct sce_proc sp={&sa,7,1};struct vmspace vm={0};struct proc p={&vm,&sp};struct thread td={&p};
+    struct sce_mmap_attr direct={.start=0x200000000ULL,.kind=SCE_MMAP_DIRECT,.gpu_prot=0x10};
+    TAILQ_INSERT_TAIL(&sa.mmap_attrs,&direct,link);
+    cpu_protection=VM_PROT_READ;large_export=true;export_start=direct.start;
+
+    /* Eight GiB guest: >1 GiB pins and publishes, then reuses its cache. */
+    direct.end=export_end=direct.start+(1ULL<<30)+PAGE_SIZE;
+    assert(!gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX));
+    assert(sa.gpu_exports->count==atop((1ULL<<30)+PAGE_SIZE));
+    assert(!gc_publish(&sp));
+    unsigned prior_faults=faults, prior_maps=wire_maps;
+    assert(!gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX)&&faults==prior_faults);
+    assert(!gc_publish(&sp)&&wire_maps==prior_maps);
+
+    /* Grow a cached extent to the exact guard. Cached plus new pages count;
+     * a further page fails before faulting, even though it fits the profile. */
+    direct.end=export_end=direct.start+(4ULL<<30);
+    assert(!gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX));
+    assert(sa.gpu_exports->next&&held_exports==2);
+    prior_faults=faults;direct.end+=PAGE_SIZE;
+    assert(gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX)==E2BIG&&faults==prior_faults);
+    direct.end-=PAGE_SIZE;
+    /* The current guard is checked even for an entirely cached snapshot. */
+    vm_cnt.v_page_count=(2ULL<<30)/PAGE_SIZE;
+    assert(gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX)==E2BIG&&faults==prior_faults);
+    release(&sa);
+
+    /* Small guest: guard wins over the title's 5056 MiB profile. */
+    direct.end=export_end=direct.start+(1ULL<<30);
+    assert(!gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX));
+    prior_faults=faults;direct.end+=PAGE_SIZE;
+    assert(gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX)==E2BIG&&faults==prior_faults);
+    release(&sa);
+
+    /* With enough physical memory, both profiles admit their exact sums.
+     * The direct+flexible sum, rather than either budget alone, is enforced. */
+    vm_cnt.v_page_count=(16ULL<<30)/PAGE_SIZE;
+    const struct sce_mem_profile *profiles[]={&sce_mem_title,&sce_mem_service};
+    const uint64_t budgets[]={5056ULL<<20,1536ULL<<20};
+    for(unsigned i=0;i<2;i++) {
+        sa.mem=profiles[i];direct.end=export_end=direct.start+budgets[i];
+        assert(!gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX));
+        assert(sa.gpu_exports->count==atop(budgets[i]));
+        prior_faults=faults;direct.end+=PAGE_SIZE;
+        assert(gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX)==E2BIG&&faults==prior_faults);
+        release(&sa);
+        /* A single oversized new extent also fails without holding pages. */
+        assert(gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX)==E2BIG&&faults==prior_faults);
+        assert(!sa.gpu_exports&&!held_exports&&!object.refs);
+    }
+    puts("title >1 GiB publication, cached accounting, profile and physical guard limits PASS");
+}
 int main(void) {
-    struct sce_aspace sa={0};TAILQ_INIT(&sa.mmap_attrs);
+    struct sce_aspace sa={.mem=&sce_mem_service};TAILQ_INIT(&sa.mmap_attrs);
     struct sce_proc sp={&sa,7,1};struct vmspace vm={0};struct proc p={&vm,&sp};struct thread td={&p};
     struct sce_mmap_attr direct={.start=0x10000,.end=0x100000,.kind=SCE_MMAP_DIRECT};
     TAILQ_INSERT_TAIL(&sa.mmap_attrs,&direct,link);
@@ -145,7 +211,8 @@ int main(void) {
     assert(gc_pin(&td,&sa.gpu_exports,0x12000,0x15000)==EFAULT);release(&sa);fault_error=false;
     direct.kind=SCE_MMAP_OTHER;
     assert(gc_pin(&td,&sa.gpu_exports,0x12000,0x13000)==EFAULT);release(&sa);
-    direct.kind=SCE_MMAP_DIRECT;direct.end=0x10000ULL+((uint64_t)GC_MAX_PAGES+1)*PAGE_SIZE;
+    direct.kind=SCE_MMAP_DIRECT;direct.end=0x10000ULL+(1536ULL<<20)+PAGE_SIZE;
     assert(gc_pin(&td,&sa.gpu_exports,direct.start,direct.end)==E2BIG);release(&sa);
     puts("bounded CPU direct/flexible pins, COW fault rights, MAP cache and failure ownership PASS");
+    budget_checks();
 }

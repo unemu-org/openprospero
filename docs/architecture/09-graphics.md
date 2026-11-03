@@ -422,6 +422,14 @@ Strategy: S10 (`op-5ry.14`).
   `0xfe0100000` (one native mapping per process, first u32 zero, inherited on fork, fresh on
   exec), and the `0xc010810b` CU masks are unchanged. The status area's 16 KiB extent and the
   error for an occupied slot are ASSUMED.
+- **Amendment 2026-11-03 (op-q8o.25): the GPU export bound follows the memory profile.** A
+  submit still pins every GPU-visible mapping of its context, but the cumulative bound is the
+  address space's profile capacity (direct units plus flexible total: title 5056 MiB,
+  service/compositor 1536 MiB) instead of a fixed 1 GiB, and never more than half of the guest's
+  managed physical pages (ASSUMED VM policy). Above it the submit fails with E2BIG. Celeste
+  exceeded 1 GiB after loading. Pinning only what a submit can reach is not feasible yet: the
+  kernel does not decode descriptors and nested buffers. The draw runtime's 256 MiB mirror
+  budget is a separate limit (op-xe1 bead) and only affects draw mode.
 
 ## Elements
 

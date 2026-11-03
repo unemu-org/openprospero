@@ -13,6 +13,7 @@
 #include <sys/sdt.h>
 #include <sys/time.h>
 #include <sys/ucred.h>
+#include <sys/vmmeter.h>
 #include <vm/vm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_param.h>
@@ -29,7 +30,6 @@
 
 static MALLOC_DEFINE(M_GC_EXEC, "gc exec", "held GPU exports");
 static uint64_t next_context;
-#define GC_MAX_PAGES (262144) /* bounded 1 GiB export on amd64 */
 struct gc_export {
 	struct gc_export *next;
 	vm_object_t object;
@@ -222,6 +222,23 @@ gc_unpin(struct gc_export *list)
 	}
 }
 
+static uint64_t
+gc_page_limit(const struct sce_aspace *sa)
+{
+	uint64_t budget = sa->mem->flex_total;
+	unsigned i;
+
+	/* READ sce_dmem.c: immutable profile capacities plus flexible total.
+	 * MEASURED title: 4608 + 448 = 5056 MiB. ASSUMED service/compositor:
+	 * 768 + 768 = 1536 MiB; the same rule raises its former 1 GiB cap too.
+	 * ASSUMED VM policy, not retail: limit this context's held pages to half
+	 * the guest's managed physical pages, leaving the other half for the VM
+	 * and other users. Read at each check; this is not a global reservation. */
+	for (i = 0; i < SCE_DMEM_UNITS; i++)
+		budget += sa->mem->capacity[i];
+	return (MIN(atop(budget), vm_cnt.v_page_count / 2));
+}
+
 /* last == UINT64_MAX retains the ordinary GPU-protection-driven snapshot.
  * A finite extent admits CPU-readable direct/flexible scanout as well. */
 static int
@@ -242,6 +259,7 @@ gc_pin(struct thread *td, struct gc_export **list, uint64_t first, uint64_t last
 
 	for (cached = *list; cached != NULL; cached = cached->next)
 		if (cached->ctx == sp->gpu_context) pages += cached->count;
+	if (pages > gc_page_limit(sa)) return (E2BIG);
 
 	TAILQ_FOREACH(attr, &sa->mmap_attrs, link) {
 		if (attr->end <= first || attr->start >= last) continue;
@@ -278,7 +296,7 @@ gc_pin(struct thread *td, struct gc_export **list, uint64_t first, uint64_t last
 			r->va = va; r->size = end - va; r->attr = (cpu & 7) | ((attr->gpu_prot & 0x30) | (last != UINT64_MAX ? 0x10 : 0)) |
 			    orbis_dce_label_map(sce_proc_get(td->td_proc), va, end - va);
 			n = atop(r->size);
-			if (n == 0 || pages + n > GC_MAX_PAGES) {
+			if (n == 0 || pages + n > gc_page_limit(sa)) {
 				vm_object_deallocate(r->object); free(r, M_GC_EXEC); return (E2BIG);
 			}
 			pages += n;

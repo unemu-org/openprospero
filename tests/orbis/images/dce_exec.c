@@ -41,24 +41,43 @@ static int flip_event(u64 argument) {
         e.ident==((6UL<<48)|(1UL<<40))&&e.udata==0xfeedbeef&&
         (u64)e.data==(argument<<16|0x1000)&&e.fflags==0;
 }
+/* Name the first failing setup step so a runner failure is diagnosable. */
+static i64 setup_rc;
+static int setup_fail(const char *step) {
+    char digits[24];int n=sizeof(digits)-1;u64 v=setup_rc<0?(u64)-setup_rc:(u64)setup_rc;
+    digits[n]=0;do{digits[--n]=(char)('0'+v%10);v/=10;}while(v&&n>0);
+    out("setup step failed: ");out(step);out(failed?" errno ":" rc ");out(digits+n);out("\n");return 0;
+}
 static int setup(void) {
     dce=S(5,"/dev/dce",2,0);gc=S(5,"/dev/gc",2,0);kq=S(362,0,0,0);vkq=S(362,0,0,0);
-    if(dce<0||gc<0||kq<0||vkq<0||!request(0,1,0,(u64)&handle)||handle!=2) return 0;
+    if(dce<0||gc<0||kq<0||vkq<0) return setup_fail("open dce/gc or kqueue");
+    if(!request(0,1,0,(u64)&handle)) return setup_fail("port open");
+    if(handle!=2) return setup_fail("port handle is not 2");
     i64 va=C(477,0x210000000UL,0x4000,0x33,0x1012,-1,0);
-    if(!success(va)||va!=0x210000000UL) return 0;
+    if(!success(va)||va!=0x210000000UL) return setup_fail("command page map");
     commands=(void *)va;
     u64 offset=0,size=0;
-    if(!request(9,(u64)&offset,(u64)&size,0)||size!=0x4000||offset!=0x4000) return 0;
+    if(!request(9,(u64)&offset,(u64)&size,0)||size!=0x4000||offset!=0x4000)
+        return setup_fail("label area query");
     i64 page=C(477,0x210004000UL,0x4000,0x33,0x11,dce,offset);
-    if(!success(page)||page!=0x210004000UL) return 0;
+    if(!success(page)||page!=0x210004000UL) return setup_fail("label page map");
     labels=(void *)(page+0xa0);
-    if(!request(0x1f,12,(u64)labels,0)) return 0;
+    if(!request(0x1f,12,(u64)labels,0)) return setup_fail("label register");
     uint32_t attr[12]={2,0,0,0x80000000,0,1920,1920,1080,0,0,0,0};
-    struct orbis_dce_buffer buffer={.handle=handle,.address=(u64)commands};
-    if(!success(S(54,dce,ORBIS_DCE_ATTRIBUTE,attr))||!success(S(54,dce,ORBIS_DCE_BUFFER,&buffer))) return 0;
+    /* Registration exports the whole 1920x1080x4 surface (op-hdt.16), so it
+     * needs its own mapping; the 16 KiB command page is far too small. */
+    i64 surface=C(477,0x220000000UL,0x800000,0x33,0x1012,-1,0);
+    if(!success(surface)||surface!=0x220000000UL) return setup_fail("surface map");
+    struct orbis_dce_buffer buffer={.handle=handle,.address=(u64)surface};
+    if(!success(S(54,dce,ORBIS_DCE_ATTRIBUTE,attr))) return setup_fail("buffer attribute");
+    setup_rc=S(54,dce,ORBIS_DCE_BUFFER,&buffer);
+    if(!success(setup_rc)) return setup_fail("buffer register");
     /* Unmatched synthetic port 2 stays idle; retail app G3 rejects port 0. */
-    return add(kq,-13,(6UL<<48)|(1UL<<40),0xfeedbeef)&&add(kq,-13,(6UL<<48)|(2UL<<40),0xbad)&&
-        add(kq,-14,0x40,0x1234)&&add(vkq,-13,(7UL<<48)|(1UL<<40),0x5678);
+    if(!add(kq,-13,(6UL<<48)|(1UL<<40),0xfeedbeef)||!add(kq,-13,(6UL<<48)|(2UL<<40),0xbad))
+        return setup_fail("flip event add");
+    if(!add(kq,-14,0x40,0x1234)) return setup_fail("EOP event add");
+    if(!add(vkq,-13,(7UL<<48)|(1UL<<40),0x5678)) return setup_fail("vblank event add");
+    return 1;
 }
 static void packets(unsigned interrupt) {
     uint32_t w[]={0xc0033700,0x500,(uint32_t)(u64)labels,(uint32_t)((u64)labels>>32),1,
