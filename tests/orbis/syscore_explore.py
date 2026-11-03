@@ -277,6 +277,12 @@ def image(a):
         _link_tree(fw / sub, extra / sub)
     for name in ("mini-syscore.elf", "SceSysAvControl.elf"):
         shutil.copy2(fw / name, extra / name)
+    # ADR-017: the VM trophy library is part of the image (resolved at mountroot).
+    vmlib = Path(a.out, "vmlib")
+    shutil.rmtree(vmlib, ignore_errors=True)
+    subprocess.run([sys.executable, os.path.join(REPO, "tests", "orbis", "build.py"),
+                    "--vmlib-only", "--out", str(vmlib)], check=True, stdout=subprocess.DEVNULL)
+    shutil.copytree(vmlib / "extra" / "usr", extra / "usr")
     with Lock():
         if a.kernel:
             with open(Path(a.out, "build.log"), "w") as f:

@@ -332,8 +332,32 @@ def build_sandbox_dynamic(orbsdk, dest, objdir):
          "--nids", str(work / "db")])
     os.chmod(Path(dest) / "app_sandbox_exec", 0o755)
 
+    # ADR-017 gate: synthetic originals/replacement only, independent of the
+    # VM trophy implementation. Stage the trusted replacement before mountroot.
+    extra = Path(dest).parents[1]
+    for name, marker, module_name, target in (
+            ("original", 101, "libSceNpTrophy", extra / "system/common/lib/libSceNpTrophy.sprx"),
+            ("replacement", 202, "libSceNpTrophy", extra / "usr/lib/orbis/libSceNpTrophy.prx"),
+            ("negative", 303, "trophyOther", Path(dest) / "dynlib/trophy-negative.sprx")):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        obj = work / ("trophy-" + name + ".elf")
+        run([*common, "-fPIC", "-shared", "-Wl,--no-undefined", "-DTROPHY_MARKER=" + str(marker),
+             str(src / "trophy_double.c"), "-o", str(obj)])
+        run([sys.executable, elf_py, "build", str(obj), "--oelf", str(target),
+             "--prx", str(work / ("trophy-" + name + ".self")), "--module-name", module_name,
+             "--export", "trophy_marker", "--export", "trophy_state",
+             "--export", "_init", "--export", "_fini"])
+    executable = work / "trophy-probe.elf"
+    run([*common, "-fPIE", "-pie", "-Wl,--no-undefined",
+         str(Path(IMAGES) / "sce_crt.S"), str(src / "trophy_substitute.c"),
+         str(work / "stubs/libkernel.so"), "-o", str(executable)])
+    probe = Path(dest) / "dynlib/trophy_substitute"
+    run([sys.executable, elf_py, "build", str(executable), "--oelf", str(probe),
+         "--eboot", str(work / "trophy-probe.self"), "--nids", str(work / "db")])
+    os.chmod(probe, 0o755)
 
-def build_dynlib(orbsdk, out, dest, objdir):
+
+def build_dynlib(orbsdk, out, dest, objdir, *, vmlib_only=False):
     """S04: an own module (testmod.prx) and an own executable importing from it by NID, both
     through orbsdk's toolchain and post-link step (tools/orbis-elf.py), freestanding (no libc).
     Also build our own exec libkernel double and its private bootdep dependency.
@@ -348,17 +372,53 @@ def build_dynlib(orbsdk, out, dest, objdir):
     work = os.path.join(objdir, "dynlib")
     db = os.path.join(work, "db")
     stubs = os.path.join(work, "stubs")
+    os.makedirs(work, exist_ok=True)
+    link = ["-fuse-ld=lld", "-nostdlib", "-Wl,-m,elf_x86_64",
+            "-Wl,--script=" + os.path.join(sdk, "sysroot", "usr", "lib", "ldscripts", "orbis.ld"),
+            "-Wl,-z,max-page-size=0x4000", "-Wl,--eh-frame-hdr", "-Wl,--no-rosegment"]
+    common = ["--target=x86_64-unknown-freebsd11", "-O2", "-ffreestanding",
+              "-fno-stack-protector", "-Wall", "-Werror"]
+    # ADR-017 uses this same compile/link/post-link recipe and IMAGE_EXTRA tree.
+    # The narrow switch builds no executable, kernel double or VM image.
+    sys.path.insert(0, os.path.join(REPO, "tools", "contracts"))
+    import contracts as contracts_tool
+    sdk_pin = contracts_tool.read_lock(REPO, "orbsdk")
+    if run(["git", "-C", orbsdk, "rev-parse", "HEAD"]).strip() != sdk_pin or run(
+            ["git", "-C", orbsdk, "status", "--porcelain", "--untracked-files=no"]).strip():
+        sys.exit("build.py: trophy library requires the clean pinned orbsdk checkout")
+    exports = contracts_tool.load_toml(os.path.join(REPO, "contracts/orbis/libraries.toml"), "export")
+    contracts_tool.check_library_records(exports, REPO)
+    exports = [r for r in exports if r["module"] == "libSceNpTrophy"]
+    if not exports:
+        sys.exit("build.py: no trophy export contracts")
+    trophy_elf = os.path.join(work, "libSceNpTrophy.elf")
+    run([cc, *common, "-std=c11", "-fno-builtin", "-fvisibility=hidden", "-fPIC",
+         "-fsemantic-interposition", "-shared", "-Wl,--no-undefined",
+         "-Wl,-init,trophy_init", "-Wl,-fini,trophy_fini", *link,
+         os.path.join(REPO, "runtime/vmlib/libSceNpTrophy/trophy.c"), "-o", trophy_elf])
+    target = os.path.join(out, "extra/usr/lib/orbis/libSceNpTrophy.prx")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    publish = [arg for r in exports for arg in ("--export", r["name"])]
+    run([sys.executable, elf_py, "build", trophy_elf, "--oelf", target,
+         "--prx", os.path.join(work, "libSceNpTrophy.self"),
+         "--module-name", "libSceNpTrophy", "--lib-name", "libSceNpTrophy",
+         "--brand", "", *publish], stdin=subprocess.DEVNULL)
+    os.chmod(target, 0o755)
+    orb_lock = contracts_tool.read_lock(REPO)
+    reader = contracts_tool.GitReader(os.environ.get("ORBDATA", os.path.expanduser(
+        "~/src/orbkit-dev/orbdata")), orb_lock, "orbdata")
+    try:
+        contracts_tool.check_library_image(exports, reader, orb_lock, target)
+    finally:
+        reader.close()
+    if vmlib_only:
+        return {"libSceNpTrophy": target}
     for d in (work, os.path.join(dest, "dynlib")):
         os.makedirs(d, exist_ok=True)
     for d in (db, stubs):
         if os.path.isdir(d):
             for f in os.listdir(d):
                 os.remove(os.path.join(d, f))
-    link = ["-fuse-ld=lld", "-nostdlib", "-Wl,-m,elf_x86_64",
-            "-Wl,--script=" + os.path.join(sdk, "sysroot", "usr", "lib", "ldscripts", "orbis.ld"),
-            "-Wl,-z,max-page-size=0x4000", "-Wl,--eh-frame-hdr", "-Wl,--no-rosegment"]
-    common = ["--target=x86_64-unknown-freebsd11", "-O2", "-ffreestanding",
-              "-fno-stack-protector", "-Wall", "-Werror"]
     mod_elf = os.path.join(work, "testmod.elf")
     run([cc, *common, "-fPIC", "-fsemantic-interposition", "-shared", "-Wl,--no-undefined",
          *link, os.path.join(src, "testmod.c"), "-o", mod_elf])
@@ -1084,7 +1144,14 @@ def main():
     ap.add_argument("--orbsdk", default=os.environ.get(
         "ORBSDK", os.path.expanduser("~/src/orbis-ports/orbsdk")),
         help="orbsdk checkout with build/ (toolchain, orbis-elf.py) for the S04 dynlib test")
+    ap.add_argument("--vmlib-only", action="store_true",
+                    help="only build/stage the ADR-017 trophy module through build_dynlib")
     a = ap.parse_args()
+    if a.vmlib_only:
+        print(json.dumps(build_dynlib(a.orbsdk, a.out,
+              os.path.join(a.out, "extra/root/orbis"),
+              os.path.join(a.out, "obj"), vmlib_only=True), indent=2))
+        return
 
     binp = llvm_bin()
     cc, lld = os.path.join(binp, "clang"), os.path.join(binp, "ld.lld")
@@ -1132,7 +1199,7 @@ def main():
                  "sysctl_sony", "openpsid", "namedobj", "mmap_bits", "mname", "dmem", "dmem_gpu", "sandbox_path",
                  "fs_sandbox_type", "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "ipmi_step46", "ipmi_step57", "ipmi_step78", "ipmi_step8", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc", "file_allocate",
-                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "netcheck", "regmgr", "start_stubs", "dipsw", "rng", "audio_missing", "audio_sink", "sbl_srv", "lvd", "mkfs", "metadbg", "av_devices", "npdrm", "sshot", "hmd", "icc", "devact", "hid", "hid_pad", "mbus", "devctl", "nmount", "app_sandbox", "mempool", "fpu", "cpusets", "vnet"):
+                 "freebsd_cleanup_guest", "evf", "sema", "net_init", "netcheck", "regmgr", "start_stubs", "dipsw", "rng", "audio_missing", "audio_sink", "sbl_srv", "lvd", "mkfs", "metadbg", "av_devices", "npdrm", "sshot", "hmd", "icc", "devact", "hid", "hid_pad", "mbus", "devctl", "nmount", "app_sandbox", "trophy_substitute", "mempool", "fpu", "cpusets", "vnet"):
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir,
                           ["-DTEST_COMPILED_SDK=0x07508001"] if name == "spin" else
@@ -1222,6 +1289,7 @@ def main():
     shutil.copy2(os.path.join(HERE, "mkfs_guest.sh"), os.path.join(dest, "mkfs_guest.sh"))
     shutil.copy2(os.path.join(HERE, "nmount_guest.sh"), os.path.join(dest, "nmount_guest.sh"))
     shutil.copy2(os.path.join(HERE, "app_sandbox_guest.sh"), os.path.join(dest, "app_sandbox_guest.sh"))
+    shutil.copy2(os.path.join(HERE, "trophy_substitute_guest.sh"), os.path.join(dest, "trophy_substitute_guest.sh"))
     shutil.copy2(os.path.join(HERE, "nmount_views.csv"), os.path.join(dest, "nmount_views.csv"))
     shutil.copy2(os.path.join(HERE, "jail_tree_guest.sh"), os.path.join(dest, "jail_tree_guest.sh"))
 
@@ -1232,6 +1300,9 @@ def main():
     os.chmod(os.path.join(dest, "badentry"), 0o755)
 
     manifest["dynlib"] = build_dynlib(a.orbsdk, a.out, dest, objdir)
+    # The gate boots with a synthetic trophy replacement, overriding the real
+    # module staged above. Keep this last: mountroot caches this exact vnode.
+    # Dev images use --vmlib-only and retain the real module instead.
     build_sandbox_dynamic(a.orbsdk, dest, objdir)
     build_hostile(dest)
     manifest["self"] = build_self_fixtures(dest)

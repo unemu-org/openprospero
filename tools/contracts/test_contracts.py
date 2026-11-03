@@ -1333,5 +1333,67 @@ class Git(unittest.TestCase):
         self.assertNotEqual(got, on_disk)
 
 
+class LibraryContracts(unittest.TestCase):
+    SOURCE = "external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json"
+
+    def setUp(self):
+        import copy
+        inp = C.Inputs(C.REPO, orbdata(), None, LOCK)
+        self.record = copy.deepcopy(inp.exports[0])
+        self.doc = {"libraries": [{"module": self.record["module"],
+                                  "library": self.record["library"], "export": True,
+                                  "symbols": [[NID1, "1.05-9.00", self.record["name"]]]}]}
+
+    def reader(self):
+        return C.DictReader({self.SOURCE: json.dumps(self.doc).encode()}, LOCK)
+
+    def test_named_export_at_lock_no_stored_nid(self):
+        C.check_library_records([self.record])
+        got = C.library_nids([self.record], self.reader(), LOCK)
+        self.assertEqual(list(got.values()), [NID1])
+        for key, value in (("nid", NID1), ("status", "measured"),
+                           ("behaviour", "read:docs/research/t6-vm-trophy-library.md#absent"),
+                           ("test", "tests/absent.py")):
+            with self.subTest(key=key), self.assertRaises(C.ContractError):
+                C.check_library_records([dict(self.record, **{key: value})])
+        with self.assertRaises(C.ContractError):
+            C.check_library_records([self.record, self.record])
+        with self.assertRaises(C.ContractError):
+            C.check_library_records({})
+
+    def test_wrong_source_name_identity_type_and_pin_refused(self):
+        import copy
+        for key, value in (("name", "absent"), ("module", "other"),
+                           ("library", "other"),
+                           ("fact", self.record["fact"].replace(LOCK[:12], "deadbee")),
+                           ("fact", "read:libSceNpTrophy.sprx@11.00#0x12a0")):
+            with self.subTest(key=key, value=value), self.assertRaises(C.ContractError):
+                C.library_nids([dict(self.record, **{key: value})], self.reader(), LOCK)
+        for mode in ("import", "object", "duplicate"):
+            doc = copy.deepcopy(self.doc)
+            lib = doc["libraries"][0]
+            if mode == "import":
+                lib["export"] = False
+            elif mode == "object":
+                lib["symbols"][0].append("Object")
+            else:
+                lib["symbols"] *= 2
+            reader = C.DictReader({self.SOURCE: json.dumps(doc).encode()}, LOCK)
+            with self.subTest(mode=mode), self.assertRaises(C.ContractError):
+                C.library_nids([self.record], reader, LOCK)
+
+    def test_runtime_structure_assertions_and_paths(self):
+        st = dict(name="own_record", header="runtime/vmlib/own/abi.h", size=16,
+                  defined_by="userspace", fact="read:libSceNpTrophy.sprx@11.00#0x1e49",
+                  field=[dict(name="size", offset=0, size=8)])
+        C.check_structs([st])
+        self.assertEqual(C.layout_path(st["header"]), "runtime/vmlib/own/abi_layout.h")
+        self.assertIn("__builtin_offsetof(struct own_record, size)", C.gen_layout(st["header"], [st]))
+        for change in (dict(header="compat/own.h"), dict(header="runtime/../own.h"),
+                       dict(defined_by="personality")):
+            with self.subTest(change=change), self.assertRaises(C.ContractError):
+                C.check_structs([dict(st, **change)])
+
+
 if __name__ == "__main__":
     unittest.main()

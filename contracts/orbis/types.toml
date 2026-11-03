@@ -1303,3 +1303,128 @@ size = 3
 name = "operation"
 offset = 28
 size = 4
+
+# ADR-017 userspace records. Static READ evidence, not console measurements.
+
+[[struct]]
+name = "trophy_game_details"
+defined_by = "userspace"
+header = "runtime/vmlib/libSceNpTrophy/trophy.h"
+size = 1184
+fact = "read:libSceNpTrophy.sprx@11.00#0x1e34"
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct]]
+name = "trophy_game_data"
+defined_by = "userspace"
+header = "runtime/vmlib/libSceNpTrophy/trophy.h"
+size = 32
+fact = "read:libSceNpTrophy.sprx@11.00#0x1e49"
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct]]
+name = "trophy_group_details"
+defined_by = "userspace"
+header = "runtime/vmlib/libSceNpTrophy/trophy.h"
+size = 1184
+fact = "read:libSceNpTrophy.sprx@11.00#0x21f9"
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "group_id"
+offset = 8
+size = 4
+fact = "read:SceShellCore.elf@11.00#0x8afa6c"
+
+[[struct]]
+name = "trophy_group_data"
+defined_by = "userspace"
+header = "runtime/vmlib/libSceNpTrophy/trophy.h"
+size = 40
+fact = "read:libSceNpTrophy.sprx@11.00#0x220e"
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "group_id"
+offset = 8
+size = 4
+fact = "read:SceShellCore.elf@11.00#0x732295"
+
+[[struct]]
+name = "trophy_details"
+defined_by = "userspace"
+header = "runtime/vmlib/libSceNpTrophy/trophy.h"
+size = 1176
+fact = "read:libSceNpTrophy.sprx@11.00#0x25c3"
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "trophy_id"
+offset = 8
+size = 4
+fact = "read:SceShellCore.elf@11.00#0x8afc1d"
+
+[[struct]]
+name = "trophy_data"
+defined_by = "userspace"
+header = "runtime/vmlib/libSceNpTrophy/trophy.h"
+size = 24
+fact = "read:libSceNpTrophy.sprx@11.00#0x25d8"
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8
+
+[[struct.field]]
+name = "trophy_id"
+offset = 8
+size = 4
+fact = "read:SceShellCore.elf@11.00#0x732404"
+
+[[struct]]
+name = "trophy_screenshot_target"
+defined_by = "userspace"
+header = "runtime/vmlib/libSceNpTrophy/trophy.h"
+size = 8
+fact = "read:libSceNpTrophy.sprx@11.00#0x3110"
+[[struct.field]]
+name = "context"
+offset = 0
+size = 4
+[[struct.field]]
+name = "trophy_id"
+offset = 4
+size = 4
+
+[[struct]]
+name = "trophy_unlock_flags"
+defined_by = "userspace"
+header = "runtime/vmlib/libSceNpTrophy/trophy.h"
+size = 16
+fact = "read:libSceNpTrophy.sprx@11.00#0x39cd"
+
+[[struct]]
+name = "trophy_module_param"
+defined_by = "userspace"
+header = "runtime/vmlib/libSceNpTrophy/trophy.h"
+size = 32
+fact = "read:libSceNpTrophy.sprx@11.00#0x2c000"
+[[struct.field]]
+name = "size"
+offset = 0
+size = 8

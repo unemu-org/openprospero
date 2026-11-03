@@ -1,0 +1,147 @@
+# Userspace export contracts (chapter 11 amendment, ADR-017). NIDs stay in orbdata.
+# IDs are never reused within one mapping (ADR-017 decision 4); a fresh mapping
+# starts a new sequence after the old mapping's contexts and handles have died.
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyCreateContext"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#createcontext--t0x12a0"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyDestroyContext"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#destroycontext--t0x13c0"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyCreateHandle"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#createhandle--t0x1590"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyDestroyHandle"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#destroyhandle--t0x15b0"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyAbortHandle"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#aborthandle--t0x15d0"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyGetGameIcon"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#getgameicon--t0x15f0"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyGetGroupIcon"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#getgroupicon--t0x1870"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyGetTrophyIcon"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#gettrophyicon--t0x1b20"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyGetGameInfo"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#getgameinfo--t0x1dc0"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyGetGroupInfo"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#getgroupinfo--t0x2160"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyGetTrophyInfo"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#gettrophyinfo--t0x2530"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyRegisterContext"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#registercontext--t0x28f0"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyCaptureScreenshot"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#capturescreenshot--t0x3050"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyShowTrophyList"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#showtrophylist--t0x3570"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyUnlockTrophy"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#unlocktrophy--t0x36b0"
+test = "tests/orbis/test_vmlib_trophy.py"
+
+[[export]]
+module = "libSceNpTrophy"
+library = "libSceNpTrophy"
+name = "sceNpTrophyGetTrophyUnlockState"
+fact = "orbdata@f35563c2bf5f:external/ps4libdoc/system/common/lib/libSceNpTrophy.sprx.json#libraries[library=libSceNpTrophy]"
+status = "implemented"
+behaviour = "read:docs/research/t6-vm-trophy-library.md#gettrophyunlockstate--t0x3880"
+test = "tests/orbis/test_vmlib_trophy.py"

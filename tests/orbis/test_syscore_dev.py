@@ -591,6 +591,24 @@ class DevHost(unittest.TestCase):
             self.assertEqual(dev.logs(self.args, harness), 0)
         self.assertEqual(output.getvalue(), b'[123 eboot.bin] loop: second=1\nS24-DEV-READY\n')
 
+    def test_logs_lists_every_vmlib_pid_and_comm_across_chunks_and_at_exit(self):
+        run = Path(self.state['run_dir'])
+        run.mkdir(parents=True)
+        title = b'dynlib vmlib libSceNpTrophy pid 123 comm eboot.bin'
+        firmware = b'Nov 3 12:00:00 vm kernel: dynlib vmlib libSceNpTrophy pid 456 comm SceShellCore'
+        refused = b'dynlib vmlib libSceNpTrophy refused pid 789 comm SceShellUI error 8'
+        # Split the first marker across a read, and leave the last line unterminated.
+        (run / 'console.log').write_bytes(b'x' * 65530 + b'\n' + title + b'\n' + firmware)
+        (run / 'results.log').write_bytes(refused + b'\n')
+        output = io.BytesIO()
+        with patch.object(harness, 'owner_alive', side_effect=[True, False]), patch.object(
+                dev.sys, 'stdout', MagicMock(buffer=output)):
+            self.assertEqual(dev.logs(self.args, harness), 0)
+        listed = [line for line in output.getvalue().splitlines() if line.startswith(b'dev vmlib [')]
+        self.assertCountEqual(listed, [b'dev vmlib [console.log]: ' + title,
+                                      b'dev vmlib [console.log]: ' + firmware,
+                                      b'dev vmlib [results.log]: ' + refused])
+
     def test_idle_wait_ignores_shell_echo_and_drains_until_numeric_exit(self):
         console = MagicMock(buf=b'echo S24-GUEST-EXIT=$?\r\n', pos=0)
         channel = MagicMock()

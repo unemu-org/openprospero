@@ -149,6 +149,12 @@ does not give; when the original installer path (op-q8o.3) is designed.
   `/var/empty` trophy overmount stays until that route installs and launches the title;
   op-q8o.8 is superseded.
 
+- **2026-11-03 (ADR-017), trophy APIs for titles come from the VM trophy library.** For title
+  processes the sentence "trophy APIs keep the original server's answers" of the trophy-free
+  amendment is superseded: titles load our own libSceNpTrophy (ADR-017). The `/var/empty` overmount
+  stays a dev-loop staging rule for ShellCore's launch-time promotion, not a policy of the
+  installed system; package promotion is re-examined in op-q8o.3.
+
 ## Sources
 
 - `docs/research/s28-savedata-create.md`, `docs/research/s29-savedata-backend.md`,

@@ -70,6 +70,7 @@ Since S02 (owner decision 2026-10-17), spike code is **not merged** into `main`:
 | `graphics/protocol/SPEC.md` | version 1 (`op-bmr.25`) | `HELLO` and the GPU exception in M5 |
 | `graphics/tools/replay`, `graphics/third_party`, `graphics/tools/link-unemups4.sh` | to be removed (S11; depends on the unemups4 checkout) | remove after the executor and backend ports are complete |
 | `kernel/conf`, `config/` (devfs rules, Sony tree mtree), `tools/`, `tests/` (runners incl. `tests/orbis`, `tests/vhost`, `tests/cpu`, experiments, diagnostics) | infrastructure | review at the first change that touches them |
+| `runtime/vmlib/libSceNpTrophy` | target (op-q8o.17, ADR-017; native contract and built-module host tests) | — |
 | `runtime/policies` | data in the repo (`op-gf6.5`, review by Sol, code by Claude Opus) | authinfo policy compiled into the kernel by `tools/contracts`; `fixture:`/`assumed:` entries |
 | `contracts/`, `tools/contracts` | target (`op-5xv.1`, three review rounds, log `docs/research/m1-contracts.md`) | — |
 | `tests/experiments/host` | test infrastructure (`op-5ry.55`, review by Claude, code by GPT-6.1-Sol) | a PS4 application (TMPS10054) that runs the experiments as an ordinary game process; built by the owner's set outside the repository |

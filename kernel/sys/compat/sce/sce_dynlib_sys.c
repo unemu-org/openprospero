@@ -15,6 +15,8 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/fcntl.h>
+#include <sys/eventhandler.h>
+#include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -51,13 +53,142 @@ static const struct {
 #undef SCE_EAGER
 };
 
+/* Policy is compiled from its sole source, as for the eager set above. */
+enum sce_substitute_scope { SCE_SUBSTITUTE_TITLE };
+static const struct sce_substitute_policy {
+	const char *module, *file, *replacement;
+	enum sce_substitute_scope scope;
+	const char *evidence;
+} sce_substitutes[] = {
+#define SCE_SUBSTITUTE(module, file, replacement, scope, evidence) \
+	{ module, file, replacement, SCE_SUBSTITUTE_ ## scope, evidence },
+#include "../../../../runtime/policies/dynlib-substitute.def"
+#undef SCE_SUBSTITUTE
+};
+
+static int
+sce_substitute_policy(bool title, const char *path)
+{
+	const char *file;
+	u_int i;
+
+	file = strrchr(path, '/');
+	file = file == NULL ? path : file + 1;
+	for (i = 0; i < nitems(sce_substitutes); i++)
+		if (title && sce_substitutes[i].scope == SCE_SUBSTITUTE_TITLE &&
+		    strcmp(file, sce_substitutes[i].file) == 0)
+			return ((int)i);
+	return (-1);
+}
+
+enum sce_substitute_action { SCE_KEEP_IMAGE, SCE_USE_VMLIB, SCE_REFUSE_VMLIB };
+static enum sce_substitute_action
+sce_substitute_decide(bool title, const char *path, bool identity,
+    bool replacement)
+{
+	if (sce_substitute_policy(title, path) < 0 || !identity)
+		return (SCE_KEEP_IMAGE);
+	return (replacement ? SCE_USE_VMLIB : SCE_REFUSE_VMLIB);
+}
+
+static struct vnode *sce_substitute_vnodes[nitems(sce_substitutes)];
+static eventhandler_tag sce_substitute_root_tag;
+static struct sx sce_substitute_lock;
+
+/* Resolve in prison0 at each mountroot, including reroots. Drop the previous
+ * root's references even if the new replacement is absent or invalid.
+ * Loads take their own reference before dropping the cache lock, then recheck
+ * identity under a text hold. Never acquire this lock with a vnode locked. */
+static void
+sce_substitute_mountroot(void *arg __unused)
+{
+	struct thread *td = curthread;
+	struct nameidata nd;
+	struct vnode *vp;
+	u_int i;
+	int error;
+
+	KASSERT(td->td_ucred->cr_prison == &prison0,
+	    ("dynlib substitute resolution outside prison0"));
+	sx_xlock(&sce_substitute_lock);
+	for (i = 0; i < nitems(sce_substitutes); i++) {
+		if (sce_substitute_vnodes[i] != NULL) {
+			vrele(sce_substitute_vnodes[i]);
+			sce_substitute_vnodes[i] = NULL;
+		}
+		NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | LOCKSHARED,
+		    UIO_SYSSPACE, sce_substitutes[i].replacement);
+		error = namei(&nd);
+		if (error == 0) {
+			NDFREE_PNBUF(&nd);
+			vp = nd.ni_vp;
+			if (vp->v_type != VREG ||
+			    (vp->v_mount->mnt_flag & MNT_NOEXEC) != 0)
+				error = EACCES;
+			else
+				error = vn_open_vnode(vp, FREAD, td->td_ucred, td, NULL);
+			if (error == 0) {
+				error = VOP_SET_TEXT(vp);
+				if (error == 0) {
+					error = sce_dynlib_vnode_matches(td, vp,
+					    sce_substitutes[i].module);
+					VOP_UNSET_TEXT_CHECKED(vp);
+				}
+				if (error == 0) {
+					vref(vp);
+					sce_substitute_vnodes[i] = vp;
+				}
+				VOP_UNLOCK(vp);
+				vn_close(vp, FREAD, td->td_ucred, td);
+			} else
+				vput(vp);
+		}
+		if (error != 0)
+			log(LOG_ERR, "dynlib vmlib %s unavailable error %d\n",
+			    sce_substitutes[i].module, error);
+	}
+	sx_xunlock(&sce_substitute_lock);
+}
+
+int
+sce_dynlib_substitute_load(void)
+{
+	sx_init(&sce_substitute_lock, "sce dynlib substitute");
+	sce_substitute_root_tag = EVENTHANDLER_REGISTER(mountroot,
+	    sce_substitute_mountroot, NULL, EVENTHANDLER_PRI_ANY);
+	if (sce_substitute_root_tag == NULL)
+		sx_destroy(&sce_substitute_lock);
+	return (sce_substitute_root_tag == NULL ? ENOMEM : 0);
+}
+
+void
+sce_dynlib_substitute_unload(void)
+{
+	u_int i;
+
+	if (sce_substitute_root_tag != NULL) {
+		EVENTHANDLER_DEREGISTER(mountroot, sce_substitute_root_tag);
+		sce_substitute_root_tag = NULL;
+	}
+	for (i = 0; i < nitems(sce_substitutes); i++) {
+		if (sce_substitute_vnodes[i] != NULL) {
+			vrele(sce_substitute_vnodes[i]);
+			sce_substitute_vnodes[i] = NULL;
+		}
+	}
+	sx_destroy(&sce_substitute_lock);
+}
+
 static int
 sce_load_candidate(struct thread *td, struct sce_proc *sp, const char *path,
-    enum sce_exec_role role, const char *provider, struct sce_obj **objp)
+    bool title, enum sce_exec_role role, const char *provider,
+    struct sce_obj **objp)
 {
 	struct nameidata nd;
 	struct vnode *vp;
-	int error;
+	enum sce_substitute_action action;
+	bool vmlib = false;
+	int error, policy;
 
 	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | LOCKSHARED, UIO_SYSSPACE, path);
 	error = namei(&nd);
@@ -65,6 +196,7 @@ sce_load_candidate(struct thread *td, struct sce_proc *sp, const char *path,
 		return (error);
 	NDFREE_PNBUF(&nd);
 	vp = nd.ni_vp;
+	policy = sce_substitute_policy(title, path);
 	/*
 	 * The image becomes executable code, so the rules exec applies to a
 	 * file hold here too (exec_check_permissions): a regular file, on a
@@ -91,40 +223,110 @@ sce_load_candidate(struct thread *td, struct sce_proc *sp, const char *path,
 	 */
 	error = VOP_SET_TEXT(vp);
 	if (error == 0) {
-		if (provider != NULL)
+		/* DATA discovery must reject an unrelated original before deciding
+		 * to substitute. Preserve its ENOENT without a vmlib refusal. */
+		if (provider != NULL) {
 			error = sce_dynlib_vnode_matches(td, vp, provider);
+			if (error != 0)
+				goto text_done;
+		}
+		if (policy >= 0) {
+			error = sce_dynlib_vnode_matches(td, vp,
+			    sce_substitutes[policy].module);
+			/* ENOENT is a valid, different identity. Read/parse failures
+			 * must not turn a possible substitution into a native load. */
+			if (error != 0 && error != ENOENT)
+				goto text_done;
+		}
+		action = sce_substitute_decide(title, path, policy >= 0 && error == 0,
+		    true);
+		error = 0;
+		if (action != SCE_KEEP_IMAGE) {
+			/* Never hold the requested vnode while locking the cached
+			 * replacement, even if both paths happen to name one file. */
+			VOP_UNSET_TEXT_CHECKED(vp);
+			VOP_UNLOCK(vp);
+			vn_close(vp, FREAD, td->td_ucred, td);
+			sx_slock(&sce_substitute_lock);
+			vp = sce_substitute_vnodes[policy];
+			if (vp != NULL)
+				vref(vp);
+			sx_sunlock(&sce_substitute_lock);
+			if (sce_substitute_decide(title, path, true,
+			    vp != NULL) == SCE_REFUSE_VMLIB)
+				goto refused;
+			vn_lock(vp, LK_SHARED | LK_RETRY);
+			if (vp->v_type != VREG ||
+			    (vp->v_mount->mnt_flag & MNT_NOEXEC) != 0) {
+				vput(vp);
+				goto refused;
+			}
+			error = vn_open_vnode(vp, FREAD, td->td_ucred, td, NULL);
+			if (error != 0) {
+				vput(vp);
+				goto refused;
+			}
+			error = VOP_SET_TEXT(vp);
+			if (error != 0) {
+				VOP_UNLOCK(vp);
+				vn_close(vp, FREAD, td->td_ucred, td);
+				goto refused;
+			}
+			error = sce_dynlib_vnode_matches(td, vp,
+			    sce_substitutes[policy].module);
+			if (error != 0)
+				error = ENOEXEC;
+			vmlib = true;
+		}
 		if (error == 0)
 			error = sce_dynlib_load(td, sp, vp, path, role, objp);
+text_done:
 		VOP_UNSET_TEXT_CHECKED(vp);
 	}
 	VOP_UNLOCK(vp);
 	vn_close(vp, FREAD, td->td_ucred, td);
+	if (vmlib) {
+		if (error != 0)
+			goto report_refused;
+		(*objp)->vmlib = true;
+		log(LOG_WARNING, "dynlib vmlib %s pid %d comm %s\n",
+		    sce_substitutes[policy].module, td->td_proc->p_pid,
+		    td->td_proc->p_comm);
+	}
+	return (error);
+refused:
+	error = ENOEXEC;
+report_refused:
+	log(LOG_ERR, "dynlib vmlib %s refused pid %d comm %s error %d\n",
+	    sce_substitutes[policy].module, td->td_proc->p_pid,
+	    td->td_proc->p_comm, error);
 	return (error);
 }
 
 int
 sce_dynlib_load_path(struct thread *td, struct sce_proc *sp, const char *path,
-    enum sce_exec_role role, struct sce_obj **objp)
+    bool title, enum sce_exec_role role, struct sce_obj **objp)
 {
- return (sce_load_candidate(td, sp, path, role, NULL, objp));
+ return (sce_load_candidate(td, sp, path, title, role, NULL, objp));
 }
 
 /* Kernel-selected library roots follow the same namespace as libkernel's
  * 585/602 branch. Explicit 594 paths still go straight to native namei.
- * word is a snapshot taken before the aspace lock, or under sp->lock at exec. */
+ * word and title are snapshots taken before the aspace lock, or under the
+ * sp->lock already held at exec. No load path may acquire sp->lock again. */
 int
 sce_dynlib_load_system(struct thread *td, struct sce_proc *sp, const char *word,
-    const char *path, enum sce_exec_role role, struct sce_obj **objp)
+    const char *path, bool title, enum sce_exec_role role, struct sce_obj **objp)
 {
 	char resolved[MAXPATHLEN];
 	int len;
 
 	if (word[0] == '\0' || strncmp(path, "/system/", 8) != 0)
-		return (sce_dynlib_load_path(td, sp, path, role, objp));
+		return (sce_dynlib_load_path(td, sp, path, title, role, objp));
 	len = snprintf(resolved, sizeof(resolved), "/%s/%s", word, path + 8);
 	if (len < 0 || len >= (int)sizeof(resolved))
 		return (ENAMETOOLONG);
-	return (sce_dynlib_load_path(td, sp, resolved, role, objp));
+	return (sce_dynlib_load_path(td, sp, resolved, title, role, objp));
 }
 
 static struct sce_obj *
@@ -155,7 +357,7 @@ sce_find_module(struct sce_proc *sp, const char *name)
  * Filename and needed-module tables are never associated by ordinal. */
 static int
 sce_load_data_provider(struct thread *td, struct sce_proc *sp,
-    struct sce_obj *obj, const char *name, const char *word)
+    struct sce_obj *obj, const char *name, const char *word, bool title)
 {
  char common[64], priv[64];
  const char *dirs[] = { "", "sce_module/", common, priv };
@@ -195,7 +397,7 @@ sce_load_data_provider(struct thread *td, struct sce_proc *sp,
     }
     dep = sce_find_path(sp, path);
     if (dep != NULL) continue;
-    error = sce_load_candidate(td, sp, path, SCE_ROLE_MODULE, name, &dep);
+    error = sce_load_candidate(td, sp, path, title, SCE_ROLE_MODULE, name, &dep);
     /* Runtime identity reuse can return an existing object under another
      * path. It cannot supply the missing library or advance discovery;
      * release that extra reference and keep the filename walk bounded. */
@@ -223,7 +425,7 @@ out:
  * mandatory BOOT set remains separate from optional dependency eligibility. */
 static int
 sce_load_eager_needed(struct thread *td, struct sce_proc *sp,
-    struct sce_obj *obj, const char *word)
+    struct sce_obj *obj, const char *word, bool title)
 {
  struct sce_obj *dep;
  const char *file;
@@ -241,7 +443,7 @@ sce_load_eager_needed(struct thread *td, struct sce_proc *sp,
        strncmp(file, sce_eager[k].name, stem) != 0 ||
        sce_find_module(sp, sce_eager[k].name) != NULL)
     continue;
-   error = sce_dynlib_load_system(td, sp, word, sce_eager[k].path, SCE_ROLE_MODULE, &dep);
+   error = sce_dynlib_load_system(td, sp, word, sce_eager[k].path, title, SCE_ROLE_MODULE, &dep);
    if (error != 0) return (error);
    if (strcmp(dep->module.name, sce_eager[k].name) != 0) return (ENOEXEC);
   }
@@ -252,7 +454,7 @@ sce_load_eager_needed(struct thread *td, struct sce_proc *sp,
 /* DT_NEEDED is metadata, not a discovery request. Validate even unused
  * filenames, so hostile metadata never becomes an implicit path escape. */
 static int
-sce_load_graph(struct thread *td, struct sce_proc *sp, const char *word)
+sce_load_graph(struct thread *td, struct sce_proc *sp, const char *word, bool title)
 {
  struct sce_obj *obj;
  const char *file, *provider;
@@ -268,10 +470,10 @@ sce_load_graph(struct thread *td, struct sce_proc *sp, const char *word)
     return (ENOEXEC);
    }
   }
-  error = sce_load_eager_needed(td, sp, obj, word);
+  error = sce_load_eager_needed(td, sp, obj, word, title);
   if (error != 0) return (error);
   while ((error = sce_dynlib_data_need(sp, obj, &provider)) == 0) {
-   error = sce_load_data_provider(td, sp, obj, provider, word);
+   error = sce_load_data_provider(td, sp, obj, provider, word, title);
    /* Exhausted declared files: relocation reports the unresolved DATA
     * import and refuses it. Never turn missing DATA into a lazy slot. */
    if (error == ENOENT) break;
@@ -284,7 +486,7 @@ sce_load_graph(struct thread *td, struct sce_proc *sp, const char *word)
 }
 
 static int
-sce_load_bootstrap(struct thread *td, struct sce_proc *sp, const char *word)
+sce_load_bootstrap(struct thread *td, struct sce_proc *sp, const char *word, bool title)
 {
  struct sce_obj *obj;
  u_int i;
@@ -293,12 +495,12 @@ sce_load_bootstrap(struct thread *td, struct sce_proc *sp, const char *word)
   if (sce_eager[i].stage != BOOT ||
       sce_find_module(sp, sce_eager[i].name) != NULL)
    continue;
-  error = sce_dynlib_load_system(td, sp, word, sce_eager[i].path,
+  error = sce_dynlib_load_system(td, sp, word, sce_eager[i].path, title,
       SCE_ROLE_MODULE, &obj);
   if (error != 0)
    return (error);
  }
- return (sce_load_graph(td, sp, word));
+ return (sce_load_graph(td, sp, word, title));
 }
 
 /* 599 dynlib_process_needed_and_relocate(void): the first thing libkernel's
@@ -310,9 +512,13 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 	struct sce_proc *sp = sce_proc_get(td->td_proc);
 	struct sce_obj *exec;
 	char word[SCE_SANDBOX_WORD_LEN + 1];
+	bool title;
 	int error;
 
-	sce_sandbox_exec_word(td->td_proc, word);
+	sx_slock(&sp->lock);
+	memcpy(word, sp->sandbox_word, sizeof(word));
+	title = sp->title;
+	sx_sunlock(&sp->lock);
 
 	error = sce_aspace_xlock(sp->aspace);
 	if (error != 0)
@@ -322,7 +528,7 @@ sys_dynlib_process_needed_and_relocate(struct thread *td,
 		error = sp->aspace->startup_error;
 		goto out;
 	}
-	error = exec == NULL ? ENOEXEC : sce_load_bootstrap(td, sp, word);
+	error = exec == NULL ? ENOEXEC : sce_load_bootstrap(td, sp, word, title);
 	if (error == 0)
 		error = sce_dynlib_relocate_pending(td, sp);
 	/*
@@ -358,9 +564,13 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 	struct sce_obj *obj, *last;
 	char *path;
 	char word[SCE_SANDBOX_WORD_LEN + 1];
+	bool title;
 	int error, handle;
 
-	sce_sandbox_exec_word(td->td_proc, word);
+	sx_slock(&sp->lock);
+	memcpy(word, sp->sandbox_word, sizeof(word));
+	title = sp->title;
+	sx_sunlock(&sp->lock);
 
 	path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 	error = copyinstr(uap->path, path, MAXPATHLEN, NULL);
@@ -383,9 +593,9 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 		obj->refs++;
 	} else {
 		last = TAILQ_LAST(&sp->aspace->objs, sce_obj_list);
-		error = sce_dynlib_load_path(td, sp, path, SCE_ROLE_MODULE, &obj);
+		error = sce_dynlib_load_path(td, sp, path, title, SCE_ROLE_MODULE, &obj);
 		if (error == 0)
-			error = sce_load_graph(td, sp, word);
+			error = sce_load_graph(td, sp, word, title);
 		if (error == 0)
 			error = sce_dynlib_relocate_pending(td, sp);
 		if (error == 0)

@@ -11,6 +11,17 @@ import syscore_trace
 
 
 class FullTrace(unittest.TestCase):
+    def test_dev_title_observers_use_ctf_for_module_placement(self):
+        for name in ('dev_title_launch.d', 'dev_title_quiet.d'):
+            with self.subTest(name=name):
+                script = (syscore_trace.HERE / name).read_text()
+                self.assertIn('this->obj = (struct sce_obj *)*(uintptr_t *)self->objp;', script)
+                for field in ('handle', 'path', 'base', 'map_start', 'map_end'):
+                    self.assertIn('this->obj->' + field, script)
+                self.assertNotIn('this->obj +', script)
+                self.assertNotIn('struct sce_obj (sce_dynlib.h) without CTF', script)
+                self.assertEqual(syscore_trace.pointer_type_errors(script), [])
+
     def test_thread_context_records_entry_return_and_caller_target_identity(self):
         script = syscore_trace.compose(False, False)
         for name in ("suspend", "resume", "get"):

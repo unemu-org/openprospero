@@ -17,7 +17,7 @@
  *	594/599)
  *   sysctl kern.sce.dynlib_maps
  *	one line per object of every Sony process:
- *	"pid handle base text_start text_end size path"
+ *	"pid handle base text_start text_end size path [vmlib]"
  *
  * tools/diagnostics/sce-ustack turns ustack() addresses into
  * module`symbol+offset with either.
@@ -93,10 +93,11 @@ sce_sysctl_dynlib_maps(SYSCTL_HANDLER_ARGS)
 			continue;
 		}
 		TAILQ_FOREACH(obj, &sp->aspace->objs, link)
-			sbuf_printf(&sb, "%d %d %#jx %#jx %#jx %#jx %s\n",
+			sbuf_printf(&sb, "%d %d %#jx %#jx %#jx %#jx %s%s\n",
 			    p->p_pid, obj->handle, (uintmax_t)obj->base,
 			    (uintmax_t)obj->text_start, (uintmax_t)obj->text_end,
-			    (uintmax_t)obj->size, obj->path);
+			    (uintmax_t)obj->size, obj->path,
+			    obj->vmlib ? " vmlib" : "");
 		sx_sunlock(&sp->aspace->lock);
 		sce_proc_release(sp);
 	}
@@ -137,4 +138,4 @@ SYSCTL_PROC(_kern_sce, OID_AUTO, dynlib_maps,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
     sce_sysctl_dynlib_maps, "A",
     "loaded objects of every Sony process: "
-    "pid handle base text_start text_end size path");
+    "pid handle base text_start text_end size path [vmlib]");

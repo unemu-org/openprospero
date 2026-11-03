@@ -763,6 +763,19 @@ def logs(a, harness):
     # loop: lines. No remote tail process, bounded DTrace observer or log RPC.
     paths = [Path(state['run_dir'], name) for name in ('console.log', 'results.log')]
     files = {}
+    pending = {path: b'' for path in paths}
+
+    def emit(path, data, *, final=False):
+        sys.stdout.buffer.write(data)
+        lines = (pending[path] + data).split(b'\n')
+        pending[path] = b'' if final else lines.pop()
+        for line in lines:
+            if b'dynlib vmlib' in line:
+                # Preserve pid, comm and the entire kernel diagnostic, including
+                # refusals. Keep these visible even amid verbose title output.
+                sys.stdout.buffer.write(b'\ndev vmlib [' + path.name.encode() + b']: ' + line + b'\n')
+        sys.stdout.buffer.flush()
+
     try:
         while True:
             for path in paths:
@@ -771,14 +784,13 @@ def logs(a, harness):
                 if path in files:
                     data = files[path].read(65536)
                     if data:
-                        sys.stdout.buffer.write(data)
-                        sys.stdout.buffer.flush()
+                        emit(path, data)
             if not harness.owner_alive(state['owner']):
                 # Files are already flushed by the worker; drain any remainder.
-                for stream in files.values():
+                for path, stream in files.items():
                     while data := stream.read(65536):
-                        sys.stdout.buffer.write(data)
-                sys.stdout.buffer.flush()
+                        emit(path, data)
+                    emit(path, b'', final=True)
                 return 0
             time.sleep(0.1)
     except KeyboardInterrupt:

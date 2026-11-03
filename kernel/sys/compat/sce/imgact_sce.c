@@ -340,7 +340,7 @@ imgact_sce(struct image_params *imgp)
 		 * Never fall back: the title variant lacks system imports.
 		 */
 		error = sce_dynlib_load_system(td, sp, sp->sandbox_word,
-		    sp->title ? SCE_LIBKERNEL_PATH : SCE_LIBKERNEL_SYS_PATH,
+		    sp->title ? SCE_LIBKERNEL_PATH : SCE_LIBKERNEL_SYS_PATH, sp->title,
 		    SCE_ROLE_LIBKERNEL, &libkernel);
 		if (error == 0 && (libkernel->entry < libkernel->text_start ||
 		    libkernel->entry >= libkernel->text_end))
@@ -484,6 +484,12 @@ sce_modevent(module_t mod, int type, void *data __unused)
 			sce_fork_unload();
 			return (error);
 		}
+		error = sce_dynlib_substitute_load();
+		if (error != 0) {
+			exec_unregister(&sce_execsw);
+			sce_fork_unload();
+			return (error);
+		}
 		error = sce_dmem_load();
 		if (error == 0) {
 			error = sce_dipsw_load();
@@ -591,6 +597,7 @@ sce_modevent(module_t mod, int type, void *data __unused)
 			}
 		}
 		if (error != 0) {
+			sce_dynlib_substitute_unload();
 			exec_unregister(&sce_execsw);
 			sce_fork_unload();
 		} else
@@ -611,6 +618,7 @@ sce_modevent(module_t mod, int type, void *data __unused)
 		if (error != 0)
 			printf("sce: exec_unregister failed (%d)\n", error);
 		else {
+			sce_dynlib_substitute_unload();
 			sce_audio_unload();
 			sce_pfs_create_unload();
 			sce_fork_unload();

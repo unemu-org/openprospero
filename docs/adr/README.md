@@ -21,6 +21,7 @@ The ADRs were originally settled in the document [“OpenProspero — technical 
 | 014 | Titles start only through the original firmware | accepted 2026-10-23 | The firmware launcher starts titles; direct `jexec` of a title is a kernel test tool, not evidence of retail behaviour; titles without the firmware are deferred | [ADR-014](ADR-014-titles-through-firmware-launcher.md) |
 | 015 | Retail storage layout for the original mini-syscore | accepted 2026-10-25 (amended 2026-10-26) | The VM presents retail-named partition providers; the original mini-syscore mounts them; `exfatfs` is a UFS alias; writable partitions start as a fresh console | [ADR-015](ADR-015-retail-storage-layout.md) |
 | 016 | Save images and homebrew package images | accepted 2026-11-01 | No Sony keys; our kernel answers the VM secure-processor requests (keystone verification succeeds); `pfs` save images are a UFS alias with VM-local save keys and md(4) LVD; homebrew PKG/PFS read-only with EKPFS from ContentId and passcode only | [ADR-016](ADR-016-save-and-package-images.md) |
+| 017 | Titles use a VM trophy library | accepted 2026-11-03 | Title processes that load libSceNpTrophy get our own module through a one-row loader substitution (ShellCore and ShellUI keep Sony's file); calls succeed after the retail argument checks, nothing is stored, no keys; a recorded shortcut until the package route with a development identity | [ADR-017](ADR-017-vm-trophy-library.md) |
 
 ## Decisions without a separate ADR
 

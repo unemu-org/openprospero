@@ -653,6 +653,20 @@ def contract_coverage(r, records, selected, plan):
             "not_evaluated": [x["nr"] for x in anchored if x not in covered], "unmet": unmet}
 
 
+def check_vmlib_scope(r, text):
+    """Inspect the complete run, including firmware output outside fixture steps."""
+    unexpected = []
+    for line in text.splitlines():
+        if "dynlib vmlib" not in line:
+            continue
+        match = re.search(r"\bdynlib vmlib \S+ (?:refused )?pid (\d+) comm (\S+)(?: |$)", line)
+        if match is None or (int(match[1]), match[2]) not in r.vmlib_fixture_processes:
+            unexpected.append(line)
+    r.group_name = "dynlib_substitute"
+    r.check("Orbis vmlib substitutions belong only to the fixture title",
+            not unexpected, "\n".join(unexpected))
+
+
 class Run:
     def __init__(self, console, channel=None, *, plan=None, selected=None, profile=None):
         self.plan = plan
@@ -668,6 +682,7 @@ class Run:
         self.klog_lines = []  # (receipt stamp, bytes): mdbg lines from the kernel steps' slices
         self.skipped = []  # (check name, reason): checks whose inputs are absent (title_guest)
         self.out = None  # where checks may write artifacts
+        self.vmlib_fixture_processes = set()  # (pid, comm), printed by the fixture title
 
     def group(self, name):
         self.group_name = name
@@ -1348,6 +1363,21 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
                 rc_of(o).get("app-sandbox-rc") == 0 and "FAIL " not in o and
                 line_in(o, "sandbox: ShellUI backing identity and libkernel_sys PASS") and
                 line_in(o, "sandbox: other eboot backing identity and libkernel PASS"), o)
+
+    if r.group("dynlib_substitute"):
+        o = r.sh("sh /root/orbis/trophy_substitute_guest.sh; echo trophy-substitute-rc=$?",
+                 timeout=90, kernel=True)
+        r.image("tests/orbis/images/trophy_substitute.c", o)
+        r.image("tests/orbis/dynlib/trophy_substitute.c", o)
+        r.vmlib_fixture_processes = {
+            (int(pid), comm) for pid, comm in re.findall(
+                r"^trophy-substitute: title pid ([1-9]\d*) comm (\S+)\r?$", o, re.M)}
+        r.check("Orbis title trophy image substitution in word sandbox",
+                rc_of(o).get("trophy-substitute-rc") == 0 and "FAIL " not in o and
+                all(line_in(o, line) for line in (
+                    "trophy-substitute: title replacement PASS",
+                    "trophy-substitute: system original PASS",
+                    "trophy-substitute: word sandbox load reuse unload reload and identity PASS")), o)
 
     if r.group("netcheck"):
         o = r.sh(f"{J} ./netcheck_native; echo netcheck-native-rc=$?")
@@ -2369,6 +2399,10 @@ def main():
         c.quit()
         ch.close()
         log.close()
+
+    check_vmlib_scope(r, "\n".join(Path(a.out, name).read_text(errors="replace")
+                                  for name in ("console.log", "results.log")
+                                  if Path(a.out, name).exists()))
 
     # The experiments' klogs, cut the way the console's are.
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")

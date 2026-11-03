@@ -93,3 +93,15 @@ OrbAtlas measures and stores the facts; OpenProspero does not copy them, it only
 
 - orbatlas `docs/architecture.md`, `.research/kernel-interfaces-plan.md`, decision-20.
 - ps4-abi `docs/names-schema.md`, `docs/measured-schema.md`, decision-17.
+
+## Amendments
+
+- **2026-11-03, userspace library replacements have contracts (ADR-017,
+  `docs/research/t6-vm-trophy-library.md`).** An export contract selects its module, library and
+  named symbol from orbdata at the contract lock; its NID stays derived from that source and is
+  never stored twice. It records implementation status, behaviour evidence (a READ reference into
+  the research note) and its test, in the same model as the other contracts. Structure assertions
+  may target a userspace runtime header instead of a kernel header. The existing checker validates
+  these records (the names exist in orbdata, the built module exports exactly the recorded set);
+  there is no separate generator or database. Static userspace readings stay READ evidence and do
+  not count as console measurements.

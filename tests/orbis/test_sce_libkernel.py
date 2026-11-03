@@ -26,8 +26,8 @@ static int calls, load_error, load_role;
 static struct thread *const exec_thread=&td;
 #define uprintf(...) ((void)0)
 static int sce_dynlib_load_path(struct thread *t, struct sce_proc *s,
- const char *p, enum sce_exec_role role, struct sce_obj **out) {
- if (!s->lock.locked) abort();
+ const char *p, bool title, enum sce_exec_role role, struct sce_obj **out) {
+ if (!s->lock.locked || title != s->title) abort();
  calls++; strcpy(path, p); load_role=role;
  if (!load_error) *out=&kernel;
  return load_error;

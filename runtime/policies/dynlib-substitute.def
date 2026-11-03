@@ -1,0 +1,5 @@
+/* SPDX-License-Identifier: BSD-2-Clause
+ * Image substitution only; requested paths and the firmware tree stay intact.
+ * Included by the kernel just like dynlib-eager.def. ADR-017 decision 2.
+ */
+SCE_SUBSTITUTE("libSceNpTrophy", "libSceNpTrophy.sprx", "/usr/lib/orbis/libSceNpTrophy.prx", TITLE, "ADR-017 decision 2")

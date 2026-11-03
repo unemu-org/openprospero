@@ -1260,3 +1260,15 @@ branch initializes PFS options (+0x81990e), then calls
 **sceFsCreatePfsTrophyDataImage** (+0x819938): writable user storage and trophy
 PFS create/mount support required. sealedkey is storage state, not NP signature
 or title TRP decryption input. No new run or code change; diff check passed.
+
+### Result with the VM trophy library (2026-11-03, ADR-017)
+
+**MEASURED (Legion runs celeste11, dev observer; private
+`/Volumes/Dane/orbkit-dev/private/celeste11/observer*.txt`):** the title loads
+`/<word>/common/lib/libSceNpTrophy.sprx` as our module (handle 35, a 64 KiB
+mapping instead of Sony's 192 KiB) and makes no `SceNpTrophyIpc` requests.
+Celeste prints `CELESTE : 1.3.0.0`, `BEGIN LOAD`, `GFX LOAD: 26186ms`,
+`MTN LOAD: 9540ms` and `GAME DISPLAYED (in 36833ms)`, and issues draw calls
+through `scePlayStation4.prx` (`DrawIndexedPrimitives`) in no-draw mode. The
+next failure is FMOD initialization (`FMOD Failed: ERR_INTERNAL` in
+`Celeste.Audio.Init`), recorded as Blocker 8 (op-q8o.24).

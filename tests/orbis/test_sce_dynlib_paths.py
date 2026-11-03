@@ -77,7 +77,7 @@ static int sce_dynlib_data_need(struct sce_proc *s,struct sce_obj *o,const char 
  *n=needed_module;return 0;
 }
 static int sce_dynlib_load_path(struct thread *td, struct sce_proc *proc,
- const char *path, enum sce_exec_role role, struct sce_obj **objp) {
+ const char *path, bool title, enum sce_exec_role role, struct sce_obj **objp) {
  if (nprobes >= 32 || role != SCE_ROLE_MODULE) abort();
  snprintf(probes[nprobes++], MAXPATHLEN, "%s", path);
  for (int i=0; i<nfiles; i++) {
@@ -94,12 +94,12 @@ static int sce_dynlib_load_path(struct thread *td, struct sce_proc *proc,
  }
  return ENOENT;
 }
-static int sce_load_candidate(struct thread *t,struct sce_proc *s,const char *p,enum sce_exec_role r,const char *n,struct sce_obj **o) {
+static int sce_load_candidate(struct thread *t,struct sce_proc *s,const char *p,bool title,enum sce_exec_role r,const char *n,struct sce_obj **o) {
  for(int i=0;i<nfiles;i++) if(!strcmp(files[i].path,p)) {
   if(files[i].error)return files[i].error;
   if(strcmp(files[i].name,n))return ENOENT;
   if(reuse_runtime) { root.refs++;*o=&root;return 0; }
-  return sce_dynlib_load_path(t,s,p,r,o);
+  return sce_dynlib_load_path(t,s,p,title,r,o);
  }
  return ENOENT;
 }
@@ -129,8 +129,8 @@ void add_file(const char *path, const char *name, const char *need, int error) {
  snprintf(files[nfiles].needed, 256, "%s", need);
  files[nfiles++].error=error;
 }
-int run_bootstrap(void) { struct thread td={0}; return sce_load_bootstrap(&td,&sp,word); }
-int run_graph(void) { struct thread td={0}; return sce_load_graph(&td, &sp,word); }
+int run_bootstrap(void) { struct thread td={0}; return sce_load_bootstrap(&td,&sp,word,true); }
+int run_graph(void) { struct thread td={0}; return sce_load_graph(&td, &sp,word,true); }
 int probe_count(void) { return nprobes; }
 const char *probe_path(int i) { return probes[i]; }
 int loaded_count(void) { return nloaded; }
@@ -142,7 +142,7 @@ int failed_path_reused(void) {
  struct thread td={0}; struct sce_obj *p=&files[0].obj;
  p->path=files[0].path; p->module.name=files[0].name;
  p->pending=false; TAILQ_INSERT_TAIL(&sp.aspace->objs,p,link);
- return sce_load_graph(&td,&sp,word);
+ return sce_load_graph(&td,&sp,word,true);
 }
 void set_word(const char *w) { snprintf(word,sizeof(word),"%s",w); }
 int root_done(void) { return root.needed_done; }
@@ -160,7 +160,7 @@ class NeededPaths(unittest.TestCase):
         if not cc:
             raise RuntimeError("host clang required (CC)")
         source = (SCE / "sce_dynlib_sys.c").read_text()
-        dirs = source[source.index("enum sce_eager_stage"):source.index("\nstatic int\nsce_load_candidate")]
+        dirs = source[source.index("enum sce_eager_stage"):source.index("/* Policy is compiled")]
         policy = (SCE.parents[3] / "runtime/policies/dynlib-eager.def").read_text()
         dirs = dirs.replace('#include "../../../../runtime/policies/dynlib-eager.def"', policy)
         helpers = source[source.index("/* Kernel-selected library roots"):

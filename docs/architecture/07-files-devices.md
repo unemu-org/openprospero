@@ -2,7 +2,7 @@
 
 ## Goal
 
-A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/data`, `/dev`, …) built from the dump modules and data directories, and Sony devices as character devfs devices. There is no path translation layer in the kernel: the tree is built from FreeBSD mechanisms.
+A Sony process sees the console file tree (`/system`, `/system_ex`, `/app0`, `/data`, `/dev`, …) built from the dump modules and data directories, and Sony devices as character devfs devices. There is no path translation layer in the kernel: the tree is built from FreeBSD mechanisms. One recorded exception does not translate paths but swaps an image: the loader maps our own libSceNpTrophy for title processes while every path still shows Sony's file (ADR-017).
 
 ## Decisions
 

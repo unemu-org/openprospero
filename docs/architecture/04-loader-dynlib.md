@@ -168,6 +168,8 @@ userspace.
   `docs/research/m2-self-overlap.md`).
 - We do not have rtld in userspace or a helper.
 - We do not load modules from the repository; Sony modules are outside the repository (ADR-000).
+  Exception (ADR-017): title processes that load libSceNpTrophy get our own module from the
+  image through one loader substitution row; every other process keeps Sony's file.
 
 ## Unknowns
 

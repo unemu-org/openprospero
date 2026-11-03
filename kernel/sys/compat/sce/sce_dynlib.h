@@ -150,6 +150,7 @@ struct sce_obj {
 	int		refs;
 	bool		relocated;
 	bool		is_exec;
+	bool		vmlib;		/* ADR-017 image substitution */
 	bool		is_libkernel;
 	bool		needed_done;
 	bool		unloaded;	/* 595 dropped the last reference (see 595) */
@@ -407,7 +408,7 @@ void	sce_aspace_release(struct sce_aspace *sa);
 
 /* Dynlib operations require sp->aspace->lock (exclusive for mutations). */
 int	sce_dynlib_load_system(struct thread *td, struct sce_proc *sp,
-	    const char *word, const char *path, enum sce_exec_role role,
+	    const char *word, const char *path, bool title, enum sce_exec_role role,
 	    struct sce_obj **objp);
 int	sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	    const char *path, enum sce_exec_role role, struct sce_obj **objp);
@@ -441,7 +442,9 @@ void	sce_dbg_mapped(struct proc *p, struct sce_obj *obj);
 
 int	sce_dynlib_vnode_matches(struct thread *, struct vnode *, const char *);
 int	sce_dynlib_load_path(struct thread *td, struct sce_proc *sp,
-	    const char *path, enum sce_exec_role role, struct sce_obj **objp);
+	    const char *path, bool title, enum sce_exec_role role, struct sce_obj **objp);
+int	sce_dynlib_substitute_load(void);
+void	sce_dynlib_substitute_unload(void);
 #endif /* _KERNEL */
 
 #endif /* !_COMPAT_SCE_SCE_DYNLIB_H_ */

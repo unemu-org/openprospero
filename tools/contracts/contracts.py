@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -783,7 +784,8 @@ def assert_lines(st):
     for f in st.get("field", []):
         fn, off, fsize = f["name"], f["offset"], f["size"]
         why = "; ".join(facts_of(f)) or whole
-        out += [f"_Static_assert(__offsetof({t}, {fn}) == {off:#x},",
+        offsetof = "__builtin_offsetof" if st.get("defined_by") == "userspace" else "__offsetof"
+        out += [f"_Static_assert({offsetof}({t}, {fn}) == {off:#x},",
                 f"    {cstr(f'{n}.{fn}: offset {off:#x} ({why})')});",
                 f"_Static_assert(sizeof((({t} *)0)->{fn}) == {fsize:#x},",
                 f"    {cstr(f'{n}.{fn}: size {fsize:#x} ({why})')});"]
@@ -830,6 +832,8 @@ def gen_freebsd_layout(structs):
 
 def layout_path(header):
     stem, _ = os.path.splitext(header)
+    if header.startswith("runtime/"):
+        return f"{stem}_layout.h"
     return f"kernel/sys/{stem}_layout.h"
 
 
@@ -838,7 +842,7 @@ STRUCT_KEYS = {"name", "header", "size", "align", "fact", "field", "defined_by",
 FIELD_KEYS = {"name", "offset", "size", "fact", "orbsdk_name", "accessor"}
 ORBSDK_PREFIX = re.compile(r"[A-Z][A-Z0-9_]*_")
 ORBSDK_CONST = re.compile(r"[A-Z][A-Z0-9_]*")
-DEFINED_BY = ("personality", "freebsd")
+DEFINED_BY = ("personality", "freebsd", "userspace")
 HEADER_PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_/.-]*\.h")
 
 
@@ -887,6 +891,8 @@ def check_structs(structs):
                 or os.path.isabs(h) or (by == "freebsd" and not h.startswith("sys/")):
             raise ContractError("contract", f"struct {name}: header {h!r} is not a relative .h "
                                             "path (under sys/ for a FreeBSD type)")
+        if (by == "userspace") != h.startswith("runtime/"):
+            raise ContractError("contract", f"struct {name}: userspace headers must be under runtime/")
         check_fact_list(f"struct {name}", facts_of(st))
         if "orbsdk_prefix" in st and (not isinstance(st["orbsdk_prefix"], str)
                                       or not ORBSDK_PREFIX.fullmatch(st["orbsdk_prefix"])):
@@ -967,6 +973,159 @@ def check_freebsd_layout_included(repo):
                                     "any conditional")
 
 
+# --- Userspace library exports (chapter 11, ADR-017) --------------------------------------------
+
+EXPORT_KEYS = {"module", "library", "name", "fact", "status", "behaviour", "test"}
+
+
+def check_library_records(records, repo=REPO):
+    """No stored NIDs; names resolve only through the pinned ps4libdoc source."""
+    if not isinstance(records, list):
+        raise ContractError("contract", "libraries.toml: export must be a list of tables")
+    seen = set()
+    for r in records:
+        if not isinstance(r, dict) or set(r) != EXPORT_KEYS or not all(
+                isinstance(v, str) and v and not any(c in v for c in "\n\r\0")
+                for v in r.values()):
+            raise ContractError("contract", "library export needs exactly " + ", ".join(sorted(EXPORT_KEYS)))
+        key = tuple(r[k] for k in ("module", "library", "name"))
+        if any(not IDENT.fullmatch(v) for v in key) or key in seen:
+            raise ContractError("contract", f"library export identity invalid or duplicated: {key}")
+        seen.add(key)
+        if r["status"] not in STATUSES:
+            raise ContractError("contract", f"library export {key}: invalid status")
+        parse_fact(r["fact"])
+        ref = r["behaviour"].removeprefix("read:")
+        path, sep, anchor = ref.partition("#")
+        if not r["behaviour"].startswith("read:") or not sep or not anchor or not (
+                path.startswith("docs/research/") and path.endswith(".md")) or ".." in path.split("/"):
+            raise ContractError("contract", f"library export {key}: behaviour needs a READ research section")
+        try:
+            with open(os.path.join(repo, path), encoding="utf-8") as f:
+                text = f.read()
+        except OSError as e:
+            raise ContractError("contract", f"library export {key}: behaviour: {e}") from e
+        anchors = {re.sub(r"[^a-z0-9_ -]", "", h.lower()).replace(" ", "-")
+                   for h in re.findall(r"^#+ (.+)$", text, re.M)}
+        if anchor not in anchors:
+            raise ContractError("contract", f"library export {key}: missing behaviour section {anchor}")
+        check_test(r["name"], r["test"], repo)
+
+
+def library_nids(records, reader, lock):
+    """Return {(module, library, name): NID} from export rows at the orbdata lock."""
+    out = {}
+    for r in records:
+        parsed = parse_fact(r["fact"])
+        if parsed[0] != "orbdata" or not re.fullmatch(
+                r"external/ps4libdoc/[^#]+\.json", parsed[2]):
+            raise ContractError("fact", f"library export {r['name']}: source must be ps4libdoc")
+        lib = resolve(r["fact"], reader, lock)
+        if (lib.get("export") is not True or lib.get("module") != r["module"]
+                or lib.get("library") != r["library"]):
+            raise ContractError("fact", f"library export {r['name']}: wrong module/library or not exported")
+        hits = [row for row in lib.get("symbols", []) if isinstance(row, list) and len(row) >= 3
+                and row[2] == r["name"] and (len(row) == 3 or row[3] == "Function")]
+        if len(hits) != 1 or not re.fullmatch(r"[A-Za-z0-9+\-]{11}", hits[0][0]):
+            raise ContractError("fact", f"library export {r['name']}: expected one named function")
+        out[(r["module"], r["library"], r["name"])] = hits[0][0]
+    if len(set((m, l, n) for (m, l, _), n in out.items())) != len(out):
+        raise ContractError("fact", "library exports resolve to duplicate NIDs")
+    return out
+
+
+def library_image(path):
+    """Read our built ELF64's SCE tables; no firmware or external Python dependency."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if data[:7] != b"\x7fELF\x02\x01\x01":
+            raise ValueError("not little-endian ELF64")
+        phoff, = struct.unpack_from("<Q", data, 32)
+        entsz, count = struct.unpack_from("<HH", data, 54)
+        if entsz != 56 or count > 64:
+            raise ValueError("invalid program header table")
+        ph = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * entsz) for i in range(count)]
+
+        def segment(kind):
+            rows = [p for p in ph if p[0] == kind]
+            if len(rows) != 1:
+                raise ValueError(f"expected one program header {kind:#x}")
+            return rows[0]
+
+        dyn, dl = segment(2), segment(0x61000000)
+
+        def span(start, size):
+            if start < 0 or size < 0 or start + size > len(data):
+                raise ValueError("table outside ELF")
+            return data[start:start + size]
+
+        tags = []
+        for tag, value in struct.iter_unpack("<QQ", span(dyn[2], dyn[5])):
+            if tag == 0:
+                break
+            tags.append((tag, value))
+        tv = dict(tags)
+        blob = span(dl[2], dl[5])
+
+        def table(tag, size):
+            off, n = tv[tag], tv[size]
+            if off + n > len(blob):
+                raise ValueError("table outside DYNLIBDATA")
+            return blob[off:off + n]
+
+        strings = table(0x61000035, 0x61000037)
+
+        def string(off):
+            return strings[off:strings.index(0, off)].decode()
+
+        module_tags = [v for t, v in tags if t == 0x6100000d]
+        if len(module_tags) != 1:
+            raise ValueError("expected one module identity")
+        v = module_tags[0]
+        module = (string(v & 0xffffffff), (v >> 40) & 255, (v >> 32) & 255, v >> 48)
+        libs = {v >> 48: (string(v & 0xffffffff), (v >> 32) & 65535)
+                for t, v in tags if t == 0x61000013}
+        symbols = []
+        for name, info, other, sh, va, size in struct.iter_unpack(
+                "<IBBHQQ", table(0x61000039, 0x6100003f)):
+            if info >> 4:
+                symbols.append((string(name), info, sh, va))
+        return dict(data=data, ph=ph, tags=tv, dynamic=tags, module=module, libraries=libs,
+                    symbols=symbols, dynlib=blob)
+    except (OSError, ValueError, KeyError, IndexError, struct.error) as e:
+        raise ContractError("library-image", f"{path}: {e}") from e
+
+
+def check_library_image(records, reader, lock, path):
+    image = library_image(path)
+    module = image["module"][0]
+    expected = {(m, l, nid) for (m, l, _), nid in library_nids(records, reader, lock).items()
+                if m == module}
+    if not expected:
+        raise ContractError("library-image", f"{path}: no export contracts for {module}")
+    actual = []
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-"
+    try:
+        for name, info, sh, _ in image["symbols"]:
+            if not sh:
+                continue
+            nid, lid, mid = name.split("#")
+            def ident(s):
+                value = 0
+                for c in s:
+                    value = value * 64 + alphabet.index(c)
+                return value
+            if info & 15 != 2 or ident(mid) != image["module"][3]:
+                raise ValueError("non-function export or foreign module id")
+            actual.append((module, image["libraries"][ident(lid)][0], nid))
+    except (ValueError, KeyError) as e:
+        raise ContractError("library-image", f"{path}: malformed export: {e}") from e
+    if len(actual) != len(expected) or set(actual) != expected:
+        raise ContractError("library-image", f"{path}: exports differ from {module}'s contracts")
+    return image
+
+
 # --- The whole: inputs, generation, checks ------------------------------------------------------
 
 class Inputs:
@@ -978,6 +1137,8 @@ class Inputs:
         self.undecided = load_toml(os.path.join(cdir, "syscalls.toml"), "undecided")
         types = os.path.join(cdir, "types.toml")
         self.structs = load_toml(types, "struct") if os.path.exists(types) else []
+        libraries = os.path.join(cdir, "libraries.toml")
+        self.exports = load_toml(libraries, "export") if os.path.exists(libraries) else []
         with open(os.path.join(repo, authinfo.POLICY), encoding="utf-8") as f:
             self.authinfo = f.read()
         with open(os.path.join(repo, budgets.POLICY), encoding="utf-8") as f:
@@ -1030,6 +1191,7 @@ def generate(inp):
     check_undecided(inp.undecided, inp.records)
     check_probes(inp.records, enosys_probes(inp.repo))
     check_structs(inp.structs)
+    check_library_records(inp.exports, inp.repo)
     files = {f"kernel/sys/compat/{PERSONALITY}/syscalls.master":
              gen_master(inp.records, inp.freebsd_master(), Env(inp.repo, inp.freebsd))}
     headers, fb = {}, []
@@ -1056,6 +1218,7 @@ def generate(inp):
 
 
 def check_facts(inp):
+    library_nids(inp.exports, inp.orbdata, inp.lock)
     for r in inp.records:
         check_syscall_fact(r, inp.orbdata, inp.lock)
     for st in inp.structs:
@@ -1155,7 +1318,7 @@ def cmd_gen(inp):
     return 0
 
 
-def cmd_check(inp):
+def cmd_check(inp, library_images=()):
     errors = []
 
     def attempt(fn, *args):
@@ -1166,6 +1329,8 @@ def cmd_check(inp):
 
     files = attempt(generate, inp) or {}
     attempt(check_facts, inp)
+    for path in library_images:
+        attempt(check_library_image, inp.exports, inp.orbdata, inp.lock, path)
     policy = attempt(authinfo.load, inp.authinfo)
     stored = attempt(authinfo.check_store, policy) if policy is not None else None
     fixed = attempt(authinfo.check_fixtures, policy, inp.repo) if policy is not None else None
@@ -1188,7 +1353,8 @@ def cmd_check(inp):
     if policy is not None:
         print(f"contracts: authinfo policy: {len(policy['binaries'])} binaries, "
               f"{stored or 0} checked against the store, {fixed or 0} against console fixtures")
-    print(f"contracts: {len(inp.records)} syscalls, {len(inp.structs)} structs, orbdata "
+    print(f"contracts: {len(inp.records)} syscalls, {len(inp.structs)} structs, "
+          f"{len(inp.exports)} library exports, orbdata "
           f"{inp.lock[:12]}{sdk}, FreeBSD {inp.freebsd.commit[:12]}: "
           f"{'FAIL' if errors else 'ok'}")
     return 1 if errors else 0
@@ -1312,6 +1478,8 @@ def cmd_report(inp):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("command", choices=["gen", "check", "report"])
+    ap.add_argument("--library-image", action="append", default=[],
+                    help="also check a built userspace module against its export contracts")
     a = ap.parse_args(argv)
     try:
         inp = open_inputs()
@@ -1319,7 +1487,9 @@ def main(argv=None):
         print(f"contracts: {e}", file=sys.stderr)
         return 1
     try:
-        return {"gen": cmd_gen, "check": cmd_check, "report": cmd_report}[a.command](inp)
+        if a.command == "check":
+            return cmd_check(inp, a.library_image)
+        return {"gen": cmd_gen, "report": cmd_report}[a.command](inp)
     except ContractError as e:
         print(f"contracts: {e}", file=sys.stderr)
         return 1

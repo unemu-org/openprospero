@@ -33,6 +33,10 @@ class Preload(unittest.TestCase):
 typedef void *module_t;
 static int events, fail_av, fail_scanin, fail_npdrm, fail_icc, fail_devact, fail_hid, fail_mbus, fail_graphics, fail_codec, fail_sshot, fail_hmd, fail_rng, fail_sbl_srv, fail_lvd, fail_pfsctl, fail_pfs_create, fail_audio;
 static bool sbl_live, rng_live, lvd_live, pfsctl_live, pfs_create_live, audio_live;
+/* Track the substitution cache separately from device-registration counts. */
+static bool substitute_live, fail_substitute;
+#define sce_dynlib_substitute_load() (fail_substitute ? ENOMEM : (substitute_live = true, 0))
+#define sce_dynlib_substitute_unload() (substitute_live = false)
 #define LINKER_FILE_MODULES 2
 static struct { int flags; } file;
 #define module_file(mod) ((void)(mod), &file)
@@ -90,7 +94,7 @@ int main(void) {
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 1;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 0) return 2;
  file.flags = LINKER_FILE_MODULES;
- if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 22 || !audio_live || !sbl_live || !rng_live || !lvd_live || !pfsctl_live || !pfs_create_live) return 3;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != 0 || events != 22 || !substitute_live || !audio_live || !sbl_live || !rng_live || !lvd_live || !pfsctl_live || !pfs_create_live) return 3;
  events = 0;
  /* Both event paths preserve registrations while native completion still
   * holds a callback socket, including forced unload without QUIESCE. */
@@ -99,7 +103,7 @@ int main(void) {
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != EBUSY || events != 0) return 30;
  net_busy = false;
  if (sce_modevent(NULL, MOD_QUIESCE, NULL) != 0 || events != 0) return 31;
- if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 23 || audio_live || sbl_live || rng_live || lvd_live || pfsctl_live || pfs_create_live) return 4;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 23 || substitute_live || audio_live || sbl_live || rng_live || lvd_live || pfsctl_live || pfs_create_live) return 4;
  /* A failed AV load unwinds metadbg, dipsw, dmem, exec and fork hooks. */
  events = 0; fail_av = 1;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 11) return 7;
@@ -168,6 +172,11 @@ int main(void) {
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EEXIST || events != 43 ||
      audio_live || sbl_live || rng_live || lvd_live || pfsctl_live || pfs_create_live) return 42;
  if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 43) return 43;
+ if (substitute_live) return 44;
+ /* Cache callback registration failure unwinds exec/fork before devices. */
+ events=0; fail_audio=0; fail_substitute=true;
+ if (sce_modevent(NULL, MOD_LOAD, NULL) != ENOMEM || events != 4 || substitute_live) return 45;
+ if (sce_modevent(NULL, MOD_UNLOAD, NULL) != 0 || events != 4) return 46;
  /* preload_finish clears this flag before userspace can kldload/reload. */
  file.flags = 0; events = 0;
  if (sce_modevent(NULL, MOD_LOAD, NULL) != EOPNOTSUPP || events != 0) return 5;

@@ -93,9 +93,8 @@ syscall:orbis::return
 }
 
 /* Module placement for mapping fault addresses. sce_dynlib_load(td, sp, vp,
- * path, role, objp); struct sce_obj (sce_dynlib.h) without CTF: handle at
- * +16, path at +30, base at +1056, map_start/map_end at +1072/+1080. The
- * printed handle and path cross-check those offsets. candidate[] covers the
+ * path, role, objp); resolve struct sce_obj fields through kernel CTF so
+ * layout changes cannot corrupt these diagnostics. candidate[] covers the
  * eboot and libkernel loads inside exec, before exec-success. */
 fbt::sce_dynlib_load:entry
 /tracked[pid] || candidate[pid]/
@@ -106,11 +105,11 @@ fbt::sce_dynlib_load:entry
 fbt::sce_dynlib_load:return
 /(tracked[pid] || candidate[pid]) && self->objp != 0 && arg1 == 0/
 {
-    this->obj = *(uintptr_t *)self->objp;
+    this->obj = (struct sce_obj *)*(uintptr_t *)self->objp;
     printf("%d pid %d tid %d module handle %d base 0x%x map 0x%x-0x%x path %s\n",
-        (timestamp - launch_t0) / 1000000, pid, tid, *(int *)(this->obj + 16),
-        *(uintptr_t *)(this->obj + 1056), *(uintptr_t *)(this->obj + 1072),
-        *(uintptr_t *)(this->obj + 1080), stringof((char *)(this->obj + 30)));
+        (timestamp - launch_t0) / 1000000, pid, tid, this->obj->handle,
+        this->obj->base, this->obj->map_start,
+        this->obj->map_end, stringof(this->obj->path));
 }
 
 fbt::sce_dynlib_load:return
