@@ -499,6 +499,29 @@ Strategy: S10 (`op-5ry.14`).
   (op-xe1.28.11), and the op-xe1.28 steps. The Mac is the reference host (chapter 01), so steps are measured on its replay as well as
   on the Legion. Its TCG guest, at about one flip per second without draws, is a floor of its own
   that S32 owns.
+- **Amendment 2026-11-05 (op-1y2.2): each sampling site takes one of three texture routes.** The
+  route is chosen per admitted T#/S#/instruction, and draw profiling logs the counts per compiled
+  stage (`phase=pipeline_shape`: SPIR-V size, sites by route with the reason, register-array spill,
+  instruction counts by category; no shader logic).
+  - **Native.** A host `VkImage` and `VkSampler` with hardware addressing and filtering, within the
+    one-LSB gate of `t5-hybrid-textures.md`.
+  - **Hybrid (new).** Integer texel fetches from a host image, with addressing, filter selection,
+    weights and conversion from the software unit, so results are exact. It covers what the
+    native profile refuses where the semantics stay exact: address modes 3/4/5/7, mixed min/mag
+    filters, numeric formats 2/3/6, comparisons with per-tap PCF, base-level loads and mip-disabled
+    sampling of multilevel descriptors.
+  - **Software.** The 8e unit over the mirror; everything else, with the named reason.
+  - **Budget.** `MAX_NATIVE_TEXTURE_BYTES` (64 MiB) bounds actual host images and base-level
+    snapshots. Hybrid images keep the guest texel width. A native site keeps its exact expanded
+    image when it fits. Above the budget it uses compact storage in the device format, filtered by
+    the hardware at storage precision (at most one LSB per channel against the GCN model; counted
+    as `compact_native_sites`). Anisotropic R/RG clamp-to-border sites never take a compact view,
+    because Vulkan border replacement covers only the components present in the format. A site
+    that fits no route under the budget reports `TextureBudget`.
+
+  A 4096x4096 RGBA8 atlas had sent Celeste's full-screen draw to software sampling (256 MiB
+  expanded). On the Mac replay of the S33 window that draw went from 37.6 to 2.2 ms of GPU, and
+  GPU time per frame (C-async arm) from 52 to 14.5 ms (MEASURED).
 
 ## Elements
 
