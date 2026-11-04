@@ -1626,15 +1626,23 @@ impl<'a> Buffer<'a> {
                 )
                 .map_err(err("buffer"))?;
             let req = d.get_buffer_memory_requirements(buffer);
-            let Some(ty) = (0..gpu.memory.memory_type_count).find(|i| {
-                req.memory_type_bits & (1 << i) != 0
-                    && gpu.memory.memory_types[*i as usize]
-                        .property_flags
-                        .contains(
-                            vk::MemoryPropertyFlags::HOST_VISIBLE
-                                | vk::MemoryPropertyFlags::HOST_COHERENT,
-                        )
-            }) else {
+            // Prefer snooped (HOST_CACHED) coherent memory. On RADV APUs the first
+            // HOST_VISIBLE|HOST_COHERENT type is write-combined GTT that the GPU
+            // reads and writes without snooping; with other GPU processes running,
+            // 64/128-byte runs of it read back as zeros (op-xe1.27).
+            let coherent =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let find = |want: vk::MemoryPropertyFlags| {
+                (0..gpu.memory.memory_type_count).find(|i| {
+                    req.memory_type_bits & (1 << i) != 0
+                        && gpu.memory.memory_types[*i as usize]
+                            .property_flags
+                            .contains(want)
+                })
+            };
+            let Some(ty) = find(coherent | vk::MemoryPropertyFlags::HOST_CACHED)
+                .or_else(|| find(coherent))
+            else {
                 d.destroy_buffer(buffer, None);
                 return Err("coherent buffer memory unavailable".into());
             };
