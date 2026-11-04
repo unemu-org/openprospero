@@ -60,7 +60,7 @@ Since S02 (owner decision 2026-10-17), spike code is **not merged** into `main`:
 | `graphics/{tiling,pm4,drawstate,surface,gcn}` | target (port of ADR-008, two reviews, oracles AddrLib/Mesa/LLVM) | — |
 | `graphics/gcn-spirv` | target (ports 8a–8e with review; 8f LDS open) | — |
 | `graphics/vulkan` | target (op-xe1.6; the only unsafe Vulkan code; two independent review rounds, `docs/research/t5-draws.md`) | — |
-| `graphics/runtime` (`opgpu` binary) | target (op-xe1.1–.3 no-draw executor, op-xe1.5 scanout presenter, op-xe1.6 first draws, reviewed) | UI draw classes and images (8e) in progress |
+| `graphics/runtime` (`opgpu` binary) | target (op-xe1.1–.3 no-draw executor, op-xe1.5 scanout presenter, op-xe1.6 first draws, op-xe1.25 title draw coverage, reviewed) | frame cost (op-xe1.28) in progress |
 | `kernel/sys/compat/{orbis,sce}`: sysvec, syscalls, `imgact_sce`, 601, `sce_vm`, `sce_event` | target (hardened `op-5xv.6`, log `docs/research/harden-personality.md`) | — |
 | `kernel/sys/compat/sce/sce_dynlib*` | target (hardened `op-s98.7`, two reviews, log `docs/research/harden-dynlib.md`) | second-round tests of `op-s98.8` before the M2 DoD; M2 functions in `op-s98.1`, `op-s98.2`, `op-s98.6` |
 | `kernel/sys/compat/sce/sce_dbg.c` | target (hardened `op-5xv.6`) | — |

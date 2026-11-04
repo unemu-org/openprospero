@@ -100,7 +100,7 @@ never go there. Before adding one, check `bd memories <keyword>` and update inst
 - Work is organised by **target epics** that end in a demo (owner decision 2026-10-21): `op-4h1` T1
   host app starts like a title (no services), `op-mol` T2 original Sony services boot, `op-hdt` T3
   title talks to the services, `op-gjz` T4 game loop without graphics, `op-xe1` T5 graphics (M5;
-  holds `op-3yj`, the GPU runtime port from unemups4), `op-q8o` T6 commercial game to the title
+  the GPU runtime port sub-epic `op-3yj` was dissolved into it on 2026-11-04), `op-q8o` T6 commercial game to the title
   screen, `op-3p0` T7 Prospero. Each target is blocked by the previous one (T7 by T1), except that T5 runs in parallel
   with T3/T4 (owner decision 2026-10-26); its description says when it is done. T2 closed
   2026-10-26, T3 on 2026-11-02 (its open children moved to T4, T5, T6 and `op-c1b`), T4 on 2026-11-02 (its open
