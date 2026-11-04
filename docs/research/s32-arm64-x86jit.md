@@ -442,7 +442,8 @@ selected libkernel and the fixed 2 MiB stack; the Sony auxv (16 KiB `AT_PAGESZ`,
 - **Native** (on the host stack, for the translator's libc): its own `AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/
   `AT_ENTRY`, `AT_PAGESZ` 4 KiB, `AT_HWCAP`/`AT_HWCAP2`, the native `AT_TIMEKEEP`, `AT_CANARY`,
   **no `ELF_BSDF_SIGFASTBLK` in `AT_BSDFLAGS`** (3.4), plus one new entry pointing at the guest start
-  block.
+  block. (The amd64 slice instead hands the start block over through `REGISTER_PROCESS` and has
+  no `AT_TIMEKEEP`, `AT_CANARY` or `AT_HWCAP`; see the 2026-11-05 note at the end of 3.3.)
 - **Guest** (on the guest stack inside W): exactly today's Sony auxv.
 - **Guest start block:** guest RIP = the libkernel entry, guest RSP = `&argc`, and `rsi` as libkernel
   expects (`03-personality.md:107-110`; libkernel reads only `AT_ENTRY` from auxv).
@@ -544,6 +545,53 @@ Consequences:
 
 **The 16 KiB Sony page is unchanged.** arm64 `PAGE_SIZE` is 4 KiB (READ
 `fbsd/sys/arm64/include/param.h:94`).
+
+**Note 2026-11-05: the first translated process on amd64 (M1t slice, `op-xe1.26.4`; prototype code
+on `spike/s32-arm64-x86jit`, never counted towards M1t's done-when).** A test-only exec knob
+(`debug.sce_xlate.translator`, `debug.sce_xlate.match`) makes `imgact_sce` start one named
+Sony-format image translated. The kernel maps a static translator (`runtime/orbis-xlate`, x86jit
+`JitBackend` at 5c7f991) in the same process. The translator registers over XI v1 and runs the
+image. Every guest `syscall` reaches the Orbis table through a tagged gate in
+`orbis_fetch_syscall_args`. The fixture is our own `xlate_min` (write, write to a bad descriptor,
+exit; no fences, ADR-018 decision 8). MEASURED in the 8 GiB Mac VM (TCG), `tools/check.sh orbis
+--only xlate --only syscalls --only self`:
+
+- The translator runs as a static FreeBSD program and its JIT executes (smoke mode).
+- The translated run has the native stdout and exit status, and its `systrace_orbis` trace equals
+  the native one: five records with the same arguments, results and errno.
+- The translated process registered once (`sce:xi::register-process`) and made 60 native calls
+  during translator start and run; the native process made none. No `report` or `refused` probe
+  fired. The `syscalls` and `self` groups pass, so the gate leaves native Orbis processes unchanged.
+- The static translator is 19,288,448 bytes and is copied at every translated exec.
+- From the translator's first native `mmap` to the guest `_exit` took 94.6 ms, of which 66.7 ms lay
+  between registration and the first guest syscall (JIT of the first blocks, under TCG). The
+  native run took 0.34 ms from its first syscall to `_exit`. Exec itself was not timed.
+
+Findings that change this note for amd64 (slice design, not yet in ADR-018):
+
+- **The amd64 translator sits below 2 GiB.** FreeBSD's static libraries use the small non-PIC code
+  model (`R_X86_64_32`/`32S` in code sections: libc 8,545, libthr 416, libm 278), so a translator
+  linked at a high base does not link. The slice maps it at 0x70000000, in a hole
+  `[0x70000000, 0x80000000)` that the Sony executable cannot reach (image span cap 1 GiB at
+  0x400000; modules from 0x800000000). The "hole inside the 47-bit space" above holds, but low,
+  not high. On arm64, ADRP is PC-relative and the upper half stays the plan.
+- **The translator's heap follows the exec'ing parent.** `exec_new_vmspace` reuses the vmspace,
+  so `vm_daddr` keeps the value `jexec` (a PIE, ASLR on) got. Hint-less native `mmap` lands at
+  `vm_daddr` + 32 GiB (`MAXDSIZ`), a different address on each run. Two runs: 0x494827400000 and
+  0x5c458f200000, both above x86jit's 1 TiB span. It can fall inside the span on other runs, so the native-table
+  copy's floor placement (above) is needed before dynlib runs translated (M2t).
+- **`p_osrel` is 0** in a Sony process, so the translator's native calls take the osrel-0
+  compatibility paths. This is an M1t item for the native-table copy.
+- **The guest start block comes from the XI control call `REGISTER_PROCESS`.** The kernel records
+  the guest registers right after the native `exec_setregs`, and the call copies them out. This
+  replaces 3.2's "one new entry pointing at the guest start block".
+- **Deviations from 3.2.** The translator path is a runtime sysctl instead of a loader tunable. The
+  native auxv has no `AT_TIMEKEEP`, `AT_CANARY` or `AT_HWCAP`; amd64's native auxv has no
+  `AT_HWCAP` at all.
+- **Static link.** The link keeps three LOCAL HIDDEN undefined crt symbols (`.startof..ctors`,
+  `.startof..dtors`, `.sizeof..dtors`) and weak undefined ones. FreeBSD's `crtbegin.c` and
+  `crtend.c` declare them weak and treat 0 as absent, and the stock static `rescue` has the same.
+  The translator build accepts exactly those and fails on any other undefined symbol.
 
 ### 3.4 The translator runtime inside a Sony process
 
