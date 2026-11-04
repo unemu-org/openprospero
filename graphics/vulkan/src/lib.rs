@@ -42,6 +42,9 @@ pub struct Vk {
     depth_formats: [bool; 3],
     sampled_formats: std::collections::HashMap<i32, vk::FormatFeatureFlags>,
     batch: Mutex<Batch>,
+    // Buffer creation also runs under the batch lock; keep its counters separate.
+    buffer_allocs: std::sync::atomic::AtomicU64,
+    buffer_alloc_us: std::sync::atomic::AtomicU64,
     bda: ash::khr::buffer_device_address::Device,
     external_host: Option<ash::ext::external_memory_host::Device>,
     import_alignment: u64,
@@ -387,6 +390,8 @@ impl Vk {
                 depth_formats,
                 pipelines: Mutex::new(pipelines),
                 batch: Mutex::new(Batch::default()),
+                buffer_allocs: Default::default(),
+                buffer_alloc_us: Default::default(),
                 bda,
                 external_host,
                 import_alignment,
@@ -1613,6 +1618,7 @@ pub struct Buffer<'a> {
 }
 impl<'a> Buffer<'a> {
     fn new(gpu: &'a Vk, size: usize, usage: vk::BufferUsageFlags) -> Result<Self, String> {
+        let started = std::time::Instant::now();
         let d = &gpu.device;
         // SAFETY: owned handles and requirements obtained from this device.
         unsafe {
@@ -1640,8 +1646,8 @@ impl<'a> Buffer<'a> {
                             .contains(want)
                 })
             };
-            let Some(ty) = find(coherent | vk::MemoryPropertyFlags::HOST_CACHED)
-                .or_else(|| find(coherent))
+            let Some(ty) =
+                find(coherent | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| find(coherent))
             else {
                 d.destroy_buffer(buffer, None);
                 return Err("coherent buffer memory unavailable".into());
@@ -1673,6 +1679,12 @@ impl<'a> Buffer<'a> {
             } else {
                 0
             };
+            gpu.buffer_allocs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            gpu.buffer_alloc_us.fetch_add(
+                started.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             Ok(Self {
                 vk: gpu,
                 buffer,
@@ -2251,6 +2263,8 @@ mod tests {
                 depth_formats: [false; 3],
                 pipelines: Mutex::new(PipelineStore::empty_for_teardown_test()),
                 batch: Mutex::new(Batch::default()),
+                buffer_allocs: Default::default(),
+                buffer_alloc_us: Default::default(),
                 bda,
                 external_host: None,
                 import_alignment: 0,

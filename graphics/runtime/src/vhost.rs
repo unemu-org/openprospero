@@ -326,6 +326,7 @@ impl<C: Clock> Session<C> {
         if let Some(d) = &mut self.runtime.draws {
             d.verbose = self.verbose;
             d.profile_other = true;
+            d.profile_sync = std::env::var_os("OPGPU_PROFILE_SYNC").is_some();
         }
         let draw_before = self.runtime.draws.as_ref().map(|d| {
             (
@@ -339,6 +340,17 @@ impl<C: Clock> Session<C> {
                 d.host_stats(),
                 d.other_stats(),
                 d.host_import_stats(),
+                d.sync_reasons.clone(),
+                [
+                    d.clean_drops,
+                    d.immediate_draws,
+                    d.reloads_same_surface,
+                    d.feedback_retries,
+                    d.target_loads,
+                    d.target_readbacks,
+                    d.read_set_bytes,
+                    d.read_set_attachment_bytes,
+                ],
             )
         });
         let execute_start = std::time::Instant::now();
@@ -442,6 +454,8 @@ impl<C: Clock> Session<C> {
                     old_host,
                     old_other,
                     old_import,
+                    old_reasons,
+                    old_counters,
                 )),
                 Some(d),
             ) = (draw_before, self.runtime.draws.as_ref())
@@ -500,8 +514,68 @@ impl<C: Clock> Session<C> {
                 println!("opgpu: phase=draw_cpu ctx={ctx} submit={submit_id} {} import_view_hits={} import_view_misses={}",
                     names.iter().enumerate().map(|(i, name)| format!("{name}_us={}", times[i]-old_other[i])).collect::<Vec<_>>().join(" "),
                     imports.read_view_hits-old_import.read_view_hits, imports.read_view_misses-old_import.read_view_misses);
+                let sync_reasons = format!(
+                    "{{{}}}",
+                    d.sync_reasons
+                        .iter()
+                        .filter_map(|(reason, count)| {
+                            let delta = count - old_reasons.get(reason).copied().unwrap_or(0);
+                            (delta != 0).then(|| format!("{reason}:{delta}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                // A framing error can reject SUBMIT before Runtime::submit,
+                // leaving last_summary from a different submit. Only use that
+                // fallback when the executor emitted this submit's Error event.
+                let summary = match &result {
+                    Ok(Some(summary)) => *summary,
+                    Err(_)
+                        if events
+                            .events
+                            .iter()
+                            .any(|e| matches!(e, Event::Error { .. })) =>
+                    {
+                        self.runtime.last_summary
+                    }
+                    _ => Default::default(),
+                };
+                let diagnostics = format!("sync_reasons={} clean_drops={} immediate_draws={} reloads_same_surface={} feedback_retries={} target_loads={} target_readbacks={} read_set_bytes={} read_set_attachment_bytes={} dma_read_tags={} dma_memory={} dma_fill={} dma_zero={} labels={} batches={} queued_draws={} staged_bytes={} cleared_bytes={} buffer_allocs={} buffer_alloc_us={} mirror_rebuild_missing={} mirror_rebuild_ctx={} mirror_rebuild_maps={} mirror_rebuild_layout={} mirror_changed_entering={} mirror_changed_revalidated={} mirror_refresh_us={} target_check_us={} target_load_read_us={} publication_read_us={} texture_refresh_us={} stencil_read_us={}",
+                    sync_reasons,
+                    d.clean_drops-old_counters[0],
+                    d.immediate_draws-old_counters[1],
+                    d.reloads_same_surface-old_counters[2],
+                    d.feedback_retries-old_counters[3],
+                    d.target_loads-old_counters[4],
+                    d.target_readbacks-old_counters[5],
+                    d.read_set_bytes-old_counters[6],
+                    d.read_set_attachment_bytes-old_counters[7],
+                    summary.dma_read_tags,
+                    summary.dma_memory,
+                    summary.dma_fill,
+                    summary.dma_zero,
+                    summary.labels,
+                    phases.batches-old.batches,
+                    phases.queued_draws-old.queued_draws,
+                    phases.staged_bytes-old.staged_bytes,
+                    phases.cleared_bytes-old.cleared_bytes,
+                    phases.buffer_allocs-old.buffer_allocs,
+                    phases.buffer_alloc_us-old.buffer_alloc_us,
+                    d.mirror_stats.rebuild_missing-old_m.rebuild_missing,
+                    d.mirror_stats.rebuild_ctx-old_m.rebuild_ctx,
+                    d.mirror_stats.rebuild_maps-old_m.rebuild_maps,
+                    d.mirror_stats.rebuild_layout-old_m.rebuild_layout,
+                    d.mirror_stats.changed_entering-old_m.changed_entering,
+                    d.mirror_stats.changed_revalidated-old_m.changed_revalidated,
+                    host.mirror_refresh_us-old_host.mirror_refresh_us,
+                    host.target_check_us-old_host.target_check_us,
+                    host.target_load_read_us-old_host.target_load_read_us,
+                    host.publication_read_us-old_host.publication_read_us,
+                    host.texture_refresh_us-old_host.texture_refresh_us,
+                    host.stencil_read_us-old_host.stencil_read_us,
+                );
                 let summary_log_us = summary_log_started.elapsed().as_micros();
-                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={}",
+                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} {diagnostics}",
                     d.executed-old_draws,pipelines.pipelines_created-old_p.pipelines_created,pipelines.distinct_keys,pipelines.pipeline_hits-old_p.pipeline_hits,pipelines.compile_us-old_p.compile_us,
                     phases.fence_waits-old.fence_waits,phases.command_buffers-old.command_buffers,phases.vertex_prepasses-old.vertex_prepasses,phases.render_passes-old.render_passes,phases.merged_draws-old.merged_draws,phases.attachment_copies-old.attachment_copies,d.sync_points-old_sync,d.resource_drains-old_resource,phases.recovery_waits-old.recovery_waits,
                     d.mirror_stats.refreshed_bytes-old_m.refreshed_bytes,d.mirror_uploaded_bytes-old_upload,

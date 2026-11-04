@@ -2548,8 +2548,13 @@ fn dma_copy_fill_fixed_addresses_and_explicit_read_tags_sink() {
         r.mappings
             .write(&mut p, 1, LABEL, &to_bytes(&[1, 2, 3, 4]))
             .unwrap();
-        r.submit(&s, &mut p, &mut Time(0), &mut Capture::default())
+        let summary = r
+            .submit(&s, &mut p, &mut Time(0), &mut Capture::default())
             .unwrap();
+        assert_eq!(summary.dma_fill, u64::from(control == 0x40000000));
+        assert_eq!(summary.dma_memory, u64::from(control != 0x40000000));
+        assert_eq!(summary.dma_read_tags, 0);
+        assert_eq!(summary.dma_zero, 0);
         let len = if command & (1 << 29) != 0 { 4 } else { 16 };
         let expected = if control == 0x40000000 {
             to_bytes(&[0x12345678; 4])
@@ -2576,6 +2581,12 @@ fn dma_copy_fill_fixed_addresses_and_explicit_read_tags_sink() {
         let (mut r, mut p, s) = setup(&packet(op::DMA_DATA, &body));
         let result = r.submit(&s, &mut p, &mut Time(0), &mut Capture::default());
         assert_eq!(result.is_ok(), size == 64);
+        let summary = r.last_summary;
+        assert_eq!(summary.dma_read_tags, 1);
+        assert_eq!(
+            (summary.dma_memory, summary.dma_fill, summary.dma_zero),
+            (0, 0, 0)
+        );
         assert_eq!(read(&r, &p, 1, LABEL, 64), vec![0xa5; 64]);
     }
 }
@@ -2728,6 +2739,12 @@ fn all_corrected_measured_dma_read_tags_packets_reach_eop_only_with_readable_sou
             }
             let mut c = Capture::default();
             let result = r.submit(&s, &mut p, &mut Time(0), &mut c);
+            let summary = r.last_summary;
+            assert_eq!(summary.dma_read_tags, 1);
+            assert_eq!(
+                (summary.dma_memory, summary.dma_fill, summary.dma_zero),
+                (0, 0, 0)
+            );
             if scenario == 0 {
                 result.unwrap();
                 assert_eq!(read(&r, &p, 1, source, n), data);
@@ -2846,4 +2863,26 @@ fn liverpool_ram_upper_region_load_write_dump_and_exact_end_are_checked() {
         r.submit(&s, &mut p, &mut Time(0), &mut Capture::default()),
         Err(Fault::BadPacket { .. })
     ));
+}
+
+#[test]
+fn dma_zero_byte_forms_count_only_zero_and_preserve_synchronization() {
+    for (control, command, dst) in [
+        (0, 0, 0xdead0000),
+        (0x40000000, 0, 0xdead0000),
+        (0, (1 << 27) | (1 << 29), 0x3022c),
+    ] {
+        let mut words = packet(op::DMA_DATA, &[control, 0, 0, dst, 0, command]);
+        words.extend(eop(LABEL, 1, 2, 7, false));
+        let (mut r, mut p, s) = setup(&words);
+        let mut c = Capture::default();
+        let summary = r.submit(&s, &mut p, &mut Time(0), &mut c).unwrap();
+        assert_eq!(summary.dma_zero, 1);
+        assert_eq!(
+            (summary.dma_read_tags, summary.dma_memory, summary.dma_fill),
+            (0, 0, 0)
+        );
+        assert_eq!(summary.labels, 1);
+        assert_eq!(labels(&c), [(LABEL, 7, 4, 2)]);
+    }
 }

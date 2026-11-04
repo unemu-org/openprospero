@@ -37,10 +37,16 @@ pub(crate) fn heap_size(
 pub struct MirrorStats {
     /// Translation metadata rebuilds, never ordinary residency changes.
     pub rebuilds: u64,
+    pub rebuild_missing: u64,
+    pub rebuild_ctx: u64,
+    pub rebuild_maps: u64,
+    pub rebuild_layout: u64,
     pub refreshed_bytes: u64,
     pub reused_bytes: u64,
     pub checked_pieces: u64,
     pub changed_pieces: u64,
+    pub changed_entering: u64,
+    pub changed_revalidated: u64,
     pub bounded_draws: u64,
     pub wide_draws: u64,
     pub imported_bytes: u64,
@@ -300,6 +306,7 @@ impl Mirror {
             stats.residency_entered_pages += mirror.residents.len() as u64;
             *cache = Some(mirror);
             stats.rebuilds += 1;
+            stats.rebuild_missing += 1;
             Ok(changed)
         }
     }
@@ -315,10 +322,16 @@ impl Mirror {
     ) -> Result<Vec<(usize, usize)>, DrawError> {
         let entries = maps.shared_entries(ctx)?;
         let shared_layout = gpu.and_then(|_| backing.shared_regions());
-        if self.ctx != ctx
-            || (!Arc::ptr_eq(&self.maps, &entries) && self.maps != entries)
-            || !same_shared_layout(&self.shared_layout, &shared_layout)
-        {
+        let rebuild_reason = if self.ctx != ctx {
+            Some("ctx")
+        } else if !Arc::ptr_eq(&self.maps, &entries) && self.maps != entries {
+            Some("maps")
+        } else if !same_shared_layout(&self.shared_layout, &shared_layout) {
+            Some("layout")
+        } else {
+            None
+        };
+        if let Some(reason) = rebuild_reason {
             let mut next = Self::layout_metadata(maps, ctx)?;
             next.shared_layout = shared_layout;
             if self.ctx == ctx && same_shared_layout(&self.shared_layout, &next.shared_layout) {
@@ -364,6 +377,12 @@ impl Mirror {
             changed.extend(next.commit_residency(plan, stats));
             *self = next;
             stats.rebuilds += 1;
+            match reason {
+                "ctx" => stats.rebuild_ctx += 1,
+                "maps" => stats.rebuild_maps += 1,
+                "layout" => stats.rebuild_layout += 1,
+                _ => unreachable!(),
+            }
             changed.extend(self.refresh_pieces(backing, ranges, stats)?);
             return Ok(changed);
         }
@@ -906,6 +925,11 @@ impl Mirror {
             {
                 changed.push((piece.offset, piece.len));
                 stats.changed_pieces += 1;
+                if piece.loaded {
+                    stats.changed_revalidated += 1;
+                } else {
+                    stats.changed_entering += 1;
+                }
             }
             stats.refreshed_bytes += piece.len as u64;
             piece.version = version;
@@ -1154,6 +1178,70 @@ fn set_coverage(mask: &mut [u8], mut lo: usize, hi: usize) {
 mod tests {
     use super::*;
     use crate::{Map, PageImages, GPU_WRITE};
+
+    #[test]
+    fn rebuild_reasons_count_only_the_first_changed_condition() {
+        let mut maps = Mappings::default();
+        let mut backing = crate::PageImages::default();
+        for ctx in [1, 2] {
+            maps.create(ctx).unwrap();
+            maps.map(
+                ctx,
+                crate::Map {
+                    va: u64::from(ctx) * 0x4000,
+                    size: PAGE as u64,
+                    attr: crate::GPU_READ,
+                    backing: ctx,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+            backing.insert(ctx, 0, vec![ctx as u8; PAGE]).unwrap();
+        }
+        let mut cache = None;
+        let mut stats = MirrorStats::default();
+        Mirror::refresh_cached(&mut cache, &maps, &backing, 1, None, &mut stats, None)
+            .unwrap_or_else(|_| panic!("initial mirror"));
+        assert_eq!(stats.rebuild_missing, 1);
+        // All three conditions differ. Context must win over MAPs and layout.
+        cache.as_mut().unwrap().shared_layout = Some(Vec::new());
+        Mirror::refresh_cached(&mut cache, &maps, &backing, 2, None, &mut stats, None)
+            .unwrap_or_else(|_| panic!("context switch"));
+        assert_eq!(
+            (stats.rebuild_ctx, stats.rebuild_maps, stats.rebuild_layout),
+            (1, 0, 0)
+        );
+        // MAPs must win when both MAP permissions and the import layout differ.
+        maps.attr(2, 0x8000, PAGE as u64, crate::GPU_READ | crate::GPU_WRITE)
+            .unwrap();
+        cache.as_mut().unwrap().shared_layout = Some(Vec::new());
+        Mirror::refresh_cached(&mut cache, &maps, &backing, 2, None, &mut stats, None)
+            .unwrap_or_else(|_| panic!("MAP change"));
+        assert_eq!(
+            (stats.rebuild_ctx, stats.rebuild_maps, stats.rebuild_layout),
+            (1, 1, 0)
+        );
+        cache.as_mut().unwrap().shared_layout = Some(Vec::new());
+        Mirror::refresh_cached(&mut cache, &maps, &backing, 2, None, &mut stats, None)
+            .unwrap_or_else(|_| panic!("layout change"));
+        assert_eq!(
+            (stats.rebuild_ctx, stats.rebuild_maps, stats.rebuild_layout),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            stats.rebuilds,
+            stats.rebuild_missing + stats.rebuild_ctx + stats.rebuild_maps + stats.rebuild_layout
+        );
+        backing.write(2, 0, &[99; 4]).unwrap();
+        let before = stats.changed_revalidated;
+        Mirror::refresh_cached(&mut cache, &maps, &backing, 2, None, &mut stats, None)
+            .unwrap_or_else(|_| panic!("payload change"));
+        assert_eq!(stats.changed_revalidated - before, 1);
+        assert_eq!(
+            stats.changed_pieces,
+            stats.changed_entering + stats.changed_revalidated
+        );
+    }
     // Existing public fixtures retain 16 KiB guest mappings. Translation
     // granules are an internal ABI choice and must not change their coverage.
     const PAGE: usize = 16384;
@@ -1321,7 +1409,7 @@ mod tests {
                             .collect()
                     })
                     .collect();
-                let (reads, _) = read_set(maps, &backing, 2, &d, &programs, &subs, &[])
+                let (reads, _, _) = read_set(maps, &backing, 2, &d, &programs, &subs, &[])
                     .unwrap_or_else(|_| panic!("read set"));
                 for &why in &reads.wide_reasons {
                     *reasons.entry(why).or_insert(0u64) += 1;

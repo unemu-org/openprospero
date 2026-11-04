@@ -58,6 +58,10 @@ pub struct Summary {
     pub state: u64,
     pub barriers: u64,
     pub labels: u64,
+    pub dma_read_tags: u64,
+    pub dma_memory: u64,
+    pub dma_fill: u64,
+    pub dma_zero: u64,
     pub executed_draws: u64,
     pub skipped_draws: u64,
     pub skipped_dispatches: u64,
@@ -612,7 +616,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         }
         self.update_draw_summary();
     }
-    fn flush_draws(&mut self, reason: &str) -> Result<(), Fault> {
+    fn flush_draws(&mut self, reason: &'static str) -> Result<(), Fault> {
         if let Some(engine) = self.draws.as_mut() {
             let result = engine.flush_for(reason, self.maps, self.backing);
             self.restore_fault_state();
@@ -803,7 +807,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             _ => false,
         }
     }
-    fn barrier(&mut self, reason: &str) -> Result<(), Fault> {
+    fn barrier(&mut self, reason: &'static str) -> Result<(), Fault> {
         self.flush_draws(reason)?;
         self.backing
             .publish()
@@ -885,6 +889,16 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             ));
         }
         let n = d.byte_count() as usize;
+        // Classify accepted forms without changing their flush/fault ordering.
+        if n == 0 {
+            self.sum.dma_zero += 1;
+        } else if read_tags {
+            self.sum.dma_read_tags += 1;
+        } else if d.src_sel() == 2 {
+            self.sum.dma_fill += 1;
+        } else {
+            self.sum.dma_memory += 1;
+        }
         self.flush_draws("dma_data")?;
         if n == 0 {
             return Ok(()); // Mesa's zero-byte DMA synchronization form.

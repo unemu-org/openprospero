@@ -638,6 +638,228 @@ fn retained_target_reload_separates_immediate_htile_and_deferred_draws() {
 }
 
 #[test]
+fn refused_immediate_draws_do_not_count_before_index_admission() {
+    let (runtime, mut pages, states) =
+        crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let regs = &runtime.state(fixture::CTX).unwrap().regs;
+    let mut d = states[0].clone();
+    d.draw.initiator = 0;
+    let mut engine = DrawEngine::default();
+    for max_size in [2, 3] {
+        d.draw.kind = DrawKind::Index2 {
+            index_addr: 0xdead0000,
+            max_size,
+        };
+        let result = engine.run(&runtime.mappings, &mut pages, fixture::CTX, regs, &d);
+        if max_size == 2 {
+            assert!(matches!(
+                result,
+                Err(DrawError::Skip("skipped_index_extent"))
+            ));
+        } else {
+            assert!(matches!(result, Err(DrawError::Fault(_))));
+        }
+        assert_eq!(engine.immediate_draws, 0);
+        assert_eq!(engine.native_attempts, 0);
+        assert!(engine.gpu.is_none());
+    }
+}
+
+fn assert_submit_forgets_dropped_surfaces(contexts: &[u32]) {
+    let (maps, mut backing, _) = setup(1);
+    let mut engine = DrawEngine::default();
+    for &ctx in contexts {
+        engine.begin_submit();
+        assert!(engine.last_dropped_surface.is_none());
+        // A clean resident can be dropped without a Vulkan device or readback.
+        let (_, _, mut resident) = setup(1);
+        resident.dirty = false;
+        resident.ctx = ctx;
+        engine.resident = Some(resident);
+        engine.flush_for("submit_end", &maps, &mut backing).unwrap();
+        assert_eq!(engine.last_dropped_surface.as_ref().unwrap().0, ctx);
+        engine.end_submit();
+    }
+    assert_eq!(engine.clean_drops, contexts.len() as u64);
+    assert_eq!(engine.reloads_same_surface, 0);
+}
+
+#[test]
+fn consecutive_submits_forget_the_previous_dropped_surface() {
+    assert_submit_forgets_dropped_surfaces(&[fixture::CTX; 3]);
+}
+
+#[test]
+fn interleaved_context_submits_forget_the_previous_dropped_surface() {
+    assert_submit_forgets_dropped_surfaces(&[fixture::CTX, fixture::CTX + 1, fixture::CTX]);
+}
+
+fn assert_reloads_stay_within_submits(contexts: &[u32]) {
+    let (mut runtime, mut pages, snapshots) =
+        crate::capture_states::rectangle_capture_snapshots(&fixture::fixture());
+    let (regs, packets, packet) = &snapshots[0];
+    let maps = runtime.mappings.entries(fixture::CTX).unwrap().to_vec();
+    for &ctx in contexts {
+        if ctx != fixture::CTX && runtime.mappings.entries(ctx).is_err() {
+            runtime.mappings.create(ctx).unwrap();
+            for map in &maps {
+                runtime.mappings.map(ctx, map.clone()).unwrap();
+            }
+        }
+    }
+    let mut engine = DrawEngine::default();
+    for (submit, &ctx) in contexts.iter().enumerate() {
+        engine.begin_submit();
+        for load in 0..2 {
+            assert_eq!(
+                engine
+                    .execute(&runtime.mappings, &mut pages, ctx, regs, packets, *packet)
+                    .unwrap(),
+                "draw_executed"
+            );
+            // The first LOAD is fresh; only the second, after a publication
+            // in this same submit, is a reload. Counters remain cumulative.
+            assert_eq!(engine.target_loads, (submit * 2 + load + 1) as u64);
+            assert_eq!(engine.reloads_same_surface, (submit + load) as u64);
+            engine
+                .flush_for("guest_label", &runtime.mappings, &mut pages)
+                .unwrap();
+        }
+        engine.end_submit();
+    }
+    assert_eq!(engine.immediate_draws, 0);
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; target LOAD/reload counts across submit boundaries"]
+fn consecutive_submits_count_only_reloads_within_each_submit() {
+    assert_reloads_stay_within_submits(&[fixture::CTX; 3]);
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; target LOAD/reload counts across context switches"]
+fn interleaved_context_submits_count_only_reloads_within_each_submit() {
+    assert_reloads_stay_within_submits(&[fixture::CTX, fixture::CTX + 1, fixture::CTX]);
+}
+
+fn sampled_counter_fixture() -> (crate::Runtime, PageImages, opgpu_pm4::ShadowRegs, DrawState) {
+    let (runtime, mut pages, _) =
+        crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut regs = runtime.state(fixture::CTX).unwrap().regs.clone();
+    // Authored gfx701: sample a constant coordinate using T# in s[0:7]
+    // and S# in s[8:11], then export the sampled colour.
+    let code = [
+        0xbefe0a7e, 0x7e000280, 0x7e020280, 0xf0800f00, 0x00400400, 0xbf8c0f70, 0xf800080f,
+        0x07060504, 0xbf810000,
+    ];
+    let shader_va = 0x1_0000_4000;
+    runtime
+        .mappings
+        .write(
+            &mut pages,
+            fixture::CTX,
+            shader_va + 256,
+            &opgpu_pm4::words::to_bytes(&code),
+        )
+        .unwrap();
+    let descriptor = [
+        ((shader_va + 8192) >> 8) as u32,
+        10 << 20,
+        0,
+        0xfac | 8 << 20 | 9 << 28,
+        63 << 13,
+        0,
+        0,
+        0,
+        2 | 2 << 3 | 1 << 12,
+        0,
+        0,
+        0,
+    ];
+    runtime
+        .mappings
+        .write(
+            &mut pages,
+            fixture::CTX,
+            shader_va + 8192,
+            &[255, 0, 0, 255],
+        )
+        .unwrap();
+    regs.write(reg::SPI_SHADER_PGM_RSRC1_PS, [0x002c0042])
+        .unwrap();
+    regs.write(reg::SPI_SHADER_PGM_RSRC2_PS, [24]).unwrap();
+    regs.write(reg::SPI_SHADER_USER_DATA_PS_0, descriptor)
+        .unwrap();
+    let d = state::derive(
+        &regs,
+        &PacketState {
+            num_instances: Some(1),
+            ..Default::default()
+        },
+        DrawPacket {
+            kind: DrawKind::Auto,
+            count: 3,
+            initiator: 2,
+            predicate: false,
+        },
+    );
+    (runtime, pages, regs, d)
+}
+
+#[test]
+fn sampled_counter_fixture_reaches_late_index_admission_without_vulkan() {
+    let (runtime, mut pages, regs, mut d) = sampled_counter_fixture();
+    d.draw.initiator = 0;
+    d.draw.kind = DrawKind::Index2 {
+        index_addr: 0xdead0000,
+        max_size: 2,
+    };
+    for mode in [
+        crate::native_textures::TextureMode::Hybrid,
+        crate::native_textures::TextureMode::Software,
+    ] {
+        let mut engine = DrawEngine::default();
+        engine.texture_mode = mode;
+        match engine.run(&runtime.mappings, &mut pages, fixture::CTX, &regs, &d) {
+            Err(DrawError::Skip("skipped_index_extent")) => (),
+            Err(DrawError::Skip(why)) => panic!("unexpected refusal: {why}"),
+            Err(DrawError::Fault(error)) => panic!("unexpected fault: {error:?}"),
+            Ok(()) => panic!("undersized index extent admitted"),
+        }
+        assert_eq!(
+            engine.native_texture_stats().native_sites,
+            u64::from(mode == crate::native_textures::TextureMode::Hybrid)
+        );
+        assert_eq!(engine.translation_stats().compiled, 2);
+        assert_eq!(engine.immediate_draws, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; recursive native-to-software texture fallback"]
+fn recursive_software_texture_fallback_counts_one_immediate_draw() {
+    let (runtime, mut pages, regs, d) = sampled_counter_fixture();
+    let mut engine = DrawEngine::default();
+    engine.force_native_texture_fallback = true;
+    engine
+        .run(&runtime.mappings, &mut pages, fixture::CTX, &regs, &d)
+        .unwrap_or_else(|_| panic!("software texture fallback draw"));
+    assert_eq!(
+        engine
+            .native_texture_stats()
+            .fallbacks
+            .get("native_device_format"),
+        Some(&1)
+    );
+    assert_eq!(
+        engine.texture_mode,
+        crate::native_textures::TextureMode::Hybrid
+    );
+    assert_eq!(engine.native_attempts, 1);
+    assert_eq!(engine.immediate_draws, 1);
+}
+
+#[test]
 fn immediate_depth_only_flush_discards_scratch_without_colour_readback() {
     // Immediate DB draws publish depth/stencil/HTILE before marking scratch
     // dirty. No pending draw or retained depth remains at this flush boundary.
@@ -666,6 +888,39 @@ fn immediate_depth_only_flush_discards_scratch_without_colour_readback() {
         assert!(backing.writes.is_empty());
         assert_eq!(backing.publishes, 0);
     }
+}
+
+#[test]
+fn dirty_flush_counts_its_reason_once_and_clean_flush_counts_one_drop() {
+    let (maps, mut backing, mut resident) = setup(1);
+    // An immediate depth-only resident needs no Vulkan readback at publication.
+    resident.colour = false;
+    resident.baseline.clear();
+    resident.baseline_pixels.clear();
+    let mut engine = DrawEngine::default();
+    engine.resident = Some(resident);
+    engine.flush_for("dma_data", &maps, &mut backing).unwrap();
+    engine.flush_for("dma_data", &maps, &mut backing).unwrap();
+    assert_eq!(engine.sync_points, 1);
+    assert_eq!(engine.sync_reasons, BTreeMap::from([("dma_data", 1)]));
+    assert_eq!(engine.clean_drops, 0);
+
+    let (_, _, mut resident) = setup(1);
+    resident.dirty = false;
+    engine.resident = Some(resident);
+    engine
+        .flush_for("guest_label", &maps, &mut backing)
+        .unwrap();
+    engine
+        .flush_for("guest_label", &maps, &mut backing)
+        .unwrap();
+    assert_eq!(engine.clean_drops, 1);
+    assert_eq!(engine.sync_points, 1);
+    assert_eq!(engine.sync_reasons, BTreeMap::from([("dma_data", 1)]));
+    assert_eq!(
+        engine.sync_reasons.values().sum::<u64>(),
+        engine.sync_points
+    );
 }
 
 #[test]
@@ -1100,6 +1355,16 @@ fn sparse_mirror_initialization_clears_unknown_bytes_and_rebuilds_revoked_maps()
     let mut dirty = mirror
         .refresh(&maps, &pages, fixture::CTX, &mut stats)
         .unwrap_or_else(|_| panic!("mirror refresh"));
+    assert_eq!(stats.rebuilds, 1);
+    assert_eq!(stats.rebuild_maps, 1);
+    assert_eq!(
+        (
+            stats.rebuild_missing,
+            stats.rebuild_ctx,
+            stats.rebuild_layout
+        ),
+        (0, 0, 0)
+    );
     dirty.extend(mirror.relocate(0x20000));
     dirty.push((mirror.bytes.len() - 16384, 16384));
     apply(&mut gpu, &mirror, dirty);
@@ -1399,6 +1664,17 @@ fn three_gib_ring_selections_keep_metadata_slots_and_only_upload_differing_pages
     assert_eq!(transfers, 2);
     assert_eq!(staged, PAGE + 8);
     assert_eq!(stats.rebuilds, 1);
+    assert_eq!(stats.rebuild_missing, 1);
+    assert_eq!(
+        (stats.rebuild_ctx, stats.rebuild_maps, stats.rebuild_layout),
+        (0, 0, 0)
+    );
+    assert_eq!(stats.changed_entering, 3);
+    assert_eq!(stats.changed_revalidated, 0);
+    assert_eq!(
+        stats.changed_pieces,
+        stats.changed_entering + stats.changed_revalidated
+    );
     assert_eq!(stats.residency_entered_pages, 3);
     assert_eq!(stats.residency_left_pages, 0);
     assert!(

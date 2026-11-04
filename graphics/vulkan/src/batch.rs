@@ -28,6 +28,9 @@ pub struct PhaseStats {
     pub attachment_copies: u64,
     pub merged_draws: u64,
     pub batches: u64,
+    pub buffer_allocs: u64,
+    /// Successful Buffer::new time, overlapping the existing host phase clocks.
+    pub buffer_alloc_us: u64,
     pub command_buffers: u64,
     pub fence_waits: u64,
     pub recovery_waits: u64,
@@ -557,7 +560,14 @@ impl Vk {
         self.batch.lock().expect("batch poisoned").enabled = enabled;
     }
     pub fn phase_stats(&self) -> PhaseStats {
-        self.batch.lock().expect("batch poisoned").stats
+        let mut stats = self.batch.lock().expect("batch poisoned").stats;
+        stats.buffer_allocs = self
+            .buffer_allocs
+            .load(std::sync::atomic::Ordering::Relaxed);
+        stats.buffer_alloc_us = self
+            .buffer_alloc_us
+            .load(std::sync::atomic::Ordering::Relaxed);
+        stats
     }
     pub fn discard_batch(&self) {
         let mut b = self.batch.lock().expect("batch poisoned");

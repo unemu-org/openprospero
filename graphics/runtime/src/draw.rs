@@ -34,6 +34,13 @@ pub struct HostStats {
     pub depth_tile_us: u64,
     pub native_tiling_us: u64,
     pub refresh_us: u64,
+    pub mirror_refresh_us: u64,
+    pub target_check_us: u64,
+    pub target_load_read_us: u64,
+    pub publication_read_us: u64,
+    pub texture_refresh_us: u64,
+    /// Previously untimed stencil reads; excluded from refresh/accounted_us.
+    pub stencil_read_us: u64,
     pub log_us: u64,
     pub writeback_us: u64,
     pub target_written_bytes: u64,
@@ -73,6 +80,8 @@ pub struct DrawEngine {
     translations: cache::Translations,
     native_textures: crate::native_textures::Cache,
     pub texture_mode: crate::native_textures::TextureMode,
+    #[cfg(test)]
+    force_native_texture_fallback: bool,
     /// Differential diagnostic: zero the resolved table and use exact VA walks.
     pub page_walk_buffers: bool,
     pub buffer_stats: crate::buffer_ranges::BufferStats,
@@ -83,6 +92,14 @@ pub struct DrawEngine {
     pending: Vec<Pending>,
     depth_resident: Option<ResidentDepth>,
     pub sync_points: u64,
+    pub sync_reasons: BTreeMap<&'static str, u64>,
+    pub clean_drops: u64,
+    pub immediate_draws: u64,
+    pub reloads_same_surface: u64,
+    last_dropped_surface: Option<(u32, opgpu_surface::resolve::Resolved, u32)>,
+    pub read_set_bytes: u64,
+    /// Union of colour/depth attachment ranges, including overlap with shader reads.
+    pub read_set_attachment_bytes: u64,
     pub resource_drains: u64,
     pub executed: u64,
     pub textured_executed: u64,
@@ -306,6 +323,7 @@ impl DrawEngine {
     pub fn begin_submit(&mut self) {
         self.batching = true;
         self.fault_serial = None;
+        self.last_dropped_surface = None;
         if let Some(gpu) = &self.gpu {
             gpu.begin_submit();
         }
@@ -368,6 +386,7 @@ impl DrawEngine {
         let mut stats = self.host;
         stats.native_tiling_us = self.native_textures.stats.tiling_us;
         stats.tiling_us += stats.native_tiling_us;
+        stats.texture_refresh_us += self.native_textures.stats.refresh_us;
         stats.refresh_us += self.native_textures.stats.refresh_us;
         stats
     }
@@ -431,7 +450,7 @@ impl DrawEngine {
     }
     pub fn flush_for(
         &mut self,
-        reason: &str,
+        reason: &'static str,
         maps: &Mappings,
         backing: &mut impl Backing,
     ) -> Result<(), Fault> {
@@ -439,7 +458,7 @@ impl DrawEngine {
     }
     fn flush_mode(
         &mut self,
-        reason: &str,
+        reason: &'static str,
         maps: &Mappings,
         backing: &mut impl Backing,
         hold_depth: bool,
@@ -461,6 +480,9 @@ impl DrawEngine {
             .as_ref()
             .map(|r| (r.read_base, r.frame.width, r.frame.height, r.dirty));
         let result = self.flush_inner(reason, maps, backing, hold_depth);
+        if self.sync_points != sync {
+            *self.sync_reasons.entry(reason).or_default() += 1;
+        }
         if self.profile_sync && self.sync_points != sync {
             eprintln!("opgpu: phase=attachment_publication reason={reason} colour={colour:?} depth={depth:?} tiling_us={} writeback_us={} written_bytes={} unchanged={}",self.host.tiling_us-before.tiling_us,self.host.writeback_us-before.writeback_us,self.host.target_written_bytes-before.target_written_bytes,self.host.unchanged_publications-before.unchanged_publications);
         }
@@ -469,7 +491,7 @@ impl DrawEngine {
     }
     fn publish_held_depth(
         &mut self,
-        reason: &str,
+        reason: &'static str,
         maps: &Mappings,
         backing: &mut impl Backing,
     ) -> Result<(), Fault> {
@@ -497,7 +519,7 @@ impl DrawEngine {
     }
     fn flush_inner(
         &mut self,
-        reason: &str,
+        reason: &'static str,
         maps: &Mappings,
         backing: &mut impl Backing,
         hold_depth: bool,
@@ -535,7 +557,9 @@ impl DrawEngine {
             self.depth_resident = None;
             return Ok(());
         };
+        self.last_dropped_surface = Some((target.ctx, target.surface.clone(), target.comp_swap));
         if !target.dirty {
+            self.clean_drops += 1;
             self.depth_resident = None;
             return Ok(());
         }
@@ -857,7 +881,9 @@ impl DrawEngine {
         let mut current = vec![0; target.baseline.len()];
         let started = std::time::Instant::now();
         maps.read(backing, target.ctx, target.surface.base, &mut current)?;
-        self.host.refresh_us += started.elapsed().as_micros() as u64;
+        let elapsed = started.elapsed().as_micros() as u64;
+        self.host.refresh_us += elapsed;
+        self.host.publication_read_us += elapsed;
         let mut tiled = if target.gpu_tiled {
             pixels
         } else {
@@ -1606,7 +1632,9 @@ impl DrawEngine {
                     let refresh_started = std::time::Instant::now();
                     maps.read(backing, ctx, surface.base, &mut current)?;
                     let changed = current != old.baseline;
-                    self.host.refresh_us += refresh_started.elapsed().as_micros() as u64;
+                    let elapsed = refresh_started.elapsed().as_micros() as u64;
+                    self.host.refresh_us += elapsed;
+                    self.host.target_check_us += elapsed;
                     if changed {
                         self.flush_for("cpu_colour_change", maps, backing)?;
                     }
@@ -1651,13 +1679,17 @@ impl DrawEngine {
                         let refresh_started = std::time::Instant::now();
                         maps.read(backing, ctx, read_base, &mut current)?;
                         changed = current != old.frame.tiled;
-                        self.host.refresh_us += refresh_started.elapsed().as_micros() as u64;
+                        let elapsed = refresh_started.elapsed().as_micros() as u64;
+                        self.host.refresh_us += elapsed;
+                        self.host.target_check_us += elapsed;
                     }
                     if !changed {
                         if let Some(stencil) = &old.frame.stencil {
                             let mut current = vec![0; stencil.tiled.len()];
+                            let started = std::time::Instant::now();
                             maps.read(backing, ctx, stencil.read_base, &mut current)?;
                             changed = current != stencil.tiled;
+                            self.host.stencil_read_us += started.elapsed().as_micros() as u64;
                         }
                     }
                     if changed {
@@ -1768,8 +1800,10 @@ impl DrawEngine {
                     .unwrap_or_default()
             });
         let buffer_started = std::time::Instant::now();
-        let (reads, discoveries) =
+        let (reads, discoveries, attachment_bytes) =
             read_set(maps, backing, ctx, d, &programs, &subroutines, &aliases)?;
+        self.read_set_bytes += reads.ranges.iter().map(|(lo, hi)| hi - lo).sum::<u64>();
+        self.read_set_attachment_bytes += attachment_bytes;
         self.buffer_stats.host_us += buffer_started.elapsed().as_micros() as u64;
         if reads.wide_reasons.is_empty() {
             self.mirror_stats.bounded_draws += 1;
@@ -1813,7 +1847,9 @@ impl DrawEngine {
             }
         };
         let mut mirror = self.mirror.take().unwrap();
-        self.host.refresh_us += refresh_started.elapsed().as_micros() as u64;
+        let elapsed = refresh_started.elapsed().as_micros() as u64;
+        self.host.refresh_us += elapsed;
+        self.host.mirror_refresh_us += elapsed;
         let fault_offset = mirror.bytes.len() - 16384;
         let indices_offset = mirror.bytes.len();
         let parameters_offset = (indices_offset + vertices.len() * 4).next_multiple_of(8);
@@ -1850,6 +1886,12 @@ impl DrawEngine {
             gpu.record_host_import_fallback("cpu_tiling_control", 0);
         }
         if native_bindings.iter().flatten().any(|b| {
+            // Exercise the cold-device recursive fallback independently of the
+            // test host's optional sampled-image format capabilities.
+            #[cfg(test)]
+            if self.force_native_texture_fallback {
+                return true;
+            }
             !gpu.supports_texture(
                 b.data.format,
                 b.sampler.linear || b.sampler.mag_linear,
@@ -1900,7 +1942,9 @@ impl DrawEngine {
                 if imported.is_none() {
                     let refresh_started = std::time::Instant::now();
                     maps.read(backing, ctx, surface.base, &mut tiled)?;
-                    self.host.refresh_us += refresh_started.elapsed().as_micros() as u64;
+                    let elapsed = refresh_started.elapsed().as_micros() as u64;
+                    self.host.refresh_us += elapsed;
+                    self.host.target_load_read_us += elapsed;
                 }
                 let pixels = if gpu_tiled {
                     let mut plan = opgpu_vulkan::TransferPlan::new(level.layout, width, height, 1)
@@ -1946,6 +1990,13 @@ impl DrawEngine {
                     versions,
                     revision: backing.revision(),
                 });
+                if self.last_dropped_surface.as_ref().is_some_and(
+                    |(old_ctx, old_surface, old_swap)| {
+                        *old_ctx == ctx && *old_surface == surface && *old_swap == t.comp_swap()
+                    },
+                ) {
+                    self.reloads_same_surface += 1;
+                }
                 self.target_loads += 1;
             }
         } else if self.resident.is_none() {
@@ -2249,6 +2300,9 @@ impl DrawEngine {
                 launch,
             )
             .map_err(gpu_fault)?;
+        if !defer {
+            self.immediate_draws += 1;
+        }
         let mut fault = [0; 4];
         if !defer {
             heap.read(aligned + fault_offset, &mut fault)
@@ -2341,6 +2395,7 @@ pub(crate) fn read_set(
     (
         crate::buffer_ranges::ReadSet,
         Vec<[Option<u64>; crate::buffer_ranges::SLOTS]>,
+        u64,
     ),
     DrawError,
 > {
@@ -2373,20 +2428,28 @@ pub(crate) fn read_set(
             u64::from(draw_input_count(d)) * u64::from(d.draw.index_bytes()),
         );
     }
+    let mut attachments = crate::buffer_ranges::ReadSet::default();
     if let Some(target) = d.targets.first() {
         let surface =
             opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), target)
                 .map_err(|_| DrawError::Skip("skipped_target_layout"))?;
         reads.add(surface.base, surface.bytes);
+        attachments.add(surface.base, surface.bytes);
     }
     if let Some(depth) = resolve_depth(d)? {
         reads.add(
             u64::from(d.depth.target.unwrap().z_read_base) << 8,
             depth.bytes,
         );
+        attachments.add(
+            u64::from(d.depth.target.unwrap().z_read_base) << 8,
+            depth.bytes,
+        );
     }
     reads.normalize();
-    Ok((reads, bases))
+    attachments.normalize();
+    let attachment_bytes = attachments.ranges.iter().map(|(lo, hi)| hi - lo).sum();
+    Ok((reads, bases, attachment_bytes))
 }
 
 // A private index stream plus worst-case 80-byte exports share a 64 MiB
@@ -3318,7 +3381,9 @@ impl DepthFrame {
         if source.is_none() {
             let started = std::time::Instant::now();
             maps.read(backing, ctx, read_base, &mut tiled)?;
-            host.refresh_us += started.elapsed().as_micros() as u64;
+            let elapsed = started.elapsed().as_micros() as u64;
+            host.refresh_us += elapsed;
+            host.target_load_read_us += elapsed;
         }
         if z_write(d) {
             maps.check_write(backing, ctx, surface.base, size)?;
@@ -3354,7 +3419,9 @@ impl DepthFrame {
             let surface = resolve_stencil(d)?;
             let read_base = u64::from(d.depth.target.unwrap().stencil_read_base) << 8;
             let mut tiled = vec![0; surface.bytes as usize];
+            let started = std::time::Instant::now();
             maps.read(backing, ctx, read_base, &mut tiled)?;
+            host.stencil_read_us += started.elapsed().as_micros() as u64;
             if stencil_writes(d) {
                 maps.check_write(backing, ctx, surface.base, tiled.len())?;
             }
@@ -3704,9 +3771,10 @@ mod tests {
             .unwrap();
             let mut pages = crate::PageImages::default();
             pages.insert(100, 0, original.clone()).unwrap();
-            let (reads, _) = read_set(&maps, &pages, 2, &d, &[], &[], &[])
+            let (reads, _, attachment_bytes) = read_set(&maps, &pages, 2, &d, &[], &[], &[])
                 .unwrap_or_else(|_| panic!("read set"));
             assert_eq!(reads.ranges, [(read_base, read_base + depth.bytes)]);
+            assert_eq!(attachment_bytes, depth.bytes);
             let mut host = HostStats::default();
             let mut frame = DepthFrame::load(
                 &maps, &pages, 2, &d, depth, None, 64, 64, &mut host, false, None,
