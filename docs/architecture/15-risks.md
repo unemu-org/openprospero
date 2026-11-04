@@ -73,6 +73,7 @@ Scope: **large** — changes the boundary between parts of the system or adds a 
 | Boot without a GPU executor (09) | S26 (`op-mol.67`) | **Resolved:** inert gc/dce were enough to boot; the compositor then needed EOP, done by the no-draw executor (op-xe1.1) | — | medium |
 | `exfatfs` as a UFS alias (07, ADR-015) | op-mol.71/72 | A program checks the filesystem type of `/system` and sees UFS | Report exFAT in `statfs` for those mounts | small |
 | No PFS filesystem; SaveData through the original ShellCore (07) | S29 (`op-hdt.34`) | **Resolved (ADR-016, 2026-11-01):** the kernel formats save images itself and userspace reads only two header fields, so a save image is a UFS alias with VM-local save keys; keystone verification succeeds in the VM; homebrew package images are read without Sony keys | Retail-format PFS save images (proper-path bead) | large |
+| Draw path publishes every draw result to guest memory through the CPU at each sync point and mirrors guest memory per draw (09) | S33 (`op-1y2.1`) | the current design cannot reach an interactive frame rate (30 fps for title plus compositor) for a commercial title: its floor after the cheap steps stays far above 33 ms per frame | GPU-resident render targets and textures, published to guest memory only where something other than the GPU can observe them (labels or EOP the CPU waits on, CP/DMA reads, flip handled on the host); decided in an ADR or chapter 09 amendment | large |
 
 ## Waves
 
@@ -140,3 +141,4 @@ S15 needs the PS5 harness only in the dynamic part; the static part (from F2) go
 | S25 | `op-mol.62` (closed) |
 | S26 | `op-mol.67` (closed) |
 | S29 | `op-hdt.34` (closed) |
+| S33 | `op-1y2.1` |
