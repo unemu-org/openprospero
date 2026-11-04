@@ -481,6 +481,24 @@ Strategy: S10 (`op-5ry.14`).
   exceeded 1 GiB after loading. Pinning only what a submit can reach is not feasible yet: the
   kernel does not decode descriptors and nested buffers. The draw runtime's 256 MiB mirror
   budget is a separate limit (op-xe1 bead) and only affects draw mode.
+- **Amendment 2026-11-04 (S33, op-1y2.1, `docs/research/s33-gpu-resident.md`): publication is not
+  the floor of a title frame, and the publication rules stay.** S33 replayed a Celeste title window
+  with an arm that publishes only at the flip and continues the batch at GPU-internal sync points
+  (C-async). The ctx 3 frame fell from 806 to 459 ms on the Legion and from 213 to 149 ms on the
+  Mac, and its CPU part alone stays at 316 and 78 ms (MEASURED). Publishing only where the guest can
+  observe is ASSUMED to do no better than that arm, so it is ASSUMED that it cannot reach 33 ms or
+  halve the current frame. The caveat: C-async as built lacks A2, the exact host-read extent, which
+  a retaining design includes, and what A2 saves was not measured. No retained-target table is
+  adopted. Two rules stay until a measured design replaces them: write-back before any label, EOP,
+  flip or other observable point (op-xe1.8/op-xe1.9 amendment), and per-piece freshness without an
+  inferred clean epoch (`graphics/protocol/SPEC.md`). `DIRTY` 0x23 stays defined but unsent;
+  SPEC.md's open point (S10) passes to S34 (op-1y2.3). The next work targets the measured floors:
+  per-draw CPU preparation (op-1y2.4), the per-draw byte compare of mirror and texture pages (S34),
+  serial fence waits and the flip's vsync wait on the single worker (op-1y2.5), one translated
+  full-screen draw at 37-47 ms of GPU per frame (op-1y2.2), the compositor's per-label sync points
+  (op-xe1.28.11), and the op-xe1.28 steps. The Mac is the reference host (chapter 01), so steps are measured on its replay as well as
+  on the Legion. Its TCG guest, at about one flip per second without draws, is a floor of its own
+  that S32 owns.
 
 ## Elements
 
