@@ -170,16 +170,35 @@ the latest focus transition is exactly `DbRecoveryScene : Scene` to
 most three times, waiting up to five seconds for `START_EVENT_WATCH` after
 each pulse. A subsequent focus transition revokes permission for another
 Cross. If the watcher starts without this modal, recovery inputs are skipped.
-After both `START_EVENT_WATCH` and `WATCH_THREAD_READY`, PS may be pulsed at
-most three times, with a five-second user-panel wait per attempt. An already
-populated panel skips PS. Then Cross selects the user; account-confirm loading
-and its completed login-flag job permit Left and Cross for local login.
+After both `START_EVENT_WATCH` and `WATCH_THREAD_READY`, the populated
+`UserSelectWithDevice` panel and an `Event OnControllerActivated` line after
+ShellUI readiness are required. They share the original user-panel deadline;
+missing activation fails with `controller not activated`. Login never sends PS:
+late handling on Mac TCG can open the power Quick Menu over user selection.
+
+User selection waits for item focus `D/89671:0x` after the user-panel line,
+then sends Cross only while the latest `OnFocusActiveSceneChanged` target is
+exactly `[UserSelectScene : UserSelectScene]`. There are at most three select
+attempts, with up to five seconds after each release for `D/93790 start`
+(`OnUserSelected`). A dropped press can therefore be retried; a focus change
+before acceptance fails immediately with the scene name and prevents another
+Cross. Focus is checked again after the neutral interval, just before a press.
+Only `D/93790 start` permits waiting for account-confirm loading and its
+completed login-flag job, which permit Left and Cross for local login.
 Completion requires `loginUserNum : 1` followed by ContentArea focus.
 
-Each press is held one second; Left/Cross includes a one-second neutral
-interval. These durations allow input sampling. Every pulse, gate and retry
-shares the original deadline. This profile expects the existing home-menu3
+Each press is held one second; user-select Cross and Left/Cross include a
+one-second neutral interval after the previous release. These durations allow
+input sampling. Every pulse, gate and retry shares the original deadline.
+This profile expects the existing home-menu3
 local-user flow; other baselines must supply their own timed script.
+
+Before `START_EVENT_WATCH`, a `No heart beat of Shell UI has been observed for
+N msec` message after ShellUI readiness, with N at least 16000, stops login
+early. The worker captures `timeout -k 2 10 procstat -kk` for the Sony jail's
+ShellUI (`NPXS20001/eboot.bin`) and SceShellCore pids, with a 1 MiB output
+limit, in `pad-script.txt`, then reports
+`pad-login failed: ShellUI heartbeat lost before watch-start`.
 
 The following observations come from the supervisor's text captures under
 `/Volumes/Dane/orbkit-dev/private/`. They describe original userspace, not SDK
@@ -207,20 +226,29 @@ followed by modal dismissal at 210777 ms and watcher start/ready at
 212298/212407 ms. This supports acknowledging the recovery modal before
 waiting for the watcher. It does not establish PS as the watcher trigger.
 Legion reaches the same modal but never dismisses it. Its reported early
-attachment is moved after notify; whether attachment timing itself matters
-still requires a live test.
+attachment is moved after notify. The op-c1b.27 investigation subsequently
+measured 33 Legion runs and five Mac runs: Legion needed no PS, activation
+preceded event-watch in every run, and no timing threshold separated accepted
+and ignored single user-select presses. Failing selects logged item focus but
+never `D/93790 start`. Legion `celeste17` lost the ShellUI heartbeat after
+recovery dismissal. These measurements motivate the activation requirement,
+guarded select retries and early heartbeat failure above.
 
 The Mac excerpt preserves original terminal lines
 1579,1822,1823,2279-2283,2309,2316,2397,2401,2403,2433,2498,2843,3082,3088,5340,5362;
 the Legion excerpt preserves 1059,1117,1118,1233,1370-1374. Host tests replay
-these excerpts in response to inputs, including watcher/activation retries,
-changed focus, missing markers and input failures. The live nmdm forwarding
-test also replays the Mac excerpt through the actual guest forwarder.
+these excerpts plus explicitly authored activation, focus and selection
+events in response to inputs, including recovery/select retries, changed
+focus, missing markers, heartbeat loss and input failures. The live nmdm
+forwarding test also replays this augmented Mac stream through the actual
+guest forwarder; the recorded fixtures remain unchanged.
 
-Gates consume increasing terminal line numbers. The early TopMenu load at
-Mac line 1857 cannot prove login completion. `pad-script.txt` records gates,
-terminal lines, uptime and explicitly skipped optional input slots; the plan
-and result summary preserve applied, skipped, failed and unobserved states.
+Sequential gates consume increasing terminal line numbers; activation is
+checked independently after ShellUI readiness because it can precede the
+watcher. The early TopMenu load at Mac line 1857 cannot prove login completion.
+`pad-script.txt` records gates, terminal lines, uptime and applied/skipped retry
+slots with attempt numbers; the plan and result summary preserve applied,
+skipped, failed and unobserved states.
 The login worker neutralizes held buttons on failure. The guest detects a
 failed worker immediately, skips retrospective diagnostics and tears down;
 the host separately enforces the launch deadline (two-second transport

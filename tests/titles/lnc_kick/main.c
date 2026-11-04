@@ -274,11 +274,10 @@ int main(void)
     rc = sceUserServiceGetForegroundUser(&user);
     kick_log("foreground user return", (uint32_t)rc);
     if (rc || user < 0) {
-        rc = sceUserServiceGetInitialUser(&user);
-        kick_log("initial user return", (uint32_t)rc);
+        kick_log("no foreground user", (uint32_t)rc);
+        return 4;
     }
     kick_log("user id", (uint32_t)user);
-    if (rc || user < 0) return 4;
     struct launch_param param = { sizeof(param), user, 0, 1, 0 };
     kick_log("param size", param.size);
     kick_log("param appAttr (normal)", (uint32_t)param.app_attr);

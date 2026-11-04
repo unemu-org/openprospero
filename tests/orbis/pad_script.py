@@ -14,6 +14,9 @@ LOGIN_GATES = {
     'event-watch': ('SCE_LOGIN_MGR_EVENT_WATCH_THREAD_READY', ''),
     'user-panel': ('[UserListPanel.UserListPanelWithDevice] OnGetUserInfoAction()',
                    'CurrentSceneState=UserSelectWithDevice'),
+    'controller-activated': ('Event OnControllerActivated', ''),
+    'user-focus': ('D/89671:0x', ''),
+    'user-selected': ('D/93790 start', ''),
     'account-confirm': ('SceneQ : Loaded[', ' : SenAccountConfirm : SenAccountConfirmScene'),
     'account-ready': ('SetLoginFlgJob : Finish / Cancelled False / Result True', ''),
     'logged-in': ('[LoginMgrImposePlugin] RequestUnload() - loginUserNum : 1', ''),
@@ -64,15 +67,16 @@ def login_plan(wait):
     if wait < 1:
         raise ValueError('--wait must be positive for pad login')
     bootstrap = '0:press:cross,0:release:cross,' * LOGIN_ATTEMPTS
-    activate = '0:press:ps,0:release:ps,' * LOGIN_ATTEMPTS
-    steps = parse('0:attach,' + bootstrap + activate + '0:press:cross,0:release:cross,'
+    select = '0:press:cross,0:release:cross,' * LOGIN_ATTEMPTS
+    steps = parse('0:attach,' + bootstrap + select +
                   '0:press:left,0:release:left,0:press:cross,0:release:cross', wait)
     steps[0].update(mode='login', budget_ms=wait * 1000)
-    for role, start in (('recovery', 1), ('activate', 1 + 2 * LOGIN_ATTEMPTS)):
+    for role, start in (('recovery', 1), ('select', 1 + 2 * LOGIN_ATTEMPTS)):
         for index, step in enumerate(steps[start:start + 2 * LOGIN_ATTEMPTS]):
             step.update(role=role, optional=True, attempt=index // 2 + 1)
     for step in steps[1:]:
-        step['delay_ms'] = 1000 if step['action'] == 'release' or step is steps[-2] else 0
+        step['delay_ms'] = 1000 if (step['action'] == 'release' or step is steps[-2] or
+                                  step.get('role') == 'select') else 0
     steps[-4]['gates'] = ['account-confirm', 'account-ready']
     steps[-1]['final_gates'] = ['logged-in', 'home-focus']
     return steps
@@ -93,10 +97,15 @@ def guest_script(steps):
              '        fi',
              '        [ "$pad_clock" -lt "$((PAD_START + pad_scheduled))" ] || break',
              '        sleep 0.05', '    done',
+             '    if [ "${pad_selecting:-0}" = 1 ] && [ "$pad_buttons" = 00004000 ]; then',
+             '        if ! pad_select_check; then',
+             '            echo "pad-step-skipped $pad_index attempt $pad_attempt"; return 0',
+             '        fi',
+             '    fi',
              '    pad_actual=$((pad_clock - PAD_START))',
              '    pad_rc=0',
              '    sysctl -n "debug.s24_pad.control=$JID:$pad_attached:$pad_buttons" > /dev/null || pad_rc=$?',
-             '    echo "pad-step $pad_index scheduled_ms $pad_scheduled actual_ms $pad_actual uptime_ms $pad_clock attached $pad_attached buttons $pad_buttons rc $pad_rc"',
+             '    echo "pad-step $pad_index scheduled_ms $pad_scheduled actual_ms $pad_actual uptime_ms $pad_clock attached $pad_attached buttons $pad_buttons rc $pad_rc${pad_attempt:+ attempt $pad_attempt}"',
              '    [ "$pad_rc" -eq 0 ] || exit 1', '}',
              'echo "pad-start uptime_ms $PAD_START"']
     login = steps and steps[0].get('mode') == 'login'
@@ -110,7 +119,7 @@ def guest_script(steps):
 
 
 def login_guest_script(steps, lines):
-    """Only the login path: readiness, scoped recovery, bounded activation."""
+    """Only the login path: readiness, scoped recovery and user selection."""
     lines += [f'PAD_DEADLINE=$((PAD_START + {steps[0]["budget_ms"]}))',
               'PAD_TERMINAL=${PAD_TERMINAL:-/var/log/orbis-sony-console.log}',
               'pad_line=0; pad_attached=0', 'pad_find() {', '    case $1 in']
@@ -118,11 +127,14 @@ def login_guest_script(steps, lines):
         lines.append(f'    {name}) pad_first={shlex.quote(first)}; pad_second={shlex.quote(second)} ;;')
     lines += ['    esac', r'''    pad_found=
     if [ -f "$PAD_TERMINAL" ]; then
-        pad_found=$(awk -v after="$pad_line" -v first="$pad_first" -v second="$pad_second" 'NR > after && index($0, first) && index($0, second) { print NR; exit }' "$PAD_TERMINAL") || { echo 'pad-login failed: cannot read terminal'; exit 1; }
+        pad_found=$(awk -v after="${2:-$pad_line}" -v first="$pad_first" -v second="$pad_second" 'NR > after && index($0, first) && index($0, second) { print NR; exit }' "$PAD_TERMINAL") || { echo 'pad-login failed: cannot read terminal'; exit 1; }
     fi
 }
 pad_check_budget() {
     pad_clock=$(pad_now) || exit 1
+    if [ -n "${pad_ready_line:-}" ] && [ "${pad_watch_started:-0}" = 0 ]; then
+        pad_check_heartbeat
+    fi
     if [ "$pad_clock" -ge "$PAD_DEADLINE" ]; then
         echo "pad-login failed: deadline waiting for $1 after terminal line $pad_line"
         exit 1
@@ -137,6 +149,7 @@ pad_try_gate() {
     pad_until=$((pad_clock + $2))
     while :; do
         pad_check_budget "$1"
+        if [ "$1" = user-focus ]; then pad_select_check || :; fi
         pad_find "$1"
         if [ -n "$pad_found" ]; then pad_observed "$1"; return 0; fi
         [ "$pad_clock" -lt "$pad_until" ] || return 1
@@ -151,6 +164,84 @@ pad_recovery_current() {
     # Only this exact recovery-modal transition permits an acknowledgement.
     # A later focus transition revokes permission for another cross pulse.
     awk -v after="$pad_ready_line" 'NR > after && index($0, "OnFocusActiveSceneChanged") { modal = index($0, "[DbRecoveryScene : Scene] -> [Parent_Noname : FrameModalScene]") } END {exit !modal}' "$PAD_TERMINAL"
+}
+pad_check_heartbeat() {
+    # Stop at watch-start even if both messages arrived in one terminal read.
+    if awk -v after="$pad_ready_line" 'NR > after {
+        if (index($0, "SCE_LOGIN_MGR_EVENT_START_EVENT_WATCH")) exit
+        marker="No heart beat of Shell UI has been observed for "
+        at=index($0, marker)
+        if (at) {
+            text=substr($0, at+length(marker))
+            if (text ~ /^[0-9]+ msec/ && text+0 >= 16000) lost=1
+        }
+    } END {exit !lost}' "$PAD_TERMINAL"; then
+        echo 'pad-login ShellUI heartbeat lost: capturing kernel stacks'
+        # Resolve only the ShellUI title and ShellCore in this Sony jail.
+        pad_pids=$(timeout -k 2 10 ps -axww -o jid= -o pid= -o comm= -o args= |
+            awk -v j="$JID" '$1==j && $2~/^[0-9]+$/ &&
+                (($3=="eboot.bin" && $0 ~ /\/NPXS20001\/eboot[.]bin([[:space:]]|$)/) ||
+                 $3=="SceShellCore" || $3=="SceShellCore.elf") {print $2}' | head -2)
+        if [ -n "$pad_pids" ]; then
+            (ulimit -f 2048; timeout -k 2 10 procstat -kk $pad_pids) 2>&1
+            echo "pad-login heartbeat procstat-rc=$?"
+        else
+            echo 'pad-login heartbeat: ShellUI/SceShellCore pids unavailable'
+        fi
+        echo 'pad-login failed: ShellUI heartbeat lost before watch-start'
+        exit 1
+    fi
+}
+pad_user_panel() {
+    # Activation may precede event-watch; it must belong to this ready epoch.
+    pad_controller_line=
+    while :; do
+        pad_clock=$(pad_now) || exit 1
+        if [ -z "$pad_controller_line" ]; then
+            pad_find controller-activated "$pad_ready_line"
+            pad_controller_line=$pad_found
+            if [ -n "$pad_controller_line" ]; then
+                echo "pad-login controller activated terminal line $pad_controller_line uptime_ms $pad_clock"
+            fi
+        fi
+        if [ "$pad_clock" -ge "$PAD_DEADLINE" ]; then
+            if [ -z "$pad_controller_line" ]; then
+                echo 'pad-login failed: controller not activated'
+            else
+                echo "pad-login failed: deadline waiting for user-panel after terminal line $pad_line"
+            fi
+            exit 1
+        fi
+        pad_find user-panel
+        if [ -n "$pad_found" ] && [ -n "$pad_controller_line" ]; then
+            pad_observed user-panel; return 0
+        fi
+        sleep 0.1
+    done
+}
+pad_select_check() {
+    # Selection acceptance revokes retries, even before account-confirm loads.
+    pad_find user-selected "$pad_user_line"
+    [ -z "$pad_found" ] || return 1
+    pad_scene=$(awk -v after="$pad_ready_line" '
+        NR > after && index($0, "OnFocusActiveSceneChanged") {
+            scene=$0; sub(/^.* -> /, "", scene)
+        } END {print scene}' "$PAD_TERMINAL")
+    if [ "$pad_scene" != '[UserSelectScene : UserSelectScene]' ]; then
+        echo "pad-login failed: user select focus moved to ${pad_scene:-unknown scene}"
+        exit 1
+    fi
+    return 0
+}
+pad_wait_selected() {
+    pad_check_budget user-selected
+    pad_until=$((pad_clock + $1))
+    while :; do
+        pad_check_budget user-selected
+        if ! pad_select_check; then pad_observed user-selected; return 0; fi
+        [ "$pad_clock" -lt "$pad_until" ] || return 1
+        sleep 0.1
+    done
 }
 pad_bootstrap() {
     while [ "$pad_watch_started" = 0 ]; do
@@ -173,13 +264,13 @@ pad_ready_line=$pad_line
 pad_watch_started=0; pad_recovery_seen=0''']
 
     def emit(step):
-        lines.extend(['pad_check_budget input',
+        lines.extend([f'pad_attempt={step.get("attempt", "")}', 'pad_check_budget input',
                       f'pad_step {step["index"]} "$((pad_clock - PAD_START + {step.get("delay_ms", 0)}))" '
                       f'{int(step["attached"])} {step["buttons"]:08x}'])
 
     def skip(pair):
         for step in pair:
-            lines.append(f'echo pad-step-skipped {step["index"]}')
+            lines.append(f'echo pad-step-skipped {step["index"]} attempt {step["attempt"]}')
 
     emit(steps[0])
     for attempt in range(LOGIN_ATTEMPTS):
@@ -194,18 +285,20 @@ pad_watch_started=0; pad_recovery_seen=0''']
         skip(pair)
         lines.append('fi')
     lines += ['[ "$pad_watch_started" = 1 ] || pad_gate watch-start', 'pad_gate event-watch',
-              'pad_user_ready=0']
+              'pad_user_panel', 'pad_user_line=$pad_line', 'pad_gate user-focus',
+              'pad_selected=0; pad_selecting=1']
     for attempt in range(LOGIN_ATTEMPTS):
         start = 1 + 2 * LOGIN_ATTEMPTS + 2 * attempt
         pair = steps[start:start + 2]
-        lines += ['if [ "$pad_user_ready" = 0 ] && pad_try_gate user-panel 0; then pad_user_ready=1; fi',
-                  'if [ "$pad_user_ready" = 0 ]; then']
+        lines += ['if [ "$pad_selected" = 0 ] && pad_wait_selected 0; then pad_selected=1; fi',
+                  'if [ "$pad_selected" = 0 ]; then']
         emit(pair[0]); emit(pair[1])
-        lines += [f'    if pad_try_gate user-panel {LOGIN_RETRY_MS}; then pad_user_ready=1; fi', 'else']
+        lines += [f'    if pad_wait_selected {LOGIN_RETRY_MS}; then pad_selected=1; fi', 'else']
         skip(pair)
         lines.append('fi')
-    lines += ['[ "$pad_user_ready" = 1 ] || { echo "pad-login failed: PS activation retries exhausted"; exit 1; }']
-    for step in steps[-6:]:
+    lines += ['pad_selecting=0',
+              '[ "$pad_selected" = 1 ] || { echo "pad-login failed: user select retries exhausted"; exit 1; }']
+    for step in steps[-4:]:
         for gate in step.get('gates', []):
             lines.append('pad_gate ' + gate)
         emit(step)
@@ -250,10 +343,10 @@ def summarize(steps, output, trace):
                   complete=("pad-script-complete" in output and
                             "pad-script-worker-rc=0" in output), steps=[])
     pattern = (r"^pad-step ([0-9]+) scheduled_ms ([0-9]+) actual_ms ([0-9]+) "
-               r"uptime_ms ([0-9]+) attached ([01]) buttons ([0-9a-f]{8}) rc ([0-9]+)$")
+               r"uptime_ms ([0-9]+) attached ([01]) buttons ([0-9a-f]{8}) rc ([0-9]+)(?: attempt [0-9]+)?$")
     journal = list(re.finditer(pattern, output, re.M))
     observed = {int(m[1]): (ordinal, m) for ordinal, m in enumerate(journal)}
-    skipped = {int(m[1]) for m in re.finditer(r'^pad-step-skipped ([0-9]+)$', output, re.M)}
+    skipped = {int(m[1]) for m in re.finditer(r'^pad-step-skipped ([0-9]+)(?: attempt [0-9]+)?$', output, re.M)}
     producer_pattern = (r"^pad-script-set index ([0-9]+) trace_ms ([0-9]+) "
                         r"attached ([01]) buttons ([0-9a-f]{8}) error ([0-9]+)$")
     producers = {int(m[1]): m for m in re.finditer(producer_pattern, trace, re.M)}

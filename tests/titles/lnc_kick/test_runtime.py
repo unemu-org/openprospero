@@ -42,7 +42,7 @@ HARNESS = r'''
 #undef main
 #undef _exit
 
-static int scenario, launched, initial, logs, wrote, closed, read_at;
+static int scenario, launched, initial, no_foreground, logs, wrote, closed, read_at;
 static int system_loaded, user_loaded, got_handle, resolved;
 static int action_at, queried, killed, stop_complete, sleeps, kill_succeeded;
 static int pids_at, probe_complete, absent_complete, target_pids;
@@ -57,6 +57,7 @@ int sceKernelDebugOutText(int ch, const char *s) {
     if(strstr(s,"dev probe complete"))++probe_complete;
     if(strstr(s,"dev fallback target pid"))++target_pids;
     if(strstr(s,"dev wait-absent complete"))++absent_complete;
+    if(strstr(s,"no foreground user"))++no_foreground;
     return 0;
 }
 size_t sceKernelWrite(int fd,const void *p,size_t n) {
@@ -127,7 +128,7 @@ int sceSysmoduleGetModuleHandleInternal(uint32_t id,int *p) {
 }
 static int32_t launch(const char *t,const char *const *a,const struct launch_param *p) {
     assert(strcmp(t,scenario==1?"TMPS10070":"TMPS10071")==0 && !a);
-    assert(p->size==24 && p->user_id==((scenario==8||scenario==14)?72:71));
+    assert(p->size==24 && p->user_id==71);
     assert(p->app_attr==0 && p->enable_crash_report==1 && p->check_flag==0);
     ++launched; return scenario==10?(int32_t)0x8094000f:0x4001;
 }
@@ -213,7 +214,7 @@ int main(int argc,char **argv) {
     int expected=0;
     if(scenario==2||scenario==3||scenario==4||scenario==9||scenario==13||scenario==17)expected=2;
     if(scenario==5||scenario==6||scenario==11||scenario==18||scenario==19||scenario==21||scenario==22)expected=3;
-    if(scenario==7||scenario==15||scenario==16||scenario==20||scenario==23)expected=4;
+    if(scenario==7||scenario==8||scenario==14||scenario==15||scenario==16||scenario==20||scenario==23)expected=4;
     if(scenario==10)expected=5;
     if(scenario>=26 && scenario<=30)expected=6;
     if(scenario==31 || (scenario>=33 && scenario<=37))expected=2;
@@ -239,7 +240,8 @@ int main(int argc,char **argv) {
     assert(absent_complete==(scenario==62 || scenario==63 || scenario==68));
     if(scenario>=46)assert(!killed && !launched && !user_loaded);
     if(scenario==64 || scenario==68)assert(sleeps==30 && queried==31);
-    assert(initial==(scenario==8||scenario==14||scenario==15||scenario==16));
+    assert(initial==0);
+    assert(no_foreground==(scenario==8||scenario==14||scenario==15||scenario==16));
     assert(logs==wrote && logs>0);
     assert(strstr(last,"exit status")!=NULL);
     if(scenario!=1&&scenario!=2)assert(closed==1);

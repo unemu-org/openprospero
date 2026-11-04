@@ -1014,6 +1014,7 @@ def _run(a):
                      f"EVF_ALL_OPS={int(evf_all_ops)}\n")
         if no_draw:
             config.write("OPGPU_NO_DRAW=1\n")
+            config.write(f"OPGPU_MODE={'draws' if getattr(a, 'opgpu_draws', False) else 'no-draw'}\n")
         config.write(f"GNM_PAYLOAD={int(getattr(a, 'gnm_payload', True))}\n")
         config.write(f"PAD_SCRIPT={int(bool(pad_steps))}\n")
         if pad_steps and pad_steps[0].get('mode') == 'login':

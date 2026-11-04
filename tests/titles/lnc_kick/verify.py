@@ -14,8 +14,7 @@ CALLS = {
                   'sceKernelDlsym', 'sceKernelUsleep', '_exit'},
     'libSceSysmodule': {'sceSysmoduleLoadModuleInternal',
                         'sceSysmoduleGetModuleHandleInternal'},
-    'libSceUserService': {'sceUserServiceInitialize', 'sceUserServiceGetForegroundUser',
-                          'sceUserServiceGetInitialUser'},
+    'libSceUserService': {'sceUserServiceInitialize', 'sceUserServiceGetForegroundUser'},
 }
 
 

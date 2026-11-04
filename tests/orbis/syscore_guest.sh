@@ -51,6 +51,7 @@ EVF_NAMES=SceBootStatusFlags,SceAvSettingEvf
 EVF_ALL_OPS=0
 GNM_PAYLOAD=0
 OPGPU_NO_DRAW=0
+OPGPU_MODE=no-draw
 PAD_SCRIPT=0
 PAD_LOGIN_BUDGET=0
 PAD_NATIVE_TRACE=0
@@ -70,7 +71,7 @@ fi
 # Fail closed before any Sony prelaunch/supervisor process. Result text lives
 # in setup.txt; host labels/events/skipped packets/flips in opgpu-backend.log.
 if [ "$OPGPU_NO_DRAW" = 1 ]; then
-    echo 'opgpu-mode=no-draw (synthetic 27 MHz clock, 59.94 Hz; optional host scanout)'
+    echo "opgpu-mode=$OPGPU_MODE (synthetic 27 MHz clock, 59.94 Hz; optional host scanout)"
     if ! kldload /mnt/opgpu.ko || ! sysctl dev.opgpu.0.ping=8; then
         echo 'ERROR: opgpu load/PING failed before Sony startup'; echo '=== end ==='; exit 1
     fi

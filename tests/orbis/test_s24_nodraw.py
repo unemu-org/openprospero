@@ -98,13 +98,21 @@ sysctl() {
                ('1','0','0','n=8 err=0 timeouts=0 stale=0','1',False)]
         for enabled,load,ping,result,dead,ok in cases:
             with self.subTest(enabled=enabled,load=load,ping=ping,result=result,dead=dead):
-                env=dict(os.environ,OPGPU_NO_DRAW=enabled,LOAD_FAIL=load,PING_FAIL=ping,RESULT=result,DEAD=dead)
+                env=dict(os.environ,OPGPU_NO_DRAW=enabled,OPGPU_MODE='no-draw',
+                         LOAD_FAIL=load,PING_FAIL=ping,RESULT=result,DEAD=dead)
                 proc=subprocess.run(['sh'],input=fake+block+'echo SONY-START\n',text=True,
                                     capture_output=True,env=env,timeout=5)
                 self.assertEqual(proc.returncode==0,ok,proc.stdout+proc.stderr)
                 self.assertEqual('SONY-START' in proc.stdout,ok)
                 self.assertEqual('OPGPU-PING-VERIFIED' in proc.stdout,ok and enabled=='1')
                 if enabled=='0':self.assertNotIn('PING',proc.stdout)
+        for mode in ('draws', 'no-draw'):
+            env=dict(os.environ, OPGPU_NO_DRAW='1', OPGPU_MODE=mode, LOAD_FAIL='0',
+                     PING_FAIL='0', RESULT='n=8 err=0 timeouts=0 stale=0', DEAD='0')
+            proc=subprocess.run(['sh'], input=fake+block, text=True, capture_output=True,
+                                env=env, timeout=5)
+            self.assertEqual(proc.returncode, 0, proc.stdout+proc.stderr)
+            self.assertIn(f'opgpu-mode={mode} ', proc.stdout)
 
     def test_opt_in_run_uses_platform_qemu_and_records_the_launched_binary(self):
         # Both host branches use authored executables and console doubles.
@@ -120,11 +128,13 @@ sysctl() {
             clean={k:v for k,v in os.environ.items() if k not in ('QEMU','QEMU_VHOST','QEMU_PREFIX')}
             clean.update(PATH=str(stock.parent)+os.pathsep+clean.get('PATH',''),QEMU_PREFIX=str(d/'prefix'))
             for platform in ('darwin','linux'):
-                for enabled in (False,True):
-                    with self.subTest(platform=platform,enabled=enabled):
-                        label=f'{platform}-{enabled}'
+                for mode in (None, 'no-draw', 'draws'):
+                    enabled = mode is not None
+                    with self.subTest(platform=platform,mode=mode):
+                        label=f'{platform}-{mode}'
                         args=Namespace(out=tmp,label=label,firmware=tmp,module=None,wait=0,
-                            workaround=[],launch='direct',prog=None,pre=[],opgpu_no_draw=enabled,
+                            workaround=[],launch='direct',prog=None,pre=[],opgpu_no_draw=mode=='no-draw',
+                            opgpu_draws=mode=='draws',
                             opgpu_capture_admission_tails=enabled,
                             opgpu_module=module if enabled else None,opgpu_backend=executable if enabled else None)
                         c=Mock();c.expect.side_effect=[None,None,Mock(group=lambda _: b'0'),None]
@@ -141,6 +151,7 @@ sysctl() {
                         self.assertEqual(any('vhost-user-test-device' in a for a in argv),enabled)
                         config=(d/'runs'/label/'iso/s24.conf').read_text()
                         self.assertEqual('OPGPU_NO_DRAW=1' in config,enabled)
+                        self.assertEqual(f'OPGPU_MODE={mode}' in config,enabled)
                         fragment=(d/'runs'/label/'iso/gpu_trace.d').read_text()
                         self.assertEqual('gc-ib-tail' in fragment,enabled)
                         if enabled:
