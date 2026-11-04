@@ -24,6 +24,13 @@ Target system image after M8:
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
+**Performance goal (owner decision 2026-11-04).** The final goal of the emulator is 60 fps on the
+Mac (Apple Silicon, MoltenVK) for commercial titles, with Celeste (CUSA11302) as the first reference
+title. The Mac is the reference host for performance; x86 hosts (the Legion under KVM, the BC-250
+on bare metal) are expected to be faster and are not the target. Both sides of a frame count: the
+guest CPU (today QEMU TCG on the Mac, the subject of spike S32) and the host GPU path (opgpu,
+chapter 09; spike S33 measured its costs).
+
 ## Decisions
 
 - **Sony processes are guests in a jail.** All Sony userspace starts in one jail with its own file
