@@ -464,6 +464,15 @@ Strategy: S10 (`op-5ry.14`).
   the substitution is ASSUMED). Refusals log their context and the decisive register/descriptor
   words. Draw mode on Linux uses RADV on the Legion's AMD iGPU (lavapipe crashes, op-xe1.24); the
   first Celeste title screen was rendered there on 2026-11-04.
+- **Amendment 2026-11-04 (op-xe1.27): runtime buffers prefer snooped coherent memory.**
+  Host-visible runtime buffers take a `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` memory type
+  when the device offers one, else `HOST_VISIBLE | HOST_COHERENT` as before. On RADV APUs the
+  first coherent type is write-combined GTT that the GPU accesses without snooping; with other GPU
+  processes running, 64- and 128-byte runs of it read back as zeros, and CPU reads of it are slow.
+  Celeste title frame on the Legion: execute 2391 -> 1669 ms, readback 568 -> 69 ms (MEASURED, 30
+  frames). MoltenVK already chose a cached coherent type. Threaded RADV test runs still see the
+  zeros through RADV's own write-combined buffers (op-xe1.29), so RADV GPU tests run with one
+  thread.
 - **Amendment 2026-11-03 (op-q8o.25): the GPU export bound follows the memory profile.** A
   submit still pins every GPU-visible mapping of its context, but the cumulative bound is the
   address space's profile capacity (direct units plus flexible total: title 5056 MiB,
