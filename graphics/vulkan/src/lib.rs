@@ -7,7 +7,9 @@ mod batch;
 mod guest_surface;
 pub use guest_surface::{SurfaceResult, SurfaceSource};
 mod host_import;
-pub use host_import::{HostImportFallbackStats, HostImportStats, ImportedRange, SharedRegion};
+pub use host_import::{
+    HostImportFallbackStats, HostImportStats, ImportedRange, SharedImportStatus, SharedRegion,
+};
 mod pipeline;
 mod texture;
 mod tiling;

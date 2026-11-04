@@ -149,6 +149,15 @@ impl Mappings {
             .ok_or(Fault::NoContext(ctx))
     }
 
+    /// Retaining the immutable table also makes MAP cache validation constant
+    /// time until the next mutation (which then uses Arc's copy-on-write path).
+    pub(crate) fn shared_entries(&self, ctx: u32) -> Result<Arc<Vec<Map>>, Fault> {
+        self.contexts
+            .get(&ctx)
+            .cloned()
+            .ok_or(Fault::NoContext(ctx))
+    }
+
     /// Owned per-context MAP snapshot for a cancellable, read-only scanout job.
     pub fn snapshot(&self, ctx: u32) -> Self {
         Self {

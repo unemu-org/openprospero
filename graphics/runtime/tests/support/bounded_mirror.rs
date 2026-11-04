@@ -206,3 +206,129 @@ fn bounded_mirror_observes_untracked_guest_writes_between_submits() {
         assert_eq!(stats.wide_draws, 0);
     }
 }
+
+const LARGE_MAP_VA: u64 = 0x20_0000_0000;
+const LARGE_MAP_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+fn with_large_unrelated_map(mut dump: Dump) -> Dump {
+    let submit = dump.records.pop().unwrap();
+    dump.records.push(Record::Message(dump::map_message(
+        2,
+        &Map {
+            va: LARGE_MAP_VA,
+            size: LARGE_MAP_BYTES,
+            attr: GPU_READ,
+            backing: 99,
+            backing_offset: 0,
+        },
+        2,
+    )));
+    // Deliberately no backing payload for proven unreachable pages. A wide
+    // draw must refuse on copies before trying to read this allocation.
+    dump.records.push(submit);
+    dump
+}
+
+#[test]
+fn bounded_mirror_large_maps_do_not_change_read_proofs_or_completion_without_gpu() {
+    use opgpu_runtime::buffer_ranges::{analyze, ReadSet};
+    let fixtures = [
+        input_fixture(0),
+        input_fixture(1),
+        input_fixture(2),
+        resident_texture_feedback_fixture(),
+        wide_fixture(),
+    ];
+    for (kind, dump) in fixtures.into_iter().enumerate() {
+        let mut proofs = Vec::new();
+        for dump in [dump.clone(), with_large_unrelated_map(dump)] {
+            let (runtime, pages, states) = rectangle_capture_states(&dump);
+            let mut draws = Vec::new();
+            for draw in states {
+                let mut reads = ReadSet::default();
+                for shader in &draw.shaders {
+                    let program = opgpu_runtime::draw::read_program(
+                        &runtime.mappings,
+                        &pages,
+                        2,
+                        shader.addr,
+                    )
+                    .unwrap();
+                    let mut subs = std::collections::BTreeMap::new();
+                    for block in &program.blocks {
+                        if let opgpu_gcn::cfg::Terminator::Call { target, .. } = block.term {
+                            let va = shader.user_pointer(target as usize).unwrap();
+                            subs.insert(
+                                va,
+                                opgpu_runtime::draw::read_subroutine(
+                                    &runtime.mappings,
+                                    &pages,
+                                    2,
+                                    va,
+                                )
+                                .unwrap(),
+                            );
+                        }
+                    }
+                    reads.merge(
+                        analyze(&runtime.mappings, &pages, 2, shader, &program, &subs, &[]).reads,
+                    );
+                }
+                reads.normalize();
+                assert_eq!(reads.bounded().is_some(), kind != 4, "fixture {kind}");
+                assert!(reads
+                    .ranges
+                    .iter()
+                    .all(|&(lo, hi)| hi <= LARGE_MAP_VA || lo >= LARGE_MAP_VA + LARGE_MAP_BYTES));
+                draws.push((reads.ranges, reads.wide_reasons));
+            }
+            proofs.push(draws);
+            let mut runtime = Runtime::default();
+            let mut pages = PageImages::default();
+            let mut out = Output::default();
+            let summaries = dump
+                .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+                .unwrap();
+            assert!(summaries.iter().all(|s| s.faults == 0));
+            assert_label_and_interrupt(&out);
+        }
+        assert_eq!(
+            proofs[0], proofs[1],
+            "large unrelated MAP changed proof {kind}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan; 3 GiB unrelated MAP admits bounded shader reads with identical pixels, labels and feedback"]
+fn bounded_mirror_large_map_admits_draws_and_preserves_feedback() {
+    for dump in [
+        input_fixture(0),
+        input_fixture(1),
+        input_fixture(2),
+        resident_texture_feedback_fixture(),
+    ] {
+        let (expected, control) = hybrid_run_pixels(dump.clone(), Default::default());
+        let (pixels, engine) =
+            hybrid_run_pixels(with_large_unrelated_map(dump), Default::default());
+        assert_eq!(pixels, expected);
+        assert_eq!(engine.executed, control.executed);
+        assert_eq!(engine.feedback_retries, control.feedback_retries);
+        assert_eq!(engine.mirror_stats.wide_draws, 0);
+        assert_eq!(
+            engine.mirror_stats.copied_payload_bytes,
+            control.mirror_stats.copied_payload_bytes
+        );
+        assert!(engine.mirror_stats.copied_payload_bytes < 1024 * 1024);
+        assert!(engine.mirror_stats.metadata_bytes > 12 * 1024 * 1024);
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan; unknown shader reads retain full residency and the named budget refusal, pixels and EOP"]
+fn bounded_mirror_large_map_unknown_reads_refuse_and_preserve_completion() {
+    assert_refusal_preserves_pixels_and_eop(
+        with_large_unrelated_map(wide_fixture()),
+        "skipped_shader_mirror_budget",
+    );
+}

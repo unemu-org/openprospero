@@ -583,3 +583,209 @@ fn host_fetch_guard_includes_held_depth_without_resident_colour() {
     engine.held_depth = None;
     assert!(!engine.needs_draw_host_read(&d));
 }
+
+#[test]
+fn three_gib_ring_selections_keep_metadata_slots_and_only_upload_differing_pages() {
+    use crate::mirror::{MirrorStats, PAGE};
+    let mut maps = Mappings::default();
+    maps.create(1).unwrap();
+    maps.map(
+        1,
+        crate::Map {
+            va: 0,
+            size: 3 * 1024 * 1024 * 1024,
+            attr: crate::GPU_READ,
+            backing: 1,
+            backing_offset: 0,
+        },
+    )
+    .unwrap();
+    let (a, b, common) = (20 * PAGE as u64, 200 * PAGE as u64, 100 * PAGE as u64);
+    let mut backing = PageImages::default();
+    for (va, value) in [(a, 17), (b, 53), (common, 91)] {
+        backing.insert(1, va, vec![value; PAGE]).unwrap();
+    }
+    let mut cache = None;
+    let mut stats = MirrorStats::default();
+    let mut gpu = Vec::new();
+    let mut common_slot = None;
+    let mut rotating_slots = std::collections::BTreeMap::new();
+    let mut staged = 0;
+    let mut transfers = 0;
+    let (mut cold_refresh_us, mut warm_refresh_us) = (0, 0);
+    let offset = |m: &Mirror, va| {
+        let mut bases = [None; crate::buffer_ranges::SLOTS];
+        bases[0] = Some(va);
+        let words = m.buffer_table(&bases, &[]);
+        u64::from(words[4]) | (u64::from(words[5]) << 32)
+    };
+    for pass in 0..33 {
+        let rotating = if pass % 2 == 0 { a } else { b };
+        let ranges = [(rotating, rotating + 4), (common, common + 4)];
+        let before = stats.refreshed_bytes;
+        let start = std::time::Instant::now();
+        let mut dirty = Mirror::refresh_cached(
+            &mut cache,
+            &maps,
+            &backing,
+            1,
+            Some(&ranges),
+            &mut stats,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("draw {pass}"));
+        let elapsed = start.elapsed().as_micros();
+        if pass == 0 {
+            cold_refresh_us = elapsed;
+        } else {
+            warm_refresh_us += elapsed;
+        }
+        let mirror = cache.as_mut().unwrap();
+        dirty.extend(mirror.relocate(0x10000000));
+        assert_eq!(
+            stats.rebuilds, 1,
+            "ring allocation must never rebuild metadata"
+        );
+        assert_eq!(
+            mirror.copied_bytes,
+            if pass == 0 { 2 * PAGE } else { 3 * PAGE }
+        );
+        let stable = offset(mirror, common);
+        let recycled = offset(mirror, rotating);
+        assert_eq!(*common_slot.get_or_insert(stable), stable);
+        assert_eq!(
+            *rotating_slots.entry(rotating).or_insert(recycled),
+            recycled
+        );
+        let dirty = upload_ranges(dirty, mirror.bytes.len());
+        let (uploads, clears) = sparse_mirror_ranges(&mirror.bytes, &dirty);
+        gpu.resize(mirror.bytes.len(), 0xa5);
+        for &(at, n) in &clears {
+            gpu[at..at + n].fill(0);
+        }
+        for &(at, n) in &uploads {
+            gpu[at..at + n].copy_from_slice(&mirror.bytes[at..at + n]);
+        }
+        assert_eq!(gpu, mirror.bytes, "complete simulated heap draw={pass}");
+        if pass != 0 {
+            assert!(clears.is_empty());
+            assert_eq!(
+                uploads.len(),
+                if pass == 1 { 2 } else { 0 },
+                "cache misses alone upload payload and L2"
+            );
+            assert_eq!(
+                uploads.iter().map(|p| p.1).sum::<usize>(),
+                if pass == 1 { PAGE + 8 } else { 0 }
+            );
+            assert_eq!(
+                stats.refreshed_bytes - before,
+                if pass == 1 { PAGE as u64 } else { 0 },
+                "re-entering cached pages retains loaded generations"
+            );
+            assert!(uploads
+                .iter()
+                .all(|&(at, n)| at + n <= stable as usize || at >= stable as usize + PAGE));
+            transfers += uploads.len();
+            staged += uploads.iter().map(|p| p.1).sum::<usize>();
+        }
+        if pass == 8 {
+            // Exercise the same cache helper used by the draw path. Wide
+            // admission must not evict slots, invalidate versions or lose the
+            // heap's trusted upload baseline, even on repeated refusals.
+            let pointer = mirror.bytes.as_ptr();
+            for _ in 0..3 {
+                assert!(matches!(
+                    Mirror::refresh_cached(&mut cache, &maps, &backing, 1, None, &mut stats, None),
+                    Err(DrawError::Skip("skipped_shader_mirror_budget"))
+                ));
+                assert_eq!(cache.as_ref().unwrap().bytes.as_ptr(), pointer);
+                assert_eq!(cache.as_ref().unwrap().bytes, gpu);
+            }
+            let dirty = Mirror::refresh_cached(
+                &mut cache,
+                &maps,
+                &backing,
+                1,
+                Some(&ranges),
+                &mut stats,
+                None,
+            )
+            .unwrap_or_else(|_| panic!("resume cache"));
+            assert!(
+                dirty.is_empty(),
+                "resuming the refused cache must upload nothing"
+            );
+        }
+    }
+    assert_eq!(transfers, 2);
+    assert_eq!(staged, PAGE + 8);
+    assert_eq!(stats.rebuilds, 1);
+    assert_eq!(stats.residency_entered_pages, 3);
+    assert_eq!(stats.residency_left_pages, 0);
+    assert!(
+        stats.residency_checked_pages <= 70,
+        "each bounded admission checks only its two selected pages"
+    );
+    eprintln!("ring_residency_cpu draws=33 metadata_rebuilds=1 warm_uploads={transfers} warm_upload_bytes={staged} cold_refresh_us={cold_refresh_us} warm_refresh_us={warm_refresh_us}");
+}
+
+#[test]
+fn residency_growth_invalidates_former_launch_tail_without_metadata_rebuild() {
+    use crate::mirror::{MirrorStats, PAGE};
+    let mut maps = Mappings::default();
+    maps.create(1).unwrap();
+    maps.map(
+        1,
+        crate::Map {
+            va: 0,
+            size: 8 * PAGE as u64,
+            attr: crate::GPU_READ,
+            backing: 1,
+            backing_offset: 0,
+        },
+    )
+    .unwrap();
+    let mut pages = PageImages::default();
+    pages.insert(1, 0, vec![0; 8 * PAGE]).unwrap();
+    let mut cache = None;
+    let mut stats = MirrorStats::default();
+    Mirror::refresh_cached(
+        &mut cache,
+        &maps,
+        &pages,
+        1,
+        Some(&[(0, 4)]),
+        &mut stats,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("initial"));
+    let m = cache.as_mut().unwrap();
+    m.relocate(0x10000000);
+    let former_tail = m.bytes.len() - 16384;
+    let mut gpu = m.bytes.clone();
+    gpu[former_tail..].fill(0xa5);
+    let dirty = Mirror::refresh_cached(
+        &mut cache,
+        &maps,
+        &pages,
+        1,
+        Some(&[(0, 5 * PAGE as u64)]),
+        &mut stats,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("grow resident slots"));
+    let m = cache.as_ref().unwrap();
+    assert!(m.bytes.len() - 16384 > former_tail);
+    assert_eq!(stats.rebuilds, 1);
+    let dirty = upload_ranges(dirty, m.bytes.len());
+    let (uploads, clears) = sparse_mirror_ranges(&m.bytes, &dirty);
+    gpu.resize(m.bytes.len(), 0xa5);
+    for (at, n) in clears {
+        gpu[at..at + n].fill(0);
+    }
+    for (at, n) in uploads {
+        gpu[at..at + n].copy_from_slice(&m.bytes[at..at + n]);
+    }
+    assert_eq!(gpu, m.bytes);
+}

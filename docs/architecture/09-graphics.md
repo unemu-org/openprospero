@@ -436,6 +436,21 @@ Strategy: S10 (`op-5ry.14`).
   the checked MAPs, to the labels of the port's other buffers it has flipped before: a buffer is
   released when another buffer replaces it on screen. That timing is ASSUMED; the retail rule
   comes from a console record (proper path op-q8o.29).
+- **Amendment 2026-11-04 (op-xe1.22): the draw mirror is resident only where a draw can read.**
+  The context-wide rule that every GPU-readable MAP page must fit a 256 MiB copied mirror is
+  replaced. Translation metadata (root and L2 tables, permissions, byte coverage) still covers every
+  GPU-readable page and is keyed by context, MAPs and shared layout. Payload is resident where the
+  draw's proven read set reaches; a draw whose read set is unknown or wide keeps full residency.
+  Pages the host can import from guest RAM get their imported frame address before any copy slot
+  is assigned and stay resident whatever a draw selects (imports stay limited to the measured
+  Apple/MoltenVK contract). Copies use stable, VA-ordered slots: a page that leaves the selection
+  keeps its bytes and generation until budget pressure evicts the least recently used unpinned copy,
+  so re-entering pages are revalidated, not reloaded, and only entering or changed pages are
+  uploaded. MAP changes keep the slots and payload of unchanged pages. The budget applies to copies (256 MiB); the deferred heap is fixed at
+  336 MiB (copies, 64 MiB metadata, 16 MiB launch storage) and the page catalogue at 1,048,576 pages;
+  above either the draw is refused with a named reason. Draw-mirror translation pages are 4 KiB
+  (`graphics/runtime/src/mirror.rs`); the 16 KiB page above is the recompiler's executor page table.
+  Celeste maps about 3 GiB GPU-visible memory, which the old rule refused outright.
 - **Amendment 2026-11-03 (op-q8o.25): the GPU export bound follows the memory profile.** A
   submit still pins every GPU-visible mapping of its context, but the cumulative bound is the
   address space's profile capacity (direct units plus flexible total: title 5056 MiB,

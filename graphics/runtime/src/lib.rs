@@ -40,6 +40,7 @@ mod feedback;
 pub mod fixture;
 pub mod memory;
 mod mirror;
+mod mirror_budget;
 pub mod scanout;
 pub mod shader;
 pub mod spill;

@@ -90,6 +90,7 @@ pub struct DrawEngine {
     mirror: Option<Mirror>,
     pub mirror_stats: crate::mirror::MirrorStats,
     pub mirror_wide_reasons: BTreeMap<&'static str, u64>,
+    mirror_budget_refusals: u64,
     pub target_loads: u64,
     pub target_readbacks: u64,
     pub mirror_uploaded_bytes: u64,
@@ -186,6 +187,55 @@ struct Resident {
     revision: Option<u64>,
 }
 impl DrawEngine {
+    fn report_mirror_budget(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        reads: &crate::buffer_ranges::ReadSet,
+        launch_bytes: usize,
+    ) {
+        self.mirror_budget_refusals += 1;
+        if !crate::mirror_budget::should_report(self.mirror_budget_refusals) {
+            return;
+        }
+        // A diagnostic must never replace the original draw refusal.
+        let Ok(maps) = maps.entries(ctx) else {
+            return;
+        };
+        let gpu = self
+            .gpu
+            .as_ref()
+            .filter(|_| !self.cpu_tiling && !self.disable_host_import);
+        let summary = crate::mirror_budget::inspect(maps, reads, backing, gpu);
+        let (copy_min, copy_max) = summary.copy_bytes();
+        let (read_set, copy_basis) = if reads.bounded().is_some() {
+            ("bounded", "bounded_read_set")
+        } else {
+            ("wide/None", "full_map_fallback")
+        };
+        let number = |value: Option<u64>| value.map_or_else(|| "unknown".into(), |v| v.to_string());
+        eprintln!(
+            "opgpu: phase=mirror_budget_refusal reason=skipped_shader_mirror_budget refusal={} ctx={ctx} page_bytes=4096 readable_map_bytes={} readable_pages={} read_set={read_set} read_bytes={} read_pages={} wide_reasons={:?} unprobed=eligible/unknown readable_imported_pages={} readable_eligible_unknown_pages={} readable_copy_pages={} selected_imported_pages={} selected_eligible_unknown_pages={} selected_copy_pages={} root_tables=1 l2_tables={} selected_l2_tables={} copy_basis={copy_basis} copy_bytes_min={copy_min} copy_bytes_max={copy_max} metadata_bytes={} launch_bytes={launch_bytes} copy_budget_bytes={}",
+            self.mirror_budget_refusals,
+            summary.readable_bytes,
+            summary.readable_pages,
+            number(summary.read_bytes),
+            number(summary.read_pages),
+            reads.wide_reasons,
+            summary.readable.imported,
+            summary.readable.eligible_unknown,
+            summary.readable.copy,
+            summary.selected.imported,
+            summary.selected.eligible_unknown,
+            summary.selected.copy,
+            summary.l2_tables,
+            summary.selected_l2_tables,
+            summary.metadata_bytes,
+            crate::mirror::MIRROR_BUDGET,
+        );
+    }
+
     pub fn host_import_fallbacks(
         &self,
     ) -> BTreeMap<&'static str, opgpu_vulkan::HostImportFallbackStats> {
@@ -1584,47 +1634,43 @@ impl DrawEngine {
             .gpu
             .as_ref()
             .filter(|_| !self.cpu_tiling && !self.disable_host_import);
+        let parameters_bytes: usize = runtime_parameters.iter().map(|v| v.len() * 4).sum();
+        let mut feedback = crate::feedback::Table::new(&aliases);
+        let launch_bytes = 16384
+            + ((vertices.len() * 4).next_multiple_of(8) + parameters_bytes).next_multiple_of(8)
+            + feedback.bytes.len();
         let refresh_started = std::time::Instant::now();
-        let mut changed;
-        let mut mirror = if let Some(mut mirror) = self.mirror.take() {
-            changed = mirror.refresh_imported(
-                maps,
-                backing,
-                ctx,
-                reads.bounded(),
-                &mut self.mirror_stats,
-                import_gpu,
-            )?;
-            mirror
-        } else {
-            let mut mirror = Mirror::layout(maps, ctx)?;
-            mirror.refresh_imported(
-                maps,
-                backing,
-                ctx,
-                reads.bounded(),
-                &mut self.mirror_stats,
-                import_gpu,
-            )?;
-            self.mirror_stats.rebuilds += 1;
-            changed = vec![(0, mirror.bytes.len())];
-            mirror
+        // Check launch capacity before touching the coherent mirror cache.
+        crate::mirror::heap_size(0, launch_bytes, defer)?;
+        let construction = Mirror::refresh_cached(
+            &mut self.mirror,
+            maps,
+            backing,
+            ctx,
+            reads.bounded(),
+            &mut self.mirror_stats,
+            import_gpu,
+        );
+        let mut changed = match construction {
+            Ok(changed) => changed,
+            Err(error) => {
+                if matches!(error, DrawError::Skip("skipped_shader_mirror_budget")) {
+                    self.report_mirror_budget(maps, backing, ctx, &reads, launch_bytes);
+                }
+                return Err(error);
+            }
         };
+        let mut mirror = self.mirror.take().unwrap();
         self.host.refresh_us += refresh_started.elapsed().as_micros() as u64;
-        if mirror.bytes.len() + vertices.len() * 4 > crate::mirror::MIRROR_BUDGET {
-            return skip("skipped_shader_mirror_budget");
-        }
         let fault_offset = mirror.bytes.len() - 16384;
         let indices_offset = mirror.bytes.len();
         let parameters_offset = (indices_offset + vertices.len() * 4).next_multiple_of(8);
-        let parameters_bytes: usize = runtime_parameters.iter().map(|v| v.len() * 4).sum();
         let feedback_offset = (parameters_offset + parameters_bytes).next_multiple_of(8);
 
-        let mut feedback = crate::feedback::Table::new(&aliases);
         let heap_extent = feedback_offset + feedback.bytes.len();
-        if mirror.bytes.len() > crate::mirror::MIRROR_BUDGET {
-            return skip("skipped_shader_mirror_budget");
-        }
+        self.mirror_stats.metadata_bytes = mirror.metadata_bytes as u64;
+        self.mirror_stats.copied_payload_bytes = mirror.copied_bytes as u64;
+        self.mirror_stats.launch_bytes = (heap_extent - fault_offset) as u64;
         self.finish_other(mark, 2);
         mark = self.other_mark();
         let mirrored = std::time::Instant::now();
@@ -1765,14 +1811,9 @@ impl DrawEngine {
         self.finish_other(mark, 3);
         mark = self.other_mark();
         let device_ready = std::time::Instant::now();
-        let heap_bytes = if defer {
-            // Private compiler parameters do not reduce the admitted guest
-            // mirror budget. Exceptional larger records grow/retire the native
-            // heap; earlier draw owners survive the batch fence as before.
-            (crate::mirror::MIRROR_BUDGET + 1024 * 1024).max(heap_extent)
-        } else {
-            heap_extent
-        };
+        // Fixed capacity covers bounded metadata, all admitted copy slots and
+        // launch storage, so new residency high-water marks never move BDAs.
+        let heap_bytes = crate::mirror::heap_size(heap_extent, launch_bytes, defer)?;
         let mut heap = gpu.heap(heap_bytes).map_err(gpu_fault)?;
         let aligned = heap.aligned_offset();
         let base = heap.address() + aligned as u64;

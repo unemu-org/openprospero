@@ -305,6 +305,13 @@ pub struct SharedRegion {
     pub offset: u64,
     pub len: usize,
 }
+/// Read-only admission result. An unprobed window is not a successful import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedImportStatus {
+    Imported { address: u64 },
+    EligibleUnknown,
+    Copy,
+}
 /// Opaque reference into this Vk's retained imports. Never dereferenced by CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ImportedRange {
@@ -562,6 +569,31 @@ impl Vk {
     }
     pub fn supports_host_import(&self) -> bool {
         self.external_host.is_some() && self.import_alignment != 0
+    }
+    /// Inspect admission arithmetic and retained windows without probing the
+    /// driver, creating imports, or updating cache entries or counters.
+    pub fn shared_import_status(&self, source: &SharedRegion) -> SharedImportStatus {
+        if !self.supports_host_import() {
+            return SharedImportStatus::Copy;
+        }
+        let Ok((start, stop)) = import_window(source, self.import_alignment.max(16384)) else {
+            return SharedImportStatus::Copy;
+        };
+        let imports = self.imports.lock().unwrap();
+        let entry = imports.entries.iter().find(|e| {
+            std::sync::Arc::ptr_eq(&e.file, &source.file) && e.start == start && e.end == stop
+        });
+        match entry {
+            None => SharedImportStatus::EligibleUnknown,
+            Some(e) => e
+                .buffer
+                .as_ref()
+                .filter(|_| e.failure.is_none())
+                .and_then(|b| b.address.checked_add(source.offset - start))
+                .map_or(SharedImportStatus::Copy, |address| {
+                    SharedImportStatus::Imported { address }
+                }),
+        }
     }
     /// Import a bounded aligned window once. Failed windows are retained as
     /// negative cache entries; unsupported/unalignable ranges use the mirror.
