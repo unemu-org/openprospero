@@ -899,7 +899,11 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         } else {
             self.sum.dma_memory += 1;
         }
-        self.flush_draws("dma_data")?;
+        // READ_TAGS only prefetches into a register sink; it publishes no memory.
+        // Source faults still resolve queued draws in the packet-fault path.
+        if !read_tags || n == 0 {
+            self.flush_draws("dma_data")?;
+        }
         if n == 0 {
             return Ok(()); // Mesa's zero-byte DMA synchronization form.
         }

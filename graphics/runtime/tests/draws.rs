@@ -6199,6 +6199,163 @@ fn replay_with_target_checks_at_labels(
     result.unwrap()
 }
 
+fn insert_dma_after_draw(dump: &mut opgpu_runtime::dump::Dump, body: [u32; 6], repeat: bool) {
+    use opgpu_pm4::{header::pkt3, opcode};
+    edit_fixture_ib(dump, |words| {
+        let at = words
+            .iter()
+            .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+            .unwrap();
+        let draw = words[at..at + 3].to_vec();
+        let mut extra = vec![pkt3(opcode::DMA_DATA, 5, false)];
+        extra.extend(body);
+        if repeat {
+            extra.extend(draw);
+        }
+        words.splice(at + 3..at + 3, extra);
+    });
+}
+
+fn read_tags_dma(source: u64) -> [u32; 6] {
+    // L2 source, fixed CP_DMA_READ_TAGS register sink, no memory store.
+    [
+        0x60000000,
+        source as u32,
+        (source >> 32) as u32,
+        0x3022c,
+        0,
+        (1 << 27) | (1 << 29) | (1 << 21) | 92,
+    ]
+}
+
+#[test]
+#[ignore = "requires Vulkan; READ_TAGS preserves one draw batch and exact target bytes at EOP"]
+fn read_tags_prefetch_keeps_draws_batched_and_matches_eager_eop_bytes() {
+    struct TargetAtEop {
+        backing: LabelPages,
+        snapshots: Vec<Vec<u8>>,
+        output: Output,
+    }
+    impl Sink for TargetAtEop {
+        fn event(&mut self, event: Event) {
+            if matches!(event, Event::Label { .. }) {
+                let mut bytes = vec![0; 16384];
+                opgpu_runtime::Backing::read(&self.backing, 2, 0, &mut bytes).unwrap();
+                self.snapshots.push(bytes);
+            }
+            self.output.event(event);
+        }
+        fn log(&mut self, log: Log) {
+            self.output.log(log);
+        }
+    }
+    let mut dump = fixture::fixture();
+    insert_dma_after_draw(&mut dump, read_tags_dma(0x1_0000_4000), true);
+    let mut expected = None;
+    for eager in [true, false] {
+        let mut candidate = dump.clone();
+        if eager {
+            // An explicit zero-byte synchronization completes the first draw
+            // before the prefetch, providing an eager publication reference.
+            insert_dma_after_draw(&mut candidate, [0; 6], false);
+        }
+        let mut runtime = Runtime::default();
+        runtime.draws = Some(Default::default());
+        let mut pages = LabelPages(Default::default());
+        let mut sink = TargetAtEop {
+            backing: pages.clone(),
+            snapshots: Vec::new(),
+            output: Output::default(),
+        };
+        let mut sums = Vec::new();
+        for record in &candidate.records {
+            use opgpu_runtime::dump::{self, Record};
+            match record {
+                Record::Page { id, offset, bytes } => pages
+                    .0
+                    .borrow_mut()
+                    .insert(*id, *offset, bytes.clone())
+                    .unwrap(),
+                Record::Message(bytes) => {
+                    if let Some(sum) =
+                        dump::execute_message(&mut runtime, &mut pages, bytes, &mut Time, &mut sink)
+                            .unwrap()
+                    {
+                        sums.push(sum);
+                    }
+                }
+                Record::Expected(_) => panic!("unexpected synthetic fixture expectation"),
+            }
+        }
+        assert_eq!((sums[0].executed_draws, sums[0].skipped_draws), (2, 0));
+        assert_label_and_interrupt(&sink.output);
+        assert_eq!(sink.snapshots.len(), 1);
+        assert!(sink.snapshots[0].iter().any(|&b| b != 17));
+        let engine = runtime.draws.as_ref().unwrap();
+        assert!(engine.refusals.is_empty());
+        let phases = engine.phase_stats();
+        let batches = if eager { 2 } else { 1 };
+        assert_eq!(engine.sync_points, batches);
+        assert_eq!(phases.batches, batches);
+        assert_eq!(phases.fence_waits, batches);
+        assert_eq!(phases.command_buffers, batches);
+        assert_eq!(phases.queued_draws, 2);
+        assert_eq!(phases.merged_draws, u64::from(!eager));
+        assert_eq!(phases.recovery_waits, 0);
+        if eager {
+            expected = Some(sink.snapshots);
+        } else {
+            assert_eq!(
+                &sink.snapshots,
+                expected.as_ref().unwrap(),
+                "target bytes at EOP"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan; queued GPU refusal resolves before an unmapped READ_TAGS source and withholds later labels"]
+fn queued_gpu_refusal_precedes_read_tags_source_fault() {
+    let mut dump = fixture::fixture();
+    // Vertex 2's NaN is detected by the GPU after the draw has been queued.
+    page_mut(&mut dump, 0)[544..548].copy_from_slice(&f32::NAN.to_le_bytes());
+    let source = 0xdead0000;
+    insert_dma_after_draw(&mut dump, read_tags_dma(source), false);
+    let mut runtime = Runtime::default();
+    runtime.draws = Some(Default::default());
+    let mut pages = PageImages::default();
+    let mut out = Output::default();
+    let error = dump
+        .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+        .unwrap_err();
+    assert!(matches!(error, opgpu_runtime::Fault::BadAddress { va, .. } if va == source));
+    let engine = runtime.draws.as_ref().unwrap();
+    assert_eq!(engine.phase_stats().queued_draws, 1);
+    assert_eq!(engine.phase_stats().recovery_waits, 1);
+    assert_eq!(engine.executed, 0);
+    assert_eq!(
+        engine
+            .refusals
+            .get("skipped_PA_CL_NANINF_CNTL_nonfinite_position"),
+        Some(&1)
+    );
+    assert_eq!(
+        (
+            runtime.last_summary.executed_draws,
+            runtime.last_summary.skipped_draws
+        ),
+        (0, 1)
+    );
+    assert!(matches!(out.events.as_slice(), [Event::Error { .. }]));
+    let mut target = vec![0; 16384];
+    runtime
+        .mappings
+        .read(&pages, fixture::CTX, fixture::TARGET, &mut target)
+        .unwrap();
+    assert_eq!(target, vec![17; 16384]);
+}
+
 fn setup_killed_fragments_depth_fixture(early: bool) -> opgpu_runtime::dump::Dump {
     use opgpu_drawstate::regs::reg;
     use opgpu_runtime::dump::Record;
